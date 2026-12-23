@@ -829,6 +829,8 @@ export class GenericDelegateBackend implements DelegateBackend {
   private readonly lastProcess = new Map<string, NormalizedProcessInfo>();
 
   private recordProcess(sessionId: string, info: NormalizedProcessInfo) {
+    // Codex 使用常驻共享进程池，禁止缓存租约快照，以免进入关闭或归还后误回放旧独占状态。
+    if (this.id === 'codex') return;
     this.lastProcess.delete(sessionId);
     this.lastProcess.set(sessionId, info);
     if (this.lastProcess.size > MAX_TRACKED_PROCESSES) {
@@ -837,8 +839,17 @@ export class GenericDelegateBackend implements DelegateBackend {
     }
   }
 
-  /** 查询会话最近一次已知的底层进程信息（供 DelegateJobs 残留子进程检测判断独占性；不登记旧进程池的 browserCaller） */
+  /**
+   * 查询会话的底层进程信息（供 DelegateJobs 残留子进程检测判断独占性；不登记旧进程池的 browserCaller）。
+   * Codex 为常驻共享进程池：仅实时持有且未进入关闭的租约可返回，查不到当前租约、进入关闭或已归还一律不回放旧独占快照。
+   */
   processFor(sessionId: string): { pid: number; activeSessions: number; exclusive: boolean } | null {
+    if (this.id === 'codex') {
+      if (this.closing.has(sessionId)) return null;
+      const session = this.active.get(sessionId);
+      if (!session) return null;
+      return readProcessInfo(session, this.options.processInfo);
+    }
     const live = readProcessInfo(this.active.get(sessionId), this.options.processInfo);
     if (live) {
       this.recordProcess(sessionId, live);
@@ -1562,7 +1573,7 @@ export class GenericDelegateBackend implements DelegateBackend {
       }
       try {
         if (session) {
-          if (activeId) {
+          if (activeId && this.id !== 'codex') {
             const finalProc = readProcessInfo(session, this.options.processInfo);
             if (finalProc) this.recordProcess(activeId, finalProc);
           }

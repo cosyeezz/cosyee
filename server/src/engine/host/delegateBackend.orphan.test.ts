@@ -180,8 +180,26 @@ describe('GenericDelegateBackend 进程号上报与残留子进程检测', () =>
     let fakePid = 41000;
     for (const engine of DELEGATE_BACKEND_IDS) {
       const expectedPid = ++fakePid;
+      let liveDuringRun: DelegateProcessInfo | null | undefined;
+      let liveSid = '';
       const { backend } = await setupEngine(engine, {
         processInfoForSession: () => ({ pid: expectedPid, activeSessions: 1, exclusive: true }),
+        async onPrompt(turn, emit, spec) {
+          liveSid = spec.sessionId;
+          emit({
+            kind: 'turn.start',
+            data: {
+              turnId: turn.turnId,
+              messageIds: turn.messages.map(m => m.messageId),
+              startedBy: 'message',
+              startedAt: Date.now(),
+              anchor: turn.turnId,
+            },
+          });
+          // 运行期间实时查询：包括 Codex 在内的七个引擎均可看到当前独占租约信息
+          liveDuringRun = backend.processFor(liveSid);
+          emit({ kind: 'turn.end', data: { outcome: 'ok', text: 'ok' } });
+        },
       });
 
       const seenPids: number[] = [];
@@ -196,9 +214,17 @@ describe('GenericDelegateBackend 进程号上报与残留子进程检测', () =>
 
       expect(result.stopReason).toBe('end_turn');
       expect(seenPids).toEqual([expectedPid]);
+      expect(liveDuringRun).toEqual({ pid: expectedPid, activeSessions: 1, exclusive: true });
+      expect('browserCaller' in (liveDuringRun ?? {})).toBe(false);
       const pInfo = backend.processFor(sid);
-      expect(pInfo).toEqual({ pid: expectedPid, activeSessions: 1, exclusive: true });
-      expect('browserCaller' in (pInfo ?? {})).toBe(false);
+      if (engine === 'codex') {
+        // Codex 常驻池租约结束后不得回放旧独占快照
+        expect(pInfo).toBeNull();
+      } else {
+        // 非池化引擎保留结束后的快照行为以供残留检测
+        expect(pInfo).toEqual({ pid: expectedPid, activeSessions: 1, exclusive: true });
+        expect('browserCaller' in (pInfo ?? {})).toBe(false);
+      }
     }
   });
 
@@ -387,5 +413,224 @@ describe('GenericDelegateBackend 进程号上报与残留子进程检测', () =>
     expect(orphanPid).toBeGreaterThan(0);
     await tick(250);
     expect(reports).toEqual([]);
+  }, 15_000);
+
+  it('Codex 委派：A 结束并归还租约后 B 复用同一 worker，A 不得回放旧独占快照把 B 的子进程误报为孤儿', async () => {
+    const sharedPid = 55001;
+    const childOfB = 55099;
+    let stateA: 'exclusive' | 'released' = 'exclusive';
+    let closeObservedProc: DelegateProcessInfo | null | undefined;
+    let sidA = '';
+    let phase: 'before' | 'after' = 'before';
+    let bSpawned = false;
+    let bToolAt = 0;
+
+    let closeGate!: () => void;
+    const closeHold = new Promise<void>(r => { closeGate = r; });
+    cleanups.push(() => closeGate());
+    let closeEntered!: () => void;
+    const closeEnteredP = new Promise<void>(r => { closeEntered = r; });
+    let runCount = 0;
+
+    const { backend, cwd } = await setupEngine('codex', {
+      processInfoForSession: () => (stateA === 'exclusive'
+        ? { pid: sharedPid, activeSessions: 1, exclusive: true }
+        : { pid: sharedPid, activeSessions: 1, exclusive: false }),
+      async onPrompt(turn, emit) {
+        const myRun = ++runCount;
+        emit({
+          kind: 'turn.start',
+          data: {
+            turnId: turn.turnId,
+            messageIds: turn.messages.map(m => m.messageId),
+            startedBy: 'message',
+            startedAt: Date.now(),
+            anchor: turn.turnId,
+          },
+        });
+        if (myRun === 1) {
+          emit({
+            kind: 'message',
+            data: {
+              type: 'assistant',
+              message: {
+                role: 'assistant',
+                content: [{ type: 'tool_use', id: 'tu-codex-a', name: 'Bash', input: { command: 'a-step' } }],
+              },
+            },
+          });
+          // 模拟 A 异常结束并即将归还 Codex 常驻池租约
+          emit({
+            kind: 'turn.end',
+            data: {
+              outcome: 'error',
+              error: { code: 'INTERNAL', message: 'A 任务异常结束', retryable: false },
+            },
+          });
+        } else {
+          // B 复用同一 worker 后拉起自己的子进程
+          bSpawned = true;
+          bToolAt = Date.now();
+          emit({
+            kind: 'turn.end',
+            data: { outcome: 'ok', text: 'B 完成' },
+          });
+        }
+      },
+      async onClose(spec) {
+        if (runCount === 1) {
+          sidA = spec.sessionId;
+          stateA = 'released';
+          closeEntered();
+          closeObservedProc = backend.processFor(sidA);
+          await closeHold;
+        }
+      },
+    });
+
+    const reports: { info: OrphanProcess; agent: string }[] = [];
+    const finished: unknown[] = [];
+    const routeDeps: RouteDeps = {
+      backendFor: (id) => (id === 'codex' ? backend : null),
+      accountsForGroup: () => ['a'],
+      defaultAccountForGroup: () => 'a',
+    };
+    const fakeListProcesses = async () => {
+      const now = bToolAt || Date.now();
+      const base = [{ pid: sharedPid, ppid: 1, cmd: 'codex app-server', startedAt: now - 10_000 }];
+      if (!bSpawned) return base;
+      if (phase === 'before') {
+        phase = 'after';
+        return [...base, { pid: childOfB, ppid: sharedPid, cmd: 'node b-worker.mjs', startedAt: now + 10 }];
+      }
+      // 模拟 B 的子进程在二次快照时脱离原父进程，用于验证修正前确实会把复用者子进程误报为 A 的孤儿
+      return [...base, { pid: childOfB, ppid: 1, cmd: 'node b-worker.mjs', startedAt: now + 10 }];
+    };
+
+    const jobs = new DelegateJobs({
+      sessionId: 'sess-codex-reuse',
+      limiter: new WorkspaceLimiter(),
+      git: noGit,
+      routeDeps,
+      orphanCheckDelayMs: 60,
+      listProcesses: fakeListProcesses,
+      onFinish: (n) => { finished.push(n); },
+      onOrphans: (info, agent) => { reports.push({ info, agent }); },
+    });
+    cleanups.push(() => jobs.forget());
+
+    const ctx: DelegateCtx = {
+      cwd,
+      agents: { configDir: '', cwd: '', disabled: [] },
+      backend,
+      backendFor: routeDeps.backendFor,
+      routeDeps,
+      defaults: { model: null, effort: null },
+      route: () => ({
+        backend,
+        accountId: 'a',
+        group: 'codex',
+        route: { backend: 'codex', group: 'codex', model: null, effort: null },
+        defaults: { model: null, effort: null },
+      }),
+    };
+
+    // 通过直接调用 backend.run 模拟 A 与 B 复用，同时让 A 走 DelegateJobs 触发结束检测
+    const resA = await jobs.callTool(
+      'delegate',
+      { agent: 'general-purpose', description: 'Codex A', prompt: '执行 A', run_in_background: true },
+      ctx,
+      'tu-call-codex-a',
+      new AbortController().signal,
+    );
+    expect(resA.isError).toBeFalsy();
+    await closeEnteredP;
+    expect(sidA).toBeTruthy();
+    // 修正前此处会因回放 lastProcess 返回 { pid: 55001, activeSessions: 1, exclusive: true }
+    expect(backend.processFor(sidA)).toBeNull();
+    expect(closeObservedProc).toBeNull();
+
+    // B 在 A 结束归还后立即复用同一常驻 worker 并拉起自己的子进程
+    closeGate();
+    await backend.run({
+      cwd,
+      prompt: '执行 B',
+      signal: new AbortController().signal,
+    });
+    expect(bSpawned).toBe(true);
+    await waitUntil(() => finished.length > 0, 10_000);
+    // 等待足以覆盖 orphanCheckDelayMs 的窗口
+    await tick(250);
+
+    expect(backend.processFor(sidA)).toBeNull();
+    expect(reports).toEqual([]);
+  }, 15_000);
+
+  it('Codex 委派：实时单独/共享/已归还/关闭中与未知会话按实时语义返回，且保留 onPid 上报', async () => {
+    const workerPid = 56001;
+    let liveState: DelegateProcessInfo | null = { pid: workerPid, activeSessions: 1, exclusive: true };
+    let sid = '';
+    let seenDuringSolo: DelegateProcessInfo | null = null;
+    let seenDuringShared: DelegateProcessInfo | null = null;
+    let seenAfterLiveRelease: DelegateProcessInfo | null = null;
+    let seenDuringClose: DelegateProcessInfo | null = null;
+    const seenPids: number[] = [];
+
+    let releaseTurn!: () => void;
+    const turnHold = new Promise<void>(r => { releaseTurn = r; });
+    let started!: () => void;
+    const startedP = new Promise<void>(r => { started = r; });
+
+    const { backend, cwd } = await setupEngine('codex', {
+      processInfoForSession: () => liveState,
+      async onPrompt(turn, emit) {
+        emit({
+          kind: 'turn.start',
+          data: {
+            turnId: turn.turnId,
+            messageIds: turn.messages.map(m => m.messageId),
+            startedBy: 'message',
+            startedAt: Date.now(),
+            anchor: turn.turnId,
+          },
+        });
+        started();
+        await turnHold;
+        emit({ kind: 'turn.end', data: { outcome: 'ok', text: 'done' } });
+      },
+      async onClose() {
+        seenDuringClose = backend.processFor(sid);
+      },
+    });
+
+    const runP = backend.run({
+      cwd,
+      prompt: '实时租约测试',
+      signal: new AbortController().signal,
+      onSession: (id) => { sid = id; },
+      onPid: (pid) => { seenPids.push(pid); },
+    });
+
+    await startedP;
+    expect(seenPids).toEqual([workerPid]);
+    // 1. 实时单独
+    seenDuringSolo = backend.processFor(sid);
+    // 2. 实时共享
+    liveState = { pid: workerPid, activeSessions: 2, exclusive: false };
+    seenDuringShared = backend.processFor(sid);
+    // 3. 实时已归还（即使仍在活跃表里，也不得回放先前独占快照）
+    liveState = { pid: workerPid, activeSessions: 1, exclusive: false };
+    seenAfterLiveRelease = backend.processFor(sid);
+
+    releaseTurn();
+    await runP;
+
+    expect(seenDuringSolo).toEqual({ pid: workerPid, activeSessions: 1, exclusive: true });
+    expect(seenDuringShared).toEqual({ pid: workerPid, activeSessions: 2, exclusive: false });
+    expect(seenAfterLiveRelease).toEqual({ pid: workerPid, activeSessions: 1, exclusive: false });
+    // 4. 关闭中 & 结束后 & 未知会话
+    expect(seenDuringClose).toBeNull();
+    expect(backend.processFor(sid)).toBeNull();
+    expect(backend.processFor('nonexistent-session')).toBeNull();
   }, 15_000);
 });
