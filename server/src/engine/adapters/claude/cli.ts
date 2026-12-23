@@ -142,11 +142,17 @@ export async function launch(ctx: DriverContext, spec: DriverStart, compact: boo
   if (prompt) args.push('--append-system-prompt', prompt);
   // API 账号不用用户/项目 settings 中的 env 覆盖登录和上游，凭据只随环境传递。
   const api = spec.account.env.ANTHROPIC_API_KEY || spec.account.env.ANTHROPIC_AUTH_TOKEN;
-  if (api || spec.kind === 'delegate') args.push('--setting-sources', api ? '' : 'project,local');
+  // 模型目录探测也使用临时会话，但不是无人值守的一次性任务。
+  const once = spec.kind === 'oneshot' && spec.ephemeral && spec.unattended;
+  if (api || once || spec.kind === 'delegate') args.push('--setting-sources', api ? '' : once ? 'local' : 'project,local');
   const skillOverrides: Record<string, string> = Object.fromEntries(
     spec.resources.skills.map(s => [s.name, s.mode]));
   for (const skill of spec.resources.disabledSkills ?? []) skillOverrides[skill.name] = 'off';
   const settings: Record<string, unknown> = { permissions: { deny: current.deny } };
+  if (once) {
+    settings.alwaysThinkingEnabled = false;
+    settings.env = { CLAUDE_CODE_DISABLE_CLAUDE_MDS: '1', CLAUDE_CODE_DISABLE_AUTO_MEMORY: '1', MAX_THINKING_TOKENS: '0' };
+  }
   if (Object.keys(skillOverrides).length) settings.skillOverrides = skillOverrides;
   args.push('--settings', JSON.stringify(settings));
   let file: string | undefined;
@@ -155,7 +161,7 @@ export async function launch(ctx: DriverContext, spec: DriverStart, compact: boo
     try { await fs.unlink(file); } catch { warn(ctx, 'Claude MCP 临时配置清理失败'); }
   };
   try {
-    if (spec.kind !== 'delegate') await bootstrap(spec.account);
+    if (!once && spec.kind !== 'delegate') await bootstrap(spec.account);
     if (Object.keys(current.servers).length) {
       const target = path.join(ctx.workDir, crypto.randomUUID() + '.json');
       const handle = await fs.open(target, 'wx', 0o600);

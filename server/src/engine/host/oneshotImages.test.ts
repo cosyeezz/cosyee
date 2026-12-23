@@ -16,7 +16,7 @@ import { createCodeBuddyAdapter } from '../adapters/codebuddy/index.js';
 import { createDshAdapter } from '../adapters/dsh/index.js';
 import { createKiroCliAdapter } from '../adapters/kirocli/index.js';
 import { createKit } from './oneshotTestKit.js';
-import { assertImagesSupported, createEngineRunnerFactory } from './oneshotRunner.js';
+import { assertImagesSupported, createEngineRunnerFactory, fitEffort } from './oneshotRunner.js';
 import { runAuxiliaryText } from './auxiliary.js';
 
 const cleanups: Array<() => Promise<void> | void> = [];
@@ -172,6 +172,23 @@ describe('host/oneshot 图片内容到 driver 的形状与拒绝路径', () => {
     await aux('other', 'a');
     await run();
     expect(kit.counts).toMatchObject({ describe: 6, models: 6 });
+  });
+
+  it('同代次的强度和图片共用目录，账号更新后不沿用旧代次的结果', async () => {
+    const kit = createKit([]);
+    cleanups.push(() => kit.dispose());
+    const engine = fakeEngine(realAdapters()[0]!.adapter);
+    const models = vi.spyOn(engine, 'models').mockResolvedValueOnce([
+      { id: 'm-on', label: '旧模型', efforts: ['low'], images: false },
+    ]);
+    const effort = (generation: number) => fitEffort(kit.registry, engine, 'a', 'm-on', 'low', undefined, generation);
+    const images = (generation: number) => assertImagesSupported(engine, { model: 'm-on' }, 'a', undefined, kit.registry, generation);
+    expect(await effort(0)).toBe('low');
+    await expect(images(0)).rejects.toThrow('旧模型');
+    expect(models).toHaveBeenCalledTimes(1);
+    await expect(images(1)).resolves.toBeUndefined();
+    expect(await effort(1)).toBeUndefined();
+    expect(models).toHaveBeenCalledTimes(2);
   });
 
   it('并发带图只探测一次，查询失败后重试，过期后重新校验', async () => {

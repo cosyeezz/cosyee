@@ -181,14 +181,17 @@ export function createAppTools(options: AppToolOptions = {}) {
   });
   // 只在生成启动资源时固定 SDK 清单。只读目录查询不应覆盖在途会话的许可。
   const staged = new WeakMap<ResourceRequest, ToolDefinition[]>();
-  const delegated = (r: ResourceRequest) => r.kind === 'delegate' && isDelegateBackendId(r.type);
+  const worker = (r: ResourceRequest) => isDelegateBackendId(r.type) &&
+    (r.kind === 'delegate' || r.kind === 'automation' || r.kind === 'oneshot');
   const resolver = createResourceResolver(r => {
-    if (delegated(r)) {
+    if (worker(r)) {
       // Engine.open resolves the policy before allocating a session id. No parent tools are available here.
       if (!r.unattended || !r.accountId || r.policy?.mcp?.add?.length || Object.values(r.policy?.skills ?? {}).some(m => m !== 'off')) {
         throw fault('UNSUPPORTED', '委派资源缺少可信授权');
       }
-      return { configDir: null, definitions: options.recall ? [SEARCH_TOOL_SPEC] : [], policy: r.policy ?? {}, prompt: () => '' };
+      if (r.kind !== 'delegate' && r.ephemeral !== (r.kind === 'oneshot')) throw fault('UNSUPPORTED', '会话用途与存储方式不符');
+      return { configDir: null, definitions: r.kind === 'delegate' && options.recall ? [SEARCH_TOOL_SPEC] : [],
+        policy: { ...r.policy, tools: { ...r.policy?.tools, unattended: true } }, prompt: () => '' };
     }
     const entry = owner(r.sessionId);
     const local = appResources(entry.context, r, !!options.recall);
@@ -230,7 +233,7 @@ export function createAppTools(options: AppToolOptions = {}) {
     ...resolver,
     liveInventoryOnly: true,
     async tools(r, seen) {
-      if (delegated(r)) return resolver.tools(r, seen);
+      if (worker(r)) return resolver.tools(r, seen);
       const entry = owner(r.sessionId);
       const list = await resolver.tools(r, seen);
       if (!entry.tools || r.type !== 'claude') return list;
@@ -246,7 +249,7 @@ export function createAppTools(options: AppToolOptions = {}) {
       });
     },
     async resolve(r) {
-      if (delegated(r)) return resolver.resolve(r);
+      if (worker(r)) return resolver.resolve(r);
       const entry = owner(r.sessionId);
       const request = { ...r, policy: structuredClone(r.policy) };
       const defs = entry.engine === 'claude' ? [] as ToolDefinition[] : undefined;

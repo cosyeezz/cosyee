@@ -22,7 +22,7 @@ import type { AddressInfo } from 'node:net';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { sanitizeIdleCompact } from '@cosyee/shared';
-import { DELEGATE_BACKEND_IDS, isDelegateBackendId, KIROCLI_NOT_INSTALLED, type ClientMsg, type DelegateAccountGroup, type DelegateBackendId, type DelegateModelList, type PriceTable, type ServerMsg, type SubagentAccountOption, type UsageInfo } from '@cosyee/shared';
+import { DELEGATE_BACKEND_IDS, familyForBackend, isDelegateBackendId, KIROCLI_NOT_INSTALLED, type ClientMsg, type DelegateAccountGroup, type DelegateBackendId, type DelegateModelList, type PriceTable, type ServerMsg, type SubagentAccountOption, type UsageInfo } from '@cosyee/shared';
 import { WebSocket, WebSocketServer } from 'ws';
 import { AccountProvider } from './account.js';
 import { AgyAccounts } from './accounts/agy.js';
@@ -181,7 +181,12 @@ import { findSourceRepo, setProjectSectionWrapper, setSourceRepo } from './skill
 import { setUserAssetsRoot, syncStartupAssets } from './evolve/userAssets.js';
 import { setWorkspaceSource } from './evolve/roots.js';
 import { EvolveService } from './evolve/service.js';
-import { createClaudeOneShot, type OneShotModelFn } from './evolve/triggerEval.js';
+import { createClaudeOneShot, type OneShotModelFn, type ClaudeOneShotDeps } from './evolve/triggerEval.js';
+import { createEngineRunnerFactory, type TranslateRunnerFactory, type TextRouteStep } from './engine/host/oneshotRunner.js';
+import { createScheduledAgent } from './engine/host/automation.js';
+import { scheduleNotice } from './engine/host/scheduleNotice.js';
+import { createGlobalNotifier } from './engine/host/notifier.js';
+import { executeAgent, type AgentDeps } from './scheduler/executors/agent.js';
 import { NetworkService } from './tailnet/watch.js';
 import { AndroidService } from './android/service.js';
 import { ANDROID_SERIAL_RE } from '@cosyee/shared';
@@ -1129,8 +1134,32 @@ async function assembleServer(
     finish: (id: string) => { if (accountsOpen()) accounts?.syncSubagentBack(id); },
     cwd: translateCwd,
   };
-  conflictScan = createClaudeOneShot(claudeOneShotDeps, 'sonnet', 120_000);
-  oneShotModel = createClaudeOneShot(claudeOneShotDeps, 'haiku');
+  const textAccountKind: NonNullable<TranslateServiceOptions['accountKind']> = (backend, id) =>
+    backend === 'codex' ? codexAccounts?.accountKind(id) : backend === 'pi' ? piAccounts?.accountKind(id) : undefined;
+  // 工厂建立时账号服务尚未就绪；首次实际调用才取得注册中心。选定后不回退，避免重复执行。
+  const engineText = (legacy: TranslateRunnerFactory, pin?: string): TranslateRunnerFactory => {
+    let next: TranslateRunnerFactory | undefined;
+    return { create(route, options) {
+      if (!dual || !isDelegateBackendId(route.backend)) return legacy.create(route, options);
+      next ??= createEngineRunnerFactory({
+        registry: dual.local.registry, cwd: translateCwd,
+        candidates: r => {
+          const ids = translateCandidates(r as TextRouteStep);
+          return pin === undefined ? ids : ids.filter(id => id === pin);
+        },
+        executionGeneration: (backend, id) => executionGeneration(backend as DelegateBackendId, id),
+        cliInstalled: b => b === 'claude' ? !!claudeOneShotDeps.claudePath()
+          : b === 'codex' ? !!resolveCodexInfo() : b === 'pi' ? !!resolvePiInfo() : undefined,
+        accountKind: (b, id) => isDelegateBackendId(b) ? textAccountKind(b, id) : undefined,
+      });
+      return next.create(route, options);
+    } };
+  };
+  const claudeText = { candidates: translateCandidates,
+    factory: engineText({ create: (route, o) => createClaudeRunner(claudeOneShotDeps, route, o) }),
+  } satisfies ClaudeOneShotDeps;
+  conflictScan = createClaudeOneShot(claudeText, 'sonnet', 120_000);
+  oneShotModel = createClaudeOneShot(claudeText, 'haiku');
   const acpTextDeps: AcpTranslateDeps = {
     captureAccount: captureAcp,
     executionGeneration,
@@ -1154,7 +1183,7 @@ async function assembleServer(
     const candidates = pin === undefined ? translateCandidates : (route: Parameters<typeof translateCandidates>[0]) =>
       translateCandidates(route).filter(id => id === pin);
     const createAcpRunner = (...args: Parameters<AcpTranslatePools['create']>) => acpPools.create(...args);
-    return routeFactory({
+    return engineText(routeFactory({
       claude: (route, o) => createClaudeRunner(pin === undefined ? claudeOneShotDeps : {...claudeOneShotDeps, candidates}, route, o),
       pi: (route, o) => {
         const runner = createPiRunner({
@@ -1178,10 +1207,8 @@ async function assembleServer(
       codebuddy: createAcpRunner,
       dsh: createAcpRunner,
       kirocli: createAcpRunner,
-    });
+    }), pin);
   };
-  const textAccountKind: NonNullable<TranslateServiceOptions['accountKind']> = (backend, id) =>
-    backend === 'codex' ? codexAccounts?.accountKind(id) : backend === 'pi' ? piAccounts?.accountKind(id) : undefined;
   /** 只认查得到的账号。查不到不猜计费类型，账本会等下次再核对。 */
   const ledgerAccountKind: UsageLedgerOptions['accountKind'] = ({ type, accountId: id }) => {
     if (type === 'codex') return codexAccounts?.accountFor(id) ? codexAccounts.accountKind(id) : undefined;
@@ -1234,6 +1261,7 @@ async function assembleServer(
     ...(m.unsupportedEfforts !== undefined ? { unsupportedEfforts: m.unsupportedEfforts } : {}),
   }));
   let stopDelegateWatch: (() => void) | undefined;
+  let automationFrames: ReturnType<typeof createGlobalNotifier> | undefined;
   const placement = owned ?? opts.enginePlacement;
   topologySources.push = msg => broadcastGlobal(msg);
   topologySources.accounts = async () => {
@@ -1274,7 +1302,12 @@ async function assembleServer(
   let engineUsage: RegistryOptions['onEvent'];
   const dual: DualApplication | undefined = placement ? new DualApplication(() => {
     if (!accountsOpen() || !accounts || !codexAccounts) throw new Error('本机账号服务尚未就绪');
-    return { accounts, codexAccounts, phase3: opts.phase3, toolResults, onEvent: (id, event) => engineUsage?.(id, event), routing: placement?.routing, piAdapter: localPi?.piAdapter ?? placement?.piAdapter,
+    return { accounts, codexAccounts, phase3: opts.phase3, toolResults,
+      acquireSessionUse: ref => {
+        const family = familyForBackend(ref.type);
+        return family ? useAccount({ family, id: ref.accountId }) : null;
+      },
+      onEvent: (id, event) => engineUsage?.(id, event), routing: placement?.routing, piAdapter: localPi?.piAdapter ?? placement?.piAdapter,
       watchCodexAccounts(cb) { codexListeners.add(cb); return () => { codexListeners.delete(cb); }; },
       agy: agyAccounts ? { accounts: agyAccounts, watch: watchAdapter('agy') } : undefined,
       codebuddy: codebuddyAccounts ? { accounts: codebuddyAccounts, watch: watchAdapter('codebuddy') } : undefined,
@@ -2226,11 +2259,11 @@ async function assembleServer(
     imageRoute: () => accountCandidates('pi', { model: null, deps: routeDeps }).length
       ? { route: { backend: 'pi', group: 'pi', model: null, effort: null } }
       : { route: null, reason: '没有可用的 Pi 账号（未安装或未登录）' },
-    claudeDeps: claudeOneShotDeps, factory: makeTextFactory(acpMail), quota: delegateQuota,
+    claudeDeps: claudeText, factory: makeTextFactory(acpMail), quota: delegateQuota,
   });
   const tabs = new TabsService(dataHome(), vault, new TabsAi({
     getConfig: kind => vault.getSettings().ai[kind],
-    claudeDeps: claudeOneShotDeps, factory: makeTextFactory(acpMail), quota: delegateQuota,
+    claudeDeps: claudeText, factory: makeTextFactory(acpMail), quota: delegateQuota,
   }), async text => {
     const sessionId = randomUUID();
     const cwd = defaultCollabWorkspace();
@@ -2243,12 +2276,24 @@ async function assembleServer(
   });
   const scheduleDb = new SqliteSchedulerPersist(path.join(dataHome(), 'scheduler.sqlite'));
   scheduler.setPersist(scheduleDb);
-  const scheduleService = new ScheduleService({
-    db: scheduleDb, engine: scheduler, manager, vault, workspaces,
-    peers: collabPeers, mailbox: scheduleMailbox(collabMailbox),
-    backendFor: (id) => delegateBackends[id],
+  const legacyAgent = {
+    manager, backendFor: (id) => delegateBackends[id],
     defaultClaudeAccount: () => accounts?.activeId() ?? DEFAULT_ID,
     toolkitCommand: shq(path.join(dataHome(), 'claude-plugin', 'bin', 'cosyee-toolkit').replace(/\\/g, '/')),
+  } satisfies AgentDeps;
+  let scheduled: ReturnType<typeof createScheduledAgent> | undefined;
+  const scheduleService = new ScheduleService({
+    db: scheduleDb, engine: scheduler, vault, workspaces, ...legacyAgent,
+    peers: collabPeers, mailbox: scheduleMailbox(collabMailbox),
+    notice: dual && scheduleNotice(() => dual.local, manager),
+    runAgent: dual && ((payload, run) => (scheduled ??= createScheduledAgent({
+      engine: { registry: dual.local.registry, toolkitCommand: legacyAgent.toolkitCommand },
+      supports: isDelegateBackendId,
+      owns: id => dual.local.store.get(id)?.kind === 'automation',
+      legacy: (task, context) => executeAgent(task, context, legacyAgent),
+      defaultModel: (backend, account) => backend === 'claude'
+        ? manager.defaultConfigForAccount(randomUUID(), account ?? legacyAgent.defaultClaudeAccount()).model : undefined,
+    }))(payload, run)),
     broadcast: (msg) => broadcastGlobal(msg),
   });
   const mail = new MailService({
@@ -2260,7 +2305,7 @@ async function assembleServer(
     },
     getSettings: () => store.getMailSettings(),
     setSettings: (patch) => store.setMailSettings(patch),
-    aiDeps: claudeOneShotDeps,
+    aiDeps: claudeText,
     aiFactory: makeTextFactory(acpMail),
     aiQuota: delegateQuota,
     aiAccountKind: textAccountKind,
@@ -3064,6 +3109,8 @@ async function assembleServer(
       if ((!direct && (!placement.routing?.sandbox || !placement.codexGuest)) || (!localPi && !placement.piAdapter)) {
         throw new Error('引擎执行环境不完整');
       }
+      automationFrames = createGlobalNotifier({ registry: dual.local.registry, broadcast: broadcastGlobal,
+        accept: change => change.kind === 'session' && change.info.kind === 'automation' });
       stopDelegateWatch = await bindLocalDelegates(dual.local.registry, delegateBackends, {
         claude: { ...claudeModels, useAccount: (id) => useAccount({ family: 'claude', id }) },
         readId: (taskId, caller) => delegateRecord.ports(caller).ids.readId(taskId),
@@ -3148,6 +3195,7 @@ async function assembleServer(
       const engineFailures: unknown[] = [];
       try { await manager.shutdown(5000); }
       catch (error) { engineFailures.push(error); }
+      automationFrames?.dispose();
       stopDelegateWatch?.();
       try { await dual?.dispose(); }
       catch (error) { engineFailures.push(error); }

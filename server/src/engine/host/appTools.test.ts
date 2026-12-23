@@ -89,6 +89,25 @@ it.each(['claude', 'codex', 'pi', 'agy'] as const)('removes interactive definiti
   off();
 });
 
+it.each(['oneshot', 'automation'] as const)('resolves %s without a main owner, MCP, skills, or inherited host tools', async kind => {
+  const { resources } = createAppTools({ recall: vi.fn() });
+  const cwd = mkdtempSync(join(tmpdir(), 'cosyee-worker-'));
+  const skill = join(cwd, '.agents', 'skills', 'private');
+  mkdirSync(skill, { recursive: true });
+  writeFileSync(join(skill, 'SKILL.md'), 'private');
+  writeFileSync(join(cwd, '.mcp.json'), JSON.stringify({ mcpServers: { private: { command: 'private' } } }));
+  for (const type of ['claude', 'codex', 'pi', 'agy', 'codebuddy', 'dsh', 'kirocli'] as const) {
+    const req = { type, kind, cwd, accountId: 'test', ephemeral: kind === 'oneshot', unattended: true,
+      policy: { tools: { disableCategories: ['edit' as const] } }, systemPrompt: 'trusted' };
+    expect(await resources.resolve(req)).toMatchObject({ systemPrompt: 'trusted', mounts: [], resources: {
+      tools: { unattended: true, disableCategories: ['edit'] }, skills: [], mcp: [], cosyeeTools: [] } });
+    for (const patch of [{ unattended: false }, { accountId: '' }, { ephemeral: !req.ephemeral },
+      { policy: { skills: { private: 'on' as const } } }]) {
+      await expect(resources.resolve({ ...req, ...patch })).rejects.toMatchObject({ code: 'UNSUPPORTED' });
+    }
+  }
+});
+
 it('loads only trusted MCP servers; session cannot add one', async () => {
   const { r, resources, dir } = fixture('claude');
   const spec = { type: 'http', url: 'http://127.0.0.1:0' };

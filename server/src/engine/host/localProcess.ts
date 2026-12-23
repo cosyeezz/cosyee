@@ -27,7 +27,7 @@ function settings(args: string[], c: LocalDualContext | undefined, dir: string |
   const api = apiFlagEnv(dir);
   const merged = { ...flags, ...base,
     permissions: { ...permissions, ...base.permissions, deny: [...new Set([...(permissions?.deny ?? []), ...base.permissions.deny])] },
-    ...(api && { env: { ...(flags.env as object), ...api } }),
+    ...(api && { env: { ...(flags.env as object), ...api, ...base.env } }),
     ...(c?.init.config.ultracode && { ultracode: true }),
   };
   const plugin = c?.init.pluginDir?.();
