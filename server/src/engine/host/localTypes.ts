@@ -45,6 +45,7 @@ export interface LocalDualOptions {
   /** 引擎事件的旁路，用来记账。不影响事件交付 */
   onEvent?: RegistryOptions['onEvent'];
   acquireSessionUse?: RegistryOptions['acquireSessionUse'];
+  installed?: RegistryOptions['installed'];
   models?(engine: LocalDualContext['engine'], accountId: string): Promise<EngineModel[]>;
 }
 export interface LocalDualRuntime {

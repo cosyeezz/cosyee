@@ -44,7 +44,10 @@ export class LocalEngine implements Engine {
     let probe: DriverProbe;
     try {
       const ref = await this.account();
-      probe = await withAccount(this.registry.gate, ref, '检查引擎', async () => {
+      const { installed } = this.registry.options;
+      // 隔离环境里的 CLI 与本机无关，打开会话时再检查。
+      if (installed) probe = this.registry.placement.resolve(ref).mode === 'host' ? installed(this.type) : { available: true };
+      else probe = await withAccount(this.registry.gate, ref, '检查引擎', async () => {
         const { driver } = await this.registry.placement.driver(ref);
         return driver.probe();
       });

@@ -1309,6 +1309,11 @@ async function assembleServer(
         const family = familyForBackend(ref.type);
         return family ? useAccount({ family, id: ref.accountId }) : null;
       },
+      installed: type => {
+        if (!isDelegateBackendId(type)) return { available: false, reason: '引擎未注册' };
+        const { installed, version, unavailableReason } = environment[type];
+        return { available: installed && !unavailableReason, reason: unavailableReason, cliVersion: version ?? undefined };
+      },
       onEvent: (id, event) => engineUsage?.(id, event), routing: placement?.routing, piAdapter: localPi?.piAdapter ?? placement?.piAdapter,
       watchCodexAccounts(cb) { codexListeners.add(cb); return () => { codexListeners.delete(cb); }; },
       agy: agyAccounts ? { accounts: agyAccounts, watch: watchAdapter('agy') } : undefined,

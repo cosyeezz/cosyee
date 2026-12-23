@@ -99,7 +99,7 @@ paths:
 - bindLocalDelegates 按账号代次更新 Codex 与 Pi，注销后旧句柄失效。停止请求按原消息和轮次定位，只有撤回成功或观察到终态才能确认结果。DelegateJobs.list 仅在本代任务已停止时返回 stopEvidence，completed 表示停止信号未能阻止完成。未收到证据不能推定中断。原委派列表按 toolUseId 显示停止证据，任务只有宿主停止状态时显示宿主已停止等待。server.ts 在账号就绪后调用 bindLocalDelegates。通用后端按旧 Codex 首包 120 秒、无输出 10 分钟和 Pi 无活动 15 分钟计时；工具停滞放宽到 30 分钟，待答、审批和压缩期间暂停。
 
 - 无会话默认清单 `defaultInventory.ts` 只消费宿主已授权的工作空间、静态定义、有效限制和明确配置的默认账号，不使用活跃会话。工具按静态策略过滤，模型可见性未知；技能在扫描前限定为已授权项目与显式可信插件，不用会读取用户全局目录去重的 `scanSkills`，缺插件仍列项目项；Claude 项目 MCP 仍需对应账号批准。不得用此入口兜底失效会话。
-- 默认清单的宿主组装在 `host/defaultInventory.ts`，`consumers/routes.ts` 在取惰性 registry 之前分流，查看清单不会启动引擎。只接受无 `sessionId` 的 GET，带 `accountId`、缺少或重复 `cwd` 返回 400，不在工作空间列表返回 403，工作空间目录缺失或经过链接返回 400，非本机或非四种主引擎返回 422。
+- 默认清单的宿主组装在 `host/defaultInventory.ts`，`consumers/routes.ts` 在取惰性 registry 之前分流，查看清单不会启动引擎。只接受无 `sessionId` 的 GET，带 `accountId`、缺少或重复 `cwd` 返回 400，不在工作空间列表返回 403，工作空间目录缺失返回 400，非本机或非四种主引擎返回 422。工作空间路径经过目录链接时，工具清单照常返回（不读该目录），技能和 MCP 返回 400 并说明原因，不跟随链接。
 - 默认清单的 Claude 账号只读原始的 `accounts.active`，空值表示内置默认账号。不能用会回退的 `activeId()`；账号不存在、停用、隐藏或目录缺失时 MCP 为空，不换账号，因此可能与新会话实际回退到的账号短暂不一致。
 - 默认清单只反映全局停用项。不读按账号和项目保存的能力服务技能设置，不列隐私库工具，也不判断 CodeBuddy 网关账号的网页搜索限制。核心锁定工具和委派不受停用设置影响。MCP 只合并名称和来源，配置文件经 `guardedBytes` 读取，不查 PATH。
 - 应用资源解析器在 resources/application.ts，Codex 和 Pi 不读取 Claude 账号或项目 MCP。旧 resources/index.ts 独立保留原资源行为。五项 Agent 工具默认未注入，宿主须同时提供可信作用域、原生禁用证明和旧入口权限检查。当前模块不接管持久队列。

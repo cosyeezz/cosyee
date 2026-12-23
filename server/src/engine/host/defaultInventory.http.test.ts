@@ -18,7 +18,8 @@ const spawned = vi.hoisted(() => vi.fn());
 vi.mock('node:child_process', async importOriginal => {
   const real = await importOriginal<typeof import('node:child_process')>();
   const guard = (name: string) => (...args: unknown[]) => { spawned(name, args[0]); throw Error('不应启动进程'); };
-  return { ...real, spawn: guard('spawn'), execFile: guard('execFile'), fork: guard('fork') };
+  return { ...real, ...Object.fromEntries(['spawn', 'spawnSync', 'exec', 'execSync', 'execFile', 'execFileSync', 'fork']
+    .map(name => [name, guard(name)])) };
 });
 
 const token = 'ui-token', agentToken = 'agent-token';
@@ -267,9 +268,39 @@ it('链接、硬链接和越界的配置文件不打开目标', async () => {
   // 已授权的目录后来被换成链接，不能借此读到别处。
   fs.renameSync(s.two, s.two + '-moved');
   fs.symlinkSync(s.foreign, s.two, process.platform === 'win32' ? 'junction' : 'dir');
-  for (const kind of ['tools', 'skills', 'mcp'] as const) expect((await s.list(kind, s.two)).status).toBe(400);
+  await linked(s, s.two);
   fs.unlinkSync(s.two);
-  expect((await s.list('skills', s.two)).status).toBe(400);
+  for (const kind of ['tools', 'skills', 'mcp'] as const) {
+    const { status, body } = await s.list(kind, s.two);
+    expect(status).toBe(400);
+    expect(body.error.message).toBe('工作空间目录不存在或无法访问');
+  }
+});
+
+/** 工具清单不读目录，照常列出；技能和 MCP 说明拒绝原因，且没有打开链接目标里的文件。 */
+async function linked(s: Awaited<ReturnType<typeof setup>>, cwd: string) {
+  expect(await s.names('tools', cwd)).toEqual(await s.names('tools', s.one));
+  const opened = vi.spyOn(fs, 'openSync').mockClear();
+  for (const kind of ['skills', 'mcp'] as const) {
+    const { status, body } = await s.list(kind, cwd);
+    expect(status).toBe(400);
+    expect(body.error.message).toBe('工作空间路径经过目录链接，为安全不读取其中的技能和 MCP');
+  }
+  expect(opened).not.toHaveBeenCalled();
+  expect(s.registry).not.toHaveBeenCalled();
+  expect(spawned).not.toHaveBeenCalled();
+}
+
+it('上级目录是链接的工作空间同样只列工具', async () => {
+  const s = await setup();
+  const real = path.join(tmp, 'real-parent'), link = path.join(tmp, 'link-parent');
+  skill(path.join(real, 'ws', '.agents'), 'hidden', 'behind link');
+  fs.symlinkSync(real, link, process.platform === 'win32' ? 'junction' : 'dir');
+  const cwd = path.join(link, 'ws');
+  s.workspaces.add(cwd);
+  await linked(s, cwd);
+  // 真实路径没有单独加入列表，不因链接指向它而获得授权。
+  expect((await s.list('tools', path.join(real, 'ws'))).status).toBe(403);
 });
 
 it('越权范围、错误参数和代理令牌均被拒绝，且不启动引擎', async () => {
