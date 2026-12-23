@@ -140,6 +140,26 @@ it('不可用的引擎禁用并说明原因，目录外的保持可选，当前�
   expect(document.activeElement).toBe(first);
 });
 
+it('默认清单跟随工作空间及引擎变化，只有已支持写入的宿主读取默认策略', async () => {
+  http.mockImplementation(async url => Response.json(url.includes('/policy') ? {} : []));
+  const show = (type: string, cwd: string, writable = false) => render(
+    <EngineResources type={type} capabilities={capabilities} defaultCwd={cwd} defaultPolicyWritable={writable} />);
+  await show('pi', '/first');
+  for (const [type, cwd] of [['pi', '/second'], ['codex', '/second']]) {
+    http.mockClear();
+    await show(type, cwd);
+    expect(http.mock.calls).toHaveLength(3);
+    for (const [url] of http.mock.calls) {
+      const u = new URL(url, 'http://local');
+      expect(u.pathname).toContain(`/engines/${type}/`);
+      expect([...u.searchParams]).toEqual([['cwd', cwd]]);
+    }
+  }
+  await show('codex', '/second', true);
+  expect(http.mock.calls.filter(([url]) => url.includes('/policy'))).toHaveLength(1);
+  expect(host.textContent).toContain('引擎默认设置，对之后的会话生效');
+});
+
 it('草稿只有引擎默认，会话可切换范围，请求带对应范围', async () => {
   http.mockImplementation(async (url) => Response.json(url.includes('/policy') ? {} : []));
   await render(<EngineResources type="pi" capabilities={capabilities} />);
