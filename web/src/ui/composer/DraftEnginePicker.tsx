@@ -22,7 +22,7 @@ export function engineItems(engines?: EngineCatalog): readonly SegmentedItem<Eng
   return ENGINE_ITEMS.map(({ value, label }) => {
     const engine = engines.find((item) => item.type === value);
     if (!engine) return { value, label };
-    const title = engine.available ? engine.cliVersion && `${label} ${engine.cliVersion}` : reasonOf(engine);
+    const title = engine.available ? `${label} ${engine.cliVersion ?? '版本待检查'}` : reasonOf(engine);
     return { value, label: <span title={title || undefined}>{label}</span>, disabled: !engine.available };
   });
 }

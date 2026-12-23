@@ -39,6 +39,8 @@ export interface RegistryOptions extends ReplayOptions, PlacementOptions {
    * 真正打开会话时仍由驱动检查。
    */
   installed?: (type: EngineType) => Pick<DriverProbe, 'available' | 'reason' | 'cliVersion'>;
+  /** 打开本机会话时的探测结果，供宿主更新安装状态 */
+  onProbe?: (type: EngineType, probe: DriverProbe) => void;
 }
 
 const recoveryHint = '请在旧进程退出后重新打开会话继续。';

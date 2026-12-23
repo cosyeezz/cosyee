@@ -3,6 +3,7 @@ import { getProxyReadiness, waitProxyReady, onProxyRuntimeChange } from './proxy
 import { GenericDelegateBackend } from './engine/host/delegateBackend.js';
 import { bindLocalDelegates } from './engine/host/bindLocalDelegates.js';
 import { piPlacement } from './engine/host/piPlacement.js';
+import { CliFileWatch, cliFiles } from './engine/host/cliFiles.js';
 import type { LocalDualOptions } from './engine/host/localTypes.js';
 import type { DelegateBackend } from './delegate/backend.js';
 import { DualApplication } from './engine/host/application.js';
@@ -1311,8 +1312,15 @@ async function assembleServer(
       },
       installed: type => {
         if (!isDelegateBackendId(type)) return { available: false, reason: '引擎未注册' };
+        cliWatch.check(type);
         const { installed, version, unavailableReason } = environment[type];
         return { available: installed && !unavailableReason, reason: unavailableReason, cliVersion: version ?? undefined };
+      },
+      // 打开会话时本来就会探测，顺便补上因文件变化而作废的版本
+      onProbe: (type, { cliVersion }) => {
+        if (!isDelegateBackendId(type) || environment[type].version) return;
+        const version = cliVersion?.match(/\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?/)?.[0];
+        if (version) applyCli(type, true, version);
       },
       onEvent: (id, event) => engineUsage?.(id, event), routing: placement?.routing, piAdapter: localPi?.piAdapter ?? placement?.piAdapter,
       watchCodexAccounts(cb) { codexListeners.add(cb); return () => { codexListeners.delete(cb); }; },
@@ -2405,7 +2413,20 @@ async function assembleServer(
       syncingCli.delete(id);
     }
   };
-  for (const id of DELEGATE_BACKEND_IDS) syncCli(id);
+  // CLI 可能在应用外被安装、卸载或换了版本：查询时核对文件，变了就作废旧版本和旧的不可用原因
+  const cliWatch = new CliFileWatch(id => {
+    if (!accountsOpen()) return;
+    if (id === 'codex') {
+      codexBackend.clearIncompatible();
+      textCodexBackend.clearIncompatible();
+    }
+    if (id === 'dsh') dshNodeReason = null;
+    syncCli?.(id, true);
+  }, id => id === 'claude' && opts.claudePath ? [opts.claudePath] : cliFiles(id));
+  for (const id of DELEGATE_BACKEND_IDS) {
+    cliWatch.accept(id);
+    syncCli(id);
+  }
   let stopping: Promise<void> | null = null;
   const accountSnapshots: AccountService = new AccountService({
     db: accountDb, isOpen: accountsOpen, scheduler, sources, broadcast: msg => broadcastGlobal(msg),
@@ -2655,6 +2676,7 @@ async function assembleServer(
       if (!cached || cached.installed !== info.installed || cached.version !== info.version) return;
       // Claude 适配器以读到版本号判安装，读版本失败不能推翻明确的路径证据。
       const installed = info.installed || (id === 'claude' && environment.claude.installed);
+      cliWatch.accept(id);
       applyCli(id, installed, info.installed ? info.version : null);
     },
     onUpdated: (id) => {

@@ -121,12 +121,12 @@ it('MCP 读取失败写明是 MCP；会话没在运行时不算错误，刷新�
 
 it('不可用的引擎禁用并说明原因，目录外的保持可选，当前选中的不自动更换', async () => {
   const change = vi.fn();
-  const engines = [descriptor('claude', { cliVersion: '1.2.3' }), descriptor('pi', { available: false, reason: '未安装' })];
+  const engines = [descriptor('claude', { cliVersion: '1.2.3' }), descriptor('pi', { available: false, reason: '未安装' }), descriptor('codex')];
   await render(<DraftEnginePicker value="claude" onChange={change} engines={engines} />);
   expect(items().map((item) => [item.textContent, item.disabled])).toEqual([
     ['Claude', false], ['Agy', false], ['Pi', true], ['Codex', false],
   ]);
-  expect([...host.querySelectorAll('[title]')].map((el) => el.getAttribute('title'))).toEqual(['Claude 1.2.3', '未安装']);
+  expect([...host.querySelectorAll('[title]')].map((el) => el.getAttribute('title'))).toEqual(['Claude 1.2.3', '未安装', 'Codex 版本待检查']);
   expect(host.querySelector('[role=status]')).toBeNull();
   await render(<DraftEnginePicker value="pi" onChange={change} engines={engines} />);
   expect(host.querySelector('[role=status]')?.textContent).toBe('未安装');
