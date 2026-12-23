@@ -89,6 +89,9 @@ it('无默认账号不跟随项目根、技能子目录或插件链接，不回�
   fs.writeFileSync(path.join(home, '.claude.json'), JSON.stringify({ mcpServers: { private: { command: 'unused' } } }));
   const link = process.platform === 'win32' ? 'junction' : 'dir';
   fs.symlinkSync(target, path.join(local, 'alias'), link);
+  const fileAlias = path.join(local, 'file-alias');
+  fs.mkdirSync(fileAlias);
+  fs.symlinkSync(path.join(target, 'SKILL.md'), path.join(fileAlias, 'SKILL.md'), 'file');
   fs.symlinkSync(path.join(home, '.agents'), path.join(other, '.agents'), link);
   fs.symlinkSync(global, path.join(pluginDir, 'skills'), link);
   const original = fs.readdirSync;
