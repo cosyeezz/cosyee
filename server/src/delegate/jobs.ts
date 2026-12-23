@@ -1297,6 +1297,12 @@ export class DelegateJobs {
     return lines.join('\n');
   }
 
+  /** 仅供所属主会话压缩后恢复取结果入口，不重发通知、不改变已读状态。 */
+  unreadResultIds(sessionId: string): string[] {
+    if (sessionId !== this.o.sessionId) return [];
+    return Array.from(this.unread.keys()).filter(id => RESULT_RE.test(id));
+  }
+
   /** 等待所有已调度的持久化落盘完成（测试用） */
   flushPersist(): Promise<void> {
     if (this.persistTimer) {

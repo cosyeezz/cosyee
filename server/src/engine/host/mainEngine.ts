@@ -237,6 +237,7 @@ export function createV2MainEngine(options: V2MainOptions): V2MainEngine {
   /** 压缩后要带回的内容：纪要原文、接力重点、仍在跑的后台任务 */
   function contextText(record?: CompactionRecord): string {
     const focus = [record?.focus, record?.userFocus].filter(Boolean).join('\n');
+    const unread = engine === 'claude' ? init.delegateJobs?.unreadResultIds(sessionId) : undefined;
     return [
       init.decisions?.compactContext({ sessionId, phase: 'after' }) ?? '',
       focus && `【接力重点】\n${focus}`,
@@ -245,6 +246,7 @@ export function createV2MainEngine(options: V2MainOptions): V2MainEngine {
         ...(init.delegateJobs?.list() ?? []).filter(job => job.state === 'running' || job.state === 'resuming')
           .map(job => ({ id: job.conversationId, text: job.description })),
       ]),
+      unread?.length ? `【未读委派结果】用 delegate_result 读取：\n${unread.map(id => `result_id ${id}`).join('\n')}` : '',
     ].filter(Boolean).join('\n\n');
   }
   /** 把内容拼在正文前面。界面仍显示原文 */
