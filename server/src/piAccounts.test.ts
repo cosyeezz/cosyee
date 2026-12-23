@@ -671,7 +671,7 @@ describe('PiAccounts', () => {
 
 describe('HTTP /api/pi-accounts*', () => {
   it('列表 / API Key 登录 / 轮询 / 回答 / 取消 / 改名 / 切换 / 去重 / 移除', async () => {
-    const { acc, store, procs } = setup();
+    const { acc, store, procs, resetAccount } = setup();
     const workspaces = new Workspaces(store);
     const dots = new DotState(store);
     const sessions = new Sessions(dots);
@@ -706,7 +706,14 @@ describe('HTTP /api/pi-accounts*', () => {
       trash,
       pricing: { table: () => ({ source: 'builtin', fetchedAt: 0, models: [] }) },
     });
-    const srv = http.createServer((req, res) => void handler(req, res));
+    const upstream = Array.from({ length: 81 }, (_, i) => `remote-${i}`);
+    const srv = http.createServer((req, res) => {
+      if (req.url?.startsWith('/v1/models') && req.headers.authorization === 'Bearer test-pi-custom') {
+        res.end(JSON.stringify({ data: upstream.map(id => ({ id })) }));
+        return;
+      }
+      void handler(req, res);
+    });
     await new Promise<void>((r) => srv.listen(0, '127.0.0.1', () => r()));
     port = (srv.address() as AddressInfo).port;
     const base = `http://127.0.0.1:${port}`;
@@ -747,8 +754,26 @@ describe('HTTP /api/pi-accounts*', () => {
       await until(() => acc.getLogin(o.loginId).status === 'failed');
       procs[0]!.close(2);
 
+      const route = '/api/pi-accounts/models';
+      expect((await post(route, { id, action: 'read' })).status).toBe(400);
       expect((await post('/api/pi-accounts/remove', { id })).status).toBe(200);
       expect(acc.list().list).toEqual([]);
+
+      acc.startLogin({ method: 'custom', baseUrl: `${base}/v1`, apiKey: 'test-pi-custom', models: 'original' });
+      await until(() => acc.list().login?.status === 'done');
+      const custom = acc.list().list[0]!.id;
+      const request = (action: string, options = {}) => post(route, { id: custom, action, ...options });
+      expect((await request('delete')).status).toBe(400);
+      expect((await request('save', { range: 'specified', models: [] })).status).toBe(400);
+      expect((await request('save', { range: 'specified', models: ['valid', 'x'.repeat(201)] })).status).toBe(400);
+      expect(await (await request('preview')).json()).toMatchObject({ models: upstream });
+      expect(await (await request('read')).json()).toEqual({ range: 'specified', models: ['original'] });
+      resetAccount.mockClear();
+      expect(await (await request('save', { range: 'auto' })).json()).toEqual({ range: 'auto', models: upstream });
+      expect(resetAccount).toHaveBeenCalledWith(custom);
+      const selected = { range: 'specified', models: ['remote-80', 'manual'] };
+      expect(await (await request('save', selected)).json()).toEqual(selected);
+      expect(await (await request('read')).json()).toEqual(selected);
     } finally {
       await new Promise<void>((r) => srv.close(() => r()));
       pins.dispose();

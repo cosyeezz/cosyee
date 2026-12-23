@@ -3,6 +3,7 @@ import { normalizeEffortId, normalizeEffortList, type AccountList, type AccountS
 import { agyWindows, codebuddyWindows, codexWindows, creditBriefWindow, kiroWindows } from '../ui/sidebar/AccountQuota';
 import type { AvailQuota } from '../ui/header/accountAvail';
 import { claudeUsable } from '../ui/sidebar/accountParts';
+import { usePiModelVersions } from '../core/piModelVersions';
 import { accountLists } from '../core/accountView';
 import { api, type EngineId, type EngineInfo } from '../core/api';
 import { codexEfforts } from '../core/effort';
@@ -85,7 +86,7 @@ export function selectedAccount(data: EngineAccountList | null, id?: string | nu
   return entry && !entry.disabled && !data?.unknownLogin?.has(entry.id) && claudeUsable(entry, Date.now()) ? entry : undefined;
 }
 
-function engineList(engine: NativeEngine, snapshot: AccountSnapshot | null, data?: Lists[NativeEngine]): EngineAccountList | null {
+function engineList(engine: NativeEngine, snapshot: AccountSnapshot | null, data?: Lists[NativeEngine], versions?: ReadonlyMap<string, number>): EngineAccountList | null {
   if (!data || !snapshot) return null;
   const { list } = data;
   const modelKeys = new Map<string, string>();
@@ -94,7 +95,7 @@ function engineList(engine: NativeEngine, snapshot: AccountSnapshot | null, data
     if (row.family !== engine) continue;
     if (row.login.status === 'unknown') unknownLogin.add(row.id);
     if (!row.disabled && row.login.status === 'loggedIn') {
-      modelKeys.set(row.id, JSON.stringify([row.login.lastLoginAt, row.family === 'pi' ? row.provider : null]));
+      modelKeys.set(row.id, JSON.stringify([row.login.lastLoginAt, row.family === 'pi' ? [row.provider, versions?.get(row.id)] : null]));
     }
   }
   const quotas: NonNullable<EngineAccountList['quotas']> = Object.create(null);
@@ -149,7 +150,8 @@ export function useEngineAccountLists(snapshot: AccountSnapshot | null): EngineA
     [lists?.claude, lists?.codebuddy]);
   const agy = useMemo(() => engineList('agy', snapshot, lists?.agy), [lists?.agy]);
   const codex = useMemo(() => engineList('codex', snapshot, lists?.codex), [lists?.codex]);
-  const pi = useMemo(() => engineList('pi', snapshot, lists?.pi), [lists?.pi]);
+  const versions = usePiModelVersions();
+  const pi = useMemo(() => engineList('pi', snapshot, lists?.pi, versions), [lists?.pi, versions]);
   return useMemo(() => ({ claude, agy, codex, pi }), [claude, agy, codex, pi]);
 }
 
