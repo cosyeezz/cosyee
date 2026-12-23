@@ -1,5 +1,6 @@
 // 只在宿主机加载。队列、交付凭据和转录共用事务，流增量只进内存补发窗口。
 import { randomUUID } from 'node:crypto';
+import { existsSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import type { DatabaseSync, StatementSync } from 'node:sqlite';
 import type {
@@ -92,6 +93,22 @@ function saveFields(part: Exclude<SavePart, 'end'>) {
     case 'nativeStart': return ['paths', 'native'] as const;
     case 'switch': return ['paths', 'native', 'account'] as const;
     case 'requests': return ['requests'] as const;
+  }
+}
+
+/** 只读查一条会话记录。库不存在或打不开时返回 undefined，不建库、不升级、不启动引擎服务 */
+export function readRecord(file: string, id: string): RecordData | undefined {
+  if (!existsSync(file)) return;
+  let db: DatabaseSync | undefined;
+  try {
+    const sqlite: typeof import('node:sqlite') = createRequire(import.meta.url)('node:sqlite');
+    db = new sqlite.DatabaseSync(file, { readOnly: true });
+    const row = db.prepare('SELECT data FROM sessions WHERE id=?').get(id);
+    return row && JSON.parse(String(row.data));
+  } catch {
+    return;
+  } finally {
+    db?.close();
   }
 }
 
