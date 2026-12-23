@@ -12,10 +12,13 @@ const states: Record<EngineMcpInfo['state'], [string, 'ok' | 'warn' | 'danger' |
 };
 
 /** 只读：服务器的开关仍由原 MCP 小节管理。 */
-export function EngineMcpList({ type, scope }: { type: EngineType; scope: EngineScopeQuery }) {
+export function EngineMcpList({ type, scope, refreshKey }: {
+  type: EngineType; scope: EngineScopeQuery; refreshKey?: string | number;
+}) {
   const { machine, accountId, sessionId, cwd } = scope;
+  // 刷新只改变查询身份，沿用原作用域，不向服务端传额外参数。
   const load = useCallback((signal: AbortSignal) =>
-    engineApi.mcp(type, { machine, accountId, sessionId, cwd }, signal), [type, machine, accountId, sessionId, cwd]);
+    engineApi.mcp(type, { machine, accountId, sessionId, cwd }, signal), [type, machine, accountId, sessionId, cwd, refreshKey]);
   const { data, error, closed, missing, reload } = useEngineQuery(load);
   if (missing) return null;
   if (closed) return <NotRunning message="会话未启动或已结束，暂无 MCP 状态" refresh={reload} />;
