@@ -47,29 +47,46 @@ it('does not rebind stale releases, cross accounts, or return another session AP
   await expect(api(c.init.sessionId)).rejects.toMatchObject({ code: 'SESSION_CLOSED' });
 });
 
-it('uses live skill modes and advertises driver-owned cards only once', async () => {
-  const { c, r, resources, call, dir } = fixture();
+it.each(['codex', 'pi', 'agy'] as const)('uses live skill modes and advertises %s driver-owned cards only once', async engine => {
+  const { c, r, resources, call, dir } = fixture(engine);
   const native = join(dir, 'skills', 'native-only');
   mkdirSync(native, { recursive: true });
   writeFileSync(join(native, 'SKILL.md'), 'not discoverable');
   const root = join(r.cwd, '.agents', 'skills', 'demo');
   mkdirSync(root, { recursive: true });
-  writeFileSync(join(root, 'SKILL.md'), 'fixture ${CLAUDE_SKILL_DIR}');
+  writeFileSync(join(root, 'SKILL.md'), '---\ndescription: test-only\n---\nfixture ${CLAUDE_SKILL_DIR}');
   let mode = 'on';
   c.init.flagSettings = () => ({ skillOverrides: { demo: mode, 'native-only': 'on' } });
   const resolved = await resources.resolve(r);
   expect(resolved.systemPrompt).toContain('synthetic-peer');
   const names = resolved.resources.cosyeeTools.map(t => t.name);
-  for (const name of ['Skill', 'EnterPlanMode', 'ExitPlanMode', 'AskUserQuestion']) expect(names.filter(n => n === name)).toHaveLength(1);
+  for (const name of ['Skill', 'EnterPlanMode', 'ExitPlanMode', 'AskUserQuestion']) {
+    expect(names.filter(n => n === name)).toHaveLength(engine === 'agy' && name === 'AskUserQuestion' ? 0 : 1);
+  }
+  expect((await call('Skill', { skill: ' ' })).isError).toBe(true);
   expect((await call('Skill', { skill: 'native-only' })).isError).toBe(true);
   expect(await resources.skillContent!(r, 'native-only', 'user')).toBeNull();
-  expect(await call('Skill', { skill: 'demo' })).toMatchObject({ content: [{ text: expect.stringContaining('fixture') }] });
+  const base = root.replaceAll('\\', '/');
+  expect(await call('Skill', { skill: 'demo' })).toMatchObject({ content: [{ text: `Base directory for this skill: ${base}\n\nfixture ${base}` }] });
   mode = 'user-invocable-only';
   expect((await call('Skill', { skill: 'demo' })).isError).toBe(true);
   expect(await resources.skillContent!(r, 'demo', 'user')).not.toBeNull();
   mode = 'off';
   expect(await resources.skillContent!(r, 'demo', 'user')).toBeNull();
   await expect(call('AskUserQuestion')).rejects.toMatchObject({ code: 'UNSUPPORTED' });
+});
+
+it.each(['claude', 'codex', 'pi', 'agy'] as const)('removes interactive definitions and rejects direct %s calls when unattended', async engine => {
+  const { c, r, resources, call, off } = fixture(engine);
+  c.intent = vi.fn(async () => ({ outcome: 'confirmed' as const }));
+  const names = async (unattended: boolean) => (await resources.resolve({ ...r, unattended })).resources.cosyeeTools.map(t => t.name);
+  expect(await names(false)).toContain('confirm_intent');
+  const hidden = await names(true);
+  for (const name of ['EnterPlanMode', 'ExitPlanMode', 'AskUserQuestion', 'confirm_intent']) expect(hidden).not.toContain(name);
+  await expect(call('confirm_intent', { understanding: '不可弹窗' })).rejects.toMatchObject({ code: 'UNSUPPORTED' });
+  expect(c.intent).not.toHaveBeenCalled();
+  expect(await names(false)).toContain('confirm_intent');
+  off();
 });
 
 it('loads only trusted MCP servers; session cannot add one', async () => {
@@ -141,7 +158,7 @@ it('keeps decisions and compaction on the main thread and delegates read-only in
   expect(job).toHaveBeenCalledWith('delegate_agents', {}, expect.objectContaining({ readOnly: true }), '', expect.any(AbortSignal));
 });
 
-it.each(['codex', 'pi'] as const)('gives parallel %s delegations distinct local controls when no native id is available', async engine => {
+it.each(['codex', 'pi', 'agy'] as const)('gives parallel %s delegations distinct local controls when no native id is available', async engine => {
   const { c, r, resources, callTool, off } = fixture(engine);
   const handles: string[] = [];
   c.init.delegateJobs = {
@@ -160,6 +177,30 @@ it.each(['codex', 'pi'] as const)('gives parallel %s delegations distinct local 
     await dispatch('native-call');
     expect(handles[2]).toBe('native-call');
   } finally { off(); }
+});
+
+it.each(['confirmed', 'corrected', 'timeout', 'cancelled'] as const)('routes %s through the production intent handler', async outcome => {
+  const { c, r, resources, callTool, off } = fixture('agy');
+  const intent = vi.fn(async () => ({ outcome, text: '换工作区' }));
+  c.intent = intent;
+  await resources.resolve(r);
+  const send = (understanding: string, subagent = false) => callTool({ sessionId: c.init.sessionId, toolUseId: 'use',
+    name: 'confirm_intent', args: { understanding }, subagent });
+  expect(await send('', true)).toMatchObject({ isError: true, content: [{ text: expect.stringContaining('子代理') }] });
+  expect(await send(' ')).toMatchObject({ isError: true, content: [{ text: expect.stringContaining('不能为空') }] });
+  expect(intent).not.toHaveBeenCalled();
+  expect(await send('  需求  ')).toMatchObject({ content: [{ text: expect.stringMatching(new RegExp(`^${outcome}：`)) }] });
+  expect(intent.mock.calls).toEqual([['需求', 'use', expect.any(AbortSignal)]]);
+  off();
+});
+
+it('rejects prototype keys and unregistered tools before any session delivery', async () => {
+  const { c, r, resources, call } = fixture('pi');
+  await resources.resolve(r);
+  for (const name of ['constructor', '__proto__', 'toString', 'missing']) {
+    await expect(call(name)).rejects.toMatchObject({ code: 'UNSUPPORTED' });
+  }
+  expect(c.init.sessionSend).not.toHaveBeenCalled();
 });
 
 it('aborts one intent without touching another and closes remaining waits on release', async () => {

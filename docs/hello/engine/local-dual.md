@@ -32,6 +32,8 @@ A5 接线前：`engine/host/oneshotRunner.ts` 注入 candidates 后沿用旧候�
 - Agy 主会话历史走宿主投影。`mainEngine.ts` 与 `consumers/compaction.ts` 在压缩前保存原生编号；中断恢复时，编号变化且有待消费摘要才认定完成，编号未变可重试，证据不明停止自动重试。有运行中后台命令时不手动压缩。
 - 本机能力服务与注册中心同属当前服务。Manager 将实际账号、环境、工作区与会话绑定后，才交给 [能力目录](capabilities.md)。打开静态管理页不能启动对话进程。装配、适配器及其会话兼容层保持冻结，普通工具与技能检查不改变双引擎验收结论。
 - claude/manager.ts 保留原订阅、账号租约、目录、配置、工具策略和回执处理。engine/host/application.ts 持有会话实例，mainEngine.ts 消费公开 EngineSession 的快照和事件，assemble.ts 注册适配器，localProcess.ts 启动 CLI。单独的旧 Runner 或 CodexPool 测试不能证明这条路径可用。
+- 宿主工具统一走 appTools.ts，不再保留单独的工具路由与技能处理器。Claude 用原生技能、提问及计划；Codex、Pi、Agy 按各自目录注入，Agy 提问仍由原生处理。无人值守时不下发提问、意图或计划工具。Claude 子代理调用主会话专用工具时，SDK 门禁先拒绝，外部仅收到脱敏错误。
+- mainEngine.ts 按请求编号合并旧问题、计划卡与引擎请求。旧卡恢复为 stale，答复转为固定消息编号的续跑消息；意图与压缩选择不写入旧卡文件。重启和双击回归见 mainCompaction.test.ts。
 - appTools.ts 调用时复核会话、账号、目录、曝光范围和实时禁用。appResources.ts 读取提示词、技能和工具定义。ApplicationPlugins 在服务启动时准备内置文件，仅在同一同步渲染中复用已成功的资源扫描。使用时检查浏览器文档。资源、程序路径变更或部分失败后重新渲染。账号和权限每次单独判定。
 
 ## 踩坑

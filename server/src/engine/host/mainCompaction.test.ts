@@ -3,6 +3,7 @@ import { basename, join } from 'node:path';
 import { afterEach, expect, it, vi } from 'vitest';
 import type { CompressionProgress, EngineCompaction } from '@cosyee/shared';
 import type { RunnerInit, TurnEndInfo } from '../../claude/runner.js';
+import { PromptStore } from '../../claude/promptStore.js';
 import type { DriverEvent } from '../contract.js';
 import { fixture } from '../runtime/fake-adapter.js';
 import { createV2MainEngine } from './mainEngine.js';
@@ -18,7 +19,7 @@ const done: Compact = emit => { emit(event('running')); emit(event('done')); };
 const failed: Compact = emit => { emit(event('running')); emit(event('failed')); };
 
 /** 真运行时加模拟驱动。同一个 database 再开一次就是重启 */
-async function open(o: { database?: string; compact?: Compact; compacted?: boolean; notes?: string; agy?: boolean } = {}) {
+async function open(o: { database?: string; compact?: Compact; compacted?: boolean; notes?: string; agy?: boolean; promptStore?: PromptStore } = {}) {
   const database = o.database ?? join(process.env.COSYEE_HOME!, randomUUID() + '.sqlite');
   const f = fixture(true, { database });
   const { store } = f.registry;
@@ -40,7 +41,7 @@ async function open(o: { database?: string; compact?: Compact; compacted?: boole
   const ends: TurnEndInfo[] = [], shown: string[] = [], progress: CompressionProgress[] = [];
   const main = createV2MainEngine({
     engine: o.agy ? 'agy' : f.type as 'pi', accountId: 'a', nativeId: () => undefined,
-    init: { sessionId, cwd: '/work', config, decisions: {
+    init: { sessionId, cwd: '/work', config, promptStore: o.promptStore, decisions: {
       compactContext: ({ phase }: { phase: string }) => (phase === 'before' ? '整理提示' : o.notes ?? '【纪要】选甲'), resetCycle() {},
     }, hooks: {
       onStatus() {}, onExit() {}, onSettings() {}, onTurnEnd: (info: TurnEndInfo) => ends.push(info),
@@ -62,6 +63,29 @@ async function open(o: { database?: string; compact?: Compact; compacted?: boole
   const phase = (expected: string) => expect.poll(() => progress.at(-1)?.phase, { timeout: 3000 }).toBe(expected);
   return { f, main, compact, ends, shown, progress, asked, phase, stop, database, sessionId, record: () => store.readCompaction(sessionId) };
 }
+
+it.each(['question', 'plan'] as const)('重启恢复旧 %s 卡，双击只续跑一次，再次重启不复现', async kind => {
+  const dir = join(process.env.COSYEE_HOME!, 'cosyee-prompts-' + randomUUID());
+  const first = await open({ agy: true });
+  const { database, sessionId } = first;
+  await first.stop();
+  const id = randomUUID();
+  const input = kind === 'plan' ? { plan: '执行方案' } : { questions: [{ question: '选择', options: [{ label: '甲' }] }] };
+  new PromptStore(dir).write(sessionId, { prompts: [{ id, kind, input, createdAt: 100 }], notes: [] });
+  const promptStore = new PromptStore(dir);
+  const h = await open({ agy: true, database, promptStore });
+  expect(h.main.promptItems()).toMatchObject([{ id, kind, stale: true }]);
+  const reply = kind === 'plan' ? { kind: 'approve' as const } : { kind: 'answer' as const, answers: { 选择: '甲' } };
+  expect(h.main.reply(id, reply)).toBe(true);
+  expect(h.main.reply(id, reply)).toBe(false);
+  await expect.poll(h.asked).toEqual([kind === 'plan' ? '批准计划' : '{"选择":"甲"}']);
+  await expect.poll(() => promptStore.read(sessionId).prompts).toEqual([]);
+  await h.stop();
+  const again = await open({ agy: true, database, promptStore: new PromptStore(dir) });
+  expect(again.main.promptItems()).toEqual([]);
+  expect(again.main.reply(id, reply)).toBe(false);
+  expect(again.asked()).toEqual([]);
+});
 
 it('手动压缩：整理一轮再压缩，期间的消息按序暂存，第一条带回纪要，界面仍显示原文', async () => {
   const h = await open();

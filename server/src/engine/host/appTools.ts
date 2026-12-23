@@ -323,20 +323,20 @@ export function createAppTools(options: AppToolOptions = {}) {
         if (!init.capabilities || call.subagent) break;
         return text(await searchText(init.capabilities, args, signal));
       case 'Skill': {
-        if (c.engine !== 'codex' || typeof args.skill !== 'string') break;
+        if (c.engine === 'claude' || typeof args.skill !== 'string' || !args.skill.trim()) return text('技能不存在或未启用', true);
         if (init.capabilities) {
           if (call.subagent) break;
           return text(documentText(init.capabilities, args));
         }
         const hit = await resources.skillContent!(request, args.skill, 'model');
-        return hit ? text(`Base directory for this skill: ${hit.dir}\n\n${hit.body}`) : text('技能不存在或未启用', true);
+        return hit ? text(`Base directory for this skill: ${hit.dir.replaceAll('\\', '/')}\n\n${hit.body}`) : text('技能不存在或未启用', true);
       }
       case 'delegate': case 'delegate_send': case 'delegate_stop': case 'delegate_result': case 'delegate_agents': {
         if (!init.delegateJobs) break;
         const config = c.config?.() ?? init.config;
         const parent = request.permissionMode === 'plan' ? { ...config, permissionMode: 'plan' as const } : config;
         // Local stop handle for the delegates list only. Never synthesize a native tool event.
-        const controlId = (c.engine === 'codex' || c.engine === 'pi') && name === 'delegate' && !(typeof toolUseId === 'string' && toolUseId.trim())
+        const controlId = c.engine !== 'claude' && name === 'delegate' && !(typeof toolUseId === 'string' && toolUseId.trim())
           ? 'host-delegate-' + randomUUID() : toolUseId ?? '';
         return await init.delegateJobs.callTool(name, args, appDelegateContext(init, parent), controlId, signal) as CosyeeToolResult;
       }
