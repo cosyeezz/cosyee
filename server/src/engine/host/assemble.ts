@@ -213,14 +213,15 @@ export function createLocalDualRuntime(o: LocalDualOptions): LocalDualRuntime {
   /** 首条消息发出时崩溃，原生编号和原生文件可能只留下一个。按文件是否存在对齐，否则续接和新建都会被引擎拒绝。 */
   async function align(c: LocalDualContext, row: RecordData | undefined) {
     if (!row || row.kind !== 'chat' || row.ephemeral || !store.firstTurn(row.sessionId)) return row;
-    checkRecord(c, row);
     const { type } = row.account;
     const file = await recordFile(row).catch(() => undefined);
     const native = file === null ? undefined
       : file && type === 'claude' ? { kind: 'claude' as const, id: row.native?.id ?? row.sessionId } : row.native;
+    // 调用方也是按文件是否存在给的编号，要拿对齐后的结果核对。
+    checkRecord(native ? c : { ...c, nativeId: undefined }, { ...row, native });
+    if (!native) c.nativeId = undefined;
     if (native?.id === row.native?.id) return row;
     if (!store.save({ ...row, native }, row, 'nativeStart')) throw conflict();
-    if (!native) c.nativeId = undefined;
     return store.get(row.sessionId);
   }
   function checkRecord(c: LocalDualContext, row: RecordData | undefined) {

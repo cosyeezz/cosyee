@@ -554,6 +554,8 @@ export function createV2MainEngine(options: V2MainOptions): V2MainEngine {
       if (extra) input = carry(input, record, extra, text);
       const result = await s.send(input);
       if (result.state !== 'duplicate') sent();
+      // 前一条还没结清时只排队不开轮，不会再有状态事件。
+      if (!closing && status === 'starting' && result.state === 'queued' && s instanceof Session && !s.busy) change('idle');
     }).catch(error => {
       if (carrier === id) carrier = undefined;
       options.onSendFailed?.(id, error);
