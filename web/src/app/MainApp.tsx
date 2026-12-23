@@ -53,6 +53,7 @@ import { COSYEE_MCP_SERVER } from '../ui/context/tools';
 import { canUse } from '../engine/EngineDisplay';
 import { EngineResources, EngineSessionPanel } from '../engine/EngineSessionPanel';
 import { useEngineCatalog, useEngineSession } from '../engine/queries';
+import { useMcpRefreshKey } from '../engine/useMcpRefreshKey';
 import { settingChanges, useSessionConfigure } from '../engine/useSessionConfigure';
 import { useDecisionsSync } from './useDecisionsSync';
 import { useDecisions } from '../core/decisions';
@@ -1651,6 +1652,8 @@ export function MainApp() {
   const engineView = engineSession.data;
   // 回合结束后重读会话：出口、能力可能在运行中变化，新会话也要等首条消息后才有记录
   const reloadEngineSession = engineSession.reload;
+  const { key: mcpRefreshKey, touch: touchMcp } = useMcpRefreshKey(activeSessionId, running,
+    view?.id === activeSessionId ? view?.conv.meta.mcpServers : undefined);
   const engineRun = useRef({ id: activeSessionId, running });
   useEffect(() => {
     const last = engineRun.current;
@@ -2440,12 +2443,16 @@ export function MainApp() {
 
   // ───────────── 上下文面板 ─────────────
 
-  const refreshContext = useCallback((opts?: { background?: boolean }) => {
+  /** auto：打开会话时的自动采集，MCP 列表此时本来就会读取，不再重查 */
+  const refreshContext = useCallback((opts?: { background?: boolean; auto?: boolean }) => {
     if (!sel || (!current && !sel.fresh)) return;
     const id = sel.id;
     setCtxLoading(true);
     api.refreshContext(id, sel.cwd, isDraft(sel))
-      .then((u) => { if (u) patch((v) => { if (v.id === id) v.context = u; }); })
+      .then((u) => {
+        if (u) patch((v) => { if (v.id === id) v.context = u; });
+        if (!opts?.auto) touchMcp(id);
+      })
       .catch((e) => {
         if (opts?.background && isTransientDisconnectError(e, wsConnectedRef.current)) {
           if (ctxAutoTried.current === id) ctxAutoTried.current = null;
@@ -2454,7 +2461,7 @@ export function MainApp() {
         flash(`刷新上下文失败：${errText(e)}`);
       })
       .finally(() => setCtxLoading(false));
-  }, [sel, current, patch, flash]);
+  }, [sel, current, patch, flash, touchMcp]);
   const onRefreshContext = useCallback(() => refreshContext(), [refreshContext]);
 
   // 所有会话的工具累计调用次数：换会话、一轮结束（记录有新增）时重新取；服务端是增量扫描，开销很小。
@@ -2878,7 +2885,7 @@ export function MainApp() {
     if ((!sel.fresh && !current) || view?.id !== sel.id || !view.contextChecked || view.context) return;
     if (ctxAutoTried.current === sel.id) return;
     ctxAutoTried.current = sel.id;
-    refreshContext({ background: true });
+    refreshContext({ background: true, auto: true });
   }, [sel, current, view, refreshContext]);
 
   // 仅使用当前本机会话返回的文档版本；有范围策略的行等待后端回传实际状态。
@@ -3073,17 +3080,21 @@ export function MainApp() {
   const showEngineMcp = !!overlayUsage && !overlayUsage.mcpServers?.some((s) => s.name !== COSYEE_MCP_SERVER);
   const enginePanel = useMemo(
     () => (engineOn && activeSessionId ? (
-      <EngineSessionPanel key={activeSessionId} showMcp={showEngineMcp}
+      <EngineSessionPanel key={activeSessionId} showMcp={showEngineMcp} refreshKey={mcpRefreshKey}
         session={{ data: engineView, error: engineError, missing: engineMissing, reload: reloadEngineSession }} />
     ) : undefined),
-    [engineOn, activeSessionId, showEngineMcp, engineView, engineError, engineMissing, reloadEngineSession],
+    [engineOn, activeSessionId, showEngineMcp, mcpRefreshKey, engineView, engineError, engineMissing, reloadEngineSession],
   );
   const engineDefaults = engineCatalog?.find((item) => item.type === engine)?.capabilities ?? engineView?.capabilities;
+  const onResourcesSaved = useCallback(() => {
+    reloadEngineSession();
+    if (activeSessionId) touchMcp(activeSessionId);
+  }, [reloadEngineSession, touchMcp, activeSessionId]);
   const resourcePanel = useMemo(
     () => (engineOn && engineDefaults && (engineView || !engineLoading) ? (
-      <EngineResources key={sel?.id} type={engine} defaultCwd={cwd ?? undefined} capabilities={engineDefaults} view={engineView} onSaved={reloadEngineSession} />
+      <EngineResources key={sel?.id} type={engine} defaultCwd={cwd ?? undefined} capabilities={engineDefaults} view={engineView} onSaved={onResourcesSaved} />
     ) : undefined),
-    [engineOn, engineDefaults, engineView, engineLoading, sel?.id, engine, cwd, reloadEngineSession],
+    [engineOn, engineDefaults, engineView, engineLoading, sel?.id, engine, cwd, onResourcesSaved],
   );
   const onCommitToolDraft = useCallback((apply: 'new' | 'live' | 'session') => {
     void toolDraft.commit(apply).catch(() => {});
@@ -3099,10 +3110,13 @@ export function MainApp() {
     const id = sel.id;
     setMcpBusy(server);
     api.toggleMcp(id, server, enabled, sel.cwd, isDraft(sel))
-      .then((u) => { if (u) patch((v) => { if (v.id === id) v.context = u; }); })
+      .then((u) => {
+        if (u) patch((v) => { if (v.id === id) v.context = u; });
+        touchMcp(id);
+      })
       .catch((e) => flash(`${enabled ? '启用' : '停用'} MCP 失败：${errText(e)}`))
       .finally(() => setMcpBusy(null));
-  }, [sel, current, mcpBusy, patch, flash]);
+  }, [sel, current, mcpBusy, patch, flash, touchMcp]);
 
   // 自动压缩窗口（全局）：乐观更新显示值；运行中的会话由服务端重新采集后推送新的触发点
   const setCompactWindow = useCallback((w: number | null) => {
