@@ -9,6 +9,7 @@ import type { DelegateBackend } from './delegate/backend.js';
 import { DualApplication } from './engine/host/application.js';
 import { configuredClaudeAccount, createDefaultInventory } from './engine/host/defaultInventory.js';
 import type { UsageLedgerOptions } from './engine/host/usageLedger.js';
+import { ledgerAccountKind } from './engine/host/ledgerAccountKind.js';
 import type { RegistryOptions } from './engine/runtime/index.js';
 import { bootFeatures, featureApi } from './features.js';
 import { ApplicationPlugins } from './engine/host/applicationPlugins.js';
@@ -1211,17 +1212,9 @@ async function assembleServer(
       kirocli: createAcpRunner,
     }), pin);
   };
-  /** 只认查得到的账号。查不到不猜计费类型，账本会等下次再核对。 */
-  const ledgerAccountKind: UsageLedgerOptions['accountKind'] = ({ type, accountId: id }) => {
-    if (type === 'codex') return codexAccounts?.accountFor(id) ? codexAccounts.accountKind(id) : undefined;
-    if (type === 'pi') return piAccounts?.accountFor(id) ? piAccounts.accountKind(id) : undefined;
-    if (type === 'agy' || type === 'codebuddy' || type === 'dsh' || type === 'kirocli') {
-      if (!executionTarget(type, id)) return undefined;
-      return type === 'dsh' ? 'api' : type === 'kirocli' ? 'kiro' : 'subscription';
-    }
-    if (type !== 'claude' || !accounts || accounts.dirFor(id) === undefined) return undefined;
-    return accounts.isKiro(id) ? 'kiro' : accounts.isApi(id) ? 'api' : 'subscription';
-  };
+  const accountKind: UsageLedgerOptions['accountKind'] = ({ type, accountId: id }) => ledgerAccountKind(type, id, {
+    claude: accounts, codex: codexAccounts, pi: piAccounts, known: (engine, account) => !!executionTarget(engine, account),
+  });
   const translateEngine = new TranslateEngine({
     factory: makeTextFactory(acpTranslate),
     onState: (state) => broadcastGlobal({ t: 'translate.state', state }),
@@ -2519,7 +2512,7 @@ async function assembleServer(
   if (dual && books.engine) {
     engineUsage = books.engine({
       registry: () => dual.local.registry,
-      accountKind: ledgerAccountKind,
+      accountKind,
       // Claude 主会话由帧采集记账：引擎事件里没有内部请求、快速模式和额度。
       skip: s => s.type === 'claude' && s.kind === 'chat',
     }).onEvent;
