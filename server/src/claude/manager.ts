@@ -5568,7 +5568,7 @@ export class Manager {
           capabilities?.endTurn();
           if (isV2(runner) && this.runners.get(id) === runner) this.refreshDecisions(id, info);
           this.onRunnerTurnEnd(id, runner, cwd, info);
-          this.handoffTurnEnded(id, runner);
+          this.handoffTurnEnded(id, runner, info);
         },
         onStopped: (ev) => {
           const cur = this.runners.get(id);
@@ -8854,7 +8854,7 @@ export class Manager {
     return true;
   }
 
-  private handoffTurnEnded(id: string, runner: MainEngine): void {
+  private handoffTurnEnded(id: string, runner: MainEngine, info?: TurnEndInfo): void {
     const active = this.activeHandoffs.get(id);
     if (!active) return;
     active.wake?.();
@@ -8862,7 +8862,8 @@ export class Manager {
     active.writerEnded = true;
     if (active.info.state === 'done') this.endHandoff(id, active, active.info);
     else if (!active.sending && active.pending) {
-      this.failHandoff(id, active, '整理轮已结束，未发送交接说明');
+      this.failHandoff(id, active, info?.interrupted ? '交接整理已取消' :
+        info?.failureReason || '整理轮已结束，未发送交接说明');
     }
     // 信箱可能还在投递。只有实际新建成功才确认委派结果并发送 done。
   }

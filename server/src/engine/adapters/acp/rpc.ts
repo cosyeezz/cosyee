@@ -40,6 +40,7 @@ interface Pending {
   resolve(value: Json): void;
   reject(error: EngineFault): void;
   timer: NodeJS.Timeout;
+  extend?: () => void;
 }
 
 /** ACP 与 Pi 都按行传 JSON。反向请求不能卡住 stdout 的读取。 */
@@ -115,7 +116,12 @@ export class Rpc {
       this.pending.delete(id);
       if (m.error || m.success === false) p.reject(cliError(m.error));
       else p.resolve((this.pi ? m.data : m.result) ?? {});
-    } else this.event?.(m);
+    } else {
+      if (this.pi && m.type === 'compaction_start' && m.reason !== 'manual') {
+        for (const p of this.pending.values()) p.extend?.();
+      }
+      this.event?.(m);
+    }
   }
 
   private async answer({ id, method, params }: Json) {
@@ -158,14 +164,20 @@ export class Rpc {
     this.write({ jsonrpc: '2.0', method, params });
   }
 
-  request(method: string, params: Json = {}, ms = RPC_REQUEST_MS, messageId?: string) {
+  request(method: string, params: Json = {}, ms = RPC_REQUEST_MS, messageId?: string, preflightMs?: number) {
     const id = String(++this.seq) + (messageId ? ':' + messageId : '');
     const result = new Promise<Json>((resolve, reject) => {
-      const timer = setTimeout(() => {
+      const arm = (delay: number) => setTimeout(() => {
         this.pending.delete(id);
         reject(fault('TIMEOUT', '等待 CLI 响应超时'));
-      }, ms);
-      this.pending.set(id, { resolve, reject, timer });
+      }, delay);
+      const timer = arm(ms);
+      // Pi 的 prompt 回执晚于开轮前压缩。只展期一次，重复的压缩事件不能无限续期。
+      const extend = this.pi && method === 'prompt' && preflightMs && preflightMs > ms ? () => {
+        clearTimeout(timer);
+        this.pending.set(id, { resolve, reject, timer: arm(preflightMs) });
+      } : undefined;
+      this.pending.set(id, { resolve, reject, timer, extend });
     });
     try {
       this.write(this.pi ? { type: method, id, ...params } : { jsonrpc: '2.0', id, method, params });
