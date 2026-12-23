@@ -16,6 +16,13 @@ it('resolves Pi from live ownership without forwarding unrelated credentials', (
   expect(result).not.toHaveProperty('CODEX_HOME');
 });
 
+it('核对归属后，子进程用发起会话、任务号和浏览器标识', () => {
+  const identity = { COSYEE_TASK_ID: 'dlg_1', COSYEE_BROWSER_CALLER: 'dlg_1' };
+  const result = piEnvironment(site, owner, command, args, { cwd, env: { ...env, ...identity, COSYEE_PI_PARENT_SESSION: 'parent' } });
+  expect(result).toMatchObject({ ...identity, COSYEE_SESSION_ID: 'parent' });
+  expect(result).not.toHaveProperty('COSYEE_PI_PARENT_SESSION');
+});
+
 afterEach(() => vi.unstubAllEnvs());
 it('保留代理与用户目录，不带入服务端的密钥和内部变量', () => {
   const kept = { HTTPS_PROXY: 'http://127.0.0.1:1', NODE_USE_ENV_PROXY: '1', USERPROFILE: cwd, APPDATA: cwd };

@@ -16,6 +16,7 @@ import {
   PI_RELOAD_MODELS_COMMAND, readPiCapabilitiesFromDir, supportedPiLevels,
   type PiCapabilityMap,
 } from '../../../delegate/piLevels.js';
+import { identityEnv } from '../codex/common/resources.js';
 import { PLAN_MCP_DENIED } from '../../resources/planMcp.js';
 import { shorten } from '../../shared/toolOutput.js';
 import { extension } from './extension.js';
@@ -181,7 +182,10 @@ class PiSession extends Session {
         ],
       };
     };
-    Object.assign(env, { COSYEE_SESSION_ID: s.sessionId, COSYEE_PI_PIPE: this.bridge.pipe,
+    // 宿主按本会话编号核对启动归属，核对后再换成发起会话。
+    const identity = identityEnv(s);
+    Object.assign(env, identity, { COSYEE_SESSION_ID: s.sessionId, COSYEE_PI_PARENT_SESSION: identity.COSYEE_SESSION_ID,
+      COSYEE_PI_PIPE: this.bridge.pipe,
       COSYEE_PI_RELOAD_MARKER: reloadMarker,
       COSYEE_PI_CANONICAL_TOOLS: JSON.stringify([...Object.keys(native), ...this.bridge.tools.map(t => t.name)]),
       COSYEE_PI_BOOT_ACTIVE_NATIVE: JSON.stringify(active) });
