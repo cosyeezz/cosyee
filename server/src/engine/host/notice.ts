@@ -1,4 +1,7 @@
 import type { SendMode } from '@cosyee/shared';
+import type { NoticeSender } from '../../scheduler/notify.js';
+
+export type { NoticeSender };
 
 export type NoticeDeliveryResult = 'ok' | 'not_found';
 
@@ -20,10 +23,6 @@ export interface NoticeDeps {
   mode?: SendMode;
   /** 失败日志；缺省 console.warn，格式与旧 Manager.sendNotice 对齐。 */
   warn?: (message: string, error: unknown) => void;
-}
-
-export interface NoticeSender {
-  sendNotice(sessionId: string, text: string, fallbackCwd?: string): Promise<boolean>;
 }
 
 function defaultWarn(message: string, error: unknown): void {

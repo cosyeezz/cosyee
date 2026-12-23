@@ -1,4 +1,4 @@
-import type { EngineType } from '@cosyee/shared';
+import type { EngineType, ScheduleTaskPayload } from '@cosyee/shared';
 import type { AgentReport, ExecutionResult } from '../../scheduler/judge.js';
 import type { EngineRegistry } from '../contract.js';
 import {
@@ -6,6 +6,7 @@ import {
   type AutomationPayload,
   type AutomationRun,
 } from '../consumers/automation.js';
+import { fitEffort } from './oneshotRunner.js';
 
 export type AgentPayload = AutomationPayload;
 export type AgentRun = AutomationRun;
@@ -15,7 +16,7 @@ export type DefaultEffortResolver = (backend: EngineType) => string | undefined;
 /**
  * 旧执行器的默认思考强度，仅作为历史兼容的默认解析器。
  * - claude：'low'
- * - 旧委派后端：'none'
+ * - 旧委派后端：'none'；codex 不传，用模型自己的默认强度
  * - kirocli 没有思考强度能力（旧驱动也忽略该字段），未传 effort 时不指定
  * - 其他新引擎：不猜值，交给引擎自己的默认模型强度；避免被新层以 UNSUPPORTED 拒绝
  *
@@ -24,7 +25,6 @@ export type DefaultEffortResolver = (backend: EngineType) => string | undefined;
 const LEGACY_DEFAULT_EFFORTS: Readonly<Record<string, string>> = {
   claude: 'low',
   agy: 'none',
-  codex: 'none',
   codebuddy: 'none',
   dsh: 'none',
   pi: 'none',
@@ -62,4 +62,57 @@ export async function executeAgent(
     toolkitCommand: deps.toolkitCommand,
   });
   return mergeAgentReport(result, deps.report?.(run.id));
+}
+
+type ScheduledPayload = Extract<ScheduleTaskPayload, { kind: 'agent' }>;
+
+export interface ScheduledAgentOptions {
+  /** 不要传 report：回报由调度服务合并，这里再合并会做两遍 */
+  engine: Omit<AgentDeps, 'report'>;
+  /** 该引擎的新会话是否走新引擎 */
+  supports(backend: EngineType): boolean;
+  /** 新库里有这个会话，且用途是自动化 */
+  owns(sessionId: string): boolean;
+  /** 旧执行器，处理还没接入新引擎的类型和旧会话 */
+  legacy?: (payload: ScheduledPayload, run: AgentRun) => Promise<ExecutionResult>;
+  /** 新会话未指定模型时用的账号默认模型 */
+  defaultModel?: (backend: EngineType, accountId: string | undefined) => string | undefined;
+}
+
+/**
+ * 定时任务的执行器分派，签名与 scheduler/tasks.ts 的 runAgent 一致。
+ * 按会话归属选定一条后不再改走另一条：失败时可能已经投递过，换一条会让同一次任务执行两遍。
+ */
+export function createScheduledAgent(options: ScheduledAgentOptions) {
+  const { engine, supports, owns, legacy, defaultModel } = options;
+  const { registry } = engine;
+  const defaultEffort = engine.defaultEffort ?? legacyDefaultEffort;
+
+  /** 新层会拒绝模型不支持的强度，旧执行器则忽略或就近取档，这里先调整。读不到会话或模型时交给执行器报错。 */
+  async function effortFor(payload: ScheduledPayload, reuse: string | undefined) {
+    const { backend, effort } = payload;
+    const fallback = defaultEffort(backend);
+    if (!effort && !fallback) return;
+    try {
+      const info = reuse ? await (await registry.session(reuse)).info() : undefined;
+      return await fitEffort(registry, await registry.get(backend), info?.account.accountId ?? payload.account,
+        payload.model || info?.model, effort, fallback);
+    } catch { return effort; }
+  }
+
+  return async (payload: ScheduledPayload, run: AgentRun): Promise<ExecutionResult> => {
+    const reuse = payload.session === 'reuse' ? payload.sessionId : undefined;
+    if (!(reuse ? owns(reuse) : supports(payload.backend))) {
+      return legacy ? legacy(payload, run) : {
+        status: 'fail', sessionId: reuse,
+        summary: reuse ? '任务绑定的旧会话已不能继续，请把任务改为新建会话' : '该引擎暂不支持定时任务',
+      };
+    }
+    run.signal.throwIfAborted();
+    const model = payload.model || (reuse ? undefined : defaultModel?.(payload.backend, payload.account || undefined));
+    const input = { ...payload, model, account: payload.account || undefined };
+    const effort = await effortFor(input, reuse);
+    run.signal.throwIfAborted();
+    return executeAgent({ ...input, effort }, run, { registry, toolkitCommand: engine.toolkitCommand, defaultEffort: () => undefined });
+  };
 }

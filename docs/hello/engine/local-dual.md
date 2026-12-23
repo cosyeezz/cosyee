@@ -22,6 +22,8 @@ paths:
 
 本页描述隔离候选。尚未通过两家官方 CLI 的完整验收，主仓与在用服务未切换。下文路径相对 server/src。
 
+A5 接线前：`engine/host/oneshotRunner.ts` 注入 candidates 后沿用旧候选顺序和账号代次；`scheduler/tasks.ts` 可注入 runAgent、notice，不传沿用旧执行。`engine/host/automation.ts` 按会话归属分派，执行失败不再切换，避免重复；`notifier.ts` 用 accept 逐类替代旧广播。账号占用与模型校验仍需宿主处理，详见 `docs/engine-v2/wiring/stage7-oneshot-automation.md`。
+
 - 界面用 GET/PUT `/api/features` 管理 engineV2、usageV2、observability。saved 存在 state.json，重启才改变 active；启动参数或环境变量固定时 locked，写入返回 409。engineV2 另有 placement（saved、active 取 direct 或 wsl2，未启用时 active 为 null），PUT 可带 placement，不带则保留已保存的位置。保存的 direct 启动失败会告警并关闭重试一次，保留 saved；保存的 wsl2 与显式环境配置不降级，因为旧引擎走本机网络会绕过账号出口。界面保存的 wsl2 使用 `processPlacement.ts` 的 VM_SETTING 固定 CLI 版本。
 - 新目录用 GET `/api/engines?v=2`，不带版本仍走旧目录。新接口关闭返回 404；只接受界面会话，拒绝携带代理令牌的请求。会话写入前检查本机注册中心的持久聊天记录，不通过认领旧历史取得写权限。
 - server.ts 的 startServer 向 Manager 注入 DualApplication，账号服务就绪后按需创建本服务的本机注册中心。engine-v2.sqlite 位于服务状态目录。应用编号和原生编号分开，Claude 沿用 UUID，Codex 将 thread.id 写入 SessionEngines。

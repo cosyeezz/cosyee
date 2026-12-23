@@ -472,3 +472,48 @@ describe('异常隔离', () => {
     n2.dispose();
   });
 });
+
+describe('与旧广播并存', () => {
+  const kinds: RegistryChange[] = [
+    sessionChange('/work/a'), { kind: 'session.removed', machine: 'local', sessionId: 's1' },
+    { kind: 'engines', machine: 'local' }, accountsChange('codex'), accountsChange('kirocli'),
+  ];
+  const group = (change: RegistryChange) => change.kind === 'accounts' ? 'accounts:' + change.type : change.kind;
+
+  // 旧广播逐类移除，移除到第几类都只收到一组帧
+  it.each(kinds.map((_, i) => i).concat(kinds.length))('已移除 %i 类旧广播时，每类变化只有一组帧', (moved) => {
+    const taken = new Set(kinds.slice(0, moved).map(group));
+    const frames: ServerMsg[] = [];
+    let changed!: RegistryWatch;
+    const notifier = createGlobalNotifier({
+      registry: { machine: 'local', watch: (cb: RegistryWatch) => { changed = cb; return () => {}; } },
+      broadcast: (msg) => { frames.push(msg); },
+      accept: (change) => taken.has(group(change)),
+    });
+    for (const change of kinds) {
+      frames.length = 0;
+      if (!taken.has(group(change))) frames.push(...changeFrames(change)); // 尚未移除的旧广播
+      changed(change);
+      expect(frames).toEqual(changeFrames(change));
+    }
+    frames.length = 0;
+    notifier.engineUpdated('codex');
+    expect(frames).toEqual(engineUpdatedFrames('codex'));
+    notifier.dispose();
+  });
+
+  it('过滤函数出错只记录，不影响后续变化', () => {
+    const frames: ServerMsg[] = [], onError = vi.fn();
+    let changed!: RegistryWatch, broken = true;
+    createGlobalNotifier({
+      registry: { machine: 'local', watch: (cb: RegistryWatch) => { changed = cb; return () => {}; } },
+      broadcast: (msg) => { frames.push(msg); }, onError,
+      accept: () => { if (broken) throw new Error('坏了'); return true; },
+    });
+    changed(sessionChange('/a'));
+    broken = false;
+    changed(sessionChange('/a'));
+    expect(onError).toHaveBeenCalledTimes(1);
+    expect(frames).toEqual([{ t: 'sessions.changed', cwd: '/a' }]);
+  });
+});

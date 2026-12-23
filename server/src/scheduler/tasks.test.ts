@@ -10,6 +10,8 @@ import { Scheduler } from './engine.js';
 import { specInput } from './fixtures.js';
 import { ScheduleError } from './spec.js';
 import { ScheduleService } from './tasks.js';
+import type { AgentRun } from './executors/agent.js';
+import type { ExecutionResult } from './judge.js';
 
 const dirs: string[] = [];
 const services: ScheduleService[] = [];
@@ -25,7 +27,12 @@ interface Harness {
   enqueued: Array<{ peer: string; type: string; taskId: string; payload: Record<string, unknown> }>;
 }
 
-function harness(opts: { db?: SqliteSchedulerPersist; mailbox?: boolean; start?: boolean } = {}): Harness {
+type RunAgent = (payload: unknown, run: AgentRun) => Promise<ExecutionResult>;
+
+function harness(opts: {
+  db?: SqliteSchedulerPersist; mailbox?: boolean; start?: boolean; runAgent?: RunAgent;
+  notice?: { sendNotice: (sessionId: string, text: string) => Promise<boolean> };
+} = {}): Harness {
   const db = opts.db ?? new SqliteSchedulerPersist(':memory:');
   const engine = new Scheduler();
   const sendNotice = vi.fn(async () => true);
@@ -47,6 +54,8 @@ function harness(opts: { db?: SqliteSchedulerPersist; mailbox?: boolean; start?:
     defaultClaudeAccount: () => 'acc',
     toolkitCommand: 'cosyee-toolkit',
     broadcast: broadcast as unknown as (msg: ServerMsg) => void,
+    ...(opts.runAgent ? { runAgent: opts.runAgent } : {}),
+    ...(opts.notice ? { notice: opts.notice } : {}),
   });
   services.push(service);
   if (opts.start !== false) service.start();
@@ -446,5 +455,136 @@ describe('跨机执行', () => {
     expect(h.enqueued.filter((m) => m.type === 'schedule.result')).toHaveLength(2);
     // 远端运行记录不对 UI 暴露
     expect(() => h.service.run('remote-run-1')).toThrow(ScheduleError);
+  });
+});
+
+// 同一组任务分别用默认执行器和注入的执行器跑：调度、错过、重启、重试和停止的结果必须一致。
+describe.each(['默认执行器', '注入的执行器'])('智能体任务：%s', (name) => {
+  const spec = (overrides: Record<string, unknown> = {}) => specInput({ payload: agentPayload, ...overrides });
+
+  function open(opts: Parameters<typeof harness>[0] = {}) {
+    const outcome = { ok: true, wait: undefined as Promise<void> | undefined };
+    const calls: string[] = [];
+    const runAgent: RunAgent = async (_payload, run) => {
+      calls.push(run.id);
+      run.onSession('bs1', undefined);
+      if (outcome.wait) await outcome.wait;
+      return { status: outcome.ok ? 'ok' : 'fail', summary: outcome.ok ? '好的' : '失败', sessionId: 'bs1' };
+    };
+    const h = harness({ ...opts, ...(name === '注入的执行器' ? { runAgent } : {}) });
+    h.backendRun.mockImplementation((async (o: { taskId: string }) => {
+      calls.push(o.taskId);
+      if (outcome.wait) await outcome.wait;
+      if (!outcome.ok) throw new Error('失败');
+      return { response: '好的', stopReason: 'end_turn', sessionId: 'bs1' };
+    }) as never);
+    return { ...h, h, outcome, calls };
+  }
+
+  it('成功后停止；复用会话记住会话编号', async () => {
+    const { h, service, calls } = open();
+    const { id } = service.create(spec({ stop: { onSuccess: true }, payload: { ...agentPayload, session: 'reuse' } }));
+    await fire(h, id);
+    expect(service.get(id)).toMatchObject({
+      spec: { enabled: false, payload: { sessionId: 'bs1' } }, state: { stoppedReason: '任务成功后停止', nextAt: null, runCount: 1 },
+    });
+    expect(service.runs(id, 10)).toEqual([expect.objectContaining({ id: calls[0], status: 'ok', summary: '好的', sessionId: 'bs1' })]);
+  });
+
+  it('失败按退避重试，成功后恢复；连续失败达到上限暂停', async () => {
+    const { h, service, outcome, calls } = open();
+    const { id } = service.create(spec({
+      trigger: { type: 'interval', everyMs: 3_600_000 }, backoff: true,
+      stop: { maxConsecutiveFailures: 3 },
+    }));
+    outcome.ok = false;
+    const delay = async () => {
+      const before = Date.now();
+      await fire(h, id);
+      return Math.round((service.get(id).state.nextAt! - before) / 10_000) * 10_000;
+    };
+    const first = await delay(), second = await delay();
+    expect([first, second]).toEqual([30_000, 60_000]);
+    outcome.ok = true;
+    await fire(h, id);
+    expect(service.get(id).state.consecutiveFailures).toBe(0);
+    outcome.ok = false;
+    expect(await delay()).toBe(30_000);
+    for (let i = 0; i < 2; i++) await fire(h, id);
+    expect(service.get(id)).toMatchObject({ spec: { enabled: false }, state: { stoppedReason: '连续失败达到上限，已自动暂停' } });
+    expect(calls).toHaveLength(6);
+  });
+
+  it('错过：补跑一次或跳到下个周期，启动本身不执行', () => {
+    const db = new SqliteSchedulerPersist(':memory:');
+    const first = open({ db, start: false });
+    const tasks = (['once', 'skip'] as const).map((missed) => first.service.create(spec({ name: missed, missed })));
+    for (const { id } of tasks) {
+      const stored = db.task(id)!;
+      stored.state.nextAt = Date.now() - 3_600_000;
+      db.saveTask(stored);
+    }
+    const before = Date.now();
+    const second = open({ db });
+    const [once, skip] = tasks.map(({ id }) => second.service.get(id).state.nextAt! - before);
+    expect(once).toBeLessThan(5000);
+    expect(skip).toBeGreaterThanOrEqual(60_000);
+    expect(second.calls).toEqual([]);
+  });
+
+  it('重启：执行中的记录标为中断，迟到的结果不再写入，也不自动重跑', async () => {
+    const db = new SqliteSchedulerPersist(':memory:');
+    const first = open({ db });
+    let release!: () => void;
+    first.outcome.wait = new Promise((resolve) => { release = resolve; });
+    const { id } = first.service.create(spec());
+    void fire(first.h, id).catch(() => {});
+    await vi.waitFor(() => expect(first.calls).toHaveLength(1));
+    const second = open({ db });
+    expect(second.service.runs(id, 10)[0]).toMatchObject({ status: 'cancelled', summary: '服务重启，执行中断' });
+    expect(second.calls).toEqual([]);
+    release();
+  });
+
+  it('汇报只合并一次：状态和摘要以汇报为准，会话编号保留', async () => {
+    const { h, service, outcome, calls } = open();
+    const { id } = service.create(spec({ judge: { type: 'report' } }));
+    let release!: () => void;
+    outcome.wait = new Promise((resolve) => { release = resolve; });
+    const task = fire(h, id);
+    await vi.waitFor(() => expect(calls).toHaveLength(1));
+    service.report(calls[0]!, { status: 'attention', summary: '发现异常' });
+    release();
+    await task;
+    expect(service.runs(id, 10)).toEqual([expect.objectContaining({ status: 'attention', summary: '发现异常', sessionId: 'bs1' })]);
+  });
+
+  it('接收端执行跨机任务并回传，重复请求不重跑', async () => {
+    const { h, calls } = open({ mailbox: true });
+    const request = {
+      runId: 'remote-2', taskName: '远端巡检', payload: agentPayload, timeoutMs: 5000, judge: { type: 'exit' },
+      number: 1, deadline: Date.now() + 60_000,
+    };
+    const exec = () => h.handlers.get('schedule.exec')!({ peer: 'boss', task_id: 'remote-2' } as never, request);
+    exec();
+    await h.engine.runNow('schedule.exec:remote-2');
+    await vi.waitFor(() => expect(h.enqueued.some((m) => m.type === 'schedule.result')).toBe(true));
+    exec();
+    expect(calls).toEqual(['remote-2']);
+    const results = h.enqueued.filter((m) => m.type === 'schedule.result');
+    expect(results).toHaveLength(2);
+    expect(results[0]).toMatchObject({ peer: 'boss', payload: { runId: 'remote-2', status: 'ok', summary: '好的' } });
+  });
+});
+
+describe('注入的通知发送器', () => {
+  it('提醒和结束通知都走它，每次运行只发一次，不再经过 manager', async () => {
+    const sendNotice = vi.fn(async (_id: string, _text: string) => true);
+    const h = harness({ notice: { sendNotice } });
+    const { id } = h.service.create(input({ notify: { on: ['success'], channels: ['app', 'session'] }, originSessionId: 'origin1' }));
+    await fire(h, id);
+    expect(sendNotice.mock.calls).toEqual([['s1', '喝水'], ['origin1', expect.stringContaining('测试任务')]]);
+    expect(h.sendNotice).not.toHaveBeenCalled();
+    expect(h.broadcast.mock.calls.filter(([msg]) => (msg as { t: string }).t === 'schedule.notify')).toHaveLength(1);
   });
 });

@@ -5,11 +5,11 @@ import type { VaultService } from '../vault/service.js';
 import type { Workspaces } from '../workspaces.js';
 import { OUTPUT_LIMIT, outputTail, type SqliteSchedulerPersist, type StoredRun, type StoredTask } from './db.js';
 import type { Scheduler } from './engine.js';
-import { executeAgent, type AgentDeps } from './executors/agent.js';
+import { executeAgent, type AgentDeps, type AgentRun } from './executors/agent.js';
 import { executeReminder } from './executors/remind.js';
 import { executeScript } from './executors/script.js';
 import { judgeResult, type AgentReport, type ExecutionResult } from './judge.js';
-import { notifyRun } from './notify.js';
+import { notifyRun, type NoticeSender } from './notify.js';
 import { REMOTE_GRACE_MS, RemoteSchedule, remoteScriptCwd, type RemoteRequest, type ScheduleMailbox } from './remote.js';
 import { DEFAULT_TIMEOUT_MS, ScheduleError, parseSpec } from './spec.js';
 import { atMostUntil, inWindow, jobSchedule, localDay, nextRegular, nextWindow, retryAt } from './timing.js';
@@ -17,6 +17,10 @@ import type { JobCtx } from './types.js';
 
 interface Dependencies extends Omit<AgentDeps, 'manager'> {
   manager: AgentDeps['manager'] & Pick<Manager, 'sendNotice'>;
+  /** 智能体任务的执行器，缺省为旧执行器。回报合并、超时、重试仍在本服务里做。 */
+  runAgent?: (payload: Extract<ScheduleTaskPayload, { kind: 'agent' }>, run: AgentRun) => Promise<ExecutionResult>;
+  /** 会话通知和提醒的发送器，缺省为 manager。 */
+  notice?: NoticeSender;
   vault: Pick<VaultService, 'revealParam'>;
   workspaces: Pick<Workspaces, 'list'>;
   peers: { selfName(): string };
@@ -225,8 +229,10 @@ export class ScheduleService {
     this.changed();
     if (reason) notifyRun(task, {
       id: '', taskId: task.id, startedAt: Date.now(), status: 'skipped',
-    }, true, this.deps.manager, this.deps.broadcast);
+    }, true, this.notice, this.deps.broadcast);
   }
+
+  private get notice(): NoticeSender { return this.deps.notice ?? this.deps.manager; }
 
   private register(task: StoredTask, initialAt: number | null): void {
     this.engine.register({
@@ -330,7 +336,7 @@ export class ScheduleService {
     ctx.setNextAt(task.state.nextAt);
     if (!task.spec.enabled) this.engine.unregister(userJob(task.id));
     this.changed();
-    if (stopped) notifyRun(task, run, true, this.deps.manager, this.deps.broadcast);
+    if (stopped) notifyRun(task, run, true, this.notice, this.deps.broadcast);
   }
 
   private async runPayload(
@@ -354,8 +360,8 @@ export class ScheduleService {
           const script = run.remotePeer ? { ...payload, cwd: remoteScriptCwd(payload.cwd, this.deps.workspaces) } : payload;
           return executeScript(script, this.deps.vault, signal);
         }
-        if (payload.kind === 'remind') return executeReminder(payload, this.deps.manager);
-        return executeAgent(payload, {
+        if (payload.kind === 'remind') return executeReminder(payload, this.notice);
+        const agentRun: AgentRun = {
           id: run.id, taskName, number, backendAccount, signal,
           onSession: (sessionId, accountId) => {
             if (this.closed || signal.aborted || !this.db.run(run.id)) return;
@@ -364,7 +370,9 @@ export class ScheduleService {
             this.db.saveRun(run);
             this.changed();
           },
-        }, this.deps);
+        };
+        const { runAgent } = this.deps;
+        return runAgent ? runAgent(payload, agentRun) : executeAgent(payload, agentRun, this.deps);
       };
       const result = await Promise.race([exec(), stopped]);
       const report = this.reports.get(run.id);
@@ -426,7 +434,7 @@ export class ScheduleService {
     if (!task.spec.enabled) this.engine.unregister(userJob(task.id));
     else if (!ctx && sameSpec) this.register(task, task.state.nextAt);
     this.changed();
-    notifyRun(task, complete, Boolean(stopped && state.stoppedReason === stopped), this.deps.manager, this.deps.broadcast);
+    notifyRun(task, complete, Boolean(stopped && state.stoppedReason === stopped), this.notice, this.deps.broadcast);
   }
 
   private remoteJob(id: string): string {

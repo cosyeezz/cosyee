@@ -1,5 +1,9 @@
 import type { ScheduleNotifyEvent, ScheduleTask, ScheduleTaskRun, ServerMsg } from '@cosyee/shared';
-import type { Manager } from '../claude/manager.js';
+
+/** 向会话投递系统通知；会话不存在或无法投递返回 false */
+export interface NoticeSender {
+  sendNotice(sessionId: string, text: string, fallbackCwd?: string): Promise<boolean>;
+}
 
 const levels = { success: 'ok', attention: 'warn', failure: 'error', stopped: 'info' } as const;
 
@@ -7,7 +11,7 @@ export function notifyRun(
   task: ScheduleTask,
   run: ScheduleTaskRun,
   stopped: boolean,
-  manager: Pick<Manager, 'sendNotice'>,
+  notice: NoticeSender,
   broadcast: (msg: ServerMsg) => void,
 ): void {
   const events: ScheduleNotifyEvent[] = [];
@@ -24,7 +28,7 @@ export function notifyRun(
     if (channels.length) broadcast({ t: 'schedule.notify', taskId: task.id, title, body, level: levels[event], channels });
     const sessionId = notify.sessionId ?? originSessionId;
     if (sessionId && notify.channels.includes('session')) {
-      void manager.sendNotice(sessionId, '定时任务「' + title + '」：' + body).catch(() => {});
+      void notice.sendNotice(sessionId, '定时任务「' + title + '」：' + body).catch(() => {});
     }
   }
 }
