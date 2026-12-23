@@ -677,7 +677,7 @@ export function createV2MainEngine(options: V2MainOptions): V2MainEngine {
     compactContext: () => (compaction.active || compaction.injecting ? null : contextText() || null),
     fork: messageId => run('分支', async s => {
       requireSettled();
-      const fork = await s.invoke('fork', 'create', { messageId });
+      const fork = await s.invoke('fork', 'create', { messageId, track: true });
       const native = options.nativeId(fork.sessionId);
       if (!native) throw fault('CONFLICT', '缺少分支原生会话编号');
       return native;

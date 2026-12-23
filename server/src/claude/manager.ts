@@ -126,7 +126,8 @@ import { effortAllowedForEngine, findEngineConfigModel, pickPiEffort, validateEn
 import { isEngineId, requireKnownBinding, unavailableEngineReason } from '../engine/sessionEngines.js';
 import { cachePointToRequest, emitLedgerRequest } from '../ledger/collect/common.js';
 import { claudeCaps, type EngineCaps, type EngineModel, type EngineId, type MainEngine } from '../engine/types.js';
-import type { SessionEngines } from '../engine/sessionEngines.js';
+import type { SessionEngineBinding, SessionEngines } from '../engine/sessionEngines.js';
+import type { ForkIntent } from '../engine/runtime/operations.js';
 import { type DrainReason, reportPrompt, Runner, type RunnerStopInfo, type RunnerTimings, type TurnEndInfo, type RunnerInit } from './runner.js';
 import type { PromptSegment } from '@cosyee/shared';
 import { guidanceTemplate } from '../delegate/texts.js';
@@ -7219,6 +7220,9 @@ export class Manager {
     let nativeId: string | undefined;
     let branchId: string | undefined;
     let temporary: MainEngine | undefined;
+    // 之前没补完的分支留给下次启动，本次失败只撤掉自己新建的。
+    const unfinished = new Set(binding && binding.engine !== 'claude' && this.dualFor(id)
+      ? this.dual!.pendingForks(id).map(({ session }) => session) : []);
     const releaseUnusedSource = async () => {
       // A second request can adopt or replace the source during either fork.
       // Only the current fork itself may still be using our temporary owner.
@@ -7239,8 +7243,9 @@ export class Manager {
       if (!existing && isV2(engine)) temporary = engine;
       try {
         nativeId = await engine.fork(targetId);
-        if (isV2(engine)) branchId = this.dual!.takeForkId(engine, nativeId);
+        if (isV2(engine)) branchId = this.dual!.forkId(id, nativeId);
       } catch (e) {
+        this.dropForks(id, unfinished);
         if (temporary) await releaseUnusedSource();
         else if (!existing) await this.awaitRunnerExit(id);
         throw e;
@@ -7250,30 +7255,73 @@ export class Manager {
     try {
       res = branchId ? await this.sessions.fork(id, dir, targetId, branchId) : await this.sessions.fork(id, dir, targetId);
     } catch (error) {
-      // A native fork cannot be undone through the public session API. Keep
-      // its binding for inspection. Only release our own still-idle probe.
+      // 原生线程撤不掉，只撤登记，否则重启会把已经报错的分支又建出来。
+      if (branchId) this.dropForks(id, unfinished);
+      // Only release our own still-idle probe.
       if (temporary) await releaseUnusedSource();
       throw error;
     }
-    if (nativeId && binding) {
-      this.engines!.set(res.sessionId, { ...binding, nativeId });
-      const config = this.runners.get(id)?.config ?? this.configs?.get(id);
-      if (config) this.configs?.set(res.sessionId, config);
-    } else if (this.dual && (!binding || binding.engine === 'claude')) {
+    if (nativeId && binding) this.bindFork(id, res.sessionId, { ...binding, nativeId });
+    else if (this.dual && (!binding || binding.engine === 'claude')) {
       // Claude 通过本地历史分支，没有额外的 nativeId。查看上下文时也应沿用来源会话的模型和模式。
-      const config = this.runners.get(id)?.config ?? this.configs?.get(id);
-      if (config) this.configs?.set(res.sessionId, { ...config });
+      this.bindFork(id, res.sessionId);
     }
-    this.forks?.set(res.sessionId, dir, id);
-    this.inheritStageSession(id, res.sessionId, dir, false);
-    this.profiles.bind(res.sessionId, srcProfileId);
     if (!nativeId && this.accounts && srcAccountId) this.accounts.bind(res.sessionId, srcAccountId);
-    // 新开的分支会话自动置顶
-    this.cwdOf.set(res.sessionId, dir);
-    this.copyNotes(id, res.sessionId, dir);
-    if (this.pins?.autoPin(res.sessionId, dir)) this.notifySidebar();
-    this.changed(dir);
+    this.finishFork(id, res.sessionId, dir, srcProfileId);
+    if (branchId) this.finishForkIntent(branchId);
     return res;
+  }
+
+  private bindFork(from: string, child: string, binding?: SessionEngineBinding) {
+    if (binding) this.engines!.set(child, binding);
+    const config = this.runners.get(from)?.config ?? this.configs?.get(from);
+    if (config) this.configs?.set(child, { ...config });
+  }
+
+  /** 分支的历史和绑定都有了，登记其余附属信息。断电后可以重复执行 */
+  private finishFork(from: string, child: string, dir: string, profileId = this.profileIdOf(from)) {
+    this.forks?.set(child, dir, from);
+    this.inheritStageSession(from, child, dir, false);
+    this.profiles.bind(child, profileId);
+    // 新开的分支会话自动置顶
+    this.cwdOf.set(child, dir);
+    this.copyNotes(from, child, dir);
+    if (this.pins?.autoPin(child, dir)) this.notifySidebar();
+    this.changed(dir);
+  }
+
+  private finishForkIntent(child: string) {
+    // 附属信息由 StateStore 异步写入，写完才能销掉记录。
+    void Promise.resolve(this.store?.idle()).then(() => {
+      if (!this.shuttingDown) this.dual!.queue.store.finishIntent(child, 'fork');
+    }).catch(() => { /* 保留记录，启动后再补 */ });
+  }
+
+  private dropForks(from: string, keep: ReadonlySet<string>) {
+    if (this.shuttingDown || !this.dualFor(from)) return;
+    try {
+      for (const { session } of this.dual!.pendingForks(from)) if (!keep.has(session)) this.dropFork(session);
+    } catch (error) { console.warn('[engine-v2] 撤销分支登记失败', from, error); }
+  }
+
+  private dropFork(child: string) {
+    this.dual!.dropFork(child);
+    this.engines?.delete(child);
+  }
+
+  /** 上次分支没建完：接着建；来源历史已经没有时撤掉登记 */
+  private async recoverFork(child: string, { from, messageId, cwd }: ForkIntent) {
+    const done = this.trackSessionWork(child);
+    try {
+      await this.sessions.fork(from, cwd, messageId, child, true);
+      if (this.shuttingDown) return;
+      this.finishFork(from, child, cwd);
+      this.finishForkIntent(child);
+    } catch (error) {
+      if (error instanceof HttpError && (error.status === 404 || error.status === 400)) this.dropFork(child);
+      else console.warn('[engine-v2] 分支未能补完，下次启动再试', child, error);
+      this.dots.markUnread(from);
+    } finally { done(); }
   }
 
   // ───────────── 计划：新会话执行 ─────────────
@@ -7867,6 +7915,13 @@ export class Manager {
         }
         this.finishSwitchIntent(id, accountId);
       } catch { this.dots.markUnread(id); }
+    }
+    for (const { session: id, data } of store.intents<ForkIntent>('fork')) {
+      const row = store.get(id);
+      if (!row || row.account.type === 'claude') continue;
+      // 历史文件可能已经可见，先绑好引擎，否则会被当成 Claude 会话打开。
+      this.bindFork(data.from, id, { engine: row.account.type as EngineId, accountId: row.account.accountId, nativeId: data.nativeId });
+      void this.recoverFork(id, data);
     }
     for (const { session: id } of store.intents('rewind')) {
       const row = store.get(id);

@@ -3,6 +3,7 @@ import { cachePointFromEngineUsage } from './oneshotRunner.js';
 import { fault, type EngineSession } from '../contract.js';
 import { createLocalDualRuntime } from './assemble.js';
 import { createAppTools, type AppToolContext } from './appTools.js';
+import type { ForkIntent } from '../runtime/operations.js';
 import type { LocalDualContext, LocalDualOptions, LocalDualRuntime } from './localTypes.js';
 import { createV2MainEngine, type V2MainEngine, type V2MainOptions } from './mainEngine.js';
 import { ApplicationQueue } from './applicationQueue.js';
@@ -34,7 +35,6 @@ export class DualApplication {
   // A replacement may itself close without ever opening the old session.
   // Keep every outstanding close visible until its own promise succeeds.
   private readonly retiring = new Map<string, Set<V2MainEngine>>();
-  private readonly forks = new WeakMap<MainEngine, Map<string, string>>();
   private readonly toolOwners = new WeakMap<MainEngine, AppToolContext>();
   private tools?: Pick<ReturnType<typeof createAppTools>, 'inspect' | 'refreshPermissions'>;
 
@@ -106,7 +106,6 @@ export class DualApplication {
       prior.shutdown();
     }
     let session: EngineSession | undefined;
-    const branches = new Map<string, string>();
     const runner: V2MainEngine = createV2MainEngine({
       init, engine, accountId, onContext, onMainUsage: context.onMainUsage,
       stage: (messageId, send) => local.store.stage(id, messageId, send),
@@ -121,11 +120,7 @@ export class DualApplication {
       onCompression: context.onCompression,
       onRewound: context.onRewound,
       compactAllowed: context.compactAllowed,
-      nativeId: sessionId => {
-        const native = local.nativeId(sessionId);
-        if (native && sessionId !== id) branches.set(native, sessionId);
-        return native;
-      },
+      nativeId: sessionId => local.nativeId(sessionId),
       open: async () => {
         const pending = this.retiring.get(id);
         if (pending) await Promise.all([...pending].map(owner => owner.whenClosed()));
@@ -156,16 +151,30 @@ export class DualApplication {
     void runner.whenClosed().then(() => {
       if (this.owners.get(id) === runner) this.owners.delete(id);
     }, () => console.warn('[engine-v2] 会话未完成关闭，保留账号占用'));
-    this.forks.set(runner, branches);
     return runner;
   }
 
-  takeForkId(runner: MainEngine, nativeId: string) {
-    const branches = this.forks.get(runner);
-    const id = branches?.get(nativeId);
+  /** 某个来源还没建完的分支。只查已打开的库，恢复流程启动时已经打开 */
+  pendingForks(from: string) {
+    return this.runtime?.store.intents<ForkIntent>('fork').filter(({ data }) => data.from === from) ?? [];
+  }
+
+  forkId(from: string, nativeId: string) {
+    const id = this.pendingForks(from).find(({ data }) => data.nativeId === nativeId)?.session;
     if (!id || this.local.nativeId(id) !== nativeId) throw fault('CONFLICT', '分支会话与原生线程不匹配');
-    branches!.delete(nativeId);
+    // 新登记的句柄没人持有。留着会让还没打开过的分支不能换号。
+    const { registry } = this.local;
+    const session = registry.peekLocal(id);
+    if (session && !this.hasOwner(id)) registry.forget(session);
     return id;
+  }
+
+  /** 分支没建成，撤掉子会话登记。引擎里的原生线程保留 */
+  dropFork(id: string) {
+    const { registry, store } = this.local;
+    const session = registry.peekLocal(id);
+    store.remove(id);
+    if (session) registry.forget(session);
   }
 
   async switchAccount(id: string, from: string, to: string) {

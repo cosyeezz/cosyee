@@ -72,9 +72,61 @@ process.stdin.on('data', d => {
 process.stdin.on('end', () => process.exit(0));
 `;
 
-export interface Trace { start?: string; resume?: boolean; user?: string; uuid?: string; rewind?: string }
+/** Codex app-server：线程存在账号目录里，跟着数据目录一起复制 */
+const codexSource = String.raw`
+const fs = require('fs'), path = require('path'), crypto = require('crypto');
+const argv = process.argv.slice(2), home = process.env.CODEX_HOME;
+if (argv.includes('--version')) { console.log('codex-cli 0.177.1'); process.exit(0); }
+const trace = m => fs.appendFileSync(process.env.TEST_CLI_TRACE, JSON.stringify(m) + '\n');
+const write = m => process.stdout.write(JSON.stringify(m) + '\n');
+const file = id => path.join(home, 'thread-' + id + '.json');
+const load = id => JSON.parse(fs.readFileSync(file(id), 'utf8'));
+const save = (id, turns) => fs.writeFileSync(file(id), JSON.stringify(turns));
+const running = new Map();
+require('readline').createInterface({ input: process.stdin }).on('close', () => process.exit(0)).on('line', line => {
+  const m = JSON.parse(line), p = m.params || {}, id = p.threadId;
+  const reply = result => write({ id: m.id, result });
+  const notify = (method, params) => write({ method, params: { threadId: id, ...params } });
+  const finish = (turn, status) => { running.delete(id); const turns = load(id); turns.at(-1).status = status; save(id, turns);
+    notify('turn/completed', { turn: { id: turn, status } }); };
+  switch (m.method) {
+    case 'initialized': return;
+    case 'initialize': return reply({ userAgent: 'codex/0.177.1' });
+    case 'config/read': return reply({ config: { mcp_servers: {} } });
+    case 'account/read': return reply({ account: { type: 'apiKey' } });
+    case 'model/list': return reply({ data: [{ model: 'sonnet', id: 'sonnet', isDefault: true, inputModalities: ['text'],
+      supportedReasoningEfforts: ['low'], defaultReasoningEffort: 'low' }] });
+    case 'thread/start': { const next = crypto.randomUUID(); save(next, []); trace({ start: next, resume: false });
+      return reply({ thread: { id: next }, model: 'sonnet' }); }
+    case 'thread/resume':
+      if (!fs.existsSync(file(id))) return write({ id: m.id, error: { code: -32600, message: 'thread not found' } });
+      trace({ start: id, resume: true });
+      return reply({ thread: { id }, model: 'sonnet' });
+    case 'thread/fork': { const next = crypto.randomUUID(), turns = load(id);
+      save(next, p.lastTurnId ? turns.slice(0, turns.findIndex(t => t.id === p.lastTurnId) + 1) : turns);
+      trace({ fork: next }); return reply({ thread: { id: next } }); }
+    case 'thread/turns/list': return reply({ data: load(id).map(t => ({ ...t, itemsView: 'full' })), nextCursor: null });
+    case 'turn/interrupt': reply({}); return running.has(id) && finish(running.get(id), 'interrupted');
+    case 'turn/start': {
+      const turn = crypto.randomUUID(), text = p.input.map(b => b.text || '').join('');
+      const items = [{ id: p.clientUserMessageId, type: 'userMessage', clientId: p.clientUserMessageId, content: p.input },
+        { id: crypto.randomUUID(), type: 'agentMessage', text: '回复:' + text }];
+      trace({ user: text, uuid: p.clientUserMessageId });
+      save(id, [...load(id), { id: turn, status: 'inProgress', items }]); running.set(id, turn);
+      reply({ turn: { id: turn } }); notify('turn/started', { turn: { id: turn } });
+      if (text.includes('HOLD')) return;
+      notify('item/completed', { turnId: turn, item: items[1] });
+      return finish(turn, 'completed');
+    }
+    default: return reply({});
+  }
+});
+`;
+
+export interface Trace { fork?: string; start?: string; resume?: boolean; user?: string; uuid?: string; rewind?: string }
 export interface Host {
   manager: Manager; dual: DualApplication; stops: StopStore; queues: QueueStore; dots: DotState;
+  engines: SessionEngines; state: StateStore;
   home: string; cwd: string; errors: string[];
   readonly store: DualApplication['local']['store'];
   readonly stop: StopInfo | null;
@@ -83,7 +135,7 @@ export interface Host {
   close(): Promise<void>;
 }
 
-export function crashFixture() {
+export function crashFixture(engine: 'claude' | 'codex' = 'claude') {
   const root = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'cosyee-crash-')));
   const cwd = path.join(root, 'work');
   const trace = path.join(root, 'trace.jsonl');
@@ -94,8 +146,17 @@ export function crashFixture() {
   const bin = path.join(root, win ? 'claude.cmd' : 'claude');
   fs.writeFileSync(bin, win ? `@"${process.execPath}" "%~dp0cli.cjs" %*\r\n` : `#!/bin/sh\nexec "${process.execPath}" "${js}" "$@"\n`, { mode: 0o755 });
   vi.stubEnv('COSYEE_CLAUDE', bin);
+  if (engine === 'codex') {
+    const script = path.join(root, 'codex.cjs');
+    const exe = path.join(root, win ? 'codex.cmd' : 'codex');
+    fs.writeFileSync(script, codexSource);
+    fs.writeFileSync(exe, win ? `@"${process.execPath}" "%~dp0codex.cjs" %*\r\n` : `#!/bin/sh\nexec "${process.execPath}" "${script}" "$@"\n`, { mode: 0o755 });
+    vi.stubEnv('COSYEE_CODEX', exe);
+  }
   vi.stubEnv('TEST_CLI_TRACE', trace);
   const hosts: Host[] = [];
+  const historyOf = (home: string, id = SID) => path.join(home,
+    ...(engine === 'claude' ? ['claude', 'projects'] : ['state', 'engine-projects']), encodeCwd(cwd), id + '.jsonl');
   let generation = 0;
   let current = '';
 
@@ -106,7 +167,9 @@ export function crashFixture() {
     const base = path.join(home, 'claude');
     const dir = path.join(home, 'state');
     fs.mkdirSync(path.join(base, 'projects', encodeCwd(cwd)), { recursive: true });
+    const codexHome = path.join(home, 'codex');
     fs.mkdirSync(dir, { recursive: true });
+    fs.mkdirSync(codexHome, { recursive: true });
     vi.stubEnv('COSYEE_HOME', dir);
     vi.stubEnv('CLAUDE_CONFIG_DIR', base);
     current = home;
@@ -122,18 +185,23 @@ export function crashFixture() {
       resolveApi: () => null, resolve: () => ({ id: 'a', dir: base }), prepare() {}, bind() {},
     };
     const dual = new DualApplication(() => ({ accounts, database: path.join(dir, 'engine.db'),
-      codexAccounts: { list: () => ({ list: [] }), accountFor: () => null } }) as unknown as Omit<LocalDualOptions, 'createAppTools'>);
-    const manager = new Manager({ dual, dots, stops, queues, sessions, store: state, retryPollMs: 0, deferRecover: true,
-      accounts: accounts as never, engines: new SessionEngines(path.join(dir, 'bindings.json')),
+      codexAccounts: engine === 'claude' ? { list: () => ({ list: [] }), accountFor: () => null } : {
+        list: () => ({ list: [{ id: 'a', label: 'A', loggedIn: true, active: true }] }),
+        accountFor: (id: string) => id === 'a' ? { id, dir: codexHome } : null } }) as unknown as Omit<LocalDualOptions, 'createAppTools'>);
+    const engines = new SessionEngines(path.join(dir, 'bindings.json'));
+    if (engine === 'codex' && !from) engines.set(SID, { engine, accountId: 'a' });
+    const forks = { set: (id: string, forkCwd: string, src: string) => { state.state.forks[id] = { cwd: forkCwd, src, at: Date.now() }; state.save(); } };
+    const manager = new Manager({ forks, dual, ...(engine === 'codex' && { engineAccount: () => ({ id: 'a', dir: codexHome }) }), dots, stops, queues, sessions, store: state, retryPollMs: 0, deferRecover: true,
+      accounts: accounts as never, engines,
       configs: { get: () => CONFIG, set() {} } as unknown as SessionConfigStore });
     manager['cwdOf'].set(SID, cwd);
     const errors: string[] = [];
     manager['subs'].set(SID, new Set([{ send: (m: { t: string; message?: string }) => { if (m.t === 'error') errors.push(m.message!); } }]) as never);
     let closed: Promise<void> | undefined;
-    const host: Host = { manager, dual, stops, queues, dots, home, cwd, errors,
+    const host: Host = { manager, dual, stops, queues, dots, engines, state, home, cwd, errors,
       get store() { return dual.local.store; },
       get stop(): StopInfo | null { return stops.get(SID); },
-      history: (id = SID) => path.join(base, 'projects', encodeCwd(cwd), id + '.jsonl'),
+      history: (id = SID) => historyOf(home, id),
       send(text: string, id: string = crypto.randomUUID(), isNew = false) {
         manager['sendInternal'](SID, cwd, text, CONFIG, { msgId: id, mode: 'later', isNew });
         return id;
@@ -168,11 +236,12 @@ export function crashFixture() {
   return {
     root, cwd, boot, crash, crashAt,
     /** 副本里的历史文件 */
-    historyOf: (home: string, id = SID) => path.join(home, 'claude', 'projects', encodeCwd(cwd), id + '.jsonl'),
+    historyOf,
     databaseOf: (home: string) => path.join(home, 'state', 'engine.db'),
     /** 假命令行收到的用户消息 */
     received: () => read().filter(t => t.user !== undefined).map(t => t.user!),
     starts: () => read().filter(t => t.start),
+    forks: () => read().filter(t => t.fork).map(t => t.fork!),
     rewinds: () => read().filter(t => t.rewind).map(t => t.rewind!),
     clear: () => fs.rmSync(trace, { force: true }),
     dump: () => ({ trace: read(), hosts: hosts.map(h => { try { return { errors: h.errors, stop: h.stop,

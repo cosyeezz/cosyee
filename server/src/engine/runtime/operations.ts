@@ -110,6 +110,9 @@ export async function configure(s: Session, patch: ConfigureSession): Promise<Co
   return { revision, fields };
 }
 
+/** 子会话已登记，展示历史和绑定还没建完 */
+export interface ForkIntent { from: string; messageId?: string; cwd: string; nativeId: string }
+
 interface RewindIntent { messageId: string; anchor?: string; dropTurns: number }
 
 async function idleLive(s: Session) {
@@ -161,7 +164,7 @@ const REFUSED = new Set(['UNSUPPORTED', 'INVALID_ARGUMENT', 'SESSION_NOT_FOUND',
 export async function invoke(s: Session, cap: string, op: string, payload: unknown) {
   supported(s.engine.has(cap));
   const r = s.record;
-  const p = payload as { messageId?: string; interrupt?: boolean; title?: string; focus?: string; on: boolean; taskId: string; toolUseId: string };
+  const p = payload as { messageId?: string; interrupt?: boolean; title?: string; track?: boolean; focus?: string; on: boolean; taskId: string; toolUseId: string };
   if (cap === 'subagents' && op === 'history') {
     const history = s.engine.adapter.nativeHistory;
     supported(history?.subagent && r.native);
@@ -213,12 +216,24 @@ export async function invoke(s: Session, cap: string, op: string, payload: unkno
       const { row, anchor, dropTurns } = s.store.point(s.sessionId, p.messageId);
       supported(live.fork);
       const native = await live.fork({ anchor, dropTurns });
-      const fork = s.registry.add(s.engine, {
-        cwd: r.cwd, account: r.account, kind: r.kind, model: r.model, effort: r.effort, resources: r.resources,
-        systemPrompt: r.systemPrompt, title: p.title ?? r.title, parent: { sessionId: s.sessionId }, unattended: r.unattended,
-      }, { native });
-      s.store.branch(s.sessionId, row, fork.sessionId);
-      return { sessionId: fork.sessionId };
+      let fork: ReturnType<typeof s.registry.add> | undefined;
+      try {
+        return s.store.transaction(() => {
+          fork = s.registry.add(s.engine, {
+            cwd: r.cwd, account: r.account, kind: r.kind, model: r.model, effort: r.effort, resources: r.resources,
+            systemPrompt: r.systemPrompt, title: p.title ?? r.title, parent: { sessionId: s.sessionId }, unattended: r.unattended,
+          }, { native });
+          s.store.branch(s.sessionId, row, fork.sessionId);
+          if (p.track) {
+            s.store.intent(fork.sessionId, 'fork', 'created',
+              { from: s.sessionId, messageId: p.messageId, cwd: r.cwd, nativeId: native.id } satisfies ForkIntent);
+          }
+          return { sessionId: fork.sessionId };
+        });
+      } catch (error) {
+        if (fork) s.registry.forget(fork);
+        throw error;
+      }
     }
     default: throw fault('UNSUPPORTED', '未声明的能力操作');
   }
