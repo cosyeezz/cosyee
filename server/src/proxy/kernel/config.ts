@@ -1,7 +1,7 @@
 // 内核配置生成：每个节点一个 127.0.0.1 本地 HTTP 入站，入站直接绑定该节点（两个内核统一），网关按所选节点选端口。
 // 不开 TUN、不监听局域网、mihomo 不开 external-controller；DNS 用 DoH。
 import { stringify as toYaml } from 'yaml';
-import type { KernelNode } from '../../egress/subscription.js';
+import { withReality, type KernelNode } from '../../egress/subscription.js';
 
 export const DEFAULT_DOH = ['https://1.1.1.1/dns-query', 'https://1.0.0.1/dns-query'];
 
@@ -11,7 +11,7 @@ export interface PortedNode {
 }
 
 export function mihomoConfig(nodes: PortedNode[], doh: string[] = DEFAULT_DOH): string {
-  const proxies = nodes.map(({ node }, i) => ({ ...node.mihomo, name: `p${i}` }));
+  const proxies = nodes.map(({ node }, i) => ({ ...withReality(node.mihomo ?? {}), name: `p${i}` }));
   const listeners = nodes.map(({ port }, i) => ({ name: `in${i}`, type: 'http', listen: '127.0.0.1', port, proxy: `p${i}` }));
   const cfg = {
     'allow-lan': false,

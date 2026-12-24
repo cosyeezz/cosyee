@@ -556,6 +556,19 @@ describe('网关配置与变更范围', () => {
     expect(changedSpaces(before, addedNode).size).toBe(0);
   });
 
+  it('gatewayConfig 为 REALITY 节点补上 MLKEM 和指纹，已写明的不覆盖', () => {
+    const base = { type: 'vless', server: '203.0.113.1', port: 443, uuid: 'u', tls: true };
+    expect(gatewayConfig({ ...base, 'reality-opts': { 'public-key': 'pk' } }).proxies[0]).toMatchObject({
+      'client-fingerprint': 'chrome', 'reality-opts': { 'public-key': 'pk', 'support-x25519mlkem768': true },
+    });
+    expect(gatewayConfig({
+      ...base, 'client-fingerprint': 'firefox', 'reality-opts': { 'public-key': 'pk', 'support-x25519mlkem768': false },
+    }).proxies[0]).toMatchObject({
+      'client-fingerprint': 'firefox', 'reality-opts': { 'support-x25519mlkem768': false },
+    });
+    expect(gatewayConfig(base).proxies[0]).not.toHaveProperty('client-fingerprint');
+  });
+
   it('gatewayConfig 固定 mihomo 参数并只带一个代理出站', () => {
     const proxy = {
       type: 'socks5', server: '203.0.113.1', port: 1080, username: 'u', password: 'secret-password',

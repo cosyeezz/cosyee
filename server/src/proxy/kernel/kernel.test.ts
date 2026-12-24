@@ -21,6 +21,7 @@ describe('kernel config', () => {
       { name: 'in1', type: 'http', listen: '127.0.0.1', port: 20001, proxy: 'p1' },
     ]);
     expect(cfg.rules).toEqual(['MATCH,REJECT']);
+    expect(cfg.proxies[0]['reality-opts']).toMatchObject({ 'public-key': 'PUBKEY', 'support-x25519mlkem768': true });
   });
 
   it('xray: inbound i routes to outbound i, default blackhole', () => {

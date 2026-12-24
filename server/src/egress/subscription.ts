@@ -310,6 +310,21 @@ export function specToMihomo(s: NodeSpec): Record<string, unknown> {
   return p;
 }
 
+/**
+ * 交给 mihomo 前补齐 REALITY 参数，写在生成配置时，已保存的节点不用重新导入。
+ * 新版 Xray（实测 26.11.9）拒绝不带 X25519MLKEM768 的握手，mihomo 默认不带；旧版服务端打开也能连。
+ * mihomo 没有指纹就不连 REALITY，按 Xray 的习惯默认 chrome。
+ */
+export function withReality<T extends Record<string, unknown>>(proxy: T): T {
+  const opts = proxy['reality-opts'];
+  if (!opts || typeof opts !== 'object') return proxy;
+  return {
+    ...proxy,
+    'client-fingerprint': proxy['client-fingerprint'] || 'chrome',
+    'reality-opts': { 'support-x25519mlkem768': true, ...opts },
+  };
+}
+
 /** NodeSpec → Xray outbound；Xray 不支持的返回 null（协议不支持，或跳过证书校验：Xray 26 已移除 allowInsecure） */
 export function specToXray(s: NodeSpec): Record<string, unknown> | null {
   if (!XRAY_TYPES.has(s.type) || (s.tls && s.insecure)) return null;

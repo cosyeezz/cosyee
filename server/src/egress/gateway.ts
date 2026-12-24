@@ -4,6 +4,7 @@ import { once } from 'node:events';
 import type { TopologyExit } from '@cosyee/shared';
 import { fault, type VmHost } from '../engine/contract.js';
 import { proxySpec, type ProxySpec } from './nodes.js';
+import { withReality } from './subscription.js';
 
 export interface Gateway {
   exited: Promise<void>;
@@ -32,7 +33,7 @@ export function gatewayConfig(proxy: ProxySpec) {
       enable: true, ipv6: false, 'enhanced-mode': 'fake-ip', 'use-hosts': false, 'use-system-hosts': false,
       nameserver: ['https://1.1.1.1/dns-query#ONLY'],
     },
-    proxies: [{ ...proxySpec(proxy), name: 'ONLY' }], rules: ['MATCH,ONLY'],
+    proxies: [{ ...withReality(proxySpec(proxy)), name: 'ONLY' }], rules: ['MATCH,ONLY'],
   };
 }
 
