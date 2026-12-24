@@ -588,6 +588,8 @@ function killTree(proc: ChildProcess): void {
   } catch { /* 已退出 */ }
 }
 
+const HOST_ACCOUNT_IN_VM = '本机账号不能在虚拟机模式下使用，请重新添加账号，在虚拟机里登录';
+
 function defaultSpawnLogin(env: NodeJS.ProcessEnv): ChildProcess {
   const spec = spawnSpec(resolveClaude(), ['auth', 'login', '--claudeai']);
   assertProxyReady();
@@ -627,7 +629,7 @@ export class Accounts {
       testAccount: (id) => this.runTestAccount(id, false),
       readWindow: async (id) => {
         const row = this.record(id);
-        if (!row || row.disabled || row.api || isIsolatedDir(row.dir, 'claude') || this.isLoggingIn(id)) return null;
+        if (!row || row.disabled || row.api || this.noHost(row.dir) || this.isLoggingIn(id)) return null;
         const lease = acquireAccountUse(this.db, claudeKey(id));
         if (!lease) return null;
         try {
@@ -649,6 +651,11 @@ export class Accounts {
     });
   }
 
+  /** 不允许由本机启动 Claude 或发请求：虚拟机模式下的所有账号，以及任何模式下的独立账号。 */
+  private noHost(dir: string | null | undefined): boolean {
+    return this.isolated || isIsolatedDir(dir, 'claude');
+  }
+
   private availableAccount(id: string): AccountRecord | undefined {
     try {
       if (this.disposed || this.isLoggingIn(id)) return;
@@ -662,7 +669,7 @@ export class Accounts {
 
   private probeAccount(id: string): AccountRecord | undefined {
     const row = this.availableAccount(id);
-    return !row || row.api || isIsolatedDir(row.dir, 'claude') ? undefined : row;
+    return !row || row.api || this.noHost(row.dir) ? undefined : row;
   }
 
   private observeResetProbe(id: string, generation?: number): void {
@@ -965,7 +972,7 @@ export class Accounts {
       login: { status: loggedIn ? 'loggedIn' : 'loggedOut',
         ...(info.loggedIn || !verified ? { expiresAt: info.loginExpiresAt } : {}) },
     } });
-    if (!fresh.api && !isIsolatedDir(dir, 'claude') && (loggedIn || previous?.resetProbe)) {
+    if (!fresh.api && !this.noHost(dir) && (loggedIn || previous?.resetProbe)) {
       const enabled = readResetProbeEnabled(dir ?? baseClaudeHome());
       const status = changedIdentity
         ? { enabled, state: 'idle' as const, window: '5h' as const }
@@ -1171,7 +1178,7 @@ export class Accounts {
    */
   prepare(accountId: string): void {
     const dir = this.dirFor(accountId);
-    if (dir && (this.isolated || isIsolatedDir(dir, 'claude'))) return;
+    if (dir && this.noHost(dir)) return;
     this.syncSubagentBack(accountId, { silent: true });
     if (!dir) return;
     try {
@@ -1188,7 +1195,7 @@ export class Accounts {
     const mainDir = accountId === DEFAULT_ID
       ? (this.isDefaultHidden() ? undefined : null)
       : this.dirFor(accountId);
-    if (isIsolatedDir(mainDir, 'claude')) return null;
+    if (this.noHost(mainDir)) return null;
     const row = this.record(accountId);
     if (!row || row.disabled || row.hiddenIdentity || mainDir === undefined || this.isLoggingIn(accountId)
       || (row.api && !this.resolveApi(accountId, mainDir))) return null;
@@ -1221,7 +1228,7 @@ export class Accounts {
    */
   syncSubagentBack(accountId: string, opts?: { silent?: boolean }): boolean {
     const mainDir = this.dirFor(accountId);
-    if (mainDir === undefined || isIsolatedDir(mainDir, 'claude')) return false;
+    if (mainDir === undefined || this.noHost(mainDir)) return false;
     if (this.isLoggingIn(accountId)) return false;
     try {
       const wrote = syncSubagentToMain(accountId, mainDir, this.deps.subagentSpace);
@@ -1265,7 +1272,7 @@ export class Accounts {
    * 等默认账号进程数归零时由 onProcessesIdle 补做。
    */
   private sync(dir: string): void {
-    if (this.isolated || isIsolatedDir(dir, 'claude')) return;
+    if (this.noHost(dir)) return;
     if ((this.deps.processes?.(DEFAULT_ID) ?? 0) > 0) {
       this.pendingSync.add(dir);
       return;
@@ -1487,7 +1494,7 @@ export class Accounts {
         if (e.id === apiDef) e.delegateDefault = true;
       } else {
         if (e.id === claudeDef) e.delegateDefault = true;
-        if (e.loggedIn && !isIsolatedDir(this.dirFor(e.id), 'claude')) e.resetProbe = this.resetProbe.statusOf(e.id);
+        if (e.loggedIn && !this.noHost(this.dirFor(e.id))) e.resetProbe = this.resetProbe.statusOf(e.id);
       }
       const lt = this.lastTests.get(e.id);
       if (lt) e.lastTest = { ...lt };
@@ -1618,7 +1625,7 @@ export class Accounts {
     const members = this.apiGroupMembers(tag);
     const options = new Set<string>();
     await mapLimited(members, 4, async (m) => {
-      if (isIsolatedDir(m.dir, 'claude')) return;
+      if (this.noHost(m.dir)) return;
       try {
         const src = this.modelMapSourceOf(m.cfg);
         const list = src ? await src.list(m.id) : (await this.modelList({ id: m.id })).models;
@@ -1836,7 +1843,7 @@ export class Accounts {
   /** 映射表下拉用：来源信息 + 可选模型 id */
   async modelMapOptions(id: string): Promise<ModelMapOptions> {
     const { dir, source } = this.modelMapTarget(id);
-    if (isIsolatedDir(dir, 'claude')) throw new HttpError(400, '虚拟机模式下请手动填写模型');
+    if (this.noHost(dir)) throw new HttpError(400, '虚拟机模式下请手动填写模型');
     return { source: { label: source.label, autoUpdates: source.autoUpdates }, models: await source.list(id) };
   }
 
@@ -1863,7 +1870,7 @@ export class Accounts {
       this.notifyChange({ reset: id, notify: 'refresh' });
       return { dir, source };
     });
-    if (models === null && !isIsolatedDir(dir, 'claude')) await source.restore(id);
+    if (models === null && !this.noHost(dir)) await source.restore(id);
   }
 
   /** 把账号的模型映射换成 map（不设自定义标记）：来源「恢复默认」时用 */
@@ -1934,7 +1941,7 @@ export class Accounts {
   /** 兼容端点的每次尝试都检查原代次，不允许携带认证头跟随重定向。 */
   async modelList(opts: ApiTargetInput & { id?: unknown }): Promise<ApiModelListing> {
     const account = opts.id == null ? undefined : this.editableApi(opts.id);
-    if ((account && isIsolatedDir(account.dir, 'claude')) || (!account && this.isolated)) {
+    if (this.noHost(account?.dir)) {
       throw new HttpError(400, '虚拟机模式下请手动填写模型');
     }
     const cfg = apiTarget(opts, account?.old);
@@ -2496,6 +2503,7 @@ export class Accounts {
     const row = this.record(id);
     if (!row || row.hiddenIdentity) throw new HttpError(404, '账号不存在');
     if (isIsolatedDir(row.dir, 'claude')) throw new HttpError(400, '虚拟机里的账号暂不支持');
+    if (this.isolated) throw new HttpError(400, HOST_ACCOUNT_IN_VM);
     if (row.api) throw new HttpError(400, '只有 Claude 订阅账号支持重置探测');
     if (this.probeAccount(id)?.generation !== row.generation) throw new HttpError(409, '账号当前不可用');
     const dir = id === DEFAULT_ID ? null : row.dir;
@@ -2517,6 +2525,7 @@ export class Accounts {
     const row = this.record(id);
     if (!row || row.hiddenIdentity) throw new HttpError(404, '账号不存在');
     if (!this.current(id, row.generation) || (!manual && row.disabled)) throw new HttpError(409, '账号状态已变化');
+    if (this.isolated && !isIsolatedDir(row.dir, 'claude')) throw new HttpError(409, HOST_ACCOUNT_IN_VM);
     const existing = this.testing.get(id);
     if (existing) return existing;
     const lease = manual ? acquireAccountDiagnosticUse(this.db, key) : acquireAccountUse(this.db, key);

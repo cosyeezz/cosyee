@@ -562,6 +562,59 @@ describe('独立账号目录（isolated）', () => {
       expect(fetchSpy).not.toHaveBeenCalled();
     });
 
+    it('虚拟机模式下本机默认账号和本机目录账号一律不启动本机 Claude、不发请求', async () => {
+      const stateFile = path.join(tmp, 'cosyee', 'state.json');
+      const store = new StateStore(stateFile);
+      cleanup.push(() => store.closeAccounts());
+      await store.load();
+      const login = (dir: string, uuid: string) => {
+        fs.mkdirSync(dir, { recursive: true });
+        fs.writeFileSync(path.join(dir, '.credentials.json'), JSON.stringify({ claudeAiOauth: { accessToken: 'tok-' + uuid } }));
+        fs.writeFileSync(path.join(dir, '.claude.json'), JSON.stringify({ oauthAccount: { accountUuid: uuid, displayName: uuid } }));
+      };
+      login(baseClaudeHome(), 'u-default');
+      const hostDir = path.join(accountsRoot(), 'host1');
+      login(hostDir, 'u-host');
+      const apiDir = path.join(accountsRoot(), 'hostapi');
+      fs.mkdirSync(apiDir, { recursive: true });
+      const fetchSpy = vi.fn(async () => new Response(JSON.stringify({ data: [{ id: 'm1' }] })));
+      vi.stubGlobal('fetch', fetchSpy);
+      const resolveClaude = vi.fn(() => 'claude');
+      const spawnTest = vi.fn(() => { throw new Error('禁止启动本机 Claude'); });
+      const fetchUsage = vi.fn(async () => null);
+      const fetchCliModels = vi.fn(async () => null);
+      const vmTestAccount = vi.fn();
+      const deps = { store, running: () => 0, stop: async () => {}, onChanged: () => {},
+        resolveClaude, spawnTest: spawnTest as never, fetchUsage, fetchCliModels, vmTestAccount };
+
+      // 本机模式先登记两个本机账号
+      const host = new Accounts({ ...deps, isolated: false });
+      store.accountDb.write([{ op: 'add', family: 'claude', account: { id: 'host1', label: 'Host', dir: hostDir, createdAt: 1 } }]);
+      const apiId = await host.saveApi({ baseUrl: 'https://api.example.test', apiKey: 'sk-host', label: 'Host API', tag: 'hostgroup',
+        models: { default: 'claude-sonnet-4-6' } });
+      expect(isIsolatedDir(host.dirFor(apiId), 'claude')).toBe(false);
+      host.dispose();
+      fetchSpy.mockClear();
+
+      const accounts = new Accounts({ ...deps, isolated: true });
+      cleanup.push(() => accounts.dispose());
+      for (const id of ['default', 'host1', apiId]) {
+        await expect(accounts.testAccount(id), id).rejects.toMatchObject({ status: 409, message: expect.stringContaining('重新添加账号') });
+        expect(accounts.prepareSubagent(id), id).toBeNull();
+        expect(accounts.syncSubagentBack(id), id).toBe(false);
+      }
+      for (const id of ['default', 'host1']) {
+        expect(() => accounts.setResetProbe(id, true), id).toThrow('重新添加账号');
+        expect(() => accounts.runResetProbe(id), id).toThrow('重新添加账号');
+      }
+      const listed = (await accounts.listAsync()).list;
+      expect(listed.filter(a => a.resetProbe)).toEqual([]);
+      await expect(accounts.modelList({ id: apiId })).rejects.toThrow('虚拟机模式下请手动填写模型');
+      expect((await accounts.apiGroupModelMap('hostgroup')).options).toEqual([]);
+      expect(fetchSpy).not.toHaveBeenCalled();
+      for (const spy of [resolveClaude, spawnTest, fetchUsage, fetchCliModels, vmTestAccount]) expect(spy).not.toHaveBeenCalled();
+    });
+
     it('AccountService 对独立 Claude 账号采不到额度时不写 quotaFailed、不进退避且不调 balance', async () => {
       const stateFile = path.join(tmp, 'cosyee', 'state.json');
       const store = new StateStore(stateFile);

@@ -11,6 +11,7 @@ import { WebSocket } from 'ws';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { DELEGATE_BACKEND_IDS, type AccountDeltaMessage, type AccountFamilyStates, type AccountLogin, type AccountSnapshot,
   type ServerMsg, type SubagentState } from '@cosyee/shared';
+import { isolatedAccountsRoot } from './isolated.js';
 import { AccountService } from './account-service.js';
 import { AccountSnapshotIndex } from './account-snapshot.js';
 import type { KiroRuntime } from './subagent-accounts.js';
@@ -1203,6 +1204,41 @@ it('真实调度入口区分后台和手动刷新：新鲜窗口仅跳过后台�
   expect(deps.usage).toHaveBeenCalledWith('default', null, expect.any(AbortSignal));
   expect(deps.record).toHaveBeenCalledOnce();
   expect(accountUseCount(db, claude)).toBe(0);
+});
+
+it('后台额度采集进行中手动查额度：本机账号共用同一请求，独立账号重新向虚拟机请求', async () => {
+  const run = async (key: { family: 'claude'; id: string }, dir: string | null, db: AccountDatabase) => {
+    const { deps, open, scheduler, sources } = fixture(db);
+    db.write([{ op: 'observe', key, generation: db.get(key)!.generation, value: { at: Date.now() - 1000, login: { status: 'loggedIn' } } }]);
+    sources.claude.observeStatus.mockResolvedValue(true);
+    const waiting: Array<() => void> = [];
+    const usage = vi.fn((..._args: unknown[]) => new Promise<ReturnType<typeof sample>>(done => {
+      waiting.push(() => done(sample(Date.now())));
+    }));
+    deps.usage = usage;
+    const service = open();
+    await tick();
+    service.start();
+    scheduler.start();
+    const background = Promise.all(scheduler.snapshot().map(job => scheduler.runNow(job.id)));
+    await vi.waitFor(() => expect(usage).toHaveBeenCalledTimes(1));
+    const manual = service.usage(key.id);
+    await tick();
+    const calls = usage.mock.calls.map(args => [args[0], args[1], ...args.slice(3)]);
+    for (const finish of waiting) finish();
+    expect(await manual).toMatchObject({ limits: [{ percent: 20 }] });
+    await background;
+    expect(calls.every(call => call[1] === dir)).toBe(true);
+    return calls.map(call => call.slice(2));
+  };
+  expect(await run(claude, null, memory())).toEqual([[]]);
+
+  const db = memory();
+  db.write([{ op: 'patch', key: claude, patch: { disabled: true } }]);
+  const dir = path.join(isolatedAccountsRoot('claude'), 'iso1');
+  fs.mkdirSync(dir, { recursive: true });
+  db.write([{ op: 'add', family: 'claude', account: { id: 'iso1', label: '', dir, createdAt: 1 } }]);
+  expect(await run({ family: 'claude', id: 'iso1' }, dir, db)).toEqual([[false], [true]]);
 });
 
 it('本地观察没更新时不报刷新成功；API、未授权和无法确认的来源不能探额度', async () => {

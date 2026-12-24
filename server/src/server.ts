@@ -759,6 +759,7 @@ async function assembleServer(
     const dir = options.env?.CLAUDE_CONFIG_DIR;
     const credDir = options.env?.CLAUDE_SECURESTORAGE_CONFIG_DIR;
     const id = dir && path.basename(dir);
+    if (vmMode) throw new HttpError(409, '虚拟机模式下不能从本机启动 Claude');
     if (isIsolatedDir(dir, 'claude') || isIsolatedDir(credDir, 'claude')
       || (id && isIsolatedDir(accounts?.dirFor(id), 'claude'))) {
       throw new HttpError(409, '这个账号只能在虚拟机里使用');
@@ -2021,6 +2022,8 @@ async function assembleServer(
           disk: modelsDisk,
         }), a.id, a.dir).get(refresh);
       }
+      // 虚拟机模式下本机账号不能用，也不能为它启动本机 Claude
+      if (vmMode) return null;
       // Kiro 账号：刷新时先从内置服务重新拉模型并写回映射（会触发账号重置），再取模型表；拉取失败保留旧映射
       if (refresh && accounts?.isKiro(a.id)) await kiro?.refreshModels(a.id).catch(() => false);
       if (closingAccounts) return null;
@@ -2544,7 +2547,7 @@ async function assembleServer(
     occupied,
     usage: (id, dir, signal, manual = false) => isIsolatedDir(dir, 'claude')
       ? fetchIsolatedClaudeQuota(vmClaudeBridge, id, manual, signal)
-      : fetchUsage(dir, signal),
+      : vmMode ? Promise.resolve(null) : fetchUsage(dir, signal),
     balance: async (id, dir, signal) => {
       // 旧 balance() 还会枚举全部凭据同步邮箱。这里只用同一 Admin 单账号余额入口，不启动服务。
       if (signal.aborted || !kiro!.proxy.isRunning() || kiro!.proxy.serviceState().proxy !== 'ready') return null;

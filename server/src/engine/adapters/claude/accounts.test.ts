@@ -56,6 +56,23 @@ it('主会话和委派分别按原默认规则选，默认账号继承配置，�
   await expect(sites.site('../x', 'host')).rejects.toMatchObject({ code: 'ACCOUNT_NOT_FOUND' });
 });
 
+it('选中的独立账号没登录时只换另一个独立账号，不改用本机账号', async () => {
+  options.accounts.activeId = () => 'iso1';
+  options.accounts.subagentClaudeId = () => 'iso1';
+  const sites = new AccountSites(options);
+  expect(await sites.defaultAccount()).toBe('iso1');
+  isoRow.loggedIn = false;
+  expect(await sites.defaultAccount()).toBeNull();
+  expect(await sites.defaultAccount('delegate')).toBeNull();
+  const iso2 = path.join(isolatedAccountsRoot('claude'), 'iso2');
+  await fs.mkdir(iso2);
+  const { listAsync, dirFor } = options.accounts;
+  options.accounts.listAsync = async () => ({ list: [...(await listAsync()).list, { ...isoRow, id: 'iso2', loggedIn: true }] });
+  options.accounts.dirFor = id => id === 'iso2' ? iso2 : dirFor(id);
+  expect(await sites.defaultAccount()).toBe('iso2');
+  expect(await sites.defaultAccount('delegate')).toBe('iso2');
+});
+
 it('S2 只绑定整个独立账号目录，项目历史落在共享根，不产生凭据副本', async () => {
   const sites = new AccountSites(options);
   const site = await sites.site('iso1', 'sandbox');

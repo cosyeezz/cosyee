@@ -595,7 +595,9 @@ export class AccountService implements AccountSnapshots {
     // 必须先核对当前公开身份，再复用同代的在途请求。Kiro 只采自己的余额。
     if (row.api ? row.api.kind !== 'kiro' : !this.subscriptionCurrent(row)) return Promise.resolve(null);
     const old = this.pending.get(id);
-    if (old?.generation === generation && !old.controller.signal.aborted && (!manual || old.manual)) return old.result;
+    // 独立账号的后台采样不启动虚拟机，手动刷新不能拿它的空结果；本机账号始终共用在途请求。
+    const reusable = !manual || old?.manual || !isIsolatedDir(row.dir, 'claude');
+    if (old?.generation === generation && !old.controller.signal.aborted && reusable) return old.result;
     // 调度采集已持有租约；直接用量、轮末余额独立持有。pending 只负责单飞，不代表占用。
     const lease = signal ? null : acquireAccountUse(this.deps.db, row, 'collection');
     if (!signal && !lease) return Promise.resolve(null);
@@ -624,7 +626,8 @@ export class AccountService implements AccountSnapshots {
           if (info) quota = { kind: 'kiro', info };
         }
       } else {
-        const info = await this.deps.usage(id, id === 'default' ? null : row.dir, signal, manual);
+        const info = isolated ? await this.deps.usage(id, row.dir, signal, manual)
+          : await this.deps.usage(id, id === 'default' ? null : row.dir, signal);
         if (info && info.at >= started) quota = { kind: 'claude', info };
       }
     } catch { /* 服务商异常只记录失败，保留原值。 */ }
