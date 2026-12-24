@@ -57,9 +57,9 @@ function baseEnv(source: NodeJS.ProcessEnv, baseStart?: ChildBase): NodeJS.Proce
   return env;
 }
 
-/** VM 分支唯一的子进程环境构造函数：客体基础变量 + 账号 site.env/unset（overlay 里 undefined 表示删除）。 */
+/** VM 分支唯一的子进程环境构造函数：客体基础变量 + 子进程 overlay（overlay 里 undefined 表示删除）。
+ * 只有账号 site.env/unset 在 baseEnv 里禁止 PATH；用户 stdio MCP 配置等子进程自身的 overlay 允许带 PATH。 */
 export function childEnvironment(base: NodeJS.ProcessEnv, overlay?: Record<string, string | undefined>): NodeJS.ProcessEnv {
-  assertNoPath(overlay, [], '子进程环境');
   const env: NodeJS.ProcessEnv = { ...base };
   for (const [key, value] of Object.entries(overlay ?? {})) {
     if (value === undefined) delete env[key];

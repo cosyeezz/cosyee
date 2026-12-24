@@ -118,7 +118,7 @@ export async function bindDriver(link: Link, ...source: [driver: EngineDriver] |
 
 export async function start(link: Link, spec: Launch, createDriver: Factory) {
   // start.json 里的 env/unset 是 site.env 与账号 unset 在客体侧的落地点：接到进程托管上，
-  // 直接 spawn 与 vm.spawn 子进程都以此为基（守卫设置的 PATH 由 process.ts 拒绝覆盖）。
+  // 直接 spawn 与 vm.spawn 子进程都以此为基（账号 site.env/unset 不得覆盖或删除守卫设置的 PATH）。
   const tasks = processes(link, undefined, { env: spec.env, unset: spec.unset });
   let workDir: string;
   try {

@@ -5,6 +5,7 @@ import { setImmediate as turn } from 'node:timers/promises';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { start as startHost } from '../../../engine-host/host.ts';
 import { childEnvironment, processes } from '../../../engine-host/process.ts';
+import { FakeCli } from '../engine/adapters/acp/fake.js';
 import type { DriverContext, DriverProcess, EngineDriver, Link } from '../engine/contract.ts';
 import { sandboxSpawn } from './client.ts';
 import { memoryLink, transportPair } from './testkit.ts';
@@ -699,17 +700,18 @@ describe('VM 子进程环境白名单构造', () => {
       const reason = expect.objectContaining({ code: 'INVALID_ARGUMENT', message: expect.stringContaining('guard.py') });
       expect(() => processes(memoryLink().b, undefined, { env: { [key]: '/evil/bin' } })).toThrow(reason);
       expect(() => processes(memoryLink().b, undefined, { unset: [key] })).toThrow(reason);
-      expect(() => childEnvironment({ PATH: '/cli/bin' }, { [key]: '/evil/bin' })).toThrow(reason);
-      expect(() => childEnvironment({ PATH: '/cli/bin' }, { [key]: undefined })).toThrow(reason);
-      // vm.spawn / 直启的 overlay 同样拒绝，不产生任何子进程。
+      // 其他 overlay（如用户 stdio MCP 配置的 env）不属于账号 site.env：允许带 PATH。
+      expect(childEnvironment({ PATH: '/cli/bin' }, { [key]: '/user/bin' })).toHaveProperty(key, '/user/bin');
+      expect(childEnvironment({ PATH: '/cli/bin' }, { [key]: undefined })).not.toHaveProperty(key);
+      // vm.spawn 与直接 spawn 的 overlay 也按子进程自身环境生效，不被当成 site.env 拒绝。
       const f = rpc({ env: { HOME: '/home/self' } });
       try {
-        expect(() => f.host.start('fake', [], { env: { [key]: '/evil/bin' } })).toThrow(reason);
-        await expect(f.client.call('vm.spawn',
-          { id: 'evil', command: 'fake', args: [], options: { env: { [key]: '/evil/bin' } }, unset: [] })).rejects.toMatchObject({ code: 'INVALID_ARGUMENT' });
-        await expect(f.client.call('vm.spawn',
-          { id: 'evil2', command: 'fake', args: [], options: { env: {} }, unset: [key] })).rejects.toMatchObject({ code: 'INVALID_ARGUMENT' });
-        expect(f.spawn).not.toHaveBeenCalled();
+        expect(f.host.start('fake', [], { env: { [key]: '/user/bin' } })).toBeTruthy();
+        await f.client.call('vm.spawn',
+          { id: 'mcp', command: 'fake', args: [], options: { env: { [key]: '/user/bin' } }, unset: [] });
+        expect(f.spawn).toHaveBeenCalledTimes(2);
+        expect((f.spawn.mock.calls[0]![2].env as Record<string, unknown>)[key]).toBe('/user/bin');
+        expect((f.spawn.mock.calls[1]![2].env as Record<string, unknown>)[key]).toBe('/user/bin');
       } finally {
         await f.host.stop();
       }
@@ -720,7 +722,7 @@ describe('VM 子进程环境白名单构造', () => {
 });
 
 describe('host.start 把 start.json 的 env/unset 接到进程托管', () => {
-  it('直启子进程拿到 site.env/unset，宿主变量不透传，PATH 保持守卫值；PATH 覆盖在启动时即拒绝', async () => {
+  it('直启子进程拿到 site.env/unset，宿主变量不透传，PATH 保持守卫值；子进程 overlay 可自带 PATH', async () => {
     vi.stubEnv('PATH', '/cli/bin:/usr/local/bin:/usr/bin:/bin');
     vi.stubEnv('HOME', '/host-home');
     vi.stubEnv('HTTPS_PROXY', 'http://host-proxy:7890');
@@ -750,8 +752,10 @@ describe('host.start 把 start.json 的 env/unset 接到进程托管', () => {
       expect(env).toMatchObject({ PATH: '/cli/bin:/usr/local/bin:/usr/bin:/bin', HOME: '/home/self', LANG: 'C.UTF-8', KEEP: 'site' });
       for (const key of ['EXTRA', 'DROP', 'HTTPS_PROXY', 'GH_TOKEN', 'COSYEE_HOME', 'HOST_ONLY_SECRET'])
         expect(Object.hasOwn(env, key), key).toBe(false);
-      expect(() => ctxRef.spawn(process.execPath, ['-e', script], { env: { Path: '/evil/bin' } })).toThrow(
-        expect.objectContaining({ code: 'INVALID_ARGUMENT', message: expect.stringContaining('guard.py') }));
+      const overlaid = ctxRef.spawn(process.execPath, ['-e', script], { env: { PATH: '/user/bin' } });
+      const overlaidEnv = await childEnv(overlaid.child);
+      await overlaid.exited;
+      expect(overlaidEnv.PATH).toBe('/user/bin');
       await client.call('driver.dispose', {});
       client.close();
       await turn();
@@ -776,5 +780,37 @@ describe('host.start 把 start.json 的 env/unset 接到进程托管', () => {
     } finally {
       vi.unstubAllEnvs();
     }
+  });
+});
+
+describe('虚拟机内 ACP 驱动与用户 stdio MCP 环境', () => {
+  it.each(['codebuddy', 'dsh', 'kirocli'] as const)('%s 用户 MCP 配置 env 带 PATH 时正常启动，不显示 failed', async type => {
+    const f = new FakeCli(type);
+    try {
+      const base = { PATH: '/cli/bin:/usr/local/bin:/usr/bin:/bin', HOME: '/home/self' };
+      const realSpawn = f.ctx.spawn.bind(f.ctx);
+      const seen: NodeJS.ProcessEnv[] = [];
+      f.ctx.spawn = (cmd, args, o) => {
+        // 与虚拟机进程托管一致：overlay 经 childEnvironment 合并到客体基础环境。
+        const env = childEnvironment(base, o?.env);
+        seen.push(env);
+        return realSpawn(cmd, args, { ...o, env });
+      };
+      const spec = await f.spec();
+      spec.resources.mcp = [{ name: 'demo', transport: 'stdio', command: 'fixture-mcp', args: [],
+        env: { PATH: '/user/mcp/bin', FOO: 'bar' } }];
+      const driver = await f.adapter.createDriver(f.ctx);
+      try {
+        const s = await driver.start(spec, () => {});
+        await vi.waitFor(async () => {
+          expect((await s.inventory()).mcp.find(m => m.name === 'demo')?.state).toBe('connected');
+        }, { interval: 10 });
+        const inv = await s.inventory();
+        expect(inv.mcp.find(m => m.name === 'demo')).toMatchObject({ state: 'connected', toolIds: ['mcp__demo__sample'] });
+        expect(inv.mcp.some(m => m.state === 'failed')).toBe(false);
+        expect(seen.find(env => env.FOO === 'bar')).toMatchObject({ PATH: '/user/mcp/bin', FOO: 'bar' });
+        await s.close();
+      } finally { await driver.dispose(); }
+    } finally { f.cleanup(); }
   });
 });
