@@ -1,5 +1,5 @@
 import { PassThrough } from 'node:stream';
-import { describe, expect, it, vi } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { EgressInfo, TopologyExit } from '@cosyee/shared';
 import { EngineFault, type VmHost } from '../engine/contract.js';
 import { GATEWAY, gatewayConfig, vmGateways } from './gateway.js';
@@ -137,6 +137,49 @@ describe('NamespaceNetworks', () => {
     expect(fake.starts[1].netns).toBe(netns);
     expect(network.state('ns1')).toBe('ok');
     await network.close();
+  });
+
+  describe('连通后的定时核验', () => {
+    afterEach(() => { vi.useRealTimers(); });
+
+    it('偶发失败不断开网关，恢复后重新计数；连续三次失败才断网', async () => {
+      vi.useFakeTimers();
+      const fake = fakeDriver();
+      const network = new NamespaceNetworks(fake.driver, () => config([{ id: 'ns1', nodeId: 'n1' }]));
+      await network.ensure('ns1');
+      const good = async () => ({ ip: '198.51.100.1', country: 'US', checkedAt: 300 });
+      const bad = async () => { throw new Error('timeout'); };
+      fake.setVerify(bad);
+      await vi.advanceTimersByTimeAsync(60_000);
+      await vi.advanceTimersByTimeAsync(10_000);
+      expect(fake.gateways[0].verify).toHaveBeenCalledTimes(3);
+      expect(network.state('ns1')).toBe('ok');
+      expect(fake.gateways[0].stopped).toBe(false);
+
+      fake.setVerify(good);
+      await vi.advanceTimersByTimeAsync(10_000);
+      expect(network.view('ns1').exit?.checkedAt).toBe(300);
+      fake.setVerify(bad);
+      await vi.advanceTimersByTimeAsync(60_000);
+      await vi.advanceTimersByTimeAsync(10_000);
+      expect(network.state('ns1')).toBe('ok');
+      expect(fake.starts).toHaveLength(1);
+      await vi.advanceTimersByTimeAsync(10_000);
+      expect(network.state('ns1')).toBe('fault');
+      expect(fake.gateways[0].stopped).toBe(true);
+      await network.close();
+    });
+
+    it('核验期间网关退出，立即断网，不等三次', async () => {
+      vi.useFakeTimers();
+      const fake = fakeDriver();
+      const network = new NamespaceNetworks(fake.driver, () => config([{ id: 'ns1', nodeId: 'n1' }]));
+      await network.ensure('ns1');
+      fake.setVerify(async () => { fake.gateways[0].crash(); await Promise.resolve(); throw new Error('gone'); });
+      await vi.advanceTimersByTimeAsync(60_000);
+      expect(network.state('ns1')).toBe('fault');
+      await network.close();
+    });
   });
 
   it('网关启动失败时阻断并在关闭时清理命名空间', async () => {

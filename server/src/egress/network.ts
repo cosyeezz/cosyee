@@ -13,7 +13,12 @@ interface Space {
   timer?: NodeJS.Timeout;
   opening?: Promise<{ netns: string }>;
   exited?: boolean;
+  /** 已连通后连续核验失败的次数 */
+  misses?: number;
 }
+
+/** 大流量占满带宽时核验请求会超时。流量仍只走原节点，连续失败到这个次数才判故障。 */
+const VERIFY_MISSES = 3;
 
 interface BrowserLease {
   key: string;
@@ -141,7 +146,7 @@ export class NamespaceNetworks implements NamespaceNetwork {
     if (this.closed || this.spaces.get(id) !== s || this.paused.has(id) || !this.proxy(id)) return;
     s.timer = setTimeout(() => {
       void this.connect(id, true).catch(() => {});
-    }, s.state === 'ok' ? 60_000 : 10_000);
+    }, s.state === 'ok' && !s.misses ? 60_000 : 10_000);
     s.timer.unref();
   }
 
@@ -167,13 +172,15 @@ export class NamespaceNetworks implements NamespaceNetwork {
 
   private async start(id: string, s: Space, proxy: ProxySpec) {
     try {
-      if (!s.gateway || s.state !== 'ok') {
+      const running = !!s.gateway && s.state === 'ok';
+      if (!running) {
         this.publish(id, s, 'applying');
         await this.stop(id, s);
         s.netns ??= await this.driver.create();
         if (this.spaces.get(id) !== s || this.closed || this.paused.has(id)) throw blocked();
         const gateway = await this.driver.start(s.netns, proxy);
         s.gateway = gateway;
+        s.misses = 0;
         s.exited = false;
         void gateway.exited.then(() => {
           if (s.gateway !== gateway) return;
@@ -185,8 +192,15 @@ export class NamespaceNetworks implements NamespaceNetwork {
           this.monitor(id, s);
         });
       }
-      const gateway = s.gateway;
-      const exit = await gateway.verify();
+      const gateway = s.gateway!;
+      let exit: TopologyExit;
+      try { exit = await gateway.verify(); } catch (error) {
+        s.misses = (s.misses ?? 0) + 1;
+        const alive = this.spaces.get(id) === s && gateway === s.gateway && !s.exited && !this.paused.has(id) && !this.closed;
+        if (!running || !alive || s.misses >= VERIFY_MISSES) throw error;
+        return { netns: s.netns! };
+      }
+      s.misses = 0;
       if (this.spaces.get(id) !== s || gateway !== s.gateway || this.paused.has(id) || this.closed) throw blocked();
       s.exit = exit;
       this.publish(id, s, 'ok');
