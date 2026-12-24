@@ -84,7 +84,8 @@ function fixture(...held: string[]) {
     const events: DriverEvent[] = [];
     let inner!: ReturnType<typeof observe>;
     const result = attempt.run(emit => {
-      const opening = driver.start({ ...spec, sessionId, ...overrides }, emit);
+      // 假 CLI 按发起会话号给线程起名；委派没有父会话时不传这个变量，线程会重名。
+      const opening = driver.start({ ...spec, sessionId, parent: { sessionId }, ...overrides }, emit);
       inner = observe(opening);
       return opening;
     }, event => {
