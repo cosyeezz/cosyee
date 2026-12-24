@@ -43,6 +43,7 @@ export interface LocalDualOptions {
   kirocli?: Omit<KiroHostOptions, 'legacy'>;
   piLaunch?(accountId: string): { command: string; args?: readonly string[]; dir: string; provider?: string } | undefined;
   codexGuest?: GuestInstall;
+  claudeGuest?: GuestInstall;
   routing?: Pick<RegistryOptions, 'machine' | 'bindings' | 'sandbox'> & { gate: AccountGate };
   /** 引擎事件的旁路，用来记账。不影响事件交付 */
   onEvent?: RegistryOptions['onEvent'];

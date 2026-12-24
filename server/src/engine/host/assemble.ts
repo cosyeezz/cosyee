@@ -140,7 +140,7 @@ export function createLocalDualRuntime(o: LocalDualOptions): LocalDualRuntime {
   }
   const { store } = registry;
   const { accounts, codexAccounts } = o;
-  registry.register(localAdapter(createClaudeAdapter({ machine, accounts,
+  registry.register(localAdapter(createClaudeAdapter({ machine, accounts, guest: o.claudeGuest,
     resolveApi: (id, dir) => accounts.resolveApi(id, dir),
     async version() { throw fault('UNSUPPORTED', '本机引擎不提供沙箱安装'); },
     legacy: id => {

@@ -52,10 +52,13 @@ afterEach(async () => {
   await fs.rm(root, { recursive: true, force: true });
 });
 
-it('20 项能力不含停止后台任务，安装版本固定为宿主版本', async () => {
+it('20 项能力不含停止后台任务，安装版本固定为宿主版本，传 guest 时优先返回 guest', async () => {
   expect(new Set(adapter.capabilities.map(c => c.id)).size).toBe(20);
   expect(adapter.capabilities.some(c => c.id === 'background')).toBe(false);
   expect(await adapter.guestInstall()).toEqual({ kind: 'npm', package: '@anthropic-ai/claude-code', version: '2.1.351', bin: 'claude' });
+  const custom = { kind: 'archive' as const, url: 'https://example.invalid/c.tgz', sha512: 'a'.repeat(128), version: '2.1.357', bin: 'claude' };
+  const overridden = createClaudeAdapter({ ...options, guest: custom });
+  expect(await overridden.guestInstall()).toEqual(custom);
 });
 
 it('冷认领取原绑定、模型与标题，旧配置优先，保留已删除的账号 ID', async () => {

@@ -12,6 +12,7 @@ const sha = (data: string) => createHash('sha256').update(data).digest('hex');
 interface Recorded {
   argv: readonly string[];
   input?: string | Uint8Array;
+  timeoutMs?: number;
 }
 
 function fakeVm(handler: (argv: readonly string[], input?: string | Uint8Array) =>
@@ -22,7 +23,7 @@ function fakeVm(handler: (argv: readonly string[], input?: string | Uint8Array) 
     async status() { return { kind: 'wsl2', state: 'running' }; },
     async ensure() {},
     async exec(argv, o) {
-      calls.push({ argv, input: o?.input });
+      calls.push({ argv, input: o?.input, timeoutMs: o?.timeoutMs });
       const result = handler(argv, o?.input);
       return { stdout: result.stdout ?? '', stderr: result.stderr ?? '', code: result.code };
     },
@@ -40,6 +41,8 @@ describe('CLI 安装描述校验', () => {
       .not.toThrow();
     expect(() => checkInstall({ kind: 'archive', url: 'https://example.invalid/x.tgz',
       sha256: 'a'.repeat(64), version: '1.0.0', bin: 'x' })).not.toThrow();
+    expect(() => checkInstall({ kind: 'archive', url: 'https://example.invalid/x.tgz',
+      sha512: 'f'.repeat(128), version: '1.0.0', bin: 'x' })).not.toThrow();
   });
 
   it('拒绝不安全或缺失字段的描述', () => {
@@ -52,6 +55,14 @@ describe('CLI 安装描述校验', () => {
       { kind: 'archive', url: 'http://example.invalid/x.tgz', sha256: 'a'.repeat(64), version: '1', bin: 'x' },
       { kind: 'archive', url: 'https://user:pass@example.invalid/x.tgz', sha256: 'a'.repeat(64), version: '1', bin: 'x' },
       { kind: 'archive', url: 'https://example.invalid/x.tgz', sha256: 'abc', version: '1', bin: 'x' },
+      { kind: 'archive', url: 'https://example.invalid/x.tgz', version: '1', bin: 'x' },
+      { kind: 'archive', url: 'https://example.invalid/x.tgz', sha512: 'a'.repeat(64), version: '1', bin: 'x' },
+      { kind: 'archive', url: 'https://example.invalid/x.tgz', sha512: 'a'.repeat(127), version: '1', bin: 'x' },
+      { kind: 'archive', url: 'https://example.invalid/x.tgz', sha512: 'a'.repeat(129), version: '1', bin: 'x' },
+      { kind: 'archive', url: 'https://example.invalid/x.tgz', sha512: 'A'.repeat(128), version: '1', bin: 'x' },
+      { kind: 'archive', url: 'https://example.invalid/x.tgz', sha512: 'g'.repeat(128), version: '1', bin: 'x' },
+      { kind: 'archive', url: 'https://example.invalid/x.tgz', sha512: 123, version: '1', bin: 'x' },
+      { kind: 'archive', url: 'https://example.invalid/x.tgz', sha256: 'a'.repeat(64), sha512: 'b'.repeat(128), version: '1', bin: 'x' },
       { kind: 'archive', url: 'not a url', sha256: 'a'.repeat(64), version: '1', bin: 'x' },
     ];
     for (const spec of bad) {
@@ -65,25 +76,63 @@ describe('CLI 安装描述校验', () => {
 });
 
 describe('虚拟机 CLI 与宿主部署', () => {
-  it('installCli 使用内容哈希目录并执行降权安装脚本', async () => {
+  it('installCli 使用内容哈希目录并在账号网络命名空间内执行降权下载（npm 与 curl）', async () => {
     const spec = { kind: 'npm', package: '@scope/cli', version: '2.0.0', bin: 'cli' } as const;
     const vm = fakeVm();
-    const result = await installCli(vm, spec);
+    const result = await installCli(vm, spec, '/run/netns/acct-1');
     const root = '/opt/engine/cli-' + sha(JSON.stringify(spec));
     expect(result).toEqual({ root, command: '/cli/bin/cli', version: '2.0.0' });
     expect(vm.calls).toHaveLength(1);
+    expect(vm.calls[0].timeoutMs).toBe(600_000);
     expect(vm.calls[0].argv.slice(0, 5)).toEqual(['bash', '-c', expect.stringContaining('flock 9'), 'install', root]);
-    expect(vm.calls[0].argv.slice(5)).toEqual(['cli', 'npm', '@scope/cli@2.0.0']);
-    expect(vm.calls[0].argv[2]).toContain('setpriv --reuid=65534');
-    expect(vm.calls[0].argv[2]).toContain('--ignore-scripts');
+    expect(vm.calls[0].argv.slice(5)).toEqual(['cli', 'npm', 'netns', 'acct-1', '@scope/cli@2.0.0']);
+    const script = vm.calls[0].argv[2];
+    expect(script).toContain('ip netns exec "$net_target" setpriv --reuid=65534');
+    expect(script).toContain('nsenter --net="$net_target" -- setpriv --reuid=65534');
+    expect(script).toMatch(/^\s*as_net_user npm install .*--ignore-scripts/m);
+    expect(script).toMatch(/^\s*as_net_user curl .*--max-time 480/m);
+    expect(script).not.toMatch(/^\s*as_user (npm|curl)\b/m);
+    expect(script).toMatch(/^\s*as_user python3 -I/m);
   });
 
-  it('installCli 拒绝不合法描述、上传失败和返回非零', async () => {
+  it('installCli 支持 archive 的 sha512/sha256 与 /proc/<pid>/ns/net', async () => {
+    const sha512 = 'a'.repeat(128);
+    const sha256 = 'b'.repeat(64);
+    const vm = fakeVm();
+    const spec512 = { kind: 'archive', url: 'https://example.invalid/claude.tgz', sha512, version: '2.1.357', bin: 'claude' } as const;
+    const res512 = await installCli(vm, spec512, '/run/netns/ns-claude');
+    expect(res512).toEqual({
+      root: '/opt/engine/cli-' + sha(JSON.stringify(spec512)),
+      command: '/cli/bin/claude',
+      version: '2.1.357',
+    });
+    expect(vm.calls[0].argv.slice(5)).toEqual([
+      'claude', 'archive', 'netns', 'ns-claude', 'https://example.invalid/claude.tgz', 'sha512', sha512,
+    ]);
+    expect(vm.calls[0].argv[2]).toContain('sha512sum -c --status');
+    expect(vm.calls[0].argv[2]).toContain('sha256sum -c --status');
+
+    const spec256 = { kind: 'archive', url: 'https://example.invalid/tool.tgz', sha256, version: '1.0.0', bin: 'tool' } as const;
+    await installCli(vm, spec256, '/proc/4242/ns/net');
+    expect(vm.calls[1].argv.slice(5)).toEqual([
+      'tool', 'archive', 'nsenter', '/proc/4242/ns/net', 'https://example.invalid/tool.tgz', 'sha256', sha256,
+    ]);
+  });
+
+  it('installCli 拒绝不合法描述、非法网络名、上传失败和返回非零', async () => {
     const vm = fakeVm(() => ({ code: 1 }));
-    await expect(installCli(vm, { kind: 'npm', package: 'pkg', version: '1', bin: '../x' }))
+    await expect(installCli(vm, { kind: 'npm', package: 'pkg', version: '1', bin: '../x' }, '/run/netns/ok'))
       .rejects.toMatchObject({ code: 'INVALID_ARGUMENT' });
+    for (const badNet of [
+      '', 'ok', '/run/netns/', '/run/netns/.', '/run/netns/..', '/run/netns/-flag',
+      '/run/netns/a/b', '/run/netns/a;id', '/proc/0/ns/net', '/proc/self/ns/net',
+      '/proc/12/root/ns/net', '/var/run/netns/ok',
+    ]) {
+      await expect(installCli(vm, { kind: 'npm', package: 'pkg', version: '1.0.0', bin: 'x' }, badNet), badNet)
+        .rejects.toMatchObject({ code: 'EGRESS_BLOCKED' });
+    }
     expect(vm.calls).toHaveLength(0);
-    await expect(installCli(vm, { kind: 'npm', package: 'pkg', version: '1.0.0', bin: 'x' }))
+    await expect(installCli(vm, { kind: 'npm', package: 'pkg', version: '1.0.0', bin: 'x' }, '/run/netns/ok'))
       .rejects.toMatchObject({ code: 'ENGINE_UNAVAILABLE' });
   });
 

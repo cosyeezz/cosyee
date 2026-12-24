@@ -17,20 +17,41 @@ export function checkInstall(spec: GuestInstall) {
     if (spec.node !== undefined && (typeof spec.node !== 'string' || !satisfies('24.24.0', spec.node)))
       throw fault('ENGINE_UNAVAILABLE', '虚拟机 Node 版本不满足 CLI 要求');
   } else if (spec.kind === 'archive') {
-    if (typeof spec.url !== 'string' || typeof spec.sha256 !== 'string') throw invalid();
+    if (typeof spec.url !== 'string') throw invalid();
     const url = URL.parse(spec.url);
-    if (!url || url.protocol !== 'https:' || url.username || url.password || !/^[a-f0-9]{64}$/.test(spec.sha256))
-      throw invalid();
+    if (!url || url.protocol !== 'https:' || url.username || url.password) throw invalid();
+    const has256 = spec.sha256 !== undefined;
+    const has512 = spec.sha512 !== undefined;
+    if (has256 === has512) throw invalid();
+    if (has256) {
+      if (typeof spec.sha256 !== 'string' || !/^[a-f0-9]{64}$/.test(spec.sha256)) throw invalid();
+    } else {
+      if (typeof spec.sha512 !== 'string' || !/^[a-f0-9]{128}$/.test(spec.sha512)) throw invalid();
+    }
   } else throw invalid();
+}
+
+function parseNet(net: string): { mode: 'netns' | 'nsenter'; target: string } {
+  if (typeof net !== 'string' || net.split('/').some(part => part === '.' || part === '..')) {
+    throw fault('EGRESS_BLOCKED', '无效的虚拟机安装网络命名空间');
+  }
+  const named = /^\/run\/netns\/([a-zA-Z0-9_][a-zA-Z0-9_.-]*)$/.exec(net);
+  if (named) return { mode: 'netns', target: named[1] };
+  if (/^\/proc\/[1-9]\d*\/ns\/net$/.test(net)) return { mode: 'nsenter', target: net };
+  throw fault('EGRESS_BLOCKED', '无效的虚拟机安装网络命名空间');
 }
 
 // No account mounts or login environment during installation. Never run package scripts as root.
 const install = String.raw`
 set -euo pipefail
 prefix=$1
+bin=$2
+kind=$3
+net_mode=$4
+net_target=$5
 exec 9>/opt/engine/install.lock
 flock 9
-test ! -x "$prefix/bin/$2" || exit 0
+test ! -x "$prefix/bin/$bin" || exit 0
 stage=$(mktemp -d /opt/engine/stage.XXXXXXXX)
 trap 'rm -rf -- "$stage"' EXIT
 mkdir "$stage/cli" "$stage/home"
@@ -39,12 +60,27 @@ chmod 711 "$stage"
 as_user() {
   setpriv --reuid=65534 --regid=65534 --clear-groups --no-new-privs env -i HOME="$stage/home" PATH=/usr/local/bin:/usr/bin:/bin "$@"
 }
-if test "$3" = npm; then
-  as_user npm install --prefix "$stage/cli" --global --ignore-scripts --no-audit --no-fund -- "$4"
+as_net_user() {
+  if test "$net_mode" = netns; then
+    ip netns exec "$net_target" setpriv --reuid=65534 --regid=65534 --clear-groups --no-new-privs env -i HOME="$stage/home" PATH=/usr/local/bin:/usr/bin:/bin "$@"
+  elif test "$net_mode" = nsenter; then
+    nsenter --net="$net_target" -- setpriv --reuid=65534 --regid=65534 --clear-groups --no-new-privs env -i HOME="$stage/home" PATH=/usr/local/bin:/usr/bin:/bin "$@"
+  else
+    exit 1
+  fi
+}
+if test "$kind" = npm; then
+  as_net_user npm install --prefix "$stage/cli" --global --ignore-scripts --no-audit --no-fund -- "$6"
 else
-  as_user curl -qfsSL --proto '=https' --proto-redir '=https' --max-filesize 536870912 --max-time 180 -o "$stage/home/archive" -- "$4"
-  echo "$5  $stage/home/archive" | sha256sum -c --status
-  as_user python3 -I - "$stage/home/archive" "$stage/cli" "$2" <<'PY'
+  as_net_user curl -qfsSL --proto '=https' --proto-redir '=https' --max-filesize 536870912 --max-time 480 -o "$stage/home/archive" -- "$6"
+  if test "$7" = sha512; then
+    echo "$8  $stage/home/archive" | sha512sum -c --status
+  elif test "$7" = sha256; then
+    echo "$8  $stage/home/archive" | sha256sum -c --status
+  else
+    exit 1
+  fi
+  as_user python3 -I - "$stage/home/archive" "$stage/cli" "$bin" <<'PY'
 import pathlib, sys, tarfile, shutil
 src, dest, name = sys.argv[1:]
 out = pathlib.Path(dest) / "bin" / name
@@ -58,16 +94,22 @@ with tarfile.open(src, "r:*") as tar:
 out.chmod(0o755)
 PY
 fi
-test -x "$stage/cli/bin/$2"
-case "$(realpath -e "$stage/cli/bin/$2")" in "$stage/cli/"*) ;; *) exit 1 ;; esac
+test -x "$stage/cli/bin/$bin"
+case "$(realpath -e "$stage/cli/bin/$bin")" in "$stage/cli/"*) ;; *) exit 1 ;; esac
 mv -T "$stage/cli" "$prefix"
 `;
 
-export async function installCli(vm: VmHost, spec: GuestInstall) {
+export async function installCli(vm: VmHost, spec: GuestInstall, net: string) {
   checkInstall(spec);
+  const parsedNet = parseNet(net);
   const root = '/opt/engine/cli-' + digest(JSON.stringify(spec));
-  const args = spec.kind === 'npm' ? [spec.package + '@' + spec.version] : [spec.url, spec.sha256];
-  const result = await vm.exec(['bash', '-c', install, 'install', root, spec.bin, spec.kind, ...args], { timeoutMs: 300_000 });
+  const args = spec.kind === 'npm'
+    ? [spec.package + '@' + spec.version]
+    : [spec.url, spec.sha512 ? 'sha512' : 'sha256', spec.sha512 ?? spec.sha256!];
+  const result = await vm.exec(
+    ['bash', '-c', install, 'install', root, spec.bin, spec.kind, parsedNet.mode, parsedNet.target, ...args],
+    { timeoutMs: 600_000 },
+  );
   if (result.code) throw fault('ENGINE_UNAVAILABLE', '虚拟机 CLI 安装或校验失败');
   return { root, command: '/cli/bin/' + spec.bin, version: spec.version };
 }

@@ -244,7 +244,8 @@ export interface AccountSite {
 /** 在虚拟机里安装该引擎 CLI 的方法；版本跟随宿主机当前使用的版本 */
 export type GuestInstall =
   | { kind: 'npm'; package: string; version: string; bin: string; node?: string }
-  | { kind: 'archive'; url: string; sha256: string; version: string; bin: string };
+  | { kind: 'archive'; url: string; sha256: string; sha512?: never; version: string; bin: string }
+  | { kind: 'archive'; url: string; sha512: string; sha256?: never; version: string; bin: string };
 
 export interface AdoptedSession {
   native: NativeSessionRef;

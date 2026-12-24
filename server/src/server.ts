@@ -1352,7 +1352,9 @@ async function assembleServer(
         } },
       } : undefined,
       piLaunch: localPi?.piLaunch ?? placement?.piLaunch,
-      codexGuest: placement?.codexGuest, database: engineDatabase };
+      codexGuest: placement?.codexGuest,
+      claudeGuest: placement && 'claudeGuest' in placement ? placement.claudeGuest : undefined,
+      database: engineDatabase };
   }, () => mainPlugins.directory(), engineDatabase) : undefined;
   const keywordRoutes = new KeywordRoutes({
     auxiliary: () => store.getAuxiliaryConfig().title.route,

@@ -500,8 +500,10 @@ describe.runIf(isWindows)('沙箱挂载校验与生命周期', () => {
         machine: 'local', type: 'fake', cli: { command: '/cli/bin/fake', version: '1.0.0' },
         ports: [], env: { TEST_ENV: '1' }, unset: ['OLD_ENV'], accelerate: false,
       });
-      // 安装目录/宿主部署以及启动参数都经过 fake vm.exec。
-      expect(f.execs.some(e => e.argv[0] === 'bash' && e.argv[2]?.includes('install.lock'))).toBe(true);
+      // 安装目录/宿主部署以及启动参数都经过 fake vm.exec，且安装带上沙箱的网络命名空间。
+      const installCall = f.execs.find(e => e.argv[0] === 'bash' && e.argv[2]?.includes('install.lock'));
+      expect(installCall).toBeTruthy();
+      expect(installCall!.argv.slice(5, 9)).toEqual(['fake', 'npm', 'netns', 'test']);
       expect(f.execs.some(e => e.argv[0] === 'mktemp')).toBe(true);
       expect(f.execs.some(e => e.argv[0] === 'bash' && e.argv[2]?.includes('ln -s ../wrapper.py'))).toBe(true);
       expect(f.linkPair.current!.a.state).toBe('open');
@@ -646,6 +648,8 @@ describe.runIf(isWindows)('沙箱挂载校验与生命周期', () => {
     try {
       const opened = await procNet.open();
       expect(opened.input.netns).toBe('/proc/4242/ns/net');
+      const installCall = procNet.execs.find(e => e.argv[0] === 'bash' && e.argv[2]?.includes('install.lock'));
+      expect(installCall?.argv.slice(5, 9)).toEqual(['fake', 'npm', 'nsenter', '/proc/4242/ns/net']);
       expect(opened.input.start.uid).toBeGreaterThanOrEqual(1001);
       expect(opened.input.start.loopbackAddress).toMatch(/^127\.0\.0\.\d+$/);
       await opened.handle.close();

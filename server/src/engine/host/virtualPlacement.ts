@@ -11,12 +11,22 @@ export function placementVm(home: string) {
   return createVmHost({ name, disk: path.join(home, name) });
 }
 
+export const CLAUDE_GUEST_INSTALL: GuestInstall = {
+  kind: 'archive',
+  url: 'https://registry.npmjs.org/@anthropic-ai/claude-code-linux-x64/-/claude-code-linux-x64-2.1.357.tgz',
+  sha512: '275e43e1d26be545d347cff07f3ea76583dac62ccf9d19551807969c6ac0863c548cece9b7cb4b78ae35017a536c7e57931cef761a9ca71b247b07cb3e1f64c2',
+  version: '2.1.357',
+  bin: 'claude',
+};
+
 export function virtualPlacement(vm: VmHost, topology: TopologyService, gate: AccountGate,
   versions: { codex: string; pi: string }) {
   const codexGuest: GuestInstall = { kind: 'npm', package: '@openai/codex', bin: 'codex', version: versions.codex };
   const pi: GuestInstall = { kind: 'npm', package: '@earendil-works/pi-coding-agent', bin: 'pi', version: versions.pi };
+  const claudeGuest: GuestInstall = CLAUDE_GUEST_INSTALL;
   checkInstall(codexGuest);
   checkInstall(pi);
+  checkInstall(claudeGuest);
   // null 在放置协议中表示宿主直连；未绑定必须保持 VM 目标且不可通过核验。
   const bindings: EgressBindings = {
     namespaceOf: ref => topology.bindings.namespaceOf(ref) ?? '',
@@ -28,9 +38,10 @@ export function virtualPlacement(vm: VmHost, topology: TopologyService, gate: Ac
     async guestInstall(type) {
       if (type === 'codex') return codexGuest;
       if (type === 'pi') return pi;
+      if (type === 'claude') return claudeGuest;
       throw fault('UNSUPPORTED', '引擎没有已授权的客体安装配置');
     },
     report: message => console.warn('[engine-v2]', message),
   });
-  return { routing, codexGuest, piGuest: async () => pi };
+  return { routing, codexGuest, claudeGuest, piGuest: async () => pi };
 }

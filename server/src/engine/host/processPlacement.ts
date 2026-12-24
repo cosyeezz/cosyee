@@ -17,6 +17,7 @@ export interface ProcessPlacement {
   browser?: VmBrowserServices;
   routing: Routing;
   codexGuest?: GuestInstall;
+  claudeGuest?: GuestInstall;
   piAdapter?: never;
   piLaunch?: never;
   piGuest(): Promise<GuestInstall>;

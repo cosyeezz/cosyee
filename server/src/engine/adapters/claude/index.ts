@@ -1,6 +1,6 @@
 import path from 'node:path';
 import { REQUIRED_CAPS } from '@cosyee/shared';
-import { fault, type EngineAdapter, type NativeSessionRef } from '../../contract.js';
+import { fault, type EngineAdapter, type GuestInstall, type NativeSessionRef } from '../../contract.js';
 import { AccountSites, type AccountOptions } from './accounts.js';
 import { createDriver } from './driver.js';
 import type { ClaudeIdleOptions } from './session.js';
@@ -8,6 +8,7 @@ import { ClaudeHistory, type ClaudeMessageMeta, type LegacySession } from './his
 
 export interface ClaudeOptions extends AccountOptions {
   idle?: ClaudeIdleOptions;
+  guest?: GuestInstall;
   /** 已安装的宿主 CLI 版本，由组件管理服务提供。 */
   version(): Promise<string>;
   legacy?(id: string): LegacySession | undefined;
@@ -47,6 +48,7 @@ export function createClaudeAdapter(o: ClaudeOptions): EngineAdapter {
     projectMounts: async (id, p) => sites.projectMounts(id, p),
     login: (id, o) => sites.login(id, o),
     async guestInstall() {
+      if (o.guest) return o.guest;
       const version = await o.version();
       if (!/^\d+\.\d+\.\d+$/.test(version)) throw fault('ENGINE_UNAVAILABLE', '无法确定宿主机的 Claude CLI 版本');
       return { kind: 'npm', package: '@anthropic-ai/claude-code', version, bin: 'claude' };

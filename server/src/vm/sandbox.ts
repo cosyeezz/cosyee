@@ -219,7 +219,7 @@ async function openSandbox(o: SandboxOptions, spec: Open, forget: () => void): P
   if (!/^\/(?:proc\/[1-9]\d*\/ns\/net|run\/netns\/[a-zA-Z0-9_.-]+)$/.test(net)
     || net.split('/').some(part => part === '.' || part === '..')) throw blocked();
   const key = await netnsIdentity(vm, net);
-  const cli = await installCli(vm, await o.guestInstall(spec.type));
+  const cli = await installCli(vm, await o.guestInstall(spec.type), net);
   const host = await deployHost(vm, o.bundle ?? locateEngineHost());
   const id = randomUUID();
   const launch = ['unshare', '--mount', '--propagation', 'private', '--', 'python3', '-I', host + '/sandbox.py'];

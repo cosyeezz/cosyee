@@ -156,7 +156,7 @@ it.runIf(target !== null)('真实 npm 安装 Codex/Pi 并在沙箱内验证版�
     for (const spec of [CODEX, PI]) {
       const start = Date.now();
       try {
-        const result = await installCli(recordingVm, spec);
+        const result = await installCli(recordingVm, spec, '/proc/1/ns/net');
         const ms = Date.now() - start;
         console.info('npm-install', JSON.stringify({ package: spec.package + '@' + spec.version, ms, result }));
         expect(ms).toBeLessThan(300_000);
