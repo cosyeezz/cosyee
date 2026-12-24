@@ -448,6 +448,42 @@ describe('TopologyModel 版本冲突与推送重放', () => {
 });
 
 describe('TopologyModel 独立操作', () => {
+  it('不推送的服务端：安装时轮询进度，期间不占住页面，断线不误报，结束即停', async () => {
+    vi.useFakeTimers();
+    try {
+      const vmReply = deferred<Reply>();
+      let vm: EngineVmStatus = { kind: 'wsl2', state: 'missing' };
+      const fetchFn = stubFetch(url => url === TOPOLOGY_ROUTES.vm ? vmReply.promise : reply(200, makeView({ vm })));
+      const views = () => fetchFn.mock.calls.filter(([url]) => url === TOPOLOGY_ROUTES.view).length;
+      const model = new TopologyModel();
+      const stop = model.connect();
+      await vi.advanceTimersByTimeAsync(5000);
+      expect(views()).toBe(1);
+
+      const running = model.run({ action: 'install' });
+      vm = { kind: 'wsl2', state: 'installing', progress: 0.2 };
+      await vi.advanceTimersByTimeAsync(1600);
+      expect(model.snapshot().view?.vm.progress).toBe(0.2);
+      expect(model.snapshot().busy).toBeUndefined();
+
+      vm = { kind: 'wsl2', state: 'installing', progress: 0.6 };
+      vmReply.reject(new TypeError('network'));
+      await running;
+      expect(model.snapshot().error).toBeUndefined();
+      expect(model.snapshot().view?.vm.progress).toBe(0.6);
+
+      vm = { kind: 'wsl2', state: 'stopped', version: '1' };
+      await vi.advanceTimersByTimeAsync(1600);
+      expect(model.snapshot().view?.vm.state).toBe('stopped');
+      const settled = views();
+      await vi.advanceTimersByTimeAsync(10_000);
+      expect(views()).toBe(settled);
+      stop();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it('虚拟机与节点测试只在视图未变时回写，推送之后迟到的响应不覆盖', async () => {
     const vmReply = deferred<Reply>();
     const testReply = deferred<Reply>();

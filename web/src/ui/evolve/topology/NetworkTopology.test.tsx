@@ -852,7 +852,7 @@ describe('NetworkTopology 接线管理与虚拟机', () => {
       if (url === TOPOLOGY_ROUTES.view) return reply(200, state.view);
       if (url === TOPOLOGY_ROUTES.vm) {
         actions.push(body);
-        vm = { kind: 'wsl2', state: body.action === 'stop' ? 'stopped' : 'running' };
+        vm = { kind: 'wsl2', state: body.action === 'stop' ? 'stopped' : 'running', version: '1' };
         return reply(200, vm);
       }
       throw new Error('unexpected ' + url);
@@ -880,6 +880,33 @@ describe('NetworkTopology 接线管理与虚拟机', () => {
       });
     });
     expect(q('button.system').textContent).toContain('Linux VM · 安装中 42%');
+  });
+
+  it.each([
+    [{ state: 'missing' }, '安装', '未安装'],
+    [{ state: 'missing', needs: 'wsl', reason: '需要先安装 Windows 的 WSL 组件' }, '安装', '在 my-pc 上弹出管理员确认'],
+    [{ state: 'missing', needs: 'restart', reason: 'WSL 组件已安装' }, null, '请重启 my-pc'],
+    [{ state: 'stopped', reason: '上次安装没有完成' }, '继续安装', '安装未完成'],
+    [{ state: 'installing', progress: 0.3 }, null, '安装会继续'],
+    [{ state: 'fault', reason: '磁盘空间不足' }, '重试', '磁盘空间不足'],
+    [{ state: 'stopped', version: '1' }, null, '已经装好'],
+    [{ state: 'running', version: '1' }, null, '运行中'],
+  ] as const)('本机模式虚拟机 %o：操作为 %s', async (vm, label, text) => {
+    const actions: any[] = [];
+    await mount(true, makeView({ readOnly: true, hostName: 'my-pc', vm: { kind: 'wsl2', ...vm } }), (url, body, state) => {
+      if (url !== TOPOLOGY_ROUTES.vm) return reply(200, state.view);
+      actions.push(body);
+      return reply(200, { kind: 'wsl2', state: 'stopped', version: '1' });
+    });
+    click(q('button.system'));
+    expect(q('#dialog').textContent).toContain(text);
+    const labels = [...document.querySelectorAll('#dialog .settings-foot button')].map(b => b.textContent?.trim());
+    expect(labels).toEqual(label ? ['关闭', label] : ['关闭']);
+    if (!label) return;
+    click(buttonExact(label, q('#dialog')));
+    await flush();
+    expect(actions).toEqual([{ action: 'install' }]);
+    expect(q('#dialog').textContent).toContain('已经装好');
   });
 
   it('虚拟机不可用时胶囊与对话框显示原因，不提供操作按钮', async () => {
@@ -961,11 +988,11 @@ describe('NetworkTopology 接线管理与虚拟机', () => {
     expect(applied).toHaveLength(1);
     expect(applied[0].changes).toEqual([{ op: 'bind', member: { kind: 'account', type: 'codex', accountId: 'a1' }, namespaceId: null }]);
 
-    // 接线管理中：已绑定浏览器可点“解除绑定”，其他按钮均禁用
+    // 接线管理中：节点和订阅可以管理，已绑定浏览器可点“解除绑定”，不能换绑
     click(q('#manage'));
     expect(dialogTitle()).toBe('接线管理');
-    expect(buttonExact('添加节点', q('#dialog')).disabled).toBe(true);
-    expect(buttonExact('添加订阅', q('#dialog')).disabled).toBe(true);
+    expect(buttonExact('添加节点', q('#dialog')).disabled).toBe(false);
+    expect(buttonExact('添加订阅', q('#dialog')).disabled).toBe(false);
     const browserRow = rowFor('主浏览器');
     const unbindBtn = buttonExact('解除绑定', browserRow);
     expect(unbindBtn.disabled).toBe(false);

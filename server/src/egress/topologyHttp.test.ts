@@ -51,7 +51,7 @@ it.each(['off', 'missing', 'bound'])('界面拓扑 %s：读取不安装，拒绝
       expect(response.status).toBe(403);
     }
     if (mode === 'off') {
-      expect((await post(routes.vm, { action: 'install' })).status).toBe(403);
+      expect((await post(routes.vm, { action: 'start' })).status).toBe(403);
       return;
     }
     const ws = new WebSocket(`ws://127.0.0.1:${srv.port}/ws`);

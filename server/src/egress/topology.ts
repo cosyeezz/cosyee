@@ -1,4 +1,5 @@
 import { createHash, randomUUID } from 'node:crypto';
+import { hostname } from 'node:os';
 import {
   TOPOLOGY_ROUTES, topologyMemberKey as key,
   type AccountRef, type EgressInfo, type EngineAccountInfo, type EngineVmStatus,
@@ -67,6 +68,22 @@ function events<T>() {
   };
 }
 
+/** 只改节点和订阅本身，不产生账号或浏览器与节点的对应关系，本机模式也能做。 */
+const nodeOps = new Set<unknown>(['node.add', 'node.rename', 'node.remove',
+  'subscription.add', 'subscription.refresh', 'subscription.remove', 'legacy.import']);
+
+/** 本机模式只要存下任何绑定，下次就会拒绝启动，所以按白名单放行。 */
+function allowedInReadOnly(path: string, body: unknown): boolean {
+  if (!body || typeof body !== 'object') return false;
+  if (path === TOPOLOGY_ROUTES.test) return true;
+  if (path === TOPOLOGY_ROUTES.vm) return (body as { action?: unknown }).action === 'install';
+  if (path !== TOPOLOGY_ROUTES.preview && path !== TOPOLOGY_ROUTES.apply) return false;
+  if (isReadOnlyUnbindRequest(body)) return true;
+  const { changes } = body as { changes?: unknown };
+  return Array.isArray(changes) && changes.length > 0 &&
+    changes.every(c => !!c && typeof c === 'object' && nodeOps.has((c as { op?: unknown }).op));
+}
+
 function isReadOnlyUnbindRequest(body: unknown): boolean {
   if (!body || typeof body !== 'object') return false;
   const changes = (body as { changes?: unknown }).changes;
@@ -103,6 +120,9 @@ export class TopologyService {
   private closed = false;
   private applying = false;
   private testing = 0;
+  /** 本机模式下正在借用虚拟机的安装和测速数 */
+  private borrowed = 0;
+  private returning: Promise<void> = Promise.resolve();
 
   static async open(options: TopologyOptions, store = new TopologyStore(options.home)) {
     return new TopologyService(options, store, await store.read());
@@ -133,6 +153,8 @@ export class TopologyService {
     this.release.push(
       this.network.onState(id => this.notify(this.config.bindings.filter(b => b.namespaceId === id))),
       o.vm.onState(s => {
+        // 本机模式没有业务流量走虚拟机，测速后的停机不算出口故障。
+        if (o.readOnly) return this.changed();
         if (s.state === 'stopped' || s.state === 'missing') this.network.reset();
         if (s.state === 'running') this.network.ready();
         this.changed();
@@ -269,7 +291,7 @@ export class TopologyService {
     }
     const c = this.config;
     return {
-      machine: this.o.machine, version: c.version, ...(this.o.readOnly ? { readOnly: true } : {}), vm, members,
+      machine: this.o.machine, hostName: hostname(), version: c.version, ...(this.o.readOnly ? { readOnly: true } : {}), vm, members,
       namespaces: c.namespaces.map(n => this.network.view(n.id)),
       nodes: c.nodes.map(n => this.tests.get(n.id) ?? publicNode(n)),
       subscriptions: c.subscriptions.map(publicSubscription),
@@ -396,6 +418,32 @@ export class TopologyService {
     return this.view();
   }
 
+  /** 本机模式不常驻虚拟机：安装或测速时启动，最后一个用完就停。 */
+  private async borrow<T>(use: () => Promise<T>): Promise<T> {
+    if (!this.o.readOnly) return use();
+    this.borrowed++;
+    try {
+      await this.returning;
+      return await use();
+    } finally {
+      // 失败时保留故障原因，不用停机状态覆盖；没有进程的发行版会由 WSL 自己关掉。
+      if (--this.borrowed === 0 && (await this.o.vm.status()).state !== 'fault') {
+        if (this.borrowed === 0) this.returning = this.o.vm.stop().catch(() => {});
+        await this.returning;
+      }
+    }
+  }
+
+  private async startForTest() {
+    const { state, version, reason } = await this.o.vm.status();
+    if (state === 'missing' || (state === 'stopped' && !version)) throw new Shown('请先安装虚拟机');
+    try {
+      await this.o.vm.ensure({ onProgress: () => this.changed() });
+    } catch {
+      throw new Shown((await this.o.vm.status()).reason || reason || '虚拟机启动失败');
+    }
+  }
+
   async test(nodeId: string) {
     validId(nodeId);
     const node = this.config.nodes.find(n => n.id === nodeId);
@@ -407,9 +455,17 @@ export class TopologyService {
     this.tests.set(nodeId, result);
     this.changed();
     try {
-      Object.assign(result, await this.network.test(node.proxy));
+      Object.assign(result, await this.borrow(async () => {
+        if (this.o.readOnly) await this.startForTest();
+        return this.network.test(node.proxy);
+      }));
       result.state = 'ok';
-    } catch {
+    } catch (cause) {
+      // 没测成是虚拟机的问题，不能记成节点故障。
+      if (cause instanceof Shown) {
+        this.tests.delete(nodeId);
+        throw cause;
+      }
       result.state = 'failed';
       result.latencyMs = null;
       result.error = '节点出口核验失败';
@@ -428,10 +484,9 @@ export class TopologyService {
       const routes = TOPOLOGY_ROUTES;
       if (path === routes.view && method === 'GET') return { status: 200, body: await this.view() };
       if (this.o.readOnly) {
-        const allowed = method === 'POST'
-          && (path === routes.preview || path === routes.apply)
-          && isReadOnlyUnbindRequest(body);
-        if (!allowed) return { status: 403, body: { error: fault('UNSUPPORTED', '未启用虚拟机执行环境').error } };
+        if (method !== 'POST' || !allowedInReadOnly(path, body)) {
+          return { status: 403, body: { error: fault('UNSUPPORTED', '当前是本机模式，切换到虚拟机模式后才能操作').error } };
+        }
       }
       check(method === 'POST' && body && typeof body === 'object');
       if (path === routes.preview) return { status: 200, body: await this.preview(body as TopologyRequest) };
@@ -442,7 +497,13 @@ export class TopologyService {
       if (action === 'stop') await this.o.vm.stop();
       else {
         check(action === 'install' || action === 'start');
-        await this.o.vm.ensure({ onProgress: () => this.changed() });
+        try {
+          await this.borrow(() => this.o.vm.ensure({ onProgress: () => this.changed() }));
+        } catch (cause) {
+          // 要重启不是失败，页面按状态显示下一步；其余原因由虚拟机宿主写定，可以直接给用户看。
+          const { needs, reason } = await this.o.vm.status();
+          if (needs !== 'restart') throw reason ? new Shown(reason) : cause;
+        }
       }
       return { status: 200, body: await this.o.vm.status() };
     } catch (e) {
@@ -453,6 +514,7 @@ export class TopologyService {
             view, impact: e instanceof ImpactConflict ? e.impact : undefined } };
         } catch { /* 不透出查询错误 */ }
       }
+      if (e instanceof Shown) return { status: 503, body: { error: e.error } };
       const bad = e instanceof EngineFault && e.code === 'INVALID_ARGUMENT';
       return { status: bad ? 400 : 503, body: { error: bad ? fault('INVALID_ARGUMENT', '拓扑变更无效，请检查输入').error :
         fault('ENGINE_UNAVAILABLE', '拓扑操作失败，请检查虚拟机、节点或订阅', { retryable: true }).error } };
@@ -466,6 +528,11 @@ export class TopologyService {
     await this.o.kiro?.close();
     await this.network.close();
   }
+}
+
+/** 文案由本程序写定、不含内部信息，可以原样返回；其余错误一律换成通用文案。 */
+class Shown extends EngineFault {
+  constructor(message: string) { super(fault('ENGINE_UNAVAILABLE', message, { retryable: true }).error); }
 }
 
 class ImpactConflict extends EngineFault {

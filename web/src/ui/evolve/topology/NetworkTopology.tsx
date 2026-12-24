@@ -1129,6 +1129,7 @@ export function NetworkTopology({ active }: { active: boolean }) {
       return (
         <VmContent
           vm={view.vm}
+          hostName={view.hostName}
           readOnly={readOnly}
           busy={busy}
           error={snapshot.error}

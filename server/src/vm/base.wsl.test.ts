@@ -22,4 +22,10 @@ it.runIf(enabled)('专用发行版可在导入后重启初始化，重复 ensure
   } finally {
     await vm.stop();
   }
+  // 服务重启后仍认得出已经装好，不会显示“上次安装没有完成”。
+  const { version } = await vm.status();
+  expect(version).toBeTruthy();
+  const later = await createVmHost({ name, disk: join(root, name) }).status();
+  expect(later).toMatchObject({ kind: 'wsl2', state: 'stopped', version });
+  expect(later.reason).toBeUndefined();
 }, 900_000);

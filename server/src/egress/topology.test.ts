@@ -859,7 +859,7 @@ describe('TopologyService', () => {
     expect(e.code).toBe('EGRESS_BLOCKED');
   });
 
-  it('readOnly 下允许解除账号（含共用登录态）与浏览器绑定，其他所有 op、混合批次、绑定到 Namespace、test、vm 均 403', async () => {
+  it('readOnly 下允许解除账号（含共用登录态）与浏览器绑定，绑定到 Namespace、改 Namespace、混合批次、启停虚拟机均 403', async () => {
     const home = await tempHome();
     const store = new TopologyStore(home);
     await store.write({
@@ -902,25 +902,23 @@ describe('TopologyService', () => {
     expect(view.members.find(m => m.member.kind === 'browser' && m.member.profileId === 'p1')?.unbindOnly).toBe(true);
 
     const diskBefore = await readFile(store.file, 'utf8');
-    // 除纯解绑外，所有其他 op、绑定到 Namespace、混合批次、test、vm 全部 403 且磁盘不变
+    // 会产生或改动对应关系的 op、混合批次、启停虚拟机全部 403 且磁盘不变
     const forbiddenChanges: TopologyChange[][] = [
       [{ op: 'namespace.create', id: 'ns2', name: '新组', nodeId: 'n1' }],
       [{ op: 'namespace.rename', id: 'ns1', name: '改名' }],
       [{ op: 'namespace.remove', id: 'ns1' }],
       [{ op: 'namespace.node', id: 'ns1', nodeId: 'n2' }],
-      [{ op: 'node.add', id: 'n3', uri: 'socks5://203.0.113.3:1080#N3' }],
-      [{ op: 'node.rename', id: 'n1', name: 'N1X' }],
-      [{ op: 'node.remove', id: 'n2' }],
-      [{ op: 'subscription.add', id: 's2', url: 'https://sub.example/2' }],
-      [{ op: 'subscription.refresh', id: 's1' }],
-      [{ op: 'subscription.remove', id: 's1' }],
-      [{ op: 'legacy.import' }],
       [{ op: 'bind', member: { kind: 'account', type: 'codex', accountId: 'a3' }, namespaceId: 'ns1' }],
       [{ op: 'bind', member: { kind: 'browser', profileId: 'p1' }, namespaceId: 'ns1' }],
       [
         { op: 'bind', member: { kind: 'account', type: 'claude', accountId: 'a1' }, namespaceId: null },
         { op: 'namespace.rename', id: 'ns1', name: '混入' },
       ],
+      [
+        { op: 'node.rename', id: 'n1', name: 'N1X' },
+        { op: 'bind', member: { kind: 'account', type: 'codex', accountId: 'a3' }, namespaceId: 'ns1' },
+      ],
+      [],
       [
         { op: 'bind', member: { kind: 'account', type: 'claude', accountId: 'a1' }, namespaceId: null },
         { op: 'bind', member: { kind: 'account', type: 'codex', accountId: 'a3' }, namespaceId: 'ns1' },
@@ -930,8 +928,10 @@ describe('TopologyService', () => {
       expect((await service.handle('POST', TOPOLOGY_ROUTES.preview, { version: 1, changes })).status).toBe(403);
       expect((await service.handle('POST', TOPOLOGY_ROUTES.apply, { version: 1, changes, token: 't' })).status).toBe(403);
     }
-    expect((await service.handle('POST', TOPOLOGY_ROUTES.test, { nodeId: 'n1' })).status).toBe(403);
-    expect((await service.handle('POST', TOPOLOGY_ROUTES.vm, { action: 'start' })).status).toBe(403);
+    for (const action of ['start', 'stop', 'other', undefined]) {
+      expect((await service.handle('POST', TOPOLOGY_ROUTES.vm, { action })).status).toBe(403);
+    }
+    expect(vmFake.ensure).not.toHaveBeenCalled();
     expect(await readFile(store.file, 'utf8')).toBe(diskBefore);
 
     // 单个账号解除：共用登录态的成员一并列出，预览带“解除后该账号走本机网络”
@@ -988,6 +988,94 @@ describe('TopologyService', () => {
     const reread = await new TopologyStore(home).read();
     expect(reread.version).toBe(3);
     expect(reread.bindings).toEqual([]);
+  });
+
+  describe('本机模式管理虚拟机和节点', () => {
+    async function open(vm: ReturnType<typeof makeVm>) {
+      const home = await tempHome();
+      const gateways = makeGatewayDriver();
+      const service = await TopologyService.open({
+        machine: 'local', home, readOnly: true, accounts: async () => [account('codex', 'a1')],
+        sessions: makeSessions([]).api, browsers: makeBrowsers([], []).browsers, gate: makeGate().gate, vm: vm.vm,
+        subscriptionFetch: (async () => new Response('socks5://203.0.113.9:1080#S9')) as unknown as typeof fetch,
+        gateways: gateways.driver,
+      });
+      services.push(service);
+      const change = async (...changes: TopologyChange[]) => {
+        const { version } = await service.view();
+        const preview = await service.handle('POST', TOPOLOGY_ROUTES.preview, { version, changes });
+        expect(preview.status).toBe(200);
+        const { token } = preview.body as TopologyImpact;
+        const applied = await service.handle('POST', TOPOLOGY_ROUTES.apply, { version, changes, token });
+        expect(applied.status).toBe(200);
+        return applied.body as TopologyView;
+      };
+      return { home, service, gateways, change };
+    }
+
+    it('节点和订阅的增删改都能用，始终不产生绑定', async () => {
+      const { home, change } = await open(makeVm({ kind: 'wsl2', state: 'missing' }));
+      await change({ op: 'node.add', id: 'n1', uri: 'socks5://203.0.113.3:1080#N1' });
+      expect((await change({ op: 'node.rename', id: 'n1', name: '新名' })).nodes[0].name).toBe('新名');
+      await change({ op: 'subscription.add', id: 's1', url: 'https://sub.example/list' });
+      expect((await change({ op: 'subscription.refresh', id: 's1' })).nodes).toHaveLength(2);
+      await change({ op: 'subscription.remove', id: 's1' });
+      expect((await change({ op: 'node.remove', id: 'n1' })).nodes).toEqual([]);
+      const saved = await new TopologyStore(home).read();
+      expect(saved.bindings).toEqual([]);
+      expect(saved.namespaces).toEqual([]);
+    });
+
+    it('安装完就停掉虚拟机；失败返回真实原因且不停机，需要重启不算失败', async () => {
+      const fake = makeVm({ kind: 'wsl2', state: 'missing' });
+      const { service } = await open(fake);
+      const install = () => service.handle('POST', TOPOLOGY_ROUTES.vm, { action: 'install' });
+      expect(await install()).toMatchObject({ status: 200, body: { state: 'stopped' } });
+      expect(fake.stop).toHaveBeenCalledTimes(1);
+
+      const status = vi.spyOn(fake.vm, 'status');
+      fake.ensure.mockRejectedValue(new Error('internal D:/secret'));
+      status.mockResolvedValue({ kind: 'wsl2', state: 'fault', reason: '已取消管理员确认，WSL 组件没有安装' });
+      expect(await install()).toMatchObject({ status: 503, body: { error: { message: '已取消管理员确认，WSL 组件没有安装' } } });
+      status.mockResolvedValue({ kind: 'wsl2', state: 'fault' });
+      const generic = await install();
+      expect(generic.status).toBe(503);
+      expect(JSON.stringify(generic.body)).not.toContain('secret');
+      expect(fake.stop).toHaveBeenCalledTimes(1);
+      status.mockResolvedValue({ kind: 'wsl2', state: 'missing', needs: 'restart', reason: '重启' });
+      expect(await install()).toMatchObject({ status: 200, body: { needs: 'restart' } });
+    });
+
+    it('测速借用虚拟机，全部测完才停；没装好时提示先安装', async () => {
+      const fake = makeVm({ kind: 'wsl2', state: 'missing' });
+      const { service, gateways, change } = await open(fake);
+      await change({ op: 'node.add', id: 'n1', uri: 'socks5://203.0.113.3:1080#N1' },
+        { op: 'node.add', id: 'n2', uri: 'socks5://203.0.113.4:1080#N2' });
+      const test = (nodeId: string) => service.handle('POST', TOPOLOGY_ROUTES.test, { nodeId });
+      const status = vi.spyOn(fake.vm, 'status');
+      for (const vm of [{ state: 'missing' }, { state: 'stopped' }] as const) {
+        status.mockResolvedValue({ kind: 'wsl2', ...vm });
+        expect(await test('n1')).toMatchObject({ status: 503, body: { error: { message: '请先安装虚拟机' } } });
+      }
+      expect((await service.view()).nodes[0].state).not.toBe('failed');
+      expect(fake.ensure).not.toHaveBeenCalled();
+      fake.stop.mockClear();
+
+      status.mockResolvedValue({ kind: 'wsl2', state: 'stopped', version: '1' });
+      let release!: () => void;
+      const hold = new Promise<void>(resolve => { release = resolve; });
+      const start = gateways.driver.start;
+      gateways.driver.start = async (netns, proxy) => {
+        if (proxy.server === '203.0.113.4') await hold;
+        return start(netns, proxy);
+      };
+      const slow = test('n2');
+      expect(await test('n1')).toMatchObject({ status: 200, body: { state: 'ok' } });
+      expect(fake.stop).not.toHaveBeenCalled();
+      release();
+      expect(await slow).toMatchObject({ status: 200, body: { state: 'ok' } });
+      expect(fake.stop).toHaveBeenCalledTimes(1);
+    });
   });
 
   it('账号与浏览器已删除的残留绑定在 readOnly 和虚拟机模式下均可见且可解除，禁止绑定到 Namespace', async () => {

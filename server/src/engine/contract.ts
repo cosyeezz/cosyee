@@ -649,6 +649,8 @@ export interface VmStatus {
   diskBytes?: number;
   memoryBytes?: number;
   progress?: number;
+  /** 只在 missing 时出现：wsl 要先装 Windows 的 WSL 组件；restart 组件已装，重启电脑后才能继续 */
+  needs?: 'wsl' | 'restart';
 }
 
 export interface VmHost {

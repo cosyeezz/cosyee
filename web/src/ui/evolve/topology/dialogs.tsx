@@ -26,9 +26,9 @@ export function namespaceStateText(ns: TopologyNamespace) {
 export function vmStateLabel(vm: EngineVmStatus) {
   switch (vm.state) {
     case 'unsupported': return '不可用';
-    case 'missing': return '未安装';
+    case 'missing': return vm.needs === 'restart' ? '需要重启电脑' : '未安装';
     case 'installing': return '安装中';
-    case 'stopped': return '已停止';
+    case 'stopped': return vm.version ? '已停止' : '安装未完成';
     case 'starting': return '启动中';
     case 'running': return '运行中';
     case 'fault': return '故障';
@@ -513,6 +513,7 @@ export function ManageContent({
   const [subPage, setSubPage] = useState(0);
   const disabled = !!busy;
   const readOnly = !!view.readOnly;
+  const vmReady = !readOnly || (view.vm.state !== 'missing' && !(view.vm.state === 'stopped' && !view.vm.version));
 
   const canUnbindOnly = (info: TopologyMemberInfo) => !!info.unbindOnly && info.namespaceId !== null;
 
@@ -648,7 +649,7 @@ export function ManageContent({
             <button
               type="button"
               className="action"
-              disabled={disabled || readOnly}
+              disabled={disabled}
               onClick={() => onOpenEditor({ kind: 'node.add' })}
             >添加节点</button>
           </div>
@@ -666,7 +667,7 @@ export function ManageContent({
                 type="button"
                 className="quiet"
                 aria-label="导入旧内置代理"
-                disabled={disabled || readOnly}
+                disabled={disabled}
                 onClick={() => onSubmitChanges([{ op: 'legacy.import' }], '已导入旧内置代理')}
               >导入</button>
             </div>
@@ -698,17 +699,18 @@ export function ManageContent({
             <div className="seg">
               <button
                 type="button"
-                disabled={disabled || readOnly || node.state === 'testing'}
+                disabled={disabled || !vmReady || node.state === 'testing'}
+                title={vmReady ? undefined : '请先安装虚拟机'}
                 onClick={() => onTestNode(node)}
               >{node.state === 'testing' ? '测速中' : '测速'}</button>
               <button
                 type="button"
-                disabled={disabled || readOnly}
+                disabled={disabled}
                 onClick={() => onOpenEditor({ kind: 'node.rename', node })}
               >改名</button>
               <button
                 type="button"
-                disabled={disabled || readOnly}
+                disabled={disabled}
                 onClick={() => onDeleteNode(node)}
               >删除</button>
             </div>
@@ -736,7 +738,7 @@ export function ManageContent({
             <button
               type="button"
               className="action"
-              disabled={disabled || readOnly}
+              disabled={disabled}
               onClick={() => onOpenEditor({ kind: 'subscription.add' })}
             >添加订阅</button>
           </div>
@@ -767,12 +769,12 @@ export function ManageContent({
             <div className="seg">
               <button
                 type="button"
-                disabled={disabled || readOnly}
+                disabled={disabled}
                 onClick={() => onSubmitChanges([{ op: 'subscription.refresh', id: sub.id }], `已更新订阅 ${sub.name}`)}
               >更新</button>
               <button
                 type="button"
-                disabled={disabled || readOnly}
+                disabled={disabled}
                 onClick={() => onDeleteSub(sub)}
               >删除</button>
             </div>
@@ -800,6 +802,7 @@ export function ManageContent({
 
 export interface VmProps {
   vm: EngineVmStatus;
+  hostName?: string;
   readOnly?: boolean;
   busy?: string;
   error?: string;
@@ -807,16 +810,25 @@ export interface VmProps {
   onClose: () => void;
 }
 
-export function VmContent({ vm, readOnly, busy, error, onAction, onClose }: VmProps) {
+export function VmContent({ vm, hostName, readOnly, busy, error, onAction, onClose }: VmProps) {
   const unavailable = vmUnavailable(vm);
   const reason = vmUnavailableReason(vm);
-  const actions: VmAction[] = [];
+  // 本机模式不常驻虚拟机：只能安装和重试，不能启停。
+  let action: { run: VmAction; label: string } | undefined;
   if (!unavailable) {
-    if (vm.state === 'missing') actions.push('install');
-    else if (vm.state === 'stopped' || vm.state === 'fault') actions.push('start');
-    else if (vm.state === 'running' || vm.state === 'installing' || vm.state === 'starting') actions.push('stop');
+    if (vm.state === 'missing') action = vm.needs === 'restart' ? undefined : { run: 'install', label: '安装' };
+    else if (vm.state === 'fault') action = { run: 'install', label: '重试' };
+    else if (vm.state === 'stopped' && !vm.version) action = { run: 'install', label: '继续安装' };
+    else if (readOnly) action = undefined;
+    else if (vm.state === 'stopped') action = { run: 'start', label: '启动' };
+    else if (vm.state === 'running') action = { run: 'stop', label: '停止' };
   }
-  const labels: Record<VmAction, string> = { install: '安装', start: '启动', stop: '停止' };
+  const host = hostName || '运行 Cosyee 的电脑';
+  const note = vm.needs === 'restart' ? `请重启 ${host}（选“重启”，不要选“关机”），再回到这里点“安装”。Cosyee 不会自动重启电脑。`
+    : action?.run === 'install' ? `会在 ${host} 上下载并安装一个专用的 Linux 虚拟机，不影响已有的 WSL 系统，也不改变账号现在的联网方式。${
+      vm.needs === 'wsl' ? `Windows 会在 ${host} 上弹出管理员确认，请到那台电脑上点“是”；装完可能需要重启电脑。` : ''}`
+    : vm.state === 'installing' ? '可以关掉这个窗口，安装会继续。'
+    : readOnly && vm.state === 'stopped' ? '已经装好。本机模式只在测速时临时启动它。' : '';
   const kindLabel = vm.kind === 'wsl2' ? 'WSL2' : vm.kind === 'macos' ? 'macOS 虚拟机' : '当前平台';
   const progress = vm.progress != null ? Math.round(Math.max(0, Math.min(1, vm.progress)) * 100) : null;
   return (
@@ -857,21 +869,21 @@ export function VmContent({ vm, readOnly, busy, error, onAction, onClose }: VmPr
             </span>
           </div>
         ) : null}
-        <div role="alert" id="err">{error || ''}</div>
+        {note ? <p className="review-note">{note}</p> : null}
+        <div role="alert" id="err">{error && error !== vm.reason ? error : ''}</div>
       </div>
       <div className="settings-foot">
         <span />
         <div className="row">
           <button type="button" className="quiet" data-close onClick={onClose}>关闭</button>
-          {actions.map(action => (
+          {action ? (
             <button
               type="button"
               className="action"
-              key={action}
-              disabled={!!busy || !!readOnly}
-              onClick={() => onAction(action)}
-            >{labels[action]}</button>
-          ))}
+              disabled={!!busy}
+              onClick={() => onAction(action.run)}
+            >{action.label}</button>
+          ) : null}
         </div>
       </div>
     </>

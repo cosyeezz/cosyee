@@ -7,7 +7,15 @@ paths:
 
 # 网络出口与拓扑
 
-把账号或浏览器身份绑定到一个 Namespace，它的流量就只走这个 Namespace 选定的节点。只在虚拟机执行环境里生效；没启用时页面处于只读模式（`view.readOnly`），接口仅放开纯解除绑定（`changes` 全为 `{ op: 'bind', member, namespaceId: null }` 的预览与应用），其余写操作、绑定到 Namespace、`test` 与 `vm` 均返回 403。已删除账号或浏览器的残留绑定会在视图中标记 `missing` 与 `unbindOnly`，仅允许解除绑定、禁止绑入 Namespace；任何解除绑定预览都会在 `impact.warnings` 给出提示并强制触发用户确认：只读模式写“走本机网络”，虚拟机模式写“将无法联网，切回本机模式后走本机网络”。
+把账号或浏览器身份绑定到一个 Namespace，它的流量就只走这个 Namespace 选定的节点。只在虚拟机执行环境里生效；没启用时是本机模式（`view.readOnly`），只能安装虚拟机、管理节点和订阅、测速、解除绑定；绑定到 Namespace、改 Namespace、启停虚拟机返回 403，白名单在 `allowedInReadOnly()`。不能放开绑定：本机模式下只要存了绑定，服务下次就拒绝启动。已删除账号或浏览器的残留绑定会在视图中标记 `missing` 与 `unbindOnly`，仅允许解除绑定、禁止绑入 Namespace；任何解除绑定预览都会在 `impact.warnings` 给出提示并强制触发用户确认：只读模式写“走本机网络”，虚拟机模式写“将无法联网，切回本机模式后走本机网络”。
+
+## 安装虚拟机
+
+- 状态从 `vm.status()` 取，本机模式没有推送，前端在安装和启动期间每 1.5 秒查一次。
+- 没有 WSL 组件时 `needs` 为 `wsl`，点安装会以管理员身份运行 `wsl --install --no-distribution`，确认窗口弹在运行 Cosyee 的电脑上。各版本 Windows 的退出码不一致，以装完后 `wsl --status` 是否成功为准。
+- 要重启时 `needs` 为 `restart`，时间记在虚拟机目录的 `wsl-restart`，和开机时间比较就知道有没有重启过。程序不会自动重启电脑。
+- 完整装好才写 `engine-ready`。发行版在而它不在，页面显示“安装未完成”，可以继续安装。
+- 本机模式装完或测完速就停掉虚拟机，由 `borrow()` 计数，最后一个用完才停。
 
 ## 出口规则
 
@@ -44,7 +52,8 @@ paths:
 
 | 要改的 | 文件（`server/src/egress/`） |
 |---|---|
-| 预览、应用、接口 | `topology.ts` |
+| 预览、应用、接口、本机模式白名单 | `topology.ts` |
+| 虚拟机安装与状态 | `../vm/vm.ts` |
 | 各种变更怎么合成新配置 | `changes.ts` |
 | 配置读写与锁 | `store.ts`、`lock.ts` |
 | 节点、订阅解析和脱敏 | `nodes.ts`、`subscription.ts` |

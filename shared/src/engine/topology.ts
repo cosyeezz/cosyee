@@ -89,18 +89,23 @@ export interface EngineVmStatus {
   state: 'unsupported' | 'missing' | 'installing' | 'stopped' | 'starting' | 'running' | 'fault';
   /** 不支持或故障原因，直接给用户看 */
   reason?: string;
+  /** 装完整后才有；stopped 且没有 version 表示上次安装没有完成 */
   version?: string;
   diskBytes?: number;
   memoryBytes?: number;
   /** 0 到 1 */
   progress?: number;
+  /** 只在 missing 时出现：wsl 要先装 Windows 的 WSL 组件；restart 组件已装，重启电脑后才能继续 */
+  needs?: 'wsl' | 'restart';
 }
 
 export interface TopologyView {
   machine: string;
+  /** 运行 Cosyee 的电脑名，用于说明管理员确认窗口弹在哪台电脑 */
+  hostName?: string;
   /** 配置版本；状态、延迟、进度变化不改它 */
   version: number;
-  /** 非虚拟机模式：页面只读，仅允许对已绑定成员执行解除绑定 */
+  /** 本机模式：可以安装虚拟机、管理节点和订阅、测速、解除绑定，不能把成员放进 Namespace */
   readOnly?: boolean;
   vm: EngineVmStatus;
   namespaces: TopologyNamespace[];

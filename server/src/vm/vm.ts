@@ -4,6 +4,7 @@ import { mkdir, readFile, rm, stat, writeFile } from 'node:fs/promises';
 import { assets, ensureAsset } from './assets.ts';
 import { prepareImage, wslConf } from './image.ts';
 export { wslConf } from './image.ts';
+import { uptime } from 'node:os';
 import { join, resolve } from 'node:path';
 import { EngineFault, fault, type DriverProcess, type VmHost, type VmStatus } from '../engine/contract.ts';
 import { drvfs } from './paths.ts';
@@ -23,7 +24,22 @@ export const nodeDigest = assets.node.sha256;
 const version = '1-node24.24.0';
 const system = join(process.env.SystemRoot ?? 'C:\\Windows', 'System32');
 const wsl = join(system, 'wsl.exe');
+const powershell = join(system, 'WindowsPowerShell/v1.0/powershell.exe');
 const failure = (message: string) => fault('ENGINE_UNAVAILABLE', message);
+
+const manual = '也可以在那台电脑上用管理员身份打开终端，运行 wsl --install --no-distribution';
+/** 1223 是用户在 Windows 管理员确认窗口点了“否”。用 Process 而不是 Start-Process，后者会丢掉原始错误码。 */
+const installComponent = `$cosyInfo = New-Object Diagnostics.ProcessStartInfo '${wsl}', '--install --no-distribution'
+$cosyInfo.Verb = 'runas'; $cosyInfo.UseShellExecute = $true
+try { $cosyRun = [Diagnostics.Process]::Start($cosyInfo); $cosyRun.WaitForExit(); exit $cosyRun.ExitCode }
+catch {
+  $cosyError = $_.Exception
+  while ($cosyError.InnerException) { $cosyError = $cosyError.InnerException }
+  if ($cosyError.NativeErrorCode -eq 1223) { exit 1223 }
+  exit 1
+}`;
+/** WSL 能启动，但 Windows 的虚拟机平台没开、还没重启生效，或者 BIOS 关了虚拟化。 */
+const noHypervisor = /HYPERV_NOT_INSTALLED|HCS_E_SERVICE_NOT_AVAILABLE|WSL_E_VIRTUAL_MACHINE_PLATFORM_REQUIRED|WSL_E_WSL_OPTIONAL_COMPONENT_REQUIRED|0x80370102|0x80370114|0x8007019e/i;
 
 const checkKernel = `mihomo -v | grep -Fq 'v1.19.35 '`;
 const installKernel = `
@@ -79,14 +95,26 @@ async function run(file: string, args: readonly string[], o: Options = {}) {
   }
 }
 
-async function checked(file: string, args: readonly string[], message: string, o?: Options) {
+async function checked(file: string, args: readonly string[], message: string, o?: Options, explain?: (details: string) => EngineFault | undefined) {
   const result = await run(file, args, o);
   if (result.code) {
     const details = (result.stdout + result.stderr).replaceAll('\0', '');
+    const known = explain?.(details);
+    if (known) throw known;
     if (/no space left|disk full|0x80070070|磁盘空间不足/i.test(details)) throw failure('磁盘空间不足，请释放空间后重试');
     throw failure(message);
   }
   return result.stdout;
+}
+
+const needsRestart: VmStatus = {
+  kind: 'wsl2', state: 'missing', needs: 'restart', reason: 'WSL 组件已安装，需要重启电脑，重启后回到这里继续',
+};
+class RestartNeeded extends EngineFault {
+  constructor() { super(failure(needsRestart.reason!).error); }
+}
+class NoHypervisor extends EngineFault {
+  constructor() { super(failure('电脑没有开启虚拟化，请在 BIOS 中开启后重试').error); }
 }
 
 export function createVmHost(options: WslOptions, platform = process.platform): VmHost {
@@ -95,6 +123,10 @@ export function createVmHost(options: WslOptions, platform = process.platform): 
   const { name, disk } = options;
   const argv = ['-d', name, '--cd', '/', '-u', 'root', '--exec'];
   const marker = join(disk, 'engine-owner');
+  /** 完整装好后写入版本，服务重启后据此区分“已停止”和“装到一半”。 */
+  const readyFile = join(disk, 'engine-ready');
+  /** 装好 WSL 组件但要重启时写入当时的时间，导入成功后删除。 */
+  const restartFile = join(disk, 'wsl-restart');
   const listeners = new Set<(s: VmStatus) => void>();
   let current: VmStatus = platform === 'win32' ? { kind: 'wsl2', state: 'missing' } : {
     kind: platform === 'darwin' ? 'macos' : 'none', state: 'unsupported',
@@ -102,6 +134,7 @@ export function createVmHost(options: WslOptions, platform = process.platform): 
   };
   let pending: Promise<void> | undefined;
   let owned = false;
+  let component: Promise<boolean> | undefined;
   const publish = (s: VmStatus) => {
     current = s;
     for (const cb of listeners) cb({ ...s });
@@ -110,14 +143,36 @@ export function createVmHost(options: WslOptions, platform = process.platform): 
 
   async function inspect() {
     // 先查注册表中的磁盘位置，不执行可能触发默认发行版启动的探测命令。
-    const query = `[Console]::OutputEncoding=[Text.UTF8Encoding]::new(); Get-ChildItem HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\Lxss -ErrorAction SilentlyContinue | Get-ItemProperty | Where-Object DistributionName -eq '${name}' | ForEach-Object { if ($_.Version -ne 2) {exit 2}; $_.BasePath }`;
-    const base = (await checked(join(system, 'WindowsPowerShell/v1.0/powershell.exe'),
+    const query = `[Console]::OutputEncoding=[Text.UTF8Encoding]::new(); $cosyKey = 'HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\Lxss'; if (-not (Test-Path $cosyKey)) { exit 0 }; Get-ChildItem $cosyKey | Get-ItemProperty | Where-Object DistributionName -eq '${name}' | ForEach-Object { if ($_.Version -ne 2) {exit 2}; $_.BasePath }; exit 0`;
+    const base = (await checked(powershell,
       ['-NoProfile', '-NonInteractive', '-Command', query], '无法核实发行版位置')).trim();
     if (!base) return 'missing';
     if (resolve(base.replace(/^\\\\\?\\/, '')).toLowerCase() !== resolve(disk).toLowerCase()
       || (await readFile(marker, 'utf8').catch(() => '')) !== name) throw failure('同名发行版不属于当前引擎，已拒绝操作');
     const list = await checked(wsl, ['--list', '--running', '--quiet'], '无法读取 WSL 状态');
     return list.replaceAll('\0', '').split(/\s+/).includes(name) ? 'running' : 'stopped';
+  }
+
+  /**
+   * 只在没有发行版时查，结果留到下次安装；wsl.exe 不存在也算没有组件。
+   * 有的系统没装组件时会停在“按任意键安装”，所以查看状态只等 8 秒。
+   */
+  function hasComponent(installing = false) {
+    if (installing) component = undefined;
+    return component ??= run(wsl, ['--status'], { timeoutMs: installing ? 30_000 : 8_000 }).then(r => r.code === 0, () => false);
+  }
+
+  /** none：没装过组件；pending：装过，还没重启；done：装过，也重启过了。 */
+  async function restart(): Promise<'none' | 'pending' | 'done'> {
+    const text = await readFile(restartFile, 'utf8').catch(() => '');
+    if (!text) return 'none';
+    return Number(text) > Date.now() - uptime() * 1000 ? 'pending' : 'done';
+  }
+
+  async function missing(): Promise<VmStatus> {
+    if (await restart() === 'pending') return needsRestart;
+    if (await hasComponent()) return { kind: 'wsl2', state: 'missing' };
+    return { kind: 'wsl2', state: 'missing', needs: 'wsl', reason: '需要先安装 Windows 的 WSL 组件' };
   }
 
   async function boot(signal?: AbortSignal) {
@@ -129,6 +184,30 @@ export function createVmHost(options: WslOptions, platform = process.platform): 
       const show = (ratio: number) => step('installing', start + span * ratio, `${spec.label} 下载中`);
       show(0);
       return ensureAsset(disk, spec, override, signal, show);
+    }
+    let installedNow = false;
+    async function addComponent() {
+      step('installing', 0, '正在安装 WSL 组件，请在运行 Cosyee 的电脑上确认管理员权限');
+      const { code } = await run(powershell, ['-NoProfile', '-NonInteractive', '-Command', installComponent],
+        { signal, timeoutMs: 20 * 60_000 });
+      if (code === 1223) throw failure('已取消管理员确认，WSL 组件没有安装');
+      installedNow = true;
+      return code;
+    }
+    async function requireRestart(): Promise<never> {
+      await writeFile(restartFile, String(Date.now()));
+      throw new RestartNeeded();
+    }
+    /** 退出码在各版本 Windows 上不一致，以装完后 WSL 是否真的可用为准。 */
+    async function prepareComponent() {
+      const before = await restart();
+      if (before === 'pending') throw new RestartNeeded();
+      if (await hasComponent(true)) return;
+      const code = await addComponent();
+      if (await hasComponent(true)) return;
+      if (code && code !== 3010) throw failure('WSL 组件没有装上。' + manual);
+      if (before === 'done') throw failure('重启后 WSL 组件仍不可用。' + manual + '，查看具体原因');
+      await requireRestart();
     }
     async function binary(key: 'node' | 'mihomo', progress: number) {
       const spec = assets[key];
@@ -152,14 +231,23 @@ export function createVmHost(options: WslOptions, platform = process.platform): 
           if (e.code !== 'ENOENT') throw e;
         })) throw failure('发现未注册的虚拟磁盘，请先核实归属、备份并移走 ext4.vhdx 后重试');
         if (prior === null) await writeFile(marker, name, { flag: 'wx' });
+        await prepareComponent();
         const rootfs = await download(assets.rootfs, 0, .25, options.rootfs);
         step('installing', .25, '导入中');
         const image = join(disk, `import-${randomUUID()}.tar`);
         try {
           await prepareImage(rootfs, image, signal);
           await checked(wsl, ['--import', name, disk, image, '--version', '2'],
-            '导入专用发行版失败，请检查 WSL2 是否可用及磁盘剩余空间后重试', { signal, timeoutMs: 300_000 });
+            '导入专用发行版失败，请检查 WSL2 是否可用及磁盘剩余空间后重试', { signal, timeoutMs: 300_000 }, details => {
+              if (noHypervisor.test(details)) return new NoHypervisor();
+            }).catch(async cause => {
+            if (!(cause instanceof NoHypervisor) || await restart() === 'done') throw cause;
+            const code = installedNow ? 0 : await addComponent();
+            if (code && code !== 3010) throw failure('Windows 的虚拟机平台没有开启。' + manual);
+            await requireRestart();
+          });
           if (await inspect() === 'missing') throw failure('专用发行版未注册');
+          await rm(restartFile, { force: true });
         } finally {
           // 取消时 WSL 可能仍在关闭文件；不要让临时文件清理覆盖原始错误。
           await rm(image, { force: true }).catch(() => {});
@@ -183,8 +271,13 @@ echo ${version} > /opt/engine/version`], '虚拟机 Node 安装失败', { input:
         await checked(wsl, [...argv, '/bin/bash', '-ec', installKernel], '虚拟机 mihomo 安装失败', { input, signal, timeoutMs: 120_000 });
       }
       await checked(wsl, [...argv, 'install', '-d', '-m', '711', '/run/engine'], '虚拟机初始化失败', { signal });
+      await writeFile(readyFile, version);
       publish({ kind: 'wsl2', state: 'running', version, progress: 1 });
     } catch (cause) {
+      if (cause instanceof RestartNeeded) {
+        publish(needsRestart);
+        throw cause;
+      }
       const code = (cause as NodeJS.ErrnoException)?.code;
       const err = signal?.aborted ? fault('CANCELLED', '虚拟机操作已取消') : cause instanceof EngineFault ? cause
         : code === 'ENOSPC' ? failure('磁盘空间不足，请释放空间后重试')
@@ -203,8 +296,11 @@ echo ${version} > /opt/engine/version`], '虚拟机 Node 安装失败', { input:
       if (platform !== 'win32' || pending || current.state === 'fault') return { ...current };
       try {
         const state = await inspect();
+        if (state === 'missing') return await missing();
         const diskBytes = (await stat(join(disk, 'ext4.vhdx')).catch(() => null))?.size;
-        return { kind: 'wsl2', state, diskBytes, version: current.version };
+        const ready = await readFile(readyFile, 'utf8').catch(() => '');
+        return { kind: 'wsl2', state, diskBytes, version: current.version ?? (ready || undefined),
+          ...(!ready && state === 'stopped' ? { reason: '上次安装没有完成' } : {}) };
       } catch (cause) {
         return { kind: 'wsl2', state: 'fault', reason: cause instanceof EngineFault ? cause.message : '无法核实专用 WSL2 发行版状态' };
       }

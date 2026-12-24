@@ -4,7 +4,7 @@
 // / blocked（网关起不来，已阻断全部外网）
 // / kernel（内置内核：两条订阅、节点延迟）/ kernel-new（还没有订阅，点「内置内核」先展开导入框）。
 // 分流规则：&rules=ok（默认，三集已下载）/ empty（从未下载）/ updating（下载中）/ err（上次更新失败）。
-// 网络拓扑：&net=topology&topo=ok（默认）/ empty（没有 Namespace 与节点）/ loading / err。只读展示，操作一律回失败。
+// 网络拓扑：&net=topology&topo=ok（默认）/ empty（没有 Namespace 与节点）/ loading / err；本机模式下的虚拟机：missing / nowsl / restart / installing / partial / fault / native（已装好）。只读展示，操作一律回失败。
 // 泄露监控：&leak=on（默认，有直连事件与上次自检结果）/ none（无事件、无自检）/ err（辅助进程起不来）。
 import { useState } from 'react';
 import type { NetworkStatus, ProxyKernelView, ProxyMonitorView, ProxyNodeView, ProxyRulesView, ProxySelfCheckResult, ProxySettings, ProxyStatus, TopologyView } from '@cosyee/shared';
@@ -184,6 +184,21 @@ const topologyView: TopologyView = {
   importable: { nodes: 0, subscriptions: 0 },
 };
 if (topologyCase === 'empty') Object.assign(topologyView, { namespaces: [], nodes: [], subscriptions: [], members: topologyView.members.map((m) => ({ ...m, namespaceId: null })) });
+
+// 虚拟机安装的各种状态，都在本机模式下。
+const vmCases: Record<string, TopologyView['vm']> = {
+  missing: { kind: 'wsl2', state: 'missing' },
+  nowsl: { kind: 'wsl2', state: 'missing', needs: 'wsl', reason: '需要先安装 Windows 的 WSL 组件' },
+  restart: { kind: 'wsl2', state: 'missing', needs: 'restart', reason: 'WSL 组件已安装，需要重启电脑，重启后回到这里继续' },
+  installing: { kind: 'wsl2', state: 'installing', progress: 0.42, reason: 'Ubuntu 下载中' },
+  partial: { kind: 'wsl2', state: 'stopped', diskBytes: 1.2e9, reason: '上次安装没有完成' },
+  fault: { kind: 'wsl2', state: 'fault', reason: '已取消管理员确认，WSL 组件没有安装' },
+  native: { kind: 'wsl2', state: 'stopped', version: '1.0.0', diskBytes: 2.1e9 },
+};
+if (vmCases[topologyCase]) Object.assign(topologyView, {
+  readOnly: true, hostName: 'demo-pc', vm: vmCases[topologyCase], namespaces: [],
+  members: topologyView.members.map((m) => ({ ...m, namespaceId: null })),
+});
 
 const realFetch = window.fetch.bind(window);
 window.fetch = async (input, init) => {

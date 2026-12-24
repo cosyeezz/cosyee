@@ -210,7 +210,8 @@
 .nt-root .pager{display:flex;align-items:center;justify-content:center;gap:8px;padding:8px 0 2px;font-size:12px;color:var(--muted)}
 .nt-root .pager button{min-height:28px;padding:0 8px;font-size:12px;color:var(--natText);background:var(--hover);border-radius:7px}
 .nt-root .pager button:disabled{opacity:.46}
-.nt-root .vm-progress{height:8px;border-radius:5px;background:var(--hover);overflow:hidden;margin-top:6px;max-width:220px}
+.nt-root .vm-progress{display:block;height:8px;border-radius:5px;background:var(--hover);overflow:hidden;margin-top:6px;max-width:220px}
+.nt-root .setting>span:has(>.vm-progress){flex:1}
 .nt-root .vm-progress>i{display:block;height:100%;border-radius:5px;background:var(--blue)}
 .nt-root .review-list{margin:4px 0 0;padding-left:18px;font-size:12px;color:var(--muted)}
 .nt-root .review-list li{margin:2px 0}
@@ -429,7 +430,9 @@
  .nt-root .member .identity{gap:3px}
  .nt-root .proxy .heading{gap:2px}
  .nt-root .create{padding:0 2px}
- .nt-root .proxy .system,.nt-root .proxy .heading>.ic{display:none}
+ .nt-root .proxy .heading>.ic,.nt-root .proxy .system>span{display:none}
+ .nt-root .proxy .system{padding:0;width:30px;height:30px;flex:none;justify-content:center}
+ .nt-root .proxy .system svg{display:block}
  .nt-root .create{margin-left:auto}
  .nt-root .typehead{gap:3px;--avatar:17px;padding:0 3px;font-size:11px;justify-content:space-between}
  .nt-root .pick{padding:0 2px}

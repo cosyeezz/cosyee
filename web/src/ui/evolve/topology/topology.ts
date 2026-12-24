@@ -134,11 +134,14 @@ export function requiresReview(changes: TopologyChange[], impact: Omit<TopologyI
   return impact.moves.some(move => !requested.has(topologyMemberKey(move.member)) || !!move.linked);
 }
 
+const vmMoving = (view?: TopologyView) => view?.vm.state === 'installing' || view?.vm.state === 'starting';
+
 export class TopologyModel {
   private state: Snapshot = {};
   private listeners = new Set<() => void>();
   private lifecycle = new AbortController();
   private load?: AbortController;
+  private timer?: ReturnType<typeof setTimeout>;
   // 只在预览到确认期间持有原请求与令牌，不放进 React 快照、持久化状态或错误文案。
   private pending?: TopologyRequest;
   private approval?: string;
@@ -153,6 +156,30 @@ export class TopologyModel {
   private update(patch: Partial<Snapshot>) {
     this.state = { ...this.state, ...patch };
     this.listeners.forEach(fn => fn());
+    this.watch();
+  }
+
+  // 本机模式的服务端不推送，安装进度只能自己查；结束即停。
+  private watch() {
+    if (this.timer || this.lifecycle.signal.aborted || (this.state.busy !== 'vm' && !vmMoving(this.state.view))) return;
+    this.timer = setTimeout(async () => {
+      await this.poll();
+      this.timer = undefined;
+      this.watch();
+    }, 1500);
+  }
+
+  /** 静默刷新：不清错误，不覆盖期间推送来的新状态。 */
+  private async poll() {
+    const { signal } = this.lifecycle;
+    const before = this.state.view;
+    try {
+      const view = await request<TopologyView>(TOPOLOGY_ROUTES.view, signal);
+      if (signal.aborted || before !== this.state.view) return;
+      this.receive(view);
+      // 安装要十几分钟，已经在服务端跑起来就不再占住页面的其他操作。
+      if (this.state.busy === 'vm' && vmMoving(view)) this.update({ busy: undefined });
+    } catch { /* 断线期间保留原画面，下次再查 */ }
   }
 
   connect = () => {
@@ -166,6 +193,8 @@ export class TopologyModel {
       off();
       reconnect();
       this.lifecycle.abort();
+      clearTimeout(this.timer);
+      this.timer = undefined;
       this.load?.abort();
       this.pending = this.approval = undefined;
       this.state = {};
@@ -293,7 +322,8 @@ export class TopologyModel {
     const { view, busy, review } = this.state;
     if (!view || busy || review) return;
     const { signal } = this.lifecycle;
-    this.update({ busy: 'action' in operation ? 'vm' : 'test', error: undefined });
+    const vmAction = 'action' in operation;
+    this.update({ busy: vmAction ? 'vm' : 'test', error: undefined });
     try {
       if ('action' in operation) {
         const vm = await request<EngineVmStatus>(TOPOLOGY_ROUTES.vm, signal, operation);
@@ -305,9 +335,17 @@ export class TopologyModel {
         }
       }
     } catch (error) {
-      if (!signal.aborted) this.update({ error: message(error) });
+      if (signal.aborted) return;
+      // 请求可能在途中断开，而服务端仍在安装：先看实际状态，再决定是否报错。
+      if (vmAction) {
+        await this.poll();
+        if (signal.aborted) return;
+        if (!(error instanceof RequestError) && vmMoving(this.state.view)) return;
+      }
+      this.update({ error: message(error) });
     } finally {
-      if (!signal.aborted) this.update({ busy: undefined });
+      // 安装已转入后台后，页面可能正在做别的操作，不能替它解除占用。
+      if (!signal.aborted && this.state.busy === (vmAction ? 'vm' : 'test')) this.update({ busy: undefined });
     }
   };
 }
