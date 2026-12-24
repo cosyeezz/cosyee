@@ -24,6 +24,7 @@ import { apiProjection } from './account-migration.js';
 import { mergeObservation, OBSERVATION_TTL_MS, type AccountObservation } from './account-observation.js';
 import type { AccountApi, AccountChange, AccountRecord } from './database.js';
 import { accountUseCount, acquireAccountDiagnosticUse, acquireAccountUse, assertAccountAvailable, type AccountUseLease } from './account-purge.js';
+import { isIsolatedDir, isolatedAccountsRoot } from './isolated.js';
 import { ensureLinks, removeLink, unlinkShared } from './links.js';
 import { lstat } from './fs.js';
 import { fetchModelList } from './model-list.js';
@@ -138,6 +139,8 @@ export interface AccountsDeps {
   now?: () => number;
   /** 测试替换：连通性测试超时 */
   testTimeoutMs?: number;
+  /** 虚拟机隔离模式：新建订阅/API 账号放到独立根，不建共享链接也不同步本机 MCP */
+  isolated?: boolean;
   /** 测试替换：重置探测调度定时器 */
   setTimer?: (fn: () => void, ms: number) => unknown;
   clearTimer?: (handle: unknown) => void;
@@ -687,11 +690,19 @@ export class Accounts {
     return !this.disposed && !this.isLoggingIn(id) && this.record(id)?.generation === generation;
   }
 
-  private newAccountId(): string {
+  private get isolated(): boolean {
+    return this.deps.isolated === true;
+  }
+
+  private accountRoot(): string {
+    return this.isolated ? isolatedAccountsRoot('claude') : accountsRoot();
+  }
+
+  private newAccountId(root: string = this.accountRoot()): string {
     const history = new Set(Object.values(this.s.sessions));
     for (let attempt = 0; attempt < 32; attempt++) {
       const id = newId();
-      const dir = path.join(accountsRoot(), id);
+      const dir = path.join(root, id);
       if (!this.db.hasReservedId(claudeKey(id)) && !history.has(id) && !this.db.hasReservedDir(dir)
         && !fs.lstatSync(dir, { throwIfNoEntry: false })) return id;
     }
@@ -1126,8 +1137,9 @@ export class Accounts {
    * 再补链接（有的程序会把链接换成真实文件）并同步 MCP 配置。任何错误都吞掉，不影响启动会话。
    */
   prepare(accountId: string): void {
-    this.syncSubagentBack(accountId, { silent: true });
     const dir = this.dirFor(accountId);
+    if (dir && (this.isolated || isIsolatedDir(dir, 'claude'))) return;
+    this.syncSubagentBack(accountId, { silent: true });
     if (!dir) return;
     try {
       ensureLinks(baseClaudeHome(), dir);
@@ -1219,6 +1231,7 @@ export class Accounts {
    * 等默认账号进程数归零时由 onProcessesIdle 补做。
    */
   private sync(dir: string): void {
+    if (this.isolated || isIsolatedDir(dir, 'claude')) return;
     if ((this.deps.processes?.(DEFAULT_ID) ?? 0) > 0) {
       this.pendingSync.add(dir);
       return;
@@ -1616,8 +1629,12 @@ export class Accounts {
 
   /** 为新 Kiro 账号分配并准备目录（建共享链接与 MCP 同步） */
   allocateKiroDir(): { id: string; dir: string } {
-    const id = this.newAccountId();
+    const id = this.newAccountId(accountsRoot());
     const dir = path.join(accountsRoot(), id);
+    if (this.isolated || isIsolatedDir(dir, 'claude')) {
+      fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+      return { id, dir };
+    }
     if (ensureLinks(baseClaudeHome(), dir).includes('projects')) {
       this.discardDir(dir);
       throw new HttpError(500, '无法在账号目录里创建共享链接');
@@ -1711,8 +1728,10 @@ export class Accounts {
         throw new HttpError(409, 'CodeBuddy 来源账号不可用');
       }
     }
+    const inDefaultRoot = pathKey(dir) === pathKey(path.join(accountsRoot(), id));
+    const inIsolatedRoot = isIsolatedDir(dir, 'claude') && pathKey(path.basename(dir)) === pathKey(id);
     if (!ACCOUNT_ID_RE.test(id) || Object.values(this.s.sessions).includes(id)
-      || pathKey(dir) !== pathKey(path.join(accountsRoot(), id)) || this.db.hasReservedDir(dir)
+      || (!inDefaultRoot && !inIsolatedRoot) || this.db.hasReservedDir(dir)
       || this.db.hasReservedId(claudeKey(id))) throw new HttpError(409, '账号目录或标识已占用');
     const api = projectApi({ ...cfg, models });
     this.db.write([{ op: 'add', family: 'claude', account: { id, label: cleanLabel(label), dir, createdAt: this.now() }, api }], revision);
@@ -1968,9 +1987,14 @@ export class Accounts {
       const revision = this.db.revision;
       this.assertApiUnique(cfg, api);
       const id = this.newAccountId();
-      const dir = path.join(accountsRoot(), id);
+      const dir = path.join(this.accountRoot(), id);
+      const isolated = this.isolated || isIsolatedDir(dir, 'claude');
       try {
-        if (ensureLinks(baseClaudeHome(), dir).includes('projects')) throw new Error('无法在账号目录里创建共享链接');
+        if (isolated) {
+          fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+        } else if (ensureLinks(baseClaudeHome(), dir).includes('projects')) {
+          throw new Error('无法在账号目录里创建共享链接');
+        }
         writeApiConfig(dir, cfg);
         this.db.write([{ op: 'add', family: 'claude', api,
           account: { id, label: cleanLabel(opts.label), dir, createdAt: this.now() } }], revision);
@@ -1978,7 +2002,7 @@ export class Accounts {
         this.discardDir(dir);
         throw new HttpError(500, '无法添加 API 账号');
       }
-      this.sync(dir);
+      if (!isolated) this.sync(dir);
       this.names = null;
       return id;
     });
@@ -2057,12 +2081,18 @@ export class Accounts {
   }
 
   private removeDir(dir: string): void {
-    const root = path.resolve(accountsRoot());
     const abs = path.resolve(dir);
-    const rel = path.relative(root, abs);
-    // 不在 accountsRoot 下的目录（不是 Cosyee 建的）只从列表移除，不删文件
-    if (!rel || rel.startsWith('..') || path.isAbsolute(rel) || rel.includes(path.sep) || rel.includes('/')) return;
     if (pathKey(abs) === pathKey(baseClaudeHome())) return;
+    const inIsolated = isIsolatedDir(abs, 'claude');
+    if (this.isolated) {
+      // 隔离模式下只允许删独立根内的目录，绝不动本机账号目录
+      if (!inIsolated) return;
+    } else if (!inIsolated) {
+      const root = path.resolve(accountsRoot());
+      const rel = path.relative(root, abs);
+      // 不在 accountsRoot 下的目录（不是 Cosyee 建的）只从列表移除，不删文件
+      if (!rel || rel.startsWith('..') || path.isAbsolute(rel) || rel.includes(path.sep) || rel.includes('/')) return;
+    }
     let st: fs.Stats;
     try {
       st = fs.lstatSync(abs);
@@ -2073,9 +2103,37 @@ export class Accounts {
       removeLink(abs);
       return;
     }
-    const left = unlinkShared(abs);
-    if (left.length) throw new HttpError(500, `解除共享链接失败：${left.join(', ')}`);
+    if (!inIsolated) {
+      const left = unlinkShared(abs);
+      if (left.length) throw new HttpError(500, `解除共享链接失败：${left.join(', ')}`);
+    }
     fs.rmSync(abs, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+  }
+
+  /** 虚拟机隔离模式：仅创建独立账号目录并登记为未登录，不启动进程、不发请求。 */
+  createPending(opts: { label?: unknown } = {}): string {
+    if (this.disposed) throw new HttpError(409, '服务已关闭');
+    if (!this.isolated) throw new HttpError(400, '仅隔离模式支持创建待登录账号');
+    const revision = this.db.revision;
+    const root = isolatedAccountsRoot('claude');
+    const id = this.newAccountId(root);
+    const dir = path.join(root, id);
+    const at = this.now();
+    try {
+      fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+      const committed = this.db.write([
+        { op: 'add', family: 'claude', account: { id, label: cleanLabel(opts.label), dir, createdAt: at } },
+        { op: 'observe', key: claudeKey(id), generation: 1, value: { at, login: { status: 'loggedOut' } } },
+      ], revision);
+      if (!committed) throw new Error('账号库版本已变化');
+    } catch (e) {
+      this.discardDir(dir);
+      if (e instanceof HttpError) throw e;
+      throw new HttpError(500, '无法创建待登录账号');
+    }
+    this.names = null;
+    this.notifyChange({ notify: 'refresh' });
+    return id;
   }
 
   // ───────────── 登录 ─────────────
@@ -2122,14 +2180,18 @@ export class Accounts {
       dir = d ?? baseClaudeHome();
     } else {
       const id = this.newAccountId();
-      dir = path.join(accountsRoot(), id);
+      dir = path.join(this.accountRoot(), id);
     }
     const backup = target ? captureLoginBackup(target === DEFAULT_ID ? null : dir, this.deps.subagentSpace ?? {}) : null;
     if (target !== DEFAULT_ID) {
-      const failed = ensureLinks(baseClaudeHome(), dir);
-      if (failed.includes('projects')) throw new HttpError(500, '无法在账号目录里创建共享链接');
-      // 新目录先拉一份 MCP 配置（不影响登录）
-      this.sync(dir);
+      if (this.isolated || isIsolatedDir(dir, 'claude')) {
+        if (!target) fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+      } else {
+        const failed = ensureLinks(baseClaudeHome(), dir);
+        if (failed.includes('projects')) throw new HttpError(500, '无法在账号目录里创建共享链接');
+        // 新目录先拉一份 MCP 配置（不影响登录）
+        this.sync(dir);
+      }
     }
 
     const id = target ?? path.basename(dir);
@@ -2293,7 +2355,8 @@ export class Accounts {
     st.status = 'done';
     this.names = null;
     // 账号目录此时可能有进程在跑（并行模式下重新登录），只在没有进程时同步
-    if (!isDefault && !(job.target && (this.deps.processes?.(job.target) ?? 0) > 0)) this.sync(job.dir);
+    if (!isDefault && !this.isolated && !isIsolatedDir(job.dir, 'claude')
+      && !(job.target && (this.deps.processes?.(job.target) ?? 0) > 0)) this.sync(job.dir);
     // 重新登录：凭据变了，该账号的信息与额度要重取；下次启动子代理时会同步新凭据
     if (job.target) {
       this.clearStatus(id);

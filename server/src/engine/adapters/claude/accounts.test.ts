@@ -4,26 +4,33 @@ import path from 'node:path';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import type { AccountEntry } from '@cosyee/shared';
 import { fault } from '../../contract.js';
+import { isolatedAccountsRoot } from '../../../accounts/isolated.js';
 import { encodeCwd } from '../../../paths.js';
 import { AccountSites, type AccountOptions, type ClaudeBridge } from './accounts.js';
 
 let base: string;
 let dir: string;
+let isoDir: string;
 let options: AccountOptions;
 let row: AccountEntry;
+let isoRow: AccountEntry;
 let binding: ClaudeBridge;
 const fetch = vi.fn();
 const spawn = vi.fn();
 beforeEach(async () => {
   base = await fs.mkdtemp(path.join(os.tmpdir(), 'claude-account-'));
+  vi.stubEnv('COSYEE_HOME', path.join(base, 'cosyee-home'));
   dir = path.join(base, 'extra');
   await fs.mkdir(dir);
+  isoDir = path.join(isolatedAccountsRoot('claude'), 'iso1');
+  await fs.mkdir(isoDir, { recursive: true });
   row = { id: 'extra', label: '额外', active: true, name: null, plan: null, isDefault: false, loggedIn: true };
+  isoRow = { id: 'iso1', label: '隔离', active: false, name: null, plan: null, isDefault: false, loggedIn: true };
   options = { machine: 'test', baseHome: base, platform: 'win32',
     accounts: {
-      listAsync: async () => ({ list: [row, { ...row, id: 'default', active: false, isDefault: true }] }),
+      listAsync: async () => ({ list: [row, isoRow, { ...row, id: 'default', active: false, isDefault: true }] }),
       activeId: () => 'extra', subagentClaudeId: () => 'default', sessionAccountState: () => ({ id: 'extra', missing: false }),
-      dirFor: id => id === 'extra' ? dir : id === 'default' ? null : undefined,
+      dirFor: id => id === 'extra' ? dir : id === 'iso1' ? isoDir : id === 'default' ? null : undefined,
     },
     placement: () => ({ fetch, spawn, resolve: () => ({ mode: 'host' }) }),
     bindBridge: async b => { binding = b; return 'http://127.0.0.1:19000/route'; },
@@ -49,57 +56,69 @@ it('主会话和委派分别按原默认规则选，默认账号继承配置，�
   await expect(sites.site('../x', 'host')).rejects.toMatchObject({ code: 'ACCOUNT_NOT_FOUND' });
 });
 
-it('S2 只绑定整个账号目录，项目历史落在共享根，不产生凭据副本', async () => {
+it('S2 只绑定整个独立账号目录，项目历史落在共享根，不产生凭据副本', async () => {
   const sites = new AccountSites(options);
-  const site = await sites.site('extra', 'sandbox');
-  expect(site.mounts).toEqual([{ guest: '/storage', host: dir, mode: 'rw' }]);
+  const site = await sites.site('iso1', 'sandbox');
+  expect(site.mounts).toEqual([{ guest: '/storage', host: isoDir, mode: 'rw' }]);
   expect(site.env).toMatchObject({ CLAUDE_SECURESTORAGE_CONFIG_DIR: '/storage', CLAUDE_CONFIG_DIR: '/home/self/.claude' });
   const guestCwd = '/mnt/f/test/project';
-  expect(sites.projectMounts('extra', { hostCwd: base, guestCwd })).toEqual([{
+  expect(sites.projectMounts('iso1', { hostCwd: base, guestCwd })).toEqual([{
     host: path.join(base, 'projects', encodeCwd(base)), guest: '/home/self/.claude/projects/' + encodeCwd(guestCwd),
     create: true, mode: 'rw',
   }]);
-  expect(await fs.readdir(dir)).toEqual([]);
+  expect(await fs.readdir(isoDir)).toEqual([]);
 });
 
-it('默认账号沙箱绑定源按凭据目录回退顺序，宿主机行为不变', async () => {
+it('sandbox 站点拒绝默认与本机目录，host 站点拒绝独立目录且宿主机行为不变', async () => {
   const sites = new AccountSites(options);
-  const sec = path.join(base, 'sec-storage');
-  const cfg = path.join(base, 'cfg-home');
-  vi.stubEnv('CLAUDE_SECURESTORAGE_CONFIG_DIR', sec);
-  vi.stubEnv('CLAUDE_CONFIG_DIR', cfg);
-  expect((await sites.site('default', 'sandbox')).mounts).toEqual([{ guest: '/storage', host: sec, mode: 'rw' }]);
+  await expect(sites.site('default', 'sandbox')).rejects.toMatchObject({
+    code: 'ACCOUNT_UNAVAILABLE',
+    message: '请重新添加账号，在虚拟机里登录',
+  });
+  await expect(sites.site('extra', 'sandbox')).rejects.toMatchObject({
+    code: 'ACCOUNT_UNAVAILABLE',
+    message: '请重新添加账号，在虚拟机里登录',
+  });
+  await expect(sites.site('iso1', 'host')).rejects.toMatchObject({
+    code: 'ACCOUNT_UNAVAILABLE',
+  });
   const host = await sites.site('default', 'host');
   expect(host.mounts).toEqual([]);
   expect(host.env.CLAUDE_CONFIG_DIR).toBeUndefined();
-  vi.stubEnv('CLAUDE_SECURESTORAGE_CONFIG_DIR', '');
-  expect((await sites.site('default', 'sandbox')).mounts).toEqual([{ guest: '/storage', host: cfg, mode: 'rw' }]);
-  vi.stubEnv('CLAUDE_CONFIG_DIR', '');
-  expect((await sites.site('default', 'sandbox')).mounts).toEqual([{ guest: '/storage', host: base, mode: 'rw' }]);
-  expect((await sites.site('extra', 'sandbox')).mounts).toEqual([{ guest: '/storage', host: dir, mode: 'rw' }]);
+  const extraHost = await sites.site('extra', 'host');
+  expect(extraHost.mounts).toEqual([]);
+  expect(extraHost.env.CLAUDE_CONFIG_DIR).toBe(dir);
+  expect((await sites.site('iso1', 'sandbox')).mounts).toEqual([{ guest: '/storage', host: isoDir, mode: 'rw' }]);
 });
 
 it('macOS 直连保留，沙箱明确报错', async () => {
   const sites = new AccountSites({ ...options, platform: 'darwin' });
   expect((await sites.site('extra', 'host')).home).toBe(dir);
-  await expect(sites.site('extra', 'sandbox')).rejects.toMatchObject({ code: 'UNSUPPORTED', message: 'macOS 的 Claude 暂只支持直连' });
+  await expect(sites.site('iso1', 'sandbox')).rejects.toMatchObject({ code: 'UNSUPPORTED', message: 'macOS 的 Claude 暂只支持直连' });
 });
 
 it.each(['codebuddy', 'kirocli'])('桥接 %s 从被桥接账号请求，指定账号失败不换号', async type => {
   const sites = new AccountSites(options);
   const isKiro = type === 'kirocli';
-  if (isKiro) row.kiro = { method: 'apiKey', proxy: 'ready', error: null, credential: 'unknown' };
-  else row.codebuddy = { accountId: 'chosen', loggedIn: true };
-  await fs.writeFile(path.join(dir, 'cosyee-api.json'), JSON.stringify({
+  if (isKiro) {
+    isoRow.kiro = { method: 'apiKey', proxy: 'ready', error: null, credential: 'unknown' };
+    row.kiro = { method: 'apiKey', proxy: 'ready', error: null, credential: 'unknown' };
+  } else {
+    isoRow.codebuddy = { accountId: 'chosen', loggedIn: true };
+    row.codebuddy = { accountId: 'chosen', loggedIn: true };
+  }
+  const cfg = JSON.stringify({
     apiKey: 'fixture', authType: 'authToken',
     ...(isKiro ? { kiro: { method: 'apiKey', credentialId: 3, keyId: 2 } } : { codebuddy: { accountId: 'chosen' } }),
-  }));
-  const site = await sites.site('extra', 'sandbox');
+  });
+  await fs.writeFile(path.join(isoDir, 'cosyee-api.json'), cfg);
+  await fs.writeFile(path.join(dir, 'cosyee-api.json'), cfg);
+  const site = await sites.site('iso1', 'sandbox');
   expect(site.loopback).toEqual([19000]);
   expect(site.env.ANTHROPIC_BASE_URL).toBe('http://127.0.0.1:19000/route');
-  const account = { type, accountId: isKiro ? 'extra' : 'chosen', machine: 'test' };
+  const account = { type, accountId: isKiro ? 'iso1' : 'chosen', machine: 'test' };
   expect(binding.upstream).toEqual(account);
-  if (isKiro) expect((await sites.list())[0].loginId).toBe('kiro:extra');
+  if (isKiro) expect((await sites.list()).find(x => x.ref.accountId === 'iso1')?.loginId).toBe('kiro:iso1');
   fetch.mockRejectedValueOnce(fault('EGRESS_BLOCKED', '已阻断'));
   const input = 'https://example.invalid/path';
   await expect(binding.fetch(input)).rejects.toMatchObject({ code: 'EGRESS_BLOCKED' });

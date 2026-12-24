@@ -9,6 +9,7 @@ import {
 } from '../paths.js';
 import { API_FILE, API_GROUPS_FILE } from './api-config.js';
 import { check, listField, stored, usesLegacyKind } from './account-migration.js';
+import { isolatedAccountsRoot } from './isolated.js';
 import {
   AccountDatabase, accountFields, type AccountCommit, type AccountFields, type AccountKey,
   type AccountLegacy, type AccountSnapshot,
@@ -56,7 +57,7 @@ function emptyDirectory(dir: string) {
 function checkNewInstall(stateFile: string, database: string, groupsFile: string | null) {
   check(groupsFile === null || !present(groupsFile));
   const roots = new Set([
-    accountsRoot(), agyAccountsRoot(), codexAccountsRoot(), codebuddyAccountsRoot(),
+    accountsRoot(), isolatedAccountsRoot('claude'), agyAccountsRoot(), codexAccountsRoot(), codebuddyAccountsRoot(),
     dshAccountsRoot(), piAccountsRoot(), subagentAccountsRoot(), kirocliHomeRoot(),
   ]);
   const dir = path.dirname(stateFile);
@@ -73,6 +74,7 @@ function checkNewInstall(stateFile: string, database: string, groupsFile: string
         const name = pathKey(entry.name);
         check(!names.some(base => name === base || name.startsWith(base + '.') || name.startsWith(base + '-') || name === base + '~'));
         if (localRoots.has(name)) roots.add(path.join(dir, entry.name));
+        else if (name === 'engine-isolated') roots.add(path.join(dir, entry.name, 'accounts', 'claude'));
       }
     } finally {
       handle.closeSync();

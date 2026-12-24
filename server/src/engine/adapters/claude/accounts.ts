@@ -2,6 +2,7 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 import type { AccountEntry, AccountRef, EngineAccountInfo, SessionKind } from '@cosyee/shared';
 import { apiSettingsEnv, applyApiEnv, readApiConfigAsync, withEffectiveModels, type ApiConfig, type ApiGroupMaps } from '../../../accounts/api-config.js';
+import { isIsolatedDir } from '../../../accounts/isolated.js';
 import { baseClaudeHome, encodeCwd, isSafeId } from '../../../paths.js';
 import { EngineFault, fault, type AccountSite, type Placement, type SandboxMount } from '../../contract.js';
 import { resolveCli } from './cli.js';
@@ -54,6 +55,8 @@ export interface AccountOptions {
   placement?: () => Pick<Placement, 'fetch' | 'spawn' | 'resolve'>;
   /** 注册或更新指定账号的网关路由，返回只监听回环的 Claude API 入口。 */
   bindBridge?(binding: ClaudeBridge): Promise<string>;
+  /** 判断目录是否属于虚拟机独立账号根；默认使用 isIsolatedDir(dir, 'claude')。 */
+  isIsolatedDir?(dir: string): boolean;
 }
 
 export class AccountSites {
@@ -144,10 +147,22 @@ export class AccountSites {
     if ((this.o.platform ?? process.platform) === 'darwin') throw unsupported();
   }
 
+  private isIsolated(dir: string | null): boolean {
+    if (!dir) return false;
+    return this.o.isIsolatedDir ? this.o.isIsolatedDir(dir) : isIsolatedDir(dir, 'claude');
+  }
+
   async site(id: string, where: 'host' | 'sandbox'): Promise<AccountSite> {
     const sandbox = where === 'sandbox';
     if (sandbox) this.checkSandbox();
     const { home, dir, api } = await this.resolve(id);
+    const isolated = this.isIsolated(dir);
+    if (sandbox && !isolated) {
+      throw fault('ACCOUNT_UNAVAILABLE', '请重新添加账号，在虚拟机里登录');
+    }
+    if (!sandbox && isolated) {
+      throw fault('ACCOUNT_UNAVAILABLE', '独立隔离账号仅支持在虚拟机里运行');
+    }
     const env: Record<string, string> = { CLAUDE_CODE_DISABLE_TERMINAL_TITLE: '1' };
     const unset = new Set(Object.keys(process.env).filter(k => /^(CLAUDE_CODE_|CLAUDECODE$)/i.test(k)));
     unset.add('CLAUDE_CODE_OAUTH_TOKEN');
@@ -155,7 +170,7 @@ export class AccountSites {
     unset.add('COSYEE_AGENT_TOKEN');
     const site: AccountSite = { home, env, mounts: [] };
     if (sandbox) {
-      const host = dir || process.env.CLAUDE_SECURESTORAGE_CONFIG_DIR || process.env.CLAUDE_CONFIG_DIR || home;
+      const host = dir!;
       site.home = storage;
       site.mounts.push({ host, guest: storage, mode: 'rw' });
       env.CLAUDE_SECURESTORAGE_CONFIG_DIR = storage;

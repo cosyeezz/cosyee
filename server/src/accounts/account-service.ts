@@ -6,12 +6,13 @@ import type {
 } from '@cosyee/shared';
 import type { AccountSnapshots } from '../accountSnapshotRoute.js';
 import {
-  accountsRoot, agyAccountsRoot, codebuddyAccountsRoot, codexAccountsRoot, dshAccountsRoot, piAccountsRoot,
-  kirocliHomeRoot, subagentAccountDir,
+  accountsRoot, agyAccountsRoot, baseClaudeHome, codebuddyAccountsRoot, codexAccountsRoot, dshAccountsRoot, piAccountsRoot,
+  kirocliHomeRoot, normalizeDir, pathKey, subagentAccountDir,
 } from '../paths.js';
 import { AccountCollector, type AccountCollectorDeps } from './account-collector.js';
 import { accountUseCount, acquireAccountUse, assertAccountAvailable, createAccountPurge, type PurgeProtection } from './account-purge.js';
 import { localCredFile } from './codebuddy-env.js';
+import { isIsolatedDir, isolatedAccountsRoot } from './isolated.js';
 import { AccountSnapshotIndex } from './account-snapshot.js';
 import type { KiroRuntime } from './subagent-accounts.js';
 import type { AccountCommit, AccountDatabase, AccountRecord } from './database.js';
@@ -596,8 +597,9 @@ export class AccountService implements AccountSnapshots {
   private protection(row: Readonly<AccountRecord>): PurgeProtection {
     const { family, id, dir } = row;
     const key = { family, id };
-    const root = roots[family]();
-    const ownsDirectory = !!dir && path.resolve(dir) === path.resolve(root, id);
+    const isolated = family === 'claude' && isIsolatedDir(dir, 'claude');
+    const root = isolated ? isolatedAccountsRoot('claude') : roots[family]();
+    const ownsDirectory = !!dir && pathKey(normalizeDir(dir)) === pathKey(normalizeDir(path.join(root, id)));
     const kiro = family === 'claude' && row.api?.kind === 'kiro';
     const buddy = family === 'codebuddy' || row.api?.kind === 'codebuddy';
     // 代理指向源，不等于代理被占用。反向引用（含墓碑）由 createAccountPurge 每次复核。
@@ -607,8 +609,9 @@ export class AccountService implements AccountSnapshots {
       (!row.api && process.platform === 'darwin') || fs.lstatSync(subagentAccountDir(id), { throwIfNoEntry: false })
       || fs.lstatSync(path.join(kirocliHomeRoot(), id), { throwIfNoEntry: false })
     ));
+    const protectedDirs = [path.dirname(localCredFile()), ...(isolated ? [accountsRoot(), baseClaudeHome()] : [])];
     return {
-      root, protectedDirs: [path.dirname(localCredFile())], ownsDirectory,
+      root, protectedDirs, ownsDirectory,
       shared: id === 'default' || id === 'shared',
       sourceBound: false, // importLocal 仅复制本地凭据，原件目录受保护；关联由反向引用检查决定。
       loggingIn: this.deps.sources[family].isLoggingIn(id),
