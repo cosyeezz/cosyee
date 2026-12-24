@@ -6,7 +6,7 @@ import { isDeepStrictEqual } from 'node:util';
 import { ApplicationPriority } from '../engine/host/applicationPriority.js';
 import { configuredSources, localHome } from '../capabilities/local.js';
 import type { CapabilityService } from '../capabilities/service.js';
-import type { SharedSkillSelection, SkillPolicyView } from '@cosyee/shared';
+import type { ConfigureResult, EngineSessionInfo, SharedSkillSelection, SkillPolicyView } from '@cosyee/shared';
 import { handoffPrefKey, isUnfinishedDelegate, type HandoffProgress } from '@cosyee/shared';
 import { readSkillEffectiveFiles } from '../evolve/skillOpt.js';
 import { SKILL_DIR_BY_NAME, listUserSkills } from '../evolve/targets.js';
@@ -873,6 +873,8 @@ export class Manager {
   /** 每个会话实时事件的 tool_use id → 工具名（只在发送时裁剪图片，不改 runner 缓冲） */
   private eventNames = new Map<string, EventNameIndex>();
   private settingsCache = new Map<string, AppliedSettings>();
+  /** 按会话记录已同步到 configs 的引擎配置序号，防止旧结果覆盖新结果 */
+  private configRevisions = new Map<string, { createdAt: number; revision: number }>();
   private contextCache = new Map<string, ContextUsage>();
   private cwdOf = new Map<string, string>();
   private probing = new Map<string, Promise<ContextUsage | null>>();
@@ -5314,6 +5316,7 @@ export class Manager {
         this.historyRewound(id, init.cwd);
         this.changed(init.cwd);
       },
+      onConfigured: (info, result) => this.syncEngineConfigured(info, result),
       onContext: ({ usedTokens, windowTokens }) => {
         // 压缩或回退后引擎还没报新值，旧值不能再用。
         if (usedTokens === null) this.engineContext.delete(id);
@@ -8821,6 +8824,7 @@ export class Manager {
     this.cancelMcpRetry(id);
     this.eventNames.delete(id);
     this.settingsCache.delete(id);
+    this.configRevisions.delete(id);
     this.contextCache.delete(id);
     this.probing.delete(id);
     this.initSkills.delete(id);
@@ -9645,6 +9649,35 @@ export class Manager {
     return next;
   }
 
+  /** 新引擎会话配置确认后写回持久化配置并广播；按 revision 单调保护，不触发二次下发，被拒字段不写回 */
+  syncEngineConfigured(info: EngineSessionInfo, result?: ConfigureResult): void {
+    const id = info.sessionId;
+    if (result) {
+      const prev = this.configRevisions.get(id);
+      if (prev && (prev.createdAt > info.createdAt || (prev.createdAt === info.createdAt && result.revision <= prev.revision))) return;
+      const runner = this.runners.get(id);
+      // WS 已保存待生效的新配置，不能让在途 PATCH 的回执把下一条消息带回旧值。
+      if (isV2(runner) && runner.configPending) return;
+      this.configRevisions.set(id, { createdAt: info.createdAt, revision: result.revision });
+    }
+    const modelField = result?.fields.model;
+    const effortField = result?.fields.effort;
+    const acceptModel = result ? !!(modelField && !modelField.error) : !!info.model;
+    const acceptEffort = result ? !!(effortField && !effortField.error) : true;
+    if (!acceptModel && !acceptEffort) return;
+    const base = this.configs?.get(id) ?? this.runners.get(id)?.config ?? null;
+    const nextModel = acceptModel ? (modelField?.actual ?? info.model) : (base?.model ?? info.model);
+    const nextEffort = acceptEffort ? ((result ? (effortField?.actual ?? 'default') : (info.effort ?? 'default')) as Effort) : (base?.effort ?? 'default');
+    const next: SessionConfig = {
+      ...(base ?? {}),
+      model: nextModel,
+      effort: nextEffort,
+    };
+    if (base && base.model === next.model && base.effort === next.effort) return;
+    this.configs?.set(id, next);
+    this.broadcast({ t: 'session.config', sessionId: id, config: next, account: info.account.accountId });
+  }
+
   /** 发送前按「实际会用的账号」对齐配置；旧账号的进程还在跑时（消息直接进它的 stdin）不动 */
   private alignedForSend(id: string, config: SessionConfig): SessionConfig {
     const engine = this.engineIdOf(id);
@@ -10171,6 +10204,7 @@ export class Manager {
       this.cancelLiveContext(id);
       this.cancelMcpRetry(id);
       this.settingsCache.delete(id);
+      this.configRevisions.delete(id);
       this.contextCache.delete(id);
       this.probing.delete(id);
       this.initSkills.delete(id);

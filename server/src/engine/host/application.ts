@@ -16,6 +16,7 @@ export type ApplicationContext = LocalDualContext & {
   onRewound?(): void;
   onSendFailed: NonNullable<V2MainOptions['onSendFailed']>;
   onContext?: V2MainOptions['onContext'];
+  onConfigured?: V2MainOptions['onConfigured'];
   onMainUsage?: V2MainOptions['onMainUsage'];
   onCompression?: V2MainOptions['onCompression'];
   compactAllowed?: V2MainOptions['compactAllowed'];
@@ -131,7 +132,7 @@ export class DualApplication {
     }
     let session: EngineSession | undefined;
     const runner: V2MainEngine = createV2MainEngine({
-      init, engine, accountId, onContext, onMainUsage: context.onMainUsage,
+      init, engine, accountId, onContext, onConfigured: context.onConfigured, onMainUsage: context.onMainUsage,
       stage: (messageId, send) => local.store.stage(id, messageId, send),
       onDelivery: messageId => {
         this.queues?.release(id, runner, messageId);

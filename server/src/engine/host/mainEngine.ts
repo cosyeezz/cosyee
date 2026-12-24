@@ -1,7 +1,8 @@
 import { randomUUID } from 'node:crypto';
 import {
-  applyEngineEvent, AUTO_CONTINUE_TEXT, createEngineSessionState, type CompressionProgress, type ConfigureSession, type EngineError, type EngineEvent,
-  type EngineMessage, type EngineQueueItem, type EngineUsage, type PermissionMode, type PromptReply, type QueueItem,
+  applyEngineEvent, AUTO_CONTINUE_TEXT, createEngineSessionState, type CompressionProgress, type ConfigureResult,
+  type ConfigureSession, type Effort, type EngineError, type EngineEvent, type EngineMessage, type EngineQueueItem,
+  type EngineSessionInfo, type EngineUsage, type PermissionMode, type PromptReply, type QueueItem,
   type RunStatus, type SessionConfig,
 } from '@cosyee/shared';
 import type { RunnerInit, TurnEndInfo } from '../../claude/runner.js';
@@ -42,6 +43,8 @@ export interface V2MainOptions {
   onMainUsage?(usage: EngineUsage, effort?: string): void;
   onSendFailed?(messageId: string, error: unknown): void;
   onContext?(usage: NonNullable<ReturnType<EngineSession['state']>['context']>): void;
+  /** 引擎确认配置变更（模型/强度）后通知宿主同步持久化配置 */
+  onConfigured?(info: EngineSessionInfo, result: ConfigureResult): void;
   /** 压缩进度，五种来源共用 */
   onCompression?(progress: CompressionProgress): void;
   /** 到线或模型请求时能否开始压缩（交接、换号期间不能） */
@@ -52,6 +55,7 @@ export interface V2MainOptions {
   monitor?: MainEvolveMonitor;
 }
 export interface V2MainEngine extends MainEngine {
+  readonly configPending?: boolean;
   promptPermissionMode?: string;
   intent: SessionCards['intent'];
   compactChoice: SessionCards['compact'];
@@ -119,6 +123,9 @@ export function createV2MainEngine(options: V2MainOptions): V2MainEngine {
   let status: RunStatus = 'idle';
   let config = { ...init.config };
   let applied: SessionConfig | undefined;
+  let settingsRevision = -1;
+  let desiredSeq = 0;
+  let pendingConfig: number | undefined;
   let ultraWarning: string | undefined;
   function warnUltra(message: string) {
     const key = `${config.model}:${!!config.ultracode}`;
@@ -478,6 +485,18 @@ export function createV2MainEngine(options: V2MainOptions): V2MainEngine {
     }
     if (state.settings !== prior.settings) {
       const { model, effort, permissionMode, ultracode, ultracodeAvailable } = state.settings;
+      if (event.kind === 'settings') {
+        const rev = event.data.revision;
+        // 只有带 revision 的正式配置变更事件才能更新 config/applied；refreshSettings 无 revision，不得覆盖别名或用户所选强度。
+        if (rev !== undefined && rev >= settingsRevision) {
+          settingsRevision = rev;
+          const nextModel = event.data.model ?? config.model;
+          const nextEffort = event.data.effort !== undefined ? ((event.data.effort ?? 'default') as Effort) : config.effort;
+          if (applied) applied = { ...applied, model: nextModel, effort: nextEffort };
+          // 存在待生效的 setConfig 时，旧回执不得覆盖新配置。
+          if (pendingConfig === undefined) config = { ...config, model: nextModel, effort: nextEffort };
+        }
+      }
       hooks.onSettings({ model, effort: effort ?? undefined,
         ...(ultracode !== undefined && { ultracode }), ...(ultracodeAvailable !== undefined && { ultracodeAvailable }) });
       if (engine === 'claude' && config.ultracode && (event.kind === 'snapshot' || event.kind === 'settings' &&
@@ -646,6 +665,9 @@ export function createV2MainEngine(options: V2MainOptions): V2MainEngine {
   }
   async function configure(s: EngineSession, patch: ConfigureSession) {
     const result = await s.configure(patch);
+    if (options.onConfigured && (result.fields.model || result.fields.effort)) {
+      options.onConfigured(await s.info(), result);
+    }
     for (const [key, field] of Object.entries(result.fields)) {
       if (!field.error) continue;
       if (key === 'ultracode') warnUltra('超强模式设置未确认，请以实际状态为准');
@@ -653,11 +675,11 @@ export function createV2MainEngine(options: V2MainOptions): V2MainEngine {
     }
     return result;
   }
-  async function apply(s: EngineSession, next: SessionConfig) {
+  async function apply(s: EngineSession, next: SessionConfig, seq = desiredSeq) {
     if (next.permissionMode !== undefined && next.permissionMode !== 'plan' && next.permissionMode !== 'auto') {
       throw fault('INVALID_ARGUMENT', '权限模式无效');
     }
-    const info = applied ?? await s.info();
+    const info = await s.info();
     const patch: ConfigureSession = {};
     // 首轮已由启动参数设置。记录请求值而不是回读值，避免失败后每轮重试。
     const previous = applied ?? init.config;
@@ -667,11 +689,25 @@ export function createV2MainEngine(options: V2MainOptions): V2MainEngine {
     if (patch.ultracode !== undefined || next.model !== previous.model) ultraWarning = undefined;
     if (next.model && next.model !== info.model) patch.model = next.model;
     if (next.effort && next.effort !== (info.effort ?? 'default')) patch.effort = next.effort === 'default' ? null : next.effort;
-    if (Object.keys(patch).length) await configure(s, patch);
+    let configured = Object.keys(patch).length ? await configure(s, patch) : undefined;
+    // 若并发外部 PATCH 抢先改了模型/强度，以引擎最新状态复核并补齐，避免停在旧值。
+    const after = configured ? await s.info() : info;
+    const retry: ConfigureSession = {};
+    if (!patch.model && next.model && next.model !== after.model) retry.model = next.model;
+    if (patch.effort === undefined && next.effort && next.effort !== (after.effort ?? 'default')) {
+      retry.effort = next.effort === 'default' ? null : next.effort;
+    }
+    if (Object.keys(retry).length) configured = await configure(s, retry);
     const plan = next.permissionMode === 'plan';
     const currentPlan = (applied?.permissionMode ?? state.settings.permissionMode) === 'plan';
     if (plan !== currentPlan) await s.invoke('plan', 'set', { on: plan });
-    applied = { ...next };
+    const latest = configured ? await s.info() : info;
+    const actualModel = configured?.fields.model && !configured.fields.model.error
+      ? (configured.fields.model.actual ?? latest.model) : latest.model;
+    const actualEffort = configured?.fields.effort && !configured.fields.effort.error
+      ? ((configured.fields.effort.actual ?? 'default') as Effort) : ((latest.effort ?? 'default') as Effort);
+    applied = { ...next, model: actualModel, effort: actualEffort };
+    if (configured && desiredSeq === seq) config = { ...config, model: actualModel, effort: actualEffort };
   }
   function local(s: EngineSession) {
     if (!(s instanceof Session)) throw fault('UNSUPPORTED', '恢复和暂扣需要本机运行时');
@@ -724,13 +760,14 @@ export function createV2MainEngine(options: V2MainOptions): V2MainEngine {
   }
   function submit(...[text, next, id = randomUUID(), mode = 'next', origin, source, auto]: Parameters<MainEngine['send']>): Promise<void> {
     config = { ...next };
+    const seq = ++desiredSeq;
     const token = cancelled;
     return run('发送', async s => {
       if (cancelled !== token) throw fault('CANCELLED', '发送已中断');
       const compact = /^\/compact(?:\s+(.*))?$/s.exec(text);
       if (compact) {
         if (engine === 'agy' && active().length) throw fault('CONFLICT', '压缩会重启 Agy，请先结束正在运行的后台命令');
-        if (!suspended()) await apply(s, next);
+        if (!suspended()) await apply(s, next, seq);
         compaction.start('manual', compact[1]);
         return;
       }
@@ -754,7 +791,7 @@ export function createV2MainEngine(options: V2MainOptions): V2MainEngine {
         sent();
         return;
       }
-      if (!suspended()) await apply(s, next);
+      if (!suspended()) await apply(s, next, seq);
       if (closing || cancelled !== token) throw fault('CANCELLED', '发送已中断');
       if (holding || draining) {
         if (!(s instanceof Session) || state.queue.some(q => q.heldReason === 'compact')) throw fault('CONFLICT', '排空中，未发送');
@@ -967,7 +1004,13 @@ export function createV2MainEngine(options: V2MainOptions): V2MainEngine {
     },
     reclaimStdinQueued: () => [], canReset,
     markInputsChanged() { dirty = true; liveChangedAt = Date.now(); },
-    setConfig(next) { config = { ...next }; void run('配置', s => apply(s, next)); },
+    get configPending() { return pendingConfig !== undefined; },
+    setConfig(next) {
+      config = { ...next };
+      const seq = pendingConfig = ++desiredSeq;
+      const done = () => { if (pendingConfig === seq) pendingConfig = undefined; };
+      void run('配置', s => apply(s, next, seq)).then(done, done);
+    },
     liveApply: (deny, profileId) => run('工具配置', async s => {
       const result = await configure(s, { resources: { tools: { disable: deny } } });
       if (!result.fields.tools?.enforced && result.fields.tools?.effective !== 'now') throw fault('CONFLICT', '工具权限尚未生效');

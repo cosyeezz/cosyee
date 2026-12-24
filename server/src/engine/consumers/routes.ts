@@ -1,6 +1,6 @@
 import {
-  ENGINE_ROUTES, type ConfigureSession, type EngineApiResponses, type EngineError, type HistoryQuery,
-  type McpServerSpec, type ResourcePolicy,
+  ENGINE_ROUTES, type ConfigureResult, type ConfigureSession, type EngineApiResponses, type EngineError,
+  type EngineSessionInfo, type HistoryQuery, type McpServerSpec, type ResourcePolicy,
 } from '@cosyee/shared';
 import { EngineFault, fault, type EngineSession } from '../contract.js';
 import type { MainSessions } from './main.js';
@@ -136,7 +136,7 @@ type Result = EngineApiResponses[keyof EngineApiResponses] | Awaited<ReturnType<
 /** 鉴权和限长由 HTTP 入口统一做。未命中返回 undefined，不读取请求体。 */
 export async function engineRoute(
   sessions: Pick<MainSessions, 'registry'> & {
-    updated?: MainSessions['updated'];
+    updated?: (info: EngineSessionInfo, result?: ConfigureResult) => void;
     ownsChat?: (id: string, machine: string) => boolean;
     defaultInventory?: (kind: 'tools' | 'skills' | 'mcp', type: string, cwd: string, machine?: string) =>
       Promise<EngineApiResponses['tools' | 'skills' | 'mcp']>;
@@ -224,7 +224,7 @@ export async function engineRoute(
         ? { ...changes, resources: stripReadOnly(changes.resources) }
         : changes;
       const result = await session.configure(sanitized);
-      sessions.updated?.(await session.info());
+      sessions.updated?.(await session.info(), result);
       return ok(result);
     }
     const info = await session.info();

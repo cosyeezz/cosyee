@@ -2819,6 +2819,7 @@ async function assembleServer(
     }),
     engineApi: dual ? {
       get registry() { return dual.local.registry; },
+      updated: (info, result) => manager.syncEngineConfigured(info, result),
       ownsChat(id, machine) {
         const row = dual.local.store.get(id);
         return machine === dual.local.registry.machine && row?.account.machine === machine && row.kind === 'chat' && !row.ephemeral;

@@ -62,6 +62,7 @@ const readSettings = () => {
 const bootSettings = readSettings();
 let model = arg('--model') || 'sonnet';
 let effort = arg('--effort') || 'low';
+let ultracode = !!bootSettings.ultracode;
 let skillOverrides = { ...(bootSettings.skillOverrides || {}) };
 let compactWindow = bootSettings.env?.CLAUDE_CODE_AUTO_COMPACT_WINDOW ? Number(bootSettings.env.CLAUDE_CODE_AUTO_COMPACT_WINDOW) : null;
 const realCtx = JSON.parse(fs.readFileSync(process.env.TEST_REAL_CTX, 'utf8'));
@@ -103,10 +104,13 @@ process.stdin.on('data', d => {
           { value: 'opus', displayName: 'Opus', supportedEffortLevels: ['low', 'medium', 'high'], contextWindow: 1000000 },
         ] });
       } else if (r.subtype === 'set_model') {
-        model = r.model; trace({ setModel: model }); ok();
+        const done = () => { model = r.model; trace({ setModel: model }); ok(); };
+        if (process.env.TEST_CLAUDE_SLOW_MODEL && r.model === process.env.TEST_CLAUDE_SLOW_MODEL) setTimeout(done, 250);
+        else done();
       } else if (r.subtype === 'apply_flag_settings') {
         trace({ flags: r.settings });
         if (r.settings.effortLevel) effort = r.settings.effortLevel;
+        if (r.settings.ultracode !== undefined) ultracode = !!r.settings.ultracode;
         if (r.settings.skillOverrides) skillOverrides = { ...r.settings.skillOverrides };
         if (r.settings.env && 'CLAUDE_CODE_AUTO_COMPACT_WINDOW' in r.settings.env) {
           compactWindow = Number(r.settings.env.CLAUDE_CODE_AUTO_COMPACT_WINDOW);
@@ -122,7 +126,9 @@ process.stdin.on('data', d => {
         const s = readMcp();
         ok({ mcpServers: Object.entries(s).map(([name, en]) => ({ name, status: en ? 'connected' : 'disabled', scope: 'project', tools: en ? [{ name: 'ping' }] : [] })) });
       } else if (r.subtype === 'get_settings') {
-        ok({ applied: { model, effort }, effective: { skillOverrides } });
+        const resolvedModel = process.env.TEST_CLAUDE_RESOLVED_SETTINGS && model === 'sonnet' ? 'claude-sonnet-4-6' : model;
+        const resolvedEffort = process.env.TEST_CLAUDE_RESOLVED_SETTINGS && ultracode ? 'high' : effort;
+        ok({ applied: { model: resolvedModel, effort: resolvedEffort, ultracode, ultracodeAvailable: true }, effective: { skillOverrides } });
       } else if (r.subtype === 'get_context_usage') {
         const threshold = compactWindow ? compactWindow - 33000 : realCtx.autoCompactThreshold;
         ok({ ...realCtx, autoCompactThreshold: threshold });
@@ -313,6 +319,7 @@ export interface SettingsHost {
   home: string;
   claudeDir: string;
   errors: string[];
+  broadcasts: Record<string, any>[];
   patchSession(body: Record<string, unknown>): Promise<{ status: number; body: Record<string, any> }>;
   getSession(): Promise<{ status: number; body: Record<string, any> }>;
   getSessionContext(): Promise<{ status: number; body: Record<string, any> }>;
@@ -452,13 +459,19 @@ export function settingsFixture(engine: EngineName, initialCfg: SessionConfig) {
     manager['cwdOf'].set(SID, cwd);
 
     const errors: string[] = [];
+    const broadcasts: Record<string, any>[] = [];
+    manager.addClient({
+      send: (m: Record<string, any>) => { broadcasts.push(m); },
+    } as never);
     manager['subs'].set(SID, new Set([{
       send: (m: { t: string; message?: string }) => { if (m.t === 'error' && m.message) errors.push(m.message); },
     }]) as never);
 
-    // 与 server.ts:2800-2818 保持一致：不传 updated 回调，真实还原生产路由接线。
+    // 与 server.ts:2800-2818 保持一致：接入 updated 回调，还原生产路由接线。
     const api = {
       get registry() { return dual.local.registry; },
+      updated: (info: Parameters<Manager['syncEngineConfigured']>[0], result: Parameters<Manager['syncEngineConfigured']>[1]) =>
+        manager.syncEngineConfigured(info, result),
       ownsChat(id: string, machine: string) {
         const row = dual.local.store.get(id);
         return machine === dual.local.registry.machine && row?.account.machine === machine && row.kind === 'chat' && !row.ephemeral;
@@ -477,7 +490,7 @@ export function settingsFixture(engine: EngineName, initialCfg: SessionConfig) {
 
     let closed: Promise<void> | undefined;
     const host: SettingsHost = {
-      manager, dual, cwd, home, claudeDir, errors,
+      manager, dual, cwd, home, claudeDir, errors, broadcasts,
       patchSession: bodyObj => callRoute('PATCH', `/api/engine/sessions/${SID}`, bodyObj),
       getSession: () => callRoute('GET', `/api/engine/sessions/${SID}`),
       getSessionContext: () => callRoute('GET', `/api/engine/sessions/${SID}/context`),

@@ -41,8 +41,8 @@ paths:
 - 新引擎总闸是 `features.engineV2.active`。关闭时不发 `/api/engines*`、`/api/engine/sessions*` 请求，相关 prop 全为 undefined。
 - `engine/queries.ts` 的 `useEngineCatalog` 给两个草稿选择器、交接框和账号 hook 提供可用性与原因。请求须带 `v=2`，不带时服务端返回旧格式；旧服务端不认这个参数，也会返回旧格式，按没有目录处理。目录外的引擎保持可选，当前选中不可用时只说明原因，不改选。
 - `EngineResources` 默认清单只传所选引擎和 `defaultCwd`，不沿用会话或活跃账号；无工作空间不请求。默认只读，不查策略；仅已支持策略写入的宿主传 `defaultPolicyWritable` 保留原保存入口。服务端校验工作空间并解析明确配置的默认账号，清单能读不代表策略能写。
-- 已有会话读取 `EngineSessionView`：`EngineSessionPanel` 显示出口与能力，传入的 `refreshKey` 变化时仅重查可见的 MCP 列表并取消旧请求，旧列表保留到新结果返回。`refreshKey` 由 `engine/useMcpRefreshKey.ts` 生成，只随运行状态、MCP 状态、配置保存或手动刷新变化，打开会话时的自动采集不触发；`EngineResources` 仅在引擎不支持旧工具管理时替换只读工具列表。会话 404 时隐藏并走旧通道。带会话的工具、Skill、MCP 查询返回 `SESSION_CLOSED`（未登记与已结束共用）时显示中性说明和「刷新」，其他错误写明读取的是哪一项（`engine/LoadFailure.tsx`）。
-- 改模型、强度等走 `engine/useSessionConfigure.ts` 的 PATCH，不与 socket 双发。请求按序提交，404 退回旧通道。提交失败才把界面退回已确认的值，全部成功时不回写，避免盖掉服务端推送。期间改的其他配置排在其后走旧通道，只带已确认的模型、强度和这次自己的改动。
+- 已有会话读取 `EngineSessionView`：`EngineSessionPanel` 显示出口与能力，传入的 `refreshKey` 变化时仅重查可见的 MCP 列表并取消旧请求，旧列表保留到新结果返回。`refreshKey` 由 `engine/useMcpRefreshKey.ts` 生成，只随运行状态、MCP 状态、配置保存或手动刷新变化，打开会话时的自动采集不触发；服务端不设 `toolsManaged=false`，`EngineResources` 正式界面走不到。会话 404 时隐藏并走旧通道。带会话的工具、Skill、MCP 查询返回 `SESSION_CLOSED`（未登记与已结束共用）时显示中性说明和「刷新」，其他错误写明读取的是哪一项（`engine/LoadFailure.tsx`）。
+- 改模型、强度等走 `engine/useSessionConfigure.ts` 的 PATCH，不与 socket 双发。服务端确认后按引擎 `revision` 序号保护写回会话配置并广播 `session.config`（不触发二次下发、被拒字段不写回）。请求按序提交，404 退回旧通道。提交失败才把界面退回已确认的值，全部成功时不回写，避免盖掉服务端推送。期间改的其他配置排在其后走旧通道，只带已确认的模型、强度和这次自己的改动。
 - 预览：`?dev=features&view=<panel|capabilities|usage|health>&case=<normal|empty|loading|error|off>`，`view=panel` 可加 `&placement=wsl2`、`&resources=<closed|error>`。
 
 ## 踩坑
