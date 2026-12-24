@@ -1,5 +1,6 @@
 import { forwardRef, type ComponentPropsWithoutRef, type ElementRef } from 'react';
 import { DropdownMenu as RadixDropdownMenu } from 'radix-ui';
+import { RadixLayer } from '../sidebar/useDismiss';
 
 export const DropdownMenu = RadixDropdownMenu.Root;
 export type DropdownMenuProps = ComponentPropsWithoutRef<typeof RadixDropdownMenu.Root>;
@@ -16,7 +17,7 @@ export const DropdownMenuContent = forwardRef<
   ElementRef<typeof RadixDropdownMenu.Content>,
   DropdownMenuContentProps
 >(function DropdownMenuContent(
-  { sideOffset = 6, collisionPadding = 8, align = 'start', container, className, ...rest },
+  { sideOffset = 6, collisionPadding = 8, align = 'start', container, className, children, ...rest },
   ref,
 ) {
   const classes = ['ui-menu', className ?? ''].filter(Boolean).join(' ');
@@ -29,7 +30,10 @@ export const DropdownMenuContent = forwardRef<
         align={align}
         className={classes}
         {...rest}
-      />
+      >
+        <RadixLayer />
+        {children}
+      </RadixDropdownMenu.Content>
     </RadixDropdownMenu.Portal>
   );
 });

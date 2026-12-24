@@ -3,6 +3,7 @@ import { Dialog as RadixDialog } from 'radix-ui';
 import type { TopologyNode, TopologySubscription } from '@cosyee/shared';
 import { Button, IconButton, Popover, PopoverContent, PopoverTrigger, TextField } from '../../kit';
 import { Icon } from '../../icons/Icon';
+import { RadixLayer } from '../../sidebar/useDismiss';
 import { Flag, placeKey } from './art';
 import './config-page.css';
 
@@ -173,6 +174,7 @@ export function NodePicker(props: NodePickerProps) {
         <RadixDialog.Portal container={container?.current}>
           <RadixDialog.Overlay className="ntc-sheet__scrim" />
           <RadixDialog.Content className="ntc-sheet" aria-describedby={undefined} onOpenAutoFocus={e => e.preventDefault()}>
+            <RadixLayer />
             <span className="ntc-sheet__grab" aria-hidden="true" />
             <header className="ntc-sheet__head">
               <RadixDialog.Title className="ntc-sheet__title">{label}</RadixDialog.Title>

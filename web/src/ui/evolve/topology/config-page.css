@@ -76,8 +76,10 @@
 .ntc-opt__check { flex: none; width: 14px; display: grid; place-items: center; }
 
 /* 竖屏：从底部升起 */
-.ntc-sheet__scrim { position: fixed; inset: 0; z-index: 100; background: var(--scrim); animation: ntc-fade var(--dur) var(--ease); }
-.ntc-sheet { position: fixed; z-index: 101; inset: auto 0 0; height: min(76dvh, 620px); display: flex; flex-direction: column; background: var(--bg-menu); color: var(--text); font-family: var(--font-sans); border-radius: var(--r-xl) var(--r-xl) 0 0; border-top: 1px solid var(--border-strong); box-shadow: var(--shadow); padding-bottom: env(safe-area-inset-bottom, 0px); outline: none; animation: ntc-rise var(--dur-drawer) var(--ease-drawer); }
+/* 都要压过外层窗口（EvolvePanel 105） */
+.ui-dialog__scrim.ntc-dialog-scrim { z-index: 900; }
+.ntc-sheet__scrim { position: fixed; inset: 0; z-index: 1000; background: var(--scrim); animation: ntc-fade var(--dur) var(--ease); }
+.ntc-sheet { position: fixed; z-index: 1001; inset: auto 0 0; height: min(76dvh, 620px); display: flex; flex-direction: column; background: var(--bg-menu); color: var(--text); font-family: var(--font-sans); border-radius: var(--r-xl) var(--r-xl) 0 0; border-top: 1px solid var(--border-strong); box-shadow: var(--shadow); padding-bottom: env(safe-area-inset-bottom, 0px); outline: none; animation: ntc-rise var(--dur-drawer) var(--ease-drawer); }
 @keyframes ntc-fade { from { opacity: 0; } }
 @keyframes ntc-rise { from { transform: translateY(100%); } }
 .ntc-sheet__grab { flex: none; width: 36px; height: 4px; margin: var(--sp-2) auto 0; border-radius: var(--r-pill); background: var(--border-strong); }

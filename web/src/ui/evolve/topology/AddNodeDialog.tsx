@@ -44,7 +44,7 @@ export function AddNodeDialog({ busy, onSubmit, onClose }: {
   busy: boolean; onSubmit: (changes: TopologyChange[]) => void; onClose: () => void;
 }) {
   return (
-    <Dialog title="添加节点" dismiss="form" size="lg" onClose={onClose}>
+    <Dialog title="添加节点" dismiss="form" size="lg" scrimClassName="ntc-dialog-scrim" onClose={onClose}>
       <AddNodeBox busy={busy} onSubmit={onSubmit} />
     </Dialog>
   );

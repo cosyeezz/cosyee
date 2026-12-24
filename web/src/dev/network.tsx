@@ -9,6 +9,7 @@
 import { useState } from 'react';
 import type { NetworkStatus, ProxyKernelView, ProxyMonitorView, ProxyNodeView, ProxyRulesView, ProxySelfCheckResult, ProxySettings, ProxyStatus, TopologyView } from '@cosyee/shared';
 import { NetworkTopology } from '../ui/evolve/topology/NetworkTopology';
+import { EvolvePanel } from '../ui/evolve/EvolvePanel';
 import { NetworkTab } from '../ui/evolve/NetworkTab';
 import { ProxySection } from '../ui/evolve/ProxySection';
 import { SegmentedControl } from '../ui/kit';
@@ -313,7 +314,18 @@ window.fetch = async (input, init) => {
   return realFetch(input, init);
 };
 
+/** &panel=1：放进真正的面板里看，点菜单、选节点不能把面板关掉 */
+function InPanel() {
+  const [open, setOpen] = useState(true);
+  if (!open) return <p id="panel-closed">面板已关闭</p>;
+  return <EvolvePanel summary={null} rev={0} focusTarget={null} initialTab="network" onClose={() => setOpen(false)} onJumpSession={() => false} onStartInNewSession={() => undefined} />;
+}
+
 export default function NetworkDev() {
+  return new URLSearchParams(location.search).has('panel') ? <InPanel /> : <Sections />;
+}
+
+function Sections() {
   const [msg, setMsg] = useState('');
   const [tab, setTab] = useState<NetTab>(() => NET_TAB.find((t) => t === new URLSearchParams(location.search).get('net')) ?? 'proxy');
   return (

@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { act } from 'react';
+import { act, useRef, type ReactNode } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import {
   TOPOLOGY_ROUTES, type EngineVmStatus, type TopologyImpact, type TopologyMemberInfo,
@@ -8,6 +8,7 @@ import {
 } from '@cosyee/shared';
 import { NetworkTopology } from './NetworkTopology';
 import { parseNodeInput } from './AddNodeDialog';
+import { useDismiss } from '../../sidebar/useDismiss';
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -131,6 +132,7 @@ async function mount(
   active = true,
   view: TopologyView = makeView(),
   handler?: (url: string, body: any, state: { view: TopologyView }) => Reply | Promise<Reply>,
+  node?: ReactNode,
 ) {
   const state = { view };
   const calls: Call[] = [];
@@ -161,7 +163,7 @@ async function mount(
   host = document.createElement('div');
   document.body.appendChild(host);
   root = createRoot(host);
-  act(() => root!.render(<NetworkTopology active={active} />));
+  act(() => root!.render(node ?? <NetworkTopology active={active} />));
   if (active) await flush();
   return { state, calls, fetchFn, host, rerender: async (nextActive: boolean) => {
     await act(async () => { root!.render(<NetworkTopology active={nextActive} />); });
@@ -1219,6 +1221,59 @@ describe('配置页', () => {
     expect(buttonExact('全部测速').disabled).toBe(false);
     await pickNode('n-de', row('account:codex:a1'));
     expect(pre).toHaveLength(1);
+  });
+
+  describe('放在点外面就关的窗口里', () => {
+    const onClose = vi.fn();
+    function Shell() {
+      const ref = useRef<HTMLDivElement>(null);
+      useDismiss(true, ref, onClose);
+      return <div ref={ref}><NetworkTopology active /></div>;
+    }
+    async function realClick(el: Element) {
+      for (const type of ['pointerdown', 'mousedown', 'pointerup', 'mouseup', 'click']) {
+        act(() => { el.dispatchEvent(new MouseEvent(type, { bubbles: true, cancelable: true, button: 0 })); });
+      }
+      await flush();
+    }
+    beforeEach(() => { onClose.mockClear(); });
+
+    it.each([['宽屏弹出框', false], ['竖屏底部弹层', true]])('%s里选节点：提交生效，窗口不关', async (_, narrow) => {
+      vi.stubGlobal('matchMedia', () => ({ matches: narrow, addEventListener() {}, removeEventListener() {} }));
+      const { applied, handler } = recorder();
+      await mount(true, makeView(), handler, <Shell />);
+      await realClick(row('account:codex:a1').querySelector('.ntc-select')!);
+      expect(!!document.querySelector('.ntc-sheet')).toBe(narrow);
+      await realClick(q('[data-node-option="n-de"]'));
+      expect(onClose).not.toHaveBeenCalled();
+      expect(applied.map(body => body.changes)).toEqual([[{ op: 'assign', member: memberOf('a1'), nodeId: 'n-de' }]]);
+    });
+
+    it('节点菜单里点测速：开始测速，窗口不关', async () => {
+      const { calls } = await mount(true, makeView(), undefined, <Shell />);
+      const trigger = q('[data-node-row="n-us"] [aria-haspopup="menu"]');
+      act(() => { trigger.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true })); });
+      await flush();
+      await realClick(qa('[role="menuitem"]').find(el => el.textContent?.trim() === '测速')!);
+      expect(onClose).not.toHaveBeenCalled();
+      expect(calls.filter(c => c.url === TOPOLOGY_ROUTES.test).map(c => c.body.nodeId)).toEqual(['n-us']);
+    });
+
+    it('弹窗开着按 Esc 只关弹窗，再按才关窗口', async () => {
+      localStorage.setItem('cosyee.topology.tab', 'graph');
+      await mount(true, makeView(), undefined, <Shell />);
+      click(q('#manage'));
+      await flush();
+      const esc = (el: Element) => act(() => {
+        el.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }));
+      });
+      esc(q('#dialog button'));
+      await flush();
+      expect(document.querySelector('#dialogTitle')).toBeNull();
+      expect(onClose).not.toHaveBeenCalled();
+      esc(document.body);
+      expect(onClose).toHaveBeenCalledTimes(1);
+    });
   });
 
   it('parseNodeInput：整段配置按一个节点提交，空内容不提交', () => {

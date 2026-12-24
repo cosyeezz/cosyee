@@ -23,6 +23,7 @@ import {
 } from './dialogs';
 import { ConfigPage, vmStatus } from './ConfigPage';
 import { Button, SegmentedControl, StatusDot } from '../../kit';
+import { useDismiss } from '../../sidebar/useDismiss';
 import './network-topology.css';
 import './config-page.css';
 
@@ -353,6 +354,8 @@ export function NetworkTopology({ active }: { active: boolean }) {
     }
     setUiDialog(null);
   }, [cancelReview]);
+  // 原生弹窗自己处理 Esc；登记成一层，同一次按键才不会把外层窗口一起关掉
+  useDismiss(!!activeKey, dialogRef, closeActiveDialog, { escOnly: true });
 
   const positionMenu = useCallback(() => {
     const d = dialogRef.current;

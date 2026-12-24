@@ -20,6 +20,14 @@ if (typeof window !== 'undefined') {
   }, true);
 }
 
+/** 按键那一刻的最上层。Radix 弹层在捕获阶段就处理 Esc 并出栈，同一次按键不能接着关它下面那层。 */
+let keySnap: { event: Event; top: Layer | undefined } | null = null;
+if (typeof window !== 'undefined') {
+  window.addEventListener('keydown', (e) => {
+    keySnap = { event: e, top: layers.at(-1) };
+  }, true);
+}
+
 /**
  * 弹层打开时：点击 ref 之外的区域或按 Esc 触发 onDismiss。
  * 弹层可以叠放：Esc 只关最上面那层；点在上层弹层里（可能 portal 到了别处）不算点在下层的外面。
@@ -62,7 +70,8 @@ export function useDismiss(
       latest.current.onDismiss();
     };
     const onKey = (e: KeyboardEvent) => {
-      if (e.key !== 'Escape' || handled.has(e) || layers.at(-1) !== layer) return;
+      const top = keySnap?.event === e ? keySnap.top : layers.at(-1);
+      if (e.key !== 'Escape' || handled.has(e) || top !== layer) return;
       if (escOnly) {
         if (e.defaultPrevented || e.isComposing) return;
         e.preventDefault();
@@ -82,6 +91,19 @@ export function useDismiss(
 }
 
 const handled = new WeakSet<Event>();
+
+const noRef = { current: null };
+const noop = () => {};
+
+/**
+ * 放在 Radix 弹层（菜单、弹出框、对话框）的 Content 里，把它登记成一层。
+ * 弹层挂在 body 上，不登记的话点它会被外层面板当成点在外面，面板先关掉、操作不生效。
+ * 只挡住下层；弹层自己的外点和 Esc 仍由 Radix 处理。
+ */
+export function RadixLayer(): null {
+  useDismiss(true, noRef, noop, { modal: true });
+  return null;
+}
 
 /** 有弹层正开着：悬停类浮层据此不再打开，免得压住菜单、抢走它的 Esc */
 export function hasOpenLayer(): boolean {
