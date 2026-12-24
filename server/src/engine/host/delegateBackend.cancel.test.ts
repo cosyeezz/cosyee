@@ -473,7 +473,9 @@ async function checkPi(h: Harness, cell: 'A' | 'B' | 'B-open', start: number) {
   if (cell === 'B-open') return;
   const followMs = await follow(h, 'pi');
   console.log('Pi', cell, { followMs });
-  expect(followMs).toBeLessThanOrEqual(cell === 'A' ? 584 : 827);
+  // 上限 = main 同格 5 次最大值（A 111ms、B 331ms）+ 500ms
+  // main 日志：cosyee-vt-EPpV1Z、B79iDI、se53jp、vk4bNF、QcyAGv
+  expect(followMs).toBeLessThanOrEqual(cell === 'A' ? 611 : 831);
 }
 
 it('Codex C 同会话续接观测：不改变关闭时限', async () => {
