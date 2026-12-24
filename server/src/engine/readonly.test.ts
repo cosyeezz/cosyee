@@ -385,6 +385,35 @@ describe('只读标记与宿主策略端到端验收', () => {
       expect(requestText(f.requests.at(-1))).not.toContain(READ_ONLY_NOTE);
     });
 
+    it('codex 定时任务：会话一直开着，只读 → 可写时重启带上 Write，再切只读仍拒绝', async () => {
+      const f = await setupCodexFamily('codex');
+      const runAgent = createScheduledAgent({
+        engine: { registry: f.registry, toolkitCommand: 'cosyee-toolkit' },
+        supports: (b) => b === 'codex',
+        owns: (sessionId) => f.registry.store.get(sessionId)?.kind === 'automation',
+      });
+      let sid = '';
+      const run = async (n: number, readOnly: boolean) => {
+        f.script([{ kind: 'gate', id: `a${n}` }, { kind: 'text', text: `a${n}` }, { kind: 'end' }]);
+        const done = runAgent(
+          { kind: 'agent', backend: 'codex', cwd: f.cwd, prompt: `第 ${n} 轮`, session: 'reuse', readOnly, ...(sid && { sessionId: sid }) },
+          { id: `live-${n}`, taskName: 'live-task', number: n, signal: new AbortController().signal, onSession: (id) => { sid = id; } },
+        );
+        await vi.waitFor(() => expect(f.requests.length).toBe(n), { timeout: 5000 });
+        const res = await codexMcp(findCosyeeUrl(f.wire, 'codex'), 'tools/call', { name: 'Write', arguments: {} });
+        f.release(`a${n}`);
+        expect((await done).status).toBe('ok');
+        return res?.isError === true;
+      };
+
+      expect(await run(1, true)).toBe(true);
+      // 前提：会话没有随第 1 轮关闭，第 2 轮不是冷启动。
+      expect((await f.registry.session(sid)).state().status).toBe('idle');
+      expect(await run(2, false)).toBe(false);
+      expect(f.calledTools).toContain('Write');
+      expect(await run(3, true)).toBe(true);
+    });
+
     for (const type of ['agy', 'pi', 'codebuddy', 'kirocli', 'dsh', 'claude'] as const) {
       it(`${type}：复用 只读 → 可写 → 只读 三轮提示词正确`, async () => {
         const ac = new AbortController();
