@@ -1104,9 +1104,15 @@ describe('换号加载 - 公共场景', () => {
       expect(res.ok).toBe(false);
       expect(h.readTrace().some(t => t.event === 'load' && t.account === 'b')).toBe(true);
       expect(pick()).toEqual(before);
-      // 加载目标会话在写入新配置之前失败：界面从未收到新模型（退回时的重新广播由 switchRestore 守住）
-      expect(h.shownConfigs.some(c => c.model === OTHER[engine].model)).toBe(false);
-      expect(h.shownConfigs.at(-1) ?? initial).toMatchObject(initial);
+      if (engine === 'agy') {
+        // Agy 先把新配置写进目标账号再启动：写入时界面已收到新模型，退回时重新广播原配置，界面最后收到的必须是原配置
+        expect(h.shownConfigs.some(c => c.model === OTHER.agy.model)).toBe(true);
+        expect(h.shownConfigs.at(-1)).toMatchObject(initial);
+      } else {
+        // Codex、Pi 加载目标会话在写入新配置之前失败：界面从未收到新模型
+        expect(h.shownConfigs.some(c => c.model === OTHER[engine].model)).toBe(false);
+        expect(h.shownConfigs.at(-1) ?? initial).toMatchObject(initial);
+      }
 
       h.send('退回后续聊');
       await until(() => h.readTrace().some(t => t.event === 'user' && t.account === 'a' && t.text?.includes('退回后续聊')));
