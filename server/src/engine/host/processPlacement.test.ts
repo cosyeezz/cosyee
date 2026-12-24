@@ -9,6 +9,13 @@ import {
   resolveEngineV2StartupFailure,
 } from './processPlacement.js';
 
+// 绝不碰这台电脑上真实的发行版：本文件一律使用假虚拟机。
+const fakeVm = vi.hoisted(() => ({ current: undefined as unknown }));
+vi.mock('./virtualPlacement.js', async original => {
+  const real = await original<typeof import('./virtualPlacement.js')>();
+  return { ...real, placementVm: (home: string) => fakeVm.current ?? real.placementVm(home) };
+});
+
 const account = { machine: 'local', type: 'codex', accountId: 'a' };
 function topology(): Configuration {
   return { version: 1, nodes: [], subscriptions: [],
@@ -64,6 +71,44 @@ it('holds the topology lock until close and releases it on read failure', async 
   const next = await openProcessPlacement(root, 'direct');
   await next.close();
   await rmdir(root);
+});
+
+it('虚拟机模式启动后按上次的开关在后台打开，不等它也不受它失败影响，退出不改选择', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'cosyee-pp-auto-'));
+  const setting = 'wsl2:1.2.3:4.5.6';
+  let release!: (error: Error) => void;
+  const ensure = vi.fn(() => new Promise<void>((_, reject) => { release = reject; }));
+  const stop = vi.fn(async () => {});
+  fakeVm.current = {
+    status: async () => ({ kind: 'wsl2', state: 'stopped', version: '1' }), ensure, stop,
+    exec: async () => ({ code: 0, stdout: '', stderr: '' }), spawn: () => { throw new Error('未使用'); },
+    paths: { toGuest: (p: string) => p, toHost: (p: string) => p }, onState: () => () => {},
+  };
+  try {
+    const store = new TopologyStore(root);
+    const first = await openProcessPlacement(root, setting);
+    await vi.waitFor(() => expect(ensure).toHaveBeenCalledTimes(1));
+    release(new Error('boom'));
+    await first.close();
+    expect(stop).toHaveBeenCalledTimes(1);
+    expect(await store.readVmOn()).toBe(true);
+
+    await store.writeVmOn(false);
+    const second = await openProcessPlacement(root, setting);
+    await new Promise(r => setTimeout(r, 50));
+    await second.close();
+    expect(ensure).toHaveBeenCalledTimes(1);
+    expect(await store.readVmOn()).toBe(false);
+
+    await store.writeVmOn(true);
+    const direct = await openProcessPlacement(root, 'direct');
+    await new Promise(r => setTimeout(r, 50));
+    await direct.close();
+    expect(ensure).toHaveBeenCalledTimes(1);
+  } finally {
+    fakeVm.current = undefined;
+    await rm(root, { recursive: true, force: true });
+  }
 });
 
 it('isolates gateway state notifications by engine and namespace for the same account id', () => {
@@ -127,7 +172,7 @@ it('direct 启动因账号或浏览器绑定被拒时不降级，日志含原因
     });
     expect(decision.action).toBe('reject');
     expect(decision.message).toContain('COSYEE_ENGINE_V2=off');
-    expect(decision.message).toContain('网络拓扑');
+    expect(decision.message).toContain('虚拟机与网络');
     expect(decision.message).toContain('虚拟机');
     expect(decision.message).toContain('codex:a1');
     expect(decision.message).toContain('browser:prof-1');
@@ -212,7 +257,7 @@ it('其他失败仍按原条件降级，无绑定时能打开，虚拟机模式�
     });
     expect(decideEngineV2StartupFailure({
       saved: 'wsl2', cleaned: true, ownedOpened: false, engineActive: true, error: new LockUnavailable('held', 42), home: root,
-    })).toEqual({ action: 'reject', message: expect.stringContaining('另一个 Cosyee 进程正占着网络拓扑') });
+    })).toEqual({ action: 'reject', message: expect.stringContaining('另一个 Cosyee 进程正占着虚拟机与网络配置') });
   } finally {
     await rm(root, { recursive: true, force: true });
   }
@@ -271,13 +316,13 @@ it('锁被占用且有账号、浏览器或残留绑定时拒绝启动，先说�
         });
         expect(decision.action, c.label).toBe('reject');
         const msg = decision.message ?? '';
-        const lockIdx = msg.indexOf('另一个进程占着网络拓扑');
+        const lockIdx = msg.indexOf('另一个进程占着虚拟机与网络配置');
         const bindIdx = msg.indexOf('仍有绑定');
         expect(lockIdx, c.label).toBeGreaterThanOrEqual(0);
         expect(bindIdx, c.label).toBeGreaterThan(lockIdx);
         expect(msg, c.label).toContain('关掉占用的那个 Cosyee 进程');
         expect(msg, c.label).toContain('COSYEE_ENGINE_V2=off');
-        expect(msg, c.label).toContain('网络拓扑');
+        expect(msg, c.label).toContain('虚拟机与网络');
         expect(msg, c.label).toContain(c.expectToken);
         for (const secret of ['deleted-acct@example.com', '203.0.113.9', 'SECRET_PASSWORD_99', 'sub.example', 'SUB_SECRET_88']) {
           expect(msg, c.label).not.toContain(secret);
@@ -356,7 +401,7 @@ it('锁出错且拓扑文件损坏时拒绝启动，沿用恢复提示且文件�
         saved: 'direct', cleaned: true, ownedOpened: false, engineActive: true, error: caught, home: root,
       });
       expect(heldDecision.action).toBe('reject');
-      expect(heldDecision.message).toContain('另一个进程占着网络拓扑');
+      expect(heldDecision.message).toContain('另一个进程占着虚拟机与网络配置');
       expect(heldDecision.message).toContain('network-topology.json');
       expect(heldDecision.message).toContain(resolve(root));
       expect(heldDecision.message).toContain('备份恢复');
@@ -396,7 +441,7 @@ it('非锁原因（如注册中心装配失败）且有绑定时拒绝启动，�
       error: new Error('registry assembly failed'), home: root,
     });
     expect(boundDecision.action).toBe('reject');
-    expect(boundDecision.message).not.toContain('另一个进程占着网络拓扑');
+    expect(boundDecision.message).not.toContain('另一个进程占着虚拟机与网络配置');
     expect(boundDecision.message).toContain('仍有绑定');
     expect(boundDecision.message).toContain('codex:a1');
     expect(boundDecision.message).toContain('COSYEE_ENGINE_V2=off');

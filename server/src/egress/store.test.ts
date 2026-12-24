@@ -46,6 +46,21 @@ describe('TopologyStore', () => {
     expect(await store.read()).toEqual({ version: 0, namespaces: [], nodes: [], subscriptions: [], bindings: [] });
   });
 
+  it('虚拟机开关：没设过或文件损坏按开处理，写入后不留临时文件，也不影响拓扑', async () => {
+    expect(await store.readVmOn()).toBe(true);
+    await store.writeVmOn(false);
+    expect(await new TopologyStore(home).readVmOn()).toBe(false);
+    expect(await readdir(home)).toEqual(['engine-vm.json']);
+    await store.write(config({ version: 1 }));
+    expect(await store.readVmOn()).toBe(false);
+    for (const bad of ['', '{bad', 'null', '[]', '{}', '{"on":"no"}']) {
+      await writeFile(path.join(home, 'engine-vm.json'), bad);
+      expect(await store.readVmOn(), bad).toBe(true);
+    }
+    await store.writeVmOn(true);
+    expect(await store.readVmOn()).toBe(true);
+  });
+
   it('写入按版本递增并原子落盘，不残留锁和临时文件', async () => {
     const first = config({ version: 1 });
     await store.write(first);

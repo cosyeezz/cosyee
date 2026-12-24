@@ -1002,6 +1002,118 @@ describe('TopologyService', () => {
     expect(reread.bindings).toEqual([]);
   });
 
+  describe('记住虚拟机开关', () => {
+    const off: EngineVmStatus = { kind: 'wsl2', state: 'stopped', version: '1' };
+    const act = (service: TopologyService, action: string) => service.handle('POST', TOPOLOGY_ROUTES.vm, { action });
+    const remembered = (home: string) => new TopologyStore(home).readVmOn();
+    const saved = (on: boolean) => (home: string) => new TopologyStore(home).writeVmOn(on);
+
+    it('没设过或上次开着就打开，上次关着保持关闭', async () => {
+      for (const [beforeOpen, times] of [[undefined, 1], [saved(true), 1], [saved(false), 0]] as const) {
+        const { service, vmFake } = await setup({ vmStatus: off, beforeOpen });
+        await service.autoStart();
+        expect(vmFake.ensure).toHaveBeenCalledTimes(times);
+      }
+    });
+
+    it('没装过、没装完、不支持或查不到状态时不动；已在运行的也要认领', async () => {
+      for (const vmStatus of [
+        { kind: 'wsl2', state: 'missing' }, { kind: 'wsl2', state: 'stopped' }, { kind: 'wsl2', state: 'running' },
+        { kind: 'none', state: 'unsupported' }, { kind: 'wsl2', state: 'fault' },
+      ] as EngineVmStatus[]) {
+        const { service, vmFake } = await setup({ vmStatus });
+        await service.autoStart();
+        expect(vmFake.ensure, JSON.stringify(vmStatus)).not.toHaveBeenCalled();
+      }
+      const { service, vmFake } = await setup();
+      await service.autoStart();
+      expect(vmFake.ensure).toHaveBeenCalledTimes(1);
+    });
+
+    it('手动开、关、安装都会记住；无效操作、失败的打开和退出不改变选择', async () => {
+      const { home, service, vmFake } = await setup({ vmStatus: off });
+      expect((await act(service, 'stop')).status).toBe(200);
+      expect(await remembered(home)).toBe(false);
+      expect((await act(service, 'bad')).status).toBe(400);
+      expect(await remembered(home)).toBe(false);
+      for (const action of ['start', 'install']) {
+        await act(service, 'stop');
+        vmFake.ensure.mockRejectedValueOnce(new Error('boom'));
+        expect((await act(service, action)).status).toBe(503);
+        expect(await remembered(home)).toBe(true);
+      }
+      await service.close();
+      expect(await remembered(home)).toBe(true);
+    });
+
+    it('会话临时启动不改变选择', async () => {
+      const { home, service, vmFake } = await setup({ vmStatus: off, beforeOpen: saved(false) });
+      await vmFake.vm.ensure();
+      expect((await service.view()).vm.state).toBe('running');
+      await service.close();
+      expect(await remembered(home)).toBe(false);
+    });
+
+    it('选择存不下时报明原因，不动虚拟机', async () => {
+      const { home, service, vmFake } = await setup();
+      await mkdir(path.join(home, 'engine-vm.json'));
+      expect(await act(service, 'stop')).toMatchObject({ status: 503, body: { error: { message: '开关状态保存失败' } } });
+      expect(vmFake.stop).not.toHaveBeenCalled();
+      expect(await readdir(home)).toEqual(['engine-vm.json']);
+    });
+
+    it('自动打开失败不抛错；关闭服务会中止它，之后不再拉起', async () => {
+      const failed = await setup({ vmStatus: off });
+      failed.vmFake.ensure.mockRejectedValue(new Error('boom'));
+      await expect(failed.service.autoStart()).resolves.toBeUndefined();
+
+      const { service, vmFake } = await setup({ vmStatus: off });
+      let signal: AbortSignal | undefined;
+      vmFake.ensure.mockImplementation((async (o?: { signal?: AbortSignal }) => {
+        signal = o?.signal;
+        await new Promise((_, reject) => signal!.addEventListener('abort', () => reject(new Error('cancelled'))));
+      }) as never);
+      const starting = service.autoStart();
+      await vi.waitFor(() => expect(signal).toBeDefined());
+      await service.close();
+      await starting;
+      expect(signal!.aborted).toBe(true);
+
+      const late = await setup({ vmStatus: off });
+      const pending = late.service.autoStart();
+      await late.service.close();
+      await pending;
+      expect(late.vmFake.ensure).not.toHaveBeenCalled();
+    });
+
+    it('自动打开还在查状态时点了关闭，不会再被打开', async () => {
+      const { service, vmFake } = await setup({ vmStatus: off });
+      let answer!: (s: EngineVmStatus) => void;
+      vi.spyOn(vmFake.vm, 'status').mockImplementationOnce(() => new Promise(resolve => { answer = resolve; }));
+      const starting = service.autoStart();
+      await vi.waitFor(() => expect(answer).toBeDefined());
+      expect((await act(service, 'stop')).status).toBe(200);
+      answer(off);
+      await starting;
+      expect(vmFake.ensure).not.toHaveBeenCalled();
+    });
+
+    it('本机模式不自动打开，安装也不写选择', async () => {
+      const home = await tempHome();
+      const fake = makeVm(off);
+      const service = await TopologyService.open({
+        machine: 'local', home, readOnly: true, accounts: async () => [], sessions: makeSessions([]).api,
+        browsers: makeBrowsers([], []).browsers, gate: makeGate().gate, vm: fake.vm,
+        subscriptionFetch: fetch, gateways: makeGatewayDriver().driver,
+      });
+      services.push(service);
+      await service.autoStart();
+      expect(fake.ensure).not.toHaveBeenCalled();
+      expect((await act(service, 'install')).status).toBe(200);
+      expect(await readdir(home)).toEqual([]);
+    });
+  });
+
   describe('本机模式管理虚拟机和节点', () => {
     async function open(vm: ReturnType<typeof makeVm>) {
       const home = await tempHome();

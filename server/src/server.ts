@@ -370,7 +370,7 @@ async function startConfigured(opts: StartOptions, bindHost: string, setting: st
     } else {
       // 未启用时只供查看：不推送，避免账号变化触发虚拟机查询；配置损坏也不影响启动。
       topology = await openProcessTopology(home, { accounts, browsers }).then(x => x.topology, () => {
-        console.warn('[topology] 网络拓扑无法读取，本次不可查看');
+        console.warn('[topology] 虚拟机与网络配置无法读取，本次不可查看');
         return undefined;
       });
     }

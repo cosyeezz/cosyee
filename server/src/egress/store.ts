@@ -76,8 +76,31 @@ const ownTmpSuffix = /^\.[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f
 
 export class TopologyStore {
   readonly file: string;
+  /** 不能以 network-topology.json 开头，否则临时文件会被 write() 当作遗留清掉 */
+  private readonly vmFile: string;
   constructor(readonly home: string) {
     this.file = path.join(home, 'network-topology.json');
+    this.vmFile = path.join(home, 'engine-vm.json');
+  }
+
+  /** 用户最后一次手动开关虚拟机的选择；从没设过或文件损坏都按“开”。 */
+  async readVmOn(): Promise<boolean> {
+    try {
+      return JSON.parse(await readFile(this.vmFile, 'utf8'))?.on !== false;
+    } catch {
+      return true;
+    }
+  }
+
+  async writeVmOn(on: boolean): Promise<void> {
+    await mkdir(this.home, { recursive: true, mode: 0o700 });
+    const tmp = this.vmFile + '.' + randomUUID() + '.tmp';
+    try {
+      await writeFile(tmp, JSON.stringify({ on }), { flag: 'wx', mode: 0o600, flush: true });
+      await rename(tmp, this.vmFile);
+    } finally {
+      await rm(tmp, { force: true }).catch(() => {});
+    }
   }
 
   private held = false;
@@ -103,7 +126,7 @@ export class TopologyStore {
         return { version: 0, namespaces: [], nodes: [], subscriptions: [], bindings: [] };
       }
       // 不能把读取失败当作空拓扑，否则所有绑定都会变成直连。
-      throw fault('EGRESS_BLOCKED', '网络拓扑无法读取，已阻止启动');
+      throw fault('EGRESS_BLOCKED', '虚拟机与网络配置无法读取，已阻止启动');
     }
   }
 

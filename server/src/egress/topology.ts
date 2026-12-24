@@ -125,6 +125,9 @@ export class TopologyService {
   /** 本机模式下正在借用虚拟机的安装和测速数 */
   private borrowed = 0;
   private returning: Promise<void> = Promise.resolve();
+  /** 用户已经手动开关过，启动时的自动打开不再插手 */
+  private manual = false;
+  private readonly auto = new AbortController();
 
   static async open(options: TopologyOptions, store = new TopologyStore(options.home)) {
     return new TopologyService(options, store, await store.read());
@@ -437,6 +440,26 @@ export class TopologyService {
     }
   }
 
+  private async rememberVm(on: boolean) {
+    this.manual = true;
+    try { await this.store.writeVmOn(on); } catch { throw new Shown('开关状态保存失败'); }
+  }
+
+  /** 服务启动后在后台调用：上次开着就打开。绝不抛错，也绝不安装；失败原因留在虚拟机状态里。 */
+  async autoStart(): Promise<void> {
+    if (this.o.readOnly) return;
+    try {
+      if (!await this.store.readVmOn()) return;
+      const { state, version } = await this.o.vm.status();
+      // 没有版本就是没装过或没装完。running 也要认领：上次异常退出留下的虚拟机，不认领就关不掉。
+      if (!version || (state !== 'stopped' && state !== 'running')) return;
+      // 与 ensure 之间不能有 await，否则刚点的关闭可能被这里重新打开。
+      if (this.closed || this.manual) return;
+      await this.o.vm.ensure({ onProgress: () => this.changed(), signal: this.auto.signal });
+    } catch { /* 页面显示原因和“重试” */ }
+    this.changed();
+  }
+
   private async startForTest() {
     const { state, version, reason } = await this.o.vm.status();
     if (state === 'missing' || (state === 'stopped' && !version)) throw new Shown('请先安装虚拟机');
@@ -497,9 +520,11 @@ export class TopologyService {
       if (path === routes.test) return { status: 200, body: await this.test((body as { nodeId: string }).nodeId) };
       check(path === routes.vm);
       const { action } = body as { action: string };
+      check(action === 'stop' || action === 'install' || action === 'start');
+      // 先记下再操作：操作失败或中途退出，下次启动仍按用户的选择。
+      if (!this.o.readOnly) await this.rememberVm(action !== 'stop');
       if (action === 'stop') await this.o.vm.stop();
       else {
-        check(action === 'install' || action === 'start');
         try {
           await this.borrow(() => this.o.vm.ensure({ onProgress: () => this.changed() }));
         } catch (cause) {
@@ -526,6 +551,7 @@ export class TopologyService {
 
   async close() {
     this.closed = true;
+    this.auto.abort();
     for (const fn of this.release) fn();
     this.previews.clear();
     await this.o.kiro?.close();

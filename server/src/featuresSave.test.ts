@@ -60,7 +60,7 @@ describe('featureApi 保存检查与完整解绑链路', () => {
       expect((err as HttpError).status).toBe(409);
       expect((err as HttpError).message).toContain('工作号');
       expect((err as HttpError).message).toContain('pi:p2');
-      expect((err as HttpError).message).toContain('网络拓扑');
+      expect((err as HttpError).message).toContain('虚拟机与网络');
       return true;
     });
     await expect(api({ id: 'engineV2', enabled: false })).rejects.toSatisfy((err: unknown) => {

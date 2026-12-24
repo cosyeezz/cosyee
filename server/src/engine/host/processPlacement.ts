@@ -70,11 +70,11 @@ function isLockHeldError(error: unknown): boolean {
 }
 
 export function formatEgressBlockedStartupMessage(error: EngineFault, home: string): string {
-  if (error.message.includes('网络拓扑无法读取')) {
+  if (error.message.includes('虚拟机与网络配置无法读取')) {
     const dir = path.resolve(home);
     return `[engine-v2] 无法读取数据目录 ${dir} 中的 network-topology.json，已拒绝启动且不降级到旧引擎。请先从备份恢复或人工修复该文件；注意：删除 network-topology.json 等于清空所有账号和浏览器的出口绑定，重启后它们将走本机网络。`;
   }
-  return `[engine-v2] ${error.message}。本机模式已拒绝启动且不降级到旧引擎。请设置环境变量 COSYEE_ENGINE_V2=off 启动，到“网络拓扑”解除账号或浏览器绑定，或改回虚拟机模式，再去掉环境变量重启。`;
+  return `[engine-v2] ${error.message}。本机模式已拒绝启动且不降级到旧引擎。请设置环境变量 COSYEE_ENGINE_V2=off 启动，到“虚拟机与网络”解除账号或浏览器绑定，或改回虚拟机模式，再去掉环境变量重启。`;
 }
 
 /** 纯函数：决定已保存的新引擎启动失败时是降级重试一次，还是直接拒绝启动。 */
@@ -82,7 +82,7 @@ export function decideEngineV2StartupFailure(ctx: StartupFailureContext): Startu
   // 虚拟机模式保持既有行为和提示，绝不降级到旧引擎。
   if (ctx.saved === 'wsl2') {
     if (isLockHeldError(ctx.error)) {
-      return { action: 'reject', message: '[engine-v2] 另一个 Cosyee 进程正占着网络拓扑，请先关掉它再启动；找不到时重启电脑即可' };
+      return { action: 'reject', message: '[engine-v2] 另一个 Cosyee 进程正占着虚拟机与网络配置，请先关掉它再启动；找不到时重启电脑即可' };
     }
     return { action: 'reject', message: '[engine-v2] 新引擎以虚拟机模式启动失败。如需进入界面修改，请设置环境变量 COSYEE_ENGINE_V2=off 后重新启动' };
   }
@@ -111,11 +111,11 @@ export async function resolveEngineV2StartupFailure(ctx: StartupFailureContext):
   } catch (readError) {
     const base = isEgressBlockedError(readError)
       ? formatEgressBlockedStartupMessage(readError, ctx.home)
-      : formatEgressBlockedStartupMessage(fault('EGRESS_BLOCKED', '网络拓扑无法读取，已阻止启动'), ctx.home);
+      : formatEgressBlockedStartupMessage(fault('EGRESS_BLOCKED', '虚拟机与网络配置无法读取，已阻止启动'), ctx.home);
     if (lockHeld) {
       return {
         action: 'reject',
-        message: `[engine-v2] 另一个进程占着网络拓扑，请先关掉占用的那个 Cosyee 进程再启动；${base.replace(/^\[engine-v2\]\s*/, '')}`,
+        message: `[engine-v2] 另一个进程占着虚拟机与网络配置，请先关掉占用的那个 Cosyee 进程再启动；${base.replace(/^\[engine-v2\]\s*/, '')}`,
       };
     }
     return { action: 'reject', message: base };
@@ -125,7 +125,7 @@ export async function resolveEngineV2StartupFailure(ctx: StartupFailureContext):
     if (lockHeld) {
       return {
         action: 'reject',
-        message: `[engine-v2] 另一个进程占着网络拓扑，请先关掉占用的那个 Cosyee 进程再启动；同时检测到仍有绑定未解除（${summary}），本机模式已拒绝启动且不降级到旧引擎。如需解除绑定，请设置环境变量 COSYEE_ENGINE_V2=off 启动，到“网络拓扑”解除账号或浏览器绑定，或改回虚拟机模式，再去掉环境变量重启。`,
+        message: `[engine-v2] 另一个进程占着虚拟机与网络配置，请先关掉占用的那个 Cosyee 进程再启动；同时检测到仍有绑定未解除（${summary}），本机模式已拒绝启动且不降级到旧引擎。如需解除绑定，请设置环境变量 COSYEE_ENGINE_V2=off 启动，到“虚拟机与网络”解除账号或浏览器绑定，或改回虚拟机模式，再去掉环境变量重启。`,
       };
     }
     return {
@@ -212,6 +212,7 @@ export async function openProcessPlacement(homeDir: string, setting: string, sou
     }
     const placement = virtualPlacement(vm, topology, gate, choice);
     const browser = { vm, network: topology.network, sandbox: placement.routing.sandbox.host, browserEgress: topology.browserEgress };
+    void topology.autoStart();
     return { topology, vm, browser, ...placement, close };
   } catch (error) {
     await close();

@@ -7,7 +7,7 @@ import { HttpError, type StateStore } from './workspaces.js';
 export interface FeatureApiOptions {
   /** 数据目录（默认 cosyeeHome()，用于构造 TopologyStore） */
   home?: string;
-  /** 读取最新网络拓扑配置（优先于 home） */
+  /** 读取最新虚拟机与网络配置（优先于 home） */
   topologyStore?: Pick<TopologyStore, 'read'>;
   /** 解析页面上已有的账号/浏览器显示名；查不到或调用失败时回退为类型加编号 */
   resolveMemberLabels?: () => Promise<ReadonlyMap<string, string>>;
@@ -30,7 +30,7 @@ function formatBindingsError(bindings: readonly TopologyBinding[], labels: Reado
   const parts: string[] = [];
   if (accounts.length) parts.push(`账号（${formatBoundGroup(accounts)}）`);
   if (browsers.length) parts.push(`浏览器（${formatBoundGroup(browsers)}）`);
-  return `还有${parts.join('和')}绑定了网络出口，请先到“网络拓扑”解除绑定`;
+  return `还有${parts.join('和')}绑定了网络出口，请先到“虚拟机与网络”解除绑定`;
 }
 
 export function bootFeatures(store: StateStore, opts: StartOptions, env = process.env): FeatureSettings['features'] {
@@ -76,7 +76,7 @@ export function featureApi(store: StateStore, features: FeatureSettings['feature
             try {
               config = await topologyStore.read();
             } catch {
-              throw new HttpError(409, '网络拓扑文件无法读取，已拒绝保存，请先恢复或处理 network-topology.json 后重试');
+              throw new HttpError(409, '虚拟机与网络配置无法读取，已拒绝保存，请先恢复或处理 network-topology.json 后重试');
             }
             if (config.bindings.length > 0) {
               const labels = opts.resolveMemberLabels

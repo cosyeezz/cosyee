@@ -3334,9 +3334,9 @@ export function createHandler(deps: HttpDeps) {
     }
     if (Object.values(TOPOLOGY_ROUTES).some(path => path === p)) {
       if ((req as AuthedRequest).authKind !== 'session' || req.headers['x-cosyee-agent-token'] !== undefined) {
-        throw new HttpError(403, '网络拓扑仅限界面会话');
+        throw new HttpError(403, '虚拟机与网络仅限界面会话');
       }
-      if (!deps.topology) throw new HttpError(503, '网络拓扑不可用');
+      if (!deps.topology) throw new HttpError(503, '虚拟机与网络不可用');
       const result = await deps.topology.handle(method, p, method === 'POST' ? await readJson(req, BODY_LIMIT, true) : undefined);
       return sendJson(res, result.status, result.body);
     }
