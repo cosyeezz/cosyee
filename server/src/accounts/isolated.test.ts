@@ -8,6 +8,8 @@ import { PassThrough } from 'node:stream';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { AccountFamilyStates } from '@cosyee/shared';
 import { accountsRoot, baseClaudeHome, setActiveConfigDir } from '../paths.js';
+import { runAuthStatus } from '../account.js';
+import { AccountSites } from '../engine/adapters/claude/accounts.js';
 import { Scheduler } from '../scheduler/engine.js';
 import { fault } from '../engine/contract.js';
 import { StateStore } from '../workspaces.js';
@@ -432,6 +434,297 @@ describe('独立账号目录（isolated）', () => {
       const store = new StateStore(stateFile);
       cleanup.push(() => store.closeAccounts());
       await expect(store.load()).rejects.toThrow('未成功加载');
+    });
+
+    it('runAuthStatus 对独立目录直接返回 null（0 次本机进程启动）', async () => {
+      const isoDir = path.join(isolatedAccountsRoot('claude'), 'iso-auth');
+      fs.mkdirSync(isoDir, { recursive: true });
+      const spy = vi.spyOn(childProcess, 'execFile');
+      syncBuiltinESMExports();
+      cleanup.push(() => { spy.mockRestore(); syncBuiltinESMExports(); });
+      expect(await runAuthStatus(isoDir)).toBeNull();
+      expect(spy).not.toHaveBeenCalled();
+    });
+
+    it('独立 Claude 账号：prepareSubagent/syncSubagentBack 拒绝、testAccount 走虚拟机、resetProbe 拒绝、modelList/modelMapOptions/apiGroupModelMap/saveModelMap 不发本机请求、桥接账号 409、候选过滤不回落 default', async () => {
+      const stateFile = path.join(tmp, 'cosyee', 'state.json');
+      const store = new StateStore(stateFile);
+      cleanup.push(() => store.closeAccounts());
+      await store.load();
+
+      // 准备一个本机账号目录和一个已登录默认目录
+      fs.mkdirSync(baseClaudeHome(), { recursive: true });
+      fs.writeFileSync(path.join(baseClaudeHome(), '.credentials.json'), JSON.stringify({ claudeAiOauth: { accessToken: 'local-tok' } }));
+      fs.writeFileSync(path.join(baseClaudeHome(), '.claude.json'), JSON.stringify({ oauthAccount: { accountUuid: 'u-default', displayName: 'LocalDefault' } }));
+
+      const fetchSpy = vi.fn(async () => { throw new Error('禁止本机发网络请求'); });
+      vi.stubGlobal('fetch', fetchSpy);
+      cleanup.push(() => { vi.unstubAllGlobals(); });
+
+      const resolveClaude = vi.fn(() => 'claude');
+      const spawnTest = vi.fn();
+      const fetchUsageSpy = vi.fn(async () => null);
+      const vmTestAccount = vi.fn(async (o: { id: string; model: string | null }) => ({
+        ok: true,
+        model: o.model || 'claude-haiku-4-5',
+        ms: 42,
+      }));
+
+      const accounts = new Accounts({
+        store,
+        isolated: true,
+        running: () => 0,
+        stop: async () => {},
+        onChanged: () => {},
+        resolveClaude,
+        spawnTest: spawnTest as never,
+        fetchUsage: fetchUsageSpy,
+        vmTestAccount,
+      });
+      cleanup.push(() => accounts.dispose());
+
+      // 第 8 条：隔离模式下还没有独立账号时，activeId / subagentClaudeId 返回空串，绝不回落 default
+      expect(accounts.activeId()).toBe('');
+      expect(accounts.subagentClaudeId()).toBe('');
+      const sites = new AccountSites({ machine: 'local', accounts });
+      expect(await sites.defaultAccount('main')).toBeNull();
+      expect(await sites.defaultAccount('delegate')).toBeNull();
+
+      // 第 7 条：隔离模式下禁止创建 Kiro / CodeBuddy 桥接账号（409）
+      expect(() => accounts.allocateKiroDir()).toThrow('桥接账号不能在虚拟机里使用');
+      await expect(accounts.addCodeBuddyMain('cb1', 'CB', 'k', { fallback: 'm' })).rejects.toThrow('桥接账号不能在虚拟机里使用');
+
+      // 第 6 条：隔离模式下新加 API 账号拉取模型不发本机请求
+      await expect(accounts.modelList({ baseUrl: 'https://api.example.test', apiKey: 'sk-1' }))
+        .rejects.toThrow('虚拟机模式下请手动填写模型');
+      expect(fetchSpy).not.toHaveBeenCalled();
+
+      // 创建一个独立订阅账号并写入模拟登录态
+      const isoSubId = accounts.createPending({ label: 'VM Sub' });
+      const isoSubDir = accounts.dirFor(isoSubId)!;
+      expect(isIsolatedDir(isoSubDir, 'claude')).toBe(true);
+      fs.writeFileSync(path.join(isoSubDir, '.credentials.json'), JSON.stringify({ claudeAiOauth: { accessToken: 'iso-tok' } }));
+      fs.writeFileSync(path.join(isoSubDir, '.claude.json'), JSON.stringify({ oauthAccount: { accountUuid: 'u-iso', displayName: 'IsoUser' } }));
+
+      // 第 8 条：有了独立账号后，activeId / subagentClaudeId 选中该独立账号
+      expect(accounts.activeId()).toBe(isoSubId);
+      expect(accounts.subagentClaudeId()).toBe(isoSubId);
+
+      // 第 3 条：prepareSubagent 返回 null，syncSubagentBack 返回 false
+      expect(accounts.prepareSubagent(isoSubId)).toBeNull();
+      expect(accounts.syncSubagentBack(isoSubId)).toBe(false);
+
+      // 第 5 条：testAccount 走 vmTestAccount，0 次 resolveClaude / spawnTest / fetchUsage
+      const testRes = await accounts.testAccount(isoSubId);
+      expect(testRes).toEqual({ ok: true, model: expect.any(String), ms: 42 });
+      expect(vmTestAccount).toHaveBeenCalledTimes(1);
+      expect(resolveClaude).not.toHaveBeenCalled();
+      expect(spawnTest).not.toHaveBeenCalled();
+      expect(fetchUsageSpy).not.toHaveBeenCalled();
+
+      // 第 5 条：resetProbe 拒绝独立账号
+      expect(() => accounts.setResetProbe(isoSubId, true)).toThrow('虚拟机里的账号暂不支持');
+      expect(() => accounts.runResetProbe(isoSubId)).toThrow('虚拟机里的账号暂不支持');
+
+      // 第 6 条：独立 API 账号的 modelList / apiGroupModelMap / modelMapOptions / saveModelMap 不发本机请求
+      const isoApiId = await accounts.saveApi({
+        baseUrl: 'https://api.example.test',
+        apiKey: 'sk-iso-1',
+        label: 'VM API',
+        tag: 'vmgroup',
+        models: { default: 'claude-sonnet-4-6' },
+      });
+      await expect(accounts.modelList({ id: isoApiId })).rejects.toThrow('虚拟机模式下请手动填写模型');
+      const groupMap = await accounts.apiGroupModelMap('vmgroup');
+      expect(groupMap.options).toEqual([]);
+      expect(fetchSpy).not.toHaveBeenCalled();
+
+      // 关掉虚拟机模式（isolated: false）后，库里的独立账号依然不能被本机使用
+      const hostAccounts = new Accounts({
+        store,
+        isolated: false,
+        running: () => 0,
+        stop: async () => {},
+        onChanged: () => {},
+        resolveClaude,
+        spawnTest: spawnTest as never,
+        fetchUsage: fetchUsageSpy,
+      });
+      cleanup.push(() => hostAccounts.dispose());
+      expect(hostAccounts.prepareSubagent(isoSubId)).toBeNull();
+      expect(hostAccounts.syncSubagentBack(isoSubId)).toBe(false);
+      const offTest = await hostAccounts.testAccount(isoSubId);
+      expect(offTest.ok).toBe(false);
+      expect(offTest.error).toContain('虚拟机不可用');
+      expect(resolveClaude).not.toHaveBeenCalled();
+      expect(spawnTest).not.toHaveBeenCalled();
+      await expect(hostAccounts.modelList({ id: isoApiId })).rejects.toThrow('虚拟机模式下请手动填写模型');
+      expect(fetchSpy).not.toHaveBeenCalled();
+    });
+
+    it('AccountService 对独立 Claude 账号采不到额度时不写 quotaFailed、不进退避且不调 balance', async () => {
+      const stateFile = path.join(tmp, 'cosyee', 'state.json');
+      const store = new StateStore(stateFile);
+      cleanup.push(() => store.closeAccounts());
+      await store.load();
+
+      const accounts = new Accounts({
+        store,
+        isolated: true,
+        running: () => 0,
+        stop: async () => {},
+        onChanged: () => {},
+      });
+      cleanup.push(() => accounts.dispose());
+      const isoId = accounts.createPending({ label: 'VM Svc' });
+      const isoDir = accounts.dirFor(isoId)!;
+      fs.writeFileSync(path.join(isoDir, '.credentials.json'), JSON.stringify({ claudeAiOauth: { accessToken: 'iso-tok' } }));
+      fs.writeFileSync(path.join(isoDir, '.claude.json'), JSON.stringify({ oauthAccount: { accountUuid: 'u-svc', displayName: 'SvcUser' } }));
+      const rec = store.accountDb.get({ family: 'claude', id: isoId })!;
+      store.accountDb.write([
+        { op: 'observe', key: { family: 'claude', id: isoId }, generation: rec.generation, value: { at: Date.now(), login: { status: 'loggedIn' } } },
+      ]);
+
+      const usageSpy = vi.fn(async () => null);
+      const balanceSpy = vi.fn(async () => null);
+      const scheduler = new Scheduler();
+      const emptySource = {
+        supportsSnapshotRefresh: () => false,
+        refreshSnapshot: async () => false,
+        isLoggingIn: () => false,
+      };
+      const families = (): AccountFamilyStates => ({
+        claude: { installed: true, duplicates: 0, login: null },
+        agy: { installed: false, duplicates: 0, login: null },
+        codex: { installed: false, duplicates: 0, login: null },
+        codebuddy: { installed: false, duplicates: 0, login: null, localImport: { available: false, nickname: null, added: false } },
+        dsh: { installed: false, duplicates: 0, login: null },
+        pi: { installed: false, duplicates: 0, login: null },
+      });
+
+      const svc = new AccountService({
+        db: store.accountDb,
+        scheduler,
+        broadcast: () => {},
+        running: () => 0,
+        occupied: () => false,
+        families,
+        sources: {
+          claude: {
+            isLoggingIn: () => false,
+            observeStatus: async () => true,
+          },
+          agy: emptySource,
+          codex: emptySource,
+          codebuddy: emptySource,
+          dsh: emptySource,
+          pi: emptySource,
+        },
+        usage: usageSpy,
+        balance: balanceSpy,
+        record: () => {},
+        cleanupKiro: async () => 'clean',
+      });
+      cleanup.push(() => svc.stop());
+
+      // 手动触发 usage：传入 manual=true，返回 null 且不写 quotaFailed
+      expect(await svc.usage(isoId)).toBeNull();
+      expect(usageSpy).toHaveBeenCalledWith(isoId, isoDir, expect.any(AbortSignal), true);
+      expect(balanceSpy).not.toHaveBeenCalled();
+      const row = store.accountDb.get({ family: 'claude', id: isoId });
+      expect(row?.observation?.quota.status).not.toBe('failed');
+    });
+
+    it('AccountService.onClaudeAccountsChanged 只在增删/登录态/启停变化时触发，额度采样与改名不触发', async () => {
+      const stateFile = path.join(tmp, 'cosyee', 'state.json');
+      const store = new StateStore(stateFile);
+      cleanup.push(() => store.closeAccounts());
+      await store.load();
+
+      const accounts = new Accounts({
+        store,
+        isolated: true,
+        running: () => 0,
+        stop: async () => {},
+        onChanged: () => {},
+      });
+      cleanup.push(() => accounts.dispose());
+
+      const scheduler = new Scheduler();
+      const emptySource = {
+        supportsSnapshotRefresh: () => false,
+        refreshSnapshot: async () => false,
+        isLoggingIn: () => false,
+      };
+      const families = (): AccountFamilyStates => ({
+        claude: { installed: true, duplicates: 0, login: null },
+        agy: { installed: false, duplicates: 0, login: null },
+        codex: { installed: false, duplicates: 0, login: null },
+        codebuddy: { installed: false, duplicates: 0, login: null, localImport: { available: false, nickname: null, added: false } },
+        dsh: { installed: false, duplicates: 0, login: null },
+        pi: { installed: false, duplicates: 0, login: null },
+      });
+
+      const onClaudeAccountsChanged = vi.fn();
+      const svc = new AccountService({
+        db: store.accountDb,
+        scheduler,
+        broadcast: () => {},
+        onClaudeAccountsChanged,
+        running: () => 0,
+        occupied: () => false,
+        families,
+        sources: {
+          claude: { isLoggingIn: () => false, observeStatus: async () => true },
+          agy: emptySource, codex: emptySource, codebuddy: emptySource, dsh: emptySource, pi: emptySource,
+        },
+        usage: async () => null,
+        balance: async () => null,
+        record: () => {},
+        cleanupKiro: async () => 'clean',
+      });
+      cleanup.push(() => svc.stop());
+      expect(onClaudeAccountsChanged).not.toHaveBeenCalled();
+
+      // 1. 新增 Claude 账号 → 触发
+      const id = accounts.createPending({ label: '新账号' });
+      expect(onClaudeAccountsChanged).toHaveBeenCalledTimes(1);
+
+      // 2. 登录成功 → 触发
+      const rec1 = store.accountDb.get({ family: 'claude', id })!;
+      store.accountDb.write([
+        { op: 'observe', key: { family: 'claude', id }, generation: rec1.generation, value: { at: Date.now(), login: { status: 'loggedIn' } } },
+      ]);
+      expect(onClaudeAccountsChanged).toHaveBeenCalledTimes(2);
+
+      // 3. 高频额度采样（login 不变）与改名 → 不触发
+      store.accountDb.write([
+        { op: 'observe', key: { family: 'claude', id }, generation: rec1.generation, value: { at: Date.now(), quota: { kind: 'claude', info: { at: Date.now(), limits: [{ kind: 'session', percent: 10, severity: 'normal', resetsAt: null }] } } } },
+      ]);
+      store.accountDb.write([
+        { op: 'observe', key: { family: 'claude', id }, generation: rec1.generation, value: { at: Date.now(), quotaFailed: true } },
+      ]);
+      accounts.setLabel(id, '改个名字');
+      expect(onClaudeAccountsChanged).toHaveBeenCalledTimes(2);
+
+      // 4. 停用 → 触发
+      store.setAccountDisabled('claude', id, true);
+      expect(onClaudeAccountsChanged).toHaveBeenCalledTimes(3);
+
+      // 5. 启用 → 触发
+      store.setAccountDisabled('claude', id, false);
+      expect(onClaudeAccountsChanged).toHaveBeenCalledTimes(4);
+
+      // 6. 登录失效 → 触发
+      const rec2 = store.accountDb.get({ family: 'claude', id })!;
+      store.accountDb.write([
+        { op: 'observe', key: { family: 'claude', id }, generation: rec2.generation, value: { at: Date.now(), login: { status: 'loggedOut' } } },
+      ]);
+      expect(onClaudeAccountsChanged).toHaveBeenCalledTimes(5);
+
+      // 7. 删除 → 触发
+      await accounts.remove(id);
+      expect(onClaudeAccountsChanged).toHaveBeenCalledTimes(6);
     });
   });
 });

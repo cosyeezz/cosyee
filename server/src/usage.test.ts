@@ -1,11 +1,19 @@
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import type { UsageInfo } from '@cosyee/shared';
-import { parseUsage, UsageProvider } from './usage.js';
+import type { QuotaInfo, UsageInfo } from '@cosyee/shared';
+import { isolatedAccountsRoot } from './accounts/isolated.js';
+import { fetchIsolatedClaudeQuota, fetchUsage, parseUsage, quotaInfoToUsage, UsageProvider, type VmClaudeQuotaBridge } from './usage.js';
+
+const cpSpies = vi.hoisted(() => ({
+  spawn: vi.fn(() => { throw new Error('单测禁止启动真实命令'); }),
+}));
 
 vi.mock('node:child_process', async importOriginal => {
   const original = await importOriginal<typeof import('node:child_process')>();
   const reject = () => { throw new Error('单测禁止启动真实命令'); };
-  const methods = { spawn: reject, exec: reject, execFile: reject, spawnSync: reject, execSync: reject, execFileSync: reject, fork: reject };
+  const methods = { spawn: cpSpies.spawn, exec: reject, execFile: reject, spawnSync: reject, execSync: reject, execFileSync: reject, fork: reject };
   return { ...original, ...methods, default: { ...original, ...methods } };
 });
 
@@ -471,5 +479,102 @@ describe('UsageProvider', () => {
     expect(provider.peek()).toBe(first);
     expect(await provider.afterTurn(40_000)).toBe(first);
     expect(fetcher).toHaveBeenCalledTimes(4);
+  });
+});
+
+describe('独立 Claude 账号额度（隔离守卫与虚拟机桥接）', () => {
+  let prevHome: string | undefined;
+  let tmp: string | undefined;
+
+  afterEach(() => {
+    if (prevHome === undefined) delete process.env.COSYEE_HOME;
+    else process.env.COSYEE_HOME = prevHome;
+    if (tmp) fs.rmSync(tmp, { recursive: true, force: true });
+    tmp = undefined;
+  });
+
+  it('fetchUsage 对独立目录直接返回 null（不启动本机 claude）', async () => {
+    prevHome = process.env.COSYEE_HOME;
+    tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'cosyee-usage-iso-'));
+    process.env.COSYEE_HOME = tmp;
+    const isoDir = path.join(isolatedAccountsRoot('claude'), 'iso1');
+    fs.mkdirSync(isoDir, { recursive: true });
+    cpSpies.spawn.mockClear();
+    expect(await fetchUsage(isoDir)).toBeNull();
+    expect(cpSpies.spawn).not.toHaveBeenCalled();
+  });
+
+  it('quotaInfoToUsage 将引擎层 QuotaInfo 转为 UsageInfo', () => {
+    const account = { machine: 'local', type: 'claude', accountId: 'iso1' };
+    const quota: QuotaInfo = {
+      account,
+      asOf: 123456,
+      windows: [
+        { id: 'session', label: '5h', usedPercent: 42, resetsAt: 200000 },
+        { id: 'weekly_all', label: '7d', usedPercent: 85, resetsAt: 300000 },
+        { id: 'weekly_scoped:sonnet', label: 'Sonnet', usedPercent: 100 },
+      ],
+    };
+    const info = quotaInfoToUsage(quota);
+    expect(info).toEqual({
+      at: 123456,
+      limits: [
+        { kind: 'session', percent: 42, severity: 'normal', resetsAt: 200000 },
+        { kind: 'weekly', percent: 85, severity: 'warning', resetsAt: 300000 },
+        { kind: 'scoped', percent: 100, severity: 'critical', resetsAt: null, model: 'Sonnet', allowance: null },
+      ],
+    });
+    expect(quotaInfoToUsage({ account, asOf: 1, windows: [] })).toBeNull();
+    expect(quotaInfoToUsage(null)).toBeNull();
+  });
+
+  it('fetchIsolatedClaudeQuota：未绑节点返回 null；定时采集只在 egress=ok 时执行；主动刷新可拉起 idle 但虚拟机未运行返回 null', async () => {
+    const sampleQuota: QuotaInfo = {
+      account: { machine: 'local', type: 'claude', accountId: 'iso1' },
+      asOf: 5000,
+      windows: [{ id: 'five_hour', label: '5h', usedPercent: 30, resetsAt: 9000 }],
+    };
+    const makeBridge = (overrides: Partial<VmClaudeQuotaBridge> = {}) => {
+      const vmRunning = vi.fn(async () => true);
+      const quota = vi.fn(async () => sampleQuota);
+      const bridge: VmClaudeQuotaBridge = {
+        namespaceOf: () => 'ns-1',
+        egressInfo: () => ({ mode: 'proxy', state: 'ok' }),
+        vmRunning,
+        quota,
+        ...overrides,
+      };
+      return { bridge, vmRunning, quota };
+    };
+
+    expect(await fetchIsolatedClaudeQuota(undefined, 'iso1', true)).toBeNull();
+
+    const unbound = makeBridge({ namespaceOf: () => null });
+    expect(await fetchIsolatedClaudeQuota(unbound.bridge, 'iso1', true)).toBeNull();
+    expect(unbound.vmRunning).not.toHaveBeenCalled();
+    expect(unbound.quota).not.toHaveBeenCalled();
+
+    const schedIdle = makeBridge({ egressInfo: () => ({ mode: 'proxy', state: 'idle' }) });
+    expect(await fetchIsolatedClaudeQuota(schedIdle.bridge, 'iso1', false)).toBeNull();
+    expect(schedIdle.vmRunning).not.toHaveBeenCalled();
+    expect(schedIdle.quota).not.toHaveBeenCalled();
+
+    const schedOk = makeBridge();
+    const okRes = await fetchIsolatedClaudeQuota(schedOk.bridge, 'iso1', false);
+    expect(okRes?.limits).toHaveLength(1);
+    expect(okRes?.limits[0]).toMatchObject({ kind: 'session', percent: 30, resetsAt: 9000 });
+    expect(schedOk.quota).toHaveBeenCalledTimes(1);
+
+    const manualStopped = makeBridge({
+      egressInfo: () => ({ mode: 'proxy', state: 'idle' }),
+      vmRunning: vi.fn(async () => false),
+    });
+    expect(await fetchIsolatedClaudeQuota(manualStopped.bridge, 'iso1', true)).toBeNull();
+    expect(manualStopped.quota).not.toHaveBeenCalled();
+
+    const manualIdleOk = makeBridge({ egressInfo: () => ({ mode: 'proxy', state: 'idle' }) });
+    const manualRes = await fetchIsolatedClaudeQuota(manualIdleOk.bridge, 'iso1', true);
+    expect(manualRes?.limits[0]).toMatchObject({ kind: 'session', percent: 30 });
+    expect(manualIdleOk.quota).toHaveBeenCalledTimes(1);
   });
 });

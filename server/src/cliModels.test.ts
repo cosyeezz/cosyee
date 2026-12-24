@@ -5,7 +5,8 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { ChildProcess } from 'node:child_process';
-import { CliModelProbes, CliModelsDisk, CliModelsProvider, fetchCliModels, parseCliModels, type FetchedModels } from './cliModels.js';
+import { isolatedAccountsRoot } from './accounts/isolated.js';
+import { CliModelProbes, CliModelsDisk, CliModelsProvider, engineModelsToFetched, fetchCliModels, fetchIsolatedClaudeModels, parseCliModels, type FetchedModels, type VmClaudeModelsBridge } from './cliModels.js';
 
 const FIX = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../../shared/fixtures');
 
@@ -182,5 +183,71 @@ describe('CliModelsProvider', () => {
     const disk = new CliModelsDisk(file);
     expect(disk.get('a')).toBeUndefined();
     expect(disk.get('b')).toBeUndefined();
+  });
+});
+
+describe('独立 Claude 账号模型（隔离守卫与虚拟机桥接）', () => {
+  let prevHome: string | undefined;
+  let tmp: string | undefined;
+
+  afterEach(() => {
+    if (prevHome === undefined) delete process.env.COSYEE_HOME;
+    else process.env.COSYEE_HOME = prevHome;
+    if (tmp) fs.rmSync(tmp, { recursive: true, force: true });
+    tmp = undefined;
+  });
+
+  it('fetchCliModels 对独立目录直接返回 null（不启动本机 claude）', async () => {
+    prevHome = process.env.COSYEE_HOME;
+    tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'cosyee-models-iso-'));
+    process.env.COSYEE_HOME = tmp;
+    const isoDir = path.join(isolatedAccountsRoot('claude'), 'iso1');
+    fs.mkdirSync(isoDir, { recursive: true });
+    expect(await fetchCliModels(isoDir)).toBeNull();
+  });
+
+  it('engineModelsToFetched 转换引擎模型表并过滤无效项', () => {
+    const res = engineModelsToFetched([
+      { id: 'default', label: 'Default', efforts: [] },
+      { id: 'claude-sonnet-4-6', label: 'Sonnet 4.6', efforts: ['low', 'high', 'invalid'] },
+      { id: 'claude-sonnet-4-6', label: 'Dup', efforts: [] },
+      { id: 'bad model', label: 'Bad', efforts: [] },
+    ]);
+    expect(res).toEqual({
+      cli: null,
+      models: [{ value: 'claude-sonnet-4-6', displayName: 'Sonnet 4.6', efforts: ['low', 'high'] }],
+    });
+    expect(engineModelsToFetched([])).toBeNull();
+  });
+
+  it('fetchIsolatedClaudeModels：未绑节点或虚拟机未运行返回 null，运行中走虚拟机', async () => {
+    const makeBridge = (overrides: Partial<VmClaudeModelsBridge> = {}) => {
+      const vmRunning = vi.fn(async () => true);
+      const models = vi.fn(async () => [{ id: 'sonnet', label: 'Sonnet', efforts: ['medium'] }]);
+      const bridge: VmClaudeModelsBridge = {
+        namespaceOf: () => 'ns-1',
+        egressInfo: () => ({ mode: 'proxy', state: 'ok' }),
+        vmRunning,
+        models,
+        ...overrides,
+      };
+      return { bridge, vmRunning, models };
+    };
+
+    expect(await fetchIsolatedClaudeModels(undefined, 'iso1')).toBeNull();
+
+    const unbound = makeBridge({ namespaceOf: () => null });
+    expect(await fetchIsolatedClaudeModels(unbound.bridge, 'iso1')).toBeNull();
+    expect(unbound.vmRunning).not.toHaveBeenCalled();
+    expect(unbound.models).not.toHaveBeenCalled();
+
+    const stopped = makeBridge({ vmRunning: vi.fn(async () => false) });
+    expect(await fetchIsolatedClaudeModels(stopped.bridge, 'iso1')).toBeNull();
+    expect(stopped.models).not.toHaveBeenCalled();
+
+    const running = makeBridge();
+    const res = await fetchIsolatedClaudeModels(running.bridge, 'iso1');
+    expect(res?.models.map(m => m.value)).toEqual(['sonnet']);
+    expect(running.models).toHaveBeenCalledTimes(1);
   });
 });

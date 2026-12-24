@@ -5,7 +5,7 @@ import { randomUUID } from 'node:crypto';
 import fs from 'node:fs';
 import { isDelegateBackendId, type DelegateBackendId } from '@cosyee/shared';
 import type {
-  AccountFamily, CachePoint, EngineAccountInfo, EngineContent, EngineModel, EngineUsage,
+  AccountFamily, AccountRef, AccountTestResult, CachePoint, EngineAccountInfo, EngineContent, EngineModel, EngineUsage,
   LedgerAccountKind, LedgerBackend,
 } from '@cosyee/shared';
 import { EngineFault, fault, type Engine, type EngineRegistry, type EngineSession } from '../contract.js';
@@ -678,5 +678,48 @@ export function createEngineRunnerFactory(deps: EngineRunnerFactoryOptions): Eng
 
 /** 别名：语义更完整的工厂名；两者是同一个函数 */
 export const createEngineTranslateRunnerFactory = createEngineRunnerFactory;
+
+export interface VmClaudeTestDeps {
+  namespaceOf(ref: AccountRef): string | null | undefined;
+  vmRunning(): Promise<boolean>;
+  factory(accountId: string): TranslateRunnerFactory;
+  now?: () => number;
+}
+
+/** 独立 Claude 账号的虚拟机连通性测试：复用到虚拟机的一次性文本链路，绝不回落本机。 */
+export async function runVmClaudeTest(
+  deps: VmClaudeTestDeps,
+  opts: { id: string; model: string | null; prompt: string; timeoutMs: number },
+): Promise<AccountTestResult> {
+  const now = deps.now ?? Date.now;
+  const startMs = now();
+  const model = opts.model ?? '';
+  const ref: AccountRef = { machine: 'local', type: 'claude', accountId: opts.id };
+  if (!deps.namespaceOf(ref)) {
+    return { ok: false, model, ms: Math.max(0, now() - startMs), error: '请先在拓扑页为该账号绑定节点' };
+  }
+  if (!(await deps.vmRunning())) {
+    return { ok: false, model, ms: Math.max(0, now() - startMs), error: '虚拟机未运行，无法测试该账号' };
+  }
+  let runner: TranslateRunner | undefined;
+  const ac = new AbortController();
+  const timer = setTimeout(() => ac.abort(), opts.timeoutMs);
+  try {
+    runner = deps.factory(opts.id).create(
+      { backend: 'claude', group: 'claude', model: opts.model, effort: null },
+      { systemPrompt: 'Reply with OK only.', rawMessage: true },
+    );
+    const result = await runner.run({ text: opts.prompt, lang: 'en', signal: ac.signal, onDelta: () => {} });
+    return { ok: true, model: result.model || model, ms: Math.max(0, now() - startMs) };
+  } catch (e) {
+    const msg = ac.signal.aborted
+      ? '连通性测试超时'
+      : e instanceof Error && e.message ? e.message : '虚拟机连通性测试失败';
+    return { ok: false, model, ms: Math.max(0, now() - startMs), error: msg };
+  } finally {
+    clearTimeout(timer);
+    runner?.dispose();
+  }
+}
 
 export type { TextRouteStep, TranslateRunnerFactory };

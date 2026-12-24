@@ -103,6 +103,8 @@ let runtime: LocalDualRuntime, backend: GenericDelegateBackend;
 let unbind: (() => void) | undefined;
 let leases: Map<string, number>;
 let generation: number | undefined;
+let accountIds: string[];
+let claudeWatchers: Set<() => void>;
 const toolResults = { toolResult: vi.fn(), recall: vi.fn() };
 let jobsList: DelegateJobs[];
 const configs = new Map<string, ApiConfig>();
@@ -148,18 +150,21 @@ beforeEach(async () => {
     COSYEE_TASK_ID: '父任务', COSYEE_SESSION_ID: '父会话', COSYEE_BROWSER_CALLER: '父调用者' })) vi.stubEnv(key, value);
   leases = new Map();
   generation = 1;
+  accountIds = ['a', 'b'];
+  claudeWatchers = new Set();
   toolResults.toolResult.mockReset().mockResolvedValue({ content: [{ type: 'text', text: '截短版' }] });
   toolResults.recall.mockReset().mockResolvedValue({ content: [{ type: 'text', text: '回查命中' }] });
   jobsList = [];
   for (const store of [configs, legacy]) store.clear();
   events.length = finished.length = 0;
   const accounts = {
-    listAsync: async () => ({ list: ['a', 'b'].map(id => ({ id, label: id.toUpperCase(), loggedIn: true, active: id === 'a', api: configs.has(id) })) }),
-    dirFor: (id: string) => ['a', 'b'].includes(id) ? path.join(root, id) : undefined,
+    listAsync: async () => ({ list: accountIds.map(id => ({ id, label: id.toUpperCase(), loggedIn: true, active: id === 'a', api: configs.has(id) })) }),
+    dirFor: (id: string) => accountIds.includes(id) ? path.join(root, id) : undefined,
     activeId: () => 'a', subagentClaudeId: () => 'a', sessionAccountState: () => ({ id: 'a', missing: false }),
     resolveApi: (id: string) => configs.get(id) ?? null,
   };
   runtime = createLocalDualRuntime({ accounts, createAppTools, toolResults, database: path.join(root, 'engine.db'),
+    watchClaudeAccounts(cb: () => void) { claudeWatchers.add(cb); return () => { claudeWatchers.delete(cb); }; },
     codexAccounts: { list: () => ({ list: [] }), accountFor: () => null } } as unknown as LocalDualOptions);
   const table = {} as Parameters<typeof bindLocalDelegates>[1];
   const options: DelegateBackendsOptions = { readId: async id => legacy.get(id) ?? null, claude: {
@@ -465,5 +470,15 @@ describe('Claude 委派接入新引擎：旧会话与压缩', () => {
     const failed = await compact('NO_BOUNDARY');
     expect(failed.ok).toBe(false);
     await until(() => backend.runningCount() === 0 && leases.get('a') === 0);
+  });
+
+  it('运行期间新增 Claude 账号后，触发 watchClaudeAccounts 通知使 accountAvailability 变为 ok', async () => {
+    expect(backend.accountAvailability('c')).toEqual({ ok: false, reason: '账号不存在' });
+    fs.mkdirSync(path.join(root, 'c'));
+    accountIds.push('c');
+    for (const cb of claudeWatchers) cb();
+    await vi.waitFor(() => {
+      expect(backend.accountAvailability('c')).toEqual({ ok: true });
+    });
   });
 });

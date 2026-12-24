@@ -6,6 +6,8 @@ import { randomUUID } from 'node:crypto';
 import { EFFORTS } from '@cosyee/shared';
 import type { DelegateEffort, Effort, LedgerAccountKind } from '@cosyee/shared';
 import { readApiConfig } from '../accounts/api-config.js';
+import { isIsolatedDir } from '../accounts/isolated.js';
+import { fault } from '../engine/contract.js';
 import { apiFlagEnv, claudeEnv, credStorageDirFor, killTree, removePrivateSettings, spawnSpec, writePrivateSettings, watchProxyChild } from '../claude/bin.js';
 import { formatSpawnCmd, recordChild } from '../childRegistry.js';
 import { kiroModelCheck } from '../delegate/claudeBackend.js';
@@ -63,6 +65,9 @@ export function createClaudeRunner(deps: ClaudeTranslateDeps, route: TextRouteSt
   const { accountId, accountCurrent } = selected;
   const account = deps.prepare(accountId);
   if (!account) throw new Error('翻译用的 Claude 账号不存在，请重新选择');
+  if (isIsolatedDir(account.dir, 'claude') || isIsolatedDir(account.mainDir, 'claude')) {
+    throw fault('ACCOUNT_UNAVAILABLE', '这个账号只能在虚拟机里使用');
+  }
   if (account.id !== accountId || !accountCurrent()) throw new StaleTranslateAccountError();
   const finish = (): void => {
     // finish 是子空间凭据回写，不是进程租约释放；旧代不得回写同 id 的新账号。

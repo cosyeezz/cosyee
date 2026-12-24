@@ -1,5 +1,5 @@
 import {
-  KIROCLI_NOT_INSTALLED, type AccountKiroInfo, type AccountRow, type KiroCredentialState, type SubagentAccountOption,
+  KIROCLI_NOT_INSTALLED, type AccountKiroInfo, type AccountRow, type DelegateBackendId, type KiroCredentialState, type SubagentAccountOption,
 } from '../../../shared/src/protocol.js';
 
 /** 只从已清洗的可见行取展示字段。默认标记由 Manager 在过滤后计算。 */
@@ -91,4 +91,28 @@ export function kiroProjection(runtime: KiroRuntime | undefined, selectable: boo
   }
   // 已核验的非旧版账号即使代理尚未就绪，也可沿用旧 CLI 候选，不冒充已确认可用。
   return { fields, eligible: selectable && verified };
+}
+
+/** 虚拟机模式下 Claude 委派不依赖本机 CLI 安装。 */
+export function claudeCliInstalledForSubagents(vmMode: boolean, localInstalled: boolean): boolean {
+  return vmMode || localInstalled;
+}
+
+/** 虚拟机模式下 Claude 委派的展示不可用原因不取本机 CLI 缺失。 */
+export function subagentUnavailableReason(
+  id: DelegateBackendId,
+  vmMode: boolean,
+  envReason: string | undefined,
+): string | undefined {
+  return vmMode && id === 'claude' ? undefined : envReason;
+}
+
+/** 虚拟机模式下子代理展示候选只保留独立目录的 Claude 账号。 */
+export function filterSubagentAccountsForMode(
+  accounts: SubagentAccountOption[],
+  vmMode: boolean,
+  isIsolatedClaude: (id: string) => boolean,
+): SubagentAccountOption[] {
+  if (!vmMode) return accounts;
+  return accounts.filter(a => a.backend !== 'claude' || isIsolatedClaude(a.id));
 }

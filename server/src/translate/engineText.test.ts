@@ -1,8 +1,13 @@
+import fs from 'node:fs';
+import path from 'node:path';
 import { tmpdir } from 'node:os';
-import { describe, expect, it, onTestFinished, vi } from 'vitest';
-import { createEngineRunnerFactory } from '../engine/host/oneshotRunner.js';
+import { afterEach, describe, expect, it, onTestFinished, vi } from 'vitest';
+import { isolatedAccountsRoot } from '../accounts/isolated.js';
+import { EngineFault } from '../engine/contract.js';
+import { createEngineRunnerFactory, runVmClaudeTest } from '../engine/host/oneshotRunner.js';
 import { createKit } from '../engine/host/oneshotTestKit.js';
 import { runAuxiliaryText } from './auxiliaryText.js';
+import { createClaudeRunner } from './claudeRunner.js';
 import { NoTranslateAccountError, StaleTranslateAccountError } from './engine.js';
 import { createEngineTextFactory } from './engineText.js';
 
@@ -111,5 +116,93 @@ describe.each(cases)('%s 文本工厂', (backend, label, oneShot, family, missin
       signal: ac.signal, timeoutMs: reason === '超时' ? 200 : 2000 })).rejects.toThrow('已取消');
     expect(ac.signal.aborted).toBe(reason === '取消');
     expect(kit.prompts.map(p => p.accountId)).toEqual(['target']);
+  });
+});
+
+describe('独立 Claude 账号：翻译启动拦截与虚拟机连通性测试', () => {
+  let prevHome: string | undefined;
+  let tmp: string | undefined;
+
+  afterEach(() => {
+    if (prevHome === undefined) delete process.env.COSYEE_HOME;
+    else process.env.COSYEE_HOME = prevHome;
+    if (tmp) fs.rmSync(tmp, { recursive: true, force: true });
+    tmp = undefined;
+  });
+
+  it('createClaudeRunner 拒绝独立目录（0 次本机 spawn）', () => {
+    prevHome = process.env.COSYEE_HOME;
+    tmp = fs.mkdtempSync(path.join(tmpdir(), 'cosyee-tr-iso-'));
+    process.env.COSYEE_HOME = tmp;
+    const isoDir = path.join(isolatedAccountsRoot('claude'), 'iso1');
+    fs.mkdirSync(isoDir, { recursive: true });
+    const spawn = vi.fn();
+
+    let caught: unknown;
+    try {
+      createClaudeRunner({
+        claudePath: () => 'claude',
+        candidates: () => ['iso1'],
+        prepare: () => ({ id: 'iso1', dir: isoDir, mainDir: isoDir }),
+        cwd: () => tmp!,
+        spawn: spawn as never,
+      }, { backend: 'claude', group: 'claude', model: 'haiku', effort: null });
+    } catch (e) {
+      caught = e;
+    }
+    expect(caught).toBeInstanceOf(EngineFault);
+    expect((caught as EngineFault).code).toBe('ACCOUNT_UNAVAILABLE');
+    expect((caught as EngineFault).message).toContain('这个账号只能在虚拟机里使用');
+    expect(spawn).not.toHaveBeenCalled();
+  });
+
+  it('runVmClaudeTest：未绑节点 / 虚拟机未运行直接返回中文失败，运行中复用虚拟机一次性文本链路', async () => {
+    const kit = createKit([{ type: 'claude', accounts: [{ id: 'iso1' }] }]);
+    onTestFinished(() => kit.dispose());
+    kit.plan('claude', 'iso1', ctx => {
+      ctx.usage({ requestId: 'u1', model: 'claude-haiku-4-5', input: 1, output: 1 });
+      ctx.assistant('OK');
+      ctx.ok('OK');
+    });
+
+    const factory = vi.fn((accountId: string) => createEngineRunnerFactory({
+      registry: kit.registry,
+      cwd: tmpdir(),
+      candidates: () => [accountId],
+      cliInstalled: () => true,
+    }));
+
+    // 未绑节点
+    const unbound = await runVmClaudeTest({
+      namespaceOf: () => null,
+      vmRunning: async () => true,
+      factory,
+    }, { id: 'iso1', model: 'haiku', prompt: 'Reply OK', timeoutMs: 5000 });
+    expect(unbound.ok).toBe(false);
+    expect(unbound.error).toContain('绑定节点');
+    expect(factory).not.toHaveBeenCalled();
+
+    // 虚拟机未运行
+    const stopped = await runVmClaudeTest({
+      namespaceOf: () => 'ns-1',
+      vmRunning: async () => false,
+      factory,
+    }, { id: 'iso1', model: 'haiku', prompt: 'Reply OK', timeoutMs: 5000 });
+    expect(stopped.ok).toBe(false);
+    expect(stopped.error).toContain('虚拟机未运行');
+    expect(factory).not.toHaveBeenCalled();
+
+    // 虚拟机运行中：走引擎一次性链路并返回成功
+    const ok = await runVmClaudeTest({
+      namespaceOf: () => 'ns-1',
+      vmRunning: async () => true,
+      factory,
+    }, { id: 'iso1', model: 'haiku', prompt: 'Reply OK', timeoutMs: 5000 });
+    expect(ok.ok).toBe(true);
+    expect(ok.model).toBe('claude-haiku-4-5');
+    expect(factory).toHaveBeenCalledTimes(1);
+    expect(kit.prompts).toHaveLength(1);
+    expect(kit.prompts[0]?.accountId).toBe('iso1');
+    expect(kit.prompts[0]?.content).toEqual([{ type: 'text', text: 'Reply OK' }]);
   });
 });

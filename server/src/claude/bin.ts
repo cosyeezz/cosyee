@@ -4,6 +4,8 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { applyApiEnv, apiSettingsEnv, readApiConfig, stripApiEnv, type ApiConfig } from '../accounts/api-config.js';
+import { isIsolatedDir } from '../accounts/isolated.js';
+import { fault } from '../engine/contract.js';
 import { activeConfigDir, cosyeeHome } from '../paths.js';
 import { proxyEnvValues, withProxyChildEnv } from '../proxy/env.js';
 import { getProxyRuntime, onProxyRuntimeChange } from '../proxy/runtime.js';
@@ -102,11 +104,21 @@ export function credStorageDirFor(
  * credDir：凭据存储目录（CLAUDE_SECURESTORAGE_CONFIG_DIR）；子代理空间传入 credStorageDirFor(主代理账号目录)，
  * 不传则添加的账号用自己的目录（去掉外部继承的值，免得各账号串用同一份凭据），默认账号沿用外部环境。
  */
+function assertNotIsolated(dir: string | null | undefined): void {
+  // 独立目录账号属于虚拟机隔离模式，无论是否关闭虚拟机模式都禁止本机读凭据或拉起钩子。
+  if (isIsolatedDir(dir, 'claude')) {
+    throw fault('ACCOUNT_UNAVAILABLE', '这个账号只能在虚拟机里使用');
+  }
+}
+
 export function claudeEnv(
   dir: string | null = activeConfigDir(),
   apiDir: string | null = dir,
   credDir?: string,
 ): NodeJS.ProcessEnv {
+  assertNotIsolated(dir);
+  assertNotIsolated(apiDir);
+  assertNotIsolated(credDir);
   const env = cleanEnv();
   // 关闭 Claude CLI 原生终端/会话标题生成，由宿主辅助模型统一负责
   env.CLAUDE_CODE_DISABLE_TERMINAL_TITLE = '1';
@@ -137,6 +149,7 @@ export function claudeEnv(
  * 在 claudeEnv(dir) 之后调用：Kiro 账号那时已完成端口同步。
  */
 export function apiFlagEnv(dir: string | null | undefined, withProxy = true): Record<string, string> | null {
+  assertNotIsolated(dir);
   const api = apiForDir(dir);
   const proxy = withProxy ? proxyEnvValues(getProxyRuntime()) : null;
   return api || proxy ? { ...(api && apiSettingsEnv(api)), ...proxy } : null;

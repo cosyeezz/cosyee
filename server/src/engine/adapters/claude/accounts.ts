@@ -94,6 +94,8 @@ export class AccountSites {
   async defaultAccount(kind?: SessionKind) {
     const delegate = kind === 'delegate';
     const preferred = delegate ? this.o.accounts.subagentClaudeId() : this.o.accounts.activeId();
+    // 虚拟机模式下无可用独立账号时 activeId/subagentClaudeId 返回空串，不得再落回 default 或本机账号。
+    if (!preferred) return null;
     const ready = (await this.list()).filter(a => a.state === 'ready');
     const selected = ready.find(a => a.ref.accountId === preferred) ?? ready.find(a => a.ref.accountId === 'default')
       ?? (delegate ? ready.find(a => a.group === 'claude') : undefined) ?? ready[0];

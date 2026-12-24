@@ -4,6 +4,7 @@ import { resolveSpawnDirect, withoutDirectScope } from './directScope.js';
 import { spawn } from 'node:child_process';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { codexAccountEnv } from '../../accounts/codex-env.js';
+import { isIsolatedDir } from '../../accounts/isolated.js';
 import { agyNativeCommand } from './windowsCli.js';
 import { isPiStrippedVar } from '../../accounts/pi-env.js';
 import { apiFlagEnv, cleanEnv, claudeEnv, killTree, removePrivateSettings, resolveClaude, spawnSpec,
@@ -94,6 +95,9 @@ export function localSpawn(o: LocalDualOptions, lookup: (id: string) => LocalDua
     } else if (launch) {
       const account = launch.account;
       const dir = account ? o.accounts.dirFor(account.accountId) : null;
+      if (isIsolatedDir(dir, 'claude') || isIsolatedDir(account?.home, 'claude')) {
+        throw fault('ACCOUNT_UNAVAILABLE', '这个账号只能在虚拟机里使用');
+      }
       if (dir === undefined || (dir && dir !== account?.home) || (launch.sessionId && !worker &&
           (!c || c.accountId !== account?.accountId || c.engine !== 'claude' || c.init.cwd !== options.cwd))) {
         throw fault('ACCOUNT_UNAVAILABLE', 'Claude 启动归属不符');

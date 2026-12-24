@@ -157,6 +157,8 @@ export interface AccountsDeps {
   isolated?: boolean;
   /** 隔离模式的登录入口。隔离模式从不在本机启动登录 */
   vmLogin?: VmLogin;
+  /** 虚拟机独立账号的连通性测试入口（在虚拟机内执行一次最小对话，绝不回落本机） */
+  vmTestAccount?: (opts: { id: string; model: string | null; prompt: string; timeoutMs: number }) => Promise<AccountTestResult>;
   /** 测试替换：重置探测调度定时器 */
   setTimer?: (fn: () => void, ms: number) => unknown;
   clearTimer?: (handle: unknown) => void;
@@ -625,7 +627,7 @@ export class Accounts {
       testAccount: (id) => this.runTestAccount(id, false),
       readWindow: async (id) => {
         const row = this.record(id);
-        if (!row || row.disabled || row.api || this.isLoggingIn(id)) return null;
+        if (!row || row.disabled || row.api || isIsolatedDir(row.dir, 'claude') || this.isLoggingIn(id)) return null;
         const lease = acquireAccountUse(this.db, claudeKey(id));
         if (!lease) return null;
         try {
@@ -660,7 +662,7 @@ export class Accounts {
 
   private probeAccount(id: string): AccountRecord | undefined {
     const row = this.availableAccount(id);
-    return row?.api ? undefined : row;
+    return !row || row.api || isIsolatedDir(row.dir, 'claude') ? undefined : row;
   }
 
   private observeResetProbe(id: string, generation?: number): void {
@@ -772,11 +774,12 @@ export class Accounts {
     excludeId?: string,
     opts?: { subscriptionOnly?: boolean },
   ): { id: string; dir: string | null } | null {
-    if (excludeId !== DEFAULT_ID && this.isDefaultVisible() && !this.deps.store.isAccountDisabled('claude', DEFAULT_ID)) {
+    if (!this.isolated && excludeId !== DEFAULT_ID && this.isDefaultVisible() && !this.deps.store.isAccountDisabled('claude', DEFAULT_ID)) {
       return { id: DEFAULT_ID, dir: null };
     }
     for (const a of this.s.list) {
       if (a.id === excludeId) continue;
+      if (this.isolated && !isIsolatedDir(a.dir, 'claude')) continue;
       if (this.deps.store.isAccountDisabled('claude', a.id)) continue;
       if (!fs.existsSync(a.dir)) continue;
       if (opts?.subscriptionOnly && this.isApi(a.id)) continue;
@@ -810,11 +813,17 @@ export class Accounts {
   /** 当前账号的配置目录（默认账号为 null）；default 不可见时回落到第一个可用账号，都没有时仍回 null */
   activeDir(): string | null {
     const id = this.activeId();
-    return id === DEFAULT_ID ? null : this.find(id)?.dir ?? null;
+    return !id || id === DEFAULT_ID ? null : this.find(id)?.dir ?? null;
   }
 
   activeId(): string {
     const id = this.s.active;
+    if (this.isolated) {
+      const found = id ? this.find(id) : undefined;
+      if (found && isIsolatedDir(found.dir, 'claude') && !this.deps.store.isAccountDisabled('claude', found.id)) return found.id;
+      // 虚拟机模式下没有独立账号时返回空串，绝不落回 default 或本机账号。
+      return this.firstUsableAccount()?.id ?? '';
+    }
     if (id && this.find(id) && !this.deps.store.isAccountDisabled('claude', id)) return id;
     return this.firstUsableAccount()?.id ?? DEFAULT_ID;
   }
@@ -822,6 +831,11 @@ export class Accounts {
   /** Claude 委派子代理当前选用的默认账号 id（账号不在时回落到第一个可用账号，都没有时退回 'default'） */
   subagentClaudeId(): string {
     const id = this.deps.store.state.delegateDefaultAccounts.claude;
+    if (this.isolated) {
+      const found = id ? this.find(id) : undefined;
+      if (found && isIsolatedDir(found.dir, 'claude') && !this.deps.store.isAccountDisabled('claude', found.id)) return found.id;
+      return this.firstUsableAccount(undefined, { subscriptionOnly: true })?.id ?? this.firstUsableAccount()?.id ?? '';
+    }
     if (id && this.has(id) && !this.deps.store.isAccountDisabled('claude', id)) return id;
     return this.firstUsableAccount(undefined, { subscriptionOnly: true })?.id ?? this.firstUsableAccount()?.id ?? DEFAULT_ID;
   }
@@ -951,7 +965,7 @@ export class Accounts {
       login: { status: loggedIn ? 'loggedIn' : 'loggedOut',
         ...(info.loggedIn || !verified ? { expiresAt: info.loginExpiresAt } : {}) },
     } });
-    if (!fresh.api && (loggedIn || previous?.resetProbe)) {
+    if (!fresh.api && !isIsolatedDir(dir, 'claude') && (loggedIn || previous?.resetProbe)) {
       const enabled = readResetProbeEnabled(dir ?? baseClaudeHome());
       const status = changedIdentity
         ? { enabled, state: 'idle' as const, window: '5h' as const }
@@ -1174,6 +1188,7 @@ export class Accounts {
     const mainDir = accountId === DEFAULT_ID
       ? (this.isDefaultHidden() ? undefined : null)
       : this.dirFor(accountId);
+    if (isIsolatedDir(mainDir, 'claude')) return null;
     const row = this.record(accountId);
     if (!row || row.disabled || row.hiddenIdentity || mainDir === undefined || this.isLoggingIn(accountId)
       || (row.api && !this.resolveApi(accountId, mainDir))) return null;
@@ -1206,7 +1221,7 @@ export class Accounts {
    */
   syncSubagentBack(accountId: string, opts?: { silent?: boolean }): boolean {
     const mainDir = this.dirFor(accountId);
-    if (mainDir === undefined) return false;
+    if (mainDir === undefined || isIsolatedDir(mainDir, 'claude')) return false;
     if (this.isLoggingIn(accountId)) return false;
     try {
       const wrote = syncSubagentToMain(accountId, mainDir, this.deps.subagentSpace);
@@ -1472,7 +1487,7 @@ export class Accounts {
         if (e.id === apiDef) e.delegateDefault = true;
       } else {
         if (e.id === claudeDef) e.delegateDefault = true;
-        if (e.loggedIn) e.resetProbe = this.resetProbe.statusOf(e.id);
+        if (e.loggedIn && !isIsolatedDir(this.dirFor(e.id), 'claude')) e.resetProbe = this.resetProbe.statusOf(e.id);
       }
       const lt = this.lastTests.get(e.id);
       if (lt) e.lastTest = { ...lt };
@@ -1603,6 +1618,7 @@ export class Accounts {
     const members = this.apiGroupMembers(tag);
     const options = new Set<string>();
     await mapLimited(members, 4, async (m) => {
+      if (isIsolatedDir(m.dir, 'claude')) return;
       try {
         const src = this.modelMapSourceOf(m.cfg);
         const list = src ? await src.list(m.id) : (await this.modelList({ id: m.id })).models;
@@ -1648,9 +1664,10 @@ export class Accounts {
 
   /** 为新 Kiro 账号分配并准备目录（建共享链接与 MCP 同步） */
   allocateKiroDir(): { id: string; dir: string } {
+    if (this.isolated) throw new HttpError(409, '桥接账号不能在虚拟机里使用');
     const id = this.newAccountId(accountsRoot());
     const dir = path.join(accountsRoot(), id);
-    if (this.isolated || isIsolatedDir(dir, 'claude')) {
+    if (isIsolatedDir(dir, 'claude')) {
       fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
       return { id, dir };
     }
@@ -1682,6 +1699,7 @@ export class Accounts {
    */
   addCodeBuddyMain(codebuddyAccountId: string, label: string, apiKey: string, models: ApiModelMap): Promise<string> {
     return this.serial(async () => {
+      if (this.isolated) throw new HttpError(409, '桥接账号不能在虚拟机里使用');
       const source = this.codeBuddySource(codebuddyAccountId);
       if (!source) throw new HttpError(409, 'CodeBuddy 来源账号不可用');
       const base = this.deps.codebuddyBaseUrl?.();
@@ -1817,7 +1835,8 @@ export class Accounts {
 
   /** 映射表下拉用：来源信息 + 可选模型 id */
   async modelMapOptions(id: string): Promise<ModelMapOptions> {
-    const { source } = this.modelMapTarget(id);
+    const { dir, source } = this.modelMapTarget(id);
+    if (isIsolatedDir(dir, 'claude')) throw new HttpError(400, '虚拟机模式下请手动填写模型');
     return { source: { label: source.label, autoUpdates: source.autoUpdates }, models: await source.list(id) };
   }
 
@@ -1827,7 +1846,7 @@ export class Accounts {
    * 有执行中的会话就拒绝；空闲的进程先停掉（环境变量还是旧映射）。
    */
   async saveModelMap(id: string, models: unknown): Promise<void> {
-    const source = await this.serial(async () => {
+    const { dir, source } = await this.serial(async () => {
       const { dir, source } = this.modelMapTarget(id);
       const map = models === null ? null : normalizeModelMap(models);
       if (models !== null && !map) throw new HttpError(400, '模型映射是空的；要回到自动或默认映射请用「恢复自动」「恢复默认」按钮');
@@ -1842,9 +1861,9 @@ export class Accounts {
       const { modelsCustom: _drop, models: _old, ...rest } = row.api;
       this.db.write([{ op: 'api', key: claudeKey(id), config: map ? { ...rest, models: map, modelsCustom: true } : rest }]);
       this.notifyChange({ reset: id, notify: 'refresh' });
-      return source;
+      return { dir, source };
     });
-    if (models === null) await source.restore(id);
+    if (models === null && !isIsolatedDir(dir, 'claude')) await source.restore(id);
   }
 
   /** 把账号的模型映射换成 map（不设自定义标记）：来源「恢复默认」时用 */
@@ -1915,6 +1934,9 @@ export class Accounts {
   /** 兼容端点的每次尝试都检查原代次，不允许携带认证头跟随重定向。 */
   async modelList(opts: ApiTargetInput & { id?: unknown }): Promise<ApiModelListing> {
     const account = opts.id == null ? undefined : this.editableApi(opts.id);
+    if ((account && isIsolatedDir(account.dir, 'claude')) || (!account && this.isolated)) {
+      throw new HttpError(400, '虚拟机模式下请手动填写模型');
+    }
     const cfg = apiTarget(opts, account?.old);
     const valid = () => !account || this.current(account.id, account.generation);
     try {
@@ -2438,7 +2460,7 @@ export class Accounts {
     // 重新登录：凭据变了，该账号的信息与额度要重取；下次启动子代理时会同步新凭据
     if (job.target) {
       this.clearStatus(id);
-      if (!this.deps.store.isAccountDisabled('claude', id) && readResetProbeEnabled(job.dir)) this.resetProbe.setEnabled(id, true);
+      if (!isIsolatedDir(job.dir, 'claude') && !this.deps.store.isAccountDisabled('claude', id) && readResetProbeEnabled(job.dir)) this.resetProbe.setEnabled(id, true);
       if (this.subagentClaudeError && job.target === this.subagentClaudeId()) this.subagentClaudeError = null;
       this.notifyChange({ reset: job.target });
     }
@@ -2473,6 +2495,7 @@ export class Accounts {
     if (this.disposed) throw new HttpError(409, '服务已关闭');
     const row = this.record(id);
     if (!row || row.hiddenIdentity) throw new HttpError(404, '账号不存在');
+    if (isIsolatedDir(row.dir, 'claude')) throw new HttpError(400, '虚拟机里的账号暂不支持');
     if (row.api) throw new HttpError(400, '只有 Claude 订阅账号支持重置探测');
     if (this.probeAccount(id)?.generation !== row.generation) throw new HttpError(409, '账号当前不可用');
     const dir = id === DEFAULT_ID ? null : row.dir;
@@ -2513,15 +2536,23 @@ export class Accounts {
       } else if (!apiCfg && (readApiConfig(dir) || !localInfo(dir).loggedIn)) {
         throw new HttpError(400, '该账号还没有登录');
       }
-      const claudePath = this.resolveClaudeFn();
-      if (!claudePath) throw new HttpError(503, '没有安装 Claude CLI');
-      const res = await this.execTestAccount(claudePath, id, dir, apiCfg, row.generation, proc => {
-        closed = new Promise<void>(resolve => proc.once('close', () => resolve()));
-      });
+      let res: AccountTestResult & { usage?: UsageInfo | null };
+      if (isIsolatedDir(dir, 'claude')) {
+        const chosenModel = pickClaudeTestModel({ cliModels: null, apiMap: apiCfg?.models ?? null, isSubscription: !apiCfg });
+        res = this.deps.vmTestAccount
+          ? await this.deps.vmTestAccount({ id, model: chosenModel, prompt: TEST_PROMPT, timeoutMs: this.testTimeoutMs })
+          : { ok: false, model: chosenModel ?? '', ms: 0, error: '虚拟机不可用，无法测试该账号' };
+      } else {
+        const claudePath = this.resolveClaudeFn();
+        if (!claudePath) throw new HttpError(503, '没有安装 Claude CLI');
+        res = await this.execTestAccount(claudePath, id, dir, apiCfg, row.generation, proc => {
+          closed = new Promise<void>(resolve => proc.once('close', () => resolve()));
+        });
+      }
       if (this.current(id, row.generation)) {
         const at = this.now();
         const lastTest = toLastTest(res, at);
-        if (manual && !apiCfg && !row.disabled) this.resetProbe.noteManualTest(id, res);
+        if (manual && !apiCfg && !row.disabled && !isIsolatedDir(dir, 'claude')) this.resetProbe.noteManualTest(id, res);
         else this.notifyChange({ notify: 'refresh' });
         if (this.current(id, row.generation)) {
           this.db.write([{ op: 'observe', key, generation: row.generation, value: {

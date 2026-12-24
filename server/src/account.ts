@@ -3,6 +3,7 @@
 import { execFile } from 'node:child_process';
 import fs from 'node:fs';
 import type { Account } from '@cosyee/shared';
+import { isIsolatedDir } from './accounts/isolated.js';
 import { claudeEnv, resolveClaude, spawnSpec } from './claude/bin.js';
 import { activeConfigDir, claudeJsonPath } from './paths.js';
 
@@ -52,7 +53,8 @@ export async function readClaudeJsonAsync(dir: string | null = activeConfigDir()
   }
 }
 
-function runAuthStatus(dir: string | null | undefined): Promise<Record<string, unknown> | null> {
+export function runAuthStatus(dir: string | null | undefined): Promise<Record<string, unknown> | null> {
+  if (isIsolatedDir(dir === undefined ? activeConfigDir() : dir, 'claude')) return Promise.resolve(null);
   return new Promise((resolve) => {
     const spec = spawnSpec(resolveClaude(), ['auth', 'status']);
     try {

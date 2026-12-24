@@ -35,6 +35,8 @@ interface AccountServiceDeps {
   scheduler: AccountCollectorDeps['scheduler'];
   broadcast(message: AccountDeltaMessage): void;
   onPublished?(): void;
+  /** 仅在 Claude 账号增删、登录态或启停变化时触发；额度采样等高频观测不触发。 */
+  onClaudeAccountsChanged?(): void;
   running(key: AccountKey): number;
   occupied(key: AccountKey): boolean;
   families(): AccountFamilyStates;
@@ -46,7 +48,7 @@ interface AccountServiceDeps {
       observeStatus(id: string, generation: number, signal: AbortSignal): Promise<boolean>;
     };
   };
-  usage(id: string, dir: string | null, signal: AbortSignal): Promise<UsageInfo | null>;
+  usage(id: string, dir: string | null, signal: AbortSignal, manual?: boolean): Promise<UsageInfo | null>;
   balance(id: string, dir: string, signal: AbortSignal): Promise<KiroBalance | null>;
   record(id: string, sample: Sample, at: number): void;
   cleanupKiro(id: string, dir: string, recheck: () => void): Promise<'clean' | 'retry'>;
@@ -69,12 +71,22 @@ type Target = Pick<AccountRecord, 'family' | 'id' | 'generation' | 'disabled' | 
 };
 type Sample = { kind: 'claude'; info: UsageInfo } | { kind: 'kiro'; info: KiroBalance };
 
+// 仅追踪影响 Claude 委派可用性的字段，排除额度采样、探针和改名等高频或无关变更。
+function claudeAvailabilitySig(row: AccountRecord): string | null {
+  if (row.removedAt !== null) return null;
+  const login = row.observation?.login.status ?? '';
+  const api = row.api?.kind ?? '';
+  const hidden = row.hiddenIdentity ? '1' : '0';
+  return `${row.generation}|${row.disabled ? '1' : '0'}|${login}|${api}|${hidden}`;
+}
+
 /** HTTP 读只走内存；数据库通知同步生成唯一的回执与广播，采集不依赖旧列表通知。 */
 export class AccountService implements AccountSnapshots {
   private index?: AccountSnapshotIndex;
   private version = 0;
   private readonly history: AccountDelta[] = [];
   private readonly targets = new Map<string, Target>();
+  private readonly claudeSigs = new Map<string, string>();
   private readonly collector: AccountCollector;
   private readonly unsubscribe: () => void;
   private retry?: NodeJS.Timeout;
@@ -88,7 +100,7 @@ export class AccountService implements AccountSnapshots {
   private readonly receipts = new WeakMap<Promise<boolean>, Promise<boolean>>();
   private seedTask?: NodeJS.Immediate;
   private readonly removedNames = new Map<string, string>();
-  private readonly pending = new Map<string, { generation: number; controller: AbortController; result: Promise<Sample | null> }>();
+  private readonly pending = new Map<string, { generation: number; manual: boolean; controller: AbortController; result: Promise<Sample | null> }>();
   readonly purge: AccountSnapshots['purge'];
 
   constructor(private readonly deps: AccountServiceDeps) {
@@ -307,7 +319,11 @@ export class AccountService implements AccountSnapshots {
       if (!manual && o.quota.status === 'ok' && Date.now() - o.quota.fetchedAt < 180_000) {
         return family !== 'claude' || !!row.api || this.subscriptionCurrent(row);
       }
-      if (family === 'claude') return !!await this.sample(row, signal);
+      if (family === 'claude') {
+        const sampled = await this.sample(row, signal, manual);
+        // 虚拟机独立账号未绑定节点或虚拟机未运行时取不到属常态，返回 true 避免采集器进入失败退避。
+        return isIsolatedDir(row.dir, 'claude') ? true : !!sampled;
+      }
       const source = sources[family];
       if (!source.supportsSnapshotRefresh(id)) return observed;
       if (!current() || !await source.refreshSnapshot(id, generation, signal)) return false;
@@ -361,6 +377,8 @@ export class AccountService implements AccountSnapshots {
     const data = this.deps.db.snapshot(true);
     const index = new AccountSnapshotIndex(data, this.deps);
     const previous = new Set(this.targets.keys());
+    const prevClaude = initial ? null : new Map(this.claudeSigs);
+    this.claudeSigs.clear();
     this.removedNames.clear();
     if (data.accounts.some(row => row.removedAt !== null)) {
       for (const row of index.snapshot().removed) this.removedNames.set(token(row), row.label);
@@ -371,6 +389,10 @@ export class AccountService implements AccountSnapshots {
     for (const row of data.accounts) {
       previous.delete(token(row));
       this.track(row, initial);
+      if (row.family === 'claude') {
+        const sig = claudeAvailabilitySig(row);
+        if (sig !== null) this.claudeSigs.set(row.id, sig);
+      }
     }
     for (const tag of previous) {
       const key = this.targets.get(tag)!;
@@ -380,6 +402,19 @@ export class AccountService implements AccountSnapshots {
     }
     this.scheduleSeeds();
     clearTimeout(this.retry);
+    if (prevClaude && !this.stopped) {
+      let changed = prevClaude.size !== this.claudeSigs.size;
+      if (!changed) {
+        for (const [id, sig] of this.claudeSigs) {
+          if (prevClaude.get(id) !== sig) { changed = true; break; }
+        }
+      }
+      if (changed) this.notifyClaudeAccountsChanged();
+    }
+  }
+
+  private notifyClaudeAccountsChanged() {
+    try { this.deps.onClaudeAccountsChanged?.(); } catch { console.error('[accounts] Claude 委派账号通知失败'); }
   }
 
   private publish(delta: AccountDelta) {
@@ -403,8 +438,18 @@ export class AccountService implements AccountSnapshots {
       this.history.push(delta);
       for (const key of delta.removedRemovals ?? []) this.removedNames.delete(token(key));
       for (const row of delta.removedUpserts ?? []) this.removedNames.set(token(row), row.label);
-      for (const row of changed.accounts) this.track(row);
+      let claudeChanged = false;
+      for (const row of changed.accounts) {
+        this.track(row);
+        if (row.family !== 'claude') continue;
+        const prev = this.claudeSigs.get(row.id) ?? null;
+        const next = claudeAvailabilitySig(row);
+        if (next === null) this.claudeSigs.delete(row.id);
+        else this.claudeSigs.set(row.id, next);
+        if (prev !== next) claudeChanged = true;
+      }
       this.publish(structuredClone(delta));
+      if (claudeChanged && !this.stopped) this.notifyClaudeAccountsChanged();
     } catch {
       console.error('[accounts] 账号增量同步失败，重建快照');
       this.recover(event.revision);
@@ -524,7 +569,7 @@ export class AccountService implements AccountSnapshots {
   async usage(id: string): Promise<UsageInfo | null> {
     const row = this.current(id);
     if (!row || row.api) return null;
-    const result = await this.sample(row);
+    const result = await this.sample(row, undefined, true);
     if (result?.kind !== 'claude') return null;
     const current = this.current(id, row.generation);
     return current && this.subscriptionCurrent(current) ? result.info : null;
@@ -544,13 +589,13 @@ export class AccountService implements AccountSnapshots {
       value: { at: info.at, quota: { kind: 'claude', info } } }]);
   }
 
-  private sample(row: AccountRecord, signal?: AbortSignal): Promise<Sample | null> {
+  private sample(row: AccountRecord, signal?: AbortSignal, manual = false): Promise<Sample | null> {
     const { id, generation } = row;
     if (signal?.aborted || !this.available()) return Promise.resolve(null);
     // 必须先核对当前公开身份，再复用同代的在途请求。Kiro 只采自己的余额。
     if (row.api ? row.api.kind !== 'kiro' : !this.subscriptionCurrent(row)) return Promise.resolve(null);
     const old = this.pending.get(id);
-    if (old?.generation === generation && !old.controller.signal.aborted) return old.result;
+    if (old?.generation === generation && !old.controller.signal.aborted && (!manual || old.manual)) return old.result;
     // 调度采集已持有租约；直接用量、轮末余额独立持有。pending 只负责单飞，不代表占用。
     const lease = signal ? null : acquireAccountUse(this.deps.db, row, 'collection');
     if (!signal && !lease) return Promise.resolve(null);
@@ -558,29 +603,33 @@ export class AccountService implements AccountSnapshots {
     const controller = new AbortController();
     const cancel = () => controller.abort();
     signal?.addEventListener('abort', cancel, { once: true });
-    const result = this.fetch(row, controller.signal).finally(() => {
+    const result = this.fetch(row, controller.signal, manual).finally(() => {
       signal?.removeEventListener('abort', cancel);
       lease?.release();
       if (this.pending.get(id)?.result === result) this.pending.delete(id);
     });
-    this.pending.set(id, { generation, controller, result });
+    this.pending.set(id, { generation, manual, controller, result });
     return result;
   }
 
-  private async fetch(row: AccountRecord, signal: AbortSignal): Promise<Sample | null> {
+  private async fetch(row: AccountRecord, signal: AbortSignal, manual: boolean): Promise<Sample | null> {
     const { id, generation } = row;
     const started = Date.now();
+    const isolated = isIsolatedDir(row.dir, 'claude');
     let quota: Sample | undefined;
     try {
       if (row.api?.kind === 'kiro') {
-        const info = row.dir && await this.deps.balance(id, row.dir, signal);
-        if (info) quota = { kind: 'kiro', info };
+        if (!isolated) {
+          const info = row.dir && await this.deps.balance(id, row.dir, signal);
+          if (info) quota = { kind: 'kiro', info };
+        }
       } else {
-        const info = await this.deps.usage(id, id === 'default' ? null : row.dir, signal);
+        const info = await this.deps.usage(id, id === 'default' ? null : row.dir, signal, manual);
         if (info && info.at >= started) quota = { kind: 'claude', info };
       }
     } catch { /* 服务商异常只记录失败，保留原值。 */ }
     if (signal?.aborted) return null;
+    if (!quota && isolated) return null;
     const current = this.current(id, generation);
     if (!current || (current.observation?.quota.checkedAt ?? -1) >= started) return null;
     if (row.api ? current.api?.kind !== 'kiro' : !this.subscriptionCurrent(current)) return null;

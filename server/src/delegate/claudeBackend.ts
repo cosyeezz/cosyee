@@ -27,6 +27,7 @@ import {
   type SubagentAvailability,
 } from '@cosyee/shared';
 import { type ApiConfig, readApiConfig } from '../accounts/api-config.js';
+import { isIsolatedDir } from '../accounts/isolated.js';
 import { DEFAULT_ID } from '../accounts/index.js';
 import { apiFlagEnv, claudeEnv, credStorageDirFor, findClaude, killTree, removePrivateSettings, spawnSpec, writePrivateSettings, watchProxyChild } from '../claude/bin.js';
 import { delegateEnv, delegateMeta, isBackendDirect, PROXY_VARS } from '../proxy/env.js';
@@ -685,6 +686,12 @@ export class ClaudeBackend implements DelegateBackend {
   ): SubagentAccountContext {
     const isResume = !!(o.sessionId && o.accountId);
     const targetId = isResume ? o.accountId! : (o.routeAccountId ?? this.subagentAccountIdFn?.() ?? o.account?.id ?? DEFAULT_ID);
+    const rejectIsolated = (ctx: SubagentAccountContext): SubagentAccountContext => {
+      if (isIsolatedDir(ctx.dir, 'claude') || isIsolatedDir(ctx.mainDir, 'claude')) {
+        throw new BackendError('这个账号只能在虚拟机里使用', o.sessionId, ctx.id);
+      }
+      return ctx;
+    };
 
     if (this.prepareAccountFn) {
       let prepared: SubagentAccountContext | null;
@@ -700,15 +707,15 @@ export class ClaudeBackend implements DelegateBackend {
           targetId,
         );
       }
-      return prepared;
+      return rejectIsolated(prepared);
     }
 
     if (isResume) {
-      if (o.account && o.account.id === targetId) return { id: o.account.id, dir: o.account.dir, mainDir: o.account.dir };
+      if (o.account && o.account.id === targetId) return rejectIsolated({ id: o.account.id, dir: o.account.dir, mainDir: o.account.dir });
       if (this.resolveAccountFn) {
         const found = this.resolveAccountFn(targetId);
         if (!found) throw new BackendError('创建这个委派会话的账号已移除，请新建委派', o.sessionId, targetId);
-        return { id: found.id, dir: found.dir, mainDir: found.dir };
+        return rejectIsolated({ id: found.id, dir: found.dir, mainDir: found.dir });
       }
       if (targetId === DEFAULT_ID) return { id: DEFAULT_ID, dir: null, mainDir: null };
       throw new BackendError('创建这个委派会话的账号已移除，请新建委派', o.sessionId, targetId);
@@ -716,10 +723,10 @@ export class ClaudeBackend implements DelegateBackend {
     if (o.routeAccountId !== undefined && o.routeAccountId !== o.account?.id) {
       const found = this.resolveAccountFn?.(o.routeAccountId) ?? (o.routeAccountId === DEFAULT_ID ? { id: DEFAULT_ID, dir: null } : null);
       if (!found) throw new BackendError('子代理账号不存在，请在子代理设置里重新选择', undefined, o.routeAccountId);
-      return { id: found.id, dir: found.dir, mainDir: found.dir };
+      return rejectIsolated({ id: found.id, dir: found.dir, mainDir: found.dir });
     }
     const base = o.account ?? { id: DEFAULT_ID, dir: null };
-    return { id: base.id, dir: base.dir, mainDir: base.dir };
+    return rejectIsolated({ id: base.id, dir: base.dir, mainDir: base.dir });
   }
 
   accountAvailability(accountId: string): SubagentAvailability {

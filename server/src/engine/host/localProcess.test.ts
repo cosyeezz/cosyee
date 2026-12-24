@@ -1,5 +1,21 @@
-import { expect, it } from 'vitest';
-import { acpEnvironment } from './localProcess.js';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { afterEach, expect, it } from 'vitest';
+import { isolatedAccountsRoot } from '../../accounts/isolated.js';
+import { claudeLaunch } from '../adapters/claude/cli.js';
+import { EngineFault } from '../contract.js';
+import { acpEnvironment, localSpawn } from './localProcess.js';
+
+let prevHome: string | undefined;
+let tmp: string | undefined;
+
+afterEach(() => {
+  if (prevHome === undefined) delete process.env.COSYEE_HOME;
+  else process.env.COSYEE_HOME = prevHome;
+  if (tmp) fs.rmSync(tmp, { recursive: true, force: true });
+  tmp = undefined;
+});
 
 it('四家本机驱动只继承系统环境，覆盖和删除忽略变量名大小写', () => {
   const base = {
@@ -12,4 +28,41 @@ it('四家本机驱动只继承系统环境，覆盖和删除忽略变量名大�
     .toEqual({ Path: 'bin', TEMP: 'scratch', HOME: 'current', KIRO_API_KEY: 'selected' });
   expect(base.Home).toBe('old');
   expect(base.Kiro_Api_Key).toBe('other');
+});
+
+it('localSpawn 的 claude 分支拒绝独立目录，直接抛 ACCOUNT_UNAVAILABLE 且不启动进程', () => {
+  prevHome = process.env.COSYEE_HOME;
+  tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'cosyee-localproc-iso-'));
+  process.env.COSYEE_HOME = tmp;
+  const isoDir = path.join(isolatedAccountsRoot('claude'), 'iso1');
+  fs.mkdirSync(isoDir, { recursive: true });
+
+  const spawnFn = localSpawn(
+    {
+      accounts: {
+        dirFor: (id: string) => (id === 'iso1' ? isoDir : undefined),
+        listAsync: async () => ({ list: [], login: null }),
+        activeId: () => '',
+        subagentClaudeId: () => '',
+        sessionAccountState: (id: string) => ({ id, missing: false }),
+        resolveApi: () => null,
+      },
+      codexAccounts: { list: () => ({ list: [], login: null, installed: false }), accountFor: () => null },
+      createAppTools: (() => ({})) as never,
+    },
+    () => undefined,
+  );
+
+  let caught: unknown;
+  try {
+    spawnFn('claude', ['--version'], {
+      cwd: tmp,
+      [claudeLaunch]: { account: { accountId: 'iso1', home: isoDir } },
+    } as never);
+  } catch (e) {
+    caught = e;
+  }
+  expect(caught).toBeInstanceOf(EngineFault);
+  expect((caught as EngineFault).code).toBe('ACCOUNT_UNAVAILABLE');
+  expect((caught as EngineFault).message).toContain('这个账号只能在虚拟机里使用');
 });

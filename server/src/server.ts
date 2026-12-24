@@ -38,6 +38,7 @@ import { CodexAccounts } from './accounts/codex.js';
 import { PiAccounts } from './accounts/pi.js';
 import { Accounts, DEFAULT_ID } from './accounts/index.js';
 import { isIsolatedDir } from './accounts/isolated.js';
+import { claudeCliInstalledForSubagents, filterSubagentAccountsForMode, subagentUnavailableReason } from './accounts/subagent-accounts.js';
 import { isLegacyKiro } from './accounts/api-config.js';
 import { AccountService } from './accounts/account-service.js';
 import { acquireAccountUse, assertAccountAvailable } from './accounts/account-purge.js';
@@ -173,8 +174,8 @@ import { ToolProfiles } from './toolProfiles.js';
 import { ToolStatsStore } from './toolStats.js';
 import { CompactStatsStore } from './compactStats.js';
 import { DotState } from './state.js';
-import { UsageProvider, fetchUsage, fetchAgyUsage, parseCodexUsage } from './usage.js';
-import { CliModelProbes, CliModelsDisk, CliModelsProvider, fetchCliModels, type FetchedModels } from './cliModels.js';
+import { UsageProvider, fetchUsage, fetchAgyUsage, parseCodexUsage, fetchIsolatedClaudeQuota, type VmClaudeQuotaBridge } from './usage.js';
+import { CliModelProbes, CliModelsDisk, CliModelsProvider, fetchCliModels, fetchIsolatedClaudeModels, type FetchedModels, type VmClaudeModelsBridge } from './cliModels.js';
 import { HttpError, MAX_PLAN_SESSIONS, StateStore, Workspaces } from './workspaces.js';
 import { setDelegateTuning } from './delegate/tuning.js';
 import { Speech } from './speech/index.js';
@@ -186,7 +187,7 @@ import { setUserAssetsRoot, syncStartupAssets } from './evolve/userAssets.js';
 import { setWorkspaceSource } from './evolve/roots.js';
 import { EvolveService } from './evolve/service.js';
 import { createClaudeOneShot, type OneShotModelFn, type ClaudeOneShotDeps } from './evolve/triggerEval.js';
-import { createEngineRunnerFactory, type TranslateRunnerFactory, type TextRouteStep } from './engine/host/oneshotRunner.js';
+import { createEngineRunnerFactory, runVmClaudeTest, type TranslateRunnerFactory, type TextRouteStep } from './engine/host/oneshotRunner.js';
 import { createScheduledAgent } from './engine/host/automation.js';
 import { createLegacySessionPort } from './engine/host/legacySession.js';
 import { createLegacyAgent } from './scheduler/legacySession.js';
@@ -756,7 +757,12 @@ async function assembleServer(
   const subagentProcesses = new Map<string, number>();
   const spawnSubagent = ((command: string, args: readonly string[], options: SpawnOptions) => {
     const dir = options.env?.CLAUDE_CONFIG_DIR;
+    const credDir = options.env?.CLAUDE_SECURESTORAGE_CONFIG_DIR;
     const id = dir && path.basename(dir);
+    if (isIsolatedDir(dir, 'claude') || isIsolatedDir(credDir, 'claude')
+      || (id && isIsolatedDir(accounts?.dirFor(id), 'claude'))) {
+      throw new HttpError(409, '这个账号只能在虚拟机里使用');
+    }
     const lease = id && pathKey(dir) === pathKey(subagentAccountDir(id)) && useAccount({ family: 'claude', id });
     if (!lease) throw new HttpError(409, 'Claude 账号配置不可用');
     try {
@@ -1052,7 +1058,7 @@ async function assembleServer(
   const subagentStateAccounts = () => ({
     accounts: publicAccounts && accountsOpen() ? publicAccounts() : [],
     unavailableReason: (id: DelegateBackendId) => publicAccounts && accountsOpen()
-      ? environment[id].unavailableReason : '账号状态暂不可用',
+      ? subagentUnavailableReason(id, vmMode, environment[id].unavailableReason) : '账号状态暂不可用',
   });
   const delegateAccountsForGroup = (group: DelegateAccountGroup): SubagentAccountOption[] => {
     if (!routesReady() || !accounts) return [];
@@ -1060,6 +1066,7 @@ async function assembleServer(
     if (group === 'claude' || group === 'api' || group === 'kiro') {
       for (const a of accounts.list().list) {
         if (!a.loggedIn || store.isAccountDisabled('claude', a.id)) continue;
+        if (vmMode && !isIsolatedDir(accounts.dirFor(a.id), 'claude')) continue;
         const e = a as { api?: unknown; kiro?: unknown };
         const g: DelegateAccountGroup = e.kiro ? 'kiro' : e.api ? 'api' : 'claude';
         if (g === group) {
@@ -1116,6 +1123,7 @@ async function assembleServer(
     const out: SubagentAccountOption[] = [];
     for (const a of accounts.list().list) {
       if (!a.loggedIn || store.isAccountDisabled('claude', a.id)) continue;
+      if (vmMode && !isIsolatedDir(accounts.dirFor(a.id), 'claude')) continue;
       const e = a as { api?: unknown; kiro?: unknown };
       out.push({ backend: 'claude', id: a.id, label: a.label || a.name || (a.isDefault ? '默认账号' : a.id), group: e.kiro ? 'kiro' : e.api ? 'api' : 'claude' });
     }
@@ -1158,7 +1166,7 @@ async function assembleServer(
           return pin === undefined ? ids : ids.filter(id => id === pin);
         },
         executionGeneration: (backend, id) => executionGeneration(backend as DelegateBackendId, id),
-        cliInstalled: b => b === 'claude' ? !!claudeOneShotDeps.claudePath()
+        cliInstalled: b => b === 'claude' ? (vmMode || !!claudeOneShotDeps.claudePath())
           : b === 'codex' ? !!resolveCodexInfo() : b === 'pi' ? !!resolvePiInfo() : undefined,
         accountKind: (b, id) => isDelegateBackendId(b) ? textAccountKind(b, id) : undefined,
       });
@@ -1296,6 +1304,7 @@ async function assembleServer(
     waiting('dsh', 'DSH', (dshAccounts?.list({ probe: false }).list ?? []).map(a => ({ id: a.id, label: a.label || a.email || a.id })));
     return rows;
   };
+  const claudeListeners = new Set<() => void>();
   const codexListeners = new Set<() => void>();
   const adapterListeners = { agy: new Set<() => void>(), codebuddy: new Set<() => void>(),
     dsh: new Set<() => void>(), kirocli: new Set<() => void>() };
@@ -1330,6 +1339,7 @@ async function assembleServer(
       },
       installed: type => {
         if (!isDelegateBackendId(type)) return { available: false, reason: '引擎未注册' };
+        if (vmMode && type === 'claude') return { available: true };
         cliWatch.check(type);
         const { installed, version, unavailableReason } = environment[type];
         return { available: installed && !unavailableReason, reason: unavailableReason, cliVersion: version ?? undefined };
@@ -1341,6 +1351,7 @@ async function assembleServer(
         if (version) applyCli(type, true, version);
       },
       onEvent: (id, event) => engineUsage?.(id, event), routing: placement?.routing, piAdapter: localPi?.piAdapter ?? placement?.piAdapter,
+      watchClaudeAccounts(cb) { claudeListeners.add(cb); return () => { claudeListeners.delete(cb); }; },
       watchCodexAccounts(cb) { codexListeners.add(cb); return () => { codexListeners.delete(cb); }; },
       agy: agyAccounts ? { accounts: agyAccounts, watch: watchAdapter('agy') } : undefined,
       codebuddy: codebuddyAccounts ? { accounts: codebuddyAccounts, watch: watchAdapter('codebuddy') } : undefined,
@@ -1883,10 +1894,19 @@ async function assembleServer(
     if (!p) map.set(id, (p = make(dir)));
     return p;
   };
+  const vmRunning = async () => (await owned?.vm.status().catch(() => null))?.state === 'running';
+  const vmClaudeBridge: (VmClaudeQuotaBridge & VmClaudeModelsBridge) | undefined = vmMode && placement && dual ? {
+    namespaceOf: ref => placement.routing.bindings.namespaceOf(ref),
+    egressInfo: ref => placement.routing.bindings.info(ref),
+    vmRunning,
+    quota: async ref => (await dual.local.registry.get('claude')).quota(ref),
+    models: async ref => (await dual.local.registry.get('claude')).models({ account: ref }),
+  } : undefined;
   const activeAccount = () => accounts ? { id: accounts.activeId(), dir: accounts.activeDir() } : { id: DEFAULT_ID, dir: null };
   const account = {
     get: () => {
       const a = activeAccount();
+      if (!a.id) return Promise.resolve(null);
       // Kiro 账号：名字用备注名 / Kiro，套餐显示为 Kiro
       if (accounts?.isKiro(a.id)) return Promise.resolve({ name: accounts.displayName(a.id) ?? 'Kiro', plan: 'Kiro' });
       // API 账号没有 claude.ai 登录信息：名字用备注名 / 主机名，套餐显示为 API
@@ -1962,7 +1982,7 @@ async function assembleServer(
         return fetchUsageByMode(accountId, mode);
       }
       const a = session && isSafeId(session) && accounts ? accounts.resolve(session) : activeAccount();
-      if (accounts?.isApi(a.id)) return Promise.resolve(null);
+      if (!a.id || accounts?.isApi(a.id)) return Promise.resolve(null);
       return fetchUsageByMode(a.id, mode);
     },
   };
@@ -1992,6 +2012,14 @@ async function assembleServer(
         a = { id: accountId, dir };
       } else {
         a = session && isSafeId(session) && accounts ? accounts.resolve(session) : activeAccount();
+      }
+      if (!a.id) return null;
+      if (isIsolatedDir(a.dir, 'claude')) {
+        return providerFor(modelLists, () => new CliModelsProvider({
+          id: a.id,
+          fetcher: () => fetchIsolatedClaudeModels(vmClaudeBridge, a.id),
+          disk: modelsDisk,
+        }), a.id, a.dir).get(refresh);
       }
       // Kiro 账号：刷新时先从内置服务重新拉模型并写回映射（会触发账号重置），再取模型表；拉取失败保留旧映射
       if (refresh && accounts?.isKiro(a.id)) await kiro?.refreshModels(a.id).catch(() => false);
@@ -2058,6 +2086,18 @@ async function assembleServer(
         end: vmBrowser ? vmBrowser.beginLogin(accountId, label, loginId, page) : async () => {},
       }),
     } : undefined,
+    vmTestAccount: vmMode && placement && dual ? (testOpts) => runVmClaudeTest({
+      namespaceOf: ref => placement.routing.bindings.namespaceOf(ref),
+      vmRunning,
+      factory: accountId => createEngineRunnerFactory({
+        registry: dual.local.registry,
+        cwd: translateCwd,
+        candidates: () => [accountId],
+        executionGeneration: (backend, id) => executionGeneration(backend as DelegateBackendId, id),
+        cliInstalled: b => b === 'claude' ? true : undefined,
+        accountKind: (b, id) => isDelegateBackendId(b) ? textAccountKind(b, id) : undefined,
+      }),
+    }, testOpts) : undefined,
     running: claudeRunning,
     processes: (id) => !id ? 0 : mainCount('claude', id, true) + claudeDelegates(id)
       + acpPools.claude.reduce((n, pool) => n + Number(pool.hasAccountProcess(id)), 0),
@@ -2435,7 +2475,7 @@ async function assembleServer(
     if (!accountsOpen() || syncingCli.has(id)) return;
     syncingCli.add(id);
     try {
-      const installed = id === 'claude' ? !!(opts.claudePath ?? findClaude())
+      const installed = id === 'claude' ? claudeCliInstalledForSubagents(vmMode, !!(opts.claudePath ?? findClaude()))
         : id === 'kirocli' ? kirocliCli.installed() : sources[id].installed();
       // 更新成功后旧版本不再可信，等待下一次组件探测；普通 CLI 通知保留当代版本。
       applyCli(id, installed, installed && !updated ? environment[id].version : null);
@@ -2463,6 +2503,9 @@ async function assembleServer(
   const accountSnapshots: AccountService = new AccountService({
     db: accountDb, isOpen: accountsOpen, scheduler, sources, broadcast: msg => broadcastGlobal(msg),
     onPublished: notifySubagentAccounts,
+    onClaudeAccountsChanged: () => {
+      for (const cb of claudeListeners) cb();
+    },
     onUsageInvalid: id => usages.get(id)?.reset(),
     kiroRuntime: (id, generation) => ({
       ...kiro!.peekAccountState(id, generation), kirocliInstalled: environment.kirocli.installed,
@@ -2499,7 +2542,9 @@ async function assembleServer(
     },
     running,
     occupied,
-    usage: (_id, dir, signal) => fetchUsage(dir, signal),
+    usage: (id, dir, signal, manual = false) => isIsolatedDir(dir, 'claude')
+      ? fetchIsolatedClaudeQuota(vmClaudeBridge, id, manual, signal)
+      : fetchUsage(dir, signal),
     balance: async (id, dir, signal) => {
       // 旧 balance() 还会枚举全部凭据同步邮箱。这里只用同一 Admin 单账号余额入口，不启动服务。
       if (signal.aborted || !kiro!.proxy.isRunning() || kiro!.proxy.serviceState().proxy !== 'ready') return null;
@@ -2528,7 +2573,11 @@ async function assembleServer(
   publicModelSource = accountSnapshots.subagentModelSource.bind(accountSnapshots);
   cancelUsage = id => accountSnapshots.cancelUsage(id);
   notifyProjection = accountSnapshots.notifyProjection.bind(accountSnapshots);
-  publicAccounts = () => accountSnapshots.subagentAccounts(environment.kirocli.installed);
+  publicAccounts = () => filterSubagentAccountsForMode(
+    accountSnapshots.subagentAccounts(environment.kirocli.installed),
+    vmMode,
+    id => isIsolatedDir(accounts.dirFor(id), 'claude'),
+  );
   const previews = new Previews();
   const pricing = opts.pricing ?? new PricingService({ file: path.join(opts.stateFile ? path.dirname(opts.stateFile) : cosyeeHome(), 'pricing.json') });
   const books = await openUsageBooks({
@@ -2707,7 +2756,7 @@ async function assembleServer(
       const cached = components.peekInfo(id);
       if (!cached || cached.installed !== info.installed || cached.version !== info.version) return;
       // Claude 适配器以读到版本号判安装，读版本失败不能推翻明确的路径证据。
-      const installed = info.installed || (id === 'claude' && environment.claude.installed);
+      const installed = info.installed || (id === 'claude' && (vmMode || environment.claude.installed));
       cliWatch.accept(id);
       applyCli(id, installed, info.installed ? info.version : null);
     },

@@ -8,7 +8,9 @@ import { resolveAgy } from './delegate/agy.js';
 // 只下发 limits 里的百分比 / 重置时间 / 模型名，不含账号、花费、使用习惯等其它字段。
 import { execFile, spawn } from 'node:child_process';
 import os from 'node:os';
-import type { UsageInfo, UsageLimit, UsageSeverity } from '@cosyee/shared';
+import type { AccountRef, QuotaInfo, UsageInfo, UsageLimit, UsageSeverity } from '@cosyee/shared';
+import { isIsolatedDir } from './accounts/isolated.js';
+import { activeConfigDir } from './paths.js';
 import { LineSplitter } from './transcript.js';
 import { claudeEnv, resolveClaude, spawnSpec, watchProxyChild } from './claude/bin.js';
 import { proxyEnvValues } from './proxy/env.js';
@@ -76,9 +78,65 @@ export function parseUsage(r: Json | null | undefined, at = Date.now()): UsageIn
   return limits.length ? { limits, at } : null;
 }
 
+/** 引擎层的 QuotaInfo（虚拟机里采集的窗口）→ 界面通用的 UsageInfo；无有效窗口返回 null。 */
+export function quotaInfoToUsage(quota: QuotaInfo | null | undefined): UsageInfo | null {
+  if (!quota || !Array.isArray(quota.windows) || !quota.windows.length) return null;
+  const limits: UsageLimit[] = [];
+  for (const w of quota.windows) {
+    if (typeof w.usedPercent !== 'number' || !Number.isFinite(w.usedPercent)) continue;
+    const p = pct(w.usedPercent);
+    const resetsAt = typeof w.resetsAt === 'number' && Number.isFinite(w.resetsAt) ? w.resetsAt : null;
+    const base = { percent: p, severity: severity(null, p), resetsAt };
+    if (w.id === 'session' || w.id === 'five_hour') {
+      limits.push({ kind: 'session', ...base });
+    } else if (w.id === 'weekly_all' || w.id === 'seven_day') {
+      limits.push({ kind: 'weekly', ...base });
+    } else if (w.id.startsWith('weekly_scoped:') || w.id.startsWith('seven_day_')) {
+      const model = w.label || w.id.replace(/^(?:weekly_scoped:|seven_day_)/, '');
+      if (model) limits.push({ kind: 'scoped', ...base, model, allowance: null });
+    }
+  }
+  return limits.length ? { limits, at: quota.asOf } : null;
+}
+
+export interface VmClaudeQuotaBridge {
+  namespaceOf(ref: AccountRef): string | null | undefined;
+  egressInfo(ref: AccountRef): { mode: string; state: string };
+  vmRunning(): Promise<boolean>;
+  quota(ref: AccountRef): Promise<QuotaInfo | null>;
+}
+
+/**
+ * 独立 Claude 账号的虚拟机额度查询：
+ * - 没绑节点直接返回 null；
+ * - 定时采集（manual=false）只在出口已是 ok 时走虚拟机，绝不为此拉起出口或启动虚拟机；
+ * - 主动刷新（manual=true）允许拉起 idle 出口，但虚拟机未运行时仍返回 null。
+ */
+export async function fetchIsolatedClaudeQuota(
+  bridge: VmClaudeQuotaBridge | undefined,
+  accountId: string,
+  manual: boolean,
+  signal?: AbortSignal,
+): Promise<UsageInfo | null> {
+  if (!bridge || signal?.aborted) return null;
+  const ref: AccountRef = { machine: 'local', type: 'claude', accountId };
+  if (!bridge.namespaceOf(ref)) return null;
+  const egress = bridge.egressInfo(ref);
+  if (egress.mode !== 'proxy') return null;
+  if (manual ? egress.state !== 'ok' && egress.state !== 'idle' : egress.state !== 'ok') return null;
+  if (!(await bridge.vmRunning())) return null;
+  if (signal?.aborted) return null;
+  try {
+    return quotaInfoToUsage(await bridge.quota(ref));
+  } catch {
+    return null;
+  }
+}
+
 /** dir：账号的配置目录（null = 默认账号，不传 = 当前账号） */
 export function fetchUsage(dir?: string | null, signal?: AbortSignal): Promise<UsageInfo | null> {
   if (signal?.aborted) return Promise.resolve(null);
+  if (isIsolatedDir(dir === undefined ? activeConfigDir() : dir, 'claude')) return Promise.resolve(null);
   return new Promise((resolve) => {
     const args = ['-p', '--input-format', 'stream-json', '--output-format', 'stream-json', '--verbose', '--no-session-persistence'];
     const proxy = proxyEnvValues(getProxyRuntime());
