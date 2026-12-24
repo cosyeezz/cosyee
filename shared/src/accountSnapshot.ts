@@ -41,14 +41,15 @@ type Probe = Pick<ResetProbeStatus, 'enabled' | 'state' | 'window' | 'nextAt' | 
 type ClaudeRow = Pick<AccountEntry, 'name' | 'subscribedAt' | 'apiTag'> & {
   family: 'claude';
   api?: Pick<AccountApiInfo, 'authType' | 'followsGroup' | 'models'> & { origin: string | null };
-  kiro?: Pick<AccountKiroInfo, 'method' | 'email' | 'proxy' | 'credential' | 'lastCredential' | 'models' | 'modelsCustom' | 'kirocli' | 'kirocliDelegateDefault'> & {
+  kiro?: Pick<AccountKiroInfo, 'method' | 'email' | 'proxy' | 'credential' | 'lastCredential' | 'models' | 'modelsCustom' | 'kirocli' | 'kirocliDelegateDefault' | 'vm'> & {
     /** 只传固定展示文案；可用性未知时与 kirocli 一并省略。额度用完时仍可标记为可用。 */
     kirocliReason?:
       | typeof KIROCLI_NOT_INSTALLED
       | '旧版独立端口账号：重新登录后才能用于 Kiro CLI'
       | 'Kiro 账号凭据缺失'
       | 'Kiro 账号凭据已停用'
-      | '本月额度已用完';
+      | '本月额度已用完'
+      | '还没有登录';
   };
   codebuddy?: { accountId: string; loggedIn: boolean };
   modelMap?: Pick<AccountModelMapInfo, 'custom' | 'autoUpdates' | 'source' | 'followsGroup'>;

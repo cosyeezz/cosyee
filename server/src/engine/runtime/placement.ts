@@ -110,7 +110,7 @@ export class RuntimePlacement implements Placement {
   private async create(ref: AccountRef, target: PlacementTarget): Promise<Site> {
     const adapter = this.adapter(ref.type);
     const site = await adapter.site(ref.accountId, target.mode === 'host' ? 'host' : 'sandbox');
-    const account = { accountId: ref.accountId, home: site.home, env: site.env, unset: site.unset };
+    const account = { accountId: ref.accountId, home: site.home, env: site.env, unset: site.unset, ...(site.auth && { auth: site.auth }) };
     if (target.mode === 'vm') {
       const sandbox = this.options.sandbox!;
       const install = await adapter.guestInstall();

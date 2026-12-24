@@ -19,6 +19,8 @@ export interface Account {
   loginId?: string;
   kiroId?: string;
   loopback?: number[];
+  /** 在虚拟机里登录的账号，登录信息在 home 里 */
+  vm?: true;
 }
 
 export interface AcpAccountInfo extends EngineAccountInfo {
@@ -56,10 +58,11 @@ export function adapter(type: Family, label: string, optional: OptionalCap[], o:
   const caps = [...REQUIRED_CAPS, ...optional, ...(o.quota ? ['quota'] : [])];
   if (hasLogin && !caps.includes('login')) caps.push('login');
   const declaredCaps = caps.filter((id, i) => caps.indexOf(id) === i && (id !== 'login' || hasLogin));
-  async function account(id: string) {
+  async function account(id: string, login = false) {
     const a = (await o.accounts()).find(a => a.id === id);
     if (!a) throw fault('ACCOUNT_NOT_FOUND', '找不到指定账号');
-    if (a.state !== 'ready') throw fault('ACCOUNT_UNAVAILABLE', '指定账号不可用');
+    // 登录命令要在账号自己的沙箱里运行，所以还没登录的虚拟机账号也能取到位置
+    if (a.state !== 'ready' && !(login && a.vm && a.state === 'auth-required')) throw fault('ACCOUNT_UNAVAILABLE', '指定账号不可用');
     if (!path.isAbsolute(a.home)) throw fault('ACCOUNT_UNAVAILABLE', '账号目录无效');
     if (type !== 'kirocli') await access(a.home).catch(() => { throw fault('ACCOUNT_UNAVAILABLE', '账号目录不可用'); });
     return a;
@@ -92,7 +95,7 @@ export function adapter(type: Family, label: string, optional: OptionalCap[], o:
     },
     watchAccounts: o.watchAccounts,
     async site(id, where) {
-      const a = await account(id);
+      const a = await account(id, where === 'sandbox');
       const site = makeSite(a, where === 'sandbox');
       site.unset = unsetIdentity();
       if (where === 'sandbox' && a.loopback?.length) site.loopback = a.loopback;

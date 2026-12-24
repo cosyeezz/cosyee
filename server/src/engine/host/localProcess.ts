@@ -93,6 +93,9 @@ export function localSpawn(o: LocalDualOptions, lookup: (id: string) => LocalDua
           throw fault('ACCOUNT_UNAVAILABLE', '这个账号只能在虚拟机里使用');
         }
       }
+      if (engine === 'kirocli' && isIsolatedDir(options.env?.KIRO_HOME, 'kirocli')) {
+        throw fault('ACCOUNT_UNAVAILABLE', '这个账号只能在虚拟机里使用');
+      }
       if (engine === 'agy' && process.platform === 'win32') command = agyNativeCommand(command);
       env = acpEnvironment(cleanEnv(), options.env);
       if (engine === 'codebuddy') withGatewayDomainEnv(env);

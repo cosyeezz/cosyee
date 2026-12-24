@@ -10,7 +10,7 @@ import fs from 'node:fs';
 import net from 'node:net';
 import path from 'node:path';
 import type { AccountKiroInfo } from '@cosyee/shared';
-import { isLegacyKiro, readApiConfig, writeApiConfig } from '../accounts/api-config.js';
+import { hasKiroCredential, readApiConfig, writeApiConfig } from '../accounts/api-config.js';
 import { killTree, killTreeSync } from '../claude/bin.js';
 import { HttpError } from '../workspaces.js';
 import type { KiroEngine } from './engine.js';
@@ -41,6 +41,8 @@ export interface KiroServiceConfig {
 }
 
 export interface KiroProxyOptions {
+  /** 不允许启动本机服务的原因；虚拟机模式才有 */
+  disabled?: string;
   engine: Pick<KiroEngine, 'binaryPath' | 'isEnabled'>;
   /** 服务数据目录（config.json、credentials.json 与服务自己的数据库都在这里） */
   dataDir: () => string;
@@ -273,7 +275,7 @@ export class KiroProxyManager {
     const baseUrl = `http://127.0.0.1:${port}`;
     for (const a of this.opts.listKiroAccounts()) {
       const api = readApiConfig(a.dir);
-      if (!api?.kiro || isLegacyKiro(api.kiro) || api.baseUrl === baseUrl) continue;
+      if (!api?.kiro || !hasKiroCredential(api.kiro) || api.baseUrl === baseUrl) continue;
       try {
         writeApiConfig(a.dir, { ...api, baseUrl });
       } catch { /* 单个账号写失败不影响服务启动 */ }
@@ -309,6 +311,7 @@ export class KiroProxyManager {
   }
 
   private checkStartable(): string {
+    if (this.opts.disabled) throw new HttpError(409, this.opts.disabled);
     if (!this.opts.engine.isEnabled()) throw new HttpError(409, KIRO_SERVICE_STOPPED);
     const bin = this.opts.engine.binaryPath();
     if (!bin) throw new HttpError(409, KIRO_ENGINE_MISSING);

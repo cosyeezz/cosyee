@@ -714,6 +714,8 @@ export interface AccountKiroInfo {
   method: KiroLoginMethod;
   /** 凭据的登录邮箱（kiro.rs 查过额度后才有；API Key 登录可能一直没有） */
   email?: string | null;
+  /** 账号在虚拟机里登录和使用，不经 kiro.rs：proxy、credential 不适用，也不能用于 Claude 会话 */
+  vm?: true;
   /** 内置 kiro.rs 服务的状态（全部 Kiro 账号共用一个服务，随 cosyee 启动） */
   proxy: 'stopped' | 'starting' | 'ready' | 'failed';
   error: string | null;
@@ -1424,7 +1426,9 @@ export interface KiroStatus {
 /** GET /api/kiro?loginOnly=1：仅供明确打开登录弹窗；有待续接任务时只返回登录进度。 */
 export type KiroLoginStatus =
   | { login: NonNullable<KiroStatus['login']> }
-  | { login: null; enabled: boolean; imports: KiroStatus['imports']; installed: boolean; job: 'running' | 'failed' | null };
+  | { login: null; enabled: boolean; imports: KiroStatus['imports']; installed: boolean; job: 'running' | 'failed' | null;
+      /** 虚拟机模式：只支持网页登录和设备码登录，先添加账号、选好网络再登录 */
+      vm?: true };
 
 /** 添加 / 重新登录账号的进度 */
 export interface AccountLogin {

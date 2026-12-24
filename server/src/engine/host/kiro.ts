@@ -1,7 +1,7 @@
 // Kiro CLI 适配器的账号宿主接线：端点/凭据来自新 egress KiroPool，令牌与余额复用旧 KiroTokenSource/KiroService，
 // 账号列表、登录态与 loginId 复用旧 KirocliAccountSource（不另建「Kiro 当前账号」状态）。
 import type { AccountRef, EngineAccountInfo, KiroBalance, QuotaWindow } from '@cosyee/shared';
-import { isLegacyKiro, readApiConfig } from '../../accounts/api-config.js';
+import { hasKiroCredential, isVmKiro, readApiConfig } from '../../accounts/api-config.js';
 import type { KirocliAccountSource } from '../../accounts/kirocli-env.js';
 import { resolveKiroCliInfo } from '../../delegate/kirocli.js';
 import type { KiroAccessToken } from '../../kiro/accessToken.js';
@@ -43,6 +43,8 @@ export interface KiroHostOptions {
   install?(): Promise<GuestInstall>;
   env?: NodeJS.ProcessEnv;
   now?(): number;
+  /** 虚拟机模式：不使用本机的 Kiro 命令行 */
+  vm?: boolean;
 }
 
 export interface KiroHost {
@@ -78,7 +80,7 @@ export function createKiroHost(o: KiroHostOptions): KiroHost {
     if (o.credentialIdOf) return o.credentialIdOf(accountId);
     const dir = o.listKiroAccounts().find(a => a.id === accountId)?.dir;
     const api = readApiConfig(dir);
-    if (!api?.kiro || isLegacyKiro(api.kiro)) return null;
+    if (!api?.kiro || !hasKiroCredential(api.kiro)) return null;
     return api.kiro.credentialId;
   }
 
@@ -161,6 +163,7 @@ export function createKiroHost(o: KiroHostOptions): KiroHost {
         ? o.accountSource.displayHome(a) : o.accountSource.accountFor(a.id)?.dir;
       if (!home) continue;
       const check = o.accountSource.check(a.id);
+      const kiro = readApiConfig(a.dir)?.kiro;
       const state: EngineAccountInfo['state'] = check.usable === true ? 'ready'
         : check.usable === null ? 'unknown'
           : check.reason === '凭据已被 kiro.rs 停用' ? 'disabled' : 'auth-required';
@@ -174,6 +177,7 @@ export function createKiroHost(o: KiroHostOptions): KiroHost {
         icon: 'kiro',
         loginId: 'kiro:' + a.id,
         kiroId: a.id,
+        ...(kiro && isVmKiro(kiro) && { vm: true as const }),
       });
     }
     return out;
@@ -188,6 +192,7 @@ export function createKiroHost(o: KiroHostOptions): KiroHost {
   return {
     instances, accounts, defaultAccount,
     async locate() {
+      if (o.vm) return undefined;
       const bin = resolveKiroCliInfo(o.env)?.execPath;
       return bin ? { command: bin } : undefined;
     },

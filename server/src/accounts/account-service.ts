@@ -322,7 +322,7 @@ export class AccountService implements AccountSnapshots {
       if (family === 'claude') {
         const sampled = await this.sample(row, signal, manual);
         // 虚拟机独立账号未绑定节点或虚拟机未运行时取不到属常态，返回 true 避免采集器进入失败退避。
-        return isIsolatedDir(row.dir, 'claude') ? true : !!sampled;
+        return isIsolatedDir(row.dir, 'claude') || isIsolatedDir(row.dir, 'kirocli') ? true : !!sampled;
       }
       const source = sources[family];
       if (!source.supportsSnapshotRefresh(id)) return observed;
@@ -621,7 +621,7 @@ export class AccountService implements AccountSnapshots {
   private async fetch(row: AccountRecord, signal: AbortSignal, manual: boolean): Promise<Sample | null> {
     const { id, generation } = row;
     const started = Date.now();
-    const isolated = isIsolatedDir(row.dir, 'claude');
+    const isolated = isIsolatedDir(row.dir, 'claude') || isIsolatedDir(row.dir, 'kirocli');
     let quota: Sample | undefined;
     try {
       if (row.api?.kind === 'kiro') {
@@ -653,8 +653,9 @@ export class AccountService implements AccountSnapshots {
   private protection(row: Readonly<AccountRecord>): PurgeProtection {
     const { family, id, dir } = row;
     const key = { family, id };
-    const isolated = (family === 'claude' || family === 'agy') && isIsolatedDir(dir, family);
-    const root = isolated ? isolatedAccountsRoot(family) : roots[family]();
+    const type = family === 'claude' && row.api?.kind === 'kiro' ? 'kirocli' : family;
+    const isolated = (type === 'claude' || type === 'agy' || type === 'kirocli') && isIsolatedDir(dir, type);
+    const root = isolated ? isolatedAccountsRoot(type) : roots[family]();
     const ownsDirectory = !!dir && pathKey(normalizeDir(dir)) === pathKey(normalizeDir(path.join(root, id)));
     const kiro = family === 'claude' && row.api?.kind === 'kiro';
     const buddy = family === 'codebuddy' || row.api?.kind === 'codebuddy';

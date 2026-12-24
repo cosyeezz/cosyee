@@ -2,6 +2,7 @@
 // - 检查：kiro-cli update --check（"Update available: 3.6.0 → 3.7.1" / "You are on the current version (3.7.1)"），不用自己查网络；
 // - 升级：kiro-cli update（非交互，3.7.1 实测 2.35.1 → 3.7.1），完成后 retireAll() 让常驻进程换新版；
 // - 安装：官方脚本（Windows：irm https://cli.kiro.dev/install.ps1 | iex；macOS / Linux：curl -fsSL https://cli.kiro.dev/install | bash）。
+import { HttpError } from '../workspaces.js';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -41,6 +42,8 @@ const CHECK_TIMEOUT_MS = 30_000;
 export type KiroCliPool = CliPool;
 
 export interface KiroCliOptions {
+  /** 虚拟机模式：返回固定安装的版本，不查本机、不联网、不能升级；本机模式返回 null */
+  guestVersion?: () => string | null;
   pool?: KiroCliPool;
   resolveKiroCli?: (env?: NodeJS.ProcessEnv) => KiroCliInfo | null;
   env?: () => NodeJS.ProcessEnv;
@@ -72,6 +75,7 @@ export function parseKiroCliUpdateCheck(out: string): string | null {
 
 export class KiroCli extends CliManager<KiroCliStatus> {
   private readonly pool?: KiroCliPool;
+  private readonly guestVersion: () => string | null;
   private readonly resolveFn: (env?: NodeJS.ProcessEnv) => KiroCliInfo | null;
   private readonly checkTimeoutMs: number;
   private readonly fetchFn: typeof globalThis.fetch;
@@ -81,6 +85,7 @@ export class KiroCli extends CliManager<KiroCliStatus> {
   constructor(opts: KiroCliOptions = {}) {
     super({ ...opts, jobTimeoutMs: opts.jobTimeoutMs ?? DOWNLOAD_JOB_TIMEOUT_MS });
     this.pool = opts.pool;
+    this.guestVersion = opts.guestVersion ?? (() => null);
     this.fetchFn = opts.fetch ?? globalThis.fetch;
     this.arch = opts.arch ?? process.arch;
     this.resolveFn = opts.resolveKiroCli ?? resolveKiroCliInfo;
@@ -105,16 +110,23 @@ export class KiroCli extends CliManager<KiroCliStatus> {
 
   /** 本机是否装了 kiro-cli（同步，不读版本） */
   installed(): boolean {
+    if (this.guestVersion()) return true;
     return this.resolveFn(this.envFn()) !== null;
   }
 
   prefetchVersion(): void {
+    if (this.guestVersion()) return;
     if (this.disposed) return;
     const info = this.resolveFn(this.envFn());
     if (info) this.readVersionInBackground(this.versions, info.execPath);
   }
 
   async status(): Promise<KiroCliStatus> {
+    const guest = this.guestVersion();
+    if (guest) {
+      return { installed: true, custom: false, version: guest, latest: null, updateAvailable: false,
+        checkedAt: null, checkError: null, processes: 0, busy: 0, job: null };
+    }
     const env = this.envFn();
     const info = this.resolveFn(env);
     const installed = info !== null;
@@ -138,6 +150,7 @@ export class KiroCli extends CliManager<KiroCliStatus> {
 
   /** kiro-cli update --check 查最新版；没装时无从检查（安装总是装最新版） */
   protected async doCheck(): Promise<void> {
+    if (this.guestVersion()) return;
     const env = this.envFn();
     const info = this.resolveFn(env);
     if (!info) {
@@ -166,6 +179,7 @@ export class KiroCli extends CliManager<KiroCliStatus> {
 
   /** 后台升级（已装）或安装（没装）；custom 或进行中抛 409 */
   async update(): Promise<KiroCliStatus> {
+    if (this.guestVersion()) throw new HttpError(409, '虚拟机里的 Kiro CLI 版本随应用更新，不能单独升级');
     const env = this.envFn();
     const info = this.resolveFn(env);
     if (this.isCustom(env, info)) throw customProgramError('COSYEE_KIROCLI');

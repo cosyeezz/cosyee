@@ -23,6 +23,7 @@
 import { contextWindowOf, tunedDenyList, type DelegateModel } from '@cosyee/shared';
 import fs from 'node:fs';
 import path from 'node:path';
+import { isIsolatedDir } from '../accounts/isolated.js';
 import type { Json } from '../transcript.js';
 import {
   AcpBackend,
@@ -97,6 +98,7 @@ export function kirocliAccountEnv(dir: string | null, apiKey: string | null, bas
     env[k] = v;
   }
   if (dir) {
+    if (isIsolatedDir(dir, 'kirocli')) throw new Error('这个账号只能在虚拟机里使用');
     const home = path.resolve(dir);
     env.KIRO_HOME = home;
     env.KIRO_TEST_DB_PATH = path.join(home, 'data.sqlite3');

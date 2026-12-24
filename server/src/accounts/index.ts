@@ -19,7 +19,7 @@ import { accountsRoot, baseClaudeHome, claudeJsonPath, pathKey, setActiveConfigD
 import { LineSplitter, parseLine } from '../transcript.js';
 import { fetchUsage } from '../usage.js';
 import { ACCOUNT_ID_RE, HttpError, effectiveDefaultAccount, type StateStore, type StoredAccount } from '../workspaces.js';
-import { API_FILE, type ApiConfig, type ApiGroupMaps, apiHost, apiInfo, effectiveApiTag, isLegacyKiro, joinApiConfig, normalizeApiKey, normalizeApiTag, normalizeBaseUrl, normalizeModelMap, readApiConfig, readApiConfigAsync, followsGroupModels, withEffectiveModels, writeApiConfig } from './api-config.js';
+import { API_FILE, type ApiConfig, type ApiGroupMaps, apiHost, apiInfo, effectiveApiTag, isLegacyKiro, isVmKiro, joinApiConfig, kiroEmail, type KiroVmMeta, normalizeApiKey, normalizeApiTag, normalizeBaseUrl, normalizeModelMap, readApiConfig, readApiConfigAsync, followsGroupModels, vmKiroLoggedIn, withEffectiveModels, writeApiConfig } from './api-config.js';
 import { apiProjection } from './account-migration.js';
 import { mergeObservation, OBSERVATION_TTL_MS, type AccountObservation } from './account-observation.js';
 import type { AccountApi, AccountChange, AccountRecord } from './database.js';
@@ -84,7 +84,7 @@ function projectApi(cfg: ApiConfig): AccountApi {
     return apiProjection({
       kind: cfg.kiro ? 'kiro' : cfg.codebuddy ? 'codebuddy' : 'api',
       authType: cfg.authType, origin: cfg.baseUrl, codebuddyAccountId: cfg.codebuddy?.accountId,
-      kiroMethod: cfg.kiro?.method, kiroEmail: cfg.kiro && !isLegacyKiro(cfg.kiro) ? cfg.kiro.email : undefined,
+      kiroMethod: cfg.kiro?.method, kiroEmail: kiroEmail(cfg.kiro),
       models: cfg.models, modelsCustom: cfg.modelsCustom, tag: cfg.tag,
     });
   } catch {
@@ -99,6 +99,8 @@ const VM_START_TIMEOUT_MS = 15 * 60_000;
 const OUTPUT_MAX = 16 * 1024;
 /** 会话绑定账号的「文件层可用性」（目录在 + 已登录）缓存时长：会话列表每行都要解析一次账号，不能每次读凭据文件 */
 const USABLE_TTL_MS = 2_000;
+
+const VM_KIRO_ONLY = '这个账号只能用于 Kiro';
 
 /** 在虚拟机里登录独立目录的账号，命令和登录页都走该账号的节点 */
 export interface VmLogin {
@@ -128,6 +130,8 @@ export interface AccountsDeps {
   onChanged(e: { reset?: string; notify?: 'reload' | 'refresh' }): void;
   /** 测试替换：启动登录进程 */
   spawnLogin?: (env: NodeJS.ProcessEnv) => ChildProcess;
+  /** 虚拟机里登录的 Kiro 账号的连通性测试 */
+  vmTestKiro?: (id: string, timeoutMs: number) => Promise<AccountTestResult>;
   /** Kiro 账号的服务与凭据状态（供 list() 下发 AccountKiroInfo） */
   kiroState?: (id: string, dir: string) => Pick<AccountKiroInfo, 'proxy' | 'error' | 'credential' | 'credentialReason' | 'kirocli' | 'kirocliReason'>;
   /** 单账号本地观测。已确认缺失或来源不匹配时传 undefined，临时读错不通知。 */
@@ -236,10 +240,10 @@ function sameClaudeIdentity(a: Pick<LocalInfo, 'uuid' | 'emailHash'>, b: Pick<Lo
 
 type DupKind = 'claude' | 'api' | 'kiro' | 'codebuddy';
 
-/** Kiro 账号的身份：登录邮箱（小写）；旧格式或还没读到邮箱时为 null，不参与去重 */
+/** Kiro 账号的身份：登录邮箱（小写）；旧格式或还没读到邮箱时为 null，不参与去重。虚拟机与本机的登录互不算重复 */
 function kiroIdentity(k: NonNullable<ApiConfig['kiro']>): string | null {
-  const e = isLegacyKiro(k) ? null : k.email?.trim().toLowerCase();
-  return e || null;
+  const e = kiroEmail(k)?.trim().toLowerCase();
+  return e ? (isVmKiro(k) ? 'vm:' : '') + e : null;
 }
 
 function jsonObject(raw: Buffer | string): Record<string, unknown> {
@@ -439,7 +443,8 @@ function oauthIdentity(oauth: unknown): LocalIdentity {
 }
 
 function buildLocalInfo(api: ApiConfig | null, j: Record<string, unknown> | null, creds: Record<string, unknown> | null): LocalInfo {
-  if (api?.kiro) return { name: 'Kiro', plan: 'Kiro', loggedIn: true, subscribedAt: null, loginExpiresAt: null, uuid: null, emailHash: null };
+  // 虚拟机里登录的账号要看目录里的登录库，由 Accounts.apiLocalInfo 判断
+  if (api?.kiro) return { name: 'Kiro', plan: 'Kiro', loggedIn: !isVmKiro(api.kiro), subscribedAt: null, loginExpiresAt: null, uuid: null, emailHash: null };
   if (api?.codebuddy) return { name: 'CodeBuddy', plan: 'CodeBuddy', loggedIn: true, subscribedAt: null, loginExpiresAt: null, uuid: null, emailHash: null };
   if (api) return { name: apiHost(api.baseUrl), plan: 'API', loggedIn: true, subscribedAt: null, loginExpiresAt: null, uuid: null, emailHash: null };
   const oauth = j?.oauthAccount as Record<string, unknown> | undefined;
@@ -653,7 +658,18 @@ export class Accounts {
 
   /** 不允许由本机启动 Claude 或发请求：虚拟机模式下的所有账号，以及任何模式下的独立账号。 */
   private noHost(dir: string | null | undefined): boolean {
-    return this.isolated || isIsolatedDir(dir, 'claude');
+    return this.isolated || isIsolatedDir(dir, 'claude') || isIsolatedDir(dir, 'kirocli');
+  }
+
+  /** Kiro 账号在当前模式下是否已登录：本机与虚拟机的登录互不通用 */
+  private kiroLoggedIn(dir: string | null | undefined, kiro: NonNullable<ApiConfig['kiro']>): boolean {
+    if (!isVmKiro(kiro)) return !this.isolated;
+    return this.isolated && !!dir && isIsolatedDir(dir, 'kirocli') && vmKiroLoggedIn(dir, kiro);
+  }
+
+  private apiLocalInfo(api: ApiConfig | null, dir: string | null): LocalInfo {
+    const info = buildLocalInfo(api, null, null);
+    return api?.kiro ? { ...info, loggedIn: this.kiroLoggedIn(dir, api.kiro) } : info;
   }
 
   private availableAccount(id: string): AccountRecord | undefined {
@@ -773,6 +789,8 @@ export class Accounts {
     }
     const api = joinApiConfig(readApiConfig(a.dir), meta);
     if (api?.codebuddy) return this.deps.codebuddyInfo?.(api.codebuddy.accountId)?.loggedIn === true;
+    // 这里判断的是能不能用于 Claude 会话；虚拟机里登录的 Kiro 账号只能用于 Kiro
+    if (api?.kiro) return !this.isolated && !isVmKiro(api.kiro);
     return !!api;
   }
 
@@ -932,7 +950,7 @@ export class Accounts {
       }
     }
     // SQL 已绑定 API 或确认目录冲突时，都不能从残留的订阅凭据推断登录。
-    const info = row.api || apiConflict ? buildLocalInfo(cfg, null, null) : await observeClaudeFiles(dir);
+    const info = row.api || apiConflict ? this.apiLocalInfo(cfg, dir) : await observeClaudeFiles(dir);
     if (!info || signal.aborted || !this.current(id, generation)) return false;
     const key = claudeKey(id);
     const revision = this.db.revision;
@@ -983,7 +1001,7 @@ export class Accounts {
     if (signal.aborted || !this.current(id, row.generation)) return false;
     const written = !!this.db.write(changes, revision);
     // 提交监听器可能已经换代。SQL 无变化时也需用本次读取为当前服务播种。
-    if (row.api?.kind === 'kiro' && dir && this.deps.noteKiroConfig && !signal.aborted && !this.disposed) {
+    if (row.api?.kind === 'kiro' && dir && this.deps.noteKiroConfig && !(cfg?.kiro && isVmKiro(cfg.kiro)) && !signal.aborted && !this.disposed) {
       try {
         const latest = this.record(id);
         if (latest?.api?.kind === 'kiro' && latest.dir === dir && latest.generation === row.generation
@@ -1022,8 +1040,17 @@ export class Accounts {
     if (dir && !fs.existsSync(dir)) return { ok: false, code: 410, error: '账号的配置目录不存在了，请移除后重新添加' };
     if (this.deps.store.isAccountDisabled('claude', id)) return { ok: false, code: 400, error: '该账号已停用' };
     if (this.isLoggingIn(id)) return { ok: false, code: 400, error: '该账号正在登录' };
+    if (this.isVmKiroAccount(id)) return { ok: false, code: 400, error: VM_KIRO_ONLY };
     if (dir && !this.isStoredLoggedIn({ id, dir })) return { ok: false, code: 400, error: '该账号还没有登录' };
     return { ok: true, dir };
+  }
+
+  /** 虚拟机里登录的 Kiro 账号，不能用于 Claude 会话 */
+  isVmKiroAccount(id: string): boolean {
+    const row = this.record(id);
+    if (row?.api?.kind !== 'kiro') return false;
+    const kiro = readApiConfig(row.dir)?.kiro;
+    return !!kiro && isVmKiro(kiro);
   }
 
   private availableTarget(id: string): { id: string; dir: string | null } | null {
@@ -1035,7 +1062,8 @@ export class Accounts {
     if (!dir || !fs.existsSync(dir)) return null;
     if (row.api) {
       const cfg = this.resolveApi(id, dir);
-      if (!cfg || (cfg.codebuddy && !this.deps.codebuddyInfo?.(cfg.codebuddy.accountId)?.loggedIn)) return null;
+      if (!cfg || (cfg.kiro && (this.isolated || isVmKiro(cfg.kiro)))
+        || (cfg.codebuddy && !this.deps.codebuddyInfo?.(cfg.codebuddy.accountId)?.loggedIn)) return null;
     } else if (!this.isStoredLoggedIn({ id, dir })) return null;
     return { id, dir };
   }
@@ -1257,7 +1285,7 @@ export class Accounts {
     if (!this.availableTarget(id)) {
       if (id === DEFAULT_ID) throw new HttpError(404, '账号不存在');
       if (!row.dir || !fs.existsSync(row.dir)) throw new HttpError(410, '账号的配置目录不存在了，请移除后重新添加');
-      throw new HttpError(400, '该账号还没有登录');
+      throw new HttpError(400, this.isVmKiroAccount(id) ? VM_KIRO_ONLY : '该账号还没有登录');
     }
     if (row.api && source !== 'legacy-http') throw new HttpError(400, '请选择 Claude 订阅账号');
     const group = row.api?.kind === 'kiro' ? 'kiro' : row.api ? 'api' : 'claude';
@@ -1309,11 +1337,11 @@ export class Accounts {
   }
 
   /** 只有 SQL 和文件都没有 API 配置时才读订阅。单边存在或不匹配时按未登录展示。 */
-  private listApiInfo(meta: AccountApi | undefined, file: ApiConfig | null, groups?: ApiGroupMaps) {
+  private listApiInfo(dir: string, meta: AccountApi | undefined, file: ApiConfig | null, groups?: ApiGroupMaps) {
     if (!meta && !file) return null;
     const own = joinApiConfig(file, meta);
     const api = groups ? withEffectiveModels(own, groups) : own;
-    return { api, info: buildLocalInfo(api, null, null) };
+    return { api, info: this.apiLocalInfo(api, dir) };
   }
 
   /** 把所有账号按真实身份分为「列表保留项」与「去重隐藏项」；优先级 当前账号 > 默认账号 > 最早添加 */
@@ -1324,7 +1352,7 @@ export class Accounts {
     const groups = view?.groups ?? {};
     const items = this.s.list.map((a) => {
       const meta = view ? view.metadata.get(a.id) : this.record(a.id)?.api;
-      const entry = this.listApiInfo(meta, readApiConfig(a.dir), view?.groups);
+      const entry = this.listApiInfo(a.dir, meta, readApiConfig(a.dir), view?.groups);
       return entry ? { a, ...entry } : { a, api: null, info: subscriptionInfo(a.dir) };
     });
     return this.partitionRows(def, items, groups);
@@ -1335,7 +1363,7 @@ export class Accounts {
     const [def, items] = await Promise.all([
       localInfoAsync(null),
       mapLimited([...this.s.list], 8, async (a) => {
-        const entry = this.listApiInfo(metadata.get(a.id), await readApiConfigAsync(a.dir), groups);
+        const entry = this.listApiInfo(a.dir, metadata.get(a.id), await readApiConfigAsync(a.dir), groups);
         return entry ? { a, ...entry } : { a, api: null, info: await localInfoAsync(a.dir, null) };
       }),
     ]);
@@ -1391,12 +1419,13 @@ export class Accounts {
       // Kiro 账号不下发 api，改下发 kiro；普通 API 账号标题用备注名或主机名
       if (api?.kiro) {
         const ps = this.deps.kiroState?.(a.id, a.dir) ?? { proxy: 'stopped' as const, error: null, credential: 'unknown' as const };
-        const email = isLegacyKiro(api.kiro) ? null : api.kiro.email ?? null;
+        const email = kiroEmail(api.kiro) ?? null;
         Object.assign(e, {
           name: a.label || email || 'Kiro',
           plan: 'Kiro',
           kiro: {
             method: api.kiro.method,
+            ...(isVmKiro(api.kiro) && { vm: true }),
             proxy: ps.proxy,
             error: ps.error,
             credential: ps.credential,
@@ -1460,7 +1489,7 @@ export class Accounts {
     return this.db.byClaudeKind('kiro').some(({ id }) => {
       if (id === except) return false;
       const k = readApiConfig(this.record(id)?.dir)?.kiro;
-      return !!k && kiroIdentity(k) === want;
+      return !!k && isVmKiro(k) === this.isolated && kiroEmail(k)?.trim().toLowerCase() === want;
     });
   }
 
@@ -1686,6 +1715,25 @@ export class Accounts {
     return { id, dir };
   }
 
+  /** 虚拟机模式：只登记独立目录，不启动进程、不发请求；选好网络后再登录 */
+  createPendingKiro(method: KiroVmMeta['method'], label?: unknown): string {
+    if (this.disposed) throw new HttpError(409, '服务已关闭');
+    if (!this.isolated) throw new HttpError(400, '仅虚拟机模式支持创建待登录账号');
+    const root = isolatedAccountsRoot('kirocli');
+    const id = this.newAccountId(root);
+    const dir = path.join(root, id);
+    try {
+      fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+      writeApiConfig(dir, { baseUrl: '', apiKey: '', authType: 'apiKey', kiro: { method, cli: true } });
+      this.commitNewKiro(id, dir, typeof label === 'string' ? label : '');
+    } catch (e) {
+      this.discardDir(dir);
+      if (e instanceof HttpError) throw e;
+      throw new HttpError(500, '无法创建待登录账号');
+    }
+    return id;
+  }
+
   /** CodeBuddy 主代理账号（网关按内部 key 找绑定的 CodeBuddy 账号用） */
   codebuddyMainAccounts(): Array<{ id: string; dir: string }> {
     const out: Array<{ id: string; dir: string; position: number }> = [];
@@ -1773,12 +1821,17 @@ export class Accounts {
       }
     }
     const inDefaultRoot = pathKey(dir) === pathKey(path.join(accountsRoot(), id));
-    const inIsolatedRoot = isIsolatedDir(dir, 'claude') && pathKey(path.basename(dir)) === pathKey(id);
+    const inIsolatedRoot = isIsolatedDir(dir, cfg.kiro && isVmKiro(cfg.kiro) ? 'kirocli' : 'claude') && pathKey(path.basename(dir)) === pathKey(id);
     if (!ACCOUNT_ID_RE.test(id) || Object.values(this.s.sessions).includes(id)
       || (!inDefaultRoot && !inIsolatedRoot) || this.db.hasReservedDir(dir)
       || this.db.hasReservedId(claudeKey(id))) throw new HttpError(409, '账号目录或标识已占用');
     const api = projectApi({ ...cfg, models });
-    this.db.write([{ op: 'add', family: 'claude', account: { id, label: cleanLabel(label), dir, createdAt: this.now() }, api }], revision);
+    const at = this.now();
+    this.db.write([
+      { op: 'add', family: 'claude', account: { id, label: cleanLabel(label), dir, createdAt: at }, api },
+      ...(cfg.kiro && isVmKiro(cfg.kiro)
+        ? [{ op: 'observe' as const, key: claudeKey(id), generation: 1, value: { at, login: { status: 'loggedOut' as const } } }] : []),
+    ], revision);
     this.names = null;
     this.notifyChange({ notify: 'refresh' });
   }
@@ -1797,6 +1850,13 @@ export class Accounts {
     if (api.kiroMethod === row.api.kiroMethod && api.kiroEmail === row.api.kiroEmail &&
       api.origin === row.api.origin && api.authType === row.api.authType) changes.push({ op: 'invalidate', key });
     if (label !== undefined) changes.push({ op: 'patch', key, patch: { label: cleanLabel(label) } });
+    if (isVmKiro(cfg.kiro)) {
+      const at = this.now();
+      const loggedIn = this.kiroLoggedIn(row.dir, cfg.kiro);
+      changes.push({ op: 'observe', key, generation: row.generation + 1, value: {
+        at, name: 'Kiro', plan: 'Kiro', login: { status: loggedIn ? 'loggedIn' : 'loggedOut', ...(loggedIn && { lastLoginAt: at }) },
+      } });
+    }
     this.db.write(changes);
     this.clearStatus(id);
     this.names = null;
@@ -2131,7 +2191,7 @@ export class Accounts {
   private removeDir(dir: string): void {
     const abs = path.resolve(dir);
     if (pathKey(abs) === pathKey(baseClaudeHome())) return;
-    const inIsolated = isIsolatedDir(abs, 'claude');
+    const inIsolated = isIsolatedDir(abs, 'claude') || isIsolatedDir(abs, 'kirocli');
     if (this.isolated) {
       // 隔离模式下只允许删独立根内的目录，绝不动本机账号目录
       if (!inIsolated) return;
@@ -2527,7 +2587,9 @@ export class Accounts {
     const row = this.record(id);
     if (!row || row.hiddenIdentity) throw new HttpError(404, '账号不存在');
     if (!this.current(id, row.generation) || (!manual && row.disabled)) throw new HttpError(409, '账号状态已变化');
-    if (this.isolated && !isIsolatedDir(row.dir, 'claude')) throw new HttpError(409, HOST_ACCOUNT_IN_VM);
+    if (this.isolated && !isIsolatedDir(row.dir, 'claude') && !isIsolatedDir(row.dir, 'kirocli')) {
+      throw new HttpError(409, HOST_ACCOUNT_IN_VM);
+    }
     const existing = this.testing.get(id);
     if (existing) return existing;
     const lease = manual ? acquireAccountDiagnosticUse(this.db, key) : acquireAccountUse(this.db, key);
@@ -2544,11 +2606,17 @@ export class Accounts {
         if (!this.deps.codebuddyInfo?.(apiCfg.codebuddy.accountId)?.loggedIn) {
           throw new HttpError(400, '绑定的 CodeBuddy 账号还没有登录');
         }
+      } else if (apiCfg?.kiro && !this.kiroLoggedIn(dir, apiCfg.kiro)) {
+        throw new HttpError(400, '该账号还没有登录');
       } else if (!apiCfg && (readApiConfig(dir) || !localInfo(dir).loggedIn)) {
         throw new HttpError(400, '该账号还没有登录');
       }
       let res: AccountTestResult & { usage?: UsageInfo | null };
-      if (isIsolatedDir(dir, 'claude')) {
+      if (apiCfg?.kiro && isVmKiro(apiCfg.kiro)) {
+        res = this.deps.vmTestKiro
+          ? await this.deps.vmTestKiro(id, this.testTimeoutMs)
+          : { ok: false, model: '', ms: 0, error: '虚拟机不可用，无法测试该账号' };
+      } else if (isIsolatedDir(dir, 'claude')) {
         const chosenModel = pickClaudeTestModel({ cliModels: null, apiMap: apiCfg?.models ?? null, isSubscription: !apiCfg });
         res = this.deps.vmTestAccount
           ? await this.deps.vmTestAccount({ id, model: chosenModel, prompt: TEST_PROMPT, timeoutMs: this.testTimeoutMs })

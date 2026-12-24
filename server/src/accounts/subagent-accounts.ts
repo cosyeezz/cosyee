@@ -51,11 +51,13 @@ export interface KiroRuntime {
   /** 仅当本代已验证原址且非旧版时为 false。 */
   legacy?: boolean;
   kirocliInstalled: boolean;
+  /** 在虚拟机里登录的账号：没有 kiro.rs 凭据，只看是否已登录 */
+  vm?: { loggedIn: boolean };
 }
 
 type KiroRow = NonNullable<Extract<AccountRow, { family: 'claude' }>['kiro']>;
 export interface KiroProjection {
-  fields: Pick<KiroRow, 'proxy' | 'credential' | 'lastCredential' | 'kirocli' | 'kirocliReason'>;
+  fields: Pick<KiroRow, 'proxy' | 'credential' | 'lastCredential' | 'kirocli' | 'kirocliReason' | 'vm'>;
   eligible: boolean;
 }
 
@@ -65,6 +67,11 @@ function confirmed(value: unknown): value is Exclude<KiroCredentialState, 'unkno
 
 /** 原址核验结果不公开；上次确认值只供展示，不能替代当前凭据或影响委派。 */
 export function kiroProjection(runtime: KiroRuntime | undefined, selectable: boolean, now = Date.now()): KiroProjection {
+  if (runtime?.vm) {
+    const { loggedIn } = runtime.vm;
+    return { fields: { proxy: 'stopped', credential: 'unknown', vm: true, kirocli: loggedIn, ...(!loggedIn && { kirocliReason: '还没有登录' }) },
+      eligible: selectable && loggedIn };
+  }
   const proxy = runtime?.proxy;
   const credential = runtime?.credential;
   const fields: KiroProjection['fields'] = {
@@ -104,15 +111,15 @@ export function subagentUnavailableReason(
   vmMode: boolean,
   envReason: string | undefined,
 ): string | undefined {
-  return vmMode && (id === 'claude' || id === 'agy') ? undefined : envReason;
+  return vmMode && (id === 'claude' || id === 'agy' || id === 'kirocli') ? undefined : envReason;
 }
 
-/** 虚拟机模式下子代理展示候选里的 Claude、Agy 只保留独立目录的账号。 */
+/** 虚拟机模式下子代理展示候选里的 Claude、Agy、Kiro 只保留独立目录的账号。 */
 export function filterSubagentAccountsForMode(
   accounts: SubagentAccountOption[],
   vmMode: boolean,
-  isIsolated: (id: string, type: 'claude' | 'agy') => boolean,
+  isIsolated: (id: string, type: 'claude' | 'agy' | 'kirocli') => boolean,
 ): SubagentAccountOption[] {
   if (!vmMode) return accounts;
-  return accounts.filter(a => (a.backend !== 'claude' && a.backend !== 'agy') || isIsolated(a.id, a.backend));
+  return accounts.filter(a => (a.backend !== 'claude' && a.backend !== 'agy' && a.backend !== 'kirocli') || isIsolated(a.id, a.backend));
 }

@@ -10,7 +10,7 @@
 // - 令牌只在内存里短暂缓存，不写日志、不落盘；报错文案经 sanitizeKiroError 脱敏。
 import fs from 'node:fs';
 import type { KiroLoginMethod } from '@cosyee/shared';
-import { isLegacyKiro, readApiConfig } from '../accounts/api-config.js';
+import { hasKiroCredential, isVmKiro, readApiConfig } from '../accounts/api-config.js';
 import { type AdminResponse, adminErrorMessage, kiroCredsPath } from './proxy.js';
 import { sanitizeKiroError } from './sanitize.js';
 
@@ -169,9 +169,9 @@ export class KiroTokenSource {
       throw new Error('不是 Kiro 账号');
     }
     const meta = readApiConfig(dir)?.kiro;
-    if (!meta || isLegacyKiro(meta)) {
+    if (!meta || !hasKiroCredential(meta)) {
       this.forget(id);
-      throw new Error(meta ? '这个 Kiro 账号是旧版独立端口账号，不能用于 Kiro CLI：请重新登录该账号' : '不是 Kiro 账号');
+      throw new Error(meta ? isVmKiro(meta) ? '这个账号只能在虚拟机里使用' : '这个 Kiro 账号是旧版独立端口账号，不能用于 Kiro CLI：请重新登录该账号' : '不是 Kiro 账号');
     }
     const { credentialId, keyId, method } = meta;
     const old = this.bindings.get(id);

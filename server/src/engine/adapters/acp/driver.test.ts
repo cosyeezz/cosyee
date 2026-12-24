@@ -187,6 +187,20 @@ it('Kiro 绑定宿主传入的账号，低于三分钟拒发，五分钟内请�
   expect(token).toHaveBeenCalledWith({ refreshBelowMs: 300000 });
 });
 
+it('虚拟机里登录的 Kiro 账号用自己的登录，不向宿主要密钥和令牌', async () => {
+  const spec = await setup('kirocli');
+  const calls: string[] = [];
+  const call = f.ctx.host.call.bind(f.ctx.host);
+  f.ctx.host.call = (op, payload) => { calls.push(op); return call(op, payload); };
+  await driver.start({ ...spec, account: { ...spec.account, auth: 'cli' } }, emit);
+  const c = f.child;
+  expect(c.arg('--auth-method')).toBe('cli');
+  c.send({ id: 77, method: '_kiro/auth/getAccessToken', params: {} });
+  await vi.waitFor(() => expect(c.input.some(m => m.id === 77 && !m.method)).toBe(true), { interval: 5 });
+  expect(JSON.stringify(c.input.find(m => m.id === 77 && !m.method))).not.toContain('accessToken":');
+  expect(calls.filter(op => op.startsWith('kiro.'))).toEqual([]);
+});
+
 it('Kiro 模式复位失败时拒绝启动，不继续发模型请求', async () => {
   const spec = await setup('kirocli');
   f.intercept = (m, c) => {

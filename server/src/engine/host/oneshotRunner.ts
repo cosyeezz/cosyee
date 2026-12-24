@@ -689,7 +689,7 @@ export interface VmAccountTestDeps {
 /** 独立账号的虚拟机连通性测试：复用到虚拟机的一次性文本链路，绝不回落本机。 */
 export async function runVmAccountTest(
   deps: VmAccountTestDeps,
-  opts: { type: 'claude' | 'agy'; id: string; model: string | null; prompt: string; timeoutMs: number },
+  opts: { type: 'claude' | 'agy' | 'kirocli'; id: string; model: string | null; prompt: string; timeoutMs: number },
 ): Promise<AccountTestResult> {
   const now = deps.now ?? Date.now;
   const startMs = now();

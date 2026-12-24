@@ -221,3 +221,18 @@ it('虚拟机模式下 Agy 只留独立账号，本机没装 agy 也可用；其
   expect(subagentUnavailableReason('agy', false, '未安装')).toBe('未安装');
   expect(subagentUnavailableReason('codebuddy', true, '未安装')).toBe('未安装');
 });
+
+it('虚拟机模式下 Kiro 只留独立账号，能否使用只看虚拟机里是否已登录', () => {
+  const list = [{ id: 'iso', backend: 'kirocli' }, { id: 'host', backend: 'kirocli' }, { id: 'c', backend: 'codebuddy' }] as never[];
+  const ids = (vm: boolean) => filterSubagentAccountsForMode(list, vm, (id, type) => type === 'kirocli' && id === 'iso')
+    .map(a => (a as { id: string }).id);
+  expect(ids(true)).toEqual(['iso', 'c']);
+  expect(ids(false)).toEqual(['iso', 'host', 'c']);
+  expect(subagentUnavailableReason('kirocli', true, '未安装')).toBeUndefined();
+  expect(subagentUnavailableReason('kirocli', false, '未安装')).toBe('未安装');
+
+  const runtime = (loggedIn: boolean): KiroRuntime => ({ proxy: 'stopped', credential: 'unknown', kirocliInstalled: false, vm: { loggedIn } });
+  expect(kiroProjection(runtime(true), true)).toMatchObject({ eligible: true, fields: { vm: true, kirocli: true } });
+  expect(kiroProjection(runtime(true), false).eligible).toBe(false);
+  expect(kiroProjection(runtime(false), true)).toMatchObject({ eligible: false, fields: { kirocli: false, kirocliReason: '还没有登录' } });
+});

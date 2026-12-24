@@ -8,6 +8,7 @@ import path from 'node:path';
 import type { KiroProxyManager } from './proxy.js';
 import { adminErrorMessage } from './proxy.js';
 import { writeFileAtomic } from './sanitize.js';
+import { HttpError } from '../workspaces.js';
 
 export const TAILNET_KEY_FILE = 'tailnet-key.json';
 /** 内网访问开关（{ enabled }），关掉后 /kiro/ 转发一律 404，Key 保留 */
@@ -32,6 +33,8 @@ export class KiroTailnetKey {
   constructor(
     private readonly proxy: Pick<KiroProxyManager, 'request'>,
     private readonly dataDir: () => string,
+    /** 虚拟机模式不用本机服务，也不改它的持久开关 */
+    private readonly disabled?: string,
   ) {}
 
   private file(): string {
@@ -65,6 +68,7 @@ export class KiroTailnetKey {
   }
 
   setEnabled(on: boolean): void {
+    if (this.disabled) throw new HttpError(409, this.disabled);
     writeFileAtomic(this.accessFile(), JSON.stringify({ enabled: on }, null, 2) + '\n', 0o600);
   }
 

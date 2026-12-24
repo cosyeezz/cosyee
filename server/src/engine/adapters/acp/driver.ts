@@ -116,12 +116,13 @@ export class AcpSession extends Session {
       if (compact) this.temporary = args.at(-1);
     } else {
       await mkdir(s.account.home, { recursive: true, mode: 0o700 });
-      args = ['acp', '--agent-engine', 'v3', '--auth-method', 'client'];
+      const own = s.account.auth === 'cli';
+      args = ['acp', '--agent-engine', 'v3', '--auth-method', own ? 'cli' : 'client'];
       extra._meta = await kiroMeta(s);
       env.KIRO_FEATURE_UNIVERSAL_BACKGROUND_TOOL_ENABLED = 'true';
       if (shaping) await installHooks(s.account.home);
       this.windows ??= await KiroWindows.open(s.account.home);
-      const key = await this.ctx.host.call('kiro.apiKey', {});
+      const key = own ? null : await this.ctx.host.call('kiro.apiKey', {});
       if (typeof key === 'string' && key) env.KIRO_API_KEY = key;
     }
     const list = await this.bridge.mcp(this.dir);
@@ -130,7 +131,7 @@ export class AcpSession extends Session {
     const rpc = this.rpc = spawnRpc(this.ctx, this.cli, args, s.cwd, env);
     rpc.reverse = async (method, params) => {
       if (method === 'session/request_permission') return permission(params);
-      if (this.type === 'kirocli' && method === '_kiro/auth/getAccessToken')
+      if (this.type === 'kirocli' && s.account.auth !== 'cli' && method === '_kiro/auth/getAccessToken')
         return this.ctx.host.call('kiro.accessToken', {});
     };
     const init = await rpc.request('initialize', {

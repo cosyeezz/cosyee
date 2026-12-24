@@ -6,6 +6,7 @@ import type {
 import { KIROCLI_NOT_INSTALLED, MODEL_ALIASES } from '@cosyee/shared';
 import { KIRO_ENGINE_MISSING, KIRO_LOGIN_METHODS, KIRO_SERVICE_STOPPED } from './kiro/sanitize.js';
 import { KIRO_SOCIAL_ERRORS } from './kiro/social.js';
+import { KIRO_VM_LOGIN_ERRORS } from './kiro/vmLogin.js';
 
 // 只允许本地生成的固定诊断。探测器还会记录异常、RPC 文本及上游回复，不能截取后回显。
 const knownDiagnostics = new Set([
@@ -114,7 +115,7 @@ const kiroLoginErrors = new Set([
   'region 格式不合法（如 us-east-1）', 'Start URL 不合法，必须是 https://*.awsapps.com 或 https://*.app.aws',
   'Kiro API Key 不合法，需以 ksk_ 开头', 'OIDC 客户端注册响应缺少必要字段', '设备授权响应缺少必要字段',
   '授权响应缺少刷新令牌', '授权码已过期，请重试', '用户拒绝了授权',
-  ...KIRO_SOCIAL_ERRORS,
+  ...KIRO_SOCIAL_ERRORS, ...KIRO_VM_LOGIN_ERRORS,
   '未找到本机 Kiro IDE 登录文件', '无法解析 Kiro IDE 登录文件', 'Kiro IDE 登录文件缺少刷新令牌',
   'Kiro IDE 的 IdC 登录缺少有效的 clientIdHash', '找不到对应的 Kiro IDE 客户端注册文件',
   '无法解析 Kiro IDE 客户端注册文件', 'Kiro IDE 客户端注册文件缺少必要字段',
@@ -163,7 +164,7 @@ export function kiroLoginStatusOutput(status: KiroLoginStatus, job: 'running' | 
     || (job !== null && job !== 'running' && job !== 'failed')) {
     throw new Error('Kiro 登录状态无效');
   }
-  return { login: null, enabled, installed, imports: { kiroIde, kiroCli }, job };
+  return { login: null, enabled, installed, imports: { kiroIde, kiroCli }, job, ...(status.vm === true && { vm: true as const }) };
 }
 
 export function kiroStatusOutput({ service, imports, login }: KiroStatus): KiroStatus {
@@ -178,6 +179,7 @@ export function kiroStatusOutput({ service, imports, login }: KiroStatus): KiroS
 const kirocliReasons = new Set([
   KIROCLI_NOT_INSTALLED, 'Kiro 账号不存在', '不是 Kiro 账号', '旧版独立端口账号：重新登录后才能用于 Kiro CLI',
   '本月额度已用完', 'kiro.rs 里没有这个账号的凭据', '凭据已被 kiro.rs 停用',
+  '还没有登录', '这个账号只能在虚拟机里使用', '请重新添加账号，在虚拟机里登录',
 ]);
 
 function kiroCredential(state: unknown) {
@@ -222,6 +224,7 @@ function kiroOutput(value: AccountKiroInfo): AccountKiroInfo {
     modelsCustom: typeof value.modelsCustom === 'boolean' ? value.modelsCustom : undefined,
     kirocli: typeof value.kirocli === 'boolean' ? value.kirocli : undefined,
     kirocliReason: kirocliReason == null || kirocliReasons.has(kirocliReason) ? kirocliReason : null,
+    ...(value.vm === true && { vm: true as const }),
     kirocliDelegateDefault: typeof value.kirocliDelegateDefault === 'boolean' ? value.kirocliDelegateDefault : undefined,
   };
 }

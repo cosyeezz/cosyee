@@ -25,8 +25,46 @@ export interface KiroLegacyMeta {
   legacyPort: number;
 }
 
-export function isLegacyKiro(k: KiroAccountMeta | KiroLegacyMeta): k is KiroLegacyMeta {
+/** 虚拟机模式：账号由虚拟机里的官方 Kiro CLI 自己登录，令牌只在账号目录里，不经 kiro.rs */
+export interface KiroVmMeta {
+  method: KiroLoginMethod;
+  cli: true;
+  /** 登录流程核实过身份后才写；还要目录里有登录库才算已登录，见 vmKiroLoggedIn */
+  loggedIn?: true;
+  email?: string;
+}
+
+export type KiroMeta = KiroAccountMeta | KiroLegacyMeta | KiroVmMeta;
+
+export function isLegacyKiro(k: KiroMeta): k is KiroLegacyMeta {
   return 'legacyPort' in k;
+}
+
+export function isVmKiro(k: KiroMeta): k is KiroVmMeta {
+  return 'cli' in k;
+}
+
+/** 凭据在本机 kiro.rs 里的账号 */
+export function hasKiroCredential(k: KiroMeta): k is KiroAccountMeta {
+  return 'credentialId' in k;
+}
+
+export function kiroEmail(k: KiroMeta | undefined): string | undefined {
+  return k && !isLegacyKiro(k) ? k.email : undefined;
+}
+
+/** 官方 CLI 的登录库；账号目录在沙箱里就是 KIRO_HOME */
+export const KIRO_DB_FILE = 'data.sqlite3';
+
+/** 只看文件，不起进程 */
+export function vmKiroLoggedIn(dir: string, k: KiroMeta | undefined): boolean {
+  if (!k || !isVmKiro(k) || !k.loggedIn) return false;
+  try {
+    const st = fs.lstatSync(path.join(dir, KIRO_DB_FILE));
+    return st.isFile() && st.size > 0;
+  } catch {
+    return false;
+  }
 }
 
 export interface ApiConfig {
@@ -40,7 +78,7 @@ export interface ApiConfig {
   /** models 是用户手动配置的（有「模型来源」的账号才有：Kiro 的后台刷新不再覆盖；没有 = 自动 / 默认映射） */
   modelsCustom?: boolean;
   /** Kiro 账号元数据（内置 kiro.rs 服务）；普通 API 账号没有 */
-  kiro?: KiroAccountMeta | KiroLegacyMeta;
+  kiro?: KiroMeta;
   /** CodeBuddy 主代理账号：经 Cosyee 内嵌的 CodeBuddy 网关，绑定一个已登录的 CodeBuddy 账号 */
   codebuddy?: CodeBuddyMainMeta;
   /**
@@ -88,11 +126,15 @@ export function cleanKiroEmail(v: unknown): string | null {
   return t && t.length <= 200 && !/[\s\x00-\x1f\x7f]/.test(t) ? t : null;
 }
 
-function parseKiroMeta(v: unknown): KiroAccountMeta | KiroLegacyMeta | null {
+function parseKiroMeta(v: unknown): KiroMeta | null {
   if (!v || typeof v !== 'object' || Array.isArray(v)) return null;
   const o = v as Record<string, unknown>;
   if (typeof o.method !== 'string' || !KIRO_METHODS.has(o.method)) return null;
   const method = o.method as KiroLoginMethod;
+  if (o.cli === true) {
+    const email = cleanKiroEmail(o.email);
+    return { method, cli: true, ...(o.loggedIn === true && { loggedIn: true }), ...(email && { email }) };
+  }
   const isId = (n: unknown): n is number => typeof n === 'number' && Number.isSafeInteger(n) && n >= 0;
   if (isId(o.credentialId) && isId(o.keyId)) {
     const email = cleanKiroEmail(o.email);
@@ -107,8 +149,10 @@ function parseKiroMeta(v: unknown): KiroAccountMeta | KiroLegacyMeta | null {
 function parseApiConfigRaw(raw: string): ApiConfig | null {
   try {
     const j = JSON.parse(raw) as Record<string, unknown>;
-    if (!j || typeof j !== 'object' || typeof j.apiKey !== 'string' || !j.apiKey) return null;
+    if (!j || typeof j !== 'object' || typeof j.apiKey !== 'string') return null;
     const kiro = parseKiroMeta(j.kiro);
+    // 只有虚拟机里登录的 Kiro 账号没有客户端 Key
+    if (!j.apiKey && !(kiro && isVmKiro(kiro))) return null;
     const codebuddy = kiro ? null : parseCodeBuddyMeta(j.codebuddy);
     return {
       baseUrl: typeof j.baseUrl === 'string' ? j.baseUrl : '',

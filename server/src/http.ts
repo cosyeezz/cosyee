@@ -734,7 +734,8 @@ export function createHandler(deps: HttpDeps) {
           try {
             if (a.kiro) {
               const kiro = deps.kiro;
-              if (!kiro) return [a.id, null];
+              // 虚拟机里登录的账号不查余额
+              if (!kiro || a.kiro.vm) return [a.id, null];
               const sample = await readKiroBalance(kiro, a.id, refresh ? 'refresh' : 'prefer-cache');
               return [a.id, sample ? dropExpiredWindows(kiroUsage(sample.value, sample.fetchedAt), Date.now()) : null];
             }
@@ -1613,6 +1614,7 @@ export function createHandler(deps: HttpDeps) {
     if (method === 'GET' && p === '/api/kiro/balance') {
       const id = q.get('account');
       if (!id) throw new HttpError(400, '缺少 account');
+      if (deps.accounts?.isVmKiroAccount(id)) return sendJson(res, 200, null);
       const cached = q.get('cached') === '1';
       let sample;
       try {

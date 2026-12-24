@@ -3,13 +3,15 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import type { ApiModelListing, ApiModelMap, KiroBalance, KiroLoginMethod } from '@cosyee/shared';
-import { API_FILE, type ApiConfig, type KiroAccountMeta, cleanKiroEmail, isLegacyKiro, readApiConfig, writeApiConfig } from '../accounts/api-config.js';
+import { API_FILE, type ApiConfig, type KiroAccountMeta, cleanKiroEmail, hasKiroCredential, isLegacyKiro, isVmKiro, readApiConfig, writeApiConfig } from '../accounts/api-config.js';
 import { ACCOUNT_ID_RE, HttpError } from '../workspaces.js';
 import { recordKiroBalanceSnapshot } from '../ledger/collect/kiro.js';
 import { delegateQuota } from '../delegate/quota.js';
 import { fetchKiroModels, buildKiroModelMap, officialModelId } from './models.js';
 import { type KiroProxyManager, adminErrorMessage } from './proxy.js';
 import { type KiroCredentialEntry, sanitizeKiroError, writeFileAtomic } from './sanitize.js';
+
+const VM_KIRO = '这个账号只能在虚拟机里使用';
 
 const LEGACY_DIR = 'kiro';
 const MIGRATED_DIR = 'kiro.migrated';
@@ -246,7 +248,7 @@ export class KiroAccountAdmin {
         const file = fs.lstatSync(path.join(dir, API_FILE));
         requireOwnership(file.isFile() && file.nlink === 1);
         const api = readApiConfig(dir);
-        requireOwnership(api?.kiro && !isLegacyKiro(api.kiro) && api.kiro.keyId !== 0);
+        requireOwnership(api?.kiro && hasKiroCredential(api.kiro) && api.kiro.keyId !== 0);
         return { api, meta: api.kiro };
       };
       const owner = readOwner();
@@ -325,6 +327,7 @@ export class KiroAccountAdmin {
     p.recheck();
     const api = readApiConfig(p.dir);
     if (!api?.kiro) throw new HttpError(400, '不是 Kiro 账号');
+    if (isVmKiro(api.kiro)) throw new HttpError(409, VM_KIRO);
     if (isLegacyKiro(api.kiro)) {
       const meta = await this.addAccount(p, api, p.recheck);
       this.archiveLegacy(p.dir);
@@ -383,6 +386,7 @@ export class KiroAccountAdmin {
   async balance(dir: string, accountId?: string): Promise<KiroBalance> {
     const api = readApiConfig(dir);
     if (!api?.kiro) throw new HttpError(400, '不是 Kiro 账号');
+    if (isVmKiro(api.kiro)) throw new HttpError(409, VM_KIRO);
     if (isLegacyKiro(api.kiro)) throw new HttpError(409, '这是旧版的 Kiro 账号，请重新登录');
     const generation = accountId ? this.opts.generation?.(accountId) : undefined;
     const check = () => {
@@ -431,7 +435,7 @@ export class KiroAccountAdmin {
   /** 登录时随登记提交；其余刷新由账号库决定是否写入，私有文件只提供凭据。 */
   async refreshModels(accountId: string, dir: string): Promise<boolean> {
     const api = readApiConfig(dir);
-    if (!api?.kiro || isLegacyKiro(api.kiro) || !this.opts.applyAutoModelMap) return false;
+    if (!api?.kiro || !hasKiroCredential(api.kiro) || !this.opts.applyAutoModelMap) return false;
     try {
       const generation = this.opts.generation?.(accountId);
       if (!this.current(accountId, dir, generation)) return false;
@@ -451,6 +455,7 @@ export class KiroAccountAdmin {
   async listModels(dir: string): Promise<ApiModelListing> {
     const api = readApiConfig(dir);
     if (!api?.kiro) throw new HttpError(400, '不是 Kiro 账号');
+    if (isVmKiro(api.kiro)) throw new HttpError(409, VM_KIRO);
     if (isLegacyKiro(api.kiro)) throw new HttpError(409, '这是旧版的 Kiro 账号，请重新登录');
     await this.proxy.ready();
     const port = this.proxy.port();

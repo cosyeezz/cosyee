@@ -3,7 +3,7 @@ import { ChildProcess, spawn, spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { applyApiEnv, apiSettingsEnv, readApiConfig, stripApiEnv, type ApiConfig } from '../accounts/api-config.js';
+import { applyApiEnv, apiSettingsEnv, isVmKiro, readApiConfig, stripApiEnv, type ApiConfig } from '../accounts/api-config.js';
 import { isIsolatedDir } from '../accounts/isolated.js';
 import { fault } from '../engine/contract.js';
 import { activeConfigDir, cosyeeHome } from '../paths.js';
@@ -104,6 +104,8 @@ export function credStorageDirFor(
  * credDir：凭据存储目录（CLAUDE_SECURESTORAGE_CONFIG_DIR）；子代理空间传入 credStorageDirFor(主代理账号目录)，
  * 不传则添加的账号用自己的目录（去掉外部继承的值，免得各账号串用同一份凭据），默认账号沿用外部环境。
  */
+const VM_KIRO_ONLY = '这个账号只能用于 Kiro';
+
 function assertNotIsolated(dir: string | null | undefined): void {
   // 独立目录账号属于虚拟机隔离模式，无论是否关闭虚拟机模式都禁止本机读凭据或拉起钩子。
   if (isIsolatedDir(dir, 'claude')) {
@@ -133,10 +135,12 @@ export function claudeEnv(
   }
   if (apiDir) {
     const api0 = apiForDir(apiDir);
+    if (api0?.kiro && isVmKiro(api0.kiro)) throw fault('ACCOUNT_UNAVAILABLE', VM_KIRO_ONLY);
     const beforeClaudeEnvHook = envHooks.at(-1)?.value;
     const hooked = !!beforeClaudeEnvHook && !!(api0?.kiro || api0?.codebuddy);
     if (hooked) beforeClaudeEnvHook?.(apiDir);
     const api = hooked ? apiForDir(apiDir) : api0;
+    if (api?.kiro && isVmKiro(api.kiro)) throw fault('ACCOUNT_UNAVAILABLE', VM_KIRO_ONLY);
     if (api) applyApiEnv(env, api);
     // 添加的订阅账号：外部环境里的 ANTHROPIC_API_KEY / BASE_URL 会盖过它自己的登录，清掉
     else if (dir) stripApiEnv(env);

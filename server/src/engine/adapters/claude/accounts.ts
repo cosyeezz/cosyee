@@ -88,7 +88,8 @@ export class AccountSites {
   }
 
   async list() {
-    return (await this.o.accounts.listAsync()).list.map(a => this.info(a));
+    // 虚拟机里登录的 Kiro 账号没有接口地址，只能用于 Kiro 命令行
+    return (await this.o.accounts.listAsync()).list.filter(a => !a.kiro?.vm).map(a => this.info(a));
   }
 
   async defaultAccount(kind?: SessionKind) {
@@ -110,6 +111,7 @@ export class AccountSites {
     const { list, apiGroups } = await this.o.accounts.listAsync();
     const entry = list.find(a => a.id === id);
     if (!entry) throw fault('ACCOUNT_NOT_FOUND', 'Claude 账号不存在');
+    if (entry.kiro?.vm) throw fault('ACCOUNT_UNAVAILABLE', '这个账号只能用于 Kiro');
     const dir = this.o.accounts.dirFor(id);
     const state = this.info(entry).state;
     if (dir === undefined || state === 'disabled' || state !== 'ready' && !this.loggingIn.has(id)) {

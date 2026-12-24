@@ -38,11 +38,11 @@ import { CodexAccounts } from './accounts/codex.js';
 import { PiAccounts } from './accounts/pi.js';
 import { Accounts, DEFAULT_ID, type VmLogin } from './accounts/index.js';
 import { AGY_TEST_PROMPT, pickAgyTestModel } from './accounts/agy-reset-probe.js';
-import { AGY_GUEST_INSTALL } from './engine/host/virtualPlacement.js';
+import { AGY_GUEST_INSTALL, KIRO_GUEST_INSTALL } from './engine/host/virtualPlacement.js';
 import type { LoginProfileType } from './egress/loginProfile.js';
 import { isIsolatedDir } from './accounts/isolated.js';
 import { claudeCliInstalledForSubagents, filterSubagentAccountsForMode, subagentUnavailableReason } from './accounts/subagent-accounts.js';
-import { isLegacyKiro } from './accounts/api-config.js';
+import { hasKiroCredential, isLegacyKiro, isVmKiro } from './accounts/api-config.js';
 import { AccountService } from './accounts/account-service.js';
 import { acquireAccountUse, assertAccountAvailable } from './accounts/account-purge.js';
 import { DEFAULT_CODEBUDDY_MODEL_MAP } from './codebuddy/anthropic.js';
@@ -709,6 +709,7 @@ async function assembleServer(
     runtimeTarget: kiroTarget,
     listKiroAccounts: () => routesReady() ? accounts?.listKiroAccounts() ?? [] : [],
     credentialState: (id, dir) => kiro?.accountState(id, dir).credential ?? 'unknown',
+    isolated: vmMode,
   });
   const kiroTokens = new KiroTokenSource({
     request: (method, pathname, body) => {
@@ -722,6 +723,7 @@ async function assembleServer(
   setKiroCliAuth(kiroTokens);
   const kirocliCli = new KiroCli({
     pool: kirocliPool,
+    guestVersion: () => vmMode ? KIRO_GUEST_INSTALL.version : null,
     onUpdated: () => notifyKirocliChanged(),
     onChanged: () => { syncCli?.('kirocli'); notifyKirocliChanged(); },
   });
@@ -1300,6 +1302,11 @@ async function assembleServer(
       }
     };
     for (const a of accounts?.list().list ?? []) {
+      if (a.kiro?.vm) {
+        rows.push({ ref: { machine: 'local', type: 'kirocli', accountId: a.id }, label: a.label || a.kiro.email || a.id, groupLabel: 'Kiro',
+          icon: 'kiro', state: 'unknown', isDefault: false });
+        continue;
+      }
       const unsupported = a.kiro || a.codebuddy ? '桥接账号不能在虚拟机里使用'
         : isIsolatedDir(accounts?.dirFor(a.id)) ? undefined : '请重新添加账号，在虚拟机里登录';
       rows.push({ ref: { machine: 'local', type: 'claude', accountId: a.id }, label: a.label || a.name || (a.isDefault ? '默认账号' : a.id),
@@ -1357,7 +1364,7 @@ async function assembleServer(
       },
       installed: type => {
         if (!isDelegateBackendId(type)) return { available: false, reason: '引擎未注册' };
-        if (vmMode && (type === 'claude' || type === 'agy')) return { available: true };
+        if (vmMode && (type === 'claude' || type === 'agy' || type === 'kirocli')) return { available: true };
         cliWatch.check(type);
         const { installed, version, unavailableReason } = environment[type];
         return { available: installed && !unavailableReason, reason: unavailableReason, cliVersion: version ?? undefined };
@@ -2069,11 +2076,19 @@ async function assembleServer(
   };
   const codexPools = [codexPool, textCodexPool];
   // 新引擎的委派进程不经过 spawnSubagent，与旧入口的进程相加；旧后端的进程两边都记，取较大者。
+  // 虚拟机里的委派进程同样不经过连接池；本机模式的计数保持原样。
+  const vmDelegate = (backend: 'agy' | 'kirocli') => {
+    const bound = vmMode ? delegateBackends[backend] : undefined;
+    return bound instanceof GenericDelegateBackend ? bound : undefined;
+  };
   const claudeDelegates = (id?: string) => {
     const spawned = id === undefined ? [...subagentProcesses.values()].reduce((sum, n) => sum + n, 0) : subagentProcesses.get(id) ?? 0;
     const bound = delegateBackends.claude;
-    return bound instanceof GenericDelegateBackend ? spawned + bound.runningCount(id) : Math.max(spawned, claudeBackend.runningCount(id));
+    const claude = bound instanceof GenericDelegateBackend ? spawned + bound.runningCount(id) : Math.max(spawned, claudeBackend.runningCount(id));
+    return claude + (vmDelegate('kirocli')?.runningCount(id) ?? 0);
   };
+  const familyDelegates = (family: AccountFamily, id?: string) => family === 'claude' ? claudeDelegates(id)
+    : family === 'agy' ? vmDelegate('agy')?.runningCount(id) ?? 0 : 0;
   const mainCount = (family: AccountFamily, id?: string, idle = false) => {
     if (family === 'codebuddy' || family === 'dsh') return 0;
     if (idle && id !== undefined) return manager.processCount(id, family);
@@ -2091,7 +2106,7 @@ async function assembleServer(
     if (family === 'pi') return main + (piAccounts?.running(id) ?? 0);
     if (family === 'codex') return codexPools.reduce((n, pool) => n + pool.runningCount(id), main);
     return acpPools[family].reduce((n, pool) => n + pool.runningCount(id),
-      main + (family === 'claude' ? claudeDelegates(id) : 0));
+      main + familyDelegates(family, id));
   };
   // 经理自己核对登录、测试和 operation 租约（含自身登录豁免）。这里只看外部进程。
   const occupied = ({ family, id }: AccountKey) => {
@@ -2100,7 +2115,7 @@ async function assembleServer(
     if (family === 'pi') return !!piAccounts?.running(id);
     if (family === 'codex') return codexPools.some(pool => pool.stats(id).processes > 0);
     return acpPools[family].some(pool => pool.runningCount(id) > 0 || pool.hasAccountProcess(id))
-      || (family === 'claude' && claudeDelegates(id) > 0);
+      || familyDelegates(family, id) > 0;
   };
   const externalOccupancy = (family: AccountFamily) => ({ occupied: (id: string) => occupied({ family, id }) });
   const claudeRunning = (id?: string) => id === undefined
@@ -2121,7 +2136,7 @@ async function assembleServer(
       cwd: translateCwd,
       candidates: () => [accountId],
       executionGeneration: (backend, id) => executionGeneration(backend as DelegateBackendId, id),
-      cliInstalled: b => b === 'claude' || b === 'agy' ? true : undefined,
+      cliInstalled: b => b === 'claude' || b === 'agy' || b === 'kirocli' ? true : undefined,
       accountKind: (b, id) => isDelegateBackendId(b) ? textAccountKind(b, id) : undefined,
     }),
   } : undefined;
@@ -2142,7 +2157,11 @@ async function assembleServer(
     stopDelegate: (id) => {
       claudeBackend.stopAccount(id);
       if (delegateBackends.claude instanceof GenericDelegateBackend) delegateBackends.claude.stopAccount(id);
+      vmDelegate('kirocli')?.stopAccount(id);
     },
+    vmTestKiro: vmTestDeps && ((id, timeoutMs) => runVmAccountTest(vmTestDeps, {
+      type: 'kirocli', id, timeoutMs, prompt: AGY_TEST_PROMPT, model: null,
+    })),
     kiroState: (id, dir) => {
       const st = kiro?.accountState(id, dir) ?? { proxy: 'stopped' as const, error: null, credential: 'unknown' as const };
       if (!kirocliCli.installed()) return { ...st, kirocli: false, kirocliReason: KIROCLI_NOT_INSTALLED };
@@ -2232,13 +2251,22 @@ async function assembleServer(
       infoChanged: (id, generation) => accounts!.kiroInfoChanged(id, generation),
       runtimeChanged: targets => notifyProjection?.([], targets ?? 'all'),
     },
+    vm: vmMode ? {
+      ready: vmLoginReady('kirocli'),
+      start: async (id, signal, args) => {
+        if (!dual?.local.kiroLogin) throw new HttpError(409, '虚拟机不可用，无法登录');
+        return dual.local.kiroLogin(id, args, signal);
+      },
+      page: vmLoginPage('kirocli'),
+      createPending: (method, label) => accounts!.createPendingKiro(method, label),
+    } : undefined,
   });
   kiro.init();
   accounts.registerModelMapSource({
     id: 'kiro',
     label: 'kiro.rs',
     autoUpdates: true,
-    match: (c) => !!c.kiro,
+    match: (c) => !!c.kiro && !isVmKiro(c.kiro),
     list: async (id) => (await kiro!.modelList(id)).models,
     // 自定义标记已清掉：立即从 kiro.rs 重新拉取（失败保留旧映射，后台刷新会继续尝试）
     restore: async (id) => {
@@ -2281,7 +2309,12 @@ async function assembleServer(
     ...externalOccupancy('agy'),
     // 只有已捕获 Agy 原身份的池可提供额度来源；目录保护仍覆盖全部四池。
     livePids: (id) => id ? acpPool.refreshablePids(id) : [],
-    stopAccount: (id, force) => acpPools.agy.every(pool => pool.stopAccount(id, force)),
+    stopAccount: (id, force) => {
+      const delegate = vmDelegate('agy');
+      if (!force && delegate?.runningCount(id)) return false;
+      delegate?.stopAccount(id);
+      return acpPools.agy.every(pool => pool.stopAccount(id, force));
+    },
     resetAccount: (id) => acpPools.agy.forEach(pool => pool.resetAccount(id)),
     onChanged: () => {
       for (const cb of adapterListeners.agy) cb();
@@ -2561,9 +2594,13 @@ async function assembleServer(
       for (const cb of claudeListeners) cb();
     },
     onUsageInvalid: id => usages.get(id)?.reset(),
-    kiroRuntime: (id, generation) => ({
-      ...kiro!.peekAccountState(id, generation), kirocliInstalled: environment.kirocli.installed,
-    }),
+    kiroRuntime: (id, generation) => {
+      const row = accountDb.get({ family: 'claude', id });
+      const vm = isIsolatedDir(row?.dir, 'kirocli');
+      return { ...kiro!.peekAccountState(id, generation), kirocliInstalled: environment.kirocli.installed,
+        // 登录流程核实后才写登录状态，这里不再读文件
+        ...(vm && { vm: { loggedIn: row?.observation?.login.status === 'loggedIn' } }) };
+    },
     onGenerationChange: (key, identityChanged, kiro) => {
       if (kiro) kiroTokens.forget(key.id);
       try { translateEngine.dropIdle(key); }
@@ -2603,7 +2640,7 @@ async function assembleServer(
       // 旧 balance() 还会枚举全部凭据同步邮箱。这里只用同一 Admin 单账号余额入口，不启动服务。
       if (signal.aborted || !kiro!.proxy.isRunning() || kiro!.proxy.serviceState().proxy !== 'ready') return null;
       const meta = resolveApi(id, dir)?.kiro;
-      if (!meta || isLegacyKiro(meta)) return null;
+      if (!meta || !hasKiroCredential(meta)) return null;
       const { ok, json } = await kiro!.proxy.request('GET', `/credentials/${meta.credentialId}/balance`);
       if (signal.aborted || !ok || !json || typeof json !== 'object') return null;
       const { currentUsage, usageLimit, subscriptionTitle, nextResetAt } = json as Record<string, unknown>;
@@ -2630,7 +2667,7 @@ async function assembleServer(
   publicAccounts = () => filterSubagentAccountsForMode(
     accountSnapshots.subagentAccounts(environment.kirocli.installed),
     vmMode,
-    (id, type) => type === 'agy' ? !!agyAccounts?.accountFor(id) : isIsolatedDir(accounts.dirFor(id), 'claude'),
+    (id, type) => type === 'agy' ? !!agyAccounts?.accountFor(id) : isIsolatedDir(accounts.dirFor(id), type),
   );
   const previews = new Previews();
   const pricing = opts.pricing ?? new PricingService({ file: path.join(opts.stateFile ? path.dirname(opts.stateFile) : cosyeeHome(), 'pricing.json') });
@@ -3566,6 +3603,6 @@ export function resolveLocalKiroEndpoint(
     throw new Error('没有对应位置的 Kiro 实例');
   const target = deps.kiroTarget(ref.accountId);
   const api = target && deps.resolveApi(ref.accountId, target.dir);
-  if (!api?.kiro || isLegacyKiro(api.kiro)) throw new Error('Kiro 账号配置不可用');
+  if (!api?.kiro || !hasKiroCredential(api.kiro)) throw new Error('Kiro 账号配置不可用');
   return { namespaceId: null, group: ref.accountId, credentialId: api.kiro.credentialId, baseUrl: api.baseUrl };
 }

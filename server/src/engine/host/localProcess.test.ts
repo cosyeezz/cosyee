@@ -77,3 +77,19 @@ it('localSpawn 拒绝用独立目录启动本机 agy', () => {
   expect(() => spawnFn('agy', ['acp', '--gemini-dir', path.dirname(dir), '--app-data-dir', 'aaaa1111'], { cwd: tmp } as never))
     .toThrow('只能在虚拟机里使用');
 });
+
+it('localSpawn 拒绝用独立目录启动本机 kiro-cli，本机账号目录照常放行', () => {
+  prevHome = process.env.COSYEE_HOME;
+  tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'cosyee-localproc-kiro-'));
+  process.env.COSYEE_HOME = tmp;
+  const dir = path.join(isolatedAccountsRoot('kirocli'), 'aaaa1111');
+  fs.mkdirSync(dir, { recursive: true });
+  const spawnFn = localSpawn({ accounts: {}, codexAccounts: {}, createAppTools: () => ({}) } as never, () => undefined, undefined, 'kirocli');
+  const command = path.join(tmp, 'missing-kiro-cli');
+  const run = (home: string) => spawnFn(command, ['whoami'], { cwd: tmp, env: { KIRO_HOME: home } } as never);
+  expect(() => run(dir)).toThrow('只能在虚拟机里使用');
+  // 程序不存在，只看有没有越过目录检查
+  let proc: { on?: (event: string, cb: () => void) => void } | undefined;
+  expect(() => { proc = run(path.join(tmp!, 'accounts', 'aaaa1111')) as never; }).not.toThrow('只能在虚拟机里使用');
+  proc?.on?.('error', () => {});
+});

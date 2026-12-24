@@ -682,6 +682,7 @@ describe('GET /api/accounts/quota：Kiro / CodeBuddy / 订阅 / API 各类账号
     const accounts = {
       list: () => ({ list: opts.list }),
       isApi: (id: string) => (opts.apiIds ?? []).includes(id),
+      isVmKiroAccount: () => false,
     };
     const srv = await startTestHttp({
       port: () => 0,

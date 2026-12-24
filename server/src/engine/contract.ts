@@ -239,6 +239,8 @@ export interface AccountSite {
    * 同一 Namespace 的多个沙箱使用同号端口时由沙箱宿主按槽位隔离；端口列表在 open 后冻结。
    */
   loopback?: number[];
+  /** cli 表示登录信息由引擎命令行自己保存在 home 里，宿主不提供凭据 */
+  auth?: 'cli';
 }
 
 /** 在虚拟机里安装该引擎 CLI 的方法；版本跟随宿主机当前使用的版本 */
@@ -350,6 +352,7 @@ export interface DriverAccount {
   home: string;
   env: Record<string, string>;
   unset?: string[];
+  auth?: AccountSite['auth'];
 }
 
 export interface DriverProbe {

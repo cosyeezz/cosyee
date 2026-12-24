@@ -15,7 +15,7 @@ import { createCodeBuddyHost } from '../adapters/codebuddy/host.js';
 import { createCodeBuddyAdapter } from '../adapters/codebuddy/index.js';
 import { createDshHost } from '../adapters/dsh/host.js';
 import { createDshAdapter } from '../adapters/dsh/index.js';
-import { createKiroCliAdapter } from '../adapters/kirocli/index.js';
+import { createKiroCliAdapter, spawnKiroLogin } from '../adapters/kirocli/index.js';
 import { drainCleanup } from '../runtime/cancellation.js';
 import { CLOSE_WAIT_MS } from './delegateBackend.js';
 import { createKiroHost } from './kiro.js';
@@ -204,8 +204,9 @@ export function createLocalDualRuntime(o: LocalDualOptions): LocalDualRuntime {
     legacy: id => legacyDelegate('codebuddy', id) })));
   if (o.dsh) registry.register(createDshAdapter(createDshHost({ ...o.dsh, machine,
     legacy: id => legacyDelegate('dsh', id) })));
-  if (o.kirocli) registry.register(createKiroCliAdapter({ machine, ...createKiroHost({ ...o.kirocli,
-    legacy: id => legacyDelegate('kirocli', id) }) }));
+  const kiroAdapter = o.kirocli && createKiroCliAdapter({ machine, ...createKiroHost({ ...o.kirocli,
+    vm: !!routing, legacy: id => legacyDelegate('kirocli', id) }) });
+  if (kiroAdapter) registry.register(kiroAdapter);
 
   function serial<T>(id: string, run: () => Promise<T>): Promise<T> {
     if (disposed) return Promise.reject(fault('ENGINE_UNAVAILABLE', '本机引擎已关闭'));
@@ -402,6 +403,8 @@ export function createLocalDualRuntime(o: LocalDualOptions): LocalDualRuntime {
   return { registry, store, nativeId, evidence,
     claudeLogin: { start: (id, signal) => claude.login!(id, { signal }), profile: id => claude.loginProfile(id) },
     ...(agyAdapter && { agyLogin: (id: string, signal: AbortSignal) => agyAdapter.login!(id, { signal }) }),
+    ...(kiroAdapter && { kiroLogin: (id: string, args: readonly string[], signal: AbortSignal) =>
+      spawnKiroLogin(kiroAdapter, registry.placement, { machine, type: 'kirocli', accountId: id }, args, signal) }),
     open: c => withoutDirectScope(() => serial(c.init.sessionId, () => acquire(c))),
     release: (id, expected) => serial(id, () => release(id, expected)),
     switchAccount: (id, from, to, restore) => serial(id, () => switchAccount(id, from, to, restore)),

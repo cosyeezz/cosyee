@@ -1185,6 +1185,34 @@ it('实际 Codex 经理拒绝 operation 下的普通移除；collection 不挡�
   expect(fs.existsSync(dir)).toBe(false);
 });
 
+it('虚拟机里登录的 Kiro 账号：不查余额也不记失败，彻底删除只清自己的目录', async () => {
+  const db = memory();
+  const { deps, open, scheduler } = fixture(db);
+  deps.cleanupKiro = async () => 'clean';
+  const root = isolatedAccountsRoot('kirocli');
+  const key = { family: 'claude', id: 'kirovm01' } as const;
+  const dirs = [key.id, 'kirovm02'].map(id => path.join(root, id));
+  dirs.forEach((dir, i) => {
+    put(dir, 'cosyee-api.json', { apiKey: '', kiro: { method: 'google', cli: true } });
+    put(dir, 'data.sqlite3', {});
+    put(path.join(dir, 'sessions'), 'a.json', {});
+    db.write([{ op: 'add', family: 'claude', account: { id: path.basename(dir), label: '', dir, createdAt: 1 + i }, api: { kind: 'kiro' } }]);
+  });
+  db.write([{ op: 'observe', key, generation: db.get(key)!.generation, value: { at: Date.now() - 1000, login: { status: 'loggedIn' } } }]);
+  const service = open();
+  await tick();
+  service.start();
+  scheduler.start();
+  await service.refresh(key);
+  expect(deps.balance).not.toHaveBeenCalled();
+  expect(deps.usage).not.toHaveBeenCalled();
+  expect(db.get(key)?.observation?.quota.checkedAt).toBeNull();
+  db.write([{ op: 'remove', key, at: Date.now() }]);
+  await service.purge({ ...key, confirm: 'purge' });
+  expect(fs.existsSync(dirs[0])).toBe(false);
+  expect(fs.readdirSync(dirs[1]).sort()).toEqual(['cosyee-api.json', 'data.sqlite3', 'sessions']);
+});
+
 it('真实调度入口区分后台和手动刷新：新鲜窗口仅跳过后台，手动走真实单账号来源', async () => {
   const db = memory();
   const { deps, open, scheduler, sources } = fixture(db);

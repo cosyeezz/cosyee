@@ -44,6 +44,8 @@ export interface RunCommandOpts {
 export type CommandRunner = (cmd: string, args: string[], opts: RunCommandOpts) => Promise<CommandResult>;
 
 export interface KiroEngineOptions {
+  /** 不允许下载和检查更新的原因；虚拟机模式才有 */
+  disabled?: string;
   /** 引擎数据目录；默认 cosyeeHome()/kiro-rs */
   rootDir?: () => string;
   /** 环境变量（测试可注入） */
@@ -390,6 +392,7 @@ export class KiroEngine {
    * 已有引擎的定期检查与更新由 components/updater.ts 统一调度。
    */
   maybeAutoInstall(): void {
+    if (this.opts.disabled) return;
     if (!this.opts.hasKiroAccounts?.()) return;
     if (this.binaryPath()) return;
     try {
@@ -443,6 +446,7 @@ export class KiroEngine {
 
   /** 手动检查最新 release */
   async check(): Promise<KiroEngineStatus> {
+    if (this.opts.disabled) throw new HttpError(409, this.opts.disabled);
     if (!this.platformPick()) throw new HttpError(400, '当前平台没有预编译包');
     try {
       await this.fetchRelease();
@@ -454,6 +458,7 @@ export class KiroEngine {
 
   /** 触发后台下载安装最新版（同一时间只允许一个）；平台没有预编译包时直接返回 400 */
   startBuild(): KiroEngineStatus {
+    if (this.opts.disabled) throw new HttpError(409, this.opts.disabled);
     if (this.buildState.state === 'running') return this.status();
     const pick = this.platformPick();
     if (!pick) throw new HttpError(400, '当前平台没有预编译包');

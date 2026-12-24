@@ -1,9 +1,10 @@
+import path from 'node:path';
 import { expect, it, vi } from 'vitest';
 import type { DriverProcess, GuestInstall } from '../../contract.js';
 import type { AdapterOptions, Account } from './adapter.js';
 import { createDshAdapter } from '../dsh/index.js';
 import { createPiAdapter } from '../pi/index.js';
-import { createKiroCliAdapter } from '../kirocli/index.js';
+import { createKiroCliAdapter, spawnKiroLogin } from '../kirocli/index.js';
 
 const install: GuestInstall = { kind: 'npm', package: 'fixture', bin: 'fixture', version: '1' };
 
@@ -66,4 +67,39 @@ it('ACP 适配器仅在注入 login 实现时声明并暴露 login 能力', asyn
   const withoutLogin = createDshAdapter(base);
   expect(withoutLogin.capabilities.some(c => c.id === 'login')).toBe(false);
   expect(withoutLogin.login).toBeUndefined();
+});
+
+it('虚拟机里的 Kiro 账号只能放进沙箱，没登录时也能取到登录位置，不查宿主凭据', async () => {
+  const forAccount = vi.fn(async () => { throw new Error('unexpected'); });
+  const home = path.resolve('/tmp/kiro-vm');
+  const kiro = createKiroCliAdapter({
+    machine: 'local', install: async () => install, instances: { forAccount },
+    accounts: async () => [
+      { id: 'vm1', label: '', home, state: 'auth-required', vm: true },
+      { id: 'host1', label: '', home, state: 'ready' },
+      { id: 'host2', label: '', home, state: 'auth-required' },
+    ],
+  });
+  const site = await kiro.site('vm1', 'sandbox');
+  expect(site).toMatchObject({ auth: 'cli', env: { KIRO_HOME: site.home, KIRO_TEST_DB_PATH: site.home + '/data.sqlite3' } });
+  for (const [id, where] of [['vm1', 'host'], ['host1', 'sandbox'], ['host2', 'sandbox']] as const) {
+    await expect(kiro.site(id, where)).rejects.toMatchObject({ code: 'ACCOUNT_UNAVAILABLE' });
+  }
+  expect((await kiro.site('host1', 'host')).auth).toBeUndefined();
+  const ref = { machine: 'local', type: 'kirocli', accountId: 'vm1' } as const;
+  for (const op of ['kiro.apiKey', 'kiro.accessToken']) {
+    await expect(kiro.hostCall!(op, {}, ref)).rejects.toMatchObject({ code: 'UNSUPPORTED' });
+  }
+  expect(forAccount).not.toHaveBeenCalled();
+
+  const proc = {} as DriverProcess;
+  const spawn = vi.fn(async () => proc);
+  const signal = new AbortController().signal;
+  const start = (mode: 'vm' | 'local') =>
+    spawnKiroLogin(kiro, { resolve: () => ({ mode }), spawn } as never, ref, ['whoami'], signal);
+  await expect(start('local')).rejects.toMatchObject({ code: 'UNSUPPORTED' });
+  expect(spawn).not.toHaveBeenCalled();
+  expect(await start('vm')).toBe(proc);
+  expect(spawn).toHaveBeenCalledWith(ref, 'kirocli', ['whoami'],
+    { signal, env: expect.objectContaining({ KIRO_HOME: site.home }) });
 });
