@@ -44,7 +44,7 @@ const readSettings = () => {
 let model = arg('--model') || 'sonnet', effort = arg('--effort') || 'low', ultra = !!readSettings()?.ultracode;
 if (id) {
   const settings = readSettings(), deny = settings?.permissions?.deny;
-  trace({ start: id, resume: argv.includes('--resume'), account: path.basename(process.env.CLAUDE_CONFIG_DIR), mode: arg('--permission-mode'), appendPrompt: arg('--append-system-prompt') || '', disallowedTools: arg('--disallowedTools') || '', settingsDeny: Array.isArray(deny) ? deny : [], ultracode: settings && (settings.ultracode ?? false), effort: arg('--effort') || '', settings: arg('--settings') || '', compactProc: !argv.includes('--disable-slash-commands') });
+  trace({ start: id, resume: argv.includes('--resume'), account: path.basename(process.env.CLAUDE_CONFIG_DIR), model: arg('--model') || '', mode: arg('--permission-mode'), appendPrompt: arg('--append-system-prompt') || '', disallowedTools: arg('--disallowedTools') || '', settingsDeny: Array.isArray(deny) ? deny : [], ultracode: settings && (settings.ultracode ?? false), effort: arg('--effort') || '', settings: arg('--settings') || '', compactProc: !argv.includes('--disable-slash-commands') });
   // 与真实命令行一致：没有历史不能续接，已有历史不能用同一编号新建。
   if (argv.includes('--resume') !== fs.existsSync(file)) { process.stderr.write('session mismatch'); process.exit(1); }
 }
@@ -102,7 +102,8 @@ process.stdin.on('data', d => {
       const r = m.request;
       const ok = (response = {}) => send({ type: 'control_response', response: { request_id: m.request_id, subtype: 'success', response } });
       const fail = () => send({ type: 'control_response', response: { request_id: m.request_id, subtype: 'error', error: '模拟控制失败' } });
-      if (r.subtype === 'initialize') ok({ models: ['sonnet', ...(ultraTest ? ['haiku'] : [])].map(value => ({ value, displayName: value === 'sonnet' ? 'Sonnet' : 'Haiku', supportedEffortLevels: ['low', 'high'] })) });
+      if (r.subtype === 'initialize') ok({ models: ['sonnet', ...(ultraTest ? ['haiku', 'opus'] : [])].map(value => ({ value, displayName: value[0].toUpperCase() + value.slice(1),
+        supportedEffortLevels: value === 'opus' ? ['low', 'medium', 'high'] : ['low', 'high'] })) });
       else if (ultraTest && r.subtype === 'set_model') { model = r.model; trace({ setModel: model }); ok(); }
       else if (ultraTest && r.subtype === 'apply_flag_settings') {
         trace({ flags: r.settings });
@@ -183,7 +184,7 @@ require('readline').createInterface({ input: process.stdin }).on('close', () => 
 `;
 
 export interface Trace { flags?: { effortLevel?: string; ultracode?: boolean }; readFlags?: boolean; setModel?: string; fork?: string; start?: string; resume?: boolean; user?: string; uuid?: string; rewind?: string;
-  account?: string; sandbox?: string; interrupt?: string; answer?: string; mode?: string; setMode?: string;
+  account?: string; model?: string; sandbox?: string; interrupt?: string; answer?: string; mode?: string; setMode?: string;
   appendPrompt?: string; disallowedTools?: string; settingsDeny?: string[]; ultracode?: boolean; effort?: string; settings?: string; compactProc?: boolean }
 export interface Host {
   manager: Manager; dual: DualApplication; stops: StopStore; queues: QueueStore; dots: DotState;
@@ -333,6 +334,8 @@ export function crashFixture(engine: 'claude' | 'codex' = 'claude', ultraTest?: 
     /** 假命令行收到的用户消息 */
     received: () => read().filter(t => t.user !== undefined).map(t => t.user!),
     starts: () => read().filter(t => t.start),
+    /** 假命令行收到的模型、强度和消息，按先后 */
+    inputs: () => read().filter(t => t.setModel || t.flags || t.user !== undefined),
     forks: () => read().filter(t => t.fork).map(t => t.fork!),
     rewinds: () => read().filter(t => t.rewind).map(t => t.rewind!),
     interrupts: () => read().filter(t => t.interrupt).length,

@@ -42,6 +42,8 @@ interface TraceEntry {
   sessionId?: string;
   text?: string;
   model?: string;
+  /** 收到消息时生效的强度 */
+  effort?: string;
 }
 
 const SID = '33333333-3333-4333-8333-333333333333';
@@ -100,6 +102,7 @@ const saveTurns = (id, turns) => {
   fs.writeFileSync(file, turns.map(t => JSON.stringify(t)).join('\n') + '\n');
 };
 const running = new Map();
+let model;
 const gateFile = traceFile + '.release';
 setInterval(() => {
   if (!running.size || !fs.existsSync(gateFile)) return;
@@ -121,12 +124,13 @@ require('readline').createInterface({ input: process.stdin }).on('close', () => 
   const fail = (message, code = -32600) => write({ id: m.id, error: { code, message } });
   const notify = (method, params) => write({ method, params: { threadId: id, ...params } });
   const b = readBehavior();
+  model = p.model || model;
   switch (m.method) {
     case 'initialized': return;
     case 'initialize': return reply({ userAgent: 'codex/0.177.1' });
     case 'config/read': return reply({ config: { mcp_servers: {} } });
     case 'account/read': return reply({ account: { type: 'apiKey' } });
-    case 'model/list': return reply({ data: ['gpt-5', 'gpt-5-mini'].map(model => ({ model, id: model, isDefault: model === 'gpt-5', inputModalities: ['text'],
+    case 'model/list': return reply({ data: ['gpt-5', 'gpt-5-mini', 'gpt-5-max'].map(model => ({ model, id: model, isDefault: model === 'gpt-5', inputModalities: ['text'],
       supportedReasoningEfforts: ['low', 'medium'], defaultReasoningEffort: 'low' })) });
     case 'thread/start': {
       const next = crypto.randomUUID();
@@ -177,7 +181,7 @@ require('readline').createInterface({ input: process.stdin }).on('close', () => 
         { id: p.clientUserMessageId || crypto.randomUUID(), type: 'userMessage', clientId: p.clientUserMessageId, content: p.input },
         { id: crypto.randomUUID(), type: 'agentMessage', text: '回复:' + text },
       ];
-      trace({ event: 'user', sessionId: id, text });
+      trace({ event: 'user', sessionId: id, text, model, effort: p.effort });
       saveTurns(id, [...(loadTurns(id) || []), { id: turn, status: 'inProgress', items }]);
       running.set(id, { turn, text });
       reply({ turn: { id: turn } });
@@ -313,7 +317,7 @@ rl.on('line', line => {
       return finish();
     }
     if (msg.type === 'get_available_models') {
-      return reply({ models: ['one', 'two'].map(id => ({ ...model, id, name: id })) });
+      return reply({ models: ['one', 'two', 'three'].map(id => ({ ...model, id, name: id })) });
     }
     if (msg.type === 'get_available_thinking_levels') {
       return reply({ levels: ['off', 'low', 'medium', 'high'] });
@@ -339,7 +343,7 @@ rl.on('line', line => {
     }
     if (msg.type === 'prompt' || msg.type === 'steer') {
       const text = String(msg.message || '');
-      trace({ event: 'user', sessionId: path.basename(sessionFile), text });
+      trace({ event: 'user', sessionId: path.basename(sessionFile), text, model: model.provider + '/' + model.id, effort: thinkingLevel });
       reply({ disposition: 'accepted' });
       send({ type: 'agent_start' });
       send({ type: 'turn_start' });
@@ -387,6 +391,7 @@ let currentModelId = 'gemini-4-hydrogen-low';
 const availableModels = [
   { modelId: 'gemini-4-hydrogen-low', name: 'Gemini Hydrogen' },
   { modelId: 'gemini-4-carbon-low', name: 'Gemini Carbon' },
+  { modelId: 'gemini-4-neon-low', name: 'Gemini Neon' },
 ];
 let waitingId = null;
 let waitingText = '';
@@ -475,7 +480,7 @@ for await (const line of createInterface({ input: process.stdin })) {
     }
   } else if (method === 'session/prompt') {
     const text = (params.prompt || []).map(x => x.text || '').join('');
-    trace({ event: 'user', sessionId, text });
+    trace({ event: 'user', sessionId, text, model: currentModelId });
     if (text.includes('HOLD')) {
       waitingId = id;
       waitingText = text;
@@ -1237,5 +1242,94 @@ describe('换号加载 - 公共场景', () => {
       if (lastSet) expect(lastSet.model?.startsWith(OTHER[engine].model)).toBe(false);
       expect(h.configs.get(SID)).toMatchObject(initial);
       expect(h.shownConfigs.some(c => c.model === OTHER[engine].model)).toBe(false);
+    }, 40_000);
+
+  /** 加载期间用户自己改的配置，与原值、换号带的值都不同 */
+  const PICKED = {
+    codex: { model: 'gpt-5-max', effort: 'medium' }, pi: { model: 'test/three', effort: 'high' }, agy: { model: 'gemini-4-neon', effort: 'low' },
+  } satisfies Record<NativeEngine, SessionConfig>;
+
+  /** 加载目标会话途中，按界面的真实入口改模型 */
+  async function pickDuringLoad(h: ReturnType<typeof createSwitchHarness>, mode: 'holdLoad' | 'holdFailLoad', extra: Parameters<typeof h.switchAccount>[1]) {
+    h.setBehavior({ b: { mode } });
+    const switching = h.switchAccount('b', { force: true, ...extra });
+    await until(() => h.readTrace().some(t => t.event === 'load' && t.account === 'b'));
+    await new Promise(r => setTimeout(r, 150));
+    const at = h.shownConfigs.length;
+    const picked = { ...h.configs.get(SID)!, ...PICKED[h.engine] };
+    h.manager.handle([...h.manager['clients']][0] as never, { t: 'config', sessionId: SID, config: picked } as never);
+    expect(h.errors).toEqual([]);
+    expect(h.configs.get(SID)).toMatchObject(PICKED[h.engine]);
+    await new Promise(r => setTimeout(r, 150));
+    h.releaseLoad();
+    const res = await switching;
+    await new Promise(r => setTimeout(r, 500));
+    return { res, shown: () => h.shownConfigs.slice(at) };
+  }
+  const settled = (h: ReturnType<typeof createSwitchHarness>, shown: SessionConfig[]) => {
+    const row = h.dual.local.store.get(SID);
+    return { config: h.configs.get(SID), shown, row: { model: row?.model, effort: row?.effort, account: row?.account.accountId }, live: h.manager['runners'].get(SID)?.config };
+  };
+
+  it.each((['codex', 'pi', 'agy'] as const).flatMap(engine => [[engine, true], [engine, false]] as const))(
+    'S20: %s 换号带模型=%s，加载期间用户改了模型和强度，换号成功后最终取值与 main 一致', async (engine, withModel) => {
+      const h = createSwitchHarness(engine);
+      await seedSession(h);
+      const { res, shown } = await pickDuringLoad(h, 'holdLoad', withModel ? OTHER[engine] : {});
+      const first = settled(h, shown());
+      h.send('换号后续聊');
+      await until(() => h.readTrace().some(t => t.event === 'user' && t.text?.includes('换号后续聊')));
+      await h.waitIdle();
+      console.log(`S20 ${engine} 带模型=${withModel}`, JSON.stringify({ res, first, after: settled(h, shown()) }));
+      expect(res).toMatchObject({ ok: true });
+      // main：applyConfig 用换号带的模型和强度；没带模型时用换号前的模型，强度取用户刚改的
+      const want = withModel ? OTHER[engine] : { model: DEFAULT_CONFIG[engine].model, effort: PICKED[engine].effort };
+      expect(first.config).toMatchObject(want);
+      expect(first.shown.at(-1) ?? first.config).toMatchObject(want);
+      expect(settled(h, shown())).toMatchObject({ config: want, row: { model: want.model, account: 'b' } });
+    }, 40_000);
+
+  it.each([['codex', false], ['pi', false], ['agy', true], ['agy', false]] as const)(
+    'S21: %s 额度路径=%s 加载期间用户改了模型和强度，加载失败退回后仍是用户改的值', async (engine, quota) => {
+      const h = createSwitchHarness(engine);
+      await seedSession(h);
+      const { res, shown } = await pickDuringLoad(h, 'holdFailLoad', { quota, ...OTHER[engine] });
+      const first = settled(h, shown());
+      h.send('退回后续聊');
+      await until(() => h.readTrace().some(t => t.event === 'user' && t.text?.includes('退回后续聊')));
+      await h.waitIdle();
+      console.log(`S21 ${engine} 额度=${quota}`, JSON.stringify({ res, first, after: settled(h, shown()) }));
+      // Agy 手动路径加载失败后走交接兜底，仍留在原账号续聊，整体返回成功
+      if (engine !== 'agy' || quota) expect(res.ok).toBe(false);
+      expect(first.config).toMatchObject(PICKED[engine]);
+      expect(first.shown.at(-1) ?? PICKED[engine]).toMatchObject(PICKED[engine]);
+      expect(settled(h, shown())).toMatchObject({ config: PICKED[engine], row: { model: PICKED[engine].model, effort: PICKED[engine].effort, account: 'a' } });
+      expect(h.errors).toEqual([]);
+      // 真正下发：原账号的命令行执行这条消息时，用的就是用户改的模型和强度
+      const got = h.readTrace().find(t => t.event === 'user' && t.text?.includes('退回后续聊'))!;
+      expect(got).toMatchObject(engine === 'agy' ? { account: 'a', model: 'gemini-4-neon-low' } : { account: 'a', ...PICKED[engine] });
+      if (engine === 'agy') expect(h.readTrace().filter(t => t.event === 'set_model' && t.account === 'a').at(-1)?.model).toBe('gemini-4-neon-low');
+    }, 40_000);
+
+  it.each([['codex', false], ['pi', false], ['agy', true], ['agy', false]] as const)(
+    'S23: %s 额度路径=%s 用户选了只有目标账号支持的模型，退回后保留原值并提示一次', async (engine, quota) => {
+      const h = createSwitchHarness(engine);
+      await seedSession(h);
+      const initial = { ...h.configs.get(SID)! };
+      const list = (...models: string[]) => models.map(id => ({ id, displayName: id, efforts: ['low', 'medium', 'high'] })) as never;
+      h.manager['modelLists'].set(engine + ':a', list(initial.model, OTHER[engine].model));
+      h.manager['modelLists'].set(engine + ':b', list(initial.model, OTHER[engine].model, PICKED[engine].model));
+      const { res, shown } = await pickDuringLoad(h, 'holdFailLoad', { quota, ...OTHER[engine] });
+      if (engine !== 'agy' || quota) expect(res).toMatchObject({ ok: false, code: 409 });
+      expect(h.errors).toEqual(['模型不可用']);
+      expect(h.configs.get(SID)).toMatchObject(initial);
+      expect(shown().at(-1)).toMatchObject(initial);
+      h.send('退回后续聊');
+      await until(() => h.readTrace().some(t => t.event === 'user' && t.text?.includes('退回后续聊')));
+      await h.waitIdle();
+      expect(h.errors).toEqual(['模型不可用']);
+      expect(settled(h, shown())).toMatchObject({ config: initial, row: { model: initial.model, account: 'a' } });
+      expect(h.readTrace().find(t => t.event === 'user' && t.text?.includes('退回后续聊'))?.account).toBe('a');
+      expect(h.readTrace().some(t => t.account === 'a' && t.model?.startsWith(PICKED[engine].model))).toBe(false);
     }, 40_000);
 });

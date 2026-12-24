@@ -1058,6 +1058,10 @@ export class Manager {
       cancelled: boolean;
       forced: boolean;
       promise: Promise<SwitchAccountResult>;
+      /** 换号前的配置 */
+      original?: SessionConfig;
+      /** 换号途中用户改过的配置，失败退回时保留 */
+      picked?: SessionConfig;
     }
   >();
   /** 当前进行中的全局主会话排空任务 */
@@ -2119,6 +2123,7 @@ export class Manager {
           this.requireId(msg.sessionId);
           if (this.isQuotaCompactActive(msg.sessionId)) throw new Error('会话正在压缩并切回原账号');
           this.validateSessionConfig(msg.sessionId, msg.config, true);
+          this.notePicked(msg.sessionId, msg.config);
           this.configs?.set(msg.sessionId, msg.config); // 没有进程时也要记下：刷新页面后据此还原
           const current = this.runners.get(msg.sessionId);
           current?.setConfig(msg.config);
@@ -3228,6 +3233,7 @@ export class Manager {
         handoff.deferred = true;
         handoff.heldIds.add(heldId);
       } else if (!quota) {
+        this.notePicked(id, config);
         this.configs?.set(id, config);
         this.cwdOf.set(id, cwd);
       }
@@ -9677,6 +9683,19 @@ export class Manager {
     return next;
   }
 
+  /** 换号途中记下用户改的配置，须在写入 configs 前调用。模型和强度只认用户改过的，换号写入的目标值不算 */
+  private notePicked(id: string, config: SessionConfig): void {
+    const entry = this.activeAccountSwitches.get(id);
+    if (!entry) return;
+    const shown = this.configs?.get(id);
+    const kept = entry.picked ?? entry.original ?? config;
+    entry.picked = {
+      ...config,
+      model: config.model === shown?.model ? kept.model : config.model,
+      effort: config.effort === shown?.effort ? kept.effort : config.effort,
+    };
+  }
+
   /** 新引擎会话配置确认后写回持久化配置并广播；按 revision 单调保护，不触发二次下发，被拒字段不写回 */
   syncEngineConfigured(info: EngineSessionInfo, result?: ConfigureResult): void {
     const id = info.sessionId;
@@ -9864,6 +9883,8 @@ export class Manager {
       cancelled: false,
       forced: opts.force === true,
       promise,
+      original: previous ?? saved ?? undefined,
+      picked: undefined as SessionConfig | undefined,
     };
     this.activeAccountSwitches.set(id, entry);
 
@@ -10108,12 +10129,21 @@ export class Manager {
               bindWritten = false;
             } else if (prevBound) this.accounts?.bind(id, prevBound);
             else this.accounts?.unbind?.(id);
-            const original = previous ?? saved;
+            const { original, picked } = entry;
+            let kept = picked ?? original;
+            if (original && picked && (picked.model !== original.model || picked.effort !== original.effort)) {
+              // 途中按目标账号的模型列表选的，原账号未必支持
+              const valid = this.validateEngineChoice(family, from, picked.model, id, picked.effort);
+              if (!valid.ok) {
+                kept = { ...picked, model: original.model, effort: original.effort };
+                this.emit(id, { t: 'error', message: valid.error });
+              }
+            }
             const current = this.configs?.get(id);
-            if (original && (current?.model !== original.model || current.effort !== original.effort)) {
-              this.configs?.set(id, original);
+            if (kept && (current?.model !== kept.model || current.effort !== kept.effort)) {
+              this.configs?.set(id, kept);
               // 目标账号上的新值可能已经推给界面
-              this.broadcast({ t: 'session.config', sessionId: id, config: original, account: from });
+              this.broadcast({ t: 'session.config', sessionId: id, config: kept, account: from });
             }
           } catch { restored = false; }
         }
@@ -10132,7 +10162,8 @@ export class Manager {
           this.emitAccountSwitch({ sessionId: id, state: 'failed', from, to: target, error: '迁移失败，改用交接' });
           this.activeAccountSwitches.delete(id);
           this.activeHandoffs.get(id)?.wake?.();
-          const organize = { account: from, model: previous.model, effort: previous.effort };
+          const { model, effort } = this.configs?.get(id) ?? previous;
+          const organize = { account: from, model, effort };
           try {
             const result = await this.handoffSession(id, { organize, target: { account: target, model: opts.model ?? previous.model, effort: opts.effort ?? previous.effort } }, { record: false });
             if (result.ok) return result;

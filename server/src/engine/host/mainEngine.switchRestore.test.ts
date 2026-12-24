@@ -43,3 +43,92 @@ it.each((['写绑定', '续跑前'] as const).flatMap(at => [[at, '已指定'], 
     expect(f.starts().at(-1)).toMatchObject({ account: 'claude', resume: true });
     expect(pick()).toMatchObject({ account: before.account, bound: 'a', config: CONFIG });
   }, 40_000);
+
+it.each(['等待排空', '续跑前'] as const)('S22: Claude 换号中（%s）用户改了模型和强度，换号失败退回后仍是用户改的值', async at => {
+  f = crashFixture('claude', 'normal');
+  const h: Host = f.boot();
+  const m = h.manager;
+  const shown: SessionConfig[] = [];
+  const client = { send: (x: { t: string; config?: SessionConfig; message?: string }) => {
+    if (x.t === 'session.config') shown.push(x.config!);
+    if (x.t === 'error') h.errors.push(String(x.message));
+  } } as never;
+  m['clients'].add(client);
+  const chat = async (text: string, isNew = false) => {
+    m['sendInternal'](SID, h.cwd, text, m['configs']!.get(SID)!, { msgId: crypto.randomUUID(), mode: 'later', isNew });
+    await until(() => h.errors.length || f!.received().some(t => t.includes(text)), text);
+    expect(h.errors).toEqual([]);
+    await until(() => !h.dual.queue.outstanding(SID) && !h.store.hasStaged(SID) && m['runners'].get(SID)?.status === 'idle', '会话没有回到空闲');
+  };
+  await chat('你好', true);
+  const picked = { ...m['configs']!.get(SID)!, model: 'opus', effort: 'medium' as const };
+  // 用户改完后界面就显示所选值，只看之后推送的配置
+  const pick = () => { shown.length = 0; m.handle(client, { t: 'config', sessionId: SID, config: picked } as never); };
+  if (at === '等待排空') {
+    const drain = m.drainSession.bind(m);
+    vi.spyOn(m, 'drainSession').mockImplementationOnce(async (...args) => { pick(); return drain(...args); });
+    vi.spyOn(m, 'resumeSession').mockRejectedValueOnce(Error('目标账号已停用'));
+  } else vi.spyOn(m, 'resumeSession').mockImplementationOnce(async () => { pick(); throw Error('目标账号已停用'); });
+  const res = await m.switchSessionAccount(SID, 'b', { force: true, model: 'haiku', effort: 'high' });
+  await new Promise(r => setTimeout(r, 500));
+  const row = h.store.get(SID)!;
+  console.log(`S22 claude ${at}`, JSON.stringify({ res, errors: h.errors, config: m['configs']!.get(SID), shown, row: { model: row.model, effort: row.effort, account: row.account.accountId } }));
+  expect(res).toMatchObject({ ok: false });
+  expect(h.errors).toEqual([]);
+  expect(m['configs']!.get(SID)).toMatchObject({ model: 'opus', effort: 'medium' });
+  expect(shown.at(-1) ?? picked).toMatchObject({ model: 'opus', effort: 'medium' });
+  await chat('退回后续聊');
+  expect(f.starts().at(-1)).toMatchObject({ account: 'claude', resume: true });
+  expect(h.store.get(SID)).toMatchObject({ account: { accountId: 'a' }, model: 'opus', effort: 'medium' });
+  // 真正下发：原账号的命令行在执行这条消息前收到用户改的模型和强度
+  const inputs = f.inputs();
+  const before = inputs.slice(0, inputs.findIndex(t => t.user?.includes('退回后续聊')));
+  expect(before.filter(t => t.setModel).at(-1)?.setModel ?? f.starts().at(-1)?.model).toBe('opus');
+  expect(before.filter(t => t.flags?.effortLevel).at(-1)?.flags?.effortLevel ?? f.starts().at(-1)?.effort).toBe('medium');
+}, 40_000);
+
+it('S23: Claude 换号中用户选了原账号不支持的模型，退回后保留原值并提示一次', async () => {
+  f = crashFixture('claude', 'normal');
+  const h: Host = f.boot();
+  const m = h.manager;
+  const errors: string[] = [];
+  const client = { send: (x: { t: string; message?: string }) => { if (x.t === 'error') errors.push(String(x.message)); } } as never;
+  m['clients'].add(client);
+  m['subs'].set(SID, new Set([client]) as never);
+  const chat = async (text: string, isNew = false) => {
+    m['sendInternal'](SID, h.cwd, text, m['configs']!.get(SID)!, { msgId: crypto.randomUUID(), mode: 'later', isNew });
+    await until(() => f!.received().some(t => t.includes(text)), text);
+    await until(() => !h.dual.queue.outstanding(SID) && !h.store.hasStaged(SID) && m['runners'].get(SID)?.status === 'idle', '会话没有回到空闲');
+  };
+  await chat('你好', true);
+  const available = m.modelAvailableOnAccount.bind(m);
+  vi.spyOn(m, 'modelAvailableOnAccount').mockImplementation((id, account, model) => !(account === 'a' && model === 'opus') && available(id, account, model));
+  vi.spyOn(m, 'resumeSession').mockImplementationOnce(async () => {
+    m.handle(client, { t: 'config', sessionId: SID, config: { ...m['configs']!.get(SID)!, model: 'opus', effort: 'medium' } } as never);
+    throw Error('目标账号已停用');
+  });
+  expect(await m.switchSessionAccount(SID, 'b', { force: true, model: 'haiku', effort: 'high' })).toMatchObject({ ok: false, code: 409 });
+  expect(errors).toEqual(['该账号不支持模型 opus']);
+  expect(m['configs']!.get(SID)).toMatchObject(CONFIG);
+  await chat('退回后续聊');
+  expect(errors).toHaveLength(1);
+  expect(h.store.get(SID)).toMatchObject({ account: { accountId: 'a' }, model: CONFIG.model });
+  expect(f.inputs().some(t => t.setModel === 'opus')).toBe(false);
+}, 40_000);
+
+it('Claude 换号写入目标模型后用户只切换计划模式，退回后恢复原模型和强度、保留计划模式', async () => {
+  f = crashFixture('claude', 'normal');
+  const h: Host = f.boot();
+  const m = h.manager;
+  h.send('你好', undefined, true);
+  await until(() => f!.received().includes('你好'));
+  await until(() => !h.dual.queue.outstanding(SID) && m['runners'].get(SID)?.status === 'idle');
+  vi.spyOn(m, 'resumeSession').mockImplementationOnce(async () => {
+    const shown = m['configs']!.get(SID)!;
+    expect(shown).toMatchObject({ model: 'haiku', effort: 'high' });
+    m.handle({ send() {} } as never, { t: 'config', sessionId: SID, config: { ...shown, permissionMode: 'plan' } } as never);
+    throw Error('目标账号已停用');
+  });
+  expect(await m.switchSessionAccount(SID, 'b', { force: true, model: 'haiku', effort: 'high' })).toMatchObject({ ok: false });
+  expect(m['configs']!.get(SID)).toMatchObject({ ...CONFIG, permissionMode: 'plan' });
+}, 40_000);
