@@ -14,11 +14,17 @@ vi.mock('./assets.ts', async () => ({ ...await vi.importActual('./assets.ts'), e
 const name = 'cosyee-engine-test-vmbase-unit';
 async function fixture() {
   const disk = await mkdtemp(join(tmpdir(), 'cosyee-import-'));
-  const state = { base: '', imports: 0, commands: [] as string[], wsl: 0, install: 0, afterInstall: 0, importError: '', installs: 0 };
+  const state = { base: '', imports: 0, commands: [] as string[], wsl: 0, install: 0, afterInstall: 0, importError: '', installs: 0, held: 0 };
   vi.mocked(spawn).mockImplementation(((file: string, args: string[]) => {
-    const child = Object.assign(new EventEmitter(), { stdout: new PassThrough(), stderr: new PassThrough(), stdin: new PassThrough() });
+    const child = Object.assign(new EventEmitter(), { stdout: new PassThrough(), stderr: new PassThrough(), stdin: new PassThrough(), unref() {} });
     const command = args.join(' ');
     state.commands.push(command);
+    // 占位进程和真的 cat 一样，输入管道关闭才退出。
+    if (command.endsWith('--exec cat')) {
+      state.held++;
+      child.stdin.once('finish', () => { state.held--; child.emit('close', 0); });
+      return child;
+    }
     queueMicrotask(() => {
       let code = 0;
       if (command.includes('runas')) {
@@ -51,6 +57,18 @@ it('导入失败保留归属和原因，再次 ensure 恢复，不重复导入',
   await vm.ensure();
   expect(state.imports).toBe(2);
   expect(state.commands.join('\n')).not.toMatch(/--unregister|apt-get/);
+});
+
+it('打开期间留一个进程，免得 WSL 把空闲的发行版关掉；停止后释放，再打开重新留', async () => {
+  const { state, vm } = await fixture();
+  state.imports = 1;
+  await vm.ensure();
+  await vm.ensure();
+  expect(state.held).toBe(1);
+  await vm.stop();
+  await vi.waitFor(() => expect(state.held).toBe(0));
+  await vm.ensure();
+  expect(state.held).toBe(1);
 });
 
 it('同名异目录、标记不匹配及未注册的磁盘均不启动、不删除', async () => {

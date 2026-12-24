@@ -1,4 +1,4 @@
-import { spawn } from 'node:child_process';
+import { spawn, type ChildProcess } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
 import { mkdir, readFile, rm, stat, writeFile } from 'node:fs/promises';
 import { assets, ensureAsset } from './assets.ts';
@@ -135,11 +135,27 @@ export function createVmHost(options: WslOptions, platform = process.platform): 
   let pending: Promise<void> | undefined;
   let owned = false;
   let component: Promise<boolean> | undefined;
+  let holder: ChildProcess | undefined;
   const publish = (s: VmStatus) => {
     current = s;
     for (const cb of listeners) cb({ ...s });
     return s;
   };
+
+  /**
+   * 发行版里没有进程时，WSL 约 15 秒后会自己把它关掉，所以打开期间留一个进程。
+   * cat 读到输入管道关闭就退出：服务异常退出后不会一直占着虚拟机。
+   */
+  function hold() {
+    if (holder) return;
+    const child = spawn(wsl, [...argv, 'cat'], { windowsHide: true, stdio: ['pipe', 'ignore', 'ignore'] });
+    const gone = () => { if (holder === child) holder = undefined; };
+    child.once('error', gone);
+    child.once('close', gone);
+    child.stdin.on('error', () => {});
+    child.unref();
+    holder = child;
+  }
 
   async function inspect() {
     // 先查注册表中的磁盘位置，不执行可能触发默认发行版启动的探测命令。
@@ -272,6 +288,7 @@ echo ${version} > /opt/engine/version`], '虚拟机 Node 安装失败', { input:
       }
       await checked(wsl, [...argv, 'install', '-d', '-m', '711', '/run/engine'], '虚拟机初始化失败', { signal });
       await writeFile(readyFile, version);
+      hold();
       publish({ kind: 'wsl2', state: 'running', version, progress: 1 });
     } catch (cause) {
       if (cause instanceof RestartNeeded) {
@@ -351,6 +368,7 @@ rm -f -- "$1"`, 'stop', id, String(seconds)], { timeoutMs: 35_000 });
     async stop() {
       await pending?.catch(() => {});
       if (owned && await inspect() === 'running') await checked(wsl, ['--terminate', name], '停止专用发行版失败');
+      holder?.stdin?.end();
       if (owned) publish({ kind: 'wsl2', state: 'stopped', version });
       owned = false;
     },
