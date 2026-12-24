@@ -5,8 +5,9 @@ import { vmRuntimeBridge } from '../../vm/runtimeBridge.js';
 import { createVmHost } from '../../vm/vm.js';
 import { fault, type AccountGate, type EgressBindings, type GuestInstall, type VmHost } from '../contract.js';
 
+/** 发行版名整机唯一；同机再开一份服务时用 COSYEE_ENGINE_VM_NAME 换名，合法性由 createVmHost 把关。 */
 export function placementVm(home: string) {
-  const name = 'cosyee-engine-v2';
+  const name = process.env.COSYEE_ENGINE_VM_NAME || 'cosyee-engine-v2';
   return createVmHost({ name, disk: path.join(home, name) });
 }
 
