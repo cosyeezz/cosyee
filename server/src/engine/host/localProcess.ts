@@ -10,7 +10,7 @@ import { apiFlagEnv, cleanEnv, claudeEnv, killTree, removePrivateSettings, resol
   watchProxyChild, writePrivateSettings } from '../../claude/bin.js';
 import { taskIdentityEnv, stripInheritedIdentity } from '../../delegate/backend.js';
 import { browserCallerEnv } from '../../browser/caller.js';
-import { delegateEnv, PROXY_VARS } from '../../proxy/env.js';
+import { delegateEnv, PROXY_VARS, withGatewayDomainEnv } from '../../proxy/env.js';
 import { claudeNativeCompactWindow } from '../../delegate/claudeBackend.js';
 import { delegateLaunch } from '../adapters/claude/delegate.js';
 import { recordChild } from '../../childRegistry.js';
@@ -89,6 +89,7 @@ export function localSpawn(o: LocalDualOptions, lookup: (id: string) => LocalDua
       if (launch || pi) throw fault('ACCOUNT_UNAVAILABLE', '引擎身份冲突');
       if (engine === 'agy' && process.platform === 'win32') command = agyNativeCommand(command);
       env = acpEnvironment(cleanEnv(), options.env);
+      if (engine === 'codebuddy') withGatewayDomainEnv(env);
     } else if (pi) {
       if (launch) throw fault('ACCOUNT_UNAVAILABLE', '引擎身份冲突');
       env = piEnvironment(o.piLaunch, piOwner, command, args, options);
