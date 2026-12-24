@@ -40,7 +40,7 @@ function fakeChild(pid?: number) {
   return { child, exit, close };
 }
 
-function fixture(link: Link) {
+function fixture(link: Link, start?: Parameters<typeof processes>[2]) {
   const spawned: ReturnType<typeof fakeChild>[] = [];
   const spawn = vi.fn((_cmd: string, _args: readonly string[], _options: SpawnOptionsWithoutStdio) => {
     const proc = fakeChild(4200 + spawned.length);
@@ -48,11 +48,11 @@ function fixture(link: Link) {
     return proc.child as unknown as ChildProcessWithoutNullStreams;
   });
   const kill = vi.fn((_group: number, _signal: NodeJS.Signals) => {});
-  const host = processes(link, { spawn, kill });
+  const host = processes(link, { spawn, kill }, start);
   return { host, spawned, spawn, kill };
 }
 
-function rpc() {
+function rpc(base?: Parameters<typeof processes>[2]) {
   const { a: client, b: server } = memoryLink();
   const streams: Duplex[] = [];
   const open = vi.fn(async (name: string): Promise<Duplex> => new Duplex({
@@ -68,7 +68,7 @@ function rpc() {
   const start = (id: string, signal?: AbortSignal) => client.call('vm.spawn',
     { id, command: 'fake', args: [], unset: [] }, { signal });
   const stop = (id: string, graceMs?: number) => client.call('vm.stop', { id, graceMs });
-  return { ...fixture(server), client, server, start, stop, emit, streams, open };
+  return { ...fixture(server, base), client, server, start, stop, emit, streams, open };
 }
 
 function fakeClock() {
@@ -650,5 +650,44 @@ describe('强制收尾与输出完整性', () => {
     expect(f.emit.mock.calls).toEqual([['vm.exit.a', { code: 11, signal: null }]]);
     expect(vi.getTimerCount()).toBe(0);
     await f.host.stop();
+  });
+});
+
+describe('VM 子进程环境白名单构造', () => {
+  it('正常会话与登录子进程同一构造函数：只保留客体基础变量、site.env/unset 与账号显式值', async () => {
+    vi.stubEnv('HTTPS_PROXY', 'http://host-proxy:7890');
+    vi.stubEnv('HTTP_PROXY', 'http://host-proxy:7891');
+    vi.stubEnv('GH_TOKEN', 'host-gh');
+    vi.stubEnv('GITHUB_TOKEN', 'host-gh2');
+    vi.stubEnv('COSYEE_HOME', 'C:/real-home');
+    vi.stubEnv('COSYEE_AGENT_TOKEN', 'host-token');
+    vi.stubEnv('HOST_ONLY_SECRET', 'host-secret');
+    const start = {
+      env: { PATH: '/cli/bin:/usr/bin', HOME: '/home/self', LANG: 'C.UTF-8', LC_ALL: 'C.UTF-8',
+        USE_BUILTIN_RIPGREP: '0', KEEP: 'site', EXTRA: 'x', DROP: 'x' },
+      unset: ['DROP'],
+    };
+    const f = rpc(start);
+    try {
+      const overlay = { CODEX_HOME: '/home/engine/.codex-accounts/a', HTTPS_PROXY: 'http://127.0.0.1:18888/egress' };
+      f.host.start('fake', [], { env: { ...overlay, EXTRA: undefined, DROP: undefined } });
+      await f.client.call('vm.spawn', { id: 'login', command: 'fake', args: [], options: { env: overlay }, unset: ['EXTRA', 'DROP'] });
+      const normal = f.spawn.mock.calls[0]![2].env as Record<string, string>;
+      const login = f.spawn.mock.calls[1]![2].env as Record<string, string>;
+      expect(login).toEqual(normal);
+      expect(normal).toMatchObject({
+        PATH: '/cli/bin:/usr/bin', HOME: '/home/self', LANG: 'C.UTF-8', LC_ALL: 'C.UTF-8',
+        USE_BUILTIN_RIPGREP: '0', KEEP: 'site', CODEX_HOME: '/home/engine/.codex-accounts/a',
+        HTTPS_PROXY: 'http://127.0.0.1:18888/egress',
+      });
+      for (const key of ['GH_TOKEN', 'GITHUB_TOKEN', 'COSYEE_HOME', 'COSYEE_AGENT_TOKEN', 'HOST_ONLY_SECRET', 'EXTRA', 'DROP'])
+        expect(Object.hasOwn(normal, key), key).toBe(false);
+      expect(normal.HTTP_PROXY).toBeUndefined();
+      f.spawned.forEach(p => { p.exit(0); p.close(); });
+      await turn();
+      await f.host.stop();
+    } finally {
+      vi.unstubAllEnvs();
+    }
   });
 });

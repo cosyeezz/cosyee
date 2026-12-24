@@ -134,6 +134,36 @@ it('Codex login 对未知方式和缺少 Placement 报 UNSUPPORTED', async () =>
   expect(h.spawn).not.toHaveBeenCalled();
 });
 
+it('Codex/Agy VM 登录子进程环境只带账号 site.env/unset，不带宿主代理与身份变量', async () => {
+  vi.stubEnv('HTTPS_PROXY', 'http://host-proxy:7890');
+  vi.stubEnv('HTTP_PROXY', 'http://host-proxy:7891');
+  vi.stubEnv('GH_TOKEN', 'host-gh');
+  vi.stubEnv('GITHUB_TOKEN', 'host-gh2');
+  vi.stubEnv('COSYEE_HOME', 'C:/real-home');
+  vi.stubEnv('COSYEE_AGENT_TOKEN', 'host-token');
+  try {
+    const h = codexHarness();
+    await h.adapter.login!('acc', { mode: 'apiKey' });
+    const codexEnv = h.spawn.mock.calls[0]![3]!.env!;
+    for (const key of ['HTTPS_PROXY', 'HTTP_PROXY', 'GH_TOKEN', 'GITHUB_TOKEN', 'COSYEE_HOME', 'COSYEE_AGENT_TOKEN'])
+      expect(Object.hasOwn(codexEnv, key), key).toBe(false);
+    expect(codexEnv.CODEX_HOME).toBe('/home/engine/.codex-accounts/acc');
+    h.exited.resolve({ code: 0, signal: null });
+
+    const agy = createAgyAdapter({
+      machine: 'local', accounts: accounts(), cli: { command: 'fake-agy' }, placement: () => h.placement,
+    });
+    await agy.login!('acc');
+    const agyEnv = h.spawn.mock.calls[1]![3]!.env!;
+    for (const key of ['HTTPS_PROXY', 'HTTP_PROXY', 'GH_TOKEN', 'GITHUB_TOKEN', 'COSYEE_HOME', 'COSYEE_AGENT_TOKEN'])
+      expect(Object.hasOwn(agyEnv, key), key).toBe(false);
+    expect(agyEnv.AGY_CLI_FORCE_FILE_TOKEN_STORAGE).toBe('1');
+    expect(agyEnv.SSH_CONNECTION).toEqual(expect.any(String));
+  } finally {
+    vi.unstubAllEnvs();
+  }
+});
+
 it('Agy login 复用 spawnLogin 的 agy 模式，能力与实现一致', async () => {
   const h = codexHarness();
   const resolve = vi.fn(() => ({ mode: 'host' as const }));

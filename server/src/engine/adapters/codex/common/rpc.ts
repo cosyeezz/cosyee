@@ -14,6 +14,13 @@ export function checkCancelled(signal?: AbortSignal) {
   if (signal?.aborted) throw cancelled(signal);
 }
 
+/** 只按账号 site.env/unset 构造；VM 分支登录不读取 Server process.env。 */
+export function siteEnv(account: DriverAccount): Record<string, string | undefined> {
+  const env: Record<string, string | undefined> = {};
+  for (const key of account.unset ?? []) env[key] = undefined;
+  return Object.assign(env, account.env);
+}
+
 export function childEnv(account: DriverAccount): Record<string, string | undefined> {
   const unset = new Set((account.unset ?? []).map(k => k.toUpperCase()));
   const env: Record<string, string | undefined> = {};

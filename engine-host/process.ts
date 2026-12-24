@@ -31,7 +31,35 @@ function within(done: Promise<unknown>, ms: number) {
   });
 }
 
-export function processes(link: Link, runtime: Runtime = guest) {
+// 客体基础环境由客体侧决定；宿主进程里其余变量（代理、令牌、COSYEE_* 等）一律不带入子进程。
+const BASE_ENV = new Set([
+  'PATH', 'HOME', 'USER', 'LOGNAME', 'SHELL', 'LANG', 'LANGUAGE', 'TERM', 'TZ', 'PWD', 'TMPDIR',
+  'USE_BUILTIN_RIPGREP', 'NO_COLOR', 'FORCE_COLOR',
+]);
+export type ChildBase = { env?: Record<string, string>; unset?: string[] };
+
+function baseEnv(source: NodeJS.ProcessEnv, baseStart?: ChildBase): NodeJS.ProcessEnv {
+  const env: NodeJS.ProcessEnv = {};
+  for (const key of Object.keys(source)) {
+    if (BASE_ENV.has(key) || key.startsWith('LC_') || key.startsWith('XDG_')) env[key] = source[key];
+  }
+  if (baseStart?.env) for (const [key, value] of Object.entries(baseStart.env)) env[key] = value;
+  for (const key of baseStart?.unset ?? []) delete env[key];
+  return env;
+}
+
+/** VM 分支唯一的子进程环境构造函数：客体基础变量 + 账号 site.env/unset（overlay 里 undefined 表示删除）。 */
+export function childEnvironment(base: NodeJS.ProcessEnv, overlay?: Record<string, string | undefined>): NodeJS.ProcessEnv {
+  const env: NodeJS.ProcessEnv = { ...base };
+  for (const [key, value] of Object.entries(overlay ?? {})) {
+    if (value === undefined) delete env[key];
+    else env[key] = value;
+  }
+  return env;
+}
+
+export function processes(link: Link, runtime: Runtime = guest, baseStart?: ChildBase) {
+  const base = baseEnv(process.env, baseStart);
   const tasks = new Set<DriverProcess>();
   const children = new Map<string, Pick<DriverProcess, 'stop'>>();
   let closing: Promise<void> | undefined;
@@ -43,7 +71,7 @@ export function processes(link: Link, runtime: Runtime = guest) {
   function launch(cmd: string, args: readonly string[], o: DriverSpawnOptions, io?: Channels): DriverProcess {
     checkStart(o);
     const child = runtime.spawn(cmd, args, {
-      cwd: o.cwd, env: { ...process.env, ...o.env }, detached: !!runtime.kill, windowsHide: true,
+      cwd: o.cwd, env: childEnvironment(base, o.env), detached: !!runtime.kill, windowsHide: true,
     });
     const pid = child.pid ?? -1;
     let signalable = Number.isInteger(pid) && pid > 1 && pid <= 0x7fffffff;

@@ -3,7 +3,7 @@ import path from 'node:path';
 import { REQUIRED_CAPS, type EngineAccountInfo } from '@cosyee/shared';
 import { fault, type AccountSite, type AdoptedSession, type DriverProcess, type EngineAdapter,
   type GuestInstall, type Placement } from '../../../contract.js';
-import { childEnv, type Cli } from './rpc.js';
+import { childEnv, siteEnv, type Cli } from './rpc.js';
 import type { Family } from './resources.js';
 
 interface Entry {
@@ -105,8 +105,9 @@ export function createAdapter(type: Family, options: HostOptions, createDriver: 
       stop = await placement.forwardLogin(account, 1455);
     }
     try {
+      const driver = { accountId: id, home, env, unset };
       const proc = await placement.spawn(account, cli.command, [...cli.args ?? [], ...args],
-        { env: childEnv({ accountId: id, home, env, unset }), signal });
+        { env: vm ? siteEnv(driver) : childEnv(driver), signal });
       if (stop) void proc.exited.then(stop, stop).catch(() => {});
       return proc;
     } catch (e) { await stop?.(); throw e; }

@@ -21,6 +21,8 @@ interface Launch {
   gid: number;
   loopbackAddress: string;
   accelerate: boolean;
+  env?: Record<string, string>;
+  unset?: string[];
   /** 可选：Namespace mihomo 白名单；不提供时完全不注册该流处理器。 */
   egressTunnel?: { namespaceId: string; host?: string; port: number; netns?: string }[];
 }
@@ -114,7 +116,7 @@ export async function bindDriver(link: Link, ...source: [driver: EngineDriver] |
 
 async function start(link: Link, spec: Launch, createDriver: Factory) {
   const workDir = await mkdtemp('/tmp/driver-');
-  const tasks = processes(link);
+  const tasks = processes(link, undefined, { env: spec.env, unset: spec.unset });
   const cleanups: (() => void | Promise<void>)[] = [
     () => rm(workDir, { recursive: true, force: true }), tasks.stop,
   ];
