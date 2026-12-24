@@ -129,6 +129,7 @@ import { cachePointToRequest, emitLedgerRequest } from '../ledger/collect/common
 import { claudeCaps, type EngineCaps, type EngineModel, type EngineId, type MainEngine } from '../engine/types.js';
 import type { SessionEngineBinding, SessionEngines } from '../engine/sessionEngines.js';
 import type { ForkIntent } from '../engine/runtime/operations.js';
+import type { RecordData } from '../engine/runtime/store.js';
 import { type DrainReason, reportPrompt, Runner, type RunnerStopInfo, type RunnerTimings, type TurnEndInfo, type RunnerInit } from './runner.js';
 import type { PromptSegment } from '@cosyee/shared';
 import { guidanceTemplate } from '../delegate/texts.js';
@@ -9851,6 +9852,8 @@ export class Manager {
       let drainStarted = false;
       let bindWritten = false;
       let runtimeMoved = false;
+      /** 换号前的会话记录，失败时按它还原模型和强度 */
+      let recorded: RecordData | undefined;
       let restored = false;
       let sourceUse: AccountUseLease | null = null;
       let targetUse: AccountUseLease | null = null;
@@ -9975,6 +9978,7 @@ export class Manager {
         if (dual?.local.store.get(id)) {
           if (rebindOnly) throw new Error(ACCOUNT_UNAVAILABLE);
           journal!.intent(id, 'switch', 'migrate', { from, target, model: opts.model, effort: opts.effort, quota });
+          recorded = dual.local.store.get(id);
           await dual.switchAccount(id, from, target);
           runtimeMoved = true;
           checkUse();
@@ -10060,7 +10064,7 @@ export class Manager {
           try {
             await this.awaitRunnerExit(id);
             this.dual!.queue.store.intent(id, 'switch', 'rollback', { from: target, target: from, model: previous?.model, effort: previous?.effort });
-            await this.dual!.switchAccount(id, target, from);
+            await this.dual!.switchAccount(id, target, from, recorded);
             restored = true;
           } catch {
             // Do not resume against a binding that may have changed underneath us.

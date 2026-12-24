@@ -9,7 +9,7 @@ import type { RunnerInit } from '../../claude/runner.js';
 import type { ToolResults } from '../../toolResults/index.js';
 import type { AccountGate, EngineSession, EngineAdapter, GuestInstall } from '../contract.js';
 import type { RuntimeRegistry, RegistryOptions } from '../runtime/index.js';
-import type { Store } from '../runtime/store.js';
+import type { RecordData, Store } from '../runtime/store.js';
 import type { Evidence } from '../runtime/nativeEvidence.js';
 import type { createAppTools, AppToolOptions } from './appTools.js';
 
@@ -60,6 +60,7 @@ export interface LocalDualRuntime {
   /** 在引擎自己的历史里查一组消息是否已写入 */
   evidence(sessionId: string, messageIds: readonly string[]): Promise<Evidence>;
   release(sessionId: string, expected?: EngineSession): Promise<void>;
-  switchAccount(sessionId: string, from: string, to: string): Promise<void>;
+  /** restore：换号失败退回时，把会话记录里的模型和强度一并还原 */
+  switchAccount(sessionId: string, from: string, to: string, restore?: Pick<RecordData, 'model' | 'effort'>): Promise<void>;
   dispose(): Promise<void>;
 }

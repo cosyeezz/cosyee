@@ -358,7 +358,7 @@ export function createLocalDualRuntime(o: LocalDualOptions): LocalDualRuntime {
     owners.delete(id);
     if (registry.isCurrent(session)) registry.forget(session);
   }
-  async function switchAccount(id: string, from: string, to: string) {
+  async function switchAccount(...[id, from, to, restore]: Parameters<LocalDualRuntime['switchAccount']>) {
     const row = store.get(id);
     if (!row || row.kind !== 'chat' || row.account.machine !== machine || row.account.accountId !== from ||
         owners.has(id) || registry.peekLocal(id) || store.receipts.hasPending(id)) throw conflict();
@@ -372,13 +372,15 @@ export function createLocalDualRuntime(o: LocalDualOptions): LocalDualRuntime {
       store.transaction(() => {
         if (!isDeepStrictEqual(row, store.get(id)) || registry.peekLocal(id) ||
             store.receipts.hasPending(id) || !store.save({ ...row, account, native }, row, 'switch')) throw conflict();
+        // 目标账号上可能已写入新模型，和账号一起退回，不留半套设置。
+        if (restore) store.save({ ...row, account, native, model: restore.model, effort: restore.effort });
       });
     });
   }
   return { registry, store, nativeId, evidence,
     open: c => serial(c.init.sessionId, () => acquire(c)),
     release: (id, expected) => serial(id, () => release(id, expected)),
-    switchAccount: (id, from, to) => serial(id, () => switchAccount(id, from, to)),
+    switchAccount: (id, from, to, restore) => serial(id, () => switchAccount(id, from, to, restore)),
     dispose() {
       return disposed ??= Promise.all([...pending.values()]).then(async () => {
         await Promise.all([...owners.keys()].map(id => release(id)));

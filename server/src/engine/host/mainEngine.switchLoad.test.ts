@@ -17,6 +17,7 @@ import { StopStore } from '../../stops.js';
 import { StateStore } from '../../workspaces.js';
 import { SessionEngines } from '../sessionEngines.js';
 import { createPiAdapter } from '../adapters/pi/index.js';
+import { LocalEngine } from '../runtime/engine.js';
 import { RuntimeGate } from '../runtime/index.js';
 import { DualApplication } from './application.js';
 import type { LocalDualOptions } from './assemble.js';
@@ -24,7 +25,7 @@ import type { LocalDualOptions } from './assemble.js';
 type NativeEngine = 'codex' | 'pi' | 'agy';
 
 interface AccountBehavior {
-  mode?: 'normal' | 'exitOnStart' | 'failLoad' | 'hangLoad' | 'holdLoad' | 'rejectSetModel' | 'hangModels';
+  mode?: 'normal' | 'exitOnStart' | 'failLoad' | 'hangLoad' | 'holdLoad' | 'rejectSetModel' | 'hangModels' | 'holdModels';
   holdText?: string;
 }
 
@@ -402,7 +403,9 @@ for await (const line of createInterface({ input: process.stdin })) {
   if (method === 'initialize') {
     send({ id, result: { agentInfo: { version: '1.5.30' } } });
   } else if (method === 'session/new') {
-    if (b.mode === 'hangModels') { trace({ event: 'models' }); continue; }
+    if (b.mode === 'hangModels' || b.mode === 'holdModels') trace({ event: 'models' });
+    if (b.mode === 'hangModels') continue;
+    if (b.mode === 'holdModels') while (!fs.existsSync(traceFile + '.release-load')) await new Promise(r => setTimeout(r, 15));
     sessionId = crypto.randomUUID();
     fs.mkdirSync(path.dirname(convFile(sessionId)), { recursive: true });
     fs.writeFileSync(convFile(sessionId), 'agy-conv-' + sessionId);
@@ -957,8 +960,10 @@ describe('换号加载 - 公共场景', () => {
 
     // 查询进程不归会话管，由适配器自己的 10 秒时限回收。
     const pid = h.readTrace().find(t => t.event === 'spawn' && t.account === 'b')!.pid!;
+    const rolledBack = Date.now();
     await until(() => !isPidAlive(pid) && !h.gate.holders({ type: 'agy', machine: 'local', accountId: 'b' }).length,
       `查模型进程 pid=${pid} 或占用没有归还`, 15_000);
+    console.log(`S12 换号失败用时 ${elapsed}ms，回滚后查询进程与占用归零 ${Date.now() - rolledBack}ms`);
 
     h.send('超时后续聊');
     await until(() => h.readTrace().some(t => t.event === 'user' && t.account === 'a' && t.text?.includes('超时后续聊')));
@@ -984,10 +989,90 @@ describe('换号加载 - 公共场景', () => {
     const bound = [h.boundAccount(), h.storeAccount(), h.engines.get(SID)?.nativeId];
     await h.dispose();
     const elapsed = Date.now() - startedAt;
-    await until(() => !isPidAlive(pid), `查模型进程 pid=${pid} 没有退出`);
+    const alive = isPidAlive(pid);
+    console.log(`S13 manager.shutdown ${settled}ms，合计 dual.dispose ${elapsed}ms，结束时查询进程${alive ? '仍在' : '已退出'}`);
 
-    expect({ ok: res.ok, settled: settled < 3_000, inTime: elapsed < 5_000, bound })
-      .toEqual({ ok: false, settled: true, inTime: true, bound: ['a', 'a', nativeId] });
+    // index.ts 满 10 秒强制退出，两步合计必须留足余量。
+    expect({ ok: res.ok, settled: settled < 3_000, inTime: elapsed < 5_000, alive, bound })
+      .toEqual({ ok: false, settled: true, inTime: true, alive: false, bound: ['a', 'a', nativeId] });
     expect(h.gate.holders({ type: 'agy', machine: 'local', accountId: 'b' })).toHaveLength(0);
+  }, 40_000);
+
+  /** 会话记录、绑定、宿主配置，迟到的结果一项都不能动 */
+  const saved = (h: ReturnType<typeof createSwitchHarness>) =>
+    structuredClone({ row: h.dual.local.store.get(SID), bound: h.engines.get(SID), config: h.configs.get(SID) });
+  const spawnsB = (h: ReturnType<typeof createSwitchHarness>) =>
+    h.readTrace().filter(t => t.event === 'spawn' && t.account === 'b').length;
+  const holdersB = (h: ReturnType<typeof createSwitchHarness>) => h.gate.holders({ type: 'agy', machine: 'local', accountId: 'b' }).length;
+
+  it.each(['超时', '关闭'])('S14: Agy 查模型在%s之后才返回，不改配置、不写库、不再启动目标进程', async when => {
+    const h = createSwitchHarness('agy', { timings: { requestTimeoutMs: when === '超时' ? 1_500 : 60_000 } });
+    await seedSession(h);
+    const nativeId = h.engines.get(SID)?.nativeId;
+
+    h.setBehavior({ b: { mode: 'holdModels' } });
+    const switching = h.switchAccount('b', { force: true, quota: true, model: 'gemini-4-carbon', effort: 'low' });
+    await until(() => h.readTrace().some(t => t.event === 'models' && t.account === 'b'), '没有开始查模型');
+    if (when === '关闭') await h.manager.shutdown(5_000);
+    expect((await switching).ok).toBe(false);
+    const before = saved(h);
+    expect(before.row).toMatchObject({ account: { accountId: 'a' }, model: DEFAULT_CONFIG.agy.model });
+    expect(before.bound).toMatchObject({ accountId: 'a', nativeId });
+
+    h.releaseLoad();
+    await until(() => h.readTrace().some(t => t.event === 'start' && t.account === 'b'), '查询没有迟到返回');
+    const pid = h.readTrace().find(t => t.event === 'spawn' && t.account === 'b')!.pid!;
+    await until(() => !isPidAlive(pid) && !holdersB(h), '查询进程或占用没有归还');
+    await new Promise(r => setTimeout(r, 300));
+    expect(saved(h)).toEqual(before);
+    expect(spawnsB(h)).toBe(1);
+    if (when === '关闭') return;
+
+    h.send('迟到后续聊');
+    await until(() => h.readTrace().some(t => t.event === 'user' && t.account === 'a' && t.text?.includes('迟到后续聊')));
+    await h.waitIdle();
+    expect(h.readTrace().filter(t => t.event === 'load').at(-1)).toMatchObject({ account: 'a', sessionId: nativeId });
+    expect(saved(h).row?.model).toBe(DEFAULT_CONFIG.agy.model);
+    expect(spawnsB(h)).toBe(1);
+  }, 40_000);
+
+  it.each(['超时', '关闭'])('S15: Agy 已在写入新模型时%s，写入稍后才继续，回滚后仍是原账号原模型且不再启动目标进程', async when => {
+    const h = createSwitchHarness('agy', { timings: { requestTimeoutMs: when === '超时' ? 2_500 : 60_000 } });
+    await seedSession(h);
+    const nativeId = h.engines.get(SID)?.nativeId;
+
+    // 第一次是会话外的查询，第二次在会话命令里，把它拖过时限。
+    const query = LocalEngine.prototype.models;
+    let calls = 0;
+    let go!: () => void;
+    const gate = new Promise<void>(r => { go = r; });
+    vi.spyOn(LocalEngine.prototype, 'models').mockImplementation(async function (this: LocalEngine, ...a) {
+      const list = await query.apply(this, a);
+      if (++calls === 2) await gate;
+      return list;
+    });
+
+    const switching = h.switchAccount('b', { force: true, quota: true, model: 'gemini-4-carbon', effort: 'low' });
+    await until(() => calls === 2, '没有进入写入新模型');
+    const stopping = when === '关闭' ? h.manager.shutdown(5_000) : undefined;
+    await new Promise(r => setTimeout(r, when === '超时' ? 3_000 : 300));
+    go();
+    expect((await switching).ok).toBe(false);
+    await stopping;
+    await new Promise(r => setTimeout(r, 300));
+    const { row, bound, config } = saved(h);
+    expect(row).toMatchObject({ account: { accountId: 'a' }, ...DEFAULT_CONFIG.agy });
+    expect(bound).toMatchObject({ accountId: 'a', nativeId });
+    expect(config).toMatchObject(DEFAULT_CONFIG.agy);
+    expect(h.readTrace().some(t => t.event === 'load' && t.account === 'b')).toBe(false);
+    expect(spawnsB(h)).toBe(1);
+    expect(holdersB(h)).toBe(0);
+    if (when === '关闭') return;
+
+    h.send('写入迟到后续聊');
+    await until(() => h.readTrace().some(t => t.event === 'user' && t.account === 'a' && t.text?.includes('写入迟到后续聊')));
+    await h.waitIdle();
+    expect(h.readTrace().filter(t => t.event === 'load').at(-1)).toMatchObject({ account: 'a', sessionId: nativeId });
+    expect(h.dual.local.store.get(SID)?.model).toBe(DEFAULT_CONFIG.agy.model);
   }, 40_000);
 });
