@@ -825,4 +825,153 @@ describe('只读标记与宿主策略端到端验收', () => {
       expect(f.registry.store.get(sessionId)?.resources?.readOnly).not.toBe(true);
     });
   });
+
+  describe('9. 看门狗超时不等标记还原，还原并入关闭过程', () => {
+    const TIMED_OUT = /没有任何输出|没有输出/;
+    const signal = () => new AbortController().signal;
+    const readOnlyOf = (registry: ReturnType<typeof createHostTestRegistry>, sid: string) => registry.store.get(sid)?.resources?.readOnly;
+
+    /** 只缩短委派看门狗自己的定时器，其他时限不动 */
+    function fastWatchdog() {
+      const real = globalThis.setTimeout;
+      const spy = vi.spyOn(globalThis, 'setTimeout').mockImplementation(((fn: () => void, ms?: number, ...rest: unknown[]) =>
+        real(fn, ms !== undefined && ms >= 100_000 && /runWatchdog/.test(new Error().stack ?? '') ? 400 : ms, ...rest)) as typeof setTimeout);
+      cleanups.push(() => { spy.mockRestore(); });
+    }
+
+    /** 限时等待：没按时返回就给出 'hang' */
+    async function outcome(run: Promise<unknown>, ms = 3000) {
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      try {
+        return await Promise.race([
+          run.then(() => 'ok', (error) => String(error?.message ?? error)),
+          new Promise<string>((done) => { timer = setTimeout(() => done('hang'), ms); }),
+        ]);
+      } finally { clearTimeout(timer); }
+    }
+
+    /** 先跑一轮只读，之后按需让启动挂住 */
+    async function readOnlySession(type: 'pi' | 'codebuddy') {
+      const { f, registry, cwd } = setupAcp(type);
+      const backend = await createDelegateBackend(registry, type);
+      f.scripts.push([{ kind: 'text', text: '1' }, { kind: 'end' }]);
+      const { sessionId } = await backend.run({ cwd, prompt: '先只读', readOnly: true, signal: signal() });
+      expect(readOnlyOf(registry, sessionId)).toBe(true);
+      const run = (prompt: string, readOnly: boolean) => {
+        const result = backend.run({ cwd, prompt, sessionId, readOnly, signal: signal() });
+        result.catch(() => {});
+        return result;
+      };
+      /** 后台关闭做完：标记回到只读、会话已退出、账号占用已释放 */
+      const restored = () => vi.waitFor(async () => {
+        expect(readOnlyOf(registry, sessionId)).toBe(true);
+        expect((await registry.session(sessionId)).state().status).toBe('exited');
+        expect(registry.gate.holders(registry.store.get(sessionId)!.account)).toEqual([]);
+      }, { timeout: 3000 });
+      return { f, registry, backend, sessionId, run, restored };
+    }
+
+    /** 启动请求不应答，直到 release */
+    function hangStart(f: FakeCli) {
+      let on = true;
+      const held: Array<{ end(): void }> = [];
+      f.intercept = (m, child) => {
+        if (!on || !['session/load', 'session/resume', 'get_state'].includes(m.method ?? m.type)) return false;
+        held.push(child);
+        return true;
+      };
+      return { held, release() { on = false; for (const child of held.splice(0)) child.end(); } };
+    }
+
+    /** 账号闸门被别人占着：只有取消或放开才会返回 */
+    function blockGate(registry: ReturnType<typeof createHostTestRegistry>) {
+      const { gate } = registry;
+      const enter = gate.enter.bind(gate);
+      let open!: () => void;
+      let waiting = 0;
+      const opened = new Promise<void>((done) => { open = done; });
+      const spy = vi.spyOn(gate, 'enter').mockImplementation(async (...a: Parameters<typeof enter>) => {
+        waiting++;
+        await Promise.race([opened, new Promise((_, reject) => {
+          a[2]?.addEventListener('abort', () => reject(a[2]!.reason ?? new Error('已取消')), { once: true });
+        })]);
+        return enter(...a);
+      });
+      cleanups.push(() => { open(); spy.mockRestore(); });
+      return { waiting: () => waiting, open: () => { open(); spy.mockRestore(); } };
+    }
+
+    for (const type of ['pi', 'codebuddy'] as const) {
+      it(`${type}：只读改可写时启动挂起，超时按时返回，会话关闭，标记恢复只读`, async () => {
+        const t = await readOnlySession(type);
+        const hang = hangStart(t.f);
+        cleanups.push(() => hang.release());
+        fastWatchdog();
+        const run = t.run('改可写', false);
+        const result = await outcome(run);
+        expect(hang.held.length).toBeGreaterThan(0);
+        expect(result).toMatch(TIMED_OUT);
+        await t.restored();
+      }, 20_000);
+
+      it(`${type}：只读改可写时账号闸门被占用，超时按时返回，放开后标记仍是只读`, async () => {
+        const t = await readOnlySession(type);
+        const gate = blockGate(t.registry);
+        fastWatchdog();
+        const result = await outcome(t.run('改可写', false));
+        expect(gate.waiting()).toBeGreaterThan(0);
+        expect(result).toMatch(TIMED_OUT);
+        await t.restored();
+        gate.open();
+        await new Promise((done) => setTimeout(done, 200));
+        await t.restored();
+      }, 20_000);
+
+      for (const next of [true, false]) {
+        it(`${type}：超时后立刻再续接为${next ? '只读' : '可写'}，标记以新任务为准`, async () => {
+          const t = await readOnlySession(type);
+          const hang = hangStart(t.f);
+          cleanups.push(() => hang.release());
+          fastWatchdog();
+          expect(await outcome(t.run('改可写', false))).toMatch(TIMED_OUT);
+          hang.release();
+          t.f.scripts.push([{ kind: 'gate', id: 'again' }, { kind: 'text', text: '2' }, { kind: 'end' }]);
+          const before = t.f.requests.length;
+          // 旧进程还没退干净的几毫秒里，驱动会报“原会话仍在关闭”，重试即可。
+          const again = (async () => {
+            for (let i = 0; ; i++) {
+              try { return await t.run('再次续接', next); } catch (error) {
+                if (i === 20 || !String((error as Error).message).includes('原会话仍在关闭')) throw error;
+                await new Promise((done) => setTimeout(done, 20));
+              }
+            }
+          })();
+          again.catch(() => {});
+          await vi.waitFor(() => expect(t.f.requests.length).toBe(before + 1), { timeout: 4000 });
+          expect(readOnlyOf(t.registry, t.sessionId) === true).toBe(next);
+          await new Promise((done) => setTimeout(done, 200));
+          expect(readOnlyOf(t.registry, t.sessionId) === true).toBe(next);
+          t.f.gate('again').release();
+          expect(await outcome(again)).toBe('ok');
+          expect(readOnlyOf(t.registry, t.sessionId) === true).toBe(next);
+        }, 20_000);
+      }
+    }
+
+    it('投递预留落盘失败、消息仍在队列时，只读标记保留', async () => {
+      const { f, registry, cwd } = setupAcp('codebuddy');
+      const backend = await createDelegateBackend(registry, 'codebuddy');
+      f.scripts.push([{ kind: 'text', text: '1' }, { kind: 'end' }]);
+      const { sessionId } = await backend.run({ cwd, prompt: '先可写', readOnly: false, signal: signal() });
+      const reserve = vi.spyOn(registry.store.receipts, 'reserve').mockImplementationOnce(() => { throw new Error('disk I/O'); });
+      cleanups.push(() => { reserve.mockRestore(); });
+      const before = f.requests.length;
+      expect(await outcome(backend.run({ cwd, prompt: '只读', sessionId, readOnly: true, messageId: 'reserve-fail', signal: signal() })))
+        .not.toMatch(/^(ok|hang)$/);
+      expect(reserve).toHaveBeenCalled();
+      expect(f.requests).toHaveLength(before);
+      expect((await registry.session(sessionId)).state().queue.map((m) => m.messageId)).toContain('reserve-fail');
+      expect(readOnlyOf(registry, sessionId)).toBe(true);
+    }, 20_000);
+  });
 });

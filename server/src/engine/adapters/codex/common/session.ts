@@ -82,7 +82,9 @@ export abstract class Session implements DriverSession, Listener {
       try {
         validate(this.type, p.resources, this.spec.ephemeral);
         this.bridge.update(p.resources);
-        fields.tools = { effective: 'next-start', enforced: !this.bridge.hasNewBootTools() };
+        // 委派和定时任务放开只读后，要重启才有新工具；主会话等下次启动再带上，不为此重启。
+        const restart = ['delegate', 'automation'].includes(this.spec.kind) && this.bridge.hasNewBootTools();
+        fields.tools = { effective: 'next-start', enforced: !restart };
         fields.skills = fields.mcp = { effective: 'next-start' };
       } catch (e) {
         fields.tools = fields.skills = fields.mcp = { effective: 'now', error: toEngineError(e) };

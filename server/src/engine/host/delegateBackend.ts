@@ -1419,6 +1419,7 @@ export class GenericDelegateBackend implements DelegateBackend {
     let sendState: ReadOnlySendState = 'not-sent';
     let stopEvidence: StopEvidence | undefined;
     let turnMessageId: string | undefined;
+    let restoring: Promise<unknown> | undefined;
     try {
       if (o.sessionId) {
         this.busy.set(o.sessionId, o.accountId);
@@ -1605,10 +1606,12 @@ export class GenericDelegateBackend implements DelegateBackend {
       }
       return result;
     } catch (error) {
-      await restoreReadOnlyOnFailure({
+      restoring = restoreReadOnlyOnFailure({
         session, prevReadOnly, nextReadOnly, readOnlyChanged, turnStarted,
         messageId: turnMessageId, sendState, stopEvidence, aborted: ac.signal.aborted || stopped, error,
       });
+      // 还原排在挂起的 send 后面，要等 finally 里关闭会话才能执行；看门狗超时不能在这里等它。
+      if (!timeout) await restoring;
       if (error instanceof BackendError) throw error;
       const sid = info?.sessionId ?? o.sessionId;
       const aid = info?.account.accountId ?? o.accountId ?? o.routeAccountId;
@@ -1627,7 +1630,8 @@ export class GenericDelegateBackend implements DelegateBackend {
             const finalProc = readProcessInfo(session, this.options.processInfo);
             if (finalProc) this.recordProcess(activeId, finalProc);
           }
-          const closing = session.close().catch(() => {});
+          // 还原算在关闭过程里：下一次续接等它写完，旧标记不会盖掉新任务的。
+          const closing = Promise.allSettled([restoring, session.close()]).then(() => {});
           if (timeout && activeId) this.trackClosing(activeId, closing);
           else await closing;
         }
