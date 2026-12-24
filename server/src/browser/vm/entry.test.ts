@@ -27,7 +27,7 @@ function setup(bind = true, inject = true) {
   entries.push(entry);
   const user = (action: string, body = {}) => entry.request('POST', '/api/browser/tab', { action, ...body }, false);
   const agent = (action: string, body = {}) => entry.request('POST', '/api/browser/agent/vm', { caller, action, ...body }, true);
-  return { entry, sim, sandbox, user, agent };
+  return { entry, sim, sandbox, user, agent, browserEgress };
 }
 
 afterEach(async () => {
@@ -103,5 +103,48 @@ describe('虚拟机浏览器入口', () => {
     await vi.waitFor(() => expect(messages.filter(m => m.type === 'cosyee_state').at(-1)?.viewing).toBe('tab-2'));
     ws.emit('close');
     expect(sandbox.openCalls).toHaveLength(1);
+  });
+
+  describe('账号登录身份', () => {
+    const id = 'login-claude-acc1';
+    const real = 'https://claude.ai/oauth/authorize?state=secret';
+    const page = 'http://127.0.0.1:17878/api/accounts/login/job1/open';
+
+    it('只在登录期间出现，打开的是真正的登录页，且返回里不含真实地址', async () => {
+      const { entry, sim, browserEgress } = setup();
+      browserEgress.set(id, 'ns-2');
+      const ids = async () => (await entry.request('GET', '/api/browser', {}, false) as { profiles: { id: string }[] }).profiles.map(p => p.id);
+      expect(await ids()).toEqual([profile]);
+      const end = entry.beginLogin('acc1', '工作', 'job1', () => real);
+      expect(await ids()).toEqual([profile, id]);
+      const reply = await entry.request('POST', '/api/browser/tab', { action: 'new', url: page, profile: id }, false);
+      expect(JSON.stringify(reply)).not.toContain('secret');
+      expect(sim.actions).toContainEqual(expect.objectContaining({ type: 'navigate', url: real }));
+      await end();
+      expect(await ids()).toEqual([profile]);
+      await expect(entry.openLogin('job1')).rejects.toThrow(/登录已结束/);
+    });
+
+    it('选错身份时说明该选哪个，不在错误的出口打开', async () => {
+      const { entry, user, sandbox, sim } = setup();
+      entry.beginLogin('acc1', '工作', 'job1', () => real);
+      await expect(user('new', { url: page })).rejects.toThrow(/Claude 登录 · 工作/);
+      expect(sandbox.openCalls).toHaveLength(0);
+      expect(sim.actions).toHaveLength(0);
+    });
+
+    it('账号没有分组时不打开；会话代理看不到也不能操作', async () => {
+      const { entry, agent, sandbox, browserEgress } = setup();
+      registerBrowserCaller({ caller, kind: 'session', sessionId: 's1', label: '会话' });
+      entry.beginLogin('acc1', '工作', 'job1', () => real);
+      await expect(entry.openLogin('job1')).rejects.toThrow(/绑定账号网络/);
+      browserEgress.set(id, 'ns-2');
+      for (const action of ['list', 'new', 'screenshot']) {
+        await expect(agent(action, { profile: id })).rejects.toMatchObject({ status: 403 });
+      }
+      expect(sandbox.openCalls).toHaveLength(0);
+      const { profiles } = await entry.request('GET', '/api/browser/profile-tabs', {}, true) as { profiles: { id: string }[] };
+      expect(profiles.map(p => p.id)).toEqual([profile]);
+    });
   });
 });

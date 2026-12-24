@@ -1,6 +1,7 @@
 import type { BrowserTabOwner } from '@cosyee/shared';
 import type WebSocket from 'ws';
 import { EngineFault, type BrowserEgress, type NamespaceNetwork, type SandboxHost, type VmHost } from '../../engine/contract.js';
+import { loginProfileAccount, loginProfileId } from '../../egress/loginProfile.js';
 import { scheduler } from '../../scheduler/index.js';
 import { HttpError } from '../../workspaces.js';
 import { browserCallerInfo, resolveTransferTarget } from '../caller.js';
@@ -46,10 +47,21 @@ function asHttp(error: unknown): HttpError {
 type Body = Record<string, unknown>;
 type Watcher = Awaited<ReturnType<BrowserFacade['watch']>>;
 
+/** 正在进行的账号登录。真实登录地址只在这里取用，不返回给界面。 */
+interface LoginIdentity {
+  name: string;
+  loginId: string;
+  page(): string | null;
+}
+
+/** 界面拿到的登录地址，指向本服务自己。 */
+export const loginPagePath = (loginId: string) => `/api/accounts/login/${loginId}/open`;
+
 /** 仅在虚拟机模式构造。未注入拓扑时允许服务启动，但不能调用本机浏览器。 */
 export class VmBrowserEntry {
   readonly facade?: BrowserFacade;
   private readonly manager?: VmBrowserManager;
+  private readonly logins = new Map<string, LoginIdentity>();
   private readonly viewing = new Map<string, Map<string, string>>();
   private readonly streams = new Set<{ id: string; refresh(): void; fail(): void }>();
   /** 正在等待浏览器打开的画面连接，只用于转发安装进度。 */
@@ -63,8 +75,11 @@ export class VmBrowserEntry {
       network: { ensure: network.ensure.bind(network), state: network.state.bind(network), onState: network.onState.bind(network),
         attachBrowser: network.attachBrowser.bind(network) },
       sandbox: { open: sandbox.open.bind(sandbox), openBrowser: sandbox.openBrowser.bind(sandbox) },
-      profiles: () => local.allTabs().map(p => ({ profileId: p.id, label: p.name })),
-      authorize: actor => {
+      profiles: () => [...local.allTabs().map(p => ({ profileId: p.id, label: p.name })),
+        ...[...this.logins].map(([profileId, l]) => ({ profileId, label: l.name }))],
+      authorize: (actor, id) => {
+        // 登录页里有账号凭据，只有用户能看和操作。
+        if (loginProfileAccount(id) && actor.kind !== 'user') return false;
         try {
           const current = lookup(actor.caller);
           return current.kind === actor.kind && current.sessionId === actor.sessionId;
@@ -97,6 +112,43 @@ export class VmBrowserEntry {
     await this.manager?.dispose();
   }
 
+  /** 登记一次账号登录，它的浏览器身份随即出现在身份列表里。返回的函数结束登录并关掉这个浏览器。 */
+  beginLogin(accountId: string, label: string, loginId: string, page: () => string | null): () => Promise<void> {
+    const id = loginProfileId(accountId);
+    const login: LoginIdentity = { name: `Claude 登录 · ${label}`, loginId, page };
+    this.logins.set(id, login);
+    this.facade?.notifyChanged();
+    return async () => {
+      if (this.logins.get(id) !== login) return;
+      this.logins.delete(id);
+      this.viewing.delete(id);
+      await this.facade?.stop(id);
+      this.facade?.notifyChanged();
+    };
+  }
+
+  /** 在登录身份里打开真正的登录页，返回身份名称供提示用。 */
+  async openLogin(loginId: string): Promise<{ profile: string; name: string; targetId: string }> {
+    try {
+      const found = [...this.logins].find(([, l]) => l.loginId === loginId);
+      const url = found?.[1].page();
+      if (!found || !url) throw new HttpError(404, '登录已结束，请重新登录');
+      const [id, { name }] = found;
+      const s = await this.open(id, user);
+      const target = this.target(id, s, user) ?? await s.create(user);
+      this.select(id, user, target);
+      await s.operate(user, target, { type: 'navigate', url });
+      return { profile: id, name, targetId: target };
+    } catch (error) { throw asHttp(error); }
+  }
+
+  /** 界面从登录框打开的是本服务的登录地址，虚拟机浏览器访问不到，换成真正的登录页。 */
+  private loginOf(url: string | undefined): [string, LoginIdentity] | undefined {
+    if (!url || !this.logins.size) return;
+    const { pathname } = new URL(url);
+    return [...this.logins].find(([, l]) => pathname === loginPagePath(l.loginId));
+  }
+
   private async open(id: string, actor: BrowserTabOwner): Promise<BrowserSession> {
     if (!this.facade) throw noExit();
     const opened = await this.facade.open(id, actor);
@@ -124,13 +176,19 @@ export class VmBrowserEntry {
         return { ...status, installed: true, headless: true, profiles: status.profiles.map(p => {
           const running = !!this.manager?.current(p.id);
           return { ...p, running, display: running ? 'hidden' : 'closed' };
-        }) };
+        }).concat(agent ? [] : [...this.logins].map(([id, l]) => {
+          const running = !!this.manager?.current(id);
+          return { ...status.profiles[0], id, name: l.name, url: null, title: null, running, display: running ? 'hidden' : 'closed' };
+        })) };
       }
       if (method === 'GET' && path === '/api/browser/profile-tabs') {
         return { profiles: this.local.allTabs().map(p => {
           const s = this.manager?.current(p.id);
           return { ...p, running: !!s, tabs: s?.list(user, this.viewing.get(p.id)?.get(user.caller)).tabs ?? [] };
-        }) };
+        }).concat(agent ? [] : [...this.logins].map(([id, l]) => {
+          const s = this.manager?.current(id);
+          return { id, name: l.name, running: !!s, tabs: s?.list(user, this.viewing.get(id)?.get(user.caller)).tabs ?? [] };
+        })) };
       }
       if (method !== 'POST') throw unsupported();
       if (agent !== (path === '/api/browser/agent/vm')) throw new HttpError(403, '请使用对应的浏览器入口');
@@ -149,6 +207,12 @@ export class VmBrowserEntry {
       const url = action === 'open' || (action === 'new' && body.url) ? normalizeUrl(typeof body.url === 'string' ? body.url : '') : undefined;
       if ((action === 'switch' || action === 'give' || (!agent && action === 'close')) &&
           (typeof body.targetId !== 'string' || !body.targetId)) throw new HttpError(400, '缺少标签页标识');
+      const login = agent ? undefined : this.loginOf(url);
+      if (login) {
+        if (login[0] !== id) throw new HttpError(409, `请先把浏览器身份切换为「${login[1].name}」，再打开登录页`);
+        const { targetId } = await this.openLogin(login[1].loginId);
+        return { targetId, url, title: '' };
+      }
       const s = await this.open(id, actor);
       let target = typeof body.targetId === 'string' && body.targetId || this.target(id, s, actor);
       if (action === 'list') return s.list(actor, target);

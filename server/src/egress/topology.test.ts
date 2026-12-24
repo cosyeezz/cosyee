@@ -466,7 +466,8 @@ describe('TopologyService', () => {
     expect(accountEvents.at(-1)).toEqual(expect.arrayContaining([
       refOf('claude', 'a1'), refOf('kiro-cli', 'a2'), refOf('claude', 'b1'),
     ]));
-    expect(browserEvents.at(-1)).toEqual(['p1']);
+    // 登录用的浏览器跟着 Claude 账号一起收到变化
+    expect(browserEvents.at(-1)!.sort()).toEqual(['login-claude-a1', 'login-claude-b1', 'p1']);
 
     const moveB1: TopologyChange[] = [
       { op: 'bind', member: { kind: 'account', type: 'claude', accountId: 'b1' }, namespaceId: 'ns2' },
@@ -482,6 +483,13 @@ describe('TopologyService', () => {
     await service.apply({ version: 4, changes: moveB1, token: b1Impact.token });
     expect(gateFake.calls.at(-1)).toEqual({ ref: refOf('claude', 'b1'), reason: '网络出口变更' });
     expect(service.bindings.namespaceOf(refOf('claude', 'b1'))).toBe('ns2');
+
+    expect(service.browserEgress.namespaceOf('login-claude-b1')).toBe('ns2');
+    expect(service.browserEgress.namespaceOf('login-claude-none')).toBeNull();
+    expect(browserEvents.at(-1)).toEqual(['login-claude-b1']);
+    browserFake.profiles.push({ profileId: 'login-claude-b1', label: '登录', tabs: 1 });
+    expect((await service.view()).members.some(m => m.member.kind === 'browser' && m.member.profileId.startsWith('login-'))).toBe(false);
+    browserFake.profiles.pop();
 
     const moveBrowser: TopologyChange[] = [
       { op: 'bind', member: { kind: 'browser', profileId: 'p1' }, namespaceId: 'ns2' },
