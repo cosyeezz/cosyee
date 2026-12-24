@@ -81,6 +81,9 @@ export function formatEgressBlockedStartupMessage(error: EngineFault, home: stri
 export function decideEngineV2StartupFailure(ctx: StartupFailureContext): StartupFailureAction {
   // 虚拟机模式保持既有行为和提示，绝不降级到旧引擎。
   if (ctx.saved === 'wsl2') {
+    if (isLockHeldError(ctx.error)) {
+      return { action: 'reject', message: '[engine-v2] 另一个 Cosyee 进程正占着网络拓扑，请先关掉它再启动；找不到时重启电脑即可' };
+    }
     return { action: 'reject', message: '[engine-v2] 新引擎以虚拟机模式启动失败。如需进入界面修改，请设置环境变量 COSYEE_ENGINE_V2=off 后重新启动' };
   }
   // 出口绑定冲突或拓扑文件损坏：严禁降级到旧引擎（否则会绕过绑定走本机网络）。

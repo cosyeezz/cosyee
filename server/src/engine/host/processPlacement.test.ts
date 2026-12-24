@@ -210,6 +210,9 @@ it('其他失败仍按原条件降级，无绑定时能打开，虚拟机模式�
       action: 'reject',
       message: '[engine-v2] 新引擎以虚拟机模式启动失败。如需进入界面修改，请设置环境变量 COSYEE_ENGINE_V2=off 后重新启动',
     });
+    expect(decideEngineV2StartupFailure({
+      saved: 'wsl2', cleaned: true, ownedOpened: false, engineActive: true, error: new LockUnavailable('held', 42), home: root,
+    })).toEqual({ action: 'reject', message: expect.stringContaining('另一个 Cosyee 进程正占着网络拓扑') });
   } finally {
     await rm(root, { recursive: true, force: true });
   }

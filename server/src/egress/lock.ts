@@ -9,7 +9,7 @@ export interface LockRecord {
   /** 进程启动时间（Unix 毫秒），用来识别 pid 复用。 */
   startedAt: number;
   host: string;
-  /** Linux 用 boot_id；其他平台记录原始启动时刻估算值（前缀:毫秒），按容差比较。 */
+  /** 平台前缀加本次开机标识；只用前缀区分同名的 Windows 主机与 WSL，开机标识不参与占用判定。 */
   boot: string;
   nonce: string;
   kind: string;
@@ -19,11 +19,11 @@ export interface LockRecord {
 export type LockProblem = 'held' | 'damaged' | 'invalid';
 
 export class LockUnavailable extends Error {
-  readonly reason: LockProblem;
-  constructor(reason: LockProblem) {
-    super('lock unavailable: ' + reason);
+  constructor(readonly reason: LockProblem, readonly pid?: number) {
+    super(reason === 'held'
+      ? `数据文件正被另一个 Cosyee 进程占用${pid ? `（进程编号 ${pid}）` : ''}`
+      : '数据文件的占用记录已损坏');
     this.name = 'LockUnavailable';
-    this.reason = reason;
   }
 }
 
@@ -51,8 +51,6 @@ const recoverySuffix = '.recovery';
 const ownerFilePattern = /^owner-[0-9a-f]{32}$/;
 const uuidPattern = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const startToleranceMs = 2_000;
-/** 非 Linux 启动时刻估算的抖动远小于此值；容差避免旧 10 秒分桶边界把同一次 boot 判成两次。 */
-export const bootToleranceMs = 60_000;
 const host = hostname();
 let bootPromise: Promise<string> | undefined;
 let selfStartedAt: number | undefined;
@@ -62,10 +60,10 @@ function ownStartedAt() {
   return selfStartedAt ??= Math.round(Date.now() - process.uptime() * 1000);
 }
 
-function command(file: string, args: readonly string[]) {
+function command(file: string, args: readonly string[], timeout = 3_000) {
   return new Promise<string>((resolve, reject) => {
     execFile(file, args, {
-      encoding: 'utf8', timeout: 3_000, maxBuffer: 64 * 1024, windowsHide: true,
+      encoding: 'utf8', timeout, maxBuffer: 64 * 1024, windowsHide: true,
       env: { ...process.env, LC_ALL: 'C' },
     }, (error, stdout) => {
       if (error) reject(error);
@@ -91,7 +89,6 @@ async function bootId() {
       }
     } catch { /* 失败时回退到 uptime 估算 */ }
   }
-  // 保留毫秒级原始估算值，比较时按容差判断，不再分桶。
   return `${process.platform}:${Math.round(Date.now() - uptime() * 1000)}`;
 }
 
@@ -103,16 +100,12 @@ export async function currentLockIdentity() {
   return { pid: process.pid, startedAt: ownStartedAt(), host, boot: await currentBoot() };
 }
 
-/** 同一 boot 判定：优先精确相等；非 Linux 的启动时刻估算允许 bootToleranceMs 的偏差。 */
-export function sameBoot(a: string, b: string) {
-  if (a === b) return true;
-  const parsed = /^([^:]+):(\d+)$/;
-  const left = parsed.exec(a);
-  const right = parsed.exec(b);
-  if (!left || !right || left[1] !== right[1]) return false;
-  const x = Number(left[2]);
-  const y = Number(right[2]);
-  return Number.isFinite(x) && Number.isFinite(y) && Math.abs(x - y) <= bootToleranceMs;
+/**
+ * 记录能否用本机进程表核实：同主机名且同平台。
+ * 不要求同一次开机：重启后旧持有者必然已死，由 pid 和启动时间判定；若要求相同，异常关机留下的锁会永远占用。
+ */
+function sameMachine(a: Pick<LockRecord, 'host' | 'boot'>, b: Pick<LockRecord, 'host' | 'boot'>) {
+  return a.host === b.host && a.boot.split(':')[0] === b.boot.split(':')[0];
 }
 
 function parseRecord(raw: string): LockRecord | null {
@@ -176,7 +169,10 @@ async function processStartedAt(pid: number): Promise<number | 'missing' | 'unkn
   try {
     if (process.platform === 'win32') {
       const out = await command('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command',
-        `$p = Get-Process -Id ${pid} -ErrorAction Stop; $p.StartTime.ToUniversalTime().ToString('o')`]);
+        // 系统进程的 StartTime 读不到，改查 WMI；重启后旧 pid 常被系统进程复用。
+        `try { $t = (Get-Process -Id ${pid} -ErrorAction Stop).StartTime } catch {}; ` +
+        `if (-not $t) { $t = (Get-CimInstance Win32_Process -Filter 'ProcessId=${pid}' -ErrorAction Stop).CreationDate }; ` +
+        `$t.ToUniversalTime().ToString('o')`], 10_000);
       const at = Date.parse(out.trim());
       return Number.isFinite(at) ? at : 'unknown';
     }
@@ -200,8 +196,7 @@ async function probeProcess(pid: number, startedAt: number) {
   } catch (e) {
     const code = (e as NodeJS.ErrnoException).code;
     if (code === 'ESRCH') return 'dead' as const;
-    // EPERM 等不能证明进程已退出，一律视为仍被持有。
-    return 'unknown' as const;
+    // EPERM 只说明 pid 有进程在用，继续比对启动时间；仍查不到时按占用处理。
   }
   const actual = await processStartedAt(pid);
   if (actual === 'missing') return 'dead' as const;
@@ -345,12 +340,12 @@ async function acquireRecoveryDirectory(
         }
         const owner = parseRecord(ownerRaw);
         if (!owner || owner.damaged || owner.kind !== kind ||
-            owner.host !== identity.host || !sameBoot(owner.boot, identity.boot) ||
+            !sameMachine(owner, identity) ||
             entries[0] !== ownerFileName(owner.nonce)) {
           throw new LockUnavailable('held');
         }
         const state = await probeProcess(owner.pid, owner.startedAt);
-        if (state === 'alive' || state === 'unknown') throw new LockUnavailable('held');
+        if (state === 'alive' || state === 'unknown') throw new LockUnavailable('held', owner.pid);
         try {
           await unlink(ownerPath);
         } catch (e) {
@@ -400,7 +395,7 @@ async function cleanupOrphanStages(
     }
     const owner = parseRecord(ownerRaw);
     if (!owner || owner.damaged || owner.kind !== kind ||
-        owner.host !== identity.host || !sameBoot(owner.boot, identity.boot) ||
+        !sameMachine(owner, identity) ||
         files[0] !== ownerFileName(owner.nonce)) continue;
     const state = await probeProcess(owner.pid, owner.startedAt);
     if (state === 'alive' || state === 'unknown') continue;
@@ -436,7 +431,7 @@ async function cleanupLockTmp(
   }
   const record = parseRecord(raw);
   if (!record || record.damaged || record.kind !== kind ||
-      record.host !== identity.host || !sameBoot(record.boot, identity.boot)) return;
+      !sameMachine(record, identity)) return;
   const state = await probeProcess(record.pid, record.startedAt);
   if (state === 'alive' || state === 'unknown') return;
   await rm(tmpFile, { force: true }).catch(() => {});
@@ -472,7 +467,7 @@ async function cleanupDeadGuard(
   }
   const existing = parseRecord(raw);
   if (!existing || existing.damaged || existing.kind !== kind ||
-      existing.host !== identity.host || !sameBoot(existing.boot, identity.boot)) return;
+      !sameMachine(existing, identity)) return;
   const state = await probeProcess(existing.pid, existing.startedAt);
   if (state === 'alive' || state === 'unknown') return;
 
@@ -491,7 +486,7 @@ async function cleanupDeadGuard(
     }
     const current = parseRecord(currentRaw);
     if (!current || current.damaged || current.kind !== kind ||
-        current.host !== identity.host || !sameBoot(current.boot, identity.boot) ||
+        !sameMachine(current, identity) ||
         current.nonce !== existing.nonce) return;
     try {
       await unlink(guardFile);
@@ -570,9 +565,9 @@ async function acquireGuard(
     }
     const existing = parseRecord(raw);
     if (!existing || existing.damaged || existing.kind !== kind) throw new LockUnavailable('held');
-    if (existing.host !== identity.host || !sameBoot(existing.boot, identity.boot)) throw new LockUnavailable('held');
+    if (!sameMachine(existing, identity)) throw new LockUnavailable('held');
     const state = await probeProcess(existing.pid, existing.startedAt);
-    if (state === 'alive' || state === 'unknown') throw new LockUnavailable('held');
+    if (state === 'alive' || state === 'unknown') throw new LockUnavailable('held', existing.pid);
 
     await options?.afterGuardStaleDecision?.(guardFile);
     await cleanupOrphanStages(guardFile, kind, identity);
@@ -588,7 +583,7 @@ async function acquireGuard(
       if (currentRaw !== undefined) {
         const current = parseRecord(currentRaw);
         if (!current || current.damaged || current.kind !== kind ||
-            current.host !== identity.host || !sameBoot(current.boot, identity.boot)) {
+            !sameMachine(current, identity)) {
           throw new LockUnavailable('held');
         }
         // 持恢复目录锁重读：守卫已被换成新守卫（nonce 不同）时绝不删除。
@@ -635,9 +630,9 @@ export async function acquireLock(file: string, kind: string, options?: LockOpti
     if (!existing) throw new LockUnavailable('invalid');
     if (existing.damaged) throw new LockUnavailable('damaged');
     if (existing.kind !== kind) throw new LockUnavailable('invalid');
-    if (existing.host !== identity.host || !sameBoot(existing.boot, identity.boot)) throw new LockUnavailable('held');
+    if (!sameMachine(existing, identity)) throw new LockUnavailable('held');
     const state = await probeProcess(existing.pid, existing.startedAt);
-    if (state === 'alive' || state === 'unknown') throw new LockUnavailable('held');
+    if (state === 'alive' || state === 'unknown') throw new LockUnavailable('held', existing.pid);
 
     await options?.afterStaleDecision?.(file);
     // 不移动、不放回锁文件；只有持有守卫并复核 nonce 后才精确 unlink 残留锁。
@@ -664,7 +659,7 @@ export async function acquireLock(file: string, kind: string, options?: LockOpti
       const current = parseRecord(freshRaw);
       // 守卫内重读：nonce 必须仍等于判定残留时看到的那个，否则说明已有新持有者，绝不删除。
       if (!current || current.nonce !== existing.nonce || current.kind !== kind || current.damaged ||
-          current.host !== identity.host || !sameBoot(current.boot, identity.boot)) {
+          !sameMachine(current, identity)) {
         throw new LockUnavailable('held');
       }
       try {

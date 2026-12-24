@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
-  acquireLock, bootToleranceMs, currentLockIdentity, LockUnavailable, sameBoot, type LockRecord,
+  acquireLock, currentLockIdentity, LockUnavailable, type LockRecord,
 } from './lock.js';
 
 async function deadPid() {
@@ -87,11 +87,11 @@ describe('acquireLock', () => {
     expect(await readdir(home)).toEqual(['test.lock']);
   });
 
-  it('跨机、不同 boot、损坏内容和不可判定进程都不回收', async () => {
+  it('跨机、跨系统、损坏内容和不可判定进程都不回收', async () => {
     const dead = await deadPid();
     const cases: [string, Partial<LockRecord>, string][] = [
       ['跨机', { pid: dead, host: 'other-host' }, 'held'],
-      ['不同 boot', { pid: dead, boot: 'other-boot' }, 'held'],
+      ['跨系统', { pid: dead, boot: 'other-os:1' }, 'held'],
     ];
     for (const [name, overrides, reason] of cases) {
       const record = await stale(overrides);
@@ -186,14 +186,14 @@ describe('acquireLock', () => {
     expect(await readdir(home)).toEqual([]);
   });
 
-  it('跨机或不同 boot 的旧守卫不回收，也不进入残留判定', async () => {
+  it('跨机或跨系统的旧守卫不回收，也不进入残留判定', async () => {
     const dead = await deadPid();
     const identity = await currentLockIdentity();
     await stale({ pid: dead });
     const guard = lock + '.reclaim';
     for (const [name, overrides] of [
       ['跨机守卫', { host: 'other-host' }],
-      ['不同 boot 守卫', { boot: 'other-boot' }],
+      ['跨系统守卫', { boot: 'other-os:1' }],
     ] as const) {
       const record: LockRecord = { ...identity, pid: dead, nonce: 'old-guard', kind: 'test', ...overrides };
       await writeFile(guard, JSON.stringify(record));
@@ -385,28 +385,32 @@ describe('acquireLock', () => {
     await rm(lock);
   });
 
-  it('非 Linux boot 按原始估算时刻容差比较，跨旧分桶边界也视为同一 boot', () => {
-    const base = 1_700_000_000_000;
-    const boundary = Math.floor(base / 10_000) * 10_000 + 5_000;
-    expect(Math.round((boundary - 1) / 10_000)).not.toBe(Math.round(boundary / 10_000));
-    expect(sameBoot(`win32:${boundary - 1}`, `win32:${boundary}`)).toBe(true);
-    expect(sameBoot(`win32:${base}`, `win32:${base + bootToleranceMs}`)).toBe(true);
-    expect(sameBoot(`win32:${base}`, `win32:${base + bootToleranceMs + 1}`)).toBe(false);
-    expect(sameBoot('linux:boot-a', 'linux:boot-b')).toBe(false);
+  it('重启前异常退出留下的锁和守卫，持有者已不在时回收', async () => {
+    const dead = await deadPid();
+    const identity = await currentLockIdentity();
+    const boot = identity.boot.split(':')[0] + ':1700000000000';
+    await stale({ pid: dead, boot });
+    await writeFile(lock + '.reclaim', JSON.stringify({ ...identity, pid: dead, boot, nonce: 'old-guard', kind: 'test' }));
+    const first = await acquireLock(lock, 'test');
+    await first.release();
+    // 旧 pid 被重启后的另一个进程占用
+    await stale({ boot, startedAt: identity.startedAt - 60_000 });
+    const second = await acquireLock(lock, 'test');
+    await second.release();
+    expect(await readdir(home)).toEqual([]);
   });
 
-  it('回收使用原始启动时刻估算值的残留锁', async () => {
+  it('开机标识不同但进程仍在时不回收，并给出进程编号', async () => {
     const identity = await currentLockIdentity();
-    const match = /^([^:]+):(\d+)$/.exec(identity.boot);
-    if (!match) return; // Linux boot_id 为精确值，不适用启动时刻容差分支
-    const prefix = match[1];
-    const actual = Number(match[2]);
-    const bucket = Math.round(actual / 10_000);
-    const boundary = Math.floor(actual / 10_000) * 10_000 + 5_000;
-    const candidate = Math.round(boundary / 10_000) === bucket ? boundary - 1 : boundary;
-    expect(Math.abs(candidate - actual)).toBeLessThanOrEqual(bootToleranceMs);
-    expect(Math.round(candidate / 10_000)).not.toBe(bucket);
-    await stale({ pid: await deadPid(), boot: `${prefix}:${candidate}` });
+    await stale({ boot: identity.boot.split(':')[0] + ':1700000000000' });
+    const error = await refusal(() => acquireLock(lock, 'test'));
+    expect(error).toMatchObject({ reason: 'held', pid: process.pid });
+    expect(error.message).toContain(String(process.pid));
+  });
+
+  it.runIf(process.platform === 'win32')('旧 pid 被无权限查询的系统进程复用时回收', async () => {
+    // pid 4 是 Windows 的 System 进程，普通权限打不开
+    await stale({ pid: 4, startedAt: 1_700_000_000_000 });
     const handle = await acquireLock(lock, 'test');
     await handle.release();
     expect(await readdir(home)).toEqual([]);
