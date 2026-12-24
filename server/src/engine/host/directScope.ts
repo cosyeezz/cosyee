@@ -37,3 +37,16 @@ export function shouldSpawnDirect(backend: DelegateBackendId, origin: DirectOrig
   if (origin === 'text' && !TEXT_DIRECT_BACKENDS.has(backend)) return false;
   return isBackendDirect(backend);
 }
+
+/** 按当前直连上下文与后端统一求来源和直连判定，供 localSpawn 与 CodexPool 分组键共用。 */
+export function resolveSpawnDirect(
+  backend: DelegateBackendId,
+  opts?: { forceChat?: boolean; fallbackOrigin?: DirectOrigin },
+): { origin: DirectOrigin; direct: boolean } {
+  if (opts?.forceChat) return { origin: 'chat', direct: false };
+  const scope = storage.getStore();
+  const origin: DirectOrigin = scope && (!scope.backend || scope.backend === backend)
+    ? scope.origin
+    : opts?.fallbackOrigin ?? 'chat';
+  return { origin, direct: shouldSpawnDirect(backend, origin) };
+}

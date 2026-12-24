@@ -32,7 +32,7 @@ import { nativeEvidence, nativeFile } from '../runtime/nativeEvidence.js';
 import { SEARCH_TOOL } from '../../toolResults/recall.js';
 import { legacyDelegate } from './delegateBackend.js';
 import { localSpawn } from './localProcess.js';
-import { shouldSpawnDirect, withoutDirectScope } from './directScope.js';
+import { resolveSpawnDirect, withoutDirectScope } from './directScope.js';
 import type { LocalDualContext, LocalDualOptions, LocalDualRuntime } from './localTypes.js';
 
 export type { LocalDualContext, LocalDualOptions, LocalDualRuntime } from './localTypes.js';
@@ -114,7 +114,10 @@ export function createLocalDualRuntime(o: LocalDualOptions): LocalDualRuntime {
     const next = isBackendDirect('codex');
     if (next === codexDirect) return;
     codexDirect = next;
-    for (const pool of codexPools) pool.retire(['delegate', 'text']);
+    for (const pool of codexPools) {
+      pool.retire(['delegate', 'text']);
+      if (!next) pool.retire(['probe'], { direct: true });
+    }
   });
   let disposed: Promise<void> | undefined;
   const registry: RuntimeRegistry = new RuntimeRegistry({ machine, database, gate: tools.gate, resources: tools.resources,
@@ -159,7 +162,7 @@ export function createLocalDualRuntime(o: LocalDualOptions): LocalDualRuntime {
   }), o));
   registry.register(localAdapter(createCodexAdapter({ machine, guest: o.codexGuest,
     watchAccounts: o.watchCodexAccounts,
-    directKey: purpose => purpose === 'probe' ? false : shouldSpawnDirect('codex', purpose),
+    directKey: () => resolveSpawnDirect('codex').direct,
     onPool: pool => { codexPools.add(pool); },
     accounts: { list: () => codexAccounts.list({ probe: false }), accountFor: id => codexAccounts.accountFor(id) },
     async legacy(id) {

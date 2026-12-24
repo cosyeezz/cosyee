@@ -1,6 +1,6 @@
 import type { DelegateBackendId } from '@cosyee/shared';
 import { piEnvironment, type PiOwner } from './piLaunch.js';
-import { currentDirectScope, shouldSpawnDirect, withoutDirectScope, type DirectOrigin } from './directScope.js';
+import { resolveSpawnDirect, withoutDirectScope } from './directScope.js';
 import { spawn } from 'node:child_process';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { codexAccountEnv } from '../../accounts/codex-env.js';
@@ -78,13 +78,11 @@ export function localSpawn(o: LocalDualOptions, lookup: (id: string) => LocalDua
     const pi = options.env?.PI_CODING_AGENT_DIR !== undefined || options.env?.COSYEE_PI_PIPE !== undefined;
     const acp = engine === 'agy' || engine === 'kirocli' || engine === 'dsh' || engine === 'codebuddy';
     const backend: DelegateBackendId = acp ? engine : pi ? 'pi' : launch ? 'claude' : 'codex';
-    const directScope = currentDirectScope();
-    const origin: DirectOrigin = c ? 'chat'
-      : directScope && (!directScope.backend || directScope.backend === backend) ? directScope.origin
-      : worker ? 'delegate'
-      : 'chat';
-    // 本次 spawn 只读一次直连开关，环境清理、代理重载监听与子进程登记共用同一判定。
-    const direct = shouldSpawnDirect(backend, origin);
+    // 本次 spawn 只读一次直连开关，与 CodexPool 分组键共用同一判定函数；环境清理、代理重载监听与子进程登记共用同一判定。
+    const { direct } = resolveSpawnDirect(backend, {
+      forceChat: !!c,
+      fallbackOrigin: worker ? 'delegate' : 'chat',
+    });
     if (acp) {
       if (launch || pi) throw fault('ACCOUNT_UNAVAILABLE', '引擎身份冲突');
       if (engine === 'agy' && process.platform === 'win32') command = agyNativeCommand(command);

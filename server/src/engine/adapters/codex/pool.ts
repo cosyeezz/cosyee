@@ -91,7 +91,8 @@ export class CodexPool {
   ) {}
 
   async open(account: DriverAccount, cwd: string, textOnly = false, hidden: string[] = [], signal?: AbortSignal,
-    worker?: Worker, shaping = false, confirmed?: string): Promise<Rpc> {
+    worker?: Worker, shaping = false, confirmed?: string,
+    expectedDirect?: boolean, purpose?: 'text' | 'delegate' | 'probe'): Promise<Rpc> {
     const cli = await locate(this.ctx, 'codex', this.cli);
     checkCancelled(signal);
     const known = confirmed ?? cli.version;
@@ -108,6 +109,10 @@ export class CodexPool {
     }
     if (hooks) config.push(shapeHook);
     if (hidden.length) config.push('mcp_servers={ ' + hidden.map(n => JSON.stringify(n) + '={ enabled=false }').join(', ') + ' }');
+    // 若 await locate 或版本/文本重试期间直连判定已翻转，立刻标记退役，确保跨态进程绝不被复用。
+    if (worker && expectedDirect !== undefined && (this.directKey?.(purpose!) ?? false) !== expectedDirect) {
+      worker.retired = true;
+    }
     const rpc = new Rpc(this.ctx, cli, [...config.flatMap(v => ['-c', v]), 'app-server', '--listen', 'stdio://'],
       cwd, { ...childEnv(account), CODEX_HOME: account.home }, false, owned => {
         if (worker) worker.opening = owned;
@@ -136,7 +141,7 @@ export class CodexPool {
         if (confirmed) throw fault('ENGINE_UNAVAILABLE', CODEX_VERSION_UNKNOWN);
         await rpc.stop();
         checkCancelled(signal);
-        return await this.open(account, cwd, textOnly, hidden, signal, worker, shaping, version);
+        return await this.open(account, cwd, textOnly, hidden, signal, worker, shaping, version, expectedDirect, purpose);
       }
       rpc.notify('initialized', {});
       if (textOnly) {
@@ -148,7 +153,7 @@ export class CodexPool {
         if (inherited.length) {
           if (hidden.length) throw fault('UNSUPPORTED', '无法关闭文本模式的 MCP 服务');
           await rpc.stop();
-          return await this.open(account, cwd, true, inherited, signal, worker, false, version);
+          return await this.open(account, cwd, true, inherited, signal, worker, false, version, expectedDirect, purpose);
         }
       }
       return rpc;
@@ -178,7 +183,8 @@ export class CodexPool {
     worker.starting = withoutStartAttempt(async () => {
       const { signal } = worker.controller;
       try {
-        const rpc = await this.open(account, cwd, purpose === 'text', [], signal, worker, purpose === 'delegate');
+        const rpc = await this.open(account, cwd, purpose === 'text', [], signal, worker, purpose === 'delegate',
+          undefined, group.direct, group.purpose);
         if (signal.aborted) return await rpc.cleanup('启动撤回');
         worker.rpc = rpc;
         const retire = () => {
@@ -224,17 +230,29 @@ export class CodexPool {
         },
       };
     }
-    const direct = this.directKey?.(purpose) ?? false;
-    const key = JSON.stringify([account.accountId, account.home, cwd, purpose, direct]);
-    const group = this.groups.get(key) ?? { account: account.accountId, purpose, direct, slots: new Slots(12), workers: [] as Worker[] };
-    this.groups.set(key, group);
-    let give: () => void;
-    try { give = await group.slots.take(signal); }
-    catch (e) { this.prune(key, group); throw e; }
-    if (signal?.aborted || this.groups.get(key) !== group) {
-      give();
-      this.prune(key, group);
-      throw cancelled(signal);
+    let direct!: boolean;
+    let key!: string;
+    let group!: Group;
+    let give!: () => void;
+    for (;;) {
+      direct = this.directKey?.(purpose) ?? false;
+      key = JSON.stringify([account.accountId, account.home, cwd, purpose, direct]);
+      group = this.groups.get(key) ?? { account: account.accountId, purpose, direct, slots: new Slots(12), workers: [] as Worker[] };
+      this.groups.set(key, group);
+      try { give = await group.slots.take(signal); }
+      catch (e) { this.prune(key, group); throw e; }
+      if (signal?.aborted || this.groups.get(key) !== group) {
+        give();
+        this.prune(key, group);
+        throw cancelled(signal);
+      }
+      // 等待槽位期间若直连判定已翻转，释放槽位按最新判定重新分组，避免跨态复用或建错组。
+      if ((this.directKey?.(purpose) ?? false) !== direct) {
+        give();
+        this.prune(key, group);
+        continue;
+      }
+      break;
     }
     const worker = group.workers.find(w => !w.retired && !w.rpc?.closed && w.refs < 4)
       ?? this.create(key, group, account, cwd, purpose);
@@ -286,10 +304,11 @@ export class CodexPool {
   }
 
   /** 仅标记退役：空闲进程立即退出，在途进程跑完归还后退出且不再复用；不触碰 chat 独占进程。 */
-  retire(purposes?: readonly ('text' | 'delegate' | 'probe')[]) {
+  retire(purposes?: readonly ('text' | 'delegate' | 'probe')[], opts?: { direct?: boolean }) {
     const allowed = purposes ? new Set(purposes) : undefined;
     for (const [key, group] of this.groups) {
       if (allowed && !allowed.has(group.purpose)) continue;
+      if (opts?.direct !== undefined && group.direct !== opts.direct) continue;
       for (const worker of [...group.workers]) {
         worker.retired = true;
         if (worker.refs) continue;

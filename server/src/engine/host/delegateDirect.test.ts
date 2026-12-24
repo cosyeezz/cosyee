@@ -20,6 +20,9 @@ import { Journal, leaks, Tree } from '../../proxy/monitor/tracker.js';
 import { createEngineRunnerFactory } from './oneshotRunner.js';
 import { createScheduledAgent } from './automation.js';
 import type { GenericDelegateBackend } from './delegateBackend.js';
+import { CodexPool } from '../adapters/codex/pool.js';
+import { localSpawn } from './localProcess.js';
+import { resolveSpawnDirect, withDirectScope, withoutDirectScope } from './directScope.js';
 
 const ENGINE_LIST = ['claude', 'codex', 'pi', 'agy', 'codebuddy', 'dsh', 'kirocli'] as const;
 type EngineKey = (typeof ENGINE_LIST)[number];
@@ -1090,4 +1093,204 @@ describe('新引擎委派直连', () => {
       }
     }
   }, 180000);
+
+  it('11a. Codex 探测隔离（委派先探测 → 主会话后探测）：主会话探测与对话均带代理且不复用委派直连探测进程', async () => {
+    const h = await makeHarness();
+    let offsetMs = 0;
+    const realNow = Date.now;
+    const nowSpy = vi.spyOn(Date, 'now').mockImplementation(() => realNow() + offsetMs);
+    try {
+      setScenario(['codex']);
+      const dlgFile = path.join(h.runs, 'g11a-delegate.jsonl');
+      process.env.DDIRECT_OUT = dlgFile;
+      const r1 = await h.table.codex.run({
+        cwd: h.work,
+        prompt: 'probe-first-delegate',
+        routeAccountId: ACCOUNT_IDS.codex,
+        parentSessionId: 'p11a',
+        taskId: 'dlg_11a',
+        signal: AbortSignal.timeout(15000),
+      });
+      expect(r1.response).toBeTruthy();
+      const dlgRows = await waitSpawnRecords(dlgFile, 2);
+      const dlgProbe = dlgRows[0];
+      const dlgWorker = dlgRows[1];
+      assertDirectEnv(dlgProbe);
+      assertDirectEnv(dlgWorker);
+      expect(alive(dlgProbe.pid)).toBe(true);
+
+      // 推进时钟绕过 driver 60s catalog 缓存，确保主会话侧真正触发第二次模型探测
+      offsetMs += 65_000;
+      const mainProbeFile = path.join(h.runs, 'g11a-main-probe.jsonl');
+      process.env.DDIRECT_OUT = mainProbeFile;
+      const codexEngine = await h.runtime.registry.get('codex');
+      const models = await codexEngine.models({
+        account: { machine: 'local', type: 'codex', accountId: ACCOUNT_IDS.codex },
+      });
+      expect(models.length).toBeGreaterThan(0);
+      const mainProbeRows = spawnRecords(mainProbeFile);
+      expect(mainProbeRows.length, '主会话探测不得复用委派的直连探测进程').toBeGreaterThanOrEqual(1);
+      const mainProbe = mainProbeRows[mainProbeRows.length - 1];
+      expect(mainProbe.pid).not.toBe(dlgProbe.pid);
+      assertProxiedEnv(mainProbe, PROXY_PORT);
+
+      // 主会话对话进程也必须带全部代理变量
+      const mainChatFile = path.join(h.runs, 'g11a-main-chat.jsonl');
+      const main = await startMain(h, 'codex', mainChatFile, 1);
+      assertProxiedEnv(main.rec, PROXY_PORT);
+      await h.runtime.release(main.sessionId, main.session);
+
+      // 主会话探测进程挂有 watchProxyChild，端口变化时会被回收，而委派直连探测进程不受影响
+      setProxyRuntime({ gatewayPort: PROXY_PORT_2 });
+      await waitUntil(() => !alive(mainProbe.pid), 8000, '主会话探测进程应挂 watchProxyChild 并在端口变化时回收');
+      expect(alive(dlgProbe.pid)).toBe(true);
+    } finally {
+      nowSpy.mockRestore();
+      await disposeHarness(h);
+    }
+  }, 120000);
+
+  it('11b. Codex 探测隔离（主会话先探测 → 委派后探测）：主会话探测走代理，委派探测为直连', async () => {
+    const h = await makeHarness();
+    let offsetMs = 0;
+    const realNow = Date.now;
+    const nowSpy = vi.spyOn(Date, 'now').mockImplementation(() => realNow() + offsetMs);
+    try {
+      setScenario(['codex']);
+      const mainProbeFile = path.join(h.runs, 'g11b-main-probe.jsonl');
+      process.env.DDIRECT_OUT = mainProbeFile;
+      const codexEngine = await h.runtime.registry.get('codex');
+      const models = await codexEngine.models({
+        account: { machine: 'local', type: 'codex', accountId: ACCOUNT_IDS.codex },
+      });
+      expect(models.length).toBeGreaterThan(0);
+      const mainProbeRows = spawnRecords(mainProbeFile);
+      expect(mainProbeRows.length).toBeGreaterThanOrEqual(1);
+      const mainProbe = mainProbeRows[mainProbeRows.length - 1];
+      assertProxiedEnv(mainProbe, PROXY_PORT);
+      expect(alive(mainProbe.pid)).toBe(true);
+
+      // 推进时钟绕过 60s catalog 缓存，再由委派触发第二次模型探测
+      offsetMs += 65_000;
+      const dlgFile = path.join(h.runs, 'g11b-delegate.jsonl');
+      process.env.DDIRECT_OUT = dlgFile;
+      const r1 = await h.table.codex.run({
+        cwd: h.work,
+        prompt: 'probe-second-delegate',
+        routeAccountId: ACCOUNT_IDS.codex,
+        parentSessionId: 'p11b',
+        taskId: 'dlg_11b',
+        signal: AbortSignal.timeout(15000),
+      });
+      expect(r1.response).toBeTruthy();
+      const dlgRows = await waitSpawnRecords(dlgFile, 2);
+      const dlgProbe = dlgRows[0];
+      const dlgWorker = dlgRows[1];
+      expect(dlgProbe.pid).not.toBe(mainProbe.pid);
+      assertDirectEnv(dlgProbe);
+      assertDirectEnv(dlgWorker);
+      expect(alive(mainProbe.pid)).toBe(true);
+    } finally {
+      nowSpy.mockRestore();
+      await disposeHarness(h);
+    }
+  }, 120000);
+
+  it('11c. 关掉直连后，空闲的直连探测进程退出，非直连的探测进程和主会话进程还在', async () => {
+    const h = await makeHarness();
+    let offsetMs = 0;
+    const realNow = Date.now;
+    const nowSpy = vi.spyOn(Date, 'now').mockImplementation(() => realNow() + offsetMs);
+    try {
+      setScenario(['codex']);
+      const dlgFile = path.join(h.runs, 'g11c-delegate.jsonl');
+      process.env.DDIRECT_OUT = dlgFile;
+      const r1 = await h.table.codex.run({
+        cwd: h.work,
+        prompt: 'probe-retire-delegate',
+        routeAccountId: ACCOUNT_IDS.codex,
+        parentSessionId: 'p11c',
+        taskId: 'dlg_11c',
+        signal: AbortSignal.timeout(15000),
+      });
+      expect(r1.response).toBeTruthy();
+      const dlgRows = await waitSpawnRecords(dlgFile, 2);
+      const dlgProbePid = dlgRows[0].pid;
+      expect(alive(dlgProbePid)).toBe(true);
+
+      offsetMs += 65_000;
+      const mainProbeFile = path.join(h.runs, 'g11c-main-probe.jsonl');
+      process.env.DDIRECT_OUT = mainProbeFile;
+      const codexEngine = await h.runtime.registry.get('codex');
+      await codexEngine.models({
+        account: { machine: 'local', type: 'codex', accountId: ACCOUNT_IDS.codex },
+      });
+      const mainProbeRows = spawnRecords(mainProbeFile);
+      expect(mainProbeRows.length).toBeGreaterThanOrEqual(1);
+      const mainProbePid = mainProbeRows[mainProbeRows.length - 1].pid;
+      expect(mainProbePid).not.toBe(dlgProbePid);
+      expect(alive(mainProbePid)).toBe(true);
+
+      const mainChatFile = path.join(h.runs, 'g11c-main-chat.jsonl');
+      const main = await startMain(h, 'codex', mainChatFile, 1);
+      const mainChatPid = main.rec.pid;
+      expect(alive(mainChatPid)).toBe(true);
+
+      // 关闭直连开关：空闲直连探测进程退出，非直连探测进程与主会话进程保持存活
+      setScenario([]);
+      await waitUntil(() => !alive(dlgProbePid), 8000, '关掉直连后空闲的直连探测进程应退出');
+      await sleep(500);
+      expect(alive(mainProbePid), '非直连的探测进程不受影响').toBe(true);
+      expect(alive(mainChatPid), '主会话进程不受影响').toBe(true);
+
+      await h.runtime.release(main.sessionId, main.session);
+    } finally {
+      nowSpy.mockRestore();
+      await disposeHarness(h);
+    }
+  }, 120000);
+
+  it('12. CodexPool 分组键含 direct：不触发 retire 时同池在直连与非直连上下文各取一次互不复用', async () => {
+    const h = await makeHarness();
+    const spawn = localSpawn({} as LocalDualOptions, () => undefined, undefined, 'codex');
+    const pool = new CodexPool(
+      {
+        machine: 'local',
+        platform: process.platform,
+        workDir: h.work,
+        spawn,
+        host: {} as never,
+        fetch: async () => { throw new Error('no fetch'); },
+        log: async () => {},
+      },
+      { command: h.codexCmd, version: '0.179.0' },
+      60000,
+      () => resolveSpawnDirect('codex').direct,
+    );
+    try {
+      setScenario(['codex']);
+      const file = path.join(h.runs, 'g12-pool-key.jsonl');
+      process.env.DDIRECT_OUT = file;
+      const account = { accountId: ACCOUNT_IDS.codex, home: h.dirs.codex, env: {} };
+
+      // 直连上下文取一次并归还（不触发 retire，进程空闲留在池中）
+      const leaseDirect = await withDirectScope({ origin: 'delegate', backend: 'codex' }, () =>
+        pool.acquire(account, h.work, 'probe'));
+      await leaseDirect.release();
+      const rows1 = await waitSpawnRecords(file, 1);
+      assertDirectEnv(rows1[0]);
+      expect(alive(rows1[0].pid)).toBe(true);
+
+      // 非直连上下文在同一个池、同账号、同目录再取一次：不得复用直连进程
+      const leaseProxied = await withoutDirectScope(() =>
+        pool.acquire(account, h.work, 'probe'));
+      await leaseProxied.release();
+      const rows2 = await waitSpawnRecords(file, 2);
+      expect(rows2[1].pid).not.toBe(rows1[0].pid);
+      assertProxiedEnv(rows2[1], PROXY_PORT);
+    } finally {
+      await pool.release();
+      await disposeHarness(h);
+    }
+  }, 60000);
 });
