@@ -2,6 +2,8 @@ import { ChildProcess } from 'node:child_process';
 import { getEventListeners } from 'node:events';
 import { describe, expect, it, vi } from 'vitest';
 import { fault, type DriverProcess } from '../contract.js';
+import { withOpenSignal } from './openSignal.js';
+import { currentStartSignal } from '../shared/startScope.js';
 import { fixture } from './fake-adapter.js';
 import { forwardFetch } from './forward.js';
 import { bindGate, RuntimeGate, withAccount } from './gate.js';
@@ -16,6 +18,60 @@ function latch() {
 }
 
 describe('账号闸门', () => {
+  it('withAccount 等待取消清空等待者，进入后取消仍由操作自行退闸', async () => {
+    const gate = new RuntimeGate();
+    const controller = new AbortController();
+    const block = latch();
+    const holding = gate.exclusive(a, '独占', () => block.wait);
+    const barrier = [...gate['barriers'].values()][0];
+    const call = vi.fn(async () => {});
+    const wait = withAccount(gate, a, '等待', call, controller.signal);
+    try {
+      expect(gate['waiters'].get(barrier)?.size).toBe(1);
+      controller.abort();
+      await expect(wait).rejects.toMatchObject({ code: 'CANCELLED' });
+      expect(gate['waiters'].get(barrier)?.size).toBe(0);
+      expect(gate.holders(a)).toEqual([]);
+      expect(call).not.toHaveBeenCalled();
+    } finally { block.done(); await holding; await wait.catch(() => {}); }
+    const inside = new AbortController();
+    await withAccount(gate, a, '已进入', async () => {
+      inside.abort();
+      expect(gate.holders(a)).toHaveLength(1);
+    }, inside.signal);
+    expect(gate.holders(a)).toEqual([]);
+  });
+
+  it.each(['chat', 'delegate', 'query'] as const)('同账号委派取消不打断共享探测：%s', async kind => {
+    const f = fixture();
+    const block = latch();
+    try {
+      const engine = await f.registry.get(f.type);
+      const { driver } = await f.registry.placement.driver(a);
+      const original = driver.models.bind(driver);
+      let signal: AbortSignal | undefined;
+      const models = vi.spyOn(driver, 'models').mockImplementation(async site => {
+        signal = currentStartSignal();
+        await block.wait;
+        return original(site);
+      });
+      const first = new AbortController();
+      const spec = { cwd: f.cwd, account: a };
+      const opening = withOpenSignal(first.signal, () => engine.open({ ...spec, kind: 'delegate' }));
+      await vi.waitFor(() => expect(models).toHaveBeenCalledOnce());
+      const other = kind === 'query' ? engine.models({ account: a }) : kind === 'chat' ? engine.open(spec)
+        : withOpenSignal(new AbortController().signal, () => engine.open({ ...spec, kind }));
+      await vi.waitFor(() => expect(f.registry.gate.holders(a)).toHaveLength(2));
+      first.abort();
+      await expect(opening).rejects.toMatchObject({ code: 'CANCELLED' });
+      expect(signal?.aborted).toBe(false);
+      block.done();
+      const result = await other;
+      if (!Array.isArray(result)) await result.warm();
+      expect(models).toHaveBeenCalledOnce();
+    } finally { block.done(); await f.dispose(); }
+  });
+
   it('一次性与自动化按进程占用账号，拒绝时退闸，关闭和停机各归还一次', async () => {
     const release = vi.fn();
     let available = false;

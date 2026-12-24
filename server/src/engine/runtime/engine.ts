@@ -2,12 +2,51 @@ import {
   ENGINE_CONTRACT_VERSION, type AccountRef, type EngineDescriptor, type OpenSession, type ResourcePolicy,
 } from '@cosyee/shared';
 import {
-  fault, type DriverInventory, type DriverProbe, type Engine, type EngineAdapter,
+  fault, type DriverAccount, type EngineDriver, type DriverInventory, type DriverProbe, type Engine, type EngineAdapter,
   type ResourceRequest, type ResourceScope,
 } from '../contract.js';
 import { asFault, resolveResources, supported } from './common.js';
 import { withAccount } from './gate.js';
 import type { RuntimeRegistry } from './index.js';
+import { starts } from '../shared/startScope.js';
+import { currentOpenSignal } from './openSignal.js';
+import { raceAbort, trackCleanup } from './cancellation.js';
+
+type Probe = { result: ReturnType<EngineDriver['models']>; controller: AbortController; waiters: number };
+const probes = new WeakMap<EngineDriver, Map<string, Probe>>();
+const cancelled = () => fault('CANCELLED', '已取消');
+
+async function sharedModels(registry: RuntimeRegistry, driver: EngineDriver, site: DriverAccount, signal?: AbortSignal): ReturnType<EngineDriver['models']> {
+  if (signal?.aborted) throw cancelled();
+  let group = probes.get(driver);
+  if (!group) probes.set(driver, group = new Map());
+  const key = site.accountId;
+  let probe = group.get(key);
+  // 适配器也可能单飞，旧探测退出前不能让下一次打开搭上已取消的请求。
+  if (probe?.controller.signal.aborted) {
+    const settled = probe.result.then(() => {}, () => {});
+    await (signal ? raceAbort(settled, signal, cancelled) : settled);
+    return sharedModels(registry, driver, site, signal);
+  }
+  if (!probe) {
+    const controller = new AbortController();
+    const result = starts.run({ signal: controller.signal, children: new Set(), clean: fn => void fn().catch(() => {}) },
+      () => driver.models(site));
+    probe = { result, controller, waiters: 0 };
+    group.set(key, probe);
+    const done = () => group.delete(key);
+    void result.then(done, done);
+  }
+  const current = probe;
+  current.waiters++;
+  if (!signal) return current.result; // 普通查询和主会话钉住探测直到完成。
+  return raceAbort(current.result, signal, cancelled, () => {
+    if (--current.waiters === 0) {
+      trackCleanup(registry, current.result);
+      current.controller.abort();
+    }
+  });
+}
 
 export class LocalEngine implements Engine {
   readonly machine: string;
@@ -92,7 +131,7 @@ export class LocalEngine implements Engine {
     const ref = await this.account(o?.account);
     return withAccount(this.registry.gate, ref, '查询模型', async () => {
       const { driver, account } = await this.registry.placement.driver(ref);
-      return driver.models(account);
+      return sharedModels(this.registry, driver, account);
     });
   }
 
@@ -149,6 +188,8 @@ export class LocalEngine implements Engine {
   async setPolicy(p: ResourcePolicy) { this.check(); await this.registry.resources.setPolicy(this.type, p); }
 
   async open(o: OpenSession) {
+    const signal = currentOpenSignal();
+    if (signal?.aborted) throw cancelled();
     this.check();
     if (!o?.cwd?.trim() || o.sessionId === '') throw fault('INVALID_ARGUMENT', '缺少工作目录或会话 ID');
     const account = await this.account(o.account, { cwd: o.cwd, kind: o.kind ?? 'chat' });
@@ -164,7 +205,7 @@ export class LocalEngine implements Engine {
       if (this.type === 'claude' && o.kind === 'oneshot' && o.ephemeral && o.unattended && o.model?.trim()) {
         modelId = o.model;
       } else {
-        const models = await driver.models(site);
+        const models = await sharedModels(this.registry, driver, site, signal);
         const model = o.model === undefined ? models.find(m => m.isDefault) ?? models[0] : models.find(m => m.id === o.model);
         if (!model) throw fault('MODEL_UNAVAILABLE', '所选模型不可用');
         if (o.effort) supported(model.efforts.includes(o.effort));
@@ -173,11 +214,12 @@ export class LocalEngine implements Engine {
       if (o.effort) supported(this.has('effort'));
       const request = this.request({ ...o, account });
       const { mounts } = await resolveResources(this.registry.resources, { ...request, paths });
+      if (signal?.aborted) throw cancelled();
       this.registry.placement.check(account);
       return this.registry.add(this, { ...o, account, model: modelId }, {
         paths: paths && [{ host: o.cwd, guest: paths.toGuest(o.cwd) },
           ...mounts.map(({ host, guest }) => ({ host, guest }))],
       });
-    });
+    }, signal);
   }
 }

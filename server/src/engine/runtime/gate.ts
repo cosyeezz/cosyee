@@ -103,10 +103,10 @@ export function bindGate(gate: AccountGate, release: (account: AccountRef) => Pr
   return { gate: wrapper, off() {} };
 }
 
-export async function withAccount<T>(gate: AccountGate, ref: AccountRef, label: string, fn: () => Promise<T>) {
+export async function withAccount<T>(gate: AccountGate, ref: AccountRef, label: string, fn: () => Promise<T>, signal?: AbortSignal) {
   let done!: () => void;
   const stopped = new Promise<void>((resolve) => { done = resolve; });
-  const leave = await gate.enter(ref, { label, stop: () => stopped });
+  const leave = await gate.enter(ref, { label, stop: () => stopped }, signal);
   try {
     return await fn();
   } catch (e) {
