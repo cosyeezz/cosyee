@@ -1,7 +1,7 @@
 import type { BrowserTabOwner } from '@cosyee/shared';
 import type WebSocket from 'ws';
 import { EngineFault, type BrowserEgress, type NamespaceNetwork, type SandboxHost, type VmHost } from '../../engine/contract.js';
-import { loginProfileAccount, loginProfileId } from '../../egress/loginProfile.js';
+import { loginProfileAccount, loginProfileId, loginProfileName, type LoginProfileType } from '../../egress/loginProfile.js';
 import { scheduler } from '../../scheduler/index.js';
 import { HttpError } from '../../workspaces.js';
 import { browserCallerInfo, resolveTransferTarget } from '../caller.js';
@@ -113,9 +113,9 @@ export class VmBrowserEntry {
   }
 
   /** 登记一次账号登录，它的浏览器身份随即出现在身份列表里。返回的函数结束登录并关掉这个浏览器。 */
-  beginLogin(accountId: string, label: string, loginId: string, page: () => string | null): () => Promise<void> {
-    const id = loginProfileId(accountId);
-    const login: LoginIdentity = { name: `Claude 登录 · ${label}`, loginId, page };
+  beginLogin(type: LoginProfileType, accountId: string, label: string, loginId: string, page: () => string | null): () => Promise<void> {
+    const id = loginProfileId(type, accountId);
+    const login: LoginIdentity = { name: loginProfileName(type, label), loginId, page };
     this.logins.set(id, login);
     this.facade?.notifyChanged();
     return async () => {

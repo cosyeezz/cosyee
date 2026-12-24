@@ -1338,6 +1338,8 @@ async function assembleServer(
   const engineDatabase = path.join(sessionHome, 'engine-v2.sqlite');
   const dual: DualApplication | undefined = placement ? new DualApplication(() => {
     if (!accountsOpen() || !accounts || !codexAccounts) throw new Error('本机账号服务尚未就绪');
+    const guests = placement && 'claudeGuest' in placement ? placement : undefined;
+    const kiroGuest = guests?.kiroGuest;
     return { accounts, codexAccounts, phase3: opts.phase3, toolResults,
       onProcessesIdle: ref => { if (ref.type === 'claude') accounts?.onProcessesIdle(ref.accountId); },
       acquireSessionUse: ref => {
@@ -1360,12 +1362,13 @@ async function assembleServer(
       onEvent: (id, event) => engineUsage?.(id, event), routing: placement?.routing, piAdapter: localPi?.piAdapter ?? placement?.piAdapter,
       watchClaudeAccounts(cb) { claudeListeners.add(cb); return () => { claudeListeners.delete(cb); }; },
       watchCodexAccounts(cb) { codexListeners.add(cb); return () => { codexListeners.delete(cb); }; },
-      agy: agyAccounts ? { accounts: agyAccounts, watch: watchAdapter('agy') } : undefined,
+      agy: agyAccounts ? { accounts: agyAccounts, watch: watchAdapter('agy'), guest: guests?.agyGuest } : undefined,
       codebuddy: codebuddyAccounts ? { accounts: codebuddyAccounts, watch: watchAdapter('codebuddy') } : undefined,
       dsh: dshAccounts ? { accounts: dshAccounts, watch: watchAdapter('dsh') } : undefined,
       kirocli: kiro ? {
         listKiroAccounts: () => accountsOpen() ? accounts?.listKiroAccounts() ?? [] : [],
         accountSource: kirocliAccounts, tokens: kiroTokens, service: kiro, watch: watchAdapter('kirocli'),
+        ...(kiroGuest && { install: async () => kiroGuest }),
         pool: { async resolve(ref) {
           return resolveLocalKiroEndpoint(ref, {
             namespaceOf: r => placement.routing?.bindings.namespaceOf(r),
@@ -1376,7 +1379,7 @@ async function assembleServer(
       } : undefined,
       piLaunch: localPi?.piLaunch ?? placement?.piLaunch,
       codexGuest: placement?.codexGuest,
-      claudeGuest: placement && 'claudeGuest' in placement ? placement.claudeGuest : undefined,
+      claudeGuest: guests?.claudeGuest,
       database: engineDatabase };
   }, () => mainPlugins.directory(), engineDatabase) : undefined;
   const keywordRoutes = new KeywordRoutes({
@@ -2092,7 +2095,7 @@ async function assembleServer(
       profile: id => dual!.local.claudeLogin.profile(id),
       page: ({ accountId, label, loginId, page }) => ({
         url: loginPagePath(loginId),
-        end: vmBrowser ? vmBrowser.beginLogin(accountId, label, loginId, page) : async () => {},
+        end: vmBrowser ? vmBrowser.beginLogin('claude', accountId, label, loginId, page) : async () => {},
       }),
     } : undefined,
     vmTestAccount: vmMode && placement && dual ? (testOpts) => runVmClaudeTest({

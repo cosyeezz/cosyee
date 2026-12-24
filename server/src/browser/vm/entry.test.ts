@@ -115,7 +115,7 @@ describe('虚拟机浏览器入口', () => {
       browserEgress.set(id, 'ns-2');
       const ids = async () => (await entry.request('GET', '/api/browser', {}, false) as { profiles: { id: string }[] }).profiles.map(p => p.id);
       expect(await ids()).toEqual([profile]);
-      const end = entry.beginLogin('acc1', '工作', 'job1', () => real);
+      const end = entry.beginLogin('claude', 'acc1', '工作', 'job1', () => real);
       expect(await ids()).toEqual([profile, id]);
       const reply = await entry.request('POST', '/api/browser/tab', { action: 'new', url: page, profile: id }, false);
       expect(JSON.stringify(reply)).not.toContain('secret');
@@ -127,7 +127,7 @@ describe('虚拟机浏览器入口', () => {
 
     it('选错身份时说明该选哪个，不在错误的出口打开', async () => {
       const { entry, user, sandbox, sim } = setup();
-      entry.beginLogin('acc1', '工作', 'job1', () => real);
+      entry.beginLogin('claude', 'acc1', '工作', 'job1', () => real);
       await expect(user('new', { url: page })).rejects.toThrow(/Claude 登录 · 工作/);
       expect(sandbox.openCalls).toHaveLength(0);
       expect(sim.actions).toHaveLength(0);
@@ -136,7 +136,7 @@ describe('虚拟机浏览器入口', () => {
     it('账号没有分组时不打开；会话代理看不到也不能操作', async () => {
       const { entry, agent, sandbox, browserEgress } = setup();
       registerBrowserCaller({ caller, kind: 'session', sessionId: 's1', label: '会话' });
-      entry.beginLogin('acc1', '工作', 'job1', () => real);
+      entry.beginLogin('claude', 'acc1', '工作', 'job1', () => real);
       await expect(entry.openLogin('job1')).rejects.toThrow(/绑定账号网络/);
       browserEgress.set(id, 'ns-2');
       for (const action of ['list', 'new', 'screenshot']) {
@@ -145,6 +145,20 @@ describe('虚拟机浏览器入口', () => {
       expect(sandbox.openCalls).toHaveLength(0);
       const { profiles } = await entry.request('GET', '/api/browser/profile-tabs', {}, true) as { profiles: { id: string }[] };
       expect(profiles.map(p => p.id)).toEqual([profile]);
+    });
+
+    it.each([['agy', /Antigravity 登录 · 工作/], ['kirocli', /Kiro 登录 · 工作/]] as const)('%s 用自己的身份登录，与同编号的 Claude 互不影响', async (type, name) => {
+      const { entry, user, sim, browserEgress } = setup();
+      const own = `login-${type}-acc1`;
+      browserEgress.set(own, 'ns-2');
+      const endClaude = entry.beginLogin('claude', 'acc1', '工作', 'job1', () => real);
+      entry.beginLogin(type, 'acc1', '工作', 'job2', () => 'https://example.test/device');
+      await expect(user('new', { url: page.replace('job1', 'job2') })).rejects.toThrow(name);
+      await expect(entry.openLogin('job1')).rejects.toThrow(/绑定账号网络/);
+      await endClaude();
+      expect(await entry.openLogin('job2')).toMatchObject({ profile: own });
+      expect(sim.actions).toContainEqual(expect.objectContaining({ type: 'navigate', url: 'https://example.test/device' }));
+      expect(sim.actions).not.toContainEqual(expect.objectContaining({ url: real }));
     });
   });
 });

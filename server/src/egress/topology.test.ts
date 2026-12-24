@@ -486,6 +486,8 @@ describe('TopologyService', () => {
     expect(service.browserEgress.namespaceOf('login-claude-b1')).toBe('ns2');
     expect(service.browserEgress.namespaceOf('login-claude-none')).toBeNull();
     expect(browserEvents.at(-1)).toEqual(['login-claude-b1']);
+    // 同编号的其他类型不会借用 Claude 的出口
+    for (const id of ['login-agy-b1', 'login-kirocli-b1', 'login-codex-b1']) expect(service.browserEgress.namespaceOf(id)).toBeNull();
     browserFake.profiles.push({ profileId: 'login-claude-b1', label: '登录', tabs: 1 });
     expect((await service.view()).members.some(m => m.member.kind === 'browser' && m.member.profileId.startsWith('login-'))).toBe(false);
     browserFake.profiles.pop();

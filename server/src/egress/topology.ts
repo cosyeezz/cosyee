@@ -15,7 +15,7 @@ import { plan } from './changes.js';
 import { vmGateways, type GatewayDriver } from './gateway.js';
 import { changedSpaces, NamespaceNetworks } from './network.js';
 import { legacySource, publicNode, publicSubscription, validId, type LegacySource } from './nodes.js';
-import { loginProfileAccount, loginProfileId } from './loginProfile.js';
+import { loginProfileAccount, loginProfileId, loginProfileType } from './loginProfile.js';
 import { check, TopologyStore, type Configuration } from './store.js';
 import type { KiroMove, KiroPool } from './kiro.js';
 
@@ -186,7 +186,7 @@ export class TopologyService {
   private notify(members: TopologyMember[]) {
     this.accountEvents.emit(members.filter(account).map(m => this.ref(m)));
     this.browserEvents.emit([...members.filter(browser).map(m => m.profileId),
-      ...members.filter(account).filter(m => m.type === 'claude').map(m => loginProfileId(m.accountId))]);
+      ...members.filter(account).flatMap(m => loginProfileType(m.type) ? [loginProfileId(m.type, m.accountId)] : [])]);
     this.changed();
   }
 

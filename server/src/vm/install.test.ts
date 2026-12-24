@@ -63,6 +63,8 @@ describe('CLI 安装描述校验', () => {
       { kind: 'archive', url: 'https://example.invalid/x.tgz', sha512: 'g'.repeat(128), version: '1', bin: 'x' },
       { kind: 'archive', url: 'https://example.invalid/x.tgz', sha512: 123, version: '1', bin: 'x' },
       { kind: 'archive', url: 'https://example.invalid/x.tgz', sha256: 'a'.repeat(64), sha512: 'b'.repeat(128), version: '1', bin: 'x' },
+      { kind: 'archive', url: 'https://example.invalid/x.tgz', sha256: 'a'.repeat(64), version: '1', bin: 'x', member: '../x' },
+      { kind: 'archive', url: 'https://example.invalid/x.tgz', sha256: 'a'.repeat(64), version: '1', bin: 'x', member: '' },
       { kind: 'archive', url: 'not a url', sha256: 'a'.repeat(64), version: '1', bin: 'x' },
     ];
     for (const spec of bad) {
@@ -90,7 +92,7 @@ describe('虚拟机 CLI 与宿主部署', () => {
     expect(script).toContain('ip netns exec "$net_target" setpriv --reuid=65534');
     expect(script).toContain('nsenter --net="$net_target" -- setpriv --reuid=65534');
     expect(script).toMatch(/^\s*as_net_user npm install .*--ignore-scripts/m);
-    expect(script).toMatch(/^\s*as_net_user curl .*--max-time 480/m);
+    expect(script).toMatch(/^\s*as_net_user curl .*--max-time 720/m);
     expect(script).not.toMatch(/^\s*as_user (npm|curl)\b/m);
     expect(script).toMatch(/^\s*as_user python3 -I/m);
   });
@@ -117,6 +119,10 @@ describe('虚拟机 CLI 与宿主部署', () => {
     expect(vm.calls[1].argv.slice(5)).toEqual([
       'tool', 'archive', 'nsenter', '/proc/4242/ns/net', 'https://example.invalid/tool.tgz', 'sha256', sha256,
     ]);
+    expect(vm.calls[1].timeoutMs).toBe(840_000);
+
+    await installCli(vm, { ...spec256, member: 'inner' }, '/run/netns/ns');
+    expect(vm.calls[2].argv.slice(9)).toEqual(['https://example.invalid/tool.tgz', 'sha256', sha256, 'inner']);
   });
 
   it('installCli 拒绝不合法描述、非法网络名、上传失败和返回非零', async () => {

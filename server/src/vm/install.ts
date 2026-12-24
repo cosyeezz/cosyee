@@ -4,12 +4,13 @@ import { join } from 'node:path';
 import { satisfies, valid } from 'semver';
 import { fault, type GuestInstall, type VmHost } from '../engine/contract.ts';
 
+const FILE = /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,79}$/;
 const digest = (data: string | Buffer) => createHash('sha256').update(data).digest('hex');
 
 export function checkInstall(spec: GuestInstall) {
   const invalid = () => fault('INVALID_ARGUMENT', '无效的虚拟机 CLI 安装描述');
   if (!spec || typeof spec !== 'object' || typeof spec.bin !== 'string' || typeof spec.version !== 'string'
-    || !spec.version || !/^[a-zA-Z0-9][a-zA-Z0-9._-]{0,79}$/.test(spec.bin)) throw invalid();
+    || !spec.version || !FILE.test(spec.bin)) throw invalid();
   if (spec.kind === 'npm') {
     if (typeof spec.package !== 'string'
       || !/^(?:@[a-z0-9][a-z0-9_.-]*\/)?[a-z0-9][a-z0-9_.-]*$/.test(spec.package)
@@ -18,6 +19,7 @@ export function checkInstall(spec: GuestInstall) {
       throw fault('ENGINE_UNAVAILABLE', '虚拟机 Node 版本不满足 CLI 要求');
   } else if (spec.kind === 'archive') {
     if (typeof spec.url !== 'string') throw invalid();
+    if (spec.member !== undefined && (typeof spec.member !== 'string' || !FILE.test(spec.member))) throw invalid();
     const url = URL.parse(spec.url);
     if (!url || url.protocol !== 'https:' || url.username || url.password) throw invalid();
     const has256 = spec.sha256 !== undefined;
@@ -72,7 +74,7 @@ as_net_user() {
 if test "$kind" = npm; then
   as_net_user npm install --prefix "$stage/cli" --global --ignore-scripts --no-audit --no-fund -- "$6"
 else
-  as_net_user curl -qfsSL --proto '=https' --proto-redir '=https' --max-filesize 536870912 --max-time 480 -o "$stage/home/archive" -- "$6"
+  as_net_user curl -qfsSL --proto '=https' --proto-redir '=https' --max-filesize 536870912 --speed-limit 1024 --speed-time 60 --max-time 720 -o "$stage/home/archive" -- "$6"
   if test "$7" = sha512; then
     echo "$8  $stage/home/archive" | sha512sum -c --status
   elif test "$7" = sha256; then
@@ -80,13 +82,15 @@ else
   else
     exit 1
   fi
-  as_user python3 -I - "$stage/home/archive" "$stage/cli" "$bin" <<'PY'
+  shift 8
+  as_user python3 -I - "$stage/home/archive" "$stage/cli" "$bin" "$@" <<'PY'
 import pathlib, sys, tarfile, shutil
-src, dest, name = sys.argv[1:]
+src, dest, name, *member = sys.argv[1:]
+member = member[0] if member else name
 out = pathlib.Path(dest) / "bin" / name
 out.parent.mkdir()
 with tarfile.open(src, "r:*") as tar:
-    items = [m for m in tar if m.isfile() and pathlib.PurePosixPath(m.name).name == name]
+    items = [m for m in tar if m.isfile() and pathlib.PurePosixPath(m.name).name == member]
     if len(items) != 1 or items[0].size > 1024**3:
         raise ValueError()
     with out.open("xb") as f:
@@ -105,10 +109,11 @@ export async function installCli(vm: VmHost, spec: GuestInstall, net: string) {
   const root = '/opt/engine/cli-' + digest(JSON.stringify(spec));
   const args = spec.kind === 'npm'
     ? [spec.package + '@' + spec.version]
-    : [spec.url, spec.sha512 ? 'sha512' : 'sha256', spec.sha512 ?? spec.sha256!];
+    : [spec.url, spec.sha512 ? 'sha512' : 'sha256', spec.sha512 ?? spec.sha256!, ...(spec.member ? [spec.member] : [])];
   const result = await vm.exec(
     ['bash', '-c', install, 'install', root, spec.bin, spec.kind, parsedNet.mode, parsedNet.target, ...args],
-    { timeoutMs: 600_000 },
+    // 归档较大；留在整次启动的 15 分钟之内
+    { timeoutMs: spec.kind === 'archive' ? 840_000 : 600_000 },
   );
   if (result.code) throw fault('ENGINE_UNAVAILABLE', '虚拟机 CLI 安装或校验失败');
   return { root, command: '/cli/bin/' + spec.bin, version: spec.version };

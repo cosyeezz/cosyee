@@ -18,6 +18,8 @@ export interface ProcessPlacement {
   routing: Routing;
   codexGuest?: GuestInstall;
   claudeGuest?: GuestInstall;
+  agyGuest?: GuestInstall;
+  kiroGuest?: GuestInstall;
   piAdapter?: never;
   piLaunch?: never;
   piGuest(): Promise<GuestInstall>;
