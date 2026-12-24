@@ -12,7 +12,8 @@ it.each((['写绑定', '续跑前'] as const).flatMap(at => [[at, '已指定'], 
     const h: Host = f.boot();
     const m = h.manager;
     const shown: SessionConfig[] = [];
-    m['subs'].get(SID)!.add({ send: (x: { t: string; config?: SessionConfig }) => { if (x.t === 'session.config') shown.push(x.config!); } } as never);
+    // session.config 由 broadcast 发给全部连接，不走会话订阅
+    m['clients'].add({ send: (x: { t: string; config?: SessionConfig }) => { if (x.t === 'session.config') shown.push(x.config!); } } as never);
     const chat = async (text: string, isNew = false) => {
       m['sendInternal'](SID, h.cwd, text, m['configs']!.get(SID)!, { msgId: crypto.randomUUID(), mode: 'later', isNew });
       await until(() => h.errors.length || f!.received().some(t => t.includes(text)), text);
@@ -31,7 +32,12 @@ it.each((['写绑定', '续跑前'] as const).flatMap(at => [[at, '已指定'], 
     else vi.spyOn(m, 'resumeSession').mockRejectedValueOnce(Error('目标账号已停用'));
     expect(await m.switchSessionAccount(SID, 'b', { force: true, model: 'haiku', effort: 'high' })).toMatchObject({ ok: false });
     expect(pick()).toEqual(before);
-    expect(shown.at(-1) ?? CONFIG).toEqual(CONFIG);
+    if (at === '写绑定') expect(shown).toEqual([]);
+    else {
+      // 写完新配置后才失败：界面先收到新值，退回后最后收到的必须是原值
+      expect(shown.some(c => c.model === 'haiku')).toBe(true);
+      expect(shown.at(-1)).toEqual(CONFIG);
+    }
 
     await chat('退回后续聊');
     expect(f.starts().at(-1)).toMatchObject({ account: 'claude', resume: true });

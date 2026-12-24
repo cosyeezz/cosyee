@@ -616,7 +616,7 @@ function createSwitchHarness(engine: NativeEngine, opts: { timings?: Partial<Run
   const errors: string[] = [];
   const shownConfigs: SessionConfig[] = [];
   const switchEvents: Array<{ state: string; from: string; to: string; error?: string }> = [];
-  manager['subs'].set(SID, new Set([{
+  const client = {
     send: (m: { t: string; config?: SessionConfig; state?: string; from?: string; to?: string; error?: string; message?: string }) => {
       if (m.t === 'error' && m.message) errors.push(m.message);
       if (m.t === 'session.config') shownConfigs.push(m.config!);
@@ -624,7 +624,10 @@ function createSwitchHarness(engine: NativeEngine, opts: { timings?: Partial<Run
         switchEvents.push({ state: m.state!, from: m.from!, to: m.to!, error: m.error });
       }
     },
-  }]) as never);
+  };
+  manager['subs'].set(SID, new Set([client]) as never);
+  // session.config 由 broadcast 发给全部连接，不走会话订阅
+  manager['clients'].add(client as never);
 
   const readTrace = (): TraceEntry[] =>
     fs.existsSync(traceFile)
