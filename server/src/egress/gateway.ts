@@ -32,6 +32,8 @@ export function gatewayConfig(proxy: ProxySpec) {
     dns: {
       enable: true, ipv6: false, 'enhanced-mode': 'fake-ip', 'use-hosts': false, 'use-system-hosts': false,
       nameserver: ['https://1.1.1.1/dns-query#ONLY'],
+      // 只用来解析节点自己的域名：走节点解析会互相等待，永远连不上。业务域名仍只走节点。
+      'proxy-server-nameserver': ['system'],
     },
     proxies: [{ ...withReality(proxySpec(proxy)), name: 'ONLY' }], rules: ['MATCH,ONLY'],
   };

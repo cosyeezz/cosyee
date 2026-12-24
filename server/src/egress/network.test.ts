@@ -586,6 +586,7 @@ describe('网关配置与变更范围', () => {
       dns: {
         enable: true, ipv6: false, 'enhanced-mode': 'fake-ip', 'use-hosts': false,
         'use-system-hosts': false, nameserver: ['https://1.1.1.1/dns-query#ONLY'],
+        'proxy-server-nameserver': ['system'],
       },
       rules: ['MATCH,ONLY'],
     });
