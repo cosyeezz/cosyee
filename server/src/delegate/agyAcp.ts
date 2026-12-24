@@ -1,5 +1,6 @@
 // Antigravity CLI（agy acp）的 ACP flavor 配置与 AgyBackend 封装。
-import { AGY_DELEGATE_SYSTEM_PROMPT, agyAccountArgs, agyAccountEnv, agyGeminiDir, ensureAgyToolGuard } from '../accounts/agy-env.js';
+import { agyAccountArgs, agyAccountEnv, agyGeminiDir, ensureAgyToolGuard } from '../accounts/agy-env.js';
+import { AGY_DELEGATE_SYSTEM_PROMPT } from '../accounts/agy-prompt.js';
 import { DEFAULT_ID } from '../accounts/index.js';
 import {
   AcpBackend,

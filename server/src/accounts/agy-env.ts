@@ -6,11 +6,10 @@ import path from 'node:path';
 import { tunedAllowList } from '@cosyee/shared';
 import { cleanEnv } from '../claude/bin.js';
 import { getDelegateTuning } from '../delegate/tuning.js';
+import { AGY_DELEGATE_SYSTEM_PROMPT } from './agy-prompt.js';
 import { guardFunctions } from './agy-tool-guard-script.js';
 
 export const AGY_DELEGATE_AGENT_NAME = 'delegate';
-
-export const AGY_DELEGATE_SYSTEM_PROMPT = 'Execute the assigned task directly using the available tools.';
 
 export const AGY_TOOL_GUARD_HOOK_NAME = 'cosyee-delegate-tools';
 export const AGY_TOOL_GUARD_SCRIPT_NAME = 'cosyee-tool-guard.mjs';

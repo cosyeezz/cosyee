@@ -3,7 +3,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { encodeCwd } from '../paths.js';
 import { describe, expect, it, vi } from 'vitest';
-import { AGY_DELEGATE_SYSTEM_PROMPT } from '../accounts/agy-env.js';
+import { AGY_DELEGATE_SYSTEM_PROMPT } from '../accounts/agy-prompt.js';
 import { buildArgs } from '../claude/runner.js';
 import { agentSystemPrompt, BUILTIN_AGENTS } from '../delegate/agents.js';
 import { execIssueText, FACTORY_TEXTS, guidanceTemplate, renderGuidance, systemNotesText } from '../delegate/texts.js';
@@ -247,7 +247,7 @@ describe('运行时与拼装纯函数一致性', () => {
       id: 'sub:backend',
       title: '后端前置（Antigravity）',
       text: AGY_DELEGATE_SYSTEM_PROMPT,
-      source: { kind: 'backend', ref: 'server/src/accounts/agy-env.ts:AGY_DELEGATE_SYSTEM_PROMPT' },
+      source: { kind: 'backend', ref: 'server/src/accounts/agy-prompt.ts:AGY_DELEGATE_SYSTEM_PROMPT' },
       condition: 'Antigravity 后端',
       editable: 'backend',
     });

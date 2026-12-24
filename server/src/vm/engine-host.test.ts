@@ -178,6 +178,28 @@ describe('打包依赖清单与宿主打包', () => {
         expect((await readFile(join(out, file), 'utf8')).length).toBeGreaterThan(100);
     } finally { await dir.remove(); }
   });
+
+  it('bundleHost 用真实 drivers 打包无越界依赖且不含宿主代理代码', async () => {
+    const dir = await tempDir('cosyee-bundle-real-');
+    try {
+      const out = join(dir.path, 'out');
+      const transport = fileURLToPath(new URL('../engine/transport/index.ts', import.meta.url));
+      const drivers = fileURLToPath(new URL('../../../engine-host/drivers.ts', import.meta.url));
+      const manifest = await bundleHost(out, transport, drivers);
+      for (const expected of [
+        'engine-host/drivers.ts', 'engine-host/browser-guest.ts',
+        'server/src/engine/adapters/claude/driver.ts', 'server/src/engine/adapters/agy/driver.ts',
+        'server/src/engine/adapters/codex/driver.ts', 'server/src/engine/adapters/pi/driver.ts',
+      ]) expect(manifest.some(name => name.endsWith(expected)), expected).toBe(true);
+      expect(manifest.filter(name => /server\/src\/proxy\//.test(name))).toEqual([]);
+      expect(manifest.some(name => /proxy\/(settings|service)\.ts$/.test(name))).toBe(false);
+      const host = await readFile(join(out, 'host.mjs'), 'utf8');
+      for (const forbidden of ['withProxyChildEnv', 'proxyEnvValues', 'getProxyRuntime', 'onProxyRuntimeChange',
+        'delegateEnv', 'delegateMeta', 'isBackendDirect', 'cleanEnv', 'claudeEnv', 'apiFlagEnv',
+        'HTTPS_PROXY', 'HTTP_PROXY', 'ALL_PROXY', 'NO_PROXY', 'NODE_USE_ENV_PROXY'])
+        expect(host.includes(forbidden), forbidden).toBe(false);
+    } finally { await dir.remove(); }
+  });
 });
 
 describe('宿主机端口与 wrapper 协议监听', () => {

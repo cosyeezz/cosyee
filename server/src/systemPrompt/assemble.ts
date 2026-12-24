@@ -5,7 +5,7 @@ import { builtinSkills, listDiskSkills, skillDescription } from '../skillsDisk.j
 import type { EngineId } from '../engine/types.js';
 import { baseClaudeHome, cosyeeHome, encodeCwdCandidates, projectsDir } from '../paths.js';
 import { BUILTIN_SKILLS, type SkillMode, type PromptEditable, type PromptSegment, type PromptSourceKind } from '@cosyee/shared';
-import { AGY_DELEGATE_SYSTEM_PROMPT } from '../accounts/agy-env.js';
+import { AGY_DELEGATE_SYSTEM_PROMPT } from '../accounts/agy-prompt.js';
 import { renderGuidance } from '../delegate/texts.js';
 import { cavemanLine, type CavemanLevel } from '../toolkit/caveman.js';
 
@@ -218,7 +218,7 @@ export function assembleDelegatePrompt(opts: DelegatePromptOptions): PromptSegme
       id: 'sub:backend',
       title: '后端前置（Antigravity）',
       text: AGY_DELEGATE_SYSTEM_PROMPT,
-      source: { kind: 'backend', ref: 'server/src/accounts/agy-env.ts:AGY_DELEGATE_SYSTEM_PROMPT' },
+      source: { kind: 'backend', ref: 'server/src/accounts/agy-prompt.ts:AGY_DELEGATE_SYSTEM_PROMPT' },
       condition: 'Antigravity 后端',
       editable: 'backend',
     });

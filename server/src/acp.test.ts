@@ -7,12 +7,12 @@ import path from 'node:path';
 import { PassThrough, Writable } from 'node:stream';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
-  AGY_DELEGATE_SYSTEM_PROMPT,
   AGY_TOOL_GUARD_HOOK_NAME,
   AGY_TOOL_GUARD_SCRIPT_NAME,
   ensureAgyToolGuard,
   mergeAgyHooksJson,
 } from './accounts/agy-env.js';
+import { AGY_DELEGATE_SYSTEM_PROMPT } from './accounts/agy-prompt.js';
 import { AGY_TOOL_GUARD_SCRIPT } from './accounts/agy-tool-guard-script.js';
 import { setBrowserCallerReleaser } from './browser/caller.js';
 import { AcpPool, type AcpPoolOptions, type AcpRunOptions, AgyBackend } from './delegate/acp.js';
