@@ -874,6 +874,11 @@ export class Manager {
   /** 每个会话实时事件的 tool_use id → 工具名（只在发送时裁剪图片，不改 runner 缓冲） */
   private eventNames = new Map<string, EventNameIndex>();
   private settingsCache = new Map<string, AppliedSettings>();
+  /**
+   * 换号加载目标会话期间（从迁移到换号成功前）：引擎回报的配置不写宿主配置、不推给界面。
+   * 成功后由换号按最终值写一次、广播一次；失败退回时丢弃。值为期间暂存的最后一次 settings。
+   */
+  private switchLoading = new Map<string, { applied?: AppliedSettings }>();
   /** 按会话记录已同步到 configs 的引擎配置序号，防止旧结果覆盖新结果 */
   private configRevisions = new Map<string, { createdAt: number; revision: number }>();
   private contextCache = new Map<string, ContextUsage>();
@@ -5672,6 +5677,8 @@ export class Manager {
           this.maybeResetRunner(id, runner, cwd);
         },
         onSettings: (applied) => {
+          const loading = this.switchLoading.get(id);
+          if (loading) { loading.applied = { ...loading.applied, ...applied }; return; }
           this.settingsCache.set(id, { ...this.settingsCache.get(id), ...applied });
           this.emit(id, { t: 'settings', sessionId: id, applied });
         },
@@ -9673,6 +9680,8 @@ export class Manager {
   /** 新引擎会话配置确认后写回持久化配置并广播；按 revision 单调保护，不触发二次下发，被拒字段不写回 */
   syncEngineConfigured(info: EngineSessionInfo, result?: ConfigureResult): void {
     const id = info.sessionId;
+    // 换号加载期间不写宿主配置、不广播：强杀时宿主配置不能停在目标值，失败时界面不能闪现新模型；也不记 revision，退回后原会话回执照常生效
+    if (this.switchLoading.has(id)) return;
     if (result) {
       const prev = this.configRevisions.get(id);
       if (prev && (prev.createdAt > info.createdAt || (prev.createdAt === info.createdAt && result.revision <= prev.revision))) return;
@@ -9984,6 +9993,7 @@ export class Manager {
 
         const latest = this.knownBinding(id);
         if (native && !rebindOnly && (!previous || !latest?.nativeId)) throw new Error('缺少原生会话或配置');
+        this.switchLoading.set(id, {});
         const dual = this.dualFor(id);
         if (dual?.local.store.get(id)) {
           if (rebindOnly) throw new Error(ACCOUNT_UNAVAILABLE);
@@ -10046,6 +10056,13 @@ export class Manager {
         this.cancelSessionDrain(id, { release: false });
         drainStarted = false;
 
+        // 换号成功：结束加载期，按最终值写一次宿主配置、广播一次
+        const heldSettings = this.switchLoading.get(id)?.applied;
+        this.switchLoading.delete(id);
+        if (heldSettings) {
+          this.settingsCache.set(id, { ...this.settingsCache.get(id), ...heldSettings });
+          this.emit(id, { t: 'settings', sessionId: id, applied: heldSettings });
+        }
         applyConfig();
         if (runtimeMoved) {
           await this.store?.idle();
@@ -10100,6 +10117,8 @@ export class Manager {
             }
           } catch { restored = false; }
         }
+        // 退回已完成：结束加载期，之后的交接兜底按正常路径同步配置
+        this.switchLoading.delete(id);
         if (drainStarted) {
           this.cancelSessionDrain(id, { release: !quota && !rebindOnly });
         }
@@ -10129,6 +10148,8 @@ export class Manager {
         });
         return { ok: false, error: failure, code: 409 };
       } finally {
+        // 失败退回：暂存的目标值丢弃，不写不广播
+        this.switchLoading.delete(id);
         sourceUse?.release();
         targetUse?.release();
         if (restored || drainStarted && !bindWritten && !runtimeMoved) this.finishSwitchIntent(id, from);

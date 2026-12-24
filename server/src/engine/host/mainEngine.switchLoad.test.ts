@@ -635,11 +635,14 @@ function createSwitchHarness(engine: NativeEngine, opts: { timings?: Partial<Run
 
   const errors: string[] = [];
   const shownConfigs: SessionConfig[] = [];
+  /** 界面收到的 settings（applied）事件 */
+  const shownSettings: Array<{ model?: string; effort?: string }> = [];
   const switchEvents: Array<{ state: string; from: string; to: string; error?: string }> = [];
   const client = {
-    send: (m: { t: string; config?: SessionConfig; state?: string; from?: string; to?: string; error?: string; message?: string }) => {
+    send: (m: { t: string; applied?: unknown; config?: SessionConfig; state?: string; from?: string; to?: string; error?: string; message?: string }) => {
       if (m.t === 'error' && m.message) errors.push(m.message);
       if (m.t === 'session.config') shownConfigs.push(m.config!);
+      if (m.t === 'settings') shownSettings.push((m as { applied?: { model?: string; effort?: string } }).applied ?? {});
       if (m.t === 'account-switch') {
         switchEvents.push({ state: m.state!, from: m.from!, to: m.to!, error: m.error });
       }
@@ -704,7 +707,7 @@ function createSwitchHarness(engine: NativeEngine, opts: { timings?: Partial<Run
   };
 
   return {
-    engine, root, cwd, home, manager, dual, engines, configs, gate, switchEvents, shownConfigs, errors,
+    engine, root, cwd, home, manager, dual, engines, configs, gate, switchEvents, shownConfigs, shownSettings, errors,
     setBehavior,
     readTrace,
     send,
@@ -1124,15 +1127,10 @@ describe('换号加载 - 公共场景', () => {
       expect(res.ok).toBe(false);
       expect(h.readTrace().some(t => t.event === 'load' && t.account === 'b')).toBe(true);
       expect(pick()).toEqual(before);
-      if (engine === 'agy') {
-        // Agy 先把新配置写进目标账号再启动：写入时界面已收到新模型，退回时重新广播原配置，界面最后收到的必须是原配置
-        expect(h.shownConfigs.some(c => c.model === OTHER.agy.model)).toBe(true);
-        expect(h.shownConfigs.at(-1)).toMatchObject(initial);
-      } else {
-        // Codex、Pi 加载目标会话在写入新配置之前失败：界面从未收到新模型
-        expect(h.shownConfigs.some(c => c.model === OTHER[engine].model)).toBe(false);
-        expect(h.shownConfigs.at(-1) ?? initial).toMatchObject(initial);
-      }
+      // 换号加载期间引擎回报的配置不推给界面（Agy 先写新配置再加载也一样）：session.config 与 settings 都从未出现新模型，最后为原配置
+      expect(h.shownConfigs.some(c => c.model === OTHER[engine].model)).toBe(false);
+      expect(h.shownSettings.some(c => c.model === OTHER[engine].model)).toBe(false);
+      expect(h.shownConfigs.at(-1) ?? initial).toMatchObject(initial);
 
       h.send('退回后续聊');
       await until(() => h.readTrace().some(t => t.event === 'user' && t.account === 'a' && t.text?.includes('退回后续聊')));
@@ -1153,9 +1151,10 @@ describe('换号加载 - 公共场景', () => {
       h.setBehavior({ b: { mode: 'holdFailLoad' } });
       const switching = h.switchAccount('b', { force: true, quota, ...OTHER[engine] });
       await until(() => h.readTrace().some(t => t.event === 'load' && t.account === 'b'));
-      // Agy 先写新配置再加载：这段时间界面显示的是新模型
-      if (engine === 'agy') await until(() => h.shownConfigs.some(c => c.model === OTHER.agy.model));
-      else expect(h.shownConfigs.some(c => c.model === OTHER[engine].model)).toBe(false);
+      // 加载期间界面不显示新模型（Agy 先写新配置再加载也一样）
+      await new Promise(r => setTimeout(r, 150));
+      expect(h.shownConfigs.some(c => c.model === OTHER[engine].model)).toBe(false);
+      expect(h.shownSettings.some(c => c.model === OTHER[engine].model)).toBe(false);
       const config = { ...h.configs.get(SID)!, ...(h.shownConfigs.at(-1) ?? {}) };
       h.manager['sendInternal'](SID, h.cwd, '窗口期消息', config, { msgId: crypto.randomUUID(), mode: 'later', isNew: false });
       await new Promise(r => setTimeout(r, 150));
@@ -1185,5 +1184,58 @@ describe('换号加载 - 公共场景', () => {
       expect(h.dual.local.store.get(SID)?.model).toBe(initial.model);
       expect(h.configs.get(SID)).toMatchObject(initial);
       expect(h.shownConfigs.at(-1) ?? initial).toMatchObject(initial);
+    }, 40_000);
+
+  it.each([['codex', false], ['pi', false], ['agy', true], ['agy', false]] as const)(
+    'S18: %s 额度路径=%s 换号同时改模型成功：宿主配置和界面都是新模型，session.config 只广播一次', async (engine, quota) => {
+      const h = createSwitchHarness(engine);
+      await seedSession(h);
+      const configsBefore = h.shownConfigs.length;
+      const res = await h.switchAccount('b', { force: true, quota, ...OTHER[engine] });
+      expect(res).toMatchObject({ ok: true });
+      await new Promise(r => setTimeout(r, 300));
+      const during = h.shownConfigs.slice(configsBefore);
+      expect(during).toHaveLength(1);
+      expect(during[0]).toMatchObject(OTHER[engine]);
+      expect(h.configs.get(SID)).toMatchObject(OTHER[engine]);
+      expect(h.storeAccount()).toBe('b');
+      if (!quota) {
+        h.send('换号后续聊');
+        await until(() => h.readTrace().some(t => t.event === 'user' && t.account === 'b' && t.text?.includes('换号后续聊')));
+        await h.waitIdle();
+      }
+      expect(h.shownConfigs.slice(configsBefore).filter(c => c.model === OTHER[engine].model)).toHaveLength(1);
+      expect(h.shownConfigs.at(-1)).toMatchObject(OTHER[engine]);
+    }, 40_000);
+
+  it.each(['codex', 'pi', 'agy'] as const)(
+    'S19: %s 换号加载途中按当时的宿主配置快照重启：宿主配置是原值，重启后原账号按原模型续聊', async engine => {
+      const initial = DEFAULT_CONFIG[engine];
+      const h = createSwitchHarness(engine);
+      await seedSession(h);
+      h.setBehavior({ b: { mode: 'holdFailLoad' } });
+      const switching = h.switchAccount('b', { force: true, quota: engine === 'agy', ...OTHER[engine] });
+      await until(() => h.readTrace().some(t => t.event === 'load' && t.account === 'b'));
+      await new Promise(r => setTimeout(r, 150));
+      // 此刻被强杀时落盘的宿主配置
+      const snapshot = structuredClone(h.configs.get(SID)!);
+      expect(snapshot).toMatchObject(initial);
+      h.releaseLoad();
+      expect((await switching).ok).toBe(false);
+      // 用快照重启：宿主配置按快照恢复，停掉进程后重新加载
+      h.configs.set(SID, snapshot);
+      await h.manager.drainSession(SID, { reason: 'restart', force: true });
+      await h.manager['awaitRunnerExit'](SID);
+      h.manager['cancelSessionDrain'](SID, { release: true });
+      h.send('快照重启后续聊');
+      await until(() => h.readTrace().some(t => t.event === 'user' && t.text?.includes('快照重启后续聊')));
+      await h.waitIdle();
+      const trace = h.readTrace();
+      const at = trace.findIndex(t => t.event === 'user' && t.text?.includes('快照重启后续聊'));
+      expect(trace[at]).toMatchObject({ account: 'a' });
+      const lastSet = trace.slice(0, at).filter(t => t.event === 'set_model' && t.account === 'a').at(-1);
+      if (lastSet) expect(lastSet.model?.startsWith(OTHER[engine].model)).toBe(false);
+      expect(h.configs.get(SID)).toMatchObject(initial);
+      expect(h.shownConfigs.some(c => c.model === OTHER[engine].model)).toBe(false);
     }, 40_000);
 });
