@@ -24,7 +24,7 @@ import type { LocalDualOptions } from './assemble.js';
 type NativeEngine = 'codex' | 'pi' | 'agy';
 
 interface AccountBehavior {
-  mode?: 'normal' | 'exitOnStart' | 'failLoad' | 'hangLoad' | 'holdLoad' | 'rejectSetModel';
+  mode?: 'normal' | 'exitOnStart' | 'failLoad' | 'hangLoad' | 'holdLoad' | 'rejectSetModel' | 'hangModels';
   holdText?: string;
 }
 
@@ -402,6 +402,7 @@ for await (const line of createInterface({ input: process.stdin })) {
   if (method === 'initialize') {
     send({ id, result: { agentInfo: { version: '1.5.30' } } });
   } else if (method === 'session/new') {
+    if (b.mode === 'hangModels') { trace({ event: 'models' }); continue; }
     sessionId = crypto.randomUUID();
     fs.mkdirSync(path.dirname(convFile(sessionId)), { recursive: true });
     fs.writeFileSync(convFile(sessionId), 'agy-conv-' + sessionId);
@@ -938,4 +939,55 @@ describe('换号加载 - 公共场景', () => {
     expect(h.storeAccount()).toBe('a');
     expect(h.readTrace().some(t => t.event === 'set_model' && t.account === 'b' && t.model?.startsWith('gemini-4-carbon'))).toBe(true);
   }, 30_000);
+
+  it('S12: Agy 换号并改模型时查模型挂起，按合计时限失败并干净回滚，原会话可续聊', async () => {
+    const h = createSwitchHarness('agy', { timings: { requestTimeoutMs: 1_500 } });
+    await seedSession(h);
+    const nativeId = h.engines.get(SID)?.nativeId;
+
+    h.setBehavior({ b: { mode: 'hangModels' } });
+    const startedAt = Date.now();
+    const res = await h.switchAccount('b', { force: true, quota: true, model: 'gemini-4-carbon', effort: 'low' });
+    const elapsed = Date.now() - startedAt;
+
+    expect(h.readTrace().some(t => t.event === 'models' && t.account === 'b')).toBe(true);
+    expect({ res, inTime: elapsed < 6_000 }).toMatchObject({ res: { ok: false }, inTime: true });
+    expect([h.boundAccount(), h.storeAccount(), h.engines.get(SID)?.nativeId]).toEqual(['a', 'a', nativeId]);
+    expect(h.dual.local.store.get(SID)?.model).toBe(DEFAULT_CONFIG.agy.model);
+
+    // 查询进程不归会话管，由适配器自己的 10 秒时限回收。
+    const pid = h.readTrace().find(t => t.event === 'spawn' && t.account === 'b')!.pid!;
+    await until(() => !isPidAlive(pid) && !h.gate.holders({ type: 'agy', machine: 'local', accountId: 'b' }).length,
+      `查模型进程 pid=${pid} 或占用没有归还`, 15_000);
+
+    h.send('超时后续聊');
+    await until(() => h.readTrace().some(t => t.event === 'user' && t.account === 'a' && t.text?.includes('超时后续聊')));
+    await h.waitIdle();
+    expect(h.readTrace().filter(t => t.event === 'load').at(-1)).toMatchObject({ account: 'a', sessionId: nativeId });
+    expect(h.readTrace().some(t => t.event === 'user' && t.account === 'b')).toBe(false);
+  }, 40_000);
+
+  it('S13: Agy 查模型挂起时关闭服务，立即取消，不留绑定在目标账号，进程和占用归还', async () => {
+    const h = createSwitchHarness('agy');
+    await seedSession(h);
+    const nativeId = h.engines.get(SID)?.nativeId;
+
+    h.setBehavior({ b: { mode: 'hangModels' } });
+    const switching = h.switchAccount('b', { force: true, quota: true, model: 'gemini-4-carbon', effort: 'low' });
+    await until(() => h.readTrace().some(t => t.event === 'models' && t.account === 'b'), '没有开始查模型');
+    const pid = h.readTrace().find(t => t.event === 'spawn' && t.account === 'b')!.pid!;
+
+    const startedAt = Date.now();
+    await h.manager.shutdown(5_000);
+    const res = await switching;
+    const settled = Date.now() - startedAt;
+    const bound = [h.boundAccount(), h.storeAccount(), h.engines.get(SID)?.nativeId];
+    await h.dispose();
+    const elapsed = Date.now() - startedAt;
+    await until(() => !isPidAlive(pid), `查模型进程 pid=${pid} 没有退出`);
+
+    expect({ ok: res.ok, settled: settled < 3_000, inTime: elapsed < 5_000, bound })
+      .toEqual({ ok: false, settled: true, inTime: true, bound: ['a', 'a', nativeId] });
+    expect(h.gate.holders({ type: 'agy', machine: 'local', accountId: 'b' })).toHaveLength(0);
+  }, 40_000);
 });

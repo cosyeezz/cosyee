@@ -637,6 +637,8 @@ export function createV2MainEngine(options: V2MainOptions): V2MainEngine {
   }
   /** 排空期间换号显式允许加载会话时的当前会话，用于超时或关闭时立即取消启动 */
   let loading: Session | undefined;
+  /** 换号加载还在查模型时，关闭服务用它立即放弃等待 */
+  let cancelQuery: (() => void) | undefined;
   function shutdown() {
     if (closing || exited) return;
     closing = true;
@@ -646,6 +648,7 @@ export function createV2MainEngine(options: V2MainOptions): V2MainEngine {
     compaction.dispose();
     cards?.cancel();
     if (loading) void loading.close({ drain: false }).catch(() => {});
+    cancelQuery?.();
     void chain.then(async () => {
       // 已要求停下，或卡片还没人答复：等不到回合自然结束
       await session?.close({ drain: draining && !forced && !state.requests.length });
@@ -718,30 +721,48 @@ export function createV2MainEngine(options: V2MainOptions): V2MainEngine {
     const token = cancelled;
     return () => !closing && !holding && !draining && token === cancelled && allowed();
   }
+  /**
+   * 查模型的进程不归会话管，放进会话命令里就会挡住关闭和回滚。先在外面查好，apply 随后直接用驱动的缓存。
+   * 放弃等待后，查询进程由驱动自己的时限或宿主关闭回收。
+   */
+  async function queryModels(s: Session, expired: Promise<never>) {
+    const info = await s.info();
+    // 与 apply 用同一份基准，apply 要查时这里一定先查过。
+    const { model, effort } = applied ?? info;
+    const same = (!config.model || config.model === model)
+      && (!config.effort || config.effort === 'default' || config.effort === effort);
+    if (same || s.live) return;
+    const cancelled = new Promise<never>((_, reject) => {
+      cancelQuery = () => reject(fault('CANCELLED', '会话已关闭'));
+    });
+    if (closing) cancelQuery?.();
+    try { await Promise.race([s.engine.models({ account: info.account }), expired, cancelled]); }
+    finally { cancelQuery = undefined; }
+  }
   async function probe(s: EngineSession, allowDuringDrain = false) {
     if (!closing && (allowDuringDrain || (!holding && !draining)) && s instanceof Session) {
       if (allowDuringDrain) {
-        if (engine === 'agy') {
-          await apply(s, config);
-          if (closing) throw fault('CANCELLED', '会话已关闭');
-        }
         const timeoutMs = init.timings?.requestTimeoutMs ?? 180_000;
         loading = s;
         let timer: ReturnType<typeof setTimeout> | undefined;
         let timedOut = false;
-        const starting = s.start();
-        starting.catch(() => {});
+        const expired = new Promise<never>((_, reject) => {
+          timer = setTimeout(() => {
+            timedOut = true;
+            void s.close({ drain: false }).catch(() => {});
+            reject(fault('TIMEOUT', '加载会话超时'));
+          }, timeoutMs);
+        });
+        expired.catch(() => {});
         try {
-          await Promise.race([
-            starting,
-            new Promise<never>((_, reject) => {
-              timer = setTimeout(() => {
-                timedOut = true;
-                void s.close({ drain: false }).catch(() => {});
-                reject(fault('TIMEOUT', '加载会话超时'));
-              }, timeoutMs);
-            }),
-          ]);
+          if (engine === 'agy') {
+            await queryModels(s, expired);
+            await Promise.race([apply(s, config), expired]);
+            if (closing) throw fault('CANCELLED', '会话已关闭');
+          }
+          const starting = s.start();
+          starting.catch(() => {});
+          await Promise.race([starting, expired]);
         } catch (error) {
           if (closing && !timedOut) throw fault('CANCELLED', '会话已关闭');
           throw error;
