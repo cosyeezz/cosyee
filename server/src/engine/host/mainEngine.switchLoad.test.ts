@@ -1104,7 +1104,8 @@ describe('换号加载 - 公共场景', () => {
       expect(res.ok).toBe(false);
       expect(h.readTrace().some(t => t.event === 'load' && t.account === 'b')).toBe(true);
       expect(pick()).toEqual(before);
-      // 界面没收到过新值，或最后收到的就是原值
+      // 加载目标会话在写入新配置之前失败：界面从未收到新模型（退回时的重新广播由 switchRestore 守住）
+      expect(h.shownConfigs.some(c => c.model === OTHER[engine].model)).toBe(false);
       expect(h.shownConfigs.at(-1) ?? initial).toMatchObject(initial);
 
       h.send('退回后续聊');
