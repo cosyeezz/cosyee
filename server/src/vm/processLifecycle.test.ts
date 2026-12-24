@@ -3,8 +3,9 @@ import { EventEmitter, getEventListeners } from 'node:events';
 import { Duplex, PassThrough, type Readable } from 'node:stream';
 import { setImmediate as turn } from 'node:timers/promises';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { processes } from '../../../engine-host/process.ts';
-import type { Link } from '../engine/contract.ts';
+import { start as startHost } from '../../../engine-host/host.ts';
+import { childEnvironment, processes } from '../../../engine-host/process.ts';
+import type { DriverContext, DriverProcess, EngineDriver, Link } from '../engine/contract.ts';
 import { sandboxSpawn } from './client.ts';
 import { memoryLink, transportPair } from './testkit.ts';
 
@@ -655,6 +656,7 @@ describe('强制收尾与输出完整性', () => {
 
 describe('VM 子进程环境白名单构造', () => {
   it('正常会话与登录子进程同一构造函数：只保留客体基础变量、site.env/unset 与账号显式值', async () => {
+    vi.stubEnv('PATH', '/cli/bin:/usr/local/bin:/usr/bin:/bin');
     vi.stubEnv('HTTPS_PROXY', 'http://host-proxy:7890');
     vi.stubEnv('HTTP_PROXY', 'http://host-proxy:7891');
     vi.stubEnv('GH_TOKEN', 'host-gh');
@@ -663,7 +665,7 @@ describe('VM 子进程环境白名单构造', () => {
     vi.stubEnv('COSYEE_AGENT_TOKEN', 'host-token');
     vi.stubEnv('HOST_ONLY_SECRET', 'host-secret');
     const start = {
-      env: { PATH: '/cli/bin:/usr/bin', HOME: '/home/self', LANG: 'C.UTF-8', LC_ALL: 'C.UTF-8',
+      env: { HOME: '/home/self', LANG: 'C.UTF-8', LC_ALL: 'C.UTF-8',
         USE_BUILTIN_RIPGREP: '0', KEEP: 'site', EXTRA: 'x', DROP: 'x' },
       unset: ['DROP'],
     };
@@ -676,7 +678,7 @@ describe('VM 子进程环境白名单构造', () => {
       const login = f.spawn.mock.calls[1]![2].env as Record<string, string>;
       expect(login).toEqual(normal);
       expect(normal).toMatchObject({
-        PATH: '/cli/bin:/usr/bin', HOME: '/home/self', LANG: 'C.UTF-8', LC_ALL: 'C.UTF-8',
+        PATH: '/cli/bin:/usr/local/bin:/usr/bin:/bin', HOME: '/home/self', LANG: 'C.UTF-8', LC_ALL: 'C.UTF-8',
         USE_BUILTIN_RIPGREP: '0', KEEP: 'site', CODEX_HOME: '/home/engine/.codex-accounts/a',
         HTTPS_PROXY: 'http://127.0.0.1:18888/egress',
       });
@@ -686,6 +688,91 @@ describe('VM 子进程环境白名单构造', () => {
       f.spawned.forEach(p => { p.exit(0); p.close(); });
       await turn();
       await f.host.stop();
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+
+  it.each(['PATH', 'Path', 'path'])('site.env 带 %s 在构造函数就报错说明原因，不静默丢弃也不覆盖', async key => {
+    vi.stubEnv('PATH', '/cli/bin:/usr/local/bin:/usr/bin:/bin');
+    try {
+      const reason = expect.objectContaining({ code: 'INVALID_ARGUMENT', message: expect.stringContaining('guard.py') });
+      expect(() => processes(memoryLink().b, undefined, { env: { [key]: '/evil/bin' } })).toThrow(reason);
+      expect(() => processes(memoryLink().b, undefined, { unset: [key] })).toThrow(reason);
+      expect(() => childEnvironment({ PATH: '/cli/bin' }, { [key]: '/evil/bin' })).toThrow(reason);
+      expect(() => childEnvironment({ PATH: '/cli/bin' }, { [key]: undefined })).toThrow(reason);
+      // vm.spawn / 直启的 overlay 同样拒绝，不产生任何子进程。
+      const f = rpc({ env: { HOME: '/home/self' } });
+      try {
+        expect(() => f.host.start('fake', [], { env: { [key]: '/evil/bin' } })).toThrow(reason);
+        await expect(f.client.call('vm.spawn',
+          { id: 'evil', command: 'fake', args: [], options: { env: { [key]: '/evil/bin' } }, unset: [] })).rejects.toMatchObject({ code: 'INVALID_ARGUMENT' });
+        await expect(f.client.call('vm.spawn',
+          { id: 'evil2', command: 'fake', args: [], options: { env: {} }, unset: [key] })).rejects.toMatchObject({ code: 'INVALID_ARGUMENT' });
+        expect(f.spawn).not.toHaveBeenCalled();
+      } finally {
+        await f.host.stop();
+      }
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+});
+
+describe('host.start 把 start.json 的 env/unset 接到进程托管', () => {
+  it('直启子进程拿到 site.env/unset，宿主变量不透传，PATH 保持守卫值；PATH 覆盖在启动时即拒绝', async () => {
+    vi.stubEnv('PATH', '/cli/bin:/usr/local/bin:/usr/bin:/bin');
+    vi.stubEnv('HOME', '/host-home');
+    vi.stubEnv('HTTPS_PROXY', 'http://host-proxy:7890');
+    vi.stubEnv('GH_TOKEN', 'host-gh');
+    vi.stubEnv('COSYEE_HOME', 'C:/real-home');
+    vi.stubEnv('HOST_ONLY_SECRET', 'host-secret');
+    const { a: client, b: server } = memoryLink();
+    const exit = vi.spyOn(process, 'exit').mockImplementation((() => undefined) as never);
+    try {
+      let ctxRef!: DriverContext;
+      await startHost(server, {
+        type: 'fake', machine: 'local', cli: { command: '/cli/bin/fake', args: [] },
+        ports: [], uid: 1001, gid: 1001, loopbackAddress: '127.0.0.2', accelerate: false,
+        env: { HOME: '/home/self', LANG: 'C.UTF-8', KEEP: 'site', EXTRA: 'x', DROP: 'x' },
+        unset: ['DROP'],
+      }, async ctx => { ctxRef = ctx; return { dispose: async () => {} } as unknown as EngineDriver; });
+      const script = 'process.stdout.write(JSON.stringify(process.env))';
+      const childEnv = (child: DriverProcess['child']) => new Promise<Record<string, string>>((resolve, reject) => {
+        let out = '';
+        child.stdout!.on('data', chunk => { out += chunk; });
+        child.on('close', () => { try { resolve(JSON.parse(out)); } catch (err) { reject(err); } });
+        child.on('error', reject);
+      });
+      const direct = ctxRef.spawn(process.execPath, ['-e', script], { env: { EXTRA: undefined } });
+      const env = await childEnv(direct.child);
+      await direct.exited;
+      expect(env).toMatchObject({ PATH: '/cli/bin:/usr/local/bin:/usr/bin:/bin', HOME: '/home/self', LANG: 'C.UTF-8', KEEP: 'site' });
+      for (const key of ['EXTRA', 'DROP', 'HTTPS_PROXY', 'GH_TOKEN', 'COSYEE_HOME', 'HOST_ONLY_SECRET'])
+        expect(Object.hasOwn(env, key), key).toBe(false);
+      expect(() => ctxRef.spawn(process.execPath, ['-e', script], { env: { Path: '/evil/bin' } })).toThrow(
+        expect.objectContaining({ code: 'INVALID_ARGUMENT', message: expect.stringContaining('guard.py') }));
+      await client.call('driver.dispose', {});
+      client.close();
+      await turn();
+    } finally {
+      exit.mockRestore();
+      vi.unstubAllEnvs();
+    }
+  });
+
+  it('site.env 带 PATH 时 host.start 在构造进程托管时就报错，不创建驱动也不建工作目录', async () => {
+    vi.stubEnv('PATH', '/cli/bin:/usr/local/bin:/usr/bin:/bin');
+    const { a: client, b: server } = memoryLink();
+    try {
+      const factory = vi.fn(async () => ({ dispose: async () => {} } as unknown as EngineDriver));
+      await expect(startHost(server, {
+        type: 'fake', machine: 'local', cli: { command: '/cli/bin/fake', args: [] },
+        ports: [], uid: 1001, gid: 1001, loopbackAddress: '127.0.0.2', accelerate: false,
+        env: { PATH: '/evil/bin' },
+      }, factory)).rejects.toMatchObject({ code: 'INVALID_ARGUMENT', message: expect.stringContaining('guard.py') });
+      expect(factory).not.toHaveBeenCalled();
+      client.close();
     } finally {
       vi.unstubAllEnvs();
     }

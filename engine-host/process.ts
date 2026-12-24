@@ -38,11 +38,20 @@ const BASE_ENV = new Set([
 ]);
 export type ChildBase = { env?: Record<string, string>; unset?: string[] };
 
+function noPath(key: string, what: string): never {
+  throw fault('INVALID_ARGUMENT', `${what}不能包含 ${key}：客体 PATH 由 guard.py 统一生成，账号环境不得覆盖或删除它`);
+}
+function assertNoPath(env: Record<string, unknown> | undefined, unset: readonly string[] = [], what = '账号 site.env') {
+  for (const key of Object.keys(env ?? {})) if (key.toUpperCase() === 'PATH') noPath(key, what);
+  for (const key of unset) if (key.toUpperCase() === 'PATH') noPath(key, what);
+}
+
 function baseEnv(source: NodeJS.ProcessEnv, baseStart?: ChildBase): NodeJS.ProcessEnv {
   const env: NodeJS.ProcessEnv = {};
   for (const key of Object.keys(source)) {
     if (BASE_ENV.has(key) || key.startsWith('LC_') || key.startsWith('XDG_')) env[key] = source[key];
   }
+  assertNoPath(baseStart?.env, baseStart?.unset);
   if (baseStart?.env) for (const [key, value] of Object.entries(baseStart.env)) env[key] = value;
   for (const key of baseStart?.unset ?? []) delete env[key];
   return env;
@@ -50,6 +59,7 @@ function baseEnv(source: NodeJS.ProcessEnv, baseStart?: ChildBase): NodeJS.Proce
 
 /** VM 分支唯一的子进程环境构造函数：客体基础变量 + 账号 site.env/unset（overlay 里 undefined 表示删除）。 */
 export function childEnvironment(base: NodeJS.ProcessEnv, overlay?: Record<string, string | undefined>): NodeJS.ProcessEnv {
+  assertNoPath(overlay, [], '子进程环境');
   const env: NodeJS.ProcessEnv = { ...base };
   for (const [key, value] of Object.entries(overlay ?? {})) {
     if (value === undefined) delete env[key];

@@ -835,23 +835,42 @@ print("browser own netns ok")
 `)).toBe('browser own netns ok');
   });
 
-  it('冷启动 /run 为空时逐级创建运行目录，父目录保持 711', () => {
+  it('冷启动 /run 为空时逐级创建运行目录，各层显式 chmod 不受 umask 影响', () => {
     expect(runPython(load + `
 import os, shutil, stat, tempfile
 from pathlib import Path
 root = Path(tempfile.mkdtemp(prefix="cosyee-sandbox-run-", dir=os.getcwd()))
+old_umask = os.umask(0o077)
+mode = lambda p: stat.S_IMODE(os.stat(p).st_mode)
 try:
     run = root / "run" / "engine" / "id-1"
     assert not run.parent.parent.exists()
     sandbox.prepare_run_dir(run)
     assert run.is_dir() and run.parent.is_dir()
     if os.name == "posix":
-        assert stat.S_IMODE(os.stat(run).st_mode) == 0o711, oct(stat.S_IMODE(os.stat(run).st_mode))
-        assert stat.S_IMODE(os.stat(run.parent).st_mode) == 0o711, oct(stat.S_IMODE(os.stat(run.parent).st_mode))
+        assert mode(run) == 0o711, oct(mode(run))
+        assert mode(run.parent) == 0o711, oct(mode(run.parent))
+        assert mode(run.parent.parent) == 0o755, oct(mode(run.parent.parent))
     other = root / "run" / "engine" / "id-2"
     sandbox.prepare_run_dir(other)
     assert other.is_dir()
+    if os.name == "posix":
+        assert mode(other) == 0o711, oct(mode(other))
+        assert mode(other.parent) == 0o711, oct(mode(other.parent))
+    # /run 已存在时只新建 /run/engine 与运行目录，两层都是 711，已有 /run 不动。
+    root2 = root / "existing"
+    existing = root2 / "run"
+    existing.mkdir(parents=True)
+    os.chmod(existing, 0o755)
+    third = existing / "engine" / "id-3"
+    sandbox.prepare_run_dir(third)
+    assert third.is_dir()
+    if os.name == "posix":
+        assert mode(existing) == 0o755, oct(mode(existing))
+        assert mode(third.parent) == 0o711, oct(mode(third.parent))
+        assert mode(third) == 0o711, oct(mode(third))
 finally:
+    os.umask(old_umask)
     shutil.rmtree(root)
 print("run dir ok")
 `)).toBe('run dir ok');

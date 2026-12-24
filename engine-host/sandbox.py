@@ -422,8 +422,24 @@ def terminate(*_):
 
 
 def prepare_run_dir(run: Path):
-    # /run 是 tmpfs，虚拟机冷启动后 /run/engine 可能还不存在：逐级创建，父目录保持 711。
-    run.parent.mkdir(mode=0o711, parents=True, exist_ok=True)
+    # /run 是 tmpfs，虚拟机冷启动后 /run/engine 可能还不存在。客体进程以 uid 1001..1253 或 browser 用户
+    # 运行，bwrap 需要穿过 /run、/run/engine 和本次运行目录才能打开 ipc/home，这几层只开放搜索权限：
+    # 系统 /run 保持 755；逐级新建时最顶层新建层（通常是 /run）为 755；/run/engine 与运行目录为 711。
+    # mkdir 的 mode 受 umask 影响，每一层建完都显式 chmod，不依赖当前 umask。
+    parent = run.parent
+    created = []
+    cur = parent
+    while not cur.exists() and cur != cur.parent:
+        created.append(cur)
+        cur = cur.parent
+    for path in reversed(created):
+        try:
+            path.mkdir(mode=0o711)
+        except FileExistsError:
+            pass
+        os.chmod(path, 0o755 if path.name == "run" and path.parent.exists() else 0o711)
+    if parent.exists():
+        os.chmod(parent, 0o711)
     run.mkdir()
     os.chmod(run, 0o711)
 

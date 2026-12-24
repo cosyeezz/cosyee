@@ -1,5 +1,7 @@
 import { lstat, mkdtemp, readFile, rm } from 'node:fs/promises';
 import { createServer } from 'node:http';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { WebSocketServer, type WebSocket } from 'ws';
 import type { Duplex } from 'node:stream';
 import {
@@ -12,7 +14,7 @@ import { serveNamespaceTunnel } from './egress-guest.ts';
 import type { MihomoUpstream } from '../server/src/egress/entry/protocol.ts';
 
 type Factory = (ctx: DriverContext) => Promise<EngineDriver>;
-interface Launch {
+export interface Launch {
   type: string;
   machine: string;
   cli: NonNullable<DriverContext['cli']>;
@@ -114,9 +116,17 @@ export async function bindDriver(link: Link, ...source: [driver: EngineDriver] |
   })();
 }
 
-async function start(link: Link, spec: Launch, createDriver: Factory) {
-  const workDir = await mkdtemp('/tmp/driver-');
+export async function start(link: Link, spec: Launch, createDriver: Factory) {
+  // start.json 里的 env/unset 是 site.env 与账号 unset 在客体侧的落地点：接到进程托管上，
+  // 直接 spawn 与 vm.spawn 子进程都以此为基（守卫设置的 PATH 由 process.ts 拒绝覆盖）。
   const tasks = processes(link, undefined, { env: spec.env, unset: spec.unset });
+  let workDir: string;
+  try {
+    workDir = await mkdtemp(join(tmpdir(), 'driver-'));
+  } catch (err) {
+    await tasks.stop().catch(() => {});
+    throw err;
+  }
   const cleanups: (() => void | Promise<void>)[] = [
     () => rm(workDir, { recursive: true, force: true }), tasks.stop,
   ];
