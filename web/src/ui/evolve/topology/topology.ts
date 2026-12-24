@@ -39,24 +39,25 @@ async function request<T>(path: string, signal: AbortSignal, body?: unknown): Pr
   const text = await response.text();
   let data;
   try { data = JSON.parse(text); }
-  catch { throw new RequestError('网络拓扑请求失败'); }
+  catch { throw new RequestError('虚拟机与网络请求失败'); }
   if (!response.ok) {
     const conflict = (response.status === 409 || data?.error?.code === 'CONFLICT') && data?.view;
     const reason = typeof data?.error === 'string' ? data.error : data?.error?.message;
-    throw new RequestError(typeof reason === 'string' && reason ? reason : '网络拓扑请求失败', conflict ? data : undefined);
+    throw new RequestError(typeof reason === 'string' && reason ? reason : '虚拟机与网络请求失败', conflict ? data : undefined);
   }
   return data;
 }
 
 function message(error: unknown) {
-  return error instanceof RequestError ? error.message : '无法连接网络拓扑服务，请重试';
+  return error instanceof RequestError ? error.message : '无法连接虚拟机与网络服务，请重试';
 }
 
 export function namespaceName(view: TopologyView, id: string | null) {
-  return id === null ? '直连' : view.namespaces.find(n => n.id === id)?.name ?? '未知 Namespace';
+  if (id === null) return view.readOnly ? '本机网络' : '未选节点';
+  return view.namespaces.find(n => n.id === id)?.name ?? '未知分组';
 }
 
-/** 配置页不出现 Namespace、接线这类说法，服务端和共用文案在这里换掉。 */
+/** 界面只说分组和节点，服务端文案里的 Namespace、接线在这里换掉。 */
 export function plainText(text: string) {
   return text.replace(/\s*Namespace\s*/g, '分组').replace(/未接线/g, '没有节点').replace(/接线/g, '节点设置')
     .replace(/解除绑定|解除后/g, m => (m === '解除后' ? '不使用节点后' : '不使用节点')).replace(/绑定/g, '节点设置');
@@ -72,14 +73,14 @@ function describe(view: TopologyView, change: TopologyChange): Review {
   switch (change.op) {
     case 'namespace.create':
       if (change.nodeId && !node(change.nodeId)) return missing;
-      return review('新增 ' + change.name + '，' + (node(change.nodeId)?.name ?? '未接线，网络将阻断'));
+      return review('新建分组 ' + change.name + '，' + (node(change.nodeId)?.name ?? '还没有节点，暂时不能联网'));
     case 'namespace.rename':
       return ns(change.id) ? review('将 ' + ns(change.id)!.name + ' 改名为 ' + change.name) : missing;
     case 'namespace.remove':
-      return ns(change.id) ? review('删除 ' + ns(change.id)!.name + '，所有成员改为直连', true) : missing;
+      return ns(change.id) ? review('删除分组 ' + ns(change.id)!.name + '，里面的账号改为' + namespaceName(view, null), true) : missing;
     case 'namespace.node':
       if (!ns(change.id) || (change.nodeId && !node(change.nodeId))) return missing;
-      return review(ns(change.id)!.name + (change.nodeId ? ' 接入 ' + node(change.nodeId)!.name : ' 断开节点，网络将阻断'), !change.nodeId);
+      return review(ns(change.id)!.name + (change.nodeId ? ' 换到 ' + node(change.nodeId)!.name : ' 不再使用节点，会断网'), !change.nodeId);
     case 'bind': {
       const key = topologyMemberKey(change.member);
       const item = view.members.find(m => topologyMemberKey(m.member) === key);
@@ -118,10 +119,10 @@ function describe(view: TopologyView, change: TopologyChange): Review {
         (change.op === 'node.remove' ? n.nodeId === change.id : node(n.nodeId)?.subscriptionId === change.id));
       if (owners.length && change.replaceWith === undefined) {
         const label = change.op === 'node.remove' ? '删除节点 ' : '删除订阅及其节点 ';
-        return { ...review(label + target.name, true), invalid: '仍有 Namespace 在使用，请选择替换节点或明确断开。' };
+        return { ...review(label + target.name, true), invalid: '还有分组在使用，请选择替换节点，或选“不换，直接断网”。' };
       }
       const replacement = change.replaceWith === undefined ? '' : change.replaceWith === null
-        ? '，断开对应线路并阻断网络' : '，改用 ' + node(change.replaceWith)!.name;
+        ? '，在用的分组会断网' : '，改用 ' + node(change.replaceWith)!.name;
       return review((change.op === 'node.remove' ? '删除节点 ' : '删除订阅及其节点 ') + target.name + replacement, true);
     }
     case 'subscription.add': return review('添加订阅 ' + (change.name ?? ''));
@@ -156,6 +157,13 @@ export function requiresReview(changes: TopologyChange[], impact: Omit<TopologyI
 }
 
 const vmMoving = (view?: TopologyView) => view?.vm.state === 'installing' || view?.vm.state === 'starting';
+
+/** 正在虚拟机里跑的会话数：关掉虚拟机时会断开 */
+export function vmSessions(view: TopologyView) {
+  return view.members.reduce((sum, { member, active }) => (
+    member.kind === 'account' && (member.type === 'codex' || member.type === 'pi') ? sum + active : sum
+  ), 0);
+}
 
 export class TopologyModel {
   private state: Snapshot = {};

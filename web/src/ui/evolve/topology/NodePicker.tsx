@@ -1,7 +1,7 @@
-import { useEffect, useId, useMemo, useRef, useState, type KeyboardEvent, type RefObject } from 'react';
+import { useEffect, useId, useMemo, useRef, useState, type KeyboardEvent, type ReactNode, type RefObject } from 'react';
 import { Dialog as RadixDialog } from 'radix-ui';
 import type { TopologyNode, TopologySubscription } from '@cosyee/shared';
-import { Button, IconButton, Popover, PopoverContent, PopoverTrigger, TextField } from '../../kit';
+import { Button, IconButton, Popover, PopoverAnchor, PopoverContent, PopoverTrigger, TextField } from '../../kit';
 import { Icon } from '../../icons/Icon';
 import { RadixLayer } from '../../sidebar/useDismiss';
 import { Flag, placeKey } from './art';
@@ -58,7 +58,9 @@ export interface NodePickerProps {
   onAdd?: () => void;
 }
 
-function NodeList(props: NodePickerProps) {
+type NodeListProps = Omit<NodePickerProps, 'label' | 'placeholder' | 'disabled' | 'disabledReason' | 'container'>;
+
+export function NodeList(props: NodeListProps) {
   const { nodes, subscriptions, value, usage, exclude, allowNone, noneLabel = '不使用节点', linkedHint, onPick, onAdd } = props;
   const uid = useId();
   const [query, setQuery] = useState('');
@@ -143,15 +145,106 @@ function NodeList(props: NodePickerProps) {
   );
 }
 
+/** 竖屏的底部抽屉 */
+function Sheet({ label, container, onCloseAutoFocus, children }: {
+  label: string; container?: HTMLElement | null; onCloseAutoFocus?: (e: Event) => void; children: ReactNode;
+}) {
+  return (
+    <RadixDialog.Portal container={container}>
+      <RadixDialog.Overlay className="ntc-sheet__scrim" />
+      <RadixDialog.Content
+        className="ntc-sheet" aria-describedby={undefined}
+        onOpenAutoFocus={e => e.preventDefault()} onCloseAutoFocus={onCloseAutoFocus}
+      >
+        <RadixLayer />
+        <span className="ntc-sheet__grab" aria-hidden="true" />
+        <header className="ntc-sheet__head">
+          <RadixDialog.Title className="ntc-sheet__title">{label}</RadixDialog.Title>
+          <RadixDialog.Close asChild><IconButton aria-label="关闭"><Icon name="close" size={14} /></IconButton></RadixDialog.Close>
+        </header>
+        {children}
+      </RadixDialog.Content>
+    </RadixDialog.Portal>
+  );
+}
+
+/** 弹在任意元素旁边的选择面板，位置规则和竖屏形态与 NodePicker 一致。 */
+export function AnchorPanel({ anchor, label, onClose, children }: {
+  anchor: HTMLElement; label: string; onClose: () => void; children: ReactNode;
+}) {
+  const compact = useCompact();
+  const anchorRef = useRef(anchor);
+  anchorRef.current = anchor;
+  const change = (open: boolean) => { if (!open) onClose(); };
+  const back = (e: Event) => {
+    e.preventDefault();
+    if (anchorRef.current.isConnected) anchorRef.current.focus({ preventScroll: true });
+  };
+  if (compact) {
+    return <RadixDialog.Root open onOpenChange={change}><Sheet label={label} onCloseAutoFocus={back}>{children}</Sheet></RadixDialog.Root>;
+  }
+  return (
+    <Popover open onOpenChange={change}>
+      <PopoverAnchor virtualRef={anchorRef} />
+      <PopoverContent className="ntc-pop" align="start" aria-label={label} onCloseAutoFocus={back}>{children}</PopoverContent>
+    </Popover>
+  );
+}
+
+export interface Choice {
+  key: string;
+  label: string;
+  desc?: string;
+  pressed?: boolean;
+  onSelect: () => void;
+}
+
+export function ChoiceList({ title, choices, empty, foot }: { title: string; choices: Choice[]; empty?: string; foot?: ReactNode }) {
+  const listRef = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    const list = listRef.current;
+    (list?.querySelector<HTMLElement>('[aria-pressed="true"]') ?? list?.querySelector<HTMLElement>('button'))?.focus({ preventScroll: true });
+  }, []);
+  const onKeyDown = (e: KeyboardEvent) => {
+    if (e.key !== 'ArrowDown' && e.key !== 'ArrowUp') return;
+    const all = [...listRef.current?.querySelectorAll<HTMLElement>('button') ?? []];
+    if (!all.length) return;
+    e.preventDefault();
+    all[(all.indexOf(document.activeElement as HTMLElement) + (e.key === 'ArrowDown' ? 1 : -1) + all.length) % all.length]?.focus();
+  };
+  return (
+    <div className="ntc-pick">
+      <div className="ntc-pick__list" ref={listRef} role="group" aria-label={title} onKeyDown={onKeyDown}>
+        <div className="ntc-pick__label ntc-pick__title" aria-hidden="true">{title}</div>
+        {choices.map(choice => (
+          <button type="button" key={choice.key} data-choice={choice.key} className="ntc-opt ntc-choice" aria-pressed={!!choice.pressed} onClick={choice.onSelect}>
+            <span className="ntc-opt__name">{choice.label}</span>
+            {choice.desc && <span className="ntc-opt__use">{choice.desc}</span>}
+            <span className="ntc-opt__check">{choice.pressed && <Icon name="check" size={14} />}</span>
+          </button>
+        ))}
+        {!choices.length && empty && <p className="ntc-pick__none">{empty}</p>}
+      </div>
+      {foot && <div className="ntc-pick__foot">{foot}</div>}
+    </div>
+  );
+}
+
 export function NodePicker(props: NodePickerProps) {
   const { nodes, value, label, placeholder = '选择节点', disabled, disabledReason, noneLabel, container, onPick, onAdd } = props;
   const compact = useCompact();
   const [open, setOpen] = useState(false);
   const node = value ? nodes.find(n => n.id === value) : undefined;
+  const triggerRef = useRef<HTMLButtonElement>(null);
+  // 点空白关闭时 Radix 不还焦点，这里统一还给选择框
+  const back = (e: Event) => {
+    e.preventDefault();
+    triggerRef.current?.focus({ preventScroll: true });
+  };
   const text = node?.name ?? (value === null ? noneLabel : undefined) ?? placeholder;
   const trigger = (
     <button
-      type="button" className={`ntc-select${node || value === null ? '' : ' is-empty'}`} disabled={disabled}
+      ref={triggerRef} type="button" className={`ntc-select${node || value === null ? '' : ' is-empty'}`} disabled={disabled}
       aria-label={`${label}：${text}`} title={disabled ? disabledReason : node?.name}
     >
       {node ? <NodeFlag node={node} /> : <span className="ntc-flag ntc-flag--none" aria-hidden="true" />}
@@ -171,25 +264,14 @@ export function NodePicker(props: NodePickerProps) {
     return (
       <RadixDialog.Root open={open} onOpenChange={setOpen}>
         <RadixDialog.Trigger asChild>{trigger}</RadixDialog.Trigger>
-        <RadixDialog.Portal container={container?.current}>
-          <RadixDialog.Overlay className="ntc-sheet__scrim" />
-          <RadixDialog.Content className="ntc-sheet" aria-describedby={undefined} onOpenAutoFocus={e => e.preventDefault()}>
-            <RadixLayer />
-            <span className="ntc-sheet__grab" aria-hidden="true" />
-            <header className="ntc-sheet__head">
-              <RadixDialog.Title className="ntc-sheet__title">{label}</RadixDialog.Title>
-              <RadixDialog.Close asChild><IconButton aria-label="关闭"><Icon name="close" size={14} /></IconButton></RadixDialog.Close>
-            </header>
-            {list}
-          </RadixDialog.Content>
-        </RadixDialog.Portal>
+        <Sheet label={label} container={container?.current} onCloseAutoFocus={back}>{list}</Sheet>
       </RadixDialog.Root>
     );
   }
   return (
     <Popover open={open} onOpenChange={setOpen}>
       <PopoverTrigger asChild>{trigger}</PopoverTrigger>
-      <PopoverContent className="ntc-pop" align="start" container={container?.current}>{list}</PopoverContent>
+      <PopoverContent className="ntc-pop" align="start" container={container?.current} onCloseAutoFocus={back}>{list}</PopoverContent>
     </Popover>
   );
 }

@@ -108,9 +108,7 @@ function makeImpact(over: Partial<TopologyImpact> = {}): TopologyImpact {
 
 class NoopObserver { observe() {} unobserve() {} disconnect() {} }
 
-// 多数用例针对拓扑图；配置页用例自己清掉这一项，走默认页签。
 beforeEach(() => {
-  localStorage.setItem('cosyee.topology.tab', 'graph');
   vi.stubGlobal('ResizeObserver', NoopObserver);
 });
 
@@ -238,18 +236,60 @@ function dialogTitle() {
   return document.querySelector('#dialogTitle')?.textContent ?? '';
 }
 
+/** 图上换分组、选分组的面板 */
 function choice(label: string) {
-  const el = [...document.querySelectorAll<HTMLButtonElement>('#dialog .choice')]
-    .find(button => button.querySelector('b')?.textContent?.trim() === label);
+  const el = qa<HTMLButtonElement>('.ntc-pop .ntc-choice')
+    .find(button => button.querySelector('.ntc-opt__name')?.textContent === label);
   if (!el) throw new Error('missing choice ' + label);
   return el;
 }
 
-function rowFor(name: string) {
-  const el = [...document.querySelectorAll<HTMLElement>('#dialog .setting')]
-    .find(row => [...row.querySelectorAll('b')].some(b => b.textContent === name));
-  if (!el) throw new Error('missing setting row ' + name);
-  return el;
+const popLabel = () => document.querySelector('.ntc-pop')?.getAttribute('aria-label') ?? '';
+const toast = () => q('#toast').textContent;
+const dialogButtons = () => qa('#dialog .settings-foot button').map(b => b.textContent?.trim());
+
+/** 用键盘打开“更多”菜单，再点其中一项 */
+async function menu(trigger: Element, item: string) {
+  (trigger as HTMLElement).focus();
+  act(() => {
+    trigger.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }));
+  });
+  await flush();
+  const target = qa('[role="menuitem"]').find(el => el.textContent?.trim() === item);
+  if (!target) throw new Error('missing menu item ' + item);
+  click(target);
+  await flush();
+}
+
+async function openConfig() {
+  click(q('[aria-label="编辑配置"]'));
+  await flush();
+}
+
+const mountConfig: typeof mount = async (...args) => {
+  const result = await mount(...args);
+  await openConfig();
+  return result;
+};
+
+function recorder(impact: (body: any) => Partial<TopologyImpact> = () => ({})) {
+  const pre: any[] = [];
+  const applied: any[] = [];
+  const handler = (url: string, body: any, state: { view: TopologyView }) => {
+    if (url === TOPOLOGY_ROUTES.preview) { pre.push(body); return reply(200, makeImpact(impact(body))); }
+    if (url === TOPOLOGY_ROUTES.apply) {
+      applied.push(body);
+      state.view = { ...state.view, version: state.view.version + 1 };
+    }
+    return reply(200, state.view);
+  };
+  return { pre, applied, handler };
+}
+
+const memberOf = (id: string, type = 'codex') => ({ kind: 'account' as const, type, accountId: id });
+
+function press(key: string, el: Element = document.body) {
+  act(() => { el.dispatchEvent(new KeyboardEvent('keydown', { key, bubbles: true, cancelable: true })); });
 }
 
 function pointerEvent(type: string, el: EventTarget, x: number, y: number) {
@@ -261,7 +301,6 @@ function pointerEvent(type: string, el: EventTarget, x: number, y: number) {
   Object.defineProperty(e, 'isPrimary', { value: true });
   act(() => { el.dispatchEvent(e); });
 }
-
 describe('NetworkTopology 主视图', () => {
   it('普通重绘保留连线动画，节点丢失时补建', async () => {
     const length = vi.fn(() => 120);
@@ -290,26 +329,21 @@ describe('NetworkTopology 主视图', () => {
     expect(q('.nt-root')).toBeTruthy();
     expect(qa('.typebox')).toHaveLength(3);
     expect(qa('.account')).toHaveLength(5);
-    expect(qa('.sessions').map(el => el.textContent)).toEqual(expect.arrayContaining(['2 会话', '1 页签']));
-    expect(q('[data-account="account:codex:a3"]').textContent).toContain('已锁定：共用登录态，不能单独移动');
-    expect(q('#node-n-us .subline').textContent).toBe('旧金山节点 · ss');
-    expect(q('#node-n-us .subline').textContent).toBe('旧金山节点 · ss');
-    expect(q('#node-n-us .country').textContent).toBe('美国 · 旧金山');
-    expect(q('#node-n-sg .country').textContent).toBe('新加坡');
-    expect(document.querySelector('#node-n-sg .cityName')).toBeNull();
+    expect(qa('.usage').map(el => el.textContent)).toEqual(expect.arrayContaining(['2 个会话', '1 个页签']));
+    expect(q('[data-account="account:codex:a3"] .sub').textContent).toBe('共用登录态，不能单独移动');
+    expect(q('#node-n-us .country').textContent).toBe('旧金山节点');
+    expect(q('#node-n-us .subline').textContent).toBe('美国 · 旧金山 · ss');
+    expect(q('#node-n-sg .subline').textContent).toBe('新加坡 · vmess');
+    // 图上不出现内部说法，也没有接线管理入口
+    expect(q('.ntc').textContent).not.toMatch(/Namespace|接线/);
     expect(qa('#graph .flag')).toHaveLength(3);
     const groupTops = qa('.group').map(el => Number.parseFloat(el.style.top));
     expect(groupTops.every(top => top > 0)).toBe(true);
     expect(new Set(groupTops).size).toBe(groupTops.length);
-    expect(document.querySelector('#reset')).toBeNull();
-    expect(document.querySelector('.demo')).toBeNull();
-    expect(document.querySelector('.control')).toBeNull();
-    expect(q('.nt-root').textContent).not.toContain('本地演示');
-    expect(q('.nt-root').textContent).not.toContain('重置');
 
     await rerender(false);
     expect(q('.nt-root')).toBeTruthy();
-    expect((q('.nt-root') as HTMLElement).hidden).toBe(true);
+    expect(q('.ntc').hidden).toBe(true);
 
     await act(async () => {
       socketMock.emit({
@@ -326,36 +360,28 @@ describe('NetworkTopology 主视图', () => {
     expect(calls.filter(call => call.url === TOPOLOGY_ROUTES.view)).toHaveLength(1);
   });
 
-  it('未匹配国旗的出口使用地球兜底且不编造城市，节点副标题保留名称与协议', async () => {
+  it('未匹配国旗的出口使用地球兜底且不编造城市，仍显示名称与协议', async () => {
     const base = makeView();
     const view = makeView({
       namespaces: base.namespaces.map(ns => ns.id === 'ns-2' ? { ...ns, nodeId: 'n-de' } : ns),
     });
     await mount(true, view);
     const node = q('#node-n-de');
-    expect(node.querySelector('.place-globe')).toBeTruthy();
     expect(node.querySelector('.flag')).toBeNull();
-    expect(node.querySelector('.city')).toBeNull();
-    expect(node.querySelector('.country')?.textContent).toBe('DE');
-    expect(node.querySelector('.cityName')).toBeNull();
-    expect(node.querySelector('.subline')?.textContent).toBe('德国节点 · vmess');
+    expect(node.querySelector('.country')?.textContent).toBe('德国节点');
+    expect(node.querySelector('.subline')?.textContent).toBe('DE · vmess');
   });
 
   it('添加代理类型只在本地生成空分组，不请求服务端', async () => {
     const { calls } = await mount();
-    click(q('#add-0'));
-    expect(dialogTitle()).toBe('添加代理类型');
-    expect(qa('#dialog .choice')).toHaveLength(1);
-    click(choice('Agy'));
-    await flush();
-    expect(q('#toast').textContent).toContain('已添加 Agy');
+    await menu(q('#add-0'), 'Agy');
     expect(qa('.typebox')).toHaveLength(4);
-    expect(q('#pick-0-Agy')).toBeTruthy();
-    expect(q('#graph .typebox .blank')?.textContent).toBe('未选择账号');
+    expect(q('#pick-0-account-agy')).toBeTruthy();
+    expect(q('#graph .typebox .blank')?.textContent).toBe('还没选账号');
     expect(calls.filter(call => call.url !== TOPOLOGY_ROUTES.view)).toHaveLength(0);
   });
 
-  it('点击账号切换 Namespace：无影响自动应用并提示，提示没有撤销', async () => {
+  it('点击账号换分组：无影响自动应用并提示，提示没有撤销', async () => {
     const pre: any[] = [];
     const applied: any[] = [];
     const { calls } = await mount(true, makeView(), (url, body, state) => {
@@ -377,7 +403,7 @@ describe('NetworkTopology 主视图', () => {
       throw new Error('unexpected ' + url);
     });
     click(q('#move-3'));
-    expect(dialogTitle()).toBe('切换 Namespace');
+    expect(popLabel()).toBe('“资料”的分组');
     click(choice('备用'));
     await flush();
     const changes = [{ op: 'bind', member: { kind: 'browser', profileId: 'p1' }, namespaceId: 'ns-2' }];
@@ -385,8 +411,8 @@ describe('NetworkTopology 主视图', () => {
     expect(applied).toEqual([{ version: 1, changes, token: 'preview-token' }]);
     expect(q('#toast').textContent).toContain('资料 已移入 备用');
     expect(document.querySelector('#toast button')).toBeNull();
-    expect(q('[data-account="browser:p1"]').getAttribute('data-ns')).toBe('ns-2');
-    expect(dialogTitle()).toBe('');
+    expect(q('#move-3').getAttribute('aria-label')).toBe('资料，在分组 备用，切换分组');
+    expect(popLabel()).toBe('');
     expect(calls.map(call => call.url)).toEqual(expect.arrayContaining([
       TOPOLOGY_ROUTES.view, TOPOLOGY_ROUTES.preview, TOPOLOGY_ROUTES.apply,
     ]));
@@ -400,8 +426,8 @@ describe('NetworkTopology 主视图', () => {
       if (url === TOPOLOGY_ROUTES.apply) return reply(200, { ...makeView(), version: 2 });
       throw new Error('unexpected ' + url);
     });
-    click(q('#pick-0-Claude'));
-    expect(dialogTitle()).toBe('选择账号 · Claude');
+    click(q('#pick-0-account-claude'));
+    expect(dialogTitle()).toBe('选择 Claude 账号');
     const box = q<HTMLInputElement>('#dialog input[type="checkbox"]');
     expect(box.checked).toBe(true);
     click(box);
@@ -443,9 +469,9 @@ describe('NetworkTopology 主视图', () => {
     expect(settings).toContain('将停止的会话');
     expect(settings).toContain('重构任务');
     expect(settings).toContain('将重连的浏览器');
-    expect(settings).toContain('成员移动');
+    expect(settings).toContain('会移动的账号');
     expect(settings).toContain('资料');
-    expect(settings).toContain('直连 → 备用');
+    expect(settings).toContain('未选节点 → 备用');
     expect(settings).toContain('锁定号（共用登录，一起更换）');
     expect(document.body.innerHTML).not.toContain('secret-preview-token');
     expect(document.body.textContent).not.toContain('secret-preview-token');
@@ -456,7 +482,7 @@ describe('NetworkTopology 主视图', () => {
     await flush();
     expect(applied).toHaveLength(0);
     expect(dialogTitle()).toBe('');
-    expect(q('[data-account="browser:p1"]').getAttribute('data-ns')).toBeNull();
+    expect(q('#move-3').getAttribute('aria-label')).toBe('资料，不在任何分组，切换分组');
 
     click(q('#move-3'));
     click(choice('备用'));
@@ -473,7 +499,7 @@ describe('NetworkTopology 主视图', () => {
     const applied: any[] = [];
     await mount(true, makeView(), (url, body) => {
       if (url === TOPOLOGY_ROUTES.view) return reply(200, makeView());
-      if (url === TOPOLOGY_ROUTES.preview) return reply(200, makeImpact({ blocked: '虚拟机不可用，不能接线' }));
+      if (url === TOPOLOGY_ROUTES.preview) return reply(200, makeImpact({ blocked: '虚拟机不可用，Namespace 不能切换' }));
       if (url === TOPOLOGY_ROUTES.apply) { applied.push(body); return reply(200, makeView()); }
       throw new Error('unexpected ' + url);
     });
@@ -482,7 +508,7 @@ describe('NetworkTopology 主视图', () => {
     await flush();
     expect(dialogTitle()).toBe('资料 → 备用');
     expect(q('#dialog').textContent).toContain('无法应用');
-    expect(q('#dialog').textContent).toContain('虚拟机不可用，不能接线');
+    expect(q('#dialog').textContent).toContain('虚拟机不可用，分组不能切换');
     const labels = [...document.querySelectorAll('#dialog button')].map(b => b.textContent?.trim());
     expect(labels).toContain('取消');
     expect(labels).not.toContain('确认应用');
@@ -506,7 +532,7 @@ describe('NetworkTopology 主视图', () => {
         return reply(200, makeImpact({
           token: `preview-token-${previewCount}`,
           sessions: [{ effect: 'reconnect', sessionId: 's1', kind: 'cli', type: 'codex', accountId: 'a1', running: true }],
-          moves: [{ member: { kind: 'browser', profileId: 'p1' }, label: '资料', from: '直连', to: '备用' }],
+          moves: [{ member: { kind: 'browser', profileId: 'p1' }, label: '资料', from: null, to: 'ns-2' }],
         }));
       }
       if (url === TOPOLOGY_ROUTES.apply) {
@@ -519,7 +545,7 @@ describe('NetworkTopology 主视图', () => {
             impact: makeImpact({
               token: 'conflict-token',
               sessions: [{ effect: 'reconnect', sessionId: 's1', kind: 'cli', type: 'codex', accountId: 'a1', running: true }],
-              moves: [{ member: { kind: 'browser', profileId: 'p1' }, label: '资料', from: '直连', to: '备用' }],
+              moves: [{ member: { kind: 'browser', profileId: 'p1' }, label: '资料', from: null, to: 'ns-2' }],
             }),
           });
         }
@@ -550,121 +576,88 @@ describe('NetworkTopology 主视图', () => {
     expect(q('#toast').textContent).toContain('资料 已移入 备用');
   });
 
-  it('锁定成员不能拖拽，原因直接可见', async () => {
-    const pre: any[] = [];
-    await mount(true, makeView(), (url, body) => {
-      if (url === TOPOLOGY_ROUTES.view) return reply(200, makeView());
-      if (url === TOPOLOGY_ROUTES.preview) { pre.push(body); return reply(200, makeImpact()); }
-      throw new Error('unexpected ' + url);
-    });
-    const card = q('[data-account="account:codex:a3"]');
-    expect(card.querySelector('button')).toBeNull();
-    expect(card.textContent).toContain('已锁定：共用登录态，不能单独移动');
-    pointerEvent('pointerdown', card.querySelector('.identity')!, 10, 10);
-    pointerEvent('pointermove', window, 120, 120);
-    pointerEvent('pointerup', window, 120, 120);
-    await flush();
-    expect(document.querySelector('.ghost')).toBeNull();
-    expect(q('.nt-root').classList.contains('dragging')).toBe(false);
-    expect(pre).toHaveLength(0);
-  });
-
-  it('未锁定成员拖入 Namespace 走预览确认，未锁定端口可拖到节点', async () => {
-    const pre: any[] = [];
-    const original = HTMLElement.prototype.getBoundingClientRect;
-    HTMLElement.prototype.getBoundingClientRect = function rect(this: HTMLElement) {
-      if (this.classList?.contains('group')) {
-        const n = Number(this.dataset.ns);
-        const left = 200 + n * 200;
-        return { left, top: 100, right: left + 160, bottom: 300, width: 160, height: 200, x: left, y: 100, toJSON() { return this; } } as DOMRect;
-      }
-      if (this.classList?.contains('node')) {
-        const left = 900;
-        return { left, top: 200, right: left + 120, bottom: 280, width: 120, height: 80, x: left, y: 200, toJSON() { return this; } } as DOMRect;
-      }
-      if (this.classList?.contains('jack')) {
-        return { left: 100, top: 220, right: 120, bottom: 240, width: 20, height: 20, x: 100, y: 220, toJSON() { return this; } } as DOMRect;
-      }
-      return original.call(this);
-    };
-    try {
-      await mount(true, makeView(), (url, body) => {
-        if (url === TOPOLOGY_ROUTES.view) return reply(200, makeView());
-        if (url === TOPOLOGY_ROUTES.preview) {
-          pre.push(body);
-          return reply(200, makeImpact({ sessions: [{ effect: 'stop', sessionId: 's1', kind: 'cli', type: 'codex', accountId: 'a1', running: true }] }));
-        }
-        throw new Error('unexpected ' + url);
-      });
-      const source = q<HTMLElement>('#move-3');
-      pointerEvent('pointerdown', source, 0, 0);
-      pointerEvent('pointermove', window, 460, 180);
-      expect(q('.nt-root').classList.contains('dragging')).toBe(true);
-      expect(document.querySelector('.ghost')?.textContent).toContain('资料');
-      expect(qa('.group.available').length).toBeGreaterThan(0);
-      pointerEvent('pointerup', window, 460, 180);
-      await flush();
-      expect(pre[0].changes).toEqual([{
-        op: 'bind', member: { kind: 'browser', profileId: 'p1' }, namespaceId: 'ns-2',
-      }]);
-      click(buttonExact('取消'));
-      await flush();
-
-      const jack = q<HTMLElement>('#port-0');
-      pointerEvent('pointerdown', jack, 110, 230);
-      pointerEvent('pointermove', window, 950, 230);
-      pointerEvent('pointerup', window, 950, 230);
-      await flush();
-      expect(pre[1].changes[0]).toMatchObject({ op: 'namespace.node', id: 'ns-1', nodeId: expect.any(String) });
-      expect(pre[1].changes[0].nodeId).not.toBe('n-us');
-      click(buttonExact('取消'));
-      await flush();
-    } finally {
-      HTMLElement.prototype.getBoundingClientRect = original;
-    }
-  });
-
-  it('点击节点列出现有节点/未接线与管理入口，重命名 Namespace 自动应用，删除需要确认', async () => {
-    const pre: any[] = [];
-    const applied: any[] = [];
-    await mount(true, makeView(), (url, body, state) => {
-      if (url === TOPOLOGY_ROUTES.view) return reply(200, state.view);
-      if (url === TOPOLOGY_ROUTES.preview) {
-        pre.push(body);
-        return reply(200, body.changes[0]?.op === 'namespace.remove'
-          ? makeImpact({ sessions: [{ effect: 'stop', sessionId: 's1', kind: 'cli', type: 'codex', accountId: 'a1', running: true }] })
-          : makeImpact());
-      }
-      if (url === TOPOLOGY_ROUTES.apply) {
-        applied.push(body);
-        state.view = { ...state.view, version: state.view.version + 1 };
-        return reply(200, state.view);
-      }
-      throw new Error('unexpected ' + url);
-    });
-    click(q('#node-n-us'));
-    expect(dialogTitle()).toBe('工作 的代理节点');
-    expect([...document.querySelectorAll('#dialog .choice b')].map(b => b.textContent)).toEqual(expect.arrayContaining(['未接线', '旧金山节点', '东京节点', '重命名 Namespace', '删除 Namespace']));
-    click(buttonByText('重命名 Namespace', q('#dialog')));
-    expect(dialogTitle()).toBe('重命名 Namespace');
-    const name = q<HTMLInputElement>('#nsName');
-    expect(name.value).toBe('工作');
-    setInput(name, '工作二');
+  it('分组的更多菜单：重命名自动应用，删除要确认；弹窗关掉后焦点回到更多按钮', async () => {
+    const { pre, applied, handler } = recorder(body => body.changes[0]?.op === 'namespace.remove'
+      ? { sessions: [{ effect: 'stop', sessionId: 's1', kind: 'cli', type: 'codex', accountId: 'a1', running: true }] } : {});
+    await mount(true, makeView(), handler);
+    await menu(q('#more-0'), '重命名');
+    expect(dialogTitle()).toBe('重命名分组');
+    expect(q<HTMLInputElement>('#nsName').value).toBe('工作');
+    setInput(q<HTMLInputElement>('#nsName'), '工作二');
     submitDialogForm();
     await flush();
     expect(pre[0].changes).toEqual([{ op: 'namespace.rename', id: 'ns-1', name: '工作二' }]);
     expect(applied[0].token).toBe('preview-token');
-    expect(q('#toast').textContent).toContain('已将 工作 改名为 工作二');
+    expect(toast()).toContain('已将 工作 改名为 工作二');
 
-    click(q('#node-n-us'));
-    click(buttonByText('删除 Namespace', q('#dialog')));
-    await flush();
-    expect(dialogTitle()).toBe('删除 工作，所有成员改为直连');
+    await menu(q('#more-0'), '删除分组');
+    expect(dialogTitle()).toBe('删除分组 工作，里面的账号改为未选节点');
     expect(q('#dialog').textContent).toContain('此操作不可撤销');
     click(buttonExact('取消'));
     await flush();
     expect(applied).toHaveLength(1);
-    expect(q('#node-n-us')).toBeTruthy();
+    expect(document.activeElement).toBe(q('#more-0'));
+  });
+
+  it('点节点卡换节点；同一节点有多个分组时先选分组', async () => {
+    const view = makeView();
+    view.namespaces[2] = { ...view.namespaces[2], nodeId: 'n-jp' };
+    const { pre, handler } = recorder();
+    await mount(true, view, handler);
+    click(q('#node-n-us'));
+    expect(popLabel()).toBe('“工作”的节点');
+    click(q('[data-node-option="n-de"]'));
+    await flush();
+    expect(pre.at(-1).changes).toEqual([{ op: 'namespace.node', id: 'ns-1', nodeId: 'n-de' }]);
+
+    click(q('#node-n-jp'));
+    expect(popLabel()).toBe('给哪个分组换节点');
+    click(choice('狮城'));
+    await flush();
+    expect(popLabel()).toBe('“狮城”的节点');
+    click(q('[data-node-option="n-sg"]'));
+    await flush();
+    expect(pre.at(-1).changes).toEqual([{ op: 'namespace.node', id: 'ns-3', nodeId: 'n-sg' }]);
+  });
+
+  it('分组里的账号能从面板移出分组，再次选当前分组不提交', async () => {
+    const { pre, handler } = recorder();
+    await mount(true, makeView(), handler);
+    click(q('#move-0'));
+    click(choice('工作'));
+    await flush();
+    expect(pre).toHaveLength(0);
+    click(q('#move-0'));
+    click(buttonExact('移出分组'));
+    await flush();
+    expect(pre[0].changes).toEqual([{ op: 'bind', member: memberOf('a1'), namespaceId: null }]);
+    expect(toast()).toContain('工作号 已移出分组');
+  });
+
+  it('虚拟机没运行时不亮线，也不写分组正常', async () => {
+    await mount(true, makeView({ vm: { kind: 'wsl2', state: 'stopped', version: '1' } }));
+    expect(qa('.lineboard g.active')).toHaveLength(0);
+    expect(document.querySelector('.ns-state')).toBeNull();
+    expect(q('.frame.proxy .note').textContent).toBe('虚拟机没有运行，暂时不能联网');
+  });
+
+  it('齿轮进配置页，返回和 Esc 都回到拓扑图，焦点跟着走', async () => {
+    await mount();
+    expect(q('.nt-view').hidden).toBe(false);
+    expect(document.querySelector('.ntc-body')).toBeNull();
+    await openConfig();
+    expect(q('.nt-view').hidden).toBe(true);
+    expect(q('.ntc-body')).toBeTruthy();
+    expect(document.activeElement).toBe(q('.ntc-back'));
+    click(q('.ntc-back'));
+    await flush();
+    expect(q('.nt-view').hidden).toBe(false);
+    expect(document.activeElement).toBe(q('[aria-label="编辑配置"]'));
+    await openConfig();
+    press('Escape');
+    await flush();
+    expect(document.querySelector('.ntc-body')).toBeNull();
+    expect(document.activeElement).toBe(q('[aria-label="编辑配置"]'));
   });
 
   it('加载失败显示错误与重试，重试成功后渲染拓扑', async () => {
@@ -687,209 +680,167 @@ describe('NetworkTopology 主视图', () => {
   });
 });
 
-describe('NetworkTopology 接线管理与虚拟机', () => {
-  it('节点超过 12 个时，未接线 Namespace 只有「无」按下，已选节点只有「选择…」按下', async () => {
-    const base = makeView();
-    const view = makeView({
-      nodes: Array.from({ length: 13 }, (_, i) => makeNode(`n-${i + 1}`, `节点 ${i + 1}`, 'ss')),
-      namespaces: [
-        { ...base.namespaces[0], nodeId: null },
-        { ...base.namespaces[1], nodeId: 'n-2' },
-        { ...base.namespaces[2], nodeId: null },
-      ],
+describe('拖动换分组', () => {
+  /** jsdom 没有布局，按元素给固定位置：本机框在上，代理框在下，三个分组从左到右 */
+  const RECTS: Record<string, [number, number, number, number]> = {
+    native: [0, 0, 800, 90], proxy: [0, 100, 800, 300], 'ns-1': [20, 120, 200, 200], 'ns-2': [240, 120, 200, 200], 'ns-3': [460, 120, 200, 200],
+    canvas: [0, 0, 1200, 700], 'n-de': [900, 100, 120, 50], 'n-us': [900, 160, 120, 50], 'n-jp': [900, 220, 120, 50], 'n-sg': [900, 280, 120, 50],
+  };
+  const AT: Record<string, [number, number]> = { native: [100, 40], 'ns-1': [100, 200], 'ns-2': [300, 200], gap: [700, 380], 'n-us': [950, 180], 'n-jp': [950, 240] };
+  beforeEach(() => {
+    const original = HTMLElement.prototype.getBoundingClientRect;
+    vi.spyOn(HTMLElement.prototype, 'getBoundingClientRect').mockImplementation(function rect(this: HTMLElement) {
+      const c = this.classList;
+      const key = c.contains('group') ? this.dataset.nsId : c.contains('node') ? this.dataset.node
+        : c.contains('native') ? 'native' : c.contains('proxy') ? 'proxy' : c.contains('nt-canvas') ? 'canvas' : undefined;
+      const r = key && RECTS[key];
+      return r ? new DOMRect(...r) : original.call(this);
     });
-    await mount(true, view);
-    click(q('#manage'));
-    expect(dialogTitle()).toBe('接线管理');
-    const pressedStates = (name: string) => {
-      const buttons = [...rowFor(name).querySelectorAll<HTMLButtonElement>('.seg.locations button')];
-      expect(buttons.map(b => b.textContent?.trim())).toEqual(['无', '选择…']);
-      expect(buttons.filter(b => b.getAttribute('aria-pressed') === 'true')).toHaveLength(1);
-      return Object.fromEntries(buttons.map(b => [b.textContent?.trim(), b.getAttribute('aria-pressed')]));
-    };
-    expect(pressedStates('工作')).toEqual({ 无: 'true', '选择…': 'false' });
-    expect(pressedStates('备用')).toEqual({ 无: 'false', '选择…': 'true' });
-    expect(pressedStates('狮城')).toEqual({ 无: 'true', '选择…': 'false' });
+  });
+  const frame = () => act(async () => { await new Promise(resolve => setTimeout(resolve, 40)); });
+  async function drag(el: Element, ...stops: string[]) {
+    pointerEvent('pointerdown', el, 1, 1);
+    for (const stop of stops) pointerEvent('pointermove', window, ...AT[stop]);
+    await frame();
+  }
+  async function drop(at: string) {
+    pointerEvent('pointerup', window, ...AT[at]);
+    await flush();
+  }
+  const ghost = () => document.querySelector('.ghost')?.textContent ?? '';
+  const card = (key: string) => q(`[data-account="${key}"] .identity`);
+
+  it('账号拖到另一个分组：标出能放的分组，松手后按换分组提交', async () => {
+    const { pre, applied, handler } = recorder();
+    await mount(true, makeView(), handler);
+    await drag(card('account:codex:a1'), 'ns-2');
+    expect(q('.nt-view').classList.contains('dragging')).toBe(true);
+    expect(ghost()).toBe('工作号移到“备用”');
+    expect(qa('.group.available').map(el => el.dataset.nsId)).toEqual(['ns-2', 'ns-3']);
+    expect(qa('.group.targeted').map(el => el.dataset.nsId)).toEqual(['ns-2']);
+    await drop('ns-2');
+    const changes = [{ op: 'bind', member: memberOf('a1'), namespaceId: 'ns-2' }];
+    expect(pre.map(body => body.changes)).toEqual([changes]);
+    expect(applied.map(body => body.changes)).toEqual([changes]);
+    expect(toast()).toContain('工作号 已移入 备用');
+    expect(ghost()).toBe('');
   });
 
-  it('管理工作台：添加节点密钥只写不回显，失败显示通用错误；改名、测速、删除替换与导入', async () => {
-    const pre: any[] = [];
-    const applied: any[] = [];
-    let failAdd = false;
-    await mount(true, makeView(), (url, body, state) => {
-      if (url === TOPOLOGY_ROUTES.view) return reply(200, state.view);
-      if (url === TOPOLOGY_ROUTES.preview) {
-        pre.push(body);
-        if (failAdd) return reply(500, { error: { code: 'INTERNAL', message: '服务端内部细节' } });
-        return reply(200, makeImpact());
-      }
-      if (url === TOPOLOGY_ROUTES.apply) {
-        applied.push(body);
-        const change = body.changes[0];
-        let view = { ...state.view, version: state.view.version + 1 };
-        if (change.op === 'node.rename') {
-          view = { ...view, nodes: view.nodes.map(n => n.id === change.id ? { ...n, name: change.name } : n) };
-        }
-        state.view = view;
-        return reply(200, view);
-      }
-      if (url === TOPOLOGY_ROUTES.test) {
-        return reply(200, { ...state.view.nodes.find(n => n.id === body.nodeId)!, latencyMs: 12, checkedAt: 2 });
-      }
-      throw new Error('unexpected ' + url);
-    });
-    click(q('#manage'));
-    expect(dialogTitle()).toBe('接线管理');
-    expect(q('#dialog').textContent).toContain('账号归属');
-    expect(q('#dialog').textContent).toContain('代理节点');
-    expect(q('#dialog').textContent).toContain('已锁定：共用登录态，不能单独移动');
-    expect(q('#dialog').textContent).not.toContain('本地演示');
-    expect(q('#dialog').textContent).not.toContain('重置');
-    expect(buttonExact('完成', q('#dialog'))).toBeTruthy();
-
-    click(buttonExact('添加节点', q('#dialog')));
-    expect(dialogTitle()).toBe('添加节点');
-    const secret = q<HTMLInputElement>('#nodeUri');
-    expect(secret.type).toBe('password');
-    expect(secret.autocomplete).toBe('new-password');
-    setInput(q<HTMLInputElement>('#nodeName'), '新节点');
-    setInput(secret, 'ss://secret-node-value');
-    submitDialogForm();
-    await flush();
-    expect(pre.at(-1).changes[0]).toMatchObject({ op: 'node.add', uri: 'ss://secret-node-value', name: '新节点' });
-    expect(applied.at(-1).token).toBe('preview-token');
-    expect(document.documentElement.innerHTML).not.toContain('secret-node-value');
-    expect(dialogTitle()).toBe('接线管理');
-    expect(q('#toast').textContent).toContain('已添加节点 新节点');
-
-    // 添加失败：服务端消息不回显，也不回显输入，取消后回到管理工作台
-    failAdd = true;
-    click(buttonExact('添加节点', q('#dialog')));
-    setInput(q<HTMLInputElement>('#nodeUri'), 'ss://secret-failure-value');
-    submitDialogForm();
-    await flush();
-    expect(q('#dialog #err').textContent).toBe('未能添加，请检查输入和网络后重试。');
-    expect(q('#dialog').textContent).not.toContain('服务端内部细节');
-    expect(document.documentElement.innerHTML).not.toContain('secret-failure-value');
-    click(buttonExact('取消'));
-    await flush();
-    expect(dialogTitle()).toBe('接线管理');
-    failAdd = false;
-
-    // 测速
-    click(buttonExact('测速', rowFor('旧金山节点')));
-    await flush();
-    expect(q('#dialog').textContent).toContain('可用 · 12 ms');
-
-    // 改名
-    click(buttonExact('改名', rowFor('东京节点')));
-    expect(dialogTitle()).toBe('重命名节点');
-    setInput(q<HTMLInputElement>('#nodeName'), '东京新节点');
-    submitDialogForm();
-    await flush();
-    expect(pre.at(-1).changes[0]).toEqual({ op: 'node.rename', id: 'n-jp', name: '东京新节点' });
-    expect(dialogTitle()).toBe('接线管理');
-    expect(q('#dialog').textContent).toContain('东京新节点');
-
-    // 删除被使用节点：必须选择替换节点
-    click(buttonExact('删除', rowFor('旧金山节点')));
-    expect(dialogTitle()).toBe('删除节点');
-    expect(q('#dialog').textContent).toContain('仍有 1 个 Namespace 在使用');
-    const before = pre.length;
-    submitDialogForm();
-    act(() => {});
-    expect(pre.length).toBe(before);
-    expect(q('#dialog #err').textContent).toBe('请选择替换节点或明确断开');
-    await pickNode('n-jp', q('#dialog'));
-    submitDialogForm();
-    await flush();
-    expect(pre.at(-1).changes[0]).toEqual({ op: 'node.remove', id: 'n-us', replaceWith: 'n-jp' });
-    expect(dialogTitle()).toBe('删除节点 旧金山节点，改用 东京新节点');
-    click(buttonExact('确认应用'));
-    await flush();
-    expect(applied.at(-1).changes[0]).toEqual({ op: 'node.remove', id: 'n-us', replaceWith: 'n-jp' });
-    expect(dialogTitle()).toBe('接线管理');
-
-    // 导入旧内置代理
-    click(q('#dialog button[aria-label="导入旧内置代理"]'));
-    await flush();
-    expect(pre.at(-1).changes).toEqual([{ op: 'legacy.import' }]);
-    expect(q('#toast').textContent).toContain('已导入旧内置代理');
+  it('有会话在用时，拖过去也要先确认', async () => {
+    const { applied, handler } = recorder(() => ({ sessions: [{ effect: 'stop', sessionId: 's1', kind: 'cli', type: 'codex', accountId: 'a1', running: true }] }));
+    await mount(true, makeView(), handler);
+    await drag(card('account:codex:a1'), 'ns-2');
+    await drop('ns-2');
+    expect(dialogTitle()).toBe('工作号 → 备用');
+    expect(applied).toHaveLength(0);
   });
 
-  it('订阅管理：添加密钥只写不回显、更新订阅、删除需替换节点', async () => {
-    const pre: any[] = [];
-    const applied: any[] = [];
-    await mount(true, makeView(), (url, body, state) => {
-      if (url === TOPOLOGY_ROUTES.view) return reply(200, state.view);
-      if (url === TOPOLOGY_ROUTES.preview) {
-        pre.push(body);
-        return reply(200, makeImpact());
-      }
-      if (url === TOPOLOGY_ROUTES.apply) {
-        applied.push(body);
-        state.view = { ...state.view, version: state.view.version + 1 };
-        return reply(200, state.view);
-      }
-      throw new Error('unexpected ' + url);
-    });
-    click(q('#manage'));
-    click(buttonExact('添加订阅', q('#dialog')));
-    expect(dialogTitle()).toBe('添加订阅');
-    const urlInput = q<HTMLInputElement>('#subUrl');
-    expect(urlInput.type).toBe('password');
-    setInput(q<HTMLInputElement>('#subName'), '新订阅');
-    setInput(urlInput, 'https://secret-subscription-value');
-    submitDialogForm();
-    await flush();
-    expect(pre.at(-1).changes[0]).toMatchObject({ op: 'subscription.add', url: 'https://secret-subscription-value', name: '新订阅' });
-    expect(document.documentElement.innerHTML).not.toContain('secret-subscription-value');
-    expect(dialogTitle()).toBe('接线管理');
-
-    click(buttonExact('更新', rowFor('机场')));
-    await flush();
-    expect(pre.at(-1).changes).toEqual([{ op: 'subscription.refresh', id: 'sub-1' }]);
-
-    click(buttonExact('删除', rowFor('机场')));
-    expect(dialogTitle()).toBe('删除订阅');
-    expect(q('#dialog').textContent).toContain('仍有 2 个 Namespace 在使用其中的节点');
-    await pickNode('n-us', q('#dialog'));
-    submitDialogForm();
-    await flush();
-    expect(pre.at(-1).changes).toEqual([{ op: 'subscription.remove', id: 'sub-1', replaceWith: 'n-us' }]);
-    expect(dialogTitle()).toBe('删除订阅及其节点 机场，改用 旧金山节点');
-    click(buttonExact('确认应用'));
-    await flush();
-    expect(applied.at(-1).changes[0]).toEqual({ op: 'subscription.remove', id: 'sub-1', replaceWith: 'n-us' });
+  it.each([
+    ['分组里的账号拖向本机', 'account:codex:a1', 'native', 'native'],
+    ['本机的浏览器拖向代理分组', 'browser:p1', 'ns-2', 'proxy'],
+  ])('%s：标出不可放并写明原因，松手不提交', async (_, key, stop, side) => {
+    const { pre, handler } = recorder();
+    await mount(true, makeView(), handler);
+    await drag(card(key), stop);
+    expect(q(`.frame.${side}`).classList.contains('denied')).toBe(true);
+    expect(ghost()).toContain('跨虚拟机要重新登录，请点它再选分组');
+    expect(qa('.group.targeted')).toHaveLength(0);
+    await drop(stop);
+    expect(pre).toHaveLength(0);
+    expect(document.querySelector('.frame.denied')).toBeNull();
   });
 
-  it('虚拟机胶囊显示状态与进度，对话框提供对应操作；不支持平台只有关闭', async () => {
+  it('放回原来的分组或空白处不提交', async () => {
+    const { pre, handler } = recorder();
+    await mount(true, makeView(), handler);
+    for (const stop of ['ns-1', 'gap']) {
+      await drag(card('account:codex:a1'), stop);
+      expect(ghost()).toContain('拖到另一个分组');
+      await drop(stop);
+    }
+    expect(pre).toHaveLength(0);
+  });
+
+  it('锁定的账号拖不动，提示原因', async () => {
+    const { pre, handler } = recorder();
+    await mount(true, makeView(), handler);
+    expect(q('[data-account="account:codex:a3"]').querySelector('button')).toBeNull();
+    await drag(card('account:codex:a3'), 'ns-2');
+    expect(ghost()).toBe('');
+    expect(toast()).toBe('锁定号不能移动：共用登录态，不能单独移动');
+    await drop('ns-2');
+    expect(pre).toHaveLength(0);
+  });
+
+  it('本机模式下不能拖', async () => {
+    await mount(true, makeView({ readOnly: true }));
+    await drag(card('account:codex:a1'), 'ns-2');
+    expect(ghost()).toBe('');
+    expect(toast()).toBe('本机模式下不能换分组');
+  });
+
+  it('按 Esc 只取消拖动，外层窗口不关', async () => {
+    const onClose = vi.fn();
+    function Shell() {
+      const ref = useRef<HTMLDivElement>(null);
+      useDismiss(true, ref, onClose);
+      return <div ref={ref}><NetworkTopology active /></div>;
+    }
+    const { pre, handler } = recorder();
+    await mount(true, makeView(), handler, <Shell />);
+    await drag(card('account:codex:a1'), 'ns-2');
+    press('Escape');
+    expect(ghost()).toBe('');
+    expect(onClose).not.toHaveBeenCalled();
+    await drop('ns-2');
+    expect(pre).toHaveLength(0);
+    press('Escape');
+    expect(onClose).toHaveBeenCalledTimes(1);
+  });
+
+  it('连接点拖到节点上换节点，当前节点不能放', async () => {
+    const { pre, handler } = recorder();
+    await mount(true, makeView(), handler);
+    await drag(q('#port-0'), 'n-us');
+    expect(q('.wire-draft')).toBeTruthy();
+    expect(qa('.node.targeted')).toHaveLength(0);
+    await drop('n-us');
+    expect(pre).toHaveLength(0);
+    await drag(q('#port-0'), 'n-jp');
+    expect(qa('.node.targeted').map(el => el.dataset.node)).toEqual(['n-jp']);
+    await drop('n-jp');
+    expect(pre[0].changes).toEqual([{ op: 'namespace.node', id: 'ns-1', nodeId: 'n-jp' }]);
+  });
+});
+
+describe('虚拟机弹窗与本机模式', () => {
+  it('顶栏显示状态与进度，弹窗里能关闭和启动', async () => {
     const actions: any[] = [];
-    let vm: EngineVmStatus = { kind: 'wsl2', state: 'running' };
-    const { state } = await mount(true, makeView({ vm }), (url, body, state) => {
+    const base = makeView({ vm: { kind: 'wsl2', state: 'running' } });
+    base.members = base.members.map(m => ({ ...m, active: 0 }));
+    const { state } = await mount(true, base, (url, body, state) => {
       if (url === TOPOLOGY_ROUTES.view) return reply(200, state.view);
       if (url === TOPOLOGY_ROUTES.vm) {
         actions.push(body);
-        vm = { kind: 'wsl2', state: body.action === 'stop' ? 'stopped' : 'running', version: '1' };
-        return reply(200, vm);
+        return reply(200, { kind: 'wsl2', state: body.action === 'stop' ? 'stopped' : 'running', version: '1' });
       }
       throw new Error('unexpected ' + url);
     });
-    expect(q('button.system').textContent).toContain('Linux VM · 运行中');
-    click(q('button.system'));
-    expect(dialogTitle()).toBe('Linux 虚拟机');
-    expect(q('#dialog').textContent).toContain('虚拟机状态');
-    expect(buttonExact('停止', q('#dialog'))).toBeTruthy();
-    click(buttonExact('停止', q('#dialog')));
+    expect(q('.ntc-vm').textContent).toBe('虚拟机运行中');
+    click(q('.ntc-vm'));
+    expect(dialogTitle()).toBe('虚拟机');
+    expect(dialogButtons()).toEqual(['取消', '关闭虚拟机']);
+    expect(q('#dialog').textContent).not.toContain('会话会断开');
+    click(buttonExact('关闭虚拟机', q('#dialog')));
     await flush();
     expect(actions).toEqual([{ action: 'stop' }]);
-    expect(q('button.system').textContent).toContain('Linux VM · 已停止');
-    expect(buttonExact('启动', q('#dialog'))).toBeTruthy();
-    click(buttonExact('启动', q('#dialog')));
+    expect(q('.ntc-vm').textContent).toBe('虚拟机已关闭');
+    click(buttonExact('启动虚拟机', q('#dialog')));
     await flush();
     expect(actions.at(-1)).toEqual({ action: 'start' });
-    click(buttonExact('关闭', q('#dialog')));
+    click(q('#dialog [aria-label="关闭"]'));
     await flush();
+    expect(dialogTitle()).toBe('');
 
     await act(async () => {
       socketMock.emit({
@@ -897,7 +848,13 @@ describe('NetworkTopology 接线管理与虚拟机', () => {
         view: { ...state.view, version: state.view.version + 1, vm: { kind: 'wsl2', state: 'installing', progress: 0.42 } },
       });
     });
-    expect(q('button.system').textContent).toContain('Linux VM · 安装中 42%');
+    expect(q('.ntc-vm').textContent).toBe('虚拟机安装中 42%');
+  });
+
+  it('有会话在用时，关闭前写明会断开几个', async () => {
+    await mount();
+    click(q('.ntc-vm'));
+    expect(q('#dialog').textContent).toContain('关闭后，2 个正在用的会话会断开。');
   });
 
   it.each([
@@ -916,10 +873,9 @@ describe('NetworkTopology 接线管理与虚拟机', () => {
       actions.push(body);
       return reply(200, { kind: 'wsl2', state: 'stopped', version: '1' });
     });
-    click(q('button.system'));
+    click(q('.ntc-vm'));
     expect(q('#dialog').textContent).toContain(text);
-    const labels = [...document.querySelectorAll('#dialog .settings-foot button')].map(b => b.textContent?.trim());
-    expect(labels).toEqual(label ? ['关闭', label] : ['关闭']);
+    expect(dialogButtons()).toEqual(label ? ['取消', label] : []);
     if (!label) return;
     click(buttonExact(label, q('#dialog')));
     await flush();
@@ -927,154 +883,165 @@ describe('NetworkTopology 接线管理与虚拟机', () => {
     expect(q('#dialog').textContent).toContain('已经装好');
   });
 
-  it('虚拟机不可用时胶囊与对话框显示原因，不提供操作按钮', async () => {
-    const view = makeView({ vm: { kind: 'none', state: 'unsupported', reason: '仅支持 Windows 与 macOS' } });
-    await mount(true, view);
-    expect(q('button.system').textContent).toContain('Linux VM · 不可用：仅支持 Windows 与 macOS');
-    click(q('button.system'));
-    expect(dialogTitle()).toBe('Linux 虚拟机');
+  it('平台不支持虚拟机时写明原因，没有操作按钮', async () => {
+    await mount(true, makeView({ vm: { kind: 'none', state: 'unsupported', reason: '仅支持 Windows 与 macOS' } }));
+    expect(q('.ntc-vm').textContent).toBe('虚拟机不可用');
+    click(q('.ntc-vm'));
     expect(q('#dialog').textContent).toContain('仅支持 Windows 与 macOS');
-    const labels = [...document.querySelectorAll('#dialog button')].map(b => b.textContent?.trim());
-    expect(labels).not.toContain('安装');
-    expect(labels).not.toContain('启动');
-    expect(labels).not.toContain('停止');
-    expect(labels).toContain('关闭');
+    expect(dialogButtons()).toEqual([]);
   });
 
-  it('readOnly 模式下已绑定账号和浏览器可解除且必须经确认框，未绑定成员与其他控件均禁用', async () => {
-    const base = makeView();
-    const readOnlyView = makeView({
+  it('本机模式只留解除绑定，必须经确认框；账号不逐个重复锁定原因', async () => {
+    const locked = '未启用虚拟机执行环境';
+    const view = makeView({
       readOnly: true,
       members: [
-        {
-          member: { kind: 'account', type: 'codex', accountId: 'a1' }, label: '工作号', groupLabel: 'Codex',
-          icon: 'codex', namespaceId: 'ns-1', locked: '未启用虚拟机执行环境', unbindOnly: true, active: 0,
-        },
-        {
-          member: { kind: 'account', type: 'claude', accountId: 'a2' }, label: '直连号', groupLabel: 'Claude',
-          icon: 'claude', namespaceId: null, locked: '未启用虚拟机执行环境', active: 0,
-        },
-        {
-          member: { kind: 'browser', profileId: 'p1' }, label: '主浏览器', groupLabel: '浏览器',
-          namespaceId: 'ns-1', locked: '未启用虚拟机执行环境', unbindOnly: true, active: 0,
-        },
+        { member: memberOf('a1'), label: '工作号', groupLabel: 'Codex', icon: 'codex', namespaceId: 'ns-1', locked, unbindOnly: true, active: 0 },
+        { member: memberOf('a2', 'claude'), label: '直连号', groupLabel: 'Claude', icon: 'claude', namespaceId: null, locked, active: 0 },
       ],
     });
-    const pre: any[] = [];
-    const applied: any[] = [];
-    await mount(true, readOnlyView, (url, body, state) => {
-      if (url === TOPOLOGY_ROUTES.view) return reply(200, state.view);
-      if (url === TOPOLOGY_ROUTES.preview) {
-        pre.push(body);
-        const kind = body.changes[0]?.member?.kind;
-        return reply(200, makeImpact({
-          token: `tok-${pre.length}`,
-          warnings: [kind === 'browser' ? '解除后该浏览器走本机网络' : '解除后该账号走本机网络'],
-          moves: [{ member: body.changes[0].member, label: kind === 'browser' ? '主浏览器' : '工作号', from: 'ns-1', to: null }],
-        }));
-      }
-      if (url === TOPOLOGY_ROUTES.apply) {
-        applied.push(body);
-        const target = body.changes[0].member;
-        state.view = {
-          ...state.view,
-          version: state.view.version + 1,
-          members: state.view.members.map(m =>
-            JSON.stringify(m.member) === JSON.stringify(target) ? { ...m, namespaceId: null, unbindOnly: undefined } : m),
-        };
-        return reply(200, state.view);
-      }
-      throw new Error('unexpected ' + url);
-    });
-
-    // 其他控件禁用
-    expect(q<HTMLButtonElement>('#create').disabled).toBe(true);
+    const { pre, applied, handler } = recorder(() => ({
+      warnings: ['解除后该账号走本机网络'], moves: [{ member: memberOf('a1'), label: '工作号', from: 'ns-1', to: null }],
+    }));
+    await mount(true, view, handler);
+    for (const gone of ['#create', '[id^="more-"]', '[id^="add-"]', '[id^="pick-"]', '.jack']) expect(document.querySelector(gone), gone).toBeNull();
     expect(q<HTMLButtonElement>('#node-n-us').disabled).toBe(true);
-    expect(q<HTMLButtonElement>('#exit-0').disabled).toBe(true);
-    expect(q<HTMLButtonElement>('#pick-0-Codex').disabled).toBe(true);
     expect(q('[data-account="account:claude:a2"]').querySelector('button')).toBeNull();
+    expect(q('#graph').textContent).not.toContain(locked);
 
-    // 已绑定账号点击解除 → 先出确认框（含“解除后该账号走本机网络”），未确认前不发 apply
     click(q('#unbind-0'));
     await flush();
     expect(pre).toHaveLength(1);
     expect(applied).toHaveLength(0);
-    expect(dialogTitle()).toBe('工作号 → 直连');
-    expect(q('#dialog').textContent).toContain('解除后该账号走本机网络');
+    expect(dialogTitle()).toBe('工作号 → 本机网络');
+    expect(q('#dialog').textContent).toContain('不使用节点后该账号走本机网络');
     click(buttonExact('确认应用'));
     await flush();
-    expect(applied).toHaveLength(1);
-    expect(applied[0].changes).toEqual([{ op: 'bind', member: { kind: 'account', type: 'codex', accountId: 'a1' }, namespaceId: null }]);
-
-    // 接线管理中：节点和订阅可以管理，已绑定浏览器可点“解除绑定”，不能换绑
-    click(q('#manage'));
-    expect(dialogTitle()).toBe('接线管理');
-    expect(buttonExact('添加节点', q('#dialog')).disabled).toBe(false);
-    expect(buttonExact('添加订阅', q('#dialog')).disabled).toBe(false);
-    const browserRow = rowFor('主浏览器');
-    const unbindBtn = buttonExact('解除绑定', browserRow);
-    expect(unbindBtn.disabled).toBe(false);
-    expect(buttonExact('工作', browserRow).disabled).toBe(true);
-
-    click(unbindBtn);
-    await flush();
-    expect(applied).toHaveLength(1);
-    expect(q('#dialog').textContent).toContain('解除后该浏览器走本机网络');
-    click(buttonExact('确认应用'));
-    await flush();
-    expect(applied).toHaveLength(2);
-    expect(applied[1].changes).toEqual([{ op: 'bind', member: { kind: 'browser', profileId: 'p1' }, namespaceId: null }]);
-    expect(base.version).toBe(1);
+    expect(applied.map(body => body.changes)).toEqual([[{ op: 'bind', member: memberOf('a1'), namespaceId: null }]]);
   });
 });
 
 describe('配置页', () => {
-  beforeEach(() => { localStorage.removeItem('cosyee.topology.tab'); });
-
   const row = (key: string) => q(`[data-member="${key}"]`);
-  const memberOf = (id: string, type = 'codex') => ({ kind: 'account' as const, type, accountId: id });
 
-  function recorder(impact: (body: any) => Partial<TopologyImpact> = () => ({})) {
-    const pre: any[] = [];
-    const applied: any[] = [];
-    const handler = (url: string, body: any, state: { view: TopologyView }) => {
-      if (url === TOPOLOGY_ROUTES.preview) { pre.push(body); return reply(200, makeImpact(impact(body))); }
-      if (url === TOPOLOGY_ROUTES.apply) {
-        applied.push(body);
-        state.view = { ...state.view, version: state.view.version + 1 };
-      }
-      return reply(200, state.view);
-    };
-    return { pre, applied, handler };
-  }
-
-  async function menu(trigger: Element, item: string) {
-    act(() => {
-      trigger.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }));
+  it('管理节点：测速、改名、删除时必须选替换节点、导入旧代理', async () => {
+    const { pre, applied, handler } = recorder();
+    await mountConfig(true, makeView(), (url, body, state) => {
+      if (url === TOPOLOGY_ROUTES.test) return reply(200, { ...state.view.nodes.find(n => n.id === body.nodeId)!, latencyMs: 12 });
+      return handler(url, body, state);
     });
-    await flush();
-    const target = qa('[role="menuitem"]').find(el => el.textContent?.trim() === item);
-    if (!target) throw new Error('missing menu item ' + item);
-    click(target);
-    await flush();
-  }
+    const node = (id: string) => q(`[data-node-row="${id}"] [aria-haspopup="menu"]`);
+    await menu(node('n-us'), '测速');
+    expect(q('[data-node-row="n-us"]').textContent).toContain('12ms');
 
-  it('默认打开配置页，页签可切到拓扑图并记住', async () => {
-    await mount();
-    expect(q<HTMLElement>('.nt-root:not(.nt-layer)').hidden).toBe(true);
-    expect(document.querySelector('#manage')).toBeNull();
-    expect(row('account:codex:a1').textContent).toContain('旧金山节点');
-    click(qa('[role="radio"], [role="tab"]').find(el => el.textContent === '拓扑图')!);
+    await menu(node('n-jp'), '改名');
+    expect(dialogTitle()).toBe('重命名节点');
+    setInput(q<HTMLInputElement>('#nodeName'), '东京新节点');
+    submitDialogForm();
     await flush();
-    expect(q<HTMLElement>('.nt-root:not(.nt-layer)').hidden).toBe(false);
-    expect(q('#manage')).toBeTruthy();
-    expect(document.querySelector('[data-member]')).toBeNull();
-    expect(localStorage.getItem('cosyee.topology.tab')).toBe('graph');
+    expect(pre.at(-1).changes).toEqual([{ op: 'node.rename', id: 'n-jp', name: '东京新节点' }]);
+
+    await menu(node('n-us'), '删除节点');
+    expect(dialogTitle()).toBe('删除节点');
+    expect(q('#dialog').textContent).toContain('仍有 2 个账号在使用');
+    const before = pre.length;
+    submitDialogForm();
+    expect(pre).toHaveLength(before);
+    expect(q('#dialog #err').textContent).toBe('请选择替换节点，或选“不换，直接断网”');
+    await pickNode('n-jp', q('#dialog'));
+    submitDialogForm();
+    await flush();
+    const removal = [{ op: 'node.remove', id: 'n-us', replaceWith: 'n-jp' }];
+    expect(pre.at(-1).changes).toEqual(removal);
+    expect(dialogTitle()).toBe('删除节点 旧金山节点，改用 东京节点');
+    click(buttonExact('确认应用'));
+    await flush();
+    expect(applied.at(-1).changes).toEqual(removal);
+
+    click(buttonExact('导入'));
+    await flush();
+    expect(pre.at(-1).changes).toEqual([{ op: 'legacy.import' }]);
+    expect(toast()).toContain('已导入旧内置代理');
+  });
+
+  it('管理订阅：更新，删除时要选替换节点', async () => {
+    const { pre, applied, handler } = recorder();
+    await mountConfig(true, makeView(), handler);
+    click(q('[aria-label="更新机场"]'));
+    await flush();
+    expect(pre.at(-1).changes).toEqual([{ op: 'subscription.refresh', id: 'sub-1' }]);
+
+    await menu(q('[aria-label="机场的更多操作"]'), '删除订阅');
+    expect(q('#dialog').textContent).toContain('仍有 1 个账号在使用其中的节点');
+    await pickNode('n-us', q('#dialog'));
+    submitDialogForm();
+    await flush();
+    const removal = [{ op: 'subscription.remove', id: 'sub-1', replaceWith: 'n-us' }];
+    expect(pre.at(-1).changes).toEqual(removal);
+    click(buttonExact('确认应用'));
+    await flush();
+    expect(applied.at(-1).changes).toEqual(removal);
+  });
+
+  it('管理分组：换节点、改名、选择账号、新建、删除', async () => {
+    const { pre, applied, handler } = recorder();
+    await mountConfig(true, makeView(), handler);
+    const group = q('[data-group="ns-1"]');
+    const more = '[aria-label="分组 工作 的更多操作"]';
+    expect(group.textContent).toContain('工作号、备用号');
+    await pickNode('n-de', group);
+    expect(pre.at(-1).changes).toEqual([{ op: 'namespace.node', id: 'ns-1', nodeId: 'n-de' }]);
+
+    await menu(q(more), '改名');
+    setInput(q<HTMLInputElement>('#nsName'), '工作二');
+    submitDialogForm();
+    await flush();
+    expect(pre.at(-1).changes).toEqual([{ op: 'namespace.rename', id: 'ns-1', name: '工作二' }]);
+
+    await menu(q(more), '选择账号');
+    expect(dialogTitle()).toBe('选择账号');
+    // 列出全部账号和浏览器，锁定的勾不了
+    expect(qa('#dialog input[type="checkbox"]')).toHaveLength(5);
+    expect(qa('#dialog input:disabled')).toHaveLength(1);
+    click(qa('#dialog label').find(el => el.textContent?.includes('资料'))!.querySelector('input')!);
+    submitDialogForm();
+    await flush();
+    expect(pre.at(-1).changes).toEqual([{ op: 'bind', member: { kind: 'browser', profileId: 'p1' }, namespaceId: 'ns-1' }]);
+
+    click(buttonExact('新建分组'));
+    setInput(q<HTMLInputElement>('#nsName'), '工作');
+    submitDialogForm();
+    expect(q('#dialog #err').textContent).toBe('名称已存在');
+    setInput(q<HTMLInputElement>('#nsName'), '新组');
+    await pickNode('n-sg', q('#dialog'));
+    submitDialogForm();
+    await flush();
+    expect(pre.at(-1).changes).toEqual([{ op: 'namespace.create', id: expect.any(String), name: '新组', nodeId: 'n-sg' }]);
+
+    const count = applied.length;
+    await menu(q(more), '删除分组');
+    expect(q('#dialog').textContent).toContain('此操作不可撤销');
+    expect(applied).toHaveLength(count);
+    click(buttonExact('确认应用'));
+    await flush();
+    expect(applied.at(-1).changes).toEqual([{ op: 'namespace.remove', id: 'ns-1' }]);
+  });
+
+  it('选节点时可以按名称、地区搜索', async () => {
+    await mountConfig();
+    click(row('account:codex:a1').querySelector('.ntc-select')!);
+    await flush();
+    const options = () => qa('[data-node-option]').map(el => el.dataset.nodeOption);
+    expect(options()).toHaveLength(4);
+    setInput(q<HTMLInputElement>('[aria-label="搜索节点"]'), '东京');
+    expect(options()).toEqual(['n-jp']);
+    setInput(q<HTMLInputElement>('[aria-label="搜索节点"]'), '没有这个');
+    expect(q('.ntc-pick__none').textContent).toBe('没有匹配的节点');
   });
 
   it('给账号换节点：没有影响时直接生效，只提交 assign', async () => {
     const { pre, applied, handler } = recorder();
-    await mount(true, makeView(), handler);
+    await mountConfig(true, makeView(), handler);
     await pickNode('n-de', row('account:codex:a1'));
     const changes = [{ op: 'assign', member: memberOf('a1'), nodeId: 'n-de' }];
     expect(pre).toEqual([{ version: 1, changes }]);
@@ -1096,7 +1063,7 @@ describe('配置页', () => {
       ],
       warnings: ['Namespace 切换期间会断网'],
     }));
-    await mount(true, view, handler);
+    await mountConfig(true, view, handler);
     click(row('account:codex:a1').querySelector('.ntc-select')!);
     await flush();
     expect(q('.ntc-pick__hint').textContent).toContain('与“备用号”共用登录，会一起切换');
@@ -1115,7 +1082,7 @@ describe('配置页', () => {
     const view = makeView({ readOnly: true, hostName: 'my-pc', vm: { kind: 'wsl2', state: 'missing' } });
     view.members = view.members.map(m => (m.label === '工作号' ? { ...m, locked: '本机模式', unbindOnly: true } : { ...m, namespaceId: null }));
     const { pre, applied, handler } = recorder(() => ({ warnings: ['解除后该账号走本机网络'] }));
-    await mount(true, view, handler);
+    await mountConfig(true, view, handler);
     const text = q('.ntc-body').textContent!;
     expect(text).toContain('当前是本机模式，账号走本机网络。切换到虚拟机模式后才能给账号选节点。');
     expect(qa<HTMLButtonElement>('.ntc-select').every(b => b.disabled)).toBe(true);
@@ -1135,7 +1102,7 @@ describe('配置页', () => {
     expect(applied).toHaveLength(1);
 
     click(buttonExact('安装虚拟机'));
-    expect(dialogTitle()).toBe('Linux 虚拟机');
+    expect(dialogTitle()).toBe('虚拟机');
     expect(buttonExact('安装', q('#dialog'))).toBeTruthy();
   });
 
@@ -1143,7 +1110,7 @@ describe('配置页', () => {
     const view = makeView();
     view.members = view.members.map(m => (m.label === '工作号'
       ? { ...m, namespaceId: null, locked: '虚拟机里还不能运行', unsupported: '虚拟机里还不能运行' } : m));
-    await mount(true, view);
+    await mountConfig(true, view);
     const accounts = qa('[data-member^="account:"]');
     expect(accounts.at(-1)!.dataset.member).toBe('account:codex:a1');
     expect(accounts.at(-1)!.textContent).toContain('暂不支持');
@@ -1155,16 +1122,16 @@ describe('配置页', () => {
     const view = makeView();
     view.members = view.members.map(m => (m.label === '新号' ? { ...m, namespaceId: null } : m));
     view.namespaces[0] = { ...view.namespaces[0], state: 'blocked', reason: 'Namespace 接线失败' };
-    await mount(true, view);
+    await mountConfig(true, view);
     expect(row('account:agy:a4').textContent).toContain('选好节点才能联网');
     expect(row('account:codex:a1').textContent).toContain('已断网');
     expect(q('.ntc-body').textContent).not.toMatch(/Namespace|接线|绑定/);
   });
 
-  it('一次粘贴多行：逐行识别提交；失败时内容还在，也不回显服务端细节', async () => {
+  it('一次粘贴多行：逐行识别提交；失败时内容还在，也不回显服务端细节；加完后页面不留链接', async () => {
     let fail = true;
     const pre: any[] = [];
-    await mount(true, makeView(), (url, body, state) => {
+    await mountConfig(true, makeView(), (url, body, state) => {
       if (url === TOPOLOGY_ROUTES.preview) {
         pre.push(body);
         return fail ? reply(500, { error: { code: 'INTERNAL', message: '内部细节' } }) : reply(200, makeImpact());
@@ -1185,15 +1152,17 @@ describe('配置页', () => {
       ['node.add', 'ss://aaa'], ['subscription.add', 'https://sub.example/x'], ['node.add', 'vless://bbb'],
     ]);
     expect(q<HTMLTextAreaElement>('.ntc-add__box').value).toContain('vless://bbb');
+    expect(document.body.textContent).not.toContain('内部细节');
     fail = false;
     click(buttonExact('添加'));
     await flush();
     expect(document.querySelector('.ntc-add__box')).toBeNull();
     expect(document.body.textContent).toContain('新加的');
+    expect(document.documentElement.innerHTML).not.toMatch(/ss:\/\/aaa|sub\.example|vless:\/\/bbb/);
   });
 
   it('没有节点时直接给粘贴框', async () => {
-    await mount(true, makeView({ nodes: [], subscriptions: [], namespaces: [], members: [] }));
+    await mountConfig(true, makeView({ nodes: [], subscriptions: [], namespaces: [], members: [] }));
     expect(q('.ntc-first').textContent).toContain('先添加一个节点');
     expect(q('.ntc-add__box')).toBeTruthy();
     expect(document.querySelector('#ntc-nodes')).toBeNull();
@@ -1202,7 +1171,7 @@ describe('配置页', () => {
   it('全部测速最多同时 3 个，可以停止；期间仍能换节点', async () => {
     const pending: Array<() => void> = [];
     const { pre, handler } = recorder();
-    await mount(true, makeView(), (url, body, state) => {
+    await mountConfig(true, makeView(), (url, body, state) => {
       if (url !== TOPOLOGY_ROUTES.test) return handler(url, body, state);
       return new Promise<Reply>(resolve => {
         pending.push(() => resolve(reply(200, { ...state.view.nodes.find(n => n.id === body.nodeId)!, latencyMs: 7 })));
@@ -1241,7 +1210,7 @@ describe('配置页', () => {
     it.each([['宽屏弹出框', false], ['竖屏底部弹层', true]])('%s里选节点：提交生效，窗口不关', async (_, narrow) => {
       vi.stubGlobal('matchMedia', () => ({ matches: narrow, addEventListener() {}, removeEventListener() {} }));
       const { applied, handler } = recorder();
-      await mount(true, makeView(), handler, <Shell />);
+      await mountConfig(true, makeView(), handler, <Shell />);
       await realClick(row('account:codex:a1').querySelector('.ntc-select')!);
       expect(!!document.querySelector('.ntc-sheet')).toBe(narrow);
       await realClick(q('[data-node-option="n-de"]'));
@@ -1250,7 +1219,7 @@ describe('配置页', () => {
     });
 
     it('节点菜单里点测速：开始测速，窗口不关', async () => {
-      const { calls } = await mount(true, makeView(), undefined, <Shell />);
+      const { calls } = await mountConfig(true, makeView(), undefined, <Shell />);
       const trigger = q('[data-node-row="n-us"] [aria-haspopup="menu"]');
       act(() => { trigger.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true })); });
       await flush();
@@ -1260,19 +1229,27 @@ describe('配置页', () => {
     });
 
     it('弹窗开着按 Esc 只关弹窗，再按才关窗口', async () => {
-      localStorage.setItem('cosyee.topology.tab', 'graph');
       await mount(true, makeView(), undefined, <Shell />);
-      click(q('#manage'));
+      click(q('.ntc-vm'));
       await flush();
-      const esc = (el: Element) => act(() => {
-        el.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }));
-      });
-      esc(q('#dialog button'));
+      press('Escape', q('#dialog button'));
       await flush();
       expect(document.querySelector('#dialogTitle')).toBeNull();
       expect(onClose).not.toHaveBeenCalled();
-      esc(document.body);
+      press('Escape');
       expect(onClose).toHaveBeenCalledTimes(1);
+    });
+
+    it('配置页按 Esc 先回拓扑图，点窗口外面直接关窗口', async () => {
+      await mountConfig(true, makeView(), undefined, <Shell />);
+      press('Escape');
+      await flush();
+      expect(document.querySelector('.ntc-body')).toBeNull();
+      expect(onClose).not.toHaveBeenCalled();
+      await openConfig();
+      await realClick(document.body);
+      expect(onClose).toHaveBeenCalledTimes(1);
+      expect(document.querySelector('.ntc-body')).toBeTruthy();
     });
   });
 

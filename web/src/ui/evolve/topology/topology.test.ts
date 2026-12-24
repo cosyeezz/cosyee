@@ -104,7 +104,7 @@ describe('TopologyModel 连接与推送', () => {
   it.each([
     ['{"error":"暂不可用"}', '暂不可用'],
     ['{"error":{"code":"INVALID","message":"参数错误"}}', '参数错误'],
-    ['<html>private</html>', '网络拓扑请求失败'],
+    ['<html>private</html>', '虚拟机与网络请求失败'],
   ])('读取拓扑错误，不回显非 JSON：%s', async (body, expected) => {
     vi.stubGlobal('fetch', async () => new Response(body, { status: 502 }));
     const model = new TopologyModel();
@@ -126,8 +126,9 @@ describe('TopologyModel 连接与推送', () => {
     expect(fetchFn).toHaveBeenCalledTimes(1);
     expect(model.snapshot().view).toEqual(v1);
     expect(namespaceName(v1, 'ns-1')).toBe('工作');
-    expect(namespaceName(v1, null)).toBe('直连');
-    expect(namespaceName(v1, 'missing')).toBe('未知 Namespace');
+    expect(namespaceName(v1, null)).toBe('未选节点');
+    expect(namespaceName({ ...v1, readOnly: true }, null)).toBe('本机网络');
+    expect(namespaceName(v1, 'missing')).toBe('未知分组');
 
     const v2 = makeView({ version: 2, namespaces: [{ id: 'ns-1', name: '新工作', nodeId: 'n-1', state: 'ok' }] });
     socketMock.emit({ t: 'engine.topology', view: v2 });
@@ -235,7 +236,7 @@ describe('TopologyModel 预览、确认与密钥', () => {
     expect(model.snapshot().review).toBeUndefined();
 
     await model.preview({ op: 'node.remove', id: 'n-1' });
-    expect(model.snapshot().review?.invalid).toContain('请选择替换节点或明确断开');
+    expect(model.snapshot().review?.invalid).toContain('请选择替换节点，或选“不换，直接断网”');
     expect(fetchFn).not.toHaveBeenCalled();
 
     await model.preview({ op: 'node.remove', id: 'n-1', replaceWith: 'n-1' });
@@ -585,7 +586,7 @@ describe('批量修改与确认条件', () => {
       { op: 'bind', member: { kind: 'account', type: 'codex', accountId: 'a2' }, namespaceId: 'ns-2' },
     ]);
     expect(bodies).toHaveLength(1);
-    expect(invalid?.title).toBe('删除 工作，所有成员改为直连；锁定号 → 备用');
+    expect(invalid?.title).toBe('删除分组 工作，里面的账号改为未选节点；锁定号 → 备用');
     expect(invalid?.destructive).toBe(true);
     expect(invalid?.invalid).toBe('共用登录态，不能单独移动');
     stop();

@@ -107,6 +107,8 @@ export interface ContextPanelProps {
   };
   /** 「新功能」小节，放在全局设置末尾；没有上下文数据时也显示 */
   featureSection?: ReactNode;
+  /** 「虚拟机与网络」小节，放在全局设置最下方；没有上下文数据时也显示 */
+  networkSection?: ReactNode;
   /** 本会话的出口与能力（新引擎） */
   enginePanel?: ReactNode;
   /** 引擎不支持旧工具管理时，用它替换「工具」小节的只读列表 */
@@ -190,7 +192,7 @@ function shallowEqualProps(a: ContextPanelProps, b: ContextPanelProps): boolean 
 export const ContextPanel = memo(function ContextPanel({
   onCapabilities,
   showClaudeControls = true, usage: liveUsage, loading, onRefresh, onCompact, onJumpSkill, onOpenSkill, onMcpToggle, mcpBusy = null, tools: liveTools, onToolToggle, onOpenTool, cache: liveCache, turns: liveTurns, toolStats = null, compactDisabled = false, onCompactWindow, onIdleCompact, onCollapse,
-  compactions: liveCompactions, pricing = BUILTIN_PRICES, subCosts: liveSubCosts = null, sessionUsage: liveSessionUsage = null, cliCost: liveCliCost, model: liveModel, billing = 'api', onJumpTurn, onOpenSubagent, accounts, subagents, toolDraft, evolve, accountTrail, sessionId, featureSection, enginePanel, resourcePanel,
+  compactions: liveCompactions, pricing = BUILTIN_PRICES, subCosts: liveSubCosts = null, sessionUsage: liveSessionUsage = null, cliCost: liveCliCost, model: liveModel, billing = 'api', onJumpTurn, onOpenSubagent, accounts, subagents, toolDraft, evolve, accountTrail, sessionId, featureSection, networkSection, enginePanel, resourcePanel,
 }: ContextPanelProps) {
   // 切换会话时新会话的上下文要晚到一点：这期间留着上一份（变淡），不闪成空态，也不从 0 重新滚一遍
   const live = useMemo(
@@ -307,10 +309,13 @@ export const ContextPanel = memo(function ContextPanel({
           </button>
           {capabilityButton}
         </div>
-        {featureSection && (
+        {(featureSection || networkSection) && (
           <div className="cz-ctx__fgroup cz-ctx__fgroup--global cz-ctx__fgroup--alone" role="group" aria-label="全局设置">
             <p className="cz-ctx__fgroup-label" aria-hidden="true">全局设置</p>
-            <div className="cz-ctx__prefs">{featureSection}</div>
+            <div className="cz-ctx__prefs">
+              {featureSection}
+              {networkSection}
+            </div>
           </div>
         )}
       </div>
@@ -617,6 +622,7 @@ export const ContextPanel = memo(function ContextPanel({
               onToggle={evolve?.onToggle}
             />
             {featureSection}
+            {networkSection}
           </div>
         </div>
 

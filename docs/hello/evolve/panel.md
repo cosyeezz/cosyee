@@ -2,15 +2,6 @@
 paths:
   - web/src/ui/evolve/EvolvePanel.tsx
   - web/src/ui/evolve/model.ts
-  - web/src/ui/evolve/topology/NetworkTopology.tsx
-  - web/src/ui/evolve/topology/art.tsx
-  - web/src/ui/evolve/topology/layout.ts
-  - web/src/ui/evolve/topology/dialogs.tsx
-  - web/src/ui/evolve/topology/network-topology.css
-  - web/src/ui/evolve/topology/topology.ts
-  - web/src/ui/evolve/topology/topology.test.ts
-  - web/src/ui/evolve/topology/NetworkTopology.test.tsx
-  - web/src/ui/evolve/network-topology.html
   - web/src/dev/network.tsx
   - web/src/ui/evolve/SkillsTab.tsx
   - web/src/ui/evolve/SkillOpt.css
@@ -28,7 +19,7 @@ paths:
 - 「Prompt」页顶部 `SegmentedControl` 切 主会话 / 子代理 / 用户偏好（`PROMPT_TAB`），`promptSection(target)` 反查：`global:injection` → 用户偏好，`delegate:guidance` / `tool:*` / `PROMPT_MAIN_EXTRA_TARGETS`（delegate:progress、config:delegate）→ 主会话，`agent:*` → 子代理。主会话 / 子代理由 `PromptTab.tsx` 的 `PromptDoc` 渲染：数据来自 `api.evolvePromptMain(sessionId)` / `api.evolvePromptSub(backend, agent)`（`GET /api/evolve/prompt-preview`，与运行时同一组 assemble 函数产出），左列目录按 段 / 工具 / 首条消息 / 其他对象 分组（序号、来源色点、计数角标），右列逐段卡片 `SegCard`（来源、`Badge` 标可编辑性：可优化 / 可直接编辑 / 代码常量 / 后端内置、字数、生效条件，展开看全文与所属对象的上报问题、优化记录 `TargetDetail`）；子代理视图顶部两个 `Select` 选后端与代理并显示系统提示通道说明。底栏「优化」只对「可优化」段可用，新建会话发送 `/cosyee:evolve <target>` 并关闭面板。用户偏好由 `PromptPref.tsx` 渲染：左列 `MdEditor` 编辑 `hello/global.md`（`api.evolveList('global:injection')` 读、`api.evolveApply` 写，300 字上限），右列两栏为主会话 / 子代理实际收到的文本（`api.evolvePromptPref()`），提示「新会话立即生效，当前会话压缩后生效」。`EvolvePanel` 的 `sessionId` 由 `MainApp` 传当前会话。
 - 「问题」页顶部 `Chip` 单选筛状态（`ISSUE_STATUS`），底部「优化 / 解决 bug」只在「待处理」显示；`focusTarget` 打开按 `tabForTarget` 落点，`openEvolve(target, 'skills')` 直接开到 Skill 页并选中目标（面板已开时通过 `focusNonce` 切页签与选中）。Skill 页的「上报的问题」折叠段为 `skillopt/SkillIssues.tsx`（「查看问题 N」展开并滚动过去）。
 - 「运行」页顶部 `SegmentedControl` 切 指标 / 监控（`RUN_TAB`），头部刷新作用于当前子页。
-- 「网络」的子页依次为代理、Tailscale、网络拓扑。拓扑页是 React 视图 `topology/NetworkTopology.tsx`，数据来自 `TopologyModel`（`GET /api/engine/topology` 与 `engine.topology` 推送），不再用本地演示数据；首次激活时挂载并连接，切走只隐藏保活不卸载、不断开推送，卸载才清理订阅与在途请求。所有改动先预览影响、确认后带令牌应用，冲突可重新预览；账号/Namespace/节点/订阅管理在工作台对话框，节点密钥只写不读；加载失败显示重试。开发预览用 `?dev=network&net=topology&topo=<ok|empty|loading|err>`（合成数据，操作一律失败）。`web/src/ui/evolve/network-topology.html` 是静态原型对照文件，代码不再引用。
+- 「网络」的子页只剩代理、Tailscale。原「网络拓扑」已移出自我优化面板，改为右侧栏最下方的「虚拟机与网络」小节与独立窗口（`web/src/ui/network/`）。开发预览用 `?dev=network&net=topology|section&topo=...`。
 - `.cz-evolve` 所有页签同一尺寸：宽高 `min(1680px, calc(100vw - 28px))` × `min(960px, calc(100dvh - 28px))`，≤600px 仍铺满；切换页签不再改尺寸（`.is-wide` 已删）。Skill 页三列：skill 列表 `.so-list` | 阶段结果 `.so-main` | 阶段对话 `.so-chat`；容器 `so` 宽度 <1080px 时 `.so-chat` 改成盖住整页的一层，头部「对话」按钮展开、左上返回收起。
 
 ## 各页

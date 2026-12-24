@@ -1575,15 +1575,23 @@ describe('ContextPanel 新引擎与新功能', () => {
   const props = { loading: false, onRefresh: () => undefined, onCompact: () => undefined };
   const titles = (el: HTMLElement) => [...el.querySelectorAll('.cz-ctx__fold-title')].map((t) => t.textContent);
 
-  it('没有上下文数据时也能看到新功能开关', () => {
-    const el = render(<ContextPanel {...props} usage={null} featureSection={<i>开关</i>} />);
-    expect(el.querySelector('[aria-label="全局设置"]')?.textContent).toContain('开关');
+  it('没有上下文数据时也能看到新功能开关与虚拟机与网络', () => {
+    const el = render(<ContextPanel {...props} usage={null} featureSection={<i>开关</i>} networkSection={<i>网络</i>} />);
+    const global = el.querySelector('[aria-label="全局设置"]')!;
+    expect(global.textContent).toContain('开关');
+    expect(el.querySelector('.cz-ctx__prefs')?.lastElementChild?.textContent).toBe('网络');
+    act(() => root!.unmount());
+    el.remove();
+    const alone = render(<ContextPanel {...props} usage={null} networkSection={<i>仅网络</i>} />);
+    expect(alone.querySelector('[aria-label="全局设置"]')?.textContent).toContain('仅网络');
   });
 
-  it('引擎内容放在本会话，开关放在全局设置末尾', () => {
-    const el = render(<ContextPanel {...props} usage={mockContextUsage} featureSection={<i>开关</i>} enginePanel={<i>出口</i>} />);
+  it('引擎内容放在本会话，开关与虚拟机与网络放在全局设置末尾', () => {
+    const el = render(<ContextPanel {...props} usage={mockContextUsage} featureSection={<i>开关</i>} networkSection={<i>网络</i>} enginePanel={<i>出口</i>} />);
     expect(el.querySelector('[aria-label="本会话"]')?.textContent).toContain('出口');
-    expect(el.querySelector('.cz-ctx__prefs')?.lastElementChild?.textContent).toBe('开关');
+    const prefs = el.querySelector('.cz-ctx__prefs')!;
+    const children = [...prefs.children].map((c) => c.textContent);
+    expect(children.slice(-2)).toEqual(['开关', '网络']);
   });
 
   it('仅在引擎不支持旧工具管理时替换只读列表，没有工具也能展开', () => {

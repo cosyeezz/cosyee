@@ -3,6 +3,9 @@ paths:
   - server/src/egress/
   - shared/src/engine/topology.ts
   - web/src/ui/evolve/topology/
+  - web/src/ui/network/
+  - web/src/dev/network.tsx
+  - web/src/dev/topologyMock.ts
 ---
 
 # 网络出口与拓扑
@@ -11,12 +14,17 @@ paths:
 
 ## 页面
 
-- 两个页签：「配置」（默认，`ConfigPage.tsx`）按账号选节点，「拓扑图」保留原来的接线方式。选中的页签记在 `localStorage` 的 `cosyee.topology.tab`。两页共用一个 `TopologyModel` 和同一套弹窗。
-- 配置页不出现 Namespace、接线、绑定这些说法，服务端返回的文字经 `plainText()` 换掉再显示。
-- 选节点一律用 `NodePicker`，不用系统下拉框。放在原生 `<dialog>` 里时要传 `container`，否则弹层会被盖住。
+- 入口在右侧栏最下方的「虚拟机与网络」（`web/src/ui/network/NetworkSection.tsx`），能直接开关虚拟机，点「打开」进独立窗口（`NetworkPanel.tsx`）。首次读取返回 404 时整个模块不显示，其他错误照常显示，不能当成不支持。
+- 虚拟机开关由服务端记住（`topology.ts` 的 `rememberVm`），重启后恢复原状态，没装过不会自动安装。前端不存。
+- 窗口默认是拓扑图（`NetworkTopology.tsx`），点齿轮进配置页（`ConfigPage.tsx`），配置页按 Esc 先回拓扑图。两页共用一个 `TopologyModel` 和同一套弹窗，都能管理分组。
+- 选择类（选节点、换分组）用 `NodePicker` / `AnchorPanel`，锚在触发元素旁，窄于 600px 变底部抽屉；填表和确认类用居中的原生 `<dialog>`。不用系统下拉框。`NodePicker` 放在原生 `<dialog>` 里时要传 `container`，否则弹层会被盖住。
+- 账号只能在代理的分组之间拖。本机和代理之间不能拖，因为虚拟机里的账号要单独登录；点账号打开的面板仍可跨过去。锁定的账号拖不动，会提示原因。
+- 界面上 Namespace 一律叫「分组」，不出现接线、绑定这些说法，服务端返回的文字经 `plainText()` 换掉再显示。
+- 虚拟机没运行时，代理里的连线不亮，也不写「正常」。
 - 批量测速走 `testNodes()`，同时最多 3 个，不占用 `busy`，期间仍能改配置。
 - 服务端不填 `node.region`，地区只来自测速后的 `exit.country`，没测过显示地球图标。
-- 还不能在虚拟机里运行的账号由 `server.ts` 的 `topologySources` 标 `unsupported`，两个页签都不能给它选节点。
+- 还不能在虚拟机里运行的账号由 `server.ts` 的 `topologySources` 标 `unsupported`，两页都不能给它选节点。
+- 预览用 `?dev=network&net=topology&topo=<状态>`，侧栏模块用 `net=section`；状态见 `web/src/dev/topologyMock.ts`。
 
 ## 安装虚拟机
 
@@ -28,7 +36,7 @@ paths:
 
 ## 出口规则
 
-- 没绑定的成员直连。绑定后没有节点、网关故障或配置读不出来时一律断网，不回落直连。
+- 没绑定的成员：本机模式走本机网络，虚拟机模式不能联网。绑定后没有节点、网关故障或配置读不出来时一律断网，不回落直连。
 - 每个 Namespace 是独立的 Linux netns，只有 lo 和 TUN，由专属的 mihomo v1.19.35 接管（gVisor 栈，MTU 1500，不让它自动改路由）。网关退出即断网。
 - 节点自己的域名用虚拟机的系统 DNS 解析，业务域名一律经节点解析。REALITY 节点在 `gatewayConfig()` 里补 `support-x25519mlkem768`，新版 Xray 没有它就拒绝握手。
 - 共用一份登录态的成员必须绑同一出口，改一个会连带其余的。

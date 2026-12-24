@@ -2,7 +2,7 @@
 - 问题状态、triage、bug → issues.md
 - 记忆页、未整理 → memory.md
 - hello 使用率 → metrics.md
-- 面板页签、网络拓扑、词级 diff、dev 预览 → panel.md
+- 面板页签、词级 diff、dev 预览 → panel.md
 - apply 预算、路径前缀、spec 软上限 → structure.md
 - 成长名单、上报页脚 → growth.md
 - CLI 信封与日志 → cli-envelope.md

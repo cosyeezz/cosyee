@@ -69,25 +69,16 @@ const props = () => ({
 });
 
 describe('EvolvePanel', () => {
-  it.each([404, 200, 503, 0])('进入网络页探测拓扑，只有 404 隐藏，离开中止：%i', async status => {
-    const probes: RequestInit[] = [];
-    stubFetch((url, init) => {
-      if (url === TOPOLOGY_ROUTES.view) {
-        probes.push(init!);
-        if (!status) throw Error('offline');
-        return { ok: status === 200, status, body: {} };
-      }
+  it('网络页不再探测拓扑，只有代理和 Tailscale', async () => {
+    const urls: string[] = [];
+    stubFetch((url) => {
+      urls.push(url);
       return { ok: false, status: 404, body: {} };
     });
     mount(<EvolvePanel summary={summary} {...props()} initialTab="network" />);
-    expect(runSeg('网络拓扑')).toBeUndefined();
     await flush();
-    expect(probes).toHaveLength(1);
-    expect(probes[0].method).toBe('GET');
-    expect(!!runSeg('网络拓扑')).toBe(status !== 404);
-    act(() => topTab('问题').click());
-    await flush();
-    expect(probes[0].signal?.aborted).toBe(true);
+    expect(urls).not.toContain(TOPOLOGY_ROUTES.view);
+    expect(q('.cz-evolve-subbar .ui-seg__item').map((b) => b.textContent)).toEqual(['代理', 'Tailscale']);
   });
   it('接口 404 时显示空态而不是崩溃', async () => {
     stubFetch(() => ({ ok: false, status: 404, body: {} }));

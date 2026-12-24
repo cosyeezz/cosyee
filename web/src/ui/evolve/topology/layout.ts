@@ -8,7 +8,6 @@ export interface LayoutMember {
   y: number;
   w: number;
   h: number;
-  compact: boolean;
   variant: 'direct' | 'member';
 }
 
@@ -47,6 +46,8 @@ export interface LayoutGroup {
 }
 
 export interface LayoutNode {
+  /** 窄容器里同一节点会在每个分组各出现一次，用它区分 */
+  uid: string;
   node: TopologyNode;
   x: number;
   y: number;
@@ -65,54 +66,47 @@ export interface LayoutPath {
   id: string;
   d: string;
   active: boolean;
-  color: string;
+  color: LineColor;
 }
+
+export type LineColor = 'native' | 'proxy' | 'common';
 
 export interface LayoutPin {
   x: number;
   y: number;
   r: number;
   on: boolean;
-  color: string;
+  color: LineColor;
 }
 
 export interface Layout {
   W: number;
-  H: number;
   full: number;
-  viewport: number;
+  /** 窄容器：单列竖排，节点放进各自的分组 */
   small: boolean;
-  mini: boolean;
   mid: boolean;
   fw: number;
-  hw: number;
+  /** 宿主机插图的位置和宽度 */
   hx: number;
+  hy: number;
+  hw: number;
   jx: number;
   jy: number;
   pad: number;
   head: number;
   titleH: number;
-  laneGap: number;
-  nsGap: number;
-  rowGap: number;
   innerPad: number;
-  padBottom: number;
   nativeH: number;
   proxyY: number;
-  rowH: number;
-  nativeY: number;
+  proxyH: number;
   aw: number;
   ax: number;
   ar: number;
   nsEnd: number;
   nodeX: number;
-  nodeR: number;
   nodeW: number;
   nodeH: number;
-  bus: number;
   direct: LayoutMember[];
-  directGap: number;
-  directStackH: number;
   directCy: number;
   nativeOn: boolean;
   nativeActive: number;
@@ -125,8 +119,6 @@ export interface Layout {
   nodes: LayoutNode[];
   paths: LayoutPath[];
   pins: LayoutPin[];
-  caption: string;
-  destination: number;
 }
 
 export function groupKeyOf(info: TopologyMemberInfo) {
@@ -178,84 +170,77 @@ export function groupMembers(view: TopologyView, info: TopologyMemberInfo, nsId:
 
 const clamp = (min: number, v: number, max: number) => Math.max(min, Math.min(max, v));
 
+/** 行高固定，图的高度只由内容决定；W、H 是画布可见区的尺寸，不看浏览器窗口。 */
 export function buildLayout(
   view: TopologyView,
   W: number,
   H: number,
-  viewport: number,
   localTypes: Record<string, string[]>,
 ): Layout {
-  const small = viewport < 720;
-  const mini = viewport <= 540;
-  const mid = viewport < 1024;
-  const fw = Math.round(W * (mini ? .734 : small ? .736 : mid ? .72 : .705));
-  const hw = Math.round(W * (mini ? .168 : .188));
-  const hx = W - hw;
-  const jx = Math.round((fw + hx) * .5);
-  const jy = Math.round(H * .46);
-  const pad = mini ? 9 : small ? 14 : Math.round(clamp(16, fw * .033, 34));
-  const head = mini ? 44 : small ? 48 : Math.round(clamp(50, H * .086, 70));
-  const titleH = small ? 72 : Math.round(clamp(39, H * .065, 50));
-  const laneGap = mini ? 14 : Math.round(clamp(16, H * .032, 27));
-  const nsGap = mini ? 12 : Math.round(clamp(13, H * .024, 21));
-  const rowGap = mini ? 8 : Math.round(clamp(9, H * .016, 14));
-  const innerPad = mini ? 8 : small ? 10 : Math.round(clamp(12, fw * .018, 19));
-  const padBottom = mini ? 12 : Math.round(clamp(16, H * .035, 30));
-  const baseNativeH = Math.round(H * .239);
-  const rowH = Math.max(28, Math.min(82, baseNativeH - head - 12));
-  const aw = mini ? Math.round(fw * .458) : small ? Math.round(fw * .46) : Math.round(Math.min(412, fw * (mid ? .437 : .421)));
+  const small = W < 720;
+  const mid = !small && W < 960;
+  const pad = small ? 10 : 16;
+  const innerPad = small ? 8 : 12;
+  const head = 48;
+  const titleH = 44;
+  const gap = small ? 12 : 16;
+  const rowGap = 8;
+  const directH = 52;
+  const memberH = 44;
+  const cap = 40;
+  const nodeH = small ? 56 : 76;
+  const wireH = 20; // 窄容器里分组到节点的竖线
+  const hostText = 56; // 宿主机插图下方两行字
+
+  const hw = small ? 72 : Math.round(clamp(112, W * .17, 200));
+  const fw = small ? W - 20 : Math.round(W * .76);
   const ax = pad + innerPad;
+  const nsEnd = small ? fw - pad : 0;
+  const aw = small ? nsEnd - innerPad - ax : Math.round(Math.min(420, fw * .46));
   const ar = ax + aw;
-  const nsEnd = ar + Math.round(clamp(mini ? 16 : 24, fw * (mini ? .06 : .079), 85));
-  const nodeW = Math.round(fw * (mini ? .225 : small ? .238 : .277));
-  const nodeX = fw - nodeW - Math.round(fw * (mini ? .073 : mid ? .066 : .076));
+  const end = small ? nsEnd : ar + Math.round(clamp(24, fw * .055, 48));
+  const nodeW = small ? aw : Math.round(Math.min(264, fw * .28));
+  const nodeX = small ? ax : fw - nodeW - 36;
   const nodeR = nodeX + nodeW;
-  const nodeH = mini ? 84 : Math.round(clamp(76, rowH * 1.18, 111));
-  const bus = fw;
 
   const indexOf = new Map<TopologyMemberInfo, number>();
   view.members.forEach((info, index) => indexOf.set(info, index));
 
   const directInfo = view.members.filter(info => info.namespaceId === null);
-  const directGap = Math.min(8, rowGap);
-  const directStackH = directInfo.length * rowH + Math.max(0, directInfo.length - 1) * directGap;
-  const nativeH = directInfo.length > 1
-    ? Math.max(baseNativeH, head + padBottom + directStackH)
-    : baseNativeH;
-  const proxyY = nativeH + laneGap;
-  const nativeY = Math.round(head + (nativeH - head - padBottom - (directInfo.length > 1 ? directStackH : rowH)) / 2);
-  const directCy = directInfo.length > 0 && directInfo.length > 1
-    ? nativeY + directStackH / 2
-    : nativeY + rowH / 2;
+  const cols = !small && directInfo.length > 1 ? 2 : 1;
+  const directW = cols === 2 ? Math.floor((fw - 2 * ax - rowGap) / 2) : aw;
+  const lines = Math.max(1, Math.ceil(directInfo.length / cols));
+  const stackH = lines * directH + (lines - 1) * rowGap;
+  const nativeH = head + stackH + pad;
+  const proxyY = nativeH + gap;
+  const directCy = head + stackH / 2;
   const direct: LayoutMember[] = directInfo.map((info, k) => ({
     info,
     index: indexOf.get(info) ?? 0,
-    x: ax,
-    y: nativeY + k * (rowH + directGap),
-    w: aw,
-    h: rowH,
-    compact: mini || viewport <= 750,
+    x: ax + (k % cols) * (directW + rowGap),
+    y: head + Math.floor(k / cols) * (directH + rowGap),
+    w: directW,
+    h: directH,
     variant: 'direct',
   }));
+  const vmRunning = view.vm.kind !== 'none' && view.vm.state === 'running';
   const nativeActive = directInfo.filter(info => info.active > 0).length;
-  const nativeOn = nativeActive > 0;
+  // 虚拟机模式下没选节点就不能联网，不能画成已连通
+  const nativeOn = !!view.readOnly && nativeActive > 0;
 
   const nodeMap = new Map(view.nodes.map(node => [node.id, node]));
   const ordered = view.namespaces.map((ns, n) => {
     const ids = view.members.filter(info => info.namespaceId === ns.id);
     const place = ns.nodeId && nodeMap.has(ns.nodeId) ? ns.nodeId : '';
-    return { ns, n, ids, place, on: false, x: pad, y: 0, w: nsEnd - pad, h: 0, top: 0, cy: 0, merge: 0, len: 0, types: [], rows: [] } as LayoutGroup;
+    return { ns, n, ids, place, on: false, x: pad, y: 0, w: end - pad, h: 0, top: 0, cy: 0, merge: 0, len: 0, types: [], rows: [] } as LayoutGroup;
   });
   const order = [...new Set(ordered.map(z => z.place).filter(Boolean)), ''];
   const groups = [...ordered].sort((a, b) => order.indexOf(a.place) - order.indexOf(b.place));
   for (const z of groups) {
-    z.on = !!z.place && (z.ns.state === 'ok' || z.ns.state === 'applying');
+    z.on = vmRunning && !!z.place && (z.ns.state === 'ok' || z.ns.state === 'applying');
   }
 
-  const engine = engineTypes(view);
-  const engineMap = new Map(engine.map(item => [item.key, item]));
-  const proxyRow = small ? 48 : Math.round(clamp(46, H * .079, 62));
-  const cap = viewport < 420 ? 70 : small ? 46 : 42;
+  const engineMap = new Map(engineTypes(view).map(item => [item.key, item]));
   let y = proxyY + head;
   for (const z of groups) {
     z.y = y;
@@ -272,36 +257,22 @@ export function buildLayout(
       }
       group.members.push(info);
     }
-    const typeList: TypeGroup[] = [...map.values()];
     for (const key of localTypes[z.ns.id] ?? []) {
-      if (map.has(key)) continue;
       const meta = engineMap.get(key);
-      if (meta) {
-        typeList.push({ key, label: meta.label, sample: meta.sample, members: [] });
-        map.set(key, typeList[typeList.length - 1]);
-      }
+      if (meta && !map.has(key)) map.set(key, { key, label: meta.label, sample: meta.sample, members: [] });
     }
     const types: LayoutType[] = [];
-    for (const group of typeList) {
-      const height = cap + Math.max(1, group.members.length) * proxyRow;
-      const type: LayoutType = {
-        ...group,
-        x: ax,
-        y: cursor,
-        w: aw,
-        height,
-        cap,
-        rows: [],
-      };
+    for (const group of map.values()) {
+      const height = cap + Math.max(1, group.members.length) * memberH;
+      const type: LayoutType = { ...group, x: ax, y: cursor, w: aw, height, cap, rows: [] };
       group.members.forEach((info, j) => {
         const row: LayoutMember = {
           info,
           index: indexOf.get(info) ?? 0,
           x: ax,
-          y: cursor + cap + j * proxyRow,
+          y: cursor + cap + j * memberH,
           w: aw,
-          h: proxyRow,
-          compact: viewport < 900,
+          h: memberH,
           variant: 'member',
         };
         rows.push(row);
@@ -312,37 +283,32 @@ export function buildLayout(
     }
     z.types = types;
     z.rows = rows;
-    z.len = types.length ? cursor - z.top - rowGap : 64;
-    z.h = titleH + z.len + innerPad;
-    z.cy = rows.length ? (rows[0].y + rows[rows.length - 1].y + proxyRow) / 2 : z.top + z.len / 2;
-    z.merge = z.ids.length > 1 ? Math.round(ar + (nsEnd - ar) * .62) : nsEnd;
-    y += z.h + nsGap;
+    z.len = types.length ? cursor - z.top - rowGap : memberH;
+    z.h = titleH + z.len + innerPad + (small ? wireH + nodeH : 0);
+    z.cy = small ? z.top + z.len + wireH + nodeH / 2
+      : rows.length ? (rows[0].y + rows[rows.length - 1].y + memberH) / 2 : z.top + z.len / 2;
+    z.merge = z.ids.length > 1 ? Math.round(ar + (end - ar) * .62) : end;
+    y += z.h + gap;
   }
-  const full = Math.max(H, y - nsGap + padBottom);
+  // 没有分组时留一块空位放说明
+  const proxyEnd = groups.length ? y - gap + pad : proxyY + head + 96 + pad;
+  const proxyH = proxyEnd - proxyY;
   const proxyTotal = groups.reduce((sum, z) => sum + z.ids.length, 0);
   const proxyActive = groups.reduce((sum, z) => sum + z.ids.filter(info => info.active > 0).length, 0);
   const connected = groups.filter(z => z.place);
   const used = order.filter(Boolean);
-  const centers = used.map(k => {
-    const same = connected.filter(z => z.place === k);
-    return (same[0].cy + same[same.length - 1].cy) / 2;
-  });
-  const center = centers.length ? (centers[0] + centers[centers.length - 1]) / 2 : proxyY + head;
-  const vmOn = view.vm.kind !== 'none' && view.vm.state !== 'unsupported' &&
-    (view.vm.state === 'running' || view.vm.state === 'installing' || view.vm.state === 'starting') &&
-    connected.some(z => z.on);
+  const vmOn = connected.some(z => z.on);
   const live = nativeOn || vmOn;
 
   const paths: LayoutPath[] = [];
   const pins: LayoutPin[] = [];
-  const edge = (id: string, d: string, active: boolean, color = 'violet') => paths.push({ id, d, active, color });
-  const port = (x0: number, y0: number, on: boolean, color = 'violet', junction = false) => {
-    const r = (mini ? 3.4 : mid ? 4 : 5) * (junction ? 1.18 : 1);
-    pins.push({ x: x0, y: y0, r, on, color });
+  const edge = (id: string, d: string, active: boolean, color: LineColor = 'proxy') => paths.push({ id, d, active, color });
+  const port = (x: number, y0: number, on: boolean, color: LineColor = 'proxy', junction = false) => {
+    pins.push({ x, y: y0, r: junction ? 5 : 4, on, color });
   };
   const straight = (x0: number, y0: number, X: number) => `M${x0} ${y0}H${X}`;
-  const bend = (x0: number, y0: number, X: number, Y: number, radius = 32) => {
-    if (y0 === Y) return `M${x0} ${y0}H${X}`;
+  const bend = (x0: number, y0: number, X: number, Y: number, radius = 24) => {
+    if (Math.abs(y0 - Y) < 1) return `M${x0} ${y0}H${X}`;
     const s = Math.sign(Y - y0);
     const r = Math.min(X - x0, Math.abs(y0 - Y), radius);
     return `M${x0} ${y0}H${X - r}Q${X} ${y0} ${X} ${y0 + r * s}V${Y}`;
@@ -350,98 +316,124 @@ export function buildLayout(
   const gather = (
     items: { id: string; y: number; on: boolean }[],
     x0: number,
-    end: number,
+    stop: number,
     cy: number,
     radius: number,
   ) => {
     const taps = [...new Set([...items.map(a => a.y), cy])].sort((a, b) => a - b);
     for (const a of items) {
       if (a.y === cy) {
-        edge(a.id, straight(x0, a.y, end), a.on);
+        edge(a.id, straight(x0, a.y, stop), a.on);
         continue;
       }
       const dir = Math.sign(cy - a.y);
       const next = taps[taps.indexOf(a.y) + dir] ?? cy;
-      const r = Math.min(radius, end - x0, Math.abs(next - a.y) / 2);
-      edge(a.id, bend(x0, a.y, end, a.y + dir * r, r), a.on);
+      const r = Math.min(radius, stop - x0, Math.abs(next - a.y) / 2);
+      edge(a.id, bend(x0, a.y, stop, a.y + dir * r, r), a.on);
       const farther = items.some(b => (a.y - b.y) * dir > 0 && b.on);
-      if (farther) edge(a.id + '-pass', `M${end} ${a.y}v${dir * r}`, true);
-      edge(a.id + '-bus', `M${end} ${a.y + dir * r}V${next}`, a.on || farther);
+      if (farther) edge(a.id + '-pass', `M${stop} ${a.y}v${dir * r}`, true);
+      edge(a.id + '-bus', `M${stop} ${a.y + dir * r}V${next}`, a.on || farther);
     }
   };
+  const nodes: LayoutNode[] = [];
+  const addNode = (uid: string, id: string, cy: number, owners: number[], through: boolean) => {
+    const node = nodeMap.get(id)!;
+    const loc = nodeLocation(node, owners.map(n => view.namespaces[n]));
+    nodes.push({
+      uid, node, x: nodeX, y: cy - nodeH / 2, w: nodeW, h: nodeH, cy, owners, through,
+      place: loc.key, country: loc.country, city: loc.city, location: loc.location,
+    });
+  };
 
-  edge('native', straight(ar, directCy, fw), nativeOn, 'blue');
-  edge('native-host', bend(fw, directCy, jx, jy), nativeOn, 'blue');
-  port(ar, directCy, nativeOn, 'blue');
-  port(fw, directCy, nativeOn, 'blue');
+  let full = proxyEnd;
+  let hx = W - hw;
+  let hy = 0;
+  let jx = 0;
+  let jy = 0;
+
+  if (small) {
+    // 右侧一条竖线把两个框汇到底部的宿主机
+    jx = W - 7;
+    hx = Math.round((fw - hw) / 2) - 48;
+    hy = proxyEnd + gap;
+    full = hy + Math.round(hw * .72);
+    jy = hy + Math.round(hw * .4);
+    const spineX = ax + Math.round(aw / 2);
+    const railY = proxyY + head / 2;
+    edge('native', bend(fw, directCy, jx, railY, 12), nativeOn, 'native');
+    port(fw, directCy, nativeOn, 'native');
+    for (const z of connected) {
+      const from = z.top + z.len;
+      edge('namespace-' + z.n, `M${spineX} ${from}V${from + wireH}`, z.on);
+      addNode(`${z.place}-${z.n}`, z.place, z.cy, [z.n], z.on);
+    }
+    if (connected.length) {
+      edge('vm-host', straight(fw, railY, jx), vmOn);
+      port(fw, railY, vmOn);
+    }
+    edge('common', `M${jx} ${railY}V${jy - 12}Q${jx} ${jy} ${jx - 12} ${jy}H${hx + hw + 104}`, live, 'common');
+    return done();
+  }
+
+  const centers = used.map(k => {
+    const same = connected.filter(z => z.place === k);
+    return (same[0].cy + same[same.length - 1].cy) / 2;
+  });
+  // 两张节点卡片不能叠在一起
+  for (let i = 1; i < centers.length; i++) centers[i] = Math.max(centers[i], centers[i - 1] + nodeH + rowGap);
+  const center = centers.length ? (centers[0] + centers[centers.length - 1]) / 2 : proxyY + head;
+  const art = Math.round(hw * .72);
+  jx = Math.round((fw + hx) / 2);
+  const wanted = Math.min(centers.length ? (directCy + center) / 2 : directCy, Math.max(H, 360) * .46);
+  jy = Math.round(clamp(art * .6 + 8, wanted, Math.max(art * .6 + 8, full - art * .4 - hostText)));
+  hy = Math.round(jy - art * .6);
+
+  // 本机框整体接出一条线，不从某一个账号引出
+  edge('native', bend(fw, directCy, jx, jy), nativeOn, 'native');
+  port(fw, directCy, nativeOn, 'native');
 
   for (const z of groups) {
-    for (const row of z.rows) {
-      const my = row.y + row.h / 2;
-      port(ar, my, row.info.active > 0);
-    }
+    for (const row of z.rows) port(ar, row.y + row.h / 2, row.info.active > 0 && z.on);
     gather(
-      z.rows.map(row => ({ id: 'account-' + row.index, y: row.y + row.h / 2, on: row.info.active > 0 })),
-      ar,
-      z.merge,
-      z.cy,
-      20,
+      z.rows.map(row => ({ id: 'account-' + row.index, y: row.y + row.h / 2, on: row.info.active > 0 && z.on })),
+      ar, z.merge, z.cy, 16,
     );
+    port(end, z.cy, z.on, 'proxy', true);
   }
-  for (const z of groups) port(nsEnd, z.cy, z.on, 'violet', !mini);
-
-  const vmMerge = used.length === 1 ? bus : Math.round(nodeR + (bus - nodeR) * .64);
   const outputs: { id: string; y: number; on: boolean }[] = [];
-  const nodes: LayoutNode[] = [];
   used.forEach((k, idx) => {
     const zs = groups.filter(z => z.place === k);
     const through = zs.some(z => z.on);
     const ty = centers[idx];
-    const join = zs.length > 1 ? nsEnd + (nodeX - nsEnd) * .56 : nodeX;
+    const straightIn = zs.length === 1 && zs[0].cy === ty;
+    const join = straightIn ? nodeX : Math.round(end + (nodeX - end) * .56);
     for (const z of zs) {
-      if (z.merge < nsEnd) edge('group-' + z.n, straight(z.merge, z.cy, nsEnd), z.on);
+      if (z.merge < end) edge('group-' + z.n, straight(z.merge, z.cy, end), z.on);
     }
-    gather(zs.map(z => ({ id: 'namespace-' + z.n, y: z.cy, on: z.on })), nsEnd, join, ty, (join - nsEnd) * .6);
-    if (zs.length > 1) {
-      edge('shared-' + k, straight(join, ty, nodeX), through);
-      port(join, ty, through);
-    }
-    const node = nodeMap.get(k)!;
-    const owners = zs.map(z => z.n);
-    const loc = nodeLocation(node, owners.map(n => view.namespaces[n]));
-    const item: LayoutNode = {
-      node,
-      x: nodeX,
-      y: ty - nodeH / 2,
-      w: nodeW,
-      h: nodeH,
-      cy: ty,
-      owners,
-      through,
-      place: loc.key,
-      country: loc.country,
-      city: loc.city,
-      location: loc.location,
-    };
-    nodes.push(item);
+    gather(zs.map(z => ({ id: 'namespace-' + z.n, y: z.cy, on: z.on })), end, join, ty, 16);
+    if (!straightIn) edge('shared-' + k, straight(join, ty, nodeX), through);
+    if (zs.length > 1) port(join, ty, through);
+    addNode(k, k, ty, zs.map(z => z.n), through);
     port(nodeX, ty, through);
     port(nodeR, ty, through);
     outputs.push({ id: 'node-' + k, y: ty, on: through });
   });
-  gather(outputs, nodeR, vmMerge, center, Math.min(30, (vmMerge - nodeR) * .68));
   if (used.length) {
-    port(bus, center, vmOn, 'violet', true);
-    edge('vm-host', bend(vmMerge, center, jx, jy, Math.min(32, (jx - bus) * .81)), vmOn);
+    const merge = used.length === 1 ? fw : nodeR + 20;
+    gather(outputs, nodeR, merge, center, 16);
+    if (merge < fw) edge('vm-out', straight(merge, center, fw), vmOn);
+    port(fw, center, vmOn, 'proxy', true);
+    edge('vm-host', bend(fw, center, jx, jy), vmOn);
   }
-  port(jx, jy, live, 'wire', true);
-  const destination = hx + hw * .058;
-  edge('common', straight(jx, jy, destination), live, 'wire');
+  port(jx, jy, live, 'common', true);
+  edge('common', straight(jx, jy, Math.round(hx + hw * .06)), live, 'common');
+  return done();
 
-  return {
-    W, H, full, viewport, small, mini, mid, fw, hw, hx, jx, jy, pad, head, titleH, laneGap, nsGap,
-    rowGap, innerPad, padBottom, nativeH, proxyY, rowH, nativeY, aw, ax, ar, nsEnd, nodeX, nodeR,
-    nodeW, nodeH, bus, direct, directGap, directStackH, directCy, nativeOn, nativeActive, nativeTotal: directInfo.length,
-    proxyActive, proxyTotal, vmOn, live, groups, nodes, paths, pins,
-    caption: mini ? '代理' : '代理节点', destination,
-  };
+  function done(): Layout {
+    return {
+      W, full, small, mid, fw, hx, hy, hw, jx, jy, pad, head, titleH, innerPad, nativeH, proxyY, proxyH,
+      aw, ax, ar, nsEnd: end, nodeX, nodeW, nodeH, direct, directCy, nativeOn, nativeActive,
+      nativeTotal: directInfo.length, proxyActive, proxyTotal, vmOn, live, groups, nodes, paths, pins,
+    };
+  }
 }

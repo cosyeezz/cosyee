@@ -49,6 +49,7 @@ import { SessionHeader } from '../ui/header/SessionHeader';
 import { useSessionAccount } from './useSessionAccount';
 import { useFeatures } from '../core/features';
 import { FeatureSection } from '../ui/features/FeatureSection';
+import { NetworkSection } from '../ui/network/NetworkSection';
 import { COSYEE_MCP_SERVER } from '../ui/context/tools';
 import { canUse } from '../engine/EngineDisplay';
 import { EngineResources, EngineSessionPanel } from '../engine/EngineSessionPanel';
@@ -129,6 +130,7 @@ const BrowserPanel = lazyRetry(() => import('../ui/browser/BrowserPanel').then((
 const TerminalPanel = lazyRetry(() => import('../ui/terminal/TerminalPanel').then((m) => ({ default: m.TerminalPanel })), 'terminal-panel');
 const PickerDialog = lazyRetry(() => import('../ui/files/PickerDialog').then((m) => ({ default: m.PickerDialog })), 'picker-dialog');
 const EvolvePanel = lazyRetry(() => import('../ui/evolve/EvolvePanel').then((m) => ({ default: m.EvolvePanel })), 'evolve-panel');
+const NetworkPanel = lazyRetry(() => import('../ui/network/NetworkPanel').then((m) => ({ default: m.NetworkPanel })), 'network-panel');
 const PromptPanel = lazyRetry(() => import('../ui/prompt/PromptPanel').then((m) => ({ default: m.PromptPanel })), 'prompt-panel');
 const PromptBar = lazyRetry(() => import('../ui/prompt/PromptBar').then((m) => ({ default: m.PromptBar })), 'prompt-bar');
 const CheckinPanel = lazyRetry(() => import('../ui/checkin/CheckinPanel'), 'checkin-panel');
@@ -1756,6 +1758,9 @@ export function MainApp() {
   const openEvolve = useCallback((target: string | null = null, tab?: import('../ui/evolve/model').EvolveTab) => {
     setEvolveOpen((prev) => ({ target, tab, nonce: (prev?.nonce ?? 0) + 1 }));
   }, []);
+  const [networkOpen, setNetworkOpen] = useState(false);
+  const openNetwork = useCallback(() => setNetworkOpen(true), []);
+  const closeNetwork = useCallback(() => setNetworkOpen(false), []);
   const toggleEvolve = useCallback(async (enabled: boolean) => {
     try {
       await evolveFeed.setEnabled(enabled);
@@ -3137,6 +3142,10 @@ export function MainApp() {
     ) || undefined,
     [features, featureError, featureBusy, saveFeature, reloadFeatures],
   );
+  const networkSection = useMemo(
+    () => <NetworkSection onOpen={openNetwork} />,
+    [openNetwork],
+  );
   const { error: engineError, missing: engineMissing, loading: engineLoading } = engineSession;
   // 旧快照已列出 MCP 时不重复列
   const showEngineMcp = !!overlayUsage && !overlayUsage.mcpServers?.some((s) => s.name !== COSYEE_MCP_SERVER);
@@ -4450,6 +4459,7 @@ export function MainApp() {
               toolDraft={ctxToolDraft}
               evolve={ctxEvolve}
               featureSection={featureSection}
+              networkSection={networkSection}
               enginePanel={enginePanel}
               resourcePanel={resourcePanel}
             />
@@ -4572,6 +4582,11 @@ export function MainApp() {
             onJumpSession={jumpToSession}
             onStartInNewSession={startInNewSession}
           />
+        </Suspense>
+      )}
+      {networkOpen && (
+        <Suspense fallback={null}>
+          <NetworkPanel onClose={closeNetwork} />
         </Suspense>
       )}
       {serverAnchor && (

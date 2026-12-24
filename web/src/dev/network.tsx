@@ -4,18 +4,23 @@
 // / blocked（网关起不来，已阻断全部外网）
 // / kernel（内置内核：两条订阅、节点延迟）/ kernel-new（还没有订阅，点「内置内核」先展开导入框）。
 // 分流规则：&rules=ok（默认，三集已下载）/ empty（从未下载）/ updating（下载中）/ err（上次更新失败）。
-// 网络拓扑：&net=topology&topo=ok（默认）/ empty（没有节点）/ many（200 个节点、超长名称、共用登录、换节点会弹确认）/ loading / err；默认打开配置页，点“拓扑图”切换；本机模式下的虚拟机：missing / nowsl / restart / installing / partial / fault / native（已装好）。只读展示，操作一律回失败。
+// 虚拟机与网络窗口：&net=topology&topo=ok（默认）/ empty / many / loading / err / 404；
+//   本机模式：missing / nowsl / restart / installing / partial / fault / native；
+//   虚拟机模式：vm-running / vm-stopped / vm-starting / vm-installing / vm-fault / vm-missing。
+// 右侧栏小节：&net=section&topo=<同上>，在 340px 宽容器里渲染 NetworkSection，点“打开”可打开独立窗口。
 // 泄露监控：&leak=on（默认，有直连事件与上次自检结果）/ none（无事件、无自检）/ err（辅助进程起不来）。
 import { useState } from 'react';
-import type { NetworkStatus, ProxyKernelView, ProxyMonitorView, ProxyNodeView, ProxyRulesView, ProxySelfCheckResult, ProxySettings, ProxyStatus, TopologyView } from '@cosyee/shared';
-import { NetworkTopology } from '../ui/evolve/topology/NetworkTopology';
-import { EvolvePanel } from '../ui/evolve/EvolvePanel';
+import type { NetworkStatus, ProxyKernelView, ProxyMonitorView, ProxyNodeView, ProxyRulesView, ProxySelfCheckResult, ProxySettings, ProxyStatus } from '@cosyee/shared';
 import { NetworkTab } from '../ui/evolve/NetworkTab';
 import { ProxySection } from '../ui/evolve/ProxySection';
-import { SegmentedControl } from '../ui/kit';
+import { NetworkPanel } from '../ui/network/NetworkPanel';
+import { NetworkSection } from '../ui/network/NetworkSection';
+import { Button, SegmentedControl } from '../ui/kit';
 import { NET_TAB, NET_TAB_LABEL, type NetTab } from '../ui/evolve/model';
+import { topologyFetch } from './topologyMock';
 import '../styles/tokens.css';
 import '../ui/kit/kit.css';
+import '../ui/context/ContextPanel.css';
 import '../ui/evolve/EvolvePanel.css';
 import '../ui/evolve/EvolveTabs.css';
 import '../ui/files/files.css';
@@ -124,7 +129,7 @@ const leakEvents: ProxyMonitorView['events'] = leakCase === 'on'
     { id: 'e4', kind: 'claude-main', cmd: 'claude', pid: 5520, name: 'curl.exe', chain: ['node.exe', 'claude.exe', 'bash.exe', 'curl.exe'], remote: '198.18.0.12', remotePort: 443, state: 'ESTABLISHED', firstAt: Date.now() - 120_000, lastAt: Date.now() - 60_000, count: 2 },
   ]
   : [];
-if (leakEvents.length) leakEvents.push({ ...leakEvents[0], id: 'e5', handled: 'ignore', handledAt: Date.now() });
+if (leakEvents.length) leakEvents.push({ ...leakEvents[0]!, id: 'e5', handled: 'ignore', handledAt: Date.now() });
 let monitorView: ProxyMonitorView = {
   enabled: true, running: leakCase !== 'err', method: 'poll', platform: 'win32', intervalMs: 2000,
   lastScanAt: Date.now() - 1500, scanMs: leakCase === 'err' ? null : 38, trackedPids: 41,
@@ -160,93 +165,17 @@ const rulesView = (): ProxyRulesView => ({
   ...(rulesCase === 'ok' || rulesCase === 'err' ? { via: '网关' } : {}),
 });
 
-const topologyCase = new URLSearchParams(location.search).get('topo') ?? 'ok';
-const topologyExit = { ip: '203.0.113.24', country: 'JP', city: '东京', org: 'Example Net', checkedAt: Date.now() - 90_000 };
-const topologyView: TopologyView = {
-  machine: 'local', version: 3,
-  vm: { kind: 'wsl2', state: 'running', version: '1.0.0', diskBytes: 2.1e9, memoryBytes: 6.4e8 },
-  namespaces: [
-    { id: 'work', name: '工作', nodeId: 'tokyo', state: 'ok', exit: topologyExit },
-    { id: 'research', name: '海外资料检索与长期归档', nodeId: 'us', state: 'blocked', reason: '节点连接超时' },
-    { id: 'spare', name: '备用', nodeId: null, state: 'idle' },
-  ],
-  nodes: [
-    { id: 'tokyo', name: '东京 01', protocol: 'vless', address: 'tokyo.example.net:443', source: 'subscription', subscriptionId: 'sub', region: 'JP', state: 'ok', latencyMs: 86, exit: topologyExit, checkedAt: Date.now() - 90_000 },
-    { id: 'us', name: '洛杉矶 03 · 家庭宽带', protocol: 'trojan', address: 'us.example.net:443', source: 'subscription', subscriptionId: 'sub', region: 'US', state: 'failed', latencyMs: null, checkedAt: Date.now() - 30_000, error: '连接超时' },
-    { id: 'own', name: '自建', protocol: 'socks5', address: 'own.example.net:1080', source: 'manual', state: 'unknown' },
-  ],
-  subscriptions: [{ id: 'sub', name: '示例订阅', nodeCount: 2, updatedAt: Date.now() - 3_600_000, usedBytes: 4.2e10, totalBytes: 2e11 }],
-  members: [
-    { member: { kind: 'account', type: 'claude', accountId: 'demo-a' }, label: '演示账号 A', groupLabel: 'Claude', icon: 'claude', namespaceId: 'work', active: 2 },
-    { member: { kind: 'account', type: 'codex', accountId: 'demo-b' }, label: '演示账号 B', groupLabel: 'Codex', icon: 'codex', namespaceId: 'research', active: 0 },
-    { member: { kind: 'account', type: 'pi', accountId: 'demo-c' }, label: '演示账号 C', groupLabel: 'Pi', icon: 'pi', namespaceId: null, active: 0 },
-    { member: { kind: 'browser', profileId: 'default' }, label: '默认浏览器', groupLabel: '内置浏览器', namespaceId: null, active: 1 },
-    { member: { kind: 'account', type: 'agy', accountId: 'demo-d' }, label: '演示账号 D', groupLabel: 'Agy', icon: 'agy', namespaceId: null, locked: '虚拟机里还不能运行', unsupported: '虚拟机里还不能运行', active: 0 },
-  ],
-  importable: { nodes: 0, subscriptions: 0 },
-};
-if (topologyCase === 'empty') Object.assign(topologyView, { namespaces: [], nodes: [], subscriptions: [], members: topologyView.members.map((m) => ({ ...m, namespaceId: null })) });
-
-if (topologyCase === 'many') {
-  const places = ['JP', 'US', 'SG', 'HK', 'DE', 'KR'];
-  const names = ['东京', '洛杉矶', '新加坡', '香港', '法兰克福', '首尔'];
-  const extra = Array.from({ length: 200 }, (_, i): TopologyView['nodes'][number] => {
-    const country = places[i % 6], state = i % 9 === 4 ? 'failed' : i % 4 === 3 ? 'unknown' : 'ok';
-    return {
-      id: `many-${i}`, name: `${names[i % 6]} ${String(i + 1).padStart(3, '0')}${i % 17 === 5 ? ' · 家庭宽带 · 适合长时间会话 · 低倍率 · 备用线路' : ''}`,
-      protocol: 'vless', address: `n${i}.example.net:443`, source: 'subscription', subscriptionId: i < 120 ? 'sub' : 'sub2', state,
-      latencyMs: state === 'ok' ? 40 + (i * 37) % 900 : null, ...(state === 'failed' ? { error: '连接超时' } : {}),
-      ...(state === 'ok' ? { exit: { ip: '203.0.113.9', country, checkedAt: Date.now() } } : {}),
-    };
-  });
-  const shared = [{ kind: 'account' as const, type: 'pi', accountId: 'demo-e' }, { kind: 'account' as const, type: 'pi', accountId: 'demo-c' }];
-  topologyView.nodes.push(...extra);
-  topologyView.subscriptions.push({ id: 'sub2', name: '备用机场名称比较长的订阅用来检查截断', nodeCount: 80, updatedAt: Date.now() - 3 * 86_400_000, error: '更新失败：订阅服务器返回 503' });
-  topologyView.members.push({ member: shared[0], label: '一个名称特别长的演示账号用来检查窄屏下的截断', groupLabel: 'Pi', icon: 'pi', namespaceId: 'work', linked: [shared[1]], active: 3 });
-  topologyView.members[2] = { ...topologyView.members[2], namespaceId: 'work', linked: [shared[0]] };
-  topologyView.importable = { nodes: 3, subscriptions: 1 };
-}
-
-// 虚拟机安装的各种状态，都在本机模式下。
-const vmCases: Record<string, TopologyView['vm']> = {
-  missing: { kind: 'wsl2', state: 'missing' },
-  nowsl: { kind: 'wsl2', state: 'missing', needs: 'wsl', reason: '需要先安装 Windows 的 WSL 组件' },
-  restart: { kind: 'wsl2', state: 'missing', needs: 'restart', reason: 'WSL 组件已安装，需要重启电脑，重启后回到这里继续' },
-  installing: { kind: 'wsl2', state: 'installing', progress: 0.42, reason: 'Ubuntu 下载中' },
-  partial: { kind: 'wsl2', state: 'stopped', diskBytes: 1.2e9, reason: '上次安装没有完成' },
-  fault: { kind: 'wsl2', state: 'fault', reason: '已取消管理员确认，WSL 组件没有安装' },
-  native: { kind: 'wsl2', state: 'stopped', version: '1.0.0', diskBytes: 2.1e9 },
-};
-if (vmCases[topologyCase]) Object.assign(topologyView, {
-  readOnly: true, hostName: 'demo-pc', vm: vmCases[topologyCase], namespaces: [],
-  members: topologyView.members.map((m) => ({ ...m, namespaceId: null })),
-});
-
 const realFetch = window.fetch.bind(window);
 window.fetch = async (input, init) => {
   const url = String(input instanceof Request ? input.url : input);
+  const topo = topologyFetch(url, init);
+  if (topo) return topo;
   const json = (v: unknown) => new Response(JSON.stringify(v), { status: 200, headers: { 'content-type': 'application/json' } });
-  if (url.includes('/api/engine/topology') || url.includes('/api/engine/vm')) {
-    if (topologyCase === 'loading') return new Promise<Response>(() => {});
-    if (topologyCase === 'many' && url.includes('preview')) return json({
-      token: 'demo', moves: [
-        { member: topologyView.members[2].member, label: '演示账号 C', from: 'work', to: null },
-        { member: topologyView.members.at(-1)!.member, label: topologyView.members.at(-1)!.label, from: 'work', to: null, linked: true },
-      ],
-      sessions: [{ effect: 'stop', sessionId: 's1', title: '重构登录流程', kind: 'cli', type: 'pi', accountId: 'demo-e', running: true }],
-      browsers: [], warnings: ['切换期间会话会中断'],
-    });
-    if (topologyCase === 'err' || init?.method === 'POST') {
-      return Response.json({ error: { code: 'INTERNAL', message: topologyCase === 'err' ? '服务暂不可用' : '预览页不执行操作', retryable: true } }, { status: 503 });
-    }
-    return json(topologyView);
-  }
   if (url.includes('/api/proxy/settings')) {
     if (init?.method === 'POST') {
       const prev = proxySettings;
       proxySettings = { ...proxySettings, ...(JSON.parse(String(init.body)) as Partial<ProxySettings>) };
       if (proxySettings.mode !== 'off') proxySettings.lastMode = proxySettings.mode;
-      // 与服务端一致：命中直连列表（域名或 /32、/128）的直连记录不再显示
       const s = proxySettings;
       monitorView = { ...monitorView, events: monitorView.events.filter((e) => !(e.host && s.directDomains.includes(e.host)) && !s.directCidrs.some((c) => c.split('/')[0] === e.remote)) };
       return json({ settings: proxySettings, status: proxyStatus(), restartRequired: prev.mode !== proxySettings.mode });
@@ -314,30 +243,50 @@ window.fetch = async (input, init) => {
   return realFetch(input, init);
 };
 
-/** &panel=1：放进真正的面板里看，点菜单、选节点不能把面板关掉 */
-function InPanel() {
+function TopologyPreview() {
   const [open, setOpen] = useState(true);
-  if (!open) return <p id="panel-closed">面板已关闭</p>;
-  return <EvolvePanel summary={null} rev={0} focusTarget={null} initialTab="network" onClose={() => setOpen(false)} onJumpSession={() => false} onStartInNewSession={() => undefined} />;
+  return (
+    <div style={{ padding: 16 }}>
+      <Button size="sm" onClick={() => setOpen(true)}>重新打开</Button>
+      {open && <NetworkPanel onClose={() => setOpen(false)} />}
+    </div>
+  );
+}
+
+function SectionPreview() {
+  const [open, setOpen] = useState(false);
+  return (
+    <div style={{ width: 340, padding: 12, background: 'var(--bg-sidebar)', minHeight: '100dvh' }}>
+      <div className="cz-ctx__fgroup cz-ctx__fgroup--global" role="group" aria-label="全局设置">
+        <p className="cz-ctx__fgroup-label" aria-hidden="true">全局设置</p>
+        <div className="cz-ctx__prefs">
+          <NetworkSection onOpen={() => setOpen(true)} />
+        </div>
+      </div>
+      {open && <NetworkPanel onClose={() => setOpen(false)} />}
+    </div>
+  );
 }
 
 export default function NetworkDev() {
-  return new URLSearchParams(location.search).has('panel') ? <InPanel /> : <Sections />;
+  const net = new URLSearchParams(location.search).get('net');
+  if (net === 'topology') return <TopologyPreview />;
+  if (net === 'section') return <SectionPreview />;
+  return <Sections />;
 }
 
 function Sections() {
   const [msg, setMsg] = useState('');
   const [tab, setTab] = useState<NetTab>(() => NET_TAB.find((t) => t === new URLSearchParams(location.search).get('net')) ?? 'proxy');
   return (
-    <div style={tab === 'topology' ? { display: 'flex', flexDirection: 'column', height: '100dvh' } : { padding: 16, maxWidth: 760 }} className="cz-evolve-dev-network">
+    <div style={{ padding: 16, maxWidth: 760 }} className="cz-evolve-dev-network">
       <div className="cz-evolve-subbar">
         <SegmentedControl size="sm" aria-label="网络子页" value={tab} onChange={setTab} items={NET_TAB.map((t) => ({ value: t, label: NET_TAB_LABEL[t] }))} />
       </div>
-      <NetworkTopology active={tab === 'topology'} />
       {tab === 'proxy'
         ? <ProxySection active kick={0} onNotice={setMsg} onOptimize={(t) => setMsg(`优化：${t.split('\n')[0]}`)} />
-        : tab === 'tailscale' && <NetworkTab active kick={0} onNotice={setMsg} onFix={() => undefined} />}
-      {tab !== 'topology' && msg && <div style={{ marginTop: 12, fontSize: 12 }}>{msg}</div>}
+        : <NetworkTab active kick={0} onNotice={setMsg} onFix={() => undefined} />}
+      {msg && <div style={{ marginTop: 12, fontSize: 12 }}>{msg}</div>}
       {tab === 'proxy' && <ProxyLeakNotice onOptimize={(t) => setMsg(`AI：${t.split('\n')[0]}`)} onOpen={() => setMsg('查看代理页')} onNotice={setMsg} />}
     </div>
   );

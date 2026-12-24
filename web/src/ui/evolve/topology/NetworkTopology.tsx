@@ -1,38 +1,34 @@
 import {
-  Fragment, useCallback, useEffect, useId, useLayoutEffect, useRef, useState, useSyncExternalStore,
-  type CSSProperties, type KeyboardEvent as ReactKeyboardEvent,
-  type MouseEvent as ReactMouseEvent, type PointerEvent as ReactPointerEvent, type SyntheticEvent,
+  useCallback, useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore,
+  type CSSProperties, type KeyboardEvent as ReactKeyboardEvent, type MouseEvent as ReactMouseEvent,
+  type PointerEvent as ReactPointerEvent, type ReactNode, type SyntheticEvent,
 } from 'react';
 import {
   topologyMemberKey,
   type TopologyChange, type TopologyMemberInfo, type TopologyNamespace, type TopologyNode,
   type TopologySubscription, type TopologyView,
 } from '@cosyee/shared';
-import { TopologyModel, namespaceName, requiresReview, type Review, type VmAction } from './topology';
+import { TopologyModel, namespaceName, plainText, requiresReview, vmSessions, type Review, type VmAction } from './topology';
+import { AppLogo, Computer, Flag, ProtoIcon } from './art';
 import {
-  AppLogo, CityArt, Computer, Flag, LinuxIcon, ProtoIcon,
-} from './art';
-import {
-  buildLayout, engineTypes, groupKeyOf, groupLabelOf, isBrowser,
-  type Layout, type LayoutGroup, type LayoutMember, type LayoutNode,
+  buildLayout, engineTypes, groupLabelOf, isBrowser,
+  type LayoutGroup, type LayoutMember, type LayoutNode,
 } from './layout';
 import {
-  EditorContent, editorTitle, ManageContent, MenuContent, PickContent, ReviewContent, VmContent,
-  namespaceNodeText, namespaceStateText, vmCapsuleText, vmStateLabel,
-  vmUnavailable, vmUnavailableReason, type EditorSpec, type MenuChoice, type MenuSpec,
+  EditorContent, editorTitle, PickContent, ReviewContent, VmContent,
+  namespaceNodeText, namespaceStateText, nodeUsage, type EditorSpec,
 } from './dialogs';
+import { AddNodeDialog } from './AddNodeDialog';
 import { ConfigPage, vmStatus } from './ConfigPage';
-import { Button, SegmentedControl, StatusDot } from '../../kit';
+import { AnchorPanel, ChoiceList, NodeList } from './NodePicker';
+import {
+  Button, DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuSeparator, DropdownMenuTrigger,
+  IconButton, StatusDot, Switch,
+} from '../../kit';
+import { Icon } from '../../icons/Icon';
 import { useDismiss } from '../../sidebar/useDismiss';
 import './network-topology.css';
 import './config-page.css';
-
-type Tab = 'config' | 'graph';
-const TAB_KEY = 'cosyee.topology.tab';
-
-function savedTab(): Tab {
-  try { return localStorage.getItem(TAB_KEY) === 'graph' ? 'graph' : 'config'; } catch { return 'config'; }
-}
 
 type FlowMode = 'checking' | 'auto' | 'review' | 'replaying' | 'confirming';
 
@@ -42,21 +38,31 @@ interface FlowState {
   mode: FlowMode;
 }
 
+/** 居中的弹窗 */
 type UiDialog =
-  | { kind: 'menu'; menu: MenuSpec }
-  | { kind: 'pick'; nsIndex: number; groupKey: string; groupLabel: string }
-  | { kind: 'editor'; editor: EditorSpec; returnToManage?: boolean }
-  | { kind: 'manage' }
+  | { kind: 'pick'; nsId: string; groupKey?: string; groupLabel?: string }
+  | { kind: 'editor'; editor: EditorSpec }
   | { kind: 'vm' };
 
+/** 锚在触发元素旁边的选择面板 */
+type Pop = { anchor: HTMLElement } & (
+  | { kind: 'move'; member: string }
+  | { kind: 'owners'; nodeId: string }
+  | { kind: 'node'; nsId: string }
+);
+
 interface DragView {
-  started: boolean;
   kind: 'wire' | 'account';
-  targetKeys: string[];
-  overKey: string | null;
-  ghostText?: string;
-  ghostX?: number;
-  ghostY?: number;
+  /** 正在拖的账号 */
+  member?: string;
+  /** 能放下的分组 id 或节点 id */
+  over?: string;
+  /** 指到了不能放的那个框 */
+  denied?: 'native' | 'proxy';
+  text?: string;
+  note?: string;
+  x: number;
+  y: number;
   wireD?: string;
 }
 
@@ -64,21 +70,18 @@ interface DragSession {
   source: HTMLElement;
   pointer: number;
   kind: 'wire' | 'account';
-  i: number;
-  targets: HTMLElement[];
-  targetKeys: string[];
+  /** 账号的成员键，或接线的分组 id */
+  id: string;
+  /** 不能拖的原因，动起来才提示 */
+  blocked?: string;
   x: number;
   y: number;
-  sx: number;
-  sy: number;
-  top: number;
-  bottom: number;
-  left: number;
   started: boolean;
-  over: HTMLElement | null;
-  event?: PointerEvent;
+  dirty: boolean;
+  over?: string;
 }
 
+const CROSS_VM = '跨虚拟机要重新登录，请点它再选分组';
 const clamp = (min: number, value: number, max: number) => Math.max(min, Math.min(max, value));
 
 function raf(cb: FrameRequestCallback) {
@@ -96,29 +99,18 @@ function safeId(value: string) {
 }
 
 function uiDialogKey(ui: UiDialog) {
-  switch (ui.kind) {
-    case 'menu': return `menu:${ui.menu.title}:${ui.menu.choices.map(c => c.key).join(',')}`;
-    case 'pick': return `pick:${ui.nsIndex}:${ui.groupKey}`;
-    case 'editor': {
-      const e = ui.editor;
-      const id = e.kind === 'namespace.rename' ? e.ns.id
-        : e.kind === 'node.rename' || e.kind === 'node.remove' ? e.node.id
-          : e.kind === 'subscription.remove' ? e.sub.id : '';
-      return `editor:${e.kind}:${id}`;
-    }
-    case 'manage': return 'manage';
-    case 'vm': return 'vm';
-  }
+  if (ui.kind === 'vm') return 'vm';
+  if (ui.kind === 'pick') return `pick:${ui.nsId}:${ui.groupKey ?? ''}`;
+  const e = ui.editor;
+  const id = e.kind === 'namespace.rename' ? e.ns.id
+    : e.kind === 'node.rename' || e.kind === 'node.remove' ? e.node.id
+      : e.kind === 'subscription.remove' ? e.sub.id : '';
+  return `editor:${e.kind}:${id}`;
 }
 
 function dialogTitleFor(ui: UiDialog) {
-  switch (ui.kind) {
-    case 'menu': return ui.menu.title;
-    case 'pick': return `选择账号 · ${ui.groupLabel}`;
-    case 'editor': return editorTitle(ui.editor);
-    case 'manage': return '接线管理';
-    case 'vm': return 'Linux 虚拟机';
-  }
+  if (ui.kind === 'vm') return '虚拟机';
+  return ui.kind === 'pick' ? `选择${ui.groupLabel ? ` ${ui.groupLabel} ` : ''}账号` : editorTitle(ui.editor);
 }
 
 function memberProps(info: TopologyMemberInfo) {
@@ -131,27 +123,31 @@ function memberProps(info: TopologyMemberInfo) {
 }
 
 function boxStyle(x: number, y: number, w?: number, h?: number): CSSProperties {
-  return {
-    position: 'absolute', left: x, top: y,
-    ...(w != null ? { width: w } : {}),
-    ...(h != null ? { height: h } : {}),
-  };
+  return { left: x, top: y, width: w, height: h };
 }
+
+const hits = (b: DOMRect, x: number, y: number, slack = 0) =>
+  x >= b.left - slack && x <= b.right + slack && y >= b.top - slack && y <= b.bottom + slack;
 
 export function NetworkTopology({ active }: { active: boolean }) {
   const [model] = useState(() => new TopologyModel());
   const snapshot = useSyncExternalStore(model.subscribe, model.snapshot);
-  const view = snapshot.view;
-  const review = snapshot.review;
-  const busy = snapshot.busy;
-  const error = snapshot.error;
+  const { view, review, busy, error } = snapshot;
 
-  const [tab, setTab] = useState<Tab>(savedTab);
-  const plain = tab === 'config';
-  const switchTab = (next: Tab) => {
-    setTab(next);
-    try { localStorage.setItem(TAB_KEY, next); } catch { /* 存不下就只在本次有效 */ }
-  };
+  // 默认看图，点齿轮才进配置页
+  const [page, setPage] = useState<'graph' | 'config'>('graph');
+  const config = page === 'config';
+  const gearRef = useRef<HTMLButtonElement>(null);
+  const backRef = useRef<HTMLButtonElement>(null);
+  const shownPage = useRef(page);
+  useLayoutEffect(() => {
+    if (shownPage.current === page) return;
+    shownPage.current = page;
+    (page === 'config' ? backRef : gearRef).current?.focus({ preventScroll: true });
+  }, [page]);
+  const rootRef = useRef<HTMLDivElement>(null);
+  // 配置页算一层：Esc 先回到图。点窗口外面仍由外层窗口自己处理。
+  useDismiss(active && config, rootRef, () => setPage('graph'), { ignore: '*' });
 
   const [activated, setActivated] = useState(active);
   useEffect(() => {
@@ -168,60 +164,27 @@ export function NetworkTopology({ active }: { active: boolean }) {
     return () => { mountedRef.current = false; };
   }, []);
 
-  // ---- metrics / reflow ----
+  // ---- 画布尺寸 ----
+  const canvasRef = useRef<HTMLDivElement>(null);
   const graphRef = useRef<HTMLElement>(null);
-  const fallbackViewport = typeof window !== 'undefined' && window.innerWidth ? window.innerWidth : 1024;
-  const [metrics, setMetrics] = useState({ width: 0, height: 0, viewport: fallbackViewport });
+  const [size, setSize] = useState({ width: 0, height: 0 });
   const viewRef = useRef<TopologyView | undefined>(view);
   viewRef.current = view;
   const measure = useCallback(() => {
-    const g = graphRef.current;
-    if (!g) return;
-    if (!g.clientWidth && !g.clientHeight) return;
-    const prevHeight = g.style.height;
-    g.style.height = '';
-    const width = g.clientWidth;
-    const height = g.clientHeight;
-    g.style.height = prevHeight;
-    const viewport = window.innerWidth || width || fallbackViewport;
-    setMetrics(prev => (prev.width === width && prev.height === height && prev.viewport === viewport
-      ? prev : { width, height, viewport }));
-  }, [fallbackViewport]);
+    const canvas = canvasRef.current;
+    const width = graphRef.current?.clientWidth;
+    if (!canvas || !width) return;
+    const height = canvas.clientHeight;
+    setSize(prev => (prev.width === width && prev.height === height ? prev : { width, height }));
+  }, []);
   useLayoutEffect(() => {
-    if (activated) measure();
-  }, [activated, active, tab, measure]);
+    if (activated && active && !config) measure();
+  }, [activated, active, config, measure]);
   useEffect(() => {
-    if (!activated) return;
-    let frame = 0;
-    const onResize = () => {
-      caf(frame);
-      frame = raf(() => measure());
-    };
-    window.addEventListener('resize', onResize);
-    return () => {
-      window.removeEventListener('resize', onResize);
-      caf(frame);
-    };
-  }, [activated, measure]);
-  useEffect(() => {
-    if (!activated || view || !active) return;
-    measure();
-  }, [activated, view, active, measure]);
-  useEffect(() => {
-    if (!activated || typeof ResizeObserver === 'undefined') return;
-    const g = graphRef.current;
-    if (!g) return;
-    let last = g.clientWidth;
-    const observer = new ResizeObserver(() => {
-      const node = graphRef.current;
-      if (!node) return;
-      const width = node.clientWidth;
-      if (width > 0 && Math.abs(width - last) > 1) {
-        last = width;
-        measure();
-      }
-    });
-    observer.observe(g);
+    const canvas = canvasRef.current;
+    if (!activated || !canvas || typeof ResizeObserver === 'undefined') return;
+    const observer = new ResizeObserver(measure);
+    observer.observe(canvas);
     return () => observer.disconnect();
   }, [activated, measure]);
 
@@ -286,10 +249,17 @@ export function NetworkTopology({ active }: { active: boolean }) {
     void autoApply(f);
   }, [model, setFlowState, autoApply]);
 
+  /** 从菜单或选择框里触发时，那个按钮这时还是展开的，弹窗关掉后焦点要还给它 */
+  const rememberTrigger = useCallback(() => {
+    const trigger = rootRef.current?.querySelector<HTMLElement>('[aria-haspopup][aria-expanded="true"]');
+    if (trigger) previousFocusRef.current = trigger;
+  }, []);
+
   const submitChanges = useCallback(async (changes: TopologyChange[], message: string) => {
     if (!changes.length) return;
     const current = model.snapshot();
     if (!current.view || current.busy) return;
+    rememberTrigger();
     const f: FlowState = { changes, message, mode: 'checking' };
     setFlowState(f);
     const returned = await model.previewMany(changes);
@@ -330,21 +300,23 @@ export function NetworkTopology({ active }: { active: boolean }) {
     setFlowState(null);
   }, [model, setFlowState]);
 
-  // ---- local engine type boxes ----
+  // ---- 图上临时加出来、还没选账号的类型 ----
   const [localTypes, setLocalTypes] = useState<Record<string, string[]>>({});
 
-  // ---- dialogs ----
+  // ---- 弹窗 ----
   const [uiDialog, setUiDialog] = useState<UiDialog | null>(null);
+  const [pop, setPop] = useState<Pop | null>(null);
+  const total = view ? view.nodes.length + view.subscriptions.length : 0;
+  const [adding, setAdding] = useState<number | null>(null);
+  useEffect(() => {
+    if (adding !== null && total > adding) setAdding(null);
+  }, [adding, total]);
   const dialogRef = useRef<HTMLDialogElement>(null);
   const previousFocusRef = useRef<HTMLElement | null>(null);
-  const menuAnchorRef = useRef<HTMLElement | null>(null);
-  const ghostRef = useRef<HTMLDivElement>(null);
-  const trailId = 'trail' + useId().replace(/[^a-zA-Z0-9_-]/g, '');
   const showReview = !!view && !!review && !!flow &&
     (flow.mode === 'review' || flow.mode === 'replaying' || flow.mode === 'confirming');
   const activeKey = showReview ? 'review' : uiDialog ? uiDialogKey(uiDialog) : '';
-  const dialogPop = !showReview && uiDialog?.kind === 'menu';
-  const dialogTitle = showReview && review ? review.title : uiDialog ? dialogTitleFor(uiDialog) : '';
+  const dialogTitle = showReview && review ? plainText(review.title) : uiDialog ? dialogTitleFor(uiDialog) : '';
 
   const closeActiveDialog = useCallback(() => {
     const f = flowRef.current;
@@ -357,37 +329,19 @@ export function NetworkTopology({ active }: { active: boolean }) {
   // 原生弹窗自己处理 Esc；登记成一层，同一次按键才不会把外层窗口一起关掉
   useDismiss(!!activeKey, dialogRef, closeActiveDialog, { escOnly: true });
 
-  const positionMenu = useCallback(() => {
-    const d = dialogRef.current;
-    const anchor = menuAnchorRef.current;
-    if (!d || !d.open || !d.classList.contains('pop') || !anchor) return;
-    const a = anchor.getBoundingClientRect();
-    const w = d.offsetWidth;
-    const h = d.offsetHeight;
-    const x = clamp(9, a.left, window.innerWidth - w - 9);
-    const y = a.bottom + h + 16 < window.innerHeight ? a.bottom + 7 : a.top - h - 7;
-    d.style.left = `${x}px`;
-    d.style.top = `${clamp(8, y, window.innerHeight - h - 8)}px`;
-  }, []);
-
   const lastDialogKey = useRef('');
   useLayoutEffect(() => {
     const d = dialogRef.current;
     if (!d) return;
     if (!activeKey) {
-      if (d.open) {
-        if (typeof d.close === 'function') {
-          try { d.close(); } catch { d.removeAttribute('open'); }
-        } else d.removeAttribute('open');
+      if (d.open && typeof d.close === 'function') {
+        try { d.close(); } catch { /* 下面直接去掉 open */ }
       }
       d.removeAttribute('open');
-      d.removeAttribute('style');
       lastDialogKey.current = '';
       const prev = previousFocusRef.current;
       previousFocusRef.current = null;
-      if (prev && prev.isConnected) {
-        try { prev.focus({ preventScroll: true }); } catch { /* ignore */ }
-      }
+      if (prev?.isConnected) prev.focus({ preventScroll: true });
       return;
     }
     if (!d.open) {
@@ -397,134 +351,35 @@ export function NetworkTopology({ active }: { active: boolean }) {
     }
     if (lastDialogKey.current !== activeKey) {
       lastDialogKey.current = activeKey;
-      if (dialogPop) {
-        positionMenu();
-        const target = d.querySelector<HTMLElement>('[aria-pressed="true"]') || d.querySelector<HTMLElement>('.choice');
-        target?.focus({ preventScroll: true });
-      } else if (uiDialog?.kind === 'editor' || uiDialog?.kind === 'pick') {
-        const target = d.querySelector<HTMLElement>('input,.ntc-select') || d.querySelector<HTMLElement>('.choice');
-        target?.focus({ preventScroll: true });
-      } else {
-        const target = d.querySelector<HTMLElement>('[aria-pressed="true"], .settings input');
-        if (target) target.focus({ preventScroll: true });
+      if (uiDialog?.kind === 'editor' || uiDialog?.kind === 'pick') {
+        d.querySelector<HTMLElement>('input:not(:disabled),.ntc-select')?.focus({ preventScroll: true });
       }
     }
-  }, [activeKey, dialogPop, positionMenu, uiDialog?.kind]);
+  }, [activeKey, uiDialog?.kind]);
 
-  useEffect(() => {
-    if (!dialogPop) return;
-    const onScroll = () => positionMenu();
-    const onResize = () => positionMenu();
-    window.addEventListener('scroll', onScroll, { passive: true });
-    window.addEventListener('resize', onResize);
-    return () => {
-      window.removeEventListener('scroll', onScroll);
-      window.removeEventListener('resize', onResize);
-    };
-  }, [dialogPop, activeKey, positionMenu]);
-
-  const openMenu = useCallback((anchor: HTMLElement | null, title: string, choices: MenuChoice[], keepPrevious = false) => {
+  const openDialog = useCallback((next: UiDialog, anchor?: HTMLElement | null) => {
     clearToast();
-    if (anchor && !keepPrevious) {
-      menuAnchorRef.current = anchor;
-      previousFocusRef.current = anchor;
-    }
-    setUiDialog({ kind: 'menu', menu: { title, choices } });
-  }, [clearToast]);
-
-  const openPick = useCallback((nsIndex: number, groupKey: string, groupLabel: string, anchor: HTMLElement) => {
+    setPop(null);
+    if (anchor) previousFocusRef.current = anchor;
+    else rememberTrigger();
+    setUiDialog(next);
+  }, [clearToast, rememberTrigger]);
+  const openEditor = useCallback((editor: EditorSpec, anchor?: HTMLElement | null) => {
+    openDialog({ kind: 'editor', editor }, anchor);
+  }, [openDialog]);
+  const openVm = useCallback((anchor: HTMLElement) => openDialog({ kind: 'vm' }, anchor), [openDialog]);
+  const openPop = (next: Pop) => {
     clearToast();
-    menuAnchorRef.current = null;
-    previousFocusRef.current = anchor;
-    setUiDialog({ kind: 'pick', nsIndex, groupKey, groupLabel });
-  }, [clearToast]);
+    previousFocusRef.current = next.anchor;
+    setPop(next);
+  };
 
-  const openEditor = useCallback((editor: EditorSpec, anchor?: HTMLElement | null, returnToManage = false) => {
-    clearToast();
-    if (!returnToManage) {
-      if (anchor) previousFocusRef.current = anchor;
-      menuAnchorRef.current = null;
-    }
-    setUiDialog({ kind: 'editor', editor, returnToManage });
-  }, [clearToast]);
-
-  const openManage = useCallback((anchor: HTMLElement) => {
-    clearToast();
-    menuAnchorRef.current = null;
-    previousFocusRef.current = anchor;
-    setUiDialog({ kind: 'manage' });
-  }, [clearToast]);
-
-  const openVm = useCallback((anchor: HTMLElement) => {
-    clearToast();
-    menuAnchorRef.current = null;
-    previousFocusRef.current = anchor;
-    setUiDialog({ kind: 'vm' });
-  }, [clearToast]);
-
-  const openProxyMenu = useCallback((nsIndex: number, anchor: HTMLElement | null, keepPrevious = false) => {
-    const current = model.snapshot().view;
-    if (!current) return;
-    const ns = current.namespaces[nsIndex];
-    if (!ns) return;
-    const choices: MenuChoice[] = [{
-      key: 'none',
-      label: '未接线',
-      desc: '暂不连接',
-      art: <ProtoIcon name="wire" />,
-      pressed: ns.nodeId === null,
-      onSelect: () => {
-        if (ns.nodeId === null) { setUiDialog(null); return; }
-        setUiDialog(null);
-        void submitChanges([{ op: 'namespace.node', id: ns.id, nodeId: null }], `${ns.name} 已断开节点`);
-      },
-    }];
-    for (const node of current.nodes) {
-      const others = current.namespaces
-        .filter(other => other.id !== ns.id && other.nodeId === node.id)
-        .map(other => other.name).join('、');
-      const owners = current.namespaces.filter(other => other.nodeId === node.id);
-      const loc = owners.length ? nodePlaceText(node, owners) : nodePlaceText(node, []);
-      const matched = placeKeyOf(node, owners);
-      choices.push({
-        key: `node:${node.id}`,
-        label: node.name,
-        desc: others || `${node.protocol}${loc && loc !== '未核验' ? ` · ${loc}` : ''}` || '暂不连接',
-        art: matched ? <Flag place={matched} /> : <ProtoIcon name="globe" />,
-        pressed: ns.nodeId === node.id,
-        onSelect: () => {
-          if (ns.nodeId === node.id) { setUiDialog(null); return; }
-          setUiDialog(null);
-          void submitChanges([{ op: 'namespace.node', id: ns.id, nodeId: node.id }], `${ns.name} 已连接 ${node.name}`);
-        },
-      });
-    }
-    choices.push({
-      key: 'rename-ns',
-      label: '重命名 Namespace',
-      desc: ns.name,
-      art: <ProtoIcon name="ns" />,
-      onSelect: () => {
-        clearToast();
-        setUiDialog({ kind: 'editor', editor: { kind: 'namespace.rename', ns } });
-      },
-    });
-    choices.push({
-      key: 'remove-ns',
-      label: '删除 Namespace',
-      desc: '成员全部改为直连',
-      art: <ProtoIcon name="close" />,
-      onSelect: () => {
-        setUiDialog(null);
-        void submitChanges([{ op: 'namespace.remove', id: ns.id }], `已删除 ${ns.name}`);
-      },
-    });
-    openMenu(anchor, `${ns.name} 的代理节点`, choices, keepPrevious);
-  }, [clearToast, model, openMenu, submitChanges]);
-
-  // ---- drag ----
+  // ---- 拖动 ----
   const dragRef = useRef<DragSession | null>(null);
   const dragFrame = useRef(0);
+  const pointerAt = useRef({ x: 0, y: 0 });
+  const ghostRef = useRef<HTMLDivElement>(null);
+  const stageRef = useRef<HTMLDivElement>(null);
   const suppressClickRef = useRef(false);
   const [dragView, setDragView] = useState<DragView | null>(null);
 
@@ -533,165 +388,152 @@ export function NetworkTopology({ active }: { active: boolean }) {
     if (!d) return;
     dragRef.current = null;
     caf(dragFrame.current);
-    dragFrame.current = 0;
     setDragView(null);
     if (d.source.hasPointerCapture?.(d.pointer)) {
-      try { d.source.releasePointerCapture(d.pointer); } catch { /* ignore */ }
+      try { d.source.releasePointerCapture(d.pointer); } catch { /* 已经释放 */ }
     }
-    if (!d.started) return;
-    if (!commit || !d.over) return;
     const current = viewRef.current;
-    if (!current) return;
+    if (!commit || !d.started || !d.over || !current) return;
+    if (model.snapshot().busy) { notify('上一次修改还没完成，请稍后再试'); return; }
     if (d.kind === 'account') {
-      const n = Number(d.over.dataset.ns);
-      const ns = current.namespaces[n];
-      const info = current.members[d.i];
+      const ns = current.namespaces.find(item => item.id === d.over);
+      const info = current.members.find(item => topologyMemberKey(item.member) === d.id);
       if (!ns || !info || info.locked || info.namespaceId === ns.id) return;
       submitRef.current([{ op: 'bind', member: info.member, namespaceId: ns.id }], `${info.label} 已移入 ${ns.name}`);
     } else {
-      const nodeId = d.over.dataset.node;
-      const ns = current.namespaces[d.i];
-      if (!ns || !nodeId || ns.nodeId === nodeId) return;
-      const node = current.nodes.find(item => item.id === nodeId);
-      submitRef.current(
-        [{ op: 'namespace.node', id: ns.id, nodeId }],
-        node ? `${ns.name} 已连接 ${node.name}` : `${ns.name} 已断开节点`,
-      );
+      const ns = current.namespaces.find(item => item.id === d.id);
+      const node = current.nodes.find(item => item.id === d.over);
+      if (!ns || !node || ns.nodeId === node.id) return;
+      submitRef.current([{ op: 'namespace.node', id: ns.id, nodeId: node.id }], `${ns.name} 已换到 ${node.name}`);
     }
-  }, []);
+  }, [model, notify]);
 
   const previewDrag = useCallback(() => {
     const d = dragRef.current;
-    if (!d || !d.started || !d.event) return;
-    const { clientX: x, clientY: y } = d.event;
-    d.over = null;
-    let overKey: string | null = null;
-    for (const target of d.targets) {
-      const b = target.getBoundingClientRect();
-      const hit = x >= b.left - 4 && x <= b.right + 4 && y >= b.top - 4 && y <= b.bottom + 4;
-      if (!hit) continue;
-      d.over = target;
-      overKey = target.classList.contains('node')
-        ? `node:${target.dataset.node}`
-        : `group:${target.dataset.ns}`;
-    }
+    const stage = stageRef.current;
+    const current = viewRef.current;
+    if (!d?.started || !stage || !current) return;
+    const { x, y } = pointerAt.current;
     if (d.kind === 'account') {
-      const width = ghostRef.current?.offsetWidth ?? 140;
-      const ghostX = Math.min(window.innerWidth - width - 10, x + 14);
-      const ghostY = Math.min(window.innerHeight - 48, y + 12);
-      setDragView(prev => (prev ? { ...prev, overKey, ghostX, ghostY } : prev));
+      const info = current.members.find(item => topologyMemberKey(item.member) === d.id);
+      if (!info) return;
+      const from = info.namespaceId;
+      const group = [...stage.querySelectorAll<HTMLElement>('.group')].find(el => hits(el.getBoundingClientRect(), x, y, 4));
+      const ns = from === null ? undefined : current.namespaces.find(item => item.id === group?.dataset.nsId && item.id !== from);
+      const side = from === null ? 'proxy' : 'native';
+      const denied = hits(stage.querySelector(`.frame.${side}`)!.getBoundingClientRect(), x, y) ? side : undefined;
+      d.over = ns?.id;
+      const linked = info.linked?.length ?? 0;
+      const note = ns ? `移到“${ns.name}”` : denied ? CROSS_VM
+        : from === null ? '只能在代理的分组之间拖动'
+          : current.namespaces.length < 2 ? '没有别的分组，先新建一个'
+            : linked ? `共用登录的 ${linked + 1} 个账号会一起移动` : '拖到另一个分组';
+      const ghost = ghostRef.current;
+      setDragView({
+        kind: 'account', member: d.id, over: ns?.id, denied, text: info.label, note,
+        x: clamp(8, x + 14, window.innerWidth - (ghost?.offsetWidth ?? 200) - 8),
+        y: clamp(8, y + 14, window.innerHeight - (ghost?.offsetHeight ?? 52) - 8),
+      });
       return;
     }
-    const target = d.over || d.targets[0];
-    if (!target) return;
-    const end = target.getBoundingClientRect();
-    const x0 = d.sx;
-    const y0 = d.sy;
-    const x1 = d.over ? end.left : clamp(x0 + 2, x, end.left);
-    const y1 = d.over ? (end.top + end.bottom) / 2 : clamp(d.top, y, d.bottom);
+    const now = current.namespaces.find(item => item.id === d.id)?.nodeId;
+    const target = [...stage.querySelectorAll<HTMLElement>('.node')]
+      .find(el => el.dataset.node !== now && hits(el.getBoundingClientRect(), x, y, 4));
+    d.over = target?.dataset.node;
+    const box = stage.getBoundingClientRect();
+    const start = d.source.getBoundingClientRect();
+    const end = target?.getBoundingClientRect();
+    const x0 = start.left + start.width / 2 - box.left;
+    const y0 = start.top + start.height / 2 - box.top;
+    const x1 = (end ? end.left : x) - box.left;
+    const y1 = (end ? end.top + end.height / 2 : y) - box.top;
     const dx = (x1 - x0) * .6;
-    const wireD = `M${x0 - d.left} ${y0 - d.top}C${x0 - d.left + dx} ${y0 - d.top} ${x1 - d.left - dx} ${y1 - d.top} ${x1 - d.left} ${y1 - d.top}`;
-    setDragView(prev => (prev ? { ...prev, overKey, wireD } : prev));
+    setDragView({ kind: 'wire', over: d.over, x, y, wireD: `M${x0} ${y0}C${x0 + dx} ${y0} ${x1 - dx} ${y1} ${x1} ${y1}` });
   }, []);
 
   useEffect(() => {
     if (!activated) return;
+    const step = () => {
+      const d = dragRef.current;
+      const canvas = canvasRef.current;
+      if (!d?.started || !canvas) return;
+      // 指针靠近上下边缘时带着画布滚
+      const box = canvas.getBoundingClientRect();
+      const { y } = pointerAt.current;
+      const edge = 48;
+      const pull = y < box.top + edge ? y - box.top - edge : y > box.bottom - edge ? y - box.bottom + edge : 0;
+      const before = canvas.scrollTop;
+      if (pull) canvas.scrollTop += clamp(-14, pull / 4, 14);
+      if (d.dirty || canvas.scrollTop !== before) {
+        d.dirty = false;
+        previewDrag();
+      }
+      dragFrame.current = raf(step);
+    };
     const resetSuppress = () => { suppressClickRef.current = false; };
     const onMove = (e: PointerEvent) => {
       const d = dragRef.current;
       if (!d || e.pointerId !== d.pointer) return;
-      if (!d.started) {
-        if (Math.hypot(e.clientX - d.x, e.clientY - d.y) < 6) return;
-        if ((e.buttons !== undefined && !(e.buttons & 1)) || !d.source.isConnected) {
-          finishDrag(false);
-          return;
-        }
-        d.started = true;
-        suppressClickRef.current = true;
-        try { d.source.setPointerCapture(d.pointer); } catch { /* ignore */ }
-        clearToast();
-        const info = d.kind === 'account' ? viewRef.current?.members[d.i] : undefined;
-        d.event = e;
-        setDragView({
-          started: true,
-          kind: d.kind,
-          targetKeys: d.targetKeys,
-          overKey: null,
-          ghostText: info?.label,
-          ghostX: e.clientX,
-          ghostY: e.clientY,
-          wireD: '',
-        });
-      }
-      d.event = e;
-      caf(dragFrame.current);
-      dragFrame.current = raf(() => previewDrag());
+      pointerAt.current = { x: e.clientX, y: e.clientY };
+      d.dirty = true;
+      if (d.started || Math.hypot(e.clientX - d.x, e.clientY - d.y) < 6) return;
+      if (!(e.buttons & 1) || !d.source.isConnected) { finishDrag(); return; }
+      suppressClickRef.current = true;
+      if (d.blocked) { finishDrag(); notify(d.blocked); return; }
+      d.started = true;
+      try { d.source.setPointerCapture(d.pointer); } catch { /* 不影响拖动 */ }
+      clearToast();
+      step();
     };
     const onUp = (e: PointerEvent) => {
       const d = dragRef.current;
       if (!d || e.pointerId !== d.pointer) return;
-      d.event = e;
+      pointerAt.current = { x: e.clientX, y: e.clientY };
       previewDrag();
       finishDrag(true);
     };
+    // 抢在外层窗口之前：这次 Esc 只取消拖动
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') finishDrag(false);
+      if (e.key !== 'Escape' || !dragRef.current?.started) return;
+      e.preventDefault();
+      e.stopImmediatePropagation();
+      finishDrag();
     };
-    const onCancel = () => finishDrag(false);
+    const onScroll = () => { if (dragRef.current) dragRef.current.dirty = true; };
+    const onCancel = () => finishDrag();
     window.addEventListener('pointerdown', resetSuppress, true);
     window.addEventListener('pointermove', onMove);
     window.addEventListener('pointerup', onUp);
-    window.addEventListener('keydown', onKey);
+    window.addEventListener('keydown', onKey, true);
     window.addEventListener('blur', onCancel);
     window.addEventListener('pointercancel', onCancel);
-    window.addEventListener('resize', onCancel);
-    window.addEventListener('scroll', onCancel, { passive: true });
+    window.addEventListener('scroll', onScroll, { passive: true, capture: true });
     return () => {
+      finishDrag();
       window.removeEventListener('pointerdown', resetSuppress, true);
       window.removeEventListener('pointermove', onMove);
       window.removeEventListener('pointerup', onUp);
-      window.removeEventListener('keydown', onKey);
+      window.removeEventListener('keydown', onKey, true);
       window.removeEventListener('blur', onCancel);
       window.removeEventListener('pointercancel', onCancel);
-      window.removeEventListener('resize', onCancel);
-      window.removeEventListener('scroll', onCancel);
+      window.removeEventListener('scroll', onScroll, { capture: true });
     };
-  }, [activated, clearToast, finishDrag, previewDrag]);
+  }, [activated, clearToast, finishDrag, notify, previewDrag]);
 
   const onGraphPointerDown = (e: ReactPointerEvent<HTMLElement>) => {
-    if (dragRef.current || (e.button != null && e.button !== 0) || e.isPrimary === false) return;
+    if (dragRef.current || e.button || e.isPrimary === false) return;
     const current = model.snapshot().view;
-    if (!current || current.readOnly) return;
-    const target = e.target as Element | null;
-    const source = target?.closest<HTMLElement>('.jack,button.identity');
-    if (!source) return;
-    if (e.pointerType === 'touch' && !source.matches('.jack')) return;
+    const source = (e.target as Element).closest<HTMLElement>('.jack,.identity');
+    if (!current || !source) return;
     const wire = source.matches('.jack');
-    const raw = Number(wire ? source.dataset.exit : source.dataset.move);
-    if (!Number.isFinite(raw)) return;
-    let currentNsIndex = -1;
-    if (!wire) {
-      const info = current.members[raw];
-      if (!info || info.locked) return;
-      currentNsIndex = current.namespaces.findIndex(ns => ns.id === info.namespaceId);
-    } else if (!current.namespaces[raw]) return;
-    const graph = graphRef.current;
-    if (!graph) return;
-    const targets = (wire
-      ? Array.from(graph.querySelectorAll<HTMLElement>('.node'))
-        .filter(el => el.dataset.node !== (current.namespaces[raw]?.nodeId ?? null))
-      : Array.from(graph.querySelectorAll<HTMLElement>('.group'))
-        .filter(el => Number(el.dataset.ns) !== currentNsIndex));
-    if (!targets.length) return;
-    const targetKeys = targets.map(el => (el.classList.contains('node')
-      ? `node:${el.dataset.node}` : `group:${el.dataset.ns}`));
-    const b = source.getBoundingClientRect();
-    const r = graph.getBoundingClientRect();
-    dragRef.current = {
-      source, pointer: e.pointerId, kind: wire ? 'wire' : 'account', i: raw, targets, targetKeys,
-      x: e.clientX, y: e.clientY, sx: b.left + b.width / 2, sy: b.top + b.height / 2,
-      top: r.top, bottom: r.bottom, left: r.left, started: false, over: null,
-    };
+    // 手指划账号是滚动，换分组用点的
+    if (e.pointerType === 'touch' && !wire) return;
+    const id = wire ? source.dataset.nsId : source.dataset.memberKey;
+    if (!id) return;
+    const info = wire ? undefined : current.members.find(item => topologyMemberKey(item.member) === id);
+    const blocked = current.readOnly ? '本机模式下不能换分组'
+      : info?.locked ? `${info.label}不能移动：${plainText(info.locked)}` : undefined;
+    dragRef.current = { source, pointer: e.pointerId, kind: wire ? 'wire' : 'account', id, blocked, x: e.clientX, y: e.clientY, started: false, dirty: false };
   };
   const onGraphClickCapture = (e: ReactMouseEvent<HTMLElement>) => {
     if (suppressClickRef.current && e.detail) {
@@ -701,467 +543,332 @@ export function NetworkTopology({ active }: { active: boolean }) {
     }
   };
 
-  // ---- motion toggle ----
-  const [motion, setMotion] = useState(() => (
-    typeof window !== 'undefined' && typeof window.matchMedia === 'function'
-      ? !window.matchMedia('(prefers-reduced-motion: reduce)').matches
-      : true
-  ));
-  const customMotionRef = useRef(false);
-  useEffect(() => {
-    if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') return;
-    const media = window.matchMedia('(prefers-reduced-motion: reduce)');
-    const onChange = () => { if (!customMotionRef.current) setMotion(!media.matches); };
-    if (typeof media.addEventListener === 'function') media.addEventListener('change', onChange);
-    else if (typeof media.addListener === 'function') media.addListener(onChange);
-    return () => {
-      if (typeof media.removeEventListener === 'function') media.removeEventListener('change', onChange);
-      else if (typeof media.removeListener === 'function') media.removeListener(onChange);
-    };
-  }, []);
-
-  // ---- derived layout ----
-  const W = metrics.width || 1100;
-  const H = metrics.height || 700;
-  const viewport = metrics.viewport || fallbackViewport;
-  const layout: Layout | undefined = view
-    ? buildLayout(view, W, H, viewport, localTypes)
-    : undefined;
+  // ---- 电流动效 ----
+  const [motion, setMotion] = useState(() => !(typeof matchMedia === 'function' && matchMedia('(prefers-reduced-motion: reduce)').matches));
+  const layout = view ? buildLayout(view, size.width || 1100, size.height || 700, localTypes) : undefined;
   const engines = view ? engineTypes(view) : [];
 
-  const animated = useRef(new WeakMap<SVGPathElement, { d: string; mini: boolean; count: number }>());
+  const animated = useRef(new WeakMap<SVGPathElement, string>());
   useEffect(() => {
-    const g = graphRef.current;
-    if (!g) return;
-    if (!motion || !layout) {
-      g.querySelectorAll('.flow').forEach(el => el.remove());
+    const root = stageRef.current?.querySelector<SVGSVGElement>('.lineboard');
+    if (!root) return;
+    if (!motion) {
+      root.querySelectorAll('.flow').forEach(el => el.remove());
+      animated.current = new WeakMap();
       return;
     }
-    g.querySelectorAll('g.inactive .flow').forEach(el => el.remove());
-    const root = g.querySelector<SVGSVGElement>('svg.lineboard');
-    if (!root) return;
-    const now = typeof (root as SVGSVGElement & { getCurrentTime?: () => number }).getCurrentTime === 'function'
-      ? (root as SVGSVGElement & { getCurrentTime: () => number }).getCurrentTime()
-      : 0;
-    g.querySelectorAll<SVGPathElement>('g.active .track').forEach((path, index) => {
-      const d = path.getAttribute('d');
-      const edge = path.parentElement;
-      if (!edge || !d) return;
-      const previous = animated.current.get(path);
-      if (previous?.d === d && previous.mini === layout.mini && edge.childElementCount === previous.count + 1) return;
+    root.querySelectorAll('g.inactive .flow').forEach(el => el.remove());
+    const now = root.getCurrentTime?.() ?? 0;
+    root.querySelectorAll<SVGPathElement>('g.active > .track').forEach((path, index) => {
+      const d = path.getAttribute('d') ?? '';
+      const edge = path.parentElement!;
+      if (animated.current.get(path) === d && edge.querySelector('.flow')) return;
       edge.querySelectorAll('.flow').forEach(el => el.remove());
-      let len = 0;
-      try {
-        len = typeof (path as SVGPathElement & { getTotalLength?: () => number }).getTotalLength === 'function'
-          ? (path as SVGPathElement & { getTotalLength: () => number }).getTotalLength() : 0;
-      } catch {
-        return;
-      }
+      const len = path.getTotalLength?.() ?? 0;
       if (!len) return;
-      const seconds = Math.max(.62, len / (layout.mini ? 69 : 121));
-      const count = Math.max(1, Math.round(len / (layout.mini ? 102 : 173)));
-      const scale = layout.mini ? .7 : 1;
+      const seconds = Math.max(.6, len / 110);
+      const count = Math.max(1, Math.round(len / 150));
       for (let i = 0; i < count; i++) {
         const start = now - ((.21 + index * .371 + i / count) % 1) * seconds;
-        const time = `begin="${start.toFixed(4)}s" dur="${seconds.toFixed(4)}s" repeatCount="indefinite"`;
-        const snippet = `<g class="flow" opacity="0"><animateMotion rotate="auto" path="${d}" ${time}/><animate attributeName="opacity" values="0;1;1;0" keyTimes="0;0.14;0.88;1" ${time}/><g transform="scale(${scale})"><circle r="7.5" fill="var(--color)" opacity=".19"/><circle r="4.1" fill="var(--color)"/><rect x="-15" y="-.9" width="14" height="1.8" rx=".9" fill="url(#${trailId})"/><circle r="2.55" fill="white"/></g></g>`;
-        edge.insertAdjacentHTML('beforeend', snippet);
+        const time = `begin="${start.toFixed(3)}s" dur="${seconds.toFixed(3)}s" repeatCount="indefinite"`;
+        edge.insertAdjacentHTML('beforeend', `<circle class="flow" r="3" opacity="0"><animateMotion path="${d}" ${time}/><animate attributeName="opacity" values="0;1;1;0" keyTimes="0;0.14;0.88;1" ${time}/></circle>`);
       }
-      animated.current.set(path, { d, mini: layout.mini, count });
+      animated.current.set(path, d);
     });
   });
 
-  // ---- menu builders ----
-  const openChooseGroup = (info: TopologyMemberInfo, index: number, anchor: HTMLElement) => {
-    const current = model.snapshot().view;
-    if (!current) return;
-    const choices: MenuChoice[] = current.namespaces.map((ns, n) => {
-      const count = current.members.filter(item => item.namespaceId === ns.id).length;
-      return {
-        key: `ns:${ns.id}`,
-        label: ns.name,
-        desc: `${namespaceNodeText(current, ns)} · ${count} 个成员`,
-        art: <ProtoIcon name="ns" />,
-        pressed: info.namespaceId === ns.id,
-        onSelect: () => {
-          if (info.namespaceId === ns.id) { setUiDialog(null); return; }
-          setUiDialog(null);
-          void submitChanges([{ op: 'bind', member: info.member, namespaceId: ns.id }], `${info.label} 已移入 ${ns.name}`);
-        },
-      };
-    });
-    openMenu(anchor, '切换 Namespace', choices);
-  };
-
-  const openAddType = (nsIndex: number, anchor: HTMLElement) => {
-    const current = model.snapshot().view;
-    if (!current) return;
-    const ns = current.namespaces[nsIndex];
-    if (!ns) return;
-    const present = new Set(current.members.filter(info => info.namespaceId === ns.id).map(groupKeyOf));
-    for (const key of localTypes[ns.id] ?? []) present.add(key);
-    const choices: MenuChoice[] = engineTypes(current).filter(item => !present.has(item.key)).map(item => ({
-      key: item.key,
-      label: item.label,
-      desc: '',
-      art: <AppLogo {...memberProps(item.sample)} />,
-      onSelect: () => {
-        setLocalTypes(prev => {
-          const list = prev[ns.id] ?? [];
-          if (list.includes(item.key)) return prev;
-          return { ...prev, [ns.id]: [...list, item.key] };
-        });
-        setUiDialog(null);
-        notify(`已添加 ${item.label}`);
-      },
-    }));
-    openMenu(anchor, '添加代理类型', choices);
-  };
-
-  const openNode = (node: LayoutNode, anchor: HTMLElement) => {
-    const current = model.snapshot().view;
-    if (!current) return;
-    const owners = current.namespaces.map((_, index) => index)
-      .filter(index => current.namespaces[index].nodeId === node.node.id);
-    if (owners.length === 1) {
-      openProxyMenu(owners[0], anchor);
-      return;
-    }
-    const choices: MenuChoice[] = owners.map(n => {
-      const ns = current.namespaces[n];
-      const count = current.members.filter(info => info.namespaceId === ns.id).length;
-      return {
-        key: `ns:${ns.id}`,
-        label: ns.name,
-        desc: `${count} 个成员 · ${node.location}`,
-        art: <ProtoIcon name="ns" />,
-        onSelect: () => {
-          openProxyMenu(n, anchor, true);
-        },
-      };
-    });
-    openMenu(anchor, '选择要改线的 Namespace', choices);
-  };
-
-  const handleEditorSubmit = (editorDialog: Extract<UiDialog, { kind: 'editor' }>, change: TopologyChange, message: string) => {
-    if (editorDialog.returnToManage) setUiDialog({ kind: 'manage' });
-    else setUiDialog(null);
-    void submitChanges([change], message);
-  };
-
   const handleDeleteNode = (node: TopologyNode) => {
-    const current = model.snapshot().view;
-    if (!current) return;
-    const owners = current.namespaces.filter(ns => ns.nodeId === node.id);
-    if (owners.length > 0) {
-      openEditor({ kind: 'node.remove', node }, null, uiDialog?.kind === 'manage');
-      return;
-    }
-    void submitChanges([{ op: 'node.remove', id: node.id }], `已删除节点 ${node.name}`);
+    if (viewRef.current?.namespaces.some(ns => ns.nodeId === node.id)) openEditor({ kind: 'node.remove', node });
+    else void submitChanges([{ op: 'node.remove', id: node.id }], `已删除节点 ${node.name}`);
   };
-
   const handleDeleteSub = (sub: TopologySubscription) => {
-    const current = model.snapshot().view;
-    if (!current) return;
-    const owners = current.namespaces.filter(ns => {
-      const node = current.nodes.find(item => item.id === ns.nodeId);
-      return node?.subscriptionId === sub.id;
-    });
-    if (owners.length > 0) {
-      openEditor({ kind: 'subscription.remove', sub }, null, uiDialog?.kind === 'manage');
-      return;
-    }
-    void submitChanges([{ op: 'subscription.remove', id: sub.id }], `已删除订阅 ${sub.name}`);
+    const nodes = new Set(viewRef.current?.nodes.filter(node => node.subscriptionId === sub.id).map(node => node.id));
+    if (viewRef.current?.namespaces.some(ns => ns.nodeId && nodes.has(ns.nodeId))) openEditor({ kind: 'subscription.remove', sub });
+    else void submitChanges([{ op: 'subscription.remove', id: sub.id }], `已删除订阅 ${sub.name}`);
+  };
+  const removeGroup = (ns: TopologyNamespace) => {
+    void submitChanges([{ op: 'namespace.remove', id: ns.id }], `已删除 ${ns.name}`);
   };
 
   if (!activated) return null;
 
-  const graphStyle = layout ? ({
-    '--rowH': `${layout.rowH}px`,
-    '--titleH': `${layout.titleH}px`,
-    height: `${layout.full}px`,
-  } as CSSProperties) : undefined;
-
   const readOnly = !!view?.readOnly;
+  const root = `nt-root nt-view${layout?.small ? ' is-small' : layout?.mid ? ' is-mid' : ''}${
+    dragView ? ' dragging' : ''}${dragView?.denied ? ' is-denied' : ''}`;
+  const targetClass = (kind: DragView['kind'], id: string, current: boolean) => {
+    if (dragView?.kind !== kind || current) return '';
+    return dragView.over === id ? ' available targeted' : ' available';
+  };
+  const dragged = dragView?.member ? view?.members.find(info => topologyMemberKey(info.member) === dragView.member) : undefined;
 
   const renderAccount = (member: LayoutMember) => {
-    const info = member.info;
-    const activeOn = info.active > 0;
-    const browser = isBrowser(info);
-    const label = info.label;
-    const groupLabel = groupLabelOf(info);
-    const locked = info.locked;
-    const unbindOnly = !!info.unbindOnly && info.namespaceId !== null;
-    const classes = `account ${member.variant === 'member' ? 'member' : ''} ${member.h < 86 ? 'dense' : ''} ${activeOn ? 'lit' : ''}`;
+    const { info } = member;
+    const { label, locked } = info;
     const key = topologyMemberKey(info.member);
-    const sessions = `${info.active} ${browser ? '页签' : '会话'}`;
-    if (member.variant === 'direct') {
-      const content = (
-        <>
-          <AppLogo {...memberProps(info)} />
-          <span>
-            <span className="name">{label}{!locked ? <ProtoIcon name="down" className="down" /> : null}</span>
-            <span className={`address${locked && !info.unsupported ? ' err-text' : ''}`}>
-              {locked && !info.unsupported ? `已锁定：${locked}` : groupLabel}
-            </span>
-          </span>
-        </>
-      );
-      return (
-        <div
-          className={classes}
-          key={key}
-          data-account={key}
-          data-member-key={key}
-          style={boxStyle(member.x, member.y, member.w, member.h)}
-        >
-          {locked ? (
-            <div className="identity" title={`${label} · ${info.unsupported ? '暂不支持' : '已锁定'}：${locked}`}>{content}</div>
-          ) : (
-            <button
-              type="button"
-              className="identity"
-              id={`move-${member.index}`}
-              data-move={member.index}
-              data-member-key={key}
-              aria-haspopup="dialog"
-              aria-label={`${label}，当前属于 直连，切换 Namespace`}
-              title={`${label} · 切换 Namespace`}
-              onClick={e => openChooseGroup(info, member.index, e.currentTarget)}
-            >{content}</button>
-          )}
-          <span className="status"><i className="led" />{activeOn ? '运行中' : '空闲'}</span>
-          <span className="sessions" aria-label={`${label}，${sessions}`} title={sessions}>
-            <b>{info.active}</b><span className="unit"> {browser ? '页签' : '会话'}</span>
-          </span>
-        </div>
-      );
-    }
-    const identityContent = (
+    const direct = member.variant === 'direct';
+    const unbindOnly = !!info.unbindOnly && info.namespaceId !== null;
+    const usage = info.active > 0 ? `${info.active} 个${isBrowser(info) ? '页签' : '会话'}` : '';
+    // 本机模式不用虚拟机，锁定和“虚拟机里还不能运行”都与当前无关，不逐个写
+    const why = readOnly && !info.missing ? undefined : info.unsupported ?? locked;
+    const sub = why ? plainText(why) : direct ? groupLabelOf(info) : '';
+    const content = (
       <>
-        <i className="led" />
-        <span className="mname">{label}</span>
-        {unbindOnly
-          ? <span className="lock" title={locked || '仅允许解除绑定'}>解除绑定</span>
-          : locked ? <span className="lock" title={locked}>{locked}</span> : <ProtoIcon name="down" className="down" />}
+        {!locked && <ProtoIcon name="grip" className="grip" />}
+        {direct ? <AppLogo {...memberProps(info)} /> : <i className="led" />}
+        <span className="who">
+          <span className="mname">{label}</span>
+          {sub && <span className="sub">{sub}</span>}
+        </span>
+        {!locked && <ProtoIcon name="down" className="down" />}
       </>
     );
+    const shared = { 'data-member-key': key, title: sub ? `${label} · ${sub}` : label };
     return (
       <div
-        className={classes}
-        key={key}
-        data-account={key}
-        data-member-key={key}
-        data-ns={info.namespaceId ?? ''}
-        style={boxStyle(member.x, member.y, member.w, member.h)}
+        key={key} data-account={key} style={boxStyle(member.x, member.y, member.w, member.h)}
+        className={`account${direct ? '' : ' member'}${info.active > 0 ? ' lit' : ''}${dragView?.member === key ? ' is-source' : ''}`}
       >
-        {unbindOnly ? (
+        {locked ? <div className="identity" {...shared}>{content}</div> : (
           <button
-            type="button"
-            className="identity"
-            id={`unbind-${member.index}`}
-            data-member-key={key}
-            aria-label={`${label}，解除绑定`}
-            title={`${label} · 解除绑定`}
-            onClick={() => {
-              void submitChanges(
-                [{ op: 'bind', member: info.member, namespaceId: null }],
-                `${info.label} 已改为直连`,
-              );
-            }}
-          >{identityContent}</button>
-        ) : locked ? (
-          <div className="identity" title={`${label} · 已锁定：${locked}`}>{identityContent}</div>
-        ) : (
-          <button
-            type="button"
-            className="identity"
-            id={`move-${member.index}`}
-            data-move={member.index}
-            data-member-key={key}
-            aria-haspopup="dialog"
-            aria-label={`${label}，当前属于 ${namespaceName(view!, info.namespaceId)}，切换 Namespace`}
-            title={`${label} · 切换 Namespace`}
-            onClick={e => openChooseGroup(info, member.index, e.currentTarget)}
-          >{identityContent}</button>
+            type="button" id={`move-${member.index}`} {...shared} aria-haspopup="dialog"
+            className={`identity${readOnly ? '' : ' can-drag'}`}
+            aria-label={`${label}，${info.namespaceId === null ? '不在任何分组' : `在分组 ${namespaceName(view!, info.namespaceId)}`}，切换分组`}
+            onClick={e => openPop({ kind: 'move', member: key, anchor: e.currentTarget })}
+          >{content}</button>
         )}
-        <span className="status"><i className="led" />{activeOn ? '运行中' : '空闲'}</span>
-        <span className="sessions" aria-label={`${label}，${sessions}`} title={sessions}>
-          <b>{info.active}</b><span className="unit"> {browser ? '页签' : '会话'}</span>
-        </span>
+        {usage && <span className="usage">{usage}</span>}
+        {unbindOnly && (
+          <button
+            type="button" id={`unbind-${member.index}`} className="mini" aria-label={`${label}，解除绑定`}
+            onClick={() => { void submitChanges([{ op: 'bind', member: info.member, namespaceId: null }], `${label} 已解除绑定`); }}
+          >解除绑定</button>
+        )}
       </div>
     );
   };
 
   const renderFrame = (native: boolean) => {
     if (!layout || !view) return null;
-    const y = native ? 0 : layout.proxyY;
-    const height = native ? layout.nativeH : layout.full - layout.proxyY;
-    const activeCount = native ? layout.nativeActive : layout.proxyActive;
-    const total = native ? layout.nativeTotal : layout.proxyTotal;
-    const frameStyle = {
-      ...boxStyle(0, y, layout.fw, height),
-      '--pad': `${layout.pad}px`,
-      '--headH': `${layout.head}px`,
-    } as CSSProperties;
-    const vm = view.vm;
-    const vmText = vmCapsuleText(vm);
-    const vmTitle = vmUnavailable(vm) ? vmUnavailableReason(vm)
-      : vm.reason ? `${vmStateLabel(vm)} · ${vm.reason}` : vmStateLabel(vm);
+    const note = native ? (readOnly ? '直接走本机网络' : '未选节点，不能联网')
+      : readOnly ? '本机模式下不生效'
+        : view.vm.state !== 'running' ? '虚拟机没有运行，暂时不能联网' : '';
+    const side = native ? 'native' : 'proxy';
     return (
-      <div className={`frame ${native ? 'native' : 'proxy'}`} style={frameStyle} key={native ? 'native-frame' : 'proxy-frame'}>
+      <section
+        key={side} aria-label={native ? '本机' : '代理'}
+        className={`frame ${side}${dragView?.denied === side ? ' denied' : ''}`}
+        style={boxStyle(0, native ? 0 : layout.proxyY, layout.fw, native ? layout.nativeH : layout.proxyH)}
+      >
         <div className="heading">
           <ProtoIcon name={native ? 'terminal' : 'cube'} />
-          <h2>{native ? '原生模式' : '代理模式'}</h2>
-          {!native ? (
-            <>
-              <button
-                type="button"
-                className="system row"
-                aria-haspopup="dialog"
-                aria-label={vmText}
-                title={vmTitle}
-                onClick={e => openVm(e.currentTarget)}
-              >
-                <LinuxIcon />
-                <span>{vmText}</span>
-              </button>
-              <button
-                type="button"
-                className="create"
-                id="create"
-                disabled={readOnly}
-                onClick={e => openEditor({ kind: 'namespace.create' }, e.currentTarget)}
-              >＋ 新增 Namespace</button>
-            </>
-          ) : null}
+          <h2>{native ? '本机' : '代理'}</h2>
+          {note && <span className="note" title={note}>{note}</span>}
           <span className="stats">
-            <ProtoIcon name="pulse" />
-            <span><strong>{activeCount}</strong> / {total}<span className="ext"> 运行中</span></span>
+            <strong>{native ? layout.nativeActive : layout.proxyActive}</strong> / {native ? layout.nativeTotal : layout.proxyTotal} 在用
           </span>
+          {!native && !readOnly && layout.groups.length > 0 && (
+            <button
+              type="button" id="create" className="mini" aria-label="新建分组"
+              onClick={e => openEditor({ kind: 'namespace.create' }, e.currentTarget)}
+            ><ProtoIcon name="plus" /><span>新建分组</span></button>
+          )}
         </div>
-      </div>
+      </section>
     );
   };
 
   const renderNode = (item: LayoutNode) => {
-    if (!view) return null;
-    const node = item.node;
-    const ownerNames = item.owners.map(n => view.namespaces[n]?.name).filter(Boolean).join(' 和 ');
-    const owners = item.owners.map(n => view.namespaces[n]).filter(Boolean);
-    const matched = item.place;
+    const { node } = item;
+    const owners = item.owners.map(n => view!.namespaces[n]);
+    const current = dragView?.kind === 'wire' && owners.some(ns => ns.id === dragRef.current?.id);
     return (
-      <Fragment key={`node-wrap:${node.id}`}>
-        <span className="eyebrow" style={boxStyle(item.x + item.w / 2, item.y - 10)}>
-          <ProtoIcon name="globe" />{layout?.caption}
+      <button
+        type="button" key={`node:${item.uid}`} id={`node-${safeId(item.uid)}`} data-node={node.id} disabled={readOnly}
+        className={`node${targetClass('wire', node.id, current)}`} aria-haspopup="dialog"
+        title={`${node.name} · ${item.location}`} aria-label={`${owners.map(ns => ns.name).join('、')}的节点 ${node.name}，换节点`}
+        style={boxStyle(item.x, item.y, item.w, item.h)}
+        onClick={e => openPop(owners.length === 1
+          ? { kind: 'node', nsId: owners[0].id, anchor: e.currentTarget }
+          : { kind: 'owners', nodeId: node.id, anchor: e.currentTarget })}
+      >
+        <span className="place">
+          {item.place ? <Flag place={item.place} /> : <ProtoIcon name="globe" />}
+          <span className="country">{node.name}</span>
+          {!readOnly && <ProtoIcon name="down" className="down" />}
         </span>
-        <button
-          type="button"
-          id={`node-${safeId(node.id)}`}
-          className="node"
-          data-node={node.id}
-          disabled={readOnly}
-          title={`${node.name}${item.location && item.location !== '未核验' ? ` · ${item.location}` : ''}，点击更换代理`}
-          aria-label={`${ownerNames} 的代理节点 ${node.name}，点击更换`}
-          aria-haspopup="dialog"
-          style={boxStyle(item.x, item.y, item.w, item.h)}
-          onClick={e => openNode(item, e.currentTarget)}
-        >
-          {matched ? <CityArt place={matched} /> : null}
-          <span className="place">
-            {matched ? <Flag place={matched} /> : <ProtoIcon name="globe" className="place-globe" />}
-            <span className="country">
-              {item.country}
-              {item.city ? <span className="cityName"> · {item.city}</span> : null}
-            </span>
-            <ProtoIcon name="down" className="down" />
-          </span>
-          <span className="subline">{node.name} · {node.protocol}</span>
-        </button>
-      </Fragment>
+        <span className="subline">{item.location} · {node.protocol}</span>
+      </button>
     );
   };
 
+  const renderGroup = (z: LayoutGroup) => {
+    if (!layout || !view) return null;
+    const { ns } = z;
+    const present = new Set(z.types.map(type => type.key));
+    const more = engines.filter(item => !present.has(item.key));
+    // 虚拟机没运行或本机模式时，框标题已经写明不能用，这里不再写“正常”
+    const state = readOnly || view.vm.state !== 'running' ? '' : ns.nodeId ? plainText(namespaceStateText(ns)) : '没有节点';
+    return [
+      <section
+        key={`group:${ns.id}`} aria-label={`分组 ${ns.name}`} data-ns-id={ns.id}
+        className={`group${dragView?.member && dragged?.namespaceId !== null ? targetClass('account', ns.id, dragged?.namespaceId === ns.id) : ''}`}
+        style={boxStyle(layout.pad, z.y, layout.nsEnd - layout.pad, z.h)}
+      >
+        <div className="ns-title">
+          <span className="ns-label">
+            <span className="ns-name" title={ns.name}>{ns.name}</span>
+            {state && <span className="ns-state" data-state={ns.state} title={state}>{state}</span>}
+          </span>
+          {!readOnly && <>
+            {more.length > 0 && (
+              <DropdownMenu>
+                <DropdownMenuTrigger asChild>
+                  <button type="button" className="mini" id={`add-${z.n}`} aria-label={`给 ${ns.name} 添加类型`}><ProtoIcon name="plus" /><span>添加类型</span></button>
+                </DropdownMenuTrigger>
+                <DropdownMenuContent align="end">
+                  {more.map(item => (
+                    <DropdownMenuItem key={item.key} onSelect={() => setLocalTypes(prev => ({ ...prev, [ns.id]: [...prev[ns.id] ?? [], item.key] }))}>
+                      <span className="nt-type"><AppLogo {...memberProps(item.sample)} /></span>{item.label}
+                    </DropdownMenuItem>
+                  ))}
+                </DropdownMenuContent>
+              </DropdownMenu>
+            )}
+            <DropdownMenu>
+              <DropdownMenuTrigger asChild>
+                <button type="button" className="mini" id={`more-${z.n}`} aria-label={`${ns.name}的更多操作`}><ProtoIcon name="more" /></button>
+              </DropdownMenuTrigger>
+              <DropdownMenuContent align="end">
+                <DropdownMenuItem disabled={!!busy} onSelect={() => openEditor({ kind: 'namespace.rename', ns })}><Icon name="pencil" size={14} />重命名</DropdownMenuItem>
+                <DropdownMenuSeparator />
+                <DropdownMenuItem className="ntc-danger" disabled={!!busy} onSelect={() => removeGroup(ns)}><Icon name="trash" size={14} />删除分组</DropdownMenuItem>
+              </DropdownMenuContent>
+            </DropdownMenu>
+          </>}
+        </div>
+      </section>,
+      ...z.types.map(type => (
+        <div className="typebox" key={`type:${ns.id}:${type.key}`} style={boxStyle(type.x, type.y, type.w, type.height)}>
+          <div className="typehead">
+            <AppLogo {...memberProps(type.sample)} />
+            <span className="tname">{type.label}</span>
+            {!readOnly && (
+              <button
+                type="button" className="mini" id={`pick-${z.n}-${safeId(type.key)}`} aria-label={`给 ${ns.name} 选择 ${type.label} 账号`}
+                onClick={e => openDialog({ kind: 'pick', nsId: ns.id, groupKey: type.key, groupLabel: type.label }, e.currentTarget)}
+              >选择账号</button>
+            )}
+          </div>
+          {!type.members.length && <div className="blank" style={{ height: type.height - type.cap }}>还没选账号</div>}
+        </div>
+      )),
+      ...z.rows.map(renderAccount),
+      !z.types.length && <div key={`none:${ns.id}`} className="blank nt-slot is-text" style={boxStyle(layout.ax, z.top, layout.aw, z.len)}>还没有账号</div>,
+      !z.place && (
+        <button
+          type="button" key={`free:${ns.id}`} id={`free-${z.n}`} className="blank nt-slot" disabled={readOnly} aria-haspopup="dialog"
+          aria-label={`${ns.name}没有节点，选择节点`}
+          style={boxStyle(layout.nodeX, z.cy - 22, layout.nodeW, 44)}
+          onClick={e => openPop({ kind: 'node', nsId: ns.id, anchor: e.currentTarget })}
+        >{readOnly ? '没有节点' : '选择节点'}</button>
+      ),
+      !layout.small && !readOnly && (
+        <button
+          type="button" key={`port:${ns.id}`} id={`port-${z.n}`} className="jack" data-ns-id={ns.id} aria-haspopup="dialog"
+          title="拖到节点上，或点击选择节点" aria-label={`${ns.name}的连接点，选择节点`}
+          style={boxStyle(layout.nsEnd, z.cy)}
+          onClick={e => openPop({ kind: 'node', nsId: ns.id, anchor: e.currentTarget })}
+        />
+      ),
+    ];
+  };
+
+  const popContent = ((): { label: string; body: ReactNode } | undefined => {
+    if (!pop || !view) return undefined;
+    const close = () => setPop(null);
+    if (pop.kind === 'move') {
+      const info = view.members.find(item => topologyMemberKey(item.member) === pop.member);
+      if (!info) return undefined;
+      const move = (ns: TopologyNamespace | null) => {
+        close();
+        if (info.namespaceId === (ns?.id ?? null)) return;
+        void submitChanges([{ op: 'bind', member: info.member, namespaceId: ns?.id ?? null }], ns ? `${info.label} 已移入 ${ns.name}` : `${info.label} 已移出分组`);
+      };
+      const label = `“${info.label}”的分组`;
+      return { label, body: (
+        <ChoiceList
+          title={label} empty="还没有分组"
+          choices={view.namespaces.map(ns => ({
+            key: ns.id, label: ns.name, desc: namespaceNodeText(view, ns), pressed: info.namespaceId === ns.id, onSelect: () => move(ns),
+          }))}
+          foot={info.namespaceId !== null ? <><span /><Button variant="ghost" onClick={() => move(null)}>移出分组</Button></>
+            : view.namespaces.length ? undefined : <Button variant="ghost" onClick={() => openEditor({ kind: 'namespace.create' }, pop.anchor)}><Icon name="plus" size={14} />新建分组</Button>}
+        />
+      ) };
+    }
+    if (pop.kind === 'owners') {
+      return { label: '给哪个分组换节点', body: (
+        <ChoiceList
+          title="给哪个分组换节点"
+          choices={view.namespaces.filter(ns => ns.nodeId === pop.nodeId).map(ns => ({
+            key: ns.id, label: ns.name, desc: `${view.members.filter(info => info.namespaceId === ns.id).length} 个账号`,
+            onSelect: () => setPop({ kind: 'node', nsId: ns.id, anchor: pop.anchor }),
+          }))}
+        />
+      ) };
+    }
+    const ns = view.namespaces.find(item => item.id === pop.nsId);
+    if (!ns) return undefined;
+    return { label: `“${ns.name}”的节点`, body: (
+      <NodeList
+        nodes={view.nodes} subscriptions={view.subscriptions} usage={nodeUsage(view)} value={ns.nodeId} allowNone={!!ns.nodeId}
+        onAdd={() => { close(); setAdding(total); }}
+        onPick={nodeId => {
+          close();
+          if (nodeId === ns.nodeId) return;
+          const node = view.nodes.find(item => item.id === nodeId);
+          void submitChanges([{ op: 'namespace.node', id: ns.id, nodeId }], node ? `${ns.name} 已换到 ${node.name}` : `${ns.name} 不再使用节点`);
+        }}
+      />
+    ) };
+  })();
+
   const dialogContent = (() => {
-    if (showReview && review && flow && view) {
+    if (!view) return null;
+    if (showReview && review && flow) {
       return (
         <ReviewContent
-          view={view}
-          review={review}
-          plain={plain}
-          error={snapshot.error}
-          flowMode={flow.mode}
-          busy={busy}
-          onCancel={cancelReview}
-          onConfirm={() => { void confirmFlow(); }}
-          onReplay={() => { void replayFlow(); }}
+          view={view} review={review} plain={config} error={snapshot.error} flowMode={flow.mode} busy={busy}
+          onCancel={cancelReview} onConfirm={() => { void confirmFlow(); }} onReplay={() => { void replayFlow(); }}
         />
       );
     }
     if (!uiDialog) return null;
-    if (uiDialog.kind === 'menu') return <MenuContent menu={uiDialog.menu} />;
-    if (!view) return null;
+    const close = () => setUiDialog(null);
     if (uiDialog.kind === 'pick') {
-      const ns = view.namespaces[uiDialog.nsIndex];
-      if (!ns) return null;
-      return (
+      const ns = view.namespaces.find(item => item.id === uiDialog.nsId);
+      return ns && (
         <PickContent
-          key={activeKey}
-          view={view}
-          ns={ns}
-          groupKey={uiDialog.groupKey}
-          groupLabel={uiDialog.groupLabel}
-          error={snapshot.error}
-          onCancel={() => setUiDialog(null)}
-          onSubmit={(changes, message) => { setUiDialog(null); void submitChanges(changes, message); }}
+          key={activeKey} view={view} ns={ns} groupKey={uiDialog.groupKey} error={snapshot.error}
+          onCancel={close} onSubmit={(changes, message) => { close(); void submitChanges(changes, message); }}
         />
       );
     }
     if (uiDialog.kind === 'editor') {
       return (
         <EditorContent
-          key={activeKey}
-          editor={uiDialog.editor}
-          view={view}
-          plain={plain}
-          container={dialogRef}
-          error={snapshot.error}
-          busy={!!busy}
-          onCancel={() => setUiDialog(uiDialog.returnToManage ? { kind: 'manage' } : null)}
-          onSubmit={(change, message) => handleEditorSubmit(uiDialog, change, message)}
+          key={activeKey} editor={uiDialog.editor} view={view} plain={config} container={dialogRef}
+          error={snapshot.error} busy={!!busy} onCancel={close}
+          onSubmit={(change, message) => { close(); void submitChanges([change], message); }}
         />
       );
     }
-    if (uiDialog.kind === 'manage') {
-      return (
-        <ManageContent
-          view={view}
-          busy={busy}
-          error={snapshot.error}
-          onOpenEditor={editor => openEditor(editor, null, true)}
-          onDeleteNode={handleDeleteNode}
-          onDeleteSub={handleDeleteSub}
-          onTestNode={node => { void model.run({ nodeId: node.id }); }}
-          onSubmitChanges={(changes, message) => { void submitChanges(changes, message); }}
-          onOpenProxyMenu={(nsIndex, anchor) => openProxyMenu(nsIndex, anchor)}
-          onClose={() => setUiDialog(null)}
-        />
-      );
-    }
-    if (uiDialog.kind === 'vm') {
-      return (
-        <VmContent
-          vm={view.vm}
-          hostName={view.hostName}
-          readOnly={readOnly}
-          busy={busy}
-          error={snapshot.error}
-          onAction={(action: VmAction) => { void model.run({ action }); }}
-          onClose={() => setUiDialog(null)}
-        />
-      );
-    }
-    return null;
+    return (
+      <VmContent
+        vm={view.vm} sessions={vmSessions(view)} hostName={view.hostName} readOnly={readOnly} busy={busy} error={snapshot.error}
+        onAction={(action: VmAction) => { void model.run({ action }); }} onClose={close}
+      />
+    );
   })();
 
   const dialogCancel = (e: SyntheticEvent<HTMLDialogElement>) => {
@@ -1169,359 +876,121 @@ export function NetworkTopology({ active }: { active: boolean }) {
     closeActiveDialog();
   };
   const dialogClick = (e: ReactMouseEvent<HTMLDialogElement>) => {
-    if (e.target !== e.currentTarget) return;
-    const b = e.currentTarget.getBoundingClientRect();
-    if (e.clientX < b.left || e.clientX > b.right || e.clientY < b.top || e.clientY > b.bottom) {
-      closeActiveDialog();
-    }
+    if (e.target === e.currentTarget && !hits(e.currentTarget.getBoundingClientRect(), e.clientX, e.clientY)) closeActiveDialog();
   };
   const dialogKeyDown = (e: ReactKeyboardEvent<HTMLDialogElement>) => {
     // 弹窗里的节点选择框已经处理过这次按键
-    if (e.defaultPrevented) return;
-    if (e.key === 'Escape') {
-      e.preventDefault();
-      closeActiveDialog();
-      return;
-    }
-    if (!e.key.startsWith('Arrow')) return;
-    const target = e.target as HTMLElement;
-    const scope = target.closest<HTMLElement>('.seg,.choices');
-    if (!scope) return;
+    if (e.defaultPrevented || e.key !== 'Escape') return;
     e.preventDefault();
-    const all = Array.from(scope.querySelectorAll<HTMLButtonElement>('button'));
-    if (!all.length) return;
-    const index = all.indexOf(target as HTMLButtonElement);
-    const dir = /Down|Right/.test(e.key) ? 1 : -1;
-    all[(index + dir + all.length) % all.length]?.focus();
+    closeActiveDialog();
   };
 
-  const vmBadge = view && vmStatus(view);
-
-  const dragClass = (key: string) => {
-    if (!dragView?.started || !dragView.targetKeys.includes(key)) return '';
-    return dragView.overKey === key ? ' available targeted' : ' available';
-  };
+  const vm = view && vmStatus(view);
+  const vmButton = vm && (
+    <Button variant="ghost" className="ntc-vm" aria-haspopup="dialog" onClick={e => openVm(e.currentTarget)}>
+      <StatusDot tone={vm.tone} className={vm.busy ? 'is-busy' : ''} />{vm.text}
+    </Button>
+  );
 
   return (
-    <div className="ntc" hidden={!active}>
+    <div className="ntc" hidden={!active} ref={rootRef}>
       <header className="ntc-top">
-        <SegmentedControl
-          aria-label="网络拓扑视图" value={tab} onChange={switchTab}
-          items={[{ value: 'config', label: '配置' }, { value: 'graph', label: '拓扑图' }]}
-        />
+        {config && <Button ref={backRef} variant="ghost" className="ntc-back" onClick={() => setPage('graph')}><Icon name="chevron-left" size={14} />返回拓扑图</Button>}
+        {!config && vmButton}
         <span className="ntc-gap" />
-        {plain ? vmBadge && (
-          <Button variant="ghost" className="ntc-vm" aria-haspopup="dialog" onClick={e => openVm(e.currentTarget)}>
-            <StatusDot tone={vmBadge.tone} className={vmBadge.busy ? 'is-busy' : ''} />{vmBadge.text}
-          </Button>
-        ) : <Button id="manage" disabled={!view} onClick={e => openManage(e.currentTarget)}>接线管理</Button>}
+        {config ? vmButton : (
+          <IconButton ref={gearRef} aria-label="编辑配置" onClick={() => setPage('config')}><Icon name="settings" size={16} /></IconButton>
+        )}
       </header>
-      {plain && (
+      {config && (
         <ConfigPage
-          view={view}
-          busy={busy}
-          testing={snapshot.testing}
-          error={activeKey ? undefined : error}
+          view={view} busy={busy} testing={snapshot.testing} error={activeKey ? undefined : error}
           onSubmit={(changes, message) => { void submitChanges(changes, message); }}
-          onTest={ids => { void model.testNodes(ids); }}
-          onStopTest={model.stopTests}
-          onRename={editor => openEditor(editor)}
-          onDeleteNode={handleDeleteNode}
-          onDeleteSub={handleDeleteSub}
-          onOpenVm={openVm}
-          onReload={() => { void model.reload(); }}
+          onTest={ids => { void model.testNodes(ids); }} onStopTest={model.stopTests}
+          onRename={editor => openEditor(editor)} onPick={ns => openDialog({ kind: 'pick', nsId: ns.id })}
+          onDeleteNode={handleDeleteNode} onDeleteSub={handleDeleteSub} onDeleteGroup={removeGroup}
+          onOpenVm={openVm} onReload={() => { void model.reload(); }}
         />
       )}
-    <div className={`nt-root${dragView?.started ? ' dragging' : ''}`} hidden={!active || plain}>
-      <main>
-        <div className="workspace inset">
+      <div className={root} hidden={config}>
+        <div className="nt-canvas" ref={canvasRef}>
           <section
-            id="graph"
-            ref={graphRef}
-            aria-label="账号到本地宿主机的网络路径"
-            style={graphStyle}
-            onPointerDown={onGraphPointerDown}
-            onClickCapture={onGraphClickCapture}
+            id="graph" ref={graphRef} aria-label="账号从哪个节点联网"
+            onPointerDown={onGraphPointerDown} onClickCapture={onGraphClickCapture}
           >
             {!view ? (
               error ? (
-                <div className="empty graph-state" role="alert">
-                  <span>{error}</span>
-                  <button type="button" className="action" onClick={() => { void model.reload(); }}>重试</button>
-                </div>
-              ) : (
-                <div className="empty graph-state" role="status">正在加载网络拓扑…</div>
-              )
-            ) : layout ? (
-              <>
-                {renderFrame(false)}
+                <div className="graph-state" role="alert"><span>{error}</span><Button onClick={() => { void model.reload(); }}>重试</Button></div>
+              ) : <div className="graph-state" role="status">正在加载…</div>
+            ) : layout && (
+              <div className="nt-stage" ref={stageRef} style={{ height: layout.full }}>
                 {renderFrame(true)}
-                {layout.direct.map(member => renderAccount(member))}
-                <span
-                  className={`label ${layout.nativeOn ? '' : 'idle'}`}
-                  style={boxStyle((layout.ar + layout.fw) / 2, layout.directCy - 10)}
-                >{layout.mini ? '直连' : '直接连接'}</span>
-
-                {layout.groups.map(z => {
-                  const groupClass = `group${dragClass(`group:${z.n}`)}`;
-                  const availableTypes = typesForGroup(z, view, engines, localTypes);
-                  return (
-                    <Fragment key={`group-block:${z.ns.id}`}>
-                      {z.types.map(type => (
-                        <div
-                          className="typebox"
-                          key={`typebox:${z.ns.id}:${type.key}`}
-                          style={boxStyle(type.x, type.y, type.w, type.height)}
-                        >
-                          <div className="typehead" style={{ height: type.cap }}>
-                            <AppLogo {...memberProps(type.sample)} />
-                            <span className="tname">{type.label}</span>
-                            <button
-                              type="button"
-                              className="pick"
-                              id={`pick-${z.n}-${safeId(type.label)}`}
-                              data-pick={type.label}
-                              data-group={z.n}
-                              data-key={type.key}
-                              disabled={readOnly}
-                              onClick={e => openPick(z.n, type.key, type.label, e.currentTarget)}
-                            >选择账号</button>
-                          </div>
-                          {type.members.length === 0 ? (
-                            <div className="blank" style={{ height: type.height - type.cap }}>未选择账号</div>
-                          ) : null}
-                        </div>
-                      ))}
-                      {!layout.small ? (
-                        <button
-                          type="button"
-                          id={`port-${z.n}`}
-                          className="jack"
-                          data-exit={z.n}
-                          disabled={readOnly}
-                          style={boxStyle(layout.nsEnd, z.cy)}
-                          title="拖到代理节点接线，或点击选择节点"
-                          aria-label={`${z.ns.name} 的接线端口，点击选择节点`}
-                          aria-haspopup="dialog"
-                          onClick={e => openProxyMenu(z.n, e.currentTarget)}
-                        />
-                      ) : null}
-                      <div
-                        className={groupClass}
-                        data-ns={z.n}
-                        data-ns-id={z.ns.id}
-                        style={boxStyle(layout.pad, z.y, layout.nsEnd - layout.pad, z.h)}
-                      >
-                        <div className="ns-title">
-                          <ProtoIcon name="ns" />
-                          <span title={z.ns.name}>
-                            <span className="ns-name">{z.ns.name}</span>
-                            <span className="ns-state" data-state={z.ns.state} title={z.ns.reason || z.ns.state}>
-                              {namespaceStateText(z.ns)}
-                            </span>
-                          </span>
-                          {availableTypes.length > 0 ? (
-                            <button
-                              type="button"
-                              className="add"
-                              id={`add-${z.n}`}
-                              data-add={z.n}
-                              disabled={readOnly}
-                              onClick={e => openAddType(z.n, e.currentTarget)}
-                            >添加代理类型</button>
-                          ) : null}
-                          <button
-                            type="button"
-                            id={`exit-${z.n}`}
-                            className="assign"
-                            data-exit={z.n}
-                            disabled={readOnly}
-                            title={`更换 ${z.ns.name} 的代理节点`}
-                            aria-haspopup="dialog"
-                            aria-label={`更换 ${z.ns.name} 的代理节点`}
-                            onClick={e => openProxyMenu(z.n, e.currentTarget)}
-                          >
-                            <ProtoIcon name="wire" /><span>接线</span>
-                          </button>
-                        </div>
-                      </div>
-                      {z.rows.map(row => renderAccount(row))}
-                      {z.types.length === 0 ? (
-                        <div
-                          className="blank"
-                          style={{ ...boxStyle(layout.ax, z.top, layout.aw, z.len) }}
-                        >暂无代理类型</div>
-                      ) : null}
-                      {!z.place ? (
-                        <button
-                          type="button"
-                          className="blank"
-                          data-exit={z.n}
-                          id={`free-${z.n}`}
-                          disabled={readOnly}
-                          style={boxStyle(layout.nodeX, z.cy - 24, layout.nodeW, 48)}
-                          onClick={e => openProxyMenu(z.n, e.currentTarget)}
-                        >未接线</button>
-                      ) : null}
-                    </Fragment>
-                  );
-                })}
-
-                {layout.nodes.map(item => renderNode(item))}
-
-                <section
-                  className="host"
-                  style={boxStyle(layout.hx, layout.jy - layout.hw * .602, layout.hw)}
-                  aria-label="本地宿主机，原生与代理模式共用一个出口"
-                >
+                {layout.direct.map(renderAccount)}
+                {!layout.direct.length && <div className="blank nt-slot is-text" style={boxStyle(layout.ax, layout.head, layout.aw, 52)}>没有账号</div>}
+                {renderFrame(false)}
+                {layout.groups.map(renderGroup)}
+                {!layout.groups.length && (
+                  <div className="blank nt-slot is-text nt-first" style={boxStyle(layout.ax, layout.proxyY + layout.head, layout.fw - 2 * layout.ax, 96)}>
+                    <span>{readOnly ? '切换到虚拟机模式后，可以在这里给账号分组、选节点。' : '还没有分组。新建一个并选好节点，放进去的账号就从这个节点联网。'}</span>
+                    {!readOnly && <Button id="create" onClick={e => openEditor({ kind: 'namespace.create' }, e.currentTarget)}><Icon name="plus" size={14} />新建分组</Button>}
+                  </div>
+                )}
+                {layout.nodes.map(renderNode)}
+                <section className="host" style={boxStyle(layout.hx, layout.hy, layout.hw)} aria-label="这台电脑">
                   <Computer active={layout.live} />
-                  <h2>{layout.mini ? <>本地<br />宿主机</> : '本地宿主机'}</h2>
-                  <p><ProtoIcon name="globe" />共用出口</p>
+                  <div><h2>{view.hostName || '这台电脑'}</h2><p>运行 Cosyee</p></div>
                 </section>
-
-                <svg
-                  aria-hidden="true"
-                  className="lineboard"
-                  viewBox={`0 0 ${layout.W} ${layout.full}`}
-                >
-                  <defs>
-                    <linearGradient id={trailId}>
-                      <stop stopColor="white" stopOpacity="0" />
-                      <stop offset="1" stopColor="white" />
-                    </linearGradient>
-                  </defs>
+                <svg aria-hidden="true" className="lineboard" viewBox={`0 0 ${layout.W} ${layout.full}`}>
                   {layout.paths.map(path => (
-                    <g
-                      key={path.id}
-                      data-edge={path.id}
-                      className={path.active ? 'active' : 'inactive'}
-                      style={{ '--color': `var(--${path.color})` } as CSSProperties}
-                    >
-                      <path className="track" d={path.d} />
+                    <g key={path.id} data-edge={path.id} className={path.active ? 'active' : 'inactive'}><path className="track" d={path.d} /></g>
+                  ))}
+                  {layout.pins.map((pin, index) => (
+                    <g key={`pin:${index}`} transform={`translate(${pin.x} ${pin.y})`}>
+                      <circle className={`pin${pin.on ? ' on' : ''}`} r={pin.r} />
+                      {pin.on && <circle className="pin-core" r={pin.r * .46} />}
                     </g>
                   ))}
-                  {layout.pins.map((pin, index) => {
-                    const color = pin.on ? `var(--${pin.color})` : 'var(--off)';
-                    return (
-                      <g key={`pin:${index}`} transform={`translate(${pin.x} ${pin.y})`}>
-                        <circle r={pin.r} fill="var(--surface)" stroke={color} strokeWidth={layout.mini ? 1.45 : 1.9} />
-                        {pin.on ? <circle fill={color} r={pin.r * .46} /> : null}
-                      </g>
-                    );
-                  })}
-                  {dragView?.started && dragView.kind === 'wire' && dragView.wireD ? (
-                    <path
-                      d={dragView.wireD}
-                      style={{ stroke: 'var(--violet)', fill: 'none', strokeWidth: 2.8, strokeDasharray: '5 5', strokeLinecap: 'round' }}
-                    />
-                  ) : null}
+                  {dragView?.wireD && <path className="wire-draft" d={dragView.wireD} />}
                 </svg>
-
-                {dragView?.started && dragView.kind === 'account' ? (
-                  <div
-                    ref={ghostRef}
-                    className="ghost"
-                    style={{ left: dragView.ghostX ?? 0, top: dragView.ghostY ?? 0 }}
-                  >
-                    <ProtoIcon name="ns" />{dragView.ghostText}
-                  </div>
-                ) : null}
-
-                {error && !activeKey ? (
-                  <div className="empty graph-state graph-error" role="alert">
-                    <span>{error}</span>
-                    <button type="button" className="action" onClick={() => { void model.reload(); }}>重试</button>
-                  </div>
-                ) : null}
-              </>
-            ) : null}
+              </div>
+            )}
           </section>
-          <footer className="foot">
-            <div className="legends">
-              <span><i className="line" style={{ color: 'var(--blue)' }} />原生直连</span>
-              <span><i className="line" style={{ color: 'var(--violet)' }} />代理转发</span>
-              <span><i className="line" style={{ color: 'var(--off)' }} />空闲</span>
-            </div>
-            <div className="hint row"><ProtoIcon name="pointer" />点击账号切换 Namespace，拖动端口或点击节点改线</div>
-            <button
-              type="button"
-              className="motion"
-              id="motion"
-              role="switch"
-              aria-label="电流动效"
-              aria-checked={motion}
-              onClick={() => { customMotionRef.current = true; setMotion(value => !value); }}
-            >
-              <span>电流<span className="wide">动效</span></span><i className="switch" />
-            </button>
-          </footer>
         </div>
-      </main>
-    </div>
+        {view && error && !activeKey && (
+          <div className="graph-error" role="alert"><span>{error}</span><Button onClick={() => { void model.reload(); }}>重试</Button></div>
+        )}
+        {view && <footer className="foot">
+          <span className="legend"><i className="on" />连通</span>
+          <span className="legend"><i />未连通</span>
+          {!readOnly && <span className="hint">点账号换分组，也可以拖到另一个分组；点节点换节点</span>}
+          <label className="motion">电流动效<Switch size="sm" id="motion" aria-label="电流动效" checked={motion} onCheckedChange={setMotion} /></label>
+        </footer>}
+        {dragView?.kind === 'account' && (
+          <div ref={ghostRef} className={`ghost${dragView.denied ? ' is-denied' : ''}`} style={{ left: dragView.x, top: dragView.y }}>
+            {dragView.text}<small>{dragView.note}</small>
+          </div>
+        )}
+      </div>
 
-    {/* 弹窗和提示两个页签共用，不能放在会隐藏的拓扑图里 */}
-    <div className={`nt-root nt-layer${plain ? ' is-plain' : ''}`}>
-      <dialog
-        id="dialog"
-        ref={dialogRef}
-        className={`dialog${dialogPop ? ' pop' : ''}`}
-        aria-labelledby={activeKey ? 'dialogTitle' : undefined}
-        onCancel={dialogCancel}
-        onClick={dialogClick}
-        onKeyDown={dialogKeyDown}
-      >
-        {activeKey ? (
-          <>
+      {pop && popContent && <AnchorPanel anchor={pop.anchor} label={popContent.label} onClose={() => setPop(null)}>{popContent.body}</AnchorPanel>}
+      {adding !== null && <AddNodeDialog busy={!!busy} onSubmit={changes => { void submitChanges(changes, '已添加'); }} onClose={() => setAdding(null)} />}
+
+      {/* 弹窗和提示两页共用，不能放在会隐藏的拓扑图里 */}
+      <div className="nt-root nt-layer">
+        <dialog
+          id="dialog" ref={dialogRef} className="dialog" aria-labelledby={activeKey ? 'dialogTitle' : undefined}
+          onCancel={dialogCancel} onClick={dialogClick} onKeyDown={dialogKeyDown}
+        >
+          {activeKey && <>
             <div className="title-row">
               <h2 id="dialogTitle">{dialogTitle}</h2>
-              <button
-                type="button"
-                className="square"
-                aria-label="关闭"
-                title="关闭"
-                onClick={closeActiveDialog}
-              ><ProtoIcon name="close" /></button>
+              <IconButton aria-label="关闭" onClick={closeActiveDialog}><Icon name="close" size={14} /></IconButton>
             </div>
             {dialogContent}
-          </>
-        ) : null}
-      </dialog>
-
-      <div role="status" aria-live="polite" id="toast">
-        {toast ? <span>{toast}</span> : null}
+          </>}
+        </dialog>
+        <div role="status" aria-live="polite" id="toast">{toast ? <span>{toast}</span> : null}</div>
       </div>
     </div>
-    </div>
   );
-}
-
-function placeKeyOf(node: TopologyNode, owners: TopologyNamespace[]) {
-  const raw = node.exit?.country?.trim() || owners.map(ns => ns.exit?.country?.trim()).find(Boolean) || '';
-  const upper = raw.toUpperCase();
-  return upper === 'US' ? 'us' as const : upper === 'JP' ? 'jp' as const : upper === 'SG' ? 'sg' as const : undefined;
-}
-
-function typesForGroup(
-  z: LayoutGroup,
-  view: TopologyView,
-  engines: ReturnType<typeof engineTypes>,
-  localTypes: Record<string, string[]>,
-) {
-  const existing = new Set(z.types.map(type => type.key));
-  const list = engines.filter(item => !existing.has(item.key));
-  for (const key of localTypes[z.ns.id] ?? []) {
-    if (!existing.has(key) && !list.some(item => item.key === key)) {
-      const meta = engines.find(item => item.key === key);
-      if (meta) list.push(meta);
-    }
-  }
-  return list;
-}
-
-function nodePlaceText(node: TopologyNode, owners: TopologyNamespace[]) {
-  const rawCountry = node.exit?.country?.trim() || owners.map(ns => ns.exit?.country?.trim()).find(Boolean) || '';
-  const rawCity = node.exit?.city?.trim() || owners.map(ns => ns.exit?.city?.trim()).find(Boolean) || '';
-  const key = rawCountry.toUpperCase();
-  const country = key === 'US' ? '美国' : key === 'JP' ? '日本' : key === 'SG' ? '新加坡' : (rawCountry || '未核验');
-  return country + (rawCity ? ` · ${rawCity}` : '');
 }

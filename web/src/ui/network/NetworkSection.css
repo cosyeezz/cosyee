@@ -1,0 +1,41 @@
+.cz-netsec {
+  display: flex;
+  flex-direction: column;
+  gap: var(--sp-3);
+  padding: var(--sp-1) 0 var(--sp-2);
+}
+
+.cz-netsec__row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--sp-3);
+}
+
+.cz-netsec__text {
+  display: grid;
+  gap: var(--sp-1);
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.cz-netsec__label {
+  color: var(--text);
+  font-size: var(--fs-sm);
+}
+
+.cz-netsec__row > .ui-switch {
+  flex: none;
+}
+
+.cz-netsec__error {
+  color: var(--danger);
+  overflow-wrap: anywhere;
+}
+
+.cz-netsec__acts {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--sp-2);
+}

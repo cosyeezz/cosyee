@@ -20,7 +20,6 @@ import {
   type ReactNode,
 } from 'react';
 import { createPortal } from 'react-dom';
-import { TOPOLOGY_ROUTES } from '@cosyee/shared';
 import type { ContextSkill, EvolveChange, EvolveFileInfo, EvolveIssue, EvolveSummary, EvolveTarget, EvolveTargetSummary, IssueLayer, IssueStatus, SkillMode } from '@cosyee/shared';
 import { api } from '../../core/api';
 import { Icon } from '../icons/Icon';
@@ -39,7 +38,6 @@ import { Count, IssueRow } from './IssueRow';
 import { MemoryTab } from './MemoryTab';
 import { MetricsTab } from './MetricsTab';
 import { MonitorTab } from './MonitorTab';
-import { NetworkTopology } from './topology/NetworkTopology';
 import { NetworkTab } from './NetworkTab';
 import { ProxySection } from './ProxySection';
 import { PromptTab } from './PromptTab';
@@ -151,27 +149,12 @@ export function EvolvePanel({
     return () => { alive.current = false; };
   }, []);
 
-  // 一级 tab：Skill / Prompt / 自成长 / 记忆 / 运行 / 网络 / 问题；Prompt 下分主会话 / 子代理 / 用户偏好，「问题」下按状态筛选，「运行」下分指标 / 监控，「网络」下分代理 / Tailscale / 网络拓扑
+  // 一级 tab：Skill / Prompt / 自成长 / 记忆 / 运行 / 网络 / 问题；Prompt 下分主会话 / 子代理 / 用户偏好，「问题」下按状态筛选，「运行」下分指标 / 监控，「网络」下分代理 / Tailscale
   const [top, setTop] = useState<EvolveTab>(initialTab ?? tabForTarget(focusTarget));
   const [promptTab, setPromptTab] = useState<PromptSection>((focusTarget && promptSection(focusTarget)) || 'main');
   const [issueStatus, setIssueStatus] = useState<ListStatus>('open'); // focusTarget 打开时落在「问题 / 待处理」
   const [runTab, setRunTab] = useState<RunTab>('metrics');
   const [netTab, setNetTab] = useState<NetTab>('proxy');
-  const [hasTopology, setHasTopology] = useState(false);
-  useEffect(() => {
-    if (top !== 'network') {
-      setHasTopology(false);
-      setNetTab(tab => tab === 'topology' ? NET_TAB[0] : tab);
-      return;
-    }
-    const controller = new AbortController();
-    const { signal } = controller;
-    fetch(TOPOLOGY_ROUTES.view, { method: 'GET', signal, cache: 'no-store' })
-      .then(response => response.status !== 404, () => true)
-      .then(available => { if (!signal.aborted) setHasTopology(available); });
-    return () => controller.abort();
-  }, [top]);
-  const topologyActive = top === 'network' && hasTopology && netTab === 'topology';
   const tab: SubTab = top === 'issues' ? issueStatus : top === 'run' ? runTab : top;
   const [sel, setSel] = useState<string | null>(focusTarget ?? null);
   const lastFocusNonce = useRef(focusNonce);
@@ -465,11 +448,9 @@ export function EvolvePanel({
             ))}
           </div>
           <div className="cz-evolve__head-acts">
-            {!topologyActive && (
-              <button type="button" className="cz-evolve-icon-btn" aria-label="刷新" title="刷新" onClick={refreshAll}>
-                <Icon name="refresh" size={14} />
-              </button>
-            )}
+            <button type="button" className="cz-evolve-icon-btn" aria-label="刷新" title="刷新" onClick={refreshAll}>
+              <Icon name="refresh" size={14} />
+            </button>
             <button type="button" className="cz-evolve-icon-btn" aria-label="关闭" title="关闭" onClick={close}>
               <Icon name="close" size={14} />
             </button>
@@ -524,12 +505,11 @@ export function EvolvePanel({
               aria-label="网络子页"
               value={netTab}
               onChange={setNetTab}
-              items={NET_TAB.filter(t => t !== 'topology' || hasTopology).map((t) => ({ value: t, label: NET_TAB_LABEL[t] }))}
+              items={NET_TAB.map((t) => ({ value: t, label: NET_TAB_LABEL[t] }))}
             />
           </div>
         )}
 
-        <NetworkTopology active={topologyActive} />
         {top === 'prompt' ? (
           <PromptTab
             key={promptTab}
@@ -587,7 +567,7 @@ export function EvolvePanel({
               }}
             />
           </div>
-        ) : topologyActive ? null : top === 'network' ? (
+        ) : top === 'network' ? (
           <div className="cz-evolve__scroll">
             <NetworkTab
               active

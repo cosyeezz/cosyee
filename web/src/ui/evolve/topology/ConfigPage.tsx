@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useState } from 'react';
 import {
   topologyMemberKey,
-  type TopologyChange, type TopologyMemberInfo, type TopologyNode, type TopologySubscription, type TopologyView,
+  type TopologyChange, type TopologyMemberInfo, type TopologyNamespace, type TopologyNode, type TopologySubscription, type TopologyView,
 } from '@cosyee/shared';
 import {
   Button, DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuSeparator, DropdownMenuTrigger,
@@ -9,9 +9,10 @@ import {
 } from '../../kit';
 import { Icon } from '../../icons/Icon';
 import { BrandIcon, type BrandKind } from '../../icons/BrandIcon';
+import { ProtoIcon } from './art';
 import { AddNodeBox, AddNodeDialog } from './AddNodeDialog';
 import { Latency, NodeFlag, NodePicker } from './NodePicker';
-import { formatBytes, vmStateLabel, vmUnavailable, type EditorSpec } from './dialogs';
+import { formatBytes, nodeUsage, vmStateLabel, vmUnavailable, type EditorSpec } from './dialogs';
 import { plainText } from './topology';
 import './config-page.css';
 
@@ -41,20 +42,13 @@ export function vmStatus(view: TopologyView): { tone: StatusDotTone; text: strin
   return { tone, busy, text: `虚拟机${vmStateLabel(vm)}${pct}` };
 }
 
-/** 账号当前的联网状态。只说节点本身的情况，不承诺账号可用。 */
-function statusOf(view: TopologyView, info: TopologyMemberInfo, node?: TopologyNode): {
-  tone: StatusDotTone; text: string; sub?: string; busy?: boolean;
-} {
-  if (info.unsupported) return { tone: 'muted', text: '暂不支持', sub: plainText(info.unsupported) };
-  if (info.missing) return { tone: 'danger', text: '账号已删除', sub: '可在“更多”里清除节点设置' };
-  if (view.readOnly) {
-    return info.namespaceId === null ? { tone: 'muted', text: '走本机网络' }
-      : { tone: 'warn', text: '节点未生效', sub: '可在“更多”里改为不使用节点' };
-  }
-  if (info.locked) return { tone: 'muted', text: '不能更换', sub: plainText(info.locked) };
-  if (info.namespaceId === null) return { tone: 'muted', text: '未选节点', sub: '选好节点才能联网' };
+type RowState = { tone: StatusDotTone; text: string; sub?: string; busy?: boolean };
+
+/** 一个分组和它的节点现在通不通 */
+function lineOf(view: TopologyView, space: TopologyNamespace | undefined, node?: TopologyNode, used = true): RowState {
+  if (!node && !used) return { tone: 'muted', text: '没有节点', sub: '选好节点才能联网' };
   if (!node) return { tone: 'danger', text: '没有节点', sub: '已断网，请重新选择' };
-  const space = view.namespaces.find(n => n.id === info.namespaceId);
+  if (view.vm.state !== 'running') return { tone: 'muted', text: '虚拟机未运行', sub: '启动后才能联网' };
   if (space?.state === 'applying') return { tone: 'warn', text: '正在切换', busy: true };
   if (space?.state === 'blocked' || space?.state === 'fault') {
     return { tone: 'danger', text: '已断网', sub: space.reason ? plainText(space.reason) : '节点连不上' };
@@ -64,6 +58,19 @@ function statusOf(view: TopologyView, info: TopologyMemberInfo, node?: TopologyN
   if (node.state === 'failed') return { tone: 'danger', text: '节点不通', sub: node.error && plainText(node.error) };
   if (node.state === 'ok') return { tone: 'ok', text: '节点正常', sub: exit?.city ? `${exit.city}出口` : undefined };
   return { tone: 'muted', text: '节点未测速' };
+}
+
+/** 账号当前的联网状态。只说节点本身的情况，不承诺账号可用。 */
+function statusOf(view: TopologyView, info: TopologyMemberInfo, node?: TopologyNode): RowState {
+  if (info.unsupported) return { tone: 'muted', text: '暂不支持', sub: plainText(info.unsupported) };
+  if (info.missing) return { tone: 'danger', text: '账号已删除', sub: '可在“更多”里清除节点设置' };
+  if (view.readOnly) {
+    return info.namespaceId === null ? { tone: 'muted', text: '走本机网络' }
+      : { tone: 'warn', text: '节点未生效', sub: '可在“更多”里改为不使用节点' };
+  }
+  if (info.locked) return { tone: 'muted', text: '不能更换', sub: plainText(info.locked) };
+  if (info.namespaceId === null) return { tone: 'muted', text: '未选节点', sub: '选好节点才能联网' };
+  return lineOf(view, view.namespaces.find(n => n.id === info.namespaceId), node);
 }
 
 export interface ConfigPageProps {
@@ -76,6 +83,8 @@ export interface ConfigPageProps {
   onTest: (nodeIds: string[]) => void;
   onStopTest: () => void;
   onRename: (editor: EditorSpec) => void;
+  onPick: (ns: TopologyNamespace) => void;
+  onDeleteGroup: (ns: TopologyNamespace) => void;
   onDeleteNode: (node: TopologyNode) => void;
   onDeleteSub: (sub: TopologySubscription) => void;
   onOpenVm: (anchor: HTMLElement) => void;
@@ -83,7 +92,7 @@ export interface ConfigPageProps {
 }
 
 export function ConfigPage(props: ConfigPageProps) {
-  const { view, busy, error, onSubmit, onOpenVm, onReload } = props;
+  const { view, busy, error, onSubmit, onRename, onPick, onDeleteGroup, onOpenVm, onReload } = props;
   // 记下打开时的数量，节点真的加进来才关窗；失败时内容还在，可以改了再试。
   const [adding, setAdding] = useState<number | null>(null);
   const total = view ? view.nodes.length + view.subscriptions.length : 0;
@@ -95,14 +104,7 @@ export function ConfigPage(props: ConfigPageProps) {
     const bySpace = new Map(view?.namespaces.map(n => [n.id, n.nodeId ? byId.get(n.nodeId) : undefined]));
     return (info: TopologyMemberInfo) => (info.namespaceId ? bySpace.get(info.namespaceId) : undefined);
   }, [view]);
-  const usage = useMemo(() => {
-    const counts = new Map<string, number>();
-    for (const info of view?.members ?? []) {
-      const id = nodeOf(info)?.id;
-      if (id) counts.set(id, (counts.get(id) ?? 0) + 1);
-    }
-    return counts;
-  }, [view, nodeOf]);
+  const usage = useMemo(() => (view ? nodeUsage(view) : new Map<string, number>()), [view]);
 
   if (!view) {
     return error ? (
@@ -159,7 +161,7 @@ export function ConfigPage(props: ConfigPageProps) {
         {!info.unsupported && (
           <div className="ntc-row__node">
             <NodePicker
-              nodes={view.nodes} subscriptions={view.subscriptions} value={node?.id} usage={usage} label={`${info.label}的节点`}
+              nodes={view.nodes} subscriptions={view.subscriptions} value={node?.id} usage={usage} label={`“${info.label}”的节点`}
               disabled={disabled} disabledReason={view.readOnly ? '本机模式不能选节点' : info.locked && plainText(info.locked)}
               allowNone={canClear} linkedHint={linked.length ? `与“${linked.join('”“')}”共用登录，会一起切换` : undefined}
               onPick={id => pick(info, id)} onAdd={() => setAdding(total)}
@@ -179,6 +181,47 @@ export function ConfigPage(props: ConfigPageProps) {
               </DropdownMenuContent>
             </DropdownMenu>
           )}
+        </div>
+      </li>
+    );
+  };
+  const groupRow = (ns: TopologyNamespace) => {
+    const node = view.nodes.find(n => n.id === ns.nodeId);
+    const inside = view.members.filter(m => m.namespaceId === ns.id).map(m => m.label);
+    const state: RowState = view.readOnly ? { tone: 'muted', text: '不生效', sub: '本机模式不使用分组' } : lineOf(view, ns, node, inside.length > 0);
+    return (
+      <li key={ns.id} className="ntc-row" data-group={ns.id}>
+        <span className="ntc-mark"><ProtoIcon name="cube" /></span>
+        <div className="ntc-row__who">
+          <span className="ntc-row__name">{ns.name}</span>
+          <span className="ntc-row__type ntc-row__inside" title={inside.join('、')}>{inside.length ? inside.join('、') : '还没有账号'}</span>
+        </div>
+        <div className="ntc-row__node">
+          <NodePicker
+            nodes={view.nodes} subscriptions={view.subscriptions} value={node?.id} usage={usage} label={`分组“${ns.name}”的节点`}
+            disabled={!!busy || !!view.readOnly} disabledReason={view.readOnly ? '本机模式不能选节点' : undefined} allowNone={!!node}
+            onPick={id => {
+              if (id === ns.nodeId) return;
+              const next = view.nodes.find(n => n.id === id);
+              onSubmit([{ op: 'namespace.node', id: ns.id, nodeId: id }], next ? `${ns.name} 已换到 ${next.name}` : `${ns.name} 不再使用节点`);
+            }}
+            onAdd={() => setAdding(total)}
+          />
+        </div>
+        <div className="ntc-row__state">
+          <span className="ntc-row__st"><StatusDot tone={state.tone} className={state.busy ? 'is-busy' : ''} />{state.text}</span>
+          {state.sub && <span className="ntc-row__sub">{state.sub}</span>}
+        </div>
+        <div className="ntc-row__more">
+          <DropdownMenu>
+            <DropdownMenuTrigger asChild><IconButton aria-label={`分组 ${ns.name} 的更多操作`}><Icon name="more" size={16} /></IconButton></DropdownMenuTrigger>
+            <DropdownMenuContent align="end">
+              <DropdownMenuItem disabled={!!busy || !!view.readOnly} onSelect={() => onPick(ns)}><Icon name="check" size={14} />选择账号</DropdownMenuItem>
+              <DropdownMenuItem disabled={!!busy} onSelect={() => onRename({ kind: 'namespace.rename', ns })}><Icon name="pencil" size={14} />改名</DropdownMenuItem>
+              <DropdownMenuSeparator />
+              <DropdownMenuItem className="ntc-danger" disabled={!!busy} onSelect={() => onDeleteGroup(ns)}><Icon name="trash" size={14} />删除分组</DropdownMenuItem>
+            </DropdownMenuContent>
+          </DropdownMenu>
         </div>
       </li>
     );
@@ -210,6 +253,18 @@ export function ConfigPage(props: ConfigPageProps) {
         <section className="ntc-sec" aria-labelledby="ntc-browser">
           <header className="ntc-sec__head"><h2 id="ntc-browser">AI 浏览器</h2></header>
           <ul className="ntc-panel ntc-list">{browsers.map(row)}</ul>
+        </section>
+      )}
+      {(view.namespaces.length > 0 || (total > 0 && !view.readOnly)) && (
+        <section className="ntc-sec" aria-labelledby="ntc-groups">
+          <header className="ntc-sec__head">
+            <h2 id="ntc-groups">分组</h2><span className="ntc-sec__count">{view.namespaces.length}</span>
+            <span className="ntc-gap" />
+            <Button disabled={!!busy} onClick={() => onRename({ kind: 'namespace.create' })}><Icon name="plus" size={14} />新建分组</Button>
+          </header>
+          {view.namespaces.length
+            ? <ul className="ntc-panel ntc-list">{view.namespaces.map(groupRow)}</ul>
+            : <div className="ntc-note"><p>还没有分组。放在同一个分组的账号共用一个节点，可以一起更换。</p></div>}
         </section>
       )}
       {total > 0 && <NodeSection {...props} view={view} usersOf={id => view.members.filter(m => nodeOf(m)?.id === id)} onAdd={() => setAdding(total)} />}

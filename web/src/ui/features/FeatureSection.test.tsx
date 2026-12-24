@@ -135,7 +135,7 @@ it('切换运行位置随新引擎一起保存，普通开关不带位置', asyn
   expect(chosen()).toEqual(['虚拟机']);
   expect(document.activeElement).toBe(place('虚拟机'));
   expect(group()!.hasAttribute('aria-disabled')).toBe(false);
-  for (const text of ['重启后改用虚拟机', '只有 Codex 与 Pi', '服务会拒绝启动', '设置环境变量 COSYEE_ENGINE_V2=off 启动，先到“网络拓扑”解除绑定，再在这里改为本机', '请在方便时手动重启服务']) expect(host.textContent).toContain(text);
+  for (const text of ['重启后改用虚拟机', '只有 Codex 与 Pi', '虚拟机打不开时，服务照常启动', '先到“虚拟机与网络”解除绑定，再在这里改为本机', '服务启动不了时，设置环境变量 COSYEE_ENGINE_V2=off 启动', '请在方便时手动重启服务']) expect(host.textContent).toContain(text);
 
   answer(placed('wsl2', 'direct', state(false, true)));
   await click(0);
@@ -160,7 +160,7 @@ it('切本机因绑定被拒时完整显示服务端文案且保持原位置', a
   answer(placed('wsl2', 'wsl2'));
   await mount();
   await open();
-  const reason = '还有账号（工作号）和浏览器（主浏览器）绑定了网络出口，请先到“网络拓扑”解除绑定';
+  const reason = '还有账号（工作号）和浏览器（主浏览器）绑定了网络出口，请先到“虚拟机与网络”解除绑定';
   http.mockResolvedValueOnce(Response.json({ error: { message: reason } }, { status: 409 }));
   await act(async () => place('本机').click());
   expect(host.querySelector('[role=alert]')?.textContent).toBe(`保存失败，${reason}`);
