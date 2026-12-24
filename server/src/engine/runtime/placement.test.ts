@@ -221,7 +221,11 @@ describe('账号放置', () => {
   it('打开沙箱失败、核验未通过或绑定中途改变均阻断', async () => {
     const f = setup();
     f.open.mockRejectedValueOnce(new Error('offline'));
-    await expect(f.p.driver(ref)).rejects.toMatchObject({ code: 'EGRESS_BLOCKED' });
+    await expect(f.p.driver(ref)).rejects.toMatchObject({ code: 'EGRESS_BLOCKED', message: '沙箱或网络出口不可用' });
+    f.open.mockRejectedValueOnce(fault('ENGINE_UNAVAILABLE', '虚拟机 CLI 安装或校验失败'));
+    await expect(f.p.driver(ref)).rejects.toMatchObject({
+      code: 'EGRESS_BLOCKED', message: '沙箱或网络出口不可用：虚拟机 CLI 安装或校验失败',
+    });
     f.change('idle');
     f.registry.options.sandbox!.network = undefined;
     await expect(f.p.driver(ref)).rejects.toMatchObject({ code: 'EGRESS_BLOCKED' });
