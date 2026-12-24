@@ -1,6 +1,7 @@
 // Kiro 账号登录：同一时间只允许一个，10 分钟超时，可取消，失败不留目录与服务里的残留；重新登录失败时旧凭据原样保留。
 // 取得凭据后交给 KiroAccountAdmin 映射到内置 kiro.rs 服务（分组 + 凭据 + 客户端 Key）。
-// 支持 5 种方式：
+// 支持 7 种方式：
+//   - google / github：Kiro 官方登录页授权，本机临时监听接收回调（见 social.ts）
 //   - builderId / idc：AWS SSO OIDC 设备码授权（严格校验 region 与 startUrl，防 SSRF）
 //   - kiroIde：只读导入 ~/.aws/sso/cache/kiro-auth-token.json（IdC 时校验 40 位 hex clientIdHash 读同目录客户端文件）
 //   - kiroCli：动态 import('node:sqlite') 只读打开 kiro-cli 数据库的 auth_kv 表
@@ -30,6 +31,7 @@ import {
   normalizeStartUrl,
   sanitizeKiroError,
 } from './sanitize.js';
+import { type SocialAuth, type SocialProvider, startSocialAuth } from './social.js';
 
 const BUILDER_ID_START_URL = 'https://view.awsapps.com/start';
 const DEFAULT_REGION = 'us-east-1';
@@ -86,6 +88,8 @@ export interface KiroLoginOptions {
   loginTimeoutMs?: number;
   /** 测试替换：设备码轮询间隔（传入服务端返回的秒数，返回实际等待毫秒） */
   pollDelayMs?: (intervalSec: number) => number;
+  /** 测试替换：Google / GitHub 登录的回调端口 */
+  callbackPorts?: readonly number[];
   /** 测试替换：动态加载 node:sqlite */
   loadSqlite?: () => Promise<{ DatabaseSync: new (file: string, opts?: { readOnly?: boolean }) => SqliteDbLike }>;
 }
@@ -109,6 +113,8 @@ interface LoginJob {
   ac: AbortController;
   timer: ReturnType<typeof setTimeout> | null;
   done: Promise<void>;
+  /** Google / GitHub 登录正在等回调时才有 */
+  social?: SocialAuth;
 }
 
 export function defaultKiroIdeTokenPath(): string {
@@ -293,8 +299,19 @@ export class KiroLogin {
     // 先撤下可续接进度，再通知可能同步查询状态的 abort 监听器。
     state.status = 'failed';
     state.url = state.userCode = null;
+    delete state.acceptsCallback;
     state.error = reason;
     job.ac.abort(new Error(reason));
+  }
+
+  /** 浏览器不在本机、无法自动跳回时，手动提交回调链接 */
+  submitCallback(loginId: string, url: unknown): void {
+    const job = this.job;
+    if (!job || job.state.loginId !== loginId || activeLogins.get(this.root) !== job) {
+      throw new HttpError(404, '登录已结束或不存在');
+    }
+    if (job.state.status !== 'waiting' || !job.social) throw new HttpError(409, '当前登录不需要回调链接');
+    job.social.submit(url);
   }
 
   cancelLogin(loginId: string): void {
@@ -326,8 +343,12 @@ export class KiroLogin {
     try {
       // 1. 获取凭据（映射到服务之前先完成 OIDC / 导入，取消时零残留）
       let cred: KiroCredentialEntry;
+      let method = params.method;
 
-      if (params.method === 'builderId' || params.method === 'idc') {
+      if (method === 'google' || method === 'github') {
+        // 用户可能在 Kiro 页面上改选另一个，以实际授权的方式登记。
+        ({ cred, method } = await this.loginSocial(job, method, ac.signal));
+      } else if (params.method === 'builderId' || params.method === 'idc') {
         cred = await this.loginOidc(job, params.region, params.startUrl, ac.signal);
       } else if (params.method === 'kiroIde') {
         cred = this.importKiroIde().cred;
@@ -354,7 +375,7 @@ export class KiroLogin {
         await accounts.stopAccountProcesses(target);
         ac.signal.throwIfAborted();
         await admin.relogin({
-          accountId: target, dir: existingDir, method: params.method, cred, signal: ac.signal, recheck,
+          accountId: target, dir: existingDir, method, cred, signal: ac.signal, recheck,
           emailTaken: (email) => !!accounts.kiroEmailTaken?.(email, target),
           commit: models => {
             ac.signal.throwIfAborted();
@@ -370,7 +391,7 @@ export class KiroLogin {
         await admin.addAccount({
           accountId: id,
           dir,
-          method: params.method,
+          method,
           cred,
           signal: ac.signal,
           emailTaken: (email) => !!accounts.kiroEmailTaken?.(email),
@@ -397,6 +418,50 @@ export class KiroLogin {
       if (job.timer) clearTimeout(job.timer);
       job.timer = null;
       if (activeLogins.get(this.root) === job) activeLogins.delete(this.root);
+    }
+  }
+
+  /** Kiro 官方登录页授权（google / github） */
+  private async loginSocial(
+    job: LoginJob,
+    provider: SocialProvider,
+    signal: AbortSignal,
+  ): Promise<{ cred: KiroCredentialEntry; method: SocialProvider }> {
+    const auth = await startSocialAuth({
+      provider, signal, fetch: this.fetchFn(), ports: this.opts.callbackPorts, now: () => this.now(),
+    });
+    try {
+      signal.throwIfAborted();
+      job.social = auth;
+      job.state.url = auth.url;
+      job.state.acceptsCallback = true;
+      job.state.status = 'waiting';
+      const grant = await auth.callback;
+      signal.throwIfAborted();
+      // 回调已收到：登录页与粘贴入口都不再有用。
+      job.state.status = 'starting';
+      job.state.url = null;
+      const token = await auth.exchange(grant);
+      signal.throwIfAborted();
+      return {
+        method: grant.provider,
+        cred: buildKiroCredential(
+          {
+            authMethod: 'social',
+            refreshToken: token.refreshToken,
+            accessToken: token.accessToken,
+            expiresAt: token.expiresAt,
+            profileArn: token.profileArn,
+            authRegion: DEFAULT_REGION,
+            apiRegion: kiroApiRegion(DEFAULT_REGION, token.profileArn),
+          },
+          this.now(),
+        ),
+      };
+    } finally {
+      job.social = undefined;
+      delete job.state.acceptsCallback;
+      auth.close();
     }
   }
 

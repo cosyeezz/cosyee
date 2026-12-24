@@ -17,7 +17,7 @@ function setup(overrides: Partial<EngineCoreInit> = {}) {
   const setConfig = vi.fn();
   const hooks = {
     onStatus: vi.fn(), onEvent: vi.fn(), onSettings: vi.fn(), onWaiting: vi.fn(),
-    onTurnEnd: vi.fn(), onExit: vi.fn(), onStopped: vi.fn(), onMode: vi.fn(),
+    onTurnEnd: vi.fn(), onCompactSettled: vi.fn(), onExit: vi.fn(), onStopped: vi.fn(), onMode: vi.fn(),
   };
   const core = new EngineCore({
     engine: 'agy', sessionId, config, hooks, driver: { deliver, cancel, setConfig, canSteer: () => true },
@@ -33,6 +33,53 @@ afterEach(() => {
 });
 
 describe('EngineCore', () => {
+  it.each(['exec_command', 'mcp__cosyee__record_decision', 'request_compaction', '文字停轮'])('边界收尾：%s，只有实际工作才等后台', name => {
+    const { core, hooks, cancel } = setup();
+    core.requestCompaction();
+    core.markCompacted();
+    core.toolUseStart('first', 'read');
+    core.markCompacted();
+    if (name !== '文字停轮') core.toolUseStart('second', name);
+    core.setBackground(0, 1);
+    core.turnEnd();
+    if (name === 'exec_command') {
+      expect(core.waitingDetail()?.awaited).toBe(1);
+      expect(hooks.onTurnEnd).not.toHaveBeenCalled();
+      core.setBackground(0);
+    } else {
+      expect(core.status).toBe('idle');
+      expect(core.waitingDetail(true)?.awaited).toBe(1);
+      expect(cancel).not.toHaveBeenCalled();
+    }
+    expect(hooks.onTurnEnd).toHaveBeenCalledWith(expect.objectContaining({ resumedAfterCompact: name === 'exec_command' }));
+  });
+
+  it('边界收尾：手动等待时主动结束 limbo，不取消后台', () => {
+    let waiting = false;
+    const { core, cancel } = setup({ compactWaiting: () => waiting });
+    core.setBackground(0, 1);
+    core.turnEnd();
+    waiting = true;
+    core.settleWaiting();
+    expect(core.status).toBe('idle');
+    expect(core.canReset()).toBe(false);
+    expect(cancel).not.toHaveBeenCalled();
+  });
+
+  it('边界收尾：排队派发前结束压缩，同步续接不重复派发', () => {
+    const { core, hooks, deliver } = setup();
+    core.turnEnd();
+    core.send('/compact', config, 'b', undefined, 'compact-request');
+    core.send('queued', config, 'c', 'later');
+    core.markCompacted();
+    hooks.onCompactSettled.mockImplementation(() => core.send('continue', config, 'd', 'later', 'continue'));
+    core.turnEnd();
+    expect(hooks.onCompactSettled).toHaveBeenCalledOnce();
+    expect(deliver.mock.calls.map(([t]) => t)).toEqual(['first', '/compact', 'queued']);
+    core.turnEnd();
+    expect(deliver.mock.calls.map(([t]) => t)).toEqual(['first', '/compact', 'queued', 'continue']);
+  });
+
   it.each(['fatal', 'rate_limit'] as const)('停止 %s 保留队列', kind => {
     const { core, hooks, deliver } = setup();
     core.send('later', config, 'b', 'later');
@@ -40,6 +87,27 @@ describe('EngineCore', () => {
     expect(hooks.onStopped).toHaveBeenCalledWith({ kind, reason: 'error' });
     expect(deliver).toHaveBeenCalledOnce();
     expect(core.queueItems()[0]).toMatchObject({ id: 'b', held: 'restart' });
+  });
+
+  it('请求只认之后的边界，awaited 跨压缩轮留到续接轮等待', () => {
+    const { core, hooks, cancel } = setup();
+    core.setBackground(0, 1);
+    core.markCompacted();
+    core.requestCompaction();
+    core.turnEnd();
+    expect(hooks.onTurnEnd).toHaveBeenCalledWith(expect.objectContaining({ compactedInTurn: false, compactRequestedInTurn: true }));
+    expect(core.canReset()).toBe(false);
+    core.send('/compact', config, 'b', undefined, 'compact-request');
+    core.markCompacted();
+    core.turnEnd();
+    expect(core.status).toBe('idle');
+    expect(core.canReset()).toBe(false);
+    core.send('continue', config, 'c', undefined, 'continue');
+    core.turnEnd();
+    expect(core.waitingDetail()?.awaited).toBe(1);
+    core.setBackground(0);
+    expect(core.canReset()).toBe(true);
+    expect(cancel).not.toHaveBeenCalled();
   });
 
   it('主动关停后的退出只记中断，不触发自动重试', () => {

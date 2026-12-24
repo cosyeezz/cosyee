@@ -68,7 +68,7 @@ import { scheduler } from '../scheduler/index.js';
 import { formatSpawnCmd, recordChild } from '../childRegistry.js';
 import { apiFlagEnv, claudeEnv, killTree, killTreeSync, removePrivateSettings, resolveClaude, spawnSpec, writePrivateSettings, watchProxyChild } from './bin.js';
 import type { CompactAdvisor } from './compactAdvisor.js';
-import { cleanCompactFocus, precompactChecklist } from './compactChecklist.js';
+import { cleanCompactFocus, compactDelegates, precompactChecklist } from './compactChecklist.js';
 import { ControlTracker } from './control.js';
 import { type Announced, changeNotice, gateReason, PLAN_APPROVED_NOTE, stateNote } from './notices.js';
 import { type DecisionStore, renderDecisions } from './decisionStore.js';
@@ -87,6 +87,15 @@ export interface RunnerStopInfo {
   resetsAt?: number;
 }
 
+interface CompactTask {
+  type: string;
+  description?: string;
+  started: number;
+  toolId?: string;
+  output?: string;
+  status?: string;
+}
+
 export interface TurnEndInfo {
   /** 引擎明确报告的本轮失败原因；正常结束但未交接时不填。 */
   failureReason?: string;
@@ -96,8 +105,10 @@ export interface TurnEndInfo {
   ok: boolean;
   /** 本轮是否被用户中断或回退 */
   interrupted: boolean;
-  /** 本轮内主线程是否收到了 compact_boundary */
+  /** 本轮主线程是否收到 compact_boundary；若有请求，只算最后一次请求之后的边界 */
   compactedInTurn: boolean;
+  /** 本轮最后一次压缩边界后主线程是否调用过工具（不含记录纪要和请求压缩） */
+  resumedAfterCompact?: boolean;
   /** 本轮内主线程是否调用过 request_compaction（即使随后被同轮自动压缩消化） */
   compactRequestedInTurn: boolean;
   /** 本轮是否因排空钩子（PreToolUse / PostToolUse）在工具边界被拦停 */
@@ -113,6 +124,7 @@ export interface RunnerHooks {
   onSettings(applied: AppliedSettings): void;
   /** 一轮结束（回到 idle，或进程在回合中意外退出）；进程可能仍在，也可能已不在 */
   onTurnEnd(info?: TurnEndInfo): void;
+  onCompactSettled?(): void;
   /** 本轮因错误停止（错误 result 收尾，或进程非主动异常退出） */
   onStopped?(info: RunnerStopInfo): void;
   /** 本轮以成功 result 正常收尾（用于清除之前的错误停止记录） */
@@ -176,6 +188,7 @@ export interface RunnerInit {
   sessionExists?: () => boolean;
   config: SessionConfig;
   hooks: RunnerHooks;
+  compactWaiting?(): boolean;
   /** 仅为读取上下文 / 设置而启动（不发消息），空闲回收更快 */
   probe?: boolean;
   timings?: Partial<RunnerTimings>;
@@ -554,8 +567,11 @@ export class Runner implements MainEngine {
   private expectNext = false;
   /** 后台任务 task_id → 分类（awaited=等结果，persistent=常驻如 dev server） */
   private tasks = new Map<string, BackgroundTaskKind>();
+  private taskDetails = new Map<string, CompactTask>();
+  /** 从请求到 SessionStart(compact)，包含请求轮与压缩轮之间的间隙。 */
+  private finishedDuringCompact?: Map<string, CompactTask>;
   /** 最近见过的 tool_use id → { name, input, mainThread }，供 task_started 分类后台任务与 hook 区分主线程用 */
-  private toolUses = new Map<string, { name: string; input: unknown; mainThread: boolean }>();
+  private toolUses = new Map<string, { name: string; input: unknown; mainThread: boolean; output?: string }>();
   /** 主线程连续只读查找计数（固定委派下满额提醒改派子代理） */
   private searchStreak = new SearchStreak();
   /** 本轮主线程尚未收到 tool_result 的 tool_use id（按发出顺序） */
@@ -577,6 +593,10 @@ export class Runner implements MainEngine {
   private pendingTurnOk = false;
   /** 本轮内主线程是否收到了 compact_boundary */
   private turnCompacted = false;
+  private resumedAfterCompact = false;
+  private readonly compactWaiting?: RunnerInit['compactWaiting'];
+
+  compactSettled(): void { this.turnCompactPipeline = false; }
   /** 本轮内主线程是否调用过 request_compaction */
   private turnCompactRequested = false;
   /** 本轮是 /compact 命令轮，压缩完即收尾，不等后台委派，等待交给续接轮 */
@@ -634,6 +654,7 @@ export class Runner implements MainEngine {
     this.delegateJobs = init.delegateJobs;
     this.getProfileId = init.profileId;
     this.compression = init.compression;
+    this.compactWaiting = init.compactWaiting;
     this.advisor = init.advisor;
     this.announcedStore = init.announced;
     this.now = init.now ?? Date.now;
@@ -1464,6 +1485,7 @@ export class Runner implements MainEngine {
     if (isCompactCheck) this.checklistIssued = true;
     const isCompactTurn = isCompactCmd || isCompactCheck || /^\/compact(?:\s|$)/i.test(text.trim());
     const wire = isCompactCmd || isCompactCheck ? text : this.wireText(text, config);
+    if (isCompactTurn && !isCompactCheck) this.finishedDuringCompact ??= new Map();
 
     if (this._status === 'idle' && !fresh) {
       // 新一轮
@@ -1612,6 +1634,7 @@ export class Runner implements MainEngine {
   }
 
   private beginTurn(): void {
+    this.resumedAfterCompact = false;
     this.idleInjected.clear();
     this.turnSeq++;
     this.buffer = [];
@@ -1707,7 +1730,7 @@ export class Runner implements MainEngine {
     this.stdinQueued.delete(id);
     this.stdinWritten.delete(id);
     if (!this.takeQueued(id)) return;
-    if (this.limbo && !this.queue.some((q) => !q.held) && this.injected.size === 0 && this.awaitedTaskCount() === 0 && !this.awaitingDelegates()) this.finishTurn();
+    if (this.limbo && !this.queue.some((q) => !q.held) && this.injected.size === 0 && !this.awaitingTasks() && !this.awaitingDelegates()) this.finishTurn();
   }
 
   /** command_lifecycle 帧：按 command_uuid 维护排队列表。帧本身不转发给前端 */
@@ -2317,14 +2340,32 @@ export class Runner implements MainEngine {
     } catch { /* 进程已退出 */ }
   }
 
-  /**
-   * 构造压缩后应带回给模型的上下文段落（在跑委派、工具限制、计划交接要求、纪要）。
-   * 供 SessionStart(compact) hook 与压缩后重建（maybeResetRunner）共用。
-   */
+  private runningCommands(): string[] {
+    return Array.from(this.taskDetails, ([id, t]) => {
+      const time = new Date(t.started);
+      const hhmm = `${String(time.getHours()).padStart(2, '0')}:${String(time.getMinutes()).padStart(2, '0')}`;
+      return `task_id ${id}, "${t.description || t.type}", started ${hhmm}${t.output ? `, output ${t.output}` : ''}`;
+    });
+  }
+
+  compactTasks(): string[] {
+    return [...this.runningCommands(), ...compactDelegates(this.delegateJobs ?? this.localJobs)];
+  }
+
+  /** SessionStart(compact) 补回委派、后台命令、工具限制、计划交接要求与纪要。 */
   buildCompactNote(opts?: { includeState?: boolean }): string | null {
     const parts: string[] = [];
     const note = this.mcp ? (this.delegateJobs ?? this.localJobs)?.compactNote() : null;
     if (note) parts.push(note);
+    const commands = this.runningCommands().map(line => `- running: ${line}`);
+    for (const [id, t] of this.finishedDuringCompact ?? []) {
+      commands.push(`- finished during compaction: task_id ${id}, status ${t.status}${t.output ? `, output ${t.output}` : ''}`);
+    }
+    if (commands.length) parts.push([
+      'Background commands after context compaction (host state, not a user message):',
+      ...commands,
+      'Running commands notify you when they finish; do not poll or start them again.',
+    ].join('\n'));
     if (opts?.includeState !== false && this._startSnapshot) {
       const stNote = stateNote(this.currentAnnounced(), this._wireTools);
       if (stNote) parts.push(stNote);
@@ -2344,6 +2385,7 @@ export class Runner implements MainEngine {
     let response: Json = {};
     try {
       const text = this.buildCompactNote();
+      this.finishedDuringCompact = undefined;
       if (text) response = { hookSpecificOutput: { hookEventName: 'SessionStart', additionalContext: text } };
     } catch { /* 出错就不介入 */ }
     try {
@@ -2361,7 +2403,10 @@ export class Runner implements MainEngine {
       };
     }
     const focus = typeof args?.focus === 'string' ? cleanCompactFocus(args.focus) : '';
+    this.resumedAfterCompact = false;
     this.turnCompactRequested = true;
+    this.turnCompacted = false;
+    this.finishedDuringCompact ??= new Map();
     if (this.compression) {
       this.checklistIssued = true;
       return { content: [{ type: 'text', text: this.compression.request(focus) }] };
@@ -2371,7 +2416,7 @@ export class Runner implements MainEngine {
       this.checklistIssued = true;
       const items = this.decisionStore ? this.decisionStore.list(this.sessionId) : [];
       return {
-        content: [{ type: 'text', text: `${precompactChecklist(items)}\n\n完成后以一行状态结束本轮。` }],
+        content: [{ type: 'text', text: `${precompactChecklist(items, this.compactTasks())}\n\n完成后以一行状态结束本轮。` }],
       };
     }
     return {
@@ -2407,7 +2452,7 @@ export class Runner implements MainEngine {
             this.preCompactBlockUsed = used;
             this.checklistIssued = true;
             const items = this.decisionStore ? this.decisionStore.list(this.sessionId) : [];
-            const note = `${this.compression?.checklist() ?? precompactChecklist(items)}
+            const note = `${this.compression?.checklist() ?? precompactChecklist(items, this.compactTasks())}
 
 上下文已到压缩线，先执行清单，然后立刻调用 request_compaction 并结束本轮。`;
             this.preCompactNote = note;
@@ -2644,7 +2689,7 @@ export class Runner implements MainEngine {
         this.turnInterrupted = true;
         this.turnCompactRequested = false;
         this.turnCompactPipeline = false;
-        if (this.compression) this.compression.cancel();
+        if (this.compression) this.compression.cancel('回退');
         else this.advisor?.cancelRequest();
         this.queueStore?.removeWhere(this.sessionId, (m) => m.state !== 'held' || m.heldReason !== 'restart');
         this.stdinQueued.clear();
@@ -2817,12 +2862,18 @@ export class Runner implements MainEngine {
         this._compactedAt = this.now();
         this._postCompactAssistant = false;
         this.turnCompacted = true;
+        this.resumedAfterCompact = false;
+        this.finishedDuringCompact = undefined;
         this.checklistIssued = false;
         this.preCompactBlocked = false;
         this.preCompactBlockUsed = 0;
         this.clearPreCompactNote();
         if (!this.compression) this.advisor?.observeCompact();
       } else if (msg.subtype === 'status' && !msg.parent_tool_use_id) {
+        if (msg.status === 'compacting') this.finishedDuringCompact ??= new Map();
+        else if (msg.status === null && !msg.compact_result && !this.turnCompactRequested && !this.turnCompactPipeline) {
+          this.finishedDuringCompact = undefined;
+        }
         this.syncCliMode(msg.permissionMode);
       }
       this.trackTasks(msg);
@@ -2857,6 +2908,9 @@ export class Runner implements MainEngine {
         if (first !== undefined) this.toolUses.delete(first);
       }
       if (mainThread && msg.isReplay !== true) {
+        if (this.turnCompacted && name && !/^(?:mcp__cosyee__)?(?:record_decision|request_compaction)$/.test(name)) {
+          this.resumedAfterCompact = true;
+        }
         this.activeToolUses.add(b.id);
         addedMainTool = true;
       }
@@ -2890,6 +2944,14 @@ export class Runner implements MainEngine {
     for (const b of content) {
       if (!b || typeof b !== 'object' || b.type !== 'tool_result' || typeof b.tool_use_id !== 'string' || !b.tool_use_id) continue;
       if (this.activeToolUses.delete(b.tool_use_id)) resolvedMainTool = true;
+      const tool = this.toolUses.get(b.tool_use_id);
+      if (tool?.name === 'Bash' && typeof b.content === 'string') {
+        const output = /Output is being written to: *([^\r\n]{1,4096})(?:\r?\n|$)/.exec(b.content)?.[1]?.trim();
+        if (output) {
+          tool.output = output;
+          for (const t of this.taskDetails.values()) if (t.toolId === b.tool_use_id) t.output = output;
+        }
+      }
       if (monitor) {
         const isError = b.is_error === true;
         monitor.end(b.tool_use_id, isError ? 'error' : 'ok', isError ? toolResultErrorSummary(b) : undefined, at);
@@ -2906,6 +2968,17 @@ export class Runner implements MainEngine {
     let n = 0;
     for (const kind of this.tasks.values()) if (kind === 'awaited') n++;
     return n;
+  }
+
+  private compactPending(): boolean {
+    return (this.turnCompactRequested && !(this.turnCompacted && this.resumedAfterCompact)) ||
+      this.turnCompactPipeline || !!this.compactWaiting?.();
+  }
+
+  private awaitingTasks(): boolean {
+    // 换号排空仍需等到安全点，否则换进程会杀掉命令。
+    return this.awaitedTaskCount() > 0 && ((this._draining && this._drainReason === 'account') ||
+      !this.compactPending());
   }
 
   private persistentTaskCount(): number {
@@ -2941,7 +3014,7 @@ export class Runner implements MainEngine {
 
   private canFinishLimbo(): boolean {
     return (
-      this.awaitedTaskCount() === 0 &&
+      !this.awaitingTasks() &&
       !this.queue.some((q) => !q.held) &&
       this.injected.size === 0 &&
       !this.awaitingDelegates()
@@ -2965,6 +3038,37 @@ export class Runner implements MainEngine {
     this.limboGraceTimer.unref();
   }
 
+  private rememberTask(msg: Json): void {
+    const id = msg.task_id as string;
+    const prev = this.taskDetails.get(id);
+    const toolId = typeof msg.tool_use_id === 'string' ? msg.tool_use_id : prev?.toolId;
+    const tool = toolId ? this.toolUses.get(toolId) : undefined;
+    const input = tool?.input as Json | undefined;
+    const command = typeof input?.command === 'string' ? input.command.trim() : '';
+    // 没有说明时只取程序名；CLI 自动生成的说明也可能直接采用命令首行。
+    const firstLine = command.split(/[\r\n]/, 1)[0] ?? '';
+    const description = [input?.description, msg.description, prev?.description]
+      .find(s => typeof s === 'string' && s.trim() && (!firstLine || !s.includes(firstLine)));
+    const type = typeof msg.task_type === 'string' ? msg.task_type : prev?.type ?? tool?.name ?? 'background task';
+    const program = /^([\w.-]{1,120})\s/.exec(command)?.[1];
+    this.taskDetails.set(id, {
+      type, toolId, output: tool?.output ?? prev?.output,
+      started: Number.isFinite(msg.start_time) ? msg.start_time : prev?.started ?? this.now(),
+      description: description?.trim().slice(0, 120) || (program ? `${program} …` : undefined),
+    });
+  }
+
+  private endTask(id: string, status?: unknown, output?: unknown): void {
+    this.tasks.delete(id);
+    const task = this.taskDetails.get(id) ?? this.finishedDuringCompact?.get(id);
+    this.taskDetails.delete(id);
+    if (!task || !this.finishedDuringCompact) return;
+    // task_updated 通常先到，稍后的 notification 才有输出文件。
+    task.status = typeof status === 'string' ? status : task.status ?? 'unknown';
+    if (typeof output === 'string') task.output = output;
+    this.finishedDuringCompact.set(id, task);
+  }
+
   private trackTasks(msg: Json): void {
     switch (msg.subtype) {
       case 'background_tasks_changed': {
@@ -2973,10 +3077,12 @@ export class Runner implements MainEngine {
           for (const t of msg.tasks) {
             if (!t || typeof t.task_id !== 'string') continue;
             // 保留此前通过 task_started + tool_use 判出的分类；没对上时按 task_type 兜底
+            this.rememberTask(t);
             const prev = this.tasks.get(t.task_id);
             next.set(t.task_id, prev ?? classifyBackgroundTask({ taskType: typeof t.task_type === 'string' ? t.task_type : undefined }));
           }
         }
+        for (const id of this.tasks.keys()) if (!next.has(id)) this.endTask(id);
         this.tasks = next;
         break;
       }
@@ -2988,11 +3094,12 @@ export class Runner implements MainEngine {
             toolName: tool?.name,
             toolInput: tool?.input,
           });
+          this.rememberTask(msg);
           this.tasks.set(msg.task_id, kind);
         }
         break;
       case 'task_notification':
-        if (typeof msg.task_id === 'string') this.tasks.delete(msg.task_id);
+        if (typeof msg.task_id === 'string') this.endTask(msg.task_id, msg.status, msg.output_file);
         break;
       case 'task_updated': {
         const st = msg.patch?.status;
@@ -3000,7 +3107,7 @@ export class Runner implements MainEngine {
           typeof msg.task_id === 'string' &&
           (st === 'completed' || st === 'failed' || st === 'killed' || st === 'cancelled' || st === 'stopped')
         ) {
-          this.tasks.delete(msg.task_id);
+          this.endTask(msg.task_id, st);
         }
         break;
       }
@@ -3086,7 +3193,15 @@ export class Runner implements MainEngine {
     this.expectNext = more;
     // 还有排队的消息 / 等结果类（awaited）后台任务 / 后台委派：保持 running，等 CLI 自动续轮（委派完成通知注入后续轮）；
     // 只剩常驻任务（如开发服务器）时直接收尾回到 idle
-    if (more || this.awaitedTaskCount() > 0 || this.awaitingDelegates()) {
+    if (more && this.turnCompactPipeline && this.turnCompacted) {
+      this.compactSettled();
+      this.hooks.onCompactSettled?.();
+    }
+    if (more && this.turnCompactRequested) {
+      const queued = this.queue.filter(q => !q.held).length + this.injected.size;
+      console.info(`[compact ${this.sessionId.slice(0, 8)}] 推迟：排队=${queued}`);
+    }
+    if (more || this.awaitingTasks() || this.awaitingDelegates()) {
       this.limbo = true;
       this.armLimbo();
       this.emitWaiting();
@@ -3101,7 +3216,7 @@ export class Runner implements MainEngine {
    * 例外：本轮模型请求过压缩，或本轮是 /compact 命令轮——照常收尾让压缩流程走，压缩后的续接轮再接着等。
    */
   private awaitingDelegates(): boolean {
-    if (this.turnCompactRequested || this.turnCompactPipeline) return false;
+    if (this.compactPending()) return false;
     return (this.delegateJobs ?? this.localJobs)?.hasBackground() === true;
   }
 
@@ -3149,14 +3264,18 @@ export class Runner implements MainEngine {
     if (this._status === 'idle') return;
     const stopped = this.pendingStop;
     const turnOk = this.pendingTurnOk;
+    const keepTasks = (this.turnCompactRequested || this.turnCompactPipeline || this.compactWaiting?.()) && !this.turnInterrupted;
+    if (!keepTasks || this.turnCompacted || !turnOk) this.finishedDuringCompact = undefined;
     const info: TurnEndInfo = {
       ok: !stopped && !this.turnInterrupted && turnOk,
+      resumedAfterCompact: this.resumedAfterCompact,
       interrupted: this.turnInterrupted,
       compactedInTurn: this.turnCompacted,
       compactRequestedInTurn: this.turnCompactRequested,
       turnEvents: this.buffer,
       drainStopped: this._drainStoppedInTurn,
     };
+    this.resumedAfterCompact = false;
     this.pendingStop = null;
     this.pendingTurnOk = false;
     this.turnCompacted = false;
@@ -3175,8 +3294,8 @@ export class Runner implements MainEngine {
     this.interrupting = false;
     this.injected.clear(); // 收尾后没来得及开始的注入消息，CLI 之后会按空闲开轮处理
     // 只清掉 awaited 任务（例如 limbo 超时 / 中断放弃等待）；常驻任务跨轮保留，仅由结束事件或快照移除
-    for (const [id, kind] of this.tasks) {
-      if (kind === 'awaited') this.tasks.delete(id);
+    if (!keepTasks) {
+      for (const [id, kind] of this.tasks) if (kind === 'awaited') this.endTask(id);
     }
     this.notifyTasks();
     this.clearLimbo();
@@ -3194,6 +3313,8 @@ export class Runner implements MainEngine {
     this.setStatus('idle');
     if (this.alive) this.armIdle(this.timings.idleMs);
     this.hooks.onTurnEnd(info);
+    // 未接上压缩轮（如排空或发送失败）时，不把旧任务带进下一次压缩。
+    if (!this.turnCompactPipeline) this.finishedDuringCompact = undefined;
     if (stopped && this.status === 'idle') this.hooks.onStopped?.(stopped);
     else if (turnOk) this.hooks.onTurnOk?.();
   }
@@ -3246,8 +3367,8 @@ export class Runner implements MainEngine {
       run: () => {
         this.clearIdle();
         if (this._status !== 'idle' || !this.proc) return;
-        // 还有后台委派任务在跑：它们完成后要往这个会话注入通知，进程先留着，下个周期再看
-        if ((this.delegateJobs ?? this.localJobs)?.hasBackground()) {
+        // 压缩后可能暂时空闲，仍要保留接收后台命令和委派通知的进程。
+        if (this.awaitedTaskCount() > 0 || (this.delegateJobs ?? this.localJobs)?.hasBackground()) {
           this.armIdle(ms);
           return;
         }
@@ -3301,6 +3422,8 @@ export class Runner implements MainEngine {
     this.injected.clear();
     this.idleInjected.clear();
     this.tasks.clear();
+    this.taskDetails.clear();
+    this.finishedDuringCompact = undefined;
     this.toolUses.clear();
     this.activeToolUses.clear();
     this._phase = null;
@@ -3327,12 +3450,14 @@ export class Runner implements MainEngine {
 
     const turnInfo: TurnEndInfo = {
       ok: resultOk,
+      resumedAfterCompact: this.resumedAfterCompact,
       interrupted: this.turnInterrupted || this.intentional,
       compactedInTurn: this.turnCompacted,
       compactRequestedInTurn: this.turnCompactRequested,
       turnEvents: this.buffer,
       drainStopped: this._drainStoppedInTurn,
     };
+    this.resumedAfterCompact = false;
     this.turnCompacted = false;
     this.turnCompactRequested = false;
     this.turnCompactPipeline = false;

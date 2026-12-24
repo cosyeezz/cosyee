@@ -207,7 +207,7 @@ export function getStatusLine(turn: Turn, now: number = Date.now()): StatusLine 
         };
       }
       // 进行中的压缩前整理轮：显示「压缩 1/2：整理纪要」
-      if (turn.note === 'compact-check') {
+      if (turn.note === 'compact-check' && !turn.compacted) {
         return {
           kind: 'active',
           phase: 'understanding',

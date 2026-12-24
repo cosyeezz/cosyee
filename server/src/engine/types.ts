@@ -136,6 +136,7 @@ export interface MainEngine {
   readonly liveChangedAt: number;
   markInputsChanged(): void;
   canReset(): boolean;
+  compactTasks?(): string[];
 
   // 配置 / 实时生效
   setConfig(config: SessionConfig): void;
@@ -155,6 +156,7 @@ export interface MainEngine {
   waitingDetail(includeActive?: boolean): WaitingDetail | null;
   /** 委派通知被交接暂留时，主动复核已经收到 result 的等待轮。 */
   settleWaiting?(): void;
+  compactSettled?(): void;
 
   // 能力可选（由 caps 声明，Manager 先查再调）
   request(subtype: string, extra?: Json, timeoutMs?: number): Promise<Json>;

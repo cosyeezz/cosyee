@@ -8,7 +8,7 @@ import { type AccountApiInfo, type ApiAuthType, type ApiModelMap, type ApiModelT
 export const API_FILE = 'cosyee-api.json';
 export const OFFICIAL_HOST = 'api.anthropic.com';
 
-const KIRO_METHODS = new Set<string>(['builderId', 'idc', 'kiroIde', 'kiroCli', 'apiKey']);
+const KIRO_METHODS = new Set<string>(['google', 'github', 'builderId', 'idc', 'kiroIde', 'kiroCli', 'apiKey']);
 
 /** Kiro 账号元数据（新格式）：账号在内置 kiro.rs 服务里对应的凭据与客户端 Key（Key 绑定以账号 id 命名的分组） */
 export interface KiroAccountMeta {

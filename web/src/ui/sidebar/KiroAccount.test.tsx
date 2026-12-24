@@ -157,7 +157,7 @@ describe('KiroAccountDialog', () => {
       mount(<KiroAccountDialog onClose={noop} onDone={onDone} />);
       await flush();
       expect(dlgBtn('正在下载…')?.disabled).toBe(true);
-      expect(dlgBtn('获取设备码')).toBeUndefined();
+      expect(dlgBtn('获取登录链接')).toBeUndefined();
       routes[loginOnly] = () => ({ body: { login: starting } });
       await advance();
       expect(document.body.textContent).toContain('正在启动登录');
@@ -174,7 +174,7 @@ describe('KiroAccountDialog', () => {
       click(dlgBtn('完成')!);
       await advance(3000);
       expect(onDone.mock.calls).toEqual([['k3']]);
-      expect(requests()).toEqual([loginOnly, loginOnly, progress]);
+      expect(requests()).toEqual([loginOnly, loginOnly, progress, 'GET /api/kiro/balance?account=k3']);
     } finally { vi.useRealTimers(); }
   });
 
@@ -189,7 +189,7 @@ describe('KiroAccountDialog', () => {
       await advance();
       expect(document.body.textContent).toContain('读取进度失败');
       expect(document.body.textContent).not.toContain(failure.error);
-      expect(dlgBtn('获取设备码')).toBeUndefined();
+      expect(dlgBtn('获取登录链接')).toBeUndefined();
       routes[loginOnly] = () => ({ body: { login: starting } });
       await advance();
       expect(document.body.textContent).not.toContain('读取进度失败');
@@ -232,13 +232,13 @@ describe('KiroAccountDialog', () => {
     mount(<KiroAccountDialog onClose={noop} onDone={onDone} />);
     await flush();
     expect(document.body.textContent).toContain('正在检查');
-    expect(dlgBtn('获取设备码')).toBeUndefined();
+    expect(dlgBtn('获取登录链接')).toBeUndefined();
     await release();
     const invalid = [null, { service: {}, login: starting }, { ...kiroForm(), imports: {} }, { ...kiroForm(), job: 'unknown' },
       { login: { ...starting, status: 'waiting', url: 'javascript:void(0)' } },
       { login: { ...starting, status: 'done', accountId: 'k3' } }];
     for (const body of invalid) {
-      expect(dlgBtn('获取设备码')).toBeUndefined();
+      expect(dlgBtn('获取登录链接')).toBeUndefined();
       expect(dlgBtn('下载 kiro.rs')).toBeUndefined();
       routes[loginOnly] = () => ({ body });
       click(dlgBtn('重试')!);
@@ -248,7 +248,7 @@ describe('KiroAccountDialog', () => {
     routes[loginOnly] = () => ({ body: kiroForm() });
     click(dlgBtn('重试')!);
     await flush();
-    expect(dlgBtn('获取设备码')?.disabled).toBe(false);
+    expect(dlgBtn('获取登录链接')?.disabled).toBe(false);
     expect(onDone).not.toHaveBeenCalled();
     expect(requests()).toEqual(Array(invalid.length + 2).fill(loginOnly));
   });
@@ -287,6 +287,7 @@ describe('KiroAccountDialog', () => {
     mount(dialog('k1'));
     await flush();
     const password = () => document.querySelector<HTMLInputElement>('input[type="password"]')!;
+    click(dlgBtn('其他方式')!);
     click(radioByText('Kiro API Key')!);
     type(password(), 'ksk_synthetic');
     const submit = dlgBtn('保存修改')!;
@@ -296,6 +297,7 @@ describe('KiroAccountDialog', () => {
     await flush();
     await release();
     expect(onDone).not.toHaveBeenCalled();
+    click(dlgBtn('其他方式')!);
     click(radioByText('Kiro API Key')!);
     expect(password().value).toBe('');
     type(password(), 'ksk_second');
@@ -389,7 +391,7 @@ describe('KiroAccountDialog', () => {
     }
   });
 
-  it('各登录方式提交体：Builder ID / IAM Identity Center / 导入警告与禁用 / Kiro API Key', async () => {
+  it('各登录方式提交体：企业账号 / 导入警告与禁用 / Kiro API Key', async () => {
     routes = {
       [loginOnly]: () => ({ body: kiroForm({ imports: { kiroIde: true, kiroCli: false } }) }),
       'POST /api/kiro/login': (b) => {
@@ -405,8 +407,16 @@ describe('KiroAccountDialog', () => {
     await flush();
 
     const dlg = document.querySelector('[role="dialog"]')!;
-    expect(dlg.textContent).toContain('Google / GitHub');
-    expect(dlg.textContent).toContain('kiro-cli login');
+    // 主选项与 Kiro 官方登录页一致，默认 Google；其余收在「其他方式」
+    const labels = () => [...dlg.querySelectorAll('.cz-method__label')].map((x) => x.textContent);
+    expect(labels()).toEqual(['Google', 'GitHub', 'AWS Builder ID', '企业账号']);
+    expect(radioByText('Google')!.getAttribute('aria-checked')).toBe('true');
+    expect(dlg.textContent).toContain('邮箱相同也不共享套餐和额度');
+    const other = dlgBtn('其他方式')!;
+    expect(other.getAttribute('aria-expanded')).toBe('false');
+    click(other);
+    expect(other.getAttribute('aria-expanded')).toBe('true');
+    expect(labels().slice(4)).toEqual(['从 Kiro IDE 导入', '从 Kiro CLI 导入', 'Kiro API Key']);
 
     // kiroCli 未找到时禁用并提示
     const cliRadio = radioByText('从 Kiro CLI 导入')!;
@@ -418,9 +428,13 @@ describe('KiroAccountDialog', () => {
     expect(ideRadio.disabled).toBe(false);
     click(ideRadio);
     expect(dlg.textContent).toContain('导入后两边共用同一个登录，刷新令牌可能使 Kiro IDE / CLI 需要重新登录');
+    // 收起后不留看不见的选中项
+    click(other);
+    expect(labels()).toHaveLength(4);
+    expect(radioByText('Google')!.getAttribute('aria-checked')).toBe('true');
 
-    // 选 IAM Identity Center：Start URL 为空禁用，Region 默认 us-east-1
-    click(radioByText('IAM Identity Center')!);
+    // 选企业账号：Start URL 为空禁用，Region 默认 us-east-1
+    click(radioByText('企业账号')!);
     expect(dlgBtn('获取设备码')?.disabled).toBe(true);
     const idcInputs = dlg.querySelectorAll<HTMLInputElement>('input');
     // 0: 备注名, 1: Start URL, 2: Region
@@ -450,6 +464,7 @@ describe('KiroAccountDialog', () => {
     calls = [];
     mount(<KiroAccountDialog onClose={noop} onDone={onDone} onSwitch={onSwitch} />);
     await flush();
+    click(dlgBtn('其他方式')!);
     click(radioByText('Kiro API Key')!);
     const keyInput = document.querySelector<HTMLInputElement>('[role="dialog"] input[type="password"]')!;
     expect(keyInput).not.toBeNull();
@@ -467,7 +482,80 @@ describe('KiroAccountDialog', () => {
     click(dlgBtn('切换到该账号')!);
     expect(onSwitch).toHaveBeenCalledWith('kiro-1');
     expect(onDone).toHaveBeenCalledTimes(1);
-    expect(requests()).toEqual([loginOnly, 'POST /api/kiro/login?accountDelta=1']);
+    expect(requests()).toEqual([loginOnly, 'POST /api/kiro/login?accountDelta=1', 'GET /api/kiro/balance?account=kiro-1']);
+  });
+
+  it('Google 登录：可粘贴回调链接，无效时原地提示；完成后显示套餐额度，服务端收尾时自动重试', async () => {
+    vi.useFakeTimers();
+    let login: AccountLogin = {
+      loginId: 'L-g', status: 'waiting', url: 'https://app.kiro.dev/signin?state=s', userCode: null, acceptsCallback: true, accountId: 'k1', error: null,
+    };
+    let balances = 0;
+    const balance: KiroBalance = { subscription: 'KIRO PRO', used: 0.39, limit: 320, resetsAt: null };
+    routes = {
+      [loginOnly]: () => ({ body: kiroForm() }),
+      'POST /api/kiro/login': () => ({ body: login }),
+      'GET /api/kiro/login/L-g': () => ({ body: login }),
+      'POST /api/kiro/login/L-g/callback': (b) => (b as { url: string }).url === 'bad'
+        ? { status: 400, body: { error: '回调链接不合法，请粘贴浏览器地址栏里的完整链接' } } : { body: { ok: true } },
+      'GET /api/kiro/balance?account=k1': () => ++balances === 1
+        ? { status: 409, body: { error: '账号状态已变化' } } : { body: balance },
+    };
+    const tick = async () => {
+      await act(async () => { vi.advanceTimersByTime(1000); });
+      await flush();
+    };
+    try {
+      mount(<KiroAccountDialog relogin={{ id: 'k1', title: 'Kiro 个人', active: true }} onClose={noop} onDone={noop} />);
+      await flush();
+      click(dlgBtn('获取登录链接')!);
+      await flush();
+      expect(calls.find((c) => c.url.startsWith('/api/kiro/login?'))?.body).toEqual({ method: 'google', accountId: 'k1' });
+      const dlg = document.querySelector('[role="dialog"]')!;
+      const field = () => dlg.querySelector<HTMLInputElement>('input[inputmode="url"]')!;
+      expect(dlgBtn('提交')!.disabled).toBe(true);
+      type(field(), 'bad');
+      click(dlgBtn('提交')!);
+      await flush();
+      expect(dlg.textContent).toContain('回调链接不合法');
+      const link = 'http://127.0.0.1:3128/oauth/callback?code=c&state=s';
+      type(field(), ` ${link} `);
+      expect(dlg.textContent).not.toContain('回调链接不合法');
+      press(field(), 'Enter');
+      await flush();
+      expect(calls.filter((c) => c.url.includes('/callback')).at(-1)!.body).toEqual({ url: link });
+
+      login = { ...login, status: 'starting', url: null, acceptsCallback: undefined };
+      await tick();
+      expect(dlg.textContent).toContain('授权已完成，正在登记账号');
+      login = { ...login, status: 'done' };
+      await tick();
+      expect(dlg.textContent).toContain('正在读取套餐和额度');
+      await tick();
+      expect(dlg.textContent).toContain('KIRO PRO');
+      expect(dlg.textContent).toContain('已用 0.39 / 320');
+      expect(balances).toBe(2);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('套餐查询失败不影响登录成功', async () => {
+    routes = {
+      [loginOnly]: () => ({ body: kiroForm() }),
+      'POST /api/kiro/login': () => ({ body: { loginId: 'L-ok', status: 'done', url: null, accountId: 'k2', error: null } }),
+      'GET /api/kiro/balance?account=k2': () => ({ status: 502, body: { error: 'Kiro 额度查询失败' } }),
+    };
+    const onDone = vi.fn();
+    mount(<KiroAccountDialog onClose={noop} onDone={onDone} />);
+    await flush();
+    click(dlgBtn('获取登录链接')!);
+    await flush();
+    const text = document.querySelector('[role="dialog"]')!.textContent;
+    expect(text).toContain('登录成功');
+    expect(text).toContain('暂时没有读到套餐和额度');
+    expect(text).not.toContain('登录失败');
+    expect(onDone).toHaveBeenCalledWith('k2');
   });
 
   it('设备码轮询到失败可重试；relogin 传 accountId；从 loginOnly 自动恢复', async () => {
@@ -502,13 +590,14 @@ describe('KiroAccountDialog', () => {
       // 点重试才获取缺失的表单，提交带 accountId（不带 label）
       click(dlgBtn('重试')!);
       await flush();
+      click(radioByText('AWS Builder ID')!);
       click(dlgBtn('获取设备码')!);
       await flush();
       expect(calls.find((c) => c.url === '/api/kiro/login?accountDelta=1')?.body).toEqual({
         method: 'builderId',
         accountId: 'k1',
       });
-      expect(requests()).toEqual([loginOnly, 'GET /api/browser', 'GET /api/kiro/login/L-dev', loginOnly, 'POST /api/kiro/login?accountDelta=1']);
+      expect(requests()).toEqual([loginOnly, 'GET /api/browser', 'GET /api/kiro/login/L-dev', loginOnly, 'POST /api/kiro/login?accountDelta=1', 'GET /api/kiro/balance?account=k1']);
     } finally {
       vi.useRealTimers();
     }
@@ -744,7 +833,7 @@ describe('AccountMenu Kiro 集成', () => {
     // 打开 Kiro 对话框：提示到客户端的「组件」启动
     await rowAct(cardOf('Kiro 主号')!, '重新登录');
     expect(topDlg()?.textContent).toContain('「组件」');
-    expect(btnIn(topDlg(), '获取设备码')?.disabled).toBe(true);
+    expect(btnIn(topDlg(), '获取登录链接')?.disabled).toBe(true);
     expect(requests().slice(2)).toEqual([scopeKiro, loginOnly]);
   });
 

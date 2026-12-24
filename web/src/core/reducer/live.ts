@@ -219,7 +219,8 @@ function applySystem(s: ConvState, e: Record<string, unknown>, now: number): Con
       const meta = recordCompact(s.meta, e, (s.turnOffset ?? 0) + Math.max(0, s.turns.length - 1), now);
       const next = meta === s.meta ? s : { ...s, meta };
       const last = next.turns[next.turns.length - 1];
-      if (last && last.local === true && isActive(last) && !last.compacted && /^\/compact(?:\s|$)/i.test(last.userText.trim())) {
+      if (last && isActive(last) && !last.compacted && (last.note === 'compact-check' ||
+          (last.local === true && /^\/compact(?:\s|$)/i.test(last.userText.trim())))) {
         const d = openDraft(next, now);
         if (d) {
           d.turn.compacted = true;

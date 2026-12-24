@@ -915,12 +915,14 @@ export class Manager {
     now: () => this.now(),
     advisor: id => this.advisorFor(id),
     decisions: id => this.decisionStore?.list(id) ?? [],
+    tasks: id => this.runners.get(id)?.compactTasks?.() ?? [],
     idle: id => this.idleTurns.has(id),
     publish: id => {
       this.emitQueue(id);
       this.activeHandoffs.get(id)?.wake?.();
     },
     interrupt: id => this.runners.get(id)?.interrupt(),
+    settled: (id, flow) => this.settleCompacted(id, flow, false),
   });
   private readonly advisors = this.compression.advisors;
   /** 按会话记录 CLI 曾报告过的 MCP 工具 token 数（运行中停用后 CLI 不再计，用它补回） */
@@ -3321,6 +3323,7 @@ export class Manager {
         this.configs?.set(id, config);
         this.cwdOf.set(id, cwd);
         this.emitQueue(id);
+        existing.settleWaiting?.();
         return;
       }
       if (!text.trimStart().startsWith('/')) {
@@ -4206,6 +4209,36 @@ export class Manager {
     return true;
   }
 
+  private holdForRestart(id: string, held: HeldMessage[]): void {
+    for (const h of held) {
+      this.queueStore?.upsert(id, {
+        id: h.id, text: h.text, mode: h.mode, createdAt: h.at,
+        state: 'held', heldReason: 'restart', ...(h.source ? { source: h.source } : {}),
+      });
+    }
+    if (held.length) this.emitQueue(id);
+  }
+
+  private settleCompacted(id: string, flow: CompactFlow, resume: boolean): void {
+    if (this.isQuotaCompactActive(id)) return;
+    this.compression.markSettled(id);
+    this.runners.get(id)?.compactSettled?.();
+    this.compression.finish(id);
+    if (this.shuttingDown) return;
+    if (this.isHolding(id) || this.isDraining(id)) {
+      this.holdForRestart(id, flow.held);
+    } else if (flow.held.length) {
+      this.deliverHeldMessages(id, flow.held);
+    } else if (resume && !this.activeHandoffs.has(id)) {
+      try {
+        this.sendToRunner(id, flow.cwd, AUTO_CONTINUE_TEXT, flow.config, { origin: 'continue' });
+      } catch (e) {
+        this.emit(id, { t: 'error', message: e instanceof Error ? e.message : String(e) });
+      }
+    }
+    this.activeHandoffs.get(id)?.wake?.();
+  }
+
   /** 回合结束编排：排空收尾 → 动态压缩流水线 → 自动压缩满足请求 → 发起模型请求的压缩 → 排队手动压缩 → 正常收尾与按需重建 */
   private onRunnerTurnEnd(id: string, runner: MainEngine, cwd: string, info?: TurnEndInfo): void {
     this.cancelLiveContext(id);
@@ -4230,6 +4263,7 @@ export class Manager {
       return;
     }
 
+    const settled = this.compression.takeSettled(id);
     // 看门狗回合：按回合精确消费标记（进程已换的旧标记直接丢弃）
     const idleEntry = this.idleTurns.get(id);
     if (idleEntry) this.idleTurns.delete(id);
@@ -4247,19 +4281,7 @@ export class Manager {
       }
       if (this.isHolding(id) || this.isDraining(id)) {
         this.compression.finish(id, '等待服务重启');
-        // 压缩刚结束时已进入排空重启模式：把暂存消息转为 held(restart) 留在磁盘，不写 stdin
-        for (const h of flow.held) {
-          this.queueStore?.upsert(id, {
-            id: h.id,
-            text: h.text,
-            mode: h.mode,
-            createdAt: h.at,
-            state: 'held',
-            heldReason: 'restart',
-            ...(h.source ? { source: h.source } : {}),
-          });
-        }
-        if (flow.held.length > 0) this.emitQueue(id);
+        this.holdForRestart(id, flow.held);
         return;
       }
 
@@ -4336,22 +4358,31 @@ export class Manager {
     }
 
     const progress = legacy ? this.compression.snapshot(id) : undefined;
+    const advisor = this.advisors.get(id);
+    const requested = !(settled && info?.compactedInTurn) && (!!advisor?.requested || info?.compactRequestedInTurn === true);
+    const deferReason = this.activeHandoffs.has(id) ? '正在交接' : this.shuttingDown ? '正在关闭'
+      : this.isDraining(id) ? '排空' : this.isHolding(id) ? '暂存' : null;
+    const skip = info?.interrupted ? '中断' : deferReason ?? (!runner.alive ? '进程已退出'
+      : info?.ok === false ? '本轮出错' : info?.compactedInTurn ? '请求后已自动压缩' : null);
+    if (requested && skip) console.info(`[compact ${id.slice(0, 8)}] 跳过：${skip}`);
+    const failed = info?.interrupted || info?.ok === false || !runner.alive;
     if (progress?.origin === 'native' && progress.phase === 'compact' && !info?.compactedInTurn) {
-      this.compression.finish(id, progress.error ?? '原生压缩未完成');
+      if (!requested || failed) this.compression.finish(id, progress.error ?? '原生压缩未完成');
+      // 缺少撤销状态且暂时不能发送时，只撤掉原生压缩计时，留待下轮消费请求。
+      else if (deferReason) this.compression.blocked(id);
     }
-    if (progress?.phase === 'check' && (info?.interrupted || info?.ok === false || !runner.alive)) {
-      this.compression.finish(id, info?.interrupted ? '整理已中断' : '整理失败');
+    if (progress?.phase === 'check') {
+      if (failed) this.compression.finish(id, info?.interrupted ? '整理已中断' : '整理失败');
+      else if (!requested) this.compression.clearCheck(id);
     }
     // 2. 普通回合结束：检查模型是否通过 request_compaction 请求了压缩（排空期间不开续轮）
-    if (legacy && !this.activeHandoffs.has(id) && !this.shuttingDown && !this.isDraining(id) && !this.isHolding(id)) {
-      const advisor = this.advisors.get(id);
+    if (legacy && !deferReason) {
       const rawReq = advisor?.takeRequest() ?? null;
       const req = rawReq !== null ? cleanCompactFocus(rawReq) : null;
-      const requested = req !== null || info?.compactRequestedInTurn === true;
-      if (requested && !info?.interrupted) {
+      if (requested && !info?.interrupted && info?.ok !== false) {
         const config = this.configs?.get(id) ?? runner.config ?? { model: 'sonnet', effort: 'medium' };
-        if (idleTurn && info?.compactedInTurn) {
-          // 看门狗回合内 CLI 已自动压缩：不再发 /compact，也不续接，走下面的安静收尾
+        if ((idleTurn || info?.resumedAfterCompact) && info?.compactedInTurn) {
+          // 看门狗或压缩后已经继续工作的回合不再续接。
         } else if (info?.compactedInTurn) {
           // 本轮内 CLI 已自动压缩：不再发第二次 /compact，按需重建后直接续接
           this.maybeResetRunner(id, runner, cwd, { skipRefresh: true });
@@ -4363,7 +4394,8 @@ export class Manager {
           }
           return;
         }
-        if (!(idleTurn && info?.compactedInTurn) && info?.ok !== false && req !== null && runner.alive) {
+        if (!skip && (req !== null || info?.ok)) {
+          if (req === null) console.info(`[compact ${id.slice(0, 8)}] 请求已丢失，改发无参数 /compact`);
           const nextFlow: CompactFlow = {
             origin: idleTurn ? 'idle' : 'request',
             stage: 'compact',
@@ -5483,6 +5515,7 @@ export class Manager {
     const init: RunnerInit = {
       capabilities,
       compression,
+      compactWaiting: () => this.pendingManualCompacts.has(id),
       sessionId: id,
       cwd,
       account,
@@ -5530,16 +5563,34 @@ export class Manager {
       ...(this.decisionStore ? { decisionStore: this.decisionStore } : {}),
       ...(this.promptCountdown ? { promptCountdown: this.promptCountdown } : {}),
       hooks: {
+        onCompactSettled: () => {
+          const flow = this.compactFlows.get(id);
+          if (flow?.stage === 'compact') this.settleCompacted(id, flow, flow.origin === 'request');
+        },
         onEvent: (e) => {
           this.emit(id, { t: 'event', sessionId: id, e });
           turn?.event(e);
           this.foreground.observe(id, e);
           ledgerCollector.onEvent(e);
-          const compact = e as { parent_tool_use_id?: string; type?: string; subtype?: string; status?: string; compact_metadata?: { post_tokens?: number } } | null;
+          const compact = e as { parent_tool_use_id?: string; type?: string; subtype?: string; status?: string | null; compact_result?: unknown; compact_metadata?: { post_tokens?: number } } | null;
           if (compact?.type === 'system' && !compact.parent_tool_use_id && !isV2(runner)) {
-            if (compact.subtype === 'compact_boundary') compression.boundary(compact.compact_metadata?.post_tokens);
-            else if (compact.status === 'compacting' && !this.compactFlows.has(id)) {
-              this.compression.show(id, 'native', 'compact');
+            if (compact.subtype === 'compact_boundary') {
+              const pending = !this.compactFlows.has(id) && this.pendingManualCompacts.get(id);
+              compression.boundary(compact.compact_metadata?.post_tokens);
+              if (pending && this.pendingManualCompacts.get(id) === pending) {
+                if (pending.userFocus) this.compression.show(id, 'manual', 'waiting');
+                else {
+                  this.pendingManualCompacts.delete(id);
+                  this.queueStore?.remove(id, pending.id);
+                  this.emitQueue(id);
+                }
+              }
+            } else if (compact.subtype === 'status' && compact.status === 'compacting') {
+              const flow = this.compactFlows.get(id);
+              if (flow?.stage !== 'compact') this.compression.show(id, flow?.origin ?? 'native', 'compact');
+            } else if (compact.subtype === 'status' && compact.status === null) {
+              if (compact.compact_result === undefined) this.compression.blocked(id);
+              else if (compact.compact_result !== 'success') this.compression.clearCompactTimer(id);
             }
           }
           if (this.peerTurnListener && this.isPeerSession(id)) {

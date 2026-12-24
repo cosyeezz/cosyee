@@ -308,7 +308,7 @@ export function kiroStateFact(k: NonNullable<AccountEntry['kiro']>, balance: Kir
   }
 }
 const KIRO_METHOD = {
-  builderId: 'Builder ID', idc: 'IAM Identity Center', kiroIde: '导入自 Kiro IDE', kiroCli: '导入自 Kiro CLI', apiKey: 'API Key',
+  google: 'Google', github: 'GitHub', builderId: 'Builder ID', idc: 'IAM Identity Center', kiroIde: '导入自 Kiro IDE', kiroCli: '导入自 Kiro CLI', apiKey: 'API Key',
 } as const;
 
 export function ClaudeCardBody({

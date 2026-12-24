@@ -164,7 +164,7 @@ export function apiProjection(value: unknown): AccountApi {
   }
   if (raw.kind === 'kiro') {
     if (raw.kiroMethod !== undefined) {
-      check(['builderId', 'idc', 'kiroIde', 'kiroCli', 'apiKey'].includes(raw.kiroMethod as string));
+      check(['google', 'github', 'builderId', 'idc', 'kiroIde', 'kiroCli', 'apiKey'].includes(raw.kiroMethod as string));
       cfg.kiroMethod = raw.kiroMethod as KiroLoginMethod;
     }
     if (typeof raw.kiroEmail === 'string' && /^[^\s@:]+@[^\s@:]+$/.test(raw.kiroEmail.trim())) {

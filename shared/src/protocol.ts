@@ -706,8 +706,8 @@ export interface AccountDedupeResult {
   skipped: number;
 }
 
-/** Kiro 账号的登录方式：builderId / idc = 设备码登录；kiroIde / kiroCli = 导入本机已有的登录；apiKey = Kiro API Key（ksk_…） */
-export type KiroLoginMethod = 'builderId' | 'idc' | 'kiroIde' | 'kiroCli' | 'apiKey';
+/** Kiro 账号的登录方式：google / github = 在 Kiro 官方登录页授权；builderId / idc = 设备码登录；kiroIde / kiroCli = 导入本机已有的登录；apiKey = Kiro API Key（ksk_…） */
+export type KiroLoginMethod = 'google' | 'github' | 'builderId' | 'idc' | 'kiroIde' | 'kiroCli' | 'apiKey';
 
 /** Kiro 账号的公开信息：不含令牌、clientSecret、密钥 */
 export interface AccountKiroInfo {
@@ -1430,6 +1430,8 @@ export type KiroLoginStatus =
 export interface AccountLogin {
   /** 设备码登录（Kiro）时要在网页上核对的验证码 */
   userCode?: string | null;
+  /** Kiro 的 Google / GitHub 登录：正在等浏览器回调，也可以手动提交回调链接 */
+  acceptsCallback?: boolean;
   /** 登录方式：Codex 为 CodexLoginMethod，DeepSeek Harness 为 DshLoginMethod（其它后端不给） */
   method?: CodexLoginMethod | DshLoginMethod;
   /** Pi 登录：模型提供方 id（如 'anthropic'、'openai-codex'）；其它后端不给 */

@@ -65,6 +65,12 @@
 }
 .cz-adlg__code > .ui-btn { flex: none; }
 
+/* 登录完成后的套餐与额度 */
+.cz-adlg__plan { display: flex; flex-wrap: wrap; align-items: baseline; gap: var(--sp-1) var(--sp-3); }
+.cz-adlg__plan-name { font-size: var(--fs-xl); font-weight: 600; color: var(--text); }
+.cz-adlg__plan-usage { font-size: var(--fs-sm); font-variant-numeric: tabular-nums; color: var(--text-2); }
+.cz-adlg__plan > .cz-adlg__note { flex-basis: 100%; }
+
 /* 服务商切换条（AddTargetSeg）：520 宽单行紧凑，480 以下（含 390 窄屏）自动 3 列 2 行，不截断 */
 .cz-adlg__target { display: flex; flex-direction: column; gap: var(--sp-1); }
 .cz-adlg__targets { display: flex; width: 100%; }

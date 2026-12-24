@@ -1,6 +1,6 @@
 // 账号菜单 + 账号对话框调试页：/?dev=account&w=240&count=4（或 100）
 // quota=failed|expired|resetPending 改「主力 Pro」样本；dup=N 模拟隐藏的重复账号。
-// dlg=claude|api|edit|kiro|codex|agy|pi|dsh|codebuddy|mmap；state=form|waiting|failed；agy/codex/pi=open|none|missing；remote=1 模拟远程访问。
+// dlg=claude|api|edit|kiro|codex|agy|pi|dsh|codebuddy|mmap；state=form|waiting|failed；kiro 等待态加 method=google 预览粘贴回调；agy/codex/pi=open|none|missing；remote=1 模拟远程访问。
 import { useEffect, useState } from 'react';
 import '../styles/tokens.css';
 import '../styles/motion.css';

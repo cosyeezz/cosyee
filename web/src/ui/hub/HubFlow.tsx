@@ -1,8 +1,13 @@
-// 管家会话流：你的话、前台回复（含派活回执）、歧义候选、结果卡片。只按 props 渲染。
+// 管家会话流：你的话、前台回复（含派活回执）、歧义候选、结果卡片，以及匹配 / 意图 / 决定 / 交付卡。只按 props 渲染。
 import { useLayoutEffect, useRef, type ReactNode } from 'react';
+import { Icon } from '../icons/Icon';
+import { DecidePanel } from './DecidePanel';
+import { DeliverPanel } from './DeliverPanel';
+import { IntentPanel } from './IntentPanel';
+import { MatchPanel } from './MatchPanel';
 import { Receipt } from './Receipt';
 import { ResultCard } from './ResultCard';
-import type { FlowEntry, HubItem } from './types';
+import type { FlowEntry, HubAction, HubItem, Workspace } from './types';
 
 function UserMsg({ children }: { children: ReactNode }) {
   return (
@@ -22,9 +27,16 @@ export interface HubFlowProps {
   onOpen: (id: number) => void;
   onReply?: (itemId: number, text: string) => void;
   onPick?: (entryKey: string, itemId: number | null) => void;
+  workspaces?: readonly Workspace[];
+  onAction?: (a: HubAction) => void;
+  /** 倒计时倍速，0 为停住 */
+  countdownRate?: number;
 }
 
-export function HubFlow({ flow, items, onOpen, onReply, onPick }: HubFlowProps) {
+const NO_WORKSPACES: Workspace[] = [];
+const NOTICE_ICON = { info: 'info', ok: 'check', warn: 'alert' } as const;
+
+export function HubFlow({ flow, items, onOpen, onReply, onPick, workspaces = NO_WORKSPACES, onAction, countdownRate }: HubFlowProps) {
   const end = useRef<HTMLDivElement>(null);
   useLayoutEffect(() => {
     end.current?.scrollIntoView({ block: 'end' });
@@ -70,6 +82,21 @@ export function HubFlow({ flow, items, onOpen, onReply, onPick }: HubFlowProps) 
                 </div>
               </FrontMsg>
             );
+          case 'match':
+            return <MatchPanel key={e.key} entry={e} items={items} workspaces={workspaces} rate={countdownRate} onAction={onAction} />;
+          case 'intent':
+            return <IntentPanel key={e.key} entry={e} item={items.find((i) => i.id === e.itemId)} rate={countdownRate} onAction={onAction} />;
+          case 'decide':
+            return <DecidePanel key={e.key} entry={e} item={items.find((i) => i.id === e.itemId)} onAction={onAction} />;
+          case 'deliver':
+            return <DeliverPanel key={e.key} entry={e} item={items.find((i) => i.id === e.itemId)} onOpen={onOpen} onAction={onAction} />;
+          case 'notice': {
+            const body = <><Icon name={NOTICE_ICON[e.tone]} size={13} /><span>{e.text}</span></>;
+            const id = e.itemId;
+            return id == null
+              ? <div key={e.key} className={`cz-hub-notice is-${e.tone}`}>{body}</div>
+              : <button key={e.key} type="button" className={`cz-hub-notice is-${e.tone}`} onClick={() => onOpen(id)}>{body}<Icon name="chevron-right" size={13} /></button>;
+          }
           case 'result': {
             const it = items.find((i) => i.id === e.itemId);
             return it ? <ResultCard key={e.key} item={it} onOpen={onOpen} onReply={onReply} /> : null;

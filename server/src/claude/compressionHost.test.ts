@@ -103,6 +103,53 @@ describe.each(['claude', 'agy', 'pi', 'codex'])('%s 宿主压缩契约', engine 
   });
 });
 
+it('自动压缩被拦后超过五分钟不中断，重复拦截保留请求且不干扰宿主压缩', () => {
+  vi.useFakeTimers();
+  try {
+    const interrupt = vi.fn();
+    const advisor = new CompactAdvisor({ limits: () => null });
+    const host = new CompressionHost({ now: Date.now, advisor: () => advisor, decisions: () => [], publish: vi.fn(), interrupt });
+    host.advisors.set(id, advisor);
+    const port = host.connect(id, () => 'native');
+    port.checklist();
+    for (const origin of ['threshold', 'request']) {
+      if (origin === 'request') port.request('private-focus');
+      host.show(id, 'native', 'compact');
+      host.blocked(id);
+      expect(host.snapshot(id)).toMatchObject({ phase: 'check', origin });
+      vi.advanceTimersByTime(360_000);
+      expect(interrupt).not.toHaveBeenCalled();
+    }
+    expect(advisor.requested).toBe(true);
+    host.begin(id, { ...setup('native').flow, origin: 'request', stage: 'compact' });
+    host.blocked(id);
+    expect(host.snapshot(id)?.phase).toBe('compact');
+    host.clear();
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+it('边界收尾：超时中断后的迟到边界不提前放行', () => {
+  vi.useFakeTimers();
+  try {
+    const { advisor, flow } = setup('native');
+    const settled = vi.fn();
+    const host = new CompressionHost({ now: Date.now, advisor: () => advisor, decisions: () => [], publish: vi.fn(), settled });
+    const port = host.connect(id, () => 'native');
+    host.begin(id, flow);
+    host.show(id, 'manual', 'compact');
+    vi.advanceTimersByTime(300000);
+    port.boundary();
+    expect(settled).not.toHaveBeenCalled();
+    host.finish(id);
+    host.begin(id, flow);
+    port.boundary();
+    expect(settled).toHaveBeenCalledOnce();
+    expect(settled).toHaveBeenCalledWith(id, flow);
+  } finally { vi.useRealTimers(); }
+});
+
 it('压缩长期没有完成边界时中断回合并保留超时原因', () => {
   vi.useFakeTimers();
   try {

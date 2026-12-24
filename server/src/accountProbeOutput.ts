@@ -5,6 +5,7 @@ import type {
 } from '@cosyee/shared';
 import { KIROCLI_NOT_INSTALLED, MODEL_ALIASES } from '@cosyee/shared';
 import { KIRO_ENGINE_MISSING, KIRO_LOGIN_METHODS, KIRO_SERVICE_STOPPED } from './kiro/sanitize.js';
+import { KIRO_SOCIAL_ERRORS } from './kiro/social.js';
 
 // 只允许本地生成的固定诊断。探测器还会记录异常、RPC 文本及上游回复，不能截取后回显。
 const knownDiagnostics = new Set([
@@ -113,6 +114,7 @@ const kiroLoginErrors = new Set([
   'region 格式不合法（如 us-east-1）', 'Start URL 不合法，必须是 https://*.awsapps.com 或 https://*.app.aws',
   'Kiro API Key 不合法，需以 ksk_ 开头', 'OIDC 客户端注册响应缺少必要字段', '设备授权响应缺少必要字段',
   '授权响应缺少刷新令牌', '授权码已过期，请重试', '用户拒绝了授权',
+  ...KIRO_SOCIAL_ERRORS,
   '未找到本机 Kiro IDE 登录文件', '无法解析 Kiro IDE 登录文件', 'Kiro IDE 登录文件缺少刷新令牌',
   'Kiro IDE 的 IdC 登录缺少有效的 clientIdHash', '找不到对应的 Kiro IDE 客户端注册文件',
   '无法解析 Kiro IDE 客户端注册文件', 'Kiro IDE 客户端注册文件缺少必要字段',
@@ -126,7 +128,7 @@ export function kiroLoginError(message: unknown): string {
     // 仅按本地模板重新生成数字参数，拒绝额外前后缀或非规范数字。
     const count = Number(/^该账号有 ([1-9]\d*) 个会话正在执行，请等它们结束后再重新登录$/.exec(message)?.[1]);
     if (Number.isSafeInteger(count)) return `该账号有 ${count} 个会话正在执行，请等它们结束后再重新登录`;
-    const failure = /^(注册 OIDC 客户端|获取设备授权码|设备码授权|Kiro API Key 验证)失败（HTTP ([45]\d\d)）$/.exec(message);
+    const failure = /^(注册 OIDC 客户端|获取设备授权码|设备码授权|换取 Kiro 登录令牌|Kiro API Key 验证)失败（HTTP ([45]\d\d)）$/.exec(message);
     if (failure) return `${failure[1]}失败（HTTP ${failure[2]}）`;
   }
   return 'Kiro 登录失败';
@@ -144,6 +146,7 @@ export function kiroLoginOutput(value: AccountLogin): AccountLogin {
     loginId, status, accountId,
     url: typeof url === 'string' ? url : null,
     userCode: status === 'waiting' && typeof userCode === 'string' ? userCode : userCode === undefined ? undefined : null,
+    ...(status === 'waiting' && value.acceptsCallback === true ? { acceptsCallback: true } : {}),
     error: status === 'failed' ? kiroLoginError(value.error) : null,
   };
 }

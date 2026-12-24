@@ -316,8 +316,8 @@ export function ConversationView({
   const alreadyDisplayed = compression?.phase === 'done' && latestBoundary && latestBoundary.at >= compression.startedAt;
   const showProgress = !!compression && compression.phase !== 'waiting';
   const turns = useMemo(() => allTurns.filter((t, index) => {
-    if (showProgress && index === allTurns.length - 1 && (isActiveCompactTurn(t) || t.note === 'compact-check')) return false;
-    if (showProgress && t.note === 'compact-check' && index === allTurns.length - 2 && allTurns[index + 1]?.local) return false;
+    if (showProgress && index === allTurns.length - 1 && (isActiveCompactTurn(t) || (t.note === 'compact-check' && !t.compacted))) return false;
+    if (showProgress && t.note === 'compact-check' && !t.compacted && index === allTurns.length - 2 && allTurns[index + 1]?.local) return false;
     return !isHiddenTurn(t);
   }), [allTurns, showProgress]);
   const groups = useMemo(() => groupSteered(turns), [turns]);

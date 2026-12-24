@@ -368,7 +368,9 @@ function processEntries(
           break;
         }
         if (raw.subtype === 'compact_boundary') {
-          if (sub || ctx.serverMeta) break;
+          if (sub || raw.parent_tool_use_id) break;
+          if (ctx.cur?.turn.note === 'compact-check') ctx.cur.turn.compacted = true;
+          if (ctx.serverMeta) break;
           const cache = ctx.meta.cache;
           const turnIdx = ctx.turnOffset + (ctx.cur ? ctx.turns.length : Math.max(0, ctx.turns.length - 1));
           const m = compactMarkOf(raw, turnIdx, cache?.length ? cache[cache.length - 1]!.id : null, at);

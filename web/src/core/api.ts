@@ -764,6 +764,9 @@ export const api = {
       throw new Error('无法读取 Kiro 登录状态');
     }
   },
+  /** Google / GitHub 登录没有自动跳回时，提交浏览器地址栏里的回调链接 */
+  kiroLoginCallback: (loginId: string, url: string) =>
+    req<{ ok: true }>('POST', `/api/kiro/login/${encodeURIComponent(loginId)}/callback`, { url }),
   kiroLoginCancel: (loginId: string) => req<{ ok: true }>('POST', `/api/kiro/login/${encodeURIComponent(loginId)}/cancel`, {}),
   /** Kiro 余额；cached = 只读服务端已保存的值，没有时为 null */
   kiroBalance: (account: string, cached = false) =>

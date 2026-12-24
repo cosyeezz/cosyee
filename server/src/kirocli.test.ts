@@ -528,6 +528,9 @@ describe('令牌来源（共用 kiro.rs 凭据）', () => {
       token: { accessToken: 'a', expiresAt: '2026-11-29T01:00:00.000Z', profileArn: 'arn', authMethod: 'social', provider: 'Google' },
       expMs: NOW + 3_600_000,
     });
+    const social = { accessToken: 'a', expiresAt: NOW + 1, authMethod: 'social' };
+    expect(toAccessToken(social, 'github')?.token).toMatchObject({ authMethod: 'social', provider: 'Github' });
+    expect(toAccessToken(social, 'google')?.token.provider).toBe('Google');
     expect(toAccessToken({ accessToken: 'a', expiresAt: NOW + 1, authMethod: 'idc' }, 'idc')?.token).toMatchObject({ authMethod: 'IdC', provider: 'Enterprise' });
     expect(toAccessToken({ accessToken: 'a', expiresAt: NOW + 1, authMethod: 'idc' }, 'builderId')?.token.provider).toBe('BuilderId');
     expect(toAccessToken({ expiresAt: NOW }, null)).toBeNull();

@@ -96,7 +96,7 @@ export function toAccessToken(item: Obj, method: KiroLoginMethod | null): { toke
   const social = am === 'social';
   const provider =
     normalizeProvider(c.provider ?? item.provider ?? c.idp ?? item.idp) ??
-    (social ? 'Google' : method === 'idc' ? 'Enterprise' : 'BuilderId');
+    (social ? (method === 'github' ? 'Github' : 'Google') : method === 'idc' ? 'Enterprise' : 'BuilderId');
   const profileArn = str(c.profileArn) ?? str(item.profileArn);
   return {
     token: {
