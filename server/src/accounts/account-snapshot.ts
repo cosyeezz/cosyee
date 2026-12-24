@@ -127,7 +127,7 @@ function cleanApi(api: AccountApi): AccountApi | undefined {
     models: modelsOf(api.models, api), modelsCustom: api.modelsCustom === true,
   };
   if (kind === 'kiro') {
-    result.kiroMethod = choice(api.kiroMethod, 'builderId', 'idc', 'kiroIde', 'kiroCli', 'apiKey');
+    result.kiroMethod = choice(api.kiroMethod, 'google', 'github', 'builderId', 'idc', 'kiroIde', 'kiroCli', 'apiKey');
     const email = text(api.kiroEmail, 200);
     if (email && /^[^\s@:]+@[^\s@:]+$/.test(email)) result.kiroEmail = email;
   }

@@ -9,7 +9,19 @@ paths:
 
 ## 概要
 
-「管家」是和「工作台」并列的第二种界面：居中会话流 + 右上事项胶囊（点开右侧抽屉：事项列表 ↔ 详情）+ 磨砂输入框。目前只有前端、不含任何演示数据：`HubShell` 的 `items` / `flow` / `onSend` / `onReply` / `onPick` / `onOpenSession` 全由 props 传入（类型在 `web/src/ui/hub/types.ts`：`HubItem`、`ItemReport` 固定字段交付报告、`FlowEntry`），MainApp 暂不传，界面显示空态，输入框显示「管家尚未接入」不可发送。接后端时由 MainApp 传这些 props 即可。
+「管家」是和「工作台」并列的第二种界面：居中会话流 + 右上任务胶囊（点开右侧抽屉：任务列表 ↔ 详情）+ 磨砂输入框。目前只有前端、不含任何演示数据：`HubShell` 的 `items` / `flow` / `workspaces` / `onSend` / `onReply` / `onPick` / `onAction` / `onOpenSession` 全由 props 传入（类型在 `web/src/ui/hub/types.ts`：`HubItem`、`ItemReport` 固定字段交付报告、`FlowEntry`），MainApp 暂不传，界面显示空态，输入框显示「管家尚未接入」不可发送。接后端时由 MainApp 传这些 props 即可。
+
+### 任务协作界面
+
+机制总图：`docs/architecture/cosyee-fleet-tasks.svg`（同名 png）。后台推进程序还没有，界面组件已就绪，都只按 props 渲染；正式接入只需 MainApp 给 `HubShell` 传 props，不用改组件。
+
+- 对话里的卡（`HubFlow.tsx` 按 `FlowEntry.kind` 分发，外框 `PanelFrame.tsx`）：`MatchPanel` 交给谁、`IntentPanel` 意图确认（两者有倒计时，`useCountdown.ts` 到点只触发一次）、`DecidePanel` 必须用户决定（无倒计时）、`DeliverPanel` 交付（合并 / 合并并提交 / 继续修改 / 放弃，放弃要再确认）。条目有 `settled` 时收成一行。按钮都经 `onAction(HubAction)` 传出。
+- 发给谁：`HubComposer.tsx`，`onSend(text, SendTarget)`，目标为自动匹配 / 回复某任务 / 在某工作空间新建；发完由 `HubShell` 改回自动匹配。
+- 任务详情：`HubItem.task` 有值时用 `TaskDetailPanel.tsx`（进度 `StageRail` + `BlockList`、架构 `ModuleMap` + 修订、成员与消息），否则是旧的交付报告。
+- 工作空间：`WorkspaceDialog.tsx`。角色、阶段、状态的显示名集中在 `types.ts` 的 `*_LABEL` / `STAGES`。
+- 演示：`?dev=fleet-demo&scene=0..17&speed=1|4&theme=dark|light`。`web/src/dev/fleet-demo.tsx` 是页面，`dev/fleet/data.ts` 是模拟数据，`engine.ts` 是纯函数回放，`scenes.ts` 是 18 个场景脚本。测试：`dev/fleet/scenes.test.ts`、`ui/hub/task.test.tsx`。
+
+### 模式切换
 
 - 模式状态：`core/hubMode.ts`，`'work' | 'hub'`，localStorage 键 `cz-mode`（默认 work，work 时删键）；`titlebar.js` 的 CARRY 带着它切服务器。
 - 事件：切换控件派发 `window` 的 `cosyee:mode`，detail `{ mode, x, y }`（x/y 为被点分段中心，圆形揭幕圆心）；MainApp 切完派发 `cosyee:mode-state`，detail `{ mode }`，标题栏据此同步高亮。
@@ -26,4 +38,5 @@ paths:
 ## 踩坑
 
 - 稿里的 28px 大数字不在字号阶梯，改用 `var(--fs-xl)`（同 CollabPanel）。
+- 演示页的深浅色只认网址里的 `theme`，截图检查时 `--themes light` 要配 `&theme=light`，否则测到的还是深色。
 - 卡片类名含 `card`、`tag` 会被 `spec lint` 的 no-custom-component 判为自造组件，结果卡片用 `cz-hub-result*`。

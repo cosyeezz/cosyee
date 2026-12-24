@@ -1,9 +1,10 @@
 // 添加 / 重新登录 Kiro 账号：通过本机 kiro.rs 服务（ZyphrZero/kiro.rs 预编译版本）把 Claude Code 接到 Kiro 订阅。
-// 没有引擎时先下载 kiro.rs；已有引擎时选择登录方式（AWS Builder ID / IAM Identity Center / 从 Kiro IDE 或 CLI 导入 / Kiro API Key）。
-// 设备码登录给出验证码与登录页链接并轮询进度；只有用户确认放弃（onDiscard）才会终止登录。
+// 没有引擎时先下载 kiro.rs；已有引擎时选择登录方式：与 Kiro 官方登录页一致的 Google / GitHub / AWS Builder ID / 企业账号，其余收在「其他方式」。
+// 浏览器登录给出登录页链接（设备码方式另有验证码，Google / GitHub 可粘贴回调链接）并轮询进度；只有用户确认放弃（onDiscard）才会终止登录。
 import { useEffect, useLayoutEffect, useRef, useState, type KeyboardEvent, type ReactNode } from 'react';
-import type { AccountLogin, KiroLoginMethod, KiroLoginStatus } from '@cosyee/shared';
+import type { AccountLogin, KiroBalance, KiroLoginMethod, KiroLoginStatus } from '@cosyee/shared';
 import { api, ApiError } from '../../core/api';
+import { Icon } from '../icons/Icon';
 import { Button, Dialog, TextField, type DialogHandle } from '../kit';
 import { DeviceCodeBlock, DialogError, KEEP_FORM, KEEP_LOGIN, LoginLead } from './accountDialogParts';
 import { AddKindSeg, type AddKind } from './ApiAccountDialog';
@@ -53,13 +54,69 @@ function validLogin(l: AccountLogin, target: string | null, id?: string): boolea
   return l.status === 'starting' || (l.status === 'failed' && (l.error === null || typeof l.error === 'string'));
 }
 
-const METHODS: { value: KiroLoginMethod; label: string; desc: string }[] = [
-  { value: 'builderId', label: 'AWS Builder ID', desc: '通过设备码在浏览器登录个人 AWS Builder ID' },
-  { value: 'idc', label: 'IAM Identity Center', desc: '填写企业 Start URL 与 Region 进行设备码登录' },
+type Method = { value: KiroLoginMethod; label: string; desc: string };
+/** 与 Kiro 官方登录页的选项和顺序一致 */
+const METHODS: Method[] = [
+  { value: 'google', label: 'Google', desc: '在 Kiro 官方登录页用 Google 账号授权' },
+  { value: 'github', label: 'GitHub', desc: '在 Kiro 官方登录页用 GitHub 账号授权' },
+  { value: 'builderId', label: 'AWS Builder ID', desc: '在浏览器核对验证码，登录个人 AWS Builder ID' },
+  { value: 'idc', label: '企业账号', desc: 'IAM Identity Center，需要 Start URL 与 Region' },
+];
+const OTHER_METHODS: Method[] = [
   { value: 'kiroIde', label: '从 Kiro IDE 导入', desc: '复用本机 Kiro IDE 已有的登录凭据' },
   { value: 'kiroCli', label: '从 Kiro CLI 导入', desc: '复用本机 kiro-cli 已有的登录凭据' },
   { value: 'apiKey', label: 'Kiro API Key', desc: '使用 ksk_… 格式的 API Key' },
 ];
+
+/** 账号接口的报错原文不进界面，粘贴回调的失败原因按状态码说明 */
+const callbackError = (e: unknown): string => {
+  const status = e instanceof ApiError ? e.status : 0;
+  if (status === 400) return '回调链接不合法，或不属于本次登录。请粘贴授权后地址栏里的完整链接。';
+  if (status === 404 || status === 409) return '本次登录已不再等待回调链接，请稍候查看结果。';
+  return msg(e);
+};
+
+/** 刚登录完，服务端可能还在回收旧凭据（409），稍后重试几次 */
+const BALANCE_TRIES = 6;
+
+/** 登录完成后显示套餐和额度，便于当场发现登错身份；查不到不影响登录结果 */
+function LoginPlan({ accountId }: { accountId: string }) {
+  const [balance, setBalance] = useState<KiroBalance | null | undefined>(undefined);
+  useEffect(() => {
+    let alive = true;
+    let timer: number | undefined;
+    const read = (left: number) => {
+      api.kiroBalance(accountId).then(
+        (b) => { if (alive) setBalance(b); },
+        (e) => {
+          if (!alive) return;
+          if (left > 1 && e instanceof ApiError && e.status === 409) timer = window.setTimeout(() => read(left - 1), POLL_MS);
+          else setBalance(null);
+        },
+      );
+    };
+    read(BALANCE_TRIES);
+    return () => {
+      alive = false;
+      window.clearTimeout(timer);
+    };
+  }, [accountId]);
+
+  if (!balance) {
+    return (
+      <p className="cz-adlg__note" role="status">
+        {balance === undefined ? '正在读取套餐和额度…' : '暂时没有读到套餐和额度，可稍后在账号列表查看。'}
+      </p>
+    );
+  }
+  return (
+    <div className="cz-adlg__plan" role="status">
+      <span className="cz-adlg__plan-name">{balance.subscription ?? '未知套餐'}</span>
+      <span className="cz-adlg__plan-usage">已用 {balance.used.toLocaleString()} / {balance.limit.toLocaleString()}</span>
+      <p className="cz-adlg__note">如果和你购买的套餐不一致，说明登录的是另一个身份，请重新登录并换一种登录方式。</p>
+    </div>
+  );
+}
 
 export function KiroAccountDialog(props: KiroAccountDialogProps) {
   // 同一弹窗换目标也必须丢弃旧表单（尤其是密钥）和在途回执。
@@ -77,7 +134,12 @@ function KiroLoginDialog({
   const [status, setStatus] = useState<LoginForm | null>(null);
   const [statusError, setStatusError] = useState<string | null>(null);
   const [login, setLogin] = useState<AccountLogin | null>(null);
-  const [method, setMethod] = useState<KiroLoginMethod>('builderId');
+  const [method, setMethod] = useState<KiroLoginMethod>('google');
+  const [otherOpen, setOtherOpen] = useState(false);
+  const [callback, setCallback] = useState('');
+  const [sending, setSending] = useState(false);
+  /** 浏览器授权已完成，正在换取凭据并登记 */
+  const [authorized, setAuthorized] = useState(false);
   const [label, setLabel] = useState('');
   const [startUrl, setStartUrl] = useState('');
   const [region, setRegion] = useState('us-east-1');
@@ -151,6 +213,10 @@ function KiroLoginDialog({
             setLogin({ ...login, status: 'failed', error: '登录状态已变化，请重试。' });
             return;
           }
+          if (login.status === 'waiting' && next.status !== 'waiting') {
+            setAuthorized(true);
+            setError(null);
+          }
           setLogin(next);
         },
         (e) => {
@@ -221,6 +287,8 @@ function KiroLoginDialog({
     setError(null);
     setPollError(null);
     doneFired.current = false;
+    setAuthorized(false);
+    setCallback('');
     try {
       const payload: Parameters<typeof api.kiroLogin>[0] = {
         method,
@@ -250,6 +318,20 @@ function KiroLoginDialog({
     }
   };
 
+  const sendCallback = async () => {
+    if (!login || sending || !callback.trim() || stopped.current) return;
+    setSending(true);
+    setError(null);
+    try {
+      await api.kiroLoginCallback(login.loginId, callback.trim());
+      if (!stopped.current) setCallback('');
+    } catch (e) {
+      if (!stopped.current) setError(callbackError(e));
+    } finally {
+      if (!stopped.current) setSending(false);
+    }
+  };
+
   const onDiscard = () => {
     stopped.current = true;
     if (login && pending(login)) void api.kiroLoginCancel(login.loginId).catch(() => {});
@@ -268,23 +350,58 @@ function KiroLoginDialog({
 
   if (login && pending(login)) {
     body = login.status === 'starting' ? (
-      <LoginLead>正在启动登录…</LoginLead>
+      <LoginLead>{authorized ? '授权已完成，正在登记账号…' : '正在启动登录…'}</LoginLead>
     ) : (
       <div className="cz-adlg__steps">
         <LoginLead>等你在浏览器里完成授权</LoginLead>
         {login.userCode && <DeviceCodeBlock code={login.userCode} />}
         <div className="cz-adlg__step">
+          {login.acceptsCallback && <div className="cz-adlg__step-head">第 1 步：打开 Kiro 登录页完成授权</div>}
           <p className="cz-adlg__text">
             请在浏览器中打开登录页{login.userCode ? '，核对上方验证码' : ''}并完成授权，授权完成后此窗口会自动更新。
           </p>
           {login.url && <LoginLinkActions url={login.url} />}
         </div>
+        {login.acceptsCallback && (
+          <div className="cz-adlg__step">
+            <Field label="第 2 步：没有自动完成时，粘贴回调链接">
+              <span className="cz-adlg__row">
+                <TextField
+                  value={callback}
+                  placeholder="http://127.0.0.1:…/oauth/callback?…"
+                  autoComplete="off"
+                  spellCheck={false}
+                  inputMode="url"
+                  disabled={sending}
+                  onChange={(e) => {
+                    setCallback(e.target.value);
+                    if (error) setError(null);
+                  }}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter') void sendCallback();
+                  }}
+                />
+                <Button disabled={sending || !callback.trim()} onClick={() => void sendCallback()}>
+                  {sending ? '正在提交…' : '提交'}
+                </Button>
+              </span>
+            </Field>
+            <p className="cz-adlg__note">
+              浏览器和 Cosyee 不在同一台电脑时，授权后的页面会打不开，把地址栏里的完整链接粘贴到这里即可。
+            </p>
+          </div>
+        )}
       </div>
     );
     renderFooter = ({ close }) => <Button disabled={busy} onClick={close}>取消登录</Button>;
   } else if (login?.status === 'done') {
-    body = <p className="cz-adlg__text">登录成功。</p>;
     const id = login.accountId;
+    body = (
+      <div className="cz-adlg__steps">
+        <p className="cz-adlg__text">登录成功。</p>
+        {id && <LoginPlan accountId={id} />}
+      </div>
+    );
     renderFooter = ({ leave }) => (
       relogin?.active || !id || !onSwitch ? (
         <Button variant="primary" data-autofocus onClick={() => leave()}>完成</Button>
@@ -380,13 +497,18 @@ function KiroLoginDialog({
         ? '导入账号'
         : method === 'apiKey'
           ? (reloginId ? '保存修改' : '添加账号')
-          : '获取设备码';
-    const methodItems: MethodItem<KiroLoginMethod>[] = METHODS.map((m) => ({
-      value: m.value,
-      label: m.label,
-      desc: m.desc,
+          : method === 'google' || method === 'github'
+            ? '获取登录链接'
+            : '获取设备码';
+    const itemsOf = (list: Method[]): MethodItem<KiroLoginMethod>[] => list.map((m) => ({
+      ...m,
       disabled: methodDisabled(m.value) ? '未找到本机登录' : false,
     }));
+    const toggleOther = () => {
+      // 收起后不能留下看不见的选中项
+      if (otherOpen && OTHER_METHODS.some((m) => m.value === method)) setMethod('google');
+      setOtherOpen(!otherOpen);
+    };
     body = (
       <>
         {!reloginId && targetSeg}
@@ -398,11 +520,23 @@ function KiroLoginDialog({
             </div>
           )}
           <p className="cz-adlg__text">
-            通过本机 kiro.rs 服务将 Claude Code 接入你的 Kiro 订阅。使用 Google / GitHub 登录的用户，请先在 Kiro IDE 或运行 <code>kiro-cli login</code> 登录后选择导入。
+            通过本机 kiro.rs 服务将 Claude Code 接入你的 Kiro 订阅。请选择开通套餐时用的登录方式：它们是各自独立的账号，邮箱相同也不共享套餐和额度。
           </p>
           <div className="cz-field">
             <span className="cz-field__label">Kiro 登录方式</span>
-            <MethodList aria-label="Kiro 登录方式" items={methodItems} value={method} onChange={setMethod} />
+            <MethodList aria-label="Kiro 登录方式" items={itemsOf(METHODS)} value={method} onChange={setMethod} />
+            <button
+              type="button"
+              className={`cz-dsh-adv${otherOpen ? ' is-open' : ''}`}
+              aria-expanded={otherOpen}
+              onClick={toggleOther}
+            >
+              <Icon name="chevron-right" size={12} />
+              <span>其他方式</span>
+            </button>
+            {otherOpen && (
+              <MethodList aria-label="其他 Kiro 登录方式" items={itemsOf(OTHER_METHODS)} value={method} onChange={setMethod} />
+            )}
           </div>
 
           <div className="cz-adlg__fields">

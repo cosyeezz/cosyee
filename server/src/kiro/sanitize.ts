@@ -6,7 +6,7 @@ import type { KiroLoginMethod } from '@cosyee/shared';
 export const KIRO_SERVICE_STOPPED = 'kiro.rs 服务已停止，请在客户端的「本机服务」里启动';
 export const KIRO_ENGINE_MISSING = '还没有安装 kiro.rs 引擎，请先安装';
 
-export const KIRO_LOGIN_METHODS: readonly KiroLoginMethod[] = ['builderId', 'idc', 'kiroIde', 'kiroCli', 'apiKey'];
+export const KIRO_LOGIN_METHODS: readonly KiroLoginMethod[] = ['google', 'github', 'builderId', 'idc', 'kiroIde', 'kiroCli', 'apiKey'];
 
 /** AWS Region 严格校验（如 us-east-1、ap-southeast-1、us-gov-west-1），防止 SSRF 拼入恶意主机名 */
 export const AWS_REGION_RE = /^[a-z]{2}(-[a-z]+)+-\d$/;

@@ -338,6 +338,14 @@ describe('ConversationView：模型切换与上下文压缩分隔提示', () => 
     expect(host!.querySelector('[data-turn-id="t2"] [data-kind="compacting"]')?.textContent).toBe('正在压缩上下文…');
   });
 
+  it.each([false, true])('边界收尾：清单轮 compacted=%s 决定是否展示后续步骤', async compacted => {
+    const turns = [makeTurn('check', { note: 'compact-check', status: 'running', compacted: compacted || undefined,
+      steps: [{ kind: 'text', text: '执行后续步骤' }], answer: '继续工作' })];
+    await mount({ turns, compression: { origin: 'manual', phase: compacted ? 'done' : 'check', startedAt: 1 } });
+    expect(!!host!.querySelector('[data-turn-id="check"] .cz-flow__turn')).toBe(compacted);
+    expect(host!.textContent?.includes('继续工作')).toBe(compacted);
+  });
+
   it('idle-check 轮渲染成分隔线而非用户气泡，模型的回答照常显示', async () => {
     const turns = [
       makeTurn('t0', { userText: '正常问题', answer: '正常回答' }),

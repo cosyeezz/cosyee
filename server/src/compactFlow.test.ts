@@ -33,6 +33,20 @@ let buf = '';
 let mcpSeq = 0;
 let holdCompact = false;
 let compactReqId = null;
+const scenario = process.env.FAKE_SCENARIO;
+let afterBlock;
+function block(next) {
+  afterBlock = next;
+  if (scenario === 'status-first') out({ type: 'system', subtype: 'status', status: 'compacting' });
+  out({ type: 'control_request', request_id: 'pre', request: { subtype: 'hook_callback', callback_id: 'pre-compact' } });
+}
+function success() { out({ type: 'result', subtype: 'success', is_error: false }); }
+function boundary() {
+  out({ type: 'system', subtype: 'status', status: 'compacting' });
+  out({ type: 'system', subtype: 'status', status: null, compact_result: 'success' });
+  out({ type: 'system', subtype: 'init' });
+  out({ type: 'system', subtype: 'compact_boundary', compact_metadata: { trigger: 'auto', post_tokens: 15000 } });
+}
 
 function out(obj) {
   process.stdout.write(JSON.stringify(obj) + '\n');
@@ -57,6 +71,11 @@ process.stdin.on('data', (d) => {
         }
         continue;
       }
+      if (sub === 'rewind_conversation') {
+        out({ type: 'control_response', response: { subtype: 'success', request_id: m.request_id, response: { rewound: true } } });
+        success();
+        continue;
+      }
       let body = {};
       if (sub === 'get_context_usage') body = { categories: [], totalTokens: 1000, maxTokens: 200000, percentage: 1 };
       out({ type: 'control_response', response: { subtype: 'success', request_id: m.request_id, response: body } });
@@ -64,9 +83,32 @@ process.stdin.on('data', (d) => {
     }
 
     if (m.type === 'control_response') {
+      if (m.response.request_id === 'pre') {
+        if (m.response.response.decision !== 'block') throw Error('expected block');
+        if (scenario !== 'status-first') {
+          out({ type: 'system', subtype: 'status', status: 'compacting', compact_output_chars: 0 });
+          if (scenario !== 'missing-null') out({ type: 'system', subtype: 'status', status: null });
+        }
+        afterBlock();
+        continue;
+      }
+      if (m.response.request_id === 'note') {
+        const note = m.response.response.hookSpecificOutput.additionalContext;
+        if (!note.includes('finished during compaction: task_id test1, status completed, output /tmp/test1.out')) throw Error('missing task');
+        out({ type: 'system', subtype: 'status', status: null, compact_result: 'success' });
+        out({ type: 'system', subtype: 'init' });
+        out({ type: 'system', subtype: 'compact_boundary' });
+        success();
+        // CLI 自动开轮，宿主的续接消息并入该轮。
+        out({ type: 'system', subtype: 'init' });
+        out({ type: 'assistant', message: { content: [{ type: 'text', text: 'notification read' }] } });
+        continue;
+      }
       // MCP request_compaction 返回后结束本轮
       if (compactReqId && m.response && m.response.request_id === compactReqId) {
         compactReqId = null;
+        if (scenario === 'repeat' || scenario === 'status-first') { block(success); continue; }
+        if (scenario === 'pending') { holdCompact = true; continue; }
         if (process.env.FAKE_AUTO_COMPACT === '1') {
           out({ type: 'system', subtype: 'compact_boundary', compact_metadata: { trigger: 'auto', pre_tokens: 90000, post_tokens: 15000 } });
         }
@@ -93,7 +135,16 @@ process.stdin.on('data', (d) => {
 
     out({ type: 'system', subtype: 'init', tools: ['Bash', 'Read', 'NotebookEdit', 'mcp__cosyee__request_compaction'] });
 
+    if (scenario === 'scripted') continue;
     if (text.startsWith('/compact')) {
+      if (scenario === 'notify') {
+        out({ type: 'system', subtype: 'status', status: 'compacting' });
+        out({ type: 'system', subtype: 'task_updated', task_id: 'test1', patch: { status: 'completed' } });
+        out({ type: 'system', subtype: 'task_notification', task_id: 'test1', status: 'completed', output_file: '/tmp/test1.out' });
+        out({ type: 'system', subtype: 'background_tasks_changed', tasks: [] });
+        out({ type: 'control_request', request_id: 'note', request: { subtype: 'hook_callback', callback_id: 'delegate-compact' } });
+        continue;
+      }
       const mode = process.env.FAKE_COMPACT_MODE || 'ok';
       if (mode === 'hold') {
         holdCompact = true;
@@ -113,30 +164,46 @@ process.stdin.on('data', (d) => {
     if (text === 'TRIGGER_REQUEST_COMPACT' || text === 'TRIGGER_AUTO_COMPACT' || text.startsWith('【缓存即将过期】')) {
       if (text === 'TRIGGER_AUTO_COMPACT') process.env.FAKE_AUTO_COMPACT = '1';
       else process.env.FAKE_AUTO_COMPACT = '0';
-      const tuId = 'tu_rc_' + (++mcpSeq);
-      out({
-        type: 'assistant',
-        message: {
-          content: [{ type: 'tool_use', id: tuId, name: 'mcp__cosyee__request_compaction', input: { focus: 'keep plan\nnext: step B' } }],
-          usage: { input_tokens: 70000, output_tokens: 500 },
-        },
-      });
-      compactReqId = 'mcp_' + mcpSeq;
-      out({
-        type: 'control_request',
-        request_id: compactReqId,
-        request: {
-          subtype: 'mcp_message',
-          server_name: 'cosyee',
+      if (scenario === 'before') boundary();
+      if (scenario === 'awaited' || scenario === 'notify') {
+        out({ type: 'assistant', message: { content: [{ type: 'tool_use', id: 'test', name: 'Bash', input: { command: 'pnpm test', description: 'run tests' } }] } });
+        out({ type: 'system', subtype: 'task_started', task_id: 'test1', tool_use_id: 'test', task_type: 'local_bash' });
+      }
+      const request = () => {
+        const tuId = 'tu_rc_' + (++mcpSeq);
+        const focus = 'keep plan\nnext: step B';
+        out({
+          type: 'assistant',
           message: {
-            jsonrpc: '2.0',
-            id: mcpSeq,
-            method: 'tools/call',
-            params: { name: 'request_compaction', arguments: { focus: 'keep plan\nnext: step B' }, _meta: { toolUseId: tuId } },
+            content: [{ type: 'tool_use', id: tuId, name: 'mcp__cosyee__request_compaction', input: { focus } }],
+            usage: { input_tokens: 70000, output_tokens: 500 },
           },
-        },
-      });
+        });
+        compactReqId = 'mcp_' + mcpSeq;
+        out({
+          type: 'control_request',
+          request_id: compactReqId,
+          request: {
+            subtype: 'mcp_message',
+            server_name: 'cosyee',
+            message: {
+              jsonrpc: '2.0',
+              id: mcpSeq,
+              method: 'tools/call',
+              params: { name: 'request_compaction', arguments: { focus }, _meta: { toolUseId: tuId } },
+            },
+          },
+        });
+      };
+      if (['once', 'repeat', 'missing-null', 'status-first'].includes(scenario)) block(request);
+      else request();
       continue;
+    }
+    if (scenario === 'no-request') { block(success); continue; }
+    if (scenario === 'native') boundary();
+    if (scenario === 'native-failure') {
+      out({ type: 'system', subtype: 'status', status: 'compacting' });
+      out({ type: 'system', subtype: 'status', status: null, compact_result: 'failure' });
     }
 
     out({ type: 'assistant', message: { content: [{ type: 'text', text: 'ok' }], usage: { input_tokens: 1000, output_tokens: 100 } } });
@@ -290,9 +357,379 @@ afterEach(async () => {
     await stores.close();
   }
   if (active) {
+    expect(path.dirname(active.tmp)).toBe(path.resolve(os.tmpdir()));
+    expect(path.basename(active.tmp)).toMatch(/^cosyee-cflow-/);
     fs.rmSync(active.tmp, { recursive: true, force: true });
     active = null;
   }
+});
+
+describe('压缩请求顺序回归', () => {
+  function start(scenario: string, text = 'TRIGGER_REQUEST_COMPACT') {
+    const env = (active = setup({ FAKE_SCENARIO: scenario }));
+    const sid = randomUUID();
+    const mgr = env.manager as unknown as {
+      contextCache: Map<string, ContextUsage>;
+      runners: Map<string, Runner>;
+      advisors: Map<string, { requested: boolean; cancelRequest(): void }>;
+      notifyTurnEnd(): void;
+      compression: import('./claude/compressionHost.js').CompressionHost;
+      queueStore: import('./claude/queueStore.js').QueueStore;
+      startCompactCheck(id: string, cwd: string, config: SessionConfig, opts: { origin: 'presend'; held: [] }): void;
+      isDraining(): boolean;
+      isHolding(): boolean;
+      isQuotaCompactActive(): boolean;
+      shuttingDown: boolean;
+      activeHandoffs: Map<string, { heldIds: Set<string>; wake(): void; deferred: boolean }>;
+    };
+    mgr.contextCache.set(sid, makeContextUsage());
+    const end = vi.spyOn(mgr, 'notifyTurnEnd');
+    env.manager.handle(env.client, { t: 'send', sessionId: sid, cwd: env.cwd, isNew: true, text, config: CFG, id: randomUUID() });
+    return { env, sid, mgr, end, runner: () => mgr.runners.get(sid)!, texts: () => env.userLogs().map(u => u.text) };
+  }
+  const expected = ['TRIGGER_REQUEST_COMPACT', '/compact keep plan next: step B', AUTO_CONTINUE_TEXT];
+
+  async function scripted(text = 'hello') {
+    const s = start('scripted', text);
+    const { env, mgr, runner, sid } = s;
+    await vi.waitFor(() => expect(runner()?.status).toBe('running'), { timeout: 4000 });
+    const send = (text: string, id = randomUUID()) => {
+      env.manager.handle(env.client, { t: 'send', sessionId: sid, cwd: env.cwd, isNew: false, text, config: CFG, id });
+      return id;
+    };
+    return { ...s, send, phase: () => mgr.compression.snapshot(sid)?.phase,
+      boundary: () => runner().handleMessage({ type: 'system', subtype: 'compact_boundary' }),
+      result: () => runner().handleMessage({ type: 'result', subtype: 'success', is_error: false }),
+      request: () => (runner() as unknown as { handleRequestCompaction(a: object, m: object): void }).handleRequestCompaction({ focus: 'goal' }, {}),
+      tool: (name: string) => runner().handleMessage({ type: 'assistant', message: { content: [{ type: 'tool_use', name, id: 'work', input: { command: 'pnpm test' } }] } }),
+    };
+  }
+
+  describe('边界收尾', () => {
+    it.each(['manual', 'presend'])('%s 清单轮立即按序放行，后续消息不再暂存', async origin => {
+      const s = await scripted(origin === 'manual' ? '/compact' : 'hello');
+      if (origin === 'presend') {
+        s.result();
+        s.mgr.startCompactCheck(s.sid, s.env.cwd, CFG, { origin: 'presend', held: [] });
+      }
+      s.send('first'); s.send('second');
+      s.request(); s.boundary();
+      expect(s.phase()).toBe('done');
+      expect(s.mgr.compression.flows.has(s.sid)).toBe(false);
+      expect(s.runner().status).toBe('running');
+      s.send('third');
+      await vi.waitFor(() => expect(s.texts().filter(t => ['first', 'second', 'third'].includes(t))).toEqual(['first', 'second', 'third']));
+    });
+
+    it.each([false, true])('整理后重新请求=%s，轮末只处理新请求', async again => {
+      const s = await scripted('/compact');
+      s.request(); s.boundary();
+      expect(s.phase()).toBe('done');
+      if (again) s.request();
+      s.result();
+      expect(s.phase()).toBe(again ? 'compact' : 'done');
+      if (again) await vi.waitFor(() => expect(s.texts().slice(1)).toEqual(['/compact goal']));
+      else expect(s.runner().status).toBe('idle');
+    });
+
+    it.each(['Read', 'record_decision', 'mcp__cosyee__record_decision', 'text'])('请求后自动压缩：%s 决定是否续接', async name => {
+      const s = await scripted();
+      s.request(); s.boundary();
+      if (name === 'text') s.runner().handleMessage({ type: 'assistant', message: { content: [{ type: 'text', text: 'ok' }] } });
+      else s.tool(name);
+      s.result();
+      if (name === 'Read') expect(s.runner().status).toBe('idle');
+      else await vi.waitFor(() => expect(s.texts()).toEqual(['hello', AUTO_CONTINUE_TEXT]));
+    });
+
+    it.each(['awaited', 'delegates'] as const)('文字停轮：%s 仍在跑时立即续接并保留跟踪', async kind => {
+      const s = await scripted();
+      const r = s.runner();
+      if (kind === 'awaited') {
+        s.tool('Bash');
+        r.handleMessage({ type: 'system', subtype: 'task_started', task_id: 'bg', tool_use_id: 'work', task_type: 'local_bash' });
+      }
+      s.request();
+      const jobs = r['delegateJobs']!;
+      const abort = vi.spyOn(jobs, 'abortAll');
+      const background = vi.spyOn(jobs, 'hasBackground').mockReturnValue(kind === 'delegates');
+      const list = vi.spyOn(jobs, 'list');
+      if (kind === 'delegates') list.mockReturnValue([{ state: 'running', background: true }] as ReturnType<typeof jobs.list>);
+      try {
+        expect(r.waitingDetail(true)?.[kind]).toBe(1);
+        s.boundary();
+        r.handleMessage({ type: 'assistant', message: { content: [{ type: 'text', text: '已安排压缩' }] } });
+        s.result();
+        await vi.waitFor(() => expect(s.texts()).toEqual(['hello', AUTO_CONTINUE_TEXT]));
+        expect(s.runner()).toBe(r);
+        expect(r.alive).toBe(true);
+        expect(r.waitingDetail(true)?.[kind]).toBe(1);
+        s.result();
+        expect(r.waitingDetail()?.[kind]).toBe(1);
+        expect(abort).not.toHaveBeenCalled();
+      } finally { abort.mockRestore(); background.mockRestore(); list.mockRestore(); }
+    });
+
+    it.each(['check', 'compact'])('文字停轮：%s 提前收尾后 CLI 续轮的新请求独立续接', async stage => {
+      const s = await scripted('/compact');
+      if (stage === 'compact') {
+        s.result();
+        await vi.waitFor(() => expect(s.texts().at(-1)).toBe('/compact'));
+        s.runner().inject('queued', CFG);
+      } else {
+        s.send('queued');
+      }
+      s.boundary();
+      s.result();
+      expect(s.phase()).toBe('done');
+      expect(s.runner().waitingDetail()?.queued).toBe(1);
+      await vi.waitFor(() => expect(s.texts().at(-1)).toBe('queued'));
+      s.runner().handleMessage({ type: 'system', subtype: 'init' });
+      s.runner().handleMessage({ type: 'user', isReplay: true, uuid: s.env.userLogs().at(-1)!.uuid });
+      expect(s.end).not.toHaveBeenCalled();
+      s.request(); s.boundary();
+      s.runner().handleMessage({ type: 'assistant', message: { content: [{ type: 'text', text: '已安排压缩' }] } });
+      s.result();
+      await vi.waitFor(() => expect(s.texts().filter(t => t === AUTO_CONTINUE_TEXT)).toHaveLength(1));
+    });
+
+    it.each([false, true])('手动排队有要点=%s，仅保留有要点的请求', async focus => {
+      const s = await scripted();
+      const id = s.send(focus ? '/compact goal' : '/compact');
+      s.boundary();
+      expect(s.phase()).toBe(focus ? 'waiting' : 'done');
+      expect(s.mgr.queueStore.read(s.sid).some(m => m.id === id)).toBe(focus);
+      s.result();
+      if (focus) {
+        expect(s.phase()).toBe('check');
+        s.result();
+        await vi.waitFor(() => expect(s.texts().at(-1)).toBe('/compact goal'));
+      } else expect(s.runner().status).toBe('idle');
+    });
+
+    it('请求压缩 result 优先投递暂存消息，不再补继续', async () => {
+      const s = await scripted();
+      s.request(); s.result();
+      s.runner().inject('notification', CFG);
+      s.send('held');
+      s.boundary();
+      expect(s.phase()).toBe('restore');
+      s.result();
+      expect(s.phase()).toBe('done');
+      await vi.waitFor(() => expect(s.texts()).toEqual(['hello', '/compact goal', 'notification', 'held']));
+    });
+
+    it('请求压缩 result 放行，CLI 自开续轮与继续并存只发一次', async () => {
+      const s = await scripted();
+      s.request(); s.result();
+      s.runner().inject('notification', CFG);
+      s.boundary();
+      expect(s.phase()).toBe('restore');
+      s.result();
+      expect(s.phase()).toBe('done');
+      s.runner().handleMessage({ type: 'system', subtype: 'init' });
+      await vi.waitFor(() => expect(s.texts()).toEqual(['hello', '/compact goal', 'notification', AUTO_CONTINUE_TEXT]));
+      for (const u of s.env.userLogs().slice(2)) s.runner().handleMessage({ type: 'user', isReplay: true, uuid: u.uuid });
+      s.result();
+      expect(s.runner().status).toBe('idle');
+      expect(s.end).toHaveBeenCalledOnce();
+    });
+
+    it.each([false, true])('压缩后 awaited 仍等待，手动排队=%s 时立即清单且保留任务', async manual => {
+      const s = await scripted();
+      if (!manual) { s.request(); s.boundary(); }
+      s.tool('Bash');
+      s.runner().handleMessage({ type: 'system', subtype: 'task_started', task_id: 'bg', tool_use_id: 'work', task_type: 'local_bash' });
+      s.result();
+      expect(s.runner().waitingDetail()?.awaited).toBe(1);
+      if (manual) {
+        const id = s.send('/compact');
+        expect(s.phase()).toBe('check');
+        expect(s.mgr.queueStore.read(s.sid).some(m => m.id === id)).toBe(false);
+        expect(s.runner().waitingDetail(true)?.awaited).toBe(1);
+      }
+    });
+
+    it('普通轮明确失败后超过五分钟也不中断', async () => {
+      const s = await scripted();
+      const interrupt = vi.spyOn(s.runner(), 'interrupt').mockImplementation(() => {});
+      vi.useFakeTimers();
+      try {
+        s.runner().handleMessage({ type: 'system', subtype: 'status', status: 'compacting' });
+        s.runner().handleMessage({ type: 'system', subtype: 'status', status: null, compact_result: 'failure' });
+        vi.advanceTimersByTime(300001);
+        expect(interrupt).not.toHaveBeenCalled();
+        s.result();
+        expect(s.mgr.compression.snapshot(s.sid)?.error).toBe('原生压缩未完成');
+      } finally { vi.useRealTimers(); interrupt.mockRestore(); }
+    });
+
+    it.each(['blocked', 'failure', 'timeout'])('清单自动压缩计时 %s', async mode => {
+      const s = await scripted('/compact');
+      const interrupt = vi.spyOn(s.runner(), 'interrupt').mockImplementation(() => {});
+      vi.useFakeTimers();
+      try {
+        s.runner().handleMessage({ type: 'system', subtype: 'status', status: 'compacting' });
+        expect(s.phase()).toBe('compact');
+        if (mode !== 'timeout') s.runner().handleMessage({ type: 'system', subtype: 'status', status: null, compact_result: mode === 'failure' ? 'failure' : undefined });
+        expect(s.phase()).toBe(mode === 'blocked' ? 'check' : 'compact');
+        vi.advanceTimersByTime(300001);
+        expect(interrupt).toHaveBeenCalledTimes(mode === 'timeout' ? 1 : 0);
+        if (mode === 'timeout') {
+          s.runner().handleMessage({ type: 'result', subtype: 'error_during_execution', is_error: true });
+          expect(s.mgr.compression.snapshot(s.sid)).toMatchObject({ phase: 'failed', error: '压缩超时' });
+        }
+      } finally { vi.useRealTimers(); interrupt.mockRestore(); }
+    });
+
+    it.each(['isDraining', 'isHolding', 'handoff', 'shutdown', 'isQuotaCompactActive'] as const)('%s 保留暂存消息', async mode => {
+      const s = await scripted('/compact');
+      const id = s.send('held');
+      const handoff = { heldIds: new Set<string>(), wake: vi.fn(), deferred: false };
+      if (mode === 'handoff') s.mgr.activeHandoffs.set(s.sid, handoff);
+      else if (mode === 'shutdown') s.mgr.shuttingDown = true;
+      else vi.spyOn(s.mgr, mode).mockReturnValue(true);
+      try {
+        s.boundary();
+        expect(s.phase()).toBe(mode === 'isQuotaCompactActive' ? 'restore' : 'done');
+        const messages = s.mgr.queueStore.read(s.sid).filter(m => m.id === id);
+        expect(messages).toHaveLength(1);
+        expect(messages[0]?.heldReason).toBe(['shutdown', 'isQuotaCompactActive'].includes(mode) ? 'compact' : 'restart');
+        if (mode === 'handoff') {
+          expect(handoff.heldIds.has(id)).toBe(true);
+          expect(handoff.wake).toHaveBeenCalled();
+        }
+        expect(s.texts()).not.toContain('held');
+      } finally {
+        s.mgr.shuttingDown = false;
+        s.mgr.activeHandoffs.delete(s.sid);
+        vi.restoreAllMocks();
+      }
+    });
+  });
+
+  it.each(['before', 'once', 'repeat', 'missing-null', 'status-first'])('%s：轮末立即带重点发 /compact', async scenario => {
+    const { texts } = start(scenario);
+    await vi.waitFor(() => expect(texts()).toEqual(expected), { timeout: 4000 });
+  }, 12000);
+
+  it('awaited 命令跨压缩轮保留，续接轮才等待，结束后允许重建', async () => {
+    const { env, sid, runner, texts } = start('awaited', 'hello');
+    await vi.waitFor(() => expect(runner()?.status).toBe('idle'), { timeout: 4000 });
+    const original = runner();
+    await env.manager.applyToolProfile({ tools: { NotebookEdit: false } }, 'live', sid, env.cwd);
+    expect(original.resetPending).toBe(true);
+    env.now += 1000;
+    env.manager.handle(env.client, { t: 'send', sessionId: sid, cwd: env.cwd, isNew: false, text: expected[0]!, config: CFG, id: randomUUID() });
+    await vi.waitFor(() => expect(texts()).toEqual(['hello', ...expected]), { timeout: 4000 });
+    await vi.waitFor(() => expect(runner()?.waitingDetail()?.awaited).toBe(1));
+    expect(runner()).toBe(original);
+    expect(original.alive).toBe(true);
+    expect(env.spawnLogs()).toHaveLength(1);
+    original.handleMessage({ type: 'system', subtype: 'task_notification', task_id: 'test1', status: 'completed' });
+    // 有订阅者时刷新上下文会立即以 --resume 拉起新进程。
+    await vi.waitFor(() => expect(env.spawnLogs()).toHaveLength(2), { timeout: 4000 });
+    expect(env.spawnLogs()[1]!.argv).toContain('--resume');
+    expect(runner()).not.toBe(original);
+    await vi.waitFor(() => expect(original.alive).toBe(false));
+  }, 16000);
+
+  it('压缩期间完成，CLI 自动续轮和宿主续接只收尾一次', async () => {
+    const { texts, end, runner, env } = start('notify');
+    await vi.waitFor(() => expect(texts()).toEqual(expected), { timeout: 4000 });
+    await vi.waitFor(() => expect(runner()?.status).toBe('idle'));
+    expect(JSON.stringify(env.msgs)).toContain('notification read');
+    expect(end).toHaveBeenCalledTimes(1);
+  }, 12000);
+
+  it('原生压缩明确失败且没有请求，仍报原生压缩未完成', async () => {
+    const { env, runner, texts } = start('native-failure', 'hello');
+    await vi.waitFor(() => expect(runner()?.status).toBe('idle'), { timeout: 4000 });
+    const states = env.msgs.flatMap(m => m.t === 'queue' && m.compression ? [m.compression] : []);
+    expect(states.at(-1)).toMatchObject({ phase: 'failed', error: '原生压缩未完成' });
+    expect(texts()).toEqual(['hello']);
+  });
+
+  it.each(['no-request', 'native'])('%s：无请求不发命令，成功信号早于边界也不回 check', async scenario => {
+    const { env, runner, texts } = start(scenario, 'hello');
+    await vi.waitFor(() => expect(runner()?.status).toBe('idle'), { timeout: 4000 });
+    const states = env.msgs.flatMap(m => m.t === 'queue' ? [m.compression] : []);
+    const phases = states.map(state => state?.phase);
+    if (scenario === 'native') {
+      expect(phases.at(-1)).toBe('done');
+      expect(phases).not.toContain('check');
+    } else {
+      expect(phases.lastIndexOf('check')).toBeGreaterThan(phases.indexOf('compact'));
+      expect(phases).not.toContain('done');
+      expect(states.at(-1)).toBeUndefined();
+    }
+    expect(texts()).toEqual(['hello']);
+  });
+
+  it.each(['check', 'native/compact'])('换号排空保留 %s 请求，解除后下一轮末发送原重点', phase => {
+    const env = (active = setup());
+    const sid = randomUUID();
+    const manager = env.manager as any;
+    const runner = { alive: true, resetPending: false };
+    const send = vi.spyOn(manager, 'sendToRunner').mockImplementation(() => {});
+    manager.compression.connect(sid, () => 'native').request('private-focus');
+    if (phase === 'native/compact') manager.compression.show(sid, 'native', 'compact');
+    manager.drainingSessions.set(sid, 'account');
+    manager.onRunnerTurnEnd(sid, runner, env.cwd, { ok: true, compactRequestedInTurn: true });
+    expect(send).not.toHaveBeenCalled();
+    expect(manager.advisors.get(sid)?.requested).toBe(true);
+    expect(manager.compression.snapshot(sid)?.phase).toBe('check');
+    expect(manager.compression.compactTimers.has(sid)).toBe(false);
+    manager.drainingSessions.delete(sid);
+    manager.onRunnerTurnEnd(sid, runner, env.cwd, { ok: true, compactRequestedInTurn: false });
+    expect(send).toHaveBeenCalledOnce();
+    expect(send.mock.calls[0]?.[2]).toBe('/compact private-focus');
+  });
+
+  it.each(['中断', '本轮出错', '正在交接', '正在关闭', '排空', '暂存', '进程已退出', '请求后已自动压缩'])('日志区分跳过原因：%s', reason => {
+    const env = (active = setup());
+    const sid = randomUUID();
+    const manager = env.manager as any;
+    const log = vi.spyOn(console, 'info').mockImplementation(() => {});
+    try {
+      const port = manager.compression.connect(sid, () => 'native');
+      port.request('private-focus');
+      if (reason === '正在交接') manager.activeHandoffs.set(sid, {});
+      if (reason === '正在关闭') manager.shuttingDown = true;
+      if (reason === '排空') manager.drainingSessions.set(sid, 'account');
+      if (reason === '暂存') manager.holdingSessions.add(sid);
+      if (reason === '请求后已自动压缩') port.boundary();
+      const send = vi.spyOn(manager, 'sendToRunner').mockImplementation(() => {});
+      manager.onRunnerTurnEnd(sid, { alive: reason !== '进程已退出', resetPending: false }, env.cwd, {
+        interrupted: reason === '中断', ok: reason !== '本轮出错', compactRequestedInTurn: true,
+        compactedInTurn: reason === '请求后已自动压缩',
+      });
+      if (reason === '正在交接' || reason === '暂存') expect(manager.advisors.get(sid)?.requested).toBe(true);
+      if (reason === '请求后已自动压缩') expect(log).toHaveBeenCalledWith(expect.stringContaining('结束：成功'));
+      expect(log).toHaveBeenCalledWith(`[compact ${sid.slice(0, 8)}] 跳过：${reason}`);
+      expect(JSON.stringify(log.mock.calls)).not.toContain('private-focus');
+      expect(send.mock.calls.some(call => String(call[2]).startsWith('/compact'))).toBe(false);
+    } finally {
+      manager.activeHandoffs.delete(sid);
+      manager.shuttingDown = false;
+      log.mockRestore();
+    }
+  });
+
+  it.each(['interrupt', 'rewind', 'lost'])('%s：主动取消不发命令，仅重点丢失仍压缩', async action => {
+    const { env, mgr, runner, sid, texts } = start('pending');
+    await vi.waitFor(() => expect(mgr.advisors.get(sid)?.requested).toBe(true), { timeout: 4000 });
+    if (action === 'interrupt') env.manager.handle(env.client, { t: 'interrupt', sessionId: sid });
+    else if (action === 'rewind') await runner().rewind(env.userLogs()[0]!.uuid);
+    else {
+      mgr.advisors.get(sid)!.cancelRequest();
+      runner().handleMessage({ type: 'result', subtype: 'success' });
+      await vi.waitFor(() => expect(texts()).toEqual([expected[0], '/compact', AUTO_CONTINUE_TEXT]));
+    }
+    await vi.waitFor(() => expect(runner()?.status).toBe('idle'));
+    expect(mgr.advisors.get(sid)?.requested).toBe(false);
+    if (action !== 'lost') expect(texts()).toEqual([expected[0]]);
+  }, 12000);
 });
 
 describe('动态压缩流水线（Step 6）', () => {

@@ -14,6 +14,8 @@ import {
 import { PLAN_APPROVED_NOTE } from '../../claude/notices.js';
 import { type PromptStore, sanitizeQuestions } from '../../claude/promptStore.js';
 import type { QueuedMessageHeldReason, QueueStore } from '../../claude/queueStore.js';
+import { compactDelegates } from '../../claude/compactChecklist.js';
+import type { DelegateJobs } from '../../delegate/jobs.js';
 import type { DecisionStore } from '../../claude/decisionStore.js';
 import { captureInputs, changedInputs, type StartInputSource } from '../../claude/startInputs.js';
 
@@ -46,11 +48,13 @@ export interface EngineCoreInit {
   engine: Exclude<EngineId, 'claude'>;
   config: SessionConfig;
   hooks: EngineHooks;
+  compactWaiting?(): boolean;
   driver: EngineDriver;
   now?: () => number;
   queueStore?: QueueStore;
   promptStore?: PromptStore;
   decisionStore?: DecisionStore;
+  delegateJobs?: Pick<DelegateJobs, 'list'>;
   promptCountdown?: () => PromptCountdownSettings;
   inputsChanged?: () => boolean;
   inputSources?: () => readonly StartInputSource[];
@@ -123,6 +127,7 @@ export class EngineCore {
   private urgent?: string;
   private stopped?: RunnerStopInfo;
   private compacted = false;
+  private resumedAfterCompact = false;
   private compactRequested = false;
   private compressionTurn = false;
   private dirty = false;
@@ -228,13 +233,22 @@ export class EngineCore {
     this.syncInputsChanged();
   }
 
+  compactSettled(): void { this.compressionTurn = false; }
+
   markCompacted(): void {
+    this.resumedAfterCompact = false;
     this._compactedAt = this.now();
     this.compacted = true;
   }
 
   requestCompaction(): void {
+    this.resumedAfterCompact = false;
     this.compactRequested = true;
+    this.compacted = false;
+  }
+
+  compactTasks(): string[] {
+    return compactDelegates(this.init.delegateJobs);
   }
 
   canReset(): boolean {
@@ -863,6 +877,7 @@ export class EngineCore {
     this.urgent = undefined;
     this.stopped = undefined;
     this.compacted = false;
+    this.resumedAfterCompact = false;
     this.compressionTurn = false;
     this.compactRequested = false;
     this._drainStoppedInTurn = false;
@@ -874,6 +889,9 @@ export class EngineCore {
   }
 
   toolUseStart(toolUseId: string, rawName: string): void {
+    if (this.compacted && rawName && !/^(?:mcp__cosyee__)?(?:record_decision|request_compaction)$/.test(rawName)) {
+      this.resumedAfterCompact = true;
+    }
     if (rawName) this.inFlightTools.set(toolUseId, rawName);
     this.toolStart(toolUseId);
   }
@@ -934,6 +952,10 @@ export class EngineCore {
     this.resume();
   }
 
+  settleWaiting(): void {
+    if (this.limbo) this.resume();
+  }
+
   private resume(): void {
     if (this.stopped) {
       this.reclaimStdinQueued();
@@ -943,9 +965,20 @@ export class EngineCore {
         (this.interrupted && !this.urgent)) return this.finishTurn();
     const detail = this.waitingDetail();
     if (!detail) return;
-    if (detail.queued || detail.awaited || (detail.delegates && !this.compactRequested && !this.compressionTurn)) {
+    const pendingRequest = this.compactRequested && !(this.compacted && this.resumedAfterCompact);
+    const waitTasks = (detail.awaited || detail.delegates) && !pendingRequest &&
+      !this.compressionTurn && !this.init.compactWaiting?.();
+    if (detail.queued || waitTasks || (this.draining && this._drainReason === 'account' && detail.awaited)) {
       this.emitWaiting();
-      if (detail.queued && !this.draining) this.dispatch(false);
+      if (detail.queued && !this.draining) {
+        if (this.compressionTurn && this.compacted) {
+          this.compactSettled();
+          this.hooks.onCompactSettled?.();
+          // 投递暂存消息可能同步重入 resume，已经开始下一轮就不再派发。
+          if (!this.limbo) return;
+        }
+        this.dispatch(false);
+      }
       return;
     }
     this.finishTurn();
@@ -959,6 +992,7 @@ export class EngineCore {
       ...(stopped?.reason && { failureReason: stopped.reason }),
       interrupted: this.interrupted,
       compactedInTurn: this.compacted,
+      resumedAfterCompact: this.resumedAfterCompact,
       compactRequestedInTurn: this.compactRequested,
       drainStopped: this._drainStoppedInTurn,
     };

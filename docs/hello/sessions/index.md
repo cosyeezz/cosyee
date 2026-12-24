@@ -6,6 +6,6 @@
 - 翻译 → translate.md
 - 辅助/标题 → auxiliary-models.md
 - 接续/回收站 → origin-nest.md
-- 压缩清单 → idle-compact.md
+- 压缩清单、换号保留请求与后台任务 → idle-compact.md
 - 草稿 → composer-draft.md
 - 引擎/分支 → main-engine.md

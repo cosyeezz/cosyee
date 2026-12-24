@@ -449,6 +449,10 @@ export class KiroService {
     return this.login.getLogin(loginId);
   }
 
+  submitLoginCallback(loginId: string, url: unknown): void {
+    this.login.submitCallback(loginId, url);
+  }
+
   cancelLogin(loginId: string): void {
     this.login.cancelLogin(loginId);
   }

@@ -942,6 +942,27 @@ describe('排队消息（steering / follow-up / 撤回 / 立即发送 / 回退�
     expect(r.queueItems()).toHaveLength(1);
   });
 
+  it('已写入的排队消息会推迟压缩，撤回后不再等 awaited，日志只记排队数', () => {
+    const { r, anyR, log } = make();
+    const info = vi.spyOn(console, 'info').mockImplementation(() => {});
+    try {
+      r.send('M1', cfg, U1);
+      r.send('M2', cfg, U2, 'later');
+      r.handleMessage(init);
+      r.handleMessage({ type: 'system', subtype: 'task_started', task_id: 'a', task_type: 'local_agent' });
+      anyR.handleRequestCompaction({ focus: 'private-focus' }, {});
+      r.handleMessage(result);
+      expect(r.waitingDetail()).toMatchObject({ queued: 1, awaited: 1 });
+      expect(info).toHaveBeenCalledWith('[compact 11111111] 推迟：排队=1');
+      expect(JSON.stringify(info.mock.calls)).not.toContain('private-focus');
+      r.handleMessage(life(U2, 'cancelled'));
+      expect(log.turnEnds).toBe(1);
+      expect(r.waitingDetail(true)?.awaited).toBe(1);
+    } finally {
+      info.mockRestore();
+    }
+  });
+
   it('只剩被撤回的消息在等续轮时（limbo），撤回后本轮收尾', () => {
     const { r, log } = make();
     r.send('M1', cfg, U1);
@@ -1533,6 +1554,67 @@ describe('inject（委派任务完成通知）', () => {
     expect(r.snapshot().events).toHaveLength(2);
   });
 
+  it('清单和压缩后说明按编号列出任务，结束通知补输出路径，说明只送一次', () => {
+    const { r, anyR, writes } = make();
+    r.handleMessage(init);
+    expect(r.buildCompactNote()).toBeNull();
+    anyR.delegateJobs = { list: () => [{ state: 'running', conversationId: 'sub1', description: 'review' }] };
+    r.handleMessage({ type: 'assistant', message: { content: [
+      { type: 'tool_use', name: 'Bash', id: 'tool1', input: { command: 'pnpm test secret1', description: 'tests' } },
+      { type: 'tool_use', name: 'Bash', id: 'tool2', input: { command: 'pnpm build secret2' } },
+    ] } });
+    for (const n of [1, 2]) r.handleMessage({ type: 'system', subtype: 'task_started', task_id: `t${n}`, tool_use_id: `tool${n}`, task_type: 'local_bash' });
+    r.handleMessage({ type: 'system', subtype: 'background_tasks_changed', tasks: [
+      { task_id: 't1', description: 'fallback', start_time: new Date(2026, 1, 1, 9, 3).getTime() }, { task_id: 't2' },
+    ] });
+    r.handleMessage({ type: 'user', message: { content: [{ type: 'tool_result', tool_use_id: 'tool1', content: 'Output is being written to: /tmp/test.out\n' }] } });
+    const checklist = anyR.handleRequestCompaction({}, {}).content[0].text;
+    expect(checklist).toContain('当前在跑的后台任务');
+    expect(checklist).toContain('conversation_id sub1, review');
+    expect(checklist).toContain('task_id t1, "tests", started 09:03, output /tmp/test.out');
+    expect(checklist).toContain('task_id t2');
+    expect(checklist).not.toContain('secret');
+    r.handleMessage({ type: 'system', subtype: 'task_updated', task_id: 't2', patch: { status: 'completed' } });
+    r.handleMessage({ type: 'system', subtype: 'task_notification', task_id: 't2', output_file: '/tmp/build.out' });
+    anyR.onCompactHook('note');
+    const note = writes.at(-1)!.response.response.hookSpecificOutput.additionalContext;
+    expect(note).toContain('running: task_id t1, "tests", started 09:03, output /tmp/test.out');
+    expect(note).toContain('finished during compaction: task_id t2, status completed, output /tmp/build.out');
+    expect(note).not.toContain('secret');
+    expect(r.buildCompactNote()).not.toContain('task_id t2');
+    expect(make().anyR.handleRequestCompaction({}, {}).content[0].text).not.toContain('当前在跑的后台任务');
+  });
+
+  it('压缩后仍有 awaited 命令不空闲回收，结束后恢复回收', () => {
+    vi.useFakeTimers();
+    scheduler.startForTest();
+    const { r, anyR } = make({ idleMs: 1000 });
+    r.handleMessage(init);
+    r.handleMessage({ type: 'system', subtype: 'task_started', task_id: 'a', task_type: 'local_agent' });
+    anyR.handleRequestCompaction({}, {});
+    r.handleMessage(result);
+    expect(r.status).toBe('idle');
+    expect(r.canReset()).toBe(false);
+    vi.advanceTimersByTime(3500);
+    expect(anyR.intentional).toBe(false);
+    r.handleMessage({ type: 'system', subtype: 'task_notification', task_id: 'a', status: 'completed' });
+    vi.advanceTimersByTime(1000);
+    expect(anyR.intentional).toBe(true);
+  });
+
+  it('换号排空即使请求压缩仍要等 awaited 的安全点', () => {
+    const { r, anyR } = make();
+    r.handleMessage(init);
+    r.handleMessage({ type: 'system', subtype: 'task_started', task_id: 'a', task_type: 'local_agent' });
+    anyR.handleRequestCompaction({}, {});
+    r.setDraining(true, 'account');
+    r.handleMessage(result);
+    expect(r.waitingDetail()?.awaited).toBe(1);
+    r.handleMessage({ type: 'system', subtype: 'task_notification', task_id: 'a', status: 'completed' });
+    r.settleWaiting();
+    expect(r.status).toBe('idle');
+  });
+
   it('空闲回收：有后台委派任务时不回收，没有了才回收', () => {
     vi.useFakeTimers();
     scheduler.startForTest();
@@ -1572,6 +1654,18 @@ describe('等后台委派：整轮保持进行中，完成通知续轮后只收�
 
   const frames = (writes: Json[]) => writes.filter((w) => w.type === 'user');
   const text = (w: Json) => w.message.content[0].text;
+  it('边界收尾：手动压缩不再等待后台委派，保留委派跟踪', () => {
+    const { r, anyR, log } = make();
+    anyR.delegateJobs = { hasBackground: () => true };
+    r.handleMessage(init);
+    r.handleMessage(result);
+    expect(log.turnEnds).toBe(0);
+    anyR.compactWaiting = () => true;
+    r.settleWaiting();
+    expect(log.turnEnds).toBe(1);
+    expect(anyR.delegateJobs.hasBackground()).toBe(true);
+  });
+
   it('result 时有后台委派：不回 idle；委派一直在跑就一直等（不受 limbo 超时影响）', () => {
     vi.useFakeTimers();
     const { r, anyR, log } = make();

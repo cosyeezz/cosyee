@@ -3,7 +3,7 @@ import {
   COMPONENT_GROUPS, DEFAULT_DELEGATE_MAX_RUNS, isAccountFamily, isDelegateAccountGroup,
   type AccountDelta, type AccountDisplayGroupRequest, type AccountFamily, type AccountKey,
   type AccountLogin, type AccountMutationResult, type AccountRow, type AccountSnapshot,
-  type AccountUsage, type ApiModelMap, type ComponentList, type DelegateAccountGroup, type KiroLoginStatus, type KiroStatus,
+  type AccountUsage, type ApiModelMap, type ComponentList, type DelegateAccountGroup, type KiroBalance, KiroLoginStatus, type KiroStatus,
   type PiLoginMethod, type UsageInfo,
 } from '@cosyee/shared';
 import { accountStore } from '../core/accounts';
@@ -333,7 +333,8 @@ export function createAccountSnapshotMock(params: URLSearchParams, now = Date.no
     const login: AccountLogin = {
       loginId: `${kind}-L${++seq}`, accountId: accountId ?? null, status: 'waiting', error: null, url: loginUrl(kind),
       ...(kind === 'codex' || kind === 'dsh' ? { method: method as AccountLogin['method'] } : {}),
-      ...(kind === 'kiro' || method === 'deviceAuth' ? { userCode: kind === 'kiro' ? 'ABCD-1234' : 'WXYZ-9876' } : {}),
+      ...(kind === 'kiro' && (method === 'google' || method === 'github') ? { acceptsCallback: true }
+        : kind === 'kiro' || method === 'deviceAuth' ? { userCode: kind === 'kiro' ? 'ABCD-1234' : 'WXYZ-9876' } : {}),
     };
     if (kind === 'pi') {
       login.provider = provider ?? 'anthropic';
@@ -348,7 +349,7 @@ export function createAccountSnapshotMock(params: URLSearchParams, now = Date.no
   }
   const dlg = params.get('dlg');
   if ((isAccountFamily(dlg) || dlg === 'kiro') && ['waiting', 'failed'].includes(params.get('state') ?? '')) {
-    start(dlg, { method: dlg === 'codex' ? 'deviceAuth' : undefined }, true);
+    start(dlg, { method: dlg === 'codex' ? 'deviceAuth' : params.get('method') ?? undefined }, true);
   }
   const pending = params.get('pending');
   if (!dlg && isAccountFamily(pending)) start(pending, { method: pending === 'codex' ? 'deviceAuth' : undefined }, true);
@@ -356,8 +357,8 @@ export function createAccountSnapshotMock(params: URLSearchParams, now = Date.no
   function kiroLoginStatus(): KiroLoginStatus {
     const login = resume('kiro');
     if (login?.status === 'starting' || login?.status === 'waiting') {
-      const { loginId, accountId, status, url, userCode } = login;
-      return { login: { loginId, accountId, status, url, userCode, error: null } };
+      const { loginId, accountId, status, url, userCode, acceptsCallback } = login;
+      return { login: { loginId, accountId, status, url, userCode, acceptsCallback, error: null } };
     }
     const engine = kiroComponent(fixture.get('kiroInstall'));
     return { login: null, enabled: engine.service?.enabled === true, imports: kiroImports,
@@ -406,6 +407,7 @@ export function createAccountSnapshotMock(params: URLSearchParams, now = Date.no
             service: { enabled: true, accounts: 4, running: 1, failed: 0, busySessions: 0, outdated: 0, usable: 1 },
             imports: kiroImports, login: resume('kiro') ?? null,
           } satisfies KiroStatus;
+        case '/api/kiro/balance': return { subscription: 'KIRO PRO', used: 0.39, limit: 320, resetsAt: null } satisfies KiroBalance;
         case '/api/accounts/model-map': return { source: { label: 'kiro.rs', autoUpdates: true }, models: modelOptions };
         case '/api/accounts/group-model-map': {
           const tag = q.get('tag')!;
@@ -421,7 +423,7 @@ export function createAccountSnapshotMock(params: URLSearchParams, now = Date.no
       const result = start(kind, body);
       return write(result, resume(kind));
     }
-    const loginRoute = action && /^login\/([^/]+)(?:\/(code|answer|cancel))?$/.exec(action);
+    const loginRoute = action && /^login\/([^/]+)(?:\/(code|answer|cancel|callback))?$/.exec(action);
     if (loginRoute) {
       const flow = flows.get(kind);
       if (!flow || flow.login.loginId !== loginRoute[1]) throw new Error('登录不存在');
@@ -434,6 +436,10 @@ export function createAccountSnapshotMock(params: URLSearchParams, now = Date.no
             flow.login = { ...flow.login, prompt: codePrompt, url: loginUrl(kind) };
             return write(commit());
           }
+          return write(finish(kind, flow));
+        }
+        if (loginRoute[2] === 'callback' && kind === 'kiro' && flow.login.acceptsCallback) {
+          if (!String(body.url ?? '').includes('/callback?')) throw new Error('回调链接不合法，请粘贴浏览器地址栏里的完整链接');
           return write(finish(kind, flow));
         }
         if (loginRoute[2] === 'code' && (kind === 'agy' || kind === 'claude')) {

@@ -1547,6 +1547,13 @@ export function createHandler(deps: HttpDeps) {
       const id = m[1]!;
       return sendJson(res, 200, kiroLoginCall(() => kiroLoginOutput(kiro.getLogin(id))));
     }
+    if (method === 'POST' && (m = /^\/api\/kiro\/login\/([a-z0-9]{1,32})\/callback$/.exec(p))) {
+      const id = m[1]!;
+      const { url } = await readJson(req);
+      const reply = accountReply(res, method, q);
+      kiroLoginCall(() => kiro.submitLoginCallback(id, url));
+      return reply({ ok: true });
+    }
     if (method === 'POST' && (m = /^\/api\/kiro\/login\/([a-z0-9]{1,32})\/cancel$/.exec(p))) {
       const reply = accountReply(res, method, q);
       const id = m[1]!;

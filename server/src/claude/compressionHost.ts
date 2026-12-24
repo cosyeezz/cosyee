@@ -36,7 +36,7 @@ export interface CompactFlow {
 export interface CompressionPort {
   usage(used: number, window: number, ttlMs?: number): void;
   assistant(usage: Record<string, unknown>): void;
-  cancel(): void;
+  cancel(reason?: '用户中断' | '回退'): void;
   checklist(): string;
   request(focus: string): string;
   boundary(after?: number): void;
@@ -50,18 +50,24 @@ export class CompressionHost {
   private readonly states = new Map<string, CompressionProgress>();
   private readonly compactTimers = new Map<string, ReturnType<typeof setTimeout>>();
   private readonly timedOut = new Set<string>();
+  private readonly settledTurns = new Set<string>();
+
+  markSettled(id: string) { this.settledTurns.add(id); }
+  takeSettled(id: string) { return this.settledTurns.delete(id); }
 
   constructor(private readonly io: {
     now(): number;
     advisor(id: string): CompactAdvisor;
     decisions(id: string): readonly Decision[];
+    tasks?(id: string): readonly string[];
     idle?(id: string): boolean;
     publish(id: string): void;
     interrupt?(id: string): void;
+    settled?(id: string, flow: CompactFlow): void;
     compactTimeoutMs?: number;
   }) {}
 
-  private clearCompactTimer(id: string): void {
+  clearCompactTimer(id: string): void {
     const timer = this.compactTimers.get(id);
     if (timer) clearTimeout(timer);
     this.compactTimers.delete(id);
@@ -91,12 +97,15 @@ export class CompressionHost {
         else this.due.delete(id);
       },
       assistant: usage => advisor.observeAssistant(usage),
-      cancel: () => this.cancel(id),
+      cancel: reason => this.cancel(id, reason),
       checklist: () => {
         if (!this.flows.has(id)) this.show(id, 'threshold', 'check');
         return this.checklist(id);
       },
       request: focus => {
+        // CLI 可能经 limbo 直接续轮，上一请求的提前收尾标记尚未在轮末消费。
+        this.settledTurns.delete(id);
+        console.info(`[compact ${id.slice(0, 8)}] 收到请求`);
         advisor.request(cleanCompactFocus(focus));
         if (this.issued.has(id)) return 'Compaction scheduled. End your turn now with a one-line status.';
         if (!this.flows.has(id)) this.show(id, this.io.idle?.(id) ? 'idle' : 'request', 'check');
@@ -104,24 +113,37 @@ export class CompressionHost {
       },
       boundary: after => {
         this.clearCompactTimer(id);
-        this.timedOut.delete(id);
+        const timedOut = this.timedOut.delete(id);
         this.due.delete(id);
         advisor.observeCompact();
         this.issued.delete(id);
         const state = this.states.get(id);
         if (!state || state.phase === 'done' || state.phase === 'failed') this.show(id, 'native', 'compact');
-        this.update(id, { phase: this.flows.has(id) ? 'restore' : 'done', after });
+        const flow = this.flows.get(id);
+        if (!flow) this.logEnd(id);
+        this.update(id, { phase: flow ? 'restore' : 'done', after });
+        if (!timedOut && flow?.stage === 'check') this.io.settled?.(id, flow);
       },
     };
   }
 
+  // CLI 被拦后仍会报告 compacting，随后用无结果的空状态撤销。
+  blocked(id: string) {
+    const state = this.states.get(id);
+    const flow = this.flows.get(id);
+    if (state?.phase !== 'compact' || (flow ? flow.stage !== 'check' : state.origin !== 'native')) return;
+    this.clearCompactTimer(id);
+    this.update(id, { origin: flow?.origin ?? (this.advisors.get(id)?.requested ? 'request' : 'threshold'), phase: 'check' });
+  }
+
   checklist(id: string) {
     this.issued.add(id);
-    return precompactChecklist(this.io.decisions(id));
+    return precompactChecklist(this.io.decisions(id), this.io.tasks?.(id));
   }
 
   begin(id: string, flow: CompactFlow) {
     if (this.flows.has(id)) throw new Error('会话正在压缩');
+    this.settledTurns.delete(id);
     this.flows.set(id, flow);
     const previous = this.states.get(id);
     if (previous?.phase === 'check' && flow.stage === 'compact') {
@@ -129,7 +151,10 @@ export class CompressionHost {
     } else {
       this.show(id, flow.origin, flow.stage);
     }
-    if (flow.stage === 'compact') this.armCompactTimer(id);
+    if (flow.stage === 'compact') {
+      this.armCompactTimer(id);
+      console.info(`[compact ${id.slice(0, 8)}] 发出 /compact 来源=${flow.origin}`);
+    }
   }
 
   private command(id: string, flow: CompactFlow): string {
@@ -138,6 +163,7 @@ export class CompressionHost {
     flow.stage = 'compact';
     this.update(id, { phase: 'compact' });
     this.armCompactTimer(id);
+    console.info(`[compact ${id.slice(0, 8)}] 发出 /compact 来源=${flow.origin}`);
     return focus ? '/compact ' + focus : '/compact';
   }
 
@@ -159,6 +185,15 @@ export class CompressionHost {
     this.finish(id, success ? undefined : error);
     return { command: null, resume: success && info.ok && !info.interrupted &&
       flow.origin === 'request' && !flow.held.length };
+  }
+
+  // 仅整理过清单，没有实际压缩，不能向界面发布 done。
+  clearCheck(id: string) {
+    if (this.flows.has(id) || this.snapshot(id)?.phase !== 'check') return;
+    this.cancel(id, '清理');
+    this.timedOut.delete(id);
+    this.states.delete(id);
+    this.io.publish(id);
   }
 
   dismiss(id: string, waitingOnly = false) {
@@ -184,25 +219,34 @@ export class CompressionHost {
     this.io.publish(id);
   }
 
-  cancel(id: string) {
+  cancel(id: string, reason: '用户中断' | '回退' | '清理' = '用户中断') {
+    if (this.advisors.get(id)?.requested) console.info(`[compact ${id.slice(0, 8)}] 取消：${reason}`);
     this.clearCompactTimer(id);
     this.issued.delete(id);
     this.advisors.get(id)?.cancelRequest();
   }
 
+  private logEnd(id: string, error?: string) {
+    const start = this.flows.get(id)?.startedAt ?? this.states.get(id)?.startedAt ?? this.io.now();
+    // 借号压缩的错误可能来自外部，不能把原文写进日志。
+    const safe = error && /^(压缩超时|压缩已中断|整理失败|整理已中断|未收到压缩完成信号|原生压缩未完成|启动压缩失败|无法启动压缩|服务正在关闭|等待服务重启)$/.test(error);
+    const result = error ? (safe ? error : '压缩失败') : '成功';
+    console.info(`[compact ${id.slice(0, 8)}] 结束：${result} 用时=${this.io.now() - start}ms`);
+  }
+
   finish(id: string, error?: string) {
-    this.clearCompactTimer(id);
+    this.logEnd(id, error);
     this.flows.delete(id);
-    this.cancel(id);
+    this.cancel(id, '清理');
     this.timedOut.delete(id);
     this.update(id, { phase: error ? 'failed' : 'done', error });
   }
 
   forget(id: string) {
-    this.clearCompactTimer(id);
+    this.cancel(id, '清理');
     this.flows.delete(id);
+    this.settledTurns.delete(id);
     this.advisors.delete(id);
-    this.issued.delete(id);
     this.states.delete(id);
     this.due.delete(id);
     this.timedOut.delete(id);
@@ -216,5 +260,6 @@ export class CompressionHost {
     this.states.clear();
     this.due.clear();
     this.timedOut.clear();
+    this.settledTurns.clear();
   }
 }

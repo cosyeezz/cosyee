@@ -382,6 +382,7 @@ function makeHarness(opts: {
       kiroIdeTokenPath: () => ideFile,
       kiroCliDbPath: () => cliFile,
       pollDelayMs: () => 5,
+      callbackPorts: [0],
     },
   });
   accounts.registerModelMapSource({
@@ -1038,6 +1039,130 @@ describe('账号与内置服务的映射（添加、回滚、重新登录、移�
     expect(cred.groups).toEqual([final.accountId]);
     expect(readApiConfig(h.accounts.dirFor(final.accountId!)!)!.kiro).toMatchObject({ method: 'builderId', credentialId: cred.id });
     await h.kiro.dispose();
+  });
+
+  describe('Google / GitHub 登录（Kiro 官方登录页）', () => {
+    const TOKEN_URL = 'https://prod.us-east-1.auth.desktop.kiro.dev/oauth/token';
+    const ARN = 'arn:aws:codewhisperer:eu-central-1:123456789012:profile/TEST';
+    const grantFetch = (respond: () => Response | Promise<Response> = () => Response.json({
+      accessToken: 'at_social_secret', refreshToken: 'rt_social_secret', expiresIn: 3600, profileArn: ARN,
+    })) => vi.fn<typeof globalThis.fetch>(async input => {
+      if (String(input) !== TOKEN_URL) throw new Error(`unexpected ${String(input)}`);
+      return respond();
+    });
+    /** 等到登录页就绪，按页面里的 state 拼出回调链接 */
+    async function waiting(h: Harness, loginId: string, query: Record<string, string> = {}) {
+      await vi.waitFor(() => expect(h.kiro.getLogin(loginId).status).toBe('waiting'));
+      const login = h.kiro.getLogin(loginId);
+      const page = new URL(login.url!);
+      const cb = new URL('/oauth/callback', page.searchParams.get('redirect_uri')!);
+      cb.search = String(new URLSearchParams({ code: 'code_secret', state: page.searchParams.get('state')!, ...query }));
+      return { login, callback: cb.toString() };
+    }
+
+    it('新增：浏览器回调后自动登记，方式以页面实际授权的为准，进度与列表不含机密', async () => {
+      const fetchFn = grantFetch();
+      const h = makeHarness({ fetch: fetchFn });
+      try {
+        const job = h.kiro.startLogin({ method: 'google', label: '个人' });
+        const { login, callback } = await waiting(h, job.loginId, { login_option: 'github' });
+        expect(login).toMatchObject({ acceptsCallback: true, userCode: null });
+        expect((await fetch(callback)).status).toBe(200);
+        await h.kiro.login.waitForLogin();
+
+        const done = h.kiro.getLogin(job.loginId);
+        expect(done).toMatchObject({ status: 'done', url: null, error: null });
+        expect(done).not.toHaveProperty('acceptsCallback');
+        const cred = [...h.server.creds.values()][0]!;
+        expect(cred.body).toMatchObject({
+          authMethod: 'social', refreshToken: 'rt_social_secret', accessToken: 'at_social_secret',
+          profileArn: ARN, authRegion: 'us-east-1', apiRegion: 'eu-central-1',
+        });
+        expect(storedApi(h, done.accountId!).kiroMethod).toBe('github');
+        expect(h.accounts.list().list.find(a => a.id === done.accountId)!.kiro!.method).toBe('github');
+        expect(JSON.stringify([done, h.accounts.list(), h.logs, h.changes])).not.toMatch(/_secret/);
+        await expect(fetch(callback)).rejects.toThrow(); // 端口已释放
+      } finally {
+        await h.kiro.dispose();
+      }
+    });
+
+    it('重新登录：粘贴回调链接即可从其他方式换成 Google，账号与客户端 Key 不变，旧凭据回收', async () => {
+      const h = makeHarness({ fetch: grantFetch() });
+      try {
+        const { id, dir } = await loginApiKey(h, 'ksk_before_google_01');
+        const before = readApiConfig(dir)!;
+        const job = h.kiro.startLogin({ method: 'google', accountId: id });
+        const { callback } = await waiting(h, job.loginId, { login_option: 'google' });
+        expect(() => h.kiro.submitLoginCallback('other', callback)).toThrow('登录已结束或不存在');
+        expect(() => h.kiro.submitLoginCallback(job.loginId, 'https://evil.test/')).toThrow('回调链接不合法');
+        expect(h.kiro.getLogin(job.loginId).status).toBe('waiting');
+        h.kiro.submitLoginCallback(job.loginId, callback);
+        await h.kiro.login.waitForLogin();
+        expect(h.kiro.getLogin(job.loginId)).toMatchObject({ status: 'done', accountId: id });
+        const after = readApiConfig(dir)!;
+        expect(after.apiKey).toBe(before.apiKey);
+        expect(after.kiro).toMatchObject({ method: 'google' });
+        expect(storedApi(h, id).kiroMethod).toBe('google');
+        expect([...h.server.creds.values()].map(c => c.body.authMethod)).toEqual(['social']);
+        expect(() => h.kiro.submitLoginCallback(job.loginId, callback)).toThrow('登录已结束或不存在');
+      } finally {
+        await h.kiro.dispose();
+      }
+    });
+
+    it.each([
+      ['页面上改选了 Builder ID', { login_option: 'builderid', code: '' }, undefined, '你在 Kiro 页面选择了其他登录方式，请回到这里选择对应的方式重试'],
+      ['换令牌失败', {}, () => new Response('upstream_secret', { status: 401 }), '换取 Kiro 登录令牌失败（HTTP 401）'],
+    ] as const)('重新登录时%s：任务失败，原登录一字不变', async (_name, query, respond, error) => {
+      const h = makeHarness({ fetch: grantFetch(respond) });
+      try {
+        const { id, dir } = await loginApiKey(h, 'ksk_keep_old_0001');
+        const before = fs.readFileSync(path.join(dir, 'cosyee-api.json'), 'utf8');
+        const creds = [...h.server.creds.keys()];
+        const job = h.kiro.startLogin({ method: 'google', accountId: id });
+        const { callback } = await waiting(h, job.loginId, query);
+        h.kiro.submitLoginCallback(job.loginId, callback);
+        await h.kiro.login.waitForLogin();
+        expect(h.kiro.getLogin(job.loginId)).toMatchObject({ status: 'failed', error, url: null });
+        expect(JSON.stringify([h.kiro.status(), h.logs])).not.toMatch(/_secret/);
+        expect(fs.readFileSync(path.join(dir, 'cosyee-api.json'), 'utf8')).toBe(before);
+        expect([...h.server.creds.keys()]).toEqual(creds);
+      } finally {
+        await h.kiro.dispose();
+      }
+    });
+
+    it.each(['已取消', '登录超时', '服务已关闭'] as const)('%s后释放回调端口，不换令牌也不登记', async reason => {
+      const fetchFn = grantFetch();
+      const h = makeHarness({ fetch: fetchFn, loginTimeoutMs: reason === '登录超时' ? 300 : undefined });
+      try {
+        const job = h.kiro.startLogin({ method: 'google' });
+        const { callback } = await waiting(h, job.loginId);
+        if (reason === '已取消') h.kiro.cancelLogin(job.loginId);
+        if (reason === '服务已关闭') await h.kiro.dispose();
+        await h.kiro.login.waitForLogin();
+        const failed = h.kiro.login.currentLogin()!;
+        expect(failed).toMatchObject({ status: 'failed', error: reason, url: null });
+        expect(failed).not.toHaveProperty('acceptsCallback');
+        await expect(fetch(callback)).rejects.toThrow();
+        expect(fetchFn).not.toHaveBeenCalled();
+        expect(h.server.creds.size).toBe(0);
+        expect(h.accounts.list().list.filter(a => a.kiro)).toEqual([]);
+      } finally {
+        await h.kiro.dispose();
+      }
+    });
+
+    it('等待设备码的登录不接受回调链接', async () => {
+      const h = makeHarness({ fetch: () => new Promise(() => {}) });
+      try {
+        const job = h.kiro.startLogin({ method: 'builderId' });
+        expect(() => h.kiro.submitLoginCallback(job.loginId, 'http://127.0.0.1:3128/oauth/callback')).toThrow('当前登录不需要回调链接');
+      } finally {
+        h.kiro.login.dispose();
+      }
+    });
   });
 
   it('kiroIde 导入（IdC 带 40 位 hex clientIdHash）不修改源文件；非法 hash 被拒绝且不留目录和服务数据', async () => {
@@ -2777,6 +2902,23 @@ describe('HTTP /api/kiro 与 /api/components/kiro 路由（含 HTTP/1.0 无请�
       expect(saved.status).toBe(200);
       expect(await saved.json()).toEqual({ ok: true });
       expect((await post({ account: accId, models: null })).status).toBe(200);
+
+      // Google 登录：进度给出登录页与可粘贴标记；回调接口只回固定文案
+      const kiroPost = (path: string, body: unknown) => fetch(`http://127.0.0.1:${port}/api/kiro/login${path}`, {
+        method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body),
+      });
+      const { loginId } = await (await kiroPost('', { method: 'google' })).json();
+      await vi.waitFor(async () => {
+        const login = await (await fetch(`http://127.0.0.1:${port}/api/kiro/login/${loginId}`)).json();
+        expect(login).toMatchObject({ status: 'waiting', acceptsCallback: true, url: expect.stringMatching(/^https:\/\/app\.kiro\.dev\/signin\?/) });
+      });
+      const badCallback = await kiroPost(`/${loginId}/callback`, { url: 'https://evil.test/?code=code_secret' });
+      expect(badCallback.status).toBe(400);
+      expect(await badCallback.json()).toEqual({ error: '回调链接不合法，请粘贴浏览器地址栏里的完整链接' });
+      expect((await kiroPost('/abc123/callback', { url: 'x' })).status).toBe(404);
+      expect((await kiroPost(`/${loginId}/cancel`, {})).status).toBe(200);
+      await h.kiro.login.waitForLogin();
+      expect((await kiroPost(`/${loginId}/callback`, { url: 'x' })).status).toBe(404);
 
       // 2. 远程请求（带 Tailscale-User-Login 头）调 update 与 stop 返回 403；旧接口已删除
       expect((await fetch(`http://127.0.0.1:${port}/api/kiro/engine/build`, { method: 'POST' })).status).toBe(404);

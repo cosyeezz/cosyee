@@ -1218,6 +1218,19 @@ describe('动态压缩与续接事件（Part C）', () => {
     expect(hist.turns[1]).toMatchObject({ local: true, statusText: '压缩 2/2：生成摘要' });
   });
 
+  it('边界收尾：实时和带服务端元数据的历史只认主线程清单边界', () => {
+    const text = '【压缩前清单】压缩前先做两件事';
+    const boundary = { type: 'system', subtype: 'compact_boundary', uuid: 'cb', compact_metadata: { trigger: 'auto', pre_tokens: 100000 } };
+    const sub = { ...boundary, parent_tool_use_id: 'sub' };
+    const live = applyEvents(initState(), [{ type: 'cosyee_user', origin: 'compact-check', text, at: 1 }, sub], 1);
+    expect(live.turns[0]?.compacted).toBeFalsy();
+    const after = applyEvents(live, [boundary], 2);
+    expect(after.turns[0]?.compacted).toBe(true);
+    const user = { type: 'user', uuid: 'u', message: { role: 'user', content: text } };
+    expect(fromHistory([user, sub], { running: true, meta: after.meta }).turns[0]?.compacted).toBeFalsy();
+    expect(fromHistory([user, boundary], { running: true, meta: after.meta }).turns[0]?.compacted).toBe(true);
+  });
+
   it('实时：进行中的 /compact 轮收到主线程 compact_boundary 后标记 compacted=true 并保留 meta 记录', () => {
     const s = applyEvents(
       initState(),

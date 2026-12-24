@@ -267,6 +267,7 @@ describe('getStatusLine', () => {
   it('进行中：压缩前清单轮显示「压缩 1/2：整理纪要」，随后压缩轮显示「压缩 2/2：生成摘要」，直接压缩仍为「正在压缩上下文…」', () => {
     const checkTurn = { ...baseTurn, note: 'compact-check' as const, statusText: '压缩 1/2：整理纪要', answer: '正在整理…' };
     expect(getStatusLine(checkTurn, 3_000)).toMatchObject({ kind: 'active', phase: 'understanding', text: '压缩 1/2：整理纪要' });
+    expect(getStatusLine({ ...checkTurn, compacted: true, answer: '继续执行' }, 3_000)).toMatchObject({ phase: 'text', text: '继续执行' });
 
     const compact2 = { ...baseTurn, local: true, userText: '/compact', statusText: '压缩 2/2：生成摘要' };
     expect(getStatusLine(compact2, 4_000)).toMatchObject({ kind: 'active', phase: 'understanding', text: '压缩 2/2：生成摘要' });

@@ -183,6 +183,7 @@ button.cz-hub-receipt:active { transform: scale(.98); }
   overflow-y: auto;
   animation: cz-hub-in .22s cubic-bezier(.2, .8, .2, 1);
 }
+.cz-hub-drawer.is-wide { width: min(640px, calc(100% - var(--sp-5))); }
 @keyframes cz-hub-in { from { opacity: 0; transform: translateX(12px); } }
 :root[data-motion="reduce"] .cz-hub-drawer { animation: none; }
 
@@ -196,14 +197,15 @@ button.cz-hub-receipt:active { transform: scale(.98); }
 .cz-hub-items__meter { margin-top: var(--sp-2); }
 .cz-hub-group { display: flex; flex-direction: column; gap: 1px; padding-top: var(--sp-2); }
 .cz-hub-group__label { display: flex; justify-content: space-between; padding: var(--sp-2) var(--sp-2) var(--sp-1); font-size: var(--fs-2xs); letter-spacing: .06em; color: var(--text-3); }
-.cz-hub-row {
-  display: flex; align-items: center; gap: var(--sp-3);
-  width: 100%; padding: var(--sp-2);
-  border: 0; border-radius: var(--r-sm); background: none; color: inherit; font: inherit; text-align: left; cursor: pointer;
-  transition: background-color .15s, transform .12s;
-}
+.cz-hub-row { display: flex; align-items: center; padding-right: var(--sp-1); border-radius: var(--r-sm); transition: background-color .15s; }
 .cz-hub-row:hover { background: var(--bg-hover); }
-.cz-hub-row:active { transform: scale(.985); }
+.cz-hub-row__main {
+  display: flex; align-items: center; gap: var(--sp-3);
+  flex: 1; min-width: 0; padding: var(--sp-2);
+  border: 0; border-radius: var(--r-sm); background: none; color: inherit; font: inherit; text-align: left; cursor: pointer;
+  transition: transform .12s;
+}
+.cz-hub-row__main:active { transform: scale(.985); }
 .cz-hub-row__text { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 1px; }
 .cz-hub-row__title { font-size: var(--fs-sm); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .cz-hub-row__id { color: var(--text-3); font-variant-numeric: tabular-nums; margin-right: var(--sp-2); }
@@ -238,7 +240,7 @@ button.cz-hub-receipt:active { transform: scale(.98); }
 
 /* 窄屏：抽屉占满宽，会话流收边距 */
 @media (max-width: 599px) {
-  .cz-hub-drawer { left: 0; right: 0; bottom: 0; width: auto; border-radius: var(--r-lg) var(--r-lg) 0 0; }
+  .cz-hub-drawer, .cz-hub-drawer.is-wide { left: 0; right: 0; bottom: 0; width: auto; border-radius: var(--r-lg) var(--r-lg) 0 0; }
   .cz-hub-flow { padding-inline: var(--sp-3); }
   .cz-hub__dock { padding-inline: var(--sp-3); }
   .cz-hub__top { padding-inline: var(--sp-3); }
