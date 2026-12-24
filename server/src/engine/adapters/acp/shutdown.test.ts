@@ -126,7 +126,7 @@ it('Kiro 真实管道中的提问随崩溃关闭，消费方同步抛错不打�
     emit(e);
     if (e.kind === 'turn.end' || e.kind === 'exit') throw new Error('private-consumer');
   });
-  f.scripts.push([{ kind: 'question', questions: [] }]);
+  f.scripts.push([{ kind: 'question', questions: [{ question: '继续？', options: [{ label: '是' }] }] }]);
   await s.prompt(turn());
   await vi.waitFor(() => expect(f.events.some(e => e.kind === 'request')).toBe(true), { interval: 5 });
   const id = f.events.find(e => e.kind === 'request')!.data.requestId;
