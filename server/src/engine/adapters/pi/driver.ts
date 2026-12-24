@@ -8,7 +8,8 @@ import { fault, notSent, type DriverCompactOptions, type DriverContext, type Dri
 import { safeName } from '../acp/migrate.js';
 import { effectivePolicy, policyAllowed } from '../acp/policy.js';
 import { systemText, textContent } from '../acp/resources.js';
-import { cliError, spawnRpc, type Cli, type Json } from '../acp/rpc.js';
+import { piCancelClose } from './cancelClose.js';
+import { bounded, cliError, spawnRpc, type Cli, type Json } from '../acp/rpc.js';
 import { createDriver, environment, number, Session, type Emit, type Turn } from '../acp/session.js';
 import {
   effortToPiLevel, effortsForLevels, mergePiCapabilities, normalizePiLevel, parsePiModelList,
@@ -452,7 +453,21 @@ class PiSession extends Session {
     this.interrupted = true;
     this.bridge.cancel();
     this.watch(10_000, () => this.crash(fault('TIMEOUT', '中断 Pi 超时').error));
-    await this.rpc.request('abort', {}, 5000).catch(e => this.crash(cliError(e).error));
+    const closing = this.spec.kind === 'delegate' && piCancelClose.getStore() === this.spec.sessionId;
+    try {
+      await this.rpc.request('abort', {}, closing ? 500 : 5000);
+    } catch (e) {
+      const error = cliError(e);
+      if (closing && error.code === 'TIMEOUT') {
+        // Pi RPC 读到 EOF 可自行退出；先等真实退出，超时才让原 shutdown 路径终止进程树。
+        const proc = this.rpc.process;
+        proc.child.stdin?.end();
+        // 扩展的工具管道也会保活事件循环；不等进程退出才断开它。
+        const disconnect = this.bridge.close().catch(error => this.report(error));
+        await bounded(Promise.all([proc.exited, disconnect]), 5000).catch(() => {});
+      }
+      this.crash(error.error);
+    }
     await this.settled;
   }
 

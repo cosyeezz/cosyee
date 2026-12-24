@@ -7,6 +7,7 @@ import { fault, type DriverEvent, type DriverProcess, type EngineDriver } from '
 import { cosyeeTools, FakeCli, turn } from '../acp/fake.js';
 import { createPiAdapter } from './index.js';
 import { createPiDriver } from './driver.js';
+import { piCancelClose } from './cancelClose.js';
 
 let f: FakeCli;
 let driver: EngineDriver;
@@ -70,6 +71,35 @@ it('原版 fake-pi 计划审批时禁止编辑及 shell 写入，批准后结束
   await s.prompt(turn('limit'));
   await ended(2);
   expect(f.events.filter(e => e.kind === 'turn.end').at(-1)?.data.error?.code).toBe('QUOTA_EXCEEDED');
+});
+
+it('主会话普通停止允许 abort 迟于 500ms 应答，原进程仍可继续', async () => {
+  const session = await driver.start(await f.spec(), emit);
+  await session.prompt(turn('hold'));
+  const stdin = children.at(-1)!.stdin!;
+  stdin.cork();
+  const release = setTimeout(() => stdin.uncork(), 650);
+  try { await session.interrupt(); }
+  finally { clearTimeout(release); stdin.uncork(); }
+  await session.prompt(turn());
+  await ended(2);
+  expect(f.events.filter(e => e.kind === 'turn.end').map(e => e.data.outcome)).toEqual(['interrupted', 'ok']);
+});
+
+it('委派关闭前 abort 在 500ms 内应答，不提前结束进程', async () => {
+  const spec = await f.spec();
+  spec.kind = 'delegate';
+  const session = await driver.start(spec, emit);
+  const child = children.at(-1)!;
+  await session.prompt(turn('hold'));
+  const start = Date.now();
+  await piCancelClose.run(spec.sessionId, () => session.interrupt());
+  expect(Date.now() - start).toBeLessThan(500);
+  expect(child.exitCode).toBeNull();
+  expect(child.stdin?.writableEnded).toBe(false);
+  await session.prompt(turn());
+  await ended(2);
+  expect(f.events.filter(e => e.kind === 'turn.end').map(e => e.data.outcome)).toEqual(['interrupted', 'ok']);
 });
 
 it('原版 fake-pi 取消只收尾一次，同一会话可继续', async () => {

@@ -31,7 +31,7 @@ A5 接线前：`engine/host/oneshotRunner.ts` 注入 candidates 后沿用旧候�
 - 新目录随页面加载请求，`describe()` 只读宿主传入的 `installed`（server.ts 的 `environment`，来自路径查找和组件探测），不建驱动、不启动 CLI 或隔离环境；账号绑定隔离环境时只核对账号和出口。真正打开会话时 `open()` 仍执行 `driver.probe()`。未传 `installed` 的注册中心沿用驱动探测。
 - server.ts 的 startServer 向 Manager 注入 DualApplication，账号服务就绪后按需创建本服务的本机注册中心。engine-v2.sqlite 位于服务状态目录。应用编号和原生编号分开，Claude 沿用 UUID，Codex 将 thread.id 写入 SessionEngines。
 - 主会话支持 Claude、Codex、Pi、Agy。`assemble.ts` 直接注册四个新增适配器；`bindLocalDelegates.ts` 按本机后端表替换七家委派，账号刷新失败不退回旧池。CodeBuddy、DSH、Kiro CLI 不新增主会话。Kiro 本机端点每次按账号取，不能把隔离位置的账号回落到本机。
-- 委派取消先释放忙碌状态，不代表消息已撤回；续接等旧绑定关闭与只读还原，停服限时等待迟到绑定。`openSignal` 的异步上下文只供本机打开时等账号闸门和探测模型，定时任务 `fitEffort` 另显式传信号；同驱动同账号最后一个等待者取消才中止探测，不把信号绑到会话进程。
+- 委派取消先释放忙碌状态，不代表消息已撤回；续接等旧绑定关闭与只读还原，停服限时等待迟到绑定。`openSignal` 的异步上下文只供本机打开时等账号闸门和探测模型，定时任务 `fitEffort` 另显式传信号；同驱动同账号最后一个等待者取消才中止探测，不把信号绑到会话进程。Pi 仅对宿主取消并关闭的同一委派等 500ms 的 `abort` 应答；超时先结束输入、断开工具管道并等退出，再由原关闭流程兜底。主会话仍等 5 秒应答、10 秒中断看门狗。
 - 分支 B 续接 A 的委派时，持久 `parent.sessionId` 仍是 A，任务号、浏览器调用者不变。`delegateBackend.ts` 对非 Claude 的续接、换号、压缩用 `withDelegateSource` 传递本次来源，`identityEnv` 只在委派会话号匹配时用 B 生成 `COSYEE_SESSION_ID`。异步上下文不跨 Link，`runtime/sandbox.ts` 在 RPC 前用同一 `launchParent` 生成启动副本。Codex 每次按线程下发 shell 配置；Pi 先用委派自身编号校验启动归属，再换成来源编号。Claude 继续走 `delegateLaunch`。不要从持久父会话推断本次 `schedule create` 或 `rebuild` 的通知对象。
 - `runtime/placement.ts` 按账号类型选择本机启动器，`localProcess.ts` 清除继承的身份变量，再叠加本次驱动环境。Agy 保留动态定位，Windows 的 cmd/bat 只解析转发同目录 agy.exe 的固定样板，不执行脚本。
 - Agy 主会话历史走宿主投影。`mainEngine.ts` 与 `consumers/compaction.ts` 在压缩前保存原生编号；中断恢复时，编号变化且有待消费摘要才认定完成，编号未变可重试，证据不明停止自动重试。有运行中后台命令时不手动压缩。

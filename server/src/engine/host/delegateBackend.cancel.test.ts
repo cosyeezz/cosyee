@@ -183,7 +183,8 @@ const __cpLog = obj => {
     __cpFs.appendFileSync(__cpTrace, JSON.stringify({ ...obj, pid: process.pid, ts: Date.now() }) + '\n');
   } catch {}
 };
-__cpLog({ kind: 'spawn', stream: 'pi', argv: process.argv.slice(2), mode: __cpMode0 });
+__cpLog({ kind: 'spawn', stream: 'pi', argv: process.argv.slice(2), mode: __cpMode0, sessionFile, loaded: messages });
+process.stdin.once('end', () => __cpLog({ kind: 'eof' }));
 `;
   let s = original.replaceAll('\r\n', '\n');
   s = s.replace("const lines = createInterface({ input: process.stdin });", prelude + "\nconst lines = createInterface({ input: process.stdin });");
@@ -192,7 +193,7 @@ __cpLog({ kind: 'spawn', stream: 'pi', argv: process.argv.slice(2), mode: __cpMo
     "case 'get_state': if (__cpMode0 === 'hang-init') return; return reply({ sessionFile, model, thinkingLevel });");
   s = s.replace("    case 'abort':\n", "    case 'abort':\n      if (__cpMode0 !== 'normal') return;\n");
   s = s.replace("    case 'prompt':\n    case 'steer':\n",
-    "    case 'prompt':\n    case 'steer':\n      if (__cpMode0 === 'hang-prompt') return;\n");
+    "    case 'prompt':\n    case 'steer':\n      if (__cpMode0 === 'hang-prompt') { messages.push({ entryId: String(messages.length), text: cmd.message }); save(); return; }\n");
   return s;
 }
 
@@ -475,6 +476,32 @@ async function checkPi(h: Harness, cell: 'A' | 'B' | 'B-open', start: number) {
   expect(followMs).toBeLessThanOrEqual(cell === 'A' ? 584 : 827);
 }
 
+it('Codex C 同会话续接观测：不改变关闭时限', async () => {
+  const h = await makeHarness();
+  try {
+    fs.writeFileSync(h.control, 'hang-prompt');
+    const id = randomUUID();
+    const res = await h.jobs.callTool('delegate', {
+      agent: 'general-purpose', description: '取消', prompt: PROMPT, run_in_background: true,
+    }, ctxOf(h, 'codex'), id, new AbortController().signal);
+    const cid = /conversation_id:\s*(dlg_[0-9a-f]+)/.exec(res.content[0].text)?.[1];
+    expect(cid).toBeTruthy();
+    expect(await waitFor(() => prompts(h).length === 1)).toBe(true);
+    const sid = h.rec.sessionId;
+    expect(h.jobs.stopByToolUse(id)).toBe(true);
+    expect(await waitFor(() => !!h.rec.settledAt, 500)).toBe(true);
+    fs.writeFileSync(h.control, 'normal');
+    const start = Date.now();
+    const result = await h.jobs.callTool('delegate', {
+      conversation_id: cid, agent: 'general-purpose', description: '续接', prompt: PROMPT + '-CONT', run_in_background: false,
+    }, ctxOf(h, 'codex'), randomUUID(), new AbortController().signal);
+    console.log('Codex C', { followMs: Date.now() - start, same: h.rec.sessionId === sid, ok: h.rec.outcome?.ok, error: h.rec.outcome?.error });
+    expect(result.content[0].text).not.toMatch(forbidden);
+    expect(prompts(h)).toHaveLength(1);
+    if (h.rec.outcome?.ok) expect(h.rec.sessionId).toBe(sid);
+  } finally { await h.cleanup(); }
+}, 90_000);
+
 describe.each(['pi', 'codex', 'codebuddy'] as const)('%s 委派取消', type => {
   it.each(['A', 'A2', 'C'] as const)('%s 用户取消', async cell => {
     const h = await makeHarness();
@@ -520,6 +547,16 @@ describe.each(['pi', 'codex', 'codebuddy'] as const)('%s 委派取消', type => 
         const followMs = await follow(h, type, cid);
         console.log(type, cell, { followMs });
         expect(h.rec.sessionId).toBe(sid);
+        if (type === 'pi') {
+          expect(followMs).toBeLessThanOrEqual(1240);
+          const trace = traceRows(h.trace);
+          const first = trace.find(r => r.kind === 'spawn' && r.pid === prompts(h)[0].pid);
+          expect(trace.some(r => r.kind === 'eof' && r.pid === first.pid)).toBe(true);
+          const next = trace.find(r => r.kind === 'spawn' && r.pid !== first.pid && r.sessionFile === first.sessionFile);
+          expect(next.loaded).toEqual([{ entryId: '0', text: prompts(h)[0].text }]);
+          const history = JSON.parse(fs.readFileSync(first.sessionFile, 'utf8'));
+          expect(history).toEqual([...next.loaded, { entryId: '1', text: expect.stringContaining(PROMPT + '-CONT') }]);
+        }
       }
       expect(prompts(h)).toHaveLength(cell === 'C' ? 1 : 0);
     } finally {

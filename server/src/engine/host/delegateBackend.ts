@@ -5,6 +5,7 @@
 // 调用方按可选方法处理；进程号通过会话 processInfo / options.processInfo（以及 Claude 的 delegateLaunch）统一上报给 onPid，
 // 并经 processFor 提供给 DelegateJobs 做残留子进程检测（不含旧进程池的 browserCaller）。
 import { randomUUID } from 'node:crypto';
+import { piCancelClose } from '../adapters/pi/cancelClose.js';
 import { raceAbort, trackCleanup } from '../runtime/cancellation.js';
 import { withOpenSignal } from '../runtime/openSignal.js';
 import { AsyncLocalStorage } from 'node:async_hooks';
@@ -1409,7 +1410,9 @@ export class GenericDelegateBackend implements DelegateBackend {
     const ac = new AbortController();
     let timeout: BackendError | undefined;
     let watchdog: ReturnType<typeof runWatchdog> | undefined;
-    const onAbort = () => { stopped = true; watchdog?.dispose(); ac.abort(); };
+    const cancelling = <T>(fn: () => T) => this.id === 'pi' && activeId && stopped && !timeout
+      ? piCancelClose.run(activeId, fn) : fn();
+    const onAbort = () => { stopped = true; watchdog?.dispose(); cancelling(() => ac.abort()); };
     o.signal.addEventListener('abort', onAbort, { once: true });
     let session: EngineSession | undefined;
     let info: EngineSessionInfo | undefined;
@@ -1645,7 +1648,7 @@ export class GenericDelegateBackend implements DelegateBackend {
             if (finalProc) this.recordProcess(activeId, finalProc);
           }
           // 还原算在关闭过程里：下一次续接等它写完，旧标记不会盖掉新任务的。
-          const closing = Promise.allSettled([restoring, session.close()]).then(() => {});
+          const closing = Promise.allSettled([restoring, cancelling(() => session!.close())]).then(() => {});
           if (timeout || stopped) {
             // Codex 未确认 turn/start 时 close 排在 RPC 后。仅主动取消的原句柄在停服时加速关闭。
             this.trackClosing(activeId ?? session.sessionId, closing,
