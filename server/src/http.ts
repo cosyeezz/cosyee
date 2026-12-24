@@ -294,6 +294,21 @@ export interface HttpDeps {
 
 type Json = Record<string, any>; // eslint-disable-line @typescript-eslint/no-explicit-any
 
+/** 虚拟机登录下发的是本服务自己的地址，界面只接受完整网址 */
+function loginView(req: IncomingMessage, login: AccountLogin): AccountLogin {
+  if (!login.url?.startsWith('/')) return login;
+  const proto = req.headers['x-forwarded-proto'] === 'https' ? 'https' : 'http';
+  return { ...login, url: `${proto}://${req.headers.host}${login.url}` };
+}
+
+function loginOpenedPage(name: string): string {
+  const text = name.replace(/[&<>"]/g, c => `&#${c.charCodeAt(0)};`);
+  return `<!doctype html><html lang="zh-CN"><meta charset="utf-8"><title>登录页已打开</title>
+<body style="font:16px/1.7 system-ui;max-width:32em;margin:15vh auto;padding:0 1em">
+<h1 style="font-size:1.3em">登录页已在虚拟机浏览器里打开</h1>
+<p>请回到 Cosyee 的内置浏览器面板，把浏览器身份切换为「${text}」，在那里完成登录，再把授权码粘贴到登录框。</p>`;
+}
+
 export function sendJson(res: ServerResponse, status: number, body: unknown): void {
   writeJson(res, status, JSON.stringify(body ?? null));
 }
@@ -768,9 +783,15 @@ export function createHandler(deps: HttpDeps) {
     if (method === 'POST' && p === '/api/accounts/login') {
       const body = await readJson(req);
       if (proxyPending()) await waitProxyReady();
-      return reply(accounts.startLogin({ label: body.label, accountId: body.accountId }));
+      return reply(loginView(req, accounts.startLogin({ label: body.label, accountId: body.accountId })));
     }
-    if (method === 'GET' && (m = /^\/api\/accounts\/login\/([a-z0-9]{1,32})$/.exec(p))) return sendJson(res, 200, accounts.getLogin(m[1]!));
+    if (method === 'GET' && (m = /^\/api\/accounts\/login\/([a-z0-9]{1,32})$/.exec(p))) return sendJson(res, 200, loginView(req, accounts.getLogin(m[1]!)));
+    if (method === 'GET' && deps.vmBrowser && (m = /^\/api\/accounts\/login\/([a-z0-9]{1,32})\/open$/.exec(p))) {
+      const { name } = await deps.vmBrowser.openLogin(m[1]!);
+      res.writeHead(200, { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-store' });
+      res.end(loginOpenedPage(name));
+      return;
+    }
     if (method === 'POST' && (m = /^\/api\/accounts\/login\/([a-z0-9]{1,32})\/code$/.exec(p))) {
       const body = await readJson(req);
       accounts.submitCode(m[1]!, body.code);
@@ -4106,7 +4127,8 @@ export function createHandler(deps: HttpDeps) {
       }
       const family = q.get('family');
       if (q.size !== 1 || !isAccountFamily(family)) throw new HttpError(400, 'family 不合法');
-      return sendJson(res, 200, currentAccountLogin(family));
+      const login = currentAccountLogin(family);
+      return sendJson(res, 200, login && loginView(req, login));
     }
 
     if ((method === 'GET' && p === '/api/accounts/snapshot') ||

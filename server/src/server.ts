@@ -37,6 +37,7 @@ import { DshAccounts } from './accounts/dsh.js';
 import { CodexAccounts } from './accounts/codex.js';
 import { PiAccounts } from './accounts/pi.js';
 import { Accounts, DEFAULT_ID } from './accounts/index.js';
+import { isIsolatedDir } from './accounts/isolated.js';
 import { isLegacyKiro } from './accounts/api-config.js';
 import { AccountService } from './accounts/account-service.js';
 import { acquireAccountUse, assertAccountAvailable } from './accounts/account-purge.js';
@@ -73,7 +74,7 @@ import { createLoginStore } from './vault/loginStore.js';
 import { createSnapshotService } from './vault/snapshotService.js';
 import { setBrowserCallerReleaser, setBrowserSessionLookup } from './browser/caller.js';
 import { BrowserManager } from './browser/manager.js';
-import { VmBrowserEntry } from './browser/vm/entry.js';
+import { loginPagePath, VmBrowserEntry } from './browser/vm/entry.js';
 import { ensureBrowserPlugin, shq } from './browser/skill.js';
 import { ensureSocialPlugin } from './social/skill.js';
 import { createAgyAdapter } from './components/agy.js';
@@ -1283,8 +1284,12 @@ async function assembleServer(
           state: 'unknown', isDefault: !!a.isDefault, unsupported: '虚拟机里还不能运行' });
       }
     };
-    waiting('claude', 'Claude', (accounts?.list().list ?? []).map(a =>
-      ({ id: a.id, label: a.label || a.name || (a.isDefault ? '默认账号' : a.id), isDefault: a.isDefault })));
+    for (const a of accounts?.list().list ?? []) {
+      const unsupported = a.kiro || a.codebuddy ? '桥接账号不能在虚拟机里使用'
+        : isIsolatedDir(accounts?.dirFor(a.id)) ? undefined : '请重新添加账号，在虚拟机里登录';
+      rows.push({ ref: { machine: 'local', type: 'claude', accountId: a.id }, label: a.label || a.name || (a.isDefault ? '默认账号' : a.id),
+        groupLabel: 'Claude', icon: 'claude', state: 'unknown', isDefault: a.isDefault, ...(unsupported && { unsupported }) });
+    }
     waiting('agy', 'Agy', (agyAccounts?.list({ probe: false }).list ?? []).map(a => ({ id: a.id, label: a.label || a.email || a.id })));
     waiting('codebuddy', 'CodeBuddy', (codebuddyAccounts?.list({ probe: false }).list ?? []).map(a =>
       ({ id: a.id, label: a.label || a.nickname || a.id })));
@@ -2043,6 +2048,16 @@ async function assembleServer(
     : running({ family: 'claude', id });
   accounts = new Accounts({
     store,
+    isolated: vmMode,
+    vmLogin: vmMode ? {
+      ready: id => !!placement?.routing.bindings.namespaceOf({ machine: 'local', type: 'claude', accountId: id }),
+      start: (id, signal) => dual!.local.claudeLogin.start(id, signal),
+      profile: id => dual!.local.claudeLogin.profile(id),
+      page: ({ accountId, label, loginId, page }) => ({
+        url: loginPagePath(loginId),
+        end: vmBrowser ? vmBrowser.beginLogin(accountId, label, loginId, page) : async () => {},
+      }),
+    } : undefined,
     running: claudeRunning,
     processes: (id) => !id ? 0 : mainCount('claude', id, true) + claudeDelegates(id)
       + acpPools.claude.reduce((n, pool) => n + Number(pool.hasAccountProcess(id)), 0),

@@ -22,7 +22,7 @@ export interface ClaudeOptions extends AccountOptions {
 const capabilities = [...REQUIRED_CAPS, 'steer', 'rewind', 'fork', 'compact', 'images', 'ask',
   'plan', 'effort', 'quota', 'login', 'subagents'].map(id => ({ id, version: 1 }));
 
-export function createClaudeAdapter(o: ClaudeOptions): EngineAdapter {
+export function createClaudeAdapter(o: ClaudeOptions): EngineAdapter & Pick<AccountSites, 'loginProfile'> {
   const sites = new AccountSites(o);
   const history = new ClaudeHistory(sites, id => {
     const old = o.legacy?.(id);
@@ -47,6 +47,7 @@ export function createClaudeAdapter(o: ClaudeOptions): EngineAdapter {
     site: (id, where) => sites.site(id, where),
     projectMounts: async (id, p) => sites.projectMounts(id, p),
     login: (id, o) => sites.login(id, o),
+    loginProfile: id => sites.loginProfile(id),
     async guestInstall() {
       if (o.guest) return o.guest;
       const version = await o.version();

@@ -7,7 +7,7 @@ import type { Accounts } from '../../accounts/index.js';
 import type { CodexAccounts } from '../../accounts/codex.js';
 import type { RunnerInit } from '../../claude/runner.js';
 import type { ToolResults } from '../../toolResults/index.js';
-import type { AccountGate, EngineSession, EngineAdapter, GuestInstall } from '../contract.js';
+import type { AccountGate, DriverProcess, EngineSession, EngineAdapter, GuestInstall } from '../contract.js';
 import type { RuntimeRegistry, RegistryOptions } from '../runtime/index.js';
 import type { RecordData, Store } from '../runtime/store.js';
 import type { Evidence } from '../runtime/nativeEvidence.js';
@@ -56,6 +56,11 @@ export interface LocalDualOptions {
 export interface LocalDualRuntime {
   readonly registry: RuntimeRegistry;
   readonly store: Store;
+  /** 在账号的执行位置登录 Claude，供账号服务调用 */
+  readonly claudeLogin: {
+    start(accountId: string, signal: AbortSignal): Promise<DriverProcess>;
+    profile(accountId: string): Promise<Record<string, unknown> | null>;
+  };
   open(context: LocalDualContext): Promise<EngineSession>;
   nativeId(sessionId: string): string | undefined;
   /** 在引擎自己的历史里查一组消息是否已写入 */

@@ -24,6 +24,7 @@ import { apiProjection } from './account-migration.js';
 import { mergeObservation, OBSERVATION_TTL_MS, type AccountObservation } from './account-observation.js';
 import type { AccountApi, AccountChange, AccountRecord } from './database.js';
 import { accountUseCount, acquireAccountDiagnosticUse, acquireAccountUse, assertAccountAvailable, type AccountUseLease } from './account-purge.js';
+import { EngineFault, type DriverProcess } from '../engine/contract.js';
 import { isIsolatedDir, isolatedAccountsRoot } from './isolated.js';
 import { ensureLinks, removeLink, unlinkShared } from './links.js';
 import { lstat } from './fs.js';
@@ -93,9 +94,22 @@ function projectApi(cfg: ApiConfig): AccountApi {
 
 const LABEL_MAX = 40;
 const LOGIN_TIMEOUT_MS = 10 * 60_000;
+/** 虚拟机里首次登录可能要先装好 Claude */
+const VM_START_TIMEOUT_MS = 15 * 60_000;
 const OUTPUT_MAX = 16 * 1024;
 /** 会话绑定账号的「文件层可用性」（目录在 + 已登录）缓存时长：会话列表每行都要解析一次账号，不能每次读凭据文件 */
 const USABLE_TTL_MS = 2_000;
+
+/** 在虚拟机里登录独立目录的账号，命令和登录页都走该账号的节点 */
+export interface VmLogin {
+  /** 账号是否已选节点 */
+  ready(accountId: string): boolean;
+  start(accountId: string, signal: AbortSignal): Promise<DriverProcess>;
+  /** 登录后的账号展示信息（oauthAccount），取不到为 null */
+  profile(accountId: string): Promise<Record<string, unknown> | null>;
+  /** 登记登录页。真实地址只经 page 读取，返回给界面的是 url */
+  page(login: { accountId: string; label: string; loginId: string; page(): string | null }): { url: string; end(): Promise<void> };
+}
 
 export interface AccountsDeps {
   store: StateStore;
@@ -141,6 +155,8 @@ export interface AccountsDeps {
   testTimeoutMs?: number;
   /** 虚拟机隔离模式：新建订阅/API 账号放到独立根，不建共享链接也不同步本机 MCP */
   isolated?: boolean;
+  /** 隔离模式的登录入口。隔离模式从不在本机启动登录 */
+  vmLogin?: VmLogin;
   /** 测试替换：重置探测调度定时器 */
   setTimer?: (fn: () => void, ms: number) => unknown;
   clearTimer?: (handle: unknown) => void;
@@ -187,6 +203,9 @@ interface LoginJob {
   lease?: AccountUseLease;
   owner: string;
   previousLoginAt?: number | null;
+  /** 虚拟机登录：停止命令，不能按本机进程号结束 */
+  stop?(): void;
+  endPage?(): Promise<void>;
 }
 
 function readJson(file: string): Record<string, unknown> | null {
@@ -2178,15 +2197,23 @@ export class Accounts {
       if (existingApi?.kind === 'codebuddy') throw new HttpError(400, 'CodeBuddy 主代理账号不需要登录，它用的是已登录的 CodeBuddy 账号');
       if (existingApi || readApiConfig(d)) throw new HttpError(400, 'API 账号不需要登录，请直接修改它的 API Key');
       dir = d ?? baseClaudeHome();
+      if (isIsolatedDir(d, 'claude') !== this.isolated) {
+        throw new HttpError(400, this.isolated ? '本机登录的账号不能在虚拟机里使用，请重新添加账号' : '这个账号只能在虚拟机模式下登录');
+      }
+      if (this.isolated && !this.deps.vmLogin?.ready(target)) {
+        throw new HttpError(409, '请先到「虚拟机与网络」给这个账号选节点，再重新登录');
+      }
+    } else if (this.isolated) {
+      // 登录必须走账号自己的节点，新账号还没有节点，所以先登记
+      return { loginId: newId(), status: 'failed', url: null, accountId: this.createPending({ label: opts.label }),
+        error: '账号已添加，还没有登录。请到「虚拟机与网络」给它选节点，再点重新登录' };
     } else {
       const id = this.newAccountId();
       dir = path.join(this.accountRoot(), id);
     }
     const backup = target ? captureLoginBackup(target === DEFAULT_ID ? null : dir, this.deps.subagentSpace ?? {}) : null;
     if (target !== DEFAULT_ID) {
-      if (this.isolated || isIsolatedDir(dir, 'claude')) {
-        if (!target) fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
-      } else {
+      if (!this.isolated) {
         const failed = ensureLinks(baseClaudeHome(), dir);
         if (failed.includes('projects')) throw new HttpError(500, '无法在账号目录里创建共享链接');
         // 新目录先拉一份 MCP 配置（不影响登录）
@@ -2206,6 +2233,10 @@ export class Accounts {
       owner: this.loginKey(id), generation: row?.generation, previousLoginAt: row?.observation?.login.lastLoginAt, lease: lease ?? undefined };
     this.login = job;
     loginOwners.set(job.owner, job);
+    if (this.isolated) {
+      void this.runVmLogin(job, id, this.deps.vmLogin!);
+      return { ...state };
+    }
     let proc: ChildProcess;
     try {
       const env = claudeEnv(target === DEFAULT_ID ? null : dir);
@@ -2215,6 +2246,17 @@ export class Accounts {
       throw new HttpError(500, state.error ?? '无法启动 Claude 登录');
     }
     watchProxyChild(proc);
+    this.watchLogin(job, proc, url => url);
+    proc.on('error', () => this.stopLogin(job, '登录进程异常'));
+    proc.once('close', (code) => this.finishLogin(job, code, state.error));
+    job.timer = setTimeout(() => this.stopLogin(job, '登录超时'), LOGIN_TIMEOUT_MS);
+    job.timer.unref?.();
+    return { ...state };
+  }
+
+  /** 从登录命令的输出里等登录地址，expose 决定界面拿到什么地址 */
+  private watchLogin(job: LoginJob, proc: ChildProcess, expose: (url: string) => string): void {
+    const { state } = job;
     job.proc = proc;
     const onData = (d: Buffer) => {
       if (job !== this.login || !this.busy() || state.status === 'failed') return;
@@ -2222,7 +2264,7 @@ export class Accounts {
       if (!state.url) {
         const url = findLoginUrl(stripAnsi(job.output)) ?? findLoginUrl(job.output);
         if (url) {
-          state.url = url;
+          state.url = expose(url);
           state.status = 'waiting';
         }
       }
@@ -2230,11 +2272,45 @@ export class Accounts {
     proc.stdout?.on('data', onData);
     proc.stderr?.on('data', onData);
     proc.stdin?.on('error', () => {});
-    proc.on('error', () => this.stopLogin(job, '登录进程异常'));
-    proc.once('close', (code) => this.finishLogin(job, code, state.error));
-    job.timer = setTimeout(() => this.stopLogin(job, '登录超时'), LOGIN_TIMEOUT_MS);
-    job.timer.unref?.();
-    return { ...state };
+  }
+
+  private async runVmLogin(job: LoginJob, id: string, vm: VmLogin): Promise<void> {
+    const { state } = job;
+    const abort = new AbortController();
+    const { signal } = abort;
+    job.stop = () => abort.abort();
+    const limit = (ms: number) => {
+      if (job.timer) clearTimeout(job.timer);
+      job.timer = setTimeout(() => this.stopLogin(job, '登录超时'), ms);
+      job.timer.unref?.();
+    };
+    limit(VM_START_TIMEOUT_MS);
+    let code: number | null = null;
+    let error: string | null = null;
+    try {
+      const proc = await vm.start(id, signal);
+      const stop = () => { void proc.stop().catch(() => {}); };
+      job.stop = () => { abort.abort(); stop(); };
+      if (signal.aborted) stop();
+      else {
+        let page: string | null = null;
+        const shown = vm.page({ accountId: id, label: this.displayName(id) ?? id, loginId: state.loginId, page: () => page });
+        job.endPage = shown.end;
+        this.watchLogin(job, proc.child, url => { page = url; return shown.url; });
+        limit(LOGIN_TIMEOUT_MS);
+      }
+      ({ code } = await proc.exited);
+      if (code === 0 && !signal.aborted) {
+        // 账号资料写在沙箱私有目录里，只取展示信息；取不到也要清掉上一个账号的
+        const profile = await vm.profile(id).catch(() => null);
+        const file = claudeJsonPath(job.dir);
+        if (profile) writeFileAtomic(file, JSON.stringify({ oauthAccount: profile }), 0o600);
+        else fs.rmSync(file, { force: true });
+      }
+    } catch (e) {
+      error = e instanceof EngineFault ? e.message : '无法在虚拟机里登录 Claude';
+    }
+    this.finishLogin(job, code, state.error ?? error);
   }
 
   /** 把浏览器页面上显示的授权码交给 CLI */
@@ -2262,7 +2338,8 @@ export class Accounts {
     job.output = '';
     if (job.timer) clearTimeout(job.timer);
     job.timer = null;
-    if (job.proc) killTree(job.proc);
+    if (job.stop) job.stop();
+    else if (job.proc) killTree(job.proc);
   }
 
   /** close 之前仍可能有末次文件写入，始终持有目录占用直到完成回滚或登记。 */
@@ -2348,6 +2425,7 @@ export class Accounts {
       job.backup = null;
       job.output = '';
       job.proc = null;
+      void job.endPage?.().catch(() => {});
       st.url = null;
       if (st.error && !job.target) this.discardDir(job.dir);
     }

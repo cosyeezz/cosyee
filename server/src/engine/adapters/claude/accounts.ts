@@ -202,6 +202,16 @@ export class AccountSites {
       guest: config + '/projects/' + encodeCwd(p.guestCwd), mode: 'rw', create: true }];
   }
 
+  /** 沙箱里登录后的账号展示信息。只取 oauthAccount，不含凭据 */
+  async loginProfile(id: string): Promise<Record<string, unknown> | null> {
+    const p = await this.o.placement!().spawn(this.ref(id), '/bin/cat', [config + '/.claude.json']);
+    let text = '';
+    p.child.stdout?.on('data', (d: Buffer) => { if (text.length < 1 << 20) text += d.toString('utf8'); });
+    const { code } = await p.exited;
+    const oauth = code === 0 ? JSON.parse(text)?.oauthAccount : null;
+    return oauth && typeof oauth === 'object' && !Array.isArray(oauth) ? oauth : null;
+  }
+
   // 登录的交互、账号闸门和完成后刷新列表仍由账号服务处理。
   async login(id: string, o?: { signal?: AbortSignal; mode?: string }) {
     if (!isSafeId(id) || this.o.accounts.dirFor(id) === undefined) throw fault('ACCOUNT_NOT_FOUND', 'Claude 账号不存在');

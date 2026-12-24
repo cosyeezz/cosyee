@@ -140,7 +140,7 @@ export function createLocalDualRuntime(o: LocalDualOptions): LocalDualRuntime {
   }
   const { store } = registry;
   const { accounts, codexAccounts } = o;
-  registry.register(localAdapter(createClaudeAdapter({ machine, accounts, guest: o.claudeGuest,
+  const claude = createClaudeAdapter({ machine, accounts, guest: o.claudeGuest,
     resolveApi: (id, dir) => accounts.resolveApi(id, dir),
     async version() { throw fault('UNSUPPORTED', '本机引擎不提供沙箱安装'); },
     legacy: id => {
@@ -151,6 +151,8 @@ export function createLocalDualRuntime(o: LocalDualOptions): LocalDualRuntime {
     // 到线整理由压缩流程发起，压缩前不再拦截。
     compactContext: async ({ sessionId, phase }) => phase === 'after' ? claims.get(sessionId)?.compactContext?.() ?? null : null,
     async bindBridge({ claude, upstream }) {
+      // 桥接服务在本机，会绕过账号的节点
+      if (routing) throw fault('ACCOUNT_UNAVAILABLE', '桥接账号不能在虚拟机里使用');
       const dir = accounts.dirFor(claude.accountId);
       if (!dir) throw unavailable();
       claudeEnv(dir); // server's existing per-account Kiro / CodeBuddy hook updates the port.
@@ -159,7 +161,8 @@ export function createLocalDualRuntime(o: LocalDualOptions): LocalDualRuntime {
         : !api.kiro || upstream.type !== 'kirocli' || upstream.accountId !== claude.accountId)) throw unavailable();
       return api.baseUrl;
     },
-  }), o));
+  });
+  registry.register(localAdapter(claude, o));
   registry.register(localAdapter(createCodexAdapter({ machine, guest: o.codexGuest,
     watchAccounts: o.watchCodexAccounts,
     directKey: () => resolveSpawnDirect('codex').direct,
@@ -396,6 +399,7 @@ export function createLocalDualRuntime(o: LocalDualOptions): LocalDualRuntime {
     });
   }
   return { registry, store, nativeId, evidence,
+    claudeLogin: { start: (id, signal) => claude.login!(id, { signal }), profile: id => claude.loginProfile(id) },
     open: c => withoutDirectScope(() => serial(c.init.sessionId, () => acquire(c))),
     release: (id, expected) => serial(id, () => release(id, expected)),
     switchAccount: (id, from, to, restore) => serial(id, () => switchAccount(id, from, to, restore)),
