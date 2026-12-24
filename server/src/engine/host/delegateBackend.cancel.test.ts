@@ -492,13 +492,26 @@ it('Codex C 同会话续接观测：不改变关闭时限', async () => {
     expect(await waitFor(() => !!h.rec.settledAt, 500)).toBe(true);
     fs.writeFileSync(h.control, 'normal');
     const start = Date.now();
-    const result = await h.jobs.callTool('delegate', {
-      conversation_id: cid, agent: 'general-purpose', description: '续接', prompt: PROMPT + '-CONT', run_in_background: false,
-    }, ctxOf(h, 'codex'), randomUUID(), new AbortController().signal);
-    console.log('Codex C', { followMs: Date.now() - start, same: h.rec.sessionId === sid, ok: h.rec.outcome?.ok, error: h.rec.outcome?.error });
-    expect(result.content[0].text).not.toMatch(forbidden);
-    expect(prompts(h)).toHaveLength(1);
-    if (h.rec.outcome?.ok) expect(h.rec.sessionId).toBe(sid);
+    // 对齐 main 探针的 15 秒观察窗。未完成时取消续接本身，避免后台重试跨出夹具。
+    const ac = new AbortController();
+    const followId = randomUUID();
+    const timer = setTimeout(() => {
+      console.log('Codex C 未完成', { elapsedMs: Date.now() - start, pendingClose: h.table.codex.closing.has(sid) });
+      ac.abort();
+      h.jobs.stopByToolUse(followId);
+    }, 15_000);
+    try {
+      const result = await h.jobs.callTool('delegate', {
+        conversation_id: cid, agent: 'general-purpose', description: '续接', prompt: PROMPT + '-CONT', run_in_background: false,
+      }, ctxOf(h, 'codex'), followId, ac.signal);
+      console.log('Codex C', { elapsedMs: Date.now() - start, timedOut: ac.signal.aborted, ok: h.rec.outcome?.ok });
+      expect(result.content[0].text).not.toMatch(forbidden);
+      if (!ac.signal.aborted) {
+        expect(h.rec.outcome).toMatchObject({ ok: true });
+        expect(h.rec.sessionId).toBe(sid);
+      }
+      expect(prompts(h)).toHaveLength(1);
+    } finally { clearTimeout(timer); }
   } finally { await h.cleanup(); }
 }, 90_000);
 
