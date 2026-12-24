@@ -66,3 +66,14 @@ it('localSpawn 的 claude 分支拒绝独立目录，直接抛 ACCOUNT_UNAVAILAB
   expect((caught as EngineFault).code).toBe('ACCOUNT_UNAVAILABLE');
   expect((caught as EngineFault).message).toContain('这个账号只能在虚拟机里使用');
 });
+
+it('localSpawn 拒绝用独立目录启动本机 agy', () => {
+  prevHome = process.env.COSYEE_HOME;
+  tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'cosyee-localproc-agy-'));
+  process.env.COSYEE_HOME = tmp;
+  const dir = path.join(isolatedAccountsRoot('agy'), 'aaaa1111');
+  fs.mkdirSync(dir, { recursive: true });
+  const spawnFn = localSpawn({ accounts: {}, codexAccounts: {}, createAppTools: () => ({}) } as never, () => undefined, undefined, 'agy');
+  expect(() => spawnFn('agy', ['acp', '--gemini-dir', path.dirname(dir), '--app-data-dir', 'aaaa1111'], { cwd: tmp } as never))
+    .toThrow('只能在虚拟机里使用');
+});

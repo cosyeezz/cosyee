@@ -2424,11 +2424,13 @@ export class Accounts {
         // 显式登录才复核同类目录。旧行可能无哈希，外部换号也会使旧值过时。
         const duplicate = this.db.byClaudeKind(null).some(candidate => {
           if (candidate.id === id) return false;
+          // 虚拟机账号和本机账号各用各的登录，只跟同一种比
+          const other = this.record(candidate.id);
+          if (isIsolatedDir(other?.dir, 'claude') !== isIsolatedDir(dir, 'claude')) return false;
           if (candidate.id === DEFAULT_ID) {
             const local = localInfo(null);
             return this.isDefaultVisible(local) && sameClaudeIdentity(local, info);
           }
-          const other = this.record(candidate.id);
           return !!other?.dir && !other.api && sameClaudeIdentity(localInfo(other.dir), info);
         });
         if (duplicate) return fail('该账号已经添加过了');

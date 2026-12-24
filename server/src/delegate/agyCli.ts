@@ -5,6 +5,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import type { AgyCliStatus } from '@cosyee/shared';
 import { fetchJsonLimited } from '../components/common.js';
+import { HttpError } from '../workspaces.js';
 import { resolveAgy } from './agy.js';
 import {
   type CliCommandOpts,
@@ -58,6 +59,8 @@ export type AgyCommandRunner = CliCommandRunner;
 export type AgyCliPool = CliPool;
 
 export interface AgyCliOptions {
+  /** 虚拟机模式：返回固定安装的版本，不查本机、不联网、不能升级；本机模式返回 null */
+  guestVersion?: () => string | null;
   /** 常驻 ACP 进程池；不传则视为无常驻进程 */
   pool?: AgyCliPool;
   /** 定位 agy 可执行文件；默认 resolveAgy */
@@ -119,6 +122,7 @@ export function manifestPlatform(platform: NodeJS.Platform, arch: string, isMusl
 
 export class AgyCli extends CliManager<AgyCliStatus> {
   private readonly pool?: AgyCliPool;
+  private readonly guestVersion: () => string | null;
   private readonly resolveAgyFn: (env?: NodeJS.ProcessEnv) => string | null;
   private readonly fetchFn: typeof globalThis.fetch;
   private readonly arch: string;
@@ -130,6 +134,7 @@ export class AgyCli extends CliManager<AgyCliStatus> {
   constructor(opts: AgyCliOptions = {}) {
     super({ ...opts, jobTimeoutMs: opts.jobTimeoutMs ?? DOWNLOAD_JOB_TIMEOUT_MS });
     this.pool = opts.pool;
+    this.guestVersion = opts.guestVersion ?? (() => null);
     this.resolveAgyFn = opts.resolveAgy ?? resolveAgy;
     this.fetchFn = opts.fetch ?? globalThis.fetch;
     this.arch = opts.arch ?? process.arch;
@@ -149,6 +154,11 @@ export class AgyCli extends CliManager<AgyCliStatus> {
 
   /** 读取当前状态（不访问网络） */
   async status(): Promise<AgyCliStatus> {
+    const guest = this.guestVersion();
+    if (guest) {
+      return { installed: true, custom: false, version: guest, latest: null, updateAvailable: false,
+        checkedAt: null, checkError: null, processes: 0, busy: 0, job: null };
+    }
     const env = this.envFn();
     const custom = this.isCustom(env);
     const agyPath = this.resolveAgyFn(env);
@@ -174,6 +184,7 @@ export class AgyCli extends CliManager<AgyCliStatus> {
 
   /** 查询官方最新版本清单 */
   protected async doCheck(): Promise<void> {
+    if (this.guestVersion()) return;
     const plat = manifestPlatform(this.platform, this.arch, this.isMuslFn());
     if (!plat) {
       this.checkFailed('当前系统平台不支持自动检查版本');
@@ -224,6 +235,7 @@ export class AgyCli extends CliManager<AgyCliStatus> {
 
   /** 启动后台升级（已安装）或安装（未安装）；custom 或进行中抛 409 */
   async update(): Promise<AgyCliStatus> {
+    if (this.guestVersion()) throw new HttpError(409, '虚拟机里的 Antigravity 版本随应用更新，不能单独升级');
     const env = this.envFn();
     if (this.isCustom(env)) throw customProgramError('COSYEE_AGY');
     this.assertNoRunningJob();

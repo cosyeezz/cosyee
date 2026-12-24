@@ -210,3 +210,14 @@ describe('子代理展示候选', () => {
     });
   });
 });
+
+it('虚拟机模式下 Agy 只留独立账号，本机没装 agy 也可用；其他类型不受影响', () => {
+  const list = [{ id: 'iso', backend: 'agy' }, { id: 'host', backend: 'agy' }, { id: 'c', backend: 'codebuddy' }] as never[];
+  const ids = (vm: boolean) => filterSubagentAccountsForMode(list, vm, (id, type) => type === 'agy' && id === 'iso')
+    .map(a => (a as { id: string }).id);
+  expect(ids(true)).toEqual(['iso', 'c']);
+  expect(ids(false)).toEqual(['iso', 'host', 'c']);
+  expect(subagentUnavailableReason('agy', true, '未安装')).toBeUndefined();
+  expect(subagentUnavailableReason('agy', false, '未安装')).toBe('未安装');
+  expect(subagentUnavailableReason('codebuddy', true, '未安装')).toBe('未安装');
+});

@@ -43,7 +43,14 @@ describe('虚拟机里的主会话资源', () => {
     expect(resources.mcp.map(m => m.name)).toContain('local');
   });
 
-  it('其余引擎的主会话仍拒绝', async () => {
-    await expect(resolver().resolve(request({ type: 'agy' }))).rejects.toMatchObject({ code: 'UNSUPPORTED' });
+  it.each(['agy', 'kirocli'])('%s 主会话同样能用内置 Skill，不带入本机 MCP', async type => {
+    const { resources, mounts } = await resolver().resolve(request({ type }));
+    expect(resources.skills).toEqual([expect.objectContaining({ id: 'cosyee:mine' })]);
+    expect(mounts).toHaveLength(1);
+    expect(resources.mcp).toEqual([]);
+  });
+
+  it.each(['codebuddy', 'dsh', 'unknown'])('不能在虚拟机里运行的 %s 主会话仍拒绝', async type => {
+    await expect(resolver().resolve(request({ type }))).rejects.toMatchObject({ code: 'UNSUPPORTED' });
   });
 });

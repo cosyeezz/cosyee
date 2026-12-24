@@ -401,6 +401,7 @@ export function createLocalDualRuntime(o: LocalDualOptions): LocalDualRuntime {
   }
   return { registry, store, nativeId, evidence,
     claudeLogin: { start: (id, signal) => claude.login!(id, { signal }), profile: id => claude.loginProfile(id) },
+    ...(agyAdapter && { agyLogin: (id: string, signal: AbortSignal) => agyAdapter.login!(id, { signal }) }),
     open: c => withoutDirectScope(() => serial(c.init.sessionId, () => acquire(c))),
     release: (id, expected) => serial(id, () => release(id, expected)),
     switchAccount: (id, from, to, restore) => serial(id, () => switchAccount(id, from, to, restore)),

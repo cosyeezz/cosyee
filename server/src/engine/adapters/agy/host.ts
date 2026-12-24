@@ -24,8 +24,11 @@ export function locateAgy(env: NodeJS.ProcessEnv = process.env): Cli | undefined
 
 /** cli 每次读取时重新定位，返回值要原样传给 createAgyAdapter，展开后就固定成当时的结果 */
 export function createAgyHost(o: AgyHostOptions): HostOptions {
-  // 公共适配器固定要求探测，这里一律改成不探测
-  const list = () => o.accounts.list({ probe: false });
+  // 公共适配器固定要求探测，这里一律改成不探测。当前模式用不了的账号没有目录，不列出
+  const list = () => {
+    const all = o.accounts.list({ probe: false });
+    return { ...all, list: all.list.filter(a => o.accounts.accountFor(a.id)) };
+  };
   return {
     machine: o.machine,
     accounts: {

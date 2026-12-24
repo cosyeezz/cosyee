@@ -500,6 +500,27 @@ describe('CodeBuddyAccounts', () => {
     expect(() => acc.startLogin({ method: 'importLocal' })).toThrow(/没有安装/);
   });
 
+  it('虚拟机模式下没选直连：能登录，但不起进程、不测试、网关不用；选了以后照常', async () => {
+    let ready = false;
+    const runTest = vi.fn(async () => ({ ok: true, model: 'm', ms: 1 }));
+    const { acc, local, envs } = await setup({ networkReady: () => ready, runTest });
+    writeCred(local);
+    const id = (await acc.startLogin({ method: 'importLocal' })).accountId!;
+    expect(acc.list({ probe: true }).list[0]).toMatchObject({ id, loggedIn: true });
+    expect(acc.supportsSnapshotRefresh(id)).toBe(false);
+    await acc.triggerRefresh(id);
+    expect(acc.verifySource(id)).toBe(false);
+    await expect(acc.testAccount(id)).rejects.toMatchObject({ status: 409, message: expect.stringContaining('选择直连') });
+    expect(envs).toEqual([]);
+    expect(runTest).not.toHaveBeenCalled();
+
+    ready = true;
+    expect(acc.verifySource(id)).toBe(true);
+    await acc.triggerRefresh(id);
+    expect(envs.length).toBeGreaterThan(0);
+    expect(await acc.testAccount(id)).toMatchObject({ ok: true });
+  });
+
   it('复制本机登录：立即完成、复制凭据不改本机文件、判重、探测在隔离 home 里起进程且不泄露令牌', async () => {
     const { acc, local, store, envs } = await setup();
     expect(acc.list().localImport).toEqual({ available: false, nickname: null, added: false });

@@ -21,7 +21,7 @@ interface RefreshSource {
   captureAccount?(id: string): () => boolean;
   observeLocalLogin?(id: string, generation: number, signal: AbortSignal): Promise<void>;
   supportsSnapshotRefresh(id: string): boolean;
-  refreshSnapshot(id: string, generation: number, signal: AbortSignal): Promise<boolean>;
+  refreshSnapshot(id: string, generation: number, signal: AbortSignal, manual?: boolean): Promise<boolean>;
   isLoggingIn(id: string): boolean;
 }
 
@@ -326,7 +326,11 @@ export class AccountService implements AccountSnapshots {
       }
       const source = sources[family];
       if (!source.supportsSnapshotRefresh(id)) return observed;
-      if (!current() || !await source.refreshSnapshot(id, generation, signal)) return false;
+      if (!current()) return false;
+      if (!await source.refreshSnapshot(id, generation, signal, manual)) {
+        // 与上面的 Claude 一致：没配置网络或虚拟机没运行时取不到，不算失败
+        return !manual && family === 'agy' && isIsolatedDir(row.dir, 'agy');
+      }
       const saved = current()?.observation;
       return !!saved && (observed || saved.login.checkedAt !== o.login.checkedAt || saved.quota.checkedAt !== o.quota.checkedAt
         || saved.credits?.checkedAt !== o.credits?.checkedAt);
@@ -649,8 +653,8 @@ export class AccountService implements AccountSnapshots {
   private protection(row: Readonly<AccountRecord>): PurgeProtection {
     const { family, id, dir } = row;
     const key = { family, id };
-    const isolated = family === 'claude' && isIsolatedDir(dir, 'claude');
-    const root = isolated ? isolatedAccountsRoot('claude') : roots[family]();
+    const isolated = (family === 'claude' || family === 'agy') && isIsolatedDir(dir, family);
+    const root = isolated ? isolatedAccountsRoot(family) : roots[family]();
     const ownsDirectory = !!dir && pathKey(normalizeDir(dir)) === pathKey(normalizeDir(path.join(root, id)));
     const kiro = family === 'claude' && row.api?.kind === 'kiro';
     const buddy = family === 'codebuddy' || row.api?.kind === 'codebuddy';
@@ -661,7 +665,7 @@ export class AccountService implements AccountSnapshots {
       (!row.api && process.platform === 'darwin') || fs.lstatSync(subagentAccountDir(id), { throwIfNoEntry: false })
       || fs.lstatSync(path.join(kirocliHomeRoot(), id), { throwIfNoEntry: false })
     ));
-    const protectedDirs = [path.dirname(localCredFile()), ...(isolated ? [accountsRoot(), baseClaudeHome()] : [])];
+    const protectedDirs = [path.dirname(localCredFile()), ...(isolated ? [accountsRoot(), baseClaudeHome(), agyAccountsRoot()] : [])];
     return {
       root, protectedDirs, ownsDirectory,
       shared: id === 'default' || id === 'shared',

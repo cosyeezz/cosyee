@@ -104,15 +104,15 @@ export function subagentUnavailableReason(
   vmMode: boolean,
   envReason: string | undefined,
 ): string | undefined {
-  return vmMode && id === 'claude' ? undefined : envReason;
+  return vmMode && (id === 'claude' || id === 'agy') ? undefined : envReason;
 }
 
-/** 虚拟机模式下子代理展示候选只保留独立目录的 Claude 账号。 */
+/** 虚拟机模式下子代理展示候选里的 Claude、Agy 只保留独立目录的账号。 */
 export function filterSubagentAccountsForMode(
   accounts: SubagentAccountOption[],
   vmMode: boolean,
-  isIsolatedClaude: (id: string) => boolean,
+  isIsolated: (id: string, type: 'claude' | 'agy') => boolean,
 ): SubagentAccountOption[] {
   if (!vmMode) return accounts;
-  return accounts.filter(a => a.backend !== 'claude' || isIsolatedClaude(a.id));
+  return accounts.filter(a => (a.backend !== 'claude' && a.backend !== 'agy') || isIsolated(a.id, a.backend));
 }

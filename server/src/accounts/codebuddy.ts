@@ -179,6 +179,8 @@ interface LoginJob {
 
 export interface CodeBuddyAccountsDeps {
   store: StateStore;
+  /** 虚拟机模式下账号选了直连才为 true；没给就不限制。登录不受它限制，否则账号没法添加 */
+  networkReady?: (accountId: string) => boolean;
   occupied?: (id: string) => boolean;
   running?: (accountId: string) => number;
   stopAccount?: (accountId: string, force?: boolean) => boolean;
@@ -443,7 +445,7 @@ export class CodeBuddyAccounts {
   }
 
   verifySource(id: string, uid?: string): boolean {
-    if (this.disposed || id === 'default' || !ACCOUNT_ID_RE.test(id) || this.isLoggingIn(id)) return false;
+    if (this.disposed || id === 'default' || !ACCOUNT_ID_RE.test(id) || this.isLoggingIn(id) || !this.networkReady(id)) return false;
     const key = { family: 'codebuddy' as const, id };
     try {
       assertAccountAvailable(this.db, key);
@@ -807,8 +809,12 @@ export class CodeBuddyAccounts {
     return this.now() - c.at >= ttl;
   }
 
+  private networkReady(id: string): boolean {
+    return this.deps.networkReady?.(id) !== false;
+  }
+
   supportsSnapshotRefresh(id: string): boolean {
-    return !this.disposed && !!this.find(id) && this.installed() && !this.deps.store.isAccountDisabled('codebuddy', id);
+    return !this.disposed && this.networkReady(id) && !!this.find(id) && this.installed() && !this.deps.store.isAccountDisabled('codebuddy', id);
   }
 
   async triggerRefresh(id: string): Promise<void> {
@@ -1367,6 +1373,7 @@ export class CodeBuddyAccounts {
   testAccount(id: string): Promise<AccountTestResult> {
     const a = this.find(id);
     if (!a) return Promise.reject(new HttpError(404, '账号不存在'));
+    if (!this.networkReady(id)) return Promise.reject(new HttpError(409, '请先到「虚拟机与网络」给这个账号选择直连'));
     const binPath = this.resolveFn();
     if (!binPath) return Promise.reject(new HttpError(503, '没有安装 CodeBuddy Code'));
     const existing = this.testing.get(id);

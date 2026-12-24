@@ -27,6 +27,8 @@ export interface MigrateSessionOptions {
   cwd: string;
   fromAccountId: string;
   toAccountId: string;
+  /** 两个账号所在的根目录，默认本机登录的账号根 */
+  root?: string;
 }
 
 export type MigrateSessionResult = { ok: true; sessionId: string } | { ok: false; reason: string };
@@ -39,8 +41,8 @@ function safeLstat(p: string): fs.Stats | null {
   }
 }
 
-function accountDir(accountId: string): string {
-  return path.join(path.resolve(agyAccountsRoot()), accountId);
+function accountDir(accountId: string, root = agyAccountsRoot()): string {
+  return path.join(path.resolve(root), accountId);
 }
 
 /** 将源账号 conversation_summaries.db 中该会话的摘要行同步到目标账号，并将 app_data_dir 改写为目标账号 id */
@@ -113,8 +115,8 @@ export async function migrateSession(o: MigrateSessionOptions): Promise<MigrateS
     return { ok: false, reason: '非法的账号 ID' };
   }
 
-  const fromDir = accountDir(fromAccountId);
-  const toDir = accountDir(toAccountId);
+  const fromDir = accountDir(fromAccountId, o.root);
+  const toDir = accountDir(toAccountId, o.root);
   const srcConvDir = path.join(fromDir, 'conversations');
   const srcDb = path.join(srcConvDir, `${sessionId}.db`);
   const srcDbSt = safeLstat(srcDb);

@@ -57,7 +57,7 @@ function emptyDirectory(dir: string) {
 function checkNewInstall(stateFile: string, database: string, groupsFile: string | null) {
   check(groupsFile === null || !present(groupsFile));
   const roots = new Set([
-    accountsRoot(), isolatedAccountsRoot('claude'), agyAccountsRoot(), codexAccountsRoot(), codebuddyAccountsRoot(),
+    accountsRoot(), isolatedAccountsRoot('claude'), isolatedAccountsRoot('agy'), agyAccountsRoot(), codexAccountsRoot(), codebuddyAccountsRoot(),
     dshAccountsRoot(), piAccountsRoot(), subagentAccountsRoot(), kirocliHomeRoot(),
   ]);
   const dir = path.dirname(stateFile);
@@ -74,7 +74,7 @@ function checkNewInstall(stateFile: string, database: string, groupsFile: string
         const name = pathKey(entry.name);
         check(!names.some(base => name === base || name.startsWith(base + '.') || name.startsWith(base + '-') || name === base + '~'));
         if (localRoots.has(name)) roots.add(path.join(dir, entry.name));
-        else if (name === 'engine-isolated') roots.add(path.join(dir, entry.name, 'accounts', 'claude'));
+        else if (name === 'engine-isolated') for (const type of ['claude', 'agy']) roots.add(path.join(dir, entry.name, 'accounts', type));
       }
     } finally {
       handle.closeSync();

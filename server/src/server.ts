@@ -36,7 +36,10 @@ import { AddressService } from './address/index.js';
 import { DshAccounts } from './accounts/dsh.js';
 import { CodexAccounts } from './accounts/codex.js';
 import { PiAccounts } from './accounts/pi.js';
-import { Accounts, DEFAULT_ID } from './accounts/index.js';
+import { Accounts, DEFAULT_ID, type VmLogin } from './accounts/index.js';
+import { AGY_TEST_PROMPT, pickAgyTestModel } from './accounts/agy-reset-probe.js';
+import { AGY_GUEST_INSTALL } from './engine/host/virtualPlacement.js';
+import type { LoginProfileType } from './egress/loginProfile.js';
 import { isIsolatedDir } from './accounts/isolated.js';
 import { claudeCliInstalledForSubagents, filterSubagentAccountsForMode, subagentUnavailableReason } from './accounts/subagent-accounts.js';
 import { isLegacyKiro } from './accounts/api-config.js';
@@ -174,8 +177,8 @@ import { ToolProfiles } from './toolProfiles.js';
 import { ToolStatsStore } from './toolStats.js';
 import { CompactStatsStore } from './compactStats.js';
 import { DotState } from './state.js';
-import { UsageProvider, fetchUsage, fetchAgyUsage, parseCodexUsage, fetchIsolatedClaudeQuota, type VmClaudeQuotaBridge } from './usage.js';
-import { CliModelProbes, CliModelsDisk, CliModelsProvider, fetchCliModels, fetchIsolatedClaudeModels, type FetchedModels, type VmClaudeModelsBridge } from './cliModels.js';
+import { UsageProvider, agyQuotaToUsage, fetchUsage, fetchAgyUsage, fetchVmQuota, parseCodexUsage, fetchIsolatedClaudeQuota, quotaInfoToAgy, type VmQuotaBridge } from './usage.js';
+import { CliModelProbes, CliModelsDisk, CliModelsProvider, fetchCliModels, fetchIsolatedClaudeModels, fetchVmModels, type FetchedModels, type VmModelsBridge } from './cliModels.js';
 import { HttpError, MAX_PLAN_SESSIONS, StateStore, Workspaces } from './workspaces.js';
 import { setDelegateTuning } from './delegate/tuning.js';
 import { Speech } from './speech/index.js';
@@ -187,7 +190,7 @@ import { setUserAssetsRoot, syncStartupAssets } from './evolve/userAssets.js';
 import { setWorkspaceSource } from './evolve/roots.js';
 import { EvolveService } from './evolve/service.js';
 import { createClaudeOneShot, type OneShotModelFn, type ClaudeOneShotDeps } from './evolve/triggerEval.js';
-import { createEngineRunnerFactory, runVmClaudeTest, type TranslateRunnerFactory, type TextRouteStep } from './engine/host/oneshotRunner.js';
+import { createEngineRunnerFactory, runVmAccountTest, type TranslateRunnerFactory, type TextRouteStep, type VmAccountTestDeps } from './engine/host/oneshotRunner.js';
 import { createScheduledAgent } from './engine/host/automation.js';
 import { createLegacySessionPort } from './engine/host/legacySession.js';
 import { createLegacyAgent } from './scheduler/legacySession.js';
@@ -570,7 +573,8 @@ async function assembleServer(
   // CLI 预读可能在账号经理装配前完成。账号自身的 onChanged 不接入环境探测。
   let syncCli: ((id: DelegateBackendId, updated?: boolean) => void) | undefined;
   let syncCodexProtocol: (() => void) | undefined;
-  const agyCli = new AgyCli({ pool: acpPool, onChanged: () => syncCli?.('agy') });
+  const vmMode = !!owned?.browser;
+  const agyCli = new AgyCli({ pool: acpPool, guestVersion: () => vmMode ? AGY_GUEST_INSTALL.version : null, onChanged: () => syncCli?.('agy') });
   const agyBackend = new AgyBackend({
     pool: acpPool,
     accounts: {
@@ -914,7 +918,6 @@ async function assembleServer(
   transfer.start();
   // 只有纳入成长（growth/config.json）且开关开启的 skill 才有页脚，内容按其上报点声明渲染
   const evolveFooterFor = (fullSkill: string): string | undefined => evolve.growthFooter(`skill:${fullSkill}`);
-  const vmMode = !!owned?.browser;
   const browserInstall = new BrowserInstall({ rootDir: () => path.join(dataHome(), 'agent-browser') });
   const officesRoot = () => path.join(dataHome(), 'offices');
   const toolkitRoot = () => path.join(dataHome(), 'toolkit');
@@ -967,7 +970,10 @@ async function assembleServer(
       renderSafely('toolkit', () =>
         ensureToolkitPlugin({ pluginDir, evolveFooter: evolveFooterFor('cosyee:toolkit') }),
       );
-      renderSafely('delegate-probe', () => ensureDelegateProbePlugin({ pluginDir, evolveFooter: evolveFooterFor('cosyee:delegate-probe') }));
+      // 这个 skill 会从本机启动各家命令行，虚拟机模式下不提供
+      renderSafely('delegate-probe', () => vmMode
+        ? fs.rmSync(path.join(pluginDir, 'skills', 'delegate-probe'), { recursive: true, force: true })
+        : void ensureDelegateProbePlugin({ pluginDir, evolveFooter: evolveFooterFor('cosyee:delegate-probe') }));
       renderSafely('ui-design', () => ensureUiDesignPlugin({ pluginDir, evolveFooter: evolveFooterFor('cosyee:ui-design') }));
       renderSafely('sketch', () => ensureSketchPlugin({ pluginDir, evolveFooter: evolveFooterFor('cosyee:sketch') }));
       renderSafely('builtin-skill-creator', () =>
@@ -1299,7 +1305,10 @@ async function assembleServer(
       rows.push({ ref: { machine: 'local', type: 'claude', accountId: a.id }, label: a.label || a.name || (a.isDefault ? '默认账号' : a.id),
         groupLabel: 'Claude', icon: 'claude', state: 'unknown', isDefault: a.isDefault, ...(unsupported && { unsupported }) });
     }
-    waiting('agy', 'Agy', (agyAccounts?.list({ probe: false }).list ?? []).map(a => ({ id: a.id, label: a.label || a.email || a.id })));
+    for (const a of agyAccounts?.list({ probe: false }).list ?? []) {
+      rows.push({ ref: { machine: 'local', type: 'agy', accountId: a.id }, label: a.label || a.email || a.id, groupLabel: 'Agy', icon: 'agy',
+        state: 'unknown', isDefault: a.isDefault, ...(!agyAccounts?.accountFor(a.id) && { unsupported: '请重新添加账号，在虚拟机里登录' }) });
+    }
     const hostOnly = (type: string, groupLabel: string, list: { id: string; label: string; isDefault?: boolean }[]) => {
       for (const a of list) {
         rows.push({ ref: { machine: 'local', type, accountId: a.id }, label: a.label, groupLabel, icon: type,
@@ -1348,7 +1357,7 @@ async function assembleServer(
       },
       installed: type => {
         if (!isDelegateBackendId(type)) return { available: false, reason: '引擎未注册' };
-        if (vmMode && type === 'claude') return { available: true };
+        if (vmMode && (type === 'claude' || type === 'agy')) return { available: true };
         cliWatch.check(type);
         const { installed, version, unavailableReason } = environment[type];
         return { available: installed && !unavailableReason, reason: unavailableReason, cliVersion: version ?? undefined };
@@ -1440,6 +1449,7 @@ async function assembleServer(
     },
     agyModels: async (id, refresh) => {
       const account = id ? agyAccounts?.accountFor(id) : agyAccounts?.activeAccount();
+      if (vmMode) return account ? (await vmAgyModels(account.id)).map(m => ({ id: m.id, name: m.label, efforts: m.efforts })) : [];
       const binPath = resolveAgy();
       if (!account || !binPath) return [];
       if (refresh || !acpPool.cachedModels(binPath, account.id)) {
@@ -1905,13 +1915,18 @@ async function assembleServer(
     return p;
   };
   const vmRunning = async () => (await owned?.vm.status().catch(() => null))?.state === 'running';
-  const vmClaudeBridge: (VmClaudeQuotaBridge & VmClaudeModelsBridge) | undefined = vmMode && placement && dual ? {
+  const vmBridge: (VmQuotaBridge & VmModelsBridge) | undefined = vmMode && placement && dual ? {
     namespaceOf: ref => placement.routing.bindings.namespaceOf(ref),
     egressInfo: ref => placement.routing.bindings.info(ref),
     vmRunning,
-    quota: async ref => (await dual.local.registry.get('claude')).quota(ref),
-    models: async ref => (await dual.local.registry.get('claude')).models({ account: ref }),
+    quota: async ref => (await dual.local.registry.get(ref.type)).quota(ref),
+    models: async ref => (await dual.local.registry.get(ref.type)).models({ account: ref }),
   } : undefined;
+  const vmAgyModels = async (id: string) => await fetchVmModels(vmBridge, 'agy', id) ?? [];
+  const vmAgyQuota = async (id: string, signal?: AbortSignal, manual = false) =>
+    quotaInfoToAgy(await fetchVmQuota(vmBridge, 'agy', id, manual, signal));
+  // 用户手动刷新的额度可以拉起空闲的网络，后台刷新不行
+  const manualAgyUsage = new Set<string>();
   const activeAccount = () => accounts ? { id: accounts.activeId(), dir: accounts.activeDir() } : { id: DEFAULT_ID, dir: null };
   const account = {
     get: () => {
@@ -1978,9 +1993,14 @@ async function assembleServer(
         if (!account) return Promise.resolve(null);
         const p: UsageProvider = providerFor(usages, d => new UsageProvider({
           fetchWithInvalidation: invalidate => accountSnapshots.directUsage(
-            { family: 'agy', id: account.id }, d, signal => fetchAgyUsage(d, signal), info => info, invalidateOriginal(p, invalidate),
+            { family: 'agy', id: account.id }, d, async signal => {
+              if (!vmMode) return fetchAgyUsage(d, signal);
+              const quota = await vmAgyQuota(account.id, signal, manualAgyUsage.delete(account.id));
+              return quota && agyQuotaToUsage(quota);
+            }, info => info, invalidateOriginal(p, invalidate),
           ),
         }), 'agy:' + account.id, account.dir);
+        if (vmMode && (mode === true || mode === 'refresh')) manualAgyUsage.add(account.id);
         return mode === 'turn' ? p.afterTurn() : p.get(mode === true || mode === 'refresh');
       }
       // account 优先（账号菜单里逐个账号看额度）：必须是已存在的账号，各账号各自缓存
@@ -2027,7 +2047,7 @@ async function assembleServer(
       if (isIsolatedDir(a.dir, 'claude')) {
         return providerFor(modelLists, () => new CliModelsProvider({
           id: a.id,
-          fetcher: () => fetchIsolatedClaudeModels(vmClaudeBridge, a.id),
+          fetcher: () => fetchIsolatedClaudeModels(vmBridge, a.id),
           disk: modelsDisk,
         }), a.id, a.dir).get(refresh);
       }
@@ -2086,30 +2106,35 @@ async function assembleServer(
   const claudeRunning = (id?: string) => id === undefined
     ? acpPools.claude.reduce((n, pool) => n + pool.runningCount(), mainCount('claude') + claudeDelegates())
     : running({ family: 'claude', id });
+  // 登录页的真实地址只经虚拟机浏览器打开，返回给界面的是本实例的地址
+  const vmLoginPage = (type: LoginProfileType): VmLogin['page'] => ({ accountId, label, loginId, page }) => ({
+    url: loginPagePath(loginId),
+    end: vmBrowser ? vmBrowser.beginLogin(type, accountId, label, loginId, page) : async () => {},
+  });
+  const vmLoginReady = (type: string) => (id: string) =>
+    !!placement?.routing.bindings.namespaceOf({ machine: 'local', type, accountId: id });
+  const vmTestDeps: VmAccountTestDeps | undefined = vmMode && placement && dual ? {
+    namespaceOf: ref => placement.routing.bindings.namespaceOf(ref),
+    vmRunning,
+    factory: accountId => createEngineRunnerFactory({
+      registry: dual.local.registry,
+      cwd: translateCwd,
+      candidates: () => [accountId],
+      executionGeneration: (backend, id) => executionGeneration(backend as DelegateBackendId, id),
+      cliInstalled: b => b === 'claude' || b === 'agy' ? true : undefined,
+      accountKind: (b, id) => isDelegateBackendId(b) ? textAccountKind(b, id) : undefined,
+    }),
+  } : undefined;
   accounts = new Accounts({
     store,
     isolated: vmMode,
     vmLogin: vmMode ? {
-      ready: id => !!placement?.routing.bindings.namespaceOf({ machine: 'local', type: 'claude', accountId: id }),
+      ready: vmLoginReady('claude'),
       start: (id, signal) => dual!.local.claudeLogin.start(id, signal),
       profile: id => dual!.local.claudeLogin.profile(id),
-      page: ({ accountId, label, loginId, page }) => ({
-        url: loginPagePath(loginId),
-        end: vmBrowser ? vmBrowser.beginLogin('claude', accountId, label, loginId, page) : async () => {},
-      }),
+      page: vmLoginPage('claude'),
     } : undefined,
-    vmTestAccount: vmMode && placement && dual ? (testOpts) => runVmClaudeTest({
-      namespaceOf: ref => placement.routing.bindings.namespaceOf(ref),
-      vmRunning,
-      factory: accountId => createEngineRunnerFactory({
-        registry: dual.local.registry,
-        cwd: translateCwd,
-        candidates: () => [accountId],
-        executionGeneration: (backend, id) => executionGeneration(backend as DelegateBackendId, id),
-        cliInstalled: b => b === 'claude' ? true : undefined,
-        accountKind: (b, id) => isDelegateBackendId(b) ? textAccountKind(b, id) : undefined,
-      }),
-    }, testOpts) : undefined,
+    vmTestAccount: vmTestDeps && (o => runVmAccountTest(vmTestDeps, { ...o, type: 'claude' })),
     running: claudeRunning,
     processes: (id) => !id ? 0 : mainCount('claude', id, true) + claudeDelegates(id)
       + acpPools.claude.reduce((n, pool) => n + Number(pool.hasAccountProcess(id)), 0),
@@ -2241,6 +2266,17 @@ async function assembleServer(
   process.once('exit', onExitProxy);
   agyAccounts = new AgyAccounts({
     store,
+    isolated: vmMode,
+    vmLogin: vmMode && dual?.local.agyLogin ? {
+      ready: vmLoginReady('agy'),
+      start: (id, signal) => dual!.local.agyLogin!(id, signal),
+      page: vmLoginPage('agy'),
+    } : undefined,
+    vmQuota: vmMode ? vmAgyQuota : undefined,
+    vmTest: vmTestDeps && (async (id, timeoutMs) => runVmAccountTest(vmTestDeps, {
+      type: 'agy', id, timeoutMs, prompt: AGY_TEST_PROMPT,
+      model: pickAgyTestModel((await vmAgyModels(id)).map(m => ({ id: m.id, name: m.label }))),
+    })),
     running: (id) => running({ family: 'agy', id }),
     ...externalOccupancy('agy'),
     // 只有已捕获 Agy 原身份的池可提供额度来源；目录保护仍覆盖全部四池。
@@ -2266,8 +2302,12 @@ async function assembleServer(
     onChanged: () => { notifyProjection?.(['codex']); notifyCodexChanged(); },
   });
   codexAccounts.init();
+  // 只能直连的两种类型：没选直连之前，本机不替它们查额度、测试或签到
+  const directReady = (type: 'codebuddy' | 'dsh') => vmMode
+    ? (id: string) => placement?.routing?.bindings.namespaceOf({ machine: 'local', type, accountId: id }) === null : undefined;
   codebuddyAccounts = new CodeBuddyAccounts({
     store,
+    networkReady: directReady('codebuddy'),
     running: (id) => running({ family: 'codebuddy', id }),
     ...externalOccupancy('codebuddy'),
     stopAccount: (id, force) => acpPools.codebuddy.every(pool => pool.stopAccount(id, force)),
@@ -2325,6 +2365,7 @@ async function assembleServer(
       } catch { return undefined; }
     },
     listAccounts: () => codebuddyAccounts?.listRaw() ?? [],
+    networkReady: directReady('codebuddy'),
     file: path.join(opts.stateFile ? path.dirname(opts.stateFile) : cosyeeHome(), 'checkin.json'),
   });
   const vault = new VaultService({
@@ -2424,6 +2465,7 @@ async function assembleServer(
   });
   dshAccounts = new DshAccounts({
     store,
+    networkReady: directReady('dsh'),
     running: (id) => running({ family: 'dsh', id }),
     ...externalOccupancy('dsh'),
     stopAccount: (id, force) => acpPools.dsh.every(pool => pool.stopAccount(id, force)),
@@ -2555,7 +2597,7 @@ async function assembleServer(
     running,
     occupied,
     usage: (id, dir, signal, manual = false) => isIsolatedDir(dir, 'claude')
-      ? fetchIsolatedClaudeQuota(vmClaudeBridge, id, manual, signal)
+      ? fetchIsolatedClaudeQuota(vmBridge, id, manual, signal)
       : vmMode ? Promise.resolve(null) : fetchUsage(dir, signal),
     balance: async (id, dir, signal) => {
       // 旧 balance() 还会枚举全部凭据同步邮箱。这里只用同一 Admin 单账号余额入口，不启动服务。
@@ -2588,7 +2630,7 @@ async function assembleServer(
   publicAccounts = () => filterSubagentAccountsForMode(
     accountSnapshots.subagentAccounts(environment.kirocli.installed),
     vmMode,
-    id => isIsolatedDir(accounts.dirFor(id), 'claude'),
+    (id, type) => type === 'agy' ? !!agyAccounts?.accountFor(id) : isIsolatedDir(accounts.dirFor(id), 'claude'),
   );
   const previews = new Previews();
   const pricing = opts.pricing ?? new PricingService({ file: path.join(opts.stateFile ? path.dirname(opts.stateFile) : cosyeeHome(), 'pricing.json') });

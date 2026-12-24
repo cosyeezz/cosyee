@@ -27,7 +27,7 @@ export function createResourceResolver(bind: (r: ResourceRequest) => LocalResour
   function context(r: ResourceRequest) {
     const isolated = r.kind === 'automation' || r.kind === 'oneshot';
     const worker = (r.kind === 'delegate' || isolated) && isDelegateBackendId(r.type);
-    if (r.paths && !worker && !(r.kind === 'chat' && ['codex', 'pi', 'claude'].includes(r.type))) throw fault('UNSUPPORTED', '不支持跨机资源');
+    if (r.paths && !worker && !(r.kind === 'chat' && ['codex', 'pi', 'claude', 'agy', 'kirocli'].includes(r.type))) throw fault('UNSUPPORTED', '不支持跨机资源');
     const local = bind(r);
     const tools = local.policy.tools ?? {};
     const removed = new Set(local.policy.mcp?.remove);

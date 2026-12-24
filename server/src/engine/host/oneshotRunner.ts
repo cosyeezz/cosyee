@@ -679,22 +679,22 @@ export function createEngineRunnerFactory(deps: EngineRunnerFactoryOptions): Eng
 /** 别名：语义更完整的工厂名；两者是同一个函数 */
 export const createEngineTranslateRunnerFactory = createEngineRunnerFactory;
 
-export interface VmClaudeTestDeps {
+export interface VmAccountTestDeps {
   namespaceOf(ref: AccountRef): string | null | undefined;
   vmRunning(): Promise<boolean>;
   factory(accountId: string): TranslateRunnerFactory;
   now?: () => number;
 }
 
-/** 独立 Claude 账号的虚拟机连通性测试：复用到虚拟机的一次性文本链路，绝不回落本机。 */
-export async function runVmClaudeTest(
-  deps: VmClaudeTestDeps,
-  opts: { id: string; model: string | null; prompt: string; timeoutMs: number },
+/** 独立账号的虚拟机连通性测试：复用到虚拟机的一次性文本链路，绝不回落本机。 */
+export async function runVmAccountTest(
+  deps: VmAccountTestDeps,
+  opts: { type: 'claude' | 'agy'; id: string; model: string | null; prompt: string; timeoutMs: number },
 ): Promise<AccountTestResult> {
   const now = deps.now ?? Date.now;
   const startMs = now();
   const model = opts.model ?? '';
-  const ref: AccountRef = { machine: 'local', type: 'claude', accountId: opts.id };
+  const ref: AccountRef = { machine: 'local', type: opts.type, accountId: opts.id };
   if (!deps.namespaceOf(ref)) {
     return { ok: false, model, ms: Math.max(0, now() - startMs), error: '请先到“虚拟机与网络”为该账号选择网络' };
   }
@@ -706,7 +706,7 @@ export async function runVmClaudeTest(
   const timer = setTimeout(() => ac.abort(), opts.timeoutMs);
   try {
     runner = deps.factory(opts.id).create(
-      { backend: 'claude', group: 'claude', model: opts.model, effort: null },
+      { backend: opts.type, group: opts.type, model: opts.model, effort: null },
       { systemPrompt: 'Reply with OK only.', rawMessage: true },
     );
     const result = await runner.run({ text: opts.prompt, lang: 'en', signal: ac.signal, onDelta: () => {} });

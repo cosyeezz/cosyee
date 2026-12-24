@@ -391,6 +391,10 @@ export class CheckinService {
     }
   }
 
+  private networkReady(id: string): boolean {
+    return this.deps.networkReady?.(id) !== false;
+  }
+
   private findSource(id: string): CheckinAccountSource | undefined {
     return this.listSources().find((a) => a.id === id);
   }
@@ -587,7 +591,7 @@ export class CheckinService {
    * 失败只吞掉，不改签到状态、不触发签到。有更新时返回 true。
    */
   async refreshBalanceThrottled(id: string): Promise<boolean> {
-    if (this.disposed) return false;
+    if (this.disposed || !this.networkReady(id)) return false;
     const acc = this.findSource(id);
     if (!acc) return false;
     const expected = this.balanceGeneration(id);
@@ -806,7 +810,7 @@ export class CheckinService {
   private refreshAccountLocked(id: string): Promise<boolean> {
     const expected = this.balanceGeneration(id);
     return this.withAccountLock(id, async () => {
-      if (this.disposed) return false;
+      if (this.disposed || !this.networkReady(id)) return false;
       const acc = this.findSource(id);
       if (!acc) return false;
       const ts = this.now();
@@ -851,6 +855,7 @@ export class CheckinService {
    */
   async claim(id: string): Promise<CheckinAccountEntry> {
     if (!this.findSource(id)) throw new HttpError(404, '账号不存在');
+    if (!this.networkReady(id)) throw new HttpError(409, '请先到「虚拟机与网络」给这个账号选择直连');
     const expected = this.balanceGeneration(id);
 
     return this.withAccountLock(id, async () => {
@@ -1019,6 +1024,7 @@ export class CheckinService {
 
   /** 账号是否满足今天自动签到的条件 */
   private isEligibleForAuto(acc: CheckinAccountSource, ts: number): boolean {
+    if (!this.networkReady(acc.id)) return false;
     const today = beijingDateKey(ts);
     const rec = this.data.accounts[acc.id];
     const auto = rec?.auto ?? true;

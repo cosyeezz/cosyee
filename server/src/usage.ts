@@ -8,7 +8,7 @@ import { resolveAgy } from './delegate/agy.js';
 // 只下发 limits 里的百分比 / 重置时间 / 模型名，不含账号、花费、使用习惯等其它字段。
 import { execFile, spawn } from 'node:child_process';
 import os from 'node:os';
-import type { AccountRef, EgressInfo, QuotaInfo, UsageInfo, UsageLimit, UsageSeverity } from '@cosyee/shared';
+import type { AccountRef, AgyQuota, EgressInfo, QuotaInfo, UsageInfo, UsageLimit, UsageSeverity } from '@cosyee/shared';
 import { isIsolatedDir } from './accounts/isolated.js';
 import { vmEgress } from './engine/contract.js';
 import { activeConfigDir } from './paths.js';
@@ -100,7 +100,22 @@ export function quotaInfoToUsage(quota: QuotaInfo | null | undefined): UsageInfo
   return limits.length ? { limits, at: quota.asOf } : null;
 }
 
-export interface VmClaudeQuotaBridge {
+/** 引擎层的 QuotaInfo → Antigravity 的分组额度；窗口编号固定是「组名.窗口」。没有有效窗口返回 null */
+export function quotaInfoToAgy(quota: QuotaInfo | null): AgyQuota | null {
+  const groups = new Map<string, AgyQuota['groups'][number]>();
+  for (const w of quota?.windows ?? []) {
+    const cut = w.id.lastIndexOf('.');
+    if (cut < 1 || num(w.usedPercent) === null) continue;
+    const name = w.id.slice(0, cut);
+    const percent = pct(w.usedPercent);
+    const group = groups.get(name) ?? { name, buckets: [] };
+    group.buckets.push({ window: w.id.slice(cut + 1), percent, severity: severity(null, percent), resetsAt: w.resetsAt ?? null });
+    groups.set(name, group);
+  }
+  return quota && groups.size ? { groups: [...groups.values()], at: quota.asOf } : null;
+}
+
+export interface VmQuotaBridge {
   namespaceOf(ref: AccountRef): string | null | undefined;
   egressInfo(ref: AccountRef): EgressInfo;
   vmRunning(): Promise<boolean>;
@@ -108,19 +123,20 @@ export interface VmClaudeQuotaBridge {
 }
 
 /**
- * 独立 Claude 账号的虚拟机额度查询：
+ * 独立账号的虚拟机额度查询：
  * - 没配置网络直接返回 null；
  * - 定时采集（manual=false）只在出口已是 ok 时走虚拟机，绝不为此拉起出口或启动虚拟机；
  * - 主动刷新（manual=true）允许拉起 idle 出口，但虚拟机未运行时仍返回 null。
  */
-export async function fetchIsolatedClaudeQuota(
-  bridge: VmClaudeQuotaBridge | undefined,
+export async function fetchVmQuota(
+  bridge: VmQuotaBridge | undefined,
+  type: 'claude' | 'agy',
   accountId: string,
   manual: boolean,
   signal?: AbortSignal,
-): Promise<UsageInfo | null> {
+): Promise<QuotaInfo | null> {
   if (!bridge || signal?.aborted) return null;
-  const ref: AccountRef = { machine: 'local', type: 'claude', accountId };
+  const ref: AccountRef = { machine: 'local', type, accountId };
   if (!bridge.namespaceOf(ref)) return null;
   const egress = bridge.egressInfo(ref);
   if (!vmEgress(egress)) return null;
@@ -128,10 +144,19 @@ export async function fetchIsolatedClaudeQuota(
   if (!(await bridge.vmRunning())) return null;
   if (signal?.aborted) return null;
   try {
-    return quotaInfoToUsage(await bridge.quota(ref));
+    return await bridge.quota(ref);
   } catch {
     return null;
   }
+}
+
+export async function fetchIsolatedClaudeQuota(
+  bridge: VmQuotaBridge | undefined,
+  accountId: string,
+  manual: boolean,
+  signal?: AbortSignal,
+): Promise<UsageInfo | null> {
+  return quotaInfoToUsage(await fetchVmQuota(bridge, 'claude', accountId, manual, signal));
 }
 
 /** dir：账号的配置目录（null = 默认账号，不传 = 当前账号） */
@@ -392,7 +417,11 @@ export function parseAgyUsage(raw: Json, at = Date.now()): UsageInfo | null {
     })) : [],
   })) } }, at);
   if (!quota) return null;
-  return { at, limits: quota.groups.flatMap(group => group.buckets.map(b => ({
+  return agyQuotaToUsage(quota);
+}
+
+export function agyQuotaToUsage(quota: AgyQuota): UsageInfo {
+  return { at: quota.at, limits: quota.groups.flatMap(group => group.buckets.map(b => ({
     kind: /week|7d/i.test(b.window) ? 'weekly' as const : 'session' as const,
     model: group.name, percent: b.percent, resetsAt: b.resetsAt, severity: b.severity,
   }))) };
@@ -400,7 +429,7 @@ export function parseAgyUsage(raw: Json, at = Date.now()): UsageInfo | null {
 
 // usage 子命令不接受 ACP 的 --gemini-dir / --app-data-dir，隔离 HOME，只复制令牌。
 export async function fetchAgyUsage(dir: string | null, signal?: AbortSignal): Promise<UsageInfo | null> {
-  if (signal?.aborted) return null;
+  if (signal?.aborted || isIsolatedDir(dir, 'agy')) return null;
   const exe = resolveAgy();
   if (!exe || !dir) return null;
   const home = await fs.mkdtemp(path.join(os.tmpdir(), 'cosyee-agy-usage-'));

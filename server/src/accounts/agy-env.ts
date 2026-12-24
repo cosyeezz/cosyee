@@ -6,10 +6,17 @@ import path from 'node:path';
 import { tunedAllowList } from '@cosyee/shared';
 import { cleanEnv } from '../claude/bin.js';
 import { getDelegateTuning } from '../delegate/tuning.js';
+import { HttpError } from '../workspaces.js';
 import { AGY_DELEGATE_SYSTEM_PROMPT } from './agy-prompt.js';
+import { isIsolatedDir } from './isolated.js';
 import { guardFunctions } from './agy-tool-guard-script.js';
 
 export const AGY_DELEGATE_AGENT_NAME = 'delegate';
+
+/** 本机启动 agy 都要从这里取环境变量和参数，独立账号在这里统一拦住 */
+function assertHostAccount(dir: string | null): void {
+  if (isIsolatedDir(dir, 'agy')) throw new HttpError(409, '这个账号只能在虚拟机里使用');
+}
 
 export const AGY_TOOL_GUARD_HOOK_NAME = 'cosyee-delegate-tools';
 export const AGY_TOOL_GUARD_SCRIPT_NAME = 'cosyee-tool-guard.mjs';
@@ -193,6 +200,7 @@ function deleteEnvIgnoreCase(env: NodeJS.ProcessEnv, name: string): void {
  * - dir 非空（Cosyee 里登录的账号）：cleanEnv + AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1（不改 USERPROFILE/HOME）
  */
 export function agyAccountEnv(dir: string | null, base: NodeJS.ProcessEnv = process.env): NodeJS.ProcessEnv {
+  assertHostAccount(dir);
   const env = cleanEnv(base);
   deleteEnvIgnoreCase(env, 'AGY_CLI_FORCE_FILE_TOKEN_STORAGE');
   if (dir !== null) {
@@ -208,6 +216,7 @@ export function agyAccountEnv(dir: string | null, base: NodeJS.ProcessEnv = proc
  */
 export function agyAccountArgs(dir: string | null): string[] {
   if (dir === null) return [];
+  assertHostAccount(dir);
   const abs = path.resolve(dir);
   return ['--gemini-dir', path.dirname(abs), '--app-data-dir', path.basename(abs)];
 }

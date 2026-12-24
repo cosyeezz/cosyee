@@ -2,6 +2,7 @@ import type { DelegateBackendId } from '@cosyee/shared';
 import { piEnvironment, type PiOwner } from './piLaunch.js';
 import { resolveSpawnDirect, withoutDirectScope } from './directScope.js';
 import { spawn } from 'node:child_process';
+import path from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { codexAccountEnv } from '../../accounts/codex-env.js';
 import { isIsolatedDir } from '../../accounts/isolated.js';
@@ -86,6 +87,12 @@ export function localSpawn(o: LocalDualOptions, lookup: (id: string) => LocalDua
     });
     if (acp) {
       if (launch || pi) throw fault('ACCOUNT_UNAVAILABLE', '引擎身份冲突');
+      if (engine === 'agy') {
+        const value = (name: string) => args[args.indexOf(name) + 1] ?? '';
+        if (args.includes('--gemini-dir') && isIsolatedDir(path.join(value('--gemini-dir'), value('--app-data-dir')), 'agy')) {
+          throw fault('ACCOUNT_UNAVAILABLE', '这个账号只能在虚拟机里使用');
+        }
+      }
       if (engine === 'agy' && process.platform === 'win32') command = agyNativeCommand(command);
       env = acpEnvironment(cleanEnv(), options.env);
       if (engine === 'codebuddy') withGatewayDomainEnv(env);

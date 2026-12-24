@@ -114,29 +114,38 @@ export function engineModelsToFetched(raw: readonly EngineModel[] | null | undef
   return out.length ? { models: out, cli: null } : null;
 }
 
-export interface VmClaudeModelsBridge {
+export interface VmModelsBridge {
   namespaceOf(ref: AccountRef): string | null | undefined;
   egressInfo(ref: AccountRef): EgressInfo;
   vmRunning(): Promise<boolean>;
   models(ref: AccountRef): Promise<EngineModel[]>;
 }
 
-/** 独立 Claude 账号的虚拟机模型查询：没配置网络或虚拟机未运行时返回 null，不回落本机。 */
-export async function fetchIsolatedClaudeModels(
-  bridge: VmClaudeModelsBridge | undefined,
+/** 独立账号的虚拟机模型查询：没配置网络或虚拟机未运行时返回 null，不回落本机。 */
+export async function fetchVmModels(
+  bridge: VmModelsBridge | undefined,
+  type: 'claude' | 'agy',
   accountId: string,
-): Promise<FetchedModels | null> {
+): Promise<EngineModel[] | null> {
   if (!bridge) return null;
-  const ref: AccountRef = { machine: 'local', type: 'claude', accountId };
+  const ref: AccountRef = { machine: 'local', type, accountId };
   if (!bridge.namespaceOf(ref)) return null;
   const egress = bridge.egressInfo(ref);
   if (!vmEgress(egress) || (egress.state !== 'ok' && egress.state !== 'idle')) return null;
   if (!(await bridge.vmRunning())) return null;
   try {
-    return engineModelsToFetched(await bridge.models(ref));
+    return await bridge.models(ref);
   } catch {
     return null;
   }
+}
+
+export async function fetchIsolatedClaudeModels(
+  bridge: VmModelsBridge | undefined,
+  accountId: string,
+): Promise<FetchedModels | null> {
+  const models = await fetchVmModels(bridge, 'claude', accountId);
+  return models && engineModelsToFetched(models);
 }
 
 /** dir：账号的配置目录（null = 默认账号） */

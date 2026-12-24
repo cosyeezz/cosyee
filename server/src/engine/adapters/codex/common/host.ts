@@ -3,6 +3,7 @@ import path from 'node:path';
 import { REQUIRED_CAPS, type EngineAccountInfo } from '@cosyee/shared';
 import { fault, type AccountSite, type AdoptedSession, type DriverProcess, type EngineAdapter,
   type GuestInstall, type Placement } from '../../../contract.js';
+import { isIsolatedDir } from '../../../../accounts/isolated.js';
 import { childEnv, siteEnv, type Cli } from './rpc.js';
 import type { Family } from './resources.js';
 
@@ -44,11 +45,11 @@ export interface CliAdapter extends EngineAdapter {
   spawnLogin(placement: LoginPlacement, id: string, mode: LoginMode, signal?: AbortSignal): Promise<DriverProcess>;
 }
 
-type Migrate = (o: { sessionId: string; fromAccountId: string; toAccountId: string; cwd: string }) =>
+type Migrate = (o: { sessionId: string; fromAccountId: string; toAccountId: string; cwd: string; root: string }) =>
   Promise<{ ok: true; sessionId: string } | { ok: false; reason: string }>;
 
 export function createAdapter(type: Family, options: HostOptions, createDriver: EngineAdapter['createDriver'],
-  root: () => string, migrate: Migrate): CliAdapter {
+  root: (dir: string) => string, migrate: Migrate): CliAdapter {
   const codex = type === 'codex';
   const label = codex ? 'Codex' : 'Antigravity';
   const kind = codex ? 'thread' : 'session';
@@ -80,9 +81,15 @@ export function createAdapter(type: Family, options: HostOptions, createDriver: 
 
   async function site(accountId: string, where: 'host' | 'sandbox'): Promise<AccountSite> {
     const local = await directory(accountId);
+    // Codex 两种模式共用账号目录；Antigravity 分开登录，凭据不能带到另一边
+    if (!codex && isIsolatedDir(local, 'agy') !== (where === 'sandbox')) {
+      throw fault('ACCOUNT_UNAVAILABLE', where === 'sandbox' ? '请重新添加账号，在虚拟机里登录' : '这个账号只能在虚拟机里使用');
+    }
     const home = where === 'host' ? local : '/home/engine/.' + type + '-accounts/' + accountId;
     return {
-      home, env: codex ? { CODEX_HOME: home } : { AGY_CLI_FORCE_FILE_TOKEN_STORAGE: '1' },
+      home, env: codex ? { CODEX_HOME: home } : { AGY_CLI_FORCE_FILE_TOKEN_STORAGE: '1',
+        // 虚拟机里的版本固定，不能自己换掉
+        ...(where === 'sandbox' && { AGY_CLI_DISABLE_AUTO_UPDATE: 'true' }) },
       unset: codex ? ['CODEX_HOME', 'CODEX_API_KEY', 'OPENAI_API_KEY', 'OPENAI_BASE_URL'] :
         ['AGY_CLI_FORCE_FILE_TOKEN_STORAGE', 'GOOGLE_API_KEY', 'GEMINI_API_KEY', 'GOOGLE_APPLICATION_CREDENTIALS'],
       mounts: home === local ? [] : [{ host: local, guest: home, mode: 'rw' }],
@@ -142,10 +149,11 @@ export function createAdapter(type: Family, options: HostOptions, createDriver: 
     async migrate({ native, from, to, cwd }) {
       if (native.kind !== kind || !/^[a-zA-Z0-9_-]{1,128}$/.test(native.id)) throw fault('INVALID_ARGUMENT', '原生会话编号无效');
       // 旧迁移函数由账号根推导源和目的地，先核实两端确为登记的托管目录。
+      const base = root(await directory(from));
       for (const id of [from, to]) {
-        if (await directory(id) !== path.resolve(root(), id)) throw fault('UNSUPPORTED', '无法迁移非托管目录');
+        if (await directory(id) !== path.resolve(base, id)) throw fault('UNSUPPORTED', '无法迁移非托管目录');
       }
-      const r = await migrate({ sessionId: native.id, fromAccountId: from, toAccountId: to, cwd });
+      const r = await migrate({ sessionId: native.id, fromAccountId: from, toAccountId: to, cwd, root: base });
       if (!r.ok) throw fault('SESSION_NOT_FOUND', '迁移原生会话失败');
       return { ...native, id: r.sessionId };
     },

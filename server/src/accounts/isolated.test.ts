@@ -361,7 +361,6 @@ describe('独立账号目录（isolated）', () => {
       async function setup(start?: (signal: AbortSignal) => Promise<void>) {
         const child = makeFakeChild();
         let exit!: (code: number | null) => void;
-        const exited = new Promise<{ code: number | null; signal: null }>(r => { exit = code => r({ code, signal: null }); });
         const stop = vi.fn(async () => { exit(null); });
         const end = vi.fn(async () => {});
         const page = vi.fn((_: Parameters<VmLogin['page']>[0]) => ({ url: '/api/accounts/login/x/open', end }));
@@ -369,9 +368,13 @@ describe('独立账号目录（isolated）', () => {
         const spawnLogin = vi.fn(() => makeFakeChild());
         const ready = vi.fn(() => true);
         const { accounts } = await openAccounts({ isolated: true, spawnLogin, vmLogin: { ready, profile, page,
-          start: async (_id, signal) => { await start?.(signal); return { child, pid: 1, exited, stop }; } } });
+          start: async (_id, signal) => {
+            await start?.(signal);
+            const exited = new Promise<{ code: number | null; signal: null }>(r => { exit = code => r({ code, signal: null }); });
+            return { child, pid: 1, exited, stop };
+          } } });
         const id = accounts.createPending({ label: '虚拟机账号' });
-        return { accounts, id, dir: accounts.dirFor(id)!, child, exit, stop, end, page, profile, spawnLogin };
+        return { accounts, id, dir: accounts.dirFor(id)!, child, exit: (code: number | null) => exit(code), stop, end, page, profile, spawnLogin };
       }
 
       it('真实地址只交给登录页，授权码送达，成功后登记展示信息', async () => {
@@ -416,6 +419,27 @@ describe('独立账号目录（isolated）', () => {
         await vi.waitFor(() => expect(t.accounts.getLogin(loginId).status).toBe('failed'));
         expect(fs.readFileSync(path.join(t.dir, '.credentials.json'), 'utf8')).toContain('old-token');
         expect(t.end).toHaveBeenCalledOnce();
+      });
+
+      it('与本机账号同身份不算重复，与另一个虚拟机账号同身份才算', async () => {
+        const base = baseClaudeHome();
+        fs.mkdirSync(base, { recursive: true });
+        fs.writeFileSync(path.join(base, '.credentials.json'), token('host-token'));
+        fs.writeFileSync(path.join(base, '.claude.json'), JSON.stringify({ oauthAccount: { accountUuid: 'iso-uuid', emailAddress: 'iso@example.invalid' } }));
+        const t = await setup();
+        expect(t.accounts.list().list.find(a => a.isDefault)).toMatchObject({ loggedIn: true });
+        const login = async (id: string) => {
+          const calls = t.page.mock.calls.length;
+          const { loginId } = t.accounts.startLogin({ accountId: id });
+          await vi.waitFor(() => expect(t.page.mock.calls.length).toBe(calls + 1));
+          fs.writeFileSync(path.join(t.accounts.dirFor(id)!, '.credentials.json'), token('iso-token'));
+          t.exit(0);
+          await vi.waitFor(() => expect(['done', 'failed']).toContain(t.accounts.getLogin(loginId).status));
+          return t.accounts.getLogin(loginId);
+        };
+        expect(await login(t.id)).toMatchObject({ status: 'done' });
+        const second = t.accounts.createPending({ label: '第二个' });
+        expect(await login(second)).toMatchObject({ status: 'failed', error: '该账号已经添加过了' });
       });
 
       it('虚拟机启动失败时报告原因，不改由本机登录', async () => {

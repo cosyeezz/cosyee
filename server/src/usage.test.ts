@@ -4,7 +4,7 @@ import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { QuotaInfo, UsageInfo } from '@cosyee/shared';
 import { isolatedAccountsRoot } from './accounts/isolated.js';
-import { fetchIsolatedClaudeQuota, fetchUsage, parseUsage, quotaInfoToUsage, UsageProvider, type VmClaudeQuotaBridge } from './usage.js';
+import { fetchIsolatedClaudeQuota, fetchUsage, parseUsage, quotaInfoToUsage, UsageProvider, type VmQuotaBridge } from './usage.js';
 
 const cpSpies = vi.hoisted(() => ({
   spawn: vi.fn(() => { throw new Error('单测禁止启动真实命令'); }),
@@ -534,10 +534,10 @@ describe('独立 Claude 账号额度（隔离守卫与虚拟机桥接）', () =>
       asOf: 5000,
       windows: [{ id: 'five_hour', label: '5h', usedPercent: 30, resetsAt: 9000 }],
     };
-    const makeBridge = (overrides: Partial<VmClaudeQuotaBridge> = {}) => {
+    const makeBridge = (overrides: Partial<VmQuotaBridge> = {}) => {
       const vmRunning = vi.fn(async () => true);
       const quota = vi.fn(async () => sampleQuota);
-      const bridge: VmClaudeQuotaBridge = {
+      const bridge: VmQuotaBridge = {
         namespaceOf: () => 'ns-1',
         egressInfo: () => ({ mode: 'proxy', state: 'ok' }),
         vmRunning,

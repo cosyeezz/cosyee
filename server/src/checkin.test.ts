@@ -605,6 +605,44 @@ describe('CheckinService 自动调度与重启安全', () => {
     expect(svc.nextRun()).toBeNull(); // 今日全部完成
   });
 
+  it('虚拟机模式下没选直连的账号：不查状态和余额、不能手动签到、不进自动队列；选了以后照常', async () => {
+    vi.useFakeTimers();
+    scheduler.startForTest();
+    vi.setSystemTime(bjMs(2026, 12, 1, 7, 30));
+    const ready = new Set(['a2']);
+    const uids: string[] = [];
+    const f = async (input: string | URL | Request, init?: RequestInit) => {
+      uids.push((init?.headers as Record<string, string>)['X-User-Id']!);
+      const url = String(input);
+      if (url === WORKBUDDY_STATUS_URL) return jsonResponse(statusPayload());
+      if (url === WORKBUDDY_CLAIM_URL) return jsonResponse(claimPayload());
+      if (url.includes(BALANCE_URL_PART)) return jsonResponse(balancePayload());
+      return jsonResponse({ code: 0, msg: 'OK', data: { Accounts: [], TotalCount: 0 } });
+    };
+    const accounts = [makeAccountDir('a1'), makeAccountDir('a2')];
+    const svc = track(new CheckinService({
+      listAccounts: () => accounts,
+      networkReady: (id) => ready.has(id),
+      file: path.join(tmp, 'checkin.json'),
+      fetch: f as unknown as typeof fetch,
+      random: () => 0.5,
+      sleep: async () => {},
+    }));
+    svc.start();
+    expect(svc.nextRun()?.accountId).toBe('a2');
+    await expect(svc.claim('a1')).rejects.toMatchObject({ status: 409, message: expect.stringContaining('选择直连') });
+    expect(await svc.refreshBalanceThrottled('a1')).toBe(false);
+    await svc.overview({ refresh: true });
+    await vi.advanceTimersByTimeAsync(6 * 3600_000);
+    expect(uids).toContain('uid-a2');
+    expect(uids).not.toContain('uid-a1');
+    expect(svc.nextRun()).toBeNull();
+
+    ready.add('a1');
+    expect((await svc.claim('a1')).state).toBe('checked');
+    expect(uids).toContain('uid-a1');
+  });
+
   it.each([true, false])('自动流程（已签=%s）：状态查询期间换代不再附带查旧余额，同代正常更新', async (checked) => {
     vi.useFakeTimers();
     scheduler.startForTest();

@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os';
 import { afterEach, describe, expect, it, onTestFinished, vi } from 'vitest';
 import { isolatedAccountsRoot } from '../accounts/isolated.js';
 import { EngineFault } from '../engine/contract.js';
-import { createEngineRunnerFactory, runVmClaudeTest } from '../engine/host/oneshotRunner.js';
+import { createEngineRunnerFactory, runVmAccountTest } from '../engine/host/oneshotRunner.js';
 import { createKit } from '../engine/host/oneshotTestKit.js';
 import { runAuxiliaryText } from './auxiliaryText.js';
 import { createClaudeRunner } from './claudeRunner.js';
@@ -156,7 +156,7 @@ describe('独立 Claude 账号：翻译启动拦截与虚拟机连通性测试',
     expect(spawn).not.toHaveBeenCalled();
   });
 
-  it('runVmClaudeTest：未绑节点 / 虚拟机未运行直接返回中文失败，运行中复用虚拟机一次性文本链路', async () => {
+  it('runVmAccountTest：未绑节点 / 虚拟机未运行直接返回中文失败，运行中复用虚拟机一次性文本链路', async () => {
     const kit = createKit([{ type: 'claude', accounts: [{ id: 'iso1' }] }]);
     onTestFinished(() => kit.dispose());
     kit.plan('claude', 'iso1', ctx => {
@@ -173,31 +173,31 @@ describe('独立 Claude 账号：翻译启动拦截与虚拟机连通性测试',
     }));
 
     // 未绑节点
-    const unbound = await runVmClaudeTest({
+    const unbound = await runVmAccountTest({
       namespaceOf: () => null,
       vmRunning: async () => true,
       factory,
-    }, { id: 'iso1', model: 'haiku', prompt: 'Reply OK', timeoutMs: 5000 });
+    }, { type: 'claude', id: 'iso1', model: 'haiku', prompt: 'Reply OK', timeoutMs: 5000 });
     expect(unbound.ok).toBe(false);
     expect(unbound.error).toContain('选择网络');
     expect(factory).not.toHaveBeenCalled();
 
     // 虚拟机未运行
-    const stopped = await runVmClaudeTest({
+    const stopped = await runVmAccountTest({
       namespaceOf: () => 'ns-1',
       vmRunning: async () => false,
       factory,
-    }, { id: 'iso1', model: 'haiku', prompt: 'Reply OK', timeoutMs: 5000 });
+    }, { type: 'claude', id: 'iso1', model: 'haiku', prompt: 'Reply OK', timeoutMs: 5000 });
     expect(stopped.ok).toBe(false);
     expect(stopped.error).toContain('虚拟机未运行');
     expect(factory).not.toHaveBeenCalled();
 
     // 虚拟机运行中：走引擎一次性链路并返回成功
-    const ok = await runVmClaudeTest({
+    const ok = await runVmAccountTest({
       namespaceOf: () => 'ns-1',
       vmRunning: async () => true,
       factory,
-    }, { id: 'iso1', model: 'haiku', prompt: 'Reply OK', timeoutMs: 5000 });
+    }, { type: 'claude', id: 'iso1', model: 'haiku', prompt: 'Reply OK', timeoutMs: 5000 });
     expect(ok.ok).toBe(true);
     expect(ok.model).toBe('claude-haiku-4-5');
     expect(factory).toHaveBeenCalledTimes(1);

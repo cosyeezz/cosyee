@@ -6,7 +6,7 @@ import { fileURLToPath } from 'node:url';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { ChildProcess } from 'node:child_process';
 import { isolatedAccountsRoot } from './accounts/isolated.js';
-import { CliModelProbes, CliModelsDisk, CliModelsProvider, engineModelsToFetched, fetchCliModels, fetchIsolatedClaudeModels, parseCliModels, type FetchedModels, type VmClaudeModelsBridge } from './cliModels.js';
+import { CliModelProbes, CliModelsDisk, CliModelsProvider, engineModelsToFetched, fetchCliModels, fetchIsolatedClaudeModels, parseCliModels, type FetchedModels, type VmModelsBridge } from './cliModels.js';
 
 const FIX = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../../shared/fixtures');
 
@@ -221,10 +221,10 @@ describe('独立 Claude 账号模型（隔离守卫与虚拟机桥接）', () =>
   });
 
   it('fetchIsolatedClaudeModels：未绑节点或虚拟机未运行返回 null，运行中走虚拟机', async () => {
-    const makeBridge = (overrides: Partial<VmClaudeModelsBridge> = {}) => {
+    const makeBridge = (overrides: Partial<VmModelsBridge> = {}) => {
       const vmRunning = vi.fn(async () => true);
       const models = vi.fn(async () => [{ id: 'sonnet', label: 'Sonnet', efforts: ['medium'] }]);
-      const bridge: VmClaudeModelsBridge = {
+      const bridge: VmModelsBridge = {
         namespaceOf: () => 'ns-1',
         egressInfo: () => ({ mode: 'proxy', state: 'ok' }),
         vmRunning,

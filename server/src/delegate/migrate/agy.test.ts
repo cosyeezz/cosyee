@@ -104,4 +104,17 @@ describe('migrate/agy', () => {
     const r3 = await migrateSession({ sessionId: 'ok-sid', cwd: 'F:/Cosyee', fromAccountId: '../bad', toAccountId: 'accB' });
     expect(r3.ok).toBe(false);
   });
+
+  it('虚拟机账号按独立根迁移，不碰本机账号根', async () => {
+    const sid = '99999999-2222-3333-4444-555555555555';
+    const iso = path.join(root, 'isolated');
+    fs.mkdirSync(path.join(iso, 'accA', 'conversations'), { recursive: true });
+    fs.writeFileSync(path.join(iso, 'accA', 'conversations', `${sid}.db`), 'db');
+    fs.mkdirSync(path.join(iso, 'accB'), { recursive: true });
+    const o = { sessionId: sid, cwd: 'F:/Cosyee', fromAccountId: 'accA', toAccountId: 'accB' };
+    expect(await migrateSession(o)).toMatchObject({ ok: false });
+    expect(await migrateSession({ ...o, root: iso })).toEqual({ ok: true, sessionId: sid });
+    expect(fs.readFileSync(path.join(iso, 'accB', 'conversations', `${sid}.db`), 'utf8')).toBe('db');
+    expect(fs.existsSync(path.join(root, 'accB', 'conversations', `${sid}.db`))).toBe(false);
+  });
 });

@@ -62,6 +62,8 @@ export interface LocalDualRuntime {
     start(accountId: string, signal: AbortSignal): Promise<DriverProcess>;
     profile(accountId: string): Promise<Record<string, unknown> | null>;
   };
+  /** 在账号的执行位置登录 Antigravity，没有接入时不存在 */
+  agyLogin?(accountId: string, signal: AbortSignal): Promise<DriverProcess>;
   open(context: LocalDualContext): Promise<EngineSession>;
   nativeId(sessionId: string): string | undefined;
   /** 在引擎自己的历史里查一组消息是否已写入 */

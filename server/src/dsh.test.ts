@@ -822,6 +822,27 @@ describe('DshAccounts', () => {
     expect(() => installed.acc.startLogin({ method: 'oauth' })).toThrow(/method/);
   });
 
+  it('虚拟机模式下没选直连：能登录，但不查余额、不测试；选了以后照常', async () => {
+    let ready = false;
+    const runTest = vi.fn(async () => ({ ok: true, model: 'm', ms: 1 }));
+    const { acc, store, plat } = await setup({ networkReady: () => ready, runTest });
+    const id = (await acc.startLogin({ method: 'apiKey', apiKey: API_KEY })).accountId!;
+    const { generation } = store.accountDb.get({ family: 'dsh', id })!;
+    const before = plat.calls.length;
+    acc.list({ refresh: true });
+    acc.refreshAfterRun(id);
+    await acc.triggerRefresh(id);
+    expect(await acc.refreshSnapshot(id, generation, new AbortController().signal)).toBe(false);
+    await expect(acc.testAccount(id)).rejects.toMatchObject({ status: 409 });
+    expect(plat.calls.length).toBe(before);
+    expect(runTest).not.toHaveBeenCalled();
+
+    ready = true;
+    await acc.triggerRefresh(id);
+    expect(plat.calls.length).toBeGreaterThan(before);
+    expect(await acc.testAccount(id)).toMatchObject({ ok: true });
+  });
+
   it('API Key：校验、写凭据和元信息、余额、判重、不泄露 key；无效 key 400，网络失败 502', async () => {
     const { acc, store, plat } = await setup();
     await expect(Promise.resolve().then(() => acc.startLogin({ method: 'apiKey', apiKey: '  ' }))).rejects.toMatchObject({ status: 400 });

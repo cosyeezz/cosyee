@@ -139,7 +139,10 @@ it('Codex/Agy VM 登录子进程环境只带账号 site.env/unset，不带宿主
   vi.stubEnv('HTTP_PROXY', 'http://host-proxy:7891');
   vi.stubEnv('GH_TOKEN', 'host-gh');
   vi.stubEnv('GITHUB_TOKEN', 'host-gh2');
-  vi.stubEnv('COSYEE_HOME', 'C:/real-home');
+  const home = path.join(base, 'real-home');
+  const isolated = path.join(home, 'engine-isolated', 'accounts', 'agy', 'acc');
+  await mkdir(isolated, { recursive: true });
+  vi.stubEnv('COSYEE_HOME', home);
   vi.stubEnv('COSYEE_AGENT_TOKEN', 'host-token');
   try {
     const h = codexHarness();
@@ -150,10 +153,14 @@ it('Codex/Agy VM 登录子进程环境只带账号 site.env/unset，不带宿主
     expect(codexEnv.CODEX_HOME).toBe('/home/engine/.codex-accounts/acc');
     h.exited.resolve({ code: 0, signal: null });
 
-    const agy = createAgyAdapter({
-      machine: 'local', accounts: accounts(), cli: { command: 'fake-agy' }, placement: () => h.placement,
+    const agyIn = (d: string) => createAgyAdapter({
+      machine: 'local', accounts: { ...accounts(), accountFor: () => ({ dir: d }) },
+      cli: { command: 'fake-agy' }, placement: () => h.placement,
     });
-    await agy.login!('acc');
+    // 本机登录的账号目录不能带进虚拟机
+    await expect(agyIn(dir).login!('acc')).rejects.toThrow();
+    expect(h.spawn).toHaveBeenCalledTimes(1);
+    await agyIn(isolated).login!('acc');
     const agyEnv = h.spawn.mock.calls[1]![3]!.env!;
     for (const key of ['HTTPS_PROXY', 'HTTP_PROXY', 'GH_TOKEN', 'GITHUB_TOKEN', 'COSYEE_HOME', 'COSYEE_AGENT_TOKEN'])
       expect(Object.hasOwn(agyEnv, key), key).toBe(false);
