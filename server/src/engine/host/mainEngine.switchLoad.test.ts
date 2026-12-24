@@ -25,7 +25,7 @@ import type { LocalDualOptions } from './assemble.js';
 type NativeEngine = 'codex' | 'pi' | 'agy';
 
 interface AccountBehavior {
-  mode?: 'normal' | 'exitOnStart' | 'failLoad' | 'hangLoad' | 'holdLoad' | 'rejectSetModel' | 'hangModels' | 'holdModels';
+  mode?: 'normal' | 'exitOnStart' | 'failLoad' | 'hangLoad' | 'holdLoad' | 'holdFailLoad' | 'rejectSetModel' | 'hangModels' | 'holdModels';
   holdText?: string;
 }
 
@@ -138,6 +138,11 @@ require('readline').createInterface({ input: process.stdin }).on('close', () => 
       trace({ event: 'load', resume: true, sessionId: id, mode: b.mode || 'normal' });
       if (b.mode === 'hangLoad') return;
       if (b.mode === 'failLoad') return fail('simulated thread/resume failure');
+      if (b.mode === 'holdFailLoad') {
+        const iv = setInterval(() => { if (fs.existsSync(traceFile + '.release-load')) { clearInterval(iv); fail('simulated thread/resume failure'); } }, 15);
+        iv.unref();
+        return;
+      }
       if (!findRollout(id)) return fail('thread not found');
       const finish = () => reply({ thread: { id, turns: loadTurns(id) || [] }, model: p.model || 'gpt-5' });
       if (b.mode === 'holdLoad') {
@@ -289,6 +294,11 @@ rl.on('line', line => {
       trace({ event: 'load', resume, sessionId: path.basename(sessionFile), mode: b.mode || 'normal' });
       if (b.mode === 'hangLoad') return;
       if (b.mode === 'failLoad') return fail('simulated pi get_state failure');
+      if (b.mode === 'holdFailLoad') {
+        const iv = setInterval(() => { if (fs.existsSync(traceFile + '.release-load')) { clearInterval(iv); fail('simulated pi get_state failure'); } }, 15);
+        iv.unref();
+        return;
+      }
       const finish = () => { save(); reply({ sessionFile, model, thinkingLevel }); };
       if (b.mode === 'holdLoad') {
         const loadGate = traceFile + '.release-load';
@@ -417,6 +427,16 @@ for await (const line of createInterface({ input: process.stdin })) {
     if (b.mode === 'hangLoad') continue;
     if (b.mode === 'failLoad') {
       send({ id, error: { code: -32000, message: 'simulated agy session/load failure' } });
+      continue;
+    }
+    if (b.mode === 'holdFailLoad') {
+      const failGate = traceFile + '.release-load';
+      const iv = setInterval(() => {
+        if (!fs.existsSync(failGate)) return;
+        clearInterval(iv);
+        send({ id, error: { code: -32000, message: 'simulated agy session/load failure' } });
+      }, 15);
+      iv.unref();
       continue;
     }
     if (!fs.existsSync(convFile(sessionId))) {
@@ -1120,5 +1140,50 @@ describe('换号加载 - 公共场景', () => {
       expect(h.readTrace().filter(t => t.event === 'load').at(-1)).toMatchObject({ account: 'a' });
       expect(pick()).toMatchObject({ account: before.account, bound: before.bound, config: initial });
       expect(h.readTrace().some(t => t.event === 'user' && t.account === 'b')).toBe(false);
+    }, 40_000);
+
+  it.each([['codex', false], ['pi', false], ['agy', true], ['codex', true], ['pi', true], ['agy', false]] as const)(
+    'S17: %s 额度路径=%s 换号同时改模型，加载目标会话期间发消息、随后加载失败：消息不丢，退回后在原账号原模型执行一次', async (engine, quota) => {
+      const initial = DEFAULT_CONFIG[engine];
+      const h = createSwitchHarness(engine);
+      await seedSession(h);
+      const all: Array<{ t: string; items?: Array<{ text?: string; held?: string }> }> = [];
+      const spy = { send: (m: { t: string }) => { all.push(m); } };
+      (h.manager['subs'].get(SID) as Set<unknown>).add(spy);
+      h.setBehavior({ b: { mode: 'holdFailLoad' } });
+      const switching = h.switchAccount('b', { force: true, quota, ...OTHER[engine] });
+      await until(() => h.readTrace().some(t => t.event === 'load' && t.account === 'b'));
+      // Agy 先写新配置再加载：这段时间界面显示的是新模型
+      if (engine === 'agy') await until(() => h.shownConfigs.some(c => c.model === OTHER.agy.model));
+      else expect(h.shownConfigs.some(c => c.model === OTHER[engine].model)).toBe(false);
+      const config = { ...h.configs.get(SID)!, ...(h.shownConfigs.at(-1) ?? {}) };
+      h.manager['sendInternal'](SID, h.cwd, '窗口期消息', config, { msgId: crypto.randomUUID(), mode: 'later', isNew: false });
+      await new Promise(r => setTimeout(r, 150));
+      expect(h.readTrace().filter(t => t.event === 'user' && t.text?.includes('窗口期消息'))).toHaveLength(0);
+
+      h.releaseLoad();
+      const res = await switching;
+      if (engine !== 'agy' || quota) expect(res.ok).toBe(false);
+      if (quota) {
+        // 额度路径换号失败后不自动续跑（与 main 相同，performAccountSwitch 只在非额度路径 resumeSession）：消息暂存，下一次发送时一起执行
+        await new Promise(r => setTimeout(r, 300));
+        expect(h.readTrace().filter(t => t.event === 'user' && t.text?.includes('窗口期消息'))).toHaveLength(0);
+        expect(all.filter(m => m.t === 'queue').at(-1)?.items?.map(i => i.text)).toEqual(['窗口期消息']);
+        h.send('退回后续聊');
+      }
+      await until(() => h.readTrace().some(t => t.event === 'user' && t.text?.includes('窗口期消息')), '窗口期消息未执行', 8000);
+      await h.waitIdle();
+      const users = h.readTrace().filter(t => t.event === 'user' && t.text?.includes('窗口期消息'));
+      expect(users).toHaveLength(1);
+      expect(users[0]).toMatchObject({ account: 'a' });
+      // 执行窗口期消息的原账号进程，在这条消息之前最后设置的模型不能是新模型
+      const trace = h.readTrace();
+      const at = trace.findIndex(t => t.event === 'user' && t.text?.includes('窗口期消息'));
+      expect(at).toBeGreaterThan(0);
+      const lastSet = trace.slice(0, at).filter(t => t.event === 'set_model' && t.account === 'a').at(-1);
+      if (lastSet) expect(lastSet.model?.startsWith(OTHER[engine].model)).toBe(false);
+      expect(h.dual.local.store.get(SID)?.model).toBe(initial.model);
+      expect(h.configs.get(SID)).toMatchObject(initial);
+      expect(h.shownConfigs.at(-1) ?? initial).toMatchObject(initial);
     }, 40_000);
 });
