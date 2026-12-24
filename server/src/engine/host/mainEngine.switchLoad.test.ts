@@ -126,8 +126,8 @@ require('readline').createInterface({ input: process.stdin }).on('close', () => 
     case 'initialize': return reply({ userAgent: 'codex/0.177.1' });
     case 'config/read': return reply({ config: { mcp_servers: {} } });
     case 'account/read': return reply({ account: { type: 'apiKey' } });
-    case 'model/list': return reply({ data: [{ model: 'gpt-5', id: 'gpt-5', isDefault: true, inputModalities: ['text'],
-      supportedReasoningEfforts: ['low', 'medium'], defaultReasoningEffort: 'low' }] });
+    case 'model/list': return reply({ data: ['gpt-5', 'gpt-5-mini'].map(model => ({ model, id: model, isDefault: model === 'gpt-5', inputModalities: ['text'],
+      supportedReasoningEfforts: ['low', 'medium'], defaultReasoningEffort: 'low' })) });
     case 'thread/start': {
       const next = crypto.randomUUID();
       saveTurns(next, []);
@@ -303,7 +303,7 @@ rl.on('line', line => {
       return finish();
     }
     if (msg.type === 'get_available_models') {
-      return reply({ models: [model] });
+      return reply({ models: ['one', 'two'].map(id => ({ ...model, id, name: id })) });
     }
     if (msg.type === 'get_available_thinking_levels') {
       return reply({ levels: ['off', 'low', 'medium', 'high'] });
@@ -614,10 +614,12 @@ function createSwitchHarness(engine: NativeEngine, opts: { timings?: Partial<Run
   manager['cwdOf'].set(SID, cwd);
 
   const errors: string[] = [];
+  const shownConfigs: SessionConfig[] = [];
   const switchEvents: Array<{ state: string; from: string; to: string; error?: string }> = [];
   manager['subs'].set(SID, new Set([{
-    send: (m: { t: string; state?: string; from?: string; to?: string; error?: string; message?: string }) => {
+    send: (m: { t: string; config?: SessionConfig; state?: string; from?: string; to?: string; error?: string; message?: string }) => {
       if (m.t === 'error' && m.message) errors.push(m.message);
+      if (m.t === 'session.config') shownConfigs.push(m.config!);
       if (m.t === 'account-switch') {
         switchEvents.push({ state: m.state!, from: m.from!, to: m.to!, error: m.error });
       }
@@ -679,7 +681,7 @@ function createSwitchHarness(engine: NativeEngine, opts: { timings?: Partial<Run
   };
 
   return {
-    engine, root, cwd, home, manager, dual, engines, configs, gate, switchEvents, errors,
+    engine, root, cwd, home, manager, dual, engines, configs, gate, switchEvents, shownConfigs, errors,
     setBehavior,
     readTrace,
     send,
@@ -984,10 +986,11 @@ describe('换号加载 - 公共场景', () => {
 
     const startedAt = Date.now();
     await h.manager.shutdown(5_000);
-    const res = await switching;
+    // 真实服务此后立即 dispose 关库，换号必须已经退回。
     const settled = Date.now() - startedAt;
     const bound = [h.boundAccount(), h.storeAccount(), h.engines.get(SID)?.nativeId];
     await h.dispose();
+    const res = await switching;
     const elapsed = Date.now() - startedAt;
     const alive = isPidAlive(pid);
     console.log(`S13 manager.shutdown ${settled}ms，合计 dual.dispose ${elapsed}ms，结束时查询进程${alive ? '仍在' : '已退出'}`);
@@ -1075,4 +1078,37 @@ describe('换号加载 - 公共场景', () => {
     expect(h.readTrace().filter(t => t.event === 'load').at(-1)).toMatchObject({ account: 'a', sessionId: nativeId });
     expect(h.dual.local.store.get(SID)?.model).toBe(DEFAULT_CONFIG.agy.model);
   }, 40_000);
+
+  /** 与原来不同的模型和强度 */
+  const OTHER = {
+    codex: { model: 'gpt-5-mini', effort: 'medium' }, pi: { model: 'test/two', effort: 'medium' }, agy: { model: 'gemini-4-carbon', effort: 'low' },
+  } satisfies Record<NativeEngine, SessionConfig>;
+
+  it.each((['codex', 'pi', 'agy'] as const).flatMap(engine => [[engine, '已指定'], [engine, '未指定']] as const))(
+    'S16: %s 原模型%s，换号同时改模型和强度，加载失败后全部退回，原账号可续聊', async (engine, kind) => {
+      const initial = DEFAULT_CONFIG[engine];
+      const h = createSwitchHarness(engine);
+      await seedSession(h);
+      const store = h.dual.local.store;
+      if (kind === '未指定') store.save({ ...store.get(SID)!, model: '', effort: undefined });
+      const pick = () => { const { row, bound, config } = saved(h); return { account: row?.account, native: row?.native, model: row?.model, effort: row?.effort, bound, config }; };
+      const before = pick();
+      expect(before).toMatchObject({ account: { accountId: 'a' }, bound: { accountId: 'a' }, config: initial });
+      if (kind === '未指定') expect([before.model, before.effort]).toEqual(['', undefined]);
+
+      h.setBehavior({ b: { mode: 'failLoad' } });
+      const res = await h.switchAccount('b', { force: true, quota: engine === 'agy', ...OTHER[engine] });
+      expect(res.ok).toBe(false);
+      expect(h.readTrace().some(t => t.event === 'load' && t.account === 'b')).toBe(true);
+      expect(pick()).toEqual(before);
+      // 界面没收到过新值，或最后收到的就是原值
+      expect(h.shownConfigs.at(-1) ?? initial).toMatchObject(initial);
+
+      h.send('退回后续聊');
+      await until(() => h.readTrace().some(t => t.event === 'user' && t.account === 'a' && t.text?.includes('退回后续聊')));
+      await h.waitIdle();
+      expect(h.readTrace().filter(t => t.event === 'load').at(-1)).toMatchObject({ account: 'a' });
+      expect(pick()).toMatchObject({ account: before.account, bound: before.bound, config: initial });
+      expect(h.readTrace().some(t => t.event === 'user' && t.account === 'b')).toBe(false);
+    }, 40_000);
 });

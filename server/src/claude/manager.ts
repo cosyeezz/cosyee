@@ -8748,7 +8748,16 @@ export class Manager {
         j.abortAll();
         this.dots?.setBackground(id, 0, 'delegate');
       }
+      const deadline = Date.now() + timeoutMs;
       await this.stopRunners(timeoutMs);
+      // 进行中的换号会随进程退出而失败，等它把记录和绑定退回原账号，调用方随后就要关库。
+      const switches = [...this.activeAccountSwitches.values()].map(s => s.promise);
+      if (switches.length) {
+        let timer: ReturnType<typeof setTimeout> | undefined;
+        await Promise.race([Promise.all(switches),
+          new Promise(r => { timer = setTimeout(r, Math.max(0, deadline - Date.now())); })]);
+        clearTimeout(timer);
+      }
     } finally {
       if (this.activePurges.size) await Promise.all(this.activePurges);
       // startServer disposes its runtime after this method returns. A late
@@ -9811,7 +9820,8 @@ export class Manager {
     const from = quota ? (quota.phase === 'switching-out' ? quota.originalAccount : quota.target.account)
       : this.runners.get(id)?.accountId ?? prevBound ?? this.sessionAccount(id)?.id;
     if (!from) return Promise.resolve({ ok: false, error: '原账号不可用', code: 410 });
-    const previous = native ? this.configs?.get(id) ?? this.runners.get(id)?.config ?? quota?.originalConfig : undefined;
+    const saved = this.configs?.get(id);
+    const previous = native ? saved ?? this.runners.get(id)?.config ?? quota?.originalConfig : undefined;
     const bind = () => {
       if (native) this.engines!.set(id, { ...this.knownBinding(id)!, accountId: target });
       else this.accounts!.bind(id, target);
@@ -10079,9 +10089,15 @@ export class Manager {
               await this.awaitRunnerExit(id);
               this.engines!.set(id, { ...this.knownBinding(id)!, accountId: from });
               bindWritten = false;
-              if (previous) this.configs?.set(id, previous);
             } else if (prevBound) this.accounts?.bind(id, prevBound);
             else this.accounts?.unbind?.(id);
+            const original = previous ?? saved;
+            const current = this.configs?.get(id);
+            if (original && (current?.model !== original.model || current.effort !== original.effort)) {
+              this.configs?.set(id, original);
+              // 目标账号上的新值可能已经推给界面
+              this.broadcast({ t: 'session.config', sessionId: id, config: original, account: from });
+            }
           } catch { restored = false; }
         }
         if (drainStarted) {
