@@ -111,6 +111,10 @@ process.stdin.on('data', d => {
         else done();
       } else if (r.subtype === 'apply_flag_settings') {
         trace({ flags: r.settings });
+        if (r.settings.env?.CLAUDE_CODE_AUTO_COMPACT_WINDOW === '999999' || r.settings.skillOverrides?.['fail-flag-skill'] === 'off') {
+          send({ type: 'control_response', response: { request_id: m.request_id, subtype: 'error', error: 'apply_flag_settings rejected' } });
+          continue;
+        }
         if (r.settings.effortLevel) effort = r.settings.effortLevel;
         if (r.settings.ultracode !== undefined) ultracode = !!r.settings.ultracode;
         if (r.settings.skillOverrides) skillOverrides = { ...r.settings.skillOverrides };
@@ -134,7 +138,9 @@ process.stdin.on('data', d => {
       } else if (r.subtype === 'get_settings') {
         const resolvedModel = process.env.TEST_CLAUDE_RESOLVED_SETTINGS && model === 'sonnet' ? 'claude-sonnet-4-6' : model;
         const resolvedEffort = process.env.TEST_CLAUDE_RESOLVED_SETTINGS && ultracode ? 'high' : effort;
-        ok({ applied: { model: resolvedModel, effort: resolvedEffort, ultracode, ultracodeAvailable: true }, effective: { skillOverrides } });
+        const external = path.join(cfgDir, 'external.json');
+        const effective = fs.existsSync(external) ? JSON.parse(fs.readFileSync(external, 'utf8')) : { skillOverrides };
+        ok({ applied: { model: resolvedModel, effort: resolvedEffort, ultracode, ultracodeAvailable: true }, effective });
       } else if (r.subtype === 'get_context_usage') {
         const threshold = compactWindow ? compactWindow - 33000 : realCtx.autoCompactThreshold;
         ok({ ...realCtx, autoCompactThreshold: threshold });
@@ -406,6 +412,10 @@ export function settingsFixture(engine: EngineName, initialCfg: SessionConfig) {
   let compactWin: number | null = null;
 
   function boot(): SettingsHost {
+    // 共享技能目录从用户主目录找，必须一起隔离，否则会读写真实的 ~/.agents/skills。
+    vi.stubEnv('HOME', home);
+    vi.stubEnv('USERPROFILE', home);
+    if (path.relative(home, os.homedir()) !== '') throw new Error('主目录没有隔离');
     vi.stubEnv('COSYEE_HOME', stateDir);
     vi.stubEnv('CLAUDE_CONFIG_DIR', claudeDir);
     vi.stubEnv('CODEX_HOME', accDir);
@@ -513,7 +523,7 @@ export function settingsFixture(engine: EngineName, initialCfg: SessionConfig) {
     : [];
 
   return {
-    root, cwd, claudeDir, boot, readTrace, readConfigs,
+    root, cwd, home, claudeDir, boot, readTrace, readConfigs,
     async dispose() {
       await Promise.allSettled(hosts.map(h => h.close()));
       vi.restoreAllMocks();

@@ -57,6 +57,7 @@ export class ClaudeSession implements DriverSession {
   private compacting?: { trigger: 'manual' | 'auto'; operationId?: string };
   private rotating?: Promise<void>;
   private settingsRead = 0;
+  private lastSkillOverrides?: Json;
   private planMode = false;
   private handoffNoted = false;
   private modeRequests = 0;
@@ -79,6 +80,7 @@ export class ClaudeSession implements DriverSession {
       }, proc => {
         if (proc === this.cli) this.end(this.stopping);
       });
+    this.lastSkillOverrides = undefined;
     this.cli = cli;
     this.initTools = undefined;
     this.boot = this.current.defs;
@@ -176,9 +178,28 @@ export class ClaudeSession implements DriverSession {
     return await this.cli.request('mcp_toggle', { serverName, enabled });
   }
 
-  async rawSettings(): Promise<Json | null> {
+  async rawSettings(background = false): Promise<Json | null> {
     if (this.exited) return null;
-    return await this.cli.request('get_settings');
+    // 自动采集只需技能状态，复用就绪/切换回读；主动刷新始终询问当前 CLI。
+    if (background) return { effective: { skillOverrides: this.lastSkillOverrides } };
+    const cli = this.cli, read = this.settingsRead;
+    const result = await cli.request('get_settings');
+    if (cli === this.cli && read === this.settingsRead) this.lastSkillOverrides = result.effective?.skillOverrides;
+    return result;
+  }
+
+  async applyFlagSettings(settings: Json): Promise<Json> {
+    if (this.exited) throw fault('SESSION_CLOSED', 'Claude 会话已关闭');
+    const cli = this.cli, read = ++this.settingsRead;
+    try {
+      return await cli.request('apply_flag_settings', { settings });
+    } catch (error) {
+      this.emit({ kind: 'notice', data: { level: 'warn', message: '运行中同步设置失败，重启会话后生效' } });
+      throw error;
+    } finally {
+      // 拒绝也会作废在途回读；只有最后一次操作负责重新确认状态。
+      if (cli === this.cli && read === this.settingsRead && !this.stopping && !this.exited) await this.refreshSettings();
+    }
   }
 
   private begin(id: string, messageIds: string[]) {
@@ -280,6 +301,7 @@ export class ClaudeSession implements DriverSession {
     const response = await cli.request('get_settings').catch(() => null);
     // 就绪时异步查询，不能让旧进程或较早请求覆盖切换后的状态。
     if (cli !== this.cli || read !== this.settingsRead || this.stopping) return;
+    this.lastSkillOverrides = response?.effective?.skillOverrides;
     const a = response?.applied;
     if (!a) {
       this.emit({ kind: 'notice', data: { level: 'warn', code: 'ULTRACODE', message: '无法确认超强模式的实际状态' } });

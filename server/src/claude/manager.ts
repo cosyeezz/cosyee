@@ -6111,7 +6111,7 @@ export class Manager {
    * 采集上下文：get_context_usage 为主，get_settings（只取 effective.skillOverrides）与 mcp_status 失败时忽略。
    * get_settings 的其余内容含个人信息，这里不保留。
    */
-  private async fetchContext(r: MainEngine): Promise<ContextUsage> {
+  private async fetchContext(r: MainEngine, background = true): Promise<ContextUsage> {
     const engine = r.engine ?? this.engineIdOf(r.sessionId);
     const model = r.config?.model ?? this.configs?.get(r.sessionId)?.model ?? '';
     const cachedRaw = this.knownContext(r.sessionId, engine);
@@ -6119,7 +6119,7 @@ export class Manager {
       canRequest(r, 'get_context_usage')
         ? r.request('get_context_usage').catch((e) => { if ('totalTokens' in cachedRaw) return cachedRaw; throw e; })
         : cachedRaw,
-      canRequest(r, 'get_settings') ? r.request('get_settings').catch(() => null) : Promise.resolve(null),
+      canRequest(r, 'get_settings') ? r.request('get_settings', isV2(r) && background ? { background } : undefined).catch(() => null) : Promise.resolve(null),
       canRequest(r, 'mcp_status') ? r.request('mcp_status').catch(() => null) : Promise.resolve(null),
       initInfoOf(r),
       engine === 'claude' ? this.toolLoadCache.readSession(r.cwd, r.sessionId).catch(() => null) : null,
@@ -6156,7 +6156,7 @@ export class Manager {
       cosyeeOverrides: modes,
       diskSkills: disk,
       syncedSkills: synced,
-      hidden: [...this.hiddenSkills(disk), ...UNUSABLE_CLOUD_SKILL_NAMES, ...bundledHidden],
+      hidden: [...this.hiddenSkills(disk, r.cwd), ...UNUSABLE_CLOUD_SKILL_NAMES, ...bundledHidden],
       hiddenBases: modes ? [...this.activeOverlapBases(modes)] : null,
       newSkills,
       mcpStatus: mcp,
@@ -6225,6 +6225,7 @@ export class Manager {
   }
 
   private readonly removedSkills = new Set<string>();
+  private readonly removedProjectSkills = new Map<string, Set<string>>();
 
   /** 当前执行环境内的两处共享根。原生条目不参与加载。 */
   private scanDiskSkills(sessionId: string, cwd: string | null): DiskSkill[] | null {
@@ -6251,10 +6252,15 @@ export class Manager {
   }
 
   /** 被移除、且磁盘上确实没有了的 skill 名（磁盘上又出现就不再藏） */
-  private hiddenSkills(disk: DiskSkill[] | null): string[] {
-    const onDisk = new Set((disk ?? []).map((d) => d.name));
-    for (const n of [...this.removedSkills]) if (onDisk.has(n)) this.removedSkills.delete(n);
-    return [...this.removedSkills];
+  private hiddenSkills(disk: DiskSkill[] | null, cwd: string): string[] {
+    const key = path.resolve(cwd);
+    const removed = this.removedProjectSkills.get(key);
+    for (const item of disk ?? []) {
+      this.removedSkills.delete(item.name);
+      removed?.delete(item.name);
+    }
+    if (removed?.size === 0) this.removedProjectSkills.delete(key);
+    return [...this.removedSkills, ...(removed ?? [])];
   }
 
   /** 有 MCP 服务器还在连接：过一会儿再采一次，让状态与工具列表跟上 */
@@ -6412,7 +6418,7 @@ export class Manager {
     if (r) {
       if (!r.alive) return this.getContext(id);
       try {
-        return await this.fetchContext(r);
+        return await this.fetchContext(r, false);
       } catch {
         return this.getContext(id);
       }
@@ -6470,7 +6476,7 @@ export class Manager {
       cosyeeOverrides: modes,
       diskSkills: disk,
       syncedSkills: synced,
-      hidden: [...this.hiddenSkills(disk), ...UNUSABLE_CLOUD_SKILL_NAMES, ...bundledHidden],
+      hidden: [...this.hiddenSkills(disk, cwd), ...UNUSABLE_CLOUD_SKILL_NAMES, ...bundledHidden],
       hiddenBases: modes ? [...this.activeOverlapBases(modes)] : null,
       newSkills,
       disabledTools,
@@ -6512,7 +6518,7 @@ export class Manager {
     if (engine !== 'claude' || (this.dual && (unbound || this.dual.queue.blocked(id) ||
         this.dual.queue.pending(id).length || this.dual.queue.interrupted(id)))) {
       const existing = this.runners.get(id);
-      if (existing?.alive) return this.fetchContext(existing);
+      if (existing?.alive) return this.fetchContext(existing, false);
       const cwd = cwdHint ? normalizeDir(cwdHint) : (this.cwdOf.get(id) ?? (await this.sessions.findCwd(id)));
       if (!cwd) throw new HttpError(404, '会话不存在');
       const loc = await this.sessions.locate(id, cwd);
@@ -6533,7 +6539,7 @@ export class Manager {
       return this.getContext(id);
     }
     try {
-      return await this.fetchContext(probe);
+      return await this.fetchContext(probe, false);
     } catch {
       if (!probe.alive && this.runners.get(id) === probe) this.runners.delete(id);
       return this.getContext(id);
@@ -7268,6 +7274,11 @@ export class Manager {
     this.capabilities?.refreshSkills(new Set([name]),project);
     const affected = (id:string) => !project || path.relative(this.cwdOf.get(id) ?? this.runners.get(id)?.cwd ?? '.', project) === '';
     if (!project) this.removedSkills.add(name);
+    else {
+      const removed = this.removedProjectSkills.get(project) ?? new Set<string>();
+      removed.add(name);
+      this.removedProjectSkills.set(project, removed);
+    }
     for (const [id,list] of this.initSkills) if (affected(id)) this.initSkills.set(id,list.filter(n=>n!==name));
     for (const [key,list] of this.initSkillsByCwd) {
       if (!project || path.relative(key,project)==='') this.initSkillsByCwd.set(key,list.filter(n=>n!==name));

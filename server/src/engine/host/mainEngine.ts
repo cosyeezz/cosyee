@@ -820,7 +820,7 @@ export function createV2MainEngine(options: V2MainOptions): V2MainEngine {
     caps: {
       ...claudeCaps,
       controlRequests: engine === 'claude'
-        ? ['get_context_usage', 'get_settings', 'rename_session', 'mcp_status', 'mcp_toggle']
+        ? ['get_context_usage', 'get_settings', 'rename_session', 'mcp_status', 'mcp_toggle', 'apply_flag_settings']
         : ['get_context_usage', 'get_settings', 'rename_session'],
     },
     get status() { return status; }, get config() { return config; },
@@ -1055,11 +1055,20 @@ export function createV2MainEngine(options: V2MainOptions): V2MainEngine {
         if (!(live instanceof ClaudeSession)) throw fault('UNSUPPORTED', '未提供此控制能力');
         return await live.toggleMcp(extra.serverName, extra.enabled);
       }
+      if (subtype === 'apply_flag_settings' && engine === 'claude') {
+        const settings = extra.settings;
+        if (!settings || typeof settings !== 'object' || Array.isArray(settings)) {
+          throw fault('INVALID_ARGUMENT', '设置参数不合法');
+        }
+        const live = s instanceof Session ? s.live : undefined;
+        if (!(live instanceof ClaudeSession)) throw fault('SESSION_CLOSED', 'Claude 会话未运行');
+        return await live.applyFlagSettings(settings as Record<string, unknown>);
+      }
       if (subtype === 'get_settings') {
         if (engine === 'claude') {
           const live = s instanceof Session ? s.live : undefined;
           if (live instanceof ClaudeSession) {
-            const raw = await live.rawSettings();
+            const raw = await live.rawSettings(extra.background === true);
             if (raw) return { ...state.settings, ...raw };
           }
         }
