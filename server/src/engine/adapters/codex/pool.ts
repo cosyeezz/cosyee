@@ -75,7 +75,7 @@ type Worker = {
   timer?: NodeJS.Timeout;
   retired?: boolean;
 };
-type Group = { account: string; slots: Slots; workers: Worker[] };
+type Group = { account: string; purpose: 'text' | 'delegate' | 'probe'; direct: boolean; slots: Slots; workers: Worker[] };
 
 export class CodexPool {
   private groups = new Map<string, Group>();
@@ -83,7 +83,12 @@ export class CodexPool {
   /** 启动时带了结果钩子的进程；钩子要由线程配置放行才会运行 */
   readonly hooked = new WeakSet<Rpc>();
   readonly rates = new Map<string, { at: number; windows: QuotaWindow[] }>();
-  constructor(private ctx: DriverContext, private cli?: Cli, private idleMs?: number) {}
+  constructor(
+    private ctx: DriverContext,
+    private cli?: Cli,
+    private idleMs?: number,
+    private directKey?: (purpose: 'text' | 'delegate' | 'probe') => boolean,
+  ) {}
 
   async open(account: DriverAccount, cwd: string, textOnly = false, hidden: string[] = [], signal?: AbortSignal,
     worker?: Worker, shaping = false, confirmed?: string): Promise<Rpc> {
@@ -219,8 +224,9 @@ export class CodexPool {
         },
       };
     }
-    const key = JSON.stringify([account.accountId, account.home, cwd, purpose]);
-    const group = this.groups.get(key) ?? { account: account.accountId, slots: new Slots(12), workers: [] as Worker[] };
+    const direct = this.directKey?.(purpose) ?? false;
+    const key = JSON.stringify([account.accountId, account.home, cwd, purpose, direct]);
+    const group = this.groups.get(key) ?? { account: account.accountId, purpose, direct, slots: new Slots(12), workers: [] as Worker[] };
     this.groups.set(key, group);
     let give: () => void;
     try { give = await group.slots.take(signal); }
@@ -277,6 +283,21 @@ export class CodexPool {
       };
     };
     return { rpc, processInfo, release };
+  }
+
+  /** 仅标记退役：空闲进程立即退出，在途进程跑完归还后退出且不再复用；不触碰 chat 独占进程。 */
+  retire(purposes?: readonly ('text' | 'delegate' | 'probe')[]) {
+    const allowed = purposes ? new Set(purposes) : undefined;
+    for (const [key, group] of this.groups) {
+      if (allowed && !allowed.has(group.purpose)) continue;
+      for (const worker of [...group.workers]) {
+        worker.retired = true;
+        if (worker.refs) continue;
+        this.remove(key, group, worker);
+        if (worker.rpc) void worker.rpc.cleanup('配置退役');
+        else worker.controller.abort();
+      }
+    }
   }
 
   async release(accountId?: string) {

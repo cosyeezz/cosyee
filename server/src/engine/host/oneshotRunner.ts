@@ -22,6 +22,7 @@ import {
   type TranslateUsageMeta,
 } from '../../translate/engine.js';
 import { translateSystemPromptHot, translateUserMessage } from '../../translate/prompt.js';
+import { withDirectScope } from './directScope.js';
 
 /** 旧路线单步 + 放宽 backend 为任意引擎类型（未知引擎也可直接作为路线） */
 export type EngineRouteStep = {
@@ -474,6 +475,9 @@ export function createEngineRunnerFactory(deps: EngineRunnerFactoryOptions): Eng
         })();
       };
 
+      const withTextDirect = <T>(fn: () => T): T =>
+        isDelegateBackendId(route.backend) ? withDirectScope({ origin: 'text', backend: route.backend }, fn) : fn();
+
       const init = async (): Promise<void> => {
         try {
           // 旧链路在挑号前等代理就绪；只在接旧候选账号时保留，不注入时行为同改前。
@@ -518,7 +522,7 @@ export function createEngineRunnerFactory(deps: EngineRunnerFactoryOptions): Eng
             : requested;
           if (disposed) return;
           checkAccount();
-          const binding = await openSession(deps.registry, {
+          const binding = await withTextDirect(() => openSession(deps.registry, {
             type: route.backend,
             ...(deps.machine !== undefined ? { machine: deps.machine } : {}),
             accountId,
@@ -526,7 +530,7 @@ export function createEngineRunnerFactory(deps: EngineRunnerFactoryOptions): Eng
             ...(effort !== undefined ? { effort } : {}),
             cwd,
             systemPrompt,
-          }, 'oneshot');
+          }, 'oneshot'));
           session = binding.session;
           if (disposed) return closeCurrent();
           bindingRef = binding;
@@ -538,7 +542,7 @@ export function createEngineRunnerFactory(deps: EngineRunnerFactoryOptions): Eng
           monitorAbort = ac;
           startMonitor(session, ac);
           checkAccount();
-          await session.warm();
+          await withTextDirect(() => session!.warm());
           if (disposed) return;
           checkAccount();
           settleReady();
@@ -593,7 +597,7 @@ export function createEngineRunnerFactory(deps: EngineRunnerFactoryOptions): Eng
           };
           let end: TurnResult;
           try {
-            end = await runTurn(binding, {
+            end = await withTextDirect(() => runTurn(binding, {
               messageId: randomUUID(),
               content,
               source: 'system',
@@ -629,7 +633,7 @@ export function createEngineRunnerFactory(deps: EngineRunnerFactoryOptions): Eng
                 if (!streamed) emit(chunk.text);
                 else if (chunk.text.startsWith(text)) emit(chunk.text.slice(text.length));
               },
-            });
+            }));
           } catch (e) {
             if (r.signal.aborted) throw new Error('已取消');
             throw e;

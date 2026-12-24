@@ -12,7 +12,13 @@ import { shorten } from '../../shared/toolOutput.js';
 import { fileToolShape, mcpOutput, parseChanges, unwrapShellCommand } from './items.js';
 import { CodexPool, limits, models, textConfig } from './pool.js';
 
-export interface CodexOptions { cli?: Cli; limits?: Limits; idleMs?: number }
+export interface CodexOptions {
+  cli?: Cli;
+  limits?: Limits;
+  idleMs?: number;
+  directKey?: (purpose: 'text' | 'delegate' | 'probe') => boolean;
+  onPool?: (pool: CodexPool) => void;
+}
 type Lease = Awaited<ReturnType<CodexPool['acquire']>>;
 
 // 按窗口比例取，小窗口模型的压缩线不会超过窗口。
@@ -794,7 +800,8 @@ class CodexSession extends Session {
 }
 
 export function createCodexDriver(ctx: DriverContext, opts: CodexOptions = {}): EngineDriver {
-  const pool = new CodexPool(ctx, opts.cli, opts.idleMs);
+  const pool = new CodexPool(ctx, opts.cli, opts.idleMs, opts.directKey);
+  opts.onPool?.(pool);
   type Catalog = { at: number; list: Promise<EngineModel[]>; ready?: EngineModel[]; waiters: Set<Waiter<EngineModel[]>> };
   const catalog = new Map<string, Catalog>();
   const starting = new Map<AbortController, { account: string; done: Promise<void> }>();

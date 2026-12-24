@@ -147,7 +147,7 @@ export class Rpc {
   }
 
   // 只有发起停止的后台路径负责上报。并发清理和显式 release 都复用同一任务。
-  async cleanup(reason: '标准流不可用' | '空闲回收' | '迟到线程注销' | '启动撤回') {
+  async cleanup(reason: '标准流不可用' | '空闲回收' | '迟到线程注销' | '启动撤回' | '配置退役') {
     const first = !this.stopTask;
     try { await this.stop(); }
     catch (error) {

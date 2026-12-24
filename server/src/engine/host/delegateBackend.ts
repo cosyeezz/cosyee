@@ -11,7 +11,7 @@ import { withOpenSignal } from '../runtime/openSignal.js';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import type { MigrateOptions, MigrateResult } from '../../delegate/migrate/index.js';
 import {
-  DELEGATE_EFFORTS, EFFORTS, PRIMARY_MODELS, hasModelMapping, tunedDenyList,
+  DELEGATE_EFFORTS, EFFORTS, PRIMARY_MODELS, hasModelMapping, isDelegateBackendId, tunedDenyList,
   type CachePoint,
   type ConfigureSession,
   type DelegateEffort,
@@ -34,6 +34,7 @@ import {
 } from '@cosyee/shared';
 import { delegateLaunch, type DelegateLaunch } from '../adapters/claude/delegate.js';
 import { withDelegateSource } from '../delegateSource.js';
+import { withDirectScope, withoutDirectScope } from './directScope.js';
 import { CLAUDE_DELEGATE_DISALLOWED_TOOLS, type ClaudeBackendOptions, cachedMappedDelegateModels,
   mappedDelegateModels, mapDefaultModel, kiroModelCheck, resolveClaudeDelegateParams, isAuthRetry, extractCompactUsage } from '../../delegate/claudeBackend.js';
 import { ClaudeUsageAdapter } from '../../delegate/usage/claudeUsage.js';
@@ -1008,10 +1009,14 @@ export class GenericDelegateBackend implements DelegateBackend {
     }
   }
 
+  private withDirect<T>(fn: () => T): T {
+    return isDelegateBackendId(this.id) ? withDirectScope({ origin: 'delegate', backend: this.id }, fn) : fn();
+  }
+
   migrate(o: MigrateOptions): Promise<MigrateResult> {
     // 换号会用新账号拉起进程，Claude 须带上委派身份和账号占用。
-    return this.id === 'claude' ? delegateLaunch.run(this.claudeScope(o, o.toAccountId), () => this.migrateSession(o))
-      : withDelegateSource(o, () => this.migrateSession(o));
+    return this.withDirect(() => this.id === 'claude' ? delegateLaunch.run(this.claudeScope(o, o.toAccountId), () => this.migrateSession(o))
+      : withDelegateSource(o, () => this.migrateSession(o)));
   }
 
   private async migrateSession(o: MigrateOptions): Promise<MigrateResult> {
@@ -1088,11 +1093,13 @@ export class GenericDelegateBackend implements DelegateBackend {
    * 超时 / 失败返回 ok:false，不抛错；用户取消时抛 BackendError('已取消')。
    */
   async compact(o: BackendCompactOptions): Promise<BackendCompactResult> {
-    if (this.id !== 'claude') return withDelegateSource(o, () => this.compactSession(o));
-    const scope = this.claudeScope(o, o.accountId);
-    const result = await delegateLaunch.run(scope, () => this.compactSession(o));
-    if (!result.ok) result.detail = (scope.error ?? result.detail ?? '压缩失败') + (scope.diagnostic ?? '');
-    return result;
+    return this.withDirect(async () => {
+      if (this.id !== 'claude') return withDelegateSource(o, () => this.compactSession(o));
+      const scope = this.claudeScope(o, o.accountId);
+      const result = await delegateLaunch.run(scope, () => this.compactSession(o));
+      if (!result.ok) result.detail = (scope.error ?? result.detail ?? '压缩失败') + (scope.diagnostic ?? '');
+      return result;
+    });
   }
 
   private async compactSession(o: BackendCompactOptions): Promise<BackendCompactResult> {
@@ -1349,7 +1356,7 @@ export class GenericDelegateBackend implements DelegateBackend {
       try {
         if ('prompt' in o && proc.pid) {
           if (scope.sessionId) this.recordProcess(scope.sessionId, { pid: proc.pid, activeSessions: 1, exclusive: true });
-          o.onPid?.(proc.pid);
+          withoutDirectScope(() => o.onPid?.(proc.pid!));
         }
       } catch { /* 记录不影响执行 */ }
       const cfg = hooks?.apiConfigFor?.(accountId);
@@ -1376,26 +1383,28 @@ export class GenericDelegateBackend implements DelegateBackend {
   isBusy(sessionId: string) { return this.busy.has(sessionId); }
 
   async run(o: BackendRunOptions): Promise<BackendResult> {
-    if (this.id !== 'claude') return withDelegateSource(o, () => this.runSession(o));
-    if (o.signal.aborted) throw new BackendError('已取消');
-    const id = o.accountId ?? o.routeAccountId ?? o.account?.id ?? this.defaultAccountId() ?? 'default';
-    const scope = this.claudeScope(o, id);
-    const hooks = this.options.claude;
-    const cfg = hooks?.apiConfigFor?.(id);
-    if (!o.sessionId && cfg?.kiro) {
-      const check = kiroModelCheck(cfg.models, o.defaults);
-      const avail = check.available.length ? `（可用：${check.available.join('、')}）` : '';
-      if (check.error) throw new BackendError(`Kiro 账号 ${hooks?.accountLabel?.(id) || id} 没有 ${check.error} 模型${avail}`, undefined, id, { replyIsError: true });
-      if (check.model) o = { ...o, defaults: { effort: null, ...o.defaults, model: check.model } };
-    }
-    const { model, effort } = resolveClaudeDelegateParams(o);
-    scope.model = (o.sessionId ? o.resume?.model : model) ?? undefined;
-    try {
-      return await delegateLaunch.run(scope, () => this.runSession(o.sessionId ? o : { ...o, routeAccountId: id, defaults: { model, effort } }));
-    } catch (e) {
-      if (!(e instanceof BackendError) || o.signal.aborted || (!scope.error && !scope.diagnostic)) throw e;
-      throw new BackendError((scope.error ?? e.message) + (scope.diagnostic ?? ''), e.sessionId, id, { replyIsError: e.replyIsError });
-    }
+    return this.withDirect(async () => {
+      if (this.id !== 'claude') return withDelegateSource(o, () => this.runSession(o));
+      if (o.signal.aborted) throw new BackendError('已取消');
+      const id = o.accountId ?? o.routeAccountId ?? o.account?.id ?? this.defaultAccountId() ?? 'default';
+      const scope = this.claudeScope(o, id);
+      const hooks = this.options.claude;
+      const cfg = hooks?.apiConfigFor?.(id);
+      if (!o.sessionId && cfg?.kiro) {
+        const check = kiroModelCheck(cfg.models, o.defaults);
+        const avail = check.available.length ? `（可用：${check.available.join('、')}）` : '';
+        if (check.error) throw new BackendError(`Kiro 账号 ${hooks?.accountLabel?.(id) || id} 没有 ${check.error} 模型${avail}`, undefined, id, { replyIsError: true });
+        if (check.model) o = { ...o, defaults: { effort: null, ...o.defaults, model: check.model } };
+      }
+      const { model, effort } = resolveClaudeDelegateParams(o);
+      scope.model = (o.sessionId ? o.resume?.model : model) ?? undefined;
+      try {
+        return await delegateLaunch.run(scope, () => this.runSession(o.sessionId ? o : { ...o, routeAccountId: id, defaults: { model, effort } }));
+      } catch (e) {
+        if (!(e instanceof BackendError) || o.signal.aborted || (!scope.error && !scope.diagnostic)) throw e;
+        throw new BackendError((scope.error ?? e.message) + (scope.diagnostic ?? ''), e.sessionId, id, { replyIsError: e.replyIsError });
+      }
+    });
   }
 
   private async runSession(o: BackendRunOptions): Promise<BackendResult> {
@@ -1509,20 +1518,21 @@ export class GenericDelegateBackend implements DelegateBackend {
         this.recordProcess(sid, proc);
         if (proc.pid !== reportedPid) {
           reportedPid = proc.pid;
-          try { o.onPid?.(proc.pid); } catch { /* 记录不影响执行 */ }
+          try { withoutDirectScope(() => o.onPid?.(proc.pid)); } catch { /* 记录不影响执行 */ }
         }
       };
       if (stopped || o.signal.aborted) throw new BackendError('已取消', sid, aid);
-      if (!stopped) o.onSession?.(sid, aid);
+      if (!stopped) withoutDirectScope(() => o.onSession?.(sid, aid));
       syncProcess();
       let model = info.model;
-      if (!stopped && model) o.onModel?.({ model, effort: info.effort ?? null });
+      const effort = info.effort ?? null;
+      if (!stopped && model) withoutDirectScope(() => o.onModel?.({ model, effort }));
 
       const translator = new DelegateEventTranslator(model);
       let contextWindow: number | null = null;
       const emitUpdate = (update: Json) => {
         watchdog?.update(update);
-        if (!stopped) o.onUpdate?.(update);
+        if (!stopped) withoutDirectScope(() => o.onUpdate?.(update));
       };
       const handleEvent = (event: EngineEvent) => {
         if (stopped) return;
@@ -1532,7 +1542,7 @@ export class GenericDelegateBackend implements DelegateBackend {
             for (const update of step.updates) emitUpdate(update);
             if (step.model && step.model !== model) {
               model = step.model;
-              if (!stopped) o.onModel?.({ model });
+              if (!stopped) withoutDirectScope(() => o.onModel?.({ model }));
             }
             break;
           }
@@ -1551,7 +1561,7 @@ export class GenericDelegateBackend implements DelegateBackend {
             const next = typeof data.model === 'string' && data.model ? data.model : model;
             if (next && (data.model !== undefined || data.effort !== undefined)) {
               model = next;
-              if (!stopped) o.onModel?.({ model: next, effort: data.effort ?? null });
+              if (!stopped) withoutDirectScope(() => o.onModel?.({ model: next, effort: data.effort ?? null }));
             }
             break;
           }

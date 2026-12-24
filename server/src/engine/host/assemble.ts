@@ -3,6 +3,8 @@ import { stat } from 'node:fs/promises';
 import path from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 import { codexAccountEnv } from '../../accounts/codex-env.js';
+import { isBackendDirect } from '../../proxy/env.js';
+import { onProxyRuntimeChange } from '../../proxy/runtime.js';
 import { claudeEnv, resolveClaude } from '../../claude/bin.js';
 import { readCodexVersion, resolveCodexInfo } from '../../delegate/codex.js';
 import { baseClaudeHome, cosyeeHome, encodeCwdCandidates, isSafeId, isSessionUuid } from '../../paths.js';
@@ -20,6 +22,7 @@ import { createKiroHost } from './kiro.js';
 import { delegateLaunch } from '../adapters/claude/delegate.js';
 import { createClaudeAdapter } from '../adapters/claude/index.js';
 import { createCodexAdapter } from '../adapters/codex/index.js';
+import type { CodexPool } from '../adapters/codex/pool.js';
 import { fault, type EngineAdapter, type EngineSession } from '../contract.js';
 import { migrateWithGate, withAccount } from '../runtime/gate.js';
 import { RuntimeRegistry } from '../runtime/index.js';
@@ -29,6 +32,7 @@ import { nativeEvidence, nativeFile } from '../runtime/nativeEvidence.js';
 import { SEARCH_TOOL } from '../../toolResults/recall.js';
 import { legacyDelegate } from './delegateBackend.js';
 import { localSpawn } from './localProcess.js';
+import { shouldSpawnDirect, withoutDirectScope } from './directScope.js';
 import type { LocalDualContext, LocalDualOptions, LocalDualRuntime } from './localTypes.js';
 
 export type { LocalDualContext, LocalDualOptions, LocalDualRuntime } from './localTypes.js';
@@ -104,11 +108,20 @@ export function createLocalDualRuntime(o: LocalDualOptions): LocalDualRuntime {
   const owners = new Map<string, Owner>();
   const pending = new Map<string, Promise<void>>();
   const claims = new Map<string, LocalDualContext>();
+  const codexPools = new Set<CodexPool>();
+  let codexDirect = isBackendDirect('codex');
+  const stopProxyWatch = onProxyRuntimeChange(() => {
+    const next = isBackendDirect('codex');
+    if (next === codexDirect) return;
+    codexDirect = next;
+    for (const pool of codexPools) pool.retire(['delegate', 'text']);
+  });
   let disposed: Promise<void> | undefined;
   const registry: RuntimeRegistry = new RuntimeRegistry({ machine, database, gate: tools.gate, resources: tools.resources,
     // 委派会话不登记宿主工具，只有回查可用；归属和启用清单已由运行时核对。
-    callTool: (call, options) => o.toolResults && call.name === SEARCH_TOOL && registry.peekLocal(call.sessionId)?.record.kind === 'delegate'
-      ? o.toolResults.recall(call, options) : tools.callTool(call, options),
+    callTool: (call, options) => withoutDirectScope(() =>
+      o.toolResults && call.name === SEARCH_TOOL && registry.peekLocal(call.sessionId)?.record.kind === 'delegate'
+        ? o.toolResults.recall(call, options) : tools.callTool(call, options)),
     toolResult: o.toolResults?.toolResult, api: tools.api, spawnFor: ref => localSpawn(o, id => owners.get(id)?.context, piOwner, ref.type),
     onProcessesIdle: o.onProcessesIdle,
     sandbox: routing?.sandbox, onEvent: o.onEvent, acquireSessionUse: o.acquireSessionUse, installed: o.installed, onProbe: o.onProbe,
@@ -146,6 +159,8 @@ export function createLocalDualRuntime(o: LocalDualOptions): LocalDualRuntime {
   }), o));
   registry.register(localAdapter(createCodexAdapter({ machine, guest: o.codexGuest,
     watchAccounts: o.watchCodexAccounts,
+    directKey: purpose => purpose === 'probe' ? false : shouldSpawnDirect('codex', purpose),
+    onPool: pool => { codexPools.add(pool); },
     accounts: { list: () => codexAccounts.list({ probe: false }), accountFor: id => codexAccounts.accountFor(id) },
     async legacy(id) {
       const c = claims.get(id);
@@ -378,10 +393,11 @@ export function createLocalDualRuntime(o: LocalDualOptions): LocalDualRuntime {
     });
   }
   return { registry, store, nativeId, evidence,
-    open: c => serial(c.init.sessionId, () => acquire(c)),
+    open: c => withoutDirectScope(() => serial(c.init.sessionId, () => acquire(c))),
     release: (id, expected) => serial(id, () => release(id, expected)),
     switchAccount: (id, from, to, restore) => serial(id, () => switchAccount(id, from, to, restore)),
     dispose() {
+      stopProxyWatch();
       return disposed ??= Promise.all([...pending.values()]).then(async () => {
         await Promise.all([...owners.keys()].map(id => release(id)));
         await drainCleanup(registry, CLOSE_WAIT_MS, async cancelled => {
@@ -392,6 +408,7 @@ export function createLocalDualRuntime(o: LocalDualOptions): LocalDualRuntime {
           }
         });
         await registry.dispose();
+        codexPools.clear();
       });
     },
   };

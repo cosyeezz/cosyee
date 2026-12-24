@@ -1,4 +1,4 @@
-import type { EngineType, ScheduleTaskPayload } from '@cosyee/shared';
+import { isDelegateBackendId, type EngineType, type ScheduleTaskPayload } from '@cosyee/shared';
 import type { AgentReport, ExecutionResult } from '../../scheduler/judge.js';
 import type { EngineRegistry } from '../contract.js';
 import {
@@ -7,6 +7,7 @@ import {
   type AutomationRun,
 } from '../consumers/automation.js';
 import { raceAbort } from '../runtime/cancellation.js';
+import { withDirectScope } from './directScope.js';
 import { fitEffort } from './oneshotRunner.js';
 
 export type AgentPayload = AutomationPayload;
@@ -58,10 +59,13 @@ export async function executeAgent(
   const resolveEffort = deps.defaultEffort ?? legacyDefaultEffort;
   const effort = payload.effort ?? resolveEffort(payload.backend);
   const input: AutomationPayload = effort === undefined ? payload : { ...payload, effort };
-  const result = await executeAutomationAgent(input, run, {
+  const runAgent = () => executeAutomationAgent(input, run, {
     registry: deps.registry,
     toolkitCommand: deps.toolkitCommand,
   });
+  const result = isDelegateBackendId(payload.backend)
+    ? await withDirectScope({ origin: 'automation', backend: payload.backend }, runAgent)
+    : await runAgent();
   return mergeAgentReport(result, deps.report?.(run.id));
 }
 

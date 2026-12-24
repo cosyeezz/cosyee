@@ -2,8 +2,9 @@
 // 保持相同入参/出参形状，但内部完全走 engine/consumers/oneshot.ts 的 oneShot（临时会话、不留历史、
 // 默认无工具），保留路线链、同候选额度换号、validate 清洗、超时、取消、用量回调与「首个增量后失败不换路线」。
 import fs from 'node:fs';
-import type {
-  EngineAccountInfo, EngineContent, EngineSessionInfo, LedgerAccountKind, LedgerBackend, SubagentRoute,
+import {
+  isDelegateBackendId,
+  type EngineAccountInfo, type EngineContent, type EngineSessionInfo, type LedgerAccountKind, type LedgerBackend, type SubagentRoute,
 } from '@cosyee/shared';
 import { routeChain } from '../../delegate/routes.js';
 import type { Engine, EngineRegistry } from '../contract.js';
@@ -16,6 +17,7 @@ import {
   assertImagesSupported, cachePointFromEngineUsage, checkRunnerCli, inferAccountKind, noAccountError,
   orderedAccountIds, runnerError, type EngineAccountOrder, type EngineRouteStep, type EngineRunnerFactoryOptions,
 } from './oneshotRunner.js';
+import { withDirectScope } from './directScope.js';
 
 export type {
   AuxiliaryTextRequest, AuxiliaryTextResult, AuxiliaryTextUsageInfo,
@@ -119,7 +121,7 @@ export async function runAuxiliaryText(
           ...(step.model ? { model: step.model } : {}),
           ...(step.effort ? { effort: step.effort } : {}),
         };
-        return oneShot(deps.registry, {
+        const runOneShot = () => oneShot(deps.registry, {
           cwd,
           systemPrompt: req.systemPrompt,
           content,
@@ -151,6 +153,9 @@ export async function runAuxiliaryText(
               }
             : {}),
         });
+        return isDelegateBackendId(step.backend)
+          ? withDirectScope({ origin: 'text', backend: step.backend }, runOneShot)
+          : runOneShot();
       };
 
       let res: Awaited<ReturnType<typeof oneShot>> | undefined;
@@ -281,7 +286,7 @@ export function createEngineOneShot(
           ...(template.model ? { model: template.model } : {}),
           ...(template.effort ? { effort: template.effort } : {}),
         };
-        const result = await oneShot(deps.registry, {
+        const runOneShot = () => oneShot(deps.registry, {
           cwd,
           systemPrompt,
           content: [{ type: 'text', text: userPrompt }],
@@ -303,6 +308,9 @@ export function createEngineOneShot(
               }
             : {}),
         });
+        const result = isDelegateBackendId(template.type)
+          ? await withDirectScope({ origin: 'text', backend: template.type }, runOneShot)
+          : await runOneShot();
         return result.text;
       } catch (e) {
         if (signal.aborted) throw new Error('已取消');

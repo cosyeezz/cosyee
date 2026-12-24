@@ -1,4 +1,6 @@
+import type { DelegateBackendId } from '@cosyee/shared';
 import { piEnvironment, type PiOwner } from './piLaunch.js';
+import { currentDirectScope, shouldSpawnDirect, withoutDirectScope, type DirectOrigin } from './directScope.js';
 import { spawn } from 'node:child_process';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { codexAccountEnv } from '../../accounts/codex-env.js';
@@ -8,7 +10,7 @@ import { apiFlagEnv, cleanEnv, claudeEnv, killTree, removePrivateSettings, resol
   watchProxyChild, writePrivateSettings } from '../../claude/bin.js';
 import { taskIdentityEnv, stripInheritedIdentity } from '../../delegate/backend.js';
 import { browserCallerEnv } from '../../browser/caller.js';
-import { delegateEnv, isBackendDirect, PROXY_VARS } from '../../proxy/env.js';
+import { delegateEnv, PROXY_VARS } from '../../proxy/env.js';
 import { claudeNativeCompactWindow } from '../../delegate/claudeBackend.js';
 import { delegateLaunch } from '../adapters/claude/delegate.js';
 import { recordChild } from '../../childRegistry.js';
@@ -21,16 +23,18 @@ const KILL_WAIT_MS = 5000;
 
 type Launch = DriverSpawnOptions & { [claudeLaunch]?: { account?: DriverAccount; sessionId?: string } };
 
-function settings(args: string[], c: LocalDualContext | undefined, dir: string | null) {
+function settings(args: string[], c: LocalDualContext | undefined, dir: string | null, direct = false) {
   const i = args.indexOf('--settings');
   if (i < 0) return;
   const base = JSON.parse(args[i + 1]);
   const flags = c?.init.flagSettings?.() ?? {};
   const permissions = flags.permissions as { deny?: string[] } | undefined;
-  const api = apiFlagEnv(dir);
+  const api = apiFlagEnv(dir, !direct);
+  const clearProxy = direct ? Object.fromEntries(PROXY_VARS.flatMap(k => [[k, ''], [k.toLowerCase(), '']])) : undefined;
+  const envPatch = api || clearProxy ? { ...(flags.env as object), ...api, ...clearProxy, ...base.env } : undefined;
   const merged = { ...flags, ...base,
     permissions: { ...permissions, ...base.permissions, deny: [...new Set([...(permissions?.deny ?? []), ...base.permissions.deny])] },
-    ...(api && { env: { ...(flags.env as object), ...api, ...base.env } }),
+    ...(envPatch && { env: envPatch }),
     ...((c?.config?.() ?? c?.init.config)?.ultracode && { ultracode: true }),
   };
   const plugin = c?.init.pluginDir?.();
@@ -40,8 +44,8 @@ function settings(args: string[], c: LocalDualContext | undefined, dir: string |
     if (mode < 0) throw fault('UNSUPPORTED', '不能以计划模式启动');
     args[mode + 1] = 'plan';
   }
-  if (api || Object.keys(flags).length) {
-    const file = writePrivateSettings('session-' + (c?.init.sessionId ?? 'probe'), merged);
+  if (api || clearProxy || Object.keys(flags).length) {
+    const file = writePrivateSettings('session-' + (c?.init.sessionId ?? (direct ? 'direct' : 'probe')), merged);
     args[i + 1] = file;
     return file;
   }
@@ -73,6 +77,14 @@ export function localSpawn(o: LocalDualOptions, lookup: (id: string) => LocalDua
     assertProxyReady();
     const pi = options.env?.PI_CODING_AGENT_DIR !== undefined || options.env?.COSYEE_PI_PIPE !== undefined;
     const acp = engine === 'agy' || engine === 'kirocli' || engine === 'dsh' || engine === 'codebuddy';
+    const backend: DelegateBackendId = acp ? engine : pi ? 'pi' : launch ? 'claude' : 'codex';
+    const directScope = currentDirectScope();
+    const origin: DirectOrigin = c ? 'chat'
+      : directScope && (!directScope.backend || directScope.backend === backend) ? directScope.origin
+      : worker ? 'delegate'
+      : 'chat';
+    // 本次 spawn 只读一次直连开关，环境清理、代理重载监听与子进程登记共用同一判定。
+    const direct = shouldSpawnDirect(backend, origin);
     if (acp) {
       if (launch || pi) throw fault('ACCOUNT_UNAVAILABLE', '引擎身份冲突');
       if (engine === 'agy' && process.platform === 'win32') command = agyNativeCommand(command);
@@ -104,8 +116,6 @@ export function localSpawn(o: LocalDualOptions, lookup: (id: string) => LocalDua
       if (worker) {
         env = stripInheritedIdentity(env);
         Object.assign(env, taskIdentityEnv(worker), browserCallerEnv(worker.taskId));
-        delegateEnv(env, 'claude');
-        const direct = isBackendDirect('claude');
         const model = args.indexOf('--model');
         const api = o.accounts.resolveApi(worker.accountId, dir);
         const window = claudeNativeCompactWindow(model < 0 ? null : args[model + 1], api?.models);
@@ -118,21 +128,23 @@ export function localSpawn(o: LocalDualOptions, lookup: (id: string) => LocalDua
             ...(direct && Object.fromEntries(PROXY_VARS.flatMap(k => [[k, ''], [k.toLowerCase(), '']]))),
           } });
         args[i + 1] = file;
-      } else file = settings(args, c, dir);
+      } else file = settings(args, c, dir, direct);
     } else {
       const home = options.env?.CODEX_HOME;
       if (!home) throw fault('ACCOUNT_UNAVAILABLE', '缺少 Codex 账号目录');
       env = codexAccountEnv(home);
       for (const [key, value] of Object.entries(options.env!)) if (value === undefined) delete env[key];
     }
+    if (direct) delegateEnv(env, backend);
     let child;
     let lease: { release(): void } | null | undefined;
     try {
       lease = worker?.acquire?.();
       if (lease === null) throw fault('ACCOUNT_UNAVAILABLE', 'Claude 账号配置不可用');
       const spec = spawnSpec(command, args);
-      child = spawn(spec.command, spec.args, { env, cwd: options.cwd, windowsHide: true,
-        windowsVerbatimArguments: spec.verbatim, stdio: 'pipe', detached: process.platform !== 'win32' });
+      // 切断子进程异步上下文，避免 stdout/stderr/exit 回调把直连上下文带到后续触发的新会话。
+      child = withoutDirectScope(() => spawn(spec.command, spec.args, { env, cwd: options.cwd, windowsHide: true,
+        windowsVerbatimArguments: spec.verbatim, stdio: 'pipe', detached: process.platform !== 'win32' }));
     } catch (error) {
       lease?.release();
       removePrivateSettings(file);
@@ -164,12 +176,12 @@ export function localSpawn(o: LocalDualOptions, lookup: (id: string) => LocalDua
       else try { process.kill(-pid!, 'SIGKILL'); } catch { /* only exit confirms termination */ }
     }
     options.signal?.addEventListener('abort', terminate, { once: true });
-    watchProxyChild(child, terminate);
+    if (!direct) watchProxyChild(child, terminate);
     // Never log the system prompt, settings, or MCP configuration.
-    if (acp) recordChild(pid, 'acp', engine, { backend: engine });
-    else if (pi) recordChild(pid, 'pi', 'pi rpc');
-    else if (worker) recordChild(pid, 'claude-delegate', 'claude -p');
-    else recordChild(pid, launch ? 'claude-main' : 'codex', launch ? 'claude -p' : 'codex app-server');
+    if (acp) recordChild(pid, 'acp', engine, { backend: engine, direct });
+    else if (pi) recordChild(pid, 'pi', 'pi rpc', { backend: 'pi', direct });
+    else if (worker) recordChild(pid, 'claude-delegate', 'claude -p', { backend: 'claude', direct });
+    else recordChild(pid, launch ? 'claude-main' : 'codex', launch ? 'claude -p' : 'codex app-server', { backend, direct });
     if (options.signal?.aborted) terminate();
     return { child, pid, exited, stop() {
       return stopping ??= (async () => {
