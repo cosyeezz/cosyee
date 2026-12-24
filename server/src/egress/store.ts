@@ -1,12 +1,12 @@
 import { randomUUID } from 'node:crypto';
 import { mkdir, readdir, readFile, rename, rm, stat, writeFile } from 'node:fs/promises';
 import path from 'node:path';
-import { topologyMemberKey, type TopologyBinding, type TopologyMember, type TopologyNamespace } from '@cosyee/shared';
+import { DIRECT_NAMESPACE_ID, topologyMemberKey, type TopologyBinding, type TopologyMember, type TopologyNamespace } from '@cosyee/shared';
 import { fault } from '../engine/contract.js';
 import { acquireLock, LockUnavailable } from './lock.js';
 import { label, maxNodes, proxySpec, subscriptionUrl, validId, type NodeEntry, type Subscription } from './nodes.js';
 
-export type Namespace = Pick<TopologyNamespace, 'id' | 'name' | 'nodeId'>;
+export type Namespace = Pick<TopologyNamespace, 'id' | 'name' | 'kind' | 'nodeId'>;
 export interface Configuration {
   version: number;
   namespaces: Namespace[];
@@ -49,6 +49,10 @@ export function validate(c: Configuration) {
   const members = new Set<string>();
   for (const n of c.namespaces) {
     label(n.name);
+    check(n.kind === undefined || n.kind === 'node' || n.kind === 'direct');
+    // 直连只认保留标识加类型，缺一个都不能让别的分组变成直连。
+    check((n.kind === 'direct') === (n.id === DIRECT_NAMESPACE_ID), '直连分组不合法');
+    check(n.kind !== 'direct' || n.nodeId === null, '直连不能使用节点');
     check(n.nodeId === null || nodes.has(n.nodeId), '节点不存在');
   }
   for (const b of c.bindings) {
@@ -125,7 +129,7 @@ export class TopologyStore {
       if ((e as NodeJS.ErrnoException).code === 'ENOENT') {
         return { version: 0, namespaces: [], nodes: [], subscriptions: [], bindings: [] };
       }
-      // 不能把读取失败当作空拓扑，否则所有绑定都会变成直连。
+      // 不能把读取失败当作空拓扑，否则所有绑定都会丢失。
       throw fault('EGRESS_BLOCKED', '虚拟机与网络配置无法读取，已阻止启动');
     }
   }

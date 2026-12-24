@@ -696,7 +696,7 @@ export async function runVmClaudeTest(
   const model = opts.model ?? '';
   const ref: AccountRef = { machine: 'local', type: 'claude', accountId: opts.id };
   if (!deps.namespaceOf(ref)) {
-    return { ok: false, model, ms: Math.max(0, now() - startMs), error: '请先在拓扑页为该账号绑定节点' };
+    return { ok: false, model, ms: Math.max(0, now() - startMs), error: '请先到“虚拟机与网络”为该账号选择网络' };
   }
   if (!(await deps.vmRunning())) {
     return { ok: false, model, ms: Math.max(0, now() - startMs), error: '虚拟机未运行，无法测试该账号' };

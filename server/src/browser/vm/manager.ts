@@ -1,5 +1,5 @@
 import type { BrowserTabOwner } from '@cosyee/shared';
-import { fault, type BrowserEgress, type BrowserProfileLookup, type SandboxHandle, type VmHost } from '../../engine/contract.js';
+import { fault, vmEgress, type BrowserEgress, type BrowserProfileLookup, type SandboxHandle, type VmHost } from '../../engine/contract.js';
 import {
   blocked, browserSite, prepareNetwork, removeNetwork, verifyNetwork,
   type BrowserNetwork, type BrowserSandboxHost, type BrowserSite,
@@ -88,7 +88,7 @@ export class VmBrowserManager implements BrowserProfileLookup {
           if (!instance) continue;
           const info = egress.info(id);
           if (instance.networkCreated ? !this.ready(id, instance)
-            : egress.namespaceOf(id) !== instance.site.namespaceId || info.mode !== 'proxy' ||
+            : egress.namespaceOf(id) !== instance.site.namespaceId || !vmEgress(info) ||
               info.state === 'blocked' || info.state === 'fault') this.fail(id, instance);
         }
       }),
@@ -140,7 +140,7 @@ export class VmBrowserManager implements BrowserProfileLookup {
     const { network, egress } = this.options;
     const info = egress.info(id);
     return !instance.stopped && egress.namespaceOf(id) === instance.site.namespaceId &&
-      info.mode === 'proxy' && info.state === 'ok' && network.state(instance.site.namespaceId) === 'ok';
+      vmEgress(info) && info.state === 'ok' && network.state(instance.site.namespaceId) === 'ok';
   }
 
   private fail(id: string, instance: Instance): void {
@@ -195,7 +195,7 @@ export class VmBrowserManager implements BrowserProfileLookup {
       if (existing.doneSettled) throw blocked();
       this.retire(id, existing);
     }
-    if (!namespaceId || info.mode !== 'proxy' || !['idle', 'ok'].includes(info.state)) throw blocked();
+    if (!namespaceId || !vmEgress(info) || !['idle', 'ok'].includes(info.state)) throw blocked();
     let resolveDone!: () => void;
     let rejectDone!: (error: Error) => void;
     const done = new Promise<void>((resolve, reject) => {

@@ -8,8 +8,9 @@ import { resolveAgy } from './delegate/agy.js';
 // 只下发 limits 里的百分比 / 重置时间 / 模型名，不含账号、花费、使用习惯等其它字段。
 import { execFile, spawn } from 'node:child_process';
 import os from 'node:os';
-import type { AccountRef, QuotaInfo, UsageInfo, UsageLimit, UsageSeverity } from '@cosyee/shared';
+import type { AccountRef, EgressInfo, QuotaInfo, UsageInfo, UsageLimit, UsageSeverity } from '@cosyee/shared';
 import { isIsolatedDir } from './accounts/isolated.js';
+import { vmEgress } from './engine/contract.js';
 import { activeConfigDir } from './paths.js';
 import { LineSplitter } from './transcript.js';
 import { claudeEnv, resolveClaude, spawnSpec, watchProxyChild } from './claude/bin.js';
@@ -101,14 +102,14 @@ export function quotaInfoToUsage(quota: QuotaInfo | null | undefined): UsageInfo
 
 export interface VmClaudeQuotaBridge {
   namespaceOf(ref: AccountRef): string | null | undefined;
-  egressInfo(ref: AccountRef): { mode: string; state: string };
+  egressInfo(ref: AccountRef): EgressInfo;
   vmRunning(): Promise<boolean>;
   quota(ref: AccountRef): Promise<QuotaInfo | null>;
 }
 
 /**
  * 独立 Claude 账号的虚拟机额度查询：
- * - 没绑节点直接返回 null；
+ * - 没配置网络直接返回 null；
  * - 定时采集（manual=false）只在出口已是 ok 时走虚拟机，绝不为此拉起出口或启动虚拟机；
  * - 主动刷新（manual=true）允许拉起 idle 出口，但虚拟机未运行时仍返回 null。
  */
@@ -122,7 +123,7 @@ export async function fetchIsolatedClaudeQuota(
   const ref: AccountRef = { machine: 'local', type: 'claude', accountId };
   if (!bridge.namespaceOf(ref)) return null;
   const egress = bridge.egressInfo(ref);
-  if (egress.mode !== 'proxy') return null;
+  if (!vmEgress(egress)) return null;
   if (manual ? egress.state !== 'ok' && egress.state !== 'idle' : egress.state !== 'ok') return null;
   if (!(await bridge.vmRunning())) return null;
   if (signal?.aborted) return null;

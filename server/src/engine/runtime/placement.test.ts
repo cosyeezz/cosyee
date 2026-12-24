@@ -205,6 +205,25 @@ describe('账号放置', () => {
     expect((await s.info()).paths).toBeUndefined();
   });
 
+  it('虚拟机直连进沙箱；本机目标遇到标为虚拟机的直连一律阻断', async () => {
+    const f = setup();
+    const direct = { mode: 'direct', placement: 'vm', state: 'ok' } as const;
+    const info = vi.spyOn(f.p.options.bindings, 'info').mockReturnValue(direct);
+    f.change('ok', 'direct');
+    await f.p.driver(ref);
+    expect(f.open).toHaveBeenCalledOnce();
+    expect(f.hostDriver).not.toHaveBeenCalled();
+    // 没有标记的直连只能在本机，不能配虚拟机目标。
+    info.mockReturnValue({ mode: 'direct', state: 'ok' });
+    expect(() => f.p.check(ref)).toThrowError(expect.objectContaining({ code: 'EGRESS_BLOCKED' }));
+    const namespace = vi.spyOn(f.p.options.bindings, 'namespaceOf').mockReturnValue(null);
+    expect(f.p.check(ref)).toEqual({ mode: 'host' });
+    info.mockReturnValue(direct);
+    expect(() => f.p.check(ref)).toThrowError(expect.objectContaining({ code: 'EGRESS_BLOCKED' }));
+    namespace.mockReturnValue('');
+    expect(() => f.p.check(ref)).toThrowError(expect.objectContaining({ code: 'EGRESS_BLOCKED' }));
+  });
+
   it('直连切到沙箱后旧驱动仍禁止直连', async () => {
     const f = setup();
     f.change('ok', null);

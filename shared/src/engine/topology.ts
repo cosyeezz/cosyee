@@ -1,7 +1,8 @@
 /**
  * 网络拓扑契约：账号 / 浏览器身份 → Namespace → 节点。服务端由 I 组实现，页面由 J 组使用。
  *
- * - 没放进 Namespace 是直连；放进后只走它的节点，没有节点或节点故障一律阻断。
+ * - 本机模式没有网络配置。虚拟机模式下账号有三种状态：没配置，不能联网；选了节点，只走节点；
+ *   选了直连，只走本机网络。三者互不转换，节点故障一律阻断，不会改成直连。
  * - 节点密钥、订阅地址永远不出现在返回给页面的数据里。
  * - 所有修改都是：先预览影响，用户确认，再带着预览令牌应用。
  */
@@ -26,9 +27,14 @@ export interface TopologyExit {
   checkedAt: number;
 }
 
+/** 内置的直连分组：第一次有成员选直连时建立，搬空后删除；不能改名、删除或挂节点。 */
+export const DIRECT_NAMESPACE_ID = 'direct';
+
 export interface TopologyNamespace {
   id: string;
   name: string;
+  /** 没有值按 'node'；'direct' 只用于内置直连分组 */
+  kind?: 'node' | 'direct';
   nodeId: string | null;
   state: EgressInfo['state'];
   reason?: string;
@@ -75,12 +81,14 @@ export interface TopologyMemberInfo {
   linked?: TopologyMember[];
   /** 不能放进 Namespace 的原因；有值时页面禁止拖入并显示原因 */
   locked?: string;
-  /** 非虚拟机模式或残留绑定：只能解除绑定（改为直连），不能绑入 Namespace */
+  /** 非虚拟机模式或残留绑定：只能解除绑定，不能绑入 Namespace */
   unbindOnly?: boolean;
   /** 账号或浏览器配置已删除、仅剩绑定记录 */
   missing?: boolean;
   /** 这种账号还不能在虚拟机里运行的原因；与当前是不是本机模式无关 */
   unsupported?: string;
+  /** 只能选直连、不能选节点的原因；这种账号在本机运行 */
+  directOnly?: string;
   /** 正在运行的会话或页签数 */
   active: number;
 }
@@ -122,16 +130,18 @@ export type TopologyChange =
   /** id 由页面生成，便于同一批里接着引用 */
   | { op: 'namespace.create'; id: string; name: string; nodeId?: string | null }
   | { op: 'namespace.rename'; id: string; name: string }
-  /** 其中的成员全部移出，变为直连 */
+  /** 其中的成员全部移出，变为没有网络配置 */
   | { op: 'namespace.remove'; id: string }
   | { op: 'namespace.node'; id: string; nodeId: string | null }
-  /** namespaceId 为 null 表示移出，变为直连 */
+  /** namespaceId 为 null 表示移出，变为没有网络配置 */
   | { op: 'bind'; member: TopologyMember; namespaceId: string | null }
   /**
    * 给成员选节点，由服务端决定放进哪个 Namespace：已有用这个节点的就放进去，没有就新建自动分组。
-   * 不改任何 Namespace 的节点，所以不影响别的成员；搬空的自动分组会删掉。null 表示不使用节点。
+   * 不改任何 Namespace 的节点，所以不影响别的成员；搬空的自动分组会删掉。null 表示取消网络配置，不是直连。
    */
-  | { op: 'assign'; member: TopologyMember; nodeId: string | null }
+  | { op: 'assign'; member: TopologyMember; nodeId: string | null; direct?: undefined }
+  /** 给成员选直连 */
+  | { op: 'assign'; member: TopologyMember; direct: true; nodeId?: undefined }
   /** uri 为分享链接或一段 Clash 节点 YAML；只写不读 */
   | { op: 'node.add'; id: string; uri: string; name?: string }
   | { op: 'node.rename'; id: string; name: string }

@@ -357,6 +357,8 @@ export interface ConfigureResult {
 /** 只读：出口由拓扑页决定，会话不保存、不能改 */
 export interface EgressInfo {
   mode: 'direct' | 'proxy';
+  /** 直连时在哪里运行；没有值是本机。走节点的一定在虚拟机 */
+  placement?: 'host' | 'vm';
   /** Namespace 名称 */
   label?: string;
   /** idle：网关还没启动，启动并核验通过后才放行 */

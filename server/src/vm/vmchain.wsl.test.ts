@@ -182,7 +182,7 @@ it.runIf(enabled)('启动不安装、特性锁定、未绑定出口拒绝且不�
         ws.send({ t: 'send', sessionId: sid, cwd, text: `unbound-${engine}`, config: cfg, isNew: true });
         await waitFor(() => {
           const text = JSON.stringify(ws.frames.slice(from));
-          return text.includes('请先为账号绑定网络出口') || text.includes('EGRESS_BLOCKED');
+          return text.includes('请先为账号选择网络') || text.includes('EGRESS_BLOCKED');
         }, 15_000, `unbound rejection ${engine}`);
       }
       expect(box.ensureCalls).toBe(0);

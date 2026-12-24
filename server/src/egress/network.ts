@@ -1,7 +1,6 @@
 import type { EgressInfo, TopologyExit, TopologyNamespace } from '@cosyee/shared';
 import { fault, type NamespaceNetwork } from '../engine/contract.js';
-import { browserBlocked, type Gateway, type GatewayDriver } from './gateway.js';
-import type { ProxySpec } from './nodes.js';
+import { browserBlocked, type Gateway, type GatewayDriver, type Outbound } from './gateway.js';
 import type { Configuration } from './store.js';
 
 type State = EgressInfo['state'];
@@ -54,15 +53,18 @@ export class NamespaceNetworks implements NamespaceNetwork {
 
   constructor(private driver: GatewayDriver, private config: () => Configuration) {}
 
-  private proxy(id: string) {
+  /** 没有出口时返回空值；只有内置直连分组才会得到直连，节点缺失不会。 */
+  private proxy(id: string): Outbound | null | undefined | '' {
     const c = this.config();
-    const nodeId = c.namespaces.find(n => n.id === id)?.nodeId;
+    const space = c.namespaces.find(n => n.id === id);
+    if (space?.kind === 'direct') return 'direct';
+    const nodeId = space?.nodeId;
     return nodeId && c.nodes.find(n => n.id === nodeId)?.proxy;
   }
 
   private requireBrowserTarget(
     namespaceId: string, parentNetns: string, generation: number,
-    expected?: { space: Space; gateway: Gateway; proxy: ProxySpec },
+    expected?: { space: Space; gateway: Gateway; proxy: Outbound },
   ) {
     if (this.closed || this.generation !== generation || this.paused.has(namespaceId)) throw browserBlocked();
     const proxy = this.proxy(namespaceId);
@@ -124,10 +126,11 @@ export class NamespaceNetworks implements NamespaceNetwork {
   }
 
   view(id: string): TopologyNamespace {
-    const { name, nodeId } = this.config().namespaces.find(n => n.id === id)!;
+    const { name, nodeId, kind } = this.config().namespaces.find(n => n.id === id)!;
     const state = this.state(id);
-    const reason = state === 'blocked' ? '没有可用节点，已断网' : state === 'fault' ? '网关或节点故障，已断网' : undefined;
-    return { id, name, nodeId, state, reason, exit: this.spaces.get(id)?.exit };
+    const reason = state === 'blocked' ? '没有可用节点，已断网'
+      : state === 'fault' ? kind === 'direct' ? '本机网络不通，已断网' : '网关或节点故障，已断网' : undefined;
+    return { id, name, ...(kind && { kind }), nodeId, state, reason, exit: this.spaces.get(id)?.exit };
   }
 
   onState(cb: (id: string, state: State) => void) {
@@ -170,7 +173,7 @@ export class NamespaceNetworks implements NamespaceNetwork {
     if (failed) throw failed.reason;
   }
 
-  private async start(id: string, s: Space, proxy: ProxySpec) {
+  private async start(id: string, s: Space, proxy: Outbound) {
     try {
       const running = !!s.gateway && s.state === 'ok';
       if (!running) {
@@ -326,7 +329,7 @@ export class NamespaceNetworks implements NamespaceNetwork {
   }
 
   /** 测速独占临时 netns，绝不改动业务中的网关。 */
-  async test(proxy: ProxySpec) {
+  async test(proxy: Outbound) {
     if (this.closed) throw blocked();
     const netns = await this.driver.create();
     try {

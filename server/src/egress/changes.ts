@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { topologyMemberKey as key, type TopologyMember, type TopologyChange, type TopologyImpact, type TopologyMemberInfo } from '@cosyee/shared';
+import { DIRECT_NAMESPACE_ID, topologyMemberKey as key, type TopologyMember, type TopologyChange, type TopologyImpact, type TopologyMemberInfo } from '@cosyee/shared';
 import { downloadSubscription, label, manualNode, parseNodes, subscriptionUrl, validId, type LegacySource } from './nodes.js';
 import { check, memberOf, validate, type Configuration } from './store.js';
 
@@ -10,6 +10,7 @@ export interface Imports {
 
 /** 按账号选节点时自动建的分组；搬空后自动删除，用户手工建的不删。 */
 const AUTO = 'auto-';
+const automatic = (id: string) => id.startsWith(AUTO) || id === DIRECT_NAMESPACE_ID;
 
 function find<T extends { id: string }>(rows: T[], id: string): T {
   const row = rows.find(n => n.id === id);
@@ -25,6 +26,13 @@ export async function plan(before: Configuration, changes: TopologyChange[], mem
   const catalog = new Map(members.map(m => [key(m.member), m]));
   let blocked: string | undefined;
 
+  function direct() {
+    if (!next.namespaces.some(n => n.id === DIRECT_NAMESPACE_ID)) {
+      next.namespaces.push({ id: DIRECT_NAMESPACE_ID, name: '直连', kind: 'direct', nodeId: null });
+    }
+    return DIRECT_NAMESPACE_ID;
+  }
+
   /** 共用登录态的成员一起走；namespaceId 为 null 是解除绑定，已删除的账号也允许。 */
   function move(target: TopologyMember, to: string | null | ((info: TopologyMemberInfo) => string)) {
     const who = key(memberOf(target));
@@ -37,7 +45,8 @@ export async function plan(before: Configuration, changes: TopologyChange[], mem
       const k = key(member);
       if (namespaceId === null) bindings.delete(k);
       else {
-        blocked ??= catalog.get(k)?.locked;
+        const other = catalog.get(k);
+        blocked ??= other?.locked ?? (namespaceId === DIRECT_NAMESPACE_ID ? undefined : other?.directOnly);
         bindings.set(k, { ...member, namespaceId });
       }
     }
@@ -59,6 +68,9 @@ export async function plan(before: Configuration, changes: TopologyChange[], mem
   for (const change of changes) {
     check(change && typeof change === 'object');
     if (change.op !== 'bind' && change.op !== 'assign' && change.op !== 'legacy.import') validId(change.id);
+    if (change.op.startsWith('namespace.')) {
+      check((change as { id: string }).id !== DIRECT_NAMESPACE_ID, '直连是内置出口，不能修改');
+    }
     switch (change.op) {
       case 'namespace.create':
         next.namespaces.push({ id: change.id, name: label(change.name), nodeId: change.nodeId ?? null });
@@ -75,9 +87,14 @@ export async function plan(before: Configuration, changes: TopologyChange[], mem
         find(next.namespaces, change.id).nodeId = change.nodeId;
         break;
       case 'bind':
-        move(change.member, change.namespaceId);
+        move(change.member, change.namespaceId === DIRECT_NAMESPACE_ID ? direct() : change.namespaceId);
         break;
       case 'assign': {
+        if (change.direct !== undefined) {
+          check(change.direct === true && change.nodeId === undefined, '指定的出口无效');
+          move(change.member, direct());
+          break;
+        }
         const { nodeId } = change;
         check(nodeId === null || typeof nodeId === 'string', '指定的节点无效');
         if (nodeId === null) {
@@ -151,7 +168,7 @@ export async function plan(before: Configuration, changes: TopologyChange[], mem
 
   // 只清这次搬空的自动分组，原本就空着的不动。
   const occupied = new Set([...bindings.values()].map(b => b.namespaceId));
-  const vacated = new Set(before.bindings.map(b => b.namespaceId).filter(id => id.startsWith(AUTO) && !occupied.has(id)));
+  const vacated = new Set(before.bindings.map(b => b.namespaceId).filter(id => automatic(id) && !occupied.has(id)));
   next.namespaces = next.namespaces.filter(n => !vacated.has(n.id));
 
   const counts = new Map<string, number>();

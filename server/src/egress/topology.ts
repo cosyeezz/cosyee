@@ -25,6 +25,8 @@ export interface TopologyAccount extends EngineAccountInfo {
   kiroId?: string;
   /** 这种账号还不能在虚拟机里运行的原因；有值时也不能绑定。 */
   unsupported?: string;
+  /** 只能选直连的原因；这种账号在本机运行。 */
+  directOnly?: string;
 }
 export interface TopologyOptions {
   machine: string;
@@ -93,8 +95,8 @@ function isReadOnlyUnbindRequest(body: unknown): boolean {
   if (!Array.isArray(changes) || changes.length === 0) return false;
   return changes.every(c => {
     if (!c || typeof c !== 'object') return false;
-    const change = c as { op?: unknown; namespaceId?: unknown; nodeId?: unknown; member?: unknown };
-    if (!(change.op === 'bind' && change.namespaceId === null) && !(change.op === 'assign' && change.nodeId === null)) return false;
+    const change = c as { op?: unknown; namespaceId?: unknown; nodeId?: unknown; direct?: unknown; member?: unknown };
+    if (!(change.op === 'bind' && change.namespaceId === null) && !(change.op === 'assign' && change.nodeId === null && change.direct === undefined)) return false;
     const m = change.member as { kind?: unknown; type?: unknown; accountId?: unknown; profileId?: unknown } | null | undefined;
     if (!m || typeof m !== 'object') return false;
     if (m.kind === 'account') return typeof m.type === 'string' && typeof m.accountId === 'string';
@@ -140,8 +142,9 @@ export class TopologyService {
     const lookup = (m: TopologyMember) => this.bindingsByKey.get(key(m)) ?? null;
     const info = (id: string | null): EgressInfo => {
       if (id === null) return { mode: 'direct', state: 'ok' };
-      const { name, state, reason } = this.network.view(id);
-      return { mode: 'proxy', label: name, state, reason };
+      const { name, kind, state, reason } = this.network.view(id);
+      return { ...(kind === 'direct' ? { mode: 'direct', placement: 'vm' } as const : { mode: 'proxy' } as const),
+        label: name, state, reason };
     };
     this.bindings = {
       namespaceOf: a => {
@@ -233,8 +236,11 @@ export class TopologyService {
       const member: Account = { kind: 'account', type, accountId };
       const namespaceId = this.bindings.namespaceOf(a.ref);
       const info: TopologyMemberInfo = {
-        member, label: a.label, groupLabel: a.groupLabel, icon: a.icon, locked: a.locked || a.unsupported || unsupported,
+        member, label: a.label, groupLabel: a.groupLabel, icon: a.icon, 
+        // 只能直连的账号在本机运行，与虚拟机能不能用无关。
+        locked: a.locked || a.unsupported || (a.directOnly && !this.o.readOnly ? undefined : unsupported),
         ...(a.unsupported ? { unsupported: a.unsupported } : {}),
+        ...(a.directOnly ? { directOnly: a.directOnly } : {}),
         ...(this.o.readOnly && namespaceId !== null && !a.locked ? { unbindOnly: true } : {}),
         namespaceId, active: 0,
       };
@@ -358,7 +364,7 @@ export class TopologyService {
         profileId, label, tabs, effect: effects.get(key({ kind: 'browser', profileId }))!,
       })).sort((a, b) => a.profileId.localeCompare(b.profileId)),
       warnings: [
-        ...next.namespaces.filter(n => !n.nodeId &&
+        ...next.namespaces.filter(n => !n.nodeId && n.kind !== 'direct' &&
           (spaces.has(n.id) || moves.some(m => m.to === n.id) || !this.config.namespaces.some(prev => prev.id === n.id)))
           .map(n => n.name + ' 没有节点，成员将无法联网'),
         ...(moves.some(m => m.from !== null && m.to === null && m.member.kind === 'account')

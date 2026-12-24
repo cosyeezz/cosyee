@@ -11,9 +11,8 @@ import {
   type VmHost,
 } from '../engine/contract.js';
 import { RuntimeGate } from '../engine/runtime/gate.js';
-import type { Gateway, GatewayDriver } from './gateway.js';
+import type { Gateway, GatewayDriver, Outbound } from './gateway.js';
 import { KiroPool, kiroDirectory, type KiroDriver, type KiroLaunch } from './kiro.js';
-import type { ProxySpec } from './nodes.js';
 import type { TopologyOptions } from './topology.js';
 import { acquireLock } from './lock.js';
 import { TopologyStore } from './store.js';
@@ -35,7 +34,7 @@ interface FakeGateway extends Gateway {
 }
 
 function makeGatewayDriver() {
-  const starts: { netns: string; proxy: ProxySpec }[] = [];
+  const starts: { netns: string; proxy: Outbound }[] = [];
   const gateways: FakeGateway[] = [];
   const removed: string[] = [];
   let created = 0;
@@ -746,6 +745,84 @@ describe('TopologyService', () => {
     expect(service.browserEgress.info('p1')).toEqual(expected);
   });
 
+  const A1 = { kind: 'account', type: 'claude', accountId: 'a1' } as const;
+
+  it('没配置、节点、直连三种状态各走各的，搬空后直连分组自动删除', async () => {
+    const { service, gatewayFake } = await setup({
+      accounts: [account('claude', 'a1')], profiles: [{ profileId: 'p1', label: '浏览器', tabs: 0 }],
+    });
+    await applyChanges(service, 0, baselineV0);
+    const { view, impact } = await applyChanges(service, 1, [
+      { op: 'assign', member: A1, direct: true }, { op: 'assign', member: { kind: 'browser', profileId: 'p1' }, direct: true },
+    ]);
+    expect(view.namespaces.filter(n => n.kind === 'direct')).toEqual([
+      expect.objectContaining({ id: 'direct', name: '直连', nodeId: null, state: 'idle' })]);
+    expect(impact.warnings).toEqual([]);
+    const direct = { mode: 'direct', placement: 'vm', label: '直连', state: 'idle' };
+    expect(service.bindings.info(refOf('claude', 'a1'))).toEqual(direct);
+    expect(service.browserEgress.info('p1')).toEqual(direct);
+    await service.network.ensure('direct');
+    expect(gatewayFake.starts.map(s => s.proxy)).toEqual(['direct']);
+
+    await applyChanges(service, 2, [{ op: 'assign', member: A1, nodeId: 'n1' },
+      { op: 'assign', member: { kind: 'browser', profileId: 'p1' }, nodeId: null }]);
+    expect(service.bindings.namespaceOf(refOf('claude', 'a1'))).toBe('ns1');
+    expect(service.browserEgress.namespaceOf('p1')).toBeNull();
+    expect((await service.view()).namespaces.map(n => n.id)).toEqual(['ns1', 'ns2']);
+    expect(gatewayFake.gateways[0].stop).toHaveBeenCalled();
+    expect(gatewayFake.removed).toHaveLength(1);
+  });
+
+  it('节点故障或被删后不出现直连，直连故障也不换节点', async () => {
+    const { service, gatewayFake } = await setup({ accounts: [account('claude', 'a1'), account('claude', 'a2')] });
+    await applyChanges(service, 0, baselineV0);
+    await applyChanges(service, 1, [{ op: 'assign', member: A1, nodeId: 'n1' },
+      { op: 'assign', member: { ...A1, accountId: 'a2' }, direct: true }]);
+    gatewayFake.setFailure('verify');
+    await faultOf(() => service.network.ensure('ns1'));
+    expect(gatewayFake.starts.map(s => s.proxy)).not.toContain('direct');
+    gatewayFake.starts.length = 0;
+    await faultOf(() => service.network.ensure('direct'));
+    expect(gatewayFake.starts.map(s => s.proxy)).toEqual(['direct']);
+    expect(service.bindings.info(refOf('claude', 'a2'))).toEqual(
+      { mode: 'direct', placement: 'vm', label: '直连', state: 'fault', reason: '本机网络不通，已断网' });
+    gatewayFake.setFailure(null);
+    gatewayFake.starts.length = 0;
+    await applyChanges(service, 2, [{ op: 'node.remove', id: 'n1', replaceWith: null }]);
+    expect(service.bindings.info(refOf('claude', 'a1'))).toMatchObject({ mode: 'proxy', state: 'blocked' });
+    await faultOf(() => service.network.ensure('ns1'));
+    expect(gatewayFake.starts.map(s => s.proxy)).not.toContain('direct');
+  });
+
+  it('直连分组不能改名、删除、挂节点或冒名新建，参数含糊时拒绝', async () => {
+    const { service } = await setup({ accounts: [account('claude', 'a1')] });
+    await applyChanges(service, 0, baselineV0);
+    await applyChanges(service, 1, [{ op: 'assign', member: A1, direct: true }]);
+    for (const change of [
+      { op: 'namespace.rename', id: 'direct', name: 'x' }, { op: 'namespace.remove', id: 'direct' },
+      { op: 'namespace.node', id: 'direct', nodeId: 'n1' }, { op: 'namespace.create', id: 'direct', name: 'x', nodeId: 'n1' },
+      { op: 'assign', member: A1, direct: true, nodeId: 'n1' }, { op: 'assign', member: A1, direct: false },
+      { op: 'assign', member: A1 },
+    ]) {
+      expect((await faultOf(() => service.preview({ version: 2, changes: [change as TopologyChange] }))).code).toBe('INVALID_ARGUMENT');
+    }
+  });
+
+  it('只能直连的账号不能绑节点，虚拟机不可用时仍能选直连', async () => {
+    const reason = '还不能在虚拟机里运行，只能直连';
+    const { service } = await setup({ accounts: [account('dsh', 'd1', { directOnly: reason })],
+      vmStatus: { kind: 'none', state: 'unsupported', reason: '本机不支持虚拟机' } });
+    await applyChanges(service, 0, baselineV0);
+    const member = { kind: 'account', type: 'dsh', accountId: 'd1' } as const;
+    for (const change of [{ op: 'assign', member, nodeId: 'n1' }, { op: 'bind', member, namespaceId: 'ns1' }] as TopologyChange[]) {
+      const impact = await service.preview({ version: 1, changes: [change] });
+      expect(impact.blocked).toBe(reason);
+      await faultOf(() => service.apply({ version: 1, changes: [change], token: impact.token }));
+    }
+    const { view } = await applyChanges(service, 1, [{ op: 'assign', member, direct: true }]);
+    expect(view.members.find(m => m.label === 'dsh-d1')).toMatchObject({ namespaceId: 'direct', directOnly: reason });
+  });
+
   it('网关故障时账号和浏览器出口均为 proxy fault，绝不回落 direct', async () => {
     const env = await setup({
       accounts: [account('claude', 'a1')],
@@ -1198,7 +1275,7 @@ describe('TopologyService', () => {
       const hold = new Promise<void>(resolve => { release = resolve; });
       const start = gateways.driver.start;
       gateways.driver.start = async (netns, proxy) => {
-        if (proxy.server === '203.0.113.4') await hold;
+        if (proxy !== 'direct' && proxy.server === '203.0.113.4') await hold;
         return start(netns, proxy);
       };
       const slow = test('n2');

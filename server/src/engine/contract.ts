@@ -669,11 +669,16 @@ export interface VmHost {
   onState(cb: (s: VmStatus) => void): () => void;
 }
 
+/** 出口在虚拟机里：走节点，或明确标为虚拟机的直连。没有标记的直连一律算本机。 */
+export function vmEgress(info: Pick<EgressInfo, 'mode' | 'placement'>): boolean {
+  return info.mode === 'proxy' || info.placement === 'vm';
+}
+
 /** 由 I 组实现：拓扑里账号的绑定，A 组的 Placement 只读它 */
 export interface EgressBindings {
-  /** 同步读当前绑定；没放进 Namespace 返回 null（直连） */
+  /** 同步读当前绑定；null 表示在本机运行，空串表示没有网络配置、不能启动 */
   namespaceOf(account: AccountRef): string | null;
-  /** 直连返回 { mode: 'direct', state: 'ok' } */
+  /** 本机直连返回 { mode: 'direct', state: 'ok' }，虚拟机直连带 placement: 'vm' */
   info(account: AccountRef): EgressInfo;
   /** 绑定或 Namespace 状态变了；应用改动时，I 组先经 AccountGate.exclusive 停掉占用者再改绑定再通知 */
   onChange(cb: (accounts: AccountRef[]) => void): () => void;

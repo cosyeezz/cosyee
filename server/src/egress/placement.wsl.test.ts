@@ -77,7 +77,7 @@ ${prefix.join(' ')} ip addr add 10.89.0.8/32 dev lo`], { input: binary });
           const gateway = await driver.start(ns, proxy);
           // 仅替换公网探针，核实真实响应来自指定代理。
           return { ...gateway, async verify() {
-            await expect.poll(async () => (await request(ns)).stdout, { timeout: 8000 }).toBe(String(proxy.port));
+            await expect.poll(async () => (await request(ns)).stdout, { timeout: 8000 }).toBe(String((proxy as { port: number }).port));
             return { ip: '127.0.0.1', checkedAt: Date.now() };
           } };
         } },

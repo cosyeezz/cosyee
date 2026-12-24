@@ -1,4 +1,5 @@
 import path from 'node:path';
+import { DIRECT_NAMESPACE_ID } from '@cosyee/shared';
 import { afterEach, expect, it, vi } from 'vitest';
 import type { TopologyService } from '../../egress/topology.js';
 import type { AccountGate, GuestInstall, VmHost } from '../contract.js';
@@ -75,4 +76,40 @@ it('Claude 安装描述正确，Codex 和 Pi 安装描述不变', async () => {
   expect(await bridgeOpts[0].guestInstall('codex')).toEqual(result.codexGuest);
   expect(await bridgeOpts[0].guestInstall('pi')).toEqual(await result.piGuest());
   await expect(bridgeOpts[0].guestInstall('unknown')).rejects.toMatchObject({ code: 'UNSUPPORTED' });
+});
+
+function bindings(bound: Record<string, string>) {
+  const topology = { bindings: {
+    namespaceOf: (ref: { type: string }) => bound[ref.type] ?? null,
+    info: () => ({ mode: 'direct', placement: 'vm', state: 'fault' }), onChange: () => () => {},
+  }, network: {} } as unknown as TopologyService;
+  const vm = { paths: {}, onState: vi.fn(() => () => {}) } as unknown as VmHost;
+  const { routing } = virtualPlacement(vm, topology, {} as AccountGate, { codex: '1.2.3', pi: '4.5.6' });
+  return (type: string) => {
+    const ref = { machine: 'local', type, accountId: 'a' };
+    return [routing.bindings.namespaceOf(ref), routing.bindings.info(ref)];
+  };
+}
+const blocked = ['', { mode: 'proxy', state: 'blocked', reason: '请先为账号选择网络' }];
+
+it('没配置网络的账号都不能启动，不会得到本机运行', () => {
+  const at = bindings({});
+  for (const type of ['claude', 'codex', 'pi', 'agy', 'kirocli', 'codebuddy', 'dsh', 'unknown']) expect(at(type)).toEqual(blocked);
+});
+
+it('只有 CodeBuddy 和 DSH 选直连后在本机运行，其余类型的直连仍在虚拟机', () => {
+  const at = bindings(Object.fromEntries(['claude', 'agy', 'kirocli', 'codebuddy', 'dsh', 'unknown'].map(t => [t, DIRECT_NAMESPACE_ID])));
+  for (const type of ['codebuddy', 'dsh']) {
+    // 虚拟机直连的故障状态不影响在本机运行的账号。
+    expect(at(type)).toEqual([null, { mode: 'direct', placement: 'host', label: '直连', state: 'ok' }]);
+  }
+  for (const type of ['claude', 'agy', 'kirocli', 'unknown']) {
+    expect(at(type)).toEqual([DIRECT_NAMESPACE_ID, { mode: 'direct', placement: 'vm', state: 'fault' }]);
+  }
+});
+
+it('配置文件被手工改成节点时，CodeBuddy 和 DSH 仍然阻断', () => {
+  const at = bindings({ codebuddy: 'ns1', dsh: 'ns1' });
+  expect(at('codebuddy')).toEqual(blocked);
+  expect(at('dsh')).toEqual(blocked);
 });

@@ -8,8 +8,9 @@ import { randomUUID } from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { EFFORTS, type AccountRef, type CliModel, type CliModelList, type Effort, type EngineModel } from '@cosyee/shared';
+import { EFFORTS, type AccountRef, type CliModel, type CliModelList, type Effort, type EgressInfo, type EngineModel } from '@cosyee/shared';
 import { isIsolatedDir } from './accounts/isolated.js';
+import { vmEgress } from './engine/contract.js';
 import { activeConfigDir } from './paths.js';
 import { LineSplitter } from './transcript.js';
 import { apiFlagEnv, claudeEnv, removePrivateSettings, resolveClaude, spawnSpec, writePrivateSettings, watchProxyChild } from './claude/bin.js';
@@ -115,12 +116,12 @@ export function engineModelsToFetched(raw: readonly EngineModel[] | null | undef
 
 export interface VmClaudeModelsBridge {
   namespaceOf(ref: AccountRef): string | null | undefined;
-  egressInfo(ref: AccountRef): { mode: string; state: string };
+  egressInfo(ref: AccountRef): EgressInfo;
   vmRunning(): Promise<boolean>;
   models(ref: AccountRef): Promise<EngineModel[]>;
 }
 
-/** 独立 Claude 账号的虚拟机模型查询：未绑节点或虚拟机未运行时返回 null，不回落本机。 */
+/** 独立 Claude 账号的虚拟机模型查询：没配置网络或虚拟机未运行时返回 null，不回落本机。 */
 export async function fetchIsolatedClaudeModels(
   bridge: VmClaudeModelsBridge | undefined,
   accountId: string,
@@ -129,7 +130,7 @@ export async function fetchIsolatedClaudeModels(
   const ref: AccountRef = { machine: 'local', type: 'claude', accountId };
   if (!bridge.namespaceOf(ref)) return null;
   const egress = bridge.egressInfo(ref);
-  if (egress.mode !== 'proxy' || (egress.state !== 'ok' && egress.state !== 'idle')) return null;
+  if (!vmEgress(egress) || (egress.state !== 'ok' && egress.state !== 'idle')) return null;
   if (!(await bridge.vmRunning())) return null;
   try {
     return engineModelsToFetched(await bridge.models(ref));

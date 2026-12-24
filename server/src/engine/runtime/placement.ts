@@ -6,7 +6,7 @@ import { join } from 'node:path';
 import type { Duplex } from 'node:stream';
 import type { AccountRef } from '@cosyee/shared';
 import {
-  EngineFault, fault, type AccountGate, type DriverContext, type DriverSpawnOptions, type EgressBindings, type EngineAdapter, type EngineLog,
+  EngineFault, fault, vmEgress, type AccountGate, type DriverContext, type DriverSpawnOptions, type EgressBindings, type EngineAdapter, type EngineLog,
   type HostServices, type Placement, type PlacementTarget, type SandboxHandle, type SandboxMount,
 } from '../contract.js';
 import { accountKey, asFault } from './common.js';
@@ -83,8 +83,7 @@ export class RuntimePlacement implements Placement {
     const target = this.resolve(ref);
     if ((this.options.machine !== undefined && ref.machine !== this.options.machine)
         || (expected && !same(target, expected))
-        || (target.mode === 'vm' ? !this.options.sandbox || !target.namespaceId || info.mode !== 'proxy'
-          : info.mode !== 'direct')
+        || (target.mode === 'vm' ? !this.options.sandbox || !target.namespaceId || !vmEgress(info) : vmEgress(info))
         || info.state !== 'ok') {
       throw fault('EGRESS_BLOCKED', info.reason ?? '出口尚未放行');
     }
@@ -94,7 +93,7 @@ export class RuntimePlacement implements Placement {
   async prepare(ref: AccountRef) {
     const target = this.resolve(ref);
     const info = this.egress(ref);
-    if (target.mode === 'vm' && target.namespaceId && info.mode === 'proxy' && info.state === 'idle'
+    if (target.mode === 'vm' && target.namespaceId && vmEgress(info) && info.state === 'idle'
         && (!this.options.machine || ref.machine === this.options.machine) && this.options.sandbox?.network) {
       try { await this.options.sandbox.network.ensure(target.namespaceId); }
       catch (e) { throw blocked(e); }

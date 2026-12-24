@@ -179,7 +179,7 @@ describe('独立 Claude 账号：翻译启动拦截与虚拟机连通性测试',
       factory,
     }, { id: 'iso1', model: 'haiku', prompt: 'Reply OK', timeoutMs: 5000 });
     expect(unbound.ok).toBe(false);
-    expect(unbound.error).toContain('绑定节点');
+    expect(unbound.error).toContain('选择网络');
     expect(factory).not.toHaveBeenCalled();
 
     // 虚拟机未运行

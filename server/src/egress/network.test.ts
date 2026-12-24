@@ -2,7 +2,7 @@ import { PassThrough } from 'node:stream';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { EgressInfo, TopologyExit } from '@cosyee/shared';
 import { EngineFault, type VmHost } from '../engine/contract.js';
-import { GATEWAY, gatewayConfig, vmGateways } from './gateway.js';
+import { directConfig, GATEWAY, gatewayConfig, vmGateways, type Outbound } from './gateway.js';
 import { changedSpaces, NamespaceNetworks } from './network.js';
 import type { Gateway, GatewayDriver } from './gateway.js';
 import type { NodeEntry, ProxySpec } from './nodes.js';
@@ -27,8 +27,8 @@ interface FakeGateway extends Gateway {
   stop: ReturnType<typeof vi.fn>;
 }
 
-function fakeDriver(options: { verify?: (proxy: ProxySpec) => Promise<TopologyExit> } = {}) {
-  const starts: { netns: string; proxy: ProxySpec }[] = [];
+function fakeDriver(options: { verify?: (proxy: Outbound) => Promise<TopologyExit> } = {}) {
+  const starts: { netns: string; proxy: Outbound }[] = [];
   const gateways: FakeGateway[] = [];
   const removed: string[] = [];
   const events: string[] = [];
@@ -69,7 +69,7 @@ function fakeDriver(options: { verify?: (proxy: ProxySpec) => Promise<TopologyEx
   };
   return {
     driver, starts, gateways, removed, events, browserVerified,
-    setVerify(fn: (proxy: ProxySpec) => Promise<TopologyExit>) { verify = fn; },
+    setVerify(fn: (proxy: Outbound) => Promise<TopologyExit>) { verify = fn; },
     setBrowserVerify(fn: (netns: string) => Promise<void>) { verifyBrowser = fn; },
     setFailStart(value: boolean) { failStart = value; },
   };
@@ -610,6 +610,19 @@ describe('网关配置与变更范围', () => {
       'client-fingerprint': 'firefox', 'reality-opts': { 'support-x25519mlkem768': false },
     });
     expect(gatewayConfig(base).proxies[0]).not.toHaveProperty('client-fingerprint');
+  });
+
+  it('直连配置没有代理节点，先拒绝本机和元数据地址，并按真实地址判断', () => {
+    const cfg = directConfig();
+    expect(cfg.proxies).toEqual([]);
+    expect(cfg.rules.at(-1)).toBe('MATCH,DIRECT');
+    for (const cidr of ['127.0.0.0/8', '0.0.0.0/8', '169.254.0.0/16', '224.0.0.0/4']) {
+      expect(cfg.rules.slice(0, -1)).toContain(`IP-CIDR,${cidr},REJECT`);
+    }
+    // 假地址模式下域名会在拨号时再解析一次，能绕过上面的规则。
+    expect(cfg.dns['enhanced-mode']).toBe('normal');
+    expect(cfg.dns.nameserver).toEqual(['system']);
+    expect(JSON.stringify(gatewayConfig({ type: 'socks5', server: '203.0.113.1', port: 1 }))).not.toContain('DIRECT');
   });
 
   it('gatewayConfig 固定 mihomo 参数并只带一个代理出站', () => {

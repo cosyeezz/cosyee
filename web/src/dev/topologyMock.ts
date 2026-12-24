@@ -1,5 +1,6 @@
 import {
   TOPOLOGY_ROUTES,
+  DIRECT_NAMESPACE_ID,
   topologyMemberKey,
   type EngineVmStatus,
   type TopologyApply,
@@ -293,7 +294,12 @@ function applyChanges(view: TopologyView, changes: TopologyChange[]): TopologyVi
         moveMember(topologyMemberKey(change.member), change.namespaceId);
         break;
       case 'assign': {
-        if (change.nodeId === null) {
+        if (change.direct) {
+          if (!namespaces.some((item) => item.id === DIRECT_NAMESPACE_ID)) {
+            namespaces.push({ id: DIRECT_NAMESPACE_ID, name: '直连', kind: 'direct', nodeId: null, state: 'idle' });
+          }
+          moveMember(topologyMemberKey(change.member), DIRECT_NAMESPACE_ID);
+        } else if (change.nodeId === null) {
           moveMember(topologyMemberKey(change.member), null);
         } else {
           let ns = namespaces.find((item) => item.nodeId === change.nodeId);

@@ -1,4 +1,5 @@
 import path from 'node:path';
+import { DIRECT_NAMESPACE_ID, type AccountRef, type EgressInfo } from '@cosyee/shared';
 import type { TopologyService } from '../../egress/topology.js';
 import { checkInstall } from '../../vm/install.js';
 import { vmRuntimeBridge } from '../../vm/runtimeBridge.js';
@@ -10,6 +11,9 @@ export function placementVm(home: string) {
   const name = process.env.COSYEE_ENGINE_VM_NAME || 'cosyee-engine-v2';
   return createVmHost({ name, disk: path.join(home, name) });
 }
+
+/** 还不能在虚拟机里运行、只能选直连的引擎，在本机启动。 */
+export const HOST_ONLY_ENGINES: ReadonlySet<string> = new Set(['codebuddy', 'dsh']);
 
 export const CLAUDE_GUEST_INSTALL: GuestInstall = {
   kind: 'archive',
@@ -27,11 +31,19 @@ export function virtualPlacement(vm: VmHost, topology: TopologyService, gate: Ac
   checkInstall(codexGuest);
   checkInstall(pi);
   checkInstall(claudeGuest);
-  // null 在放置协议中表示宿主直连；未绑定必须保持 VM 目标且不可通过核验。
+  // null 在放置协议中表示本机运行，只在 namespaceOf 这一处产生；没配置网络必须保持虚拟机目标且不可通过核验。
+  function namespaceOf(ref: AccountRef) {
+    const id = topology.bindings.namespaceOf(ref);
+    if (!HOST_ONLY_ENGINES.has(ref.type)) return id ?? '';
+    return id === DIRECT_NAMESPACE_ID ? null : '';
+  }
+  function info(ref: AccountRef): EgressInfo {
+    const id = namespaceOf(ref);
+    if (id === null) return { mode: 'direct', placement: 'host', label: '直连', state: 'ok' };
+    return id ? topology.bindings.info(ref) : { mode: 'proxy', state: 'blocked', reason: '请先为账号选择网络' };
+  }
   const bindings: EgressBindings = {
-    namespaceOf: ref => topology.bindings.namespaceOf(ref) ?? '',
-    info: ref => topology.bindings.namespaceOf(ref) ? topology.bindings.info(ref) :
-      { mode: 'proxy', state: 'blocked', reason: '请先为账号绑定网络出口' },
+    namespaceOf, info,
     onChange: topology.bindings.onChange,
   };
   const routing = vmRuntimeBridge({ machine: 'local', gate, bindings, network: topology.network }, vm, {

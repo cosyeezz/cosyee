@@ -12,23 +12,47 @@ export interface Gateway {
   stop(): Promise<void>;
 }
 
+/** 'direct' 是用户明确选的直连，只来自内置直连分组；节点缺失或故障时不会得到它。 */
+export type Outbound = ProxySpec | 'direct';
+
 export interface GatewayDriver {
   create(): Promise<string>;
-  start(netns: string, proxy: ProxySpec): Promise<Gateway>;
+  start(netns: string, proxy: Outbound): Promise<Gateway>;
   remove(netns: string): Promise<void>;
   /** 浏览器身份 netns 的隔离核验；缺失时必须由调用方按断网处理，不能假成功。 */
   verifyBrowser?(netns: string): Promise<void>;
 }
 
+const base = {
+  mode: 'rule', 'log-level': 'silent', ipv6: false, 'allow-lan': false,
+  'find-process-mode': 'off', 'geo-auto-update': false,
+  tun: {
+    enable: true, device: 'tun0', stack: 'gvisor', mtu: 1500,
+    'auto-route': false, 'auto-redirect': false, 'auto-detect-interface': false,
+    'dns-hijack': ['any:53', 'tcp://any:53'],
+  },
+};
+
+/** 直连也不能碰的地址：本机回环、链路本地（含云元数据）、组播和保留段。虚拟机自己的地址和网关启动时再加。 */
+const DIRECT_DENIED = ['0.0.0.0/8', '127.0.0.0/8', '169.254.0.0/16', '224.0.0.0/4', '240.0.0.0/4'];
+
+/** 直连：同一套隔离网络，只把出站换成本机网络。 */
+export function directConfig() {
+  return {
+    ...base,
+    dns: {
+      // 返回真实地址，连接时只按地址判断和拨号。假地址模式会在拨号时再解析一次，域名可以借此绕过拒绝规则。
+      enable: true, ipv6: false, 'enhanced-mode': 'normal', 'use-hosts': false, 'use-system-hosts': false,
+      nameserver: ['system'],
+    },
+    proxies: [],
+    rules: [...DIRECT_DENIED.map(cidr => `IP-CIDR,${cidr},REJECT`), 'MATCH,DIRECT'],
+  };
+}
+
 export function gatewayConfig(proxy: ProxySpec) {
   return {
-    mode: 'rule', 'log-level': 'silent', ipv6: false, 'allow-lan': false,
-    'find-process-mode': 'off', 'geo-auto-update': false,
-    tun: {
-      enable: true, device: 'tun0', stack: 'gvisor', mtu: 1500,
-      'auto-route': false, 'auto-redirect': false, 'auto-detect-interface': false,
-      'dns-hijack': ['any:53', 'tcp://any:53'],
-    },
+    ...base,
     dns: {
       enable: true, ipv6: false, 'enhanced-mode': 'fake-ip', 'use-hosts': false, 'use-system-hosts': false,
       nameserver: ['https://1.1.1.1/dns-query#ONLY'],
@@ -51,6 +75,13 @@ config = json.loads(sys.stdin.readline())
 if b'v1.19.35 ' not in sp.check_output(['mihomo','-v']):
     raise RuntimeError('mihomo version')
 target = sys.argv[1]
+if config['rules'][-1] == 'MATCH,DIRECT':
+    # 虚拟机自己的地址和网关后面是管理通道和宿主机，直连也不放行。取不到就不启动。
+    own = [a['local'] for i in json.loads(sp.check_output(['ip','-j','-4','addr'])) for a in i.get('addr_info',[])]
+    gate = [r['gateway'] for r in json.loads(sp.check_output(['ip','-j','-4','route'])) if r.get('gateway')]
+    if not gate:
+        raise RuntimeError('no gateway')
+    config['rules'][:0] = ['IP-CIDR,'+ip+'/32,REJECT' for ip in sorted({*own,*gate})]
 if os.path.samefile(target, '/proc/self/ns/net'):
     raise RuntimeError('root network')
 recv, send = socket.socketpair()
@@ -172,7 +203,7 @@ export function vmGateways(vm: VmHost): GatewayDriver {
       if (result.code !== 0 || !/^net:\[\d+\]$/.test(result.stdout.trim())) throw browserBlocked();
     },
     async start(netns, proxy) {
-      const config = gatewayConfig(proxy);
+      const config = proxy === 'direct' ? directConfig() : gatewayConfig(proxy);
       const proc = vm.spawn(['/usr/bin/python3', '-I', '-u', '-c', GATEWAY, netns]);
       const { stdin, stdout, stderr } = proc.child;
       const exited = proc.exited.then(() => {}, () => {});
