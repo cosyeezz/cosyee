@@ -15,7 +15,7 @@ it('codex chat 会话独占进程，关闭后不再报告为独占', async () =>
 
 it('codex delegate 单会话独占常驻池，关闭后不再报告为独占', async () => {
   const f = await fixture('codex');
-  const s = await f.start({ sessionId: 'codex-d1', kind: 'delegate' }) as DriverSession;
+  const s = await f.start({ sessionId: 'codex-d1', kind: 'delegate', parent: { sessionId: 'parent-1' } }) as DriverSession;
   const info = s.processInfo?.();
   expect(info).toMatchObject({ activeSessions: 1, exclusive: true });
   expect(f.processes.has(info!.pid)).toBe(true);
