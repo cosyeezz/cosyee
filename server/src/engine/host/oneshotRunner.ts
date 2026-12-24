@@ -9,6 +9,7 @@ import type {
   LedgerAccountKind, LedgerBackend,
 } from '@cosyee/shared';
 import { EngineFault, fault, type Engine, type EngineRegistry, type EngineSession } from '../contract.js';
+import { LocalEngine } from '../runtime/engine.js';
 import { waitForReady } from '../consumers/oneshot.js';
 import { openSession, type Binding } from '../consumers/session.js';
 import { assistantText, runTurn, type TurnResult } from '../consumers/turn.js';
@@ -183,6 +184,7 @@ type Probe = {
   type: string;
   expires: number;
   result: Promise<unknown>;
+  cancellable?: boolean;
 };
 
 // 每个 runner 只用一次。按 registry 隔离，翻译补位和辅助请求共用同一份账号能力。
@@ -191,11 +193,11 @@ const PROBE_CACHE_LIMIT = 64;
 const PROBE_CACHE_TTL_MS = 60_000;
 
 /** 账号/模型查询失败返回 undefined，交给 openSession 报更准确的账号或模型错误。 */
-async function loadModels(engine: Engine, accountId?: string): Promise<EngineModel[] | undefined> {
+async function loadModels(engine: Engine, accountId?: string, signal?: AbortSignal): Promise<EngineModel[] | undefined> {
   try {
-    return await engine.models(accountId
-      ? { account: { type: engine.type, machine: engine.machine, accountId } }
-      : undefined);
+    const account = accountId ? { type: engine.type, machine: engine.machine, accountId } : undefined;
+    if (signal && engine instanceof LocalEngine) return await engine.models({ account, openSignal: signal });
+    return await engine.models(account ? { account } : undefined);
   } catch {
     return;
   }
@@ -218,7 +220,7 @@ async function probeImages(
 
 function cachedProbe<T>(
   registry: EngineRegistry, engine: Engine, accountId: string, kind: 'images' | 'models',
-  load: () => Promise<T | undefined>, generation?: number,
+  load: () => Promise<T | undefined>, generation?: number, cancellable = false,
 ): Promise<T | undefined> {
   let cache = probeCaches.get(registry);
   if (!cache) {
@@ -238,22 +240,24 @@ function cachedProbe<T>(
   const { machine, type } = engine;
   const key = JSON.stringify([machine, type, accountId, kind, generation]);
   const hit = cache.get(key);
-  if (hit && hit.expires > Date.now()) return hit.result as Promise<T | undefined>;
+  // 可取消的预检只共享成功结果；在途请求由引擎单飞，分别计数等待者。
+  if (hit && !hit.cancellable && hit.expires > Date.now()) return hit.result as Promise<T | undefined>;
   if (hit) cache.delete(key);
   if (cache.size >= PROBE_CACHE_LIMIT) cache.delete(cache.keys().next().value!);
 
   // 合并并发探测。失败不缓存，也不能删除变更事件后新建的条目。
   const result = load();
-  cache.set(key, { machine, type, result, expires: Date.now() + PROBE_CACHE_TTL_MS });
+  const entry = { machine, type, result, expires: Date.now() + PROBE_CACHE_TTL_MS, cancellable };
+  cache.set(key, entry);
   const discard = () => {
     if (cache.get(key)?.result === result) cache.delete(key);
   };
-  void result.then((value) => { if (!value) discard(); }, discard);
+  void result.then((value) => { if (!value) discard(); else entry.cancellable = false; }, discard);
   return result;
 }
 
-const cachedModels = (registry: EngineRegistry, engine: Engine, accountId: string, generation?: number) =>
-  cachedProbe(registry, engine, accountId, 'models', () => loadModels(engine, accountId), generation);
+const cachedModels = (registry: EngineRegistry, engine: Engine, accountId: string, generation?: number, signal?: AbortSignal) =>
+  cachedProbe(registry, engine, accountId, 'models', () => loadModels(engine, accountId, signal), generation, !!signal && engine instanceof LocalEngine);
 
 /**
  * 旧运行器会忽略或就近调整模型不支持的强度，新层则直接拒绝打开。这里按所选模型先调整好；
@@ -261,11 +265,11 @@ const cachedModels = (registry: EngineRegistry, engine: Engine, accountId: strin
  */
 export async function fitEffort(
   registry: EngineRegistry, engine: Engine, accountId: string | undefined, modelId: string | undefined,
-  requested: string | undefined, fallback: string | undefined, generation?: number,
+  requested: string | undefined, fallback: string | undefined, generation?: number, signal?: AbortSignal,
 ): Promise<string | undefined> {
   const wanted = requested ?? fallback;
   if (!wanted) return;
-  const models = accountId ? await cachedModels(registry, engine, accountId, generation) : await loadModels(engine);
+  const models = accountId ? await cachedModels(registry, engine, accountId, generation, signal) : await loadModels(engine, undefined, signal);
   const model = modelId ? models?.find((m) => m.id === modelId) : models?.find((m) => m.isDefault) ?? models?.[0];
   if (!model) return requested;
   return model.efforts.length ? nearest(model.efforts, wanted) : undefined;

@@ -127,12 +127,14 @@ export class LocalEngine implements Engine {
     return found.ref;
   }
 
-  async models(o?: { account?: AccountRef }) {
+  // 定时任务在 open 前还要按模型目录校准强度；公开查询不携带取消信号。
+  async models(o?: { account?: AccountRef; openSignal?: AbortSignal }) {
+    const signal = o?.openSignal;
     const ref = await this.account(o?.account);
     return withAccount(this.registry.gate, ref, '查询模型', async () => {
       const { driver, account } = await this.registry.placement.driver(ref);
-      return sharedModels(this.registry, driver, account);
-    });
+      return sharedModels(this.registry, driver, account, signal);
+    }, signal);
   }
 
   async quota(a?: AccountRef) {

@@ -649,8 +649,11 @@ describe('只读标记与宿主策略端到端验收', () => {
       });
 
       await expect(runPromise).rejects.toThrow();
+      expect(evidence).toBe('pending');
+      // 委派先返回取消，旧回合的中断证据和宿主桥验证在后台完成。
+      // stopTracked 等终态最多 1500ms，之后才会回报 unknown 并触发 Write。
+      await vi.waitFor(() => expect(writeResult).toBeDefined(), { timeout: 3500 });
       expect(evidence).toBe('unknown');
-      expect(writeResult).toBeDefined();
       expect(writeResult?.isError).toBe(true);
       expect(f.calledTools).not.toContain('Write');
       expect(f.registry.store.get(r1.sessionId)?.resources?.readOnly).toBe(true);

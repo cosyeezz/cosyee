@@ -1,3 +1,5 @@
+import { raceAbort, trackCleanup } from '../runtime/cancellation.js';
+import { withOpenSignal } from '../runtime/openSignal.js';
 import type { ScheduleTaskPayload } from '@cosyee/shared';
 import type { ExecutionResult } from '../../scheduler/judge.js';
 import { EngineFault, fault, type EngineRegistry, type EngineSession } from '../contract.js';
@@ -41,16 +43,20 @@ export async function executeAgent(
   let stopEvidence: StopEvidence | undefined;
   try {
     signal.throwIfAborted();
-    const binding = reuse
-      ? await resumeSession(deps.registry, reuse, target, 'automation')
-      : await openSession(deps.registry, {
+    const opening = withOpenSignal(signal, () => reuse
+      ? resumeSession(deps.registry, reuse, target, 'automation')
+      : openSession(deps.registry, {
           ...target, ...settings, cwd: payload.cwd, title: run.taskName,
-        }, 'automation');
+        }, 'automation'));
+    const cleanup = (bound: EngineSession) => reuse ? bound.close() : removeCancelledSession(bound);
+    const binding = await raceAbort(opening, signal, () => signal.reason, () => {
+      trackCleanup(deps.registry, opening.then(({ session }) => cleanup(session)));
+    });
     session = binding.session;
     const { info } = binding;
     if (signal.aborted) {
       // 调度器取消后会忽略 onSession，只删除本次新建且尚未投递的空会话。
-      if (!reuse) await removeCancelledSession(session);
+      trackCleanup(deps.registry, cleanup(session));
       signal.throwIfAborted();
     }
     const wasReadOnly = reuse ? info.resources?.readOnly === true : false;

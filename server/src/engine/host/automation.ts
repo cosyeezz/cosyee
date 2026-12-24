@@ -6,6 +6,7 @@ import {
   type AutomationPayload,
   type AutomationRun,
 } from '../consumers/automation.js';
+import { raceAbort } from '../runtime/cancellation.js';
 import { fitEffort } from './oneshotRunner.js';
 
 export type AgentPayload = AutomationPayload;
@@ -91,7 +92,7 @@ export function createScheduledAgent(options: ScheduledAgentOptions) {
   const defaultEffort = engine.defaultEffort ?? legacyDefaultEffort;
 
   /** 新层会拒绝模型不支持的强度，旧执行器则忽略或就近取档，这里先调整。读不到会话或模型时交给执行器报错。 */
-  async function effortFor(payload: ScheduledPayload, reuse: string | undefined) {
+  async function effortFor(payload: ScheduledPayload, reuse: string | undefined, signal: AbortSignal) {
     const { backend, effort } = payload;
     const fallback = defaultEffort(backend);
     if (!effort && !fallback) return;
@@ -101,7 +102,7 @@ export function createScheduledAgent(options: ScheduledAgentOptions) {
       const current = account ? generation?.(backend, account) : undefined;
       if (account && generation && current === undefined) return effort;
       return await fitEffort(registry, await registry.get(backend), account,
-        payload.model || info?.model, effort, fallback, current);
+        payload.model || info?.model, effort, fallback, current, signal);
     } catch { return effort; }
   }
 
@@ -116,7 +117,7 @@ export function createScheduledAgent(options: ScheduledAgentOptions) {
     run.signal.throwIfAborted();
     const model = payload.model || (reuse ? undefined : defaultModel?.(payload.backend, payload.account || undefined));
     const input = { ...payload, model, account: payload.account || undefined };
-    const effort = await effortFor(input, reuse);
+    const effort = await raceAbort(effortFor(input, reuse, run.signal), run.signal, () => run.signal.reason);
     run.signal.throwIfAborted();
     return executeAgent({ ...input, effort }, run, { registry, toolkitCommand: engine.toolkitCommand, defaultEffort: () => undefined });
   };

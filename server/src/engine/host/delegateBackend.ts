@@ -5,6 +5,8 @@
 // 调用方按可选方法处理；进程号通过会话 processInfo / options.processInfo（以及 Claude 的 delegateLaunch）统一上报给 onPid，
 // 并经 processFor 提供给 DelegateJobs 做残留子进程检测（不含旧进程池的 browserCaller）。
 import { randomUUID } from 'node:crypto';
+import { raceAbort, trackCleanup } from '../runtime/cancellation.js';
+import { withOpenSignal } from '../runtime/openSignal.js';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import type { MigrateOptions, MigrateResult } from '../../delegate/migrate/index.js';
 import {
@@ -1045,8 +1047,9 @@ export class GenericDelegateBackend implements DelegateBackend {
     return { ok: false, reason: cap?.disabledReason ?? `${this.label} 不支持宿主压缩` };
   }
 
-  private trackClosing(sessionId: string, close: Promise<void>) {
+  private trackClosing(sessionId: string, close: Promise<void>, releaseOnDispose?: EngineSession) {
     this.closing.set(sessionId, close);
+    trackCleanup(this.registry, close, releaseOnDispose);
     void close.finally(() => {
       if (this.closing.get(sessionId) === close) this.closing.delete(sessionId);
     });
@@ -1420,6 +1423,17 @@ export class GenericDelegateBackend implements DelegateBackend {
     let stopEvidence: StopEvidence | undefined;
     let turnMessageId: string | undefined;
     let restoring: Promise<unknown> | undefined;
+    const cancelled = () => new BackendError('已取消', info?.sessionId ?? o.sessionId, info?.account.accountId ?? o.accountId);
+    const opening = (work: ReturnType<typeof openSession>) => raceAbort(work, o.signal, cancelled, () => {
+      // 续接在绑定到达前就要挡住下一次续接；新建先按注册中心登记，拿到编号再登记关闭。
+      const late = work.then(({ session: bound }) => {
+        const close = bound.close().catch(() => {});
+        if (!o.sessionId) this.trackClosing(bound.sessionId, close);
+        return close;
+      }).catch(() => {});
+      if (o.sessionId) this.trackClosing(o.sessionId, late);
+      else trackCleanup(this.registry, late);
+    });
     try {
       if (o.sessionId) {
         this.busy.set(o.sessionId, o.accountId);
@@ -1433,7 +1447,7 @@ export class GenericDelegateBackend implements DelegateBackend {
           }
         }
         this.requireAvailable(generation);
-        const binding = await this.resume({ ...o, sessionId: o.sessionId });
+        const binding = await opening(this.resume({ ...o, sessionId: o.sessionId }));
         session = binding.session;
         info = binding.info;
         this.requireAvailable(generation);
@@ -1441,8 +1455,8 @@ export class GenericDelegateBackend implements DelegateBackend {
           throw new BackendError('委派续接目录不一致', info.sessionId, info.account.accountId);
         }
         if (!info.parent?.sessionId && !o.parentSessionId && o.taskId && info.parent?.taskId !== o.taskId && session.syncParent) {
-          const saved = await session.syncParent({ taskId: o.taskId }, { taskId: o.taskId });
-          if (saved) info = await session.info();
+          const saved = await raceAbort(session.syncParent({ taskId: o.taskId }, { taskId: o.taskId }), o.signal, cancelled);
+          if (saved) info = await raceAbort(session.info(), o.signal, cancelled);
         }
         const scope = this.id === 'claude' ? delegateLaunch.getStore() : undefined;
         if (scope) scope.model ??= info.model;
@@ -1457,12 +1471,12 @@ export class GenericDelegateBackend implements DelegateBackend {
         // 先记下再配置，配置写入标记后报错也能还原。
         readOnlyChanged = (prevReadOnly === true) !== nextReadOnly;
         if (Object.keys(patch).length) {
-          await configure(session, patch);
-          info = await session.info();
+          await raceAbort(configure(session, patch), o.signal, cancelled);
+          info = await raceAbort(session.info(), o.signal, cancelled);
         }
       } else {
         const resources = this.resourcesFor(o, false);
-        const binding = await openSession(this.registry, {
+        const binding = await opening(withOpenSignal(o.signal, () => openSession(this.registry, {
           type: this.id,
           accountId: o.routeAccountId,
           cwd: o.cwd,
@@ -1471,7 +1485,7 @@ export class GenericDelegateBackend implements DelegateBackend {
           systemPrompt: o.systemPrompt,
           resources,
           parent: parentOf(o),
-        }, 'delegate');
+        }, 'delegate')));
         session = binding.session;
         info = binding.info;
         readOnlyChanged = nextReadOnly;
@@ -1574,7 +1588,7 @@ export class GenericDelegateBackend implements DelegateBackend {
           ? appendReadOnlyNote(o.prompt, WRITABLE_RELEASE_PROMPT)
           : o.prompt;
       turnMessageId = o.messageId ?? randomUUID();
-      const turnPromise = Promise.race([expired, (async (): Promise<BackendResult> => {
+      const turnPromise = raceAbort(Promise.race([expired, (async (): Promise<BackendResult> => {
         const turn = await runTurn({ session: session!, info: info! }, {
           messageId: turnMessageId!,
           content: [{ type: 'text', text: turnText }],
@@ -1595,7 +1609,7 @@ export class GenericDelegateBackend implements DelegateBackend {
         });
         syncProcess();
         return this.turnResult(o, turn, translator, sid, aid, () => stopped);
-      })()]);
+      })()]), o.signal, cancelled);
       this.activeRuns.set(sid, turnPromise);
       let result: BackendResult;
       try {
@@ -1611,7 +1625,7 @@ export class GenericDelegateBackend implements DelegateBackend {
         messageId: turnMessageId, sendState, stopEvidence, aborted: ac.signal.aborted || stopped, error,
       });
       // 还原排在挂起的 send 后面，要等 finally 里关闭会话才能执行；看门狗超时不能在这里等它。
-      if (!timeout) await restoring;
+      if (!timeout && !stopped) await restoring;
       if (error instanceof BackendError) throw error;
       const sid = info?.sessionId ?? o.sessionId;
       const aid = info?.account.accountId ?? o.accountId ?? o.routeAccountId;
@@ -1632,8 +1646,11 @@ export class GenericDelegateBackend implements DelegateBackend {
           }
           // 还原算在关闭过程里：下一次续接等它写完，旧标记不会盖掉新任务的。
           const closing = Promise.allSettled([restoring, session.close()]).then(() => {});
-          if (timeout && activeId) this.trackClosing(activeId, closing);
-          else await closing;
+          if (timeout || stopped) {
+            // Codex 未确认 turn/start 时 close 排在 RPC 后。仅主动取消的原句柄在停服时加速关闭。
+            this.trackClosing(activeId ?? session.sessionId, closing,
+              !timeout && o.signal.aborted && this.id === 'codex' && turnMessageId && !turnStarted ? session : undefined);
+          } else await closing;
         }
       } finally {
         const busyId = activeId ?? o.sessionId;

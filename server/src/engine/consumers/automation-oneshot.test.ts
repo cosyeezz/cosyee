@@ -1,6 +1,7 @@
 import { afterEach, expect, it, vi } from 'vitest';
 import type { EngineEvent } from '@cosyee/shared';
 import { fixture as createRuntimeFixture } from '../runtime/fake-adapter.js';
+import { drainCleanup } from '../runtime/cancellation.js';
 import { createMockFixture } from '../testing/mock-engine.js';
 import { executeAgent, type AutomationPayload } from './automation.js';
 import { oneShot } from './oneshot.js';
@@ -168,6 +169,7 @@ it.each([
   }, {
     id: 'r', taskName: 't', number: 1, signal: ac.signal, onSession,
   }, { registry: f.registry, toolkitCommand: 'tool' })).rejects.toBe('取消新建');
+  await drainCleanup(f.registry, 1000);
   expect(onSession).not.toHaveBeenCalled();
   if (failure === 'none') {
     expect(f.registry.store.get(session.sessionId)).toBeUndefined();
@@ -183,7 +185,7 @@ it.each([
   expect(remove).toHaveBeenCalledTimes(1);
 });
 
-it.each(['resume', 'configure'])('自动化 %s 返回前取消：不删除或关闭复用会话且不回写', async (stage) => {
+it.each(['resume', 'configure'])('自动化 %s 返回前取消：只关闭迟到的复用绑定，不删除或回写', async (stage) => {
   const f = createMockFixture();
   cleanups.push(() => f.dispose());
   const engine = await f.registry.get(f.type);
@@ -210,8 +212,9 @@ it.each(['resume', 'configure'])('自动化 %s 返回前取消：不删除或关
   }, {
     id: 'r', taskName: 't', number: 1, signal: ac.signal, onSession,
   }, { registry: f.registry, toolkitCommand: 'tool' })).rejects.toBe('取消复用');
+  await drainCleanup(f.registry, 1000);
   expect(remove).not.toHaveBeenCalled();
-  expect(close).not.toHaveBeenCalled();
+  expect(close).toHaveBeenCalledTimes(stage === 'resume' ? 1 : 0);
   expect(onSession).not.toHaveBeenCalled();
   expect(configure).toHaveBeenCalledTimes(stage === 'resume' ? 0 : 1);
 });

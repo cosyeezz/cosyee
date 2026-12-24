@@ -14,6 +14,8 @@ import { createCodeBuddyAdapter } from '../adapters/codebuddy/index.js';
 import { createDshHost } from '../adapters/dsh/host.js';
 import { createDshAdapter } from '../adapters/dsh/index.js';
 import { createKiroCliAdapter } from '../adapters/kirocli/index.js';
+import { drainCleanup } from '../runtime/cancellation.js';
+import { CLOSE_WAIT_MS } from './delegateBackend.js';
 import { createKiroHost } from './kiro.js';
 import { delegateLaunch } from '../adapters/claude/delegate.js';
 import { createClaudeAdapter } from '../adapters/claude/index.js';
@@ -380,6 +382,13 @@ export function createLocalDualRuntime(o: LocalDualOptions): LocalDualRuntime {
     dispose() {
       return disposed ??= Promise.all([...pending.values()]).then(async () => {
         await Promise.all([...owners.keys()].map(id => release(id)));
+        await drainCleanup(registry, CLOSE_WAIT_MS, async cancelled => {
+          // 只让原委派驱动进入正常关闭流程。共享池其他租户、换代后的句柄都不能提前释放。
+          const local = registry.peekLocal(cancelled.sessionId);
+          if (local === cancelled && local.record.kind === 'delegate' && local.record.account.type === 'codex') {
+            await local.live?.close();
+          }
+        });
         await registry.dispose();
       });
     },
