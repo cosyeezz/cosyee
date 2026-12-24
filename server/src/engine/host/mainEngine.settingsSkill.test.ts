@@ -87,7 +87,7 @@ describe('新引擎项3：Skill 开关（开启、手动、关闭、移除）', 
     await expect(h.manager.removeSkill(SID, 'demo-skill', h.cwd)).rejects.toThrow('找不到可移除的共享技能');
   }, 30_000);
 
-  it.each(['on', 'user-invocable-only'] as const)('经新引擎会话级 PATCH resources.skills 设置为 %s：返回 422 或 500，不留未生效值，会话与重启后均可继续', async mode => {
+  it.each(['on', 'user-invocable-only'] as const)('经新引擎会话级 PATCH resources.skills 设置为 %s：返回 422，不留未生效值，会话与重启后均可继续', async mode => {
     const f = settingsFixture('claude', { model: 'sonnet', effort: 'low' });
     cleanups.push(() => f.dispose());
     createDiskSkill(f.cwd);
@@ -98,7 +98,7 @@ describe('新引擎项3：Skill 开关（开启、手动、关闭、移除）', 
     await until(() => f.readTrace().some(t => t.user === '启动') && idle(), 'start');
 
     const res = await h.patchSession({ resources: { skills: { 'demo-skill': mode } } });
-    expect([422, 500]).toContain(res.status);
+    expect(res.status).toBe(422);
     // 设置记录里没有留下未生效的 resources.skills 值
     expect(h.dual.local.store.get(SID)?.resources?.skills?.['demo-skill']).toBeUndefined();
 

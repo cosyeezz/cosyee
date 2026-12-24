@@ -220,6 +220,11 @@ export async function engineRoute(
     if (op === 'invoke') return ok(await invoke(session, changes));
     if (method === 'PATCH') {
       if (!patch(changes)) invalid();
+      // 这几项要重启进程才生效，而这里不经主会话的命令队列，重启中途会被当成退出而关闭会话；整个请求一起拒绝。
+      if (changes.resources?.skills !== undefined || changes.resources?.mcp !== undefined) {
+        throw fault('UNSUPPORTED', '请通过应用修改技能或 MCP 配置');
+      }
+      if (changes.systemPrompt !== undefined) throw fault('UNSUPPORTED', '会话运行中不支持修改系统提示词');
       const sanitized = changes.resources
         ? { ...changes, resources: stripReadOnly(changes.resources) }
         : changes;
