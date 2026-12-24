@@ -265,4 +265,61 @@ describe('拓扑变更规划 plan', () => {
     ], [a1], noImports()));
     expect(badNode.code).toBe('INVALID_ARGUMENT');
   });
+
+  describe('assign 给账号选节点', () => {
+    const pick = (id: string, nodeId: string | null, type = 'codex'): TopologyChange =>
+      ({ op: 'assign', member: { kind: 'account', type, accountId: id }, nodeId });
+    const bound = (id: string, namespaceId: string, type = 'codex') => ({ kind: 'account' as const, type, accountId: id, namespaceId });
+    const where = (c: Configuration, id: string) => c.bindings.find(b => b.kind === 'account' && b.accountId === id)?.namespaceId;
+    const accounts = [member('a', 'codex'), member('b', 'codex')];
+
+    it('没有分组在用这个节点时新建自动分组，同一节点的账号归到一组', async () => {
+      const { next } = await plan(config({ namespaces: [] }), [pick('a', 'n1'), pick('b', 'n1')], accounts, noImports());
+      expect(next.namespaces).toEqual([{ id: expect.stringMatching(/^auto-/), name: '节点n1', nodeId: 'n1' }]);
+      expect([where(next, 'a'), where(next, 'b')]).toEqual([next.namespaces[0].id, next.namespaces[0].id]);
+    });
+
+    it('A 换节点时 B 不动，也不改任何分组的节点', async () => {
+      const before = config({ bindings: [bound('a', 'ns1'), bound('b', 'ns1')] });
+      const { next, moves } = await plan(before, [pick('a', 'n2')], accounts, noImports());
+      expect([where(next, 'a'), where(next, 'b')]).toEqual(['ns2', 'ns1']);
+      expect(next.namespaces).toEqual(before.namespaces);
+      expect(moves).toHaveLength(1);
+    });
+
+    it('换到还没有分组在用的节点时另建一组，原组的节点和同组账号不动', async () => {
+      const hand = { id: 'ns1', name: '手工', nodeId: 'n1' };
+      const { next, moves } = await plan(config({ namespaces: [hand], bindings: [bound('a', 'ns1'), bound('b', 'ns1')] }),
+        [pick('a', 'n2')], accounts, noImports());
+      expect(next.namespaces).toEqual([hand, { id: expect.stringMatching(/^auto-/), name: expect.any(String), nodeId: 'n2' }]);
+      expect([where(next, 'a'), where(next, 'b')]).toEqual([next.namespaces[1].id, 'ns1']);
+      expect(moves).toHaveLength(1);
+    });
+
+    it('已经在用这个节点就不变；多个分组用同一节点时留在原组', async () => {
+      const namespaces = [{ id: 'x', name: '甲', nodeId: 'n1' }, { id: 'y', name: '乙', nodeId: 'n1' }];
+      const { next, moves } = await plan(config({ namespaces, bindings: [bound('a', 'y')] }),
+        [pick('a', 'n1'), pick('b', 'n1')], accounts, noImports());
+      expect([where(next, 'a'), where(next, 'b')]).toEqual(['y', 'x']);
+      expect(moves).toHaveLength(1);
+    });
+
+    it('搬空的自动分组删掉，手工分组保留', async () => {
+      const namespaces = [{ id: 'auto-1', name: '自动', nodeId: 'n1' }, { id: 'hand', name: '手工', nodeId: 'n1' }];
+      const { next } = await plan(config({ namespaces, bindings: [bound('a', 'auto-1'), bound('b', 'hand')] }),
+        [pick('a', null), pick('b', null)], accounts, noImports());
+      expect(next.namespaces.map(n => n.id)).toEqual(['hand']);
+      expect(next.bindings).toEqual([]);
+    });
+
+    it('共用登录的账号一起换；锁定的账号不能选；节点或账号不存在时报错', async () => {
+      const { next, moves } = await plan(config(), [pick('a1', 'n2', 'claude')], linkedPair(), noImports());
+      expect([where(next, 'a1'), where(next, 'a2')]).toEqual(['ns2', 'ns2']);
+      expect(moves.find(m => m.label === 'a2')?.linked).toBe(true);
+      expect((await plan(config(), [pick('a', 'n1')], [member('a', 'codex', { locked: '暂不支持' })], noImports())).blocked).toBe('暂不支持');
+      await faultOf(() => plan(config(), [pick('a', 'none')], accounts, noImports()));
+      await faultOf(() => plan(config(), [pick('zzz', 'n1')], accounts, noImports()));
+      await faultOf(() => plan(config(), [pick('a', undefined as never)], accounts, noImports()));
+    });
+  });
 });

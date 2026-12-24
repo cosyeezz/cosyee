@@ -20,6 +20,8 @@ interface Snapshot {
   review?: Review;
   busy?: 'preview' | 'apply' | 'test' | 'vm';
   error?: string;
+  /** 正在测速和排队的节点；不占用 busy，期间仍可改配置 */
+  testing?: ReadonlySet<string>;
 }
 
 class RequestError extends Error {
@@ -54,6 +56,12 @@ export function namespaceName(view: TopologyView, id: string | null) {
   return id === null ? '直连' : view.namespaces.find(n => n.id === id)?.name ?? '未知 Namespace';
 }
 
+/** 配置页不出现 Namespace、接线这类说法，服务端和共用文案在这里换掉。 */
+export function plainText(text: string) {
+  return text.replace(/\s*Namespace\s*/g, '分组').replace(/未接线/g, '没有节点').replace(/接线/g, '节点设置')
+    .replace(/解除绑定|解除后/g, m => (m === '解除后' ? '不使用节点后' : '不使用节点')).replace(/绑定/g, '节点设置');
+}
+
 // 重放时重新解析对象和名称。撤销申请、锁定账号、目标消失时，绝不把旧凭据用于新操作。
 function describe(view: TopologyView, change: TopologyChange): Review {
   const node = (id: string | null | undefined) => view.nodes.find(n => n.id === id);
@@ -81,6 +89,19 @@ function describe(view: TopologyView, change: TopologyChange): Review {
       return {
         ...review(title),
         invalid: (!allowUnbind && item.locked) || (item.namespaceId === change.namespaceId ? '已在此位置' : undefined),
+      };
+    }
+    case 'assign': {
+      const key = topologyMemberKey(change.member);
+      const item = view.members.find(m => topologyMemberKey(m.member) === key);
+      if (!item || (change.nodeId !== null && !node(change.nodeId))) return missing;
+      const clear = change.nodeId === null;
+      const same = clear ? item.namespaceId === null
+        : item.namespaceId !== null && ns(item.namespaceId)?.nodeId === change.nodeId;
+      const allowed = clear && item.namespaceId !== null && (item.unbindOnly || item.missing);
+      return {
+        ...review(clear ? `“${item.label}”不再使用节点` : `把“${item.label}”换到 ${node(change.nodeId)!.name}`),
+        invalid: (!allowed && item.locked) || (same ? '已经是这个设置' : undefined),
       };
     }
     case 'node.add': return review('添加节点 ' + (change.name ?? ''));
@@ -129,7 +150,7 @@ export function requiresReview(changes: TopologyChange[], impact: Omit<TopologyI
   if (changes.some(change =>
     change.op === 'namespace.remove' || change.op === 'node.remove' || change.op === 'subscription.remove')) return true;
   const requested = new Set(changes
-    .filter((change): change is Extract<TopologyChange, { op: 'bind' }> => change.op === 'bind')
+    .filter((change): change is Extract<TopologyChange, { op: 'bind' | 'assign' }> => change.op === 'bind' || change.op === 'assign')
     .map(change => topologyMemberKey(change.member)));
   return impact.moves.some(move => !requested.has(topologyMemberKey(move.member)) || !!move.linked);
 }
@@ -315,6 +336,53 @@ export class TopologyModel {
     } finally {
       if (!signal.aborted) this.update({ busy: undefined });
     }
+  };
+
+  private stopped = false;
+
+  stopTests = () => {
+    this.stopped = true;
+    // 已发出的探测等它返回，排队的直接取消。
+    this.update({ testing: this.inflight.size ? new Set(this.inflight) : undefined });
+  };
+
+  private inflight = new Set<string>();
+
+  /** 批量测速：同时最多 3 个，逐个写回结果；一次失败就停下并报错。 */
+  testNodes = async (ids: string[]) => {
+    const { view, testing } = this.state;
+    if (!view || testing || !ids.length) return;
+    const { signal } = this.lifecycle;
+    const queue = [...ids];
+    this.stopped = false;
+    this.update({ testing: new Set(ids), error: undefined });
+    const finish = (id: string) => {
+      this.inflight.delete(id);
+      const left = new Set(this.state.testing);
+      left.delete(id);
+      this.update({ testing: left.size ? left : undefined });
+    };
+    const work = async () => {
+      while (queue.length && !this.stopped && !signal.aborted) {
+        const id = queue.shift()!;
+        this.inflight.add(id);
+        try {
+          const node = await request<TopologyNode>(TOPOLOGY_ROUTES.test, signal, { nodeId: id });
+          if (signal.aborted) return;
+          const current = this.state.view!;
+          this.receive({ ...current, nodes: current.nodes.map(n => (n.id === node.id ? node : n)) });
+        } catch (error) {
+          if (signal.aborted) return;
+          this.stopped = true;
+          this.update({ error: message(error) });
+        } finally {
+          if (!signal.aborted) finish(id);
+          else this.inflight.delete(id);
+        }
+      }
+    };
+    await Promise.all([work(), work(), work()]);
+    if (!signal.aborted) this.update({ testing: undefined });
   };
 
   // 节点探测、虚拟机生命周期不属于 TopologyChange。较晚返回的 HTTP 不覆盖推送的新状态。

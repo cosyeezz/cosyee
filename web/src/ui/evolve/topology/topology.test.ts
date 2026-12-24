@@ -3,7 +3,7 @@ import {
   TOPOLOGY_ROUTES, type EngineVmStatus, type TopologyImpact, type TopologyMember,
   type TopologyNode, type TopologyView,
 } from '@cosyee/shared';
-import { namespaceName, requiresReview, TopologyModel } from './topology';
+import { namespaceName, plainText, requiresReview, TopologyModel } from './topology';
 
 const socketMock = vi.hoisted(() => {
   const listeners = new Set<(msg: unknown) => void>();
@@ -607,9 +607,64 @@ describe('批量修改与确认条件', () => {
     expect(requiresReview([bind], { ...quiet, browsers: [{ effect: 'stop', profileId: 'p1', label: '资料', tabs: 1 }] })).toBe(true);
     expect(requiresReview([{ op: 'namespace.remove', id: 'ns-1' }], quiet)).toBe(true);
     expect(requiresReview([bind], { ...quiet, moves: [{ ...move, linked: true }] })).toBe(true);
+    const assign = { op: 'assign' as const, member: bind.member, nodeId: 'n-2' };
+    expect(requiresReview([assign], { ...quiet, moves: [move] })).toBe(false);
+    expect(requiresReview([assign], { ...quiet, moves: [{ ...move, linked: true }] })).toBe(true);
     expect(requiresReview([bind], {
       ...quiet,
       moves: [{ ...move, member: { kind: 'account', type: 'claude', accountId: 'a9' } }],
     })).toBe(true);
+  });
+});
+
+describe('按账号选节点', () => {
+  it('标题写账号和节点；锁定、已是当前设置、目标已删除时不提交', async () => {
+    const bodies: any[] = [];
+    stubFetch((url, body) => {
+      if (url === TOPOLOGY_ROUTES.view) return reply(200, makeView());
+      bodies.push(body);
+      return reply(200, makeImpact({ warnings: ['需要确认'] }));
+    });
+    const model = new TopologyModel();
+    const stop = model.connect();
+    await settle();
+    const member = { kind: 'account' as const, type: 'claude', accountId: 'a1' };
+    const review = async (who: TopologyMember, nodeId: string | null) => {
+      const r = await model.previewMany([{ op: 'assign', member: who, nodeId }]);
+      model.cancel();
+      return r;
+    };
+    expect(await review(member, 'n-2')).toMatchObject({ title: '把“工作号”换到 新加坡' });
+    expect((await review(member, null))?.title).toBe('“工作号”不再使用节点');
+    expect(bodies).toHaveLength(2);
+    expect((await review(member, 'n-1'))?.invalid).toBe('已经是这个设置');
+    expect((await review(lockedMember, 'n-1'))?.invalid).toBe('共用登录态，不能单独移动');
+    expect((await review(member, 'gone'))?.invalid).toBeTruthy();
+    expect(bodies).toHaveLength(2);
+    stop();
+  });
+
+  it('plainText 换掉内部说法', () => {
+    expect(plainText('请先断开 Namespace 接线')).not.toMatch(/Namespace|接线/);
+    expect(plainText('解除后该账号将无法联网')).toBe('不使用节点后该账号将无法联网');
+    expect(plainText('连接超时')).toBe('连接超时');
+  });
+
+  it('批量测速中一个请求失败就停下并报错', async () => {
+    const view = makeView();
+    view.nodes = Array.from({ length: 8 }, (_, i) => ({ ...view.nodes[0], id: `m-${i}` }));
+    let tests = 0;
+    stubFetch(url => {
+      if (url === TOPOLOGY_ROUTES.view) return reply(200, view);
+      tests++;
+      return reply(503, { error: { code: 'INTERNAL', message: '虚拟机没有运行' } });
+    });
+    const model = new TopologyModel();
+    const stop = model.connect();
+    await settle();
+    await model.testNodes(view.nodes.map(n => n.id));
+    expect(tests).toBe(3);
+    expect(model.snapshot()).toMatchObject({ testing: undefined, error: '虚拟机没有运行' });
+    stop();
   });
 });

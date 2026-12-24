@@ -1,4 +1,5 @@
-import { topologyMemberKey as key, type TopologyChange, type TopologyImpact, type TopologyMemberInfo } from '@cosyee/shared';
+import { randomUUID } from 'node:crypto';
+import { topologyMemberKey as key, type TopologyMember, type TopologyChange, type TopologyImpact, type TopologyMemberInfo } from '@cosyee/shared';
 import { downloadSubscription, label, manualNode, parseNodes, subscriptionUrl, validId, type LegacySource } from './nodes.js';
 import { check, memberOf, validate, type Configuration } from './store.js';
 
@@ -6,6 +7,9 @@ export interface Imports {
   legacy: Awaited<ReturnType<LegacySource['list']>>;
   fetch: typeof fetch;
 }
+
+/** 按账号选节点时自动建的分组；搬空后自动删除，用户手工建的不删。 */
+const AUTO = 'auto-';
 
 function find<T extends { id: string }>(rows: T[], id: string): T {
   const row = rows.find(n => n.id === id);
@@ -20,6 +24,24 @@ export async function plan(before: Configuration, changes: TopologyChange[], mem
   const bindings = new Map(next.bindings.map(b => [key(b), b]));
   const catalog = new Map(members.map(m => [key(m.member), m]));
   let blocked: string | undefined;
+
+  /** 共用登录态的成员一起走；namespaceId 为 null 是解除绑定，已删除的账号也允许。 */
+  function move(target: TopologyMember, to: string | null | ((info: TopologyMemberInfo) => string)) {
+    const who = key(memberOf(target));
+    const info = catalog.get(who);
+    check(info && (to === null || !info.missing), '账号或浏览器身份不存在');
+    requested.add(who);
+    const namespaceId = typeof to === 'function' ? to(info) : to;
+    if (namespaceId !== null) find(next.namespaces, namespaceId);
+    for (const member of [info.member, ...info.linked ?? []]) {
+      const k = key(member);
+      if (namespaceId === null) bindings.delete(k);
+      else {
+        blocked ??= catalog.get(k)?.locked;
+        bindings.set(k, { ...member, namespaceId });
+      }
+    }
+  }
 
   function remove(ids: Set<string>, replace?: string | null) {
     if (replace != null) {
@@ -36,7 +58,7 @@ export async function plan(before: Configuration, changes: TopologyChange[], mem
 
   for (const change of changes) {
     check(change && typeof change === 'object');
-    if (change.op !== 'bind' && change.op !== 'legacy.import') validId(change.id);
+    if (change.op !== 'bind' && change.op !== 'assign' && change.op !== 'legacy.import') validId(change.id);
     switch (change.op) {
       case 'namespace.create':
         next.namespaces.push({ id: change.id, name: label(change.name), nodeId: change.nodeId ?? null });
@@ -52,21 +74,26 @@ export async function plan(before: Configuration, changes: TopologyChange[], mem
       case 'namespace.node':
         find(next.namespaces, change.id).nodeId = change.nodeId;
         break;
-      case 'bind': {
-        const who = key(memberOf(change.member));
-        const info = catalog.get(who);
-        check(info, '账号或浏览器身份不存在');
-        if (change.namespaceId !== null && info.missing) check(false, '账号或浏览器身份不存在');
-        requested.add(who);
-        if (change.namespaceId !== null) find(next.namespaces, change.namespaceId);
-        for (const member of [info.member, ...info.linked ?? []]) {
-          const k = key(member);
-          if (change.namespaceId === null) bindings.delete(k);
-          else {
-            blocked ??= catalog.get(k)?.locked;
-            bindings.set(k, { ...member, namespaceId: change.namespaceId });
-          }
+      case 'bind':
+        move(change.member, change.namespaceId);
+        break;
+      case 'assign': {
+        const { nodeId } = change;
+        check(nodeId === null || typeof nodeId === 'string', '指定的节点无效');
+        if (nodeId === null) {
+          move(change.member, null);
+          break;
         }
+        const node = find(next.nodes, nodeId);
+        move(change.member, info => {
+          const now = bindings.get(key(info.member))?.namespaceId;
+          const same = next.namespaces.filter(n => n.nodeId === nodeId);
+          const target = same.find(n => n.id === now) ?? same[0];
+          if (target) return target.id;
+          const id = AUTO + randomUUID();
+          next.namespaces.push({ id, name: node.name, nodeId });
+          return id;
+        });
         break;
       }
       case 'node.add':
@@ -121,6 +148,11 @@ export async function plan(before: Configuration, changes: TopologyChange[], mem
         check(false, '未知的拓扑操作');
     }
   }
+
+  // 只清这次搬空的自动分组，原本就空着的不动。
+  const occupied = new Set([...bindings.values()].map(b => b.namespaceId));
+  const vacated = new Set(before.bindings.map(b => b.namespaceId).filter(id => id.startsWith(AUTO) && !occupied.has(id)));
+  next.namespaces = next.namespaces.filter(n => !vacated.has(n.id));
 
   const counts = new Map<string, number>();
   for (const node of next.nodes) {

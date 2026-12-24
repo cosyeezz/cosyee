@@ -21,7 +21,17 @@ import {
   namespaceNodeText, namespaceStateText, vmCapsuleText, vmStateLabel,
   vmUnavailable, vmUnavailableReason, type EditorSpec, type MenuChoice, type MenuSpec,
 } from './dialogs';
+import { ConfigPage, vmStatus } from './ConfigPage';
+import { Button, SegmentedControl, StatusDot } from '../../kit';
 import './network-topology.css';
+import './config-page.css';
+
+type Tab = 'config' | 'graph';
+const TAB_KEY = 'cosyee.topology.tab';
+
+function savedTab(): Tab {
+  try { return localStorage.getItem(TAB_KEY) === 'graph' ? 'graph' : 'config'; } catch { return 'config'; }
+}
 
 type FlowMode = 'checking' | 'auto' | 'review' | 'replaying' | 'confirming';
 
@@ -106,7 +116,7 @@ function dialogTitleFor(ui: UiDialog) {
     case 'pick': return `选择账号 · ${ui.groupLabel}`;
     case 'editor': return editorTitle(ui.editor);
     case 'manage': return '接线管理';
-    case 'vm': return 'Linux VM';
+    case 'vm': return 'Linux 虚拟机';
   }
 }
 
@@ -134,6 +144,13 @@ export function NetworkTopology({ active }: { active: boolean }) {
   const review = snapshot.review;
   const busy = snapshot.busy;
   const error = snapshot.error;
+
+  const [tab, setTab] = useState<Tab>(savedTab);
+  const plain = tab === 'config';
+  const switchTab = (next: Tab) => {
+    setTab(next);
+    try { localStorage.setItem(TAB_KEY, next); } catch { /* 存不下就只在本次有效 */ }
+  };
 
   const [activated, setActivated] = useState(active);
   useEffect(() => {
@@ -171,7 +188,7 @@ export function NetworkTopology({ active }: { active: boolean }) {
   }, [fallbackViewport]);
   useLayoutEffect(() => {
     if (activated) measure();
-  }, [activated, active, measure]);
+  }, [activated, active, tab, measure]);
   useEffect(() => {
     if (!activated) return;
     let frame = 0;
@@ -382,10 +399,10 @@ export function NetworkTopology({ active }: { active: boolean }) {
         const target = d.querySelector<HTMLElement>('[aria-pressed="true"]') || d.querySelector<HTMLElement>('.choice');
         target?.focus({ preventScroll: true });
       } else if (uiDialog?.kind === 'editor' || uiDialog?.kind === 'pick') {
-        const target = d.querySelector<HTMLElement>('input,select') || d.querySelector<HTMLElement>('.choice');
+        const target = d.querySelector<HTMLElement>('input,.ntc-select') || d.querySelector<HTMLElement>('.choice');
         target?.focus({ preventScroll: true });
       } else {
-        const target = d.querySelector<HTMLElement>('[aria-pressed="true"], .settings input, .settings select');
+        const target = d.querySelector<HTMLElement>('[aria-pressed="true"], .settings input');
         if (target) target.focus({ preventScroll: true });
       }
     }
@@ -834,7 +851,7 @@ export function NetworkTopology({ active }: { active: boolean }) {
     if (!current) return;
     const owners = current.namespaces.filter(ns => ns.nodeId === node.id);
     if (owners.length > 0) {
-      openEditor({ kind: 'node.remove', node }, null, true);
+      openEditor({ kind: 'node.remove', node }, null, uiDialog?.kind === 'manage');
       return;
     }
     void submitChanges([{ op: 'node.remove', id: node.id }], `已删除节点 ${node.name}`);
@@ -848,7 +865,7 @@ export function NetworkTopology({ active }: { active: boolean }) {
       return node?.subscriptionId === sub.id;
     });
     if (owners.length > 0) {
-      openEditor({ kind: 'subscription.remove', sub }, null, true);
+      openEditor({ kind: 'subscription.remove', sub }, null, uiDialog?.kind === 'manage');
       return;
     }
     void submitChanges([{ op: 'subscription.remove', id: sub.id }], `已删除订阅 ${sub.name}`);
@@ -881,8 +898,8 @@ export function NetworkTopology({ active }: { active: boolean }) {
           <AppLogo {...memberProps(info)} />
           <span>
             <span className="name">{label}{!locked ? <ProtoIcon name="down" className="down" /> : null}</span>
-            <span className={`address${locked ? ' err-text' : ''}`}>
-              {locked ? `已锁定：${locked}` : groupLabel}
+            <span className={`address${locked && !info.unsupported ? ' err-text' : ''}`}>
+              {locked && !info.unsupported ? `已锁定：${locked}` : groupLabel}
             </span>
           </span>
         </>
@@ -896,7 +913,7 @@ export function NetworkTopology({ active }: { active: boolean }) {
           style={boxStyle(member.x, member.y, member.w, member.h)}
         >
           {locked ? (
-            <div className="identity" title={`${label} · 已锁定：${locked}`}>{content}</div>
+            <div className="identity" title={`${label} · ${info.unsupported ? '暂不支持' : '已锁定'}：${locked}`}>{content}</div>
           ) : (
             <button
               type="button"
@@ -1068,6 +1085,7 @@ export function NetworkTopology({ active }: { active: boolean }) {
         <ReviewContent
           view={view}
           review={review}
+          plain={plain}
           error={snapshot.error}
           flowMode={flow.mode}
           busy={busy}
@@ -1102,6 +1120,8 @@ export function NetworkTopology({ active }: { active: boolean }) {
           key={activeKey}
           editor={uiDialog.editor}
           view={view}
+          plain={plain}
+          container={dialogRef}
           error={snapshot.error}
           busy={!!busy}
           onCancel={() => setUiDialog(uiDialog.returnToManage ? { kind: 'manage' } : null)}
@@ -1153,6 +1173,8 @@ export function NetworkTopology({ active }: { active: boolean }) {
     }
   };
   const dialogKeyDown = (e: ReactKeyboardEvent<HTMLDialogElement>) => {
+    // 弹窗里的节点选择框已经处理过这次按键
+    if (e.defaultPrevented) return;
     if (e.key === 'Escape') {
       e.preventDefault();
       closeActiveDialog();
@@ -1170,28 +1192,45 @@ export function NetworkTopology({ active }: { active: boolean }) {
     all[(index + dir + all.length) % all.length]?.focus();
   };
 
+  const vmBadge = view && vmStatus(view);
+
   const dragClass = (key: string) => {
     if (!dragView?.started || !dragView.targetKeys.includes(key)) return '';
     return dragView.overKey === key ? ' available targeted' : ' available';
   };
 
   return (
-    <div className={`nt-root${dragView?.started ? ' dragging' : ''}`} hidden={!active}>
+    <div className="ntc" hidden={!active}>
+      <header className="ntc-top">
+        <SegmentedControl
+          aria-label="网络拓扑视图" value={tab} onChange={switchTab}
+          items={[{ value: 'config', label: '配置' }, { value: 'graph', label: '拓扑图' }]}
+        />
+        <span className="ntc-gap" />
+        {plain ? vmBadge && (
+          <Button variant="ghost" className="ntc-vm" aria-haspopup="dialog" onClick={e => openVm(e.currentTarget)}>
+            <StatusDot tone={vmBadge.tone} className={vmBadge.busy ? 'is-busy' : ''} />{vmBadge.text}
+          </Button>
+        ) : <Button id="manage" disabled={!view} onClick={e => openManage(e.currentTarget)}>接线管理</Button>}
+      </header>
+      {plain && (
+        <ConfigPage
+          view={view}
+          busy={busy}
+          testing={snapshot.testing}
+          error={activeKey ? undefined : error}
+          onSubmit={(changes, message) => { void submitChanges(changes, message); }}
+          onTest={ids => { void model.testNodes(ids); }}
+          onStopTest={model.stopTests}
+          onRename={editor => openEditor(editor)}
+          onDeleteNode={handleDeleteNode}
+          onDeleteSub={handleDeleteSub}
+          onOpenVm={openVm}
+          onReload={() => { void model.reload(); }}
+        />
+      )}
+    <div className={`nt-root${dragView?.started ? ' dragging' : ''}`} hidden={!active || plain}>
       <main>
-        <header className="topbar">
-          <div className="inset nav">
-            <div className="row" />
-            <div className="tools">
-              <button
-                type="button"
-                id="manage"
-                className="action"
-                disabled={!view}
-                onClick={e => openManage(e.currentTarget)}
-              ><ProtoIcon name="cable" />接线管理</button>
-            </div>
-          </div>
-        </header>
         <div className="workspace inset">
           <section
             id="graph"
@@ -1415,7 +1454,10 @@ export function NetworkTopology({ active }: { active: boolean }) {
           </footer>
         </div>
       </main>
+    </div>
 
+    {/* 弹窗和提示两个页签共用，不能放在会隐藏的拓扑图里 */}
+    <div className={`nt-root nt-layer${plain ? ' is-plain' : ''}`}>
       <dialog
         id="dialog"
         ref={dialogRef}
@@ -1445,6 +1487,7 @@ export function NetworkTopology({ active }: { active: boolean }) {
       <div role="status" aria-live="polite" id="toast">
         {toast ? <span>{toast}</span> : null}
       </div>
+    </div>
     </div>
   );
 }

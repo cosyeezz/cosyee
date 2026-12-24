@@ -4,7 +4,7 @@
 // / blocked（网关起不来，已阻断全部外网）
 // / kernel（内置内核：两条订阅、节点延迟）/ kernel-new（还没有订阅，点「内置内核」先展开导入框）。
 // 分流规则：&rules=ok（默认，三集已下载）/ empty（从未下载）/ updating（下载中）/ err（上次更新失败）。
-// 网络拓扑：&net=topology&topo=ok（默认）/ empty（没有 Namespace 与节点）/ loading / err；本机模式下的虚拟机：missing / nowsl / restart / installing / partial / fault / native（已装好）。只读展示，操作一律回失败。
+// 网络拓扑：&net=topology&topo=ok（默认）/ empty（没有节点）/ many（200 个节点、超长名称、共用登录、换节点会弹确认）/ loading / err；默认打开配置页，点“拓扑图”切换；本机模式下的虚拟机：missing / nowsl / restart / installing / partial / fault / native（已装好）。只读展示，操作一律回失败。
 // 泄露监控：&leak=on（默认，有直连事件与上次自检结果）/ none（无事件、无自检）/ err（辅助进程起不来）。
 import { useState } from 'react';
 import type { NetworkStatus, ProxyKernelView, ProxyMonitorView, ProxyNodeView, ProxyRulesView, ProxySelfCheckResult, ProxySettings, ProxyStatus, TopologyView } from '@cosyee/shared';
@@ -180,10 +180,31 @@ const topologyView: TopologyView = {
     { member: { kind: 'account', type: 'codex', accountId: 'demo-b' }, label: '演示账号 B', groupLabel: 'Codex', icon: 'codex', namespaceId: 'research', active: 0 },
     { member: { kind: 'account', type: 'pi', accountId: 'demo-c' }, label: '演示账号 C', groupLabel: 'Pi', icon: 'pi', namespaceId: null, active: 0 },
     { member: { kind: 'browser', profileId: 'default' }, label: '默认浏览器', groupLabel: '内置浏览器', namespaceId: null, active: 1 },
+    { member: { kind: 'account', type: 'agy', accountId: 'demo-d' }, label: '演示账号 D', groupLabel: 'Agy', icon: 'agy', namespaceId: null, locked: '虚拟机里还不能运行', unsupported: '虚拟机里还不能运行', active: 0 },
   ],
   importable: { nodes: 0, subscriptions: 0 },
 };
 if (topologyCase === 'empty') Object.assign(topologyView, { namespaces: [], nodes: [], subscriptions: [], members: topologyView.members.map((m) => ({ ...m, namespaceId: null })) });
+
+if (topologyCase === 'many') {
+  const places = ['JP', 'US', 'SG', 'HK', 'DE', 'KR'];
+  const names = ['东京', '洛杉矶', '新加坡', '香港', '法兰克福', '首尔'];
+  const extra = Array.from({ length: 200 }, (_, i): TopologyView['nodes'][number] => {
+    const country = places[i % 6], state = i % 9 === 4 ? 'failed' : i % 4 === 3 ? 'unknown' : 'ok';
+    return {
+      id: `many-${i}`, name: `${names[i % 6]} ${String(i + 1).padStart(3, '0')}${i % 17 === 5 ? ' · 家庭宽带 · 适合长时间会话 · 低倍率 · 备用线路' : ''}`,
+      protocol: 'vless', address: `n${i}.example.net:443`, source: 'subscription', subscriptionId: i < 120 ? 'sub' : 'sub2', state,
+      latencyMs: state === 'ok' ? 40 + (i * 37) % 900 : null, ...(state === 'failed' ? { error: '连接超时' } : {}),
+      ...(state === 'ok' ? { exit: { ip: '203.0.113.9', country, checkedAt: Date.now() } } : {}),
+    };
+  });
+  const shared = [{ kind: 'account' as const, type: 'pi', accountId: 'demo-e' }, { kind: 'account' as const, type: 'pi', accountId: 'demo-c' }];
+  topologyView.nodes.push(...extra);
+  topologyView.subscriptions.push({ id: 'sub2', name: '备用机场名称比较长的订阅用来检查截断', nodeCount: 80, updatedAt: Date.now() - 3 * 86_400_000, error: '更新失败：订阅服务器返回 503' });
+  topologyView.members.push({ member: shared[0], label: '一个名称特别长的演示账号用来检查窄屏下的截断', groupLabel: 'Pi', icon: 'pi', namespaceId: 'work', linked: [shared[1]], active: 3 });
+  topologyView.members[2] = { ...topologyView.members[2], namespaceId: 'work', linked: [shared[0]] };
+  topologyView.importable = { nodes: 3, subscriptions: 1 };
+}
 
 // 虚拟机安装的各种状态，都在本机模式下。
 const vmCases: Record<string, TopologyView['vm']> = {
@@ -206,6 +227,14 @@ window.fetch = async (input, init) => {
   const json = (v: unknown) => new Response(JSON.stringify(v), { status: 200, headers: { 'content-type': 'application/json' } });
   if (url.includes('/api/engine/topology') || url.includes('/api/engine/vm')) {
     if (topologyCase === 'loading') return new Promise<Response>(() => {});
+    if (topologyCase === 'many' && url.includes('preview')) return json({
+      token: 'demo', moves: [
+        { member: topologyView.members[2].member, label: '演示账号 C', from: 'work', to: null },
+        { member: topologyView.members.at(-1)!.member, label: topologyView.members.at(-1)!.label, from: 'work', to: null, linked: true },
+      ],
+      sessions: [{ effect: 'stop', sessionId: 's1', title: '重构登录流程', kind: 'cli', type: 'pi', accountId: 'demo-e', running: true }],
+      browsers: [], warnings: ['切换期间会话会中断'],
+    });
     if (topologyCase === 'err' || init?.method === 'POST') {
       return Response.json({ error: { code: 'INTERNAL', message: topologyCase === 'err' ? '服务暂不可用' : '预览页不执行操作', retryable: true } }, { status: 503 });
     }

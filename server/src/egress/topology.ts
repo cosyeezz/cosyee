@@ -22,6 +22,8 @@ export interface TopologyAccount extends EngineAccountInfo {
   groupLabel: string;
   /** Claude 的 Kiro 账号和 Kiro CLI 都提供同一个实际分组 ID。 */
   kiroId?: string;
+  /** 这种账号还不能在虚拟机里运行的原因；有值时也不能绑定。 */
+  unsupported?: string;
 }
 export interface TopologyOptions {
   machine: string;
@@ -90,8 +92,8 @@ function isReadOnlyUnbindRequest(body: unknown): boolean {
   if (!Array.isArray(changes) || changes.length === 0) return false;
   return changes.every(c => {
     if (!c || typeof c !== 'object') return false;
-    const change = c as { op?: unknown; namespaceId?: unknown; member?: unknown };
-    if (change.op !== 'bind' || change.namespaceId !== null) return false;
+    const change = c as { op?: unknown; namespaceId?: unknown; nodeId?: unknown; member?: unknown };
+    if (!(change.op === 'bind' && change.namespaceId === null) && !(change.op === 'assign' && change.nodeId === null)) return false;
     const m = change.member as { kind?: unknown; type?: unknown; accountId?: unknown; profileId?: unknown } | null | undefined;
     if (!m || typeof m !== 'object') return false;
     if (m.kind === 'account') return typeof m.type === 'string' && typeof m.accountId === 'string';
@@ -223,7 +225,8 @@ export class TopologyService {
       const member: Account = { kind: 'account', type, accountId };
       const namespaceId = this.bindings.namespaceOf(a.ref);
       const info: TopologyMemberInfo = {
-        member, label: a.label, groupLabel: a.groupLabel, icon: a.icon, locked: a.locked || unsupported,
+        member, label: a.label, groupLabel: a.groupLabel, icon: a.icon, locked: a.locked || a.unsupported || unsupported,
+        ...(a.unsupported ? { unsupported: a.unsupported } : {}),
         ...(this.o.readOnly && namespaceId !== null && !a.locked ? { unbindOnly: true } : {}),
         namespaceId, active: 0,
       };

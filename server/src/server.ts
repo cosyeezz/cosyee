@@ -1276,6 +1276,19 @@ async function assembleServer(
       rows.push({ ref: { machine: 'local', type: 'pi', accountId: a.id }, label: a.label || a.email || a.providerName || a.id,
         groupLabel: 'Pi', icon: 'pi', state: 'unknown', isDefault: false });
     }
+    // 其余引擎还不能在虚拟机里运行，只列出来说明原因，不能选节点。
+    const waiting = (type: string, groupLabel: string, list: { id: string; label: string; isDefault?: boolean }[]) => {
+      for (const a of list) {
+        rows.push({ ref: { machine: 'local', type, accountId: a.id }, label: a.label, groupLabel, icon: type,
+          state: 'unknown', isDefault: !!a.isDefault, unsupported: '虚拟机里还不能运行' });
+      }
+    };
+    waiting('claude', 'Claude', (accounts?.list().list ?? []).map(a =>
+      ({ id: a.id, label: a.label || a.name || (a.isDefault ? '默认账号' : a.id), isDefault: a.isDefault })));
+    waiting('agy', 'Agy', (agyAccounts?.list({ probe: false }).list ?? []).map(a => ({ id: a.id, label: a.label || a.email || a.id })));
+    waiting('codebuddy', 'CodeBuddy', (codebuddyAccounts?.list({ probe: false }).list ?? []).map(a =>
+      ({ id: a.id, label: a.label || a.nickname || a.id })));
+    waiting('dsh', 'DSH', (dshAccounts?.list({ probe: false }).list ?? []).map(a => ({ id: a.id, label: a.label || a.email || a.id })));
     return rows;
   };
   const codexListeners = new Set<() => void>();

@@ -79,6 +79,8 @@ export interface TopologyMemberInfo {
   unbindOnly?: boolean;
   /** 账号或浏览器配置已删除、仅剩绑定记录 */
   missing?: boolean;
+  /** 这种账号还不能在虚拟机里运行的原因；与当前是不是本机模式无关 */
+  unsupported?: string;
   /** 正在运行的会话或页签数 */
   active: number;
 }
@@ -125,6 +127,11 @@ export type TopologyChange =
   | { op: 'namespace.node'; id: string; nodeId: string | null }
   /** namespaceId 为 null 表示移出，变为直连 */
   | { op: 'bind'; member: TopologyMember; namespaceId: string | null }
+  /**
+   * 给成员选节点，由服务端决定放进哪个 Namespace：已有用这个节点的就放进去，没有就新建自动分组。
+   * 不改任何 Namespace 的节点，所以不影响别的成员；搬空的自动分组会删掉。null 表示不使用节点。
+   */
+  | { op: 'assign'; member: TopologyMember; nodeId: string | null }
   /** uri 为分享链接或一段 Clash 节点 YAML；只写不读 */
   | { op: 'node.add'; id: string; uri: string; name?: string }
   | { op: 'node.rename'; id: string; name: string }

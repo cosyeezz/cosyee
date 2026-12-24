@@ -910,6 +910,11 @@ describe('TopologyService', () => {
       [{ op: 'namespace.node', id: 'ns1', nodeId: 'n2' }],
       [{ op: 'bind', member: { kind: 'account', type: 'codex', accountId: 'a3' }, namespaceId: 'ns1' }],
       [{ op: 'bind', member: { kind: 'browser', profileId: 'p1' }, namespaceId: 'ns1' }],
+      [{ op: 'assign', member: { kind: 'account', type: 'codex', accountId: 'a3' }, nodeId: 'n1' }],
+      [
+        { op: 'assign', member: { kind: 'account', type: 'claude', accountId: 'a1' }, nodeId: null },
+        { op: 'assign', member: { kind: 'account', type: 'codex', accountId: 'a3' }, nodeId: 'n2' },
+      ],
       [
         { op: 'bind', member: { kind: 'account', type: 'claude', accountId: 'a1' }, namespaceId: null },
         { op: 'namespace.rename', id: 'ns1', name: '混入' },
@@ -947,6 +952,13 @@ describe('TopologyService', () => {
       expect.objectContaining({ member: { kind: 'account', type: 'claude', accountId: 'a1' }, from: 'ns1', to: null }),
       expect.objectContaining({ member: { kind: 'account', type: 'kiro-cli', accountId: 'a2' }, from: 'ns1', to: null, linked: true }),
     ]));
+
+    // 配置页的“不使用节点”与解除绑定等价
+    const clear = await service.handle('POST', TOPOLOGY_ROUTES.preview, {
+      version: 1, changes: [{ op: 'assign', member: { kind: 'account', type: 'claude', accountId: 'a1' }, nodeId: null }],
+    });
+    expect(clear.status).toBe(200);
+    expect((clear.body as TopologyImpact).moves).toEqual(impact1.moves);
 
     // 写锁被外部占用时不写入
     const held = await acquireLock(store.file + '.lock', 'other');

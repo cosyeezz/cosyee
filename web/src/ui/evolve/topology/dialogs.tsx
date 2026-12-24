@@ -1,4 +1,4 @@
-import { useRef, useState, type ChangeEvent, type ClipboardEvent, type FormEvent, type KeyboardEvent as ReactKeyboardEvent, type ReactNode } from 'react';
+import { useRef, useState, type ChangeEvent, type ClipboardEvent, type FormEvent, type KeyboardEvent as ReactKeyboardEvent, type ReactNode, type RefObject } from 'react';
 import {
   topologyMemberKey,
   type EngineVmStatus, type TopologyChange, type TopologyImpact, type TopologyMemberInfo,
@@ -7,7 +7,8 @@ import {
 import { uuid } from '../../../core/browser';
 import { AppLogo, ProtoIcon } from './art';
 import { groupKeyOf, groupLabelOf, nodePlaceText } from './layout';
-import { namespaceName, type Review, type VmAction } from './topology';
+import { NodePicker } from './NodePicker';
+import { namespaceName, plainText, type Review, type VmAction } from './topology';
 
 export function namespaceStateLabel(ns: TopologyNamespace) {
   switch (ns.state) {
@@ -95,6 +96,15 @@ export function nodeSourceText(node: TopologyNode) {
 export function nodeExitText(node: TopologyNode) {
   if (!node.exit) return '';
   return [node.exit.country, node.exit.city, node.exit.ip, node.exit.org].filter(Boolean).join(' · ');
+}
+
+function nodeUsage(view: TopologyView) {
+  const counts = new Map<string, number>();
+  for (const info of view.members) {
+    const id = info.namespaceId && view.namespaces.find(ns => ns.id === info.namespaceId)?.nodeId;
+    if (id) counts.set(id, (counts.get(id) ?? 0) + 1);
+  }
+  return counts;
 }
 
 export function namespaceNodeText(view: TopologyView, ns: TopologyNamespace) {
@@ -236,21 +246,20 @@ export function editorTitle(editor: EditorSpec) {
   }
 }
 
-export function nodeOptionLabel(node: TopologyNode, namespaces: TopologyNamespace[]) {
-  const place = nodePlaceText(node, namespaces);
-  return node.name + (place && place !== '未核验' ? ` · ${place}` : '');
-}
-
 export interface EditorProps {
   editor: EditorSpec;
   view: TopologyView;
+  /** 配置页：按账号说明谁在用，不出现 Namespace */
+  plain?: boolean;
+  /** 所在的原生 dialog，节点选择框要弹在它里面 */
+  container?: RefObject<HTMLElement | null>;
   error?: string;
   busy?: boolean;
   onCancel: () => void;
   onSubmit: (change: TopologyChange, message: string) => void;
 }
 
-export function EditorContent({ editor, view, error, busy, onCancel, onSubmit }: EditorProps) {
+export function EditorContent({ editor, view, plain, container, error, busy, onCancel, onSubmit }: EditorProps) {
   const initialName = editor.kind === 'namespace.rename' ? editor.ns.name
     : editor.kind === 'node.rename' ? editor.node.name : '';
   const [name, setName] = useState(initialName);
@@ -370,6 +379,11 @@ export function EditorContent({ editor, view, error, busy, onCancel, onSubmit }:
     }
   };
 
+  // 分组里没有账号时仍按分组列出，否则用户看不出是谁在用。
+  const members = view.members.filter(info => owners.some(ns => ns.id === info.namespaceId)).map(info => info.label);
+  const users = plain && members.length ? members : owners.map(ns => ns.name);
+  const unit = plain && members.length ? '账号' : plain ? '分组' : ' Namespace ';
+  const picker = { nodes: view.nodes, subscriptions: view.subscriptions, usage: nodeUsage(view), container };
   let okLabel = '保存';
   let body: ReactNode = null;
   if (editor.kind === 'namespace.create') {
@@ -380,12 +394,8 @@ export function EditorContent({ editor, view, error, busy, onCancel, onSubmit }:
         <input type="text" id="nsName" maxLength={32} aria-label="名称" placeholder="输入名称"
           value={name} onChange={e => setName(e.target.value)} />
         <h3>代理节点</h3>
-        <select id="location" aria-label="代理节点" value={nodeId} onChange={e => setNodeId(e.target.value)}>
-          <option value="">暂不连接</option>
-          {view.nodes.map(node => (
-            <option key={node.id} value={node.id}>{nodeOptionLabel(node, view.namespaces)}</option>
-          ))}
-        </select>
+        <NodePicker {...picker} label="代理节点" value={nodeId || undefined} placeholder="暂不连接" noneLabel="暂不连接"
+          allowNone={!!nodeId} onPick={id => setNodeId(id ?? '')} />
       </>
     );
   } else if (editor.kind === 'namespace.rename') {
@@ -425,18 +435,13 @@ export function EditorContent({ editor, view, error, busy, onCancel, onSubmit }:
         <p>{editor.node.name}（{editor.node.protocol}）</p>
         {owners.length > 0 ? (
           <>
-            <h3>仍有 {owners.length} 个 Namespace 在使用</h3>
-            <p>{owners.map(ns => ns.name).join('、')}</p>
+            <h3>仍有 {users.length} 个{unit}在使用</h3>
+            <p>{users.join('、')}</p>
             <h3>替换节点</h3>
-            <select id="replacement" aria-label="替换节点" value={replaceWith} onChange={e => setReplaceWith(e.target.value)}>
-              <option value="">请选择</option>
-              <option value="__null__">断开并阻断网络</option>
-              {view.nodes.filter(node => node.id !== editor.node.id).map(node => (
-                <option key={node.id} value={node.id}>{nodeOptionLabel(node, view.namespaces)}</option>
-              ))}
-            </select>
+            <NodePicker {...picker} label="替换节点" value={replaceWith === '__null__' ? null : replaceWith || undefined}
+              noneLabel="断开并阻断网络" allowNone exclude={node => node.id === editor.node.id} onPick={id => setReplaceWith(id ?? '__null__')} />
           </>
-        ) : <p>该节点没有被 Namespace 使用，删除后不可恢复。</p>}
+        ) : <p>这个节点没有被使用，删除后不可恢复。</p>}
       </>
     );
   } else if (editor.kind === 'subscription.add') {
@@ -458,18 +463,13 @@ export function EditorContent({ editor, view, error, busy, onCancel, onSubmit }:
         <p>{editor.sub.name}（{editor.sub.nodeCount} 个节点）</p>
         {owners.length > 0 ? (
           <>
-            <h3>仍有 {owners.length} 个 Namespace 在使用其中的节点</h3>
-            <p>{owners.map(ns => ns.name).join('、')}</p>
+            <h3>仍有 {users.length} 个{unit}在使用其中的节点</h3>
+            <p>{users.join('、')}</p>
             <h3>替换节点</h3>
-            <select id="replacement" aria-label="替换节点" value={replaceWith} onChange={e => setReplaceWith(e.target.value)}>
-              <option value="">请选择</option>
-              <option value="__null__">断开并阻断网络</option>
-              {view.nodes.filter(node => node.subscriptionId !== editor.sub.id).map(node => (
-                <option key={node.id} value={node.id}>{nodeOptionLabel(node, view.namespaces)}</option>
-              ))}
-            </select>
+            <NodePicker {...picker} label="替换节点" value={replaceWith === '__null__' ? null : replaceWith || undefined}
+              noneLabel="断开并阻断网络" allowNone exclude={node => node.subscriptionId === editor.sub.id} onPick={id => setReplaceWith(id ?? '__null__')} />
           </>
-        ) : <p>该订阅没有被 Namespace 使用，删除后不可恢复。</p>}
+        ) : <p>这个订阅没有被使用，删除后不可恢复。</p>}
       </>
     );
   }
@@ -900,6 +900,8 @@ function impactGroups<T>(items: T[], effect: (item: T) => 'stop' | 'reconnect') 
 export interface ReviewProps {
   view: TopologyView;
   review: Review;
+  /** 配置页：不出现 Namespace，只说账号和节点 */
+  plain?: boolean;
   error?: string;
   flowMode: 'checking' | 'auto' | 'review' | 'replaying' | 'confirming';
   busy?: string;
@@ -908,9 +910,15 @@ export interface ReviewProps {
   onReplay: () => void;
 }
 
-export function ReviewContent({ view, review, error, flowMode, busy, onCancel, onConfirm, onReplay }: ReviewProps) {
+export function ReviewContent({ view, review, plain, error, flowMode, busy, onCancel, onConfirm, onReplay }: ReviewProps) {
   const impact: Omit<TopologyImpact, 'token'> | undefined = review.impact;
   const blocked = impact?.blocked;
+  const say = (text: string) => (plain ? plainText(text) : text);
+  const place = (id: string | null) => {
+    if (!plain) return namespaceName(view, id);
+    const nodeId = id && view.namespaces.find(ns => ns.id === id)?.nodeId;
+    return id === null ? '不使用节点' : view.nodes.find(n => n.id === nodeId)?.name ?? '新选的节点';
+  };
   const pending = flowMode === 'replaying' || flowMode === 'confirming' || busy === 'preview' || busy === 'apply';
   const showReplay = !blocked && !review.invalid && (!!review.conflict || !impact || !!error);
   const showConfirm = !!impact && !blocked && !review.invalid;
@@ -937,13 +945,13 @@ export function ReviewContent({ view, review, error, flowMode, busy, onCancel, o
               : flowMode === 'replaying' ? '正在重新检查受影响的会话和浏览器…' : '正在检查受影响的会话和浏览器…'}
           </p>
         ) : null}
-        {review.invalid ? <div role="alert" id="err">{review.invalid}</div> : null}
+        {review.invalid ? <div role="alert" id="err">{say(review.invalid)}</div> : null}
         {error ? <div role="alert" id="err">{error}</div> : null}
         {impact?.blocked ? (
           <div className="setting" role="alert">
             <span>
               <b>无法应用</b>
-              <span className="details">{impact.blocked}</span>
+              <span className="details">{say(impact.blocked)}</span>
             </span>
           </div>
         ) : null}
@@ -951,19 +959,19 @@ export function ReviewContent({ view, review, error, flowMode, busy, onCancel, o
           <div className="setting" role="alert" key={`warning-${index}`}>
             <span>
               <b>注意</b>
-              <span className="details">{warning}</span>
+              <span className="details">{say(warning)}</span>
             </span>
           </div>
         ))}
         {moveList.length > 0 ? (
           <>
-            <h3>成员移动</h3>
+            <h3>{plain ? '会更换节点的账号' : '成员移动'}</h3>
             {moveList.map(move => (
               <div className="setting" key={topologyMemberKey(move.member)}>
                 <span>
-                  <b>{move.label}{move.linked ? '（共用登录态，随同移动）' : ''}</b>
+                  <b>{move.label}{move.linked ? '（共用登录，一起更换）' : ''}</b>
                   <span className="details">
-                    {namespaceName(view, move.from)} → {namespaceName(view, move.to)}
+                    {place(move.from)} → {place(move.to)}
                   </span>
                 </span>
               </div>
