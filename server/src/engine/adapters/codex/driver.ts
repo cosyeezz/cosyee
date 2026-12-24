@@ -167,6 +167,10 @@ class CodexSession extends Session {
   private lastId?: string;
   private turnIds = new Map<string, { turnId: string; scope: 'main' | 'compaction' }>();
   private interruptSent = false;
+  private turnStartAbort?: AbortController;
+  private delegateGrace?: NodeJS.Timeout;
+  private delegateStop?: Promise<void>;
+  private delegateForceRelease = false;
   private opening = true;
   private legacy = false;
   private delta = new Set<string>();
@@ -360,6 +364,8 @@ class CodexSession extends Session {
       }
       if (this.turn !== t) return;
       if (this.cancelled) return this.finish();
+      const ac = new AbortController();
+      this.turnStartAbort = ac;
       const { turn } = await this.rpc.call('turn/start', {
         threadId: this.id, cwd: this.spec.cwd, input: blocks, model, effort,
         clientUserMessageId: (normal[0] ?? hidden[0]).messageId,
@@ -367,7 +373,8 @@ class CodexSession extends Session {
         sandboxPolicy: textOnly ? { type: 'readOnly', networkAccess: false } :
           { type: this.bridge.readOnly ? 'readOnly' : 'dangerFullAccess' },
         ...(textOnly ? { environments: [] } : {}),
-      });
+      }, undefined, undefined, ac.signal);
+      if (this.turnStartAbort === ac) this.turnStartAbort = undefined;
       if (this.turn === t && !this.turnId) {
         if (!turn?.id) throw fault('ENGINE_UNAVAILABLE', '缺少 Codex 回合编号');
         this.accept(turn.id);
@@ -380,6 +387,9 @@ class CodexSession extends Session {
   }
 
   private reset(prompt?: Prompt, spontaneous = false) {
+    clearTimeout(this.delegateGrace);
+    this.delegateGrace = undefined;
+    this.turnStartAbort = undefined;
     this.lastId = this.turnId;
     this.turnId = undefined;
     this.interruptSent = false;
@@ -391,8 +401,17 @@ class CodexSession extends Session {
     this.begin(prompt, spontaneous);
   }
 
+  protected override rejected() {
+    clearTimeout(this.delegateGrace);
+    this.delegateGrace = undefined;
+    this.turnStartAbort = undefined;
+    super.rejected();
+  }
+
   private accept(id: string, completed = false) {
     if (this.turnId) return;
+    clearTimeout(this.delegateGrace);
+    this.delegateGrace = undefined;
     this.turnId = id;
     if (id && this.turn) {
       this.history.turn(id);
@@ -424,6 +443,59 @@ class CodexSession extends Session {
     if (!this.turnId || this.interruptSent || this.manual?.end) return;
     this.interruptSent = true;
     void this.rpc.call('turn/interrupt', { threadId: this.id, turnId: this.turnId }, 5000).catch(() => {});
+  }
+
+  /** 仅委派会话取消急停：无回合号时等 500ms 宽限期，到期独占结束进程、共享退役并中止本次 turn/start。 */
+  cancelDelegate() {
+    if (this.spec.kind !== 'delegate' || !this.turn) return;
+    if (this.turnId) {
+      void this.interrupt();
+      return;
+    }
+    if (this.delegateGrace || this.delegateStop) return;
+    this.cancelled = true;
+    this.bridge.cancel();
+    this.delegateGrace = setTimeout(() => {
+      this.delegateGrace = undefined;
+      this.onDelegateGraceTimeout();
+    }, 500);
+    this.delegateGrace.unref?.();
+  }
+
+  private onDelegateGraceTimeout() {
+    if (!this.turn || this.turnId || !this.lease) return;
+    this.delegateForceRelease = true;
+    this.lease.retire();
+    const info = this.lease.processInfo();
+    const exclusive = info?.exclusive === true && info.sole?.() === true;
+    if (exclusive) {
+      const rpc = this.rpc;
+      this.delegateStop = (async () => {
+        try { rpc.proc.child.stdin?.end(); } catch { /* 进程可能已关闭输入 */ }
+        let timer: NodeJS.Timeout | undefined;
+        const exited = await Promise.race([
+          rpc.proc.exited.then(() => true, () => false),
+          new Promise<false>(resolve => {
+            timer = setTimeout(() => resolve(false), 250);
+            timer.unref?.();
+          }),
+        ]);
+        clearTimeout(timer);
+        if (!exited) await rpc.stop().catch(() => {});
+        if (this.turn) {
+          const abort = this.turnStartAbort;
+          this.finish();
+          abort?.abort(cancelled());
+        }
+      })();
+    } else {
+      if (this.native && this.rpc.listeners.get(this.id) === this) {
+        this.rpc.listeners.delete(this.id);
+      }
+      const abort = this.turnStartAbort;
+      this.finish();
+      abort?.abort(cancelled());
+    }
   }
 
   async compact({ focus, operationId }: DriverCompactOptions) {
@@ -785,8 +857,14 @@ class CodexSession extends Session {
 
   protected async release(force: boolean) {
     try {
+      if (this.delegateStop) await this.delegateStop;
       if (!this.lease) return;
-      if (this.native && this.rpc.listeners.get(this.id) === this) {
+      if (this.delegateForceRelease) {
+        force = true;
+        if (this.native && this.rpc.listeners.get(this.id) === this) {
+          this.rpc.listeners.delete(this.id);
+        }
+      } else if (this.native && this.rpc.listeners.get(this.id) === this) {
         this.rpc.listeners.delete(this.id);
         if (!this.rpc.closed && (this.spec.kind === 'delegate' || this.spec.ephemeral)) {
           await this.rpc.call('thread/unsubscribe', { threadId: this.id }, 5000).catch(() => { force = true; });
@@ -797,6 +875,10 @@ class CodexSession extends Session {
       await this.lease.release(force);
     } finally { this.cleanup(); }
   }
+}
+
+export function abortCodexDelegate(live: unknown): void {
+  if (live instanceof CodexSession) live.cancelDelegate();
 }
 
 export function createCodexDriver(ctx: DriverContext, opts: CodexOptions = {}): EngineDriver {

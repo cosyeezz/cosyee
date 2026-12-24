@@ -224,6 +224,7 @@ export class CodexPool {
       return {
         rpc,
         processInfo,
+        retire: () => {},
         release: async () => {
           released = true;
           await rpc.stop();
@@ -300,7 +301,8 @@ export class CodexPool {
         sole,
       };
     };
-    return { rpc, processInfo, release };
+    const retire = () => { worker.retired = true; };
+    return { rpc, processInfo, retire, release };
   }
 
   /** 仅标记退役：空闲进程立即退出，在途进程跑完归还后退出且不再复用；不触碰 chat 独占进程。 */

@@ -9,7 +9,9 @@ import { describe, expect, it, vi } from 'vitest';
 import { createLocalDualRuntime, type LocalDualOptions, type LocalDualRuntime } from './assemble.js';
 import { bindLocalDelegates } from './bindLocalDelegates.js';
 import { createAppTools } from './appTools.js';
+import { abortCodexDelegate, createCodexDriver } from '../adapters/codex/driver.js';
 import { createPiAdapter } from '../adapters/pi/index.js';
+import { spawnHost } from '../runtime/process.js';
 import { type DelegateCtx, DelegateJobs } from '../../delegate/jobs.js';
 import { WorkspaceLimiter } from '../../delegate/limiter.js';
 import type { RouteDeps } from '../../delegate/routes.js';
@@ -122,42 +124,107 @@ if (argv.includes('--version')) { process.stdout.write('codex-cli 0.179.0\n'); p
 ${PRELUDE.replace('STREAM', "'codex'")}
 const send = m => process.stdout.write(JSON.stringify(m) + '\n');
 let threadSeq = 0, turnSeq = 0, currentThread = '';
+const sessionDir = path.join(process.env.CODEX_HOME || process.cwd(), 'sessions');
+const sessionFileFor = tid => path.join(sessionDir, tid + '.jsonl');
+const readTurns = tid => {
+  try {
+    return fs.readFileSync(sessionFileFor(tid), 'utf8').split(/\r?\n/).filter(Boolean).map(l => JSON.parse(l));
+  } catch { return []; }
+};
+const appendTurn = (tid, entry) => {
+  try {
+    fs.mkdirSync(sessionDir, { recursive: true });
+    fs.appendFileSync(sessionFileFor(tid), JSON.stringify(entry) + '\n');
+  } catch {}
+};
+const pendingInterrupt = new Map();
 const rl = readline.createInterface({ input: process.stdin });
-rl.on('close', () => process.exit(0));
+rl.on('close', () => { __cpLog({ kind: 'eof', stream: 'codex' }); process.exit(0); });
 rl.on('line', line => {
   let m; try { m = JSON.parse(line); } catch { return; }
   if (!m || m.id == null) return;
   const method = m.method, params = m.params || {};
+  const mode = __cpReadMode();
   let promptText;
   if (method === 'turn/start' || method === 'turn/steer') promptText = (params.input || []).map(x => x && x.text || '').join('');
-  __cpLog({ kind: 'in', stream: 'codex', method, id: m.id, prompt: method === 'turn/start' || method === 'turn/steer', text: promptText });
+  __cpLog({ kind: 'in', stream: 'codex', method, id: m.id, threadId: params.threadId, prompt: method === 'turn/start' || method === 'turn/steer', text: promptText });
   const ok = result => send({ id: m.id, result });
   if (__cpMode0 === 'hang-init' && (method === 'initialize' || method === 'thread/start')) return;
-  if (__cpMode0 === 'hang-prompt' && (method === 'turn/start' || method === 'turn/interrupt')) return;
+  if ((__cpMode0 === 'hang-prompt' || mode === 'hang-prompt') && (method === 'turn/start' || method === 'turn/interrupt')) return;
   if (method === 'initialize') return ok({ userAgent: 'codex/0.179.0' });
   if (method === 'config/read') return ok({ config: { mcp_servers: {} } });
   if (method === 'model/list') return ok({ data: [{ model: 'gpt-probe', displayName: 'Probe', isDefault: true, supportedReasoningEfforts: [], defaultReasoningEffort: null, inputModalities: ['text'] }] });
   if (method === 'thread/start') {
-    currentThread = 'thread-' + process.pid + '-' + (++threadSeq);
-    return ok({ thread: { id: currentThread }, model: 'gpt-probe' });
+    const tid = 'thread-' + process.pid + '-' + (++threadSeq);
+    currentThread = tid;
+    try { fs.mkdirSync(sessionDir, { recursive: true }); fs.writeFileSync(sessionFileFor(tid), '', { flag: 'a' }); } catch {}
+    return ok({ thread: { id: tid }, model: 'gpt-probe' });
   }
   if (method === 'thread/resume') {
-    currentThread = params.threadId || ('thread-' + process.pid + '-' + (++threadSeq));
-    return ok({ thread: { id: currentThread, turns: [] }, model: 'gpt-probe' });
+    const tid = params.threadId || ('thread-' + process.pid + '-' + (++threadSeq));
+    currentThread = tid;
+    const loaded = readTurns(tid);
+    __cpLog({ kind: 'resume', stream: 'codex', threadId: tid, loaded });
+    return ok({ thread: { id: tid, turns: loaded }, model: 'gpt-probe' });
   }
   if (method === 'mcpServerStatus/list') return ok({ data: [] });
   if (method === 'hooks/list') return ok({ data: [] });
   if (method === 'thread/turns/list') return ok({ data: [] });
   if (method === 'thread/unsubscribe') return ok({});
   if (method === 'thread/inject_items') return ok({});
-  if (method === 'turn/interrupt') return ok({});
+  if (method === 'turn/interrupt') {
+    ok({});
+    const entry = pendingInterrupt.get(params.turnId);
+    if (entry) {
+      pendingInterrupt.delete(params.turnId);
+      send({ method: 'turn/completed', params: { threadId: entry.threadId, turn: { id: params.turnId, status: 'interrupted', items: [] } } });
+    }
+    return;
+  }
   if (method === 'turn/start') {
+    const text = promptText || '';
+    const threadId = params.threadId || currentThread || '';
+    if (mode === 'shared-hang' && text.includes('HANG-THIS')) return;
+    if (mode === 'shared-hang') {
+      const turnId = 'turn-' + process.pid + '-' + (++turnSeq);
+      ok({ turn: { id: turnId } });
+      setTimeout(() => {
+        send({ method: 'turn/started', params: { threadId, turn: { id: turnId } } });
+        __cpLog({ kind: 'output', stream: 'codex', threadId, turnId, text });
+        appendTurn(threadId, { id: turnId, status: 'completed', text });
+        send({ method: 'item/completed', params: { threadId, turnId, item: { id: 'msg-' + turnSeq, type: 'agentMessage', text: 'CANCELPROBE-OK:' + text.slice(0, 30), status: 'completed' } } });
+        send({ method: 'turn/completed', params: { threadId, turn: { id: turnId, status: 'completed', items: [] } } });
+      }, 900);
+      return;
+    }
+    if (mode === 'delay-2000') {
+      const turnId = 'turn-' + process.pid + '-' + (++turnSeq);
+      setTimeout(() => {
+        ok({ turn: { id: turnId } });
+        send({ method: 'turn/started', params: { threadId, turn: { id: turnId } } });
+        __cpLog({ kind: 'tool_call', stream: 'codex', threadId, turnId, text });
+        __cpLog({ kind: 'output', stream: 'codex', threadId, turnId, text });
+        appendTurn(threadId, { id: turnId, status: 'completed', text });
+        send({ method: 'item/completed', params: { threadId, turnId, item: { id: 'msg-' + turnSeq, type: 'agentMessage', text: 'DELAYED-OK:' + text.slice(0, 30), status: 'completed' } } });
+        send({ method: 'turn/completed', params: { threadId, turn: { id: turnId, status: 'completed', items: [] } } });
+      }, 2000);
+      return;
+    }
+    if (mode === 'delay-200') {
+      const turnId = 'turn-' + process.pid + '-' + (++turnSeq);
+      setTimeout(() => {
+        ok({ turn: { id: turnId } });
+        send({ method: 'turn/started', params: { threadId, turn: { id: turnId } } });
+        pendingInterrupt.set(turnId, { threadId });
+      }, 200);
+      return;
+    }
     const turnId = 'turn-' + process.pid + '-' + (++turnSeq);
     ok({ turn: { id: turnId } });
-    const text = promptText || '';
-    const threadId = currentThread || params.threadId || '';
     setTimeout(() => {
       send({ method: 'turn/started', params: { threadId, turn: { id: turnId } } });
+      __cpLog({ kind: 'output', stream: 'codex', threadId, turnId, text });
+      appendTurn(threadId, { id: turnId, status: 'completed', text });
       send({ method: 'item/completed', params: { threadId, turnId, item: { id: 'msg-' + turnSeq, type: 'agentMessage', text: 'CANCELPROBE-OK:' + text.slice(0, 30), status: 'completed' } } });
       send({ method: 'turn/completed', params: { threadId, turn: { id: turnId, status: 'completed', items: [] } } });
     }, 10);
@@ -478,44 +545,218 @@ async function checkPi(h: Harness, cell: 'A' | 'B' | 'B-open', start: number) {
   expect(followMs).toBeLessThanOrEqual(cell === 'A' ? 611 : 831);
 }
 
-it('Codex C 同会话续接观测：不改变关闭时限', async () => {
+it('Codex C 同会话续接：独占挂起取消后 ≤1117ms 续接且旧消息无输出、历史完整', async () => {
   const h = await makeHarness();
   try {
+    // 先正常完成第 1 轮，确保会话文件写入历史
+    fs.writeFileSync(h.control, 'normal');
+    const firstRes = await h.jobs.callTool('delegate', {
+      agent: 'general-purpose', description: '首轮', prompt: 'TURN-1-HISTORY', run_in_background: false,
+    }, ctxOf(h, 'codex'), randomUUID(), new AbortController().signal);
+    const cid = /conversation_id:\s*(dlg_[0-9a-f]+)/.exec(firstRes.content[0].text)?.[1];
+    expect(cid).toBeTruthy();
+    const sid = h.rec.sessionId!;
+    const firstWrapperPid = h.rec.pid!;
+
+    // 第 2 轮进入 hang-prompt 并取消
     fs.writeFileSync(h.control, 'hang-prompt');
     const id = randomUUID();
+    await h.jobs.callTool('delegate', {
+      conversation_id: cid, agent: 'general-purpose', description: '取消', prompt: PROMPT, run_in_background: true,
+    }, ctxOf(h, 'codex'), id, new AbortController().signal);
+    expect(await waitFor(() => traceRows(h.trace).some(r => r.prompt && r.text?.includes(PROMPT) && !r.text?.includes(PROMPT + '-CONT')))).toBe(true);
+    const firstNodePid = traceRows(h.trace).find(r => r.prompt && r.text?.includes(PROMPT) && !r.text?.includes(PROMPT + '-CONT'))!.pid;
+    expect(h.jobs.stopByToolUse(id)).toBe(true);
+    expect(await waitFor(() => !!h.rec.settledAt, 500)).toBe(true);
+
+    // 续接第 3 轮：须 ≤1117ms，旧进程已退，旧消息无输出无工具调用，会话文件读回完整历史
+    const followMs = await follow(h, 'codex', cid);
+    console.log('Codex C exclusive', { followMs, firstWrapperPid, firstNodePid, nextPid: h.rec.pid });
+    expect(followMs).toBeLessThanOrEqual(1117);
+    expect(h.rec.sessionId).toBe(sid);
+    expect(alive(firstWrapperPid)).toBe(false);
+    expect(alive(firstNodePid)).toBe(false);
+    const trace = traceRows(h.trace);
+    expect(trace.some(r => r.kind === 'eof' && r.pid === firstNodePid)).toBe(true);
+    expect(trace.filter(r => (r.kind === 'output' || r.kind === 'tool_call') && r.text?.includes(PROMPT) && !r.text?.includes(PROMPT + '-CONT'))).toEqual([]);
+    const resumes = trace.filter(r => r.kind === 'resume' && r.pid !== firstNodePid);
+    expect(resumes.length).toBeGreaterThanOrEqual(1);
+    expect(resumes.at(-1).loaded.map((t: any) => t.text)).toEqual([expect.stringContaining('TURN-1-HISTORY')]);
+  } finally { await h.cleanup(); }
+}, 30_000);
+
+it('Codex 未开始回合取消：turn/start 宽限期后第 2 秒才应答，消息不执行且续接 ≤1117ms', async () => {
+  const h = await makeHarness();
+  try {
+    fs.writeFileSync(h.control, 'delay-2000');
+    const id = randomUUID();
     const res = await h.jobs.callTool('delegate', {
-      agent: 'general-purpose', description: '取消', prompt: PROMPT, run_in_background: true,
+      agent: 'general-purpose', description: '延迟取消', prompt: PROMPT, run_in_background: true,
     }, ctxOf(h, 'codex'), id, new AbortController().signal);
     const cid = /conversation_id:\s*(dlg_[0-9a-f]+)/.exec(res.content[0].text)?.[1];
     expect(cid).toBeTruthy();
     expect(await waitFor(() => prompts(h).length === 1)).toBe(true);
-    const sid = h.rec.sessionId;
+    const firstPid = prompts(h)[0].pid;
+    const sid = h.rec.sessionId!;
     expect(h.jobs.stopByToolUse(id)).toBe(true);
     expect(await waitFor(() => !!h.rec.settledAt, 500)).toBe(true);
-    fs.writeFileSync(h.control, 'normal');
-    const start = Date.now();
-    // 对齐 main 探针的 15 秒观察窗。未完成时取消续接本身，避免后台重试跨出夹具。
-    const ac = new AbortController();
-    const followId = randomUUID();
-    const timer = setTimeout(() => {
-      console.log('Codex C 未完成', { elapsedMs: Date.now() - start, pendingClose: h.table.codex.closing.has(sid) });
-      ac.abort();
-      h.jobs.stopByToolUse(followId);
-    }, 15_000);
-    try {
-      const result = await h.jobs.callTool('delegate', {
-        conversation_id: cid, agent: 'general-purpose', description: '续接', prompt: PROMPT + '-CONT', run_in_background: false,
-      }, ctxOf(h, 'codex'), followId, ac.signal);
-      console.log('Codex C', { elapsedMs: Date.now() - start, timedOut: ac.signal.aborted, ok: h.rec.outcome?.ok });
-      expect(result.content[0].text).not.toMatch(forbidden);
-      if (!ac.signal.aborted) {
-        expect(h.rec.outcome).toMatchObject({ ok: true });
-        expect(h.rec.sessionId).toBe(sid);
-      }
-      expect(prompts(h)).toHaveLength(1);
-    } finally { clearTimeout(timer); }
+    const followMs = await follow(h, 'codex', cid);
+    console.log('Codex delay-2000', { followMs, firstPid, nextPid: h.rec.pid });
+    expect(followMs).toBeLessThanOrEqual(1117);
+    expect(h.rec.sessionId).toBe(sid);
+    expect(alive(firstPid)).toBe(false);
+    // 等待越过 2 秒窗口，确认旧进程已退、被取消消息无输出且未调用工具
+    await sleep(1200);
+    const trace = traceRows(h.trace);
+    expect(trace.filter(r => (r.kind === 'output' || r.kind === 'tool_call') && r.text?.includes(PROMPT) && !r.text?.includes(PROMPT + '-CONT'))).toEqual([]);
   } finally { await h.cleanup(); }
-}, 90_000);
+}, 30_000);
+
+it('Codex 未开始回合取消：500ms 宽限期内拿到编号照常发 turn/interrupt 并正常续接', async () => {
+  const h = await makeHarness();
+  try {
+    fs.writeFileSync(h.control, 'delay-200');
+    const id = randomUUID();
+    const res = await h.jobs.callTool('delegate', {
+      agent: 'general-purpose', description: '期内编号', prompt: PROMPT, run_in_background: true,
+    }, ctxOf(h, 'codex'), id, new AbortController().signal);
+    const cid = /conversation_id:\s*(dlg_[0-9a-f]+)/.exec(res.content[0].text)?.[1];
+    expect(cid).toBeTruthy();
+    expect(await waitFor(() => prompts(h).length === 1)).toBe(true);
+    const firstPid = prompts(h)[0].pid;
+    const sid = h.rec.sessionId!;
+    expect(h.jobs.stopByToolUse(id)).toBe(true);
+    expect(await waitFor(() => !!h.rec.settledAt, 500)).toBe(true);
+    expect(await waitFor(() => traceRows(h.trace).some(r => r.method === 'turn/interrupt' && r.pid === firstPid), 2000)).toBe(true);
+    const followMs = await follow(h, 'codex', cid);
+    console.log('Codex delay-200', { followMs, firstPid, nextPid: h.rec.pid });
+    expect(h.rec.sessionId).toBe(sid);
+    expect(traceRows(h.trace).some(r => r.method === 'turn/interrupt' && r.pid === firstPid)).toBe(true);
+  } finally { await h.cleanup(); }
+}, 30_000);
+
+it('Codex 未开始回合取消：共享进程只退役不杀，另一线程正常完成，续接走新进程', async () => {
+  const h = await makeHarness();
+  const ac1 = new AbortController();
+  const ac2 = new AbortController();
+  try {
+    fs.writeFileSync(h.control, 'shared-hang');
+    let sid1 = '';
+    const run1 = h.table.codex.run({
+      cwd: h.work, prompt: 'HANG-THIS-' + PROMPT, signal: ac1.signal,
+      onSession: (s: string) => { sid1 = s; },
+    });
+    expect(await waitFor(() => traceRows(h.trace).some(r => r.prompt && r.text?.includes('HANG-THIS')))).toBe(true);
+    const pid1 = traceRows(h.trace).find(r => r.prompt && r.text?.includes('HANG-THIS'))!.pid;
+    const run2 = h.table.codex.run({
+      cwd: h.work, prompt: 'OTHER-THREAD-OK', signal: ac2.signal,
+    });
+    expect(await waitFor(() => traceRows(h.trace).some(r => r.prompt && r.text?.includes('OTHER-THREAD-OK')))).toBe(true);
+    const pid2 = traceRows(h.trace).find(r => r.prompt && r.text?.includes('OTHER-THREAD-OK'))!.pid;
+    expect(pid1).toBeGreaterThan(0);
+    expect(pid2).toBe(pid1);
+
+    // 取消会话 1；500ms 宽限到期后只退役不杀共享进程，会话 2 不受影响
+    ac1.abort();
+    await expect(run1).rejects.toMatchObject({ message: '已取消' });
+    await h.table.codex.closing.get(sid1);
+    expect(alive(pid1)).toBe(true);
+
+    // 续接会话 1 必须分配新进程（pid 不同）
+    fs.writeFileSync(h.control, 'normal');
+    const resumed = await h.table.codex.run({
+      cwd: h.work, sessionId: sid1, prompt: PROMPT + '-CONT', signal: new AbortController().signal,
+    });
+    expect(resumed.response).toContain('CANCELPROBE-OK');
+    const nextPid = traceRows(h.trace).find(r => r.prompt && r.text?.includes(PROMPT + '-CONT'))?.pid ?? 0;
+    expect(nextPid).toBeGreaterThan(0);
+    expect(nextPid).not.toBe(pid1);
+
+    // 会话 2 在旧进程上正常完成，归还后旧进程退出
+    const res2 = await run2;
+    expect(res2.response).toContain('CANCELPROBE-OK');
+    expect(await waitFor(() => !alive(pid1), 3000)).toBe(true);
+  } finally {
+    ac1.abort();
+    ac2.abort();
+    await h.cleanup();
+  }
+}, 30_000);
+
+it('Codex 主会话不走委派急停分支', async () => {
+  const h = await makeHarness();
+  try {
+    fs.writeFileSync(h.control, 'hang-prompt');
+    const accountDir = path.join(h.root, 'accounts', 'codex');
+    const driver = createCodexDriver({
+      machine: 'local',
+      platform: process.platform,
+      workDir: h.work,
+      cli: { command: process.execPath, args: [path.join(h.root, 'scripts', 'codex.cjs')] },
+      spawn: (cmd, args, opts) => spawnHost(cmd, args, opts),
+      fetch: globalThis.fetch,
+      host: {
+        call: async () => [] as any,
+        callTool: async () => ({ content: [], isError: false }),
+        api: async () => ({ ok: true, status: 200, body: {} }),
+      } as any,
+      log: () => {},
+    });
+    const chat = await driver.start({
+      sessionId: 'chat-' + randomUUID(),
+      kind: 'chat',
+      cwd: h.work,
+      account: { accountId: ACCOUNT_IDS.codex, home: accountDir, env: {} },
+      unattended: false,
+      ephemeral: false,
+      systemPrompt: '',
+      resources: { revision: '1', tools: { only: undefined, disable: [] }, mcp: [], skills: [], cosyeeTools: [] },
+    }, () => {});
+    try {
+      let promptErr: unknown;
+      const sending = chat.prompt({ turnId: 't1', messages: [{ messageId: 'm1', source: 'user', content: [{ type: 'text', text: PROMPT }] }] }).catch(e => { promptErr = e; });
+      expect(await waitFor(() => prompts(h).length === 1 || !!promptErr)).toBe(true);
+      expect(promptErr).toBeUndefined();
+      const pid = prompts(h)[0].pid;
+      // 直接触发委派急停入口，主会话 kind!=='delegate' 必须忽略，不杀进程
+      abortCodexDelegate(chat);
+      await sleep(750);
+      expect(alive(pid)).toBe(true);
+      expect(traceRows(h.trace).some(r => r.kind === 'eof' && r.pid === pid)).toBe(false);
+    } finally {
+      await driver.dispose();
+    }
+  } finally { await h.cleanup(); }
+}, 30_000);
+
+it('关闭跟踪：真实 30 秒 CLOSE_WAIT_MS 到期报等待会话关闭超时且不重试', async () => {
+  const h = await makeHarness();
+  try {
+    fs.writeFileSync(h.control, 'normal');
+    const engine = await h.runtime.registry.get('codex');
+    const bound = await engine.open({ cwd: h.work, kind: 'delegate', unattended: true });
+    const sid = bound.sessionId;
+    await bound.close();
+    let releaseClose!: () => void;
+    const heldClose = new Promise<void>(resolve => { releaseClose = resolve; });
+    (h.table.codex as any).trackClosing(sid, heldClose);
+    const before = traceRows(h.trace).filter(r => r.kind === 'spawn');
+    const start = Date.now();
+    try {
+      await expect(h.table.codex.run({
+        cwd: h.work, sessionId: sid, prompt: PROMPT + '-CONT', signal: new AbortController().signal,
+      })).rejects.toMatchObject({ message: '等待会话关闭超时，无法继续该会话' });
+      const elapsed = Date.now() - start;
+      console.log('CLOSE_WAIT_MS real 30s timeout', { elapsed });
+      expect(elapsed).toBeGreaterThanOrEqual(29_500);
+      expect(elapsed).toBeLessThan(35_000);
+      expect(traceRows(h.trace).filter(r => r.kind === 'spawn')).toEqual(before);
+    } finally {
+      releaseClose();
+      await heldClose;
+    }
+  } finally { await h.cleanup(); }
+}, 45_000);
 
 describe.each(['pi', 'codex', 'codebuddy'] as const)('%s 委派取消', type => {
   it.each(['A', 'A2', 'C'] as const)('%s 用户取消', async cell => {
@@ -558,10 +799,16 @@ describe.each(['pi', 'codex', 'codebuddy'] as const)('%s 委派取消', type => 
         await sleep(250);
         expect(traceRows(h.trace).filter(r => r.kind === 'spawn')).toEqual([]);
       } else if (cell === 'A' && type === 'pi') await checkPi(h, cell, start);
-      else if (cell === 'C' && type !== 'codex') {
+      else if (cell === 'C') {
         const followMs = await follow(h, type, cid);
         console.log(type, cell, { followMs });
         expect(h.rec.sessionId).toBe(sid);
+        if (type === 'codex') {
+          expect(followMs).toBeLessThanOrEqual(1117);
+          const firstPid = prompts(h)[0].pid;
+          expect(alive(firstPid)).toBe(false);
+          expect(traceRows(h.trace).some(r => r.kind === 'eof' && r.pid === firstPid)).toBe(true);
+        }
         if (type === 'pi') {
           expect(followMs).toBeLessThanOrEqual(1240);
           const trace = traceRows(h.trace);

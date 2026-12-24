@@ -5,6 +5,7 @@
 // 调用方按可选方法处理；进程号通过会话 processInfo / options.processInfo（以及 Claude 的 delegateLaunch）统一上报给 onPid，
 // 并经 processFor 提供给 DelegateJobs 做残留子进程检测（不含旧进程池的 browserCaller）。
 import { randomUUID } from 'node:crypto';
+import { abortCodexDelegate } from '../adapters/codex/driver.js';
 import { piCancelClose } from '../adapters/pi/cancelClose.js';
 import { raceAbort, trackCleanup } from '../runtime/cancellation.js';
 import { withOpenSignal } from '../runtime/openSignal.js';
@@ -1421,7 +1422,14 @@ export class GenericDelegateBackend implements DelegateBackend {
     let watchdog: ReturnType<typeof runWatchdog> | undefined;
     const cancelling = <T>(fn: () => T) => this.id === 'pi' && activeId && stopped && !timeout
       ? piCancelClose.run(activeId, fn) : fn();
-    const onAbort = () => { stopped = true; watchdog?.dispose(); cancelling(() => ac.abort()); };
+    const onAbort = () => {
+      stopped = true;
+      watchdog?.dispose();
+      if (this.id === 'codex' && !timeout) {
+        abortCodexDelegate((session as { live?: unknown } | undefined)?.live);
+      }
+      cancelling(() => ac.abort());
+    };
     o.signal.addEventListener('abort', onAbort, { once: true });
     let session: EngineSession | undefined;
     let info: EngineSessionInfo | undefined;
