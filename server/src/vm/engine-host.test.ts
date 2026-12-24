@@ -812,4 +812,26 @@ with tempfile.TemporaryDirectory() as tmp:
 print("browser own netns ok")
 `)).toBe('browser own netns ok');
   });
+
+  it('冷启动 /run 为空时逐级创建运行目录，父目录保持 711', () => {
+    expect(runPython(load + `
+import os, shutil, stat, tempfile
+from pathlib import Path
+root = Path(tempfile.mkdtemp(prefix="cosyee-sandbox-run-", dir=os.getcwd()))
+try:
+    run = root / "run" / "engine" / "id-1"
+    assert not run.parent.parent.exists()
+    sandbox.prepare_run_dir(run)
+    assert run.is_dir() and run.parent.is_dir()
+    if os.name == "posix":
+        assert stat.S_IMODE(os.stat(run).st_mode) == 0o711, oct(stat.S_IMODE(os.stat(run).st_mode))
+        assert stat.S_IMODE(os.stat(run.parent).st_mode) == 0o711, oct(stat.S_IMODE(os.stat(run.parent).st_mode))
+    other = root / "run" / "engine" / "id-2"
+    sandbox.prepare_run_dir(other)
+    assert other.is_dir()
+finally:
+    shutil.rmtree(root)
+print("run dir ok")
+`)).toBe('run dir ok');
+  });
 });

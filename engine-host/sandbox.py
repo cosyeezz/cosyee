@@ -421,6 +421,13 @@ def terminate(*_):
     raise SystemExit()
 
 
+def prepare_run_dir(run: Path):
+    # /run 是 tmpfs，虚拟机冷启动后 /run/engine 可能还不存在：逐级创建，父目录保持 711。
+    run.parent.mkdir(mode=0o711, parents=True, exist_ok=True)
+    run.mkdir()
+    os.chmod(run, 0o711)
+
+
 if __name__ == "__main__":
     run = Path("/run/engine") / sys.argv[2]
     try:
@@ -434,8 +441,7 @@ if __name__ == "__main__":
         if sys.argv[1] == "mount":
             attach(json.load(sys.stdin))
         else:
-            run.mkdir()
-            os.chmod(run, 0o711)
+            prepare_run_dir(run)
             try:
                 spec = json.loads(sys.stdin.buffer.readline(2**20))
                 if sys.argv[1] == "browser":
