@@ -1848,9 +1848,13 @@ it('仅临时回环：六族登录只发瞬时阶段，HTTP 变更与 WS 一致�
     expect(processes('')).toBe(0);
     expect(dualRunning).not.toHaveBeenCalled();
     for (const family of ['agy', 'claude'] as const) {
+      native.mockClear();
       native.mockReturnValueOnce(1);
       expect(occupied({ family, id: 'same' })).toBe(true);
-      expect(native).toHaveBeenLastCalledWith('same', family);
+      expect(native).toHaveBeenCalledWith('same', family);
+      if (family === 'claude') {
+        expect(native).toHaveBeenLastCalledWith('same', 'kirocli');
+      }
     }
     dualPids.mockReturnValueOnce([321]);
     expect(agyCtor.mock.calls[0][0].livePids?.('same')).toEqual([321]);

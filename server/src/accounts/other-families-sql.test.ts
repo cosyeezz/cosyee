@@ -729,7 +729,7 @@ describe.each(['codebuddy', 'dsh', 'pi'] as const)('%s 同库跨经理占用', (
     return { db, key, id, account };
   }
 
-  it('模拟 CLI 已返回结果，真实 close 与延迟会话清理缺一不可', async () => {
+  it('未注入新引擎 runTest 时不自建测试进程，直接返回不可用并立即释放占用', async () => {
     const { db, key, id } = registered();
     const mock = path.join(tmp, 'mock.js');
     const acc = family === 'pi' ? new PiAccounts({
@@ -737,54 +737,12 @@ describe.each(['codebuddy', 'dsh', 'pi'] as const)('%s 同库跨经理占用', (
     }) : family === 'dsh' ? new DshAccounts({ store, resolveDsh: () => mock })
       : new CodeBuddyAccounts({ store, resolveCodeBuddy: () => mock });
     dispose.push(() => acc.dispose());
-    const children: EventEmitter[] = [];
-    const close = () => {
-      for (const child of children.splice(0)) {
-        child.emit('exit', 0, null);
-        child.emit('close', 0, null);
-      }
-    };
-    mockSpawn.mockImplementation(() => {
-      const child = Object.assign(new EventEmitter(), {
-        stdin: new PassThrough(), stdout: new PassThrough(), stderr: new PassThrough(), pid: 0,
-      });
-      children.push(child);
-      child.stdin.on('data', (chunk: Buffer) => {
-        const msg = JSON.parse(chunk.toString());
-        const result = msg.method === 'session/new' ? {
-          sessionId: 'mock-session',
-          models: { currentModelId: 'mock', availableModels: [{ modelId: 'mock' }] },
-          configOptions: [{ id: 'model', currentValue: 'mock', options: [{ value: 'mock', name: 'mock' }] }],
-        }
-          : msg.method === 'session/prompt' ? { stopReason: 'end_turn' } : {};
-        const response = family === 'pi' ? { type: 'response', id: msg.id, success: false }
-          : { jsonrpc: '2.0', id: msg.id, result };
-        queueMicrotask(() => child.stdout.write(JSON.stringify(response) + '\n'));
-      });
-      return child;
-    });
-    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
-    try {
-      await acc.testAccount(id);
-      expect(children.length).toBeGreaterThan(0);
-      expect(accountUseCount(db, key, 'operation')).toBe(1);
-      if (family === 'dsh') close();
-      await vi.advanceTimersByTimeAsync(9999);
-      expect(accountUseCount(db, key)).toBe(1);
-      await expect(acc.remove(id)).rejects.toMatchObject({ status: 409 });
-      await vi.advanceTimersByTimeAsync(1);
-      if (family !== 'dsh') {
-        expect(accountUseCount(db, key)).toBe(1);
-        close();
-        await vi.advanceTimersByTimeAsync(0);
-      }
-      expect(accountUseCount(db, key)).toBe(0);
-    } finally {
-      close();
-      await vi.advanceTimersByTimeAsync(10_000);
-      vi.useRealTimers();
-      mockSpawn.mockReset().mockImplementation(() => { throw new Error('禁止启动真实进程'); });
-    }
+    const result = await acc.testAccount(id);
+    expect(result.ok).toBe(false);
+    expect(result.error).toContain('账号连通性测试不可用');
+    expect(mockSpawn).not.toHaveBeenCalled();
+    expect(accountUseCount(db, key, 'operation')).toBe(0);
+    expect(accountUseCount(db, key)).toBe(0);
   });
 
   it.each([true, false])('手工诊断 disabled=%s 占用到测试结束，其他族同 ID 互不阻塞', async (disabled) => {

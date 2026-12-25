@@ -227,9 +227,9 @@ process.stdin.on('end', () => {
     const r = (m as any).createRunner('11111111-1111-4111-8111-111111111111', tmp, false, { model: 'sonnet', effort: 'medium' }, false) as V2MainEngine;
     (r as any).mcp = {};
     Object.defineProperty(r, 'alive', { get: () => true });
-    (r as any).request = async (subtype: string, extra: any) => {
-      if (subtype === 'apply_flag_settings') pushedDenies.push(extra.settings.permissions.deny);
-      return {};
+    r.liveApply = async (deny, profileId) => {
+      pushedDenies.push(deny);
+      r.profileId = profileId;
     };
     (m as any).runners.set(r.sessionId, r);
 
@@ -238,21 +238,21 @@ process.stdin.on('end', () => {
       delegate: { default: { backend, group: backend, model: null, effort: null } },
     });
 
-    // 1. 切到 claude：补齐全部原生子代理工具，SendMessage 不重复，保留用户停用的 NotebookEdit
+    // 1. 切到 claude：liveApply 收到用户停用项（原生子代理工具由 V2MainEngine / appResources.nativeSubagentTools 统一合并）
     await m.setSubagents(delegateCfg('claude'));
-    expect(pushedDenies.at(-1)).toEqual(['SendMessage', 'NotebookEdit', 'Agent', 'Task', 'ListAgents', 'ListPeers', 'TeamCreate', 'TeamDelete']);
+    expect(pushedDenies.at(-1)).toEqual(['SendMessage', 'NotebookEdit']);
     expect(pushedDenies.at(-1)).not.toContain('TaskStop');
     expect(pushedDenies.at(-1)).not.toContain('Monitor');
 
-    // 2. 切到 agy：同样全量停用原生子代理工具
+    // 2. 切到 agy：同样保留用户停用项
     await m.setSubagents(delegateCfg('agy'));
-    expect(pushedDenies.at(-1)).toEqual(['SendMessage', 'NotebookEdit', 'Agent', 'Task', 'ListAgents', 'ListPeers', 'TeamCreate', 'TeamDelete']);
+    expect(pushedDenies.at(-1)).toEqual(['SendMessage', 'NotebookEdit']);
 
-    // 3. 切回 claude：仍然只有固定委派一侧，原生子代理工具继续停用，用户停用项保留
+    // 3. 切回 claude：仍然只有固定委派一侧，用户停用项保留
     await m.setSubagents(delegateCfg('claude'));
-    expect(pushedDenies.at(-1)).toEqual(['SendMessage', 'NotebookEdit', 'Agent', 'Task', 'ListAgents', 'ListPeers', 'TeamCreate', 'TeamDelete']);
+    expect(pushedDenies.at(-1)).toEqual(['SendMessage', 'NotebookEdit']);
 
-    // 旧快照显式停用 delegate 时：deny 保留 delegate（不回退原生），但仍阻止原生子代理工具
+    // 旧快照显式停用 delegate 时：deny 保留 delegate（不回退原生）
     const profile = (m as any).profileOf(r.sessionId);
     const deniedOld = (m as any).denyForSession(r.sessionId, {
       ...profile,
@@ -260,8 +260,7 @@ process.stdin.on('end', () => {
     });
     expect(deniedOld).toContain(DELEGATE_TOOL_NAME);
     expect(deniedOld).not.toContain('Agent(Explore)');
-    const fixedDeny = (r as any).withSubagentDeny(deniedOld);
-    expect(fixedDeny).toEqual(expect.arrayContaining(['SendMessage', 'NotebookEdit', ...DELEGATE_TOOL_NAMES, ...NATIVE_SUBAGENT_TOOLS]));
+    expect(deniedOld).toEqual(expect.arrayContaining(['SendMessage', 'NotebookEdit']));
 
     // 4. 确认 NATIVE_SUBAGENT_TOOLS 导出值
     expect(NATIVE_SUBAGENT_TOOLS).toEqual(['Agent', 'Task', 'SendMessage', 'ListAgents', 'ListPeers', 'TeamCreate', 'TeamDelete']);
@@ -338,12 +337,14 @@ process.stdin.on('end', () => {
     Object.defineProperty(rAlive, 'alive', { get: () => true });
     const resolvers: (() => void)[] = [];
     const applyOrder: string[][] = [];
-    (rAlive as any).request = (subtype: string, extra: any) => {
-      if (subtype === 'apply_flag_settings') {
-        applyOrder.push(extra.settings.permissions.deny);
-        return new Promise<void>((res) => { resolvers.push(() => res()); });
-      }
-      return Promise.resolve({});
+    rAlive.liveApply = (deny, profileId) => {
+      applyOrder.push(deny);
+      return new Promise<void>((res) => {
+        resolvers.push(() => {
+          rAlive.profileId = profileId;
+          res();
+        });
+      });
     };
     (m as any).runners.set(sidAlive, rAlive);
 
@@ -386,10 +387,10 @@ process.stdin.on('end', () => {
     // 最终 contextCache 不再携带 nativeAgents
     expect('nativeAgents' in (m.getContext(sidIdle) ?? {})).toBe(false);
     expect('nativeAgents' in (emitted.at(-1)?.usage ?? {})).toBe(false);
-    // 两次下发都固定停用原生子代理工具
+    // 两次下发严格串行，用户停用列表均为空（原生子代理工具由 V2MainEngine / appResources.nativeSubagentTools 统一合并）
     expect(applyOrder).toHaveLength(2);
-    expect(applyOrder[0]).toEqual([...NATIVE_SUBAGENT_TOOLS]);
-    expect(applyOrder[1]).toEqual([...NATIVE_SUBAGENT_TOOLS]);
+    expect(applyOrder[0]).toEqual([]);
+    expect(applyOrder[1]).toEqual([]);
   });
 
   it('Bug 11: server.ts 的 Accounts.running(id) 应计入运行中的 Claude 委派子进程（主代理无会话时禁止删除/修改该账号）', async () => {
@@ -409,11 +410,30 @@ process.stdin.on('end', () => {
     fs.writeFileSync(
       hangJs,
       String.raw`
-process.stdin.resume();
-process.stdin.on('end', () => {
-  process.stdout.write(JSON.stringify({ type: 'system', subtype: 'init', session_id: 'sid-accrun', model: 'claude-sonnet-5-5' }) + '\n');
-  setInterval(() => {}, 1000);
+if (process.argv.includes('--version')) {
+  process.stdout.write('2.1.100 (Claude Code)\n');
+  process.exit(0);
+}
+const readline = require('node:readline');
+process.on('SIGTERM', () => process.exit(0));
+const rl = readline.createInterface({ input: process.stdin });
+rl.on('line', (line) => {
+  let msg;
+  try { msg = JSON.parse(line); } catch { return; }
+  if (msg.type === 'control_request' && msg.request && msg.request.subtype === 'initialize') {
+    process.stdout.write(JSON.stringify({
+      type: 'control_response',
+      response: { subtype: 'success', request_id: msg.request_id, response: { models: [] } },
+    }) + '\n');
+    process.stdout.write(JSON.stringify({
+      type: 'system',
+      subtype: 'init',
+      session_id: 'sid-accrun',
+      model: 'claude-sonnet-5-5',
+    }) + '\n');
+  }
 });
+setInterval(() => {}, 1000);
 `,
     );
     const hangBin = process.platform === 'win32' ? path.join(srvDir, 'hang-claude.cmd') : path.join(srvDir, 'hang-claude.sh');
