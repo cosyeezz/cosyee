@@ -50,7 +50,7 @@ export interface FeatureState { saved: boolean; active: boolean; locked: boolean
 export interface FeatureSettings {
   features: Record<FeatureId, FeatureState> & {
     /** 新引擎运行位置；active 为 null 表示本次没有启用新引擎 */
-    engineV2: FeatureState & { placement: { saved: EnginePlacement; active: EnginePlacement | null } };
+    engineV2: FeatureState & { placement: { saved: EnginePlacement; active: EnginePlacement | null; /** 这次不能运行的原因，直接给用户看 */ problem?: string } };
   };
 }
 /** placement 只用于 engineV2，不传时保留已保存的位置 */

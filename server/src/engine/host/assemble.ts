@@ -111,15 +111,6 @@ export function createLocalDualRuntime(o: LocalDualOptions): LocalDualRuntime {
   const claims = new Map<string, LocalDualContext>();
   const codexPools = new Set<CodexPool>();
   let codexDirect = isBackendDirect('codex');
-  const stopProxyWatch = onProxyRuntimeChange(() => {
-    const next = isBackendDirect('codex');
-    if (next === codexDirect) return;
-    codexDirect = next;
-    for (const pool of codexPools) {
-      pool.retire(['delegate', 'text']);
-      if (!next) pool.retire(['probe'], { direct: true });
-    }
-  });
   let disposed: Promise<void> | undefined;
   const registry: RuntimeRegistry = new RuntimeRegistry({ machine, database, gate: tools.gate, resources: tools.resources,
     // 委派会话不登记宿主工具，只有回查可用；归属和启用清单已由运行时核对。
@@ -131,6 +122,16 @@ export function createLocalDualRuntime(o: LocalDualOptions): LocalDualRuntime {
     sandbox: routing?.sandbox, onEvent: o.onEvent, acquireSessionUse: o.acquireSessionUse, installed: o.installed, onProbe: o.onProbe,
     bindings: routing?.bindings ?? { namespaceOf: () => null, info: () => ({ mode: 'direct', state: 'ok' }), onChange: () => () => {} },
     async fetch() { throw fault('UNSUPPORTED', '本机宿主未开放任意网络请求'); },
+  });
+  // 引擎库打不开会重试，监听要等它打开后再加，不能越积越多。
+  const stopProxyWatch = onProxyRuntimeChange(() => {
+    const next = isBackendDirect('codex');
+    if (next === codexDirect) return;
+    codexDirect = next;
+    for (const pool of codexPools) {
+      pool.retire(['delegate', 'text']);
+      if (!next) pool.retire(['probe'], { direct: true });
+    }
   });
   function piOwner(id: string): { accountId: string; cwd: string } | undefined {
     const session = registry.peekLocal(id);
@@ -154,7 +155,7 @@ export function createLocalDualRuntime(o: LocalDualOptions): LocalDualRuntime {
     compactContext: async ({ sessionId, phase }) => phase === 'after' ? claims.get(sessionId)?.compactContext?.() ?? null : null,
     async bindBridge({ claude, upstream }) {
       // 桥接服务在本机，会绕过账号的节点
-      if (routing) throw fault('ACCOUNT_UNAVAILABLE', '桥接账号不能在虚拟机里使用');
+      if (routing?.sandbox) throw fault('ACCOUNT_UNAVAILABLE', '桥接账号不能在虚拟机里使用');
       const dir = accounts.dirFor(claude.accountId);
       if (!dir) throw unavailable();
       claudeEnv(dir); // server's existing per-account Kiro / CodeBuddy hook updates the port.
@@ -206,7 +207,7 @@ export function createLocalDualRuntime(o: LocalDualOptions): LocalDualRuntime {
   if (o.dsh) registry.register(createDshAdapter(createDshHost({ ...o.dsh, machine,
     legacy: id => legacyDelegate('dsh', id) })));
   const kiroAdapter = o.kirocli && createKiroCliAdapter({ machine, ...createKiroHost({ ...o.kirocli,
-    vm: !!routing, legacy: id => legacyDelegate('kirocli', id) }) });
+    vm: !!routing?.sandbox, legacy: id => legacyDelegate('kirocli', id) }) });
   if (kiroAdapter) registry.register(kiroAdapter);
 
   function serial<T>(id: string, run: () => Promise<T>): Promise<T> {
@@ -256,7 +257,7 @@ export function createLocalDualRuntime(o: LocalDualOptions): LocalDualRuntime {
     }
     if (isAcpEngine(engine)) {
       const { adapter } = await registry.get(engine);
-      const inVm = engine === 'kirocli' && !!routing;
+      const inVm = engine === 'kirocli' && !!routing?.sandbox;
       const site = await adapter.site(id, inVm ? 'sandbox' : 'host');
       const home = inVm ? site.mounts?.find(m => m.guest === site.home)?.host : site.home;
       if (!home || !path.isAbsolute(home)) throw unavailable();

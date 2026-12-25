@@ -14,6 +14,8 @@ import { SessionEngines } from '../sessionEngines.js';
 import { Store } from '../runtime/store.js';
 import { ApplicationQueue } from './applicationQueue.js';
 import { DualApplication } from './application.js';
+import type { LocalDualOptions } from './localTypes.js';
+import { RuntimeGate } from '../runtime/index.js';
 
 const id = '22222222-2222-4222-8222-222222222222';
 const config = { model: 'sonnet', effort: 'medium' } as const;
@@ -702,4 +704,29 @@ describe('重启后首次显示上下文', () => {
     expect(await show()).toMatchObject({ used: 12_000, window: 200_000 });
     await close();
   });
+});
+
+it('启动时打不开引擎只报原因，下次使用再试，首次可用时只通知一次', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'cosyee-host-'));
+  const gate = new RuntimeGate();
+  let broken = true;
+  const options = vi.fn(() => {
+    if (broken) throw new Error('database disk image is malformed');
+    return { accounts: {}, codexAccounts: {}, gate, database: join(dir, 'engine.db') } as unknown as LocalDualOptions;
+  });
+  const dual = new DualApplication(options);
+  const ready = vi.fn();
+  dual.whenReady(ready);
+  try {
+    for (let i = 0; i < 2; i++) expect(() => dual.open()).toThrow(expect.objectContaining({ code: 'ENGINE_UNAVAILABLE', message: expect.not.stringContaining('malformed') }));
+    expect(ready).not.toHaveBeenCalled();
+    broken = false;
+    const runtime = dual.local;
+    expect(dual.open()).toBe(runtime);
+    expect(ready.mock.calls).toEqual([[runtime]]);
+    expect(options).toHaveBeenCalledTimes(3);
+    const late = vi.fn();
+    dual.whenReady(late);
+    expect(late).toHaveBeenCalledOnce();
+  } finally { await dual.dispose(); }
 });

@@ -67,7 +67,7 @@ export class VmBrowserEntry {
   /** 正在等待浏览器打开的画面连接，只用于转发安装进度。 */
   private readonly waiting = new Set<{ id: string; progress(message: string): void }>();
 
-  constructor(private readonly local: BrowserManager, services?: VmBrowserServices) {
+  constructor(private readonly local: BrowserManager, services?: VmBrowserServices, private readonly problem?: string) {
     if (!services) return;
     const { vm, network, sandbox, browserEgress: egress } = services;
     if (!network.attachBrowser || !sandbox.openBrowser || !egress) return;
@@ -150,7 +150,7 @@ export class VmBrowserEntry {
   }
 
   private async open(id: string, actor: BrowserTabOwner): Promise<BrowserSession> {
-    if (!this.facade) throw noExit();
+    if (!this.facade) throw this.problem ? new HttpError(503, `虚拟机不可用：${this.problem}`) : noExit();
     const opened = await this.facade.open(id, actor);
     if (opened.backend !== 'vm') throw noExit();
     return opened.session;

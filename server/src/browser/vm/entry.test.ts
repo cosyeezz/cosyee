@@ -45,6 +45,13 @@ describe('虚拟机浏览器入口', () => {
     expect(sandbox.openCalls).toHaveLength(0);
   });
 
+  it('虚拟机没打开时说明原因，不落到本机浏览器', async () => {
+    const entry = new VmBrowserEntry(local as unknown as BrowserManager, undefined, '网络配置读不出');
+    entries.push(entry);
+    await expect(entry.request('POST', '/api/browser/tab', { action: 'new' }, false))
+      .rejects.toMatchObject({ status: 503, message: '虚拟机不可用：网络配置读不出' });
+  });
+
   it('拒绝伪造用户、无效或未登记的代理、错误入口', async () => {
     const { agent, entry, sandbox } = setup();
     for (const id of ['main', '../agent', 'unknown']) await expect(agent('new', { caller: id })).rejects.toThrow(/用户|调用方/);

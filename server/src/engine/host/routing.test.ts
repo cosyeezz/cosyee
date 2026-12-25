@@ -11,7 +11,7 @@ import { createHostTestRegistry } from '../runtime/testing.js';
 import { openSession } from '../consumers/session.js';
 import { runTurn } from '../consumers/turn.js';
 import { fault, type EngineAdapter } from '../contract.js';
-import { bindLocalDelegates } from './bindLocalDelegates.js';
+import { bindLocalDelegates, holdLocalDelegates } from './bindLocalDelegates.js';
 import { GenericDelegateBackend } from './delegateBackend.js';
 import type { DelegateBackend } from '../../delegate/backend.js';
 function fixture() {
@@ -297,4 +297,18 @@ it('drops model results that finish after the delegate directory closes', async 
     await expect(models).rejects.toThrow();
     expect(backend.cachedModels('a')).toBeNull();
   } finally { finish([]); await registry.dispose(); }
+});
+
+it('引擎打不开时占住全部委派后端并说明原因，不落到旧后端', async () => {
+  const old = () => ({ label: '旧后端', list: vi.fn(), start: vi.fn() }) as unknown as DelegateBackend;
+  const table = { codex: old(), pi: old(), agy: old() } as Parameters<typeof holdLocalDelegates>[0];
+  const before = { ...table };
+  holdLocalDelegates(table, '引擎库打不开');
+  expect(Object.keys(table).sort()).toEqual(['agy', 'claude', 'codex', 'pi']);
+  for (const type of ['claude', 'codex', 'pi', 'agy'] as const) {
+    expect(table[type]).toBeInstanceOf(GenericDelegateBackend);
+    expect(table[type]).not.toBe(before[type]);
+    expect(table[type]!.available()).toBe(false);
+    expect(table[type]!.availability?.()).toEqual({ ok: false, reason: '引擎库打不开' });
+  }
 });

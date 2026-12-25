@@ -100,16 +100,17 @@ it('保存虚拟机模式，重启后按固定版本启用且不启动虚拟机�
   } finally { await next.stop(); }
 });
 
-it('已保存的虚拟机模式初始化失败时拒绝启动，不改用本机网络', async () => {
+it('虚拟机打不开时照常启动并给出原因，账号不改用本机网络', async () => {
   const opts = setup();
   writeFileSync(opts.stateFile, JSON.stringify({ features: { engineV2: true, placement: 'wsl2' } }));
-  const placement = await import('./engine/host/processPlacement.js');
-  const open = vi.spyOn(placement, 'openProcessPlacement').mockRejectedValue(Error('failed'));
-  const report = vi.spyOn(console, 'error');
-  await expect(startServer(opts)).rejects.toThrow('failed');
-  expect(report).toHaveBeenCalledWith(expect.stringContaining('COSYEE_ENGINE_V2=off'));
-  expect(open).toHaveBeenCalledOnce();
-  expect(open).toHaveBeenCalledWith(expect.anything(), placement.VM_SETTING, expect.anything());
+  writeFileSync(join(dirname(opts.stateFile), 'network-topology.json'), '{corrupt');
+  const server = await startServer(opts);
+  try {
+    const api = client(server);
+    expect(await (await api('features')).json()).toMatchObject({ features: { engineV2: { active: true,
+      placement: { saved: 'wsl2', active: 'wsl2', problem: expect.stringContaining('network-topology.json') } } } });
+    expect((await api('browser/tab', 'POST', { action: 'new' })).status).toBe(503);
+  } finally { await server.stop(); }
 });
 
 it('COSYEE_ENGINE_V2=off 只关闭本次启动，仍可在界面把虚拟机改回本机', async () => {
@@ -117,7 +118,7 @@ it('COSYEE_ENGINE_V2=off 只关闭本次启动，仍可在界面把虚拟机改�
   vi.stubEnv('COSYEE_ENGINE_V2', 'off');
   writeFileSync(opts.stateFile, JSON.stringify({ features: { engineV2: true, placement: 'wsl2' } }));
   const placement = await import('./engine/host/processPlacement.js');
-  const open = vi.spyOn(placement, 'openProcessPlacement').mockRejectedValue(Error('failed'));
+  const open = vi.spyOn(placement, 'openPlacementOrBlocked');
   const server = await startServer(opts);
   try {
     const api = client(server);
@@ -127,28 +128,20 @@ it('COSYEE_ENGINE_V2=off 只关闭本次启动，仍可在界面把虚拟机改�
   } finally { await server.stop(); }
 });
 
-it.each(['placement', 'registry'])('已保存的 direct 初始化失败只降级本次启动，仍可通过界面关掉：%s', async stage => {
+it('委派绑定失败不影响启动，仍可通过界面改设置', async () => {
   const opts = setup();
   writeFileSync(opts.stateFile, JSON.stringify({ features: { engineV2: true } }));
-  const placement = await import('./engine/host/processPlacement.js');
-  const open = vi.spyOn(placement, 'openProcessPlacement');
-  if (stage === 'placement') open.mockRejectedValueOnce(Error('failed'));
-  else {
-    const delegates = await import('./engine/host/bindLocalDelegates.js');
-    vi.spyOn(delegates, 'bindLocalDelegates').mockRejectedValueOnce(Error('failed'));
-  }
-  const warn = vi.spyOn(console, 'warn');
+  const delegates = await import('./engine/host/bindLocalDelegates.js');
+  vi.spyOn(delegates, 'bindLocalDelegates').mockRejectedValueOnce(Error('failed'));
   const server = await startServer(opts);
   try {
-    expect(open).toHaveBeenCalledOnce();
-    expect(warn).toHaveBeenCalledWith(expect.stringContaining('本次关闭新引擎'));
     const api = client(server);
-    expect(await (await api('features')).json()).toMatchObject({ features: { engineV2: { ...off, saved: true } } });
+    expect(await (await api('features')).json()).toMatchObject({ features: { engineV2: { saved: true, active: true } } });
     expect((await api('features', 'PUT', { ...update, enabled: false })).status).toBe(200);
   } finally { await server.stop(); }
 });
 
-it('已保存的 direct 在仍有出口绑定时拒绝启动，不降级到旧引擎', async () => {
+it('在本机运行时仍有账号选了节点也能启动，不报整体故障', async () => {
   const opts = setup();
   writeFileSync(opts.stateFile, JSON.stringify({ features: { engineV2: true, placement: 'direct' } }));
   writeFileSync(join(dirname(opts.stateFile), 'network-topology.json'), JSON.stringify({
@@ -158,22 +151,22 @@ it('已保存的 direct 在仍有出口绑定时拒绝启动，不降级到旧�
     namespaces: [{ id: 'ns1', name: '出口一', nodeId: 'n1' }],
     bindings: [{ kind: 'account', type: 'codex', accountId: 'a1', namespaceId: 'ns1' }],
   }));
-  const warn = vi.spyOn(console, 'warn');
-  const report = vi.spyOn(console, 'error');
-  await expect(startServer(opts)).rejects.toMatchObject({ code: 'EGRESS_BLOCKED' });
-  expect(warn).not.toHaveBeenCalledWith(expect.stringContaining('本次关闭新引擎'));
-  expect(report).toHaveBeenCalledWith(expect.stringContaining('COSYEE_ENGINE_V2=off'));
+  const server = await startServer(opts);
+  try {
+    const { features } = await (await client(server)('features')).json();
+    expect(features.engineV2.placement).toEqual({ saved: 'direct', active: 'direct' });
+  } finally { await server.stop(); }
 });
 
-it('已保存的 direct 在拓扑文件损坏时拒绝启动，不降级且不改动文件', async () => {
+it('网络配置损坏时照常启动并说明文件位置，不改动文件', async () => {
   const opts = setup();
   writeFileSync(opts.stateFile, JSON.stringify({ features: { engineV2: true, placement: 'direct' } }));
   const topoFile = join(dirname(opts.stateFile), 'network-topology.json');
   writeFileSync(topoFile, '{corrupt');
-  const warn = vi.spyOn(console, 'warn');
-  const report = vi.spyOn(console, 'error');
-  await expect(startServer(opts)).rejects.toMatchObject({ code: 'EGRESS_BLOCKED' });
-  expect(warn).not.toHaveBeenCalledWith(expect.stringContaining('本次关闭新引擎'));
-  expect(report).toHaveBeenCalledWith(expect.stringContaining('network-topology.json'));
-  expect(readFileSync(topoFile, 'utf8')).toBe('{corrupt');
+  const server = await startServer(opts);
+  try {
+    const { features } = await (await client(server)('features')).json();
+    expect(features.engineV2.placement.problem).toContain('network-topology.json');
+    expect(readFileSync(topoFile, 'utf8')).toBe('{corrupt');
+  } finally { await server.stop(); }
 });

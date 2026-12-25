@@ -1,18 +1,19 @@
 import path from 'node:path';
-import type { AccountRef, TopologyBinding } from '@cosyee/shared';
+import { DIRECT_NAMESPACE_ID, type AccountRef } from '@cosyee/shared';
 import type { VmBrowserServices } from '../../browser/vm/entry.js';
 import { TopologyService, type TopologyOptions } from '../../egress/topology.js';
 import { LockUnavailable } from '../../egress/lock.js';
 import { placementVm, virtualPlacement } from './virtualPlacement.js';
-import { TopologyStore, type Configuration } from '../../egress/store.js';
-import { EngineFault, fault, type AccountGate, type EgressBindings, type GuestInstall } from '../contract.js';
+import { TopologyStore } from '../../egress/store.js';
+import { EngineFault, fault, type AccountGate, type EgressBindings, type GuestInstall, type VmHost } from '../contract.js';
 import { RuntimeGate } from '../runtime/gate.js';
 import type { RegistryOptions } from '../runtime/index.js';
 
 type Routing = Pick<RegistryOptions, 'machine' | 'bindings' | 'sandbox'> & { gate: AccountGate };
 export interface ProcessPlacement {
-  topology: TopologyService;
-  vm: TopologyOptions['vm'];
+  /** 网络配置读不出时没有，界面不能查看 */
+  topology?: TopologyService;
+  vm: VmHost;
   /** 仅虚拟机模式提供，与引擎共用虚拟机、网络和沙箱宿主 */
   browser?: VmBrowserServices;
   routing: Routing;
@@ -26,6 +27,14 @@ export interface ProcessPlacement {
   close(): Promise<void>;
 }
 
+export type PlacementMode = 'direct' | 'wsl2';
+export interface OpenedPlacement {
+  mode: PlacementMode;
+  placement: ProcessPlacement;
+  /** 这次不能运行的原因，直接给用户看 */
+  problem?: string;
+}
+
 /** 界面保存虚拟机模式时安装的 CLI 版本，升级前须在虚拟机里重新验证 */
 export const VM_SETTING = 'wsl2:0.179.0:1.11.0';
 
@@ -36,150 +45,49 @@ export function parsePlacement(value: string) {
   return { mode: 'wsl2', codex: pair[1], pi: pair[2] } as const;
 }
 
-function safeMemberId(id: string): string {
-  return id.includes('@') ? '***' : id;
-}
-
-/** 仅用于启动日志：只输出类型加编号，不输出邮箱、节点地址、订阅地址或密钥。 */
-export function summarizeBindingsForLog(bindings: readonly TopologyBinding[], limit = 6): string {
-  const items = bindings.slice(0, limit).map(b =>
-    b.kind === 'account' ? `${b.type}:${safeMemberId(b.accountId)}` : `browser:${safeMemberId(b.profileId)}`);
-  return bindings.length > limit ? `${items.join('、')} 等共 ${bindings.length} 项` : items.join('、');
-}
-
 function denied(message = '执行环境与账号出口不匹配，已拒绝启动'): never {
   throw fault('EGRESS_BLOCKED', message);
 }
 
-export interface StartupFailureContext {
-  saved: 'direct' | 'wsl2' | null;
-  cleaned: boolean;
-  ownedOpened: boolean;
-  engineActive: boolean;
-  error: unknown;
-  home: string;
-}
+const HOST_BLOCKED = '这个账号选了节点，但现在是在本机运行。请到「虚拟机与网络」清除，或改回在虚拟机运行';
 
-export type StartupFailureAction =
-  | { action: 'fallback'; message: string }
-  | { action: 'reject'; message?: string };
-
-export function isEgressBlockedError(error: unknown): error is EngineFault {
-  return error instanceof EngineFault && error.code === 'EGRESS_BLOCKED';
-}
-
-function isLockHeldError(error: unknown): boolean {
-  return error instanceof LockUnavailable && error.reason === 'held';
-}
-
-export function formatEgressBlockedStartupMessage(error: EngineFault, home: string): string {
-  if (error.message.includes('虚拟机与网络配置无法读取')) {
-    const dir = path.resolve(home);
-    return `[engine-v2] 无法读取数据目录 ${dir} 中的 network-topology.json，已拒绝启动且不降级到旧引擎。请先从备份恢复或人工修复该文件；注意：删除 network-topology.json 等于清空所有账号和浏览器的出口绑定，重启后它们将走本机网络。`;
-  }
-  return `[engine-v2] ${error.message}。本机模式已拒绝启动且不降级到旧引擎。请设置环境变量 COSYEE_ENGINE_V2=off 启动，到“虚拟机与网络”解除账号或浏览器绑定，或改回虚拟机模式，再去掉环境变量重启。`;
-}
-
-/** 纯函数：决定已保存的新引擎启动失败时是降级重试一次，还是直接拒绝启动。 */
-export function decideEngineV2StartupFailure(ctx: StartupFailureContext): StartupFailureAction {
-  // 虚拟机模式保持既有行为和提示，绝不降级到旧引擎。
-  if (ctx.saved === 'wsl2') {
-    if (isLockHeldError(ctx.error)) {
-      return { action: 'reject', message: '[engine-v2] 另一个 Cosyee 进程正占着虚拟机与网络配置，请先关掉它再启动；找不到时重启电脑即可' };
-    }
-    return { action: 'reject', message: '[engine-v2] 新引擎以虚拟机模式启动失败。如需进入界面修改，请设置环境变量 COSYEE_ENGINE_V2=off 后重新启动' };
-  }
-  // 出口绑定冲突或拓扑文件损坏：严禁降级到旧引擎（否则会绕过绑定走本机网络）。
-  if (isEgressBlockedError(ctx.error)) {
-    return { action: 'reject', message: formatEgressBlockedStartupMessage(ctx.error, ctx.home) };
-  }
-  // 其他启动失败（如执行环境打开失败或注册中心装配失败）：仅本机模式且清理成功时降级重试一次。
-  if (ctx.saved === 'direct' && ctx.cleaned && (!ctx.ownedOpened || !ctx.engineActive)) {
-    return { action: 'fallback', message: '[engine-v2] 启用已保存的新引擎设置后启动失败，本次关闭新引擎重试' };
-  }
-  return { action: 'reject' };
-}
-
-/**
- * 唯一降级入口前的只读复核：仅当准备返回 fallback 时只读重读一次 TopologyStore。
- * 只要仍有任何绑定（账号、浏览器或已删除的残留绑定）或拓扑读不出，一律拒绝启动、不降级。
- */
-export async function resolveEngineV2StartupFailure(ctx: StartupFailureContext): Promise<StartupFailureAction> {
-  const decision = decideEngineV2StartupFailure(ctx);
-  if (decision.action !== 'fallback') return decision;
-  const lockHeld = isLockHeldError(ctx.error);
-  let config: Configuration;
-  try {
-    config = await new TopologyStore(ctx.home).read();
-  } catch (readError) {
-    const base = isEgressBlockedError(readError)
-      ? formatEgressBlockedStartupMessage(readError, ctx.home)
-      : formatEgressBlockedStartupMessage(fault('EGRESS_BLOCKED', '虚拟机与网络配置无法读取，已阻止启动'), ctx.home);
-    if (lockHeld) {
-      return {
-        action: 'reject',
-        message: `[engine-v2] 另一个进程占着虚拟机与网络配置，请先关掉占用的那个 Cosyee 进程再启动；${base.replace(/^\[engine-v2\]\s*/, '')}`,
-      };
-    }
-    return { action: 'reject', message: base };
-  }
-  if (config.bindings.length > 0) {
-    const summary = summarizeBindingsForLog(config.bindings);
-    if (lockHeld) {
-      return {
-        action: 'reject',
-        message: `[engine-v2] 另一个进程占着虚拟机与网络配置，请先关掉占用的那个 Cosyee 进程再启动；同时检测到仍有绑定未解除（${summary}），本机模式已拒绝启动且不降级到旧引擎。如需解除绑定，请设置环境变量 COSYEE_ENGINE_V2=off 启动，到“虚拟机与网络”解除账号或浏览器绑定，或改回虚拟机模式，再去掉环境变量重启。`,
-      };
-    }
-    return {
-      action: 'reject',
-      message: formatEgressBlockedStartupMessage(
-        fault('EGRESS_BLOCKED', `执行环境与出口绑定不匹配，仍有绑定未解除（${summary}），已拒绝启动`),
-        ctx.home,
-      ),
-    };
-  }
-  return decision;
-}
-
-// Static while the topology write lock is held. Never infer direct from a missing VM binding.
-export function processBindings(config: Configuration, network?: Pick<import('../contract.js').NamespaceNetwork, 'state' | 'onState'>): EgressBindings {
-  const rows = config.bindings.filter(b => b.kind === 'account');
-  if (!network && config.bindings.length) {
-    denied(`执行环境与出口绑定不匹配，仍有绑定未解除（${summarizeBindingsForLog(config.bindings)}），已拒绝启动`);
-  }
-  if (network && !rows.length) denied();
-  const refs = rows.map(row => {
-    if (row.kind !== 'account') return denied();
-    const space = config.namespaces.find(s => s.id === row.namespaceId);
-    if (!space?.nodeId) return denied();
-    return { space, account: { machine: 'local', type: row.type, accountId: row.accountId } };
-  });
-  function resolve(account: AccountRef) {
-    if (account.machine !== 'local' || !account.accountId) return denied();
-    if (!network) return null;
-    return refs.find(r => r.account.type === account.type && r.account.accountId === account.accountId)?.space ?? denied();
+/** 本机模式按账号判断，每次读实时配置：没设或选直连的在本机运行，留着节点的只拒绝它自己。 */
+export function hostBindings(live: EgressBindings): EgressBindings {
+  function namespaceOf(ref: AccountRef) {
+    if (ref.machine !== 'local' || !ref.accountId) return denied();
+    const id = live.namespaceOf(ref);
+    return id === null || id === DIRECT_NAMESPACE_ID ? null : '';
   }
   return {
-    namespaceOf: account => resolve(account)?.id ?? null,
-    info(account) {
-      const space = resolve(account);
-      return space && network ? { mode: 'proxy', label: space.name, state: network.state(space.id) }
-        : { mode: 'direct', state: 'ok' };
-    },
-    onChange(cb) {
-      return network?.onState(id => cb(refs.filter(r => r.space.id === id).map(r => r.account))) ?? (() => {});
-    },
+    namespaceOf,
+    info: ref => namespaceOf(ref) === null ? { mode: 'direct', state: 'ok' }
+      : { mode: 'proxy', state: 'blocked', reason: HOST_BLOCKED },
+    onChange: live.onChange,
+  };
+}
+
+/** 这次不能运行：所有账号都没有可用位置，放置层一律拒绝，不会落到本机网络。 */
+function blockedBindings(reason: string): EgressBindings {
+  return { namespaceOf: () => '', info: () => ({ mode: 'proxy', state: 'blocked', reason }), onChange: () => () => {} };
+}
+
+/** 占位虚拟机：只说明原因。另一个 Cosyee 可能正在用真的那台，这里不能碰它。 */
+function blockedVm(reason: string): VmHost {
+  const reject = () => { throw fault('ENGINE_UNAVAILABLE', reason); };
+  return {
+    status: async () => ({ kind: 'none', state: 'unsupported', reason }),
+    ensure: async () => reject(), exec: async () => reject(), spawn: reject, stop: async () => {},
+    paths: { toGuest: reject, toHost: reject }, onState: () => () => {},
   };
 }
 
 type Sources = Partial<Pick<TopologyOptions, 'accounts' | 'browsers' | 'push'>>;
 
-export async function openProcessTopology(home: string, sources: Sources = {}, writable = false, store = new TopologyStore(home)) {
+export async function openProcessTopology(home: string, sources: Sources = {}, writable = false, store = new TopologyStore(home), blocked?: string) {
   const gate = new RuntimeGate();
-  const vm = placementVm(home);
+  const vm = blocked === undefined ? placementVm(home) : blockedVm(blocked);
   const topology = await TopologyService.open({
-    home, machine: 'local', gate, vm, readOnly: !writable, subscriptionFetch: fetch,
+    home, machine: 'local', gate, vm, readOnly: !writable, blocked, subscriptionFetch: fetch,
     accounts: async () => [],
     sessions: { async byAccounts(refs) {
       return refs.flatMap(ref => gate.holders(ref).flatMap(h => h.sessionId ? [{
@@ -193,7 +101,7 @@ export async function openProcessTopology(home: string, sources: Sources = {}, w
   return { topology, gate, vm };
 }
 
-export async function openProcessPlacement(homeDir: string, setting: string, sources: Sources = {}): Promise<ProcessPlacement> {
+export async function openProcessPlacement(homeDir: string, setting: string, sources: Sources = {}): Promise<ProcessPlacement & { topology: TopologyService }> {
   const choice = parsePlacement(setting);
   const store = new TopologyStore(homeDir);
   const release = await store.hold();
@@ -210,7 +118,7 @@ export async function openProcessPlacement(homeDir: string, setting: string, sou
       try { await topology.close(); } finally { if (choice.mode === 'wsl2') await vm.stop(); }
     };
     if (choice.mode === 'direct') {
-      return { topology, vm, routing: { machine: 'local', gate, bindings: processBindings(await store.read()) },
+      return { topology, vm, routing: { machine: 'local', gate, bindings: hostBindings(topology.bindings) },
         piGuest: async () => denied(), close };
     }
     const placement = virtualPlacement(vm, topology, gate, choice);
@@ -220,5 +128,35 @@ export async function openProcessPlacement(homeDir: string, setting: string, sou
   } catch (error) {
     await close();
     throw error;
+  }
+}
+
+function problemOf(error: unknown, home: string, mode: PlacementMode): string {
+  const file = path.join(path.resolve(home), 'network-topology.json');
+  if (error instanceof LockUnavailable) {
+    return error.reason === 'held' ? '虚拟机与网络正被另一个 Cosyee 占用，请先关掉它，再重启这个 Cosyee'
+      : `虚拟机与网络的占用记录已损坏，请确认没有其他 Cosyee 在运行，删除 ${file}.lock 后重启`;
+  }
+  if (error instanceof EngineFault && error.code === 'EGRESS_BLOCKED') {
+    return `虚拟机与网络配置读不出，请从备份恢复 ${file} 后重启。删除这个文件会清空所有账号和浏览器的节点设置`;
+  }
+  const detail = error instanceof EngineFault ? `：${error.message}` : '';
+  return mode === 'wsl2' ? `虚拟机打不开${detail}` : `引擎运行环境打不开${detail}`;
+}
+
+/** 不抛错。打不开时返回一个不能运行的位置和原因，服务照常启动，发消息时再说明。 */
+export async function openPlacementOrBlocked(home: string, mode: PlacementMode, sources: Sources = {}): Promise<OpenedPlacement> {
+  try {
+    return { mode, placement: await openProcessPlacement(home, mode === 'wsl2' ? VM_SETTING : 'direct', sources) };
+  } catch (error) {
+    const problem = problemOf(error, home, mode);
+    // 只供查看，配置读不出就没有。
+    const topology = await openProcessTopology(home, sources, false, undefined, problem).then(x => x.topology, () => undefined);
+    return { mode, problem, placement: {
+      topology, vm: blockedVm(problem),
+      routing: { machine: 'local', gate: new RuntimeGate(), bindings: blockedBindings(problem) },
+      piGuest: async () => denied(problem),
+      close: async () => { await topology?.close(); },
+    } };
   }
 }

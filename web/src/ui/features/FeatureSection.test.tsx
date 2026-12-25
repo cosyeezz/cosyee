@@ -166,3 +166,11 @@ it('切本机因绑定被拒时完整显示服务端文案且保持原位置', a
   expect(host.querySelector('[role=alert]')?.textContent).toBe(`保存失败，${reason}`);
   expect(chosen()).toEqual(['虚拟机']);
 });
+
+it('这次不能运行时在运行位置下说明原因', async () => {
+  const engine = { ...state(true), placement: { saved: 'wsl2', active: 'wsl2', problem: '网络配置读不出' } } as FeatureState;
+  http.mockResolvedValue(Response.json({ features: map(engine) }));
+  await mount();
+  await open();
+  expect(host.textContent?.split('这次不能运行：网络配置读不出')).toHaveLength(2);
+});

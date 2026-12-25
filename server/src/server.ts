@@ -1,7 +1,7 @@
 // 组装并启动服务：HTTP + WebSocket。index.ts 与 smoke 脚本都通过 startServer 使用它。
 import { getProxyReadiness, waitProxyReady, onProxyRuntimeChange } from './proxy/runtime.js';
 import { GenericDelegateBackend } from './engine/host/delegateBackend.js';
-import { bindLocalDelegates } from './engine/host/bindLocalDelegates.js';
+import { bindLocalDelegates, holdLocalDelegates } from './engine/host/bindLocalDelegates.js';
 import { piPlacement } from './engine/host/piPlacement.js';
 import { CliFileWatch, cliFiles } from './engine/host/cliFiles.js';
 import type { LocalDualOptions } from './engine/host/localTypes.js';
@@ -344,34 +344,30 @@ export async function startServer(opts: StartOptions = {}): Promise<RunningServe
   const setting = process.env.COSYEE_ENGINE_V2;
   if (setting !== undefined && opts.enginePlacement) throw new Error('不能同时配置两套引擎执行环境');
   if (setting === 'off') console.warn('[engine-v2] 本次启动已关闭新引擎，会话走本机网络，不经过账号绑定的出口');
-  return startConfigured(opts, bindHost, setting === 'off' ? undefined : setting, false);
-}
-
-async function startConfigured(opts: StartOptions, bindHost: string, setting: string | undefined, fallback: boolean): Promise<RunningServer> {
-  let owned: import('./engine/host/processPlacement.js').ProcessPlacement | undefined;
+  let opened: import('./engine/host/processPlacement.js').OpenedPlacement | undefined;
   const store = new StateStore(opts.stateFile);
   const features = bootFeatures(store, opts);
-  if (fallback) {
-    features.engineV2.active = false;
-    features.engineV2.placement.active = null;
-  }
-  const saved = features.engineV2.active && !features.engineV2.locked ? features.engineV2.placement.active : null;
+  const mode = opts.enginePlacement ? null : features.engineV2.placement.active;
   let topology: import('./egress/topology.js').TopologyService | undefined;
   const sources: Pick<import('./egress/topology.js').TopologyOptions, 'accounts' | 'browsers' | 'push'> = { accounts: async () => [],
     browsers: { list: async () => [], byProfiles: async () => [], stop: async () => {}, onChange: () => () => {} } };
   let rollback: () => void | Promise<void> = () => store.closeAccounts();
   const home = opts.stateFile ? path.dirname(opts.stateFile) : cosyeeHome();
   try {
-    const { openProcessPlacement, openProcessTopology, VM_SETTING } = await import('./engine/host/processPlacement.js');
+    const { openPlacementOrBlocked, openProcessTopology } = await import('./engine/host/processPlacement.js');
     // 账号与浏览器服务稍后才创建；它们的变动由接线处调用 topology.changed()。
     const accounts = () => sources.accounts();
     const browsers: typeof sources.browsers = {
       list: () => sources.browsers.list(), byProfiles: ids => sources.browsers.byProfiles(ids),
       stop: id => sources.browsers.stop(id), onChange: () => () => {},
     };
-    if (setting !== undefined || saved) {
-      owned = await openProcessPlacement(home, setting ?? (saved === 'wsl2' ? VM_SETTING : 'direct'), { accounts, browsers, push: msg => sources.push?.(msg) });
-      topology = owned.topology;
+    if (mode) {
+      opened = await openPlacementOrBlocked(home, mode, { accounts, browsers, push: msg => sources.push?.(msg) });
+      topology = opened.placement.topology;
+      if (opened.problem) {
+        features.engineV2.placement.problem = opened.problem;
+        console.warn(`[engine-v2] 这次不能运行，界面照常打开：${opened.problem}`);
+      }
     } else {
       // 未启用时只供查看：不推送，避免账号变化触发虚拟机查询；配置损坏也不影响启动。
       topology = await openProcessTopology(home, { accounts, browsers }).then(x => x.topology, () => {
@@ -380,23 +376,11 @@ async function startConfigured(opts: StartOptions, bindHost: string, setting: st
       });
     }
     await store.load();
-    return await assembleServer(opts, bindHost, store, features, cleanup => { rollback = cleanup; }, topology, sources, owned);
+    return await assembleServer(opts, bindHost, store, features, cleanup => { rollback = cleanup; }, topology, sources, opened);
   } catch (error) {
-    let cleaned = true;
-    try { await rollback(); } catch { cleaned = false; console.error('[accounts] 启动失败后清理异常'); }
-    if (owned) await owned.close();
+    try { await rollback(); } catch { console.error('[accounts] 启动失败后清理异常'); }
+    if (opened) await opened.placement.close();
     else await topology?.close();
-    // 虚拟机模式及出口绑定/拓扑损坏不降级：旧引擎走本机网络，会绕过绑定的出口。
-    // 只重试执行环境打开失败或注册中心装配失败，且降级前只读重读一次拓扑确认无绑定、可读。
-    const { resolveEngineV2StartupFailure } = await import('./engine/host/processPlacement.js');
-    const decision = await resolveEngineV2StartupFailure({
-      saved, cleaned, ownedOpened: !!owned, engineActive: features.engineV2.active, error, home,
-    });
-    if (decision.action === 'fallback') {
-      console.warn(decision.message);
-      return startConfigured(opts, bindHost, undefined, true);
-    }
-    if (decision.message) console.error(decision.message);
     throw error;
   }
 }
@@ -407,8 +391,11 @@ async function assembleServer(
   onStartupFailure: (cleanup: () => void | Promise<void>) => void,
   topology: import('./egress/topology.js').TopologyService | undefined,
   topologySources: Pick<import('./egress/topology.js').TopologyOptions, 'accounts' | 'browsers' | 'push'>,
-  owned?: import('./engine/host/processPlacement.js').ProcessPlacement,
+  opened?: import('./engine/host/processPlacement.js').OpenedPlacement,
 ): Promise<RunningServer> {
+  const owned = opened?.placement;
+  // 看保存的运行位置，不看虚拟机是否打开：打不开时账号仍用隔离目录，不读本机登录。
+  const vmMode = opened?.mode === 'wsl2';
   const wantPort = opts.port ?? (process.env.COSYEE_PORT ? Number(process.env.COSYEE_PORT) : 7878);
   const accountDb = store.accountDb;
   // 先建立代理或阻断外网，再初始化可能出网的服务。
@@ -573,7 +560,6 @@ async function assembleServer(
   // CLI 预读可能在账号经理装配前完成。账号自身的 onChanged 不接入环境探测。
   let syncCli: ((id: DelegateBackendId, updated?: boolean) => void) | undefined;
   let syncCodexProtocol: (() => void) | undefined;
-  const vmMode = !!owned?.browser;
   const agyCli = new AgyCli({ pool: acpPool, guestVersion: () => vmMode ? AGY_GUEST_INSTALL.version : null, onChanged: () => syncCli?.('agy') });
   const agyBackend = new AgyBackend({
     pool: acpPool,
@@ -2746,7 +2732,7 @@ async function assembleServer(
       keepLogin.removeProfile(profileId);
     },
   });
-  const vmBrowser = owned?.browser && new VmBrowserEntry(browser, owned.browser);
+  const vmBrowser = vmMode ? new VmBrowserEntry(browser, owned?.browser, opened?.problem) : undefined;
   if (vmBrowser?.facade) {
     topologySources.browsers = vmBrowser.facade;
     vmBrowser.facade.onChange(() => topology?.changed());
@@ -3359,21 +3345,26 @@ async function assembleServer(
     try { observability = await openObservability(path.join(dataHome(), 'observability', 'observability.db')); }
     catch { features.observability.active = false; console.warn('[observability] 本地观测初始化失败'); }
   }
-  if (placement && dual) {
-    try {
-      const direct = owned && !owned.routing.sandbox && !owned.codexGuest;
-      if ((!direct && (!placement.routing?.sandbox || !placement.codexGuest)) || (!localPi && !placement.piAdapter)) {
-        throw new Error('引擎执行环境不完整');
-      }
-      automationFrames = createGlobalNotifier({ registry: dual.local.registry, broadcast: broadcastGlobal,
+  if (dual) {
+    let bound: Promise<void> | undefined;
+    dual.whenReady(({ registry }) => {
+      automationFrames = createGlobalNotifier({ registry, broadcast: broadcastGlobal,
         accept: change => change.kind === 'session' && change.info.kind === 'automation' });
-      stopDelegateWatch = await bindLocalDelegates(dual.local.registry, delegateBackends, {
+      bound = bindLocalDelegates(registry, delegateBackends, {
         claude: { ...claudeModels, useAccount: (id) => useAccount({ family: 'claude', id }) },
         readId: (taskId, caller) => delegateRecord.ports(caller).ids.readId(taskId),
-      });
+      }).then(off => {
+        if (stopping) off();
+        else stopDelegateWatch = off;
+      }, () => console.warn('[engine-v2] 委派引擎接入失败'));
+    });
+    try {
+      dual.open();
+      await bound;
     } catch (error) {
-      features.engineV2.active = false;
-      throw error;
+      const reason = error instanceof Error ? error.message : '引擎打不开';
+      console.warn(`[engine-v2] ${reason}；发消息时会再试`);
+      holdLocalDelegates(delegateBackends, reason);
     }
   }
   if (!accountsOpen()) throw new Error('账号库不可用');
@@ -3406,12 +3397,18 @@ async function assembleServer(
   function startAutoWork(): void {
     if (stopping || !accountsOpen()) return;
     evolve.startUpstreamCheck();
-    manager.startRecovery();
-    manager.recoverInterruptedDelegates();
+    const recover = () => {
+      if (stopping || !accountsOpen()) return;
+      manager.startRecovery();
+      manager.recoverInterruptedDelegates();
+    };
+    // 引擎打不开时先不恢复旧会话，等它可用后补上。
+    if (dual) dual.whenReady(() => queueMicrotask(recover));
+    else recover();
     pricing.start?.();
     components.start();
     vaultSnapshots.start();
-    if (!vmBrowser) keepLogin.start();
+    if (!vmMode) keepLogin.start();
     void migrateLegacyKeepLogin();
     for (const profile of browser.allTabs()) keepLogin.observeTabs(profile.id, profile.tabs);
     if (opts.prefetchSpeech) {

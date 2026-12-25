@@ -14,7 +14,7 @@ export interface FeatureState {
   /** 由环境变量固定，界面不能改 */
   locked: boolean;
   /** 只有新引擎有；旧服务端没有这一项。active 为 null 表示当前没有启用新引擎 */
-  placement?: { saved: EnginePlacement; active: EnginePlacement | null };
+  placement?: { saved: EnginePlacement; active: EnginePlacement | null; problem?: string };
 }
 export type FeatureMap = Record<FeatureId, FeatureState>;
 
@@ -32,7 +32,8 @@ function parse(data: unknown): FeatureMap | null {
   }
   const placement = source.engineV2?.placement;
   if (placement && isPlacement(placement.saved) && (placement.active === null || isPlacement(placement.active))) {
-    result.engineV2.placement = { saved: placement.saved, active: placement.active };
+    result.engineV2.placement = { saved: placement.saved, active: placement.active,
+      ...(typeof placement.problem === 'string' && placement.problem && { problem: placement.problem }) };
   }
   return result;
 }

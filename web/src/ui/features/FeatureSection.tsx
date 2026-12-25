@@ -86,6 +86,7 @@ export function FeatureSection({ features, error, busy, save, reload }: FeatureC
                     items={PLACES} value={place} disabled={disabled} aria-disabled={busy === key || undefined}
                     onChange={(next) => { if (!busy && next !== place) save(key, saved, next); }}
                   />
+                  {placement?.problem && <Text role="status" variant="caption" className="cz-features__error">这次不能运行：{placement.problem}</Text>}
                   <ul id={`${id}-place`} className="cz-features__notes">
                     {PLACE_NOTES[place].map((note) => <li key={note}><Text variant="caption" tone="muted">{note}</Text></li>)}
                   </ul>

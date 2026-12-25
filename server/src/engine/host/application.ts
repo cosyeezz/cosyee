@@ -1,6 +1,6 @@
 import type { MainEngine } from '../types.js';
 import { cachePointFromEngineUsage } from './oneshotRunner.js';
-import { fault, type EngineSession } from '../contract.js';
+import { EngineFault, fault, type EngineSession } from '../contract.js';
 import { createLocalDualRuntime } from './assemble.js';
 import { createAppTools, type AppToolContext } from './appTools.js';
 import type { ForkIntent } from '../runtime/operations.js';
@@ -51,11 +51,33 @@ export class DualApplication {
 
   get local(): LocalDualRuntime {
     if (this.disposed) throw fault('ENGINE_UNAVAILABLE', '本机引擎服务已关闭');
-    return this.runtime ??= createLocalDualRuntime({ ...this.options(), createAppTools: options => {
-      const tools = createAppTools(options);
-      this.tools = tools;
-      return tools;
-    } });
+    if (this.runtime) return this.runtime;
+    let runtime: LocalDualRuntime;
+    try {
+      runtime = createLocalDualRuntime({ ...this.options(), createAppTools: options => {
+        const tools = createAppTools(options);
+        this.tools = tools;
+        return tools;
+      } });
+    } catch (error) {
+      this.tools = undefined;
+      if (error instanceof EngineFault) throw error;
+      throw fault('ENGINE_UNAVAILABLE', '引擎打不开，请检查数据目录里的引擎库后重试', { cause: error });
+    }
+    this.runtime = runtime;
+    for (const cb of this.waiting.splice(0)) cb(runtime);
+    return runtime;
+  }
+
+  /** 启动时先打开一次，打不开抛出原因 */
+  open() { return this.local; }
+
+  private readonly waiting: ((runtime: LocalDualRuntime) => void)[] = [];
+
+  /** 引擎首次可用时调用一次，已经可用就立即调用。启动时打不开，下次使用成功后仍会补上。 */
+  whenReady(cb: (runtime: LocalDualRuntime) => void) {
+    if (this.runtime) cb(this.runtime);
+    else this.waiting.push(cb);
   }
 
   /** 复用当前宿主登记。查面板时不启动会话，替换中的实例不能看到上一代的回执。 */

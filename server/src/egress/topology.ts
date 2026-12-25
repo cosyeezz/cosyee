@@ -40,6 +40,8 @@ export interface TopologyOptions {
   legacy?: LegacySource;
   gateways?: GatewayDriver;
   readOnly?: boolean;
+  /** 这次不能运行的原因；有值时只能查看 */
+  blocked?: string;
   kiro?: KiroPool;
   push?(event: Extract<ServerMsg, { t: 'engine.topology' }>): void;
 }
@@ -77,7 +79,7 @@ function events<T>() {
 const nodeOps = new Set<unknown>(['node.add', 'node.rename', 'node.remove',
   'subscription.add', 'subscription.refresh', 'subscription.remove', 'legacy.import']);
 
-/** 本机模式只要存下任何绑定，下次就会拒绝启动，所以按白名单放行。 */
+/** 本机模式下选了节点的账号不能用，所以按白名单放行，不让新增绑定。 */
 function allowedInReadOnly(path: string, body: unknown): boolean {
   if (!body || typeof body !== 'object') return false;
   if (path === TOPOLOGY_ROUTES.test) return true;
@@ -227,8 +229,8 @@ export class TopologyService {
     const members: TopologyMemberInfo[] = [];
     const groups = new Map<string, TopologyMemberInfo[]>();
     const kiro = new Map<string, string>();
-    const unsupported = this.o.readOnly ? '未启用虚拟机执行环境' :
-      vm.state === 'unsupported' ? vm.reason || '本机不支持虚拟机' : undefined;
+    const unsupported = this.o.blocked ?? (this.o.readOnly ? '未启用虚拟机执行环境' :
+      vm.state === 'unsupported' ? vm.reason || '本机不支持虚拟机' : undefined);
     const seen = new Set<string>();
     for (const a of accounts) {
       const { type, accountId, machine } = a.ref;
@@ -521,6 +523,7 @@ export class TopologyService {
       if (this.closed) throw fault('ENGINE_UNAVAILABLE', '拓扑已关闭');
       const routes = TOPOLOGY_ROUTES;
       if (path === routes.view && method === 'GET') return { status: 200, body: await this.view() };
+      if (this.o.blocked !== undefined) return { status: 403, body: { error: fault('UNSUPPORTED', this.o.blocked).error } };
       if (this.o.readOnly) {
         if (method !== 'POST' || !allowedInReadOnly(path, body)) {
           return { status: 403, body: { error: fault('UNSUPPORTED', '当前是本机模式，切换到虚拟机模式后才能操作').error } };
