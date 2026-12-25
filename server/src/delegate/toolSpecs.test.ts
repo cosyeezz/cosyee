@@ -1,6 +1,9 @@
+import { canonicalCosyeeToolName, filterDisabledToolsForEngine } from '@cosyee/shared';
 import { expect, it, vi } from 'vitest';
+import { eagerBridgeTool } from '../engine/kit/catalog.js';
+import { toolAllowed } from '../engine/resources/tools.js';
 import { EngineTools } from '../engine/tools/session.js';
-import { claudeSdk } from '../engine/tools/hosted.js';
+import { claudeSdk, hostedDefinition, hostedName } from '../engine/tools/hosted.js';
 import { adaptLegacyAgentCall, createAgentTools } from './toolSpecs.js';
 import { agentNames, type AgentAccess, type AgentPorts, type AgentRender } from './toolSpecs.contract.js';
 
@@ -238,4 +241,21 @@ it('blocks aliases, child calls and revoked turn grants; masks port exceptions',
   const error = await call('AgentStart', start);
   expect(error.isError).toBe(true);
   expect(JSON.stringify(error)).not.toContain('SECRET');
+});
+
+it.each(agentNames)('enforces both spellings of %s without claiming a foreign MCP', name => {
+  const canonical = 'mcp__cosyee__' + name;
+  const foreign = 'mcp__external__' + name;
+  expect(canonicalCosyeeToolName(name)).toBe(canonical);
+  expect(hostedName(foreign)).toBeUndefined();
+  expect(toolAllowed({ disable: [name] }, foreign)).toBe(true);
+  for (const engine of ['pi', 'codex']) {
+    expect(filterDisabledToolsForEngine([name, canonical], engine)).toEqual([canonical]);
+    expect(toolAllowed({ disable: [canonical] }, name)).toBe(false);
+    expect(toolAllowed({ disable: [name] }, canonical)).toBe(false);
+  }
+  expect(eagerBridgeTool(name)).toBe(true);
+  expect(hostedDefinition({ name: canonical, category: 'agent', description: 'agent', inputSchema: { type: 'object' } })).toMatchObject({
+    name, mainOnly: true, permission: ['AgentList', 'AgentResult'].includes(name) ? 'read' : 'write',
+  });
 });

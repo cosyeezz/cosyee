@@ -230,8 +230,6 @@ const HERE = path.dirname(fileURLToPath(import.meta.url));
 const SERVER_ROOT = path.resolve(HERE, '..');
 
 export interface StartOptions {
-  /** Process-local trusted authority only. No HTTP or persisted session override. */
-  phase3?: LocalDualOptions['phase3'];
   /** Trusted process configuration only. Never accept adapters or routing over HTTP. */
   enginePlacement?: Required<Pick<LocalDualOptions, 'routing' | 'codexGuest'>> & (
     { piAdapter: NonNullable<LocalDualOptions['piAdapter']>; piGuest?: never } & Pick<LocalDualOptions, 'piLaunch'>
@@ -1107,7 +1105,7 @@ async function assembleServer(
     if (!accountsOpen() || !accounts || !codexAccounts) throw new Error('本机账号服务尚未就绪');
     const guests = 'claudeGuest' in placement ? placement : undefined;
     const kiroGuest = guests?.kiroGuest;
-    return { accounts, codexAccounts, phase3: opts.phase3, toolResults,
+    return { accounts, codexAccounts, toolResults,
       onProcessesIdle: ref => { if (ref.type === 'claude') accounts?.onProcessesIdle(ref.accountId); },
       acquireSessionUse: ref => {
         const family = familyForBackend(ref.type);
