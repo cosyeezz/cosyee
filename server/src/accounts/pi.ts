@@ -27,6 +27,7 @@ import {
 } from '@cosyee/shared';
 import { killTree } from '../claude/bin.js';
 import { isTesting } from '../engine/runtime/diagnostic.js';
+import { resolveNodeBin } from '../engine/runtime/nodeBin.js';
 import { sanitizeLogLine } from '../delegate/agyCli.js';
 import { piAiProvidersDir, resolvePiInfo, type PiInfo } from '../delegate/pi.js';
 import { type PiAccountRef, type PiAccountSource } from '../delegate/parse/pi.js';
@@ -155,7 +156,7 @@ function killProc(proc: ChildProcess): void {
 
 function defaultSpawnHelper(args: string[], env: NodeJS.ProcessEnv): ChildProcess {
   assertProxyReady();
-  return spawn(process.execPath, args, { env, stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true });
+  return spawn(resolveNodeBin(), args, { env, stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true });
 }
 
 function fetchHttpError(e: unknown): HttpError {

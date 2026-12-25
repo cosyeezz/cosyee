@@ -1,12 +1,13 @@
 // 定位 Pi（@earendil-works/pi-coding-agent）：COSYEE_PI > PATH > 默认 npm 全局目录。
 // npm 在 Windows 上只放 pi.cmd / pi.ps1 / 无扩展名 sh 垫片（node 跑 dist/bundle/cli.js），
-// 直接 spawn 垫片要经 cmd.exe，慢且杀不干净进程树，所以解析到 cli.js，用当前 node（process.execPath）直接跑。
+// 直接 spawn 垫片要经 cmd.exe，慢且杀不干净进程树，所以解析到 cli.js，用 node 直接跑（桌面打包版的 process.execPath 不是 node）。
 import { proxyPending, waitProxyReady, assertProxyReady } from '../proxy/runtime.js';
 import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { cachedBinLookup, isFile, spawnSpec } from '../claude/bin.js';
+import { resolveNodeBin } from '../engine/runtime/nodeBin.js';
 
 export const PI_PACKAGE = '@earendil-works/pi-coding-agent';
 
@@ -188,9 +189,9 @@ export interface PiSpawn {
   verbatim: boolean;
 }
 
-/** 起 pi 的命令：解析到 cli.js 时用当前 node 直接跑，否则走垫片 */
+/** 起 pi 的命令：解析到 cli.js 时用 node 直接跑，否则走垫片 */
 export function piSpawnSpec(info: PiInfo, args: string[]): PiSpawn {
-  if (info.cliJs) return { command: process.execPath, args: [info.cliJs, ...args], verbatim: false };
+  if (info.cliJs) return { command: resolveNodeBin(), args: [info.cliJs, ...args], verbatim: false };
   const s = spawnSpec(info.rawPath, args);
   return { command: s.command, args: s.args, verbatim: s.verbatim };
 }

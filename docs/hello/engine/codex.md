@@ -14,7 +14,7 @@ paths:
 
 - 适配器在 `server/src/engine/adapters/codex/`（`driver.ts`、`pool.ts`）管理 app-server 进程。最低支持 Codex 0.145.0，探测到 0.144.x 在创建进程前直接提示升级（不再拼可运行但暴露原生子代理的弱参数）。启动与恢复都传 `developerInstructions` 和 shell 会话身份，并固定带原生子代理禁用参数（`codexNativeSubagentArgs` 按版本分层：支持的 >= 0.145.0 版本都传 `-c features.multi_agent_v2=false`、线程上限 1 与 `-c agents.enabled=false`；`-c features.multi_agent_v2.disable_native_tools=true` 仅在 >= 0.163.0 传；探测不到版本时先只传前三项，见下条）；保留原来的 `-c tools.experimental_request_user_input.enabled=false` 策略，主会话通过 Cosyee 桥的 AskUserQuestion 提问，不开放原生 request_user_input。nativeId 保存 threadId，恢复时只读宿主转录，不导入原生 turns。
 - 版本确认（`engine/adapters/codex/pool.ts` 的 `CodexPool.open`）：`--version` 探测为空时用共用三项启动，再以 `initialize` 回应 userAgent 里的版本为准，确认后才发 `initialized`。实际版本需要的禁用参数与已传的不同，就关掉进程、用该版本的参数重开一次；低于 0.145.0、仍无版本或重开后又变，一律拒绝并给出诊断。启动和握手报错不重试。接线说明见 docs/engine-v2/wiring/codex-version.md。
-- 工具目录按模型区分原生工具差异（`staticEngineTools` 中 `gpt-5.5` 含 `apply_patch`，`gpt-5.4` 等不含），维持 `-c features.hooks=false`、`skills.include_instructions=false` 等禁用项；`fileChange` 映射到 Write 或 Edit，`webSearch` 映射到 WebSearch 或 WebFetch，`commandExecution` 经 `unwrapShellCommand` 保留识别出的 `PowerShell`/`Cmd`/`Bash` 展示名（`rawTool` 仍为 `exec_command`），`imageView` 独立映射到 `view_image`（不再折叠进 Read）并作为原生必需工具锁定（`engine/adapters/codex/items.ts`、`engine/kit/catalog.ts`、`engine/kit/toolNames.ts`）。
+- 工具目录按模型区分原生工具差异（`staticEngineTools` 中 `gpt-5.5` 含 `apply_patch`，`gpt-5.4` 等不含），维持 `-c features.hooks=false`、`skills.include_instructions=false` 等禁用项；`fileChange` 映射到 Write 或 Edit，`webSearch` 映射到 WebSearch 或 WebFetch，`commandExecution` 经 `unwrapShellCommand` 保留识别出的 `PowerShell`/`Cmd`/`Bash` 展示名（`rawTool` 仍为 `exec_command`），`imageView` 独立映射到 `view_image`（不再折叠进 Read）并作为原生必需工具锁定（`engine/adapters/codex/items.ts`、`engine/kit/catalog.ts`）。
 - 协议通知经 `engine/adapters/codex/items.ts` 转为统一引擎事件，TranscriptStore 与 Agy、Pi 共用落盘规则，用量经 `engine/host/usageLedger.ts` 写入账本。`get_context_usage` 取最近一次 `last.totalTokens` 和 `modelContextWindow`，缺数据时返回空对象。
 - 交接设置按 codex:<账号 ID> 保存。Claude 仍读写原账号键，避免 default 互相覆盖。
 - Manager 通过 CodexAccounts 绑定账号，按账号缓存 model/list，额度读取 `account/rateLimits/read`（迟到或缺少账号代次时不更新当前额度）。换号复用 migrateSession 复制 rollout，恢复失败回滚绑定。工具监控上报 codex。
@@ -42,4 +42,4 @@ paths:
 ## 实测
 
 - 2026-12-12 真机按 engineOnboarding 的 alignment.md 逐行跑完，33 行中 28 行通过；历史回收、跨账号换号、额度耗尽为部分通过，思考流未出现，AskUserQuestion 因全局工具配置禁用未测。卡片阻塞 132 秒后仍拿到答复；压缩后纪要只注入一次；重启后中断轮收到续跑提示，空闲会话不误发。
-- 卡片与 record_decision 的工具结果用 kit/tools.ts 的 cardText、decisionText，文案与 cc 一致。
+- 卡片回复文案在 `engine/shared/planReply.ts` 的 `formatCardReply`，意图确认与 record_decision 的工具结果在 `engine/host/appTools.ts`，文案与 cc 一致。
