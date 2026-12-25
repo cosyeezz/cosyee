@@ -6,6 +6,7 @@ import { resolvePiInfo } from '../../delegate/pi.js';
 import { createPiAdapter, type PiCompactionModel } from '../adapters/pi/index.js';
 import { hasPiHistory } from '../adapters/acp/migrate.js';
 import { EngineFault, fault, type GuestInstall } from '../contract.js';
+import { isTesting } from '../runtime/diagnostic.js';
 import { legacyDelegate } from './delegateBackend.js';
 
 function rethrowPiFault(e: unknown): never {
@@ -31,7 +32,7 @@ export function piPlacement(machine: string, source: () => PiAccounts | null,
     entry: ReturnType<PiAccounts['list']>['list'][number]) {
     const { id } = entry;
     const login = snapshot.login;
-    if (!snapshot.installed || entry.disabled || !entry.loggedIn ||
+    if (!snapshot.installed || (entry.disabled && !isTesting('pi', id)) || !entry.loggedIn ||
         (login?.accountId === id && (login.status === 'starting' || login.status === 'waiting')) ||
         accounts.loggedIn(id) !== true) return;
     const ref = accounts.accountFor(id);
@@ -107,7 +108,7 @@ export function piPlacement(machine: string, source: () => PiAccounts | null,
         const ref = eligible(accounts, snapshot, entry);
         if (!ref) return [];
         return [{ id: ref.id, label: entry.label, home: ref.dir, provider: ref.provider,
-          state: 'ready' as const, isDefault: entry.delegateDefault === true }];
+          state: entry.disabled ? 'disabled' as const : 'ready' as const, isDefault: entry.delegateDefault === true }];
       });
     },
   });

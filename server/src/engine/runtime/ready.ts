@@ -1,5 +1,6 @@
 import type { EgressInfo, EngineAccountInfo, EngineErrorCode, SetupNeed } from '@cosyee/shared';
 import { fault, type DriverProbe } from '../contract.js';
+import { isTesting } from './diagnostic.js';
 
 type Target = { type: string; accountId?: string };
 
@@ -23,7 +24,9 @@ export function accountReady(target: Target, account: Pick<EngineAccountInfo, 's
     return target.accountId ? setupFault('ACCOUNT_NOT_FOUND', '指定账号不存在', 'account', target)
       : setupFault('ACCOUNT_UNAVAILABLE', '没有可用的默认账号', 'account', target);
   }
-  if (account.state === 'disabled') return setupFault('ACCOUNT_UNAVAILABLE', '这个账号已停用，请启用后重发', 'account', target);
+  if (account.state === 'disabled' && !(target.accountId && isTesting(target.type, target.accountId))) {
+    return setupFault('ACCOUNT_UNAVAILABLE', '这个账号已停用，请启用后重发', 'account', target);
+  }
   if (account.state === 'auth-required') return setupFault('ACCOUNT_UNAVAILABLE', '这个账号还没登录，请登录后重发', 'login', target);
   if (egress && egress.state !== 'ok' && egress.state !== 'idle') return egressFault(egress, target);
   if (installed?.available === false) {

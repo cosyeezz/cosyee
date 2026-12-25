@@ -25,7 +25,7 @@ import type { AddressInfo } from 'node:net';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { sanitizeIdleCompact } from '@cosyee/shared';
-import { backendForGroup, DELEGATE_BACKEND_IDS, familyForBackend, isDelegateBackendId, KIROCLI_NOT_INSTALLED, type AccountRef, type ClientMsg, type DelegateAccountGroup, type DelegateBackendId, type DelegateModelList, type PriceTable, type ServerMsg, type SubagentAccountOption, type UsageInfo } from '@cosyee/shared';
+import { backendForGroup, DELEGATE_BACKEND_IDS, familyForBackend, isDelegateBackendId, KIROCLI_NOT_INSTALLED, type AccountRef, type ClientMsg, type DelegateAccountGroup, type DelegateBackendId, type DelegateEffort, type DelegateModelList, type PriceTable, type ServerMsg, type SubagentAccountOption, type UsageInfo } from '@cosyee/shared';
 import { WebSocket, WebSocketServer } from 'ws';
 import { AccountProvider } from './account.js';
 import { AgyAccounts } from './accounts/agy.js';
@@ -38,6 +38,7 @@ import { CodexAccounts } from './accounts/codex.js';
 import { PiAccounts } from './accounts/pi.js';
 import { Accounts, DEFAULT_ID, type VmLogin } from './accounts/index.js';
 import { AGY_TEST_PROMPT, pickAgyTestModel } from './accounts/agy-reset-probe.js';
+import { pickCodeBuddyTestModel, pickCodexTestModel, pickDshTestModel, pickPiTestModel, TEST_PROMPT, TEST_TIMEOUT_MS } from './accounts/reset-probe.js';
 import { AGY_GUEST_INSTALL, KIRO_GUEST_INSTALL } from './engine/host/virtualPlacement.js';
 import { loginProfileId, type LoginProfileType } from './egress/loginProfile.js';
 import { isIsolatedDir } from './accounts/isolated.js';
@@ -184,7 +185,8 @@ import { setUserAssetsRoot, syncStartupAssets } from './evolve/userAssets.js';
 import { setWorkspaceSource } from './evolve/roots.js';
 import { EvolveService } from './evolve/service.js';
 import { createClaudeOneShot, type OneShotModelFn, type ClaudeOneShotDeps } from './evolve/triggerEval.js';
-import { createEngineRunnerFactory, runVmAccountTest, type VmAccountTestDeps } from './engine/host/oneshotRunner.js';
+import { createEngineRunnerFactory, runAccountTest, type AccountTestDeps } from './engine/host/oneshotRunner.js';
+import { isTesting, testingAccount } from './engine/runtime/diagnostic.js';
 import { createScheduledAgent } from './engine/host/automation.js';
 import { createLegacySessionPort } from './engine/host/legacySession.js';
 import { createLegacyAgent } from './scheduler/legacySession.js';
@@ -491,7 +493,7 @@ async function assembleServer(
     try {
       assertAccountAvailable(accountDb, key);
       const row = accountDb.get(key);
-      if (!row || row.family !== family || row.id !== id || row.removedAt !== null || row.disabled !== false ||
+      if (!row || row.family !== family || row.id !== id || row.removedAt !== null || (row.disabled !== false && !isTesting(backend, id)) ||
           row.hiddenIdentity !== undefined || (id !== DEFAULT_ID && !row.dir) ||
           (backend === 'kirocli' && row.api?.kind !== 'kiro') || !Number.isSafeInteger(row.generation) ||
           row.generation < 1 || runtimeSources[family].isLoggingIn(id) || !accountsOpen()) return;
@@ -1849,18 +1851,24 @@ async function assembleServer(
   });
   const vmLoginReady = (type: string) => (id: string) =>
     !!placement.routing.bindings.namespaceOf({ machine: 'local', type, accountId: id });
-  const vmTestDeps: VmAccountTestDeps | undefined = vmMode ? {
+  const accountTestDeps: AccountTestDeps = {
     namespaceOf: ref => placement.routing.bindings.namespaceOf(ref),
     vmRunning,
-    factory: accountId => createEngineRunnerFactory({
+    models: async (type, id) => (await dual.local.registry.get(type)).models({
+      account: { machine: 'local', type, accountId: id },
+    }),
+    factory: (accountId, o) => createEngineRunnerFactory({
       registry: dual.local.registry,
       cwd: translateCwd,
       candidates: () => [accountId],
       executionGeneration: (backend, id) => executionGeneration(backend as DelegateBackendId, id),
-      cliInstalled: b => b === 'claude' || b === 'agy' || b === 'kirocli' ? true : undefined,
+      cliInstalled: o?.vm
+        ? b => b === 'claude' || b === 'agy' || b === 'kirocli' ? true : undefined
+        : b => b === 'claude' ? !!(opts.claudePath !== undefined ? opts.claudePath : findClaude())
+          : b === 'codex' ? !!resolveCodexInfo() : b === 'pi' ? !!resolvePiInfo() : undefined,
       accountKind: (b, id) => isDelegateBackendId(b) ? textAccountKind(b, id) : undefined,
     }),
-  } : undefined;
+  };
   accounts = new Accounts({
     store,
     hostBlocked: id => accounts?.isKiro(id) ? kiroBlocked(id) : hostGate('claude', id),
@@ -1871,7 +1879,8 @@ async function assembleServer(
       profile: id => dual.local.claudeLogin.profile(id),
       page: vmLoginPage('claude'),
     } : undefined,
-    vmTestAccount: vmTestDeps && (o => runVmAccountTest(vmTestDeps, { ...o, type: 'claude' })),
+    runTest: o => runAccountTest(accountTestDeps, { ...o, type: 'claude' }),
+    vmTestAccount: vmMode ? (o => runAccountTest(accountTestDeps, { ...o, type: 'claude' })) : undefined,
     running: claudeRunning,
     processes: (id) => {
       if (!id) return 0;
@@ -1884,9 +1893,9 @@ async function assembleServer(
       dual.opened?.stop('claude', id);
       dual.opened?.stop('kirocli', id);
     },
-    vmTestKiro: vmTestDeps && ((id, timeoutMs) => runVmAccountTest(vmTestDeps, {
+    vmTestKiro: vmMode ? ((id, timeoutMs) => runAccountTest(accountTestDeps, {
       type: 'kirocli', id, timeoutMs, prompt: AGY_TEST_PROMPT, model: null,
-    })),
+    })) : undefined,
     kiroState: (id, dir) => {
       const st = kiro?.accountState(id, dir) ?? { proxy: 'stopped' as const, error: null, credential: 'unknown' as const };
       if (!kirocliCli.installed()) return { ...st, kirocli: false, kirocliReason: KIROCLI_NOT_INSTALLED };
@@ -2033,10 +2042,14 @@ async function assembleServer(
       page: vmLoginPage('agy'),
     } : undefined,
     vmQuota: vmMode ? vmAgyQuota : undefined,
-    vmTest: vmTestDeps && (async (id, timeoutMs) => runVmAccountTest(vmTestDeps, {
+    runTest: (id, timeoutMs) => runAccountTest(accountTestDeps, {
       type: 'agy', id, timeoutMs, prompt: AGY_TEST_PROMPT,
-      model: pickAgyTestModel((await vmAgyModels(id)).map(m => ({ id: m.id, name: m.label }))),
-    })),
+      pickModel: list => ({
+        model: pickAgyTestModel(list.map(m => ({ id: m.id, name: m.label })), list.find(m => m.isDefault)?.id ?? null),
+      }),
+    }),
+    readTestQuota: id => testingAccount({ type: 'agy', accountId: id }, async () =>
+      quotaInfoToAgy(await (await dual.local.registry.get('agy')).quota({ machine: 'local', type: 'agy', accountId: id }, { fresh: true }))),
     running: (id) => running({ family: 'agy', id }),
     ...externalOccupancy('agy'),
     livePids: (id) => id ? (dual.opened?.pids('agy', id) ?? []) : [],
@@ -2064,6 +2077,17 @@ async function assembleServer(
     },
     readAccount: (o) => dual.local.codexAccount(o.account.id, o.signal),
     readRateLimits: (o) => dual.local.codexRateLimits(o.account.id, o.signal),
+    runTest: (o) => runAccountTest(accountTestDeps, {
+      type: 'codex', id: o.account.id, timeoutMs: TEST_TIMEOUT_MS, prompt: TEST_PROMPT, signal: o.signal,
+      pickModel: list => {
+        const def = list.find(m => m.isDefault)?.id;
+        return pickCodexTestModel({
+          models: list.map(m => ({ value: m.id, displayName: m.label, efforts: (m.efforts ?? []) as DelegateEffort[] })),
+          current: def ? { model: def, effort: null } : null,
+          at: 0,
+        });
+      },
+    }),
     onChanged: () => { notifyProjection?.(['codex']); notifyCodexChanged(); },
   });
   codexAccounts.init();
@@ -2077,6 +2101,13 @@ async function assembleServer(
     resetAccount: (id) => {
       dual.opened?.reset('codebuddy', id);
     },
+    runTest: (o) => runAccountTest(accountTestDeps, {
+      type: 'codebuddy', id: o.account.id, timeoutMs: TEST_TIMEOUT_MS, prompt: TEST_PROMPT, signal: o.signal,
+      pickModel: list => pickCodeBuddyTestModel(
+        list.map(m => ({ id: m.id, name: m.label, credits: m.note ?? '', efforts: (m.efforts ?? []) as DelegateEffort[], maxInputTokens: m.contextWindow ?? null })),
+        list.find(m => m.isDefault)?.id ?? null,
+      ),
+    }),
     onChanged: () => { notifyProjection?.(['codebuddy']); notifyCodeBuddyChanged(); },
     creditsOf: (id) => checkin?.getBalanceSnapshot(id) ?? null,
     refreshCredits: (id) => checkin?.refreshBalanceThrottled(id) ?? Promise.resolve(false),
@@ -2238,6 +2269,17 @@ async function assembleServer(
     resetAccount: (id) => {
       dual.opened?.reset('dsh', id);
     },
+    runTest: (o) => runAccountTest(accountTestDeps, {
+      type: 'dsh', id: o.account.id, timeoutMs: TEST_TIMEOUT_MS, prompt: TEST_PROMPT, signal: o.signal,
+      pickModel: list => {
+        const def = list.find(m => m.isDefault)?.id;
+        return pickDshTestModel({
+          models: list.map(m => ({ value: m.id, displayName: m.label, efforts: (m.efforts ?? []) as DelegateEffort[] })),
+          current: def ? { model: def, effort: null } : null,
+          at: 0,
+        });
+      },
+    }),
     onChanged: () => { notifyProjection?.(['dsh']); notifyDshChanged(); },
   });
   dshAccounts.init();
@@ -2256,6 +2298,16 @@ async function assembleServer(
     stopAccount: (id) => {
       dual.opened?.stop('pi', id);
     },
+    runTest: (o) => runAccountTest(accountTestDeps, {
+      type: 'pi', id: o.account.id, timeoutMs: TEST_TIMEOUT_MS, prompt: TEST_PROMPT, signal: o.signal,
+      pickModel: list => ({
+        model: pickPiTestModel(
+          list.map(m => ({ id: m.id, name: m.label, provider: o.account.provider, levels: [], contextWindow: m.contextWindow ?? null })),
+          list.find(m => m.isDefault)?.id ?? null,
+        ),
+        effort: null,
+      }),
+    }),
     onChanged: () => {
       notifyProjection?.(['pi']);
       notifyPiChanged();

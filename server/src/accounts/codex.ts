@@ -12,7 +12,6 @@ import { isDeepStrictEqual } from 'node:util';
 import type { AccountDedupeResult, AccountLastTest, AccountLogin, AccountTestResult, CodexAccountEntry, CodexAccountList, CodexLoginMethod, CodexQuota, LedgerAccountKind, ResetProbeStatus } from '@cosyee/shared';
 import { killTree, spawnSpec, watchProxyChild } from '../claude/bin.js';
 import { type CodexInfo, resolveCodexInfo } from '../delegate/codex.js';
-import { CodexPool } from '../delegate/codexAppServer.js';
 import { type CodexAccountRef, type CodexAccountSource } from '../delegate/parse/codex.js';
 import { type CodexAccountInfo, N } from '../delegate/codexProtocol.js';
 import { JsonRpcConnection } from '../delegate/jsonRpc.js';
@@ -37,13 +36,9 @@ import { lstat, mkdirPrivate, AuthFileRollbackError, replaceAuthFiles, cleanupEm
 import { DEFAULT_ID, stripAnsi } from './index.js';
 import {
   ResetProbeScheduler,
-  TEST_PROMPT,
-  TEST_REPLY_MAX,
   TEST_TIMEOUT_MS,
   cleanupCodexSessionFile,
-  cleanupSessionSoon,
   codexQuotaToSnapshot,
-  pickCodexTestModel,
   readResetProbeEnabled,
   toLastTest,
   writeResetProbeEnabled,
@@ -1620,9 +1615,7 @@ export class CodexAccounts implements CodexAccountSource {
     const diagnostic = manual && row.disabled;
     const use = diagnostic ? acquireAccountDiagnosticUse(db, key) : acquireAccountUse(db, key);
     if (!use) return Promise.reject(new HttpError(409, '该账号暂不可用'));
-    // 停用账号不能取得采集租约。测试若排了延迟清理，原诊断占用交给最后一次清理释放。
-    const cleanup = diagnostic ? { use, scheduled: false } : undefined;
-    const p = this.execTestAccount(info.execPath, acc, isSub, generation, current, cleanup)
+    const p = this.execTestAccount(info.execPath, acc, isSub, generation, current, manual)
       .then((res) => {
         if (!current()) return { ok: false, model: '', ms: res.ms, error: '测试已失效' };
         if (db.get(key)?.generation === generation) {
@@ -1638,7 +1631,7 @@ export class CodexAccounts implements CodexAccountSource {
         return res;
       })
       .finally(() => {
-        if (!cleanup?.scheduled) use.release();
+        use.release();
         if (this.testing.get(id) === p) this.testing.delete(id);
       });
     this.testing.set(id, p);
@@ -1651,23 +1644,30 @@ export class CodexAccounts implements CodexAccountSource {
     isSub: boolean,
     generation: number,
     current: () => boolean,
-    diagnostic?: { use: AccountUseLease; scheduled: boolean },
+    manual: boolean,
   ): Promise<AccountTestResult & { quota?: CodexQuota | null }> {
     const startMs = this.now();
-    const db = this.deps.store.accountDb;
-    const key = { family: 'codex', id: acc.id } as const;
     if (!current()) throw new HttpError(409, '测试已失效');
+    if (!this.deps.runTest) {
+      return {
+        ok: false,
+        model: '',
+        ms: Math.max(0, this.now() - startMs),
+        error: 'Codex 连通性测试不可用',
+        quota: this.cached(acc.id)?.quota ?? null,
+      };
+    }
     const ac = new AbortController();
     const timer = setTimeout(() => ac.abort(), this.testTimeoutMs);
     timer.unref?.();
-
-    if (this.deps.runTest) {
-      try {
-        const res = await this.deps.runTest({ execPath, account: acc, isSubscription: isSub, signal: ac.signal });
-        if (!current() || ac.signal.aborted) throw new HttpError(409, '测试已失效');
-        if (res.threadId && acc.dir) cleanupCodexSessionFile(acc.dir, res.threadId);
-        const row = isSub && res.quota && this.available(acc.id, generation);
-        if (res.quota && row && (row.observation?.quota.checkedAt ?? -1) < startMs) {
+    try {
+      const res = await this.deps.runTest({ execPath, account: acc, isSubscription: isSub, signal: ac.signal });
+      if (!current() || ac.signal.aborted) throw new HttpError(409, '测试已失效');
+      if (res.threadId && acc.dir) cleanupCodexSessionFile(acc.dir, res.threadId);
+      let freshQuota: CodexQuota | null = res.quota ?? null;
+      if (res.quota) {
+        const row = isSub && this.available(acc.id, generation);
+        if (row && (row.observation?.quota.checkedAt ?? -1) < startMs) {
           this.deps.store.accountDb.write([{
             op: 'observe', key: { family: 'codex', id: acc.id }, generation,
             value: { at: this.now(), quota: res.quota },
@@ -1678,100 +1678,28 @@ export class CodexAccounts implements CodexAccountSource {
             prev.quotaAt = res.quota.fetchedAt;
           }
         }
-        const { threadId: _t, ...out } = res;
-        return out;
-      } catch (e) {
-        return {
-          ok: false,
-          model: '',
-          ms: Math.max(0, this.now() - startMs),
-          error: ac.signal.aborted
-            ? `测试超时（${Math.round(this.testTimeoutMs / 1000)}s）`
-            : e instanceof Error ? e.message : String(e),
-        };
-      } finally {
-        clearTimeout(timer);
-      }
-    }
-
-    const cwd = os.tmpdir();
-    const pool = new CodexPool({ baseEnv: this.baseEnv });
-    let threadId: string | undefined;
-    let chosenModel = '';
-    let actualModel = '';
-    let replyText = '';
-    let freshQuota: CodexQuota | null = null;
-    try {
-      let modelList = null;
-      try {
-        modelList = await pool.models({ execPath, cwd, account: acc });
-      } catch {
-        modelList = null;
-      }
-      if (!current()) throw new HttpError(409, '测试已失效');
-      const picked = pickCodexTestModel(modelList);
-      chosenModel = picked.model ?? '';
-      const runRes = await pool.run({
-        execPath,
-        cwd,
-        account: acc,
-        prompt: TEST_PROMPT,
-        defaults: { model: picked.model, effort: picked.effort },
-        signal: ac.signal,
-        onSession: (sid) => { threadId = sid; },
-        onModel: (m) => { actualModel = m.model; },
-        onUpdate: (u) => {
-          if (u?.sessionUpdate === 'agent_message_chunk' && u.content?.type === 'text' && typeof u.content.text === 'string') {
-            replyText += u.content.text;
-          }
-        },
-      });
-      const rawReply = (replyText || runRes.response || '').trim();
-      const reply = rawReply ? rawReply.slice(0, TEST_REPLY_MAX) : undefined;
-      if (isSub && current()) {
+      } else if (manual && res.ok && isSub && this.deps.readRateLimits && current()) {
         try {
-          const rawRl = await pool.readRateLimitsRaw({ execPath, cwd, account: acc });
-          if (!current() || ac.signal.aborted) throw new HttpError(409, '测试已失效');
-          freshQuota = parseCodexRateLimits(rawRl, this.now());
-          if (freshQuota) this.noteRateLimits(acc.id, rawRl, generation, startMs);
+          const rawRl = await this.deps.readRateLimits({ execPath, cwd: os.tmpdir(), account: acc, signal: ac.signal });
+          if (current() && !ac.signal.aborted) {
+            freshQuota = parseCodexRateLimits(rawRl, this.now());
+            if (freshQuota) this.noteRateLimits(acc.id, rawRl, generation, startMs);
+          }
         } catch { /* ignore */ }
       }
-      return {
-        ok: true,
-        model: actualModel || chosenModel,
-        ms: Math.max(0, this.now() - startMs),
-        ...(reply ? { reply } : {}),
-        quota: freshQuota ?? this.cached(acc.id)?.quota ?? null,
-      };
+      const { threadId: _t, ...out } = res;
+      return { ...out, ...(freshQuota !== null ? { quota: freshQuota } : {}) };
     } catch (e) {
       return {
         ok: false,
-        model: actualModel || chosenModel,
+        model: '',
         ms: Math.max(0, this.now() - startMs),
         error: ac.signal.aborted
           ? `测试超时（${Math.round(this.testTimeoutMs / 1000)}s）`
           : e instanceof Error ? e.message : String(e),
-        quota: this.cached(acc.id)?.quota ?? null,
       };
     } finally {
       clearTimeout(timer);
-      if (threadId) pool.forgetSession(acc.id, threadId);
-      pool.dispose(true);
-      if (threadId && acc.dir && current()) {
-        const dir = acc.dir, t = threadId;
-        // 启用账号仅剩清理时允许软移除，停用账号沿用手工诊断占用。
-        const use = diagnostic?.use ?? acquireAccountUse(db, key, 'collection');
-        const delays = [1000, 3000, 10000];
-        let remaining = 1 + delays.length;
-        cleanupSessionSoon(() => {
-          try {
-            return use && current() ? cleanupCodexSessionFile(dir, t) : 0;
-          } finally {
-            if (--remaining === 0) use?.release();
-          }
-        }, delays);
-        if (diagnostic) diagnostic.scheduled = true;
-      }
     }
   }
 

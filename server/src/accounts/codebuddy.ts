@@ -28,13 +28,10 @@ import type {
   CodeBuddyQuotaObserved,
 } from '@cosyee/shared';
 import { killTree, watchProxyChild } from '../claude/bin.js';
+import { isTesting } from '../engine/runtime/diagnostic.js';
 import { withGatewayDomainEnv } from '../proxy/env.js';
-import { AcpPool } from '../delegate/acpPool.js';
 import { codebuddySpawnSpec, resolveCodeBuddy } from '../delegate/codebuddy.js';
-import { codebuddyAcpFlavor } from '../delegate/codebuddyAcp.js';
-import { type CodeBuddyModel, parseCodeBuddyModels } from '../delegate/parse/codebuddy.js';
 import type { CodeBuddyQuota } from '../delegate/usage/codebuddyUsage.js';
-import { rejectPermissionResult } from '../translate/acpRunner.js';
 import { codebuddyAccountsRoot, pathKey } from '../paths.js';
 import { type Json, LineSplitter } from '../transcript.js';
 import { ACCOUNT_ID_RE, HttpError, effectiveDefaultAccount, type StateStore, type StoredAccount } from '../workspaces.js';
@@ -52,13 +49,8 @@ import type { AccountRecord } from './database.js';
 import { accountUseCount, acquireAccountDiagnosticUse, acquireAccountUse, assertAccountAvailable, type AccountUseLease } from './account-purge.js';
 import { AuthFileRollbackError, lstat, mkdirPrivate, replaceAuthFiles, cleanupEmptyAccountDirs, safeRemoveAccountDir } from './fs.js';
 import {
-  TEST_PROMPT,
-  TEST_REPLY_MAX,
   TEST_TIMEOUT_MS,
   cleanupCodeBuddySessionFile,
-  cleanupSessionSoon,
-  cleanupCodeBuddyProjectDir,
-  pickCodeBuddyTestModel,
   toLastTest,
 } from './reset-probe.js';
 
@@ -395,7 +387,7 @@ export class CodeBuddyAccounts {
   accountFor(id: string): CodeBuddyAccountRef | null {
     if (!ACCOUNT_ID_RE.test(id)) return null;
     const row = this.db.get({ family: 'codebuddy', id });
-    if (!row?.dir || row.disabled || row.removedAt !== null || row.hiddenIdentity) return null;
+    if (!row?.dir || (row.disabled && !isTesting('codebuddy', id)) || row.removedAt !== null || row.hiddenIdentity) return null;
     const cred = readAccountCred(row.dir, this.now());
     const expected = this.expectedIdentity(row);
     if (!cred.uidHash || (expected && expected !== cred.uidHash) || this.isLoggingIn(id)) return null;
@@ -1396,11 +1388,10 @@ export class CodeBuddyAccounts {
       use?.release();
       return Promise.reject(new HttpError(409, '该账号暂不可用'));
     }
-    const pending: Promise<void>[] = [];
     const p = (async () => {
       if (!this.isLoggedIn(a)) throw new HttpError(400, '该账号还没有登录');
       const ref: CodeBuddyAccountRef = { id: a.id, dir: a.dir, label: a.label || this.cred(a).nickname || undefined, generation };
-      return this.execTestAccount(binPath, ref, pending);
+      return this.execTestAccount(binPath, ref);
     })()
       .then((res) => {
         if (!this.disposed && this.db.get(key)?.generation === generation) {
@@ -1413,101 +1404,29 @@ export class CodeBuddyAccounts {
       })
       .finally(() => {
         if (this.testing.get(id) === p) this.testing.delete(id);
-        // 测试结果可以先返回，所有子进程关闭、会话补清结束后才归还目录。
-        if (pending.length) void Promise.allSettled(pending).then(() => use.release());
-        else use.release();
+        use.release();
       });
     this.testing.set(id, p);
     return p;
   }
 
-  private async execTestAccount(binPath: string, ref: CodeBuddyAccountRef, pending: Promise<void>[]): Promise<AccountTestResult> {
+  private async execTestAccount(binPath: string, ref: CodeBuddyAccountRef): Promise<AccountTestResult> {
     const startMs = this.now();
+    if (!this.deps.runTest) {
+      return { ok: false, model: '', ms: Math.max(0, this.now() - startMs), error: '账号连通性测试不可用' };
+    }
     const ac = new AbortController();
     const timer = setTimeout(() => ac.abort(), this.testTimeoutMs);
     timer.unref?.();
-
-    if (this.deps.runTest) {
-      try {
-        const res = await this.deps.runTest({ binPath, account: ref, signal: ac.signal });
-        if (res.sessionId && ref.dir) cleanupCodeBuddySessionFile(ref.dir, res.sessionId);
-        const { sessionId: _s, ...out } = res;
-        return out;
-      } catch {
-        return {
-          ok: false,
-          model: '',
-          ms: Math.max(0, this.now() - startMs),
-          error: ac.signal.aborted
-            ? `测试超时（${Math.round(this.testTimeoutMs / 1000)}s）`
-            : '账号连通性测试失败',
-        };
-      } finally {
-        clearTimeout(timer);
-      }
-    }
-
-    let rawModels: CodeBuddyModel[] = [];
-    let currentModelId: string | null = null;
-    const testFlavor = {
-      ...codebuddyAcpFlavor,
-      handlePermissionRequest: (params: Json) => rejectPermissionResult(params),
-      parseModels: (models: Json | undefined, at: number) => {
-        const parsed = parseCodeBuddyModels(models);
-        if (parsed.length) rawModels = parsed;
-        if (typeof models?.currentModelId === 'string' && models.currentModelId) currentModelId = models.currentModelId;
-        return codebuddyAcpFlavor.parseModels(models, at);
-      },
-    };
-    const pool = new AcpPool({
-      flavor: testFlavor,
-      spawn: new Proxy(spawn, {
-        apply(start, _receiver, args: Parameters<typeof spawn>) {
-          const child = start(...args);
-          pending.push(new Promise<void>((done) => child.once('close', () => done())));
-          return child;
-        },
-      }),
-    });
-    // 一次性工作目录：测完连同它在 .codebuddy/projects 下的会话目录一起删
-    const cwd = fs.mkdtempSync(path.join(os.tmpdir(), 'cosyee-cbtest-'));
-    let sid: string | undefined;
-    let chosenModel = '';
-    let actualModel = '';
-    let replyText = '';
     try {
-      try {
-        await pool.models({ binPath, cwd, account: ref, signal: ac.signal });
-      } catch { /* 拉模型失败时走默认模型 */ }
-      const picked = pickCodeBuddyTestModel(rawModels, currentModelId);
-      chosenModel = picked.model ?? '';
-      const runRes = await pool.run({
-        binPath,
-        account: ref,
-        cwd,
-        prompt: TEST_PROMPT,
-        defaults: { model: picked.model, effort: picked.effort },
-        signal: ac.signal,
-        onSession: (s) => { sid = s; },
-        onModel: (m) => { actualModel = m.model; },
-        onUpdate: (u) => {
-          if (u?.sessionUpdate === 'agent_message_chunk' && u.content?.type === 'text' && typeof u.content.text === 'string') {
-            replyText += u.content.text;
-          }
-        },
-      });
-      const rawReply = (replyText || runRes.response || '').trim();
-      const reply = rawReply ? rawReply.slice(0, TEST_REPLY_MAX) : undefined;
-      return {
-        ok: true,
-        model: actualModel || chosenModel,
-        ms: Math.max(0, this.now() - startMs),
-        ...(reply ? { reply } : {}),
-      };
+      const res = await this.deps.runTest({ binPath, account: ref, signal: ac.signal });
+      if (res.sessionId && ref.dir) cleanupCodeBuddySessionFile(ref.dir, res.sessionId);
+      const { sessionId: _s, ...out } = res;
+      return out;
     } catch {
       return {
         ok: false,
-        model: actualModel || chosenModel,
+        model: '',
         ms: Math.max(0, this.now() - startMs),
         error: ac.signal.aborted
           ? `测试超时（${Math.round(this.testTimeoutMs / 1000)}s）`
@@ -1515,23 +1434,6 @@ export class CodeBuddyAccounts {
       };
     } finally {
       clearTimeout(timer);
-      if (sid) pool.forgetSession(ref.id, sid);
-      pool.dispose(true);
-      if (ref.dir) {
-        const dir = ref.dir, s = sid, base = path.basename(cwd);
-        pending.push(new Promise<void>((done) => {
-          const delays = [1000, 3000, 10000];
-          let remaining = delays.length + 1;
-          cleanupSessionSoon(() => {
-            try {
-              return (s ? cleanupCodeBuddySessionFile(dir, s) : 0) + cleanupCodeBuddyProjectDir(dir, base);
-            } finally {
-              if (--remaining === 0) done();
-            }
-          }, delays);
-        }));
-      }
-      cleanupSessionSoon(() => { fs.rmSync(cwd, { recursive: true, force: true }); return 0; });
     }
   }
 

@@ -1671,55 +1671,39 @@ describe('CodexAccounts 管理、缓存与三种登录', () => {
     }
   });
 
-  it.each([false, true])('连通性测试延迟清理期间跨经理保护，停用状态 %s', async disabled => {
+  it.each([false, true])('连通性测试期间跨经理保护，不建旧 CodexPool，停用状态 %s', async disabled => {
     const key = { family: 'codex', id: 'abcd1003' } as const;
-    const { acc, root, store } = setup();
+    let release!: () => void;
+    const gate = new Promise<void>(resolve => { release = resolve; });
+    const runTest = vi.fn(async () => {
+      await gate;
+      return { ok: true, model: 'gpt-5.4-mini', ms: 1, reply: 'OK' };
+    });
+    const { acc, root, store } = setup({ runTest });
     const db = store.accountDb;
     const dir = path.join(root, key.id);
     writeApiKeyAuth(dir, 'synthetic');
     db.write([{ op: 'add', family: 'codex', account: { id: key.id, dir, label: '', createdAt: 1 } }]);
     if (disabled) store.setAccountDisabled('codex', key.id, true);
     const peer = new CodexAccounts({ store, resolveCodex: () => null, baseHome: () => path.join(tmp, 'default-codex') });
-    const thread = '11111111-2222-4333-8444-555555555555';
-    const file = path.join(dir, 'sessions', 'rollout-' + thread + '.jsonl');
-    fs.mkdirSync(path.dirname(file));
-    const run = vi.fn(async ({ onSession }: { onSession: (id: string) => void }) => {
-      onSession(thread);
-      fs.writeFileSync(file, '{}');
-      return { response: 'OK' };
-    });
-    const pool = vi.spyOn(codexServer, 'CodexPool').mockImplementation(() => ({
-      models: async () => null, run, forgetSession: vi.fn(), dispose: vi.fn(),
-    } as unknown as codexServer.CodexPool));
-    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    const pool = vi.spyOn(codexServer, 'CodexPool');
     try {
       const test = acc.testAccount(key.id);
       expect(purge.accountUseCount(db, key, 'operation')).toBe(1);
-      expect((await test).ok).toBe(true);
-      expect(run).toHaveBeenCalledTimes(1);
-      expect(fs.existsSync(file)).toBe(false);
       if (disabled) {
-        expect(purge.accountUseCount(db, key, 'operation')).toBe(1);
-        expect(purge.accountUseCount(db, key, 'collection')).toBe(0);
         expect(purge.acquireAccountUse(db, key, 'collection')).toBeNull();
         await expect(peer.remove(key.id, { force: true })).rejects.toMatchObject({ status: 409 });
-      } else {
-        expect(purge.accountUseCount(db, key, 'operation')).toBe(0);
-        expect(purge.accountUseCount(db, key, 'collection')).toBe(1);
-        await acc.remove(key.id);
       }
-      fs.writeFileSync(file, '{}');
-      await vi.advanceTimersByTimeAsync(9999);
-      expect(purge.accountUseCount(db, key)).toBe(1);
-      await vi.advanceTimersByTimeAsync(1);
+      release();
+      expect((await test).ok).toBe(true);
+      expect(runTest).toHaveBeenCalledTimes(1);
+      expect(pool).not.toHaveBeenCalled();
       expect(purge.accountUseCount(db, key)).toBe(0);
-      expect(fs.existsSync(file)).toBe(!disabled);
-      if (disabled) await peer.remove(key.id);
+      await peer.remove(key.id);
       expect(db.get(key)?.removedAt).toBeTypeOf('number');
     } finally {
+      release();
       peer.dispose();
-      await vi.advanceTimersByTimeAsync(10000);
-      vi.useRealTimers();
       pool.mockRestore();
       acc.dispose();
     }

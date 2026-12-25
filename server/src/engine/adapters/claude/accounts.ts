@@ -5,6 +5,7 @@ import { apiSettingsEnv, applyApiEnv, readApiConfigAsync, withEffectiveModels, t
 import { isIsolatedDir } from '../../../accounts/isolated.js';
 import { baseClaudeHome, encodeCwd, isSafeId } from '../../../paths.js';
 import { EngineFault, fault, type AccountSite, type Placement, type SandboxMount } from '../../contract.js';
+import { isTesting } from '../../runtime/diagnostic.js';
 import { resolveCli } from './cli.js';
 
 const storage = '/storage';
@@ -114,7 +115,9 @@ export class AccountSites {
     if (entry.kiro?.vm) throw fault('ACCOUNT_UNAVAILABLE', '这个账号只能用于 Kiro');
     const dir = this.o.accounts.dirFor(id);
     const state = this.info(entry).state;
-    if (dir === undefined || state === 'disabled' || state !== 'ready' && !this.loggingIn.has(id)) {
+    const loggedIn = entry.loggedIn && entry.codebuddy?.loggedIn !== false;
+    const testing = state === 'disabled' && loggedIn && isTesting('claude', id);
+    if (dir === undefined || (!testing && (state === 'disabled' || state !== 'ready' && !this.loggingIn.has(id)))) {
       throw fault('ACCOUNT_UNAVAILABLE', 'Claude 账号不可用');
     }
     const home = dir ?? this.base;

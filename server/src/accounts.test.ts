@@ -220,7 +220,7 @@ function makeAccounts(opts: { running?: number | Record<string, number>; extraDe
     resolveClaude: () => 'fake-claude',
     fetchUsage: async () => null,
     fetchCliModels: async () => null,
-    spawnTest: () => { throw new Error('未注入诊断模拟进程'); },
+    runTest: async () => { throw new Error('未注入诊断模拟进程'); },
     spawnLogin: (e) => {
       env = e;
       proc = new FakeProc();
@@ -281,9 +281,9 @@ describe('Accounts', () => {
 
   it('重置探测开关立即提交目标增量，同毫秒自动状态单调且不改实测时间，旧回执按需生成一次', async () => {
     let now = 1000;
-    const spawnTest = vi.fn(() => { throw new Error('private-error'); });
+    const runTest = vi.fn(async () => { throw new Error('private-error'); });
     const a = makeAccounts({ extraDeps: {
-      now: () => now, spawnTest, onChanged: () => { throw new Error('private-listener'); },
+      now: () => now, runTest, onChanged: () => { throw new Error('private-listener'); },
     } });
     const { accounts, store } = a;
     const { id, dir } = addAccount(a, 'first', 'First');
@@ -330,7 +330,7 @@ describe('Accounts', () => {
     expect(accounts.runResetProbe(id).state).toBe('sending');
     expect(observation().resetProbe).toMatchObject({ enabled: false, state: 'sending' });
     await vi.waitFor(() => expect(observation().resetProbe?.state).toBe('idle'));
-    expect(spawnTest).toHaveBeenCalledTimes(2);
+    expect(runTest).toHaveBeenCalledTimes(2);
     expect(commits.every(keys => keys.length === 1 && keys[0] === 'claude:' + id)).toBe(true);
     unsubscribe();
     expect(list).not.toHaveBeenCalled();
@@ -371,8 +371,8 @@ describe('Accounts', () => {
   it('重置探测等待窗口期间代次失效，不再发测试或覆盖新代状态', async () => {
     let finish!: () => void;
     const fetchUsage = vi.fn(() => new Promise<null>(resolve => { finish = () => resolve(null); }));
-    const spawnTest = vi.fn(() => { throw new Error('意外启动'); });
-    const a = makeAccounts({ extraDeps: { fetchUsage, spawnTest } });
+    const runTest = vi.fn(async () => { throw new Error('意外启动'); });
+    const a = makeAccounts({ extraDeps: { fetchUsage, runTest } });
     const { id } = addAccount(a, 'probe', 'Probe');
     a.accounts.setResetProbe(id, true);
     expect(fetchUsage).toHaveBeenCalledTimes(1);
@@ -382,7 +382,7 @@ describe('Accounts', () => {
     const revision = a.store.accountDb.revision;
     finish();
     await new Promise<void>(resolve => setImmediate(resolve));
-    expect(spawnTest).not.toHaveBeenCalled();
+    expect(runTest).not.toHaveBeenCalled();
     expect(a.store.accountDb.revision).toBe(revision);
     const key = { family: 'claude' as const, id };
     expect(a.store.accountDb.get(key)?.observation?.resetProbe).toMatchObject({ enabled: false, state: 'idle' });
@@ -430,9 +430,9 @@ describe('Accounts', () => {
     let fire!: () => void;
     const setTimer = vi.fn((fn: () => void) => { fire = fn; return 1; });
     const clearTimer = vi.fn();
-    const spawnTest = vi.fn(() => { throw new Error('意外启动'); });
+    const runTest = vi.fn(async () => { throw new Error('意外启动'); });
     const a = makeAccounts({ extraDeps: {
-      now: () => ++now, setTimer, clearTimer, spawnTest,
+      now: () => ++now, setTimer, clearTimer, runTest,
       fetchUsage: async () => ({ at: now, limits: [{ kind: 'session', percent: 1, severity: 'normal', resetsAt: now + 100000 }] }),
     } });
     await vi.waitFor(() => expect(setTimer).toHaveBeenCalledTimes(1));
@@ -449,7 +449,7 @@ describe('Accounts', () => {
     a.store.closeAccounts();
     fire();
     await new Promise<void>(resolve => setImmediate(resolve));
-    expect(spawnTest).not.toHaveBeenCalled();
+    expect(runTest).not.toHaveBeenCalled();
   });
 
   it('旧官方空地址用 null 查重，显式官方域名独立，省略地址只可用于编辑', async () => {
@@ -909,12 +909,8 @@ describe('Accounts', () => {
 
   it('不能从本机联网时：测试、重置探测、重新登录和拉模型都报原因且不发请求，新增账号不受影响', async () => {
     let blocked: string | undefined;
-    const spawnTest = vi.fn(() => {
-      const proc = new FakeProc();
-      queueMicrotask(() => proc.stdout.write(JSON.stringify({ type: 'result', result: 'ok' }) + '\n'));
-      return proc as unknown as ChildProcess;
-    });
-    const a = makeAccounts({ extraDeps: { spawnTest, hostBlocked: () => blocked } });
+    const runTest = vi.fn(async () => ({ ok: true, model: 'claude-haiku-4-5', ms: 10, reply: 'ok' }));
+    const a = makeAccounts({ extraDeps: { runTest, hostBlocked: () => blocked } });
     const { id } = addAccount(a, 'gate-1', 'Gate');
     const api = await a.accounts.saveApi({ baseUrl: 'https://proxy.test', apiKey: 'mock-key' });
     const request = vi.fn(async () => Response.json({ data: [{ id: 'm1' }] }));
@@ -929,7 +925,7 @@ describe('Accounts', () => {
     a.accounts.setResetProbe(id, false);
     expect(() => a.accounts.startLogin({ accountId: id })).toThrow(blocked);
     expect(a.proc()).toBe(login);
-    expect(spawnTest).not.toHaveBeenCalled();
+    expect(runTest).not.toHaveBeenCalled();
     expect(request).not.toHaveBeenCalled();
     addAccount(a, 'gate-2', 'Other');
     expect(await a.accounts.modelList({ baseUrl: 'https://proxy.test', apiKey: 'mock-key' })).toMatchObject({ models: ['m1'] });
@@ -944,11 +940,7 @@ describe('Accounts', () => {
       now: () => ++at,
       resolveClaude: () => 'fake-claude',
       fetchCliModels: async () => null, fetchUsage: async () => null,
-      spawnTest: () => {
-        const proc = new FakeProc();
-        queueMicrotask(() => proc.stdout.write(JSON.stringify({ type: 'result', result: 'private-reply' }) + '\n'));
-        return proc as unknown as ChildProcess;
-      },
+      runTest: async () => ({ ok: true, model: 'claude-haiku-4-5', ms: 10, reply: 'private-reply' }),
     } });
     const { id, dir } = addAccount(a, 'verified', 'Verified');
     const row = () => a.store.accountDb.get({ family: 'claude', id })!;
@@ -1148,13 +1140,14 @@ describe('Accounts', () => {
     expect(a.store.accountDb.get({ family: 'claude', id })?.generation).toBe(2);
   });
 
-  it('停用账号只允许手动诊断，跨经理占用覆盖网络以及提前返回后的子进程关闭', async () => {
-    const p = new FakeProc();
-    p.kill = () => true;
-    const spawnTest = vi.fn(() => p as unknown as ChildProcess);
+  it('停用账号只允许手动诊断，跨经理占用覆盖网络以及测试过程', async () => {
+    let finishTest!: () => void;
+    const runTest = vi.fn(() => new Promise<{ ok: boolean; model: string; ms: number; reply: string }>(resolve => {
+      finishTest = () => resolve({ ok: true, model: 'claude-haiku-4-5', ms: 10, reply: 'ok' });
+    }));
     let finish!: () => void;
     const fetchUsage = vi.fn(() => new Promise<null>(resolve => { finish = () => resolve(null); }));
-    const a = makeAccounts({ extraDeps: { spawnTest, fetchUsage } });
+    const a = makeAccounts({ extraDeps: { runTest, fetchUsage } });
     const { id } = addAccount(a, 'diag', 'Diag');
     const key = { family: 'claude' as const, id };
     a.store.setAccountDisabled('claude', id, true);
@@ -1163,17 +1156,14 @@ describe('Accounts', () => {
     expect(acquireAccountUse(db, key)).toBeNull();
     const test = a.accounts.testAccount(id);
     const duplicate = a.accounts.testAccount(id);
-    await vi.waitFor(() => expect(spawnTest).toHaveBeenCalledTimes(1));
+    await vi.waitFor(() => expect(runTest).toHaveBeenCalledTimes(1));
     expect(accountUseCount(db, key, 'operation')).toBe(1);
-    p.stdout.write(JSON.stringify({ type: 'result', result: 'ok' }) + '\n');
+    finishTest();
     await vi.waitFor(() => expect(fetchUsage).toHaveBeenCalledTimes(1));
     await expect(b.accounts.remove(id)).rejects.toMatchObject({ status: 409 });
     finish();
     expect((await test).ok).toBe(true);
     expect((await duplicate).ok).toBe(true);
-    await expect(b.accounts.remove(id, { force: true })).rejects.toMatchObject({ status: 409 });
-    p.exit(0);
-    await Promise.resolve();
     expect(accountUseCount(db, key)).toBe(0);
     b.store.setAccountDisabled('claude', id, false);
     const collection = acquireAccountUse(db, key, 'collection')!;
@@ -1185,70 +1175,10 @@ describe('Accounts', () => {
     expect(accountUseCount(db, key)).toBe(0);
   });
 
-  it.each([
-    { status: 401, code: 'authentication_failed', expected: '上游拒绝请求（HTTP 401 authentication_failed）' },
-    { status: 401, code: 'authentication_failed\nprivate-detail', expected: '上游拒绝请求（HTTP 401）' },
-    { status: 403, code: 'arbitrary_private_code', expected: '上游拒绝请求（HTTP 403）' },
-    { status: 400, code: { message: 'private-detail' }, expected: '上游拒绝请求（HTTP 400）' },
-    { status: [401], code: 'authentication_failed', expected: 'Claude 连通性测试失败' },
-    { status: 401.5, code: 'authentication_failed', expected: 'Claude 连通性测试失败' },
-    { status: 999, code: 'private-detail', expected: 'Claude 连通性测试失败' },
-  ])('Claude 重试诊断仅保留合法 HTTP 状态和已知错误码 %#', async ({ status, code, expected }) => {
-    const p = new FakeProc();
-    const a = makeAccounts({ extraDeps: {
-      spawnTest: () => p as unknown as ChildProcess,
-      fetchCliModels: async () => ({ cli: '1', models: [{ value: 'claude-haiku-4-5', displayName: 'Haiku', description: '' }] }),
-    } });
-    const { id } = addAccount(a, 'diag', 'Diag');
-    const detail = 'private-detail https://example.test/private /private/path';
-    p.stdin.once('data', () => {
-      p.stderr.write(detail);
-      p.stdout.write(JSON.stringify({ type: 'system', subtype: 'init', model: '<synthetic>' }) + '\n');
-      p.stdout.write(JSON.stringify({
-        type: 'system', subtype: 'api_retry', error_status: status, error: code, message: detail, model: detail,
-      }) + '\n');
-      // 无效状态不能触发拒绝分支，后续错误响应也不能冒充安全诊断。
-      if (p.exitCode === null) p.stdout.write(JSON.stringify({
-        type: 'result', is_error: true, result: '上游拒绝请求（HTTP 401 authentication_failed）',
-      }) + '\n');
-    });
-    const result = await a.accounts.testAccount(id);
-    expect(result).toEqual({ ok: false, model: 'claude-haiku-4-5', ms: expect.any(Number), error: expected });
-    const row = a.store.accountDb.get({ family: 'claude', id });
-    expect(JSON.stringify([row?.observation, a.accounts.list()])).not.toMatch(/private-detail|example\.test|arbitrary_private_code/);
-    expect(accountUseCount(a.store.accountDb, { family: 'claude', id })).toBe(0);
-  });
-
-  it.each([429, 503])('Claude 重试诊断等待 HTTP %i，超时只保留状态码', async status => {
-    const p = new FakeProc();
-    const a = makeAccounts({ extraDeps: {
-      spawnTest: () => p as unknown as ChildProcess,
-      testTimeoutMs: 20,
-    } });
-    const { id } = addAccount(a, 'diag', 'Diag');
-    p.stdin.once('data', () => {
-      p.stdout.write(JSON.stringify({
-        type: 'system', subtype: 'api_retry', error_status: status, error: 'private-detail',
-      }) + '\n');
-    });
-    const result = await a.accounts.testAccount(id);
-    expect(result).toMatchObject({ ok: false, error: `上游重试超时（HTTP ${status}）` });
-    expect(accountUseCount(a.store.accountDb, { family: 'claude', id })).toBe(0);
-  });
-
-  it('Claude 重试诊断不把进程错误信息当作上游错误码', async () => {
-    const p = new FakeProc();
-    const a = makeAccounts({ extraDeps: { spawnTest: () => p as unknown as ChildProcess } });
-    const { id } = addAccount(a, 'diag', 'Diag');
-    p.stdin.once('data', () => p.emit('error', new Error('HTTP 401 authentication_failed private-detail')));
-    const result = await a.accounts.testAccount(id);
-    expect(result).toMatchObject({ ok: false, error: 'Claude 连通性测试失败' });
-    expect(accountUseCount(a.store.accountDb, { family: 'claude', id })).toBe(0);
-  });
-
   it('诊断早期失败释放占用，旧代次测试结束不发布原错或回写新观测', async () => {
-    const p = new FakeProc();
-    const a = makeAccounts({ extraDeps: { spawnTest: () => p as unknown as ChildProcess } });
+    let rejectTest!: (e: Error) => void;
+    const runTest = vi.fn(() => new Promise<never>((_r, reject) => { rejectTest = reject; }));
+    const a = makeAccounts({ extraDeps: { runTest } });
     const { id, dir } = addAccount(a, 'diag', 'Diag');
     const key = { family: 'claude' as const, id };
     const db = a.store.accountDb;
@@ -1257,10 +1187,9 @@ describe('Accounts', () => {
     expect(accountUseCount(db, key)).toBe(0);
     loginFiles(dir, 'diag', 'Diag');
     const pending = a.accounts.testAccount(id);
-    await vi.waitFor(() => expect(p.written).toBeTruthy());
+    await vi.waitFor(() => expect(runTest).toHaveBeenCalledTimes(1));
     db.write([{ op: 'invalidate', key }]);
-    p.stderr.write('private-error');
-    p.exit(1);
+    rejectTest(new Error('private-error'));
     expect((await pending).error).toBe('Claude 连通性测试失败');
     expect(db.get(key)?.observation?.lastTest).toBeUndefined();
     expect(accountUseCount(db, key)).toBe(0);

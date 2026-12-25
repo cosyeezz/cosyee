@@ -9,7 +9,6 @@
 // 登录态：凭据文件里有令牌 / API Key；后台再用 users/current、get_user_summary（开放平台账号）或 /user/balance（API Key）
 // 确认有效并读余额（都不调用模型），仅持久化白名单观测。401 / 40003 = 凭据失效。
 // 判重：开放平台账号用平台用户 id 的哈希，API Key 用 key（+ Base URL）的哈希；账号库里只存哈希。
-import { spawn } from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import http from 'node:http';
@@ -17,11 +16,7 @@ import type { AddressInfo } from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 import type { AccountDedupeResult, AccountLastTest, AccountLogin, AccountTestResult, DshAccountEntry, DshAccountList, DshLoginMethod, DshQuota } from '@cosyee/shared';
-import { AcpPool } from '../delegate/acpPool.js';
 import { readDshVersion, resolveDsh } from '../delegate/dsh.js';
-import { dshAcpFlavor } from '../delegate/dshAcp.js';
-import { rejectPermissionResult } from '../translate/acpRunner.js';
-import type { Json } from '../transcript.js';
 import { dshAccountsRoot, pathKey } from '../paths.js';
 import { ACCOUNT_ID_RE, HttpError, effectiveDefaultAccount, type StateStore, type StoredAccount } from '../workspaces.js';
 import { ensureDshHome } from './dsh-env.js';
@@ -48,12 +43,8 @@ import {
 import { accountUseCount, acquireAccountDiagnosticUse, acquireAccountUse, assertAccountAvailable, type AccountUseLease } from './account-purge.js';
 import { AuthFileRollbackError, lstat, mkdirPrivate, replaceAuthFiles, cleanupEmptyAccountDirs, safeRemoveAccountDir } from './fs.js';
 import {
-  TEST_PROMPT,
-  TEST_REPLY_MAX,
   TEST_TIMEOUT_MS,
   cleanupDshSessionFile,
-  cleanupSessionSoon,
-  pickDshTestModel,
   toLastTest,
 } from './reset-probe.js';
 
@@ -1233,11 +1224,10 @@ export class DshAccounts {
       use?.release();
       return Promise.reject(new HttpError(409, '该账号暂不可用'));
     }
-    const pending: Promise<void>[] = [];
     const p = (async () => {
       if (!this.isLoggedIn(a)) throw new HttpError(400, '该账号还没有登录');
       const ref: DshAccountRef = { id: a.id, dir: a.dir, label: a.label || this.cache.get(a.id)?.contact || undefined };
-      return this.execTestAccount(binPath, ref, pending);
+      return this.execTestAccount(binPath, ref);
     })()
       .then((res) => {
         if (!this.disposed && this.db.get(key)?.generation === generation) {
@@ -1250,96 +1240,29 @@ export class DshAccounts {
       })
       .finally(() => {
         if (this.testing.get(id) === p) this.testing.delete(id);
-        // 测试结果可以先返回，所有子进程关闭、会话补清结束后才归还目录。
-        if (pending.length) void Promise.allSettled(pending).then(() => use.release());
-        else use.release();
+        use.release();
       });
     this.testing.set(id, p);
     return p;
   }
 
-  private async execTestAccount(binPath: string, ref: DshAccountRef, pending: Promise<void>[]): Promise<AccountTestResult> {
+  private async execTestAccount(binPath: string, ref: DshAccountRef): Promise<AccountTestResult> {
     const startMs = this.now();
+    if (!this.deps.runTest) {
+      return { ok: false, model: '', ms: Math.max(0, this.now() - startMs), error: '账号连通性测试不可用' };
+    }
     const ac = new AbortController();
     const timer = setTimeout(() => ac.abort(), this.testTimeoutMs);
     timer.unref?.();
-
-    if (this.deps.runTest) {
-      try {
-        const res = await this.deps.runTest({ binPath, account: ref, signal: ac.signal });
-        if (res.sessionId && ref.dir) cleanupDshSessionFile(ref.dir, res.sessionId);
-        const { sessionId: _s, ...out } = res;
-        return out;
-      } catch {
-        return {
-          ok: false,
-          model: '',
-          ms: Math.max(0, this.now() - startMs),
-          error: ac.signal.aborted
-            ? `测试超时（${Math.round(this.testTimeoutMs / 1000)}s）`
-            : '账号连通性测试失败',
-        };
-      } finally {
-        clearTimeout(timer);
-      }
-    }
-
-    const testFlavor = {
-      ...dshAcpFlavor,
-      handlePermissionRequest: (params: Json) => rejectPermissionResult(params),
-      preparePromptText: (text: string) => text,
-    };
-    const pool = new AcpPool({
-      flavor: testFlavor,
-      spawn: new Proxy(spawn, {
-        apply(start, _receiver, args: Parameters<typeof spawn>) {
-          const child = start(...args);
-          pending.push(new Promise<void>((done) => child.once('close', () => done())));
-          return child;
-        },
-      }),
-    });
-    const cwd = os.tmpdir();
-    let sid: string | undefined;
-    let chosenModel = '';
-    let actualModel = '';
-    let replyText = '';
     try {
-      let modelList = null;
-      try {
-        modelList = await pool.models({ binPath, cwd, account: ref, signal: ac.signal });
-      } catch {
-        modelList = null;
-      }
-      const picked = pickDshTestModel(modelList);
-      chosenModel = picked.model ?? '';
-      const runRes = await pool.run({
-        binPath,
-        account: ref,
-        cwd,
-        prompt: TEST_PROMPT,
-        defaults: { model: picked.model, effort: picked.effort },
-        signal: ac.signal,
-        onSession: (s) => { sid = s; },
-        onModel: (m) => { actualModel = m.model; },
-        onUpdate: (u) => {
-          if (u?.sessionUpdate === 'agent_message_chunk' && u.content?.type === 'text' && typeof u.content.text === 'string') {
-            replyText += u.content.text;
-          }
-        },
-      });
-      const rawReply = (replyText || runRes.response || '').trim();
-      const reply = rawReply ? rawReply.slice(0, TEST_REPLY_MAX) : undefined;
-      return {
-        ok: true,
-        model: actualModel || chosenModel,
-        ms: Math.max(0, this.now() - startMs),
-        ...(reply ? { reply } : {}),
-      };
+      const res = await this.deps.runTest({ binPath, account: ref, signal: ac.signal });
+      if (res.sessionId && ref.dir) cleanupDshSessionFile(ref.dir, res.sessionId);
+      const { sessionId: _s, ...out } = res;
+      return out;
     } catch {
       return {
         ok: false,
-        model: actualModel || chosenModel,
+        model: '',
         ms: Math.max(0, this.now() - startMs),
         error: ac.signal.aborted
           ? `测试超时（${Math.round(this.testTimeoutMs / 1000)}s）`
@@ -1347,22 +1270,6 @@ export class DshAccounts {
       };
     } finally {
       clearTimeout(timer);
-      if (sid) pool.forgetSession(ref.id, sid);
-      pool.dispose(true);
-      if (sid && ref.dir) {
-        const dir = ref.dir, s = sid;
-        pending.push(new Promise<void>((done) => {
-          const delays = [1000, 3000, 10000];
-          let remaining = delays.length + 1;
-          cleanupSessionSoon(() => {
-            try {
-              return cleanupDshSessionFile(dir, s);
-            } finally {
-              if (--remaining === 0) done();
-            }
-          }, delays);
-        }));
-      }
     }
   }
 

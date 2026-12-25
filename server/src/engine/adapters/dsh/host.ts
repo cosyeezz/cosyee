@@ -33,7 +33,7 @@ export function createDshHost(o: DshHostOptions): AdapterOptions {
     machine: o.machine,
     async accounts(): Promise<Account[]> {
       return o.accounts.list({ probe: false }).list.map(a => {
-        const home = o.accounts.accountFor(a.id)?.dir;
+        const home = a.loggedIn === false ? '' : o.accounts.accountFor(a.id)?.dir;
         const state: EngineAccountInfo['state'] = a.disabled ? 'disabled'
           : a.loggedIn === null ? 'unknown'
             : a.loggedIn && home ? 'ready' : 'auth-required';

@@ -3,6 +3,7 @@ import path from 'node:path';
 import { REQUIRED_CAPS, type AccountRef, type CapabilityId, type EngineAccountInfo, type OptionalCap, type QuotaWindow } from '@cosyee/shared';
 import { fault, type AccountSite, type AdoptedSession, type DriverProcess, type EngineAdapter, type GuestInstall } from '../../contract.js';
 import { accountReady } from '../../runtime/ready.js';
+import { isTesting } from '../../runtime/diagnostic.js';
 import { migrateHistory } from './migrate.js';
 import type { Cli, Family } from './rpc.js';
 
@@ -62,8 +63,8 @@ export function adapter(type: Family, label: string, optional: OptionalCap[], o:
   async function account(id: string, login = false) {
     const a = (await o.accounts()).find(a => a.id === id);
     if (!a) throw fault('ACCOUNT_NOT_FOUND', '找不到指定账号');
-    // 登录命令要在账号自己的沙箱里运行，所以还没登录的虚拟机账号也能取到位置
-    if (a.state !== 'ready' && !(login && a.vm && a.state === 'auth-required')) {
+    // 登录命令要在账号自己的沙箱里运行，所以还没登录的虚拟机账号也能取到位置；测试链中允许停用账号
+    if (a.state !== 'ready' && !(login && a.vm && a.state === 'auth-required') && !(a.state === 'disabled' && isTesting(type, id))) {
       throw accountReady({ type, accountId: id }, a) ?? fault('ACCOUNT_UNAVAILABLE', '指定账号不可用');
     }
     if (!path.isAbsolute(a.home)) throw fault('ACCOUNT_UNAVAILABLE', '账号目录无效');

@@ -2,6 +2,7 @@
 import type { AgyAccounts } from '../../../accounts/agy.js';
 import { isFile } from '../../../claude/bin.js';
 import { resolveAgy } from '../../../delegate/agy.js';
+import { isTesting } from '../../runtime/diagnostic.js';
 import type { HostOptions } from '../codex/common/host.js';
 import type { Cli } from '../codex/common/rpc.js';
 
@@ -34,7 +35,7 @@ export function createAgyHost(o: AgyHostOptions): HostOptions {
     accounts: {
       list,
       accountFor(id) {
-        if (list().list.find(a => a.id === id)?.disabled) return null;
+        if (list().list.find(a => a.id === id)?.disabled && !isTesting('agy', id)) return null;
         const dir = o.accounts.accountFor(id)?.dir;
         return dir ? { dir } : null;
       },

@@ -488,7 +488,7 @@ export interface DriverSession {
 export interface EngineDriver {
   probe(): Promise<DriverProbe>;
   models(account: DriverAccount, o?: { fresh?: boolean }): Promise<EngineModel[]>;
-  quota?(account: DriverAccount): Promise<QuotaWindow[] | null>;
+  quota?(account: DriverAccount, o?: { fresh?: boolean }): Promise<QuotaWindow[] | null>;
   /** 引擎私有的只读账号/限额探测（如 Codex 原始登录态与多组限额） */
   inspect?(account: DriverAccount, op: string): Promise<unknown>;
   /** 没有会话时列工具和 MCP；不得调用模型 */

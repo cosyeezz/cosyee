@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os';
 import { afterEach, describe, expect, it, onTestFinished, vi } from 'vitest';
 import { isolatedAccountsRoot } from '../accounts/isolated.js';
 import { EngineFault } from '../engine/contract.js';
-import { createEngineRunnerFactory, runVmAccountTest } from '../engine/host/oneshotRunner.js';
+import { createEngineRunnerFactory, runAccountTest } from '../engine/host/oneshotRunner.js';
 import { createKit } from '../engine/host/oneshotTestKit.js';
 import { runAuxiliaryText } from './auxiliaryText.js';
 import { createClaudeRunner } from './claudeRunner.js';
@@ -156,7 +156,7 @@ describe('独立 Claude 账号：翻译启动拦截与虚拟机连通性测试',
     expect(spawn).not.toHaveBeenCalled();
   });
 
-  it('runVmAccountTest：未绑节点 / 虚拟机未运行直接返回中文失败，运行中复用虚拟机一次性文本链路', async () => {
+  it('runAccountTest：未绑节点 / 虚拟机未运行直接返回中文失败，运行中复用虚拟机一次性文本链路', async () => {
     const kit = createKit([{ type: 'claude', accounts: [{ id: 'iso1' }] }]);
     onTestFinished(() => kit.dispose());
     kit.plan('claude', 'iso1', ctx => {
@@ -172,9 +172,9 @@ describe('独立 Claude 账号：翻译启动拦截与虚拟机连通性测试',
       cliInstalled: () => true,
     }));
 
-    // 未绑节点
-    const unbound = await runVmAccountTest({
-      namespaceOf: () => null,
+    // 未绑节点（虚拟机模式下返回空串）
+    const unbound = await runAccountTest({
+      namespaceOf: () => '',
       vmRunning: async () => true,
       factory,
     }, { type: 'claude', id: 'iso1', model: 'haiku', prompt: 'Reply OK', timeoutMs: 5000 });
@@ -183,7 +183,7 @@ describe('独立 Claude 账号：翻译启动拦截与虚拟机连通性测试',
     expect(factory).not.toHaveBeenCalled();
 
     // 虚拟机未运行
-    const stopped = await runVmAccountTest({
+    const stopped = await runAccountTest({
       namespaceOf: () => 'ns-1',
       vmRunning: async () => false,
       factory,
@@ -193,7 +193,7 @@ describe('独立 Claude 账号：翻译启动拦截与虚拟机连通性测试',
     expect(factory).not.toHaveBeenCalled();
 
     // 虚拟机运行中：走引擎一次性链路并返回成功
-    const ok = await runVmAccountTest({
+    const ok = await runAccountTest({
       namespaceOf: () => 'ns-1',
       vmRunning: async () => true,
       factory,

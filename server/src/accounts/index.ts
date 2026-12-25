@@ -13,10 +13,9 @@ import path from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 import type { AccountDedupeResult, AccountEntry, AccountKiroInfo, AccountLastTest, AccountList, AccountLogin, AccountModelMapInfo, AccountTestResult, ApiModelListing, ApiModelMap, ModelMapOptions, ResetProbeStatus, UsageInfo } from '@cosyee/shared';
 import { nameFromOauth, planLabel, readClaudeJson, readClaudeJsonAsync } from '../account.js';
-import { apiFlagEnv, claudeEnv, findClaude, removePrivateSettings, resolveClaude, spawnSpec, writePrivateSettings, watchProxyChild } from '../claude/bin.js';
+import { claudeEnv, findClaude, resolveClaude, spawnSpec, watchProxyChild } from '../claude/bin.js';
 import { fetchCliModels, type FetchedModels } from '../cliModels.js';
 import { accountsRoot, baseClaudeHome, claudeJsonPath, pathKey, setActiveConfigDir } from '../paths.js';
-import { LineSplitter, parseLine } from '../transcript.js';
 import { fetchUsage } from '../usage.js';
 import { ACCOUNT_ID_RE, HttpError, effectiveDefaultAccount, type StateStore, type StoredAccount } from '../workspaces.js';
 import { API_FILE, type ApiConfig, type ApiGroupMaps, apiHost, apiInfo, effectiveApiTag, isLegacyKiro, isVmKiro, joinApiConfig, kiroEmail, type KiroVmMeta, normalizeApiKey, normalizeApiTag, normalizeBaseUrl, normalizeModelMap, readApiConfig, readApiConfigAsync, followsGroupModels, vmKiroLoggedIn, withEffectiveModels, writeApiConfig } from './api-config.js';
@@ -34,7 +33,6 @@ import { SNAPSHOT_FILE, syncMcp } from './mcp-sync.js';
 import {
   ResetProbeScheduler,
   TEST_PROMPT,
-  TEST_REPLY_MAX,
   TEST_TIMEOUT_MS,
   claudeUsageToSnapshot,
   pickClaudeTestModel,
@@ -149,8 +147,8 @@ export interface AccountsDeps {
   subagentSpace?: SubagentSpaceOptions;
   /** 测试替换：解析 claude 可执行文件路径（未安装返回 null） */
   resolveClaude?: () => string | null;
-  /** 测试替换：启动连通性测试进程 */
-  spawnTest?: (command: string, args: string[], env: NodeJS.ProcessEnv, cwd: string) => ChildProcess;
+  /** 连通性测试入口（统一走新引擎一次性会话） */
+  runTest?: (opts: { id: string; model: string | null; prompt: string; timeoutMs: number }) => Promise<AccountTestResult>;
   /** 测试替换：读取订阅额度 */
   fetchUsage?: (dir?: string | null) => Promise<UsageInfo | null>;
   /** 测试替换：读取 CLI 模型列表 */
@@ -618,7 +616,6 @@ export class Accounts {
   private readonly testing = new Map<string, Promise<AccountTestResult & { usage?: UsageInfo | null }>>();
   private readonly lastTests = new Map<string, AccountLastTest>();
   private readonly usageCache = new Map<string, UsageInfo>();
-  private readonly activeTests = new Set<ChildProcess>();
   private readonly now: () => number;
   private readonly resolveClaudeFn: () => string | null;
   private readonly fetchUsageFn: (dir?: string | null) => Promise<UsageInfo | null>;
@@ -2554,14 +2551,10 @@ export class Accounts {
     } catch { /* 留着也无害 */ }
   }
 
-  /** 服务关闭时：结束进行中的登录与测试进程，停止重置探测调度 */
+  /** 服务关闭时：结束进行中的登录进程，停止重置探测调度 */
   dispose(): void {
     this.disposed = true;
     this.resetProbe.dispose();
-    for (const p of [...this.activeTests]) {
-      killTree(p);
-    }
-    this.activeTests.clear();
     if (this.login) this.stopLogin(this.login, '服务已关闭');
   }
 
@@ -2606,7 +2599,6 @@ export class Accounts {
     const lease = manual ? acquireAccountDiagnosticUse(this.db, key) : acquireAccountUse(this.db, key);
     if (!lease) throw new HttpError(409, '账号状态已变化');
 
-    let closed: Promise<void> | undefined;
     const run = async () => {
       if (!this.current(id, row.generation)) throw new HttpError(409, '账号状态已变化');
       const dir = id === DEFAULT_ID ? null : row.dir;
@@ -2629,15 +2621,13 @@ export class Accounts {
           : { ok: false, model: '', ms: 0, error: '虚拟机不可用，无法测试该账号' };
       } else if (isIsolatedDir(dir, 'claude')) {
         const chosenModel = pickClaudeTestModel({ cliModels: null, apiMap: apiCfg?.models ?? null, isSubscription: !apiCfg });
-        res = this.deps.vmTestAccount
-          ? await this.deps.vmTestAccount({ id, model: chosenModel, prompt: TEST_PROMPT, timeoutMs: this.testTimeoutMs })
+        const testFn = this.deps.vmTestAccount ?? this.deps.runTest;
+        res = testFn
+          ? await testFn({ id, model: chosenModel, prompt: TEST_PROMPT, timeoutMs: this.testTimeoutMs })
           : { ok: false, model: chosenModel ?? '', ms: 0, error: '虚拟机不可用，无法测试该账号' };
       } else {
-        const claudePath = this.resolveClaudeFn();
-        if (!claudePath) throw new HttpError(503, '没有安装 Claude CLI');
-        res = await this.execTestAccount(claudePath, id, dir, apiCfg, row.generation, proc => {
-          closed = new Promise<void>(resolve => proc.once('close', () => resolve()));
-        });
+        if (!this.resolveClaudeFn()) throw new HttpError(503, '没有安装 Claude CLI');
+        res = await this.execTestAccount(id, dir, apiCfg, row.generation);
       }
       if (this.current(id, row.generation)) {
         const at = this.now();
@@ -2653,29 +2643,22 @@ export class Accounts {
       }
       return res;
     };
-    // CLI 提前返回结果或超时时，仍须等 close。run 还负责等待网络及临时设置清理。
     const p = run().catch(e => {
       if (e instanceof HttpError) throw e;
       throw new HttpError(500, 'Claude 连通性测试失败');
     }).finally(() => {
-      const release = () => {
-        if (this.testing.get(id) === p) this.testing.delete(id);
-        lease.release();
-      };
-      if (closed) void closed.then(release);
-      else release();
+      if (this.testing.get(id) === p) this.testing.delete(id);
+      lease.release();
     });
     this.testing.set(id, p);
     return p;
   }
 
   private async execTestAccount(
-    claudePath: string,
     id: string,
     dir: string | null,
     apiCfg: ApiConfig | null,
     generation: number,
-    onSpawn: (proc: ChildProcess) => void,
   ): Promise<AccountTestResult & { usage?: UsageInfo | null }> {
     const startMs = this.now();
     const isSub = !apiCfg;
@@ -2689,152 +2672,11 @@ export class Accounts {
       }
     }
     const chosenModel = pickClaudeTestModel({ cliModels, apiMap, isSubscription: isSub });
-    // 失败结果只使用本次选择的模型，不回显 CLI 帧中的模型、响应、stderr 或异常文本。
-    const failure = (error = 'Claude 连通性测试失败'): AccountTestResult => ({
-      ok: false, model: chosenModel ?? '', ms: Math.max(0, this.now() - startMs), error,
-    });
-
-    if (proxyPending()) await waitProxyReady();
     if (!this.current(id, generation)) throw new HttpError(409, '账号状态已变化');
-    const env = claudeEnv(dir);
-    const apiEnv = apiFlagEnv(dir);
-    let settingsFile: string | null = null;
-    try {
-      settingsFile = writePrivateSettings(`acct-test-${crypto.randomUUID()}`, {
-        env: {
-          MAX_THINKING_TOKENS: '0',
-          CLAUDE_CODE_DISABLE_CLAUDE_MDS: '1',
-          CLAUDE_CODE_DISABLE_AUTO_MEMORY: '1',
-          ...apiEnv,
-        },
-        alwaysThinkingEnabled: false,
-      });
-    } catch {
-      removePrivateSettings(settingsFile);
-      return failure();
-    }
-
-    const args = [
-      '-p',
-      '--input-format', 'stream-json',
-      '--output-format', 'stream-json',
-      '--verbose',
-      '--no-session-persistence',
-      '--tools', '',
-      '--disable-slash-commands',
-      '--strict-mcp-config',
-      '--setting-sources', 'local',
-    ];
-    if (chosenModel) args.push('--model', chosenModel);
-    if (settingsFile) args.push('--settings', settingsFile);
-    const spec = spawnSpec(claudePath, args);
-    const cwd = os.tmpdir();
-
-    let proc: ChildProcess;
-    try {
-      assertProxyReady();
-      proc = this.deps.spawnTest
-        ? this.deps.spawnTest(spec.command, spec.args, env, cwd)
-        : spawn(spec.command, spec.args, {
-            cwd,
-            env,
-            stdio: ['pipe', 'pipe', 'pipe'],
-            windowsHide: true,
-            windowsVerbatimArguments: spec.verbatim,
-          });
-    } catch {
-      removePrivateSettings(settingsFile);
-      return failure();
-    }
-    onSpawn(proc);
-    watchProxyChild(proc);
-    this.activeTests.add(proc);
-
-    const res = await new Promise<AccountTestResult>((resolve) => {
-      let settled = false;
-      let actualModel = '';
-      let lastRetry: string | undefined;
-      const splitter = new LineSplitter();
-
-      const finish = (r: AccountTestResult) => {
-        if (settled) return;
-        settled = true;
-        clearTimeout(timer);
-        this.activeTests.delete(proc);
-        removePrivateSettings(settingsFile);
-        settingsFile = null;
-        try { proc.stdin?.destroy(); } catch { /* ignore */ }
-        killTree(proc);
-        resolve(r);
-      };
-
-      const timer = setTimeout(
-        () => finish(failure(lastRetry && `上游重试超时（${lastRetry}）`)),
-        this.testTimeoutMs,
-      );
-      timer.unref?.();
-
-      const handleMsg = (msg: Record<string, any>) => {
-        if (settled) return;
-        // CLI 自己合成的提示（额度用尽等）model 是 '<synthetic>'，不当作实际模型
-        const realModel = (m: unknown) => typeof m === 'string' && m && !m.startsWith('<') ? m : '';
-        if (msg.type === 'system' && realModel(msg.model)) actualModel = msg.model;
-        if (msg.type === 'assistant' && realModel(msg.message?.model)) actualModel = msg.message.model;
-        // 上游报错时 CLI 会静默重试直到超时：4xx（限流 429 除外）立即判失败，其余记下原因供超时提示
-        if (msg.type === 'system' && msg.subtype === 'api_retry') {
-          const status = msg.error_status;
-          if (typeof status !== 'number' || !Number.isInteger(status) || status < 400 || status > 599) {
-            lastRetry = undefined;
-            return;
-          }
-          // 只从已知枚举生成常量。未知错误类型仍可显示合法 HTTP 状态。
-          const code = msg.error === 'authentication_failed' ? ' authentication_failed' : '';
-          lastRetry = `HTTP ${status}${code}`;
-          if (status < 500 && status !== 429) finish(failure(`上游拒绝请求（${lastRetry}）`));
-          return;
-        }
-        if (msg.type === 'result') {
-          const isError = msg.is_error === true || (typeof msg.subtype === 'string' && msg.subtype.startsWith('error'));
-          if (isError) {
-            finish(failure());
-          } else {
-            const final = typeof msg.result === 'string' ? msg.result.trim() : '';
-            const ms = Math.max(0, this.now() - startMs);
-            const reply = final ? final.slice(0, TEST_REPLY_MAX) : undefined;
-            finish({
-              ok: true,
-              model: actualModel || chosenModel || '',
-              ms,
-              ...(reply ? { reply } : {}),
-            });
-          }
-        }
-      };
-
-      proc.stdout?.on('data', (d: Buffer | string) => {
-        for (const line of splitter.push(d)) {
-          const msg = parseLine(line);
-          if (msg) handleMsg(msg as Record<string, any>);
-        }
-      });
-      proc.stderr?.resume();
-      proc.stdin?.on('error', () => {});
-      proc.on('error', () => finish(failure()));
-      proc.on('close', () => {
-        for (const line of splitter.flush()) {
-          const msg = parseLine(line);
-          if (msg) handleMsg(msg as Record<string, any>);
-        }
-        if (!settled) finish(failure());
-      });
-
-      const payload = { type: 'user', message: { role: 'user', content: [{ type: 'text', text: TEST_PROMPT }] } };
-      try {
-        proc.stdin?.write(`${JSON.stringify(payload)}\n`);
-      } catch {
-        finish(failure());
-      }
-    });
+    const res: AccountTestResult = this.deps.runTest
+      ? await this.deps.runTest({ id, model: chosenModel, prompt: TEST_PROMPT, timeoutMs: this.testTimeoutMs })
+          .catch(() => ({ ok: false, model: chosenModel ?? '', ms: Math.max(0, this.now() - startMs), error: 'Claude 连通性测试失败' }))
+      : { ok: false, model: chosenModel ?? '', ms: Math.max(0, this.now() - startMs), error: 'Claude 连通性测试失败' };
 
     if (res.ok && isSub && this.current(id, generation)) {
       let usage: UsageInfo | null = null;

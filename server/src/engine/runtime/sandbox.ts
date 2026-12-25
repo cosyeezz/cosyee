@@ -86,7 +86,7 @@ export async function connectSandbox(link: Link, host: HostServices, ref: Accoun
   return { driver: {
     probe: () => call('probe'),
     models: (account, options) => call('models', account, options),
-    quota: (account) => call('quota', account),
+    quota: (account, options) => call('quota', account, options),
     inspect: (account, op) => call('inspect', account, op),
     inventory: (account, options) => call('inventory', account, options),
     release: async (accountId) => { if (link.state !== 'closed') await call('release', accountId); },

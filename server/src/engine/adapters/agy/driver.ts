@@ -914,8 +914,8 @@ export function createAgyDriver(ctx: DriverContext, opts: AgyOptions = {}): Engi
         throw e;
       }
     },
-    async quota(a) {
-      const hit = rates.get(a.accountId);
+    async quota(a, o) {
+      const hit = !o?.fresh ? rates.get(a.accountId) : undefined;
       if (hit && Date.now() - hit.at < 60000) return hit.value;
       const value = readQuota(a);
       rates.set(a.accountId, { at: Date.now(), value });

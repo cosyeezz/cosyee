@@ -825,6 +825,25 @@ export class ClaudeSession implements DriverSession {
 
   private system(msg: Json) {
     if (msg.parent_tool_use_id) return;
+    if (msg.subtype === 'api_retry' && this.spec.kind === 'oneshot' && this.turn && !this.turn.interrupted) {
+      const status = msg.error_status;
+      if (typeof status !== 'number' || !Number.isInteger(status) || status < 400 || status > 599) {
+        this.emit({ kind: 'notice', data: { level: 'info', code: 'api_retry', message: '' } });
+        return;
+      }
+      const code = msg.error === 'authentication_failed' ? ' authentication_failed' : '';
+      const retry = `HTTP ${status}${code}`;
+      if (status < 500 && status !== 429) {
+        this.finish({
+          outcome: 'error',
+          error: fault(status === 401 || status === 403 ? 'AUTH_REQUIRED' : 'ENGINE_UNAVAILABLE', `上游拒绝请求（${retry}）`).error,
+        });
+        void this.cli.stop().catch(() => {});
+      } else {
+        this.emit({ kind: 'notice', data: { level: 'warn', code: 'api_retry', message: retry } });
+      }
+      return;
+    }
     if (msg.subtype === 'status') {
       this.syncCliMode(msg.permissionMode);
       return;

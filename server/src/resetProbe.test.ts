@@ -642,7 +642,7 @@ describe('多账号 testAccount / resetProbe 与 HTTP 路由', () => {
       stop: async () => {},
       onChanged: () => {},
       resolveClaude: () => '/fake/claude',
-      spawnTest: () => new FakeClaudeProc('OK ' + 'a'.repeat(260), 'claude-haiku-4-5') as unknown as ChildProcess,
+      runTest: async () => ({ ok: true, model: 'claude-haiku-4-5', ms: 120, reply: ('OK ' + 'a'.repeat(260)).slice(0, 200) }),
       fetchCliModels: async () => ({ cli: '1', models: [{ value: 'claude-haiku-4-5', displayName: 'Haiku 4.5', description: '' }] }),
       fetchUsage: async () => ({ at: Date.now(), limits: [{ kind: 'session', percent: 1, severity: 'normal', resetsAt: Date.now() + FIVE_HOURS_MS - 600_000 }] }),
     });
@@ -772,30 +772,21 @@ describe('多账号 testAccount / resetProbe 与 HTTP 路由', () => {
       await new Promise<void>((resolve, reject) => server.close(err => err ? reject(err) : resolve()));
     }
   });
-  it('Claude 测试：上游 4xx 重试立即判失败，<synthetic> 不当作实际模型', async () => {
+  it('Claude 测试：透传引擎返回的上游 4xx 失败信息', async () => {
     const store = stores.track(new StateStore(path.join(tmp, 'state.json')));
     await store.load();
-    class RetryProc extends EventEmitter {
-      stdin = new PassThrough();
-      stdout = new PassThrough();
-      stderr = new PassThrough();
-      pid: number | undefined = undefined;
-      constructor() {
-        super();
-        this.stdin.on('data', () => {
-          this.stdout.write(JSON.stringify({ type: 'system', subtype: 'init', model: '<synthetic>' }) + '\n');
-          this.stdout.write(JSON.stringify({ type: 'system', subtype: 'api_retry', attempt: 1, error_status: 401, error: 'authentication_failed' }) + '\n');
-        });
-      }
-      kill() { this.emit('close', null, 'SIGTERM'); return true; }
-    }
     const accounts = new Accounts({
       store,
       running: () => 0,
       stop: async () => {},
       onChanged: () => {},
       resolveClaude: () => '/fake/claude',
-      spawnTest: () => new RetryProc() as unknown as ChildProcess,
+      runTest: async ({ model }) => ({
+        ok: false,
+        model: model ?? '',
+        ms: 15,
+        error: '上游拒绝请求（HTTP 401 authentication_failed）',
+      }),
       fetchCliModels: async () => ({ cli: '1', models: [{ value: 'claude-haiku-4-5', displayName: 'Haiku 4.5', description: '' }] }),
       fetchUsage: async () => null,
     });

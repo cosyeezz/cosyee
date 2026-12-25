@@ -14,8 +14,6 @@ import { isDeepStrictEqual } from 'node:util';
 import type { AccountDedupeResult, AccountLogin, AgyAccountEntry, AgyAccountList, AgyQuota, AgyResetProbeStatus, AgyTestResult } from '@cosyee/shared';
 import { killTree, spawnSpec } from '../claude/bin.js';
 import { resolveAgy } from '../delegate/agy.js';
-import { agyQuotaError, agyUpstreamError } from '../delegate/parse/agy.js';
-import { parseAvailable } from '../delegate/models.js';
 import { agyAccountsRoot, isSessionUuid, pathKey } from '../paths.js';
 import { type Json, LineSplitter } from '../transcript.js';
 import { ACCOUNT_ID_RE, HttpError, effectiveDefaultAccount, type StateStore, type StoredAccount } from '../workspaces.js';
@@ -23,7 +21,7 @@ import type { AccountChange } from './database.js';
 import { accountUseCount, acquireAccountDiagnosticUse, acquireAccountUse, assertAccountAvailable, type AccountUseLease } from './account-purge.js';
 import { mergeObservation, type AccountObservation, type ObservationSample } from './account-observation.js';
 import { AGY_DELEGATE_AGENT_NAME, agyAccountArgs, agyAccountEnv, agyGeminiDir, agyLoginEnv, ensureAgyDelegateAgent } from './agy-env.js';
-import { AGY_TEST_PROMPT, agyQuotaToSnapshot, pickAgyTestModel } from './agy-reset-probe.js';
+import { agyQuotaToSnapshot } from './agy-reset-probe.js';
 import { ResetProbeScheduler } from './reset-probe.js';
 import { type AgyStatus, fetchAgyStatus, findLsPort } from './agy-status.js';
 import { hashEmail, lstat, mkdirPrivate, AuthFileRollbackError, replaceAuthFiles, retrySilently, cleanupEmptyAccountDirs, safeRemoveAccountDir, safeRemoveTreeSync } from './fs.js';
@@ -40,7 +38,6 @@ const LOGIN_TIMEOUT_MS = 10 * 60_000;
 const VM_START_TIMEOUT_MS = 15 * 60_000;
 const PROBE_TIMEOUT_MS = 15_000;
 const TEST_TIMEOUT_MS = 60_000;
-const TEST_REPLY_MAX = 200;
 const PROBE_OK_TTL_MS = 30 * 60_000;
 const PROBE_FAIL_TTL_MS = 60_000;
 /** 账号菜单打开（list refresh）或有存活委派进程时，额度超过这么久没更新就刷新 */
@@ -92,8 +89,12 @@ export interface AgyAccountsDeps {
   vmLogin?: Omit<VmLogin, 'profile'>;
   /** 隔离模式的额度入口，取不到为 null */
   vmQuota?: (id: string, signal: AbortSignal, manual: boolean) => Promise<AgyQuota | null>;
-  /** 隔离模式的连通性测试入口 */
+  /** 隔离模式的连通性测试入口（兼容旧测试注入） */
   vmTest?: (id: string, timeoutMs: number) => Promise<Omit<AgyTestResult, 'quota'>>;
+  /** 统一连通性测试入口（走新引擎一次性会话） */
+  runTest?: (id: string, timeoutMs: number) => Promise<Omit<AgyTestResult, 'quota'>>;
+  /** 测试成功后实时回读最新额度（跳过 60 秒缓存，读失败不影响测试结果） */
+  readTestQuota?: (id: string) => Promise<AgyQuota | null>;
   /** 测试替换：解析 agy 路径 */
   resolveAgy?: () => string | null;
   /** 测试替换：启动登录进程 */
@@ -1231,19 +1232,19 @@ export class AgyAccounts {
     if (blocked) return Promise.reject(new HttpError(409, blocked));
     const dir = row.dir;
     const agyPath = this.hostBin(dir);
-    if (this.isolated && !this.deps.vmTest) return Promise.reject(new HttpError(503, '虚拟机引擎不可用'));
+    const testFn = this.isolated ? (this.deps.vmTest ?? this.deps.runTest) : this.deps.runTest;
+    if (this.isolated && !testFn) return Promise.reject(new HttpError(503, '虚拟机引擎不可用'));
     if (!this.isolated && !agyPath) return Promise.reject(new HttpError(503, '没有安装 Antigravity CLI（agy）'));
     if (!hasTokenFile(dir)) return Promise.reject(new HttpError(400, '该账号还没有登录'));
 
     const existing = this.testing.get(id);
     if (existing) return existing;
 
-    const ref: AgyAccountRef = { id, dir, label: row.label };
     const key = { family: 'agy', id } as const;
     if (this.drainingTests.has(id)) return Promise.reject(new HttpError(409, '该账号暂不可用'));
     const g = row.generation;
     const current = this.captureTask(id, manual);
-    const p = (agyPath ? this.execTestAccount(agyPath, id, dir, ref, g, manual, current) : this.execVmTest(id, manual))
+    const p = this.execEngineTest(id, dir, g, manual, current, testFn)
       .then((res) => {
         if (!current()) return { ok: false, model: '', ms: res.ms, error: '测试已失效', quota: null };
         if (this.available(id, g, true)) {
@@ -1263,226 +1264,39 @@ export class AgyAccounts {
     return p;
   }
 
-  private async execVmTest(id: string, manual: boolean): Promise<AgyTestResult> {
+  private async execEngineTest(
+    id: string,
+    dir: string,
+    gen: number,
+    manual: boolean,
+    current: () => boolean,
+    testFn: ((id: string, timeoutMs: number) => Promise<Omit<AgyTestResult, 'quota'>>) | undefined,
+  ): Promise<AgyTestResult> {
+    const startMs = this.now();
     const db = this.deps.store.accountDb;
     const key = { family: 'agy', id } as const;
     const use = manual && db.get(key)?.disabled ? acquireAccountDiagnosticUse(db, key) : acquireAccountUse(db, key);
     if (!use) throw new HttpError(409, '该账号暂不可用');
     try {
-      const res = await this.deps.vmTest!(id, this.testTimeoutMs);
-      return { ...res, quota: this.cache.get(id)?.quota ?? null };
+      if (!testFn) {
+        return {
+          ok: false, model: '', ms: Math.max(0, this.now() - startMs),
+          error: 'Antigravity 连通性测试不可用', quota: this.cache.get(id)?.quota ?? null,
+        };
+      }
+      const res = await testFn(id, this.testTimeoutMs);
+      let quota: AgyQuota | null = this.cache.get(id)?.quota ?? null;
+      if (res.ok && !this.isolated && this.deps.readTestQuota && current()) {
+        const freshQuota = await this.deps.readTestQuota(id).catch(() => null);
+        if (freshQuota && current()) {
+          this.applyStatus(id, dir, gen, startMs, current, { ok: true, quota: freshQuota }, 'test');
+          quota = freshQuota;
+        }
+      }
+      return { ...res, quota };
     } finally {
       use.release();
     }
-  }
-
-  private async execTestAccount(
-    agyPath: string,
-    id: string,
-    dir: string,
-    ref: AgyAccountRef,
-    gen: number,
-    manual: boolean,
-    current: () => boolean,
-  ): Promise<AgyTestResult> {
-    const startMs = this.now();
-    const cwd = os.tmpdir();
-    const logDir = path.join(dir, 'log');
-    if (proxyPending()) await waitProxyReady();
-    if (!current()) throw new HttpError(409, '该账号暂不可用');
-    const row = this.available(id, gen, manual);
-    if (!row || row.dir !== dir) throw new HttpError(409, '该账号暂不可用');
-    const db = this.deps.store.accountDb;
-    const key = { family: 'agy', id } as const;
-    const use = manual && row.disabled ? acquireAccountDiagnosticUse(db, key) : acquireAccountUse(db, key);
-    if (!use) throw new HttpError(409, '该账号暂不可用');
-    let proc: ChildProcess;
-    try {
-      if (this.available(id, gen, manual)?.dir !== dir) throw new HttpError(409, '该账号暂不可用');
-      ensureAgyDelegateAgent(agyGeminiDir(dir));
-      const args = ['acp', '--dangerously-skip-permissions', '--agent', AGY_DELEGATE_AGENT_NAME, ...agyAccountArgs(dir)];
-      proc = (this.deps.spawnProbe ?? defaultSpawnProbe)(agyPath, args, agyAccountEnv(dir), cwd);
-    } catch {
-      use.release();
-      return {
-        ok: false, model: '', ms: Math.max(0, this.now() - startMs),
-        error: '无法启动 agy', quota: this.cache.get(id)?.quota ?? null,
-      };
-    }
-
-    return new Promise<AgyTestResult>((resolve) => {
-      let settled = false;
-      let plan: string | null = null;
-      let currentModelId: string | null = null;
-      let chosenModel = '';
-      let actualModel = '';
-      let replyText = '';
-      const splitter = new LineSplitter();
-
-      const writeMsg = (msg: Json) => {
-        try {
-          proc.stdin?.write(JSON.stringify(msg) + '\n');
-        } catch { /* 由 close 处理 */ }
-      };
-
-      const finish = (r: AgyTestResult) => {
-        if (settled) return;
-        settled = true;
-        clearTimeout(timer);
-        probe.stop();
-        resolve(r);
-      };
-
-      const failImmediate = (error: string) => {
-        finish({
-          ok: false,
-          model: actualModel || chosenModel,
-          ms: Math.max(0, this.now() - startMs),
-          error,
-          quota: this.cache.get(id)?.quota ?? null,
-        });
-      };
-
-      const probe = this.trackProbe(dir, proc, use, () => failImmediate('测试已取消'), id);
-      const sendPrompt = () => {
-        writeMsg({
-          jsonrpc: '2.0',
-          id: 4,
-          method: 'session/prompt',
-          params: { sessionId: probe.sid, prompt: [{ type: 'text', text: AGY_TEST_PROMPT }] },
-        });
-      };
-
-      const timer = setTimeout(
-        () => failImmediate(`测试超时（${Math.round(this.testTimeoutMs / 1000)}s）`),
-        this.testTimeoutMs,
-      );
-      timer.unref?.();
-
-      proc.stdin?.on('error', () => {});
-      proc.stderr?.on('data', (d: Buffer | string) => {
-        if (/Authentication required/i.test(d.toString())) failImmediate('登录已失效，请重新登录');
-      });
-
-      const handleLine = (line: string) => {
-        if (settled || probe.reading) return;
-        let m: Json;
-        try {
-          m = JSON.parse(line);
-        } catch {
-          return;
-        }
-        if (!m || typeof m !== 'object') return;
-
-        // 通知：收集回复文字
-        if (m.method === 'session/update') {
-          if (probe.sid && m.params?.sessionId === probe.sid) {
-            const u = m.params?.update;
-            if (u?.sessionUpdate === 'agent_message_chunk' && u.content?.type === 'text' && typeof u.content.text === 'string') {
-              replyText += u.content.text;
-            }
-          }
-          return;
-        }
-        if (!current()) return failImmediate('测试已失效');
-        // agent -> client 请求：测试流程不执行工具，直接回方法未实现避免挂起
-        if (typeof m.method === 'string' && m.id !== undefined && m.id !== null) {
-          writeMsg({ jsonrpc: '2.0', id: m.id, error: { code: -32601, message: `Method not found: ${m.method}` } });
-          return;
-        }
-
-        const rid = typeof m.id === 'string' && /^\d+$/.test(m.id) ? Number(m.id) : m.id;
-        if (rid === 1) {
-          if (m.error) return failImmediate(formatRpcError('初始化失败', m.error));
-          writeMsg({ jsonrpc: '2.0', id: 2, method: 'session/new', params: { cwd, mcpServers: [] } });
-        } else if (rid === 2) {
-          if (m.error) return failImmediate(formatRpcError('建立会话失败', m.error));
-          const sid = typeof m.result?.sessionId === 'string' && m.result.sessionId ? m.result.sessionId : null;
-          if (!sid) return failImmediate('建立会话失败：未返回 sessionId');
-          probe.sid = sid;
-          const tier = m.result?._meta?.antigravity?.tier;
-          plan = typeof tier?.name === 'string' && tier.name.trim() ? tier.name.trim() : null;
-          const available = parseAvailable(m.result?.models);
-          currentModelId = typeof m.result?.models?.currentModelId === 'string' && m.result.models.currentModelId
-            ? m.result.models.currentModelId
-            : null;
-          chosenModel = pickAgyTestModel(available, currentModelId) ?? '';
-          if (chosenModel && chosenModel !== currentModelId) {
-            writeMsg({ jsonrpc: '2.0', id: 3, method: 'session/set_model', params: { sessionId: sid, modelId: chosenModel } });
-          } else {
-            actualModel = chosenModel || currentModelId || '';
-            sendPrompt();
-          }
-        } else if (rid === 3) {
-          if (m.error) {
-            if (currentModelId && currentModelId !== chosenModel) {
-              actualModel = currentModelId;
-              sendPrompt();
-              return;
-            }
-            return failImmediate(formatRpcError('切换模型失败', m.error));
-          }
-          actualModel = chosenModel;
-          sendPrompt();
-        } else if (rid === 4) {
-          const trimmedReply = replyText.trim();
-          const reply = trimmedReply ? trimmedReply.slice(0, TEST_REPLY_MAX) : undefined;
-          let error: string | undefined;
-          if (m.error) {
-            error = formatRpcError('请求失败', m.error);
-          } else {
-            const quotaErr = agyQuotaError(replyText, ref);
-            const upstreamErr = agyUpstreamError(replyText);
-            if (quotaErr) error = quotaErr;
-            else if (upstreamErr) error = upstreamErr;
-          }
-          const ok = !error;
-          const ms = Math.max(0, this.now() - startMs);
-          // 进程还活着：回读最新额度并更新 list 缓存，再结束进程
-          probe.reading = this.readStatus(logDir, proc.pid).then((st) => {
-            if (settled) return;
-            if (!current()) return failImmediate('测试已失效');
-            if (st || plan) {
-              this.applyStatus(id, dir, gen, startMs, current, {
-                ok: true,
-                plan,
-                email: st?.email ?? null,
-                quota: st?.quota ?? null,
-              }, 'test');
-            }
-            const quota = st?.quota ?? this.cache.get(id)?.quota ?? null;
-            finish({
-              ok,
-              model: actualModel || chosenModel,
-              ms,
-              ...(reply ? { reply } : {}),
-              ...(error ? { error } : {}),
-              quota,
-            });
-          }).catch(() => failImmediate('读取测试结果失败'));
-        }
-      };
-
-      proc.stdout?.on('data', (d: Buffer | string) => {
-        for (const line of splitter.push(d)) handleLine(line);
-      });
-      proc.on('error', () => failImmediate('测试进程启动失败'));
-      proc.on('close', () => {
-        for (const line of splitter.flush()) handleLine(line);
-        if (!settled) failImmediate('测试进程异常退出');
-      });
-
-      writeMsg({
-        jsonrpc: '2.0',
-        id: 1,
-        method: 'initialize',
-        params: {
-          protocolVersion: 1,
-          clientCapabilities: { fs: { readTextFile: false, writeTextFile: false }, terminal: false },
-          clientInfo: { name: 'cosyee', version: '1' },
-        },
-      });
-    });
   }
 
   /** 只允许账号目录自己的普通开关文件，异常时不恢复或修改计划。 */

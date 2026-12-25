@@ -157,12 +157,12 @@ export class LocalEngine implements Engine {
     }, signal);
   }
 
-  async quota(a?: AccountRef) {
+  async quota(a?: AccountRef, o?: { fresh?: boolean }) {
     const ref = await this.account(a);
     if (!this.has('quota')) return null;
     return withAccount(this.registry.gate, ref, '查询额度', async () => {
       const { driver, account } = await this.registry.placement.driver(ref);
-      const windows = await driver.quota?.(account);
+      const windows = await driver.quota?.(account, o?.fresh ? { fresh: true } : undefined);
       return windows ? { account: ref, windows, asOf: Date.now() } : null;
     });
   }

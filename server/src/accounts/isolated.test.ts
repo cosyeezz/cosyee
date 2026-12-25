@@ -486,7 +486,7 @@ describe('独立账号目录（isolated）', () => {
       cleanup.push(() => { vi.unstubAllGlobals(); });
 
       const resolveClaude = vi.fn(() => 'claude');
-      const spawnTest = vi.fn();
+      const runTest = vi.fn();
       const fetchUsageSpy = vi.fn(async () => null);
       const vmTestAccount = vi.fn(async (o: { id: string; model: string | null }) => ({
         ok: true,
@@ -501,7 +501,7 @@ describe('独立账号目录（isolated）', () => {
         stop: async () => {},
         onChanged: () => {},
         resolveClaude,
-        spawnTest: spawnTest as never,
+        runTest,
         fetchUsage: fetchUsageSpy,
         vmTestAccount,
       });
@@ -538,12 +538,12 @@ describe('独立账号目录（isolated）', () => {
       expect(accounts.prepareSubagent(isoSubId)).toBeNull();
       expect(accounts.syncSubagentBack(isoSubId)).toBe(false);
 
-      // 第 5 条：testAccount 走 vmTestAccount，0 次 resolveClaude / spawnTest / fetchUsage
+      // 第 5 条：testAccount 走 vmTestAccount，0 次 resolveClaude / runTest / fetchUsage
       const testRes = await accounts.testAccount(isoSubId);
       expect(testRes).toEqual({ ok: true, model: expect.any(String), ms: 42 });
       expect(vmTestAccount).toHaveBeenCalledTimes(1);
       expect(resolveClaude).not.toHaveBeenCalled();
-      expect(spawnTest).not.toHaveBeenCalled();
+      expect(runTest).not.toHaveBeenCalled();
       expect(fetchUsageSpy).not.toHaveBeenCalled();
 
       // 第 5 条：resetProbe 拒绝独立账号
@@ -571,7 +571,6 @@ describe('独立账号目录（isolated）', () => {
         stop: async () => {},
         onChanged: () => {},
         resolveClaude,
-        spawnTest: spawnTest as never,
         fetchUsage: fetchUsageSpy,
       });
       cleanup.push(() => hostAccounts.dispose());
@@ -581,7 +580,7 @@ describe('独立账号目录（isolated）', () => {
       expect(offTest.ok).toBe(false);
       expect(offTest.error).toContain('虚拟机不可用');
       expect(resolveClaude).not.toHaveBeenCalled();
-      expect(spawnTest).not.toHaveBeenCalled();
+      expect(runTest).not.toHaveBeenCalled();
       await expect(hostAccounts.modelList({ id: isoApiId })).rejects.toThrow('虚拟机模式下请手动填写模型');
       expect(fetchSpy).not.toHaveBeenCalled();
     });
@@ -604,12 +603,12 @@ describe('独立账号目录（isolated）', () => {
       const fetchSpy = vi.fn(async () => new Response(JSON.stringify({ data: [{ id: 'm1' }] })));
       vi.stubGlobal('fetch', fetchSpy);
       const resolveClaude = vi.fn(() => 'claude');
-      const spawnTest = vi.fn(() => { throw new Error('禁止启动本机 Claude'); });
+      const runTest = vi.fn(async () => { throw new Error('禁止启动本机 Claude'); });
       const fetchUsage = vi.fn(async () => null);
       const fetchCliModels = vi.fn(async () => null);
       const vmTestAccount = vi.fn();
       const deps = { store, running: () => 0, stop: async () => {}, onChanged: () => {},
-        resolveClaude, spawnTest: spawnTest as never, fetchUsage, fetchCliModels, vmTestAccount };
+        resolveClaude, runTest, fetchUsage, fetchCliModels, vmTestAccount };
 
       // 本机模式先登记两个本机账号
       const host = new Accounts({ ...deps, isolated: false });
@@ -636,7 +635,7 @@ describe('独立账号目录（isolated）', () => {
       await expect(accounts.modelList({ id: apiId })).rejects.toThrow('虚拟机模式下请手动填写模型');
       expect((await accounts.apiGroupModelMap('hostgroup')).options).toEqual([]);
       expect(fetchSpy).not.toHaveBeenCalled();
-      for (const spy of [resolveClaude, spawnTest, fetchUsage, fetchCliModels, vmTestAccount]) expect(spy).not.toHaveBeenCalled();
+      for (const spy of [resolveClaude, runTest, fetchUsage, fetchCliModels, vmTestAccount]) expect(spy).not.toHaveBeenCalled();
     });
 
     it('AccountService 对独立 Claude 账号采不到额度时不写 quotaFailed、不进退避且不调 balance', async () => {

@@ -10,6 +10,7 @@ import type {
 } from '@cosyee/shared';
 import { EngineFault, fault, type Engine, type EngineRegistry, type EngineSession } from '../contract.js';
 import { LocalEngine } from '../runtime/engine.js';
+import { isTesting, testingAccount } from '../runtime/diagnostic.js';
 import { waitForReady } from '../consumers/oneshot.js';
 import { openSession, type Binding } from '../consumers/session.js';
 import { assistantText, runTurn, type TurnResult } from '../consumers/turn.js';
@@ -490,12 +491,14 @@ export function createEngineRunnerFactory(deps: EngineRunnerFactoryOptions): Eng
           if (disposed) return;
           const accounts = await engine.accounts();
           if (disposed) return;
-          rememberAccounts(engine.type, engine.machine, accounts);
-          rememberAccounts(route.backend, deps.machine, accounts);
+          if (!(accountId && isTesting(engine.type, accountId))) {
+            rememberAccounts(engine.type, engine.machine, accounts);
+            rememberAccounts(route.backend, deps.machine, accounts);
+          }
 
           let chosen = picked
-            // 候选已由旧链路筛过。unknown 放行，由引擎启动时判断。
-            ? accounts.find((a) => a.ref.accountId === accountId && a.state !== 'disabled' && a.state !== 'auth-required')
+            // 候选已由旧链路筛过。unknown 放行，由引擎启动时判断；测试链中允许停用账号。
+            ? accounts.find((a) => a.ref.accountId === accountId && (a.state !== 'disabled' || isTesting(engine.type, accountId)) && a.state !== 'auth-required')
             : accountId ? eligibleAccount(accounts, route, accountId, exclude) : undefined;
           if (!chosen && picked) throw missingAccount(route.backend);
           if (!chosen) {
@@ -589,6 +592,7 @@ export function createEngineRunnerFactory(deps: EngineRunnerFactoryOptions): Eng
           let fullText: string | undefined;
           let emitted = false;
           let modelName: string | undefined;
+          let lastRetry: string | undefined;
           const emit = (part: string): void => {
             if (!part) return;
             emitted = true;
@@ -604,6 +608,10 @@ export function createEngineRunnerFactory(deps: EngineRunnerFactoryOptions): Eng
             }, {
               signal: r.signal,
               onEvent(event) {
+                if (event.kind === 'notice' && event.data.code === 'api_retry') {
+                  lastRetry = event.data.message || undefined;
+                  return;
+                }
                 if (event.kind === 'usage') {
                   if (event.data.model) modelName = event.data.model;
                   if (r.onUsage) {
@@ -635,7 +643,7 @@ export function createEngineRunnerFactory(deps: EngineRunnerFactoryOptions): Eng
               },
             }));
           } catch (e) {
-            if (r.signal.aborted) throw new Error('已取消');
+            if (r.signal.aborted) throw new Error(lastRetry ? `上游重试超时（${lastRetry}）` : '已取消');
             throw e;
           }
           if (end.error) throw new EngineFault(end.error);
@@ -679,47 +687,111 @@ export function createEngineRunnerFactory(deps: EngineRunnerFactoryOptions): Eng
 /** 别名：语义更完整的工厂名；两者是同一个函数 */
 export const createEngineTranslateRunnerFactory = createEngineRunnerFactory;
 
-export interface VmAccountTestDeps {
+export const ACCOUNT_TEST_REPLY_MAX = 200;
+
+export interface AccountTestDeps {
   namespaceOf(ref: AccountRef): string | null | undefined;
+  blockedReason?(ref: AccountRef): string | undefined;
   vmRunning(): Promise<boolean>;
-  factory(accountId: string): TranslateRunnerFactory;
+  factory(accountId: string, opts?: { vm: boolean }): TranslateRunnerFactory;
+  models?(type: DelegateBackendId, accountId: string, signal?: AbortSignal): Promise<EngineModel[]>;
   now?: () => number;
 }
 
-/** 独立账号的虚拟机连通性测试：复用到虚拟机的一次性文本链路，绝不回落本机。 */
-export async function runVmAccountTest(
-  deps: VmAccountTestDeps,
-  opts: { type: 'claude' | 'agy' | 'kirocli'; id: string; model: string | null; prompt: string; timeoutMs: number },
+export interface RunAccountTestOptions {
+  type: DelegateBackendId;
+  id: string;
+  model?: string | null;
+  effort?: string | null;
+  pickModel?: (models: EngineModel[]) => { model: string | null; effort?: string | null };
+  prompt: string;
+  systemPrompt?: string;
+  timeoutMs: number;
+  signal?: AbortSignal;
+  timeoutError?: string;
+  cancelError?: string;
+}
+
+/** 统一账号连通性测试：本机与虚拟机均走新引擎一次性会话，按 namespaceOf 分流。 */
+export async function runAccountTest(
+  deps: AccountTestDeps,
+  opts: RunAccountTestOptions,
 ): Promise<AccountTestResult> {
   const now = deps.now ?? Date.now;
   const startMs = now();
-  const model = opts.model ?? '';
+  const initialModel = opts.model ?? '';
   const ref: AccountRef = { machine: 'local', type: opts.type, accountId: opts.id };
-  if (!deps.namespaceOf(ref)) {
-    return { ok: false, model, ms: Math.max(0, now() - startMs), error: '请先到“虚拟机与网络”为该账号选择网络' };
+  const ns = deps.namespaceOf(ref);
+  if (ns === '' || ns === undefined) {
+    return {
+      ok: false,
+      model: initialModel,
+      ms: Math.max(0, now() - startMs),
+      error: deps.blockedReason?.(ref) || '请先到“虚拟机与网络”为该账号选择网络',
+    };
   }
-  if (!(await deps.vmRunning())) {
-    return { ok: false, model, ms: Math.max(0, now() - startMs), error: '虚拟机未运行，无法测试该账号' };
+  const isVm = ns !== null;
+  if (isVm && !(await deps.vmRunning())) {
+    return { ok: false, model: initialModel, ms: Math.max(0, now() - startMs), error: '虚拟机未运行，无法测试该账号' };
   }
-  let runner: TranslateRunner | undefined;
-  const ac = new AbortController();
-  const timer = setTimeout(() => ac.abort(), opts.timeoutMs);
-  try {
-    runner = deps.factory(opts.id).create(
-      { backend: opts.type, group: opts.type, model: opts.model, effort: null },
-      { systemPrompt: 'Reply with OK only.', rawMessage: true },
-    );
-    const result = await runner.run({ text: opts.prompt, lang: 'en', signal: ac.signal, onDelta: () => {} });
-    return { ok: true, model: result.model || model, ms: Math.max(0, now() - startMs) };
-  } catch (e) {
-    const msg = ac.signal.aborted
-      ? '连通性测试超时'
-      : e instanceof Error && e.message ? e.message : '虚拟机连通性测试失败';
-    return { ok: false, model, ms: Math.max(0, now() - startMs), error: msg };
-  } finally {
-    clearTimeout(timer);
-    runner?.dispose();
+  if (opts.signal?.aborted) {
+    return { ok: false, model: initialModel, ms: Math.max(0, now() - startMs), error: opts.cancelError ?? '测试已取消' };
   }
+  const exec = async (): Promise<AccountTestResult> => {
+    let runner: TranslateRunner | undefined;
+    let chosenModel: string | null = opts.model ?? null;
+    let chosenEffort: string | null = opts.effort ?? null;
+    let timedOut = false;
+    const ac = new AbortController();
+    const onCancel = () => ac.abort();
+    opts.signal?.addEventListener('abort', onCancel, { once: true });
+    const timer = setTimeout(() => { timedOut = true; ac.abort(); }, opts.timeoutMs);
+    timer.unref?.();
+    try {
+      if (opts.pickModel) {
+        let list: EngineModel[] = [];
+        if (deps.models) {
+          try { list = await deps.models(opts.type, opts.id, ac.signal); } catch { list = []; }
+        }
+        if (ac.signal.aborted) throw new Error('已取消');
+        const picked = opts.pickModel(list);
+        chosenModel = picked.model;
+        chosenEffort = picked.effort ?? null;
+      }
+      runner = deps.factory(opts.id, { vm: isVm }).create(
+        { backend: opts.type, group: opts.type, model: chosenModel, effort: chosenEffort },
+        { systemPrompt: opts.systemPrompt ?? 'Reply with OK only.', rawMessage: true },
+      );
+      const result = await runner.run({ text: opts.prompt, lang: 'en', signal: ac.signal, onDelta: () => {} });
+      const trimmed = result.text.trim();
+      const reply = trimmed ? trimmed.slice(0, ACCOUNT_TEST_REPLY_MAX) : undefined;
+      return {
+        ok: true,
+        model: result.model || chosenModel || '',
+        ms: Math.max(0, now() - startMs),
+        ...(reply ? { reply } : {}),
+      };
+    } catch (e) {
+      let msg: string;
+      if (opts.signal?.aborted && !timedOut) {
+        msg = opts.cancelError ?? '测试已取消';
+      } else if (timedOut) {
+        msg = e instanceof Error && e.message.startsWith('上游重试超时')
+          ? e.message
+          : (opts.timeoutError ?? '连通性测试超时');
+      } else {
+        msg = e instanceof Error && e.message
+          ? e.message
+          : (isVm ? '虚拟机连通性测试失败' : '账号连通性测试失败');
+      }
+      return { ok: false, model: chosenModel || initialModel, ms: Math.max(0, now() - startMs), error: msg };
+    } finally {
+      clearTimeout(timer);
+      opts.signal?.removeEventListener('abort', onCancel);
+      runner?.dispose();
+    }
+  };
+  return isVm ? exec() : testingAccount({ type: opts.type, accountId: opts.id }, exec);
 }
 
 export type { TextRouteStep, TranslateRunnerFactory };
