@@ -1,5 +1,5 @@
 // 子代理账号（服务端）：持久化迁移与 sanitize、HTTP 接口、子代理配置空间隔离与共享链接、
-// 双向较新者胜凭据同步（含主空间登录中保护与 macOS 钥匙串 mock）、账号移除清理、ClaudeBackend 目录与环境。
+// 双向较新者胜凭据同步（含主空间登录中保护与 macOS 钥匙串 mock）、账号移除清理。
 import { EventEmitter } from 'node:events';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
@@ -26,8 +26,6 @@ import {
   type KeychainAdapter,
 } from './accounts/subagent-space.js';
 import { claudeEnv, credStorageDirFor, setBeforeClaudeEnv } from './claude/bin.js';
-import { BackendError } from './delegate/backend.js';
-import { ClaudeBackend } from './delegate/claudeBackend.js';
 import { createHandler } from './http.js';
 import { setActiveConfigDir, subagentAccountDir } from './paths.js';
 import { StateStore, Workspaces } from './workspaces.js';
@@ -681,136 +679,6 @@ describe('凭据存储目录（CLAUDE_SECURESTORAGE_CONFIG_DIR）', () => {
     } finally {
       delete process.env.CLAUDE_SECURESTORAGE_CONFIG_DIR;
     }
-  });
-});
-
-describe('ClaudeBackend：新会话 / 续接目录与 API/Kiro 环境来源', () => {
-  beforeEach(loadAccounts);
-  function mockSpawnSuccess(onCall: (args: string[], env: NodeJS.ProcessEnv) => void) {
-    return ((_cmd: string, args: readonly string[], opts: { env?: NodeJS.ProcessEnv }) => {
-      onCall([...args], opts.env ?? {});
-      const p = new FakeProc();
-      queueMicrotask(() => {
-        p.stdout.write(JSON.stringify({ type: 'system', subtype: 'init', session_id: 'sid-sub', model: 'claude-sonnet-5-5' }) + '\n');
-        p.stdout.write(JSON.stringify({ type: 'result', subtype: 'success', is_error: false, stop_reason: 'end_turn', session_id: 'sid-sub', result: 'ok' }) + '\n');
-        p.exit(0);
-      });
-      return p as unknown as ChildProcess;
-    }) as typeof import('node:child_process').spawn;
-  }
-
-  it('新会话用 subagent.claude 空间，续接用记录里的 accountId 空间，退出后回写凭据', async () => {
-    writeLoginFiles(base, 'u-def', 'Default', { expiresAt: 1000, refreshToken: 'def-r1' });
-    const a = makeAccounts({ subagentSpace: { platform: 'linux' } });
-    const work = addClaudeAccount(a, 'u-work', 'Work', { expiresAt: 2000, refreshToken: 'work-r1' });
-    a.accounts.setSubagentClaude(work.id);
-
-    const calls: { args: string[]; env: NodeJS.ProcessEnv }[] = [];
-    const finishSpy = vi.fn((id: string) => a.accounts.syncSubagentBack(id));
-    const backend = new ClaudeBackend({
-      claudePath: 'claude',
-      subagentAccountId: () => a.accounts.subagentClaudeId(),
-      prepareAccount: (id) => a.accounts.prepareSubagent(id),
-      finishAccount: finishSpy,
-      spawn: mockSpawnSuccess((args, env) => calls.push({ args, env })),
-    });
-
-    // 新会话：即便传入主会话 account 为 default，仍应使用 subagent.claude（work.id）的子代理空间
-    const r1 = await backend.run({
-      cwd: tmp,
-      prompt: 'hi',
-      account: { id: DEFAULT_ID, dir: null },
-      signal: new AbortController().signal,
-    });
-    expect(r1.accountId).toBe(work.id);
-    expect(calls[0]!.env.CLAUDE_CONFIG_DIR).toBe(subagentAccountDir(work.id));
-    // 凭据存储指向主代理账号目录：与主会话共用同一份令牌和刷新锁
-    expect(calls[0]!.env.CLAUDE_SECURESTORAGE_CONFIG_DIR).toBe(work.dir);
-    expect(finishSpy).toHaveBeenCalledWith(work.id);
-
-    // 把 subagent.claude 切回 default，再续接上面用 work.id 创建的会话 → 仍用 work.id 的子代理空间
-    a.accounts.setSubagentClaude(DEFAULT_ID);
-    const r2 = await backend.run({
-      cwd: tmp,
-      prompt: 'continue',
-      sessionId: 'sid-sub',
-      accountId: work.id,
-      account: { id: DEFAULT_ID, dir: null },
-      signal: new AbortController().signal,
-    });
-    expect(r2.accountId).toBe(work.id);
-    expect(calls[1]!.env.CLAUDE_CONFIG_DIR).toBe(subagentAccountDir(work.id));
-    expect(calls[1]!.env.CLAUDE_SECURESTORAGE_CONFIG_DIR).toBe(work.dir);
-    expect(calls[1]!.args).toContain('--resume');
-
-    // 默认账号的子代理：凭据存储沿用外部 CLAUDE_CONFIG_DIR（主会话默认账号的凭据目录）
-    const r3 = await backend.run({ cwd: tmp, prompt: 'def', account: { id: DEFAULT_ID, dir: null }, signal: new AbortController().signal });
-    expect(r3.accountId).toBe(DEFAULT_ID);
-    expect(calls[2]!.env.CLAUDE_CONFIG_DIR).toBe(subagentAccountDir(DEFAULT_ID));
-    expect(calls[2]!.env.CLAUDE_SECURESTORAGE_CONFIG_DIR).toBe(base);
-
-    // 移除 work.id 后再续接 → 抛 BackendError 报清楚错误
-    await a.accounts.remove(work.id);
-    await expect(
-      backend.run({
-        cwd: tmp,
-        prompt: 'again',
-        sessionId: 'sid-sub',
-        accountId: work.id,
-        signal: new AbortController().signal,
-      }),
-    ).rejects.toSatisfy((e: unknown) => e instanceof BackendError && /已移除/.test(e.message) && e.accountId === work.id);
-  });
-
-  it('API / Kiro 账号：CLAUDE_CONFIG_DIR 指向子代理空间，API 环境变量与 Kiro 钩子来自主代理目录', async () => {
-    const a = makeAccounts({ subagentSpace: { platform: 'linux' } });
-    const kiroId = await a.accounts.saveApi({
-      label: 'API测试',
-      baseUrl: 'https://api.custom.test',
-      apiKey: 'sk-secret-9999999999',
-      authType: 'authToken',
-    });
-    const mainDir = a.accounts.dirFor(kiroId)!;
-    // 改写成 Kiro 配置以验证 beforeClaudeEnvHook 触发且传入主代理目录
-    writeApiConfig(mainDir, {
-      baseUrl: 'http://127.0.0.1:18999',
-      apiKey: 'kiro-key-1234567890',
-      authType: 'authToken',
-      kiro: { method: 'apiKey', credentialId: 1, keyId: 2 },
-    });
-    a.store.accountDb.write([
-      { op: 'api', key: { family: 'claude', id: kiroId }, config: { kind: 'kiro' } },
-      { op: 'delegate', group: 'kiro', id: kiroId },
-    ]);
-    expect(() => a.accounts.setSubagentClaude(kiroId)).toThrow('请选择 Claude 订阅账号');
-
-    const hookDirs: string[] = [];
-    setBeforeClaudeEnv((d) => hookDirs.push(d));
-
-    let capturedEnv: NodeJS.ProcessEnv | null = null;
-    let capturedArgs: string[] = [];
-    const backend = new ClaudeBackend({
-      claudePath: 'claude',
-      subagentAccountId: () => a.accounts.subagentClaudeId(),
-      prepareAccount: (id) => a.accounts.prepareSubagent(id),
-      spawn: mockSpawnSuccess((args, env) => {
-        capturedArgs = args;
-        capturedEnv = env;
-      }),
-    });
-
-    const res = await backend.run({
-      cwd: tmp,
-      routeAccountId: a.store.state.delegateDefaultAccounts.kiro,
-      prompt: 'hi',
-      signal: new AbortController().signal,
-    });
-    expect(res.accountId).toBe(kiroId);
-    expect(hookDirs).toEqual([mainDir]);
-    expect(capturedEnv!.CLAUDE_CONFIG_DIR).toBe(subagentAccountDir(kiroId));
-    expect(capturedEnv!.ANTHROPIC_BASE_URL).toBe('http://127.0.0.1:18999');
-    expect(capturedEnv!.ANTHROPIC_AUTH_TOKEN).toBe('kiro-key-1234567890');
-    expect(capturedArgs).toContain('--settings');
   });
 });
 

@@ -604,7 +604,7 @@ export function parseTryAgainIn(text: string, now: number): number | null {
 // 「… limit reached」后面必须是结束或标点：「Session limit reached is now surfaced in the UI」这种正文不算
 export const CLAUDE_LIMIT_RE = /\bhit your\b[^\n]*?\blimit\b|usage limit reached(?=\s*(?:$|[.。:：!！,，;；·∙•|(（\[{\-—…]))|\b(?:5-hour|five-hour|session|weekly|opus|sonnet)\b[^\n]{0,24}\blimit reached(?=\s*(?:$|[.。:：!！,，;；·∙•|(（\[{\-—…]))/i;
 const CLAUDE_EPOCH_RE = /usage limit reached\|(\d{9,13})/i;
-/** Claude 的 Kiro 账号请求被 kiro.rs 拒绝（claudeBackend 的提示），原因说不准 */
+/** Claude 的 Kiro 账号请求被 kiro.rs 拒绝（Claude 委派的提示），原因说不准 */
 const KIRO_REJECT_RE = /被 kiro\.rs 拒绝/;
 
 /** agy：第三方模型池 / 账号自己的额度（agyQuotaError 的中文提示或 agy 原文） */

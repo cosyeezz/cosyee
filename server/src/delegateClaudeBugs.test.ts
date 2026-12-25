@@ -1,14 +1,14 @@
+import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { DEFAULT_SUBAGENTS, type SubagentConfig } from '@cosyee/shared';
 import { accountUseCount } from './accounts/account-purge.js';
-import { findClaude } from './claude/bin.js';
+import { findClaude, spawnSpec } from './claude/bin.js';
 import { Manager } from './claude/manager.js';
 import type { V2MainEngine } from './engine/host/mainEngine.js';
 import { BackendError, type BackendResult, type BackendRunOptions, type DelegateBackend } from './delegate/backend.js';
-import { ClaudeBackend } from './delegate/claudeBackend.js';
 import { ClaudeStreamTranslator } from './delegate/parse/claude.js';
 import { DelegateJobs } from './delegate/jobs.js';
 import { CosyeeMcp, DELEGATE_TOOL_NAME, DELEGATE_TOOL_NAMES, NATIVE_SUBAGENT_TOOLS } from './delegate/mcp.js';
@@ -78,17 +78,20 @@ process.stdin.on('end', () => {
     }
   });
 
-  it('Bug 1: Windows .cmd 下 systemPrompt 含引号、&、|、>、%VAR%、^、末尾反斜杠时应原样传递且不命令注入', async () => {
-    const b = new ClaudeBackend({ claudePath: fakeBin });
+  it('Bug 1: Windows .cmd 下 systemPrompt 含引号、&、|、>、%VAR%、^、末尾反斜杠时应原样传递且不命令注入', () => {
     const dangerousPrompt = 'Use "a & echo INJECTED" and "a | b" and "a > b" with %TEMP% ^caret \\';
-    const res = await b.run({
+    const spec = spawnSpec(fakeBin, ['--append-system-prompt', dangerousPrompt]);
+    const out = spawnSync(spec.command, spec.args, {
       cwd: tmp,
-      prompt: 'ECHO_ARGS',
-      systemPrompt: dangerousPrompt,
-      account: { id: 'default', dir: null },
-      signal: new AbortController().signal,
+      input: 'ECHO_ARGS',
+      encoding: 'utf8',
+      windowsHide: true,
+      windowsVerbatimArguments: spec.verbatim,
     });
-    const parsed = JSON.parse(res.response) as { args: string[] };
+    expect(out.status).toBe(0);
+    const lines = out.stdout.trim().split('\n').map((l) => JSON.parse(l) as { type: string; result?: string });
+    const resLine = lines.find((l) => l.type === 'result');
+    const parsed = JSON.parse(resLine!.result!) as { args: string[] };
     const idx = parsed.args.indexOf('--append-system-prompt');
     expect(idx).toBeGreaterThanOrEqual(0);
     // 危险字符原样保留且不触发命令注入
@@ -104,56 +107,6 @@ process.stdin.on('end', () => {
     const found = findClaude({ PATH: `"${binDir}"` });
     expect(found).toBe(target);
   });
-
-  it('Bug 2: spawnFn 同步抛错时应抛 BackendError（不报 TDZ ReferenceError）并清理临时 settings 文件', async () => {
-    const fakeHome = path.join(tmp, 'cosyee-home');
-    vi.stubEnv('COSYEE_HOME', fakeHome);
-    const apiDir = path.join(tmp, 'api-acc');
-    fs.mkdirSync(apiDir, { recursive: true });
-    fs.writeFileSync(path.join(apiDir, 'cosyee-api.json'), JSON.stringify({ apiKey: 'sk-test', baseUrl: 'https://example.com' }));
-    try {
-      const b = new ClaudeBackend({
-        claudePath: fakeBin,
-        prepareAccount: () => ({ id: 'acc1', dir: apiDir, mainDir: apiDir }),
-        spawn: () => {
-          throw new Error('EACCES sync');
-        },
-      });
-      await expect(
-        b.run({
-          cwd: tmp,
-          prompt: 'hi',
-          signal: new AbortController().signal,
-        }),
-      ).rejects.toSatisfy((e: unknown) => e instanceof BackendError && e.message.includes('EACCES sync'));
-
-      const runDir = path.join(fakeHome, 'run');
-      const left = fs.existsSync(runDir) ? fs.readdirSync(runDir) : [];
-      expect(left).toEqual([]);
-    } finally {
-      vi.unstubAllEnvs();
-    }
-  });
-
-  it('Bug 3: 收到 result 或 stdout 结束后进程卡住不退出，应在宽限期后杀进程并正常返回结果', async () => {
-    const killed: number[] = [];
-    const finishCalls: string[] = [];
-    const b = new ClaudeBackend({
-      claudePath: fakeBin,
-      finishAccount: (id) => finishCalls.push(id),
-      exitGraceMs: 150,
-    });
-    const res = await b.run({
-      cwd: tmp,
-      prompt: 'STDOUT_END_THEN_HANG',
-      account: { id: 'default', dir: null },
-      signal: new AbortController().signal,
-    });
-    expect(res.response).toBe('done-eof');
-    expect(res.sessionId).toBe('sid-ehang');
-    expect(finishCalls).toEqual(['default']);
-    void killed;
-  }, 3000);
 
   it('Bug 4: stream_event 缺少顶层 api_message_id 时，应从 message_start.message.id 去重不重复输出', () => {
     const tr = new ClaudeStreamTranslator();
@@ -497,8 +450,8 @@ process.stdin.on('end', () => {
       const routeAccountId = srv.store.state.delegateDefaultAccounts.api;
       expect(routeAccountId).toBe(accId);
 
-      // 主代理无任何会话，直接用 server 内部的 claudeBackend 启动一个委派进程
-      const claudeBackend = (srv.manager as any).delegateBackends.claude as ClaudeBackend;
+      // 主代理无任何会话，直接用 server 内部的 claude 委派后端启动一个委派进程
+      const claudeBackend = (srv.manager as any).delegateBackends.claude as DelegateBackend & { runningCount(accountId?: string): number };
       const ac = new AbortController();
       let started = false;
       const runP = claudeBackend.run({
@@ -559,37 +512,33 @@ process.stdin.on('end', () => {
     }
   }, 15_000);
 
-  it('端到端集成：ClaudeBackend + DelegateJobs 续接（--resume）、原后端不可用、stop 不发通知与重复 stop、超时、steer / queue', async () => {
-    const js = path.join(tmp, 'e2e-claude.cjs');
-    fs.writeFileSync(
-      js,
-      String.raw`
-const args = process.argv.slice(2);
-const resumeIdx = args.indexOf('--resume');
-const resumed = resumeIdx >= 0 ? args[resumeIdx + 1] : null;
-let prompt = '';
-process.stdin.on('data', (d) => { prompt += d.toString('utf8'); });
-process.stdin.on('end', () => {
-  const sid = resumed || 'claude-sess-e2e';
-  process.stdout.write(JSON.stringify({ type: 'system', subtype: 'init', session_id: sid, model: 'claude-sonnet-5-5' }) + '\n');
-  if (prompt.includes('SLOW_HANG')) {
-    process.stdout.write(JSON.stringify({ type: 'stream_event', api_message_id: 'm1', event: { type: 'content_block_delta', delta: { type: 'text_delta', text: 'working...' } } }) + '\n');
-    setInterval(() => {}, 1000);
-    return;
-  }
-  process.stdout.write(JSON.stringify({ type: 'result', subtype: 'success', is_error: false, stop_reason: 'end_turn', session_id: sid, result: 'resumed=' + String(resumed) + '|body=' + prompt.split('\n').pop() }) + '\n');
-});
-`,
-    );
-    const e2eBin = process.platform === 'win32' ? path.join(tmp, 'e2e-claude.cmd') : path.join(tmp, 'e2e-claude.sh');
-    if (process.platform === 'win32') {
-      fs.writeFileSync(e2eBin, `@"${process.execPath}" "%~dp0e2e-claude.cjs" %*\r\n`);
-    } else {
-      fs.writeFileSync(e2eBin, `#!/bin/sh\nexec "${process.execPath}" "${js}" "$@"\n`, { mode: 0o755 });
-    }
-
+  it('端到端集成：DelegateJobs 续接（sessionId）、原后端不可用、stop 不发通知与重复 stop、超时、steer / queue', async () => {
     let claudeAvail = true;
-    const claudeB = new ClaudeBackend({ resolve: () => (claudeAvail ? e2eBin : null) });
+    const claudeB: DelegateBackend = {
+      id: 'claude',
+      label: 'Claude',
+      available: () => claudeAvail,
+      models: async () => ({ models: [], current: null, at: 0 }),
+      run: async (o) => {
+        if (!claudeAvail) throw new Error('未安装 Claude CLI');
+        const sid = o.sessionId || 'claude-sess-e2e';
+        o.onSession?.(sid, 'default');
+        if (o.prompt.includes('SLOW_HANG')) {
+          o.onUpdate?.({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'working...' } });
+          return await new Promise<BackendResult>((_, reject) => {
+            if (o.signal.aborted) return reject(new Error('已取消'));
+            o.signal.addEventListener('abort', () => reject(new Error('已取消')), { once: true });
+          });
+        }
+        return {
+          stopReason: 'end_turn',
+          response: `resumed=${String(o.sessionId ?? null)}|body=${o.prompt.split('\n').pop()}`,
+          sessionId: sid,
+          accountId: 'default',
+          toolCalls: 0,
+        };
+      },
+    };
     const agyB: DelegateBackend = {
       id: 'agy',
       label: 'Antigravity',

@@ -13,7 +13,7 @@ import { Manager } from './claude/manager.js';
 import { ComponentUpdater } from './components/updater.js';
 import { listAllAgents } from './delegate/agents.js';
 import type { BackendResult, BackendRunOptions, DelegateBackend } from './delegate/backend.js';
-import { buildClaudeDelegateArgs, ClaudeBackend } from './delegate/claudeBackend.js';
+import { createDelegateBackend } from './engine/host/delegateBackend.js';
 import { CLAUDE_DELEGATE_DISALLOWED_TOOLS } from './delegate/parse/claude.js';
 import { DelegateJobs } from './delegate/jobs.js';
 import { DELEGATE_TOOL_NAME, NATIVE_SUBAGENT_TOOLS } from './delegate/mcp.js';
@@ -435,51 +435,68 @@ describe('委派后端优先级、续接、只读限制、自定义 tools 映射
     const jobs = new DelegateJobs({ git: noGit });
     const scope = { configDir: path.join(dir, 'cfg'), cwd, disabled: [] };
 
+    const claudeResources = async (o: Partial<BackendRunOptions>) => {
+      let tools: { only?: readonly string[]; disable?: readonly string[] } | undefined;
+      const registry = {
+        machine: 'local',
+        list: async () => [{ type: 'claude', machine: 'local', label: 'Claude', icon: '', contractVersion: 1, available: true, capabilities: [] }],
+        get: async () => ({
+          machine: 'local',
+          accounts: async () => [{ ref: { type: 'claude', accountId: 'default' }, label: 'default', loggedIn: true }],
+          open: async (spec: { resources?: { tools?: { only?: readonly string[]; disable?: readonly string[] } } }) => {
+            tools = spec.resources?.tools;
+            throw new Error('stop');
+          },
+        }),
+      } as unknown as Parameters<typeof createDelegateBackend>[0];
+      const b = await createDelegateBackend(registry, 'claude');
+      await b.run({ cwd, prompt: 'p', signal: new AbortController().signal, ...o }).catch((e) => {
+        if (!(e instanceof Error) || !e.message.includes('stop')) throw e;
+      });
+      return tools;
+    };
+
     // 1. Explore（内置只读）
     const rExp = await jobs.callTool('delegate', { description: 'd', prompt: 'p', agent: 'Explore', run_in_background: false }, { cwd, backend, agents: scope }, 'tu1', new AbortController().signal);
-    const expArgs = buildClaudeDelegateArgs(runs[0]!, 'claude');
-    const expDisallowed = expArgs[expArgs.indexOf('--disallowedTools') + 1]!.split(',');
+    const expRes = await claudeResources(runs[0]!);
+    const expDisallowed = [...(expRes?.disable ?? [])];
     expect(expDisallowed).toEqual([...NATIVE_SUBAGENT_TOOLS, ...CLAUDE_DELEGATE_DISALLOWED_TOOLS]);
-    expect(expArgs[expArgs.indexOf('--permission-mode') + 1]).toBe('bypassPermissions');
 
     // 续接 Explore 参数不变
     const expCid = /conversation_id: (dlg_[0-9a-f]{24})/.exec(rExp.content[0].text)![1]!;
     await jobs.callTool('delegate_send', { conversation_id: expCid, message: 'more' }, { cwd, backend, agents: scope }, 'tu1b', new AbortController().signal);
     for (let i = 0; i < 50 && runs.length < 2; i++) await new Promise((r) => setTimeout(r, 10));
-    const expResumeArgs = buildClaudeDelegateArgs(runs[1]!, 'claude');
-    expect(expResumeArgs[expResumeArgs.indexOf('--disallowedTools') + 1]!.split(',')).toEqual(expDisallowed);
+    const expResumeRes = await claudeResources({ ...runs[1]!, sessionId: undefined });
+    expect([...(expResumeRes?.disable ?? [])]).toEqual(expDisallowed);
 
     // 2. Plan（内置只读）
     await jobs.callTool('delegate', { description: 'd', prompt: 'p', agent: 'Plan', run_in_background: false }, { cwd, backend, agents: scope }, 'tu2', new AbortController().signal);
-    const planArgs = buildClaudeDelegateArgs(runs[2]!, 'claude');
-    expect(planArgs[planArgs.indexOf('--disallowedTools') + 1]!.split(',')).toEqual(expDisallowed);
+    const planRes = await claudeResources(runs[2]!);
+    expect([...(planRes?.disable ?? [])]).toEqual(expDisallowed);
 
     // 3. general-purpose（可写）：只有 NATIVE_SUBAGENT_TOOLS + 委派噪声工具
     await jobs.callTool('delegate', { description: 'd', prompt: 'p', agent: 'general-purpose', run_in_background: false }, { cwd, backend, agents: scope }, 'tu3', new AbortController().signal);
-    const gpArgs = buildClaudeDelegateArgs(runs[3]!, 'claude');
-    expect(gpArgs[gpArgs.indexOf('--disallowedTools') + 1]!.split(',')).toEqual([...NATIVE_SUBAGENT_TOOLS, ...CLAUDE_DELEGATE_DISALLOWED_TOOLS]);
-    expect(gpArgs).not.toContain('--tools');
+    const gpRes = await claudeResources(runs[3]!);
+    expect([...(gpRes?.disable ?? [])]).toEqual([...NATIVE_SUBAGENT_TOOLS, ...CLAUDE_DELEGATE_DISALLOWED_TOOLS]);
+    expect(gpRes?.only).toBeUndefined();
 
     // 4. narrow（自定义 tools + disallowedTools）
     await jobs.callTool('delegate', { description: 'd', prompt: 'p', agent: 'narrow', run_in_background: false }, { cwd, backend, agents: scope }, 'tu4', new AbortController().signal);
-    const narrowArgs = buildClaudeDelegateArgs(runs[4]!, 'claude');
-    expect(narrowArgs[narrowArgs.indexOf('--tools') + 1]).toBe('Read,Grep,Glob');
-    expect(narrowArgs[narrowArgs.indexOf('--disallowedTools') + 1]!.split(',')).toEqual([...NATIVE_SUBAGENT_TOOLS, ...CLAUDE_DELEGATE_DISALLOWED_TOOLS, 'Bash', 'WebFetch']);
+    const narrowRes = await claudeResources(runs[4]!);
+    expect(narrowRes?.only).toEqual(['Read', 'Grep', 'Glob']);
+    expect([...(narrowRes?.disable ?? [])]).toEqual([...NATIVE_SUBAGENT_TOOLS, ...CLAUDE_DELEGATE_DISALLOWED_TOOLS, 'Bash', 'WebFetch']);
 
     // 5. star（tools: * 不传 --tools）
     await jobs.callTool('delegate', { description: 'd', prompt: 'p', agent: 'star', run_in_background: false }, { cwd, backend, agents: scope }, 'tu5', new AbortController().signal);
-    const starArgs = buildClaudeDelegateArgs(runs[5]!, 'claude');
-    expect(starArgs).not.toContain('--tools');
+    const starRes = await claudeResources(runs[5]!);
+    expect(starRes?.only).toBeUndefined();
 
     // 6. --tools 只管内置工具：MCP 工具名不传，带规则的写法取工具名；tools 为空视为没写
-    const toolsOf = (tools: string[]) => {
-      const a = buildClaudeDelegateArgs({ ...runs[4]!, tools }, 'claude');
-      return a.includes('--tools') ? a[a.indexOf('--tools') + 1] : undefined;
-    };
-    expect(toolsOf(['Read', 'mcp__github__search', 'Bash(git:*)', 'Bash(npm test)'])).toBe('Read,Bash');
-    expect(toolsOf(['mcp__github__search'])).toBe('');
-    expect(toolsOf([])).toBeUndefined();
-    expect(toolsOf(['  '])).toBeUndefined();
+    const toolsOf = async (tools: string[]) => (await claudeResources({ ...runs[4]!, tools }))?.only;
+    expect(await toolsOf(['Read', 'mcp__github__search', 'Bash(git:*)', 'Bash(npm test)'])).toEqual(['Read', 'Bash']);
+    expect(await toolsOf(['mcp__github__search'])).toEqual([]);
+    expect(await toolsOf([])).toBeUndefined();
+    expect(await toolsOf(['  '])).toBeUndefined();
   });
 
   it('类型开关：关闭某类型后，委派 resolveAgent 报错拦截；原生 Agent(name) deny 不再生成', async () => {
@@ -534,7 +551,13 @@ describe('多窗口同步（subagents.changed 广播）', () => {
       dots,
       sessions,
       delegateBackends: {
-        claude: new ClaudeBackend({ claudePath: 'fake-claude', isLoggedIn: () => true }),
+        claude: {
+          id: 'claude',
+          label: 'Claude',
+          available: () => true,
+          models: async () => ({ models: [], current: null, at: 0 }),
+          run: async () => ({ stopReason: 'end_turn', response: 'ok', sessionId: 's', toolCalls: 0 }),
+        },
         agy: {
           id: 'agy',
           label: 'Antigravity',
@@ -705,11 +728,23 @@ describe('登录检测（防抖动）与 routeStatus 原因', () => {
     let agyBin: string | null = null;
     let agyLoggedIn: boolean | null = false;
 
-    const claudeBackend = new ClaudeBackend({
-      resolve: () => claudeBin,
-      isLoggedIn: () => claudeLoggedIn,
-      isAccountLoggedIn: () => claudeLoggedIn,
-    });
+    const claudeBackend = {
+      id: 'claude',
+      label: 'Claude',
+      models: async () => ({ models: [], current: null, at: 0 }),
+      run: async () => ({ stopReason: 'end_turn', response: 'ok', sessionId: 's', toolCalls: 0 }),
+      availability: () => {
+        if (!claudeBin) return { ok: false, reason: '未安装 Claude CLI' };
+        if (!claudeLoggedIn) return { ok: false, reason: 'Claude 子代理账号未登录' };
+        return { ok: true };
+      },
+      accountAvailability: (_id: string) => {
+        if (!claudeBin) return { ok: false, reason: '未安装 Claude CLI' };
+        if (!claudeLoggedIn) return { ok: false, reason: 'Claude 账号未登录' };
+        return { ok: true };
+      },
+      available: () => !!claudeBin && claudeLoggedIn,
+    };
     const agyBackend = {
       id: 'agy',
       label: 'Antigravity',

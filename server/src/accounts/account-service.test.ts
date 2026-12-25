@@ -2045,9 +2045,7 @@ it('仅临时回环：六族登录只发瞬时阶段，HTTP 变更与 WS 一致�
   const { captureClaudeGeneration, recordClaudeRateLimitEvent } = await import('../ledger/collect/claudeSnapshots.js');
   const { ledger } = await import('../ledger/sink.js');
   const managers = await import('../claude/manager.js');
-  const backends = await import('../delegate/claudeBackend.js');
   const { Manager } = managers;
-  const { ClaudeBackend } = backends;
   const managerCtor = vi.spyOn(managers, 'Manager').mockImplementation(opts => {
     expect(opts.subagentConfigDir?.()).toBeNull();
     expect(opts.subagentCachedModels?.('agy', 'absent')).toBeNull();
@@ -2055,7 +2053,6 @@ it('仅临时回环：六族登录只发瞬时阶段，HTTP 变更与 WS 一致�
     expect(opts.subagentStateAccounts?.().unavailableReason('agy')).toBeTruthy();
     return new Manager(opts);
   });
-  const backendCtor = vi.spyOn(backends, 'ClaudeBackend').mockImplementation(opts => new ClaudeBackend(opts));
   cleanup.push(() => delegateQuota.reset());
   const { startServer } = await import('../server.js');
   const execution = await captureExecutionDeps();
@@ -2223,7 +2220,6 @@ it('仅临时回环：六族登录只发瞬时阶段，HTTP 变更与 WS 一致�
     const retire = vi.spyOn(GenericPool.prototype, 'retireAll');
     const retireCodex = vi.spyOn(CodexPool.prototype, 'retireAll');
     const clear = vi.spyOn(CodexPool.prototype, 'clearIncompatible');
-    const retireClaude = vi.spyOn(ClaudeBackend.prototype, 'retireAll');
     const textRetire = vi.spyOn(execution.AcpTranslatePools.prototype, 'retire');
     const createPool = vi.spyOn(execution.AcpTranslatePools.prototype, 'pool');
     const stops = [stopPool, vi.spyOn(GenericPool.prototype, 'stopAll'), vi.spyOn(CodexPool.prototype, 'stopAll')];
@@ -2231,7 +2227,7 @@ it('仅临时回环：六族登录只发瞬时阶段，HTTP 变更与 WS 一致�
     for (const id of DELEGATE_BACKEND_IDS) {
       const acpId = id !== 'claude' && id !== 'pi' && id !== 'codex';
       for (const event of ['update', 'direct', 'unchanged', 'proxy'] as const) {
-        for (const spy of [retire, retireCodex, clear, retireClaude, textRetire]) spy.mockClear();
+        for (const spy of [retire, retireCodex, clear, textRetire]) spy.mockClear();
         if (event === 'update') update(id);
         else runtime.setProxyRuntime({ directBackends: event === 'proxy' ? [] : [id] });
         const changed = event !== 'unchanged';
@@ -2247,7 +2243,6 @@ it('仅临时回环：六族登录只发瞬时阶段，HTTP 变更与 WS 一致�
         expect(retireCodex).toHaveBeenCalledTimes(changed && id === 'codex' ? 2 : 0);
         expect(new Set(retireCodex.mock.contexts).size).toBe(retireCodex.mock.calls.length);
         expect(clear).toHaveBeenCalledTimes(event === 'update' && id === 'codex' ? 2 : 0);
-        expect(retireClaude).toHaveBeenCalledTimes(id === 'claude' && (event === 'direct' || event === 'proxy') ? 1 : 0);
       }
     }
     runtime.setProxyRuntime(originalRuntime);
@@ -2524,7 +2519,6 @@ it('仅临时回环：六族登录只发瞬时阶段，HTTP 变更与 WS 一致�
     for (const [opts] of codexCtor.mock.calls) expect(opts!.executionGeneration!('default')).toBeUndefined();
     db.write([{ op: 'hideLocal', family: 'codex', identity: null }]);
     expect(generation).toBeTypeOf('function');
-    expect(backendCtor.mock.calls[0][0]?.claudeGeneration).toBe(generation);
     const original = captureClaudeGeneration(key.id, generation);
     expect(original?.()).toBe(true);
     expect(generation?.('absent')).toBeUndefined();

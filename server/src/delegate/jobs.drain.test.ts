@@ -8,7 +8,6 @@ import type { DelegateJobInfo, DelegateNotification } from '@cosyee/shared';
 import { pathKey } from '../paths.js';
 import { AcpBackend, AcpPool, type AcpFlavor } from './acpPool.js';
 import { BackendError, type BackendResult, type BackendRunOptions, type DelegateBackend } from './backend.js';
-import { ClaudeBackend } from './claudeBackend.js';
 import { createCodexAdapter } from '../engine/adapters/codex/index.js';
 import type { DriverProcess } from '../engine/contract.js';
 import { createDelegateBackend } from '../engine/host/delegateBackend.js';
@@ -725,77 +724,6 @@ describe('DelegateJobs.drain / cancelDrain', () => {
     const report = await drainP;
 
     expect(events).toEqual(['tool_execution_end', 'abort']);
-    expect(report).toEqual({ paused: [cid], finished: [], forced: [] });
-    expect(jobs.list().find((j) => j.conversationId === cid)?.state).toBe('paused');
-  });
-
-  it('Claude 委派后端：在 tool_result 之后调用 killTree，任务置 paused', async () => {
-    const events: string[] = [];
-    let sendLine!: (o: Json) => void;
-    let procRef: any = null;
-    const kill = vi.fn((pid: number) => {
-      events.push(`kill:${pid}`);
-      if (procRef) {
-        procRef.stdout.end();
-        procRef.emit('exit', null, 'SIGTERM');
-        procRef.emit('close', null, 'SIGTERM');
-      }
-    });
-
-    const spawn = vi.fn(() => {
-      const ee = new EventEmitter() as any;
-      ee.stdin = new Writable({
-        write(_chunk, _enc, cb) {
-          cb();
-        },
-      });
-      ee.stdout = new PassThrough();
-      ee.stderr = new PassThrough();
-      ee.pid = 4400;
-      procRef = ee;
-      sendLine = (o: Json) => void ee.stdout.write(JSON.stringify(o) + '\n');
-      ee.stdin.on('finish', () => {
-        sendLine({ type: 'system', subtype: 'init', session_id: 'cl-sess-1', model: 'claude-sonnet-4-5' });
-        sendLine({
-          type: 'assistant',
-          message: {
-            id: 'm1',
-            content: [{ type: 'tool_use', id: 'cl-t1', name: 'Bash', input: { command: 'echo 1' } }],
-          },
-        });
-      });
-      return ee;
-    });
-
-    const backend = new ClaudeBackend({
-      claudePath: '/fake/claude',
-      spawn: spawn as any,
-      kill,
-    });
-
-    const jobs = new DelegateJobs({ git: noGit, limiter: new WorkspaceLimiter() });
-    const ctx = makeCtx({ backend });
-    const res = await jobs.callTool('delegate', { agent: 'general-purpose', prompt: 'run claude', run_in_background: true }, ctx, 'tu-cl', new AbortController().signal);
-    const cid = extractConvId(res);
-    await waitUntil(() => typeof sendLine === 'function');
-    await tick(20);
-
-    const drainP = jobs.drain({ timeoutMs: 5000 });
-    await tick(20);
-    // tool_result 未产生前不杀进程
-    expect(events).toEqual([]);
-
-    events.push('tool_result');
-    sendLine({
-      type: 'user',
-      message: {
-        role: 'user',
-        content: [{ type: 'tool_result', tool_use_id: 'cl-t1', content: '1', is_error: false }],
-      },
-    });
-    const report = await drainP;
-
-    expect(events).toEqual(['tool_result', 'kill:4400']);
     expect(report).toEqual({ paused: [cid], finished: [], forced: [] });
     expect(jobs.list().find((j) => j.conversationId === cid)?.state).toBe('paused');
   });

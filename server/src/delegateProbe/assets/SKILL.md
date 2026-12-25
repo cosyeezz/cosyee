@@ -64,7 +64,7 @@ description: 仅在用户主动要求时触发。测量各委派后端（claude 
 
 | 后端 | 常量名 | 源码位置 | 单位 / 语义 |
 |---|---|---|---|
-| `claude` | `CLAUDE_DELEGATE_DISALLOWED_TOOLS` | `server/src/delegate/claudeBackend.ts` | 工具名（deny） |
+| `claude` | `CLAUDE_DELEGATE_DISALLOWED_TOOLS` | `server/src/delegate/parse/claude.ts` | 工具名（deny） |
 | `codex` | `CODEX_DELEGATE_DISABLED_FEATURES` | `server/src/delegate/codexAppServer.ts` | 功能开关名（deny） |
 | `agy` | `AGY_DELEGATE_AGENT_TOOLS` | `server/src/accounts/agy-env.ts` | 工具名（allow 白名单） |
 | `codebuddy` | `CODEBUDDY_DENIED_TOOLS` | `server/src/accounts/codebuddy-env.ts` | 工具名（deny） |

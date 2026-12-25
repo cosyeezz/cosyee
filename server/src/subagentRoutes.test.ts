@@ -13,7 +13,6 @@ import {
 } from '@cosyee/shared';
 import { writeApiConfig } from './accounts/api-config.js';
 import type { BackendResult, BackendRunOptions, DelegateBackend } from './delegate/backend.js';
-import { ClaudeBackend } from './delegate/claudeBackend.js';
 import { DelegateJobs } from './delegate/jobs.js';
 import type { DelegateIdRecord } from './delegate/record.js';
 import { delegateQuota, QuotaMemory } from './delegate/quota.js';
@@ -949,27 +948,6 @@ describe('HTTP GET /api/delegate/models 参数透传与校验', () => {
       await new Promise<void>((resolve) => server.close(() => resolve()));
       await store.idle();
     }
-  });
-});
-
-describe('ClaudeBackend accountAvailability', () => {
-  it('ClaudeBackend.accountAvailability：未装 CLI / 账号不存在 / 未登录 / 正常', () => {
-    const noCli = new ClaudeBackend({ resolve: () => null });
-    expect(noCli.accountAvailability('default')).toEqual({ ok: false, reason: '未安装 Claude CLI' });
-
-    const loggedMap: Record<string, boolean | null> = {
-      default: true,
-      unlogged: false,
-      removed: null,
-    };
-    const claude = new ClaudeBackend({
-      resolve: () => 'fake-claude',
-      isAccountLoggedIn: (id) => (id in loggedMap ? loggedMap[id]! : null),
-    });
-    expect(claude.accountAvailability('removed')).toEqual({ ok: false, reason: 'Claude 账号已移除' });
-    expect(claude.accountAvailability('unknown')).toEqual({ ok: false, reason: 'Claude 账号已移除' });
-    expect(claude.accountAvailability('unlogged')).toEqual({ ok: false, reason: 'Claude 账号未登录' });
-    expect(claude.accountAvailability('default')).toEqual({ ok: true });
   });
 });
 

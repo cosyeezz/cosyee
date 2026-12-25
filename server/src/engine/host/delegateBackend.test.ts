@@ -3,9 +3,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { CachePoint } from '@cosyee/shared';
-import { isolatedAccountsRoot } from '../../accounts/isolated.js';
 import { BackendError } from '../../delegate/backend.js';
-import { ClaudeBackend } from '../../delegate/claudeBackend.js';
 import { classifyFailure } from '../../delegate/failure.js';
 import type { SyncedMcp } from '../../delegate/mcpSync.js';
 import { fault, type EngineAdapter } from '../contract.js';
@@ -903,34 +901,7 @@ describe('D7 abort 与 stop', () => {
   });
 });
 
-describe('独立 Claude 账号：委派拦截与模型钩子', () => {
-  it('ClaudeBackend.run 拒绝独立目录且 0 次本机 spawn', async () => {
-    const prevHome = process.env.COSYEE_HOME;
-    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'cosyee-cb-iso-'));
-    cleanups.push(() => {
-      if (prevHome === undefined) delete process.env.COSYEE_HOME;
-      else process.env.COSYEE_HOME = prevHome;
-      fs.rmSync(tmp, { recursive: true, force: true });
-    });
-    process.env.COSYEE_HOME = tmp;
-    const isoDir = path.join(isolatedAccountsRoot('claude'), 'iso1');
-    fs.mkdirSync(isoDir, { recursive: true });
-    const spawn = vi.fn();
-
-    const backend = new ClaudeBackend({
-      claudePath: 'claude',
-      spawn: spawn as never,
-      resolveAccount: (id) => (id === 'iso1' ? { id: 'iso1', dir: isoDir } : null),
-    });
-    await expect(backend.run({
-      cwd: tmp,
-      prompt: 'hi',
-      routeAccountId: 'iso1',
-      signal: new AbortController().signal,
-    })).rejects.toThrow('这个账号只能在虚拟机里使用');
-    expect(spawn).not.toHaveBeenCalled();
-  });
-
+describe('独立 Claude 账号：模型钩子', () => {
   it('GenericDelegateBackend(claude).models 经 cliModelList 钩子在独立账号取不到时安全返回，不触发本机', async () => {
     const kit = createKit([{ type: 'claude', accounts: [{ id: 'iso1' }] }]);
     cleanups.push(() => kit.dispose());

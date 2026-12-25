@@ -27,7 +27,7 @@ export const SHARED_FILES = ['settings.json', 'CLAUDE.md', 'history.jsonl', 'key
 
 /**
  * 子代理配置空间共享的目录（隔离 projects / file-history / todos / plans / tasks / session-env / paste-cache / skills）。
- * 用户级插件、输出风格、hooks 不进子代理：子代理只带项目级指令（另见 claudeBackend 的 --setting-sources project,local）
+ * 用户级插件、输出风格、hooks 不进子代理：子代理只带项目级指令（另见 Claude 引擎委派的 --setting-sources project,local）
  */
 export const SUBAGENT_SHARED_DIRS = [
   'agents',

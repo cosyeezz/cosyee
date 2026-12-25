@@ -409,6 +409,7 @@ describe('Claude 委派接入新引擎：旧会话与压缩', () => {
       kiro: { method: 'kiroCli', credentialId: 1, keyId: 1 } } as ApiConfig);
     await expect(run({ defaults: { model: 'opus', effort: null } })).rejects.toThrow(/Kiro 账号 A 没有 opus 模型（可用：sonnet、haiku）/);
     expect(runs()).toEqual([]);
+    expect(backend.cachedModels('a')).toMatchObject({ current: { model: 'sonnet', effort: null } });
     expect(await backend.models({ cwd, accountId: 'a' })).toMatchObject({ current: { model: 'sonnet' } });
   });
 

@@ -5,7 +5,7 @@ import { sanitizeDelegateTuning, tunedAllowList, tunedDenyList } from '@cosyee/s
 import { afterEach, describe, expect, it } from 'vitest';
 import { agyDelegateAgentContent, AGY_DELEGATE_AGENT_TOOLS } from './accounts/agy-env.js';
 import { CODEBUDDY_DENIED_TOOLS, ensureCodeBuddySettings } from './accounts/codebuddy-env.js';
-import { buildClaudeDelegateArgs } from './delegate/claudeBackend.js';
+import { createDelegateBackend } from './engine/host/delegateBackend.js';
 import { CLAUDE_DELEGATE_DISALLOWED_TOOLS } from './delegate/parse/claude.js';
 import { codexDelegateFeatureArgs, DELEGATE_FEATURE_ARGS } from './delegate/codexAppServer.js';
 import { DSH_DISABLED_PLUGINS, renderDshPatch } from './delegate/dshPatch.js';
@@ -39,14 +39,30 @@ describe('sanitizeDelegateTuning', () => {
 });
 
 describe('各后端默认不变、覆盖生效', () => {
-  it('Claude：子代理工具恒禁用，覆盖可增减其余', () => {
-    const disallowedOf = () => {
-      const a = buildClaudeDelegateArgs({ sessionId: 's', systemPrompt: 'p' }, 'claude');
-      return a[a.indexOf('--disallowedTools') + 1]!.split(',');
+  it('Claude：子代理工具恒禁用，覆盖可增减其余', async () => {
+    const disallowedOf = async () => {
+      let disable: readonly string[] = [];
+      const registry = {
+        machine: 'local',
+        list: async () => [{ type: 'claude', machine: 'local', label: 'Claude', icon: '', contractVersion: 1, available: true, capabilities: [] }],
+        get: async () => ({
+          machine: 'local',
+          accounts: async () => [{ ref: { type: 'claude', accountId: 'default' }, label: 'default', loggedIn: true }],
+          open: async (spec: { resources?: { tools?: { disable?: readonly string[] } } }) => {
+            disable = spec.resources?.tools?.disable ?? [];
+            throw new Error('stop');
+          },
+        }),
+      } as unknown as Parameters<typeof createDelegateBackend>[0];
+      const backend = await createDelegateBackend(registry, 'claude');
+      await backend.run({ cwd: process.cwd(), prompt: 'p', signal: new AbortController().signal }).catch((e) => {
+        if (!(e instanceof Error) || !e.message.includes('stop')) throw e;
+      });
+      return [...disable];
     };
-    expect(disallowedOf()).toEqual([...NATIVE_SUBAGENT_TOOLS, ...CLAUDE_DELEGATE_DISALLOWED_TOOLS]);
+    expect(await disallowedOf()).toEqual([...NATIVE_SUBAGENT_TOOLS, ...CLAUDE_DELEGATE_DISALLOWED_TOOLS]);
     setDelegateTuning({ extraDenied: { claude: ['Monitor'] }, allowed: { claude: ['Skill', NATIVE_SUBAGENT_TOOLS[0]] } });
-    const got = disallowedOf();
+    const got = await disallowedOf();
     expect(got).toContain('Monitor');
     expect(got).not.toContain('Skill');
     expect(got).toContain(NATIVE_SUBAGENT_TOOLS[0]);

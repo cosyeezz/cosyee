@@ -7,7 +7,6 @@ import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { withEffectiveModels, type ApiConfig } from '../accounts/api-config.js';
 import { setClaudeApiResolver } from '../claude/bin.js';
 import { createClaudeRunner, type ClaudeTranslateDeps } from '../translate/claudeRunner.js';
-import { ClaudeBackend } from './claudeBackend.js';
 
 const kiro: ApiConfig = {
   authType: 'apiKey', apiKey: 'synthetic', baseUrl: '',
@@ -52,28 +51,14 @@ function runtime(resolve: NonNullable<ClaudeTranslateDeps['apiConfigFor']>, retr
     claudePath: () => 'mock', candidates: () => ['selected'], cwd: () => cwd,
     prepare, finish, apiConfigFor, spawn: spawn as never,
   };
-  const backend = new ClaudeBackend({
-    claudePath: 'mock', prepareAccount: prepare, finishAccount: finish, apiConfigFor, spawn: deps.spawn,
-  });
-  const opts = { cwd, accountId: 'selected', sessionId: 'saved', signal: new AbortController().signal };
-  return { deps, backend, opts, finish, spawn, apiConfigFor, model: () => model, window: () => window };
+  return { deps, finish, spawn, apiConfigFor, model: () => model, window: () => window };
 }
 
-it.each([true, false])('压缩窗口使用生效映射，不改变续接模型，自定义 %s', async custom => {
-  const h = runtime(id => id === 'selected' ? withEffectiveModels({ ...kiro, modelsCustom: custom }, groups) : null);
-  expect((await h.backend.compact(h.opts)).ok).toBe(true);
-  expect(h.apiConfigFor).toHaveBeenCalledWith('selected');
-  expect(h.model()).toBeNull();
-  expect(h.window()).toBe(custom ? undefined : '933000');
-});
-
-it('解析返回 null 时不从旧文件恢复 Kiro 类型和模型，保留订阅的认证重试', async () => {
+it('解析返回 null 时不从旧文件恢复 Kiro 类型和模型', () => {
   const h = runtime(() => null, true);
-  await expect(h.backend.run({ ...h.opts, prompt: 'test' })).resolves.toMatchObject({ response: 'ok' });
-  expect((await h.backend.compact(h.opts)).ok).toBe(true);
   createClaudeRunner(h.deps, route).dispose();
   expect(h.model()).toBeNull();
-  expect(h.apiConfigFor.mock.calls).toEqual([['selected'], ['selected'], ['selected']]);
+  expect(h.apiConfigFor.mock.calls).toEqual([['selected']]);
 });
 
 it('翻译在启动前拒绝组映射未提供的模型，默认使用组模型', () => {
@@ -92,11 +77,9 @@ it.each(['api', 'claude'] as const)('非 Kiro 翻译保留 %s 路线模型', gro
   expect(h.model()).toBe('opus');
 });
 
-it('解析异常不启动、不回显原错，结束已准备的账号', async () => {
+it('解析异常不启动、不回显原错，结束已准备的账号', () => {
   const h = runtime(() => { throw new Error('private-detail'); });
   expect(() => createClaudeRunner(h.deps, route)).toThrow(/^Claude 账号配置不可用$/);
-  await expect(h.backend.run({ ...h.opts, prompt: 'test' })).rejects.toThrow(/^Claude 账号配置不可用$/);
-  expect(await h.backend.compact(h.opts)).toEqual({ ok: false, detail: 'Claude 账号配置不可用' });
   expect(h.spawn).not.toHaveBeenCalled();
-  expect(h.finish).toHaveBeenCalledTimes(3);
+  expect(h.finish).toHaveBeenCalledTimes(1);
 });

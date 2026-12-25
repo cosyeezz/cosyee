@@ -1,5 +1,4 @@
 // Claude 委派共用的输出解析、模型映射、参数与上下文窗口计算。
-import { spawn as nodeSpawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import {
   ALIAS_ORDER,
@@ -492,44 +491,14 @@ export function kiroModelCheck(
   return { model: fallback, available };
 }
 
-export interface SubagentAccountContext {
-  id: string;
-  /** 传给 CLAUDE_CONFIG_DIR 的目录（子代理配置空间；未启用子代理空间时可为 null） */
-  dir: string | null;
-  /** 主代理账号目录（API / Kiro 环境变量的读取来源；默认账号为 null） */
-  mainDir: string | null;
-}
-
 export interface ClaudeBackendOptions {
   claudeGeneration?: (accountId: string) => number | undefined;
-  /** 固定 claude 路径（null = 不可用）；不传则调用 findClaude() */
-  claudePath?: string | null;
-  resolve?: () => string | null;
   /** 新会话选用的子代理账号 id；不传则退回 o.account?.id 或 DEFAULT_ID */
   subagentAccountId?: () => string;
-  /** 当前选中的 Claude 子代理账号是否已登录（便宜的本地检查，不启进程不联网）；不传默认为 true */
-  isLoggedIn?: () => boolean;
-  /** 指定账号是否已登录（便宜的本地检查）：true / false；null = 账号不存在；不传 = 视为已登录 */
-  isAccountLoggedIn?: (accountId: string) => boolean | null;
-  /** 启动子代理进程前准备其配置空间（建共享链接、同步 .claude.json、主→子同步凭据）；账号不存在返回 null */
-  prepareAccount?: (accountId: string) => SubagentAccountContext | null;
-  /** 子代理进程退出后回写凭据（子→主，较新者胜） */
-  finishAccount?: (accountId: string) => void;
-  /** 账号的 API / Kiro 配置（模型映射来源）；不传 = 只认 prepareAccount 返回的 mainDir（列模型时视为订阅账号） */
+  /** 账号的 API / Kiro 配置（模型映射来源） */
   apiConfigFor?: (accountId: string) => ApiConfig | null;
   /** 账号的 CLI 模型表（/api/models 那份；决定强度档位）；refresh=true 时 Kiro 账号会先重新拉映射。拿不到返回 null */
   cliModelList?: (accountId: string, refresh: boolean) => Promise<readonly CliModel[] | null>;
   /** 账号显示名（报错文案用） */
   accountLabel?: (accountId: string) => string | null;
-  /** 兼容旧调用：续接时按 accountId 找回账号目录；不传则只认主会话账号与默认账号 */
-  resolveAccount?: (accountId: string) => { id: string; dir: string | null } | null;
-  /** 测试用：替换 spawn / kill */
-  spawn?: typeof nodeSpawn;
-  kill?: (pid: number) => void;
-  /** 收到 result / stdout 结束 / exit 后等待进程完全 close 的宽限时间（毫秒），默认 5000 */
-  exitGraceMs?: number;
-  /** 多久没有任何输出（且没有工具在跑）算卡死，默认 10 分钟 */
-  idleOutputMs?: number;
-  /** 有工具在跑时多久没有任何输出算卡死，默认 30 分钟 */
-  toolIdleMs?: number;
 }

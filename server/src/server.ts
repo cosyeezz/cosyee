@@ -17,7 +17,6 @@ import { ApplicationPlugins } from './engine/host/applicationPlugins.js';
 import { ProxyService } from './proxy/service.js';
 import { createProxyKernelAdapter } from './components/proxyKernel.js';
 import crypto from 'node:crypto';
-import { spawn, type SpawnOptions } from 'node:child_process';
 import type { AccountFamily, AccountKey } from '@cosyee/shared';
 import fs from 'node:fs';
 import http from 'node:http';
@@ -54,7 +53,6 @@ import { Manager, RESUME_STAGGER_MS } from './claude/manager.js';
 import type { RunnerTimings } from './claude/runnerTypes.js';
 import { isEngineId, SessionEngines } from './engine/sessionEngines.js';
 import { isAcpEngine, type EngineId } from './engine/types.js';
-import { ClaudeBackend } from './delegate/claudeBackend.js';
 import { cachedMappedDelegateModels } from './delegate/parse/claude.js';
 import { setCodeBuddyQuotaSink } from './delegate/codebuddyAcp.js';
 import { CodeBuddyCli } from './delegate/codebuddyCli.js';
@@ -139,7 +137,7 @@ import { Replies } from './replies.js';
 import { startUploadSweeper } from './uploads.js';
 import { Previews } from './preview.js';
 import type { AssocProbe, Spawner } from './reveal.js';
-import { defaultCollabWorkspace, cosyeeHome, baseClaudeHome, subagentAccountDir, isSafeId, normalizeDir, pathKey } from './paths.js';
+import { defaultCollabWorkspace, cosyeeHome, baseClaudeHome, isSafeId, normalizeDir, pathKey } from './paths.js';
 import { listLocalAgentNames, setRemoteAgentsProvider } from './delegate/agents.js';
 import { RemoteBackend } from './delegate/remote.js';
 import { CollabDb } from './collab/db.js';
@@ -622,34 +620,6 @@ async function assembleServer(
     },
     onChanged: () => notifyPiChanged(),
   });
-  // 翻译、一次性任务和委派的逻辑完成可能早于子进程退出；以实际子空间核实 ID，close 才归还。
-  const subagentProcesses = new Map<string, number>();
-  const spawnSubagent = ((command: string, args: readonly string[], options: SpawnOptions) => {
-    const dir = options.env?.CLAUDE_CONFIG_DIR;
-    const credDir = options.env?.CLAUDE_SECURESTORAGE_CONFIG_DIR;
-    const id = dir && path.basename(dir);
-    if (vmMode) throw new HttpError(409, '虚拟机模式下不能从本机启动 Claude');
-    if (isIsolatedDir(dir, 'claude') || isIsolatedDir(credDir, 'claude')
-      || (id && isIsolatedDir(accounts?.dirFor(id), 'claude'))) {
-      throw new HttpError(409, '这个账号只能在虚拟机里使用');
-    }
-    const lease = id && pathKey(dir) === pathKey(subagentAccountDir(id)) && useAccount({ family: 'claude', id });
-    if (!lease) throw new HttpError(409, 'Claude 账号配置不可用');
-    try {
-      const child = spawn(command, args, options);
-      subagentProcesses.set(id, (subagentProcesses.get(id) ?? 0) + 1);
-      child.once('close', () => {
-        const count = (subagentProcesses.get(id) ?? 1) - 1;
-        if (count) subagentProcesses.set(id, count);
-        else subagentProcesses.delete(id);
-        lease.release();
-      });
-      return child;
-    } catch (error) {
-      lease.release();
-      throw error;
-    }
-  }) as typeof spawn;
   const claudeModels = {
     // 委派模型列表按账号的模型映射（Kiro / 配了映射的 API 账号），强度取该账号的 CLI 模型表
     apiConfigFor: resolveApi,
@@ -658,15 +628,6 @@ async function assembleServer(
     subagentAccountId: () => routesReady() && accounts ? accounts.subagentClaudeId() : '',
     claudeGeneration,
   };
-  const claudeBackend = new ClaudeBackend({
-    ...claudeModels,
-    claudePath: opts.claudePath,
-    spawn: spawnSubagent,
-    isLoggedIn: () => routesReady() && !!accounts?.subagentClaudeLoggedIn(),
-    isAccountLoggedIn: (id) => routesReady() && accounts ? accounts.claudeLoggedIn(id) : null,
-    prepareAccount: (id) => routesReady() && accounts ? accounts.prepareSubagent(id) : null,
-    finishAccount: (id) => { if (accountsOpen()) accounts?.syncSubagentBack(id); },
-  });
   // 选中翻译：译文按会话存 sidecar（~/.cosyee/translations/<id>.json）
   const translationStore = new TranslationStore(dots.stateDir);
   sessions.setFlags({
@@ -1870,10 +1831,8 @@ async function assembleServer(
   const dualBusy = (type: string, id?: string) => dual.opened?.busy(type, id) ?? 0;
   const dualStop = (type: string, id: string, force?: boolean) =>
     !dual.opened || (force ? (dual.opened.reset(type, id), true) : dual.opened.stop(type, id));
-  const claudeDelegates = (id?: string) => {
-    const spawned = id === undefined ? [...subagentProcesses.values()].reduce((sum, n) => sum + n, 0) : subagentProcesses.get(id) ?? 0;
-    return spawned + Math.max(delegateBackends.claude.runningCount(id), dualBusy('claude', id)) + dualBusy('kirocli', id);
-  };
+  const claudeDelegates = (id?: string) =>
+    Math.max(delegateBackends.claude.runningCount(id), dualBusy('claude', id)) + dualBusy('kirocli', id);
   const familyDelegates = (family: AccountFamily, id?: string) => family === 'claude' ? claudeDelegates(id) : dualBusy(family, id);
   const mainCount = (family: AccountFamily, id?: string, idle = false) => {
     // Kiro 账号归在 Claude 家族
@@ -1937,13 +1896,11 @@ async function assembleServer(
     running: claudeRunning,
     processes: (id) => {
       if (!id) return 0;
-      const spawned = subagentProcesses.get(id) ?? 0;
-      const claude = spawned + Math.max(delegateBackends.claude.runningCount(id), dualRunning('claude', id));
+      const claude = Math.max(delegateBackends.claude.runningCount(id), dualRunning('claude', id));
       return mainCount('claude', id, true) + claude + dualRunning('kirocli', id);
     },
     stop: (match) => (match ? manager.stopAccounts(match, 5000) : manager.resetAll(5000)),
     stopDelegate: (id) => {
-      claudeBackend.stopAccount(id);
       delegateBackends.claude.stopAccount(id);
       dual.opened?.stop('claude', id);
       dual.opened?.stop('kirocli', id);
@@ -2619,7 +2576,6 @@ async function assembleServer(
   // 仅退役目标后端的已有进程，忙任务完成后再退出。
   const retireBackend = (id: DelegateBackendId) => {
     dual.opened?.retire(id);
-    if (id === 'claude') return claudeBackend.retireAll();
   };
   const unsubscribeBackendProxy = onProxyRuntimeChange((next, prev) => {
     for (const id of new Set([...next.directBackends, ...prev.directBackends])) {
