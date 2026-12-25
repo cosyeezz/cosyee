@@ -13,7 +13,6 @@ import { Accounts } from './accounts/index.js';
 import { isolatedAccountsRoot } from './accounts/isolated.js';
 import { KirocliAccountSource } from './accounts/kirocli-env.js';
 import { claudeEnv } from './claude/bin.js';
-import { kirocliAccountEnv } from './delegate/kirocliAcp.js';
 import { AccountSites } from './engine/adapters/claude/accounts.js';
 import { fault } from './engine/contract.js';
 import { KIRO_VM_ONLY, KiroService } from './kiro/index.js';
@@ -364,7 +363,6 @@ describe('两种模式的账号互不可用', () => {
     const sites = new AccountSites({ accounts: h.accounts } as never);
     expect((await sites.list()).map(a => a.ref.accountId)).not.toContain(id);
     expect(() => claudeEnv(dir)).toThrow();
-    expect(() => kirocliAccountEnv(dir, null)).toThrow('只能在虚拟机里使用');
     expect(h.accounts.validateTarget(id)).toMatchObject({ ok: false, error: '这个账号只能用于 Kiro' });
     expect(() => h.accounts.setDefaultAccount(id)).toThrow();
   });

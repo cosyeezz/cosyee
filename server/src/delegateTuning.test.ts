@@ -7,9 +7,7 @@ import { agyDelegateAgentContent, AGY_DELEGATE_AGENT_TOOLS } from './accounts/ag
 import { CODEBUDDY_DENIED_TOOLS, ensureCodeBuddySettings } from './accounts/codebuddy-env.js';
 import { createDelegateBackend } from './engine/host/delegateBackend.js';
 import { CLAUDE_DELEGATE_DISALLOWED_TOOLS } from './delegate/parse/claude.js';
-import { codexDelegateFeatureArgs, DELEGATE_FEATURE_ARGS } from './delegate/codexAppServer.js';
 import { DSH_DISABLED_PLUGINS, renderDshPatch } from './delegate/dshPatch.js';
-import { kirocliAgent } from './delegate/kirocliAcp.js';
 import { KIROCLI_EXCLUDED_TOOLS } from './delegate/parse/kirocli.js';
 import { NATIVE_SUBAGENT_TOOLS } from './delegate/mcp.js';
 import { getDelegateTuning, setDelegateTuning } from './delegate/tuning.js';
@@ -68,31 +66,17 @@ describe('各后端默认不变、覆盖生效', () => {
     expect(got).toContain(NATIVE_SUBAGENT_TOOLS[0]);
   });
 
-  it('codex：只调功能开关，固定参数保留', () => {
-    expect(codexDelegateFeatureArgs()).toEqual([...DELEGATE_FEATURE_ARGS]);
-    const args = codexDelegateFeatureArgs(sanitizeDelegateTuning({ extraDenied: { codex: ['web_search'] }, allowed: { codex: ['goals'] } }));
-    expect(args).toContain('features.web_search=false');
-    expect(args).not.toContain('features.goals=false');
-    // 原生子代理禁用项由 CodexProc 按版本加在最后，不归覆盖名单管
-    expect(args.some(a => /^(features\.multi_agent_v2|agents)\b/.test(a))).toBe(false);
-    expect(args).toContain('skills.bundled.enabled=false');
-  });
-
   it('agy：子代理工具表按覆盖增减', () => {
     expect(agyDelegateAgentContent()).toContain(`tools: [${AGY_DELEGATE_AGENT_TOOLS.join(', ')}]`);
     setDelegateTuning({ extraDenied: { agy: ['search_web'] }, allowed: { agy: ['list_dir'] } });
     expect(agyDelegateAgentContent()).toContain('tools: [read_file, write_file, edit_file, run_command, list_dir]');
   });
 
-  it('dsh / kirocli：插件与排除工具按覆盖增减', () => {
-    setDelegateTuning({ extraDenied: { dsh: ['tool-extra'], kirocli: ['web_fetch'] }, allowed: { dsh: [DSH_DISABLED_PLUGINS[0]!], kirocli: ['delegate'] } });
+  it('dsh：插件按覆盖增减', () => {
+    setDelegateTuning({ extraDenied: { dsh: ['tool-extra'] }, allowed: { dsh: [DSH_DISABLED_PLUGINS[0]!] } });
     const patch = renderDshPatch();
     expect(patch).toContain('- id: tool-extra\n  disabled: true');
     expect(patch).not.toContain(`- id: ${DSH_DISABLED_PLUGINS[0]}\n`);
-    const ex = kirocliAgent('P', 'auto').excludedTools as string[];
-    expect(ex).toContain('web_fetch');
-    expect(ex).not.toContain('delegate');
-    expect(ex).toHaveLength(KIROCLI_EXCLUDED_TOOLS.length);
   });
 
   it('codebuddy：settings.json 补上追加的、去掉放开的，保留用户自己的', () => {

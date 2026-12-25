@@ -8,7 +8,6 @@ import type { JobRecord, OrphanProcess, ToolCallRecord } from '@cosyee/shared';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { ProcessInfo } from '../claude/bin.js';
 import { Monitor, type MonitorSignal } from '../evolve/monitor.js';
-import { AcpPool, type AcpFlavor } from './acpPool.js';
 import type { BackendResult, BackendRunOptions, DelegateBackend } from './backend.js';
 import type { GitRunner } from './context.js';
 import {
@@ -915,99 +914,5 @@ describe('DelegateJobs 监控埋点与孤儿检测', () => {
     expect(jobRecs.find((j) => j.jobId === 'tu-quick')?.peakContextTokens).toBe(50_000);
     expect(jobRecs.find((j) => j.jobId === 'tu-kiro')?.peakContextTokens).toBe(350_000);
     expect(jobRecs.find((j) => j.jobId === 'tu-stop-timer')?.peakContextTokens).toBeUndefined();
-  });
-});
-
-describe('AcpPool.processFor', () => {
-  it('返回会话所在常驻进程的 pid、activeSessions 与 exclusive', async () => {
-    class FakeChild extends EventEmitter {
-      pid = 4321;
-      stdin = new PassThrough();
-      stdout = new PassThrough();
-      stderr = new PassThrough();
-      constructor(private readonly onMsg: (m: any, c: FakeChild) => void) {
-        super();
-        let buf = '';
-        this.stdin.on('data', (d) => {
-          buf += d.toString();
-          for (;;) {
-            const idx = buf.indexOf('\n');
-            if (idx < 0) break;
-            const line = buf.slice(0, idx).trim();
-            buf = buf.slice(idx + 1);
-            if (line) this.onMsg(JSON.parse(line), this);
-          }
-        });
-      }
-      send(m: any) {
-        this.stdout.write(JSON.stringify(m) + '\n');
-      }
-    }
-
-    const promptResolvers = new Map<string, () => void>();
-    let seq = 0;
-    const flavor: AcpFlavor = {
-      id: 'test-acp',
-      label: 'TestACP',
-      spawnArgs: () => ['acp'],
-      notLoggedInMessage: () => 'not logged in',
-      parseModels: () => null,
-    };
-
-    const pool = new AcpPool({
-      flavor,
-      kill: () => {},
-      spawn: (() =>
-        new FakeChild((m, c) => {
-          if (m.method === 'initialize') c.send({ jsonrpc: '2.0', id: m.id, result: {} });
-          else if (m.method === 'session/new') c.send({ jsonrpc: '2.0', id: m.id, result: { sessionId: `sid-${++seq}` } });
-          else if (m.method === 'session/prompt') {
-            promptResolvers.set(m.params.sessionId, () => c.send({ jsonrpc: '2.0', id: m.id, result: { stopReason: 'end_turn' } }));
-          }
-        })) as any,
-    });
-
-    try {
-      const s1Ready = new Promise<string>((r) => {
-        void pool.run({
-          binPath: '/fake/acp',
-          cwd: '/work',
-          prompt: 'p1',
-          signal: new AbortController().signal,
-          onSession: (sid) => r(sid),
-        });
-      });
-      const sid1 = await s1Ready;
-      await new Promise((r) => setTimeout(r, 10));
-      // 独占一个会话
-      expect(pool.processFor(sid1, 'default')).toMatchObject({ pid: 4321, activeSessions: 1, exclusive: true });
-
-      // 同一进程再跑第二个会话 → 不再独占
-      const s2Ready = new Promise<string>((r) => {
-        void pool.run({
-          binPath: '/fake/acp',
-          cwd: '/work',
-          prompt: 'p2',
-          signal: new AbortController().signal,
-          onSession: (sid) => r(sid),
-        });
-      });
-      const sid2 = await s2Ready;
-      await new Promise((r) => setTimeout(r, 10));
-      expect(pool.processFor(sid1, 'default')).toMatchObject({ pid: 4321, activeSessions: 2, exclusive: false });
-      expect(pool.processFor(sid2, 'default')).toMatchObject({ pid: 4321, activeSessions: 2, exclusive: false });
-
-      // 结束 sid2 → sid1 恢复独占
-      promptResolvers.get(sid2)?.();
-      await new Promise((r) => setTimeout(r, 20));
-      expect(pool.processFor(sid1, 'default')).toMatchObject({ pid: 4321, activeSessions: 1, exclusive: true });
-
-      // 结束 sid1 → 两个都不再 busy，但会话仍在池里，exclusive 仍为 true（activeSessions = 0）
-      promptResolvers.get(sid1)?.();
-      await new Promise((r) => setTimeout(r, 20));
-      expect(pool.processFor(sid1, 'default')).toMatchObject({ pid: 4321, activeSessions: 0, exclusive: true });
-    } finally {
-      pool.dispose();
-    }
   });
 });

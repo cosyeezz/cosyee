@@ -8,7 +8,6 @@ import { TitleStore } from './claude/titleStore.js';
 import { AutoTitle, cleanSessionTitle, titleMaterial, TITLE_SYSTEM_PROMPT } from './claude/autotitle.js';
 import { Sessions } from './sessions.js';
 import { claudeEnv } from './claude/bin.js';
-import { kirocliAccountEnv } from './delegate/kirocliAcp.js';
 import { mainCaps } from './engine/types.js';
 import { runAuxiliaryText } from './translate/auxiliaryText.js';
 import type { TextRouteStep, TranslateCreateOptions, TranslateRunner } from './translate/engine.js';
@@ -214,9 +213,8 @@ describe('runAuxiliaryText 多候选标题生成', () => {
 });
 
 describe('关闭原生标题环境变量与各引擎 rename_session', () => {
-  it('claudeEnv 注入 CLAUDE_CODE_DISABLE_TERMINAL_TITLE=1，kirocliAccountEnv 注入 KIRO_DISABLE_SESSION_TITLE_LLM=1', () => {
+  it('claudeEnv 注入 CLAUDE_CODE_DISABLE_TERMINAL_TITLE=1', () => {
     expect(claudeEnv().CLAUDE_CODE_DISABLE_TERMINAL_TITLE).toBe('1');
-    expect(kirocliAccountEnv(null, null, {}).KIRO_DISABLE_SESSION_TITLE_LLM).toBe('1');
   });
 
   it.each(['claude', 'agy', 'codex', 'pi'] as const)('%s 引擎声明 rename_session', engine => {

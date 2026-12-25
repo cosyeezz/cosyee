@@ -24,18 +24,8 @@ import {
 } from './accounts/dsh-status.js';
 import { DshAccounts, platformBrowserUrl } from './accounts/dsh.js';
 import { Manager } from './claude/manager.js';
-import { AcpRpcError } from './delegate/acp.js';
 import { compareDshVersion, DshCli, isDshVersion } from './delegate/dshCli.js';
 import { dshNodeError, dshNodeProbeStats, nodeVersionOk, parseNodeVersion, readDshVersion, resetDshNodeCache, resolveDshInfo, resolveDshNode, resolveDshNodeDetailed } from './delegate/dsh.js';
-import {
-  dshAcpFlavor,
-  dshEffortOf,
-  dshModelList,
-  dshPromptText,
-  isDshAuthError,
-  parseDshConfigOptions,
-  resolveDshModelValue,
-} from './delegate/dshAcp.js';
 import { DELEGATE_AUTO_COMPACT_TOKENS, DELEGATE_NATIVE_COMPACT_RATIO } from './delegate/compact.js';
 import {
   DSH_COMPACT_HEADROOM,
@@ -330,10 +320,7 @@ describe('dsh 定位', () => {
         const resolved = resolveDshNodeDetailed(bin, process.env, 'linux');
         expect(resolved).toEqual({ node: dedicated, ok: true, error: null });
         expect(dshNodeError(bin, process.env, 'linux')).toBeNull();
-        const spec = dshAcpFlavor.spawnCommand!(bin, ['--profile', 'acp']);
-        expect(spec.command).toBe(resolved.node);
-        expect(spec.command).toBe(dedicated);
-        expect(spec.args).toEqual([bin, '--profile', 'acp']);
+        expect(resolveDshNode(bin, process.env, 'linux')).toBe(dedicated);
         // 无兼容解释器时拒绝启动
         setEngines(bin, '>=99.0.0');
         resetDshNodeCache();
@@ -341,7 +328,6 @@ describe('dsh 定位', () => {
         expect(bad.ok).toBe(false);
         expect(bad.error).toBe('DeepSeek Harness 需要 Node.js >=99.0.0 以上，本机是 24.24.0');
         expect(bad.error).not.toContain(home);
-        expect(() => dshAcpFlavor.spawnCommand!(bin, [])).toThrow(/需要 Node\.js >=99\.0\.0 以上/);
         expect(dshNodeError(bin, process.env, 'linux')).toBe('DeepSeek Harness 需要 Node.js >=99.0.0 以上，本机是 24.24.0');
       } finally {
         if (savedHome === undefined) delete process.env.COSYEE_HOME;
@@ -661,76 +647,6 @@ describe('DshUsageAdapter', () => {
     expect(await a.settle()).toEqual([]);
     expect(bareModel('deepseek-official/deepseek-v4-flash')).toBe('deepseek-v4-flash');
     expect(bareModel('["deepseek-account","deepseek-v4-pro"]')).toBe('deepseek-v4-pro');
-  });
-});
-
-// ───────────── ACP 适配 ─────────────
-
-const CONFIG_OPTIONS = [
-  {
-    id: 'model',
-    category: 'model',
-    currentValue: '["deepseek-official","deepseek-v4-flash"]',
-    options: [
-      { group: 'deepseek-official', options: [
-        { value: '["deepseek-official","deepseek-v4-flash"]', name: 'DeepSeek V4 Flash' },
-        { value: '["deepseek-official","deepseek-v4-pro"]', name: 'DeepSeek V4 Pro' },
-      ] },
-      { group: 'deepseek-account', options: [
-        { value: '["deepseek-account","deepseek-v4-pro"]', name: 'DeepSeek V4 Pro (账号)' },
-        { value: '["deepseek-account","deepseek-v4-max"]', name: 'DeepSeek V4 Max' },
-      ] },
-    ],
-  },
-  { id: 'reasoning_effort', currentValue: 'high', options: [{ value: 'off' }, { value: 'low' }, { value: 'high' }, { value: 'max' }] },
-];
-
-describe('dsh ACP 适配', () => {
-  it('解析 configOptions：分组元组、同名只列一次（当前组优先）、思考档位', () => {
-    const raw = parseDshConfigOptions(CONFIG_OPTIONS)!;
-    expect(raw.options).toHaveLength(4);
-    expect(raw.options[0]).toEqual({ value: '["deepseek-official","deepseek-v4-flash"]', group: 'deepseek-official', model: 'deepseek-v4-flash', name: 'DeepSeek V4 Flash' });
-    expect(raw.efforts).toEqual(['off', 'low', 'high', 'max']);
-    expect(raw.currentEffort).toBe('high');
-    const list = dshModelList(raw);
-    expect(list.map((m) => [m.value, m.displayName])).toEqual([
-      ['deepseek-v4-flash', 'DeepSeek V4 Flash'],
-      ['deepseek-v4-pro', 'DeepSeek V4 Pro'],
-      ['deepseek-v4-max', 'DeepSeek V4 Max'],
-    ]);
-    expect(list[0]!.efforts).toEqual(['none', 'low', 'high', 'max']);
-    expect(parseDshConfigOptions([])).toBeNull();
-    expect(parseDshConfigOptions('x')).toBeNull();
-  });
-
-  it('模型值：当前组优先，其次账号组；没有返回 null', () => {
-    const raw = parseDshConfigOptions(CONFIG_OPTIONS)!;
-    expect(resolveDshModelValue(raw, 'deepseek-v4-pro')).toBe('["deepseek-official","deepseek-v4-pro"]');
-    expect(resolveDshModelValue(raw, 'deepseek-v4-max')).toBe('["deepseek-account","deepseek-v4-max"]');
-    expect(resolveDshModelValue(raw, '["deepseek-account","deepseek-v4-pro"]')).toBe('["deepseek-official","deepseek-v4-pro"]');
-    expect(resolveDshModelValue(raw, 'gpt-5')).toBeNull();
-    expect(resolveDshModelValue(undefined, 'deepseek-v4-pro')).toBeNull();
-  });
-
-  it('思考强度就近映射', () => {
-    expect(dshEffortOf('none')).toBe('off');
-    expect(dshEffortOf('medium')).toBe('high');
-    expect(dshEffortOf('xhigh')).toBe('max');
-    expect(dshEffortOf('ultra')).toBe('max');
-    expect(dshEffortOf('low', ['high', 'max'])).toBe('high');
-    expect(dshEffortOf('none', ['high'])).toBe('high');
-  });
-
-  it('系统提示词只拼在新会话首条；认证错误识别', () => {
-
-    const first = dshPromptText('做事', '项目规则', true);
-    expect(first).toMatch(/^<delegate-instructions>\n[\s\S]*项目规则\n<\/delegate-instructions>\n\n做事$/);
-    expect(dshPromptText('做事', '项目规则', false)).toBe('做事');
-
-    expect(isDshAuthError(new Error('no API key for provider route deepseek-official'))).toBe(true);
-    expect(isDshAuthError(new AcpRpcError('Internal error', -32000, { message: 'Authentication Fails (invalid api key)' }))).toBe(true);
-    expect(isDshAuthError('ACCOUNT_TOKEN_EXPIRED')).toBe(true);
-    expect(isDshAuthError(new Error('ENOENT'))).toBe(false);
   });
 });
 

@@ -20,14 +20,6 @@ import * as quotaIO from './accounts/codebuddy-quota.js';
 import { Manager } from './claude/manager.js';
 import { CodeBuddyCli } from './delegate/codebuddyCli.js';
 import { codebuddySpawnSpec, isNodeScript, parseCodeBuddyVersion, resolveCodeBuddyInfo } from './delegate/codebuddy.js';
-import {
-  codebuddyAcpFlavor,
-  isCodeBuddyCompactMarker,
-  nearestEffort,
-  setCodeBuddyQuotaSink,
-  toDelegateModels,
-  withSystemPrompt,
-} from './delegate/codebuddyAcp.js';
 import { parseCodeBuddyModels } from './delegate/parse/codebuddy.js';
 import { CodeBuddyUsageAdapter, parseCodeBuddyQuota } from './delegate/usage/codebuddyUsage.js';
 import { createHandler } from './http.js';
@@ -184,7 +176,7 @@ describe('账号隔离环境', () => {
 
 // ───────────── ACP flavor ─────────────
 
-describe('codebuddyAcpFlavor', () => {
+describe('parseCodeBuddyModels', () => {
   const MODELS = {
     currentModelId: 'hy4flash-free',
     availableModels: [
@@ -201,133 +193,6 @@ describe('codebuddyAcpFlavor', () => {
     expect(raw[0]!.efforts).toEqual([]);
     expect(raw[0]!.maxInputTokens).toBe(960000);
     expect(raw[1]!.efforts).toEqual(['low', 'medium', 'high']);
-    const dm = toDelegateModels(raw);
-    expect(dm[0]!.displayName).toBe('Hy4 flash · x0.00 积分');
-    expect(dm[1]!.displayName).toBe('Hy4 flash · x0.29 积分');
-    const parsed = codebuddyAcpFlavor.parseModels!(MODELS, 5);
-    expect(parsed?.currentModelId).toBe('hy4flash-free');
-    expect(parsed?.list.current).toEqual({ model: 'hy4flash-free', effort: null });
-    expect(codebuddyAcpFlavor.parseModels!({ availableModels: [] }, 5)).toBeNull();
-  });
-
-  it('spawnEnv：去掉原生自动压缩窗口覆盖（沿用 CLI 默认 92% 兜底），保留账号隔离变量', () => {
-    const dir = path.join(tmp, 'acct');
-    vi.stubEnv('CODEBUDDY_AUTO_COMPACT_WINDOW', '123456');
-    vi.stubEnv('CODEBUDDY_AUTOCOMPACT_PCT_OVERRIDE', '50');
-    try {
-      const env = codebuddyAcpFlavor.spawnEnv!({ id: 'acct', dir, label: '' } as never) as NodeJS.ProcessEnv;
-      expect(env.CODEBUDDY_AUTO_COMPACT_WINDOW).toBeUndefined();
-      expect(env.CODEBUDDY_AUTOCOMPACT_PCT_OVERRIDE).toBeUndefined();
-      expect(env.CODEBUDDY_CONFIG_DIR).toBe(path.join(path.resolve(dir), '.codebuddy'));
-    } finally {
-      vi.unstubAllEnvs();
-    }
-  });
-
-  it('isCodeBuddyCompactMarker：识别 /compact 完成标记，拒绝普通消息或非 user-command', () => {
-    expect(
-      isCodeBuddyCompactMarker({
-        sessionUpdate: 'agent_message_chunk',
-        _meta: { 'codebuddy.ai/isCompactInternal': true, compactType: 'user-command' },
-      }),
-    ).toBe(true);
-    expect(
-      isCodeBuddyCompactMarker({
-        sessionUpdate: 'agent_message_chunk',
-        _meta: { 'codebuddy.ai/isCompactInternal': true, compactType: 'auto' },
-      }),
-    ).toBe(false);
-    expect(
-      isCodeBuddyCompactMarker({
-        sessionUpdate: 'agent_message_chunk',
-        _meta: { 'codebuddy.ai/isCompactInternal': false, compactType: 'user-command' },
-      }),
-    ).toBe(false);
-    expect(
-      isCodeBuddyCompactMarker({
-        sessionUpdate: 'usage_update',
-        _meta: { 'codebuddy.ai/isCompactInternal': true, compactType: 'user-command' },
-      }),
-    ).toBe(false);
-  });
-
-  it('nearestEffort / withSystemPrompt', () => {
-    expect(nearestEffort(['low', 'medium', 'high'], 'xhigh')).toBe('high');
-    expect(nearestEffort(['low', 'high'], 'medium')).toBe('low');
-    expect(nearestEffort([], 'high')).toBeNull();
-    expect(withSystemPrompt('  ', 'hi')).toBe('hi');
-    expect(withSystemPrompt('be brief', 'hi')).toBe('<system-instructions>\nbe brief\n</system-instructions>\n\nhi');
-  });
-
-  it('系统提示词只拼在新会话首条；取消竞态才 reload 重试；只认登录类 stderr', () => {
-    const prep = codebuddyAcpFlavor.preparePromptText!;
-    const ro = { systemPrompt: 'SP' } as any;
-    expect(prep('x', { runOptions: ro, isNewSession: true, isCrashRetry: false } as any)).toContain('SP');
-    expect(prep('x', { runOptions: ro, isNewSession: false, isCrashRetry: false } as any)).toBe('x');
-    expect(prep('x', { runOptions: ro, isNewSession: true, isCrashRetry: true } as any)).toBe('x');
-    // /compact 绝不加系统提示前缀
-    expect(prep('/compact', { runOptions: ro, isNewSession: true, isCrashRetry: false } as any)).toBe('/compact');
-    // 只读不额外拼说明（只读要求由智能体提示词自己带）
-    const rdo = { systemPrompt: 'SP', agentReadOnly: true } as any;
-    expect(prep('x', { runOptions: rdo, isNewSession: true, isCrashRetry: false } as any)).toBe('<system-instructions>\nSP\n</system-instructions>\n\nx');
-    expect(prep('x', { runOptions: rdo, isNewSession: false, isCrashRetry: false } as any)).toBe('x');
-    const retry = codebuddyAcpFlavor.shouldReloadAndRetry!;
-    expect(retry({ stopReason: 'cancelled', toolCalls: 0 } as any, { reloaded: false } as any)).toBe(true);
-    expect(retry({ stopReason: 'cancelled', toolCalls: 2 } as any, { reloaded: false } as any)).toBe(false);
-    expect(retry({ stopReason: 'cancelled', toolCalls: 0 } as any, { reloaded: true } as any)).toBe(false);
-    expect(retry({ stopReason: 'end_turn', toolCalls: 0 } as any, { reloaded: false } as any)).toBe(false);
-    expect(codebuddyAcpFlavor.isAuthStderr!('Error: Authentication required')).toBe(true);
-    expect(codebuddyAcpFlavor.isAuthStderr!('some other error')).toBe(false);
-  });
-
-  it('configureSession：只读也用 fullAccess 并放行权限；新会话设模型与就近档位', async () => {
-    const calls: [string, any][] = [];
-    const session: any = {
-      sessionId: 's1',
-      model: 'hy4flash-free',
-      account: { id: 'a1', dir: null },
-      request: async (m: string, p: any) => {
-        calls.push([m, p]);
-        return {};
-      },
-    };
-    const raw = parseCodeBuddyModels(MODELS);
-    const onModel = vi.fn();
-    await codebuddyAcpFlavor.configureSession!({
-      session,
-      runOptions: { readOnly: true, defaults: { model: 'hy4flash', effort: 'xhigh' }, onModel } as any,
-      isNewSession: true,
-      getCachedModels: () => ({ raw } as any),
-      ensureModels: async () => null,
-    } as any);
-    expect(calls[0]).toEqual(['session/set_mode', { sessionId: 's1', modeId: 'fullAccess' }]);
-    expect(calls[1]).toEqual(['session/set_model', { sessionId: 's1', modelId: 'hy4flash' }]);
-    expect(calls[2]).toEqual(['session/set_config_option', { sessionId: 's1', configId: 'thought_level', value: 'high' }]);
-    expect(onModel).toHaveBeenCalledWith({ model: 'hy4flash', effort: 'high' });
-    const perm = codebuddyAcpFlavor.handlePermissionRequest!(
-      { options: [{ kind: 'allow_once', optionId: 'a' }, { kind: 'reject_once', optionId: 'r' }] },
-      { sessionId: 's1' } as any,
-    );
-    expect(perm).toEqual({ outcome: { outcome: 'selected', optionId: 'a' } });
-
-    // 不查列表直接设配置模型（即使不在缓存列表里）；权限仍放行
-    calls.length = 0;
-    await codebuddyAcpFlavor.configureSession!({
-      session,
-      runOptions: { defaults: { model: 'unknown-model', effort: null } } as any,
-      isNewSession: true,
-      getCachedModels: () => ({ raw } as any),
-      ensureModels: async () => null,
-    } as any);
-    expect(calls).toEqual([
-      ['session/set_mode', { sessionId: 's1', modeId: 'fullAccess' }],
-      ['session/set_model', { sessionId: 's1', modelId: 'unknown-model' }],
-    ]);
-    const perm2 = codebuddyAcpFlavor.handlePermissionRequest!(
-      { options: [{ kind: 'allow_once', optionId: 'a' }, { kind: 'reject_once', optionId: 'r' }] },
-      { sessionId: 's1' } as any,
-    ) as any;
-    expect(perm2.outcome.optionId).toBe('a');
   });
 });
 
@@ -1346,64 +1211,6 @@ describe('CodeBuddyAccounts', () => {
     await expect(acc.startLogin({ method: 'importLocal', accountId: id })).rejects.toMatchObject({ status: 409 });
     expect(db.revision).toBe(revision);
     expect(fs.existsSync(credFileIn(dir))).toBe(false);
-  });
-
-  it('真实用量适配器带进程原代次，重登、停用再启用后的迟到帧不污染 SQL、文件、列表或通知', async () => {
-    let now = Date.now();
-    const quotaFile = path.join(tmp, 'quota.json');
-    const { acc, store, changed, local } = await setup({ quotaFile, now: () => ++now });
-    const db = store.accountDb;
-    writeCred(local);
-    const id = (await acc.startLogin({ method: 'importLocal' })).accountId!;
-    const key = { family: 'codebuddy' as const, id };
-    writeCred(local, { uid: 'other' });
-    const other = (await acc.startLogin({ method: 'importLocal' })).accountId!;
-    const adapter = (accountId: string) => codebuddyAcpFlavor.createUsageAdapter!({
-      sessionId: 'usage', account: acc.accountFor(accountId)!, model: null,
-    });
-    const frame = (percent: number) => ({
-      sessionUpdate: 'usage_update', used: 12, size: 100, _meta: {
-        'codebuddy.ai/messageId': 'msg' + percent,
-        usage: { prompt_tokens: 12, completion_tokens: 3, quota: { model: 'hy4-flash', percent } },
-      },
-    });
-    const old = adapter(id);
-    const independent = adapter(other);
-    const stale = (ad: ReturnType<typeof adapter>) => {
-      const revision = db.revision;
-      const bytes = fs.readFileSync(quotaFile);
-      const list = () => acc.list({ probe: false }).list.map((a) => a.quota);
-      const before = list();
-      changed.mockClear();
-      expect(ad.push(frame(91))).toHaveLength(1);
-      expect(db.revision).toBe(revision);
-      expect(list()).toEqual(before);
-      expect(fs.readFileSync(quotaFile)).toEqual(bytes);
-      expect(changed).not.toHaveBeenCalled();
-    };
-    setCodeBuddyQuotaSink((accountId, q, generation) => acc.noteQuota(accountId, q, generation));
-    try {
-      old.push(frame(20));
-      expect(db.get(key)?.observation?.quota.value).toMatchObject([{ percent: 20 }]);
-      writeCred(local);
-      await acc.startLogin({ method: 'importLocal', accountId: id });
-      expect(db.get(key)?.generation).toBe(2);
-      stale(old);
-      const second = adapter(id);
-      second.push(frame(25));
-      expect(db.get(key)?.observation?.quota.value).toMatchObject([{ percent: 25 }]);
-      await acc.switchTo(other);
-      db.write([{ op: 'patch', key, patch: { disabled: true } }]);
-      expect(acc.accountFor(id)).toBeNull();
-      stale(second);
-      db.write([{ op: 'patch', key, patch: { disabled: false } }]);
-      expect(acc.accountFor(id)?.generation).toBe(4);
-      stale(second);
-      independent.push(frame(40));
-      expect(db.get({ ...key, id: other })?.observation?.quota.value).toMatchObject([{ percent: 40 }]);
-    } finally {
-      setCodeBuddyQuotaSink(null);
-    }
   });
 
   it('主账号引用的源拒绝移除和去重，主账号软移除后继续保护', async () => {

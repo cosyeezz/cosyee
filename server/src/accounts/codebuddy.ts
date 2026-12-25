@@ -620,7 +620,7 @@ export class CodeBuddyAccounts {
     if (this.deps.quotaFile) saveQuotaFile(this.deps.quotaFile, this.quota, this.now());
   }
 
-  /** 委派用量帧里观测到额度百分比（AcpPool 用量适配器经 setCodeBuddyQuotaSink 调进来） */
+  /** 委派用量帧里观测到额度百分比（由引擎 host observeQuota 调进来） */
   noteQuota(id: string, q: CodeBuddyQuota, generation?: number): void {
     if (this.disposed || !ACCOUNT_ID_RE.test(id)) return;
     const key = { family: 'codebuddy' as const, id };

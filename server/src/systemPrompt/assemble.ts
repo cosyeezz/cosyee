@@ -81,7 +81,7 @@ export interface DelegatePromptOptions {
   /** readGlobalInjection('sub') 结果 */
   global: string;
   report: string;
-  /** 可选；传 'agy' 时前置后端自带段供面板展示（运行时拼接由 agyAcp 负责，agentSystemPrompt 不传以免重复） */
+  /** 可选；传 'agy' 时前置后端自带段供面板展示（运行时拼接由引擎 agy 适配器负责，agentSystemPrompt 不传以免重复） */
   backend?: string;
 }
 

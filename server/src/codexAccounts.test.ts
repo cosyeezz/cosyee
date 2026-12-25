@@ -8,13 +8,13 @@ import path from 'node:path';
 import { PassThrough } from 'node:stream';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { CodexAccounts, findCodexDeviceAuth } from './accounts/codex.js';
+import { ensureCodexHome } from './accounts/codex-env.js';
 import { AccountSnapshotIndex } from './accounts/account-snapshot.js';
 import * as purge from './accounts/account-purge.js';
 import * as codexStatus from './accounts/codex-status.js';
 import { computeCodexIdentityHash, mergeCodexQuota, parseCodexRateLimits, readAuthJsonMeta } from './accounts/codex-status.js';
 import { Manager } from './claude/manager.js';
 import type { DelegateBackend } from './delegate/backend.js';
-import * as codexServer from './delegate/codexAppServer.js';
 import * as codexLedger from './ledger/collect/codex.js';
 import { createHandler } from './http.js';
 import { Pins } from './pins.js';
@@ -1717,7 +1717,6 @@ describe('CodexAccounts 管理、缓存与三种登录', () => {
     db.write([{ op: 'add', family: 'codex', account: { id: key.id, dir, label: '', createdAt: 1 } }]);
     if (disabled) store.setAccountDisabled('codex', key.id, true);
     const peer = new CodexAccounts({ store, resolveCodex: () => null, baseHome: () => path.join(tmp, 'default-codex') });
-    const pool = vi.spyOn(codexServer, 'CodexPool');
     try {
       const test = acc.testAccount(key.id);
       expect(purge.accountUseCount(db, key, 'operation')).toBe(1);
@@ -1728,14 +1727,12 @@ describe('CodexAccounts 管理、缓存与三种登录', () => {
       release();
       expect((await test).ok).toBe(true);
       expect(runTest).toHaveBeenCalledTimes(1);
-      expect(pool).not.toHaveBeenCalled();
       expect(purge.accountUseCount(db, key)).toBe(0);
       await peer.remove(key.id);
       expect(db.get(key)?.removedAt).toBeTypeOf('number');
     } finally {
       release();
       peer.dispose();
-      pool.mockRestore();
       acc.dispose();
     }
   });
@@ -1949,5 +1946,18 @@ describe('HTTP 路由与 Manager codex 路线选择', () => {
       codexAccounts.dispose();
       await new Promise<void>((r) => srv.close(() => r()));
     }
+  });
+
+  it('ensureCodexHome 首次生成最小 config.toml，已存在时不覆盖', () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'cosyee-codex-home-'));
+    const dir = path.join(root, 'default');
+    const file = path.join(dir, 'config.toml');
+    ensureCodexHome(dir);
+    const settings = fs.readFileSync(file, 'utf8').split('\n').filter((l) => l.trim() && !l.startsWith('#'));
+    expect(settings).toEqual(['cli_auth_credentials_store = "file"']);
+    fs.writeFileSync(file, 'model = "mine"\n');
+    ensureCodexHome(dir);
+    expect(fs.readFileSync(file, 'utf8')).toBe('model = "mine"\n');
+    fs.rmSync(root, { recursive: true, force: true });
   });
 });

@@ -6,7 +6,6 @@ import { PassThrough, Writable } from 'node:stream';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { DelegateJobInfo, DelegateNotification } from '@cosyee/shared';
 import { pathKey } from '../paths.js';
-import { AcpBackend, AcpPool, type AcpFlavor } from './acpPool.js';
 import { BackendError, type BackendResult, type BackendRunOptions, type DelegateBackend } from './backend.js';
 import { createCodexAdapter } from '../engine/adapters/codex/index.js';
 import type { DriverProcess } from '../engine/contract.js';
@@ -467,78 +466,6 @@ describe('DelegateJobs.drain / cancelDrain', () => {
   });
 
   // ───────────── 各后端取消方式集成验证 ─────────────
-
-  it('ACP 后端：工具终态后发送 session/cancel，不杀进程，任务置 paused', async () => {
-    const receivedMethods: string[] = [];
-    let emitUpdate!: (u: Json) => void;
-    let finishPrompt!: (stopReason: string) => void;
-    const kill = vi.fn();
-
-    const spawn = vi.fn(() => {
-      const ee = new EventEmitter() as any;
-      ee.stdout = new PassThrough();
-      ee.stderr = new PassThrough();
-      ee.pid = 4100;
-      const send = (o: Json) => void ee.stdout.write(JSON.stringify(o) + '\n');
-      let buf = '';
-      ee.stdin = new Writable({
-        write(chunk, _enc, cb) {
-          buf += chunk.toString();
-          let i: number;
-          while ((i = buf.indexOf('\n')) >= 0) {
-            const line = buf.slice(0, i);
-            buf = buf.slice(i + 1);
-            if (!line.trim()) continue;
-            const m = JSON.parse(line);
-            receivedMethods.push(m.method);
-            if (m.method === 'initialize') {
-              send({ jsonrpc: '2.0', id: m.id, result: { protocolVersion: 1 } });
-            } else if (m.method === 'session/new') {
-              send({ jsonrpc: '2.0', id: m.id, result: { sessionId: 'acp-sess-1' } });
-            } else if (m.method === 'session/prompt') {
-              emitUpdate = (u) => send({ jsonrpc: '2.0', method: 'session/update', params: { sessionId: 'acp-sess-1', update: u } });
-              finishPrompt = (stopReason) => send({ jsonrpc: '2.0', id: m.id, result: { stopReason } });
-              emitUpdate({ sessionUpdate: 'tool_call', toolCallId: 'acp-t1', name: 'Bash', status: 'in_progress' });
-            } else if (m.method === 'session/cancel') {
-              finishPrompt('cancelled');
-            }
-          }
-          cb();
-        },
-      });
-      return ee;
-    });
-
-    const flavor: AcpFlavor = {
-      id: 'agy',
-      label: 'FakeACP',
-      spawnArgs: () => [],
-      notLoggedInMessage: () => 'not logged in',
-      parseModels: () => null,
-    };
-    const pool = new AcpPool({ flavor, spawn: spawn as any, kill, cancelGraceMs: 2000 });
-    cleanups.push(() => pool.dispose());
-    const backend = new AcpBackend({ flavor, pool, binPath: '/fake/acp' });
-
-    const jobs = new DelegateJobs({ git: noGit, limiter: new WorkspaceLimiter() });
-    const ctx = makeCtx({ backend });
-    const res = await jobs.callTool('delegate', { agent: 'general-purpose', prompt: 'run acp', run_in_background: true }, ctx, 'tu-acp', new AbortController().signal);
-    const cid = extractConvId(res);
-    await waitUntil(() => typeof emitUpdate === 'function');
-    await tick(10);
-
-    const drainP = jobs.drain({ timeoutMs: 5000 });
-    await tick(15);
-    expect(receivedMethods).not.toContain('session/cancel');
-
-    emitUpdate({ sessionUpdate: 'tool_call_update', toolCallId: 'acp-t1', status: 'completed', rawOutput: 'done' });
-    const report = await drainP;
-
-    expect(receivedMethods).toContain('session/cancel');
-    expect(kill).not.toHaveBeenCalled();
-    expect(report).toEqual({ paused: [cid], finished: [], forced: [] });
-    expect(jobs.list().find((j) => j.conversationId === cid)?.state).toBe('paused');
-  });
 
   it('Codex 后端：在 item/completed 之后才发送 turn/interrupt，任务置 paused', async () => {
     const dir = mkTmp();

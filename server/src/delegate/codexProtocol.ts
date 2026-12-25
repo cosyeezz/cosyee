@@ -11,71 +11,17 @@
  */
 export const MIN_CODEX_VERSION = '0.145.0';
 
-export type JsonObj = Record<string, any>;
-
-// ───────────── 请求参数 / 响应 ─────────────
-
-export interface InitializeParams {
-  clientInfo: { name: string; title?: string | null; version: string };
-  capabilities: { experimentalApi: boolean; requestAttestation?: boolean; optOutNotificationMethods?: string[] | null } | null;
-}
-
-export type SandboxMode = 'read-only' | 'workspace-write' | 'danger-full-access';
-export type AskForApproval = 'untrusted' | 'on-request' | 'never';
-export type SandboxPolicy =
-  | { type: 'dangerFullAccess' }
-  | { type: 'readOnly'; networkAccess: boolean }
-  | { type: 'workspaceWrite'; writableRoots: string[]; networkAccess: boolean; excludeTmpdirEnvVar: boolean; excludeSlashTmp: boolean };
-
-export interface ThreadStartParams {
-  model?: string | null;
-  cwd?: string | null;
-  approvalPolicy?: AskForApproval | null;
-  sandbox?: SandboxMode | null;
-  config?: Record<string, unknown> | null;
-  developerInstructions?: string | null;
-  ephemeral?: boolean | null;
-  environments?: unknown[];
-}
-
-export interface ThreadResumeParams {
-  threadId: string;
-  model?: string | null;
-  cwd?: string | null;
-  approvalPolicy?: AskForApproval | null;
-  sandbox?: SandboxMode | null;
-  config?: Record<string, unknown> | null;
-  developerInstructions?: string | null;
-}
-
-export interface ThreadOpenResult {
-  threadId: string;
-  model: string | null;
-  effort: string | null;
-}
-
-export type UserInput = { type: 'text'; text: string; text_elements: unknown[] };
-
-export interface TurnStartParams {
-  threadId: string;
-  input: UserInput[];
-  cwd?: string | null;
-  approvalPolicy?: AskForApproval | null;
-  sandboxPolicy?: SandboxPolicy | null;
-  model?: string | null;
-  effort?: string | null;
-  environments?: unknown[];
-}
+type JsonObj = Record<string, any>;
 
 export type TurnStatus = 'completed' | 'interrupted' | 'failed' | 'inProgress';
 
-export interface TurnError {
+interface TurnError {
   message: string;
   codexErrorInfo: unknown;
   additionalDetails: string | null;
 }
 
-export interface TurnInfo {
+interface TurnInfo {
   id: string;
   /** 认不出的状态按 inProgress 记；原文见 rawStatus */
   status: TurnStatus;
@@ -92,7 +38,7 @@ export interface TokenUsageBreakdown {
   reasoningOutputTokens: number;
 }
 
-export interface CodexModel {
+interface CodexModel {
   id: string;
   model: string;
   displayName: string;
@@ -113,25 +59,7 @@ export interface CodexAccountInfo {
   requiresOpenaiAuth: boolean;
 }
 
-export interface RateLimitWindow {
-  usedPercent: number;
-  windowDurationMins: number | null;
-  resetsAt: number | null;
-}
-
-export interface RateLimitSnapshot {
-  limitId: string | null;
-  limitName: string | null;
-  primary: RateLimitWindow | null;
-  secondary: RateLimitWindow | null;
-  planType: string | null;
-  /** 原样保留，供上层按需取 credits 等字段 */
-  raw: JsonObj;
-}
-
 // ───────────── 服务端通知 / 请求的方法名 ─────────────
-
-export const THREAD_COMPACT_START = 'thread/compact/start';
 
 export const N = {
   threadStarted: 'thread/started',
@@ -203,20 +131,7 @@ export function parseTurn(v: unknown): TurnInfo | null {
   };
 }
 
-/** thread/start 或 thread/resume 的响应 */
-export function parseThreadOpen(res: unknown): ThreadOpenResult {
-  const r = isObj(res) ? res : {};
-  const threadId = isObj(r.thread) ? str(r.thread.id) : null;
-  if (!threadId) throw new Error('thread/start 没有返回 thread.id');
-  return { threadId, model: str(r.model), effort: str(r.reasoningEffort) };
-}
-
-/** turn/start 的响应 → turn id */
-export function parseTurnStart(res: unknown): string | null {
-  return isObj(res) && isObj(res.turn) ? str(res.turn.id) : null;
-}
-
-export interface ParsedTokenUsage {
+interface ParsedTokenUsage {
   total: TokenUsageBreakdown;
   last: TokenUsageBreakdown;
   modelContextWindow: number | null;
@@ -277,30 +192,6 @@ export function parseAccount(res: unknown): CodexAccountInfo {
   return { account, requiresOpenaiAuth: r.requiresOpenaiAuth === true };
 }
 
-function parseWindow(v: unknown): RateLimitWindow | null {
-  if (!isObj(v)) return null;
-  const used = num(v.usedPercent);
-  if (used === null) return null;
-  return { usedPercent: used, windowDurationMins: num(v.windowDurationMins), resetsAt: num(v.resetsAt) };
-}
-
-export function parseRateLimitSnapshot(v: unknown): RateLimitSnapshot | null {
-  if (!isObj(v)) return null;
-  return {
-    limitId: str(v.limitId),
-    limitName: str(v.limitName),
-    primary: parseWindow(v.primary),
-    secondary: parseWindow(v.secondary),
-    planType: str(v.planType),
-    raw: v,
-  };
-}
-
-/** account/rateLimits/read 的响应：取 rateLimits（单桶视图） */
-export function parseRateLimitsResponse(res: unknown): RateLimitSnapshot | null {
-  return isObj(res) ? parseRateLimitSnapshot(res.rateLimits) : null;
-}
-
 // ───────────── 协议不兼容判定 ─────────────
 
 /** JSON-RPC 的 method not found */
@@ -354,7 +245,7 @@ export function codexVersionTooOldMessage(version: string): string {
   return `Codex CLI 版本过低（${version}，需要 ${MIN_CODEX_VERSION} 或更新），请升级`;
 }
 
-export const CODEX_DISABLE_NATIVE_TOOLS_MIN = '0.163.0';
+const CODEX_DISABLE_NATIVE_TOOLS_MIN = '0.163.0';
 
 /**
  * 原生子代理禁用参数，按版本分层：

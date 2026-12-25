@@ -14,7 +14,7 @@ import { hasKiroCredential, isVmKiro, readApiConfig } from '../accounts/api-conf
 import { type AdminResponse, adminErrorMessage, kiroCredsPath } from './proxy.js';
 import { sanitizeKiroError } from './sanitize.js';
 
-/** 与 delegate/kirocliAcp.ts 的 KiroAccessTokenReply 同形 */
+/** _kiro/auth/getAccessToken 的应答结构 */
 export interface KiroAccessToken {
   accessToken: string;
   expiresAt: string;

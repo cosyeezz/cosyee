@@ -145,8 +145,6 @@ beforeAll(async () => {
   isolate();
   // 服务模块可能在导入时读取 HOME，必须晚于隔离。
   const { startServer } = await import('./server.js');
-  const { CodexPool } = await import('./delegate/codexAppServer.js');
-  const { readAuthJsonMeta } = await import('./accounts/codex-status.js');
   const { accountUseCount } = await import('./accounts/account-purge.js');
   await mockStartup();
 
@@ -194,27 +192,6 @@ beforeAll(async () => {
       'sess-retired': { engine: 'retired', accountId: 'work1', nativeId: 'native' },
     }),
   );
-
-  vi.spyOn(CodexPool.prototype, 'readAccount').mockImplementation(async ({ account }) => {
-    const meta = account?.dir && readAuthJsonMeta(account.dir);
-    if (!meta || (meta.authMode !== 'apiKey' && meta.authMode !== 'chatgpt')) throw new Error('缺少合成 Codex 凭据');
-    return {
-      requiresOpenaiAuth: false,
-      account: { type: meta.authMode, email: meta.email, planType: meta.planType },
-    };
-  });
-  vi.spyOn(CodexPool.prototype, 'readRateLimitsRaw').mockImplementation(async (o) => {
-    const id = o.account?.id ?? 'default';
-    codexCalls.push(id);
-    const usedPercent = id === 'cdx2' ? 65 : 15;
-    return {
-      rateLimits: {
-        limitId: 'codex',
-        primary: { usedPercent, windowDurationMins: 300, resetsAt: 1893456000 },
-        planType: 'plus',
-      },
-    };
-  });
 
   const stateFile = path.join(tmp, 'state.json');
   fs.writeFileSync(stateFile, JSON.stringify({
