@@ -13,7 +13,7 @@ import { createRequire } from 'node:module';
 import os from 'node:os';
 import path from 'node:path';
 import type { AccountLogin, ApiModelMap, KiroLoginMethod } from '@cosyee/shared';
-import { isFile } from '../claude/bin.js';
+import { isFile } from '../cli/process.js';
 import { accountsRoot, pathKey } from '../paths.js';
 import { HttpError } from '../workspaces.js';
 import type { KiroEngine } from './engine.js';

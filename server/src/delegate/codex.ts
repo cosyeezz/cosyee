@@ -7,7 +7,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { promisify } from 'node:util';
-import { cachedBinLookup, isFile, spawnSpec } from '../claude/bin.js';
+import { cachedBinLookup, isFile, spawnSpec } from '../cli/process.js';
 import { parseCodexVersion } from './codexProtocol.js';
 
 /** 未登录 Codex 时给用户 / 模型看的提示 */

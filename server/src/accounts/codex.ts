@@ -10,7 +10,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 import type { AccountDedupeResult, AccountLastTest, AccountLogin, AccountTestResult, CodexAccountEntry, CodexAccountList, CodexLoginMethod, CodexQuota, LedgerAccountKind, ResetProbeStatus } from '@cosyee/shared';
-import { killTree, spawnSpec, watchProxyChild } from '../claude/bin.js';
+import { killTree, spawnSpec, watchProxyChild } from '../cli/process.js';
 import { type CodexInfo, resolveCodexInfo } from '../delegate/codex.js';
 import { type CodexAccountRef, type CodexAccountSource } from '../delegate/parse/codex.js';
 import { type CodexAccountInfo, N } from '../delegate/codexProtocol.js';

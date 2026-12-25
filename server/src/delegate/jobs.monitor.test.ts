@@ -6,7 +6,7 @@ import path from 'node:path';
 import { PassThrough } from 'node:stream';
 import type { JobRecord, OrphanProcess, ToolCallRecord } from '@cosyee/shared';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import type { ProcessInfo } from '../claude/bin.js';
+import type { ProcessInfo } from '../cli/process.js';
 import { Monitor, type MonitorSignal } from '../evolve/monitor.js';
 import type { BackendResult, BackendRunOptions, DelegateBackend } from './backend.js';
 import type { GitRunner } from './context.js';

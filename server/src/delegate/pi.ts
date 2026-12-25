@@ -6,7 +6,7 @@ import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { cachedBinLookup, isFile, spawnSpec } from '../claude/bin.js';
+import { cachedBinLookup, isFile, spawnSpec } from '../cli/process.js';
 import { resolveNodeBin } from '../engine/runtime/nodeBin.js';
 
 export const PI_PACKAGE = '@earendil-works/pi-coding-agent';

@@ -10,7 +10,7 @@ import { TestStores } from '../test-setup/state-stores.js';
 import { AccountProvider } from './account.js';
 import { Accounts } from './accounts/index.js';
 import { writeApiConfig } from './accounts/api-config.js';
-import { cachedBinLookup, clearBinLookupCache } from './claude/bin.js';
+import { cachedBinLookup, clearBinLookupCache } from './cli/process.js';
 import { CliModelsProvider, type FetchedModels } from './cliModels.js';
 import { clearAgentsCache, listAllAgentsAsync, waitForAgentsRefresh } from './delegate/agents.js';
 import { PiCli } from './delegate/piCli.js';

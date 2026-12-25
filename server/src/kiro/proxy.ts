@@ -11,7 +11,7 @@ import net from 'node:net';
 import path from 'node:path';
 import type { AccountKiroInfo } from '@cosyee/shared';
 import { hasKiroCredential, readApiConfig, writeApiConfig } from '../accounts/api-config.js';
-import { killTree, killTreeSync } from '../claude/bin.js';
+import { killTree, killTreeSync } from '../cli/process.js';
 import { HttpError } from '../workspaces.js';
 import type { KiroEngine } from './engine.js';
 import { KIRO_ENGINE_MISSING, KIRO_SERVICE_STOPPED, sanitizeKiroError, writeFileAtomic } from './sanitize.js';

@@ -2,7 +2,7 @@
 // 账号隔离靠 CODEX_HOME（每个添加的账号一个目录，里面放 auth.json / config / sessions）。
 import fs from 'node:fs';
 import path from 'node:path';
-import { cleanEnv } from '../claude/bin.js';
+import { cleanEnv } from '../cli/process.js';
 
 /** 不能带进 codex 子进程的 Cosyee 内部变量（含 token / 本机服务地址）；前缀匹配，忽略大小写 */
 const COSYEE_SENSITIVE = /^COSYEE_(?:AGENT_TOKEN|API_URL|HOST|PORT|WEB_PORT|HOME|ACCOUNTS_DIR|[A-Z_]*ACCOUNTS_DIR|DEFS|TERM_[A-Z_]*|TERMINAL_CWD|KIRO_RS|SNIPPET|PICKER_PS)$|^COSYEE_[A-Z_]*(?:TOKEN|SECRET|KEY|PASSWORD)$/i;

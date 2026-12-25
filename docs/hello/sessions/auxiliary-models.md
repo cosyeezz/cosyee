@@ -13,6 +13,7 @@ paths:
   - server/src/sessions.ts
   - server/src/claude/manager.ts
   - server/src/claude/bin.ts
+  - server/src/cli/process.ts
   - server/src/translate/engineText.ts
   - server/src/engine/host/oneshotRunner.ts
   - server/src/engine/adapters/
@@ -46,7 +47,7 @@ paths:
 - 候选路线不能嵌套 `fallbacks`：服务端 `sanitizeRoute` 清理嵌套候选，`routeChain` 只展开一层并按 `group` 去重。
 - 账号类型变化时不同后端模型 ID 不通用，必须通过 `switchRouteGroupMain` 校验模型列表，不匹配时清空 `model` 和 `effort`。
 - 流式翻译在已输出非空正文增量（`emitted === true`）或调用方主动 `abort` 后禁止切换候选，避免半截译文拼接。
-- `cleanEnv`（`claude/bin.ts`）会剥离所有继承的 `CLAUDE_CODE_*` 变量，`CLAUDE_CODE_DISABLE_TERMINAL_TITLE=1` 必须在清理后显式写入 `claudeEnv`。
+- `cleanEnv`（`cli/process.ts`）会剥离所有继承的 `CLAUDE_CODE_*` 变量，`CLAUDE_CODE_DISABLE_TERMINAL_TITLE=1` 必须在清理后显式写入 `claudeEnv`。
 
 ## 关键变更
 

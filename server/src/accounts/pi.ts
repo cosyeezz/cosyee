@@ -25,10 +25,10 @@ import {
   type PiAccountList,
   type PiLoginMethod,
 } from '@cosyee/shared';
-import { killTree } from '../claude/bin.js';
+import { killTree } from '../cli/process.js';
 import { isTesting } from '../engine/runtime/diagnostic.js';
 import { resolveNodeBin } from '../engine/runtime/nodeBin.js';
-import { sanitizeLogLine } from '../delegate/agyCli.js';
+import { sanitizeLogLine } from '../cli/command.js';
 import { piAiProvidersDir, resolvePiInfo, type PiInfo } from '../delegate/pi.js';
 import { type PiAccountRef, type PiAccountSource } from '../delegate/parse/pi.js';
 import { parseHelperLine, PI_LOGIN_HELPER_SOURCE } from '../delegate/piLoginHelper.js';

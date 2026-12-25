@@ -1,4 +1,4 @@
-// Kiro CLI（kiro-cli）本体的版本检查、升级 / 安装、日志与常驻进程管理。对标 codebuddyCli.ts（公共部分在 cliCommon.ts）。
+// Kiro CLI（kiro-cli）本体的版本检查、升级 / 安装、日志与常驻进程管理。对标 codebuddyCli.ts（公共部分在 cli/manager.ts 与 cli/command.ts）。
 // - 检查：kiro-cli update --check（"Update available: 3.6.0 → 3.7.1" / "You are on the current version (3.7.1)"），不用自己查网络；
 // - 升级：kiro-cli update（非交互，3.7.1 实测 2.35.1 → 3.7.1），完成后 retireAll() 让常驻进程换新版；
 // - 安装：官方脚本（Windows：irm https://cli.kiro.dev/install.ps1 | iex；macOS / Linux：curl -fsSL https://cli.kiro.dev/install | bash）。
@@ -10,24 +10,26 @@ import type { KiroCliStatus } from '@cosyee/shared';
 import {
   type CliCommandRunner,
   type CliFileStat,
-  type CliJobKind,
-  CliManager,
-  DOWNLOAD_JOB_TIMEOUT_MS,
-  fetchContentLength,
-  type CliPool,
-  CliVersionProbe,
   compareSemver,
-  customProgramError,
   defaultStatFile,
   errMsg,
   hasNewerRelease,
   isStrictSemver,
   lastNonEmptyLine,
   officialScriptCommand,
-  poolUsage,
   sanitizeLogLine,
+} from '../cli/command.js';
+import {
+  type CliJobKind,
+  CliManager,
+  type CliPool,
+  CliVersionProbe,
+  DOWNLOAD_JOB_TIMEOUT_MS,
+  customProgramError,
+  fetchContentLength,
+  poolUsage,
   stopPool,
-} from './cliCommon.js';
+} from '../cli/manager.js';
 import { fetchJsonLimited } from '../components/common.js';
 import { type KiroCliInfo, parseKiroCliVersion, resolveKiroCliInfo } from './kirocli.js';
 

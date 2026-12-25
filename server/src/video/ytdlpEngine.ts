@@ -8,11 +8,11 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fetchJsonLimited, LogBuffer } from '../components/common.js';
 import {
-  CliVersionProbe,
   defaultStatFile,
   readTextLimited,
   sanitizeLogLine,
-} from '../delegate/cliCommon.js';
+} from '../cli/command.js';
+import { CliVersionProbe } from '../cli/manager.js';
 import { writeFileAtomic } from '../kiro/sanitize.js';
 import { cosyeeHome } from '../paths.js';
 import { VideoFailure } from './api.js';

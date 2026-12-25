@@ -1,6 +1,6 @@
 // Antigravity 的宿主投影：账号和定位读旧服务的本地状态，不另存一份，不触发后台探测。额度由驱动自己读。
 import type { AgyAccounts } from '../../../accounts/agy.js';
-import { isFile } from '../../../claude/bin.js';
+import { isFile } from '../../../cli/process.js';
 import { resolveAgy } from '../../../delegate/agy.js';
 import { isTesting } from '../../runtime/diagnostic.js';
 import type { HostOptions } from '../codex/common/host.js';

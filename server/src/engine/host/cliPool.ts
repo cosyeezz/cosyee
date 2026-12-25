@@ -1,5 +1,5 @@
 import type { DelegateBackendId } from '@cosyee/shared';
-import type { CliPool } from '../../delegate/cliCommon.js';
+import type { CliPool } from '../../cli/manager.js';
 import type { LocalDualRuntime } from './localTypes.js';
 
 /** CLI 管理（安装、升级、重启）看到的常驻进程。引擎还没打开时没有进程，也没有要停的。 */

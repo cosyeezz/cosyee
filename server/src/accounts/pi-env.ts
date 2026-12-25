@@ -4,7 +4,7 @@
 // 所以一律抹掉，只留账号目录。
 import fs from 'node:fs';
 import path from 'node:path';
-import { cleanEnv } from '../claude/bin.js';
+import { cleanEnv } from '../cli/process.js';
 import { nativeCompactTokens } from '../delegate/compact.js';
 import { readObject, writePrivateJson } from './pi-status.js';
 

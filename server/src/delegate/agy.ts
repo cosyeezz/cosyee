@@ -1,7 +1,7 @@
 // Antigravity CLI（agy）的定位；驱动见 acp.ts（agy acp 常驻进程池）。
 import os from 'node:os';
 import path from 'node:path';
-import { cachedBinLookup, isFile } from '../claude/bin.js';
+import { cachedBinLookup, isFile } from '../cli/process.js';
 
 const isWin = process.platform === 'win32';
 export const AGY_NOT_LOGGED_IN = 'Antigravity CLI 未登录：请先在终端运行 agy 完成登录';

@@ -6,8 +6,8 @@ import { localSpawn } from './localProcess.js';
 import type { LocalDualOptions } from './localTypes.js';
 
 const { kill } = vi.hoisted(() => ({ kill: vi.fn() }));
-vi.mock('../../claude/bin.js', async original => ({
-  ...await original<typeof import('../../claude/bin.js')>(), killTree: kill,
+vi.mock('../../cli/process.js', async original => ({
+  ...await original<typeof import('../../cli/process.js')>(), killTree: kill,
 }));
 vi.mock('../../childRegistry.js', async original => ({
   ...await original<typeof import('../../childRegistry.js')>(), recordChild: vi.fn(),

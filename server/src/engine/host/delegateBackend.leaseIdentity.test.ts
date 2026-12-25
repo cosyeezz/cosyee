@@ -9,7 +9,7 @@ import { afterEach, describe, expect, it } from 'vitest';
 import type { DelegateBackendId, OrphanProcess } from '@cosyee/shared';
 import { REQUIRED_CAPS } from '@cosyee/shared';
 import { browserCallerInfo, browserCallerOf, clearBrowserCallers, sessionCallerOf } from '../../browser/caller.js';
-import type { ProcessInfo } from '../../claude/bin.js';
+import type { ProcessInfo } from '../../cli/process.js';
 import type { GitRunner } from '../../delegate/context.js';
 import { type DelegateCtx, DelegateJobs } from '../../delegate/jobs.js';
 import { WorkspaceLimiter } from '../../delegate/limiter.js';

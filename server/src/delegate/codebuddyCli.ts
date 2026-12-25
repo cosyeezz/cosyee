@@ -1,5 +1,5 @@
 // 腾讯 CodeBuddy Code CLI（codebuddy）本体的版本检查、升级 / 安装、日志与常驻进程管理。
-// 对标 codexCli.ts：版本缓存按路径 + stat 失效、超时、409 冲突、日志增量游标与脱敏、restart/dispose（公共部分在 cliCommon.ts）。
+// 对标 codexCli.ts：版本缓存按路径 + stat 失效、超时、409 冲突、日志增量游标与脱敏、restart/dispose（公共部分在 cli/manager.ts 与 cli/command.ts）。
 // 只走 npm 渠道（npm i -g @tencent-ai/codebuddy-code@latest）；npm 用绝对路径启动（见 defaultFindNpm）。
 import type { CodeBuddyCliStatus } from '@cosyee/shared';
 import { withGatewayDomainEnv } from '../proxy/env.js';
@@ -9,16 +9,18 @@ import {
   type CliCommandResult,
   type CliCommandRunner,
   type CliFileStat,
+  defaultFindNpm,
+  defaultStatFile,
+  hasNewerRelease,
+} from '../cli/command.js';
+import {
   CliManager,
   type CliPool,
   CliVersionProbe,
   customProgramError,
-  defaultFindNpm,
-  defaultStatFile,
-  hasNewerRelease,
   poolUsage,
   stopPool,
-} from './cliCommon.js';
+} from '../cli/manager.js';
 import { CODEBUDDY_PKG, type CodeBuddyInfo, codebuddyNpmPrefix, codebuddySpawnSpec, parseCodeBuddyVersion, resolveCodeBuddyInfo } from './codebuddy.js';
 
 /** npm 官方 latest tag（稳定版） */

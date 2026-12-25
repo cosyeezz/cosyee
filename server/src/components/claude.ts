@@ -1,12 +1,15 @@
 // Claude CLI 组件：版本取自 `claude --version`，最新版取自 npm registry，更新运行 `claude update`。
 // 没装时只提示，不负责安装。COSYEE_CLAUDE 或显式传入的 claudePath 视为自定义，只显示不更新。
 import fs from 'node:fs';
-import { cleanEnv, resolveClaude } from '../claude/bin.js';
+import { resolveClaude } from '../claude/bin.js';
+import { cleanEnv } from '../cli/process.js';
 import {
-  type AgyCommandRunner,
   compareSemver,
   defaultRunCommand,
   lastNonEmptyLine,
+} from '../cli/command.js';
+import {
+  type AgyCommandRunner,
   parseAgyVersion,
 } from '../delegate/agyCli.js';
 import { type AdapterInfo, type ComponentAdapter, LogBuffer, errText, fetchJsonLimited, pickString } from './common.js';

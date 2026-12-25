@@ -15,7 +15,7 @@ import { SessionEvents } from '../runtime/events.js';
 import { createV2MainEngine } from './mainEngine.js';
 import { createUsageLedger } from './usageLedger.js';
 import { UsageLedgerIndex } from './usageLedgerIndex.js';
-import * as bin from '../../claude/bin.js';
+import * as bin from '../../cli/process.js';
 import { Manager } from '../../claude/manager.js';
 import type { RunnerInit } from '../../claude/runnerTypes.js';
 import * as codex from '../../delegate/codex.js';

@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { DELEGATE_BACKEND_IDS } from '@cosyee/shared';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { clearBinLookupCache } from '../../claude/bin.js';
+import { clearBinLookupCache } from '../../cli/process.js';
 import { fakeAdapter } from '../runtime/fake-adapter.js';
 import { createHostTestRegistry } from '../runtime/testing.js';
 import { cliFiles, CliFileWatch } from './cliFiles.js';
