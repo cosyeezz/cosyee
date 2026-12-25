@@ -27,6 +27,11 @@ if (!fs.existsSync(path.join(webDist, 'index.html'))) {
   console.error('缺少 web/dist：先运行 npm run build -w web');
   process.exit(1);
 }
+// 包跨平台通用，在哪个系统上打包都要带上；缺了它，Windows 上的会话启动不了
+if (!fs.existsSync(securePipe)) {
+  console.error('缺少 secure-pipe.node：先在 Windows 上运行 node server/scripts/build-acp-pipe.mjs');
+  process.exit(1);
+}
 
 const { tsImport } = await import('tsx/esm/api');
 const { packageWindowsNative } = await tsImport('./windowsNative.ts', import.meta.url);
@@ -57,13 +62,7 @@ await build({
 });
 await packageWindowsNative(out);
 await buildHost(path.join(out, 'engine-host'));
-if (fs.existsSync(securePipe)) fs.copyFileSync(securePipe, path.join(out, 'secure-pipe.node'));
-else {
-  // 缺了它，Windows 上带工具的会话会直接启动失败。发版包跨平台通用，流水线里一律不放行；本地没有 MSVC 时只提醒
-  const missing = '缺少 secure-pipe.node：包里的新引擎在 Windows 上无法启动自带工具、外部 MCP 转接和 Windows Job（先在 Windows 上运行 node server/scripts/build-acp-pipe.mjs）';
-  if (process.env.CI) throw new Error(missing);
-  console.warn(missing);
-}
+fs.copyFileSync(securePipe, path.join(out, 'secure-pipe.node'));
 fs.copyFileSync(path.join(serverRoot, 'src/picker/win.ps1'), path.join(out, 'win.ps1'));
 fs.copyFileSync(path.join(serverRoot, 'src/browser/win-window.ps1'), path.join(out, 'win-window.ps1'));
 fs.copyFileSync(path.join(repo, 'scripts/cosyee-2fa-decrypt.mjs'), path.join(out, 'cosyee-2fa-decrypt.mjs'));

@@ -20,6 +20,11 @@ const mainOnly = process.argv.includes('--main-only');
 const serverPkg = JSON.parse(fs.readFileSync(path.join(repo, 'server', 'package.json'), 'utf8'));
 
 if (!mainOnly) {
+  const securePipe = path.join(repo, 'server/src/engine/adapters/acp/secure-pipe.node');
+  if (process.platform === 'win32' && !fs.existsSync(securePipe)) {
+    console.error('缺少 secure-pipe.node，Windows 上的会话启动不了：先运行 node server/scripts/build-acp-pipe.mjs');
+    process.exit(1);
+  }
   const { tsImport } = await import('tsx/esm/api');
   const { packageWindowsNative } = await tsImport('../../server/scripts/windowsNative.ts', import.meta.url);
   const { buildHost } = await tsImport(pathToFileURL(path.join(repo, 'engine-host', 'build.ts')).href, import.meta.url);
@@ -47,13 +52,7 @@ if (!mainOnly) {
   });
   await packageWindowsNative(path.join(dist, 'server'));
   await buildHost(path.join(dist, 'server', 'engine-host'));
-  const securePipe = path.join(repo, 'server/src/engine/adapters/acp/secure-pipe.node');
-  if (fs.existsSync(securePipe)) fs.copyFileSync(securePipe, path.join(dist, 'server/secure-pipe.node'));
-  else if (process.platform === 'win32') {
-    const missing = '缺少 secure-pipe.node：新引擎无法启动自带工具、外部 MCP 转接和 Windows Job（先运行 node server/scripts/build-acp-pipe.mjs）';
-    if (process.env.CI) throw new Error(missing);
-    console.warn(missing);
-  }
+  if (process.platform === 'win32') fs.copyFileSync(securePipe, path.join(dist, 'server/secure-pipe.node'));
   // picker/win.ts 会在 bundle 同目录找 win.ps1；twofa/vault 会在同目录找解密脚本；skillAssets 会找 skill-assets/<dir>/
   fs.copyFileSync(path.join(repo, 'server/src/picker/win.ps1'), path.join(dist, 'server/win.ps1'));
   fs.copyFileSync(path.join(repo, 'server/src/browser/win-window.ps1'), path.join(dist, 'server/win-window.ps1'));
