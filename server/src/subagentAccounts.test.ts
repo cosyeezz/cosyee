@@ -542,17 +542,17 @@ describe('双向较新者胜凭据同步（三个时机 + 主空间登录中保�
     writeLoginFiles(base, 'u-def', 'Main', { expiresAt: 1000, refreshToken: 'r1' });
     const a = makeAccounts({ subagentSpace: { platform: 'linux' } });
 
-    // 时机 ①：启动子代理前主→子
-    const prep1 = a.accounts.prepareSubagent(DEFAULT_ID)!;
-    expect(readJson(path.join(prep1.dir, '.credentials.json')).claudeAiOauth.refreshToken).toBe('r1');
+    // 时机 ①：准备子代理空间主→子
+    const prepDir = prepareSubagentSpace(DEFAULT_ID, null, { platform: 'linux' });
+    expect(readJson(path.join(prepDir, '.credentials.json')).claudeAiOauth.refreshToken).toBe('r1');
 
-    // 主空间刷新到了更新的 token（expiresAt 2000）→ 再次启动子代理前主→子更新
+    // 主空间刷新到了更新的 token（expiresAt 2000）→ 再次准备主→子更新
     writeLoginFiles(base, 'u-def', 'Main', { expiresAt: 2000, refreshToken: 'r2' });
-    a.accounts.prepareSubagent(DEFAULT_ID);
-    expect(readJson(path.join(prep1.dir, '.credentials.json')).claudeAiOauth.refreshToken).toBe('r2');
+    prepareSubagentSpace(DEFAULT_ID, null, { platform: 'linux' });
+    expect(readJson(path.join(prepDir, '.credentials.json')).claudeAiOauth.refreshToken).toBe('r2');
 
-    // 子空间刷新到了更新的 token（expiresAt 3000）→ 时机 ② 子代理退出后子→主回写
-    writeLoginFiles(prep1.dir, 'u-def', 'Main', { expiresAt: 3000, refreshToken: 'r3' });
+    // 子空间刷新到了更新的 token（expiresAt 3000）→ 时机 ② 子→主回写
+    writeLoginFiles(prepDir, 'u-def', 'Main', { expiresAt: 3000, refreshToken: 'r3' });
     expect(a.accounts.syncSubagentBack(DEFAULT_ID)).toBe(true);
     expect(readJson(path.join(base, '.credentials.json')).claudeAiOauth.refreshToken).toBe('r3');
 
@@ -562,7 +562,7 @@ describe('双向较新者胜凭据同步（三个时机 + 主空间登录中保�
     expect(readJson(path.join(base, '.credentials.json')).claudeAiOauth.refreshToken).toBe('r4');
 
     // 时机 ③：子空间有更新的 5000 → runner 启动主代理前（accounts.prepare）子→主回写
-    writeLoginFiles(prep1.dir, 'u-def', 'Main', { expiresAt: 5000, refreshToken: 'r5' });
+    writeLoginFiles(prepDir, 'u-def', 'Main', { expiresAt: 5000, refreshToken: 'r5' });
     a.accounts.prepare(DEFAULT_ID);
     expect(readJson(path.join(base, '.credentials.json')).claudeAiOauth.refreshToken).toBe('r5');
   });
@@ -577,14 +577,14 @@ describe('双向较新者胜凭据同步（三个时机 + 主空间登录中保�
   it('主代理空间正在重新登录时禁止子→主回写', () => {
     writeLoginFiles(base, 'u-def', 'Main', { expiresAt: 1000, refreshToken: 'r1' });
     const a = makeAccounts({ subagentSpace: { platform: 'linux' } });
-    const prep = a.accounts.prepareSubagent(DEFAULT_ID)!;
+    const prepDir = prepareSubagentSpace(DEFAULT_ID, null, { platform: 'linux' });
 
     // 开始给默认账号重新登录
     const login = a.accounts.startLogin({ accountId: DEFAULT_ID });
     expect(a.accounts.isLoggingIn(DEFAULT_ID)).toBe(true);
 
     // 此时子空间即便有更新的 token，也不得写回主空间
-    writeLoginFiles(prep.dir, 'u-def', 'Main', { expiresAt: 9999, refreshToken: 'r-sub-new' });
+    writeLoginFiles(prepDir, 'u-def', 'Main', { expiresAt: 9999, refreshToken: 'r-sub-new' });
     expect(a.accounts.syncSubagentBack(DEFAULT_ID)).toBe(false);
     expect(readJson(path.join(base, '.credentials.json')).claudeAiOauth.refreshToken).toBe('r1');
 
@@ -594,17 +594,7 @@ describe('双向较新者胜凭据同步（三个时机 + 主空间登录中保�
     expect(readJson(path.join(base, '.credentials.json')).claudeAiOauth.refreshToken).toBe('r-sub-new');
   });
 
-  it('子代理同步失败记录进 AccountList.subagent.claudeError，恢复后清除；主代理 prepare 失败静默不阻断', () => {
-    // 默认账号没有凭据
-    const a = makeAccounts({ subagentSpace: { platform: 'linux' } });
-    expect(() => a.accounts.prepareSubagent(DEFAULT_ID)).toThrow(/未登录|缺少凭据/);
-    expect(a.accounts.list().subagent?.claudeError).toMatch(/未登录|缺少凭据/);
-
-    // 补上凭据后再次准备，claudeError 自动清除
-    writeLoginFiles(base, 'u-def', 'Main', { expiresAt: 2000 });
-    a.accounts.prepareSubagent(DEFAULT_ID);
-    expect(a.accounts.list().subagent?.claudeError).toBeUndefined();
-
+  it('主代理 prepare 遇到钥匙串抛错静默不阻断', () => {
     // 主代理 prepare 即使钥匙串抛错也不阻断
     const brokenKc: KeychainAdapter = {
       read: () => { throw new Error('keychain locked'); },
@@ -625,10 +615,10 @@ describe('账号移除清理与主代理模式隔离', () => {
     const work = addClaudeAccount(a, 'u-work', 'Work', { label: '工作', expiresAt: 2000 });
 
     a.accounts.setSubagentClaude(work.id);
-    const prep = a.accounts.prepareSubagent(work.id)!;
-    expect(fs.existsSync(prep.dir)).toBe(true);
+    const prepDir = prepareSubagentSpace(work.id, work.dir, { platform: 'linux' });
+    expect(fs.existsSync(prepDir)).toBe(true);
 
-    const credentials = [work.dir, prep.dir].map(dir => path.join(dir, '.credentials.json'));
+    const credentials = [work.dir, prepDir].map(dir => path.join(dir, '.credentials.json'));
     const before = credentials.map(file => fs.readFileSync(file));
     await a.accounts.remove(work.id);
     credentials.forEach((file, i) => expect(fs.readFileSync(file).equals(before[i]!)).toBe(true));

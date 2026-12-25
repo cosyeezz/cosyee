@@ -158,7 +158,7 @@ export function resolveCodeBuddyInfo(env: NodeJS.ProcessEnv = process.env, o: Re
   });
 }
 
-/** 只要实际启动路径（AcpFlavor.resolveBin 用） */
+/** 只要实际启动路径 */
 export function resolveCodeBuddy(env: NodeJS.ProcessEnv = process.env): string | null {
   return resolveCodeBuddyInfo(env)?.execPath ?? null;
 }

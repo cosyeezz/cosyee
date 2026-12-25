@@ -405,25 +405,7 @@ describe('2. 共享与隔离健壮性', () => {
   });
 });
 
-describe('3. 账号选择、主目录丢失与 Claude / Antigravity 互不干扰', () => {
-  it('非默认账号主目录被外部删除时，prepareSubagent 报错并记录 claudeError，而非静默用残留子空间', () => {
-    writeCreds(base, { accessToken: 'def', refreshToken: 'def-r', expiresAt: 1000 });
-    writeClaudeJson(base, { accountUuid: 'u-def', displayName: 'Def', emailAddress: 'def@x.test' });
-    const a = makeAccounts();
-    const work = addClaudeAccount(a, 'u-work', 'Work', 2000);
-    a.accounts.setSubagentClaude(work.id);
-
-    // 首次准备成功
-    const prep = a.accounts.prepareSubagent(work.id)!;
-    expect(fs.existsSync(path.join(prep.dir, '.credentials.json'))).toBe(true);
-
-    // 模拟用户把主账号目录删掉
-    fs.rmSync(work.dir, { recursive: true, force: true });
-
-    expect(() => a.accounts.prepareSubagent(work.id)).toThrow(/配置目录不存在/);
-    expect(a.accounts.list().subagent?.claudeError).toMatch(/配置目录不存在/);
-  });
-
+describe('3. 账号选择与 Claude / Antigravity 互不干扰', () => {
   it('Claude 主账号、Claude 子代理账号、Antigravity 账号各自独立，互不干扰', async () => {
     writeCreds(base, { accessToken: 'def', refreshToken: 'def-r', expiresAt: 1000 });
     writeClaudeJson(base, { accountUuid: 'u-def', displayName: 'Def', emailAddress: 'def@x.test' });
@@ -449,7 +431,6 @@ describe('3. 账号选择、主目录丢失与 Claude / Antigravity 互不干扰
 
     // 切换 Claude 主账号到 work（与子代理同一账号），再切回 default
     a.accounts.setDefaultAccount(work.id);
-    expect(a.accounts.prepareSubagent(work.id)?.id).toBe(work.id);
     a.accounts.setDefaultAccount(DEFAULT_ID);
 
     // Claude 子代理与 Agy 均不受影响
@@ -496,27 +477,6 @@ describe('4. 路径穿越与清理安全性', () => {
     expect(fs.existsSync(path.join(base, 'projects', 'important'))).toBe(true);
     expect(fs.readFileSync(path.join(base, 'settings.json'), 'utf8')).toBe('{"precious":true}');
     expect(fs.lstatSync(baseInnerLink).isSymbolicLink()).toBe(true);
-  });
-
-  it('并发启动两个子代理任务时不会把新令牌覆盖成旧令牌，也不遗留临时文件', async () => {
-    writeCreds(base, { accessToken: 'tok-v1', refreshToken: 'ref-v1', expiresAt: 1000 });
-    writeClaudeJson(base, { accountUuid: 'u-1', displayName: 'One', emailAddress: 'one@x.test' });
-    const a = makeAccounts();
-    const first = a.accounts.prepareSubagent(DEFAULT_ID)!;
-
-    // 模拟子空间已有更新的令牌（如运行中的子代理刚刷新）
-    writeCreds(first.dir, { accessToken: 'tok-v2', refreshToken: 'ref-v2', expiresAt: 5000 });
-
-    // 并发准备同一个账号的子代理空间
-    const [p1, p2] = await Promise.all([
-      Promise.resolve().then(() => a.accounts.prepareSubagent(DEFAULT_ID)!),
-      Promise.resolve().then(() => a.accounts.prepareSubagent(DEFAULT_ID)!),
-    ]);
-    expect(p1.dir).toBe(p2.dir);
-    // 子空间的新令牌（5000）未被主空间的旧令牌（1000）覆盖
-    expect(readJson(path.join(p1.dir, '.credentials.json')).claudeAiOauth.accessToken).toBe('tok-v2');
-    const tmpFiles = fs.readdirSync(p1.dir).filter((n) => n.endsWith('.tmp'));
-    expect(tmpFiles).toEqual([]);
   });
 });
 

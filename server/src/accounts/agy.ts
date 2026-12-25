@@ -939,7 +939,7 @@ export class AgyAccounts {
 
   /**
    * 仅从存活委派进程刷新额度（不另起探测进程，跳过 90s TTL）：
-   * 供 AcpPool 在进程就绪（retry=true，等待日志写出端口）或一轮委派结束时调用。
+   * 供新引擎 ACP 适配器在进程就绪（retry=true，等待日志写出端口）或一轮委派结束时调用。
    */
   async refreshFromLiveProc(id: string, pid?: number, opts: { retry?: boolean } = {}): Promise<void> {
     const acc = this.available(id);

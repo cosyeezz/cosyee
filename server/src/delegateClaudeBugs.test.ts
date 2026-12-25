@@ -20,7 +20,7 @@ const noGit = async () => {
   throw new Error('no git');
 };
 
-describe('Bug 复现：Windows .cmd 转义 / ClaudeBackend / DelegateJobs / 主会话', () => {
+describe('Bug 复现：Windows .cmd 转义 / Claude 委派 / DelegateJobs / 主会话', () => {
   let tmp: string;
   let fakeBin: string;
 

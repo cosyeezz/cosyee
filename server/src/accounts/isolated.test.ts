@@ -470,7 +470,7 @@ describe('独立账号目录（isolated）', () => {
       expect(spy).not.toHaveBeenCalled();
     });
 
-    it('独立 Claude 账号：prepareSubagent/syncSubagentBack 拒绝、testAccount 走虚拟机、resetProbe 拒绝、modelList/modelMapOptions/apiGroupModelMap/saveModelMap 不发本机请求、桥接账号 409、候选过滤不回落 default', async () => {
+    it('独立 Claude 账号：syncSubagentBack 拒绝、testAccount 走虚拟机、resetProbe 拒绝、modelList/modelMapOptions/apiGroupModelMap/saveModelMap 不发本机请求、桥接账号 409、候选过滤不回落 default', async () => {
       const stateFile = path.join(tmp, 'cosyee', 'state.json');
       const store = new StateStore(stateFile);
       cleanup.push(() => store.closeAccounts());
@@ -534,8 +534,7 @@ describe('独立账号目录（isolated）', () => {
       expect(accounts.activeId()).toBe(isoSubId);
       expect(accounts.subagentClaudeId()).toBe(isoSubId);
 
-      // 第 3 条：prepareSubagent 返回 null，syncSubagentBack 返回 false
-      expect(accounts.prepareSubagent(isoSubId)).toBeNull();
+      // 第 3 条：syncSubagentBack 返回 false
       expect(accounts.syncSubagentBack(isoSubId)).toBe(false);
 
       // 第 5 条：testAccount 走 vmTestAccount，0 次 resolveClaude / runTest / fetchUsage
@@ -574,7 +573,6 @@ describe('独立账号目录（isolated）', () => {
         fetchUsage: fetchUsageSpy,
       });
       cleanup.push(() => hostAccounts.dispose());
-      expect(hostAccounts.prepareSubagent(isoSubId)).toBeNull();
       expect(hostAccounts.syncSubagentBack(isoSubId)).toBe(false);
       const offTest = await hostAccounts.testAccount(isoSubId);
       expect(offTest.ok).toBe(false);
@@ -623,7 +621,6 @@ describe('独立账号目录（isolated）', () => {
       cleanup.push(() => accounts.dispose());
       for (const id of ['default', 'host1', apiId]) {
         await expect(accounts.testAccount(id), id).rejects.toMatchObject({ status: 409, message: expect.stringContaining('重新添加账号') });
-        expect(accounts.prepareSubagent(id), id).toBeNull();
         expect(accounts.syncSubagentBack(id), id).toBe(false);
       }
       for (const id of ['default', 'host1']) {

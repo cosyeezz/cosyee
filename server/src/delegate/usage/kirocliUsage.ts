@@ -7,7 +7,7 @@
 //   被取消的轮 promptTurnSummaries 为空（不计费）。
 // - 上下文：_meta.kiro.kind = 'context_usage'，usagePercentage（0–100），有时带 breakdown（各类 tokens / percent，percent 四舍五入到 0.1~0.5）。
 //   窗口没有直接给：从 breakdown 里 tokens 较大的项按 tokens ÷ percent 推算，再贴到最近的常见窗口（实测约 1M）。
-// - session/load 会回放历史里的旧 turn_completion：AcpPool 只在发出 prompt 后才挂监听，回放不会进来；
+// - session/load 会回放历史里的旧 turn_completion：新引擎 ACP 驱动只在发出 prompt 后才转发，回放不会进来；
 //   这里再按 turnId 去重兜底。
 // - 点：id = `kirocli:${sessionId}:${turnId}`，token 字段全为 0，credits = 本轮合计，
 //   contextTokens = 按 usagePercentage × 窗口估算的上下文占用（只给上下文展示，不计费）。

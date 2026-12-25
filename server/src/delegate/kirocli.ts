@@ -64,7 +64,7 @@ export function resolveKiroCliInfo(env: NodeJS.ProcessEnv = process.env, o: Kiro
   });
 }
 
-/** 只要启动路径（AcpFlavor.resolveBin 用） */
+/** 只要启动路径 */
 export function resolveKiroCli(env: NodeJS.ProcessEnv = process.env): string | null {
   return resolveKiroCliInfo(env)?.execPath ?? null;
 }

@@ -8,7 +8,6 @@ import os from 'node:os';
 import path from 'node:path';
 import { afterEach, describe, expect, it, onTestFinished, vi } from 'vitest';
 import { DEFAULT_SUBAGENTS, type ServerMsg, type SubagentConfig, type SubagentState } from '@cosyee/shared';
-import { checkClaudeLoggedIn } from './accounts/index.js';
 import { Manager } from './claude/manager.js';
 import { ComponentUpdater } from './components/updater.js';
 import { listAllAgents } from './delegate/agents.js';
@@ -642,81 +641,8 @@ describe('多窗口同步（subagents.changed 广播）', () => {
   });
 });
 
-describe('登录检测（防抖动）与 routeStatus 原因', () => {
-  /** 登录检测会读环境变量和基础目录的 settings.json：测试里隔离掉宿主机的真实配置 */
-  const isolateAuthEnv = () => {
-    vi.stubEnv('CLAUDE_CONFIG_DIR', mkTmp());
-    for (const k of ['ANTHROPIC_API_KEY', 'ANTHROPIC_AUTH_TOKEN', 'CLAUDE_CODE_OAUTH_TOKEN', 'CLAUDE_CODE_USE_BEDROCK', 'CLAUDE_CODE_USE_VERTEX', 'CLAUDE_CODE_USE_FOUNDRY']) {
-      vi.stubEnv(k, '');
-    }
-  };
-
-  it('checkClaudeLoggedIn：订阅凭据 / API / Kiro / macOS oauthAccount / 瞬时截断不抖动', () => {
-    isolateAuthEnv();
-    const dir = mkTmp();
-    // 1. 空目录 -> 未登录
-    expect(checkClaudeLoggedIn(dir, undefined, 'win32')).toBe(false);
-
-    // 2. 写入有效订阅凭据 -> 已登录
-    const creds = path.join(dir, '.credentials.json');
-    fs.writeFileSync(creds, JSON.stringify({ claudeAiOauth: { refreshToken: 'rt_123' } }));
-    expect(checkClaudeLoggedIn(dir, undefined, 'win32')).toBe(true);
-
-    // 3. 凭据刷新瞬间被截断成不完整 JSON -> 沿用 prev 不抖动；没有 prev 时宁可当已登录（不把子代理无故退回原生）
-    fs.writeFileSync(creds, '{"claudeAiOauth": {');
-    expect(checkClaudeLoggedIn(dir, true, 'win32')).toBe(true);
-    expect(checkClaudeLoggedIn(dir, false, 'win32')).toBe(false);
-    expect(checkClaudeLoggedIn(dir, undefined, 'win32')).toBe(true);
-
-    // 4. 明确删除文件（ENOENT）-> 未登录（即使 prev=true）
-    fs.rmSync(creds);
-    expect(checkClaudeLoggedIn(dir, true, 'win32')).toBe(false);
-
-    // 5. macOS 凭据在钥匙串：.credentials.json 不存在时以 .claude.json 的 oauthAccount 为准
-    const claudeJson = path.join(dir, '.claude.json');
-    fs.writeFileSync(claudeJson, JSON.stringify({ oauthAccount: { accountUuid: 'u1' } }));
-    expect(checkClaudeLoggedIn(dir, undefined, 'darwin')).toBe(true);
-    expect(checkClaudeLoggedIn(dir, undefined, 'win32')).toBe(false);
-    // macOS .claude.json 瞬时损坏时沿用 prev
-    fs.writeFileSync(claudeJson, '{broken');
-    expect(checkClaudeLoggedIn(dir, true, 'darwin')).toBe(true);
-    fs.rmSync(claudeJson);
-
-    // 6. API 账号有 cosyee-api.json -> 已登录；瞬时损坏时沿用 prev
-    const apiDir = mkTmp();
-    const apiFile = path.join(apiDir, 'cosyee-api.json');
-    fs.writeFileSync(apiFile, JSON.stringify({ apiKey: 'sk-test', baseUrl: '' }));
-    expect(checkClaudeLoggedIn(apiDir, undefined, 'win32')).toBe(true);
-    fs.writeFileSync(apiFile, '{truncated');
-    expect(checkClaudeLoggedIn(apiDir, true, 'win32')).toBe(true);
-    vi.unstubAllEnvs();
-  });
-
-  it('checkClaudeLoggedIn：不走凭据文件的登录方式（环境变量 / settings.json 的 env、apiKeyHelper）', () => {
-    isolateAuthEnv();
-    const dir = mkTmp();
-    expect(checkClaudeLoggedIn(dir, undefined, 'win32')).toBe(false);
-
-    vi.stubEnv('CLAUDE_CODE_OAUTH_TOKEN', 'tok');
-    expect(checkClaudeLoggedIn(dir, undefined, 'win32')).toBe(true);
-    vi.stubEnv('CLAUDE_CODE_OAUTH_TOKEN', '');
-    vi.stubEnv('CLAUDE_CODE_USE_BEDROCK', '0');
-    expect(checkClaudeLoggedIn(dir, undefined, 'win32')).toBe(false);
-    vi.stubEnv('CLAUDE_CODE_USE_BEDROCK', '1');
-    expect(checkClaudeLoggedIn(dir, undefined, 'win32')).toBe(true);
-    vi.stubEnv('CLAUDE_CODE_USE_BEDROCK', '');
-
-    // 账号目录（共享的）settings.json 里的 env
-    fs.writeFileSync(path.join(dir, 'settings.json'), JSON.stringify({ env: { ANTHROPIC_API_KEY: 'sk-x' } }));
-    expect(checkClaudeLoggedIn(dir, undefined, 'win32')).toBe(true);
-    // 基础目录 settings.json 的 apiKeyHelper
-    fs.rmSync(path.join(dir, 'settings.json'));
-    fs.writeFileSync(path.join(process.env.CLAUDE_CONFIG_DIR!, 'settings.json'), JSON.stringify({ apiKeyHelper: 'get-key.sh' }));
-    expect(checkClaudeLoggedIn(dir, undefined, 'win32')).toBe(true);
-    vi.unstubAllEnvs();
-  });
-
-  it('ClaudeBackend / agy 委派后端 availability() 与 Manager.subagentState().routeStatus（无 effective/fallbackReason）', async () => {
+describe('routeStatus 原因', () => {
+  it('Claude / agy 委派后端 availability() 与 Manager.subagentState().routeStatus（无 effective/fallbackReason）', async () => {
     const dir = mkTmp();
     const store = stores.track(new StateStore(path.join(dir, 'state.json')));
     const dots = new DotState(store);

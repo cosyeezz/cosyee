@@ -43,7 +43,6 @@ import {
 import {
   createMacKeychainAdapter,
   keychainServiceFor,
-  prepareSubagentSpace,
   syncSubagentToMain,
   writeFileAtomic,
   type SubagentSpaceOptions,
@@ -333,80 +332,6 @@ function parseIsoMs(raw: unknown): number | null {
 
 function parseEpochMs(raw: unknown): number | null {
   return typeof raw === 'number' && Number.isFinite(raw) && raw > 0 ? raw : null;
-}
-
-/** 读取 JSON 文件并区分「文件明确不存在」与「存在但读取/解析失败（瞬时改写/占用）」 */
-function readJsonSafe(file: string): { kind: 'ok'; data: Record<string, unknown> } | { kind: 'missing' } | { kind: 'transient' } {
-  let raw: string;
-  try {
-    raw = fs.readFileSync(file, 'utf8');
-  } catch (e) {
-    const code = (e as NodeJS.ErrnoException)?.code;
-    return code === 'ENOENT' || code === 'ENOTDIR' ? { kind: 'missing' } : { kind: 'transient' };
-  }
-  try {
-    const j = JSON.parse(raw);
-    if (j && typeof j === 'object' && !Array.isArray(j)) return { kind: 'ok', data: j as Record<string, unknown> };
-    return { kind: 'transient' };
-  } catch {
-    return { kind: 'transient' };
-  }
-}
-
-/**
- * 检查某个 Claude 账号目录（null = 默认账号）当前是否已登录（只读文件，不起进程不联网）：
- * - API / Kiro 账号：有有效 cosyee-api.json 即已登录；
- * - 订阅账号：.credentials.json 里有非空 claudeAiOauth.refreshToken 或 accessToken；macOS 凭据在钥匙串里，文件不存在时看 .claude.json 的 oauthAccount。
- * - 防抖动：凭据刷新瞬间文件可能被短暂截断或占用，读/解析失败时若有 prev 则沿用上次结果，不误判为未登录。
- */
-export function checkClaudeLoggedIn(dir: string | null, prev?: boolean, platform: NodeJS.Platform = process.platform): boolean {
-  const realDir = dir ?? baseClaudeHome();
-  const apiFile = path.join(realDir, 'cosyee-api.json');
-  const apiRead = readJsonSafe(apiFile);
-  if (apiRead.kind === 'ok') {
-    if (readApiConfig(dir)) return true;
-  } else if (apiRead.kind === 'transient' && prev !== undefined) {
-    return prev;
-  }
-
-  const credsFile = path.join(realDir, '.credentials.json');
-  const credsRead = readJsonSafe(credsFile);
-  if (credsRead.kind === 'ok') {
-    const ai = credsRead.data.claudeAiOauth as Record<string, unknown> | undefined;
-    const hasRefresh = typeof ai?.refreshToken === 'string' && ai.refreshToken.trim().length > 0;
-    const hasAccess = typeof ai?.accessToken === 'string' && ai.accessToken.trim().length > 0;
-    if (hasRefresh || hasAccess) return true;
-  } else if (credsRead.kind === 'transient') {
-    // 拿不准（凭据正被改写）时宁可当已登录：误判未登录会让委派无故不可用，真没登录派任务时自然会报错
-    return prev ?? true;
-  } else if (platform === 'darwin') {
-    // .credentials.json 明确不存在：macOS 凭据在钥匙串，改看 .claude.json 的 oauthAccount
-    const cjRead = readJsonSafe(claudeJsonPath(dir));
-    if (cjRead.kind === 'transient') return prev ?? true;
-    if (cjRead.kind === 'ok' && cjRead.data.oauthAccount && typeof cjRead.data.oauthAccount === 'object') return true;
-  }
-  return hasEnvAuth(realDir);
-}
-
-/** 不走凭据文件的登录方式：环境变量里的 API key / OAuth token / 第三方云，或共享 settings.json 的 env / apiKeyHelper */
-const AUTH_ENV_KEYS = [
-  'ANTHROPIC_API_KEY', 'ANTHROPIC_AUTH_TOKEN', 'CLAUDE_CODE_OAUTH_TOKEN',
-  'CLAUDE_CODE_USE_BEDROCK', 'CLAUDE_CODE_USE_VERTEX', 'CLAUDE_CODE_USE_FOUNDRY',
-];
-function hasEnvAuth(realDir: string): boolean {
-  const set = (env: Record<string, unknown> | undefined) => AUTH_ENV_KEYS.some((k) => {
-    const v = env?.[k];
-    return typeof v === 'string' && v.trim() !== '' && v.trim() !== '0';
-  });
-  if (set(process.env)) return true;
-  for (const dir of new Set([realDir, baseClaudeHome()])) {
-    const r = readJsonSafe(path.join(dir, 'settings.json'));
-    if (r.kind !== 'ok') continue;
-    if (typeof r.data.apiKeyHelper === 'string' && r.data.apiKeyHelper.trim()) return true;
-    const env = r.data.env;
-    if (env && typeof env === 'object' && !Array.isArray(env) && set(env as Record<string, unknown>)) return true;
-  }
-  return false;
 }
 
 async function readJsonAsync(file: string, strict = false): Promise<Record<string, unknown> | null> {
@@ -865,37 +790,13 @@ export class Accounts {
     return this.firstUsableAccount(undefined, { subscriptionOnly: true })?.id ?? this.firstUsableAccount()?.id ?? DEFAULT_ID;
   }
 
-  private loginCache = new Map<string, { loggedIn: boolean; at: number }>();
-
-  /** 标记登录状态缓存过期（保留上次值作为瞬时读取失败时的防抖兜底） */
+  /** 标记可用性缓存过期 */
   invalidateLoginCache(id?: string): void {
     if (id !== undefined) {
-      const c = this.loginCache.get(id);
-      if (c) c.at = 0;
       this.usableCache.delete(id);
     } else {
-      for (const c of this.loginCache.values()) c.at = 0;
       this.usableCache.clear();
     }
-  }
-
-  /** 当前选中的 Claude 子代理账号是否已登录（带 2s 内存缓存与防抖动） */
-  subagentClaudeLoggedIn(ttlMs = 2000): boolean {
-    return this.claudeLoggedIn(this.subagentClaudeId(), ttlMs) === true;
-  }
-
-  /** 指定账号是否已登录（带 2s 内存缓存与防抖动）；账号不存在返回 null。委派路线按账号检查用 */
-  claudeLoggedIn(id: string, ttlMs = 2000): boolean | null {
-    if (!this.has(id)) return null;
-    const dir = this.dirFor(id);
-    if (dir === undefined) return null;
-    const now = Date.now();
-    const cached = this.loginCache.get(id);
-    if (cached && now - cached.at < ttlMs) return cached.loggedIn;
-    const loggedIn = this.isApi(id) ? !!dir && this.isStoredLoggedIn({ id, dir })
-      : checkClaudeLoggedIn(dir, cached?.loggedIn);
-    this.loginCache.set(id, { loggedIn, at: now });
-    return loggedIn;
   }
 
   /** 指定账号的主代理空间是否正在进行重新登录（登录期间不得往主空间回写凭据） */
@@ -1213,41 +1114,6 @@ export class Accounts {
       ensureLinks(baseClaudeHome(), dir);
     } catch { /* 下次再补 */ }
     this.sync(dir);
-  }
-
-  /**
-   * 启动 Claude 委派子代理进程前准备其独立配置空间：建共享链接、同步 .claude.json 必要字段与主→子凭据。
-   * 账号不存在返回 null；同步失败时记录 claudeError 并抛错。
-   */
-  prepareSubagent(accountId: string): { id: string; dir: string; mainDir: string | null } | null {
-    const mainDir = accountId === DEFAULT_ID
-      ? (this.isDefaultHidden() ? undefined : null)
-      : this.dirFor(accountId);
-    if (this.noHost(mainDir)) return null;
-    const row = this.record(accountId);
-    if (!row || row.disabled || row.hiddenIdentity || mainDir === undefined || this.isLoggingIn(accountId)
-      || (row.api && !this.resolveApi(accountId, mainDir))) return null;
-    assertAccountAvailable(this.db, claudeKey(accountId));
-    try {
-      if (mainDir !== null && !fs.existsSync(mainDir)) {
-        throw new Error('账号的配置目录不存在了，请移除后重新添加');
-      }
-      // 主空间凭据可能刚被 CLI 刷新失败清空，而有效令牌在子空间：先回写恢复，再主→子同步
-      this.syncSubagentBack(accountId, { silent: true });
-      const dir = prepareSubagentSpace(accountId, mainDir, this.deps.subagentSpace);
-      if (accountId === this.subagentClaudeId() && this.subagentClaudeError !== null) {
-        this.subagentClaudeError = null;
-        this.deps.onChanged({ notify: 'refresh' });
-      }
-      return { id: accountId, dir, mainDir };
-    } catch (e) {
-      const msg = e instanceof Error ? e.message : String(e);
-      if (accountId === this.subagentClaudeId() && this.subagentClaudeError !== msg) {
-        this.subagentClaudeError = msg;
-        this.deps.onChanged({ notify: 'refresh' });
-      }
-      throw e;
-    }
   }
 
   /**
@@ -2120,7 +1986,6 @@ export class Accounts {
 
   private clearStatus(id: string): void {
     this.usableCache.delete(id);
-    this.loginCache.delete(id);
     this.resetProbe.remove(id);
     this.lastTests.delete(id);
     this.usageCache.delete(id);
