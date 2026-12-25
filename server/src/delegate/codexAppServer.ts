@@ -5,7 +5,7 @@ import { proxyPending, waitProxyReady, assertProxyReady } from '../proxy/runtime
 import { type ChildProcess, spawn as nodeSpawn, spawnSync } from 'node:child_process';
 import path from 'node:path';
 import { scheduler } from '../scheduler/index.js';
-import { DELEGATE_EFFORTS, EMPTY_DELEGATE_TUNING, contextWindowOf, isDelegateEffort, tunedDenyList, type DelegateModelList, type DelegateTuning, type SubagentAvailability } from '@cosyee/shared';
+import { DELEGATE_EFFORTS, EMPTY_DELEGATE_TUNING, contextWindowOf, isDelegateEffort, tunedDenyList, type DelegateModelList, type DelegateTuning } from '@cosyee/shared';
 import { BROWSER_CALLER_ENV, browserCallerOf, newProcessCaller, releaseBrowserCallerId } from '../browser/caller.js';
 import { codexAccountArgs, codexAccountEnv, ensureCodexHome } from '../accounts/codex-env.js';
 import { DEFAULT_ID } from '../accounts/index.js';
@@ -16,16 +16,18 @@ import { codexMcpConfig } from './mcpSync.js';
 import { codexDefaultAccountHome } from '../paths.js';
 import type { Json } from '../transcript.js';
 import { CRASH_RETRY_PREFIX } from './acp.js';
-import { BackendError, stripInheritedIdentity, taskIdentityEnv, type BackendCompactOptions, type BackendCompactResult, type BackendResult, type BackendRunOptions, type DelegateBackend } from './backend.js';
+import { BackendError, stripInheritedIdentity, taskIdentityEnv, type BackendCompactOptions, type BackendCompactResult, type BackendResult, type BackendRunOptions } from './backend.js';
 import { safePush } from './usage/index.js';
 import { getDelegateTuning } from './tuning.js';
-import { CODEX_NOT_LOGGED_IN, type CodexInfo, probeCodexVersion, resolveCodexInfo } from './codex.js';
+import { CODEX_NOT_LOGGED_IN, probeCodexVersion } from './codex.js';
 import { nativeCompactTokens } from './compact.js';
 import { CodexTurnTranslator, ZERO_USAGE, parseCodexModels } from './codexEvents.js';
 import {
   type CodexAccountInfo,
+  CODEX_DISABLE_NATIVE_TOOLS_MIN,
   CODEX_VERSION_UNKNOWN,
   codexHandshakeVersion,
+  codexNativeSubagentArgs,
   codexVersionTooOldMessage,
   MIN_CODEX_VERSION,
   N,
@@ -52,16 +54,10 @@ import {
 } from './codexProtocol.js';
 import { JsonRpcConnection } from './jsonRpc.js';
 import { CodexUsageAdapter } from './usage/codexUsage.js';
-import { type CodexAccountRef, type CodexAccountSource, CODEX_DELEGATE_DISABLED_FEATURES } from './parse/codex.js';
+import { type CodexAccountRef, CODEX_DELEGATE_DISABLED_FEATURES } from './parse/codex.js';
 
 /** 每次现算：账号根目录可被环境变量覆盖 */
 const defaultAccount = (): CodexAccountRef => ({ id: DEFAULT_ID, dir: codexDefaultAccountHome() });
-
-const DEFAULT_ACCOUNTS: CodexAccountSource = {
-  active: () => defaultAccount(),
-  accountFor: (id) => (id === DEFAULT_ID ? defaultAccount() : null),
-  activeLoggedIn: () => 'unknown',
-};
 
 /** 账号未登录时的报错文案 */
 export function codexNotLoggedInMessage(account: CodexAccountRef): string {
@@ -296,26 +292,6 @@ function threadConfigParam(
     ...(autoCompactConfigParam(model).config ?? {}),
   };
   return Object.keys(config).length > 0 ? { config } : {};
-}
-
-export const CODEX_DISABLE_NATIVE_TOOLS_MIN = '0.163.0';
-
-/**
- * 原生子代理禁用参数，按版本分层：
- * - 所有支持的版本（>= 0.145.0）：关闭 multi_agent_v2 特性 + 线程上限压到 1 + agents.enabled=false；
- * - >= 0.163.0：再加 features.multi_agent_v2.disable_native_tools=true（0.145.0–0.162.x 无此字段会报错）。
- * 版本未知时只传各版本共用的前三项，由 CodexProc 握手后按实际版本补齐；确认不了就拒绝，不放开原生子代理。
- */
-export function codexNativeSubagentArgs(version?: string | null): string[] {
-  const args = [
-    '-c', 'features.multi_agent_v2=false',
-    '-c', 'features.multi_agent_v2.max_concurrent_threads_per_session=1',
-    '-c', 'agents.enabled=false',
-  ];
-  if (version && !versionLess(version, CODEX_DISABLE_NATIVE_TOOLS_MIN)) {
-    args.push('-c', 'features.multi_agent_v2.disable_native_tools=true');
-  }
-  return args;
 }
 
 /** 功能开关名单 = 默认 ∪ 覆盖禁用的 − 覆盖放开的；线程上限、skill、提问工具这些固定参数不受覆盖影响 */
@@ -2108,32 +2084,6 @@ export class CodexPool {
   }
 }
 
-let shared: CodexPool | null = null;
-
-/** 服务端共享的单例；首次创建时注册退出钩子 */
-export function sharedCodexPool(): CodexPool {
-  if (!shared) {
-    const pool = new CodexPool({ versionOf: cachedVersionForPath });
-    process.once('exit', () => pool.dispose(true));
-    shared = pool;
-  }
-  return shared;
-}
-
-// ───────────── 后端 ─────────────
-
-export interface CodexBackendOptions {
-  pool?: CodexPool;
-  /** 定位 codex；默认 resolveCodexInfo()。测试 / 装配时可注入 */
-  resolve?: () => CodexInfo | null;
-  /** 多账号来源；不传则始终使用默认账号 */
-  accounts?: CodexAccountSource;
-  /** 已安装 codex 的版本号（null = 未知，不据此拦截）；默认按 execPath + mtime 缓存的 `codex --version` */
-  version?: () => string | null;
-  /** 可用性可能变化（运行期发现协议不兼容等）时通知上层刷新界面 */
-  onChanged?: () => void;
-}
-
 const versionCache = new Map<string, { version: string | null; at: number }>();
 
 function probeCodexVersionPath(execPath: string): string | null {
@@ -2159,177 +2109,6 @@ function cachedVersionForPath(execPath: string): string | null {
   const version = probeCodexVersionPath(execPath);
   versionCache.set(execPath, { version, at: Date.now() });
   return version;
-}
-
-function cachedVersion(info: CodexInfo): string | null {
-  return cachedVersionForPath(info.execPath);
-}
-
-export class CodexBackend implements DelegateBackend {
-  readonly id = 'codex';
-  readonly label = 'Codex';
-  private readonly pool: CodexPool;
-  private readonly resolveFn: () => CodexInfo | null;
-  private readonly accounts: CodexAccountSource;
-  private readonly versionFn: (() => string | null) | undefined;
-  private readonly onChanged: (() => void) | undefined;
-
-  constructor(opts: CodexBackendOptions = {}) {
-    this.pool = opts.pool ?? sharedCodexPool();
-    this.resolveFn = opts.resolve ?? (() => resolveCodexInfo());
-    this.accounts = opts.accounts ?? DEFAULT_ACCOUNTS;
-    this.versionFn = opts.version;
-    this.onChanged = opts.onChanged;
-  }
-
-  private info(): CodexInfo | null {
-    return this.resolveFn();
-  }
-
-  private versionOf(info: CodexInfo): string | null {
-    return this.versionFn ? this.versionFn() : cachedVersion(info);
-  }
-
-  private resolveAccount(accountId?: string): CodexAccountRef {
-    if (accountId !== undefined) {
-      const acc = this.accounts.accountFor(accountId);
-      if (!acc || acc.id !== accountId) throw new Error('创建这个委派会话的账号已移除，请新建委派');
-      return acc;
-    }
-    return this.accounts.active();
-  }
-
-  /** 新会话的账号：委派路线里选的（不存在报错）> 当前账号 */
-  private routeAccount(routeAccountId?: string): CodexAccountRef {
-    if (routeAccountId === undefined) return this.resolveAccount();
-    const acc = this.accounts.accountFor(routeAccountId);
-    if (!acc || acc.id !== routeAccountId) throw new Error('子代理账号不存在，请在子代理设置里重新选择');
-    return acc;
-  }
-
-  /** 顺序：未安装 → 版本过低 → 运行期协议不兼容 → 账号明确未登录 */
-  availability(): SubagentAvailability {
-    const info = this.info();
-    if (!info) return { ok: false, reason: '未安装 Codex CLI' };
-    const v = this.versionOf(info);
-    if (v && versionLess(v, MIN_CODEX_VERSION)) return { ok: false, reason: codexVersionTooOldMessage(v) };
-    const inc = this.pool.protocolIncompatible();
-    if (inc) return { ok: false, reason: inc };
-    if (this.accounts.activeLoggedIn() === false) return { ok: false, reason: 'Codex 账号未登录' };
-    return { ok: true };
-  }
-
-  accountAvailability(accountId: string): SubagentAvailability {
-    const info = this.info();
-    if (!info) return { ok: false, reason: '未安装 Codex CLI' };
-    const v = this.versionOf(info);
-    if (v && versionLess(v, MIN_CODEX_VERSION)) return { ok: false, reason: codexVersionTooOldMessage(v) };
-    const inc = this.pool.protocolIncompatible();
-    if (inc) return { ok: false, reason: inc };
-    if (!this.accounts.accountFor(accountId)) return { ok: false, reason: 'Codex 账号已移除' };
-    if (this.accounts.loggedIn?.(accountId) === false) return { ok: false, reason: 'Codex 账号未登录' };
-    return { ok: true };
-  }
-
-  available(): boolean {
-    return this.availability().ok;
-  }
-
-  /** 升级 Codex CLI 之后调用：清除「协议不兼容」标记与版本缓存，并回收旧进程 */
-  clearIncompatible(): void {
-    this.pool.clearIncompatible();
-    versionCache.clear();
-    this.onChanged?.();
-  }
-
-  async models(o: { cwd: string; refresh?: boolean; accountId?: string }): Promise<DelegateModelList> {
-    const info = this.info();
-    if (!info) throw new Error('没有安装 Codex CLI');
-    const before = this.pool.protocolIncompatible();
-    try {
-      return await this.pool.models({ execPath: info.execPath, cwd: o.cwd, refresh: o.refresh, account: this.routeAccount(o.accountId) });
-    } finally {
-      if (this.pool.protocolIncompatible() !== before) this.onChanged?.();
-    }
-  }
-
-  cachedModels(accountId?: string): DelegateModelList | null {
-    const info = this.info();
-    if (!info) return null;
-    try {
-      const account = this.routeAccount(accountId);
-      return this.pool.cachedModels(info.execPath, account.id);
-    } catch {
-      return null;
-    }
-  }
-
-  async run(o: BackendRunOptions & { accountGeneration?: number }): Promise<BackendResult> {
-    const info = this.info();
-    if (!info) throw new Error('没有安装 Codex CLI');
-    const target = o.accountId !== undefined ? this.resolveAccount(o.accountId) : this.routeAccount(o.routeAccountId);
-    if (o.accountGeneration !== undefined && target.generation !== undefined && target.generation !== o.accountGeneration) {
-      throw new Error('账号已失效');
-    }
-    const account = o.accountGeneration === undefined ? target : { ...target, generation: o.accountGeneration };
-    const before = this.pool.protocolIncompatible();
-    try {
-      return await this.pool.run({ ...o, execPath: info.execPath, account });
-    } finally {
-      if (this.pool.protocolIncompatible() !== before) this.onChanged?.();
-    }
-  }
-
-  async compact(o: BackendCompactOptions): Promise<BackendCompactResult> {
-    if (o.signal.aborted) throw cancelled();
-    const info = this.info();
-    if (!info) return { ok: false, detail: '没有安装 Codex CLI' };
-    let account: CodexAccountRef;
-    try {
-      account = this.resolveAccount(o.accountId);
-    } catch (e) {
-      return { ok: false, detail: errMsg(e) };
-    }
-    const before = this.pool.protocolIncompatible();
-    try {
-      return await this.pool.compact({ ...o, execPath: info.execPath, account });
-    } finally {
-      if (this.pool.protocolIncompatible() !== before) this.onChanged?.();
-    }
-  }
-
-  prewarm(cwd: string, accountId?: string, accountGeneration?: number): void {
-    const info = this.info();
-    if (!info) return;
-    let account: CodexAccountRef;
-    try {
-      account = this.routeAccount(accountId);
-    } catch {
-      return;
-    }
-    if (accountGeneration !== undefined && account.generation !== undefined && account.generation !== accountGeneration) return;
-    this.pool.prewarm(info.execPath, cwd, accountGeneration === undefined ? account : { ...account, generation: accountGeneration });
-  }
-
-  hold(cwd: string): () => void {
-    const info = this.info();
-    if (!info) return () => {};
-    return this.pool.hold(info.execPath, cwd);
-  }
-
-  forgetSession(accountId: string, sessionId: string): void {
-    this.pool.forgetSession(accountId, sessionId);
-  }
-
-  processFor(sessionId: string, accountId?: string): { pid: number; activeSessions: number; exclusive: boolean; browserCaller?: string } | null {
-    return this.pool.processFor(sessionId, accountId);
-  }
-}
-
-let sharedBackend: CodexBackend | null = null;
-
-export function sharedCodexBackend(): CodexBackend {
-  return (sharedBackend ??= new CodexBackend());
 }
 
 export { ZERO_USAGE };

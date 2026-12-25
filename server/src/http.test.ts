@@ -21,9 +21,7 @@ import { VaultCardStore } from './vault/cards.js';
 import { abortSessionSecretWaiters, vaultTools } from './vault/mcp.js';
 import { BUILTIN_TYPES } from './vault/types.js';
 import { HttpError } from './workspaces.js';
-import { CodexBackend } from './delegate/codexAppServer.js';
-import { parseCodexModels } from './delegate/codexEvents.js';
-import { parseModelPage } from './delegate/codexProtocol.js';
+import { LocalEngine } from './engine/runtime/engine.js';
 
 let tmp: string;
 let web: string;
@@ -34,9 +32,11 @@ let prevHome: string | undefined;
 let prevHost: string | undefined;
 
 beforeAll(async () => {
-  vi.spyOn(CodexBackend.prototype, 'models').mockResolvedValue(
-    parseCodexModels([parseModelPage({ data: [{ model: 'fake-codex', displayName: 'Fake Codex' }] })]),
-  );
+  const origModels = LocalEngine.prototype.models;
+  vi.spyOn(LocalEngine.prototype, 'models').mockImplementation(function (this: LocalEngine, o) {
+    if (this.type === 'codex') return Promise.resolve([{ id: 'fake-codex', label: 'Fake Codex', efforts: [] }]);
+    return origModels.call(this, o);
+  });
   tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'cosyee-http-'));
   web = path.join(tmp, 'web');
   fs.mkdirSync(path.join(web, 'assets'), { recursive: true });
@@ -55,7 +55,7 @@ beforeAll(async () => {
 
 afterAll(async () => {
   await srv.stop();
-  vi.mocked(CodexBackend.prototype.models).mockRestore();
+  vi.mocked(LocalEngine.prototype.models).mockRestore();
   if (prevEnv === undefined) delete process.env.CLAUDE_CONFIG_DIR;
   else process.env.CLAUDE_CONFIG_DIR = prevEnv;
   if (prevHome === undefined) delete process.env.COSYEE_HOME;

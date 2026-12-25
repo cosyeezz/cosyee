@@ -293,6 +293,10 @@ describe('块 8 补缺口：Codex 额度回写、账号探测、换代隔离与�
         const id = procs.length + 1;
         const fake = createFakeRpcProc(1000 + id, (msg, respond, failRpc) => {
           if (msg.method === 'initialize') return respond({ userAgent: 'codex/0.179.0' });
+          if (msg.method === 'thread/start') return respond({ thread: { id: 'th-gap-1' } });
+          if (msg.method === 'thread/compact/start') {
+            return failRpc(-32601, 'Method not found: thread/compact/start');
+          }
           if (failMethodNotFound && msg.method === 'model/list') {
             return failRpc(-32601, 'Method not found: model/list');
           }
@@ -353,7 +357,20 @@ describe('块 8 补缺口：Codex 额度回写、账号探测、换代隔离与�
     await driver.models(acc);
     expect(procs.length).toBe(2);
 
-    // 4. 协议不兼容（-32601）标记与清除
+    // 4. 可选方法 thread/compact/start 返回 -32601 时压缩失败但不标记整个池协议不兼容
+    const compactEvents: Array<{ kind: string; data?: any }> = [];
+    const sess = await driver.start({
+      cwd, sessionId: 'gap-compact', kind: 'delegate', account: acc, systemPrompt: '',
+      unattended: false, ephemeral: false, resources: { revision: '1', skills: [], mcp: [], tools: {}, cosyeeTools: [] },
+    }, e => compactEvents.push(e));
+    await sess.compact!({});
+    await new Promise(r => setTimeout(r, 20));
+    expect(compactEvents.some(e => e.kind === 'compaction' && e.data?.phase === 'failed')).toBe(true);
+    expect(poolRef!.protocolIncompatible()).toBeNull();
+    expect(incompatibleEvents).toHaveLength(0);
+    await sess.close();
+
+    // 5. 核心方法协议不兼容（-32601）标记与清除
     failMethodNotFound = true;
     await expect(driver.models(acc, { fresh: true })).rejects.toThrow(/协议不兼容/);
     expect(poolRef!.protocolIncompatible()).toMatch(/Codex CLI 与委派所需的协议不兼容/);

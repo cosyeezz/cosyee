@@ -5,8 +5,11 @@ import os from 'node:os';
 import path from 'node:path';
 import { describe, expect, it } from 'vitest';
 import { CodexAccounts } from './accounts/codex.js';
-import { CodexPool } from './delegate/codexAppServer.js';
+import { Accounts } from './accounts/index.js';
 import { CodexCli } from './delegate/codexCli.js';
+import { createAppTools } from './engine/host/appTools.js';
+import { createLocalDualRuntime, type LocalDualRuntime } from './engine/host/assemble.js';
+import { engineCliPool } from './engine/host/cliPool.js';
 import { StateStore } from './workspaces.js';
 
 const live = process.env.COSYEE_CODEX_LIVE === '1';
@@ -14,14 +17,23 @@ const live = process.env.COSYEE_CODEX_LIVE === '1';
 describe.skipIf(!live)('Codex 真实本机冒烟', () => {
   it('CodexCli 读到版本；CodexAccounts.list() 返回默认账号信息与额度；deviceAuth 解析出链接和验证码后取消', async () => {
     const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'cosyee-codex-live-'));
-    const pool = new CodexPool();
-    const cli = new CodexCli({ pool });
     const store = new StateStore(path.join(tmp, 'state.json'));
+    const claudeAccounts = new Accounts({ store, running: () => 0, stop: async () => {}, onChanged: () => {} });
+    claudeAccounts.init();
+    let runtime: LocalDualRuntime | undefined;
+    const cli = new CodexCli({ pool: engineCliPool(() => runtime, 'codex') });
     const accounts = new CodexAccounts({
       store,
       accountsRoot: () => path.join(tmp, 'codex-accounts'),
-      readAccount: (o) => pool.readAccount(o),
-      readRateLimits: (o) => pool.readRateLimitsRaw(o),
+      readAccount: (o) => runtime!.codexAccount(o.account.id, o.signal),
+      readRateLimits: (o) => runtime!.codexRateLimits(o.account.id, o.signal),
+    });
+    accounts.init();
+    runtime = createLocalDualRuntime({
+      database: path.join(tmp, 'engine.sqlite'),
+      accounts: claudeAccounts,
+      codexAccounts: accounts,
+      createAppTools: (o) => createAppTools(o),
     });
     try {
       const cliStatus = await cli.status();
@@ -49,9 +61,11 @@ describe.skipIf(!live)('Codex 真实本机冒烟', () => {
       expect(cur.url).toMatch(/^https:\/\//);
       expect(cur.userCode).toMatch(/^[A-Z0-9]{4,6}-[A-Z0-9]{4,6}$/);
     } finally {
+      await runtime?.dispose();
       accounts.dispose();
+      claudeAccounts.dispose();
       cli.dispose();
-      pool.dispose();
+      store.closeAccounts();
       fs.rmSync(tmp, { recursive: true, force: true });
     }
   }, 30_000);

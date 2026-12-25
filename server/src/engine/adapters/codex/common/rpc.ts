@@ -14,6 +14,9 @@ function cleanProtocolDetail(raw: string): string {
     .slice(0, 120);
 }
 
+// 按需压缩、提示注入与线程注销属于可选能力，不支持不应导致整个 Codex 池被标记为协议不兼容。
+const OPTIONAL_RPC_METHODS = new Set(['thread/compact/start', 'thread/inject_items', 'thread/unsubscribe']);
+
 export type Json = Record<string, any>;
 export type Cli = NonNullable<DriverContext['cli']>;
 
@@ -207,7 +210,7 @@ export class Rpc {
         let failure = error;
         if (!failure && msg?.error) {
           const rawMsg = String(msg.error?.message ?? '');
-          if (msg.error?.code === RPC_METHOD_NOT_FOUND || isProtocolIncompatible(rawMsg)) {
+          if (!OPTIONAL_RPC_METHODS.has(method) && (msg.error?.code === RPC_METHOD_NOT_FOUND || isProtocolIncompatible(rawMsg))) {
             const incompatible = this.onProtocolError?.(cleanProtocolDetail(rawMsg || 'method not found'));
             if (incompatible) failure = fault('ENGINE_UNAVAILABLE', incompatible);
           }

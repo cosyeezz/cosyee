@@ -353,3 +353,23 @@ export const CODEX_VERSION_UNKNOWN =
 export function codexVersionTooOldMessage(version: string): string {
   return `Codex CLI 版本过低（${version}，需要 ${MIN_CODEX_VERSION} 或更新），请升级`;
 }
+
+export const CODEX_DISABLE_NATIVE_TOOLS_MIN = '0.163.0';
+
+/**
+ * 原生子代理禁用参数，按版本分层：
+ * - 所有支持的版本（>= 0.145.0）：关闭 multi_agent_v2 特性 + 线程上限压到 1 + agents.enabled=false；
+ * - >= 0.163.0：再加 features.multi_agent_v2.disable_native_tools=true（0.145.0–0.162.x 无此字段会报错）。
+ * 版本未知时只传各版本共用的前三项，由握手后按实际版本补齐；确认不了就拒绝，不放开原生子代理。
+ */
+export function codexNativeSubagentArgs(version?: string | null): string[] {
+  const args = [
+    '-c', 'features.multi_agent_v2=false',
+    '-c', 'features.multi_agent_v2.max_concurrent_threads_per_session=1',
+    '-c', 'agents.enabled=false',
+  ];
+  if (version && !versionLess(version, CODEX_DISABLE_NATIVE_TOOLS_MIN)) {
+    args.push('-c', 'features.multi_agent_v2.disable_native_tools=true');
+  }
+  return args;
+}

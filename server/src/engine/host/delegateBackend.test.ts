@@ -158,6 +158,28 @@ describe('D1 目录', () => {
     expect(missing.available()).toBe(false);
     expect(missing.availability().ok).toBe(false);
   });
+
+  it('availability 与 accountAvailability 顺序：引擎不可用原因优先于账号不存在与未登录', async () => {
+    const f = setup();
+    const backend = await createDelegateBackend(f.registry, f.type);
+    const base = (await f.registry.list()).find((d) => d.type === f.type)!;
+    const ready = { ref: { machine: 'local', type: f.type, accountId: 'ready' }, label: '就绪', state: 'ready' as const, isDefault: true };
+    const unauth = { ref: { machine: 'local', type: f.type, accountId: 'unauth' }, label: '未登录', state: 'auth-required' as const, isDefault: false };
+    const off = { ref: { machine: 'local', type: f.type, accountId: 'off' }, label: '停用', state: 'disabled' as const, isDefault: false };
+    backend.update({ ...base, available: true, reason: undefined }, [ready, unauth, off]);
+    expect(backend.availability()).toEqual({ ok: true });
+    expect(backend.accountAvailability('ready')).toEqual({ ok: true });
+    expect(backend.accountAvailability('unauth')).toEqual({ ok: false, reason: '账号未登录' });
+    expect(backend.accountAvailability('off')).toEqual({ ok: false, reason: '账号已停用' });
+    expect(backend.accountAvailability('absent')).toEqual({ ok: false, reason: '账号不存在' });
+    backend.update(
+      { ...base, available: false, reason: 'Codex CLI 版本过低（0.144.0，需要 0.145.0 或更新），请升级' },
+      [ready, unauth, off],
+    );
+    expect(backend.availability()).toEqual({ ok: false, reason: 'Codex CLI 版本过低（0.144.0，需要 0.145.0 或更新），请升级' });
+    expect(backend.accountAvailability('absent')).toEqual({ ok: false, reason: 'Codex CLI 版本过低（0.144.0，需要 0.145.0 或更新），请升级' });
+    expect(backend.accountAvailability('unauth')).toEqual({ ok: false, reason: 'Codex CLI 版本过低（0.144.0，需要 0.145.0 或更新），请升级' });
+  });
 });
 
 describe('D2 新会话', () => {

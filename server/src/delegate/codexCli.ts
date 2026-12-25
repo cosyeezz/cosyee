@@ -99,7 +99,7 @@ export class CodexCli extends CliManager<CodexCliStatus> {
   }
 
   /**
-   * 同步返回已缓存的版本号（供 CodexBackend.availability 使用，不阻塞事件循环）。
+   * 同步返回已缓存的版本号（不阻塞事件循环）。
    * 缓存缺失或二进制文件变更时返回 null，并在后台触发一次异步预读。
    */
   cachedVersion(): string | null {

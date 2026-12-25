@@ -9,7 +9,10 @@ import { pathKey } from '../paths.js';
 import { AcpBackend, AcpPool, type AcpFlavor } from './acpPool.js';
 import { BackendError, type BackendResult, type BackendRunOptions, type DelegateBackend } from './backend.js';
 import { ClaudeBackend } from './claudeBackend.js';
-import { CodexBackend, CodexPool } from './codexAppServer.js';
+import { createCodexAdapter } from '../engine/adapters/codex/index.js';
+import type { DriverProcess } from '../engine/contract.js';
+import { createDelegateBackend } from '../engine/host/delegateBackend.js';
+import { createHostTestRegistry } from '../engine/runtime/testing.js';
 import type { GitRunner } from './context.js';
 import { type DelegateCtx, DelegateJobs, type DelegateJobsOptions } from './jobs.js';
 import { accountLimiterKey, WorkspaceLimiter } from './limiter.js';
@@ -538,19 +541,24 @@ describe('DelegateJobs.drain / cancelDrain', () => {
   });
 
   it('Codex 后端：在 item/completed 之后才发送 turn/interrupt，任务置 paused', async () => {
+    const dir = mkTmp();
     const events: string[] = [];
     let sendNotif!: (method: string, params: Json) => void;
-    const kill = vi.fn();
+    const stopSpy = vi.fn();
+    const exits: Array<() => void> = [];
 
-    const spawn = vi.fn(() => {
-      const ee = new EventEmitter() as any;
-      ee.stdout = new PassThrough();
-      ee.stderr = new PassThrough();
-      ee.pid = 4200;
-      const send = (o: Json) => void ee.stdout.write(JSON.stringify(o) + '\n');
-      sendNotif = (method, params) => send({ jsonrpc: '2.0', method, params });
+    const spawn = vi.fn((): DriverProcess => {
+      const stdout = new PassThrough();
+      const stderr = new PassThrough();
+      let exit!: () => void;
+      const exited: DriverProcess['exited'] = new Promise((resolve) => {
+        exit = () => resolve({ code: 0, signal: null });
+      });
+      exits.push(exit);
+      const send = (o: Json) => void stdout.write(JSON.stringify(o) + '\n');
+      sendNotif = (method, params) => send({ method, params });
       let buf = '';
-      ee.stdin = new Writable({
+      const stdin = new Writable({
         write(chunk, _enc, cb) {
           buf += chunk.toString();
           let i: number;
@@ -560,13 +568,13 @@ describe('DelegateJobs.drain / cancelDrain', () => {
             if (!line.trim()) continue;
             const m = JSON.parse(line);
             if (m.method === 'initialize') {
-              send({ jsonrpc: '2.0', id: m.id, result: {} });
+              send({ id: m.id, result: { userAgent: 'codex/0.179.0' } });
             } else if (m.method === 'model/list') {
-              send({ jsonrpc: '2.0', id: m.id, result: { data: [{ model: 'gpt-5', displayName: 'GPT-5', isDefault: true, supportedReasoningEfforts: [], defaultReasoningEffort: null }] } });
+              send({ id: m.id, result: { data: [{ model: 'gpt-5', displayName: 'GPT-5', isDefault: true, supportedReasoningEfforts: [], defaultReasoningEffort: null }] } });
             } else if (m.method === 'thread/start') {
-              send({ jsonrpc: '2.0', id: m.id, result: { thread: { id: 'th-1' }, model: 'gpt-5' } });
+              send({ id: m.id, result: { thread: { id: 'th-1' }, model: 'gpt-5' } });
             } else if (m.method === 'turn/start') {
-              send({ jsonrpc: '2.0', id: m.id, result: { turn: { id: 'turn-1' } } });
+              send({ id: m.id, result: { turn: { id: 'turn-1' } } });
               sendNotif('turn/started', { threadId: 'th-1', turn: { id: 'turn-1', status: 'inProgress' } });
               sendNotif('item/started', {
                 threadId: 'th-1',
@@ -575,54 +583,67 @@ describe('DelegateJobs.drain / cancelDrain', () => {
               });
             } else if (m.method === 'turn/interrupt') {
               events.push('turn/interrupt');
-              send({ jsonrpc: '2.0', id: m.id, result: {} });
+              send({ id: m.id, result: {} });
               sendNotif('turn/completed', { threadId: 'th-1', turn: { id: 'turn-1', status: 'interrupted' } });
+            } else if (m.id != null) {
+              send({ id: m.id, result: {} });
             }
           }
           cb();
         },
       });
-      return ee;
+      const child = Object.assign(new PassThrough(), { stdin, stdout, stderr }) as unknown as DriverProcess['child'];
+      return {
+        child,
+        pid: 4200,
+        exited,
+        async stop() {
+          stopSpy();
+          exit();
+          await exited;
+        },
+      };
     });
 
-    const pool = new CodexPool({ spawn: spawn as any, kill, cancelGraceMs: 2000, versionOf: () => '0.179.0' });
-    cleanups.push(() => pool.dispose());
-    const backend = new CodexBackend({
-      pool,
-      resolve: () => ({ execPath: '/fake/codex', rawPath: '/fake/codex', installKind: 'standalone' }),
-      version: () => '0.100.0',
+    const adapter = createCodexAdapter({
+      machine: 'local',
+      cli: { command: 'fake-codex', version: '0.179.0' },
       accounts: {
-        active: () => ({ id: 'default', dir: null }),
-        accountFor: () => ({ id: 'default', dir: null }),
-        activeLoggedIn: () => true,
-        loggedIn: () => true,
+        list: () => ({ list: [{ id: 'default', label: 'Default', active: true, loggedIn: true }] }),
+        accountFor: () => ({ dir }),
       },
     });
+    const registry = createHostTestRegistry([adapter], { spawn, workRoot: dir, skills: [], mcp: [], cosyeeTools: [] });
+    try {
+      const backend = await createDelegateBackend(registry, 'codex');
+      const jobs = new DelegateJobs({ git: noGit, limiter: new WorkspaceLimiter() });
+      const ctx = makeCtx({ backend, cwd: dir });
+      const res = await jobs.callTool('delegate', { agent: 'general-purpose', prompt: 'run codex', run_in_background: true }, ctx, 'tu-codex', new AbortController().signal);
+      const cid = extractConvId(res);
+      await waitUntil(() => typeof sendNotif === 'function' && jobs.list()[0]?.state === 'running');
+      await tick(20);
 
-    const jobs = new DelegateJobs({ git: noGit, limiter: new WorkspaceLimiter() });
-    const ctx = makeCtx({ backend });
-    const res = await jobs.callTool('delegate', { agent: 'general-purpose', prompt: 'run codex', run_in_background: true }, ctx, 'tu-codex', new AbortController().signal);
-    const cid = extractConvId(res);
-    await waitUntil(() => typeof sendNotif === 'function' && jobs.list()[0]?.state === 'running');
-    await tick(20);
+      const drainP = jobs.drain({ timeoutMs: 5000 });
+      await tick(20);
+      // 命令未结束前绝不发 turn/interrupt
+      expect(events).toEqual([]);
 
-    const drainP = jobs.drain({ timeoutMs: 5000 });
-    await tick(20);
-    // 命令未结束前绝不发 turn/interrupt
-    expect(events).toEqual([]);
+      events.push('item/completed');
+      sendNotif('item/completed', {
+        threadId: 'th-1',
+        turnId: 'turn-1',
+        item: { id: 'cmd-1', type: 'commandExecution', command: 'npm test', status: 'completed', exitCode: 0, aggregatedOutput: 'ok' },
+      });
+      const report = await drainP;
 
-    events.push('item/completed');
-    sendNotif('item/completed', {
-      threadId: 'th-1',
-      turnId: 'turn-1',
-      item: { id: 'cmd-1', type: 'commandExecution', command: 'npm test', status: 'completed', exitCode: 0, aggregatedOutput: 'ok' },
-    });
-    const report = await drainP;
-
-    expect(events).toEqual(['item/completed', 'turn/interrupt']);
-    expect(kill).not.toHaveBeenCalled();
-    expect(report).toEqual({ paused: [cid], finished: [], forced: [] });
-    expect(jobs.list().find((j) => j.conversationId === cid)?.state).toBe('paused');
+      expect(events).toEqual(['item/completed', 'turn/interrupt']);
+      expect(stopSpy).not.toHaveBeenCalled();
+      expect(report).toEqual({ paused: [cid], finished: [], forced: [] });
+      expect(jobs.list().find((j) => j.conversationId === cid)?.state).toBe('paused');
+    } finally {
+      for (const exit of exits) exit();
+      await registry.dispose();
+    }
   });
 
   it('Pi 后端：在 tool_execution_end 之后发送 abort，任务置 paused', async () => {

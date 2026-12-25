@@ -2833,25 +2833,18 @@ it('仅临时回环：六族登录只发瞬时阶段，HTTP 变更与 WS 一致�
 
     const gen = db.get(cx)!.generation;
     for (const [opts] of codexCtor.mock.calls) expect(opts!.executionGeneration!(cx.id)).toBe(gen);
-    const warm = vi.spyOn(codexPools.CodexBackend.prototype, 'prewarm').mockImplementation(() => {});
-    const run = vi.spyOn(codexPools.CodexBackend.prototype, 'run').mockResolvedValue({ response: 'ok', stopReason: 'stop', sessionId: 'sim', toolCalls: 0 });
     const candidates = vi.spyOn(routes, 'accountCandidates').mockReturnValueOnce([cx.id]);
     const text = factory.create({ backend: 'codex', group: 'codex', model: null }, { systemPrompt: 'test', rawMessage: true });
     candidates.mockRestore();
     const request = { lang: 'zh', text: 'test', signal: new AbortController().signal, onDelta: () => {} } as const;
     try {
       expect(text.accountGeneration).toBe(gen);
-      expect(warm).toHaveBeenCalledWith(expect.any(String), cx.id, gen);
-      await expect(text.run(request)).resolves.toMatchObject({ text: 'ok' });
-      expect(run.mock.calls[0][0]).toMatchObject({ routeAccountId: cx.id, accountGeneration: gen });
       for (const disabled of [true, false]) {
         db.write([{ op: 'patch', key: cx, patch: { disabled } }]);
         for (const [opts] of codexCtor.mock.calls) expect(opts!.executionGeneration!(cx.id)).toBe(disabled ? undefined : gen + 2);
         await expect(text.run(request)).rejects.toBeInstanceOf(engines.StaleTranslateAccountError);
       }
-      expect(run).toHaveBeenCalledOnce();
-      expect(warm).toHaveBeenCalledOnce();
-    } finally { text.dispose(); warm.mockRestore(); run.mockRestore(); }
+    } finally { text.dispose(); }
 
     // 两池都按 id 统计；第二池的空闲进程保护 A，不得阻塞同族 B。
     const stats = vi.spyOn(CodexPool.prototype, 'stats');

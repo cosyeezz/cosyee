@@ -9,14 +9,13 @@ import { ensureCodexHome } from './accounts/codex-env.js';
 import { setBrowserCallerReleaser } from './browser/caller.js';
 import { BackendError } from './delegate/backend.js';
 import {
-  CodexBackend,
-  codexNativeSubagentArgs,
   DELEGATE_FEATURE_ARGS,
   CodexPool,
   type CodexPoolOptions,
   type CodexRunOptions,
 } from './delegate/codexAppServer.js';
-import { type CodexAccountRef, type CodexAccountSource } from './delegate/parse/codex.js';
+import { codexNativeSubagentArgs } from './delegate/codexProtocol.js';
+import { type CodexAccountRef } from './delegate/parse/codex.js';
 import { codexDefaultAccountHome } from './paths.js';
 import { resetProxyRuntimeForTest, setProxyRuntime } from './proxy/runtime.js';
 import { createCodexRunner } from './translate/codexRunner.js';
@@ -336,11 +335,15 @@ describe('CodexPool 文本模式', () => {
       if (m.method === 'config/read') return config(false);
       if (m.method === 'thread/start' && generation === 1) return 'none';
     });
-    const backend = new CodexBackend({
-      pool, resolve: () => ({ execPath: 'codex', rawPath: 'codex', installKind: 'custom' }),
-      version: () => '0.150.0',
-      accounts: { active: () => { throw new Error('禁止回退'); }, accountFor: id => ({ id, dir }), activeLoggedIn: () => true },
-    });
+    const backend = {
+      run: (o: Parameters<CodexPool['run']>[0] & { routeAccountId?: string; accountGeneration?: number }) => pool.run({
+        ...o, execPath: 'codex',
+        account: { id: o.routeAccountId ?? 'same', dir, ...(o.accountGeneration !== undefined ? { generation: o.accountGeneration } : {}) },
+      }),
+      prewarm: (cwd: string, id?: string, gen?: number) => pool.prewarm('codex', cwd, { id: id ?? 'same', dir, ...(gen !== undefined ? { generation: gen } : {}) }),
+      hold: (cwd: string) => pool.hold('codex', cwd),
+      forgetSession: (id: string, sid: string) => pool.forgetSession(id, sid),
+    };
     const create = () => createCodexRunner({
       backend: () => backend, cwd: () => dir, candidates: () => ['same'], executionGeneration,
     }, { backend: 'codex', group: 'codex', model: null, effort: null });
@@ -1148,41 +1151,6 @@ describe('中断 / 看门狗 / 崩溃', () => {
 });
 
 describe('协议不兼容 / 模型 / 账号读取', () => {
-  it('-32601 → 标记协议不兼容，availability 给出升级提示，clearIncompatible 后恢复', async () => {
-    const { pool } = h({}, (m) => (m.method === 'thread/start' ? { error: { code: -32601, message: 'Method not found: thread/start' } } : undefined));
-    let changed = 0;
-    const be = new CodexBackend({ pool, resolve: () => ({ execPath: 'codex', rawPath: 'codex', installKind: 'custom' }), version: () => '0.150.0', onChanged: () => void changed++ });
-    expect(be.availability()).toEqual({ ok: true });
-    await expect(be.run({ cwd: process.cwd(), prompt: 'x', signal: new AbortController().signal })).rejects.toThrow();
-    const a = be.availability();
-    expect(a.ok).toBe(false);
-    expect((a as any).reason).toContain('升级');
-    expect(changed).toBe(1);
-    be.clearIncompatible();
-    expect(be.availability()).toEqual({ ok: true });
-  });
-
-  it('availability 顺序：未安装 → 版本过低 → 协议不兼容 → 账号未登录', () => {
-    const { pool } = h();
-    const info = { execPath: 'codex', rawPath: 'codex', installKind: 'custom' as const };
-    let installed: typeof info | null = null;
-    let version: string | null = '0.143.9';
-    let logged: boolean | 'unknown' = false;
-    const accounts: CodexAccountSource = { active: () => ({ id: 'default', dir: null }), accountFor: () => null, activeLoggedIn: () => logged };
-    const be = new CodexBackend({ pool, resolve: () => installed, version: () => version, accounts });
-    expect((be.availability() as any).reason).toContain('未安装');
-    installed = info;
-    expect((be.availability() as any).reason).toContain('版本过低');
-    version = '0.144.0';
-    expect((be.availability() as any).reason).toContain('0.145.0');
-    version = '0.145.0';
-    expect((be.availability() as any).reason).toContain('未登录');
-    logged = 'unknown';
-    expect(be.availability()).toEqual({ ok: true });
-    version = null;
-    expect(be.available()).toBe(true);
-  });
-
   it.each(['account/read', 'account/rateLimits/read', 'model/list'])('%s 换代后拒收迟到结果', async method => {
     let generation = 1;
     const { pool, children, spawn } = h({ captureAccount: () => {
@@ -1468,13 +1436,6 @@ describe('进程环境', () => {
 });
 
 describe('按需压缩与原生兜底', () => {
-  const mkBackend = (pool: CodexPool) =>
-    new CodexBackend({
-      pool,
-      resolve: () => ({ execPath: 'codex', rawPath: 'codex', installKind: 'custom' }),
-      version: () => '0.174.0',
-    });
-
   it('原生兜底：进程参数不写死 19 万；已知窗口模型按 nativeCompactTokens(window) 下发，未知窗口不设', async () => {
     const { pool, children } = h();
     // gpt-5（400k 窗口）→ 360000
@@ -1496,172 +1457,5 @@ describe('按需压缩与原生兜底', () => {
     await pool.run(runOpts({ defaults: { model: 'custom-unknown-model', effort: null } }));
     const ts3 = children[0]!.msgs.filter((m) => m.method === 'thread/start')[2]!.params;
     expect(ts3).not.toHaveProperty('config');
-  });
-
-  it('compact 成功：发 thread/compact/start，上报 before/after、进度与用量，压缩后线程可继续 run', async () => {
-    const { pool, children } = h({}, (m, c) => {
-      if (m.method !== 'thread/compact/start') return undefined;
-      const tid = m.params.threadId;
-      c.reply(m.id, {});
-      c.notify('turn/started', { threadId: tid, turn: { id: 'tc1', status: 'inProgress' } });
-      c.notify('item/started', { threadId: tid, turnId: 'tc1', item: { type: 'contextCompaction', id: 'cc1', startedAtMs: 1000, completedAtMs: null } });
-      c.notify('item/completed', { threadId: tid, turnId: 'tc1', item: { type: 'contextCompaction', id: 'cc1', startedAtMs: 1000, completedAtMs: 2000 } });
-      c.notify('thread/tokenUsage/updated', {
-        threadId: tid,
-        turnId: 'tc1',
-        tokenUsage: {
-          total: { totalTokens: 130, inputTokens: 115, cachedInputTokens: 0, outputTokens: 15, reasoningOutputTokens: 0 },
-          last: { totalTokens: 30, inputTokens: 25, cachedInputTokens: 10, outputTokens: 5, reasoningOutputTokens: 0 },
-          modelContextWindow: 400_000,
-        },
-      });
-      c.notify('turn/completed', { threadId: tid, turn: { id: 'tc1', status: 'completed' } });
-      return 'none';
-    });
-    const be = mkBackend(pool);
-    const r1 = await be.run({ cwd: process.cwd(), prompt: '第一轮', signal: new AbortController().signal });
-    const updates: Json[] = [];
-    const usages: Array<{ pt: any; win: number | null }> = [];
-    const cr = await be.compact({
-      cwd: process.cwd(),
-      sessionId: r1.sessionId,
-      accountId: 'default',
-      signal: new AbortController().signal,
-      onUpdate: (u) => void updates.push(u),
-      onUsage: (pt, win) => void usages.push({ pt, win }),
-    });
-    expect(cr).toEqual({ ok: true, before: 90, after: 25 });
-    expect(children[0]!.msgs.filter((m) => m.method === 'thread/compact/start').map((m) => m.params)).toEqual([{ threadId: r1.sessionId }]);
-    expect(updates.map((u) => u.content?.text)).toEqual(['正在压缩上下文…\n', '上下文压缩完成\n']);
-    expect(usages).toHaveLength(1);
-    expect(usages[0]!.win).toBe(400_000);
-    expect(usages[0]!.pt).toMatchObject({ input: 15, read: 10, output: 5 });
-    // 压缩后线程可继续 turn/start，不需重新 resume
-    const r2 = await be.run({ cwd: process.cwd(), sessionId: r1.sessionId, accountId: 'default', prompt: '续接', signal: new AbortController().signal });
-    expect(r2.stopReason).toBe('end_turn');
-    expect(children[0]!.msgs.filter((m) => m.method === 'thread/resume')).toHaveLength(0);
-  });
-
-  it('compact 兜底：缺少 item/completed 时仅凭 turn/completed(completed) 返回 ok:true；线程未加载时先 thread/resume', async () => {
-    const { pool, children } = h({}, (m, c) => {
-      if (m.method !== 'thread/compact/start') return undefined;
-      const tid = m.params.threadId;
-      c.reply(m.id, {});
-      c.notify('turn/started', { threadId: tid, turn: { id: 'tc2', status: 'inProgress' } });
-      c.notify('turn/completed', { threadId: tid, turn: { id: 'tc2', status: 'completed' } });
-      return 'none';
-    });
-    const be = mkBackend(pool);
-    const cr = await be.compact({
-      cwd: process.cwd(),
-      sessionId: 'th-cold',
-      accountId: 'default',
-      signal: new AbortController().signal,
-    });
-    expect(cr).toEqual({ ok: true });
-    expect(children[0]!.methods()).toEqual(['initialize', 'initialized', 'thread/resume', 'thread/compact/start']);
-  });
-
-  it('compact 失败：error 通知 + turn/completed(failed) 返回 ok:false 带错误文字；RPC 报错也返回 ok:false 不标记不兼容', async () => {
-    const { pool } = h({}, (m, c) => {
-      if (m.method !== 'thread/compact/start') return undefined;
-      const tid = m.params.threadId;
-      c.reply(m.id, {});
-      c.notify('turn/started', { threadId: tid, turn: { id: 'tc-err', status: 'inProgress' } });
-      c.notify('error', { threadId: tid, turnId: 'tc-err', error: { message: 'quota exhausted', codexErrorInfo: 'usageLimitExceeded' }, willRetry: false });
-      c.notify('turn/completed', { threadId: tid, turn: { id: 'tc-err', status: 'failed' } });
-      return 'none';
-    });
-    const be = mkBackend(pool);
-    const r1 = await be.run({ cwd: process.cwd(), prompt: 'x', signal: new AbortController().signal });
-    const cr = await be.compact({ cwd: process.cwd(), sessionId: r1.sessionId, accountId: 'default', signal: new AbortController().signal });
-    expect(cr.ok).toBe(false);
-    expect(cr.before).toBe(90);
-    expect(cr.detail).toContain('额度');
-
-    const rpc = h({}, (m) => (m.method === 'thread/compact/start' ? { error: { code: -32601, message: 'Method not found: thread/compact/start' } } : undefined));
-    const be2 = mkBackend(rpc.pool);
-    const cr2 = await be2.compact({ cwd: process.cwd(), sessionId: 'th-x', accountId: 'default', signal: new AbortController().signal });
-    expect(cr2.ok).toBe(false);
-    expect(cr2.detail).toContain('Method not found');
-    expect(be2.availability()).toEqual({ ok: true });
-  });
-
-  it('compact 超时：发 turn/interrupt 并返回 ok:false', async () => {
-    const { pool, children } = h({ compactTimeoutMs: 40, cancelGraceMs: 40 }, (m, c) => {
-      if (m.method === 'thread/compact/start') {
-        c.reply(m.id, {});
-        c.notify('turn/started', { threadId: m.params.threadId, turn: { id: 'tc-slow', status: 'inProgress' } });
-        return 'none';
-      }
-      if (m.method === 'turn/interrupt') {
-        c.reply(m.id, {});
-        c.notify('turn/completed', { threadId: m.params.threadId, turn: { id: m.params.turnId, status: 'interrupted' } });
-        return 'none';
-      }
-      return undefined;
-    });
-    const be = mkBackend(pool);
-    const r1 = await be.run({ cwd: process.cwd(), prompt: 'x', signal: new AbortController().signal });
-    const cr = await be.compact({ cwd: process.cwd(), sessionId: r1.sessionId, accountId: 'default', signal: new AbortController().signal });
-    expect(cr.ok).toBe(false);
-    expect(cr.detail).toContain('超时');
-    const itr = children[0]!.msgs.find((m) => m.method === 'turn/interrupt');
-    expect(itr?.params).toEqual({ threadId: r1.sessionId, turnId: 'tc-slow' });
-  });
-
-  it('compact 线程 busy：返回 ok:false 且不发 thread/compact/start', async () => {
-    const { pool, children } = h({}, (m, c) => {
-      if (m.method === 'turn/start') {
-        c.reply(m.id, { turn: { id: 'u-busy', status: 'inProgress' } });
-        return 'none';
-      }
-      if (m.method === 'turn/interrupt') {
-        c.reply(m.id, {});
-        c.notify('turn/completed', { threadId: m.params.threadId, turn: { id: 'u-busy', status: 'interrupted' } });
-        return 'none';
-      }
-      return undefined;
-    });
-    const be = mkBackend(pool);
-    const ac = new AbortController();
-    let sid = '';
-    const p = be.run({ cwd: process.cwd(), prompt: '跑着', signal: ac.signal, onSession: (id) => void (sid = id) });
-    await until(() => !!sid);
-    await sleep(10);
-    const cr = await be.compact({ cwd: process.cwd(), sessionId: sid, accountId: 'default', signal: new AbortController().signal });
-    expect(cr.ok).toBe(false);
-    expect(cr.detail).toContain('正在执行中');
-    expect(children[0]!.msgs.filter((m) => m.method === 'thread/compact/start')).toHaveLength(0);
-    ac.abort();
-    await p.catch(() => {});
-  });
-
-  it('compact 取消：o.signal 中止时发 turn/interrupt 并抛已取消，进程保持可用', async () => {
-    const { pool, children } = h({}, (m, c) => {
-      if (m.method === 'thread/compact/start') {
-        c.reply(m.id, {});
-        c.notify('turn/started', { threadId: m.params.threadId, turn: { id: 'tc-abort', status: 'inProgress' } });
-        return 'none';
-      }
-      if (m.method === 'turn/interrupt') {
-        c.reply(m.id, {});
-        c.notify('turn/completed', { threadId: m.params.threadId, turn: { id: 'tc-abort', status: 'interrupted' } });
-        return 'none';
-      }
-      return undefined;
-    });
-    const be = mkBackend(pool);
-    const r1 = await be.run({ cwd: process.cwd(), prompt: 'x', signal: new AbortController().signal });
-    const ac = new AbortController();
-    const p = be.compact({ cwd: process.cwd(), sessionId: r1.sessionId, accountId: 'default', signal: ac.signal });
-    await until(() => children[0]!.msgs.some((m) => m.method === 'thread/compact/start'));
-    await sleep(10);
-    ac.abort();
-    await expect(p).rejects.toThrow('已取消');
-    const itr = children[0]!.msgs.find((m) => m.method === 'turn/interrupt');
-    expect(itr?.params).toEqual({ threadId: r1.sessionId, turnId: 'tc-abort' });
-    expect(pool.stats().processes).toBe(1);
-    expect(pool.runningCount()).toBe(0);
   });
 });

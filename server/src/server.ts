@@ -66,8 +66,6 @@ import { dshNodeError } from './delegate/dsh.js';
 import { MIN_CODEX_VERSION, versionLess } from './delegate/codexProtocol.js';
 import { DshCli } from './delegate/dshCli.js';
 import { resolveCodexInfo } from './delegate/codex.js';
-import { CodexBackend, CodexPool } from './delegate/codexAppServer.js';
-import { type CodexAccountSource } from './delegate/parse/codex.js';
 import { CodexCli } from './delegate/codexCli.js';
 import { PiBackend } from './delegate/piBackend.js';
 import { PiCli } from './delegate/piCli.js';
@@ -141,7 +139,7 @@ import { Replies } from './replies.js';
 import { startUploadSweeper } from './uploads.js';
 import { Previews } from './preview.js';
 import type { AssocProbe, Spawner } from './reveal.js';
-import { defaultCollabWorkspace, codexDefaultAccountHome, cosyeeHome, baseClaudeHome, subagentAccountDir, isSafeId, normalizeDir, pathKey } from './paths.js';
+import { defaultCollabWorkspace, cosyeeHome, baseClaudeHome, subagentAccountDir, isSafeId, normalizeDir, pathKey } from './paths.js';
 import { listLocalAgentNames, setRemoteAgentsProvider } from './delegate/agents.js';
 import { RemoteBackend } from './delegate/remote.js';
 import { CollabDb } from './collab/db.js';
@@ -524,7 +522,6 @@ async function assembleServer(
     }
     return ids;
   };
-  const codexGeneration = (id: string) => executionGeneration('codex', id);
   // 账本：Kiro 账号每轮结束后节流查余额（只在 kiro.rs 已运行时查，不额外启动）
   const kiroBalanceCollector = new KiroBalanceCollector({
     fetchBalance: async (accountId) => {
@@ -540,45 +537,14 @@ async function assembleServer(
   let engineRuntime: () => LocalDualRuntime | undefined = () => undefined;
   const agyCli = new AgyCli({ pool: engineCliPool(() => engineRuntime(), 'agy'), guestVersion: () => vmMode ? AGY_GUEST_INSTALL.version : null, onChanged: () => syncCli?.('agy') });
   let notifyCodexChanged: () => void = () => {};
-  const captureCodex = (id: string) => {
-    const current = accountsOpen() && codexAccounts?.captureAccount(id);
-    return () => accountsOpen() && !!current && current();
-  };
-  const codexPool = new CodexPool({
-    executionGeneration: codexGeneration,
-    captureAccount: captureCodex,
-    activeAccountId: () => codexAccounts?.activeId() ?? DEFAULT_ID,
-    heldAccountIds: () => heldAccountsFor('codex'),
-    onRateLimits: (id, raw) => { if (accountsOpen()) codexAccounts?.noteRateLimits(id, raw); },
-  });
-  const onExitCodexPool = () => codexPool.dispose(true);
-  process.once('exit', onExitCodexPool);
-  let codexBackend!: CodexBackend;
   const codexCli = new CodexCli({
-    pool: codexPool,
+    pool: engineCliPool(() => engineRuntime(), 'codex'),
     onUpdated: () => {
-      codexBackend.clearIncompatible();
       engineRuntime()?.clearCodexIncompatible();
       syncCodexProtocol?.();
       notifyCodexChanged();
     },
     onChanged: () => { syncCli?.('codex'); notifyCodexChanged(); },
-  });
-  const codexAccountSource: CodexAccountSource = {
-    active: () => codexAccounts?.active() ?? { id: DEFAULT_ID, dir: codexDefaultAccountHome() },
-    accountFor: (id) => codexAccounts?.accountFor(id) ?? (id === DEFAULT_ID ? { id: DEFAULT_ID, dir: codexDefaultAccountHome() } : null),
-    activeLoggedIn: () => codexAccounts?.activeLoggedIn() ?? 'unknown',
-    loggedIn: (id) => codexAccounts?.loggedIn(id) ?? (id === DEFAULT_ID ? 'unknown' : null),
-  };
-  const codexBackendOptions = {
-    resolve: resolveCodexInfo,
-    version: () => codexCli.cachedVersion(),
-    accounts: codexAccountSource,
-  };
-  codexBackend = new CodexBackend({
-    ...codexBackendOptions,
-    pool: codexPool,
-    onChanged: () => { syncCodexProtocol?.(); notifyCodexChanged(); },
   });
   codexCli.prefetchVersion();
   let notifyCodeBuddyChanged: () => void = () => {};
@@ -1900,7 +1866,6 @@ async function assembleServer(
     },
   };
   // 常驻占用以 Manager 的实际 runner（含替换中未退出的进程）为准。
-  const codexPools = [codexPool];
   const dualRunning = (type: string, id?: string) => dual.opened?.running(type, id) ?? 0;
   const dualBusy = (type: string, id?: string) => dual.opened?.busy(type, id) ?? 0;
   const dualStop = (type: string, id: string, force?: boolean) =>
@@ -1925,7 +1890,6 @@ async function assembleServer(
   const running = ({ family, id }: AccountKey) => {
     const main = mainCount(family, id);
     if (family === 'pi') return main + (piAccounts?.running(id) ?? 0) + dualBusy('pi', id);
-    if (family === 'codex') return codexPools.reduce((n, pool) => n + pool.runningCount(id), main) + dualBusy('codex', id);
     return main + familyDelegates(family, id);
   };
   // 经理自己核对登录、测试和 operation 租约（含自身登录豁免）。这里只看外部进程。
@@ -1934,7 +1898,6 @@ async function assembleServer(
     if (mainCount(family, id, true)) return true;
     if (dualRunning(family, id) > 0 || (family === 'claude' && dualRunning('kirocli', id) > 0)) return true;
     if (family === 'pi') return !!piAccounts?.running(id);
-    if (family === 'codex') return codexPools.some(pool => pool.stats(id).processes > 0);
     return familyDelegates(family, id) > 0;
   };
   const externalOccupancy = (family: AccountFamily) => ({ occupied: (id: string) => occupied({ family, id }) });
@@ -2159,10 +2122,9 @@ async function assembleServer(
     loginBlocked: loginBlocked('codex'),
     running: (id) => running({ family: 'codex', id }),
     ...externalOccupancy('codex'),
-    stopAccount: (id, force) => dualStop('codex', id, force) && codexPools.every(pool => pool.stopAccount(id, force)),
+    stopAccount: (id, force) => dualStop('codex', id, force),
     resetAccount: (id) => {
       dual.opened?.reset('codex', id);
-      codexPools.forEach(pool => pool.resetAccount(id));
     },
     readAccount: (o) => dual.local.codexAccount(o.account.id, o.signal),
     readRateLimits: (o) => dual.local.codexRateLimits(o.account.id, o.signal),
@@ -2382,7 +2344,7 @@ async function assembleServer(
   };
   const codexReason = (v: string | null) => v && versionLess(v, MIN_CODEX_VERSION)
     ? `Codex CLI 版本过低（${v}，需要 ${MIN_CODEX_VERSION} 或更新），请升级`
-    : dual.opened?.codexProtocolIncompatible() ?? codexPool.protocolIncompatible() ?? undefined;
+    : dual.opened?.codexProtocolIncompatible() ?? undefined;
   syncCodexProtocol = () => {
     if (!accountsOpen()) return;
     const state = environment.codex;
@@ -2421,7 +2383,6 @@ async function assembleServer(
   const cliWatch = new CliFileWatch(id => {
     if (!accountsOpen()) return;
     if (id === 'codex') {
-      codexBackend.clearIncompatible();
       dual.opened?.clearCodexIncompatible();
     }
     if (id === 'dsh') dshNodeReason = null;
@@ -2659,9 +2620,6 @@ async function assembleServer(
   const retireBackend = (id: DelegateBackendId) => {
     dual.opened?.retire(id);
     if (id === 'claude') return claudeBackend.retireAll();
-    if (id === 'codex') {
-      for (const pool of codexPools) pool.retireAll();
-    }
   };
   const unsubscribeBackendProxy = onProxyRuntimeChange((next, prev) => {
     for (const id of new Set([...next.directBackends, ...prev.directBackends])) {
@@ -2694,7 +2652,6 @@ async function assembleServer(
         if (!accountsOpen()) return;
         if (id !== 'claude') retireBackend(id);
         if (id === 'codex') {
-          codexBackend.clearIncompatible();
           dual.opened?.clearCodexIncompatible();
         }
         syncCli?.(id, true);
@@ -3327,15 +3284,13 @@ async function assembleServer(
       await terminals.dispose();
       process.off('exit', onExitKiro);
       await kiro?.dispose();
-      process.off('exit', onExitCodexPool);
-      const codexClosed = codexPool.close();
       translate.dispose();
       let closeTimer: NodeJS.Timeout | undefined;
       try {
         await Promise.race([
-          Promise.all([probesClosed, codexClosed]),
+          probesClosed,
           new Promise<never>((_, reject) => {
-            closeTimer = setTimeout(() => reject(new Error('模型查询或 Codex 后台进程仍未退出')), 5000);
+            closeTimer = setTimeout(() => reject(new Error('模型查询进程仍未退出')), 5000);
           }),
         ]);
       } catch (error) { engineFailures.push(error); }
