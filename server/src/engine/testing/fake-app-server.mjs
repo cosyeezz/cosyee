@@ -122,7 +122,8 @@ for await (const line of readline.createInterface({ input: process.stdin })) {
         claimWriter(threadId);
         assert.equal(p.cwd, cwd);
         assert.ok(p.model && p.developerInstructions);
-        assert.ok(p.config['shell_environment_policy.set.COSYEE_SESSION_ID']);
+        // 没有父会话的委派按约定省略这一项，带了就不能是空的
+        assert.notEqual(p.config['shell_environment_policy.set.COSYEE_SESSION_ID'], '');
         assert.ok(p.config['shell_environment_policy.set.COSYEE_BROWSER_CALLER']);
         bridge = p.config['mcp_servers.cosyee'];
         assert.equal(bridge.tool_timeout_sec, 1800);

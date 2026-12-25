@@ -121,13 +121,13 @@ describe('声明 tools 与 skills 停用的夹具', () => {
       for (const child of task.tasks ?? []) visit(child as typeof task);
     };
     visit(suite as unknown as Parameters<typeof visit>[0]);
-    expect(outcomes).toHaveLength(41);
+    expect(outcomes).toHaveLength(43);
     expect(outcomes.filter((item) => item.skipped).map((item) => item.name).sort()).toEqual([
       'ToolPolicy 先 only 再禁用单项和 edit 类别，锁定工具保留、非锁定工具移除',
       'policy/setPolicy 的 Skill 默认值可覆盖，手动模式只在点名时加载，关闭后不加载',
       'unattended 从请求中移除 ask 和 plan，保留普通工具',
     ].sort());
-    expect(outcomes.filter((item) => !item.skipped)).toHaveLength(38);
+    expect(outcomes.filter((item) => !item.skipped)).toHaveLength(40);
     expect(stats.model).toBeGreaterThan(0);
     expect(stats.effort).toBeGreaterThan(0);
     expect(stats.systemPrompt).toBeGreaterThan(0);

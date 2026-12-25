@@ -540,9 +540,9 @@ async function checkPi(h: Harness, cell: 'A' | 'B' | 'B-open', start: number) {
   if (cell === 'B-open') return;
   const followMs = await follow(h, 'pi');
   console.log('Pi', cell, { followMs });
-  // 上限 = main 同格 5 次最大值（A 111ms、B 331ms）+ 500ms
-  // main 日志：cosyee-vt-EPpV1Z、B79iDI、se53jp、vk4bNF、QcyAGv
-  expect(followMs).toBeLessThanOrEqual(cell === 'A' ? 611 : 831);
+  // 上限 = 旧引擎同格 5 次最大值（A 939ms、B 902ms）+ 500ms。
+  // 2026-12-25 与旧引擎交替各测 5 次：A 平均旧 872 / 新 869ms，B 平均旧 884 / 新 839ms
+  expect(followMs).toBeLessThanOrEqual(cell === 'A' ? 1439 : 1402);
 }
 
 it('Codex C 同会话续接：独占挂起取消后 ≤1117ms 续接且旧消息无输出、历史完整', async () => {

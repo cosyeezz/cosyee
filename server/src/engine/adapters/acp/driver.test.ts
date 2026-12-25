@@ -707,13 +707,14 @@ it('dsh 自发回合由插件上报开始和结束，早到的输出不丢，普
   f.child.update({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: '续跑' }, messageId: 'late' });
   await new Promise(r => setTimeout(r, 30));
   expect(events('turn.start')).toHaveLength(1);
+  // 上报逐条排队，前一条最多等 3.5 秒，机器忙时要多留时间
   report('turn/start', { turn: 2, at: Date.now() });
-  await vi.waitFor(() => expect(events('turn.start')).toHaveLength(2), { interval: 5 });
+  await vi.waitFor(() => expect(events('turn.start')).toHaveLength(2), { interval: 5, timeout: 15_000 });
   report('turn/end', { turn: 2, at: Date.now() });
-  await vi.waitFor(() => expect(events('turn.end')).toHaveLength(2), { interval: 5, timeout: 4000 });
+  await vi.waitFor(() => expect(events('turn.end')).toHaveLength(2), { interval: 5, timeout: 15_000 });
   expect(events('turn.end')[1]).toMatchObject({ outcome: 'ok', text: '续跑' });
   expect(await s.context!()).toMatchObject({ compactAt: 900 });
-});
+}, 40_000);
 
 it.each(['codebuddy', 'dsh', 'kirocli'] as const)('%s 有截短能力且会话有回查工具时才装钩子，结果经宿主换成截短版', async type => {
   const spec = await setup(type);

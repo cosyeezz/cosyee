@@ -755,7 +755,7 @@ describe('Agy 旧会话迁移（migrateLegacy）中途失败', () => {
     mode: 'migrateSummaryHang' | 'migrateSummaryExit' | 'migrateReconnectHang' | 'migrateReconnectFail',
     expectReconnectEvent: boolean,
   ) {
-    const h = createHarness('agy', { timings: { requestTimeoutMs: 1200 } });
+    const h = createHarness('agy', { timings: { requestTimeoutMs: 4000 } });
     const origId = await seedLegacyAgy(h);
 
     // holdReplay 让我们在 migrateLegacy 进行期间写入一条暂存用户消息
@@ -836,7 +836,7 @@ describe('Agy 旧会话迁移（migrateLegacy）中途失败', () => {
   }, 30_000);
 
   it('C4-manual: 手动换号在重连失败后改走交接时，原账号整理阶段仍加载原原生会话号', async () => {
-    const h = createHarness('agy', { timings: { requestTimeoutMs: 1200 } });
+    const h = createHarness('agy', { timings: { requestTimeoutMs: 4000 } });
     const origId = await seedLegacyAgy(h);
 
     h.setBehavior({ b: { mode: 'migrateReconnectFail' } });

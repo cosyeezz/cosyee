@@ -29,6 +29,9 @@ const start = () => driver.start(spec, e => events.push(e));
 const waitEvent = (pred: (e: DriverEvent) => boolean) =>
   vi.waitFor(() => expect(events.some(pred)).toBe(true), { interval: 5 });
 
+/** 只看权限模式变化；启动时上报实际模型、思考强度的 settings 不在这里比对 */
+const modeEvents = () => events.flatMap(e => e.kind === 'settings' && 'permissionMode' in e.data ? [e.data] : []);
+
 function controlReply(proc: FakeClaude['processes'][number], id: string): Json | undefined {
   return proc.stdin.find(f => f.type === 'control_response' && f.response?.request_id === id)?.response?.response;
 }
@@ -82,7 +85,7 @@ it('M1: EnterPlanMode 放行切 plan 并在主代理 PostToolUse 回传 HANDOFF_
   });
   expect(await waitControlReply(proc, 'ep_1')).toEqual({ behavior: 'allow', updatedInput: { reason: 'draft' } });
   expect(events.filter(e => e.kind === 'request')).toHaveLength(0);
-  expect(events.filter(e => e.kind === 'settings').map(e => e.data)).toEqual([{ permissionMode: 'plan' }]);
+  expect(modeEvents()).toEqual([{ permissionMode: 'plan' }]);
 
   // 子代理 PostToolUse 不应收到也不应消费 HANDOFF_BLOCK
   proc.send({
@@ -117,7 +120,7 @@ it('M1: EnterPlanMode 放行切 plan 并在主代理 PostToolUse 回传 HANDOFF_
     request: { subtype: 'can_use_tool', tool_name: 'EnterPlanMode', tool_use_id: 'tu_ep2', input: {} },
   });
   expect(await waitControlReply(proc, 'ep_2')).toEqual({ behavior: 'allow', updatedInput: {} });
-  expect(events.filter(e => e.kind === 'settings').map(e => e.data)).toEqual([{ permissionMode: 'plan' }]);
+  expect(modeEvents()).toEqual([{ permissionMode: 'plan' }]);
 
   await session.close();
 });
@@ -300,17 +303,16 @@ it('核对: 批准计划切 auto 并注入一次 PLAN_APPROVED_NOTE；跳过提�
 it('M6: CLI system/status.permissionMode 同步 planMode 并发 settings；子代理、缺字段、重复值、回显不发', async () => {
   const session = await start();
   const proc = cli.processes[0];
-  const settingsEvents = () => events.filter(e => e.kind === 'settings').map(e => e.data);
 
   // 子代理 status 与缺字段 status 均忽略
   proc.send({ type: 'system', subtype: 'status', status: null, permissionMode: 'plan', parent_tool_use_id: 'tu_sub' });
   proc.send({ type: 'system', subtype: 'status', status: 'compacting' });
-  expect(settingsEvents()).toEqual([]);
+  expect(modeEvents()).toEqual([]);
 
   // 进入 plan 只发一次，且附 HANDOFF_BLOCK
   proc.send({ type: 'system', subtype: 'status', status: null, permissionMode: 'plan' });
   proc.send({ type: 'system', subtype: 'status', status: null, permissionMode: 'plan' });
-  expect(settingsEvents()).toEqual([{ permissionMode: 'plan' }]);
+  expect(modeEvents()).toEqual([{ permissionMode: 'plan' }]);
 
   proc.send({
     type: 'control_request',
@@ -323,7 +325,7 @@ it('M6: CLI system/status.permissionMode 同步 planMode 并发 settings；子�
   proc.send({ type: 'system', subtype: 'status', status: null, permissionMode: 'bypassPermissions' });
   proc.send({ type: 'system', subtype: 'status', status: null, permissionMode: 'default' });
   proc.send({ type: 'system', subtype: 'status', status: null, permissionMode: 'acceptEdits' });
-  expect(settingsEvents()).toEqual([{ permissionMode: 'plan' }, { permissionMode: 'auto' }]);
+  expect(modeEvents()).toEqual([{ permissionMode: 'plan' }, { permissionMode: 'auto' }]);
 
   await session.close();
 });
