@@ -53,6 +53,7 @@ export function createTestResources(o: HostTestOptions = {}): ResourceResolver {
       const resources = {
         tools: toolsPolicy(r), skills: resolved, disabledSkills,
         mcp: [...mcp.values()], cosyeeTools,
+        ...(!r.ephemeral && r.kind === 'delegate' && p.tuning ? { tuning: structuredClone(p.tuning) } : {}),
       };
       const revision = createHash('sha256').update(JSON.stringify([resources, !!p.readOnly, r.unattended, r.ephemeral])).digest('hex');
       return { systemPrompt: r.systemPrompt ?? '', mounts: [], resources: { ...resources, revision } };

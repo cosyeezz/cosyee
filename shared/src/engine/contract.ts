@@ -257,6 +257,12 @@ export interface EngineMcpInfo {
   toolIds: string[];
 }
 
+/** 委派工具调优覆盖（只对非纯文本委派会话生效，由各适配器在安全底线内解释） */
+export interface DelegateTuningPolicy {
+  deny?: string[];
+  allow?: string[];
+}
+
 /** 引擎有默认值，会话可覆盖；没写的项沿用默认 */
 export interface ResourcePolicy {
   tools?: ToolPolicy;
@@ -264,6 +270,8 @@ export interface ResourcePolicy {
   mcp?: { add?: McpServerSpec[]; remove?: string[] };
   /** 本次任务为只读；宿主尽力拦写入，不保证拦住 */
   readOnly?: boolean;
+  /** 委派工具调优覆盖；仅 kind === 'delegate' 且非 ephemeral 时透传给驱动 */
+  tuning?: DelegateTuningPolicy;
 }
 
 // ───────────────────────── 打开会话与发消息 ─────────────────────────

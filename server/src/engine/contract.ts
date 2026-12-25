@@ -19,6 +19,7 @@ import type {
   ConfigFieldResult,
   ConfigureResult,
   ConfigureSession,
+  DelegateTuningPolicy,
   EgressInfo,
   EngineAccountInfo,
   EngineContent,
@@ -393,6 +394,8 @@ export interface ResolvedResources {
   mcp: McpServerSpec[];
   /** 在宿主机执行的自带工具，驱动按各自方式接给模型 */
   cosyeeTools: CosyeeToolSpec[];
+  /** 委派工具调优覆盖（仅非纯文本委派会话携带） */
+  tuning?: DelegateTuningPolicy;
 }
 
 export interface DriverStart {

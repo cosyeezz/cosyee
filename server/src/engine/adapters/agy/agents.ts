@@ -52,8 +52,18 @@ export interface AgyAgent {
   content: string;
 }
 
-export function agyAgentTools(spec: Pick<DriverStart, 'kind' | 'resources' | 'unattended'>): string[] {
-  const base: readonly string[] = spec.kind === 'delegate' ? AGY_DELEGATE_TOOLS : AGY_INTERACTIVE_TOOLS;
+export function agyAgentTools(spec: Pick<DriverStart, 'kind' | 'resources' | 'unattended'> & { ephemeral?: boolean }): string[] {
+  let base: string[];
+  if (spec.kind === 'delegate') {
+    const tuning = !spec.ephemeral ? spec.resources.tuning : undefined;
+    const denied = new Set(tuning?.deny ?? []);
+    const added = (tuning?.allow ?? []).filter(
+      (id) => AGY_KNOWN_TOOLS.has(id) && !isHostBlockedTool(id, 'agy'),
+    );
+    base = [...new Set([...AGY_DELEGATE_TOOLS, ...added])].filter((id) => !denied.has(id));
+  } else {
+    base = [...AGY_INTERACTIVE_TOOLS];
+  }
   const policy = effectivePolicy(spec.resources.tools, spec.unattended);
   return base.filter((id) =>
     !isHostBlockedTool(id, 'agy') &&
@@ -94,7 +104,7 @@ export function agyAgentForTools(tools: readonly string[], kind: 'policy' | 'sum
   return { name, tools: sorted, content: agentContent(name, sorted, kind === 'summary' ? SUMMARY_BODY : AGENT_BODY) };
 }
 
-export function agyAgentForSpec(spec: Pick<DriverStart, 'kind' | 'resources' | 'unattended'>): AgyAgent {
+export function agyAgentForSpec(spec: Pick<DriverStart, 'kind' | 'resources' | 'unattended'> & { ephemeral?: boolean }): AgyAgent {
   return agyAgentForTools(agyAgentTools(spec));
 }
 

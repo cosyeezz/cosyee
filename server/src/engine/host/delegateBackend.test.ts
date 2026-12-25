@@ -1026,4 +1026,34 @@ describe('独立 Claude 账号：模型钩子', () => {
     expect(dshMsg).toMatch(/^DeepSeek 账号「DS号」未登录或凭据已失效/);
     expect(classifyFailure({ backend: 'dsh', message: dshMsg }).kind).toBe('auth');
   });
+
+  it('非 Claude 委派通过 ResourcePolicy.tuning 把 delegateTuning 透传到驱动启动配置', async () => {
+    const { setDelegateTuning, getDelegateTuning } = await import('../../delegate/tuning.js');
+    const prev = getDelegateTuning();
+    const f = new FakeCli('kirocli');
+    cleanups.push(() => f.cleanup());
+    const registry = createHostTestRegistry([f.adapter], {
+      machine: 'local',
+      workRoot: f.root,
+      spawn: f.ctx.spawn,
+      skills: [],
+      mcp: [],
+    });
+    cleanups.push(() => registry.dispose());
+    try {
+      setDelegateTuning({
+        extraDenied: { kirocli: ['custom_deny_tool'] },
+        allowed: { kirocli: ['update_session_information', 'invoke_sub_agent'] },
+      });
+      const backend = await createDelegateBackend(registry, 'kirocli');
+      await backend.run({ cwd: f.root, prompt: 'hi', signal: signal() });
+      const req = f.child.input.find(m => m.method === 'session/new');
+      const excluded = req?.params?._meta?.kiro?.customAgents?.[0]?.excludedTools as string[];
+      expect(excluded).toContain('custom_deny_tool');
+      expect(excluded).not.toContain('update_session_information');
+      expect(excluded).toContain('invoke_sub_agent');
+    } finally {
+      setDelegateTuning(prev);
+    }
+  });
 });

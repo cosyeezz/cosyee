@@ -1,7 +1,7 @@
 import { readdir, stat, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
-import { isLockedTool, type EngineUsage, type QuotaWindow, type ToolPolicy } from '@cosyee/shared';
+import { isLockedTool, type DelegateTuningPolicy, type EngineUsage, type QuotaWindow, type ToolPolicy } from '@cosyee/shared';
 import { fault } from '../../contract.js';
 import { bridgeTool } from '../acp/policy.js';
 import type { Json } from '../acp/rpc.js';
@@ -33,17 +33,29 @@ const denied = [
   'Skill', 'SkillManage', 'REPL',
 ];
 
+/** tuningView 默认禁用里可放开的非底线项；原生子代理/团队/工作流、无人值守 ask/plan、锁定工具均不可放开 */
+const TUNABLE_DENIED = new Set([
+  'TaskCreate', 'TaskGet', 'TaskUpdate', 'TaskList', 'TaskStop', 'TaskOutput',
+  'CronCreate', 'CronDelete', 'CronList',
+  'EnterWorktree', 'LeaveWorktree',
+  'PushNotification', 'ReportFindings',
+  'ImageGen', 'VideoGen', 'Artifact', 'ArtifactControl', 'LibraryUpload',
+]);
+
 /** 保守低于 Windows 命令行约 32767 字符上限，超长时退回用户消息前缀。 */
 export const SYSTEM_PROMPT_ARG_LIMIT = 24000;
 
-export async function codeBuddyArgs(dir: string, policy: ToolPolicy, systemPrompt: string, hooks?: Json) {
+export async function codeBuddyArgs(dir: string, policy: ToolPolicy, systemPrompt: string, hooks?: Json, tuning?: DelegateTuningPolicy) {
   // ACP 的 --disallowedTools 无效。CODEBUDDY_CONFIG_DIR 保持账号目录以便恢复 projects。
   const file = path.join(dir, 'settings.json');
   if (policy.only?.some(id => !bridgeTool(id)) ||
     policy.disableCategories?.some(c => !['ask', 'plan', 'agent', 'task'].includes(c)) && !policy.only)
     throw fault('UNSUPPORTED', '无法验证 CodeBuddy 原生工具的白名单或类别过滤');
-  const deny = [...new Set([...denied, ...policy.disable?.filter(id =>
-    !bridgeTool(id) && !isLockedTool(id, 'codebuddy')) ?? []])];
+  const allow = new Set((tuning?.allow ?? []).filter(id => TUNABLE_DENIED.has(id) && !isLockedTool(id, 'codebuddy')));
+  const baseDenied = denied.filter(id => !allow.has(id));
+  const extraDenied = [...(policy.disable ?? []), ...(tuning?.deny ?? [])]
+    .filter(id => !bridgeTool(id) && !isLockedTool(id, 'codebuddy'));
+  const deny = [...new Set([...baseDenied, ...extraDenied])];
   await writeFile(file, JSON.stringify({ permissions: { deny }, ...(hooks && { hooks }) }), { mode: 0o600 });
   return ['--acp', '--settings', file, '--strict-mcp-config', ...(policy.only ? ['--tools', ''] : []),
     ...(systemPrompt && systemPrompt.length <= SYSTEM_PROMPT_ARG_LIMIT ? ['--append-system-prompt', systemPrompt] : [])];

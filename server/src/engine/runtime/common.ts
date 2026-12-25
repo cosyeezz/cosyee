@@ -30,6 +30,11 @@ export function mergePolicy(base?: ResourcePolicy, patch?: ResourcePolicy): Reso
   } else if (base?.readOnly !== undefined) {
     next.readOnly = base.readOnly;
   }
+  if (patch && 'tuning' in patch) {
+    if (patch.tuning !== undefined) next.tuning = structuredClone(patch.tuning);
+  } else if (base?.tuning !== undefined) {
+    next.tuning = structuredClone(base.tuning);
+  }
   return next;
 }
 

@@ -2,7 +2,7 @@ import { readFile, writeFile } from 'node:fs/promises';
 import { randomUUID } from 'node:crypto';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
-import { isLockedTool, type EngineContextUsage, type ToolPolicy } from '@cosyee/shared';
+import { isLockedTool, type DelegateTuningPolicy, type EngineContextUsage, type ToolPolicy } from '@cosyee/shared';
 import { fault, type DriverContext } from '../../contract.js';
 import { bridgeTool } from '../acp/policy.js';
 import type { Cli } from '../acp/rpc.js';
@@ -50,8 +50,16 @@ const groups: Record<string, string[]> = {
   other: ['tool-plugin-manager', 'ptc-runtime', 'mcp-resources', 'tool-executor-ptc'],
 };
 
-export function disabledPlugins(policy: ToolPolicy) {
-  const result = new Set(always);
+/** tuningView 默认禁用插件里可放开的非底线项；原生子代理/团队/工作流、无人值守 plan-mode/user-questions 与非 tuningView 项不可放开 */
+const TUNABLE_PLUGINS = new Set([
+  'session-log-deepseek', 'session-telemetry-otel', 'otel',
+  'goal', 'tool-goal', 'goal-round-driver', 'command-goal',
+  'skill', 'skill-filesystem', 'tool-skill', 'tool-todo',
+]);
+
+export function disabledPlugins(policy: ToolPolicy, tuning?: DelegateTuningPolicy) {
+  const allow = new Set((tuning?.allow ?? []).filter(id => TUNABLE_PLUGINS.has(id) && !isLockedTool(id, 'dsh')));
+  const result = new Set(always.filter(id => !allow.has(id)));
   const unsupported = () => { throw fault('UNSUPPORTED', 'dsh 只能按插件禁用工具，无法单独隐藏指定工具'); };
   if (policy.only) {
     if (policy.only.some(id => !bridgeTool(id))) unsupported();
@@ -69,11 +77,15 @@ export function disabledPlugins(policy: ToolPolicy) {
     if (!Object.values(groups).flat().includes(id)) unsupported();
     result.add(id);
   }
+  for (const id of tuning?.deny ?? []) {
+    if (bridgeTool(id) || result.has(id) || isLockedTool(id, 'dsh')) continue;
+    result.add(id);
+  }
   return [...result];
 }
 
 export async function patchArgs(home: string, dir: string, policy: ToolPolicy, system: string,
-  compact?: EngineContextUsage, plugin?: PluginOptions) {
+  compact?: EngineContextUsage, plugin?: PluginOptions, tuning?: DelegateTuningPolicy) {
   const meta = await readFile(path.join(home, 'cosyee-account.json'), 'utf8').then(JSON.parse).catch(e => {
     if (e.code === 'ENOENT') return {};
     throw fault('ACCOUNT_UNAVAILABLE', '无法读取 dsh 账号配置');
@@ -85,7 +97,7 @@ export async function patchArgs(home: string, dir: string, policy: ToolPolicy, s
   const compaction = (thresholdRatio: number, retainRatio: number) => ({
     id: 'compaction-basic', name: '@deepseek-ai/dsh-compaction-basic', config: { thresholdRatio, retainRatio },
   });
-  plugins.push(compaction(0.9, 0.16), ...disabledPlugins(policy).map(id => ({ id, disabled: true })));
+  plugins.push(compaction(0.9, 0.16), ...disabledPlugins(policy, tuning).map(id => ({ id, disabled: true })));
   if (system) {
     const plugin = path.join(dir, 'cosyee.system-prompt.mjs');
     const source = [

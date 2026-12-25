@@ -1027,3 +1027,62 @@ if (process.env.COSYEE_CODEX_POOL_PERF === '1') it('进程池冷热租用和满�
   expect(getEventListeners(signal, 'abort').length).toBe(0);
   console.log('pool μs [p50, p95]', JSON.stringify({ cold, hot, wait: stats(wait), handoff: stats(handoff) }));
 });
+
+it('delegateTuning 影响 Codex 委派启动参数且分池隔离，主会话/纯文本不受影响，安全底线不可放开', async () => {
+  const f = fixture();
+  const base = f.start('base-delegate');
+  const baseSession = await base.result;
+  const baseArgs = f.workers[0].args;
+  expect(baseArgs).toContain('features.browser_use=false');
+  expect(baseArgs).toContain('features.multi_agent=false');
+  expect(baseArgs).not.toContain('features.custom_exp=false');
+
+  // 改委派调优设置：放开 browser_use、追加禁用 custom_exp，并尝试放开底线项（multi_agent / hooks / skills）
+  const tuned = f.start('tuned-delegate', {
+    resources: {
+      ...f.spec.resources,
+      tuning: {
+        deny: ['custom_exp', 'hooks', 'bad feature!'],
+        allow: ['browser_use', 'multi_agent', 'hooks', 'skills.bundled.enabled'],
+      },
+    },
+  });
+  const tunedSession = await tuned.result;
+  // 配置变化后起新进程，不复用旧配置 worker
+  expect(f.workers.length).toBe(2);
+  const tunedArgs = f.workers[1].args;
+  expect(tunedArgs).not.toContain('features.browser_use=false');
+  expect(tunedArgs).toContain('features.custom_exp=false');
+  // 安全底线：原生子代理与固定关闭项不可被 allow 放开
+  expect(tunedArgs).toContain('features.multi_agent=false');
+  expect(tunedArgs).toContain('features.multi_agent_v2=false');
+  expect(tunedArgs).toContain('agents.enabled=false');
+  expect(tunedArgs).toContain('features.multi_agent_v2.disable_native_tools=true');
+  expect(tunedArgs).toContain('skills.bundled.enabled=false');
+  expect(tunedArgs).toContain('tools.experimental_request_user_input.enabled=false');
+  // 非法功能名被忽略，hooks 不受 tuning 破坏（与 baseArgs 的 features.hooks 保持一致）
+  expect(tunedArgs.some(a => a.includes('bad feature'))).toBe(false);
+  expect(tunedArgs).toContain(baseArgs.find(a => a.startsWith('features.hooks='))!);
+
+  // 主会话（chat）与纯文本（ephemeral）不受 tuning 影响
+  const chat = await f.start('chat-ignore', {
+    kind: 'chat',
+    resources: { ...f.spec.resources, tuning: { deny: ['custom_exp'], allow: ['browser_use'] } },
+  }).result;
+  const chatArgs = f.workers[2].args;
+  expect(chatArgs).toContain('features.browser_use=false');
+  expect(chatArgs).not.toContain('features.custom_exp=false');
+
+  const text = await f.start('text-ignore', {
+    kind: 'delegate',
+    ephemeral: true,
+    resources: { ...f.spec.resources, tuning: { deny: ['custom_exp'], allow: ['browser_use'] } },
+  }).result;
+  const textArgs = f.workers[3].args;
+  expect(textArgs).toContain('features.browser_use=false');
+  expect(textArgs).not.toContain('features.custom_exp=false');
+  expect(textArgs).toContain('features.shell_tool=false');
+
+  await Promise.all([baseSession.close(), tunedSession.close(), chat.close(), text.close()]);
+  await f.pool.release();
+});

@@ -193,7 +193,8 @@ class CodexSession extends Session {
     const purpose = spec.ephemeral ? 'text' : spec.kind === 'delegate' ? 'delegate' : 'chat';
     const resume = spec.native?.id;
     await this.bridge.listen();
-    this.lease = await this.pool.acquire(spec.account, spec.cwd, purpose, signal);
+    this.lease = await this.pool.acquire(spec.account, spec.cwd, purpose, signal,
+      purpose === 'delegate' ? spec.resources.tuning : undefined);
     const hooks = await this.hooks(signal);
     checkCancelled(signal);
     const params = {

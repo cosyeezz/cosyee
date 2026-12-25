@@ -44,7 +44,10 @@ function hash(content: unknown) {
 }
 
 function validate(policy: ResourcePolicy) {
-  for (const list of [policy.tools?.only, policy.tools?.disable, policy.tools?.disableCategories, policy.mcp?.remove]) {
+  for (const list of [
+    policy.tools?.only, policy.tools?.disable, policy.tools?.disableCategories, policy.mcp?.remove,
+    policy.tuning?.deny, policy.tuning?.allow,
+  ]) {
     if (list !== undefined && (!Array.isArray(list) || list.some(v => typeof v !== 'string' || !v.trim()))) {
       throw fault('INVALID_ARGUMENT', '工具或 MCP 名单不合法');
     }
@@ -88,6 +91,7 @@ export class EngineResourceResolver implements ResourceResolver {
     validate(policy);
     const copy = structuredClone(policy);
     delete copy.readOnly;
+    delete copy.tuning;
     if (hash(copy) === hash(await this.policy(type))) return;
     if (this.options.policyStore) await this.options.policyStore.setPolicy(type, copy);
     else this.policies.set(type, copy);
@@ -106,7 +110,12 @@ export class EngineResourceResolver implements ResourceResolver {
     if (r.policy) validate(r.policy);
     const tools = toolPolicy(r, r.policy?.tools ?? base.tools);
     const readOnly = r.policy?.readOnly === true;
-    return { tools, mcp, defaults: base.skills, readOnly };
+    const rawTuning = r.ephemeral || r.kind !== 'delegate' ? undefined : r.policy?.tuning;
+    const tuning = rawTuning && (rawTuning.deny?.length || rawTuning.allow?.length)
+      ? { ...(rawTuning.deny?.length ? { deny: [...rawTuning.deny] } : {}),
+          ...(rawTuning.allow?.length ? { allow: [...rawTuning.allow] } : {}) }
+      : undefined;
+    return { tools, mcp, defaults: base.skills, readOnly, tuning };
   }
 
   private bridge(r: ResourceRequest, policy: Awaited<ReturnType<EngineResourceResolver['effective']>>) {
@@ -224,7 +233,10 @@ export class EngineResourceResolver implements ResourceResolver {
     const systemPrompt = render.text(prompt);
     const packs = r.paths ? packIds.filter(p => configuredMode('cosyee:' + p, settings, policy.defaults, r) !== 'off') : [];
     const mounts = await render.finish(prompt, packs);
-    const resources = { tools, skills, disabledSkills, mcp, cosyeeTools };
+    const resources = {
+      tools, skills, disabledSkills, mcp, cosyeeTools,
+      ...(policy.tuning && { tuning: policy.tuning }),
+    };
     const revision = hash({ ...resources, readOnly: policy.readOnly, systemPrompt, digests, mounts });
     return { resources: { ...resources, revision }, systemPrompt, mounts };
   }

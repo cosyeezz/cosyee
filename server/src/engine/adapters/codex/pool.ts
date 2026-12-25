@@ -1,4 +1,4 @@
-import type { EngineModel, QuotaWindow } from '@cosyee/shared';
+import type { DelegateTuningPolicy, EngineModel, QuotaWindow } from '@cosyee/shared';
 import { CODEX_VERSION_UNKNOWN, codexHandshakeVersion, codexVersionTooOldMessage, MIN_CODEX_VERSION, parseModelPage,
   versionLess } from '../../../delegate/codexProtocol.js';
 import { fault, type DriverAccount, type DriverContext, type EngineProcessInfo } from '../../contract.js';
@@ -6,8 +6,27 @@ import { currentStartSignal, withoutStartAttempt } from '../../shared/startScope
 import { SHAPE_TOOL } from './common/resources.js';
 import { cancelled, checkCancelled, childEnv, locate, Rpc, Slots, waitFor, type Cli, type Json, type Waiter } from './common/rpc.js';
 
-const disabled = ['hooks', 'computer_use', 'multi_agent', 'goals', 'sleep_tool', 'plugins', 'apps', 'tool_suggest',
-  'image_generation', 'browser_use'].map(k => 'features.' + k);
+const DEFAULT_DISABLED_FEATURES = [
+  'computer_use', 'multi_agent', 'goals', 'sleep_tool', 'plugins', 'apps', 'tool_suggest',
+  'image_generation', 'browser_use',
+] as const;
+const FEATURE_RE = /^[A-Za-z0-9_]+(\.[A-Za-z0-9_]+)*$/;
+/** 原生子代理与 hooks 由固定安全基线控制，不允许被 delegateTuning 放开或改写 */
+const LOCKED_DISABLED_FEATURES = new Set(['multi_agent', 'hooks', 'multi_agent_v2']);
+
+export function codexDisabledFeatures(tuning?: DelegateTuningPolicy): string[] {
+  const allow = new Set((tuning?.allow ?? []).filter(
+    f => (DEFAULT_DISABLED_FEATURES as readonly string[]).includes(f) && !LOCKED_DISABLED_FEATURES.has(f),
+  ));
+  const out: string[] = [];
+  for (const f of [...DEFAULT_DISABLED_FEATURES, ...(tuning?.deny ?? [])]) {
+    if (!FEATURE_RE.test(f)) continue;
+    if (f === 'hooks' || f === 'multi_agent_v2' || f.startsWith('multi_agent_v2.')) continue;
+    if (allow.has(f)) continue;
+    if (!out.includes(f)) out.push(f);
+  }
+  return out;
+}
 export const textConfig = {
   'features.shell_tool': false, 'features.view_image': false, web_search: 'disabled',
   'features.multi_agent_v2.disable_native_tools': true,
@@ -110,9 +129,12 @@ export class CodexPool {
 
   async open(account: DriverAccount, cwd: string, textOnly = false, hidden: string[] = [], signal?: AbortSignal,
     worker?: Worker, shaping = false, confirmed?: string,
-    expectedDirect?: boolean, purpose?: 'text' | 'delegate' | 'probe', expectedGen?: string): Promise<Rpc> {
+    expectedDirect?: boolean, purpose?: 'text' | 'delegate' | 'probe', expectedGen?: string,
+    tuning?: DelegateTuningPolicy): Promise<Rpc> {
     const gen = expectedGen ?? this.generationOf(account.accountId);
-    const rawAccGen = await this.ctx.host.call('accountGeneration', {}).catch(() => null);
+    const rawAccGen = typeof this.ctx.host?.call === 'function'
+      ? await this.ctx.host.call('accountGeneration', {}).catch(() => null)
+      : null;
     const accountGen = typeof rawAccGen === 'number' && Number.isInteger(rawAccGen) ? rawAccGen : undefined;
     const cli = await locate(this.ctx, 'codex', this.cli);
     checkCancelled(signal);
@@ -121,7 +143,9 @@ export class CodexPool {
     if (known && versionLess(known, MIN_CODEX_VERSION)) throw tooOld(known);
     const native = nativeSubagentConfig(known);
     const hooks = shaping && !!known && !versionLess(known, HOOKS_MIN);
-    const config = ['cli_auth_credentials_store="file"', ...disabled.map(k => k + '=' + (hooks && k === 'features.hooks')),
+    const features = codexDisabledFeatures(purpose === 'delegate' && !textOnly ? tuning : undefined);
+    const config = ['cli_auth_credentials_store="file"', 'features.hooks=' + hooks,
+      ...features.map(k => 'features.' + k + '=false'),
       ...native, 'skills.include_instructions=false',
       'skills.bundled.enabled=false', 'tools.experimental_request_user_input.enabled=false'];
     // 原生工具开关已按版本写入，不重复传；旧版的文本模式由握手后的版本检查拒绝。
@@ -176,7 +200,7 @@ export class CodexPool {
         if (confirmed) throw fault('ENGINE_UNAVAILABLE', CODEX_VERSION_UNKNOWN);
         await rpc.stop();
         checkCancelled(signal);
-        return await this.open(account, cwd, textOnly, hidden, signal, worker, shaping, version, expectedDirect, purpose, gen);
+        return await this.open(account, cwd, textOnly, hidden, signal, worker, shaping, version, expectedDirect, purpose, gen, tuning);
       }
       rpc.notify('initialized', {});
       if (textOnly) {
@@ -213,7 +237,8 @@ export class CodexPool {
     this.prune(key, group);
   }
 
-  private create(key: string, group: Group, account: DriverAccount, cwd: string, purpose: string, gen: string) {
+  private create(key: string, group: Group, account: DriverAccount, cwd: string, purpose: string, gen: string,
+    tuning?: DelegateTuningPolicy) {
     const worker: Worker = { refs: 0, leases: 0, controller: new AbortController(), waiters: new Set() };
     group.workers.push(worker);
     // 进程、握手和退出回调都归池。首租户可能早于其他等待者离开。
@@ -221,7 +246,7 @@ export class CodexPool {
       const { signal } = worker.controller;
       try {
         const rpc = await this.open(account, cwd, purpose === 'text', [], signal, worker, purpose === 'delegate',
-          undefined, group.direct, group.purpose, gen);
+          undefined, group.direct, group.purpose, gen, purpose === 'delegate' ? tuning : undefined);
         if (signal.aborted) return await rpc.cleanup('启动撤回');
         worker.rpc = rpc;
         const retire = () => {
@@ -247,7 +272,7 @@ export class CodexPool {
   }
 
   async acquire(account: DriverAccount, cwd: string, purpose: 'chat' | 'text' | 'delegate' | 'probe',
-    signal = currentStartSignal()) {
+    signal = currentStartSignal(), tuning?: DelegateTuningPolicy) {
     checkCancelled(signal);
     if (purpose === 'chat') {
       const rpc = await this.open(account, cwd, false, [], signal, undefined, true);
@@ -273,10 +298,12 @@ export class CodexPool {
     let key!: string;
     let group!: Group;
     let give!: () => void;
+    const effTuning = purpose === 'delegate' ? tuning : undefined;
+    const featureKey = purpose === 'delegate' ? codexDisabledFeatures(effTuning).join(',') : '';
     for (;;) {
       direct = this.directKey?.(purpose) ?? false;
       gen = this.generationOf(account.accountId);
-      key = JSON.stringify([account.accountId, gen, account.home, cwd, purpose, direct]);
+      key = JSON.stringify([account.accountId, gen, account.home, cwd, purpose, direct, featureKey]);
       group = this.groups.get(key) ?? { account: account.accountId, purpose, direct, slots: new Slots(12), workers: [] as Worker[] };
       this.groups.set(key, group);
       try { give = await group.slots.take(signal); }
@@ -295,7 +322,7 @@ export class CodexPool {
       break;
     }
     const worker = group.workers.find(w => !w.retired && !w.rpc?.closed && w.refs < 4)
-      ?? this.create(key, group, account, cwd, purpose, gen);
+      ?? this.create(key, group, account, cwd, purpose, gen, effTuning);
     clearTimeout(worker.timer);
     const alone = !worker.refs++;
     const lease = ++worker.leases;

@@ -1016,3 +1016,141 @@ it('cliError 识别 Kiro / dsh / CodeBuddy 认证错误，普通错误不误判'
   }
   expect(cliError(new Error('ENOENT')).code).toBe('ENGINE_UNAVAILABLE');
 });
+
+it('delegateTuning 影响 Kiro / CodeBuddy / dsh 委派配置，主会话/纯文本不受影响，安全底线不可放开', async () => {
+  // 1. Kiro
+  const kiroSpec = await setup('kirocli');
+  const kiroTuned = await driver.start({
+    ...kiroSpec,
+    kind: 'delegate',
+    unattended: true,
+    resources: {
+      ...kiroSpec.resources,
+      tuning: {
+        deny: ['fs_write', 'Skill'],
+        allow: [
+          'update_session_information',
+          'invoke_sub_agent', 'delegate', 'run_workflow', 'subagent_*',
+          'ask_user_question', 'enter_plan_mode', 'exit_plan_mode', 'skill',
+        ],
+      },
+    },
+  }, emit);
+  const kiroNew = f.child.input.find(m => m.method === 'session/new');
+  const kiroExcluded = kiroNew?.params?._meta?.kiro?.customAgents?.[0]?.excludedTools as string[];
+  expect(kiroExcluded).toContain('fs_write');
+  expect(kiroExcluded).not.toContain('update_session_information');
+  // 安全底线：原生子代理、无人值守 ask/plan、非 tuningView 默认项、锁定工具
+  for (const locked of ['invoke_sub_agent', 'delegate', 'run_workflow', 'subagent_*', 'ask_user_question', 'enter_plan_mode', 'exit_plan_mode', 'skill']) {
+    expect(kiroExcluded, `kiro 底线 ${locked}`).toContain(locked);
+  }
+  expect(kiroExcluded).not.toContain('Skill');
+  await kiroTuned.close();
+
+  // Kiro 主会话与纯文本忽略 tuning
+  const kiroChat = await driver.start({
+    ...kiroSpec,
+    sessionId: 'kiro-chat',
+    kind: 'chat',
+    resources: { ...kiroSpec.resources, tuning: { deny: ['fs_write'], allow: ['update_session_information'] } },
+  }, emit);
+  const kiroChatExcl = f.child.input.find(m => m.method === 'session/new')?.params?._meta?.kiro?.customAgents?.[0]?.excludedTools as string[];
+  expect(kiroChatExcl).toContain('update_session_information');
+  expect(kiroChatExcl).not.toContain('fs_write');
+  await kiroChat.close();
+
+  const kiroEph = await driver.start({
+    ...kiroSpec,
+    sessionId: 'kiro-eph',
+    kind: 'delegate',
+    ephemeral: true,
+    resources: { ...kiroSpec.resources, tools: { only: [] }, tuning: { deny: ['fs_write'], allow: ['update_session_information'] } },
+  }, emit);
+  const kiroEphAgent = f.child.input.find(m => m.method === 'session/new')?.params?._meta?.kiro?.customAgents?.[0];
+  expect(kiroEphAgent?.tools).toEqual([]);
+  expect(kiroEphAgent?.excludedTools).toContain('update_session_information');
+  await kiroEph.close();
+
+  // 2. CodeBuddy
+  const cbSpec = await setup('codebuddy');
+  const cbTuned = await driver.start({
+    ...cbSpec,
+    kind: 'delegate',
+    unattended: true,
+    resources: {
+      ...cbSpec.resources,
+      tools: { unattended: true },
+      tuning: {
+        deny: ['WebFetch', 'Skill'],
+        allow: [
+          'ImageGen',
+          'Agent', 'Task', 'TeamCreate', 'TeamDelete', 'SendMessage', 'ListAgents', 'Workflow',
+          'AskUserQuestion', 'EnterPlanMode', 'ExitPlanMode', 'Skill', 'REPL',
+        ],
+      },
+    },
+  }, emit);
+  const cbSettingsPath = f.child.args[f.child.args.indexOf('--settings') + 1];
+  const cbSettings = JSON.parse(readFileSync(cbSettingsPath, 'utf8')) as { permissions: { deny: string[] } };
+  expect(cbSettings.permissions.deny).toContain('WebFetch');
+  expect(cbSettings.permissions.deny).not.toContain('ImageGen');
+  for (const locked of ['Agent', 'Task', 'TeamCreate', 'TeamDelete', 'SendMessage', 'ListAgents', 'Workflow', 'AskUserQuestion', 'EnterPlanMode', 'ExitPlanMode', 'Skill', 'REPL']) {
+    expect(cbSettings.permissions.deny, `codebuddy 底线 ${locked}`).toContain(locked);
+  }
+  await cbTuned.close();
+
+  // CodeBuddy 主会话忽略 tuning
+  const cbChat = await driver.start({
+    ...cbSpec,
+    sessionId: 'cb-chat',
+    kind: 'chat',
+    resources: { ...cbSpec.resources, tuning: { deny: ['WebFetch'], allow: ['ImageGen'] } },
+  }, emit);
+  const cbChatPath = f.child.args[f.child.args.indexOf('--settings') + 1];
+  const cbChatSettings = JSON.parse(readFileSync(cbChatPath, 'utf8')) as { permissions: { deny: string[] } };
+  expect(cbChatSettings.permissions.deny).toContain('ImageGen');
+  expect(cbChatSettings.permissions.deny).not.toContain('WebFetch');
+  await cbChat.close();
+
+  // 3. DSH
+  const dshSpec = await setup('dsh');
+  const dshTuned = await driver.start({
+    ...dshSpec,
+    kind: 'delegate',
+    unattended: true,
+    resources: {
+      ...dshSpec.resources,
+      tools: { unattended: true },
+      tuning: {
+        deny: ['tool-web'],
+        allow: [
+          'tool-todo',
+          'subagent', 'agent-team', 'tool-agent-team', 'tool-subagent', 'workflow-ptc',
+          'plan-mode', 'user-questions', 'upstream-skills',
+        ],
+      },
+    },
+  }, emit);
+  const dshPatchPath = f.child.args[f.child.args.indexOf('--patch') + 1];
+  const dshPatch = JSON.parse(readFileSync(dshPatchPath, 'utf8')) as Array<{ id?: string; disabled?: boolean }>;
+  const dshDisabled = dshPatch.filter(p => p.disabled).map(p => p.id);
+  expect(dshDisabled).toContain('tool-web');
+  expect(dshDisabled).not.toContain('tool-todo');
+  for (const locked of ['subagent', 'agent-team', 'tool-agent-team', 'tool-subagent', 'workflow-ptc', 'plan-mode', 'user-questions', 'upstream-skills']) {
+    expect(dshDisabled, `dsh 底线 ${locked}`).toContain(locked);
+  }
+  await dshTuned.close();
+
+  // DSH 主会话忽略 tuning
+  const dshChat = await driver.start({
+    ...dshSpec,
+    sessionId: 'dsh-chat',
+    kind: 'chat',
+    resources: { ...dshSpec.resources, tuning: { deny: ['tool-web'], allow: ['tool-todo'] } },
+  }, emit);
+  const dshChatPatch = JSON.parse(readFileSync(f.child.args[f.child.args.indexOf('--patch') + 1], 'utf8')) as Array<{ id?: string; disabled?: boolean }>;
+  const dshChatDisabled = dshChatPatch.filter(p => p.disabled).map(p => p.id);
+  expect(dshChatDisabled).toContain('tool-todo');
+  expect(dshChatDisabled).not.toContain('tool-web');
+  await dshChat.close();
+});

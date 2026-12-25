@@ -113,14 +113,15 @@ export class AcpSession extends Session {
       await this.bridge.listen();
       this.bridge.shape = (params, signal) => this.shape(params, signal, shaping);
     }
+    const tuning = s.kind === 'delegate' && !s.ephemeral ? s.resources.tuning : undefined;
     if (this.type === 'codebuddy') {
-      args = await codeBuddyArgs(this.dir, s.resources.tools, text, shaping ? await resultHook(this.dir, this.bridge.pipe) : undefined);
+      args = await codeBuddyArgs(this.dir, s.resources.tools, text, shaping ? await resultHook(this.dir, this.bridge.pipe) : undefined, tuning);
       const g = await this.ctx.host.call('accountGeneration', {}, { sessionId: s.sessionId }).catch(() => null);
       this.accountGeneration = typeof g === 'number' && Number.isInteger(g) ? g : undefined;
     } else if (this.type === 'dsh') {
       await mkdir(path.join(s.account.home, 'agents'), { recursive: true, mode: 0o700 });
       args = await patchArgs(s.account.home, this.dir, s.resources.tools, text, compact,
-        plugin ? { pipe: this.bridge.pipe, shaping } : undefined);
+        plugin ? { pipe: this.bridge.pipe, shaping } : undefined, tuning);
       if (compact) this.temporary = args.at(-1);
     } else {
       await mkdir(s.account.home, { recursive: true, mode: 0o700 });

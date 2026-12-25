@@ -12,7 +12,7 @@ import { withOpenSignal } from '../runtime/openSignal.js';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import type { MigrateOptions, MigrateResult } from '../../delegate/migrate/index.js';
 import {
-  DELEGATE_EFFORTS, EFFORTS, PRIMARY_MODELS, hasModelMapping, isDelegateBackendId, tunedDenyList,
+  DELEGATE_EFFORTS, EFFORTS, PRIMARY_MODELS, hasModelMapping, isDelegateBackendId, isTunableDelegateBackend, tunedDenyList,
   type CachePoint,
   type ConfigureSession,
   type DelegateEffort,
@@ -1362,13 +1362,23 @@ export class GenericDelegateBackend implements DelegateBackend {
         ...(readOnly ? { readOnly: true } : reuse ? { readOnly: false } : {}),
       };
     }
-    return restrictedResources(
+    const base = restrictedResources(
       syncedMcpPolicy(o.mcpServers),
       readOnly,
       o.tools ? [...o.tools] : undefined,
       o.disallowedTools ? [...o.disallowedTools] : undefined,
       reuse,
     );
+    if (!isTunableDelegateBackend(this.id)) return base;
+    const raw = getDelegateTuning();
+    const deny = raw.extraDenied[this.id];
+    const allow = raw.allowed[this.id];
+    if (!deny?.length && !allow?.length) return base;
+    const tuning = {
+      ...(deny?.length ? { deny: [...deny] } : {}),
+      ...(allow?.length ? { allow: [...allow] } : {}),
+    };
+    return { ...base, tuning };
   }
 
   private readonly workers = new Map<DelegateLaunch, Set<() => void>>();

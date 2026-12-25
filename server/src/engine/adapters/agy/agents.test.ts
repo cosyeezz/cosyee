@@ -160,4 +160,56 @@ describe('Agy 自定义 Agent 白名单', () => {
     await expect(agyMcpServers({ fetch }, resources({ only: ['mcp__demo__tool_a'] }, [demo])))
       .rejects.toMatchObject({ code: 'UNSUPPORTED', message: expect.stringContaining('仅支持按服务移除') });
   });
+
+  it('delegateTuning 影响 Agy 委派工具白名单，主会话/纯文本不受影响，安全底线不可放开', () => {
+    const tuned = agyAgentTools({
+      kind: 'delegate',
+      unattended: true,
+      ephemeral: false,
+      resources: {
+        ...resources({ unattended: true }),
+        tuning: {
+          deny: ['search_web'],
+          allow: [
+            'schedule',
+            'invoke_subagent', 'define_subagent', 'manage_subagents', 'swarm', 'run_workflow', 'send_message',
+            'ask_question', 'enter_plan_mode', 'exit_plan_mode', 'unknown_tool',
+          ],
+        },
+      },
+    });
+    expect(tuned).toContain('schedule');
+    expect(tuned).not.toContain('search_web');
+    // 安全底线：原生子代理、宿主封禁、无人值守 ask/plan、未知工具绝不进入白名单
+    for (const bad of ['invoke_subagent', 'define_subagent', 'manage_subagents', 'swarm', 'run_workflow', 'send_message', 'ask_question', 'enter_plan_mode', 'exit_plan_mode', 'unknown_tool']) {
+      expect(tuned, `agy 底线 ${bad}`).not.toContain(bad);
+    }
+
+    // 主会话（chat）不受 tuning 影响
+    const chat = agyAgentTools({
+      kind: 'chat',
+      unattended: false,
+      ephemeral: false,
+      resources: { ...resources(), tuning: { deny: ['search_web'], allow: ['schedule'] } },
+    });
+    expect(chat).toContain('search_web');
+
+    // 纯文本（ephemeral / only: []）不受 tuning 影响
+    const eph = agyAgentTools({
+      kind: 'delegate',
+      unattended: true,
+      ephemeral: true,
+      resources: { ...resources({ only: [], unattended: true }), tuning: { allow: ['read_file', 'schedule'] } },
+    });
+    expect(eph).toEqual([]);
+
+    // 只读/受限白名单（only: ['read_file']）不能被 tuning.allow 突破
+    const onlyRead = agyAgentTools({
+      kind: 'delegate',
+      unattended: true,
+      ephemeral: false,
+      resources: { ...resources({ only: ['read_file'], unattended: true }), tuning: { allow: ['write_file', 'schedule'] } },
+    });
+    expect(onlyRead).toEqual(['read_file']);
+  });
 });

@@ -12,6 +12,8 @@ export const AGENT = 'cosyee-delegate';
 const COMPACT_PERCENT = 80;
 const excluded = ['invoke_sub_agent', 'delegate', 'run_workflow', 'subagent_*', 'update_session_information',
   'ask_user_question', 'enter_plan_mode', 'exit_plan_mode', 'skill'];
+/** 仅允许放开 tuningView 中非原生子代理项；原生子代理与无人值守 ask/plan 不可放开 */
+const TUNABLE_EXCLUDED = new Set(['update_session_information']);
 
 function promptFile(home: string, sid: string) {
   return path.join(home, 'cosyee-session-prompts', safeName(sid) + '.txt');
@@ -35,13 +37,17 @@ export async function kiroMeta(s: DriverStart) {
   if (p.only?.some(id => !bridgeTool(id)) ||
     p.disableCategories?.some(c => !['agent', 'ask', 'plan'].includes(c)) && !p.only)
     throw fault('UNSUPPORTED', '无法验证 Kiro CLI 原生工具的白名单或类别过滤');
+  const tuning = s.kind === 'delegate' && !s.ephemeral ? s.resources.tuning : undefined;
+  const allow = new Set((tuning?.allow ?? []).filter(n => TUNABLE_EXCLUDED.has(n) && !isLockedTool(n, 'kirocli')));
+  const baseExcluded = excluded.filter(n => !allow.has(n));
+  const extraExcluded = [...(p.disable ?? []), ...(tuning?.deny ?? [])]
+    .filter(n => !bridgeTool(n) && !isLockedTool(n, 'kirocli'));
   // 主会话不列技能：CLI 是否另外加载自带技能还没有定论。
   const own = s.kind === 'chat' ? { ...s, resources: { ...s.resources, skills: [] } } : s;
   return { kiro: {
     modeId: AGENT,
     customAgents: [{ id: AGENT, description: 'Cosyee', prompt: systemText(own), model: 'auto',
-      tools: p.only ? [] : '*', excludedTools: [...excluded, ...p.disable?.filter(n =>
-        !bridgeTool(n) && !isLockedTool(n, 'kirocli')) ?? []] }],
+      tools: p.only ? [] : '*', excludedTools: [...new Set([...baseExcluded, ...extraExcluded])] }],
     settings: { compaction: { enabled: true, autoCompactionThreshold: COMPACT_PERCENT } },
   } };
 }
