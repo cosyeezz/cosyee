@@ -63,7 +63,6 @@ import { setKiroCliAuth } from './delegate/kirocliAcp.js';
 import { KiroCli } from './delegate/kirocliCli.js';
 import { KirocliAccountSource } from './accounts/kirocli-env.js';
 import { KiroTokenSource } from './kiro/accessToken.js';
-import { DshBackend, dshAcpFlavor } from './delegate/dshAcp.js';
 import { dshNodeError } from './delegate/dsh.js';
 import { MIN_CODEX_VERSION, versionLess } from './delegate/codexProtocol.js';
 import { DshCli } from './delegate/dshCli.js';
@@ -535,10 +534,6 @@ async function assembleServer(
     const current = accountsOpen() && agyAccounts?.captureAccount(id);
     return () => accountsOpen() && !!current && current();
   };
-  const captureDsh = (id: string) => {
-    const current = accountsOpen() && dshAccounts?.captureAccount(id);
-    return () => accountsOpen() && !!current && current();
-  };
   const agyGeneration = (id: string) => executionGeneration('agy', id);
   const codebuddyGeneration = (id: string) => executionGeneration('codebuddy', id);
   const codexGeneration = (id: string) => executionGeneration('codex', id);
@@ -643,24 +638,11 @@ async function assembleServer(
       isAccountLoggedIn: (id) => codebuddyAccounts?.loggedIn(id) ?? null,
     },
   });
-  const dshPool = new AcpPool({
-    flavor: dshAcpFlavor,
-    executionGeneration: id => executionGeneration('dsh', id),
-    captureAccount: captureDsh,
-    activeAccountId: () => dshAccounts?.activeId() ?? '',
-    heldAccountIds: () => heldAccountsFor('dsh'),
-    // 跑完一轮余额就变了：标记过期；距上次轮末查询满 3 分钟才后台重读
-    onRunFinished: (id) => {
-      dshAccounts?.refreshAfterRun(id);
-    },
-  });
-  const onExitDshPool = () => dshPool.dispose(true);
-  process.once('exit', onExitDshPool);
   let notifyDshChanged: () => void = () => {};
   // 复用 DshCli 在组件探测/更新时已有的 Node 校验，不为账号展示另跑 node --version。
   let dshNodeReason: string | null = null;
   const dshCli = new DshCli({
-    pool: dshPool,
+    pool: engineCliPool(() => engineRuntime(), 'dsh'),
     nodeError: (bin, env) => {
       if (accountsOpen()) dshNodeReason = null;
       const reason = dshNodeError(bin, env);
@@ -669,15 +651,6 @@ async function assembleServer(
     },
     onUpdated: () => { syncCli?.('dsh'); notifyDshChanged(); },
     onChanged: () => notifyDshChanged(),
-  });
-  const dshBackend = new DshBackend({
-    pool: dshPool,
-    accounts: {
-      activeAccount: () => dshAccounts?.activeAccount() ?? null,
-      accountFor: (id) => dshAccounts?.accountFor(id) ?? null,
-      isLoggedIn: () => dshAccounts?.activeLoggedIn() ?? null,
-      isAccountLoggedIn: (id) => dshAccounts?.loggedIn(id) ?? null,
-    },
   });
   // Kiro CLI：账号就是 Kiro 账号，令牌从 kiro.rs 里同一份凭据取
   let notifyKirocliChanged: () => void = () => {};
@@ -1979,7 +1952,7 @@ async function assembleServer(
   };
   // 常驻占用以 Manager 的实际 runner（含替换中未退出的进程）为准。
   const acpPools = {
-    agy: [acpPool], codebuddy: [codebuddyPool], dsh: [dshPool],
+    agy: [acpPool], codebuddy: [codebuddyPool],
   };
   const codexPools = [codexPool];
   const dualRunning = (type: string, id?: string) => dual.opened?.running(type, id) ?? 0;
@@ -2007,7 +1980,7 @@ async function assembleServer(
     const main = mainCount(family, id);
     if (family === 'pi') return main + (piAccounts?.running(id) ?? 0) + dualBusy('pi', id);
     if (family === 'codex') return codexPools.reduce((n, pool) => n + pool.runningCount(id), main) + dualBusy('codex', id);
-    if (family === 'claude') return main + claudeDelegates(id);
+    if (family === 'claude' || family === 'dsh') return main + familyDelegates(family, id);
     return acpPools[family].reduce((n, pool) => n + pool.runningCount(id),
       main + familyDelegates(family, id));
   };
@@ -2018,7 +1991,7 @@ async function assembleServer(
     if (dualRunning(family, id) > 0 || (family === 'claude' && dualRunning('kirocli', id) > 0)) return true;
     if (family === 'pi') return !!piAccounts?.running(id);
     if (family === 'codex') return codexPools.some(pool => pool.stats(id).processes > 0);
-    if (family === 'claude') return claudeDelegates(id) > 0;
+    if (family === 'claude' || family === 'dsh') return familyDelegates(family, id) > 0;
     return acpPools[family].some(pool => pool.runningCount(id) > 0 || pool.hasAccountProcess(id))
       || familyDelegates(family, id) > 0;
   };
@@ -2424,10 +2397,9 @@ async function assembleServer(
     loginBlocked: loginBlocked('dsh'),
     running: (id) => running({ family: 'dsh', id }),
     ...externalOccupancy('dsh'),
-    stopAccount: (id, force) => dualStop('dsh', id, force) && acpPools.dsh.every(pool => pool.stopAccount(id, force)),
+    stopAccount: (id, force) => dualStop('dsh', id, force),
     resetAccount: (id) => {
       dual.opened?.reset('dsh', id);
-      acpPools.dsh.forEach(pool => pool.resetAccount(id));
     },
     onChanged: () => { notifyProjection?.(['dsh']); notifyDshChanged(); },
   });
@@ -2747,13 +2719,13 @@ async function assembleServer(
   // 仅退役目标后端的已有进程，忙任务完成后再退出。
   const retireBackend = (id: DelegateBackendId) => {
     dual.opened?.retire(id);
-    if (id === 'pi' || id === 'kirocli') return;
+    if (id === 'pi' || id === 'kirocli' || id === 'dsh') return;
     if (id === 'claude') return claudeBackend.retireAll();
     if (id === 'codex') {
       for (const pool of codexPools) pool.retireAll();
       return;
     }
-    ({ agy: acpPool, codebuddy: codebuddyPool, dsh: dshPool })[id].retireAll();
+    ({ agy: acpPool, codebuddy: codebuddyPool })[id].retireAll();
   };
   const unsubscribeBackendProxy = onProxyRuntimeChange((next, prev) => {
     for (const id of new Set([...next.directBackends, ...prev.directBackends])) {
@@ -3425,8 +3397,6 @@ async function assembleServer(
       const codexClosed = codexPool.close();
       process.off('exit', onExitCodeBuddyPool);
       codebuddyPool.dispose();
-      process.off('exit', onExitDshPool);
-      dshPool.dispose();
       translate.dispose();
       let closeTimer: NodeJS.Timeout | undefined;
       try {

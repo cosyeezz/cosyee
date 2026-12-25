@@ -1,4 +1,4 @@
-// DeepSeek Harness（dsh --profile acp）的 ACP flavor 与 DshBackend。
+// DeepSeek Harness（dsh --profile acp）的 ACP flavor。
 // 和 agy 的差别：
 // - 可执行文件是 node 脚本（lib/bin.js）：spawnCommand 换成 `node bin.js`；
 // - 权限模式只能用环境变量 DSH_PERMISSION_MODE 设：一律 danger-full-access，权限请求全部放行（子代理不做工具权限拦截）；
@@ -9,7 +9,7 @@ import { proxyPending, waitProxyReady, assertProxyReady } from '../proxy/runtime
 import { type ChildProcess, spawn as nodeSpawn } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
-import type { DelegateEffort, DelegateModel, DelegateModelList, SubagentAvailability } from '@cosyee/shared';
+import type { DelegateEffort, DelegateModel } from '@cosyee/shared';
 import { dshAccountArgs, dshAccountEnv } from '../accounts/dsh-env.js';
 import { readDshAccountMeta } from '../accounts/dsh-status.js';
 import { killTree } from '../claude/bin.js';
@@ -17,9 +17,9 @@ import { delegateEnv, delegateMeta } from '../proxy/env.js';
 import { formatSpawnCmd, recordChild } from '../childRegistry.js';
 import { dshAccountsRoot } from '../paths.js';
 import type { Json } from '../transcript.js';
-import { AcpBackend, AcpPool, AcpRpcError, defaultPermissionResult, type AcpCompactContext, type AcpFlavor } from './acpPool.js';
-import { type AcpAccountRef, type AcpAccountSource } from './parse/acp.js';
-import { BackendError, type BackendCompactResult, type BackendResult, type BackendRunOptions } from './backend.js';
+import { AcpRpcError, defaultPermissionResult, type AcpCompactContext, type AcpFlavor } from './acpPool.js';
+import { type AcpAccountRef } from './parse/acp.js';
+import { BackendError, type BackendCompactResult } from './backend.js';
 import { RpcError } from './codexProtocol.js';
 import { DSH_NOT_LOGGED_IN, resolveDsh, resolveDshNodeDetailed } from './dsh.js';
 import { computeDshCompactRatios, dshEffectiveContextWindow, writeDshCompactPatch } from './dshPatch.js';
@@ -532,79 +532,3 @@ export const dshAcpFlavor: AcpFlavor = {
 
   compactSession: (ctx) => compactDshSession(ctx),
 };
-
-let shared: AcpPool | null = null;
-
-/** 服务端共享的 dsh AcpPool 单例 */
-export function sharedDshPool(): AcpPool {
-  if (!shared) {
-    const pool = new AcpPool({ flavor: dshAcpFlavor });
-    process.once('exit', () => pool.dispose(true));
-    shared = pool;
-  }
-  return shared;
-}
-
-export interface DshBackendOptions {
-  pool?: AcpPool;
-  /** 测试用：固定 bin.js 路径（null = 不可用） */
-  binPath?: string | null;
-  resolve?: () => string | null;
-  accounts?: AcpAccountSource;
-  /** Node.js 版本检查（不够返回提示）；测试可替换 */
-  nodeError?: (binJs: string) => string | null;
-}
-
-export class DshBackend extends AcpBackend {
-  private readonly nodeErrorFn: (binJs: string) => string | null;
-
-  constructor(opts: DshBackendOptions = {}) {
-    super({
-      flavor: dshAcpFlavor,
-      pool: opts.pool ?? sharedDshPool(),
-      binPath: opts.binPath,
-      resolve: opts.resolve,
-      accounts: opts.accounts,
-    });
-    this.nodeErrorFn = opts.nodeError ?? ((bin) => resolveDshNodeDetailed(bin).error);
-  }
-
-  /** 装了 dsh 但 Node.js 版本不够：和没装一样不可用，原因写清楚 */
-  private nodeProblem(): string | null {
-    const bin = this.getPath();
-    return bin ? this.nodeErrorFn(bin) : null;
-  }
-
-  override availability(): SubagentAvailability {
-    const err = this.nodeProblem();
-    return err ? { ok: false, reason: err } : super.availability();
-  }
-
-  override accountAvailability(accountId: string): SubagentAvailability {
-    const err = this.nodeProblem();
-    return err ? { ok: false, reason: err } : super.accountAvailability(accountId);
-  }
-
-  override async models(o: { cwd: string; refresh?: boolean; accountId?: string }): Promise<DelegateModelList> {
-    const err = this.nodeProblem();
-    if (err) throw new Error(err);
-    return super.models(o);
-  }
-
-  override async run(o: BackendRunOptions): Promise<BackendResult> {
-    const err = this.nodeProblem();
-    if (err) throw new Error(err);
-    return super.run(o);
-  }
-
-  override prewarm(cwd: string, accountId?: string): void {
-    if (this.nodeProblem()) return;
-    super.prewarm(cwd, accountId);
-  }
-}
-
-let sharedBackend: DshBackend | null = null;
-
-export function sharedDshBackend(): DshBackend {
-  return (sharedBackend ??= new DshBackend());
-}

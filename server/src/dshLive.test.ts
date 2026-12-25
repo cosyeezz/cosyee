@@ -1,4 +1,4 @@
-// DeepSeek Harness 真机冒烟（COSYEE_DSH_LIVE=1 才跑）：在临时账号目录里用 API Key 登录，起真实的 dsh acp 进程跑委派：
+// DeepSeek Harness 真机冒烟（COSYEE_DSH_LIVE=1 才跑）：在临时账号目录里用 API Key 登录，通过新引擎起真实的 dsh acp 进程跑委派：
 // 流式回答 + 用量（会话日志精确用量）、只读拦截写文件、可写能写、续接保留上下文、取消后会话可继续。
 // - COSYEE_DSH_LIVE_KEY：真实 DeepSeek API Key（走官方 API，会产生少量费用）；
 // - 或 COSYEE_DSH_LIVE_BASE_URL：自定义 Base URL（如本机 Anthropic SSE 假服务），key 随意。
@@ -8,9 +8,13 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { CodexAccounts } from './accounts/codex.js';
 import { DshAccounts } from './accounts/dsh.js';
-import { AcpPool } from './delegate/acpPool.js';
-import { DshBackend, dshAcpFlavor } from './delegate/dshAcp.js';
+import { Accounts } from './accounts/index.js';
+import type { DelegateBackend } from './delegate/backend.js';
+import { createAppTools } from './engine/host/appTools.js';
+import { createLocalDualRuntime, type LocalDualRuntime } from './engine/host/assemble.js';
+import { bindLocalDelegates, holdLocalDelegates } from './engine/host/bindLocalDelegates.js';
 import { StateStore } from './workspaces.js';
 
 const live = process.env.COSYEE_DSH_LIVE === '1';
@@ -20,34 +24,46 @@ const MODEL = process.env.COSYEE_DSH_LIVE_MODEL || 'deepseek-v4-flash';
 
 describe.skipIf(!live)('DeepSeek Harness 真机冒烟（COSYEE_DSH_LIVE=1）', () => {
   let tmp = '';
+  let store: StateStore;
+  let claudeAccounts: Accounts;
+  let codexAccounts: CodexAccounts;
   let acc: DshAccounts;
-  let pool: AcpPool;
-  let be: DshBackend;
+  let runtime: LocalDualRuntime;
+  let unbind: (() => void) | null = null;
+  let be: DelegateBackend;
   let accountId = '';
   const savedRoot = process.env.COSYEE_DSH_ACCOUNTS_DIR;
 
   beforeAll(async () => {
     tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'cosyee-dsh-live-'));
     process.env.COSYEE_DSH_ACCOUNTS_DIR = path.join(tmp, 'accs');
-    const store = new StateStore(path.join(tmp, 'state.json'));
+    store = new StateStore(path.join(tmp, 'state.json'));
+    claudeAccounts = new Accounts({ store, running: () => 0, stop: async () => {}, onChanged: () => {} });
+    claudeAccounts.init();
+    codexAccounts = new CodexAccounts({ store, resolveCodex: () => null });
+    codexAccounts.init();
     acc = new DshAccounts({ store });
     const l = await acc.startLogin({ method: 'apiKey', apiKey: KEY, ...(BASE ? { baseUrl: BASE } : {}) });
     accountId = l.accountId!;
-    pool = new AcpPool({ flavor: dshAcpFlavor, activeAccountId: () => acc.activeId() ?? '' });
-    be = new DshBackend({
-      pool,
-      accounts: {
-        activeAccount: () => acc.activeAccount(),
-        accountFor: (id) => acc.accountFor(id),
-        isLoggedIn: () => acc.activeLoggedIn(),
-        isAccountLoggedIn: (id) => acc.loggedIn(id),
-      },
+    runtime = createLocalDualRuntime({
+      accounts: claudeAccounts,
+      codexAccounts,
+      createAppTools,
+      database: path.join(tmp, 'engine.sqlite'),
+      dsh: { accounts: acc },
     });
+    const table = holdLocalDelegates({}, 'init');
+    unbind = await bindLocalDelegates(runtime.registry, table);
+    be = table.dsh;
   }, 60_000);
 
   afterAll(async () => {
-    pool?.dispose(true);
+    unbind?.();
+    await runtime?.dispose();
     acc?.dispose();
+    claudeAccounts?.dispose();
+    codexAccounts?.dispose();
+    store?.closeAccounts();
     if (savedRoot === undefined) delete process.env.COSYEE_DSH_ACCOUNTS_DIR;
     else process.env.COSYEE_DSH_ACCOUNTS_DIR = savedRoot;
     for (let i = 0; i < 20; i++) {
@@ -72,10 +88,10 @@ describe.skipIf(!live)('DeepSeek Harness 真机冒烟（COSYEE_DSH_LIVE=1）', (
     const entry = acc.list().list[0]!;
     console.log('LIVE account', JSON.stringify({ loggedIn: entry.loggedIn, baseUrl: entry.baseUrl, hasQuota: !!entry.quota }));
     expect(entry.loggedIn).toBe(true);
-    expect(be.availability()).toEqual({ ok: true });
+    expect(be.availability?.()).toEqual({ ok: true });
 
     const dir = newDir();
-    const ml = await be.models({ cwd: dir });
+    const ml = await be.models!({ cwd: dir });
     console.log('LIVE models', ml.models.map((m) => `${m.value}[${m.efforts?.join('/')}]`).join(','));
     expect(ml.models.some((m) => m.value === MODEL)).toBe(true);
 

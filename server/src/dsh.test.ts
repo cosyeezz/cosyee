@@ -28,7 +28,6 @@ import { AcpRpcError } from './delegate/acp.js';
 import { compareDshVersion, DshCli, isDshVersion } from './delegate/dshCli.js';
 import { dshNodeError, dshNodeProbeStats, nodeVersionOk, parseNodeVersion, readDshVersion, resetDshNodeCache, resolveDshInfo, resolveDshNode, resolveDshNodeDetailed } from './delegate/dsh.js';
 import {
-  DshBackend,
   dshAcpFlavor,
   dshEffortOf,
   dshModelList,
@@ -343,9 +342,7 @@ describe('dsh 定位', () => {
         expect(bad.error).toBe('DeepSeek Harness 需要 Node.js >=99.0.0 以上，本机是 24.24.0');
         expect(bad.error).not.toContain(home);
         expect(() => dshAcpFlavor.spawnCommand!(bin, [])).toThrow(/需要 Node\.js >=99\.0\.0 以上/);
-        const backend = new DshBackend({ binPath: bin, nodeError: () => dshNodeError(bin, process.env, 'linux') });
-        expect(backend.availability().ok).toBe(false);
-        expect(backend.availability().reason).toBe('DeepSeek Harness 需要 Node.js >=99.0.0 以上，本机是 24.24.0');
+        expect(dshNodeError(bin, process.env, 'linux')).toBe('DeepSeek Harness 需要 Node.js >=99.0.0 以上，本机是 24.24.0');
       } finally {
         if (savedHome === undefined) delete process.env.COSYEE_HOME;
         else process.env.COSYEE_HOME = savedHome;
