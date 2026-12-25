@@ -434,7 +434,9 @@ it('assemble directory 按账号位置解析站点：虚拟机/未选网 Agy、�
   };
   const piAdapter = createPiAdapter({
     machine: 'local',
-    accounts: () => [{ id: 'pi-vm-1', label: 'Pi VM', home: piVmDir, state: 'ready' }],
+    accounts: async () => [{ id: 'pi-vm-1', label: 'Pi VM', home: piVmDir, state: 'ready' }],
+    install: async () => ({ kind: 'npm', package: 'pi', bin: 'pi', version: '1.0.0' }),
+    quota: async () => null,
   });
   const kiroList = [
     { id: 'kiro-vm-1', dir: kiroVmDir, label: 'Kiro VM' },
@@ -477,8 +479,8 @@ it('assemble directory 按账号位置解析站点：虚拟机/未选网 Agy、�
         open: async () => { throw new Error('unused in directory test'); },
       },
       bindings: {
-        namespaceOf: (ref) => nsMap[`${ref.type}:${ref.accountId}`] ?? null,
-        info: (ref) => ref.accountId === 'agy-nonet-1'
+        namespaceOf: (ref: { type: string; accountId: string }) => nsMap[`${ref.type}:${ref.accountId}`] ?? null,
+        info: (ref: { type: string; accountId: string }) => ref.accountId === 'agy-nonet-1'
           ? { mode: 'proxy', placement: 'vm', state: 'blocked', reason: '请先为账号选择网络' }
           : nsMap[`${ref.type}:${ref.accountId}`] === null
             ? { mode: 'direct', placement: 'host', state: 'ok' }
@@ -512,19 +514,19 @@ it('assemble directory 按账号位置解析站点：虚拟机/未选网 Agy、�
 
   // 1. 虚拟机 Agy 账号不应报「这个账号只能在虚拟机里使用」
   const sVm = await local.open(makeCtx('agy', 'agy-vm-1', agyVmDir, 's-agy-vm') as never);
-  expect(sVm.record.account.accountId).toBe('agy-vm-1');
+  expect((await sVm.info()).account.accountId).toBe('agy-vm-1');
   // 2. 没选网络的虚拟机 Agy 账号不应报「这个账号只能在虚拟机里使用」，应进入网络检查并报「请先为账号选择网络」
   await expect(local.open(makeCtx('agy', 'agy-nonet-1', agyNoNetDir, 's-agy-nonet') as never))
     .rejects.toMatchObject({ message: '请先为账号选择网络' });
   // 3. 同一实例里本机 Agy 账号照常可用
   const sHost = await local.open(makeCtx('agy', 'agy-host-1', agyHostDir, 's-agy-host') as never);
-  expect(sHost.record.account.accountId).toBe('agy-host-1');
+  expect((await sHost.info()).account.accountId).toBe('agy-host-1');
   // 4. 虚拟机 Pi 账号按 sandbox 挂载还原宿主目录
   const sPi = await local.open(makeCtx('pi', 'pi-vm-1', piVmDir, 's-pi-vm') as never);
-  expect(sPi.record.account.accountId).toBe('pi-vm-1');
+  expect((await sPi.info()).account.accountId).toBe('pi-vm-1');
   // 5. KiroCLI 按每账号位置解析，即使 routing.sandbox 存在，虚拟机与本机账号也能同时共存
   const sKiroVm = await local.open(makeCtx('kirocli', 'kiro-vm-1', kiroVmDir, 's-kiro-vm') as never);
-  expect(sKiroVm.record.account.accountId).toBe('kiro-vm-1');
+  expect((await sKiroVm.info()).account.accountId).toBe('kiro-vm-1');
   const sKiroHost = await local.open(makeCtx('kirocli', 'kiro-host-1', kiroHostDir, 's-kiro-host') as never);
-  expect(sKiroHost.record.account.accountId).toBe('kiro-host-1');
+  expect((await sKiroHost.info()).account.accountId).toBe('kiro-host-1');
 });

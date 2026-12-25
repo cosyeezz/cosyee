@@ -47,6 +47,7 @@ paths:
 
 ## 踩坑
 
+- `assemble.ts` 的 `directory()` 按账号经 `registry.placement.resolve(ref).mode === 'vm'` 决定取 `'sandbox'` 还是 `'host'` 站点（`codebuddy` 固定 `'host'`），不依赖全局 `vmMode` 或 `!!routing?.sandbox`；对 Agy/Pi 误传 `'host'` 会让虚拟机账号直接报「只能在虚拟机里使用」，也会在未选网络时遮蔽「请先为账号选择网络」。
 - 模型别名和用户所选强度以带 revision 的配置事件为准，Claude 无序号的 `get_settings.applied` 只作展示。WS 配置在途时旧 PATCH 回执不能回写待发送配置；Manager 按会话创建时间区分重建后的序号，遗忘会话或清账号缓存时清除。
 
 - Claude 压缩后重建上下文时，按父会话号重读已送达未读的委派结果编号，保留运行中和恢复中清单；不重发通知、不注入正文，只有工具读到结尾才清除未读。其余引擎不新增此行为。
