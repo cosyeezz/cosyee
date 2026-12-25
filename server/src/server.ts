@@ -1138,7 +1138,8 @@ async function assembleServer(
       }, routing: placement.routing, piAdapter: localPi?.piAdapter ?? placement.piAdapter,
       watchClaudeAccounts(cb) { claudeListeners.add(cb); return () => { claudeListeners.delete(cb); }; },
       watchCodexAccounts(cb) { codexListeners.add(cb); return () => { codexListeners.delete(cb); }; },
-      onCodexRateLimits: (id, raw, generation) => { if (accountsOpen()) codexAccounts?.noteRateLimits(id, raw, generation); },
+      // 迟到或缺代次的限额不写进当前额度
+      onCodexRateLimits: (id, raw, generation) => { if (accountsOpen() && generation !== undefined) codexAccounts?.noteRateLimits(id, raw, generation); },
       onCodexProtocolChange: () => { syncCodexProtocol?.(); notifyCodexChanged(); },
       agy: agyAccounts ? {
         accounts: agyAccounts, watch: watchAdapter('agy'), guest: guests?.agyGuest,
