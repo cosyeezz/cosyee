@@ -89,7 +89,11 @@ for await (let line of createInterface({ input: process.stdin })) {
     send({ id, result: { models } });
   } else if (method === 'session/new') {
     sessionId = randomUUID();
-    send({ id, result: { sessionId, models } });
+    const initModels = process.env.FAKE_AGY_REJECT_CONFIG ? { currentModelId: 'gemini-4-hydrogen' } : models;
+    send({ id, result: { sessionId, models: initModels } });
+  } else if (method === 'session/set_config_option' && process.env.FAKE_AGY_REJECT_CONFIG) {
+    if (process.env.FAKE_AGY_REJECT_CONFIG === 'crash') process.exit(1);
+    send({ id, error: { code: -32602, message: process.env.FAKE_AGY_REJECT_CONFIG } });
   } else if (method === 'session/set_model' && params.modelId === 'unavailable') {
     send({ id, error: { code: -32602, message: 'Unknown model ID' } });
   } else if (method === 'session/fork') send({ id, result: { sessionId: 'forked' } });

@@ -1,6 +1,8 @@
 import { mkdir, readFile, readdir, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { expect, it, vi } from 'vitest';
+import { fault } from '../../contract.js';
+import { StartAttempt } from '../../runtime/startAttempt.js';
 import { runEngineConformance } from '../../conformance/suite.js';
 import { scripted } from '../codex/common/conformance.js';
 
@@ -742,4 +744,57 @@ it('额度恢复时长按时分秒合计', () => {
   const from = Date.now();
   const left = responseError('⚠ Individual quota reached. Resets in 2h46m50s.')!.error.retryAt! - from;
   expect(Math.round(left / 1000)).toBe(2 * 3600 + 46 * 60 + 50);
+});
+
+it('启动阶段 sync RPC 返回错误时不发 exit 事件，保留真实脱敏错误并清理进程与日志', async () => {
+  const f = await fixture('agy');
+  const origSpawn = f.ctx.spawn;
+  // 模拟真实 stop/日志清理晚于子进程 exited 回调收尾的竞态窗口
+  f.ctx.spawn = (command, args, o) => {
+    const proc = origSpawn(command, args, o);
+    return {
+      ...proc,
+      async stop(opts) {
+        await proc.stop(opts);
+        await new Promise(resolve => setTimeout(resolve, 50));
+      },
+    };
+  };
+  const attempt = new StartAttempt();
+  const raw = 'Thinking level "low" is not offered for model "Gemini 3.1 Pro" sk-secret-123 https://api.example.test user@example.test /home/secret';
+  const err = await attempt.run(
+    emit => f.driver.start({
+      ...f.spec,
+      account: { ...f.spec.account, env: { FAKE_AGY_REJECT_CONFIG: raw } },
+    }, emit),
+    event => {
+      f.events.push(event);
+      if (event.kind === 'exit') attempt.cancel(fault('ENGINE_UNAVAILABLE', '引擎启动时退出'));
+    },
+  ).then(() => null, e => e);
+  expect(err).toMatchObject({ code: 'MODEL_UNAVAILABLE', message: '当前模型不可用' });
+  expect(err.message).not.toMatch(/sk-secret|api\.example|user@example|\/home\/secret|Thinking level/);
+  expect(f.events.filter(e => e.kind === 'exit')).toEqual([]);
+  await expect.poll(() => f.processes.size).toBe(0);
+  expect(await readdir(path.join(f.spec.account.home, 'log'))).toEqual([]);
+  expect(await readdir(path.join(f.spec.cwd, 'config', 'cosyee-main-hooks'))).toEqual([]);
+});
+
+it('启动阶段 sync 期间进程自行崩溃时仍报退出错误并清理日志', async () => {
+  const f = await fixture('agy');
+  const attempt = new StartAttempt();
+  const err = await attempt.run(
+    emit => f.driver.start({
+      ...f.spec,
+      account: { ...f.spec.account, env: { FAKE_AGY_REJECT_CONFIG: 'crash' } },
+    }, emit),
+    event => {
+      f.events.push(event);
+      if (event.kind === 'exit') attempt.cancel(fault('ENGINE_UNAVAILABLE', '引擎启动时退出'));
+    },
+  ).then(() => null, e => e);
+  expect(err).toMatchObject({ code: 'ENGINE_UNAVAILABLE', message: expect.stringMatching(/引擎启动时退出|引擎进程已退出/) });
+  await expect.poll(() => f.processes.size).toBe(0);
+  expect(await readdir(path.join(f.spec.account.home, 'log'))).toEqual([]);
+  expect(await readdir(path.join(f.spec.cwd, 'config', 'cosyee-main-hooks'))).toEqual([]);
 });

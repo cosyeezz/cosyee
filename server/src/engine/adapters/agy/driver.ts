@@ -237,10 +237,12 @@ class AgySession extends Session {
       await this.track(id);
       rpc.listeners.set(id, this);
       this.watcher = guard.cleanup;
-      this.live = rpc;
       const lateError = guard.error ?? agyLogFault(rpc);
       if (lateError) throw lateError;
-      await this.sync(true);
+      await fallbackRace(this.sync(true), guard.promise);
+      const syncError = guard.error ?? agyLogFault(rpc);
+      if (syncError) throw syncError;
+      this.live = rpc;
       const pid = rpc.proc.pid;
       if (typeof pid === 'number' && Number.isInteger(pid) && pid > 0) {
         void this.ctx.host.call('procReady', { pid }).catch(() => {});
@@ -249,6 +251,8 @@ class AgySession extends Session {
       guard.cleanup();
       if (this.live === rpc) this.live = undefined;
       if (this.rpc === rpc) this.rpc = undefined;
+      // 主动停止启动失败的进程前先摘除监听，避免 rpc.fail 触发 gone/exit 盖住真实启动错误。
+      for (const [k, listener] of rpc.listeners) if (listener === this) rpc.listeners.delete(k);
       await rpc.stop().catch(() => {});
       await cleanupAgyLog(rpc);
       throw guard.error ?? e;
