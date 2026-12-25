@@ -178,3 +178,80 @@ it('环境变量通路：COSYEE_SESSION_ID 缺网关 URL 时主 hook fail-closed
     COSYEE_AGY_MAIN_HOOK: `http://127.0.0.1:1/${'c'.repeat(64)}`,
   })).toEqual({ decision: 'allow' });
 });
+
+it('桌面打包版 execPath 为 Cosyee.exe 时，prepare 写出 PATH 中的 node', async () => {
+  const root = mkdtempSync(path.join(tmpdir(), 'cosyee-agy-nodebin-'));
+  onTestFinished(() => rmSync(root, { recursive: true, force: true }));
+  const binDir = path.join(root, 'bin');
+  mkdirSync(binDir, { recursive: true });
+  const fakeNode = path.join(binDir, process.platform === 'win32' ? 'node.exe' : 'node');
+  writeFileSync(fakeNode, '');
+  const origExecPath = process.execPath;
+  const origPath = process.env.PATH;
+  const origPathWin = process.env.Path;
+  Object.defineProperty(process, 'execPath', { value: 'C:\\Program Files\\Cosyee\\Cosyee.exe', configurable: true });
+  process.env.PATH = binDir;
+  if ('Path' in process.env) process.env.Path = binDir;
+  try {
+    const home = path.join(root, 'a');
+    await prepare(home);
+    const hooks = JSON.parse(readFileSync(path.join(root, 'config', 'hooks.json'), 'utf8'));
+    const guardCmd = hooks['cosyee-delegate-tools'].PreToolUse[0].hooks[0].command as string;
+    const mainCmd = hooks.cosyeeMain.PreInvocation[0].command as string;
+    expect(guardCmd).toBe(`"${fakeNode}" ./cosyee-tool-guard.mjs`);
+    expect(mainCmd).toBe(`"${fakeNode}" ./cosyee-main.mjs`);
+  } finally {
+    Object.defineProperty(process, 'execPath', { value: origExecPath, configurable: true });
+    if (origPath === undefined) delete process.env.PATH; else process.env.PATH = origPath;
+    if (origPathWin === undefined) delete process.env.Path; else process.env.Path = origPathWin;
+  }
+});
+
+it('首次 prepare 并行清理崩溃残留登记：关端口与损坏的删除，监听中与非 UUID 保留，同进程二次 prepare 不再清理', async () => {
+  const root = mkdtempSync(path.join(tmpdir(), 'cosyee-agy-stale-'));
+  onTestFinished(() => rmSync(root, { recursive: true, force: true }));
+  const home = path.join(root, 'a');
+  const hooksDir = path.join(root, 'config', 'cosyee-main-hooks');
+  mkdirSync(hooksDir, { recursive: true });
+
+  // 1. 仍在监听的端口
+  const aliveServer = createServer((_req, res) => res.end('{}'));
+  await new Promise<void>(done => aliveServer.listen(0, '127.0.0.1', done));
+  onTestFinished(async () => {
+    aliveServer.closeAllConnections();
+    await new Promise(done => aliveServer.close(done));
+  });
+  const alivePort = (aliveServer.address() as AddressInfo).port;
+
+  // 2. 明确已关闭的端口
+  const deadServer = createServer();
+  await new Promise<void>(done => deadServer.listen(0, '127.0.0.1', done));
+  const deadPort = (deadServer.address() as AddressInfo).port;
+  await new Promise(done => deadServer.close(done));
+
+  const tok = 'a'.repeat(64);
+  const deadFile = path.join(hooksDir, `${randomUUID()}.json`);
+  const aliveFile = path.join(hooksDir, `${randomUUID()}.json`);
+  const brokenJsonFile = path.join(hooksDir, `${randomUUID()}.json`);
+  const badUrlFile = path.join(hooksDir, `${randomUUID()}.json`);
+  const nonUuidFile = path.join(hooksDir, 'keep-me.json');
+
+  writeFileSync(deadFile, JSON.stringify({ url: `http://127.0.0.1:${deadPort}/${tok}`, sessionId: 's1' }));
+  writeFileSync(aliveFile, JSON.stringify({ url: `http://127.0.0.1:${alivePort}/${tok}`, sessionId: 's2' }));
+  writeFileSync(brokenJsonFile, '{not json');
+  writeFileSync(badUrlFile, JSON.stringify({ url: 'https://example.com/bad', sessionId: 's3' }));
+  writeFileSync(nonUuidFile, '{not uuid');
+
+  await prepare(home);
+  expect(existsSync(deadFile)).toBe(false);
+  expect(existsSync(aliveFile)).toBe(true);
+  expect(existsSync(brokenJsonFile)).toBe(false);
+  expect(existsSync(badUrlFile)).toBe(false);
+  expect(existsSync(nonUuidFile)).toBe(true);
+
+  // 同进程对同一目录第二次 prepare 不再清理
+  const laterDeadFile = path.join(hooksDir, `${randomUUID()}.json`);
+  writeFileSync(laterDeadFile, JSON.stringify({ url: `http://127.0.0.1:${deadPort}/${tok}`, sessionId: 's4' }));
+  await prepare(home);
+  expect(existsSync(laterDeadFile)).toBe(true);
+});

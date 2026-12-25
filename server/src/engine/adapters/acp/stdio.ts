@@ -5,6 +5,7 @@ import path from 'node:path';
 import { Transform } from 'node:stream';
 import type { McpServerSpec } from '@cosyee/shared';
 import type { DriverContext, DriverInventory, DriverProcess, DriverStart } from '../../contract.js';
+import { resolveNodeBin } from '../../runtime/nodeBin.js';
 import { toolCategory, type EffectiveToolPolicy } from '../../resources/tools.js';
 import { effectivePolicy, policyAllowed } from './policy.js';
 import type { Json } from './rpc.js';
@@ -55,7 +56,7 @@ export class StdioRelay {
 
   async listen(file: string): Promise<McpServerSpec> {
     await this.server.listen(this.pipe);
-    return { name: this.spec.name, transport: 'stdio', command: process.execPath, args: [file, this.pipe] };
+    return { name: this.spec.name, transport: 'stdio', command: resolveNodeBin(), args: [file, this.pipe] };
   }
 
   inventory(): DriverInventory {

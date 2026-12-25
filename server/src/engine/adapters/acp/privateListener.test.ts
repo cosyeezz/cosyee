@@ -1,6 +1,9 @@
 import { randomUUID } from 'node:crypto';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { Server } from 'node:net';
-import { expect, it, vi } from 'vitest';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
+import { expect, it, onTestFinished, vi } from 'vitest';
 import type { DriverContext, DriverStart } from '../../contract.js';
 import { ToolBridge } from './resources.js';
 import { StdioRelay } from './stdio.js';
@@ -73,6 +76,46 @@ windows('缺少原生组件时 ToolBridge 监听失败，不退回默认管道',
   } finally {
     missing.mockRestore();
     old.mockRestore();
+    await tools.close();
+  }
+});
+
+it('桌面打包版 execPath 为 Cosyee.exe 时，ToolBridge.mcp 与 StdioRelay 写出 PATH 中的 node', async () => {
+  const root = mkdtempSync(path.join(tmpdir(), 'cosyee-acp-nodebin-'));
+  onTestFinished(() => rmSync(root, { recursive: true, force: true }));
+  const binDir = path.join(root, 'bin');
+  mkdirSync(binDir, { recursive: true });
+  const fakeNode = path.join(binDir, process.platform === 'win32' ? 'node.exe' : 'node');
+  writeFileSync(fakeNode, '');
+
+  const origExecPath = process.execPath;
+  const origPath = process.env.PATH;
+  const origPathWin = process.env.Path;
+  Object.defineProperty(process, 'execPath', { value: 'C:\\Program Files\\Cosyee\\Cosyee.exe', configurable: true });
+  process.env.PATH = binDir;
+  if ('Path' in process.env) process.env.Path = binDir;
+
+  const ctx = { platform: process.platform } as DriverContext;
+  const start = {
+    sessionId: 'fixture',
+    account: { accountId: 'a', home: root, env: {} },
+    resources: {
+      tools: {},
+      cosyeeTools: [{ name: 'demo_tool', description: 'demo', inputSchema: { type: 'object' } }],
+      mcp: [{ name: 'ext', transport: 'stdio', command: 'never-executed' }],
+    },
+  } as unknown as DriverStart;
+  const tools = new ToolBridge(ctx, start, () => {}, root, 'codebuddy');
+  try {
+    const servers = await tools.mcp(root);
+    const cosyee = servers.find(s => s.name === 'cosyee');
+    const ext = servers.find(s => s.name === 'ext');
+    expect(cosyee?.transport === 'stdio' ? cosyee.command : undefined).toBe(fakeNode);
+    expect(ext?.transport === 'stdio' ? ext.command : undefined).toBe(fakeNode);
+  } finally {
+    Object.defineProperty(process, 'execPath', { value: origExecPath, configurable: true });
+    if (origPath === undefined) delete process.env.PATH; else process.env.PATH = origPath;
+    if (origPathWin === undefined) delete process.env.Path; else process.env.Path = origPathWin;
     await tools.close();
   }
 });

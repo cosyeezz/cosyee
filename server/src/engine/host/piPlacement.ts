@@ -7,6 +7,7 @@ import { createPiAdapter, type PiCompactionModel } from '../adapters/pi/index.js
 import { hasPiHistory } from '../adapters/acp/migrate.js';
 import { EngineFault, fault, type GuestInstall } from '../contract.js';
 import { isTesting } from '../runtime/diagnostic.js';
+import { resolveNodeBin } from '../runtime/nodeBin.js';
 import { legacyDelegate } from './delegateBackend.js';
 
 function rethrowPiFault(e: unknown): never {
@@ -17,7 +18,7 @@ function rethrowPiFault(e: unknown): never {
 
 function locate() {
   const info = resolvePiInfo();
-  if (info?.cliJs) return { command: process.execPath, args: [info.cliJs] };
+  if (info?.cliJs) return { command: resolveNodeBin(), args: [info.cliJs] };
   if (info?.rawPath) return { command: info.rawPath };
 }
 

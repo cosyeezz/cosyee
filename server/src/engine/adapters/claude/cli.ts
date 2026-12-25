@@ -4,6 +4,7 @@ import path from 'node:path';
 import { createInterface } from 'node:readline';
 import { ControlTracker } from '../../../claude/control.js';
 import { EngineFault, fault, type DriverAccount, type DriverContext, type DriverProcess, type DriverStart } from '../../contract.js';
+import { resolveNodeBin } from '../../runtime/nodeBin.js';
 import { delegateLaunch } from './delegate.js';
 import { policy, promptText, type Json } from './resources.js';
 
@@ -21,7 +22,7 @@ export async function resolveCli(platform: NodeJS.Platform): Promise<NonNullable
     if (!win || !/\.(cmd|bat)$/i.test(command)) return { command };
     // npm 的批处理转发需要 windowsVerbatimArguments，直接执行包入口避免 cmd 对提示词二次展开。
     const entry = path.join(path.dirname(command), 'node_modules', '@anthropic-ai', 'claude-code', 'cli.js');
-    if (await isFile(entry)) return { command: process.execPath, args: [entry] };
+    if (await isFile(entry)) return { command: resolveNodeBin({ platform }), args: [entry] };
     if (override) throw fault('UNSUPPORTED', '请指定 Claude 可执行文件或标准 npm 入口');
   }
   return { command: 'claude' };

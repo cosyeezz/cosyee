@@ -9,6 +9,7 @@ import {
 } from '../../contract.js';
 import { createCosyeeMcp } from '../../resources/mcp.js';
 import type { EffectiveToolPolicy } from '../../resources/tools.js';
+import { resolveNodeBin } from '../../runtime/nodeBin.js';
 import { cleanQuestions, formatCardReply } from '../../shared/planReply.js';
 import { effectivePolicy, policyAllowed } from './policy.js';
 import { PrivateListener } from './privateListener.js';
@@ -172,7 +173,7 @@ export class ToolBridge {
       this.relays.push(relay);
       servers.push(await relay.listen(file));
     }
-    if (!pi && this.tools.length) servers.push({ name: 'cosyee', transport: 'stdio', command: process.execPath, args: [file, this.pipe] });
+    if (!pi && this.tools.length) servers.push({ name: 'cosyee', transport: 'stdio', command: resolveNodeBin(), args: [file, this.pipe] });
     return servers;
   }
 

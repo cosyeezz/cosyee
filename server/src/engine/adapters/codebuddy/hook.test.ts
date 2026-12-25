@@ -1,3 +1,5 @@
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { expect, it, onTestFinished } from 'vitest';
 import type { Json } from '../acp/rpc.js';
@@ -86,4 +88,29 @@ it('钩子只匹配内层工具名，不匹配 DeferExecuteTool', async () => {
   const matcher = new RegExp(settings.PostToolUse[0].matcher);
   expect(['Bash', 'Read', 'Grep', 'Glob', 'WebFetch', 'WebSearch', 'mcp__demo__big'].every(n => matcher.test(n))).toBe(true);
   expect(['DeferExecuteTool', 'Write', 'BashOutput'].some(n => matcher.test(n))).toBe(false);
+});
+
+it('桌面打包版 execPath 为 Cosyee.exe 时，resultHook 写出 PATH 中的 node', async () => {
+  const root = mkdtempSync(path.join(tmpdir(), 'cosyee-cb-nodebin-'));
+  onTestFinished(() => rmSync(root, { recursive: true, force: true }));
+  const binDir = path.join(root, 'bin');
+  mkdirSync(binDir, { recursive: true });
+  const fakeNode = path.join(binDir, process.platform === 'win32' ? 'node.exe' : 'node');
+  writeFileSync(fakeNode, '');
+  const origExecPath = process.execPath;
+  const origPath = process.env.PATH;
+  const origPathWin = process.env.Path;
+  Object.defineProperty(process, 'execPath', { value: 'C:\\Program Files\\Cosyee\\Cosyee.exe', configurable: true });
+  process.env.PATH = binDir;
+  if ('Path' in process.env) process.env.Path = binDir;
+  try {
+    const settings = await resultHook(root, '\\\\.\\pipe\\cosyee-test');
+    const cmd = settings.PostToolUse[0].hooks[0].command;
+    expect(cmd.startsWith(`"${fakeNode.replaceAll('\\', '/')}" `)).toBe(true);
+    expect(cmd).not.toContain('Cosyee.exe');
+  } finally {
+    Object.defineProperty(process, 'execPath', { value: origExecPath, configurable: true });
+    if (origPath === undefined) delete process.env.PATH; else process.env.PATH = origPath;
+    if (origPathWin === undefined) delete process.env.Path; else process.env.Path = origPathWin;
+  }
 });

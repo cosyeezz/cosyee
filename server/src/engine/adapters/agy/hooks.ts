@@ -1,9 +1,11 @@
 import { randomUUID } from 'node:crypto';
-import { lstat, mkdir, readFile, rename, unlink, writeFile } from 'node:fs/promises';
+import { lstat, mkdir, readdir, readFile, rename, unlink, writeFile } from 'node:fs/promises';
+import net from 'node:net';
 import path from 'node:path';
 import { isHostBlockedTool } from '@cosyee/shared';
 import { fault } from '../../contract.js';
 import { PLAN_MCP_DENIED } from '../../resources/planMcp.js';
+import { resolveNodeBin } from '../../runtime/nodeBin.js';
 import { ccTool, planReason, bareToolName } from '../codex/common/frames.js';
 import type { Bridge } from '../codex/common/resources.js';
 import type { Json } from '../codex/common/rpc.js';
@@ -89,15 +91,69 @@ async function install(file: string, text: string) {
 }
 
 const config = (home: string) => path.join(path.dirname(home), 'config');
+const hookUrl = /^http:\/\/127\.0\.0\.1:(\d+)\/[a-f0-9]{64}$/;
+const cleaned = new Set<string>();
+
+function isPortRefused(port: number, timeoutMs = 500): Promise<boolean> {
+  return new Promise(resolve => {
+    let settled = false;
+    const socket = net.createConnection({ host: '127.0.0.1', port });
+    const done = (refused: boolean) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      socket.destroy();
+      resolve(refused);
+    };
+    const timer = setTimeout(() => done(false), timeoutMs);
+    timer.unref();
+    socket.once('connect', () => done(false));
+    socket.once('error', (err: NodeJS.ErrnoException) => done(err.code === 'ECONNREFUSED'));
+  });
+}
+
+async function cleanStaleHooks(dir: string) {
+  const key = path.resolve(dir);
+  if (cleaned.has(key)) return;
+  cleaned.add(key);
+  try {
+    const names = await readdir(dir);
+    await Promise.allSettled(names.map(async name => {
+      if (!name.endsWith('.json') || !uuid.test(name.slice(0, -5))) return;
+      const file = path.join(dir, name);
+      const st = await lstat(file);
+      if (!st.isFile() || st.size > 1024 * 1024) return;
+      const raw = await readFile(file, 'utf8');
+      let remove = false;
+      try {
+        const entry = JSON.parse(raw);
+        const match = typeof entry?.url === 'string' ? hookUrl.exec(entry.url) : null;
+        const port = match ? Number(match[1]) : 0;
+        if (!match || !Number.isInteger(port) || port < 1 || port > 65535) remove = true;
+        else remove = await isPortRefused(port);
+      } catch {
+        remove = true;
+      }
+      if (!remove) return;
+      if (await readFile(file, 'utf8').catch(() => undefined) === raw) {
+        await unlink(file).catch(() => {});
+      }
+    }));
+  } catch {
+    // 清理失败不影响启动
+  }
+}
 
 export async function prepare(home: string) {
   const dir = config(home);
   await mkdir(dir, { recursive: true });
   if (!(await lstat(dir)).isDirectory()) throw fault('INVALID_ARGUMENT', 'Agy 配置目录无效');
+  await cleanStaleHooks(path.join(dir, 'cosyee-main-hooks'));
   const file = path.join(dir, 'hooks.json');
   const data = JSON.parse(await previous(file) ?? '{}');
   if (!data || typeof data !== 'object' || Array.isArray(data)) throw fault('INVALID_ARGUMENT', 'Agy hook 配置无效');
-  const entry = (name: string) => [{ type: 'command', command: '"' + process.execPath + '" ./' + name + '.mjs', timeout: 5 }];
+  const node = resolveNodeBin();
+  const entry = (name: string) => [{ type: 'command', command: '"' + node + '" ./' + name + '.mjs', timeout: 5 }];
   const hooks = entry('cosyee-main');
   delete data.cosyeeMain;
   data['cosyee-delegate-tools'] = { enabled: true, PreToolUse: [{ matcher: '*', hooks: entry('cosyee-tool-guard') }] };

@@ -2,6 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { mkdir, readFile, rename, rm, writeFile } from 'node:fs/promises';
 import path from 'node:path';
+import { resolveNodeBin } from '../../runtime/nodeBin.js';
 import { PIPE_CLIENT, PIPE_WAIT_MS } from '../codebuddy/pipe.js';
 import { safeName } from '../acp/migrate.js';
 import type { Json } from '../acp/rpc.js';
@@ -118,8 +119,9 @@ const entry = (home: string, sid: string) => path.join(root(home), 'sessions', s
 export async function installHooks(home: string) {
   const script = path.join(root(home), 'hook.mjs');
   // 钩子可能由 cmd 或 PowerShell 执行，带引号的程序路径在后者里不是命令，因此有空格时改用 PATH 里的 node。
-  const node = process.platform !== 'win32' ? "'" + process.execPath.replaceAll("'", "'\\''") + "'"
-    : /\s/.test(process.execPath) ? 'node' : process.execPath;
+  const nodeBin = resolveNodeBin();
+  const node = process.platform !== 'win32' ? "'" + nodeBin.replaceAll("'", "'\\''") + "'"
+    : /\s/.test(nodeBin) ? 'node' : nodeBin;
   await put(script, hook);
   await put(path.join(root(home), 'run.mjs'), runner);
   await put(path.join(home, 'hooks', 'cosyee.json'), JSON.stringify({ version: 'v1', hooks: [{ name: 'cosyee-tool-result',

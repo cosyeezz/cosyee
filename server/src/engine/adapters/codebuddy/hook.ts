@@ -1,5 +1,6 @@
 import { writeFile } from 'node:fs/promises';
 import path from 'node:path';
+import { resolveNodeBin } from '../../runtime/nodeBin.js';
 import { PIPE_CLIENT, PIPE_WAIT_MS } from './pipe.js';
 
 /**
@@ -55,6 +56,6 @@ export async function resultHook(dir: string, pipe: string) {
   await writeFile(file, script(pipe), { mode: 0o600 });
   // Windows 上由 Git Bash 执行，路径用正斜杠。
   const quote = (value: string) => '"' + value.replaceAll('\\', '/') + '"';
-  const entries = [{ matcher: MATCHER, hooks: [{ type: 'command', command: quote(process.execPath) + ' ' + quote(file), timeout: 10 }] }];
+  const entries = [{ matcher: MATCHER, hooks: [{ type: 'command', command: quote(resolveNodeBin()) + ' ' + quote(file), timeout: 10 }] }];
   return { PostToolUse: entries, PostToolUseFailure: entries };
 }
