@@ -106,6 +106,18 @@ describe('ConversationView：StopNotice 与重启中断展示', () => {
     }
   });
 
+  it('第一条消息缺配置没发出去：没有回合也显示原因和去处，不给重试；有回合时只在最后一轮下面显示一条', async () => {
+    const stop: StopInfo = { kind: 'fatal', reason: 'Codex 账号还没有登录', attempts: 0, state: 'stopped', at: 1, setup: { need: 'login', type: 'codex', accountId: 'x1' } };
+    await mount({ turns: [], stop, onRetryNow: vi.fn() });
+    expect(host!.querySelector('.cz-flow__stop')?.textContent).toContain('Codex 账号还没有登录');
+    expect([...host!.querySelectorAll('.cz-flow__stop button')].map((b) => b.textContent)).toEqual(['去登录']);
+    act(() => root?.unmount());
+    host?.remove();
+    await mount({ turns: [makeTurn('t1')], stop, onRetryNow: vi.fn() });
+    expect(host!.querySelectorAll('.cz-flow__stop')).toHaveLength(1);
+    expect([...host!.querySelectorAll('.cz-flow__stop button')].map((b) => b.textContent)).toEqual(['去登录', '重试']);
+  });
+
   it('最后一轮 done + interrupted stop：显示提示条与重试按钮，且该轮按「已中断」展示（不改原对象）', async () => {
     const prevTurn = makeTurn('t1', { status: 'done', answer: '上一轮回答' });
     const lastTurn = makeTurn('t2', { status: 'done', answer: '' });

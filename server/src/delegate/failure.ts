@@ -1,5 +1,6 @@
 // 委派执行失败分类：把一次后端执行失败归为 quota / auth / rate_limit / transient / fatal / cancelled，
 // 决定是同账号退避重试、立即换账号迁移续接，还是直接失败。
+import type { SetupNeed } from '@cosyee/shared';
 import { codebuddyQuotaKind, formatResetIn, parseHms, parseQuotaError, parseResetsClock, parseTryAgainIn } from './quota.js';
 
 export type DelegateFailureKind = 'quota' | 'auth' | 'rate_limit' | 'transient' | 'fatal' | 'cancelled';
@@ -30,6 +31,8 @@ export interface ClassifyFailureInput {
   aborted?: boolean;
   /** 整任务 2 小时超时 */
   jobTimeout?: boolean;
+  /** 失败是因为缺配置（见 SetupIssue）：同账号重试没有用，不按文案猜 */
+  setup?: SetupNeed;
 }
 
 const CANCELLED_RE = /^(?:已取消|用户已停止|aborted|cancelled by user)$/i;
@@ -54,7 +57,7 @@ const AUTH_RE = new RegExp(
     String.raw`credential(?:s)? (?:expired|invalid|disabled|missing)`,
     String.raw`account (?:removed|deleted|disabled|suspended|banned|not found)`,
     String.raw`认证失败|鉴权失败|未登录|请先登录|登录(?:状态|凭据)?已(?:过期|失效)`,
-    String.raw`账号(?:已移除|不存在|不可用|未登录|被禁用)|没有已登录账号`,
+    String.raw`账号(?:已移除|不存在|不可用|未登录|已停用|被禁用)|没有已登录账号`,
     String.raw`被 kiro\.rs 拒绝`,
   ].join('|'),
   'i',
@@ -153,6 +156,12 @@ export function classifyFailure(input: ClassifyFailureInput): FailureClassificat
   }
   if (input.aborted || CANCELLED_RE.test(text)) {
     return { kind: 'cancelled', resetsAt: null, pool: null, label: '已取消' };
+  }
+
+  if (input.setup) {
+    return input.setup === 'account' || input.setup === 'login'
+      ? { kind: 'auth', resetsAt: null, pool: null, label: '账号不可用' }
+      : { kind: 'fatal', resetsAt: null, pool: null, label: '缺少配置' };
   }
 
   const quotaHit = parseQuotaError(input.backend, text, input.model ?? null, now);

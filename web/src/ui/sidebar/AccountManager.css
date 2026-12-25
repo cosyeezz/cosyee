@@ -57,6 +57,12 @@
 .cz-am-tip { flex: none; display: inline-grid; place-items: center; width: var(--ctl-sm); height: var(--ctl-sm); color: var(--text-3); cursor: help; border-radius: var(--r-xs); }
 .cz-am-tip:hover { color: var(--text-2); }
 .cz-am-empty { padding: 6px 10px; color: var(--text-3); font-size: var(--fs-xs); }
+/* 没装对应 CLI：一行说明 + 安装按钮 */
+.cz-am-install { flex: none; display: flex; flex-wrap: wrap; align-items: center; gap: 6px 10px; padding: 6px 10px; color: var(--text-2); font-size: var(--fs-xs); }
+.cz-am-install__err { flex-basis: 100%; color: var(--danger); overflow-wrap: anywhere; }
+/* 从停止提示跳过来的那一行：闪一下边框再淡出 */
+.cz-am-row[data-located] { animation: cz-am-located 2.4s var(--ease) both; }
+@keyframes cz-am-located { 0%, 55% { box-shadow: inset 0 0 0 1.5px var(--accent); } 100% { box-shadow: inset 0 0 0 1.5px transparent; } }
 .cz-am-main > .cz-acct-mgr__note { flex: none; margin: 6px 6px 0 10px; }
 .cz-am-engines { flex: none; display: flex; flex-direction: column; gap: 2px; margin: 0 6px 8px 10px; }
 .cz-am-engines > .cz-acct-mgr__note { margin-top: 0; }

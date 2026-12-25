@@ -67,8 +67,8 @@ export function hostBindings(live: EgressBindings): EgressBindings {
 }
 
 /** 这次不能运行：所有账号都没有可用位置，放置层一律拒绝，不会落到本机网络。 */
-function blockedBindings(reason: string): EgressBindings {
-  return { namespaceOf: () => '', info: () => ({ mode: 'proxy', state: 'blocked', reason }), onChange: () => () => {} };
+function blockedBindings(reason: string, need: 'engine' | 'vm'): EgressBindings {
+  return { namespaceOf: () => '', info: () => ({ mode: 'proxy', state: 'blocked', reason, need }), onChange: () => () => {} };
 }
 
 /** 占位虚拟机：只说明原因。另一个 Cosyee 可能正在用真的那台，这里不能碰它。 */
@@ -131,17 +131,17 @@ export async function openProcessPlacement(homeDir: string, setting: string, sou
   }
 }
 
-function problemOf(error: unknown, home: string, mode: PlacementMode): string {
+function problemOf(error: unknown, home: string, mode: PlacementMode): { problem: string; need: 'engine' | 'vm' } {
   const file = path.join(path.resolve(home), 'network-topology.json');
   if (error instanceof LockUnavailable) {
-    return error.reason === 'held' ? '虚拟机与网络正被另一个 Cosyee 占用，请先关掉它，再重启这个 Cosyee'
-      : `虚拟机与网络的占用记录已损坏，请确认没有其他 Cosyee 在运行，删除 ${file}.lock 后重启`;
+    return { need: 'engine', problem: error.reason === 'held' ? '虚拟机与网络正被另一个 Cosyee 占用，请先关掉它，再重启这个 Cosyee'
+      : `虚拟机与网络的占用记录已损坏，请确认没有其他 Cosyee 在运行，删除 ${file}.lock 后重启` };
   }
   if (error instanceof EngineFault && error.code === 'EGRESS_BLOCKED') {
-    return `虚拟机与网络配置读不出，请从备份恢复 ${file} 后重启。删除这个文件会清空所有账号和浏览器的节点设置`;
+    return { need: 'engine', problem: `虚拟机与网络配置读不出，请从备份恢复 ${file} 后重启。删除这个文件会清空所有账号和浏览器的节点设置` };
   }
   const detail = error instanceof EngineFault ? `：${error.message}` : '';
-  return mode === 'wsl2' ? `虚拟机打不开${detail}` : `引擎运行环境打不开${detail}`;
+  return mode === 'wsl2' ? { need: 'vm', problem: `虚拟机打不开${detail}` } : { need: 'engine', problem: `引擎运行环境打不开${detail}` };
 }
 
 /** 不抛错。打不开时返回一个不能运行的位置和原因，服务照常启动，发消息时再说明。 */
@@ -149,12 +149,12 @@ export async function openPlacementOrBlocked(home: string, mode: PlacementMode, 
   try {
     return { mode, placement: await openProcessPlacement(home, mode === 'wsl2' ? VM_SETTING : 'direct', sources) };
   } catch (error) {
-    const problem = problemOf(error, home, mode);
+    const { problem, need } = problemOf(error, home, mode);
     // 只供查看，配置读不出就没有。
     const topology = await openProcessTopology(home, sources, false, undefined, problem).then(x => x.topology, () => undefined);
     return { mode, problem, placement: {
       topology, vm: blockedVm(problem),
-      routing: { machine: 'local', gate: new RuntimeGate(), bindings: blockedBindings(problem) },
+      routing: { machine: 'local', gate: new RuntimeGate(), bindings: blockedBindings(problem, need) },
       piGuest: async () => denied(problem),
       close: async () => { await topology?.close(); },
     } };

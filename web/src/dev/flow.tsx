@@ -1,6 +1,6 @@
 // 会话流调试页：http://127.0.0.1:5273/?dev=flow
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { BUILTIN_PRICES, type HandoffProgress, type PendingPrompt, type QueueItem, type SessionConfig, type SessionMeta, type Step, type StopInfo, type Turn } from '@cosyee/shared';
+import { BUILTIN_PRICES, type HandoffProgress, type PendingPrompt, type QueueItem, type SessionConfig, type SessionMeta, type Step, type SetupNeed, type StopInfo, type Turn, SETUP_NEEDS } from '@cosyee/shared';
 import '../styles/tokens.css';
 import { BrowserCardView } from '../ui/flow/BrowserCard';
 import type { BrowserCard } from '@cosyee/shared';
@@ -278,7 +278,16 @@ const SIM_ANSWER =
   Array.from({ length: 8 }, (_, i) => `${i + 1}. 第 ${i + 1} 条结论：模拟文字不断追加，列表会越来越长。`).join('\n') +
   '\n\n```ts\nconst done = true;\nconsole.log("流式结束");\n```\n\n以上。';
 
-type StopPreset = 'none' | 'waiting' | 'rate_limit' | 'rate_limit_switch' | 'rate_limit_handoff' | 'quota_stopped' | 'retrying' | 'reconnected' | 'undelivered';
+type StopPreset = 'none' | 'waiting' | 'rate_limit' | 'rate_limit_switch' | 'rate_limit_handoff' | 'quota_stopped' | 'retrying' | 'reconnected' | 'undelivered' | `setup_${SetupNeed}`;
+const SETUP_DEMO: Record<SetupNeed, [label: string, reason: string]> = {
+  engine: ['引擎打不开', '新引擎正被另一个 Cosyee 使用，请先关掉它再重启'],
+  account: ['账号停用', 'Codex 账号已停用，请启用或换一个账号'],
+  login: ['没登录', 'Codex 账号还没有登录'],
+  network: ['没选网络', '沙箱或网络出口不可用：请先为账号选择网络'],
+  vm: ['虚拟机打不开', '虚拟机安装失败：没有开启虚拟化'],
+  install: ['没装 CLI', '没有安装 Codex CLI'],
+};
+const SETUP_PRESETS = SETUP_NEEDS.map(need => [`setup_${need}`, SETUP_DEMO[need][0]] as const);
 type PromptPreset = 'none' | 'stale-plan' | 'stale-question';
 
 function makeStopPreset(preset: StopPreset): StopInfo | null {
@@ -357,6 +366,10 @@ function makeStopPreset(preset: StopPreset): StopInfo | null {
         undelivered: 'dev-undelivered',
         at: now - 30_000,
       };
+    default: {
+      const need = preset.slice('setup_'.length) as SetupNeed;
+      return { kind: 'fatal', reason: SETUP_DEMO[need][1], attempts: 0, state: 'stopped', at: now, setup: { need, type: 'codex', accountId: 'dev' } };
+    }
   }
 }
 
@@ -403,7 +416,7 @@ function initialRecoveryParams(): { stop: StopPreset; prompt: PromptPreset; queu
   const p = sp.get('prompt');
   const q = sp.get('queue');
   const stop: StopPreset =
-    s === 'none' || s === 'waiting' || s === 'rate_limit' || s === 'rate_limit_switch' || s === 'rate_limit_handoff' || s === 'quota_stopped' || s === 'retrying' || s === 'reconnected' || s === 'undelivered' ? s : 'waiting';
+    s === 'none' || s === 'waiting' || s === 'rate_limit' || s === 'rate_limit_switch' || s === 'rate_limit_handoff' || s === 'quota_stopped' || s === 'retrying' || s === 'reconnected' || s === 'undelivered' || SETUP_PRESETS.some(([key]) => key === s) ? s as StopPreset : 'waiting';
   const prompt: PromptPreset =
     p === 'none' || p === 'stale-plan' || p === 'stale-question' ? p : 'stale-plan';
   const queue = q === '0' || q === 'false' ? false : true;
@@ -640,6 +653,7 @@ export default function FlowDev() {
             ['retrying', '正在自动重试'],
             ['reconnected', '重连后恢复'],
             ['undelivered', '不确定是否送达'],
+            ...SETUP_PRESETS,
           ] as const
         ).map(([key, label]) => (
           <button

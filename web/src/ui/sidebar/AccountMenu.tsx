@@ -23,6 +23,7 @@ import { KiroAccountDialog } from './KiroAccountDialog';
 import { ModelMapDialog, type ModelMapDialogProps } from './ModelMapDialog';
 import { AccountManager, type AddDialogKind } from './AccountManager';
 import { agyTitle, codebuddyTitle, codexTitle, dshTitle, entryTitle, piTitle, loginPending } from './accountParts';
+import type { AccountsFocus } from '../setup/open';
 import { AccountFace } from './AccountFace';
 import { QuotaBoard, QuotaBoardFoot, VaultBoardFoot } from './QuotaBoard';
 import { openVaultDialog, useVaultStatus } from '../../core/vault/store';
@@ -47,6 +48,8 @@ export interface AccountMenuProps {
   remote?: boolean;
   initialOpen?: boolean;
   authRequest?: { profile: string; kind?: AccountAuthKind; seq: number } | null;
+  /** 打开账号管理并定位到某个账号或安装入口；seq 变化才算新的一次 */
+  focusRequest?: { focus: AccountsFocus; seq: number } | null;
 }
 
 interface DialogState {
@@ -108,10 +111,11 @@ const probeSwitches = {
   claude: api.setAccountResetProbe, agy: api.setAgyResetProbe, codex: api.setCodexResetProbe,
 };
 
-export function AccountMenu({ account, remote = false, initialOpen = false, authRequest = null }: AccountMenuProps) {
+export function AccountMenu({ account, remote = false, initialOpen = false, authRequest = null, focusRequest = null }: AccountMenuProps) {
   const [menuState, setMenuState] = useState<'open' | 'closed' | 'replaced'>(initialOpen ? 'open' : 'closed');
   const open = menuState === 'open';
   const [manage, setManage] = useState(false);
+  const [manageFocus, setManageFocus] = useState<AccountMenuProps['focusRequest']>(null);
   const vaultStatus = useVaultStatus();
   const [error, setError] = useState<string | null>(null);
   const [loadError, setLoadError] = useState<string | null>(null);
@@ -425,8 +429,18 @@ export function AccountMenu({ account, remote = false, initialOpen = false, auth
   const openManage = () => {
     setMenuState('replaced');
     setError(null);
+    setManageFocus(null);
     setManage(true);
   };
+  const consumedFocusSeq = useRef(0);
+  useEffect(() => {
+    if (!focusRequest || focusRequest.seq === consumedFocusSeq.current) return;
+    consumedFocusSeq.current = focusRequest.seq;
+    setMenuState('replaced');
+    setError(null);
+    setManageFocus(focusRequest);
+    setManage(true);
+  }, [focusRequest]);
 
   // 标题刷新只处理看板中的目标。限制并发；与行刷新共享在途集合，错误不改写样本时间。
   const [refreshing, setRefreshing] = useState(false);
@@ -599,7 +613,9 @@ export function AccountMenu({ account, remote = false, initialOpen = false, auth
 
       {manage && (
         <AccountManager
+          key={manageFocus?.seq ?? 0}
           {...actions}
+          focus={manageFocus?.focus}
           snapshot={snapshot}
           sources={display.sources}
           pending={pending}

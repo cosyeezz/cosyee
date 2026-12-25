@@ -1555,7 +1555,7 @@ export class Session implements EngineSession {
       const live = await attempt.run(async (emit) => {
         await this.engine.account(r.account);
         check();
-        const { driver, account, paths } = await placement.driver(r.account);
+        const { driver, account, paths } = await this.engine.launch(r.account, () => placement.driver(r.account));
         check();
         this.target = placement.check(r.account);
         this.paths = paths;
@@ -1571,11 +1571,11 @@ export class Session implements EngineSession {
         placement.check(r.account, this.target);
         check();
         startup.startingRecovery = purpose === 'recovery';
-        return driver.start({
+        return this.engine.launch(r.account, () => driver.start({
           sessionId: this.sessionId, account, cwd, model: r.model || undefined, effort: r.effort,
           kind: r.kind, parent: this.launchParent !== undefined ? this.launchParent : r.parent, resources, systemPrompt, native: r.native,
           unattended: !!r.unattended, ephemeral: !!r.ephemeral,
-        }, emit);
+        }, emit));
       }, guard ? event => this.receiveRecovery(event) : event => {
         if (!buffered) return this.receive(event);
         if (!change?.committed) {

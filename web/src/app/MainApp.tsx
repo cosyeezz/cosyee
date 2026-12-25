@@ -79,6 +79,7 @@ import { scrollBehavior } from '../ui/flow/motion';
 import { ConversationView } from '../ui/flow/ConversationView';
 import type { DeliveryAction } from '../ui/flow/StopNotice';
 import { NETWORK_OPEN_EVENT, type NetworkOpenDetail } from '../ui/network/open';
+import { PLACEMENT_OPEN_EVENT } from '../ui/setup/open';
 import type { SelectionSource } from '../ui/flow/SelectionToolbar';
 import { useTranslations } from '../ui/flow/translate/useTranslations';
 import { FlowSkeleton, useFlowSkeleton } from '../ui/flow/FlowSkeleton';
@@ -1768,6 +1769,18 @@ export function MainApp() {
     window.addEventListener(NETWORK_OPEN_EVENT, open);
     return () => window.removeEventListener(NETWORK_OPEN_EVENT, open);
   }, []);
+  // 引擎打不开时的「查看运行位置」：露出右侧栏，再由「新功能」小节自己展开并滚到位
+  const [placementLocate, setPlacementLocate] = useState(false);
+  const placementLocated = useCallback(() => setPlacementLocate(false), []);
+  useEffect(() => {
+    const open = () => {
+      if (narrow) setDrawer('right');
+      else setCtxCollapsed(false);
+      setPlacementLocate(true);
+    };
+    window.addEventListener(PLACEMENT_OPEN_EVENT, open);
+    return () => window.removeEventListener(PLACEMENT_OPEN_EVENT, open);
+  }, [narrow]);
   const toggleEvolve = useCallback(async (enabled: boolean) => {
     try {
       await evolveFeed.setEnabled(enabled);
@@ -3145,9 +3158,10 @@ export function MainApp() {
   const { features, error: featureError, busy: featureBusy, save: saveFeature, reload: reloadFeatures } = featureControl;
   const featureSection = useMemo(
     () => (features || featureError) && (
-      <FeatureSection features={features} error={featureError} busy={featureBusy} save={saveFeature} reload={reloadFeatures} />
+      <FeatureSection features={features} error={featureError} busy={featureBusy} save={saveFeature} reload={reloadFeatures}
+        locate={placementLocate} onLocated={placementLocated} />
     ) || undefined,
-    [features, featureError, featureBusy, saveFeature, reloadFeatures],
+    [features, featureError, featureBusy, saveFeature, reloadFeatures, placementLocate, placementLocated],
   );
   const networkSection = useMemo(
     () => <NetworkSection onOpen={openNetwork} />,
@@ -3826,7 +3840,7 @@ export function MainApp() {
           />
         ) : view?.loading ? null : view?.loadError ? (
           <div className="cz-app__hint">加载会话失败：{view.loadError}</div>
-        ) : shownTurns.length === 0 && !hasSessionDecisions && !view?.compression && !view?.stop?.undelivered ? (
+        ) : shownTurns.length === 0 && !hasSessionDecisions && !view?.compression && !view?.stop?.undelivered && !view?.stop?.setup ? (
           <div className="cz-app__hint">{!sel || isDraft(sel) ? '新会话：输入消息开始' : ''}</div>
         ) : (
           <ConversationView

@@ -8,6 +8,7 @@ import { accountKey, asFault, supported } from './common.js';
 import { bindGate, RuntimeGate } from './gate.js';
 import { RuntimePlacement, type PlacementOptions } from './placement.js';
 import { LocalEngine } from './engine.js';
+import { accountReady } from './ready.js';
 import { RemoteRegistry } from './remote.js';
 import { Session } from './session.js';
 import { Store, type RecordData } from './store.js';
@@ -186,6 +187,11 @@ export class RuntimeRegistry implements EngineRegistry, EngineSessionLookup {
     return engine;
   }
 
+  /** 只问账号能不能用，不打开会话。不能用时抛出带 setup 的错误；不填账号按引擎默认。 */
+  async checkAccount(type: string, accountId?: string) {
+    await this.local(type).account(accountId ? { machine: this.machine, type, accountId } : undefined);
+  }
+
   register(adapter: EngineAdapter) {
     this.check();
     const type = adapter.type;
@@ -310,10 +316,8 @@ export class RuntimeRegistry implements EngineRegistry, EngineSessionLookup {
         // 认领写库前先校验账号，避免校验失败后在 store / handles 留下孤立认领记录阻塞后续正确账号接管。
         const bound = (await e.accounts()).find(({ ref }) =>
           ref.machine === this.machine && ref.type === e.type && ref.accountId === accountId);
-        if (!bound) throw fault('ACCOUNT_NOT_FOUND', '会话绑定的账号不存在');
-        if (bound.state === 'disabled' || bound.state === 'auth-required') {
-          throw fault('ACCOUNT_UNAVAILABLE', '会话绑定的账号不可用');
-        }
+        const missing = accountReady({ type: e.type, accountId }, bound);
+        if (missing) throw missing;
         // 与新开会话一致：不是聊天的会话没有人答复。
         const unattended = (o.kind ?? 'chat') !== 'chat';
         return this.localSession(id) ?? this.add(e, { ...o, sessionId: id, account, model: model ?? '', unattended },

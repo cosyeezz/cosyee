@@ -2,6 +2,7 @@ import type {
   AccountRef, ConfigureSession, EngineContent, EngineSessionInfo, EngineType, OpenSession, ResourcePolicy,
 } from '@cosyee/shared';
 import { EngineFault, fault, type EngineRegistry, type EngineSession, type SessionParent } from '../contract.js';
+import { accountReady } from '../runtime/ready.js';
 import type { StopEvidence } from './turn.js';
 
 export interface Target {
@@ -71,10 +72,8 @@ export async function checkResumeAccount(registry: EngineRegistry, account: Acco
   const engine = await registry.get(type, machine);
   const bound = (await engine.accounts()).find(({ ref }) =>
     ref.machine === machine && ref.type === type && ref.accountId === accountId);
-  if (!bound) throw fault('ACCOUNT_NOT_FOUND', '会话绑定的账号不存在');
-  if (bound.state === 'disabled' || bound.state === 'auth-required') {
-    throw fault('ACCOUNT_UNAVAILABLE', '会话绑定的账号不可用');
-  }
+  const missing = accountReady({ type, accountId }, bound);
+  if (missing) throw missing;
 }
 
 /** 内部投递必须检查逐字段失败。页面 PATCH 则原样返回，供用户处理部分生效。 */

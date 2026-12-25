@@ -7,6 +7,7 @@ import { DEFAULT_SUBAGENTS, type DelegateAccountGroup, type SubagentAvailability
 import type { Json } from './transcript.js';
 import { BackendError, type BackendResult, type BackendRunOptions, type DelegateBackend } from './delegate/backend.js';
 import { isErrorReply } from './delegate/replyCheck.js';
+import { SETUP_NEEDS } from '@cosyee/shared';
 import { classifyFailure, parseRateLimitReset } from './delegate/failure.js';
 import { type DelegateCtx, DelegateJobs, type DelegateJobsOptions } from './delegate/jobs.js';
 import type { MigrateOptions, MigrateResult } from './delegate/migrate/index.js';
@@ -571,4 +572,9 @@ describe('重启扫描恢复 running 任务与用户取消不续接', () => {
     expect(jobs.list().find((j) => j.conversationId === stoppedCid)?.state).toBe('stopped');
     expect(jobs.pendingNotifications()).toHaveLength(0);
   });
+});
+
+it.each(SETUP_NEEDS)('缺配置 %s：不按文案重试，账号和登录问题可以换号', setup => {
+  const { kind } = classifyFailure({ backend: 'codex', message: '虚拟机启动失败：fetch failed，连接超时', setup });
+  expect(kind).toBe(setup === 'account' || setup === 'login' ? 'auth' : 'fatal');
 });

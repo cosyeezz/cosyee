@@ -7,7 +7,7 @@ import { ApplicationPriority } from '../engine/host/applicationPriority.js';
 import { configuredSources, localHome } from '../capabilities/local.js';
 import type { CapabilityService } from '../capabilities/service.js';
 import type { ConfigureResult, EngineSessionInfo, SharedSkillSelection, SkillPolicyView } from '@cosyee/shared';
-import { handoffPrefKey, isUnfinishedDelegate, type HandoffProgress } from '@cosyee/shared';
+import { handoffPrefKey, isUnfinishedDelegate, setupIssueOf, type HandoffProgress, type SetupIssue } from '@cosyee/shared';
 import { readSkillEffectiveFiles } from '../evolve/skillOpt.js';
 import { SKILL_DIR_BY_NAME, listUserSkills } from '../evolve/targets.js';
 import { skillDescription as effectiveDescription } from '../evolve/structure.js';
@@ -2113,7 +2113,7 @@ export class Manager {
             this.send(client, msg);
           } catch (e) {
             this.rejectSend(msg.sessionId, msg.id);
-            throw e;
+            if (!this.explainSend(msg.sessionId, e, client)) throw e;
           }
           break;
         case 'interrupt': {
@@ -3096,6 +3096,47 @@ export class Manager {
       ...(this.profiles.isBound(id) ? {} : { retryNew: true }) });
   }
 
+  /** 消息确定没发出去：退回原文，再说明原因。退回会清掉停止记录，所以必须在前。 */
+  private failSend(id: string, messageId: string | undefined, error: unknown): void {
+    this.rejectSend(id, messageId);
+    if (!this.explainSend(id, error)) this.emit(id, { t: 'error', message: error instanceof Error ? error.message : String(error) });
+  }
+
+  /** 账号缺配置时写成停止提示，界面给出跳转。返回 false 表示不是这类错误，由调用方照常报错。 */
+  private explainSend(id: string, error: unknown, client?: Client): boolean {
+    const setup = setupIssueOf(error);
+    const account = error instanceof EngineUnavailableError || (error instanceof HttpError && error.message === ACCOUNT_UNAVAILABLE);
+    if (!setup && !account) return false;
+    // 绑定检查早于自动订阅，发送者可能还收不到这个会话的消息。
+    if (client) this.subs.set(id, (this.subs.get(id) ?? new Set()).add(client));
+    const message = (error as Error).message;
+    if (setup) return this.stopForSetup(id, message, setup);
+    if (!this.dual || !this.stops) return false;
+    // 宿主只知道账号不能用；问引擎的统一检查，才分得清没登录还是停用。
+    void this.accountIssue(id).then(found => {
+      if (this.shuttingDown || (found && this.stopForSetup(id, found.message, found.setup))) return;
+      this.emit(id, { t: 'error', message });
+    });
+    return true;
+  }
+
+  private async accountIssue(id: string): Promise<{ message: string; setup: SetupIssue } | undefined> {
+    try {
+      const type = this.engineIdOf(id);
+      const accountId = type === 'claude' ? this.accounts?.boundAccount?.(id) : this.knownBinding(id)?.accountId;
+      await this.dual!.local.registry.checkAccount(type, accountId ?? undefined);
+    } catch (e) {
+      const setup = setupIssueOf(e);
+      if (setup) return { message: (e as Error).message, setup };
+    }
+  }
+
+  private stopForSetup(id: string, reason: string, setup: SetupIssue): boolean {
+    if (!this.stops || this.quotaCompacts.has(id)) return false;
+    this.onRunnerStopped(id, { kind: 'fatal', reason, setup: { ...setup, type: setup.type || this.engineIdOf(id) } });
+    return true;
+  }
+
   /**
    * 新会话还没有任何消息被接收，在途的又全部失败：还原成草稿，下次仍按新会话发送。
    * 账号绑定、模型和强度保留；这次建的引擎实例、原生编号和运行时记录都作废。
@@ -3409,8 +3450,7 @@ export class Manager {
       }).catch(e => {
         if (opts.handoff) this.failHandoff(id, opts.handoff, String(e));
         else {
-          this.emit(id, { t: 'error', message: String(e) });
-          this.rejectSend(id, opts.msgId);
+          this.failSend(id, opts.msgId, e);
         }
       }).finally(done);
       return;
@@ -3450,10 +3490,7 @@ export class Manager {
         if (!this.shuttingDown && this.shutdownEpoch === epoch) this.sendToRunner(id, cwd, text, config, opts);
       }).catch(e => {
         if (opts.handoff) this.failHandoff(id, opts.handoff, String(e));
-        else {
-          this.emit(id, { t: 'error', message: e instanceof Error ? e.message : String(e) });
-          this.rejectSend(id, opts.msgId);
-        }
+        else this.failSend(id, opts.msgId, e);
       });
       return;
     }
@@ -3563,10 +3600,7 @@ export class Manager {
             deliver();
           } catch (e) {
             if (opts.handoff) this.failHandoff(id, opts.handoff, String(e));
-            else {
-              this.emit(id, { t: 'error', message: e instanceof Error ? e.message : String(e) });
-              this.rejectSend(id, opts.msgId);
-            }
+            else this.failSend(id, opts.msgId, e);
           }
         })();
         this.replacingRunner.set(id, waitAndDeliver);
@@ -5382,6 +5416,8 @@ export class Manager {
         }
         if (this.isDraining(id) || (cancelled && !uncertain)) return;
         if (uncertain) { this.stopUndelivered(id); this.emitQueue(id); return; }
+        const setup = setupIssueOf(error);
+        if (setup && this.stopForSetup(id, reason, setup)) { this.emitQueue(id); return; }
         if (this.stops?.get(id)?.state === 'retrying') this.onRunnerStopped(id, { kind: 'fatal', reason });
         this.emit(id, { t: 'error', message: reason });
         this.emitQueue(id);
@@ -6868,7 +6904,7 @@ export class Manager {
   /** 仅保留路线可生成的展示文案。运行环境错误与未知模型名均不直接转发。 */
   private static publicRouteReason(reason: string, fallback = '路线不可用'): string {
     if (typeof reason !== 'string' || reason.length > 256 || Manager.unsafeSubagentText.test(reason)) return fallback;
-    if (/^(?:委派工具已在工具面板停用|默认委派账号不可用|还没有选择委派账号|路线不可用|账号状态暂不可用|账号未登录|默认账号未登录|额度已用完)$/.test(reason) ||
+    if (/^(?:委派工具已在工具面板停用|默认委派账号不可用|还没有选择委派账号|路线不可用|账号状态暂不可用|账号未登录|账号已停用|默认账号未登录|额度已用完)$/.test(reason) ||
         /^(?:Claude|API|Kiro|Antigravity|Codex|CodeBuddy|DeepSeek(?: Harness)?|Pi|Kiro CLI) (?:委派不可用|不可用|没有已登录账号|(?:子代理)?账号(?:未登录|已移除))$/.test(reason) ||
         /^未安装 (?:Claude(?: Code)?|Antigravity|Codex|CodeBuddy|DeepSeek Harness|Pi|Kiro|agy|dsh)(?: CLI)?$/.test(reason) ||
         /^没有 (?:Claude|Antigravity|Codex|CodeBuddy|DeepSeek|Pi|Kiro) 账号，请先在设置里添加$/.test(reason) ||
@@ -8595,6 +8631,7 @@ export class Manager {
       ...(cwd ? { cwd } : {}),
       ...(account ? { account } : {}),
       ...(suggest ? { suggest } : {}),
+      ...(ev.setup ? { setup: ev.setup } : {}),
       attempts,
       state,
       at: now,

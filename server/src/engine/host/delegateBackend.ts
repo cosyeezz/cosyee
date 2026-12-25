@@ -32,6 +32,7 @@ import {
   type ResourcePolicy,
   type SendResult,
   type SubagentAvailability,
+  setupIssueOf,
 } from '@cosyee/shared';
 import { delegateLaunch, type DelegateLaunch } from '../adapters/claude/delegate.js';
 import { withDelegateSource } from '../delegateSource.js';
@@ -584,6 +585,7 @@ export interface FailureInput {
   message?: string;
   retryable?: boolean;
   retryAt?: number;
+  detail?: Record<string, unknown>;
 }
 
 const FATAL_CODES = new Set(['MODEL_UNAVAILABLE', 'UNSUPPORTED', 'INVALID_ARGUMENT', 'CONFLICT', 'EGRESS_BLOCKED']);
@@ -614,6 +616,8 @@ export function normalizeFailureMessage(backend: string, error: FailureInput, no
   const withSuffix = (suffix: string) => (raw ? `${raw} ${suffix}` : suffix);
 
   if (code === 'CANCELLED') return '已取消';
+  // 缺配置时重试没有用，只说明原因。
+  if (setupIssueOf(error)) return raw || '执行失败';
 
   if (code === 'QUOTA_EXCEEDED') {
     if (backend === 'claude') {
@@ -651,7 +655,7 @@ export interface BackendErrorOptions {
 function engineErrorOf(error: unknown): FailureInput & { message: string } {
   if (error instanceof EngineFault) {
     const e = error.error;
-    return { code: e.code, message: e.message, retryable: e.retryable, retryAt: e.retryAt };
+    return { code: e.code, message: e.message, retryable: e.retryable, retryAt: e.retryAt, detail: e.detail };
   }
   if (error && typeof error === 'object') {
     const e = error as Partial<EngineError> & { message?: unknown };
@@ -661,6 +665,7 @@ function engineErrorOf(error: unknown): FailureInput & { message: string } {
         message: e.message,
         ...(e.retryable === true ? { retryable: true } : {}),
         ...(typeof e.retryAt === 'number' ? { retryAt: e.retryAt } : {}),
+        ...(e.detail ? { detail: e.detail } : {}),
       };
     }
   }
@@ -672,11 +677,14 @@ export function toBackendError(error: unknown, backend: string, options: Backend
     if (error.sessionId === options.sessionId && error.accountId === options.accountId) return error;
     return new BackendError(error.message, error.sessionId ?? options.sessionId, error.accountId ?? options.accountId, {
       replyIsError: error.replyIsError || options.replyIsError === true,
+      setup: error.setup,
     });
   }
   const raw = engineErrorOf(error);
   const message = normalizeFailureMessage(backend, raw, options.now ?? Date.now());
-  return new BackendError(message, options.sessionId, options.accountId, { replyIsError: options.replyIsError === true });
+  return new BackendError(message, options.sessionId, options.accountId, {
+    replyIsError: options.replyIsError === true, setup: setupIssueOf(raw)?.need,
+  });
 }
 
 // ───────────────────────── 消息发送与停止 ─────────────────────────
@@ -929,7 +937,7 @@ export class GenericDelegateBackend implements DelegateBackend {
     const account = this.accounts.get(accountId);
     if (!account) return { ok: false, reason: '账号不存在' };
     if (account.state === 'disabled' || account.state === 'auth-required') {
-      return { ok: false, reason: account.state === 'disabled' ? '账号不可用' : '账号未登录' };
+      return { ok: false, reason: account.state === 'disabled' ? '账号已停用' : '账号未登录' };
     }
     return { ok: true };
   }

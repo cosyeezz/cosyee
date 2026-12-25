@@ -10,6 +10,7 @@ import { DotState } from '../../state.js';
 import { StopStore } from '../../stops.js';
 import { StateStore } from '../../workspaces.js';
 import { SessionEngines } from '../sessionEngines.js';
+import { fault } from '../contract.js';
 import { Store, type RecordData } from '../runtime/store.js';
 import { DualApplication } from './application.js';
 
@@ -104,6 +105,36 @@ describe('新会话首条消息打开失败', () => {
     } finally { await f.close(); }
   });
 
+  it('缺配置：退回原文并写成带类型的停止提示，不另弹错误；配好后重发照常打开', async () => {
+    const f = setup();
+    try {
+      f.post(1, true);
+      const setupError = { need: 'login' as const, type: 'codex', accountId: 'dev' };
+      f.made[0]!.context.onSendFailed(msgId(1), fault('ACCOUNT_UNAVAILABLE', '这个账号还没登录，请登录后重发', { detail: { setup: setupError } }));
+      expect(f.rejected()).toEqual([{ t: 'send.rejected', sessionId: id, id: msgId(1), retryNew: true }]);
+      expect(f.stops.get(id)).toMatchObject({ kind: 'fatal', state: 'stopped', reason: '这个账号还没登录，请登录后重发', setup: setupError });
+      expect(f.errors()).toEqual([]);
+      f.post(2, true);
+      expect(f.stops.get(id)).toBeFalsy();
+      expect(f.made).toHaveLength(2);
+      expect(f.made[1]!.runner.send).toHaveBeenCalledOnce();
+    } finally { await f.close(); }
+  });
+
+  it('宿主认定账号不可用时再问一次引擎，按没登录、停用或不存在说明', async () => {
+    const f = setup(() => null);
+    const checkAccount = vi.fn(async () => { throw fault('ACCOUNT_UNAVAILABLE', '这个账号已停用，请启用后重发', { detail: { setup: { need: 'account', type: 'codex', accountId: 'dev' } } }); });
+    f.dual['runtime'] = { store: f.store, registry: { peekLocal: () => ({}), forget: vi.fn(), checkAccount }, dispose: async () => f.store.close() } as never;
+    try {
+      f.post(1, true, 'codex', 'dev');
+      await vi.waitFor(() => expect(f.stops.get(id)?.setup).toMatchObject({ need: 'account', type: 'codex' }));
+      expect(checkAccount).toHaveBeenCalledOnce();
+      expect(f.stops.get(id)?.reason).toBe('这个账号已停用，请启用后重发');
+      expect(f.errors()).toEqual([]);
+      expect(f.made).toHaveLength(0);
+    } finally { await f.close(); }
+  });
+
   it('退回草稿后可以改用别的账号再发', async () => {
     const f = setup();
     try {
@@ -133,7 +164,7 @@ describe('新会话首条消息打开失败', () => {
       const errBefore = f.errors().length;
       // 显式传新引擎不存在的账号（例如旧引擎账号）：拒绝，不静默改绑
       f.post(2, true, 'agy', 'codex-a');
-      expect(f.errors().slice(errBefore).at(-1)?.message).toContain('引擎账号不可用');
+      await vi.waitFor(() => expect(f.errors().slice(errBefore).at(-1)?.message ?? '').toContain('引擎账号不可用'));
       expect(f.made).toHaveLength(1);
       const errBeforeOk = f.errors().length;
       // 换引擎且未显式指定账号：按新引擎默认账号，不沿用 codex-a

@@ -3,6 +3,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { act, StrictMode } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import type { AccountDelta, AccountEntry, AccountList, AccountLogin, AgyAccountEntry, AgyAccountList, KiroLoginStatus, SessionSummary } from '@cosyee/shared';
+import type { AccountsFocus } from '../setup/open';
 import { AccountMenu, accountPage, agySubtitle, agyTitle, apiMapNote, entrySubtitle, entryTitle, planChip } from './AccountMenu';
 import { SessionRow } from './SessionRow';
 import * as motion from '../motion/reduced';
@@ -879,6 +880,74 @@ describe('管理账号面板', () => {
       expect(calls.map((c) => c.url).filter((u) => u.includes('probe'))).toEqual([]);
       expect(calls.map((c) => c.url).some((u) => u.includes('/api/agy-accounts/test'))).toBe(true);
     } finally { vmMode.on = false; }
+  });
+
+  it('从停止提示跳来：直接打开管理面板，定位到账号所在分组和那一行；手动再开时不再定位', async () => {
+    routes = {
+      'GET /api/accounts': () => ({ body: list([
+        entry({ id: 'default', name: 'cosyeey' }),
+        entry({ id: 'a1', name: '网关', plan: null, active: false, isDefault: false, api: { baseUrl: 'https://gw.example' } } as Partial<AccountEntry>),
+        entry({ id: 'k1', name: 'Kiro 号', plan: null, active: false, isDefault: false, loggedIn: false,
+          kiro: { method: 'builderId', proxy: 'stopped', error: null, credential: 'unknown' } } as Partial<AccountEntry>),
+      ]) }),
+    };
+    const el = (focus: AccountsFocus | null, seq = 0) => <AccountMenu account={{ name: 'cosyeey', plan: 'Pro' }} focusRequest={focus && { focus, seq }} />;
+    const shown = () => manager()?.querySelector('section.cz-am-main')?.getAttribute('aria-label');
+    const located = () => [...document.querySelectorAll<HTMLElement>('[data-located]')].map((r) => r.dataset.row);
+    mount(el(null));
+    expect(manager()).toBeNull();
+    for (const [i, [type, accountId, title]] of ([['claude', 'a1', 'API'], ['kirocli', 'k1', 'Kiro'], ['claude', 'default', 'Claude 订阅']] as const).entries()) {
+      act(() => root!.render(el({ type, accountId }, i + 1)));
+      await flush();
+      expect(shown()).toBe(title);
+      expect(located()).toEqual([`c:${accountId}`]);
+      expect(document.activeElement?.closest('[data-row]')?.getAttribute('data-row')).toBe(`c:${accountId}`);
+      expect(menu()).toBeNull();
+    }
+    click(manager()!.querySelector('[aria-label="关闭"]')!);
+    await flush();
+    await vi.waitFor(() => expect(manager()).toBeNull());
+    click(document.querySelector('[aria-label="账户菜单"]')!);
+    await flush();
+    click(button('管理账号')!);
+    await flush();
+    expect(shown()).toBe('Claude 订阅');
+    expect(located()).toEqual([]);
+  });
+
+  it('没装 CLI：分组里直接安装，进行中禁用，失败说明原因并可重试，远程访问说明要在本机操作', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    try {
+      const codex = (over: object) => ({ id: 'codex', name: 'Codex CLI', installed: false, custom: false, version: null, latest: null, updateAvailable: false, checkedAt: null, job: null, ...over });
+      let now = codex({ job: { state: 'running' } });
+      let status = 403;
+      routes = {
+        'GET /api/accounts': () => ({ body: list([entry({})]) }),
+        'GET /api/codex-accounts': () => ({ body: { installed: false, login: null, list: [] } }),
+        'POST /api/components/codex/update': () => ({ status, body: status === 200 ? now : { error: '仅限本机' } }),
+        'GET /api/components': () => ({ body: { list: [now] } }),
+      };
+      mount(<AccountMenu account={{ name: 'cosyeey', plan: 'Pro' }} focusRequest={{ focus: { type: 'codex', install: true }, seq: 1 }} />);
+      await flush();
+      const box = () => manager()!.querySelector<HTMLElement>('.cz-am-install')!;
+      const go = async () => { click(box().querySelector('button')!); await flush(); };
+      const poll = async () => { await act(async () => { await vi.advanceTimersByTimeAsync(1000); }); await flush(); };
+      expect(box().textContent).toBe('没有安装 Codex CLI安装');
+      await go();
+      expect(box().querySelector('[role="alert"]')?.textContent).toBe('远程连接时不能安装，请在运行 Cosyee 的电脑上操作。');
+      status = 200;
+      await go();
+      expect(box().textContent).toBe('正在安装 Codex CLI…安装中…');
+      expect(box().querySelector('button')!.disabled).toBe(true);
+      now = codex({ job: { state: 'failed', error: '下载超时' } });
+      await poll();
+      expect(box().querySelector('[role="alert"]')?.textContent).toBe('Codex CLI 安装失败：下载超时');
+      now = codex({ job: { state: 'running' } });
+      await go();
+      now = codex({ installed: true });
+      await poll();
+      expect(box().textContent).toBe('Codex CLI 已安装');
+    } finally { vi.useRealTimers(); }
   });
 
   it('Kiro 组：「登录 Kiro」打开 Kiro 添加对话框（不是 API Key 表单）；API 组只有「添加 API 账号」', async () => {

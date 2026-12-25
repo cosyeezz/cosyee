@@ -2,7 +2,7 @@
 import { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
-import { useFeatures, type FeatureMap, type FeatureState } from '../../core/features';
+import { useFeatures, type FeatureControl, type FeatureMap, type FeatureState } from '../../core/features';
 import { FeatureSection } from './FeatureSection';
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
@@ -173,4 +173,22 @@ it('这次不能运行时在运行位置下说明原因', async () => {
   await mount();
   await open();
   expect(host.textContent?.split('这次不能运行：网络配置读不出')).toHaveLength(2);
+});
+
+it('从停止提示跳来：读到设置后展开小节，焦点落在当前运行位置，只定位一次', async () => {
+  const engine = { ...state(true), placement: { saved: 'wsl2', active: 'wsl2' } } as FeatureState;
+  const control = { error: null, busy: null, save: vi.fn(), reload: vi.fn() } as unknown as FeatureControl;
+  const onLocated = vi.fn();
+  const show = (features: FeatureMap | null, locate: boolean) =>
+    act(async () => root.render(<FeatureSection {...control} features={features} locate={locate} onLocated={onLocated} />));
+  await show(null, true);
+  expect(onLocated).not.toHaveBeenCalled();
+  await show(map(engine), true);
+  await act(async () => { await vi.waitFor(() => expect(onLocated).toHaveBeenCalledOnce()); });
+  expect(host.querySelector('[aria-expanded]')?.getAttribute('aria-expanded')).toBe('true');
+  expect(document.activeElement?.textContent).toBe('虚拟机');
+  // 定位完由用户自己收起，不再弹开
+  await show(map(engine), false);
+  await open();
+  expect(host.querySelector('[aria-expanded]')?.getAttribute('aria-expanded')).toBe('false');
 });

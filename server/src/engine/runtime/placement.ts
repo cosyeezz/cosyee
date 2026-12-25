@@ -4,12 +4,13 @@ import { createServer, type Socket } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { Duplex } from 'node:stream';
-import type { AccountRef } from '@cosyee/shared';
+import { setupIssueOf, type AccountRef } from '@cosyee/shared';
 import {
   EngineFault, fault, vmEgress, type AccountGate, type DriverContext, type DriverSpawnOptions, type EgressBindings, type EngineAdapter, type EngineLog,
   type HostServices, type Placement, type PlacementTarget, type SandboxHandle, type SandboxMount,
 } from '../contract.js';
 import { accountKey, asFault } from './common.js';
+import { egressFault, setupFault } from './ready.js';
 import { connectSandbox, type SandboxClient, type SandboxOptions } from './sandbox.js';
 import { forwardFetch, forwardSpawn } from './forward.js';
 import { RuntimeGate } from './gate.js';
@@ -33,10 +34,16 @@ type Site = Awaited<ReturnType<Placement['driver']>> & {
   client?: SandboxClient;
 };
 
-function blocked(cause?: unknown) {
+function blocked(cause?: unknown, ref?: AccountRef) {
   // 带上引擎错误的文字，才能区分安装失败和断网；普通异常可能含路径或地址，只留在 cause。
   const detail = cause instanceof EngineFault && cause.code !== 'EGRESS_BLOCKED' ? `：${cause.message}` : '';
-  return fault('EGRESS_BLOCKED', `沙箱或网络出口不可用${detail}`, { cause });
+  const message = `沙箱或网络出口不可用${detail}`;
+  // 没有原因或已取消的是并发收尾，重发即可，不算没配置。
+  if (!ref || (cause instanceof EngineFault && ['CANCELLED', 'SESSION_CLOSED'].includes(cause.code))) {
+    return fault('EGRESS_BLOCKED', message, { cause });
+  }
+  const need = setupIssueOf(cause)?.need ?? (cause instanceof EngineFault && cause.code === 'EGRESS_BLOCKED' ? 'network' : 'vm');
+  return setupFault('EGRESS_BLOCKED', message, need, ref, cause);
 }
 
 function same(a: PlacementTarget, b: PlacementTarget) {
@@ -85,7 +92,7 @@ export class RuntimePlacement implements Placement {
         || (expected && !same(target, expected))
         || (target.mode === 'vm' ? !this.options.sandbox || !target.namespaceId || !vmEgress(info) : vmEgress(info))
         || info.state !== 'ok') {
-      throw fault('EGRESS_BLOCKED', info.reason ?? '出口尚未放行');
+      throw info.state === 'ok' ? fault('EGRESS_BLOCKED', info.reason ?? '出口尚未放行') : egressFault(info, ref);
     }
     return target;
   }
@@ -96,7 +103,7 @@ export class RuntimePlacement implements Placement {
     if (target.mode === 'vm' && target.namespaceId && vmEgress(info) && info.state === 'idle'
         && (!this.options.machine || ref.machine === this.options.machine) && this.options.sandbox?.network) {
       try { await this.options.sandbox.network.ensure(target.namespaceId); }
-      catch (e) { throw blocked(e); }
+      catch (e) { throw blocked(e, ref); }
     }
     return this.check(ref, target);
   }
@@ -130,7 +137,7 @@ export class RuntimePlacement implements Placement {
         } };
       } catch (e) {
         await handle?.close();
-        throw blocked(e);
+        throw blocked(e, ref);
       }
     }
     const workDir = await mkdtemp(join(this.options.workRoot ?? tmpdir(), 'engine-driver-'));

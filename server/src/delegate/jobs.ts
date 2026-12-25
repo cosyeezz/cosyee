@@ -4193,6 +4193,7 @@ export class DelegateJobs {
             model: quotaModel(),
             now,
             aborted: ctl.signal.aborted,
+            ...(e instanceof BackendError && e.setup && { setup: e.setup }),
           });
 
           // rate_limit 若 resetsAt 超过 2 分钟，按 quota 处理

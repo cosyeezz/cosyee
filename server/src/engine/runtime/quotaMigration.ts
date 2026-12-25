@@ -3,6 +3,7 @@ import type { AccountRef, ConfigureSession } from '@cosyee/shared';
 import { EngineFault, fault, type DriverSession, type NativeSessionRef } from '../contract.js';
 import { asFault, supported } from './common.js';
 import { migrateWithGate } from './gate.js';
+import { accountReady } from './ready.js';
 import type { Session } from './session.js';
 import type { RecordData } from './store.js';
 
@@ -146,8 +147,9 @@ export async function migrateQuota(s: Session, request: QuotaMigration): Promise
       source();
       for (const ref of [from, to]) {
         const found = accounts.find(a => isDeepStrictEqual(a.ref, ref));
-        if (!found) throw fault('ACCOUNT_NOT_FOUND', '指定账号不存在');
-        if (found.state !== 'ready') throw fault('ACCOUNT_UNAVAILABLE', '指定账号不可用');
+        const missing = accountReady(ref, found);
+        if (missing) throw missing;
+        if (found?.state !== 'ready') throw fault('ACCOUNT_UNAVAILABLE', '指定账号不可用');
       }
 
       if (record.native !== undefined) {

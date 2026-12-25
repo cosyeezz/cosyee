@@ -7,6 +7,7 @@
  * - 数值缺失写 null，不写 0；估算值要标明。
  */
 import type { AskQuestion, ContextUsage, PermissionMode, RunStatus, SkillMode } from '../protocol.ts';
+import type { SetupNeed } from './setup.ts';
 
 export const ENGINE_CONTRACT_VERSION = 1;
 
@@ -365,6 +366,8 @@ export interface EgressInfo {
   state: 'idle' | 'applying' | 'ok' | 'blocked' | 'fault';
   /** 阻断或故障原因，直接给用户看 */
   reason?: string;
+  /** 阻断时缺什么，不填按 network */
+  need?: Extract<SetupNeed, 'engine' | 'network' | 'vm'>;
 }
 
 export interface EngineSessionInfo {

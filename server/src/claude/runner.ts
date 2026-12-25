@@ -1,5 +1,6 @@
 // 一个会话一个 claude 进程（stream-json 双向）。负责：启动 / 读写 / 回合状态机 / control_request /
 // 中断 / 空闲回收。不关心 WebSocket 订阅者，通过 RunnerHooks 把结果交给 manager。
+import type { SetupIssue } from '@cosyee/shared';
 import { assertProxyReady } from '../proxy/runtime.js';
 import { type ChildProcess, spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
@@ -85,6 +86,8 @@ export interface RunnerStopInfo {
   reason: string;
   /** 额度重置时间（epoch 秒，来自本轮 rate_limit_event，仅 rate_limit 且存在时有） */
   resetsAt?: number;
+  /** 账号还缺的配置 */
+  setup?: SetupIssue;
 }
 
 interface CompactTask {

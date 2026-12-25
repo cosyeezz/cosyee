@@ -3,6 +3,7 @@ import { cachePointFromEngineUsage } from './oneshotRunner.js';
 import { EngineFault, fault, type EngineSession } from '../contract.js';
 import { createLocalDualRuntime } from './assemble.js';
 import { createAppTools, type AppToolContext } from './appTools.js';
+import { setupFault } from '../runtime/ready.js';
 import type { ForkIntent } from '../runtime/operations.js';
 import type { LocalDualContext, LocalDualOptions, LocalDualRuntime } from './localTypes.js';
 import { readHasAnyTurn, readRecord } from '../runtime/store.js';
@@ -62,7 +63,7 @@ export class DualApplication {
     } catch (error) {
       this.tools = undefined;
       if (error instanceof EngineFault) throw error;
-      throw fault('ENGINE_UNAVAILABLE', '引擎打不开，请检查数据目录里的引擎库后重试', { cause: error });
+      throw setupFault('ENGINE_UNAVAILABLE', '引擎打不开，请检查数据目录里的引擎库后重试', 'engine', { type: '' }, error);
     }
     this.runtime = runtime;
     for (const cb of this.waiting.splice(0)) cb(runtime);

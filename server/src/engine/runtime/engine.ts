@@ -1,10 +1,11 @@
 import {
-  ENGINE_CONTRACT_VERSION, type AccountRef, type EngineDescriptor, type OpenSession, type ResourcePolicy,
+  ENGINE_CONTRACT_VERSION, setupIssueOf, type AccountRef, type EngineDescriptor, type OpenSession, type ResourcePolicy,
 } from '@cosyee/shared';
 import {
   fault, type DriverAccount, type EngineDriver, type DriverInventory, type DriverProbe, type Engine, type EngineAdapter,
   type ResourceRequest, type ResourceScope,
 } from '../contract.js';
+import { accountReady } from './ready.js';
 import { asFault, resolveResources, supported } from './common.js';
 import { withAccount } from './gate.js';
 import type { RuntimeRegistry } from './index.js';
@@ -116,15 +117,25 @@ export class LocalEngine implements Engine {
   async account(explicit?: AccountRef, o: Pick<OpenSession, 'kind' | 'cwd'> | { cwd?: string } = {}) {
     this.check();
     const id = explicit ? explicit.accountId : await this.adapter.defaultAccount(o);
-    if (id === null) throw fault('ACCOUNT_UNAVAILABLE', '没有可用的默认账号');
-    const found = (await this.accounts()).find((a) => a.ref.accountId === id);
-    if (!found || found.ref.type !== this.type || found.ref.machine !== this.machine
-        || (explicit && (explicit.type !== this.type || explicit.machine !== this.machine))) {
-      throw fault('ACCOUNT_NOT_FOUND', '指定账号不存在');
+    const { placement } = this.registry;
+    const target = { type: this.type, machine: this.machine, accountId: id ?? '' };
+    const own = id !== null && (!explicit || (explicit.type === this.type && explicit.machine === this.machine));
+    const found = own ? (await this.accounts()).find(({ ref }) =>
+      ref.accountId === id && ref.type === this.type && ref.machine === this.machine) : undefined;
+    const egress = own ? placement.egress(target) : undefined;
+    const problem = accountReady(target, found, egress);
+    if (problem) throw problem;
+    if (egress!.state !== 'idle') placement.check(target);
+    return found!.ref;
+  }
+
+  /** 拉起失败时确认是不是本机没装 CLI。安装状态可能还没探测完，所以不提前拦。 */
+  async launch<T>(ref: AccountRef, start: () => Promise<T>): Promise<T> {
+    try { return await start(); } catch (e) {
+      const error = asFault(e);
+      if (error.code !== 'ENGINE_UNAVAILABLE' || setupIssueOf(error) || this.registry.placement.resolve(ref).mode !== 'host') throw e;
+      throw accountReady(ref, { state: 'ready' }, undefined, this.registry.options.installed?.(this.type)) ?? e;
     }
-    if (found.state !== 'ready') throw fault('ACCOUNT_UNAVAILABLE', '指定账号不可用');
-    if (this.registry.placement.egress(found.ref).state !== 'idle') this.registry.placement.check(found.ref);
-    return found.ref;
   }
 
   // 定时任务在 open 前还要按模型目录校准强度；公开查询不携带取消信号。
@@ -197,9 +208,12 @@ export class LocalEngine implements Engine {
       if (!o?.cwd?.trim() || o.sessionId === '') throw fault('INVALID_ARGUMENT', '缺少工作目录或会话 ID');
       const account = await this.account(o.account, { cwd: o.cwd, kind: o.kind ?? 'chat' });
       return withAccount(this.registry.gate, account, '登记会话', async () => {
-        const { driver, account: site, paths } = await this.registry.placement.driver(account);
+        const { driver, account: site, paths } = await this.launch(account, () => this.registry.placement.driver(account));
         const probe = await driver.probe();
-        if (!probe.available) throw fault('ENGINE_UNAVAILABLE', probe.reason ?? '引擎不可用');
+        if (!probe.available) {
+          throw this.registry.placement.resolve(account).mode === 'host' ? accountReady(account, { state: 'ready' }, undefined, probe)!
+            : fault('ENGINE_UNAVAILABLE', probe.reason ?? '引擎不可用');
+        }
         this.disabled = probe.disabled;
         if (this.registry.placement.resolve(account).mode === 'host') this.registry.options.onProbe?.(this.type, probe);
         // Claude 一次性任务沿用旧调用方指定的完整模型名，菜单不完整时由 CLI 校验。

@@ -1,8 +1,9 @@
 // 上下文面板「全局设置」里的「新功能」小节：开关显示已保存的设置，状态文字说明当前是否生效。
-import { Fragment, useId } from 'react';
+import { Fragment, useEffect, useId, useRef } from 'react';
 import { FEATURE_IDS, type EnginePlacement, type FeatureControl, type FeatureId, type FeatureState } from '../../core/features';
-import { Fold, useFoldOpen } from '../context/Fold';
+import { Fold, revealInPanel, useFoldOpen } from '../context/Fold';
 import { Badge, Button, SegmentedControl, Switch, Text, type BadgeVariant } from '../kit';
+import { motionOK } from '../motion/reduced';
 import './FeatureSection.css';
 
 const LABELS: Record<FeatureId, { name: string; hint: string }> = {
@@ -10,6 +11,9 @@ const LABELS: Record<FeatureId, { name: string; hint: string }> = {
   usageV2: { name: '新用量', hint: '按请求记录用量明细。已有旧账本时，切换前仍以旧账本为准。' },
   observability: { name: '系统健康', hint: '记录服务延迟、资源占用与告警。' },
 };
+
+/** 比上下文栏展开动画略长 */
+const LOCATE_MS = 320;
 
 const PLACES = [{ value: 'direct', label: '本机' }, { value: 'wsl2', label: '虚拟机' }] as const;
 const PLACE_NOTES: Record<EnginePlacement, readonly string[]> = {
@@ -34,9 +38,26 @@ function status(state: FeatureState): [string, BadgeVariant] {
   return state.active ? ['已生效', 'ok'] : ['未开启', 'neutral'];
 }
 
-export function FeatureSection({ features, error, busy, save, reload }: FeatureControl) {
+export function FeatureSection({ features, error, busy, save, reload, locate = false, onLocated }: FeatureControl & {
+  /** 展开并滚到运行位置；完成后调用 onLocated */
+  locate?: boolean;
+  onLocated?: () => void;
+}) {
   const [open, toggle] = useFoldOpen('features');
   const id = useId();
+  const placeRef = useRef<HTMLDivElement>(null);
+  const ready = !!features;
+  useEffect(() => {
+    if (!locate || !ready) return;
+    if (!open) return toggle();
+    // 等面板滑出、小节展开完再滚，否则量到的位置不对
+    const timer = window.setTimeout(() => {
+      revealInPanel(placeRef.current, motionOK());
+      placeRef.current?.querySelector<HTMLElement>('[role="radio"][aria-checked="true"], button[aria-pressed="true"]')?.focus({ preventScroll: true });
+      onLocated?.();
+    }, LOCATE_MS);
+    return () => window.clearTimeout(timer);
+  }, [locate, ready, open, toggle, onLocated]);
   if (!features && !error) return null;
   const restart = !!features && FEATURE_IDS.some((key) => pending(features[key]));
   const active = features ? FEATURE_IDS.filter((key) => features[key].active).length : 0;
@@ -80,7 +101,7 @@ export function FeatureSection({ features, error, busy, save, reload }: FeatureC
                 />
               </div>
               {place && (
-                <div className="cz-features__place">
+                <div className="cz-features__place" ref={placeRef}>
                   <SegmentedControl
                     size="sm" aria-label="新引擎运行位置" aria-describedby={`${id}-place`}
                     items={PLACES} value={place} disabled={disabled} aria-disabled={busy === key || undefined}

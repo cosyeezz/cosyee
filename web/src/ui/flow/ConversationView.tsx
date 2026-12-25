@@ -669,6 +669,8 @@ export function ConversationView({
           {placedDividers.trailing.map((d) => <FlowDivider key={d.key} item={d} />)}
           {/* 查不清是否送达的消息不属于任何一轮，没有回合时也要能处置 */}
           {stop?.undelivered && <StopNotice stop={stop} onResolveDelivery={onResolveDelivery} />}
+          {/* 第一条消息就因缺配置没发出去：没有回合可挂，消息已退回输入框，这里只说原因和去处 */}
+          {stop?.setup && !stop.undelivered && allTurns.length === 0 && <StopNotice stop={stop} />}
           {compression && !alreadyDisplayed && <CompressionStatus progress={compression} waiting={waitingMessages} />}
           {footer}
           <ReplyMarks

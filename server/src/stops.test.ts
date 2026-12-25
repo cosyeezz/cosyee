@@ -159,6 +159,18 @@ describe('StopStore 持久化与重启恢复', () => {
     expect(loaded.get(MSG_ID)?.quotaCompact).toBeUndefined();
   });
 
+  it('缺配置的说明存档后仍在，未知类型和多余字段丢弃', async () => {
+    const file = path.join(dir, 'setup.json');
+    const info: StopInfo = { kind: 'fatal', reason: '没登录', attempts: 1, state: 'stopped', at: 1,
+      setup: { need: 'login', type: 'codex', accountId: 'a' } };
+    fs.writeFileSync(file, JSON.stringify({ stops: {
+      [SID]: { ...info, setup: { ...info.setup, token: 'x' } }, [SID2]: { ...info, setup: { need: 'other', type: 'codex' } },
+    } }));
+    const stops = new StopStore(stores.track(new StateStore(file)));
+    expect(stops.get(SID)).toEqual(info);
+    expect(stops.get(SID2)?.setup).toBeUndefined();
+  });
+
   it('额度压缩快照保留 Pi 动态 effort（none/minimal/自定义），保留 Codex 扩展档位并丢弃非法值', async () => {
     const file = path.join(dir, 'pi-quota.json');
     const stopWith = (engine: MainEngineId, effort: string): StopInfo => ({

@@ -10,6 +10,7 @@ import { lazyRetry } from '../../core/lazyRetry';
 import { ErrorBoundary } from '../kit';
 import { Icon } from '../icons/Icon';
 import { AccountFace } from './AccountFace';
+import { ACCOUNTS_OPEN_EVENT, type AccountsFocus } from '../setup/open';
 import { ACCOUNT_AUTH_EVENT, normalizeAccountAuthKind, type AccountAuthDetail, type AccountAuthKind } from './authProfile';
 import { ConfirmActionButton, useDeletePreview } from './ActionButtons';
 
@@ -435,6 +436,19 @@ function LazyAccountMenu({ account, version, remote }: { account: Account | null
     return () => window.removeEventListener(ACCOUNT_AUTH_EVENT, onAuth);
   }, []);
 
+  // 停止提示里的「去登录」「去安装」：打开账号管理并定位
+  const [focusRequest, setFocusRequest] = useState<{ focus: AccountsFocus; seq: number } | null>(null);
+  useEffect(() => {
+    const onOpen = (e: Event) => {
+      const focus = (e as CustomEvent<AccountsFocus | null>).detail;
+      if (!focus) return;
+      setFocusRequest((prev) => ({ focus, seq: (prev?.seq ?? 0) + 1 }));
+      setLoaded(true);
+    };
+    window.addEventListener(ACCOUNTS_OPEN_EVENT, onOpen);
+    return () => window.removeEventListener(ACCOUNTS_OPEN_EVENT, onOpen);
+  }, []);
+
   const trigger = (failed?: () => void) => (
     <div className="cz-sidebar__account-wrap">
       <button
@@ -469,7 +483,7 @@ function LazyAccountMenu({ account, version, remote }: { account: Account | null
       }
     >
       <Suspense fallback={trigger()}>
-        <AccountMenu account={account} version={version} remote={remote} initialOpen={openOnLoad} authRequest={authRequest} />
+        <AccountMenu account={account} version={version} remote={remote} initialOpen={openOnLoad} authRequest={authRequest} focusRequest={focusRequest} />
       </Suspense>
     </ErrorBoundary>
   );

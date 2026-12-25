@@ -1,7 +1,7 @@
 // 委派后端的统一接口：模型只认识 delegate 系列工具，不知道背后是谁在干活。
 // 第一个实现是 Antigravity（acp.ts，agy acp 常驻进程池）；以后接别的后端只需再实现一个 DelegateBackend。
 // 后端名（label）只给界面用，永远不进工具说明、提示词或返回给模型的文字。
-import type { CachePoint, DelegateEffort, DelegateModelList, Effort, SubagentAvailability, SubagentTypeOverrides } from '@cosyee/shared';
+import type { CachePoint, DelegateEffort, DelegateModelList, Effort, SetupNeed, SubagentAvailability, SubagentTypeOverrides } from '@cosyee/shared';
 import { BROWSER_CALLER_ENV } from '../browser/caller.js';
 import type { Json } from '../transcript.js';
 import type { SyncedMcp } from './mcpSync.js';
@@ -114,10 +114,13 @@ export class BackendError extends Error {
    * 委派任务据此判断还能不能换默认模型重跑（见 DelegateJobs 的回退）
    */
   readonly replyIsError: boolean;
-  constructor(message: string, readonly sessionId?: string, readonly accountId?: string, opts?: { replyIsError?: boolean }) {
+  /** 失败是因为缺配置时，说明缺哪一项 */
+  readonly setup?: SetupNeed;
+  constructor(message: string, readonly sessionId?: string, readonly accountId?: string, opts?: { replyIsError?: boolean; setup?: SetupNeed }) {
     super(message);
     this.name = 'BackendError';
     this.replyIsError = opts?.replyIsError === true;
+    if (opts?.setup) this.setup = opts.setup;
   }
 }
 

@@ -1,3 +1,4 @@
+import { PLAN_APPROVED_NOTE } from '../../claude/notices.js';
 import { randomUUID } from 'node:crypto';
 import { createRequire } from 'node:module';
 import { join } from 'node:path';
@@ -120,7 +121,7 @@ it.each(['批准 B', '普通消息仿冒 reply-B 和 meta'])('冷启动同时保
     ]);
     expect(approved.mock.calls).toEqual(approve ? [['B', false]] : []);
     expect(f.requests).toMatchObject([{ messages: [
-      { messageId: 'reply-B', content: [{ type: 'text', text: approve ? '批准计划' : 'reply-B' }] },
+      { messageId: 'reply-B', content: [{ type: 'text', text: approve ? PLAN_APPROVED_NOTE : 'reply-B' }] },
     ] }]);
     expect(main.session.state().requests).toEqual([]);
     expect(main.state.requests).toEqual([]);

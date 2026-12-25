@@ -13,6 +13,7 @@ import type { KeepLoginItem } from './keepLogin.ts';
 import type { TopologyView } from './engine/topology.ts';
 import type { EngineToolStatus } from './engine/tooling.ts';
 import type { EngineErrorCode } from './engine/contract.ts';
+import type { SetupIssue } from './engine/setup.ts';
 import type { AccountDeltaMessage } from './accountSnapshot.ts';
 export * from './accountSnapshot.ts';
 export { makeSubagentAccountPatch, applySubagentAccountPatch } from './subagentAccountPatch.ts';
@@ -3084,6 +3085,8 @@ export interface StopInfo {
   error?: string;
   /** 引擎有没有收到这条消息查不清，等用户选重新发送或放弃（值为消息编号） */
   undelivered?: string;
+  /** 账号还缺哪项配置，界面据此给跳转按钮 */
+  setup?: SetupIssue;
 }
 
 /** 交接时一组账号 / 模型 / 思考程度的选择 */

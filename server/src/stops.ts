@@ -1,6 +1,6 @@
 // 会话因错误停止的记录与错误分类。
 // 数据存在 state.json 的 stops 里，按 sessionId 索引；服务重启时把 retrying 状态的记录改回 waiting。
-import { isMainEffort, type CompactTarget, type QuotaCompactSnapshot, type StopInfo, type StopKind, type StopState } from '@cosyee/shared';
+import { isMainEffort, parseSetupIssue, type CompactTarget, type QuotaCompactSnapshot, type StopInfo, type StopKind, type StopState } from '@cosyee/shared';
 import { isEngineId } from './engine/sessionEngines.js';
 import type { StateStore } from './workspaces.js';
 
@@ -155,6 +155,8 @@ export function cloneStop(info: StopInfo): StopInfo {
   }
   if (nonempty(info.error)) out.error = info.error;
   if (nonempty(info.undelivered)) out.undelivered = info.undelivered;
+  const setup = parseSetupIssue(info.setup);
+  if (setup) out.setup = setup;
   if (info.quotaCompact && info.kind === 'rate_limit') {
     const snapshot = cloneQuotaCompact(info.quotaCompact);
     if (snapshot) out.quotaCompact = snapshot;

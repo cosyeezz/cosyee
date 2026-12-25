@@ -6,8 +6,8 @@ import './AccountManager.css';
 import { useEffect, useLayoutEffect, useRef, useState, useTransition, type ReactNode, type SyntheticEvent } from 'react';
 import { createPortal } from 'react-dom';
 import { DEFAULT_DELEGATE_MAX_RUNS, KIROCLI_NOT_INSTALLED } from '@cosyee/shared';
-import type { AccountDedupeResult, AccountEntry, AccountLastTest, AccountTestResult, AccountUsage, ApiModelMap, AccountFamily, AccountList, AgyAccountEntry, AgyAccountList, AgyTestResult, CodeBuddyAccountEntry, CodeBuddyAccountList, CodexAccountEntry, CodexAccountList, ComponentStatus, DelegateAccountGroup, DshAccountEntry, DshAccountList, PiAccountEntry, PiAccountList, ResetProbeStatus } from '@cosyee/shared';
-import { api } from '../../core/api';
+import type { AccountDedupeResult, AccountEntry, AccountLastTest, AccountTestResult, AccountUsage, ApiModelMap, AccountFamily, AccountList, AgyAccountEntry, AgyAccountList, AgyTestResult, CodeBuddyAccountEntry, CodeBuddyAccountList, CodexAccountEntry, CodexAccountList, ComponentId, ComponentStatus, DelegateAccountGroup, DshAccountEntry, DshAccountList, PiAccountEntry, PiAccountList, ResetProbeStatus } from '@cosyee/shared';
+import { api, ApiError } from '../../core/api';
 import { BrandIcon } from '../icons/BrandIcon';
 import { Icon } from '../icons/Icon';
 import { Badge } from '../kit/Badge';
@@ -15,6 +15,7 @@ import { Button } from '../kit/Button';
 import type { LedgerTarget } from '../ledger/LedgerPanel';
 import { UsageOverview } from '../ledger/UsageOverview';
 import { useMorph } from '../motion/morph';
+import type { AccountsFocus } from '../setup/open';
 import { loginExpiry, subscriptionEstimate } from '../usage/format';
 import {
   AccountQuota, agyWindows, AgyQuotaView, claudeWindows, codebuddyWindows, CodeBuddyQuotaView, CodexQuotaView, codexWindows, creditBriefWindow, dshBalanceLow, DshQuotaView,
@@ -70,6 +71,8 @@ export interface AccountManagerProps extends Omit<ManagerActions, 'version'> {
   refreshFailures?: ReadonlySet<string>;
   onRefresh?: (key: AccountKey) => Promise<void>;
   onLeaveSection?: () => void;
+  /** 打开后定位到哪个分组、哪一行 */
+  focus?: AccountsFocus;
 }
 
 interface ManagerActions {
@@ -555,7 +558,7 @@ const SERVICE_TEXT: Record<NonNullable<ComponentStatus['service']>['state'], str
  * Kiro 分组底下组件的一行状态：kiro.rs 是版本 · 服务状态 · 可用账号数；Kiro CLI 是版本 · 能否用作子代理。
  * 没装时给「安装」按钮，安装中每秒读一次状态。更新、启停在桌面客户端的组件页
  */
-function KiroEngines() {
+function KiroEngines({ inspectNow = false }: { inspectNow?: boolean }) {
   const [items, setItems] = useState<ComponentStatus[] | null>(null);
   const [loading, setLoading] = useState(false);
   const [failed, setFailed] = useState(false);
@@ -569,6 +572,11 @@ function KiroEngines() {
       setLoading(false);
     }
   };
+  useEffect(() => {
+    if (inspectNow) void inspect();
+    // 只在带着安装请求打开时读一次
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
   return items ? <>
     <KiroEngineNote initial={items.find(c => c.id === 'kiro')} />
     <KiroEngineNote initial={items.find(c => c.id === 'kirocli')} id="kirocli" label="Kiro CLI" idle="已登录的 Kiro 账号可直接用作子代理" />
@@ -660,18 +668,75 @@ function KiroEngineNote({ initial, id = 'kiro', label = 'kiro.rs', idle }: { ini
   );
 }
 
+/** 分组里直接安装对应的 CLI；安装请求返回后每秒读一次状态，读不到就继续等 */
+function CliInstall({ id, label }: { id: ComponentId; label: string }) {
+  const [state, setState] = useState<'idle' | 'starting' | 'running' | 'done' | 'failed'>('idle');
+  const busy = state === 'starting' || state === 'running';
+  const [err, setErr] = useState<string | null>(null);
+  const [tick, setTick] = useState(0);
+  const settle = (c: ComponentStatus | undefined) => {
+    if (c?.job?.state === 'running') {
+      setState('running');
+      return false;
+    }
+    setState(c?.installed ? 'done' : 'failed');
+    if (!c?.installed) setErr(c?.job?.error ? `${label} 安装失败：${c.job.error}` : `${label} 安装失败，请稍后重试。`);
+    return true;
+  };
+  useEffect(() => {
+    if (state !== 'running') return;
+    let alive = true;
+    const t = window.setTimeout(() => {
+      api.components().then(
+        (l) => { if (alive && !settle(l.list.find((c) => c.id === id))) setTick((n) => n + 1); },
+        () => alive && setTick((n) => n + 1),
+      );
+    }, 1000);
+    return () => { alive = false; window.clearTimeout(t); };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [state, tick]);
+  const install = async () => {
+    setState('starting');
+    setErr(null);
+    try {
+      settle(await api.updateComponent(id));
+    } catch (e) {
+      setState('failed');
+      setErr(e instanceof ApiError && e.status === 403 ? '远程连接时不能安装，请在运行 Cosyee 的电脑上操作。' : `${label} 安装失败，请稍后重试。`);
+    }
+  };
+  return (
+    <div className="cz-am-install">
+      <span role="status">{state === 'done' ? `${label} 已安装` : busy ? `正在安装 ${label}…` : `没有安装 ${label}`}</span>
+      {state !== 'done' && (
+        <Button size="sm" disabled={busy} onClick={() => void install()}>{busy ? '安装中…' : state === 'failed' ? '重试' : '安装'}</Button>
+      )}
+      {err && <span className="cz-am-install__err" role="alert">{err}</span>}
+    </div>
+  );
+}
 
 type SectionKind = ClaudeKind | 'agy' | 'codex' | 'codebuddy' | 'dsh' | 'pi';
 type TagEdit = { id: string; section: ClaudeKind; initial: string | null; grouped: boolean; token: number };
 
-/** 暂时没装对应 CLI 时分组里的说明 */
-const NOT_INSTALLED: Partial<Record<SectionKind, string>> = {
-  agy: '没有安装 Antigravity CLI',
-  codex: '没有安装 Codex CLI',
-  codebuddy: '没有安装 CodeBuddy Code',
-  dsh: '没有安装 DeepSeek Harness',
-  pi: '没有安装 Pi（可在「组件」里安装）',
+/** 分组对应的 CLI；Kiro 有自己的组件状态，不在这里 */
+const CLI_OF: Record<Exclude<SectionKind, 'kiro'>, { id: ComponentId; label: string }> = {
+  claude: { id: 'claude', label: 'Claude CLI' },
+  api: { id: 'claude', label: 'Claude CLI' },
+  agy: { id: 'agy', label: 'Antigravity CLI' },
+  codex: { id: 'codex', label: 'Codex CLI' },
+  codebuddy: { id: 'codebuddy', label: 'CodeBuddy Code' },
+  dsh: { id: 'dsh', label: 'DeepSeek Harness' },
+  pi: { id: 'pi', label: 'Pi' },
 };
+
+/** 引擎类型对应的分组；Claude 账号按接入方式再分，账号还没读到时先落在订阅分组 */
+function sectionOf({ type, accountId }: AccountsFocus, claude: readonly AccountEntry[]): SectionKind {
+  if (type === 'kirocli') return 'kiro';
+  if (type === 'agy' || type === 'codex' || type === 'codebuddy' || type === 'dsh' || type === 'pi') return type;
+  const hit = accountId && claude.find(a => a.id === accountId);
+  return hit ? claudeKind(hit) : 'claude';
+}
 
 export function AccountManager(p: AccountManagerProps) {
   const vmMode = useVmMode();
@@ -701,7 +766,7 @@ export function AccountManager(p: AccountManagerProps) {
   const tagFocus = useRef<{ edit: TagEdit; expected: string } | null>(null);
   const [mainBusy, setMainBusy] = useState<string | null>(null);
   /** 左侧选中的服务商 */
-  const [sel, setSel] = useState<SectionKind>('claude');
+  const [sel, setSel] = useState<SectionKind>(() => p.focus ? sectionOf(p.focus, data?.list ?? []) : 'claude');
   const [target, setTarget] = useState<SectionKind>(sel);
   const [isPending, startTransition] = useTransition();
   const switching = isPending && target !== sel;
@@ -1578,6 +1643,27 @@ export function AccountManager(p: AccountManagerProps) {
       && !more.closest('[inert], [hidden], [aria-hidden="true"]')) more.focus({ preventScroll: true });
   });
 
+  /** 还没完成的定位：账号数据到了才找得到行；用户自己切了分组就作罢 */
+  const locate = useRef(p.focus);
+  useEffect(() => {
+    const focus = locate.current;
+    if (!focus) return;
+    const kind = sectionOf(focus, list);
+    if (kind !== sel) {
+      setTarget(kind);
+      setSel(kind);
+      return;
+    }
+    if (!focus.accountId || !cur || cur.s.kind !== kind) return;
+    const key = cur.v.rows.find(r => r.key.slice(r.key.indexOf(':') + 1) === focus.accountId)?.key;
+    const row = key && [...panelRef.current?.querySelectorAll<HTMLElement>('[data-row]') ?? []].find(el => el.dataset.row === key);
+    if (!row) return;
+    locate.current = undefined;
+    row.scrollIntoView?.({ block: 'nearest' });
+    row.dataset.located = '';
+    row.querySelector<HTMLButtonElement>('.cz-am-more')?.focus({ preventScroll: true });
+  });
+
   const selectSection = (kind: SectionKind, tab: HTMLButtonElement) => {
     // 行菜单挂在 body，不受面板 inert 约束。先按原有规则关闭顶层，再允许切换。
     if (modalCovered || panelRef.current?.querySelector('.cz-am-more[aria-expanded="true"]')) return;
@@ -1586,6 +1672,7 @@ export function AccountManager(p: AccountManagerProps) {
       // 外部增量移走了确认卡所在行，不让已卸载的弹窗继续锁住导航。
       cancelRemove();
     }
+    locate.current = undefined;
     tab.focus({ preventScroll: true });
     if (kind === sel) return cancelSwitch();
     tagFocus.current = null;
@@ -1662,10 +1749,12 @@ export function AccountManager(p: AccountManagerProps) {
             </div>
           )}
         </div>
-        {!v.installed && <div className="cz-am-empty">{NOT_INSTALLED[s.kind]}</div>}
+        {s.kind !== 'kiro' && (!v.installed || (p.focus?.install && sectionOf(p.focus, list) === s.kind)) && (
+          vmMode ? !v.installed && <div className="cz-am-empty">没有安装 {CLI_OF[s.kind].label}</div> : <CliInstall {...CLI_OF[s.kind]} />
+        )}
         {s.kind === 'kiro' && !vmMode && (
           <div className="cz-am-engines">
-            <KiroEngines />
+            <KiroEngines inspectNow={!!p.focus?.install} />
           </div>
         )}
         {v.installed && v.rows.length === 0 && <div className="cz-am-empty">{s.empty}</div>}

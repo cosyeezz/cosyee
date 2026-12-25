@@ -1,4 +1,4 @@
-// 新功能与新引擎预览：?dev=features&view=<panel|capabilities|usage|health>&case=<normal|empty|loading|error|off>（&h=<px> 面板高度，&placement=wsl2 运行位置选虚拟机）
+// 新功能与新引擎预览：?dev=features&view=<panel|capabilities|usage|health>&case=<normal|empty|loading|error|off>（&h=<px> 面板高度，&placement=wsl2 运行位置选虚拟机，&problem=<文字> 这次不能运行的原因）
 // 全部用合成数据拦截请求，不连服务端。off：三个功能都没开启，只剩开关本身。
 import { useMemo, useState } from 'react';
 import {
@@ -41,7 +41,8 @@ const now = Date.now();
 
 let features: FeatureMap = {
   engineV2: { saved: true, active: scene !== 'off', locked: false,
-    placement: { saved: query.get('placement') === 'wsl2' ? 'wsl2' : 'direct', active: scene === 'off' ? null : 'direct' } },
+    placement: { saved: query.get('placement') === 'wsl2' ? 'wsl2' : 'direct', active: scene === 'off' ? null : 'direct',
+      ...(query.get('problem') ? { problem: query.get('problem')! } : {}) } },
   usageV2: { saved: scene !== 'off', active: false, locked: false },
   observability: { saved: scene !== 'off', active: scene !== 'off', locked: scene !== 'off' },
 };
