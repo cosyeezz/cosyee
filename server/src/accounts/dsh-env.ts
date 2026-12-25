@@ -4,8 +4,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { cleanEnv } from '../claude/bin.js';
-import { writeDshPatch } from '../delegate/dshPatch.js';
-import { readDshAccountMeta } from './dsh-status.js';
 
 /** 不能带进子进程的 Cosyee 内部变量（同 codex-env） */
 const COSYEE_SENSITIVE = /^COSYEE_(?:AGENT_TOKEN|API_URL|HOST|PORT|WEB_PORT|HOME|ACCOUNTS_DIR|[A-Z_]*ACCOUNTS_DIR|DEFS|TERM_[A-Z_]*|TERMINAL_CWD|KIRO_RS|SNIPPET|PICKER_PS|DSH)$|^COSYEE_[A-Z_]*(?:TOKEN|SECRET|KEY|PASSWORD)$/i;
@@ -35,20 +33,4 @@ export function dshAccountEnv(dir: string, base: NodeJS.ProcessEnv = process.env
 export function ensureDshHome(dir: string): void {
   const home = path.resolve(dir);
   fs.mkdirSync(path.join(home, 'agents'), { recursive: true, mode: 0o700 });
-}
-
-/**
- * dsh acp 的启动参数（不含 node 与 bin.js）：固定 acp profile，叠加 Cosyee 的覆盖层
- * （禁子代理 / 会话上传 / 交互插件；API Key 账号的自定义 Base URL）。
- * 覆盖层每次重写，账号改了 Base URL 下次起进程就生效。
- */
-export function dshAccountArgs(dir: string, extraPatches?: readonly string[]): string[] {
-  ensureDshHome(dir);
-  const meta = readDshAccountMeta(dir);
-  const patch = writeDshPatch(dir, { baseUrl: meta?.method === 'apiKey' ? meta.baseUrl : null });
-  const args = ['--profile', 'acp', '--patch', patch];
-  if (extraPatches) {
-    for (const p of extraPatches) args.push('--patch', p);
-  }
-  return args;
 }

@@ -38,12 +38,13 @@ export async function checkNode(ctx: DriverContext, cli: Cli) {
   if (!supportsNode(version)) throw fail();
 }
 
-const always = [
+export const DSH_DISABLED_PLUGINS = [
   'subagent', 'agent-team', 'tool-agent-team', 'subagent-spawn-in-process', 'subagent-fork-in-process',
   'tool-subagent-control', 'tool-subagent', 'tool-subagent-fork', 'workflow-ptc', 'tool-workflow',
   'session-log-deepseek', 'session-telemetry-otel', 'otel', 'goal', 'tool-goal', 'goal-round-driver',
-  'command-goal', 'plan-mode', 'user-questions', 'skill', 'skill-filesystem', 'tool-skill', 'upstream-skills', 'tool-todo',
-];
+  'command-goal', 'plan-mode', 'user-questions', 'skill', 'skill-filesystem', 'tool-skill', 'tool-todo',
+] as const;
+const EXTRA_ALWAYS_DISABLED = ['upstream-skills'] as const;
 const groups: Record<string, string[]> = {
   shell: ['tool-bash', 'tool-pwsh'], task: ['tool-jobs'], web: ['tool-web', 'web', 'web-search-deepseek',
     'web-deepseek-api', 'web-fetch-http'], read: ['tool-fs', 'tool-fs-search', 'tool-working-directory'],
@@ -57,9 +58,19 @@ const TUNABLE_PLUGINS = new Set([
   'skill', 'skill-filesystem', 'tool-skill', 'tool-todo',
 ]);
 
-export function disabledPlugins(policy: ToolPolicy, tuning?: DelegateTuningPolicy) {
+export const DSH_LOCKED_DISABLED_PLUGINS: readonly string[] = DSH_DISABLED_PLUGINS.filter(
+  id => !TUNABLE_PLUGINS.has(id) || isLockedTool(id, 'dsh'),
+);
+
+export function dshEffectiveDisabledPlugins(tuning?: DelegateTuningPolicy): string[] {
   const allow = new Set((tuning?.allow ?? []).filter(id => TUNABLE_PLUGINS.has(id) && !isLockedTool(id, 'dsh')));
-  const result = new Set(always.filter(id => !allow.has(id)));
+  const base = DSH_DISABLED_PLUGINS.filter(id => !allow.has(id));
+  const extra = (tuning?.deny ?? []).filter(id => !bridgeTool(id) && !isLockedTool(id, 'dsh'));
+  return [...new Set([...base, ...extra])];
+}
+
+export function disabledPlugins(policy: ToolPolicy, tuning?: DelegateTuningPolicy) {
+  const result = new Set([...dshEffectiveDisabledPlugins(tuning), ...EXTRA_ALWAYS_DISABLED]);
   const unsupported = () => { throw fault('UNSUPPORTED', 'dsh 只能按插件禁用工具，无法单独隐藏指定工具'); };
   if (policy.only) {
     if (policy.only.some(id => !bridgeTool(id))) unsupported();
@@ -75,10 +86,6 @@ export function disabledPlugins(policy: ToolPolicy, tuning?: DelegateTuningPolic
     if (bridgeTool(id) || result.has(id) || isLockedTool(id, 'dsh')) continue;
     if (policy.only) continue;
     if (!Object.values(groups).flat().includes(id)) unsupported();
-    result.add(id);
-  }
-  for (const id of tuning?.deny ?? []) {
-    if (bridgeTool(id) || result.has(id) || isLockedTool(id, 'dsh')) continue;
     result.add(id);
   }
   return [...result];

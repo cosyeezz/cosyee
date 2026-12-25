@@ -25,12 +25,13 @@ description: 仅在用户主动要求时触发。测量各委派后端（claude 
 - 1 个只测不调后端：`pi`
 
 各后端生效名单规则：
-- `deny` 类（`claude`、`codex`、`codebuddy`、`dsh`、`kirocli`）：`effective = (defaults ∪ extraDenied) − allowed`
-- `allow` 类（`agy` 白名单）：`effective = (defaults ∪ allowed) − extraDenied`
+- `deny` 类（`claude`、`codex`、`codebuddy`、`dsh`、`kirocli`）：`effective = (defaults ∪ extraDenied) − (allowed − locked)`
+- `allow` 类（`agy` 白名单）：`effective = (defaults ∪ (allowed − locked)) − extraDenied`
+- `locked` 里的项不能放开。
 
 ## 标准流程
 
-1. **查看当前生效名单**：先执行 `{{TUNING_CMD}} get`，了解各后端当前的 `defaults`、`tuning` 与 `effective`。
+1. **查看当前生效名单**：先执行 `{{TUNING_CMD}} get`，了解各后端当前的 `defaults`、`locked`、`tuning` 与 `effective`。
 2. **逐个探测已安装后端**：
    - 准备一个临时输出目录（如 `tmp-probe`），对目标后端依次运行 `{{PROBE_CMD}} <backend> --out <dir>`。
    - 若返回 `{"ok": false, "reason": "..."}`（未安装或未登录），如实记录跳过原因，继续测下一个。
@@ -65,8 +66,8 @@ description: 仅在用户主动要求时触发。测量各委派后端（claude 
 | 后端 | 常量名 | 源码位置 | 单位 / 语义 |
 |---|---|---|---|
 | `claude` | `CLAUDE_DELEGATE_DISALLOWED_TOOLS` | `server/src/delegate/parse/claude.ts` | 工具名（deny） |
-| `codex` | `CODEX_DELEGATE_DISABLED_FEATURES` | `server/src/delegate/parse/codex.ts` | 功能开关名（deny） |
-| `agy` | `AGY_DELEGATE_AGENT_TOOLS` | `server/src/accounts/agy-env.ts` | 工具名（allow 白名单） |
-| `codebuddy` | `CODEBUDDY_DENIED_TOOLS` | `server/src/accounts/codebuddy-env.ts` | 工具名（deny） |
-| `dsh` | `DSH_DISABLED_PLUGINS` | `server/src/delegate/dshPatch.ts` | 插件 id（deny） |
-| `kirocli` | `KIROCLI_EXCLUDED_TOOLS` | `server/src/delegate/parse/kirocli.ts` | 工具名/通配（deny） |
+| `codex` | `CODEX_DELEGATE_DISABLED_FEATURES` | `server/src/engine/adapters/codex/pool.ts` | 功能开关名（deny） |
+| `agy` | `AGY_DELEGATE_TOOLS` | `server/src/engine/adapters/agy/agents.ts` | 工具名（allow 白名单） |
+| `codebuddy` | `CODEBUDDY_DENIED_TOOLS` | `server/src/engine/adapters/codebuddy/protocol.ts` | 工具名（deny） |
+| `dsh` | `DSH_DISABLED_PLUGINS` | `server/src/engine/adapters/dsh/profile.ts` | 插件 id（deny） |
+| `kirocli` | `KIROCLI_EXCLUDED_TOOLS` | `server/src/engine/adapters/kirocli/protocol.ts` | 工具名/通配（deny） |

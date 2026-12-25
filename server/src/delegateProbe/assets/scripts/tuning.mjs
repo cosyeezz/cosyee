@@ -15,7 +15,7 @@ if (!cmd || cmd === '-h' || cmd === '--help') {
   process.stderr.write(
     [
       '用法: node tuning.mjs <子命令>',
-      '  get                   读取当前覆盖与各后端默认/生效名单',
+      '  get                   读取当前覆盖与各后端默认/锁定/生效名单',
       '  set <json|@file>      整体替换 { extraDenied, allowed }',
       '  probe <backend>       记录该后端本次探测时的 CLI 版本',
     ].join('\n') + '\n',

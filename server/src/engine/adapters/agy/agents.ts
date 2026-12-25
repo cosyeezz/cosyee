@@ -4,7 +4,7 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { lstat, mkdir, readFile, rename, unlink, writeFile } from 'node:fs/promises';
 import path from 'node:path';
-import { isHostBlockedTool, isLockedTool } from '@cosyee/shared';
+import { HOST_BLOCKED_TOOLS_BY_ENGINE, isHostBlockedTool, isLockedTool, type DelegateTuningPolicy } from '@cosyee/shared';
 import { fault, type DriverStart, type ResolvedResources } from '../../contract.js';
 import { declaredReadOnly } from '../../resources/planMcp.js';
 import { toolAllowed } from '../../resources/tools.js';
@@ -52,15 +52,23 @@ export interface AgyAgent {
   content: string;
 }
 
+export const AGY_LOCKED_BLOCKED_TOOLS: readonly string[] = [
+  ...(HOST_BLOCKED_TOOLS_BY_ENGINE.agy ?? []),
+  'ask_question',
+];
+
+export function agyDelegateEffectiveTools(tuning?: DelegateTuningPolicy): string[] {
+  const denied = new Set(tuning?.deny ?? []);
+  const added = (tuning?.allow ?? []).filter(
+    (id) => AGY_KNOWN_TOOLS.has(id) && !isHostBlockedTool(id, 'agy') && toolCategoryFor(id) !== 'ask',
+  );
+  return [...new Set([...AGY_DELEGATE_TOOLS, ...added])].filter((id) => !denied.has(id));
+}
+
 export function agyAgentTools(spec: Pick<DriverStart, 'kind' | 'resources' | 'unattended'> & { ephemeral?: boolean }): string[] {
   let base: string[];
   if (spec.kind === 'delegate') {
-    const tuning = !spec.ephemeral ? spec.resources.tuning : undefined;
-    const denied = new Set(tuning?.deny ?? []);
-    const added = (tuning?.allow ?? []).filter(
-      (id) => AGY_KNOWN_TOOLS.has(id) && !isHostBlockedTool(id, 'agy'),
-    );
-    base = [...new Set([...AGY_DELEGATE_TOOLS, ...added])].filter((id) => !denied.has(id));
+    base = agyDelegateEffectiveTools(!spec.ephemeral ? spec.resources.tuning : undefined);
   } else {
     base = [...AGY_INTERACTIVE_TOOLS];
   }

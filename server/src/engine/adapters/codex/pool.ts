@@ -6,20 +6,23 @@ import { currentStartSignal, withoutStartAttempt } from '../../shared/startScope
 import { SHAPE_TOOL } from './common/resources.js';
 import { cancelled, checkCancelled, childEnv, locate, Rpc, Slots, waitFor, type Cli, type Json, type Waiter } from './common/rpc.js';
 
-const DEFAULT_DISABLED_FEATURES = [
+export const CODEX_DELEGATE_DISABLED_FEATURES = [
   'computer_use', 'multi_agent', 'goals', 'sleep_tool', 'plugins', 'apps', 'tool_suggest',
   'image_generation', 'browser_use',
 ] as const;
 const FEATURE_RE = /^[A-Za-z0-9_]+(\.[A-Za-z0-9_]+)*$/;
 /** 原生子代理与 hooks 由固定安全基线控制，不允许被 delegateTuning 放开或改写 */
 const LOCKED_DISABLED_FEATURES = new Set(['multi_agent', 'hooks', 'multi_agent_v2']);
+export const CODEX_LOCKED_DISABLED_FEATURES: readonly string[] = CODEX_DELEGATE_DISABLED_FEATURES.filter(
+  f => LOCKED_DISABLED_FEATURES.has(f),
+);
 
 export function codexDisabledFeatures(tuning?: DelegateTuningPolicy): string[] {
   const allow = new Set((tuning?.allow ?? []).filter(
-    f => (DEFAULT_DISABLED_FEATURES as readonly string[]).includes(f) && !LOCKED_DISABLED_FEATURES.has(f),
+    f => (CODEX_DELEGATE_DISABLED_FEATURES as readonly string[]).includes(f) && !LOCKED_DISABLED_FEATURES.has(f),
   ));
   const out: string[] = [];
-  for (const f of [...DEFAULT_DISABLED_FEATURES, ...(tuning?.deny ?? [])]) {
+  for (const f of [...CODEX_DELEGATE_DISABLED_FEATURES, ...(tuning?.deny ?? [])]) {
     if (!FEATURE_RE.test(f)) continue;
     if (f === 'hooks' || f === 'multi_agent_v2' || f.startsWith('multi_agent_v2.')) continue;
     if (allow.has(f)) continue;

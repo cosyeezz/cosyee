@@ -2,48 +2,11 @@
 // 格式与 profiles/<profile>/cordis.patch.yml 相同：顶层 YAML 数组，每项 { id, name?, config?, disabled? }。
 import fs from 'node:fs';
 import path from 'node:path';
-import { tunedDenyList } from '@cosyee/shared';
 import { codeBuddyBuiltinModels } from '../codebuddy/native/codebuddy/models.js';
 import { DELEGATE_NATIVE_COMPACT_RATIO, nativeCompactTokens } from './compact.js';
-import { getDelegateTuning } from './tuning.js';
 
-export const DSH_PATCH_FILE = 'cosyee.patch.yml';
 /** 按需压缩临时覆盖层默认文件名（独立于 cosyee.patch.yml，避免污染常驻进程配置） */
 export const DSH_COMPACT_PATCH_FILE = 'cosyee.compact.patch.yml';
-
-/**
- * 委派时必须禁用的插件：
- * - 子代理 / 团队 / 工作流：委派任务本身就是子代理，不许再往下分派（DELEGATE_ROLE_INSTRUCTIONS 同理）；
- * - session-log-deepseek：会把会话内容上传到 DeepSeek（日志里能看到 delivery-accepted），委派不该外发；
- * - 遥测（otel）：DSH_TELEMETRY_DISABLED 之外再兜一层；
- * - goal / plan-mode / user-questions：都要人在终端里交互，无头委派用不上，开着只会卡住等回答；
- * - skill / skill-filesystem / tool-skill / tool-todo：委派不加载 CLI 自带 skill，也不用 todo 工具。
- */
-export const DSH_DISABLED_PLUGINS: readonly string[] = [
-  'subagent',
-  'agent-team',
-  'tool-agent-team',
-  'subagent-spawn-in-process',
-  'subagent-fork-in-process',
-  'tool-subagent-control',
-  'tool-subagent',
-  'tool-subagent-fork',
-  'workflow-ptc',
-  'tool-workflow',
-  'session-log-deepseek',
-  'session-telemetry-otel',
-  'otel',
-  'goal',
-  'tool-goal',
-  'goal-round-driver',
-  'command-goal',
-  'plan-mode',
-  'user-questions',
-  'skill',
-  'skill-filesystem',
-  'tool-skill',
-  'tool-todo',
-];
 
 /** API Key 路由插件（自定义 Base URL 写到它的 config.baseURL） */
 export const DSH_API_KEY_LLM = { id: 'llm-deepseek', name: '@deepseek-ai/dsh-llm-deepseek-api-key' } as const;
@@ -198,41 +161,6 @@ export function computeDshCompactRatios(usedTokens: number | undefined, window =
 
 const q = (s: string): string => JSON.stringify(s);
 
-/** 生成覆盖层 YAML；baseUrl 为 null 时不改路由；指向本机 CodeBuddy 网关时补 models 与 defaultContextWindow */
-export function renderDshPatch(o: { baseUrl?: string | null } = {}): string {
-  const lines = ['# Cosyee 生成，每次启动 dsh 前覆盖；不要手改。'];
-  const isGateway = isLocalCodeBuddyGatewayUrl(o.baseUrl);
-  const gatewayModels = isGateway ? dshCodeBuddyGatewayModels() : null;
-  const effectiveWindow = isGateway
-    ? (gatewayModels?.[0]?.contextWindow ?? DSH_DEFAULT_CONTEXT_WINDOW)
-    : DSH_CONTEXT_WINDOW;
-  if (o.baseUrl) {
-    lines.push(`- id: ${DSH_API_KEY_LLM.id}`, `  name: ${q(DSH_API_KEY_LLM.name)}`, '  config:', `    baseURL: ${q(o.baseUrl)}`);
-    if (gatewayModels && gatewayModels.length > 0) {
-      lines.push(`    defaultContextWindow: ${effectiveWindow}`, '    models:');
-      for (const m of gatewayModels) {
-        lines.push(
-          `      - id: ${q(m.id)}`,
-          `        name: ${q(m.name)}`,
-          `        contextWindow: ${m.contextWindow}`,
-          `        maxTokens: ${m.maxTokens}`,
-          `        inputModalities: [${m.inputModalities.map(q).join(', ')}]`,
-        );
-      }
-    }
-  }
-  const nativeRatios = dshNativeCompactRatios(effectiveWindow);
-  lines.push(
-    `- id: ${DSH_COMPACTION.id}`,
-    `  name: ${q(DSH_COMPACTION.name)}`,
-    '  config:',
-    `    thresholdRatio: ${nativeRatios.thresholdRatio}`,
-    `    retainRatio: ${nativeRatios.retainRatio}`,
-  );
-  for (const id of tunedDenyList(DSH_DISABLED_PLUGINS, 'dsh', getDelegateTuning())) lines.push(`- id: ${id}`, '  disabled: true');
-  return lines.join('\n') + '\n';
-}
-
 /** 生成按需压缩临时覆盖层 YAML：dsh 叠加 --patch 时整块替换 config，必须同时写 thresholdRatio 和 retainRatio */
 export function renderDshCompactPatch(ratios: DshCompactRatios): string {
   return [
@@ -253,16 +181,5 @@ export function writeDshCompactPatch(dir: string, ratios: DshCompactRatios, o: {
   fs.mkdirSync(resolved, { recursive: true, mode: 0o700 });
   const p = path.join(resolved, name);
   fs.writeFileSync(p, renderDshCompactPatch(ratios), { mode: 0o600 });
-  return p;
-}
-
-/** 写覆盖层到账号目录，返回绝对路径；内容没变不重写 */
-export function writeDshPatch(dir: string, o: { baseUrl?: string | null } = {}): string {
-  const p = path.join(path.resolve(dir), DSH_PATCH_FILE);
-  const text = renderDshPatch(o);
-  try {
-    if (fs.readFileSync(p, 'utf8') === text) return p;
-  } catch { /* 不存在 */ }
-  fs.writeFileSync(p, text, { mode: 0o600 });
   return p;
 }

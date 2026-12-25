@@ -225,7 +225,7 @@ export async function callAgentApi(method, pathname, body) {
 export async function resolveEffectiveTuning(backend) {
   const fallback = FALLBACK_TUNING_DEFAULTS[backend];
   if (!fallback) {
-    return { source: 'none', kind: null, unit: null, effective: [] };
+    return { source: 'none', kind: null, unit: null, effective: [], locked: [] };
   }
   try {
     const res = await callAgentApi('GET', '/api/delegate/agent/tuning');
@@ -236,6 +236,7 @@ export async function resolveEffectiveTuning(backend) {
         kind: info.kind ?? fallback.kind,
         unit: info.unit ?? fallback.unit,
         effective: info.effective.filter((x) => typeof x === 'string'),
+        locked: Array.isArray(info.locked) ? info.locked.filter((x) => typeof x === 'string') : [],
       };
     }
   } catch {
@@ -246,6 +247,7 @@ export async function resolveEffectiveTuning(backend) {
     kind: fallback.kind,
     unit: fallback.unit,
     effective: [...fallback.defaults],
+    locked: [],
   };
 }
 

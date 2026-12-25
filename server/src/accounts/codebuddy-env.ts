@@ -10,9 +10,9 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { tunedDenyList } from '@cosyee/shared';
 import { cleanEnv } from '../claude/bin.js';
 import { getDelegateTuning } from '../delegate/tuning.js';
+import { CODEBUDDY_DENIED_TOOLS, CODEBUDDY_LOCKED_DENIED_TOOLS, codeBuddyEffectiveDeniedTools } from '../engine/adapters/codebuddy/protocol.js';
 import { mkdirPrivate } from './fs.js';
 
 /** 凭据文件名（来自 CLI 的 product.json authentication.id） */
@@ -54,28 +54,13 @@ export function localCredFile(): string {
   return credFileIn(os.homedir());
 }
 
-/**
- * 委派时隐藏的 CLI 自带工具（写进账号的 settings.json permissions.deny；ACP 模式下 --disallowedTools 不生效，实测这样可以）：
- * 子代理 / 团队 / 任务编排（防套娃）、计划模式进出、worktree、定时任务、推送、交互提问、生成类工具、自带 skill。
- */
-export const CODEBUDDY_DENIED_TOOLS = [
-  'Agent', 'Task', 'TeamCreate', 'TeamDelete', 'SendMessage',
-  'TaskCreate', 'TaskGet', 'TaskUpdate', 'TaskList', 'TaskStop', 'TaskOutput',
-  'CronCreate', 'CronDelete', 'CronList',
-  'Workflow', 'WorkflowDone',
-  'EnterPlanMode', 'ExitPlanMode', 'EnterWorktree', 'LeaveWorktree',
-  'PushNotification', 'AskUserQuestion', 'ReportFindings',
-  'ImageGen', 'VideoGen', 'Artifact', 'ArtifactControl', 'LibraryUpload',
-  'Skill',
-] as const;
-
 /** 账号目录的 CLI 配置目录 */
 export function configDirOf(home: string): string {
   return path.join(home, '.codebuddy');
 }
 
 /**
- * 确保账号的 settings.json 里 permissions.deny 包含 CODEBUDDY_DENIED_TOOLS 与覆盖配置追加的、去掉覆盖配置放开的（保留用户自己加的其它设置）。
+ * 确保账号的 settings.json 里 permissions.deny 包含 CODEBUDDY_DENIED_TOOLS 与覆盖配置追加的、去掉覆盖配置放开的（锁定底线项不移除，保留用户自己加的其它设置）。
  * 每次起进程前调用，幂等；写失败不影响启动。
  */
 export function ensureCodeBuddySettings(home: string): void {
@@ -95,14 +80,21 @@ export function ensureCodeBuddySettings(home: string): void {
       : {};
     const deny = Array.isArray(perms.deny) ? perms.deny.filter((x): x is string => typeof x === 'string') : [];
     const tuning = getDelegateTuning();
-    const allowed = tuning.allowed.codebuddy ?? [];
-    const missing = tunedDenyList(CODEBUDDY_DENIED_TOOLS, 'codebuddy', tuning).filter((t) => !deny.includes(t));
+    const locked = new Set(CODEBUDDY_LOCKED_DENIED_TOOLS);
+    const allowed = (tuning.allowed.codebuddy ?? []).filter((t) => !locked.has(t));
+    const effective = codeBuddyEffectiveDeniedTools({
+      deny: tuning.extraDenied.codebuddy,
+      allow: tuning.allowed.codebuddy,
+    });
+    const missing = effective.filter((t) => !deny.includes(t));
     const kept = deny.filter((t) => !allowed.includes(t));
     if (!missing.length && kept.length === deny.length && cur.permissions === perms) return;
     const next = { ...cur, permissions: { ...perms, deny: [...kept, ...missing] } };
     fs.writeFileSync(file, JSON.stringify(next, null, 2) + '\n', { mode: 0o600 });
   } catch { /* 写不了就算了：只影响工具隐藏，委派仍可用 */ }
 }
+
+export { CODEBUDDY_DENIED_TOOLS };
 
 /**
  * 运行 / 登录 codebuddy 的环境变量：

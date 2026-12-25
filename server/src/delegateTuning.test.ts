@@ -1,19 +1,33 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { sanitizeDelegateTuning, tunedAllowList, tunedDenyList } from '@cosyee/shared';
+import { HOST_BLOCKED_TOOLS_BY_ENGINE, sanitizeDelegateTuning, tunedAllowList, tunedDenyList } from '@cosyee/shared';
 import { afterEach, describe, expect, it } from 'vitest';
-import { agyDelegateAgentContent, AGY_DELEGATE_AGENT_TOOLS } from './accounts/agy-env.js';
-import { CODEBUDDY_DENIED_TOOLS, ensureCodeBuddySettings } from './accounts/codebuddy-env.js';
+import { ensureCodeBuddySettings } from './accounts/codebuddy-env.js';
+import { AGY_DELEGATE_TOOLS, agyAgentTools } from './engine/adapters/agy/agents.js';
+import { CODEBUDDY_DENIED_TOOLS, codeBuddyArgs } from './engine/adapters/codebuddy/protocol.js';
+import { codexDisabledFeatures } from './engine/adapters/codex/pool.js';
+import { DSH_DISABLED_PLUGINS, disabledPlugins } from './engine/adapters/dsh/profile.js';
+import { KIROCLI_EXCLUDED_TOOLS, kiroMeta } from './engine/adapters/kirocli/protocol.js';
+import type { ResolvedResources } from './engine/contract.js';
 import { createDelegateBackend } from './engine/host/delegateBackend.js';
 import { CLAUDE_DELEGATE_DISALLOWED_TOOLS } from './delegate/parse/claude.js';
-import { DSH_DISABLED_PLUGINS, renderDshPatch } from './delegate/dshPatch.js';
-import { KIROCLI_EXCLUDED_TOOLS } from './delegate/parse/kirocli.js';
 import { NATIVE_SUBAGENT_TOOLS } from './delegate/mcp.js';
 import { getDelegateTuning, setDelegateTuning } from './delegate/tuning.js';
 import { delegateTuningView } from './delegate/tuningView.js';
 import { StateStore } from './workspaces.js';
 import { TestStores } from '../test-setup/state-stores.js';
+
+function emptyResources(extra?: Partial<ResolvedResources>): ResolvedResources {
+  return {
+    revision: 'test',
+    tools: {},
+    skills: [],
+    mcp: [],
+    cosyeeTools: [],
+    ...extra,
+  };
+}
 
 const stores = new TestStores();
 afterEach(() => setDelegateTuning(undefined));
@@ -67,30 +81,43 @@ describe('各后端默认不变、覆盖生效', () => {
   });
 
   it('agy：子代理工具表按覆盖增减', () => {
-    expect(agyDelegateAgentContent()).toContain(`tools: [${AGY_DELEGATE_AGENT_TOOLS.join(', ')}]`);
-    setDelegateTuning({ extraDenied: { agy: ['search_web'] }, allowed: { agy: ['list_dir'] } });
-    expect(agyDelegateAgentContent()).toContain('tools: [read_file, write_file, edit_file, run_command, list_dir]');
+    expect(agyAgentTools({
+      kind: 'delegate',
+      unattended: true,
+      ephemeral: false,
+      resources: emptyResources({ tools: { unattended: true } }),
+    })).toEqual([...AGY_DELEGATE_TOOLS]);
+    expect(agyAgentTools({
+      kind: 'delegate',
+      unattended: true,
+      ephemeral: false,
+      resources: emptyResources({
+        tools: { unattended: true },
+        tuning: { deny: ['search_web'], allow: ['schedule'] },
+      }),
+    })).toEqual(['read_file', 'write_file', 'edit_file', 'run_command', 'schedule']);
   });
 
-  it('dsh：插件按覆盖增减', () => {
-    setDelegateTuning({ extraDenied: { dsh: ['tool-extra'] }, allowed: { dsh: [DSH_DISABLED_PLUGINS[0]!] } });
-    const patch = renderDshPatch();
-    expect(patch).toContain('- id: tool-extra\n  disabled: true');
-    expect(patch).not.toContain(`- id: ${DSH_DISABLED_PLUGINS[0]}\n`);
+  it('dsh：插件按覆盖增减（底线项不可放开）', () => {
+    const out = disabledPlugins({}, { deny: ['tool-extra'], allow: ['tool-todo', DSH_DISABLED_PLUGINS[0]!] });
+    expect(out).toContain('tool-extra');
+    expect(out).not.toContain('tool-todo');
+    expect(out).toContain(DSH_DISABLED_PLUGINS[0]!);
   });
 
-  it('codebuddy：settings.json 补上追加的、去掉放开的，保留用户自己的', () => {
+  it('codebuddy：settings.json 补上追加的、去掉可放开的、守住底线项，保留用户自己的', () => {
     const home = fs.mkdtempSync(path.join(os.tmpdir(), 'test-cb-tuning-'));
     try {
       const file = path.join(home, '.codebuddy', 'settings.json');
       fs.mkdirSync(path.dirname(file), { recursive: true });
-      fs.writeFileSync(file, JSON.stringify({ permissions: { deny: ['Mine', 'Skill'] } }));
-      setDelegateTuning({ extraDenied: { codebuddy: ['NewTool'] }, allowed: { codebuddy: ['Skill'] } });
+      fs.writeFileSync(file, JSON.stringify({ permissions: { deny: ['Mine', 'CronCreate', 'Skill'] } }));
+      setDelegateTuning({ extraDenied: { codebuddy: ['NewTool'] }, allowed: { codebuddy: ['CronCreate', 'Skill'] } });
       ensureCodeBuddySettings(home);
       const deny = (JSON.parse(fs.readFileSync(file, 'utf8')) as { permissions: { deny: string[] } }).permissions.deny;
       expect(deny).toContain('Mine');
       expect(deny).toContain('NewTool');
-      expect(deny).not.toContain('Skill');
+      expect(deny).not.toContain('CronCreate');
+      expect(deny).toContain('Skill');
       expect(deny.length).toBe(CODEBUDDY_DENIED_TOOLS.length - 1 + 2);
     } finally {
       fs.rmSync(home, { recursive: true, force: true });
@@ -117,6 +144,99 @@ describe('持久化与视图', () => {
       await stores.close();
       fs.rmSync(dir, { recursive: true, force: true });
     }
+  });
+
+  it('守护：把各后端 defaults 全部放进 allowed 时，视图 effective 与新引擎适配器实际产物在 defaults 范围内逐项一致', async () => {
+    const baseView = delegateTuningView({ extraDenied: {}, allowed: {} });
+    const allAllowed = sanitizeDelegateTuning({
+      extraDenied: {},
+      allowed: {
+        claude: [...baseView.backends.claude.defaults, ...NATIVE_SUBAGENT_TOOLS],
+        codex: [...baseView.backends.codex.defaults],
+        kirocli: [...baseView.backends.kirocli.defaults],
+        codebuddy: [...baseView.backends.codebuddy.defaults],
+        dsh: [...baseView.backends.dsh.defaults],
+        agy: [...baseView.backends.agy.defaults, ...(HOST_BLOCKED_TOOLS_BY_ENGINE.agy ?? []), 'ask_question'],
+      },
+    });
+    const view = delegateTuningView(allAllowed);
+    const inDefaults = (list: readonly string[], defaults: readonly string[]) =>
+      list.filter((x) => defaults.includes(x));
+
+    // 每个后端都应返回 locked 数组
+    for (const b of ['claude', 'codex', 'kirocli', 'codebuddy', 'dsh', 'agy'] as const) {
+      expect(Array.isArray((view.backends[b] as { locked?: unknown }).locked), `${b} 应有 locked`).toBe(true);
+    }
+
+    // 1. Codex
+    const codexActual = codexDisabledFeatures({ allow: allAllowed.allowed.codex });
+    expect(inDefaults(view.backends.codex.effective, view.backends.codex.defaults))
+      .toEqual(inDefaults(codexActual, view.backends.codex.defaults));
+
+    // 2. Kiro CLI
+    const kiroActual = (await kiroMeta({
+      sessionId: 's1',
+      kind: 'delegate',
+      cwd: process.cwd(),
+      systemPrompt: '',
+      unattended: true,
+      ephemeral: false,
+      account: { accountId: 'a1', home: os.tmpdir(), env: {} },
+      resources: emptyResources({ tuning: { allow: allAllowed.allowed.kirocli } }),
+    })).kiro.customAgents[0]!.excludedTools;
+    expect(inDefaults(view.backends.kirocli.effective, view.backends.kirocli.defaults))
+      .toEqual(inDefaults(kiroActual, view.backends.kirocli.defaults));
+
+    // 3. CodeBuddy
+    const cbDir = fs.mkdtempSync(path.join(os.tmpdir(), 'cosyee-cb-guard-'));
+    try {
+      await codeBuddyArgs(cbDir, {}, '', undefined, { allow: allAllowed.allowed.codebuddy });
+      const cbActual = (JSON.parse(fs.readFileSync(path.join(cbDir, 'settings.json'), 'utf8')) as { permissions: { deny: string[] } }).permissions.deny;
+      expect(inDefaults(view.backends.codebuddy.effective, view.backends.codebuddy.defaults))
+        .toEqual(inDefaults(cbActual, view.backends.codebuddy.defaults));
+    } finally {
+      fs.rmSync(cbDir, { recursive: true, force: true });
+    }
+
+    // 4. DSH
+    const dshActual = disabledPlugins({}, { allow: allAllowed.allowed.dsh });
+    expect(inDefaults(view.backends.dsh.effective, view.backends.dsh.defaults))
+      .toEqual(inDefaults(dshActual, view.backends.dsh.defaults));
+
+    // 5. Agy（allow 白名单：放进 HOST_BLOCKED_TOOLS / ask_question 也不得误报为生效）
+    const agyActual = agyAgentTools({
+      kind: 'delegate',
+      unattended: true,
+      ephemeral: false,
+      resources: emptyResources({ tools: { unattended: true }, tuning: { allow: allAllowed.allowed.agy } }),
+    });
+    expect(view.backends.agy.effective).toEqual(agyActual);
+    for (const blocked of [...(HOST_BLOCKED_TOOLS_BY_ENGINE.agy ?? []), 'ask_question']) {
+      expect(view.backends.agy.effective).not.toContain(blocked);
+    }
+
+    // 6. Claude：locked 含 NATIVE_SUBAGENT_TOOLS，且与 delegateBackend 实际 disable 在 defaults 范围内一致
+    setDelegateTuning(allAllowed);
+    let claudeActual: readonly string[] = [];
+    const registry = {
+      machine: 'local',
+      list: async () => [{ type: 'claude', machine: 'local', label: 'Claude', icon: '', contractVersion: 1, available: true, capabilities: [] }],
+      get: async () => ({
+        machine: 'local',
+        accounts: async () => [{ ref: { type: 'claude', accountId: 'default' }, label: 'default', loggedIn: true }],
+        open: async (spec: { resources?: { tools?: { disable?: readonly string[] } } }) => {
+          claudeActual = spec.resources?.tools?.disable ?? [];
+          throw new Error('stop');
+        },
+      }),
+    } as unknown as Parameters<typeof createDelegateBackend>[0];
+    const backend = await createDelegateBackend(registry, 'claude');
+    await backend.run({ cwd: process.cwd(), prompt: 'p', signal: new AbortController().signal }).catch((e) => {
+      if (!(e instanceof Error) || !e.message.includes('stop')) throw e;
+    });
+    expect(inDefaults(view.backends.claude.effective, view.backends.claude.defaults))
+      .toEqual(inDefaults(claudeActual, view.backends.claude.defaults));
+    expect((view.backends.claude as { locked?: string[] }).locked).toEqual([...NATIVE_SUBAGENT_TOOLS]);
   });
 });
 

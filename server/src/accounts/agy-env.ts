@@ -6,12 +6,10 @@ import path from 'node:path';
 import { tunedAllowList } from '@cosyee/shared';
 import { cleanEnv } from '../claude/bin.js';
 import { getDelegateTuning } from '../delegate/tuning.js';
+import { AGY_DELEGATE_TOOLS } from '../engine/adapters/agy/agents.js';
 import { HttpError } from '../workspaces.js';
-import { AGY_DELEGATE_SYSTEM_PROMPT } from './agy-prompt.js';
 import { isIsolatedDir } from './isolated.js';
 import { guardFunctions } from './agy-tool-guard-script.js';
-
-export const AGY_DELEGATE_AGENT_NAME = 'delegate';
 
 /** 本机启动 agy 都要从这里取环境变量和参数，独立账号在这里统一拦住 */
 function assertHostAccount(dir: string | null): void {
@@ -21,31 +19,9 @@ function assertHostAccount(dir: string | null): void {
 export const AGY_TOOL_GUARD_HOOK_NAME = 'cosyee-delegate-tools';
 export const AGY_TOOL_GUARD_SCRIPT_NAME = 'cosyee-tool-guard.mjs';
 
-export const AGY_DELEGATE_AGENT_TOOLS = [
-  'read_file',
-  'write_file',
-  'edit_file',
-  'run_command',
-  'search_web',
-] as const;
-
 /** 当前生效的 agy 委派工具白名单：默认 ∪ 覆盖放开的 − 覆盖禁用的 */
 export function agyDelegateTools(): string[] {
-  return tunedAllowList(AGY_DELEGATE_AGENT_TOOLS, 'agy', getDelegateTuning());
-}
-
-/** 子代理定义文件内容：工具表 = 默认 ∪ 覆盖放开的 − 覆盖禁用的 */
-export function agyDelegateAgentContent(): string {
-  return [
-    '---',
-    `name: ${AGY_DELEGATE_AGENT_NAME}`,
-    'description: General-purpose delegated task agent.',
-    `tools: [${agyDelegateTools().join(', ')}]`,
-    '---',
-    '',
-    AGY_DELEGATE_SYSTEM_PROMPT,
-    '',
-  ].join('\n');
+  return tunedAllowList(AGY_DELEGATE_TOOLS, 'agy', getDelegateTuning());
 }
 
 /**
@@ -56,25 +32,6 @@ export function agyDelegateAgentContent(): string {
 export function agyGeminiDir(dir: string | null): string {
   if (dir === null) return path.join(os.homedir(), '.gemini');
   return path.dirname(path.resolve(dir));
-}
-
-/**
- * 确保 `<geminiDir>/config/agents/delegate.md` 存在且内容最新（仅声明委派所需工具）。
- * 内容一致时不重写；写失败不影响启动。
- */
-export function ensureAgyDelegateAgent(geminiDir: string): void {
-  const dir = path.join(geminiDir, 'config', 'agents');
-  const file = path.join(dir, `${AGY_DELEGATE_AGENT_NAME}.md`);
-  const content = agyDelegateAgentContent();
-  try {
-    try {
-      const st = fs.lstatSync(file);
-      if (st.isSymbolicLink() || !st.isFile()) return;
-      if (fs.readFileSync(file, 'utf8') === content) return;
-    } catch { /* 文件不存在或不可读：继续创建/覆写 */ }
-    fs.mkdirSync(dir, { recursive: true });
-    fs.writeFileSync(file, content, 'utf8');
-  } catch { /* 写不了就算了：不影响进程启动 */ }
 }
 
 /** 找 node 可执行文件：当前进程是 node 时直接用绝对路径，否则从 PATH 找，最后回退 'node' */

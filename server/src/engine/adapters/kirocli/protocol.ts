@@ -1,6 +1,6 @@
 import { mkdir, readFile, writeFile } from 'node:fs/promises';
 import path from 'node:path';
-import { isLockedTool, type EngineUsage } from '@cosyee/shared';
+import { isLockedTool, type DelegateTuningPolicy, type EngineUsage } from '@cosyee/shared';
 import { fault, type DriverStart } from '../../contract.js';
 import { safeName } from '../acp/migrate.js';
 import { bridgeTool } from '../acp/policy.js';
@@ -10,10 +10,21 @@ import { number } from '../acp/session.js';
 
 export const AGENT = 'cosyee-delegate';
 const COMPACT_PERCENT = 80;
-const excluded = ['invoke_sub_agent', 'delegate', 'run_workflow', 'subagent_*', 'update_session_information',
-  'ask_user_question', 'enter_plan_mode', 'exit_plan_mode', 'skill'];
+/** 委派会话默认禁用的工具：Kiro 自带的子代理 / 工作流 / 会话信息更新 */
+export const KIROCLI_EXCLUDED_TOOLS = ['invoke_sub_agent', 'delegate', 'run_workflow', 'subagent_*', 'update_session_information'] as const;
+const ALWAYS_EXTRA_EXCLUDED = ['ask_user_question', 'enter_plan_mode', 'exit_plan_mode', 'skill'] as const;
 /** 仅允许放开 tuningView 中非原生子代理项；原生子代理与无人值守 ask/plan 不可放开 */
 const TUNABLE_EXCLUDED = new Set(['update_session_information']);
+export const KIROCLI_LOCKED_EXCLUDED_TOOLS: readonly string[] = KIROCLI_EXCLUDED_TOOLS.filter(
+  n => !TUNABLE_EXCLUDED.has(n) || isLockedTool(n, 'kirocli'),
+);
+
+export function kiroEffectiveExcludedTools(tuning?: DelegateTuningPolicy): string[] {
+  const allow = new Set((tuning?.allow ?? []).filter(n => TUNABLE_EXCLUDED.has(n) && !isLockedTool(n, 'kirocli')));
+  const base = KIROCLI_EXCLUDED_TOOLS.filter(n => !allow.has(n));
+  const extra = (tuning?.deny ?? []).filter(n => !bridgeTool(n) && !isLockedTool(n, 'kirocli'));
+  return [...new Set([...base, ...extra])];
+}
 
 function promptFile(home: string, sid: string) {
   return path.join(home, 'cosyee-session-prompts', safeName(sid) + '.txt');
@@ -38,16 +49,14 @@ export async function kiroMeta(s: DriverStart) {
     p.disableCategories?.some(c => !['agent', 'ask', 'plan'].includes(c)) && !p.only)
     throw fault('UNSUPPORTED', '无法验证 Kiro CLI 原生工具的白名单或类别过滤');
   const tuning = s.kind === 'delegate' && !s.ephemeral ? s.resources.tuning : undefined;
-  const allow = new Set((tuning?.allow ?? []).filter(n => TUNABLE_EXCLUDED.has(n) && !isLockedTool(n, 'kirocli')));
-  const baseExcluded = excluded.filter(n => !allow.has(n));
-  const extraExcluded = [...(p.disable ?? []), ...(tuning?.deny ?? [])]
-    .filter(n => !bridgeTool(n) && !isLockedTool(n, 'kirocli'));
+  const effectiveExcluded = kiroEffectiveExcludedTools(tuning);
+  const policyDisable = (p.disable ?? []).filter(n => !bridgeTool(n) && !isLockedTool(n, 'kirocli'));
   // 主会话不列技能：CLI 是否另外加载自带技能还没有定论。
   const own = s.kind === 'chat' ? { ...s, resources: { ...s.resources, skills: [] } } : s;
   return { kiro: {
     modeId: AGENT,
     customAgents: [{ id: AGENT, description: 'Cosyee', prompt: systemText(own), model: 'auto',
-      tools: p.only ? [] : '*', excludedTools: [...new Set([...baseExcluded, ...extraExcluded])] }],
+      tools: p.only ? [] : '*', excludedTools: [...new Set([...effectiveExcluded, ...ALWAYS_EXTRA_EXCLUDED, ...policyDisable])] }],
     settings: { compaction: { enabled: true, autoCompactionThreshold: COMPACT_PERCENT } },
   } };
 }

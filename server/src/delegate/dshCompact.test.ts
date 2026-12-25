@@ -2,7 +2,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import { dshAccountArgs } from '../accounts/dsh-env.js';
+import { patchArgs } from '../engine/adapters/dsh/profile.js';
 import {
   DSH_COMPACT_MIN_TOKENS,
   DSH_COMPACT_PATCH_FILE,
@@ -10,12 +10,10 @@ import {
   DSH_COMPACT_THRESHOLD_RATIO,
   DSH_CONTEXT_WINDOW,
   DSH_DEFAULT_CONTEXT_WINDOW,
-  DSH_PATCH_FILE,
   DSH_RESERVED_OUTPUT,
   computeDshCompactRatios,
   renderDshCompactPatch,
   writeDshCompactPatch,
-  writeDshPatch,
 } from './dshPatch.js';
 
 let tmp: string;
@@ -27,11 +25,11 @@ afterEach(() => {
 });
 
 describe('dsh 临时压缩覆盖层与比例计算', () => {
-  it('临时 patch 同时含 thresholdRatio 与 retainRatio，文件名独立不覆盖 cosyee.patch.yml，argv 顺序正常在前临时在后', () => {
+  it('临时 patch 同时含 thresholdRatio 与 retainRatio，文件名独立不覆盖 cosyee.patch.yml，argv 顺序正常在前临时在后', async () => {
     const dir = path.join(tmp, 'acct');
+    const sessionDir = path.join(tmp, 'sess');
     fs.mkdirSync(dir);
-    const normalPath = writeDshPatch(dir);
-    const normalBefore = fs.readFileSync(normalPath, 'utf8');
+    fs.mkdirSync(sessionDir);
 
     const ratios = { thresholdRatio: 0.010303, retainRatio: 0.001818 };
     const yaml = renderDshCompactPatch(ratios);
@@ -41,20 +39,20 @@ describe('dsh 临时压缩覆盖层与比例计算', () => {
 
     const compactPath = writeDshCompactPatch(dir, ratios);
     expect(path.basename(compactPath)).toBe(DSH_COMPACT_PATCH_FILE);
-    expect(path.basename(compactPath)).not.toBe(DSH_PATCH_FILE);
     expect(fs.readFileSync(compactPath, 'utf8')).toBe(yaml);
-    // 正常覆盖层未被改动
-    expect(fs.readFileSync(normalPath, 'utf8')).toBe(normalBefore);
 
     const taggedPath = writeDshCompactPatch(dir, ratios, { tag: 'sess/1:2' });
     expect(path.basename(taggedPath)).toBe('cosyee.compact.sess12.patch.yml');
 
-    const args = dshAccountArgs(dir, [compactPath]);
+    // 新引擎 patchArgs 同时写出基础 cosyee.patch.yml 与独立临时压缩 patch，正常在前临时在后
+    const args = await patchArgs(dir, sessionDir, {}, '', { usedTokens: 20_000, windowTokens: 1_048_576, percent: 2, estimated: false, asOf: Date.now() });
     const patchFlags: string[] = [];
     for (let i = 0; i < args.length; i++) {
       if (args[i] === '--patch') patchFlags.push(args[i + 1]!);
     }
-    expect(patchFlags).toEqual([normalPath, compactPath]);
+    expect(patchFlags).toHaveLength(2);
+    expect(path.basename(patchFlags[0]!)).toBe('cosyee.patch.yml');
+    expect(path.basename(patchFlags[1]!)).toMatch(/^cosyee\.compact\..+\.patch\.yml$/);
   });
 
   it('比例计算边界：未知/极小会话返回 null；正常与大会话保证 retain < threshold 且触发点低于当前用量', () => {

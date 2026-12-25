@@ -5,7 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import zlib from 'node:zlib';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { dshAccountArgs, dshAccountEnv } from './accounts/dsh-env.js';
+import { dshAccountEnv } from './accounts/dsh-env.js';
 import {
   baseUrlDisplay,
   computeDshIdentityHash,
@@ -33,17 +33,14 @@ import {
   DSH_COMPACT_THRESHOLD_RATIO,
   DSH_CONTEXT_WINDOW,
   DSH_DEFAULT_CONTEXT_WINDOW,
-  DSH_DISABLED_PLUGINS,
-  DSH_PATCH_FILE,
   DSH_RESERVED_OUTPUT,
   dshCodeBuddyGatewayModels,
   dshCompactTriggerTokens,
   dshEffectiveContextWindow,
   dshNativeCompactRatios,
   isLocalCodeBuddyGatewayUrl,
-  renderDshPatch,
-  writeDshPatch,
 } from './delegate/dshPatch.js';
+import { DSH_DISABLED_PLUGINS, patchArgs } from './engine/adapters/dsh/profile.js';
 import { bareModel, decodeZstdFrames, DshUsageAdapter, findDshSessionLog, parseDshTurnUsage, readDshSessionLog } from './delegate/usage/dshUsage.js';
 import { createHandler } from './http.js';
 import { Pins } from './pins.js';
@@ -340,34 +337,35 @@ describe('dsh 定位', () => {
 // ───────────── 覆盖层 / 环境 ─────────────
 
 describe('覆盖层与账号环境', () => {
-  it('覆盖层禁子代理 / 会话上传 / 交互插件；自定义 Base URL 写到 llm-deepseek；内容不变不重写', () => {
-    const plain = renderDshPatch();
+  it('覆盖层禁子代理 / 会话上传 / 交互插件；自定义 Base URL 写到 llm-deepseek', async () => {
+    const dir = path.join(tmp, 'acct');
+    const sess = path.join(tmp, 'sess');
+    fs.mkdirSync(dir);
+    fs.mkdirSync(sess);
+
+    const plainArgs = await patchArgs(dir, sess, {}, '');
+    const plain = JSON.parse(fs.readFileSync(plainArgs[3]!, 'utf8')) as Array<{ id?: string; disabled?: boolean; name?: string; config?: { baseURL?: string } }>;
     for (const id of [
       'subagent', 'tool-subagent', 'workflow-ptc', 'session-log-deepseek',
       'tool-goal', 'plan-mode', 'user-questions',
       'skill', 'skill-filesystem', 'tool-skill', 'tool-todo',
     ]) {
       expect(DSH_DISABLED_PLUGINS).toContain(id);
-      expect(plain).toContain(`- id: ${id}\n  disabled: true`);
+      expect(plain.some((p) => p.id === id && p.disabled === true)).toBe(true);
     }
-    expect(plain).not.toContain('llm-deepseek');
-    const custom = renderDshPatch({ baseUrl: 'https://relay.example.com/v1' });
-    expect(custom).toContain('- id: llm-deepseek\n  name: "@deepseek-ai/dsh-llm-deepseek-api-key"\n  config:\n    baseURL: "https://relay.example.com/v1"');
+    expect(plain.some((p) => p.id === 'llm-deepseek')).toBe(false);
 
-    const dir = path.join(tmp, 'acct');
-    fs.mkdirSync(dir);
-    const p = writeDshPatch(dir);
-    expect(p).toBe(path.join(path.resolve(dir), DSH_PATCH_FILE));
-    const m1 = fs.statSync(p).mtimeMs;
-    fs.utimesSync(p, new Date(1000), new Date(1000));
-    writeDshPatch(dir);
-    expect(fs.statSync(p).mtimeMs).toBe(1000);
-    writeDshPatch(dir, { baseUrl: 'https://relay.example.com' });
-    expect(fs.statSync(p).mtimeMs).not.toBe(1000);
-    void m1;
+    fs.writeFileSync(path.join(dir, DSH_ACCOUNT_META_FILE), JSON.stringify({ method: 'apiKey', baseUrl: 'https://relay.example.com/v1' }));
+    const customArgs = await patchArgs(dir, sess, {}, '');
+    const custom = JSON.parse(fs.readFileSync(customArgs[3]!, 'utf8')) as Array<{ id?: string; name?: string; config?: { baseURL?: string } }>;
+    expect(custom).toContainEqual({
+      id: 'llm-deepseek',
+      name: '@deepseek-ai/dsh-llm-deepseek-api-key',
+      config: { baseURL: 'https://relay.example.com/v1' },
+    });
   });
 
-  it('覆盖层把原生自动压缩兜底设到 90%（受 W − 预留输出 − headroom 限制，远高于 19 万宿主阈值）', () => {
+  it('覆盖层把原生自动压缩兜底设到 90%（受 W − 预留输出 − headroom 限制，远高于 19 万宿主阈值）', async () => {
     expect(DSH_COMPACT_THRESHOLD_RATIO).toBe(DELEGATE_NATIVE_COMPACT_RATIO);
     expect(DSH_COMPACT_RETAIN_RATIO).toBe(0.16);
     expect(DSH_COMPACT_RETAIN_RATIO).toBeLessThan(DSH_COMPACT_THRESHOLD_RATIO);
@@ -379,9 +377,17 @@ describe('覆盖层与账号环境', () => {
     expect(dshCompactTriggerTokens(DSH_COMPACT_THRESHOLD_RATIO, DSH_DEFAULT_CONTEXT_WINDOW)).toBe(678_464);
     // 保留量远低于兜底触发点且低于宿主阈值
     expect(Math.floor((DSH_CONTEXT_WINDOW - DSH_RESERVED_OUTPUT) * DSH_COMPACT_RETAIN_RATIO)).toBe(126_812);
-    const entry = '- id: compaction-basic\n  name: "@deepseek-ai/dsh-compaction-basic"\n  config:\n    thresholdRatio: 0.9\n    retainRatio: 0.16\n';
-    expect(renderDshPatch()).toContain(entry);
-    expect(renderDshPatch({ baseUrl: 'https://relay.example.com/v1' })).toContain(entry);
+    const dir = path.join(tmp, 'acct-compact');
+    const sess = path.join(tmp, 'sess-compact');
+    fs.mkdirSync(dir);
+    fs.mkdirSync(sess);
+    const args = await patchArgs(dir, sess, {}, '');
+    const plugins = JSON.parse(fs.readFileSync(args[3]!, 'utf8')) as Array<{ id?: string; name?: string; config?: { thresholdRatio?: number; retainRatio?: number } }>;
+    expect(plugins).toContainEqual({
+      id: 'compaction-basic',
+      name: '@deepseek-ai/dsh-compaction-basic',
+      config: { thresholdRatio: 0.9, retainRatio: 0.16 },
+    });
     expect(DSH_DISABLED_PLUGINS).not.toContain('compaction-basic');
     // 小窗口时原生兜底比例仍保证不低于宿主阈值且 retain < threshold
     const small = dshNativeCompactRatios(200_000);
@@ -389,7 +395,7 @@ describe('覆盖层与账号环境', () => {
     expect(small.retainRatio).toBeLessThan(small.thresholdRatio);
   });
 
-  it('指向本机 CodeBuddy 网关时在 llm-deepseek config 补 models 与 defaultContextWindow，保留 baseURL 且按网关模型窗口计算', () => {
+  it('指向本机 CodeBuddy 网关时识别地址并按网关模型窗口计算', () => {
     expect(isLocalCodeBuddyGatewayUrl('http://127.0.0.1:8787/codebuddy/v1')).toBe(true);
     expect(isLocalCodeBuddyGatewayUrl('http://localhost:8787/codebuddy/v1')).toBe(true);
     expect(isLocalCodeBuddyGatewayUrl('https://127.0.0.1/codebuddy')).toBe(true);
@@ -409,30 +415,11 @@ describe('覆盖层与账号环境', () => {
     expect(models.some((m) => m.id === 'deepseek-v4-pro')).toBe(true);
     expect(dshEffectiveContextWindow({ baseUrl: 'http://127.0.0.1:8787/codebuddy/v1' })).toBe(1_000_000);
     expect(dshEffectiveContextWindow({ baseUrl: null })).toBe(DSH_CONTEXT_WINDOW);
-
-    const gwPatch = renderDshPatch({ baseUrl: 'http://127.0.0.1:8787/codebuddy/v1' });
-    expect(gwPatch).toContain(
-      '- id: llm-deepseek\n'
-      + '  name: "@deepseek-ai/dsh-llm-deepseek-api-key"\n'
-      + '  config:\n'
-      + '    baseURL: "http://127.0.0.1:8787/codebuddy/v1"\n'
-      + '    defaultContextWindow: 1000000\n'
-      + '    models:\n'
-      + '      - id: "deepseek-v4.1-flash"\n'
-      + '        name: "DeepSeek-V4.1-Flash"\n'
-      + '        contextWindow: 1000000\n'
-      + '        maxTokens: 128000\n'
-      + '        inputModalities: ["text", "image"]\n',
-    );
-    expect(gwPatch).toContain('- id: "deepseek-v4-pro"');
-    // 普通自定义中转不注入网关 models / defaultContextWindow
-    const relayPatch = renderDshPatch({ baseUrl: 'https://relay.example.com/v1' });
-    expect(relayPatch).not.toContain('defaultContextWindow:');
-    expect(relayPatch).not.toContain('models:');
   });
 
-  it('环境：DSH_HOME 指向账号目录，剥离宿主 DSH_* / DEEPSEEK_* / Cosyee 内部变量，按变体设权限模式；启动参数带覆盖层', () => {
+  it('环境：DSH_HOME 指向账号目录，剥离宿主 DSH_* / DEEPSEEK_* / Cosyee 内部变量，按变体设权限模式；启动参数带覆盖层', async () => {
     const dir = path.join(tmp, 'acct');
+    const sess = path.join(tmp, 'sess-env');
     const base = {
       PATH: '/bin',
       DSH_HOME: '/home/me/.dsh',
@@ -453,11 +440,11 @@ describe('覆盖层与账号环境', () => {
     expect(rw.PATH).toBe('/bin');
 
     fs.mkdirSync(dir);
-    fs.writeFileSync(path.join(dir, DSH_ACCOUNT_META_FILE), JSON.stringify({ method: 'apiKey', baseUrl: 'https://relay.example.com/' }));
-    const args = dshAccountArgs(dir);
+    fs.mkdirSync(sess);
+    fs.writeFileSync(path.join(dir, DSH_ACCOUNT_META_FILE), JSON.stringify({ method: 'apiKey', baseUrl: 'https://relay.example.com' }));
+    const args = await patchArgs(dir, sess, {}, '');
     expect(args.slice(0, 3)).toEqual(['--profile', 'acp', '--patch']);
-    expect(fs.readFileSync(args[3]!, 'utf8')).toContain('baseURL: "https://relay.example.com"');
-    expect(fs.existsSync(path.join(dir, 'agents'))).toBe(true);
+    expect(fs.readFileSync(args[3]!, 'utf8')).toContain('"baseURL":"https://relay.example.com"');
   });
 });
 
@@ -817,7 +804,9 @@ describe('DshAccounts', () => {
     expect(readDshAccountMeta(a.dir)).toEqual({ method: 'apiKey', baseUrl: 'https://relay.example.com/v1' });
     await new Promise((r) => setTimeout(r, 30));
     expect(acc.list().list[0]).toMatchObject({ loggedIn: true, baseUrl: 'relay.example.com', quota: null });
-    expect(fs.readFileSync(dshAccountArgs(a.dir)[3]!, 'utf8')).toContain('https://relay.example.com/v1');
+    const sess = path.join(tmp, 'sess-baseurl');
+    fs.mkdirSync(sess);
+    expect(fs.readFileSync((await patchArgs(a.dir, sess, {}, ''))[3]!, 'utf8')).toContain('https://relay.example.com/v1');
     // 同一个 key 换个地址算不同账号
     const l2 = await acc.startLogin({ method: 'apiKey', apiKey: 'sk-relay', baseUrl: 'https://relay2.example.com' });
     expect(l2.status).toBe('done');

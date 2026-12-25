@@ -20,7 +20,7 @@ import { ACCOUNT_ID_RE, HttpError, effectiveDefaultAccount, type StateStore, typ
 import type { AccountChange } from './database.js';
 import { accountUseCount, acquireAccountDiagnosticUse, acquireAccountUse, assertAccountAvailable, type AccountUseLease } from './account-purge.js';
 import { mergeObservation, type AccountObservation, type ObservationSample } from './account-observation.js';
-import { AGY_DELEGATE_AGENT_NAME, agyAccountArgs, agyAccountEnv, agyGeminiDir, agyLoginEnv, ensureAgyDelegateAgent } from './agy-env.js';
+import { agyAccountArgs, agyAccountEnv, agyGeminiDir, agyLoginEnv } from './agy-env.js';
 import { agyQuotaToSnapshot } from './agy-reset-probe.js';
 import { ResetProbeScheduler } from './reset-probe.js';
 import { type AgyStatus, fetchAgyStatus, findLsPort } from './agy-status.js';
