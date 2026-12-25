@@ -9,7 +9,8 @@ import type { EngineUsage } from '@cosyee/shared';
 import type { DriverEvent, DriverStart, EngineDriver } from '../../contract.js';
 import { createAcpDriver } from './driver.js';
 import { barrier, cosyeeTools, FakeCli, turn, type FakeProcess } from './fake.js';
-import type { Family, Json } from './rpc.js';
+import { cliError, type Family, type Json } from './rpc.js';
+import { environment } from './session.js';
 import { DshUsage } from '../dsh/usage.js';
 import { CodeBuddyUsage, SYSTEM_PROMPT_ARG_LIMIT } from '../codebuddy/protocol.js';
 import { createKiroCliAdapter } from '../kirocli/index.js';
@@ -860,4 +861,158 @@ it('Kiro 占位模型过滤为空列表；load 切回自定义 agent 后恢复�
     ['contentCollection', 'disabled'],
   ]);
   await s.close();
+});
+
+it('Kiro 大小写不敏感剥离 KIRO_API_KEY、禁标题生成、智能体带 model 与压缩设置，占位列表照传请求模型', async () => {
+  vi.stubEnv('kiro_api_key', 'leak-lower');
+  vi.stubEnv('KIRO_TEST_SECRET', 'leak-upper');
+  onTestFinished(() => { vi.unstubAllEnvs(); });
+  const spec = await setup('kirocli');
+  const site = await f.adapter.site('a', 'host');
+  expect(site.unset).toEqual(expect.arrayContaining(['kiro_api_key', 'KIRO_TEST_SECRET']));
+  expect(site.env.KIRO_DISABLE_SESSION_TITLE_LLM).toBe('1');
+  const env = environment({ accountId: 'a', home: site.home, env: site.env, unset: site.unset });
+  expect(env.kiro_api_key).toBeUndefined();
+  expect(env.KIRO_TEST_SECRET).toBeUndefined();
+
+  f.intercept = (m, child) => {
+    if (m.method === 'session/new') {
+      child.reply(m, {
+        sessionId: 'placeholder',
+        configOptions: [{ id: 'model', currentValue: 'auto', options: [{ value: 'auto', name: 'Auto' }] }],
+      });
+      return true;
+    }
+    return false;
+  };
+  const s = await driver.start({ ...spec, model: 'claude-sonnet' }, emit);
+  const create = f.child.input.find(m => m.method === 'session/new')!;
+  const kiro = (create.params!._meta as Json).kiro as Json;
+  expect(kiro.customAgents[0].model).toBe('auto');
+  expect(kiro.settings.compaction).toEqual({ enabled: true, autoCompactionThreshold: 80 });
+  const setCalls = f.child.input.filter(m => m.method === 'session/set_config_option')
+    .map(m => [m.params.configId, m.params.value]);
+  expect(setCalls).toEqual([
+    ['model', 'claude-sonnet'],
+    ['contentCollection', 'disabled'],
+  ]);
+  await s.close();
+});
+
+it('dsh configOptions 分组元组、当前组优先、思考强度就近映射', async () => {
+  const spec = await setup('dsh');
+  const grouped = [
+    {
+      id: 'model',
+      currentValue: '["deepseek-official","deepseek-v4-flash"]',
+      options: [
+        {
+          group: 'deepseek-official',
+          options: [
+            { value: '["deepseek-official","deepseek-v4-flash"]', name: 'DeepSeek V4 Flash' },
+            { value: '["deepseek-official","deepseek-v4-pro"]', name: 'DeepSeek V4 Pro' },
+          ],
+        },
+        {
+          group: 'deepseek-account',
+          options: [
+            { value: '["deepseek-account","deepseek-v4-pro"]', name: 'DeepSeek V4 Pro' },
+            { value: '["deepseek-account","deepseek-v4-max"]', name: 'DeepSeek V4 Max' },
+          ],
+        },
+      ],
+    },
+    { id: 'reasoning_effort', currentValue: 'high', options: [{ value: 'off' }, { value: 'low' }, { value: 'high' }, { value: 'max' }] },
+  ];
+  f.intercept = (m, child) => {
+    if (m.method === 'session/new') {
+      child.reply(m, { sessionId: 'dsh-grouped', configOptions: grouped });
+      return true;
+    }
+    if (m.method === 'session/set_config_option') {
+      const target = grouped.find(o => o.id === m.params.configId);
+      if (target) target.currentValue = m.params.value as string;
+      child.reply(m, { configOptions: grouped });
+      return true;
+    }
+    return false;
+  };
+  const models = await driver.models(spec.account);
+  expect(models.map(m => m.id)).toEqual([
+    '["deepseek-official","deepseek-v4-flash"]',
+    '["deepseek-official","deepseek-v4-pro"]',
+    '["deepseek-account","deepseek-v4-pro"]',
+    '["deepseek-account","deepseek-v4-max"]',
+  ]);
+  expect(models[0].efforts).toEqual(['none', 'low', 'high', 'max']);
+
+  const s = await driver.start({ ...spec, model: 'deepseek-v4-pro', effort: 'medium' }, emit);
+  const initialSets = f.child.input.filter(m => m.method === 'session/set_config_option')
+    .map(m => [m.params.configId, m.params.value]);
+  expect(initialSets).toEqual([
+    ['model', '["deepseek-official","deepseek-v4-pro"]'],
+    ['reasoning_effort', 'low'],
+  ]);
+  await s.configure({ model: 'deepseek-v4-max', effort: 'xhigh' });
+  await s.configure({ effort: 'ultra' });
+  await s.configure({ effort: 'none' });
+  const allSets = f.child.input.filter(m => m.method === 'session/set_config_option')
+    .map(m => [m.params.configId, m.params.value]);
+  expect(allSets.slice(2)).toEqual([
+    ['model', '["deepseek-account","deepseek-v4-max"]'],
+    ['reasoning_effort', 'high'],
+    ['reasoning_effort', 'max'],
+    ['reasoning_effort', 'off'],
+  ]);
+  await s.close();
+});
+
+it('CodeBuddy 剥离原生自动压缩窗口覆盖、只读仍设 fullAccess、只认登录类 stderr', async () => {
+  vi.stubEnv('CODEBUDDY_AUTO_COMPACT_WINDOW', '50000');
+  onTestFinished(() => { vi.unstubAllEnvs(); });
+  const spec = await setup('codebuddy');
+  const site = await f.adapter.site('a', 'host');
+  expect(site.unset).toContain('CODEBUDDY_AUTO_COMPACT_WINDOW');
+  expect(site.env.CODEBUDDY_CONFIG_DIR).toBe(path.join(f.home, '.codebuddy'));
+
+  const s = await driver.start({
+    ...spec,
+    resources: { ...spec.resources, cosyeeTools, tools: { only: ['mcp__cosyee__Inspect'] } },
+  }, emit);
+  expect(f.child.input.find(m => m.method === 'session/set_mode')?.params).toMatchObject({ modeId: 'fullAccess' });
+  await s.close();
+
+  // 非登录类 stderr 退出报 ENGINE_UNAVAILABLE；登录类 stderr 退出报 AUTH_REQUIRED
+  f.intercept = (m, child) => {
+    if (m.method !== 'initialize') return false;
+    child.stderr.write('some random cli warning\n');
+    child.end();
+    return true;
+  };
+  await expect(driver.start({ ...spec, sessionId: 'non-auth-stderr' }, emit)).rejects.toMatchObject({ code: 'ENGINE_UNAVAILABLE' });
+
+  f.intercept = (m, child) => {
+    if (m.method !== 'initialize') return false;
+    child.stderr.write('Error: not logged in\n');
+    child.end();
+    return true;
+  };
+  await expect(driver.start({ ...spec, sessionId: 'auth-stderr' }, emit)).rejects.toMatchObject({ code: 'AUTH_REQUIRED' });
+});
+
+it('cliError 识别 Kiro / dsh / CodeBuddy 认证错误，普通错误不误判', () => {
+  for (const msg of [
+    'AccessDeniedException: invalid token',
+    '401 Unauthorized',
+    'invalid_grant',
+    'no API key for provider route deepseek-official',
+    'Authentication Fails (invalid api key)',
+    'ACCOUNT_TOKEN_EXPIRED',
+    'Please sign in to DeepSeek',
+    'not logged in',
+    '登录失效',
+  ]) {
+    expect(cliError(new Error(msg)).code, msg).toBe('AUTH_REQUIRED');
+  }
+  expect(cliError(new Error('ENOENT')).code).toBe('ENGINE_UNAVAILABLE');
 });
