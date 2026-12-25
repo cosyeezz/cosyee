@@ -33,14 +33,15 @@ import {
   DSH_COMPACT_THRESHOLD_RATIO,
   DSH_CONTEXT_WINDOW,
   DSH_DEFAULT_CONTEXT_WINDOW,
+  DSH_DISABLED_PLUGINS,
   DSH_RESERVED_OUTPUT,
   dshCodeBuddyGatewayModels,
   dshCompactTriggerTokens,
   dshEffectiveContextWindow,
   dshNativeCompactRatios,
   isLocalCodeBuddyGatewayUrl,
-} from './delegate/dshPatch.js';
-import { DSH_DISABLED_PLUGINS, patchArgs } from './engine/adapters/dsh/profile.js';
+  patchArgs,
+} from './engine/adapters/dsh/profile.js';
 import { bareModel, decodeZstdFrames, DshUsageAdapter, findDshSessionLog, parseDshTurnUsage, readDshSessionLog } from './delegate/usage/dshUsage.js';
 import { createHandler } from './http.js';
 import { Pins } from './pins.js';
@@ -395,7 +396,7 @@ describe('覆盖层与账号环境', () => {
     expect(small.retainRatio).toBeLessThan(small.thresholdRatio);
   });
 
-  it('指向本机 CodeBuddy 网关时识别地址并按网关模型窗口计算', () => {
+  it('指向本机 CodeBuddy 网关时在 llm-deepseek config 补 models 与 defaultContextWindow，保留 baseURL 且按网关模型窗口计算', async () => {
     expect(isLocalCodeBuddyGatewayUrl('http://127.0.0.1:8787/codebuddy/v1')).toBe(true);
     expect(isLocalCodeBuddyGatewayUrl('http://localhost:8787/codebuddy/v1')).toBe(true);
     expect(isLocalCodeBuddyGatewayUrl('https://127.0.0.1/codebuddy')).toBe(true);
@@ -415,6 +416,57 @@ describe('覆盖层与账号环境', () => {
     expect(models.some((m) => m.id === 'deepseek-v4-pro')).toBe(true);
     expect(dshEffectiveContextWindow({ baseUrl: 'http://127.0.0.1:8787/codebuddy/v1' })).toBe(1_000_000);
     expect(dshEffectiveContextWindow({ baseUrl: null })).toBe(DSH_CONTEXT_WINDOW);
+
+    const gwDir = path.join(tmp, 'acct-gw');
+    const gwSess = path.join(tmp, 'sess-gw');
+    fs.mkdirSync(gwDir);
+    fs.mkdirSync(gwSess);
+    fs.writeFileSync(path.join(gwDir, DSH_ACCOUNT_META_FILE), JSON.stringify({ method: 'apiKey', baseUrl: 'http://127.0.0.1:8787/codebuddy/v1' }));
+    const gwArgs = await patchArgs(gwDir, gwSess, {}, '');
+    const gwPatch = JSON.parse(fs.readFileSync(gwArgs[3]!, 'utf8')) as Array<{ id?: string; name?: string; config?: Record<string, unknown> }>;
+    const gwLlm = gwPatch.find((p) => p.id === 'llm-deepseek');
+    expect(gwLlm).toEqual({
+      id: 'llm-deepseek',
+      name: '@deepseek-ai/dsh-llm-deepseek-api-key',
+      config: {
+        baseURL: 'http://127.0.0.1:8787/codebuddy/v1',
+        defaultContextWindow: models[0]!.contextWindow,
+        models,
+      },
+    });
+    expect(gwPatch).toContainEqual({
+      id: 'compaction-basic',
+      name: '@deepseek-ai/dsh-compaction-basic',
+      config: dshNativeCompactRatios(models[0]!.contextWindow),
+    });
+
+    // 普通自定义中转不注入网关 models / defaultContextWindow
+    const relayDir = path.join(tmp, 'acct-relay');
+    const relaySess = path.join(tmp, 'sess-relay');
+    fs.mkdirSync(relayDir);
+    fs.mkdirSync(relaySess);
+    fs.writeFileSync(path.join(relayDir, DSH_ACCOUNT_META_FILE), JSON.stringify({ method: 'apiKey', baseUrl: 'https://relay.example.com/v1' }));
+    const relayArgs = await patchArgs(relayDir, relaySess, {}, '');
+    const relayPatch = JSON.parse(fs.readFileSync(relayArgs[3]!, 'utf8')) as Array<{ id?: string; name?: string; config?: Record<string, unknown> }>;
+    const relayLlm = relayPatch.find((p) => p.id === 'llm-deepseek');
+    expect(relayLlm).toEqual({
+      id: 'llm-deepseek',
+      name: '@deepseek-ai/dsh-llm-deepseek-api-key',
+      config: { baseURL: 'https://relay.example.com/v1' },
+    });
+    expect(relayLlm?.config).not.toHaveProperty('defaultContextWindow');
+    expect(relayLlm?.config).not.toHaveProperty('models');
+
+    // 官方直连不写 llm-deepseek，也不含 models / defaultContextWindow
+    const directDir = path.join(tmp, 'acct-direct');
+    const directSess = path.join(tmp, 'sess-direct');
+    fs.mkdirSync(directDir);
+    fs.mkdirSync(directSess);
+    const directArgs = await patchArgs(directDir, directSess, {}, '');
+    const directPatch = JSON.parse(fs.readFileSync(directArgs[3]!, 'utf8')) as Array<{ id?: string; config?: Record<string, unknown> }>;
+    expect(directPatch.find((p) => p.id === 'llm-deepseek')).toBeUndefined();
+    expect(JSON.stringify(directPatch)).not.toContain('defaultContextWindow');
+    expect(JSON.stringify(directPatch)).not.toContain('"models"');
   });
 
   it('环境：DSH_HOME 指向账号目录，剥离宿主 DSH_* / DEEPSEEK_* / Cosyee 内部变量，按变体设权限模式；启动参数带覆盖层', async () => {

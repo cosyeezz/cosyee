@@ -30,9 +30,6 @@ export const CODEBUDDY_DENIED_TOOLS = [
   'PushNotification', 'AskUserQuestion', 'ReportFindings',
   'ImageGen', 'VideoGen', 'Artifact', 'ArtifactControl', 'LibraryUpload',
   'Skill',
-] as const;
-
-const EXTRA_ALWAYS_DENIED = [
   'ListAgents', 'InterruptAgent',
   'CreateColleague', 'ManageColleague', 'DeleteColleague', 'ListColleagues', 'MessageColleague',
   'CreateChannel', 'ManageChannel', 'SpeakInChannel', 'ChannelTasks',
@@ -71,7 +68,7 @@ export async function codeBuddyArgs(dir: string, policy: ToolPolicy, systemPromp
     throw fault('UNSUPPORTED', '无法验证 CodeBuddy 原生工具的白名单或类别过滤');
   const effectiveDenied = codeBuddyEffectiveDeniedTools(tuning);
   const policyDisable = (policy.disable ?? []).filter(id => !bridgeTool(id) && !isLockedTool(id, 'codebuddy'));
-  const deny = [...new Set([...effectiveDenied, ...EXTRA_ALWAYS_DENIED, ...policyDisable])];
+  const deny = [...new Set([...effectiveDenied, ...policyDisable])];
   await writeFile(file, JSON.stringify({ permissions: { deny }, ...(hooks && { hooks }) }), { mode: 0o600 });
   return ['--acp', '--settings', file, '--strict-mcp-config', ...(policy.only ? ['--tools', ''] : []),
     ...(systemPrompt && systemPrompt.length <= SYSTEM_PROMPT_ARG_LIMIT ? ['--append-system-prompt', systemPrompt] : [])];

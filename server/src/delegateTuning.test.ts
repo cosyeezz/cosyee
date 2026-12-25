@@ -146,7 +146,7 @@ describe('持久化与视图', () => {
     }
   });
 
-  it('守护：把各后端 defaults 全部放进 allowed 时，视图 effective 与新引擎适配器实际产物在 defaults 范围内逐项一致', async () => {
+  it('守护：把各后端 defaults 全部放进 allowed 时，视图 effective 与新引擎适配器实际产物集合完全一致', async () => {
     const baseView = delegateTuningView({ extraDenied: {}, allowed: {} });
     const allAllowed = sanitizeDelegateTuning({
       extraDenied: {},
@@ -160,8 +160,7 @@ describe('持久化与视图', () => {
       },
     });
     const view = delegateTuningView(allAllowed);
-    const inDefaults = (list: readonly string[], defaults: readonly string[]) =>
-      list.filter((x) => defaults.includes(x));
+    const sorted = (xs: readonly string[]) => [...new Set(xs)].sort();
 
     // 每个后端都应返回 locked 数组
     for (const b of ['claude', 'codex', 'kirocli', 'codebuddy', 'dsh', 'agy'] as const) {
@@ -170,8 +169,7 @@ describe('持久化与视图', () => {
 
     // 1. Codex
     const codexActual = codexDisabledFeatures({ allow: allAllowed.allowed.codex });
-    expect(inDefaults(view.backends.codex.effective, view.backends.codex.defaults))
-      .toEqual(inDefaults(codexActual, view.backends.codex.defaults));
+    expect(sorted(view.backends.codex.effective)).toEqual(sorted(codexActual));
 
     // 2. Kiro CLI
     const kiroActual = (await kiroMeta({
@@ -184,24 +182,21 @@ describe('持久化与视图', () => {
       account: { accountId: 'a1', home: os.tmpdir(), env: {} },
       resources: emptyResources({ tuning: { allow: allAllowed.allowed.kirocli } }),
     })).kiro.customAgents[0]!.excludedTools;
-    expect(inDefaults(view.backends.kirocli.effective, view.backends.kirocli.defaults))
-      .toEqual(inDefaults(kiroActual, view.backends.kirocli.defaults));
+    expect(sorted(view.backends.kirocli.effective)).toEqual(sorted(kiroActual));
 
     // 3. CodeBuddy
     const cbDir = fs.mkdtempSync(path.join(os.tmpdir(), 'cosyee-cb-guard-'));
     try {
       await codeBuddyArgs(cbDir, {}, '', undefined, { allow: allAllowed.allowed.codebuddy });
       const cbActual = (JSON.parse(fs.readFileSync(path.join(cbDir, 'settings.json'), 'utf8')) as { permissions: { deny: string[] } }).permissions.deny;
-      expect(inDefaults(view.backends.codebuddy.effective, view.backends.codebuddy.defaults))
-        .toEqual(inDefaults(cbActual, view.backends.codebuddy.defaults));
+      expect(sorted(view.backends.codebuddy.effective)).toEqual(sorted(cbActual));
     } finally {
       fs.rmSync(cbDir, { recursive: true, force: true });
     }
 
     // 4. DSH
     const dshActual = disabledPlugins({}, { allow: allAllowed.allowed.dsh });
-    expect(inDefaults(view.backends.dsh.effective, view.backends.dsh.defaults))
-      .toEqual(inDefaults(dshActual, view.backends.dsh.defaults));
+    expect(sorted(view.backends.dsh.effective)).toEqual(sorted(dshActual));
 
     // 5. Agy（allow 白名单：放进 HOST_BLOCKED_TOOLS / ask_question 也不得误报为生效）
     const agyActual = agyAgentTools({
@@ -210,12 +205,12 @@ describe('持久化与视图', () => {
       ephemeral: false,
       resources: emptyResources({ tools: { unattended: true }, tuning: { allow: allAllowed.allowed.agy } }),
     });
-    expect(view.backends.agy.effective).toEqual(agyActual);
+    expect(sorted(view.backends.agy.effective)).toEqual(sorted(agyActual));
     for (const blocked of [...(HOST_BLOCKED_TOOLS_BY_ENGINE.agy ?? []), 'ask_question']) {
       expect(view.backends.agy.effective).not.toContain(blocked);
     }
 
-    // 6. Claude：locked 含 NATIVE_SUBAGENT_TOOLS，且与 delegateBackend 实际 disable 在 defaults 范围内一致
+    // 6. Claude：delegateBackend.resourcesFor 在 CLAUDE_DELEGATE_DISALLOWED_TOOLS 之外固定追加 NATIVE_SUBAGENT_TOOLS
     setDelegateTuning(allAllowed);
     let claudeActual: readonly string[] = [];
     const registry = {
@@ -234,9 +229,8 @@ describe('持久化与视图', () => {
     await backend.run({ cwd: process.cwd(), prompt: 'p', signal: new AbortController().signal }).catch((e) => {
       if (!(e instanceof Error) || !e.message.includes('stop')) throw e;
     });
-    expect(inDefaults(view.backends.claude.effective, view.backends.claude.defaults))
-      .toEqual(inDefaults(claudeActual, view.backends.claude.defaults));
-    expect((view.backends.claude as { locked?: string[] }).locked).toEqual([...NATIVE_SUBAGENT_TOOLS]);
+    expect(sorted(claudeActual)).toEqual(sorted([...NATIVE_SUBAGENT_TOOLS, ...view.backends.claude.effective]));
+    expect(view.backends.claude.locked).toEqual([...NATIVE_SUBAGENT_TOOLS]);
   });
 });
 

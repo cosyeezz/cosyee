@@ -281,4 +281,33 @@ describe('delegate-probe lib.mjs 纯函数解析与基线对比', () => {
     expect(d.systemPromptChars).toEqual({ before: 1000, after: 1200, delta: 200 });
     expect(d.totalChars).toEqual({ before: 1440, after: 1670, delta: 230 });
   });
+
+  it('FALLBACK_TUNING_DEFAULTS（含 defaults 与 locked）与服务端 delegateTuningView 完全一致', async () => {
+    const { delegateTuningView } = await import('./delegate/tuningView.js');
+    const lib = await loadLib();
+    const view = delegateTuningView({ extraDenied: {}, allowed: {} }).backends;
+    for (const backend of lib.TUNABLE_BACKENDS as Array<keyof typeof view>) {
+      const fb = lib.FALLBACK_TUNING_DEFAULTS[backend];
+      expect(fb, `${backend} 应有离线回退配置`).toBeDefined();
+      expect(fb.kind).toBe(view[backend].kind);
+      expect(fb.unit).toBe(view[backend].unit);
+      expect(fb.defaults).toEqual(view[backend].defaults);
+      expect(fb.locked).toEqual(view[backend].locked);
+    }
+    const prevUrl = process.env.COSYEE_API_URL;
+    const prevTok = process.env.COSYEE_AGENT_TOKEN;
+    process.env.COSYEE_API_URL = 'http://127.0.0.1:1';
+    process.env.COSYEE_AGENT_TOKEN = 'unreachable-token';
+    try {
+      const res = await lib.resolveEffectiveTuning('codebuddy');
+      expect(res.source).toBe('fallback');
+      expect(res.effective).toEqual(view.codebuddy.defaults);
+      expect(res.locked).toEqual(view.codebuddy.locked);
+    } finally {
+      if (prevUrl === undefined) delete process.env.COSYEE_API_URL;
+      else process.env.COSYEE_API_URL = prevUrl;
+      if (prevTok === undefined) delete process.env.COSYEE_AGENT_TOKEN;
+      else process.env.COSYEE_AGENT_TOKEN = prevTok;
+    }
+  });
 });

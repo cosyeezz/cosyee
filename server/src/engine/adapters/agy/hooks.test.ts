@@ -1,6 +1,6 @@
 import { spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
-import { existsSync, mkdtempSync, rmSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
@@ -106,4 +106,75 @@ it('会话登记被新的登记换掉后，旧的清理不误删', async () => {
   expect(existsSync(file)).toBe(true);
   await second!();
   expect(existsSync(file)).toBe(false);
+});
+
+it('prepare 保留用户已有 hooks、确保守卫排在主 hook 之前、主 Hook 全匹配 .* 且幂等写入', async () => {
+  const root = mkdtempSync(path.join(tmpdir(), 'cosyee-agy-hook-merge-'));
+  onTestFinished(() => rmSync(root, { recursive: true, force: true }));
+  const home = path.join(root, 'a');
+  const configDir = path.join(root, 'config');
+  const hooksFile = path.join(configDir, 'hooks.json');
+  mkdirSync(configDir, { recursive: true });
+  // 模拟旧配置：用户已有自定义 hook，且 cosyeeMain 排在 cosyee-delegate-tools 之前
+  writeFileSync(hooksFile, JSON.stringify({
+    userCustom: { enabled: true, PreToolUse: [{ matcher: 'bash', hooks: [] }] },
+    cosyeeMain: { enabled: true, PreToolUse: [{ matcher: 'old', hooks: [] }] },
+  }, null, 2));
+
+  await prepare(home);
+  const hooks = JSON.parse(readFileSync(hooksFile, 'utf8'));
+  expect(hooks.userCustom).toEqual({ enabled: true, PreToolUse: [{ matcher: 'bash', hooks: [] }] });
+  expect(hooks.cosyeeMain.PreToolUse[0].matcher).toBe('.*');
+  const keys = Object.keys(hooks);
+  expect(keys.indexOf('cosyee-delegate-tools')).toBeGreaterThan(-1);
+  expect(keys.indexOf('cosyee-delegate-tools')).toBeLessThan(keys.indexOf('cosyeeMain'));
+
+  // 幂等：内容未变时不重写文件
+  utimesSync(hooksFile, new Date(1000), new Date(1000));
+  await prepare(home);
+  expect(statSync(hooksFile).mtimeMs).toBe(1000);
+});
+
+it('prepare 遇到损坏或非对象的 hooks.json 时拒绝覆盖原文件', async () => {
+  const root = mkdtempSync(path.join(tmpdir(), 'cosyee-agy-hook-bad-'));
+  onTestFinished(() => rmSync(root, { recursive: true, force: true }));
+  const home = path.join(root, 'a');
+  const configDir = path.join(root, 'config');
+  const hooksFile = path.join(configDir, 'hooks.json');
+  mkdirSync(configDir, { recursive: true });
+
+  writeFileSync(hooksFile, '{ bad json');
+  await expect(prepare(home)).rejects.toThrow();
+  expect(readFileSync(hooksFile, 'utf8')).toBe('{ bad json');
+
+  writeFileSync(hooksFile, '[]');
+  await expect(prepare(home)).rejects.toMatchObject({ code: 'INVALID_ARGUMENT' });
+  expect(readFileSync(hooksFile, 'utf8')).toBe('[]');
+});
+
+it('环境变量通路：COSYEE_SESSION_ID 缺网关 URL 时主 hook fail-closed；带主网关 URL 时守卫放行', async () => {
+  const { root } = await hookHome();
+  const runWithEnv = (script: 'main' | 'tool-guard', input: unknown, extraEnv: Record<string, string>) =>
+    new Promise<unknown>((resolve, reject) => {
+      const child = spawn(process.execPath, [`cosyee-${script}.mjs`], {
+        cwd: path.join(root, 'config'),
+        windowsHide: true,
+        env: { SystemRoot: process.env.SystemRoot, ...extraEnv },
+      });
+      let out = '';
+      child.stdout.on('data', chunk => { out += chunk; });
+      child.on('error', reject);
+      child.on('close', () => { try { resolve(JSON.parse(out)); } catch (e) { reject(e as Error); } });
+      child.stdin.end(JSON.stringify(input));
+    });
+
+  const payload = { conversationId: randomUUID(), hookEventName: 'PreToolUse', toolCall: { name: 'mcp_other_write', args: {} } };
+  expect(await runWithEnv('main', payload, { COSYEE_SESSION_ID: 'sess-1' })).toEqual({
+    decision: 'deny',
+    reason: 'Cosyee permission gateway unavailable.',
+  });
+  expect(await runWithEnv('tool-guard', payload, {
+    COSYEE_SESSION_ID: 'sess-1',
+    COSYEE_AGY_MAIN_HOOK: `http://127.0.0.1:1/${'c'.repeat(64)}`,
+  })).toEqual({ decision: 'allow' });
 });

@@ -6,8 +6,8 @@ paths:
   - server/src/engine/host/delegateBackend.ts
   - server/src/engine/adapters/acp/driver.ts
   - server/src/engine/adapters/agy/compact.ts
+  - server/src/engine/adapters/agy/hooks.ts
   - server/src/engine/adapters/agy/agents.ts
-  - server/src/accounts/agy-tool-guard-script.ts
   - server/src/accounts/agy-env.ts
   - server/src/engine/adapters/codebuddy/protocol.ts
   - server/src/engine/adapters/codebuddy/host.ts
@@ -15,7 +15,6 @@ paths:
   - server/src/engine/adapters/kirocli/window.ts
   - server/src/delegate/usage/kirocliUsage.ts
   - server/src/engine/adapters/dsh/profile.ts
-  - server/src/delegate/dshPatch.ts
   - server/src/accounts/dsh-env.ts
   - server/src/engine/adapters/claude/session.ts
   - server/src/engine/adapters/codex/driver.ts
@@ -43,17 +42,17 @@ paths:
   - **过程事件与前端**：`DELEGATE_COMPACT_SUBTYPE = 'cosyee_delegate_compact'`（`shared/src/protocol.ts`，phase：`triggered`/`handoff`/`compacting`/`compacted`/`failed`/`resumed`，`formatDelegateCompactStep` 格式化）；`record.ts` 落盘，`web/src/core/reducer/live.ts` 与 `history.ts` 渲染为步骤文本。
 - **后端接口与引擎适配**：`DelegateBackend.compact?`（`backend.ts:161`）返回 `{ ok, before?, after?, detail? }`，失败返回 `ok:false` 不抛错（取消可抛）。七种委派统一由 `GenericDelegateBackend.compact`（`engine/host/delegateBackend.ts:1158`）转调新引擎对应驱动的 `compact()`。
 - **各后端压缩与原生兜底**：
-  - **agy**（`engine/adapters/agy/compact.ts`、`engine/adapters/agy/agents.ts`、`agy-env.ts`、`agy-tool-guard-script.ts`）：委派采用自定义 Agent 显式工具白名单（`--agent`）；手动压缩在原会话发宿主摘要请求后换新原生会话并回注摘要，默认 agent 场景发 `/compact` 并按回落用量决定是否报告 `after`；原生自动压缩由 `usage_update.used` 回落观测。
+  - **agy**（`engine/adapters/agy/compact.ts`、`engine/adapters/agy/agents.ts`、`engine/adapters/agy/hooks.ts`）：委派采用自定义 Agent 显式工具白名单（`--agent`）；手动压缩在原会话发宿主摘要请求后换新原生会话并回注摘要，默认 agent 场景发 `/compact` 并按回落用量决定是否报告 `after`；原生自动压缩由 `usage_update.used` 回落观测。
   - **codebuddy**（`engine/adapters/acp/driver.ts:691`、`engine/adapters/codebuddy/protocol.ts`、`engine/adapters/codebuddy/host.ts`）：启动环境剥离 `CODEBUDDY_AUTO_COMPACT_WINDOW`，沿用 CLI 默认原生兜底；空闲发 `/compact`，以内部完成标记（`codebuddy/protocol.ts`）或用量回落判定，未回落不报 `after`。
   - **kirocli**（`engine/adapters/acp/driver.ts:729`、`engine/adapters/kirocli/protocol.ts`、`engine/adapters/kirocli/window.ts`、`kirocliUsage.ts`）：发 `_kiro/session/compact`（可带 `value: instructions`），等 `session_info_update` 完成信号并按实测持久化的模型窗口估算 `after`；原生兜底固定 `COMPACT_PERCENT = 80`。
-  - **dsh**（`engine/adapters/acp/driver.ts:691-731`、`engine/adapters/dsh/profile.ts`、`dshPatch.ts`、`dsh-env.ts`）：无内置压缩 RPC，关闭当前会话释放写锁后写入低阈值 `compaction-basic` 临时 patch，另起进程恢复同会话发 `"ok"` 触发压缩再关闭；接本机 CodeBuddy 网关（`/codebuddy`）时注入 `dshCodeBuddyGatewayModels()` 的 deepseek 模型目录以正确推算窗口。
+  - **dsh**（`engine/adapters/acp/driver.ts:691-731`、`engine/adapters/dsh/profile.ts`、`dsh-env.ts`）：无内置压缩 RPC，关闭当前会话释放写锁后写入低阈值 `compaction-basic` 临时 patch，另起进程恢复同会话发 `"ok"` 触发压缩再关闭；接本机 CodeBuddy 网关（`/codebuddy`）时注入 `dshCodeBuddyGatewayModels()` 的 deepseek 模型目录与 `defaultContextWindow` 以正确推算窗口。
   - **claude**（`engine/adapters/claude/session.ts:990`）：在会话进程中写入 `/compact [instructions]`，只认主线程的 `system/compact_boundary`；原生兜底按窗口计算 `nativeCompactTokens(win) + CLAUDE_COMPACT_BUFFER`。
   - **codex**（`engine/adapters/codex/driver.ts:501`、`engine/adapters/codex/pool.ts`）：空闲时调 `thread/compact/start`，`contextCompaction` 标记失败或拒绝则失败，没有该 item 时用 `turn/completed` 判断；已知窗口模型按 `nativeCompactTokens(window)` 下发原生兜底，未知窗口不设。
   - **pi**（`engine/adapters/pi/driver.ts:515`、`pi-env.ts`）：经 RPC 发 `compact`，等非 `willRetry`（或带 `result`）的 `compaction_end`；按模型写 `reserveTokens = window - nativeCompactTokens(window)`，窗口未知或过小时清除覆盖。
 
 ## 踩坑
 
-- agy 1.5.25 ACP 下 `AGY_CLI_AUTO_COMPACT_OVERRIDE` 不生效，且非默认 agent（`--agent delegate`）拿不到 `/compact` → 去掉 `--agent delegate` 改默认 agent + `PreToolUse` 白名单 hook（hook 脚本内嵌在 `agy-tool-guard-script.ts`，不放 `delegate/assets`——那里是出厂文本目录，`texts.test.ts` 会校验；脚本须始终退出码 0 输出合法 JSON，因 agy 对非 0 退出码非组织 hook 采用 fail-open）。
+- agy 1.5.25 ACP 下 `AGY_CLI_AUTO_COMPACT_OVERRIDE` 不生效，且非默认 agent（`--agent delegate`）拿不到 `/compact` → 去掉 `--agent delegate` 改默认 agent + `PreToolUse` 白名单 hook（hook 脚本内嵌在 `engine/adapters/agy/hooks.ts`，不放 `delegate/assets`——那里是出厂文本目录，`texts.test.ts` 会校验；脚本须始终退出码 0 输出合法 JSON，因 agy 对非 0 退出码非组织 hook 采用 fail-open）。
 - Git Bash 下传 `/compact` 会被 MSYS 路径转换 → 需设 `MSYS_NO_PATHCONV=1`。
 - Claude 在 `--disable-slash-commands` 下发 `/compact` 返回 `unavailable_headless` → 压缩专用进程通过 `allowSlashCommands` 去掉该参数。
 - dsh 存在跨进程会话写锁（`SessionAlreadyOwnedError`），`--patch` 可重复叠加但同类插件 `config` 整块替换 → 先 `await closeSession()` 释放锁，再用独立文件名追加 `--patch` 覆盖 `compaction-basic` 阈值。

@@ -1,7 +1,7 @@
 // Antigravity（agy）多账号：只管理在 Cosyee 里登录的账号，没有默认账号、不探测登录态。
 // 覆盖环境变量/参数隔离、登录/取消/超时/判重/重新登录、令牌文件邮箱、移除与 junction 安全、sanitize 兼容与 HTTP 路由。
 // 全部使用假 spawn 与临时目录，绝不运行真实 agy 登录或触碰真实 ~/.gemini / 系统凭据库。
-import { execFileSync, type ChildProcess } from 'node:child_process';
+import type { ChildProcess } from 'node:child_process';
 import { EventEmitter } from 'node:events';
 import fs from 'node:fs';
 import http from 'node:http';
@@ -11,7 +11,7 @@ import path from 'node:path';
 import { PassThrough } from 'node:stream';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { AgyAccounts, extractIdentityHash, findAgyLoginUrl, hashEmail, readTokenEmail } from './accounts/agy.js';
-import { agyAccountArgs, agyAccountEnv, agyGeminiDir, agyLoginEnv, ensureAgyToolGuard } from './accounts/agy-env.js';
+import { agyAccountArgs, agyAccountEnv, agyGeminiDir, agyLoginEnv } from './accounts/agy-env.js';
 import { type AgyStatus, findLsPort, parseQuota, quotaGroupName } from './accounts/agy-status.js';
 import type { AgyQuota } from '@cosyee/shared';
 import { createHandler } from './http.js';
@@ -100,6 +100,7 @@ function makeHarness(opts: {
   now?: () => number;
   probeStatus?: (logDir: string, pid: number | undefined) => Promise<AgyStatus | null>;
   spawnProbe?: (agyPath: string, args: string[], env: NodeJS.ProcessEnv, cwd: string) => ChildProcess;
+  runTest?: ConstructorParameters<typeof AgyAccounts>[0]['runTest'];
 } = {}) {
   const store = new StateStore(path.join(tmp, 'state.json'));
   const changed = vi.fn();
@@ -122,6 +123,7 @@ function makeHarness(opts: {
     liveRetryDelaysMs: opts.liveRetryDelaysMs,
     now: opts.now,
     probeStatus: opts.probeStatus,
+    runTest: opts.runTest,
     spawnLogin: (_agyPath, args, env) => {
       const proc = new FakeLoginProc();
       loginSpawns.push({ proc, args, env });
@@ -247,34 +249,6 @@ describe('agy-env', () => {
     expect(accLogin.SSH_CONNECTION).toBe('127.0.0.1 54321 127.0.0.1 22');
     expect(agyGeminiDir(null)).toBe(path.join(os.homedir(), '.gemini'));
     expect(agyGeminiDir(dir)).toBe(path.resolve(agyRoot));
-  });
-
-  it('ensureAgyToolGuard：主 Hook 全匹配 .* 且受管主会话 fail-closed，非托管与委派守卫行为不受破坏', () => {
-    const geminiDir = path.join(tmp, 'gemini-hooks');
-    ensureAgyToolGuard(geminiDir, { tools: ['read_file'] });
-    const configDir = path.join(geminiDir, 'config');
-    const hooks = JSON.parse(fs.readFileSync(path.join(configDir, 'hooks.json'), 'utf8'));
-    expect(hooks.cosyeeMain.PreToolUse[0].matcher).toBe('.*');
-    expect(Object.keys(hooks).indexOf('cosyee-delegate-tools')).toBeLessThan(Object.keys(hooks).indexOf('cosyeeMain'));
-
-    const runScript = (script: string, args: string[], payload: unknown, env: Record<string, string> = {}) =>
-      JSON.parse(execFileSync(process.execPath, [path.join(configDir, script), ...args], {
-        cwd: configDir,
-        input: JSON.stringify(payload),
-        encoding: 'utf8',
-        env: { ...process.env, COSYEE_SESSION_ID: '', COSYEE_AGY_MAIN_HOOK: '', ...env },
-      }));
-
-    const preTool = { conversationId: '00000000-0000-0000-0000-000000000000', hookEventName: 'PreToolUse', toolCall: { name: 'run_command', args: {} } };
-    // 非托管命令行调用：cosyee-main 返回 {}，委派守卫按白名单拦截
-    expect(runScript('cosyee-main.mjs', [], preTool)).toEqual({});
-    expect(runScript('cosyee-tool-guard.mjs', ['--allow=read_file'], preTool)).toMatchObject({ decision: 'deny' });
-    expect(runScript('cosyee-tool-guard.mjs', ['--allow=read_file'], { ...preTool, toolCall: { name: 'read_file', args: {} } })).toEqual({ decision: 'allow' });
-    // 受管主会话但网关缺失：cosyee-main fail-closed 拒绝
-    expect(runScript('cosyee-main.mjs', [], preTool, { COSYEE_SESSION_ID: 'sess-1' })).toEqual({
-      decision: 'deny',
-      reason: 'Cosyee permission gateway unavailable.',
-    });
   });
 
   it('findAgyLoginUrl 与 extractIdentityHash（两种成功文案）', () => {
@@ -1489,9 +1463,10 @@ describe('AgyAccounts 额度与账号信息刷新', () => {
     expect(spawnProbe).toHaveBeenCalledTimes(1);
   });
 
-  it('停用账号只允许手动诊断，启动失败后释放操作占用', async () => {
+  it('停用账号只允许手动诊断，测试失败后释放操作占用，自动刷新仍不触发', async () => {
     const spawnProbe = vi.fn((): ChildProcess => { throw new Error('private'); });
-    const h = makeHarness({ spawnProbe });
+    const runTest = vi.fn(async () => ({ ok: false, error: '模拟连通性失败', ms: 1, model: '' }));
+    const h = makeHarness({ spawnProbe, runTest });
     const key = { family: 'agy', id: 'local004' } as const;
     addStored(h, key.id, 1);
     h.store.setAccountDisabled('agy', key.id, true);
@@ -1502,8 +1477,10 @@ describe('AgyAccounts 额度与账号信息刷新', () => {
     expect(await h.accounts.refreshSnapshot(key.id, generation, signal)).toBe(false);
     expect(db.get(key)?.observation).toBeUndefined();
     expect(spawnProbe).not.toHaveBeenCalled();
-    expect(await h.accounts.testAccount(key.id)).toMatchObject({ ok: false, error: '无法启动 agy' });
-    expect(spawnProbe).toHaveBeenCalledTimes(1);
+    expect(runTest).not.toHaveBeenCalled();
+    expect(await h.accounts.testAccount(key.id)).toMatchObject({ ok: false, error: '模拟连通性失败' });
+    expect(runTest).toHaveBeenCalledTimes(1);
+    expect(spawnProbe).not.toHaveBeenCalled();
     expect(accountUseCount(db, key)).toBe(0);
   });
 
