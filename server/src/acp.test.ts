@@ -33,7 +33,6 @@ import { BackendError } from './delegate/backend.js';
 import { AcpTranslatePools } from './translate/acpRunner.js';
 import type { TranslateRun } from './translate/engine.js';
 import { CodeBuddyBackend, codebuddyAcpFlavor } from './delegate/codebuddyAcp.js';
-import { KIRO_COMPACT_METHOD, KiroCliBackend, kirocliAcpFlavor } from './delegate/kirocliAcp.js';
 
 type Json = Record<string, any>;
 type Reply = { result: Json } | { error: Json } | 'none' | undefined;
@@ -2505,73 +2504,5 @@ describe('AcpBackend.compact（宿主按需压缩）', () => {
     });
     expect(errRes.ok).toBe(false);
     expect(errRes.detail).toContain('history_changed');
-  });
-
-  it('Kiro CLI：调 _kiro/session/compact（带 value），识别 summarization_completed + context_usage；success:false 返回 ok:false', async () => {
-    let mode: 'ok' | 'fail' = 'ok';
-    const compactCalls: Json[] = [];
-    const { pool } = h({ flavor: kirocliAcpFlavor, modelsRetryMs: 10 }, (m, c) => {
-      if (m.method === 'session/new') {
-        return {
-          result: {
-            sessionId: 'ks1',
-            configOptions: [{ id: 'model', currentValue: 'auto', options: [{ value: 'auto', name: 'Auto', description: 'default', _meta: { kiro: { rateMultiplier: 1 } } }] }],
-          },
-        };
-      }
-      if (m.method === 'session/prompt') {
-        c.update(m.params.sessionId, {
-          sessionUpdate: 'session_info_update',
-          _meta: { kiro: { kind: 'context_usage', usagePercentage: 25, breakdown: { a: { tokens: 50_000, percent: 25 } } } },
-        });
-        c.update(m.params.sessionId, {
-          sessionUpdate: 'session_info_update',
-          _meta: { kiro: { kind: 'turn_completion', turnId: 't1', status: 'success', promptTurnSummaries: [{ unit: 'credit', usage: 0.05 }] } },
-        });
-        return { result: { stopReason: 'end_turn' } };
-      }
-      if (m.method === KIRO_COMPACT_METHOD) {
-        compactCalls.push(m.params);
-        if (mode === 'fail') return { result: { success: false } };
-        setTimeout(() => {
-          c.update(m.params.sessionId, {
-            sessionUpdate: 'session_info_update',
-            _meta: { kiro: { kind: 'summarization_completed' } },
-          });
-          c.update(m.params.sessionId, {
-            sessionUpdate: 'session_info_update',
-            _meta: { kiro: { kind: 'context_usage', usagePercentage: 8, breakdown: { a: { tokens: 16_000, percent: 8 } } } },
-          });
-        }, 5);
-        return { result: { success: true } };
-      }
-      return undefined;
-    });
-    const backend = new KiroCliBackend({ pool, binPath: 'kiro-cli' });
-
-    const runRes = await backend.run({
-      cwd: process.cwd(),
-      prompt: 'hello',
-      signal: new AbortController().signal,
-      onUsage: () => {},
-    });
-    const okRes = await backend.compact!({
-      cwd: process.cwd(),
-      sessionId: runRes.sessionId,
-      accountId: 'default',
-      instructions: '保留关键路径',
-      signal: new AbortController().signal,
-    });
-    expect(compactCalls[0]).toEqual({ sessionId: runRes.sessionId, value: '保留关键路径' });
-    expect(okRes).toEqual({ ok: true, before: 50_000, after: 16_000 });
-
-    mode = 'fail';
-    const failRes = await backend.compact!({
-      cwd: process.cwd(),
-      sessionId: runRes.sessionId,
-      accountId: 'default',
-      signal: new AbortController().signal,
-    });
-    expect(failRes.ok).toBe(false);
   });
 });

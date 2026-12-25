@@ -59,7 +59,7 @@ import { ClaudeBackend } from './delegate/claudeBackend.js';
 import { cachedMappedDelegateModels } from './delegate/parse/claude.js';
 import { CodeBuddyBackend, codebuddyAcpFlavor, setCodeBuddyQuotaSink } from './delegate/codebuddyAcp.js';
 import { CodeBuddyCli } from './delegate/codebuddyCli.js';
-import { KiroCliBackend, kirocliAcpFlavor, setKiroCliAuth } from './delegate/kirocliAcp.js';
+import { setKiroCliAuth } from './delegate/kirocliAcp.js';
 import { KiroCli } from './delegate/kirocliCli.js';
 import { KirocliAccountSource } from './accounts/kirocli-env.js';
 import { KiroTokenSource } from './kiro/accessToken.js';
@@ -679,16 +679,7 @@ async function assembleServer(
       isAccountLoggedIn: (id) => dshAccounts?.loggedIn(id) ?? null,
     },
   });
-  // Kiro CLI：通用 AcpPool + kirocli flavor；账号就是 Kiro 账号，令牌从 kiro.rs 里同一份凭据取
-  const kirocliPool = new AcpPool({
-    flavor: kirocliAcpFlavor,
-    executionGeneration: id => executionGeneration('kirocli', id),
-    captureAccount: id => captureExecution('kirocli', id),
-    activeAccountId: () => kirocliAccounts.activeAccount()?.id ?? '',
-    heldAccountIds: () => heldAccountsFor('kirocli'),
-  });
-  const onExitKirocliPool = () => kirocliPool.dispose(true);
-  process.once('exit', onExitKirocliPool);
+  // Kiro CLI：账号就是 Kiro 账号，令牌从 kiro.rs 里同一份凭据取
   let notifyKirocliChanged: () => void = () => {};
   const kirocliAccounts = new KirocliAccountSource({
     runtimeTarget: kiroTarget,
@@ -707,13 +698,12 @@ async function assembleServer(
   });
   setKiroCliAuth(kiroTokens);
   const kirocliCli = new KiroCli({
-    pool: kirocliPool,
+    pool: engineCliPool(() => engineRuntime(), 'kirocli'),
     guestVersion: () => vmMode ? KIRO_GUEST_INSTALL.version : null,
     onUpdated: () => notifyKirocliChanged(),
     onChanged: () => { syncCli?.('kirocli'); notifyKirocliChanged(); },
   });
   kirocliCli.prefetchVersion();
-  const kirocliBackend = new KiroCliBackend({ pool: kirocliPool, accounts: kirocliAccounts });
   // Pi：每次委派一个短进程（pi --mode rpc），账号状态全在 PiAccounts 里
   let notifyPiChanged: () => void = () => {};
   const trackPi = (id: string, generation?: number, purpose?: 'run' | 'models') => {
@@ -1989,8 +1979,7 @@ async function assembleServer(
   };
   // 常驻占用以 Manager 的实际 runner（含替换中未退出的进程）为准。
   const acpPools = {
-    agy: [acpPool], codebuddy: [codebuddyPool],
-    dsh: [dshPool], claude: [kirocliPool],
+    agy: [acpPool], codebuddy: [codebuddyPool], dsh: [dshPool],
   };
   const codexPools = [codexPool];
   const dualRunning = (type: string, id?: string) => dual.opened?.running(type, id) ?? 0;
@@ -2018,6 +2007,7 @@ async function assembleServer(
     const main = mainCount(family, id);
     if (family === 'pi') return main + (piAccounts?.running(id) ?? 0) + dualBusy('pi', id);
     if (family === 'codex') return codexPools.reduce((n, pool) => n + pool.runningCount(id), main) + dualBusy('codex', id);
+    if (family === 'claude') return main + claudeDelegates(id);
     return acpPools[family].reduce((n, pool) => n + pool.runningCount(id),
       main + familyDelegates(family, id));
   };
@@ -2028,12 +2018,13 @@ async function assembleServer(
     if (dualRunning(family, id) > 0 || (family === 'claude' && dualRunning('kirocli', id) > 0)) return true;
     if (family === 'pi') return !!piAccounts?.running(id);
     if (family === 'codex') return codexPools.some(pool => pool.stats(id).processes > 0);
+    if (family === 'claude') return claudeDelegates(id) > 0;
     return acpPools[family].some(pool => pool.runningCount(id) > 0 || pool.hasAccountProcess(id))
       || familyDelegates(family, id) > 0;
   };
   const externalOccupancy = (family: AccountFamily) => ({ occupied: (id: string) => occupied({ family, id }) });
   const claudeRunning = (id?: string) => id === undefined
-    ? acpPools.claude.reduce((n, pool) => n + pool.runningCount(), mainCount('claude') + claudeDelegates())
+    ? mainCount('claude') + claudeDelegates()
     : running({ family: 'claude', id });
   // 登录页的真实地址只经虚拟机浏览器打开，返回给界面的是本实例的地址
   const vmLoginPage = (type: LoginProfileType): VmLogin['page'] => ({ accountId, label, loginId, page }) => ({
@@ -2070,8 +2061,7 @@ async function assembleServer(
       if (!id) return 0;
       const spawned = subagentProcesses.get(id) ?? 0;
       const claude = spawned + Math.max(delegateBackends.claude.runningCount(id), dualRunning('claude', id));
-      return mainCount('claude', id, true) + claude + dualRunning('kirocli', id)
-        + acpPools.claude.reduce((n, pool) => n + Number(pool.hasAccountProcess(id)), 0);
+      return mainCount('claude', id, true) + claude + dualRunning('kirocli', id);
     },
     stop: (match) => (match ? manager.stopAccounts(match, 5000) : manager.resetAll(5000)),
     stopDelegate: (id) => {
@@ -2153,7 +2143,6 @@ async function assembleServer(
       running: claudeRunning,
       stopAccountProcesses: async (id) => {
         kiroTokens.forget(id);
-        for (const pool of acpPools.claude) pool.stopAccount(id);
         dual.opened?.stop('kirocli', id);
         await accounts!.stopAccountProcesses(id);
       },
@@ -2162,7 +2151,6 @@ async function assembleServer(
         accounts!.commitReloginKiro(id, label, models, generation);
         // 重新登录后：Kiro CLI 进程里还是旧凭据，忙的排空、空闲的直接换掉
         kiroTokens.forget(id);
-        for (const pool of acpPools.claude) pool.resetAccount(id);
         dual.opened?.reset('kirocli', id);
         dual.opened?.reset('claude', id);
       },
@@ -2759,13 +2747,13 @@ async function assembleServer(
   // 仅退役目标后端的已有进程，忙任务完成后再退出。
   const retireBackend = (id: DelegateBackendId) => {
     dual.opened?.retire(id);
-    if (id === 'pi') return; // 旧后端每次任务独立启动
+    if (id === 'pi' || id === 'kirocli') return;
     if (id === 'claude') return claudeBackend.retireAll();
     if (id === 'codex') {
       for (const pool of codexPools) pool.retireAll();
       return;
     }
-    ({ agy: acpPool, codebuddy: codebuddyPool, dsh: dshPool, kirocli: kirocliPool })[id].retireAll();
+    ({ agy: acpPool, codebuddy: codebuddyPool, dsh: dshPool })[id].retireAll();
   };
   const unsubscribeBackendProxy = onProxyRuntimeChange((next, prev) => {
     for (const id of new Set([...next.directBackends, ...prev.directBackends])) {
@@ -3439,8 +3427,6 @@ async function assembleServer(
       codebuddyPool.dispose();
       process.off('exit', onExitDshPool);
       dshPool.dispose();
-      process.off('exit', onExitKirocliPool);
-      kirocliPool.dispose();
       translate.dispose();
       let closeTimer: NodeJS.Timeout | undefined;
       try {

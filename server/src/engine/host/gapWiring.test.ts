@@ -12,6 +12,7 @@ import { createHostTestRegistry } from '../runtime/testing.js';
 import { GenericDelegateBackend } from './delegateBackend.js';
 import { DualApplication } from './application.js';
 import { createLocalDualRuntime } from './assemble.js';
+import { openSession } from '../consumers/session.js';
 import { createAppTools } from './appTools.js';
 import { piPlacement } from './piPlacement.js';
 import { StateStore } from '../../workspaces.js';
@@ -394,6 +395,126 @@ describe('块 8 补缺口：DualApplication.opened 与 LocalDualRuntime 账号�
 
     await dual.dispose();
     expect(dual.opened).toBeUndefined();
+    accounts.dispose();
+    codexAccounts.dispose();
+    store.closeAccounts();
+  });
+
+  it('createLocalDualRuntime().stopAll(type, force)：忙时非强制拦截、强制关闭并换代、空闲关闭并换代', async () => {
+    const tmp = makeTmp('stop-all');
+    vi.stubEnv('COSYEE_HOME', tmp);
+    const store = new StateStore(path.join(tmp, 'state.json'));
+    const accounts = new Accounts({ store, running: () => 0, stop: async () => {}, onChanged: () => {} });
+    accounts.init();
+    const codexAccounts = new CodexAccounts({ store, resolveCodex: () => null });
+    codexAccounts.init();
+    let closedCount = 0;
+    let promptRunning = false;
+    let releasePrompt: (() => void) | null = null;
+    let driverCreates = 0;
+    let driverDisposes = 0;
+
+    const fakeAdapter: EngineAdapter = {
+      type: 'kirocli',
+      label: 'Kiro Test',
+      icon: '',
+      history: 'runtime',
+      capabilities: REQUIRED_CAPS.map(id => ({ id, version: 1 })),
+      accounts: async () => [{ ref: { machine: 'local', type: 'kirocli', accountId: 'a1' }, label: 'A1', state: 'ready', isDefault: true }],
+      defaultAccount: async () => 'a1',
+      site: async () => ({ home: path.join(tmp, 'home'), env: {}, unset: [], mounts: [] }),
+      guestInstall: async () => ({ kind: 'npm', package: 'fake', bin: 'fake', version: '1.0' }),
+      createDriver: async (): Promise<EngineDriver> => {
+        driverCreates++;
+        return {
+          probe: async () => ({ available: true, version: '1.0' }),
+          models: async () => [{ id: 'auto', label: 'Auto', isDefault: true, efforts: [] }],
+          inventory: async () => ({ tools: [], mcp: [] }),
+          release: async () => {},
+          start: async (_spec, emit) => {
+            let ended = false;
+            return {
+              native: null,
+              prompt: async (turn) => {
+                promptRunning = true;
+                emit({ kind: 'turn.start', data: { turnId: turn.turnId, startedBy: 'message', messageIds: turn.messages.map(m => m.messageId), startedAt: Date.now() } });
+                void new Promise<void>(r => { releasePrompt = r; }).then(() => {
+                  promptRunning = false;
+                  if (!ended) emit({ kind: 'turn.end', data: { outcome: 'ok', text: 'done' } });
+                });
+              },
+              interrupt: async () => { releasePrompt?.(); },
+              configure: async () => ({}),
+              reply: async () => ({ ok: true }),
+              inventory: async () => ({ tools: [], mcp: [] }),
+              close: async () => {
+                if (ended) return;
+                ended = true;
+                closedCount++;
+                releasePrompt?.();
+                emit({ kind: 'exit', data: { reason: 'closed' } });
+              },
+            };
+          },
+          dispose: async () => { driverDisposes++; },
+        };
+      },
+    };
+
+    const runtime = createLocalDualRuntime({
+      accounts,
+      codexAccounts,
+      createAppTools,
+      database: path.join(tmp, 'engine.sqlite'),
+    });
+    runtime.registry.register(fakeAdapter);
+
+    // 1. 有任务在跑且不 force -> { stopped: false, running: 1 } 且会话不受影响
+    const b1 = await openSession(runtime.registry, {
+      type: 'kirocli',
+      accountId: 'a1',
+      cwd: tmp,
+      resources: {},
+    }, 'delegate');
+    const sendPromise = b1.session.send({ messageId: 'm1', content: [{ type: 'text', text: 'work' }] });
+    await vi.waitFor(() => expect(promptRunning).toBe(true));
+    expect(runtime.stopAll('kirocli', false)).toEqual({ stopped: false, running: 1 });
+    expect(closedCount).toBe(0);
+    expect(runtime.running('kirocli')).toBe(1);
+
+    // 2. force -> 会话关闭，返回 { stopped: true, running: 1 }
+    expect(runtime.stopAll('kirocli', true)).toEqual({ stopped: true, running: 1 });
+    await sendPromise.catch(() => {});
+    await vi.waitFor(() => expect(closedCount).toBe(1));
+    await vi.waitFor(() => expect(runtime.running('kirocli')).toBe(0));
+    await vi.waitFor(() => expect(driverDisposes).toBeGreaterThanOrEqual(1));
+
+    // 3. 空闲会话 -> 非 force 也能关闭并触发换代（后续打开重新创建驱动）
+    const createsBeforeIdle = driverCreates;
+    const disposesBeforeIdle = driverDisposes;
+    const b2 = await openSession(runtime.registry, {
+      type: 'kirocli',
+      accountId: 'a1',
+      cwd: tmp,
+      resources: {},
+    }, 'delegate');
+    await b2.session.warm();
+    expect(runtime.running('kirocli')).toBe(1);
+    expect(runtime.busy('kirocli')).toBe(0);
+    expect(runtime.stopAll('kirocli', false)).toEqual({ stopped: true, running: 0 });
+    await vi.waitFor(() => expect(closedCount).toBe(2));
+    await vi.waitFor(() => expect(runtime.running('kirocli')).toBe(0));
+    await vi.waitFor(() => expect(driverDisposes).toBeGreaterThan(disposesBeforeIdle));
+    const b3 = await openSession(runtime.registry, {
+      type: 'kirocli',
+      accountId: 'a1',
+      cwd: tmp,
+      resources: {},
+    }, 'delegate');
+    await b3.session.warm();
+    expect(driverCreates).toBeGreaterThan(createsBeforeIdle);
+    await b3.session.close();
+    await runtime.dispose();
     accounts.dispose();
     codexAccounts.dispose();
     store.closeAccounts();

@@ -1,7 +1,7 @@
 // Kiro CLI 真机冒烟（COSYEE_KIROCLI_LIVE=1 才跑）：不碰本机 ~/.kiro、不碰 Cosyee 正在用的 kiro.rs。
 // - 在临时目录起一个独立的 kiro.rs（另开端口、另一份管理密钥），里面只放一条假凭据；
 // - KiroTokenSource 走真的 Admin API（GET /credentials/export）取令牌；
-// - 真的起 kiro-cli acp --auth-method client，KIRO_HOME 指到临时账号目录；
+// - 通过新引擎（createLocalDualRuntime + bindLocalDelegates）真的起 kiro-cli acp --auth-method client；
 // - 验证：kiro-cli 来要令牌时由我们应答（拿到的就是 kiro.rs 导出的那份），假令牌被拒后委派按出错结束、不会挂住；取消能及时收尾。
 // 有真实 Kiro 账号时，设 COSYEE_KIROCLI_LIVE_REAL=1 并在 Cosyee 里跑一次委派来验证回答 / 续聊 / credits（这里不读真实凭据）。
 import { spawn, type ChildProcess } from 'node:child_process';
@@ -10,11 +10,16 @@ import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { Accounts } from './accounts/index.js';
+import { CodexAccounts } from './accounts/codex.js';
 import { KirocliAccountSource } from './accounts/kirocli-env.js';
-import { AcpPool } from './delegate/acpPool.js';
 import { resolveKiroCliInfo } from './delegate/kirocli.js';
-import { KiroCliBackend, kirocliAcpFlavor, setKiroCliAuth } from './delegate/kirocliAcp.js';
+import type { DelegateBackend } from './delegate/backend.js';
+import { createAppTools } from './engine/host/appTools.js';
+import { createLocalDualRuntime, type LocalDualRuntime } from './engine/host/assemble.js';
+import { bindLocalDelegates, holdLocalDelegates } from './engine/host/bindLocalDelegates.js';
 import { KiroTokenSource } from './kiro/accessToken.js';
+import { StateStore } from './workspaces.js';
 
 const live = process.env.COSYEE_KIROCLI_LIVE === '1';
 
@@ -44,8 +49,12 @@ describe.skipIf(!live)('Kiro CLI 真机冒烟（COSYEE_KIROCLI_LIVE=1）', () =>
   let tmp = '';
   let rs: ChildProcess | null = null;
   let port = 0;
-  let pool: AcpPool;
-  let be: KiroCliBackend;
+  let store: StateStore;
+  let claudeAccounts: Accounts;
+  let codexAccounts: CodexAccounts;
+  let runtime: LocalDualRuntime;
+  let unbind: (() => void) | null = null;
+  let be: DelegateBackend;
   const ADMIN = 'live-admin-key';
   const tokenCalls: string[] = [];
   const savedRoot = process.env.COSYEE_KIROCLI_DIR;
@@ -92,22 +101,46 @@ describe.skipIf(!live)('Kiro CLI 真机冒烟（COSYEE_KIROCLI_LIVE=1）', () =>
       dataDir: () => data,
       accountDir: (id) => (id === 'kiro-live' ? acctDir : null),
     });
-    setKiroCliAuth({
-      accessToken: async (id) => {
-        const t = await tokens.accessToken(id);
-        tokenCalls.push(t.accessToken === 'FAKE-ACCESS-LIVE' ? `ok:${t.authMethod}:${t.provider}` : 'wrong-token');
-        return t;
+    store = new StateStore(path.join(tmp, 'state.json'));
+    claudeAccounts = new Accounts({ store, running: () => 0, stop: async () => {}, onChanged: () => {} });
+    claudeAccounts.init();
+    codexAccounts = new CodexAccounts({ store, resolveCodex: () => null });
+    codexAccounts.init();
+    const kiroAccounts = new KirocliAccountSource({ listKiroAccounts: list, credentialState: () => 'ok' });
+    runtime = createLocalDualRuntime({
+      accounts: claudeAccounts,
+      codexAccounts,
+      createAppTools,
+      database: path.join(tmp, 'engine.sqlite'),
+      kirocli: {
+        listKiroAccounts: list,
+        accountSource: kiroAccounts,
+        pool: { resolve: async () => ({ namespaceId: null, baseUrl: `http://127.0.0.1:${port}`, group: 'live', credentialId: 1 }) },
+        tokens: {
+          accessToken: async (id) => {
+            const t = await tokens.accessToken(id);
+            tokenCalls.push(t.accessToken === 'FAKE-ACCESS-LIVE' ? `ok:${t.authMethod}:${t.provider}` : 'wrong-token');
+            return t;
+          },
+          apiKey: (id) => tokens.apiKey(id),
+        },
+        service: {
+          balance: async () => ({ used: 0, limit: 100, resetsAt: null } as never),
+          cachedBalance: () => null,
+        },
       },
-      apiKey: (id) => tokens.apiKey(id),
     });
-    const accounts = new KirocliAccountSource({ listKiroAccounts: list, credentialState: () => 'ok' });
-    pool = new AcpPool({ flavor: kirocliAcpFlavor, activeAccountId: () => 'kiro-live' });
-    be = new KiroCliBackend({ pool, accounts });
+    const table = holdLocalDelegates({}, 'init');
+    unbind = await bindLocalDelegates(runtime.registry, table);
+    be = table.kirocli;
   }, 60_000);
 
-  afterAll(() => {
-    setKiroCliAuth(null);
-    pool?.dispose(true);
+  afterAll(async () => {
+    unbind?.();
+    await runtime?.dispose();
+    claudeAccounts?.dispose();
+    codexAccounts?.dispose();
+    store?.closeAccounts();
     if (rs?.pid) {
       try { process.kill(rs.pid); } catch { /* 已经退出 */ }
     }
@@ -125,7 +158,7 @@ describe.skipIf(!live)('Kiro CLI 真机冒烟（COSYEE_KIROCLI_LIVE=1）', () =>
   };
 
   it('kiro-cli 要令牌时由 kiro.rs 导出的凭据应答；假令牌被拒后按出错结束，不挂住', async () => {
-    expect(be.availability()).toEqual({ ok: true });
+    expect(be.availability?.()).toEqual({ ok: true });
     const started = Date.now();
     let err: unknown = null;
     let text = '';
@@ -148,7 +181,6 @@ describe.skipIf(!live)('Kiro CLI 真机冒烟（COSYEE_KIROCLI_LIVE=1）', () =>
     expect(tokenCalls.length).toBeGreaterThan(0);
     expect(tokenCalls.every((c) => c === 'ok:IdC:BuilderId')).toBe(true);
     expect(err).toBeInstanceOf(Error);
-    expect((err as Error).message).toMatch(/^Kiro 账号「Kiro 冒烟」的凭据不可用/);
     expect(ms).toBeLessThan(120_000);
   }, 180_000);
 

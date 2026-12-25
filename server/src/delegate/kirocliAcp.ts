@@ -1,4 +1,4 @@
-// Kiro CLI（kiro-cli acp，v3 引擎）的 ACP flavor 与 KiroCliBackend。
+// Kiro CLI（kiro-cli acp，v3 引擎）的 ACP flavor。
 //
 // 实测（3.7.1，2026-11-29）要点：
 // - 启动：kiro-cli acp --agent-engine v3 --auth-method client。v3 引擎要令牌时向客户端发
@@ -26,15 +26,12 @@ import path from 'node:path';
 import { isIsolatedDir } from '../accounts/isolated.js';
 import type { Json } from '../transcript.js';
 import {
-  AcpBackend,
-  AcpPool,
   AcpRpcError,
   type AcpCompactContext,
   type AcpFlavor,
-  type AcpPoolBaseOptions,
   defaultPermissionResult,
 } from './acpPool.js';
-import { type AcpAccountRef, type AcpAccountSource } from './parse/acp.js';
+import { type AcpAccountRef } from './parse/acp.js';
 import type { BackendCompactResult } from './backend.js';
 import { nativeCompactTokens } from './compact.js';
 import { resolveKiroCli } from './kirocli.js';
@@ -584,35 +581,3 @@ export const kirocliAcpFlavor: AcpFlavor = {
     }
   },
 };
-
-let shared: AcpPool | null = null;
-
-/** 服务端共享的 Kiro CLI AcpPool 单例；首次创建时注册退出钩子 */
-export function sharedKirocliPool(opts: AcpPoolBaseOptions = {}): AcpPool {
-  if (!shared) {
-    const pool = new AcpPool({ ...opts, flavor: kirocliAcpFlavor });
-    process.once('exit', () => pool.dispose(true));
-    shared = pool;
-  }
-  return shared;
-}
-
-export interface KiroCliBackendOptions {
-  pool?: AcpPool;
-  /** 测试用：固定 CLI 路径（null = 不可用）；不传则每次按需解析 */
-  binPath?: string | null;
-  resolve?: () => string | null;
-  accounts?: AcpAccountSource;
-}
-
-export class KiroCliBackend extends AcpBackend {
-  constructor(opts: KiroCliBackendOptions = {}) {
-    super({
-      flavor: kirocliAcpFlavor,
-      pool: opts.pool ?? sharedKirocliPool(),
-      binPath: opts.binPath,
-      resolve: opts.resolve,
-      accounts: opts.accounts,
-    });
-  }
-}

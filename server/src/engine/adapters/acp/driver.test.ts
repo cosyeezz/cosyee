@@ -826,3 +826,38 @@ it('Kiro 被钩子改写的命令，界面和后台列表都显示原命令', as
   await ended();
   expect(uses()).toMatchObject([{ id: 'run_command_c1', input: { command: 'dir' } }]);
 });
+
+it('Kiro 占位模型过滤为空列表；load 切回自定义 agent 后恢复原模型', async () => {
+  const spec = await setup('kirocli');
+  f.intercept = (m, child) => {
+    if (m.method === 'session/new') {
+      child.reply(m, {
+        sessionId: 'placeholder',
+        configOptions: [{ id: 'model', currentValue: 'auto', options: [{ value: 'auto', name: 'Auto' }] }],
+      });
+      return true;
+    }
+    if (m.method === 'session/load') {
+      child.reply(m, {
+        sessionId: 'previous',
+        configOptions: [
+          { id: 'mode', currentValue: 'vibe', options: [{ value: 'vibe' }, { value: 'cosyee-delegate' }] },
+          { id: 'model', currentValue: 'claude-sonnet', options: [{ value: 'auto', description: 'Auto' }, { value: 'claude-sonnet', description: 'Sonnet' }] },
+        ],
+      });
+      return true;
+    }
+    return false;
+  };
+  expect(await driver.models(spec.account)).toEqual([]);
+
+  const s = await driver.start({ ...spec, native: { kind: 'acp', id: 'previous' } }, emit);
+  const setCalls = f.child.input.filter(m => m.method === 'session/set_config_option')
+    .map(m => [m.params.configId, m.params.value]);
+  expect(setCalls).toEqual([
+    ['mode', 'cosyee-delegate'],
+    ['model', 'claude-sonnet'],
+    ['contentCollection', 'disabled'],
+  ]);
+  await s.close();
+});
