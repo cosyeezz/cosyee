@@ -1,5 +1,5 @@
 import {
-  useCallback, useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore,
+  Fragment, useCallback, useEffect, useId, useLayoutEffect, useRef, useState, useSyncExternalStore,
   type CSSProperties, type KeyboardEvent as ReactKeyboardEvent, type MouseEvent as ReactMouseEvent,
   type PointerEvent as ReactPointerEvent, type ReactNode, type SyntheticEvent,
 } from 'react';
@@ -9,14 +9,14 @@ import {
   type TopologySubscription, type TopologyView,
 } from '@cosyee/shared';
 import { TopologyModel, isDirect, namespaceName, plainText, requiresReview, vmSessions, type Review, type VmAction } from './topology';
-import { AppLogo, Computer, Flag, ProtoIcon } from './art';
+import { AppLogo, CityArt, Computer, Flag, LinuxIcon, ProtoIcon } from './art';
 import {
   buildLayout, engineTypes, groupLabelOf, isBrowser, onNativeSide,
   type LayoutGroup, type LayoutMember, type LayoutNode,
 } from './layout';
 import {
   EditorContent, editorTitle, PickContent, ReviewContent, VmContent,
-  namespaceNodeText, namespaceStateText, nodeUsage, type EditorSpec,
+  namespaceNodeText, namespaceStateText, nodeUsage, vmStateLabel, vmUnavailable, vmUnavailableReason, type EditorSpec,
 } from './dialogs';
 import { AddNodeDialog } from './AddNodeDialog';
 import { ConfigPage, vmStatus } from './ConfigPage';
@@ -552,6 +552,8 @@ export function NetworkTopology({ active, focusMember }: {
   const [motion, setMotion] = useState(() => !(typeof matchMedia === 'function' && matchMedia('(prefers-reduced-motion: reduce)').matches));
   const layout = view ? buildLayout(view, size.width || 1100, size.height || 700, localTypes) : undefined;
   const engines = view ? engineTypes(view) : [];
+  const trailId = 'trail' + useId().replace(/[^a-zA-Z0-9_-]/g, '');
+  const small = !!layout?.small;
 
   const animated = useRef(new WeakMap<SVGPathElement, string>());
   useEffect(() => {
@@ -567,18 +569,18 @@ export function NetworkTopology({ active, focusMember }: {
     root.querySelectorAll<SVGPathElement>('g.active > .track').forEach((path, index) => {
       const d = path.getAttribute('d') ?? '';
       const edge = path.parentElement!;
-      if (animated.current.get(path) === d && edge.querySelector('.flow')) return;
+      if (animated.current.get(path) === small + d && edge.querySelector('.flow')) return;
       edge.querySelectorAll('.flow').forEach(el => el.remove());
       const len = path.getTotalLength?.() ?? 0;
       if (!len) return;
-      const seconds = Math.max(.6, len / 110);
-      const count = Math.max(1, Math.round(len / 150));
+      const seconds = Math.max(.62, len / (small ? 69 : 121));
+      const count = Math.max(1, Math.round(len / (small ? 102 : 173)));
       for (let i = 0; i < count; i++) {
         const start = now - ((.21 + index * .371 + i / count) % 1) * seconds;
         const time = `begin="${start.toFixed(3)}s" dur="${seconds.toFixed(3)}s" repeatCount="indefinite"`;
-        edge.insertAdjacentHTML('beforeend', `<circle class="flow" r="3" opacity="0"><animateMotion path="${d}" ${time}/><animate attributeName="opacity" values="0;1;1;0" keyTimes="0;0.14;0.88;1" ${time}/></circle>`);
+        edge.insertAdjacentHTML('beforeend', `<g class="flow" opacity="0"><animateMotion rotate="auto" path="${d}" ${time}/><animate attributeName="opacity" values="0;1;1;0" keyTimes="0;0.14;0.88;1" ${time}/><g transform="scale(${small ? .7 : 1})"><circle class="halo" r="7.5"/><circle class="spark" r="4.1"/><rect x="-15" y="-.9" width="14" height="1.8" rx=".9" fill="url(#${trailId})"/><circle class="core" r="2.55"/></g></g>`);
       }
-      animated.current.set(path, d);
+      animated.current.set(path, small + d);
     });
   });
 
@@ -612,7 +614,8 @@ export function NetworkTopology({ active, focusMember }: {
     const key = topologyMemberKey(info.member);
     const direct = member.variant === 'direct';
     const unbindOnly = !!info.unbindOnly && info.namespaceId !== null;
-    const usage = info.active > 0 ? `${info.active} 个${isBrowser(info) ? '页签' : '会话'}` : '';
+    const unit = isBrowser(info) ? '页签' : '会话';
+    const status = info.active > 0 ? '运行中' : '空闲';
     // 本机模式不用虚拟机，锁定和“虚拟机里还不能运行”都与当前无关，不逐个写
     const why = readOnly && !info.missing ? undefined : info.unsupported ?? locked;
     const sub = why ? plainText(why) : !direct ? '' : readOnly ? groupLabelOf(info)
@@ -622,10 +625,9 @@ export function NetworkTopology({ active, focusMember }: {
         {!locked && <ProtoIcon name="grip" className="grip" />}
         {direct ? <AppLogo {...memberProps(info)} /> : <i className="led" />}
         <span className="who">
-          <span className="mname">{label}</span>
+          <span className="mline"><span className="mname">{label}</span>{!locked && <ProtoIcon name="down" className="down" />}</span>
           {sub && <span className="sub">{sub}</span>}
         </span>
-        {!locked && <ProtoIcon name="down" className="down" />}
       </>
     );
     const shared = { 'data-member-key': key, title: sub ? `${label} · ${sub}` : label };
@@ -642,7 +644,8 @@ export function NetworkTopology({ active, focusMember }: {
             onClick={e => openPop({ kind: 'move', member: key, anchor: e.currentTarget })}
           >{content}</button>
         )}
-        {usage && <span className="usage">{usage}</span>}
+        <span className="status"><i className="led" />{status}</span>
+        <span className="sessions" title={`${status}，${info.active} 个${unit}`}><b>{info.active}</b> {unit}</span>
         {unbindOnly && (
           <button
             type="button" id={`unbind-${member.index}`} className="mini" aria-label={`${label}，解除绑定`}
@@ -662,6 +665,9 @@ export function NetworkTopology({ active, focusMember }: {
       : readOnly ? '本机模式下不生效'
         : view.vm.state !== 'running' ? '虚拟机没有运行，暂时不能联网' : '';
     const side = native ? 'native' : 'proxy';
+    const pct = (view.vm.state === 'installing' || view.vm.state === 'starting') && view.vm.progress != null
+      ? ` ${Math.round(clamp(0, view.vm.progress, 1) * 100)}%` : '';
+    const vmText = `Linux VM · ${vmUnavailable(view.vm) ? '不可用' : vmStateLabel(view.vm)}${pct}`;
     return (
       <section
         key={side} aria-label={native ? '本机' : '代理'}
@@ -671,9 +677,16 @@ export function NetworkTopology({ active, focusMember }: {
         <div className="heading">
           <ProtoIcon name={native ? 'terminal' : 'cube'} />
           <h2>{native ? '本机' : '代理'}</h2>
+          {!native && (
+            <button
+              type="button" className="system ntc-vm" aria-haspopup="dialog" aria-label={`虚拟机，${vmText}`}
+              title={vmUnavailable(view.vm) ? vmUnavailableReason(view.vm) : view.vm.reason ? `${vmText} · ${view.vm.reason}` : vmText}
+              onClick={e => openVm(e.currentTarget)}
+            ><LinuxIcon /><span>{vmText}</span></button>
+          )}
           {note && <span className="note" title={note}>{note}</span>}
           <span className="stats">
-            <strong>{native ? layout.nativeActive : layout.proxyActive}</strong> / {native ? layout.nativeTotal : layout.proxyTotal} 在用
+            <ProtoIcon name="pulse" /><strong>{native ? layout.nativeActive : layout.proxyActive}</strong> / {native ? layout.nativeTotal : layout.proxyTotal} 运行中
           </span>
           {!native && !readOnly && layout.groups.length > 0 && (
             <button
@@ -691,8 +704,10 @@ export function NetworkTopology({ active, focusMember }: {
     const owners = item.owners.map(n => view!.namespaces[n]);
     const current = dragView?.kind === 'wire' && owners.some(ns => ns.id === dragRef.current?.id);
     return (
+      <Fragment key={`node:${item.uid}`}>
+      {!layout!.small && <span className="eyebrow" style={boxStyle(item.x + item.w / 2, item.y - 9)}><ProtoIcon name="globe" />代理节点</span>}
       <button
-        type="button" key={`node:${item.uid}`} id={`node-${safeId(item.uid)}`} data-node={node.id} disabled={readOnly}
+        type="button" id={`node-${safeId(item.uid)}`} data-node={node.id} disabled={readOnly}
         className={`node${targetClass('wire', node.id, current)}`} aria-haspopup="dialog"
         title={`${node.name} · ${item.location}`} aria-label={`${owners.map(ns => ns.name).join('、')}的节点 ${node.name}，换节点`}
         style={boxStyle(item.x, item.y, item.w, item.h)}
@@ -700,13 +715,15 @@ export function NetworkTopology({ active, focusMember }: {
           ? { kind: 'node', nsId: owners[0].id, anchor: e.currentTarget }
           : { kind: 'owners', nodeId: node.id, anchor: e.currentTarget })}
       >
+        {item.place && <CityArt place={item.place} />}
         <span className="place">
           {item.place ? <Flag place={item.place} /> : <ProtoIcon name="globe" />}
-          <span className="country">{node.name}</span>
+          <span className="country">{item.location}</span>
           {!readOnly && <ProtoIcon name="down" className="down" />}
         </span>
-        <span className="subline">{item.location} · {node.protocol}</span>
+        <span className="subline">{node.name} · {node.protocol}</span>
       </button>
+      </Fragment>
     );
   };
 
@@ -724,6 +741,7 @@ export function NetworkTopology({ active, focusMember }: {
         style={boxStyle(layout.pad, z.y, layout.nsEnd - layout.pad, z.h)}
       >
         <div className="ns-title">
+          <ProtoIcon name="ns" />
           <span className="ns-label">
             <span className="ns-name" title={ns.name}>{ns.name}</span>
             {state && <span className="ns-state" data-state={ns.state} title={state}>{state}</span>}
@@ -777,7 +795,7 @@ export function NetworkTopology({ active, focusMember }: {
         <button
           type="button" key={`free:${ns.id}`} id={`free-${z.n}`} className="blank nt-slot" disabled={readOnly} aria-haspopup="dialog"
           aria-label={`${ns.name}没有节点，选择节点`}
-          style={boxStyle(layout.nodeX, z.cy - 22, layout.nodeW, 44)}
+          style={boxStyle(layout.nodeX, z.cy - 24, layout.nodeW, 48)}
           onClick={e => openPop({ kind: 'node', nsId: ns.id, anchor: e.currentTarget })}
         >{readOnly ? '没有节点' : '选择节点'}</button>
       ),
@@ -912,7 +930,6 @@ export function NetworkTopology({ active, focusMember }: {
     <div className="ntc" hidden={!active} ref={rootRef}>
       <header className="ntc-top">
         {config && <Button ref={backRef} variant="ghost" className="ntc-back" onClick={() => setPage('graph')}><Icon name="chevron-left" size={14} />返回拓扑图</Button>}
-        {!config && vmButton}
         <span className="ntc-gap" />
         {config ? vmButton : (
           <IconButton ref={gearRef} aria-label="编辑配置" onClick={() => setPage('config')}><Icon name="settings" size={16} /></IconButton>
@@ -942,7 +959,10 @@ export function NetworkTopology({ active, focusMember }: {
               <div className="nt-stage" ref={stageRef} style={{ height: layout.full }}>
                 {renderFrame(true)}
                 {layout.direct.map(renderAccount)}
-                {!layout.direct.length && <div className="blank nt-slot is-text" style={boxStyle(layout.ax, layout.head, layout.aw, 52)}>没有账号</div>}
+                {layout.directText && !layout.small && (
+                  <span className={`label${layout.nativeOn ? '' : ' idle'}`} style={boxStyle((layout.ar + layout.fw) / 2, layout.directCy - 10)}>直接连接</span>
+                )}
+                {!layout.direct.length && <div className="blank nt-slot is-text" style={boxStyle(layout.ax, layout.head, layout.aw, layout.nativeH - layout.head - (layout.small ? layout.pad : 23))}>没有账号</div>}
                 {renderFrame(false)}
                 {layout.groups.map(renderGroup)}
                 {!layout.groups.length && (
@@ -952,16 +972,17 @@ export function NetworkTopology({ active, focusMember }: {
                   </div>
                 )}
                 {layout.nodes.map(renderNode)}
-                <section className="host" style={boxStyle(layout.hx, layout.hy, layout.hw)} aria-label="这台电脑">
+                <section className="host" style={boxStyle(layout.hx, layout.hy, layout.hw)} aria-label="本地宿主机" title={view.hostName}>
                   <Computer active={layout.live} />
-                  <div><h2>{view.hostName || '这台电脑'}</h2><p>运行 Cosyee</p></div>
+                  <div><h2>本地宿主机</h2><p><ProtoIcon name="globe" />共用出口</p></div>
                 </section>
                 <svg aria-hidden="true" className="lineboard" viewBox={`0 0 ${layout.W} ${layout.full}`}>
+                  <defs><linearGradient id={trailId}><stop className="trail" stopOpacity="0" /><stop className="trail" offset="1" /></linearGradient></defs>
                   {layout.paths.map(path => (
-                    <g key={path.id} data-edge={path.id} className={path.active ? 'active' : 'inactive'}><path className="track" d={path.d} /></g>
+                    <g key={path.id} data-edge={path.id} className={`${path.active ? 'active' : 'inactive'} is-${path.color}`}><path className="track" d={path.d} /></g>
                   ))}
                   {layout.pins.map((pin, index) => (
-                    <g key={`pin:${index}`} transform={`translate(${pin.x} ${pin.y})`}>
+                    <g key={`pin:${index}`} className={`is-${pin.color}`} transform={`translate(${pin.x} ${pin.y})`}>
                       <circle className={`pin${pin.on ? ' on' : ''}`} r={pin.r} />
                       {pin.on && <circle className="pin-core" r={pin.r * .46} />}
                     </g>
@@ -976,8 +997,9 @@ export function NetworkTopology({ active, focusMember }: {
           <div className="graph-error" role="alert"><span>{error}</span><Button onClick={() => { void model.reload(); }}>重试</Button></div>
         )}
         {view && <footer className="foot">
-          <span className="legend"><i className="on" />连通</span>
-          <span className="legend"><i />未连通</span>
+          <span className="legend is-native"><i />直连</span>
+          <span className="legend is-proxy"><i />代理</span>
+          <span className="legend"><i />空闲</span>
           {!readOnly && <span className="hint">点账号换分组或改直连，也可以拖到另一个分组；点节点换节点</span>}
           <label className="motion">电流动效<Switch size="sm" id="motion" aria-label="电流动效" checked={motion} onCheckedChange={setMotion} /></label>
         </footer>}

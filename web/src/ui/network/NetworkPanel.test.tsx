@@ -94,7 +94,7 @@ describe('NetworkPanel', () => {
     await flush();
 
     // 打开内置的虚拟机状态弹窗（原生 dialog）
-    const vmBtn = [...document.querySelectorAll<HTMLButtonElement>('button')].find((b) => b.textContent?.includes('虚拟机'));
+    const vmBtn = [...document.querySelectorAll<HTMLButtonElement>('button')].find((b) => b.textContent?.includes('Linux VM'));
     expect(vmBtn).toBeTruthy();
     act(() => { vmBtn!.click(); });
     await flush();

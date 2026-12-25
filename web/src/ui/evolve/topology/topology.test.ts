@@ -696,6 +696,23 @@ describe('按账号选节点', () => {
     expect(on({ directOnly: '只能直连' }, stopped)).toBe(true);
   });
 
+  it('本机框的线从真正直连的账号引出；都没选网络时不写“直接连接”', () => {
+    const at = (ids: (string | null)[], active: number[], readOnly = false) => {
+      const view = makeView({ readOnly });
+      view.namespaces.push({ id: DIRECT_NAMESPACE_ID, name: '直连', kind: 'direct', nodeId: null, state: 'ok' });
+      view.members = ids.map((namespaceId, i) => ({
+        ...view.members[0], member: { kind: 'account', type: 'codex', accountId: `x${i}` }, namespaceId, active: active[i],
+      }));
+      const layout = buildLayout(view, 1200, 700, {});
+      const row = layout.direct.find(item => item.y + item.h / 2 === layout.directCy);
+      return { from: row?.info.member.kind === 'account' ? row.info.member.accountId : undefined, text: layout.directText };
+    };
+    expect(at([null, DIRECT_NAMESPACE_ID, DIRECT_NAMESPACE_ID], [1, 0, 1])).toEqual({ from: 'x2', text: true });
+    expect(at([null, DIRECT_NAMESPACE_ID], [1, 0])).toEqual({ from: 'x1', text: true });
+    expect(at([null], [1]).text).toBe(false);
+    expect(at([null, null], [0, 1], true)).toEqual({ from: 'x1', text: true });
+  });
+
   it('plainText 换掉内部说法', () => {
     expect(plainText('请先断开 Namespace 接线')).not.toMatch(/Namespace|接线/);
     expect(plainText('解除后该账号将无法联网')).toBe('不使用节点后该账号将无法联网');

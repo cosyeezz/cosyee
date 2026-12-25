@@ -345,11 +345,13 @@ describe('NetworkTopology 主视图', () => {
     expect(q('.nt-root')).toBeTruthy();
     expect(qa('.typebox')).toHaveLength(3);
     expect(qa('.account')).toHaveLength(5);
-    expect(qa('.usage').map(el => el.textContent)).toEqual(expect.arrayContaining(['2 个会话', '1 个页签']));
+    expect(qa('.sessions').map(el => el.textContent)).toEqual(expect.arrayContaining(['2 会话', '1 页签', '0 会话']));
+    expect(new Set(qa('.status').map(el => el.textContent))).toEqual(new Set(['运行中', '空闲']));
     expect(q('[data-account="account:codex:a3"] .sub').textContent).toBe('共用登录态，不能单独移动');
-    expect(q('#node-n-us .country').textContent).toBe('旧金山节点');
-    expect(q('#node-n-us .subline').textContent).toBe('美国 · 旧金山 · ss');
-    expect(q('#node-n-sg .subline').textContent).toBe('新加坡 · vmess');
+    expect(q('#node-n-us .country').textContent).toBe('美国 · 旧金山');
+    expect(q('#node-n-us .subline').textContent).toBe('旧金山节点 · ss');
+    expect(q('#node-n-sg .country').textContent).toBe('新加坡');
+    expect(q('#node-n-us .city')).toBeTruthy();
     // 图上不出现内部说法，也没有接线管理入口
     expect(q('.ntc').textContent).not.toMatch(/Namespace|接线/);
     expect(qa('#graph .flag')).toHaveLength(3);
@@ -384,8 +386,9 @@ describe('NetworkTopology 主视图', () => {
     await mount(true, view);
     const node = q('#node-n-de');
     expect(node.querySelector('.flag')).toBeNull();
-    expect(node.querySelector('.country')?.textContent).toBe('德国节点');
-    expect(node.querySelector('.subline')?.textContent).toBe('DE · vmess');
+    expect(node.querySelector('.city')).toBeNull();
+    expect(node.querySelector('.country')?.textContent).toBe('DE');
+    expect(node.querySelector('.subline')?.textContent).toBe('德国节点 · vmess');
   });
 
   it('添加代理类型只在本地生成空分组，不请求服务端', async () => {
@@ -892,7 +895,7 @@ describe('虚拟机弹窗与本机模式', () => {
       }
       throw new Error('unexpected ' + url);
     });
-    expect(q('.ntc-vm').textContent).toBe('虚拟机运行中');
+    expect(q('.ntc-vm').textContent).toBe('Linux VM · 运行中');
     click(q('.ntc-vm'));
     expect(dialogTitle()).toBe('虚拟机');
     expect(dialogButtons()).toEqual(['取消', '关闭虚拟机']);
@@ -900,7 +903,7 @@ describe('虚拟机弹窗与本机模式', () => {
     click(buttonExact('关闭虚拟机', q('#dialog')));
     await flush();
     expect(actions).toEqual([{ action: 'stop' }]);
-    expect(q('.ntc-vm').textContent).toBe('虚拟机已关闭');
+    expect(q('.ntc-vm').textContent).toBe('Linux VM · 已关闭');
     click(buttonExact('启动虚拟机', q('#dialog')));
     await flush();
     expect(actions.at(-1)).toEqual({ action: 'start' });
@@ -914,7 +917,7 @@ describe('虚拟机弹窗与本机模式', () => {
         view: { ...state.view, version: state.view.version + 1, vm: { kind: 'wsl2', state: 'installing', progress: 0.42 } },
       });
     });
-    expect(q('.ntc-vm').textContent).toBe('虚拟机安装中 42%');
+    expect(q('.ntc-vm').textContent).toBe('Linux VM · 安装中 42%');
   });
 
   it('有会话在用时，关闭前写明会断开几个', async () => {
@@ -951,7 +954,7 @@ describe('虚拟机弹窗与本机模式', () => {
 
   it('平台不支持虚拟机时写明原因，没有操作按钮', async () => {
     await mount(true, makeView({ vm: { kind: 'none', state: 'unsupported', reason: '仅支持 Windows 与 macOS' } }));
-    expect(q('.ntc-vm').textContent).toBe('虚拟机不可用');
+    expect(q('.ntc-vm').textContent).toBe('Linux VM · 不可用');
     click(q('.ntc-vm'));
     expect(q('#dialog').textContent).toContain('仅支持 Windows 与 macOS');
     expect(dialogButtons()).toEqual([]);
