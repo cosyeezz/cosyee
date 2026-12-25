@@ -11,7 +11,7 @@
    - 出处：`d69e8c8`，`delegate/codexCli.ts`。
 2. **`.cmd` 垫片参数二次展开**
    - 现象：参数里有 `" & | > % ^` 或末尾反斜杠时，会被截断，甚至被注入。
-   - 修法：统一用 `claude/bin.ts` 的 `spawnSpec()`，它内部处理了 `quoteForCmd` 两轮 `^` 转义和 `windowsVerbatimArguments`。**不要自己拼 `cmd /c`**。
+   - 修法：统一用 `cli/process.ts` 的 `spawnSpec()`，它内部处理了 `quoteForCmd` 两轮 `^` 转义和 `windowsVerbatimArguments`。**不要自己拼 `cmd /c`**。
    - 出处：`070367d`、`689a4da`。
 3. **垫片进程树杀不干净**
    - 现象：`.cmd` → node → exe 是多层包装，直接 kill 会留下孤儿进程。
