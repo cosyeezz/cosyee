@@ -120,6 +120,29 @@ for (const parent of engines) {
   });
 }
 
+it.each(engines)('%s 取消后委派立即返回，迟到的停止确认仍更新这一轮，已有结论后不再改', async parent => {
+  const f = await setup(parent, parent === 'pi' ? 'codex' : 'pi');
+  const jobs = f.init.delegateJobs!;
+  const reports: NonNullable<BackendRunOptions['onStopEvidence']>[] = [];
+  f.run.mockImplementation(async ({ signal, onStopEvidence }) => {
+    reports.push(onStopEvidence!);
+    await once(signal, 'abort', { signal: AbortSignal.timeout(3000) });
+    onStopEvidence!('pending');
+    throw Error('已取消');
+  });
+  try {
+    const done = f.send().catch(() => undefined);
+    await vi.waitFor(() => expect(reports).toHaveLength(1));
+    expect(jobs.stopByToolUse(jobs.list()[0].toolUseId)).toBe(true);
+    await done;
+    expect(jobs.list()[0]).toMatchObject({ state: 'stopped', stopEvidence: 'pending' });
+    reports[0]!('interrupted');
+    expect(jobs.list()[0].stopEvidence).toBe('interrupted');
+    reports[0]!('failed');
+    expect(jobs.list()[0].stopEvidence).toBe('interrupted');
+  } finally { f.off(); }
+});
+
 for (const parent of engines) {
   it.each(['interrupted', 'completed', 'withdrawn', 'failed', 'unknown'] as const)(
     parent + ' keeps stop evidence separate from the local stop state: %s', async outcome => {

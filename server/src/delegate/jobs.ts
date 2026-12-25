@@ -3772,7 +3772,8 @@ export class DelegateJobs {
             ...(isAttach ? { attach: true } : {}),
             signal: ctl.signal,
             onStopEvidence: value => {
-              if (job.gen !== gen || job.cur !== ctl || !ctl.signal.aborted || job.state !== 'stopped') return;
+              // 取消后这一轮会先返回（cur 已清空），引擎的停止确认随后才到
+              if (job.gen !== gen || (job.cur && job.cur !== ctl) || !ctl.signal.aborted || job.state !== 'stopped') return;
               if (gen.stopEvidence && gen.stopEvidence !== 'pending') return;
               gen.stopEvidence = value;
               this.changed();
