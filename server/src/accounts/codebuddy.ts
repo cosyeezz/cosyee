@@ -220,12 +220,17 @@ function killProc(proc: ChildProcess): void {
   } catch { /* 已退出 */ }
 }
 
+/** 构造 CodeBuddy 登录/探测 ACP 进程的启动环境（遵循网关域名规则） */
+export function codebuddyAcpSpawnEnv(env: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
+  return withGatewayDomainEnv({ ...env });
+}
+
 function defaultSpawnAcp(binPath: string, env: NodeJS.ProcessEnv, cwd: string): ChildProcess {
   const spec = codebuddySpawnSpec(binPath, ['--acp']);
   assertProxyReady();
   const proc = spawn(spec.command, spec.args, {
     cwd,
-    env: withGatewayDomainEnv(env),
+    env: codebuddyAcpSpawnEnv(env),
     stdio: ['pipe', 'pipe', 'pipe'],
     windowsHide: true,
     windowsVerbatimArguments: spec.verbatim,

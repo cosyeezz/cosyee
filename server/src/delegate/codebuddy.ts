@@ -169,6 +169,11 @@ export function parseCodeBuddyVersion(out: string): string | null {
   return m ? m[1]! : null;
 }
 
+/** 构造 CodeBuddy 版本探测环境（遵循网关域名规则） */
+export function codebuddyVersionProbeEnv(env: NodeJS.ProcessEnv = process.env): NodeJS.ProcessEnv {
+  return withGatewayDomainEnv({ ...env });
+}
+
 /** 同步读版本；失败 / 超时返回 null */
 export async function probeCodeBuddyVersion(execPath: string, env: NodeJS.ProcessEnv = process.env, timeoutMs = 8000): Promise<string | null> {
   if (proxyPending()) await waitProxyReady();
@@ -176,7 +181,7 @@ export async function probeCodeBuddyVersion(execPath: string, env: NodeJS.Proces
     const spec = codebuddySpawnSpec(execPath, ['--version']);
     assertProxyReady();
     const r = spawnSync(spec.command, spec.args, {
-      env: withGatewayDomainEnv({ ...env }),
+      env: codebuddyVersionProbeEnv(env),
       encoding: 'utf8',
       timeout: timeoutMs,
       windowsHide: true,
