@@ -141,6 +141,8 @@ export interface SessionSummary {
   dot: SessionDot;
   /** 会话正在启动、执行或等待活跃的后台任务 */
   running?: boolean;
+  /** 首条消息没发出去、已退回草稿：磁盘上没有记录，打开时按新会话处理 */
+  draft?: true;
   /** 置顶状态；null=未置顶 */
   pinned: PinKind | null;
   /** 这个会话实际使用的账号 id：会话绑定的账号 ?? 新会话默认账号 */

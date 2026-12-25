@@ -1713,14 +1713,22 @@ export function MainApp() {
     const dir = hit?.cwd ?? dirHint ?? cwd;
     if (!dir) return;
     // 切换会话：点击当下就发首页或增量校验请求，不等渲染提交 + useSessionStream 的 effect（useSessionStream 首次读取时复用）
-    if (id !== selIdRef.current) api.prefetchHistory(id, dir, getHistory(dir, id)?.version);
+    // 首条消息没发出去的会话没有记录可读，按草稿打开；本页刚又发出过的以本页为准
+    const draft = !!hit?.draft && !sentIds.current.has(id);
+    if (id !== selIdRef.current && !draft) api.prefetchHistory(id, dir, getHistory(dir, id)?.version);
     // 阶段对话里切到别的会话（侧栏 / 会话坞等）：退出阶段视图，之后就是普通地打开那个会话
     setStageView((cur) => (!cur || cur.sessionId === id ? cur : null));
-    setSel({ id, cwd: dir, fresh: false });
+    setSel({ id, cwd: dir, fresh: draft });
     selecting.current = true;
     setOpenSub(null);
     // 每个会话各自的配置：本页记着的 > 服务端记下的（刷新页面后也在）> 会话记录里最后用的模型 + 全局默认
-    setConfig(configs.current.get(id) ?? resolveSessionConfig(hit, boot?.defaults ?? FALLBACK_CONFIG));
+    const nextConfig = configs.current.get(id) ?? resolveSessionConfig(hit, boot?.defaults ?? FALLBACK_CONFIG);
+    setConfig(nextConfig);
+    if (draft && !returnedDrafts.current.has(id)) {
+      // 刷新页面后内存里没有当时的选择，用服务端记下的
+      configs.current.set(id, nextConfig);
+      returnedDrafts.current.set(id, { engine: hit?.engine ?? 'claude', ...(hit?.account ? { account: hit.account } : {}) });
+    }
     const clearDot = (l: SessionSummary[]) => l.map((s) => (s.id === id && s.dot === 'unread' ? { ...s, dot: null } : s));
     mapSessions(clearDot);
     setPins(clearDot);

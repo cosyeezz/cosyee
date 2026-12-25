@@ -58,6 +58,7 @@ const sent = () => vi.mocked(socket.send).mock.calls.map(([m]) => m).filter((m) 
 /** Codex 可用模型；null 表示接口没有返回列表 */
 let models: { id: string; name: string; efforts: string[] }[] | null = null;
 let sessions = [session];
+let pinned = session;
 let remembered: Record<string, unknown> | undefined;
 let lastAccounts: Record<string, string> | undefined;
 
@@ -65,7 +66,7 @@ let lastAccounts: Record<string, string> | undefined;
 async function open(from: 'list' | 'pin' = 'list', last = '/api/bootstrap') {
   let release!: () => void;
   const held = new Promise<void>((resolve) => { release = resolve; });
-  const pin = from === 'pin' ? [session] : [];
+  const pin = from === 'pin' ? [pinned] : [];
   vi.stubGlobal('fetch', vi.fn(async (url: string) => {
     if (url === last) await held;
     if (url === '/api/bootstrap') return Response.json({ homeDir: '/mock/home', defaults: { model: 'sonnet', effort: 'medium' }, lastDraftEngine: 'codex', lastDraftAccounts: lastAccounts, engineConfigs: remembered });
@@ -92,6 +93,7 @@ beforeEach(() => {
   localStorage.clear();
   models = null;
   sessions = [session];
+  pinned = session;
   remembered = undefined;
   lastAccounts = undefined;
   vi.stubGlobal('matchMedia', () => ({ matches: false, addEventListener() {}, removeEventListener() {} }));
@@ -217,6 +219,35 @@ describe('服务端明确拒发后恢复原文', () => {
       await flush();
       expect(sent()).toHaveLength(2);
       expect(sent()[1]).toMatchObject({ ...again, text: '首条改' });
+    });
+
+    it.each([true, false])('刷新页面后（本地记成草稿=%s）仍按草稿打开：不读记录，再发按新会话并保留选择', async (draft) => {
+      pinned = { ...session, title: '', dot: 'error', pinned: 'auto', draft: true };
+      sessions = [other];
+      localStorage.setItem('cz-last-session', JSON.stringify({ id: 's1', cwd: '/mock', draft }));
+      await open('pin');
+      await flush();
+      expect(host.textContent).not.toContain('加载会话失败');
+      expect(JSON.parse(localStorage.getItem('cz-last-session')!)).toMatchObject({ id: 's1', draft: true });
+      expect(trigger()).toContain('astra');
+      await emit({ t: 'stop', sessionId: 's1', info: { kind: 'fatal', reason: '虚拟机打不开', attempts: 0, state: 'stopped', at, setup: { need: 'engine', type: 'codex' } } } as ServerMsg);
+      expect(host.textContent).toContain('查看运行位置');
+      await enter('再发一次');
+      await flush();
+      expect(sent()).toHaveLength(1);
+      expect(sent()[0]).toMatchObject({ ...again, text: '再发一次', account: 'default' });
+    });
+
+    it('点侧栏里退回草稿的会话：不当成有记录的会话去读', async () => {
+      pinned = { ...session, title: '', dot: 'error', pinned: 'auto', draft: true };
+      sessions = [other];
+      localStorage.setItem('cz-last-session', JSON.stringify({ id: 's2', cwd: '/mock', draft: false }));
+      await open('pin');
+      await select('s1');
+      await flush();
+      const history = vi.mocked(fetch).mock.calls.map(([url]) => String(url)).filter((url) => url.includes('/s1/history'));
+      expect(history).toEqual([]);
+      expect(trigger()).toContain('astra');
     });
 
     it('草稿选了非当前账号：退回后同一编号、同一账号再发', async () => {

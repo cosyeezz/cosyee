@@ -618,6 +618,7 @@ async function assembleServer(
     translationsOf: (id) => translationStore.read(id),
     translateUsageOf: (id) => translationStore.readUsage(id),
     isDeleted: (id) => trash.isDeleted(id),
+    isDraft: (id) => manager.isDraft(id),
     pinKind: (id) => pins.kind(id),
     configOf: (id) => store.state.sessionConfigs[id] ?? null,
     forkSrcOf: (id) => store.state.forks[id]?.src ?? null,

@@ -413,6 +413,8 @@ export interface SessionFlags {
   engineOf?(id: string): SessionSummary['engine'];
   engineUsage?(id: string): { version?: string; points: Iterable<CachePoint> } | undefined;
   isDeleted(id: string): boolean;
+  /** 首条消息没发出去、已退回草稿的会话 */
+  isDraft?(id: string): boolean;
   pinKind(id: string): PinKind | null;
   /** 分支会话的来源会话 id（子代理记录留在来源会话下，要顺着它去找）；不是分支返回 null */
   forkSrcOf?(id: string): string | null;
@@ -799,6 +801,7 @@ export class Sessions {
       lastActiveAt: Date.now(),
       dot: this.dots.dot(id),
       running: this.dots.isRunning(id),
+      ...(this.flags?.isDraft?.(id) ? { draft: true as const } : {}),
       pinned: this.flags?.pinKind(id) ?? null,
       ...this.accountField(id),
       engine: this.flags?.engineOf?.(id),

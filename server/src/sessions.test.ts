@@ -866,6 +866,12 @@ describe('detail', () => {
     expect(sessions.placeholder('draft', CWD)?.engine).toBe('agy');
   });
 
+  it('placeholder 标出退回草稿的会话，其他会话不带该键', () => {
+    const sessions = new Sessions(dots, { isDeleted: () => false, pinKind: () => null, isDraft: (id) => id === 'draft' });
+    expect(sessions.placeholder('draft', CWD)?.draft).toBe(true);
+    expect(sessions.placeholder(SID, CWD)).not.toHaveProperty('draft');
+  });
+
   it('summarize 与 placeholder 透传 peer 字段（无 peer 时不带该键）', async () => {
     const peer = { machine: 'mac-mini', sessionId: 'src-session-1', title: '来源会话' };
     const withPeer = new Sessions(dots, {
