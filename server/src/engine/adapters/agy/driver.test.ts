@@ -279,8 +279,11 @@ it('ephemeral 仅运行空白名单且桥不暴露工具', async () => {
     resources: { ...f.spec.resources, tools: { only: [] } } });
   const load = (await f.wire()).find(l => l.method === 'session/new')!;
   expect(load.params.mcpServers.some((m: { name: string }) => m.name === 'cosyee')).toBe(false);
-  await s.prompt(prompt('first'));
+  await s.prompt(prompt('usage-10'));
   expect(await f.wait('turn.end')).toMatchObject({ outcome: 'ok' });
+  // 纯文本会话即使模型硬要调用原生工具，工具前钩子也会拒绝（放行时假命令行会正常收尾）
+  await s.prompt(prompt('first'));
+  expect(await f.wait('turn.end', 2)).toMatchObject({ outcome: 'error' });
   await s.close();
 });
 
