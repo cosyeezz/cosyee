@@ -1,4 +1,4 @@
-import type { TopologyMemberInfo, TopologyNamespace, TopologyNode, TopologyView } from '@cosyee/shared';
+import { DIRECT_NAMESPACE_ID, type TopologyMemberInfo, type TopologyNamespace, type TopologyNode, type TopologyView } from '@cosyee/shared';
 import { placeKey, PLACES, type PlaceKey } from './art';
 
 export interface LayoutMember {
@@ -129,6 +129,11 @@ export function groupLabelOf(info: TopologyMemberInfo) {
   return info.groupLabel || (info.member.kind === 'account' ? info.member.type : '浏览器');
 }
 
+/** 直连和没选网络的都画在本机框里：直连从本机网络出去，不经过节点 */
+export function onNativeSide(info: TopologyMemberInfo) {
+  return info.namespaceId === null || info.namespaceId === DIRECT_NAMESPACE_ID;
+}
+
 export function isBrowser(info: TopologyMemberInfo) {
   return info.member.kind === 'browser';
 }
@@ -206,7 +211,8 @@ export function buildLayout(
   const indexOf = new Map<TopologyMemberInfo, number>();
   view.members.forEach((info, index) => indexOf.set(info, index));
 
-  const directInfo = view.members.filter(info => info.namespaceId === null);
+  const chosen = (info: TopologyMemberInfo) => Number(info.namespaceId === DIRECT_NAMESPACE_ID);
+  const directInfo = view.members.filter(onNativeSide).sort((a, b) => chosen(b) - chosen(a));
   const cols = !small && directInfo.length > 1 ? 2 : 1;
   const directW = cols === 2 ? Math.floor((fw - 2 * ax - rowGap) / 2) : aw;
   const lines = Math.max(1, Math.ceil(directInfo.length / cols));
@@ -225,15 +231,18 @@ export function buildLayout(
   }));
   const vmRunning = view.vm.kind !== 'none' && view.vm.state === 'running';
   const nativeActive = directInfo.filter(info => info.active > 0).length;
-  // 虚拟机模式下没选节点就不能联网，不能画成已连通
-  const nativeOn = !!view.readOnly && nativeActive > 0;
+  // 虚拟机模式下只有选了直连的能从本机出去；没选网络的不能画成已连通
+  const directState = view.namespaces.find(ns => ns.kind === 'direct')?.state;
+  const directOk = vmRunning && (directState === 'ok' || directState === 'applying');
+  const nativeOn = view.readOnly ? nativeActive > 0
+    : directInfo.some(info => chosen(info) && info.active > 0 && (info.directOnly || directOk));
 
   const nodeMap = new Map(view.nodes.map(node => [node.id, node]));
   const ordered = view.namespaces.map((ns, n) => {
     const ids = view.members.filter(info => info.namespaceId === ns.id);
     const place = ns.nodeId && nodeMap.has(ns.nodeId) ? ns.nodeId : '';
     return { ns, n, ids, place, on: false, x: pad, y: 0, w: end - pad, h: 0, top: 0, cy: 0, merge: 0, len: 0, types: [], rows: [] } as LayoutGroup;
-  });
+  }).filter(z => z.ns.kind !== 'direct');
   const order = [...new Set(ordered.map(z => z.place).filter(Boolean)), ''];
   const groups = [...ordered].sort((a, b) => order.indexOf(a.place) - order.indexOf(b.place));
   for (const z of groups) {

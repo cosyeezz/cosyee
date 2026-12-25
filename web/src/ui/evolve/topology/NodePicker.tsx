@@ -36,6 +36,17 @@ export function useCompact() {
   return compact;
 }
 
+/** 账号除了节点还可以选直连 */
+export interface DirectOption {
+  active: boolean;
+  /** 只能选直连、不能选节点的原因 */
+  only?: string;
+  onPick: () => void;
+}
+
+const DIRECT_TEXT = '直连';
+const DIRECT_DESC = '用这台电脑的网络';
+
 export interface NodePickerProps {
   nodes: TopologyNode[];
   subscriptions: TopologySubscription[];
@@ -52,6 +63,8 @@ export interface NodePickerProps {
   noneLabel?: string;
   exclude?: (node: TopologyNode) => boolean;
   linkedHint?: string;
+  /** 传了才在节点上面列出“直连” */
+  direct?: DirectOption;
   /** 放在原生 dialog 里时必须传它，否则弹层会被盖住 */
   container?: RefObject<HTMLElement | null>;
   onPick: (id: string | null) => void;
@@ -61,7 +74,19 @@ export interface NodePickerProps {
 type NodeListProps = Omit<NodePickerProps, 'label' | 'placeholder' | 'disabled' | 'disabledReason' | 'container'>;
 
 export function NodeList(props: NodeListProps) {
-  const { nodes, subscriptions, value, usage, exclude, allowNone, noneLabel = '不使用节点', linkedHint, onPick, onAdd } = props;
+  const { direct, linkedHint, allowNone, noneLabel = '不使用节点', onPick } = props;
+  if (!direct?.only) return <NodeOptions {...props} />;
+  return (
+    <ChoiceList
+      title="网络" hint={direct.only}
+      choices={[{ key: 'direct', label: DIRECT_TEXT, desc: DIRECT_DESC, pressed: direct.active, onSelect: direct.onPick }]}
+      foot={(linkedHint || allowNone) && <><span>{linkedHint}</span>{allowNone && <Button variant="ghost" onClick={() => onPick(null)}>{noneLabel}</Button>}</>}
+    />
+  );
+}
+
+function NodeOptions(props: NodeListProps) {
+  const { nodes, subscriptions, value, usage, exclude, allowNone, noneLabel = '不使用节点', linkedHint, direct, onPick, onAdd } = props;
   const uid = useId();
   const [query, setQuery] = useState('');
   const listRef = useRef<HTMLDivElement>(null);
@@ -77,9 +102,13 @@ export function NodeList(props: NodeListProps) {
       ...subscriptions.map(s => ({ id: s.id, label: s.name, items: rest.filter(n => n.subscriptionId === s.id) })),
     ].filter(g => g.items.length);
   }, [query, nodes, subscriptions, usage, exclude]);
-  const flat = useMemo(() => groups.flatMap(g => g.items), [groups]);
-  const order = useMemo(() => new Map(flat.map((n, i) => [n.id, i])), [flat]);
-  const [at, setAt] = useState(() => Math.max(0, flat.findIndex(n => n.id === value)));
+  const withDirect = !!direct && (!query.trim() || `${DIRECT_TEXT}${DIRECT_DESC}`.includes(query.trim()));
+  // null 是“直连”，不占用节点 id
+  const flat = useMemo<(TopologyNode | null)[]>(() => [...(withDirect ? [null] : []), ...groups.flatMap(g => g.items)], [groups, withDirect]);
+  const order = useMemo(() => new Map(flat.map((n, i) => [n?.id, i])), [flat]);
+  // 还没选时停在第一个节点上，直接回车不会选成直连
+  const home = withDirect && !direct.active && flat.length > 1 ? 1 : 0;
+  const [at, setAt] = useState(() => Math.max(home, flat.findIndex(n => !!n && n.id === value)));
   const current = flat[Math.min(at, flat.length - 1)];
   // 只在键盘移动和搜索时滚动，指针划过不滚。
   const scrollTo = useRef(true);
@@ -98,6 +127,7 @@ export function NodeList(props: NodeListProps) {
     } else if (e.key === 'Enter' && !e.nativeEvent.isComposing) {
       e.preventDefault();
       if (current) onPick(current.id);
+      else if (current === null) direct?.onPick();
     }
   };
 
@@ -105,12 +135,23 @@ export function NodeList(props: NodeListProps) {
     <div className="ntc-pick" onKeyDown={onKeyDown}>
       <TextField
         className="ntc-pick__search" autoFocus value={query}
-        onChange={e => { scrollTo.current = true; setQuery(e.target.value); setAt(0); }}
+        onChange={e => { scrollTo.current = true; setQuery(e.target.value); setAt(e.target.value.trim() || !direct || direct.active || !nodes.length ? 0 : 1); }}
         prefix={<Icon name="search" size={14} />} placeholder="搜索节点或地区" aria-label="搜索节点"
         role="combobox" aria-expanded="true" aria-controls={`${uid}-list`}
-        aria-activedescendant={current ? `${uid}-${current.id}` : undefined}
+        aria-activedescendant={current ? `${uid}-${current.id}` : current === null ? `${uid}-direct` : undefined}
       />
-      <div className="ntc-pick__list" id={`${uid}-list`} ref={listRef} role="listbox" aria-label="节点">
+      <div className="ntc-pick__list" id={`${uid}-list`} ref={listRef} role="listbox" aria-label={direct ? '网络' : '节点'}>
+        {withDirect && (
+          <div
+            id={`${uid}-direct`} role="option" aria-selected={direct.active} data-at={current === null} data-direct-option=""
+            className="ntc-opt" onClick={direct.onPick} onPointerMove={() => setAt(0)}
+          >
+            <span className="ntc-flag ntc-flag--globe" aria-hidden="true"><Icon name="terminal" size={15} /></span>
+            <span className="ntc-opt__name">{DIRECT_TEXT}</span>
+            <span className="ntc-opt__use">{DIRECT_DESC}</span>
+            <span className="ntc-opt__check">{direct.active && <Icon name="check" size={14} />}</span>
+          </div>
+        )}
         {groups.map(group => (
           <div key={group.id} role="group" aria-label={group.label}>
             <div className="ntc-pick__label" aria-hidden="true">{group.label}</div>
@@ -132,7 +173,7 @@ export function NodeList(props: NodeListProps) {
             })}
           </div>
         ))}
-        {!flat.length && <p className="ntc-pick__none">{nodes.length ? '没有匹配的节点' : '还没有节点'}</p>}
+        {!groups.length && !(withDirect && query.trim()) && <p className="ntc-pick__none">{nodes.length ? '没有匹配的节点' : '还没有节点'}</p>}
       </div>
       {linkedHint && <p className="ntc-pick__hint"><Icon name="link" size={13} />{linkedHint}</p>}
       {(onAdd || allowNone) && (
@@ -199,7 +240,7 @@ export interface Choice {
   onSelect: () => void;
 }
 
-export function ChoiceList({ title, choices, empty, foot }: { title: string; choices: Choice[]; empty?: string; foot?: ReactNode }) {
+export function ChoiceList({ title, choices, empty, hint, foot }: { title: string; choices: Choice[]; empty?: string; hint?: string; foot?: ReactNode }) {
   const listRef = useRef<HTMLDivElement>(null);
   useEffect(() => {
     const list = listRef.current;
@@ -225,13 +266,14 @@ export function ChoiceList({ title, choices, empty, foot }: { title: string; cho
         ))}
         {!choices.length && empty && <p className="ntc-pick__none">{empty}</p>}
       </div>
+      {hint && <p className="ntc-pick__hint">{hint}</p>}
       {foot && <div className="ntc-pick__foot">{foot}</div>}
     </div>
   );
 }
 
 export function NodePicker(props: NodePickerProps) {
-  const { nodes, value, label, placeholder = '选择节点', disabled, disabledReason, noneLabel, container, onPick, onAdd } = props;
+  const { nodes, value, label, placeholder = '选择节点', disabled, disabledReason, noneLabel, container, direct, onPick, onAdd } = props;
   const compact = useCompact();
   const [open, setOpen] = useState(false);
   const node = value ? nodes.find(n => n.id === value) : undefined;
@@ -241,13 +283,15 @@ export function NodePicker(props: NodePickerProps) {
     e.preventDefault();
     triggerRef.current?.focus({ preventScroll: true });
   };
-  const text = node?.name ?? (value === null ? noneLabel : undefined) ?? placeholder;
+  const text = node?.name ?? (direct?.active ? DIRECT_TEXT : value === null ? noneLabel : undefined) ?? placeholder;
   const trigger = (
     <button
-      ref={triggerRef} type="button" className={`ntc-select${node || value === null ? '' : ' is-empty'}`} disabled={disabled}
+      ref={triggerRef} type="button" className={`ntc-select${node || direct?.active || value === null ? '' : ' is-empty'}`} disabled={disabled}
       aria-label={`${label}：${text}`} title={disabled ? disabledReason : node?.name}
     >
-      {node ? <NodeFlag node={node} /> : <span className="ntc-flag ntc-flag--none" aria-hidden="true" />}
+      {node ? <NodeFlag node={node} />
+        : direct?.active ? <span className="ntc-flag ntc-flag--globe" aria-hidden="true"><Icon name="terminal" size={15} /></span>
+          : <span className="ntc-flag ntc-flag--none" aria-hidden="true" />}
       <span className="ntc-select__name">{text}</span>
       {node && <Latency node={node} />}
       <Icon name="chevron-down" size={14} />
@@ -257,6 +301,7 @@ export function NodePicker(props: NodePickerProps) {
     <NodeList
       {...props}
       onPick={id => { setOpen(false); onPick(id); }}
+      direct={direct && { ...direct, onPick: () => { setOpen(false); direct.onPick(); } }}
       onAdd={onAdd && (() => { setOpen(false); onAdd(); })}
     />
   );

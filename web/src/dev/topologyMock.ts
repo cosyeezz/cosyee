@@ -29,6 +29,9 @@ const topologyExit = {
   checkedAt: Date.now() - 90_000,
 };
 
+const directSpace = (): TopologyView['namespaces'][number] =>
+  ({ id: DIRECT_NAMESPACE_ID, name: '直连', kind: 'direct', nodeId: null, state: 'ok' });
+
 function createInitialView(mode: string): TopologyView {
   const view: TopologyView = {
     machine: 'local',
@@ -65,7 +68,7 @@ function createInitialView(mode: string): TopologyView {
       {
         member: { kind: 'account', type: 'claude', accountId: 'demo-a' },
         label: '演示账号 A', groupLabel: 'Claude', icon: 'claude',
-        namespaceId: null, locked: '虚拟机里还不能运行', unsupported: '虚拟机里还不能运行', active: 0,
+        namespaceId: null, active: 0,
       },
       {
         member: { kind: 'account', type: 'codex', accountId: 'demo-b' },
@@ -95,11 +98,32 @@ function createInitialView(mode: string): TopologyView {
       {
         member: { kind: 'account', type: 'agy', accountId: 'demo-d' },
         label: '演示账号 D', groupLabel: 'Agy', icon: 'agy',
-        namespaceId: null, locked: '虚拟机里还不能运行', unsupported: '虚拟机里还不能运行', active: 0,
+        namespaceId: null, active: 0,
       },
     ],
     importable: { nodes: 0, subscriptions: 0 },
   };
+
+  if (mode === 'direct' || mode === 'direct-bad') {
+    const only = '还不能在虚拟机里运行，只能直连';
+    view.namespaces.push(mode === 'direct-bad'
+      ? { ...directSpace(), state: 'blocked', reason: '本机网络不通，已断网' } : directSpace());
+    view.members = view.members.map((m) => (m.label === '演示账号 A' ? { ...m, namespaceId: DIRECT_NAMESPACE_ID, active: 1 } : m));
+    view.members.push(
+      {
+        member: { kind: 'account', type: 'kirocli', accountId: 'demo-k' }, label: '演示账号 K',
+        groupLabel: 'Kiro', icon: 'kiro', namespaceId: 'work', active: 0,
+      },
+      {
+        member: { kind: 'account', type: 'codebuddy', accountId: 'demo-h' }, label: '演示账号 H',
+        groupLabel: 'CodeBuddy', icon: 'codebuddy', namespaceId: DIRECT_NAMESPACE_ID, directOnly: only, active: 0,
+      },
+      {
+        member: { kind: 'account', type: 'dsh', accountId: 'demo-i' }, label: '一个名称特别长的演示账号用来检查截断',
+        groupLabel: 'DeepSeek Harness', icon: 'dsh', namespaceId: null, directOnly: only, active: 0,
+      },
+    );
+  }
 
   if (mode === 'empty') {
     view.namespaces = [];
@@ -251,7 +275,7 @@ function buildImpact(view: TopologyView, req: TopologyRequest): TopologyImpact {
       const key = topologyMemberKey(change.member);
       const info = view.members.find((m) => topologyMemberKey(m.member) === key);
       if (info) {
-        const targetNs = change.nodeId === null
+        const targetNs = change.direct ? DIRECT_NAMESPACE_ID : change.nodeId === null
           ? null
           : (view.namespaces.find((ns) => ns.nodeId === change.nodeId)?.id ?? `auto-${change.nodeId}`);
         const group = memberWithLinked(view, info);
@@ -284,6 +308,7 @@ function applyChanges(view: TopologyView, changes: TopologyChange[]): TopologyVi
   const moveMember = (memberKey: string, toNsId: string | null) => {
     const target = members.find((m) => topologyMemberKey(m.member) === memberKey);
     if (!target) return;
+    if (toNsId === DIRECT_NAMESPACE_ID && !namespaces.some((item) => item.id === toNsId)) namespaces.push(directSpace());
     const keys = new Set([memberKey, ...(target.linked ?? []).map(topologyMemberKey)]);
     members = members.map((m) => (keys.has(topologyMemberKey(m.member)) ? { ...m, namespaceId: toNsId } : m));
   };
@@ -295,9 +320,6 @@ function applyChanges(view: TopologyView, changes: TopologyChange[]): TopologyVi
         break;
       case 'assign': {
         if (change.direct) {
-          if (!namespaces.some((item) => item.id === DIRECT_NAMESPACE_ID)) {
-            namespaces.push({ id: DIRECT_NAMESPACE_ID, name: '直连', kind: 'direct', nodeId: null, state: 'idle' });
-          }
           moveMember(topologyMemberKey(change.member), DIRECT_NAMESPACE_ID);
         } else if (change.nodeId === null) {
           moveMember(topologyMemberKey(change.member), null);
@@ -384,7 +406,7 @@ function applyChanges(view: TopologyView, changes: TopologyChange[]): TopologyVi
   return {
     ...view,
     version: view.version + 1,
-    namespaces,
+    namespaces: namespaces.filter((ns) => ns.kind !== 'direct' || members.some((m) => m.namespaceId === ns.id)),
     nodes,
     subscriptions,
     members,
@@ -407,6 +429,9 @@ async function handleTopologyFetch(url: string, init?: RequestInit): Promise<Res
 
   if (url.includes(TOPOLOGY_ROUTES.preview) && init?.method === 'POST') {
     const req = JSON.parse(String(init.body ?? '{}')) as TopologyRequest;
+    if (req.changes.some((c) => c.op.startsWith('namespace.') && 'id' in c && c.id === DIRECT_NAMESPACE_ID)) {
+      return json({ error: { code: 'INVALID', message: '直连是内置出口，不能修改' } }, 400);
+    }
     return json(buildImpact(stateView, req));
   }
 

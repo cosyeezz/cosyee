@@ -1,8 +1,9 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
-  TOPOLOGY_ROUTES, type EngineVmStatus, type TopologyImpact, type TopologyMember,
-  type TopologyNode, type TopologyView,
+  DIRECT_NAMESPACE_ID, TOPOLOGY_ROUTES, type EngineVmStatus, type TopologyImpact, type TopologyMember,
+  type TopologyChange, type TopologyNode, type TopologyView,
 } from '@cosyee/shared';
+import { buildLayout } from './layout';
 import { namespaceName, plainText, requiresReview, TopologyModel } from './topology';
 
 const socketMock = vi.hoisted(() => {
@@ -126,7 +127,8 @@ describe('TopologyModel 连接与推送', () => {
     expect(fetchFn).toHaveBeenCalledTimes(1);
     expect(model.snapshot().view).toEqual(v1);
     expect(namespaceName(v1, 'ns-1')).toBe('工作');
-    expect(namespaceName(v1, null)).toBe('未选节点');
+    expect(namespaceName(v1, null)).toBe('没选网络');
+    expect(namespaceName(v1, DIRECT_NAMESPACE_ID)).toBe('直连');
     expect(namespaceName({ ...v1, readOnly: true }, null)).toBe('本机网络');
     expect(namespaceName(v1, 'missing')).toBe('未知分组');
 
@@ -586,7 +588,7 @@ describe('批量修改与确认条件', () => {
       { op: 'bind', member: { kind: 'account', type: 'codex', accountId: 'a2' }, namespaceId: 'ns-2' },
     ]);
     expect(bodies).toHaveLength(1);
-    expect(invalid?.title).toBe('删除分组 工作，里面的账号改为未选节点；锁定号 → 备用');
+    expect(invalid?.title).toBe('删除分组 工作，里面的账号会断网，要重新选网络；锁定号 → 备用');
     expect(invalid?.destructive).toBe(true);
     expect(invalid?.invalid).toBe('共用登录态，不能单独移动');
     stop();
@@ -636,13 +638,62 @@ describe('按账号选节点', () => {
       return r;
     };
     expect(await review(member, 'n-2')).toMatchObject({ title: '把“工作号”换到 新加坡' });
-    expect((await review(member, null))?.title).toBe('“工作号”不再使用节点');
+    expect((await review(member, null))?.title).toBe('清除“工作号”的网络设置');
     expect(bodies).toHaveLength(2);
     expect((await review(member, 'n-1'))?.invalid).toBe('已经是这个设置');
     expect((await review(lockedMember, 'n-1'))?.invalid).toBe('共用登录态，不能单独移动');
     expect((await review(member, 'gone'))?.invalid).toBeTruthy();
     expect(bodies).toHaveLength(2);
     stop();
+  });
+
+  it('改为直连：assign 和 bind 都可以；已直连、锁定、只能直连却选节点时不提交', async () => {
+    const view = makeView();
+    view.members[1] = { ...view.members[1], namespaceId: DIRECT_NAMESPACE_ID };
+    const only: TopologyMember = { kind: 'account', type: 'dsh', accountId: 'd1' };
+    view.members.push({ member: only, label: '深度号', groupLabel: 'DeepSeek Harness', namespaceId: null, directOnly: '只能直连', active: 0 });
+    const bodies: any[] = [];
+    stubFetch((url, body) => {
+      if (url === TOPOLOGY_ROUTES.view) return reply(200, view);
+      bodies.push(body);
+      return reply(200, makeImpact({ warnings: ['需要确认'] }));
+    });
+    const model = new TopologyModel();
+    const stop = model.connect();
+    await settle();
+    const review = async (change: TopologyChange) => {
+      const r = await model.previewMany([change]);
+      model.cancel();
+      return r;
+    };
+    const work = view.members[0].member;
+    expect(await review({ op: 'assign', member: work, direct: true })).toMatchObject({ title: '把“工作号”改为直连' });
+    expect(await review({ op: 'bind', member: only, namespaceId: DIRECT_NAMESPACE_ID })).toMatchObject({ title: '深度号 → 直连' });
+    expect(bodies).toHaveLength(2);
+    expect((await review({ op: 'assign', member: view.members[1].member, direct: true }))?.invalid).toBe('已经是这个设置');
+    expect((await review({ op: 'assign', member: lockedMember, direct: true }))?.invalid).toBe('共用登录态，不能单独移动');
+    expect((await review({ op: 'assign', member: only, nodeId: 'n-1' }))?.invalid).toBe('只能直连');
+    expect((await review({ op: 'bind', member: only, namespaceId: 'ns-1' }))?.invalid).toBe('只能直连');
+    expect(bodies).toHaveLength(2);
+    stop();
+  });
+
+  it('本机框的连线：有在用的直连账号才亮；虚拟机停了只有在本机运行的还亮', () => {
+    const on = (patch: Partial<TopologyView['members'][number]>, over: Partial<TopologyView> = {}) => {
+      const view = makeView(over);
+      view.namespaces.push({ id: DIRECT_NAMESPACE_ID, name: '直连', kind: 'direct', nodeId: null, state: 'ok' });
+      view.members = [{ ...view.members[0], namespaceId: DIRECT_NAMESPACE_ID, active: 1, ...patch }];
+      const layout = buildLayout(view, 1200, 700, {});
+      expect(layout.groups.map(g => g.ns.id)).toEqual(['ns-1', 'ns-2']);
+      expect(layout.direct).toHaveLength(1);
+      return layout.nativeOn;
+    };
+    const stopped = { vm: { kind: 'wsl2', state: 'stopped' } as EngineVmStatus };
+    expect(on({})).toBe(true);
+    expect(on({ active: 0 })).toBe(false);
+    expect(on({ namespaceId: null })).toBe(false);
+    expect(on({}, stopped)).toBe(false);
+    expect(on({ directOnly: '只能直连' }, stopped)).toBe(true);
   });
 
   it('plainText 换掉内部说法', () => {

@@ -1,6 +1,6 @@
 import { useRef, useState, type ChangeEvent, type ClipboardEvent, type FormEvent, type KeyboardEvent as ReactKeyboardEvent, type ReactNode, type RefObject } from 'react';
 import {
-  topologyMemberKey,
+  DIRECT_NAMESPACE_ID, topologyMemberKey,
   type EngineVmStatus, type TopologyChange, type TopologyImpact, type TopologyMemberInfo,
   type TopologyNamespace, type TopologyNode, type TopologySubscription, type TopologyView,
 } from '@cosyee/shared';
@@ -70,6 +70,7 @@ export function nodeUsage(view: TopologyView) {
 }
 
 export function namespaceNodeText(view: TopologyView, ns: TopologyNamespace) {
+  if (ns.kind === 'direct') return '用这台电脑的网络';
   const node = ns.nodeId ? view.nodes.find(n => n.id === ns.nodeId) : undefined;
   if (!node) return '没有节点';
   return nodePlaceText(node, view.namespaces);
@@ -85,11 +86,14 @@ export interface PickProps {
   onSubmit: (changes: TopologyChange[], message: string) => void;
 }
 
+/** 不能放进节点分组的原因 */
+const fixedReason = (info: TopologyMemberInfo) => info.locked ?? info.directOnly;
+
 export function PickContent({ view, ns, groupKey, error, onCancel, onSubmit }: PickProps) {
   const rows = view.members
     .map((info, index) => ({ info, index }))
     .filter(row => !groupKey || groupKeyOf(row.info) === groupKey)
-    .sort((a, b) => Number(!!a.info.locked) - Number(!!b.info.locked));
+    .sort((a, b) => Number(!!fixedReason(a.info)) - Number(!!fixedReason(b.info)));
   const [selected, setSelected] = useState<Set<number>>(() => new Set(
     rows.filter(row => row.info.namespaceId === ns.id).map(row => row.index),
   ));
@@ -104,7 +108,7 @@ export function PickContent({ view, ns, groupKey, error, onCancel, onSubmit }: P
     e.preventDefault();
     const changes: TopologyChange[] = [];
     for (const { info, index } of rows) {
-      if (info.locked) continue;
+      if (fixedReason(info)) continue;
       const wanted = selected.has(index);
       if (wanted && info.namespaceId !== ns.id) {
         changes.push({ op: 'bind', member: info.member, namespaceId: ns.id });
@@ -121,15 +125,16 @@ export function PickContent({ view, ns, groupKey, error, onCancel, onSubmit }: P
         <p className="review-note">勾选的账号会放进“{ns.name}”，从它的节点联网。</p>
         {rows.length === 0 ? <p className="review-note">没有可以选择的账号。</p> : null}
         {rows.map(({ info, index }) => {
-          const where = info.namespaceId === ns.id ? '在这个分组' : info.namespaceId === null ? '不在任何分组' : `在“${namespaceName(view, info.namespaceId)}”`;
-          const detail = [!groupKey && groupLabelOf(info), info.locked ? plainText(info.locked) : where].filter(Boolean).join(' · ');
+          const fixed = fixedReason(info);
+          const where = info.namespaceId === ns.id ? '在这个分组' : info.namespaceId === null ? '不在任何分组' : info.namespaceId === DIRECT_NAMESPACE_ID ? '现在是直连' : `在“${namespaceName(view, info.namespaceId)}”`;
+          const detail = [!groupKey && groupLabelOf(info), fixed ? plainText(fixed) : where].filter(Boolean).join(' · ');
           return (
             <label key={topologyMemberKey(info.member)}>
               <input
                 type="checkbox"
                 value={index}
                 checked={selected.has(index)}
-                disabled={!!info.locked}
+                disabled={!!fixed}
                 onChange={(e: ChangeEvent<HTMLInputElement>) => hold(index, e.target.checked)}
               />
               <span>
@@ -435,8 +440,9 @@ export function ReviewContent({ view, review, plain, error, flowMode, busy, onCa
   const blocked = impact?.blocked;
   const place = (id: string | null) => {
     if (!plain) return namespaceName(view, id);
+    if (id === DIRECT_NAMESPACE_ID) return '直连';
     const nodeId = id && view.namespaces.find(ns => ns.id === id)?.nodeId;
-    return id === null ? '不使用节点' : view.nodes.find(n => n.id === nodeId)?.name ?? '新选的节点';
+    return id === null ? '没选网络' : view.nodes.find(n => n.id === nodeId)?.name ?? '新选的节点';
   };
   const pending = flowMode === 'replaying' || flowMode === 'confirming' || busy === 'preview' || busy === 'apply';
   const showReplay = !blocked && !review.invalid && (!!review.conflict || !impact || !!error);
@@ -484,7 +490,7 @@ export function ReviewContent({ view, review, plain, error, flowMode, busy, onCa
         ))}
         {moveList.length > 0 ? (
           <>
-            <h3>{plain ? '会更换节点的账号' : '会移动的账号'}</h3>
+            <h3>{plain ? '会更换网络的账号' : '会移动的账号'}</h3>
             {moveList.map(move => (
               <div className="setting" key={topologyMemberKey(move.member)}>
                 <span>

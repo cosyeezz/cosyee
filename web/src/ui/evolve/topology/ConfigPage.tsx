@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useState } from 'react';
 import {
-  topologyMemberKey,
+  DIRECT_NAMESPACE_ID, topologyMemberKey,
   type TopologyChange, type TopologyMemberInfo, type TopologyNamespace, type TopologyNode, type TopologySubscription, type TopologyView,
 } from '@cosyee/shared';
 import {
@@ -60,16 +60,29 @@ function lineOf(view: TopologyView, space: TopologyNamespace | undefined, node?:
   return { tone: 'muted', text: '节点未测速' };
 }
 
+/** 直连走这台电脑的网络；只能直连的账号在本机运行，与虚拟机无关 */
+function directLine(view: TopologyView, info: TopologyMemberInfo): RowState {
+  if (info.directOnly) return { tone: 'ok', text: '直连', sub: '在本机运行' };
+  if (view.vm.state !== 'running') return { tone: 'muted', text: '虚拟机未运行', sub: '启动后才能联网' };
+  const space = view.namespaces.find(n => n.id === DIRECT_NAMESPACE_ID);
+  if (space?.state === 'applying') return { tone: 'warn', text: '正在切换', busy: true };
+  if (space?.state === 'blocked' || space?.state === 'fault') {
+    return { tone: 'danger', text: '已断网', sub: space.reason ? plainText(space.reason) : '本机网络不通' };
+  }
+  return { tone: space?.state === 'ok' ? 'ok' : 'muted', text: '直连', sub: '用这台电脑的网络' };
+}
+
 /** 账号当前的联网状态。只说节点本身的情况，不承诺账号可用。 */
 function statusOf(view: TopologyView, info: TopologyMemberInfo, node?: TopologyNode): RowState {
   if (info.unsupported) return { tone: 'muted', text: '暂不支持', sub: plainText(info.unsupported) };
-  if (info.missing) return { tone: 'danger', text: '账号已删除', sub: '可在“更多”里清除节点设置' };
+  if (info.missing) return { tone: 'danger', text: '账号已删除', sub: '可在“更多”里清除网络设置' };
   if (view.readOnly) {
     return info.namespaceId === null ? { tone: 'muted', text: '走本机网络' }
-      : { tone: 'warn', text: '节点未生效', sub: '可在“更多”里改为不使用节点' };
+      : { tone: 'warn', text: '网络设置未生效', sub: '可在“更多”里清除网络设置' };
   }
   if (info.locked) return { tone: 'muted', text: '不能更换', sub: plainText(info.locked) };
-  if (info.namespaceId === null) return { tone: 'muted', text: '未选节点', sub: '选好节点才能联网' };
+  if (info.namespaceId === null) return { tone: 'muted', text: '还没选网络', sub: info.directOnly ?? '选好才能联网' };
+  if (info.namespaceId === DIRECT_NAMESPACE_ID) return directLine(view, info);
   return lineOf(view, view.namespaces.find(n => n.id === info.namespaceId), node);
 }
 
@@ -128,8 +141,13 @@ export function ConfigPage(props: ConfigPageProps) {
     const node = nodeId === null ? undefined : view.nodes.find(n => n.id === nodeId);
     if (nodeId === null ? info.namespaceId === null : nodeOf(info)?.id === nodeId) return;
     onSubmit([{ op: 'assign', member: info.member, nodeId }],
-      node ? `${info.label}已换到${node.name}` : `${info.label}不再使用节点`);
+      node ? `${info.label}已换到${node.name}` : `已清除${info.label}的网络设置`);
   };
+  const pickDirect = (info: TopologyMemberInfo) => {
+    if (info.namespaceId !== DIRECT_NAMESPACE_ID) onSubmit([{ op: 'assign', member: info.member, direct: true }], `${info.label}已改为直连`);
+  };
+  // 直连是内置出口，不是可以改名、换节点的分组
+  const groups = view.namespaces.filter(ns => ns.kind !== 'direct');
   const add = (changes: TopologyChange[]) => onSubmit(changes, '已添加');
   const accounts = view.members.filter(m => m.member.kind === 'account');
   // 能选节点的排前面，还不支持的放最后；同类保持服务端顺序。
@@ -161,8 +179,10 @@ export function ConfigPage(props: ConfigPageProps) {
         {!info.unsupported && (
           <div className="ntc-row__node">
             <NodePicker
-              nodes={view.nodes} subscriptions={view.subscriptions} value={node?.id} usage={usage} label={`“${info.label}”的节点`}
-              disabled={disabled} disabledReason={view.readOnly ? '本机模式不能选节点' : info.locked && plainText(info.locked)}
+              nodes={view.nodes} subscriptions={view.subscriptions} value={node?.id} usage={usage} label={`“${info.label}”的网络`}
+              placeholder={info.directOnly ? '选择直连' : '选择节点或直连'} noneLabel="清除网络设置"
+              direct={{ active: info.namespaceId === DIRECT_NAMESPACE_ID, only: info.directOnly, onPick: () => pickDirect(info) }}
+              disabled={disabled} disabledReason={view.readOnly ? '本机模式不用选网络' : info.locked && plainText(info.locked)}
               allowNone={canClear} linkedHint={linked.length ? `与“${linked.join('”“')}”共用登录，会一起切换` : undefined}
               onPick={id => pick(info, id)} onAdd={() => setAdding(total)}
             />
@@ -177,7 +197,7 @@ export function ConfigPage(props: ConfigPageProps) {
             <DropdownMenu>
               <DropdownMenuTrigger asChild><IconButton aria-label={`${info.label}的更多操作`}><Icon name="more" size={16} /></IconButton></DropdownMenuTrigger>
               <DropdownMenuContent align="end">
-                <DropdownMenuItem disabled={!!busy} onSelect={() => pick(info, null)}><Icon name="close" size={14} />不使用节点</DropdownMenuItem>
+                <DropdownMenuItem disabled={!!busy} onSelect={() => pick(info, null)}><Icon name="close" size={14} />清除网络设置</DropdownMenuItem>
               </DropdownMenuContent>
             </DropdownMenu>
           )}
@@ -233,14 +253,14 @@ export function ConfigPage(props: ConfigPageProps) {
       {error && <div className="ntc-note is-bad" role="alert"><p>{error}</p><Button onClick={onReload}>重试</Button></div>}
       {view.readOnly && (
         <div className="ntc-note">
-          <p>当前是本机模式，账号走本机网络。切换到虚拟机模式后才能给账号选节点。</p>
+          <p>当前是本机模式，账号走本机网络。切换到虚拟机模式后才能给账号选网络。</p>
           {needsVm && <Button onClick={e => onOpenVm(e.currentTarget)}>安装虚拟机</Button>}
         </div>
       )}
       {total === 0 && (
         <section className="ntc-first">
           <h2>先添加一个节点</h2>
-          <p>有了节点，就能给每个账号单独选出口。</p>
+          <p>有了节点，就能给每个账号单独选出口。不用节点的账号可以在下面选直连。</p>
           <AddNodeBox submitLabel="添加节点" busy={!!busy} onSubmit={add} />
         </section>
       )}
@@ -255,15 +275,15 @@ export function ConfigPage(props: ConfigPageProps) {
           <ul className="ntc-panel ntc-list">{browsers.map(row)}</ul>
         </section>
       )}
-      {(view.namespaces.length > 0 || (total > 0 && !view.readOnly)) && (
+      {(groups.length > 0 || (total > 0 && !view.readOnly)) && (
         <section className="ntc-sec" aria-labelledby="ntc-groups">
           <header className="ntc-sec__head">
-            <h2 id="ntc-groups">分组</h2><span className="ntc-sec__count">{view.namespaces.length}</span>
+            <h2 id="ntc-groups">分组</h2><span className="ntc-sec__count">{groups.length}</span>
             <span className="ntc-gap" />
             <Button disabled={!!busy} onClick={() => onRename({ kind: 'namespace.create' })}><Icon name="plus" size={14} />新建分组</Button>
           </header>
-          {view.namespaces.length
-            ? <ul className="ntc-panel ntc-list">{view.namespaces.map(groupRow)}</ul>
+          {groups.length
+            ? <ul className="ntc-panel ntc-list">{groups.map(groupRow)}</ul>
             : <div className="ntc-note"><p>还没有分组。放在同一个分组的账号共用一个节点，可以一起更换。</p></div>}
         </section>
       )}

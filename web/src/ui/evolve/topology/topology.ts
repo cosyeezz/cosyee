@@ -1,5 +1,5 @@
 import {
-  TOPOLOGY_ROUTES, topologyMemberKey,
+  DIRECT_NAMESPACE_ID, TOPOLOGY_ROUTES, topologyMemberKey,
   type EngineVmStatus, type ServerMsg, type TopologyApply, type TopologyChange,
   type TopologyConflict, type TopologyImpact, type TopologyNode, type TopologyRequest, type TopologyView,
 } from '@cosyee/shared';
@@ -53,9 +53,12 @@ function message(error: unknown) {
 }
 
 export function namespaceName(view: TopologyView, id: string | null) {
-  if (id === null) return view.readOnly ? '本机网络' : '未选节点';
+  if (id === null) return view.readOnly ? '本机网络' : '没选网络';
+  if (id === DIRECT_NAMESPACE_ID) return '直连';
   return view.namespaces.find(n => n.id === id)?.name ?? '未知分组';
 }
+
+export const isDirect = (info: { namespaceId: string | null }) => info.namespaceId === DIRECT_NAMESPACE_ID;
 
 /** 界面只说分组和节点，服务端文案里的 Namespace、接线在这里换掉。 */
 export function plainText(text: string) {
@@ -77,32 +80,38 @@ function describe(view: TopologyView, change: TopologyChange): Review {
     case 'namespace.rename':
       return ns(change.id) ? review('将 ' + ns(change.id)!.name + ' 改名为 ' + change.name) : missing;
     case 'namespace.remove':
-      return ns(change.id) ? review('删除分组 ' + ns(change.id)!.name + '，里面的账号改为' + namespaceName(view, null), true) : missing;
+      return ns(change.id) ? review('删除分组 ' + ns(change.id)!.name + (view.readOnly ? '' : '，里面的账号会断网，要重新选网络'), true) : missing;
     case 'namespace.node':
       if (!ns(change.id) || (change.nodeId && !node(change.nodeId))) return missing;
       return review(ns(change.id)!.name + (change.nodeId ? ' 换到 ' + node(change.nodeId)!.name : ' 不再使用节点，会断网'), !change.nodeId);
     case 'bind': {
       const key = topologyMemberKey(change.member);
       const item = view.members.find(m => topologyMemberKey(m.member) === key);
-      if (!item || (change.namespaceId !== null && !ns(change.namespaceId))) return missing;
+      const { namespaceId } = change;
+      if (!item || (namespaceId !== null && namespaceId !== DIRECT_NAMESPACE_ID && !ns(namespaceId))) return missing;
       const title = item.label + ' → ' + namespaceName(view, change.namespaceId);
       const allowUnbind = change.namespaceId === null && !!item.unbindOnly && item.namespaceId !== null;
       return {
         ...review(title),
-        invalid: (!allowUnbind && item.locked) || (item.namespaceId === change.namespaceId ? '已在此位置' : undefined),
+        invalid: (!allowUnbind && item.locked) || (namespaceId !== null && namespaceId !== DIRECT_NAMESPACE_ID && item.directOnly) ||
+          (item.namespaceId === namespaceId ? '已在此位置' : undefined),
       };
     }
     case 'assign': {
       const key = topologyMemberKey(change.member);
       const item = view.members.find(m => topologyMemberKey(m.member) === key);
-      if (!item || (change.nodeId !== null && !node(change.nodeId))) return missing;
+      if (!item) return missing;
+      if (change.direct) {
+        return { ...review(`把“${item.label}”改为直连`), invalid: item.locked || (isDirect(item) ? '已经是这个设置' : undefined) };
+      }
+      if (change.nodeId !== null && !node(change.nodeId)) return missing;
       const clear = change.nodeId === null;
       const same = clear ? item.namespaceId === null
         : item.namespaceId !== null && ns(item.namespaceId)?.nodeId === change.nodeId;
       const allowed = clear && item.namespaceId !== null && (item.unbindOnly || item.missing);
       return {
-        ...review(clear ? `“${item.label}”不再使用节点` : `把“${item.label}”换到 ${node(change.nodeId)!.name}`),
-        invalid: (!allowed && item.locked) || (same ? '已经是这个设置' : undefined),
+        ...review(clear ? `清除“${item.label}”的网络设置` : `把“${item.label}”换到 ${node(change.nodeId)!.name}`),
+        invalid: (!allowed && item.locked) || (clear ? undefined : item.directOnly) || (same ? '已经是这个设置' : undefined),
       };
     }
     case 'node.add': return review('添加节点 ' + (change.name ?? ''));

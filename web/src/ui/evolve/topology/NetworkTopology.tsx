@@ -4,14 +4,14 @@ import {
   type PointerEvent as ReactPointerEvent, type ReactNode, type SyntheticEvent,
 } from 'react';
 import {
-  topologyMemberKey,
+  DIRECT_NAMESPACE_ID, topologyMemberKey,
   type TopologyChange, type TopologyMemberInfo, type TopologyNamespace, type TopologyNode,
   type TopologySubscription, type TopologyView,
 } from '@cosyee/shared';
-import { TopologyModel, namespaceName, plainText, requiresReview, vmSessions, type Review, type VmAction } from './topology';
+import { TopologyModel, isDirect, namespaceName, plainText, requiresReview, vmSessions, type Review, type VmAction } from './topology';
 import { AppLogo, Computer, Flag, ProtoIcon } from './art';
 import {
-  buildLayout, engineTypes, groupLabelOf, isBrowser,
+  buildLayout, engineTypes, groupLabelOf, isBrowser, onNativeSide,
   type LayoutGroup, type LayoutMember, type LayoutNode,
 } from './layout';
 import {
@@ -398,7 +398,7 @@ export function NetworkTopology({ active }: { active: boolean }) {
     if (d.kind === 'account') {
       const ns = current.namespaces.find(item => item.id === d.over);
       const info = current.members.find(item => topologyMemberKey(item.member) === d.id);
-      if (!ns || !info || info.locked || info.namespaceId === ns.id) return;
+      if (!ns || !info || info.locked || info.directOnly || info.namespaceId === ns.id) return;
       submitRef.current([{ op: 'bind', member: info.member, namespaceId: ns.id }], `${info.label} 已移入 ${ns.name}`);
     } else {
       const ns = current.namespaces.find(item => item.id === d.id);
@@ -417,16 +417,16 @@ export function NetworkTopology({ active }: { active: boolean }) {
     if (d.kind === 'account') {
       const info = current.members.find(item => topologyMemberKey(item.member) === d.id);
       if (!info) return;
-      const from = info.namespaceId;
+      const native = onNativeSide(info);
       const group = [...stage.querySelectorAll<HTMLElement>('.group')].find(el => hits(el.getBoundingClientRect(), x, y, 4));
-      const ns = from === null ? undefined : current.namespaces.find(item => item.id === group?.dataset.nsId && item.id !== from);
-      const side = from === null ? 'proxy' : 'native';
+      const ns = native ? undefined : current.namespaces.find(item => item.id === group?.dataset.nsId && item.id !== info.namespaceId);
+      const side = native ? 'proxy' : 'native';
       const denied = hits(stage.querySelector(`.frame.${side}`)!.getBoundingClientRect(), x, y) ? side : undefined;
       d.over = ns?.id;
       const linked = info.linked?.length ?? 0;
-      const note = ns ? `移到“${ns.name}”` : denied ? CROSS_VM
-        : from === null ? '只能在代理的分组之间拖动'
-          : current.namespaces.length < 2 ? '没有别的分组，先新建一个'
+      const note = ns ? `移到“${ns.name}”` : denied ? info.directOnly ?? CROSS_VM
+        : native ? '只能在代理的分组之间拖动'
+          : current.namespaces.filter(item => item.kind !== 'direct').length < 2 ? '没有别的分组，先新建一个'
             : linked ? `共用登录的 ${linked + 1} 个账号会一起移动` : '拖到另一个分组';
       const ghost = ghostRef.current;
       setDragView({
@@ -610,7 +610,8 @@ export function NetworkTopology({ active }: { active: boolean }) {
     const usage = info.active > 0 ? `${info.active} 个${isBrowser(info) ? '页签' : '会话'}` : '';
     // 本机模式不用虚拟机，锁定和“虚拟机里还不能运行”都与当前无关，不逐个写
     const why = readOnly && !info.missing ? undefined : info.unsupported ?? locked;
-    const sub = why ? plainText(why) : direct ? groupLabelOf(info) : '';
+    const sub = why ? plainText(why) : !direct ? '' : readOnly ? groupLabelOf(info)
+      : `${isDirect(info) ? '直连' : '还没选网络'} · ${groupLabelOf(info)}`;
     const content = (
       <>
         {!locked && <ProtoIcon name="grip" className="grip" />}
@@ -632,7 +633,7 @@ export function NetworkTopology({ active }: { active: boolean }) {
           <button
             type="button" id={`move-${member.index}`} {...shared} aria-haspopup="dialog"
             className={`identity${readOnly ? '' : ' can-drag'}`}
-            aria-label={`${label}，${info.namespaceId === null ? '不在任何分组' : `在分组 ${namespaceName(view!, info.namespaceId)}`}，切换分组`}
+            aria-label={`${label}，${info.namespaceId === null ? '不在任何分组' : isDirect(info) ? '直连' : `在分组 ${namespaceName(view!, info.namespaceId)}`}，切换分组`}
             onClick={e => openPop({ kind: 'move', member: key, anchor: e.currentTarget })}
           >{content}</button>
         )}
@@ -649,7 +650,10 @@ export function NetworkTopology({ active }: { active: boolean }) {
 
   const renderFrame = (native: boolean) => {
     if (!layout || !view) return null;
-    const note = native ? (readOnly ? '直接走本机网络' : '未选节点，不能联网')
+    const waiting = view.members.filter(info => info.namespaceId === null && !info.unsupported).length;
+    const directBad = view.namespaces.find(ns => ns.kind === 'direct' && (ns.state === 'blocked' || ns.state === 'fault'));
+    const note = native ? (readOnly ? '直接走本机网络' : directBad ? plainText(directBad.reason ?? '直连已断网')
+      : waiting ? `${waiting} 个还没选网络` : '')
       : readOnly ? '本机模式下不生效'
         : view.vm.state !== 'running' ? '虚拟机没有运行，暂时不能联网' : '';
     const side = native ? 'native' : 'proxy';
@@ -711,7 +715,7 @@ export function NetworkTopology({ active }: { active: boolean }) {
     return [
       <section
         key={`group:${ns.id}`} aria-label={`分组 ${ns.name}`} data-ns-id={ns.id}
-        className={`group${dragView?.member && dragged?.namespaceId !== null ? targetClass('account', ns.id, dragged?.namespaceId === ns.id) : ''}`}
+        className={`group${dragView?.member && dragged && !onNativeSide(dragged) ? targetClass('account', ns.id, dragged.namespaceId === ns.id) : ''}`}
         style={boxStyle(layout.pad, z.y, layout.nsEnd - layout.pad, z.h)}
       >
         <div className="ns-title">
@@ -789,20 +793,27 @@ export function NetworkTopology({ active }: { active: boolean }) {
     if (pop.kind === 'move') {
       const info = view.members.find(item => topologyMemberKey(item.member) === pop.member);
       if (!info) return undefined;
-      const move = (ns: TopologyNamespace | null) => {
+      const move = (to: string | null, message: string) => {
         close();
-        if (info.namespaceId === (ns?.id ?? null)) return;
-        void submitChanges([{ op: 'bind', member: info.member, namespaceId: ns?.id ?? null }], ns ? `${info.label} 已移入 ${ns.name}` : `${info.label} 已移出分组`);
+        if (info.namespaceId !== to) void submitChanges([{ op: 'bind', member: info.member, namespaceId: to }], message);
       };
+      const groups = view.namespaces.filter(ns => ns.kind !== 'direct');
       const label = `“${info.label}”的分组`;
       return { label, body: (
         <ChoiceList
-          title={label} empty="还没有分组"
-          choices={view.namespaces.map(ns => ({
-            key: ns.id, label: ns.name, desc: namespaceNodeText(view, ns), pressed: info.namespaceId === ns.id, onSelect: () => move(ns),
-          }))}
-          foot={info.namespaceId !== null ? <><span /><Button variant="ghost" onClick={() => move(null)}>移出分组</Button></>
-            : view.namespaces.length ? undefined : <Button variant="ghost" onClick={() => openEditor({ kind: 'namespace.create' }, pop.anchor)}><Icon name="plus" size={14} />新建分组</Button>}
+          title={label} empty="还没有分组" hint={info.directOnly}
+          choices={[
+            ...(readOnly ? [] : [{
+              key: DIRECT_NAMESPACE_ID, label: '直连', desc: '用这台电脑的网络', pressed: isDirect(info),
+              onSelect: () => move(DIRECT_NAMESPACE_ID, `${info.label} 已改为直连`),
+            }]),
+            ...(info.directOnly ? [] : groups.map(ns => ({
+              key: ns.id, label: ns.name, desc: namespaceNodeText(view, ns), pressed: info.namespaceId === ns.id,
+              onSelect: () => move(ns.id, `${info.label} 已移入 ${ns.name}`),
+            }))),
+          ]}
+          foot={info.namespaceId !== null ? <><span /><Button variant="ghost" onClick={() => move(null, `已清除 ${info.label} 的网络设置`)}>清除网络设置</Button></>
+            : groups.length || info.directOnly ? undefined : <Button variant="ghost" onClick={() => openEditor({ kind: 'namespace.create' }, pop.anchor)}><Icon name="plus" size={14} />新建分组</Button>}
         />
       ) };
     }
@@ -962,7 +973,7 @@ export function NetworkTopology({ active }: { active: boolean }) {
         {view && <footer className="foot">
           <span className="legend"><i className="on" />连通</span>
           <span className="legend"><i />未连通</span>
-          {!readOnly && <span className="hint">点账号换分组，也可以拖到另一个分组；点节点换节点</span>}
+          {!readOnly && <span className="hint">点账号换分组或改直连，也可以拖到另一个分组；点节点换节点</span>}
           <label className="motion">电流动效<Switch size="sm" id="motion" aria-label="电流动效" checked={motion} onCheckedChange={setMotion} /></label>
         </footer>}
         {dragView?.kind === 'account' && (

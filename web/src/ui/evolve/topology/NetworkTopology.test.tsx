@@ -3,7 +3,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { act, useRef, type ReactNode } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import {
-  TOPOLOGY_ROUTES, type EngineVmStatus, type TopologyImpact, type TopologyMemberInfo,
+  DIRECT_NAMESPACE_ID, TOPOLOGY_ROUTES, type EngineVmStatus, type TopologyImpact, type TopologyMemberInfo,
   type TopologyNode, type TopologyView,
 } from '@cosyee/shared';
 import { NetworkTopology } from './NetworkTopology';
@@ -286,6 +286,21 @@ function recorder(impact: (body: any) => Partial<TopologyImpact> = () => ({})) {
   return { pre, applied, handler };
 }
 
+const ONLY_DIRECT = '还不能在虚拟机里运行，只能直连';
+
+/** 备用号已直连，DSH 只能直连且还没选 */
+function directView(over: Partial<TopologyView> = {}): TopologyView {
+  const view = makeView(over);
+  view.namespaces.push({ id: DIRECT_NAMESPACE_ID, name: '直连', kind: 'direct', nodeId: null, state: 'ok' });
+  view.members = view.members.map(m => (m.label === '备用号' ? { ...m, namespaceId: DIRECT_NAMESPACE_ID, active: 1 }
+    : m.label === '新号' ? { ...m, namespaceId: null } : m));
+  view.members.push({
+    member: memberOf('d1', 'dsh'), label: '深度号', groupLabel: 'DeepSeek Harness', icon: 'dsh',
+    namespaceId: null, directOnly: ONLY_DIRECT, active: 0,
+  });
+  return view;
+}
+
 const memberOf = (id: string, type = 'codex') => ({ kind: 'account' as const, type, accountId: id });
 
 function press(key: string, el: Element = document.body) {
@@ -471,7 +486,7 @@ describe('NetworkTopology 主视图', () => {
     expect(settings).toContain('将重连的浏览器');
     expect(settings).toContain('会移动的账号');
     expect(settings).toContain('资料');
-    expect(settings).toContain('未选节点 → 备用');
+    expect(settings).toContain('没选网络 → 备用');
     expect(settings).toContain('锁定号（共用登录，一起更换）');
     expect(document.body.innerHTML).not.toContain('secret-preview-token');
     expect(document.body.textContent).not.toContain('secret-preview-token');
@@ -591,7 +606,7 @@ describe('NetworkTopology 主视图', () => {
     expect(toast()).toContain('已将 工作 改名为 工作二');
 
     await menu(q('#more-0'), '删除分组');
-    expect(dialogTitle()).toBe('删除分组 工作，里面的账号改为未选节点');
+    expect(dialogTitle()).toBe('删除分组 工作，里面的账号会断网，要重新选网络');
     expect(q('#dialog').textContent).toContain('此操作不可撤销');
     click(buttonExact('取消'));
     await flush();
@@ -620,7 +635,7 @@ describe('NetworkTopology 主视图', () => {
     expect(pre.at(-1).changes).toEqual([{ op: 'namespace.node', id: 'ns-3', nodeId: 'n-sg' }]);
   });
 
-  it('分组里的账号能从面板移出分组，再次选当前分组不提交', async () => {
+  it('分组里的账号能从面板清除网络设置，再次选当前分组不提交', async () => {
     const { pre, handler } = recorder();
     await mount(true, makeView(), handler);
     click(q('#move-0'));
@@ -628,10 +643,40 @@ describe('NetworkTopology 主视图', () => {
     await flush();
     expect(pre).toHaveLength(0);
     click(q('#move-0'));
-    click(buttonExact('移出分组'));
+    click(buttonExact('清除网络设置'));
     await flush();
     expect(pre[0].changes).toEqual([{ op: 'bind', member: memberOf('a1'), namespaceId: null }]);
-    expect(toast()).toContain('工作号 已移出分组');
+    expect(toast()).toContain('已清除 工作号 的网络设置');
+  });
+
+  it('直连的和没选网络的账号都画在本机框，直连不是一个分组', async () => {
+    await mount(true, directView());
+    const native = (key: string) => q(`[data-account="${key}"]`).textContent;
+    expect(native('account:claude:a2')).toContain('直连 · Claude');
+    expect(native('account:agy:a4')).toContain('还没选网络 · Agy');
+    expect(qa('.group').map(el => el.dataset.nsId)).toEqual(['ns-1', 'ns-2', 'ns-3']);
+    expect(q('.frame.native .note').textContent).toBe('4 个还没选网络');
+  });
+
+  it('直连断网时，本机框写明原因', async () => {
+    const view = directView();
+    view.namespaces = view.namespaces.map(ns => (ns.kind === 'direct' ? { ...ns, state: 'blocked', reason: '本机网络不通，已断网' } : ns));
+    await mount(true, view);
+    expect(q('.frame.native .note').textContent).toBe('本机网络不通，已断网');
+  });
+
+  it('面板里可以把账号改成直连；只能直连的账号只列直连并写明原因', async () => {
+    const { pre, handler } = recorder();
+    await mount(true, directView(), handler);
+    click(q('[data-account="account:codex:a1"] .identity'));
+    click(choice('直连'));
+    await flush();
+    expect(pre.at(-1).changes).toEqual([{ op: 'bind', member: memberOf('a1'), namespaceId: DIRECT_NAMESPACE_ID }]);
+    expect(toast()).toContain('工作号 已改为直连');
+
+    click(q('[data-account="account:dsh:d1"] .identity'));
+    expect(qa('.ntc-pop .ntc-choice .ntc-opt__name').map(el => el.textContent)).toEqual(['直连']);
+    expect(q('.ntc-pop .ntc-pick__hint').textContent).toBe(ONLY_DIRECT);
   });
 
   it('虚拟机没运行时不亮线，也不写分组正常', async () => {
@@ -748,6 +793,16 @@ describe('拖动换分组', () => {
     await drop(stop);
     expect(pre).toHaveLength(0);
     expect(document.querySelector('.frame.denied')).toBeNull();
+  });
+
+  it('只能直连的账号拖向代理分组：写明原因，松手不提交', async () => {
+    const { pre, handler } = recorder();
+    await mount(true, directView(), handler);
+    await drag(card('account:dsh:d1'), 'ns-2');
+    expect(ghost()).toContain(ONLY_DIRECT);
+    expect(qa('.group.available, .group.targeted')).toHaveLength(0);
+    await drop('ns-2');
+    expect(pre).toHaveLength(0);
   });
 
   it('放回原来的分组或空白处不提交', async () => {
@@ -1039,6 +1094,67 @@ describe('配置页', () => {
     expect(q('.ntc-pick__none').textContent).toBe('没有匹配的节点');
   });
 
+  it('可以选直连：只提交 direct，再选一次不提交', async () => {
+    const { pre, applied, handler } = recorder();
+    await mountConfig(true, directView(), handler);
+    const pickDirect = async (key: string) => {
+      click(row(key).querySelector('.ntc-select')!);
+      await flush();
+      click(q('[data-direct-option]'));
+      await flush();
+    };
+    await pickDirect('account:codex:a1');
+    const changes = [{ op: 'assign', member: memberOf('a1'), direct: true }];
+    expect(pre).toEqual([{ version: 1, changes }]);
+    expect(applied).toHaveLength(1);
+    expect(toast()).toContain('工作号已改为直连');
+    expect(row('account:claude:a2').textContent).toContain('用这台电脑的网络');
+    expect(row('account:claude:a2').querySelector('.ntc-select')!.textContent).toBe('直连');
+    await pickDirect('account:claude:a2');
+    expect(pre).toHaveLength(1);
+    // 直连不是可以改名、换节点的分组
+    expect(qa('[data-group]').map(el => el.dataset.group)).toEqual(['ns-1', 'ns-2', 'ns-3']);
+  });
+
+  it('还没选网络时直接回车选第一个节点，不会选成直连；搜“直连”能找到', async () => {
+    const { pre, handler } = recorder();
+    await mountConfig(true, directView(), handler);
+    const open = async () => {
+      click(row('account:agy:a4').querySelector('.ntc-select')!);
+      await flush();
+      return q<HTMLInputElement>('[aria-label="搜索节点"]');
+    };
+    const first = (await open(), qa('[data-node-option]')[0].dataset.nodeOption);
+    press('Enter', q('[aria-label="搜索节点"]'));
+    await flush();
+    expect(pre.at(-1).changes).toEqual([{ op: 'assign', member: memberOf('a4', 'agy'), nodeId: first }]);
+
+    setInput(await open(), '直连');
+    expect(qa('[data-node-option]')).toHaveLength(0);
+    expect(document.querySelector('.ntc-pick__none')).toBeNull();
+    press('Enter', q('[aria-label="搜索节点"]'));
+    await flush();
+    expect(pre.at(-1).changes).toEqual([{ op: 'assign', member: memberOf('a4', 'agy'), direct: true }]);
+  });
+
+  it('只能直连的账号：选择框只有直连并写明原因，也不能勾进分组', async () => {
+    const { pre, handler } = recorder();
+    await mountConfig(true, directView(), handler);
+    expect(row('account:dsh:d1').textContent).toContain(ONLY_DIRECT);
+    click(row('account:dsh:d1').querySelector('.ntc-select')!);
+    await flush();
+    expect(document.querySelector('[data-node-option]')).toBeNull();
+    expect(q('.ntc-pick__hint').textContent).toBe(ONLY_DIRECT);
+    click(q('[data-choice="direct"]'));
+    await flush();
+    expect(pre.at(-1).changes).toEqual([{ op: 'assign', member: memberOf('d1', 'dsh'), direct: true }]);
+
+    await menu(q('[aria-label="分组 工作 的更多操作"]'), '选择账号');
+    const label = qa('#dialog label').find(el => el.textContent?.includes('深度号'))!;
+    expect(label.querySelector('input')!.disabled).toBe(true);
+    expect(label.textContent).toContain(ONLY_DIRECT);
+  });
+
   it('给账号换节点：没有影响时直接生效，只提交 assign', async () => {
     const { pre, applied, handler } = recorder();
     await mountConfig(true, makeView(), handler);
@@ -1078,22 +1194,22 @@ describe('配置页', () => {
     expect(applied).toHaveLength(1);
   });
 
-  it('本机模式不能选节点并说明原因，残留设置可以清掉，未装虚拟机时给安装入口', async () => {
+  it('本机模式不能选网络并说明原因，残留设置可以清掉，未装虚拟机时给安装入口', async () => {
     const view = makeView({ readOnly: true, hostName: 'my-pc', vm: { kind: 'wsl2', state: 'missing' } });
     view.members = view.members.map(m => (m.label === '工作号' ? { ...m, locked: '本机模式', unbindOnly: true } : { ...m, namespaceId: null }));
     const { pre, applied, handler } = recorder(() => ({ warnings: ['解除后该账号走本机网络'] }));
     await mountConfig(true, view, handler);
     const text = q('.ntc-body').textContent!;
-    expect(text).toContain('当前是本机模式，账号走本机网络。切换到虚拟机模式后才能给账号选节点。');
+    expect(text).toContain('当前是本机模式，账号走本机网络。切换到虚拟机模式后才能给账号选网络。');
     expect(qa<HTMLButtonElement>('.ntc-select').every(b => b.disabled)).toBe(true);
-    expect(row('account:codex:a1').textContent).toContain('节点未生效');
+    expect(row('account:codex:a1').textContent).toContain('网络设置未生效');
     expect(row('account:claude:a2').textContent).toContain('走本机网络');
     expect(row('account:claude:a2').querySelector('[aria-label$="更多操作"]')).toBeNull();
     // 没装虚拟机不能测速，节点管理可用
     expect(buttonExact('全部测速').disabled).toBe(true);
     expect(buttonExact('添加节点').disabled).toBe(false);
 
-    await menu(q('[aria-label="工作号的更多操作"]'), '不使用节点');
+    await menu(q('[aria-label="工作号的更多操作"]'), '清除网络设置');
     expect(pre[0].changes).toEqual([{ op: 'assign', member: memberOf('a1'), nodeId: null }]);
     expect(q('#dialog').textContent).toContain('走本机网络');
     expect(applied).toHaveLength(0);
@@ -1118,12 +1234,12 @@ describe('配置页', () => {
     expect(accounts.at(-1)!.querySelector('.ntc-select')).toBeNull();
   });
 
-  it('虚拟机模式下没选节点的账号写明不能联网；整页不出现内部说法', async () => {
+  it('虚拟机模式下没选网络的账号写明不能联网；整页不出现内部说法', async () => {
     const view = makeView();
     view.members = view.members.map(m => (m.label === '新号' ? { ...m, namespaceId: null } : m));
     view.namespaces[0] = { ...view.namespaces[0], state: 'blocked', reason: 'Namespace 接线失败' };
     await mountConfig(true, view);
-    expect(row('account:agy:a4').textContent).toContain('选好节点才能联网');
+    expect(row('account:agy:a4').textContent).toContain('选好才能联网');
     expect(row('account:codex:a1').textContent).toContain('已断网');
     expect(q('.ntc-body').textContent).not.toMatch(/Namespace|接线|绑定/);
   });
