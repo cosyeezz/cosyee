@@ -55,6 +55,7 @@ export abstract class Session implements DriverSession {
   private removed = false;
   private returned = false;
   private exitSent = false;
+  private started = false;
   private reported?: WeakSet<object>;
   readonly emit: Emit;
   private idle?: () => void;
@@ -108,6 +109,7 @@ export abstract class Session implements DriverSession {
       await this.opening;
       if (this.closed) throw fault('SESSION_CLOSED', '会话已关闭');
       this.rpc.check();
+      this.started = true;
     } finally { this.opening = undefined; }
   }
 
@@ -362,7 +364,8 @@ export abstract class Session implements DriverSession {
     }
     if (!this.exitSent) {
       this.exitSent = true;
-      if (this.rpc) this.emit({ kind: 'exit', data: this.terminal! });
+      // 启动未成功的会话不向外发 exit，避免运行时先收到退出把真实启动错误盖成「引擎启动时退出」。
+      if (this.rpc && this.started) this.emit({ kind: 'exit', data: this.terminal! });
     }
     if (failure && late.length) {
       this.defer(Promise.all(late), failure.error,

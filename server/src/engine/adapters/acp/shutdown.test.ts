@@ -3,6 +3,7 @@ import * as fs from 'node:fs/promises';
 import path from 'node:path';
 import { expect, it, onTestFinished, vi } from 'vitest';
 import { fault, type DriverSession, type DriverEvent, type DriverProcess, type DriverStart } from '../../contract.js';
+import { StartAttempt } from '../../runtime/startAttempt.js';
 import { barrier, cosyeeTools, FakeCli, turn } from './fake.js';
 import { ToolBridge } from './resources.js';
 import type { Family } from './rpc.js';
@@ -458,7 +459,14 @@ it.each(['并发', '到期'] as const)('Pi 排空%s后普通关闭无需再等�
 });
 
 it('CodeBuddy 启动业务错误不被补偿超时覆盖，迟到退出仍归还', async () => {
-  const { f, start, exits, log } = await setup('codebuddy');
+  const { f, start, exits, log, driver } = await setup('codebuddy');
+  const dirs: string[] = [];
+  const origMkdtemp = fs.mkdtemp;
+  vi.spyOn(fs, 'mkdtemp').mockImplementation(async (...a) => {
+    const dir = await origMkdtemp(...a);
+    dirs.push(dir);
+    return dir;
+  });
   const stopping = barrier(), go = barrier();
   f.intercept = (m, c) => {
     if (m.method !== 'initialize') return false;
@@ -477,12 +485,22 @@ it('CodeBuddy 启动业务错误不被补偿超时覆盖，迟到退出仍归还
     expect(code, '补偿超时保留启动业务错误').toBe('AUTH_REQUIRED');
     expect(log).toHaveBeenCalledTimes(1);
     expect(exits()).toHaveLength(0);
+    expect(dirs).toHaveLength(1);
+    expect(existsSync(dirs[0]), '未确认退出前临时目录不得先删').toBe(true);
+    await expect(start(), '未归还前仍占住原会话').rejects.toMatchObject({ code: 'CONFLICT' });
   } finally {
     vi.useRealTimers();
     go.release();
     await opening;
   }
-  await vi.waitFor(() => expect(exits()).toHaveLength(1), { interval: 5 });
+  await vi.waitFor(() => expect(existsSync(dirs[0]), '迟到退出后临时目录应删除').toBe(false), { interval: 5 });
+  expect(exits(), '启动未成功不得补发 exit').toHaveLength(0);
+  // 迟到退出后账号占用已归还，可正常重新启动与释放
+  f.intercept = undefined;
+  f.beforeStop = undefined;
+  const next = await start();
+  await next.close();
+  await driver.release('a');
 });
 
 it('Pi 停止方法已返回却没有确认或错误，仍给受控错误', async () => {
@@ -752,4 +770,60 @@ it('Pi 排空时限只结束等待，迟到回合自然结束后继续归还', a
   }
   await vi.waitFor(() => expect(exits()).toHaveLength(1), { interval: 5 });
   expect(stop).toHaveBeenCalledTimes(1);
+});
+
+it.each(families)('%s 启动阶段 RPC 报错时不发 exit，StartAttempt 保留脱敏业务错误并归还资源', async type => {
+  const { f, spec, driver, exits } = await setup(type);
+  const dirs: string[] = [];
+  const origMkdir = fs.mkdtemp;
+  vi.spyOn(fs, 'mkdtemp').mockImplementation(async (...a) => {
+    const dir = await origMkdir(...a);
+    dirs.push(dir);
+    return dir;
+  });
+  f.intercept = (m, c) => {
+    if ((m.method ?? m.type) !== (type === 'pi' ? 'get_state' : 'initialize')) return false;
+    c.reject(m, { message: '401 sk-secret-123 https://api.example.test user@example.test /home/secret' });
+    return true;
+  };
+  const attempt = new StartAttempt();
+  const err = await attempt.run(
+    emit => driver.start(spec, emit),
+    event => {
+      f.events.push(event);
+      if (event.kind === 'exit') attempt.cancel(fault('ENGINE_UNAVAILABLE', '引擎启动时退出'));
+    },
+  ).then(() => null, e => e);
+  expect(err).toMatchObject({ code: 'AUTH_REQUIRED' });
+  expect(err.message).not.toMatch(/sk-secret|api\.example|user@example|\/home\/secret|引擎启动时退出/);
+  expect(exits()).toHaveLength(0);
+  expect(f.child.ended).toBe(true);
+  expect(dirs).toHaveLength(1);
+  expect(existsSync(dirs[0])).toBe(false);
+  // 资源和账号占用已归还，后续可正常启动与释放
+  f.intercept = undefined;
+  const next = await driver.start(spec, e => { f.events.push(e); });
+  await next.close();
+  expect(exits()).toHaveLength(1);
+});
+
+it.each(['codebuddy', 'pi'] as const)('%s 启动阶段进程自行崩溃仍报退出错误并归还资源', async type => {
+  const { f, spec, driver, exits } = await setup(type);
+  f.intercept = (m, c) => {
+    if ((m.method ?? m.type) !== (type === 'pi' ? 'get_state' : 'initialize')) return false;
+    c.end();
+    return true;
+  };
+  const attempt = new StartAttempt();
+  const err = await attempt.run(
+    emit => driver.start(spec, emit),
+    event => {
+      f.events.push(event);
+      if (event.kind === 'exit') attempt.cancel(fault('ENGINE_UNAVAILABLE', '引擎启动时退出'));
+    },
+  ).then(() => null, e => e);
+  expect(err).toMatchObject({ code: 'ENGINE_UNAVAILABLE' });
+  expect(exits()).toHaveLength(0);
+  expect(f.child.ended).toBe(true);
+  await driver.release('a');
 });
