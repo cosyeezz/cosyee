@@ -17,7 +17,6 @@ import { createDshAdapter } from '../adapters/dsh/index.js';
 import { createKiroCliAdapter } from '../adapters/kirocli/index.js';
 import { createKit } from './oneshotTestKit.js';
 import { assertImagesSupported, createEngineRunnerFactory, fitEffort } from './oneshotRunner.js';
-import { runAuxiliaryText } from './auxiliary.js';
 
 const cleanups: Array<() => Promise<void> | void> = [];
 afterEach(async () => {
@@ -147,29 +146,26 @@ describe('host/oneshot 图片内容到 driver 的形状与拒绝路径', () => {
     const deps = { registry: kit.registry, cwd: tempCwd() };
     const factory = createEngineRunnerFactory(deps);
     const images = [{ mimeType: 'image/png', data: 'AQID' }];
-    const run = () => factory.create({ backend: 'img', group: 'a', model: 'm-on' }).run({
+    const run = (backend = 'img', group = 'a', model = 'm-on') => factory.create({ backend, group, model }).run({
       lang: 'zh', text: '看图', images, signal: new AbortController().signal, onDelta: () => {},
     });
-    const aux = (backend: string, group: string, model = 'm-on') => runAuxiliaryText(deps, {
-      route: { ...route(backend, group), model }, images, systemPrompt: 'sys', userMessage: 'u',
-    });
     await run();
     await run();
     expect(kit.counts).toMatchObject({ describe: 1, models: 1, prompt: 2 });
-    await expect(aux('img', 'a', 'm-off')).rejects.toThrow('模型「关闭」不支持图片输入');
+    await expect(run('img', 'a', 'm-off')).rejects.toThrow('模型「关闭」不支持图片输入');
     expect(kit.counts).toMatchObject({ describe: 1, models: 1, prompt: 2 });
-    await aux('img', 'b');
-    await aux('other', 'a');
+    await run('img', 'b');
+    await run('other', 'a');
     expect(kit.counts).toMatchObject({ describe: 3, models: 3 });
     expect(watch).toHaveBeenCalledTimes(1);
     const change = watch.mock.calls[0]![0];
     change({ kind: 'accounts', machine: 'local', type: 'img' });
-    await aux('other', 'a');
+    await run('other', 'a');
     expect(kit.counts.models).toBe(3);
     await run();
     expect(kit.counts).toMatchObject({ describe: 4, models: 4 });
     change({ kind: 'engines', machine: 'local' });
-    await aux('other', 'a');
+    await run('other', 'a');
     await run();
     expect(kit.counts).toMatchObject({ describe: 6, models: 6 });
   });
@@ -212,7 +208,7 @@ describe('host/oneshot 图片内容到 driver 的形状与拒绝路径', () => {
     }
   });
 
-  it('runAuxiliaryText 与 runner 都把图片映射为 {type:image,data,mediaType} 并保留文本在前', async () => {
+  it('runner 把图片映射为 {type:image,data,mediaType} 并保留文本在前', async () => {
     const kit = createKit([{
       type: 'img',
       accounts: [{ id: 'a', group: 'g' }],
@@ -220,20 +216,7 @@ describe('host/oneshot 图片内容到 driver 的形状与拒绝路径', () => {
     }]);
     cleanups.push(() => kit.dispose());
     const cwd = tempCwd();
-    kit.plan('img', 'a', (ctx) => { ctx.assistant('看图结果'); ctx.ok('看图结果'); });
     kit.plan('img', 'a', (ctx) => { ctx.assistant('原图结果'); ctx.ok('原图结果'); });
-
-    const aux = await runAuxiliaryText({ registry: kit.registry, cwd }, {
-      route: route('img', 'g'),
-      systemPrompt: 'sys',
-      userMessage: '看这张图',
-      images: [{ mimeType: 'image/png', data: 'AQID' }],
-    });
-    expect(aux.text).toBe('看图结果');
-    expect(kit.prompts[0]!.content).toEqual([
-      { type: 'text', text: '看这张图' },
-      { type: 'image', data: 'AQID', mediaType: 'image/png' },
-    ] satisfies EngineContent[]);
 
     const factory = createEngineRunnerFactory({ registry: kit.registry, cwd });
     const runner = factory.create(route('img', 'g'), { rawMessage: true });
@@ -243,13 +226,13 @@ describe('host/oneshot 图片内容到 driver 的形状与拒绝路径', () => {
       images: [{ mimeType: 'image/jpeg', data: '/9j/' }],
     });
     expect(out.text).toBe('原图结果');
-    expect(kit.prompts[1]!.content).toEqual([
+    expect(kit.prompts[0]!.content).toEqual([
       { type: 'text', text: '原始文本' },
       { type: 'image', data: '/9j/', mediaType: 'image/jpeg' },
     ] satisfies EngineContent[]);
   });
 
-  it('模型 images:false：runAuxiliaryText 与 runner 都在发送前拒绝', async () => {
+  it('模型 images:false：runner 在发送前拒绝', async () => {
     const kit = createKit([{
       type: 'noimg',
       accounts: [{ id: 'a', group: 'g' }],
@@ -258,11 +241,6 @@ describe('host/oneshot 图片内容到 driver 的形状与拒绝路径', () => {
     }]);
     cleanups.push(() => kit.dispose());
     const cwd = tempCwd();
-    await expect(runAuxiliaryText({ registry: kit.registry, cwd }, {
-      route: route('noimg', 'g'), systemPrompt: 'sys', userMessage: 'u',
-      images: [{ mimeType: 'image/png', data: 'AQID' }],
-    })).rejects.toThrow('模型「小图禁用」不支持图片输入');
-    expect(kit.counts).toMatchObject({ open: 0, warm: 0, start: 0, prompt: 0 });
 
     const factory = createEngineRunnerFactory({ registry: kit.registry, cwd });
     const runner = factory.create(route('noimg', 'g'));
@@ -279,10 +257,13 @@ describe('host/oneshot 图片内容到 driver 的形状与拒绝路径', () => {
     const kit = createKit([{ type: 'plain', accounts: [{ id: 'a', group: 'g' }] }]);
     cleanups.push(() => kit.dispose());
     const cwd = tempCwd();
-    await expect(runAuxiliaryText({ registry: kit.registry, cwd }, {
-      route: route('plain', 'g'), systemPrompt: 'sys', userMessage: 'u',
+    const factory = createEngineRunnerFactory({ registry: kit.registry, cwd });
+    const runner = factory.create(route('plain', 'g'));
+    await expect(runner.run({
+      lang: 'zh', text: 'u', signal: new AbortController().signal, onDelta: () => {},
       images: [{ mimeType: 'image/png', data: 'AQID' }],
     })).rejects.toThrow('引擎「plain」（plain）不支持图片输入');
-    expect(kit.counts).toMatchObject({ open: 0, warm: 0, start: 0, prompt: 0 });
+    expect(kit.counts.prompt).toBe(0);
+    expect(kit.prompts).toHaveLength(0);
   });
 });

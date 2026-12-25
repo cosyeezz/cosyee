@@ -1,11 +1,9 @@
 import { tmpdir } from 'node:os';
 import { afterEach, expect, it } from 'vitest';
-import { WorkspaceLimiter } from '../../delegate/limiter.js';
 import { createUnseenAdapter } from '../conformance/unseen.js';
 import { createHostTestRegistry } from '../runtime/testing.js';
 import { executeAgent } from './automation.js';
 import { EngineSocketBridge, type BridgeClient, type BridgeMsg } from './bridge.js';
-import { DelegateService, type DelegateRoute } from './delegate.js';
 import { MainSessions } from './main.js';
 import { oneShot } from './oneshot.js';
 
@@ -25,7 +23,7 @@ async function waitFor<T>(check: () => T | undefined | false, ms = 2000): Promis
   throw new Error('等待陌生引擎事件超时');
 }
 
-it('陌生引擎端到端：主会话、委派换号、自动化与一问一答均不修改消费者代码', async () => {
+it('陌生引擎端到端：主会话、自动化与一问一答均不修改消费者代码', async () => {
   const seen = createUnseenAdapter();
   const registry = createHostTestRegistry([seen.adapter]);
   const sessions = new MainSessions(registry);
@@ -49,23 +47,6 @@ it('陌生引擎端到端：主会话、委派换号、自动化与一问一答�
   expect(mainInfo).toMatchObject({ kind: 'chat', account: { type: seen.type, accountId: 'one' } });
   const mainStart = seen.starts.find((s) => s.sessionId === 'unseen-main')!;
   expect(mainStart).toMatchObject({ kind: 'chat', unattended: false, ephemeral: false });
-
-  // 委派：默认账号额度用尽后换号并带 retryOf 继续
-  const quotas: string[] = [];
-  const delegate = new DelegateService(registry, {
-    limiter: new WorkspaceLimiter(4),
-    noteQuota: (account, _model, error) => { if (!error) quotas.push(account.accountId); },
-  });
-  const route: DelegateRoute = { type: seen.type, machine: registry.machine, model: 'u-model' };
-  const result = await delegate.run({
-    routes: [route], cwd: work, message: { messageId: 'dm1', content: [{ type: 'text', text: '[QUOTA] 任务' }] },
-  });
-  expect(result).toMatchObject({ outcome: 'ok', info: { account: { accountId: 'two' } } });
-  expect(result.info.kind).toBe('delegate');
-  expect(quotas).toContain('two');
-  const delegateStart = seen.starts.find((s) => s.sessionId === result.info.sessionId && s.account.accountId === 'two')!;
-  expect(delegateStart).toMatchObject({ kind: 'delegate', unattended: true, ephemeral: false });
-  expect(seen.starts.some((s) => s.sessionId === result.info.sessionId && s.account.accountId === 'one')).toBe(true);
 
   // 自动化：新建任务会话并返回摘要
   const automated: [string, string | undefined][] = [];
