@@ -45,8 +45,12 @@ function parseModels(type: Acp, r: Json): EngineModel[] {
   }));
 }
 
-function permission(params: Json) {
+function permission(params: Json, reject = false) {
   const list: Json[] = params.options ?? [];
+  if (reject) {
+    const pick = list.find(o => o.kind === 'reject_once') ?? list.find(o => /^reject/.test(o.kind));
+    return { outcome: pick ? { outcome: 'selected', optionId: pick.optionId } : { outcome: 'cancelled' } };
+  }
   const pick = list.find(o => o.kind === 'allow_once') ?? list.find(o => /^allow/.test(o.kind)) ??
     list.find(o => !/reject|deny|cancel|拒绝|取消/i.test([o.kind, o.name, o.optionId].join(' ')));
   return { outcome: pick ? { outcome: 'selected', optionId: pick.optionId } : { outcome: 'cancelled' } };
@@ -130,7 +134,7 @@ export class AcpSession extends Session {
     this.closingRpc = undefined;
     const rpc = this.rpc = spawnRpc(this.ctx, this.cli, args, s.cwd, env);
     rpc.reverse = async (method, params) => {
-      if (method === 'session/request_permission') return permission(params);
+      if (method === 'session/request_permission') return permission(params, s.ephemeral || s.kind === 'oneshot');
       if (this.type === 'kirocli' && s.account.auth !== 'cli' && method === '_kiro/auth/getAccessToken')
         return this.ctx.host.call('kiro.accessToken', {});
     };

@@ -3,11 +3,11 @@ import path from 'node:path';
 import { tmpdir } from 'node:os';
 import { afterEach, describe, expect, it, onTestFinished, vi } from 'vitest';
 import { isolatedAccountsRoot } from '../accounts/isolated.js';
+import { AccountSites } from '../engine/adapters/claude/accounts.js';
 import { EngineFault } from '../engine/contract.js';
 import { createEngineRunnerFactory, runAccountTest } from '../engine/host/oneshotRunner.js';
 import { createKit } from '../engine/host/oneshotTestKit.js';
 import { runAuxiliaryText } from './auxiliaryText.js';
-import { createClaudeRunner } from './claudeRunner.js';
 import { NoTranslateAccountError, StaleTranslateAccountError } from './engine.js';
 import { createEngineTextFactory } from './engineText.js';
 
@@ -130,30 +130,35 @@ describe('独立 Claude 账号：翻译启动拦截与虚拟机连通性测试',
     tmp = undefined;
   });
 
-  it('createClaudeRunner 拒绝独立目录（0 次本机 spawn）', () => {
+  it('Claude 适配器在本机模式下拒绝独立目录（0 次本机 spawn）', async () => {
     prevHome = process.env.COSYEE_HOME;
     tmp = fs.mkdtempSync(path.join(tmpdir(), 'cosyee-tr-iso-'));
     process.env.COSYEE_HOME = tmp;
     const isoDir = path.join(isolatedAccountsRoot('claude'), 'iso1');
     fs.mkdirSync(isoDir, { recursive: true });
-    const spawn = vi.fn();
+    const sites = new AccountSites({
+      machine: 'local',
+      baseHome: tmp,
+      accounts: {
+        listAsync: async () => ({
+          list: [{ id: 'iso1', label: 'Iso', active: true, loggedIn: true, isDefault: false, email: null, auth: null, plan: null } as unknown as import('../engine/adapters/claude/accounts.js').ClaudeAccountEntry],
+        }),
+        activeId: () => 'iso1',
+        subagentClaudeId: () => 'iso1',
+        dirFor: (id) => (id === 'iso1' ? isoDir : undefined),
+        sessionAccountState: (id) => ({ id, missing: id !== 'iso1' }),
+      },
+    });
 
     let caught: unknown;
     try {
-      createClaudeRunner({
-        claudePath: () => 'claude',
-        candidates: () => ['iso1'],
-        prepare: () => ({ id: 'iso1', dir: isoDir, mainDir: isoDir }),
-        cwd: () => tmp!,
-        spawn: spawn as never,
-      }, { backend: 'claude', group: 'claude', model: 'haiku', effort: null });
+      await sites.site('iso1', 'host');
     } catch (e) {
       caught = e;
     }
     expect(caught).toBeInstanceOf(EngineFault);
     expect((caught as EngineFault).code).toBe('ACCOUNT_UNAVAILABLE');
-    expect((caught as EngineFault).message).toContain('这个账号只能在虚拟机里使用');
-    expect(spawn).not.toHaveBeenCalled();
+    expect((caught as EngineFault).message).toContain('独立隔离账号仅支持在虚拟机里运行');
   });
 
   it('runAccountTest：未绑节点 / 虚拟机未运行直接返回中文失败，运行中复用虚拟机一次性文本链路', async () => {

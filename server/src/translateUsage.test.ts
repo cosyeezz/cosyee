@@ -4,20 +4,18 @@ import fs from 'node:fs';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
-import { PassThrough } from 'node:stream';
-import { afterEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, describe, expect, it, onTestFinished, vi } from 'vitest';
 import { BUILTIN_PRICES, DEFAULT_AUXILIARY_MODELS_CONFIG, requestCost, type CachePoint, type SubagentRoute } from '@cosyee/shared';
+import { createEngineRunnerFactory } from './engine/host/oneshotRunner.js';
+import { createKit, type PromptContext } from './engine/host/oneshotTestKit.js';
 import { recordTranslateUsage, translateRequestId } from './ledger/collect/translate.js';
 import { buildAccountUsageSegments } from './ledger/service.js';
 import { setLedgerSink, type LedgerRequest } from './ledger/sink.js';
 import { encodeCwd } from './paths.js';
 import { Sessions } from './sessions.js';
 import { DotState } from './state.js';
-import { AcpTranslatePools } from './translate/acpRunner.js';
-import { createCodexRunner } from './translate/codexRunner.js';
-import { createClaudeRunner } from './translate/claudeRunner.js';
-import type { TranslateCreateOptions, TranslateRun, TranslateUsageMeta } from './translate/engine.js';
-import { createPiRunner } from './translate/piRunner.js';
+import type { TranslateRun, TranslateUsageMeta } from './translate/engine.js';
+import { createEngineTextFactory } from './translate/engineText.js';
 import { translateSystemPromptHot, translateUserMessage } from './translate/prompt.js';
 import { TranslateService } from './translate/service.js';
 import { TranslationStore } from './translate/store.js';
@@ -81,228 +79,195 @@ describe('TranslationStore 用量文件', () => {
   });
 });
 
-// ---- claude runner：逐帧喂适配器 ----
-function fakeClaudeProc() {
-  const proc = new EventEmitter() as EventEmitter & { stdout: PassThrough; stderr: PassThrough; stdin: PassThrough; pid: number };
-  proc.stdout = new PassThrough();
-  proc.stderr = new PassThrough();
-  proc.stdin = new PassThrough();
-  proc.pid = 0;
-  process.nextTick(() => proc.emit('spawn'));
-  const send = (o: unknown) => proc.stdout.write(`${JSON.stringify(o)}\n`);
-  return { proc, send };
-}
-const ev = (event: unknown) => ({ type: 'stream_event', event });
-const msgStart = (id: string, usage: object) => ev({ type: 'message_start', message: { id, model: 'claude-haiku-4-5', usage } });
-
-function claudeRunner(proc: unknown, opts?: TranslateCreateOptions) {
-  const dir = tmpDir();
-  return createClaudeRunner(
-    {
-      claudePath: () => 'claude',
-      candidates: () => ['default'],
-      prepare: (id) => ({ id, dir: null, mainDir: null }),
-      cwd: () => dir,
-      spawn: (() => proc) as never,
-      kill: () => {},
-    },
-    ROUTE,
-    opts,
-  );
-}
-
-describe('claude 翻译运行器用量', () => {
-  it('文本任务直接发送原文', async () => {
-    const { proc, send } = fakeClaudeProc();
-    const runner = claudeRunner(proc, { systemPrompt: 'SYS', rawMessage: true, effort: null });
-    let text: string | undefined;
-    proc.stdin.once('data', (line) => {
-      text = JSON.parse(line.toString()).message.content[0].text;
-      queueMicrotask(() => send({ type: 'result', subtype: 'success', is_error: false, result: '完成' }));
+// ---- 新引擎文本运行器用量、提示与取消 ----
+describe('新引擎文本运行器用量与提示', () => {
+  function setup(backend: 'claude' | 'pi' | 'codex' | 'agy' | 'dsh', accountId = 'default') {
+    const kit = createKit([{
+      type: backend,
+      accounts: [{ id: accountId }],
+      capabilities: ['effort'],
+      models: [{ id: 'small', label: 'small', isDefault: true, efforts: ['low', 'high'], defaultEffort: 'low' }],
+    }]);
+    onTestFinished(() => kit.dispose());
+    const factory = createEngineTextFactory({
+      registry: () => kit.registry,
+      cwd: tmpDir(),
+      candidates: () => [accountId],
+      cliInstalled: () => true,
+      executionGeneration: () => 1,
+      accountKind: () => 'subscription',
     });
-    await expect(runner.run({ lang: 'zh', text: '原始 JSON', signal: new AbortController().signal, onDelta: () => {} }))
-      .resolves.toEqual({ text: '完成' });
-    expect(text).toBe('原始 JSON');
-  });
+    return { kit, factory };
+  }
 
-  it('message_start / message_delta 的 usage 经 onUsage 上报，meta 带账号与类型', async () => {
-    const { proc, send } = fakeClaudeProc();
-    const runner = claudeRunner(proc);
-    const user = new Promise<string>((resolve) => proc.stdin.once('data', (line) => {
-      resolve(JSON.parse(line.toString()).message.content[0].text);
-    }));
-    const got: Array<[CachePoint, TranslateUsageMeta]> = [];
-    const p = runner.run({ lang: 'zh', text: 'hi', signal: new AbortController().signal, onDelta: () => {}, onUsage: (point, m) => got.push([point, m]) });
-    await tick();
-    send(msgStart('msg_a', { input_tokens: 50, cache_creation_input_tokens: 0, cache_read_input_tokens: 300, output_tokens: 1 }));
-    send(ev({ type: 'message_delta', delta: {}, usage: { output_tokens: 42 } }));
-    send({ type: 'result', subtype: 'success', is_error: false, result: '你好' });
-    await expect(p).resolves.toMatchObject({ text: '你好' });
-    await expect(user).resolves.toBe(translateUserMessage('zh', 'hi'));
-    expect(got.length).toBeGreaterThanOrEqual(2);
-    const last = got.at(-1)!;
-    expect(last[0]).toMatchObject({ id: 'msg_a', input: 50, read: 300, output: 42, model: 'claude-haiku-4-5' });
-    expect(last[1]).toEqual({ backend: 'claude', account: 'default', accountKind: 'subscription' });
-  });
-
-  it('取消：已到的用量已上报', async () => {
-    const { proc, send } = fakeClaudeProc();
-    const runner = claudeRunner(proc);
-    const ac = new AbortController();
-    const got: CachePoint[] = [];
-    const p = runner.run({ lang: 'zh', text: 'hi', signal: ac.signal, onDelta: () => {}, onUsage: (point) => got.push(point) });
-    p.catch(() => {});
-    await tick();
-    send(msgStart('msg_b', { input_tokens: 70, cache_creation_input_tokens: 0, cache_read_input_tokens: 0, output_tokens: 1 }));
-    await tick();
-    ac.abort();
-    await expect(p).rejects.toThrow('已取消');
-    expect(got.map((x) => x.id)).toEqual(['msg_b']);
-    expect(got[0]!.input).toBe(70);
-  });
-});
-
-describe('Pi 文本运行器提示', () => {
-  it.each([undefined, { rawMessage: true, systemPrompt: 'SYS', effort: 'high' }] as const)('按选项发送提示 %j', async (opts) => {
-    const { proc, send } = fakeClaudeProc();
-    const dir = tmpDir();
-    const spawn = vi.fn((_bin: string, _args: string[]) => proc);
-    const messages: string[] = [];
-    proc.stdin.on('data', (line) => {
-      const cmd = JSON.parse(line.toString());
-      send({ type: 'response', id: cmd.id, command: cmd.type, success: true });
-      if (cmd.type === 'prompt') {
-        messages.push(cmd.message);
-        send({ type: 'agent_settled' });
-      }
-    });
-    const runner = createPiRunner({
-      cwd: () => dir, candidates: () => ['a'], accountFor: (id) => ({ id, dir, provider: 'test' }),
-      info: () => ({ rawPath: 'pi', cliJs: null, pkgRoot: null, installKind: 'custom' }),
-      spawn: spawn as never,
-    }, { backend: 'pi', group: 'pi', model: null, effort: null }, opts);
+  it('文本任务 rawMessage=true 直接发送原文，默认包 translateUserMessage', async () => {
+    const { kit, factory } = setup('claude');
+    kit.plan('claude', 'default', (ctx) => { ctx.assistant('完成'); ctx.ok('完成'); });
+    const r1 = factory.create(ROUTE, { systemPrompt: 'SYS', rawMessage: true, effort: null });
     try {
-      await runner.run({ lang: 'zh', text: 'hi', signal: new AbortController().signal, onDelta: () => {} });
-      const args = spawn.mock.calls[0]![1];
-      expect(args[args.indexOf('--system-prompt') + 1]).toBe(opts?.systemPrompt ?? translateSystemPromptHot());
-      expect(args[args.indexOf('--thinking') + 1]).toBe(opts?.effort ?? 'off');
-      expect(messages).toEqual([opts?.rawMessage ? 'hi' : translateUserMessage('zh', 'hi')]);
-    } finally {
-      runner.dispose();
-    }
-  });
-});
+      await expect(r1.run({ lang: 'zh', text: '原始 JSON', signal: new AbortController().signal, onDelta: () => {} }))
+        .resolves.toEqual({ text: '完成' });
+      expect(kit.prompts[0]!.content).toEqual([{ type: 'text', text: '原始 JSON' }]);
+      expect(kit.starts[0]!.spec.systemPrompt).toBe('SYS');
+    } finally { r1.dispose(); }
 
-// ---- ACP runner：把 onUsage 传给 pool.run ----
-describe('Codex 翻译运行器用量', () => {
-  it.each([true, false])('已发送的结果和历史用量保留，注入代次=%s', async guarded => {
-    const dir = tmpDir();
-    const onUsage = vi.fn();
-    const forgetSession = vi.fn();
-    const prewarm = vi.fn();
+    kit.plan('claude', 'default', (ctx) => { ctx.assistant('你好'); ctx.ok('你好'); });
+    const r2 = factory.create(ROUTE);
+    try {
+      await expect(r2.run({ lang: 'zh', text: 'hi', signal: new AbortController().signal, onDelta: () => {} }))
+        .resolves.toEqual({ text: '你好' });
+      expect(kit.prompts[1]!.content).toEqual([{ type: 'text', text: translateUserMessage('zh', 'hi') }]);
+      expect(kit.starts[1]!.spec.systemPrompt).toBe(translateSystemPromptHot());
+    } finally { r2.dispose(); }
+  });
+
+  it('用量经 onUsage 上报，meta 带账号与类型；取消时已到的用量已上报', async () => {
+    const { kit, factory } = setup('claude');
+    kit.plan('claude', 'default', (ctx) => {
+      ctx.usage({ requestId: 'msg_a', model: 'claude-haiku-4-5', input: 50, cacheRead: 300, output: 1 });
+      ctx.usage({ requestId: 'msg_a', model: 'claude-haiku-4-5', input: 50, cacheRead: 300, output: 42 });
+      ctx.assistant('你好');
+      ctx.ok('你好');
+    });
+    const r1 = factory.create(ROUTE);
+    const got: Array<[CachePoint, TranslateUsageMeta]> = [];
+    try {
+      await expect(r1.run({
+        lang: 'zh', text: 'hi', signal: new AbortController().signal,
+        onDelta: () => {}, onUsage: (point, m) => got.push([point, m]),
+      })).resolves.toMatchObject({ text: '你好' });
+      const last = got.at(-1)!;
+      expect(last[0]).toMatchObject({ id: 'msg_a', input: 50, read: 300, output: 42, model: 'claude-haiku-4-5' });
+      expect(last[1]).toEqual({ backend: 'claude', account: 'default', accountKind: 'subscription' });
+    } finally { r1.dispose(); }
+
+    // 取消：已到的用量已上报
+    let promptCtx!: PromptContext;
+    let enteredResolve!: () => void;
+    const entered = new Promise<void>(r => { enteredResolve = r; });
+    kit.plan('claude', 'default', (ctx) => {
+      promptCtx = ctx;
+      enteredResolve();
+    });
+    const r2 = factory.create(ROUTE);
+    const ac = new AbortController();
+    const gotCancel: CachePoint[] = [];
+    try {
+      const p = r2.run({ lang: 'zh', text: 'hi', signal: ac.signal, onDelta: () => {}, onUsage: (point) => gotCancel.push(point) });
+      p.catch(() => {});
+      await entered;
+      promptCtx.usage({ requestId: 'msg_b', model: 'claude-haiku-4-5', input: 70, cacheRead: 0, output: 1 });
+      await tick();
+      ac.abort();
+      await expect(p).rejects.toThrow('已取消');
+      expect(gotCancel.map((x) => x.id)).toEqual(['msg_b']);
+      expect(gotCancel[0]!.input).toBe(70);
+    } finally { r2.dispose(); }
+  });
+
+  it.each([undefined, { rawMessage: true, systemPrompt: 'SYS', effort: 'high' as const }] as const)(
+    'Pi 按选项发送提示与 effort %j',
+    async (opts) => {
+      const { kit, factory } = setup('pi', 'a');
+      kit.plan('pi', 'a', (ctx) => { ctx.assistant('ok'); ctx.ok('ok'); });
+      const runner = factory.create({ backend: 'pi', group: 'pi', model: null, effort: null }, opts);
+      try {
+        await runner.run({ lang: 'zh', text: 'hi', signal: new AbortController().signal, onDelta: () => {} });
+        expect(kit.starts[0]!.spec.systemPrompt).toBe(opts?.systemPrompt ?? translateSystemPromptHot());
+        expect(kit.starts[0]!.spec.effort).toBe(opts?.effort ?? 'low');
+        expect(kit.prompts[0]!.content).toEqual([{ type: 'text', text: opts?.rawMessage ? 'hi' : translateUserMessage('zh', 'hi') }]);
+      } finally { runner.dispose(); }
+    },
+  );
+
+  it.each([true, false])('Codex 已发送的结果和历史用量保留，注入代次=%s', async (guarded) => {
+    const kit = createKit([{ type: 'codex', accounts: [{ id: 'same' }] }]);
+    onTestFinished(() => kit.dispose());
     let generation = 3;
-    const runner = createCodexRunner({
-      backend: () => ({
-        prewarm, forgetSession,
-        async run(o) {
-          expect(o.routeAccountId).toBe('same');
-          expect(o.accountGeneration).toBe(guarded ? 3 : undefined);
-          o.onSession?.('original', 'same');
-          generation++;
-          o.onUsage?.(pt('original'), null);
-          return { response: 'done', sessionId: 'original', stopReason: 'end_turn', toolCalls: 0 };
-        },
-      }),
-      cwd: () => dir, candidates: () => ['same'],
-      ...(guarded ? { executionGeneration: () => generation } : {}),
-    }, { backend: 'codex', group: 'codex', model: null, effort: null });
+    const onUsage = vi.fn();
+    kit.plan('codex', 'same', (ctx) => {
+      generation++;
+      ctx.usage({ requestId: 'original', model: 'm', input: 100, output: 10 });
+      ctx.assistant('done');
+      ctx.ok('done');
+    });
+    const factory = guarded
+      ? createEngineTextFactory({
+          registry: () => kit.registry,
+          cwd: tmpDir(),
+          candidates: () => ['same'],
+          cliInstalled: () => true,
+          executionGeneration: () => generation,
+          accountKind: () => 'subscription',
+        })
+      : createEngineRunnerFactory({
+          registry: kit.registry,
+          cwd: tmpDir(),
+          candidates: () => ['same'],
+          accountKind: () => 'subscription',
+        });
+    const runner = factory.create({ backend: 'codex', group: 'codex', model: null, effort: null });
     const input: TranslateRun = { text: 'hi', lang: 'zh', signal: new AbortController().signal, onDelta: vi.fn(), onUsage };
     try {
       const result = await runner.run(input);
       expect(result.text).toBe('done');
-      expect(onUsage).toHaveBeenCalledWith(pt('original'), { backend: 'codex', account: 'same' });
+      expect(onUsage).toHaveBeenCalledWith(
+        expect.objectContaining({ id: 'original', input: 100, output: 10 }),
+        { backend: 'codex', account: 'same', accountKind: 'subscription' },
+      );
       if (guarded) {
-        expect(prewarm).toHaveBeenCalledWith(dir, 'same', 3);
-        expect(forgetSession).not.toHaveBeenCalled();
         await expect(runner.run(input)).rejects.toThrow('账号已失效');
-      } else {
-        expect(prewarm).toHaveBeenCalledWith(dir, 'same');
-        expect(forgetSession).toHaveBeenCalledWith('same', 'original');
       }
     } finally { runner.dispose(); }
   });
-});
 
-describe('ACP 翻译运行器用量', () => {
-  it('未安装、账号不匹配不预热，Dsh 捕获失效不启动，也不回退其它账号', async () => {
-    const dir = tmpDir();
+  it('Dsh 未安装、无可用账号、代次失效均不启动会话', async () => {
+    const kit = createKit([{ type: 'dsh', accounts: [{ id: 'a' }] }]);
+    onTestFinished(() => kit.dispose());
     let installed = false;
-    let matched = false;
-    const spawn = vi.fn((): never => { throw new Error('unexpected spawn'); });
-    const captureAccount = vi.fn(() => () => false);
-    const pools = new AcpTranslatePools({
-      bin: () => installed ? 'fake-dsh' : null, candidates: () => ['a', 'b'],
-      accountFor: (_, id) => ({ id: matched ? id : 'b', dir }),
-      cwd: () => dir, captureAccount, poolOptions: { spawn },
+    let cands: string[] = [];
+    let gen: number | undefined = undefined;
+    const factory = createEngineTextFactory({
+      registry: () => kit.registry,
+      cwd: tmpDir(),
+      candidates: () => cands,
+      cliInstalled: () => installed,
+      executionGeneration: () => gen,
+      accountKind: () => undefined,
     });
     const route: SubagentRoute = { backend: 'dsh', group: 'dsh', model: null, effort: null };
-    try {
-      expect(() => pools.create(route)).toThrow('没有安装');
-      installed = true;
-      expect(() => pools.create(route)).toThrow('没有可用');
-      expect(captureAccount).not.toHaveBeenCalled();
-      matched = true;
-      const runner = pools.create(route);
-      try {
-        await expect(runner.ready).rejects.toThrow('账号已失效');
-        expect(captureAccount.mock.calls).toEqual([['dsh', 'a']]);
-        expect(spawn).not.toHaveBeenCalled();
-      } finally {
-        runner.dispose();
-      }
-    } finally {
-      pools.dispose();
-    }
+    expect(() => factory.create(route)).toThrow('没有安装');
+    installed = true;
+    expect(() => factory.create(route)).toThrow('没有可用');
+    cands = ['a'];
+    expect(() => factory.create(route)).toThrow('账号已失效');
+    expect(kit.starts).toHaveLength(0);
   });
 
-  it('pool.run 收到 onUsage，上报的点带 backend 与账号；没有 onUsage 时不传', async () => {
-    const dir = tmpDir();
-    const pools = new AcpTranslatePools({ bin: () => 'agy', candidates: () => ['a1'], accountFor: (_b, id) => ({ id, dir: null }), cwd: () => dir });
-    let sawOnUsage = false;
-    const fakePool = {
-      hold: () => () => {},
-      models: async () => [],
-      prewarm: () => {},
-      forgetSession: () => {},
-      stopAccount: () => {},
-      run: async (o: { onUsage?: (p: CachePoint, w: number | null) => void; onSession?: (s: string) => void }) => {
-        expect(o).toMatchObject({
-          prompt: translateUserMessage('zh', 'hi'), systemPrompt: translateSystemPromptHot(), defaults: { effort: 'low' },
-        });
-        sawOnUsage = typeof o.onUsage === 'function';
-        o.onSession?.('sid');
-        o.onUsage?.(pt('agy:sid:1'), null);
-        return { response: '译文' };
-      },
-    };
-    (pools as unknown as { pool: () => unknown }).pool = () => fakePool;
-    const runner = pools.create({ backend: 'agy', group: 'agy', model: null, effort: null });
+  it('Agy 上报 onUsage 带 backend 与账号，并支持自定义 systemPrompt / effort', async () => {
+    const { kit, factory } = setup('agy', 'a1');
+    kit.plan('agy', 'a1', (ctx) => {
+      ctx.usage({ requestId: 'agy:sid:1', model: 'm', input: 100, output: 10 });
+      ctx.assistant('译文');
+      ctx.ok('译文');
+    });
+    const r1 = factory.create({ backend: 'agy', group: 'agy', model: null, effort: null });
     const got: Array<[CachePoint, TranslateUsageMeta]> = [];
-    await runner.run({ lang: 'zh', text: 'hi', signal: new AbortController().signal, onDelta: () => {}, onUsage: (p, m) => got.push([p, m]) });
-    runner.dispose();
-    expect(sawOnUsage).toBe(true);
-    expect(got).toEqual([[pt('agy:sid:1'), { backend: 'agy', account: 'a1' }]]);
+    try {
+      await r1.run({ lang: 'zh', text: 'hi', signal: new AbortController().signal, onDelta: () => {}, onUsage: (p, m) => got.push([p, m]) });
+      expect(got).toHaveLength(1);
+      expect(got[0]![0]).toMatchObject({ id: 'agy:sid:1', input: 100, output: 10 });
+      expect(got[0]![1]).toEqual({ backend: 'agy', account: 'a1', accountKind: 'subscription' });
+    } finally { r1.dispose(); }
 
-    let passed = true;
-    fakePool.run = async (o: { onUsage?: unknown }) => {
-      passed = 'onUsage' in o;
-      expect(o).toMatchObject({ prompt: 'hi', systemPrompt: 'SYS', defaults: { effort: 'high' } });
-      return { response: 'x' };
-    };
-    const r2 = pools.create({ backend: 'agy', group: 'agy', model: null, effort: null }, { systemPrompt: 'SYS', rawMessage: true, effort: 'high' });
-    await r2.run({ lang: 'zh', text: 'hi', signal: new AbortController().signal, onDelta: () => {} });
-    r2.dispose();
-    expect(passed).toBe(false);
+    kit.plan('agy', 'a1', (ctx) => { ctx.assistant('x'); ctx.ok('x'); });
+    const r2 = factory.create({ backend: 'agy', group: 'agy', model: null, effort: null }, { systemPrompt: 'SYS', rawMessage: true, effort: 'high' });
+    try {
+      await r2.run({ lang: 'zh', text: 'hi', signal: new AbortController().signal, onDelta: () => {} });
+      expect(kit.starts[1]!.spec.systemPrompt).toBe('SYS');
+      expect(kit.starts[1]!.spec.effort).toBe('high');
+      expect(kit.prompts[1]!.content).toEqual([{ type: 'text', text: 'hi' }]);
+    } finally { r2.dispose(); }
   });
 });
 

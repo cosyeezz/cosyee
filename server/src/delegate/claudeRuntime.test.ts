@@ -1,12 +1,10 @@
-import { EventEmitter } from 'node:events';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { PassThrough } from 'node:stream';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { withEffectiveModels, type ApiConfig } from '../accounts/api-config.js';
-import { setClaudeApiResolver } from '../claude/bin.js';
-import { createClaudeRunner, type ClaudeTranslateDeps } from '../translate/claudeRunner.js';
+import { AccountSites, type ClaudeAccountEntry } from '../engine/adapters/claude/accounts.js';
+import { EngineFault } from '../engine/contract.js';
 
 const kiro: ApiConfig = {
   authType: 'apiKey', apiKey: 'synthetic', baseUrl: '',
@@ -14,7 +12,7 @@ const kiro: ApiConfig = {
   models: { alias: { haiku: { id: 'claude-haiku-4-5' } } },
 };
 const groups = { kiro: { models: { alias: { sonnet: { id: 'claude-sonnet-5-5' } } } } };
-const route = { backend: 'claude', group: 'kiro', model: null } as const;
+
 let cwd: string;
 beforeEach(() => {
   cwd = fs.mkdtempSync(path.join(os.tmpdir(), 'claude-runtime-'));
@@ -22,64 +20,75 @@ beforeEach(() => {
   fs.writeFileSync(path.join(cwd, 'selected', 'cosyee-api.json'), JSON.stringify(kiro));
 });
 afterEach(() => {
-  setClaudeApiResolver(null);
   fs.rmSync(cwd, { recursive: true, force: true });
 });
 
-function runtime(resolve: NonNullable<ClaudeTranslateDeps['apiConfigFor']>, retryAuth = false) {
-  const apiConfigFor = vi.fn(resolve);
-  setClaudeApiResolver(resolve);
-  const finish = vi.fn();
-  const prepare = (id: string) => ({ id, dir: cwd, mainDir: path.join(cwd, id) });
-  let model: string | null = null;
-  let window: string | undefined;
-  const spawn = vi.fn((_: string, args: string[]) => {
-    model = args.includes('--model') ? args[args.indexOf('--model') + 1]! : null;
-    const settings = JSON.parse(fs.readFileSync(args[args.indexOf('--settings') + 1]!, 'utf8'));
-    window = settings.env.CLAUDE_CODE_AUTO_COMPACT_WINDOW;
-    const proc = Object.assign(new EventEmitter(), { stdout: new PassThrough(), stdin: new PassThrough() });
-    queueMicrotask(() => proc.emit('spawn'));
-    proc.stdin.once('finish', () => {
-      if (retryAuth) proc.stdout.write('{"type":"system","subtype":"api_retry","error_status":401,"attempt":2}\n');
-      proc.stdout.write('{"type":"system","subtype":"compact_boundary","compact_metadata":{"trigger":"manual"}}\n');
-      proc.stdout.write('{"type":"result","subtype":"success","is_error":false,"result":"ok"}\n');
-      proc.emit('close', 0, null);
-    });
-    return proc;
+function createSites(
+  entryExtra: Record<string, unknown>,
+  resolveApi: (id: string, dir: string | null) => ApiConfig | null,
+) {
+  const spy = vi.fn(resolveApi);
+  const entry = {
+    id: 'selected',
+    label: 'Selected',
+    active: true,
+    loggedIn: true,
+    isDefault: false,
+    email: null,
+    auth: null,
+    plan: null,
+    ...entryExtra,
+  } as unknown as ClaudeAccountEntry;
+  const sites = new AccountSites({
+    machine: 'local',
+    baseHome: cwd,
+    resolveApi: spy,
+    bindBridge: async () => 'http://127.0.0.1:18999',
+    placement: () => ({
+      fetch: async () => new Response('ok'),
+      spawn: () => { throw new Error('unexpected spawn'); },
+      resolve: () => ({ mode: 'host' as const }),
+    }),
+    accounts: {
+      listAsync: async () => ({ list: [entry] }),
+      activeId: () => 'selected',
+      subagentClaudeId: () => 'selected',
+      dirFor: (id) => (id === 'selected' ? path.join(cwd, 'selected') : undefined),
+      sessionAccountState: (id) => ({ id, missing: id !== 'selected' }),
+    },
   });
-  const deps: ClaudeTranslateDeps = {
-    claudePath: () => 'mock', candidates: () => ['selected'], cwd: () => cwd,
-    prepare, finish, apiConfigFor, spawn: spawn as never,
-  };
-  return { deps, finish, spawn, apiConfigFor, model: () => model, window: () => window };
+  return { sites, spy };
 }
 
-it('解析返回 null 时不从旧文件恢复 Kiro 类型和模型', () => {
-  const h = runtime(() => null, true);
-  createClaudeRunner(h.deps, route).dispose();
-  expect(h.model()).toBeNull();
-  expect(h.apiConfigFor.mock.calls).toEqual([['selected']]);
+it('Kiro 账号 resolveApi 返回 null 时不从旧文件恢复，直接报 Claude 账号配置不可用', async () => {
+  const { sites, spy } = createSites({ kiro: { method: 'kiroCli' } }, () => null);
+  await expect(sites.site('selected', 'host')).rejects.toThrow(/^Claude 账号配置不可用$/);
+  expect(spy).toHaveBeenCalledWith('selected', path.join(cwd, 'selected'));
 });
 
-it('翻译在启动前拒绝组映射未提供的模型，默认使用组模型', () => {
-  const h = runtime(id => id === 'selected' ? withEffectiveModels(kiro, groups) : null);
-  expect(() => createClaudeRunner(h.deps, { ...route, model: 'haiku' })).toThrow('没有 haiku 模型');
-  expect(h.spawn).not.toHaveBeenCalled();
-  expect(h.finish).toHaveBeenCalledWith('selected');
-  createClaudeRunner(h.deps, route).dispose();
-  expect(h.model()).toBe('sonnet');
+it('Kiro 账号通过 withEffectiveModels 合并分组模型后成功解析环境', async () => {
+  const effective = withEffectiveModels(kiro, groups);
+  const { sites } = createSites({ kiro: { method: 'kiroCli' } }, (id) => (id === 'selected' ? effective : null));
+  const site = await sites.site('selected', 'host');
+  expect(site.env.ANTHROPIC_BASE_URL).toBe('http://127.0.0.1:18999');
+  expect(site.env.ANTHROPIC_DEFAULT_SONNET_MODEL).toBe('claude-sonnet-5-5');
 });
 
-it.each(['api', 'claude'] as const)('非 Kiro 翻译保留 %s 路线模型', group => {
-  const h = runtime(() => group === 'api' ? { ...kiro, kiro: undefined } : null);
-  createClaudeRunner(h.deps, { ...route, group, model: 'opus' }).dispose();
-  expect(h.apiConfigFor).toHaveBeenCalledWith('selected');
-  expect(h.model()).toBe('opus');
+it.each(['api', 'claude'] as const)('非 Kiro 账号（%s）保留自身配置', async (group) => {
+  const { sites, spy } = createSites(
+    group === 'api' ? { api: true } : {},
+    () => (group === 'api' ? { ...kiro, kiro: undefined, baseUrl: 'https://api.example.com' } : null),
+  );
+  const site = await sites.site('selected', 'host');
+  expect(spy).toHaveBeenCalledWith('selected', path.join(cwd, 'selected'));
+  if (group === 'api') expect(site.env.ANTHROPIC_BASE_URL).toBe('https://api.example.com');
+  else expect(site.env.ANTHROPIC_BASE_URL).toBeUndefined();
 });
 
-it('解析异常不启动、不回显原错，结束已准备的账号', () => {
-  const h = runtime(() => { throw new Error('private-detail'); });
-  expect(() => createClaudeRunner(h.deps, route)).toThrow(/^Claude 账号配置不可用$/);
-  expect(h.spawn).not.toHaveBeenCalled();
-  expect(h.finish).toHaveBeenCalledTimes(1);
+it('resolveApi 返回与账号类型不匹配的配置时拒绝启动（ACCOUNT_UNAVAILABLE）', async () => {
+  const { sites } = createSites({ kiro: { method: 'kiroCli' } }, () => ({ ...kiro, kiro: undefined }));
+  await expect(sites.site('selected', 'host')).rejects.toMatchObject({
+    code: 'ACCOUNT_UNAVAILABLE',
+    message: 'Claude 账号配置不可用',
+  } satisfies Partial<EngineFault>);
 });

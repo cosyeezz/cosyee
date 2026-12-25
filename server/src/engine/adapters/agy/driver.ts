@@ -117,7 +117,7 @@ class AgySession extends Session {
 
   private async allow(name: string, args: Json) {
     const active = () => !this.cancelled && !!this.turn;
-    if (!active()) return false;
+    if (!active() || this.spec.ephemeral || this.spec.kind === 'oneshot') return false;
     const verdict = permit(this.bridge, this.spec.kind === 'delegate', name, args, this.opts.delegateAllow);
     if (verdict !== PLAN_MCP_DENIED) return verdict;
     const readOnly = await this.declaredReadOnly(externalTool(name, args)!);

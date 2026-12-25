@@ -6,10 +6,10 @@ import os from 'node:os';
 import path from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { DEFAULT_AUXILIARY_MODELS_CONFIG, type SubagentRoute, type TranslateEvent } from '@cosyee/shared';
+import { createKit } from './engine/host/oneshotTestKit.js';
 import { QuotaMemory } from './delegate/quota.js';
 import { pickAccount, TranslateEngine, type TextRouteStep, type TranslateCreateOptions, type TranslateRun, type TranslateRunner } from './translate/engine.js';
-import { AcpTranslatePools } from './translate/acpRunner.js';
-import { createCodexRunner } from './translate/codexRunner.js';
+import { createEngineTextFactory } from './translate/engineText.js';
 import { TranslateService } from './translate/service.js';
 import { TranslationStore } from './translate/store.js';
 
@@ -231,45 +231,50 @@ describe('翻译额度用尽换号（服务）', () => {
   });
 });
 
-// ---- ACP 运行器：预热探测没结束前不发 prompt（换号后新待命被立刻拿来重试时，并发会话会吞掉结果） ----
-describe('ACP 翻译运行器等预热', () => {
-  it.each([undefined, 0, -1, 1.5])('无有效代次 %s 时两种待命对象均不建进程', generation => {
-    const candidates = () => ['same'];
-    const executionGeneration = () => generation;
-    const cwd = vi.fn(() => os.tmpdir());
-    const pools = new AcpTranslatePools({
-      bin: () => 'codebuddy', candidates, cwd, executionGeneration, accountFor: (_, id) => ({ id, dir: null }),
-    });
-    const prewarm = vi.fn();
-    const run = vi.fn();
+// ---- 新引擎文本工厂：代次拦截、dropIdle、等预热与取消 ----
+describe('新引擎文本运行器等预热与代次', () => {
+  it.each([undefined, 0, -1, 1.5])('无有效代次 %s 时不建会话', async (generation) => {
+    const kit = createKit([
+      { type: 'codebuddy', accounts: [{ id: 'same' }] },
+      { type: 'codex', accounts: [{ id: 'same' }] },
+    ]);
     try {
-      expect(() => pools.create(ROUTE)).toThrow('账号已失效');
-      expect(() => createCodexRunner({
-        backend: () => ({ prewarm, run }), candidates, executionGeneration, cwd,
-      }, { backend: 'codex', group: 'codex', model: null, effort: null })).toThrow('账号已失效');
-      expect(cwd).not.toHaveBeenCalled();
-      expect(prewarm).not.toHaveBeenCalled();
-      expect(run).not.toHaveBeenCalled();
-    } finally { pools.dispose(); }
+      const factory = createEngineTextFactory({
+        registry: () => kit.registry,
+        cwd: os.tmpdir(),
+        candidates: () => ['same'],
+        cliInstalled: () => true,
+        executionGeneration: () => generation,
+        accountKind: () => undefined,
+      });
+      expect(() => factory.create(ROUTE)).toThrow('账号已失效');
+      expect(() => factory.create({ backend: 'codex', group: 'codex', model: null, effort: null })).toThrow('账号已失效');
+      expect(kit.starts).toHaveLength(0);
+    } finally {
+      await kit.dispose();
+    }
   });
 
   it('dropIdle 只退场指定族和账号的失效待命对象，旧引用不重新预热', async () => {
-    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'codex-standby-'));
-    tmpDirs.push(dir);
+    const kit = createKit([{ type: 'codex', accounts: [{ id: 'same' }] }]);
     let generation = 5;
-    const release = vi.fn();
-    const run = vi.fn();
-    const prewarm = vi.fn();
     const made: TranslateRunner[] = [];
+    const base = createEngineTextFactory({
+      registry: () => kit.registry,
+      cwd: os.tmpdir(),
+      candidates: () => ['same'],
+      cliInstalled: () => true,
+      executionGeneration: () => generation,
+      accountKind: () => undefined,
+    });
     const engine = new TranslateEngine({
-      factory: { create(route) {
-        const runner = createCodexRunner({
-          backend: () => ({ hold: () => release, prewarm, run }), candidates: () => ['same'],
-          executionGeneration: () => generation, cwd: () => dir,
-        }, route);
-        made.push(runner);
-        return runner;
-      } },
+      factory: {
+        create(route, opts) {
+          const runner = base.create(route, opts);
+          made.push(runner);
+          return runner;
+        },
+      },
       log: () => {},
     });
     try {
@@ -277,83 +282,61 @@ describe('ACP 翻译运行器等预热', () => {
       const old = made[0]!;
       await old.ready;
       expect(old).toMatchObject({ accountId: 'same', accountFamily: 'codex', accountGeneration: 5 });
-      expect(prewarm).toHaveBeenCalledWith(dir, 'same', 5);
       engine.dropIdle({ family: 'codex', id: 'same' });
+      expect(engine.state().status).toBe('ready');
       generation++;
       engine.dropIdle({ family: 'agy', id: 'same' });
       engine.dropIdle({ family: 'codex', id: 'other' });
-      expect(release).not.toHaveBeenCalled();
+      expect(engine.state().status).toBe('ready');
       engine.dropIdle({ family: 'codex', id: 'same' });
       engine.dropIdle({ family: 'codex', id: 'same' });
-      expect(release).toHaveBeenCalledOnce();
-      await expect(old.run({ text: 'hi', lang: 'zh', signal: new AbortController().signal, onDelta: vi.fn() })).rejects.toThrow('账号已失效');
+      expect(engine.state().status).toBe('off');
+      expect(old.accountCurrent?.()).toBe(false);
+      await expect(old.run({ text: 'hi', lang: 'zh', signal: new AbortController().signal, onDelta: vi.fn() })).rejects.toThrow('已取消');
       expect(made).toHaveLength(1);
-      expect(prewarm).toHaveBeenCalledOnce();
-      expect(run).not.toHaveBeenCalled();
-    } finally { engine.dispose(); }
-  });
-
-  it('retire 只通知指定后端，未使用过的后端不建池', () => {
-    const pools = new AcpTranslatePools({
-      bin: () => null, candidates: () => [], accountFor: () => null, cwd: () => os.tmpdir(),
-    });
-    try {
-      const agy = vi.spyOn(pools.pool('agy'), 'retireAll');
-      const dsh = vi.spyOn(pools.pool('dsh'), 'retireAll');
-      const create = vi.spyOn(pools, 'pool');
-      pools.retire('codebuddy');
-      pools.retire('agy');
-      expect(create).not.toHaveBeenCalled();
-      expect(agy).toHaveBeenCalledOnce();
-      expect(dsh).not.toHaveBeenCalled();
+      expect(kit.prompts).toHaveLength(0);
     } finally {
-      pools.dispose();
+      engine.dispose();
+      await kit.dispose();
     }
   });
 
-  function fakePools(models: () => Promise<unknown>) {
-    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'cosyee-tsw-'));
-    tmpDirs.push(dir);
-    const pools = new AcpTranslatePools({ bin: () => 'codebuddy', candidates: () => ['b'], accountFor: (_b, id) => ({ id, dir: null }), cwd: () => dir });
-    const calls: string[] = [];
-    const fakePool = {
-      hold: () => () => {},
-      models: () => models(),
-      prewarm: () => {},
-      forgetSession: () => {},
-      stopAccount: () => {},
-      run: async () => {
-        calls.push('run');
-        return { response: '译文' };
-      },
-    };
-    (pools as unknown as { pool: () => unknown }).pool = () => fakePool;
-    return { runner: pools.create(ROUTE), calls };
-  }
+  it('预热完成后才发 prompt；等预热时取消直接抛「已取消」，不发 prompt', async () => {
+    const kit = createKit([{ type: 'codebuddy', accounts: [{ id: 'b' }, { id: 'c' }] }]);
+    try {
+      let currentAccount = 'b';
+      const route = { backend: 'codebuddy' as const, group: 'codebuddy' as const, model: null, effort: null };
+      const gate1 = kit.holdNextStart('codebuddy');
+      const factory = createEngineTextFactory({
+        registry: () => kit.registry,
+        cwd: os.tmpdir(),
+        candidates: () => [currentAccount],
+        cliInstalled: () => true,
+        executionGeneration: () => 1,
+        accountKind: () => undefined,
+      });
+      const r1 = factory.create(route);
+      const p1 = r1.run({ lang: 'zh', text: 'hi', signal: new AbortController().signal, onDelta: () => {} });
+      await gate1.entered;
+      expect(kit.prompts).toHaveLength(0);
+      gate1.release();
+      await expect(p1).resolves.toMatchObject({ text: 'ok' });
+      expect(kit.prompts).toHaveLength(1);
+      r1.dispose();
 
-  it('探测完成后才调用 pool.run；探测失败照常跑', async () => {
-    let finish!: () => void;
-    const { runner, calls } = fakePools(() => new Promise<void>((r) => (finish = r)));
-    const p = runner.run({ lang: 'zh', text: 'hi', signal: new AbortController().signal, onDelta: () => {} });
-    await new Promise((r) => setTimeout(r, 10));
-    expect(calls).toEqual([]);
-    finish();
-    await expect(p).resolves.toMatchObject({ text: '译文' });
-    expect(calls).toEqual(['run']);
-    runner.dispose();
-
-    const bad = fakePools(() => Promise.reject(new Error('probe failed')));
-    await expect(bad.runner.run({ lang: 'zh', text: 'hi', signal: new AbortController().signal, onDelta: () => {} })).resolves.toMatchObject({ text: '译文' });
-    bad.runner.dispose();
-  });
-
-  it('等预热时取消：直接抛「已取消」，不发 prompt', async () => {
-    const { runner, calls } = fakePools(() => new Promise<void>(() => {}));
-    const ac = new AbortController();
-    const p = runner.run({ lang: 'zh', text: 'hi', signal: ac.signal, onDelta: () => {} });
-    ac.abort();
-    await expect(p).rejects.toThrow('已取消');
-    expect(calls).toEqual([]);
-    runner.dispose();
+      currentAccount = 'c';
+      const gate2 = kit.holdNextStart('codebuddy');
+      const r2 = factory.create(route);
+      const ac = new AbortController();
+      const p2 = r2.run({ lang: 'zh', text: 'hi', signal: ac.signal, onDelta: () => {} });
+      await gate2.entered;
+      ac.abort();
+      gate2.release();
+      await expect(p2).rejects.toThrow('已取消');
+      expect(kit.prompts).toHaveLength(1);
+      r2.dispose();
+    } finally {
+      await kit.dispose();
+    }
   });
 });

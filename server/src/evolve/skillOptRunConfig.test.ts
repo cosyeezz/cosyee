@@ -1,13 +1,12 @@
-import { EventEmitter } from 'node:events';
 import fs from 'node:fs';
 import http from 'node:http';
 import type { AddressInfo } from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
-import { PassThrough } from 'node:stream';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, onTestFinished } from 'vitest';
+import { createKit } from '../engine/host/oneshotTestKit.js';
 import { createHandler, type HttpDeps } from '../http.js';
-import { buildClaudeTranslateArgs, createClaudeRunner, type ClaudeTranslateDeps } from '../translate/claudeRunner.js';
+import { createEngineTextFactory } from '../translate/engineText.js';
 import { StateStore } from '../workspaces.js';
 import { TestStores } from '../../test-setup/state-stores.js';
 import { createClaudeOneShot, type ClaudeOneShotDeps } from './triggerEval.js';
@@ -28,76 +27,53 @@ afterEach(async () => {
 });
 
 describe('触发评估 createClaudeOneShot 与 effort 透传', () => {
-  it('buildClaudeTranslateArgs 仅在指定 effort 时附加 --effort', () => {
-    const withoutEffort = buildClaudeTranslateArgs({ model: 'haiku', settingsFile: null, claudePath: 'claude' });
-    expect(withoutEffort).not.toContain('--effort');
-
-    const withEffort = buildClaudeTranslateArgs({ model: 'opus', effort: 'high', settingsFile: null, claudePath: 'claude' });
-    const idx = withEffort.indexOf('--effort');
-    expect(idx).toBeGreaterThan(-1);
-    expect(withEffort[idx + 1]).toBe('high');
-  });
-
-  function fakeDeps(dir: string, spawned: { args: string[] }[], prepared: string[], candidatesFor: (group: string) => string[]): ClaudeOneShotDeps {
-    const fakeSpawn = ((_cmd: string, args: string[]) => {
-      spawned.push({ args: [...args] });
-      const proc = new EventEmitter() as unknown as ReturnType<NonNullable<ClaudeTranslateDeps['spawn']>>;
-      const stdin = new PassThrough();
-      const stdout = new PassThrough();
-      const stderr = new PassThrough();
-      Object.assign(proc, { stdin, stdout, stderr, pid: 12345 });
-      queueMicrotask(() => proc.emit('spawn'));
-      stdin.once('data', () => {
-        stdout.write(`${JSON.stringify({ type: 'result', result: '{"skill":null}' })}\n`);
-        proc.emit('close', 0, null);
+  function fakeDeps(dir: string, candidatesFor: (group: string) => string[]) {
+    const kit = createKit([{ type: 'claude', accounts: [{ id: 'main01' }, { id: 'other1' }, { id: 'target01' }, { id: 'api01' }] }]);
+    onTestFinished(() => kit.dispose());
+    for (const id of ['main01', 'other1', 'target01', 'api01']) {
+      kit.plan('claude', id, (ctx) => {
+        ctx.assistant('{"skill":null}');
+        ctx.ok('{"skill":null}');
       });
-      return proc;
-    }) as NonNullable<ClaudeTranslateDeps['spawn']>;
-
-    const deps: ClaudeTranslateDeps = {
-      claudePath: () => 'claude',
-      candidates: (r) => candidatesFor(r.group),
-      prepare: (id) => {
-        prepared.push(id);
-        return { id, dir, mainDir: dir };
-      },
-      cwd: () => dir,
-      spawn: fakeSpawn,
-      kill: () => {},
-    };
-    return { candidates: deps.candidates, factory: { create: (route, opts) => createClaudeRunner(deps, route, opts) } };
+    }
+    const candidates: ClaudeOneShotDeps['candidates'] = (r) => candidatesFor(r.group);
+    const factory = createEngineTextFactory({
+      registry: () => kit.registry,
+      cwd: dir,
+      candidates,
+      cliInstalled: () => true,
+      executionGeneration: () => 1,
+      accountKind: () => undefined,
+    });
+    return { kit, deps: { candidates, factory } satisfies ClaudeOneShotDeps };
   }
 
-  it('按 claude → api → kiro 自动选号，使用指定模型；claude 无号时落到 api', async () => {
+  it('按 claude → api → kiro 自动选号，使用指定模型且默认不传 effort；claude 无号时落到 api', async () => {
     const dir = mkTmp();
-    const spawned: { args: string[] }[] = [];
-    const prepared: string[] = [];
-    const deps = fakeDeps(dir, spawned, prepared, (group) => (group === 'api' ? ['other1', 'target01'] : []));
+    const { kit, deps } = fakeDeps(dir, (group) => (group === 'api' ? ['other1', 'target01'] : []));
 
     const oneShot = createClaudeOneShot(deps, 'haiku');
     const out = await oneShot('sys', 'user', new AbortController().signal);
     expect(out).toBe('{"skill":null}');
-    expect(prepared).toEqual(['other1']);
-    expect(spawned).toHaveLength(1);
-    expect(spawned[0]!.args).toContain('--model');
-    expect(spawned[0]!.args[spawned[0]!.args.indexOf('--model') + 1]).toBe('haiku');
-    expect(spawned[0]!.args).not.toContain('--effort');
+    expect(kit.starts).toHaveLength(1);
+    expect(kit.starts[0]!.accountId).toBe('other1');
+    expect(kit.starts[0]!.model).toBe('haiku');
+    expect(kit.starts[0]!.spec.effort).toBeUndefined();
+    expect(kit.starts[0]!.spec.systemPrompt).toBe('sys');
   });
 
   it('claude 组有账号时优先用 claude 组，不碰 api 组', async () => {
     const dir = mkTmp();
-    const spawned: { args: string[] }[] = [];
-    const prepared: string[] = [];
-    const deps = fakeDeps(dir, spawned, prepared, (group) => (group === 'claude' ? ['main01'] : ['api01']));
+    const { kit, deps } = fakeDeps(dir, (group) => (group === 'claude' ? ['main01'] : ['api01']));
 
     const oneShot = createClaudeOneShot(deps);
     await oneShot('sys', 'user', new AbortController().signal);
-    expect(prepared).toEqual(['main01']);
+    expect(kit.starts.map(s => s.accountId)).toEqual(['main01']);
   });
 
   it('全部组都没有可用账号时报错', async () => {
     const dir = mkTmp();
-    const deps = fakeDeps(dir, [], [], () => []);
+    const { deps } = fakeDeps(dir, () => []);
     const oneShot = createClaudeOneShot(deps, 'haiku');
     await expect(oneShot('sys', 'user', new AbortController().signal)).rejects.toThrow(/没有可用的 Claude/);
   });
