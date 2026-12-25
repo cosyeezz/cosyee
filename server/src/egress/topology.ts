@@ -308,10 +308,13 @@ export class TopologyService {
     for (const m of members) {
       m.namespaceId = this.bindingsByKey.get(key(m.member)) ?? null;
       if (account(m.member)) m.active = counts.get(key(m.member)) ?? 0;
+      // 不能运行时一切修改都被拒绝，不给解除入口
+      if (this.o.blocked !== undefined) delete m.unbindOnly;
     }
     const c = this.config;
     return {
-      machine: this.o.machine, hostName: hostname(), version: c.version, ...(this.o.readOnly ? { readOnly: true } : {}), vm, members,
+      machine: this.o.machine, hostName: hostname(), version: c.version, ...(this.o.readOnly ? { readOnly: true } : {}),
+      ...(this.o.blocked !== undefined ? { blocked: this.o.blocked } : {}), vm, members,
       namespaces: c.namespaces.map(n => this.network.view(n.id)),
       nodes: c.nodes.map(n => this.tests.get(n.id) ?? publicNode(n)),
       subscriptions: c.subscriptions.map(publicSubscription),

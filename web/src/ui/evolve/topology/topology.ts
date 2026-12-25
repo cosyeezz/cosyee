@@ -53,7 +53,7 @@ function message(error: unknown) {
 }
 
 export function namespaceName(view: TopologyView, id: string | null) {
-  if (id === null) return view.readOnly ? '本机网络' : '没选网络';
+  if (id === null) return view.readOnly && !view.blocked ? '本机网络' : '没选网络';
   if (id === DIRECT_NAMESPACE_ID) return '直连';
   return view.namespaces.find(n => n.id === id)?.name ?? '未知分组';
 }

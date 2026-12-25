@@ -1236,6 +1236,22 @@ describe('配置页', () => {
     expect(buttonExact('安装', q('#dialog'))).toBeTruthy();
   });
 
+  it('虚拟机模式没启动成功时写真实原因，不说成本机模式，也不给必然失败的操作', async () => {
+    const problem = '虚拟机打不开：仅允许专用引擎发行版';
+    const view = makeView({ readOnly: true, blocked: problem, vm: { kind: 'none', state: 'unsupported', reason: problem } });
+    view.nodes = [];
+    view.members = view.members.map(m => ({ ...m, locked: problem }));
+    await mountConfig(true, view);
+    const text = q('.ntc-body').textContent!;
+    expect(text).toContain(`这次不能运行：${problem}`);
+    expect(text).not.toMatch(/本机模式|走本机网络|先添加一个节点/);
+    expect(row('account:codex:a1').textContent).toContain('不能联网');
+    expect(row('account:claude:a2').textContent).toContain('不能联网');
+    expect(qa<HTMLButtonElement>('.ntc-select').every(b => b.disabled)).toBe(true);
+    expect(qa('[data-member] [aria-label$="更多操作"]')).toHaveLength(0);
+    expect(q('.nt-canvas').textContent).not.toMatch(/本机模式|走本机网络|切换到虚拟机模式/);
+  });
+
   it('还不支持的账号排在最后，写明原因，没有选择框', async () => {
     const view = makeView();
     view.members = view.members.map(m => (m.label === '工作号'

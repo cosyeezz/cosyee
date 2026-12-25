@@ -117,6 +117,8 @@ export interface TopologyView {
   version: number;
   /** 本机模式：可以安装虚拟机、管理节点和订阅、测速、解除绑定，不能把成员放进 Namespace */
   readOnly?: boolean;
+  /** 这次不能运行的原因（虚拟机打不开、被另一个 Cosyee 占用）；有值时 readOnly 也为真，只能查看，所有账号都不能联网 */
+  blocked?: string;
   vm: EngineVmStatus;
   namespaces: TopologyNamespace[];
   nodes: TopologyNode[];

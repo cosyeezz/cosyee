@@ -536,7 +536,7 @@ export function NetworkTopology({ active, focusMember }: {
     const id = wire ? source.dataset.nsId : source.dataset.memberKey;
     if (!id) return;
     const info = wire ? undefined : current.members.find(item => topologyMemberKey(item.member) === id);
-    const blocked = current.readOnly ? '本机模式下不能换分组'
+    const blocked = current.blocked ? '这次不能运行，不能换分组' : current.readOnly ? '本机模式下不能换分组'
       : info?.locked ? `${info.label}不能移动：${plainText(info.locked)}` : undefined;
     dragRef.current = { source, pointer: e.pointerId, kind: wire ? 'wire' : 'account', id, blocked, x: e.clientX, y: e.clientY, started: false, dirty: false };
   };
@@ -660,7 +660,7 @@ export function NetworkTopology({ active, focusMember }: {
     if (!layout || !view) return null;
     const waiting = view.members.filter(info => info.namespaceId === null && !info.unsupported).length;
     const directBad = view.namespaces.find(ns => ns.kind === 'direct' && (ns.state === 'blocked' || ns.state === 'fault'));
-    const note = native ? (readOnly ? '直接走本机网络' : directBad ? plainText(directBad.reason ?? '直连已断网')
+    const note = view.blocked ? '这次不能运行，不能联网' : native ? (readOnly ? '直接走本机网络' : directBad ? plainText(directBad.reason ?? '直连已断网')
       : waiting ? `${waiting} 个还没选网络` : '')
       : readOnly ? '本机模式下不生效'
         : view.vm.state !== 'running' ? '虚拟机没有运行，暂时不能联网' : '';
@@ -967,7 +967,7 @@ export function NetworkTopology({ active, focusMember }: {
                 {layout.groups.map(renderGroup)}
                 {!layout.groups.length && (
                   <div className="blank nt-slot is-text nt-first" style={boxStyle(layout.ax, layout.proxyY + layout.head, layout.fw - 2 * layout.ax, 96)}>
-                    <span>{readOnly ? '切换到虚拟机模式后，可以在这里给账号分组、选节点。' : '还没有分组。新建一个并选好节点，放进去的账号就从这个节点联网。'}</span>
+                    <span>{view.blocked ? plainText(view.blocked) : readOnly ? '切换到虚拟机模式后，可以在这里给账号分组、选节点。' : '还没有分组。新建一个并选好节点，放进去的账号就从这个节点联网。'}</span>
                     {!readOnly && <Button id="create" onClick={e => openEditor({ kind: 'namespace.create' }, e.currentTarget)}><Icon name="plus" size={14} />新建分组</Button>}
                   </div>
                 )}

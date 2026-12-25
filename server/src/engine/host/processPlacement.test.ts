@@ -192,7 +192,8 @@ it('虚拟机名写错时照常返回，网络配置仍可查看', async () => {
   try {
     const { problem, placement } = await openPlacementOrBlocked(root, 'wsl2');
     expect(problem).toMatch(/^虚拟机打不开/);
-    expect((await placement.topology!.view()).vm).toMatchObject({ state: 'unsupported', reason: problem });
+    // 页面靠 blocked 区分“不能运行”和“本机模式”
+    expect(await placement.topology!.view()).toMatchObject({ readOnly: true, blocked: problem, vm: { state: 'unsupported', reason: problem } });
     expect((await tryHost(placement.routing.bindings)).calls).toBe(0);
     await placement.close();
   } finally {
