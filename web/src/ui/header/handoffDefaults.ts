@@ -5,7 +5,8 @@ import { fitEffortForModel } from '@cosyee/shared';
 import { modelAvailable } from '../../app/useDraftModelMemory';
 import { defaultModelConfig } from './SwitchAccountDialog';
 import { NO_MODEL_SOURCE } from './modelPick';
-import { codexModelEfforts, fitCodexEffort } from '../../core/effort';
+import { codexModelEfforts, fitCodexEffort, followsModelEffort } from '../../core/effort';
+import { ENGINE_NAME } from '../../core/engineNames';
 import type { ModelSource } from '../../app/useDraftModelMemory';
 
 /**
@@ -14,7 +15,7 @@ import type { ModelSource } from '../../app/useDraftModelMemory';
  */
 export function handoffDefaults(args: {
   from: string;
-  /** 原会话引擎（Codex 的默认强度与其它引擎不同） */
+  /** 原会话引擎（各引擎的默认强度不同） */
   engine?: SessionConfig['engine'];
   pref?: HandoffPref | null;
   /** 会话当前的模型 / 思考程度；缺失时退回原账号的默认模型 */
@@ -40,7 +41,7 @@ export function handoffDefaults(args: {
   const own = defaultModelConfig(from, memory, defaults, src, engine);
   let model = session?.model || own.model;
   let effort = session?.model ? session.effort ?? own.effort : own.effort;
-  if (engine === 'codex') {
+  if (followsModelEffort(engine)) {
     effort = fitCodexEffort(effort as SessionConfig['effort'], codexModelEfforts(model, src.list));
   }
   if (engine === 'pi' && session?.model) {
@@ -70,8 +71,6 @@ export function resetHandoffChoices(args: Parameters<typeof handoffDefaults>[0])
 }
 
 type Engine = NonNullable<HandoffChoice['engine']>;
-const ENGINE_NAME: Record<Engine, string> = { claude: 'Claude', agy: 'Agy', pi: 'Pi', codex: 'Codex',
-  codebuddy: 'CodeBuddy', dsh: 'DeepSeek Harness', kirocli: 'Kiro CLI' };
 
 /** 一组选择的简短文字：「账号·模型」；engine 给了（跨类型的新会话）时前面加类型名「Agy 账号·模型」 */
 export function choiceText(

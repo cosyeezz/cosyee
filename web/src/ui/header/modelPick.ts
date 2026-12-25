@@ -6,7 +6,7 @@ import {
   type ModelEffortOption, type SessionConfig,
 } from '@cosyee/shared';
 import type { ModelSource } from '../../app/useDraftModelMemory';
-import { codexDefaultEffortLabel, codexEfforts, codexModelEfforts, effortLabel, fitCodexEffort } from '../../core/effort';
+import { codexDefaultEffortLabel, codexEfforts, codexModelEfforts, effortLabel, fitCodexEffort, followsModelEffort } from '../../core/effort';
 
 /** 还没读到模型列表（或没有该账号的来源）时按内置模型表 */
 export const NO_MODEL_SOURCE: ModelSource = { list: null, map: null };
@@ -95,9 +95,9 @@ function claudeEffortOptions(model: string, src: ModelSource): EffortSelectOptio
   return options;
 }
 
-/** 思考程度下拉的选项：所选模型支持的档位（Codex 按模型实际档位 + 默认项，不补档；Pi 按服务端返回顺序与描述，含禁用未支持项） */
+/** 思考程度下拉的选项：所选模型支持的档位（Codex、CodeBuddy、DeepSeek Harness、Kiro 按模型实际档位 + 默认项，不补档；Pi 按服务端返回顺序与描述，含禁用未支持项） */
 export function effortOptionList(model: string, src: ModelSource, engine?: SessionConfig['engine']): EffortSelectOption[] {
-  if (engine === 'codex') {
+  if (followsModelEffort(engine)) {
     const m = src.list?.find((x) => x.value === model);
     const levels = codexEfforts(m?.efforts);
     if (!levels.length) return [] as { id: string; label: string }[];
@@ -116,7 +116,7 @@ export function effortOptionList(model: string, src: ModelSource, engine?: Sessi
 
 /** 换模型后思考程度收敛到新模型支持的档位（非 Claude 只使用模型元数据，不伪造支持） */
 export function clampEffortFor(effort: Effort, model: string, src: ModelSource, engine?: SessionConfig['engine']): Effort {
-  if (engine === 'codex') return fitCodexEffort(effort, codexModelEfforts(model, src.list));
+  if (followsModelEffort(engine)) return fitCodexEffort(effort, codexModelEfforts(model, src.list));
   if (piEngine(engine)) {
     const m = src.list?.find((x) => x.value === model);
     return (m ? fitEffortForModel(effort, m, undefined, 'none') : normalizeEffortId(effort)) as Effort;

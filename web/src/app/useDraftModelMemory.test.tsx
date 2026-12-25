@@ -250,6 +250,16 @@ describe('useDraftModelMemory', () => {
     expect(h.config()).toMatchObject({ engine: 'pi', model: 'b', effort: 'high' });
   });
 
+  it.each(['codebuddy', 'dsh', 'kirocli'] as const)('%s 没有记忆时取引擎标出的默认模型，强度跟随模型', (engine) => {
+    const list: ModelListItem[] = [
+      { value: 'a', displayName: 'A', efforts: ['low', 'high'] },
+      { value: 'b', displayName: 'B', efforts: [], isDefault: true },
+    ];
+    const h = mount({ model: 'opus', effort: 'max' }, base);
+    h.rerender({ ...base, engine, list });
+    expect(h.config()).toMatchObject({ engine, model: 'b', effort: 'default' });
+  });
+
   it('草稿切到有记忆的账号时选回记忆；切回没有记忆的账号时当前模型不合法则回落', () => {
     const h = mount({ model: 'opus', effort: 'high' }, base);
     expect(h.config()).toEqual({ model: 'opus', effort: 'high' });

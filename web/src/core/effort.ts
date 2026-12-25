@@ -1,8 +1,16 @@
 // 思考强度文案与 Codex 档位适配（纯函数）：主菜单、委派菜单、会话设置共用。
 // Claude 的 EFFORTS 保持原定义（含推荐徽标 / 提示）；Codex 只按模型实际返回的档位取交集，不补档、不伪造选项。
-import { CODEX_EFFORTS, EFFORTS, type DelegateEffort, type Effort } from '@cosyee/shared';
+import { CODEX_EFFORTS, defaultMainEffort, EFFORTS, isMainEngineId, type DelegateEffort, type Effort } from '@cosyee/shared';
 
-/** Codex 主会话「跟随模型默认」的占位值（委派仍是 null） */
+/** 强度可以是「跟随模型默认」，且只按模型真实返回的档位取值的主代理：Codex、CodeBuddy、DeepSeek Harness、Kiro */
+export function followsModelEffort(engine: string | null | undefined): boolean {
+  return engine === 'codex' || (isMainEngineId(engine) && defaultMainEffort(engine) === 'default');
+}
+
+/** 还没选模型时的强度 */
+export const initialEffort = (engine: string | null | undefined): Effort => (followsModelEffort(engine) ? 'default' : 'medium');
+
+/** 主会话「跟随模型默认」的占位值（委派仍是 null） */
 export const CODEX_DEFAULT_EFFORT = 'default' as const;
 /** 两处菜单里「持续」的说明小字 */
 export const PERSISTENT_EFFORT_NOTE = '适合长时间任务';

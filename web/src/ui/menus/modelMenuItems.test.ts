@@ -37,6 +37,17 @@ describe('buildModelMenu', () => {
     expect(find(itemsQ, 'effort').submenu!.map((e) => e.key)).toEqual(['hint', 'e:low', 'e:max']);
   });
 
+  it.each(['codebuddy', 'dsh', 'kirocli'] as const)('%s：列表没到时写加载中；模型没有档位就不显示强度，有档位时多一项默认', (engine) => {
+    const own = { ...cfg, engine, model: 'a', effort: 'default' as const };
+    expect(buildModelMenu(own, vi.fn(), true, {})).toEqual([expect.objectContaining({ kind: 'text', text: '正在加载模型…' })]);
+    const list = engineModels({ models: [{ id: 'a', name: 'A' }, { id: 'b', name: 'B', efforts: ['low', 'high'] }] }, engine)!;
+    expect(find(buildModelMenu(own, vi.fn(), true, { list }), 'effort')).toBeUndefined();
+    expect(modelSummary(own, { list })).toBe('A');
+    const keys = find(buildModelMenu({ ...own, model: 'b' }, vi.fn(), true, { list }), 'effort').submenu!.map((e) => e.key);
+    expect(keys).toEqual(expect.arrayContaining(['e:default', 'e:low', 'e:high']));
+    expect(modelSummary({ ...own, model: 'b' }, { list })).toBe('B · 默认');
+  });
+
   it('engineModels：缺失/空列表区分，Pi 保留顺序与元数据并归一 off→none，非 Pi 保持旧过滤', () => {
     expect(engineModels(undefined, 'pi')).toBeUndefined();
     expect(engineModels({ models: [] }, 'pi')).toEqual([]);

@@ -9,7 +9,7 @@ import {
   menuModelLabel, menuModels, modelEffortOptions, normalizeEffortId, normalizeEffortList, validDefaultEffort,
 } from '@cosyee/shared';
 import {
-  codexDefaultEffortNote, codexEfforts, effortLabel, fitCodexEffort, PERSISTENT_EFFORT_NOTE,
+  codexDefaultEffortNote, codexEfforts, effortLabel, fitCodexEffort, followsModelEffort, PERSISTENT_EFFORT_NOTE,
 } from '../../core/effort';
 import type { MenuEntry } from './Menu';
 
@@ -28,7 +28,7 @@ const distinctHint = (text: string | undefined, label: string): string | undefin
 
 /** 触发按钮上的强度文字；当前模型不支持强度时为 null */
 export function effortSummary(config: SessionConfig, ctx: ModelMenuCtx = {}): string | null {
-  if (config.engine === 'codex') {
+  if (followsModelEffort(config.engine)) {
     if (!ctx.list?.length) return null;
     const model = ctx.list?.find((m) => m.value === config.model);
     if (model?.efforts) {
@@ -78,7 +78,7 @@ export function modelSummary(config: SessionConfig, ctx: ModelMenuCtx = {}): str
 
 /** 换模型：强度不在新模型支持范围内时落到最接近的档位 */
 function withModel(config: SessionConfig, id: string, ctx: ModelMenuCtx): SessionConfig {
-  if (config.engine === 'codex') {
+  if (followsModelEffort(config.engine)) {
     const raw = ctx.list?.find((m) => m.value === id)?.efforts;
     return { ...config, model: id, effort: fitCodexEffort(config.effort, raw) };
   }
@@ -174,7 +174,8 @@ export function buildModelMenu(
   const { primary, more, moreLabel } = choices(config, ctx);
   const foreign = config.engine && config.engine !== 'claude';
   const pi = config.engine === 'pi';
-  const codex = config.engine === 'codex';
+  /** 强度可跟随模型默认（Codex 等） */
+  const codex = followsModelEffort(config.engine);
   if (foreign) showUltracode = false;
   const pick = (id: string) => () => onChange(withModel(config, id, ctx));
   // 会话里的 id 可能是全名 / 带日期后缀，归一到列表里的那一项再勾选
@@ -208,7 +209,7 @@ export function buildModelMenu(
   // 映射过的别名（有 target）排在前面，和后面的自定义条目之间加一条分隔线
   const moreItems = more.flatMap((m, i): MenuEntry[] =>
     i > 0 && more[i - 1]!.target && !m.target ? [{ kind: 'sep', key: 'sep-more' }, item(m, false)] : [item(m, false)]);
-  // Codex：只有模型真实返回的档位（按固定顺序），不显示 Claude 的「中等（推荐）」，另加「默认」项
+  // Codex 等：只有模型真实返回的档位（按固定顺序），不显示 Claude 的「中等（推荐）」，另加「默认」项
   const codexLevels = codex ? codexEfforts(currentModel?.efforts) : [];
   const codexCurrent = codex && (config.effort === 'default' || !codexLevels.includes(config.effort as Effort))
     ? 'default'
@@ -308,6 +309,7 @@ export function buildModelMenu(
     if (!Array.isArray(ctx.list)) return [{ kind: 'text', key: 'loading', text: '正在加载模型…' }, ...rest];
     if (!primary.length) return [{ kind: 'text', key: 'empty', text: '该账号暂无可用模型' }, ...rest];
   } else if (foreign && !primary.length) {
+    if (codex && config.engine !== 'codex' && !Array.isArray(ctx.list)) return [{ kind: 'text', key: 'loading', text: '正在加载模型…' }, ...rest];
     return [{ kind: 'text', key: 'empty', text: '该账号暂无可用模型' }, ...rest];
   }
   const missing: MenuEntry[] = currentMissing

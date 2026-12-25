@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import type { CapabilityOverview } from '@cosyee/shared';
+import { isMainEngineId, type CapabilityOverview } from '@cosyee/shared';
 import { capabilityClient, isVaultLockedError, type CapabilityClient } from '../../core/api';
+import { ENGINE_NAME } from '../../core/engineNames';
 import { defaultVaultMemoClient } from '../../core/vault/memoClient';
 import { UnlockDialog } from '../vault/memo/UnlockDialog';
 import { Button } from '../kit/Button';
@@ -110,7 +111,7 @@ export function CapabilityCenter({session,workspace,engine,onClose,onChange}:Pro
   };
   // Every action is scoped to this mounted session. Reads and tests never submit a configuration.
   return <>
-    <Dialog title={'能力管理 · '+engine} label="能力管理" size="xl" dismiss="form" className="cap-center"
+    <Dialog title={'能力管理 · '+(isMainEngineId(engine)?ENGINE_NAME[engine]:engine)} label="能力管理" size="xl" dismiss="form" className="cap-center"
       busy={writing} onClose={onClose} guard={dirty ? {text:'放弃未保存的更改？',keep:'继续编辑',discard:'放弃更改'}:null}>
       <div className="cap-stack cap-body">
         <div className="cap-row cap-nav">

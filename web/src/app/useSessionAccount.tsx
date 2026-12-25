@@ -1,10 +1,11 @@
 // 会话绑定账号的前端接线：会话行「切换账号」与标题栏账号按钮打开的确认框、对话末尾的等待提示条、
 // 「交给新会话」框与停止提示条上的交接操作、会话详情的账号轨迹。组件本身不访问后端，都在这里调 api。
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react';
-import { handoffPrefKey, isUnfinishedDelegate, menuModelLabel, recacheCost, type AccountList, type HandoffPrefs, type PriceTable, type SessionAccountUsageSegment, type SessionConfig, type SessionSummary, type StopInfo } from '@cosyee/shared';
+import { handoffPrefKey, isUnfinishedDelegate, MAIN_ENGINE_IDS, menuModelLabel, recacheCost, type AccountList, type HandoffPrefs, type PriceTable, type SessionAccountUsageSegment, type SessionConfig, type SessionSummary, type StopInfo } from '@cosyee/shared';
 import { engineModels, type EngineAccountList, type EngineAccountLists } from './useEngineData';
 import { accountStore } from '../core/accounts';
 import { api, type EngineId } from '../core/api';
+import { initialEffort } from '../core/effort';
 import { entryTitle, claudeUsable } from '../ui/sidebar/accountParts';
 import type { RowAccountMenu } from '../ui/sidebar/SessionRowMenu';
 import type { HeaderAccountMark } from '../ui/header/SessionHeader';
@@ -12,7 +13,7 @@ import type { PlanAccountMenu } from '../ui/prompt/PromptPanel';
 import type { DraftAccountMenu } from '../ui/composer/DraftAccountPicker';
 import { SwitchAccountDialog, defaultModelConfig, type AccountModelSource } from '../ui/header/SwitchAccountDialog';
 import { HandoffDialog, type HandoffAccountOption, type HandoffTargetSource } from '../ui/header/HandoffDialog';
-import { ENGINE_ITEMS, type EngineCatalog } from '../ui/composer/DraftEnginePicker';
+import type { EngineCatalog } from '../ui/composer/DraftEnginePicker';
 import { handoffSummaryText, resetHandoffChoices } from '../ui/header/handoffDefaults';
 import { modelOptionList, NO_MODEL_SOURCE } from '../ui/header/modelPick';
 import { AccountSwitchNotice } from '../ui/flow/AccountSwitchNotice';
@@ -38,8 +39,8 @@ function quotaOf(data: EngineAccountList | null | undefined, id: string) {
 }
 
 const FALLBACK_DEFAULTS: SessionConfig = { model: 'sonnet', effort: 'medium' };
-/** 非 Claude 引擎未选模型时的默认配置：Codex 跟随模型默认，其它引擎沿用 medium */
-const engineEmptyDefaults = (e: EngineId): SessionConfig => ({ model: '', effort: e === 'codex' ? 'default' : 'medium' });
+/** 非 Claude 引擎未选模型时的默认配置 */
+const engineEmptyDefaults = (e: EngineId): SessionConfig => ({ model: '', effort: initialEffort(e) });
 
 export interface UseSessionAccountArgs {
   engine?: EngineId;
@@ -297,7 +298,8 @@ export function useSessionAccount({ engine = 'claude', accounts, engineAccounts,
     }
     // 额度更新不影响目录，移除、停用、重登或更换 Pi 提供方时只清理对应账号。
     const stale: string[] = [];
-    for (const e of ['agy', 'codex', 'pi'] as const) {
+    for (const e of MAIN_ENGINE_IDS) {
+      if (e === 'claude') continue;
       if (previous[e] === lists[e]) continue;
       previous[e]?.modelKeys?.forEach((version, id) => {
         if (version === lists[e]?.modelKeys?.get(id)) return;
@@ -642,7 +644,7 @@ export function useSessionAccount({ engine = 'claude', accounts, engineAccounts,
       const sameAccount = handoffEngine === engine && from === curAccount;
       const memory = native ? byAccount(handoffEngine, handoffAccounts ?? null, engineConfigs) : accountConfigs;
       if (native && sameAccount && config?.model && memory && !memory[from]) memory[from] = config;
-      const targets = Object.fromEntries(ENGINE_ITEMS.filter(x => x.value !== handoffEngine).map(x => [x.value, targetSource(x.value)]));
+      const targets = Object.fromEntries(MAIN_ENGINE_IDS.filter(e => e !== handoffEngine).map(e => [e, targetSource(e)]));
       handoffNode = (
         <HandoffDialog
           key={`${s.id}:${handoff.mode}`}

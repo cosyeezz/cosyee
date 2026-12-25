@@ -5,6 +5,7 @@ import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { REQUIRED_CAPS, type EngineDescriptor, type EngineSessionView } from '@cosyee/shared';
 import { DraftEnginePicker } from '../ui/composer/DraftEnginePicker';
 import { EngineResources, EngineSessionPanel } from './EngineSessionPanel';
+import { openSelect } from '../ui/kit/selectTestUtils';
 import { useEngineCatalog, useEngineSession } from './queries';
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
@@ -32,7 +33,15 @@ beforeEach(() => {
 });
 afterEach(() => { act(() => root.unmount()); host.remove(); vi.unstubAllGlobals(); });
 const render = (node: ReactNode) => act(async () => root.render(node));
+const trigger = () => host.querySelector<HTMLElement>('[aria-label="会话引擎"]')!;
 const items = () => [...host.querySelectorAll<HTMLButtonElement>('.ui-seg__item')];
+/** 打开下拉，返回各项的文字（名称与原因）和是否禁用 */
+const options = async () => {
+  await openSelect(trigger());
+  return [...document.querySelectorAll<HTMLElement>('[role="option"]')]
+    .map((el) => [el.textContent, el.getAttribute('aria-disabled') === 'true']);
+};
+const LOCKED = [['CodeBuddy需要先开启新引擎', true], ['DeepSeek Harness需要先开启新引擎', true], ['Kiro CLI需要先开启新引擎', true]];
 
 function Surface({ on, showMcp }: { on: boolean; showMcp?: boolean }) {
   const catalog = useEngineCatalog(on);
@@ -44,13 +53,14 @@ function Surface({ on, showMcp }: { on: boolean; showMcp?: boolean }) {
   </>;
 }
 
-it('新引擎关闭时不发请求，选择器与原来一致', async () => {
+it('新引擎关闭时不发请求；原有四种可选，只有新引擎能启动的三种写明原因', async () => {
   await render(<DraftEnginePicker value="claude" onChange={() => {}} />);
-  const original = host.innerHTML;
-  await render(<><DraftEnginePicker value="claude" onChange={() => {}} /></>);
-  expect(host.innerHTML).toBe(original);
+  const alone = await options();
+  expect(alone).toEqual([['Claude', false], ['Agy', false], ['Codex', false], ['Pi', false], ...LOCKED]);
+  act(() => root.unmount());
+  root = createRoot(host);
   await render(<Surface on={false} />);
-  expect(host.querySelector('.ui-seg')!.outerHTML).toBe(original);
+  expect(await options()).toEqual(alone);
   expect(host.querySelector('.engine-session')).toBeNull();
   expect(http).not.toHaveBeenCalled();
 });
@@ -59,7 +69,7 @@ it('旧服务端的目录格式按没有目录处理，会话 404 时隐藏，�
   http.mockImplementation(async (url) => url === '/api/engines?v=2'
     ? Response.json({ claude: { available: false } }) : new Response(null, { status: 404 }));
   await render(<Surface on />);
-  expect(items().every((item) => !item.disabled)).toBe(true);
+  expect(await options()).toEqual([['Claude', false], ['Agy', false], ['Codex', false], ['Pi', false], ...LOCKED]);
   expect(host.querySelector('.engine-session')).toBeNull();
   http.mockImplementation(async () => Response.json(view));
   await act(async () => host.querySelector<HTMLElement>('#reload')!.click());
@@ -123,20 +133,23 @@ it('不可用的引擎禁用并说明原因，目录外的保持可选，当前�
   const change = vi.fn();
   const engines = [descriptor('claude', { cliVersion: '1.2.3' }), descriptor('pi', { available: false, reason: '未安装' }), descriptor('codex')];
   await render(<DraftEnginePicker value="claude" onChange={change} engines={engines} />);
-  expect(items().map((item) => [item.textContent, item.disabled])).toEqual([
-    ['Claude', false], ['Agy', false], ['Pi', true], ['Codex', false],
+  expect(await options()).toEqual([
+    ['Claude', false], ['Agy', false], ['Codex', false], ['Pi未安装', true],
+    ['CodeBuddy当前服务不支持', true], ['DeepSeek Harness当前服务不支持', true], ['Kiro CLI当前服务不支持', true],
   ]);
-  expect([...host.querySelectorAll('[title]')].map((el) => el.getAttribute('title'))).toEqual(['Claude 1.2.3', '未安装', 'Codex 版本待检查']);
+  act(() => root.unmount());
+  root = createRoot(host);
+  await render(<DraftEnginePicker value="claude" onChange={change} engines={engines} />);
   expect(host.querySelector('[role=status]')).toBeNull();
   await render(<DraftEnginePicker value="pi" onChange={change} engines={engines} />);
   expect(host.querySelector('[role=status]')?.textContent).toBe('未安装');
   expect(change).not.toHaveBeenCalled();
   // 改选可用引擎后原因消失，选择器不重建，键盘焦点不丢
-  const [first] = items();
+  const first = trigger();
   act(() => first.focus());
   await render(<DraftEnginePicker value="claude" onChange={change} engines={engines} />);
   expect(host.querySelector('[role=status]')).toBeNull();
-  expect(items()[0]).toBe(first);
+  expect(trigger()).toBe(first);
   expect(document.activeElement).toBe(first);
 });
 

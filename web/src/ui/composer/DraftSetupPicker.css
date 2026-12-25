@@ -33,9 +33,9 @@
 }
 .cz-draft-setup__head-act:hover,
 .cz-draft-setup__head-act:focus-visible { background: var(--bg-hover); color: var(--text); }
-.cz-draft-setup__seg { display: flex; width: calc(100% - 2 * var(--sp-2)); margin: 2px var(--sp-2) var(--sp-1); }
-.cz-draft-setup__seg .ui-seg__item { flex: 1 1 0; }
-.cz-draft-setup__reason { margin: 0 var(--sp-2) var(--sp-1); color: var(--text-2); font-size: var(--fs-xs); overflow-wrap: anywhere; }
+/* 面板里下拉占满一行，原因另起一行完整显示 */
+.cz-draft-setup__pick { flex-direction: column; align-items: stretch; gap: var(--sp-1); margin: 2px var(--sp-2) var(--sp-1); }
+.cz-draft-setup__pick .cz-draft-engine__reason { max-width: none; white-space: normal; overflow-wrap: anywhere; }
 /* 账号行没有悬停操作按钮，不用给它们让位 */
 .cz-draft-setup__acct .cz-sidebar__menu-main,
 .cz-draft-setup__acct:hover .cz-sidebar__menu-main,

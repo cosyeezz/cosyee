@@ -12,6 +12,7 @@ import {
   findModel,
   fitEffortForModel,
   hasModelMapping,
+  isMainEngineId,
   menuModels,
   type AccountEntry,
   type ApiModelMap,
@@ -19,15 +20,14 @@ import {
   type ModelListItem,
   type SessionConfig,
 } from '@cosyee/shared';
-import { codexModelEfforts, fitCodexEffort } from '../core/effort';
+import { codexModelEfforts, fitCodexEffort, followsModelEffort, initialEffort } from '../core/effort';
 
 export type DraftEngineId = NonNullable<SessionConfig['engine']>;
-const DRAFT_ENGINES: readonly DraftEngineId[] = ['claude', 'agy', 'pi', 'codex'];
 
 /** 记忆里的上次新会话主代理类型；无效 / 缺失时回落 claude */
 export function rememberedDraftEngine(boot: Pick<Bootstrap, 'lastDraftEngine'> | null | undefined): DraftEngineId {
   const e = boot?.lastDraftEngine;
-  return e && DRAFT_ENGINES.includes(e) ? e : 'claude';
+  return isMainEngineId(e) ? e : 'claude';
 }
 
 /** 指定主代理类型记忆的上次新会话账号 id（Claude 兼容旧字段 lastDraftAccount） */
@@ -143,10 +143,10 @@ function firstModelFor(src: ModelSource, engine?: DraftEngineId): { id: string; 
 }
 
 /**
- * 强度按模型收敛：Codex 按真实档位（不支持回 default），Pi 按模型动态元数据，其余沿用旧 clampEffort
+ * 强度按模型收敛：Codex、CodeBuddy、DeepSeek Harness、Kiro 按真实档位（不支持回 default），Pi 按模型动态元数据，其余沿用旧 clampEffort
  */
 function fitEffortForConfig(effort: SessionConfig['effort'], model: string, src: ModelSource, engine?: DraftEngineId): SessionConfig['effort'] {
-  if (engine === 'codex') return fitCodexEffort(effort, codexModelEfforts(model, src.list));
+  if (followsModelEffort(engine)) return fitCodexEffort(effort, codexModelEfforts(model, src.list));
   if (engine !== 'pi') return clampEffort(effort, effortsFor(model, src.list));
   if (!Array.isArray(src.list)) return effort;
   const item = src.list.find((m) => m.value === model);
@@ -161,7 +161,7 @@ function fitEffortForConfig(effort: SessionConfig['effort'], model: string, src:
 export function fitConfigToModels(config: SessionConfig, src: ModelSource, fallback?: SessionConfig | null, engine?: SessionConfig['engine']): SessionConfig {
   const activeEngine = engine ?? config.engine;
   if (modelAvailable(config.model, src, activeEngine) !== false) {
-    if (activeEngine !== 'codex') return config;
+    if (!followsModelEffort(activeEngine)) return config;
     const effort = fitCodexEffort(config.effort, codexModelEfforts(config.model, src.list));
     return effort === config.effort ? config : { ...config, effort };
   }
@@ -227,15 +227,15 @@ export function useDraftModelMemory({ engine = 'claude', draftId, account, memor
     if (engine !== 'claude') {
       const first = list?.[0];
       if (!first) {
-        // Codex 加载中（或切账号等新列表）不覆盖当前选择；等列表到了再按模型能力收敛
-        if (engine === 'codex' && loading) return;
+        // Codex 等加载中（或切账号等新列表）不覆盖当前选择；等列表到了再按模型能力收敛
+        if (followsModelEffort(engine) && loading) return;
         // Pi 切账号等待新列表时不能继续提交上个账号的模型。
         setConfig((c) => {
           if (engine === 'pi' && c.model && c.engine === engine) {
             pending.current = { engine, model: c.model, effort: c.effort };
           }
           return c.model || c.engine !== engine
-            ? { engine, model: '', effort: engine === 'codex' ? 'default' : 'medium', permissionMode: c.permissionMode }
+            ? { engine, model: '', effort: initialEffort(engine), permissionMode: c.permissionMode }
             : c;
         });
         applied.current = null;
@@ -250,9 +250,9 @@ export function useDraftModelMemory({ engine = 'claude', draftId, account, memor
         const pref = reset || c.engine !== engine
           ? (engine === 'pi' ? (remembered?.model ? remembered : c) : remembered)
           : c;
-        if (engine === 'codex') {
+        if (followsModelEffort(engine)) {
           const match = list.find((m) => m.value === pref?.model);
-          const model = match ?? first;
+          const model = match ?? list.find((m) => m.isDefault) ?? first;
           const effort = match && pref ? fitCodexEffort(pref.effort, match.efforts) : 'default';
           if (c.engine === engine && c.model === model.value && c.effort === effort && !c.ultracode) return c;
           return { engine, model: model.value, effort, permissionMode: c.permissionMode };

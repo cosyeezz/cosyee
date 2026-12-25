@@ -4,7 +4,7 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { effortsFor, fitEffortForModel, type Effort, type SessionConfig } from '@cosyee/shared';
 import { fitConfigToModels, type ModelSource } from '../../app/useDraftModelMemory';
-import { codexModelEfforts, fitCodexEffort } from '../../core/effort';
+import { codexModelEfforts, fitCodexEffort, followsModelEffort } from '../../core/effort';
 import {
   NO_MODEL_SOURCE, clampEffortFor, effortOptionList, effortSelectHint, effortSelectLabel, modelOptionList,
 } from './modelPick';
@@ -111,7 +111,7 @@ export function defaultModelConfig(
   engine?: SessionConfig['engine'],
 ): SessionConfig {
   const fit = fitConfigToModels(memory?.[account] ?? defaults, src, defaults, engine);
-  if (engine === 'codex') {
+  if (followsModelEffort(engine)) {
     const effort = fitCodexEffort(fit.effort, codexModelEfforts(fit.model, src.list));
     return { ...fit, effort };
   }

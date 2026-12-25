@@ -1003,7 +1003,7 @@ describe('侧栏按会话引擎解析账号', () => {
         .find(b => b.textContent?.trim() === text)!;
       await act(async () => button.click());
     };
-    await click('Agy');
+    await pickSelect(document.querySelector<HTMLElement>('[aria-label="会话引擎"]')!, 'agy');
     const submit = () => [...document.querySelectorAll<HTMLButtonElement>('[role="dialog"] button')].find(b => b.textContent?.trim() === '交给新会话')!;
     const urls = () => fetcher.mock.calls.map(([url]) => url).filter(url => url.includes('/api/engines'));
     expect(urls()).toEqual([]);

@@ -1,12 +1,12 @@
 import { useCallback, useLayoutEffect, useMemo, useRef, useState } from 'react';
-import { normalizeEffortId, normalizeEffortList, type AccountList, type AccountSnapshot, type AgyQuota, type CodexQuota, type Effort, type ModelListItem } from '@cosyee/shared';
-import { agyWindows, codebuddyWindows, codexWindows, creditBriefWindow, kiroWindows } from '../ui/sidebar/AccountQuota';
+import { normalizeEffortId, normalizeEffortList, type AccountList, type AccountSnapshot, type Effort, type ModelListItem } from '@cosyee/shared';
+import { agyWindows, codebuddyWindows, codexWindows, creditBriefWindow, kiroWindows, type QuotaWindow } from '../ui/sidebar/AccountQuota';
 import type { AvailQuota } from '../ui/header/accountAvail';
 import { claudeUsable } from '../ui/sidebar/accountParts';
 import { usePiModelVersions } from '../core/piModelVersions';
 import { accountLists } from '../core/accountView';
 import { api, type EngineId, type EngineInfo } from '../core/api';
-import { codexEfforts } from '../core/effort';
+import { codexEfforts, followsModelEffort } from '../core/effort';
 
 const levels: Effort[] = ['low', 'medium', 'high', 'xhigh'];
 
@@ -24,7 +24,7 @@ export function hasLiveConsumer(accepts: Iterable<() => boolean>): boolean {
  * 引擎模型 → 模型菜单条目。
  * - info 缺失 / models 不是数组 = 还没加载（undefined）；models 为空数组 = 已加载但没有模型（[]）。
  * - Pi 保留服务端返回顺序与全部可选字段；efforts 缺失/空数组不补固定四档。
- * - Agy 等非 Pi 引擎维持原有固定四档过滤与缺省兜底；Codex 保留真实档位与 defaultEffort。
+ * - Agy 维持原有固定四档过滤与缺省兜底；Codex、CodeBuddy、DeepSeek Harness、Kiro 保留真实档位与 defaultEffort。
  */
 export function engineModels(
   info?: Pick<EngineInfo, 'models'> & { id?: string },
@@ -32,13 +32,16 @@ export function engineModels(
 ): ModelListItem[] | undefined {
   if (!info || !Array.isArray(info.models)) return undefined;
   return info.models.map((m): ModelListItem => {
-    if (info?.id === 'codex' || engine === 'codex') {
-      // Codex：保留模型实际返回的真实档位（按固定顺序），无能力数据时不补档
+    const id = engine ?? info.id;
+    if (followsModelEffort(id)) {
+      // 保留模型实际返回的真实档位（按固定顺序），不补档。Codex 缺档位表示能力未知，其余三家表示模型没有强度
+      const efforts = m.efforts !== undefined || id !== 'codex' ? codexEfforts(m.efforts) : undefined;
       return {
         value: m.id,
         displayName: m.name,
-        ...(m.efforts !== undefined ? { efforts: codexEfforts(m.efforts) } : {}),
+        ...(efforts ? { efforts } : {}),
         ...(m.defaultEffort ? { defaultEffort: m.defaultEffort } : {}),
+        ...(m.isDefault ? { isDefault: true } : {}),
       };
     }
     if (engine === 'pi' || info?.id === 'pi') {
@@ -79,6 +82,14 @@ export type EngineAccountList = AccountList & {
 type Lists = ReturnType<typeof accountLists>;
 type NativeEngine = Exclude<EngineId, 'claude' | 'kirocli'>;
 
+const orNull = (windows: QuotaWindow[]) => (windows.length ? windows : null);
+
+/** CodeBuddy 的积分和观测到的限额合成一组窗口 */
+function codebuddyQuota(row?: Lists['codebuddy']['list'][number]) {
+  const brief = creditBriefWindow(row?.credits);
+  return orNull([...(brief ? [brief] : []), ...codebuddyWindows(row?.quota ?? [])]);
+}
+
 /** 只有从未指定账号时才取 active。失效的绑定必须由用户显式改绑。 */
 export function selectedAccount(data: EngineAccountList | null, id?: string | null, missing = false) {
   if (missing) return undefined;
@@ -86,9 +97,13 @@ export function selectedAccount(data: EngineAccountList | null, id?: string | nu
   return entry && !entry.disabled && !data?.unknownLogin?.has(entry.id) && claudeUsable(entry, Date.now()) ? entry : undefined;
 }
 
-function engineList(engine: NativeEngine, snapshot: AccountSnapshot | null, data?: Lists[NativeEngine], versions?: ReadonlyMap<string, number>): EngineAccountList | null {
+/** quotaOf 省略 = 没有按窗口计算的额度（Pi、只有钱包余额的 DeepSeek Harness） */
+function engineList<K extends NativeEngine>(
+  engine: K, snapshot: AccountSnapshot | null, data: Lists[K] | undefined,
+  quotaOf?: (row: Lists[K]['list'][number]) => AvailQuota | null, versions?: ReadonlyMap<string, number>,
+): EngineAccountList | null {
   if (!data || !snapshot) return null;
-  const { list } = data;
+  const list: readonly Lists[K]['list'][number][] = data.list;
   const modelKeys = new Map<string, string>();
   const unknownLogin = new Set<string>();
   for (const row of snapshot.rows) {
@@ -99,13 +114,10 @@ function engineList(engine: NativeEngine, snapshot: AccountSnapshot | null, data
     }
   }
   const quotas: NonNullable<EngineAccountList['quotas']> = Object.create(null);
-  for (const a of list) {
-    const q = 'quota' in a ? a.quota : null;
-    quotas[a.id] = !q ? null : engine === 'agy' ? agyWindows(q as AgyQuota) : codexWindows(q as CodexQuota);
-  }
+  for (const a of list) quotas[a.id] = quotaOf?.(a) ?? null;
   return {
     list: list.map((a) => ({
-      id: a.id, label: a.label, name: a.label || ('email' in a ? a.email : null) || ('providerName' in a ? a.providerName : a.id),
+      id: a.id, label: a.label, name: a.label || ('email' in a ? a.email : null) || ('nickname' in a ? a.nickname : null) || ('providerName' in a ? a.providerName : a.id),
       active: a.active, disabled: a.disabled, loggedIn: !!a.loggedIn, plan: a.plan, isDefault: false,
     })),
     login: null,
@@ -123,21 +135,36 @@ function claudeList(snapshot: AccountSnapshot, lists: Lists): EngineAccountList 
     if (row.login.status === 'unknown') unknownLogin.add(row.id);
     if (row.login.status !== 'loggedIn') continue;
     if (row.codebuddy) {
-      const cb = linked.get(row.codebuddy.accountId);
-      const brief = creditBriefWindow(cb?.credits);
-      const windows = codebuddyWindows(cb?.quota ?? []);
-      if (brief) windows.unshift(brief);
-      quotas[row.id] = windows.length ? windows : null;
+      quotas[row.id] = codebuddyQuota(linked.get(row.codebuddy.accountId));
     } else if (row.quota.status === 'ok') {
       const value = row.quota.value;
       if (value.kind === 'claude') quotas[row.id] = value.info;
-      else {
-        const windows = kiroWindows(value.info);
-        quotas[row.id] = windows.length ? windows : null;
-      }
+      else quotas[row.id] = orNull(kiroWindows(value.info));
     }
   }
-  return { ...lists.claude, quotas, unknownLogin };
+  // 虚拟机里登录的 Kiro 账号只能用官方命令行，不能给 Claude 会话用
+  const list = lists.claude.list.filter(a => !a.kiro?.vm);
+  return { ...lists.claude, list, quotas, unknownLogin };
+}
+
+/** Kiro 账号和 Claude 账号同族，单独取出能不能用官方命令行。没指定账号时用第一个可用的，与服务端一致。 */
+function kiroList(snapshot: AccountSnapshot): EngineAccountList {
+  const quotas: NonNullable<EngineAccountList['quotas']> = Object.create(null);
+  const unknownLogin = new Set<string>();
+  const modelKeys = new Map<string, string>();
+  const rows = snapshot.rows.flatMap(row => row.family === 'claude' && row.kiro ? [{ row, kiro: row.kiro }] : []);
+  const usable = rows.filter(({ row }) => !row.disabled);
+  const active = usable.find(({ kiro }) => kiro.kirocli === true) ?? usable.find(({ kiro }) => kiro.kirocli === undefined);
+  const list = rows.map(({ row, kiro }) => {
+    if (kiro.kirocli === undefined) unknownLogin.add(row.id);
+    if (!row.disabled && kiro.kirocli) modelKeys.set(row.id, JSON.stringify([row.login.lastLoginAt]));
+    quotas[row.id] = row.quota.status === 'ok' && row.quota.value.kind === 'kiro' ? orNull(kiroWindows(row.quota.value.info)) : null;
+    return {
+      id: row.id, label: row.label, name: row.label || kiro.email || row.name || row.id, plan: row.plan,
+      active: row === active?.row, disabled: row.disabled, loggedIn: kiro.kirocli === true, isDefault: false,
+    };
+  });
+  return { list, login: null, quotas, unknownLogin, modelKeys };
 }
 
 export type EngineAccountLists = Partial<Record<EngineId, EngineAccountList | null>>;
@@ -148,11 +175,15 @@ export function useEngineAccountLists(snapshot: AccountSnapshot | null): EngineA
   const claude = useMemo(() => snapshot && lists ? claudeList(snapshot, lists) : null,
     // eslint-disable-next-line react-hooks/exhaustive-deps
     [lists?.claude, lists?.codebuddy]);
-  const agy = useMemo(() => engineList('agy', snapshot, lists?.agy), [lists?.agy]);
-  const codex = useMemo(() => engineList('codex', snapshot, lists?.codex), [lists?.codex]);
+  const agy = useMemo(() => engineList('agy', snapshot, lists?.agy, a => a.quota ? agyWindows(a.quota) : null), [lists?.agy]);
+  const codex = useMemo(() => engineList('codex', snapshot, lists?.codex, a => a.quota ? codexWindows(a.quota) : null), [lists?.codex]);
   const versions = usePiModelVersions();
-  const pi = useMemo(() => engineList('pi', snapshot, lists?.pi, versions), [lists?.pi, versions]);
-  return useMemo(() => ({ claude, agy, codex, pi }), [claude, agy, codex, pi]);
+  const pi = useMemo(() => engineList('pi', snapshot, lists?.pi, undefined, versions), [lists?.pi, versions]);
+  const codebuddy = useMemo(() => engineList('codebuddy', snapshot, lists?.codebuddy, codebuddyQuota), [lists?.codebuddy]);
+  const dsh = useMemo(() => engineList('dsh', snapshot, lists?.dsh), [lists?.dsh]);
+  // Kiro 行在 Claude 族里，跟着 Claude 列表一起更新
+  const kirocli = useMemo(() => snapshot && kiroList(snapshot), [lists?.claude]);
+  return useMemo(() => ({ claude, agy, codex, pi, codebuddy, dsh, kirocli }), [claude, agy, codex, pi, codebuddy, dsh, kirocli]);
 }
 
 /** 切换账号只切换视图；只有明确刷新才要求引擎重新探测。 */

@@ -1,4 +1,8 @@
-/* 当前选中的引擎不可用时，原因跟在分段控件后面，放不下就省略 */
+/* 当前选中的引擎不可用时，原因跟在下拉后面，放不下就省略 */
 .cz-draft-engine { display: flex; align-items: center; gap: var(--sp-2); min-width: 0; max-width: 100%; }
-.cz-draft-engine > .ui-seg { flex: none; }
+.cz-draft-engine > .ui-select { width: auto; flex: none; max-width: 100%; }
+.cz-draft-engine__name { display: flex; align-items: center; gap: var(--sp-2); min-width: 0; }
+.cz-draft-engine__name > span { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+.cz-draft-engine__option { display: grid; grid-template-columns: auto minmax(0, 1fr); align-items: center; gap: var(--sp-2); }
+.cz-draft-engine__why { display: block; font-size: var(--fs-xs); overflow-wrap: anywhere; }
 .cz-draft-engine__reason { min-width: 0; max-width: 220px; overflow: hidden; color: var(--danger); text-overflow: ellipsis; white-space: nowrap; }

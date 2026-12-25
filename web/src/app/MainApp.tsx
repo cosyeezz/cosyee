@@ -29,7 +29,7 @@ import * as call from '../core/speech/call';
 import { buildSttContext } from '../core/speech/sttStream';
 import { CallBar } from '../ui/call/CallBar';
 import { applyServerMode, resolveSessionConfig } from '../core/sessionConfig';
-import { fitCodexEffort } from '../core/effort';
+import { fitCodexEffort, followsModelEffort, initialEffort } from '../core/effort';
 import { createPromptReplyTracker } from '../core/promptReply';
 import { type InlinePrompt, wantPromptAutoHold } from '../ui/prompt/PromptBar';
 import { addQuote, type QuoteReply } from '../core/quote';
@@ -177,9 +177,9 @@ function startSocket() {
 }
 
 const FALLBACK_CONFIG: SessionConfig = { model: 'sonnet', effort: 'medium' };
-/** 非 Claude 新会话草稿的初始配置：Codex 跟随模型默认（'default'），其它引擎沿用 medium */
+/** 非 Claude 新会话草稿的初始配置 */
 const engineDraftConfig = (engine: EngineId): SessionConfig => ({
-  engine, model: '', effort: engine === 'codex' ? 'default' : 'medium',
+  engine, model: '', effort: initialEffort(engine),
 });
 const NO_ACCOUNT_CONFIGS: Record<string, SessionConfig> = {};
 const NO_PROMPTS: PendingPrompt[] = [];
@@ -2576,7 +2576,7 @@ export function MainApp() {
   const boundAccount = draftId ? draftPick : current?.account;
   const missingAccount = !draftId && current?.accountMissing;
   const capabilityScope = !authLost && selId && !draftId && selCwd && !missingAccount && !isRemoteHost()
-    && (claude || engine === 'codex' || engine === 'pi')
+    && engine !== 'agy'
     ? JSON.stringify([selId,selCwd,engine,boundAccount,authCycle]) : null;
   const [managing, setManaging] = useState<string|null>(null);
   const openCapabilities = useCallback(()=>setManaging(capabilityScope),[capabilityScope]);
@@ -2591,7 +2591,7 @@ export function MainApp() {
   }, [modelSource]);
   // 圆环只读目标样本，轮末仍保留由服务端节流的单账号采集。
   const usageId = modelSource?.id;
-  const usageRow = useMemo(() => accountSnapshot?.rows.find(a => a.family === engine && a.id === usageId),
+  const usageRow = useMemo(() => accountSnapshot?.rows.find(a => a.family === (engine === 'kirocli' ? 'claude' : engine) && a.id === usageId),
     [accountSnapshot?.rows, engine, usageId]);
   const usageKind = !accountIdentity || authLost || !usageRow || usageRow.disabled || usageRow.login.status !== 'loggedIn' ? null
     : usageRow.family === 'claude' && !usageRow.api && !usageRow.kiro && !usageRow.codebuddy ? 'claude'
@@ -2637,8 +2637,8 @@ export function MainApp() {
   const piModelKey = engine === 'pi' && modelAccount ? engineAccounts.pi?.modelKeys?.get(modelAccount) : undefined;
   const modelKey = useMemo(() => piModelKey ?? modelSourceKey(usageRow), [piModelKey, usageRow, modelSourceKey]);
   const engineData = useEngineData(engine, modelAccount, modelKey, accountIdentity);
-  const rewindEnabled = engineView ? canUse(engineView.capabilities, 'rewind') : engineData.caps ? engineData.caps.rewind !== false : engine !== 'agy' && engine !== 'codex';
-  const canForkMessage = engineView ? canUse(engineView.capabilities, 'fork') : engine !== 'agy' && (engineData.caps?.fork ?? engine !== 'codex');
+  const rewindEnabled = engineView ? canUse(engineView.capabilities, 'rewind') : engineData.caps ? engineData.caps.rewind !== false : claude || engine === 'pi';
+  const canForkMessage = engineView ? canUse(engineView.capabilities, 'fork') : engine !== 'agy' && (engineData.caps?.fork ?? (claude || engine === 'pi'));
   modelAccountRef.current = modelAccount;
   const modelLists = useMemo(() => new Map<string, CliModelList & { key: string }>(), [accountIdentity]);
   const [modelListTick, setModelListTick] = useState(0);
@@ -2736,11 +2736,11 @@ export function MainApp() {
     submit: useCallback(() => composerRef.current?.submit(), []),
     flash,
   });
-  // 已有 Codex 会话：模型能力明确且当前强度不被支持时回默认，并同步会话配置 / 记忆
+  // 已有会话（强度可跟随模型默认的引擎）：模型能力明确且当前强度不被支持时回默认，并同步会话配置 / 记忆
   const fittedRef = useRef('');
   useEffect(() => {
-    if (engine !== 'codex' || draftId || !sel) return;
-    if (config.engine && config.engine !== 'codex') return;
+    if (!followsModelEffort(engine) || draftId || !sel) return;
+    if (config.engine && config.engine !== engine) return;
     if (!modelList?.length) return;
     const raw = modelList.find((m) => m.value === config.model)?.efforts;
     if (raw === undefined) return;

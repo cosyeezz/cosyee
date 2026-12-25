@@ -1,0 +1,90 @@
+// @vitest-environment jsdom
+import { act } from 'react';
+import { createRoot, type Root } from 'react-dom/client';
+import { afterEach, describe, expect, it } from 'vitest';
+import { MAIN_ENGINE_IDS, type AccountRow, type AccountSnapshot } from '@cosyee/shared';
+import { engineModels, selectedAccount, useEngineAccountLists, type EngineAccountLists } from './useEngineData';
+
+(globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
+
+let root: Root | null = null;
+afterEach(() => { act(() => root?.unmount()); root = null; });
+
+const common = (id: string) => ({
+  id, label: '', plan: null, active: false, isDefault: false, disabled: false, delegateDefault: false,
+  showInQuota: true, maxRuns: 12, displayGroupId: null,
+  login: { status: 'loggedIn' as const, checkedAt: null, expiresAt: null, lastLoginAt: null },
+});
+const none = { status: 'unavailable', checkedAt: null, fetchedAt: null, value: null } as const;
+const kiro = (id: string, extra: object, row: object = {}): AccountRow => ({
+  ...common(id), family: 'claude', name: id, subscribedAt: null, quota: none,
+  kiro: { method: 'google', proxy: 'stopped', credential: 'unknown', ...extra }, ...row,
+} as AccountRow);
+
+function lists(rows: AccountRow[]): EngineAccountLists {
+  const state = { installed: true, duplicates: 0, login: null };
+  const snapshot: AccountSnapshot = {
+    revision: 1, rows, removed: [], apiGroups: {}, displayGroups: [], delegateDefaults: {},
+    families: {
+      claude: state, agy: state, codex: state, dsh: state, pi: state,
+      codebuddy: { ...state, localImport: { available: false, nickname: null, added: false } },
+    },
+  };
+  let out!: EngineAccountLists;
+  function Probe() { out = useEngineAccountLists(snapshot); return null; }
+  root = createRoot(document.createElement('div'));
+  act(() => root!.render(<Probe />));
+  return out;
+}
+
+describe('useEngineAccountLists', () => {
+  it('七种主代理都有各自的列表', () => {
+    expect(Object.keys(lists([])).sort()).toEqual([...MAIN_ENGINE_IDS].sort());
+  });
+
+  it('CodeBuddy 名称取昵称；DeepSeek Harness 没有按窗口的额度', () => {
+    const out = lists([
+      { ...common('c'), family: 'codebuddy', nickname: '小码', source: null, active: true, quota: none, credits: none },
+      { ...common('d'), family: 'dsh', origin: null, email: 'd@x', authMode: 'apiKey', quota: none },
+    ]);
+    expect(out.codebuddy?.list).toMatchObject([{ id: 'c', name: '小码', active: true, loggedIn: true }]);
+    expect(out.dsh?.list).toMatchObject([{ id: 'd', name: 'd@x' }]);
+    expect(out.dsh?.quotas).toEqual({ d: null });
+  });
+
+  it('虚拟机里登录的 Kiro 账号只进 Kiro 列表，不给 Claude 会话用', () => {
+    const out = lists([
+      kiro('local', { kirocli: true }),
+      kiro('vm', { kirocli: true, vm: true }),
+    ]);
+    expect(out.claude?.list.map((a) => a.id)).toEqual(['local']);
+    expect(out.kirocli?.list.map((a) => a.id)).toEqual(['local', 'vm']);
+  });
+
+  it('没指定 Kiro 账号时用第一个确认可用的；没有确认可用的才用状态未知的，但不能发送', () => {
+    const off = kiro('off', { kirocli: true }, { disabled: true });
+    const out = kiro('out', { kirocli: false, kirocliReason: '还没有登录' });
+    const maybe = kiro('maybe', {});
+    const ok = kiro('ok', { kirocli: true });
+    expect(selectedAccount(lists([off, out, maybe, ok]).kirocli!)?.id).toBe('ok');
+    act(() => root?.unmount());
+    const unknown = lists([off, out, maybe]).kirocli!;
+    expect(unknown.list.find((a) => a.active)?.id).toBe('maybe');
+    expect(selectedAccount(unknown)).toBeUndefined();
+    expect(selectedAccount(unknown, 'out')).toBeUndefined();
+  });
+});
+
+describe('engineModels', () => {
+  it.each(['codebuddy', 'dsh', 'kirocli'] as const)('%s 保留真实档位和默认模型，没给档位就是没有强度', (engine) => {
+    const models = [{ id: 'a', name: 'A' }, { id: 'b', name: 'B', efforts: ['high', 'low'], isDefault: true }];
+    expect(engineModels({ models }, engine)).toEqual([
+      { value: 'a', displayName: 'A', efforts: [] },
+      { value: 'b', displayName: 'B', efforts: ['low', 'high'], isDefault: true },
+    ]);
+  });
+
+  it('Codex 没给档位表示能力未知', () => {
+    expect(engineModels({ models: [{ id: 'a', name: 'A' }] }, 'codex')).toEqual([{ value: 'a', displayName: 'A' }]);
+  });
+});

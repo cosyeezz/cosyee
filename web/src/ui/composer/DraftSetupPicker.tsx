@@ -2,20 +2,20 @@
 // 桌面端仍是 DraftEnginePicker + WorkspaceMenu + DraftAccountPicker 三件并排（见 MainApp footLeft）。
 import { useCallback, useRef, useState } from 'react';
 import type { EngineId } from '../../core/api';
+import { ENGINE_NAME } from '../../core/engineNames';
 import { Icon } from '../icons/Icon';
-import { SegmentedControl } from '../kit/SegmentedControl';
 import { WorkspaceMenuBody, type WorkspaceMenuProps } from '../sidebar/WorkspaceMenu';
 import { samePath } from '../sidebar/sidebarUtil';
 import { useDismiss } from '../sidebar/useDismiss';
 import { useHeldValue } from '../menus/useHeldValue';
 import { DraftAccountDialog, type DraftAccountMenu } from './DraftAccountPicker';
-import { ENGINE_ITEMS, engineItems, unavailableEngines, type EngineCatalog } from './DraftEnginePicker';
+import { DraftEnginePicker, type EngineCatalog } from './DraftEnginePicker';
 import './DraftSetupPicker.css';
 
 export interface DraftSetupPickerProps {
   engine: EngineId;
   onEngineChange: (engine: EngineId) => void;
-  /** 引擎目录：标出不可用的引擎及原因；不传则全部可选 */
+  /** 引擎目录：标出不可用的引擎及原因 */
   engines?: EngineCatalog;
   workspace: WorkspaceMenuProps;
   /** 没有可选账号时不传，面板里不出现「账号」段 */
@@ -31,7 +31,7 @@ export function DraftSetupPicker({ engine, onEngineChange, engines, workspace, a
   const close = useCallback(() => setOpen(false), []);
   useDismiss(open, wrapRef, close);
 
-  const engineLabel = ENGINE_ITEMS.find((i) => i.value === engine)?.label ?? engine;
+  const engineLabel = ENGINE_NAME[engine];
   const ws = workspace.workspaces.find((w) => samePath(w.path, workspace.currentWorkspace)) ?? null;
   const picked = account?.value ? account.menu.targets.find((t) => t.id === account.value) ?? null : null;
   // 刚切换引擎时账号列表要隔一两帧才到：沿用上一份账号行文字，只换一次，不闪「读取中」
@@ -66,17 +66,7 @@ export function DraftSetupPicker({ engine, onEngineChange, engines, workspace, a
           <WorkspaceMenuBody {...workspace} onDone={close} openFolderRow={false} />
           <div className="cz-sidebar__menu-sep" />
           <div className="cz-draft-setup__head"><span className="cz-draft-setup__label">主代理</span></div>
-          <SegmentedControl
-            size="sm"
-            aria-label="会话引擎"
-            className="cz-draft-setup__seg"
-            items={engineItems(engines)}
-            value={engine}
-            onChange={onEngineChange}
-          />
-          {unavailableEngines(engines).map((item) => (
-            <p key={item.value} className="cz-draft-setup__reason">{item.label}：{item.reason}</p>
-          ))}
+          <DraftEnginePicker className="cz-draft-setup__pick" value={engine} onChange={onEngineChange} engines={engines} />
           {(account || accountLoading) && (
             <>
               <div className="cz-sidebar__menu-sep" />

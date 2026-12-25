@@ -58,6 +58,7 @@ const engine = (type: EngineId, label: string, reason?: string): EngineDescripto
 const engines = [
   engine('claude', 'Claude'), engine('agy', 'Agy'), engine('codex', 'Codex'),
   engine('pi', 'Pi', '未找到命令行程序，请先安装并完成登录'),
+  engine('codebuddy', 'CodeBuddy'), engine('dsh', 'DeepSeek Harness'), engine('kirocli', 'Kiro CLI', '虚拟机未启动'),
 ];
 const session: EngineSessionView = {
   info: {

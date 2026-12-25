@@ -8,7 +8,9 @@ import { Icon } from '../icons/Icon';
 import { Button, Dialog, Select, type DialogHandle } from '../kit';
 import type { EngineId } from '../../core/api';
 import { modelAvailable } from '../../app/useDraftModelMemory';
-import { DraftEnginePicker, ENGINE_ITEMS, type EngineCatalog } from '../composer/DraftEnginePicker';
+import { initialEffort } from '../../core/effort';
+import { ENGINE_NAME } from '../../core/engineNames';
+import { DraftEnginePicker, type EngineCatalog } from '../composer/DraftEnginePicker';
 import { defaultModelConfig, lowText, useLiveQuota, type AccountModelSource } from './SwitchAccountDialog';
 import { accountAvail, recommendAccount, type AvailQuota } from './accountAvail';
 import { AccountAvailRow } from './AccountAvailRow';
@@ -84,7 +86,7 @@ type GroupState = HandoffGroupState;
 
 const LOW_PCT = 5;
 const NO_TARGET: HandoffTargetSource = { accounts: null, defaults: { model: '', effort: 'medium' } };
-const engineLabel = (e: EngineId) => ENGINE_ITEMS.find((x) => x.value === e)?.label ?? e;
+const engineLabel = (e: EngineId) => ENGINE_NAME[e];
 
 /** 某组当前生效的账号 / 模型 / 思考程度（思考程度按模型收敛） */
 export function resolveGroup(
@@ -212,7 +214,7 @@ export function HandoffGroup({
                 label: o.label,
                 ...(pi && o.description && o.description !== o.label ? { title: o.description } : {}),
               }))}
-              onValueChange={(model) => onChange({ account: value.account, model, effort: clampEffortFor((eff.effort ?? (engine === 'codex' ? 'default' : 'medium')) as Effort, model, src, engine) })}
+              onValueChange={(model) => onChange({ account: value.account, model, effort: clampEffortFor((eff.effort ?? initialEffort(engine)) as Effort, model, src, engine) })}
               renderOption={(o) => {
                 const desc = modelOptions.find((x) => x.id === o.value)?.description;
                 if (pi) return <span>{o.label}</span>;

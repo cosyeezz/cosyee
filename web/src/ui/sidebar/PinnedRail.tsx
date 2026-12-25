@@ -4,7 +4,7 @@
 // 鼠标悬停的那一块按标题长度展开、字号放大，可以盖到会话流上；其他块不变。
 import { useMemo, useRef, useState, type CSSProperties } from 'react';
 import type { SessionSummary, Workspace } from '@cosyee/shared';
-import { SessionAvatar } from '../kit/SessionAvatar';
+import { avatarEngine, SessionAvatar } from '../kit/SessionAvatar';
 import { LiquidCapsule } from '../motion/LiquidCapsule';
 import { leavingProps, usePresence } from '../motion/usePresence';
 import { PLAN_STATUS_TEXT, PlanMark } from './PlanMark';
@@ -55,8 +55,7 @@ export function PinnedRail({ open, pinned, workspaces, currentSessionId, onSelec
           const status = s.dot ? STATUS[s.dot] : null;
           const stateText = status ?? '空闲';
           const planTip = s.plan ? PLAN_STATUS_TEXT[s.plan.status] : null;
-          const candidate = s.engine ?? s.config?.engine;
-          const engine = candidate === 'agy' || candidate === 'pi' || candidate === 'codex' ? candidate : 'claude';
+          const engine = avatarEngine(s.engine ?? s.config?.engine);
           const engineLabel = ENGINE_LABEL[engine];
           const tip = [title, workspaceName(s.cwd, workspaces), engineLabel, stateText, planTip].filter(Boolean).join('\n');
           const label = [title, engineLabel, stateText, planTip].filter(Boolean).join('，');

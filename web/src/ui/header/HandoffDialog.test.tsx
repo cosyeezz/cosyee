@@ -89,7 +89,7 @@ describe('HandoffDialog', () => {
         defaults: { model: '', effort: 'default' }, onNeedModels: target,
       } },
     });
-    await click(btn('Codex'));
+    await pickSelect(trig('会话引擎'), 'codex');
     expect(btn('交给新会话').disabled).toBe(true);
     expect(trig('新会话用模型').closest('.cz-handoff__field')?.querySelector('[role="status"]')?.textContent)
       .toBe('请展开模型列表并选择模型。');
@@ -112,7 +112,7 @@ describe('HandoffDialog', () => {
       accounts: [{ id: 'b', label: '备用' }], defaults: { model: 'm1', effort: 'default' as const }, onNeedModels: vi.fn(),
     };
     const p = mount({ targets: { codex } });
-    await click(btn('Codex'));
+    await pickSelect(trig('会话引擎'), 'codex');
     expect(btn('交给新会话').disabled).toBe(false);
     expect(dlg().textContent).not.toContain('请展开模型列表');
     expect(codex.onNeedModels).not.toHaveBeenCalled();
@@ -129,7 +129,7 @@ describe('HandoffDialog', () => {
       accounts: [{ id: 'b', label: '备用' }], defaults: { model: '', effort: 'default' as const }, onNeedModels: vi.fn(),
     };
     const p = mount({ targets: { codex } });
-    await click(btn('Codex'));
+    await pickSelect(trig('会话引擎'), 'codex');
     expect(dlg().textContent).toContain('请展开模型列表并选择模型。');
     expect(btn('交给新会话').disabled).toBe(true);
     expect(codex.onNeedModels).not.toHaveBeenCalled();
@@ -182,7 +182,7 @@ describe('HandoffDialog', () => {
 
   it('整理账号失效时不提交，改选有效账号后恢复交接', async () => {
     const p = mount({ targets: { agy }, onNeedModels: vi.fn() });
-    await click(btn('Agy'));
+    await pickSelect(trig('会话引擎'), 'agy');
     act(() => root!.render(<HandoffDialog {...p} accounts={p.accounts.slice(1)} />));
     expect(btn('交给新会话').disabled).toBe(true);
     await pickSelect(trig('整理用账号'), 'b');
@@ -201,7 +201,7 @@ describe('HandoffDialog', () => {
 
   it('切到 Agy 后提交剩余额度最多的 Agy 账号，整理仍用原账号', async () => {
     const { onConfirm } = mount({ targets: { agy } });
-    await click(btn('Agy'));
+    await pickSelect(trig('会话引擎'), 'agy');
     expect(sel('新会话用账号').value).toBe('agy2');
     await click(btn('交给新会话'));
     expect(onConfirm).toHaveBeenCalledWith({
@@ -212,21 +212,21 @@ describe('HandoffDialog', () => {
 
   it('Agy 账号均停用时提示并禁止交接', async () => {
     mount({ targets: { agy: { ...agy, accounts: [{ ...agy.accounts[0], disabled: true }] } } });
-    await click(btn('Agy'));
+    await pickSelect(trig('会话引擎'), 'agy');
     expect(dlg().textContent).toContain('没有可用的 Agy 账号');
     expect(btn('交给新会话').disabled).toBe(true);
   });
 
   it('Agy 账号未读到时提示读取中并禁止交接', async () => {
     mount({ targets: { agy: { ...agy, accounts: null } } });
-    await click(btn('Agy'));
+    await pickSelect(trig('会话引擎'), 'agy');
     expect(dlg().textContent).toContain('正在读取账号…');
     expect(btn('交给新会话').disabled).toBe(true);
   });
 
   it('跨引擎同 ID 账号不标当前', async () => {
     mount({ targets: { agy } });
-    await click(btn('Agy'));
+    await pickSelect(trig('会话引擎'), 'agy');
     await openSelect(trig('新会话用账号'));
     const row = [...document.querySelectorAll('[role="option"]')].find(el => el.textContent?.includes('Agy 同名'));
     expect(row).toBeDefined();
@@ -238,7 +238,7 @@ describe('HandoffDialog', () => {
       organize: { account: 'a', model: 'm1' },
       target: { engine: 'agy', account: 'a', model: 'm1' },
     } });
-    expect(btn('Agy').getAttribute('aria-checked')).toBe('true');
+    expect(sel('会话引擎').value).toBe('agy');
     expect(sel('新会话用账号').value).toBe('a');
   });
 
@@ -443,7 +443,7 @@ describe('HandoffDialog', () => {
         models: { a: PI_MODELS }, memory: {}, defaults: { model: '', effort: 'medium' },
       } },
     });
-    await click(btn('Pi'));
+    await pickSelect(trig('会话引擎'), 'pi');
     expect(sel('新会话用模型').value).toBe('p/a');
     expect(sel('新会话用思考程度').value).toBe('none');
     await click(btn('交给新会话'));

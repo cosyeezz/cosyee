@@ -8,6 +8,8 @@ import {
   effortLabel,
   fitCodexDelegateEffort,
   fitCodexEffort,
+  followsModelEffort,
+  initialEffort,
 } from './effort';
 
 describe('core/effort', () => {
@@ -61,5 +63,16 @@ describe('core/effort', () => {
     expect(fitCodexDelegateEffort('high', [])).toBeNull();
     expect(fitCodexDelegateEffort(null, ['low', 'high'])).toBeNull();
     expect(fitCodexDelegateEffort('default', ['low', 'high'])).toBeNull();
+  });
+
+  it('Codex、CodeBuddy、DeepSeek Harness、Kiro 先用模型默认强度，其余从中等开始', () => {
+    for (const engine of ['codex', 'codebuddy', 'dsh', 'kirocli']) {
+      expect(followsModelEffort(engine)).toBe(true);
+      expect(initialEffort(engine)).toBe('default');
+    }
+    for (const engine of ['claude', 'agy', 'pi', undefined, null]) {
+      expect(followsModelEffort(engine)).toBe(false);
+      expect(initialEffort(engine)).toBe('medium');
+    }
   });
 });
