@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { ClaudeStreamTranslator } from './delegate/claudeBackend.js';
+import { ClaudeStreamTranslator } from './delegate/parse/claude.js';
 import { AcpProgress } from './delegate/progress.js';
 
 const thought = (text: string) => ({ sessionUpdate: 'agent_thought_chunk', content: { type: 'text', text } });

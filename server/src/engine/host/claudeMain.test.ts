@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto';
 import path from 'node:path';
 import { afterEach, expect, it, vi } from 'vitest';
 import type { CompressionProgress } from '@cosyee/shared';
-import type { RunnerInit, TurnEndInfo } from '../../claude/runner.js';
+import type { RunnerInit, TurnEndInfo } from '../../claude/runnerTypes.js';
 import { FakeClaude } from '../adapters/claude/fake.js';
 import { createClaudeAdapter } from '../adapters/claude/index.js';
 import { createConformanceDir } from '../conformance/fixture.js';

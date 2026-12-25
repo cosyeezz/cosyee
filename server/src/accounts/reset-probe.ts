@@ -22,8 +22,8 @@ import {
   type ResetProbeWindow,
   type UsageInfo,
 } from '@cosyee/shared';
-import type { CodeBuddyModel } from '../delegate/codebuddyAcp.js';
-import type { PiModelInfo } from '../delegate/piBackend.js';
+import type { CodeBuddyModel } from '../delegate/parse/codebuddy.js';
+import type { PiModelInfo } from '../delegate/parse/pi.js';
 import { scheduler } from '../scheduler/index.js';
 import { lstat } from './fs.js';
 import { writeFileAtomic } from './subagent-space.js';

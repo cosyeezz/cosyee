@@ -1,9 +1,9 @@
 import { DEFAULT_SUBAGENTS, DEFAULT_DELEGATE_MAX_RUNS, isAccountFamily, type SessionConfig } from '@cosyee/shared';
-import type { RunnerInit } from '../../claude/runner.js';
+import type { RunnerInit } from '../../claude/runnerTypes.js';
 import { resolveAgent } from '../../delegate/agents.js';
 import type { DelegateCtx } from '../../delegate/jobs.js';
 import { delegateAvailability, fallbackRoute, nextChainGroup, resolveRoute, routeDefaults, type RouteDeps } from '../../delegate/routes.js';
-import { routeUnavailableReason, unavailableDelegateBackend } from '../kit/delegateContext.js';
+import { routeUnavailableReason, unavailableDelegateBackend } from '../kit/routeReason.js';
 import { agentScope } from './appResources.js';
 
 // kit.delegateContext 需要 EngineCore 实例且固定默认账号。只从当前注册的 Manager 取路线，不另建旧运行器。

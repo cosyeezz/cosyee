@@ -2,10 +2,10 @@
 import { tunedAllowList, tunedDenyList, type DelegateTuning, type TunableDelegateBackend } from '@cosyee/shared';
 import { AGY_DELEGATE_AGENT_TOOLS } from '../accounts/agy-env.js';
 import { CODEBUDDY_DENIED_TOOLS } from '../accounts/codebuddy-env.js';
-import { CLAUDE_DELEGATE_DISALLOWED_TOOLS } from './claudeBackend.js';
-import { CODEX_DELEGATE_DISABLED_FEATURES } from './codexAppServer.js';
+import { CLAUDE_DELEGATE_DISALLOWED_TOOLS } from './parse/claude.js';
+import { CODEX_DELEGATE_DISABLED_FEATURES } from './parse/codex.js';
 import { DSH_DISABLED_PLUGINS } from './dshPatch.js';
-import { KIROCLI_EXCLUDED_TOOLS } from './kirocliAcp.js';
+import { KIROCLI_EXCLUDED_TOOLS } from './parse/kirocli.js';
 
 interface BackendTuningInfo {
   /** deny = 名单里的被禁用；allow = 名单里的才可用（agy 子代理工具表） */

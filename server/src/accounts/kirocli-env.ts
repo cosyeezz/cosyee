@@ -5,7 +5,7 @@
 // 虚拟机里登录的账号（isVmKiro）不经 kiro.rs，账号目录本身就是 KIRO_HOME；两种账号只能在各自的模式里使用。
 import path from 'node:path';
 import type { KiroCredentialState } from '@cosyee/shared';
-import type { AcpAccountRef, AcpAccountSource } from '../delegate/acpPool.js';
+import type { AcpAccountRef, AcpAccountSource } from '../delegate/parse/acp.js';
 import { kirocliHomeRoot } from '../paths.js';
 import { isLegacyKiro, isVmKiro, readApiConfig, vmKiroLoggedIn } from './api-config.js';
 import { isIsolatedDir } from './isolated.js';

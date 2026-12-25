@@ -2,7 +2,7 @@ import { describe, expect, it } from 'vitest';
 import type { Effort } from '@cosyee/shared';
 import type { Runner } from '../claude/runner.js';
 import { claudeCaps, type EngineHooks, type MainEngine } from './types.js';
-import type { RunnerHooks } from '../claude/runner.js';
+import type { RunnerHooks } from '../claude/runnerTypes.js';
 import { pickPiEffort, validateEngineConfig } from './validate.js';
 
 // 编译即测试：Runner 必须满足 MainEngine，EngineHooks 与 RunnerHooks 结构相同

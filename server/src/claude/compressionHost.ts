@@ -2,7 +2,7 @@ import type { CompressionProgress, CosyeeUserEvent, Decision, QueueMode, Session
 import { beginSpan, type turnObserver } from '../observability/host.js';
 import { CompactAdvisor, firstThreshold } from './compactAdvisor.js';
 import { cleanCompactFocus, precompactChecklist } from './compactChecklist.js';
-import type { TurnEndInfo } from './runner.js';
+import type { TurnEndInfo } from './runnerTypes.js';
 
 /** CLI 进入压缩后没有继续发事件时，最多等待这段时间再中断当前回合。 */
 export const COMPACT_TIMEOUT_MS = 5 * 60_000;

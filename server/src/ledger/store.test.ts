@@ -4,7 +4,8 @@ import os from 'node:os';
 import path from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { LedgerRequest, LedgerSnapshot } from './sink.js';
-import { LedgerStore, RETENTION_MS } from './store.js';
+import { LedgerStore } from './store.js';
+import { RETENTION_MS } from './rows.js';
 
 const span = vi.hoisted(() => ({ end: undefined as ((status?: string) => void) | undefined }));
 vi.mock('../observability/host.js', async importOriginal => ({

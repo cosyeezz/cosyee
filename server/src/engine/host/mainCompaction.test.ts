@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { basename, join } from 'node:path';
 import { afterEach, expect, it, vi } from 'vitest';
 import type { CompressionProgress, EngineCompaction } from '@cosyee/shared';
-import type { RunnerInit, TurnEndInfo } from '../../claude/runner.js';
+import type { RunnerInit, TurnEndInfo } from '../../claude/runnerTypes.js';
 import { DelegateJobs } from '../../delegate/jobs.js';
 import { PromptStore } from '../../claude/promptStore.js';
 import type { DriverEvent } from '../contract.js';

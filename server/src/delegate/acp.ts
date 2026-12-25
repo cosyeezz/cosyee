@@ -17,8 +17,6 @@ export {
   defaultIsAuthError,
   defaultIsAuthStderr,
   defaultPermissionResult,
-  type AcpAccountRef,
-  type AcpAccountSource,
   type AcpBackendOptions,
   type AcpCachedModels,
   type AcpConfigureSessionContext,
@@ -32,6 +30,7 @@ export {
   type AcpSessionRpc,
   type AcpUsageAdapter,
 } from './acpPool.js';
+export { type AcpAccountRef, type AcpAccountSource } from './parse/acp.js';
 
 export {
   AgyBackend,

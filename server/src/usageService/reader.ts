@@ -4,7 +4,7 @@ import type {
 import { accountNames, createSummary, formatLocalDay, windowDetail, windowRanges, windowSummaries } from '../ledger/compute.js';
 import type { LedgerWindowFilter } from '../ledger/service.js';
 import type { LedgerRequest, LedgerSnapshot } from '../ledger/sink.js';
-import { RETENTION_MS, requestFromRow, snapshotFromRow } from '../ledger/store.js';
+import { RETENTION_MS, requestFromRow, snapshotFromRow } from '../ledger/rows.js';
 import { EXTERNAL_TOLERANCE_MS, parseWindowId, sliceWindowShells, windowRequestBackends } from '../ledger/windows.js';
 import { safeId } from './event.ts';
 import { read, type Ledger } from './ledger.ts';

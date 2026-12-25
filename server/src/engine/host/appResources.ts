@@ -1,5 +1,5 @@
 import { canonicalCosyeeToolName, isLockedTool, SKILL_MODES, type SkillMode, type ToolPolicy } from '@cosyee/shared';
-import { reportPrompt, type RunnerInit } from '../../claude/runner.js';
+import { reportPrompt, type RunnerInit } from '../../claude/runnerTypes.js';
 import { SESSION_SEND_TOOL } from '../../collab/sessionMsg.js';
 import { listAgents } from '../../delegate/agents.js';
 import { CONFIRM_INTENT_TOOL, DELEGATE_TOOLS, delegateTool, NATIVE_SUBAGENT_TOOLS,

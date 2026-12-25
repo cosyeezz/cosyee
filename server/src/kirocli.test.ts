@@ -6,7 +6,6 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { resolveKiroCliInfo, parseKiroCliVersion, kiroCliDefaultDirs } from './delegate/kirocli.js';
 import {
   KIROCLI_AGENT_ID,
-  KIROCLI_EXCLUDED_TOOLS,
   KIROCLI_SPAWN_ARGS,
   KIRO_ACCESS_TOKEN_METHOD,
   isKirocliAuthError,
@@ -19,6 +18,7 @@ import {
   resetKirocliState,
   setKiroCliAuth,
 } from './delegate/kirocliAcp.js';
+import { KIROCLI_EXCLUDED_TOOLS } from './delegate/parse/kirocli.js';
 import { KiroCli, parseKiroCliUpdateCheck } from './delegate/kirocliCli.js';
 import {
   isKiroSummarizationCompleted,

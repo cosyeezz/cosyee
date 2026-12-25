@@ -1,7 +1,7 @@
 import { createRequire } from 'node:module';
 import type { DatabaseSync, StatementSync } from 'node:sqlite';
 import type { LedgerBackend } from '@cosyee/shared';
-import { RETENTION_MS } from '../../ledger/store.js';
+import { RETENTION_MS } from '../../ledger/rows.js';
 import { shareDatabase, type SharedDatabase } from '../../usageService/outbox.js';
 
 export interface UsageIndexEntry {

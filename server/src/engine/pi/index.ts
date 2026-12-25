@@ -13,7 +13,7 @@ import { ensurePiAgentDir, piAccountEnv } from '../../accounts/pi-env.js';
 import { ensurePiCustomCapabilities, readPiCapabilities } from '../../accounts/pi-status.js';
 import { killTreeSync } from '../../claude/bin.js';
 import { renderDecisions } from '../../claude/decisionStore.js';
-import type { RunnerInit, RunnerStopInfo } from '../../claude/runner.js';
+import type { RunnerInit, RunnerStopInfo } from '../../claude/runnerTypes.js';
 import type { StartInputSource } from '../../claude/startInputs.js';
 import { stripInheritedIdentity } from '../../delegate/backend.js';
 import { piSpawnSpec, resolvePiInfo } from '../../delegate/pi.js';

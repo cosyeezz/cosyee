@@ -5,10 +5,12 @@ import { sanitizeDelegateTuning, tunedAllowList, tunedDenyList } from '@cosyee/s
 import { afterEach, describe, expect, it } from 'vitest';
 import { agyDelegateAgentContent, AGY_DELEGATE_AGENT_TOOLS } from './accounts/agy-env.js';
 import { CODEBUDDY_DENIED_TOOLS, ensureCodeBuddySettings } from './accounts/codebuddy-env.js';
-import { buildClaudeDelegateArgs, CLAUDE_DELEGATE_DISALLOWED_TOOLS } from './delegate/claudeBackend.js';
+import { buildClaudeDelegateArgs } from './delegate/claudeBackend.js';
+import { CLAUDE_DELEGATE_DISALLOWED_TOOLS } from './delegate/parse/claude.js';
 import { codexDelegateFeatureArgs, DELEGATE_FEATURE_ARGS } from './delegate/codexAppServer.js';
 import { DSH_DISABLED_PLUGINS, renderDshPatch } from './delegate/dshPatch.js';
-import { kirocliAgent, KIROCLI_EXCLUDED_TOOLS } from './delegate/kirocliAcp.js';
+import { kirocliAgent } from './delegate/kirocliAcp.js';
+import { KIROCLI_EXCLUDED_TOOLS } from './delegate/parse/kirocli.js';
 import { NATIVE_SUBAGENT_TOOLS } from './delegate/mcp.js';
 import { getDelegateTuning, setDelegateTuning } from './delegate/tuning.js';
 import { delegateTuningView } from './delegate/tuningView.js';

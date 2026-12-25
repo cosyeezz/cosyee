@@ -2,7 +2,7 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 import type { Json } from '../../transcript.js';
 import type { EngineEvent } from '../kit/events.js';
-import { agyModelNotReadyPrefix } from '../../delegate/agyAcp.js';
+import { agyModelNotReadyPrefix } from '../../delegate/parse/agy.js';
 import { AgyUsageAdapter } from '../../delegate/usage/agyUsage.js';
 
 export async function promptBlocks(text: string, cwd: string) {

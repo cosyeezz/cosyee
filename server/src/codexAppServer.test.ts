@@ -8,7 +8,15 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { ensureCodexHome } from './accounts/codex-env.js';
 import { setBrowserCallerReleaser } from './browser/caller.js';
 import { BackendError } from './delegate/backend.js';
-import { CodexBackend, codexNativeSubagentArgs, DELEGATE_FEATURE_ARGS, type CodexAccountRef, type CodexAccountSource, CodexPool, type CodexPoolOptions, type CodexRunOptions } from './delegate/codexAppServer.js';
+import {
+  CodexBackend,
+  codexNativeSubagentArgs,
+  DELEGATE_FEATURE_ARGS,
+  CodexPool,
+  type CodexPoolOptions,
+  type CodexRunOptions,
+} from './delegate/codexAppServer.js';
+import { type CodexAccountRef, type CodexAccountSource } from './delegate/parse/codex.js';
 import { codexDefaultAccountHome } from './paths.js';
 import { resetProxyRuntimeForTest, setProxyRuntime } from './proxy/runtime.js';
 import { createCodexRunner } from './translate/codexRunner.js';

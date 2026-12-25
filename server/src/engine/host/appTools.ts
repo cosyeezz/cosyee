@@ -4,7 +4,7 @@ import { randomUUID } from 'node:crypto';
 import { canonicalCosyeeToolName, type EngineToolActivity, type MainEngineId, type SessionConfig } from '@cosyee/shared';
 import { cleanCompactFocus, precompactChecklist } from '../../claude/compactChecklist.js';
 import { isDelegateBackendId } from '@cosyee/shared';
-import type { RunnerInit } from '../../claude/runner.js';
+import type { RunnerInit } from '../../claude/runnerTypes.js';
 import { SEARCH_TOOL_SPEC, type ToolResults } from '../../toolResults/index.js';
 import { sessionSendOkText } from '../../collab/sessionMsg.js';
 import { resolveSecretRequest, vaultTools } from '../../vault/mcp.js';

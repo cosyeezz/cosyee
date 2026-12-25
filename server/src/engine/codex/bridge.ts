@@ -1,5 +1,5 @@
 import { canonicalCosyeeToolName } from '@cosyee/shared';
-import type { RunnerInit } from '../../claude/runner.js';
+import type { RunnerInit } from '../../claude/runnerTypes.js';
 import { gateReason } from '../../claude/notices.js';
 import { SESSION_SEND_TOOL, sessionSendOkText } from '../../collab/sessionMsg.js';
 import { DelegateJobs } from '../../delegate/jobs.js';

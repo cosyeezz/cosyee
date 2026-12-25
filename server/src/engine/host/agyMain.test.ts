@@ -4,7 +4,7 @@ import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { afterEach, expect, it } from 'vitest';
 import type { CompressionProgress } from '@cosyee/shared';
-import type { RunnerInit, TurnEndInfo } from '../../claude/runner.js';
+import type { RunnerInit, TurnEndInfo } from '../../claude/runnerTypes.js';
 import type { DriverContext } from '../contract.js';
 import { claudeLaunch } from '../adapters/claude/cli.js';
 import { RuntimeGate } from '../runtime/index.js';

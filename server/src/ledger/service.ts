@@ -16,7 +16,8 @@ import {
   accountNames, createSummary, emptyUsageTotals, formatLocalDay, windowDetail, windowRanges, windowSummaries,
 } from './compute.js';
 import type { LedgerRequest, LedgerSink } from './sink.js';
-import { LedgerStore, RETENTION_MS } from './store.js';
+import { LedgerStore } from './store.js';
+import { RETENTION_MS } from './rows.js';
 import { EXTERNAL_TOLERANCE_MS, parseWindowId, sliceWindowShells, windowRequestBackends } from './windows.js';
 
 export interface LedgerServiceOptions {

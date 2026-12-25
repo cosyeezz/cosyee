@@ -28,7 +28,7 @@ import {
 import { killTree } from '../claude/bin.js';
 import { sanitizeLogLine } from '../delegate/agyCli.js';
 import { piAiProvidersDir, piSpawnSpec, resolvePiInfo, type PiInfo } from '../delegate/pi.js';
-import { parsePiModels, type PiAccountRef, type PiAccountSource } from '../delegate/piBackend.js';
+import { parsePiModels, type PiAccountRef, type PiAccountSource } from '../delegate/parse/pi.js';
 import { parseHelperLine, PI_LOGIN_HELPER_SOURCE } from '../delegate/piLoginHelper.js';
 import { PiRpcProcess } from '../delegate/piRpc.js';
 import { piAccountsRoot, pathKey } from '../paths.js';

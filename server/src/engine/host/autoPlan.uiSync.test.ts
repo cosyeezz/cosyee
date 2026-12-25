@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { join } from 'node:path';
 import { afterEach, expect, it } from 'vitest';
 import type { PermissionMode, SessionConfig } from '@cosyee/shared';
-import type { RunnerHooks } from '../../claude/runner.js';
+import type { RunnerHooks } from '../../claude/runnerTypes.js';
 import { fakeAdapter } from '../runtime/fake-adapter.js';
 import { createHostTestRegistry } from '../runtime/testing.js';
 import { createV2MainEngine } from './mainEngine.js';

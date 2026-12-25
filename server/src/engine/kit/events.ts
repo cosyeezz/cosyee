@@ -1,4 +1,4 @@
-export type EngineSource = 'agy' | 'pi' | 'codex';
+export type { EngineSource } from './toolNames.js';
 export type EditDiff = { type?: 'diff'; path: string; oldText?: string | null; newText: string };
 
 export type EngineEvent =

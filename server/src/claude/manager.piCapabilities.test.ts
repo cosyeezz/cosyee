@@ -3,7 +3,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, expect, it, vi } from 'vitest';
 import { Manager } from './manager.js';
-import type { RunnerInit } from './runner.js';
+import type { RunnerInit } from './runnerTypes.js';
 import { CapabilityService } from '../capabilities/service.js';
 import { SessionEngines } from '../engine/sessionEngines.js';
 import type { MainEngine } from '../engine/types.js';

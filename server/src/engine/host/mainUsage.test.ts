@@ -15,7 +15,7 @@ import { SessionEvents } from '../runtime/events.js';
 import { createV2MainEngine } from './mainEngine.js';
 import * as bin from '../../claude/bin.js';
 import { Manager } from '../../claude/manager.js';
-import type { RunnerInit } from '../../claude/runner.js';
+import type { RunnerInit } from '../../claude/runnerTypes.js';
 import * as codex from '../../delegate/codex.js';
 import { ledger } from '../../ledger/sink.js';
 import { LegacyFixture } from '../../usageService/legacy.fixture.js';

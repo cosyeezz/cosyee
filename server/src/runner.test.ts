@@ -11,7 +11,8 @@ import type { DelegateBackend } from './delegate/backend.js';
 import { CosyeeMcp, DELEGATE_TOOL_NAMES, NATIVE_SUBAGENT_TOOLS } from './delegate/mcp.js';
 import { DelegateJobs } from './delegate/jobs.js';
 import { removePrivateSettings, writePrivateSettings } from './claude/bin.js';
-import { REPLY_PROMPT, Runner, type RunnerStopInfo, type TurnEndInfo, WORK_PROMPT, buildArgs, cliPermissionMode, delegatePrompt, isDenied, validateConfig } from './claude/runner.js';
+import { REPLY_PROMPT, Runner, WORK_PROMPT, buildArgs, cliPermissionMode, delegatePrompt, isDenied } from './claude/runner.js';
+import { type RunnerStopInfo, type TurnEndInfo, validateConfig } from './claude/runnerTypes.js';
 import { assembleMainPrompt, joinPromptSegments } from './systemPrompt/assemble.js';
 import { guidanceTemplate } from './delegate/texts.js';
 

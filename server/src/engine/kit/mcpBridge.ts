@@ -1,6 +1,6 @@
 import { eagerBridgeTool } from './catalog.js';
 import { vaultTools } from '../../vault/mcp.js';
-import type { RunnerInit } from '../../claude/runner.js';
+import type { RunnerInit } from '../../claude/runnerTypes.js';
 import { bareToolName } from './toolNames.js';
 import { randomBytes } from 'node:crypto';
 import { canonicalCosyeeToolName, type ToolProfile } from '@cosyee/shared';

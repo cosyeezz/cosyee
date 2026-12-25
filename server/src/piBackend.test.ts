@@ -6,9 +6,15 @@ import { PassThrough } from 'node:stream';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { BackendError, type BackendCompactOptions, type BackendRunOptions } from './delegate/backend.js';
 import {
-  effortToPiLevel, fitPiLevel, parsePiModels, PiBackend, piLevelToEffort, piRunArgs, supportedPiLevels, toPiModelList,
-  type PiAccountRef, type PiAccountSource,
+  effortToPiLevel,
+  fitPiLevel,
+  PiBackend,
+  piLevelToEffort,
+  piRunArgs,
+  supportedPiLevels,
+  toPiModelList,
 } from './delegate/piBackend.js';
+import { parsePiModels, type PiAccountRef, type PiAccountSource } from './delegate/parse/pi.js';
 import type { PiInfo } from './delegate/pi.js';
 import { parsePiThinkingLevels } from './delegate/piLevels.js';
 import { PiAccounts } from './accounts/pi.js';

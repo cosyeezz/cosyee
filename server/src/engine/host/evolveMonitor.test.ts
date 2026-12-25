@@ -4,7 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import type { EngineEvent, SessionConfig, ToolCallRecord } from '@cosyee/shared';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import type { RunnerHooks } from '../../claude/runner.js';
+import type { RunnerHooks } from '../../claude/runnerTypes.js';
 import { EvolveService, isWaitTool } from '../../evolve/service.js';
 import type { DriverEvent } from '../contract.js';
 import { fakeAdapter } from '../runtime/fake-adapter.js';

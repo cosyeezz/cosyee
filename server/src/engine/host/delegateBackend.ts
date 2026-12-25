@@ -37,8 +37,17 @@ import {
 import { delegateLaunch, type DelegateLaunch } from '../adapters/claude/delegate.js';
 import { withDelegateSource } from '../delegateSource.js';
 import { withDirectScope, withoutDirectScope } from './directScope.js';
-import { CLAUDE_DELEGATE_DISALLOWED_TOOLS, type ClaudeBackendOptions, cachedMappedDelegateModels,
-  mappedDelegateModels, mapDefaultModel, kiroModelCheck, resolveClaudeDelegateParams, isAuthRetry, extractCompactUsage } from '../../delegate/claudeBackend.js';
+import {
+  CLAUDE_DELEGATE_DISALLOWED_TOOLS,
+  type ClaudeBackendOptions,
+  cachedMappedDelegateModels,
+  mappedDelegateModels,
+  mapDefaultModel,
+  kiroModelCheck,
+  resolveClaudeDelegateParams,
+  isAuthRetry,
+  extractCompactUsage,
+} from '../../delegate/parse/claude.js';
 import { ClaudeUsageAdapter } from '../../delegate/usage/claudeUsage.js';
 import { safePush } from '../../delegate/usage/index.js';
 import { NATIVE_SUBAGENT_TOOLS } from '../../delegate/mcp.js';

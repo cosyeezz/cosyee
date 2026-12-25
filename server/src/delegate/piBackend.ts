@@ -19,9 +19,13 @@ import { piAccountEnv, ensurePiAgentDir, ensurePiCompactionSettings } from '../a
 import { piAccountsRoot } from '../paths.js';
 import { ensurePiCustomCapabilities, isPiAuthError, plainPiAccountDir, readPiCapabilities } from '../accounts/pi-status.js';
 import {
-  effortToPiLevel, effortsForLevels, normalizePiLevel, normalizePiLevels, parsePiModelList,
-  parsePiThinkingLevels, piLevelToEffort,
-  type ParsePiModelOptions, type PiCapabilityMap, type PiThinkingLevel,
+  effortToPiLevel,
+  effortsForLevels,
+  normalizePiLevel,
+  normalizePiLevels,
+  parsePiThinkingLevels,
+  piLevelToEffort,
+  type PiThinkingLevel,
 } from './piLevels.js';
 import { BackendError, stripInheritedIdentity, taskIdentityEnv, type BackendCompactOptions, type BackendCompactResult, type BackendResult, type BackendRunOptions, type DelegateBackend } from './backend.js';
 import { PI_NOT_LOGGED_IN, piSpawnSpec, resolvePiInfo, type PiInfo } from './pi.js';
@@ -29,35 +33,7 @@ import { PiEventTranslator, type PiCompactionEnd } from './piEvents.js';
 import { delegateEnv, delegateMeta } from '../proxy/env.js';
 import { PiRpcProcess } from './piRpc.js';
 import { PiUsageAdapter, safePush } from './usage/index.js';
-
-type Obj = Record<string, unknown>;
-const isObj = (v: unknown): v is Obj => typeof v === 'object' && v !== null && !Array.isArray(v);
-
-export interface PiAccountRef {
-  id: string;
-  generation?: number;
-  /** PI_CODING_AGENT_DIR */
-  dir: string;
-  /** auth.json 里的提供方 id；运行时只用这个提供方的模型 */
-  provider: string;
-  label?: string;
-}
-
-/** 账号模块要实现的接口 */
-export interface PiAccountSource {
-  /** 当前账号；一个账号都没有为 null */
-  active(): PiAccountRef | null;
-  accountFor(id: string): PiAccountRef | null;
-  /** 账号是否已登录（看凭据文件与最近的认证失败，不起进程不联网）；账号不存在为 null */
-  loggedIn(id: string): boolean | null;
-  /** 运行报认证失败：标记账号需要重新登录 */
-  noteAuthError?(id: string, message: string): void;
-  /** 运行成功（拿到过模型回复）：清除认证失败标记 */
-  noteAuthOk?(id: string): void;
-  /** 持有到进程真实关闭。模型查询只占用目录，不计入执行任务数。 */
-  track?(id: string, generation?: number, purpose?: 'run' | 'models'): () => void;
-  captureAccount?(id: string): () => boolean;
-}
+import { type Obj, isObj, type PiAccountRef, type PiAccountSource, type PiModelInfo, parsePiModels } from './parse/pi.js';
 
 const NO_ACCOUNTS: PiAccountSource = { active: () => null, accountFor: () => null, loggedIn: () => null };
 
@@ -68,31 +44,6 @@ export function piNotLoggedInMessage(account: PiAccountRef | null): string {
 
 export { PI_THINKING_LEVELS, effortToPiLevel, piLevelToEffort, supportedPiLevels } from './piLevels.js';
 export type { PiThinkingLevel } from './piLevels.js';
-
-export interface PiModelInfo {
-  id: string;
-  name: string;
-  provider: string;
-  levels: PiThinkingLevel[];
-  contextWindow: number | null;
-  defaultEffort?: string;
-  effortDescriptions?: Record<string, string>;
-  unsupportedEfforts?: string[];
-}
-
-/** get_available_models 的 data → 该提供方的模型 */
-export function parsePiModels(
-  data: unknown,
-  provider: string,
-  capabilitiesOrOptions?: PiCapabilityMap | ParsePiModelOptions,
-  current?: { model: string; levels: readonly string[] } | null,
-): PiModelInfo[] {
-  const opts: ParsePiModelOptions = isObj(capabilitiesOrOptions)
-    && ('capabilities' in capabilitiesOrOptions || 'current' in capabilitiesOrOptions)
-    ? capabilitiesOrOptions as ParsePiModelOptions
-    : { capabilities: capabilitiesOrOptions as PiCapabilityMap | undefined, current };
-  return parsePiModelList(data, provider, opts);
-}
 
 /** 模型的可选强度（只有 off 时视为不支持选择强度） */
 function effortsOf(m: PiModelInfo): DelegateEffort[] {

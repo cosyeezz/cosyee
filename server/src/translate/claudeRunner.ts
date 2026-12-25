@@ -10,7 +10,7 @@ import { isIsolatedDir } from '../accounts/isolated.js';
 import { fault } from '../engine/contract.js';
 import { apiFlagEnv, claudeEnv, credStorageDirFor, killTree, removePrivateSettings, spawnSpec, writePrivateSettings, watchProxyChild } from '../claude/bin.js';
 import { formatSpawnCmd, recordChild } from '../childRegistry.js';
-import { kiroModelCheck } from '../delegate/claudeBackend.js';
+import { kiroModelCheck } from '../delegate/parse/claude.js';
 import { ClaudeUsageAdapter } from '../delegate/usage/claudeUsage.js';
 import { LineSplitter, parseLine } from '../transcript.js';
 import { checkTranslatePrompt, NoTranslateAccountError, pickTranslateAccount, StaleTranslateAccountError, waitTranslateReady, type TextRouteStep, type TranslateCreateOptions, type TranslateRun, type TranslateRunResult, type TranslateRunner } from './engine.js';

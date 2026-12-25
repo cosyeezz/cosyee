@@ -8,7 +8,6 @@ import {
   AcpRpcError,
   DEFAULT_PROMPTS_PER_PROC,
   MAX_DELEGATES_PER_CWD,
-  type AcpAccountRef,
   type AcpCachedModels,
   type AcpConfigureSessionContext,
   type AcpFlavor,
@@ -16,6 +15,7 @@ import {
   type AcpSessionRpc,
   type AcpUsageAdapter,
 } from './delegate/acpPool.js';
+import { type AcpAccountRef } from './delegate/parse/acp.js';
 import { agyAcpFlavor } from './delegate/agyAcp.js';
 import { codebuddyAcpFlavor } from './delegate/codebuddyAcp.js';
 import { resetProxyRuntimeForTest, setProxyRuntime } from './proxy/runtime.js';

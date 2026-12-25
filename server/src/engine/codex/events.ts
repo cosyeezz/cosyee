@@ -1,4 +1,4 @@
-import type { RunnerStopInfo } from '../../claude/runner.js';
+import type { RunnerStopInfo } from '../../claude/runnerTypes.js';
 import { describeTurnError, fileToolShape, mcpOutput, parseChanges, unwrapShellCommand } from '../../delegate/codexEvents.js';
 import { N, parseTokenUsage } from '../../delegate/codexProtocol.js';
 import type { Json } from '../../transcript.js';

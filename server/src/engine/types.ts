@@ -13,7 +13,7 @@ import type {
   MainEngineId,
 } from '@cosyee/shared';
 import type { InflightPhase } from '../state.js';
-import type { DrainReason, RunnerHooks } from '../claude/runner.js';
+import type { DrainReason, RunnerHooks } from '../claude/runnerTypes.js';
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 type Json = Record<string, any>;

@@ -12,12 +12,10 @@ import { resetProxyRuntimeForTest, setProxyRuntime } from './proxy/runtime.js';
 import { NATIVE_SUBAGENT_TOOLS } from './delegate/mcp.js';
 import { claudeModelDisplayName, type ApiModelMap, type CachePoint, type CliModel } from '@cosyee/shared';
 import type { ApiConfig } from './accounts/api-config.js';
+import { buildClaudeCompactArgs, buildClaudeDelegateArgs, ClaudeBackend } from './delegate/claudeBackend.js';
 import {
-  buildClaudeCompactArgs,
-  buildClaudeDelegateArgs,
   cachedMappedDelegateModels,
   CLAUDE_DELEGATE_DISALLOWED_TOOLS,
-  ClaudeBackend,
   claudeNativeCompactWindow,
   ClaudeStreamTranslator,
   isAuthRetry,
@@ -27,7 +25,7 @@ import {
   mapSupportsModel,
   parseCompactBoundary,
   resolveClaudeDelegateParams,
-} from './delegate/claudeBackend.js';
+} from './delegate/parse/claude.js';
 import type { Json } from './transcript.js';
 
 describe('ClaudeStreamTranslator（stream-json -> ACP update）', () => {

@@ -1,4 +1,4 @@
-import type { RunnerStopInfo } from '../../claude/runner.js';
+import type { RunnerStopInfo } from '../../claude/runnerTypes.js';
 import { piToolOutput } from '../../delegate/piEvents.js';
 import type { Json } from '../../transcript.js';
 import type { EngineEvent } from '../kit/events.js';

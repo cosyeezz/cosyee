@@ -1,7 +1,7 @@
 // 认出「回答其实是报错」：有的后端把额度用完 / 限流 / 登录失效的提示当成一次正常结束的回答返回。
 // 只在这次 prompt 没调用过任何工具时用。宁可漏判也不误判，三个条件都满足才算：
 // 回答很短（不是报告）、开头就是报错的写法（只是正文里提到不算）、内容匹配已知的额度 / 限流 / 鉴权 / 模型报错
-import { agyModelNotReady } from './agyAcp.js';
+import { agyModelNotReady } from './parse/agy.js';
 import { GENERIC_QUOTA_RE, parseQuotaError } from './quota.js';
 
 const MAX_LENGTH = 600;

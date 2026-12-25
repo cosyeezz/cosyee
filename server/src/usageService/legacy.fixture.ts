@@ -1,7 +1,7 @@
 // 冻结的旧表样本与冲突规则，仅用于构造迁入源和独立参考结果。无默认目录、定时器、升级或清理。
 import { createRequire } from 'node:module';
 import type { LedgerRequest, LedgerSnapshot } from '../ledger/sink.js';
-import { requestFromRow, snapshotFromRow } from '../ledger/store.js';
+import { requestFromRow, snapshotFromRow } from '../ledger/rows.js';
 
 const { DatabaseSync }: typeof import('node:sqlite') = createRequire(import.meta.url)('node:sqlite');
 type Filter = { account?: string; backend?: string; session?: string; kind?: string; sinceAt?: number; untilAt?: number };

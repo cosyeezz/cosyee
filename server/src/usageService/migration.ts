@@ -2,7 +2,7 @@ import { readFileSync, statSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import path from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
-import { requestFromRow, snapshotFromRow } from '../ledger/store.js';
+import { requestFromRow, snapshotFromRow } from '../ledger/rows.js';
 import { writeJsonAtomicSync } from '../state.js';
 import { aliases, toFact, type Fact } from './event.ts';
 import { quotaKey } from './facts.ts';

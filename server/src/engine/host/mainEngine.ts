@@ -5,7 +5,7 @@ import {
   type EngineSessionInfo, type EngineUsage, type PermissionMode, type PromptReply, type QueueItem,
   type MainEngineId, type RunStatus, type SessionConfig,
 } from '@cosyee/shared';
-import type { RunnerInit, TurnEndInfo } from '../../claude/runner.js';
+import type { RunnerInit, TurnEndInfo } from '../../claude/runnerTypes.js';
 import { toPendingPrompt } from '../../claude/promptStore.js';
 import { EngineFault, fault, isNotSent, type EngineSession } from '../contract.js';
 import { SessionCards } from '../consumers/cards.js';

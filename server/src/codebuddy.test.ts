@@ -24,11 +24,11 @@ import {
   codebuddyAcpFlavor,
   isCodeBuddyCompactMarker,
   nearestEffort,
-  parseCodeBuddyModels,
   setCodeBuddyQuotaSink,
   toDelegateModels,
   withSystemPrompt,
 } from './delegate/codebuddyAcp.js';
+import { parseCodeBuddyModels } from './delegate/parse/codebuddy.js';
 import { CodeBuddyUsageAdapter, parseCodeBuddyQuota } from './delegate/usage/codebuddyUsage.js';
 import { createHandler } from './http.js';
 import { Pins } from './pins.js';

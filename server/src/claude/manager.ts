@@ -133,7 +133,15 @@ import { acpCaps, claudeCaps, isAcpEngine, type AcpEngineId, type EngineCaps, ty
 import type { SessionEngineBinding, SessionEngines } from '../engine/sessionEngines.js';
 import type { ForkIntent } from '../engine/runtime/operations.js';
 import type { RecordData } from '../engine/runtime/store.js';
-import { type DrainReason, reportPrompt, Runner, type RunnerStopInfo, type RunnerTimings, type TurnEndInfo, type RunnerInit } from './runner.js';
+import { Runner } from './runner.js';
+import {
+  type DrainReason,
+  reportPrompt,
+  type RunnerStopInfo,
+  type RunnerTimings,
+  type TurnEndInfo,
+  type RunnerInit,
+} from './runnerTypes.js';
 import type { PromptSegment } from '@cosyee/shared';
 import { guidanceTemplate } from '../delegate/texts.js';
 import { bridgePromptParts } from '../systemPrompt/runtime.js';

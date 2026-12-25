@@ -7,10 +7,8 @@ import {
 import type { InflightPhase } from '../../state.js';
 import type { EngineHooks, EngineId } from '../types.js';
 import { validateEngineConfig } from '../validate.js';
-import {
-  DRAIN_STOP_REASONS, SHUTDOWN_PROMPT_DENY_MESSAGE,
-  type DrainReason, type RunnerStopInfo, type TurnEndInfo,
-} from '../../claude/runner.js';
+import { DRAIN_STOP_REASONS, SHUTDOWN_PROMPT_DENY_MESSAGE } from '../../claude/runner.js';
+import { type DrainReason, type RunnerStopInfo, type TurnEndInfo } from '../../claude/runnerTypes.js';
 import { PLAN_APPROVED_NOTE } from '../../claude/notices.js';
 import { type PromptStore, sanitizeQuestions } from '../../claude/promptStore.js';
 import type { QueuedMessageHeldReason, QueueStore } from '../../claude/queueStore.js';

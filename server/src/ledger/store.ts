@@ -9,18 +9,16 @@ import { beginSpan } from '../observability/host.js';
 import { createRequire } from 'node:module';
 import path from 'node:path';
 import type { DatabaseSync, SQLInputValue, StatementSync } from 'node:sqlite';
-import type { LedgerAccountKind, LedgerBackend, LedgerLayer, LedgerWindowKind } from '@cosyee/shared';
+import type { LedgerBackend, LedgerWindowKind } from '@cosyee/shared';
 import { cosyeeHome } from '../paths.js';
 import { scheduler } from '../scheduler/index.js';
 import type { LedgerRequest, LedgerSink, LedgerSnapshot } from './sink.js';
+import { RETENTION_MS, requestFromRow, snapshotFromRow } from './rows.js';
 
 const require = createRequire(import.meta.url);
 function loadSqlite(): { DatabaseSync: typeof DatabaseSync } {
   return require('node:sqlite') as { DatabaseSync: typeof DatabaseSync };
 }
-
-export const RETENTION_DAYS = 180;
-export const RETENTION_MS = RETENTION_DAYS * 24 * 3600_000;
 const DAY_MS = 24 * 3600_000;
 const DEFAULT_FLUSH_INTERVAL_MS = 2000;
 const DEFAULT_BATCH_SIZE = 200;
@@ -41,50 +39,6 @@ export interface LedgerStoreOptions {
   flushIntervalMs?: number;
   batchSize?: number;
   maxQueue?: number;
-}
-
-export function requestFromRow(row: Record<string, unknown>): LedgerRequest {
-  return {
-    backend: row.backend as LedgerBackend,
-    id: String(row.id),
-    at: Number(row.at),
-    account: String(row.account),
-    accountKind: row.account_kind as LedgerAccountKind,
-    session: row.session == null ? null : String(row.session),
-    layer: row.layer as LedgerLayer,
-    agent: row.agent == null ? null : String(row.agent),
-    toolUseId: row.tool_use_id == null ? null : String(row.tool_use_id),
-    model: row.model == null ? null : String(row.model),
-    effort: row.effort == null ? null : String(row.effort),
-    input: Number(row.input),
-    create5m: Number(row.create5m),
-    create1h: Number(row.create1h),
-    read: Number(row.read),
-    output: Number(row.output),
-    reasoning: Number(row.reasoning),
-    fast: Number(row.fast) !== 0,
-    usGeo: Number(row.us_geo) !== 0,
-    estimated: Number(row.estimated) !== 0,
-    allocated: Number(row.allocated) !== 0,
-    ...(Number(row.credits) > 0 ? { credits: Number(row.credits) } : {}),
-  };
-}
-
-export function snapshotFromRow(row: Record<string, unknown>): LedgerSnapshot {
-  return {
-    backend: row.backend as LedgerBackend,
-    account: String(row.account),
-    accountKind: row.account_kind as LedgerAccountKind,
-    kind: row.kind as LedgerWindowKind,
-    group: row.grp === null || row.grp === undefined ? null : String(row.grp),
-    at: Number(row.at),
-    percent: Number(row.percent),
-    resetsAt: row.resets_at === null || row.resets_at === undefined ? null : Number(row.resets_at),
-    windowMs: row.window_ms === null || row.window_ms === undefined ? null : Number(row.window_ms),
-    source: row.source === 'event' ? 'event' : 'probe',
-    used: row.used === null || row.used === undefined ? null : Number(row.used),
-    limit: row.limit === null || row.limit === undefined ? null : Number(row.limit),
-  };
 }
 
 export interface SnapshotQuery {

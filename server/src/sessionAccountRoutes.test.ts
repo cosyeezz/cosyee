@@ -19,7 +19,7 @@ import { Accounts, DEFAULT_ID } from './accounts/index.js';
 import { writeApiConfig } from './accounts/api-config.js';
 import { AccountSwitchLog } from './accounts/switchLog.js';
 import { Manager, type AccountSwitchEvent, type Client } from './claude/manager.js';
-import type { RunnerStopInfo } from './claude/runner.js';
+import type { RunnerStopInfo } from './claude/runnerTypes.js';
 import { createHandler, type HttpDeps, type KiroBalanceSource } from './http.js';
 import { buildAccountUsageSegments, createLedger } from './ledger/service.js';
 import type { LedgerRequest } from './ledger/sink.js';

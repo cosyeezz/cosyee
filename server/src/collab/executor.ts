@@ -8,7 +8,7 @@ import {
   type SessionDetail,
 } from '@cosyee/shared';
 import type { PeerTurnEvent, PeerTurnListener, PeerTurnStartParams } from '../claude/manager.js';
-import type { TurnEndInfo } from '../claude/runner.js';
+import type { TurnEndInfo } from '../claude/runnerTypes.js';
 import { ClaudeUsageAdapter } from '../delegate/usage/claudeUsage.js';
 import { safePush } from '../delegate/usage/index.js';
 import { isExistingDir, normalizeDir, pathKey } from '../paths.js';

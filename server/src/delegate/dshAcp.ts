@@ -17,16 +17,8 @@ import { delegateEnv, delegateMeta } from '../proxy/env.js';
 import { formatSpawnCmd, recordChild } from '../childRegistry.js';
 import { dshAccountsRoot } from '../paths.js';
 import type { Json } from '../transcript.js';
-import {
-  AcpBackend,
-  AcpPool,
-  AcpRpcError,
-  defaultPermissionResult,
-  type AcpAccountRef,
-  type AcpAccountSource,
-  type AcpCompactContext,
-  type AcpFlavor,
-} from './acpPool.js';
+import { AcpBackend, AcpPool, AcpRpcError, defaultPermissionResult, type AcpCompactContext, type AcpFlavor } from './acpPool.js';
+import { type AcpAccountRef, type AcpAccountSource } from './parse/acp.js';
 import { BackendError, type BackendCompactResult, type BackendResult, type BackendRunOptions } from './backend.js';
 import { RpcError } from './codexProtocol.js';
 import { DSH_NOT_LOGGED_IN, resolveDsh, resolveDshNodeDetailed } from './dsh.js';

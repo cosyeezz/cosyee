@@ -1,5 +1,5 @@
 import { EFFORTS, isMainEffort, isSafeEffortValue, type Effort, type ModelEffortMeta, type SessionConfig } from '@cosyee/shared';
-import { validateConfig } from '../claude/runner.js';
+import { validateConfig } from '../claude/runnerTypes.js';
 import type { EngineId } from './types.js';
 
 export const agyModels = ['gemini-4-hydrogen-low'];

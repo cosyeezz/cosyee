@@ -15,14 +15,12 @@ import {
 import { sessionCallerOf } from '../../browser/caller.js';
 import { renderDecisions } from '../../claude/decisionStore.js';
 import { killTree, killTreeSync } from '../../claude/bin.js';
-import { toolCallSummary, type RunnerInit } from '../../claude/runner.js';
+import { toolCallSummary } from '../../claude/runner.js';
+import { type RunnerInit } from '../../claude/runnerTypes.js';
 import type { StartInputSource } from '../../claude/startInputs.js';
 import { resolveCodexInfo, probeCodexVersion } from '../../delegate/codex.js';
-import {
-  autoCompactConfigParam,
-  CodexProc,
-  CODEX_DELEGATE_DISABLED_FEATURES,
-} from '../../delegate/codexAppServer.js';
+import { autoCompactConfigParam, CodexProc } from '../../delegate/codexAppServer.js';
+import { CODEX_DELEGATE_DISABLED_FEATURES } from '../../delegate/parse/codex.js';
 import { codexVersionTooOldMessage, MIN_CODEX_VERSION, type ModelListPage, N, SR, parseCodexVersion, parseModelPage, turnIdOf, versionLess } from '../../delegate/codexProtocol.js';
 import { CodexUsageAdapter } from '../../delegate/usage/codexUsage.js';
 import { baseClaudeHome } from '../../paths.js';

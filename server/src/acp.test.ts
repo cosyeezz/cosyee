@@ -27,7 +27,8 @@ import {
   REJECTED_TOOL_OUTPUT,
   rejectedContinuePrompt,
 } from './delegate/acpPool.js';
-import { agyAcpFlavor, agyModelNotReady, agyModelNotReadyPrefix, agyQuotaError, agyUpstreamError } from './delegate/agyAcp.js';
+import { agyAcpFlavor } from './delegate/agyAcp.js';
+import { agyModelNotReady, agyModelNotReadyPrefix, agyQuotaError, agyUpstreamError } from './delegate/parse/agy.js';
 import { BackendError } from './delegate/backend.js';
 import { AcpTranslatePools } from './translate/acpRunner.js';
 import type { TranslateRun } from './translate/engine.js';

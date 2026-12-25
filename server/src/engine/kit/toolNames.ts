@@ -1,6 +1,7 @@
 import { canonicalCosyeeToolName, normalizeAgyFile } from '@cosyee/shared';
-import type { EngineSource } from './events.js';
 import type { Json } from '../../transcript.js';
+
+export type EngineSource = 'agy' | 'pi' | 'codex';
 
 type Obj = Record<string, unknown>;
 const isObj = (v: unknown): v is Obj => typeof v === 'object' && v !== null && !Array.isArray(v);

@@ -9,7 +9,7 @@ import {
   type LedgerAccountKind, type LedgerBackend, type OpenSession,
 } from '@cosyee/shared';
 import type { LedgerRequest } from '../../ledger/sink.js';
-import { RETENTION_MS } from '../../ledger/store.js';
+import { RETENTION_MS } from '../../ledger/rows.js';
 import { LegacyFixture } from '../../usageService/legacy.fixture.js';
 import type { DriverEvent, EngineAdapter, EngineDriver } from '../contract.js';
 import { fakeAdapter } from '../runtime/fake-adapter.js';

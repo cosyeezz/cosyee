@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import type { Effort, PermissionMode, SessionConfig } from '@cosyee/shared';
-import { validateConfig } from '../claude/runner.js';
+import { validateConfig } from '../claude/runnerTypes.js';
 import { effortAllowedForEngine, isPiModelEffortAllowed, validateEngineConfig } from './validate.js';
 
 describe('validateConfig 与 validateEngineConfig 逐项校验', () => {

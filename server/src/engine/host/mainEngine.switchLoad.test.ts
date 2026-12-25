@@ -8,7 +8,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { SessionConfig } from '@cosyee/shared';
 import { Manager, type SessionConfigStore } from '../../claude/manager.js';
 import * as bin from '../../claude/bin.js';
-import type { RunnerTimings } from '../../claude/runner.js';
+import type { RunnerTimings } from '../../claude/runnerTypes.js';
 import { QueueStore } from '../../claude/queueStore.js';
 import { PromptStore } from '../../claude/promptStore.js';
 import { Sessions } from '../../sessions.js';

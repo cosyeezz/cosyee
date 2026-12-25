@@ -1,5 +1,5 @@
 import { DEFAULT_SUBAGENTS, isAccountFamily, DEFAULT_DELEGATE_MAX_RUNS, filterDisabledToolsForEngine } from '@cosyee/shared';
-import type { RunnerInit } from '../../claude/runner.js';
+import type { RunnerInit } from '../../claude/runnerTypes.js';
 import { baseClaudeHome } from '../../paths.js';
 import { sessionSendOkText, SESSION_SEND_TOOL } from '../../collab/sessionMsg.js';
 import { RECORD_DECISION_TOOL, REQUEST_COMPACTION_TOOL } from '../../delegate/mcp.js';
@@ -14,7 +14,7 @@ import {
   routeDefaults,
   type RouteDeps,
 } from '../../delegate/routes.js';
-import { unavailableDelegateBackend, routeUnavailableReason } from '../kit/delegateContext.js';
+import { unavailableDelegateBackend, routeUnavailableReason } from '../kit/routeReason.js';
 import { bridgePromptParts } from '../../systemPrompt/runtime.js';
 import { joinPromptSegments, visibleSkills, type SkillScope } from '../../systemPrompt/assemble.js';
 import type { EngineCore } from '../kit/core.js';

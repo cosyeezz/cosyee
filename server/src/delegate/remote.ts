@@ -15,7 +15,7 @@ import {
 import { MAIL_OLD_VERSION_ERROR, type Mailbox } from '../collab/mailbox.js';
 import type { Json } from '../transcript.js';
 import { BackendError, type BackendResult, type BackendRunOptions, type DelegateBackend } from './backend.js';
-import { ClaudeStreamTranslator } from './claudeBackend.js';
+import { ClaudeStreamTranslator } from './parse/claude.js';
 import { ClaudeUsageAdapter } from './usage/claudeUsage.js';
 import { safePush } from './usage/index.js';
 

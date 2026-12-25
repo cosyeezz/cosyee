@@ -14,7 +14,7 @@ import { isDeepStrictEqual } from 'node:util';
 import type { AccountDedupeResult, AccountLogin, AgyAccountEntry, AgyAccountList, AgyQuota, AgyResetProbeStatus, AgyTestResult } from '@cosyee/shared';
 import { killTree, spawnSpec } from '../claude/bin.js';
 import { resolveAgy } from '../delegate/agy.js';
-import { agyQuotaError, agyUpstreamError } from '../delegate/agyAcp.js';
+import { agyQuotaError, agyUpstreamError } from '../delegate/parse/agy.js';
 import { parseAvailable } from '../delegate/models.js';
 import { agyAccountsRoot, isSessionUuid, pathKey } from '../paths.js';
 import { type Json, LineSplitter } from '../transcript.js';
