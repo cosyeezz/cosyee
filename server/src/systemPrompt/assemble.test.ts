@@ -15,6 +15,7 @@ import {
   REPLY_PROMPT,
   WORK_PROMPT,
 } from './assemble.js';
+import { bridgePromptParts } from './runtime.js';
 
 describe('assembleMainPrompt', () => {
   const tpl = FACTORY_TEXTS['prompts/guidance.md']!;
@@ -283,4 +284,47 @@ it('Codex 计划工具使用单层 MCP 前缀', () => {
   }));
   expect(prompt.split('\n').find(line => line.includes('mcp__cosyee__EnterPlanMode')))
       .toMatchInlineSnapshot('"用 mcp__cosyee__EnterPlanMode 进入计划模式，用 mcp__cosyee__ExitPlanMode 提交完整方案，用 mcp__cosyee__AskUserQuestion 提问。"');
+});
+
+describe('bridgePromptParts', () => {
+  const render = (opts: Partial<Parameters<typeof bridgePromptParts>[0]> & { engine: Parameters<typeof bridgePromptParts>[0]['engine'] }) =>
+    joinPromptSegments(bridgePromptParts({
+      disabledTools: [],
+      disabledAgents: [],
+      caveman: null,
+      peer: '',
+      ...opts,
+    }));
+
+  it('禁用 mcp__cosyee__delegate 时不出现委派规则，启用时按可用 Agent 注入分工', () => {
+    const off = render({ engine: 'codex', disabledTools: ['mcp__cosyee__delegate'] });
+    expect(off).not.toMatch(/mcp__cosyee__delegate|深度调研/);
+
+    const withAll = render({ engine: 'codex', disabledTools: [], disabledAgents: [] });
+    expect(withAll).toContain('mcp__cosyee__delegate');
+    expect(withAll).toContain('research');
+    expect(withAll).toContain('verify');
+    expect(withAll).toContain('implement');
+
+    const onlyVerify = render({ engine: 'codex', disabledTools: [], disabledAgents: ['research', 'implement'] });
+    expect(onlyVerify).toContain('mcp__cosyee__delegate');
+    expect(onlyVerify).toContain('verify');
+    expect(onlyVerify).not.toContain('派 implement 前');
+
+    const noAgents = render({ engine: 'codex', disabledTools: [], disabledAgents: ['research', 'verify', 'implement'] });
+    expect(noAgents).toContain('mcp__cosyee__delegate');
+    expect(noAgents).not.toMatch(/\b(research|verify|implement)\b/);
+  });
+
+  it('非 Agy 引擎按 EnterPlanMode 是否禁用决定计划模式提示，Agy 按 permissionMode 决定', () => {
+    const codexPlanOn = render({ engine: 'codex', disabledTools: [] });
+    const codexPlanOff = render({ engine: 'codex', disabledTools: ['EnterPlanMode'] });
+    expect(codexPlanOn).toContain('方案格式：');
+    expect(codexPlanOff).not.toContain('方案格式：');
+
+    const agyPlanOff = render({ engine: 'agy', permissionMode: 'default' });
+    const agyPlanOn = render({ engine: 'agy', permissionMode: 'plan' });
+    expect(agyPlanOff).not.toContain('方案格式：');
+    expect(agyPlanOn).toContain('方案格式：');
+  });
 });

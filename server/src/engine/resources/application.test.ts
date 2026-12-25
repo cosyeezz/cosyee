@@ -3,6 +3,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import type { ResourceRequest } from '../contract.js';
+import { appResources } from '../host/appResources.js';
 import { createResourceResolver } from './application.js';
 
 let root: string, accountDir: string, pluginDir: string, cwd: string;
@@ -53,4 +54,31 @@ describe('虚拟机里的主会话资源', () => {
   it.each(['codebuddy', 'dsh', 'unknown'])('不能在虚拟机里运行的 %s 主会话仍拒绝', async type => {
     await expect(resolver().resolve(request({ type }))).rejects.toMatchObject({ code: 'UNSUPPORTED' });
   });
+
+  it.each(['claude', 'codex', 'pi', 'agy', 'kirocli'] as const)(
+    '虚拟机会话 %s 的资源里不出现宿主路径的外部 MCP，且应用资源入口拒绝 mcp.add',
+    async type => {
+      const hostMcp = { name: 'host-tool', transport: 'stdio' as const, command: 'C:\\tools\\mcp.exe', args: [] };
+      const ctx = {
+        engine: type,
+        accountId: 'a',
+        init: {
+          sessionId: 's',
+          cwd,
+          config: { permissionMode: 'default' },
+          account: { dir: accountDir },
+          pluginDir: () => pluginDir,
+        },
+      } as unknown as Parameters<typeof appResources>[0];
+      const appResolver = createResourceResolver(r => appResources(ctx, r));
+
+      const { resources } = await appResolver.resolve(request({ type }));
+      expect(resources.mcp).toEqual([]);
+      expect(JSON.stringify(resources.mcp)).not.toContain('C:\\tools\\mcp.exe');
+
+      await expect(
+        appResolver.resolve(request({ type, policy: { mcp: { add: [hostMcp] } } })),
+      ).rejects.toMatchObject({ code: 'UNSUPPORTED' });
+    },
+  );
 });
