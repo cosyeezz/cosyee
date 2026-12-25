@@ -27,7 +27,7 @@ import type {
   CodeBuddyLoginMethod,
   CodeBuddyQuotaObserved,
 } from '@cosyee/shared';
-import { killTree, watchProxyChild } from '../claude/bin.js';
+import { killTree, watchProxyChild } from '../cli/process.js';
 import { isTesting } from '../engine/runtime/diagnostic.js';
 import { withGatewayDomainEnv } from '../proxy/env.js';
 import { codebuddySpawnSpec, resolveCodeBuddy } from '../delegate/codebuddy.js';

@@ -13,7 +13,8 @@ import { isIsolatedDir } from './accounts/isolated.js';
 import { vmEgress } from './engine/contract.js';
 import { activeConfigDir } from './paths.js';
 import { LineSplitter } from './transcript.js';
-import { apiFlagEnv, claudeEnv, removePrivateSettings, resolveClaude, spawnSpec, writePrivateSettings, watchProxyChild } from './claude/bin.js';
+import { apiFlagEnv, claudeEnv, removePrivateSettings, resolveClaude, writePrivateSettings } from './claude/bin.js';
+import { spawnSpec, watchProxyChild } from './cli/process.js';
 
 type Json = Record<string, any>; // eslint-disable-line @typescript-eslint/no-explicit-any
 

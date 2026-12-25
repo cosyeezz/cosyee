@@ -6,7 +6,8 @@ import { DEFAULT_DIRECT_CIDRS, DEFAULT_DIRECT_DOMAINS } from '@cosyee/shared';
 import { delegateEnv, withProxyChildEnv, childExtraEnv, cidrToJavaHosts, gitSshCommand, javaNonProxyHosts, resetProxyEnvForTest } from './env.js';
 import { NONE_APPLIED, cdpOverrides, syncCdpOverrides } from './chrome.js';
 import { resetProxyRuntimeForTest, setProxyRuntime, type ProxyRuntime } from './runtime.js';
-import { apiFlagEnv, cleanEnv, watchProxyChild } from '../claude/bin.js';
+import { apiFlagEnv } from '../claude/bin.js';
+import { cleanEnv, watchProxyChild } from '../cli/process.js';
 import { defaultRunCommand } from '../delegate/cliCommon.js';
 import { codexAccountEnv } from '../accounts/codex-env.js';
 

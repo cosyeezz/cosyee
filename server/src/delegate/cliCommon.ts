@@ -8,7 +8,7 @@ import { type ChildProcess, spawn } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import { RunningError } from '../accounts/index.js';
-import { isFile, killTree, spawnSpec } from '../claude/bin.js';
+import { isFile, killTree, spawnSpec } from '../cli/process.js';
 import { HttpError } from '../workspaces.js';
 
 const JOB_TIMEOUT_MS = 10 * 60_000;

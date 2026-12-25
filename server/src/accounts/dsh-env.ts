@@ -3,7 +3,7 @@
 // DSH_AGENTS_HOME 也指进去，不读用户全局的 ~/.agents（技能 / 记忆）。
 import fs from 'node:fs';
 import path from 'node:path';
-import { cleanEnv } from '../claude/bin.js';
+import { cleanEnv } from '../cli/process.js';
 
 /** 不能带进子进程的 Cosyee 内部变量（同 codex-env） */
 const COSYEE_SENSITIVE = /^COSYEE_(?:AGENT_TOKEN|API_URL|HOST|PORT|WEB_PORT|HOME|ACCOUNTS_DIR|[A-Z_]*ACCOUNTS_DIR|DEFS|TERM_[A-Z_]*|TERMINAL_CWD|KIRO_RS|SNIPPET|PICKER_PS|DSH)$|^COSYEE_[A-Z_]*(?:TOKEN|SECRET|KEY|PASSWORD)$/i;

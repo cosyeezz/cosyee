@@ -4,7 +4,7 @@ import { spawn, type ChildProcess } from 'node:child_process';
 import fs from 'node:fs';
 import net from 'node:net';
 import path from 'node:path';
-import { killTree, killTreeSync } from '../../claude/bin.js';
+import { killTree, killTreeSync } from '../../cli/process.js';
 import { proxyDir } from '../settings.js';
 import type { KernelKind } from '../../egress/subscription.js';
 

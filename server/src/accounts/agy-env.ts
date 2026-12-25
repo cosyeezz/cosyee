@@ -1,7 +1,7 @@
 // Antigravity CLI（agy）多账号的环境变量与额外参数：集中在这里，登录与运行都只走这里。
 import os from 'node:os';
 import path from 'node:path';
-import { cleanEnv } from '../claude/bin.js';
+import { cleanEnv } from '../cli/process.js';
 import { HttpError } from '../workspaces.js';
 import { isIsolatedDir } from './isolated.js';
 

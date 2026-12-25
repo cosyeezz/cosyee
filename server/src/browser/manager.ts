@@ -30,7 +30,7 @@ import type {
   BrowserTabViewMode,
   BrowserTabViewResult,
 } from '@cosyee/shared';
-import { killTree, listProcesses, type ProcessInfo } from '../claude/bin.js';
+import { killTree, listProcesses, type ProcessInfo } from '../cli/process.js';
 import { cosyeeHome } from '../paths.js';
 import { scheduler } from '../scheduler/index.js';
 import { HttpError } from '../workspaces.js';

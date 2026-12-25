@@ -12,7 +12,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 import type { AccountDedupeResult, AccountLogin, AgyAccountEntry, AgyAccountList, AgyQuota, AgyResetProbeStatus, AgyTestResult } from '@cosyee/shared';
-import { killTree, spawnSpec } from '../claude/bin.js';
+import { killTree, spawnSpec } from '../cli/process.js';
 import { resolveAgy } from '../delegate/agy.js';
 import { agyAccountsRoot, isSessionUuid, pathKey } from '../paths.js';
 import { type Json, LineSplitter } from '../transcript.js';

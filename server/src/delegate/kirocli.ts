@@ -7,7 +7,7 @@ import { proxyPending, waitProxyReady, assertProxyReady } from '../proxy/runtime
 import { spawnSync } from 'node:child_process';
 import os from 'node:os';
 import path from 'node:path';
-import { cachedBinLookup, isFile } from '../claude/bin.js';
+import { cachedBinLookup, isFile } from '../cli/process.js';
 
 export type KiroCliInstallKind = 'standalone' | 'custom';
 

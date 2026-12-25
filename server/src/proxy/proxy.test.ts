@@ -22,7 +22,7 @@ import { acceptLanguageFor, probeExit } from './exit.js';
 import { mergeSettings, defaultProxySettings, normalizeSettings, ProxySettingsStore } from './settings.js';
 import { FileSecretBackend, SubscriptionSecrets } from './kernel/secrets.js';
 import { ProxyService } from './service.js';
-import { cleanEnv } from '../claude/bin.js';
+import { cleanEnv } from '../cli/process.js';
 
 function deferred<T>() {
   let resolve!: (value: T) => void;

@@ -4,7 +4,8 @@ import { execFile } from 'node:child_process';
 import fs from 'node:fs';
 import type { Account } from '@cosyee/shared';
 import { isIsolatedDir } from './accounts/isolated.js';
-import { claudeEnv, resolveClaude, spawnSpec } from './claude/bin.js';
+import { claudeEnv, resolveClaude } from './claude/bin.js';
+import { spawnSpec } from './cli/process.js';
 import { activeConfigDir, claudeJsonPath } from './paths.js';
 
 const TTL_OK = 10 * 60_000;

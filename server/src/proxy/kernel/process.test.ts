@@ -2,10 +2,10 @@ import type { ChildProcess, spawn } from 'node:child_process';
 import { EventEmitter } from 'node:events';
 import os from 'node:os';
 import { afterEach, expect, it, vi } from 'vitest';
-import { killTree } from '../../claude/bin.js';
+import { killTree } from '../../cli/process.js';
 import { KernelProcess } from './process.js';
 
-vi.mock('../../claude/bin.js', () => ({ killTree: vi.fn(), killTreeSync: vi.fn() }));
+vi.mock('../../cli/process.js', () => ({ killTree: vi.fn(), killTreeSync: vi.fn() }));
 
 const launch = { bin: 'fake', config: '{}', ports: [10001, 10002] };
 

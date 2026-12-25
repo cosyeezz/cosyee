@@ -25,7 +25,7 @@ import {
   type PiAccountList,
   type PiLoginMethod,
 } from '@cosyee/shared';
-import { killTree } from '../claude/bin.js';
+import { killTree } from '../cli/process.js';
 import { isTesting } from '../engine/runtime/diagnostic.js';
 import { resolveNodeBin } from '../engine/runtime/nodeBin.js';
 import { sanitizeLogLine } from '../delegate/agyCli.js';

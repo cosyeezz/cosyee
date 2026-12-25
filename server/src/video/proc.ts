@@ -1,7 +1,7 @@
 // 视频功能用的外部进程工具（ffmpeg / ffprobe / yt-dlp）：不走 shell、隐藏窗口、按行回调、超时与取消时杀进程树。
 
 import { spawn, type ChildProcess } from 'node:child_process';
-import { killTree } from '../claude/bin.js';
+import { killTree } from '../cli/process.js';
 
 /** 单路输出最多保留的字符数（超出部分只走 onLine，不进结果） */
 const CAPTURE_MAX = 4 * 1024 * 1024;

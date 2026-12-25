@@ -5,7 +5,7 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import type { KiroEngineStatus, KiroEngineVersion } from '@cosyee/shared';
-import { isFile, killTree, spawnSpec } from '../claude/bin.js';
+import { isFile, killTree, spawnSpec } from '../cli/process.js';
 import { cosyeeHome } from '../paths.js';
 import { HttpError } from '../workspaces.js';
 import { sanitizeKiroError, writeFileAtomic } from './sanitize.js';

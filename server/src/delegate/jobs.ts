@@ -35,7 +35,7 @@ import {
   type OrphanProcess,
   type SubagentRoute,
 } from '@cosyee/shared';
-import { collectDescendants, listProcesses, type ProcessInfo } from '../claude/bin.js';
+import { collectDescendants, listProcesses, type ProcessInfo } from '../cli/process.js';
 import type { Monitor } from '../evolve/monitor.js';
 import { currentEvolveWrapper } from '../evolve/skill.js';
 import { isLedgerBackend, recordDelegateUsage } from '../ledger/collect/delegate.js';

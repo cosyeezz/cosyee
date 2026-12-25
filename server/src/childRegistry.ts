@@ -1,7 +1,7 @@
 // 子进程 journal + 启动清理：服务被强杀（taskkill /F、任务管理器）后，下次启动据此清理孤儿后端进程。
 import fs from 'node:fs';
 import path from 'node:path';
-import { killTreeSync, listProcesses as defaultListProcesses, type ProcessInfo } from './claude/bin.js';
+import { killTreeSync, listProcesses as defaultListProcesses, type ProcessInfo } from './cli/process.js';
 
 export type ChildKind = 'claude-main' | 'cli-version' | 'cli-models' | 'acp' | 'codex' | 'claude-delegate' | 'pi';
 

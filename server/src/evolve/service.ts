@@ -33,7 +33,7 @@ import type {
   SkillUpstreamInfo,
   ToolCallRecord,
 } from '@cosyee/shared';
-import { killTree } from '../claude/bin.js';
+import { killTree } from '../cli/process.js';
 import { isInside } from '../files.js';
 import type { DelegateJobResultInfo, DelegateLongRunInfo } from '../delegate/jobs.js';
 import { classifyFailure } from '../delegate/failure.js';

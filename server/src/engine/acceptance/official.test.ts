@@ -97,7 +97,7 @@ for (const parent of engines) for (const child of engines) {
       vi.stubEnv('PI_OFFLINE', '1');
       vi.stubEnv('PI_TELEMETRY', '0');
       const base = await listen(model.server);
-      const { spawnSpec } = await import('../../claude/bin.js');
+      const { spawnSpec } = await import('../../cli/process.js');
       for (const engine of new Set([parent, child])) {
         const spec = spawnSpec(process.env['COSYEE_' + engine.toUpperCase()]!, ['--version']);
         const options = { cwd, windowsVerbatimArguments: spec.verbatim, encoding: 'utf8' as const, timeout: 15000 };

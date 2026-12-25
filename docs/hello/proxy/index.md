@@ -3,6 +3,7 @@ paths:
   - server/src/proxy/
   - shared/src/proxy.ts
   - server/src/claude/bin.ts
+  - server/src/cli/process.ts
   - server/src/engine/adapters/claude/session.ts
   - server/src/delegate/cliCommon.ts
   - server/src/delegate/codebuddyCli.ts
@@ -69,7 +70,7 @@ paths:
   - 启用代理不会改变存量进程的环境。Claude 和 Codex 启动后由 `watchProxyChild` 订阅网关变化，启用时回收无网关的旧进程，网关换端口或原有直连项被移除时也回收受影响的进程。下一轮按当前环境启动。正在运行的任务可能中断。Claude 的 `--settings` 同步写入代理变量，防止共享设置覆盖。网关同步取消不再允许的直连拨号并关闭对应的旧隧道。
   - 告警次数按轮询命中累计。多个已建立连接同毫秒首次出现时，先核对子进程启动时间、网关启用时间和监控启动时间。仅凭进程链经过 Bash 不能认定命令主动绕过代理。
   - `applyProxyEnv()` 把 `HTTPS_PROXY/HTTP_PROXY/ALL_PROXY/NO_PROXY`（大小写两份）写进服务端 `process.env`，off 时恢复启动时原值；**TZ 不写进服务端 process.env**。
-  - `cleanEnv()`（`claude/bin.ts`）与新引擎宿主启动（`engine/host/localProcess.ts`）经 `withProxyChildEnv()` 叠加代理变量和 `childExtraEnv()`：`TZ`（出口时区）、`JAVA_TOOL_OPTIONS`（追加 -Dhttp(s).proxyHost 等，旧的同名 -D 先去掉不重复；nonProxyHosts 由 `javaNonProxyHosts()` 生成，CIDR 按字节展开成 `10.*` / `192.168.*`，展开超 16 项或 IPv6 跳过）、`GIT_SSH_COMMAND`（Windows 用 Git for Windows 的 connect.exe，找不到则阻断；mac/Linux 用 `nc -X connect`，PATH 上没有 nc 则阻断；用户已设则不动）。agy/codex/pi/dsh 等 env 构造都经 `cleanEnv`。
+  - `cleanEnv()`（`cli/process.ts`）与新引擎宿主启动（`engine/host/localProcess.ts`）经 `withProxyChildEnv()` 叠加代理变量和 `childExtraEnv()`：`TZ`（出口时区）、`JAVA_TOOL_OPTIONS`（追加 -Dhttp(s).proxyHost 等，旧的同名 -D 先去掉不重复；nonProxyHosts 由 `javaNonProxyHosts()` 生成，CIDR 按字节展开成 `10.*` / `192.168.*`，展开超 16 项或 IPv6 跳过）、`GIT_SSH_COMMAND`（Windows 用 Git for Windows 的 connect.exe，找不到则阻断；mac/Linux 用 `nc -X connect`，PATH 上没有 nc 则阻断；用户已设则不动）。agy/codex/pi/dsh 等 env 构造都经 `cleanEnv`。
   - 全局 dispatcher `proxy/dispatcher.ts`：依赖 npm `undici`（~7.29，与 Node 24 内置 undici 主版本一致），ProxyService 构造时 `setGlobalDispatcher(CosyeeDispatcher)`（applyGlobals≠false），默认域名与允许网段直连、其余走网关；有测试证明内置 `fetch` 经过它。
   - Chrome：`chromeLaunchArgs({ proxyArgs })` 追加 `--proxy-server`、`--proxy-bypass-list`、`--force-webrtc-ip-handling-policy=disable_non_proxied_udp`、`--disable-quic`、`--host-resolver-rules=MAP * ~NOTFOUND , EXCLUDE …`；启动前 `disableSecureDns()` 写 `Local State` 的 `dns_over_https.mode=off`。`ChromeProcess` 在自己的浏览器级 CDP 连接上 `Target.setAutoAttach`，仅代理生效时通过 CDP 下发出口时区和浏览器语言（`browserLang` 默认 zh-CN，auto 跟随出口），出口或语言变化时重发（`proxy/chrome.ts attachCdpOverrides`）；`syncCdpOverrides()` 按 session 记已下发项，切 off 时只撤销自己下发过的（时区 `timezoneId:''`、locale `{}`、Accept-Language 用同一真实 UA 重发不带 acceptLanguage），从未下发过的不发命令。覆盖走 ChromeProcess 自己的连接，不经 relay，relay 对客户端 UA 覆盖的短路不受影响。启动参数签名存进 Chrome 状态文件 `proxySig`，与当前不一致时 `status.chromeNeedsRestart=true`。
   - 邮件 IMAP、视频 yt-dlp、模拟器启动参数统一取 gatewayUrl()，旧 proxy 字段忽略。OAuth 走全局 fetch。豆包四条 WS 共用 speechAgent，用户域名经网关 CONNECT。delegateProbe 通过 Node HTTPS Agent 的 proxyEnv 使用 HTTPS_PROXY。

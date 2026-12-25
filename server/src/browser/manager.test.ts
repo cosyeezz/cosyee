@@ -17,7 +17,7 @@ import {
   readDaemonPid,
 } from './manager.js';
 import type { BrowserInstall } from './install.js';
-import type { ProcessInfo } from '../claude/bin.js';
+import type { ProcessInfo } from '../cli/process.js';
 
 describe('内置浏览器身份', () => {
   let dir: string;

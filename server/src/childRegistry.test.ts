@@ -12,7 +12,7 @@ import {
   resetChildRegistry,
   type ChildRecord,
 } from './childRegistry.js';
-import type { ProcessInfo } from './claude/bin.js';
+import type { ProcessInfo } from './cli/process.js';
 
 function writeJournal(stateDir: string, ownerPid: number, ownerStartMs: number, records: ChildRecord[]): string {
   const dir = path.join(stateDir, 'children');

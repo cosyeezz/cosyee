@@ -6,7 +6,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import semver from 'semver';
-import { cachedBinLookup, isFile } from '../claude/bin.js';
+import { cachedBinLookup, isFile } from '../cli/process.js';
 import { cosyeeHome, pathKey } from '../paths.js';
 
 /** 未登录时给用户 / 模型看的提示 */

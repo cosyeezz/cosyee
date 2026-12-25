@@ -4,7 +4,7 @@ import readline from 'node:readline';
 import { fileURLToPath } from 'node:url';
 import { afterEach, describe, expect, it } from 'vitest';
 import { DELEGATE_BACKEND_IDS, type DelegateBackendId, type OrphanProcess } from '@cosyee/shared';
-import { killTreeSync, listProcesses } from '../../claude/bin.js';
+import { killTreeSync, listProcesses } from '../../cli/process.js';
 import type { GitRunner } from '../../delegate/context.js';
 import { type DelegateCtx, DelegateJobs } from '../../delegate/jobs.js';
 import { WorkspaceLimiter } from '../../delegate/limiter.js';

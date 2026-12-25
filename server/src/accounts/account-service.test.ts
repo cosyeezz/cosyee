@@ -1720,7 +1720,7 @@ it('仅临时回环：六族登录只发瞬时阶段，HTTP 变更与 WS 一致�
   const updater = vi.spyOn(components, 'ComponentUpdater').mockImplementation(opts => new ComponentUpdater({ ...opts, now: () => clock }));
   const componentStart = vi.spyOn(ComponentUpdater.prototype, 'start');
   const http = vi.spyOn(await import('../http.js'), 'createHandler');
-  vi.spyOn(await import('../claude/bin.js'), 'killTree').mockImplementation(async () => {});
+  vi.spyOn(await import('../cli/process.js'), 'killTree').mockImplementation(async () => {});
   vi.spyOn(await import('../childRegistry.js'), 'recordChild').mockImplementation(() => {});
   const engine = vi.spyOn(engines, 'TranslateEngine').mockImplementation(opts => new TranslateEngine(opts));
   const drop = vi.spyOn(TranslateEngine.prototype, 'dropIdle');

@@ -10,7 +10,7 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { cleanEnv } from '../claude/bin.js';
+import { cleanEnv } from '../cli/process.js';
 import { getDelegateTuning } from '../delegate/tuning.js';
 import { CODEBUDDY_DENIED_TOOLS, CODEBUDDY_LOCKED_DENIED_TOOLS, codeBuddyEffectiveDeniedTools } from '../engine/adapters/codebuddy/protocol.js';
 import { mkdirPrivate } from './fs.js';

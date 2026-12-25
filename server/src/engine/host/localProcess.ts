@@ -8,8 +8,8 @@ import { codexAccountEnv } from '../../accounts/codex-env.js';
 import { isIsolatedDir } from '../../accounts/isolated.js';
 import { agyNativeCommand } from './windowsCli.js';
 import { isPiStrippedVar } from '../../accounts/pi-env.js';
-import { apiFlagEnv, cleanEnv, claudeEnv, killTree, removePrivateSettings, resolveClaude, spawnSpec,
-  watchProxyChild, writePrivateSettings } from '../../claude/bin.js';
+import { apiFlagEnv, claudeEnv, removePrivateSettings, resolveClaude, writePrivateSettings } from '../../claude/bin.js';
+import { cleanEnv, killTree, spawnSpec, watchProxyChild } from '../../cli/process.js';
 import { taskIdentityEnv, stripInheritedIdentity } from '../../delegate/backend.js';
 import { browserCallerEnv } from '../../browser/caller.js';
 import { delegateEnv, PROXY_VARS, withGatewayDomainEnv } from '../../proxy/env.js';

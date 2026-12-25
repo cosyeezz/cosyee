@@ -12,7 +12,7 @@ import { freePorts, kernelArgs, kernelEnv, type KernelLaunch, KernelProcess } fr
 import { FileSecretBackend, SubscriptionSecrets, VAULT_TYPE_PROXY_SUB } from './secrets.js';
 import type { KernelKind } from '../../egress/subscription.js';
 
-vi.mock('../../claude/bin.js', () => ({ killTree: vi.fn(), killTreeSync: vi.fn() }));
+vi.mock('../../cli/process.js', () => ({ killTree: vi.fn(), killTreeSync: vi.fn() }));
 
 type KernelSettings = ProxySettings['kernel'];
 
