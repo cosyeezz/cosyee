@@ -3,7 +3,6 @@ paths:
   - server/src/engine/adapters/pi/
   - server/src/engine/adapters/acp/rpc.ts
   - server/src/engine/host/delegateBackend.ts
-  - server/src/delegate/piRpc.ts
   - server/src/accounts/pi.ts
   - server/src/accounts/pi-status.ts
   - server/src/delegate/piLevels.ts

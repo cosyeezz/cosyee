@@ -5,13 +5,6 @@ import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { resolveKiroCliInfo, parseKiroCliVersion, kiroCliDefaultDirs } from './delegate/kirocli.js';
 import { KiroCli, parseKiroCliUpdateCheck } from './delegate/kirocliCli.js';
-import {
-  isKiroSummarizationCompleted,
-  KiroCliUsageAdapter,
-  kiroContextUsageFromUpdate,
-  kiroTurnCredits,
-  kiroWindowFromBreakdown,
-} from './delegate/usage/kirocliUsage.js';
 import { KiroTokenSource, normalizeProvider, parseExpiresAt, pickExportedCredential, readKiroApiKey, toAccessToken } from './kiro/accessToken.js';
 import { KirocliAccountSource, kirocliHomeOf } from './accounts/kirocli-env.js';
 import { readApiConfig } from './accounts/api-config.js';
@@ -78,74 +71,12 @@ describe('定位 kiro-cli', () => {
 });
 
 describe('用量', () => {
-  const ctx = (usagePercentage: number, breakdown?: unknown) => ({
-    sessionUpdate: 'session_info_update',
-    _meta: { kiro: { kind: 'context_usage', usagePercentage, ...(breakdown ? { breakdown } : {}) } },
-  });
-  const done = (turnId: string, usage: number | null) => ({
-    sessionUpdate: 'session_info_update',
-    _meta: { kiro: { kind: 'turn_completion', turnId, status: 'success', promptTurnSummaries: usage === null ? [] : [{ unit: 'credit', usage }] } },
-  });
-
-  it('每轮一个 credits 点，按 turnId 去重；取消的轮（无计费项）不出点', () => {
-    const a = new KiroCliUsageAdapter({ sessionId: 'S', model: 'auto' });
-    expect(a.wants('session_info_update')).toBe(true);
-    expect(a.push({ sessionUpdate: 'tool_call', toolCallId: 'c1' })).toEqual([]);
-    expect(a.push(ctx(2.5))).toEqual([]);
-    const pts = a.push(done('t1', 0.0474));
-    expect(pts).toEqual([
-      { id: 'kirocli:S:t1', turn: 0, input: 0, create: 0, read: 0, rate: 0, output: 0, credits: 0.0474, at: expect.any(Number), contextTokens: 25_000, tools: ['c1'], model: 'auto' },
-    ]);
-    expect(a.push(done('t1', 0.0474))).toEqual([]);
-    expect(a.push(done('t2', null))).toEqual([]);
-    expect(inferSourceFromPoints(pts)).toBe('kirocli');
-  });
-
-  it('窗口从 breakdown 推算并贴到常见窗口，回调记住', () => {
-    expect(kiroWindowFromBreakdown({ systemPrompt: { tokens: 12_000, percent: 1.2 }, tools: { tokens: 100, percent: 0 } })).toBe(1_000_000);
-    expect(kiroWindowFromBreakdown({ a: { tokens: 50_000, percent: 25 } })).toBe(200_000);
-    expect(kiroWindowFromBreakdown({ a: { tokens: 500, percent: 1 } })).toBeNull();
-    const seen: number[] = [];
-    const a = new KiroCliUsageAdapter({ sessionId: 'S', onWindow: (w) => seen.push(w) });
-    a.push(ctx(10, { a: { tokens: 20_000, percent: 10 } }));
-    expect(a.window()).toBe(200_000);
-    expect(seen).toEqual([200_000]);
-    expect(a.push(done('t', 1))[0]!.contextTokens).toBe(20_000);
-  });
-
-  it('summarization_completed：触发回调但不产生 credits 点、不干扰工具与后续 turn_completion', () => {
-    const events: Record<string, unknown>[] = [];
-    const a = new KiroCliUsageAdapter({
-      sessionId: 'S',
-      model: 'auto',
-      onSummarizationCompleted: (m) => events.push(m),
-    });
-    const sumEvt = {
-      sessionUpdate: 'session_info_update',
-      _meta: { kiro: { kind: 'summarization_completed', summaryLength: 420 } },
-    };
-    expect(isKiroSummarizationCompleted(sumEvt)).toBe(true);
-    expect(isKiroSummarizationCompleted(done('t1', 0.1))).toBe(false);
-    expect(a.push({ sessionUpdate: 'tool_call', toolCallId: 'c1' })).toEqual([]);
-    expect(a.push(sumEvt)).toEqual([]);
-    expect(events).toEqual([{ kind: 'summarization_completed', summaryLength: 420 }]);
-    // 之后的 context_usage 与 turn_completion 仍正常记账且保留 pendingTools
-    expect(kiroContextUsageFromUpdate(ctx(12.5), 200_000)).toEqual({ percent: 12.5, window: 200_000, tokens: 25_000 });
-    expect(a.push(ctx(12.5))).toEqual([]);
-    const pts = a.push(done('t1', 0.05));
-    expect(pts).toHaveLength(1);
-    expect(pts[0]).toMatchObject({ credits: 0.05, tools: ['c1'], contextTokens: 125_000 });
-  });
-
-  it('credits 合计只算 credit 单位', () => {
-    expect(kiroTurnCredits([{ unit: 'credit', usage: 0.1 }, { unit: 'Credits', usage: 0.2 }, { unit: 'token', usage: 99 }])).toBeCloseTo(0.3);
-    expect(kiroTurnCredits(null)).toBe(0);
-  });
-
   it('进账本：credits 带过去；Kiro 月窗口同时统计 claude 和 kirocli', () => {
+    const pt = { id: 'kirocli:S:t', turn: 0, input: 0, create: 0, read: 0, rate: 0, output: 0, credits: 0.05 };
+    expect(inferSourceFromPoints([pt])).toBe('kirocli');
     expect(isLedgerBackend('kirocli')).toBe(true);
     const req = cachePointToRequest(
-      { id: 'kirocli:S:t', turn: 0, input: 0, create: 0, read: 0, rate: 0, output: 0, credits: 0.05 },
+      pt,
       { backend: 'kirocli', id: 'kirocli:S:t', at: 1, account: 'k1', accountKind: 'kiro', session: null, layer: 'delegate', agent: null, toolUseId: null, effort: null } as never,
     );
     expect(req.credits).toBe(0.05);
