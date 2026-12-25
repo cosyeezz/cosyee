@@ -11,7 +11,6 @@ import { DEFAULT_SUBAGENTS, type ServerMsg, type SubagentConfig, type SubagentSt
 import { checkClaudeLoggedIn } from './accounts/index.js';
 import { Manager } from './claude/manager.js';
 import { ComponentUpdater } from './components/updater.js';
-import { AgyBackend } from './delegate/acp.js';
 import { listAllAgents } from './delegate/agents.js';
 import type { BackendResult, BackendRunOptions, DelegateBackend } from './delegate/backend.js';
 import { buildClaudeDelegateArgs, ClaudeBackend } from './delegate/claudeBackend.js';
@@ -536,7 +535,15 @@ describe('多窗口同步（subagents.changed 广播）', () => {
       sessions,
       delegateBackends: {
         claude: new ClaudeBackend({ claudePath: 'fake-claude', isLoggedIn: () => true }),
-        agy: new AgyBackend({ agyPath: 'fake-agy' }),
+        agy: {
+          id: 'agy',
+          label: 'Antigravity',
+          available: () => true,
+          availability: () => ({ ok: true }),
+          accountAvailability: (_id: string) => ({ ok: true }),
+          models: async () => ({ models: [], current: null, at: 0 }),
+          run: async () => ({ sessionId: 's', response: '', toolCalls: 0, stopReason: 'end_turn' }),
+        },
       },
       tools: {
         get: () => store.state.disabledTools,
@@ -686,7 +693,7 @@ describe('登录检测（防抖动）与 routeStatus 原因', () => {
     vi.unstubAllEnvs();
   });
 
-  it('ClaudeBackend / AgyBackend availability() 与 Manager.subagentState().routeStatus（无 effective/fallbackReason）', async () => {
+  it('ClaudeBackend / agy 委派后端 availability() 与 Manager.subagentState().routeStatus（无 effective/fallbackReason）', async () => {
     const dir = mkTmp();
     const store = stores.track(new StateStore(path.join(dir, 'state.json')));
     const dots = new DotState(store);
@@ -703,15 +710,19 @@ describe('登录检测（防抖动）与 routeStatus 原因', () => {
       isLoggedIn: () => claudeLoggedIn,
       isAccountLoggedIn: () => claudeLoggedIn,
     });
-    const agyBackend = new AgyBackend({
-      resolve: () => agyBin,
-      accounts: {
-        activeAccount: () => ({ id: 'default', dir: null }),
-        accountFor: () => ({ id: 'default', dir: null }),
-        isLoggedIn: () => agyLoggedIn,
-        isAccountLoggedIn: () => agyLoggedIn,
-      },
-    });
+    const agyBackend = {
+      id: 'agy',
+      label: 'Antigravity',
+      available: () => !!agyBin,
+      availability: () => !agyBin
+        ? { ok: false, reason: '未安装 Antigravity CLI' }
+        : agyLoggedIn === false ? { ok: false, reason: 'Antigravity 账号未登录' } : { ok: true },
+      accountAvailability: (_id: string) => !agyBin
+        ? { ok: false, reason: '未安装 Antigravity CLI' }
+        : agyLoggedIn === false ? { ok: false, reason: 'Antigravity 账号未登录' } : { ok: true },
+      models: async () => ({ models: [], current: null, at: 0 }),
+      run: async () => ({ sessionId: 's', response: '', toolCalls: 0, stopReason: 'end_turn' }),
+    } satisfies DelegateBackend;
 
     const manager = new Manager({
       dual: testDual(),

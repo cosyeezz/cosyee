@@ -54,7 +54,6 @@ import { Manager, RESUME_STAGGER_MS } from './claude/manager.js';
 import type { RunnerTimings } from './claude/runnerTypes.js';
 import { isEngineId, SessionEngines } from './engine/sessionEngines.js';
 import { isAcpEngine, type EngineId } from './engine/types.js';
-import { AcpPool, AgyBackend } from './delegate/acp.js';
 import { ClaudeBackend } from './delegate/claudeBackend.js';
 import { cachedMappedDelegateModels } from './delegate/parse/claude.js';
 import { setCodeBuddyQuotaSink } from './delegate/codebuddyAcp.js';
@@ -509,11 +508,6 @@ async function assembleServer(
     const row = executionTarget('kirocli', id);
     if (row?.dir) return { dir: row.dir, generation: row.generation };
   };
-  const captureExecution = (backend: 'codebuddy' | 'kirocli', id: string) => {
-    const generation = executionGeneration(backend, id);
-    let current = generation !== undefined;
-    return () => current && (current = executionGeneration(backend, id) === generation);
-  };
   let kiro: KiroService | null = null;
   let codebuddyGateway: CodeBuddyGateway | null = null;
   const codebuddyKeys = new GatewayKeyStore();
@@ -530,21 +524,7 @@ async function assembleServer(
     }
     return ids;
   };
-  const captureAgy = (id: string) => {
-    const current = accountsOpen() && agyAccounts?.captureAccount(id);
-    return () => accountsOpen() && !!current && current();
-  };
-  const agyGeneration = (id: string) => executionGeneration('agy', id);
   const codexGeneration = (id: string) => executionGeneration('codex', id);
-  const acpPool = new AcpPool({
-    executionGeneration: agyGeneration,
-    modelGeneration: agyGeneration,
-    captureAccount: captureAgy,
-    activeAccountId: () => agyAccounts?.activeId() ?? '',
-    heldAccountIds: () => heldAccountsFor('agy'),
-    onProcReady: (id, pid) => void agyAccounts?.refreshFromLiveProc(id, pid, { retry: true }),
-    onRunFinished: (id) => void agyAccounts?.refreshFromLiveProc(id),
-  });
   // 账本：Kiro 账号每轮结束后节流查余额（只在 kiro.rs 已运行时查，不额外启动）
   const kiroBalanceCollector = new KiroBalanceCollector({
     fetchBalance: async (accountId) => {
@@ -553,23 +533,12 @@ async function assembleServer(
       return null;
     },
   });
-  const onExitPool = () => acpPool.dispose(true);
-  process.once('exit', onExitPool);
   // CLI 预读可能在账号经理装配前完成。账号自身的 onChanged 不接入环境探测。
   let syncCli: ((id: DelegateBackendId, updated?: boolean) => void) | undefined;
   let syncCodexProtocol: (() => void) | undefined;
   // CLI 管理先于引擎装配创建，引擎打开后才有进程可看。
   let engineRuntime: () => LocalDualRuntime | undefined = () => undefined;
-  const agyCli = new AgyCli({ pool: acpPool, guestVersion: () => vmMode ? AGY_GUEST_INSTALL.version : null, onChanged: () => syncCli?.('agy') });
-  const agyBackend = new AgyBackend({
-    pool: acpPool,
-    accounts: {
-      activeAccount: () => agyAccounts?.activeAccount() ?? null,
-      accountFor: (id) => agyAccounts?.accountFor(id) ?? null,
-      isLoggedIn: () => agyAccounts?.activeLoggedIn() ?? null,
-      isAccountLoggedIn: (id) => agyAccounts?.loggedIn(id) ?? null,
-    },
-  });
+  const agyCli = new AgyCli({ pool: engineCliPool(() => engineRuntime(), 'agy'), guestVersion: () => vmMode ? AGY_GUEST_INSTALL.version : null, onChanged: () => syncCli?.('agy') });
   let notifyCodexChanged: () => void = () => {};
   const captureCodex = (id: string) => {
     const current = accountsOpen() && codexAccounts?.captureAccount(id);
@@ -1931,9 +1900,6 @@ async function assembleServer(
     },
   };
   // 常驻占用以 Manager 的实际 runner（含替换中未退出的进程）为准。
-  const acpPools = {
-    agy: [acpPool],
-  };
   const codexPools = [codexPool];
   const dualRunning = (type: string, id?: string) => dual.opened?.running(type, id) ?? 0;
   const dualBusy = (type: string, id?: string) => dual.opened?.busy(type, id) ?? 0;
@@ -1960,9 +1926,7 @@ async function assembleServer(
     const main = mainCount(family, id);
     if (family === 'pi') return main + (piAccounts?.running(id) ?? 0) + dualBusy('pi', id);
     if (family === 'codex') return codexPools.reduce((n, pool) => n + pool.runningCount(id), main) + dualBusy('codex', id);
-    if (family !== 'agy') return main + familyDelegates(family, id);
-    return acpPools.agy.reduce((n, pool) => n + pool.runningCount(id),
-      main + familyDelegates(family, id));
+    return main + familyDelegates(family, id);
   };
   // 经理自己核对登录、测试和 operation 租约（含自身登录豁免）。这里只看外部进程。
   const occupied = ({ family, id }: AccountKey) => {
@@ -1971,9 +1935,7 @@ async function assembleServer(
     if (dualRunning(family, id) > 0 || (family === 'claude' && dualRunning('kirocli', id) > 0)) return true;
     if (family === 'pi') return !!piAccounts?.running(id);
     if (family === 'codex') return codexPools.some(pool => pool.stats(id).processes > 0);
-    if (family !== 'agy') return familyDelegates(family, id) > 0;
-    return acpPools.agy.some(pool => pool.runningCount(id) > 0 || pool.hasAccountProcess(id))
-      || familyDelegates(family, id) > 0;
+    return familyDelegates(family, id) > 0;
   };
   const externalOccupancy = (family: AccountFamily) => ({ occupied: (id: string) => occupied({ family, id }) });
   const claudeRunning = (id?: string) => id === undefined
@@ -2178,12 +2140,10 @@ async function assembleServer(
     })),
     running: (id) => running({ family: 'agy', id }),
     ...externalOccupancy('agy'),
-    // 只有已捕获 Agy 原身份的存活进程可提供额度来源；目录保护仍覆盖全部四池。
-    livePids: (id) => id ? [...new Set([...acpPool.refreshablePids(id), ...(dual.opened?.pids('agy', id) ?? [])])] : [],
-    stopAccount: (id, force) => dualStop('agy', id, force) && acpPools.agy.every(pool => pool.stopAccount(id, force)),
+    livePids: (id) => id ? (dual.opened?.pids('agy', id) ?? []) : [],
+    stopAccount: (id, force) => dualStop('agy', id, force),
     resetAccount: (id) => {
       dual.opened?.reset('agy', id);
-      acpPools.agy.forEach(pool => pool.resetAccount(id));
     },
     onChanged: () => {
       for (const cb of adapterListeners.agy) cb();
@@ -2698,13 +2658,10 @@ async function assembleServer(
   // 仅退役目标后端的已有进程，忙任务完成后再退出。
   const retireBackend = (id: DelegateBackendId) => {
     dual.opened?.retire(id);
-    if (id === 'pi' || id === 'kirocli' || id === 'dsh' || id === 'codebuddy') return;
     if (id === 'claude') return claudeBackend.retireAll();
     if (id === 'codex') {
       for (const pool of codexPools) pool.retireAll();
-      return;
     }
-    acpPool.retireAll();
   };
   const unsubscribeBackendProxy = onProxyRuntimeChange((next, prev) => {
     for (const id of new Set([...next.directBackends, ...prev.directBackends])) {
@@ -3370,8 +3327,6 @@ async function assembleServer(
       await terminals.dispose();
       process.off('exit', onExitKiro);
       await kiro?.dispose();
-      process.off('exit', onExitPool);
-      acpPool.dispose();
       process.off('exit', onExitCodexPool);
       const codexClosed = codexPool.close();
       translate.dispose();

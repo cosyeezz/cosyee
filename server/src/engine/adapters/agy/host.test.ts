@@ -31,12 +31,14 @@ it('公共适配器要求探测时也只读本地；停用账号不给目录', a
   expect(list.mock.calls.every(([q]) => q?.probe === false)).toBe(true);
 });
 
-it('定位每次重新读取；指定的文件不存在时返回空', () => {
+it('定位每次重新读取；指定的文件不存在或卸载后返回空', () => {
   const file = path.join(dir, 'agy.cmd');
   const { host } = setup([], { env: { COSYEE_AGY: file } });
   expect(host.cli).toBeUndefined();
   writeFileSync(file, '');
   expect(host.cli).toEqual({ command: file });
+  rmSync(file);
+  expect(host.cli).toBeUndefined();
   expect(locateAgy({ COSYEE_AGY: dir })).toBeUndefined();
 });
 

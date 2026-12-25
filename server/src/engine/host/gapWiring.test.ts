@@ -247,6 +247,18 @@ describe('块 8 补缺口：模型强刷、完整字段与旧响应防覆盖', (
     releaseFirstAgy();
     expect((await a1).map(m => m.id)).toEqual(['agy-1']);
     expect((await agyDriver.models(acc)).map(m => m.id)).toEqual(['agy-2']);
+    const agySess = await agyDriver.start({
+      sessionId: 'agy-sess-1',
+      account: acc,
+      cwd,
+      systemPrompt: '',
+      kind: 'delegate',
+      unattended: false,
+      ephemeral: false,
+      resources: { revision: 'r1', tools: {}, skills: [], mcp: [], cosyeeTools: [] },
+    }, () => {});
+    expect(hostCalls).toContainEqual({ op: 'procReady', payload: { pid: 503 } });
+    await agySess.close();
     await agyDriver.dispose();
   });
 });

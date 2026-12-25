@@ -1,9 +1,9 @@
-// Antigravity CLI（agy acp）的 ACP flavor 配置与 AgyBackend 封装。
+// Antigravity CLI（agy acp）的 ACP flavor 配置。
 import { agyAccountArgs, agyAccountEnv, agyGeminiDir, ensureAgyToolGuard } from '../accounts/agy-env.js';
 import { AGY_DELEGATE_SYSTEM_PROMPT } from '../accounts/agy-prompt.js';
 import { DEFAULT_ID } from '../accounts/index.js';
-import { AcpBackend, AcpPool, type AcpCompactContext, type AcpFlavor } from './acpPool.js';
-import { type AcpAccountRef, type AcpAccountSource } from './parse/acp.js';
+import { type AcpCompactContext, type AcpFlavor } from './acpPool.js';
+import { type AcpAccountRef } from './parse/acp.js';
 import { AGY_NOT_LOGGED_IN, resolveAgy } from './agy.js';
 import { BackendError, type BackendCompactResult } from './backend.js';
 import { type AvailableModel, parseAvailable, resolveModelId, splitModelId, toModelList } from './models.js';
@@ -143,42 +143,3 @@ export const agyAcpFlavor: AcpFlavor = {
     }
   },
 };
-
-let shared: AcpPool | null = null;
-
-/** 服务端共享的 agy AcpPool 单例；首次创建时注册退出钩子 */
-export function sharedAcpPool(): AcpPool {
-  if (!shared) {
-    const pool = new AcpPool({ flavor: agyAcpFlavor });
-    process.once('exit', () => pool.dispose(true));
-    shared = pool;
-  }
-  return shared;
-}
-
-export interface AgyBackendOptions {
-  pool?: AcpPool;
-  /** 测试用：固定 agy 路径（null = 不可用）；不传则每次按需调用 resolveAgy() */
-  agyPath?: string | null;
-  resolve?: () => string | null;
-  /** 多账号来源；不传则始终使用默认账号 */
-  accounts?: AcpAccountSource;
-}
-
-export class AgyBackend extends AcpBackend {
-  constructor(opts: AgyBackendOptions = {}) {
-    super({
-      flavor: agyAcpFlavor,
-      pool: opts.pool ?? sharedAcpPool(),
-      binPath: opts.agyPath,
-      resolve: opts.resolve,
-      accounts: opts.accounts,
-    });
-  }
-}
-
-let sharedBackend: AgyBackend | null = null;
-
-export function sharedAgyBackend(): AgyBackend {
-  return (sharedBackend ??= new AgyBackend());
-}

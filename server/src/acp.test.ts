@@ -15,7 +15,7 @@ import {
 import { AGY_DELEGATE_SYSTEM_PROMPT } from './accounts/agy-prompt.js';
 import { AGY_TOOL_GUARD_SCRIPT } from './accounts/agy-tool-guard-script.js';
 import { setBrowserCallerReleaser } from './browser/caller.js';
-import { AcpPool, type AcpPoolOptions, type AcpRunOptions, AgyBackend } from './delegate/acp.js';
+import { AcpPool, type AcpPoolOptions, type AcpRunOptions } from './delegate/acp.js';
 import { AGY_NOT_LOGGED_IN } from './delegate/agy.js';
 import {
   AcpBackend,
@@ -1012,25 +1012,6 @@ describe('sweep 回收、hold 与 prewarm', () => {
     expect(spawn).toHaveBeenCalledTimes(1);
     expect(all('session/new')).toHaveLength(1);
   });
-
-  it('AgyBackend：available / prewarm / hold / run / models', async () => {
-    const { pool, spawn } = h();
-    const unavailable = new AgyBackend({ pool, agyPath: null });
-    expect(unavailable.available()).toBe(false);
-    unavailable.prewarm(process.cwd());
-    expect(spawn).not.toHaveBeenCalled();
-
-    const backend = new AgyBackend({ pool, agyPath: 'agy' });
-    expect(backend.id).toBe('agy');
-    expect(backend.label).toBe('Antigravity');
-    expect(backend.available()).toBe(true);
-    backend.prewarm(process.cwd());
-    expect(spawn).toHaveBeenCalledTimes(1);
-    backend.prewarm(process.cwd());
-    expect(spawn).toHaveBeenCalledTimes(1);
-    const r = await backend.run({ cwd: process.cwd(), prompt: 'hi', signal: new AbortController().signal });
-    expect(r.stopReason).toBe('end_turn');
-  });
 });
 
 describe('多账号分桶、模型缓存、hold、移除与默认模型回退', () => {
@@ -1303,7 +1284,7 @@ describe('多账号分桶、模型缓存、hold、移除与默认模型回退', 
     expect(reported).toEqual([{ model: 'model-b', effort: 'medium' }]);
   });
 
-  it('添加账号未登录报错含备注名；AgyBackend 续接已移除账号明确报错', async () => {
+  it('添加账号未登录报错含备注名', async () => {
     const accB = { id: 'acc22222', dir: 'X:/agy-root/acc22222', label: '工作号' };
     const { pool } = h({}, (m) =>
       m.method === 'session/new' ? { error: { code: -32000, message: 'Authentication required' } } : undefined,
@@ -1311,18 +1292,6 @@ describe('多账号分桶、模型缓存、hold、移除与默认模型回退', 
     await expect(pool.run(runOpts({ account: accB }))).rejects.toThrow(
       'Antigravity 账号「工作号」未登录：请在左下角账号菜单重新登录',
     );
-
-    const backend = new AgyBackend({
-      pool,
-      agyPath: 'agy',
-      accounts: {
-        activeAccount: () => ({ id: 'default', dir: null }),
-        accountFor: (id) => (id === 'default' ? { id: 'default', dir: null } : null),
-      },
-    });
-    await expect(
-      backend.run({ cwd: process.cwd(), prompt: '续接', sessionId: 'old-s', accountId: 'removed1', signal: new AbortController().signal }),
-    ).rejects.toThrow('创建这个委派会话的账号已移除，请新建委派');
   });
 
   it('retireAll：立即回收空闲进程、忙进程不打断且不再复用、完成后自动退出', async () => {

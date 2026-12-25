@@ -12,7 +12,6 @@ import {
   type SubagentConfig, type SubagentRoute,
 } from '@cosyee/shared';
 import { writeApiConfig } from './accounts/api-config.js';
-import { AcpPool, AgyBackend } from './delegate/acp.js';
 import type { BackendResult, BackendRunOptions, DelegateBackend } from './delegate/backend.js';
 import { ClaudeBackend } from './delegate/claudeBackend.js';
 import { DelegateJobs } from './delegate/jobs.js';
@@ -953,40 +952,7 @@ describe('HTTP GET /api/delegate/models 参数透传与校验', () => {
   });
 });
 
-describe('AgyBackend / ClaudeBackend accountAvailability', () => {
-  it('AgyBackend.accountAvailability：未装 CLI / 账号不存在 / 未登录 / 正常', ({ onTestFinished }) => {
-    const pool = new AcpPool();
-    onTestFinished(() => pool.dispose(true));
-    // 1. 未装 CLI
-    const noCli = new AgyBackend({ pool, resolve: () => null });
-    expect(noCli.accountAvailability('agy1')).toEqual({ ok: false, reason: '未安装 Antigravity CLI' });
-
-    // 2. 无 accounts 注入时只认 default
-    const noAccStore = new AgyBackend({ pool, resolve: () => 'fake-agy' });
-    expect(noAccStore.accountAvailability('default')).toEqual({ ok: true });
-    expect(noAccStore.accountAvailability('agy1')).toEqual({ ok: false, reason: 'Antigravity 账号不存在' });
-
-    // 3. 有 accounts 注入：账号已移除 / 未登录 / 已登录 / 探测中(null)
-    const statusMap: Record<string, { exists: boolean; loggedIn: boolean | null }> = {
-      okAcc: { exists: true, loggedIn: true },
-      probingAcc: { exists: true, loggedIn: null },
-      outAcc: { exists: true, loggedIn: false },
-    };
-    const agy = new AgyBackend({
-      pool,
-      resolve: () => 'fake-agy',
-      accounts: {
-        activeAccount: () => ({ id: 'okAcc', dir: '/tmp/ok' }),
-        accountFor: (id) => (statusMap[id]?.exists ? { id, dir: `/tmp/${id}` } : null),
-        isAccountLoggedIn: (id) => statusMap[id]?.loggedIn ?? null,
-      },
-    });
-    expect(agy.accountAvailability('missing')).toEqual({ ok: false, reason: 'Antigravity 账号已移除' });
-    expect(agy.accountAvailability('outAcc')).toEqual({ ok: false, reason: 'Antigravity 账号未登录' });
-    expect(agy.accountAvailability('okAcc')).toEqual({ ok: true });
-    expect(agy.accountAvailability('probingAcc')).toEqual({ ok: true });
-  });
-
+describe('ClaudeBackend accountAvailability', () => {
   it('ClaudeBackend.accountAvailability：未装 CLI / 账号不存在 / 未登录 / 正常', () => {
     const noCli = new ClaudeBackend({ resolve: () => null });
     expect(noCli.accountAvailability('default')).toEqual({ ok: false, reason: '未安装 Claude CLI' });

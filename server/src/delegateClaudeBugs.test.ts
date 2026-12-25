@@ -7,7 +7,6 @@ import { accountUseCount } from './accounts/account-purge.js';
 import { findClaude } from './claude/bin.js';
 import { Manager } from './claude/manager.js';
 import type { V2MainEngine } from './engine/host/mainEngine.js';
-import { AgyBackend } from './delegate/acp.js';
 import { BackendError, type BackendResult, type BackendRunOptions, type DelegateBackend } from './delegate/backend.js';
 import { ClaudeBackend } from './delegate/claudeBackend.js';
 import { ClaudeStreamTranslator } from './delegate/parse/claude.js';
@@ -313,18 +312,6 @@ process.stdin.on('end', () => {
 
     // 4. 确认 NATIVE_SUBAGENT_TOOLS 导出值
     expect(NATIVE_SUBAGENT_TOOLS).toEqual(['Agent', 'Task', 'SendMessage', 'ListAgents', 'ListPeers', 'TeamCreate', 'TeamDelete']);
-  });
-
-  it('Bug 8: AgyBackend.getPath 不应永久缓存 null 或已卸载路径，安装/卸载 agy 后 available() 应实时反映', () => {
-    let current: string | null = null;
-    const b = new AgyBackend({ resolve: () => current });
-    expect(b.available()).toBe(false);
-    // 运行中安装 agy
-    current = '/usr/local/bin/agy';
-    expect(b.available()).toBe(true);
-    // 运行中卸载 agy
-    current = null;
-    expect(b.available()).toBe(false);
   });
 
   it('Bug 9: fetchContext 固定委派，不再上报 nativeAgents 字段（与是否注册 MCP 无关）', async () => {
