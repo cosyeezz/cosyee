@@ -260,6 +260,11 @@ export function createLocalDualRuntime(o: LocalDualOptions): LocalDualRuntime {
     if (type === 'codex') for (const pool of codexPools) pool.retire(undefined, { accountId });
     renew(refOf(type, accountId));
   }
+  function retire(type: string) {
+    if (disposed) return;
+    if (type === 'codex') for (const pool of codexPools) pool.retire();
+    for (const ref of registry.placement.accounts(type)) renew(ref);
+  }
   async function inspectCodex<T>(accountId: string, op: 'account' | 'rateLimits', signal?: AbortSignal): Promise<T> {
     if (disposed) throw fault('ENGINE_UNAVAILABLE', '本机引擎已关闭');
     const ref = refOf('codex', accountId);
@@ -497,10 +502,14 @@ export function createLocalDualRuntime(o: LocalDualOptions): LocalDualRuntime {
       return true;
     },
     reset,
-    retire(type) {
-      if (disposed) return;
-      if (type === 'codex') for (const pool of codexPools) pool.retire();
-      for (const ref of registry.placement.accounts(type)) renew(ref);
+    retire,
+    stopAll(type, force = false) {
+      const live = workers(type);
+      const running = live.filter(s => s.busy).length;
+      if (running && !force) return { stopped: false, running };
+      for (const s of live) void s.close().catch(() => {});
+      retire(type); // 会话还在退出时先记下，退完再换代
+      return { stopped: true, running };
     },
     codexAccount: (accountId, signal) => inspectCodex<CodexAccountInfo>(accountId, 'account', signal),
     codexRateLimits: (accountId, signal) => inspectCodex<unknown>(accountId, 'rateLimits', signal),

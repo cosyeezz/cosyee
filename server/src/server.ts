@@ -1,6 +1,7 @@
 // 组装并启动服务：HTTP + WebSocket。index.ts 与 smoke 脚本都通过 startServer 使用它。
 import { getProxyReadiness, waitProxyReady, onProxyRuntimeChange } from './proxy/runtime.js';
-import { GenericDelegateBackend } from './engine/host/delegateBackend.js';
+import { engineCliPool } from './engine/host/cliPool.js';
+import type { LocalDualRuntime } from './engine/host/localTypes.js';
 import { bindLocalDelegates, holdLocalDelegates } from './engine/host/bindLocalDelegates.js';
 import { piPlacement } from './engine/host/piPlacement.js';
 import { CliFileWatch, cliFiles } from './engine/host/cliFiles.js';
@@ -563,8 +564,8 @@ async function assembleServer(
   // CLI 预读可能在账号经理装配前完成。账号自身的 onChanged 不接入环境探测。
   let syncCli: ((id: DelegateBackendId, updated?: boolean) => void) | undefined;
   let syncCodexProtocol: (() => void) | undefined;
-  let clearNewCodexIncompatible: () => void = () => {};
-  let dualPiRunning: () => number = () => 0;
+  // CLI 管理先于引擎装配创建，引擎打开后才有进程可看。
+  let engineRuntime: () => LocalDualRuntime | undefined = () => undefined;
   const agyCli = new AgyCli({ pool: acpPool, guestVersion: () => vmMode ? AGY_GUEST_INSTALL.version : null, onChanged: () => syncCli?.('agy') });
   const agyBackend = new AgyBackend({
     pool: acpPool,
@@ -594,7 +595,7 @@ async function assembleServer(
     pool: codexPool,
     onUpdated: () => {
       codexBackend.clearIncompatible();
-      clearNewCodexIncompatible();
+      engineRuntime()?.clearCodexIncompatible();
       syncCodexProtocol?.();
       notifyCodexChanged();
     },
@@ -735,7 +736,7 @@ async function assembleServer(
     onChanged: () => notifyPiChanged(),
   });
   const piCli = new PiCli({
-    processes: () => piBackend.processes + dualPiRunning(),
+    processes: () => piBackend.processes + (engineRuntime()?.running('pi') ?? 0),
     onUpdated: () => {
       syncCli?.('pi');
       piBackend.invalidate();
@@ -1046,7 +1047,7 @@ async function assembleServer(
       }));
     return [...remotes, selfAgent];
   });
-  const delegateBackends: Record<DelegateBackendId | "remote", DelegateBackend> = { claude: claudeBackend, agy: agyBackend, codex: codexBackend, codebuddy: codebuddyBackend, dsh: dshBackend, pi: piBackend, kirocli: kirocliBackend, remote: remoteBackend };
+  const delegateBackends = holdLocalDelegates<{ remote: DelegateBackend }>({ remote: remoteBackend }, '委派引擎尚未就绪');
   // 展示与实际运行分开。启动未完成或停机时不回退到读取凭据的运行候选。
   let publicAccounts: (() => SubagentAccountOption[]) | undefined;
   let publicModelSource: AccountService['subagentModelSource'] | undefined;
@@ -1341,8 +1342,7 @@ async function assembleServer(
       claudeGuest: guests?.claudeGuest,
       database: engineDatabase };
   }, () => mainPlugins.directory(), engineDatabase);
-  clearNewCodexIncompatible = () => dual.opened?.clearCodexIncompatible();
-  dualPiRunning = () => dual.opened?.running('pi') ?? 0;
+  engineRuntime = () => dual.opened;
   const keywordRoutes = new KeywordRoutes({
     auxiliary: () => store.getAuxiliaryConfig().title.route,
     accounts: () => subagentStateAccounts().accounts,
@@ -1489,9 +1489,7 @@ async function assembleServer(
         const { row } = source;
         return cachedMappedDelegateModels(row.kiro?.models ?? row.api?.models, !!row.kiro);
       }
-      const bound = delegateBackends[source.row.family];
-      if (bound instanceof GenericDelegateBackend) return bound.cachedModels(id);
-      return (source.row.family === 'agy' ? acpPool : codebuddyPool).peekCachedModels(id, source.generation);
+      return delegateBackends[source.row.family].cachedModels(id);
     },
     delegateDefaultAccounts: () => routesReady() ? store.state.delegateDefaultAccounts : {},
     accountMaxRuns: (family, id) => store.getAccountMaxRuns(family, id),
@@ -2001,11 +1999,7 @@ async function assembleServer(
     !dual.opened || (force ? (dual.opened.reset(type, id), true) : dual.opened.stop(type, id));
   const claudeDelegates = (id?: string) => {
     const spawned = id === undefined ? [...subagentProcesses.values()].reduce((sum, n) => sum + n, 0) : subagentProcesses.get(id) ?? 0;
-    const bound = delegateBackends.claude;
-    const claude = bound instanceof GenericDelegateBackend
-      ? spawned + Math.max(bound.runningCount(id), dualBusy('claude', id))
-      : Math.max(spawned, claudeBackend.runningCount(id)) + dualBusy('claude', id);
-    return claude + dualBusy('kirocli', id);
+    return spawned + Math.max(delegateBackends.claude.runningCount(id), dualBusy('claude', id)) + dualBusy('kirocli', id);
   };
   const familyDelegates = (family: AccountFamily, id?: string) => family === 'claude' ? claudeDelegates(id) : dualBusy(family, id);
   const mainCount = (family: AccountFamily, id?: string, idle = false) => {
@@ -2075,17 +2069,14 @@ async function assembleServer(
     processes: (id) => {
       if (!id) return 0;
       const spawned = subagentProcesses.get(id) ?? 0;
-      const bound = delegateBackends.claude;
-      const claude = bound instanceof GenericDelegateBackend
-        ? spawned + Math.max(bound.runningCount(id), dualRunning('claude', id))
-        : Math.max(spawned, claudeBackend.runningCount(id)) + dualRunning('claude', id);
+      const claude = spawned + Math.max(delegateBackends.claude.runningCount(id), dualRunning('claude', id));
       return mainCount('claude', id, true) + claude + dualRunning('kirocli', id)
         + acpPools.claude.reduce((n, pool) => n + Number(pool.hasAccountProcess(id)), 0);
     },
     stop: (match) => (match ? manager.stopAccounts(match, 5000) : manager.resetAll(5000)),
     stopDelegate: (id) => {
       claudeBackend.stopAccount(id);
-      if (delegateBackends.claude instanceof GenericDelegateBackend) delegateBackends.claude.stopAccount(id);
+      delegateBackends.claude.stopAccount(id);
       dual.opened?.stop('claude', id);
       dual.opened?.stop('kirocli', id);
     },
@@ -2405,7 +2396,7 @@ async function assembleServer(
       legacy: createLegacyAgent(createLegacySessionPort({
         store: dual.local.store, manager,
         peek: id => dual.local.registry.peekLocal(id),
-        backendFor: id => { const b = delegateBackends[id]; return b instanceof GenericDelegateBackend ? b : null; },
+        backendFor: id => delegateBackends[id],
       }), { toolkitCommand: legacyAgent.toolkitCommand }),
       defaultModel: (backend, account) => backend === 'claude'
         ? manager.defaultConfigForAccount(randomUUID(), account ?? legacyAgent.defaultClaudeAccount()).model : undefined,

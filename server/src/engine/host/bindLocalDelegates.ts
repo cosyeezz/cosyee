@@ -4,26 +4,28 @@ import { fault } from '../contract.js';
 import type { RuntimeRegistry } from '../runtime/index.js';
 import { GenericDelegateBackend, type DelegateBackendsOptions } from './delegateBackend.js';
 
-type Table = Record<'codex' | 'pi', DelegateBackend> & Partial<Record<DelegateBackendId, DelegateBackend>>;
-const typesOf = (table: Table) =>
-  DELEGATE_BACKEND_IDS.filter(type => type === 'claude' || type === 'codex' || type === 'pi' || Object.hasOwn(table, type));
+type Table = Partial<Record<DelegateBackendId, DelegateBackend>>;
+const LABELS: Record<DelegateBackendId, string> = {
+  claude: 'Claude', codex: 'Codex', pi: 'Pi', agy: 'Antigravity', codebuddy: 'CodeBuddy', dsh: 'DeepSeek', kirocli: 'Kiro CLI',
+};
 
-/** 引擎还打不开：先占住每个位置并说明原因，避免落到别的后端。引擎可用后由 bindLocalDelegates 替换。 */
-export function holdLocalDelegates(table: Table, reason: string) {
+/** 引擎还没打开或打不开：先占住每个位置并说明原因。引擎可用后由 bindLocalDelegates 替换。 */
+export function holdLocalDelegates<T extends object>(table: T & Table, reason: string) {
   const registry = { machine: 'local', async get() { throw fault('ENGINE_UNAVAILABLE', reason); } } as unknown as RuntimeRegistry;
-  for (const type of typesOf(table)) {
-    table[type] = new GenericDelegateBackend(registry, { type, label: table[type]?.label ?? type, icon: '',
+  for (const type of DELEGATE_BACKEND_IDS) {
+    (table as Table)[type] = new GenericDelegateBackend(registry, { type, label: LABELS[type], icon: '',
       machine: 'local', contractVersion: ENGINE_CONTRACT_VERSION, available: false, reason, capabilities: [] });
   }
+  return table as T & Record<DelegateBackendId, GenericDelegateBackend>;
 }
 
 // 固定后端实例，探测失败时不回落到另一套会话和账号目录。
 export async function bindLocalDelegates(registry: RuntimeRegistry, table: Table, options: DelegateBackendsOptions = {}) {
-  const types = typesOf(table);
+  const types = DELEGATE_BACKEND_IDS;
   const pending = new Map<string, number>();
   const current = new Map<string, GenericDelegateBackend>();
   for (const type of types) {
-    const backend = new GenericDelegateBackend(registry, { type, label: table[type]?.label ?? type, icon: '',
+    const backend = new GenericDelegateBackend(registry, { type, label: LABELS[type], icon: '',
       machine: registry.machine, contractVersion: ENGINE_CONTRACT_VERSION, available: false,
       reason: '委派引擎账号尚未就绪', capabilities: [] }, [], options);
     current.set(type, backend);

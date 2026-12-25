@@ -37,7 +37,7 @@ export type CliCommandRunner = (cmd: string, args: string[], opts: CliCommandOpt
 
 /** 常驻进程池（管理类只用到这几个方法） */
 export interface CliPool {
-  stats(): { processes: number; sessions: number; busy: number };
+  stats(): { processes: number };
   runningCount(accountId?: string): number;
   retireAll(): void;
   stopAll(force?: boolean): { stopped: boolean; running: number };

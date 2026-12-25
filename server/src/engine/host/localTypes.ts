@@ -92,6 +92,8 @@ export interface LocalDualRuntime {
   reset(type: string, accountId: string): void;
   /** 配置或组件变化后，该类引擎所有账号按 reset 换代 */
   retire(type: string): void;
+  /** 重启该类引擎的非主会话进程；有一轮在跑时只有 force 才中断。running 是当时在跑的数量 */
+  stopAll(type: string, force?: boolean): { stopped: boolean; running: number };
   /** 通过新引擎/驱动读取 Codex 账号原始登录态与套餐信息 */
   codexAccount(accountId: string, signal?: AbortSignal): Promise<CodexAccountInfo>;
   /** 通过新引擎/驱动读取 Codex 账号原始多组限额（apiKey 返回 null） */

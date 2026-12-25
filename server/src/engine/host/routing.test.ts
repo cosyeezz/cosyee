@@ -1,3 +1,4 @@
+import { DELEGATE_BACKEND_IDS } from '@cosyee/shared';
 import { fileURLToPath } from 'node:url';
 import { mkdtempSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -304,8 +305,8 @@ it('引擎打不开时占住全部委派后端并说明原因，不落到旧后�
   const table = { codex: old(), pi: old(), agy: old() } as Parameters<typeof holdLocalDelegates>[0];
   const before = { ...table };
   holdLocalDelegates(table, '引擎库打不开');
-  expect(Object.keys(table).sort()).toEqual(['agy', 'claude', 'codex', 'pi']);
-  for (const type of ['claude', 'codex', 'pi', 'agy'] as const) {
+  expect(Object.keys(table).sort()).toEqual([...DELEGATE_BACKEND_IDS].sort());
+  for (const type of DELEGATE_BACKEND_IDS) {
     expect(table[type]).toBeInstanceOf(GenericDelegateBackend);
     expect(table[type]).not.toBe(before[type]);
     expect(table[type]!.available()).toBe(false);

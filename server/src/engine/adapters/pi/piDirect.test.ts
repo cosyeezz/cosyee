@@ -39,7 +39,7 @@ it('uses the Pi driver and the public V2 session on a direct local placement', a
     const table = {} as Parameters<typeof bindLocalDelegates>[1];
     const stop = await bindLocalDelegates(runtime.registry, table);
     try {
-      const child = await table.pi.run({ cwd, prompt: 'ping', routeAccountId: 'worker', defaults: { model: 'test/one', effort: null },
+      const child = await table.pi!.run({ cwd, prompt: 'ping', routeAccountId: 'worker', defaults: { model: 'test/one', effort: null },
         parentSessionId: session.sessionId, readOnly: true, signal: AbortSignal.timeout(10000) });
       expect(child.accountId).toBe('worker');
       expect(child.sessionId).toBeTruthy();
