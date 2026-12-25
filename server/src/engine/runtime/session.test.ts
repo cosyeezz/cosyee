@@ -1047,3 +1047,28 @@ describe('压缩看门狗', () => {
     }
   }));
 });
+
+it('Session.configure 普通保存只写一次，不触发占用或账号查询', () => persisted(async (database) => {
+  const f = fixture(true, { database });
+  try {
+    const engine = await f.registry.get(f.type);
+    const s = await engine.open({ cwd: f.cwd });
+    const before = s.record.revision;
+    const saveSpy = vi.spyOn(f.registry.store, 'save');
+    const accountsSpy = vi.spyOn(f.adapter, 'accounts');
+    const prepareSpy = vi.spyOn(f.registry.placement, 'prepare');
+    const driverSpy = vi.spyOn(f.registry.placement, 'driver');
+    const gateSpy = vi.spyOn(f.registry.gate, 'enter');
+
+    const res = await s.configure({ title: '新标题' });
+    expect(res.revision).toBe(before + 1);
+    expect(res.fields.title).toEqual({ effective: 'now' });
+    expect(saveSpy).toHaveBeenCalledTimes(1);
+    expect(accountsSpy).not.toHaveBeenCalled();
+    expect(prepareSpy).not.toHaveBeenCalled();
+    expect(driverSpy).not.toHaveBeenCalled();
+    expect(gateSpy).not.toHaveBeenCalled();
+  } finally {
+    await f.dispose();
+  }
+}));
