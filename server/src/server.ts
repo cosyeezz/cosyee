@@ -2316,9 +2316,13 @@ async function assembleServer(
   agyAccounts = new AgyAccounts({
     store,
     isolated: vmMode,
-    vmLogin: vmMode && dual?.local.agyLogin ? {
+    // 这时其他账号服务还没建好，不能在这里取引擎，登录时才取。
+    vmLogin: vmMode ? {
       ready: vmLoginReady('agy'),
-      start: (id, signal) => dual!.local.agyLogin!(id, signal),
+      start: async (id, signal) => {
+        if (!dual?.local.agyLogin) throw new HttpError(409, '虚拟机不可用，无法登录');
+        return dual.local.agyLogin(id, signal);
+      },
       page: vmLoginPage('agy'),
     } : undefined,
     vmQuota: vmMode ? vmAgyQuota : undefined,
