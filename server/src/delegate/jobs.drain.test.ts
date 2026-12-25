@@ -17,7 +17,6 @@ import { type DelegateCtx, DelegateJobs, type DelegateJobsOptions } from './jobs
 import { accountLimiterKey, WorkspaceLimiter } from './limiter.js';
 import { FakeCli } from '../engine/adapters/acp/fake.js';
 import { bindLocalDelegates } from '../engine/host/bindLocalDelegates.js';
-import { createHostTestRegistry } from '../engine/runtime/testing.js';
 import { DelegateRecorder, type DelegateIdRecord, type PersistedJobs } from './recordFixture.js';
 
 type Json = Record<string, any>;

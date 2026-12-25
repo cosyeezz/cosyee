@@ -628,7 +628,7 @@ class PiSession extends Session {
             this.rawAuthError = rawErr;
             this.error = fault('AUTH_REQUIRED', '登录已失效，请重新登录').error;
           } else {
-            this.error = cliError(rawErr).error;
+            this.error = cliError(m.errorMessage ?? this.text).error;
           }
         } else {
           this.error = undefined;

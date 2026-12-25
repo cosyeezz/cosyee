@@ -90,6 +90,7 @@ export class Rpc {
   private dead = false;
   private exited = false;
   private stderrTail = '';
+  private dropStderr?: () => void;
   private reported?: (reason: unknown) => boolean;
   private readonly pooled: boolean;
   readonly listeners = new Map<string, Listener>();
@@ -105,6 +106,10 @@ export class Rpc {
     const { child } = this.proc;
     const fail = () => this.fail();
     // 即使构造因缺少管道而失败，退出观察和进程归属也不能丢。
+    const stderr = (chunk: Buffer | string) => {
+      if (!this.dead) this.stderrTail = (this.stderrTail + String(chunk)).slice(-512);
+    };
+    this.dropStderr = () => child.stderr?.off('data', stderr);
     void this.proc.exited.then(() => {
       this.exited = true;
       fail();
@@ -115,9 +120,7 @@ export class Rpc {
     own?.(this);
     child.on('error', fail);
     child.stdin?.on('error', fail);
-    child.stderr?.on('data', chunk => {
-      if (!this.dead) this.stderrTail = (this.stderrTail + String(chunk)).slice(-512);
-    });
+    child.stderr?.on('data', stderr);
     if (!child.stdout || !child.stdin) {
       void this.cleanup('标准流不可用');
       throw fault('ENGINE_UNAVAILABLE', 'CLI 标准流不可用');
@@ -150,6 +153,7 @@ export class Rpc {
   private fail() {
     if (this.dead) return;
     this.dead = true;
+    this.dropStderr?.();
     const incompatible = this.stderrTail && isProtocolIncompatible(this.stderrTail)
       ? this.onProtocolError?.(cleanProtocolDetail(this.stderrTail))
       : undefined;
@@ -168,6 +172,8 @@ export class Rpc {
   }
 
   stop() {
+    // 主动停止后不再需要 stderr 诊断；底层 stop 可能同步抛错，要先摘。
+    this.dropStderr?.();
     if (!this.pooled) return this.stopTask ??= this.proc.stop({ graceMs: 250 }).finally(() => this.fail());
     // 先缓存再调用底层，含同步抛错、回调重入在内都只发起一次。等待方仍取得原拒绝。
     return this.stopTask ??= Promise.resolve().then(async () => {

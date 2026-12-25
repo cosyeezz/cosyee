@@ -67,8 +67,8 @@ it('旧委派有历史文件才认领，没有就当作不存在', async () => {
 it('启动前补全账号自定义模型能力；绑了节点或账号不可用时不从本机请求', async () => {
   const call = (f: ReturnType<typeof fixture>, id = f.row.id) => f.host.piAdapter.hostCall!('prepare', {}, { accountId: id });
   const f = fixture();
-  expect(await call(f)).toBeNull();
-  expect(ensure.mock.calls).toEqual([[f.ref.dir]]);
+  expect(await call(f)).toEqual({ ticket: 1 });
+  expect(ensure.mock.calls).toEqual([[f.ref.dir, false, expect.any(String)]]);
   await call(f, 'other');
   f.row.disabled = true;
   await call(f);
