@@ -1,4 +1,4 @@
-import type { EngineModel, SessionConfig } from '@cosyee/shared';
+import type { EngineModel, MainEngineId, SessionConfig } from '@cosyee/shared';
 import type { AgyHostOptions } from '../adapters/agy/host.js';
 import type { CodeBuddyHostOptions } from '../adapters/codebuddy/host.js';
 import type { DshHostOptions } from '../adapters/dsh/host.js';
@@ -14,7 +14,7 @@ import type { Evidence } from '../runtime/nativeEvidence.js';
 import type { createAppTools, AppToolOptions } from './appTools.js';
 
 export interface LocalDualContext {
-  engine: 'claude' | 'codex' | 'pi' | 'agy';
+  engine: MainEngineId;
   init: RunnerInit;
   /** 会话当前配置，会话内重启进程时按它启动 */
   config?(): SessionConfig;

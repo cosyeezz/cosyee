@@ -30,6 +30,9 @@ import {
   familyForBackend,
   makeSubagentAccountPatch,
   isAccountFamily,
+  MAIN_ENGINE_IDS,
+  defaultMainEffort,
+  isMainEffort,
   type AccountFamily,
   type DelegateAccountGroup,
   type DelegateBackendId,
@@ -126,7 +129,7 @@ import { resolvePiInfo } from '../delegate/pi.js';
 import { effortAllowedForEngine, findEngineConfigModel, pickPiEffort, validateEngineConfig, type EngineConfigModel } from '../engine/validate.js';
 import { isEngineId, requireKnownBinding, unavailableEngineReason } from '../engine/sessionEngines.js';
 import { cachePointToRequest, emitLedgerRequest } from '../ledger/collect/common.js';
-import { claudeCaps, type EngineCaps, type EngineModel, type EngineId, type MainEngine } from '../engine/types.js';
+import { acpCaps, claudeCaps, isAcpEngine, type AcpEngineId, type EngineCaps, type EngineModel, type EngineId, type MainEngine } from '../engine/types.js';
 import type { SessionEngineBinding, SessionEngines } from '../engine/sessionEngines.js';
 import type { ForkIntent } from '../engine/runtime/operations.js';
 import type { RecordData } from '../engine/runtime/store.js';
@@ -332,15 +335,17 @@ export interface ManagerOptions {
   resumeExtras?: ResumeExtrasProvider;
   /** 会话 → 主引擎绑定表；不传 = 全部按 claude */
   engines?: SessionEngines;
-  engineAccount?: (engine: 'agy' | 'pi' | 'codex', account?: string) => { id: string; dir: string | null } | null;
-  engineLoggedIn?: (engine: 'agy' | 'pi' | 'codex', account: string) => boolean;
+  engineAccount?: (engine: Exclude<EngineId, 'claude'>, account?: string) => { id: string; dir: string | null } | null;
+  engineLoggedIn?: (engine: Exclude<EngineId, 'claude'>, account: string) => boolean;
   agyModels?: (account?: string, refresh?: boolean) => Promise<EngineModelInfo[]>;
   codexModels?: ManagerOptions['agyModels'];
   /** 同步读取指定 Codex 账号最新缓存模型能力（优先 CodexPool，不触发 RPC）；主会话解析档位复用 */
   codexCachedModels?: (accountId?: string) => EngineModel[] | null;
   piModels?: (account?: string, refresh?: boolean) => Promise<EngineModelInfo[]>;
+  /** CodeBuddy、DeepSeek Harness、Kiro CLI 的模型 */
+  acpModels?: (engine: AcpEngineId, account: string, refresh?: boolean) => Promise<EngineModelInfo[]>;
   /** 非 Claude 引擎的账号 / 全局默认选择（server 接到 state.engineConfigs） */
-  engineDefaults?: (engine: 'agy' | 'pi' | 'codex', account?: string) => SessionConfig | null;
+  engineDefaults?: (engine: Exclude<EngineId, 'claude'>, account?: string) => SessionConfig | null;
   /** 主会话消息队列持久化存储；不传时若 dots.stateDir 可用则自动创建 */
   queues?: QueueStore;
   /** 主会话待回应请求与待送达提示持久化存储；不传时若 dots.stateDir 可用则自动创建 */
@@ -795,7 +800,7 @@ function canRequest(r: MainEngine, subtype: string): boolean {
 function toolNamesOf(list: unknown, engine?: string): string[] {
   const out: string[] = [];
   const seen = new Set<string>();
-  const isNonClaude = engine === 'agy' || engine === 'pi' || engine === 'codex';
+  const isNonClaude = !!engine && engine !== 'claude';
   for (const x of Array.isArray(list) ? list : []) {
     if (typeof x !== 'string' || !x) continue;
     const name = isNonClaude ? canonicalCosyeeToolName(x) : x;
@@ -1015,6 +1020,7 @@ export class Manager {
   private readonly codexCachedModels: ManagerOptions['codexCachedModels'];
   private readonly modelRequests = new Map<string, number>();
   private readonly piModels: ManagerOptions['piModels'];
+  private readonly acpModels: ManagerOptions['acpModels'];
   private readonly engineDefaults: ManagerOptions['engineDefaults'];
   private readonly hostCompact = this.compression.due;
   private readonly modelLists = new Map<string, EngineModelInfo[]>();
@@ -1237,6 +1243,7 @@ export class Manager {
     this.codexCachedModels = opts.codexCachedModels;
     this.agyModels = opts.agyModels;
     this.piModels = opts.piModels;
+    this.acpModels = opts.acpModels;
     this.engineDefaults = opts.engineDefaults;
     this.queueStore = opts.queues ?? (opts.dots?.stateDir ? new QueueStore(opts.dots.stateDir) : undefined);
     this.promptStore = opts.prompts ?? (opts.dots?.stateDir ? new PromptStore(opts.dots.stateDir) : undefined);
@@ -2770,16 +2777,16 @@ export class Manager {
       const engine = p.handoff.engine ?? (p.handoffFrom ? this.engineIdOf(p.handoffFrom) : 'claude');
       if (engine === 'claude') config = this.applyHandoffTarget(p.toId, p.handoff, config, !!this.useAccount || !!p.handoffFrom);
       else {
-        const loader = engine === 'pi' ? this.piModels : engine === 'agy' ? this.agyModels : this.codexModels;
-        if (loader) await this.validateEngineModels(engine, [p.handoff]);
+        if (this.hasModelLoader(engine)) await this.validateEngineModels(engine, [p.handoff]);
         if (this.engineLoggedIn && !this.engineLoggedIn(engine, p.handoff.account)) throw new HttpError(409, ACCOUNT_UNAVAILABLE);
-        const fallback: Effort = engine === 'codex' ? 'default' : 'medium';
+        const fallback: Effort = engine === 'codex' ? 'default' : defaultMainEffort(engine);
         const effort: Effort = engine === 'pi'
           ? pickPiEffort(
             this.engineModelMeta(engine, p.handoff.account, p.handoff.model),
             isSafeEffortValue(p.handoff.effort) ? p.handoff.effort : undefined,
           )
-          : (p.handoff.effort && effortAllowedForEngine(engine, p.handoff.effort) ? p.handoff.effort : fallback);
+          : isAcpEngine(engine) ? this.acpEffort(engine, p.handoff.account, p.handoff.model, p.handoff.effort)
+            : (p.handoff.effort && effortAllowedForEngine(engine, p.handoff.effort) ? p.handoff.effort : fallback);
         config = { engine, model: p.handoff.model, effort };
         this.validateSessionConfig(p.toId, config, true, p.handoff.account);
       }
@@ -2852,6 +2859,18 @@ export class Manager {
       return { ok: false, error: ACCOUNT_UNAVAILABLE, code: 409 } as const;
     }
     return this.validateEngineChoice(engine, c.account, c.model, id, c.effort);
+  }
+
+  private hasModelLoader(engine: Exclude<EngineId, 'claude'>): boolean {
+    return !!(engine === 'pi' ? this.piModels : engine === 'agy' ? this.agyModels
+      : engine === 'codex' ? this.codexModels : this.acpModels);
+  }
+
+  /** CodeBuddy、DSH 只用模型列出的档位，不支持就跟随模型默认；Kiro 没有档位 */
+  private acpEffort(engine: AcpEngineId, accountId: string, model: string, effort?: Effort): Effort {
+    if (!effort || !isMainEffort(engine, effort)) return 'default';
+    const meta = findEngineConfigModel(this.modelLists.get(engine + ':' + accountId), model);
+    return meta?.efforts && !meta.efforts.includes(effort) ? 'default' : effort;
   }
 
   /** 已缓存的 Pi 模型元数据；没有加载模型表时返回 undefined（只做语法校验，不假造档位） */
@@ -2953,10 +2972,13 @@ export class Manager {
         const meta = match ? findEngineConfigModel(models, model.id) : model;
         const effort = engine === 'pi'
           ? pickPiEffort(meta, remembered && match ? remembered.effort : undefined)
-          : (remembered?.effort ?? 'medium');
+          : isAcpEngine(engine) ? this.acpEffort(engine, accountId, model.id, match ? remembered?.effort : undefined)
+            : (remembered?.effort ?? 'medium');
         return { ...(remembered && match ? remembered : {}), engine, model: model.id, effort };
       }
       if (remembered) return { ...remembered, engine };
+      // 没有模型列表时不猜，留空由校验拒绝
+      if (isAcpEngine(engine)) return { engine, model: '', effort: 'default' };
       return { engine, model: 'sonnet', effort: 'medium' };
     }
     const acc = this.alignAccountOf(accountId, this.targetDirOf(id, accountId));
@@ -3719,7 +3741,8 @@ export class Manager {
   }
 
   private checkRewind(id: string) {
-    const caps = this.runners.get(id)?.caps ?? { claude: claudeCaps, agy: agyCaps, pi: piCapabilities, codex: codexCaps }[this.engineIdOf(id)];
+    const caps = this.runners.get(id)?.caps ?? { claude: claudeCaps, agy: agyCaps, pi: piCapabilities, codex: codexCaps,
+      codebuddy: acpCaps, dsh: acpCaps, kirocli: acpCaps }[this.engineIdOf(id)];
     if (!caps.rewind) throw new HttpError(400, '当前引擎不支持回退');
   }
 
@@ -4884,7 +4907,7 @@ export class Manager {
   private dualFor(id: string) {
     if (!this.dual) return;
     const engine = this.engines?.get(id).engine ?? 'claude';
-    if (engine === 'claude' || engine === 'codex' || engine === 'agy' || (engine === 'pi' && this.piV2)) return this.dual;
+    if (engine === 'claude' || engine === 'codex' || engine === 'agy' || (engine === 'pi' && this.piV2) || isAcpEngine(engine)) return this.dual;
   }
 
   /** 会话绑定的主引擎（SessionEngines 无记录 = claude） */
@@ -4992,7 +5015,21 @@ export class Manager {
   }
 
   async engineList(account?: string, refresh = false, engine?: EngineId): Promise<EngineListEntry[]> {
-    const selected: EngineId[] = engine === undefined ? ['claude', 'agy', 'codex', 'pi'] : [engine];
+    const selected: readonly EngineId[] = engine === undefined ? MAIN_ENGINE_IDS : [engine];
+    const acp = (id: AcpEngineId, name: string) => ({ name, caps: acpCaps, load: async () => {
+      const row = this.engineAccount?.(id, account);
+      if (!row || (account && row.id !== account)) return [];
+      const key = id + ':' + row.id;
+      const cached = this.modelLists.get(key);
+      // 取模型要启动命令行，汇总查询只给已有的
+      if ((cached && !refresh) || engine === undefined) return cached ?? [];
+      const seq = (this.modelRequests.get(key) ?? 0) + 1;
+      this.modelRequests.set(key, seq);
+      const models = await this.acpModels?.(id, row.id, refresh).catch(() => []);
+      if (this.engineAccount?.(id, account)?.id !== row.id) return [];
+      if (models?.length && this.modelRequests.get(key) === seq) this.modelLists.set(key, models);
+      return this.modelLists.get(key) ?? [];
+    } });
     const entries = {
       claude: { name: 'Claude', caps: claudeCaps, load: async () => {
         const claudeId = account ?? this.accounts?.activeId?.() ?? this.accounts?.resolve('').id ?? DEFAULT_ID;
@@ -5043,6 +5080,9 @@ export class Manager {
         if (models && this.modelRequests.get(key) === seq) this.modelLists.set(key, normalizePiModels(models));
         return this.modelLists.get(key) ?? [];
       } },
+      codebuddy: acp('codebuddy', 'CodeBuddy'),
+      dsh: acp('dsh', 'DeepSeek Harness'),
+      kirocli: acp('kirocli', 'Kiro CLI'),
     };
     return Promise.all(selected.map(async id => {
       const { name, caps: base, load } = entries[id];
@@ -5145,7 +5185,11 @@ export class Manager {
     const lease = this.acquireRunnerUse(engine, account.id);
     try {
       if (isNew && !this.profiles.isBound(id)) this.drafts.add(id);
-      if (engine === 'agy' && this.dual) {
+      if (isAcpEngine(engine)) {
+        if (!this.dual) throw new EngineUnavailableError('引擎不可用');
+        if (!account.dir) throw new EngineUnavailableError('账号目录不可用');
+        runner = build(init => this.buildDual(init, engine, account.id, binding?.nativeId, onNativeId));
+      } else if (engine === 'agy' && this.dual) {
         if (!account.dir) throw new EngineUnavailableError('Agy 账号目录不可用');
         runner = build(init => this.buildDual(init, engine, account.id, binding?.nativeId, onNativeId));
       } else if (engine === 'agy') {
@@ -5211,10 +5255,11 @@ export class Manager {
     }
   }
 
-  private acquireRunnerUse(family: EngineId, id: string): AccountUseLease | undefined {
+  private acquireRunnerUse(engine: EngineId, id: string): AccountUseLease | undefined {
     if (!this.useAccount) return;
     try {
-      const lease = this.useAccount({ family, id });
+      const family = familyForBackend(engine);
+      const lease = family && this.useAccount({ family, id });
       if (lease) return lease;
     } catch { /* 统一拒绝，避免暴露存储错误 */ }
     throw new HttpError(409, ACCOUNT_UNAVAILABLE);
@@ -5295,7 +5340,7 @@ export class Manager {
     return this.prepareEngine(id, runner);
   }
 
-  private buildDual(init: RunnerInit, engine: 'claude' | 'codex' | 'pi' | 'agy', accountId: string,
+  private buildDual(init: RunnerInit, engine: EngineId, accountId: string,
     nativeId: string | undefined, onNativeId: (nativeId: string) => void) {
     const id = init.sessionId;
     return this.dual!.create({
@@ -5305,7 +5350,8 @@ export class Manager {
         const input = u.input ?? 0, read = u.cacheRead ?? 0, create = u.cacheWrite ?? 0;
         const total = input + read + create;
         if (this.engineUsage?.() || !accountId || !u.requestId || total <= 0 || u.model === '<synthetic>') return;
-        const accountKind = engine === 'agy' ? 'subscription' : (engine === 'pi' ? this.piAccountKind : this.codexAccountKind)?.(accountId);
+        const accountKind = engine === 'pi' ? this.piAccountKind?.(accountId)
+          : engine === 'codex' ? this.codexAccountKind?.(accountId) : this.resolveLedgerAccountKind(engine, accountId);
         if (!accountKind) return;
         // 驱动已按 thread/turn 或 session/response 定位请求；修正和重放必须复用同一账本主键。
         const child = u.scope === 'subagent';
@@ -6167,7 +6213,7 @@ export class Manager {
   /** 全局开关与旧会话绑定的禁用名单分别呈现，避免把配置变化当作实时撤权。 */
   private showSessionPolicy(usage: ContextUsage, engine: EngineId, profileId: string) {
     usage.profileStale = true;
-    if (engine !== 'pi' && !(this.dual && (engine === 'claude' || engine === 'codex' || engine === 'agy'))) return;
+    if (engine !== 'pi' && !this.dual) return;
     const known = usage.tools ? new Set(usage.tools) : undefined;
     presentSessionPolicy(usage, filterDisabledToolsForEngine(this.profiles.get(profileId).disabledTools, engine, known));
   }
@@ -7551,6 +7597,8 @@ export class Manager {
       }
     };
     if (binding && binding.engine !== 'claude') {
+      // 先拒绝，不为它启动进程
+      if (isAcpEngine(binding.engine)) throw new HttpError(400, '不支持分支');
       if (binding.engine === 'agy' && targetId) throw new HttpError(400, 'agy 只支持整会话分支');
       if (!binding.nativeId || !await this.sessions.locate(id, dir)) throw new HttpError(404, '会话不存在');
       const existing = this.runners.get(id);
@@ -8229,7 +8277,7 @@ export class Manager {
       if (accountId !== data.from && accountId !== data.target) continue;
       try {
         if (type === 'claude') this.accounts!.bind(id, accountId);
-        else if (type === 'codex' || type === 'pi') this.engines!.set(id, { ...this.knownBinding(id), engine: type, accountId });
+        else if (type === 'codex' || type === 'pi' || isAcpEngine(type)) this.engines!.set(id, { ...this.knownBinding(id), engine: type, accountId });
         else continue;
         const config = this.configs?.get(id);
         if (config && accountId === data.target && data.model) {
@@ -9254,7 +9302,7 @@ export class Manager {
         const e = choice.engine ?? engine;
         const key = e + ':' + choice.account;
         if (e === 'claude' || loaded.has(key) || this.engineAccount?.(e, choice.account)?.id !== choice.account) continue;
-        if (!(e === 'pi' ? this.piModels : e === 'agy' ? this.agyModels : this.codexModels)) continue;
+        if (!this.hasModelLoader(e)) continue;
         loaded.add(key);
         await this.engineList(choice.account, false, e);
         if (this.activeHandoffs.get(id) !== active) return { ok: false, code: 409, error: '交接已取消' };
@@ -9445,7 +9493,7 @@ export class Manager {
       const original = this.sessionAccount(id);
       if (!original) return '原账号不可用';
       if (original.id === target.account) return '请选择其它账号进行压缩';
-      validateEngineConfig(engine, { model: target.model, effort: 'medium' });
+      validateEngineConfig(engine, { model: target.model, effort: defaultMainEffort(engine) });
       const valid = this.validateEngineChoice(engine, target.account, target.model, id);
       if (!valid.ok) return valid.error;
       if (engine !== 'claude' && this.engineLoggedIn && !this.engineLoggedIn(engine, target.account)) return '压缩账号已停用或未登录';
@@ -9675,8 +9723,8 @@ export class Manager {
     if (!base) return null;
     const engine = this.engineIdOf(id);
     if (engine !== 'claude') {
-      if (engine !== 'pi') return base;
-      const models = this.modelLists.get('pi:' + accountId) ?? [];
+      if (engine !== 'pi' && !isAcpEngine(engine)) return base;
+      const models = this.modelLists.get(engine + ':' + accountId) ?? [];
       // 模型目录为空/未加载时不猜测模型或档位（不假造四档），保持原配置
       if (!models.length) return base;
       let model = base.model;
@@ -9690,7 +9738,7 @@ export class Manager {
         meta = findEngineConfigModel(models, model) ?? picked;
         if (rememberedModel && remembered) preferredEffort = remembered.effort;
       }
-      const effort = pickPiEffort(meta, preferredEffort);
+      const effort = engine === 'pi' ? pickPiEffort(meta, preferredEffort) : this.acpEffort(engine, accountId, model, preferredEffort);
       if (model === base.model && effort === base.effort) return base;
       const next: SessionConfig = { ...base, model, effort };
       this.configs?.set(id, next);
@@ -9721,12 +9769,12 @@ export class Manager {
   applyModelToSession(id: string, accountId: string, model: string, effort?: Effort): SessionConfig | null {
     const base = this.configs?.get(id) ?? this.runners.get(id)?.config ?? null;
     const engine = this.engineIdOf(id);
-    const requested = effort ?? base?.effort ?? 'medium';
+    const requested = effort ?? base?.effort ?? defaultMainEffort(engine);
     const nextEffort = engine === 'claude'
       ? clampEffort(requested, effortsFor(model, this.alignAccountOf(accountId, this.targetDirOf(id, accountId)).cliModels))
       : engine === 'pi'
         ? pickPiEffort(this.engineModelMeta(engine, accountId, model), requested)
-      : requested;
+        : isAcpEngine(engine) ? this.acpEffort(engine, accountId, model, requested) : requested;
     if (base && base.model === model && base.effort === nextEffort) return base;
     const next: SessionConfig = { ...(base ?? {}), model, effort: nextEffort };
     this.configs?.set(id, next);
@@ -9781,7 +9829,7 @@ export class Manager {
   /** 发送前按「实际会用的账号」对齐配置；旧账号的进程还在跑时（消息直接进它的 stdin）不动 */
   private alignedForSend(id: string, config: SessionConfig): SessionConfig {
     const engine = this.engineIdOf(id);
-    if (engine !== 'claude' && engine !== 'pi') return config;
+    if (engine !== 'claude' && engine !== 'pi' && !isAcpEngine(engine)) return config;
     const res = this.sessionAccount(id);
     if (!res) return config;
     const existing = this.runners.get(id);
@@ -9894,7 +9942,8 @@ export class Manager {
     }
     const binding = this.knownBinding(id);
     const native = binding && binding.engine !== 'claude' ? binding : undefined;
-    const family = native?.engine ?? 'claude';
+    const engine = native?.engine ?? 'claude';
+    const family = familyForBackend(engine);
     const prevBound = native ? native.accountId : this.accounts?.boundAccount?.(id) ?? null;
     const from = quota ? (quota.phase === 'switching-out' ? quota.originalAccount : quota.target.account)
       : this.runners.get(id)?.accountId ?? prevBound ?? this.sessionAccount(id)?.id;
@@ -9951,12 +10000,12 @@ export class Manager {
       let rebindOnly = false;
       let canHandoff = false;
       let failure = '账号不可用或会话迁移失败';
-      const acquire = (account: string) => this.useAccount?.({ family, id: account }) ?? null;
+      const acquire = (account: string) => (family && this.useAccount?.({ family, id: account })) || null;
       const checkUse = () => {
         if (!this.useAccount) return;
         const latest = this.knownBinding(id);
         const bound = native ? latest?.accountId : this.accounts?.boundAccount?.(id);
-        if ((latest?.engine ?? 'claude') !== family ||
+        if ((latest?.engine ?? 'claude') !== engine ||
             (native && latest?.nativeId !== native.nativeId) ||
             ((native || this.accounts?.boundAccount) && bound !== (bindWritten ? target : prevBound))) {
           throw new Error(ACCOUNT_UNAVAILABLE);
@@ -9966,7 +10015,7 @@ export class Manager {
           if (!probe) throw new Error(ACCOUNT_UNAVAILABLE);
           probe.release();
         }
-        if (family !== 'claude' && this.engineAccount?.(family, target)?.id !== target) throw new Error(ACCOUNT_UNAVAILABLE);
+        if (engine !== 'claude' && this.engineAccount?.(engine, target)?.id !== target) throw new Error(ACCOUNT_UNAVAILABLE);
       };
 
       try {
@@ -10184,7 +10233,7 @@ export class Manager {
             let kept = picked ?? original;
             if (original && picked && (picked.model !== original.model || picked.effort !== original.effort)) {
               // 途中按目标账号的模型列表选的，原账号未必支持
-              const valid = this.validateEngineChoice(family, from, picked.model, id, picked.effort);
+              const valid = this.validateEngineChoice(engine, from, picked.model, id, picked.effort);
               if (!valid.ok) {
                 kept = { ...picked, model: original.model, effort: original.effort };
                 this.emit(id, { t: 'error', message: valid.error });

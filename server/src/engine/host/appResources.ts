@@ -12,6 +12,7 @@ import { baseClaudeHome } from '../../paths.js';
 import { assembleMainPrompt, enabledDelegateCoreAgents, joinPromptSegments } from '../../systemPrompt/assemble.js';
 import { vaultTools } from '../../vault/mcp.js';
 import { fault, type CosyeeToolSpec, type ResourceRequest } from '../contract.js';
+import { isAcpEngine } from '../types.js';
 import { defaultCosyeeTools } from '../resources/catalog.js';
 import { toolAllowed, toolCategory } from '../resources/tools.js';
 import type { LocalResources } from '../resources/application.js';
@@ -24,6 +25,8 @@ export function agentScope(init: RunnerInit) {
 
 /** 委派由宿主接管，各引擎自带的子代理工具一律禁用。 */
 export function nativeSubagentTools(engine: string): readonly string[] {
+  // 三家 ACP 引擎由各自的驱动封禁，名称不经过这里。
+  if (isAcpEngine(engine)) return [];
   return engine === 'claude' ? NATIVE_SUBAGENT_TOOLS : ['spawn_agent', 'send_input', 'resume_agent', 'wait_agent', 'close_agent'];
 }
 

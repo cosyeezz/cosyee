@@ -1,4 +1,4 @@
-import { CODEX_EFFORTS, EFFORTS, isSafeEffortValue, type Effort, type ModelEffortMeta, type SessionConfig } from '@cosyee/shared';
+import { EFFORTS, isMainEffort, isSafeEffortValue, type Effort, type ModelEffortMeta, type SessionConfig } from '@cosyee/shared';
 import { validateConfig } from '../claude/runner.js';
 import type { EngineId } from './types.js';
 
@@ -7,7 +7,6 @@ export const agyModels = ['gemini-4-hydrogen-low'];
 /** 非 Pi 引擎保持原有固定四档（Claude 由 validateConfig 校验五档） */
 const ENGINE_EFFORTS = ['low', 'medium', 'high', 'xhigh'] as const;
 const OTHER_ENGINE_EFFORTS: readonly string[] = ENGINE_EFFORTS;
-const CODEX_MAIN_EFFORTS: readonly string[] = [...CODEX_EFFORTS, 'default'];
 const KNOWN_EFFORT_ORDER = ['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra'] as const;
 
 /** 校验 / 对齐所需的模型元数据；兼容旧的 string[] 模型表 */
@@ -91,16 +90,15 @@ export function pickPiEffort(meta: EngineConfigModel | undefined, want?: string)
   return asEffort('none');
 }
 
-/** 各引擎主会话允许的思考强度：Codex 支持真实档位 + default 占位；Pi 动态档位按语法安全放行；其他引擎维持原白名单 */
+/** 各引擎主会话允许的思考强度：Claude、Agy 用各自的白名单，其余按共享协议 */
 export function effortAllowedForEngine(engine: EngineId, effort: unknown): effort is Effort {
   if (typeof effort !== 'string') return false;
   if (engine === 'claude') return EFFORTS.some((e) => e.id === effort);
-  if (engine === 'codex') return CODEX_MAIN_EFFORTS.includes(effort);
-  if (engine === 'pi') return isSafeEffortValue(effort);
-  return OTHER_ENGINE_EFFORTS.includes(effort);
+  if (engine === 'agy') return OTHER_ENGINE_EFFORTS.includes(effort);
+  return isMainEffort(engine, effort);
 }
 
-/** 按引擎校验会话配置：claude 沿用 validateConfig；Codex 固定真实档位 + default；Pi 动态档位并做语法安全限制；Agy 等固定四档 */
+/** 按引擎校验会话配置：claude 沿用 validateConfig；Codex 固定真实档位 + default；Pi 动态档位并做语法安全限制；Agy 固定四档；CodeBuddy、DSH 按模型返回的档位；Kiro 没有档位 */
 export function validateEngineConfig(engine: EngineId, c: SessionConfig, models?: EngineConfigModels): void {
   if (engine === 'claude') return validateConfig(c);
   if (!c || typeof c.model !== 'string' || !c.model.trim()) throw new Error('model 不合法');
@@ -114,6 +112,10 @@ export function validateEngineConfig(engine: EngineId, c: SessionConfig, models?
   } else {
     if (models?.length && !models.some((m) => modelId(m) === c.model)) throw new Error('model 不合法');
     if (!effortAllowedForEngine(engine, c.effort)) throw new Error('effort 不合法');
+    if ((engine === 'codebuddy' || engine === 'dsh') && c.effort !== 'default') {
+      const efforts = findEngineConfigModel(models, c.model)?.efforts;
+      if (efforts && !efforts.includes(c.effort)) throw new Error('effort 不合法');
+    }
   }
   if (c.permissionMode !== undefined && c.permissionMode !== 'auto' && c.permissionMode !== 'plan') throw new Error('permissionMode 不合法');
 }

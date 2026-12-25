@@ -302,7 +302,7 @@ it('锁定 Claude 主会话提示词全文', () => {
 上报"`);
 });
 
-it.each(['agy', 'pi', 'codex'] as const)('%s 使用桥工具、可调用技能和当前项目记忆', (engine) => {
+it.each(['agy', 'pi', 'codex', 'codebuddy', 'dsh', 'kirocli'] as const)('%s 使用桥工具、可调用技能和当前项目记忆', (engine) => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'kit-prompt-'));
   vi.stubEnv('CLAUDE_CONFIG_DIR', root);
   try {
@@ -319,13 +319,14 @@ it.each(['agy', 'pi', 'codex'] as const)('%s 使用桥工具、可调用技能�
       planMode: true, intentTools: true, caveman: null, global: '', peer: '', report: '',
       delegate: { enabled: new Set(['research']), template: FACTORY_TEXTS['prompts/guidance.md']! },
     }));
-    const kit = engine === 'agy' ? 'mcp_cosyee_' : engine === 'codex' ? 'mcp__cosyee__' : '';
+    const kit = engine === 'agy' ? 'mcp_cosyee_' : engine === 'pi' ? '' : 'mcp__cosyee__';
     const prefix = kit || 'mcp__cosyee__';
     for (const tool of ['confirm_intent', 'delegate_send', 'delegate']) expect(prompt).toContain(prefix + tool);
-    for (const tool of ['EnterPlanMode', 'ExitPlanMode', 'AskUserQuestion', 'Skill']) expect(prompt).toContain(kit + tool);
+    for (const tool of ['EnterPlanMode', 'ExitPlanMode', 'AskUserQuestion', ...(engine === 'kirocli' ? [] : ['Skill'])]) expect(prompt).toContain(kit + tool);
     expect(prompt).not.toContain(prefix + 'mcp_');
     if (engine === 'agy') expect(prompt).not.toContain('mcp__cosyee__');
-    expect(prompt).toContain('sample 描述-sample');
+    // Kiro 还不能按会话核对技能，不列
+    expect(prompt.includes('sample 描述-sample')).toBe(engine !== 'kirocli');
     expect(prompt).not.toMatch(/描述-hidden|描述-manual|私有正文/);
     expect(prompt.endsWith('项目记忆索引')).toBe(true);
     expect(prompt.includes('invoke_subagent')).toBe(engine === 'agy');

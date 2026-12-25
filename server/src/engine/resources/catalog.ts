@@ -1,6 +1,6 @@
 // 仅宿主使用。旧 kit 目录只含静态元数据，工具的实际 handler 由 HostServices 持有。
 import {
-  canonicalCosyeeToolName, isFixedBuiltinTool, isHostBlockedTool, isLockedTool,
+  canonicalCosyeeToolName, isFixedBuiltinTool, isHostBlockedTool, isLockedTool, isMainEngineId,
   type EngineToolInfo, type ToolPolicy,
 } from '@cosyee/shared';
 import type { CosyeeToolSpec, DriverInventory, ResourceRequest } from '../contract.js';
@@ -48,7 +48,7 @@ const schemas: Record<string, Record<string, unknown>> = {
 };
 
 function legacyEngine(type: string) {
-  return type === 'claude' || type === 'agy' || type === 'pi' || type === 'codex' ? type : undefined;
+  return isMainEngineId(type) ? type : undefined;
 }
 
 export function defaultCosyeeTools(r: ResourceRequest): CosyeeToolSpec[] {

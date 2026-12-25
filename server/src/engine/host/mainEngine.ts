@@ -3,7 +3,7 @@ import {
   applyEngineEvent, AUTO_CONTINUE_TEXT, createEngineSessionState, type CompressionProgress, type ConfigureResult,
   type ConfigureSession, type Effort, type EngineError, type EngineEvent, type EngineMessage, type EngineQueueItem,
   type EngineSessionInfo, type EngineUsage, type PermissionMode, type PromptReply, type QueueItem,
-  type RunStatus, type SessionConfig,
+  type MainEngineId, type RunStatus, type SessionConfig,
 } from '@cosyee/shared';
 import type { RunnerInit, TurnEndInfo } from '../../claude/runner.js';
 import { toPendingPrompt } from '../../claude/promptStore.js';
@@ -13,7 +13,7 @@ import { Compaction, type CompactionRecord } from '../consumers/compaction.js';
 import { Session } from '../runtime/session.js';
 import { ClaudeSession } from '../adapters/claude/session.js';
 import type { DeliveryChoice } from '../runtime/deliveryReceipts.js';
-import { claudeCaps, type MainEngine } from '../types.js';
+import { acpCaps, claudeCaps, isAcpEngine, type MainEngine } from '../types.js';
 import { createSessionEvolveMonitor, type MainEvolveMonitor } from './evolveMonitor.js';
 import { CodexProjection } from './projection.js';
 
@@ -32,7 +32,7 @@ export interface StagedSend {
 }
 export interface V2MainOptions {
   stage?(id: string, send: StagedSend): boolean;
-  engine: 'claude' | 'codex' | 'pi' | 'agy';
+  engine: MainEngineId;
   init: RunnerInit;
   accountId: string;
   open(): Promise<EngineSession>;
@@ -105,6 +105,9 @@ function queueItem(item: EngineQueueItem): QueueItem {
 export function createV2MainEngine(options: V2MainOptions): V2MainEngine {
   const { init, engine, accountId } = options;
   const { hooks, sessionId, cwd, promptStore } = init;
+  const acp = isAcpEngine(engine);
+  /** 这两家压缩时会重启进程，后台命令会跟着结束 */
+  const compactRestarts = engine === 'agy' ? 'Agy' : engine === 'dsh' ? 'DeepSeek Harness' : undefined;
   const evolveMonitor = createSessionEvolveMonitor({
     monitor: options.monitor ?? init.evolve?.monitor,
     sessionId,
@@ -325,7 +328,7 @@ export function createV2MainEngine(options: V2MainOptions): V2MainEngine {
     running: () => !!state.turn || (session instanceof Session && session.busy),
     steerable: () => !!state.turn && session instanceof Session && session.steerable,
     suspended,
-    allowed: () => !suspended() && (engine !== 'agy' || !active().length) && options.compactAllowed?.() !== false,
+    allowed: () => !suspended() && (!compactRestarts || !active().length) && options.compactAllowed?.() !== false,
     rotation: engine === 'agy' ? {
       current: () => session instanceof Session ? session.record.native?.id : undefined,
       completed: previous => agyRotationCompleted(previous, session instanceof Session ? session.record.native : undefined),
@@ -349,7 +352,8 @@ export function createV2MainEngine(options: V2MainOptions): V2MainEngine {
     async compact(focus) {
       const s = await run('压缩', async s => s, true);
       // Pi 的命令压完才返回，不能占住命令链，否则期间的消息和中断都要干等。
-      await s.invoke('compact', 'start', { focus });
+      // DeepSeek Harness 压缩时不接受重点，重点随压缩后的第一条消息带回。
+      await s.invoke('compact', 'start', engine === 'dsh' ? {} : { focus });
     },
     interrupt: () => run('中断', async s => { await s.interrupt(); }, true),
     completed: since => run('核对压缩结果', async s => s instanceof Session && s.compactedAfter(since), true),
@@ -601,7 +605,7 @@ export function createV2MainEngine(options: V2MainOptions): V2MainEngine {
         session = s;
         if (closing) return s;
         // Both adapters persist committed frames in Runtime. The existing HTTP reader uses TranscriptStore.
-        if (engine === 'codex' || engine === 'pi' || engine === 'agy') {
+        if (engine === 'codex' || engine === 'pi' || engine === 'agy' || isAcpEngine(engine)) {
           projection = new CodexProjection(s, cwd, s instanceof Session ? {
             pending: () => s.store.intents('rewind', sessionId)[0]?.step === 'done',
             done: () => s.store.finishIntent(sessionId, 'rewind'),
@@ -788,7 +792,7 @@ export function createV2MainEngine(options: V2MainOptions): V2MainEngine {
       if (cancelled !== token) throw fault('CANCELLED', '发送已中断');
       const compact = /^\/compact(?:\s+(.*))?$/s.exec(text);
       if (compact) {
-        if (engine === 'agy' && active().length) throw fault('CONFLICT', '压缩会重启 Agy，请先结束正在运行的后台命令');
+        if (compactRestarts && active().length) throw fault('CONFLICT', `压缩会重启 ${compactRestarts}，请先结束正在运行的后台命令`);
         if (!suspended()) await apply(s, next, seq);
         compaction.start('manual', compact[1]);
         return;
@@ -799,7 +803,7 @@ export function createV2MainEngine(options: V2MainOptions): V2MainEngine {
       if (engine === 'codex' && source !== 'system') {
         for (const [, path] of text.matchAll(/@"([^"\r\n]+\.(?:png|jpe?g|gif|webp))"/gi)) content.push({ type: 'image', path });
       }
-      let input: EngineMessage = { messageId: id, mode: mode === 'next' ? 'steer' : 'queue', source,
+      let input: EngineMessage = { messageId: id, mode: mode === 'next' && !acp ? 'steer' : 'queue', source,
         content, meta: { origin, ...(auto && { auto: true }), ...(expanded !== text || content.length > 1 ? { displayText: text } : {}) } };
       const sent = () => {
         if (source === 'system' || !prefix.length) return;
@@ -838,7 +842,7 @@ export function createV2MainEngine(options: V2MainOptions): V2MainEngine {
   }
   const main: V2MainEngine = {
     engine, accountId, sessionId, cwd, pid: undefined,
-    caps: {
+    caps: acp ? acpCaps : {
       ...claudeCaps,
       controlRequests: engine === 'claude'
         ? ['get_context_usage', 'get_settings', 'rename_session', 'mcp_status', 'mcp_toggle', 'apply_flag_settings']

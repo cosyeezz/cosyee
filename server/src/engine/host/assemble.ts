@@ -24,6 +24,7 @@ import { createClaudeAdapter } from '../adapters/claude/index.js';
 import { createCodexAdapter } from '../adapters/codex/index.js';
 import type { CodexPool } from '../adapters/codex/pool.js';
 import { fault, type EngineAdapter, type EngineSession } from '../contract.js';
+import { isAcpEngine } from '../types.js';
 import { migrateWithGate, withAccount } from '../runtime/gate.js';
 import { RuntimeRegistry } from '../runtime/index.js';
 import type { Session } from '../runtime/session.js';
@@ -226,6 +227,7 @@ export function createLocalDualRuntime(o: LocalDualOptions): LocalDualRuntime {
     if (row.account.type === 'pi' && row.native.kind === 'file' && piPublished(piHomes.get(row.account.accountId), row.native.id)) return row.native.id;
     if (row.account.type === 'codex' && row.native.kind === 'thread') return row.native.id;
     if (row.account.type === 'agy' && row.native.kind === 'session') return row.native.id;
+    if (isAcpEngine(row.account.type) && row.native.kind === 'acp') return row.native.id;
   }
   function report(owner: Owner) {
     const id = owner.session.record.native?.id;
@@ -249,6 +251,14 @@ export function createLocalDualRuntime(o: LocalDualOptions): LocalDualRuntime {
       const adapter = engine === 'pi' ? o.piAdapter : agyAdapter;
       if (!adapter) throw unavailable();
       const { home } = await adapter.site(id, 'host');
+      if (!home || !path.isAbsolute(home)) throw unavailable();
+      return home;
+    }
+    if (isAcpEngine(engine)) {
+      const { adapter } = await registry.get(engine);
+      const inVm = engine === 'kirocli' && !!routing;
+      const site = await adapter.site(id, inVm ? 'sandbox' : 'host');
+      const home = inVm ? site.mounts?.find(m => m.guest === site.home)?.host : site.home;
       if (!home || !path.isAbsolute(home)) throw unavailable();
       return home;
     }
@@ -287,7 +297,7 @@ export function createLocalDualRuntime(o: LocalDualOptions): LocalDualRuntime {
   }
   function checkRecord(c: LocalDualContext, row: RecordData | undefined) {
     const { engine, init, accountId } = c;
-    const kind = engine === 'claude' ? 'claude' : engine === 'pi' ? 'file' : engine === 'agy' ? 'session' : 'thread';
+    const kind = engine === 'claude' ? 'claude' : engine === 'pi' ? 'file' : engine === 'agy' ? 'session' : isAcpEngine(engine) ? 'acp' : 'thread';
     if (row && (row.sessionId !== init.sessionId || row.kind !== 'chat' || row.ephemeral || row.cwd !== init.cwd ||
       row.account.machine !== machine || row.account.type !== engine || row.account.accountId !== accountId ||
       (c.nativeId !== undefined && (engine === 'pi' ? piName(init.sessionId, c.nativeId) : c.nativeId) !== row.native?.id) ||
@@ -295,7 +305,7 @@ export function createLocalDualRuntime(o: LocalDualOptions): LocalDualRuntime {
   }
   async function check(c: LocalDualContext, row?: RecordData) {
     const { engine, init, accountId } = c;
-    if ((engine === 'pi' || engine === 'agy') && !init.account) throw unavailable();
+    if ((engine === 'pi' || engine === 'agy' || isAcpEngine(engine)) && !init.account) throw unavailable();
     const dir = await directory(engine, accountId);
     if (init.account && (init.account.id !== accountId || init.account.dir !== dir)) throw conflict();
     checkRecord(c, row);
@@ -311,6 +321,7 @@ export function createLocalDualRuntime(o: LocalDualOptions): LocalDualRuntime {
   async function acquire(c: LocalDualContext): Promise<EngineSession> {
     const { engine, accountId, init } = c;
     const { sessionId: id, cwd, config } = init;
+    const effort = isAcpEngine(engine) && config.effort === 'default' ? undefined : config.effort;
     const before = owners.has(id) ? store.get(id) : await align(c, store.get(id));
     const requested = engine === 'pi' ? piName(id, c.nativeId) : c.nativeId;
     if (!isSafeId(id) || !path.isAbsolute(cwd) || (requested !== undefined && (engine === 'pi' ? !validPiFile(requested) : !/^[\w-]{1,128}$/.test(requested))) ||
@@ -326,12 +337,14 @@ export function createLocalDualRuntime(o: LocalDualOptions): LocalDualRuntime {
       if (o.models && config.model) {
         const model = (await o.models(engine, accountId)).find(m => m.id === config.model);
         if (!model) throw fault('MODEL_UNAVAILABLE', '指定模型不可用');
-        if (config.effort && !model.efforts.includes(config.effort)) throw fault('UNSUPPORTED', '思考强度不可用');
+        if (effort && !model.efforts.includes(effort)) throw fault('UNSUPPORTED', '思考强度不可用');
       }
       if (before?.native && nativeId(id) !== before.native.id) throw fault('SESSION_NOT_FOUND', '原生记录尚未落盘或已丢失');
       const legacy = requested ?? (engine === 'pi' && !init.isNew ? id + '.jsonl'
         : engine === 'claude' && (!init.isNew || published(id, cwd)) ? id : undefined);
       let adopted;
+      // 三家以前只作子代理，没有可认领的旧主会话。
+      if (!before && legacy && isAcpEngine(engine)) throw fault('SESSION_NOT_FOUND', '找不到这个会话的运行记录，请新建会话');
       if (!before && legacy) {
         const key = engine === 'claude' ? legacy : id;
         if (claims.has(key)) throw conflict();
@@ -359,7 +372,7 @@ export function createLocalDualRuntime(o: LocalDualOptions): LocalDualRuntime {
       const unregister = tools.register(c);
       try {
         const session = before ? registry.localSession(id) : registry.add(local, {
-          sessionId: id, cwd, kind: 'chat', account, model: config.model ?? adopted?.model ?? '', effort: config.effort ?? undefined,
+          sessionId: id, cwd, kind: 'chat', account, model: config.model ?? adopted?.model ?? '', effort: effort ?? undefined,
         }, adopted && { native: adopted.native, title: adopted.title, createdAt: adopted.createdAt ?? Date.now() });
         if (!session) throw conflict();
         checkRecord(c, session.record);

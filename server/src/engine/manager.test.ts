@@ -193,7 +193,7 @@ it.each(['claude', 'agy', 'codex', 'pi'] as const)('engineList 指定 %s 只访�
   agyModels.mockResolvedValue([{ id: 'agy-model', name: 'Agy model' }]);
   codexModels.mockResolvedValue([{ id: 'codex-model', name: 'Codex model' }]);
   const full = await manager.engineList();
-  expect(full.map(e => e.id)).toEqual(['claude', 'agy', 'codex', 'pi']);
+  expect(full.map(e => e.id)).toEqual(['claude', 'agy', 'codex', 'pi', 'codebuddy', 'dsh', 'kirocli']);
   expect(full[0].models).toEqual([{ id: 'cached', name: 'Cached', efforts: ['high'], defaultEffort: 'high' }]);
   const loaders = { claude: cliModels, agy: agyModels, codex: codexModels, pi: piModels };
   for (const mock of [engineAccount, activeId, ...Object.values(loaders)]) mock.mockClear();
@@ -206,6 +206,41 @@ it.each(['claude', 'agy', 'codex', 'pi'] as const)('engineList 指定 %s 只访�
   for (const [family, load] of Object.entries(loaders)) expect(load).toHaveBeenCalledTimes(family === engine ? 1 : 0);
   if (engine === 'claude') expect(cliModels).toHaveBeenCalledWith('a');
   else expect(loaders[engine]).toHaveBeenCalledWith('a', true);
+});
+
+it.each(['codebuddy', 'dsh', 'kirocli'] as const)('engineList：%s 的模型只在指定它时加载，汇总只给已有的', async engine => {
+  observeModelSources();
+  const acpModels = vi.fn(async (_: string, account: string) => [{ id: account + '-model', name: 'M', efforts: ['low'] }]);
+  Object.assign(manager, { acpModels });
+  const pick = async (account?: string) => (await manager.engineList(account)).find(e => e.id === engine)!;
+  expect((await pick()).models).toEqual([]);
+  expect(acpModels).not.toHaveBeenCalled();
+  const [entry] = await manager.engineList('a', false, engine);
+  expect(entry).toMatchObject({ id: engine, models: [{ id: 'a-model' }], caps: { steer: false, rewind: false, fork: false, images: false } });
+  expect(acpModels.mock.calls).toEqual([[engine, 'a', false]]);
+  expect((await pick()).models).toEqual(entry.models);
+  await manager.engineList('a', false, engine);
+  expect(acpModels).toHaveBeenCalledTimes(1);
+  // 刷新失败沿用同账号已有的，不串到别的账号
+  acpModels.mockRejectedValue(new Error('offline'));
+  expect((await manager.engineList('a', true, engine))[0].models).toEqual(entry.models);
+  expect((await manager.engineList('b', true, engine))[0].models).toEqual([]);
+});
+
+it('engineList：先发后到的旧模型不覆盖新的，等待时账号变了返回空', async () => {
+  const waits: ((id: string) => void)[] = [];
+  const acpModels = vi.fn(() => new Promise<EngineModel[]>(done => { waits.push(id => done([{ id, name: id }])); }));
+  Object.assign(manager, { acpModels });
+  const first = manager.engineList('a', true, 'dsh');
+  const second = manager.engineList('a', true, 'dsh');
+  waits[1]('new');
+  expect((await second)[0].models).toMatchObject([{ id: 'new' }]);
+  waits[0]('old');
+  expect((await first)[0].models).toMatchObject([{ id: 'new' }]);
+  const third = manager.engineList(undefined, true, 'dsh');
+  Object.assign(manager, { engineAccount: () => ({ id: 'b', dir: root }) });
+  waits[2]('late');
+  expect((await third)[0].models).toEqual([]);
 });
 
 it('engineList 指定 Claude 账号缓存未命中时不探测其他来源', async () => {

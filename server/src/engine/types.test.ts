@@ -45,6 +45,15 @@ describe('validateEngineConfig', () => {
       expect(() => validateEngineConfig('agy', { model: 'm', effort })).toThrow('effort');
     }
   });
+  it('CodeBuddy、DeepSeek Harness 接受模型档位和 default；Kiro 没有思考强度，只接受 default', () => {
+    for (const engine of ['codebuddy', 'dsh'] as const) {
+      for (const effort of ['default', 'low', 'max']) expect(() => validateEngineConfig(engine, { model: 'm', effort: effort as Effort })).not.toThrow();
+      expect(() => validateEngineConfig(engine, { model: 'm', effort: 'bad value' as Effort })).toThrow('effort');
+    }
+    expect(() => validateEngineConfig('kirocli', { model: 'm', effort: 'default' })).not.toThrow();
+    expect(() => validateEngineConfig('kirocli', { model: 'm', effort: 'high' })).toThrow('effort');
+    for (const engine of ['codebuddy', 'dsh', 'kirocli'] as const) expect(() => validateEngineConfig(engine, { model: '', effort: 'default' })).toThrow('model');
+  });
   it('Pi 接受声明顺序的动态档位并限制 effort 语法；其他引擎保持原规则', () => {
     for (const effort of ['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra', 'custom.level-1']) {
       expect(() => validateEngineConfig('pi', { model: 'm', effort: effort as Effort }), effort).not.toThrow();

@@ -171,7 +171,7 @@ export function assembleMainPrompt(opts: MainPromptOptions): PromptSegment[] {
   }
 
   if (opts.engine && opts.engine !== 'claude') {
-    const kit = opts.engine === 'agy' ? 'mcp_cosyee_' : opts.engine === 'codex' ? 'mcp__cosyee__' : '';
+    const kit = opts.engine === 'agy' ? 'mcp_cosyee_' : opts.engine === 'pi' ? '' : 'mcp__cosyee__';
     const prefix = kit || 'mcp__cosyee__';
     for (const seg of segs) {
       if (seg.id === 'main:work' || seg.id === 'main:delegate') {
@@ -185,7 +185,8 @@ export function assembleMainPrompt(opts: MainPromptOptions): PromptSegment[] {
     if (opts.engine === 'agy') {
       lines.push('不要使用原生子代理，invoke_subagent 和 define_subagent 会被拒绝。委派请用 mcp_cosyee_delegate。');
     }
-    const skills = visibleSkills(opts);
+    // Kiro CLI 还不能按会话核对技能，不列出来。
+    const skills = opts.engine === 'kirocli' ? [] : visibleSkills(opts);
     if (skills.length) {
       lines.push(`【可用技能】调用 ${kit}Skill 工具，传入完整技能名 skill 获取正文。`);
       for (const skill of skills) lines.push('- ' + skill.name + ' ' + skill.description);

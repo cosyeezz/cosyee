@@ -48,7 +48,7 @@ it('does not rebind stale releases, cross accounts, or return another session AP
   await expect(api(c.init.sessionId)).rejects.toMatchObject({ code: 'SESSION_CLOSED' });
 });
 
-it.each(['codex', 'pi', 'agy'] as const)('uses live skill modes and advertises %s driver-owned cards only once', async engine => {
+it.each(['codex', 'pi', 'agy', 'codebuddy', 'dsh'] as const)('uses live skill modes and advertises %s driver-owned cards only once', async engine => {
   const { c, r, resources, call, dir } = fixture(engine);
   const native = join(dir, 'skills', 'native-only');
   mkdirSync(native, { recursive: true });

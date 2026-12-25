@@ -52,7 +52,7 @@ import { findClaude, setBeforeClaudeEnv, setClaudeApiResolver } from './claude/b
 import { Manager, RESUME_STAGGER_MS } from './claude/manager.js';
 import type { RunnerTimings } from './claude/runner.js';
 import { isEngineId, SessionEngines } from './engine/sessionEngines.js';
-import type { EngineId } from './engine/types.js';
+import { isAcpEngine, type EngineId } from './engine/types.js';
 import { AcpPool, AgyBackend } from './delegate/acp.js';
 import { cachedMappedDelegateModels, ClaudeBackend } from './delegate/claudeBackend.js';
 import { CodeBuddyBackend, codebuddyAcpFlavor, setCodeBuddyQuotaSink } from './delegate/codebuddyAcp.js';
@@ -830,6 +830,9 @@ async function assembleServer(
       if (b.engine === 'agy') return !b.accountId || !agyAccounts?.accountFor(b.accountId);
       if (b.engine === 'codex') return !b.accountId || !codexAccounts?.accountFor(b.accountId);
       if (b.engine === 'pi') return !b.accountId || !piAccounts?.accountFor(b.accountId);
+      if (b.engine === 'codebuddy') return !b.accountId || !codebuddyAccounts?.accountFor(b.accountId);
+      if (b.engine === 'dsh') return !b.accountId || !dshAccounts?.accountFor(b.accountId);
+      if (b.engine === 'kirocli') return !b.accountId || !kirocliAccounts.accountFor(b.accountId);
       return accounts ? accounts.sessionAccountState(id).missing : false;
     },
     accountSwitchingOf: (id) => manager.pendingAccountSwitch(id),
@@ -1417,8 +1420,7 @@ async function assembleServer(
   const capabilities = new CapabilityService({
     state: path.join(sessionHome, 'capabilities'),
     vault: () => vault,
-    generation: (engine, id) => engine === 'pi' || engine === 'codex' || engine === 'claude'
-      ? executionGeneration(engine, id) : undefined,
+    generation: (engine, id) => isEngineId(engine) ? executionGeneration(engine, id) : undefined,
     routes: scope => keywordRoutes.forScope(scope),
     succeeded: (scope, model) => keywordRoutes.succeeded(scope, model),
   });
@@ -1433,15 +1435,33 @@ async function assembleServer(
     engines,
     engineAccount: (engine, id) => {
       if (!accountsOpen()) return null;
-      const source = engine === 'agy' ? agyAccounts : engine === 'codex' ? codexAccounts : piAccounts;
+      if (engine === 'kirocli') return (id === undefined ? kirocliAccounts.activeAccount() : kirocliAccounts.accountFor(id)) ?? null;
+      const source = engine === 'agy' ? agyAccounts : engine === 'codex' ? codexAccounts
+        : engine === 'codebuddy' ? codebuddyAccounts : engine === 'dsh' ? dshAccounts : piAccounts;
       const target = id === undefined ? source?.activeId() : id;
       if (!target || !source || store.isAccountDisabled(engine, target) || source.isLoggingIn(target) ||
           (target === DEFAULT_ID && (engine !== 'codex' || store.getHiddenLocalAccount('codex') !== null))) return null;
       const account = source.accountFor(target);
       return account?.id === target ? account : null;
     },
-    engineLoggedIn: (engine, id) => !store.isAccountDisabled(engine, id) && (engine === 'agy'
-      ? agyAccounts?.loggedIn(id) : engine === 'codex' ? codexAccounts?.loggedIn(id) : piAccounts?.loggedIn(id)) === true,
+    engineLoggedIn: (engine, id) => {
+      // 停用的账号没有执行目标；状态未知不算已登录
+      if (engine === 'kirocli') return !!kiroTarget(id) && kirocliAccounts.check(id).usable === true;
+      const source = engine === 'agy' ? agyAccounts : engine === 'codex' ? codexAccounts
+        : engine === 'codebuddy' ? codebuddyAccounts : engine === 'dsh' ? dshAccounts : piAccounts;
+      return !store.isAccountDisabled(engine, id) && source?.loggedIn(id) === true;
+    },
+    acpModels: async (engine, id) => {
+      if (!dual) return [];
+      const list = await (await dual.local.registry.get(engine)).models({
+        account: { machine: 'local', type: engine, accountId: id },
+      });
+      return list.map(m => ({
+        id: m.id, name: m.label || m.id,
+        ...(m.efforts ? { efforts: [...m.efforts] } : {}),
+        ...(m.isDefault ? { isDefault: true } : {}),
+      }));
+    },
     codexModels: async (accountId, refresh) => {
       const list = await codexBackend.models({ cwd: cosyeeHome(), accountId, refresh });
       return mapCodexModels(list);
@@ -1993,7 +2013,8 @@ async function assembleServer(
         }), 'codex:' + account.id, account.dir);
         return mode === 'turn' ? p.afterTurn() : p.get(mode === true || mode === 'refresh');
       }
-      if (effEngine === 'pi') return Promise.resolve(null);
+      // 这几种没有会话额度条，不能落到下面的 Claude 查询
+      if (effEngine === 'pi' || (effEngine && isAcpEngine(effEngine))) return Promise.resolve(null);
       if (effEngine === 'agy') {
         const id = accountId || (binding?.engine === 'agy' ? binding.accountId : undefined);
         const account = id ? agyAccounts?.accountFor(id) : agyAccounts?.activeAccount();
@@ -2090,13 +2111,13 @@ async function assembleServer(
   const familyDelegates = (family: AccountFamily, id?: string) => family === 'claude' ? claudeDelegates(id)
     : family === 'agy' ? vmDelegate('agy')?.runningCount(id) ?? 0 : 0;
   const mainCount = (family: AccountFamily, id?: string, idle = false) => {
-    if (family === 'codebuddy' || family === 'dsh') return 0;
-    if (idle && id !== undefined) return manager.processCount(id, family);
+    // Kiro 账号归在 Claude 家族
+    if (idle && id !== undefined) return manager.processCount(id, family) + (family === 'claude' ? manager.processCount(id, 'kirocli') : 0);
     let count = 0;
     for (const session of manager.listActiveSessions()) {
       if (!session.running) continue;
       const engine = 'engine' in session ? session.engine : engines.knownEngineId(session.id);
-      if (engine !== family || (id !== undefined && session.accountId !== id)) continue;
+      if (typeof engine !== 'string' || familyForBackend(engine) !== family || (id !== undefined && session.accountId !== id)) continue;
       count++;
     }
     return count;

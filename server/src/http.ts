@@ -6,7 +6,7 @@ import type { EngineId } from './engine/types.js';
 import type { ProxyService } from './proxy/service.js';
 import { TOPOLOGY_ROUTES } from '@cosyee/shared';
 import { handleProxyFetch } from './proxy/fetchProxy.js';
-import { handoffPrefKey } from '@cosyee/shared';
+import { defaultMainEffort, handoffPrefKey } from '@cosyee/shared';
 import { randomUUID } from 'node:crypto';
 import fs from 'node:fs';
 import type { IncomingMessage, ServerResponse } from 'node:http';
@@ -516,7 +516,7 @@ function parseHandoffChoice(v: unknown, name: 'organize' | 'target', engine: imp
   if (o.effort !== undefined && typeof o.effort !== 'string') throw new HttpError(400, `${name}.effort 不合法`);
   try {
     // agy 模型按账号变化，这里只校验形状；实际交接时按目标账号的动态列表再校验。
-    validateEngineConfig(o.engine ?? engine, { model: o.model, effort: (o.effort ?? 'medium') as Effort });
+    validateEngineConfig(o.engine ?? engine, { model: o.model, effort: (o.effort ?? defaultMainEffort(o.engine ?? engine)) as Effort });
   } catch (e) {
     throw new HttpError(400, e instanceof Error ? e.message : String(e));
   }
@@ -3843,7 +3843,9 @@ export function createHandler(deps: HttpDeps) {
       const defaults = deps.store.state.engineConfigs?.[engine + ':' + (body.account ?? '')] ?? deps.store.state.engineConfigs?.[engine + ':'];
       const config = { ...(engine === 'claude' ? deps.store.state.defaults : defaults), ...(body.config ?? {}), engine };
       try {
-        if (config.engine === 'codex') await deps.manager.validateEngineModels('codex', [{ account: body.account, model: config.model }]);
+        if (config.engine === 'codex' || config.engine === 'codebuddy' || config.engine === 'dsh' || config.engine === 'kirocli') {
+          await deps.manager.validateEngineModels(config.engine, [{ account: body.account, model: config.model }]);
+        }
         if (config.engine === 'pi') await deps.manager.engineList(body.account, false, 'pi');
         deps.manager.createDraft(sessionId, cwd, config, body.account);
       } catch (e) {
@@ -3955,7 +3957,7 @@ export function createHandler(deps: HttpDeps) {
           const engine = deps.manager.engineIdOf(id);
           const current = deps.manager.sessionConfigOf(id);
           const model = body.model ?? current?.model ?? 'sonnet';
-          const effort = body.effort ?? current?.effort ?? 'medium';
+          const effort = body.effort ?? current?.effort ?? defaultMainEffort(engine);
           if (engine !== 'claude') {
             await deps.manager.validateEngineModels(engine, [{
               account: body.account,
@@ -4029,7 +4031,8 @@ export function createHandler(deps: HttpDeps) {
       const organize = parseHandoffChoice(body.organize, 'organize', engine);
       const target = parseHandoffChoice(body.target, 'target', engine);
       const known = (aid: string, e: typeof engine) => {
-        const accounts = e === 'claude' ? deps.store.state.accounts : deps.store.state[`${e}Accounts` as const];
+        // Kiro 账号记在 Claude 账号表里
+        const accounts = e === 'claude' || e === 'kirocli' ? deps.store.state.accounts : deps.store.state[`${e}Accounts` as const];
         return aid === 'default' || accounts.list.some(a => a.id === aid);
       };
       if (!known(account, engine) || !known(organize.account, engine) || !known(target.account, target.engine ?? engine)) {

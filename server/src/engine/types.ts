@@ -10,6 +10,7 @@ import type {
   Effort,
   WaitingDetail,
   CosyeeUserEvent,
+  MainEngineId,
 } from '@cosyee/shared';
 import type { InflightPhase } from '../state.js';
 import type { DrainReason, RunnerHooks } from '../claude/runner.js';
@@ -17,7 +18,7 @@ import type { DrainReason, RunnerHooks } from '../claude/runner.js';
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 type Json = Record<string, any>;
 
-export type EngineId = 'claude' | 'agy' | 'pi' | 'codex';
+export type EngineId = MainEngineId;
 
 export interface EngineModel {
   id: string;
@@ -63,6 +64,22 @@ export const claudeCaps: EngineCaps = {
   // 模型表按账号缓存，Manager.engineList 读取 cliModels.ts 的结果。
   models: async () => [],
 };
+
+/** CodeBuddy、DeepSeek Harness、Kiro CLI 作主会话时的能力，与各自适配器声明的一致 */
+export const acpCaps: EngineCaps = {
+  steer: false,
+  rewind: false,
+  fork: false,
+  compact: 'native',
+  controlRequests: ['get_context_usage', 'get_settings', 'rename_session'],
+  images: false,
+  models: async () => [],
+};
+
+export const ACP_ENGINES = ['codebuddy', 'dsh', 'kirocli'] as const;
+export type AcpEngineId = (typeof ACP_ENGINES)[number];
+/** 经 ACP 接入、只能由新引擎运行的三家 */
+export const isAcpEngine = (engine: string): engine is AcpEngineId => (ACP_ENGINES as readonly string[]).includes(engine);
 
 export interface MainEngine {
   readonly engine: EngineId;

@@ -212,4 +212,17 @@ describe('state.json 清洗', () => {
     expect(s.sessionConfigs[futureSid]).toBeUndefined();
     expect(s.unknownSessionConfigs?.[futureSid]).toEqual({ engine: 'future', model: 'x', effort: 'default' });
   });
+
+  it.each([['codebuddy', 'high'], ['dsh', 'high'], ['kirocli', 'default']] as const)('%s 的会话配置和默认配置重启后还在', (engine, effort) => {
+    const f = path.join(tmp, `acp-config-${engine}.json`);
+    const kept = { engine, model: 'm', effort, permissionMode: 'plan' };
+    fs.writeFileSync(f, JSON.stringify({
+      engineConfigs: { [engine + ':a']: { engine, model: 'm', effort: 'default' }, [engine + ':b']: { engine, model: 'm', effort: 'bad value' } },
+      sessionConfigs: { [A]: kept, [B]: { engine, model: 'm', effort: engine === 'kirocli' ? 'high' : 'bad value' } },
+    }));
+    const s = stores.track(new StateStore(f)).state;
+    expect(s.engineConfigs).toEqual({ [engine + ':a']: { engine, model: 'm', effort: 'default' } });
+    expect(s.sessionConfigs[A]).toEqual(kept);
+    expect(s.sessionConfigs[B]).toBeUndefined();
+  });
 });

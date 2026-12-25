@@ -238,6 +238,14 @@ it('禁用策略生效，各引擎自带的子代理工具不出现', async () =
     s.off.push(locked, 'mcp__cosyee__delegate', ...optional.map(name => name === 'session_send' ? 'mcp__cosyee__' + name : name));
     expect(await s.names('tools', s.one, type)).toEqual(before.filter(name => !optional.includes(name)));
   }
+  for (const type of ['codebuddy', 'dsh', 'kirocli']) {
+    s.off.splice(0);
+    const before = await s.names('tools', s.one, type);
+    expect(before).toEqual(expect.arrayContaining(['delegate', 'delegate_send', 'CapabilitySearch', 'record_decision', 'session_send']));
+    for (const native of ['Agent', 'Task', 'spawn_agent', 'subagent', 'swarm']) expect(before).not.toContain(native);
+    s.off.push('mcp__cosyee__delegate', 'mcp__cosyee__session_send');
+    expect(await s.names('tools', s.one, type)).toEqual(before.filter(name => name !== 'session_send'));
+  }
   s.skills['cosyee:toolkit'] = 'off';
   expect(await s.names('skills', s.one)).toEqual(['one-skill', 'same']);
   expect(s.registry).not.toHaveBeenCalled();
@@ -314,7 +322,8 @@ it('越权范围、错误参数和代理令牌均被拒绝，且不启动引擎'
     expect((await s.list(kind, s.one, 'claude', { accountId: 'second' })).status).toBe(400);
     expect((await s.list(kind, s.one, 'claude', { machine: 'other' })).status).toBe(422);
     expect((await s.list(kind, s.one, 'claude', { machine: 'local' })).status).toBe(200);
-    for (const type of ['codebuddy', 'dsh', 'kirocli', 'unknown']) expect((await s.list(kind, s.one, type)).status).toBe(422);
+    for (const type of ['codebuddy', 'dsh', 'kirocli']) expect((await s.list(kind, s.one, type)).status).toBe(200);
+    expect((await s.list(kind, s.one, 'unknown')).status).toBe(422);
     expect((await s.list(kind, s.one, 'claude', {}, { headers: { 'x-cosyee-agent-token': agentToken } })).status).toBe(403);
     expect((await s.list(kind, s.one, 'claude', {}, { headers: { 'x-cosyee-token': 'wrong' } })).status).toBe(403);
     expect((await s.list(kind, s.one, 'claude', {}, { method: 'PUT', body: '{}' })).status).toBe(405);

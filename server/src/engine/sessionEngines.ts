@@ -5,7 +5,7 @@ import path from 'node:path';
 import { cosyeeHome } from '../paths.js';
 import { writeJsonAtomicSync } from '../state.js';
 import type { EngineId } from './types.js';
-import type { SessionEngineBinding } from '@cosyee/shared';
+import { isMainEngineId, type SessionEngineBinding } from '@cosyee/shared';
 export type { SessionEngineBinding } from '@cosyee/shared';
 
 interface StoredBinding {
@@ -16,10 +16,8 @@ interface StoredBinding {
   nativeId?: string;
 }
 
-const ENGINE_IDS: readonly EngineId[] = ['claude', 'agy', 'pi', 'codex'];
-
 export function isEngineId(v: unknown): v is EngineId {
-  return typeof v === 'string' && (ENGINE_IDS as readonly string[]).includes(v);
+  return isMainEngineId(v);
 }
 
 export function unavailableEngineReason(engine: string): string {

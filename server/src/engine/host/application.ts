@@ -77,7 +77,7 @@ export class DualApplication {
   mainUsage(id: string) {
     const { store } = this.local;
     const row = store.get(id);
-    if (row?.kind !== 'chat' || row.ephemeral || !['codex', 'pi', 'agy'].includes(row.account.type)) return;
+    if (row?.kind !== 'chat' || row.ephemeral || row.account.type === 'claude') return;
     function* points() {
       for (const usage of store.usages(id)) {
         const point = cachePointFromEngineUsage(usage);

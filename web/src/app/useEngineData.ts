@@ -77,7 +77,7 @@ export type EngineAccountList = AccountList & {
   modelKeys?: ReadonlyMap<string, string>;
 };
 type Lists = ReturnType<typeof accountLists>;
-type NativeEngine = Exclude<EngineId, 'claude'>;
+type NativeEngine = Exclude<EngineId, 'claude' | 'kirocli'>;
 
 /** 只有从未指定账号时才取 active。失效的绑定必须由用户显式改绑。 */
 export function selectedAccount(data: EngineAccountList | null, id?: string | null, missing = false) {
@@ -105,7 +105,7 @@ function engineList(engine: NativeEngine, snapshot: AccountSnapshot | null, data
   }
   return {
     list: list.map((a) => ({
-      id: a.id, label: a.label, name: a.label || a.email || ('providerName' in a ? a.providerName : a.id),
+      id: a.id, label: a.label, name: a.label || ('email' in a ? a.email : null) || ('providerName' in a ? a.providerName : a.id),
       active: a.active, disabled: a.disabled, loggedIn: !!a.loggedIn, plan: a.plan, isDefault: false,
     })),
     login: null,

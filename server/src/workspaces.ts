@@ -5,7 +5,7 @@ import type { EngineId } from './engine/types.js';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { isLockedTool, isSafeEffortValue, DEFAULT_SPEECH_EDGE_VOICE, DEFAULT_SPEECH_END_SILENCE_MS, DEFAULT_SPEECH_MONTHLY_CAP_YUAN, DEFAULT_SPEECH_SETTINGS, DEFAULT_SPEECH_VOICE, DEFAULT_SPEECH_VOICE3, DEFAULT_SUBAGENTS, normalizeDisabledAgents, DEFAULT_AUXILIARY_MODELS_CONFIG, DEFAULT_AUXILIARY_TITLE_CONFIG, DEFAULT_AUXILIARY_TRANSLATE_CONFIG, DEFAULT_VIDEO_SETTINGS, copyAuxiliaryModelsConfig, copyAuxiliaryTitleConfig, copyAuxiliaryTranslateConfig, isTranslateLang, ACCOUNT_FAMILIES, isAccountFamily, CODEX_EFFORTS, DELEGATE_ACCOUNT_GROUPS, DELEGATE_BACKEND_IDS, DELEGATE_EFFORTS, SKILL_MODES, SKILL_STAGES, backendForGroup, isDelegateAccountGroup, isDelegateBackendId, sanitizeDelegateTuning, type AccountFamily, type AuxiliaryModelsConfig, type AuxiliaryTitleConfig, type AuxiliaryTranslateConfig, type CollabSettings, type DelegateAccountGroup, type DelegateBackendId, type DelegateEffort, type DelegateProbeRecord, type DelegateProbeStale, type DelegateTuning, type Effort, type HandoffChoice, type HandoffPref, type PeerOrigin, type PlanStatus, type ReplyMap, type SessionConfig, type SkillMode, type SkillStageKey, type SpeechBillingPolicy, type SpeechPronunciationRule, type SpeechProvider, type SpeechSettings, type StopInfo, type StopKind, type StopState, type SubagentConfig, type SubagentRoute, type SubagentRouteStep, type ToolProfile, type VideoSettings, type Workspace } from '@cosyee/shared';
+import { isLockedTool, isMainEffort, DEFAULT_SPEECH_EDGE_VOICE, DEFAULT_SPEECH_END_SILENCE_MS, DEFAULT_SPEECH_MONTHLY_CAP_YUAN, DEFAULT_SPEECH_SETTINGS, DEFAULT_SPEECH_VOICE, DEFAULT_SPEECH_VOICE3, DEFAULT_SUBAGENTS, normalizeDisabledAgents, DEFAULT_AUXILIARY_MODELS_CONFIG, DEFAULT_AUXILIARY_TITLE_CONFIG, DEFAULT_AUXILIARY_TRANSLATE_CONFIG, DEFAULT_VIDEO_SETTINGS, copyAuxiliaryModelsConfig, copyAuxiliaryTitleConfig, copyAuxiliaryTranslateConfig, isTranslateLang, ACCOUNT_FAMILIES, isAccountFamily, CODEX_EFFORTS, DELEGATE_ACCOUNT_GROUPS, DELEGATE_BACKEND_IDS, DELEGATE_EFFORTS, SKILL_MODES, SKILL_STAGES, backendForGroup, isDelegateAccountGroup, isDelegateBackendId, sanitizeDelegateTuning, type AccountFamily, type AuxiliaryModelsConfig, type AuxiliaryTitleConfig, type AuxiliaryTranslateConfig, type CollabSettings, type DelegateAccountGroup, type DelegateBackendId, type DelegateEffort, type DelegateProbeRecord, type DelegateProbeStale, type DelegateTuning, type Effort, type HandoffChoice, type HandoffPref, type PeerOrigin, type PlanStatus, type ReplyMap, type SessionConfig, type SkillMode, type SkillStageKey, type SpeechBillingPolicy, type SpeechPronunciationRule, type SpeechProvider, type SpeechSettings, type StopInfo, type StopKind, type StopState, type SubagentConfig, type SubagentRoute, type SubagentRouteStep, type ToolProfile, type VideoSettings, type Workspace } from '@cosyee/shared';
 import { sanitizeIdleCompact, DEFAULT_DELEGATE_MAX_RUNS, DELEGATE_MAX_RUNS_LIMIT, DEFAULT_MAIL_SETTINGS, DEFAULT_VAULT_SETTINGS, isVaultAutoLock, type VaultSettings, type VaultSettingsPatch, DEFAULT_PROMPT_COUNTDOWN, MAIL_AI_BACKENDS, MAIL_SYNC_CHOICES, type IdleCompactSettings, type MailSettings, type PromptCountdownSettings, type SessionOrigin } from '@cosyee/shared';
 import { readApiConfig } from './accounts/api-config.js';
 import type { AccountDatabase, AccountFields } from './accounts/database.js';
@@ -892,16 +892,13 @@ export function sanitize(raw: unknown, fields?: AccountFields): PersistedState {
     for (const [k, v] of Object.entries(o.unread as Record<string, unknown>)) if (v) s.unread[k] = true;
   }
   const d = o.defaults as Record<string, unknown> | undefined;
-  const defaultsEfforts = d?.engine === 'codex' ? CODEX_MAIN_EFFORTS : EFFORT_IDS;
-  if (d && typeof d.model === 'string' && /^[A-Za-z0-9._\[\]-]{1,100}$/.test(d.model) && defaultsEfforts.includes(d.effort as string)) {
+  if (d && typeof d.model === 'string' && /^[A-Za-z0-9._\[\]-]{1,100}$/.test(d.model) && isMainEffort(d.engine === 'codex' ? 'codex' : 'claude', d.effort)) {
     s.defaults = { model: d.model, effort: d.effort as Effort };
   }
   if (o.engineConfigs && typeof o.engineConfigs === 'object') {
     for (const [key, c] of Object.entries(o.engineConfigs as Record<string, SessionConfig>)) {
-      if (!c || !['agy', 'pi', 'codex'].includes(c.engine ?? '') || !key.startsWith(c.engine + ':')) continue;
-      const allowedEfforts = c.engine === 'codex' ? CODEX_MAIN_EFFORTS : EFFORT_IDS;
-      const effortOk = c.engine === 'pi' ? isSafeEffortValue(c.effort) : allowedEfforts.includes(c.effort);
-      if (typeof c.model !== 'string' || !c.model.trim() || !effortOk) continue;
+      if (!c || !isEngineId(c.engine) || c.engine === 'claude' || !key.startsWith(c.engine + ':')) continue;
+      if (typeof c.model !== 'string' || !c.model.trim() || !isMainEffort(c.engine, c.effort)) continue;
       (s.engineConfigs ??= {})[key] = { engine: c.engine, model: c.model, effort: c.effort };
     }
   }
@@ -956,9 +953,8 @@ export function sanitize(raw: unknown, fields?: AccountFields): PersistedState {
       if (!isSafeId(sid) || !c || typeof c !== 'object') continue;
       if (typeof c.model !== 'string') continue;
       const unknownEngine = typeof c.engine === 'string' && !isEngineId(c.engine);
-      const engine = c.engine === 'agy' || c.engine === 'pi' || c.engine === 'codex' ? c.engine : undefined;
-      const allowedEfforts = unknownEngine ? ALL_EFFORT_VALUES : engine === 'codex' ? CODEX_MAIN_EFFORTS : EFFORT_IDS;
-      const effortOk = engine === 'pi' ? isSafeEffortValue(c.effort) : allowedEfforts.includes(c.effort as string);
+      const engine = isEngineId(c.engine) && c.engine !== 'claude' ? c.engine : undefined;
+      const effortOk = unknownEngine ? ALL_EFFORT_VALUES.includes(c.effort as string) : isMainEffort(engine ?? 'claude', c.effort);
       if (!effortOk) continue;
       if (unknownEngine) {
         if (c.model.trim()) {
@@ -1360,8 +1356,9 @@ export function sanitize(raw: unknown, fields?: AccountFields): PersistedState {
     }
   }
   s.handoffPrefs = sanitizeHandoffPrefs(o.handoffPrefs, (aid, engine) => {
-    const accounts = engine && engine !== 'claude' ? s[`${engine}Accounts` as const] : s.accounts;
-    return aid === 'default' || accounts.list.some(x => x.id === aid);
+    // Kiro CLI 用的是 Claude 账号表里的 Kiro 账号。
+    const { list } = engine && engine !== 'claude' && engine !== 'kirocli' ? s[`${engine}Accounts` as const] : s.accounts;
+    return aid === 'default' || list.some((x: { id: string }) => x.id === aid);
   });
   for (const [id, e] of entries(o.inflight)) {
     if (!isSafeId(id)) continue;
@@ -1378,7 +1375,6 @@ export function sanitize(raw: unknown, fields?: AccountFields): PersistedState {
 }
 
 const EFFORT_IDS: Effort[] = ['low', 'medium', 'high', 'xhigh', 'max'];
-const CODEX_MAIN_EFFORTS: readonly string[] = [...CODEX_EFFORTS, 'default'];
 const LEGACY_DELEGATE_EFFORTS = DELEGATE_EFFORTS.filter((e) => e !== 'persistent');
 const ALL_EFFORT_VALUES: readonly string[] = [...new Set([...EFFORT_IDS, ...CODEX_EFFORTS, 'default'])];
 
@@ -1391,9 +1387,7 @@ function sanitizeHandoffChoice(v: unknown, accountOk: (aid: string, engine?: Ses
   if (typeof c.model !== 'string' || !(engine !== 'claude' ? c.model.trim() : MODEL_ID_RE.test(c.model))) return null;
   const out: HandoffChoice = { account: c.account, model: c.model };
   if (c.engine) out.engine = c.engine;
-  const allowedEfforts = engine === 'codex' ? CODEX_MAIN_EFFORTS : EFFORT_IDS;
-  const effortOk = engine === 'pi' ? isSafeEffortValue(c.effort) : allowedEfforts.includes(c.effort as string);
-  if (effortOk) out.effort = c.effort as Effort;
+  if (isMainEffort(engine ?? 'claude', c.effort)) out.effort = c.effort;
   return out;
 }
 
@@ -1402,8 +1396,9 @@ export function sanitizeHandoffPrefs(raw: unknown, accountOk: (aid: string, engi
   const out: Record<string, HandoffPref> = {};
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return out;
   for (const [aid, v] of Object.entries(raw as Record<string, unknown>)) {
-    const match = /^(agy|pi|codex):(.+)$/.exec(aid);
-    const engine = (match?.[1] ?? 'claude') as SessionConfig['engine'];
+    const match = /^([a-z]+):(.+)$/.exec(aid);
+    const engine = match ? match[1] : 'claude';
+    if (!isEngineId(engine) || (match && engine === 'claude')) continue;
     const known = (id: string) => accountOk(id, engine);
     if (!known(match?.[2] ?? aid) || !v || typeof v !== 'object' || Array.isArray(v)) continue;
     const o = v as Record<string, unknown>;
@@ -1878,7 +1873,7 @@ export class StateStore {
    * 记下一次模型选择：全局默认的 model / effort（保留 defaults 的其它字段）；传 account 时同时记为该账号的最后一次模型配置。
    * /api/defaults 与新会话首条消息共用。
    */
-  rememberEngineChoice(engine: 'agy' | 'pi' | 'codex', config: SessionConfig, account?: string) {
+  rememberEngineChoice(engine: Exclude<EngineId, 'claude'>, config: SessionConfig, account?: string) {
     const choices = this.data.engineConfigs ??= {};
     choices[engine + ':' + (account ?? '')] = { engine, model: config.model, effort: config.effort };
     this.save();

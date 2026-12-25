@@ -2,7 +2,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import type { DelegateJobInfo, PendingPrompt, QueueItem, ServerMsg, StopInfo } from '@cosyee/shared';
+import type { DelegateJobInfo, MainEngineId, PendingPrompt, QueueItem, ServerMsg, StopInfo } from '@cosyee/shared';
 import { Manager, retryPromptText } from './claude/manager.js';
 import { Runner, type RunnerStopInfo } from './claude/runner.js';
 import { Pins } from './pins.js';
@@ -161,7 +161,7 @@ describe('StopStore 持久化与重启恢复', () => {
 
   it('额度压缩快照保留 Pi 动态 effort（none/minimal/自定义），保留 Codex 扩展档位并丢弃非法值', async () => {
     const file = path.join(dir, 'pi-quota.json');
-    const stopWith = (engine: 'pi' | 'codex' | 'agy', effort: string): StopInfo => ({
+    const stopWith = (engine: MainEngineId, effort: string): StopInfo => ({
       kind: 'rate_limit', reason: 'limit', attempts: 1, state: 'compacting', at: 1,
       quotaCompact: {
         phase: 'switching-back',
@@ -190,6 +190,11 @@ describe('StopStore 持久化与重启恢复', () => {
       ['codex', 'bad value', false],
       ['agy', 'max', true],
       ['agy', 'none', false],
+      ['codebuddy', 'default', true],
+      ['dsh', 'high', true],
+      ['dsh', 'bad value', false],
+      ['kirocli', 'default', true],
+      ['kirocli', 'high', false],
     ] as const) {
       const stops = new StopStore(stores.track(new StateStore(file)));
       stops.set(SID, stopWith(engine, effort));

@@ -1,7 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import {
-  BUILTIN_SKILLS, canonicalCosyeeToolName, isLockedTool,
+  BUILTIN_SKILLS, canonicalCosyeeToolName, isLockedTool, isMainEngineId,
   type CapabilityDefinition, type CapabilityDriver, type CapabilityItem, type CapabilityLimit,
   type CapabilityMode, type CapabilityRoute, type EngineToolSnapshot, type SkillMode,
 } from '@cosyee/shared';
@@ -84,7 +84,7 @@ export function tool(scope: Binding, spec: Offered): Definition | undefined {
 /** Static host declarations for the management page. Never handed to a dispatcher or registered as live tools. */
 export function idleDeclarations(scope: Binding, vaultEnabled: boolean) {
   const engine = scope.engine;
-  if (engine !== 'claude' && engine !== 'codex' && engine !== 'pi') return [];
+  if (!isMainEngineId(engine) || engine === 'agy') return [];
   const names = [...new Set(['mcp__cosyee__CapabilitySearch',...hostBridgeTools(engine, {vaultEnabled})])]
     .filter(id => engine !== 'claude' || id.startsWith('mcp__'));
   const meta = buildToolCatalog({engine,tools:names});

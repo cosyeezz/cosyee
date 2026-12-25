@@ -35,9 +35,11 @@ export async function kiroMeta(s: DriverStart) {
   if (p.only?.some(id => !bridgeTool(id)) ||
     p.disableCategories?.some(c => !['agent', 'ask', 'plan'].includes(c)) && !p.only)
     throw fault('UNSUPPORTED', '无法验证 Kiro CLI 原生工具的白名单或类别过滤');
+  // 主会话不列技能：CLI 是否另外加载自带技能还没有定论。
+  const own = s.kind === 'chat' ? { ...s, resources: { ...s.resources, skills: [] } } : s;
   return { kiro: {
     modeId: AGENT,
-    customAgents: [{ id: AGENT, description: 'Cosyee', prompt: systemText(s), model: 'auto',
+    customAgents: [{ id: AGENT, description: 'Cosyee', prompt: systemText(own), model: 'auto',
       tools: p.only ? [] : '*', excludedTools: [...excluded, ...p.disable?.filter(n =>
         !bridgeTool(n) && !isLockedTool(n, 'kirocli')) ?? []] }],
     settings: { compaction: { enabled: true, autoCompactionThreshold: COMPACT_PERCENT } },

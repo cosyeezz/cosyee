@@ -4,7 +4,7 @@
 import { isEngineId } from '../engine/sessionEngines.js';
 import { randomUUID } from 'node:crypto';
 import type { NoteFile } from '../notes/index.js';
-import { appendSessionMsgFooter, CODEX_EFFORTS, isSafeEffortValue, sanitizeSessionMsgTitle, type Effort, type HandoffChoice } from '@cosyee/shared';
+import { appendSessionMsgFooter, isMainEffort, sanitizeSessionMsgTitle, type Effort, type HandoffChoice } from '@cosyee/shared';
 import { isSafeId, isSessionUuid } from '../paths.js';
 import type { CollabDb, MailInRow, MailOutRow } from './db.js';
 import type { Mailbox } from './mailbox.js';
@@ -152,9 +152,6 @@ function asStr(v: unknown): string {
   return typeof v === 'string' ? v : '';
 }
 
-const EFFORTS: readonly string[] = ['low', 'medium', 'high', 'xhigh', 'max'];
-const CODEX_MAIN_EFFORTS: readonly string[] = [...CODEX_EFFORTS, 'default'];
-
 /** payload.handoff 解析：账号和模型须是非空字符串，思考程度不合法时丢弃（后续由 Manager 再校验账号 / 模型） */
 function parseHandoff(v: unknown): HandoffChoice | null {
   if (!isObj(v)) return null;
@@ -163,12 +160,7 @@ function parseHandoff(v: unknown): HandoffChoice | null {
   if (!account || !model) return null;
   const out: HandoffChoice = { account, model };
   if (isEngineId(v.engine)) out.engine = v.engine;
-  if (out.engine === 'pi') {
-    if (isSafeEffortValue(v.effort)) out.effort = v.effort;
-  } else {
-    const allowed = out.engine === 'codex' ? CODEX_MAIN_EFFORTS : EFFORTS;
-    if (typeof v.effort === 'string' && allowed.includes(v.effort)) out.effort = v.effort as Effort;
-  }
+  if (isMainEffort(out.engine ?? 'claude', v.effort)) out.effort = v.effort;
   return out;
 }
 

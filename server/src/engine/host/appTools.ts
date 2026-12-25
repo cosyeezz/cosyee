@@ -1,7 +1,7 @@
 import { createAgentTools } from '../../delegate/phase3-tools.js';
 import { agentNames, type AgentPorts, type AgentScope } from '../../delegate/phase3-tools.contract.js';
 import { randomUUID } from 'node:crypto';
-import { canonicalCosyeeToolName, type EngineToolActivity, type SessionConfig } from '@cosyee/shared';
+import { canonicalCosyeeToolName, type EngineToolActivity, type MainEngineId, type SessionConfig } from '@cosyee/shared';
 import { cleanCompactFocus, precompactChecklist } from '../../claude/compactChecklist.js';
 import { isDelegateBackendId } from '@cosyee/shared';
 import type { RunnerInit } from '../../claude/runner.js';
@@ -22,7 +22,7 @@ import { documentText, searchText, searchTool } from '../../capabilities/bridge.
 import type { Operation } from '../../capabilities/activity.js';
 
 export interface AppToolContext {
-  engine: 'claude' | 'codex' | 'pi' | 'agy';
+  engine: MainEngineId;
   init: RunnerInit & { capabilities?: import('../../capabilities/session.js').CapabilitySession };
   accountId: string;
   nativeId?: string;

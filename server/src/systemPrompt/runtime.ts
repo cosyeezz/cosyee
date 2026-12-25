@@ -1,10 +1,11 @@
+import type { EngineId } from '../engine/types.js';
 import { guidanceTemplate } from '../delegate/texts.js';
 import { readGlobalInjection } from '../hello/global.js';
 import { assembleMainPrompt, enabledDelegateCoreAgents, type MainPromptOptions, type SkillScope } from './assemble.js';
 
 /** 桥接引擎按本引擎的有效禁用列表拼装，委派段仅在 delegate 工具启用时加入。 */
 export function bridgePromptParts(opts: SkillScope & Pick<MainPromptOptions, 'peer' | 'caveman' | 'notesPrompt'> & {
-  engine: 'agy' | 'pi' | 'codex';
+  engine: Exclude<EngineId, 'claude'>;
   disabledTools: readonly string[];
   disabledAgents: readonly string[];
   permissionMode?: string;

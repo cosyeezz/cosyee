@@ -217,7 +217,7 @@ export function isLockedTool(name: string, engine?: string): boolean {
 /**
  * 判断一个工具名是否可作为指定引擎的有效可停用/可管理项：
  * - 锁定工具与宿主永久封禁工具均不可出现在有效 disabledTools 中（返回 false）
- * - 通用可选宿主桥工具对四引擎适用；AskUserQuestion 仅对 claude / pi / codex 适用（agy 使用固定内置 ask_question）
+ * - 通用可选宿主桥工具对所有引擎适用；AskUserQuestion 对 agy 不适用（使用固定内置 ask_question）
  * - ls 仅对 pi 适用
  * - 外部 MCP（mcp__<server>__<tool>，server !== 'cosyee'）在 knownTools 包含或 claude/codex 无 knownTools 时适用
  * - Claude 特有内置工具仅对 claude（或 knownTools 明确包含时）适用
@@ -230,7 +230,7 @@ export function isToolApplicableToEngine(
   const canon = canonicalCosyeeToolName(name);
   if (isLockedTool(canon, engine) || isHostBlockedTool(canon, engine)) return false;
   if (UNIVERSAL_OPTIONAL_BRIDGE_TOOLS.has(canon)) return true;
-  if (canon === 'AskUserQuestion') return engine === 'claude' || engine === 'pi' || engine === 'codex';
+  if (canon === 'AskUserQuestion') return engine !== 'agy';
   if (canon === 'ls') return engine === 'pi';
 
   if (canon.startsWith('mcp__cosyee__')) return true;

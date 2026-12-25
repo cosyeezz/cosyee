@@ -70,7 +70,8 @@ export function resetHandoffChoices(args: Parameters<typeof handoffDefaults>[0])
 }
 
 type Engine = NonNullable<HandoffChoice['engine']>;
-const ENGINE_NAME: Record<Engine, string> = { claude: 'Claude', agy: 'Agy', pi: 'Pi', codex: 'Codex' };
+const ENGINE_NAME: Record<Engine, string> = { claude: 'Claude', agy: 'Agy', pi: 'Pi', codex: 'Codex',
+  codebuddy: 'CodeBuddy', dsh: 'DeepSeek Harness', kirocli: 'Kiro CLI' };
 
 /** 一组选择的简短文字：「账号·模型」；engine 给了（跨类型的新会话）时前面加类型名「Agy 账号·模型」 */
 export function choiceText(

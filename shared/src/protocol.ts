@@ -52,6 +52,30 @@ export function isDelegateEffort(v: unknown): v is DelegateEffort {
   return typeof v === 'string' && (DELEGATE_EFFORTS as readonly string[]).includes(v);
 }
 
+/** 能当主代理的类型，只在这里定义一次。顺序就是界面上的顺序 */
+export const MAIN_ENGINE_IDS = ['claude', 'agy', 'codex', 'pi', 'codebuddy', 'dsh', 'kirocli'] as const;
+export type MainEngineId = (typeof MAIN_ENGINE_IDS)[number];
+
+export function isMainEngineId(v: unknown): v is MainEngineId {
+  return typeof v === 'string' && (MAIN_ENGINE_IDS as readonly string[]).includes(v);
+}
+
+const CLAUDE_MAIN_EFFORTS: readonly string[] = ['low', 'medium', 'high', 'xhigh', 'max'];
+
+/** 主会话配置里的思考强度是否合法，不核对具体模型。'default' 表示跟随模型默认，不发给引擎；Kiro 没有思考强度，只有它 */
+export function isMainEffort(engine: MainEngineId, v: unknown): v is Effort {
+  if (typeof v !== 'string') return false;
+  if (engine === 'kirocli') return v === 'default';
+  if (engine === 'pi' || engine === 'codebuddy' || engine === 'dsh') return isSafeEffortValue(v);
+  if (engine === 'codex') return v === 'default' || (CODEX_EFFORTS as readonly string[]).includes(v);
+  return CLAUDE_MAIN_EFFORTS.includes(v);
+}
+
+/** 没有选过思考强度时的取值 */
+export function defaultMainEffort(engine: MainEngineId): Effort {
+  return engine === 'codebuddy' || engine === 'dsh' || engine === 'kirocli' ? 'default' : 'medium';
+}
+
 export interface Workspace {
   /** 绝对路径，作为唯一 ID */
   path: string;
@@ -107,7 +131,7 @@ export interface SessionOrigin {
 }
 
 export interface SessionSummary {
-  engine?: 'claude' | 'agy' | 'pi' | 'codex';
+  engine?: MainEngineId;
   id: string;
   cwd: string;
   title: string;
@@ -2373,7 +2397,7 @@ export type PermissionMode = 'auto' | 'plan';
 
 /** 每个会话可调的启动参数，改动后下一轮生效（permissionMode 运行中切换立即生效） */
 export interface SessionConfig {
-  engine?: 'claude' | 'agy' | 'pi' | 'codex';
+  engine?: MainEngineId;
   model: string;
   effort: Effort;
   ultracode?: boolean;

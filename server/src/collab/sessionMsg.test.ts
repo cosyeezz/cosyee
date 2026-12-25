@@ -334,9 +334,9 @@ describe('session_send 新建会话', () => {
 describe('交接：session_send 消费待交接记录', () => {
   const HANDOFF = { account: 'acc-b', model: 'opus', effort: 'high' as const };
 
-  it.each(['agy', 'codex', 'pi', 'claude', 'invalid'])('本机交接只保留合法引擎 %s', async engine => {
+  it.each(['agy', 'codex', 'pi', 'claude', 'codebuddy', 'dsh', 'kirocli', 'invalid'])('本机交接只保留合法引擎 %s', async engine => {
     const { messenger, mailbox, manager } = setup();
-    const target = { ...HANDOFF, engine };
+    const target = { ...HANDOFF, engine, ...(engine === 'kirocli' && { effort: 'default' }) };
     manager.pending.set(FROM, target as HandoffChoice);
     await messenger.send(FROM, { message: '交接说明' });
     await mailbox.drainDispatch();
@@ -347,6 +347,7 @@ describe('交接：session_send 消费待交接记录', () => {
     ['pi', 'minimal', true], ['pi', 'custom-1', true], ['pi', 'bad value', false],
     ['codex', 'persistent', true], ['codex', 'default', true], ['codex', 'custom-1', false],
     ['claude', 'max', true], ['claude', 'minimal', false], ['agy', 'xhigh', true], ['agy', 'custom-1', false],
+    ['codebuddy', 'default', true], ['dsh', 'high', true], ['dsh', 'bad value', false], ['kirocli', 'default', true], ['kirocli', 'high', false],
   ] as const)('本机交接信箱按 %s 规则解析 %s', async (engine, effort, keep) => {
     const { messenger, db, mailbox, manager } = setup();
     try {
