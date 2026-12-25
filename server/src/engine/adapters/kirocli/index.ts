@@ -53,5 +53,5 @@ export async function spawnKiroLogin(adapter: EngineAdapter, placement: Pick<Pla
   args: readonly string[], signal: AbortSignal): Promise<DriverProcess> {
   if (placement.resolve(ref).mode !== 'vm') throw fault('UNSUPPORTED', '只能在虚拟机里登录 Kiro 命令行');
   const { home, env, unset } = await adapter.site(ref.accountId, 'sandbox');
-  return placement.spawn(ref, 'kirocli', args, { env: environment({ accountId: ref.accountId, home, env, unset }), signal });
+  return placement.spawn(ref, '/cli/bin/kiro-cli', args, { env: environment({ accountId: ref.accountId, home, env, unset }), signal });
 }

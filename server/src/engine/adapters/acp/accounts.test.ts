@@ -100,6 +100,6 @@ it('虚拟机里的 Kiro 账号只能放进沙箱，没登录时也能取到登�
   await expect(start('local')).rejects.toMatchObject({ code: 'UNSUPPORTED' });
   expect(spawn).not.toHaveBeenCalled();
   expect(await start('vm')).toBe(proc);
-  expect(spawn).toHaveBeenCalledWith(ref, 'kirocli', ['whoami'],
+  expect(spawn).toHaveBeenCalledWith(ref, '/cli/bin/kiro-cli', ['whoami'],
     { signal, env: expect.objectContaining({ KIRO_HOME: site.home }) });
 });
