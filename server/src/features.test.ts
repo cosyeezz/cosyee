@@ -28,7 +28,7 @@ it('全新启动就在本机用新引擎，开关默认关闭；代理令牌不�
   const server = await startServer(opts);
   try {
     const api = client(server);
-    expect(await (await api('features')).json()).toEqual({ features: { usageV2: off, observability: off }, placement: at('direct') });
+    expect(await (await api('features')).json()).toEqual({ features: { observability: off }, placement: at('direct') });
     for (const body of [{ ...update, enabled: 1 }, { ...update, id: 'constructor' }, { ...update, id: 'engineV2' }, { ...update, active: true },
       { placement: 'vm' }, { ...update, placement: 'wsl2' }]) {
       expect((await api('features', 'PUT', body)).status).toBe(400);
@@ -52,18 +52,20 @@ it('全新启动就在本机用新引擎，开关默认关闭；代理令牌不�
   } finally { await server.stop(); }
 });
 
-it('环境和启动参数固定开关；COSYEE_ENGINE_V2 已不起作用', async () => {
+it('环境和启动参数固定开关；COSYEE_ENGINE_V2、COSYEE_USAGE_V2 已不起作用', async () => {
   const opts = setup();
   vi.stubEnv('COSYEE_ENGINE_V2', 'invalid');
   vi.stubEnv('COSYEE_USAGE_V2', '0');
-  writeFileSync(opts.stateFile, JSON.stringify({ features: { usageV2: true } }));
+  writeFileSync(opts.stateFile, JSON.stringify({ features: { usageV2: false, observability: true } }));
   const server = await startServer({ ...opts, observability: false });
   try {
     const api = client(server);
     expect(await (await api('features')).json()).toEqual({
-      features: { usageV2: { ...off, saved: true, locked: true }, observability: { ...off, locked: true } }, placement: at('direct'),
+      features: { observability: { ...off, saved: true, locked: true } }, placement: at('direct'),
     });
-    for (const id of ['usageV2', 'observability']) expect((await api('features', 'PUT', { id, enabled: false })).status).toBe(409);
+    expect((await api('features', 'PUT', { ...update, enabled: false })).status).toBe(409);
+    expect((await api('features', 'PUT', { ...update, id: 'usageV2' })).status).toBe(400);
+    expect(await (await api('usage-v2/status')).json()).toMatchObject({ enabled: true, failure: null });
   } finally { await server.stop(); }
 });
 

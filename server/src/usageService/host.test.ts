@@ -9,12 +9,6 @@ import { startServer } from '../server.js';
 import type { Ledger } from './ledger.ts';
 import type { Store } from '../storage/v1/core.ts';
 
-const loaded = vi.hoisted(() => vi.fn());
-vi.mock('./host.js', async original => {
-  loaded();
-  return original();
-});
-
 const temp = () => fs.mkdtempSync(path.join(process.env.COSYEE_HOME!, 'cosyee-usage-'));
 const row: LedgerRequest = {
   backend: 'claude', id: 'request with spaces', at: Date.now(), account: 'default', accountKind: 'subscription',
@@ -23,34 +17,18 @@ const row: LedgerRequest = {
 };
 const query = { filter: { machine: 'local', account: 'default', session: 'session1', days: 7 as const }, page: 1 };
 
-it('显式关闭优先于环境变量，不载入宿主或创建目录', async () => {
-  const dir = temp();
-  vi.stubEnv('COSYEE_USAGE_V2', ' on ');
-  try {
-    const srv = await startServer({ stateFile: path.join(dir, 'state.json'), port: 0, webDist: null, usageV2: false });
-    try {
-      const api = `http://127.0.0.1:${srv.port}/api/usage-v2`;
-      expect(await (await fetch(`${api}/status`)).json()).toEqual({ enabled: false });
-      expect((await fetch(`${api}/query`, { method: 'POST' })).status).toBe(404);
-      expect(loaded).not.toHaveBeenCalled();
-      expect(fs.existsSync(path.join(dir, 'usage-v2'))).toBe(false);
-    } finally { await srv.stop(); }
-  } finally { vi.unstubAllEnvs(); }
-});
-
 it('真实服务以新账本为准，重复及跨重启修订只计一次，界面可查询、查看和导出', async () => {
   const dir = temp();
   const table = vi.fn(() => ({ ...BUILTIN_PRICES, source: 'official' as const, fetchedAt: 123 }));
   const opts = { stateFile: path.join(dir, 'state.json'), port: 0, webDist: null, pricing: { table } };
   for (const pass of [1, 2]) {
-    vi.stubEnv('COSYEE_USAGE_V2', ' TrUe ');
-    const srv = await startServer(opts).finally(() => vi.unstubAllEnvs());
+    const srv = await startServer(opts);
     try {
       const base = `http://127.0.0.1:${srv.port}/api`;
       const api = `${base}/usage-v2`;
       const post = (op: string, data: unknown) => fetch(`${api}/${op}`, { method: 'POST',
         headers: { 'content-type': 'application/json' }, body: JSON.stringify(data) });
-      const status = async () => (await fetch(`${api}/status`)).json() as Promise<{ official: boolean; intake: { lost: number; written: number } }>;
+      const status = async () => (await fetch(`${api}/status`)).json() as Promise<{ intake: { lost: number; written: number } }>;
       expect(await status()).toMatchObject({ enabled: true, machine: 'local', failure: null });
       expect((await fetch(`${api}/status`, { headers: { 'x-cosyee-agent-token': srv.agentToken } })).status).toBe(403);
       expect((await fetch(`${api}/status`, { headers: { 'x-cosyee-agent-token': 'invalid' } })).status).toBe(403);
@@ -73,7 +51,7 @@ it('真实服务以新账本为准，重复及跨重启修订只计一次，界�
       ledger.record(final);
       await flush();
       await vi.waitFor(async () => expect(await status()).toMatchObject({
-        official: true, intake: { lost: 0, failure: null, written: expect.any(Number) },
+        intake: { lost: 0, failure: null, written: expect.any(Number) },
       }), { timeout: 5000 });
       const page = await vi.waitFor(async () => {
         const value = await (await post('query', { query })).json() as { snapshot: string; rows: { id: string }[] };
@@ -100,29 +78,21 @@ it('真实服务以新账本为准，重复及跨重启修订只计一次，界�
   }
 });
 
-it('只有界面可以发起切换，不能允许缺笔，切换后不能重复执行', async () => {
-  const dir = temp();
-  const store = new LegacyFixture({ path: path.join(dir, 'usage-ledger.sqlite') });
+it('启动后自动导入旧用量，旧文件不变；只有界面能要求重试，导完后不能重复', async () => {
+  const dir = temp(), file = path.join(dir, 'usage-ledger.sqlite');
+  const store = new LegacyFixture({ path: file });
   try { store.record(row); store.flush(); } finally { store.close(); }
-  const srv = await startServer({ stateFile: path.join(dir, 'state.json'), port: 0, webDist: null, usageV2: true });
+  const before = fs.readFileSync(file);
+  const srv = await startServer({ stateFile: path.join(dir, 'state.json'), port: 0, webDist: null });
   try {
     const api = `http://127.0.0.1:${srv.port}/api/usage-v2`;
-    const adopt = (body: object, token?: string) => fetch(`${api}/adopt`, {
-      method: 'POST', body: JSON.stringify(body),
-      headers: { 'content-type': 'application/json', ...(token ? { 'x-cosyee-agent-token': token } : {}) },
-    });
-    expect((await adopt({}, srv.agentToken)).status).toBe(403);
-    expect((await adopt({ missing: 1 })).status).toBe(400);
-    expect(await (await fetch(`${api}/status`)).json()).toMatchObject({ official: false });
-    const started = await adopt({ missing: 0 });
-    expect(started.status).toBe(202);
-    expect(await started.json()).toMatchObject({ adoption: { running: true } });
+    const migrate = (token?: string) => fetch(`${api}/migrate`, { method: 'POST', headers: token ? { 'x-cosyee-agent-token': token } : {} });
     await vi.waitFor(async () => {
-      expect(await (await fetch(`${api}/status`)).json()).toMatchObject({
-        official: true, adoption: { running: false, report: { missing: 0 } },
-      });
+      expect(await (await fetch(`${api}/status`)).json()).toMatchObject({ adoption: { running: false, imported: { failed: 0, scanned: 1 } } });
     }, { timeout: 10000 });
-    expect((await adopt({})).status).toBe(409);
+    expect((await migrate(srv.agentToken)).status).toBe(403);
+    expect((await migrate()).status).toBe(409);
+    expect(fs.readFileSync(file).equals(before)).toBe(true);
   } finally { await srv.stop(); }
 }, 20000);
 
@@ -260,7 +230,7 @@ it('首轮冷复制不挡 HTTP 监听，停机等待在途写入且不改变热�
     vi.spyOn(copier, 'stop');
     return copier;
   });
-  const starting = startServer({ stateFile: path.join(dir, 'state.json'), port: 0, webDist: null, usageV2: true });
+  const starting = startServer({ stateFile: path.join(dir, 'state.json'), port: 0, webDist: null });
   let listening = false;
   void starting.then(() => { listening = true; }, () => {});
   try {
@@ -270,7 +240,7 @@ it('首轮冷复制不挡 HTTP 监听，停机等待在途写入且不改变热�
     }, { timeout: 8000 });
     const srv = await starting;
     const status = await fetch(`http://127.0.0.1:${srv.port}/api/usage-v2/status`);
-    expect(await status.json()).toMatchObject({ enabled: true, official: true, copy: { copied: 0, failed: 0 } });
+    expect(await status.json()).toMatchObject({ enabled: true, copy: { copied: 0, failed: 0 } });
     const copier = factory.mock.results[0].value;
     let stopped = false;
     const stopping = srv.stop().then(() => { stopped = true; });
@@ -296,18 +266,23 @@ it('首轮冷复制不挡 HTTP 监听，停机等待在途写入且不改变热�
   }
 });
 
-it('实例锁冲突时启动降级，不影响旧账本', async () => {
+it('新账本被占用时照常启动，读取报用量账本不可用，不回写旧账本', async () => {
   const dir = temp();
   const { openUsageHost } = await import('./host.js');
   const host = await openUsageHost({ dir: path.join(dir, 'usage-v2') });
   try {
-    const srv = await startServer({ stateFile: path.join(dir, 'state.json'), port: 0, webDist: null, usageV2: true });
+    const srv = await startServer({ stateFile: path.join(dir, 'state.json'), port: 0, webDist: null });
     try {
       const base = `http://127.0.0.1:${srv.port}/api`;
-      expect(await (await fetch(`${base}/usage-v2/status`)).json()).toMatchObject({ official: false, failure: '初始化失败' });
+      expect(await (await fetch(`${base}/usage-v2/status`)).json()).toMatchObject({ enabled: true, failure: '初始化失败' });
       expect((await fetch(`${base}/usage-v2/query`, { method: 'POST' })).status).toBe(503);
       ledger.record(row);
-      expect(await (await fetch(`${base}/ledger/windows`)).json()).toMatchObject({ enabled: true });
+      for (const read of ['ledger/windows', 'ledger/summary']) {
+        const response = await fetch(`${base}/${read}`);
+        expect(response.status).toBe(503);
+        expect(await response.text()).toContain('用量账本不可用');
+      }
+      expect(fs.existsSync(path.join(dir, 'usage-ledger.sqlite'))).toBe(false);
     } finally { await srv.stop(); }
   } finally { await host.stop(); }
 });

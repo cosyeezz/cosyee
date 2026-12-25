@@ -3,7 +3,7 @@ import type { EnginePlacement, FeatureId, FeatureSettings, FeatureState, Feature
 
 export type { EnginePlacement, FeatureId, FeatureSettings, FeatureState, FeatureUpdate };
 
-export const FEATURE_IDS = ['usageV2', 'observability'] as const satisfies readonly FeatureId[];
+export const FEATURE_IDS = ['observability'] as const satisfies readonly FeatureId[];
 
 const isPlacement = (value: unknown): value is EnginePlacement => value === 'direct' || value === 'wsl2';
 

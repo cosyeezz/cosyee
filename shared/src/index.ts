@@ -45,7 +45,7 @@ export * from './engine/capabilities.ts';
 export * from './engine/topology.ts';
 export * from './engine/api.ts';
 
-export type FeatureId = 'usageV2' | 'observability';
+export type FeatureId = 'observability';
 export type EnginePlacement = 'direct' | 'wsl2';
 export interface FeatureState { saved: boolean; active: boolean; locked: boolean }
 /** 账号在哪里运行。saved 重启后采用，active 是当前进程的位置 */

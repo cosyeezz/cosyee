@@ -1196,7 +1196,7 @@ export function sanitize(raw: unknown, fields?: AccountFields): PersistedState {
   s.mail = sanitizeMailSettings(o.mail, DEFAULT_MAIL_SETTINGS);
   if (isPlainObj(o.features)) {
     s.features = {};
-    for (const key of ['engineV2', 'usageV2', 'observability'] as const) {
+    for (const key of ['engineV2', 'observability'] as const) {
       if (typeof o.features[key] === 'boolean') s.features[key] = o.features[key];
     }
     if (o.features.placement === 'direct' || o.features.placement === 'wsl2') s.features.placement = o.features.placement;

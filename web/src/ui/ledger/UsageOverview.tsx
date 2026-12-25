@@ -9,6 +9,7 @@ import { formatCredits, formatUsd } from '../context/cost';
 import { BrandIcon } from '../icons/BrandIcon';
 import { Icon } from '../icons/Icon';
 import { OpenUsage } from '../toolbox/ServiceTools';
+import { UsageMigration } from '../toolbox/UsageMigration';
 import { Button, IconButton, MeterBar, SegmentedControl } from '../kit';
 import { canAnimate } from '../motion/reduced';
 import { useDismiss } from '../sidebar/useDismiss';
@@ -222,9 +223,9 @@ export function UsageOverview({ onClose, initial = null, defaultRange = '7d', in
       <header className="cz-uov__head">
         <div className="cz-uov__head-title">
           <h2>总用量</h2>
-          {openUsage && <Button size="sm" className="cz-open-usage" aria-label="新用量明细"
+          {openUsage && <Button size="sm" className="cz-open-usage" aria-label="用量明细"
             onClick={() => openUsage(node?.account?.account || (initial && selected === accountKey(initial.backend, initial.account) ? initial.account : undefined))}>
-            新用量明细
+            用量明细
           </Button>}
           {data && data.enabled && <span className="cz-uov__range-cap">{rangeCaption(data)}</span>}
         </div>
@@ -246,6 +247,7 @@ export function UsageOverview({ onClose, initial = null, defaultRange = '7d', in
           )}
         </div>
       </header>
+      {openUsage && !openUsage.failure && <UsageMigration onDone={load} />}
 
       {state.status === 'error' && (
         <div className="cz-uov__state" role="alert">

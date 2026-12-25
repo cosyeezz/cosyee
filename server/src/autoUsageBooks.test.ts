@@ -28,7 +28,7 @@ it('启动自动迁入，实时重复请求与历史只计一次，重启跳过�
       }
       await until(() => !books.api!.status().adoption.running);
       expect(books.api!.status().adoption.imported).toMatchObject({ failed: 0, skipped: pass === 2 });
-      expect(books.api!.adopt()).toBe(false);
+      expect(books.api!.retry()).toBe(false);
       const count = pass === 3 ? 3 : 2;
       await until(async () => (await books.reader!.sessionRequests('s1')).length === count);
       const query = { filter: { machine: 'local', account: 'default', session: 's1', days: 7 as const }, page: 1 };
@@ -52,6 +52,11 @@ it('旧账损坏不写完成标记，新请求仍可入账，修好重启自动�
     expect(books.api!.status().adoption.error).toBeTruthy();
     expect(existsSync(join(dir, 'usage-v2', 'import.json'))).toBe(false);
     books.sink!.record(row({ id: 'during' }));
+    // 修好后可以直接重试，失败时仍能再试
+    expect(books.api!.retry()).toBe(true);
+    expect(books.api!.retry()).toBe(false);
+    await until(() => !books.api!.status().adoption.running);
+    expect(books.api!.status().adoption.error).toBeTruthy();
   } finally { await books.stop(); }
   writeFileSync(file, good);
   const again = await open(dir);
@@ -62,7 +67,21 @@ it('旧账损坏不写完成标记，新请求仍可入账，修好重启自动�
   } finally { await again.stop(); }
 });
 
-it('空库与实例锁冲突均不创建旧账本', async ({ onTestFinished }) => {
+it('不重启也能重试迁入；空库与实例锁冲突均不创建旧账本，打不开时读取报错', async ({ onTestFinished }) => {
+  const damaged = usageDirectory(onTestFinished), file = join(damaged, 'usage-ledger.sqlite');
+  seed(file);
+  const good = readFileSync(file);
+  writeFileSync(file, 'not sqlite');
+  const books = await open(damaged);
+  try {
+    await until(() => !!books.api!.status().adoption.error);
+    writeFileSync(file, good);
+    expect(books.api!.retry()).toBe(true);
+    await until(() => !books.api!.status().adoption.running);
+    expect(books.api!.status().adoption).toEqual({ running: false, imported: expect.objectContaining({ failed: 0, scanned: 1 }) });
+    expect(books.api!.retry()).toBe(false);
+  } finally { await books.stop(); }
+
   const dir = usageDirectory(onTestFinished);
   const owner = await open(dir);
   try {
@@ -71,7 +90,10 @@ it('空库与实例锁冲突均不创建旧账本', async ({ onTestFinished }) =
     try {
       expect(broken.api).toBeNull();
       expect(broken.sink).toBeNull();
-      expect(broken.reader).toBeUndefined();
+      const r = broken.reader;
+      for (const read of [() => r.list({}), () => r.detail('x'), () => r.summary('1d'), () => r.sessionRequests('s1')]) {
+        await expect(read()).rejects.toThrow('用量账本不可用');
+      }
     } finally { await broken.stop(); }
   } finally { await owner.stop(); }
   expect(existsSync(join(dir, 'usage-ledger.sqlite'))).toBe(false);

@@ -56,13 +56,13 @@ it.each([false, 'offline'])('开关 %s 时无新按钮或工具占位', async en
   vi.stubGlobal('fetch', fetch);
   localStorage.setItem(TOOLBOX_LAYOUT_KEY, JSON.stringify({ topbar: ['usage'], menu: ['health'] }));
   await act(async () => root.render(<Surface />));
-  expect(document.body.textContent).not.toContain('新用量明细');
+  expect(document.body.textContent).not.toContain('用量明细');
   expect(cells()).toEqual(TOOLBOX_TOOL_IDS);
   expect(document.querySelector('[data-toolbox-slot="usage"]')).toBeNull();
   expect(fetch).toHaveBeenCalledTimes(2);
 });
 
-it.each(['新用量明细', '用量'])('%s 入口按账号打开，筛选、翻页、详情、下载和 Esc', async entry => {
+it.each(['用量明细', '用量'])('%s 入口按账号打开，筛选、翻页、详情、下载和 Esc', async entry => {
   localStorage.setItem(TOOLBOX_LAYOUT_KEY, JSON.stringify({ topbar: [], menu: ['tasks', 'files'] }));
   const demo = synthetic();
   const signal = new AbortController().signal;
@@ -108,12 +108,31 @@ it.each(['新用量明细', '用量'])('%s 入口按账号打开，筛选、翻�
   expect(document.querySelector('.cz-service-scrim')).toBeNull();
 });
 
-it.each([true, false])('按正式状态说明总用量口径：%s', async official => {
-  vi.stubGlobal('fetch', vi.fn(async () => Response.json({ enabled: true, official })));
+it('旧用量导入失败可重试，导完后刷新总用量，提示消失', async () => {
+  vi.useFakeTimers();
+  let adoption: object = { running: false, error: '服务端原因' };
+  const posts: string[] = [];
+  vi.stubGlobal('fetch', vi.fn(async (url: string, init?: RequestInit) => {
+    if (init?.method !== 'POST') return Response.json({ enabled: true, adoption });
+    posts.push(url);
+    if (posts.length === 1) return new Response(null, { status: 503 });
+    adoption = { running: true };
+    return Response.json({}, { status: 202 });
+  }));
   await act(async () => root.render(<Surface />));
-  await click('用量');
-  expect(document.body.textContent).toContain(official ? '以新账本为准' : '以旧用量为准');
-  expect(document.body.textContent).not.toContain(official ? '以旧用量为准' : '以新账本为准');
+  await act(async () => {});
+  expect(document.body.textContent).toContain('旧用量没有全部导入');
+  expect(document.body.textContent).not.toContain('服务端原因');
+  await click('重新导入');
+  expect(document.body.textContent).toContain('重试失败');
+  await click('重新导入');
+  expect(document.body.textContent).toContain('正在导入旧用量');
+  expect(posts).toEqual(['/api/usage-v2/migrate', '/api/usage-v2/migrate']);
+  expect(api.ledgerSummary).toHaveBeenCalledTimes(1);
+  adoption = { running: false, imported: { failed: 0 } };
+  await act(async () => { await vi.advanceTimersByTimeAsync(3000); });
+  expect(document.body.textContent).not.toContain('旧用量');
+  expect(api.ledgerSummary).toHaveBeenCalledTimes(2);
 });
 
 it('用量服务运行中出错时仍可查数据，不泄漏诊断', async () => {
@@ -126,14 +145,13 @@ it('用量服务运行中出错时仍可查数据，不泄漏诊断', async () =
   expect(document.body.textContent).not.toContain('private/path');
 });
 
-it('用量开启但初始化失败时保留入口和旧用量提示', async () => {
+it('用量账本打不开时保留入口并说明原因，不去查导入状态', async () => {
   const fetch = vi.fn(async () => Response.json({ enabled: true, failure: '初始化失败' }));
   vi.stubGlobal('fetch', fetch);
   await act(async () => root.render(<Surface account="current" />));
   await click('用量');
-  expect(document.body.textContent).toContain('以旧用量为准');
-  expect(document.body.textContent).toContain('用量服务初始化失败');
-  expect(fetch).toHaveBeenCalledTimes(2);
+  expect(document.body.textContent).toContain('用量账本不可用，不影响对话');
+  expect(document.body.textContent).not.toContain('旧用量');
 });
 
 it.each([0, 503, 404, 403])('开关失败 %i 仅网络错误与服务端错误三十秒后重试，离线清理', async status => {
@@ -163,7 +181,7 @@ it('仅开启用量且无账号时不发查询', async () => {
   expect(cells()).not.toContain('health');
   await click('用量');
   expect(document.body.textContent).toContain('没有可用账号');
-  expect(fetch).toHaveBeenCalledTimes(2);
+  expect(fetch.mock.calls.every(([url]) => url.endsWith('/status'))).toBe(true);
 });
 
 it('健康请求十秒超时后重试，告警级别中文化，刷新清除操作错误', async () => {

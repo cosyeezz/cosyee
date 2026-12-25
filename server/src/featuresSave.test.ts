@@ -42,27 +42,28 @@ describe('运行位置与开关的读取和保存', () => {
     expect(settings.placement).toEqual({ saved: place, active: place });
   });
 
-  it('保存位置时删掉旧开关，重启后才换位置，其他开关不受影响', async () => {
-    const { api, saved, settings } = await setup({ engineV2: false, placement: 'wsl2', usageV2: true });
+  it('保存位置时删掉两个旧开关，重启后才换位置，其他开关不受影响', async () => {
+    const { api, saved, settings } = await setup({ engineV2: false, usageV2: true, placement: 'wsl2', observability: false });
     expect((await api({ placement: 'wsl2' })).placement).toEqual({ saved: 'wsl2', active: 'direct' });
-    expect(await saved()).toEqual({ placement: 'wsl2', usageV2: true });
+    expect(await saved()).toEqual({ placement: 'wsl2', observability: false });
     await api({ id: 'observability', enabled: true });
-    expect(await saved()).toEqual({ placement: 'wsl2', usageV2: true, observability: true });
+    expect(await saved()).toEqual({ placement: 'wsl2', observability: true });
     expect(settings.features.observability).toEqual({ saved: true, active: false, locked: false });
   });
 
-  it('旧环境变量不再起作用，只提醒一次', async () => {
+  it('旧环境变量不再起作用，各提醒一次', async () => {
     const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
-    const { settings, api } = await setup({ placement: 'direct' }, { COSYEE_ENGINE_V2: 'wsl2:0.179.0:1.11.0' });
+    const { settings, api } = await setup({ placement: 'direct' }, { COSYEE_ENGINE_V2: 'wsl2:0.179.0:1.11.0', COSYEE_USAGE_V2: '0' });
     expect(settings.placement).toEqual({ saved: 'direct', active: 'direct' });
-    expect(warn).toHaveBeenCalledTimes(1);
+    expect(warn).toHaveBeenCalledTimes(2);
+    for (const name of ['COSYEE_ENGINE_V2', 'COSYEE_USAGE_V2']) expect(warn).toHaveBeenCalledWith(expect.stringContaining(name));
     expect((await api({ placement: 'wsl2' })).placement.saved).toBe('wsl2');
   });
 
   it('参数不对返回 400，不写文件', async () => {
     const { api, saved } = await setup({ placement: 'direct' });
-    for (const body of [{}, { placement: 'vm' }, { id: 'engineV2', enabled: true }, { id: 'usageV2', enabled: 1 },
-      { id: 'usageV2', enabled: true, placement: 'wsl2' }, { placement: 'wsl2', active: true }]) {
+    for (const body of [{}, { placement: 'vm' }, { id: 'engineV2', enabled: true }, { id: 'usageV2', enabled: true }, { id: 'observability', enabled: 1 },
+      { id: 'observability', enabled: true, placement: 'wsl2' }, { placement: 'wsl2', active: true }]) {
       await expect(api(body)).rejects.toMatchObject({ status: 400 });
     }
     expect(await saved()).toEqual({ placement: 'direct' });
@@ -73,7 +74,7 @@ describe('运行位置与开关的读取和保存', () => {
     let fail!: (error: Error) => void;
     vi.spyOn(store, 'idle').mockReturnValueOnce(new Promise((_, reject) => { fail = reject; }));
     const first = api({ placement: 'direct' });
-    await expect(api({ id: 'usageV2', enabled: true })).rejects.toMatchObject({ status: 409 });
+    await expect(api({ id: 'observability', enabled: true })).rejects.toMatchObject({ status: 409 });
     fail(new Error('磁盘已满'));
     await expect(first).rejects.toThrow('磁盘已满');
     expect(settings.placement.saved).toBe('wsl2');

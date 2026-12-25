@@ -35,7 +35,7 @@ import { GATEWAY_PREFIX as CODEBUDDY_GATEWAY_PREFIX, type CodeBuddyGateway } fro
 import { DEFAULT_CODEBUDDY_MODEL_MAP } from './codebuddy/anthropic.js';
 import { newGatewayKey, type GatewayKeyStore } from './codebuddy/keys.js';
 import { buildAccountUsageSegments } from './ledger/service.js';
-import type { UsageBooks } from './usageBooks.js';
+import type { UsageBooks } from './autoUsageBooks.js';
 import { browseDir, statFolder, statPicked } from './browse.js';
 import { isEngineId } from './engine/sessionEngines.js';
 import { isCompactTarget } from './stops.js';
@@ -216,8 +216,8 @@ export interface HttpDeps {
   trash: Trash;
   /** 价格表（GET /api/pricing、子代理花费用） */
   pricing: { table(): PriceTable };
-  /** undefined 表示关闭，null 表示已启用但初始化失败。 */
-  usageV2?: UsageBooks['api'];
+  /** null 表示新账本打不开 */
+  usageService?: UsageBooks['api'];
   /** 订阅用量账本；不传则 /api/ledger/windows 返回空列表且 enabled: false */
   ledger?: UsageBooks['reader'];
   /** 在文件管理器里打开文件夹用的 spawn（测试可替换，默认 explorer.exe / open / xdg-open） */
@@ -432,7 +432,7 @@ async function readRaw(req: IncomingMessage, limit: number, tooBig = '图片超�
 /** 账本读不出时报 503。回空列表会被当成没有用量。 */
 async function ledgerRead<T>(read: Promise<T> | undefined): Promise<T | undefined> {
   try { return await read; }
-  catch { throw new HttpError(503, '用量账本暂不可用'); }
+  catch { throw new HttpError(503, '用量账本不可用'); }
 }
 
 function needCwd(v: unknown): string {
@@ -4217,33 +4217,29 @@ export function createHandler(deps: HttpDeps) {
     }
 
     if ((method === 'GET' && p === '/api/usage-v2/status') ||
-        (method === 'POST' && /^\/api\/usage-v2\/(query|detail|export|adopt)$/.test(p))) {
+        (method === 'POST' && /^\/api\/usage-v2\/(query|detail|export|migrate)$/.test(p))) {
       if ((req as AuthedRequest).authKind !== 'session' || req.headers['x-cosyee-agent-token'] !== undefined) {
         throw new HttpError(403, '仅允许界面会话访问用量');
       }
-      const host = deps.usageV2;
+      const host = deps.usageService;
       if (method === 'GET') {
-        return sendJson(res, 200, host === undefined ? { enabled: false } : host?.status() ?? {
-          enabled: true, machine: 'local', failure: '初始化失败',
-          official: false, copy: { copied: 0, failed: 0, lastAt: null },
+        return sendJson(res, 200, host?.status() ?? {
+          enabled: true, machine: 'local', failure: '初始化失败', copy: { copied: 0, failed: 0, lastAt: null },
         });
       }
-      if (host === undefined) throw new HttpError(404, '新用量未开启');
-      if (!host) throw new HttpError(503, '新用量暂不可用');
-      const body = await readJson(req);
-      if (p === '/api/usage-v2/adopt') {
-        const missing = body.missing ?? 0;
-        if (missing !== 0) throw new HttpError(400, '切换前必须补齐所有旧账');
-        if (!host.adopt()) throw new HttpError(409, '已经切换、正在切换或旧账本不可用');
+      if (!host) throw new HttpError(503, '用量账本不可用');
+      if (p === '/api/usage-v2/migrate') {
+        if (!host.retry()) throw new HttpError(409, '旧用量正在导入或已经导完');
         return sendJson(res, 202, host.status());
       }
+      const body = await readJson(req);
       const controller = new AbortController();
       const abort = () => controller.abort();
       res.once('close', abort);
       try {
         const op = p.slice('/api/usage-v2/'.length);
         const result = await host.request(op, body.query, body.id, controller.signal);
-        if (result.code !== 200) throw new HttpError(result.code, result.code === 503 ? '新用量暂不可用' : '用量查询无效或无权访问');
+        if (result.code !== 200) throw new HttpError(result.code, result.code === 503 ? '用量账本不可用' : '用量查询无效或无权访问');
         if (op === 'export') {
           res.setHeader('Content-Type', 'application/json');
           res.setHeader('Content-Disposition', 'attachment; filename="usage-v2.json"');

@@ -14,11 +14,11 @@ export function bootFeatures(store: StateStore, opts: StartOptions, env = proces
     const active = forced ?? (raw === undefined ? saved : /^(1|true|on)$/i.test(raw.trim()));
     return { saved, active, locked: forced !== undefined || raw !== undefined };
   };
+  if (env.COSYEE_USAGE_V2 !== undefined) console.warn('[usage-v2] 环境变量 COSYEE_USAGE_V2 已不再使用，用量始终记入新账本');
   if (env.COSYEE_ENGINE_V2 !== undefined) console.warn('[engine] 环境变量 COSYEE_ENGINE_V2 已不再使用，请在“全局设置 → 运行设置”里选择');
   const saved = savedPlacement(store.state);
   return {
     features: {
-      usageV2: flag('usageV2', env.COSYEE_USAGE_V2, opts.usageV2),
       observability: flag('observability', env.COSYEE_OBSERVABILITY, opts.observability),
     },
     placement: { saved, active: opts.enginePlacement ? (opts.enginePlacement.routing?.sandbox ? 'wsl2' : 'direct') : saved },
@@ -29,7 +29,7 @@ function parseUpdate(body: Record<string, unknown>) {
   const { id, enabled, placement, ...rest } = body;
   if (!Object.keys(rest).length) {
     if (id === undefined && enabled === undefined && (placement === 'direct' || placement === 'wsl2')) return { placement } as const;
-    if (placement === undefined && (id === 'usageV2' || id === 'observability') && typeof enabled === 'boolean') return { id, enabled } as const;
+    if (placement === undefined && id === 'observability' && typeof enabled === 'boolean') return { id, enabled } as const;
   }
   throw new HttpError(400, '设置参数不合法');
 }

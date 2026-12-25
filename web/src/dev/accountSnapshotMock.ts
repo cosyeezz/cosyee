@@ -421,7 +421,7 @@ export function createAccountSnapshotMock(params: URLSearchParams, now = Date.no
         case '/api/features': {
           const off = { saved: false, active: false, locked: false };
           const at = vmMode ? 'wsl2' : 'direct';
-          return { features: { usageV2: off, observability: off }, placement: { saved: at, active: at } };
+          return { features: { observability: off }, placement: { saved: at, active: at } };
         }
         case '/api/browser': return { profiles: [{ id: 'default', name: '模拟身份', running: false, display: 'closed', owner: 'ai', url: null, title: null, viewers: 0 }] };
         case '/api/components':

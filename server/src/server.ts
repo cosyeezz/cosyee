@@ -127,7 +127,7 @@ import { createHandler, fromLocal, hostAllowed } from './http.js';
 import { CapabilityService } from './capabilities/service.js';
 import { KeywordRoutes } from './capabilities/generator.js';
 import { KiroService } from './kiro/index.js';
-import { openUsageBooks } from './usageBooks.js';
+import { openAutoUsageBooks } from './autoUsageBooks.js';
 import { ToolResults } from './toolResults/index.js';
 import { scheduler } from './scheduler/index.js';
 import { MemorySchedulerPersist } from './scheduler/engine.js';
@@ -271,7 +271,6 @@ export interface StartOptions {
   onShutdown?: () => void;
   /** 价格表来源（测试替换）；默认定期从官方页面更新，缓存放在 state.json 同目录的 pricing.json */
   pricing?: { table(): PriceTable; start?(): void; stop?(): void };
-  usageV2?: boolean;
   /** 模型列表的拉取（测试替换，默认起一个 claude 进程发 initialize） */
   fetchCliModels?: (dir: string | null) => Promise<FetchedModels | null>;
   /** false = 模型列表不落盘（测试用） */
@@ -2619,9 +2618,8 @@ async function assembleServer(
   );
   const previews = new Previews();
   const pricing = opts.pricing ?? new PricingService({ file: path.join(opts.stateFile ? path.dirname(opts.stateFile) : cosyeeHome(), 'pricing.json') });
-  const books = await openUsageBooks({
+  const books = await openAutoUsageBooks({
     dir: dataHome(),
-    enabled: features.usageV2.active,
     prices: () => pricing.table(),
     accountInfo: (backend, accountId) => {
       const family = backend === 'kirocli' ? 'claude' : backend;
@@ -2629,8 +2627,6 @@ async function assembleServer(
       return name ? { name } : null;
     },
   });
-  const usageApi = books.api;
-  if (usageApi === null) features.usageV2.active = false;
   stopUsage = async () => {
     setLedgerSink(null);
     await books.stop();
@@ -2646,7 +2642,7 @@ async function assembleServer(
   }
   manager.setCompactPricing({
     priceTable: () => pricing.table(),
-    ledgerWindows: books.reader?.list,
+    ledgerWindows: books.reader.list,
     engineUsage: books.official,
   });
   const stopUploadSweeper = startUploadSweeper();
@@ -3015,7 +3011,7 @@ async function assembleServer(
     trash,
     pricing,
     ledger: books.reader,
-    usageV2: usageApi,
+    usageService: books.api,
     toolStats,
     compactStats,
     spawner: opts.spawner,

@@ -1,5 +1,5 @@
-// 运行设置与引擎预览：?dev=features&view=<panel|capabilities|usage|health>&case=<normal|empty|loading|error|off>（&h=<px> 面板高度，&placement=wsl2 已保存为虚拟机，&active=wsl2 当前在虚拟机，&problem=<文字> 这次不能运行的原因）
-// 全部用合成数据拦截请求，不连服务端。off：两个功能都没开启。
+// 运行设置与引擎预览：?dev=features&view=<panel|capabilities|usage|health>&case=<normal|empty|loading|error|off>（&h=<px> 面板高度，&placement=wsl2 已保存为虚拟机，&active=wsl2 当前在虚拟机，&problem=<文字> 这次不能运行的原因，&import=<running|failed> 旧用量导入状态）
+// 全部用合成数据拦截请求，不连服务端。off：系统健康没开启。
 import { useMemo, useState } from 'react';
 import {
   REQUIRED_CAPS,
@@ -18,12 +18,13 @@ import { ContextPanel } from '../ui/context/ContextPanel';
 import { FeatureSection } from '../ui/features/FeatureSection';
 import { SegmentedControl } from '../ui/kit';
 import HealthPanel from '../ui/observability/HealthPanel';
+import { UsageMigration } from '../ui/toolbox/UsageMigration';
 import { UsageView } from '../usageService/UsageView';
 import { demoAccount, synthetic } from '../usageService/synthetic';
 
 const VIEWS = [
   { value: 'panel', label: '运行设置与引擎' }, { value: 'capabilities', label: '能力管理' },
-  { value: 'usage', label: '新用量' }, { value: 'health', label: '系统健康' },
+  { value: 'usage', label: '用量明细' }, { value: 'health', label: '系统健康' },
 ] as const;
 const CASES = [
   { value: 'normal', label: '正常' }, { value: 'empty', label: '空' }, { value: 'loading', label: '加载' },
@@ -42,7 +43,6 @@ const now = Date.now();
 const place = (key: string) => (query.get(key) === 'wsl2' ? 'wsl2' : 'direct');
 let settings: FeatureSettings = {
   features: {
-    usageV2: { saved: scene !== 'off', active: false, locked: false },
     observability: { saved: scene !== 'off', active: scene !== 'off', locked: scene !== 'off' },
   },
   placement: { saved: place('placement'), active: place('active'), ...(query.get('problem') ? { problem: query.get('problem')! } : {}) },
@@ -217,6 +217,11 @@ function answer(path: string, body: Record<string, unknown>): unknown {
   if (/^\/api\/engines\/[^/]+\/policy$/.test(path)) return {};
   if (path === '/api/capabilities/view') return overview;
   if (path === '/api/decision-engine') return { revision: 'd1', endpoints: [], defaults: {}, status: {} };
+  if (path === '/api/usage-v2/status') {
+    const state = query.get('import');
+    return { enabled: true, failure: null, adoption: { running: state === 'running', ...(state === 'failed' && { error: '未完成' }) } };
+  }
+  if (path === '/api/usage-v2/migrate') { query.set('import', 'running'); return {}; }
   if (path === '/api/observability/overview') return health;
   if (path === '/api/observability/history') return healthHistory(body);
   if (path === '/api/observability/action') return healthAction(body.action as { op: string; id?: string });
@@ -283,7 +288,7 @@ function UsagePreview() {
     const base = synthetic(scene === 'empty' || scene === 'error' ? scene : 'normal');
     return scene === 'loading' ? { ...base, query: () => new Promise<never>(noop) } : base;
   }, []);
-  return <UsageView port={port} entry={demoAccount} />;
+  return <><UsageMigration /><UsageView port={port} entry={demoAccount} /></>;
 }
 
 function go(key: 'view' | 'case', value: string) {

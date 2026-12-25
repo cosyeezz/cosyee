@@ -7,7 +7,6 @@ import { motionOK } from '../motion/reduced';
 import './FeatureSection.css';
 
 const LABELS: Record<FeatureId, { name: string; hint: string }> = {
-  usageV2: { name: '新用量', hint: '按请求记录用量明细。已有旧账本时，切换前仍以旧账本为准。' },
   observability: { name: '系统健康', hint: '记录服务延迟、资源占用与告警。' },
 };
 
