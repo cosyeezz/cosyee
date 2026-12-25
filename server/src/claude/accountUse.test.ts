@@ -1,8 +1,6 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { EventEmitter } from 'node:events';
-import { PassThrough } from 'node:stream';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { Accounts, type AccountsDeps } from '../accounts/index.js';
 import { AccountDatabase, type AccountKey } from '../accounts/database.js';
@@ -12,39 +10,32 @@ import { migrateSession } from '../delegate/migrate/codex.js';
 import { Manager, type ManagerOptions } from './manager.js';
 import { executeAgent, type AgentDeps } from '../scheduler/executors/agent.js';
 import type { DelegateBackend } from '../delegate/backend.js';
-import type { Runner } from './runner.js';
 import { SessionEngines } from '../engine/sessionEngines.js';
-import { EngineCore } from '../engine/kit/core.js';
-import { AgyEngine } from '../engine/agy/index.js';
-import { CodexEngine } from '../engine/codex/index.js';
-import { PiEngine } from '../engine/pi/index.js';
 import { delegateQuota } from '../delegate/quota.js';
 import { setClaudeRateLimitListener } from '../ledger/collect/claudeSnapshots.js';
 import { setLedgerSink } from '../ledger/sink.js';
+import { fakeMainHost, type FakeMain, type FakeMainHost } from '../engine/testing/fakeMain.js';
 
-const spawn = vi.hoisted(() => vi.fn());
-vi.mock('node:child_process', async importOriginal => ({
-  ...await importOriginal<typeof import('node:child_process')>(), spawn,
-}));
-class Child extends EventEmitter {
-  pid: number | undefined = 0;
-  stdin = new PassThrough();
-  stdout = new PassThrough();
-  stderr = new PassThrough();
-  close() { this.emit('close', 0, null); }
+/** 主会话每次拉起时调用；用例让它抛错表示没拉起来 */
+const spawn = vi.fn();
+/** 已拉起的主会话。收到关闭只停止接收消息，用例调用 exit 才算退出 */
+const children: FakeMain[] = [];
+let host: FakeMainHost;
+
+function launchable(runner: FakeMain) {
+  runner.holdExit = true;
+  const launch = () => {
+    if (runner.alive || runner.holdingForRestart) return;
+    try { spawn(); } catch (error) { runner.holdExit = false; throw error; }
+    children.push(runner);
+  };
+  const start = runner.start.bind(runner), send = runner.send.bind(runner), inject = runner.inject.bind(runner);
+  runner.start = () => { launch(); start(); };
+  runner.send = (...args) => { launch(); send(...args); };
+  runner.inject = (...args) => { launch(); inject(...args); };
 }
-const children: Child[] = [];
 
 vi.mock('../delegate/migrate/codex.js', () => ({ migrateSession: vi.fn() }));
-vi.mock('../delegate/agy.js', async importOriginal => ({
-  ...await importOriginal<typeof import('../delegate/agy.js')>(), resolveAgy: () => 'mock-agy',
-}));
-vi.mock('../delegate/codex.js', async importOriginal => ({
-  ...await importOriginal<typeof import('../delegate/codex.js')>(), resolveCodexInfo: () => ({ execPath: 'mock-codex' }),
-}));
-vi.mock('../delegate/pi.js', async importOriginal => ({
-  ...await importOriginal<typeof import('../delegate/pi.js')>(), resolvePiInfo: () => ({ rawPath: 'mock-pi' }),
-}));
 
 let dir: string;
 let db: AccountDatabase;
@@ -63,11 +54,8 @@ function deferred<T>() {
 
 beforeEach(() => {
   vi.mocked(migrateSession).mockReset();
-  spawn.mockReset().mockImplementation(() => {
-    const child = new Child();
-    children.push(child);
-    return child;
-  });
+  spawn.mockReset();
+  host = fakeMainHost({ prepare: launchable });
   dir = fs.mkdtempSync(path.join(os.tmpdir(), 'account-use-'));
   const file = path.join(dir, 'accounts.sqlite');
   const fields = emptyFields();
@@ -83,7 +71,7 @@ beforeEach(() => {
 });
 afterEach(async () => {
   await manager?.shutdown(0);
-  for (const child of children.splice(0)) child.close();
+  for (const child of children.splice(0)) child.exit();
   other?.close();
   db?.close();
   vi.restoreAllMocks();
@@ -95,6 +83,7 @@ function fixture(family: 'claude' | 'codex' = 'claude', extra: Partial<ManagerOp
   const bind = vi.fn((_: string, id: string) => { bound = id; });
   const engineAccount = vi.fn((_: string, id = 'original') => ({ id, dir: path.join(dir, family, id) }));
   manager = new Manager({
+    dual: host.dual,
     deferRecover: true, useAccount, engineAccount,
     dots: {
       getInflight: () => null, setBackground: vi.fn(), markInflight: vi.fn(), clearInflight: vi.fn(),
@@ -294,7 +283,7 @@ it('计划任务拒绝冲突、失效原绑定，显式切换后允许复用', a
   expect(manager.runnerAccount('session')).toBe('next');
   expect(spawn).toHaveBeenCalledOnce();
   expect(count('next')).toBe(1);
-  children[0]!.close();
+  children[0]!.exit();
   expect(count('next')).toBe(0);
 });
 
@@ -312,7 +301,7 @@ it.each([
   expect(h.accounts.boundAccount!(result.sessionId!)).toBe(expected);
   expect(spawn).toHaveBeenCalledOnce();
   expect(count(expected)).toBe(1);
-  children[0]!.close();
+  children[0]!.exit();
   expect(count(expected)).toBe(0);
 });
 
@@ -403,28 +392,27 @@ it('替换先解绑，旧进程关闭前两连接仍拒绝移除和清理，随�
   expect(first.alive).toBe(false);
   expect(first.exited).toBe(false);
   await assertBusy('original');
-  children[0].close();
+  children[0].exit();
   await manager['replacingRunner'].get('session');
   expect(prepared).toEqual([1, 1]);
   expect(h.idle).toHaveBeenCalledWith('original');
   expect(manager.runnerAccount('session')).toBe('next');
   expect(ids.map(id => count(id))).toEqual([0, 1]);
   await assertBusy('next');
-  children[1].close();
+  children[1].exit();
   expect(count('next')).toBe(0);
 });
 
-it.each(['stopAccounts', 'awaitRunnerExit', 'shutdown'] as const)('%s 强杀请求和子进程 error 均不能提前释放，迟到退出只释放原实例', async action => {
+it.each(['stopAccounts', 'awaitRunnerExit', 'shutdown'] as const)('%s 强杀后仍未退出不能提前释放，迟到退出只释放原实例', async action => {
   const h = mainSession();
   const first = await h.probe();
   const old = children[0];
-  if (action === 'stopAccounts') await manager.stopAccounts(id => id === 'original', 0);
+  if (action === 'stopAccounts') await expect(manager.stopAccounts(id => id === 'original', 0)).rejects.toThrow('已保留原账号占用');
   if (action === 'awaitRunnerExit') {
     vi.mocked(manager.awaitRunnerExit).mockRestore();
-    await manager.awaitRunnerExit('session', 0);
+    await expect(manager.awaitRunnerExit('session', 0)).rejects.toThrow('已保留原账号占用');
   }
   if (action === 'shutdown') await manager.shutdown(0);
-  old.emit('error', new Error('kill failed'));
   expect(first.exited).toBe(false);
   expect(count('original')).toBe(1);
   await assertBusy('original');
@@ -432,15 +420,15 @@ it.each(['stopAccounts', 'awaitRunnerExit', 'shutdown'] as const)('%s 强杀请�
   expect(second).not.toBe(first);
   expect(count('original')).toBe(2);
   expect(manager.processCount('original')).toBe(2);
-  old.close();
-  old.close();
+  old.exit();
+  old.hooks.onExit();
   expect(manager['runners'].get('session')).toBe(second);
   expect(count('original')).toBe(1);
   expect(h.idle).not.toHaveBeenCalled();
-  children[1].close();
+  children[1].exit();
   expect(count('original')).toBe(0);
-  expect(h.idle).toHaveBeenCalledTimes(1);
-  expect(h.idle).toHaveBeenCalledWith('original');
+  // 服务关停后不再通知账号管理
+  expect(h.idle.mock.calls).toEqual(action === 'shutdown' ? [] : [['original']]);
 });
 
 it.each(['send', 'probe', 'rewind'])('%s 同步启动失败立即释放未产生进程的占用', async action => {
@@ -453,19 +441,13 @@ it.each(['send', 'probe', 'rewind'])('%s 同步启动失败立即释放未产生
   expect(manager.runnerCount).toBe(0);
 });
 
-it('未产生 pid 的启动失败立即释放，重复 close 不影响新实例', async () => {
+it('启动后才失败退出立即释放，重复退出不影响新实例', async () => {
   const h = mainSession();
-  spawn.mockImplementationOnce(() => {
-    const child = new Child();
-    child.pid = undefined;
-    children.push(child);
-    return child;
-  });
   await h.probe();
-  children[0].emit('error', new Error('spawn failed'));
+  children[0].exit();
   expect(count('original')).toBe(0);
   await h.probe();
-  children[0].close();
+  children[0].hooks.onExit();
   expect(count('original')).toBe(1);
 });
 
@@ -484,28 +466,28 @@ it('恢复通知启动失败不确认送达，下一次成功启动持有到退�
   expect(jobs.pendingNotifications()).toEqual([{ n, fromRestart: true }]);
   expect(count('original')).toBe(0);
 
-  const { Runner } = await import('./runner.js');
-  const inject = vi.spyOn(Runner.prototype, 'inject');
   await manager['flushPending']('session', { allowSpawn: true });
   expect(spawn).toHaveBeenCalledTimes(2);
-  expect(inject).toHaveBeenCalledOnce();
+  expect(children[0].injected).toHaveLength(1);
   expect(jobs.pendingNotifications()).toEqual([]);
   expect(count('original')).toBe(1);
-  children[0].close();
+  children[0].exit();
   expect(count('original')).toBe(0);
 
   // 迟到的投递仍持有同一通知，但已确认送达，不得再启动或注入。
   expect(await notify()).toBe(true);
   expect(spawn).toHaveBeenCalledTimes(2);
-  expect(inject).toHaveBeenCalledOnce();
+  expect(children[0].injected).toHaveLength(1);
   expect(count('original')).toBe(0);
 });
 
-it('重启暂存未启动子进程时不遗留占用', () => {
+it('重启暂存时占用跟随主会话，退出后不遗留', () => {
   const h = mainSession();
   manager.setHoldForRestart(true);
   h.send();
   expect(spawn).not.toHaveBeenCalled();
+  expect(count('original')).toBe(1);
+  host.last().exit();
   expect(count('original')).toBe(0);
 });
 
@@ -526,7 +508,7 @@ it('spawn 成功后的初始化异常必须等真实退出，即使收尾钩子�
   expect(count('original')).toBe(1);
   await assertBusy('original');
   vi.mocked(manager['dots'].clearInflight).mockImplementationOnce(() => { throw new Error('fake cleanup failed'); });
-  expect(() => children[0].close()).toThrow('fake cleanup failed');
+  expect(() => children[0].exit()).toThrow('fake cleanup failed');
   expect(count('original')).toBe(0);
   expect(manager.runnerCount).toBe(0);
 });
@@ -535,7 +517,7 @@ it('无账号管理和占用注入时仍能启动旧会话', async () => {
   fixture('claude', { claudePath: 'mock-claude', accounts: undefined, useAccount: undefined });
   const runner = await manager['startProbe']('session', dir);
   expect(runner.alive).toBe(true);
-  expect(runner.accountId).toBeNull();
+  expect(runner.accountId).toBe('default');
   expect(spawn).toHaveBeenCalledTimes(1);
 });
 
@@ -553,7 +535,7 @@ it('仅注入占用时显式锁定默认目录', async () => {
   expect(runner.accountId).toBe('default');
   expect(count('default')).toBe(1);
   expect(count('default', 'codex')).toBe(0);
-  children[0].close();
+  children[0].exit();
   expect(count('default')).toBe(0);
 });
 
@@ -564,7 +546,7 @@ it('未绑定按解析账号启动，已移除绑定拒绝后可显式改绑', a
   const first = await h.probe();
   h.accounts.boundAccount = boundAccount;
   expect(first.accountId).toBe('original');
-  children[0].close();
+  children[0].exit();
   db.write([{ op: 'remove', key: key('original'), at: 2 }]);
   await expect(h.probe()).rejects.toThrow('会话账号不可用');
   expect(await h.start()).toEqual({ ok: true });
@@ -598,7 +580,7 @@ it('探测转正复用同一占用，停止事件不释放，换代后禁止复�
   other.write([{ op: 'invalidate', key: key('original') }]);
   expect(h.send).toThrow('会话账号不可用');
   expect(count('original')).toBe(1);
-  children[0].close();
+  children[0].exit();
   expect(count('original')).toBe(0);
 });
 
@@ -608,29 +590,24 @@ function nativeSession(engine: typeof nativeFamilies[number]) {
   engines.set('session', { engine, accountId: 'original', nativeId: path.join(dir, 'saved') });
   const engineAccount = vi.fn((family: string, id = 'original') => ({ id, dir: path.join(dir, family, id) }));
   fixture('claude', { engines, engineAccount, accounts: undefined });
-  // 只模拟驱动，实例、EngineCore 状态机和 Manager 的退出回调均走真实实现。
-  const proto = { agy: AgyEngine, codex: CodexEngine, pi: PiEngine }[engine].prototype;
-  const start = vi.spyOn(proto, 'start').mockImplementation(EngineCore.prototype.start);
   const probe = async () => {
     const r = await manager['startProbe']('session', dir);
-    if (!(r instanceof EngineCore)) throw new Error('未创建原生引擎');
-    vi.spyOn(r, 'shutdown').mockImplementation(EngineCore.prototype.shutdown);
-    vi.spyOn(r, 'killSync').mockImplementation(EngineCore.prototype.shutdown);
-    return r;
+    if (r !== host.last('session') || r.engine !== engine) throw new Error('未创建原生引擎');
+    return r as FakeMain;
   };
-  return { engines, engineAccount, start, probe };
+  return { engines, engineAccount, probe };
 }
 
 it.each(nativeFamilies)('%s 复用与延迟退出按实例持有，跨连接和同名账号隔离', async engine => {
   const h = nativeSession(engine);
   const old = await h.probe();
   expect(await h.probe()).toBe(old);
-  expect(h.start).toHaveBeenCalledTimes(1);
+  expect(spawn).toHaveBeenCalledTimes(1);
   expect(count('original', engine)).toBe(1);
   expect(count('original')).toBe(0);
   for (const family of nativeFamilies) if (family !== engine) expect(count('original', family)).toBe(0);
-  await manager.stopAccounts(id => id === 'original', 0);
-  expect(manager.runnerCount).toBe(0);
+  await expect(manager.stopAccounts(id => id === 'original', 0)).rejects.toThrow('已保留原账号占用');
+  expect(old.alive).toBe(false);
   expect(old.exited).toBe(false);
   expect(manager.processCount('original', engine)).toBe(1);
   expect(count('original', engine)).toBe(1);
@@ -640,7 +617,7 @@ it.each(nativeFamilies)('%s 复用与延迟退出按实例持有，跨连接和�
   const current = await h.probe();
   expect(count('original', engine)).toBe(2);
   old.exit();
-  old.exit();
+  old.hooks.onExit();
   expect(manager['runners'].get('session')).toBe(current);
   expect(count('original', engine)).toBe(1);
   expect(manager.processCount('original', engine)).toBe(1);
@@ -648,23 +625,22 @@ it.each(nativeFamilies)('%s 复用与延迟退出按实例持有，跨连接和�
   expect(count('original', engine)).toBe(1);
   current.exit();
   expect(count('original', engine)).toBe(0);
-  expect(spawn).not.toHaveBeenCalled();
 });
 
 it.each(nativeFamilies)('%s 空闲替换时旧实例脱离映射仍持有，退出后才用新账号发送', async engine => {
   const h = nativeSession(engine);
   const old = await h.probe();
   h.engines.set('session', { engine, accountId: 'next', nativeId: path.join(dir, 'target') });
-  const send = vi.spyOn(EngineCore.prototype, 'send').mockImplementation(EngineCore.prototype.start);
   manager['sendToRunner']('session', dir, 'hello', { ...config, model: 'provider/model' });
   expect(manager.runnerCount).toBe(0);
   expect(ids.map(id => count(id, engine))).toEqual([1, 0]);
-  expect(send).not.toHaveBeenCalled();
+  expect(host.runners).toEqual([old]);
+  expect(old.sends).toEqual([]);
   old.exit();
   await manager['replacingRunner'].get('session');
-  expect(send).toHaveBeenCalledTimes(1);
-  const next = manager['runners'].get('session');
-  if (!(next instanceof EngineCore)) throw new Error('未完成替换');
+  const next = host.last('session');
+  expect(manager['runners'].get('session')).toBe(next);
+  expect(next.sends.map(s => s.text)).toEqual(['hello']);
   expect(next.accountId).toBe('next');
   expect(ids.map(id => count(id, engine))).toEqual([0, 1]);
   next.exit();
@@ -680,7 +656,7 @@ it.each(nativeFamilies)('%s 代次变化禁止复用，失效绑定禁止新启�
   old.exit();
   other.write([{ op: 'patch', key: key('original', engine), patch: { disabled: true } }]);
   await expect(h.probe()).rejects.toThrow('会话账号不可用');
-  expect(h.start).toHaveBeenCalledTimes(1);
+  expect(spawn).toHaveBeenCalledTimes(1);
   expect(h.engines.get('session').accountId).toBe('original');
   expect(await manager.switchSessionAccount('session', 'next')).toEqual({ ok: true });
   const next = await h.probe();
@@ -690,16 +666,21 @@ it.each(nativeFamilies)('%s 代次变化禁止复用，失效绑定禁止新启�
   expect(count('next', engine)).toBe(0);
 });
 
-it.each(nativeFamilies)('%s 解析结果不得替代原绑定，未绑定按实际解析账号占用', async engine => {
+it.each(nativeFamilies)('%s 解析结果不得替代原绑定，未绑定按实际解析账号占用，Pi 必须先绑定', async engine => {
   const h = nativeSession(engine);
   h.engineAccount.mockReturnValue({ id: 'next', dir: path.join(dir, engine, 'next') });
   await expect(h.probe()).rejects.toThrow('引擎账号不可用');
-  expect(h.start).not.toHaveBeenCalled();
+  expect(host.runners).toEqual([]);
   expect(ids.map(id => count(id, engine))).toEqual([0, 0]);
   h.engines.set('session', { engine, nativeId: path.join(dir, 'saved') });
+  if (engine === 'pi') {
+    await expect(h.probe()).rejects.toThrow('Pi 会话缺少账号绑定');
+    expect(ids.map(id => count(id, engine))).toEqual([0, 0]);
+    return;
+  }
   const r = await h.probe();
   expect(ids.map(id => count(id, engine))).toEqual([0, 1]);
-  await manager.stopAccounts(() => true, 0);
+  await expect(manager.stopAccounts(() => true, 0)).rejects.toThrow('已保留原账号占用');
   r.exit();
   expect(count('next', engine)).toBe(0);
 });
@@ -710,13 +691,16 @@ it('Codex 显式切换等待旧实例退出，完成后只留下新实例的占�
   vi.mocked(manager.awaitRunnerExit).mockRestore();
   const loading = deferred<void>();
   vi.mocked(migrateSession).mockResolvedValueOnce({ ok: true, sessionId: path.join(dir, 'saved') });
-  const load = vi.spyOn(CodexEngine.prototype, 'loadSession').mockImplementation(async function (this: CodexEngine) {
-    this.start();
-    await loading.promise;
-  });
+  const load = vi.fn(() => loading.promise);
+  const create = host.dual.create;
+  host.dual.create = context => {
+    const runner = create(context);
+    runner.loadSession = () => { runner.start(); return load(); };
+    return runner;
+  };
   const switching = manager.switchSessionAccount('session', 'next');
   try {
-    await vi.waitFor(() => expect(old.shutdown).toHaveBeenCalled());
+    await vi.waitFor(() => expect(old.calls).toContain('shutdown'));
     expect(ids.map(id => count(id, 'codex'))).toEqual([2, 1]);
     expect(h.engines.get('session').accountId).toBe('original');
     old.exit();
@@ -727,8 +711,8 @@ it('Codex 显式切换等待旧实例退出，完成后只留下新实例的占�
   }
   expect(await switching).toEqual({ ok: true });
   expect(ids.map(id => count(id, 'codex'))).toEqual([0, 1]);
-  const next = manager['runners'].get('session');
-  if (!(next instanceof CodexEngine)) throw new Error('未加载 Codex');
+  const next = host.last('session');
+  expect(manager['runners'].get('session')).toBe(next);
   expect(next.accountId).toBe('next');
   next.exit();
   expect(count('next', 'codex')).toBe(0);
@@ -743,7 +727,7 @@ it.each(nativeFamilies)('%s 构造、启动失败及重启暂存不遗留未启�
   });
   await expect(h.probe()).rejects.toThrow('fake build failure');
   expect(count('original', engine)).toBe(0);
-  h.start.mockImplementationOnce(() => {
+  spawn.mockImplementationOnce(() => {
     during.push(count('original', engine));
     throw new Error('fake start failure');
   });
@@ -752,9 +736,10 @@ it.each(nativeFamilies)('%s 构造、启动失败及重启暂存不遗留未启�
   expect(count('original', engine)).toBe(0);
   manager.setHoldForRestart(true);
   manager['sendToRunner']('session', dir, 'hello', { ...config, model: 'provider/model' });
+  expect(spawn).toHaveBeenCalledTimes(1);
+  host.last().exit();
   expect(manager.runnerCount).toBe(0);
   expect(count('original', engine)).toBe(0);
-  expect(spawn).not.toHaveBeenCalled();
 });
 
 it.each(nativeFamilies)('同名 %s 进程不阻止首个 Claude 进程准备账号', engine => {
@@ -774,14 +759,14 @@ it.each(nativeFamilies)('同名 %s 进程不阻止首个 Claude 进程准备账�
     expect(accounts.prepare).toHaveBeenCalledWith('original');
     expect(accounts.syncFromSubagent).not.toHaveBeenCalled();
     expect(manager.processCount('original')).toBe(1);
-    const second = manager['createEngine']('second', dir, false, config, true);
+    manager['createEngine']('second', dir, false, config, true);
     expect(accounts.prepare).toHaveBeenCalledTimes(1);
     expect(accounts.syncFromSubagent).toHaveBeenCalledWith('original');
-    manager['releaseUnstarted'](second);
-    manager['releaseUnstarted'](manager['runners'].get('first')!);
+    host.last('second').exit();
+    host.last('first').exit();
     expect(count('original')).toBe(0);
     expect(count('original', engine)).toBe(1);
-    manager['releaseUnstarted'](manager['runners'].get('other')!);
+    host.last('other').exit();
     expect(count('original', engine)).toBe(0);
   } finally {
     manager['runners'].clear();
@@ -799,9 +784,8 @@ it.each(['重登', '停用', '移除', '替换', '读取异常'])('主会话%s�
   fixture('claude', { claudeGeneration, claudePath: 'mock-claude', stops: stops as unknown as ManagerOptions['stops'] });
   vi.spyOn(manager['accounts']!, 'resolve').mockReturnValue({ id: 'original', dir: null });
   const start = () => {
-    const runner = manager['createRunner']('session', dir, false, { model: 'sonnet', effort: 'medium' }, true) as Runner;
-    manager['runners'].set('session', runner);
-    return runner['hooks'];
+    manager['runners'].set('session', manager['createRunner']('session', dir, false, { model: 'sonnet', effort: 'medium' }, true));
+    return host.last('session').hooks;
   };
   const listener = vi.fn(), snapshot = vi.fn();
   const failure = vi.spyOn(delegateQuota, 'noteFailure').mockReturnValue(null);

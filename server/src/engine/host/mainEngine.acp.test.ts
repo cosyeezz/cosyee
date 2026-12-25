@@ -111,15 +111,6 @@ describe.each(ACP_ENGINES)('%s 作主代理', engine => {
     expect(n.manager['runners'].has(SID)).toBe(false);
   }, 40_000);
 
-  it('没有新引擎时明确报错，不落到其他实现', () => {
-    f = acpMainFixture(engine);
-    const h = f.boot();
-    Object.assign(h.manager, { dual: undefined });
-    expect(() => post(h, '你好', { isNew: true })).toThrow('引擎不可用');
-    expect(h.manager['runners'].has(SID)).toBe(false);
-    expect(f.starts).toEqual([]);
-  });
-
   it('旧编号没有运行记录时报错，不新开一个冒充', async () => {
     f = acpMainFixture(engine);
     const h = f.boot();

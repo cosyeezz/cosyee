@@ -76,7 +76,6 @@ async function openHarness(env: ReturnType<typeof fakeWork>, sessionId = 's1') {
   const shown: string[] = [];
   const progress: CompressionProgress[] = [];
   const contexts: unknown[] = [];
-  const usages: unknown[] = [];
   const nativeReported: string[] = [];
   const failed: { id: string; error: unknown }[] = [];
   const existing = !!dual.local.store.get(sessionId);
@@ -104,7 +103,6 @@ async function openHarness(env: ReturnType<typeof fakeWork>, sessionId = 's1') {
     onDelivery() {},
     onSendFailed: (id: string, error: unknown) => failed.push({ id, error }),
     onContext: (ctx: unknown) => contexts.push(ctx),
-    onMainUsage: (usage: unknown, effort?: string) => usages.push({ usage, effort }),
     onCompression: (p: CompressionProgress) => progress.push(p),
   } as never);
   let stopped = false;
@@ -116,7 +114,7 @@ async function openHarness(env: ReturnType<typeof fakeWork>, sessionId = 's1') {
     await dual.dispose().catch(() => {});
   };
   cleanups.push(stop);
-  return { dual, runner, ends, shown, progress, contexts, usages, nativeReported, failed, gate,
+  return { dual, runner, ends, shown, progress, contexts, nativeReported, failed, gate,
     store: dual.local.store,
     record: () => dual.local.store.get(sessionId),
     compaction: () => dual.local.store.readCompaction(sessionId) as { stage?: string; attempt?: number } | undefined,
@@ -308,7 +306,6 @@ it('Agy 用量、上下文与 mainUsage 读数在压缩前后可用', async () =
   const h = await openHarness(env);
   h.send('第一句');
   await expect.poll(() => h.ends.length, { timeout: 15000 }).toBe(1);
-  expect(h.usages.length).toBeGreaterThan(0);
   const usage = h.dual.mainUsage('s1');
   expect(usage).toBeTruthy();
   const points = [...usage!.points];

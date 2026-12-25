@@ -18,6 +18,7 @@ import { Pins } from '../pins.js';
 import { Trash } from '../trash.js';
 import { Previews } from '../preview.js';
 import { Manager } from '../claude/manager.js';
+import { testDual } from '../engine/testing/testDual.js';
 
 function makeNode(partial: Partial<TailnetNode> & { id: string; name: string }): TailnetNode {
   return {
@@ -284,7 +285,7 @@ describe('/api/collab HTTP 接口', () => {
     const pins = new Pins(store);
     const trash = new Trash(store, dots, pins);
     const workspaces = new Workspaces(store);
-    const manager = new Manager({ dots, sessions, pins });
+    const manager = new Manager({ dual: testDual(), dots, sessions, pins });
     const overview = vi.fn<() => Promise<TailnetOverview>>(async () => ({
       backendState: 'Running',
       version: '1.80.0',
@@ -400,7 +401,7 @@ describe('/api/collab HTTP 接口', () => {
     const pins = new Pins(store);
     const trash = new Trash(store, dots, pins);
     const workspaces = new Workspaces(store);
-    const manager = new Manager({ dots, sessions, pins });
+    const manager = new Manager({ dual: testDual(), dots, sessions, pins });
     const collabPeers = new CollabPeers({
       overview: async () => ({ backendState: 'Stopped', version: '', tailnet: '', self: null, peers: [] }),
       fetch: vi.fn(async () =>

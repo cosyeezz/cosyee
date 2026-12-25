@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
-import { DELEGATE_TOOL_NAME, NATIVE_SUBAGENT_TOOLS } from './delegate/mcp.js';
-import { changeNotice, gateReason, PLAN_APPROVED_NOTE, stateNote, type Announced } from './claude/notices.js';
+import { DELEGATE_TOOL_NAME } from './delegate/mcp.js';
+import { changeNotice, PLAN_APPROVED_NOTE, stateNote, type Announced } from './claude/notices.js';
 
 const base = (over: Partial<Announced> = {}): Announced => ({
   deny: [],
@@ -48,30 +48,6 @@ describe('changeNotice', () => {
       'Subagent types disabled: reviewer.\n' +
         'Subagent types available again: Explore.',
     );
-  });
-});
-
-describe('gateReason', () => {
-  it('始终拦截原生子代理工具并给出委派替代工具，Task 显示为 Agent', () => {
-    const s = base();
-    expect(gateReason('Agent', {}, s)).toBe('Agent is disabled in this session. Use mcp__cosyee__delegate instead.');
-    expect(gateReason('Task', {}, s)).toBe('Agent is disabled in this session. Use mcp__cosyee__delegate instead.');
-    expect(gateReason('SendMessage', {}, s)).toBe('SendMessage is disabled in this session. Use mcp__cosyee__delegate_send instead.');
-    for (const t of NATIVE_SUBAGENT_TOOLS) {
-      if (t === 'Agent' || t === 'Task' || t === 'SendMessage') continue;
-      expect(gateReason(t, {}, s)).toBe(`${t} is disabled in this session.`);
-    }
-    expect(gateReason('ListPeers', {}, s)).toBe('ListPeers is disabled in this session.');
-    expect(gateReason(DELEGATE_TOOL_NAME, {}, s)).toBeNull();
-    expect(gateReason(DELEGATE_TOOL_NAME, {}, base({ deny: [DELEGATE_TOOL_NAME] }))).toBe(
-      'mcp__cosyee__delegate is disabled in this session.',
-    );
-  });
-
-  it('deny 名单里的工具被拦截且无替代句', () => {
-    const s = base({ deny: ['WebFetch', 'Bash'] });
-    expect(gateReason('WebFetch', {}, s)).toBe('WebFetch is disabled in this session.');
-    expect(gateReason('Read', {}, s)).toBeNull();
   });
 });
 

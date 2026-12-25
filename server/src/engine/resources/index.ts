@@ -1,4 +1,4 @@
-// 宿主入口。驱动只引用 mcp.ts 和 tools.ts，不加载目录扫描、策略存储和旧 kit。
+// 宿主入口。驱动只引用 mcp.ts 和 tools.ts，不加载目录扫描、策略存储和工具目录。
 import { createHash } from 'node:crypto';
 import path from 'node:path';
 import {

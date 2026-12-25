@@ -173,13 +173,17 @@ it('主会话使用实际纪要目录、只追加，首次请求就登记压缩�
   expect(request.mock.calls).toEqual([['']]);
   await call('request_compaction', { focus: '  下一步  ' });
   expect(request.mock.calls).toEqual([[''], ['下一步']]);
+  request.mockReturnValueOnce('请先结束后台命令');
+  expect(await call('request_compaction')).toMatchObject({ isError: true, content: [{ text: '请先结束后台命令' }] });
+  expect(await call('request_compaction')).toMatchObject({ content: [{ text: expect.stringContaining(PRECOMPACT_PROMPT) }] });
   expect((await resources.resolve({ ...r, ephemeral: true })).systemPrompt).not.toContain('notes.md');
 });
 
 it('keeps decisions and compaction on the main thread and delegates read-only in plan mode', async () => {
   const { c, r, resources, call, callTool } = fixture();
-  const request = vi.fn(() => 'checklist');
-  c.init.compression = { request } as unknown as typeof c.init.compression;
+  const request = vi.fn();
+  c.init.decisions = createDecisionHost({ store: c.init.decisionStore!, notesPrompts: true, onChange: () => c.init.hooks.onDecisions?.([]) });
+  c.requestCompaction = request;
   const job = vi.fn(async () => ({ content: [] }));
   c.init.delegateJobs = { callTool: job } as unknown as typeof c.init.delegateJobs;
   await resources.resolve(r);
@@ -227,7 +231,9 @@ it.each(['confirmed', 'corrected', 'timeout', 'cancelled'] as const)('routes %s 
   expect(await send('', true)).toMatchObject({ isError: true, content: [{ text: expect.stringContaining('子代理') }] });
   expect(await send(' ')).toMatchObject({ isError: true, content: [{ text: expect.stringContaining('不能为空') }] });
   expect(intent).not.toHaveBeenCalled();
-  expect(await send('  需求  ')).toMatchObject({ content: [{ text: expect.stringMatching(new RegExp(`^${outcome}：`)) }] });
+  expect(await send('  需求  ')).toMatchObject({ content: [{ text: {
+    confirmed: 'confirmed：用户确认，按以上理解执行。', corrected: 'corrected：用户纠正如下，按纠正执行：\n换工作区',
+    timeout: 'timeout：倒计时结束用户未反馈，按以上理解执行。', cancelled: 'cancelled：本轮已中断。' }[outcome] }] });
   expect(intent.mock.calls).toEqual([['需求', 'use', expect.any(AbortSignal)]]);
   off();
 });

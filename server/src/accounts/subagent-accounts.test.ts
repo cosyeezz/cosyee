@@ -11,6 +11,7 @@ import {
   claudeCliInstalledForSubagents, filterSubagentAccountsForMode, kiroProjection,
   subagentLabel, subagentOption, subagentUnavailableReason, type KiroRuntime,
 } from './subagent-accounts.js';
+import { testDual } from '../engine/testing/testDual.js';
 
 const common = {
   id: 'same', label: '', active: true, isDefault: false, disabled: false, delegateDefault: true,
@@ -168,6 +169,7 @@ describe('子代理展示候选', () => {
         },
       };
       const manager = new Manager({
+        dual: testDual(),
         sessions,
         dots,
         subagents: {

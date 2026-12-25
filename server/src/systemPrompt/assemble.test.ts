@@ -4,9 +4,8 @@ import path from 'node:path';
 import { encodeCwd } from '../paths.js';
 import { describe, expect, it, vi } from 'vitest';
 import { AGY_DELEGATE_SYSTEM_PROMPT } from '../accounts/agy-prompt.js';
-import { buildArgs } from '../claude/runner.js';
 import { agentSystemPrompt, BUILTIN_AGENTS } from '../delegate/agents.js';
-import { execIssueText, FACTORY_TEXTS, guidanceTemplate, renderGuidance, systemNotesText } from '../delegate/texts.js';
+import { execIssueText, FACTORY_TEXTS, renderGuidance, systemNotesText } from '../delegate/texts.js';
 import { readGlobalInjection } from '../hello/global.js';
 import { cavemanLine } from '../toolkit/caveman.js';
 import {
@@ -146,64 +145,6 @@ describe('assembleDelegatePrompt', () => {
 });
 
 describe('运行时与拼装纯函数一致性', () => {
-  it('buildArgs 的 --append-system-prompt 逐字等于 joinPromptSegments(assembleMainPrompt(...))', () => {
-    const tpl = guidanceTemplate();
-    const enabled = new Set(['research', 'verify', 'implement']);
-    const global = '【用户偏好】\n- 简洁';
-    const peer = '跨机说明';
-    const report = execIssueText('main', '/bin/cosyee-evolve');
-
-    const args = buildArgs(
-      'sid-1',
-      true,
-      { model: 'sonnet', effort: 'medium' },
-      {},
-      {
-        delegate: true,
-        delegatePrompt: { enabled, template: tpl },
-        intentTools: false,
-        globalPrompt: global,
-        caveman: 'full',
-        peerPrompt: peer,
-        reportPrompt: report,
-      },
-    );
-    const actual = args[args.indexOf('--append-system-prompt') + 1]!;
-    const expected = joinPromptSegments(
-      assembleMainPrompt({
-        planMode: true,
-        intentTools: false,
-        delegate: { enabled, template: tpl },
-        global,
-        caveman: 'full',
-        peer,
-        report,
-      }),
-    );
-    expect(actual).toBe(expected);
-
-    const deniedArgs = buildArgs(
-      'sid-2',
-      false,
-      { model: 'opus', effort: 'high' },
-      { permissions: { deny: ['EnterPlanMode'] } },
-      { intentTools: true, caveman: null },
-    );
-    expect(deniedArgs[deniedArgs.indexOf('--append-system-prompt') + 1]).toBe(
-      joinPromptSegments(
-        assembleMainPrompt({
-          planMode: false,
-          intentTools: true,
-          delegate: null,
-          global: '',
-          caveman: null,
-          peer: '',
-          report: '',
-        }),
-      ),
-    );
-  });
-
   it('agentSystemPrompt(agent, cli) 逐字等于 joinPromptSegments(assembleDelegatePrompt(...))', () => {
     const research = BUILTIN_AGENTS.find((a) => a.name === 'research')!;
     const cli = '/bin/cosyee-evolve';

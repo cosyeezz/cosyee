@@ -4,8 +4,6 @@ import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { DelegateJobInfo, MainEngineId, PendingPrompt, QueueItem, ServerMsg, StopInfo } from '@cosyee/shared';
 import { Manager, retryPromptText } from './claude/manager.js';
-import { Runner } from './claude/runner.js';
-import { type RunnerStopInfo } from './claude/runnerTypes.js';
 import { Pins } from './pins.js';
 import { scheduler } from './scheduler/index.js';
 import { DotState } from './state.js';
@@ -21,8 +19,8 @@ import {
 import { Trash } from './trash.js';
 import { StateStore } from './workspaces.js';
 import { TestStores } from '../test-setup/state-stores.js';
+import { fakeMainHost } from './engine/testing/fakeMain.js';
 
-type Json = Record<string, any>;
 
 const SID = '11111111-1111-4111-8111-111111111111';
 const SID2 = '22222222-2222-4222-8222-222222222222';
@@ -341,129 +339,6 @@ describe('StopStore 持久化与重启恢复', () => {
   });
 });
 
-// ───────────── Runner 停止检测 ─────────────
-
-function makeRunner(timings: Record<string, number> = {}) {
-  const stopped: RunnerStopInfo[] = [];
-  let turnOks = 0;
-  let turnEnds = 0;
-  const r = new Runner({
-    sessionId: SID,
-    cwd: dir,
-    isNew: true,
-    config: cfg,
-    timings: { idleMs: 60_000, limboQuietMs: 1000, limboBusyMs: 3000, interruptKillMs: 500, requestTimeoutMs: 1000, ...timings },
-    hooks: {
-      onEvent: () => {},
-      onStatus: () => {},
-      onSettings: () => {},
-      onTurnEnd: () => { turnEnds++; },
-      onStopped: (info) => stopped.push(info),
-      onTurnOk: () => { turnOks++; },
-      onExit: () => {},
-    },
-  });
-  const anyR = r as any;
-  anyR.proc = {
-    pid: undefined,
-    stdin: { writable: true, destroyed: false, write: () => {}, end() {} },
-  };
-  return { r, anyR, stopped, getTurnOks: () => turnOks, getTurnEnds: () => turnEnds };
-}
-
-describe('Runner onStopped / onTurnOk', () => {
-  const init = { type: 'system', subtype: 'init' };
-
-  it('rate_limit result + rejected rate_limit_event → onStopped 带 resetsAt', () => {
-    const { r, stopped, getTurnOks } = makeRunner();
-    const resetsAt = 1_700_005_000;
-    r.handleMessage(init);
-    r.handleMessage({ type: 'rate_limit_event', rate_limit_info: { status: 'rejected', resetsAt } });
-    r.handleMessage({
-      type: 'result',
-      subtype: 'error_during_execution',
-      is_error: true,
-      result: "You've hit your 5-hour limit · resets 9pm",
-    });
-    expect(stopped).toEqual([
-      { kind: 'rate_limit', reason: "You've hit your 5-hour limit · resets 9pm", resetsAt },
-    ]);
-    expect(getTurnOks()).toBe(0);
-  });
-
-  it('有后台任务时不立即发 onStopped；续轮成功后丢弃暂存并发 onTurnOk', () => {
-    const { r, stopped, getTurnOks } = makeRunner();
-    r.handleMessage(init);
-    r.handleMessage({ type: 'system', subtype: 'task_started', task_id: 'bg1', tool_use_id: 'u1', task_type: 'local_agent' });
-    r.handleMessage({ type: 'rate_limit_event', rate_limit_info: { status: 'rejected', resetsAt: 1_700_005_000 } });
-    r.handleMessage({ type: 'result', is_error: true, result: "You've hit your 5-hour limit" });
-    // 仍在 limbo，尚未发 onStopped
-    expect(r.status).toBe('running');
-    expect(stopped).toHaveLength(0);
-
-    // 后台任务完成，CLI 自动续轮并成功
-    r.handleMessage({ type: 'system', subtype: 'task_notification', task_id: 'bg1', status: 'completed' });
-    r.handleMessage(init);
-    r.handleMessage({ type: 'result', subtype: 'success', is_error: false });
-    expect(r.status).toBe('idle');
-    expect(stopped).toHaveLength(0);
-    expect(getTurnOks()).toBe(1);
-  });
-
-  it('有后台任务且 limbo 超时后才发 onStopped', () => {
-    vi.useFakeTimers();
-    const { r, stopped } = makeRunner({ limboBusyMs: 2000 });
-    r.handleMessage(init);
-    r.handleMessage({ type: 'system', subtype: 'task_started', task_id: 'bg1', tool_use_id: 'u1', task_type: 'local_agent' });
-    r.handleMessage({ type: 'result', is_error: true, result: 'API Error: 529 overloaded' });
-    expect(stopped).toHaveLength(0);
-    vi.advanceTimersByTime(2100);
-    expect(r.status).toBe('idle');
-    expect(stopped).toEqual([{ kind: 'transient', reason: 'API Error: 529 overloaded' }]);
-  });
-
-  it('用户中断（aborted_tools）不触发 onStopped，按未出错收尾（清掉自动重试轮的记录）', () => {
-    const { r, stopped, getTurnOks } = makeRunner();
-    r.handleMessage(init);
-    r.handleMessage({ type: 'result', is_error: true, subtype: 'error_during_execution', terminal_reason: 'aborted_tools', result: 'interrupted' });
-    expect(stopped).toHaveLength(0);
-    expect(getTurnOks()).toBe(1);
-  });
-
-  it('空闲时异常退出不触发 onStopped', () => {
-    const { anyR, stopped } = makeRunner();
-    anyR._status = 'idle';
-    anyR.onClose(1, undefined);
-    expect(stopped).toHaveLength(0);
-  });
-
-  it('错误 result 后在 limbo 中进程退出：按暂存的额度错误登记', () => {
-    vi.useFakeTimers();
-    const { r, anyR, stopped } = makeRunner({ limboBusyMs: 60_000 });
-    r.handleMessage(init);
-    r.handleMessage({ type: 'rate_limit_event', rate_limit_info: { status: 'rejected', resetsAt: 1_900_000_000 } });
-    r.handleMessage({ type: 'system', subtype: 'task_started', task_id: 'bg1', tool_use_id: 'u1', task_type: 'local_agent' });
-    r.handleMessage({ type: 'result', is_error: true, result: "You've hit your 5-hour limit · resets 9pm" });
-    expect(stopped).toHaveLength(0);
-    anyR.onClose(1, undefined);
-    expect(stopped).toEqual([{ kind: 'rate_limit', reason: "You've hit your 5-hour limit · resets 9pm", resetsAt: 1_900_000_000 }]);
-  });
-
-  it('非 intentional 异常退出触发 onStopped (transient)，intentional 退出不触发', () => {
-    const { anyR, stopped } = makeRunner();
-    anyR._status = 'running';
-    anyR.onClose(1, undefined);
-    expect(stopped).toHaveLength(1);
-    expect(stopped[0]!.kind).toBe('transient');
-
-    const r2 = makeRunner();
-    r2.anyR._status = 'running';
-    r2.anyR.intentional = true;
-    r2.anyR.onClose(1, undefined);
-    expect(r2.stopped).toHaveLength(0);
-  });
-});
-
 // ───────────── Manager 自动重试与协议处理 ─────────────
 
 interface FakeRunner {
@@ -513,6 +388,7 @@ describe('Manager 错误停止与自动重试', () => {
     const stops = new StopStore(store, { now: opts.now });
     const sessions = { findCwd: async (id: string) => (id === SID ? dir : null) } as any;
     const m = new Manager({
+      dual: fakeMainHost().dual,
       dots,
       sessions,
       stops,
@@ -574,6 +450,7 @@ describe('Manager 错误停止与自动重试', () => {
     // 全部空闲，定时器推进触发轮询 → 发出重试消息（retrying 保留原 retryAt 与 cwd）
     const origRetryAt = now - 500;
     await vi.advanceTimersByTimeAsync(1000);
+    await anyM.retryPoll; // 重试前的前台检查走真实异步
     expect(fake.sent).toHaveLength(1);
     expect(fake.sent[0]!.text).toBe(retryPromptText('transient'));
     expect(stops.get(SID)).toEqual({
@@ -765,7 +642,7 @@ describe('Manager 错误停止与自动重试', () => {
     const dots1 = new DotState(store1);
     const stops1 = new StopStore(store1);
     const sessions = { findCwd: async () => null } as any;
-    const m1 = new Manager({ dots: dots1, sessions, stops: stops1, retryPollMs: 60_000 });
+    const m1 = new Manager({ dual: fakeMainHost().dual, dots: dots1, sessions, stops: stops1, retryPollMs: 60_000 });
     const runner1 = (m1 as any).createRunner(SID, dir, false, cfg, true);
     (m1 as any).runners.set(SID, runner1);
 
@@ -782,7 +659,7 @@ describe('Manager 错误停止与自动重试', () => {
     const store2 = stores.track(new StateStore(file));
     const dots2 = new DotState(store2);
     const stops2 = new StopStore(store2, { now: () => T_BOOT });
-    const m2 = new Manager({ dots: dots2, sessions, stops: stops2, retryPollMs: 60_000, now: () => T_BOOT });
+    const m2 = new Manager({ dual: fakeMainHost().dual, dots: dots2, sessions, stops: stops2, retryPollMs: 60_000, now: () => T_BOOT });
 
     expect(stops2.get(SID)).toEqual({
       kind: 'interrupted',
@@ -813,7 +690,7 @@ describe('Manager 错误停止与自动重试', () => {
     const store2 = stores.track(new StateStore(file));
     const dots2 = new DotState(store2);
     const stops2 = new StopStore(store2, { now: () => T_BOOT });
-    const m2 = new Manager({ dots: dots2, sessions: { findCwd: async () => null } as any, stops: stops2, retryPollMs: 60_000, now: () => T_BOOT });
+    const m2 = new Manager({ dual: fakeMainHost().dual, dots: dots2, sessions: { findCwd: async () => null } as any, stops: stops2, retryPollMs: 60_000, now: () => T_BOOT });
 
     expect(stops2.get(SID)).toEqual({
       kind: 'transient',
@@ -837,7 +714,7 @@ describe('Manager 错误停止与自动重试', () => {
     const dots1 = new DotState(store1);
     const stops1 = new StopStore(store1);
     const sessions = { findCwd: async () => null } as any;
-    const m1 = new Manager({ dots: dots1, sessions, stops: stops1, retryPollMs: 60_000 });
+    const m1 = new Manager({ dual: fakeMainHost().dual, dots: dots1, sessions, stops: stops1, retryPollMs: 60_000 });
     const runner1 = (m1 as any).createRunner(SID, dir, false, cfg, true);
     (m1 as any).runners.set(SID, runner1);
 
@@ -852,7 +729,7 @@ describe('Manager 错误停止与自动重试', () => {
     const store2 = stores.track(new StateStore(file));
     const dots2 = new DotState(store2);
     const stops2 = new StopStore(store2);
-    const m2 = new Manager({ dots: dots2, sessions, stops: stops2, retryPollMs: 60_000 });
+    const m2 = new Manager({ dual: fakeMainHost().dual, dots: dots2, sessions, stops: stops2, retryPollMs: 60_000 });
 
     expect(stops2.get(SID)).toBeNull();
     expect(dots2.dot(SID)).toBeNull();
@@ -864,7 +741,7 @@ describe('Manager 错误停止与自动重试', () => {
     const store = stores.track(new StateStore(file));
     const dots = new DotState(store);
     const stops = new StopStore(store);
-    const m = new Manager({ dots, sessions: { findCwd: async () => null } as any, stops, retryPollMs: 60_000 });
+    const m = new Manager({ dual: fakeMainHost().dual, dots, sessions: { findCwd: async () => null } as any, stops, retryPollMs: 60_000 });
     const anyM = m as any;
     const oldRunner = anyM.createRunner(SID, dir, false, cfg, true);
     const newRunner = anyM.createRunner(SID, dir, false, cfg, true);
@@ -895,7 +772,7 @@ describe('Manager 错误停止与自动重试', () => {
     const dots = new DotState(store);
     const stops = new StopStore(store, { now: () => now });
     const sessions = { findCwd: async () => null } as any;
-    const m = new Manager({ dots, sessions, stops, retryPollMs: 60_000, now: () => now });
+    const m = new Manager({ dual: fakeMainHost().dual, dots, sessions, stops, retryPollMs: 60_000, now: () => now });
     const anyM = m as any;
 
     const clientMsgs: ServerMsg[] = [];

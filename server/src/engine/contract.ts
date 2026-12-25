@@ -537,7 +537,10 @@ export interface HostServices {
   api(sessionId: string): Promise<{ url: string; token: string }>;
   /**
    * 调用本引擎适配器的 hostCall；op 由引擎约定，未知 op 报 UNSUPPORTED。
-   * Claude 的 compactContext 入参为 { phase: 'before' | 'after'; planMode: boolean }，返回 string | null。
+   * Claude 的 compactContext 入参为 { phase: 'before' | 'after'; planMode: boolean }，返回 string | null；
+   * toolGate 在每次执行工具前询问，返回拒绝理由或 null；
+   * rewriteCommand 在每次执行 Bash 前询问，入参为钩子输入，返回改写后的完整工具参数或 null；
+   * toolBatch 在主代理每批工具执行完后询问，入参为 { name, input }[]，返回要附带的提醒或 null。
    */
   call(op: string, payload: unknown, o?: { sessionId?: string; signal?: AbortSignal }): Promise<unknown>;
 }

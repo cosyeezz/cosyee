@@ -521,9 +521,6 @@ export const ContextPanel = memo(function ContextPanel({
               all={allCalls}
               sessions={toolStats?.sessions ?? 0}
             />}
-            {toolsManaged && usage.toolGateAlert && (
-              <p className="cz-ctx__note cz-ctx__note--alert" role="alert">{usage.toolGateAlert}</p>
-            )}
             {toolsManaged && usage.resetPending && (
               <p className="cz-ctx__note cz-ctx__note--pending" role="status">部分修改将在下次压缩后重建会话时生效</p>
             )}

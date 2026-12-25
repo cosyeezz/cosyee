@@ -125,6 +125,15 @@ export function localSpawn(o: LocalDualOptions, lookup: (id: string) => LocalDua
         env.COSYEE_API_URL = extra.COSYEE_API_URL;
         env.COSYEE_AGENT_TOKEN = extra.COSYEE_AGENT_TOKEN;
       }
+      try {
+        const rtk = c?.init.rtkBin?.();
+        if (rtk) {
+          const key = Object.keys(env).find(k => k.toUpperCase() === 'PATH') ?? 'PATH';
+          env[key] = [path.dirname(rtk), env[key]].filter(Boolean).join(path.delimiter);
+          // 改写由宿主在工具钩子里做，rtk 查不到全局钩子会提示安装，关掉以免模型照做
+          env.RTK_SUPPRESS_HOOK_WARNING = '1';
+        }
+      } catch { /* 查不到就不加 */ }
       if (options.env?.MCP_TOOL_TIMEOUT) env.MCP_TOOL_TIMEOUT = options.env.MCP_TOOL_TIMEOUT;
       if (worker) {
         env = stripInheritedIdentity(env);

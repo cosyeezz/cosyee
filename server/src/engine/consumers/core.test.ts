@@ -270,6 +270,60 @@ it('SessionCards 同步请求、计时器、hold/retime、回复校验与取消'
   cards2.cancel();
 });
 
+it('意图卡：手动暂停和卡内暂停互不覆盖，都解除后按剩余时间继续；改成不计时后不超时', async () => {
+  vi.useFakeTimers();
+  const { binding } = await setup();
+  const cards = new SessionCards(binding.session, () => {}, { countdown: () => ({ intentSeconds: 20, planSeconds: 0 }) });
+  const done = vi.fn();
+  void cards.intent('理解', 'tool').then(done);
+  const card = () => cards.list()[0] as Extract<PendingPrompt, { kind: 'intent' }>;
+  const { id } = card();
+  expect(card()).toMatchObject({ understanding: '理解', toolUseId: 'tool', seconds: 20, held: false, deadline: Date.now() + 20_000 });
+  await vi.advanceTimersByTimeAsync(13_000);
+  cards.hold(id, true);
+  cards.hold(id, true, true);
+  expect(card()).toMatchObject({ held: true, paused: true, deadline: null, remainingMs: 7000 });
+  cards.hold(id, false);
+  await vi.advanceTimersByTimeAsync(60_000);
+  expect(card()).toMatchObject({ held: true, paused: true, remainingMs: 7000 });
+  cards.hold(id, true);
+  cards.hold(id, false, true);
+  expect(card()).toMatchObject({ held: true, paused: false, remainingMs: 7000 });
+  cards.hold(id, false);
+  expect(card()).toMatchObject({ held: false, deadline: Date.now() + 7000 });
+  await vi.advanceTimersByTimeAsync(6_999);
+  expect(cards.retime(id, 0)).toBe(true);
+  expect(card()).toMatchObject({ seconds: 0, deadline: null, held: false });
+  await vi.advanceTimersByTimeAsync(3_600_000);
+  expect(done).not.toHaveBeenCalled();
+  cards.retime(id, 10);
+  await vi.advanceTimersByTimeAsync(10_000);
+  expect(done).toHaveBeenCalledWith({ outcome: 'timeout' });
+  expect(cards.list()).toEqual([]);
+});
+
+it('原本不计时的计划卡设了时间就开始倒数，暂停期间不批准，到点自动批准', async () => {
+  vi.useFakeTimers();
+  const { binding } = await setup();
+  const approved = vi.fn();
+  const cards = new SessionCards(binding.session, () => {}, {
+    countdown: () => ({ intentSeconds: 10, planSeconds: 0 }), onApproved: approved,
+  });
+  vi.spyOn(binding.session, 'reply').mockResolvedValue({ ok: true });
+  cards.sync([{ kind: 'plan', requestId: 'p1', plan: 'p', at: Date.now() }]);
+  await vi.advanceTimersByTimeAsync(3_600_000);
+  expect(cards.retime('p1', 20)).toBe(true);
+  await vi.advanceTimersByTimeAsync(15_000);
+  cards.hold('p1', true);
+  await vi.advanceTimersByTimeAsync(60_000);
+  expect(approved).not.toHaveBeenCalled();
+  cards.hold('p1', false);
+  await vi.advanceTimersByTimeAsync(4_999);
+  expect(approved).not.toHaveBeenCalled();
+  await vi.advanceTimersByTimeAsync(1);
+  expect(approved).toHaveBeenCalledWith('p1', true);
+});
+
 it('SessionCards 计划卡倒计时到点自动批准', async () => {
   vi.useFakeTimers();
   const { binding } = await setup();

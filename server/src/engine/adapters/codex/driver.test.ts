@@ -248,3 +248,78 @@ it.each(['idle-watch', 'tool-watch', 'stuck', 'limit', 'crash'])('处理 %s，�
   await s.close();
   expect(f.events.filter(e => e.kind === 'turn.end')).toHaveLength(1);
 });
+
+it('改文件、搜索、看图和外部工具按统一名称与参数显示，多文件补丁各成一张卡片', async () => {
+  const f = await fixture('codex');
+  const change = (file: string, type: string, diff: string) => ({ path: file, kind: { type }, diff });
+  await writeFile(path.join(f.spec.cwd, 'items.json'), JSON.stringify([
+    { type: 'fileChange', id: 'one', changes: [change('a.ts', 'add', 'body')] },
+    { type: 'fileChange', id: 'two', changes: [change('b.ts', 'update', '@@ -1 +1 @@\n-old\n+new'), change('c.ts', 'add', 'c')] },
+    { type: 'webSearch', id: 'search', query: 'q', action: { type: 'search', query: 'q' } },
+    { type: 'webSearch', id: 'page', query: '', action: { type: 'findInPage', url: 'https://a.test', pattern: 'p' } },
+    { type: 'imageView', id: 'image', path: 'pic.png' },
+    { type: 'mcpToolCall', id: 'ext', server: 'docs', tool: 'find', arguments: { q: 1 }, result: { content: [{ type: 'text', text: 'hit' }] } },
+  ]));
+  const s = await f.start();
+  await s.prompt(prompt('items'));
+  await f.wait('turn.end');
+  const rows = f.events.flatMap(e => e.kind === 'message' ? [e.data as Record<string, any>] : []);
+  const blocks = (type: string, kind: string) => rows.filter(r => r.type === type)
+    .flatMap(r => r.message.content as Record<string, any>[]).filter(b => b.type === kind);
+  expect(blocks('assistant', 'tool_use').map(b => [b.id, b.name, b.input])).toEqual([
+    ['one', 'Write', { file_path: 'a.ts', content: 'body' }],
+    ['two:0', 'Edit', { file_path: 'b.ts', old_string: 'old', new_string: 'new' }],
+    ['two:1', 'Write', { file_path: 'c.ts', content: 'c' }],
+    ['search', 'WebSearch', { query: 'q' }],
+    ['page', 'WebFetch', { url: 'https://a.test', prompt: 'p' }],
+    ['image', 'view_image', { file_path: 'pic.png' }],
+    ['ext', 'mcp__docs__find', { q: 1 }],
+  ]);
+  expect(blocks('user', 'tool_result').map(b => b.tool_use_id))
+    .toEqual(['one', 'two:0', 'two:1', 'search', 'page', 'image', 'ext']);
+  expect(JSON.stringify(blocks('user', 'tool_result').at(-1)?.content)).toContain('hit');
+});
+
+it('隐藏内容单独注入，不混进用户消息；接口不可用时排在前面一起发', async () => {
+  const f = await fixture('codex');
+  const s = await f.start();
+  const send = async (turnId: string, hidden: string, n: number) => {
+    await s.prompt({ turnId, messages: [{ ...message(hidden), source: 'system' }, message('ask')] });
+    expect(await f.wait('turn.end', n)).toMatchObject({ outcome: 'ok' });
+  };
+  await send('t1', 'hidden', 1);
+  await send('t2', 'unsupported', 2);
+  const wire = await f.wire();
+  expect(wire.filter(l => l.method === 'thread/inject_items').map(l => l.params.items[0].content[0].text))
+    .toEqual(['hidden', 'unsupported']);
+  const started = wire.filter(l => l.method === 'turn/start').map(l => l.params);
+  expect(started.map(p => p.input.map((i: { text: string }) => i.text))).toEqual([['ask'], ['unsupported', 'ask']]);
+  expect(started.map(p => p.clientUserMessageId)).toEqual(['ask', 'ask']);
+});
+
+it('附件图片保留原路径文字，并附上本地图片', async () => {
+  const f = await fixture('codex');
+  const s = await f.start();
+  await s.prompt({ turnId: 't', messages: [{ messageId: 'm', source: 'user', content: [{ type: 'file', path: 'demo.png' }] }] });
+  expect(await f.wait('turn.end')).toMatchObject({ outcome: 'ok' });
+  expect((await f.wire()).find(l => l.method === 'turn/start')?.params.input).toEqual([
+    { type: 'text', text: '@"demo.png"', text_elements: [] },
+    { type: 'localImage', path: path.resolve(f.spec.cwd, 'demo.png') },
+  ]);
+});
+
+it.each([
+  ['还有没结束的回合', '{"status":"inProgress"}'],
+  ['内容不完整', '{"itemsView":"summary"}'],
+  ['翻页游标重复', 'loop'],
+  ['回合数对不上', '{"items":[]}'],
+])('原生历史%s时拒绝分叉和回退，不改动会话', async (_name, mode) => {
+  const f = await fixture('codex');
+  const s = await f.start();
+  await s.prompt(prompt('first'));
+  await f.wait('turn.end');
+  await writeFile(path.join(f.spec.cwd, 'history-mode'), mode);
+  await expect(s.fork!({ dropTurns: 1 })).rejects.toMatchObject({ code: 'CONFLICT' });
+  await expect(s.rewind!({ dropTurns: 1 })).rejects.toMatchObject({ code: 'CONFLICT' });
+  expect((await f.wire()).filter(l => ['thread/fork', 'thread/revert'].includes(l.method))).toEqual([]);
+});

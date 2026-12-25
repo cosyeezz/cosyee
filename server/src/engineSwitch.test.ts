@@ -5,7 +5,7 @@ import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import WebSocket from 'ws';
 import { NATIVE_SUBAGENT_TOOLS } from './delegate/mcp.js';
-import { DualApplication, isV2 } from './engine/host/application.js';
+import { DualApplication } from './engine/host/application.js';
 import { type RunningServer, startServer } from './server.js';
 
 vi.mock('./delegate/codex.js', async original => ({ ...await original<object>(), resolveCodexInfo: () => ({ execPath: 'fake-codex' }) }));
@@ -118,7 +118,6 @@ describe('在本机运行', () => {
     try {
       await vi.waitFor(() => expect(updates).toContainEqual([expect.objectContaining({ text: '手动修改 #3' })]), 5000);
     } finally { ws.close(); }
-    expect(isV2((srv!.manager as any).runners.get(SID))).toBe(true);
     expect(denied()).toEqual(expect.arrayContaining(['NotebookEdit', ...NATIVE_SUBAGENT_TOOLS]));
     // 系统提示词是多行的，经 claude.cmd 转发时只压平换行，后面的参数不能丢。
     const prompt = argv[argv.indexOf('--append-system-prompt') + 1]!;

@@ -11,7 +11,7 @@ import { createAppTools } from '../../host/appTools.js';
 it('uses the Pi driver and the public V2 session on a direct local placement', async () => {
   const cwd = mkdtempSync(join(tmpdir(), 'cosyee-pi-test-'));
   const dir = mkdtempSync(join(tmpdir(), 'cosyee-pi-account-'));
-  const cli = { command: process.execPath, args: [fileURLToPath(new URL('../../pi/fake-pi.mjs', import.meta.url))] };
+  const cli = { command: process.execPath, args: [fileURLToPath(new URL('../../testing/fake-pi.mjs', import.meta.url))] };
   const piAdapter = createPiAdapter({ machine: 'local', locate: async () => cli,
     accounts: async () => [{ id: 'worker', home: dir, label: 'temporary', state: 'ready' }],
     install: async () => { throw Error('no VM'); } });
@@ -57,7 +57,7 @@ it('uses the Pi driver and the public V2 session on a direct local placement', a
 it.each(['hold', 'cancel-preflight'])('Pi 取消还没收尾就发消息，只送一次且后续照常：%s', async text => {
   const cwd = mkdtempSync(join(tmpdir(), 'cosyee-pi-test-'));
   const dir = mkdtempSync(join(tmpdir(), 'cosyee-pi-account-'));
-  const cli = { command: process.execPath, args: [fileURLToPath(new URL('../../pi/fake-pi.mjs', import.meta.url))] };
+  const cli = { command: process.execPath, args: [fileURLToPath(new URL('../../testing/fake-pi.mjs', import.meta.url))] };
   const piAdapter = createPiAdapter({ machine: 'local', locate: async () => cli,
     accounts: async () => [{ id: 'worker', home: dir, label: 'temporary', state: 'ready' }],
     install: async () => { throw Error('no VM'); } });

@@ -1,5 +1,5 @@
 // 主会话模型可见的英文系统文案（纯函数）：
-// 工具/子代理实时变更通知、PreToolUse 拦截理由、压缩后状态说明、计划批准提示。
+// 工具/子代理变更通知、压缩后状态说明、计划批准提示。
 // 注意：面向模型的文本一律用英文且不出现品牌名，机器标识（mcp__cosyee__*）除外。
 import { DELEGATE_TOOL_NAME, DELEGATE_TOOL_NAMES, NATIVE_SUBAGENT_TOOLS } from '../delegate/mcp.js';
 
@@ -11,7 +11,6 @@ export interface Announced {
 
 export const PLAN_APPROVED_NOTE = 'The plan was approved. Permission mode is now auto: you can edit files and run commands.';
 
-const DELEGATE_SEND_TOOL_NAME = 'mcp__cosyee__delegate_send';
 const SUBAGENT_MANAGED_TOOLS = new Set<string>([...NATIVE_SUBAGENT_TOOLS, ...DELEGATE_TOOL_NAMES]);
 
 function unique(list: readonly string[]): string[] {
@@ -68,30 +67,6 @@ export function changeNotice(
   }
 
   return lines.length > 0 ? lines.join('\n') : null;
-}
-
-/**
- * 判断一次工具调用是否应被 PreToolUse 拦截，需要拦截时返回英文理由，否则返回 null。
- * Task 是 Agent 的别名，文案统一显示为 Agent。
- */
-export function gateReason(tool: string, _input: Record<string, any>, s: Announced): string | null {
-  const display = tool === 'Task' ? 'Agent' : tool;
-
-  if (tool === 'Agent' || tool === 'Task') {
-    return `Agent is disabled in this session. Use ${DELEGATE_TOOL_NAME} instead.`;
-  }
-  if (tool === 'SendMessage') {
-    return `SendMessage is disabled in this session. Use ${DELEGATE_SEND_TOOL_NAME} instead.`;
-  }
-  if (NATIVE_SUBAGENT_TOOLS.includes(tool)) {
-    return `${display} is disabled in this session.`;
-  }
-
-  if (s.deny.includes(tool) || (display !== tool && s.deny.includes(display))) {
-    return `${display} is disabled in this session.`;
-  }
-
-  return null;
 }
 
 /**

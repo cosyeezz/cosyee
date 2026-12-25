@@ -7,6 +7,7 @@ import { Manager } from './claude/manager.js';
 import { DotState } from './state.js';
 import { StateStore } from './workspaces.js';
 import { TestStores } from '../test-setup/state-stores.js';
+import { fakeMainHost } from './engine/testing/fakeMain.js';
 
 const SID = '11111111-1111-4111-8111-111111111111';
 
@@ -25,6 +26,7 @@ describe('Manager prompt.reply 回执', () => {
       [SID, { model: 'sonnet', effort: 'medium', permissionMode: 'plan' }],
     ]);
     const m = new Manager({
+      dual: fakeMainHost().dual,
       dots: new DotState(store),
       sessions: { findCwd: async () => dir } as any,
       configs: {

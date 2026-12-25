@@ -24,6 +24,7 @@ import { DotState } from './state.js';
 import type { Json } from './transcript.js';
 import { parseSubagents, sanitizeSubagents, StateStore, Workspaces } from './workspaces.js';
 import { TestStores } from '../test-setup/state-stores.js';
+import { testDual } from './engine/testing/testDual.js';
 
 const stores = new TestStores();
 
@@ -172,6 +173,7 @@ describe('GET / POST /api/subagents?cwd= 与代理类型列表', () => {
       run: async () => ({ sessionId: 's', response: '', toolCalls: 0, stopReason: 'end_turn' }),
     });
     const manager = new Manager({
+      dual: testDual(),
       dots,
       sessions,
       delegateBackends: { claude: fakeBackend('claude'), agy: fakeBackend('agy') },
@@ -500,6 +502,7 @@ describe('委派后端优先级、续接、只读限制、自定义 tools 映射
     const sessions = new Sessions(new DotState(store));
     onTestFinished(() => sessions.titles.close());
     const manager = new Manager({
+      dual: testDual(),
       dots: new DotState(store),
       sessions,
       tools: {
@@ -510,13 +513,13 @@ describe('委派后端优先级、续接、只读限制、自定义 tools 映射
       },
     });
     expect(await manager.setAgentEnabled('Plan', false)).toEqual(['Plan']);
-    expect((manager as any).denyList()).not.toContain('Agent(Plan)');
+    expect((manager as any).denyForSession('s1')).not.toContain('Agent(Plan)');
     expect(manager.currentDisabledAgents()).toEqual(['Plan']);
 
     const after = await manager.setAgentEnabled('Explore', false);
     expect(after).toEqual(['Plan', 'Explore']);
     expect(manager.currentDisabledAgents()).toEqual(['Plan', 'Explore']);
-    expect((manager as any).denyList()).toEqual([]);
+    expect((manager as any).denyForSession('s1')).toEqual([]);
   });
 });
 
@@ -528,6 +531,7 @@ describe('多窗口同步（subagents.changed 广播）', () => {
     const sessions = new Sessions(dots);
     onTestFinished(() => sessions.titles.close());
     const manager = new Manager({
+      dual: testDual(),
       dots,
       sessions,
       delegateBackends: {
@@ -710,6 +714,7 @@ describe('登录检测（防抖动）与 routeStatus 原因', () => {
     });
 
     const manager = new Manager({
+      dual: testDual(),
       dots,
       sessions,
       delegateBackends: { claude: claudeBackend, agy: agyBackend },

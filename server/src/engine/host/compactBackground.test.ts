@@ -19,7 +19,7 @@ const event = (phase: EngineCompaction['phase']): DriverEvent => ({
   data: { trigger: 'manual', phase },
 });
 
-it('等价 compactFlow.test.ts:910-948：request_compaction 有运行中后台委派时，压缩轮收尾并自动发出续接消息', async () => {
+it('request_compaction 有运行中后台委派时，压缩轮收尾并自动发出续接消息', async () => {
   const database = join(process.env.COSYEE_HOME!, `cosyee-compact-bg-${randomUUID()}.sqlite`);
   const f = fixture(true, { database });
   const { store } = f.registry;

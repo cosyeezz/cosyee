@@ -4,7 +4,7 @@ import { readGlobalInjection } from '../hello/global.js';
 import { assembleMainPrompt, enabledDelegateCoreAgents, type MainPromptOptions, type SkillScope } from './assemble.js';
 
 /** 桥接引擎按本引擎的有效禁用列表拼装，委派段仅在 delegate 工具启用时加入。 */
-export function bridgePromptParts(opts: SkillScope & Pick<MainPromptOptions, 'peer' | 'caveman' | 'notesPrompt'> & {
+export function bridgePromptParts(opts: SkillScope & Pick<MainPromptOptions, 'peer' | 'caveman' | 'notesPrompt'> & Partial<Pick<MainPromptOptions, 'report'>> & {
   engine: Exclude<EngineId, 'claude'>;
   disabledTools: readonly string[];
   disabledAgents: readonly string[];
@@ -16,8 +16,8 @@ export function bridgePromptParts(opts: SkillScope & Pick<MainPromptOptions, 'pe
     template: guidanceTemplate(),
   };
   return assembleMainPrompt({
-    ...scope, engine, delegate, intentTools: true,
+    report: '', ...scope, engine, delegate, intentTools: true,
     planMode: engine === 'agy' ? permissionMode === 'plan' : !disabledTools.includes('EnterPlanMode'),
-    global: readGlobalInjection('main'), report: '',
+    global: readGlobalInjection('main'),
   });
 }

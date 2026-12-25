@@ -27,6 +27,8 @@ export class FakeClaude {
   readonly processes: { args: readonly string[]; env?: NodeJS.ProcessEnv; stdin: Json[]; send(msg: Json): void; stopped: boolean }[] = [];
   /** 压缩先停在这个闸门，放行后才报告完成 */
   compactGate?: string;
+  /** 指定控制请求的答复，null 表示报错；没写的照常成功 */
+  readonly answers: Record<string, Json | null> = {};
   private waits = new Map<string, ReturnType<typeof gate>>();
   private holds = new Map<string, { start: ReturnType<typeof gate>; finish: ReturnType<typeof gate> }>();
   constructor(readonly root: string) {}
@@ -207,6 +209,9 @@ export class FakeClaude {
         this.wait(request_id).release();
       } else if (frame.type === 'control_request') {
         const { request_id: key, request: r } = frame;
+        const fixed = this.answers[r.subtype];
+        if (fixed) return response(key, fixed);
+        if (fixed === null) return send({ type: 'control_response', response: { request_id: key, subtype: 'error', error: '不支持' } });
         switch (r.subtype) {
           case 'initialize':
             if (r.sdkMcpServers?.includes('cosyee')) {

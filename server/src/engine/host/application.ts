@@ -9,6 +9,7 @@ import type { LocalDualContext, LocalDualOptions, LocalDualRuntime } from './loc
 import { readHasAnyTurn, readRecord } from '../runtime/store.js';
 import { createV2MainEngine, type V2MainEngine, type V2MainOptions } from './mainEngine.js';
 import { ApplicationQueue } from './applicationQueue.js';
+import { startInputs } from './appResources.js';
 
 export type ApplicationContext = LocalDualContext & {
   engine: V2MainOptions['engine'];
@@ -18,14 +19,9 @@ export type ApplicationContext = LocalDualContext & {
   onSendFailed: NonNullable<V2MainOptions['onSendFailed']>;
   onContext?: V2MainOptions['onContext'];
   onConfigured?: V2MainOptions['onConfigured'];
-  onMainUsage?: V2MainOptions['onMainUsage'];
   onCompression?: V2MainOptions['onCompression'];
   compactAllowed?: V2MainOptions['compactAllowed'];
 };
-
-export function isV2(runner: MainEngine | undefined): runner is V2MainEngine {
-  return !!runner && 'whenClosed' in runner && typeof runner.whenClosed === 'function';
-}
 
 /** One owner per startServer. The two account services are constructed after
  * Manager, so resolve them once, just before recovery or the first request. */
@@ -155,7 +151,7 @@ export class DualApplication {
     }
     let session: EngineSession | undefined;
     const runner: V2MainEngine = createV2MainEngine({
-      init, engine, accountId, onContext, onConfigured: context.onConfigured, onMainUsage: context.onMainUsage,
+      init, engine, accountId, onContext, onConfigured: context.onConfigured,
       stage: (messageId, send) => local.store.stage(id, messageId, send),
       onDelivery: messageId => {
         this.queues?.release(id, runner, messageId);
@@ -168,6 +164,7 @@ export class DualApplication {
       onCompression: context.onCompression,
       onRewound: context.onRewound,
       compactAllowed: context.compactAllowed,
+      inputs: () => startInputs({ engine, init, deny: context.deny }),
       nativeId: sessionId => local.nativeId(sessionId),
       open: async () => {
         const pending = this.retiring.get(id);
@@ -179,7 +176,7 @@ export class DualApplication {
           init,
           intent: runner.intent,
           compactChoice: runner.compactChoice,
-          compactContext: runner.compactContext,
+          compactContext: runner.compactContext, toolGate: runner.toolGate, toolBatch: runner.toolBatch,
           requestCompaction: runner.requestCompaction,
           config: () => runner.config,
           onPromptMode: (mode: string | undefined) => { runner.promptPermissionMode = mode; },

@@ -4,7 +4,6 @@ import path from 'node:path';
 import type { ScheduleTaskPayload } from '@cosyee/shared';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { Manager } from '../../claude/manager.js';
-import { Runner } from '../../claude/runner.js';
 import { BackendError, type DelegateBackend } from '../../delegate/backend.js';
 import { executeAgent, type AgentDeps } from './agent.js';
 import { executeReminder } from './remind.js';
@@ -119,7 +118,7 @@ const runOf = (extra: Record<string, unknown> = {}) => ({
 });
 
 describe('executeAgent：claude 后端走 deliverSessionMessage', () => {
-  it.each(['finishTurn', 'onClose'] as const)('%s 清空缓冲区后仍按消息 ID 完成任务', async (end) => {
+  it.each([true, false])('回合结束（成功 %s）时缓冲已清空，仍按消息 ID 完成任务', async ok => {
     const { deps } = claudeDeps();
     const manager = Object.assign(Object.create(Manager.prototype), deps.manager, {
       turnEndListeners: new Map(), onTurnEnd: Manager.prototype.onTurnEnd,
@@ -127,23 +126,11 @@ describe('executeAgent：claude 后端走 deliverSessionMessage', () => {
     const run = runOf();
     const pending = executeAgent(claude, run, { ...deps, manager });
     const sessionId = run.onSession.mock.calls[0][0];
-    const runner = new Runner({
-      sessionId, cwd: process.cwd(), isNew: true, config: { model: 'haiku', effort: 'low' },
-      hooks: {
-        onEvent() {}, onStatus() {}, onSettings() {}, onExit() {},
-        onTurnEnd: (info) => manager['notifyTurnEnd'](sessionId, runner, info),
-      },
-    });
-    runner['_status'] = 'running';
-    runner['buffer'] = [{ type: 'cosyee_user', id: run.id }, { type: 'result', result: 'ok' }];
-    if (end === 'finishTurn') {
-      runner['pendingTurnOk'] = true;
-      runner['finishTurn']();
-    } else {
-      runner['onClose'](1);
-    }
-    expect(runner.snapshot().events).toEqual([]);
-    expect(await pending).toMatchObject({ status: end === 'finishTurn' ? 'ok' : 'fail', output: 'ok', sessionId });
+    // 引擎在通知回合结束前已清掉缓冲，本轮事件只随通知带来
+    const runner = { snapshot: () => ({ events: [] }) } as unknown as Parameters<Manager['notifyTurnEnd']>[1];
+    manager['notifyTurnEnd'](sessionId, runner, { ok, compactedInTurn: false, interrupted: false, compactRequestedInTurn: false,
+      turnEvents: [{ type: 'cosyee_user', id: run.id }, { type: 'result', result: 'ok' }] });
+    expect(await pending).toMatchObject({ status: ok ? 'ok' : 'fail', output: 'ok', sessionId });
   });
 
   it('投递带汇报指令的提示词，回合结束后返回 ok', async () => {

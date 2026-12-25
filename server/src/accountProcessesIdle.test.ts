@@ -5,6 +5,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { Manager } from './claude/manager.js';
 import { DotState } from './state.js';
 import { StateStore } from './workspaces.js';
+import { fakeMainHost } from './engine/testing/fakeMain.js';
 
 const SID = '33333333-3333-4333-8333-333333333333';
 
@@ -34,7 +35,7 @@ describe('runner 退出 -> accounts.onProcessesIdle', () => {
 
   function setup(onProcessesIdle: (id: string) => void, accountId = 'acc7') {
     const dots = new DotState(store);
-    const m = new Manager({ dots, delegateBackends: {}, accounts: { onProcessesIdle, resolve: () => ({ id: accountId, dir: null }), prepare: () => {} } } as never) as any;
+    const m = new Manager({ dual: fakeMainHost().dual, dots, delegateBackends: {}, accounts: { onProcessesIdle, resolve: () => ({ id: accountId, dir: null }), prepare: () => {} } } as never) as any;
     m.cwdOf.set(SID, dir);
     const runner = m.createRunner(SID, dir, false, { model: 'sonnet', effort: 'medium' }, false);
     m.runners.set(SID, runner);

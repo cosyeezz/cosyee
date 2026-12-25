@@ -9,6 +9,7 @@ import { DotState } from '../state.js';
 import { StateStore } from '../workspaces.js';
 import { alignSessionConfig, firstAvailableModel, modelAvailable } from './accountAlign.js';
 import { Manager, type SessionAccounts } from './manager.js';
+import { testDual } from '../engine/testing/testDual.js';
 
 const MAPPED: ApiModelMap = {
   alias: { sonnet: { id: 'glm-5.2' }, haiku: { id: 'glm-5.3-flash' } },
@@ -129,6 +130,7 @@ describe('Manager.alignConfigToAccount', () => {
     const store = new StateStore(file, { groupsFile: null });
     const cfgMap = new Map<string, SessionConfig>();
     const manager = new Manager({
+      dual: testDual(),
       deferRecover: extra.deferRecover,
       dots: new DotState(store),
       sessions: { findCwd: async () => tmp, locate: async () => null, scan: async () => null } as any,

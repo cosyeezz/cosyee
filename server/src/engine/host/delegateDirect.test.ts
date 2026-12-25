@@ -378,7 +378,7 @@ function writeCaptureScripts(root: string, work: string) {
   };
   const claude = wrapper('claude', 'claude.cjs', claudeSource);
   const codex = wrapper('codex', 'codex.cjs', codexSource);
-  const piOriginal = fs.readFileSync(fileURLToPath(new URL('../pi/fake-pi.mjs', import.meta.url)), 'utf8');
+  const piOriginal = fs.readFileSync(fileURLToPath(new URL('../testing/fake-pi.mjs', import.meta.url)), 'utf8');
   const piPrefix = [
     "import __dpFs from 'node:fs';",
     "import __dpPath from 'node:path';",

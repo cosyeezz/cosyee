@@ -10,6 +10,7 @@ import { stripAdded } from './transcript.js';
 import { DotState } from './state.js';
 import { StateStore, type PlanOrigin, type PlanRecord } from './workspaces.js';
 import { TestStores } from '../test-setup/state-stores.js';
+import { testDual } from './engine/testing/testDual.js';
 
 const SID = '11111111-1111-4111-8111-111111111111';
 
@@ -51,6 +52,7 @@ describe('Manager.planHandoff', () => {
     const store = stores.track(new StateStore(path.join(dir, 'state.json')));
     const bound: [string, string][] = [];
     const m = new Manager({
+      dual: testDual(),
       dots: new DotState(store),
       sessions: { findCwd: async () => dir, locate } as any,
       accounts: { bind: (id: string, acc: string) => bound.push([id, acc]) } as any,
@@ -107,6 +109,7 @@ describe('Manager.planHandoff', () => {
     const bound: [string, string][] = [];
     const planMem = createPlanStore();
     const m = new Manager({
+      dual: testDual(),
       dots: new DotState(store),
       plans: planMem.store,
       sessions: { findCwd: async () => dir, locate: async () => ({ file: path.join(dir, 's.jsonl') }) } as any,
@@ -149,6 +152,7 @@ describe('Manager.planHandoff', () => {
   it('未启用多账号时指定账号报 400', async () => {
     const store = stores.track(new StateStore(path.join(dir, 'state.json')));
     const m = new Manager({
+      dual: testDual(),
       dots: new DotState(store),
       sessions: { findCwd: async () => dir, locate: async () => null } as any,
     } as any);
@@ -208,6 +212,7 @@ describe('Manager 计划记录与 planHandoff 状态/置顶联动', () => {
     const broadcasts: ServerMsg[] = [];
     const client = { send: (msg: ServerMsg) => broadcasts.push(msg) };
     const m = new Manager({
+      dual: testDual(),
       dots,
       pins,
       plans: planMem.store,
@@ -359,6 +364,7 @@ describe('Manager 计划记录与 planHandoff 状态/置顶联动', () => {
     const continued: Array<{ from: string; to: string; mark: typeof mark; cwd: string }> = [];
     const forkedId = '99999999-9999-4999-8999-999999999999';
     const m = new Manager({
+      dual: testDual(),
       dots,
       store: stateStore,
       pins,

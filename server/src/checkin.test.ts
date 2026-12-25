@@ -37,6 +37,7 @@ import { Sessions } from './sessions.js';
 import { DotState } from './state.js';
 import { Trash } from './trash.js';
 import { HttpError, StateStore, Workspaces } from './workspaces.js';
+import { testDual } from './engine/testing/testDual.js';
 
 const SECRET_ACCESS = 'wb_secret_access_token_99887766';
 const SECRET_REFRESH = 'wb_secret_refresh_token_11223344';
@@ -898,7 +899,7 @@ describe('HTTP 路由 /api/checkin*', () => {
     const trash = new Trash(store, dots, pins);
     const sessions = new Sessions(dots);
     onTestFinished(() => sessions.titles.close());
-    const manager = new Manager({ dots, sessions, pins });
+    const manager = new Manager({ dual: testDual(), dots, sessions, pins });
     const previews = new Previews();
     let port = 0;
     const handler = createHandler({

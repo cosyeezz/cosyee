@@ -681,7 +681,7 @@ it('插话内容准备失败时整条拒收并可同号重发，投递不明的�
   const h = await open(database(), []);
   const item = { ...msg('image'), mode: 'steer' as const };
   try {
-    const { live } = await startForSteer(h);
+    const { live, turn } = await startForSteer(h);
     live.steer = vi.fn().mockRejectedValueOnce(notSent(fault('INVALID_ARGUMENT', '图片读取失败')))
       .mockRejectedValueOnce(fault('CONFLICT', '写出后被拒绝'));
     await expect(h.s.send(item)).rejects.toMatchObject({ code: 'INVALID_ARGUMENT' });
@@ -690,6 +690,27 @@ it('插话内容准备失败时整条拒收并可同号重发，投递不明的�
     expect(h.s.store.pending('s')).toEqual([]);
     await expect(h.s.send(item)).rejects.toMatchObject({ message: '写出后被拒绝' });
     expect(reserved(h)).toMatchObject([{ id: 'image', kind: 'steer' }]);
+    expect(h.s.state().turn?.turnId).toBe(turn);
+  } finally { await h.dispose(); }
+});
+
+it('立即发送会打断当前回合并优先投递这一条，其余排队消息随后按原序发出', async () => {
+  const h = await open(database(), []);
+  try {
+    const { live } = await startForSteer(h);
+    live.interrupt = vi.fn(async () => h.emit({ kind: 'turn.end', data: { outcome: 'interrupted' } }));
+    for (const id of ['first', 'second', 'now']) {
+      expect(await h.s.send({ ...msg(id), mode: 'queue' })).toMatchObject({ state: 'queued' });
+    }
+    await h.s.sendNow('now');
+    expect(live.interrupt).toHaveBeenCalledTimes(1);
+    const sent = () => h.prompts.flatMap(p => p.messages.map(m => m.messageId));
+    expect(sent()).toEqual(['base', 'now']);
+    expect(h.s.state().queue.map(q => q.messageId)).toEqual(['first', 'second']);
+    h.emit({ kind: 'turn.end', data: { outcome: 'ok' } });
+    await expect.poll(sent).toEqual(['base', 'now', 'first']);
+    h.emit({ kind: 'turn.end', data: { outcome: 'ok' } });
+    await expect.poll(sent).toEqual(['base', 'now', 'first', 'second']);
   } finally { await h.dispose(); }
 });
 
@@ -751,6 +772,8 @@ it('同轮两次插话返回不等于消费，活跃占用不可重发，明确�
     expect(h.s.state().queue).toEqual([]);
     expect(h.db.prepare("SELECT t,json_extract(data,'$.uuid') AS id FROM frames WHERE s='s' ORDER BY n").all())
       .toEqual([{ t: turn, id: 'base' }, { t: turn, id: 'one' }]);
+    // 首条和插话都已消费，仍要等引擎报告回合结束
+    expect(h.s.state().turn?.turnId).toBe(turn);
     h.emit({ kind: 'turn.end', data: { outcome: 'ok' } });
     await nextTurn();
     expect(steer).toHaveBeenCalledTimes(2);

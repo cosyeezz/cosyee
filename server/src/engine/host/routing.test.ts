@@ -233,7 +233,7 @@ it.each(['absolute','number','filename','implicit'])('认领旧 Pi 会话并保�
   vi.stubEnv('COSYEE_HOME',cwd);
   const file = join(cwd,'pi-sessions','chat.jsonl');
   const target = join(dir,'sessions','chat.jsonl');
-  const cli = { command:process.execPath, args:[fileURLToPath(new URL('../pi/fake-pi.mjs',import.meta.url))] };
+  const cli = { command:process.execPath, args:[fileURLToPath(new URL('../testing/fake-pi.mjs',import.meta.url))] };
   const piAdapter = createPiAdapter({ machine:'local', locate:async () => cli, install:async () => { throw Error('no VM'); },
     accounts:async () => [{id:'worker',home:dir,label:'worker',state:'ready'}] });
   const runtime = createLocalDualRuntime({...options,routing:undefined,piAdapter,piLaunch:() => ({...cli,dir})});

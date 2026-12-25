@@ -982,7 +982,7 @@ export function createCodexDriver(ctx: DriverContext, opts: CodexOptions = {}): 
           checkCancelled(signal);
           sessions.set(session, account);
           return session;
-        } catch (e) { await session.close(); throw e; }
+        } catch (e) { return await session.failStart(e); }
       } finally {
         starting.delete(controller);
         finish();

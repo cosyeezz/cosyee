@@ -1,0 +1,90 @@
+// 发给命令行的文字与界面上看到的不一样时：展开、系统通知、重启后待附送的提示
+import fs from 'node:fs';
+import { afterEach, beforeEach, expect, it } from 'vitest';
+import { PLAN_APPROVED_NOTE } from '../../claude/notices.js';
+import { crashFixture, SID, until, type Host } from './crashFixture.js';
+
+let f: ReturnType<typeof crashFixture>;
+beforeEach(() => { f = crashFixture(); });
+afterEach(() => f.dispose());
+
+const runner = (h: Host) => h.manager['runners'].get(SID)!;
+
+function expandWith(h: Host, expandText: (text: string) => string) {
+  const create = h.dual.create.bind(h.dual);
+  h.dual.create = context => create({ ...context, init: { ...context.init, expandText } });
+}
+
+it.each([
+  ['改写', (t: string) => `${t}+`, ['开轮 HOLD+', '插话+', '通知']],
+  ['改写出错', () => { throw new Error('展开失败'); }, ['开轮 HOLD', '插话', '通知']],
+] as const)('%s：只影响给命令行的文字，排队显示原文，系统通知不改写', async (_name, expand, sent) => {
+  const h = f.boot();
+  expandWith(h, expand);
+  h.send('开轮 HOLD', undefined, true);
+  await until(() => f.received().length === 1 && runner(h).status === 'running');
+  h.send('插话');
+  await until(() => runner(h).queueItems().length === 1);
+  expect(runner(h).queueItems().map(q => q.text)).toEqual(['插话']);
+  f.release();
+  await until(() => f.received().length === 2 && runner(h).status === 'idle');
+  runner(h).inject('通知', h.manager['configs']!.get(SID)!);
+  await until(() => f.received().length === 3 && runner(h).status === 'idle');
+  expect(f.received()).toEqual(sent);
+}, 30_000);
+
+it('重启后磁盘上残留的提示随第一条消息带一次，带上就从磁盘删掉', async () => {
+  const h = f.boot();
+  h.send('第一轮', undefined, true);
+  await until(() => f.received().length === 1 && runner(h).status === 'idle');
+  h.promptStore.addNote(SID, PLAN_APPROVED_NOTE);
+  await h.close();
+
+  const n = f.boot(f.crash());
+  n.send('继续执行');
+  await until(() => f.received().length === 2 && runner(n)?.status === 'idle');
+  expect(f.received()[1]).toBe(`${PLAN_APPROVED_NOTE}\n继续执行`);
+  expect(n.promptStore.read(SID).notes).toEqual([]);
+  n.send('第二步');
+  await until(() => f.received().length === 3 && runner(n).status === 'idle');
+  expect(f.received()[2]).toBe('第二步');
+}, 30_000);
+
+it('停用或恢复工具后随下一条消息说一次，界面仍显示原文；压缩后再补一次', async () => {
+  const h = f.boot();
+  const turn = async (text: string) => {
+    const count = f.received().length;
+    h.send(text, undefined, !count);
+    await until(() => f.received().length === count + 1 && runner(h).status === 'idle');
+    return f.received().at(-1);
+  };
+  const set = (on: boolean) => h.manager.applyToolProfile({ tools: { NotebookEdit: on } }, 'live');
+  expect(await turn('一')).toBe('一');
+  await set(false);
+  expect(await turn('二')).toBe('Disabled in this session: NotebookEdit. Do not call them.\n二');
+  const events = JSON.stringify(h.manager['runners'].get(SID)!.snapshot().events);
+  expect(events).not.toContain('Disabled in this session');
+  expect(await turn('三')).toBe('三');
+  f.selfCompacted();
+  await until(() => f.carried().length === 1);
+  expect(f.carried()[0]).toContain('Disabled in this session: NotebookEdit.');
+  await set(true);
+  expect(await turn('四')).toBe('Available again: NotebookEdit.\n四');
+  f.selfCompacted();
+  await until(() => f.carried().length === 2);
+  expect(f.carried()[1] ?? '').not.toContain('NotebookEdit');
+}, 30_000);
+
+it('改会话名：运行中的命令行自己写进记录，不认时由 Cosyee 直接写', async () => {
+  const h = f.boot();
+  h.send('第一轮', undefined, true);
+  await until(() => f.received().length === 1 && runner(h).status === 'idle');
+  const titles = () => fs.readFileSync(f.historyOf(h.home), 'utf8').split('\n').filter(line => line.includes('"custom-title"'));
+  await h.manager['autoTitle']!.manual(SID, h.cwd, '新标题');
+  await until(() => f.renames().length === 1);
+  expect(f.renames()).toEqual(['新标题']);
+  expect(titles()).toEqual([]);
+  await h.manager['autoTitle']!.manual(SID, h.cwd, '拒绝的标题');
+  await until(() => titles().length === 1);
+  expect(JSON.parse(titles()[0]).customTitle).toBe('拒绝的标题');
+}, 30_000);

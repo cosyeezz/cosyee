@@ -7,6 +7,7 @@ import { Manager } from './claude/manager.js';
 import { setUserAssetsRoot } from './evolve/userAssets.js';
 import { hashSkillRaw, parseFrontmatter, READONLY_REASONS, readSkillDetail, saveSkillDetail, SkillConflictError } from './skillDetail.js';
 import { HttpError } from './workspaces.js';
+import { testDual } from './engine/testing/testDual.js';
 
 function writeFile(file: string, content: string): void {
   fs.mkdirSync(path.dirname(file), { recursive: true });
@@ -331,7 +332,7 @@ describe('skillDetail', () => {
     });
     expect(d).toBeNull();
 
-    const m = new Manager({ skills: { get: () => ({} as Record<string, SkillMode>), setMany: () => {} } } as never);
+    const m = new Manager({ dual: testDual(), skills: { get: () => ({} as Record<string, SkillMode>), setMany: () => {} } } as never);
     await expect(m.readSkillDetail('sid', 'non-existent-skill', cwd)).rejects.toBeInstanceOf(HttpError);
     await expect(m.readSkillDetail('sid', 'non-existent-skill', cwd)).rejects.toMatchObject({ status: 404 });
   });
@@ -341,7 +342,7 @@ describe('skillDetail', () => {
     const pdfRaw = '---\nname: pdf\ndescription: local pdf\n---\n\nPDF body\n';
     writeFile(path.join(pdfDir, 'SKILL.md'), pdfRaw);
 
-    const m = new Manager({ skills: { get: () => ({} as Record<string, SkillMode>), setMany: () => {} } } as never);
+    const m = new Manager({ dual: testDual(), skills: { get: () => ({} as Record<string, SkillMode>), setMany: () => {} } } as never);
     const detail = await m.readSkillDetail('sid', 'pdf', cwd);
     expect(detail).toMatchObject({
       name: 'pdf',
@@ -504,7 +505,7 @@ describe('skillDetail', () => {
     }
 
     // 3. Manager.saveSkill：不存在 → 404，托管隐藏 → 403，用户级可正常保存
-    const m = new Manager({ skills: { get: () => ({} as Record<string, SkillMode>), setMany: () => {} } } as never);
+    const m = new Manager({ dual: testDual(), skills: { get: () => ({} as Record<string, SkillMode>), setMany: () => {} } } as never);
     await expect(m.saveSkill('sid', 'missing-skill', cwd, validRaw, validHash)).rejects.toMatchObject({ status: 404 });
 
     const pdfRaw = '---\nname: pdf\ndescription: local pdf\n---\n\nbody\n';

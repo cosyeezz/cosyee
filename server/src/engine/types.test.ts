@@ -1,12 +1,12 @@
 import { describe, expect, it } from 'vitest';
 import type { Effort } from '@cosyee/shared';
-import type { Runner } from '../claude/runner.js';
+import type { V2MainEngine } from './host/mainEngine.js';
 import { claudeCaps, type EngineHooks, type MainEngine } from './types.js';
 import type { RunnerHooks } from '../claude/runnerTypes.js';
 import { pickPiEffort, validateEngineConfig } from './validate.js';
 
-// 编译即测试：Runner 必须满足 MainEngine，EngineHooks 与 RunnerHooks 结构相同
-const _engine: MainEngine = {} as Runner;
+// 编译即测试：V2MainEngine 必须满足 MainEngine，EngineHooks 与 RunnerHooks 结构相同
+const _engine: MainEngine = {} as V2MainEngine;
 const _h1: EngineHooks = {} as RunnerHooks;
 const _h2: RunnerHooks = {} as EngineHooks;
 void [_engine, _h1, _h2];

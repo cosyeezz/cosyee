@@ -104,14 +104,6 @@
   border: 1px solid color-mix(in srgb, var(--warn) 28%, transparent);
   color: var(--text-2);
 }
-.cz-ctx__note--alert {
-  margin-top: var(--sp-3);
-  padding: var(--sp-1) var(--sp-2);
-  border-radius: var(--r-sm);
-  background: color-mix(in srgb, var(--danger) 10%, transparent);
-  border: 1px solid color-mix(in srgb, var(--danger) 32%, transparent);
-  color: var(--danger);
-}
 .cz-ctx__tool-tag.is-inactive {
   background: color-mix(in srgb, var(--warn) 14%, transparent);
   color: var(--warn);

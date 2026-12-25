@@ -55,6 +55,7 @@ export function rpcError(error: Json): EngineFault {
   if (/usageLimitExceeded|quota|QUOTA_EXCEEDED/i.test(reason)) return fault('QUOTA_EXCEEDED', '账号额度已用完', retry);
   if (/rate.?limit|tooManyRequests|429/i.test(reason)) return fault('RATE_LIMITED', '请求过于频繁', retry);
   if (/unauthorized|not logged in|authentication|AUTH_REQUIRED|401/i.test(reason)) return fault('AUTH_REQUIRED', '账号需要重新登录');
+  if (/no rollout found|thread not found/i.test(reason)) return fault('SESSION_NOT_FOUND', '找不到这个会话的原生记录，请新建会话');
   if (/model|MODEL_UNAVAILABLE/i.test(reason)) return fault('MODEL_UNAVAILABLE', '当前模型不可用');
   if (/active writer|already in use/i.test(reason)) return fault('CONFLICT', '会话已有写入者');
   if (error?.code === -32601) return fault('UNSUPPORTED', 'CLI 不支持该操作');

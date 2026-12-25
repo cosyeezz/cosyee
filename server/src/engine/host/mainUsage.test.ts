@@ -13,11 +13,13 @@ import { fault, type EngineSession } from '../contract.js';
 import { engineRoute } from '../consumers/routes.js';
 import { SessionEvents } from '../runtime/events.js';
 import { createV2MainEngine } from './mainEngine.js';
+import { createUsageLedger } from './usageLedger.js';
+import { UsageLedgerIndex } from './usageLedgerIndex.js';
 import * as bin from '../../claude/bin.js';
 import { Manager } from '../../claude/manager.js';
 import type { RunnerInit } from '../../claude/runnerTypes.js';
 import * as codex from '../../delegate/codex.js';
-import { ledger } from '../../ledger/sink.js';
+import { ledger, type LedgerRequest } from '../../ledger/sink.js';
 import { LegacyFixture } from '../../usageService/legacy.fixture.js';
 import { createPiAdapter } from '../adapters/pi/index.js';
 import { DualApplication } from './application.js';
@@ -31,29 +33,30 @@ it.each(['codex', 'pi'] as const)('%s direct 主会话按请求入账，重放�
   const dir = mkdtempSync(join(tmpdir(), 'cosyee-main-account-'));
   vi.stubEnv('COSYEE_HOME', cwd);
   vi.stubEnv('CLAUDE_CONFIG_DIR', join(cwd, 'claude'));
-  const fake = fileURLToPath(new URL('../codex/fake-app-server.mjs', import.meta.url));
+  const fake = fileURLToPath(new URL('../testing/fake-app-server.mjs', import.meta.url));
   vi.spyOn(codex, 'resolveCodexInfo').mockReturnValue({ execPath: fake, rawPath: fake, installKind: 'custom' });
   const spec = bin.spawnSpec;
   vi.spyOn(bin, 'spawnSpec').mockImplementation((path, args) => path === fake
     ? spec(process.execPath, [fake, ...args]) : spec(path, args));
-  const cli = { command: process.execPath, args: [fileURLToPath(new URL('../pi/fake-pi.mjs', import.meta.url))] };
+  const cli = { command: process.execPath, args: [fileURLToPath(new URL('../testing/fake-pi.mjs', import.meta.url))] };
   const piAdapter = createPiAdapter({ machine: 'local', locate: async () => cli,
     accounts: async () => [{ id: 'worker', home: dir, label: 'temporary', state: 'ready' }],
     install: async () => { throw Error('no VM'); } });
   const config = { model: engine === 'pi' ? 'test/one' : 'gpt-5.5', effort: 'low' } as const;
   const account = { id: 'worker', dir };
   const path = join(dir, 'ledger.sqlite');
-  const record = vi.spyOn(ledger, 'record');
   for (const isNew of [true, false]) {
     const store = new LegacyFixture({ path });
-    record.mockClear().mockImplementation(r => store.record(r));
-    const dual = new DualApplication(() => ({ database: join(dir, 'runtime.sqlite'), accounts: {},
+    const record = vi.fn((r: LedgerRequest) => store.record(r));
+    const books = createUsageLedger({ index: new UsageLedgerIndex(join(dir, 'index.sqlite')), registry: () => dual.local.registry,
+      isUnused: () => 'fresh', accountKind: () => engine === 'pi' ? 'api' : 'subscription', record, onIssue: issue => { throw new Error(String(issue)); } });
+    const dual: DualApplication = new DualApplication(() => ({ onEvent: books.onEvent, database: join(dir, 'runtime.sqlite'), accounts: {},
       codexAccounts: { list: () => ({ list: [{ ...account, label: 'test', loggedIn: true, active: true }] }), accountFor: () => account },
       piAdapter, piLaunch: () => ({ ...cli, dir }) } as unknown as LocalDualOptions));
     const dots = new DotState(new StateStore(join(dir, 'state.json')));
     const sessions = new Sessions(dots);
     sessions.setFlags({ isDeleted: () => false, pinKind: () => null, engineUsage: id => dual.mainUsage(id) });
-    const manager = new Manager({ dual, piV2: true, dots, sessions, deferRecover: true, retryPollMs: 0,
+    const manager = new Manager({ dual, dots, sessions, deferRecover: true, retryPollMs: 0,
       codexAccountKind: () => 'subscription', piAccountKind: () => 'api' });
     const end = vi.fn(), status = vi.fn();
     const init = { sessionId, account, cwd, isNew, config, hooks: { onStatus: status, onEvent() {}, onExit() {},
@@ -97,14 +100,15 @@ it.each(['codex', 'pi'] as const)('%s direct 主会话按请求入账，重放�
         layer: 'main', agent: null, toolUseId: null, effort: 'low', create5m: 0, create1h: 0,
         ...(engine === 'pi' ? { model: 'one', accountKind: 'api', input: 8, output: 4, read: 0 }
           : { model: 'gpt-5.5', accountKind: 'subscription', input: 70, read: 30, output: 20, reasoning: 5 }) };
-      expect(store.queryRequests()).toMatchObject([expected]);
+      const rows = () => store.queryRequests().filter(r => r.layer === 'main');
+      expect(rows()).toMatchObject([expected]);
       session.stream.publish('usage', usage, usage.at, usage.turnId);
-      await expect.poll(() => record.mock.calls.length).toBe(isNew ? 2 : 1);
-      expect(store.queryRequests()).toMatchObject([expected]);
-      if (!isNew) {
-        session.stream.publish('usage', { ...usage, scope: 'subagent', toolUseId: 'child', requestId: usage.requestId + ':child' });
-        await expect.poll(() => record.mock.calls.length).toBe(2);
-        expect(record.mock.calls[1][0]).toMatchObject({ layer: 'native', toolUseId: 'child', session: sessionId });
+      expect(rows()).toMatchObject([expected]);
+      if (isNew) {
+        session.stream.publish('usage', { ...usage, scope: 'subagent', toolUseId: 'child', requestId: usage.requestId + ':child' }, usage.at, usage.turnId);
+        await expect.poll(() => store.queryRequests().filter(r => r.layer !== 'main'))
+          .toMatchObject([{ layer: 'native', toolUseId: 'child', session: sessionId }]);
+      } else {
         runner.setHoldForRestart(false);
         runner.send('again', config);
         await expect.poll(() => end.mock.calls[0]?.[0] ?? status.mock.calls, { timeout: 5000 }).toMatchObject({ ok: true });
@@ -114,6 +118,7 @@ it.each(['codex', 'pi'] as const)('%s direct 主会话按请求入账，重放�
       runner.shutdown();
       await manager.shutdown();
       await dual.dispose();
+      await books.dispose();
       store.close();
     }
   }
@@ -137,8 +142,7 @@ it('Claude 同时发布帧和 usage 时仅帧采集器记账', async () => {
   const record = vi.spyOn(ledger, 'record').mockImplementation(() => {});
   const collector = new ClaudeSessionCollector({ sessionId, cwd, account: 'worker', accountKind: 'api' });
   const stream = new SessionEvents(sessionId, {}, {});
-  const onMainUsage = vi.fn();
-  const runner = createV2MainEngine({ engine: 'claude', accountId: 'worker', onMainUsage, nativeId: () => undefined,
+  const runner = createV2MainEngine({ engine: 'claude', accountId: 'worker', nativeId: () => undefined,
     init: { cwd, sessionId, config: {}, hooks: { onStatus() {}, onSettings() {}, onExit() {},
       onEvent: (frame: unknown) => collector.onEvent(frame) } } as unknown as RunnerInit,
     open: async () => ({ sessionId, state: () => stream.state, close() {},
@@ -154,6 +158,5 @@ it('Claude 同时发布帧和 usage 时仅帧采集器记账', async () => {
       usage: { input_tokens: 8, output_tokens: 4 } } });
     await expect.poll(() => record.mock.calls.length).toBe(1);
     expect(record.mock.calls[0][0]).toMatchObject({ backend: 'claude', id: 'msg_a', layer: 'main' });
-    expect(onMainUsage).not.toHaveBeenCalled();
   } finally { runner.shutdown(); await runner.whenClosed(); }
 });

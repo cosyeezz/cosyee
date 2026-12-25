@@ -235,7 +235,7 @@ rl.on('line', line => {
 `;
 
 function fakePiSource() {
-  const original = fs.readFileSync(fileURLToPath(new URL('../pi/fake-pi.mjs', import.meta.url)), 'utf8');
+  const original = fs.readFileSync(fileURLToPath(new URL('../testing/fake-pi.mjs', import.meta.url)), 'utf8');
   const prelude = String.raw`
 import __cpFs from 'node:fs';
 import __cpPath from 'node:path';

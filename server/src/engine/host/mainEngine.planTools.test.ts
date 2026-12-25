@@ -164,7 +164,6 @@ it.each(['pi', 'agy'] as const)('%s 计划新建及重启续聊拒绝原生和�
   }
   function boot(from?: string) {
     const h = f.boot(from);
-    if (engine === 'pi') Object.assign(h.manager, { piV2: true });
     if (!from) h.engines.set(SID, { engine, accountId: 'a' });
     return h;
   }

@@ -473,7 +473,6 @@ export function settingsFixture(engine: EngineName, initialCfg: SessionConfig) {
         set: (w: number | null) => { compactWin = w; },
       },
     });
-    if (engine === 'pi') Object.assign(manager, { piV2: true });
     manager['cwdOf'].set(SID, cwd);
 
     const errors: string[] = [];

@@ -71,7 +71,7 @@ it('hands restart messages to the runtime during an active compact, and refuses 
   const flows = manager['compactFlows'];
   const forward = manager['sendToRunner'] = vi.fn();
   try {
-    flows.set(id, { held: [] } as never);
+    flows.add(id);
     manager['cwdOf'].set(id, dir);
     manager.setHoldForRestart(true);
     manager['sendInternal'](id, dir, 'two', config, { msgId: 'second', mode: 'next', source: 'peer' });

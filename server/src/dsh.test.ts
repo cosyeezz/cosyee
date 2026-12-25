@@ -63,6 +63,7 @@ import { Sessions } from './sessions.js';
 import { DotState } from './state.js';
 import { Trash } from './trash.js';
 import { sanitize, StateStore, Workspaces } from './workspaces.js';
+import { testDual } from './engine/testing/testDual.js';
 
 let tmp: string;
 /** 本用例里建的 StateStore：删临时目录前先等它们落盘完，免得删完又写出 state.json */
@@ -1235,7 +1236,7 @@ describe('HTTP /api/dsh-accounts*', () => {
     const sessions = new Sessions(dots);
     const pins = new Pins(store);
     const trash = new Trash(store, dots, pins);
-    const manager = new Manager({ dots, sessions, pins, subagents: { get: () => store.state.subagents, set: () => {} } });
+    const manager = new Manager({ dual: testDual(), dots, sessions, pins, subagents: { get: () => store.state.subagents, set: () => {} } });
     let port = 0;
     const handler = createHandler({
       port: () => port,

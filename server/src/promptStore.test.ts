@@ -10,99 +10,14 @@ import { planHandoffMessage, type PendingPrompt, type ServerMsg, type SessionCon
 import { Manager, STALE_PLAN_APPROVE_TEXT, formatStalePromptReply } from './claude/manager.js';
 import { PLAN_APPROVED_NOTE } from './claude/notices.js';
 import { PromptStore, toPendingPrompt } from './claude/promptStore.js';
-import { Runner, SHUTDOWN_PROMPT_DENY_MESSAGE } from './claude/runner.js';
 import { DotState } from './state.js';
 import { StateStore } from './workspaces.js';
 import { TestStores } from '../test-setup/state-stores.js';
+import { fakeMainHost } from './engine/testing/fakeMain.js';
 
 const SID1 = '11111111-1111-4111-8111-111111111111';
 const SID2 = '22222222-2222-4222-8222-222222222222';
 const PLAN_CFG: SessionConfig = { model: 'opus', effort: 'high', permissionMode: 'plan' };
-
-/**
- * 可控假 CLI：
- * - 记录命令行参数（ARGS）、收到的用户消息（USER）、收到的 control_response（CRESP）；
- * - 收到 control_request 时一律回 success；
- * - 收到 user 消息时先发 UserPromptSubmit hook_callback（request_id = hook-prompt-<n>），
- *   把宿主回传的 additionalContext 记录到 HOOK_CTX，随后回 init + assistant + result。
- */
-const FAKE_CLI = String.raw`
-const fs = require('fs');
-const logFile = process.env.FAKE_LOG;
-fs.appendFileSync(logFile, 'ARGS ' + JSON.stringify(process.argv.slice(2)) + '\n');
-let buf = '';
-let seq = 0;
-
-function out(obj) {
-  process.stdout.write(JSON.stringify(obj) + '\n');
-}
-
-process.stdin.on('data', (d) => {
-  buf += d;
-  let i;
-  while ((i = buf.indexOf('\n')) >= 0) {
-    const line = buf.slice(0, i);
-    buf = buf.slice(i + 1);
-    let m;
-    try { m = JSON.parse(line); } catch { continue; }
-
-    if (m.type === 'control_request') {
-      out({ type: 'control_response', response: { subtype: 'success', request_id: m.request_id, response: {} } });
-      continue;
-    }
-
-    if (m.type === 'control_response') {
-      fs.appendFileSync(logFile, 'CRESP ' + JSON.stringify(m.response) + '\n');
-      continue;
-    }
-
-    if (m.type !== 'user') continue;
-    const rawContent = m.message && m.message.content;
-    const text = typeof rawContent === 'string'
-      ? rawContent
-      : Array.isArray(rawContent)
-        ? rawContent.map((b) => (b && typeof b.text === 'string' ? b.text : '')).join('')
-        : '';
-    fs.appendFileSync(logFile, 'USER ' + JSON.stringify({ uuid: m.uuid || '', text }) + '\n');
-
-    seq++;
-    out({
-      type: 'control_request',
-      request_id: 'hook-prompt-' + seq,
-      request: { subtype: 'hook_callback', callback_id: 'prompt-notice', input: {} },
-    });
-    out({ type: 'system', subtype: 'init', tools: ['Bash', 'Read'] });
-    if (text.includes('HOLD_TURN')) {
-      out({ type: 'assistant', message: { content: [{ type: 'text', text: 'waiting' }] } });
-    } else {
-      out({ type: 'assistant', message: { content: [{ type: 'text', text: 'ok' }] } });
-      out({ type: 'result', subtype: 'success', is_error: false });
-    }
-  }
-});
-`;
-
-function makeFakeCli(dir: string): string {
-  const js = path.join(dir, 'fake-prompt-cli.cjs');
-  fs.writeFileSync(js, FAKE_CLI);
-  if (process.platform === 'win32') {
-    const cmd = path.join(dir, 'fake-prompt-cli.cmd');
-    fs.writeFileSync(cmd, `@"${process.execPath}" "${js}" %*\r\n`);
-    return cmd;
-  }
-  const sh = path.join(dir, 'fake-prompt-cli.sh');
-  fs.writeFileSync(sh, `#!/bin/sh\nexec "${process.execPath}" "${js}" "$@"\n`, { mode: 0o755 });
-  return sh;
-}
-
-function readLogKind<T>(logFile: string, prefix: string): T[] {
-  if (!fs.existsSync(logFile)) return [];
-  return fs
-    .readFileSync(logFile, 'utf8')
-    .split('\n')
-    .filter((l) => l.startsWith(prefix + ' '))
-    .map((l) => JSON.parse(l.slice(prefix.length + 1)) as T);
-}
 
 describe('PromptStore 同步原子落盘与基本操作', () => {
   let dir = '';
@@ -204,221 +119,15 @@ describe('PromptStore 同步原子落盘与基本操作', () => {
   });
 });
 
-describe('Runner 落盘同步、P4 关闭写 deny 且保留记录、P5 notes 注入一次', () => {
-  let dir = '';
-  let cwd = '';
-  let logFile = '';
-  let claudePath = '';
-  let activeRunner: Runner | null = null;
-
-  beforeEach(() => {
-    dir = fs.mkdtempSync(path.join(os.tmpdir(), 'cosyee-prunner-'));
-    cwd = path.join(dir, 'ws');
-    fs.mkdirSync(cwd, { recursive: true });
-    logFile = path.join(dir, 'cli.log');
-    claudePath = makeFakeCli(dir);
-  });
-
-  afterEach(async () => {
-    if (activeRunner) {
-      activeRunner.killSync();
-      activeRunner = null;
-    }
-    vi.restoreAllMocks();
-    await new Promise((r) => setTimeout(r, 50));
-    fs.rmSync(dir, { recursive: true, force: true });
-  });
-
-  it('P4：shutdown() 先对挂起 prompt 写 deny（不含品牌名），且磁盘上的 prompt 记录保留', async () => {
-    expect(SHUTDOWN_PROMPT_DENY_MESSAGE.toLowerCase()).not.toContain('cosyee');
-
-    const ps = new PromptStore(dir);
-    const exited = new Promise<void>((resolve) => {
-      const runner = new Runner({
-        sessionId: SID1,
-        cwd,
-        isNew: true,
-        config: PLAN_CFG,
-        claudePath,
-        extraEnv: () => ({ FAKE_LOG: logFile }),
-        promptStore: ps,
-        hooks: {
-          onEvent: () => {},
-          onStatus: () => {},
-          onSettings: () => {},
-          onTurnEnd: () => {},
-          onExit: () => resolve(),
-        },
-      });
-      activeRunner = runner;
-    });
-
-    activeRunner!.send('HOLD_TURN 制定计划', PLAN_CFG);
-    await vi.waitFor(() => {
-      expect(readLogKind(logFile, 'USER')).toHaveLength(1);
-    }, { timeout: 5000 });
-
-    // 模拟 CLI 发出 ExitPlanMode can_use_tool 请求
-    activeRunner!.handleMessage({
-      type: 'control_request',
-      request_id: 'plan-req-1',
-      request: {
-        subtype: 'can_use_tool',
-        tool_name: 'ExitPlanMode',
-        tool_use_id: 'tu_plan_1',
-        input: { plan: '# 执行计划\n1. 改代码', planFilePath: '/tmp/p.md' },
-      },
-    });
-
-    // 立即同步落盘
-    expect(ps.read(SID1).prompts).toHaveLength(1);
-    expect(ps.read(SID1).prompts[0]).toMatchObject({
-      id: 'plan-req-1',
-      kind: 'plan',
-      toolUseId: 'tu_plan_1',
-      input: { plan: '# 执行计划\n1. 改代码', planFilePath: '/tmp/p.md' },
-    });
-
-    // 优雅关闭：应先写 deny 收尾，再关 stdin，但磁盘记录必须保留
-    activeRunner!.shutdown(1000);
-    await exited;
-    activeRunner = null;
-
-    const responses = readLogKind<{ request_id: string; response: { behavior?: string; message?: string } }>(logFile, 'CRESP');
-    const denyResp = responses.find((r) => r.request_id === 'plan-req-1');
-    expect(denyResp).toBeDefined();
-    expect(denyResp!.response).toEqual({
-      behavior: 'deny',
-      message: SHUTDOWN_PROMPT_DENY_MESSAGE,
-    });
-
-    // 进程退出后磁盘上的 prompt 记录依然完整保留
-    const persisted = ps.read(SID1);
-    expect(persisted.prompts).toHaveLength(1);
-    expect(persisted.prompts[0]!.id).toBe('plan-req-1');
-    expect(persisted.prompts[0]!.input).toEqual({ plan: '# 执行计划\n1. 改代码', planFilePath: '/tmp/p.md' });
-  });
-
-  it('control_cancel_request 撤销与正常 reply 时同步更新磁盘（approve 写入 PLAN_APPROVED_NOTE）', async () => {
-    const ps = new PromptStore(dir);
-    const runner = new Runner({
-      sessionId: SID1,
-      cwd,
-      isNew: true,
-      config: PLAN_CFG,
-      claudePath,
-      extraEnv: () => ({ FAKE_LOG: logFile }),
-      promptStore: ps,
-      hooks: {
-        onEvent: () => {},
-        onStatus: () => {},
-        onSettings: () => {},
-        onTurnEnd: () => {},
-        onExit: () => {},
-      },
-    });
-    activeRunner = runner;
-
-    runner.send('HOLD_TURN', PLAN_CFG);
-    await vi.waitFor(() => {
-      expect(readLogKind(logFile, 'USER')).toHaveLength(1);
-    }, { timeout: 5000 });
-
-    // 1. 收到问答并被 CLI 撤销 -> 磁盘清空删文件
-    runner.handleMessage({
-      type: 'control_request',
-      request_id: 'q-cancel',
-      request: {
-        subtype: 'can_use_tool',
-        tool_name: 'AskUserQuestion',
-        tool_use_id: 'tu_q1',
-        input: { questions: [{ question: '方向？', options: [{ label: '左' }] }] },
-      },
-    });
-    expect(ps.read(SID1).prompts.map((p) => p.id)).toEqual(['q-cancel']);
-    runner.handleMessage({ type: 'control_cancel_request', request_id: 'q-cancel' });
-    expect(fs.existsSync(ps.filePath(SID1))).toBe(false);
-
-    // 2. 收到计划并批准 -> prompt 从磁盘删除，PLAN_APPROVED_NOTE 写入磁盘 notes
-    runner.handleMessage({
-      type: 'control_request',
-      request_id: 'p-approve',
-      request: {
-        subtype: 'can_use_tool',
-        tool_name: 'ExitPlanMode',
-        tool_use_id: 'tu_p2',
-        input: { plan: '# 计划二' },
-      },
-    });
-    expect(runner.reply('p-approve', { kind: 'approve' })).toBe(true);
-    expect(ps.read(SID1)).toEqual({
-      prompts: [],
-      notes: [PLAN_APPROVED_NOTE],
-    });
-  });
-
-  it('P5：重启后磁盘残留的 pendingNotes 在下一次发消息时注入一次，注入后删除磁盘文件', async () => {
-    const ps = new PromptStore(dir);
-    // 模拟上次批准计划后立即重启，磁盘残留 PLAN_APPROVED_NOTE
-    ps.addNote(SID1, PLAN_APPROVED_NOTE);
-    expect(fs.existsSync(ps.filePath(SID1))).toBe(true);
-
-    const runner = new Runner({
-      sessionId: SID1,
-      cwd,
-      isNew: false,
-      config: { model: 'opus', effort: 'high', permissionMode: 'auto' },
-      claudePath,
-      extraEnv: () => ({ FAKE_LOG: logFile }),
-      promptStore: ps,
-      hooks: {
-        onEvent: () => {},
-        onStatus: () => {},
-        onSettings: () => {},
-        onTurnEnd: () => {},
-        onExit: () => {},
-      },
-    });
-    activeRunner = runner;
-
-    // 第一次发消息：CLI 触发 UserPromptSubmit hook，应注入 PLAN_APPROVED_NOTE 并删除磁盘文件
-    runner.send('继续执行', { model: 'opus', effort: 'high', permissionMode: 'auto' });
-    await vi.waitFor(() => {
-      const resps = readLogKind<{ request_id: string; response: { hookSpecificOutput?: { additionalContext?: string } } }>(logFile, 'CRESP');
-      expect(resps.some((r) => r.request_id === 'hook-prompt-1')).toBe(true);
-    }, { timeout: 5000 });
-
-    const firstHook = readLogKind<{ request_id: string; response: { hookSpecificOutput?: { additionalContext?: string } } }>(logFile, 'CRESP')
-      .find((r) => r.request_id === 'hook-prompt-1');
-    expect(firstHook?.response.hookSpecificOutput?.additionalContext).toContain(PLAN_APPROVED_NOTE);
-    expect(fs.existsSync(ps.filePath(SID1))).toBe(false);
-
-    // 第二次发消息：不再重复注入 PLAN_APPROVED_NOTE
-    runner.send('第二步', { model: 'opus', effort: 'high', permissionMode: 'auto' });
-    await vi.waitFor(() => {
-      const resps = readLogKind<{ request_id: string }>(logFile, 'CRESP');
-      expect(resps.some((r) => r.request_id === 'hook-prompt-2')).toBe(true);
-    }, { timeout: 5000 });
-
-    const secondHook = readLogKind<{ request_id: string; response: { hookSpecificOutput?: { additionalContext?: string } } }>(logFile, 'CRESP')
-      .find((r) => r.request_id === 'hook-prompt-2');
-    expect(secondHook?.response.hookSpecificOutput?.additionalContext ?? '').not.toContain(PLAN_APPROVED_NOTE);
-  });
-});
-
 describe('Manager 重启恢复：快照带 stale、三条回应路径、P3 planHandoff、删除会话清理', () => {
   const stores = new TestStores();
   let dir = '';
   let cwd = '';
-  let logFile = '';
-  let claudePath = '';
 
   beforeEach(() => {
     dir = fs.mkdtempSync(path.join(os.tmpdir(), 'cosyee-pmgr-'));
     cwd = path.join(dir, 'ws');
     fs.mkdirSync(cwd, { recursive: true });
-    logFile = path.join(dir, 'cli.log');
-    claudePath = makeFakeCli(dir);
   });
 
   afterEach(async () => {
@@ -428,12 +137,14 @@ describe('Manager 重启恢复：快照带 stale、三条回应路径、P3 planH
     fs.rmSync(dir, { recursive: true, force: true });
   });
 
-  function createManager(opts: { useFakeCli?: boolean; configs?: Map<string, SessionConfig> } = {}) {
+  function createManager(opts: { configs?: Map<string, SessionConfig> } = {}) {
+    const host = fakeMainHost();
     const store = stores.track(new StateStore(path.join(dir, 'state.json')));
     const dots = new DotState(store);
     const configs = opts.configs ?? new Map<string, SessionConfig>([[SID1, { ...PLAN_CFG }]]);
     const bound: [string, string][] = [];
     const m = new Manager({
+      dual: host.dual,
       dots,
       sessions: {
         findCwd: async () => cwd,
@@ -448,9 +159,8 @@ describe('Manager 重启恢复：快照带 stale、三条回应路径、P3 planH
         prepare: () => {},
         bind: (id: string, acc: string) => { bound.push([id, acc]); },
       },
-      ...(opts.useFakeCli ? { claudePath, extraEnv: () => ({ FAKE_LOG: logFile }) } : {}),
     });
-    return { m, dots, configs, bound, promptStore: new PromptStore(dots.stateDir) };
+    return { m, host, dots, configs, bound, promptStore: new PromptStore(dots.stateDir) };
   }
 
   it('重启后订阅快照带 stale: true，且 waiting-user inflight 不自动续接', async () => {
@@ -500,7 +210,7 @@ describe('Manager 重启恢复：快照带 stale、三条回应路径、P3 planH
     await m.shutdown(200);
   });
 
-  it('stale 计划 approve：--resume 拉起、切 auto、发批准文案、附带一次 PLAN_APPROVED_NOTE、删盘并推送新 prompts', async () => {
+  it('stale 计划 approve：续接原会话、切 auto、发批准文案、附带一次 PLAN_APPROVED_NOTE、删盘并推送新 prompts', async () => {
     const store1 = stores.track(new StateStore(path.join(dir, 'state.json')));
     const dots1 = new DotState(store1);
     dots1.markInflight(SID1, cwd, 'waiting-user');
@@ -515,7 +225,7 @@ describe('Manager 重启恢复：快照带 stale、三条回应路径、P3 planH
     // 预先放一条相同的 PLAN_APPROVED_NOTE 验证不重复注入
     ps1.addNote(SID1, PLAN_APPROVED_NOTE);
 
-    const { m, configs, promptStore } = createManager({ useFakeCli: true });
+    const { m, host, configs, promptStore } = createManager();
     const msgs: ServerMsg[] = [];
     const client = { send: (msg: ServerMsg) => msgs.push(msg) };
     m.addClient(client);
@@ -541,28 +251,13 @@ describe('Manager 重启恢复：快照带 stale、三条回应路径、P3 planH
     const promptPush = msgs.find((x): x is Extract<ServerMsg, { t: 'prompts' }> => x.t === 'prompts');
     expect(promptPush?.items).toEqual([]);
 
-    // 验证 fake CLI 用 --resume 和 --permission-mode bypassPermissions 启动，收到批准文案，并经 hook 收到恰好一次 PLAN_APPROVED_NOTE
-    await vi.waitFor(() => {
-      const resps = readLogKind<{ request_id: string }>(logFile, 'CRESP');
-      expect(resps.some((r) => r.request_id === 'hook-prompt-1')).toBe(true);
-    }, { timeout: 5000 });
-
-    const argsList = readLogKind<string[]>(logFile, 'ARGS');
-    expect(argsList[0]).toContain('--resume');
-    expect(argsList[0]).toContain(SID1);
-    const pmIdx = argsList[0]!.indexOf('--permission-mode');
-    expect(argsList[0]![pmIdx + 1]).toBe('bypassPermissions');
-
-    const users = readLogKind<{ text: string }>(logFile, 'USER');
-    expect(users[0]!.text).toBe(STALE_PLAN_APPROVE_TEXT);
-    expect(users[0]!.text.toLowerCase()).not.toContain('cosyee');
-
-    const hookResp = readLogKind<{ request_id: string; response: { hookSpecificOutput?: { additionalContext?: string } } }>(logFile, 'CRESP')
-      .find((r) => r.request_id === 'hook-prompt-1');
-    const ctx = hookResp?.response.hookSpecificOutput?.additionalContext ?? '';
-    expect(ctx.split(PLAN_APPROVED_NOTE).length - 1).toBe(1);
-    // 消费后磁盘文件已删除
-    expect(fs.existsSync(promptStore.filePath(SID1))).toBe(false);
+    // 续接原会话并以 auto 发批准文案；批准说明只留一份，由新主会话随第一条消息带上（见 mainEngine.promptPersist.test）
+    await vi.waitFor(() => expect(host.last(SID1).sends).toHaveLength(1));
+    const runner = host.last(SID1);
+    expect(runner.context.nativeId).toBe(SID1);
+    expect(runner.sends[0]).toMatchObject({ text: STALE_PLAN_APPROVE_TEXT, config: { permissionMode: 'auto' } });
+    expect(runner.sends[0]!.text.toLowerCase()).not.toContain('cosyee');
+    expect(promptStore.read(SID1).notes).toEqual([PLAN_APPROVED_NOTE]);
 
     await m.shutdown(300);
   });

@@ -2246,8 +2246,6 @@ export interface ContextUsage {
   runningTools?: string[];
   /** 工具说明、来源标识（native / builtin / hosted / mcp:cosyee / mcp:<server>）及锁定原因 */
   toolCatalog?: Record<string, ToolCatalogEntry>;
-  /** 权限网关 / Hook / WS 失联、超时或未授信时的明确失效提示文案 */
-  toolGateAlert?: string;
   /** 单工具上下文 token 占用是否可获知（非 claude 引擎为 false） */
   toolTokensKnown?: boolean;
   /** 本会话仍在用修改前的工具 / 子代理设置（与全局当前设置不同） */

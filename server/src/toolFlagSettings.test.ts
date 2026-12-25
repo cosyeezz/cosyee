@@ -7,6 +7,7 @@ import { DotState } from './state.js';
 import { ToolProfiles } from './toolProfiles.js';
 import { StateStore } from './workspaces.js';
 import { TestStores } from '../test-setup/state-stores.js';
+import { testDual } from './engine/testing/testDual.js';
 
 // CodeBuddy 网关不支持服务端 WebSearch（只回一段伪装的 web_search 文本）：主会话要把它停用，
 // 普通 Anthropic 账号和委派后端不受影响。
@@ -31,6 +32,7 @@ describe('Manager.toolFlagSettings：CodeBuddy 网关主会话停用 WebSearch',
     const store = stores.track(new StateStore(path.join(dir, 'state.json')));
     const dots = new DotState(store);
     const m = new Manager({
+      dual: testDual(),
       dots,
       toolProfiles: new ToolProfiles(store.state, () => store.save()),
       accounts: {

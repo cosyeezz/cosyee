@@ -568,7 +568,6 @@ function createHarness(engine: NativeEngine, opts: { timings?: Partial<RunnerTim
   };
   const manager = new Manager({
     dual,
-    piV2: true,
     dots,
     stops,
     queues,

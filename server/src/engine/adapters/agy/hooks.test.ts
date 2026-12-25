@@ -1,5 +1,12 @@
-import { expect, it } from 'vitest';
-import { shapeInput } from './hooks.js';
+import { spawn } from 'node:child_process';
+import { randomUUID } from 'node:crypto';
+import { existsSync, mkdtempSync, rmSync } from 'node:fs';
+import { createServer } from 'node:http';
+import type { AddressInfo } from 'node:net';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
+import { expect, it, onTestFinished } from 'vitest';
+import { prepare, register, shapeInput } from './hooks.js';
 
 it('命令结果拆出退出码说明，正文单独截短', () => {
   expect(shapeInput('run_command', {}, 'Command exited with code 0.\n\nCommand output:\nrow 1\n', '')).toEqual({
@@ -27,4 +34,76 @@ it('出错或不是文字的结果不处理', () => {
   expect(shapeInput('read_file', {}, 'partial', 'no such file')).toBeUndefined();
   expect(shapeInput('read_file', {}, { a: 1 }, undefined)).toBeUndefined();
   expect(shapeInput('', {}, 'x', undefined)).toBeUndefined();
+});
+
+async function hookHome() {
+  const root = mkdtempSync(path.join(tmpdir(), 'cosyee-agy-hook-'));
+  onTestFinished(() => rmSync(root, { recursive: true, force: true }));
+  const home = path.join(root, 'a');
+  await prepare(home);
+  const run = (script: 'main' | 'tool-guard', input: unknown) => new Promise<unknown>((resolve, reject) => {
+    const child = spawn(process.execPath, [`cosyee-${script}.mjs`], { cwd: path.join(root, 'config'), windowsHide: true,
+      env: { SystemRoot: process.env.SystemRoot } });
+    let out = '';
+    child.stdout.on('data', chunk => { out += chunk; });
+    child.on('error', reject);
+    child.on('close', () => { try { resolve(JSON.parse(out)); } catch (e) { reject(e as Error); } });
+    child.stdin.end(typeof input === 'string' ? input : JSON.stringify(input));
+  });
+  return { root, home, run };
+}
+
+it('不是 Cosyee 开的会话一律放行；Cosyee 的会话连不上宿主时拒绝工具，其他事件不受影响', async () => {
+  const { home, run } = await hookHome();
+  const id = randomUUID();
+  const call = (hookEventName: string, conversationId = id) =>
+    run('main', { conversationId, hookEventName, toolCall: { name: 'run_command', args: {} } });
+  expect(await call('PreToolUse')).toEqual({});
+  expect(await run('main', '不是 JSON')).toEqual({});
+
+  let status = 200;
+  let reply: unknown = { decision: 'allow' };
+  const server = createServer((_req, res) => { res.statusCode = status; res.end(JSON.stringify(reply)); });
+  await new Promise<void>(done => server.listen(0, '127.0.0.1', done));
+  const url = `http://127.0.0.1:${(server.address() as AddressInfo).port}/${'a'.repeat(64)}`;
+  const denied = { decision: 'deny', reason: 'Cosyee permission gateway unavailable.' };
+  try {
+    await register(home, id, url, 'session');
+    expect(await call('PreToolUse')).toEqual({ decision: 'allow' });
+    reply = {};
+    expect(await call('PreToolUse')).toEqual(denied);
+    expect(await call('PostToolUse')).toEqual({});
+    status = 500;
+    expect(await call('PreToolUse')).toEqual(denied);
+    expect(await call('PreToolUse', randomUUID())).toEqual({});
+  } finally {
+    server.closeAllConnections();
+    await new Promise(done => server.close(done));
+  }
+  expect(await call('PreToolUse')).toEqual(denied);
+  expect(await call('PreInvocation')).toEqual({});
+});
+
+it('委派门禁：已登记的会话交给宿主判断，其余只放行默认工具', async () => {
+  const { home, run } = await hookHome();
+  const id = randomUUID();
+  const call = (name?: string, conversationId: string = randomUUID()) => run('tool-guard', { conversationId, toolCall: { name } });
+  expect(await call('read_file')).toEqual({ decision: 'allow' });
+  expect(await call('mcp_other_write')).toMatchObject({ decision: 'deny' });
+  expect(await call()).toMatchObject({ decision: 'deny' });
+  expect(await run('tool-guard', '不是 JSON')).toMatchObject({ decision: 'deny' });
+  await register(home, id, `http://127.0.0.1:1/${'b'.repeat(64)}`, 'session');
+  expect(await call('mcp_other_write', id)).toEqual({ decision: 'allow' });
+});
+
+it('会话登记被新的登记换掉后，旧的清理不误删', async () => {
+  const { root, home } = await hookHome();
+  const id = randomUUID();
+  const file = path.join(root, 'config', 'cosyee-main-hooks', id + '.json');
+  const first = await register(home, id, 'http://127.0.0.1:1/a', 'session');
+  const second = await register(home, id, 'http://127.0.0.1:2/b', 'session');
+  await first!();
+  expect(existsSync(file)).toBe(true);
+  await second!();
+  expect(existsSync(file)).toBe(false);
 });

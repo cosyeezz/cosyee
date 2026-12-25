@@ -40,7 +40,7 @@ it('Pi：扩展把工具声明带给宿主，计划模式只放行只读，拒�
     } });
     const exited: DriverProcess['exited'] = new Promise(resolve => child.once('close', (code, signal) => resolve({ code, signal })));
     return { child, pid: child.pid!, exited, async stop() { if (child.exitCode == null) child.kill(); await exited; } };
-  } }, { command: process.execPath, args: [fileURLToPath(new URL('../pi/fake-pi.mjs', import.meta.url))] });
+  } }, { command: process.execPath, args: [fileURLToPath(new URL('../testing/fake-pi.mjs', import.meta.url))] });
   onTestFinished(async () => { await driver.dispose(); f.cleanup(); });
 
   const spec = await f.spec();

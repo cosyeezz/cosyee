@@ -1,16 +1,21 @@
 import { spawn } from 'node:child_process';
+import { randomUUID } from 'node:crypto';
 import { mkdir, readFile, writeFile } from 'node:fs/promises';
+import { createServer } from 'node:net';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { createInterface } from 'node:readline';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { fault, type DriverEvent, type DriverProcess, type EngineDriver } from '../../contract.js';
 import { cosyeeTools, FakeCli, turn } from '../acp/fake.js';
 import { createPiAdapter } from './index.js';
 import { createPiDriver } from './driver.js';
+import { extension } from './extension.js';
 import { piCancelClose } from './cancelClose.js';
 
 let f: FakeCli;
 let driver: EngineDriver;
+let spawned: { args: readonly string[]; env: Record<string, string | undefined> }[] = [];
 const children: ReturnType<typeof spawn>[] = [];
 const emit = (event: DriverEvent) => f.events.push(event);
 const ended = (n = 1) => vi.waitFor(() => expect(f.events.filter(e => e.kind === 'turn.end')).toHaveLength(n), { interval: 5 });
@@ -19,15 +24,17 @@ const trace = async () => (await readFile(path.join(f.root, 'rpc.jsonl'), 'utf8'
 beforeEach(() => {
   f = new FakeCli('pi');
   children.length = 0;
+  spawned = [];
   // 原版 fake-pi 运行驱动刚生成的扩展。进程只读临时账号，且只终止本例启动的假进程。
   driver = createPiDriver({ ...f.ctx, spawn(command, args, o) {
     const child = spawn(command, args, { windowsHide: true, cwd: o?.cwd, env: {
       SystemRoot: process.env.SystemRoot, TEMP: f.root, TMP: f.root, HOME: f.root, USERPROFILE: f.root, ...o?.env,
     } });
     children.push(child);
+    spawned.push({ args, env: { ...o?.env } });
     const exited: DriverProcess['exited'] = new Promise(resolve => child.once('close', (code, signal) => resolve({ code, signal })));
     return { child, pid: child.pid!, exited, async stop() { if (child.exitCode == null) child.kill(); await exited; } };
-  } }, { command: process.execPath, args: [fileURLToPath(new URL('../../pi/fake-pi.mjs', import.meta.url))] });
+  } }, { command: process.execPath, args: [fileURLToPath(new URL('../../testing/fake-pi.mjs', import.meta.url))] });
 });
 afterEach(async () => { await driver.dispose(); f.cleanup(); });
 
@@ -132,6 +139,7 @@ it('每轮开始经宿主取一次压缩后纪要提醒，仅拼进下一轮普�
   const calls: unknown[] = [];
   let pending = ['【纪要】\n- 保留结论'];
   vi.spyOn(f.ctx.host, 'call').mockImplementation(async (op, _payload, o) => {
+    if (op === 'prepare') return null;
     calls.push([op, o?.sessionId]);
     if (op !== 'takeReminders') throw new Error('unexpected ' + op);
     const out = pending;
@@ -269,6 +277,7 @@ it('压缩回合与 ephemeral 回合不取提醒，提醒留给下一个普通�
   const calls: unknown[] = [];
   let pending = ['【纪要】\n- 留给下一轮'];
   vi.spyOn(f.ctx.host, 'call').mockImplementation(async (op, _payload, o) => {
+    if (op === 'prepare') return null;
     calls.push([op, o?.sessionId]);
     if (op !== 'takeReminders') throw new Error('unexpected ' + op);
     const out = pending;
@@ -549,4 +558,126 @@ it.each(['正常', '无回查工具', '宿主异常'])('Pi 大结果：%s，模�
   expect(frames).toContainEqual(expect.objectContaining({ type: 'user', message: expect.objectContaining({ content: [
     expect.objectContaining({ type: 'tool_result', tool_use_id: 'read1', content: [original, image] }),
   ] }) }));
+});
+
+it.each(['成功', '失败'])('启动进程前先请宿主补全模型能力，补全%s都照常启动', async result => {
+  const order: string[] = [];
+  vi.spyOn(f.ctx.host, 'call').mockImplementation(async op => {
+    if (op !== 'prepare') return null;
+    order.push('prepare:' + spawned.length);
+    if (result === '失败') throw new Error('network');
+    return null;
+  });
+  const s = await driver.start(await f.spec(), emit);
+  expect(order).toEqual(['prepare:0']);
+  expect(spawned).toHaveLength(1);
+  await s.prompt(turn('hello'));
+  await ended();
+});
+
+it('停用的自带工具在启动参数里排除，默认启用清单按会话类型去掉它们', async () => {
+  const launch = async (kind: 'chat' | 'delegate') => {
+    const spec = await f.spec();
+    spec.kind = kind;
+    spec.sessionId = kind;
+    spec.resources.tools = { disable: ['ls'] };
+    const s = await driver.start(spec, emit);
+    const { args, env } = spawned.at(-1)!;
+    await s.close();
+    return { exclude: args[args.indexOf('--exclude-tools') + 1].split(','), active: JSON.parse(env.COSYEE_PI_BOOT_ACTIVE_NATIVE!) };
+  };
+  const chat = await launch('chat');
+  expect(chat.exclude).toContain('ls');
+  expect(chat.active).toEqual(['read', 'bash', 'edit', 'write']);
+  const delegate = await launch('delegate');
+  expect(delegate.exclude).toContain('ls');
+  expect(delegate.active).toEqual(expect.arrayContaining(['read', 'grep', 'find', 'bash']));
+  expect(delegate.active).not.toContain('ls');
+});
+
+it('运行中停用工具立即拦住调用，已列出的工具清单不变', async () => {
+  const spec = await f.spec();
+  spec.resources.cosyeeTools = cosyeeTools;
+  const s = await driver.start(spec, emit);
+  const rpc = (s as unknown as { rpc: { request(type: string, params: object): Promise<any> } }).rpc;
+  const listed = () => rpc.request('test_state_tools', {});
+  const gate = (toolName: string) => rpc.request('test_gate', { toolName });
+  const before = await listed();
+  const name = 'EnterPlanMode';
+  expect(before.activeTools).toContain(name);
+  expect([await gate(name), await gate('ls')]).toEqual([{}, {}]);
+  const resources = { ...spec.resources, tools: { disable: ['mcp__cosyee__' + name, 'ls'] } };
+  expect((await s.configure({ resources })).tools).toEqual({ effective: 'next-start', enforced: true });
+  const block = { block: true, reason: '工具已禁用' };
+  expect([await gate(name), await gate('ls')]).toEqual([block, block]);
+  expect(await rpc.request('test_call_tool', { name })).toEqual({ ok: false, error: '工具未启用' });
+  expect(await listed()).toEqual(before);
+});
+
+it('发给模型的工具按固定顺序排列，各家请求格式都适用，缓存标记留在最后一个', async () => {
+  const file = path.join(f.root, 'extension.mjs');
+  await writeFile(file, extension);
+  const { reorderProviderPayload } = await import(/* @vite-ignore */ pathToFileURL(file).href);
+  const order = ['read', 'bash', 'mcp__cosyee__delegate', 'Skill'];
+  const names = ['other', 'Skill', 'delegate', 'BASH', 'read'];
+  const sorted = ['read', 'BASH', 'delegate', 'Skill', 'other'];
+  const cases: [(n: string) => object, (tools: object[]) => any, (p: any) => string[]][] = [
+    [name => ({ type: 'function', function: { name } }), tools => ({ tools }), p => p.tools.map((t: any) => t.function.name)],
+    [name => ({ name }), tools => ({ tools }), p => p.tools.map((t: any) => t.name)],
+    [name => ({ name }), t => ({ config: { tools: [{ functionDeclarations: t }] } }),
+      p => p.config.tools[0].functionDeclarations.map((t: any) => t.name)],
+    [name => ({ toolSpec: { name } }), tools => ({ toolConfig: { tools } }), p => p.toolConfig.tools.map((t: any) => t.toolSpec.name)],
+    [name => ({ name }), tools => ({ context: { tools } }), p => p.context.tools.map((t: any) => t.name)],
+  ];
+  for (const [make, wrap, read] of cases) {
+    const payload = wrap(names.map(make));
+    expect(read(reorderProviderPayload(payload, order))).toEqual(sorted);
+    const once = JSON.stringify(payload);
+    expect(JSON.stringify(reorderProviderPayload(payload, order))).toBe(once);
+  }
+  const cache_control = { type: 'ephemeral' };
+  const cached = reorderProviderPayload({ model: 'm', tools: [{ name: 'bash' }, { name: 'read', cache_control }] }, order);
+  expect(cached).toEqual({ model: 'm', tools: [{ name: 'read' }, { name: 'bash', cache_control }] });
+  expect(reorderProviderPayload({ tools: [{ name: 'b' }, { name: 'a' }] }, [])).toEqual({ tools: [{ name: 'b' }, { name: 'a' }] });
+});
+
+it.each([true, false])('不常用的工具只在能检索时才先不启用（tool_search=%s），检索后把实际启用的名单报给宿主', async search => {
+  const direct = 'mcp__cosyee__record_decision', deferred = 'mcp__cosyee__vault_get';
+  const file = path.join(f.root, 'extension.mjs');
+  await writeFile(file, extension);
+  const requests: { method: string; params: any }[] = [];
+  const pipe = process.platform === 'win32' ? '\\\\.\\pipe\\cosyee-ext-' + randomUUID() : path.join(f.root, 'ext.sock');
+  const server = createServer(socket => {
+    createInterface({ input: socket }).on('line', line => {
+      const { id, method, params } = JSON.parse(line);
+      requests.push({ method, params });
+      const result = method !== 'tools/list' ? {} : { tools: [direct, deferred].map(name => ({
+        name, description: name, inputSchema: { type: 'object' }, exposure: name === direct ? 'direct' : 'deferred' })) };
+      socket.write(JSON.stringify({ id, result }) + '\n');
+    });
+  });
+  await new Promise<void>(resolve => server.listen(pipe, resolve));
+  vi.stubEnv('COSYEE_PI_PIPE', pipe);
+  const registered = new Map(['read', ...(search ? ['tool_search'] : [])].map(name => [name, { name } as { name: string; exposure?: string }]));
+  let active = ['read'];
+  const hooks = new Map<string, (event?: object) => Promise<unknown>>();
+  try {
+    const { default: load } = await import(/* @vite-ignore */ pathToFileURL(file).href);
+    load({
+      on: (name: string, run: (event?: object) => Promise<unknown>) => hooks.set(name, run),
+      registerTool: (tool: { name: string }) => registered.set(tool.name, tool),
+      getAllTools: () => [...registered.values()], getActiveTools: () => active, setActiveTools: (names: string[]) => { active = names; },
+    });
+    await hooks.get('session_start')!();
+    expect([...active].sort()).toEqual([direct, 'read', search ? 'tool_search' : deferred].sort());
+    expect(registered.get(deferred)!.exposure).toBe(search ? 'deferred' : 'direct');
+    expect(requests.at(-1)).toMatchObject({ method: 'ready', params: { activeTools: active } });
+    active = [...active, deferred];
+    await hooks.get('tool_result')!({ toolName: 'tool_search', toolCallId: 't', content: [], isError: false });
+    expect(requests.at(-1)).toEqual({ method: 'activeTools', params: { names: active } });
+  } finally {
+    await hooks.get('session_shutdown')?.();
+    vi.unstubAllEnvs();
+    await new Promise<void>(resolve => server.close(() => resolve()));
+  }
 });

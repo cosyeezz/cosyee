@@ -1512,7 +1512,7 @@ describe('ContextPanel 工具/子代理生效方式（Part A）', () => {
     expect(onToolToggle).toHaveBeenCalledWith('EnterPlanMode', false);
   });
 
-  it('liveDisabled / bootTools / runningTools / toolGateAlert 正确呈现实时状态与 role="alert" 网关提示', () => {
+  it('liveDisabled / bootTools / runningTools 正确呈现实时状态', () => {
     const usage: ContextUsage = {
       ...mockContextUsage,
       toolTokensKnown: false,
@@ -1521,7 +1521,6 @@ describe('ContextPanel 工具/子代理生效方式（Part A）', () => {
       liveDisabled: ['EnterPlanMode'],
       bootTools: ['read_file', 'EnterPlanMode'],
       runningTools: ['read_file'],
-      toolGateAlert: '主会话 Hook 网关失联，已按 fail-closed 拦截',
       toolCatalog: {
         read_file: { source: 'builtin', lockedReason: 'essential', active: true },
         EnterPlanMode: { source: 'cosyee', active: false },
@@ -1539,9 +1538,6 @@ describe('ContextPanel 工具/子代理生效方式（Part A）', () => {
       />,
     );
     openFold(el, '工具');
-    const alert = el.querySelector('[role="alert"]');
-    expect(alert?.textContent).toContain('主会话 Hook 网关失联');
-
     const chip = (name: string) => el.querySelector<HTMLButtonElement>(`[data-tool="${name}"]`)!;
     expect(chip('EnterPlanMode').getAttribute('aria-label')).toContain('已停用，压缩后释放');
     expect(chip('mcp__cosyee__confirm_intent').getAttribute('aria-label')).toContain('待启用，压缩重建后加载');

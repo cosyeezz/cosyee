@@ -2,7 +2,6 @@ import { createAgentTools } from '../../delegate/phase3-tools.js';
 import { agentNames, type AgentPorts, type AgentScope } from '../../delegate/phase3-tools.contract.js';
 import { randomUUID } from 'node:crypto';
 import { canonicalCosyeeToolName, type EngineToolActivity, type MainEngineId, type SessionConfig } from '@cosyee/shared';
-import { cleanCompactFocus, precompactChecklist } from '../../claude/compactChecklist.js';
 import { isDelegateBackendId } from '@cosyee/shared';
 import type { RunnerInit } from '../../claude/runnerTypes.js';
 import { SEARCH_TOOL_SPEC, type ToolResults } from '../../toolResults/index.js';
@@ -32,7 +31,7 @@ export interface AppToolContext {
   onPromptMode?(mode: string | undefined): void;
   deny?(): readonly string[];
   intent?(text: string, toolUseId: string | undefined, signal: AbortSignal): ReturnType<SessionCards['intent']>;
-  requestCompaction?(focus: string): void;
+  requestCompaction?(focus: string): string | undefined;
 }
 
 const oldAgentNames = new Set(['delegate','delegate_send','delegate_stop','delegate_result','delegate_agents','session_send']);
@@ -359,19 +358,14 @@ export function createAppTools(options: AppToolOptions = {}) {
       case 'record_decision':
         return init.decisions?.record_decision(call) ?? decision(init, args);
       case 'request_compaction': {
-        if (init.decisions && c.requestCompaction) {
-          const result = init.decisions.request_compaction(call);
-          // 首次调用就登记：模型整理完忘了再调一次也会压缩，再调时只更新接力重点。
-          c.requestCompaction(init.decisions.takeCompactRequest(sessionId) ?? '');
-          return result;
-        }
-        const focus = typeof args.focus === 'string' ? cleanCompactFocus(args.focus) : '';
-        if (init.compression) return text(init.compression.request(focus));
-        if (!init.advisor) break;
-        init.advisor.request(focus);
-        if (entry.checklist) return text('Compaction scheduled. End your turn now with a one-line status.');
-        entry.checklist = true;
-        return text(`${precompactChecklist(init.decisionStore?.list(sessionId) ?? [])}\n\n完成后以一行状态结束本轮。`);
+        if (!init.decisions || !c.requestCompaction) break;
+        const result = init.decisions.request_compaction(call);
+        // 首次调用就登记：模型整理完忘了再调一次也会压缩，再调时只更新接力重点。
+        const blocked = c.requestCompaction(init.decisions.takeCompactRequest(sessionId) ?? '');
+        if (!blocked) return result;
+        // 没压成，下次请求仍要先给整理清单。
+        init.decisions.resetCycle(sessionId);
+        return text(blocked, true);
       }
       case 'vault_save': case 'vault_get': case 'vault_search': case 'vault_request_secret':
         if (init.vaultDeps) return vaultCall(init.vaultDeps, call, signal, op);

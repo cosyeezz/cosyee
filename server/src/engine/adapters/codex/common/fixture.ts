@@ -20,14 +20,14 @@ export function message(text: string): DriverMessage {
   return { messageId: text, source: 'user', content: [{ type: 'text', text }] };
 }
 
-export async function fixture(type: Family, limits: Limits = {}, agyOptions: Pick<AgyOptions, 'autoCompactThreshold' | 'autoCompact'> = {}) {
+export async function fixture(type: Family, limits: Limits = {}, agyOptions: Pick<AgyOptions, 'autoCompactThreshold' | 'autoCompact' | 'retryMs'> = {}) {
   const cwd = await mkdtemp(path.join(tmpdir(), 'engine-c-'));
   const home = path.join(cwd, 'a');
   await mkdir(home);
   const events: DriverEvent[] = [];
   const processes = new Set<number>();
   const cli = type === 'codex'
-    ? new URL('../../../codex/fake-app-server.mjs', import.meta.url)
+    ? new URL('../../../testing/fake-app-server.mjs', import.meta.url)
     : new URL('../../agy/fake.mjs', import.meta.url);
   const ctx: DriverContext = {
     workDir: cwd, machine: 'local', platform: process.platform, log() {},

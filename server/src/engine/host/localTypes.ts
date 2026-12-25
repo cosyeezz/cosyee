@@ -23,8 +23,12 @@ export interface LocalDualContext {
   onNativeId(id: string): void;
   /** 引擎自己压缩后，钩子来取要带回的内容 */
   compactContext?(): string | null;
+  /** 正在排空时返回拒绝新工具的理由 */
+  toolGate?(): string | null;
+  /** 每批工具执行完后要附带的提醒 */
+  toolBatch?(calls: { name: string; input: unknown }[]): string | null;
   /** 模型请求压缩，本轮结束后执行 */
-  requestCompaction?(focus: string): void;
+  requestCompaction?(focus: string): string | undefined;
 }
 export interface LocalDualOptions {
   accounts: Pick<Accounts, 'listAsync' | 'dirFor' | 'activeId' | 'subagentClaudeId' | 'sessionAccountState' | 'resolveApi'>;

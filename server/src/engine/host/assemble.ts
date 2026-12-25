@@ -31,6 +31,7 @@ import type { Session } from '../runtime/session.js';
 import type { RecordData } from '../runtime/store.js';
 import { nativeEvidence, nativeFile } from '../runtime/nativeEvidence.js';
 import { SEARCH_TOOL } from '../../toolResults/recall.js';
+import { rtkRewrite } from '../../toolkit/rtk.js';
 import { legacyDelegate } from './delegateBackend.js';
 import { localSpawn } from './localProcess.js';
 import { resolveSpawnDirect, withoutDirectScope } from './directScope.js';
@@ -152,7 +153,15 @@ export function createLocalDualRuntime(o: LocalDualOptions): LocalDualRuntime {
     },
     placement: () => registry.placement,
     // 到线整理由压缩流程发起，压缩前不再拦截。
-    compactContext: async ({ sessionId, phase }) => phase === 'after' ? claims.get(sessionId)?.compactContext?.() ?? null : null,
+    compactContext: async ({ sessionId, phase }) => phase === 'after' ? owners.get(sessionId)?.context.compactContext?.() ?? null : null,
+    toolGate: sessionId => owners.get(sessionId)?.context.toolGate?.() ?? null,
+    toolBatch: (sessionId, calls) => owners.get(sessionId)?.context.toolBatch?.(calls) ?? null,
+    async rewriteCommand(sessionId, input) {
+      // 托管的 rtk 装在宿主机，虚拟机里没有
+      const init = routing?.sandbox ? undefined : owners.get(sessionId)?.context.init;
+      const bin = init?.rtkBin?.();
+      return bin ? rtkRewrite(bin, input, { cwd: init!.cwd }) : null;
+    },
     async bindBridge({ claude, upstream }) {
       // 桥接服务在本机，会绕过账号的节点
       if (routing?.sandbox) throw fault('ACCOUNT_UNAVAILABLE', '桥接账号不能在虚拟机里使用');

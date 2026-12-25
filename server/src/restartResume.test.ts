@@ -13,6 +13,7 @@ import { DotState } from './state.js';
 import { StopStore } from './stops.js';
 import { StateStore } from './workspaces.js';
 import { TestStores } from '../test-setup/state-stores.js';
+import { fakeMainHost } from './engine/testing/fakeMain.js';
 
 const stores = new TestStores();
 
@@ -190,6 +191,7 @@ describe('Manager.recoverInterrupted 主会话自动续接', () => {
     const engineAccount = vi.fn();
     const build = vi.spyOn(Manager.prototype as any, 'buildRunner');
     const m = new Manager({
+      dual: fakeMainHost().dual,
       store, dots, stops, queues, engines: new SessionEngines(file), sessions: new Sessions(dots),
       configs: { get: () => CFG, set: vi.fn() }, accounts: { resolve } as never, engineAccount, retryPollMs: 0,
     });
@@ -234,6 +236,7 @@ describe('Manager.recoverInterrupted 主会话自动续接', () => {
 
     const t0 = Date.now();
     const m2 = new Manager({
+      dual: fakeMainHost().dual,
       dots: dots2,
       sessions: { findCwd: async () => null } as any,
       stops: stops2,
@@ -305,6 +308,7 @@ describe('Manager.recoverInterrupted 主会话自动续接', () => {
 
     const store2 = stores.track(new StateStore(stateFile));
     const m2 = new Manager({
+      dual: fakeMainHost().dual,
       dots: new DotState(store2),
       sessions: { findCwd: async () => null } as any,
       configs: {
@@ -355,6 +359,7 @@ describe('Manager.recoverInterrupted 主会话自动续接', () => {
     const dots2 = new DotState(store2);
     const stops2 = new StopStore(store2, { now: () => T_BOOT });
     const m2 = new Manager({
+      dual: fakeMainHost().dual,
       dots: dots2,
       sessions: { findCwd: async () => null } as any,
       stops: stops2,
@@ -405,6 +410,7 @@ describe('Manager.recoverInterrupted 主会话自动续接', () => {
 
     const store2 = stores.track(new StateStore(stateFile));
     const m2 = new Manager({
+      dual: fakeMainHost().dual,
       dots: new DotState(store2),
       sessions: { findCwd: async () => null } as any,
       configs: {
@@ -488,6 +494,7 @@ describe('幽灵会话：启动对账与发消息回退 --session-id', () => {
     const sessions = new Sessions(dots);
 
     const m = new Manager({
+      dual: fakeMainHost().dual,
       dots,
       sessions,
       stops,
@@ -525,37 +532,21 @@ describe('幽灵会话：启动对账与发消息回退 --session-id', () => {
     await m.shutdown(100);
   });
 
-  it('createRunner 在 jsonl 不存在时用 --session-id，落在主目录或额外账号目录下时用 --resume', async () => {
+  it('jsonl 不存在时按新会话启动，落在额外账号目录下时按原会话续接', async () => {
     const ws = path.join(dir, 'ws');
     const altAccountDir = path.join(dir, 'alt-account');
     fs.mkdirSync(ws, { recursive: true });
     fs.mkdirSync(altAccountDir, { recursive: true });
 
-    const logFile = path.join(dir, 'spawns.log');
-    const js = path.join(dir, 'fake.cjs');
-    fs.writeFileSync(
-      js,
-      `const fs = require('fs');\n` +
-        `fs.appendFileSync(${JSON.stringify(logFile)}, JSON.stringify(process.argv.slice(2)) + '\\n');\n` +
-        `process.exit(1);\n`,
-    );
-    let claudePath: string;
-    if (process.platform === 'win32') {
-      claudePath = path.join(dir, 'fake.cmd');
-      fs.writeFileSync(claudePath, `@"${process.execPath}" "${js}" %*\r\n`);
-    } else {
-      claudePath = path.join(dir, 'fake.sh');
-      fs.writeFileSync(claudePath, `#!/bin/sh\nexec "${process.execPath}" "${js}" "$@"\n`, { mode: 0o755 });
-    }
-
+    const host = fakeMainHost();
     const store = stores.track(new StateStore(path.join(dir, 'state.json')));
     const dots = new DotState(store);
     const sessions = new Sessions(dots);
     const m = new Manager({
+      dual: host.dual,
       dots,
       sessions,
       store,
-      claudePath,
       accounts: {
         resolve: (id: string) => (id === SID2 ? { id: 'alt', dir: altAccountDir } : { id: 'default', dir: null }),
         prepare: () => {},
@@ -569,32 +560,20 @@ describe('幽灵会话：启动对账与发消息回退 --session-id', () => {
       retryPollMs: 0,
     });
 
-    const waitSpawns = async (count: number) => {
-      const deadline = Date.now() + 5000;
-      while (Date.now() < deadline) {
-        if (fs.existsSync(logFile)) {
-          const lines = fs.readFileSync(logFile, 'utf8').trim().split('\n').filter(Boolean);
-          if (lines.length >= count) return lines.map((l) => JSON.parse(l) as string[]);
-        }
-        await new Promise((r) => setTimeout(r, 20));
-      }
-      throw new Error(`timeout waiting for ${count} spawns`);
-    };
-
     const client = { send: () => {} };
 
-    // SID1 无 jsonl，即使 isNew=false 也应 --session-id
+    // SID1 无 jsonl，即使 isNew=false 也按新会话启动
     m.handle(client, { t: 'send', id: '00000000-0000-4000-8000-000000000001', sessionId: SID1, cwd: ws, text: 'hi', isNew: false, config: CFG });
-    let spawns = await waitSpawns(1);
-    expect(spawns[0]).toContain('--session-id');
-    expect(spawns[0]).not.toContain('--resume');
+    await vi.waitFor(() => expect(host.runners).toHaveLength(1));
+    expect(host.last(SID1).init.isNew).toBe(true);
+    expect(host.last(SID1).context.nativeId).toBeUndefined();
 
-    // SID2 jsonl 在额外账号目录下，应 --resume
+    // SID2 jsonl 在额外账号目录下，续接原会话
     writeJsonl(altAccountDir, ws, SID2);
     m.handle(client, { t: 'send', id: '00000000-0000-4000-8000-000000000002', sessionId: SID2, cwd: ws, text: 'hi', isNew: false, config: CFG });
-    spawns = await waitSpawns(2);
-    expect(spawns[1]).toContain('--resume');
-    expect(spawns[1]).not.toContain('--session-id');
+    await vi.waitFor(() => expect(host.runners).toHaveLength(2));
+    expect(host.last(SID2).init.isNew).toBe(false);
+    expect(host.last(SID2).context.nativeId).toBe(SID2);
 
     await m.shutdown(100);
   });

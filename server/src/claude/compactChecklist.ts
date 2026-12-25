@@ -1,13 +1,6 @@
 // 统一的压缩前清单文本与 focus 清洗。
-// 所有压缩入口（request_compaction、手动 /compact、发送前压缩、CC PreCompact 拦截）共用同一份清单。
+// 所有压缩入口（request_compaction、手动 /compact、到线整理）共用同一份清单。
 import { COMPACT_CHECK_PREFIX, type Decision } from '@cosyee/shared';
-import type { DelegateJobs } from '../delegate/jobs.js';
-
-export function compactDelegates(jobs?: Pick<DelegateJobs, 'list'> | null): string[] {
-  return (jobs?.list?.() ?? [])
-    .filter(j => j.state === 'running' || j.state === 'resuming')
-    .map(j => `conversation_id ${j.conversationId}${j.description ? `, ${j.description}` : ''}`);
-}
 
 /** 生成压缩前清单文本 */
 export function precompactChecklist(items: readonly Decision[], tasks: readonly string[] = []): string {

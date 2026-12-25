@@ -1,4 +1,5 @@
 import type { PiAccounts } from '../../accounts/pi.js';
+import { ensurePiCustomCapabilities } from '../../accounts/pi-status.js';
 import { resolvePiInfo } from '../../delegate/pi.js';
 import { createPiAdapter } from '../adapters/pi/index.js';
 import { hasPiHistory } from '../adapters/acp/migrate.js';
@@ -12,7 +13,7 @@ function locate() {
 }
 
 export function piPlacement(machine: string, source: () => PiAccounts | null,
-  install: () => Promise<GuestInstall>) {
+  install: () => Promise<GuestInstall>, blocked?: (id: string) => unknown) {
   const listeners = new Set<() => void>();
   function eligible(accounts: PiAccounts, snapshot: ReturnType<PiAccounts['list']>,
     entry: ReturnType<PiAccounts['list']>['list'][number]) {
@@ -40,6 +41,11 @@ export function piPlacement(machine: string, source: () => PiAccounts | null,
       const home = row && current(row.accountId)?.dir;
       if (!home || !await hasPiHistory(home, id)) return null;
       return { kind: row.kind, accountId: row.accountId, cwd: row.cwd, native: { kind: 'uuid', id } };
+    },
+    async prepare(id) {
+      // 这次请求从本机发出，绑了节点的账号不能走
+      const dir = current(id)?.dir;
+      if (dir && !blocked?.(id)) await ensurePiCustomCapabilities(dir);
     },
     watchAccounts(cb) { listeners.add(cb); return () => { listeners.delete(cb); }; },
     async accounts() {

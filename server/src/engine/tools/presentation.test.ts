@@ -1,5 +1,6 @@
-import { expect, it } from 'vitest';
+import { describe, expect, it } from 'vitest';
 import type { ContextUsage, EngineToolSnapshot, EngineToolStatus } from '@cosyee/shared';
+import { engineToolLoad } from '../kit/catalog.js';
 import { claudeSdk } from './hosted.js';
 import { presentHostTools, presentSessionPolicy } from './presentation.js';
 
@@ -104,4 +105,23 @@ it('preserves the saved off switch and normalizes only the managed names in an o
   expect(state.runningTools).toEqual([off.id]);
   expect(state.tools).not.toContain(off.id);
   expect(state.toolTokensKnown).toBe(false);
+});
+
+describe('引擎加载策略', () => {
+  const aux = 'mcp__cosyee__delegate_agents';
+  it('Agy 区分常驻核心、按需桥和未收录工具', () => {
+    expect(engineToolLoad('agy', ['EnterPlanMode', aux, 'WebFetch'])).toEqual({
+      EnterPlanMode: { load: 'resident' }, [aux]: { load: 'deferred' }, WebFetch: { load: 'unknown' },
+    });
+  });
+  it('Pi 根据搜索入口和当前激活集区分加载、待发现和兼容回退', () => {
+    const classify = (active: string[]) => engineToolLoad('pi', [aux], { active })[aux];
+    expect(classify(['tool_search'])).toEqual({ load: 'deferred' });
+    expect(classify(['tool_search', aux])).toEqual({ load: 'deferred', loaded: true });
+    expect(classify(['read', aux])).toEqual({ load: 'resident' });
+  });
+  it('Codex 缺少模型策略时不继承 CC 静态表', () => {
+    expect(engineToolLoad('codex', ['Skill']).Skill?.load).toBe('unknown');
+    expect(engineToolLoad('codex', ['Skill'], { codexMcp: 'deferred' }).Skill).toEqual({ load: 'deferred' });
+  });
 });

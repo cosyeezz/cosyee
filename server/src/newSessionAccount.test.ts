@@ -8,6 +8,7 @@ import { DotState } from './state.js';
 import { StateStore } from './workspaces.js';
 import { stubFixtureHome } from '../test-setup/fixture-home.js';
 import { TestStores } from '../test-setup/state-stores.js';
+import { testDual } from './engine/testing/testDual.js';
 
 const SID = '22222222-2222-4222-8222-222222222222';
 const CONFIG = { model: 'opus', effort: 'high' } as const;
@@ -42,6 +43,7 @@ describe('新会话首条消息指定执行账号', () => {
     const started: [string, unknown][] = [];
     const bound = new Map<string, string>();
     const m = new Manager({
+      dual: testDual(),
       dots: new DotState(store),
       delegateBackends: {},
       onNewSessionStart: (acc: string, cfg: unknown) => started.push([acc, cfg]),

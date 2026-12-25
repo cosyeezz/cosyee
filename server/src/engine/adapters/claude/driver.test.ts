@@ -169,6 +169,85 @@ it('Claude 回收经运行时进入 MainSession，关闭不产生停止记录', 
   }
 });
 
+it('限流帧后跟错误结果：主会话停下并带重置时间，不算完成', async () => {
+  vi.stubEnv('COSYEE_CLAUDE', 'fake-claude');
+  const adapter = createClaudeAdapter({
+    machine: 'local', baseHome: root, version: async () => '2.1.351',
+    accounts: {
+      listAsync: async () => ({ list: [{ id: 'one', label: 'one', name: null, plan: null, loggedIn: true,
+        disabled: false, isDefault: true, active: true }] }),
+      dirFor: () => null, activeId: () => 'one', subagentClaudeId: () => 'one',
+      sessionAccountState: () => ({ id: 'one', missing: false }),
+    },
+  });
+  const registry = createHostTestRegistry([adapter], { machine: 'local', workRoot: root, spawn: cli.spawn });
+  const sessions = new MainSessions(registry, () => ({}));
+  try {
+    const main = await sessions.open({ type: adapter.type, cwd: root, sessionId: spec.sessionId });
+    const resetsAt = Math.floor(Date.now() / 1000) + 3600;
+    cli.scripts.push([{ kind: 'gate', id: 'hold' }]);
+    await main.send(message('开始'));
+    await vi.waitFor(() => expect(cli.requests).toHaveLength(1));
+    cli.processes.at(-1)!.send({ type: 'rate_limit_event', rate_limit_info: { status: 'rejected', resetsAt } });
+    cli.processes.at(-1)!.send({ type: 'result', subtype: 'error_during_execution', is_error: true,
+      result: "You've hit your 5-hour limit · resets 9pm" });
+    await vi.waitFor(() => expect(main.stop).toBeTruthy());
+    expect(main.stop).toMatchObject({ kind: 'rate_limit', state: 'waiting', resetsAt });
+    expect(main.state.lastTurn?.outcome).toBe('error');
+  } finally {
+    cli.wait('hold').release();
+    await sessions.dispose();
+    await registry.dispose();
+  }
+});
+
+it('启动时只要求显示思考摘要，不改思考预算；旧版命令行拒绝时照常工作', async () => {
+  cli.answers.set_max_thinking_tokens = null;
+  const session = await start();
+  const sent = cli.processes[0].stdin.filter(f => f.request?.subtype === 'set_max_thinking_tokens');
+  expect(sent.map(f => f.request)).toEqual([{ subtype: 'set_max_thinking_tokens', thinking_display: 'summarized' }]);
+  cli.scripts.push([{ kind: 'text', text: '好' }]);
+  await session.prompt(prompt());
+  await wait('turn.end');
+  expect(order()).toEqual(['turn.start', 'ok']);
+});
+
+it('进程退出后控制请求直接失败', async () => {
+  spec.native = { kind: 'claude', id: spec.sessionId };
+  const session = await start();
+  await session.close();
+  await expect(session.rewind!({ anchor: crypto.randomUUID(), dropTurns: 1 })).rejects.toMatchObject({ code: 'SESSION_CLOSED' });
+});
+
+it('命令行答复没撤回时，消息留在待消费里并照常送达', async () => {
+  const session = await start();
+  cli.scripts.push([{ kind: 'gate', id: 'hold' }]);
+  await session.prompt(prompt());
+  const extra = message('撤不回');
+  await session.steer!(extra);
+  cli.answers.cancel_async_message = { cancelled: false };
+  expect(await session.retract!(extra.messageId)).toBe(false);
+  await wait('steer.consumed');
+  cli.wait('hold').release();
+  await wait('turn.end');
+  expect(cli.requests[0].messages.map(m => m.messageId)).toContain(extra.messageId);
+});
+
+it('回退只在执行中要求中断，命令行没回退时报错', async () => {
+  const session = await start();
+  const rewinds = () => cli.processes[0].stdin.filter(f => f.request?.subtype === 'rewind_conversation').map(f => f.request);
+  const anchor = crypto.randomUUID();
+  cli.scripts.push([{ kind: 'gate', id: 'hold' }]);
+  await session.prompt(prompt());
+  await session.rewind!({ anchor, dropTurns: 1 });
+  cli.wait('hold').release();
+  await wait('turn.end');
+  cli.answers.rewind_conversation = { rewound: false, error: 'target not found', reason: 'target_not_found' };
+  await expect(session.rewind!({ anchor, dropTurns: 1 })).rejects.toThrow('未确认回退');
+  expect(rewinds()).toEqual([true, false].map(interrupt_if_running =>
+    ({ subtype: 'rewind_conversation', target_message_uuid: anchor, interrupt_if_running })));
+});
+
 it('探测版本、模型、额度、工具不发模型请求，临时进程全部释放', async () => {
   expect(await driver.probe()).toMatchObject({ available: true, cliVersion: '2.1.351' });
   expect(await driver.models(spec.account)).toMatchObject([{ id: 'sonnet' }, { id: 'opus' }]);

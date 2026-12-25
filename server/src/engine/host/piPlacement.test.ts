@@ -8,15 +8,19 @@ import { piPlacement } from './piPlacement.js';
 const claimed = vi.hoisted(() => ({ row: null as null | { kind: 'delegate'; accountId: string; cwd: string } }));
 vi.mock('./delegateBackend.js', () => ({ legacyDelegate: () => claimed.row }));
 
+const ensure = vi.hoisted(() => vi.fn(async (_dir: string) => {}));
+vi.mock('../../accounts/pi-status.js', async original => ({
+  ...await original<typeof import('../../accounts/pi-status.js')>(), ensurePiCustomCapabilities: ensure }));
+
 vi.mock('../../delegate/pi.js', () => ({ resolvePiInfo: () => ({ rawPath: process.execPath }) }));
 
-function fixture() {
+function fixture(blocked?: (id: string) => unknown) {
   const row = { id: 'pi-a', label: 'Pi', loggedIn: true, disabled: false };
   const state = { installed: true, list: [row], login: null as null | { accountId: string; status: string } };
   const ref = { id: row.id, dir: process.cwd(), label: 'Pi' };
   const source = { list: () => state, loggedIn: () => true, accountFor: () => ref,
     isLoggingIn: () => state.login?.accountId === row.id };
-  const host = piPlacement('test', () => source as unknown as PiAccounts, async () => { throw Error('no guest'); });
+  const host = piPlacement('test', () => source as unknown as PiAccounts, async () => { throw Error('no guest'); }, blocked);
   return { row, state, ref, host };
 }
 
@@ -58,4 +62,16 @@ it('旧委派有历史文件才认领，没有就当作不存在', async () => {
     claimed.row = null;
     fs.rmSync(ref.dir, { recursive: true, force: true });
   }
+});
+
+it('启动前补全账号自定义模型能力；绑了节点或账号不可用时不从本机请求', async () => {
+  const call = (f: ReturnType<typeof fixture>, id = f.row.id) => f.host.piAdapter.hostCall!('prepare', {}, { accountId: id });
+  const f = fixture();
+  expect(await call(f)).toBeNull();
+  expect(ensure.mock.calls).toEqual([[f.ref.dir]]);
+  await call(f, 'other');
+  f.row.disabled = true;
+  await call(f);
+  await call(fixture(() => '已绑定节点'));
+  expect(ensure).toHaveBeenCalledOnce();
 });

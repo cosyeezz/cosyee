@@ -9,6 +9,8 @@ export function createPiAdapter(o: AdapterOptions & {
   legacySessions?: string;
   takeReminders?(accountId: string, sessionId: string): Promise<string[]> | string[];
   returnReminders?(accountId: string, sessionId: string): Promise<void> | void;
+  /** 启动进程前补全账号自定义接口的模型能力。失败不影响启动 */
+  prepare?(accountId: string): Promise<void>;
 }) {
   const pi = adapter('pi', 'Pi', ['compact', 'images', 'steer', 'rewind', 'fork', 'ask', 'plan', 'effort', 'login'],
     { ...o, quota: undefined }, (a, sandbox) => {
@@ -19,6 +21,10 @@ export function createPiAdapter(o: AdapterOptions & {
     }, async (ctx, cli) => createPiDriver(ctx, cli));
   const hostCall = pi.hostCall;
   pi.hostCall = async (op, payload, ctx) => {
+    if (op === 'prepare') {
+      await o.prepare?.(ctx.accountId);
+      return null;
+    }
     if (op === 'takeReminders') {
       if (!ctx.sessionId) throw fault('UNSUPPORTED', '不支持该宿主操作');
       return o.takeReminders?.(ctx.accountId, ctx.sessionId) ?? [];

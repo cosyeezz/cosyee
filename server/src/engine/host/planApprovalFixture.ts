@@ -63,8 +63,6 @@ export function planApprovalFixture(engine: 'codex' | 'pi' | 'agy') {
   return { ...f, starts, turns, switches, script: fake.script,
     boot(from?: string) {
       const h = host = f.boot(from);
-      // crashFixture 默认没开 Pi 新引擎，在创建任何 runner 之前启用。
-      if (engine === 'pi') Object.assign(h.manager, { piV2: true });
       if (!from) h.engines.set(SID, { engine, accountId: 'a' });
       return h;
     },

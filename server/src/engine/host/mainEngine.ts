@@ -1,19 +1,24 @@
 import { randomUUID } from 'node:crypto';
 import {
-  applyEngineEvent, AUTO_CONTINUE_TEXT, createEngineSessionState, type CompressionProgress, type ConfigureResult,
+  applyEngineEvent, AUTO_CONTINUE_TEXT, canonicalCosyeeToolName, createEngineSessionState, type CompressionProgress, type ConfigureResult,
   type ConfigureSession, type Effort, type EngineError, type EngineEvent, type EngineMessage, type EngineQueueItem,
-  type EngineSessionInfo, type EngineUsage, type PermissionMode, type PromptReply, type QueueItem,
+  type EngineSessionInfo, type PermissionMode, type PromptReply, type QueueItem,
   type MainEngineId, type RunStatus, type SessionConfig,
 } from '@cosyee/shared';
-import type { RunnerInit, TurnEndInfo } from '../../claude/runnerTypes.js';
+import { DRAIN_STOP_REASONS, type DrainReason, type RunnerInit, type TurnEndInfo } from '../../claude/runnerTypes.js';
 import { toPendingPrompt } from '../../claude/promptStore.js';
+import { SearchStreak } from '../../claude/searchStreak.js';
+import { DELEGATE_TOOL_NAME } from '../../delegate/mcp.js';
+import { searchStreakReminder } from '../../delegate/texts.js';
+import { enabledDelegateCoreAgents } from '../../systemPrompt/assemble.js';
+import { changeNotice, stateNote, type Announced } from '../../claude/notices.js';
 import { EngineFault, fault, isNotSent, type EngineSession } from '../contract.js';
 import { SessionCards } from '../consumers/cards.js';
 import { Compaction, type CompactionRecord } from '../consumers/compaction.js';
 import { Session } from '../runtime/session.js';
 import { ClaudeSession } from '../adapters/claude/session.js';
 import type { DeliveryChoice } from '../runtime/deliveryReceipts.js';
-import { acpCaps, claudeCaps, isAcpEngine, type MainEngine } from '../types.js';
+import { isAcpEngine, mainCaps, type MainEngine } from '../types.js';
 import { createSessionEvolveMonitor, type MainEvolveMonitor } from './evolveMonitor.js';
 import { CodexProjection } from './projection.js';
 
@@ -30,6 +35,14 @@ export interface StagedSend {
   isNew: boolean;
   args: Parameters<MainEngine['send']>;
 }
+export interface StartInputs {
+  /** 停用的工具，已去重排序 */
+  deny: string[];
+  /** 停用的子代理类型，已去重排序 */
+  agents: string[];
+  /** 拼进系统提示词的其余内容 */
+  prompt: string;
+}
 export interface V2MainOptions {
   stage?(id: string, send: StagedSend): boolean;
   engine: MainEngineId;
@@ -41,7 +54,6 @@ export interface V2MainOptions {
   onDelivery?(messageId: string): void;
   /** 会话已回退（含重启后补完的回退） */
   onRewound?(): void;
-  onMainUsage?(usage: EngineUsage, effort?: string): void;
   onSendFailed?(messageId: string, error: unknown): void;
   onContext?(usage: NonNullable<ReturnType<EngineSession['state']>['context']>): void;
   /** 引擎确认配置变更（模型/强度）后通知宿主同步持久化配置 */
@@ -52,6 +64,8 @@ export interface V2MainOptions {
   compactAllowed?(): boolean;
   /** 临时权限模式变化（仅同步界面展示，不改写会话保存配置） */
   onTemporaryMode?(permissionMode: PermissionMode): void;
+  /** 只在启动时读一次的内容。运行中改了再改回来，压缩后就不必重建 */
+  inputs?(): StartInputs;
   /** 可选覆盖 evolve 运行监控（缺省使用 init.evolve?.monitor） */
   monitor?: MainEvolveMonitor;
 }
@@ -75,9 +89,14 @@ export interface V2MainEngine extends MainEngine {
   /** 交接：排队消息暂扣，未答复的旧卡片撤掉。messageId 是整理指令，发送时不排在暂扣消息后面 */
   holdForHandoff(messageId?: string): Promise<void>;
   /** 模型调用了 request_compaction，工具已返回整理提示 */
-  requestCompaction(focus: string): void;
+  /** 不能压缩时返回原因 */
+  requestCompaction(focus: string): string | undefined;
   /** 引擎钩子来取压缩后要带回的内容。流程自己会带回时返回 null */
   compactContext(): string | null;
+  /** 正在排空时返回拒绝新工具的理由 */
+  toolGate(): string | null;
+  /** 每批工具执行完后要附带的提醒 */
+  toolBatch(calls: { name: string; input: unknown }[]): string | null;
   whenClosed(): Promise<void>;
 }
 
@@ -106,8 +125,8 @@ export function createV2MainEngine(options: V2MainOptions): V2MainEngine {
   const { init, engine, accountId } = options;
   const { hooks, sessionId, cwd, promptStore } = init;
   const acp = isAcpEngine(engine);
-  /** 这两家压缩时会重启进程，后台命令会跟着结束 */
-  const compactRestarts = engine === 'agy' ? 'Agy' : engine === 'dsh' ? 'DeepSeek Harness' : undefined;
+  /** 这几家压缩时会重启进程，后台命令会跟着结束 */
+  const compactRestarts = engine === 'agy' ? 'Agy' : engine === 'dsh' ? 'DeepSeek Harness' : engine === 'claude' ? 'Claude Code' : undefined;
   const evolveMonitor = createSessionEvolveMonitor({
     monitor: options.monitor ?? init.evolve?.monitor,
     sessionId,
@@ -138,8 +157,12 @@ export function createV2MainEngine(options: V2MainOptions): V2MainEngine {
     change(status, message);
   }
   let closing = false, exited = false, draining = false, holding = false, dirty = false;
+  /** 当前会话启动时的内容，和最近一次核对时的内容 */
+  let startInputs: StartInputs | undefined, seenInputs = '';
   let started = false, cancelled = 0, pending = 0, compactedAt = 0, liveChangedAt = 0;
   let liveDisabled: string[] = [];
+  /** 主代理连续自己查找、没有委派的轮次 */
+  const streak = new SearchStreak();
   let turn: unknown[] = [];
   let initFrame: Json | null = null;
   let chain = Promise.resolve();
@@ -172,12 +195,16 @@ export function createV2MainEngine(options: V2MainOptions): V2MainEngine {
   };
   const queue = () => state.queue.map(queueItem);
   const active = () => state.background.filter(t => t.state === 'running');
+  /** 有后台命令时说明为什么不能压缩。Claude 等结果的命令会拖住回合，轮到压缩时已经跑完，只看常驻的 */
+  const compactBlocked = () => compactRestarts && active().some(t => engine !== 'claude' || !t.awaited)
+    ? `压缩会重启 ${compactRestarts}，请先结束正在运行的后台命令` : undefined;
   const waiting = () => ({ delegates: init.delegateJobs?.list().filter(j => j.background &&
     (j.state === 'running' || j.state === 'resuming')).length ?? 0,
     awaited: active().filter(t => t.awaited).length, queued: state.queue.filter(q => !q.heldReason).length });
   const suspended = () => holding || draining || closing;
   /** 等着在安全点停下当前回合，交接用 */
   let stopping = false;
+  let drainReason: DrainReason = 'restart';
   let interrupting = false;
   /** 排空时在工具做完后停下的回合 */
   let drainStopped = false;
@@ -189,6 +216,15 @@ export function createV2MainEngine(options: V2MainOptions): V2MainEngine {
   const settled = () => !compaction.active && !state.turn && !state.queue.length && !list().length && !active().length
     && !waiting().delegates && state.compaction?.phase !== 'running';
   const canReset = () => !!session && !pending && !closing && status === 'idle' && settled();
+  /** 启动内容可能变了：和启动时一致就不用重建，和上次核对一致就不推迟重建 */
+  function checkInputs() {
+    if (!startInputs || !options.inputs) return;
+    const now = JSON.stringify(options.inputs());
+    if (now === seenInputs) return;
+    seenInputs = now;
+    dirty = now !== JSON.stringify(startInputs);
+    liveChangedAt = dirty ? Date.now() : 0;
+  }
   function arm() {
     clearTimeout(idle);
     if (!canReset()) return;
@@ -262,7 +298,20 @@ export function createV2MainEngine(options: V2MainOptions): V2MainEngine {
       reason: `[${error.code}] ${error.message}`, resetsAt: error.retryAt && Math.ceil(error.retryAt / 1000) });
   }
   const heldText = (item: EngineQueueItem) => queueItem(item).text;
-  /** 压缩后要带回的内容：纪要原文、接力重点、仍在跑的后台任务 */
+  /** 模型现在受到的限制。启动时就停用的工具要重建会话才能用，重建前仍算停用 */
+  function limits(): Announced | undefined {
+    const now = startInputs && options.inputs?.();
+    return now && { deny: [...new Set([...now.deny, ...startInputs!.deny])], disabledAgents: now.agents };
+  }
+  /** 启动后才停用的工具和子代理。系统提示词里没有，压缩后要再说一次 */
+  function limitNote() {
+    const now = limits();
+    if (!now) return '';
+    const added = now.deny.filter(name => !startInputs!.deny.includes(name));
+    return stateNote({ deny: added, disabledAgents: now.disabledAgents.filter(name => !startInputs!.agents.includes(name)) },
+      new Set(added)) ?? '';
+  }
+  /** 压缩后要带回的内容：纪要原文、接力重点、仍在跑的后台任务、启动后的工具限制 */
   function contextText(record?: CompactionRecord): string {
     const focus = [record?.focus, record?.userFocus].filter(Boolean).join('\n');
     const unread = engine === 'claude' ? init.delegateJobs?.unreadResultIds(sessionId) : undefined;
@@ -275,6 +324,7 @@ export function createV2MainEngine(options: V2MainOptions): V2MainEngine {
           .map(job => ({ id: job.conversationId, text: job.description })),
       ]),
       unread?.length ? `【未读委派结果】用 delegate_result 读取：\n${unread.map(id => `result_id ${id}`).join('\n')}` : '',
+      limitNote(),
     ].filter(Boolean).join('\n\n');
   }
   /** 把内容拼在正文前面。界面仍显示原文 */
@@ -328,7 +378,7 @@ export function createV2MainEngine(options: V2MainOptions): V2MainEngine {
     running: () => !!state.turn || (session instanceof Session && session.busy),
     steerable: () => !!state.turn && session instanceof Session && session.steerable,
     suspended,
-    allowed: () => !suspended() && (!compactRestarts || !active().length) && options.compactAllowed?.() !== false,
+    allowed: () => !suspended() && !compactBlocked() && options.compactAllowed?.() !== false,
     rotation: engine === 'agy' ? {
       current: () => session instanceof Session ? session.record.native?.id : undefined,
       completed: previous => agyRotationCompleted(previous, session instanceof Session ? session.record.native : undefined),
@@ -390,7 +440,7 @@ export function createV2MainEngine(options: V2MainOptions): V2MainEngine {
     }
     if (msg?.type === 'assistant' && !msg.parent_tool_use_id) {
       const usage = (msg.message as Json)?.usage;
-      if (usage && typeof usage === 'object') init.compression?.assistant(usage as Json);
+      if (usage && typeof usage === 'object') init.advisor?.observeAssistant(usage as Json);
     }
     if (msg?.type === 'cosyee_user' && typeof msg.id === 'string') {
       options.onDelivery?.(msg.id);
@@ -440,10 +490,6 @@ export function createV2MainEngine(options: V2MainOptions): V2MainEngine {
         break;
       case 'message': evolveMonitor.onEvent(event); frame(event.data); if ((event.data as Json | null)?.type !== 'stream_event') { stopAtBoundary(); suspendAtBoundary(event.data); } return;
       case 'usage':
-        if (engine !== 'claude') {
-          try { options.onMainUsage?.(event.data, state.settings.effort ?? undefined); }
-          catch { /* 账号查询或记账失败不能中断会话。 */ }
-        }
         return;
       case 'turn.start':
         turn = [];
@@ -596,7 +642,11 @@ export function createV2MainEngine(options: V2MainOptions): V2MainEngine {
   }
   function open() {
     if (!opening) {
-      opening = Promise.resolve().then(options.open).then(async s => {
+      opening = Promise.resolve().then(() => {
+        startInputs = options.inputs?.();
+        seenInputs = JSON.stringify(startInputs);
+        return options.open();
+      }).then(async s => {
         if (s.sessionId !== sessionId) throw fault('CONFLICT', '会话编号不匹配');
         const info = await s.info();
         if (info.account.accountId !== accountId || info.account.type !== engine || info.cwd !== cwd) {
@@ -784,6 +834,10 @@ export function createV2MainEngine(options: V2MainOptions): V2MainEngine {
     }
     if (!closing && status === 'starting') change(s.state().status === 'exited' ? 'idle' : s.state().status);
   }
+  function expand(text: string) {
+    try { return init.expandText?.(text) ?? text; }
+    catch (error) { report('展开消息', error); return text; }
+  }
   function submit(...[text, next, id = randomUUID(), mode = 'next', origin, source, auto]: Parameters<MainEngine['send']>): Promise<void> {
     config = { ...next };
     const seq = ++desiredSeq;
@@ -792,13 +846,18 @@ export function createV2MainEngine(options: V2MainOptions): V2MainEngine {
       if (cancelled !== token) throw fault('CANCELLED', '发送已中断');
       const compact = /^\/compact(?:\s+(.*))?$/s.exec(text);
       if (compact) {
-        if (compactRestarts && active().length) throw fault('CONFLICT', `压缩会重启 ${compactRestarts}，请先结束正在运行的后台命令`);
+        const blocked = compactBlocked();
+        if (blocked) throw fault('CONFLICT', blocked);
         if (!suspended()) await apply(s, next, seq);
         compaction.start('manual', compact[1]);
         return;
       }
       const prefix = notes;
-      const expanded = source === 'system' ? text : [...prefix, init.expandText?.(text) ?? text].join('\n');
+      // 停用或恢复工具后随下一条消息告诉模型，送达了才算说过
+      const now = source === 'system' || text.startsWith('/') ? undefined : limits();
+      const told = now && init.announced?.get();
+      const changed = now && told ? changeNotice(told, now, { wireTools: null }) : null;
+      const expanded = source === 'system' ? text : [...(changed ? [changed] : []), ...prefix, expand(text)].join('\n');
       const content: EngineMessage['content'] = [{ type: 'text', text: expanded }];
       if (engine === 'codex' && source !== 'system') {
         for (const [, path] of text.matchAll(/@"([^"\r\n]+\.(?:png|jpe?g|gif|webp))"/gi)) content.push({ type: 'image', path });
@@ -806,6 +865,8 @@ export function createV2MainEngine(options: V2MainOptions): V2MainEngine {
       let input: EngineMessage = { messageId: id, mode: mode === 'next' && !acp ? 'steer' : 'queue', source,
         content, meta: { origin, ...(auto && { auto: true }), ...(expanded !== text || content.length > 1 ? { displayText: text } : {}) } };
       const sent = () => {
+        streak.reset();
+        if (now) init.announced?.set(now);
         if (source === 'system' || !prefix.length) return;
         notes = notes.filter(n => !prefix.includes(n));
         for (const n of prefix) promptStore?.removeNote(sessionId, n);
@@ -842,12 +903,7 @@ export function createV2MainEngine(options: V2MainOptions): V2MainEngine {
   }
   const main: V2MainEngine = {
     engine, accountId, sessionId, cwd, pid: undefined,
-    caps: acp ? acpCaps : {
-      ...claudeCaps,
-      controlRequests: engine === 'claude'
-        ? ['get_context_usage', 'get_settings', 'rename_session', 'mcp_status', 'mcp_toggle', 'apply_flag_settings']
-        : ['get_context_usage', 'get_settings', 'rename_session'],
-    },
+    caps: mainCaps(engine),
     get status() { return status; }, get config() { return config; },
     get phase() {
       const p = state.phase;
@@ -943,7 +999,19 @@ export function createV2MainEngine(options: V2MainOptions): V2MainEngine {
       }, true);
     },
     startQuotaCompact: () => run('压缩', async s => { await apply(s, config); compaction.start('quota'); }, true),
-    requestCompaction: focus => compaction.request(focus),
+    requestCompaction(focus) {
+      const blocked = compactBlocked();
+      if (!blocked) compaction.request(focus);
+      return blocked;
+    },
+    toolGate: () => draining && !closing ? DRAIN_STOP_REASONS[drainReason] : null,
+    toolBatch(calls) {
+      const now = limits();
+      // 没有可用的调研角色或停用了委派时不提醒
+      if (!now || now.deny.includes(DELEGATE_TOOL_NAME) || !enabledDelegateCoreAgents(now.disabledAgents).size) return null;
+      const hit = streak.record(calls);
+      return hit && searchStreakReminder(hit.rounds, hit.calls);
+    },
     compactContext: () => (compaction.active || compaction.injecting ? null : contextText() || null),
     fork: messageId => run('分支', async s => {
       requireSettled();
@@ -1019,6 +1087,7 @@ export function createV2MainEngine(options: V2MainOptions): V2MainEngine {
     setHoldForRestart(enabled) { holding = enabled; if (compaction.active) compaction.recover(); else if (enabled && session) holdQueue(); },
     setDraining(enabled, reason) {
       draining = enabled;
+      drainReason = reason ?? 'restart';
       if (!enabled) forced = false;
       stopping = enabled && reason === 'handoff';
       if (compaction.active) compaction.recover();
@@ -1033,8 +1102,8 @@ export function createV2MainEngine(options: V2MainOptions): V2MainEngine {
         if (!compaction.active) await s.resumeQueue(guard(() => true));
       });
     },
-    reclaimStdinQueued: () => [], canReset,
-    markInputsChanged() { dirty = true; liveChangedAt = Date.now(); },
+    canReset,
+    markInputsChanged: checkInputs,
     get configPending() { return pendingConfig !== undefined; },
     setConfig(next) {
       config = { ...next };
@@ -1046,9 +1115,8 @@ export function createV2MainEngine(options: V2MainOptions): V2MainEngine {
       const result = await configure(s, { resources: { tools: { disable: deny } } });
       if (!result.fields.tools?.enforced && result.fields.tools?.effective !== 'now') throw fault('CONFLICT', '工具权限尚未生效');
       main.profileId = profileId;
-      liveDisabled = [...deny];
-      dirty = true;
-      liveChangedAt = Date.now();
+      liveDisabled = deny.filter(name => !startInputs?.deny.includes(canonicalCosyeeToolName(name)));
+      checkInputs();
     }),
     snapshot: () => ({ status, events: turn.slice() }),
     waitingDetail: include => include || main.awaitingBackground ? waiting() : null,
@@ -1099,7 +1167,13 @@ export function createV2MainEngine(options: V2MainOptions): V2MainEngine {
         }
         return { ...state.settings };
       }
-      if (subtype === 'rename_session' && typeof extra.title === 'string') { await configure(s, { title: extra.title }); return {}; }
+      if (subtype === 'rename_session' && typeof extra.title === 'string') {
+        await configure(s, { title: extra.title });
+        const live = s instanceof Session ? s.live : undefined;
+        // 命令行不认时抛错，由上层改为直接写进会话记录
+        if (live instanceof ClaudeSession) await live.rename(extra.title);
+        return {};
+      }
       throw fault('UNSUPPORTED', '未提供此控制能力');
     }),
     initInfo: () => run('初始化信息', async () => initFrame),

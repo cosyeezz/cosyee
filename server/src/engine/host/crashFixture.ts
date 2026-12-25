@@ -44,7 +44,8 @@ const readSettings = () => {
 let model = arg('--model') || 'sonnet', effort = arg('--effort') || 'low', ultra = !!readSettings()?.ultracode;
 if (id) {
   const settings = readSettings(), deny = settings?.permissions?.deny;
-  trace({ start: id, resume: argv.includes('--resume'), account: path.basename(process.env.CLAUDE_CONFIG_DIR), model: arg('--model') || '', mode: arg('--permission-mode'), appendPrompt: arg('--append-system-prompt') || '', disallowedTools: arg('--disallowedTools') || '', settingsDeny: Array.isArray(deny) ? deny : [], ultracode: settings && (settings.ultracode ?? false), effort: arg('--effort') || '', settings: arg('--settings') || '', compactProc: !argv.includes('--disable-slash-commands') });
+  trace({ start: id, resume: argv.includes('--resume'), account: path.basename(process.env.CLAUDE_CONFIG_DIR), model: arg('--model') || '', mode: arg('--permission-mode'), appendPrompt: arg('--append-system-prompt') || '', disallowedTools: arg('--disallowedTools') || '', settingsDeny: Array.isArray(deny) ? deny : [], ultracode: settings && (settings.ultracode ?? false), effort: arg('--effort') || '', settings: arg('--settings') || '', compactProc: !argv.includes('--disable-slash-commands'),
+    path: process.env.PATH || process.env.Path || '', rtkQuiet: process.env.RTK_SUPPRESS_HOOK_WARNING });
   // 与真实命令行一致：没有历史不能续接，已有历史不能用同一编号新建。
   if (argv.includes('--resume') !== fs.existsSync(file)) { process.stderr.write('session mismatch'); process.exit(1); }
 }
@@ -66,6 +67,24 @@ const gate = process.env.TEST_CLI_TRACE + '.' + id;
 setInterval(() => { if (!held || !fs.existsSync(gate)) return; fs.unlinkSync(gate); if (running) toolDone();
   else { if (compacting) send({ type: 'system', subtype: 'compact_boundary', session_id: id, compact_metadata: { trigger: 'manual', pre_tokens: 100, post_tokens: 17 } });
     done(); } }, 10).unref();
+// 正在执行工具时模型又要执行一个，按宿主的答复决定做不做。
+let extra = null;
+setInterval(() => { if (extra || !held || !fs.existsSync(gate + '.more')) return;
+  const { name, input } = JSON.parse(fs.readFileSync(gate + '.more', 'utf8')), first = running; fs.unlinkSync(gate + '.more');
+  extra = tool(name, input); running = first;
+  send({ type: 'control_request', request_id: 'policy', request: { subtype: 'hook_callback', callback_id: 'tool-policy',
+    input: { tool_name: name, tool_input: input, tool_use_id: extra } } }); }, 10).unref();
+// 一批工具执行完，问宿主有没有要附带的提醒。
+setInterval(() => { if (!fs.existsSync(gate + '.batch')) return;
+  const input = JSON.parse(fs.readFileSync(gate + '.batch', 'utf8')); fs.unlinkSync(gate + '.batch');
+  send({ type: 'control_request', request_id: 'batch', request: { subtype: 'hook_callback', callback_id: 'tool-batch', input } }); }, 10).unref();
+// 命令行自己压缩完，问宿主要带回什么。
+setInterval(() => { if (!fs.existsSync(gate + '.compacted')) return; fs.unlinkSync(gate + '.compacted');
+  send({ type: 'control_request', request_id: 'compacted', request: { subtype: 'hook_callback', callback_id: 'after-compact', input: { source: 'compact' } } }); }, 10).unref();
+const decided = out => { const reason = out?.hookSpecificOutput?.permissionDecision === 'deny' ? out.hookSpecificOutput.permissionDecisionReason : null;
+  trace({ policy: reason, updatedInput: out?.hookSpecificOutput?.updatedInput });
+  const m = { type: 'user', message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: extra, content: reason || 'ok', is_error: !!reason }] } };
+  extra = null; save(m); send(m); };
 const done = (extra = {}) => { held = compacting = false; running = null; send({ type: 'result', subtype: 'success', is_error: false, session_id: id,
   stop_reason: 'end_turn', result: '', usage: { input_tokens: 3, output_tokens: 7 }, ...extra }); };
 process.stdin.on('data', d => {
@@ -95,7 +114,12 @@ process.stdin.on('data', d => {
       if (text.includes('BUSY_EXIT')) setTimeout(() => process.exit(1), 150);
       if (text.includes('IDLE_EXIT')) setTimeout(() => process.exit(1), 150);
       if (!held) done();
-    } else if (m.type === 'control_response') {
+    } else if (m.type === 'control_response' && m.response.request_id === 'policy') decided(m.response.response);
+    else if (m.type === 'control_response' && m.response.request_id === 'compacted')
+      trace({ carried: m.response.response?.hookSpecificOutput?.additionalContext ?? null });
+    else if (m.type === 'control_response' && m.response.request_id === 'batch')
+      trace({ reminded: m.response.response?.hookSpecificOutput?.additionalContext ?? null });
+    else if (m.type === 'control_response') {
       trace({ answer: m.response.response && m.response.response.behavior });
       toolDone();
     } else if (m.type === 'control_request') {
@@ -118,6 +142,7 @@ process.stdin.on('data', d => {
         else ok({ applied: { model, effort, ultracode: available && ultra, ultracodeAvailable: available } });
       }
       else if (r.subtype === 'set_permission_mode') { trace({ setMode: r.mode }); ok(); }
+      else if (r.subtype === 'rename_session') { trace({ rename: r.title }); if (r.title.includes('拒绝')) fail(); else ok(); }
       else if (r.subtype === 'get_settings') ok({ applied: { model: 'sonnet', effort: 'low' } });
       else if (r.subtype === 'interrupt') { trace({ interrupt: id }); ok(); if (held) setImmediate(() => done({ stop_reason: 'aborted' })); }
       else if (r.subtype === 'rewind_conversation') {
@@ -184,8 +209,9 @@ require('readline').createInterface({ input: process.stdin }).on('close', () => 
 `;
 
 export interface Trace { flags?: { effortLevel?: string; ultracode?: boolean }; readFlags?: boolean; setModel?: string; fork?: string; start?: string; resume?: boolean; user?: string; uuid?: string; rewind?: string;
-  account?: string; model?: string; sandbox?: string; interrupt?: string; answer?: string; mode?: string; setMode?: string;
-  appendPrompt?: string; disallowedTools?: string; settingsDeny?: string[]; ultracode?: boolean; effort?: string; settings?: string; compactProc?: boolean }
+  account?: string; model?: string; sandbox?: string; interrupt?: string; answer?: string; mode?: string; setMode?: string; rename?: string;
+  appendPrompt?: string; disallowedTools?: string; settingsDeny?: string[]; ultracode?: boolean; effort?: string; settings?: string; compactProc?: boolean;
+  path?: string; rtkQuiet?: string; policy?: string | null; updatedInput?: Record<string, unknown>; carried?: string | null; reminded?: string | null }
 export interface Host {
   manager: Manager; dual: DualApplication; stops: StopStore; queues: QueueStore; dots: DotState;
   engines: SessionEngines; state: StateStore; mail: CollabDb; mailbox: Mailbox; promptStore: PromptStore;
@@ -231,7 +257,7 @@ export function crashFixture(engine: 'claude' | 'codex' = 'claude', ultraTest?: 
   let current = '';
 
   /** 每次都用独立目录。from 省略时是全新环境 */
-  function boot(from?: string, opts?: { cavemanLevel?: () => CavemanLevel | null }): Host {
+  function boot(from?: string, opts?: { cavemanLevel?: () => CavemanLevel | null; rtkBin?: () => string | null }): Host {
     const home = path.join(root, 'run' + ++generation);
     if (from) fs.cpSync(from, home, { recursive: true, filter: copyable });
     const base = path.join(home, 'claude');
@@ -276,6 +302,7 @@ export function crashFixture(engine: 'claude' | 'codex' = 'claude', ultraTest?: 
     const promptStore = new PromptStore(dir);
     const manager = new Manager({ forks, dual, ...(engine === 'codex' && { engineAccount: () => ({ id: 'a', dir: codexHome }) }), dots, stops, queues, sessions, prompts: promptStore, store: state, retryPollMs: 0, deferRecover: true,
       ...(opts?.cavemanLevel ? { cavemanLevel: opts.cavemanLevel } : {}),
+      ...(opts?.rtkBin ? { rtkBin: opts.rtkBin } : {}),
       accounts: accounts as never, engines,
       configs: { get: (id: string) => kept.configs[id] ?? CONFIG, set(id: string, config: SessionConfig) { kept.configs[id] = config; keep(); } } as SessionConfigStore });
     manager['cwdOf'].set(SID, cwd);
@@ -342,6 +369,30 @@ export function crashFixture(engine: 'claude' | 'codex' = 'claude', ultraTest?: 
     answers: () => read().filter(t => 'answer' in t).length,
     /** 放行假命令行：先结束正在执行的工具，没有工具就结束回合 */
     release: (id = SID) => fs.writeFileSync(trace + '.' + id, ''),
+    /** 让正在执行工具的回合再要求执行一个工具 */
+    moreTool(name = 'Write', input: Record<string, unknown> = { file_path: 'a.txt', content: 'x' }, id = SID) {
+      const file = trace + '.' + id + '.more';
+      fs.writeFileSync(file + '.tmp', JSON.stringify({ name, input }));
+      fs.renameSync(file + '.tmp', file);
+    },
+    renames: () => read().filter(t => t.rename !== undefined).map(t => t.rename),
+    /** 每次询问执行工具时改写后的参数，没改写为 undefined */
+    rewrites: () => read().filter(t => 'policy' in t).map(t => t.updatedInput),
+    /** 每次询问能否执行工具的答复：拒绝理由，或 null 表示放行 */
+    policies: () => read().filter(t => 'policy' in t).map(t => t.policy),
+    /** 命令行自己压缩完一次 */
+    selfCompacted: (id = SID) => fs.writeFileSync(trace + '.' + id + '.compacted', ''),
+    /** 压缩后带回上下文的内容 */
+    carried: () => read().filter(t => 'carried' in t).map(t => t.carried),
+    /** 报告一批执行完的工具，返回附带的提醒 */
+    async toolBatch(names: string[], extra: Record<string, unknown> = {}, id = SID) {
+      const seen = () => read().filter(t => 'reminded' in t);
+      const before = seen().length, file = trace + '.' + id + '.batch';
+      fs.writeFileSync(file + '.tmp', JSON.stringify({ tool_calls: names.map(tool_name => ({ tool_name, tool_input: {} })), ...extra }));
+      fs.renameSync(file + '.tmp', file);
+      await until(() => seen().length > before, '没有答复');
+      return seen().at(-1)!.reminded;
+    },
     clear: () => fs.rmSync(trace, { force: true }),
     /** 只留前 count 条用户消息的记录，断电之后旧实例发的不算 */
     keep(count: number) {

@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import type { ConfigField, ConfigFieldResult, EngineContextUsage, EngineError, EngineReply, EngineUsage } from '@cosyee/shared';
-import { fault, toEngineError, type DriverCompactOptions, type DriverContext, type DriverInventory, type DriverMessage, type DriverPatch,
-  type DriverSession, type DriverStart, type EngineFault, type NativeSessionRef } from '../../../contract.js';
+import { EngineFault, fault, toEngineError, type DriverCompactOptions, type DriverContext, type DriverInventory, type DriverMessage, type DriverPatch,
+  type DriverSession, type DriverStart, type NativeSessionRef } from '../../../contract.js';
 import { CcShaper, type EngineEvent } from './frames.js';
 import { Bridge, codexNativeHidden, effectivePolicy, nativeTools, validate, type Emit, type Family } from './resources.js';
 import type { Json, Listener } from './rpc.js';
@@ -251,8 +251,19 @@ export abstract class Session implements DriverSession, Listener {
     }
   }
 
+  private unstarted = false;
   close(o?: { drain?: boolean }) {
     return this.closed ??= this.shutdown(o?.drain);
+  }
+
+  /**
+   * 启动没成功时收尾并抛出原因。不报退出事件，否则运行时先收到退出，真正的原因会被盖住。
+   * 消息此时还没送达，换号失败也会走到这里，都不该过一会儿自动继续，所以去掉可重试标记。
+   */
+  async failStart(cause: unknown): Promise<never> {
+    this.unstarted = true;
+    await this.close();
+    throw cause instanceof EngineFault && cause.error.retryable ? new EngineFault({ ...cause.error, retryable: false }) : cause;
   }
 
   private async shutdown(drain = false) {
@@ -262,7 +273,7 @@ export abstract class Session implements DriverSession, Listener {
     try { await this.release(!!this.failed || !!this.crash); }
     finally {
       await this.bridge.close();
-      this.emit({ kind: 'exit', data: { reason: this.crash ? 'crashed' : 'closed', error: this.crash } });
+      if (!this.unstarted) this.emit({ kind: 'exit', data: { reason: this.crash ? 'crashed' : 'closed', error: this.crash } });
     }
   }
 }

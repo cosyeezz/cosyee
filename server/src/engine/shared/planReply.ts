@@ -13,7 +13,7 @@ export function cleanQuestions(raw: unknown): AskQuestion[] {
   return Array.isArray(raw) ? sanitizeQuestions(raw) : [];
 }
 
-/** 按 main（kit/core.ts）逐字一致的格式拼装计划修改意见与 @"路径" Read 指引。 */
+/** 拼装计划修改意见与 @"路径" Read 指引。 */
 export function formatPlanRevise(feedback: string): string {
   const fb = typeof feedback === 'string' ? feedback.trim() : '';
   if (!fb) return PLAN_REVISE_EMPTY;
@@ -21,7 +21,7 @@ export function formatPlanRevise(feedback: string): string {
   return `The user did not approve the plan. Their feedback:\n${fb}${files}`;
 }
 
-/** 按 main（kit/tools.ts）逐字一致的格式拼装问答结果。 */
+/** 拼装问答结果。 */
 export function formatQuestionAnswers(answers: Record<string, string>): string {
   const pairs = Object.entries(answers).map(([q, a]) => `"${q}"="${a}"`).join(', ');
   return `User has answered your questions: ${pairs}. You can now continue with the user's answers in mind.`;

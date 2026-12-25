@@ -6,6 +6,7 @@ import { expect, it, vi } from 'vitest';
 import { Manager } from '../claude/manager.js';
 import { CapabilityService } from './service.js';
 import { explicitMentions } from './access.js';
+import { testDual } from '../engine/testing/testDual.js';
 
 const message='使用 /contracts';
 function setup(){
@@ -22,7 +23,7 @@ function setup(){
   const current=()=>({environment:'local',engine:'pi',account:'one',session,project});
   const open=()=>service.open({current,home,native:()=>[],active:()=>true,modes:()=>({'cosyee:browser':'off'}),
     plan:()=>false,allowed:()=>true});
-  const manager=new Manager({capabilities:service} as never) as any;
+  const manager=new Manager({dual:testDual(),capabilities:service} as never) as any;
   const account={id:'one',dir:home};
   return {service,project,session,manager,account,open,set:(value?:number)=>{generation=value}};
 }
@@ -80,7 +81,8 @@ it('withdrawal and later untrusted delivery cannot consume a saved local mention
     const session=f.open(),client={send:vi.fn()};
     const held=randomUUID();
     f.service.accept(f.session,held,message);
-    f.manager.compactPrompts.set(f.session,{held:[{id:held,text:message},{id:'remaining',text:'normal'}]});
+    let saved=[{id:held,text:message,state:'held'},{id:'remaining',text:'normal',state:'held'}];
+    f.manager.queueStore={read:()=>saved,remove:(_:string,id:string)=>{saved=saved.filter(m=>m.id!==id)}};
     await f.manager.queueCancel(client,f.session,held);
     expect(session.expand(message,held)).toBe(message);
     f.manager.validateSessionConfig=vi.fn();

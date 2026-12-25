@@ -1,4 +1,4 @@
-// 仅宿主使用。旧 kit 目录只含静态元数据，工具的实际 handler 由 HostServices 持有。
+// 仅宿主使用。kit/catalog 只含静态元数据，工具的实际 handler 由 HostServices 持有。
 import {
   canonicalCosyeeToolName, isFixedBuiltinTool, isHostBlockedTool, isLockedTool, isMainEngineId,
   type EngineToolInfo, type ToolPolicy,
@@ -15,7 +15,7 @@ const schema = (properties: Record<string, unknown>, required: string[] = []) =>
   type: 'object', properties, ...(required.length && { required }),
 });
 
-// 与 kit/tools 和 delegate/mcp 的调用参数一致。动态角色描述、覆盖和 Vault 定义由宿主注入。
+// 与 delegate/mcp 的调用参数一致。动态角色描述、覆盖和 Vault 定义由宿主注入。
 const schemas: Record<string, Record<string, unknown>> = {
   Skill: schema({ skill: string, args: { type: 'string' } }, ['skill']),
   EnterPlanMode: schema({}),

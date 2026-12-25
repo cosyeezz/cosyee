@@ -9,13 +9,10 @@ import { AutoTitle, cleanSessionTitle, titleMaterial, TITLE_SYSTEM_PROMPT } from
 import { Sessions } from './sessions.js';
 import { claudeEnv } from './claude/bin.js';
 import { kirocliAccountEnv } from './delegate/kirocliAcp.js';
-import { AgyEngine, agyCaps } from './engine/agy/index.js';
-import { CodexEngine, codexCaps } from './engine/codex/index.js';
-import { PiEngine, piCapabilities } from './engine/pi/index.js';
+import { mainCaps } from './engine/types.js';
 import { runAuxiliaryText } from './translate/auxiliaryText.js';
 import type { TextRouteStep, TranslateCreateOptions, TranslateRunner } from './translate/engine.js';
 
-type Json = Record<string, any>;
 
 const tmpDirs: string[] = [];
 function tmpDir(): string {
@@ -216,53 +213,13 @@ describe('runAuxiliaryText 多候选标题生成', () => {
   });
 });
 
-describe('关闭原生标题环境变量与 kit 引擎 rename_session', () => {
+describe('关闭原生标题环境变量与各引擎 rename_session', () => {
   it('claudeEnv 注入 CLAUDE_CODE_DISABLE_TERMINAL_TITLE=1，kirocliAccountEnv 注入 KIRO_DISABLE_SESSION_TITLE_LLM=1', () => {
     expect(claudeEnv().CLAUDE_CODE_DISABLE_TERMINAL_TITLE).toBe('1');
     expect(kirocliAccountEnv(null, null, {}).KIRO_DISABLE_SESSION_TITLE_LLM).toBe('1');
   });
 
-  it('Agy / Codex / Pi 引擎声明 rename_session 并将 custom-title 落盘', async () => {
-    expect(agyCaps.controlRequests).toContain('rename_session');
-    expect(codexCaps.controlRequests).toContain('rename_session');
-    expect(piCapabilities.controlRequests).toContain('rename_session');
-
-    const prevCosyeeHome = process.env.COSYEE_HOME;
-    const dir = tmpDir();
-    process.env.COSYEE_HOME = dir;
-    try {
-      const hooks = { onEvent: () => {}, onStatus: () => {}, onSettings: () => {}, onTurnEnd: () => {}, onExit: () => {} };
-      const config = { model: '', effort: 'medium' as const };
-      const cwd = path.join(dir, 'ws');
-      fs.mkdirSync(cwd, { recursive: true });
-
-      const agy = new AgyEngine(
-        { sessionId: 'agy-1', cwd, isNew: true, hooks, config },
-        {} as never,
-      );
-      await agy.request('rename_session', { title: '  Agy 新标题  ' });
-
-      const codex = new CodexEngine(
-        { sessionId: 'codex-1', cwd, isNew: true, hooks, config },
-        {} as never,
-      );
-      await codex.request('rename_session', { title: 'Codex 新标题' });
-
-      const pi = new PiEngine(
-        { sessionId: 'pi-1', cwd, isNew: true, hooks, config },
-        { sessionFile: path.join(dir, 'pi-1.jsonl') } as never,
-      );
-      await pi.request('rename_session', { title: 'Pi 新标题' });
-
-      const projDir = path.join(dir, 'engine-projects');
-      const files = fs.readdirSync(projDir, { recursive: true }).map(String).filter((f) => f.endsWith('.jsonl'));
-      const content = files.map((f) => fs.readFileSync(path.join(projDir, f), 'utf8')).join('\n');
-      expect(content).toContain('"type":"custom-title","customTitle":"Agy 新标题"');
-      expect(content).toContain('"type":"custom-title","customTitle":"Codex 新标题"');
-      expect(content).toContain('"type":"custom-title","customTitle":"Pi 新标题"');
-    } finally {
-      if (prevCosyeeHome === undefined) delete process.env.COSYEE_HOME;
-      else process.env.COSYEE_HOME = prevCosyeeHome;
-    }
+  it.each(['claude', 'agy', 'codex', 'pi'] as const)('%s 引擎声明 rename_session', engine => {
+    expect(mainCaps(engine).controlRequests).toContain('rename_session');
   });
 });

@@ -30,9 +30,7 @@ import type { CompactAdvisor } from './compactAdvisor.js';
 import { type Announced } from './notices.js';
 import { type DecisionStore } from './decisionStore.js';
 import { type PromptStore } from './promptStore.js';
-import type { QueueStore } from './queueStore.js';
 
- // eslint-disable-line @typescript-eslint/no-explicit-any
 
 export interface RunnerStopInfo {
   kind: StopKind;
@@ -71,7 +69,6 @@ export interface RunnerHooks {
   onSettings(applied: AppliedSettings): void;
   /** 一轮结束（回到 idle，或进程在回合中意外退出）；进程可能仍在，也可能已不在 */
   onTurnEnd(info?: TurnEndInfo): void;
-  onCompactSettled?(): void;
   /** 本轮因错误停止（错误 result 收尾，或进程非主动异常退出） */
   onStopped?(info: RunnerStopInfo): void;
   /** 本轮以成功 result 正常收尾（用于清除之前的错误停止记录） */
@@ -92,7 +89,7 @@ export interface RunnerHooks {
   onBackgroundTasks?(count: number): void;
   /** 常驻后台任务（dev server / watch 等，不卡住一轮）数量变化 */
   onPersistentTasks?(count: number): void;
-  /** 本轮已收到 result 但仍在等后台（委派 / 子代理 / 排队）时的明细；离开 limbo 时为 null */
+  /** 本轮已收到 result 但仍在等后台（委派 / 子代理 / 排队）时的明细；不再等待时为 null */
   onWaiting?(detail: WaitingDetail | null): void;
   /** 全部后台任务（含常驻任务如 dev server / Monitor）清零时触发（供 manager 重新检查能否重建进程） */
   onTasksEmpty?(): void;
@@ -103,14 +100,6 @@ export interface RunnerHooks {
 export interface RunnerTimings {
   idleMs: number;
   probeIdleMs: number;
-  interruptKillMs: number;
-  modelRetryMs?: readonly number[];
-  /** result 之后没有后台任务、也没等到续轮时，多久判定本轮真的结束 */
-  limboQuietMs: number;
-  /** result 之后仍有后台任务时，多久没有任何输出就放弃等待 */
-  limboBusyMs: number;
-  /** limbo 中等待的后台任务清零后，再宽限多久仍无续轮则收尾本轮 */
-  limboGraceMs: number;
   requestTimeoutMs: number;
 }
 
@@ -121,11 +110,8 @@ export interface RunnerInit {
   cwd: string;
   /** true：--session-id（新会话）；false：--resume */
   isNew: boolean;
-  /** 每次 spawn 时同步检查会话记录文件是否已存在；返回 false 时改用 --session-id 按新会话启动 */
-  sessionExists?: () => boolean;
   config: SessionConfig;
   hooks: RunnerHooks;
-  compactWaiting?(): boolean;
   /** 仅为读取上下文 / 设置而启动（不发消息），空闲回收更快 */
   probe?: boolean;
   timings?: Partial<RunnerTimings>;
@@ -166,8 +152,7 @@ export interface RunnerInit {
   delegateJobs?: DelegateJobs;
   /** 本会话当前解析到的工具 / 子代理快照 id，每次启动时读取 */
   profileId?: () => string;
-  /** 主会话动态压缩顾问（由 manager 按会话持有） */
-  compression?: import('./compressionHost.js').CompressionPort;
+  /** 主会话上下文提醒（由 manager 按会话持有） */
   advisor?: CompactAdvisor;
   /** 本会话上次已向模型通告的工具/子代理状态（由 manager 按会话持有，跨进程重建保留） */
   announced?: { get(): Announced | null; set(next: Announced): void };
@@ -175,8 +160,6 @@ export interface RunnerInit {
   now?: () => number;
   /** 运行监控与问题清单服务（由 manager 持有） */
   evolve?: EvolveService;
-  /** 消息队列持久化存储（可选；不传则仅内存队列） */
-  queueStore?: QueueStore;
   /** 待回应请求与待送达提示持久化存储（可选；不传则仅内存） */
   promptStore?: PromptStore;
   /** 纪要持久化存储（可选） */
@@ -202,3 +185,10 @@ export function reportPrompt(enabled: boolean): string {
   const cli = enabled ? currentEvolveWrapper() : null;
   return cli ? execIssueText('main', cli) : '';
 }
+
+/** 排空时拒绝新工具的理由，会给模型看，不含产品名 */
+export const DRAIN_STOP_REASONS: Record<DrainReason, string> = {
+  restart: '服务即将重启，本轮在此暂停，重启后会自动续接。',
+  account: '执行账号即将切换，请在此处停下，切换完成后会自动继续。',
+  handoff: '用户已发起交接，当前工作到此暂停，接下来整理交接说明。',
+};

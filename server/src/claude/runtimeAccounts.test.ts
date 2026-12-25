@@ -9,6 +9,7 @@ import type { AccountEntry } from '@cosyee/shared';
 import { claudeListOutput } from '../accountProbeOutput.js';
 import { apiFlagEnv, claudeEnv, setBeforeClaudeEnv, setClaudeApiResolver } from './bin.js';
 import { Manager, type ManagerOptions, type SessionAccounts } from './manager.js';
+import { testDual } from '../engine/testing/testDual.js';
 
 const alias = (id: string) => ({ alias: { sonnet: { id } } });
 const base: ApiConfig = { apiKey: 'fixture-key', authType: 'apiKey', baseUrl: 'https://example.invalid/private', models: alias('own') };
@@ -37,7 +38,8 @@ function session(options: Partial<SessionAccounts>, extra: Partial<ManagerOption
     ...options,
   };
   manager = new Manager({
-    dots: { markUnread: vi.fn(), setBackground: vi.fn() } as unknown as ManagerOptions['dots'],
+    dual: testDual(),
+    dots: { markUnread: vi.fn(), setBackground: vi.fn(), isRunning: () => false, getInflight: () => undefined } as unknown as ManagerOptions['dots'],
     sessions: {} as ManagerOptions['sessions'], deferRecover: true, accounts, ...extra,
   });
   return { manager, accounts };

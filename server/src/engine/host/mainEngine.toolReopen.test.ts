@@ -117,7 +117,6 @@ function boot(engine: Family) {
     });
   }
   const h = f.boot();
-  if (engine === 'pi') Object.assign(h.manager, { piV2: true });
   h.engines.set(SID, { engine, accountId: 'a' });
   const runner = () => h.manager['runners'].get(SID);
   // Pi 的模型编号带提供方

@@ -1,5 +1,4 @@
-// 主会话引擎类型缝：Manager 只通过 MainEngine 持有会话引擎（现有 claude Runner，之后的 agy / pi）。
-// 成员签名与 claude/runner.ts 的 Runner 公开面一致；改 Runner 的公开签名时要同步改这里（types.test.ts 编译期兜底）。
+// 主会话引擎的公开面，由 engine/host/mainEngine.ts 实现，Manager 只通过它操作会话。
 import type {
   PendingPrompt,
   PromptReply,
@@ -81,6 +80,19 @@ export type AcpEngineId = (typeof ACP_ENGINES)[number];
 /** 经 ACP 接入、只能由新引擎运行的三家 */
 export const isAcpEngine = (engine: string): engine is AcpEngineId => (ACP_ENGINES as readonly string[]).includes(engine);
 
+/** Agy、Codex、Pi 作主会话时的能力，steer / rewind / fork / images 与适配器声明一致（adapters/capabilities.test.ts 核对） */
+const nativeCaps = (rewind: EngineCaps['rewind'], compact: EngineCaps['compact']): EngineCaps => ({
+  steer: true, rewind, fork: true, compact, controlRequests: acpCaps.controlRequests, images: true, models: async () => [],
+});
+const MAIN_CAPS: Record<EngineId, EngineCaps> = {
+  claude: claudeCaps,
+  agy: nativeCaps(false, 'host'),
+  codex: nativeCaps('native', 'host'),
+  pi: nativeCaps('fork', 'native'),
+  codebuddy: acpCaps, dsh: acpCaps, kirocli: acpCaps,
+};
+export const mainCaps = (engine: EngineId): EngineCaps => MAIN_CAPS[engine];
+
 export interface MainEngine {
   readonly engine: EngineId;
   readonly caps: EngineCaps;
@@ -145,7 +157,6 @@ export interface MainEngine {
   setHoldForRestart(enabled: boolean): void;
   setDraining(enabled: boolean, reason?: DrainReason): void;
   clearHeldForRestart(): void;
-  reclaimStdinQueued(): QueueItem[];
 
   // 重建判定
   readonly resetPending: boolean;
@@ -153,7 +164,6 @@ export interface MainEngine {
   readonly liveChangedAt: number;
   markInputsChanged(): void;
   canReset(): boolean;
-  compactTasks?(): string[];
 
   // 配置 / 实时生效
   setConfig(config: SessionConfig): void;
@@ -164,7 +174,6 @@ export interface MainEngine {
   readonly toolExposure?: import('./kit/catalog.js').EngineExposure;
   readonly runningTools?: string[];
   readonly toolState?: import('@cosyee/shared').EngineToolSnapshot;
-  readonly gateAlert?: string;
   liveApply(baseDeny: string[], profileId: string): Promise<void>;
 
   // 观察
@@ -172,8 +181,7 @@ export interface MainEngine {
   /** 交接准入也需检查尚未进入等待态的排队消息与后台任务。 */
   waitingDetail(includeActive?: boolean): WaitingDetail | null;
   /** 委派通知被交接暂留时，主动复核已经收到 result 的等待轮。 */
-  settleWaiting?(): void;
-  compactSettled?(): void;
+  settleWaiting(): void;
 
   // 能力可选（由 caps 声明，Manager 先查再调）
   request(subtype: string, extra?: Json, timeoutMs?: number): Promise<Json>;

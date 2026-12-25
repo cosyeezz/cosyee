@@ -6,12 +6,13 @@ import { Manager } from './manager.js';
 import type { RunnerInit } from './runnerTypes.js';
 import { CapabilityService } from '../capabilities/service.js';
 import { SessionEngines } from '../engine/sessionEngines.js';
-import type { MainEngine } from '../engine/types.js';
+import type { V2MainEngine } from '../engine/host/mainEngine.js';
 import { Sessions } from '../sessions.js';
 import { DotState } from '../state.js';
 import { StateStore } from '../workspaces.js';
 import { StopStore } from '../stops.js';
 import { QueueStore } from './queueStore.js';
+import { testDual } from '../engine/testing/testDual.js';
 
 const id = '22222222-2222-4222-8222-222222222222';
 const config = { model: 'local', effort: 'medium', permissionMode: 'auto' } as const;
@@ -27,6 +28,7 @@ function fixture(hasGeneration = true) {
   const live = { ...account, generation: 1, enabled: true };
   const capabilities = new CapabilityService({ state: dir, generation: hasGeneration ? () => live.generation : undefined });
   const manager = new Manager({
+    dual: testDual(),
     capabilities, engines, dots, sessions: new Sessions(dots), queues: new QueueStore(dir),
     stops: new StopStore(state), engineAccount: () => live, engineLoggedIn: () => live.enabled, deferRecover: true, retryPollMs: 0,
   });
@@ -39,7 +41,7 @@ function fixture(hasGeneration = true) {
     const result = manager['createManagedRunner']((options: RunnerInit) => {
       seen = options;
       if (fail) throw Error('factory failed');
-      return runner as unknown as MainEngine;
+      return runner as unknown as V2MainEngine;
     }, init);
     manager['runners'].set(id, result);
     return { runner, seen, exit };
@@ -102,18 +104,21 @@ it('allows only the newly bound target in the switching stage', () => {
   build().seen.capabilities!.assertCurrent();
 });
 
-it('passes the service through the actual Manager runner builder only for Pi', () => {
+it('passes a session bound to the current engine through the actual Manager runner builder', () => {
   const { manager, engines, account, dir } = fixture();
   let seen: RunnerInit | undefined;
   const create = (init: RunnerInit) => {
     seen = init;
-    return { sessionId: id, accountId: account.id, engine: 'pi', config, cwd: dir, alive: true } as unknown as MainEngine;
+    return { sessionId: id, accountId: account.id, engine: 'pi', config, cwd: dir, alive: true } as unknown as V2MainEngine;
   };
   const runner = manager['buildRunner'](id, dir, true, config, false, create, account);
   manager['runners'].set(id, runner);
   seen!.capabilities!.assertCurrent();
   engines.set(id, { engine: 'codex', accountId: 'a' });
-  expect(() => seen!.capabilities!.assertCurrent()).toThrow();
+  const previous = seen!.capabilities!;
+  expect(previous.binding.engine).toBe('pi');
+  expect(() => previous.assertCurrent()).toThrow();
   manager['buildRunner'](id, dir, true, config, false, create, account);
-  expect(seen!.capabilities).toBeUndefined();
+  expect(seen!.capabilities).not.toBe(previous);
+  expect(seen!.capabilities!.binding.engine).toBe('codex');
 });

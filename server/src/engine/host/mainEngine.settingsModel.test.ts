@@ -1,6 +1,7 @@
 // 项1：模型与思考强度对照用例（新引擎：PATCH /api/engine/sessions/:id 与 WS config 双通道，覆盖四家引擎）
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { SessionConfig } from '@cosyee/shared';
+import { NATIVE_SUBAGENT_TOOLS } from '../../delegate/mcp.js';
 import { settingsFixture, SID, until, type EngineName } from './settingsFixture.js';
 
 const ENGINES: readonly [EngineName, SessionConfig, SessionConfig][] = [
@@ -70,9 +71,10 @@ describe('新引擎项1：模型与思考强度', () => {
     const res = await h.patchSession({ model: nextCfg.model, effort: nextCfg.effort });
     expect(res.status).toBe(200);
 
-    // 标记启动输入已变化并压缩，触发压缩后重建 runner
+    // 停用一个工具并压缩，触发压缩后重建 runner
     const firstRunner = h.manager['runners'].get(SID)!;
-    firstRunner.markInputsChanged();
+    await h.manager.applyToolProfile({ tools: { NotebookEdit: false } }, 'live');
+    expect(firstRunner.resetPending).toBe(true);
     h.manager['sendInternal'](SID, h.cwd, '/compact', h.manager['configs']!.get(SID)!, { msgId: crypto.randomUUID(), mode: 'later' });
     await until(() => f.readTrace().some(t => t.user === '/compact'), 'claude compact');
     await until(() => {
@@ -81,8 +83,11 @@ describe('新引擎项1：模型与思考强度', () => {
     }, 'claude 压缩重建');
 
     h.manager['sendInternal'](SID, h.cwd, '压缩后', h.manager['configs']!.get(SID)!, { msgId: crypto.randomUUID(), mode: 'later' });
-    await until(() => f.readTrace().some(t => t.user === '压缩后') && idle(), 'claude 压缩后');
-    expect(f.readTrace().find(t => t.user === '压缩后')).toMatchObject({ model: nextCfg.model, effort: nextCfg.effort });
+    // 停用工具后的第一条消息带一句变更说明，正文在最后
+    const after = () => f.readTrace().find(t => t.user?.endsWith('压缩后'));
+    await until(() => after() && idle(), 'claude 压缩后');
+    expect(after()).toMatchObject({ model: nextCfg.model, effort: nextCfg.effort });
+    expect(after()!.user).toContain('NotebookEdit');
   }, 45_000);
 
   it.each(ENGINES)('经 WS config 通道修改（%s）：刷新读回、空闲回收重开、重启均保持新值', async (engine, initCfg, nextCfg) => {
@@ -339,4 +344,25 @@ describe('新引擎项1：模型与思考强度', () => {
     );
     expect(f.readConfigs()[SID]).toMatchObject({ model: 'opus', effort: 'low' });
   }, 45_000);
+
+  it('运行中改停用工具和子代理类型：每次下发都仍停用自带的子代理工具，并保留已停用的工具', async () => {
+    const cfg = { model: 'sonnet', effort: 'low' } as SessionConfig;
+    const f = settingsFixture('claude', cfg);
+    cleanups.push(() => f.dispose());
+    const h = f.boot();
+    const idle = () => h.manager['runners'].get(SID)?.status === 'idle';
+    const denies = () => f.readTrace().flatMap(t => t.flags?.permissions?.deny ? [t.flags.permissions.deny as string[]] : []);
+    h.manager['sendInternal'](SID, h.cwd, '第1轮', cfg, { isNew: true, msgId: crypto.randomUUID(), mode: 'later' });
+    await until(() => f.readTrace().some(t => t.user === '第1轮') && idle(), '第1轮');
+    await h.manager.applyToolProfile({ tools: { NotebookEdit: false } }, 'live');
+    await until(() => denies().length, '下发停用工具');
+    const before = denies().length;
+    await h.manager.applyToolProfile({ tools: { CronCreate: false } }, 'live');
+    await until(() => denies().length > before, '再次下发');
+    for (const deny of denies()) {
+      expect(deny).toEqual(expect.arrayContaining([...NATIVE_SUBAGENT_TOOLS, 'NotebookEdit']));
+      expect(new Set(deny).size).toBe(deny.length);
+    }
+    expect(denies().at(-1)).toContain('CronCreate');
+  });
 });

@@ -1,3 +1,5 @@
+import { readFileSync } from 'node:fs';
+import { join } from 'node:path';
 import { canonicalCosyeeToolName, isLockedTool, SKILL_MODES, type SkillMode, type ToolPolicy } from '@cosyee/shared';
 import { reportPrompt, type RunnerInit } from '../../claude/runnerTypes.js';
 import { SESSION_SEND_TOOL } from '../../collab/sessionMsg.js';
@@ -17,10 +19,19 @@ import { defaultCosyeeTools } from '../resources/catalog.js';
 import { toolAllowed, toolCategory } from '../resources/tools.js';
 import type { LocalResources } from '../resources/application.js';
 import type { AppToolContext } from './appTools.js';
+import type { StartInputs } from './mainEngine.js';
 import { discoveryPrompt, searchTool } from '../../capabilities/bridge.js';
 
 export function agentScope(init: RunnerInit) {
   return { cwd: init.cwd, configDir: init.account?.dir ?? baseClaudeHome(), disabled: init.disabledAgents?.() ?? [] };
+}
+
+/** Codex 和 Pi 自己不读（或读不全）CLAUDE.md，由宿主附在提示词后面。 */
+function claudeMemory(engine: string, cwd: string): string[] {
+  if (engine !== 'codex' && engine !== 'pi') return [];
+  return [join(baseClaudeHome(), 'CLAUDE.md'), join(cwd, 'CLAUDE.md'), join(cwd, '.claude', 'CLAUDE.md')].flatMap(file => {
+    try { return [readFileSync(file, 'utf8')]; } catch { return []; }
+  });
 }
 
 /** 委派由宿主接管，各引擎自带的子代理工具一律禁用。 */
@@ -42,6 +53,19 @@ export function liveDeny(c: AppToolContext) {
   return denyList(c, c.deny ? undefined : c.init.flagSettings?.());
 }
 
+/** 只在启动时读一次、运行中可能被改的内容，用来判断压缩后要不要重建 */
+export function startInputs(c: Pick<AppToolContext, 'engine' | 'init' | 'deny'>): StartInputs {
+  const { init } = c;
+  return {
+    deny: [...new Set((c.deny?.() ?? []).map(canonicalCosyeeToolName))].sort(),
+    agents: [...new Set(init.disabledAgents?.() ?? [])].sort(),
+    prompt: JSON.stringify([
+      guidanceTemplate(), readGlobalInjection('main'),
+      init.cavemanLevel?.() ?? '', init.peerPrompt?.() ?? '', reportPrompt(init.evolve?.enabled ?? true),
+    ]),
+  };
+}
+
 function skillModes(value: unknown): Record<string, SkillMode> {
   if (value === undefined) return {};
   if (!value || typeof value !== 'object' || Array.isArray(value)) throw fault('INVALID_ARGUMENT', '技能配置不合法');
@@ -61,7 +85,7 @@ export function definitions(c: AppToolContext, r: ResourceRequest, recall = fals
     ...(init.delegateJobs ? [delegateTool(listAgents(agentScope(init))), ...DELEGATE_TOOLS.slice(1)] : []),
     ...(init.sessionSend ? [SESSION_SEND_TOOL] : []),
     ...(init.decisions ? [RECORD_NOTE_TOOL] : init.decisionStore ? [RECORD_DECISION_TOOL] : []),
-    ...(c.requestCompaction || init.compression || init.advisor ? [REQUEST_COMPACTION_TOOL] : []),
+    ...(init.decisions && c.requestCompaction ? [REQUEST_COMPACTION_TOOL] : []),
     ...(recall ? [SEARCH_TOOL_SPEC] : []),
     ...(c.intent ? [CONFIRM_INTENT_TOOL] : []),
     ...(init.vaultDeps ? vaultTools({ ...init.vaultDeps, sessionId: init.sessionId, immediate: false }).map(t => t.def) : []),
@@ -116,6 +140,7 @@ export function appResources(c: AppToolContext, r: ResourceRequest, recall = fal
       cwd: init.cwd, configDir: init.account?.dir ?? undefined, pluginDir: pluginDir ?? undefined, skillOverrides: skills,
     }).filter(s => s.id !== 'main:skills')),
       init.capabilities && discoveryPrompt(init.capabilities, allowed(searchTool.name)),
+      ...claudeMemory(engine, init.cwd),
     ].filter(Boolean).join('\n\n'),
   };
 }

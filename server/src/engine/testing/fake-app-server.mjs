@@ -152,6 +152,12 @@ for await (const line of readline.createInterface({ input: process.stdin })) {
         assert.equal(active, undefined);
         const index = p.cursor === null ? 0 : Number(p.cursor);
         assert.deepEqual(p, { threadId, sortDirection: 'asc', itemsView: 'full', cursor: index ? String(index) : null, limit: 100 });
+        const broken = fs.existsSync('history-mode') ? fs.readFileSync('history-mode', 'utf8') : '';
+        if (broken === 'loop') { reply({ data: turns.slice(0, 1), nextCursor: '5' }); break; }
+        if (broken) {
+          reply({ data: [{ ...turns[0], ...JSON.parse(broken) }], nextCursor: null });
+          break;
+        }
         reply({ data: turns.slice(index, index + 1), nextCursor: index + 1 < turns.length ? String(index + 1) : null });
         break;
       }
@@ -230,7 +236,9 @@ for await (const line of readline.createInterface({ input: process.stdin })) {
         const text = p.input[0].text;
         assert.equal(typeof text, 'string');
         const image = text === '@"demo.png"' ? [{ type: 'localImage', path: path.resolve(cwd, 'demo.png') }] : [];
-        assert.deepEqual(p.input, [{ type: 'text', text, text_elements: [] }, ...image]);
+        // 注入接口不可用时，隐藏内容排在用户消息前面一起发
+        const more = text === 'unsupported' ? [{ type: 'text', text: 'ask', text_elements: [] }] : [];
+        assert.deepEqual(p.input, [{ type: 'text', text, text_elements: [] }, ...image, ...more]);
         const turnId = active = 'turn-' + ++seq;
         const turn = { id: turnId, items: [], status: 'inProgress' };
         turns.push({ ...turn, items: [userItem(p)] });
@@ -278,6 +286,14 @@ for await (const line of readline.createInterface({ input: process.stdin })) {
           const error = { message: 'limit', codexErrorInfo: 'usageLimitExceeded' };
           notify('error', { turnId, willRetry: false, error });
           complete('failed', error);
+          break;
+        }
+        if (text === 'items') {
+          for (const item of JSON.parse(fs.readFileSync('items.json', 'utf8'))) {
+            notify('item/started', { turnId, item: { ...item, status: 'inProgress' }, startedAtMs: Date.now() });
+            notify('item/completed', { turnId, item: { ...item, status: 'completed' }, completedAtMs: Date.now() });
+          }
+          complete('completed');
           break;
         }
         if (text === 'big') {

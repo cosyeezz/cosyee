@@ -5199,21 +5199,6 @@ export function createHandler(deps: HttpDeps) {
         perfPath = '/.well-known/oauth-protected-resource';
         return sendJson(res, 404, {});
       }
-      if (url.pathname.startsWith('/mcp/engine/')) {
-        perfPath = '/mcp/engine/:token';
-        if (!hostAllowed(req.headers.host, port, bindHost) || !originAllowed(req.headers.origin, port, bindHost)) {
-          throw new HttpError(403, 'Host 或 Origin 不允许');
-        }
-        if (req.method !== 'POST') return sendJson(res, 405, {});
-        const { engineRpc } = await import('./engine/kit/mcpBridge.js');
-        const reply = await engineRpc(url.pathname.slice('/mcp/engine/'.length), () => readJson(req));
-        if (reply.status === 202) {
-          res.writeHead(202);
-          res.end();
-          return;
-        }
-        return sendJson(res, reply.status, reply.body);
-      }
       // 浏览器登录：GET /?token=<t>（或 /auth?token=<t>）校验通过后写 cookie 并 302 到去掉查询参数的地址。
       // Host 校验仍然先做；令牌错误一律 403，不区分原因。
       if (deps.authToken && req.method === 'GET' && (url.pathname === '/' || url.pathname === '/auth') && url.searchParams.has('token')) {

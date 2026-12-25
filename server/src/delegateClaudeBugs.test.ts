@@ -6,7 +6,7 @@ import { DEFAULT_SUBAGENTS, type SubagentConfig } from '@cosyee/shared';
 import { accountUseCount } from './accounts/account-purge.js';
 import { findClaude } from './claude/bin.js';
 import { Manager } from './claude/manager.js';
-import { Runner } from './claude/runner.js';
+import type { V2MainEngine } from './engine/host/mainEngine.js';
 import { AgyBackend } from './delegate/acp.js';
 import { BackendError, type BackendResult, type BackendRunOptions, type DelegateBackend } from './delegate/backend.js';
 import { ClaudeBackend } from './delegate/claudeBackend.js';
@@ -15,12 +15,13 @@ import { DelegateJobs } from './delegate/jobs.js';
 import { CosyeeMcp, DELEGATE_TOOL_NAME, DELEGATE_TOOL_NAMES, NATIVE_SUBAGENT_TOOLS } from './delegate/mcp.js';
 import type { DelegateIdRecord, PersistedJobs } from './delegate/record.js';
 import { startServer } from './server.js';
+import { testDual } from './engine/testing/testDual.js';
 
 const noGit = async () => {
   throw new Error('no git');
 };
 
-describe('Bug 复现：Windows .cmd 转义 / ClaudeBackend / DelegateJobs / Runner', () => {
+describe('Bug 复现：Windows .cmd 转义 / ClaudeBackend / DelegateJobs / 主会话', () => {
   let tmp: string;
   let fakeBin: string;
 
@@ -245,40 +246,6 @@ process.stdin.on('end', () => {
     expect(claudeRuns).toHaveLength(1);
   });
 
-  it('Bug 6: 旧 delegate 停用项仍留在 deny 中，并固定停用原生子代理工具', () => {
-    let denied: string[] = [];
-    const agyBackend: DelegateBackend = {
-      id: 'agy',
-      label: 'Agy',
-      available: () => true,
-      models: async () => ({ models: [], current: null, at: 0 }),
-      run: async () => ({ stopReason: 'end_turn', response: '', sessionId: 's', toolCalls: 0 }),
-    };
-    const r = new Runner({
-      sessionId: '11111111-2222-4333-8444-555555555555',
-      cwd: tmp,
-      isNew: true,
-      config: { model: 'haiku', effort: 'low' },
-      delegateBackends: { agy: agyBackend },
-      subagents: () => ({
-        delegate: { default: { backend: 'agy', group: 'agy', model: null, effort: null } },
-      }),
-      flagSettings: () => (denied.length ? { permissions: { deny: denied } } : {}),
-      hooks: {
-        onEvent: () => {},
-        onStatus: () => {},
-        onSettings: () => {},
-        onTurnEnd: () => {},
-        onExit: () => {},
-      },
-    });
-    denied = [DELEGATE_TOOL_NAME];
-    expect((r as any).withSubagentDeny([DELEGATE_TOOL_NAME])).toEqual([
-      ...DELEGATE_TOOL_NAMES,
-      ...NATIVE_SUBAGENT_TOOLS,
-    ]);
-  });
-
   it('Bug 7: Manager 运行中切换子代理类型（apply_flag_settings 全量替换）始终停用原生子代理工具，保留用户停用项', async () => {
     let subCfg: SubagentConfig = structuredClone(DEFAULT_SUBAGENTS);
     let userDisabled: string[] = ['SendMessage', 'NotebookEdit'];
@@ -290,6 +257,7 @@ process.stdin.on('end', () => {
       run: async () => ({ stopReason: 'end_turn', response: '', sessionId: 's', toolCalls: 0 }),
     });
     const m = new Manager({
+      dual: testDual(),
       dots: {} as never,
       sessions: {} as never,
       delegateBackends: { claude: okBackend('claude'), agy: okBackend('agy') },
@@ -304,7 +272,7 @@ process.stdin.on('end', () => {
     });
 
     const pushedDenies: string[][] = [];
-    const r = (m as any).createRunner('11111111-1111-4111-8111-111111111111', tmp, false, { model: 'sonnet', effort: 'medium' }, false) as Runner;
+    const r = (m as any).createRunner('11111111-1111-4111-8111-111111111111', tmp, false, { model: 'sonnet', effort: 'medium' }, false) as V2MainEngine;
     (r as any).mcp = {};
     Object.defineProperty(r, 'alive', { get: () => true });
     (r as any).request = async (subtype: string, extra: any) => {
@@ -372,6 +340,7 @@ process.stdin.on('end', () => {
       run: async () => ({ stopReason: 'end_turn', response: '', sessionId: 's', toolCalls: 0 }),
     });
     const m = new Manager({
+      dual: testDual(),
       dots: {} as never,
       sessions: {} as never,
       delegateBackends: { claude: okBackend('claude'), agy: okBackend('agy') },
@@ -381,7 +350,7 @@ process.stdin.on('end', () => {
       },
     });
     const sid = '22222222-2222-4222-8222-222222222222';
-    const r = (m as any).createRunner(sid, tmp, false, { model: 'sonnet', effort: 'medium' }, false) as Runner;
+    const r = (m as any).createRunner(sid, tmp, false, { model: 'sonnet', effort: 'medium' }, false) as V2MainEngine;
     // 模拟启动时未注册 cosyee MCP（如启动时 delegate 被停用或无可用后端）
     (r as any).mcp = null;
     (r as any).request = async (subtype: string) => {
@@ -408,6 +377,7 @@ process.stdin.on('end', () => {
       run: async () => ({ stopReason: 'end_turn', response: '', sessionId: 's', toolCalls: 0 }),
     });
     const m = new Manager({
+      dual: testDual(),
       dots: {} as never,
       sessions: {} as never,
       delegateBackends: { claude: okBackend('claude'), agy: okBackend('agy') },
@@ -423,7 +393,7 @@ process.stdin.on('end', () => {
 
     // 一个活着但响应快慢不一的 runner，用于制造并发乱序窗口
     const sidAlive = '33333333-3333-4333-8333-333333333333';
-    const rAlive = (m as any).createRunner(sidAlive, tmp, false, { model: 'sonnet', effort: 'medium' }, false) as Runner;
+    const rAlive = (m as any).createRunner(sidAlive, tmp, false, { model: 'sonnet', effort: 'medium' }, false) as V2MainEngine;
     (rAlive as any).mcp = {};
     Object.defineProperty(rAlive, 'alive', { get: () => true });
     const resolvers: (() => void)[] = [];

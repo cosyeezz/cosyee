@@ -15,6 +15,12 @@ export interface ClaudeOptions extends AccountOptions {
   messageMeta?: ClaudeMessageMeta;
   /** 仅在压缩钩子调用。自动压缩前有清单才暂缓一次，压缩后补回委派、计划和纪要。 */
   compactContext?(q: { sessionId: string; accountId: string; phase: 'before' | 'after'; planMode: boolean }): Promise<string | null>;
+  /** 每次执行工具前询问，返回拒绝理由 */
+  toolGate?(sessionId: string): string | null;
+  /** 每次执行 Bash 前询问，返回改写后的完整参数；null 表示照原样执行 */
+  rewriteCommand?(sessionId: string, input: Record<string, unknown>): Promise<Record<string, unknown> | null>;
+  /** 主代理每批工具执行完后询问，返回要附带的提醒 */
+  toolBatch?(sessionId: string, calls: { name: string; input: unknown }[]): string | null;
   toHost?(guest: string): string | null;
   watchAccounts?(cb: () => void): () => void;
 }
@@ -67,6 +73,9 @@ export function createClaudeAdapter(o: ClaudeOptions): EngineAdapter & Pick<Acco
         return o.compactContext?.({ sessionId: ctx.sessionId, accountId: ctx.accountId,
           phase: data.phase, planMode: data.planMode === true }) ?? null;
       }
+      if (op === 'toolGate') return o.toolGate?.(ctx.sessionId) ?? null;
+      if (op === 'toolBatch') return o.toolBatch?.(ctx.sessionId, payload as { name: string; input: unknown }[]) ?? null;
+      if (op === 'rewriteCommand') return await o.rewriteCommand?.(ctx.sessionId, payload as Record<string, unknown>) ?? null;
       if (op !== 'fork') throw fault('UNSUPPORTED', '未知的 Claude 宿主操作');
       const data = payload as { native: NativeSessionRef; cwd: string; anchor?: string };
       if (typeof data?.cwd !== 'string') throw fault('INVALID_ARGUMENT', '无效的 Claude 分叉请求');

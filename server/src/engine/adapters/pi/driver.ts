@@ -191,6 +191,8 @@ class PiSession extends Session {
       COSYEE_PI_RELOAD_MARKER: reloadMarker,
       COSYEE_PI_CANONICAL_TOOLS: JSON.stringify([...Object.keys(native), ...this.bridge.tools.map(t => t.name)]),
       COSYEE_PI_BOOT_ACTIVE_NATIVE: JSON.stringify(active) });
+    // 能力写在账号目录的 models.json，要赶在进程读取之前补好
+    await this.ctx.host.call('prepare', {}).catch(() => {});
     modelRevisions.set(this, piModelsRevision(s.account.home));
     if (this.closed) throw fault('SESSION_CLOSED', '会话已关闭');
     if (s.kind === 'oneshot' && s.ephemeral && s.unattended && s.cwd === this.ctx.workDir &&

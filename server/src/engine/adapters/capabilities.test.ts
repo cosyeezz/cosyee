@@ -4,6 +4,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { expect, it } from 'vitest';
 import type { EngineAdapter, GuestInstall } from '../contract.js';
+import { mainCaps, type EngineId } from '../types.js';
 
 const install: GuestInstall = { kind: 'npm', package: 'fixture', bin: 'fixture', version: '1' };
 const adaptersDir = path.dirname(fileURLToPath(import.meta.url));
@@ -31,9 +32,10 @@ function fixtureOptions() {
   };
 }
 
-it('自动枚举所有已注册适配器，login 能力声明与实际实现一致', async () => {
-  // 已知类型只限定覆盖下限，新增适配器仍由目录枚举自动纳入。
-  const knownTypes = ['agy', 'claude', 'codebuddy', 'codex', 'dsh', 'kirocli', 'pi'];
+// 已知类型只限定覆盖下限，新增适配器仍由目录枚举自动纳入。
+const knownTypes = ['agy', 'claude', 'codebuddy', 'codex', 'dsh', 'kirocli', 'pi'];
+
+async function loadAdapters() {
   const dirs = readdirSync(adaptersDir, { withFileTypes: true })
     .filter(e => e.isDirectory() && existsSync(path.join(adaptersDir, e.name, 'index.ts')))
     .map(e => e.name)
@@ -52,6 +54,19 @@ it('自动枚举所有已注册适配器，login 能力声明与实际实现一�
     }
   }
   expect(adapters.map(a => a.type).sort()).toEqual(dirs);
+  return adapters;
+}
+
+it.each(knownTypes)('%s 作主会话时的能力与适配器声明一致', async type => {
+  const adapter = (await loadAdapters()).find(a => a.type === type)!;
+  const declared = (id: string) => adapter.capabilities.some(c => c.id === id && !c.disabledReason);
+  const caps = mainCaps(type as EngineId);
+  expect({ steer: caps.steer, rewind: !!caps.rewind, fork: caps.fork, compact: !!caps.compact, images: caps.images })
+    .toEqual({ steer: declared('steer'), rewind: declared('rewind'), fork: declared('fork'), compact: declared('compact'), images: declared('images') });
+});
+
+it('自动枚举所有已注册适配器，login 能力声明与实际实现一致', async () => {
+  const adapters = await loadAdapters();
   for (const adapter of adapters) {
     const declared = adapter.capabilities.some(c => c.id === 'login');
     const implemented = typeof adapter.login === 'function';

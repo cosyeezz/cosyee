@@ -2,6 +2,7 @@ import { describe, expect, it, vi } from 'vitest';
 import { BUILTIN_SKILLS, type SkillMode } from '@cosyee/shared';
 import { Manager } from './claude/manager.js';
 import { HttpError } from './workspaces.js';
+import { testDual } from './engine/testing/testDual.js';
 
 describe('内置 skill 整合、云端不可用集合与 API 保护', () => {
   // 内置 skill（cosyee:browser、cosyee:ship…）没设过时下发为「开」
@@ -21,7 +22,7 @@ describe('内置 skill 整合、云端不可用集合与 API 保护', () => {
 
   const makeManager = (stored: Record<string, SkillMode> | null, disk: string[] = [], synced: string[] = []) => {
     const setMany = vi.fn();
-    const m = new Manager((stored ? { skills: { get: () => stored, setMany } } : {}) as never) as any;
+    const m = new Manager({ dual: testDual(), ...(stored ? { skills: { get: () => stored, setMany } } : {}) } as never) as any;
     // Shared roots supply local folders. Only the CLI can report namespaced plug-ins and cloud skills.
     m.scanDiskSkills = () => disk.filter(name => !name.includes(':')).map(name => ({ name, source: 'userSettings' }));
     m.initSkills.set('sid', [...disk.filter(name => name.includes(':')), ...synced]);
@@ -182,7 +183,7 @@ describe('内置 skill 整合、云端不可用集合与 API 保护', () => {
         seen: () => base,
         addSeen: vi.fn((names: string[]) => { base = [...new Set([...(base ?? []), ...names])]; }),
       };
-      const m = new Manager({ skills: store } as never) as any;
+      const m = new Manager({ dual: testDual(), skills: store } as never) as any;
       m.scanDiskSkills = () => disk.filter(name => !name.includes(':')).map(name => ({ name, source: 'userSettings' }));
       m.initSkills.set('sid', [...disk.filter(name => name.includes(':')), ...init]);
       return { m, store, modes: (): Record<string, SkillMode> => m.skillModes('sid', '/w') };

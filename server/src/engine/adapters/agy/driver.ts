@@ -938,7 +938,7 @@ export function createAgyDriver(ctx: DriverContext, opts: AgyOptions = {}): Engi
         await session.open();
         writers.add(writer(session.native!.id));
         return session;
-      } catch (e) { await session.close(); throw e; }
+      } catch (e) { return await session.failStart(e); }
     },
     release, dispose: () => release(),
   };

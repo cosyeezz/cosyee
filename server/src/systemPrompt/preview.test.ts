@@ -3,16 +3,15 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { Manager } from '../claude/manager.js';
-import * as bin from '../claude/bin.js';
-import { Runner } from '../claude/runner.js';
 import { type RunnerInit } from '../claude/runnerTypes.js';
-import { bridge } from '../engine/agy/bridge.js';
-import { PiEngine } from '../engine/pi/index.js';
-import { CodexEngine } from '../engine/codex/index.js';
-import { AgyEngine } from '../engine/agy/index.js';
-import { describe, expect, it, vi } from 'vitest';
+import * as evolveSkill from '../evolve/skill.js';
+import { DecisionStore } from '../claude/decisionStore.js';
+import type { ResourceRequest } from '../engine/contract.js';
+import { createAppTools, type AppToolContext } from '../engine/host/appTools.js';
+import { createDecisionHost } from '../engine/host/decisions.js';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { agentSystemPrompt, BUILTIN_AGENTS } from '../delegate/agents.js';
-import { DELEGATE_TOOL_NAMES, NATIVE_SUBAGENT_TOOLS } from '../delegate/mcp.js';
+import { NATIVE_SUBAGENT_TOOLS } from '../delegate/mcp.js';
 import { FACTORY_TEXTS } from '../delegate/texts.js';
 import { assembleMainPrompt, joinPromptSegments } from './assemble.js';
 import { delegateChannelNote } from './delegate.js';
@@ -23,135 +22,124 @@ import {
   mainPromptPreview,
   PromptPreviewError,
 } from './preview.js';
+import { testDual } from '../engine/testing/testDual.js';
 
 describe('mainPromptPreview', () => {
-  function fixture(engine: string, disabledTools: string[], available = true, skills: Record<string, 'on'> = { 'preview-sample': 'on' }) {
+  const dirs: string[] = [];
+  afterEach(() => {
+    vi.restoreAllMocks();
+    vi.unstubAllEnvs();
+    for (const dir of dirs.splice(0)) fs.rmSync(dir, { recursive: true, force: true });
+  });
+
+  /** 同一份会话设置，一边取界面预览，一边取新引擎实际要发的提示词。 */
+  function fixture(engine: AppToolContext['engine'], o: { disabledTools?: string[]; permissionMode?: 'auto' | 'plan'; evolve?: boolean } = {}) {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'cosyee-prompt-preview-'));
+    dirs.push(root);
+    vi.spyOn(os, 'homedir').mockReturnValue(root);
+    vi.stubEnv('CLAUDE_CONFIG_DIR', root);
+    const cwd = path.join(root, 'project');
+    fs.mkdirSync(cwd);
+    const skillOverrides = { 'preview-sample': 'on', 'preview-global': 'on', 'preview-native': 'on', 'preview-legacy': 'on' } as const;
+    for (const [dir, name, description] of [
+      [path.join(cwd, '.agents'), 'preview-sample', '测试技能'],
+      [path.join(root, '.agents'), 'preview-global', '全局技能'],
+      [path.join(cwd, '.claude'), 'preview-native', '原生项目技能'],
+      [root, 'preview-legacy', '原生用户技能'],
+      [path.join(cwd, '.agents'), 'preview-unset', '未启用技能'],
+    ] as const) {
+      const skill = path.join(dir, 'skills', name);
+      fs.mkdirSync(skill, { recursive: true });
+      fs.writeFileSync(path.join(skill, 'SKILL.md'), `---\ndescription: ${description}\n---\n正文`);
+    }
     const subagents = { delegate: { default: { backend: 'claude', group: 'claude', model: null, effort: null } } };
     const disabledAgents = ['verify'];
-    const delegateBackends = { claude: { id: 'claude', available: () => available } };
+    const delegateBackends = { claude: { id: 'claude', available: () => true } };
+    const config = { model: 'sonnet', effort: 'medium', permissionMode: o.permissionMode } as const;
+    const decisionStore = new DecisionStore(root);
+    const evolve = { enabled: o.evolve ?? false };
     const manager = new Manager({
-      skills: { get: () => ({ ...skills }) },
-      dots: {}, engines: { get: () => ({ engine }) }, evolve: { enabled: false }, delegateBackends,
-      toolProfiles: { resolve: () => 'test', get: () => ({ disabledTools, disabledAgents, subagents }) },
+      dual: testDual(), decisions: decisionStore, evolve, delegateBackends, dots: {},
+      skills: { get: () => ({ ...skillOverrides }) }, configs: { get: () => config },
+      engines: { get: () => ({ engine }) },
+      toolProfiles: { resolve: () => 'test', get: () => ({ disabledTools: o.disabledTools ?? [], disabledAgents, subagents }) },
     } as never);
-    const init = {
-      sessionId: 'test', config: { model: 'sonnet', effort: 'medium' }, hooks: {}, isNew: true,
-      delegateBackends, subagents: () => subagents, disabledAgents: () => disabledAgents,
-      flagSettings: () => manager['toolFlagSettings']('test'),
-    } as unknown as RunnerInit;
-    const preview = () => mainPromptPreview({ appPromptParts: id => manager.appPromptParts(id) }, 'test').segments;
-    return { manager, init, preview };
+    manager['cwdOf'].set('test', cwd);
+    const tools = createAppTools();
+    tools.register({
+      engine, accountId: 'a', onNativeId() {}, intent: async () => ({ outcome: 'confirmed' }),
+      init: {
+        sessionId: 'test', cwd, isNew: true, config, hooks: {}, evolve, delegateBackends, decisionStore,
+        decisions: createDecisionHost({ store: decisionStore, notesPrompts: true }),
+        delegateJobs: {}, subagents: () => subagents, disabledAgents: () => disabledAgents,
+        flagSettings: () => ({ ...manager['toolFlagSettings']('test'), skillOverrides }),
+      } as unknown as RunnerInit,
+    });
+    const request: ResourceRequest = { type: engine, accountId: 'a', sessionId: 'test', cwd, kind: 'chat', ephemeral: false, unattended: false };
+    return {
+      root, cwd,
+      resolve: () => tools.resources.resolve(request),
+      preview: () => mainPromptPreview({ appPromptParts: id => manager.appPromptParts(id) }, 'test').segments,
+    };
   }
 
-  it.each([
-    [true, false, true],
-    [true, true, false],
-    [false, false, true],
-  ] as const)('Claude 可用 %s、停用 delegate 工具 %s 与启动参数一致', (available, disabled, expected) => {
-    const deny = disabled ? ['mcp__cosyee__delegate'] : [];
-    const { init, preview } = fixture('claude', deny, available);
-    const runner = new Runner({ ...init, cwd: process.cwd(), claudePath: 'claude.exe' });
-    // 走完 Runner.start 的工具禁用与参数构造，在创建子进程前截获实参。
-    let args: string[] = [];
-    const spawn = vi.spyOn(bin, 'spawnSpec').mockImplementation((_, argv) => {
-      args = argv;
-      throw new Error('capture argv');
-    });
-    const api = vi.spyOn(bin, 'apiFlagEnv').mockReturnValue(null);
-    try {
-      expect(() => runner.start()).toThrow('capture argv');
-    } finally {
-      api.mockRestore();
-      spawn.mockRestore();
-    }
-    const settings = JSON.parse(args[args.indexOf('--settings') + 1]!);
-    expect(new Set(settings.permissions.deny)).toEqual(
-      new Set([...NATIVE_SUBAGENT_TOOLS, ...(disabled ? DELEGATE_TOOL_NAMES : [])]),
-    );
+  it.each([false, true])('Claude 停用 EnterPlanMode %s 时，预览与实际提示词、停用清单一致', async disabled => {
+    const { resolve, preview } = fixture('claude', { disabledTools: disabled ? ['EnterPlanMode'] : [] });
+    const actual = await resolve();
+    expect(actual.resources.tools.disable).toEqual(expect.arrayContaining([...NATIVE_SUBAGENT_TOOLS]));
+    expect(actual.resources.tools.disable!.includes('EnterPlanMode')).toBe(disabled);
     const segments = preview();
-    expect(segments.filter(s => s.id === 'main:delegate')).toHaveLength(expected ? 1 : 0);
-    const text = args[args.indexOf('--append-system-prompt') + 1]!;
-    expect(joinPromptSegments(segments)).toBe(text);
+    expect(segments.filter(s => s.id === 'main:delegate')).toHaveLength(1);
+    expect(actual.systemPrompt!.includes('计划模式：')).toBe(!disabled);
+    expect(actual.systemPrompt).toBe(joinPromptSegments(segments));
   });
 
-  it.each(['auto', 'plan', undefined] as const)('agy 从 %s 切换权限后预览仍按启动权限拼装', permissionMode => {
-    const { manager, init, preview } = fixture('agy', []);
-    init.cwd = process.cwd();
-    init.config = { ...init.config, permissionMode };
-    const engine = new AgyEngine(init, { agyPath: '', accountDir: null, onNativeId: () => {} });
-    const registration = bridge(engine, init, engine['jobs'], () => [], '');
-    engine['mcp'] = registration;
-    manager['runners'].set('test', engine);
-    try {
-      expect(registration.append.includes('计划模式：')).toBe(permissionMode === 'plan');
-      expect(joinPromptSegments(preview())).toBe(registration.append);
-      const next = permissionMode === 'plan' ? 'auto' : 'plan';
-      engine.setConfig({ ...engine.config, permissionMode: next });
-      expect(engine.config.permissionMode).toBe(next);
-      expect(registration.currentAppend()).toBe(registration.append);
-      expect(joinPromptSegments(preview())).toBe(registration.append);
-    } finally {
-      registration.dispose();
+  it.each(['auto', 'plan', undefined] as const)('agy 权限为 %s 时预览与实际提示词一致', async permissionMode => {
+    const { resolve, preview } = fixture('agy', { permissionMode });
+    const { systemPrompt } = await resolve();
+    expect(systemPrompt!.includes('计划模式：')).toBe(permissionMode === 'plan');
+    expect(systemPrompt).toBe(joinPromptSegments(preview()));
+  });
+
+  it.each([true, false])('自我优化开关为 %s 时，各引擎的预览和实际提示词同时带或不带【问题上报】', async evolve => {
+    vi.spyOn(evolveSkill, 'currentEvolveWrapper').mockReturnValue('cosyee-evolve');
+    for (const engine of ['claude', 'codex', 'pi', 'agy'] as const) {
+      const { resolve, preview } = fixture(engine, { evolve });
+      expect(preview().some(s => s.id === 'main:report'), engine).toBe(evolve);
+      expect((await resolve()).systemPrompt!.includes('【问题上报】'), engine).toBe(evolve);
     }
   });
 
-  it.each(['pi', 'codex', 'agy'] as const)('%s 预览与引擎生成的应用段一致', engine => {
-    const cwd = fs.mkdtempSync(path.join(os.tmpdir(), 'cosyee-prompt-preview-'));
-    const homedir = vi.spyOn(os, 'homedir').mockReturnValue(cwd);
-    try {
-      vi.stubEnv('CLAUDE_CONFIG_DIR', cwd);
-      const project = path.join(cwd, 'project');
-      fs.mkdirSync(project);
-      fs.writeFileSync(path.join(project, 'CLAUDE.md'), '项目指令');
-      const skillOverrides = { 'preview-sample': 'on', 'preview-global': 'on', 'preview-native': 'on', 'preview-legacy': 'on' } as const;
-      const { manager, init, preview } = fixture(engine, [], false, skillOverrides);
-      for (const [root, name, description] of [
-        [path.join(project, '.agents'), 'preview-sample', '测试技能'],
-        [path.join(cwd, '.agents'), 'preview-global', '全局技能'],
-        [path.join(project, '.claude'), 'preview-native', '原生项目技能'],
-        [cwd, 'preview-legacy', '原生用户技能'],
-        [path.join(project, '.agents'), 'preview-unset', '未启用技能'],
-      ] as const) {
-        const skill = path.join(root, 'skills', name);
-        fs.mkdirSync(skill, { recursive: true });
-        fs.writeFileSync(path.join(skill, 'SKILL.md'), `---\ndescription: ${description}\n---\n正文`);
-      }
-      init.flagSettings = () => ({ ...manager['toolFlagSettings']('test'), skillOverrides });
-      init.cwd = project;
-      manager['cwdOf'].set('test', project);
-      const scan = vi.spyOn(fs, 'readdirSync');
-      let segments;
-      try {
-        segments = preview();
-        expect(scan.mock.calls.map(([dir]) => path.basename(String(dir)))).not.toContain('agents');
-      } finally {
-        scan.mockRestore();
-      }
-      expect(segments.at(-1)?.id).toBe('main:engine');
-      expect(segments.at(-1)?.text).toContain('preview-sample 测试技能');
-      expect(segments.at(-1)?.text).toContain('preview-global 全局技能');
-      expect(segments.at(-1)?.text).not.toMatch(/preview-native|preview-legacy|preview-unset/);
-      expect(segments.find(s => s.id === 'main:work')!.text.includes('计划模式：')).toBe(engine !== 'agy');
-      expect(segments.some(s => s.id === 'main:report')).toBe(false);
-      const guidance = segments.find(s => s.id === 'main:delegate')!.text;
-      expect(guidance).toContain(engine === 'agy' ? 'mcp_cosyee_delegate' : 'mcp__cosyee__delegate');
-      expect(guidance).toContain('深度调研必须委派');
-      expect(guidance).not.toContain('verify');
-      const text = joinPromptSegments(segments);
-      if (engine === 'agy') {
-        const registration = bridge(init as never, init, {} as never, () => [], '');
-        try { expect(registration.append).toBe(text); } finally { registration.dispose(); }
-      } else {
-        const actual = engine === 'pi'
-          ? new PiEngine(init, { sessionFile: path.join(cwd, 'session.json') } as never)['prompt']()
-          : new CodexEngine(init, {} as never)['renderPrompt']();
-        expect(actual).toBe([text, '项目指令'].join('\n\n'));
-      }
-    } finally {
-      homedir.mockRestore();
-      vi.unstubAllEnvs();
-      fs.rmSync(cwd, { recursive: true, force: true });
-    }
+  it.each(['pi', 'codex', 'agy'] as const)('%s 预览与新引擎实际要发的应用段一致', async engine => {
+    const { resolve, preview } = fixture(engine);
+    const scan = vi.spyOn(fs, 'readdirSync');
+    const segments = preview();
+    expect(scan.mock.calls.map(([dir]) => path.basename(String(dir)))).not.toContain('agents');
+    scan.mockRestore();
+    const last = segments.at(-1)!;
+    expect(last.id).toBe('main:engine');
+    expect(last.text).toContain('preview-sample 测试技能');
+    expect(last.text).toContain('preview-global 全局技能');
+    expect(last.text).not.toMatch(/preview-native|preview-legacy|preview-unset/);
+    expect(segments.find(s => s.id === 'main:work')!.text.includes('计划模式：')).toBe(engine !== 'agy');
+    expect(segments.some(s => s.id === 'main:report')).toBe(false);
+    const guidance = segments.find(s => s.id === 'main:delegate')!.text;
+    expect(guidance).toContain(engine === 'agy' ? 'mcp_cosyee_delegate' : 'mcp__cosyee__delegate');
+    expect(guidance).toContain('深度调研必须委派');
+    expect(guidance).not.toContain('verify');
+    const { systemPrompt } = await resolve();
+    expect(systemPrompt).toBe(joinPromptSegments(preview()));
+  });
+
+  it.each(['claude', 'codex', 'pi', 'agy'] as const)('%s：只有不会自己读 CLAUDE.md 的 Codex 和 Pi 由宿主附上用户与项目指令', async engine => {
+    const { root, cwd, resolve, preview } = fixture(engine);
+    fs.mkdirSync(path.join(cwd, '.claude'), { recursive: true });
+    fs.writeFileSync(path.join(root, 'CLAUDE.md'), '用户指令');
+    fs.writeFileSync(path.join(cwd, 'CLAUDE.md'), '项目指令');
+    fs.writeFileSync(path.join(cwd, '.claude', 'CLAUDE.md'), '项目补充');
+    const { systemPrompt } = await resolve();
+    const files = engine === 'codex' || engine === 'pi' ? ['用户指令', '项目指令', '项目补充'] : [];
+    expect(systemPrompt).toBe([joinPromptSegments(preview()), ...files].join('\n\n'));
   });
 
   it('segments 与 appPromptParts 逐段一致，并按段附 target', () => {

@@ -23,6 +23,7 @@ import { Sessions } from './sessions.js';
 import { DotState } from './state.js';
 import { Trash } from './trash.js';
 import { StateStore, Workspaces } from './workspaces.js';
+import { testDual } from './engine/testing/testDual.js';
 
 function fakeJwt(payload: Record<string, unknown>): string {
   const b64 = (o: unknown) => Buffer.from(JSON.stringify(o)).toString('base64url');
@@ -1859,6 +1860,7 @@ describe('HTTP 路由与 Manager codex 路线选择', () => {
     };
 
     const manager = new Manager({
+      dual: testDual(),
       dots,
       sessions,
       pins,

@@ -16,6 +16,7 @@ import { Manager } from './claude/manager.js';
 import { DotState } from './state.js';
 import { Sessions } from './sessions.js';
 import { StateStore, Workspaces, migrateSubagents, parseSubagents, sanitizeSubagents } from './workspaces.js';
+import { testDual } from './engine/testing/testDual.js';
 
 const stores = new TestStores();
 const temps: string[] = [];
@@ -493,6 +494,7 @@ describe('固定委派：委派后端不可用时也不退回原生', () => {
     let agyAvail = false;
 
     const manager = new Manager({
+      dual: testDual(),
       dots,
       sessions,
       delegateBackends: {

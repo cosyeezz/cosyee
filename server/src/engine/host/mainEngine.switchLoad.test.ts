@@ -3,7 +3,6 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { pathToFileURL } from 'node:url';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { SessionConfig } from '@cosyee/shared';
 import { Manager, type SessionConfigStore } from '../../claude/manager.js';
@@ -620,7 +619,6 @@ function createSwitchHarness(engine: NativeEngine, opts: { timings?: Partial<Run
   };
   const manager = new Manager({
     dual,
-    piV2: true,
     dots,
     stops,
     queues,

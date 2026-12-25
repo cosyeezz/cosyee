@@ -59,6 +59,64 @@ describe('M12 压缩后按需重建并用上新参数（真引擎路径 + 假 CL
     expect(mainStarts(f).at(-1)?.settingsDeny ?? []).toContain('NotebookEdit');
   }, 30_000);
 
+  it('停用工具后又恢复：压缩后不重建；启动时就停用的工具不算运行中停用', async () => {
+    const f = crashFixture(); active.push(f);
+    const h = f.boot();
+    await h.manager.applyToolProfile({ tools: { CronCreate: false } }, 'new');
+    await startIdleSession(f, h);
+    const runner = h.manager['runners'].get(SID)!;
+    expect(mainStarts(f).at(-1)?.settingsDeny ?? []).toContain('CronCreate');
+
+    await h.manager.applyToolProfile({ tools: { NotebookEdit: false } }, 'live');
+    expect(runner.liveDisabled).toEqual(['NotebookEdit']);
+    expect(runner.resetPending).toBe(true);
+    await h.manager.applyToolProfile({ tools: { NotebookEdit: true } }, 'live');
+    expect(runner.liveDisabled).toEqual([]);
+    expect(runner.resetPending).toBe(false);
+
+    await runCompact(f, h);
+    await until(() => runner.compactedAt > 0 && runner.status === 'idle', '压缩完成');
+    const before = f.received().length;
+    h.send('压缩后普通消息');
+    await until(() => f.received().length === before + 1 && h.manager['runners'].get(SID)?.status === 'idle', '压缩后回合结束');
+    expect(h.manager['runners'].get(SID)).toBe(runner);
+  }, 30_000);
+
+  it('全局注入：改回启动时的内容就不再重建，内容没变的重复保存不推迟重建', async () => {
+    const f = crashFixture(); active.push(f);
+    const assetsDir = path.join(f.root, 'user-assets-revert');
+    fs.mkdirSync(path.join(assetsDir, 'hello'), { recursive: true });
+    const save = (text: string) => {
+      fs.writeFileSync(path.join(assetsDir, 'hello', 'global.md'), `- [主] ${text}\n`, 'utf8');
+      h.manager.onGlobalInjectionChanged();
+    };
+    const h = f.boot();
+    setUserAssetsRoot(assetsDir);
+    save('规则ONE');
+    await startIdleSession(f, h);
+    const runner = h.manager['runners'].get(SID)!;
+
+    save('规则ONE');
+    expect(runner.resetPending).toBe(false);
+    save('规则TWO');
+    expect(runner.resetPending).toBe(true);
+    const changedAt = runner.liveChangedAt;
+    expect(changedAt).toBeGreaterThan(0);
+    await new Promise(done => setTimeout(done, 10));
+    save('规则TWO');
+    expect(runner.liveChangedAt).toBe(changedAt);
+    save('规则ONE');
+    expect(runner.resetPending).toBe(false);
+
+    await runCompact(f, h);
+    await until(() => runner.compactedAt > 0 && runner.status === 'idle', '压缩完成');
+    expect(h.manager['runners'].get(SID)).toBe(runner);
+
+    save('规则TWO');
+    await runCompact(f, h);
+    await until(() => h.manager['runners'].get(SID) !== runner && (mainStarts(f).at(-1)?.appendPrompt ?? '').includes('规则TWO'), '再次改动后压缩重建');
+  }, 30_000);
+
   it('全局注入（global.md）：没压缩不重建，压缩后重建并用上新 --append-system-prompt', async () => {
     const f = crashFixture(); active.push(f);
     const assetsDir = path.join(f.root, 'user-assets');

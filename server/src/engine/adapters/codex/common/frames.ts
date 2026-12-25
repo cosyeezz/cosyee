@@ -1,4 +1,4 @@
-// C 组共用的纯帧转换，沿用 kit/shaper 和 toolNames，驱动不加载宿主 kit。
+// Codex 与 Agy 共用的纯帧转换：引擎事件 → 会话流，以及原生工具名换算。
 import { randomUUID } from 'node:crypto';
 import { canonicalCosyeeToolName, normalizeAgyFile } from '@cosyee/shared';
 import type { Json } from './rpc.js';

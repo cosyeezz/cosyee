@@ -94,6 +94,7 @@ export class ClaudeSession implements DriverSession {
           SessionStart: [{ matcher: 'compact', hookCallbackIds: ['after-compact'] }],
           UserPromptSubmit: [{ hookCallbackIds: ['prompt-context'] }],
           PostToolUse: [{ hookCallbackIds: ['tool-context'] }],
+          PostToolBatch: [{ hookCallbackIds: ['tool-batch'] }],
         },
       });
       this.models = modelsFrom(init);
@@ -200,6 +201,12 @@ export class ClaudeSession implements DriverSession {
       // 拒绝也会作废在途回读；只有最后一次操作负责重新确认状态。
       if (cli === this.cli && read === this.settingsRead && !this.stopping && !this.exited) await this.refreshSettings();
     }
+  }
+
+  /** 让命令行把标题写进自己的会话记录，命令行里续接时看到的名字才一致。 */
+  async rename(title: string): Promise<void> {
+    if (this.exited) throw fault('SESSION_CLOSED', 'Claude 会话已关闭');
+    await this.cli.request('rename_session', { title, source: 'host', session_id: this.native?.id ?? this.spec.sessionId });
   }
 
   private begin(id: string, messageIds: string[]) {
@@ -498,17 +505,23 @@ export class ClaudeSession implements DriverSession {
           void this.afterTool(cli, id, input);
           return;
         }
+        if (callback === 'tool-batch') {
+          void this.afterBatch(cli, id, input);
+          return;
+        }
         const refuse = (reason: string) => cli.respond(id, { hookSpecificOutput: { hookEventName: 'PreToolUse',
           permissionDecision: 'deny', permissionDecisionReason: reason } });
         if (callback !== 'tool-policy') return cli.respond(id, {});
         if (!this.current.allows(input.tool_name)) return refuse(deny.message);
         // 命令行在计划模式里对外部 MCP 只是转来询问，而宿主不逐次弹授权，所以由这里决定。
         const planning = typeof input.permission_mode === 'string' ? input.permission_mode === 'plan' : this.planMode;
-        if (!planning || !/^mcp__(?!cosyee__)/.test(input.tool_name)) return cli.respond(id, {});
-        void this.declaredReadOnly(cli, input.tool_name).then(ok => {
+        const ask = planning && /^mcp__(?!cosyee__)/.test(input.tool_name);
+        void this.gate().then(async stop => {
+          const reason = stop || (ask && !await this.declaredReadOnly(cli, input.tool_name) ? PLAN_MCP_DENIED : '');
+          const updatedInput = !reason && input.tool_name === 'Bash' ? await this.rewrite(input) : null;
           try {
-            if (ok) cli.respond(id, {});
-            else refuse(PLAN_MCP_DENIED);
+            if (reason) refuse(reason);
+            else cli.respond(id, updatedInput ? { hookSpecificOutput: { hookEventName: 'PreToolUse', updatedInput } } : {});
           } catch { /* 进程已退出 */ }
         });
         return;
@@ -581,6 +594,23 @@ export class ClaudeSession implements DriverSession {
   }
 
   /** 自动压缩前先问宿主有没有清单；有时暂缓一次压缩，清单经下次上下文注入。 */
+  /** 宿主要求停下时给出理由，例如正在换号或重启 */
+  private async gate(): Promise<string> {
+    try {
+      const result = await this.ctx.host.call('toolGate', {}, { sessionId: this.spec.sessionId });
+      return typeof result === 'string' ? result : '';
+    } catch { return ''; } // 出错就放行
+  }
+
+  /** 宿主改写后的 Bash 参数。只换参数，不带权限决定 */
+  private async rewrite(input: Json): Promise<Json | null> {
+    try {
+      const result = await this.ctx.host.call('rewriteCommand',
+        { tool_name: 'Bash', tool_input: input.tool_input, session_id: input.session_id, cwd: input.cwd }, { sessionId: this.spec.sessionId });
+      return result && typeof result === 'object' ? result as Json : null;
+    } catch { return null; } // 出错就照原样执行
+  }
+
   private async beforeCompact(cli: ClaudeCli, id: string, input: Json) {
     if (input.trigger === 'manual' || this.compacting?.trigger === 'manual') {
       cli.respond(id, {});
@@ -660,6 +690,18 @@ export class ClaudeSession implements DriverSession {
       if (this.originals.size > 64) this.originals.delete(this.originals.keys().next().value!);
     }
     this.respondHook(cli, id, 'PostToolUse', Object.keys(output).length ? output : undefined);
+  }
+
+  /** 一批工具执行完，宿主可附一句提醒。引擎内子代理的不算 */
+  private async afterBatch(cli: ClaudeCli, id: string, input: Json) {
+    let text: unknown;
+    const calls = Array.isArray(input.tool_calls) ? input.tool_calls.flatMap((call: Json) =>
+      typeof call?.tool_name === 'string' ? [{ name: call.tool_name, input: call.tool_input }] : []) : [];
+    if (calls.length && !input.agent_id && !input.parent_tool_use_id) {
+      try { text = await this.ctx.host.call('toolBatch', calls, { sessionId: this.spec.sessionId }); }
+      catch { /* 出错就不提醒 */ }
+    }
+    this.respondHook(cli, id, 'PostToolBatch', typeof text === 'string' && text ? { additionalContext: text } : undefined);
   }
 
   /** 截短只给模型看，界面仍显示原文 */

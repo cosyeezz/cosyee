@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { DELEGATE_ROUTE_SUBTYPE, type DelegateNotification } from '@cosyee/shared';
-import { Runner } from '../claude/runner.js';
+import type { RunnerInit } from '../claude/runnerTypes.js';
+import { appDelegateContext } from '../engine/host/appToolsDelegate.js';
 import type { Json } from '../transcript.js';
 import { type DelegateAgent, setRemoteAgentsProvider } from './agents.js';
 import { BackendError, type BackendResult, type BackendRunOptions, type DelegateBackend } from './backend.js';
@@ -501,74 +502,24 @@ describe('DelegateJobs remote routing', () => {
   });
 });
 
-describe('Runner remote routing', () => {
-  afterEach(() => {
-    setRemoteAgentsProvider(null);
-  });
+describe('主会话的远程委派路由', () => {
+  afterEach(() => setRemoteAgentsProvider(null));
 
-  it('routes remote agent to RemoteBackend and excludes remote from anyAvailableBackend', () => {
+  it('远程机器走远程后端，不把远程当成本地默认后端', () => {
     setRemoteAgentsProvider(() => [makeRemoteAgent('mac-mini')]);
+    const run = async () => ({ stopReason: 'end_turn', response: 'ok', sessionId: 's1', toolCalls: 0 });
+    const remote = makeBackend('remote', run);
+    const context = (local: boolean) => appDelegateContext({
+      cwd: process.cwd(), delegateBackends: { claude: makeBackend('claude', run, local), remote },
+    } as unknown as RunnerInit, { model: 'sonnet', effort: 'medium' });
 
-    const fakeRemote = makeBackend('remote', async () => ({
-      stopReason: 'end_turn',
-      response: 'ok',
-      sessionId: 's1',
-      accountId: 'mac-mini',
-      toolCalls: 0,
-    }));
-    const unavailableLocal = makeBackend(
-      'claude',
-      async () => ({ stopReason: 'end_turn', response: 'ok', sessionId: 's2', toolCalls: 0 }),
-      false,
-    );
-    const availableLocal = makeBackend(
-      'claude',
-      async () => ({ stopReason: 'end_turn', response: 'ok', sessionId: 's3', toolCalls: 0 }),
-      true,
-    );
-
-    const noopHooks = {
-      onEvent: () => {},
-      onStatus: () => {},
-      onPhase: () => {},
-      onSettings: () => {},
-      onTurnEnd: () => {},
-      onExit: () => {},
-    };
-
-    // 仅 remote 可用时，anyAvailableBackend 必须返回 null（不把 remote 当本地默认后端）
-    const rNoLocal = new Runner({
-      sessionId: '11111111-2222-4333-8444-555555555551',
-      cwd: process.cwd(),
-      isNew: true,
-      config: { model: 'sonnet', effort: 'medium' },
-      delegateBackends: { claude: unavailableLocal, remote: fakeRemote },
-      hooks: noopHooks,
+    const none = context(false);
+    expect(none.backend).not.toBe(remote);
+    expect(none.backend!.available()).toBe(false);
+    expect(none.defaults).toBeNull();
+    expect(none.backendFor!('remote')).toBe(remote);
+    expect(context(true).route!('mac-mini')).toEqual({
+      backend: remote, accountId: 'mac-mini', defaults: { model: null, effort: null },
     });
-    expect((rNoLocal as unknown as { anyAvailableBackend: () => DelegateBackend | null }).anyAvailableBackend()).toBeNull();
-    expect((rNoLocal as unknown as { backendFor: (id: string) => DelegateBackend | null }).backendFor('remote')).toBe(fakeRemote);
-
-    // 有可用本地后端时，通过 CosyeeMcp 的 ctx().route('mac-mini') 返回 remote 后端 + 机器名
-    const rWithLocal = new Runner({
-      sessionId: '11111111-2222-4333-8444-555555555552',
-      cwd: process.cwd(),
-      isNew: true,
-      config: { model: 'sonnet', effort: 'medium' },
-      claudePath: process.execPath,
-      delegateBackends: { claude: availableLocal, remote: fakeRemote },
-      hooks: noopHooks,
-    });
-    try {
-      rWithLocal.start();
-      const mcp = (rWithLocal as unknown as { mcp: { ctx: () => DelegateCtx } }).mcp;
-      const routed = mcp.ctx().route?.('mac-mini');
-      expect(routed).toEqual({
-        backend: fakeRemote,
-        accountId: 'mac-mini',
-        defaults: { model: null, effort: null },
-      });
-    } finally {
-      rWithLocal.kill();
-    }
   });
 });

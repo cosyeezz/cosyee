@@ -6,7 +6,7 @@ import { delegateAvailability, fallbackRoute, nextChainGroup, resolveRoute, rout
 import { routeUnavailableReason, unavailableDelegateBackend } from '../kit/routeReason.js';
 import { agentScope } from './appResources.js';
 
-// kit.delegateContext 需要 EngineCore 实例且固定默认账号。只从当前注册的 Manager 取路线，不另建旧运行器。
+// 只从当前注册的 Manager 取路线，不自己拼一份。
 export function appDelegateContext(init: RunnerInit, parent: SessionConfig): DelegateCtx & { routeUnavailableReason(name: string): string } {
   const backends = init.delegateBackends ?? {};
   const deps: RouteDeps = {

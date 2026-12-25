@@ -1266,7 +1266,8 @@ async function assembleServer(
     return () => { listeners.delete(cb); };
   };
   const localPi = placement.piGuest
-    ? piPlacement(placement.routing.machine, () => accountsOpen() ? piAccounts : null, placement.piGuest)
+    ? piPlacement(placement.routing.machine, () => accountsOpen() ? piAccounts : null, placement.piGuest,
+      hostBlocked('pi'))
     : undefined;
   const toolResults = new ToolResults({
     dataHome: opts.stateFile ? path.dirname(opts.stateFile) : cosyeeHome(), scheduler,
@@ -1351,7 +1352,6 @@ async function assembleServer(
   const manager = new Manager({
     capabilities,
     dual,
-    piV2: true,
     deferRecover: true,
     useAccount,
     claudeGeneration,
@@ -1381,14 +1381,6 @@ async function assembleServer(
       if (id && hostGate('codex', id)) return engineModels('codex', id);
       const list = await codexBackend.models({ cwd: cosyeeHome(), accountId, refresh });
       return mapCodexModels(list);
-    },
-    codexCachedModels: (accountId) => {
-      try {
-        const list = codexBackend.cachedModels(accountId);
-        return list?.models.length ? mapCodexModels(list) : null;
-      } catch {
-        return null;
-      }
     },
     agyModels: async (id, refresh) => {
       const account = id ? agyAccounts?.accountFor(id) : agyAccounts?.activeAccount();
@@ -2640,11 +2632,6 @@ async function assembleServer(
       skip: s => s.type === 'claude' && s.kind === 'chat',
     }).onEvent;
   }
-  manager.setCompactPricing({
-    priceTable: () => pricing.table(),
-    ledgerWindows: books.reader.list,
-    engineUsage: books.official,
-  });
   const stopUploadSweeper = startUploadSweeper();
 
   // COSYEE_BROWSER_NAMESPACE：只给测试用（另起一个服务时用另一套 agent-browser 后台进程，不碰正在用的浏览器）

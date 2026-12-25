@@ -2,6 +2,7 @@ import { tmpdir } from 'node:os';
 import { expect, it, vi } from 'vitest';
 import type { DriverEvent, DriverSession, EngineAdapter } from '../contract.js';
 import { createHostTestRegistry } from './testing.js';
+import { fixture } from './fake-adapter.js';
 import { openSession } from '../consumers/session.js';
 import { openObservability } from '../../observability/host.js';
 import { cancelMessage } from '../consumers/turn.js';
@@ -79,6 +80,21 @@ it.each([false, true])('stops only the original message before prompt resolves, 
   } finally { await x.dispose(); }
 });
 
+it('空闲时中断不生效，也不影响下一轮', async () => {
+  const x = await setup('instant');
+  try {
+    x.start.release(); x.accept.release();
+    await x.first;
+    await vi.waitFor(() => expect(x.session.state().turn).toBeFalsy(), { timeout: 500, interval: 5 });
+    const before = x.session.state();
+    expect(await x.session.interrupt()).toBe(false);
+    expect(x.count()).toBe(0);
+    expect(x.session.state()).toEqual(before);
+    await x.send('two');
+    expect(x.starts()).toBe(2);
+  } finally { await x.dispose(); }
+});
+
 it('counts concurrent cancellation only once after the driver accepts', async () => {
   const x = await setup();
   try {
@@ -147,4 +163,22 @@ it('a completed turn wins over a waiting interrupt', async () => {
     expect(x.count()).toBe(0);
     expect(x.session.state().lastTurn?.outcome).toBe('ok');
   } finally { await x.dispose(); }
+});
+
+it('插话不能当回退点或分叉点，提前拒绝，不打断正在跑的回合', async () => {
+  const f = fixture();
+  try {
+    const { session: s } = await openSession(f.registry, { type: f.type, cwd: f.cwd, accountId: 'a', model: 'one' }, 'chat');
+    f.script([{ kind: 'gate', id: 'g' }, { kind: 'text', text: 'done' }]);
+    await s.send({ messageId: 'ask', content: [{ type: 'text', text: 'ask' }] });
+    await vi.waitFor(() => expect(f.requests).toHaveLength(1));
+    expect(await s.send({ messageId: 'more', content: [{ type: 'text', text: 'more' }], mode: 'steer' }))
+      .toMatchObject({ state: 'steered' });
+    await expect(s.invoke('rewind', 'apply', { messageId: 'more', interrupt: true })).rejects.toMatchObject({ code: 'INVALID_ARGUMENT' });
+    expect(s.state()).toMatchObject({ turn: expect.anything() });
+    f.release('g');
+    await vi.waitFor(() => expect(s.state().turn).toBeFalsy());
+    await expect(s.invoke('fork', 'create', { messageId: 'more' })).rejects.toMatchObject({ code: 'INVALID_ARGUMENT' });
+    await s.invoke('rewind', 'apply', { messageId: 'ask' });
+  } finally { await f.dispose(); }
 });

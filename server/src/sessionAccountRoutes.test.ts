@@ -32,6 +32,7 @@ import { StopStore } from './stops.js';
 import { Trash } from './trash.js';
 import { UsageProvider } from './usage.js';
 import { HttpError, StateStore, Workspaces } from './workspaces.js';
+import { testDual } from './engine/testing/testDual.js';
 
 const temps: string[] = [];
 const stores: StateStore[] = [];
@@ -206,6 +207,7 @@ describe('HTTP 路由：单会话切换 / 取消 / 强停 / 已删路由 / quota
     });
 
     const manager = new Manager({
+      dual: testDual(),
       dots,
       sessions,
       pins,
@@ -399,6 +401,7 @@ describe('HTTP 路由：单会话切换 / 取消 / 强停 / 已删路由 / quota
     const pins = makePins(store);
     const accounts = makeAccounts(store);
     const manager = new Manager({
+      dual: testDual(),
       dots,
       sessions,
       pins,
@@ -480,7 +483,7 @@ describe('HTTP 路由：单会话切换 / 取消 / 强停 / 已删路由 / quota
     const pins = makePins(store);
     const trash = new Trash(store, dots, pins);
     const previews = new Previews();
-    const manager = new Manager({ dots, sessions, pins });
+    const manager = new Manager({ dual: testDual(), dots, sessions, pins });
     const accounts = makeAccounts(store);
 
     const fetchCount: Record<string, number> = {};
@@ -545,7 +548,7 @@ describe('HTTP 路由：单会话切换 / 取消 / 强停 / 已删路由 / quota
     const trash = new Trash(store, dots, pins);
     const previews = new Previews();
     const switchLog = new AccountSwitchLog(tmp);
-    const manager = new Manager({ dots, sessions, pins, switchLog });
+    const manager = new Manager({ dual: testDual(), dots, sessions, pins, switchLog });
 
     const ledger = createLedger({
       path: ':memory:',
@@ -678,7 +681,7 @@ describe('GET /api/accounts/quota：Kiro / CodeBuddy / 订阅 / API 各类账号
   }) {
     const { store, dots, sessions } = await fixture('cosyee-quota-kinds-');
     const pins = makePins(store);
-    const manager = new Manager({ dots, sessions, pins });
+    const manager = new Manager({ dual: testDual(), dots, sessions, pins });
     const accounts = {
       list: () => ({ list: opts.list }),
       isApi: (id: string) => (opts.apiIds ?? []).includes(id),
@@ -952,6 +955,7 @@ describe('HTTP 换号：model / effort / run 校验与执行', () => {
     const configs = { get: (id: string) => cfgMap.get(id) ?? null, set: (id: string, c: SessionConfig) => void cfgMap.set(id, { ...c }) };
     const accounts = makeAccounts(store);
     const manager = new Manager({
+      dual: testDual(),
       dots,
       sessions,
       pins,
@@ -1213,6 +1217,7 @@ describe('StopInfo.account 与 StopInfo.suggest 选择', () => {
     const suggestSpy = vi.fn((exclude: string) => (exclude === 'acc1' ? { account: 'acc2', remainPct: 82 } : null));
 
     const manager = new Manager({
+      dual: testDual(),
       dots,
       sessions,
       stops: stops1,
@@ -1249,7 +1254,7 @@ describe('WS account-switch 事件推送与 sendToRunner 等待旧进程退出',
   it('account-switch 事件只推给该会话的订阅者，不再有全局 "*" 广播', async () => {
     const { dots, sessions } = await fixture('cosyee-ws-acc-');
     const onSwitch = vi.fn();
-    const manager = new Manager({ dots, sessions, onAccountSwitch: onSwitch });
+    const manager = new Manager({ dual: testDual(), dots, sessions, onAccountSwitch: onSwitch });
 
     const recvA: ServerMsg[] = [];
     const recvB: ServerMsg[] = [];
@@ -1293,6 +1298,7 @@ describe('WS account-switch 事件推送与 sendToRunner 等待旧进程退出',
     const { tmp, dots, sessions } = await fixture('cosyee-send-wait-');
     let resolvedAccount = 'default';
     const manager = new Manager({
+      dual: testDual(),
       dots,
       sessions,
       accounts: {

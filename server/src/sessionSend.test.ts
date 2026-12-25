@@ -10,6 +10,7 @@ import { Manager } from './claude/manager.js';
 import { Sessions } from './sessions.js';
 import { DotState } from './state.js';
 import { StateStore } from './workspaces.js';
+import { testDual } from './engine/testing/testDual.js';
 
 const TO = '33333333-3333-4333-8333-333333333333';
 
@@ -33,6 +34,7 @@ describe('Manager.deliverSessionMessage', () => {
     const sessions = new Sessions(dots);
     vi.spyOn(sessions, 'findCwd').mockImplementation(async (id: string) => (id === TO ? dir : null));
     manager = new Manager({
+      dual: testDual(),
       dots,
       sessions,
       claudePath: 'node',
@@ -93,6 +95,7 @@ describe('Manager.deliverSessionMessage', () => {
     const setSendOrigin = vi.fn();
     const dots2 = new DotState(newStore('create'));
     manager = new Manager({
+      dual: testDual(),
       dots: dots2,
       sessions: new Sessions(dots2),
       claudePath: 'node',
@@ -143,6 +146,7 @@ describe('Manager.deliverSessionMessage', () => {
     const onStageSessionContinued = vi.fn(() => true);
     const addedWorkspaces: string[] = [];
     const mgr = new Manager({
+      dual: testDual(),
       dots: dots2,
       store: store2,
       sessions: new Sessions(dots2),

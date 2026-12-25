@@ -8,6 +8,7 @@ if (process.env.COSYEE_ENGINE_CONFORMANCE === '1') runEngineConformance('agy', (
 import { fixture, mcp, message, prompt } from '../codex/common/fixture.js';
 import { createAgyAdapter } from './index.js';
 import { AgyUsageAdapter } from './usage.js';
+import { responseError } from './protocol.js';
 
 async function agentOf(f: Awaited<ReturnType<typeof fixture>>) {
   const first = (await f.wire())[0];
@@ -667,4 +668,75 @@ it('命令行没有开放 auto 模式时改用 default', async () => {
   await inner.plan(false);
   expect(await mode()).toBe('auto');
   await s.close();
+});
+
+const sent = async (f: Awaited<ReturnType<typeof fixture>>) => (await f.wire()).filter(l => l.method === 'session/prompt')
+  .map(l => l.params.prompt.map((p: { text: string }) => p.text));
+
+it('已经输出过思考就不重发；正文只是引用了同样的报错时按正常回复处理', async () => {
+  const f = await fixture('agy');
+  const s = await f.start();
+  await s.prompt(prompt('model-quote'));
+  expect(await f.wait('turn.end')).toMatchObject({ outcome: 'ok', text: expect.stringContaining('日志说明') });
+  expect(await sent(f)).toHaveLength(1);
+  await s.prompt(prompt('model-thought'));
+  expect(await f.wait('turn.end', 2)).toMatchObject({ outcome: 'error', error: { code: 'MODEL_UNAVAILABLE' } });
+  await new Promise(done => setTimeout(done, 50));
+  expect(await sent(f)).toHaveLength(2);
+});
+
+it('重试次数用完仍未就绪时报错，不再发送', async () => {
+  const f = await fixture('agy');
+  const s = await f.start({ account: { ...f.spec.account, env: { MODEL_FAILURES: '9' } } });
+  await s.prompt(prompt('model-retry'));
+  expect(await f.wait('turn.end')).toMatchObject({ outcome: 'error', error: { code: 'MODEL_UNAVAILABLE', retryable: true } });
+  await new Promise(done => setTimeout(done, 50));
+  expect(await sent(f)).toHaveLength(3);
+});
+
+it.each(['停止', '关闭'])('等待重试时%s，立即结束且不再发送', async how => {
+  const f = await fixture('agy', {}, { retryMs: [200] });
+  const s = await f.start();
+  await s.prompt(prompt('model-retry'));
+  await f.wait('notice');
+  if (how === '停止') {
+    await s.interrupt();
+    expect(await f.wait('turn.end')).toMatchObject({ outcome: 'interrupted' });
+  } else await s.close();
+  await new Promise(done => setTimeout(done, 300));
+  expect(await sent(f)).toHaveLength(1);
+  expect(f.events.filter(e => e.kind === 'turn.end').length).toBeLessThanOrEqual(1);
+});
+
+it('等待重试时插话不单独发送，和原消息一起重发', async () => {
+  const f = await fixture('agy', {}, { retryMs: [100] });
+  const s = await f.start({ account: { ...f.spec.account, env: { MODEL_FAILURES: '1' } } });
+  await s.prompt(prompt('model-retry'));
+  await f.wait('notice');
+  await s.steer!(message('follow'));
+  expect(await f.wait('steer.consumed')).toEqual({ messageId: 'follow' });
+  expect(await sent(f)).toEqual([['model-retry']]);
+  expect(await f.wait('turn.end')).toMatchObject({ outcome: 'ok', text: 'recovered' });
+  expect(await sent(f)).toEqual([['model-retry'], ['model-retry', 'follow']]);
+});
+
+it.each([['quota', 3 * 3600], ['quota-no-reset', undefined]])('额度提示分两段到达也能认出（%s）', async (text, seconds) => {
+  const f = await fixture('agy');
+  const s = await f.start();
+  const from = Date.now();
+  await s.prompt(prompt(text));
+  const { outcome, error } = await f.wait('turn.end');
+  expect({ outcome, code: error?.code }).toEqual({ outcome: 'error', code: 'QUOTA_EXCEEDED' });
+  if (seconds === undefined) expect(error?.retryAt).toBeUndefined();
+  else {
+    expect(error!.retryAt! - from).toBeGreaterThanOrEqual(seconds * 1000);
+    expect(error!.retryAt! - from).toBeLessThan(seconds * 1000 + 10_000);
+  }
+  expect(await sent(f)).toHaveLength(1);
+});
+
+it('额度恢复时长按时分秒合计', () => {
+  const from = Date.now();
+  const left = responseError('⚠ Individual quota reached. Resets in 2h46m50s.')!.error.retryAt! - from;
+  expect(Math.round(left / 1000)).toBe(2 * 3600 + 46 * 60 + 50);
 });

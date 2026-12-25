@@ -3,7 +3,6 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { delegatePrompt } from '../claude/runner.js';
 import { agentSystemPrompt, BUILTIN_AGENTS, resolveAgent } from './agents.js';
 import { DelegateJobs, formatProgressText } from './jobs.js';
 import { CosyeeMcp, DELEGATE_SEND_TOOL, DELEGATE_TOOLS, delegateTool, REQUEST_COMPACTION_TOOL } from './mcp.js';
@@ -281,14 +280,14 @@ describe('委派指引', () => {
     write('prompts/guidance.md', newer);
     expect(guidanceTemplate()).toBe(newer.replace(/\n+$/, ''));
     expect(issues).toEqual([]);
-    const rendered = delegatePrompt(new Set(names));
+    const rendered = renderGuidance(guidanceTemplate(), new Set(names));
     expect(rendered).toContain('不全部重做');
     expect(rendered).not.toContain('Rule from a newer version.');
   });
 
   it('覆盖生效且 main 保留换行；缺占位符或分节时退回默认并上报', () => {
     write('prompts/guidance.md', readFactory('prompts/guidance.md').replace('不重做', '不全部重做\n补充一行'));
-    const text = delegatePrompt(new Set(names));
+    const text = renderGuidance(guidanceTemplate(), new Set(names));
     expect(text).toContain('不全部重做\n补充一行');
     expect(issues).toEqual([]);
 
