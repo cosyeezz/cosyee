@@ -9,6 +9,8 @@ import type { DriverContext } from '../contract.js';
 import { claudeLaunch } from '../adapters/claude/cli.js';
 import { RuntimeGate } from '../runtime/index.js';
 import { DualApplication } from './application.js';
+import { createPiAdapter } from '../adapters/pi/index.js';
+import { isolatedAccountsRoot } from '../../accounts/isolated.js';
 import { localSpawn } from './localProcess.js';
 
 const cleanups: (() => void | Promise<void>)[] = [];
@@ -396,4 +398,133 @@ it('Agy 压缩取消还没收尾就发消息：留到下一轮送达，后续消
   const sent = promptTexts(readWire(env.workDir)).join('\n');
   for (const text of ['太早', '取消后继续', '空闲后再发']) expect(sent.split(text)).toHaveLength(2);
   await h.stop();
+});
+
+it('assemble directory 按账号位置解析站点：虚拟机/未选网 Agy、混跑本机与虚拟机 Agy、Pi 及 KiroCLI 均不误报只能在虚拟机里使用', async () => {
+  const root = tempRoot('vm-directory');
+  const savedHome = process.env.COSYEE_HOME;
+  process.env.COSYEE_HOME = path.join(root, 'cosyee-home');
+  cleanups.push(() => {
+    if (savedHome === undefined) delete process.env.COSYEE_HOME;
+    else process.env.COSYEE_HOME = savedHome;
+  });
+
+  const workDir = path.join(root, 'work');
+  const agyHostDir = path.join(root, 'agy-host-acc');
+  const agyVmDir = path.join(isolatedAccountsRoot('agy'), 'agy-vm-1');
+  const agyNoNetDir = path.join(isolatedAccountsRoot('agy'), 'agy-nonet-1');
+  const piVmDir = path.join(root, 'pi-vm-1');
+  const kiroVmDir = path.join(isolatedAccountsRoot('kirocli'), 'kiro-vm-1');
+  const kiroHostDir = path.join(root, 'kiro-host-1');
+  for (const d of [workDir, agyHostDir, agyVmDir, agyNoNetDir, piVmDir, kiroVmDir, kiroHostDir]) {
+    mkdirSync(d, { recursive: true });
+  }
+  writeFileSync(path.join(kiroVmDir, 'cosyee-api.json'), JSON.stringify({
+    apiKey: 'fixture', authType: 'apiKey', kiro: { method: 'builderId', cli: true },
+  }));
+
+  const agyMap = new Map<string, string>([
+    ['agy-host-1', agyHostDir],
+    ['agy-vm-1', agyVmDir],
+    ['agy-nonet-1', agyNoNetDir],
+  ]);
+  const agyAccounts = {
+    list: () => ({ list: [...agyMap.keys()].map(id => ({ id, label: id, loggedIn: true, active: false })) }),
+    accountFor: (id: string) => agyMap.has(id) ? { dir: agyMap.get(id)! } : null,
+  };
+  const piAdapter = createPiAdapter({
+    machine: 'local',
+    accounts: () => [{ id: 'pi-vm-1', label: 'Pi VM', home: piVmDir, state: 'ready' }],
+  });
+  const kiroList = [
+    { id: 'kiro-vm-1', dir: kiroVmDir, label: 'Kiro VM' },
+    { id: 'kiro-host-1', dir: kiroHostDir, label: 'Kiro Host' },
+  ];
+  // 模拟每账号各自决定本机还是虚拟机（不传 routing.sandbox，也不依赖全局 vmMode）：
+  // agy-vm-1 绑了命名空间 ns-1；agy-nonet-1 没选网络（返回 '' -> mode:'vm'）；agy-host-1 在本机（返回 null -> mode:'host'）。
+  const nsMap: Record<string, string | null> = {
+    'agy:agy-host-1': null,
+    'agy:agy-vm-1': 'ns-1',
+    'agy:agy-nonet-1': '',
+    'pi:pi-vm-1': 'ns-1',
+    'kirocli:kiro-vm-1': 'ns-1',
+    'kirocli:kiro-host-1': null,
+  };
+  const gate = new RuntimeGate();
+  const dual = new DualApplication(() => ({
+    accounts: {} as never,
+    codexAccounts: {} as never,
+    gate,
+    database: path.join(root, 'dual.sqlite'),
+    agy: { accounts: agyAccounts, watch: () => () => {} },
+    piAdapter,
+    kirocli: {
+      listKiroAccounts: () => kiroList,
+      accountSource: {
+        check: () => ({ usable: true, reason: null }),
+        accountFor: (id: string) => kiroList.find(a => a.id === id) ?? null,
+        activeAccount: () => kiroList[0]!,
+      },
+      pool: { resolve: async () => ({ namespaceId: null, baseUrl: 'http://127.0.0.1:1', group: 'g', credentialId: 1 }) },
+      tokens: { apiKey: () => null, accessToken: async () => ({ accessToken: 't', expiresAt: '', authMethod: 'social', provider: 'Google' }) },
+      service: { balance: async () => ({ subscription: 'Pro', used: 0, limit: 100 }), cachedBalance: () => null },
+      credentialIdOf: () => 1,
+    },
+    routing: {
+      machine: 'local',
+      gate,
+      sandbox: {
+        open: async () => { throw new Error('unused in directory test'); },
+      },
+      bindings: {
+        namespaceOf: (ref) => nsMap[`${ref.type}:${ref.accountId}`] ?? null,
+        info: (ref) => ref.accountId === 'agy-nonet-1'
+          ? { mode: 'proxy', placement: 'vm', state: 'blocked', reason: '请先为账号选择网络' }
+          : nsMap[`${ref.type}:${ref.accountId}`] === null
+            ? { mode: 'direct', placement: 'host', state: 'ok' }
+            : { mode: 'proxy', placement: 'vm', state: 'ok' },
+        onChange: () => () => {},
+      },
+    },
+  } as never));
+  const local = dual.local;
+  cleanups.push(() => dual.dispose());
+
+  const makeCtx = (engine: 'agy' | 'pi' | 'kirocli', accountId: string, dir: string, sessionId: string) => ({
+    engine,
+    accountId,
+    init: {
+      sessionId,
+      cwd: workDir,
+      isNew: true,
+      account: { id: accountId, dir },
+      config: {},
+      decisions: { compactContext: () => '', resetCycle() {}, takeReminders: () => [] },
+      hooks: { onStatus() {}, onExit() {}, onSettings() {}, onTurnEnd() {}, onEvent() {} },
+    },
+    onNativeId() {},
+    deny: () => [],
+    onDelivery() {},
+    onSendFailed() {},
+    onContext() {},
+    onCompression() {},
+  });
+
+  // 1. 虚拟机 Agy 账号不应报「这个账号只能在虚拟机里使用」
+  const sVm = await local.open(makeCtx('agy', 'agy-vm-1', agyVmDir, 's-agy-vm') as never);
+  expect(sVm.record.account.accountId).toBe('agy-vm-1');
+  // 2. 没选网络的虚拟机 Agy 账号不应报「这个账号只能在虚拟机里使用」，应进入网络检查并报「请先为账号选择网络」
+  await expect(local.open(makeCtx('agy', 'agy-nonet-1', agyNoNetDir, 's-agy-nonet') as never))
+    .rejects.toMatchObject({ message: '请先为账号选择网络' });
+  // 3. 同一实例里本机 Agy 账号照常可用
+  const sHost = await local.open(makeCtx('agy', 'agy-host-1', agyHostDir, 's-agy-host') as never);
+  expect(sHost.record.account.accountId).toBe('agy-host-1');
+  // 4. 虚拟机 Pi 账号按 sandbox 挂载还原宿主目录
+  const sPi = await local.open(makeCtx('pi', 'pi-vm-1', piVmDir, 's-pi-vm') as never);
+  expect(sPi.record.account.accountId).toBe('pi-vm-1');
+  // 5. KiroCLI 按每账号位置解析，即使 routing.sandbox 存在，虚拟机与本机账号也能同时共存
+  const sKiroVm = await local.open(makeCtx('kirocli', 'kiro-vm-1', kiroVmDir, 's-kiro-vm') as never);
+  expect(sKiroVm.record.account.accountId).toBe('kiro-vm-1');
+  const sKiroHost = await local.open(makeCtx('kirocli', 'kiro-host-1', kiroHostDir, 's-kiro-host') as never);
+  expect(sKiroHost.record.account.accountId).toBe('kiro-host-1');
 });

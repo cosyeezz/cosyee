@@ -313,16 +313,12 @@ export function createLocalDualRuntime(o: LocalDualOptions): LocalDualRuntime {
       if (dir === undefined) throw unavailable();
       return dir;
     }
-    if (engine === 'pi' || engine === 'agy') {
-      const adapter = engine === 'pi' ? o.piAdapter : agyAdapter;
+    if (engine === 'pi' || engine === 'agy' || isAcpEngine(engine)) {
+      const adapter = engine === 'pi' ? o.piAdapter
+        : engine === 'agy' ? agyAdapter
+        : (await registry.get(engine)).adapter;
       if (!adapter) throw unavailable();
-      const { home } = await adapter.site(id, 'host');
-      if (!home || !path.isAbsolute(home)) throw unavailable();
-      return home;
-    }
-    if (isAcpEngine(engine)) {
-      const { adapter } = await registry.get(engine);
-      const inVm = engine === 'kirocli' && !!routing?.sandbox;
+      const inVm = engine !== 'codebuddy' && registry.placement.resolve(refOf(engine, id)).mode === 'vm';
       const site = await adapter.site(id, inVm ? 'sandbox' : 'host');
       const home = inVm ? site.mounts?.find(m => m.guest === site.home)?.host : site.home;
       if (!home || !path.isAbsolute(home)) throw unavailable();
