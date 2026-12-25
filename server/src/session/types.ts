@@ -1,0 +1,124 @@
+import type {
+  CompactTarget, CosyeeUserEvent, Effort, HandoffPref, QueueItem, QueueMode, SessionConfig, StopResetAction,
+} from '@cosyee/shared';
+import type { DrainReason } from '../claude/runnerTypes.js';
+import type { SessionSpec } from '../engine/spec.js';
+
+/** 失败说明直接给用户看，不含上游原文、网址、路径、密钥 */
+export type Result<T = object> = ({ ok: true } & T) | { ok: false; error: string; code: 400 | 404 | 409 | 410 | 500 };
+
+// ── 消息 ──
+
+/** 暂扣原因。同一会话可同时有多个，全部解除才放行。env：等虚拟机环境 */
+export type HoldReason = 'compact' | 'restart' | 'handoff' | 'switch' | 'env';
+
+export interface IncomingMessage {
+  /** 幂等键：同一编号重复受理只算一次，重启后仍有效 */
+  messageId: string;
+  sessionId: string;
+  text: string;
+  mode: QueueMode;
+  /** 发送时的会话配置 */
+  config?: SessionConfig;
+  origin?: CosyeeUserEvent['origin'];
+  source?: CosyeeUserEvent['source'];
+  /** 无人值守消息：计划模式会话只在这一轮用自动权限 */
+  auto?: true;
+  /** 跨机消息的来源机器，本机不填 */
+  machine?: string;
+}
+
+export interface Accepted {
+  messageId: string;
+  /** 之前已经受理过 */
+  duplicate: boolean;
+  held?: HoldReason[];
+}
+
+/** 本机和跨机消息的唯一受理口。只管消息本身，不决定何时启动、压缩、换号 */
+export interface Mailbox {
+  /** 先落库再返回 */
+  accept(m: IncomingMessage): Promise<Accepted>;
+  queue(sessionId: string): QueueItem[];
+  /** 撤回成功时带回原文 */
+  cancel(sessionId: string, messageId: string): Promise<Result<{ text: string }>>;
+  sendNow(sessionId: string, messageId: string): Promise<Result>;
+  hold(sessionId: string, reason: HoldReason): Promise<void>;
+  release(sessionId: string, reason: HoldReason): Promise<void>;
+  /** 投递结果不明时由用户决定，程序不自动重发 */
+  resolve(sessionId: string, messageId: string, choice: 'resend' | 'discard' | 'confirm'): Promise<Result>;
+}
+
+// ── 执行 ──
+
+/** 谁触发的。只用于记录和决定提示方式，不改变前置检查 */
+export type Trigger =
+  | { by: 'user' }
+  | { by: 'tool'; sessionId: string }
+  | { by: 'schedule'; jobId: string }
+  | { by: 'peer'; machine: string }
+  | { by: 'system'; reason: 'recovery' | 'retry' | 'idle' | 'quota' | 'shutdown' };
+
+export type SessionCommand = { sessionId: string } & (
+  | { type: 'send'; message: Omit<IncomingMessage, 'sessionId'> }
+  | { type: 'stop' }
+  | { type: 'compact'; focus?: string; target?: CompactTarget }
+  | { type: 'handoff'; choice: HandoffPref }
+  | { type: 'switch-account'; account: string; model?: string; effort?: Effort; force?: boolean; run?: boolean }
+  | { type: 'configure'; config: Partial<SessionConfig> }
+  | { type: 'retry'; action: StopResetAction | 'now' | 'cancel'; target?: CompactTarget }
+  | { type: 'resume' }
+);
+
+/** 每次受理有且只有一个结束结果，异步命令也一样 */
+export type CommandResult =
+  | { status: 'done'; newSessionId?: string }
+  | { status: 'failed'; error: string; code: 400 | 404 | 409 | 410 | 500 }
+  | { status: 'cancelled' };
+
+export type SessionPhase =
+  | 'idle' | 'waiting-env' | 'running' | 'waiting-user' | 'waiting-retry'
+  | 'compacting' | 'handing-off' | 'switching' | 'draining' | 'closed';
+
+export interface DrainOutcome {
+  sessions: Record<string, 'drained' | 'forced' | 'cancelled'>;
+  timedOut: boolean;
+}
+
+/** 所有触发方的唯一执行口。前置检查只写在这里 */
+export interface Coordinator {
+  run(cmd: SessionCommand, by: Trigger): Promise<CommandResult>;
+  state(sessionId: string): SessionPhase;
+  /** 启动时调用一次 */
+  recover(): Promise<void>;
+  drainAll(reason: DrainReason): Promise<DrainOutcome>;
+  dispose(): Promise<void>;
+}
+
+// ── 给任务协作（fleet 分支）的接口 ──
+
+export interface HostSession {
+  id: string;
+  role?: string;
+  cwd: string;
+  phase: SessionPhase;
+}
+
+/** 由程序发起的会话。内部走 Coordinator，不另开执行通道 */
+export interface HostSessions {
+  /** 不带 sessionId 时新建 */
+  run(spec: SessionSpec, text: string, o?: { signal?: AbortSignal }): Promise<{ sessionId: string; result: CommandResult; lastText?: string }>;
+  tell(sessionId: string, text: string, messageId: string): Promise<Accepted>;
+  stop(sessionId: string): Promise<CommandResult>;
+  /** 结束占用，保留会话和历史 */
+  release(sessionId: string): Promise<void>;
+  busy(sessionId: string): boolean;
+  find(sessionId: string): HostSession | null;
+  list(filter?: { role?: string; parent?: string }): HostSession[];
+}
+
+/** 会话间消息，内部就是 Mailbox */
+export interface HostMessaging {
+  send(m: IncomingMessage): Promise<Accepted>;
+  onMessage(cb: (m: IncomingMessage) => void): () => void;
+}
