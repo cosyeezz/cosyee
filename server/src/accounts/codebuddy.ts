@@ -395,7 +395,9 @@ export class CodeBuddyAccounts {
     if (!row?.dir || (row.disabled && !isTesting('codebuddy', id)) || row.removedAt !== null || row.hiddenIdentity) return null;
     const cred = readAccountCred(row.dir, this.now());
     const expected = this.expectedIdentity(row);
-    if (!cred.loggedIn || !cred.uidHash || (expected && expected !== cred.uidHash) || this.isLoggingIn(id)) return null;
+    // 手动测试放行停用账号时，启动前检查看不到它没登录，在这里补上
+    if (row.disabled && !cred.loggedIn) return null;
+    if (!cred.uidHash || (expected && expected !== cred.uidHash) || this.isLoggingIn(id)) return null;
     if (!row.identityHash) this.legacySources.set(id, { generation: row.generation, hash: cred.uidHash });
     return { id, generation: row.generation, dir: row.dir, label: row.label || cred.nickname || undefined };
   }

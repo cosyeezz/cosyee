@@ -33,7 +33,7 @@ export function createCodeBuddyHost(o: CodeBuddyHostOptions): AdapterOptions {
     machine: o.machine,
     async accounts(): Promise<Account[]> {
       return list().map(a => {
-        // 停用、未登录、正在登录、凭据与账号不符时旧服务都不给目录
+        // 停用、正在登录、凭据与账号不符时旧服务都不给目录
         const home = o.accounts.accountFor(a.id)?.dir;
         const state: EngineAccountInfo['state'] = a.disabled ? 'disabled'
           : a.loggedIn === null ? 'unknown'

@@ -20,6 +20,7 @@ import { createDshHost } from '../adapters/dsh/host.js';
 import { createDshAdapter } from '../adapters/dsh/index.js';
 import { fault, type DriverContext, type DriverEvent, type DriverStart } from '../contract.js';
 import { testingAccount } from '../runtime/diagnostic.js';
+import { accountReady } from '../runtime/ready.js';
 import { createEngineRunnerFactory, runAccountTest } from './oneshotRunner.js';
 import { createKit } from './oneshotTestKit.js';
 import { piPlacement } from './piPlacement.js';
@@ -420,12 +421,15 @@ describe('F3 五家真实 host/placement 工厂：停用已登录仅测试链放
       accounts: { list: () => codex.list({ probe: false }), accountFor: (id) => codex.accountFor(id) },
     });
 
-    await expect(adapter.site('abcd6003', 'host')).rejects.toThrow(/已停用/);
+    // 停用由启动前检查拦；目录仍可取到，停用账号的会话才能迁走、历史才能读
+    expect((await adapter.site('abcd6003', 'host')).home).toBe(path.resolve(loggedDir));
+    const state = (await adapter.accounts()).find(a => a.ref.accountId === 'abcd6003');
+    expect(() => { const bad = accountReady({ type: 'codex', accountId: 'abcd6003' }, state); if (bad) throw bad; }).toThrow(/已停用/);
+    expect((await adapter.site('abcd6004', 'host')).home).toBe(path.resolve(unloggedDir));
     await testingAccount({ type: 'codex', accountId: 'abcd6003' }, async () => {
       const s = await adapter.site('abcd6003', 'host');
       expect(s.home).toBe(path.resolve(loggedDir));
     });
-    await expect(adapter.site('abcd6004', 'host')).rejects.toThrow(/已停用/);
     await testingAccount({ type: 'codex', accountId: 'abcd6004' }, async () => {
       await expect(adapter.site('abcd6004', 'host')).rejects.toThrow(/还没登录/);
     });

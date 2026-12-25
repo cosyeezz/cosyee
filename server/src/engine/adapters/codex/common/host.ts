@@ -63,12 +63,8 @@ export function createAdapter(type: Family, options: HostOptions, createDriver: 
   const ref = (accountId: string) => ({ machine: options.machine, type, accountId });
   // 与旧账号菜单一致：list 时交给旧账号源按 probe:true 触发后台探测（旧源内部单飞与缓存），本层不自己起进程。
   const list = () => options.accounts.list({ probe: true }).list;
-  async function directory(id: string, forLogin = false) {
-    const entry = options.accounts.list({ probe: false }).list.find(a => a.id === id);
-    if (entry) {
-      if (entry.disabled && !isTesting(type, id)) throw fault('ACCOUNT_UNAVAILABLE', '这个账号已停用，请启用后重发');
-      if (!forLogin && entry.loggedIn === false) throw fault('ACCOUNT_UNAVAILABLE', '这个账号还没登录，请登录后重发');
-    }
+  // 停用和未登录由启动前检查（runtime/ready.ts）拦；这里不拦，迁出会话、读历史仍要拿到目录。
+  async function directory(id: string) {
     const dir = options.accounts.accountFor(id)?.dir;
     if (!dir || !/^[a-zA-Z0-9_-]{1,64}$/.test(id) || !path.isAbsolute(dir)) throw fault('ACCOUNT_NOT_FOUND', '找不到账号目录');
     const st = await lstat(dir).catch(() => null);
@@ -91,8 +87,13 @@ export function createAdapter(type: Family, options: HostOptions, createDriver: 
     return result;
   }
 
-  async function siteFor(accountId: string, where: 'host' | 'sandbox', forLogin: boolean): Promise<AccountSite> {
-    const local = await directory(accountId, forLogin);
+  async function site(accountId: string, where: 'host' | 'sandbox'): Promise<AccountSite> {
+    // 手动测试放行停用账号时，启动前检查看不到它没登录，在这里补上
+    if (isTesting(type, accountId)
+      && options.accounts.list({ probe: false }).list.find(a => a.id === accountId)?.loggedIn === false) {
+      throw fault('ACCOUNT_UNAVAILABLE', '这个账号还没登录，请登录后重发');
+    }
+    const local = await directory(accountId);
     // Codex 两种模式共用账号目录；Antigravity 分开登录，凭据不能带到另一边
     if (!codex && isIsolatedDir(local, 'agy') !== (where === 'sandbox')) {
       throw fault('ACCOUNT_UNAVAILABLE', where === 'sandbox' ? '请重新添加账号，在虚拟机里登录' : '这个账号只能在虚拟机里使用');
@@ -108,15 +109,11 @@ export function createAdapter(type: Family, options: HostOptions, createDriver: 
     };
   }
 
-  function site(accountId: string, where: 'host' | 'sandbox'): Promise<AccountSite> {
-    return siteFor(accountId, where, false);
-  }
-
   async function spawnLogin(placement: LoginPlacement, id: string, mode: LoginMode, signal?: AbortSignal): Promise<DriverProcess> {
     if (codex ? !['chatgpt', 'apiKey', 'deviceAuth'].includes(mode) : mode !== 'agy') throw fault('UNSUPPORTED', '不支持该登录方式');
     const account = ref(id);
     const vm = placement.resolve(account).mode === 'vm';
-    const { home, env, unset } = await siteFor(id, vm ? 'sandbox' : 'host', true);
+    const { home, env, unset } = await site(id, vm ? 'sandbox' : 'host');
     const cli = vm ? { command: type } : options.cli ?? { command: type };
     const args = codex ? ['-c', 'cli_auth_credentials_store="file"', ...mode === 'chatgpt' ?
       ['app-server', '--listen', 'stdio://'] : ['login', mode === 'apiKey' ? '--with-api-key' : '--device-auth']] :
