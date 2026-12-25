@@ -8,7 +8,6 @@ import path from 'node:path';
 import { fetchJsonLimited, LogBuffer } from '../components/common.js';
 import {
   type CliCommandRunner,
-  CliVersionProbe,
   compareSemver,
   defaultRunCommand,
   defaultStatFile,
@@ -16,7 +15,8 @@ import {
   lastNonEmptyLine,
   readTextLimited,
   sanitizeLogLine,
-} from '../delegate/cliCommon.js';
+} from '../cli/command.js';
+import { CliVersionProbe } from '../cli/manager.js';
 import { writeFileAtomic } from '../kiro/sanitize.js';
 import { type GhSource, ghExeName, ghRootDir, isRegularFile, managedGhPath, resolveGh } from './locate.js';
 

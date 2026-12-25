@@ -1,6 +1,12 @@
 import { describe, expect, it, vi } from 'vitest';
 import { RunningError } from './accounts/index.js';
 import {
+  compareSemver,
+  isStrictSemver,
+  sanitizeLogLine,
+  stripAnsi,
+} from './cli/command.js';
+import {
   AgyCli,
   type AgyCliOptions,
   type AgyCliPool,
@@ -8,12 +14,8 @@ import {
   INSTALL_PS1_URL,
   INSTALL_SH_URL,
   MANIFEST_BASE_URL,
-  compareSemver,
-  isStrictSemver,
   manifestPlatform,
   parseAgyVersion,
-  sanitizeLogLine,
-  stripAnsi,
 } from './delegate/agyCli.js';
 import { HttpError } from './workspaces.js';
 

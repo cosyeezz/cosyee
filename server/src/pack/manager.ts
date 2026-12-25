@@ -8,7 +8,7 @@ import { shq } from '../browser/skill.js';
 import type { ComponentPart, ComponentStatus } from '@cosyee/shared';
 import { errText, LogBuffer } from '../components/common.js';
 import { downloadSnapshot, latestCommitForPath, readSnapshotVersion } from '../components/githubSnapshot.js';
-import { sanitizeLogLine } from '../delegate/agyCli.js';
+import { sanitizeLogLine } from '../cli/command.js';
 import { writeFileAtomic } from '../kiro/sanitize.js';
 import { HttpError } from '../workspaces.js';
 import { nodeDep, npmInstall, npmInstalled, pipInstall, pipInstalled, pythonDep, runtimeEnv, uvDep } from './deps/runtime.js';

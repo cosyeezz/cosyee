@@ -4,10 +4,12 @@ import fs from 'node:fs';
 import { resolveClaude } from '../claude/bin.js';
 import { cleanEnv } from '../cli/process.js';
 import {
-  type AgyCommandRunner,
   compareSemver,
   defaultRunCommand,
   lastNonEmptyLine,
+} from '../cli/command.js';
+import {
+  type AgyCommandRunner,
   parseAgyVersion,
 } from '../delegate/agyCli.js';
 import { type AdapterInfo, type ComponentAdapter, LogBuffer, errText, fetchJsonLimited, pickString } from './common.js';

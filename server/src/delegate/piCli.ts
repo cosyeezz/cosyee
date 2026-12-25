@@ -7,13 +7,15 @@ import { HttpError } from '../workspaces.js';
 import {
   type CliCommandRunner,
   type CliFileStat,
-  CliManager,
-  CliVersionProbe,
-  customProgramError,
   defaultFindNpm,
   defaultStatFile,
   hasNewerRelease,
-} from './cliCommon.js';
+} from '../cli/command.js';
+import {
+  CliManager,
+  CliVersionProbe,
+  customProgramError,
+} from '../cli/manager.js';
 import { PI_PACKAGE, piPackageVersion, piSpawnSpec, resolvePiInfo, type PiInfo } from './pi.js';
 
 export const PI_NPM_LATEST_URL = `https://registry.npmjs.org/${PI_PACKAGE}/latest`;

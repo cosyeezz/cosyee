@@ -8,7 +8,7 @@ import { NONE_APPLIED, cdpOverrides, syncCdpOverrides } from './chrome.js';
 import { resetProxyRuntimeForTest, setProxyRuntime, type ProxyRuntime } from './runtime.js';
 import { apiFlagEnv } from '../claude/bin.js';
 import { cleanEnv, watchProxyChild } from '../cli/process.js';
-import { defaultRunCommand } from '../delegate/cliCommon.js';
+import { defaultRunCommand } from '../cli/command.js';
 import { codexAccountEnv } from '../accounts/codex-env.js';
 
 const rt = (over: Partial<ProxyRuntime> = {}): ProxyRuntime => ({

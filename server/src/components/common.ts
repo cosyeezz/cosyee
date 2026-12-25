@@ -1,6 +1,6 @@
 // 本机组件（Claude CLI / kiro.rs / agy / cosyee 服务端）的统一适配接口与公用工具。
 import type { ComponentId, ComponentPart, ComponentService, ComponentSettingsView, ComponentStatus } from '@cosyee/shared';
-import { readTextLimited, sanitizeLogLine } from '../delegate/agyCli.js';
+import { readTextLimited, sanitizeLogLine } from '../cli/command.js';
 
 /** 适配器给调度器的原始信息（不含开关、pending 等调度层才知道的字段） */
 export interface AdapterInfo {

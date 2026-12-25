@@ -9,7 +9,7 @@ import { shq } from './browser/skill.js';
 import { runComponentsCli, standaloneAdapters } from './components/cli.js';
 import { createGhAdapter } from './components/gh.js';
 import { ComponentUpdater } from './components/updater.js';
-import { type CliCommandRunner, defaultRunCommand } from './delegate/cliCommon.js';
+import { type CliCommandRunner, defaultRunCommand } from './cli/command.js';
 import { GH_RELEASE_API, GhEngine, ghAssetName, type GhEngineOptions, parseGhRelease, parseGhVersion } from './gh/engine.js';
 import { GH_INSTALL_HINT, ghLoginHint, ghTerminalCommand, usableGhPath } from './gh/hints.js';
 import { ghExeName, managedGhPath, resolveGh, type ResolveGhOptions } from './gh/locate.js';

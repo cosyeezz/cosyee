@@ -5,7 +5,7 @@ paths:
   - server/src/claude/bin.ts
   - server/src/cli/process.ts
   - server/src/engine/adapters/claude/session.ts
-  - server/src/delegate/cliCommon.ts
+  - server/src/cli/command.ts
   - server/src/delegate/codebuddyCli.ts
   - server/src/codebuddy/native/codebuddy/http.ts
   - server/src/accounts/codebuddy.ts

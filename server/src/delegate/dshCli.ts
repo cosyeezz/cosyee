@@ -1,12 +1,13 @@
 // DeepSeek Harness（dsh）本体的版本检查、安装 / 升级、日志与常驻进程管理。
-// 对标 codebuddyCli.ts（公共部分在 cliCommon.ts）。差异：
+// 对标 codebuddyCli.ts（公共部分在 cli/manager.ts 与 cli/command.ts）。差异：
 // - 版本直接读包里的 package.json（dsh 是纯 node 包，不用起进程）；
 // - dsh 目前只发预发布版（npm 的 latest tag 就是 0.2.2-rc.x），版本比较按 semver 预发布规则；
 // - dsh 要求 Node.js >= 24.9，状态里带 nodeError 提示。
 // 只走 npm 渠道（npm i -g @deepseek-ai/dsh@latest）；npm 用绝对路径启动（见 defaultFindNpm）。
 import type { DshCliStatus } from '@cosyee/shared';
 import { fetchJsonLimited, pickString } from '../components/common.js';
-import { type CliCommandRunner, CliManager, type CliPool, customProgramError, defaultFindNpm, poolUsage, stopPool } from './cliCommon.js';
+import { type CliCommandRunner, defaultFindNpm } from '../cli/command.js';
+import { CliManager, type CliPool, customProgramError, poolUsage, stopPool } from '../cli/manager.js';
 import { DSH_PACKAGE, type DshInfo, dshNodeError, readDshVersion, resetDshResolveCache, resolveDshInfo } from './dsh.js';
 
 export const DSH_NPM_LATEST_URL = 'https://registry.npmjs.org/@deepseek-ai/dsh/latest';

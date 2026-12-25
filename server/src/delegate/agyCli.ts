@@ -1,6 +1,6 @@
 // Antigravity CLI（agy）本体的版本检查、升级 / 安装、日志与常驻进程管理。
 // 安装与升级都走官方渠道（已安装运行 agy update，未安装执行官方安装脚本），绝不修改 agy 自身文件。
-// 各家 CLI 共用的部分（版本缓存、检查与任务状态机、日志）在 cliCommon.ts。
+// 各家 CLI 共用的部分（版本缓存、检查与任务状态机、日志）在 cli/manager.ts 与 cli/command.ts。
 import fs from 'node:fs';
 import path from 'node:path';
 import type { AgyCliStatus } from '@cosyee/shared';
@@ -12,33 +12,25 @@ import {
   type CliCommandResult,
   type CliCommandRunner,
   type CliFileStat,
-  CliManager,
-  DOWNLOAD_JOB_TIMEOUT_MS,
-  fetchContentLength,
-  type CliPool,
-  CliVersionProbe,
   compareSemver,
-  customProgramError,
   defaultStatFile,
   errMsg,
   isStrictSemver,
   officialScriptCommand,
+  readTextLimited,
+  sanitizeLogLine,
+  stripAnsi,
+} from '../cli/command.js';
+import {
+  CliManager,
+  type CliPool,
+  CliVersionProbe,
+  DOWNLOAD_JOB_TIMEOUT_MS,
+  customProgramError,
+  fetchContentLength,
   poolUsage,
-  readTextLimited,
-  sanitizeLogLine,
   stopPool,
-  stripAnsi,
-} from './cliCommon.js';
-
-export {
-  compareSemver,
-  defaultRunCommand,
-  isStrictSemver,
-  lastNonEmptyLine,
-  readTextLimited,
-  sanitizeLogLine,
-  stripAnsi,
-} from './cliCommon.js';
+} from '../cli/manager.js';
 
 /** 官方版本清单基准地址（来自 https://antigravity.google/cli/install.ps1 与 install.sh） */
 export const MANIFEST_BASE_URL = 'https://antigravity-cli-auto-updater-974169037036.us-central1.run.app/manifests';

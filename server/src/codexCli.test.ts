@@ -1,8 +1,8 @@
 import { describe, expect, it, vi } from 'vitest';
 import { RunningError } from './accounts/index.js';
 import { createCodexAdapter } from './components/codex.js';
-import { sanitizeLogLine } from './delegate/agyCli.js';
-import { createSyncVersionCache } from './delegate/cliCommon.js';
+import { sanitizeLogLine } from './cli/command.js';
+import { createSyncVersionCache } from './cli/manager.js';
 import {
   CODEX_INSTALL_PS1_URL,
   CODEX_INSTALL_SH_URL,

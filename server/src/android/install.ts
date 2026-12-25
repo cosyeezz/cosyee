@@ -6,7 +6,7 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import type { ComponentPart, ComponentStatus } from '@cosyee/shared';
-import { readTextLimited } from '../delegate/cliCommon.js';
+import { readTextLimited } from '../cli/command.js';
 import { errText, fetchJsonLimited, LogBuffer } from '../components/common.js';
 import { HttpError } from '../workspaces.js';
 import { runProcess } from '../video/proc.js';

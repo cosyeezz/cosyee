@@ -3,7 +3,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { fetchContentLength, watchDownloadProgress } from './delegate/cliCommon.js';
+import { fetchContentLength, watchDownloadProgress } from './cli/manager.js';
 import { findKiroDownload, pickKiroPackageSize } from './delegate/kirocliCli.js';
 import { codebuddyNpmPrefix } from './delegate/codebuddy.js';
 import { CodeBuddyCli } from './delegate/codebuddyCli.js';

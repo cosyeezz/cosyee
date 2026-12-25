@@ -1,5 +1,5 @@
 // OpenAI Codex CLI（codex）本体的版本检查、升级 / 安装、日志与常驻进程管理。
-// 对标 agyCli.ts：版本缓存按路径 + stat 失效、超时、409 冲突、日志增量游标与脱敏、restart/dispose（公共部分在 cliCommon.ts）。
+// 对标 agyCli.ts：版本缓存按路径 + stat 失效、超时、409 冲突、日志增量游标与脱敏、restart/dispose（公共部分在 cli/manager.ts 与 cli/command.ts）。
 import type { CodexCliStatus } from '@cosyee/shared';
 import { fetchJsonLimited, pickString } from '../components/common.js';
 import {
@@ -7,21 +7,21 @@ import {
   type CliCommandResult,
   type CliCommandRunner,
   type CliFileStat,
-  CliManager,
-  type CliPool,
-  CliVersionProbe,
-  customProgramError,
   defaultFindNpm,
   defaultStatFile,
   hasNewerRelease,
   officialScriptCommand,
+} from '../cli/command.js';
+import {
+  CliManager,
+  type CliPool,
+  CliVersionProbe,
+  customProgramError,
   poolUsage,
   stopPool,
-} from './cliCommon.js';
+} from '../cli/manager.js';
 import { type CodexInfo, resolveCodexInfo } from './codex.js';
 import { parseCodexVersion } from './codexProtocol.js';
-
-export { defaultFindNpm } from './cliCommon.js';
 
 /** npm 官方 latest tag（稳定版） */
 export const CODEX_NPM_LATEST_URL = 'https://registry.npmjs.org/@openai/codex/latest';
