@@ -39,6 +39,7 @@ export const KIRO_GUEST_INSTALL: GuestInstall = {
   sha256: 'bd4b2664823f832994701aca7658d58ba6fd438c35f1146b6e34f5feed424852',
   version: '3.14.0',
   bin: 'kiro-cli',
+  preunpack: 'kiro-runtime',
 };
 
 export function virtualPlacement(vm: VmHost, topology: TopologyService, gate: AccountGate,

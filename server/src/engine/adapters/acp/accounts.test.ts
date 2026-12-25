@@ -81,11 +81,16 @@ it('虚拟机里的 Kiro 账号只能放进沙箱，没登录时也能取到登�
     ],
   });
   const site = await kiro.site('vm1', 'sandbox');
-  expect(site).toMatchObject({ auth: 'cli', env: { KIRO_HOME: site.home, KIRO_TEST_DB_PATH: site.home + '/data.sqlite3' } });
+  expect(site).toMatchObject({
+    auth: 'cli',
+    env: { KIRO_HOME: site.home, KIRO_TEST_DB_PATH: site.home + '/data.sqlite3', KIRO_RUNTIME_DIR: '/cli/runtime' },
+  });
   for (const [id, where] of [['vm1', 'host'], ['host1', 'sandbox'], ['host2', 'sandbox']] as const) {
     await expect(kiro.site(id, where)).rejects.toMatchObject({ code: 'ACCOUNT_UNAVAILABLE' });
   }
-  expect((await kiro.site('host1', 'host')).auth).toBeUndefined();
+  const hostSite = await kiro.site('host1', 'host');
+  expect(hostSite.auth).toBeUndefined();
+  expect(hostSite.env?.KIRO_RUNTIME_DIR).toBeUndefined();
   const ref = { machine: 'local', type: 'kirocli', accountId: 'vm1' } as const;
   for (const op of ['kiro.apiKey', 'kiro.accessToken']) {
     await expect(kiro.hostCall!(op, {}, ref)).rejects.toMatchObject({ code: 'UNSUPPORTED' });

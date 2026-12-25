@@ -35,7 +35,13 @@ export function createKiroCliAdapter(o: AdapterOptions & { instances: KiroAccess
       if (!!a.vm !== sandbox) throw fault('ACCOUNT_UNAVAILABLE', a.vm ? '这个账号只能在虚拟机里使用' : '请重新添加账号，在虚拟机里登录');
       const site = homeSite(a, sandbox, '.kiro');
       if (a.vm) site.auth = 'cli';
-      site.env = { KIRO_HOME: site.home, KIRO_TEST_DB_PATH: site.home + '/data.sqlite3', KIRO_DISABLE_SESSION_TITLE_LLM: '1' };
+      site.env = {
+        KIRO_HOME: site.home,
+        KIRO_TEST_DB_PATH: site.home + '/data.sqlite3',
+        KIRO_DISABLE_SESSION_TITLE_LLM: '1',
+        // 沙箱 /mnt 仅 256m，Kiro 3.14 运行时由安装阶段预解包到只读 /cli/runtime 跨账号复用。
+        ...(sandbox ? { KIRO_RUNTIME_DIR: '/cli/runtime' } : {}),
+      };
       return site;
     }, async (ctx, cli) => createAcpDriver('kirocli', ctx, cli), async (op, ref) => {
       if (await cliAuth(ref)) throw fault('UNSUPPORTED', '这个账号的登录信息只在虚拟机里');

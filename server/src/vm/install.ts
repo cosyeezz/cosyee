@@ -20,6 +20,7 @@ export function checkInstall(spec: GuestInstall) {
   } else if (spec.kind === 'archive') {
     if (typeof spec.url !== 'string') throw invalid();
     if (spec.member !== undefined && (typeof spec.member !== 'string' || !FILE.test(spec.member))) throw invalid();
+    if (spec.preunpack !== undefined && spec.preunpack !== 'kiro-runtime') throw invalid();
     const url = URL.parse(spec.url);
     if (!url || url.protocol !== 'https:' || url.username || url.password) throw invalid();
     const has256 = spec.sha256 !== undefined;
@@ -72,6 +73,7 @@ as_net_user() {
   fi
 }
 if test "$kind" = npm; then
+  preunpack=""
   as_net_user npm install --prefix "$stage/cli" --global --ignore-scripts --no-audit --no-fund -- "$6"
 else
   as_net_user curl -qfsSL --proto '=https' --proto-redir '=https' --max-filesize 536870912 --speed-limit 1024 --speed-time 60 --max-time 720 -o "$stage/home/archive" -- "$6"
@@ -83,10 +85,14 @@ else
     exit 1
   fi
   shift 8
-  as_user python3 -I - "$stage/home/archive" "$stage/cli" "$bin" "$@" <<'PY'
+  member=""
+  preunpack=""
+  test $# -lt 1 || member=$1
+  test $# -lt 2 || preunpack=$2
+  as_user python3 -I - "$stage/home/archive" "$stage/cli" "$bin" "$member" <<'PY'
 import pathlib, sys, tarfile, shutil
-src, dest, name, *member = sys.argv[1:]
-member = member[0] if member else name
+src, dest, name, member = sys.argv[1:5]
+member = member or name
 out = pathlib.Path(dest) / "bin" / name
 out.parent.mkdir()
 with tarfile.open(src, "r:*") as tar:
@@ -100,7 +106,62 @@ PY
 fi
 test -x "$stage/cli/bin/$bin"
 case "$(realpath -e "$stage/cli/bin/$bin")" in "$stage/cli/"*) ;; *) exit 1 ;; esac
+if test "$preunpack" = kiro-runtime; then
+  mkdir "$stage/cli/runtime"
+  chown 65534:65534 "$stage/cli/runtime"
+  # 离线预解包 KAS 运行时到只读 /cli/runtime，避免沙箱 256m tmpfs 溢出并跨账号复用。
+  unshare -n -- setpriv --reuid=65534 --regid=65534 --clear-groups --no-new-privs env -i HOME="$stage/home" PATH=/usr/local/bin:/usr/bin:/bin KIRO_RUNTIME_DIR="$stage/cli/runtime" python3 -I - "$stage/cli/bin/$bin" "$stage/cli/runtime" <<'PY'
+import json, os, pathlib, select, subprocess, sys, time
+bin_path, runtime_dir = sys.argv[1], sys.argv[2]
+p = subprocess.Popen(
+    [bin_path, "acp", "--agent-engine", "v3", "--auth-method", "client"],
+    stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+)
+req = json.dumps({"jsonrpc": "2.0", "id": 1, "method": "initialize",
+                  "params": {"protocolVersion": 1, "clientCapabilities": {}}}) + "\n"
+p.stdin.write(req.encode())
+p.stdin.flush()
+deadline = time.monotonic() + 180
+buf = b""
+ok = False
+while time.monotonic() < deadline:
+    r, _, _ = select.select([p.stdout], [], [], 1.0)
+    if r:
+        chunk = os.read(p.stdout.fileno(), 65536)
+        if not chunk:
+            break
+        buf += chunk
+        while b"\n" in buf:
+            line, buf = buf.split(b"\n", 1)
+            try:
+                msg = json.loads(line)
+                if msg.get("id") == 1 and "result" in msg:
+                    ok = True
+                    break
+            except Exception:
+                pass
+        if ok:
+            break
+    elif p.poll() is not None:
+        break
+p.terminate()
+try:
+    p.wait(timeout=5)
+except subprocess.TimeoutExpired:
+    p.kill()
+    p.wait()
+if not ok or not any(pathlib.Path(runtime_dir).iterdir()):
+    sys.stderr.write(p.stderr.read().decode(errors="replace")[:2000])
+    sys.exit(1)
+PY
+  chmod -R a+rX,go-w "$stage/cli/runtime"
+fi
 mv -T "$stage/cli" "$prefix"
+if test "$preunpack" = kiro-runtime; then
+  for old in /opt/engine/cli-*; do
+    test -d "$old" && test "$old" != "$prefix" && test -x "$old/bin/$bin" && rm -rf -- "$old" || true
+  done
+fi
 `;
 
 export async function installCli(vm: VmHost, spec: GuestInstall, net: string) {
@@ -109,7 +170,8 @@ export async function installCli(vm: VmHost, spec: GuestInstall, net: string) {
   const root = '/opt/engine/cli-' + digest(JSON.stringify(spec));
   const args = spec.kind === 'npm'
     ? [spec.package + '@' + spec.version]
-    : [spec.url, spec.sha512 ? 'sha512' : 'sha256', spec.sha512 ?? spec.sha256!, ...(spec.member ? [spec.member] : [])];
+    : [spec.url, spec.sha512 ? 'sha512' : 'sha256', spec.sha512 ?? spec.sha256!,
+      ...(spec.preunpack ? [spec.member ?? '', spec.preunpack] : spec.member ? [spec.member] : [])];
   const result = await vm.exec(
     ['bash', '-c', install, 'install', root, spec.bin, spec.kind, parsedNet.mode, parsedNet.target, ...args],
     // 归档较大；留在整次启动的 15 分钟之内

@@ -249,7 +249,9 @@ export type GuestInstall =
   | { kind: 'npm'; package: string; version: string; bin: string; node?: string }
   | ({ kind: 'archive'; url: string; version: string; bin: string;
       /** 包内文件名，与 bin 不同时才写 */
-      member?: string } & ({ sha256: string; sha512?: never } | { sha512: string; sha256?: never }));
+      member?: string;
+      /** 安装后离线预解包运行时到 /cli/runtime，供沙箱只读复用 */
+      preunpack?: 'kiro-runtime' } & ({ sha256: string; sha512?: never } | { sha512: string; sha256?: never }));
 
 export interface AdoptedSession {
   native: NativeSessionRef;

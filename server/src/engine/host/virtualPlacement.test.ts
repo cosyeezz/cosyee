@@ -72,7 +72,7 @@ it('Claude 安装描述正确，Codex 和 Pi 安装描述不变', async () => {
   );
 
   expect(result.agyGuest).toMatchObject({ version: '1.6.4', bin: 'agy', member: 'antigravity' });
-  expect(result.kiroGuest).toMatchObject({ version: '3.14.0', bin: 'kiro-cli' });
+  expect(result.kiroGuest).toMatchObject({ version: '3.14.0', bin: 'kiro-cli', preunpack: 'kiro-runtime' });
 
   expect(bridgeOpts).toHaveLength(1);
   expect(await bridgeOpts[0].guestInstall('agy')).toBe(result.agyGuest);

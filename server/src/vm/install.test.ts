@@ -43,6 +43,8 @@ describe('CLI 安装描述校验', () => {
       sha256: 'a'.repeat(64), version: '1.0.0', bin: 'x' })).not.toThrow();
     expect(() => checkInstall({ kind: 'archive', url: 'https://example.invalid/x.tgz',
       sha512: 'f'.repeat(128), version: '1.0.0', bin: 'x' })).not.toThrow();
+    expect(() => checkInstall({ kind: 'archive', url: 'https://example.invalid/x.tgz',
+      sha256: 'a'.repeat(64), version: '1.0.0', bin: 'kiro-cli', preunpack: 'kiro-runtime' })).not.toThrow();
   });
 
   it('拒绝不安全或缺失字段的描述', () => {
@@ -65,6 +67,8 @@ describe('CLI 安装描述校验', () => {
       { kind: 'archive', url: 'https://example.invalid/x.tgz', sha256: 'a'.repeat(64), sha512: 'b'.repeat(128), version: '1', bin: 'x' },
       { kind: 'archive', url: 'https://example.invalid/x.tgz', sha256: 'a'.repeat(64), version: '1', bin: 'x', member: '../x' },
       { kind: 'archive', url: 'https://example.invalid/x.tgz', sha256: 'a'.repeat(64), version: '1', bin: 'x', member: '' },
+      { kind: 'archive', url: 'https://example.invalid/x.tgz', sha256: 'a'.repeat(64), version: '1', bin: 'x', preunpack: 'other' },
+      { kind: 'archive', url: 'https://example.invalid/x.tgz', sha256: 'a'.repeat(64), version: '1', bin: 'x', preunpack: '' },
       { kind: 'archive', url: 'not a url', sha256: 'a'.repeat(64), version: '1', bin: 'x' },
     ];
     for (const spec of bad) {
@@ -123,6 +127,17 @@ describe('虚拟机 CLI 与宿主部署', () => {
 
     await installCli(vm, { ...spec256, member: 'inner' }, '/run/netns/ns');
     expect(vm.calls[2].argv.slice(9)).toEqual(['https://example.invalid/tool.tgz', 'sha256', sha256, 'inner']);
+
+    const kiroSpec = { ...spec256, bin: 'kiro-cli', preunpack: 'kiro-runtime' as const };
+    const kiroRes = await installCli(vm, kiroSpec, '/run/netns/ns');
+    expect(kiroRes.root).toBe('/opt/engine/cli-' + sha(JSON.stringify(kiroSpec)));
+    expect(kiroRes.root).not.toBe('/opt/engine/cli-' + sha(JSON.stringify({ ...spec256, bin: 'kiro-cli' })));
+    expect(vm.calls[3].argv.slice(9)).toEqual(['https://example.invalid/tool.tgz', 'sha256', sha256, '', 'kiro-runtime']);
+    const script = vm.calls[3].argv[2];
+    expect(script).toContain('KIRO_RUNTIME_DIR="$stage/cli/runtime"');
+    expect(script).toContain('unshare -n -- setpriv --reuid=65534');
+    expect(script).toContain('chmod -R a+rX,go-w "$stage/cli/runtime"');
+    expect(script).toContain('for old in /opt/engine/cli-*');
   });
 
   it('installCli 拒绝不合法描述、非法网络名、上传失败和返回非零', async () => {

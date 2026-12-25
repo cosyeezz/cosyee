@@ -142,6 +142,8 @@ paths:
 - bridge 的 `after` 已提升到 shared 契约，但旧前端顶层 `epoch/seq` 兼容解析要保留，否则重连会丢游标。
 - 一致性用例中动态 skip 不执行 afterEach，夹具临时目录会泄漏；afterAll 必须幂等释放（先删除集合项再 dispose）。
 - Agy 旧会话恢复时 `session/load` 的 `--agent` 被忽略、改删 agent 文件也不生效，必须比对 `extra.agent` 后迁移摘要新开；外部 MCP 不支持按名裁剪，部分 `only` 要返回 `UNSUPPORTED`；elicitation 自由文本不能写入 `q<n>`。
+- `kirocli/index.ts` 的 `spawnKiroLogin` 须传 `/cli/bin/kiro-cli`（对齐 `installCli` 的 `command` 和 Claude 登录约定），不能传引擎类型名 `'kirocli'`。
+- Kiro CLI 3.14.0 首次启动会把 ~528M KAS 运行时解包到 `$HOME/.local/share/kiro-cli/runtime`，会撑爆 `sandbox.py` 的 256m tmpfs `/mnt`。`KIRO_GUEST_INSTALL` 声明 `preunpack: 'kiro-runtime'` 后，`vm/install.ts` 在安装阶段用 `unshare -n` + uid 65534 离线预解包到 `$stage/cli/runtime` 并 `chmod -R a+rX,go-w`，安装完成后在 `flock 9` 下清理同 `$bin` 的旧 `/opt/engine/cli-*`；沙箱经既有 `--ro-bind /cli` 只读复用 `/cli/runtime`，`kirocli/index.ts` 在 sandbox 站点注入 `KIRO_RUNTIME_DIR=/cli/runtime`。
 
 ## 关键变更
 - 2026-12-17 契约增补（版本 1 只增）及保持内部清单见 `docs/engine-v2/contract-notes.md`；H 组可重拨桥工厂订正见 `docs/engine-v2/wiring/A2.md`。
