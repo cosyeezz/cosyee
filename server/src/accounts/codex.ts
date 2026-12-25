@@ -61,6 +61,8 @@ export interface CodexAccountsDeps {
   store: StateStore;
   /** 不能从本机替这个账号联网的原因；没给就不限制 */
   hostBlocked?: (accountId: string) => string | undefined;
+  /** 该账号运行在虚拟机里（走新引擎，不受 hostBlocked 与本机 CLI 缺失阻断） */
+  isVmAccount?: (accountId: string) => boolean;
   /** 不能在本机重新登录的原因；添加新账号不检查 */
   loginBlocked?: (accountId: string) => string | undefined;
   /** 某账号正在执行的委派任务数 */
@@ -605,8 +607,12 @@ export class CodexAccounts implements CodexAccountSource {
     return value;
   }
 
+  private isVmAccount(id: string): boolean {
+    return !!this.deps.isVmAccount?.(id);
+  }
+
   private snapshotTarget(id: string, generation?: number) {
-    if ((!this.deps.readAccount && !this.deps.readRateLimits) || this.deps.hostBlocked?.(id)) return;
+    if ((!this.deps.readAccount && !this.deps.readRateLimits) || (!this.isVmAccount(id) && this.deps.hostBlocked?.(id))) return;
     const row = this.available(id, generation);
     if (!row) return;
     const dir = id === DEFAULT_ID ? this.defaultHomeFn() : row.dir;
@@ -618,7 +624,7 @@ export class CodexAccounts implements CodexAccountSource {
   }
 
   supportsSnapshotRefresh(id: string): boolean {
-    return !!this.snapshotTarget(id) && this.installed();
+    return !!this.snapshotTarget(id) && (this.isVmAccount(id) || this.installed());
   }
 
   async refreshSnapshot(id: string, generation: number, signal: AbortSignal): Promise<boolean> {
@@ -708,7 +714,8 @@ export class CodexAccounts implements CodexAccountSource {
     target?: { generation: number; meta: CodexAuthMeta },
   ): Promise<boolean> {
     if (this.disposed || (!this.deps.readAccount && !this.deps.readRateLimits)) return Promise.resolve(false);
-    if (this.deps.hostBlocked?.(acc.id)) return Promise.resolve(false);
+    const vm = this.isVmAccount(acc.id);
+    if (!vm && this.deps.hostBlocked?.(acc.id)) return Promise.resolve(false);
     const row = target ?? this.available(acc.id);
     if (!row || signal?.aborted) return Promise.resolve(false);
     const existing = this.probing.get(acc.id);
@@ -718,10 +725,10 @@ export class CodexAccounts implements CodexAccountSource {
     const needQuota = quota && (force || !hit || (hit.loggedIn && hit.authMode !== 'apiKey' && !this.quotaValid(hit)));
     if (!needAccount && !needQuota) return Promise.resolve(false);
     const info = this.resolveFn();
-    if (!info || !this.available(acc.id, row.generation)) return Promise.resolve(false);
+    if ((!info && !vm) || !this.available(acc.id, row.generation)) return Promise.resolve(false);
     const use = acquireAccountUse(this.deps.store.accountDb, { family: 'codex', id: acc.id }, 'collection');
     if (!use) return Promise.resolve(false);
-    const p = this.doProbe(info, acc, needAccount, needQuota, row.generation, signal, target?.meta)
+    const p = this.doProbe(info?.execPath ?? '', acc, needAccount, needQuota, row.generation, signal, target?.meta)
       .catch(() => false)
       .finally(() => {
         use.release();
@@ -732,7 +739,7 @@ export class CodexAccounts implements CodexAccountSource {
   }
 
   private async doProbe(
-    info: CodexInfo, acc: CodexAccountRef, needAccount: boolean, needQuota: boolean,
+    execPath: string, acc: CodexAccountRef, needAccount: boolean, needQuota: boolean,
     generation: number, signal?: AbortSignal, meta = this.readLocalMeta(acc.id),
   ): Promise<boolean> {
     const cwd = os.homedir();
@@ -760,7 +767,7 @@ export class CodexAccounts implements CodexAccountSource {
 
     if (needAccount && this.deps.readAccount) {
       try {
-        const res = await this.deps.readAccount({ execPath: info.execPath, cwd, account: acc, signal });
+        const res = await this.deps.readAccount({ execPath, cwd, account: acc, signal });
         if (!current()) return false;
         probedAt = this.now();
         if (res.account) {
@@ -795,7 +802,7 @@ export class CodexAccounts implements CodexAccountSource {
     let quotaAt = prev?.quotaAt ?? 0;
     if (loggedIn && authMode !== 'apiKey' && needQuota && this.deps.readRateLimits) {
       try {
-        const raw = await this.deps.readRateLimits({ execPath: info.execPath, cwd, account: acc, signal });
+        const raw = await this.deps.readRateLimits({ execPath, cwd, account: acc, signal });
         quotaAt = at;
         const parsed = parseCodexRateLimits(raw, at);
         if (parsed?.groups.length) {
@@ -1560,10 +1567,11 @@ export class CodexAccounts implements CodexAccountSource {
 
   /** 立即刷新单账号限额（不走 TTL，更新缓存） */
   private async refreshQuotaNow(id: string): Promise<CodexQuota | null> {
-    if (this.disposed || this.deps.hostBlocked?.(id)) return null;
+    const vm = this.isVmAccount(id);
+    if (this.disposed || (!vm && this.deps.hostBlocked?.(id))) return null;
     const info = this.resolveFn();
     const row = this.available(id);
-    if (!info || !row) return null;
+    if ((!info && !vm) || !row) return null;
     const acc = id === DEFAULT_ID ? this.defaultRef() : { id, dir: row.dir, label: row.label };
     if (!acc.dir || !hasCodexAuthFile(acc.dir)) return null;
     const current = this.captureAccount(id);
@@ -1573,7 +1581,7 @@ export class CodexAccounts implements CodexAccountSource {
     const use = acquireAccountUse(this.deps.store.accountDb, { family: 'codex', id }, 'collection');
     if (!use) return null;
     try {
-      const raw = await this.deps.readRateLimits({ execPath: info.execPath, cwd: os.tmpdir(), account: acc });
+      const raw = await this.deps.readRateLimits({ execPath: info?.execPath ?? '', cwd: os.tmpdir(), account: acc });
       if (!current()) return null;
       const quota = parseCodexRateLimits(raw, at);
       if (quota) {
@@ -1597,12 +1605,13 @@ export class CodexAccounts implements CodexAccountSource {
     const db = this.deps.store.accountDb;
     const row = this.available(id, undefined, manual);
     if (!row) return Promise.reject(new HttpError(404, '账号不存在'));
-    const blocked = this.deps.hostBlocked?.(id);
+    const vm = this.isVmAccount(id);
+    const blocked = vm ? undefined : this.deps.hostBlocked?.(id);
     if (blocked) return Promise.reject(new HttpError(409, blocked));
     const acc = id === DEFAULT_ID ? this.defaultRef() : { id, dir: row.dir, label: row.label };
     if (!acc.dir) return Promise.reject(new HttpError(404, '账号不存在'));
     const info = this.resolveFn();
-    if (!info) return Promise.reject(new HttpError(503, '没有安装 Codex CLI'));
+    if (!info && !vm) return Promise.reject(new HttpError(503, '没有安装 Codex CLI'));
     if (!hasCodexAuthFile(acc.dir)) return Promise.reject(new HttpError(400, '该账号还没有登录'));
 
     const existing = this.testing.get(id);
@@ -1615,7 +1624,7 @@ export class CodexAccounts implements CodexAccountSource {
     const diagnostic = manual && row.disabled;
     const use = diagnostic ? acquireAccountDiagnosticUse(db, key) : acquireAccountUse(db, key);
     if (!use) return Promise.reject(new HttpError(409, '该账号暂不可用'));
-    const p = this.execTestAccount(info.execPath, acc, isSub, generation, current, manual)
+    const p = this.execTestAccount(info?.execPath ?? '', acc, isSub, generation, current, manual)
       .then((res) => {
         if (!current()) return { ok: false, model: '', ms: res.ms, error: '测试已失效' };
         if (db.get(key)?.generation === generation) {
@@ -1745,7 +1754,7 @@ export class CodexAccounts implements CodexAccountSource {
     assertAccountAvailable(this.deps.store.accountDb, { family: 'codex', id });
     if (!dir || !lstat(dir)?.isDirectory()) throw new HttpError(404, '账号不存在');
     if (this.taskAuth(dir)?.authMode === 'apiKey') throw new HttpError(400, '只有 Codex 订阅账号支持重置探测');
-    const blocked = start ? this.deps.hostBlocked?.(id) : undefined;
+    const blocked = start && !this.isVmAccount(id) ? this.deps.hostBlocked?.(id) : undefined;
     if (blocked) throw new HttpError(409, blocked);
     if (start && !hasCodexAuthFile(dir)) throw new HttpError(400, '该账号还没有登录');
     const owner = this.probeOwners.get(id);

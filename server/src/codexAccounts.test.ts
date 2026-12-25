@@ -1582,6 +1582,37 @@ describe('CodexAccounts 管理、缓存与三种登录', () => {
     acc.dispose();
   });
 
+  it('虚拟机 Codex 账号不受 hostBlocked 与本机未装 CLI 阻断，本机绑节点账号仍拒绝', async () => {
+    const readRateLimits = vi.fn(async (): Promise<unknown> => ({ rateLimits: { limitId: 'codex', primary: { usedPercent: 25 } } }));
+    const runTest = vi.fn(async () => ({ ok: true, model: 'gpt-5.4-mini', ms: 1, reply: 'OK' }));
+    const gate = () => '这个账号在虚拟机里运行，不能从本机联网';
+    const { acc, store, baseHome, root } = setup({
+      resolveCodex: () => null,
+      readRateLimits,
+      runTest,
+      hostBlocked: gate,
+      isVmAccount: (id) => id === 'codex001',
+    });
+    writeChatgptAuth(baseHome, 'host@example.com', 'ws');
+    const dir = path.join(root, 'codex001');
+    writeChatgptAuth(dir, 'vm@example.com', 'ws2');
+    store.accountDb.write([{ op: 'add', family: 'codex', account: { id: 'codex001', dir, label: '', createdAt: 1 } }]);
+    const signal = new AbortController().signal;
+
+    // 本机账号仍被 hostBlocked 拒绝
+    expect(acc.supportsSnapshotRefresh('default')).toBe(false);
+    expect(await acc.refreshSnapshot('default', 1, signal)).toBe(false);
+    await expect(acc.testAccount('default')).rejects.toMatchObject({ status: 409 });
+
+    // 虚拟机账号放行自动采集与连通性测试（即使本机 resolveCodex 返回 null）
+    expect(acc.supportsSnapshotRefresh('codex001')).toBe(true);
+    expect(await acc.refreshSnapshot('codex001', 1, signal)).toBe(true);
+    expect(await acc.testAccount('codex001')).toMatchObject({ ok: true, reply: 'OK' });
+    expect(readRateLimits).toHaveBeenCalled();
+    expect(runTest).toHaveBeenCalledTimes(1);
+    acc.dispose();
+  });
+
   it('单账号刷新合并并发，推送优先于迟到结果，失败保留旧值，停用和取消隔离', async () => {
     const limits = (usedPercent: number) => ({ rateLimits: { limitId: 'codex', primary: { usedPercent } } });
     const readRateLimits = vi.fn(async (): Promise<unknown> => limits(10));

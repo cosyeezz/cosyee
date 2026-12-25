@@ -80,6 +80,8 @@ export interface PiAccountsDeps {
   store: StateStore;
   /** 不能从本机替这个账号联网的原因；没给就不限制 */
   hostBlocked?: (accountId: string) => string | undefined;
+  /** 该账号运行在虚拟机里（走新引擎，不受 hostBlocked 与本机 CLI 缺失阻断） */
+  isVmAccount?: (accountId: string) => boolean;
   /** 不能在本机重新登录的原因；添加新账号不检查 */
   loginBlocked?: (accountId: string) => string | undefined;
   /** 只读 Pi 快照索引的当前账号。服务尚未就绪时返回 null。 */
@@ -101,7 +103,7 @@ export interface PiAccountsDeps {
   loginTimeoutMs?: number;
   baseEnv?: NodeJS.ProcessEnv;
   /** 测试替换：执行一次性连通性测试 */
-  runTest?: (o: { info: PiInfo; account: PiAccountRef; signal: AbortSignal }) => Promise<AccountTestResult>;
+  runTest?: (o: { info: PiInfo | null; account: PiAccountRef; signal: AbortSignal }) => Promise<AccountTestResult>;
   testTimeoutMs?: number;
 }
 
@@ -547,9 +549,12 @@ export class PiAccounts implements PiAccountSource {
   }
 
   list(): PiAccountList {
-    if (!this.installed()) return { installed: false, list: [], login: this.login ? { ...this.login.state } : null };
+    const installed = this.installed();
+    if (!installed && !this.deps.isVmAccount) return { installed: false, list: [], login: this.login ? { ...this.login.state } : null };
     const activeId = this.activeId();
-    const { kept, hiddenIds } = this.partition();
+    const { kept: allKept, hiddenIds } = this.partition();
+    const kept = installed ? allKept : allKept.filter((a) => this.deps.isVmAccount?.(a.id));
+    if (!installed && !kept.length) return { installed: false, list: [], login: this.login ? { ...this.login.state } : null };
     const list = kept.map((a) => this.entryOf(a, activeId));
     for (const e of list) if (this.deps.store.isAccountDisabled('pi', e.id)) e.disabled = true;
     for (const e of list) e.showInQuota = this.deps.store.isShownInQuota('pi', e.id);
@@ -564,7 +569,7 @@ export class PiAccounts implements PiAccountSource {
       if (lt) e.lastTest = { ...lt };
     }
     return {
-      installed: true,
+      installed,
       list,
       login: this.login ? { ...this.login.state } : null,
       ...(hiddenIds.length ? { duplicates: hiddenIds.length } : {}),
@@ -1168,10 +1173,11 @@ export class PiAccounts implements PiAccountSource {
   testAccount(id: string): Promise<AccountTestResult> {
     const a = this.find(id);
     if (!a) return Promise.reject(new HttpError(404, '账号不存在'));
-    const blocked = this.deps.hostBlocked?.(id);
+    const vm = !!this.deps.isVmAccount?.(id);
+    const blocked = vm ? undefined : this.deps.hostBlocked?.(id);
     if (blocked) return Promise.reject(new HttpError(409, blocked));
     const info = this.resolveFn();
-    if (!info) return Promise.reject(new HttpError(503, '没有安装 Pi'));
+    if (!info && !vm) return Promise.reject(new HttpError(503, '没有安装 Pi'));
     const existing = this.testing.get(id);
     if (existing) return existing;
 
@@ -1209,7 +1215,7 @@ export class PiAccounts implements PiAccountSource {
     return p;
   }
 
-  private async execTestAccount(info: PiInfo, ref: PiAccountRef): Promise<AccountTestResult> {
+  private async execTestAccount(info: PiInfo | null, ref: PiAccountRef): Promise<AccountTestResult> {
     const startMs = this.now();
     if (!this.deps.runTest) {
       return { ok: false, model: '', ms: Math.max(0, this.now() - startMs), error: '账号连通性测试不可用' };

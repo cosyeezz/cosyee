@@ -105,13 +105,13 @@ export function claudeCliInstalledForSubagents(vmMode: boolean, localInstalled: 
   return vmMode || localInstalled;
 }
 
-/** 虚拟机模式下 Claude 委派的展示不可用原因不取本机 CLI 缺失。 */
+/** 虚拟机模式下在虚拟机内运行的后端展示不可用原因不取本机 CLI 缺失。 */
 export function subagentUnavailableReason(
   id: DelegateBackendId,
   vmMode: boolean,
   envReason: string | undefined,
 ): string | undefined {
-  return vmMode && (id === 'claude' || id === 'agy' || id === 'kirocli') ? undefined : envReason;
+  return vmMode && (id === 'claude' || id === 'agy' || id === 'kirocli' || id === 'codex' || id === 'pi') ? undefined : envReason;
 }
 
 /** 虚拟机模式下子代理展示候选里的 Claude、Agy、Kiro 只保留独立目录的账号。 */

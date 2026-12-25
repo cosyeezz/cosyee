@@ -393,6 +393,10 @@ async function assembleServer(
   const hostGate = createHostGate(accountBindings);
   const canRun = createCanRun(accountBindings);
   const hostBlocked = (type: string) => (id: string) => hostGate(type, id);
+  const isVmAccount = (type: string) => (id: string) => {
+    const ns = accountBindings.namespaceOf({ machine: 'local', type, accountId: id });
+    return typeof ns === 'string' && ns.length > 0;
+  };
   // 虚拟机模式的登录在虚拟机里进行，或按各类型自己的规则先选网络
   const loginBlocked = (type: string) => vmMode ? undefined : hostBlocked(type);
   // Kiro 账号由 Claude 和 Kiro CLI 两种方式使用，任一种留着节点都不从本机联网
@@ -971,7 +975,7 @@ async function assembleServer(
     registry: () => dual.local.registry, cwd: translateCwd, candidates: translateCandidates,
     executionGeneration: (backend, id) => executionGeneration(backend as DelegateBackendId, id),
     cliInstalled: b => b === 'claude' ? vmMode || !!(opts.claudePath !== undefined ? opts.claudePath : findClaude())
-      : b === 'codex' ? !!resolveCodexInfo() : b === 'pi' ? !!resolvePiInfo() : undefined,
+      : b === 'codex' ? vmMode || !!resolveCodexInfo() : b === 'pi' ? vmMode || !!resolvePiInfo() : undefined,
     accountKind: (b, id) => isDelegateBackendId(b) ? textAccountKind(b, id) : undefined,
   }, pin);
   const claudeText = { candidates: translateCandidates,
@@ -1088,7 +1092,7 @@ async function assembleServer(
   };
   const localPi = placement.piGuest
     ? piPlacement(placement.routing.machine, () => accountsOpen() ? piAccounts : null, placement.piGuest,
-      hostBlocked('pi'))
+      hostBlocked('pi'), isVmAccount('pi'))
     : undefined;
   const toolResults = new ToolResults({
     dataHome: opts.stateFile ? path.dirname(opts.stateFile) : cosyeeHome(), scheduler,
@@ -1718,10 +1722,11 @@ async function assembleServer(
       if (effEngine === 'codex') {
         const id = accountId || (binding?.engine === 'codex' ? binding.accountId : undefined);
         const account = id ? codexAccounts?.accountFor(id) : codexAccounts?.active();
-        if (!account || codexAccounts?.accountKind(account.id) === 'api' || hostGate('codex', account.id)) return Promise.resolve(null);
+        const vmCodex = account ? isVmAccount('codex')(account.id) : false;
+        if (!account || codexAccounts?.accountKind(account.id) === 'api' || (!vmCodex && hostGate('codex', account.id))) return Promise.resolve(null);
         const p: UsageProvider = providerFor(usages, () => new UsageProvider({
           async fetchWithInvalidation(invalidate) {
-            if (!resolveCodexInfo()) return null;
+            if (!vmCodex && !resolveCodexInfo()) return null;
             return accountSnapshots.directUsage({ family: 'codex', id: account.id }, account.dir,
               () => dual.local.codexRateLimits(account.id),
               (raw, generation, at) => {
@@ -2068,6 +2073,7 @@ async function assembleServer(
   codexAccounts = new CodexAccounts({
     store,
     hostBlocked: hostBlocked('codex'),
+    isVmAccount: isVmAccount('codex'),
     loginBlocked: loginBlocked('codex'),
     running: (id) => running({ family: 'codex', id }),
     ...externalOccupancy('codex'),
@@ -2286,6 +2292,7 @@ async function assembleServer(
   piAccounts = new PiAccounts({
     store,
     hostBlocked: hostBlocked('pi'),
+    isVmAccount: isVmAccount('pi'),
     loginBlocked: loginBlocked('pi'),
     snapshotActiveId: () => {
       try { return accountsOpen() ? snapshotActiveId?.('pi') ?? null : null; }
@@ -2355,6 +2362,7 @@ async function assembleServer(
     syncingCli.add(id);
     try {
       const installed = id === 'claude' ? claudeCliInstalledForSubagents(vmMode, !!(opts.claudePath ?? findClaude()))
+        : (vmMode && (id === 'codex' || id === 'pi')) ? true
         : id === 'kirocli' ? kirocliCli.installed() : sources[id].installed();
       // 更新成功后旧版本不再可信，等待下一次组件探测；普通 CLI 通知保留当代版本。
       applyCli(id, installed, installed && !updated ? environment[id].version : null);

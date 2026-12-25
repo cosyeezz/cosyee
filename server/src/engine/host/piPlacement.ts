@@ -22,7 +22,8 @@ function locate() {
 }
 
 export function piPlacement(machine: string, source: () => PiAccounts | null,
-  install: () => Promise<GuestInstall>, blocked?: (id: string) => unknown) {
+  install: () => Promise<GuestInstall>, blocked?: (id: string) => unknown,
+  isVmAccount?: (id: string) => boolean) {
   const listeners = new Set<() => void>();
   const cachedCompactionModels = new Map<string, { dir: string; models: readonly PiCompactionModel[] }>();
   const latestTicket = new Map<string, number>();
@@ -32,7 +33,7 @@ export function piPlacement(machine: string, source: () => PiAccounts | null,
     entry: ReturnType<PiAccounts['list']>['list'][number]) {
     const { id } = entry;
     const login = snapshot.login;
-    if (!snapshot.installed || (entry.disabled && !isTesting('pi', id)) || !entry.loggedIn ||
+    if ((!snapshot.installed && !isVmAccount?.(id)) || (entry.disabled && !isTesting('pi', id)) || !entry.loggedIn ||
         (login?.accountId === id && (login.status === 'starting' || login.status === 'waiting')) ||
         accounts.loggedIn(id) !== true) return;
     const ref = accounts.accountFor(id);
