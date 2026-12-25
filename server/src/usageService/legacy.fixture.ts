@@ -18,7 +18,7 @@ const tokens = ['input', 'create5m', 'create1h', 'read', 'output', 'reasoning'].
 export class LegacyFixture {
   private readonly db: import('node:sqlite').DatabaseSync;
   private readonly queue: LedgerRequest[] = [];
-  constructor(private readonly opts: {path: string; now?: () => number; onCommitted?: (r: LedgerRequest) => void}) {
+  constructor(opts: {path: string; now?: () => number}) {
     this.db = new DatabaseSync(opts.path);
     this.db.exec(`CREATE TABLE IF NOT EXISTS requests(backend TEXT,id TEXT,at INTEGER,account TEXT,account_kind TEXT,
       session TEXT,layer TEXT,agent TEXT,tool_use_id TEXT,model TEXT,effort TEXT,input INTEGER,create5m INTEGER,
@@ -47,14 +47,7 @@ export class LegacyFixture {
       r.toolUseId ?? null,r.model ?? null,r.effort ?? null,r.input,r.create5m,r.create1h,r.read,r.output,r.reasoning,
       +!!r.fast,+!!r.usGeo,+!!r.estimated,+(!!r.estimated && !!r.allocated),r.credits ?? 0);
     this.db.exec('COMMIT');
-    const pending = this.queue.splice(0);
-    if (this.opts.onCommitted) {
-      const get = this.db.prepare('SELECT * FROM requests WHERE backend=? AND id=?');
-      for (const r of pending) {
-        const committed = requestFromRow(get.get(r.backend, r.id)!);
-        try { this.opts.onCommitted(committed); } catch { /* 模拟旧源：回调失败不影响已提交数据。 */ }
-      }
-    }
+    this.queue.length = 0;
   }
   queryRequests(q: Filter = {}) {
     this.flush();
@@ -62,10 +55,6 @@ export class LegacyFixture {
   }
   querySnapshots(q: Filter = {}) {
     return this.db.prepare('SELECT * FROM snapshots ORDER BY at').all().map(snapshotFromRow).filter(r => matches(r,q));
-  }
-  requestsAfter(after: Pick<LedgerRequest,'backend'|'id'|'at'>, limit: number) {
-    return this.db.prepare('SELECT * FROM requests WHERE (at,backend,id)>(?,?,?) ORDER BY at,backend,id LIMIT ?')
-      .all(after.at,after.backend,after.id,limit).map(requestFromRow);
   }
   close() { this.flush(); this.db.close(); }
 }

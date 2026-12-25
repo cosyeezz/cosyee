@@ -21,7 +21,7 @@ export async function openAutoUsageBooks(o: UsageBooksOptions) {
   let host: OfficialUsageHost;
   try {
     const { openOfficialUsageHost } = await import('./usageService/host.js');
-    host = await openOfficialUsageHost({ dir: path.join(o.dir, 'usage-v2'), price: o.prices, accountInfo: o.accountInfo, verifyImport: true });
+    host = await openOfficialUsageHost({ dir: path.join(o.dir, 'usage-v2'), price: o.prices, accountInfo: o.accountInfo });
   } catch (error) {
     console.warn('[usage-v2] 初始化失败，用量不可用，不回写旧账本', error);
     return { api: null, sink: null, reader: broken, engine: undefined, official: () => false, stop: async () => {} };

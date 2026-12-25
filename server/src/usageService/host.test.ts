@@ -6,7 +6,6 @@ import { BUILTIN_PRICES } from '@cosyee/shared';
 import { ledger, type LedgerRequest } from '../ledger/sink.js';
 import { LegacyFixture } from './legacy.fixture.ts';
 import { startServer } from '../server.js';
-import type { Ledger } from './ledger.ts';
 import type { Store } from '../storage/v1/core.ts';
 
 const temp = () => fs.mkdtempSync(path.join(process.env.COSYEE_HOME!, 'cosyee-usage-'));
@@ -96,107 +95,10 @@ it('启动后自动导入旧用量，旧文件不变；只有界面能要求重�
   } finally { await srv.stop(); }
 }, 20000);
 
-it('队列满、回调抛错、查证未决均不影响旧账本，未知只查原号', async () => {
-  const { createLegacySink } = await import('./legacySink.ts');
-  const submit = vi.fn(async (_event: { eventId: string }) => 'unknown');
-  const receipt = vi.fn(async () => 'unknown');
-  const mirror = createLegacySink({ db: { hot: { read: async () => ({ status: 'committed', rows: [[]] }) } },
-    submit, receipt } as unknown as Ledger, { capacity: 1 });
-  const store = new LegacyFixture({ path: ':memory:', onCommitted: r => {
-    if (r.id === 'error') throw Error('测试回调异常');
-    mirror.record(r);
-  } });
-  try {
-    store.snapshot({ backend: 'claude', account: 'default', accountKind: 'subscription', kind: 'session', group: null,
-      at: row.at, percent: 10, resetsAt: null, windowMs: null, source: 'event' });
-    for (const id of ['one', 'two', 'error']) store.record({ ...row, id, allocated: true });
-    store.flush();
-    await mirror.stop();
-    expect(store.enabled()).toBe(true);
-    expect(store.queryRequests({})).toHaveLength(3);
-    expect(mirror.stats()).toEqual({ accepted: 1, dropped: 1, failed: 1, recovered: 0, pending: 0 });
-    expect(submit).toHaveBeenCalledTimes(1);
-    expect(submit).toHaveBeenCalledWith(expect.objectContaining({
-      provider: { namespace: 'claude', key: 'one' },
-      measures: expect.objectContaining({ ordinary: { value: 7, quality: 'allocated' } }),
-    }));
-    expect(receipt).toHaveBeenCalledWith(submit.mock.calls[0][0].eventId);
-  } finally { store.close(); }
-});
-
-it('漏记按旧账本补录：首次开启不导入历史，重启补缺口，队列满后自动补，中断保留起点', async () => {
-  const { createLegacySink } = await import('./legacySink.ts');
-  const checkpoint = path.join(temp(), 'mirror.json');
-  const from = () => JSON.parse(fs.readFileSync(checkpoint, 'utf8')).from as number;
-  const admitted = new Map<string, { v: number; fingerprint: string }>();
-  const ids: string[] = [];
-  let hang = false;
-  const { digest, key } = await import('./ledger.ts');
-  const { content } = await import('./v1.ts');
-  const fake = {
-    db: { hot: { read: async ([{ params }]: { params: string[] }[]) => {
-      const last = admitted.get(params[0]);
-      return { status: 'committed', rows: [last ? [last] : []] };
-    } } },
-    submit: async (event: import('./v1.ts').UsageEvent) => {
-      if (hang) await new Promise(() => {});
-      admitted.set(key(event), { v: event.revision, fingerprint: digest(content(event)) });
-      ids.push(event.provider!.key);
-      return 'committed';
-    },
-  } as unknown as Ledger;
-  const day = 86_400_000;
-  let time = row.at;
-  let mirror: ReturnType<typeof createLegacySink> | undefined;
-  const store = new LegacyFixture({ path: ':memory:', now: () => time, onCommitted: r => mirror?.record(r) });
-  const add = (id: string, at: number) => { store.record({ ...row, id, at }); };
-  const open = (capacity?: number) => {
-    mirror = createLegacySink(fake, { capacity, checkpoint, now: () => time });
-    mirror.backfill((after, limit) => store.requestsAfter(after, limit));
-    return mirror;
-  };
-  try {
-    add('history', time - 1000);
-    store.flush();
-    let current = open();
-    await vi.waitFor(() => expect(from()).toBe(time));
-    add('live', time);
-    store.flush();
-    await current.stop();
-    expect(ids).toEqual(['live']);
-
-    mirror = undefined;
-    time += 5 * day;
-    for (let i = 0; i < 300; i++) add(`gap${i}`, time - 1000 + i);
-    add('ancient', time - 20 * day);
-    store.flush();
-    current = open(1);
-    await vi.waitFor(() => expect(current.stats().recovered).toBeGreaterThanOrEqual(300));
-    expect(ids).not.toContain('ancient');
-    for (const id of ['full1', 'full2', 'full3']) add(id, time);
-    store.flush();
-    expect(current.stats().dropped).toBe(2);
-    await vi.waitFor(() => expect(ids).toEqual(expect.arrayContaining(['full1', 'full2', 'full3'])));
-    await current.stop();
-    expect(new Set(ids).size).toBe(ids.length);
-    expect(from()).toBe(time);
-
-    mirror = undefined;
-    const last = time;
-    time += day;
-    add('stuck', time);
-    store.flush();
-    hang = true;
-    current = open();
-    await current.stop(20);
-    expect(from()).toBe(last - day);
-  } finally { store.close(); }
-});
-
 it('首轮冷复制不挡 HTTP 监听，停机等待在途写入且不改变热明细', async () => {
   const dir = temp();
   const root = path.join(dir, 'usage-v2');
-  const { openUsageHost } = await import('./host.js');
+  const { openOfficialUsageHost } = await import('./host.js');
   const { Store } = await import('../storage/v1/core.ts');
   const archive = await import('./copyArchive.ts');
   const { DatabaseSync } = createRequire(import.meta.url)('node:sqlite') as typeof import('node:sqlite');
@@ -207,9 +109,9 @@ it('首轮冷复制不挡 HTTP 监听，停机等待在途写入且不改变热�
   const hot = path.join(root, 'usage.db');
   const at = Date.now() - 2 * 86400000;
   const month = 'm' + new Date(at).toISOString().slice(0, 7).replace('-', '');
-  const seed = await openUsageHost({ dir: root, now: () => at });
+  const seed = await openOfficialUsageHost({ dir: root, price: () => BUILTIN_PRICES, now: () => at });
   try {
-    seed.record({ ...row, at });
+    seed.sink.record({ ...row, at });
     await vi.waitFor(() => {
       expect(rows(hot, 'SELECT location FROM head WHERE NOT EXISTS (SELECT 1 FROM pending)')).toEqual([{ location: 'hot' }]);
     }, { timeout: 5000 });
@@ -253,7 +155,7 @@ it('首轮冷复制不挡 HTTP 监听，停机等待在途写入且不改变热�
     expect(rows(hot, 'SELECT * FROM head')).toEqual(head);
     expect(rows(hot, 'SELECT month FROM usage_copy')).toEqual([{ month }]);
     expect(rows(path.join(root, 'cold', `part-${month}.db`), 'SELECT * FROM detail')).toEqual(before);
-    const reopened = await openUsageHost({ dir: root });
+    const reopened = await openOfficialUsageHost({ dir: root, price: () => BUILTIN_PRICES });
     try {
       const page = await reopened.request('query', query, '', new AbortController().signal);
       expect(page).toMatchObject({ code: 200, data: { archiveBacklog: 0 } });
@@ -268,8 +170,8 @@ it('首轮冷复制不挡 HTTP 监听，停机等待在途写入且不改变热�
 
 it('新账本被占用时照常启动，读取报用量账本不可用，不回写旧账本', async () => {
   const dir = temp();
-  const { openUsageHost } = await import('./host.js');
-  const host = await openUsageHost({ dir: path.join(dir, 'usage-v2') });
+  const { openOfficialUsageHost } = await import('./host.js');
+  const host = await openOfficialUsageHost({ dir: path.join(dir, 'usage-v2'), price: () => BUILTIN_PRICES });
   try {
     const srv = await startServer({ stateFile: path.join(dir, 'state.json'), port: 0, webDist: null });
     try {

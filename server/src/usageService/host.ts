@@ -10,7 +10,6 @@ import { Partitions, Storage } from '../storage/v1/index.ts';
 import { createCopyArchive } from './copyArchive.ts';
 import { createIntake } from './intake.ts';
 import { Ledger } from './ledger.ts';
-import { createLegacySink } from './legacySink.ts';
 import { createMigration } from './migration.ts';
 import { createOutbox, openIntakeDatabase } from './outbox.ts';
 import { createPricer, price } from './pricing.ts';
@@ -100,30 +99,12 @@ async function openLedger(o: HostOptions, reserve = 0) {
   };
 }
 
-export type UsageHost = Awaited<ReturnType<typeof openUsageHost>>;
-
-/** 旧账本为准时的镜像方式，随旧引擎一起删除。 */
-export async function openUsageHost(o: HostOptions) {
-  const core = await openLedger(o);
-  const mirror = createLegacySink(core.ledger, { checkpoint: path.join(o.dir, 'mirror.json'), now: o.now });
-  core.attach(mirror.stop);
-  return {
-    record: mirror.record,
-    backfill: mirror.backfill,
-    status: () => ({ ...core.status(), mirror: mirror.stats() }),
-    request: core.request,
-    stop: core.stop,
-  };
-}
-
 export type OfficialUsageHost = Awaited<ReturnType<typeof openOfficialUsageHost>>;
 type EngineOptions = Pick<UsageLedgerOptions, 'registry' | 'accountKind' | 'metadata' | 'skip'>
   & { onIssue?: UsageLedgerOptions['onIssue'] };
 
-/** 新账本为准：所有用量和额度快照直接写这里，不经过旧账本。 */
+/** 所有用量和额度快照直接写这里；旧账本文件只读，用 importLegacy 迁入。 */
 export async function openOfficialUsageHost(o: HostOptions & {
-  /** 自动迁入入口在写完成标记前核对；原入口仍由手动切换流程核对。 */
-  verifyImport?: boolean;
   price: () => PriceTable;
   accountInfo?: (backend: LedgerBackend, account: string) => { name: string | null } | null;
 }) {
@@ -135,7 +116,7 @@ export async function openOfficialUsageHost(o: HostOptions & {
     core.attach(() => shared.db.close());
     const intake = createIntake({ ledger, outbox: createOutbox(shared), now: o.now });
     core.attach(intake.stop);
-    const migration = createMigration({ ledger, intake, marker: path.join(o.dir, 'import.json'), verify: o.verifyImport });
+    const migration = createMigration({ ledger, intake, marker: path.join(o.dir, 'import.json') });
     const importing = new AbortController();
     core.attach(() => importing.abort());
     const reader: ReaderOptions = { prices: o.price, accountInfo: o.accountInfo ?? (() => null), now: o.now };
@@ -150,7 +131,7 @@ export async function openOfficialUsageHost(o: HostOptions & {
           ...options,
           index: new UsageLedgerIndex(shared, { now: o.now }),
           atomic: shared.atomic,
-          // 新账本按请求号永久防重，不需要旧账本证明这个号没用过。
+          // 账本按请求号永久防重，不用另外证明这个号没用过。
           isUnused: () => 'fresh',
           record(request, { final, usd, unknown }) {
             intake.add('request', { ...request, final, usd, unknown });

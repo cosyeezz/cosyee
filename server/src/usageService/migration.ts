@@ -77,13 +77,13 @@ async function projected(ledger: Ledger, facts: readonly Fact[]) {
   return keys.map(k => ({ k, fact: found.get(k) }));
 }
 
-export function createMigration({ ledger, intake, marker, verify = false }: { ledger: Ledger; intake: Intake; marker: string; verify?: boolean }) {
+export function createMigration({ ledger, intake, marker }: { ledger: Ledger; intake: Intake; marker: string }) {
   let progress: (ImportResult & { running: boolean }) | undefined;
 
   function done(mark: string) {
     try {
       const saved = JSON.parse(readFileSync(marker, 'utf8'));
-      return saved.done === mark && (!verify || saved.verified === true);
+      return saved.done === mark && saved.verified === true;
     }
     catch { return false; }
   }
@@ -145,20 +145,18 @@ export function createMigration({ ledger, intake, marker, verify = false }: { le
           total.snapshots += list.length;
         }
       } finally { legacy.close(); }
-      if (verify && total.failed) return result();
+      if (total.failed) return result();
       // 受理先于逐笔投影。核对通过才记录完成；中断或缺笔时下次从头防重重放。
-      if (verify) {
-        let missing = 0;
-        for (const delay of [0, 100, 400, 1000, 2000]) {
-          if (delay) await sleep(delay, undefined, { signal });
-          const report = await reconcile(file, signal);
-          missing = report.missing + report.snapshots.missing;
-          if (!missing) break;
-        }
-        if (missing) throw new Error(`有 ${missing} 笔旧账未迁入`);
+      let missing = 0;
+      for (const delay of [0, 100, 400, 1000, 2000]) {
+        if (delay) await sleep(delay, undefined, { signal });
+        const report = await reconcile(file, signal);
+        missing = report.missing + report.snapshots.missing;
+        if (!missing) break;
       }
+      if (missing) throw new Error(`有 ${missing} 笔旧账未迁入`);
       signal?.throwIfAborted();
-      writeJsonAtomicSync(marker, verify ? { done: mark, verified: true } : { done: mark }, 'import');
+      writeJsonAtomicSync(marker, { done: mark, verified: true }, 'import');
       return result();
     } finally { total.running = false; }
   }

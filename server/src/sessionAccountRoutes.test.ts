@@ -21,8 +21,9 @@ import { AccountSwitchLog } from './accounts/switchLog.js';
 import { Manager, type AccountSwitchEvent, type Client } from './claude/manager.js';
 import type { RunnerStopInfo } from './claude/runnerTypes.js';
 import { createHandler, type HttpDeps, type KiroBalanceSource } from './http.js';
-import { buildAccountUsageSegments, createLedger } from './ledger/service.js';
+import { buildAccountUsageSegments } from './ledger/service.js';
 import type { LedgerRequest } from './ledger/sink.js';
+import { createReferenceLedger } from './usageService/reference.fixture.ts';
 import { Pins } from './pins.js';
 import { Previews } from './preview.js';
 import { suggestAccountFromQuota } from './server.js';
@@ -550,7 +551,7 @@ describe('HTTP 路由：单会话切换 / 取消 / 强停 / 已删路由 / quota
     const switchLog = new AccountSwitchLog(tmp);
     const manager = new Manager({ dual: testDual(), dots, sessions, pins, switchLog });
 
-    const ledger = createLedger({
+    const ledger = createReferenceLedger({
       path: ':memory:',
       prices: () => BUILTIN_PRICES,
       accountInfo: () => null,

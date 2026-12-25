@@ -6,11 +6,11 @@ import { afterEach, expect, it, vi } from 'vitest';
 import { BUILTIN_PRICES } from '@cosyee/shared';
 import type { LedgerRequest } from '../ledger/sink.js';
 import { Store } from '../storage/v1/core.ts';
-import { openUsageHost } from './host.ts';
+import { openOfficialUsageHost } from './host.ts';
 import { createReferenceLedger } from './reference.fixture.ts';
 
 const { DatabaseSync } = createRequire(import.meta.url)('node:sqlite') as typeof import('node:sqlite');
-type Host = Awaited<ReturnType<typeof openUsageHost>>;
+type Host = Awaited<ReturnType<typeof openOfficialUsageHost>>;
 const DAY = 86_400_000;
 const NOW = Date.UTC(2026, 1, 2, 12, 0, 0);
 const TABLE = { ...BUILTIN_PRICES };
@@ -85,7 +85,7 @@ function dbRows(file: string, sql: string): any[] {
 
 async function settle(host: Host, expected: number, time: number, session = 'session-joint') {
   await vi.waitFor(() => {
-    expect(host.status().mirror).toMatchObject({ accepted: expected, pending: 0, failed: 0, dropped: 0 });
+    expect(host.status().intake).toMatchObject({ written: expected, pending: 0, dead: {}, lost: 0, failure: null });
   }, { timeout: 10_000 });
   await vi.waitFor(async () => {
     const page = await request(host, time, 'query', query(180, session));
@@ -128,8 +128,8 @@ it('冷热联合：24小时门槛、UTC月分库、归档前后与重启一致�
   const coldDir = join(dir, 'cold');
   try {
     // 归档前：先记满热库（后台冷复制首轮在写入前已跑过，下一轮在 60 秒后）
-    host = await openUsageHost({ dir, price: () => TABLE, now: () => NOW });
-    for (const row of rows) host.record(row);
+    host = await openOfficialUsageHost({ dir, price: () => TABLE, now: () => NOW });
+    for (const row of rows) host.sink.record(row);
     await settle(host, rows.length, NOW);
 
     host180 = await request(host, NOW, 'query', query(180));
@@ -233,7 +233,7 @@ it('冷热联合：24小时门槛、UTC月分库、归档前后与重启一致�
   });
   let host2: Host | undefined;
   try {
-    host2 = await openUsageHost({ dir, price: () => TABLE, now: () => NOW });
+    host2 = await openOfficialUsageHost({ dir, price: () => TABLE, now: () => NOW });
     await archiveStarted;
     const mid = await request(host2, NOW, 'query', query(180));
     expect(mid.totals).toEqual(baseline);
@@ -287,7 +287,7 @@ it('冷热联合：24小时门槛、UTC月分库、归档前后与重启一致�
   // 重启后：冷热一致、无重复、无丢失
   let restarted: Host | undefined;
   try {
-    restarted = await openUsageHost({ dir, price: () => TABLE, now: () => NOW });
+    restarted = await openOfficialUsageHost({ dir, price: () => TABLE, now: () => NOW });
     await vi.waitFor(() => {
       expect(restarted!.status().copy).toMatchObject({ copied: 0, failed: 0, lastAt: NOW });
     }, { timeout: 5000 });
@@ -314,7 +314,7 @@ it('冷热联合：24小时门槛、UTC月分库、归档前后与重启一致�
   const later = NOW + 3_600_000;
   let host4: Host | undefined;
   try {
-    host4 = await openUsageHost({ dir, price: () => TABLE, now: () => later });
+    host4 = await openOfficialUsageHost({ dir, price: () => TABLE, now: () => later });
     await vi.waitFor(() => {
       expect(host4!.status().copy).toMatchObject({ copied: 1, failed: 0 });
     }, { timeout: 15_000 });
@@ -351,9 +351,9 @@ it('归档中途登记前强制关闭再开：按原号核对不重写，不重�
     rowOf('c3', Date.UTC(2025, 11, 31, 23, 59, 59, 999), 2, 'session-crash'),
   ];
   expect(rows.every(r => r.at <= NOW2 - DAY)).toBe(true);
-  const seed = await openUsageHost({ dir, price: () => TABLE, now: () => NOW2 });
+  const seed = await openOfficialUsageHost({ dir, price: () => TABLE, now: () => NOW2 });
   try {
-    for (const row of rows) seed.record(row);
+    for (const row of rows) seed.sink.record(row);
     await settle(seed, rows.length, NOW2, 'session-crash');
   } finally { await seed.stop(); }
   const hotBefore = dbRows(hotFile, 'SELECT k,t,v,h,body FROM detail ORDER BY k');
@@ -374,7 +374,7 @@ it('归档中途登记前强制关闭再开：按原号核对不重写，不重�
   });
   let crashed: Host | undefined;
   try {
-    crashed = await openUsageHost({ dir, price: () => TABLE, now: () => NOW2 });
+    crashed = await openOfficialUsageHost({ dir, price: () => TABLE, now: () => NOW2 });
     await vi.waitFor(() => {
       expect(crashed!.status().copy).toMatchObject({ copied: 0, failed: 1 });
     }, { timeout: 15_000 });
@@ -406,7 +406,7 @@ it('归档中途登记前强制关闭再开：按原号核对不重写，不重�
   });
   let reopened: Host | undefined;
   try {
-    reopened = await openUsageHost({ dir, price: () => TABLE, now: () => NOW2 });
+    reopened = await openOfficialUsageHost({ dir, price: () => TABLE, now: () => NOW2 });
     await vi.waitFor(() => {
       expect(reopened!.status().copy).toMatchObject({ copied: rows.length, failed: 0 });
     }, { timeout: 15_000 });
