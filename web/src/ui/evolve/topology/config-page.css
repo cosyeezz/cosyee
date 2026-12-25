@@ -33,6 +33,8 @@
 .ntc-row__st { display: flex; align-items: center; gap: var(--sp-2); line-height: 1.3; }
 .ntc-row__sub { padding-left: 15px; }
 .ntc-row__more { grid-area: more; justify-self: end; }
+/* 从别处跳过来、还没选网络的账号 */
+.ntc-row.is-target { background: color-mix(in srgb, var(--accent) 8%, transparent); }
 .ntc-row.is-off :is(.ntc-mark, .ntc-row__name) { opacity: .6; }
 .ntc .ui-status-dot { flex: none; }
 .ntc .ui-status-dot.is-busy { animation: ntc-breathe 1.4s ease-in-out infinite; }

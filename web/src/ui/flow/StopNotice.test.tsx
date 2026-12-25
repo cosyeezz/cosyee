@@ -28,6 +28,19 @@ const click = async (el: Element) => act(async () => void el.dispatchEvent(new M
 const buttons = () => [...host!.querySelectorAll<HTMLButtonElement>('button')];
 
 describe('StopNotice', () => {
+  it('账号没选网络时主按钮是去选择网络，其他原因不出现', async () => {
+    const onChooseNetwork = vi.fn();
+    const stop: StopInfo = { kind: 'fatal', state: 'stopped', attempts: 0, at: 1, reason: '沙箱或网络出口不可用：请先为账号选择网络' };
+    await mount({ stop, onRetryNow: () => {}, onChooseNetwork });
+    const buttons = [...document.querySelectorAll<HTMLButtonElement>('.cz-flow__stop-btn')];
+    expect(buttons.map((b) => b.textContent)).toEqual(['去选择网络', '重试']);
+    expect(document.querySelectorAll('.cz-flow__stop-btn--primary')).toHaveLength(1);
+    await act(async () => buttons[0]!.click());
+    expect(onChooseNetwork).toHaveBeenCalledOnce();
+    await act(async () => root!.render(<StopNotice stop={{ ...stop, reason: '节点断开' }} onRetryNow={() => {}} onChooseNetwork={onChooseNetwork} />));
+    expect(document.body.textContent).not.toContain('去选择网络');
+  });
+
   it('waiting（rate_limit）：显示倒计时与两个按钮，点击触发对应回调', async () => {
     const now = new Date(2026, 10, 24, 14, 0, 0).getTime();
     const retryAt = now + 2 * 60_000 + 30_000;

@@ -10,7 +10,35 @@ import './accountDialogParts.css';
 /** 复制后对勾保持多久（ms） */
 const COPIED_MS = 1500;
 
+/** 虚拟机模式给的是本服务自己的地址，真正的登录页只在它指定的虚拟机浏览器身份里打开；普通登录链接返回 null */
+export function vmLoginProfile(url: string): string | null {
+  try {
+    const { pathname, searchParams } = new URL(url);
+    return /^\/api\/accounts\/login\/[a-z0-9]{1,32}\/open$/.test(pathname) ? searchParams.get('profile') : null;
+  } catch { return null; }
+}
+
 export function LoginLinkActions({ url }: { url: string }) {
+  const profile = vmLoginProfile(url);
+  return profile ? <VmLoginLink url={url} profile={profile} /> : <WebLoginLink url={url} />;
+}
+
+function VmLoginLink({ url, profile }: { url: string; profile: string }) {
+  const [failed, setFailed] = useState(false);
+  return (
+    <div className="cz-adlg-link">
+      {failed && <span role="alert">内置浏览器暂不可用，请重试</span>}
+      <div className="cz-adlg-link__btns">
+        <Button variant="primary" className="cz-adlg-link__btn" onClick={() => setFailed(!openInPanel(url, profile))}>
+          <Icon name="globe" size={14} />
+          <span>在虚拟机浏览器里打开</span>
+        </Button>
+      </div>
+    </div>
+  );
+}
+
+function WebLoginLink({ url }: { url: string }) {
   const browser = useBrowserProfiles();
   const auth = useAuthProfile();
   const selected = auth.profile || 'default';

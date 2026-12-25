@@ -40,7 +40,7 @@ function seed(routes: Routes, revision: number): AccountSnapshot {
     rows.push({ family: 'claude', ...common(a), name, subscribedAt, apiTag, resetProbe, modelMap, codebuddy,
       api: api && { origin: api.baseUrl ? new URL(api.baseUrl).origin : null, authType: api.authType, followsGroup: api.followsGroup, models: api.models },
       kiro: kiro && { method: kiro.method, proxy: kiro.proxy, credential: kiro.credential, models: kiro.models, modelsCustom: kiro.modelsCustom,
-        kirocli: kiro.kirocli, kirocliDelegateDefault: kiro.kirocliDelegateDefault },
+        kirocli: kiro.kirocli, vm: kiro.vm, kirocliDelegateDefault: kiro.kirocliDelegateDefault },
       quota: api ? empty : usage?.status && usage.status >= 400 ? { ...empty, status: 'failed' }
         : !info ? { ...empty, status: 'unknown' } : kiro ? sample({ kind: 'kiro' as const, info: usage!.body as KiroBalance })
           : sample({ kind: 'claude' as const, info }, info.at) });

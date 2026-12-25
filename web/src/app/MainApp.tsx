@@ -78,6 +78,7 @@ import { isHiddenTurn } from '../ui/flow/format';
 import { scrollBehavior } from '../ui/flow/motion';
 import { ConversationView } from '../ui/flow/ConversationView';
 import type { DeliveryAction } from '../ui/flow/StopNotice';
+import { NETWORK_OPEN_EVENT, type NetworkOpenDetail } from '../ui/network/open';
 import type { SelectionSource } from '../ui/flow/SelectionToolbar';
 import { useTranslations } from '../ui/flow/translate/useTranslations';
 import { FlowSkeleton, useFlowSkeleton } from '../ui/flow/FlowSkeleton';
@@ -1758,9 +1759,15 @@ export function MainApp() {
   const openEvolve = useCallback((target: string | null = null, tab?: import('../ui/evolve/model').EvolveTab) => {
     setEvolveOpen((prev) => ({ target, tab, nonce: (prev?.nonce ?? 0) + 1 }));
   }, []);
-  const [networkOpen, setNetworkOpen] = useState(false);
-  const openNetwork = useCallback(() => setNetworkOpen(true), []);
-  const closeNetwork = useCallback(() => setNetworkOpen(false), []);
+  const [networkOpen, setNetworkOpen] = useState<NetworkOpenDetail | null>(null);
+  const openNetwork = useCallback(() => setNetworkOpen({}), []);
+  const closeNetwork = useCallback(() => setNetworkOpen(null), []);
+  // 登录框、停止提示里的「去选择网络」
+  useEffect(() => {
+    const open = (e: Event) => setNetworkOpen((e as CustomEvent<NetworkOpenDetail | null>).detail ?? {});
+    window.addEventListener(NETWORK_OPEN_EVENT, open);
+    return () => window.removeEventListener(NETWORK_OPEN_EVENT, open);
+  }, []);
   const toggleEvolve = useCallback(async (enabled: boolean) => {
     try {
       await evolveFeed.setEnabled(enabled);
@@ -3847,6 +3854,7 @@ export function MainApp() {
             onRetryCancel={onRetryCancel}
             onCompactNow={onCompactNow}
             stopHandoff={acctUi.stopHandoff}
+            onChooseNetwork={acctUi.chooseNetwork}
             hasMore={view?.hasMore ?? false}
             loadingMore={view?.loadingMore ?? false}
             onLoadMore={loadOlder}
@@ -4586,7 +4594,7 @@ export function MainApp() {
       )}
       {networkOpen && (
         <Suspense fallback={null}>
-          <NetworkPanel onClose={closeNetwork} />
+          <NetworkPanel onClose={closeNetwork} member={networkOpen.member} />
         </Suspense>
       )}
       {serverAnchor && (

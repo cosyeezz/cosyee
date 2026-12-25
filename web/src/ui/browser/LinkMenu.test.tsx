@@ -97,6 +97,26 @@ describe('ExternalLink 右键菜单', () => {
 });
 
 describe('LoginLinkActions', () => {
+  it('虚拟机登录只给一个按钮，用登录身份在内置浏览器里打开', async () => {
+    const url = 'http://127.0.0.1:17878/api/accounts/login/ab12/open?profile=login-agy-g1';
+    const opened = vi.fn((e: Event) => e.preventDefault());
+    window.addEventListener(BROWSER_OPEN_EVENT, opened);
+    try {
+      render(<LoginLinkActions url={url} />);
+      const buttons = Array.from(host!.querySelectorAll('button'));
+      expect(buttons.map((b) => b.textContent)).toEqual(['在虚拟机浏览器里打开']);
+      expect(host!.textContent).not.toContain(url);
+      await act(async () => buttons[0]!.click());
+      expect((opened.mock.calls[0]![0] as CustomEvent).detail).toMatchObject({ url, profile: 'login-agy-g1' });
+    } finally { window.removeEventListener(BROWSER_OPEN_EVENT, opened); }
+  });
+
+  it('虚拟机登录没有内置浏览器时提示重试', async () => {
+    render(<LoginLinkActions url="http://127.0.0.1/api/accounts/login/ab12/open?profile=login-kiro-k1" />);
+    await act(async () => host!.querySelector('button')!.click());
+    expect(host!.querySelector('[role=alert]')?.textContent).toContain('内置浏览器暂不可用');
+  });
+
   it('一键授权无接收方时提示重试，只有显式点击外部链接才打开系统浏览器', async () => {
     const ext = vi.fn(async () => undefined);
     window.cosyeeDesktop = { openExternal: ext } as unknown as typeof window.cosyeeDesktop;

@@ -13,6 +13,9 @@ import { PiModelsDialog } from './PiModelsDialog';
 import { PiAccountDialog } from './PiAccountDialog';
 import { piPlan, piSubtitle, piTitle } from './accountParts';
 
+// 账号页只用它决定虚拟机模式显示什么，单独模拟，不混进请求核对
+vi.mock('../../core/features', () => ({ useVmMode: () => false }));
+
 /** 路由表不区分 refresh=1 / cached=1 / turn=1：找不到精确匹配时去掉这几个参数再找 */
 const routeKey = (key: string) => {
   const [path, qs] = key.split('?');

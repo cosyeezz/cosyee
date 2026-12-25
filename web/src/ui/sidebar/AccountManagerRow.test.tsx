@@ -55,6 +55,9 @@ import { formatAbsoluteTime } from './formatTime';
 import { managerRowOf, managerRows, managerSection, menuItem, openRowMenu, rowAct } from './managerTestUtils';
 import { snapshotDisplay } from './quotaBoardData';
 
+// 账号页只用它决定虚拟机模式显示什么，单独模拟，不混进请求核对
+vi.mock('../../core/features', () => ({ useVmMode: () => false }));
+
 const time = Date.UTC(2026, 1, 10, 15);
 const sampleAt = time - 3600_000;
 const codex = (i: number): Extract<SourceRow, { family: 'codex' }> => ({

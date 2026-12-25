@@ -5,6 +5,7 @@ import { memo, useEffect, useMemo, useRef, useState } from 'react';
 import type { CompactTarget, StopInfo, StopResetAction } from '@cosyee/shared';
 import { formatCountdown } from './format';
 import { Select } from '../kit';
+import { needsNetwork } from '../network/open';
 import './flow.css';
 
 /** 额度重置到点后的动作 */
@@ -54,6 +55,8 @@ export interface StopNoticeProps {
   handoffSummary?: string | null;
   /** 选「切换账号执行」时下方的说明小字，如「切换 个人 Pro·Sonnet 4.6」 */
   switchSummary?: string | null;
+  /** 去给会话账号选网络；只在停止原因是没选网络时出现 */
+  onChooseNetwork?: () => void;
   /** 当前时间（毫秒时间戳，主要用于测试固定时刻；不传时 waiting+retryAt 每秒自动刷新） */
   now?: number;
 }
@@ -63,7 +66,7 @@ function singleLine(text: string): string {
   return text.replace(/\s+/g, ' ').trim();
 }
 
-export const StopNotice = memo(function StopNotice({ stop, onResolveDelivery, onRetryNow, onRetryCancel, onHandoff, onHandoffNow, onSwitchNow, compactAccounts, compactChoices, compactModelState, onNeedCompactModels, onCompactNow, onResetAction, handoffSummary, switchSummary, now }: StopNoticeProps) {
+export const StopNotice = memo(function StopNotice({ stop, onResolveDelivery, onRetryNow, onRetryCancel, onHandoff, onHandoffNow, onSwitchNow, compactAccounts, compactChoices, compactModelState, onNeedCompactModels, onCompactNow, onResetAction, handoffSummary, switchSummary, onChooseNetwork, now }: StopNoticeProps) {
   const needsTick = now === undefined && stop.state === 'waiting' && stop.retryAt != null;
   const [tick, setTick] = useState(() => Date.now());
   useEffect(() => {
@@ -81,6 +84,10 @@ export const StopNotice = memo(function StopNotice({ stop, onResolveDelivery, on
   const pick = !!onHandoff && !!onHandoffNow && !inProgress && !stop.undelivered;
   // 额度等待且知道重置时刻：倒计时写「后重置」，下拉前写「到点后」，所选动作存到服务端
   const resetPick = pick && stop.state === 'waiting' && stop.kind === 'rate_limit' && stop.retryAt != null && !!onResetAction;
+
+  const toNetwork = !stop.undelivered && needsNetwork(rawReason) ? onChooseNetwork : undefined;
+  // 没选网络时重试也不会成功，主按钮让给「去选择网络」
+  const lead = `cz-flow__stop-btn${toNetwork ? '' : ' cz-flow__stop-btn--primary'}`;
 
   let text = '';
   let title: string | undefined;
@@ -289,6 +296,9 @@ export const StopNotice = memo(function StopNotice({ stop, onResolveDelivery, on
       )}
       {!inProgress && (
         <span className="cz-flow__stop-actions" onClickCapture={() => setError(undefined)}>
+          {toNetwork && (
+            <button type="button" className="cz-flow__stop-btn cz-flow__stop-btn--primary" onClick={toNetwork}>去选择网络</button>
+          )}
           {stop.undelivered ? (
             onResolveDelivery && (
               <>
@@ -310,7 +320,7 @@ export const StopNotice = memo(function StopNotice({ stop, onResolveDelivery, on
             <>
               <button
                 type="button"
-                className="cz-flow__stop-btn cz-flow__stop-btn--primary"
+                className={lead}
                 disabled={runBusy || saving || (cur === 'retry' && !onRetryNow) || (cur === 'switch' && !onSwitchNow) || (cur === 'compact' && !onCompactNow)}
                 onClick={() => void runNow()}
               >
@@ -330,7 +340,7 @@ export const StopNotice = memo(function StopNotice({ stop, onResolveDelivery, on
           ) : stop.state === 'waiting' ? (
             <>
               {onRetryNow && (
-                <button type="button" className="cz-flow__stop-btn cz-flow__stop-btn--primary" onClick={onRetryNow}>
+                <button type="button" className={lead} onClick={onRetryNow}>
                   立即重试
                 </button>
               )}
@@ -342,7 +352,7 @@ export const StopNotice = memo(function StopNotice({ stop, onResolveDelivery, on
             </>
           ) : (
             onRetryNow && (
-              <button type="button" className="cz-flow__stop-btn cz-flow__stop-btn--primary" onClick={onRetryNow}>
+              <button type="button" className={lead} onClick={onRetryNow}>
                 重试
               </button>
             )

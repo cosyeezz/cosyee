@@ -12,9 +12,11 @@ import './NetworkPanel.css';
 
 export interface NetworkPanelProps {
   onClose: () => void;
+  /** 打开后直接定位到这个账号（topologyMemberKey） */
+  member?: string;
 }
 
-export function NetworkPanel({ onClose }: NetworkPanelProps) {
+export function NetworkPanel({ onClose, member }: NetworkPanelProps) {
   const scrimRef = useRef<HTMLDivElement>(null);
   const panelRef = useRef<HTMLDivElement>(null);
   const { requestClose } = useMorph(panelRef, { scrimRef, restoreFocus: true });
@@ -51,7 +53,7 @@ export function NetworkPanel({ onClose }: NetworkPanelProps) {
           </div>
         </header>
         <div className="cz-netpanel__body">
-          <NetworkTopology active />
+          <NetworkTopology active focusMember={member} />
         </div>
       </div>
     </div>,

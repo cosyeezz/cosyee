@@ -151,8 +151,9 @@ export interface BoardInput {
 }
 
 /** 这个账号有没有额度数据可以进看板（管理账号里眼睛按钮据此置灰） */
-export function hasQuotaData(kind: 'claude' | 'api' | 'kiro' | 'agy' | 'codex' | 'codebuddy' | 'dsh' | 'pi', a?: { authMode?: string | null; baseUrl?: string | null }): boolean {
+export function hasQuotaData(kind: 'claude' | 'api' | 'kiro' | 'agy' | 'codex' | 'codebuddy' | 'dsh' | 'pi', a?: { authMode?: string | null; baseUrl?: string | null; kiro?: { vm?: true } }): boolean {
   if (kind === 'api' || kind === 'pi') return false;
+  if (kind === 'kiro') return !a?.kiro?.vm;
   if (kind === 'codex') return a?.authMode === 'chatgpt';
   if (kind === 'dsh') return !a?.baseUrl && (a?.authMode === 'account' || a?.authMode === 'apiKey');
   return true;
@@ -177,7 +178,7 @@ export function buildBoard(i: BoardInput): BoardGroup[] {
   if (claudeRows.length) groups.push({ kind: 'claude', title: 'Claude 订阅', unit: '剩余', rows: claudeRows.sort(byLeft) });
 
   const kiroRows = i.claude
-    .filter((a) => claudeKind(a) === 'kiro' && shown(a))
+    .filter((a) => claudeKind(a) === 'kiro' && shown(a) && hasQuotaData('kiro', a))
     .map((a): BoardRow => {
       const b = i.kiroBalances[a.id];
       const plan = planChip(a.plan)?.toLowerCase() === 'kiro' ? null : a.plan;

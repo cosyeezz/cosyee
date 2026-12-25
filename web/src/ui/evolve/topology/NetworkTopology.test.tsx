@@ -131,6 +131,7 @@ async function mount(
   view: TopologyView = makeView(),
   handler?: (url: string, body: any, state: { view: TopologyView }) => Reply | Promise<Reply>,
   node?: ReactNode,
+  focusMember?: string,
 ) {
   const state = { view };
   const calls: Call[] = [];
@@ -161,7 +162,7 @@ async function mount(
   host = document.createElement('div');
   document.body.appendChild(host);
   root = createRoot(host);
-  act(() => root!.render(node ?? <NetworkTopology active={active} />));
+  act(() => root!.render(node ?? <NetworkTopology active={active} focusMember={focusMember} />));
   if (active) await flush();
   return { state, calls, fetchFn, host, rerender: async (nextActive: boolean) => {
     await act(async () => { root!.render(<NetworkTopology active={nextActive} />); });
@@ -703,6 +704,16 @@ describe('NetworkTopology 主视图', () => {
     await flush();
     expect(document.querySelector('.ntc-body')).toBeNull();
     expect(document.activeElement).toBe(q('[aria-label="编辑配置"]'));
+  });
+
+  it('指定账号时直接打开配置页，焦点落在它的网络选择框；没选网络的行标出来', async () => {
+    const view = makeView();
+    view.members[1]!.namespaceId = null;
+    await mount(true, view, undefined, undefined, 'account:claude:a2');
+    const row = host!.querySelector<HTMLElement>('[data-member="account:claude:a2"]')!;
+    expect(row.classList.contains('is-target')).toBe(true);
+    expect(host!.querySelectorAll('.is-target')).toHaveLength(1);
+    expect(document.activeElement).toBe(row.querySelector('.ntc-select'));
   });
 
   it('加载失败显示错误与重试，重试成功后渲染拓扑', async () => {

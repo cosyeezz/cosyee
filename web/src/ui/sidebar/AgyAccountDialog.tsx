@@ -7,9 +7,11 @@ import { useEffect, useRef, useState, type ReactNode } from 'react';
 import type { AccountLogin } from '@cosyee/shared';
 import { api, ApiError } from '../../core/api';
 import { Button, Dialog, TextField, type DialogHandle } from '../kit';
-import { DialogError, KEEP_FORM, KEEP_LOGIN, LoginLead } from './accountDialogParts';
+import { useVmMode } from '../../core/features';
+import { needsNetwork } from '../network/open';
+import { DialogError, KEEP_FORM, KEEP_LOGIN, LoginLead, NeedNetworkFooter, NeedNetworkText } from './accountDialogParts';
 import { Field } from './Field';
-import { LoginLinkActions } from './LoginLinkActions';
+import { LoginLinkActions, vmLoginProfile } from './LoginLinkActions';
 
 export interface AgyAccountDialogProps {
   /** 重新登录的账号；不传 = 添加新账号 */
@@ -34,10 +36,13 @@ const pending = (l: AccountLogin | null) => !!l && (l.status === 'starting' || l
 
 export function AgyAccountDialog({ relogin, resume, onClose, onDone, onSwitch, targetSeg, enter }: AgyAccountDialogProps) {
   // 接续某个账号的重新登录时，即使未显式传 relogin 也保留其 accountId，确保标题与失败重试都指向原账号
-  const reloginId = relogin?.id ?? (resume && pending(resume) && resume.accountId ? resume.accountId : null);
-  const reloginTitle = relogin?.title ?? reloginId;
+  const [reloginId, setReloginId] = useState(relogin?.id ?? (resume && pending(resume) && resume.accountId ? resume.accountId : null));
+  /** 虚拟机模式先登记账号、选好网络再登录：刚登记的账号重试时不能再建一个 */
+  const [added, setAdded] = useState(false);
+  const vmMode = useVmMode();
 
   const [label, setLabel] = useState('');
+  const reloginTitle = relogin?.title ?? (added ? label.trim() || '新账号' : reloginId);
   const [login, setLogin] = useState<AccountLogin | null>(resume ?? null);
   /** 启动登录或提交授权码产生的错误（不会被轮询恢复清掉） */
   const [error, setError] = useState<string | null>(null);
@@ -59,8 +64,14 @@ export function AgyAccountDialog({ relogin, resume, onClose, onDone, onSwitch, t
     doneFired.current = false;
     try {
       const l = await api.startAgyLogin(reloginId ? { accountId: reloginId } : { label: label.trim() });
+      if (!reloginId && l.status === 'failed' && l.accountId) {
+        setReloginId(l.accountId);
+        setAdded(true);
+        onDone(l.accountId);
+      }
       setLogin(l);
     } catch (e) {
+      setLogin(null);
       setError(msg(e));
     } finally {
       setBusy(false);
@@ -136,7 +147,14 @@ export function AgyAccountDialog({ relogin, resume, onClose, onDone, onSwitch, t
   let body: ReactNode;
   let renderFooter: (d: DialogHandle) => ReactNode;
 
-  if (!login) {
+  const networkFor = needsNetwork(login?.status === 'failed' ? login.error : error) ? reloginId : null;
+
+  if (networkFor) {
+    body = <NeedNetworkText added={added} />;
+    renderFooter = ({ leave }) => (
+      <NeedNetworkFooter account={{ type: 'agy', accountId: networkFor }} busy={busy} leave={leave} onRetry={() => void start()} />
+    );
+  } else if (!login) {
     body = reloginId ? (
       busy ? <LoginLead>正在启动登录…</LoginLead> : <p className="cz-adlg__text">登录没有启动。</p>
     ) : (
@@ -144,7 +162,9 @@ export function AgyAccountDialog({ relogin, resume, onClose, onDone, onSwitch, t
         {targetSeg}
         <div className={`cz-adlg__pane${enter === false ? ' cz-adlg__swap' : ''}`}>
           <p className="cz-adlg__text">
-            会生成登录链接，可在无痕窗口中登录另一个 Google 账号，再把页面上的授权码粘贴回来。
+            {vmMode
+              ? '添加后先给账号选择网络，再登录 Google 账号。'
+              : '会生成登录链接，可在无痕窗口中登录另一个 Google 账号，再把页面上的授权码粘贴回来。'}
           </p>
           <div className="cz-adlg__fields">
             <Field label="备注名（建议填写，用来区分账号）">
@@ -167,7 +187,7 @@ export function AgyAccountDialog({ relogin, resume, onClose, onDone, onSwitch, t
       <>
         <Button disabled={busy} onClick={close}>取消</Button>
         <Button variant="primary" disabled={busy} onClick={() => void start()}>
-          {busy ? '正在启动…' : reloginId ? '重试' : '获取登录链接'}
+          {busy ? '正在启动…' : reloginId ? '重试' : vmMode ? '添加账号' : '获取登录链接'}
         </Button>
       </>
     );
@@ -180,9 +200,11 @@ export function AgyAccountDialog({ relogin, resume, onClose, onDone, onSwitch, t
         <div className="cz-adlg__step">
           <div className="cz-adlg__step-head">第 1 步：打开登录页完成 Google 授权</div>
           {login.url && <LoginLinkActions url={login.url} />}
-          <p className="cz-adlg__note">
-            可复制链接粘贴到无痕窗口，以登录另一个 Google 账号。
-          </p>
+          {login.url && !vmLoginProfile(login.url) && (
+            <p className="cz-adlg__note">
+              可复制链接粘贴到无痕窗口，以登录另一个 Google 账号。
+            </p>
+          )}
         </div>
 
         <div className="cz-adlg__step">
@@ -258,7 +280,7 @@ export function AgyAccountDialog({ relogin, resume, onClose, onDone, onSwitch, t
       footer={renderFooter}
     >
       {body}
-      {error && <DialogError>{error}</DialogError>}
+      {error && !networkFor && <DialogError>{error}</DialogError>}
       {pollError && <DialogError role="status">读取登录进度失败：{pollError}</DialogError>}
     </Dialog>
   );

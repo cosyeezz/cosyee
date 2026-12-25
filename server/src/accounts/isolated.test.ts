@@ -346,7 +346,7 @@ describe('独立账号目录（isolated）', () => {
       expect(fs.existsSync(path.join(dir, '.claude.json'))).toBe(false);
 
       // 没选节点不能登录，本机也不起进程
-      expect(() => accounts.startLogin({ accountId: id })).toThrow(/选节点/);
+      expect(() => accounts.startLogin({ accountId: id })).toThrow(/选择网络/);
       expect(spawnLogin).not.toHaveBeenCalled();
 
       // 删除

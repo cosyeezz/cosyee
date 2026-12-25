@@ -20,6 +20,7 @@ import { AccountSwitchNotice } from '../ui/flow/AccountSwitchNotice';
 import { HandoffNotice, handoffWaitText } from '../ui/flow/HandoffNotice';
 import type { StopHandoff } from '../ui/flow/ConversationView';
 import type { StopNoticeProps } from '../ui/flow/StopNotice';
+import { openNetworkPanel } from '../ui/network/open';
 import { AccountTrail } from '../ui/context/AccountTrail';
 import type { SessionView } from './useSessionStream';
 
@@ -475,6 +476,13 @@ export function useSessionAccount({ engine = 'claude', accounts, engineAccounts,
     };
   }, [current, list, stop, actionable, multi, openDialog, openHandoff, engine, sources, resetChoices, loadPrefs, compactAccounts, compactChoices, compactLoad, compactScope, loadCompactModels, summary, switchSummary]);
 
+  // 会话账号没选网络时，停止提示里可以直接去选
+  const networkAccount = current ? current.account ?? activeId : null;
+  const chooseNetwork = useCallback(
+    () => openNetworkPanel(networkAccount ? { type: engine, accountId: networkAccount } : undefined),
+    [engine, networkAccount],
+  );
+
   // 账号轨迹：按会话 LRU 缓存（最多 12 条），切回已缓存会话立即显示旧值，再在空闲 / 切换完成 / 一轮结束后后台刷新；内容不变不换引用
   const trailCacheRef = useRef<Map<string, { segments: SessionAccountUsageSegment[]; sig: string }>>(new Map());
   const [, setTrailTick] = useState(0);
@@ -687,5 +695,5 @@ export function useSessionAccount({ engine = 'claude', accounts, engineAccounts,
   // 账号列表还没拉到（例如新会话刚切换引擎）：手机端合并选择器据此给账号段占位，不让面板忽高忽低
   const draftAccountsLoading = !list;
 
-  return { rowAccount, rowAccountOf, planAccounts, draftAccounts, draftAccountsLoading, headerMark, notice, transferring, stopHandoff, onHandoff, openDialog, trail: trailNode, dialog: dialogNode, handoffDialog: handoffNode };
+  return { rowAccount, rowAccountOf, planAccounts, draftAccounts, draftAccountsLoading, headerMark, notice, transferring, stopHandoff, chooseNetwork, onHandoff, openDialog, trail: trailNode, dialog: dialogNode, handoffDialog: handoffNode };
 }

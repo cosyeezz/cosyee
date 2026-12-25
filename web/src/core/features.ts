@@ -79,6 +79,11 @@ export interface FeatureControl {
 
 const text = (error: unknown) => error instanceof Error && error.message ? error.message : '请求失败';
 
+/** 当前进程是否在虚拟机里运行账号；没读到时按本机处理 */
+export function useVmMode(): boolean {
+  return useFeatures(true).features?.engineV2.placement?.active === 'wsl2';
+}
+
 export function useFeatures(ready: boolean): FeatureControl {
   const [features, setFeatures] = useState<FeatureMap | null>(null);
   const [error, setError] = useState<FeatureError>();

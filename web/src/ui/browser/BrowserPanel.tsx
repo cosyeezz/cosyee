@@ -102,7 +102,8 @@ export function BrowserPanel({ mode = 'panel', onClose, onPick, focus, link, onP
     );
   }, []);
   const [choosing, setChoosing] = useState(false);
-  useEffect(loadStatus, [loadStatus, focus]);
+  // 从登录框点来的链接可能指向刚出现的登录身份，先读到它才能切过去
+  useEffect(loadStatus, [loadStatus, focus, link]);
   const installed = status?.installed === true;
   // 本机窄栏：服务端就在这台电脑上且有桌面（状态没读到时先按窄栏，无界面主机读到后再换成画面）
   const strip = !isWindow && !remote && !status?.headless;

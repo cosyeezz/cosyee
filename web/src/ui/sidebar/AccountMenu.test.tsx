@@ -11,6 +11,10 @@ import { accountStore, useAppAccountSnapshot } from '../../core/accounts';
 import { fixtureDelta, menuFetch } from './accountMenuFixture';
 import { formatAbsoluteTime } from './formatTime';
 
+/** 虚拟机模式：账号页只用它决定显示什么，单独模拟，不混进请求核对 */
+const vmMode = vi.hoisted(() => ({ on: false }));
+vi.mock('../../core/features', () => ({ useVmMode: () => vmMode.on }));
+
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
 let root: Root | null = null;
@@ -838,6 +842,43 @@ describe('管理账号面板', () => {
     } finally {
       vi.useRealTimers();
     }
+  });
+
+  it('虚拟机模式：Kiro 账号不提 kiro.rs、不显示额度和模型映射；Agy 只测连通性，不做重置探测', async () => {
+    vmMode.on = true;
+    try {
+      const vm = { method: 'builderId', proxy: 'stopped', error: null, credential: 'unknown', vm: true } as const;
+      routes = {
+        'GET /api/accounts': () => ({
+          body: list([
+            entry({ id: 'default', name: 'cosyeey' }),
+            entry({ id: 'k1', name: '虚拟机 Kiro', plan: null, active: false, isDefault: false, kiro: { ...vm, kirocli: true },
+              modelMap: { custom: false, autoUpdates: true, source: 'kiro.rs' } } as Partial<AccountEntry>),
+            entry({ id: 'k2', name: '没登录 Kiro', plan: null, active: false, isDefault: false, loggedIn: false, kiro: { ...vm, kirocli: false, kirocliReason: '还没有登录' } }),
+          ]),
+        }),
+        'GET /api/agy-accounts': () => ({
+          body: { installed: true, login: null,
+            list: [{ id: 'g1', label: 'AgyUser', email: 'agy@example.com', plan: 'Pro', loggedIn: true, active: true, running: 0, quota: null }] },
+        }),
+      };
+      await openManager();
+      expect(btnIn(section('Kiro'), '查看 kiro.rs / Kiro CLI 状态')).toBeUndefined();
+      expect(section('Kiro')!.textContent).not.toContain('代理');
+      expect(section('Kiro')!.textContent).toContain('2 个 · 0 个在额度面板');
+      const labels = await menuLabelsOf(cardOf('Kiro', '虚拟机 Kiro')!);
+      expect(labels).toEqual(expect.arrayContaining(['设为 Kiro CLI 默认', '测试连通性', '重新登录']));
+      expect(labels).not.toContain('设为委派默认');
+      expect(labels).not.toContain('模型映射');
+      expect(cardOf('Kiro', '没登录 Kiro')!.textContent).toContain('需要登录');
+      const agy = await menuLabelsOf(cardOf('Antigravity', 'AgyUser')!);
+      expect(agy).toContain('测试连通性');
+      expect(agy).not.toContain('自动探测');
+      calls.length = 0;
+      await rowAct(cardOf('Antigravity', 'AgyUser')!, '测试连通性');
+      expect(calls.map((c) => c.url).filter((u) => u.includes('probe'))).toEqual([]);
+      expect(calls.map((c) => c.url).some((u) => u.includes('/api/agy-accounts/test'))).toBe(true);
+    } finally { vmMode.on = false; }
   });
 
   it('Kiro 组：「登录 Kiro」打开 Kiro 添加对话框（不是 API Key 表单）；API 组只有「添加 API 账号」', async () => {

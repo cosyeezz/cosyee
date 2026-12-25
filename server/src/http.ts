@@ -876,9 +876,9 @@ export function createHandler(deps: HttpDeps) {
     if (method === 'POST' && p === '/api/agy-accounts/login') {
       const body = await readJson(req);
       if (proxyPending()) await waitProxyReady();
-      return reply(agy.startLogin({ label: body.label, accountId: body.accountId }));
+      return reply(loginView(req, agy.startLogin({ label: body.label, accountId: body.accountId })));
     }
-    if (method === 'GET' && (m = /^\/api\/agy-accounts\/login\/([a-z0-9]{1,32})$/.exec(p))) return sendJson(res, 200, agy.getLogin(m[1]!));
+    if (method === 'GET' && (m = /^\/api\/agy-accounts\/login\/([a-z0-9]{1,32})$/.exec(p))) return sendJson(res, 200, loginView(req, agy.getLogin(m[1]!)));
     if (method === 'POST' && (m = /^\/api\/agy-accounts\/login\/([a-z0-9]{1,32})\/code$/.exec(p))) {
       const body = await readJson(req);
       agy.submitCode(m[1]!, body.code);
@@ -1555,7 +1555,8 @@ export function createHandler(deps: HttpDeps) {
           const status = kiro.loginStatus();
           // 续接任务不需要安装信息，连内存中的组件任务也不查。
           const job = status.login === null ? deps.components?.peekJobState('kiro') ?? status.job : null;
-          return kiroLoginStatusOutput(status, job);
+          const output = kiroLoginStatusOutput(status, job);
+          return output.login ? { login: loginView(req, output.login) } : output;
         }, '无法读取 Kiro 登录状态'));
       }
       return sendJson(res, 200, kiroLoginCall(() => kiroStatusOutput(kiro.status())));
@@ -1591,12 +1592,12 @@ export function createHandler(deps: HttpDeps) {
       const { method: loginMethod, label, accountId, startUrl, region, apiKey } = body;
       return reply(kiroLoginCall(() => {
         const login = kiro.startLogin({ method: loginMethod, label, accountId, startUrl, region, apiKey });
-        return kiroLoginOutput(login);
+        return loginView(req, kiroLoginOutput(login));
       }));
     }
     if (method === 'GET' && (m = /^\/api\/kiro\/login\/([a-z0-9]{1,32})$/.exec(p))) {
       const id = m[1]!;
-      return sendJson(res, 200, kiroLoginCall(() => kiroLoginOutput(kiro.getLogin(id))));
+      return sendJson(res, 200, kiroLoginCall(() => loginView(req, kiroLoginOutput(kiro.getLogin(id)))));
     }
     if (method === 'POST' && (m = /^\/api\/kiro\/login\/([a-z0-9]{1,32})\/callback$/.exec(p))) {
       const id = m[1]!;

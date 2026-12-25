@@ -343,8 +343,12 @@ export function ClaudeCardBody({
     } else facts.push(mf ?? { label: '模型映射', value: '未配置' });
   }
   let status = a.active ? '新会话使用' : '可用';
+  if (a.kiro?.vm) {
+    // 虚拟机里的账号不经 kiro.rs，也不能给 Claude 会话用
+    status = a.loggedIn ? '已登录' : '还没有登录';
+  }
   if (a.kiro) {
-    if (a.kiro.proxy !== 'ready' || a.kiro.credential !== 'ok') {
+    if (!a.kiro.vm && (a.kiro.proxy !== 'ready' || a.kiro.credential !== 'ok')) {
       status = kiroStatus(a.kiro);
       if (a.active) facts.push({ label: '默认关联', value: '新会话默认账号' });
     }
@@ -352,10 +356,10 @@ export function ClaudeCardBody({
     const sub = balance?.status === 'ok' ? balance.info.subscription : null;
     if (sub) facts.push({ label: '订阅', value: sub });
     facts.push({ label: '登录方式', value: KIRO_METHOD[a.kiro.method] });
-    facts.push(kiroStateFact(a.kiro, balance));
-    const cli = kirocliFact(a.kiro);
+    if (!a.kiro.vm) facts.push(kiroStateFact(a.kiro, balance));
+    const cli = a.kiro.vm && !a.loggedIn ? null : kirocliFact(a.kiro);
     if (cli) facts.push(cli);
-    const mf = modelFact(a.kiro.models);
+    const mf = a.kiro.vm ? null : modelFact(a.kiro.models);
     if (mf && a.modelMap) facts.push({ ...mf, label: modelMapLabel(a.modelMap) });
   }
   return (
@@ -367,7 +371,7 @@ export function ClaudeCardBody({
       active={a.active}
       status={status}
       quota={kind === 'claude' ? <AccountQuota state={quota ?? { status: 'loading' }} now={now} />
-        : kind === 'kiro' && balance ? <KiroQuotaView state={balance} now={now} /> : null}
+        : kind === 'kiro' && balance && !a.kiro?.vm ? <KiroQuotaView state={balance} now={now} /> : null}
       facts={facts}
     />
   );

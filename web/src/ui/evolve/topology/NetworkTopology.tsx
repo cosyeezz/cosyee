@@ -129,13 +129,18 @@ function boxStyle(x: number, y: number, w?: number, h?: number): CSSProperties {
 const hits = (b: DOMRect, x: number, y: number, slack = 0) =>
   x >= b.left - slack && x <= b.right + slack && y >= b.top - slack && y <= b.bottom + slack;
 
-export function NetworkTopology({ active }: { active: boolean }) {
+export function NetworkTopology({ active, focusMember }: {
+  active: boolean;
+  /** 直接打开配置页并定位到这个账号（topologyMemberKey） */
+  focusMember?: string;
+}) {
   const [model] = useState(() => new TopologyModel());
   const snapshot = useSyncExternalStore(model.subscribe, model.snapshot);
   const { view, review, busy, error } = snapshot;
 
   // 默认看图，点齿轮才进配置页
-  const [page, setPage] = useState<'graph' | 'config'>('graph');
+  const [page, setPage] = useState<'graph' | 'config'>(focusMember ? 'config' : 'graph');
+  useEffect(() => { if (focusMember) setPage('config'); }, [focusMember]);
   const config = page === 'config';
   const gearRef = useRef<HTMLButtonElement>(null);
   const backRef = useRef<HTMLButtonElement>(null);
@@ -915,7 +920,7 @@ export function NetworkTopology({ active }: { active: boolean }) {
       </header>
       {config && (
         <ConfigPage
-          view={view} busy={busy} testing={snapshot.testing} error={activeKey ? undefined : error}
+          view={view} focusMember={focusMember} busy={busy} testing={snapshot.testing} error={activeKey ? undefined : error}
           onSubmit={(changes, message) => { void submitChanges(changes, message); }}
           onTest={ids => { void model.testNodes(ids); }} onStopTest={model.stopTests}
           onRename={editor => openEditor(editor)} onPick={ns => openDialog({ kind: 'pick', nsId: ns.id })}

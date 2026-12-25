@@ -2290,12 +2290,12 @@ export class Accounts {
         throw new HttpError(400, this.isolated ? '本机登录的账号不能在虚拟机里使用，请重新添加账号' : '这个账号只能在虚拟机模式下登录');
       }
       if (this.isolated && !this.deps.vmLogin?.ready(target)) {
-        throw new HttpError(409, '请先到「虚拟机与网络」给这个账号选节点，再重新登录');
+        throw new HttpError(409, '请先到「虚拟机与网络」给这个账号选择网络，再重新登录');
       }
     } else if (this.isolated) {
       // 登录必须走账号自己的节点，新账号还没有节点，所以先登记
       return { loginId: newId(), status: 'failed', url: null, accountId: this.createPending({ label: opts.label }),
-        error: '账号已添加，还没有登录。请到「虚拟机与网络」给它选节点，再点重新登录' };
+        error: '账号已添加，还没有登录。请到「虚拟机与网络」给它选择网络，再点重新登录' };
     } else {
       const id = this.newAccountId();
       dir = path.join(this.accountRoot(), id);

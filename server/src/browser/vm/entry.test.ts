@@ -108,7 +108,7 @@ describe('虚拟机浏览器入口', () => {
   describe('账号登录身份', () => {
     const id = 'login-claude-acc1';
     const real = 'https://claude.ai/oauth/authorize?state=secret';
-    const page = 'http://127.0.0.1:17878/api/accounts/login/job1/open';
+    const page = `http://127.0.0.1:17878/api/accounts/login/job1/open?profile=${id}`;
 
     it('只在登录期间出现，打开的是真正的登录页，且返回里不含真实地址', async () => {
       const { entry, sim, browserEgress } = setup();

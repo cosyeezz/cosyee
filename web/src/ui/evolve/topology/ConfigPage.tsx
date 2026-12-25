@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import {
   DIRECT_NAMESPACE_ID, topologyMemberKey,
   type TopologyChange, type TopologyMemberInfo, type TopologyNamespace, type TopologyNode, type TopologySubscription, type TopologyView,
@@ -88,6 +88,8 @@ function statusOf(view: TopologyView, info: TopologyMemberInfo, node?: TopologyN
 
 export interface ConfigPageProps {
   view?: TopologyView;
+  /** 滚到这个账号并把焦点放进它的网络选择框 */
+  focusMember?: string;
   busy?: string;
   /** 正在测速和排队的节点 */
   testing?: ReadonlySet<string>;
@@ -105,13 +107,24 @@ export interface ConfigPageProps {
 }
 
 export function ConfigPage(props: ConfigPageProps) {
-  const { view, busy, error, onSubmit, onRename, onPick, onDeleteGroup, onOpenVm, onReload } = props;
+  const { view, focusMember, busy, error, onSubmit, onRename, onPick, onDeleteGroup, onOpenVm, onReload } = props;
   // 记下打开时的数量，节点真的加进来才关窗；失败时内容还在，可以改了再试。
   const [adding, setAdding] = useState<number | null>(null);
   const total = view ? view.nodes.length + view.subscriptions.length : 0;
   useEffect(() => {
     if (adding !== null && total > adding) setAdding(null);
   }, [adding, total]);
+  const bodyRef = useRef<HTMLDivElement>(null);
+  const located = useRef<string>();
+  useEffect(() => {
+    if (!view || !focusMember || located.current === focusMember) return;
+    const rows = bodyRef.current?.querySelectorAll<HTMLElement>('[data-member]') ?? [];
+    const row = [...rows].find(el => el.dataset.member === focusMember);
+    if (!row) return;
+    located.current = focusMember;
+    row.scrollIntoView?.({ block: 'center' });
+    row.querySelector<HTMLElement>('.ntc-select')?.focus({ preventScroll: true });
+  }, [view, focusMember]);
   const nodeOf = useMemo(() => {
     const byId = new Map(view?.nodes.map(n => [n.id, n]));
     const bySpace = new Map(view?.namespaces.map(n => [n.id, n.nodeId ? byId.get(n.nodeId) : undefined]));
@@ -170,7 +183,7 @@ export function ConfigPage(props: ConfigPageProps) {
     const count = info.active > 0 ? `${info.active} 个${info.member.kind === 'browser' ? '页签' : '会话'}` : '';
     const type = [info.member.kind === 'account' && info.groupLabel, count].filter(Boolean).join(' · ');
     return (
-      <li key={topologyMemberKey(info.member)} className={`ntc-row${info.unsupported ? ' is-off' : ''}`} data-member={topologyMemberKey(info.member)}>
+      <li key={topologyMemberKey(info.member)} className={`ntc-row${info.unsupported ? ' is-off' : ''}${topologyMemberKey(info.member) === focusMember && info.namespaceId === null ? ' is-target' : ''}`} data-member={topologyMemberKey(info.member)}>
         <Mark info={info} />
         <div className="ntc-row__who">
           <span className="ntc-row__name">{info.label}</span>
@@ -249,7 +262,7 @@ export function ConfigPage(props: ConfigPageProps) {
   const needsVm = !vmUnavailable(view.vm) && view.vm.state === 'missing' && view.vm.needs !== 'restart';
 
   return (
-    <div className="ntc-body">
+    <div className="ntc-body" ref={bodyRef}>
       {error && <div className="ntc-note is-bad" role="alert"><p>{error}</p><Button onClick={onReload}>重试</Button></div>}
       {view.readOnly && (
         <div className="ntc-note">

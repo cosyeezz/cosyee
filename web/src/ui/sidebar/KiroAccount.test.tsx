@@ -8,6 +8,9 @@ import { AddKindSeg, type AddKind } from './ApiAccountDialog';
 import { KiroAccountDialog } from './KiroAccountDialog';
 import { managerRowOf, managerSection, menuLabelsOf, rowAct } from './managerTestUtils';
 
+// 账号页只用它决定虚拟机模式显示什么，单独模拟，不混进请求核对
+vi.mock('../../core/features', () => ({ useVmMode: () => false }));
+
 /** 路由表不区分 refresh=1 / cached=1 / turn=1：找不到精确匹配时去掉这几个参数再找 */
 const routeKey = (key: string) => {
   if (key.startsWith('GET /api/kiro?') || key.startsWith('GET /api/components?')) return key;
@@ -231,7 +234,7 @@ describe('KiroAccountDialog', () => {
     routes[loginOnly] = () => ({ body: { service: { enabled: true }, login: null, imports: {} } });
     mount(<KiroAccountDialog onClose={noop} onDone={onDone} />);
     await flush();
-    expect(document.body.textContent).toContain('正在检查');
+    expect(document.body.textContent).toContain('正在读取 Kiro 登录状态');
     expect(dlgBtn('获取登录链接')).toBeUndefined();
     await release();
     const invalid = [null, { service: {}, login: starting }, { ...kiroForm(), imports: {} }, { ...kiroForm(), job: 'unknown' },

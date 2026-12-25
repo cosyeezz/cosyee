@@ -53,6 +53,7 @@ export type AddDialogKind = 'login' | 'api' | 'kiro' | 'agy' | 'codex' | 'codebu
 import { memo, useMemo } from 'react';
 import type { AccountDisplayGroup, AccountDisplayGroupRequest, AccountKey, AccountRow as SourceRow, AccountSnapshot, RemovedAccount } from '@cosyee/shared';
 import { changeDisplayGroup, purgeAccount } from '../../core/accounts';
+import { useVmMode } from '../../core/features';
 import { Dialog } from '../kit/Dialog';
 import { TextField } from '../kit/TextField';
 import { QuotaLines } from './AccountQuota';
@@ -177,6 +178,9 @@ const SECTIONS: { kind: ClaudeKind | 'agy' | 'codex' | 'codebuddy' | 'dsh' | 'pi
   { kind: 'dsh', title: 'DeepSeek', tip: '委派任务用的 DeepSeek Harness 账号：新的委派使用选中的账号，已有的委派继续用原来的账号', add: '添加 DeepSeek', dialog: 'dsh', empty: '还没有 DeepSeek 账号' },
   { kind: 'pi', title: 'Pi', tip: '委派任务用的 Pi Agent 账号：每个账号是一个模型提供方的订阅或 API Key；新的委派使用选中的账号', add: '添加 Pi 账号', dialog: 'pi', empty: '还没有 Pi 账号' },
 ];
+
+/** 虚拟机模式不经 kiro.rs，只有在虚拟机里登录的账号能用 */
+const VM_KIRO_TIP = 'Kiro 账号：在虚拟机里登录，用作 Kiro CLI 主代理和子代理；以前在本机登录的账号要重新添加';
 
 const SOFT_REMOVE = '仅从账号列表移除，保留目录、凭据和历史记录。彻底清理需在「已移除」中单独确认。';
 const REMOVE_NOTE = {
@@ -670,6 +674,7 @@ const NOT_INSTALLED: Partial<Record<SectionKind, string>> = {
 };
 
 export function AccountManager(p: AccountManagerProps) {
+  const vmMode = useVmMode();
   const { data, agyData, codexData = null, quotas, kiroBalances, now, agySwitching, codexSwitching = null, codebuddyData = null, codebuddySwitching = null, dshData = null, dshSwitching = null, piData = null, piSwitching = null, covered } = p;
   const scrimRef = useRef<HTMLDivElement>(null);
   const panelRef = useRef<HTMLDivElement>(null);
@@ -1012,19 +1017,20 @@ export function AccountManager(p: AccountManagerProps) {
     const subEst = kind === 'claude' && a.loggedIn && a.plan ? subscriptionEstimate(a.subscribedAt, now) : null;
     const exp = kind === 'claude' && a.loggedIn ? loginExpiry(a.loginExpiresAt, now) : null;
     const badges: RowBadge[] = [];
-    if (usable && a.delegateDefault) badges.push({ text: '委派默认', tone: 'delegate' });
+    if (usable && a.delegateDefault && !a.kiro?.vm) badges.push({ text: '委派默认', tone: 'delegate' });
     if (kind === 'kiro' && usable && a.kiro?.kirocliDelegateDefault) badges.push({ text: 'Kiro CLI 默认', tone: 'delegate' });
     if (supportsProbe && rp?.enabled && rp.state === 'warn') badges.push(probeAlert(rp));
     const issue = kiroIssue(a);
     if (issue) badges.push({ text: issue, tone: 'danger' });
     // 只有已登录、本机装了 kiro-cli、但这个账号用不了时才提示（凭据本身的问题已经由 kiroIssue 显示）
+    const vmKiro = !!a.kiro?.vm;
     const cliIssue = a.kiro && usable && a.kiro.kirocli === false && a.kiro.kirocliReason && a.kiro.kirocliReason !== KIROCLI_NOT_INSTALLED
       && a.kiro.credential !== 'missing' && a.kiro.credential !== 'disabled'
       ? a.kiro.kirocliReason : null;
     const apiNote = a.api ? (a.codebuddy ? apiMapNote(a.api).replace('按量计费', '用 CodeBuddy 额度') : apiMapNote(a.api)) : null;
     // 没有副标题时第二行已经显示 note，明细里不再重复
     const metaApiNote = sub ? apiNote : null;
-    const proxyFailed = a.kiro?.proxy === 'failed';
+    const proxyFailed = !vmKiro && a.kiro?.proxy === 'failed';
     const meta = (
       <>
         {subEst && <span title={subEst.title}>{subEst.text}</span>}
@@ -1038,14 +1044,14 @@ export function AccountManager(p: AccountManagerProps) {
     const q = quotas[a.id] ?? { status: 'loading' as const };
     const kb = kiroBalances[a.id] ?? { status: 'loading' as const };
     const monthly = kind === 'kiro' && kb.status === 'ok' ? kiroWindows(kb.info)[0] : null;
-    const summary: RowSummary = !usable ? { kind: 'none' }
+    const summary: RowSummary = !usable || vmKiro ? { kind: 'none' }
       : kind === 'claude'
         ? (q.status === 'loading' ? { kind: 'loading' } : q.status === 'ok' ? fromWin(tightestWindow(claudeWindows(q.info))) : q.status === 'fail' ? { kind: 'fail' } : { kind: 'none' })
         : kind === 'kiro'
           ? (kb.status === 'loading' ? { kind: 'loading' } : kb.status === 'fail' ? { kind: 'fail' } : monthly ? fromWin(monthly) : { kind: 'none' })
           : { kind: 'none' };
     const quota = kind === 'claude' && (q.status === 'ok' || q.status === 'fail') ? <AccountQuota state={q} now={now} />
-      : kind === 'kiro' && (kb.status === 'ok' || sources?.get(`claude:${a.id}`)?.quota.status === 'failed') ? <KiroQuotaView state={kb} now={now} /> : null;
+      : kind === 'kiro' && !vmKiro && (kb.status === 'ok' || sources?.get(`claude:${a.id}`)?.quota.status === 'failed') ? <KiroQuotaView state={kb} now={now} /> : null;
     const probeMeta = renderProbeBar({
       show: usable,
       rp,
@@ -1063,7 +1069,8 @@ export function AccountManager(p: AccountManagerProps) {
     const managed = !!a.kiro || !!a.codebuddy;
     const plan = kind === 'kiro' && planChip(a.plan)?.toLowerCase() === 'kiro' ? null : a.plan;
     const acts: (RowAct | null | 'sep')[] = [
-      usable && !a.disabled && !a.delegateDefault ? delegateAct(kind, a.id, '设为委派默认') : null,
+      // 虚拟机里的 Kiro 账号只给 Kiro CLI 用，不能当 Claude 会话的委派默认，也没有模型映射
+      usable && !vmKiro && !a.disabled && !a.delegateDefault ? delegateAct(kind, a.id, '设为委派默认') : null,
       kind === 'kiro' && usable && a.kiro?.kirocli === true && !a.disabled && !a.kiro?.kirocliDelegateDefault ? delegateAct('kirocli', a.id, '设为 Kiro CLI 默认') : null,
       usable && onTest ? {
         key: 'test',
@@ -1083,7 +1090,7 @@ export function AccountManager(p: AccountManagerProps) {
       } : null,
       a.api && !a.codebuddy ? { key: 'edit', label: '编辑', icon: 'pencil', onSelect: () => p.onEditApi(a) } : null,
       kind === 'kiro' && usable ? { key: 'relogin', label: '重新登录', icon: 'refresh', onSelect: () => p.onRelogin(a) } : null,
-      a.modelMap && usable && p.onEditModelMap ? { key: 'modelmap', label: '模型映射', icon: 'transfer', onSelect: () => p.onEditModelMap?.(a) } : null,
+      a.modelMap && usable && !vmKiro && p.onEditModelMap ? { key: 'modelmap', label: '模型映射', icon: 'transfer', onSelect: () => p.onEditModelMap?.(a) } : null,
       !a.isDefault && (!a.api || a.codebuddy) ? { key: 'rename', label: '改名', icon: 'pencil', opensInlineEditor: true, onSelect: () => setEditing(key) } : null,
       managed && p.onSetApiTag ? { key: 'tag', label: '类型', icon: 'tag', opensInlineEditor: true,
         onSelect: () => setEditing({ id: a.id, section: kind, initial: tag, token: ++tagToken.current,
@@ -1113,7 +1120,7 @@ export function AccountManager(p: AccountManagerProps) {
         : undefined,
       badges,
       summary,
-      ...eyeOf('claude', a.id, a, kind),
+      ...eyeOf('claude', a.id, a, kind, { kiro: a.kiro ?? undefined }),
       detail: probeMeta || hasMeta || quota ? <>{probeMeta}{hasMeta && <div className="cz-am-detail__meta">{meta}</div>}{quota}</> : null,
       menu: acts.filter((x): x is RowMenuItem => x !== null),
       remove: {
@@ -1161,8 +1168,9 @@ export function AccountManager(p: AccountManagerProps) {
     const isProbing = rp?.state === 'sending' || rp?.state === 'checking';
     const isTesting = !!(p.agyTesting?.[a.id] || p.accountTesting?.[`agy:${a.id}`]);
     const localRes = p.agyTestResults?.[a.id] ?? p.accountTestResults?.[`agy:${a.id}`];
-    const onRunProbe = p.onRunAgyResetProbe ? () => p.onRunAgyResetProbe?.(a) : p.onRunResetProbe ? () => p.onRunResetProbe?.('agy', a.id) : undefined;
-    const onToggleProbe = p.onToggleAgyResetProbe ? (next: boolean) => p.onToggleAgyResetProbe?.(a, next) : p.onToggleResetProbe ? (next: boolean) => p.onToggleResetProbe?.('agy', a.id, next) : undefined;
+    // 虚拟机里的账号不支持重置探测，测试连通性只发一次请求
+    const onRunProbe = vmMode ? undefined : p.onRunAgyResetProbe ? () => p.onRunAgyResetProbe?.(a) : p.onRunResetProbe ? () => p.onRunResetProbe?.('agy', a.id) : undefined;
+    const onToggleProbe = vmMode ? undefined : p.onToggleAgyResetProbe ? (next: boolean) => p.onToggleAgyResetProbe?.(a, next) : p.onToggleResetProbe ? (next: boolean) => p.onToggleResetProbe?.('agy', a.id, next) : undefined;
     // 测试连通性走探测：发一次请求后再每分钟检测额度窗口是否固定；没有探测回调时退回单纯测试
     const onTest = onRunProbe ?? (p.onTestAgy ? () => p.onTestAgy?.(a) : p.onTestAccount ? () => p.onTestAccount?.('agy', a.id) : undefined);
     const badges: RowBadge[] = [];
@@ -1523,7 +1531,8 @@ export function AccountManager(p: AccountManagerProps) {
       const rows = entries.map(entry => {
         const source = sources?.get(`${family}:${entry.id}`);
         const problem = source && loginIssue(source, now);
-        const hasQuota = hasQuotaData(kind, source?.family === 'dsh' ? { authMode: source.authMode, baseUrl: source.origin } : source?.family === 'codex' ? source : undefined);
+        const hasQuota = hasQuotaData(kind, source?.family === 'dsh' ? { authMode: source.authMode, baseUrl: source.origin } : source?.family === 'codex' ? source
+          : source?.family === 'claude' ? { kiro: source.kiro ?? undefined } : undefined);
         // WS 可早于本人 HTTP 回执。包括首个标签新增、最后一个清空，都不能提前换掉编辑器父节点。
         const tag = tagEdit?.section === kind && tagEdit.id === entry.id ? tagEdit.initial : entry.apiTag;
         return { key: `${prefix}:${entry.id}`, source, tag, problem, hasQuota,
@@ -1622,6 +1631,7 @@ export function AccountManager(p: AccountManagerProps) {
   });
 
   const renderMain = ({ s, v }: { s: (typeof SECTIONS)[number]; v: ReturnType<typeof viewOf> }) => {
+    const tip = s.kind === 'kiro' && vmMode ? VM_KIRO_TIP : s.tip;
     // 停用的账号看板不显示，不计入「在额度面板」
     const onBoard = v.rows.filter((r) => r.hasQuota && r.shown && !r.disabled).length;
     // API 与 Kiro 账号都有类型标签：按标签分小组，组头可编辑组模型映射
@@ -1641,7 +1651,7 @@ export function AccountManager(p: AccountManagerProps) {
             <span className="cz-am-main__count">{v.rows.length} 个 · {onBoard} 个在额度面板</span>
           )}
           {v.installed && (
-            <span className="cz-am-tip" title={s.tip} aria-label={s.tip} tabIndex={0}><Icon name="info" size={13} /></span>
+            <span className="cz-am-tip" title={tip} aria-label={tip} tabIndex={0}><Icon name="info" size={13} /></span>
           )}
           {v.installed && (
             <div className="cz-am-head-acts">
@@ -1653,7 +1663,7 @@ export function AccountManager(p: AccountManagerProps) {
           )}
         </div>
         {!v.installed && <div className="cz-am-empty">{NOT_INSTALLED[s.kind]}</div>}
-        {s.kind === 'kiro' && (
+        {s.kind === 'kiro' && !vmMode && (
           <div className="cz-am-engines">
             <KiroEngines />
           </div>

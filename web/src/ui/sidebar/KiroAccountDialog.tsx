@@ -6,10 +6,11 @@ import type { AccountLogin, KiroBalance, KiroLoginMethod, KiroLoginStatus } from
 import { api, ApiError } from '../../core/api';
 import { Icon } from '../icons/Icon';
 import { Button, Dialog, TextField, type DialogHandle } from '../kit';
-import { DeviceCodeBlock, DialogError, KEEP_FORM, KEEP_LOGIN, LoginLead } from './accountDialogParts';
+import { needsNetwork } from '../network/open';
+import { DeviceCodeBlock, DialogError, KEEP_FORM, KEEP_LOGIN, LoginLead, NeedNetworkFooter, NeedNetworkText } from './accountDialogParts';
 import { AddKindSeg, type AddKind } from './ApiAccountDialog';
 import { Field } from './Field';
-import { LoginLinkActions } from './LoginLinkActions';
+import { LoginLinkActions, vmLoginProfile } from './LoginLinkActions';
 import { MethodList, type MethodItem } from './MethodList';
 
 export interface KiroAccountDialogProps {
@@ -43,9 +44,11 @@ function validLogin(l: AccountLogin, target: string | null, id?: string): boolea
     || (l.status !== 'failed' && l.error !== null)
     || (l.accountId !== null && (typeof l.accountId !== 'string' || !l.accountId.trim() || l.accountId !== l.accountId.trim()))) return false;
   if (l.status === 'done') return !!l.accountId && (!target || l.accountId === target);
-  if (l.accountId !== target) return false;
+  // 虚拟机模式添加账号时只登记，返回失败和新账号编号
+  if (l.accountId !== target && !(l.status === 'failed' && !target)) return false;
   if (l.status === 'waiting') {
     if (typeof l.url !== 'string' || (l.userCode != null && typeof l.userCode !== 'string')) return false;
+    if (vmLoginProfile(l.url)) return true;
     try {
       const url = new URL(l.url);
       return url.protocol === 'https:' && !url.username && !url.password;
@@ -129,7 +132,8 @@ function KiroLoginDialog({
 }: KiroAccountDialogProps) {
   const resumeId = pending(resume) ? resume?.loginId : undefined;
   const [reloginId, setReloginId] = useState(relogin?.id ?? (resumeId ? resume?.accountId : null) ?? null);
-  const reloginTitle = relogin?.title ?? (reloginId ? '已有账号' : null);
+  /** 虚拟机模式刚登记、还没登录的账号 */
+  const [added, setAdded] = useState(false);
 
   const [status, setStatus] = useState<LoginForm | null>(null);
   const [statusError, setStatusError] = useState<string | null>(null);
@@ -141,6 +145,7 @@ function KiroLoginDialog({
   /** 浏览器授权已完成，正在换取凭据并登记 */
   const [authorized, setAuthorized] = useState(false);
   const [label, setLabel] = useState('');
+  const reloginTitle = relogin?.title ?? (added ? label.trim() || '新账号' : reloginId ? '已有账号' : null);
   const [startUrl, setStartUrl] = useState('');
   const [region, setRegion] = useState('us-east-1');
   const [apiKey, setApiKey] = useState('');
@@ -151,6 +156,9 @@ function KiroLoginDialog({
   const doneFired = useRef(false);
   const stopped = useRef(false);
   const submitting = useRef(false);
+  /** 续接虚拟机里的登录时没有表单状态，从登录地址判断；完成后地址会清空，所以记下来 */
+  const resumedVm = useRef(false);
+  if (login?.url && vmLoginProfile(login.url)) resumedVm.current = true;
   useLayoutEffect(() => {
     stopped.current = false;
     return () => { stopped.current = true; };
@@ -309,6 +317,11 @@ function KiroLoginDialog({
         setStatusError('无法确认登录目标，请重试。');
         return;
       }
+      if (!reloginId && l.status === 'failed' && l.accountId) {
+        setReloginId(l.accountId);
+        setAdded(true);
+        onDone(l.accountId);
+      }
       setLogin(l);
     } catch (e) {
       if (!stopped.current) setError(msg(e));
@@ -348,7 +361,16 @@ function KiroLoginDialog({
   let body: ReactNode;
   let renderFooter: (d: DialogHandle) => ReactNode;
 
-  if (login && pending(login)) {
+  const vm = status?.vm === true || (!!login?.url && !!vmLoginProfile(login.url));
+  const networkFor = needsNetwork(login?.status === 'failed' ? login.error : error) ? reloginId : null;
+
+  if (networkFor) {
+    body = <NeedNetworkText added={added} />;
+    renderFooter = ({ leave }) => (
+      <NeedNetworkFooter account={{ type: 'kirocli', accountId: networkFor }} busy={busy} leave={leave}
+        onRetry={() => { setError(null); setLogin(null); }} />
+    );
+  } else if (login && pending(login)) {
     body = login.status === 'starting' ? (
       <LoginLead>{authorized ? '授权已完成，正在登记账号…' : '正在启动登录…'}</LoginLead>
     ) : (
@@ -399,7 +421,7 @@ function KiroLoginDialog({
     body = (
       <div className="cz-adlg__steps">
         <p className="cz-adlg__text">登录成功。</p>
-        {id && <LoginPlan accountId={id} />}
+        {id && !status?.vm && !resumedVm.current && <LoginPlan accountId={id} />}
       </div>
     );
     renderFooter = ({ leave }) => (
@@ -439,7 +461,7 @@ function KiroLoginDialog({
         {!reloginId && targetSeg}
         <div className={`cz-adlg__pane${enter === false ? ' cz-adlg__swap' : ''}`}>
           {!reloginId && onChangeKind && <AddKindSeg kind="kiro" onChange={onChangeKind} />}
-          <LoginLead>正在检查 kiro.rs 引擎状态…</LoginLead>
+          <LoginLead>正在读取 Kiro 登录状态…</LoginLead>
         </div>
       </>
     );
@@ -495,6 +517,8 @@ function KiroLoginDialog({
       ? '正在提交…'
       : isImport
         ? '导入账号'
+        : vm && !reloginId
+          ? '添加账号'
         : method === 'apiKey'
           ? (reloginId ? '保存修改' : '添加账号')
           : method === 'google' || method === 'github'
@@ -520,12 +544,12 @@ function KiroLoginDialog({
             </div>
           )}
           <p className="cz-adlg__text">
-            通过本机 kiro.rs 服务将 Claude Code 接入你的 Kiro 订阅。请选择开通套餐时用的登录方式：它们是各自独立的账号，邮箱相同也不共享套餐和额度。
+            {vm ? '账号只在虚拟机里使用，添加后先选择网络再登录。' : '通过本机 kiro.rs 服务将 Claude Code 接入你的 Kiro 订阅。'}请选择开通套餐时用的登录方式：它们是各自独立的账号，邮箱相同也不共享套餐和额度。
           </p>
           <div className="cz-field">
             <span className="cz-field__label">Kiro 登录方式</span>
             <MethodList aria-label="Kiro 登录方式" items={itemsOf(METHODS)} value={method} onChange={setMethod} />
-            <button
+            {!vm && <button
               type="button"
               className={`cz-dsh-adv${otherOpen ? ' is-open' : ''}`}
               aria-expanded={otherOpen}
@@ -533,8 +557,8 @@ function KiroLoginDialog({
             >
               <Icon name="chevron-right" size={12} />
               <span>其他方式</span>
-            </button>
-            {otherOpen && (
+            </button>}
+            {!vm && otherOpen && (
               <MethodList aria-label="其他 Kiro 登录方式" items={itemsOf(OTHER_METHODS)} value={method} onChange={setMethod} />
             )}
           </div>
@@ -628,7 +652,7 @@ function KiroLoginDialog({
       footer={renderFooter}
     >
       {body}
-      {error && <DialogError>{error}</DialogError>}
+      {error && !networkFor && <DialogError>{error}</DialogError>}
       {pollError && <DialogError role="status">读取进度失败：{pollError}</DialogError>}
     </Dialog>
   );

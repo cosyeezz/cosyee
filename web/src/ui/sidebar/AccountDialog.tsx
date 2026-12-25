@@ -5,10 +5,12 @@ import { useEffect, useRef, useState, type ReactNode } from 'react';
 import type { AccountLogin } from '@cosyee/shared';
 import { api } from '../../core/api';
 import { Button, Dialog, TextField, type DialogHandle } from '../kit';
-import { DialogError, KEEP_FORM, KEEP_LOGIN, LoginLead } from './accountDialogParts';
+import { DialogError, KEEP_FORM, KEEP_LOGIN, LoginLead, NeedNetworkFooter, NeedNetworkText } from './accountDialogParts';
 import { AddKindSeg, type AddKind } from './ApiAccountDialog';
 import { Field } from './Field';
-import { LoginLinkActions } from './LoginLinkActions';
+import { useVmMode } from '../../core/features';
+import { needsNetwork } from '../network/open';
+import { LoginLinkActions, vmLoginProfile } from './LoginLinkActions';
 
 export interface AccountDialogProps {
   /** 重新登录的账号；不传 = 添加新账号 */
@@ -37,6 +39,10 @@ const pending = (l: AccountLogin | null) => !!l && (l.status === 'starting' || l
 export function AccountDialog({ relogin, resume, onClose, onDone, onSwitch, onChangeKind, onUseApi, targetSeg, enter }: AccountDialogProps) {
   const changeKind = onChangeKind ?? (onUseApi ? (k: AddKind) => { if (k === 'api') onUseApi(); } : undefined);
   const [label, setLabel] = useState('');
+  /** 虚拟机模式先登记账号、选好网络再登录：刚登记的账号重试时不能再建一个 */
+  const [addedId, setAddedId] = useState<string | null>(null);
+  const reloginId = relogin?.id ?? addedId;
+  const vmMode = useVmMode();
   const [login, setLogin] = useState<AccountLogin | null>(resume ?? null);
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
@@ -52,9 +58,14 @@ export function AccountDialog({ relogin, resume, onClose, onDone, onSwitch, onCh
     setCode('');
     doneFired.current = false;
     try {
-      const l = await api.startAccountLogin(relogin ? { accountId: relogin.id } : { label: label.trim() });
+      const l = await api.startAccountLogin(reloginId ? { accountId: reloginId } : { label: label.trim() });
+      if (!reloginId && l.status === 'failed' && l.accountId) {
+        setAddedId(l.accountId);
+        onDone(l.accountId);
+      }
       setLogin(l);
     } catch (e) {
+      setLogin(null);
       setError(msg(e));
     } finally {
       setBusy(false);
@@ -108,8 +119,15 @@ export function AccountDialog({ relogin, resume, onClose, onDone, onSwitch, onCh
   let body: ReactNode;
   let renderFooter: (d: DialogHandle) => ReactNode;
 
-  if (!login) {
-    body = relogin ? (
+  const networkFor = needsNetwork(login?.status === 'failed' ? login.error : error) ? reloginId : null;
+
+  if (networkFor) {
+    body = <NeedNetworkText added={!!addedId} />;
+    renderFooter = ({ leave }) => (
+      <NeedNetworkFooter account={{ type: 'claude', accountId: networkFor }} busy={busy} leave={leave} onRetry={() => void start()} />
+    );
+  } else if (!login) {
+    body = reloginId ? (
       busy ? <LoginLead>正在启动登录…</LoginLead> : <p className="cz-adlg__text">登录没有启动。</p>
     ) : (
       <>
@@ -117,7 +135,7 @@ export function AccountDialog({ relogin, resume, onClose, onDone, onSwitch, onCh
         <div className={`cz-adlg__pane${enter === false ? ' cz-adlg__swap' : ''}`}>
           {changeKind && <AddKindSeg kind="login" onChange={changeKind} />}
           <p className="cz-adlg__text">
-            会打开浏览器完成登录；skill、MCP、设置、CLAUDE.md 和会话历史所有账号通用。
+            {vmMode ? '添加后先给账号选择网络，再打开浏览器登录' : '会打开浏览器完成登录'}；skill、MCP、设置、CLAUDE.md 和会话历史所有账号通用。
           </p>
           <div className="cz-adlg__fields">
             <Field label="备注名（可选）">
@@ -140,7 +158,7 @@ export function AccountDialog({ relogin, resume, onClose, onDone, onSwitch, onCh
       <>
         <Button disabled={busy} onClick={close}>取消</Button>
         <Button variant="primary" disabled={busy} onClick={() => void start()}>
-          {busy ? '正在启动…' : relogin ? '重试' : '打开浏览器登录'}
+          {busy ? '正在启动…' : reloginId ? '重试' : vmMode ? '添加账号' : '打开浏览器登录'}
         </Button>
       </>
     );
@@ -153,8 +171,8 @@ export function AccountDialog({ relogin, resume, onClose, onDone, onSwitch, onCh
         <div className="cz-adlg__fields">
           {login.url && (
             // 里面是按钮不是输入框，不能用 Field（label）：点文字会误触第一个按钮
-            <div className="cz-field" role="group" aria-label="浏览器没打开？">
-              <span className="cz-field__label">浏览器没打开？</span>
+            <div className="cz-field" role="group" aria-label={vmLoginProfile(login.url) ? '登录页' : '浏览器没打开？'}>
+              <span className="cz-field__label">{vmLoginProfile(login.url) ? '登录页' : '浏览器没打开？'}</span>
               <LoginLinkActions url={login.url} />
             </div>
           )}
@@ -224,7 +242,7 @@ export function AccountDialog({ relogin, resume, onClose, onDone, onSwitch, onCh
       footer={renderFooter}
     >
       {body}
-      {error && <DialogError>{error}</DialogError>}
+      {error && !networkFor && <DialogError>{error}</DialogError>}
     </Dialog>
   );
 }

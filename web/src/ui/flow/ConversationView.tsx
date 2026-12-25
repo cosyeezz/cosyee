@@ -88,6 +88,8 @@ export interface ConversationViewProps {
   onCompactNow?: (target: CompactTarget) => void;
   /** 停止提示条上的「交给新会话…」与额度等待的「到点后」动作 */
   stopHandoff?: StopHandoff | null;
+  /** 因账号没选网络而停止时，去选网络 */
+  onChooseNetwork?: () => void;
   /** 分页：是否还有更早的历史页未加载 */
   hasMore?: boolean;
   /** 分页：正在向上加载更早一页 */
@@ -156,6 +158,7 @@ const TurnItem = memo(function TurnItem({
   onRetryCancel,
   onCompactNow,
   stopHandoff,
+  onChooseNetwork,
   dividers,
   replies,
   onJumpSource,
@@ -175,6 +178,7 @@ const TurnItem = memo(function TurnItem({
   onRetryCancel?: () => void;
   onCompactNow?: (target: CompactTarget) => void;
   stopHandoff?: StopHandoff | null;
+  onChooseNetwork?: () => void;
   replies?: ReplyMap;
   onJumpSource?: (source: ReplySource) => void;
   isLast: boolean;
@@ -252,6 +256,7 @@ const TurnItem = memo(function TurnItem({
           onResetAction={stopHandoff?.onResetAction}
           handoffSummary={stopHandoff?.summary}
           switchSummary={stopHandoff?.switchSummary}
+          onChooseNetwork={onChooseNetwork}
         />
       )}
     </section>
@@ -304,6 +309,7 @@ export function ConversationView({
   onRetryCancel,
   onCompactNow,
   stopHandoff = null,
+  onChooseNetwork,
   hasMore = false,
   loadingMore = false,
   onLoadMore,
@@ -649,6 +655,7 @@ export function ConversationView({
                   onRetryCancel={isLast ? onRetryCancel : undefined}
                   onCompactNow={isLast ? onCompactNow : undefined}
                   stopHandoff={isLast ? stopHandoff : null}
+                  onChooseNetwork={isLast ? onChooseNetwork : undefined}
                   dividers={inlineFor(g.turn.id, placedDividers.inGroup[i])}
                   replies={replies}
                   onJumpSource={onJumpSource}

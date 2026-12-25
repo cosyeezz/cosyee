@@ -39,7 +39,7 @@ import { PiAccounts } from './accounts/pi.js';
 import { Accounts, DEFAULT_ID, type VmLogin } from './accounts/index.js';
 import { AGY_TEST_PROMPT, pickAgyTestModel } from './accounts/agy-reset-probe.js';
 import { AGY_GUEST_INSTALL, KIRO_GUEST_INSTALL } from './engine/host/virtualPlacement.js';
-import type { LoginProfileType } from './egress/loginProfile.js';
+import { loginProfileId, type LoginProfileType } from './egress/loginProfile.js';
 import { isIsolatedDir } from './accounts/isolated.js';
 import { claudeCliInstalledForSubagents, filterSubagentAccountsForMode, subagentUnavailableReason } from './accounts/subagent-accounts.js';
 import { hasKiroCredential, isLegacyKiro, isVmKiro } from './accounts/api-config.js';
@@ -2144,7 +2144,7 @@ async function assembleServer(
     : running({ family: 'claude', id });
   // 登录页的真实地址只经虚拟机浏览器打开，返回给界面的是本实例的地址
   const vmLoginPage = (type: LoginProfileType): VmLogin['page'] => ({ accountId, label, loginId, page }) => ({
-    url: loginPagePath(loginId),
+    url: `${loginPagePath(loginId)}?profile=${loginProfileId(type, accountId)}`,
     end: vmBrowser ? vmBrowser.beginLogin(type, accountId, label, loginId, page) : async () => {},
   });
   const vmLoginReady = (type: string) => (id: string) =>
