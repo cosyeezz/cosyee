@@ -56,7 +56,7 @@ export function useEngineCatalog(enabled: boolean, machine?: string) {
   return useEngineQuery(enabled ? load : null);
 }
 
-/** 没有会话或未启用新引擎时传 undefined，不发请求。 */
+/** 没有会话时传 undefined，不发请求。 */
 export function useEngineSession(sessionId?: string, machine?: string) {
   const load = useCallback(async (signal: AbortSignal): Promise<EngineSessionView | undefined> => {
     const view = await engineApi.session(sessionId!, { machine }, signal);

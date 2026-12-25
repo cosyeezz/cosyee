@@ -1,5 +1,5 @@
 import { once } from 'node:events';
-import { mkdtemp, rm } from 'node:fs/promises';
+import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { TOPOLOGY_ROUTES as routes, type TopologyChange } from '@cosyee/shared';
@@ -15,6 +15,8 @@ const guest = vi.hoisted(() => ({
 }));
 vi.mock('../vm/vm.js', async original => ({ ...await original<typeof import('../vm/vm.js')>(), createVmHost: () => guest }));
 const setting = 'wsl2:1.2.3:4.5.6';
+/** 把运行位置记成虚拟机，等于用户在界面里选过 */
+const useVm = () => writeFile(join(home, 'state.json'), JSON.stringify({ features: { placement: 'wsl2' } }));
 const account = { machine: 'local', type: 'codex', accountId: 'local-test' };
 let home: string;
 beforeEach(async () => {
@@ -28,8 +30,8 @@ afterEach(async () => {
   await rm(home, { recursive: true, force: true });
 });
 
-it.each(['off', 'missing', 'bound'])('界面拓扑 %s：读取不安装，拒绝代理令牌，应用后推送', async mode => {
-  vi.stubEnv('COSYEE_ENGINE_V2', mode === 'off' ? undefined : setting);
+it.each(['direct', 'missing', 'bound'])('界面拓扑 %s：读取不安装，拒绝代理令牌，应用后推送', async mode => {
+  if (mode !== 'direct') await useVm();
   if (mode === 'bound') await new TopologyStore(home).write({ version: 1, subscriptions: [],
     nodes: [{ id: 'node', name: 'one', source: 'manual', proxy: { type: 'socks5', server: '127.0.0.1', port: 1081 } }],
     namespaces: [{ id: 'ns', name: 'first', nodeId: 'node' }],
@@ -50,7 +52,7 @@ it.each(['off', 'missing', 'bound'])('界面拓扑 %s：读取不安装，拒绝
         headers: { 'x-cosyee-agent-token': srv.agentToken } });
       expect(response.status).toBe(403);
     }
-    if (mode === 'off') {
+    if (mode === 'direct') {
       expect((await post(routes.vm, { action: 'start' })).status).toBe(403);
       return;
     }
@@ -76,7 +78,7 @@ it.each(['off', 'missing', 'bound'])('界面拓扑 %s：读取不安装，拒绝
 });
 
 it('浏览器身份进入拓扑，未绑定拒绝打开，绑定后只使用共用虚拟机', async () => {
-  vi.stubEnv('COSYEE_ENGINE_V2', setting);
+  await useVm();
   guest.ensure.mockRejectedValue(new Error('unavailable'));
   const srv = await startServer({ port: 0, stateFile: join(home, 'state.json') });
   const post = (route: string, body: unknown) => fetch(`http://127.0.0.1:${srv.port}${route}`, { method: 'POST',

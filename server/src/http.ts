@@ -166,7 +166,7 @@ export interface HttpDeps {
   sessionActivity?: SessionActivityService;
   /** 委派首轮存档的系统提示事件（过程记录）；不传则委派的系统提示接口返回 none */
   browserCards?: import('./browser/cards.js').BrowserCardStore;
-  /** 未启用新引擎时不传，接口回 404，界面不显示 */
+  /** 不传时接口回 404，界面不显示 */
   toolResults?: ToolResults;
   delegatePromptOf?: (sessionId: string, toolUseId: string) => Promise<Record<string, any> | null>;
   manager: Manager;

@@ -281,7 +281,8 @@ export function makeFakeHostClis(root: string) {
   return { codexCmd, piCmd };
 }
 
-export function setupEnv(root: string, extraEnv: Record<string, string> = {}) {
+/** 建好隔离目录，并把运行位置记成虚拟机。 */
+export function setupEnv(root: string) {
   const dirs = {
     home: path.join(root, 'cosyee-home'),
     user: path.join(root, 'cosyee-user'),
@@ -292,6 +293,7 @@ export function setupEnv(root: string, extraEnv: Record<string, string> = {}) {
     project: path.join(root, 'cosyee-project'),
   };
   for (const d of Object.values(dirs)) fs.mkdirSync(d, { recursive: true });
+  fs.writeFileSync(path.join(dirs.home, 'state.json'), JSON.stringify({ features: { placement: 'wsl2' } }));
   const programFiles = path.join(root, 'cosyee-empty-program-files');
   fs.mkdirSync(programFiles, { recursive: true });
   const { codexCmd, piCmd } = makeFakeHostClis(root);
@@ -299,7 +301,7 @@ export function setupEnv(root: string, extraEnv: Record<string, string> = {}) {
     COSYEE_HOME: dirs.home, HOME: dirs.user, USERPROFILE: dirs.user, APPDATA: dirs.appdata,
     LOCALAPPDATA: dirs.localappdata, TEMP: dirs.temp, TMP: dirs.temp, CLAUDE_CONFIG_DIR: dirs.claude,
     ProgramFiles: programFiles,
-    COSYEE_CODEX: codexCmd, COSYEE_PI: piCmd, ...extraEnv,
+    COSYEE_CODEX: codexCmd, COSYEE_PI: piCmd,
     COSYEE_NO_PRICING_FETCH: '1', COSYEE_NO_UPSTREAM_FETCH: '1',
   })) vi.stubEnv(k, v);
   return dirs;

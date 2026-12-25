@@ -31,7 +31,6 @@ function isolate() {
   vi.stubEnv('COSYEE_HOME', dir);
   vi.stubEnv('CLAUDE_CONFIG_DIR', path.join(dir, 'claude'));
   vi.stubEnv('COSYEE_CLAUDE', path.join(dir, 'absent'));
-  vi.stubEnv('COSYEE_ENGINE_V2', 'direct');
   return dir;
 }
 

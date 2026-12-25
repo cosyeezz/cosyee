@@ -1,5 +1,4 @@
-// COSYEE_ENGINE_V2 的三种取值：不设走原执行器，direct 走新引擎，非法值拒绝启动且不留锁。
-// Claude 用假 CLI 真实启动一次；Codex、Pi 只看交给了哪个工厂。
+// 主会话都走新引擎：Claude 用假 CLI 真实启动一次；Codex、Pi 只看交给了哪个工厂。
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -9,11 +8,6 @@ import { NATIVE_SUBAGENT_TOOLS } from './delegate/mcp.js';
 import { DualApplication, isV2 } from './engine/host/application.js';
 import { type RunningServer, startServer } from './server.js';
 
-const legacy = vi.hoisted(() => ({ made: [] as string[] }));
-vi.mock('./engine/codex/index.js', async original => ({ ...await original<object>(),
-  createCodexEngine: () => { legacy.made.push('codex'); throw new Error('原执行器'); } }));
-vi.mock('./engine/pi/index.js', async original => ({ ...await original<object>(),
-  createPiEngine: () => { legacy.made.push('pi'); throw new Error('原执行器'); } }));
 vi.mock('./delegate/codex.js', async original => ({ ...await original<object>(), resolveCodexInfo: () => ({ execPath: 'fake-codex' }) }));
 vi.mock('./delegate/pi.js', async original => ({ ...await original<object>(), resolvePiInfo: () => ({ rawPath: 'fake-pi' }) }));
 
@@ -55,7 +49,6 @@ let srv: RunningServer | undefined;
 const SID = '0b7f5d0e-1c1e-4e0a-9d49-6b1f3a0c9b01';
 
 beforeEach(() => {
-  legacy.made.length = 0;
   root = fs.mkdtempSync(path.join(os.tmpdir(), 'cosyee-engine-switch-'));
   cwd = path.join(root, 'ws');
   stateFile = path.join(root, 'state.json');
@@ -73,7 +66,6 @@ beforeEach(() => {
   vi.stubEnv('COSYEE_HOME', path.join(root, 'home'));
   vi.stubEnv('COSYEE_CLAUDE', cli);
   vi.stubEnv('FAKE_LOG', logFile);
-  vi.stubEnv('COSYEE_ENGINE_V2', undefined);
 });
 
 afterEach(async () => {
@@ -84,8 +76,7 @@ afterEach(async () => {
   fs.rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
 });
 
-const start = async (setting?: string) => {
-  vi.stubEnv('COSYEE_ENGINE_V2', setting);
+const start = async () => {
   srv = await startServer({ port: 0, webDist: null, stateFile });
   srv.workspaces.add(cwd);
   return srv;
@@ -96,7 +87,7 @@ const seen = (kind: string) => fs.existsSync(logFile)
   ? fs.readFileSync(logFile, 'utf8').split('\n').filter(Boolean).map(l => JSON.parse(l)).filter(l => l[0] === kind).map(l => l[1]) : [];
 const denied = () => seen('settings').at(-1).permissions.deny as string[];
 
-/** 账号准入另有测试，这里只替换账号查询，观察 Manager 选了哪个执行器。 */
+/** 账号准入另有测试，这里只替换账号查询，观察 Manager 交给了谁。 */
 function pick(engine: 'codex' | 'pi') {
   const manager = srv!.manager as any;
   const id = engine === 'codex' ? '0b7f5d0e-1c1e-4e0a-9d49-6b1f3a0c9b02' : '0b7f5d0e-1c1e-4e0a-9d49-6b1f3a0c9b03';
@@ -107,25 +98,9 @@ function pick(engine: 'codex' | 'pi') {
   return () => manager.createEngine(id, cwd, true, { model: 'm', effort: 'low' }, false);
 }
 
-describe('不设 COSYEE_ENGINE_V2', () => {
-  it('三个引擎都走原执行器，不建新引擎库', async () => {
-    const create = vi.spyOn(DualApplication.prototype, 'create');
-    await start();
-    expect((await post(`/api/context/${SID}/refresh`, { cwd, draft: true })).status).toBe(200);
-    const runner = (srv!.manager as any).runners.get(SID);
-    expect(runner).toBeDefined();
-    expect(isV2(runner)).toBe(false);
-    expect(denied()).toEqual([...NATIVE_SUBAGENT_TOOLS]);
-    for (const engine of ['codex', 'pi'] as const) expect(pick(engine)).toThrow('原执行器');
-    expect(legacy.made).toEqual(['codex', 'pi']);
-    expect(create).not.toHaveBeenCalled();
-    expect(fs.readdirSync(root).filter(name => /^engine-v2|topology/.test(name))).toEqual([]);
-  }, 30_000);
-});
-
-describe('COSYEE_ENGINE_V2=direct', () => {
+describe('在本机运行', () => {
   it('Claude 走新引擎，停用名单在启动参数和运行中都完整下发', async () => {
-    await start('direct');
+    await start();
     expect((await post('/api/tools', { name: 'NotebookEdit', enabled: false })).status).toBe(200);
     // 新引擎不为草稿预启动进程，要真发一条消息。
     const ws = new WebSocket(`ws://127.0.0.1:${srv!.port}/ws`);
@@ -165,30 +140,8 @@ describe('COSYEE_ENGINE_V2=direct', () => {
 
   it('Codex 与 Pi 交给新引擎', async () => {
     const create = vi.spyOn(DualApplication.prototype, 'create').mockImplementation(() => { throw new Error('新引擎'); });
-    await start('direct');
+    await start();
     for (const engine of ['codex', 'pi'] as const) expect(pick(engine)).toThrow('新引擎');
     expect(create.mock.calls.map(([c]) => c.engine)).toEqual(['codex', 'pi']);
-    expect(legacy.made).toEqual([]);
-  }, 30_000);
-});
-
-describe('配置有误', () => {
-  it.each(['', 'on', 'direct ', 'wsl2', 'wsl2:1.2.3:latest'])('%j 拒绝启动，改正后同一目录可以启动', async setting => {
-    await expect(start(setting)).rejects.toMatchObject({ code: 'INVALID_ARGUMENT' });
-    await start('direct');
-  }, 30_000);
-
-  it('拓扑文件损坏时拒绝启动并释放锁', async () => {
-    const file = path.join(root, 'network-topology.json');
-    fs.writeFileSync(file, '{');
-    await expect(start('direct')).rejects.toMatchObject({ code: 'EGRESS_BLOCKED' });
-    fs.unlinkSync(file);
-    await start('direct');
-  }, 30_000);
-
-  it('与启动参数同时给出时拒绝，不占锁', async () => {
-    vi.stubEnv('COSYEE_ENGINE_V2', 'direct');
-    await expect(startServer({ port: 0, webDist: null, stateFile, enginePlacement: {} as never })).rejects.toThrow('不能同时配置');
-    await start('direct');
   }, 30_000);
 });

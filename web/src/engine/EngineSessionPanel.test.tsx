@@ -41,7 +41,7 @@ const options = async () => {
   return [...document.querySelectorAll<HTMLElement>('[role="option"]')]
     .map((el) => [el.textContent, el.getAttribute('aria-disabled') === 'true']);
 };
-const LOCKED = [['CodeBuddy需要先开启新引擎', true], ['DeepSeek Harness需要先开启新引擎', true], ['Kiro CLI需要先开启新引擎', true]];
+const ALL = ['Claude', 'Agy', 'Codex', 'Pi', 'CodeBuddy', 'DeepSeek Harness', 'Kiro CLI'].map((name) => [name, false]);
 
 function Surface({ on, showMcp }: { on: boolean; showMcp?: boolean }) {
   const catalog = useEngineCatalog(on);
@@ -53,10 +53,10 @@ function Surface({ on, showMcp }: { on: boolean; showMcp?: boolean }) {
   </>;
 }
 
-it('新引擎关闭时不发请求；原有四种可选，只有新引擎能启动的三种写明原因', async () => {
+it('没读到引擎目录时不发请求，七种都可选', async () => {
   await render(<DraftEnginePicker value="claude" onChange={() => {}} />);
   const alone = await options();
-  expect(alone).toEqual([['Claude', false], ['Agy', false], ['Codex', false], ['Pi', false], ...LOCKED]);
+  expect(alone).toEqual(ALL);
   act(() => root.unmount());
   root = createRoot(host);
   await render(<Surface on={false} />);
@@ -69,7 +69,7 @@ it('旧服务端的目录格式按没有目录处理，会话 404 时隐藏，�
   http.mockImplementation(async (url) => url === '/api/engines?v=2'
     ? Response.json({ claude: { available: false } }) : new Response(null, { status: 404 }));
   await render(<Surface on />);
-  expect(await options()).toEqual([['Claude', false], ['Agy', false], ['Codex', false], ['Pi', false], ...LOCKED]);
+  expect(await options()).toEqual(ALL);
   expect(host.querySelector('.engine-session')).toBeNull();
   http.mockImplementation(async () => Response.json(view));
   await act(async () => host.querySelector<HTMLElement>('#reload')!.click());
@@ -129,12 +129,12 @@ it('MCP 读取失败写明是 MCP；会话没在运行时不算错误，刷新�
   expect(host.textContent).not.toContain('未启动');
 });
 
-it('不可用的引擎禁用并说明原因，目录外的保持可选，当前选中的不自动更换', async () => {
+it('不可用的引擎禁用并说明原因，目录里没有的写明不支持，当前选中的不自动更换', async () => {
   const change = vi.fn();
   const engines = [descriptor('claude', { cliVersion: '1.2.3' }), descriptor('pi', { available: false, reason: '未安装' }), descriptor('codex')];
   await render(<DraftEnginePicker value="claude" onChange={change} engines={engines} />);
   expect(await options()).toEqual([
-    ['Claude', false], ['Agy', false], ['Codex', false], ['Pi未安装', true],
+    ['Claude', false], ['Agy当前服务不支持', true], ['Codex', false], ['Pi未安装', true],
     ['CodeBuddy当前服务不支持', true], ['DeepSeek Harness当前服务不支持', true], ['Kiro CLI当前服务不支持', true],
   ]);
   act(() => root.unmount());

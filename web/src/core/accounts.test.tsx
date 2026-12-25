@@ -172,13 +172,13 @@ it('主窗口初始化不探测同名账号；展开主会话模型菜单只请�
   try {
     await act(async () => root!.render(<MainApp />));
     expect(urls()).toContain(snapshotUrl);
-    expect(requests()).toEqual([]);
+    expect(requests()).toEqual(['/api/engines?v=2']);
     const trigger = host.querySelector<HTMLButtonElement>('.cz-composer__foot .cz-model__trigger')!;
     await act(async () => trigger.click());
-    expect(requests()).toEqual(['/api/engines?account=default&engine=codex']);
+    expect(requests()).toEqual(['/api/engines?v=2', '/api/engines?account=default&engine=codex']);
     await act(async () => trigger.click());
     await act(async () => trigger.click());
-    expect(requests()).toEqual(['/api/engines?account=default&engine=codex']);
+    expect(requests()).toEqual(['/api/engines?v=2', '/api/engines?account=default&engine=codex']);
   } finally {
     act(() => root!.unmount());
     root = null;

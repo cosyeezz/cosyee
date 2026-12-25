@@ -27,7 +27,6 @@ vi.mock('./vm.js', async original => {
 
 const target = wslTestTarget();
 const enabled = target !== null;
-const setting = 'wsl2:0.179.0:1.11.0';
 const PROXY_PORT_A = 1081;
 const PROXY_PORT_B = 1082;
 const GUEST_DIR = '/opt/engine/browser-chain';
@@ -448,7 +447,7 @@ async function createSharedWorld(): Promise<World> {
   expect(fs.existsSync(config.disk)).toBe(false);
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'cosyee-browser-chain-'));
   roots.push(root);
-  const dirs = setupEnv(root, { COSYEE_ENGINE_V2: setting });
+  const dirs = setupEnv(root);
   const stateFile = path.join(dirs.home, 'state.json');
   const srv = await startServer({ port: 0, webDist: null, stateFile });
   srv.workspaces.add(dirs.project);
@@ -541,7 +540,7 @@ it.runIf(enabled)('1. 未绑定出口或虚拟机不可用时从产品入口明�
   expect(fs.existsSync(config.disk)).toBe(false);
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'cosyee-browser-chain-reject-'));
   roots.push(root);
-  const dirs = setupEnv(root, { COSYEE_ENGINE_V2: setting });
+  const dirs = setupEnv(root);
   const srv = await startServer({ port: 0, webDist: null, stateFile: path.join(dirs.home, 'state.json') });
   srv.workspaces.add(dirs.project);
   const base = `http://127.0.0.1:${srv.port}`;
@@ -864,7 +863,7 @@ it.runIf(enabled)('6. 同一入口明确拒绝 CDP、文件上传、登录保活
   const ensureBefore = box.ensureCalls;
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'cosyee-browser-chain-unsupported-'));
   roots.push(root);
-  const dirs = setupEnv(root, { COSYEE_ENGINE_V2: setting });
+  const dirs = setupEnv(root);
   const srv = await startServer({ port: 0, webDist: null, stateFile: path.join(dirs.home, 'state.json') });
   srv.workspaces.add(dirs.project);
   const base = `http://127.0.0.1:${srv.port}`;

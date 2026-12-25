@@ -6,7 +6,7 @@ import { Select } from '../kit/Select';
 import { Text } from '../kit/Text';
 import './DraftEnginePicker.css';
 
-/** 引擎目录；没有目录（新引擎未启用或服务端不支持）时不传 */
+/** 引擎目录；没读到时不传 */
 export type EngineCatalog = readonly EngineDescriptor[];
 
 export interface EngineOption {
@@ -17,15 +17,12 @@ export interface EngineOption {
   reason?: string;
 }
 
-/** 只有新引擎能启动的类型 */
-const NEW_ENGINE_ONLY: ReadonlySet<EngineId> = new Set(['codebuddy', 'dsh', 'kirocli']);
-
-/** 七种主代理及能否使用。目录里没有的旧类型保持可选，由服务端决定能否启动；只有新引擎能启动的类型写明原因。 */
+/** 七种主代理及能否使用。没读到目录时都可选，由服务端决定能否启动。 */
 export function engineOptions(engines?: EngineCatalog): EngineOption[] {
   return MAIN_ENGINE_IDS.map((value) => {
     const label = ENGINE_NAME[value];
     const engine = engines?.find((item) => item.type === value);
-    if (!engine) return { value, label, ...(NEW_ENGINE_ONLY.has(value) ? { reason: engines ? '当前服务不支持' : '需要先开启新引擎' } : {}) };
+    if (!engine) return { value, label, ...(engines && { reason: '当前服务不支持' }) };
     return engine.available
       ? { value, label, title: `${label} ${engine.cliVersion ?? '版本待检查'}` }
       : { value, label, reason: engine.reason || '暂不可用' };

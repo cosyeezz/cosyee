@@ -1651,11 +1651,9 @@ export function MainApp() {
   const engine = !sel || draftId ? draftEngine
     : current?.engine ?? current?.config?.engine ?? configs.current.get(sel.id)?.engine ?? 'claude';
   const claude = engine === 'claude';
-  // 新引擎：未启用时下面的查询都不发请求，相关界面保持原样
   const featureControl = useFeatures(!!boot);
-  const engineOn = featureControl.features?.engineV2.active === true;
-  const engineCatalog = useEngineCatalog(engineOn).data;
-  const engineSession = useEngineSession(engineOn ? activeSessionId ?? undefined : undefined);
+  const engineCatalog = useEngineCatalog(!!boot).data;
+  const engineSession = useEngineSession(boot ? activeSessionId ?? undefined : undefined);
   const engineView = engineSession.data;
   // 回合结束后重读会话：出口、能力可能在运行中变化，新会话也要等首条消息后才有记录
   const reloadEngineSession = engineSession.reload;
@@ -1665,8 +1663,8 @@ export function MainApp() {
   useEffect(() => {
     const last = engineRun.current;
     engineRun.current = { id: activeSessionId, running };
-    if (engineOn && last.id === activeSessionId && last.running && !running) reloadEngineSession();
-  }, [engineOn, activeSessionId, running, reloadEngineSession]);
+    if (last.id === activeSessionId && last.running && !running) reloadEngineSession();
+  }, [activeSessionId, running, reloadEngineSession]);
   /** 工作空间列表里实际显示的会话（已置顶的在「置顶」里） */
   const listed = useMemo(() => excludeHidden(excludePinned(sessions, pins)), [sessions, pins]);
   const selId = sel?.id ?? null;
@@ -1769,7 +1767,7 @@ export function MainApp() {
     window.addEventListener(NETWORK_OPEN_EVENT, open);
     return () => window.removeEventListener(NETWORK_OPEN_EVENT, open);
   }, []);
-  // 引擎打不开时的「查看运行位置」：露出右侧栏，再由「新功能」小节自己展开并滚到位
+  // 引擎打不开时的「查看运行位置」：露出右侧栏，再由「运行设置」小节自己展开并滚到位
   const [placementLocate, setPlacementLocate] = useState(false);
   const placementLocated = useCallback(() => setPlacementLocate(false), []);
   useEffect(() => {
@@ -3154,14 +3152,14 @@ export function MainApp() {
     () => toolDraft.overlayContext(liveContext),
     [toolDraft.overlayContext, liveContext],
   );
-  // 上下文面板里的新功能开关与新引擎内容；用 useMemo 保持引用，面板才能跳过无关重渲染
-  const { features, error: featureError, busy: featureBusy, save: saveFeature, reload: reloadFeatures } = featureControl;
+  // 上下文面板里的运行设置与引擎内容；用 useMemo 保持引用，面板才能跳过无关重渲染
+  const { settings: featureSettings, error: featureError, busy: featureBusy, save: saveFeature, reload: reloadFeatures } = featureControl;
   const featureSection = useMemo(
-    () => (features || featureError) && (
-      <FeatureSection features={features} error={featureError} busy={featureBusy} save={saveFeature} reload={reloadFeatures}
+    () => (featureSettings || featureError) && (
+      <FeatureSection settings={featureSettings} error={featureError} busy={featureBusy} save={saveFeature} reload={reloadFeatures}
         locate={placementLocate} onLocated={placementLocated} />
     ) || undefined,
-    [features, featureError, featureBusy, saveFeature, reloadFeatures, placementLocate, placementLocated],
+    [featureSettings, featureError, featureBusy, saveFeature, reloadFeatures, placementLocate, placementLocated],
   );
   const networkSection = useMemo(
     () => <NetworkSection onOpen={openNetwork} />,
@@ -3171,11 +3169,11 @@ export function MainApp() {
   // 旧快照已列出 MCP 时不重复列
   const showEngineMcp = !!overlayUsage && !overlayUsage.mcpServers?.some((s) => s.name !== COSYEE_MCP_SERVER);
   const enginePanel = useMemo(
-    () => (engineOn && activeSessionId ? (
+    () => (activeSessionId ? (
       <EngineSessionPanel key={activeSessionId} showMcp={showEngineMcp} refreshKey={mcpRefreshKey}
         session={{ data: engineView, error: engineError, missing: engineMissing, reload: reloadEngineSession }} />
     ) : undefined),
-    [engineOn, activeSessionId, showEngineMcp, mcpRefreshKey, engineView, engineError, engineMissing, reloadEngineSession],
+    [activeSessionId, showEngineMcp, mcpRefreshKey, engineView, engineError, engineMissing, reloadEngineSession],
   );
   const engineDefaults = engineCatalog?.find((item) => item.type === engine)?.capabilities ?? engineView?.capabilities;
   const onResourcesSaved = useCallback(() => {
@@ -3183,10 +3181,10 @@ export function MainApp() {
     if (activeSessionId) touchMcp(activeSessionId);
   }, [reloadEngineSession, touchMcp, activeSessionId]);
   const resourcePanel = useMemo(
-    () => (engineOn && engineDefaults && (engineView || !engineLoading) ? (
+    () => (engineDefaults && (engineView || !engineLoading) ? (
       <EngineResources key={sel?.id} type={engine} defaultCwd={cwd ?? undefined} capabilities={engineDefaults} view={engineView} onSaved={onResourcesSaved} />
     ) : undefined),
-    [engineOn, engineDefaults, engineView, engineLoading, sel?.id, engine, cwd, onResourcesSaved],
+    [engineDefaults, engineView, engineLoading, sel?.id, engine, cwd, onResourcesSaved],
   );
   const onCommitToolDraft = useCallback((apply: 'new' | 'live' | 'session') => {
     void toolDraft.commit(apply).catch(() => {});

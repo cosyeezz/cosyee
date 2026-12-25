@@ -36,9 +36,6 @@ vi.mock('./vm.js', async original => {
 
 const target = wslTestTarget();
 const enabled = target !== null;
-const codexVersion = '0.179.0';
-const piVersion = '1.11.0';
-const setting = `wsl2:${codexVersion}:${piVersion}`;
 
 async function jsonFetch(url: string, init?: RequestInit) {
   const response = await fetch(url, init);
@@ -80,7 +77,7 @@ it.runIf(enabled)('经产品代理链路从系统代理下载三项资产并完�
   for (const [key, value] of Object.entries({
     COSYEE_HOME: dirs.home, HOME: dirs.user, USERPROFILE: dirs.user, APPDATA: dirs.appdata,
     LOCALAPPDATA: dirs.localappdata, TEMP: dirs.temp, TMP: dirs.temp, CLAUDE_CONFIG_DIR: dirs.claude,
-    COSYEE_ENGINE_V2: setting, COSYEE_NO_PRICING_FETCH: '1', COSYEE_NO_UPSTREAM_FETCH: '1',
+    COSYEE_NO_PRICING_FETCH: '1', COSYEE_NO_UPSTREAM_FETCH: '1',
   })) vi.stubEnv(key, value);
   box.name = target!.name;
   box.disk = target!.disk;
@@ -88,6 +85,7 @@ it.runIf(enabled)('经产品代理链路从系统代理下载三项资产并完�
   expect(fs.existsSync(box.disk)).toBe(false);
 
   const stateFile = path.join(dirs.home, 'state.json');
+  fs.writeFileSync(stateFile, JSON.stringify({ features: { placement: 'wsl2' } }));
   srv = await startServer({ port: 0, webDist: null, stateFile });
   const base = `http://127.0.0.1:${srv.port}`;
   expect(box.requested.length).toBe(1);

@@ -280,7 +280,7 @@ const SIM_ANSWER =
 
 type StopPreset = 'none' | 'waiting' | 'rate_limit' | 'rate_limit_switch' | 'rate_limit_handoff' | 'quota_stopped' | 'retrying' | 'reconnected' | 'undelivered' | `setup_${SetupNeed}`;
 const SETUP_DEMO: Record<SetupNeed, [label: string, reason: string]> = {
-  engine: ['引擎打不开', '新引擎正被另一个 Cosyee 使用，请先关掉它再重启'],
+  engine: ['引擎打不开', '虚拟机与网络正被另一个 Cosyee 占用，请先关掉它，再重启这个 Cosyee'],
   account: ['账号停用', 'Codex 账号已停用，请启用或换一个账号'],
   login: ['没登录', 'Codex 账号还没有登录'],
   network: ['没选网络', '沙箱或网络出口不可用：请先为账号选择网络'],

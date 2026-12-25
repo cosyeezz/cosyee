@@ -45,15 +45,14 @@ export * from './engine/capabilities.ts';
 export * from './engine/topology.ts';
 export * from './engine/api.ts';
 
-export type FeatureId = 'engineV2' | 'usageV2' | 'observability';
+export type FeatureId = 'usageV2' | 'observability';
 export type EnginePlacement = 'direct' | 'wsl2';
 export interface FeatureState { saved: boolean; active: boolean; locked: boolean }
+/** 账号在哪里运行。saved 重启后采用，active 是当前进程的位置 */
+export interface PlacementState { saved: EnginePlacement; active: EnginePlacement; /** 这次不能运行的原因，直接给用户看 */ problem?: string }
 export interface FeatureSettings {
-  features: Record<FeatureId, FeatureState> & {
-    /** 新引擎运行位置；active 为 null 表示本次没有启用新引擎 */
-    engineV2: FeatureState & { placement: { saved: EnginePlacement; active: EnginePlacement | null; /** 这次不能运行的原因，直接给用户看 */ problem?: string } };
-  };
+  features: Record<FeatureId, FeatureState>;
+  placement: PlacementState;
 }
-/** placement 只用于 engineV2，不传时保留已保存的位置 */
-export interface FeatureUpdate { id: FeatureId; enabled: boolean; placement?: EnginePlacement }
+export type FeatureUpdate = { id: FeatureId; enabled: boolean } | { placement: EnginePlacement };
 export * from './engine/state.ts';

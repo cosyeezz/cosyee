@@ -28,7 +28,6 @@ const target = wslTestTarget();
 const enabled = target !== null;
 const codexVersion = '0.179.0';
 const piVersion = '1.11.0';
-const setting = `wsl2:${codexVersion}:${piVersion}`;
 const codexCfg = { model: 'fake-model', effort: 'low' as const };
 const piCfg = { model: 'cosyee-custom/fake-model', effort: 'none' as const };
 
@@ -140,10 +139,10 @@ afterEach(async () => {
   resetWslVmBox();
 });
 
-it.runIf(enabled)('启动不安装、特性锁定、未绑定出口拒绝且不创建虚拟机', async () => {
+it.runIf(enabled)('启动不安装、未绑定出口拒绝且不创建虚拟机', async () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'cosyee-vmchain-start-'));
   roots.push(root);
-  const dirs = setupEnv(root, { COSYEE_ENGINE_V2: setting });
+  const dirs = setupEnv(root);
   const cwd = dirs.project;
   box.name = target!.name;
   box.disk = target!.disk;
@@ -160,7 +159,7 @@ it.runIf(enabled)('启动不安装、特性锁定、未绑定出口拒绝且不�
 
   const feat = await jsonFetch(base + '/api/features');
   expect(feat.status).toBe(200);
-  expect(feat.body.features.engineV2).toMatchObject({ active: true, locked: true });
+  expect(feat.body.placement).toEqual({ saved: 'wsl2', active: 'wsl2' });
 
   const view = await jsonFetch(base + routes.view);
   expect(view.status).toBe(200);
@@ -196,7 +195,7 @@ it.runIf(enabled)('启动不安装、特性锁定、未绑定出口拒绝且不�
 it.runIf(enabled)('安装后 Codex/Pi 在虚拟机内首发、续发、取消、重启续发，停止无残留且复用虚拟机', async () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'cosyee-vmchain-e2e-'));
   roots.push(root);
-  const dirs = setupEnv(root, { COSYEE_ENGINE_V2: setting });
+  const dirs = setupEnv(root);
   const cwd = dirs.project;
   box.name = target!.name;
   box.disk = target!.disk;

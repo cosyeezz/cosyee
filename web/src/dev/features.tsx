@@ -1,5 +1,5 @@
-// 新功能与新引擎预览：?dev=features&view=<panel|capabilities|usage|health>&case=<normal|empty|loading|error|off>（&h=<px> 面板高度，&placement=wsl2 运行位置选虚拟机，&problem=<文字> 这次不能运行的原因）
-// 全部用合成数据拦截请求，不连服务端。off：三个功能都没开启，只剩开关本身。
+// 运行设置与引擎预览：?dev=features&view=<panel|capabilities|usage|health>&case=<normal|empty|loading|error|off>（&h=<px> 面板高度，&placement=wsl2 已保存为虚拟机，&active=wsl2 当前在虚拟机，&problem=<文字> 这次不能运行的原因）
+// 全部用合成数据拦截请求，不连服务端。off：两个功能都没开启。
 import { useMemo, useState } from 'react';
 import {
   REQUIRED_CAPS,
@@ -7,7 +7,7 @@ import {
   type EngineSkillInfo, type EngineToolInfo,
 } from '@cosyee/shared';
 import type { EngineId } from '../core/api';
-import { useFeatures, type EnginePlacement, type FeatureId, type FeatureMap } from '../core/features';
+import { useFeatures, type FeatureSettings, type FeatureUpdate } from '../core/features';
 import { EngineResources, EngineSessionPanel } from '../engine/EngineSessionPanel';
 import { useEngineCatalog, useEngineSession } from '../engine/queries';
 import { mockContextUsage, mockWorkspaces } from '../mock/shell';
@@ -22,7 +22,7 @@ import { UsageView } from '../usageService/UsageView';
 import { demoAccount, synthetic } from '../usageService/synthetic';
 
 const VIEWS = [
-  { value: 'panel', label: '开关与引擎' }, { value: 'capabilities', label: '能力管理' },
+  { value: 'panel', label: '运行设置与引擎' }, { value: 'capabilities', label: '能力管理' },
   { value: 'usage', label: '新用量' }, { value: 'health', label: '系统健康' },
 ] as const;
 const CASES = [
@@ -39,14 +39,14 @@ const view: View = pick(VIEWS, 'view');
 const scene: Case = pick(CASES, 'case');
 const now = Date.now();
 
-let features: FeatureMap = {
-  engineV2: { saved: true, active: scene !== 'off', locked: false,
-    placement: { saved: query.get('placement') === 'wsl2' ? 'wsl2' : 'direct', active: scene === 'off' ? null : 'direct',
-      ...(query.get('problem') ? { problem: query.get('problem')! } : {}) } },
-  usageV2: { saved: scene !== 'off', active: false, locked: false },
-  observability: { saved: scene !== 'off', active: scene !== 'off', locked: scene !== 'off' },
+const place = (key: string) => (query.get(key) === 'wsl2' ? 'wsl2' : 'direct');
+let settings: FeatureSettings = {
+  features: {
+    usageV2: { saved: scene !== 'off', active: false, locked: false },
+    observability: { saved: scene !== 'off', active: scene !== 'off', locked: scene !== 'off' },
+  },
+  placement: { saved: place('placement'), active: place('active'), ...(query.get('problem') ? { problem: query.get('problem')! } : {}) },
 };
-if (scene === 'off') features.engineV2.saved = false;
 
 const capabilities = [
   ...REQUIRED_CAPS.map((id) => ({ id, version: 1 })),
@@ -201,13 +201,13 @@ function healthAction(action: { op: string; id?: string }) {
 const list = <T,>(items: T[]) => (none ? [] : items);
 function answer(path: string, body: Record<string, unknown>): unknown {
   if (path === '/api/features') {
-    const id = body.id as FeatureId | undefined;
-    if (id) {
-      const { placement } = features[id];
-      const saved = body.placement as EnginePlacement | undefined;
-      features = { ...features, [id]: { ...features[id], saved: body.enabled === true, placement: placement && saved ? { ...placement, saved } : placement } };
+    const update = body as unknown as FeatureUpdate;
+    if ('placement' in update) settings = { ...settings, placement: { ...settings.placement, saved: update.placement } };
+    else if (update.id) {
+      const { features } = settings;
+      settings = { ...settings, features: { ...features, [update.id]: { ...features[update.id], saved: update.enabled } } };
     }
-    return { features };
+    return settings;
   }
   if (path === '/api/engines') return engines;
   if (path.startsWith('/api/engine/sessions/')) return session;

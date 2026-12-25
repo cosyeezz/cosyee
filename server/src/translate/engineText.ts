@@ -3,7 +3,8 @@ import { createEngineRunnerFactory, type EngineRunnerFactoryOptions } from '../e
 import { StaleTranslateAccountError, type TextRouteStep, type TranslateRunner, type TranslateRunnerFactory } from './engine.js';
 
 export type EngineTextOptions = Required<Pick<EngineRunnerFactoryOptions, 'cwd' | 'executionGeneration' | 'accountKind'>> & {
-  cliInstalled(backend: DelegateBackendId): boolean;
+  /** undefined 表示还不确定，由引擎启动时判断 */
+  cliInstalled(backend: DelegateBackendId): boolean | undefined;
   registry(): EngineRunnerFactoryOptions['registry'] | undefined;
   candidates(route: TextRouteStep): readonly string[];
 };
@@ -38,7 +39,7 @@ function reusableSlot(first: TranslateRunner, backend: DelegateBackendId, next: 
   };
 }
 
-/** 待接线。装配早于引擎启动，不能提前读取注册中心。 */
+/** 装配早于引擎启动，不能提前读取注册中心。 */
 export function createEngineTextFactory(deps: EngineTextOptions, pin?: string): TranslateRunnerFactory {
   return { create(route, options) {
     if (!isDelegateBackendId(route.backend)) throw new Error('不支持的文本引擎');

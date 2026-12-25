@@ -158,14 +158,11 @@ import { delegateQuota } from './delegate/quota.js';
 import { setDelegatePluginDir } from './delegate/jobs.js';
 import { TAILSCALE_MODE, connectionAllowed, isLoopbackAddr, listenAddress, originAllowed, requestAuthorized } from './security.js';
 import { Sessions } from './sessions.js';
-import { AcpTranslatePools, translateFlavor, type AcpTranslateDeps } from './translate/acpRunner.js';
+import { createEngineTextFactory } from './translate/engineText.js';
 import { runAuxiliaryText } from './translate/auxiliaryText.js';
 import { cleanSessionTitle, TITLE_SYSTEM_PROMPT } from './claude/autotitle.js';
-import { createClaudeRunner } from './translate/claudeRunner.js';
-import { createCodexRunner } from './translate/codexRunner.js';
-import { StaleTranslateAccountError, TranslateEngine } from './translate/engine.js';
-import { createPiRunner } from './translate/piRunner.js';
-import { fallbackKind, routeFactory, TranslateService, type TranslateServiceOptions } from './translate/service.js';
+import { TranslateEngine } from './translate/engine.js';
+import { fallbackKind, TranslateService, type TranslateServiceOptions } from './translate/service.js';
 import { TranslationStore } from './translate/store.js';
 import { cachePointToRequest, emitLedgerRequest } from './ledger/collect/common.js';
 import { resolvePiInfo } from './delegate/pi.js';
@@ -193,7 +190,7 @@ import { setUserAssetsRoot, syncStartupAssets } from './evolve/userAssets.js';
 import { setWorkspaceSource } from './evolve/roots.js';
 import { EvolveService } from './evolve/service.js';
 import { createClaudeOneShot, type OneShotModelFn, type ClaudeOneShotDeps } from './evolve/triggerEval.js';
-import { createEngineRunnerFactory, runVmAccountTest, type TranslateRunnerFactory, type TextRouteStep, type VmAccountTestDeps } from './engine/host/oneshotRunner.js';
+import { createEngineRunnerFactory, runVmAccountTest, type VmAccountTestDeps } from './engine/host/oneshotRunner.js';
 import { createScheduledAgent } from './engine/host/automation.js';
 import { createLegacySessionPort } from './engine/host/legacySession.js';
 import { createLegacyAgent } from './scheduler/legacySession.js';
@@ -344,13 +341,9 @@ const HEARTBEAT_MS = 30_000;
 export async function startServer(opts: StartOptions = {}): Promise<RunningServer> {
   const bindHost = opts.host ?? process.env.COSYEE_HOST ?? '127.0.0.1';
   if (bindHost !== TAILSCALE_MODE && !net.isIPv4(bindHost)) throw new Error(`监听地址必须是 IPv4 地址或 tailscale: ${bindHost}`);
-  const setting = process.env.COSYEE_ENGINE_V2;
-  if (setting !== undefined && opts.enginePlacement) throw new Error('不能同时配置两套引擎执行环境');
-  if (setting === 'off') console.warn('[engine-v2] 本次启动已关闭新引擎，会话走本机网络，不经过账号绑定的出口');
   let opened: import('./engine/host/processPlacement.js').OpenedPlacement | undefined;
   const store = new StateStore(opts.stateFile);
-  const features = bootFeatures(store, opts);
-  const mode = opts.enginePlacement ? null : features.engineV2.placement.active;
+  const settings = bootFeatures(store, opts);
   let topology: import('./egress/topology.js').TopologyService | undefined;
   const sources: Pick<import('./egress/topology.js').TopologyOptions, 'accounts' | 'browsers' | 'push'> = { accounts: async () => [],
     browsers: { list: async () => [], byProfiles: async () => [], stop: async () => {}, onChange: () => () => {} } };
@@ -364,22 +357,22 @@ export async function startServer(opts: StartOptions = {}): Promise<RunningServe
       list: () => sources.browsers.list(), byProfiles: ids => sources.browsers.byProfiles(ids),
       stop: id => sources.browsers.stop(id), onChange: () => () => {},
     };
-    if (mode) {
-      opened = await openPlacementOrBlocked(home, mode, { accounts, browsers, push: msg => sources.push?.(msg) });
+    if (!opts.enginePlacement) {
+      opened = await openPlacementOrBlocked(home, settings.placement.active, { accounts, browsers, push: msg => sources.push?.(msg) });
       topology = opened.placement.topology;
       if (opened.problem) {
-        features.engineV2.placement.problem = opened.problem;
+        settings.placement.problem = opened.problem;
         console.warn(`[engine-v2] 这次不能运行，界面照常打开：${opened.problem}`);
       }
     } else {
-      // 未启用时只供查看：不推送，避免账号变化触发虚拟机查询；配置损坏也不影响启动。
+      // 测试注入了自己的执行环境，这里只供查看。
       topology = await openProcessTopology(home, { accounts, browsers }).then(x => x.topology, () => {
         console.warn('[topology] 虚拟机与网络配置无法读取，本次不可查看');
         return undefined;
       });
     }
     await store.load();
-    return await assembleServer(opts, bindHost, store, features, cleanup => { rollback = cleanup; }, topology, sources, opened);
+    return await assembleServer(opts, bindHost, store, settings, cleanup => { rollback = cleanup; }, topology, sources, opened);
   } catch (error) {
     try { await rollback(); } catch { console.error('[accounts] 启动失败后清理异常'); }
     if (opened) await opened.placement.close();
@@ -390,16 +383,18 @@ export async function startServer(opts: StartOptions = {}): Promise<RunningServe
 
 async function assembleServer(
   opts: StartOptions, bindHost: string, store: StateStore,
-  features: ReturnType<typeof bootFeatures>,
+  settings: ReturnType<typeof bootFeatures>,
   onStartupFailure: (cleanup: () => void | Promise<void>) => void,
   topology: import('./egress/topology.js').TopologyService | undefined,
   topologySources: Pick<import('./egress/topology.js').TopologyOptions, 'accounts' | 'browsers' | 'push'>,
   opened?: import('./engine/host/processPlacement.js').OpenedPlacement,
 ): Promise<RunningServer> {
+  const { features } = settings;
   const owned = opened?.placement;
+  const placement = owned ?? opts.enginePlacement!;
   // 看保存的运行位置，不看虚拟机是否打开：打不开时账号仍用隔离目录，不读本机登录。
   const vmMode = opened?.mode === 'wsl2';
-  const accountBindings = (owned ?? opts.enginePlacement)?.routing.bindings;
+  const accountBindings = placement.routing.bindings;
   const hostGate = createHostGate(accountBindings);
   const canRun = createCanRun(accountBindings);
   const hostBlocked = (type: string) => (id: string) => hostGate(type, id);
@@ -544,8 +539,6 @@ async function assembleServer(
     const current = accountsOpen() && dshAccounts?.captureAccount(id);
     return () => accountsOpen() && !!current && current();
   };
-  const captureAcp: NonNullable<AcpTranslateDeps['captureAccount']> = (backend, id) =>
-    backend === 'agy' ? captureAgy(id) : backend === 'dsh' ? captureDsh(id) : captureExecution(backend, id);
   const agyGeneration = (id: string) => executionGeneration('agy', id);
   const codebuddyGeneration = (id: string) => executionGeneration('codebuddy', id);
   const codexGeneration = (id: string) => executionGeneration('codex', id);
@@ -595,19 +588,11 @@ async function assembleServer(
   });
   const onExitCodexPool = () => codexPool.dispose(true);
   process.once('exit', onExitCodexPool);
-  const textCodexPool = new CodexPool({
-    executionGeneration: codexGeneration,
-    captureAccount: captureCodex,
-    textOnly: true,
-    activeAccountId: () => codexAccounts?.activeId() ?? DEFAULT_ID,
-    onRateLimits: (id, raw) => { if (accountsOpen()) codexAccounts?.noteRateLimits(id, raw); },
-  });
   let codexBackend!: CodexBackend;
   const codexCli = new CodexCli({
     pool: codexPool,
     onUpdated: () => {
       codexBackend.clearIncompatible();
-      textCodexBackend.clearIncompatible();
       notifyCodexChanged();
     },
     onChanged: () => { syncCli?.('codex'); notifyCodexChanged(); },
@@ -628,7 +613,6 @@ async function assembleServer(
     pool: codexPool,
     onChanged: () => { syncCodexProtocol?.(); notifyCodexChanged(); },
   });
-  const textCodexBackend = new CodexBackend({ ...codexBackendOptions, pool: textCodexPool });
   codexCli.prefetchVersion();
   const codebuddyPool = new AcpPool({
     flavor: codebuddyAcpFlavor,
@@ -805,7 +789,7 @@ async function assembleServer(
   const translationStore = new TranslationStore(dots.stateDir);
   sessions.setFlags({
     engineOf: (id) => engines.knownEngineId(id),
-    engineUsage: (id) => dual?.mainUsage(id),
+    engineUsage: (id) => dual.mainUsage(id),
     translationsOf: (id) => translationStore.read(id),
     translateUsageOf: (id) => translationStore.readUsage(id),
     isDeleted: (id) => trash.isDeleted(id),
@@ -1156,96 +1140,26 @@ async function assembleServer(
   };
   const translateCandidates = (r: { group: DelegateAccountGroup; model: string | null }) =>
     runnable(backendForGroup(r.group), accountCandidates(r.group, { model: r.model, deps: routeDeps }));
-  const claudeOneShotDeps = {
-    executionGeneration: (id: string) => executionGeneration('claude', id),
-    spawn: spawnSubagent,
-    claudePath: () => (opts.claudePath !== undefined ? opts.claudePath : findClaude()),
-    candidates: translateCandidates,
-    prepare: (id: string) => routesReady() && accounts ? accounts.prepareSubagent(id) : null,
-    apiConfigFor: resolveApi,
-    finish: (id: string) => { if (accountsOpen()) accounts?.syncSubagentBack(id); },
-    cwd: translateCwd,
-  };
   const textAccountKind: NonNullable<TranslateServiceOptions['accountKind']> = (backend, id) =>
     backend === 'codex' ? codexAccounts?.accountKind(id) : backend === 'pi' ? piAccounts?.accountKind(id) : undefined;
-  // 工厂建立时账号服务尚未就绪；首次实际调用才取得注册中心。选定后不回退，避免重复执行。
-  const engineText = (legacy: TranslateRunnerFactory, pin?: string): TranslateRunnerFactory => {
-    let next: TranslateRunnerFactory | undefined;
-    return { create(route, options) {
-      if (!dual || !isDelegateBackendId(route.backend)) return legacy.create(route, options);
-      next ??= createEngineRunnerFactory({
-        registry: dual.local.registry, cwd: translateCwd,
-        candidates: r => {
-          const ids = translateCandidates(r as TextRouteStep);
-          return pin === undefined ? ids : ids.filter(id => id === pin);
-        },
-        executionGeneration: (backend, id) => executionGeneration(backend as DelegateBackendId, id),
-        cliInstalled: b => b === 'claude' ? (vmMode || !!claudeOneShotDeps.claudePath())
-          : b === 'codex' ? !!resolveCodexInfo() : b === 'pi' ? !!resolvePiInfo() : undefined,
-        accountKind: (b, id) => isDelegateBackendId(b) ? textAccountKind(b, id) : undefined,
-      });
-      return next.create(route, options);
-    } };
-  };
+  /** 翻译、标题、邮件等文本任务。指定 pin 时只用这个账号 */
+  const textFactory = (pin?: string) => createEngineTextFactory({
+    registry: () => dual.local.registry, cwd: translateCwd, candidates: translateCandidates,
+    executionGeneration: (backend, id) => executionGeneration(backend as DelegateBackendId, id),
+    cliInstalled: b => b === 'claude' ? vmMode || !!(opts.claudePath !== undefined ? opts.claudePath : findClaude())
+      : b === 'codex' ? !!resolveCodexInfo() : b === 'pi' ? !!resolvePiInfo() : undefined,
+    accountKind: (b, id) => isDelegateBackendId(b) ? textAccountKind(b, id) : undefined,
+  }, pin);
   const claudeText = { candidates: translateCandidates,
-    factory: engineText({ create: (route, o) => createClaudeRunner(claudeOneShotDeps, route, o) }),
+    factory: textFactory(),
   } satisfies ClaudeOneShotDeps;
   conflictScan = createClaudeOneShot(claudeText, 'sonnet', 120_000);
   oneShotModel = createClaudeOneShot(claudeText, 'haiku');
-  const acpTextDeps: AcpTranslateDeps = {
-    captureAccount: captureAcp,
-    executionGeneration,
-    bin: (b) => translateFlavor(b).resolveBin?.() ?? null,
-    candidates: translateCandidates,
-    accountFor: (b, id) =>
-      (b === 'agy' ? agyAccounts?.accountFor(id) : b === 'codebuddy' ? codebuddyAccounts?.accountFor(id) : b === 'dsh' ? dshAccounts?.accountFor(id) : kirocliAccounts.accountFor(id)) ?? null,
-    cwd: translateCwd,
-  };
-  const acpTranslate = new AcpTranslatePools(acpTextDeps);
-  const acpMail = new AcpTranslatePools({ ...acpTextDeps, purpose: 'mail' });
-  const acpTitle = new AcpTranslatePools({ ...acpTextDeps, purpose: 'title' });
-  const onExitTranslatePools = () => {
-    acpTranslate.dispose();
-    acpMail.dispose();
-    acpTitle.dispose();
-    textCodexPool.dispose(true);
-  };
-  process.once('exit', onExitTranslatePools);
-  const makeTextFactory = (acpPools: AcpTranslatePools, pin?: string) => {
-    const candidates = pin === undefined ? translateCandidates : (route: Parameters<typeof translateCandidates>[0]) =>
-      translateCandidates(route).filter(id => id === pin);
-    const createAcpRunner = (...args: Parameters<AcpTranslatePools['create']>) => acpPools.create(...args);
-    return engineText(routeFactory({
-      claude: (route, o) => createClaudeRunner(pin === undefined ? claudeOneShotDeps : {...claudeOneShotDeps, candidates}, route, o),
-      pi: (route, o) => {
-        const runner = createPiRunner({
-          info: () => resolvePiInfo(), candidates, cwd: translateCwd,
-          accountFor: id => piAccounts?.accountFor(id) ?? null,
-          executionGeneration: id => executionGeneration('pi', id),
-        }, route, o);
-        try {
-          if (!runner.accountId || runner.accountGeneration === undefined) throw new StaleTranslateAccountError();
-          const done = trackPi(runner.accountId, runner.accountGeneration, 'run');
-          void runner.exited.then(done, done);
-          return runner;
-        } catch (error) {
-          runner.dispose();
-          throw error;
-        }
-      },
-      codex: (route, o) => createCodexRunner({ backend: () => textCodexBackend, candidates: translateCandidates,
-        executionGeneration: codexGeneration, cwd: translateCwd }, route, o),
-      agy: createAcpRunner,
-      codebuddy: createAcpRunner,
-      dsh: createAcpRunner,
-      kirocli: createAcpRunner,
-    }), pin);
-  };
   const accountKind: UsageLedgerOptions['accountKind'] = ({ type, accountId: id }) => ledgerAccountKind(type, id, {
     claude: accounts, codex: codexAccounts, pi: piAccounts, known: (engine, account) => !!executionTarget(engine, account),
   });
   const translateEngine = new TranslateEngine({
-    factory: makeTextFactory(acpTranslate),
+    factory: textFactory(),
     onState: (state) => broadcastGlobal({ t: 'translate.state', state }),
     // 翻译失败认出额度用尽：记进委派共用的额度记忆（选号排到最后），换下一个账号重试
     quota: delegateQuota,
@@ -1258,7 +1172,7 @@ async function assembleServer(
     sessionExists: async (id, cwd) => !!(await sessions.locate(id, cwd)),
     accountKind: textAccountKind,
   });
-  const titleTextFactory = makeTextFactory(acpTitle);
+  const titleTextFactory = textFactory();
   const rebuild = new RebuildOrchestrator({
     sourceRepo,
     stateDir: dots.stateDir,
@@ -1286,7 +1200,6 @@ async function assembleServer(
   }));
   // 不能从本机联网的账号改由引擎取模型，在它自己的位置运行
   const engineModels = async (type: string, accountId: string) => {
-    if (!dual) return [];
     const list = await (await dual.local.registry.get(type)).models({ account: { machine: 'local', type, accountId } });
     return list.map(m => ({
       id: m.id, name: m.label || m.id,
@@ -1299,7 +1212,6 @@ async function assembleServer(
   };
   let stopDelegateWatch: (() => void) | undefined;
   let automationFrames: ReturnType<typeof createGlobalNotifier> | undefined;
-  const placement = owned ?? opts.enginePlacement;
   topologySources.push = msg => broadcastGlobal(msg);
   topologySources.accounts = async () => {
     if (!accountsOpen()) return [];
@@ -1354,25 +1266,23 @@ async function assembleServer(
     listeners.add(cb);
     return () => { listeners.delete(cb); };
   };
-  const localPi = placement?.piGuest
+  const localPi = placement.piGuest
     ? piPlacement(placement.routing.machine, () => accountsOpen() ? piAccounts : null, placement.piGuest)
     : undefined;
-  // 未配置执行环境时不创建新引擎宿主：Claude、Codex、Pi 都走原执行器。
-  // 只有新引擎会话会截短大结果。旧执行器不接。
-  const toolResults = placement ? new ToolResults({
+  const toolResults = new ToolResults({
     dataHome: opts.stateFile ? path.dirname(opts.stateFile) : cosyeeHome(), scheduler,
     describe: id => {
-      const row = dual?.record(id);
+      const row = dual.record(id);
       return row && { engine: row.account.type, model: row.model };
     },
-    parentOf: id => dual?.record(id)?.parent?.sessionId,
-  }) : undefined;
+    parentOf: id => dual.record(id)?.parent?.sessionId,
+  });
   // 账本晚于引擎宿主打开，所以延后读取。
   let engineUsage: RegistryOptions['onEvent'];
   const engineDatabase = path.join(sessionHome, 'engine-v2.sqlite');
-  const dual: DualApplication | undefined = placement ? new DualApplication(() => {
+  const dual: DualApplication = new DualApplication(() => {
     if (!accountsOpen() || !accounts || !codexAccounts) throw new Error('本机账号服务尚未就绪');
-    const guests = placement && 'claudeGuest' in placement ? placement : undefined;
+    const guests = 'claudeGuest' in placement ? placement : undefined;
     const kiroGuest = guests?.kiroGuest;
     return { accounts, codexAccounts, phase3: opts.phase3, toolResults,
       onProcessesIdle: ref => { if (ref.type === 'claude') accounts?.onProcessesIdle(ref.accountId); },
@@ -1393,7 +1303,7 @@ async function assembleServer(
         const version = cliVersion?.match(/\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?/)?.[0];
         if (version) applyCli(type, true, version);
       },
-      onEvent: (id, event) => engineUsage?.(id, event), routing: placement?.routing, piAdapter: localPi?.piAdapter ?? placement?.piAdapter,
+      onEvent: (id, event) => engineUsage?.(id, event), routing: placement.routing, piAdapter: localPi?.piAdapter ?? placement.piAdapter,
       watchClaudeAccounts(cb) { claudeListeners.add(cb); return () => { claudeListeners.delete(cb); }; },
       watchCodexAccounts(cb) { codexListeners.add(cb); return () => { codexListeners.delete(cb); }; },
       agy: agyAccounts ? { accounts: agyAccounts, watch: watchAdapter('agy'), guest: guests?.agyGuest } : undefined,
@@ -1411,16 +1321,16 @@ async function assembleServer(
           });
         } },
       } : undefined,
-      piLaunch: localPi?.piLaunch ?? placement?.piLaunch,
-      codexGuest: placement?.codexGuest,
+      piLaunch: localPi?.piLaunch ?? placement.piLaunch,
+      codexGuest: placement.codexGuest,
       claudeGuest: guests?.claudeGuest,
       database: engineDatabase };
-  }, () => mainPlugins.directory(), engineDatabase) : undefined;
+  }, () => mainPlugins.directory(), engineDatabase);
   const keywordRoutes = new KeywordRoutes({
     auxiliary: () => store.getAuxiliaryConfig().title.route,
     accounts: () => subagentStateAccounts().accounts,
     generation: executionGeneration,
-    factory: account => makeTextFactory(acpTitle, account),
+    factory: account => textFactory(account),
     onUsage: (scope, target, point, meta) => {
       if (!point.id) return;
       const {backend, account} = target;
@@ -1442,7 +1352,7 @@ async function assembleServer(
   const manager = new Manager({
     capabilities,
     dual,
-    piV2: !!dual,
+    piV2: true,
     deferRecover: true,
     useAccount,
     claudeGeneration,
@@ -1469,7 +1379,7 @@ async function assembleServer(
     acpModels: engineModels,
     codexModels: async (accountId, refresh) => {
       const id = accountId || codexAccounts?.activeId();
-      if (dual && id && hostGate('codex', id)) return engineModels('codex', id);
+      if (id && hostGate('codex', id)) return engineModels('codex', id);
       const list = await codexBackend.models({ cwd: cosyeeHome(), accountId, refresh });
       return mapCodexModels(list);
     },
@@ -1484,7 +1394,7 @@ async function assembleServer(
     agyModels: async (id, refresh) => {
       const account = id ? agyAccounts?.accountFor(id) : agyAccounts?.activeAccount();
       if (vmMode) return account ? (await vmAgyModels(account.id)).map(m => ({ id: m.id, name: m.label, efforts: m.efforts })) : [];
-      if (dual && account && hostGate('agy', account.id)) return engineModels('agy', account.id);
+      if (account && hostGate('agy', account.id)) return engineModels('agy', account.id);
       const binPath = resolveAgy();
       if (!account || !binPath) return [];
       if (refresh || !acpPool.cachedModels(binPath, account.id)) {
@@ -1501,7 +1411,7 @@ async function assembleServer(
     piModels: async (id, refresh) => {
       const acc = id ? piAccounts?.accountFor(id) : piAccounts?.active();
       if (!acc) return [];
-      if (dual && hostGate('pi', acc.id)) return engineModels('pi', acc.id);
+      if (hostGate('pi', acc.id)) return engineModels('pi', acc.id);
       const list = await piBackend.models({ cwd: cosyeeHome(), accountId: acc.id, refresh });
       return list.models.map(m => {
         const efforts = normalizePiEfforts(m.efforts);
@@ -1951,7 +1861,7 @@ async function assembleServer(
     return p;
   };
   const vmRunning = async () => (await owned?.vm.status().catch(() => null))?.state === 'running';
-  const vmBridge: (VmQuotaBridge & VmModelsBridge) | undefined = vmMode && placement && dual ? {
+  const vmBridge: (VmQuotaBridge & VmModelsBridge) | undefined = vmMode ? {
     namespaceOf: ref => placement.routing.bindings.namespaceOf(ref),
     egressInfo: ref => placement.routing.bindings.info(ref),
     vmRunning,
@@ -2098,13 +2008,11 @@ async function assembleServer(
     },
   };
   // 常驻占用以 Manager 的实际 runner（含替换中未退出的进程）为准。
-  const pools = (backend: 'agy' | 'codebuddy' | 'dsh' | 'kirocli', main: AcpPool) =>
-    [main, acpTranslate.pool(backend), acpMail.pool(backend), acpTitle.pool(backend)];
   const acpPools = {
-    agy: pools('agy', acpPool), codebuddy: pools('codebuddy', codebuddyPool),
-    dsh: pools('dsh', dshPool), claude: pools('kirocli', kirocliPool),
+    agy: [acpPool], codebuddy: [codebuddyPool],
+    dsh: [dshPool], claude: [kirocliPool],
   };
-  const codexPools = [codexPool, textCodexPool];
+  const codexPools = [codexPool];
   // 新引擎的委派进程不经过 spawnSubagent，与旧入口的进程相加；旧后端的进程两边都记，取较大者。
   // 虚拟机里的委派进程同样不经过连接池；本机模式的计数保持原样。
   const vmDelegate = (backend: 'agy' | 'kirocli') => {
@@ -2157,8 +2065,8 @@ async function assembleServer(
     end: vmBrowser ? vmBrowser.beginLogin(type, accountId, label, loginId, page) : async () => {},
   });
   const vmLoginReady = (type: string) => (id: string) =>
-    !!placement?.routing.bindings.namespaceOf({ machine: 'local', type, accountId: id });
-  const vmTestDeps: VmAccountTestDeps | undefined = vmMode && placement && dual ? {
+    !!placement.routing.bindings.namespaceOf({ machine: 'local', type, accountId: id });
+  const vmTestDeps: VmAccountTestDeps | undefined = vmMode ? {
     namespaceOf: ref => placement.routing.bindings.namespaceOf(ref),
     vmRunning,
     factory: accountId => createEngineRunnerFactory({
@@ -2176,8 +2084,8 @@ async function assembleServer(
     isolated: vmMode,
     vmLogin: vmMode ? {
       ready: vmLoginReady('claude'),
-      start: (id, signal) => dual!.local.claudeLogin.start(id, signal),
-      profile: id => dual!.local.claudeLogin.profile(id),
+      start: (id, signal) => dual.local.claudeLogin.start(id, signal),
+      profile: id => dual.local.claudeLogin.profile(id),
       page: vmLoginPage('claude'),
     } : undefined,
     vmTestAccount: vmTestDeps && (o => runVmAccountTest(vmTestDeps, { ...o, type: 'claude' })),
@@ -2286,7 +2194,7 @@ async function assembleServer(
     vm: vmMode ? {
       ready: vmLoginReady('kirocli'),
       start: async (id, signal, args) => {
-        if (!dual?.local.kiroLogin) throw new HttpError(409, '虚拟机不可用，无法登录');
+        if (!dual.local.kiroLogin) throw new HttpError(409, '虚拟机不可用，无法登录');
         return dual.local.kiroLogin(id, args, signal);
       },
       page: vmLoginPage('kirocli'),
@@ -2332,7 +2240,7 @@ async function assembleServer(
     vmLogin: vmMode ? {
       ready: vmLoginReady('agy'),
       start: async (id, signal) => {
-        if (!dual?.local.agyLogin) throw new HttpError(409, '虚拟机不可用，无法登录');
+        if (!dual.local.agyLogin) throw new HttpError(409, '虚拟机不可用，无法登录');
         return dual.local.agyLogin(id, signal);
       },
       page: vmLoginPage('agy'),
@@ -2465,11 +2373,11 @@ async function assembleServer(
     imageRoute: () => accountCandidates('pi', { model: null, deps: routeDeps }).length
       ? { route: { backend: 'pi', group: 'pi', model: null, effort: null } }
       : { route: null, reason: '没有可用的 Pi 账号（未安装或未登录）' },
-    claudeDeps: claudeText, factory: makeTextFactory(acpMail), quota: delegateQuota,
+    claudeDeps: claudeText, factory: textFactory(), quota: delegateQuota,
   });
   const tabs = new TabsService(dataHome(), vault, new TabsAi({
     getConfig: kind => vault.getSettings().ai[kind],
-    claudeDeps: claudeText, factory: makeTextFactory(acpMail), quota: delegateQuota,
+    claudeDeps: claudeText, factory: textFactory(), quota: delegateQuota,
   }), async text => {
     const sessionId = randomUUID();
     const cwd = defaultCollabWorkspace();
@@ -2491,8 +2399,8 @@ async function assembleServer(
   const scheduleService = new ScheduleService({
     db: scheduleDb, engine: scheduler, vault, workspaces, ...legacyAgent,
     peers: collabPeers, mailbox: scheduleMailbox(collabMailbox),
-    notice: dual && scheduleNotice(() => dual.local, manager),
-    runAgent: dual && ((payload, run) => (scheduled ??= createScheduledAgent({
+    notice: scheduleNotice(() => dual.local, manager),
+    runAgent: ((payload, run) => (scheduled ??= createScheduledAgent({
       engine: { registry: dual.local.registry, toolkitCommand: legacyAgent.toolkitCommand },
       supports: isDelegateBackendId,
       owns: id => dual.local.store.get(id)?.kind === 'automation',
@@ -2517,7 +2425,7 @@ async function assembleServer(
     getSettings: () => store.getMailSettings(),
     setSettings: (patch) => store.setMailSettings(patch),
     aiDeps: claudeText,
-    aiFactory: makeTextFactory(acpMail),
+    aiFactory: textFactory(),
     aiQuota: delegateQuota,
     aiAccountKind: textAccountKind,
     onSynced: (accountId, added) => broadcastGlobal({ t: 'mail.synced', accountId, added }),
@@ -2617,7 +2525,6 @@ async function assembleServer(
     if (!accountsOpen()) return;
     if (id === 'codex') {
       codexBackend.clearIncompatible();
-      textCodexBackend.clearIncompatible();
     }
     if (id === 'dsh') dshNodeReason = null;
     syncCli?.(id, true);
@@ -2729,7 +2636,7 @@ async function assembleServer(
     await books.stop();
   };
   setLedgerSink(books.sink);
-  if (dual && books.engine) {
+  if (books.engine) {
     engineUsage = books.engine({
       registry: () => dual.local.registry,
       accountKind,
@@ -2867,9 +2774,6 @@ async function assembleServer(
       return;
     }
     ({ agy: acpPool, codebuddy: codebuddyPool, dsh: dshPool, kirocli: kirocliPool })[id].retireAll();
-    acpTranslate.retire(id);
-    acpMail.retire(id);
-    acpTitle.retire(id);
   };
   const unsubscribeBackendProxy = onProxyRuntimeChange((next, prev) => {
     for (const id of new Set([...next.directBackends, ...prev.directBackends])) {
@@ -2903,7 +2807,6 @@ async function assembleServer(
         if (id !== 'claude') retireBackend(id);
         if (id === 'codex') {
           codexBackend.clearIncompatible();
-          textCodexBackend.clearIncompatible();
         }
         syncCli?.(id, true);
       }
@@ -3016,24 +2919,8 @@ async function assembleServer(
   });
   let observability: ObservabilityHost | undefined;
   const handler = createHandler({
-    features: featureApi(store, features, {
-      home: sessionHome,
-      resolveMemberLabels: async () => {
-        const map = new Map<string, string>();
-        const [accts, profiles] = await Promise.all([
-          topologySources.accounts().catch(() => []),
-          topologySources.browsers.list().catch(() => []),
-        ]);
-        for (const a of accts) {
-          map.set(`account:${a.ref.type}:${a.ref.accountId}`, a.label);
-        }
-        for (const p of profiles) {
-          map.set(`browser:${p.profileId}`, p.label);
-        }
-        return map;
-      },
-    }),
-    engineApi: dual ? {
+    features: featureApi(store, settings),
+    engineApi: {
       get registry() { return dual.local.registry; },
       updated: (info, result) => manager.syncEngineConfigured(info, result),
       ownsChat(id, machine) {
@@ -3046,13 +2933,13 @@ async function assembleServer(
         pluginDir: () => path.join(dataHome(), 'claude-plugin'),
         disabledTools: () => toolProfiles.current().profile.disabledTools,
         skillOverrides: () => store.state.skillOverrides,
-        recall: !!toolResults,
+        recall: true,
         // 只读保存的设置。activeId() 会回退到其他可用账号，不能用在这里。
         claudeAccount: () => accountsOpen() && accounts ? configuredClaudeAccount(store.state.accounts.active, {
           dirFor: id => accounts!.dirFor(id), disabled: id => store.isAccountDisabled('claude', id),
         }) : undefined,
       }),
-    } : undefined,
+    },
     get observability() { return observability; },
     scheduler: scheduleService,
     sessionActivity,
@@ -3438,8 +3325,7 @@ async function assembleServer(
       manager.recoverInterruptedDelegates();
     };
     // 引擎打不开时先不恢复旧会话，等它可用后补上。
-    if (dual) dual.whenReady(() => queueMicrotask(recover));
-    else recover();
+    dual.whenReady(() => queueMicrotask(recover));
     pricing.start?.();
     components.start();
     vaultSnapshots.start();
@@ -3485,7 +3371,7 @@ async function assembleServer(
       catch (error) { engineFailures.push(error); }
       automationFrames?.dispose();
       stopDelegateWatch?.();
-      try { await dual?.dispose(); }
+      try { await dual.dispose(); }
       catch (error) { engineFailures.push(error); }
       await delegateRecord.close();
       toolResults?.close();
@@ -3563,14 +3449,10 @@ async function assembleServer(
       process.off('exit', onExitKirocliPool);
       kirocliPool.dispose();
       translate.dispose();
-      process.off('exit', onExitTranslatePools);
-      acpTranslate.dispose();
-      acpMail.dispose();
-      acpTitle.dispose();
       let closeTimer: NodeJS.Timeout | undefined;
       try {
         await Promise.race([
-          Promise.all([probesClosed, codexClosed, textCodexPool.close()]),
+          Promise.all([probesClosed, codexClosed]),
           new Promise<never>((_, reject) => {
             closeTimer = setTimeout(() => reject(new Error('模型查询或 Codex 后台进程仍未退出')), 5000);
           }),

@@ -105,11 +105,11 @@ export interface ContextPanelProps {
     onOpen?: () => void;
     onToggle?: (enabled: boolean) => void | Promise<void>;
   };
-  /** 「新功能」小节，放在全局设置末尾；没有上下文数据时也显示 */
+  /** 「运行设置」小节，放在全局设置末尾；没有上下文数据时也显示 */
   featureSection?: ReactNode;
   /** 「虚拟机与网络」小节，放在全局设置最下方；没有上下文数据时也显示 */
   networkSection?: ReactNode;
-  /** 本会话的出口与能力（新引擎） */
+  /** 本会话的出口与能力 */
   enginePanel?: ReactNode;
   /** 引擎不支持旧工具管理时，用它替换「工具」小节的只读列表 */
   resourcePanel?: ReactNode;

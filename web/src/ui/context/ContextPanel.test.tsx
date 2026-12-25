@@ -1571,11 +1571,11 @@ describe('ContextPanel 工具/子代理生效方式（Part A）', () => {
   });
 });
 
-describe('ContextPanel 新引擎与新功能', () => {
+describe('ContextPanel 引擎与运行设置', () => {
   const props = { loading: false, onRefresh: () => undefined, onCompact: () => undefined };
   const titles = (el: HTMLElement) => [...el.querySelectorAll('.cz-ctx__fold-title')].map((t) => t.textContent);
 
-  it('没有上下文数据时也能看到新功能开关与虚拟机与网络', () => {
+  it('没有上下文数据时也能看到运行设置与虚拟机与网络', () => {
     const el = render(<ContextPanel {...props} usage={null} featureSection={<i>开关</i>} networkSection={<i>网络</i>} />);
     const global = el.querySelector('[aria-label="全局设置"]')!;
     expect(global.textContent).toContain('开关');

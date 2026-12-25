@@ -62,7 +62,6 @@ export function acceptance(parent: Engine, child: Engine) {
       vi.stubEnv('COSYEE_HOME', path.join(root, 'home'));
       vi.stubEnv('CLAUDE_CONFIG_DIR', path.join(root, 'claude'));
       vi.stubEnv('COSYEE_CLAUDE', path.join(root, 'absent'));
-      vi.stubEnv('COSYEE_ENGINE_V2', 'direct');
       vi.stubEnv('PI_CODING_AGENT_DIR', path.join(root, 'unrelated-pi'));
       vi.stubEnv('OPENAI_API_KEY', 'synthetic-unrelated');
       vi.stubEnv('COSYEE_CODEX', install(root, 'codex'));

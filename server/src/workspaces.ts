@@ -156,7 +156,11 @@ export interface PersistedState {
   /** 邮件模块设置（后台同步间隔、远程图片、AI 整理、微软 OAuth 自定义应用） */
   mail?: MailSettings;
   vault?: VaultSettings;
-  features?: Partial<Record<import('@cosyee/shared').FeatureId, boolean>> & { placement?: import('@cosyee/shared').EnginePlacement };
+  features?: Partial<Record<import('@cosyee/shared').FeatureId, boolean>> & {
+    placement?: import('@cosyee/shared').EnginePlacement;
+    /** 旧版的新引擎开关，只用来判断升级前是否开着；保存运行位置时删除 */
+    engineV2?: boolean;
+  };
   /** 委派各后端禁用名单的覆盖（默认在代码里；最终 = 默认 ∪ extraDenied − allowed） */
   delegateTuning?: DelegateTuning;
   /** 各委派后端上次探测启动成本时的 CLI 版本；第一次见到某个后端时直接记下当前版本当基线 */
