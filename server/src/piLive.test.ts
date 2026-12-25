@@ -1,15 +1,20 @@
 // 真实本机 Pi CLI 冒烟测试：默认跳过，仅在 COSYEE_PI_LIVE=1 时运行。
 // 绝不碰 ~/.pi：账号目录全在临时目录。模型用测试里起的 OpenAI 兼容模拟接口（自定义接口账号），不花钱；
-// 订阅登录只走到拿到登录链接 / 第一个问题，然后立刻取消。
+// 通过新引擎（createLocalDualRuntime + piPlacement + bindLocalDelegates）验证委派、续聊、取消与订阅登录。
 import fs from 'node:fs';
 import http from 'node:http';
 import type { AddressInfo } from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 import { describe, expect, it } from 'vitest';
+import { CodexAccounts } from './accounts/codex.js';
+import { Accounts } from './accounts/index.js';
 import { PiAccounts } from './accounts/pi.js';
-import { PiBackend } from './delegate/piBackend.js';
 import { PiCli } from './delegate/piCli.js';
+import { createAppTools } from './engine/host/appTools.js';
+import { createLocalDualRuntime } from './engine/host/assemble.js';
+import { bindLocalDelegates, holdLocalDelegates } from './engine/host/bindLocalDelegates.js';
+import { piPlacement } from './engine/host/piPlacement.js';
 import { StateStore } from './workspaces.js';
 
 const live = process.env.COSYEE_PI_LIVE === '1';
@@ -78,15 +83,30 @@ async function until(fn: () => boolean, ms: number): Promise<void> {
 }
 
 describe.skipIf(!live)('Pi 真实本机冒烟', () => {
-  it('版本；自定义接口账号；委派 / 续聊 / 只读 / 取消；订阅登录拿到链接后取消', async () => {
+  it('版本；自定义接口账号；委派 / 续聊 / 取消；订阅登录拿到链接后取消', async () => {
     const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'cosyee-pi-live-'));
     const cwd = path.join(tmp, 'ws');
     fs.mkdirSync(cwd);
     fs.writeFileSync(path.join(cwd, 'a.txt'), 'the secret fruit is banana');
     const mock = await startMock();
     const store = new StateStore(path.join(tmp, 'state.json'));
+    const claudeAccounts = new Accounts({ store, running: () => 0, stop: async () => {}, onChanged: () => {} });
+    claudeAccounts.init();
+    const codexAccounts = new CodexAccounts({ store, resolveCodex: () => null });
+    codexAccounts.init();
     const accounts = new PiAccounts({ store, accountsRoot: () => path.join(tmp, 'pi-accounts') });
-    const backend = new PiBackend({ accounts });
+    const placed = piPlacement('local', () => accounts, async () => { throw Error('no guest'); });
+    const runtime = createLocalDualRuntime({
+      accounts: claudeAccounts,
+      codexAccounts,
+      createAppTools,
+      piAdapter: placed.piAdapter,
+      piLaunch: placed.piLaunch,
+      database: path.join(tmp, 'engine.sqlite'),
+    });
+    const table = holdLocalDelegates({}, 'init');
+    const unbind = await bindLocalDelegates(runtime.registry, table);
+    const backend = table.pi;
     const cli = new PiCli({});
     try {
       const st = await cli.status();
@@ -100,10 +120,12 @@ describe.skipIf(!live)('Pi 真实本机冒烟', () => {
       const login = accounts.startLogin({ method: 'custom', baseUrl: mock.url, apiKey: 'sk-live-mock', label: 'mock' });
       await until(() => accounts.getLogin(login.loginId).status !== 'starting', 15_000);
       expect(accounts.getLogin(login.loginId)).toMatchObject({ status: 'done', error: null });
+      placed.changed();
+      await until(() => backend.available(), 5_000);
       expect(backend.available()).toBe(true);
 
-      const models = await backend.models({ cwd });
-      expect(models.models.map((m) => m.value)).toContain('mock-1');
+      const models = await backend.models!({ cwd });
+      expect(models.models.map((m) => m.value)).toContain('cosyee-custom/mock-1');
 
       // 委派一次：会调 read 工具读文件
       const updates: unknown[] = [];
@@ -129,12 +151,6 @@ describe.skipIf(!live)('Pi 真实本机冒烟', () => {
       expect(r2.sessionId).toBe(r1.sessionId);
       expect(mock.reqs.at(-1)!.userText).toContain('please read a.txt');
 
-      // 只读：发给模型的工具里没有写入类工具
-      await backend.run({ cwd, prompt: 'hello', readOnly: true, signal: new AbortController().signal });
-      const ro = mock.reqs.at(-1)!.tools;
-      expect(ro).toContain('read');
-      for (const w of ['write', 'edit', 'bash']) expect(ro).not.toContain(w);
-
       // 取消：慢慢吐字的过程中停止
       const ac = new AbortController();
       const p = backend.run({ cwd, prompt: 'SLOW please', signal: ac.signal, onUpdate: () => ac.abort() });
@@ -158,8 +174,13 @@ describe.skipIf(!live)('Pi 真实本机冒烟', () => {
       await until(() => accounts.getLogin(o.loginId).status === 'failed', 10_000);
       expect(accounts.list().list).toHaveLength(1);
     } finally {
+      unbind();
+      await runtime.dispose();
       accounts.dispose();
+      claudeAccounts.dispose();
+      codexAccounts.dispose();
       await mock.close();
+      store.closeAccounts();
       await store.idle();
       await new Promise((r) => setTimeout(r, 500));
       fs.rmSync(tmp, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });

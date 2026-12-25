@@ -1,7 +1,7 @@
 // Pi 委派会话跨账号迁移：
 // 将源账号 PI_CODING_AGENT_DIR（~/.cosyee/pi-accounts/<fromAccountId>）中的会话文件复制到目标账号目录：
 // - 必需：sessions/.../<timestamp>_<sessionId>.jsonl（支持 --session-dir 平铺和按 cwd 分目录两种布局）
-// - 可选：prompts/<sessionId>.md（piBackend 续聊时通过 --append-system-prompt 复用该系统提示词文件）
+// - 可选：prompts/<sessionId>.md（Pi 续聊时通过 --append-system-prompt 复用该系统提示词文件）
 //
 // 不移动、不删除源文件；目标已有同名文件时以源文件最新内容覆盖（支持来回切换），
 // 并清理目标 sessions 下同 sessionId 但路径不同的旧副本，避免 Pi 命中旧文件。
@@ -136,7 +136,7 @@ export async function migrateSession(o: {
       }
     }
 
-    // 2. 系统提示词文件（可选，piBackend 续聊时复用）
+    // 2. 系统提示词文件（可选，Pi 续聊时复用）
     const srcPrompt = path.join(fromDir, 'prompts', `${sessionId}.md`);
     if (isFile(srcPrompt)) {
       copyFileAtomic(srcPrompt, path.join(toDir, 'prompts', `${sessionId}.md`));

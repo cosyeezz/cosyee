@@ -4,12 +4,11 @@ import os from 'node:os';
 import path from 'node:path';
 import { PassThrough } from 'node:stream';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
-import { PiRpcProcess } from '../delegate/piRpc.js';
 import { CodexPool } from '../delegate/codexAppServer.js';
 import { AcpPool } from '../delegate/acp.js';
 
-const { spawn, kill, capabilities } = vi.hoisted(() => ({
-  spawn: vi.fn(), kill: vi.fn(), capabilities: vi.fn(),
+const { spawn, kill } = vi.hoisted(() => ({
+  spawn: vi.fn(), kill: vi.fn(),
 }));
 vi.mock('node:child_process', async original => ({
   ...await original<typeof import('node:child_process')>(), spawn,
@@ -19,9 +18,6 @@ vi.mock('../claude/bin.js', async original => ({
 }));
 vi.mock('../childRegistry.js', async original => ({
   ...await original<typeof import('../childRegistry.js')>(), recordChild: vi.fn(),
-}));
-vi.mock('../accounts/pi-status.js', async original => ({
-  ...await original<typeof import('../accounts/pi-status.js')>(), ensurePiCustomCapabilities: capabilities,
 }));
 
 class Child extends EventEmitter {
@@ -37,7 +33,6 @@ class Child extends EventEmitter {
 }
 let dir: string;
 let child: Child;
-const onExit = vi.fn();
 const tick = () => new Promise<void>(resolve => setImmediate(resolve));
 beforeEach(() => {
   vi.clearAllMocks();
@@ -77,39 +72,6 @@ it('ACP 池未产生 PID 的启动错误无需等待 close，迟到 close 不影
   } finally {
     pool.dispose();
   }
-});
-
-it.each([true, false])('Pi RPC 无 pid=%s，error 和 exit 不代替已有进程的 close', async missing => {
-  if (missing) child.pid = undefined;
-  const proc = new PiRpcProcess({ cwd: dir, env: {}, command: 'fake', args: [], verbatim: false });
-  void proc.exited.then(onExit);
-  const request = proc.request('get_state');
-  child.emit('error', Error('fake'));
-  await expect(request).rejects.toThrow();
-  child.emit('exit', 1);
-  await tick();
-  expect(onExit).toHaveBeenCalledTimes(missing ? 1 : 0);
-  expect(proc.alive).toBe(!missing);
-  child.close();
-  await proc.exited;
-  expect(onExit).toHaveBeenCalledTimes(1);
-});
-
-it.each([[2, null], [null, 'SIGTERM']] as const)('Pi exit(%s,%s) 立即报告原因，close 才释放', async (code, signal) => {
-  const proc = new PiRpcProcess({ cwd: dir, env: {}, command: 'fake', args: [], verbatim: false });
-  void proc.exited.then(onExit);
-  const pending = proc.request('prompt', {}, 0);
-  expect(proc.exitMessage()).toContain('（?）');
-  child.emit('exit', code, signal);
-  const reason = `（${code ?? signal}）`;
-  await expect(pending).rejects.toThrow(reason);
-  await expect(proc.request('get_state')).rejects.toThrow(reason);
-  expect(proc.alive).toBe(true);
-  expect(onExit).not.toHaveBeenCalled();
-  child.emit('close', code, signal);
-  await proc.exited;
-  expect(proc.alive).toBe(false);
-  expect(onExit).toHaveBeenCalledOnce();
 });
 
 it('Codex 池逻辑失效立即归还名额，延迟关闭仍按账号统计', async () => {

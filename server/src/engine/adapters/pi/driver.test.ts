@@ -336,6 +336,44 @@ it('协议级扩展 UI confirm/select/input/editor 按 id 取消，未知事件�
   } finally { await d.dispose(); }
 });
 
+it('Pi 认证失败回写 noteAuth(false) 并报 AUTH_REQUIRED；非认证错误不标失登；成功回写 noteAuth(true)', async () => {
+  const notes: unknown[] = [];
+  vi.spyOn(f.ctx.host, 'call').mockImplementation(async (op, payload) => {
+    if (op === 'noteAuth') notes.push(payload);
+    return null;
+  });
+  const d = await f.adapter.createDriver(f.ctx);
+  try {
+    const s = await d.start(await f.spec(), emit);
+    f.intercept = m => m.type === 'prompt';
+
+    await s.prompt(turn('auth-fail'));
+    f.child.reply(f.child.input.at(-1)!);
+    f.child.send({ type: 'message_end', message: { role: 'assistant', stopReason: 'error', errorMessage: '401 Unauthorized: invalid x-api-key', content: [] } });
+    f.child.send({ type: 'agent_settled' });
+    await ended(1);
+    expect(f.events.filter(e => e.kind === 'turn.end').at(-1)?.data).toMatchObject({ outcome: 'error', error: { code: 'AUTH_REQUIRED' } });
+    expect(notes).toEqual([{ ok: false, message: '401 Unauthorized: invalid x-api-key' }]);
+
+    await s.prompt(turn('server-fail'));
+    f.child.reply(f.child.input.at(-1)!);
+    f.child.send({ type: 'message_end', message: { role: 'assistant', stopReason: 'error', errorMessage: '500 overloaded', content: [] } });
+    f.child.send({ type: 'agent_settled' });
+    await ended(2);
+    const errEnd = f.events.filter(e => e.kind === 'turn.end').at(-1)?.data;
+    expect(errEnd?.outcome).toBe('error');
+    expect(errEnd?.error?.code).not.toBe('AUTH_REQUIRED');
+    expect(notes).toHaveLength(1);
+
+    await s.prompt(turn('ok'));
+    f.child.reply(f.child.input.at(-1)!);
+    f.child.send({ type: 'message_end', message: { role: 'assistant', stopReason: 'stop', content: [{ type: 'text', text: 'done' }] } });
+    f.child.send({ type: 'agent_settled' });
+    await ended(3);
+    expect(notes).toEqual([{ ok: false, message: '401 Unauthorized: invalid x-api-key' }, { ok: true }]);
+  } finally { await d.dispose(); }
+});
+
 it('原版 fake-pi 的计划模式、提问和计划审批经同一私有管道往返', async () => {
   const spec = await f.spec();
   spec.resources.cosyeeTools = cosyeeTools;

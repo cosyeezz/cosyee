@@ -65,7 +65,6 @@ import { MIN_CODEX_VERSION, versionLess } from './delegate/codexProtocol.js';
 import { DshCli } from './delegate/dshCli.js';
 import { resolveCodexInfo } from './delegate/codex.js';
 import { CodexCli } from './delegate/codexCli.js';
-import { PiBackend } from './delegate/piBackend.js';
 import { PiCli } from './delegate/piCli.js';
 import { createBrowserGate, createCanRun, createHostGate } from './hostGate.js';
 import { accountCandidates, setDefaultRouteDeps, type RouteDeps } from './delegate/routes.js';
@@ -590,32 +589,12 @@ async function assembleServer(
     onChanged: () => { syncCli?.('kirocli'); notifyKirocliChanged(); },
   });
   kirocliCli.prefetchVersion();
-  // Pi：每次委派一个短进程（pi --mode rpc），账号状态全在 PiAccounts 里
+  // Pi：账号状态全在 PiAccounts 里，运行态由新引擎托管
   let notifyPiChanged: () => void = () => {};
-  const trackPi = (id: string, generation?: number, purpose?: 'run' | 'models') => {
-    if (!accountsOpen() || !piAccounts) throw new Error('Pi 账号已失效');
-    return piAccounts.track(id, generation, purpose);
-  };
-  const piBackend = new PiBackend({
-    accounts: {
-      active: () => piAccounts?.active() ?? null,
-      accountFor: (id) => piAccounts?.accountFor(id) ?? null,
-      loggedIn: (id) => piAccounts?.loggedIn(id) ?? null,
-      noteAuthError: (id, msg) => piAccounts?.noteAuthError(id, msg),
-      noteAuthOk: (id) => piAccounts?.noteAuthOk(id),
-      captureAccount: id => {
-        const current = accountsOpen() && piAccounts?.captureAccount(id);
-        return () => accountsOpen() && !!current && current();
-      },
-      track: trackPi,
-    },
-    onChanged: () => notifyPiChanged(),
-  });
   const piCli = new PiCli({
-    processes: () => piBackend.processes + (engineRuntime()?.running('pi') ?? 0),
+    processes: () => engineRuntime()?.running('pi') ?? 0,
     onUpdated: () => {
       syncCli?.('pi');
-      piBackend.invalidate();
       notifyPiChanged();
     },
     onChanged: () => notifyPiChanged(),
@@ -2273,15 +2252,12 @@ async function assembleServer(
     ...externalOccupancy('pi'),
     resetAccount: (id) => {
       dual.opened?.reset('pi', id);
-      piBackend.invalidate(id);
     },
     stopAccount: (id) => {
       dual.opened?.stop('pi', id);
-      return piBackend.stopAccount(id);
     },
     onChanged: () => {
       notifyProjection?.(['pi']);
-      piBackend.invalidate();
       notifyPiChanged();
     },
   });
@@ -2636,7 +2612,6 @@ async function assembleServer(
         return;
       }
       if (id === 'pi') {
-        piBackend.invalidate();
         notifyPiChanged();
         return;
       }
@@ -3221,7 +3196,6 @@ async function assembleServer(
       dshCli.dispose();
       piAccounts?.dispose();
       piCli.dispose();
-      piBackend.dispose();
       components.stop();
       officesPackManager.dispose();
       toolkitPackManager.dispose();

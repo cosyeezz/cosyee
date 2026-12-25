@@ -15,7 +15,9 @@ import { createHostTestRegistry } from '../engine/runtime/testing.js';
 import type { GitRunner } from './context.js';
 import { type DelegateCtx, DelegateJobs, type DelegateJobsOptions } from './jobs.js';
 import { accountLimiterKey, WorkspaceLimiter } from './limiter.js';
-import { PiBackend } from './piBackend.js';
+import { FakeCli } from '../engine/adapters/acp/fake.js';
+import { bindLocalDelegates } from '../engine/host/bindLocalDelegates.js';
+import { createHostTestRegistry } from '../engine/runtime/testing.js';
 import { DelegateRecorder, type DelegateIdRecord, type PersistedJobs } from './recordFixture.js';
 
 type Json = Record<string, any>;
@@ -646,73 +648,39 @@ describe('DelegateJobs.drain / cancelDrain', () => {
   });
 
   it('Pi 后端：在 tool_execution_end 之后发送 abort，任务置 paused', async () => {
-    const dir = mkTmp();
+    const f = new FakeCli('pi');
     const events: string[] = [];
-    let sendEv!: (o: Json) => void;
-    const kill = vi.fn();
-
-    const spawn = vi.fn(() => {
-      const ee = new EventEmitter() as any;
-      ee.stdin = new PassThrough();
-      ee.stdout = new PassThrough();
-      ee.stderr = new PassThrough();
-      ee.pid = 4300;
-      ee.exitCode = null;
-      ee.exit = (code = 0) => {
-        if (ee.exitCode !== null) return;
-        ee.exitCode = code;
-        ee.emit('exit', code, null);
-      };
-      sendEv = (o: Json) => {
-        if (ee.exitCode === null) ee.stdout.write(JSON.stringify(o) + '\n');
-      };
-      let buf = '';
-      ee.stdin.setEncoding('utf8');
-      ee.stdin.on('data', (d: string) => {
-        buf += d;
-        let i: number;
-        while ((i = buf.indexOf('\n')) >= 0) {
-          const line = buf.slice(0, i);
-          buf = buf.slice(i + 1);
-          if (!line.trim()) continue;
-          const cmd = JSON.parse(line);
-          if (cmd.type === 'get_available_models') {
-            sendEv({ type: 'response', id: cmd.id, command: cmd.type, success: true, data: { models: [{ id: 'm1', name: 'M1', provider: 'prov', reasoning: false }] } });
-          } else if (cmd.type === 'get_state') {
-            sendEv({ type: 'response', id: cmd.id, command: cmd.type, success: true, data: { model: { id: 'm1', provider: 'prov', contextWindow: 100_000 }, thinkingLevel: 'off' } });
-          } else if (cmd.type === 'prompt') {
-            sendEv({ type: 'response', id: cmd.id, command: cmd.type, success: true });
-            sendEv({ type: 'tool_execution_start', toolCallId: 'pi-t1', toolName: 'bash', args: { command: 'echo hi' } });
-          } else if (cmd.type === 'abort') {
-            events.push('abort');
-            sendEv({ type: 'agent_settled', aborted: true });
-          }
-        }
-      });
-      kill.mockImplementation((pid: number) => {
-        if (pid === ee.pid) ee.exit(0);
-      });
-      return ee;
+    let toolStarted = false;
+    f.intercept = (m, child) => {
+      if (m.type === 'prompt') {
+        child.reply(m);
+        child.send({ type: 'tool_execution_start', toolCallId: 'pi-t1', toolName: 'bash', args: { command: 'echo hi' } });
+        toolStarted = true;
+        return true;
+      }
+      if (m.type === 'abort') {
+        events.push('abort');
+        child.reply(m);
+        child.send({ type: 'agent_settled', aborted: true });
+        return true;
+      }
+      return false;
+    };
+    const registry = createHostTestRegistry([f.adapter], { spawn: f.ctx.spawn, mcp: [], skills: [] });
+    const table: Partial<Record<'pi', DelegateBackend>> = {};
+    const unbind = await bindLocalDelegates(registry, table as any);
+    cleanups.push(async () => {
+      unbind();
+      await registry.dispose();
+      f.cleanup();
     });
-
-    const backend = new PiBackend({
-      resolve: () => ({ rawPath: '/fake/pi', cliJs: '/fake/pi.js', pkgRoot: null, installKind: 'npm' }),
-      accounts: {
-        active: () => ({ id: 'pi-1', dir, provider: 'prov' }),
-        accountFor: () => ({ id: 'pi-1', dir, provider: 'prov' }),
-        loggedIn: () => true,
-      },
-      spawn: spawn as any,
-      kill,
-      abortGraceMs: 2000,
-    });
-    cleanups.push(() => backend.dispose());
+    const backend = table.pi!;
 
     const jobs = new DelegateJobs({ git: noGit, limiter: new WorkspaceLimiter() });
-    const ctx = makeCtx({ backend });
+    const ctx = makeCtx({ cwd: f.root, backend });
     const res = await jobs.callTool('delegate', { agent: 'general-purpose', prompt: 'run pi', run_in_background: true }, ctx, 'tu-pi', new AbortController().signal);
     const cid = extractConvId(res);
-    await waitUntil(() => typeof sendEv === 'function' && spawn.mock.calls.length >= 2);
+    await waitUntil(() => toolStarted);
     await tick(20);
 
     const drainP = jobs.drain({ timeoutMs: 5000 });
@@ -720,8 +688,9 @@ describe('DelegateJobs.drain / cancelDrain', () => {
     expect(events).toEqual([]);
 
     events.push('tool_execution_end');
-    sendEv({ type: 'tool_execution_end', toolCallId: 'pi-t1', toolName: 'bash', result: 'hi', isError: false });
+    f.child.send({ type: 'tool_execution_end', toolCallId: 'pi-t1', toolName: 'bash', result: 'hi', isError: false });
     const report = await drainP;
+    await waitUntil(() => events.includes('abort'));
 
     expect(events).toEqual(['tool_execution_end', 'abort']);
     expect(report).toEqual({ paused: [cid], finished: [], forced: [] });

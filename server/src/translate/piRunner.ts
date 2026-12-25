@@ -6,7 +6,7 @@ import fs from 'node:fs';
 import { isDelegateEffort, type DelegateEffort } from '@cosyee/shared';
 import { ensurePiAgentDir, piAccountEnv } from '../accounts/pi-env.js';
 import { piSpawnSpec, type PiInfo } from '../delegate/pi.js';
-import { fitPiLevel } from '../delegate/piBackend.js';
+import { fitPiLevel } from '../delegate/piLevels.js';
 import { type PiAccountRef } from '../delegate/parse/pi.js';
 import { PiRpcProcess } from '../delegate/piRpc.js';
 import { PiUsageAdapter } from '../delegate/usage/piUsage.js';

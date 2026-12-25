@@ -5,7 +5,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { createHash } from 'node:crypto';
-import { PI_CUSTOM_PROVIDER, type DelegateEffort } from '@cosyee/shared';
+import { DELEGATE_EFFORTS, PI_CUSTOM_PROVIDER, type DelegateEffort } from '@cosyee/shared';
 
 export const PI_THINKING_LEVELS = ['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'] as const;
 export type PiThinkingLevel = (typeof PI_THINKING_LEVELS)[number] | (string & {});
@@ -86,6 +86,22 @@ export function effortToPiLevel(effort: DelegateEffort | string): PiThinkingLeve
   const level = normalizePiLevel(effort);
   if (!level) return null;
   return level;
+}
+
+/** 想要的强度落到模型支持的最近一档；模型不支持选择强度返回 null（不传 --thinking） */
+const AUTO_FIT_UNSUPPORTED = new Set(['ultra', 'persistent']);
+export function fitPiLevel(m: Pick<PiModelCore, 'levels'> | undefined, want: DelegateEffort | null | undefined): PiThinkingLevel | null {
+  if (!want) return null;
+  const lvl = effortToPiLevel(want);
+  if (!lvl) return null;
+  if (!m) return AUTO_FIT_UNSUPPORTED.has(String(want)) ? null : lvl;
+  const levels = normalizePiLevels(m.levels);
+  if (levels.includes(lvl)) return lvl;
+  if (AUTO_FIT_UNSUPPORTED.has(String(want))) return null;
+  if (!levels.some((l) => l !== 'off')) return null;
+  const idx = (l: PiThinkingLevel) => DELEGATE_EFFORTS.indexOf(piLevelToEffort(l));
+  const target = DELEGATE_EFFORTS.indexOf(want);
+  return levels.reduce((best, l) => (Math.abs(idx(l) - target) < Math.abs(idx(best) - target) ? l : best));
 }
 
 /**

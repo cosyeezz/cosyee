@@ -1643,8 +1643,6 @@ async function captureExecutionDeps() {
   const { KirocliAccountSource } = kiro;
   const tokens = await import('../kiro/accessToken.js');
   const { KiroTokenSource } = tokens;
-  const piBackend = await import('../delegate/piBackend.js');
-  const { PiBackend } = piBackend;
   const piModule = await import('./pi.js');
   const { PiAccounts: Pi } = piModule;
   return {
@@ -1653,7 +1651,6 @@ async function captureExecutionDeps() {
     kiro: vi.spyOn(kiro, 'KirocliAccountSource').mockImplementation(opts => new KirocliAccountSource(opts)),
     tokens: vi.spyOn(tokens, 'KiroTokenSource').mockImplementation(opts => new KiroTokenSource(opts)),
     forget: vi.spyOn(KiroTokenSource.prototype, 'forget'),
-    backend: vi.spyOn(piBackend, 'PiBackend').mockImplementation(opts => new PiBackend(opts)),
     pi: vi.spyOn(piModule, 'PiAccounts').mockImplementation(opts => {
       expect(opts.snapshotActiveId?.()).toBeNull();
       return new Pi(opts);
@@ -1789,22 +1786,21 @@ async function exercisePiHost(db: AccountDatabase, execution: Awaited<ReturnType
   const host = execution.pi.mock.results[0].value;
   if (!(host instanceof execution.Pi)) throw new Error('缺少 Pi 账号源');
   const snapshotId = execution.pi.mock.calls[0][0].snapshotActiveId!;
-  const account = execution.backend.mock.calls[0][0]!.accounts!;
   const generation = db.get(pi)!.generation;
-  const original = account.captureAccount!(pi.id);
+  const original = host.captureAccount(pi.id);
   expect(original()).toBe(true);
   expect(engineAccount('pi')?.id).toBe(pi.id);
   expect(engineAccount('pi', first.id)).toBeNull();
   expect(snapshotId()).toBe(pi.id);
   const track = vi.spyOn(host, 'track');
   const held = () => accountUseCount(db, pi, 'operation');
-  const release = account.track!(pi.id, generation, 'models');
+  const release = host.track(pi.id, generation, 'models');
   expect(track).toHaveBeenCalledWith(pi.id, generation, 'models');
   expect(host.running(pi.id)).toBe(0);
   expect(held()).toBe(1);
   release(); release();
   expect(held()).toBe(0);
-  expect(() => account.track!(pi.id, generation + 1, 'run')).toThrow('已失效');
+  expect(() => host.track(pi.id, generation + 1, 'run')).toThrow('已失效');
   const bin = path.join(home, 'synthetic-pi.js');
   const info = vi.spyOn(await import('../delegate/pi.js'), 'resolvePiInfo').mockReturnValue({ rawPath: bin, cliJs: bin, pkgRoot: null, installKind: 'custom' });
   const kill = vi.spyOn(await import('../claude/bin.js'), 'killTree').mockImplementation(async () => {});
@@ -1908,7 +1904,7 @@ async function exercisePiHost(db: AccountDatabase, execution: Awaited<ReturnType
   expect(held()).toBe(0);
   expect(spawn).toHaveBeenCalledTimes(5);
   info.mockRestore();
-  return account.captureAccount!(pi.id);
+  return host.captureAccount(pi.id);
 }
 
 // 只放行宿主的启动顺序，不运行真实签到、定时器、预热、恢复或远端工作。
@@ -2987,7 +2983,6 @@ it('仅临时回环：六族登录只发瞬时阶段，HTTP 变更与 WS 一致�
     expect(published).toHaveBeenCalledTimes(6);
     expect(balanceGeneration(buddy.id)).toBeUndefined();
     expect(execution.pi.mock.calls[0][0].snapshotActiveId!()).toBeNull();
-    expect(() => execution.backend.mock.calls[0][0]!.accounts!.track!(pi.id)).toThrow('已失效');
     expect(engineAccount('codex')).toBeNull();
     expect(kiroTarget(kiro.id)).toBeUndefined();
     expect(tokenDeps.accountDir(kiro.id)).toBeNull();
