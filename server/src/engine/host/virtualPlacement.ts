@@ -56,7 +56,8 @@ export function virtualPlacement(vm: VmHost, topology: TopologyService, gate: Ac
   function info(ref: AccountRef): EgressInfo {
     const id = namespaceOf(ref);
     if (id === null) return { mode: 'direct', placement: 'host', label: '直连', state: 'ok' };
-    return id ? topology.bindings.info(ref) : { mode: 'proxy', state: 'blocked', reason: '请先为账号选择网络' };
+    if (id) return topology.bindings.info(ref);
+    return { mode: 'proxy', state: 'blocked', reason: HOST_ONLY_ENGINES.has(ref.type) ? '请先到「虚拟机与网络」给这个账号选择直连' : '请先为账号选择网络' };
   }
   const bindings: EgressBindings = {
     namespaceOf, info,

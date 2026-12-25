@@ -64,8 +64,8 @@ export interface CheckinAccountSource {
 /** 签到服务依赖（支持测试注入时间、随机源、fetch、sleep） */
 export interface CheckinServiceDeps {
   listAccounts: () => CheckinAccountSource[];
-  /** 账号现在能不能从本机联网；没给就不限制。返回 false 时不查询也不签到 */
-  networkReady?(id: string): boolean;
+  /** 不能从本机替这个账号联网的原因；没给就不限制。有原因时不查询也不签到 */
+  hostBlocked?(id: string): string | undefined;
   /** 当前可用账号的代次；返回 undefined 时不读写余额。未注入时保持独立模式。 */
   balanceGeneration?(id: string): number | undefined;
   /** 持久化文件路径，默认 ~/.cosyee/checkin.json */

@@ -289,6 +289,7 @@ function makeHarness(opts: {
   runningMap?: Map<string, number>;
   loginTimeoutMs?: number;
   withoutGeneration?: boolean;
+  hostBlocked?: (id: string) => string | undefined;
   now?: () => number;
   ideTokenFile?: string;
   cliDbFile?: string;
@@ -335,6 +336,7 @@ function makeHarness(opts: {
       listKiroAccounts: () => accounts.listKiroAccounts(),
       allocateNewDir: () => accounts.allocateKiroDir(),
       existingKiroDir: (id) => accounts.existingKiroDir(id),
+      hostBlocked: opts.hostBlocked,
       running: (id) => runningMap.get(id) ?? 0,
       stopAccountProcesses: (id) => accounts.stopAccountProcesses(id),
       generation: opts.withoutGeneration ? undefined : id => {
@@ -2340,6 +2342,28 @@ describe('账号与内置服务的映射（添加、回滚、重新登录、移�
 });
 
 describe('随 cosyee 启动与账号凭据状态', () => {
+  it('不能从本机联网时：余额、模型和重新登录报原因且不发请求，新增账号不受影响', async () => {
+    let blocked: string | undefined;
+    const h = makeHarness({ hostBlocked: () => blocked });
+    try {
+      const { id } = await loginApiKey(h, 'ksk_gate_one_1234567890');
+      blocked = '这个账号在虚拟机里运行';
+      const denied = { status: 409, message: blocked };
+      const fetch = vi.spyOn(h.server, 'fetch');
+      await expect(h.kiro.balance(id)).rejects.toMatchObject(denied);
+      await expect(h.kiro.modelList(id)).rejects.toMatchObject(denied);
+      await expect(Promise.resolve().then(() => h.kiro.refreshModels(id))).rejects.toMatchObject(denied);
+      expect(() => h.kiro.startLogin({ method: 'apiKey', apiKey: 'ksk_gate_two_1234567890', accountId: id })).toThrow(blocked);
+      expect(fetch).not.toHaveBeenCalled();
+      expect((await loginApiKey(h, 'ksk_gate_new_1234567890')).id).not.toBe(id);
+      blocked = undefined;
+      expect((await h.kiro.modelList(id)).models.length).toBeGreaterThan(0);
+    } finally {
+      await h.kiro.dispose();
+    }
+  });
+
+
   it('init：装了 kiro.rs 且没手动停止时直接启动服务（不管有没有账号）；手动停止后 init 不启动', async () => {
     const h = makeHarness();
     h.kiro.init();

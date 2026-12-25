@@ -1551,6 +1551,36 @@ describe('CodexAccounts 管理、缓存与三种登录', () => {
     acc.dispose();
   });
 
+  it('不能从本机联网时：后台不发请求也不记失败，手动测试、重置探测和重新登录报原因，新增账号不受影响', async () => {
+    let blocked: string | undefined = '这个账号选了节点';
+    const readRateLimits = vi.fn(async (): Promise<unknown> => ({ rateLimits: { limitId: 'codex', primary: { usedPercent: 10 } } }));
+    const runTest = vi.fn(async () => ({ ok: true, model: 'test', ms: 1 }));
+    const spawnLogin = vi.fn(() => makeFakeProc().proc);
+    const gate = (id: string) => id === 'default' || id === 'codex001' ? blocked : undefined;
+    const { acc, store, baseHome, root } = setup({ readRateLimits, runTest, spawnLogin, hostBlocked: gate, loginBlocked: gate });
+    writeChatgptAuth(baseHome, 'unit@example.com', 'ws');
+    const dir = path.join(root, 'codex001');
+    writeChatgptAuth(dir, 'two@example.com', 'ws2');
+    store.accountDb.write([{ op: 'add', family: 'codex', account: { id: 'codex001', dir, label: '', createdAt: 1 } }]);
+    const signal = new AbortController().signal;
+    expect(await acc.refreshSnapshot('default', 1, signal)).toBe(false);
+    expect(store.accountDb.get({ family: 'codex', id: 'default' })?.observation?.quota.status).not.toBe('failed');
+    const denied = { status: 409, message: blocked };
+    await expect(acc.testAccount('default')).rejects.toMatchObject(denied);
+    expect(() => acc.runResetProbe('default')).toThrow(blocked);
+    expect(() => acc.setResetProbe('default', true)).toThrow(blocked);
+    expect(() => acc.startLogin({ method: 'deviceAuth', accountId: 'codex001' })).toThrow(blocked);
+    expect([readRateLimits, runTest, spawnLogin].map(f => f.mock.calls.length)).toEqual([0, 0, 0]);
+
+    acc.cancelLogin(acc.startLogin({ method: 'deviceAuth' }).loginId);
+    expect(spawnLogin).toHaveBeenCalledTimes(1);
+    blocked = undefined;
+    expect(await acc.refreshSnapshot('default', 1, signal)).toBe(true);
+    expect(await acc.testAccount('default')).toMatchObject({ ok: true });
+    expect(readRateLimits).toHaveBeenCalled();
+    acc.dispose();
+  });
+
   it('单账号刷新合并并发，推送优先于迟到结果，失败保留旧值，停用和取消隔离', async () => {
     const limits = (usedPercent: number) => ({ rateLimits: { limitId: 'codex', primary: { usedPercent } } });
     const readRateLimits = vi.fn(async (): Promise<unknown> => limits(10));

@@ -148,6 +148,8 @@ export interface KeepLoginOptions {
   store: LoginStoreLike;
   getSession: (profile: string) => KeepLoginSessionLike;
   listProfiles?: () => string[];
+  /** 这个身份不能在本机打开的原因；有原因时自动保活跳过它 */
+  profileBlocked?: (profile: string) => string | undefined;
   isVaultLocked?: () => boolean;
   /** 启动时是否等待旧数据迁移完成后再开启自动调度 */
   awaitMigration?: boolean;
@@ -738,7 +740,7 @@ export class KeepLoginService {
   private canAutoSchedule(row: LoginRow, item: KeepLoginItem): boolean {
     if (!this.migrationReady || this.isSnapshotRestoring()) return false;
     if (row.conflict) return false;
-    if (!row.logicalId || !row.profile || !this.hasLocalProfile(row.profile)) return false;
+    if (!row.logicalId || !row.profile || !this.hasLocalProfile(row.profile) || this.opts.profileBlocked?.(row.profile)) return false;
     if (row.paused) return false;
     if (item.status === 'out') return false;
     const rule = this.resolveRule(row);
@@ -753,6 +755,8 @@ export class KeepLoginService {
     if (row.conflict) return { nextReason: '等待解决绑定冲突' };
     if (!row.logicalId) return { nextReason: '未绑定身份' };
     if (!row.profile || !this.hasLocalProfile(row.profile)) return { nextReason: '本机缺少对应身份' };
+    const blocked = this.opts.profileBlocked?.(row.profile);
+    if (blocked) return { nextReason: blocked };
     if (row.paused) return { nextReason: '已暂停自动检查' };
     if (item.status === 'out') return { nextReason: '等待用户手动登录' };
     const rule = this.resolveRule(row);

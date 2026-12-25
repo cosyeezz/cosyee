@@ -191,6 +191,24 @@ describe('BrowserSession 控制权、上传与 CDP 读取', () => {
     fs.rmSync(dir, { recursive: true, force: true });
   });
 
+  it('绑了节点的身份在本机打不开并给出原因，其他身份不受影响', async () => {
+    const binPath = vi.fn(() => null);
+    const m = new BrowserManager({
+      install: { binPath } as unknown as BrowserInstall, dataDir: () => dir, headless: true, winHelper: null,
+      serverPort: () => 7890, profileBlocked: id => id === 'default' ? undefined : '这个浏览器身份选了节点',
+    });
+    managers.push(m);
+    const { id } = m.createProfile('小号');
+    const bound = m.session(id);
+    const ensure = vi.spyOn(bound.chrome, 'ensure').mockRejectedValue(new Error('不该启动'));
+    await expect(bound.ensureStarted()).rejects.toMatchObject({ status: 409, message: '这个浏览器身份选了节点' });
+    expect(ensure).not.toHaveBeenCalled();
+    const free = m.session();
+    const started = vi.spyOn(free.chrome, 'ensure').mockRejectedValue(new Error('到这里为止'));
+    await expect(free.ensureStarted()).rejects.toThrow('到这里为止');
+    expect(started).toHaveBeenCalledTimes(1);
+  });
+
   it('isUserControl 默认为 false；setOwner 与 waitForAiControl 配合生效', async () => {
     const s = make().session();
     expect(s.isUserControl()).toBe(false);

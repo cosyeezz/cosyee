@@ -173,6 +173,38 @@ describe('PiAccounts', () => {
     expect(() => acc.startLogin({ method: 'apiKey', provider: 'anthropic', apiKey: 'k' })).toThrow('没有安装 Pi');
   });
 
+  it('不能从本机联网时：测试和重新登录报原因、不起进程，新增账号不受影响', async () => {
+    let blocked: string | undefined;
+    const runTest = vi.fn(async () => ({ ok: true, model: 'm', ms: 1 }));
+    const { acc, store, procs } = setup({ hostBlocked: () => blocked, loginBlocked: () => blocked, runTest });
+    await addKey(acc, 'anthropic', 'mock-first');
+    const { id } = store.state.piAccounts.list[0]!;
+    blocked = '这个账号选了节点';
+    const before = procs.length;
+    await expect(acc.testAccount(id)).rejects.toMatchObject({ status: 409, message: blocked });
+    expect(() => acc.startLogin({ method: 'apiKey', accountId: id, apiKey: 'mock-new' })).toThrow(blocked);
+    expect(procs).toHaveLength(before);
+    expect(runTest).not.toHaveBeenCalled();
+    expect((await addKey(acc, 'openai', 'mock-second')).login.status).toBe('done');
+    blocked = undefined;
+    expect(await acc.testAccount(id)).toMatchObject({ ok: true });
+  });
+
+  it('自定义接口不能从本机联网时：只拦需要联网的模型操作，读取照常', async () => {
+    let blocked: string | undefined;
+    const { acc, store, fetchModels } = setup({ hostBlocked: () => blocked });
+    const s = acc.startLogin({ method: 'custom', baseUrl: 'https://api.example.com/v1', apiKey: 'mock-key', api: 'openai-completions' } as Parameters<PiAccounts['startLogin']>[0]);
+    await until(() => ['done', 'failed'].includes(acc.getLogin(s.loginId).status));
+    expect(acc.getLogin(s.loginId)).toMatchObject({ status: 'done' });
+    const { id } = store.state.piAccounts.list[0]!;
+    blocked = '这个账号选了节点';
+    const calls = fetchModels.mock.calls.length;
+    await expect(acc.manageModels(id, { action: 'preview' } as never)).rejects.toMatchObject({ status: 409, message: blocked });
+    await expect(acc.manageModels(id, { action: 'save', range: 'auto' } as never)).rejects.toMatchObject({ status: 409 });
+    expect(fetchModels).toHaveBeenCalledTimes(calls);
+    await acc.manageModels(id, { action: 'read' } as never);
+  });
+
   it('没有账号时没有默认账号：activeId 为 null', () => {
     const { acc } = setup();
     expect(acc.list().list).toEqual([]);

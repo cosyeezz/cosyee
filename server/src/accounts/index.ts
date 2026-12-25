@@ -115,6 +115,8 @@ export interface VmLogin {
 
 export interface AccountsDeps {
   store: StateStore;
+  /** 不能从本机替这个账号联网的原因；没给就不限制 */
+  hostBlocked?: (accountId: string) => string | undefined;
   /** 正在执行的会话数；传 account 时只数该账号的 */
   running(account?: string): number;
   /** 该账号的 claude 进程数（含空闲的） */
@@ -634,7 +636,8 @@ export class Accounts {
       testAccount: (id) => this.runTestAccount(id, false),
       readWindow: async (id) => {
         const row = this.record(id);
-        if (!row || row.disabled || row.api || this.noHost(row.dir) || this.isLoggingIn(id)) return null;
+        if (!row || row.disabled || row.api || this.noHost(row.dir) || this.isLoggingIn(id)
+          || this.deps.hostBlocked?.(id)) return null;
         const lease = acquireAccountUse(this.db, claudeKey(id));
         if (!lease) return null;
         try {
@@ -2004,6 +2007,8 @@ export class Accounts {
     if (this.noHost(account?.dir)) {
       throw new HttpError(400, '虚拟机模式下请手动填写模型');
     }
+    const blocked = account && this.deps.hostBlocked?.(account.id);
+    if (blocked) throw new HttpError(409, blocked);
     const cfg = apiTarget(opts, account?.old);
     const valid = () => !account || this.current(account.id, account.generation);
     try {
@@ -2289,6 +2294,8 @@ export class Accounts {
       if (isIsolatedDir(d, 'claude') !== this.isolated) {
         throw new HttpError(400, this.isolated ? '本机登录的账号不能在虚拟机里使用，请重新添加账号' : '这个账号只能在虚拟机模式下登录');
       }
+      const blocked = this.isolated ? undefined : this.deps.hostBlocked?.(target);
+      if (blocked) throw new HttpError(409, blocked);
       if (this.isolated && !this.deps.vmLogin?.ready(target)) {
         throw new HttpError(409, '请先到「虚拟机与网络」给这个账号选择网络，再重新登录');
       }
@@ -2573,6 +2580,8 @@ export class Accounts {
       throw new HttpError(410, '账号目录不可用');
     }
     if (id === DEFAULT_ID && !this.isDefaultVisible()) throw new HttpError(404, '账号不存在');
+    const blocked = requireLogin ? this.deps.hostBlocked?.(id) : undefined;
+    if (blocked) throw new HttpError(409, blocked);
     if (dir && requireLogin && (readApiConfig(dir) || !localInfo(dir).loggedIn)) throw new HttpError(400, '该账号还没有登录');
     return { dir: dir ?? baseClaudeHome(), generation: row.generation };
   }
@@ -2590,6 +2599,8 @@ export class Accounts {
     if (this.isolated && !isIsolatedDir(row.dir, 'claude') && !isIsolatedDir(row.dir, 'kirocli')) {
       throw new HttpError(409, HOST_ACCOUNT_IN_VM);
     }
+    const blocked = isIsolatedDir(row.dir, 'claude') || isIsolatedDir(row.dir, 'kirocli') ? undefined : this.deps.hostBlocked?.(id);
+    if (blocked) throw new HttpError(409, blocked);
     const existing = this.testing.get(id);
     if (existing) return existing;
     const lease = manual ? acquireAccountDiagnosticUse(this.db, key) : acquireAccountUse(this.db, key);

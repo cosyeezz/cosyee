@@ -81,6 +81,10 @@ const METHODS: readonly PiLoginMethod[] = ['oauth', 'apiKey', 'custom'];
 
 export interface PiAccountsDeps {
   store: StateStore;
+  /** 不能从本机替这个账号联网的原因；没给就不限制 */
+  hostBlocked?: (accountId: string) => string | undefined;
+  /** 不能在本机重新登录的原因；添加新账号不检查 */
+  loginBlocked?: (accountId: string) => string | undefined;
   /** 只读 Pi 快照索引的当前账号。服务尚未就绪时返回 null。 */
   snapshotActiveId?: () => string | null;
   occupied?: (id: string) => boolean;
@@ -675,6 +679,8 @@ export class PiAccounts implements PiAccountSource {
     const account = this.accountFor(id);
     if (!account) throw new HttpError(409, 'Pi 账号不可用，请检查登录和启用状态');
     if (account.provider !== PI_CUSTOM_PROVIDER) throw new HttpError(400, '只能管理自定义接口账号的模型');
+    const blocked = request.action === 'preview' || (request.action === 'save' && request.range === 'auto') ? this.deps.hostBlocked?.(id) : undefined;
+    if (blocked) throw new HttpError(409, blocked);
     const release = this.track(id, account.generation, 'models');
     try {
       const result = await managePiCustomModels(account.dir, request, this.rootFn());
@@ -721,6 +727,8 @@ export class PiAccounts implements PiAccountSource {
     let target: LoginTarget | null = null;
     if (opts.accountId !== undefined && opts.accountId !== null) {
       if (typeof opts.accountId !== 'string') throw new HttpError(400, 'accountId 不合法');
+      const blocked = this.deps.loginBlocked?.(opts.accountId);
+      if (blocked) throw new HttpError(409, blocked);
       target = this.loginTarget(opts.accountId);
     }
 
@@ -1163,6 +1171,8 @@ export class PiAccounts implements PiAccountSource {
   testAccount(id: string): Promise<AccountTestResult> {
     const a = this.find(id);
     if (!a) return Promise.reject(new HttpError(404, '账号不存在'));
+    const blocked = this.deps.hostBlocked?.(id);
+    if (blocked) return Promise.reject(new HttpError(409, blocked));
     const info = this.resolveFn();
     if (!info) return Promise.reject(new HttpError(503, '没有安装 Pi'));
     const existing = this.testing.get(id);

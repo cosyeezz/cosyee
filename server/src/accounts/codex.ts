@@ -63,6 +63,10 @@ const LOGIN_METHODS: readonly CodexLoginMethod[] = ['chatgpt', 'deviceAuth', 'ap
 
 export interface CodexAccountsDeps {
   store: StateStore;
+  /** 不能从本机替这个账号联网的原因；没给就不限制 */
+  hostBlocked?: (accountId: string) => string | undefined;
+  /** 不能在本机重新登录的原因；添加新账号不检查 */
+  loginBlocked?: (accountId: string) => string | undefined;
   /** 某账号正在执行的委派任务数 */
   running?: (accountId: string) => number;
   /** 主会话或常驻池仍在占用，移除和重登前检查。 */
@@ -606,7 +610,7 @@ export class CodexAccounts implements CodexAccountSource {
   }
 
   private snapshotTarget(id: string, generation?: number) {
-    if (!this.deps.readAccount && !this.deps.readRateLimits) return;
+    if ((!this.deps.readAccount && !this.deps.readRateLimits) || this.deps.hostBlocked?.(id)) return;
     const row = this.available(id, generation);
     if (!row) return;
     const dir = id === DEFAULT_ID ? this.defaultHomeFn() : row.dir;
@@ -708,6 +712,7 @@ export class CodexAccounts implements CodexAccountSource {
     target?: { generation: number; meta: CodexAuthMeta },
   ): Promise<boolean> {
     if (this.disposed || (!this.deps.readAccount && !this.deps.readRateLimits)) return Promise.resolve(false);
+    if (this.deps.hostBlocked?.(acc.id)) return Promise.resolve(false);
     const row = target ?? this.available(acc.id);
     if (!row || signal?.aborted) return Promise.resolve(false);
     const existing = this.probing.get(acc.id);
@@ -1162,6 +1167,8 @@ export class CodexAccounts implements CodexAccountSource {
       if (typeof opts.accountId !== 'string') throw new HttpError(400, 'accountId 不合法');
       target = opts.accountId;
     }
+    const blocked = target !== null ? this.deps.loginBlocked?.(target) : undefined;
+    if (blocked) throw new HttpError(409, blocked);
     const original = target !== null ? this.reloginTarget(target) : null;
 
     let apiKey: string | null = null;
@@ -1557,7 +1564,7 @@ export class CodexAccounts implements CodexAccountSource {
 
   /** 立即刷新单账号限额（不走 TTL，更新缓存） */
   private async refreshQuotaNow(id: string): Promise<CodexQuota | null> {
-    if (this.disposed) return null;
+    if (this.disposed || this.deps.hostBlocked?.(id)) return null;
     const info = this.resolveFn();
     const row = this.available(id);
     if (!info || !row) return null;
@@ -1594,6 +1601,8 @@ export class CodexAccounts implements CodexAccountSource {
     const db = this.deps.store.accountDb;
     const row = this.available(id, undefined, manual);
     if (!row) return Promise.reject(new HttpError(404, '账号不存在'));
+    const blocked = this.deps.hostBlocked?.(id);
+    if (blocked) return Promise.reject(new HttpError(409, blocked));
     const acc = id === DEFAULT_ID ? this.defaultRef() : { id, dir: row.dir, label: row.label };
     if (!acc.dir) return Promise.reject(new HttpError(404, '账号不存在'));
     const info = this.resolveFn();
@@ -1807,6 +1816,8 @@ export class CodexAccounts implements CodexAccountSource {
     assertAccountAvailable(this.deps.store.accountDb, { family: 'codex', id });
     if (!dir || !lstat(dir)?.isDirectory()) throw new HttpError(404, '账号不存在');
     if (this.taskAuth(dir)?.authMode === 'apiKey') throw new HttpError(400, '只有 Codex 订阅账号支持重置探测');
+    const blocked = start ? this.deps.hostBlocked?.(id) : undefined;
+    if (blocked) throw new HttpError(409, blocked);
     if (start && !hasCodexAuthFile(dir)) throw new HttpError(400, '该账号还没有登录');
     const owner = this.probeOwners.get(id);
     if (owner && (owner.generation !== row.generation || !owner.current())) {

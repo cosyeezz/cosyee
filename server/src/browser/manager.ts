@@ -99,6 +99,8 @@ export interface BrowserExecDeps {
 export interface BrowserManagerOptions {
   /** 虚拟机模式只复用本机身份目录，禁止辅助功能间接启动 Chrome。 */
   profilesOnly?: boolean;
+  /** 这个身份不能在本机打开的原因；没给就不限制 */
+  profileBlocked?: (profileId: string) => string | undefined;
   install: BrowserInstall;
   /** 数据目录（profile、抓取的元素、中转令牌），默认 <cosyee 目录>/browser */
   dataDir?: () => string;
@@ -410,6 +412,7 @@ interface UploadEntry {
 
 interface SessionOptions {
   profileId: string;
+  profileBlocked?: BrowserManagerOptions['profileBlocked'];
   install: BrowserInstall;
   namespace: string;
   /** agent-browser 会话名 */
@@ -631,6 +634,8 @@ export class BrowserSession {
 
   /** 确保 Chrome 已启动且 Cast 已绑定 CDP 连接 */
   async ensureStarted(): Promise<void> {
+    const blocked = this.opts.profileBlocked?.(this.opts.profileId);
+    if (blocked) throw new HttpError(409, blocked);
     this.stoppedByUser = false;
     await this.chrome.ensure();
     const instanceId = this.chrome.wsEndpoint() ?? (this.chrome.processPid() ? `pid:${this.chrome.processPid()}` : null);
@@ -2580,6 +2585,7 @@ export class BrowserManager {
         : (ownsHelper ? new WindowHelper() : null);
       s = new BrowserSession({
         profileId: id,
+        profileBlocked: this.opts.profileBlocked,
         install: this.opts.install,
         namespace: this.opts.namespace ?? NAMESPACE,
         session: id === DEFAULT_PROFILE ? SESSION : `${SESSION}-${id}`,

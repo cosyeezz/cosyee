@@ -392,7 +392,7 @@ export class CheckinService {
   }
 
   private networkReady(id: string): boolean {
-    return this.deps.networkReady?.(id) !== false;
+    return this.deps.hostBlocked?.(id) === undefined;
   }
 
   private findSource(id: string): CheckinAccountSource | undefined {
@@ -855,7 +855,8 @@ export class CheckinService {
    */
   async claim(id: string): Promise<CheckinAccountEntry> {
     if (!this.findSource(id)) throw new HttpError(404, '账号不存在');
-    if (!this.networkReady(id)) throw new HttpError(409, '请先到「虚拟机与网络」给这个账号选择直连');
+    const blocked = this.deps.hostBlocked?.(id);
+    if (blocked) throw new HttpError(409, blocked);
     const expected = this.balanceGeneration(id);
 
     return this.withAccountLock(id, async () => {

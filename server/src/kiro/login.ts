@@ -61,6 +61,8 @@ export interface KiroAccountHooks {
   stopAccountProcesses(accountId: string): Promise<void>;
   /** 仅有效且未停用的 Kiro 账号返回代次。 */
   generation?(accountId: string): number | undefined;
+  /** 不能从本机替这个账号联网的原因；没给就不限制 */
+  hostBlocked?(accountId: string): string | undefined;
   /** 同步登记；抛错表示未提交。 */
   commitNew(id: string, dir: string, label: string, models?: ApiModelMap): void;
   commitRelogin(accountId: string, label?: string, models?: ApiModelMap, generation?: number): void;
@@ -257,6 +259,8 @@ export class KiroLogin {
       if (typeof raw.accountId !== 'string' || !raw.accountId) throw new HttpError(400, 'accountId 不合法');
       target = raw.accountId;
       existingDir = this.opts.accounts.existingKiroDir(target);
+      const blocked = this.opts.accounts.hostBlocked?.(target);
+      if (blocked) throw new HttpError(409, blocked);
       const running = this.opts.accounts.running(target);
       if (running > 0) {
         throw new HttpError(409, `该账号有 ${running} 个会话正在执行，请等它们结束后再重新登录`);

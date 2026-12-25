@@ -90,6 +90,7 @@ async function until(cond: () => boolean, ms = 2000) {
 function makeHarness(opts: {
   agyPath?: string | null;
   running?: Record<string, number>;
+  hostBlocked?: (id: string) => string | undefined;
   occupied?: (id: string) => boolean;
   livePids?: (id: string) => number[];
   stopAccount?: (id: string) => boolean;
@@ -110,6 +111,7 @@ function makeHarness(opts: {
     store,
     running: (id) => opts.running?.[id] ?? 0,
     occupied: opts.occupied,
+    hostBlocked: opts.hostBlocked,
     livePids: opts.livePids,
     stopAccount,
     resetAccount,
@@ -1484,6 +1486,31 @@ describe('AgyAccounts 额度与账号信息刷新', () => {
       expect(db.get(key)?.observation?.login.status).toBe(mode === '较新观测' ? 'loggedOut' : undefined);
     }
     expect(accountUseCount(db, key)).toBe(0);
+  });
+
+  it('不能从本机联网时：额度、测试、重置探测和重新登录都不起进程，新增账号不受影响', async () => {
+    let blocked: string | undefined = '这个账号选了节点';
+    const spawnProbe = vi.fn((): ChildProcess => { throw new Error('private'); });
+    const h = makeHarness({ spawnProbe, hostBlocked: () => blocked });
+    const id = 'local005';
+    const dir = addStored(h, id, 1);
+    const signal = new AbortController().signal;
+    expect(h.accounts.supportsSnapshotRefresh(id)).toBe(false);
+    expect(await h.accounts.refreshSnapshot(id, 1, signal)).toBe(false);
+    await h.accounts.triggerRefresh(id, dir);
+    await h.accounts.refreshFromLiveProc(id, 1);
+    expect(h.store.accountDb.get({ family: 'agy', id })?.observation?.quota.status).not.toBe('failed');
+    await expect(h.accounts.testAccount(id)).rejects.toMatchObject({ status: 409, message: blocked });
+    expect(() => h.accounts.runResetProbe(id)).toThrow(blocked);
+    expect(() => h.accounts.startLogin({ accountId: id })).toThrow(blocked);
+    expect(spawnProbe).not.toHaveBeenCalled();
+    expect(h.loginSpawns).toHaveLength(0);
+    h.accounts.cancelLogin(h.accounts.startLogin({}).loginId);
+    expect(h.loginSpawns).toHaveLength(1);
+    blocked = undefined;
+    expect(h.accounts.supportsSnapshotRefresh(id)).toBe(true);
+    await h.accounts.refreshSnapshot(id, 1, signal);
+    expect(spawnProbe).toHaveBeenCalledTimes(1);
   });
 
   it('停用账号只允许手动诊断，启动失败后释放操作占用', async () => {

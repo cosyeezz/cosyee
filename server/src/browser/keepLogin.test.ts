@@ -667,6 +667,27 @@ describe('KeepLoginService 核心验收场景', () => {
     expect(svc.get('s1').ruleForked).toBeUndefined();
   });
 
+  it('不能在本机打开的身份不自动保活并给出原因，放开后恢复', () => {
+    const store = new FakeLoginStore();
+    store.seed({ id: 'n1', url: 'https://example.com', account: 'a@example.org', profile: 'default', logicalId: 'lg_default' });
+    const sched = fakeScheduler();
+    let blocked: string | undefined = '这个浏览器身份选了节点';
+    const svc = new KeepLoginService({
+      store, listProfiles: () => ['default'], getSession: () => fakeSession(), scheduler: sched, profileBlocked: () => blocked,
+    });
+    svc.start();
+    expect(sched.jobs.size).toBe(0);
+    expect(svc.get('n1').nextReason).toBe(blocked);
+    blocked = undefined;
+    svc.onStoreChanged();
+    expect(sched.jobs.size).toBe(1);
+    expect(svc.get('n1').nextReason).not.toContain('节点');
+    blocked = '这个浏览器身份选了节点';
+    svc.onStoreChanged();
+    expect(sched.jobs.size).toBe(0);
+    svc.stop();
+  });
+
   it('迁移完成前不调度，快照离线复核期间禁止调度与检查', async () => {
     const store = new FakeLoginStore();
     store.seed({ id: 'm1', url: 'https://example.com', account: 'a@example.org', profile: 'default', logicalId: 'lg_default' });

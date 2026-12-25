@@ -825,7 +825,7 @@ describe('DshAccounts', () => {
   it('虚拟机模式下没选直连：能登录，但不查余额、不测试；选了以后照常', async () => {
     let ready = false;
     const runTest = vi.fn(async () => ({ ok: true, model: 'm', ms: 1 }));
-    const { acc, store, plat } = await setup({ networkReady: () => ready, runTest });
+    const { acc, store, plat } = await setup({ hostBlocked: () => ready ? undefined : '请先到「虚拟机与网络」给这个账号选择直连', runTest });
     const id = (await acc.startLogin({ method: 'apiKey', apiKey: API_KEY })).accountId!;
     const { generation } = store.accountDb.get({ family: 'dsh', id })!;
     const before = plat.calls.length;
@@ -841,6 +841,14 @@ describe('DshAccounts', () => {
     await acc.triggerRefresh(id);
     expect(plat.calls.length).toBeGreaterThan(before);
     expect(await acc.testAccount(id)).toMatchObject({ ok: true });
+  });
+
+  it('留着节点的账号不能在本机重新登录，新增不受影响', async () => {
+    const { acc, plat } = await setup({ loginBlocked: () => '这个账号选了节点' });
+    const id = (await acc.startLogin({ method: 'apiKey', apiKey: API_KEY })).accountId!;
+    const before = plat.calls.length;
+    await expect((async () => acc.startLogin({ method: 'apiKey', apiKey: API_KEY, accountId: id }))()).rejects.toMatchObject({ status: 409, message: '这个账号选了节点' });
+    expect(plat.calls.length).toBe(before);
   });
 
   it('API Key：校验、写凭据和元信息、余额、判重、不泄露 key；无效 key 400，网络失败 502', async () => {

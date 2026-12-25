@@ -622,7 +622,7 @@ describe('CheckinService 自动调度与重启安全', () => {
     const accounts = [makeAccountDir('a1'), makeAccountDir('a2')];
     const svc = track(new CheckinService({
       listAccounts: () => accounts,
-      networkReady: (id) => ready.has(id),
+      hostBlocked: (id) => ready.has(id) ? undefined : '请先到「虚拟机与网络」给这个账号选择直连',
       file: path.join(tmp, 'checkin.json'),
       fetch: f as unknown as typeof fetch,
       random: () => 0.5,

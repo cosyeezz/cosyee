@@ -48,6 +48,8 @@ interface AccountServiceDeps {
       observeStatus(id: string, generation: number, signal: AbortSignal): Promise<boolean>;
     };
   };
+  /** 不能从本机替这个 Claude / Kiro 账号查额度时为 true；没给就不限制 */
+  hostBlocked?(id: string): boolean;
   usage(id: string, dir: string | null, signal: AbortSignal, manual?: boolean): Promise<UsageInfo | null>;
   balance(id: string, dir: string, signal: AbortSignal): Promise<KiroBalance | null>;
   record(id: string, sample: Sample, at: number): void;
@@ -320,9 +322,12 @@ export class AccountService implements AccountSnapshots {
         return family !== 'claude' || !!row.api || this.subscriptionCurrent(row);
       }
       if (family === 'claude') {
+        const isolated = isIsolatedDir(row.dir, 'claude') || isIsolatedDir(row.dir, 'kirocli');
+        // 没发请求不是失败，返回 true 避免采集器进入失败退避，放开后才能马上再查。
+        if (!isolated && this.deps.hostBlocked?.(id)) return true;
         const sampled = await this.sample(row, signal, manual);
         // 虚拟机独立账号未绑定节点或虚拟机未运行时取不到属常态，返回 true 避免采集器进入失败退避。
-        return isIsolatedDir(row.dir, 'claude') || isIsolatedDir(row.dir, 'kirocli') ? true : !!sampled;
+        return isolated || !!sampled;
       }
       const source = sources[family];
       if (!source.supportsSnapshotRefresh(id)) return observed;
@@ -622,6 +627,8 @@ export class AccountService implements AccountSnapshots {
     const { id, generation } = row;
     const started = Date.now();
     const isolated = isIsolatedDir(row.dir, 'claude') || isIsolatedDir(row.dir, 'kirocli');
+    // 没有发出请求，不记成失败，保留原来的额度
+    if (!isolated && this.deps.hostBlocked?.(id)) return null;
     let quota: Sample | undefined;
     try {
       if (row.api?.kind === 'kiro') {

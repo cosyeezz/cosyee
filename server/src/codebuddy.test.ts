@@ -503,7 +503,7 @@ describe('CodeBuddyAccounts', () => {
   it('虚拟机模式下没选直连：能登录，但不起进程、不测试、网关不用；选了以后照常', async () => {
     let ready = false;
     const runTest = vi.fn(async () => ({ ok: true, model: 'm', ms: 1 }));
-    const { acc, local, envs } = await setup({ networkReady: () => ready, runTest });
+    const { acc, local, envs } = await setup({ hostBlocked: () => ready ? undefined : '请先到「虚拟机与网络」给这个账号选择直连', runTest });
     writeCred(local);
     const id = (await acc.startLogin({ method: 'importLocal' })).accountId!;
     expect(acc.list({ probe: true }).list[0]).toMatchObject({ id, loggedIn: true });
@@ -519,6 +519,13 @@ describe('CodeBuddyAccounts', () => {
     await acc.triggerRefresh(id);
     expect(envs.length).toBeGreaterThan(0);
     expect(await acc.testAccount(id)).toMatchObject({ ok: true });
+  });
+
+  it('留着节点的账号不能在本机重新登录，新增不受影响', async () => {
+    const { acc, local } = await setup({ loginBlocked: () => '这个账号选了节点' });
+    writeCred(local);
+    const id = (await acc.startLogin({ method: 'importLocal' })).accountId!;
+    await expect((async () => acc.startLogin({ method: 'importLocal', accountId: id }))()).rejects.toMatchObject({ status: 409, message: '这个账号选了节点' });
   });
 
   it('复制本机登录：立即完成、复制凭据不改本机文件、判重、探测在隔离 home 里起进程且不泄露令牌', async () => {

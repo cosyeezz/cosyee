@@ -173,6 +173,34 @@ it('代理与调度未启动也只读本地身份：两种 default、Pi 有无�
   });
 });
 
+it('Claude 不能从本机联网时不查额度、不记失败并保留原值；放开后照常查询', async () => {
+  const db = memory();
+  const dir = path.join(home, 'sub1');
+  put(dir, '.credentials.json', { claudeAiOauth: { accessToken: fake } });
+  const key = { family: 'claude', id: 'sub1' } as const;
+  db.write([{ op: 'add', family: 'claude', account: { id: 'sub1', label: '', dir, createdAt: 1 } }]);
+  const at = Date.now() - 600_000;
+  db.write([{ op: 'observe', key, generation: 1, value: { at, login: { status: 'loggedIn' }, quota: { kind: 'claude', info: sample(at) } } }]);
+  const before = db.get(key)?.observation?.quota;
+  expect(before).toMatchObject({ status: 'ok' });
+  const { deps, sources, scheduler, open } = fixture(db);
+  sources.claude.observeStatus.mockResolvedValue(true);
+  let blocked = true;
+  const hostBlocked = vi.fn(() => blocked);
+  deps.hostBlocked = hostBlocked;
+  const service = open();
+  await tick();
+  service.start();
+  scheduler.start();
+  await service.refresh(key);
+  expect(hostBlocked).toHaveBeenCalledWith('sub1');
+  expect(deps.usage).not.toHaveBeenCalled();
+  expect(db.get(key)?.observation?.quota).toEqual(before);
+  blocked = false;
+  await service.refresh(key);
+  expect(deps.usage).toHaveBeenCalledTimes(1);
+});
+
 it('运行时只读本机：Pi 退出与恢复、Codex 同号隐藏与换号、Claude 退出换代均不探额度', async () => {
   const store = new StateStore(path.join(home, 'state.json'));
   await store.load();

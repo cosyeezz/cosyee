@@ -128,8 +128,10 @@ interface LoginJob {
 
 export interface DshAccountsDeps {
   store: StateStore;
-  /** 虚拟机模式下账号选了直连才为 true；没给就不限制。登录不受它限制，否则账号没法添加 */
-  networkReady?: (accountId: string) => boolean;
+  /** 不能从本机替这个账号联网的原因；没给就不限制 */
+  hostBlocked?: (accountId: string) => string | undefined;
+  /** 不能在本机重新登录的原因；添加新账号不检查 */
+  loginBlocked?: (accountId: string) => string | undefined;
   occupied?: (id: string) => boolean;
   running?: (accountId: string) => number;
   stopAccount?: (accountId: string, force?: boolean) => boolean;
@@ -512,7 +514,7 @@ export class DshAccounts {
   }
 
   private networkReady(id: string): boolean {
-    return this.deps.networkReady?.(id) !== false;
+    return this.deps.hostBlocked?.(id) === undefined;
   }
 
   supportsSnapshotRefresh(id: string): boolean {
@@ -856,6 +858,8 @@ export class DshAccounts {
     if (!this.resolveFn()) throw new HttpError(503, '没有安装 DeepSeek Harness（npm i -g @deepseek-ai/dsh）');
     if (this.pendingLogin !== undefined || this.busy()) throw new HttpError(409, '已有一个登录正在进行');
     const label = cleanLabel(opts.label);
+    const blocked = typeof opts.accountId === 'string' ? this.deps.loginBlocked?.(opts.accountId) : undefined;
+    if (blocked) throw new HttpError(409, blocked);
     const target = this.parseTarget(opts.accountId);
     try {
       if (method === 'apiKey') {
@@ -1211,7 +1215,8 @@ export class DshAccounts {
   testAccount(id: string): Promise<AccountTestResult> {
     const a = this.find(id);
     if (!a) return Promise.reject(new HttpError(404, '账号不存在'));
-    if (!this.networkReady(id)) return Promise.reject(new HttpError(409, '请先到「虚拟机与网络」给这个账号选择直连'));
+    const blocked = this.deps.hostBlocked?.(id);
+    if (blocked) return Promise.reject(new HttpError(409, blocked));
     const binPath = this.resolveFn();
     if (!binPath) return Promise.reject(new HttpError(503, '没有安装 DeepSeek Harness（dsh）'));
     const existing = this.testing.get(id);

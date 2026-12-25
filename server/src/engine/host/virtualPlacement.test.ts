@@ -96,10 +96,12 @@ function bindings(bound: Record<string, string>) {
   };
 }
 const blocked = ['', { mode: 'proxy', state: 'blocked', reason: '请先为账号选择网络' }];
+const needDirect = ['', { mode: 'proxy', state: 'blocked', reason: '请先到「虚拟机与网络」给这个账号选择直连' }];
 
 it('没配置网络的账号都不能启动，不会得到本机运行', () => {
   const at = bindings({});
-  for (const type of ['claude', 'codex', 'pi', 'agy', 'kirocli', 'codebuddy', 'dsh', 'unknown']) expect(at(type)).toEqual(blocked);
+  for (const type of ['claude', 'codex', 'pi', 'agy', 'kirocli', 'unknown']) expect(at(type)).toEqual(blocked);
+  for (const type of ['codebuddy', 'dsh']) expect(at(type)).toEqual(needDirect);
 });
 
 it('只有 CodeBuddy 和 DSH 选直连后在本机运行，其余类型的直连仍在虚拟机', () => {
@@ -115,6 +117,6 @@ it('只有 CodeBuddy 和 DSH 选直连后在本机运行，其余类型的直连
 
 it('配置文件被手工改成节点时，CodeBuddy 和 DSH 仍然阻断', () => {
   const at = bindings({ codebuddy: 'ns1', dsh: 'ns1' });
-  expect(at('codebuddy')).toEqual(blocked);
-  expect(at('dsh')).toEqual(blocked);
+  expect(at('codebuddy')).toEqual(needDirect);
+  expect(at('dsh')).toEqual(needDirect);
 });

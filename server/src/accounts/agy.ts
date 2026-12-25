@@ -72,6 +72,8 @@ export interface AgyAccountRef {
 
 export interface AgyAccountsDeps {
   store: StateStore;
+  /** 不能从本机替这个账号联网的原因；没给就不限制 */
+  hostBlocked?: (accountId: string) => string | undefined;
   /** 某账号正在执行的委派任务数 */
   running?: (accountId: string) => number;
   /** 主会话或常驻池仍在占用，移除和重登前检查。 */
@@ -442,6 +444,11 @@ export class AgyAccounts {
     return this.isolated || isIsolatedDir(dir, 'agy') ? null : this.resolveFn();
   }
 
+  /** 虚拟机模式全程走虚拟机，不经过这个判断 */
+  private blocked(id: string): string | undefined {
+    return this.isolated ? undefined : this.deps.hostBlocked?.(id);
+  }
+
   /** 虚拟机模式由虚拟机安装，不看本机 */
   installed(): boolean {
     return this.isolated || this.resolveFn() !== null;
@@ -759,7 +766,7 @@ export class AgyAccounts {
 
   supportsSnapshotRefresh(id: string): boolean {
     const row = this.available(id);
-    return !!row?.dir && hasTokenFile(row.dir) && (this.isolated ? !!this.deps.vmQuota : this.hostBin(row.dir) !== null);
+    return !!row?.dir && hasTokenFile(row.dir) && (this.isolated ? !!this.deps.vmQuota : this.hostBin(row.dir) !== null && !this.blocked(id));
   }
 
   async refreshSnapshot(id: string, generation: number, signal: AbortSignal, manual = false): Promise<boolean> {
@@ -767,7 +774,7 @@ export class AgyAccounts {
     const row = this.available(id, generation);
     if (!row?.dir || !hasTokenFile(row.dir)) return false;
     if (this.isolated) return this.refreshVm(id, row.dir, generation, signal, manual);
-    if (!this.hostBin(row.dir)) return false;
+    if (!this.hostBin(row.dir) || this.blocked(id)) return false;
     const ok = await this.refresh(id, row.dir, generation, signal);
     return !signal.aborted && ok;
   }
@@ -901,7 +908,7 @@ export class AgyAccounts {
   /** 触发后台刷新（同账号并发去重）：有存活委派进程时直接读其 language server，否则起一次性探测进程 */
   async triggerRefresh(id: string, dir: string): Promise<void> {
     const row = this.available(id);
-    if (row?.dir !== dir || !hasTokenFile(dir) || !this.hostBin(dir)) return;
+    if (row?.dir !== dir || !hasTokenFile(dir) || !this.hostBin(dir) || this.blocked(id)) return;
     await this.refresh(id, dir, row.generation);
   }
 
@@ -935,7 +942,7 @@ export class AgyAccounts {
    */
   async refreshFromLiveProc(id: string, pid?: number, opts: { retry?: boolean } = {}): Promise<void> {
     const acc = this.available(id);
-    if (!acc?.dir || !hasTokenFile(acc.dir) || !this.hostBin(acc.dir)) return;
+    if (!acc?.dir || !hasTokenFile(acc.dir) || !this.hostBin(acc.dir) || this.blocked(id)) return;
     const existing = this.probing.get(id);
     if (existing?.generation === acc.generation) { await existing.promise; return; }
     const dir = acc.dir;
@@ -1220,6 +1227,8 @@ export class AgyAccounts {
     if (stored && !this.usable(stored.dir)) return Promise.reject(this.wrongMode());
     const row = this.available(id, undefined, manual);
     if (!row?.dir) return Promise.reject(new HttpError(404, '账号不存在'));
+    const blocked = this.blocked(id);
+    if (blocked) return Promise.reject(new HttpError(409, blocked));
     const dir = row.dir;
     const agyPath = this.hostBin(dir);
     if (this.isolated && !this.deps.vmTest) return Promise.reject(new HttpError(503, '虚拟机引擎不可用'));
@@ -1527,6 +1536,8 @@ export class AgyAccounts {
     assertAccountAvailable(this.deps.store.accountDb, { family: 'agy', id });
     if (!dir || !lstat(dir)?.isDirectory()) throw new HttpError(404, '账号不存在');
     if (start && this.isolated) throw new HttpError(409, '虚拟机里的账号还不支持重置探测');
+    const blocked = start ? this.blocked(id) : undefined;
+    if (blocked) throw new HttpError(409, blocked);
     if (start && !hasTokenFile(dir)) throw new HttpError(400, '该账号还没有登录');
     const owner = this.probeOwners.get(id);
     if (owner && (owner.generation !== row.generation || !owner.current())) {
@@ -1726,6 +1737,8 @@ export class AgyAccounts {
       target = opts.accountId;
     }
     if (!agyPath) return this.startVmLogin(target, opts.label);
+    const blocked = target !== null ? this.blocked(target) : undefined;
+    if (blocked) throw new HttpError(409, blocked);
     const original = target !== null ? this.reloginTarget(target) : null;
     if (original && !this.usable(original.dir)) throw this.wrongMode();
     // 重新登录也先登录到临时目录，成功后再只替换令牌文件，失败不破坏原登录与会话记录

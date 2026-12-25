@@ -445,6 +445,11 @@ export class KiroService {
     if (this.vmLogin) throw new HttpError(409, KIRO_VM_ONLY);
   }
 
+  private assertNetwork(id: string): void {
+    const blocked = this.accounts.hostBlocked?.(id);
+    if (blocked) throw new HttpError(409, blocked);
+  }
+
   private checkBusy(force: boolean, what: string): void {
     const busy = this.busySessionCount();
     if (busy > 0 && !force) throw new RunningError(busy, `有 ${busy} 个 Kiro 会话正在执行，${what}会中断它们`);
@@ -498,6 +503,7 @@ export class KiroService {
 
   async balance(accountId: string): Promise<KiroBalance> {
     this.assertHost();
+    this.assertNetwork(accountId);
     const generation = this.balanceGeneration(accountId);
     if (generation === null) throw new HttpError(409, '账号状态已变化');
     const previous = this.balances.get(accountId);
@@ -561,11 +567,13 @@ export class KiroService {
 
   /** 重新拉取账号的模型列表并写回映射（失败保留旧映射）；映射变化时通知账号重置 */
   async refreshModels(accountId: string): Promise<boolean> {
+    this.assertNetwork(accountId);
     return this.admin.refreshModels(accountId, this.accounts.existingKiroDir(accountId));
   }
 
   /** 账号可用的模型列表（映射表下拉用） */
-  modelList(accountId: string): Promise<ApiModelListing> {
+  async modelList(accountId: string): Promise<ApiModelListing> {
+    this.assertNetwork(accountId);
     return this.admin.listModels(this.accounts.existingKiroDir(accountId));
   }
 

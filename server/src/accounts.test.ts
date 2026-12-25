@@ -907,6 +907,37 @@ describe('Accounts', () => {
     expect(reads).not.toHaveBeenCalled();
   });
 
+  it('不能从本机联网时：测试、重置探测、重新登录和拉模型都报原因且不发请求，新增账号不受影响', async () => {
+    let blocked: string | undefined;
+    const spawnTest = vi.fn(() => {
+      const proc = new FakeProc();
+      queueMicrotask(() => proc.stdout.write(JSON.stringify({ type: 'result', result: 'ok' }) + '\n'));
+      return proc as unknown as ChildProcess;
+    });
+    const a = makeAccounts({ extraDeps: { spawnTest, hostBlocked: () => blocked } });
+    const { id } = addAccount(a, 'gate-1', 'Gate');
+    const api = await a.accounts.saveApi({ baseUrl: 'https://proxy.test', apiKey: 'mock-key' });
+    const request = vi.fn(async () => Response.json({ data: [{ id: 'm1' }] }));
+    vi.stubGlobal('fetch', request);
+    blocked = '这个账号选了节点';
+    const login = a.proc();
+    const denied = { status: 409, message: blocked };
+    await expect(a.accounts.testAccount(id)).rejects.toMatchObject(denied);
+    await expect(a.accounts.modelList({ id: api })).rejects.toMatchObject(denied);
+    expect(() => a.accounts.runResetProbe(id)).toThrow(blocked);
+    expect(() => a.accounts.setResetProbe(id, true)).toThrow(blocked);
+    a.accounts.setResetProbe(id, false);
+    expect(() => a.accounts.startLogin({ accountId: id })).toThrow(blocked);
+    expect(a.proc()).toBe(login);
+    expect(spawnTest).not.toHaveBeenCalled();
+    expect(request).not.toHaveBeenCalled();
+    addAccount(a, 'gate-2', 'Other');
+    expect(await a.accounts.modelList({ baseUrl: 'https://proxy.test', apiKey: 'mock-key' })).toMatchObject({ models: ['m1'] });
+    blocked = undefined;
+    expect((await a.accounts.testAccount(id)).ok).toBe(true);
+    expect(await a.accounts.modelList({ id: api })).toMatchObject({ models: ['m1'] });
+  });
+
   it('实测成功优先于瞬时凭据缺失，不保存回复和原始错误', async () => {
     let at = 1_000;
     const a = makeAccounts({ extraDeps: {

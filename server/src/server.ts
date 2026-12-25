@@ -25,7 +25,7 @@ import type { AddressInfo } from 'node:net';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { sanitizeIdleCompact } from '@cosyee/shared';
-import { DELEGATE_BACKEND_IDS, familyForBackend, isDelegateBackendId, KIROCLI_NOT_INSTALLED, type AccountRef, type ClientMsg, type DelegateAccountGroup, type DelegateBackendId, type DelegateModelList, type PriceTable, type ServerMsg, type SubagentAccountOption, type UsageInfo } from '@cosyee/shared';
+import { backendForGroup, DELEGATE_BACKEND_IDS, familyForBackend, isDelegateBackendId, KIROCLI_NOT_INSTALLED, type AccountRef, type ClientMsg, type DelegateAccountGroup, type DelegateBackendId, type DelegateModelList, type PriceTable, type ServerMsg, type SubagentAccountOption, type UsageInfo } from '@cosyee/shared';
 import { WebSocket, WebSocketServer } from 'ws';
 import { AccountProvider } from './account.js';
 import { AgyAccounts } from './accounts/agy.js';
@@ -70,6 +70,7 @@ import { CodexBackend, CodexPool, type CodexAccountSource } from './delegate/cod
 import { CodexCli } from './delegate/codexCli.js';
 import { PiBackend } from './delegate/piBackend.js';
 import { PiCli } from './delegate/piCli.js';
+import { createBrowserGate, createCanRun, createHostGate } from './hostGate.js';
 import { accountCandidates, setDefaultRouteDeps, type RouteDeps } from './delegate/routes.js';
 import { BrowserInstall } from './browser/install.js';
 import { createLoginStates } from './browser/loginState.js';
@@ -396,6 +397,14 @@ async function assembleServer(
   const owned = opened?.placement;
   // 看保存的运行位置，不看虚拟机是否打开：打不开时账号仍用隔离目录，不读本机登录。
   const vmMode = opened?.mode === 'wsl2';
+  const accountBindings = (owned ?? opts.enginePlacement)?.routing.bindings;
+  const hostGate = createHostGate(accountBindings);
+  const canRun = createCanRun(accountBindings);
+  const hostBlocked = (type: string) => (id: string) => hostGate(type, id);
+  // 虚拟机模式的登录在虚拟机里进行，或按各类型自己的规则先选网络
+  const loginBlocked = (type: string) => vmMode ? undefined : hostBlocked(type);
+  // Kiro 账号由 Claude 和 Kiro CLI 两种方式使用，任一种留着节点都不从本机联网
+  const kiroBlocked = (id: string) => hostGate('claude', id) ?? hostGate('kirocli', id);
   const wantPort = opts.port ?? (process.env.COSYEE_PORT ? Number(process.env.COSYEE_PORT) : 7878);
   const accountDb = store.accountDb;
   // 先建立代理或阻断外网，再初始化可能出网的服务。
@@ -1138,8 +1147,13 @@ async function assembleServer(
   };
   // 选中翻译引擎：按「全局设置 → 翻译」选的路线保持一个待命进程；固定空目录做 cwd，不带项目上下文
   const translateCwd = () => path.join(dataHome(), 'translate');
+  // 自动挑选时跳过现在不能运行的账号；一个都不能运行时保留原样，由引擎说明原因
+  const runnable = (type: string, ids: string[]) => {
+    const usable = ids.filter(id => canRun(type, id));
+    return usable.length ? usable : ids;
+  };
   const translateCandidates = (r: { group: DelegateAccountGroup; model: string | null }) =>
-    accountCandidates(r.group, { model: r.model, deps: routeDeps });
+    runnable(backendForGroup(r.group), accountCandidates(r.group, { model: r.model, deps: routeDeps }));
   const claudeOneShotDeps = {
     executionGeneration: (id: string) => executionGeneration('claude', id),
     spawn: spawnSubagent,
@@ -1268,6 +1282,19 @@ async function assembleServer(
     ...(m.effortDescriptions !== undefined ? { effortDescriptions: m.effortDescriptions } : {}),
     ...(m.unsupportedEfforts !== undefined ? { unsupportedEfforts: m.unsupportedEfforts } : {}),
   }));
+  // 不能从本机联网的账号改由引擎取模型，在它自己的位置运行
+  const engineModels = async (type: string, accountId: string) => {
+    if (!dual) return [];
+    const list = await (await dual.local.registry.get(type)).models({ account: { machine: 'local', type, accountId } });
+    return list.map(m => ({
+      id: m.id, name: m.label || m.id,
+      ...(m.efforts ? { efforts: [...m.efforts] } : {}),
+      ...(m.defaultEffort ? { defaultEffort: m.defaultEffort } : {}),
+      ...(m.effortDescriptions ? { effortDescriptions: { ...m.effortDescriptions } } : {}),
+      ...(m.unsupportedEfforts ? { unsupportedEfforts: [...m.unsupportedEfforts] } : {}),
+      ...(m.isDefault ? { isDefault: true } : {}),
+    }));
+  };
   let stopDelegateWatch: (() => void) | undefined;
   let automationFrames: ReturnType<typeof createGlobalNotifier> | undefined;
   const placement = owned ?? opts.enginePlacement;
@@ -1437,18 +1464,10 @@ async function assembleServer(
         : engine === 'codebuddy' ? codebuddyAccounts : engine === 'dsh' ? dshAccounts : piAccounts;
       return !store.isAccountDisabled(engine, id) && source?.loggedIn(id) === true;
     },
-    acpModels: async (engine, id) => {
-      if (!dual) return [];
-      const list = await (await dual.local.registry.get(engine)).models({
-        account: { machine: 'local', type: engine, accountId: id },
-      });
-      return list.map(m => ({
-        id: m.id, name: m.label || m.id,
-        ...(m.efforts ? { efforts: [...m.efforts] } : {}),
-        ...(m.isDefault ? { isDefault: true } : {}),
-      }));
-    },
+    acpModels: engineModels,
     codexModels: async (accountId, refresh) => {
+      const id = accountId || codexAccounts?.activeId();
+      if (dual && id && hostGate('codex', id)) return engineModels('codex', id);
       const list = await codexBackend.models({ cwd: cosyeeHome(), accountId, refresh });
       return mapCodexModels(list);
     },
@@ -1463,6 +1482,7 @@ async function assembleServer(
     agyModels: async (id, refresh) => {
       const account = id ? agyAccounts?.accountFor(id) : agyAccounts?.activeAccount();
       if (vmMode) return account ? (await vmAgyModels(account.id)).map(m => ({ id: m.id, name: m.label, efforts: m.efforts })) : [];
+      if (dual && account && hostGate('agy', account.id)) return engineModels('agy', account.id);
       const binPath = resolveAgy();
       if (!account || !binPath) return [];
       if (refresh || !acpPool.cachedModels(binPath, account.id)) {
@@ -1479,6 +1499,7 @@ async function assembleServer(
     piModels: async (id, refresh) => {
       const acc = id ? piAccounts?.accountFor(id) : piAccounts?.active();
       if (!acc) return [];
+      if (dual && hostGate('pi', acc.id)) return engineModels('pi', acc.id);
       const list = await piBackend.models({ cwd: cosyeeHome(), accountId: acc.id, refresh });
       return list.models.map(m => {
         const efforts = normalizePiEfforts(m.efforts);
@@ -1984,7 +2005,7 @@ async function assembleServer(
       if (effEngine === 'codex') {
         const id = accountId || (binding?.engine === 'codex' ? binding.accountId : undefined);
         const account = id ? codexAccounts?.accountFor(id) : codexAccounts?.active();
-        if (!account || codexAccounts?.accountKind(account.id) === 'api') return Promise.resolve(null);
+        if (!account || codexAccounts?.accountKind(account.id) === 'api' || hostGate('codex', account.id)) return Promise.resolve(null);
         const p: UsageProvider = providerFor(usages, () => new UsageProvider({
           async fetchWithInvalidation(invalidate) {
             const info = resolveCodexInfo();
@@ -2004,7 +2025,7 @@ async function assembleServer(
       if (effEngine === 'agy') {
         const id = accountId || (binding?.engine === 'agy' ? binding.accountId : undefined);
         const account = id ? agyAccounts?.accountFor(id) : agyAccounts?.activeAccount();
-        if (!account) return Promise.resolve(null);
+        if (!account || (!vmMode && hostGate('agy', account.id))) return Promise.resolve(null);
         const p: UsageProvider = providerFor(usages, d => new UsageProvider({
           fetchWithInvalidation: invalidate => accountSnapshots.directUsage(
             { family: 'agy', id: account.id }, d, async signal => {
@@ -2066,7 +2087,7 @@ async function assembleServer(
         }), a.id, a.dir).get(refresh);
       }
       // 虚拟机模式下本机账号不能用，也不能为它启动本机 Claude
-      if (vmMode) return null;
+      if (vmMode || (accounts?.isKiro(a.id) ? kiroBlocked(a.id) : hostGate('claude', a.id))) return null;
       // Kiro 账号：刷新时先从内置服务重新拉模型并写回映射（会触发账号重置），再取模型表；拉取失败保留旧映射
       if (refresh && accounts?.isKiro(a.id)) await kiro?.refreshModels(a.id).catch(() => false);
       if (closingAccounts) return null;
@@ -2149,6 +2170,7 @@ async function assembleServer(
   } : undefined;
   accounts = new Accounts({
     store,
+    hostBlocked: id => accounts?.isKiro(id) ? kiroBlocked(id) : hostGate('claude', id),
     isolated: vmMode,
     vmLogin: vmMode ? {
       ready: vmLoginReady('claude'),
@@ -2227,6 +2249,7 @@ async function assembleServer(
   accounts.init();
   kiro = new KiroService({
     accounts: {
+      hostBlocked: kiroBlocked,
       listKiroAccounts: () => accounts!.listKiroAccounts(),
       allocateNewDir: () => accounts!.allocateKiroDir(),
       existingKiroDir: (id) => accounts!.existingKiroDir(id),
@@ -2301,6 +2324,7 @@ async function assembleServer(
   process.once('exit', onExitProxy);
   agyAccounts = new AgyAccounts({
     store,
+    hostBlocked: hostBlocked('agy'),
     isolated: vmMode,
     // 这时其他账号服务还没建好，不能在这里取引擎，登录时才取。
     vmLogin: vmMode ? {
@@ -2337,6 +2361,8 @@ async function assembleServer(
   agyAccounts.init();
   codexAccounts = new CodexAccounts({
     store,
+    hostBlocked: hostBlocked('codex'),
+    loginBlocked: loginBlocked('codex'),
     running: (id) => running({ family: 'codex', id }),
     ...externalOccupancy('codex'),
     stopAccount: (id, force) => codexPools.every(pool => pool.stopAccount(id, force)),
@@ -2346,12 +2372,10 @@ async function assembleServer(
     onChanged: () => { notifyProjection?.(['codex']); notifyCodexChanged(); },
   });
   codexAccounts.init();
-  // 只能直连的两种类型：没选直连之前，本机不替它们查额度、测试或签到
-  const directReady = (type: 'codebuddy' | 'dsh') => vmMode
-    ? (id: string) => placement?.routing?.bindings.namespaceOf({ machine: 'local', type, accountId: id }) === null : undefined;
   codebuddyAccounts = new CodeBuddyAccounts({
     store,
-    networkReady: directReady('codebuddy'),
+    hostBlocked: hostBlocked('codebuddy'),
+    loginBlocked: loginBlocked('codebuddy'),
     running: (id) => running({ family: 'codebuddy', id }),
     ...externalOccupancy('codebuddy'),
     stopAccount: (id, force) => acpPools.codebuddy.every(pool => pool.stopAccount(id, force)),
@@ -2409,7 +2433,7 @@ async function assembleServer(
       } catch { return undefined; }
     },
     listAccounts: () => codebuddyAccounts?.listRaw() ?? [],
-    networkReady: directReady('codebuddy'),
+    hostBlocked: hostBlocked('codebuddy'),
     file: path.join(opts.stateFile ? path.dirname(opts.stateFile) : cosyeeHome(), 'checkin.json'),
   });
   const vault = new VaultService({
@@ -2509,7 +2533,8 @@ async function assembleServer(
   });
   dshAccounts = new DshAccounts({
     store,
-    networkReady: directReady('dsh'),
+    hostBlocked: hostBlocked('dsh'),
+    loginBlocked: loginBlocked('dsh'),
     running: (id) => running({ family: 'dsh', id }),
     ...externalOccupancy('dsh'),
     stopAccount: (id, force) => acpPools.dsh.every(pool => pool.stopAccount(id, force)),
@@ -2519,6 +2544,8 @@ async function assembleServer(
   dshAccounts.init();
   piAccounts = new PiAccounts({
     store,
+    hostBlocked: hostBlocked('pi'),
+    loginBlocked: loginBlocked('pi'),
     snapshotActiveId: () => {
       try { return accountsOpen() ? snapshotActiveId?.('pi') ?? null : null; }
       catch { return null; }
@@ -2644,9 +2671,10 @@ async function assembleServer(
     },
     running,
     occupied,
+    hostBlocked: id => (accounts?.isKiro(id) ? kiroBlocked(id) : hostGate('claude', id)) !== undefined,
     usage: (id, dir, signal, manual = false) => isIsolatedDir(dir, 'claude')
       ? fetchIsolatedClaudeQuota(vmBridge, id, manual, signal)
-      : vmMode ? Promise.resolve(null) : fetchUsage(dir, signal),
+      : fetchUsage(dir, signal),
     balance: async (id, dir, signal) => {
       // 旧 balance() 还会枚举全部凭据同步邮箱。这里只用同一 Admin 单账号余额入口，不启动服务。
       if (signal.aborted || !kiro!.proxy.isRunning() || kiro!.proxy.serviceState().proxy !== 'ready') return null;
@@ -2715,8 +2743,10 @@ async function assembleServer(
   const stopUploadSweeper = startUploadSweeper();
 
   // COSYEE_BROWSER_NAMESPACE：只给测试用（另起一个服务时用另一套 agent-browser 后台进程，不碰正在用的浏览器）
+  const browserBlocked = opened && !vmMode ? createBrowserGate(topology?.browserEgress, opened.problem) : undefined;
   const browser = new BrowserManager({
     profilesOnly: vmMode,
+    profileBlocked: browserBlocked,
     onLoginTabs: (profile, tabs) => keepLogin.observeTabs(profile, tabs),
     cards: manager.browserCards,
     currentTurnUserId: id => manager.currentTurnUserId(id),
@@ -2754,6 +2784,7 @@ async function assembleServer(
   const keepLogin = new KeepLoginService({
     store: loginStore,
     listProfiles: () => browser.status().profiles.map(p => p.id),
+    profileBlocked: browserBlocked,
     isVaultLocked: () => !vault.isEnabled() || vault.isLocked(),
     awaitMigration: true,
     isSnapshotRestoring: () => vault.isRestorePaused(),
@@ -2792,6 +2823,8 @@ async function assembleServer(
     onLoggedOut: (item) => broadcastGlobal({ t: 'browser.login', item }),
     onChanged: () => broadcastGlobal({ t: 'browser.login.changed' }),
   });
+  // 本机模式下清除或选了节点后，马上重排这个身份的自动保活
+  if (!vmMode) topology?.browserEgress.onChange(() => keepLogin.onStoreChanged());
   let legacyMigrated = false;
   const migrateLegacyKeepLogin = async () => {
     if (legacyMigrated || !vault.isEnabled() || vault.isLocked()) return;
