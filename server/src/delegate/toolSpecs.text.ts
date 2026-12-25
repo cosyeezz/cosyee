@@ -1,4 +1,4 @@
-import type { AgentName } from './phase3-tools.contract.js';
+import type { AgentName } from './toolSpecs.contract.js';
 
 export const agentText = {
   AgentList: {

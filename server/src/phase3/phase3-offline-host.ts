@@ -1,5 +1,5 @@
 import { deliveryJournal } from '../collab/phase3-mail.js';
-import { adaptLegacyAgentCall } from '../delegate/phase3-tools.js';
+import { adaptLegacyAgentCall } from '../delegate/toolSpecs.js';
 import { acquireDeliveryLease } from './phase3-lease.js';
 import type { Storage } from '../storage/index.js';
 import { PromptService } from '../systemPrompt/phase3.js';

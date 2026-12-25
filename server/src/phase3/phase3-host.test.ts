@@ -5,7 +5,7 @@ import { expect,it,vi } from 'vitest';
 import { createLocalDualRuntime } from '../engine/host/assemble.js';
 import { CapabilityService } from '../capabilities/service.js';
 import { createAppTools,type AppToolContext } from '../engine/host/appTools.js';
-import { agentNames,type AgentAccess,type AgentPorts } from '../delegate/phase3-tools.contract.js';
+import { agentNames,type AgentAccess,type AgentPorts } from '../delegate/toolSpecs.contract.js';
 
 it.each(['codex','pi'] as const)('binds five tools through %s host with live revocation and disposal',async engine=>{
   const cwd=mkdtempSync(join(tmpdir(),'p3-host-'));

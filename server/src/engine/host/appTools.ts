@@ -1,5 +1,5 @@
-import { createAgentTools } from '../../delegate/phase3-tools.js';
-import { agentNames, type AgentPorts, type AgentScope } from '../../delegate/phase3-tools.contract.js';
+import { createAgentTools } from '../../delegate/toolSpecs.js';
+import { agentNames, type AgentPorts, type AgentScope } from '../../delegate/toolSpecs.contract.js';
 import { randomUUID } from 'node:crypto';
 import { canonicalCosyeeToolName, type EngineToolActivity, type MainEngineId, type SessionConfig } from '@cosyee/shared';
 import { isDelegateBackendId } from '@cosyee/shared';

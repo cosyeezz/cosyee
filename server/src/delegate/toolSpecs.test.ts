@@ -1,8 +1,8 @@
 import { expect, it, vi } from 'vitest';
 import { EngineTools } from '../engine/tools/session.js';
 import { claudeSdk } from '../engine/tools/hosted.js';
-import { adaptLegacyAgentCall, createAgentTools } from './phase3-tools.js';
-import { agentNames, type AgentAccess, type AgentPorts, type AgentRender } from './phase3-tools.contract.js';
+import { adaptLegacyAgentCall, createAgentTools } from './toolSpecs.js';
+import { agentNames, type AgentAccess, type AgentPorts, type AgentRender } from './toolSpecs.contract.js';
 
 const start = { description: 'Check', message: 'Check fixture' };
 const target = { sessionId: 'D', relation: 'delegate' as const, version: 'T1', running: true };

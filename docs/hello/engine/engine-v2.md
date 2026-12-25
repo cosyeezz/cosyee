@@ -13,7 +13,7 @@ paths:
   - server/src/engine/host/appTools.ts
   - server/src/engine/host/appToolsDelegate.ts
   - server/src/engine/host/appResources.ts
-  - server/src/delegate/phase3-tools.ts
+  - server/src/delegate/toolSpecs.ts
   - server/src/engine/tools/
   - shared/src/engine/tooling.ts
   - shared/src/engine/capabilities.ts
