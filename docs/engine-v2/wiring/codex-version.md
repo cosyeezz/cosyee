@@ -1,5 +1,7 @@
 # Codex 版本确认：接线说明
 
+> 现状：历史接线记录；旧主会话引擎与旧 `delegate/codexAppServer.ts` 进程池已删除，版本确认逻辑现统一位于新引擎 `server/src/engine/adapters/codex/pool.ts`。
+
 ## 规则
 
 | 探测版本 | 握手版本 | 结果 |

@@ -1,5 +1,7 @@
 # step2-oneshot：翻译 / 通用辅助文本改用新 Engine 会话
 
+> 现状：历史接线记录；已接入生产，旧翻译执行器（`translate/{claude,codex,pi,acp}Runner.ts`）与旧进程池均已删除，纯文本任务一律拒绝工具权限请求。
+
 本轮修复已通过相关测试和类型检查，尚未接入生产调用点。
 本包没有改任何生产调用点，旧 `translate/*`、`mail/ai.ts`、`tabs/ai.ts`、`vault/ai.ts`、`evolve/*`、`server.ts` 等保持原样。
 

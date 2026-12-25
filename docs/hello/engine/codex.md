@@ -1,28 +1,27 @@
 ---
 paths:
   - server/src/engine/adapters/codex/
-  - server/src/delegate/codexAppServer.ts
   - server/src/delegate/codexEvents.ts
   - server/src/engine/kit/transcript.ts
 ---
 
 ## 概要
 
-主会话与委派均走 [新引擎](local-dual.md)（`server/src/engine/adapters/codex/`），旧 `engine/codex/` 独立运行器已移除。账号服务与文本翻译仍暂用 `delegate/codexAppServer.ts` 的 `CodexPool`。
+主会话、委派、账号测试与纯文本任务均走 [新引擎](local-dual.md)（`server/src/engine/adapters/codex/`，含新引擎 `CodexPool`）。
 - 本机 V2 续接核对应用会话、原生线程、工作目录和受管账号目录。换号需要源账号下匹配线程的 rollout，只有内存线程的合成 CLI 无法验证迁移。分支按新应用编号保存文件，原生编号另存。停服时后台池的 close 等待 whenClosed，版本查询仍有单独的退出窗口。
 - 合成验证仍观察到同一图片传两份、未回执即退出时普通输入转为已确认。turn/start 回应与通知同批到达也有丢失增量的风险。不要据此重发，先核查回执、原生历史和可见终态。
 - 按执行账号的 models_cache.json 和当前模型推断 MCP 默认加载策略，支持搜索或 code_mode_only 时按需访问。缓存缺失时不分类。模型信息不能证明具体工具已加载，不标 loaded。
 
-- createCodexEngine 为每个会话创建独立 CodexProc。最低支持 Codex 0.145.0，探测到 0.144.x 在创建进程前直接提示升级（不再拼可运行但暴露原生子代理的弱参数）。跳过委派 tuning，启动与恢复都传 developerInstructions 和 shell 会话身份，并固定带主会话原生子代理禁用参数（`codexNativeSubagentArgs` 按版本分层：支持的 >= 0.145.0 版本都传 `-c features.multi_agent_v2=false`、线程上限 1 与 `-c agents.enabled=false`；`-c features.multi_agent_v2.disable_native_tools=true` 仅在 >= 0.163.0 传；探测不到版本时先只传前三项，见下条）；保留原来的 `-c tools.experimental_request_user_input.enabled=false` 策略，主会话通过 Cosyee 桥的 AskUserQuestion 提问，不开放原生 request_user_input。nativeId 保存 threadId，恢复时只读宿主转录，不导入原生 turns。
-- 版本确认（主会话 CodexProc、委派池、新适配器 CodexPool.open 同一规则）：`--version` 探测为空时用共用三项启动，再以 `initialize` 回应 userAgent 里的版本为准，确认后才发 `initialized`。实际版本需要的禁用参数与已传的不同，就关掉进程、用该版本的参数重开一次；低于 0.145.0、仍无版本或重开后又变，一律拒绝并给出诊断。启动和握手报错不重试。接线说明见 docs/engine-v2/wiring/codex-version.md。
-- initInfo 和 turnStart 共用 sessionInfo。工具目录按模型区分原生工具差异（`staticEngineTools` 中 `gpt-5.5` 含 `apply_patch`，`gpt-5.4` 等不含），维持 `-c features.hooks=false`、`skills.include_instructions=false` 等禁用项；`fileChange` 映射到 Write 或 Edit，`webSearch` 映射到 WebSearch 或 WebFetch，`commandExecution` 经 `unwrapShellCommand` 保留识别出的 `PowerShell`/`Cmd`/`Bash` 展示名（`rawTool` 仍为 `exec_command`），`imageView` 独立映射到 `view_image`（不再折叠进 Read）并作为原生必需工具锁定（engine/codex/events.ts:35-40、engine/kit/catalog.ts:86-137、engine/kit/toolNames.ts:75-99）。
-- CodexEvents 把通知交给 CcShaper。system init 和 result 仅实时发送，TranscriptStore 与 Agy、Pi 共用落盘规则。CodexUsageAdapter 单独向账本报告用量。get_context_usage 取最近一次 last.totalTokens 和 modelContextWindow，缺数据时返回空对象。
+- 适配器在 `server/src/engine/adapters/codex/`（`driver.ts`、`pool.ts`）管理 app-server 进程。最低支持 Codex 0.145.0，探测到 0.144.x 在创建进程前直接提示升级（不再拼可运行但暴露原生子代理的弱参数）。启动与恢复都传 `developerInstructions` 和 shell 会话身份，并固定带原生子代理禁用参数（`codexNativeSubagentArgs` 按版本分层：支持的 >= 0.145.0 版本都传 `-c features.multi_agent_v2=false`、线程上限 1 与 `-c agents.enabled=false`；`-c features.multi_agent_v2.disable_native_tools=true` 仅在 >= 0.163.0 传；探测不到版本时先只传前三项，见下条）；保留原来的 `-c tools.experimental_request_user_input.enabled=false` 策略，主会话通过 Cosyee 桥的 AskUserQuestion 提问，不开放原生 request_user_input。nativeId 保存 threadId，恢复时只读宿主转录，不导入原生 turns。
+- 版本确认（`engine/adapters/codex/pool.ts` 的 `CodexPool.open`）：`--version` 探测为空时用共用三项启动，再以 `initialize` 回应 userAgent 里的版本为准，确认后才发 `initialized`。实际版本需要的禁用参数与已传的不同，就关掉进程、用该版本的参数重开一次；低于 0.145.0、仍无版本或重开后又变，一律拒绝并给出诊断。启动和握手报错不重试。接线说明见 docs/engine-v2/wiring/codex-version.md。
+- 工具目录按模型区分原生工具差异（`staticEngineTools` 中 `gpt-5.5` 含 `apply_patch`，`gpt-5.4` 等不含），维持 `-c features.hooks=false`、`skills.include_instructions=false` 等禁用项；`fileChange` 映射到 Write 或 Edit，`webSearch` 映射到 WebSearch 或 WebFetch，`commandExecution` 经 `unwrapShellCommand` 保留识别出的 `PowerShell`/`Cmd`/`Bash` 展示名（`rawTool` 仍为 `exec_command`），`imageView` 独立映射到 `view_image`（不再折叠进 Read）并作为原生必需工具锁定（`engine/adapters/codex/items.ts`、`engine/kit/catalog.ts`、`engine/kit/toolNames.ts`）。
+- 协议通知经 `engine/adapters/codex/items.ts` 转为统一引擎事件，TranscriptStore 与 Agy、Pi 共用落盘规则，用量经 `engine/host/usageLedger.ts` 写入账本。`get_context_usage` 取最近一次 `last.totalTokens` 和 `modelContextWindow`，缺数据时返回空对象。
 - 交接设置按 codex:<账号 ID> 保存。Claude 仍读写原账号键，避免 default 互相覆盖。
-- Manager 通过 CodexAccounts 绑定账号，按账号缓存 model/list，额度读取 account/rateLimits/read。换号复用 migrateSession 复制 rollout，恢复失败回滚绑定。工具监控上报 codex。
-- 模型档位：parseCodexModels / CodexPool.models 过滤隐藏模型，efforts 取 CODEX_EFFORTS 与模型支持项交集并带 defaultEffort；主会话按当前账号模型列表解析强度，支持值保留，选择默认时用当前模型实际默认值，不支持回退该默认，未知模型保留显式值且不下发 `'default'` 占位（engine/codex/index.ts:143–154、369–381、591–594）；委派 fixEffort 同规则，未知缓存保留显式值、默认省略（delegate/codexAppServer.ts:1081–1109、1147–1155、1468）。
-- 桥按裸名注册，Codex 为工具加 mcp__cosyee__ 前缀。启动后经 `mcpServerStatus/list` 展开外部 MCP 工具（`mcp__<server>__<tool>`）纳入目录与实时门控；重建时外部 MCP 停用项通过 `externalMcpDisableArgs` 注入 `-c mcp_servers.<server>.disabled_tools=[...]` 真实卸载，Cosyee 桥停用项按 `bootProfile` 从 `tools/list` 卸载（engine/codex/index.ts:64-121、228-238、319-352）。卡片阻塞等待回复，超时 1800 秒。原生审批和桥分发共用实时禁用、排空、计划只读和工具权限检查。文件审批按 itemId 关联已收到的补丁，缺少补丁时拒绝。
+- Manager 通过 CodexAccounts 绑定账号，按账号缓存 model/list，额度读取 `account/rateLimits/read`（迟到或缺少账号代次时不更新当前额度）。换号复用 migrateSession 复制 rollout，恢复失败回滚绑定。工具监控上报 codex。
+- 模型档位：`parseCodexModels` / `CodexPool` 过滤隐藏模型，`efforts` 取 `CODEX_EFFORTS` 与模型支持项交集并带 `defaultEffort`；主会话与委派按当前账号模型列表解析强度，支持值保留，选择默认时用当前模型实际默认值，不支持回退该默认，未知模型保留显式值且不下发 `'default'` 占位（`engine/adapters/codex/driver.ts`、`engine/adapters/codex/pool.ts`）。
+- 桥按裸名注册，Codex 为工具加 `mcp__cosyee__` 前缀。启动后经 `mcpServerStatus/list` 展开外部 MCP 工具（`mcp__<server>__<tool>`）纳入目录与实时门控；重建时外部 MCP 停用项通过 `-c mcp_servers.<server>.disabled_tools=[...]` 真实卸载，Cosyee 桥停用项按 `bootProfile` 从 `tools/list` 卸载（`engine/adapters/codex/driver.ts`）。卡片阻塞等待回复，超时 1800 秒。原生审批和桥分发共用实时禁用、排空、计划只读和工具权限检查。文件审批按 itemId 关联已收到的补丁，缺少补丁时拒绝。
 - turn/started 后可 turn/steer。图片通过 localImage 传绝对路径。隐藏消息先用 thread/inject_items，失败回退输入前缀，转录仅记用户原文。
-- 首次进展、流式空闲、工具执行分别等待 120、600、1800 秒。中断 5 秒无收尾时关闭本会话进程，异常退出后下次发送恢复原线程；压缩期间若在拿到 `turnId` 前（`compacting && !turnId`）取消，置 `cancelPending` 保留原 app-server 子进程，待 `turn/started` 后再发 `turn/interrupt`，避免误杀进程丢失压缩态（engine/codex/index.ts:168、593-596、652-661）。
+- 首次进展、流式空闲、工具执行分别等待 120、600、1800 秒。中断 5 秒无收尾时关闭本会话进程，异常退出后下次发送恢复原线程；压缩期间若在拿到 `turnId` 前取消，置挂起标记保留原 app-server 子进程，待 `turn/started` 后再发 `turn/interrupt`，避免误杀进程丢失压缩态（`engine/adapters/codex/driver.ts`）。
 - 用量与 Agy 共用 firstThreshold。宿主把手动和工具请求转为 /compact，若带非空重点则先经 thread/inject_items 注入 developer 消息，再发 thread/compact/start（不额外起模型轮次）；空重点跳过注入。注入失败时不触发压缩并按压缩失败收尾。只在对应压缩轮 completed、无错误且未中断时写边界、清用量并排入一次纪要。
 
 - historyPoint 用 thread/turns/list 正序分页，按用户消息顺序定位，已有 clientId 时再校对 UUID。分支保留目标前一轮，回退排除目标轮并重建转录写入链。原生回退失败恢复文件备份。
@@ -37,8 +36,8 @@ paths:
 - thread/compact/start 仅接受 threadId、无原生 focus 字段；非空压缩重点通过前置 thread/inject_items（developer 消息）注入，不额外起模型轮次。依赖 app-server 支持 thread/inject_items，且实际压缩保留程度取决于服务端压缩模型对 developer 消息的遵循；若前置注入成功但后续 thread/compact/start 失败，该注入条目会留在原生线程中。
 - contextCompaction 的协议只含 id/type，不能要求 item.status 为成功。额外收到 failed、declined 或错误一律拒绝，五分钟未完成关闭当前进程。
 - thread/fork 的 lastTurnId 包含指定轮，thread/revert 的 beforeTurnId 排除指定轮。插话不能单独截断，两种操作都返回 400。第一轮之前无内容不能分支。历史对不齐时拒绝操作，legacy 线程不支持原生回退。
-- Windows 上 onGone 早于进程释放工作目录。等待 CodexProc.whenClosed 后再发 onExit，避免清理临时目录时报 EPERM。
-- 现有 Codex 委派回归在 server/src/codexAppServer.test.ts、codexEvents.test.ts 和 codexProcess.test.ts。离线验证需避开 live 用例。
+- Windows 上 `onGone` 早于进程释放工作目录。等待进程 `whenClosed` 后再发退出事件，避免清理临时目录时报 EPERM。
+- Codex 回归测试在 `server/src/engine/adapters/codex/{driver,pool,process}.test.ts` 与 `server/src/codexEvents.test.ts`。离线验证需避开 live 用例。
 
 ## 实测
 

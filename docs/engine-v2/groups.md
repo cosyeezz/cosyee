@@ -1,5 +1,7 @@
 # 第 1 步分组任务书
 
+> 现状：历史任务书；旧引擎、旧委派后端类、旧进程池与旧翻译执行器已全部删除，现行实现统一位于 `server/src/engine/**`。
+
 主代理维护。每组开工前必读：`README.md`（安全约束）、`plan.md`、`contract-notes.md`、`capabilities.md`、本文件「共同规则」和本组小节、契约 `shared/src/engine/{contract,topology,api,state}.ts` 与 `server/src/engine/contract.ts`、本组列出的调研文件（`research/`）。
 
 ## 共同规则

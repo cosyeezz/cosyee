@@ -1,6 +1,8 @@
 ---
 paths:
   - server/src/translate/
+  - server/src/engine/host/oneshotRunner.ts
+  - server/src/engine/host/auxiliary.ts
   - shared/src/auxiliary.ts
   - shared/src/translate.ts
   - server/src/translate.test.ts
@@ -17,16 +19,13 @@ paths:
 - 目标语言：设置里的 `target`（译成，默认 zh）与 `alt`（原文已是 target 时译成，默认 en），可选语言表 `TRANSLATE_LANGS`。auto 时 `resolveTargetLang` 用 `detectTranslateLang`（按文字系统 + 拉丁语系常用词粗判，简繁算同语系）决定；只改语言时 `engine.applyConfig` 不重启待命进程。
 - `service.ts` `TranslateService`：校验、按设置解析目标语言、客户端断开即 abort 且不保存；`store.ts` `TranslationStore` 存 `~/.cosyee/translations/<sessionId>.json`，同一 (msgId, toolUseId, exact, prefix, suffix) 替换并沿用 id，每会话 500 条、原文 8000 字、译文 20000 字；`manager.forgetSession` 删 sidecar。
 - `engine.ts` `TranslateEngine`：按设置保持一个待命运行器；单次运行器（claude / pi）用完即弃再补；待命被占用时另起临时运行器；待命意外退出按指数退避重启，通过统一调度器触发重启，连续失败 `maxAutoRestarts` 次后停，等下次请求再试；`warm=false` 时每次临时起、用完关。
-- `engineText.ts`（已由 `server.ts` `createEngineTextFactory` 接线）：七后端都先同步检查 CLI，再按候选、固定账号与排除列表选号。Claude、Pi 只执行一次；其他后端复用同一待命槽，固定账号和代次，Kiro CLI 归 Claude 账号族。每次都用独立原生会话，避免跨请求串上下文；槽复用不保证进程复用，Agy 和 ACP 适配器没有旧 ACP 进程池。
-- 运行器：`claudeRunner.ts`（`claude -p` stream-json，`--tools ""`、`--strict-mcp-config`、`--setting-sources local`，settings env 默认关思考与 CLAUDE.md）、`piRunner.ts`（`pi --mode rpc --no-tools --no-skills --no-mcp … --thinking off`）、`acpRunner.ts`（每后端独立 `AcpPool`，固定 cwd `~/.cosyee/translate`，每次 session/new、用完 session/close，权限请求一律拒绝）、`codexRunner.ts`（独立的文本模式 `CodexPool`，每次新开临时线程，`developerInstructions` 传系统提示）。邮件整理复用运行器，使用独立的 ACP 池，agy 使用带 `tools: []` 的 `cosyee-mail-triage` 智能体。
+- `engineText.ts`（`server.ts:971` `createEngineTextFactory`）：七后端纯文本任务（翻译、标题、邮件等）统一经 `engine/host/oneshotRunner.ts` 创建一次性无工具引擎会话，工具权限请求一律拒绝。先同步检查 CLI，再按候选、固定账号与排除列表选号。Claude、Pi 只执行一次；其他后端复用同一待命槽，固定账号和代次，Kiro CLI 归 Claude 账号族。每次都用独立原生会话，避免跨请求串上下文；槽复用不保证进程复用。
 - `TranslateCreateOptions` 可传 `systemPrompt` 覆盖系统提示、`rawMessage` 直接发送原始用户消息、`effort` 指定思考强度。缺省仍使用翻译提示和消息模板，`effort` 缺省或为 `null` 时沿用各后端原有最低档。
-- 用量：`TranslateRun.onUsage(point, { backend, account?, accountKind? })` 逐点回调（claude / pi 用委派的 `ClaudeUsageAdapter` / `PiUsageAdapter` 解析，ACP / codex 把 `onUsage` 传给池，池才建适配器），取消 / 出错前已到的点也会回调。`service.handle` 收到点：`ledger/collect/translate.ts` `recordTranslateUsage` 写账本（layer `translate`，id `translate:<sessionId>:<point.id>`，账号类型缺省按 `server.ts` 注入的 codex / pi 解析器或后端规则），并由 `TranslationStore.appendUsage` 追加到 `~/.cosyee/translations/<sessionId>.usage.jsonl`（`delete` 一并删）。`Sessions` flags `translateUsageOf` 沿 fork 链读它：`usage()` 计入 subs，`subagentCosts()` 多出一条 `source: 'translate'`，前端作为「子代理」下的来源「翻译」显示；账号轨迹 `buildAccountUsageSegments` 排除 translate。kirocli 只报 credits，翻译时记 credits 不记 token。
+- 用量：`TranslateRun.onUsage(point, { backend, account?, accountKind? })` 逐点回调，取消 / 出错前已到的点也会回调。`service.handle` 收到点：`ledger/collect/translate.ts` `recordTranslateUsage` 写账本（layer `translate`，id `translate:<sessionId>:<point.id>`，账号类型缺省按 `server.ts` 注入的 codex / pi 解析器或后端规则），并由 `TranslationStore.appendUsage` 追加到 `~/.cosyee/translations/<sessionId>.usage.jsonl`（`delete` 一并删）。`Sessions` flags `translateUsageOf` 沿 fork 链读它：`usage()` 计入 subs，`subagentCosts()` 多出一条 `source: 'translate'`，前端作为「子代理」下的来源「翻译」显示；账号轨迹 `buildAccountUsageSegments` 排除 translate。kirocli 只报 credits，翻译时记 credits 不记 token。
 - 候选轮询与额度换号：`TranslateEngine` 按 `routeChain(route)` 展开主候选与 `fallbacks`，待命进程只预热首候选（首候选与 `warm` 未变时改备选或语言不重启待命）；请求执行时先在当前候选 group 内按 `exclude` 换可用账号，同组耗尽或启动失败且尚未吐过 delta、未取消时，继续按顺序切换到下一个候选 `step`，每号每候选最多试一次，全部失败抛最后一次错误；切换时回调 `onSwitch` 写 `{ type: 'switch', message }`，成功时 `noteSuccess`。单轮非流式辅助调用由 `auxiliaryText.ts` `runAuxiliaryText` 复用同一套候选轮询。
-- 坑：换号后新建的待命会被立刻拿来重试，它的 `ready`（ACP 是 `pool.models()` 探测，冷缓存时会在同一进程开临时会话）可能还没完成。CodeBuddy 一进程只支持一个 prompt，并发会吞掉结果、永不返回（前端一直加载）。所以每个运行器的 `run()` 都必须先等自己的 `ready`（`acpRunner.ts` 等待时响应取消，探测失败照常跑）。
+- 坑：换号后新建的待命会被立刻拿来重试，它的 `ready` 可能还没完成。每个运行器的 `run()` 都先等自己的 `ready`（`engine/host/oneshotRunner.ts` 等待时响应取消）。
 - 前端入口：会话流 `ConversationView`（`SelectionToolbar` + `AnswerTranslations`，答复及意图识别、执行计划卡的 Markdown 正文可划词复制、翻译、回复。卡片来源保留 toolUseId，合并轮按工具步骤归属取 userId 或轮 ID 作为 msgId，译文和引用优先定位对应卡片）；子代理 / 委派浮层 `SubagentOverlay` 同样挂（msgId = `sub-<toolUseId>`，存在父会话名下，不显示「回复」）；系统提示词抽屉 `systemPrompt/SystemPrompt.tsx` 用 `SelectionToolbar` 的 `answerSelector` / `turnIdOf` 选 `.sp-block[data-sp-tr]`，msgId = `sysprompt:<段 id>`（首段前为 `sysprompt:pre`），`spTranslate.ts` 按原文找回位置、把块切开，译文插在选区末行的换行之后；段内容变了找不到原文就不显示。主会话与委派抽屉共用父会话的译文表。
 - 系统提示只在 `prompt.ts`，不用委派 / 主会话提示。待命进程启动时还不知道目标语言，所以提示写「按用户消息首行『目标语言：X』翻译」，原文放在 `---` 之后。
-
-- ACP 与 Codex 文本运行器每 60 秒通过统一调度器补一次预热，释放时注销。
 
 ## 踩坑
 

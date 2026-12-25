@@ -1,6 +1,6 @@
 # Engine v2 能力清单与验收口径
 
-> 现状：旧主会话引擎与各家旧委派后端类已删除，主会话与七种委派统一走 `server/src/engine/**` 与 `GenericDelegateBackend`。下表“主会话现状 / 委派现状”列保留改造前的盘点基线。
+> 现状：旧主会话引擎、各家旧委派后端类、旧进程池（`AcpPool`/旧 `CodexPool`）与旧翻译执行器均已删除，主会话、七种委派、账号测试与纯文本任务统一走 `server/src/engine/**`。下表“主会话现状 / 委派现状”列保留改造前的盘点基线。
 
 本文以 `shared/src/engine/contract.ts` 为唯一 ID 和契约依据；盘点事实来自 `docs/engine-v2/research/`，计划规则来自 `docs/engine-v2/plan.md` 第三节和 `contract-notes.md`。引用写作 `文件名:行号`，research 文件均位于 `docs/engine-v2/research/`。
 

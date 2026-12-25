@@ -9,10 +9,10 @@ paths:
 ---
 
 ## 概要
-- 主会话与委派统一走 `server/src/engine/adapters/agy/`（方案见 [C.md](../../engine-v2/wiring/C.md)），不再有旧 `engine/agy/` 和独立 `AgyBackend`。ACP 不再传 eagerMcpServers，`tools/list` 仅给核心桥工具附加 `antigravity/alwaysLoad`，其余走 `call_mcp_tool`，调用时解包内层名称检查实时权限。
+- 主会话与委派统一走 `server/src/engine/adapters/agy/`（方案见 [C.md](../../engine-v2/wiring/C.md)）。ACP 不再传 eagerMcpServers，`tools/list` 仅给核心桥工具附加 `antigravity/alwaysLoad`，其余走 `call_mcp_tool`，调用时解包内层名称检查实时权限。
 - 启动 `agy acp` 传账号目录参数和环境，new/load 后登记 `config/cosyee-main-hooks/<UUID>.json`，断连或关闭按 URL 注销。受管主会话的 `PreToolUse` 采取 fail-closed（网关未达、转发失败或结果缺 `decision` 时返回 `deny`），非受管会话或其他事件回 `{}`（`accounts/agy-env.ts`、`adapters/agy/hooks.ts`）。
 - 桥以 bare 列名并固定排除 `AskUserQuestion`（agy 走内置 `ask_question`），CLI 拼 `mcp_cosyee_工具名`，提示词同步使用该前缀；拼接后限 128 字符和 `[A-Za-z0-9_-]`。
-- 模型按账号从 AcpPool 获取完整 id，另选思考强度（`server.ts`）。冷启动返回模型未就绪警告（如 `MODEL_PLACEHOLDER_M437`）时，整轮只有诊断且未用工具、未输出思考、未取消、无 RPC 错误时按 5/20/60 秒退避重试。
+- 模型按账号经新引擎探测获取完整 id，另选思考强度（`server.ts:1226`）。冷启动返回模型未就绪警告（如 `MODEL_PLACEHOLDER_M437`）时，整轮只有诊断且未用工具、未输出思考、未取消、无 RPC 错误时按 5/20/60 秒退避重试。
 - 右栏上下文：agy 不支持 `get_context_usage`，由 `usage_update` 缓存最近一次 used/window 供 `fetchContext` 展示；重启后等下一轮 `usage_update` 才有数。
 - 右栏工具：冷启动免拉进程由 `buildStaticEngineContext` 组装，7 项 CLI 固定内置标 `fixed_builtin` 不可停用，9 项冲突原生工具标 `host_blocked` 永久封禁（`shared/src/lockedTools.ts`）。
 

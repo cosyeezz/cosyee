@@ -1,5 +1,7 @@
 # step2-delegate-backend：通用委派后端与 DelegateJobs 集成
 
+> 现状：历史接线记录；通用委派后端已接入生产，旧委派后端类与旧进程池（`AcpPool`/旧 `CodexPool`）均已删除。
+
 状态：**已完成实现、compact、DelegateJobs 集成测试、变异自证与接线说明；未接生产调用点**。
 `server.ts`、`claude/manager.ts`、`claude/runner.ts`、各引擎 bridge 与契约文件均保持原样；旧 7 个本地后端与 `RemoteBackend` 原样保留。
 

@@ -1,5 +1,7 @@
 # P1 主会话宿主账本接线
 
+> 现状：历史接线记录；新用量账本已接入生产，旧账本写入分支与旧主会话执行器均已删除。
+
 本包新增 `server/src/engine/host/usageLedger.ts`、`usageLedgerIndex.ts` 和同目录定向测试。以 `5a9f01f3` 后的本机 Registry 为前提。生产服务仍由原 Manager 与启动链负责账本，当前没有注册消费者、切换写入源或写入用户账本。
 
 ## 接线与唯一来源

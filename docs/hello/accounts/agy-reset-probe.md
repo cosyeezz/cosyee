@@ -8,6 +8,7 @@ paths:
   - server/src/accounts/codebuddy.ts
   - server/src/accounts/dsh.ts
   - server/src/accounts/pi.ts
+  - server/src/engine/host/oneshotRunner.ts
   - server/src/http.ts
   - shared/src/protocol.ts
   - web/src/core/api.ts
@@ -20,13 +21,13 @@ paths:
 
 - **通用测试连通性与重置探测调度（`server/src/accounts/reset-probe.ts`）**：
   - 统一协议类型：`AccountTestResult`、`AccountLastTest`、`ResetProbeState`、`ResetProbeWindow`、`ResetProbeLastRun`、`ResetProbeStatus`（`Agy*` 旧名保留为类型别名）。手工 `testAccount(id)` 与重置探测是不同入口。停用账号可走专门的手工诊断占用，不因此开放自动采集、执行或重置探测。同账号测试并发去重（`testing` Map），固定英文短问候 `TEST_PROMPT = 'Hi! Please reply with just "OK".'`、超时 60s、回复截断 200 字、错误码 404（不存在）/ 503（未装 CLI）/ 400（未登录），本次诊断结果与快照的 `lastTest` 分开。只有仍允许写观测的当代目标才更新快照，不承诺停用时的结果落库。
-  - **各类型测试路径与最便宜模型规则**：
-    - **Antigravity（`AgyAccounts.testAccount`）**：一次性 `agy acp`，`pickAgyTestModel` 取非 orchestrator Gemini 组 `findPrice` 最小 + 最低强度，退回 `gemini-4-hydrogen-low` / `currentModelId`；进程退出前 `readStatus` 回读额度，退出后清 `conversations/<sid>.db*` 与 `brain/<sid>`。
-    - **Claude 订阅 / API Key / Kiro / CodeBuddy 主代理（`Accounts.testAccount`）**：一次性 `claude -p --no-session-persistence`（不留会话文件），`--settings` 关思考与 CLAUDE.md；`pickClaudeTestModel` 有映射时按目标模型 `findPrice` 取最小，查不到退回映射 `haiku` 别名 / 首个映射模型 / 默认；无映射按 `fetchCliModels` + `findPrice` 取最小（订阅退回 `haiku`）。
-    - **Codex 订阅 / API Key（`CodexAccounts.testAccount`）**：一次性 `CodexPool`（`codex app-server`），`pickCodexTestModel` 按 `pool.models` + `findPrice` 最小 + 最低 reasoning effort；订阅测完回读 `readRateLimitsRaw`；`cleanupCodexSessionFile` 删 `$CODEX_HOME/sessions/**/rollout-*<threadId>*.jsonl`。
-    - **CodeBuddy（`CodeBuddyAccounts.testAccount`）**：一次性 `AcpPool(codebuddyAcpFlavor)`（保留 `usage.quota` → `noteQuota` 副作用），`pickCodeBuddyTestModel` 按 `credits` 倍率取最小（免费 0 优先，不走 `findPrice`）+ 最低 effort；`cleanupCodeBuddySessionFile` 删 `.codebuddy/projects/<proj>/<sid>.jsonl`。
-    - **DeepSeek（`DshAccounts.testAccount`）**：一次性 `AcpPool(dshAcpFlavor)`，`pickDshTestModel` 按 `dshModelList` + `findPrice`（如 `deepseek-flash`）+ 最低 effort；`cleanupDshSessionFile` 删 `$DSH_HOME/sessions/` 中本次会话文件。
-    - **Pi（`PiAccounts.testAccount`）**：一次性 `PiRpcProcess`（`--no-session --thinking off` 不留文件），`pickPiTestModel` 按 `parsePiModels` + `findPrice` 取最小，无价格退回 `currentModelId`。
+  - **各类型测试路径与最便宜模型规则**：六家账号连通性测试统一经 `runAccountTest`（`server/src/engine/host/oneshotRunner.ts:750`）走新引擎一次性无工具会话执行（本机与虚拟机按 `namespaceOf` 分流，工具权限请求一律拒绝）：
+    - **Antigravity（`AgyAccounts.testAccount`）**：`pickAgyTestModel` 取非 orchestrator Gemini 组 `findPrice` 最小 + 最低强度，退回 `gemini-4-hydrogen-low` / `currentModelId`；测完回读额度并清理会话文件。
+    - **Claude 订阅 / API Key / Kiro / CodeBuddy 主代理（`Accounts.testAccount`）**：`pickClaudeTestModel` 有映射时按目标模型 `findPrice` 取最小，查不到退回映射 `haiku` 别名 / 首个映射模型 / 默认；无映射按 `fetchCliModels` + `findPrice` 取最小（订阅退回 `haiku`）。
+    - **Codex 订阅 / API Key（`CodexAccounts.testAccount`）**：`pickCodexTestModel` 按模型目录 + `findPrice` 最小 + 最低 reasoning effort；订阅测完经 `dual.local.codexRateLimits` 回读额度；`cleanupCodexSessionFile` 删 `$CODEX_HOME/sessions/**/rollout-*<threadId>*.jsonl`。
+    - **CodeBuddy（`CodeBuddyAccounts.testAccount`）**：`pickCodeBuddyTestModel` 按 `credits` 倍率取最小（免费 0 优先，不走 `findPrice`）+ 最低 effort，保留 `usage.quota` 观测回写（代次不符或缺失不更新当前额度）；`cleanupCodeBuddySessionFile` 删 `.codebuddy/projects/<proj>/<sid>.jsonl`。
+    - **DeepSeek（`DshAccounts.testAccount`）**：`pickDshTestModel` 按 `dshModelList` + `findPrice`（如 `deepseek-flash`）+ 最低 effort；`cleanupDshSessionFile` 删 `$DSH_HOME/sessions/` 中本次会话文件。
+    - **Pi（`PiAccounts.testAccount`）**：`pickPiTestModel` 按 `parsePiModels` + `findPrice` 取最小，无价格退回 `currentModelId`。
     - 所有会话文件清理前经 `isPathInsideDir` + `realpathSync` 严格校验路径在账号目录内，拒绝 `..` 逃逸与符号链接。
 - **通用窗口重置探测调度器（`ResetProbeScheduler`）**：
   - 适用范围：**Antigravity**（Gemini 组 5h 优先，无 5h 用 weekly；检测中 5h 出现即切换）、**Claude 订阅**（`claudeUsageToSnapshot`：`session` 5h，`resetsAt === null` 视为未固定）、**Codex 订阅**（`codexQuotaToSnapshot`：`primary` 5h，无 `primary` 用 `secondary` weekly，优先用 API 的 `windowMins`）。API Key / Kiro / CodeBuddy / DeepSeek / Pi 不支持探测（调用返回 400）。

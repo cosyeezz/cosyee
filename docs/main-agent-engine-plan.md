@@ -1,5 +1,7 @@
 # 方案：agy / pi 提升为主代理引擎
 
+> 现状：历史方案记录；旧主会话引擎、旧委派后端类与旧进程池已全部删除，现行实现统一位于 `server/src/engine/**`，现状见 `docs/hello/engine/`。
+
 > 调研依据：[main-agent-engine-handoff.md](main-agent-engine-handoff.md)（结论一至四）及本文末「附录 A 补充调研」。版本：agy 1.5.29、pi-coding-agent 1.9.1，2026-12-11。
 
 ## 一句目标

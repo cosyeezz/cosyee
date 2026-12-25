@@ -7,7 +7,7 @@
 ### 偏差判定
 
 - **计划推迟**只认方案明文。方案第 20–25 行列出“Go supervisor、搜索计时”和“新的跨机授权、正文导出、自动过期”，不能据此把下表的结构差异一律认作有意推迟。
-- **已完成清理与接线**：新引擎/新用量开关、旧主会话执行器、旧用量写入与七家旧委派后端类已删除；新用量账本（A13）与统一文本工厂（A16）已接进 `server.ts`。清理旧入口不等于完成统一编排（A1 仍分散）。
+- **已完成清理与接线**：新引擎/新用量开关、旧主会话执行器、旧用量写入、七家旧委派后端类、旧进程池（`AcpPool`/旧 `CodexPool`）与旧翻译执行器均已删除；六家账号连通性测试、新用量账本（A13）与统一文本工厂（A16）已接进 `server.ts`。清理旧入口不等于完成统一编排（A1 仍分散）。
 - **未安排**：下表其余未明确排期的结构差异按目标图保留，不因旧实现改变目标，也不由此新增开发范围。
 - **实际回归**：B4/B8 中 Claude 相对 main 的未读引用遗漏已修复。其余引擎未增加回注；未满足目标图的部分仍标“部分实现”。
 
@@ -30,7 +30,7 @@
 | A13 | L3 | 请求计量 Usage | 计量后分流：明细进存储，另出长期汇总 | 按图实现 | autoUsageBooks.ts:19；server.ts:2609；usageService/ledger.ts:94 | 已去掉开关与 adopt，生产唯一写入新账本 `usage-v2`，旧账本后台只读导入；打不开时报「用量账本不可用」不阻塞主链路。 |
 | A14 | L4 | Agent Engine | 内部由 Runtime 接 Driver，Driver 接 CLI；Runtime 管输入、轮次、事件、用量和执行状态的持久化 | 按图实现 | engine/host/assemble.ts:101；engine/runtime/store.ts:128；engine/runtime/session.ts:80 | 旧主会话执行器与七家旧委派后端类已删除，全部经统一 Runtime + Driver 运行。 |
 | A15 | L4 | 决策引擎 Decision Engine | 独立判断，生成交给辅助模型 | 按图实现 | decisionEngine/service.ts:54 | 决策职责独立，辅助生成接线见 A16。 |
-| A16 | L4 | 辅助模型 | 承担生成 | 部分实现 | translate/auxiliaryText.ts:54；translate/engineText.ts:43；server.ts:1140,1409,2699 | 生产已接入 `createEngineTextFactory` 与 `runAuxiliaryText`；旧翻译执行器（`translate/{claude,codex,pi,acp}Runner.ts`）留待下一步删除。 |
+| A16 | L4 | 辅助模型 | 承担生成 | 按图实现 | translate/auxiliaryText.ts:54；translate/engineText.ts:43；server.ts:971,1245,2556 | 生产已接入 `createEngineTextFactory` 与 `runAuxiliaryText`，旧翻译执行器（`translate/{claude,codex,pi,acp}Runner.ts`）已删除，文本任务一律拒绝工具权限请求。 |
 | A17 | L4 | 存储 Storage | 与执行适配并列：全局库、会话库、文件、可选归档 | 部分实现 | storage/v1/index.ts:1-4；autoUsageBooks.ts:19 | 已有 `storage/v1` 异步存储并承载 `usage-v2`；缺全局配置、会话、账号、协作、调度等物理库统一接入。 |
 | A18 | L4 | Usage 明细冷热库 | 热库保留滚动 24 小时，再按月转入冷库，冷热合计保留 90 天；汇总库长期保留 | 按图实现 | usageService/ledger.ts:94；usageService/copyArchive.ts:41；usageService/partitions.ts:8 | 新账本已默认启用，具备 24 小时热库、按月冷库复制与长期汇总路径；生产仍只复制不清热，物理清理未启用。 |
 | A19 | 旁路 | 可观测性 Observability | 横跨各层采集，包括健康概览、异常提醒、AI 诊断；不能成为执行的关键依赖 | 部分实现 | observability/query.ts:55-68；engine/host/evolveMonitor.ts:25 | 诊断仍是固定模拟；主会话工具监控只保留结构摘要和错误类别。 |

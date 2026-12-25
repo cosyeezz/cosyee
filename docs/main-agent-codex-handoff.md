@@ -1,5 +1,7 @@
 # 交接：codex 主会话引擎
 
+> 现状：历史交接记录；旧 `server/src/engine/codex/` 与旧委派进程池已删除，Codex 主会话与委派现统一由 `server/src/engine/adapters/codex/` 驱动，现状见 `docs/hello/engine/codex.md`。
+
 > 这份文档写给接手的新会话。前半是 agy/pi 的接入经验（怎么走、踩了什么坑），后半是 codex 的具体判断。
 > 设计与背景读 `docs/main-agent-engine-plan.md`；代码现状读 `docs/hello/engine/`。本文只写这两处看不到的东西：**顺序、判据、坑、证据**。
 

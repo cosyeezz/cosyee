@@ -4,15 +4,10 @@ paths:
   - shared/src/proxy.ts
   - server/src/claude/bin.ts
   - server/src/engine/adapters/claude/session.ts
-  - server/src/delegate/codexAppServer.ts
-  - server/src/delegate/claudeBackend.ts
-  - server/src/delegate/acpPool.ts
   - server/src/delegate/cliCommon.ts
   - server/src/delegate/codebuddyCli.ts
   - server/src/codebuddy/native/codebuddy/http.ts
   - server/src/accounts/codebuddy.ts
-  - server/src/delegate/dshAcp.ts
-  - server/src/delegate/piBackend.ts
   - server/src/delegate/piRpc.ts
   - server/src/childRegistry.ts
   - server/src/engine/host/directScope.ts
@@ -67,15 +62,15 @@ paths:
 - WS 新连接首条及状态或错误变化下发 proxy.state，携带 readiness。useProxyReadiness 首次拉取 /api/proxy/status，随后以 WS 推送为准。MainApp 在 connecting / failed 时锁定输入、发送、停止、通话和队列操作，ready / off 解锁。
 - Node 子进程不会继承服务端的全局 dispatcher。代理启用或阻断期间，`proxy/env.ts` 同步注入 `NODE_USE_ENV_PROXY=1` 和代理地址，使支持该选项的 Node 内置 fetch 在启动时读取代理。关闭后恢复原环境。自检使用同一份子进程环境。
 - 用户直连域名经本机网关分流。Windows DNS 缓存可能为空，CodeBuddy 按 NO_PROXY 自行连接时，监控只看见 IP，无法判断它属于已放行的域名。子进程 NO_PROXY、Java nonProxyHosts、Chrome bypass/EXCLUDE、dispatcher 和 speechAgent 只绕过本机、.local、tailnet 等默认项及允许网段。用户域名经网关 CONNECT 或 HTTP 转发，网关用完整列表判定并登记 directSockets，网关不可用时阻断。运行中的 Chrome 要重启才能换参数。
-- 委派直连 directBackends 默认空数组。读取时丢弃未知 id，更新时拒绝非法值。ProxyService.publish 发布列表，server.ts 只回收选项改变的后端池，空闲立即退出，忙进程跑完退出。Claude 和 Pi 每任务独立启动。无需重启服务。
-  - delegateEnv 在委派启动前按后端删除代理变量、Java 代理参数和注入的 Git SSH 命令，保留 TZ。Claude 的 --settings 同时清空代理变量，避免共享设置覆盖。Codex 仅委派池传 backend，主会话不使用此策略。
-  - 新引擎宿主层经 `engine/host/directScope.ts`（AsyncLocalStorage）标记来源：`delegate`（`delegateBackend.ts`）、`automation`（`automation.ts`）对全部七类后端生效，`text`（`oneshotRunner.ts` / `auxiliary.ts`）仅对 codex/agy/codebuddy/dsh/kirocli 生效，Claude 与 Pi 文本链路始终走代理；主会话与宿主工具调用通过 `withoutDirectScope` 切断继承。`localSpawn` 与 `CodexPool` 的 `directKey` 共用 `resolveSpawnDirect`，统一决定环境清理（`delegateEnv` 与 Claude `--settings`）、跳过 `watchProxyChild`、`recordChild({ backend, direct })` 及池分组键（含 `probe`，使委派探测与主会话探测分属不同组互不复用），并在 `withoutDirectScope` 内 spawn 防回调泄漏。`CodexPool` 在等待槽位与 `locate` 后复核直连判定以防异步切换造成跨态复用；`assemble.ts` 订阅 `onProxyRuntimeChange` 在 codex 直连开关切换时退役 `['delegate', 'text']`，关闭直连时额外退役直连 `['probe']`（空闲即退、忙完再退，不触碰非直连探测与主会话）。
+- 委派直连 `directBackends` 默认空数组。读取时丢弃未知 id，更新时拒绝非法值。`ProxyService.publish` 发布列表，无需重启服务。
+  - `delegateEnv` 在委派启动前按后端删除代理变量、Java 代理参数和注入的 Git SSH 命令，保留 `TZ`。Claude 的 `--settings` 同时清空代理变量，避免共享设置覆盖。
+  - 新引擎宿主层经 `engine/host/directScope.ts`（AsyncLocalStorage）标记来源：`delegate`（`delegateBackend.ts`）、`automation`（`automation.ts`）对全部七类后端生效，`text`（`oneshotRunner.ts` / `auxiliary.ts`）仅对 codex/agy/codebuddy/dsh/kirocli 生效，Claude 与 Pi 文本链路始终走代理；主会话与宿主工具调用通过 `withoutDirectScope` 切断继承。`localSpawn` 与新引擎 `CodexPool`（`engine/adapters/codex/pool.ts`）的 `directKey` 共用 `resolveSpawnDirect`，统一决定环境清理（`delegateEnv` 与 Claude `--settings`）、跳过 `watchProxyChild`、`recordChild({ backend, direct })` 及池分组键（含 `probe`，使委派探测与主会话探测分属不同组互不复用），并在 `withoutDirectScope` 内 spawn 防回调泄漏。`CodexPool` 在等待槽位与 `locate` 后复核直连判定以防异步切换造成跨态复用；`assemble.ts` 订阅 `onProxyRuntimeChange` 在 codex 直连开关切换时退役 `['delegate', 'text']`，关闭直连时额外退役直连 `['probe']`（空闲即退、忙完再退，不触碰非直连探测与主会话）。
 - 应用层边界：只约束经过这些入口的流量。模型 Bash 自行使用 curl --noproxy、ssh 或原始 socket 只能尽力监控。Claude、Codex、agy、pi、kiro-rs 是否遵守代理变量待关闭 TUN 后实测。Chrome 后台更新和 tailscaled 守护进程不受此网关控制。
 - 注入：
   - 启用代理不会改变存量进程的环境。Claude 和 Codex 启动后由 `watchProxyChild` 订阅网关变化，启用时回收无网关的旧进程，网关换端口或原有直连项被移除时也回收受影响的进程。下一轮按当前环境启动。正在运行的任务可能中断。Claude 的 `--settings` 同步写入代理变量，防止共享设置覆盖。网关同步取消不再允许的直连拨号并关闭对应的旧隧道。
   - 告警次数按轮询命中累计。多个已建立连接同毫秒首次出现时，先核对子进程启动时间、网关启用时间和监控启动时间。仅凭进程链经过 Bash 不能认定命令主动绕过代理。
   - `applyProxyEnv()` 把 `HTTPS_PROXY/HTTP_PROXY/ALL_PROXY/NO_PROXY`（大小写两份）写进服务端 `process.env`，off 时恢复启动时原值；**TZ 不写进服务端 process.env**。
-  - `cleanEnv()`（`claude/bin.ts`）与 acpPool 两处 spawn 环境经 `withProxyChildEnv()` 叠加代理变量和 `childExtraEnv()`：`TZ`（出口时区）、`JAVA_TOOL_OPTIONS`（追加 -Dhttp(s).proxyHost 等，旧的同名 -D 先去掉不重复；nonProxyHosts 由 `javaNonProxyHosts()` 生成，CIDR 按字节展开成 `10.*` / `192.168.*`，展开超 16 项或 IPv6 跳过）、`GIT_SSH_COMMAND`（Windows 用 Git for Windows 的 connect.exe，找不到则阻断；mac/Linux 用 `nc -X connect`，PATH 上没有 nc 则阻断；用户已设则不动）。agy/codex/pi/dsh 等 env 构造都经 `cleanEnv`。
+  - `cleanEnv()`（`claude/bin.ts`）与新引擎宿主启动（`engine/host/localProcess.ts`）经 `withProxyChildEnv()` 叠加代理变量和 `childExtraEnv()`：`TZ`（出口时区）、`JAVA_TOOL_OPTIONS`（追加 -Dhttp(s).proxyHost 等，旧的同名 -D 先去掉不重复；nonProxyHosts 由 `javaNonProxyHosts()` 生成，CIDR 按字节展开成 `10.*` / `192.168.*`，展开超 16 项或 IPv6 跳过）、`GIT_SSH_COMMAND`（Windows 用 Git for Windows 的 connect.exe，找不到则阻断；mac/Linux 用 `nc -X connect`，PATH 上没有 nc 则阻断；用户已设则不动）。agy/codex/pi/dsh 等 env 构造都经 `cleanEnv`。
   - 全局 dispatcher `proxy/dispatcher.ts`：依赖 npm `undici`（~7.29，与 Node 24 内置 undici 主版本一致），ProxyService 构造时 `setGlobalDispatcher(CosyeeDispatcher)`（applyGlobals≠false），默认域名与允许网段直连、其余走网关；有测试证明内置 `fetch` 经过它。
   - Chrome：`chromeLaunchArgs({ proxyArgs })` 追加 `--proxy-server`、`--proxy-bypass-list`、`--force-webrtc-ip-handling-policy=disable_non_proxied_udp`、`--disable-quic`、`--host-resolver-rules=MAP * ~NOTFOUND , EXCLUDE …`；启动前 `disableSecureDns()` 写 `Local State` 的 `dns_over_https.mode=off`。`ChromeProcess` 在自己的浏览器级 CDP 连接上 `Target.setAutoAttach`，仅代理生效时通过 CDP 下发出口时区和浏览器语言（`browserLang` 默认 zh-CN，auto 跟随出口），出口或语言变化时重发（`proxy/chrome.ts attachCdpOverrides`）；`syncCdpOverrides()` 按 session 记已下发项，切 off 时只撤销自己下发过的（时区 `timezoneId:''`、locale `{}`、Accept-Language 用同一真实 UA 重发不带 acceptLanguage），从未下发过的不发命令。覆盖走 ChromeProcess 自己的连接，不经 relay，relay 对客户端 UA 覆盖的短路不受影响。启动参数签名存进 Chrome 状态文件 `proxySig`，与当前不一致时 `status.chromeNeedsRestart=true`。
   - 邮件 IMAP、视频 yt-dlp、模拟器启动参数统一取 gatewayUrl()，旧 proxy 字段忽略。OAuth 走全局 fetch。豆包四条 WS 共用 speechAgent，用户域名经网关 CONNECT。delegateProbe 通过 Node HTTPS Agent 的 proxyEnv 使用 HTTPS_PROXY。

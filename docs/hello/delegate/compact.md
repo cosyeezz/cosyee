@@ -3,21 +3,26 @@ paths:
   - server/src/delegate/compact.ts
   - server/src/delegate/jobs.ts
   - server/src/delegate/backend.ts
-  - server/src/delegate/acpPool.ts
-  - server/src/delegate/agyAcp.ts
+  - server/src/engine/host/delegateBackend.ts
+  - server/src/engine/adapters/acp/driver.ts
+  - server/src/engine/adapters/agy/compact.ts
+  - server/src/engine/adapters/agy/agents.ts
   - server/src/accounts/agy-tool-guard-script.ts
   - server/src/accounts/agy-env.ts
-  - server/src/delegate/codebuddyAcp.ts
-  - server/src/delegate/kirocliAcp.ts
+  - server/src/engine/adapters/codebuddy/protocol.ts
+  - server/src/engine/adapters/codebuddy/host.ts
+  - server/src/engine/adapters/kirocli/protocol.ts
+  - server/src/engine/adapters/kirocli/window.ts
   - server/src/delegate/usage/kirocliUsage.ts
-  - server/src/delegate/dshAcp.ts
+  - server/src/engine/adapters/dsh/profile.ts
   - server/src/delegate/dshPatch.ts
   - server/src/accounts/dsh-env.ts
-  - server/src/delegate/claudeBackend.ts
-  - server/src/delegate/codexAppServer.ts
+  - server/src/engine/adapters/claude/session.ts
+  - server/src/engine/adapters/codex/driver.ts
+  - server/src/engine/adapters/codex/pool.ts
   - server/src/delegate/codexEvents.ts
   - server/src/delegate/codexProtocol.ts
-  - server/src/delegate/piBackend.ts
+  - server/src/engine/adapters/pi/driver.ts
   - server/src/delegate/piEvents.ts
   - server/src/accounts/pi-env.ts
   - server/src/delegate/record.ts
@@ -32,19 +37,19 @@ paths:
 
 - **阈值与提示词**（`server/src/delegate/compact.ts:4-34`）：`delegateCompactTokens()` 默认 `DELEGATE_AUTO_COMPACT_TOKENS = 190_000`，可用环境变量 `COSYEE_DELEGATE_COMPACT_TOKENS`（≥1000 整数，测试/验证用）覆盖；`nativeCompactTokens(window)` 返回 `max(190000, floor(window * 0.9))`；`COMPACT_HANDOFF_PROMPT` 与 `compactResumePrompt(note, compacted)` 定义交接与续接提示。
 - **宿主编排**（`server/src/delegate/jobs.ts`）：
-  - **触发与去重**（`jobs.ts:3670-3687`）。上下文达到阈值且后端支持压缩时，`compactFiredThisItem` 保证一个队列项只触发一次。交接轮不触发，也不清除 `compactAwaitDrop`，避免 agy 回放用量导致重复中断。
+  - **触发与去重**（`jobs.ts:3957-3968`）。上下文达到阈值且后端支持压缩时，`compactFiredThisItem` 保证一个队列项只触发一次。交接轮不触发，也不清除 `compactAwaitDrop`，避免 agy 回放用量导致重复中断。
   - **中断与交接**。`scheduleCompactInterrupt` 等工具结束或 `steerWaitMs` 超时，`fireCompactInterrupt` 中断本轮并标记 `compactAborted`。交接回复存入 `job.compactNote`，不进入最终结果。交接和压缩期间 `compacting` 屏蔽 steer，排空可取消正在压缩的请求。
-  - **失败处理**（`jobs.ts:4034-4041, 4122-4221`）。交接轮失败会结束当前任务并报错。交接成功后调用 `runner.compact()`，即使压缩失败也用 `compactNote` 续接，并停用该任务后续宿主压缩。
-  - **过程事件与前端**：`DELEGATE_COMPACT_SUBTYPE = 'cosyee_delegate_compact'`（`shared/src/protocol.ts:2629-2734`，phase：`triggered`/`handoff`/`compacting`/`compacted`/`failed`/`resumed`，`formatDelegateCompactStep` 格式化）；`record.ts:363-375` 落盘，`web/src/core/reducer/live.ts:151-159` 与 `history.ts:344-348` 渲染为步骤文本。
-- **后端接口与 ACP 池**：`DelegateBackend.compact?`（`backend.ts:107-137`）返回 `{ ok, before?, after?, detail? }`，失败返回 `ok:false` 不抛错（取消可抛）。`AcpFlavor.compactSession` + `AcpCompactContext`（`acpPool.ts:203-229, 2140-2154`）提供 `request`、`onSessionUpdate`、`lastContextTokens`、可 await 的 `closeSession()`（释放跨进程会话写锁）和 `spawnSpecFor(extraArgs)`（另起临时进程）。
+  - **失败处理**（`jobs.ts:4476`）。交接轮失败会结束当前任务并报错。交接成功后调用 `runner.compact()`，即使压缩失败也用 `compactNote` 续接，并停用该任务后续宿主压缩。
+  - **过程事件与前端**：`DELEGATE_COMPACT_SUBTYPE = 'cosyee_delegate_compact'`（`shared/src/protocol.ts`，phase：`triggered`/`handoff`/`compacting`/`compacted`/`failed`/`resumed`，`formatDelegateCompactStep` 格式化）；`record.ts` 落盘，`web/src/core/reducer/live.ts` 与 `history.ts` 渲染为步骤文本。
+- **后端接口与引擎适配**：`DelegateBackend.compact?`（`backend.ts:161`）返回 `{ ok, before?, after?, detail? }`，失败返回 `ok:false` 不抛错（取消可抛）。七种委派统一由 `GenericDelegateBackend.compact`（`engine/host/delegateBackend.ts:1158`）转调新引擎对应驱动的 `compact()`。
 - **各后端压缩与原生兜底**：
-  - **agy**（`agyAcp.ts:77-87, 154-193`、`agy-env.ts:94-180`、`agy-tool-guard-script.ts`）：去掉 `--agent delegate` 改默认 agent，改用 `PreToolUse` 白名单 hook（`cosyee-tool-guard.mjs` 合并进 `<geminiDir>/config/hooks.json`）限制工具；空闲发 `/compact`，这一轮 `end_turn` 即判成功；`/compact` 期间的 `usage_update` 是摘要请求本身的用量（实测大于压缩前），只在小于 before 时作为 after 报告；移除无效的 `AGY_CLI_AUTO_COMPACT_OVERRIDE`。
-  - **codebuddy**（`codebuddyAcp.ts:108-152, 266-318`）：原生兜底去掉 `CODEBUDDY_AUTO_COMPACT_WINDOW`/`CODEBUDDY_AUTOCOMPACT_PCT_OVERRIDE` 沿用 CLI 默认（窗口 92%）；`preparePromptText` 不给 `/compact` 加系统提示前缀；空闲发 `/compact`，以 `_meta['codebuddy.ai/isCompactInternal'] === true`（或用量回落）判定，宽限 150ms 等 `usage_update`；该用量同样可能是摘要请求本身的，没回落就不报 after。
-  - **kirocli**（`kirocliAcp.ts:57-60, 189-203, 500-599`、`kirocliUsage.ts:59-78, 147-152`）：发 `_kiro/session/compact`（可带 `value: instructions`），等 `session_info_update` 的 `_meta.kiro.kind === 'summarization_completed'`，由 `context_usage` 估算 `after`；原生兜底百分比夹在 `[1, 80]`。
-  - **dsh**（`dshAcp.ts:236-450`、`dshPatch.ts:12, 113-257`、`dsh-env.ts:46-54`）：无内置压缩 RPC → `closeSession()` 释放锁 → 写低阈值临时 patch（`cosyee.compact.<tag>.patch.yml`，追加在正常 patch 之后）→ 另起进程 `initialize → session/resume(同 cwd) → session/prompt("ok")` 触发 `compaction-basic` → `session/close`；接本机 CodeBuddy 网关（`/codebuddy`）时注入 `dshCodeBuddyGatewayModels()` 的 deepseek 模型目录以正确推算窗口。
-  - **claude**（`claudeBackend.ts:98-105, 454, 483-508, 1148-1365`）：另起 `-p --resume <sid>` 且不带 `--disable-slash-commands`，stdin 写 `/compact [instructions]`，只认主线程（无 `parent_tool_use_id`）的 `system/compact_boundary`；原生兜底为 `nativeCompactTokens(win) + CLAUDE_COMPACT_BUFFER`。
-  - **codex**（`codexAppServer.ts:1527-1676`）。空闲时调 `thread/compact/start`，`contextCompaction` 标记失败或拒绝则失败。没有该 item 时用 `turn/completed` 判断。取消或超时调 `interruptCompact`。
-  - **pi**（`piBackend.ts:705-854`、`pi-env.ts:59-95`）。另起同会话 RPC 进程发 `compact`，等非 `willRetry` 的 `compaction_end`。按模型写 `reserveTokens = window - nativeCompactTokens(window)`，窗口未知或过小时清除覆盖。
+  - **agy**（`engine/adapters/agy/compact.ts`、`engine/adapters/agy/agents.ts`、`agy-env.ts`、`agy-tool-guard-script.ts`）：委派采用自定义 Agent 显式工具白名单（`--agent`）；手动压缩在原会话发宿主摘要请求后换新原生会话并回注摘要，默认 agent 场景发 `/compact` 并按回落用量决定是否报告 `after`；原生自动压缩由 `usage_update.used` 回落观测。
+  - **codebuddy**（`engine/adapters/acp/driver.ts:691`、`engine/adapters/codebuddy/protocol.ts`、`engine/adapters/codebuddy/host.ts`）：启动环境剥离 `CODEBUDDY_AUTO_COMPACT_WINDOW`，沿用 CLI 默认原生兜底；空闲发 `/compact`，以内部完成标记（`codebuddy/protocol.ts`）或用量回落判定，未回落不报 `after`。
+  - **kirocli**（`engine/adapters/acp/driver.ts:729`、`engine/adapters/kirocli/protocol.ts`、`engine/adapters/kirocli/window.ts`、`kirocliUsage.ts`）：发 `_kiro/session/compact`（可带 `value: instructions`），等 `session_info_update` 完成信号并按实测持久化的模型窗口估算 `after`；原生兜底固定 `COMPACT_PERCENT = 80`。
+  - **dsh**（`engine/adapters/acp/driver.ts:691-731`、`engine/adapters/dsh/profile.ts`、`dshPatch.ts`、`dsh-env.ts`）：无内置压缩 RPC，关闭当前会话释放写锁后写入低阈值 `compaction-basic` 临时 patch，另起进程恢复同会话发 `"ok"` 触发压缩再关闭；接本机 CodeBuddy 网关（`/codebuddy`）时注入 `dshCodeBuddyGatewayModels()` 的 deepseek 模型目录以正确推算窗口。
+  - **claude**（`engine/adapters/claude/session.ts:990`）：在会话进程中写入 `/compact [instructions]`，只认主线程的 `system/compact_boundary`；原生兜底按窗口计算 `nativeCompactTokens(win) + CLAUDE_COMPACT_BUFFER`。
+  - **codex**（`engine/adapters/codex/driver.ts:501`、`engine/adapters/codex/pool.ts`）：空闲时调 `thread/compact/start`，`contextCompaction` 标记失败或拒绝则失败，没有该 item 时用 `turn/completed` 判断；已知窗口模型按 `nativeCompactTokens(window)` 下发原生兜底，未知窗口不设。
+  - **pi**（`engine/adapters/pi/driver.ts:515`、`pi-env.ts`）：经 RPC 发 `compact`，等非 `willRetry`（或带 `result`）的 `compaction_end`；按模型写 `reserveTokens = window - nativeCompactTokens(window)`，窗口未知或过小时清除覆盖。
 
 ## 踩坑
 

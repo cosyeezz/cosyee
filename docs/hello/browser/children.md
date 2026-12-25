@@ -11,10 +11,10 @@ paths:
   - server/src/browser/vm/session.ts
   - server/src/browser/tabView.ts
   - server/src/delegate/jobs.ts
-  - server/src/delegate/acpPool.ts
+  - server/src/engine/host/delegateBackend.ts
   - server/src/engine/adapters/codex/common/resources.ts
+  - server/src/engine/adapters/codex/pool.ts
   - server/src/engine/host/piLaunch.ts
-  - server/src/delegate/codexAppServer.ts
   - web/src/ui/browser/useBrowserStream.ts
 ---
 
@@ -25,7 +25,7 @@ paths:
 
 ## 概要
 
-- 主会话用 `sessionCallerOf(sessionId)`，委派用 `browserCallerOf(conversation_id)`，均以 `COSYEE_BROWSER_CALLER` 注入。ACP 池与 Codex app-server 有进程级 caller。Codex 通过 `shell_environment_policy.set` 注入，线程级任务标识覆盖进程级标识。agy 同进程并行任务仍共用进程级 caller。新引擎的七种委派都是任务级：Codex、Agy、Pi 与 ACP 三家由 `engine/adapters/codex/common/resources.ts` 的 `identityEnv` 生成会话号、任务号和 caller，须与 `DelegateJobs` 登记一致。定时任务续用委派会话（`host/legacySession.ts`）传 `taskId = runId`、无父会话号时省略 `COSYEE_SESSION_ID` 并在启动前更新任务号；缺任务号的委派与非 Claude 自动化均使用委派级 `browserCallerOf(sessionId)`（绝不退回会话级 `s…`），ACP 三家自动化同样注入。Pi 启动时先用自身会话号核对归属，`host/piLaunch.ts` 核对后先剥离宿主进程继承来的会话号、任务号和 caller，再写入本次的值（委派写发起会话，缺父会话号时省略）。Claude 在 `host/localProcess.ts` 注入。无标识的旧进程和外部命令使用 `main`。
+- 主会话用 `sessionCallerOf(sessionId)`，委派用 `browserCallerOf(conversation_id)`，均以 `COSYEE_BROWSER_CALLER` 注入。七种委派均为任务级：Codex（经线程级 `shell_environment_policy.set`）、Agy、Pi 与 ACP 三家由 `engine/adapters/codex/common/resources.ts` 的 `identityEnv` 生成会话号、任务号和 caller，须与 `DelegateJobs` 登记一致。定时任务续用委派会话（`host/legacySession.ts`）传 `taskId = runId`、无父会话号时省略 `COSYEE_SESSION_ID` 并在启动前更新任务号；缺任务号的委派与非 Claude 自动化均使用委派级 `browserCallerOf(sessionId)`（绝不退回会话级 `s…`），ACP 三家自动化同样注入。Pi 启动时先用自身会话号核对归属，`host/piLaunch.ts` 核对后先剥离宿主进程继承来的会话号、任务号和 caller，再写入本次的值（委派写发起会话，缺父会话号时省略）。Claude 在 `host/localProcess.ts` 注入。无标识的旧进程和外部命令使用 `main`。
 - 同一身份的任务新建和主会话恢复均使用后台标签，不主动切换原生活动页。Chrome 选择已有窗口，关闭整窗会同时关闭其中的任务页。归属和释放按 targetId 区分。恢复按当前页优先，最多 5 个 HTTP(S) 地址，全部失败保留清单，部分成功后跳过失败项，避免重复建页。
 - `ownership.ts` 每个身份保存页签所有者、借出方 `origin`、各调用方当前页、已见 targetId、暂停集合及主会话待恢复快照（原 target、网址、暂停状态，当前页优先，最多 5 个 HTTP(S) 页，暂停页不足安全网址时使用 about:blank 占位）。无归属记录的页签归用户。仅首次见到的弹窗沿 `openerId` 继承归属。CDP 快照清理以请求发起时的序号为界，保护随后登记的页签和当前页。
 - `manager.ts` 同一身份串行移交，保留原 target，不重载页面。中转按目标排空在途命令（最多 2 秒），原会话切到保留页或 `close`，改归属后旧连接收到 detach/destroy，新连接收到 create。失败恢复归属和当前页并反向通知。`take` 主动切页。`give`、面板分配和自动归还保留已有活跃页的接收方当前页。自动归还给离线会话后，下次拿 CDP 地址时合并并发请求，用 `--no-pin-tab tab <id>` 绑定原页。

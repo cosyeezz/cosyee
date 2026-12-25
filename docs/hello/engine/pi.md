@@ -10,7 +10,7 @@ paths:
 ---
 
 ## 概要
-- Pi 主会话由 `server/src/engine/adapters/pi/`（`driver.ts`、`extension.ts`、`probe.ts`、`tools.ts`、`cancelClose.ts`）通过 RPC 和扩展桥驱动；委派走统一的 `GenericDelegateBackend`（`server/src/engine/host/delegateBackend.ts`），不再有单独的 `PiBackend`。委派和 Codex 主会话共用委派上下文，按本轮账号目录、角色和已登记的后端选择子代理。缺少账号来源时拒绝派发。cancel 只通知对应调用，不占用原请求的回复编号。四种组合的宿主测试见 `server/src/engine/host/codexPi.test.ts`，子后端为测试替身。
+- Pi 主会话由 `server/src/engine/adapters/pi/`（`driver.ts`、`extension.ts`、`probe.ts`、`tools.ts`、`cancelClose.ts`）通过 RPC 和扩展桥驱动；委派走统一的 `GenericDelegateBackend`（`server/src/engine/host/delegateBackend.ts`）。委派和 Codex 主会话共用委派上下文，按本轮账号目录、角色和已登记的后端选择子代理。缺少账号来源时拒绝派发。cancel 只通知对应调用，不占用原请求的回复编号。四种组合的宿主测试见 `server/src/engine/host/codexPi.test.ts`，子后端为测试替身。
 - 主会话 `--no-extensions` 会一起关闭内置搜索。宿主用 `-e` 加载同一包的 `dist/extensions/tool-search/index.js`。NativeHostTools 经扩展桥注册，受支持的非核心项先登记为 deferred。原生 `tool_search` 或统一发现命中后由扩展回报活动集。缺搜索、更新或盘点能力时暂不发低频定义。回执只代表驱动报告的状态。详见 [工具](tooling.md) 和 [统一目录](capabilities.md)。
 
 以下路径相对 server/src。
