@@ -1698,14 +1698,14 @@ export class CodexAccounts implements CodexAccountSource {
       }
       const { threadId: _t, ...out } = res;
       return { ...out, ...(freshQuota !== null ? { quota: freshQuota } : {}) };
-    } catch (e) {
+    } catch {
       return {
         ok: false,
         model: '',
         ms: Math.max(0, this.now() - startMs),
         error: ac.signal.aborted
           ? `测试超时（${Math.round(this.testTimeoutMs / 1000)}s）`
-          : e instanceof Error ? e.message : String(e),
+          : 'Codex 连通性测试失败',
       };
     } finally {
       clearTimeout(timer);

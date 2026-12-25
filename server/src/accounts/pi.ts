@@ -1224,7 +1224,16 @@ export class PiAccounts implements PiAccountSource {
     const timer = setTimeout(() => ac.abort(), this.testTimeoutMs);
     timer.unref?.();
     try {
-      return await this.deps.runTest({ info, account: ref, signal: ac.signal });
+      const res = await this.deps.runTest({ info, account: ref, signal: ac.signal });
+      if (ac.signal.aborted) {
+        return {
+          ok: false,
+          model: res.model,
+          ms: Math.max(0, this.now() - startMs),
+          error: `测试超时（${Math.round(this.testTimeoutMs / 1000)}s）`,
+        };
+      }
+      return res;
     } catch {
       return {
         ok: false,

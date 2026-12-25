@@ -35,7 +35,8 @@ export function createAgyHost(o: AgyHostOptions): HostOptions {
     accounts: {
       list,
       accountFor(id) {
-        if (list().list.find(a => a.id === id)?.disabled && !isTesting('agy', id)) return null;
+        const entry = list().list.find(a => a.id === id);
+        if (entry?.disabled && (!isTesting('agy', id) || entry.loggedIn === false)) return null;
         const dir = o.accounts.accountFor(id)?.dir;
         return dir ? { dir } : null;
       },

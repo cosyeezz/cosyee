@@ -609,7 +609,9 @@ export function createEngineRunnerFactory(deps: EngineRunnerFactoryOptions): Eng
               signal: r.signal,
               onEvent(event) {
                 if (event.kind === 'notice' && event.data.code === 'api_retry') {
-                  lastRetry = event.data.message || undefined;
+                  lastRetry = /^HTTP [45]\d\d(?: authentication_failed)?$/.test(event.data.message)
+                    ? event.data.message
+                    : undefined;
                   return;
                 }
                 if (event.kind === 'usage') {
@@ -712,6 +714,41 @@ export interface RunAccountTestOptions {
   cancelError?: string;
 }
 
+const SAFE_RETRY_REJECT_RE = /^上游拒绝请求（HTTP [45]\d\d(?: authentication_failed)?）$/;
+const SAFE_RETRY_TIMEOUT_RE = /^上游重试超时（HTTP [45]\d\d(?: authentication_failed)?）$/;
+
+/** 账号测试错误归类与白名单放行：禁止回显 CLI 帧、stderr、模型回复或异常原文。 */
+function formatAccountTestError(
+  e: unknown,
+  opts: { isVm: boolean; timedOut: boolean; canceled: boolean; timeoutError?: string; cancelError?: string },
+): string {
+  const fallback = opts.isVm ? '虚拟机连通性测试失败' : '账号连通性测试失败';
+  if (opts.canceled && !opts.timedOut) return opts.cancelError ?? '测试已取消';
+  if (opts.timedOut) {
+    if (e instanceof Error && SAFE_RETRY_TIMEOUT_RE.test(e.message)) return e.message;
+    return opts.timeoutError ?? '连通性测试超时';
+  }
+  if (e instanceof EngineFault) {
+    const { code, message, detail } = e.error;
+    if (detail?.apiRetry === true && SAFE_RETRY_REJECT_RE.test(message)) return message;
+    if (detail && typeof detail === 'object' && 'setup' in detail && detail.setup) return message;
+    switch (code) {
+      case 'AUTH_REQUIRED': return '登录已失效，请重新登录';
+      case 'QUOTA_EXCEEDED': return '账号额度已用尽';
+      case 'RATE_LIMITED': return '请求过于频繁，请稍后再试';
+      case 'EGRESS_BLOCKED': return '网络出口尚未就绪，请检查网络设置';
+      case 'ACCOUNT_NOT_FOUND': return '指定账号不存在';
+      case 'ACCOUNT_UNAVAILABLE': return '该账号暂不可用';
+      case 'MODEL_UNAVAILABLE': return '当前账号不支持所选模型';
+      case 'TIMEOUT': return opts.timeoutError ?? '连通性测试超时';
+      case 'CANCELLED': return opts.cancelError ?? '测试已取消';
+      default: return fallback;
+    }
+  }
+  if (e instanceof NoTranslateAccountError) return e.message;
+  return fallback;
+}
+
 /** 统一账号连通性测试：本机与虚拟机均走新引擎一次性会话，按 namespaceOf 分流。 */
 export async function runAccountTest(
   deps: AccountTestDeps,
@@ -772,18 +809,13 @@ export async function runAccountTest(
         ...(reply ? { reply } : {}),
       };
     } catch (e) {
-      let msg: string;
-      if (opts.signal?.aborted && !timedOut) {
-        msg = opts.cancelError ?? '测试已取消';
-      } else if (timedOut) {
-        msg = e instanceof Error && e.message.startsWith('上游重试超时')
-          ? e.message
-          : (opts.timeoutError ?? '连通性测试超时');
-      } else {
-        msg = e instanceof Error && e.message
-          ? e.message
-          : (isVm ? '虚拟机连通性测试失败' : '账号连通性测试失败');
-      }
+      const msg = formatAccountTestError(e, {
+        isVm,
+        timedOut,
+        canceled: !!opts.signal?.aborted,
+        timeoutError: opts.timeoutError,
+        cancelError: opts.cancelError,
+      });
       return { ok: false, model: chosenModel || initialModel, ms: Math.max(0, now() - startMs), error: msg };
     } finally {
       clearTimeout(timer);

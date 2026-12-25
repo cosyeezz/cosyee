@@ -1258,6 +1258,14 @@ export class DshAccounts {
       const res = await this.deps.runTest({ binPath, account: ref, signal: ac.signal });
       if (res.sessionId && ref.dir) cleanupDshSessionFile(ref.dir, res.sessionId);
       const { sessionId: _s, ...out } = res;
+      if (ac.signal.aborted) {
+        return {
+          ok: false,
+          model: out.model,
+          ms: Math.max(0, this.now() - startMs),
+          error: `测试超时（${Math.round(this.testTimeoutMs / 1000)}s）`,
+        };
+      }
       return out;
     } catch {
       return {
