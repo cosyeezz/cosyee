@@ -11,7 +11,7 @@ paths:
 
 Queries 按调用重新授权，汇总只累计 request，turn 与 reconciliation 仅对账。UsageView 账号与会话共用，通过 httpPort 调用宿主的用量接口。入口在工具箱（`web/src/ui/toolbox/ServiceTools.tsx`）：status 的 failure 为「初始化失败」时停用面板，其他失败保留数据并提示可能不完整。范围最长 730 天，请求明细只留近 90 天，选更长范围时页面说明只有汇总。另见[用量账本](../accounts/ledger.md)与[用量服务说明](../../usage/README.md)。
 
-维护默认关闭。冷批仅模拟；源终局协议 `sourcefinal.ts` 仅验证单条命令绑定、正负决定互斥与重开对账，未接 Ledger。
+维护默认关闭。冷批仅模拟。
 
 ## 踩坑
 

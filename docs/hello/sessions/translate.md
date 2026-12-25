@@ -2,7 +2,6 @@
 paths:
   - server/src/translate/
   - server/src/engine/host/oneshotRunner.ts
-  - server/src/engine/host/auxiliary.ts
   - shared/src/auxiliary.ts
   - shared/src/translate.ts
   - server/src/translate.test.ts

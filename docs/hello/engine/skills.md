@@ -10,7 +10,6 @@ paths:
   - server/src/skillsDisk.ts
   - server/src/skillDetail.ts
   - server/src/skillMention.ts
-  - server/src/engine/resources/skills.ts
   - server/src/delegate/skillInject.ts
   - server/src/evolve/targets.ts
   - web/src/ui/capabilities/

@@ -1,5 +1,5 @@
-import { createAgentTools } from '../../delegate/phase3-tools.js';
-import { agentNames, type AgentPorts, type AgentScope } from '../../delegate/phase3-tools.contract.js';
+import { createAgentTools } from '../../delegate/toolSpecs.js';
+import { agentNames, type AgentPorts, type AgentScope } from '../../delegate/toolSpecs.contract.js';
 import { randomUUID } from 'node:crypto';
 import { canonicalCosyeeToolName, type EngineToolActivity, type MainEngineId, type SessionConfig } from '@cosyee/shared';
 import { isDelegateBackendId } from '@cosyee/shared';
@@ -38,7 +38,7 @@ const oldAgentNames = new Set(['delegate','delegate_send','delegate_stop','deleg
 type LegacyPermit = (call: Readonly<CosyeeToolCall>) => boolean;
 export interface AppToolOptions {
   /** Optional trusted registration. Aborted on ownership loss. Never supplied by a tool call. */
-  phase3?(context: AppToolContext, signal: AbortSignal): {
+  agentTools?(context: AppToolContext, signal: AbortSignal): {
     scope: AgentScope;
     ports: AgentPorts;
     permitLegacy: LegacyPermit;
@@ -135,9 +135,9 @@ export function createAppTools(options: AppToolOptions = {}) {
     if (sessions.has(id)) throw fault('CONFLICT', '会话已登记');
     const entry: Entry = { context, engine, accountId, cwd: init.cwd, dir: init.account?.dir,
       stop: new AbortController(), checklist: false };
-    if (engine !== 'claude' && init.capabilities && options.phase3) {
+    if (engine !== 'claude' && init.capabilities && options.agentTools) {
       try {
-        const binding = options.phase3(context, entry.stop.signal);
+        const binding = options.agentTools(context, entry.stop.signal);
         if (binding) {
           const {scope,ports} = binding;
           if (typeof binding.permitLegacy !== 'function' || !scope.projectId?.trim() || !scope.revision?.trim() ||

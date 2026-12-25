@@ -13,16 +13,13 @@ paths:
   - server/src/engine/adapters/codebuddy/host.ts
   - server/src/engine/adapters/kirocli/protocol.ts
   - server/src/engine/adapters/kirocli/window.ts
-  - server/src/delegate/usage/kirocliUsage.ts
   - server/src/engine/adapters/dsh/profile.ts
   - server/src/accounts/dsh-env.ts
   - server/src/engine/adapters/claude/session.ts
   - server/src/engine/adapters/codex/driver.ts
   - server/src/engine/adapters/codex/pool.ts
-  - server/src/delegate/codexEvents.ts
   - server/src/delegate/codexProtocol.ts
   - server/src/engine/adapters/pi/driver.ts
-  - server/src/delegate/piEvents.ts
   - server/src/accounts/pi-env.ts
   - server/src/delegate/record.ts
   - shared/src/protocol.ts
@@ -44,7 +41,7 @@ paths:
 - **各后端压缩与原生兜底**：
   - **agy**（`engine/adapters/agy/compact.ts`、`engine/adapters/agy/agents.ts`、`engine/adapters/agy/hooks.ts`）：委派采用自定义 Agent 显式工具白名单（`--agent`）；手动压缩在原会话发宿主摘要请求后换新原生会话并回注摘要，默认 agent 场景发 `/compact` 并按回落用量决定是否报告 `after`；原生自动压缩由 `usage_update.used` 回落观测。
   - **codebuddy**（`engine/adapters/acp/driver.ts:691`、`engine/adapters/codebuddy/protocol.ts`、`engine/adapters/codebuddy/host.ts`）：启动环境剥离 `CODEBUDDY_AUTO_COMPACT_WINDOW`，沿用 CLI 默认原生兜底；空闲发 `/compact`，以内部完成标记（`codebuddy/protocol.ts`）或用量回落判定，未回落不报 `after`。
-  - **kirocli**（`engine/adapters/acp/driver.ts:729`、`engine/adapters/kirocli/protocol.ts`、`engine/adapters/kirocli/window.ts`、`kirocliUsage.ts`）：发 `_kiro/session/compact`（可带 `value: instructions`），等 `session_info_update` 完成信号并按实测持久化的模型窗口估算 `after`；原生兜底固定 `COMPACT_PERCENT = 80`。
+  - **kirocli**（`engine/adapters/acp/driver.ts:729`、`engine/adapters/kirocli/protocol.ts`、`engine/adapters/kirocli/window.ts`）：发 `_kiro/session/compact`（可带 `value: instructions`），等 `session_info_update` 完成信号并按实测持久化的模型窗口估算 `after`；原生兜底固定 `COMPACT_PERCENT = 80`。
   - **dsh**（`engine/adapters/acp/driver.ts:691-731`、`engine/adapters/dsh/profile.ts`、`dsh-env.ts`）：无内置压缩 RPC，关闭当前会话释放写锁后写入低阈值 `compaction-basic` 临时 patch，另起进程恢复同会话发 `"ok"` 触发压缩再关闭；接本机 CodeBuddy 网关（`/codebuddy`）时注入 `dshCodeBuddyGatewayModels()` 的 deepseek 模型目录与 `defaultContextWindow` 以正确推算窗口。
   - **claude**（`engine/adapters/claude/session.ts:990`）：在会话进程中写入 `/compact [instructions]`，只认主线程的 `system/compact_boundary`；原生兜底按窗口计算 `nativeCompactTokens(win) + CLAUDE_COMPACT_BUFFER`。
   - **codex**（`engine/adapters/codex/driver.ts:501`、`engine/adapters/codex/pool.ts`）：空闲时调 `thread/compact/start`，`contextCompaction` 标记失败或拒绝则失败，没有该 item 时用 `turn/completed` 判断；已知窗口模型按 `nativeCompactTokens(window)` 下发原生兜底，未知窗口不设。

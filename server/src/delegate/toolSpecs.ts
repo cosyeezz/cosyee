@@ -5,8 +5,8 @@ import { permittedInMode, type ToolDefinition } from '../engine/tools/session.js
 import {
   agentNames, type AgentAccess, type AgentInvocation, type AgentName, type AgentPorts,
   type AgentRender, type AgentRoute, type AgentScope,
-} from './phase3-tools.contract.js';
-import { agentText } from './phase3-tools.text.js';
+} from './toolSpecs.contract.js';
+import { agentText } from './toolSpecs.text.js';
 
 const required: Record<AgentName, string[]> = {
   AgentList: [], AgentStart: ['description', 'message'], AgentAppend: ['sessionId', 'message'],

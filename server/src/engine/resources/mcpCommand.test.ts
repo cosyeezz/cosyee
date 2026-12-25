@@ -6,7 +6,6 @@ import type { ResourceRequest } from '../contract.js';
 import { resolveMcpCommand } from './command.js';
 import { externalServers, mcpInventory, validateMcp } from './external.js';
 import { ResourceWatch } from './files.js';
-import { renderer } from './render.js';
 
 const tool = 'sample tool';
 let cwd: string;
@@ -148,7 +147,7 @@ describe('外部 MCP 配置与宿主路径', () => {
       .toThrow(expect.objectContaining({ code: 'INVALID_ARGUMENT' }));
   });
 
-  it('Guest 不读取宿主 PATH，保留裸名，映射绝对命令、参数和环境值', async () => {
+  it('Guest 不读取宿主 PATH，保留裸名，保留绝对命令、参数和环境值', async () => {
     const { request, json } = sources({
       toGuest: host => '/guest/' + path.relative(cwd, host).replaceAll('\\', '/'),
       toHost: () => null,
@@ -160,15 +159,13 @@ describe('外部 MCP 配置与宿主路径', () => {
     };
     const policy = { add: [session, absolute], remove: ['removed'] };
     const result = await externalServers(request, json, policy, env, new ResourceWatch(), pathEnv, 'legacy');
-    const render = renderer(request, { pluginDir: bin, configDir: cwd });
-    const specs = result.specs.map(render.server);
-    expect(specs).toHaveLength(5);
+    expect(result.specs).toHaveLength(5);
     for (const name of ['user', 'file', 'project', 'session']) {
-      expect(specs.find(s => s.name === name)).toMatchObject({ transport: 'stdio', command: tool });
+      expect(result.specs.find(s => s.name === name)).toMatchObject({ transport: 'stdio', command: tool });
     }
-    expect(specs.find(s => s.name === 'absolute')).toEqual({
-      name: 'absolute', transport: 'stdio', command: '/guest/MCP tools/direct.exe',
-      args: ['--dir', '/guest/MCP tools'], env: { MixedKey: '/guest/MCP tools' },
+    expect(result.specs.find(s => s.name === 'absolute')).toEqual({
+      name: 'absolute', transport: 'stdio', command: path.join(bin, 'direct.exe'),
+      args: ['--dir', bin], env: { MixedKey: bin },
     });
   });
 });

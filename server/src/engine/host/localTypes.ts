@@ -38,7 +38,7 @@ export interface LocalDualOptions {
   watchCodexAccounts?(cb: () => void): () => void;
   onCodexRateLimits?(accountId: string, raw: unknown, generation?: number): void;
   onCodexProtocolChange?(reason: string | null): void;
-  phase3?: AppToolOptions['phase3'];
+  agentTools?: AppToolOptions['agentTools'];
   /** 不传时不截短，也不登记回查工具 */
   toolResults?: Pick<ToolResults, 'toolResult' | 'recall'>;
   createAppTools: typeof createAppTools;

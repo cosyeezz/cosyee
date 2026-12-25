@@ -8,7 +8,6 @@ paths:
   - server/src/delegate/codebuddyCli.ts
   - server/src/codebuddy/native/codebuddy/http.ts
   - server/src/accounts/codebuddy.ts
-  - server/src/delegate/piRpc.ts
   - server/src/childRegistry.ts
   - server/src/engine/host/directScope.ts
   - server/src/engine/host/localProcess.ts

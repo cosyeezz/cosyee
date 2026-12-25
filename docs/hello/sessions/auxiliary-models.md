@@ -15,7 +15,6 @@ paths:
   - server/src/claude/bin.ts
   - server/src/translate/engineText.ts
   - server/src/engine/host/oneshotRunner.ts
-  - server/src/engine/host/auxiliary.ts
   - server/src/engine/adapters/
   - web/src/core/translateApi.ts
   - web/src/ui/context/ModelRoutePicker.tsx

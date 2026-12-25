@@ -1,7 +1,6 @@
 ---
 paths:
   - server/src/engine/adapters/codex/
-  - server/src/delegate/codexEvents.ts
   - server/src/engine/kit/transcript.ts
 ---
 
@@ -37,7 +36,7 @@ paths:
 - contextCompaction 的协议只含 id/type，不能要求 item.status 为成功。额外收到 failed、declined 或错误一律拒绝，五分钟未完成关闭当前进程。
 - thread/fork 的 lastTurnId 包含指定轮，thread/revert 的 beforeTurnId 排除指定轮。插话不能单独截断，两种操作都返回 400。第一轮之前无内容不能分支。历史对不齐时拒绝操作，legacy 线程不支持原生回退。
 - Windows 上 `onGone` 早于进程释放工作目录。等待进程 `whenClosed` 后再发退出事件，避免清理临时目录时报 EPERM。
-- Codex 回归测试在 `server/src/engine/adapters/codex/{driver,pool,process}.test.ts` 与 `server/src/codexEvents.test.ts`。离线验证需避开 live 用例。
+- Codex 回归测试在 `server/src/engine/adapters/codex/{driver,pool,process}.test.ts`。离线验证需避开 live 用例。
 
 ## 实测
 
