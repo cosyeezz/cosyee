@@ -109,7 +109,7 @@ paths:
 
 - Trash.purge 支持宿主在整组路径核验后统一检查会话归属。等待期间有任务启动时拒绝清理，结束时释放组保护。正式装配仍需提供 preparePurge，未注入时保留旧入口行为。
 
-- EngineCore.waitingDetail(true) 可在交接检查时读取活动轮的队列与后台计数，不触发等待事件。默认查询仍只在等待期间返回详情。该接口本身不执行交接或排空。
+- V2MainEngine.waitingDetail(true) 可在交接检查时读取活动轮的队列与后台计数，不触发等待事件。默认查询仍只在等待期间返回详情。该接口本身不执行交接或排空。
 
 - piPlacement 在发现和启动时各读取当时的 Pi 账号列表。被禁用、不可见、登录中或凭据无效时不得启动。piEnvironment 校验会话归属、目录和启动命令，模型探测使用进程内标记。server.ts 已按 V2 开关装配。assemble.ts 在账号门控内认领旧 Pi 主会话：绝对路径限旧历史目录，裸编号按应用会话文件定位，核对会话头后独占发布副本。旧绑定和原文件留给回退。顾问与压缩后决策提醒由 Manager.buildDual 走 addPendingNote。
 

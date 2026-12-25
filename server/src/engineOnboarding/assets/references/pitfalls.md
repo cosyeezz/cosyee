@@ -48,7 +48,7 @@
 ## codex 主会话
 
 - 桥选 `bare`。codex 自带 `mcp__cosyee__`，选 cc 会重复加前缀。
-- Codex 可通过 `mcpServer/elicitation/request` 审批 MCP 工具。仅对宿主桥设置 `default_tools_approval_mode = "approve"`，计划模式和权限 gate 放在宿主 `engineRpc` 的 `tools/call` 分发前。普通 elicitation 仍拒绝。
+- Codex 可通过 `mcpServer/elicitation/request` 审批 MCP 工具。仅对宿主桥设置 `default_tools_approval_mode = "approve"`，计划模式和权限 gate 放在宿主工具桥的 `tools/call` 分发前。普通 elicitation 仍拒绝。
 - 宿主压缩等 `turn/completed`，仅 completed、未取消、无 error 和失败条目才算成功。成功后纪要只注入一次。
 - fork / rewind 只能按整轮切分。以插话为目标返回 400。
 - 隐藏注入优先走 `thread/inject_items`，即使回退到拼接输入也不能写进用户转录。
