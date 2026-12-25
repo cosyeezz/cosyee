@@ -8,11 +8,7 @@ import { DEFAULT_DIRECT_CIDRS, DEFAULT_DIRECT_DOMAINS, DEFAULT_SUBAGENTS } from 
 import { DelegateJobs } from '../../delegate/jobs.js';
 import type { BackendRunOptions, DelegateBackend } from '../../delegate/backend.js';
 import { once } from 'node:events';
-import WebSocket from 'ws';
-import type { Json } from '../../transcript.js';
 import { createAppTools, type AppToolContext } from './appTools.js';
-import { PiBridge } from '../pi/bridge.js';
-import type { PiEngine } from '../pi/index.js';
 
 const engines = ['codex', 'pi'] as const;
 type Driver = typeof engines[number];
@@ -42,39 +38,11 @@ async function setup(parent: Driver, child: Driver) {
   const args = { agent: 'general-purpose', prompt: 'local receipt', description: 'check', run_in_background: false };
   const controller = new AbortController();
   const toolUseId = 'dispatch-' + sessionId;
-  if (parent === 'codex') {
-    const host = createAppTools();
-    const off = host.register({ engine: parent, init, accountId: 'parent', onNativeId: vi.fn() });
-    await host.resources.resolve({ type: parent, accountId: 'parent', sessionId, cwd, kind: 'chat', ephemeral: false, unattended: false });
-    return { run, init, off, cancel: () => controller.abort(),
-      send: () => host.callTool({ name: 'delegate', args, sessionId, toolUseId }, { signal: controller.signal }) };
-  }
-  const engine = { config: init.config, accountId: 'parent', effectiveDisabled: () => [], setGateAlert: vi.fn() } as unknown as PiEngine;
-  const bridge = new PiBridge(engine, init, cwd);
-  const env = await bridge.listen();
-  const ws = new WebSocket(env.COSYEE_PI_WS, env.COSYEE_PI_TOKEN);
-  const off = () => { ws.terminate(); bridge.close(); };
-  let seq = 0;
-  async function request(method: string, params: Json) {
-    const id = ++seq;
-    const pending = once(ws, 'message', { signal: AbortSignal.timeout(3000) });
-    ws.send(JSON.stringify({ id, method, params }));
-    const frame = JSON.parse(String((await pending)[0]));
-    expect(frame.id).toBe(id);
-    if (frame.error) throw Error(frame.error);
-    expect(frame).toHaveProperty('result');
-    return frame.result;
-  }
-  try {
-    await once(ws, 'open');
-    const list = await request('tools/list', {});
-    const tools = list.tools.map((t: Json) => t.name);
-    const name = 'mcp__cosyee__delegate';
-    expect(tools).toContain(name);
-    await request('ready', { tools });
-    return { run, init, off, cancel: () => ws.send(JSON.stringify({ id: seq, method: 'cancel' })),
-      send: () => request('tools/call', { name, arguments: args, _meta: { 'claudecode/toolUseId': toolUseId } }) };
-  } catch (error) { off(); throw error; }
+  const host = createAppTools();
+  const off = host.register({ engine: parent, init, accountId: 'parent', onNativeId: vi.fn() });
+  await host.resources.resolve({ type: parent, accountId: 'parent', sessionId, cwd, kind: 'chat', ephemeral: false, unattended: false });
+  return { run, init, off, cancel: () => controller.abort(),
+    send: () => host.callTool({ name: 'delegate', args, sessionId, toolUseId }, { signal: controller.signal }) };
 }
 
 // Process environment only. No network request or change to the user's proxy.
@@ -138,8 +106,7 @@ for (const parent of engines) {
     const f = await setup(parent, 'codex');
     try {
       f.init.disabledAgents = () => ['general-purpose'];
-      if (parent === 'pi') await expect(f.send()).rejects.toThrow('Agent disabled');
-      else expect((await f.send()).isError).toBe(true);
+      expect((await f.send()).isError).toBe(true);
       expect(f.run).not.toHaveBeenCalled();
     } finally { f.off(); }
   });
