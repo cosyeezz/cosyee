@@ -3,7 +3,7 @@
 - Agy、ACP、工具管理与封禁、hook fail-closed、模型未就绪重试、计划权限与压缩、engine-v2 自定义 Agent 白名单、自动压缩观测、回退检测、elicitation 映射 → agy.md
 - Pi、RPC、开轮压缩超时与交接、上下文用量、动态思考强度与 RPC 回读、管理模型与能力快照、扩展、WS 代理、分支与压缩 → pi.md
 - Codex、shell 名、分支、回退、压缩重点、MCP 桥、审批、线程续接、原生子代理禁用、强度档位 → codex.md
-- 前端选引擎、新功能开关 `/api/features`、引擎目录与会话 PATCH、新会话主代理与账号记忆、useEngineData、引擎默认清单、拒发草稿恢复、模型与 MCP 面板刷新、caps 入口 → frontend.md
+- 前端选引擎、运行设置 `/api/features`、引擎目录与会话 PATCH、新会话主代理与账号记忆、useEngineData、引擎默认清单、拒发草稿恢复、模型与 MCP 面板刷新、caps 入口 → frontend.md
 - engine-v2 契约、无会话清单解析及技能扫描隔离、Pi 旧会话认领、委派停滞看门狗、disabledSkills、游标、拓扑帧、登录与 forwardLogin、attachBrowser、WSL2 资产与初始化、engine-host 构建、夹具清理、开轮事务、插话补存、退出补存、Agy 白名单与压缩观测 → engine-v2.md
 - Windows 私有命名管道 → private-pipe.md
 - 网络出口、Namespace 绑定、拓扑预览与应用、非虚拟机只读解绑与残留绑定、解绑排空、订阅节点、Kiro 多实例 → topology.md
@@ -11,6 +11,6 @@
 - 压缩窗口与设置回读、模型别名与配置序号、Claude 超强模式 ultracode、主会话监控与暂停、换号加载与排空许可、七引擎委派与 Pi 取消关闭、分支续接来源身份、Agy 压缩恢复、宿主工具与旧卡重启答复、队列与恢复、引擎 HTTP、功能开关、账号占用与进程退出、一次性调用、实际模型与代次缓存、自动化归属与通知 → local-dual.md
 - 能力目录、四态、搜索与授权 → capabilities.md
 - Skill 加载、同步与项目移除 → skills.md
-- Usage 计量、旧账自动迁入（待接线）、防重索引、组提交、汇总水位、月归档与冷批端口、源终局对账、健康快照 → usage-service.md
+- Usage 计量、旧账后台自动迁入、防重索引、组提交、汇总水位、月归档与冷批端口、源终局对账、健康快照 → usage-service.md
 - 决策 API、关键词 → decision-engine.md
 - 工具注册、回执与 Codex 委派停止编号 → tooling.md

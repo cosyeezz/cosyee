@@ -4,7 +4,8 @@ paths:
   - server/src/delegate/remote.ts
   - server/src/delegate/jobs.ts
   - server/src/claude/manager.ts
-  - server/src/claude/runner.ts
+  - server/src/engine/host/appResources.ts
+  - server/src/engine/adapters/claude/session.ts
   - server/src/sessions.ts
   - server/src/pins.ts
   - server/src/http.ts
@@ -29,7 +30,7 @@ paths:
   - `vault.*` 邮件（`vault.change`、`vault.key.request`、`vault.key.grant`）：`POST /api/collab/mail` 在 `verifyMailSource` 之后额外做 tailscale whois 核对（不通过回 403）；发件箱超过 7 天直接 `markMailOutFailed`（由 GitHub 兜底）；禁止本机自投。
   - 处理器可返回 `'retry'` 表示临时失败：邮件保持未处理，30s 后（`redispatchMs`）或下次分发 / 启动时重试。`receiveLocal` 让本机发给本机的邮件走同一套入箱去重；`enqueue` 可传固定邮件 id。
   - 会话间消息类型 `session.msg` / `session.msg.failed` 由 `server/src/collab/sessionMsg.ts` 处理，404 / 400 永久失败经 `onDeliveryFailed` 给发送方会话插入失败通知，见 session-send.md。
-- **B 侧执行器**（`server/src/collab/executor.ts`）：消费 `task.new` / `task.append` / `task.cancel`；消息正文直传不拼信封头；调用 `Manager.startPeerTurn`（内部以 `source: 'peer'` 发出 `cosyee_user`） / `cancelPeerTurn` 并挂 `setPeerTurnListener`（只对 peer 会话触发）；角色说明由 `Runner` 通过 `--append-system-prompt` 注入（`peerPrompt` 不一致且进程空闲时自动重建）；历史接口由 `collab_turn.msg_id` 经 `peerMsgIds` 标记跨机轮次（前端 `Turn.fromPeer` + 会话 `peer` 渲染跨机气泡，旧消息仍用 `parsePeerHeader` 兼容）；轮结束从 `sessions.detail(..., { full: true })` 取 `lastReplyFull`、用 `ClaudeUsageAdapter` 汇总用量并回发 `task.result`；启动扫描补发已空闲 `running` 轮的结果并调用 `deliverPeerQueue` 补投 `queued` 轮。
+- **B 侧执行器**（`server/src/collab/executor.ts`）：消费 `task.new` / `task.append` / `task.cancel`；消息正文直传不拼信封头；调用 `Manager.startPeerTurn`（内部以 `source: 'peer'` 发出 `cosyee_user`） / `cancelPeerTurn` 并挂 `setPeerTurnListener`（只对 peer 会话触发）；角色说明由 `engine/host/appResources.ts` 经 `assembleMainPrompt` 注入 `--append-system-prompt`（`peerPrompt` 不一致且进程空闲时自动重建）；历史接口由 `collab_turn.msg_id` 经 `peerMsgIds` 标记跨机轮次（前端 `Turn.fromPeer` + 会话 `peer` 渲染跨机气泡，旧消息仍用 `parsePeerHeader` 兼容）；轮结束从 `sessions.detail(..., { full: true })` 取 `lastReplyFull`、用 `ClaudeUsageAdapter` 汇总用量并回发 `task.result`；启动扫描补发已空闲 `running` 轮的结果并调用 `deliverPeerQueue` 补投 `queued` 轮。
 - **执行方目录**：`task.new` 的 payload 带 `cwd` 时按它建执行方会话并写进 `collab_task.cwd`；不带则用协同工作空间。新建执行方会话（`isNew: true`）后若 `cwd` 不是协作工作空间，`CollabExecutor` 调用注入的 `onSessionCreated(sessionId, cwd)`（与 `session_send` 同一套回调）将目录加入工作空间并刷新侧栏，保证指定目录的执行方会话在侧栏可见。`task.append` 即使 payload 不再给 cwd 也沿用任务建立时的目录（`task.cwd`）；只有任务目录不是当前协作工作空间时才预检，默认目录缺了留给启动阶段报真实错误。显式目录在建立时和后续轮不可用都按本轮 `task.result` 永久失败回执（`工作目录不可用：…`），不悄悄换目录。
 - **A 侧远端后端与恢复**（`server/src/delegate/remote.ts`、`server/src/delegate/jobs.ts`）：新任务先查对方 `mailbox` 能力（离线不阻断入箱，推「等待送达」），写 `collab_task`/`collab_turn` 并入箱等待 `task.result`；收到 `task.status` 后 `onSession` 并尽力而为 WS 订阅按 `msgId` 过滤进度；`jobs.ts` 重启时若 `collab_task` 有未消费任务则以 `attach: true` 恢复为运行中而不重发信，无记录旧任务仍标中断；远端任务不设硬超时。
 - **delegate 的 cwd**：`delegate` 工具新增 `cwd`（仅新任务可传，续聊带 cwd 直接报错）。本机后端要求目录存在；跨机后端只把目录带过去（目录在对端机器上）。`jobs.ts` 用 `job.cwdExplicit` 标记调用方显式指定，只有它为 true 时 `RemoteBackend` 才把 `cwd` 放进 `task.new`；不指定时对端用协作工作空间。`cwd` / `cwdExplicit` 随 job 持久化，重启恢复时保留。

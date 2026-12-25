@@ -4,12 +4,10 @@ paths:
   - shared/src/engine/topology.ts
   - server/src/engine/contract.ts
   - server/src/engine/adapters/
-  - server/src/engine/pi/ext/cosyee-pi.mjs
   - server/src/capabilities/
   - server/src/decisionEngine/
   - server/src/engine/host/piPlacement.ts
   - server/src/engine/host/piLaunch.ts
-  - server/src/engine/pi/bridge.ts
   - server/src/engine/host/bindLocalDelegates.ts
   - server/src/engine/host/applicationQueue.ts
   - server/src/engine/host/appTools.ts
@@ -46,7 +44,7 @@ paths:
 
 ## 概要
 
-- WSL2 首次安装只在 `createVmHost().ensure()` 时触发。`assets.ts` 通过宿主全局代理调度器下载固定版本，校验后发布到 `<disk>/<sha256>/asset`；`image.ts` 用 Node 流式替换固定 Ubuntu 镜像里的 WSL 配置，不需要宿主 Python。重试先核对注册表位置和 engine-owner，不自动删除残留磁盘。旧发行版单独检查并补装 mihomo，不重装系统。独立与桌面包都带两个 worker、engine-host 客体文件和可用的 secure-pipe.node，Windows 缺管道只警告。
+- WSL2 首次安装只在 `createVmHost().ensure()` 时触发。`assets.ts` 通过宿主全局代理调度器下载固定版本，校验后发布到 `<disk>/<sha256>/asset`；`image.ts` 用 Node 流式替换固定 Ubuntu 镜像里的 WSL 配置，不需要宿主 Python。重试先核对注册表位置和 engine-owner，不自动删除残留磁盘。旧发行版单独检查并补装 mihomo，不重装系统。独立与桌面包都带两个 worker、engine-host 客体文件和可用的 `secure-pipe.node`，打包缺少 `secure-pipe.node` 直接失败（`server/scripts/bundle.mjs`、`desktop/scripts/build.mjs`）。
 - `shared/src/engine/contract.ts` 与 `server/src/engine/contract.ts` 是 engine-v2 第一/二/三层契约；第 1 步只增可选字段和方法，不改既有调用形状。`REQUIRED_CAPS` 必须声明，暂不支持可用 `disabledReason` 标注并由接口测试跳过。
 - 运行时 Session 对 `meta.auto` 的消息（定时任务）仅在 Claude 引擎的计划模式下临时关驱动计划模式（`autoTurn`），本轮公开状态 `settings.permissionMode` 显示 `auto`，回合结束、失败或驱动退出时恢复 `plan`；运行时记录临时 `settings` 事件序号，宿主据此只触发不落盘的 `onTemporaryMode` 而不调 `hooks.onMode`、不改写保存配置。`plan.set` 开计划被忽略、关计划需等驱动确认后再清标志并转为正式 `auto`（失败则保留标志待恢复）。不用切换时不多让出一次异步，保持“最后检查到 prompt 不让出”。
 - `ToolPolicy.unattended` 由解析器写入最终策略；工具顺序为 only → unattended 移除 ask/plan（不受 locked 豁免）→ locked → disable/disableCategories；`EffectiveToolPolicy = ToolPolicy`。
@@ -131,7 +129,7 @@ paths:
 
 - 工具权限、驱动登记和模型可见性分别记录，未知可见性保留 null。AgentList、AgentStart、AgentAppend、AgentCancel、AgentResult 与 CapabilitySearch 仅属于主会话的宿主命名空间。外部 MCP 同名项不继承权限。名称和目录定义本身不会注册执行处理者。
 
-- 进程放置由受信启动方打开，持有拓扑锁直到关闭。direct 遇账号或浏览器绑定（或拓扑文件损坏）均报 `EGRESS_BLOCKED` 拒绝启动且绝不降级到旧引擎（`decideEngineV2StartupFailure`），提示原因与 `COSYEE_ENGINE_V2=off` 或修复 `network-topology.json` 的步骤；其他非出口类失败在准备降级前会经 `resolveEngineV2StartupFailure` 只读重读一次 `TopologyStore`（覆盖锁被占用、注册中心装配失败等所有降级入口），只要仍有绑定（含已删除的残留绑定）或拓扑读不出即拒绝启动，无绑定才在本机模式降级一次。保存 `engineV2` 设置时只要结果不是“开启且为虚拟机”，会在 `writing` 占位内重读拓扑并拒绝未解除的账号/浏览器绑定或损坏配置。wsl2 要求固定的 Codex 与 Pi 版本（Claude 版本是代码常量，不写进 `COSYEE_ENGINE_V2`，否则已保存的设置会失效）、已停机的专用发行版和匹配的本机账号绑定。VM 桥接复用同一网络、闸门和账号绑定。此模块本身不启用服务，宿主直连也仍受系统代理影响。
+- 进程放置由受信启动方打开，持有拓扑锁直到关闭。启动阶段不因虚拟机打不开、网络配置损坏或锁被占用而阻止进界面，发消息时再按目标账号检查并提示（详见 [vm-delegates.md](vm-delegates.md) 与 [local-dual.md](local-dual.md)）。本机模式下仍绑着节点的账号只拒绝它自己，切回本机不再要求先解绑全部账号；占锁、网络配置损坏或虚拟机名写错处理后仍需重启。wsl2 要求固定的 Codex 与 Pi 版本（Claude 版本是代码常量）、已停机的专用发行版和匹配的本机账号绑定。VM 桥接复用同一网络、闸门和账号绑定，宿主直连仍受系统代理影响。
 
 - 停止委派时，直接投递的消息按原轮次等开轮或投递结束。已受理但未开轮的队首和恢复批次仍受保护，不能撤回，也不必等待开轮。驱动等待接收期间允许中断已发布的原轮次，真实队列撤回仍串行。停止请求不代表中断成功，终态以驱动事件为准。迟到的停止不得作用于下一轮。见 server/src/engine/runtime/promptControl.test.ts。
 

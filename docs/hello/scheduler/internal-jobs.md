@@ -53,14 +53,8 @@ paths:
 
 | job id | 标题 | lane / cost | 排程 | owner | critical | 位置 |
 |---|---|---|---|---|---|---|
-| `session.agy.background:<uuid>` | 同步 agy 后台委派状态 | memory / low | interval 500 毫秒，有后台委派时 | `session:<sid>` | 否 | `engine/agy/index.ts:307` |
-| `session.pi.background:<uuid>` | 同步 Pi 后台委派状态 | memory / low | interval 500 毫秒，有后台委派时 | `session:<sid>` | 否 | `engine/pi/index.ts:353` |
-| `session.pi.progress:<uuid>` | 推送 Pi 工具进度 | observe | 工具调用期间原生 interval 500 毫秒 | `session:<sid>` | 否 | `engine/pi/bridge.ts:132` |
-| `session.codex.watchdog:<uuid>` | Codex 主会话事件看门狗 | observe | 原生 timeout，按事件更新 | `session:<sid>` | 否 | `engine/codex/index.ts:347` |
-| `session.claude.idle-compact:<id>` | Claude 闲置预压缩看门狗 | observe | 注入的 timeout：最后回复 + 缓存 TTL（1 小时）− 10 分钟 | `session:<id>` | 否 | `claude/idleCompact.ts:65` |
-| `claude.retryPoll` | 限流/额度到期自动重试 | memory / low | interval 默认 60 秒 | `claude` | 否 | `claude/manager.ts:5869` |
-| `session.claude.limbo:<uuid>` | Claude 回合收尾等待 | observe | 原生 timeout：20 秒，忙时 15 分钟 | `session:<sessionId>` | 否 | `claude/runner.ts:3129` |
-| `session.claude.idle-reclaim:<sessionId>:<uuid>` | Claude 会话空闲回收 | memory / low | delay 默认 30 分钟 | `session:<sessionId>` | 否 | `claude/runner.ts:3243` |
+| `claude.retryPoll` | 限流/额度到期自动重试 | memory / low | interval 默认 60 秒 | `claude` | 否 | `claude/manager.ts:7590` |
+| `session.claude.idle-reclaim:<sessionId>:<uuid>` | Claude 会话空闲回收 | memory / low | delay 默认 30 分钟 | `session:<sessionId>` | 否 | `engine/adapters/claude/session.ts:1047` |
 | `session.auto-unpin:<n>` | 自动取消会话置顶 | disk / low | once：最早置顶时间 + 15 分钟 | `session:pins` | 否 | `pins.ts:212` |
 | `session.translate.acp.prewarm:<accountId>:<n>` | ACP 文本运行器定期预热 | process / medium | interval 60 秒 | `account:<accountId>` | 否 | `translate/acpRunner.ts:165` |
 | `session.translate.codex.prewarm:<accountId>:<n>` | Codex 文本运行器定期预热 | process / medium | interval 60 秒 | `account:<accountId>` | 否 | `translate/codexRunner.ts:34` |

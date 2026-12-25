@@ -5,8 +5,8 @@ paths:
   - server/src/workspaces.ts
   - server/src/server.ts
   - server/src/accounts/pi.ts
-  - server/src/engine/pi/index.ts
-  - server/src/engine/agy/index.ts
+  - server/src/engine/adapters/pi/
+  - server/src/engine/adapters/agy/
   - server/src/usage.ts
   - server/src/accounts/quotaWindows.ts
   - server/src/checkin/service.ts
@@ -27,7 +27,7 @@ paths:
 - `Composer` 把 `usageTarget` 传给 `UsageMeter`。会话从运行转为空闲时，只有授权仍有效、当前会话与视图一致且目标未变，才为 Claude 订阅或 Codex ChatGPT 发 `GET /api/usage?turn=1` 采集通知。响应不回填圆环。切草稿、切会话不发额度查询，换目标后丢弃迟到结果。`UsageProvider.afterTurn` 距上次真正抓取成功不足 3 分钟用缓存。Claude `rate_limit_event` 合并 5h / weekly，保留 shares 和模型窗口，不推进 provider 的抓取时钟，符合当前身份与代次的事件可更新快照。
 - Agy 主会话的 `usage` 表示上下文用量，主会话 PID 不能证明仍是同一身份和代次。网页轮末不为 Agy 另起额度 CLI。委派池进程就绪或委派结束时，`refreshFromLiveProc` 可从语言服务（LSP）补采。`AcpPool.refreshablePids` 只取该账号下已初始化、存活、未进入排空且身份和代次校验通过的进程，不代表全部占用。主会话和其它文本池不保证轮末即时刷新，另靠常规采集或按项刷新。
 - Agy 主会话命中额度时，从回复原文的 `Resets in …` 解析重置时长，换算为 Unix 秒写入停止信息和 `rateLimit` 事件的 `resetsAt`。原文未写时长且未达自动重试上限时，按 `RATE_LIMIT_FALLBACK_MS` 兜底等 5 分钟。
-- Pi 无额度查询接口。快照额度状态是 `unavailable`，兼容列表的 `quota` 与会话 usage 为 null，不表示已耗尽。RPC 错误或回复开头的 429 等文本仍可触发 rate_limit 停止（server/src/engine/pi/events.ts:94、server/src/accounts/pi.ts:341、server/src/server.ts:1269、server/src/engine/pi/index.ts:290）。
+- Pi 无额度查询接口。快照额度状态是 `unavailable`，兼容列表的 `quota` 与会话 usage 为 null，不表示已耗尽。RPC 错误或回复开头的 429 等文本仍可触发 rate_limit 停止（`server/src/engine/adapters/pi/`、`server/src/accounts/pi.ts`）。
 
 ### 采集与时效
 

@@ -21,7 +21,7 @@
    legacy: createLegacyAgent(port, { toolkitCommand: legacyAgent.toolkitCommand }),
    ```
 
-`server/src/engine/host/automation.ts` 不用改。新引擎关闭时 `runAgent` 不注入，仍走旧执行器。
+`server/src/engine/host/automation.ts` 不用改；旧引擎与开关已删除，统一走当前引擎执行器。
 
 ## 接口约定
 

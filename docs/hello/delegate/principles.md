@@ -3,7 +3,7 @@ paths:
   - server/src/delegate/
   - server/src/uiDesign/assets/SKILL.md
   - server/src/uiDesign/assets/references/static-ui.md
-  - server/src/engine/kit/mcpBridge.ts
+  - server/src/engine/host/appTools.ts
   - server/src/agentCommand.ts
   - server/src/agentApiCli.ts
   - server/src/browser/cli.ts

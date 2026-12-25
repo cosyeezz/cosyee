@@ -7,9 +7,11 @@ paths:
 ---
 ## 概要
 
-现行装配仍由 usageV2 控制：关闭时只用旧账；开启后通过 openOfficialUsageHost 写新账，已有旧账时先双写读旧，手动核对切换后以新账为准，按实际执行身份在独立汇总库撤旧补新。Queries 按调用重新授权，汇总只累计 request，turn 与 reconciliation 仅对账。UsageView 账号与会话共用，通过 httpPort 调用宿主的用量接口。入口在工具箱（`web/src/ui/toolbox/ServiceTools.tsx`）：status 的 failure 为「初始化失败」时停用面板，其他失败保留数据并提示可能不完整。范围最长 730 天，请求明细只留近 90 天，选更长范围时页面说明只有汇总。切换见[用量账本](../accounts/ledger.md)。
+实时用量始终只写新账本（`openAutoUsageBooks` → `openOfficialUsageHost`），不再有新用量开关或双写切换；旧账本文件 `usage-ledger.sqlite` 保留且仅作只读，服务启动后由 `migration.ts` 在后台自动迁入，按请求号防重，核对请求和额度快照无缺笔后写 `verified` 标记，失败可重试。新账本打不开时报「用量账本不可用」，不影响启动和对话，也不回写旧账本或补记。
 
-维护默认关闭。冷批仅模拟；源终局协议 sourcefinal.ts 仅验证单条命令绑定、正负决定互斥与重开对账，未接 Ledger。待接线入口 autoUsageBooks.ts 的 openAutoUsageBooks 仅使用新账本，启动时由 migration.ts 后台只读迁入旧账，按请求号防重。核对请求和额度快照无缺笔后才写 verified 标记；中断或失败下次重试，历史标记未核对时重新扫描。接口、限制和测试见 [用量服务说明](../../usage/README.md)。
+Queries 按调用重新授权，汇总只累计 request，turn 与 reconciliation 仅对账。UsageView 账号与会话共用，通过 httpPort 调用宿主的用量接口。入口在工具箱（`web/src/ui/toolbox/ServiceTools.tsx`）：status 的 failure 为「初始化失败」时停用面板，其他失败保留数据并提示可能不完整。范围最长 730 天，请求明细只留近 90 天，选更长范围时页面说明只有汇总。另见[用量账本](../accounts/ledger.md)与[用量服务说明](../../usage/README.md)。
+
+维护默认关闭。冷批仅模拟；源终局协议 `sourcefinal.ts` 仅验证单条命令绑定、正负决定互斥与重开对账，未接 Ledger。
 
 ## 踩坑
 

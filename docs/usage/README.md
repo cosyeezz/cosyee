@@ -1,14 +1,14 @@
 # 用量服务
 
-服务端默认关闭。`StartOptions.usageV2` 优先；否则 `COSYEE_USAGE_V2` 去空格、转小写后为 `1`、`true`、`on` 时开启。数据目录下的 `usage-v2` 是独立镜像，旧账本仍是对外口径。
+默认启用，不再读取 `COSYEE_USAGE_V2` 开关（设置该环境变量只打印提醒）。入口在 `server/src/autoUsageBooks.ts`（`openAutoUsageBooks`），数据目录下的 `usage-v2` 是唯一正式用量账本。
 
 ## 写入与查询
 
-旧账本每批提交后按 `backend + id` 读取最终请求行，不复制额度快照。镜像队列上限 1024 条，停机最多等 3 秒。队列满、停机超时、进程崩溃或写入失败漏掉的行，由 `legacySink.ts` 按旧账本补录：`usage-v2/mirror.json` 记录已核对到的时间，启动后从该时间前一天起分页核对，队列满时排空后立即补。首次开启只记起点，不导入更早的历史；旧账本只留 180 天，更早的漏记无法补。崩溃前入账、但发生时间早于起点一天以上的行不在核对范围内。`legacySink.ts` 用已受理版本和指纹去重，未知提交按原号查凭据。账号或会话变更违反身份约束时记失败，不另起请求计费。
+所有用量写入只进新账本 `usage-v2`；若存在旧账本 `usage-ledger.sqlite`，启动后在后台只读导入并保留原文件。新账本打不开时报错「用量账本不可用」，不影响服务启动与对话，也不回退或补记（详见 [usage-service.md](../hello/engine/usage-service.md)）。
 
 `Ledger` 先持久受理，再落明细、按修订撤旧补新。归档和过期不再计费。按 `pricing.table()` 估价，精度为纳美元，可能与旧账本浮点结果不同。价格表不兼容时回退内置价并标记 `builtin-fallback`。
 
-仅普通界面会话可访问，机器固定为 `local`。`GET /api/usage-v2/status` 查看开关、失败及积压。以下接口使用 POST，路径前缀为 `/api/usage-v2`：
+仅普通界面会话可访问，机器固定为 `local`。`GET /api/usage-v2/status` 查看迁移进度、失败及积压。以下接口使用 POST，路径前缀为 `/api/usage-v2`：
 
 - `query` 传 `{query}`，按 UTC 日历日筛选，`days` 可取 1、7、30、90、180、365、730，超过 90 天的部分只有汇总，多币种分列，未知不补零。
 - `detail` 传 `{query,id}`，`export` 传 `{query}`，均须带查询返回的快照。页面只下载授权的当前页。

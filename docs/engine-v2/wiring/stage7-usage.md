@@ -1,6 +1,8 @@
 # 第七阶段 A3 新用量账本：接线说明
 
-生产入口是 `server/src/usageBooks.ts` 的 `openUsageBooks`，内部通过 `openOfficialUsageHost` 打开新账本。原来的镜像方式 `openUsageHost` 仅供旧测试使用。下表行号来自接线前的 engine-next `6656feb6`。
+> 现状：已去掉新用量开关（`COSYEE_USAGE_V2` 不再读取）与手动 `adopt` 切换。生产入口改为 `server/src/autoUsageBooks.ts`（`openAutoUsageBooks`）：所有用量只写新账本，旧 `usage-ledger.sqlite` 后台只读导入并保留原文件；新账本打不开时报「用量账本不可用」，不影响启动和对话，也不补记（详见 [usage-service.md](../../hello/engine/usage-service.md)）。下文保留第七阶段接线记录。
+
+原接线说明记录的是 `server/src/usageBooks.ts` 过渡方案；行号来自接线前的 engine-next `6656feb6`。
 
 ## 切换与恢复
 

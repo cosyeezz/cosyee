@@ -3,7 +3,7 @@ paths:
   - server/src/proxy/
   - shared/src/proxy.ts
   - server/src/claude/bin.ts
-  - server/src/claude/runner.ts
+  - server/src/engine/adapters/claude/session.ts
   - server/src/delegate/codexAppServer.ts
   - server/src/delegate/claudeBackend.ts
   - server/src/delegate/acpPool.ts

@@ -25,13 +25,13 @@
 
 ## 方案卡已驳回，模型却先结束当前轮
 
-`agy` 的 ExitPlanMode 即时返回方案卡（registerEngineMcp 默认 immediate），用户答复通过隐藏续轮送达：驳回时模型先结束当前轮，下一轮收到反馈后修改并再次提交方案。pi 传 `immediate: false`（engine/pi/bridge.ts），工具调用阻塞到用户答复，反馈直接作为工具结果返回，与 cc 一致。验收 `agy` 时追踪同一张卡的 toolUseId，核对下一轮反馈与重新提交的方案。
+`agy` 的 ExitPlanMode 即时返回方案卡，用户答复通过隐藏续轮送达：驳回时模型先结束当前轮，下一轮收到反馈后修改并再次提交方案。pi 适配器（`engine/adapters/pi/`）工具调用阻塞到用户答复，反馈直接作为工具结果返回，与 cc 一致。验收 `agy` 时追踪同一张卡的 toolUseId，核对下一轮反馈与重新提交的方案。
 
 ## `agy` 的 hook 不生效或所有调用都被拒
 
 - `agy.exe` 自行经 `cmd /c` 执行 hook，cwd 为 `<geminiDir>/config`，单独构建环境。进程拿到的 `COSYEE_*` 不会传给 hook。读 stdin payload 的 conversationId，查 `<geminiDir>/config/cosyee-main-hooks/<conversationId>.json`。实测 conversationId 等于 session/new 返回的 sessionId，别用应用 sid。new/load 后登记，退出按 URL 注销，避免旧进程删掉新登记。
 - 同事件按顺序执行，拒绝会短路。委派守卫放在主 hook 前，已登记的主会话放行，未登记的先验委派白名单。主 hook 只转发已登记会话。PreToolUse 必须显式输出 decision，取 allow、deny、ask 或 force_ask。`{}` 会被拒，报 `tool call denied by pre-tool hook:` 且 reason 为空。主 hook 未命中或转发失败时 PreToolUse 返回 `{"decision":"allow"}`，其他事件可返回空对象。
-- 计划模式不能拒绝所有 ACP 权限请求。按 `cosyee/ExitPlanMode` 等实际名称识别桥工具。ACP 与 PreToolUse 都复用 pi 的 kit/plan.ts，常规权限检查之外只拦写类、PowerShell 和不安全的 Bash，验收要同时测写入被拒和方案能提交。
+- 计划模式不能拒绝所有 ACP 权限请求。按 `cosyee/ExitPlanMode` 等实际名称识别桥工具。计划模式常规权限检查之外只拦写类、PowerShell 和不安全的 Bash，验收要同时测写入被拒和方案能提交。
 
 ## 工具缺失或名称重复
 
@@ -52,7 +52,7 @@
 - 宿主压缩等 `turn/completed`，仅 completed、未取消、无 error 和失败条目才算成功。成功后纪要只注入一次。
 - fork / rewind 只能按整轮切分。以插话为目标返回 400。
 - 隐藏注入优先走 `thread/inject_items`，即使回退到拼接输入也不能写进用户转录。
-- 卡片工具结果用 `kit/tools.ts` 的 `cardText`，文案与 cc 一致。
+- 卡片工具结果与计划回复统一经 `engine/shared/planReply.ts` 与 `engine/host/appTools.ts` 输出，文案与 cc 一致。
 
 ## 回归
 

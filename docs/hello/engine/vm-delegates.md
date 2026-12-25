@@ -1,8 +1,8 @@
-# Codex 与 Pi 的 V2 委派和 VM 放置
+# V2 委派和 VM 放置
 
-此页描述隔离开发副本。未合入或切换在用服务。
+服务始终运行新引擎（`server/src/engine/`），主会话与七种委派均走新引擎链路。
 
-- server/src/server.ts 的 startServer 可从受信进程参数 enginePlacement 接收同一套 routing、codexGuest、piAdapter。未提供时沿用原启动流程。不得从请求体或会话参数构造适配器。
+- `server/src/server.ts` 的 `startServer` 可从受信进程参数 `enginePlacement` 接收 `routing`、`codexGuest` 等放置配置；未传时按界面「运行设置」保存的 `placement`（`direct` 本机或 `wsl2` 虚拟机）启动，不得从请求体或会话参数构造适配器。
 - server/src/vm/runtimeBridge.ts 返回 machine、gate、bindings、sandbox。server/src/engine/host/assemble.ts 只接受本机及同一账号闸门，经 RuntimeRegistry 的 placement 校验每个账号。direct 模式下无命名空间为宿主执行，不代表宿主绕开系统代理；虚拟机模式下账号未绑定节点则拒绝执行，不回落宿主。绑定代理时缺失沙箱或网关故障必须拒绝。
 - server/src/engine/host/bindLocalDelegates.ts 在监听与恢复前一起替换两项后端。登记时读取账号，不启动驱动探测。可用性缓存仅供路由参考，实际运行仍由 Runtime 复查。delegateBackend.ts 通过 consumers/session.ts 和 turn.ts 使用公开会话，恢复须核对用途、账号及目录。
 - engine/host/appTools.ts 处理无人值守委派的独立资源。首次 open 在分配会话编号前先解析策略。此时无主会话工具、技能目录或默认 MCP。未经授权的附加服务和技能拒绝。engine/resources/application.ts 将客体常驻技能目录映射到客体路径，项目内使用现有挂载，项目外申请只读挂载。按需正文完整目录交付仍须联验。
@@ -18,11 +18,11 @@ Pi 主会话的底层 open 必须显式给出账号和可信目录。复用或�
 
 V2 委派停止时，stopped 表示宿主停止等待。当前任务列表的 stopEvidence 单列请求中、队列撤回、实际中断、已完成、失败或未确认。消费者在 send 之前订阅取消，先按消息编号撤回，只有活动轮次包含该编号才带 turnId 请求中断。中断请求被接受不等于中断成功。若 Runtime 串行等待接收期间任务已经完成，保留实际完成结果，不复投。当前反馈仅在本次任务代次有效，不替代持久回执。
 
-## 隔离候选的正常启动
+## 运行位置与启动
 
-独立服务和桌面均经过 server/src/server.ts 的 startServer。未设置 COSYEE_ENGINE_V2 时按界面保存的开关与运行位置启动，默认沿用原入口。COSYEE_ENGINE_V2=off 只关闭本次启动的新引擎且不锁定开关：保存的虚拟机模式导致服务无法启动时，用它进入界面改回来，此时会话走本机网络，不经过账号绑定的出口。不要在在用服务或用户目录试开。进程配置和显式 enginePlacement 互斥，错误时启动失败，不从 HTTP 或会话接收放置参数。
+独立服务和桌面均经过 `server/src/server.ts` 的 `startServer`。`COSYEE_ENGINE_V2` 已不再读取（设置时只打印提醒），运行位置由「全局设置 → 运行设置」（`/api/features` 的 `placement`）保存，切换需重启。
 
-- direct 复用账号服务及主机环境，不改变系统代理。存在账号拓扑绑定时拒绝，未提供客体安装或沙箱。
-- wsl2:<Codex精确版本>:<Pi精确版本> 使用当前服务根下的 cosyee-engine-v2 专用发行版，需要已构建的 engine-host。没有安装也能启动服务，在用户点安装或首次使用时才安装。只支持固定包名和三段版本。依赖现有 VM 模块的客体安装、节点和出口校验，缺账号绑定不得退回直连。此模式只用于已有授权和已准备好的隔离环境。
-- server/src/engine/host/processPlacement.ts 使用 TopologyStore 的读校验与写锁，服务持有配置期间禁止热改，变更先停此隔离实例。virtualPlacement.ts 复用现有网关和运行桥。停止先释放会话、网络及自有 VM 再释放锁。开关与运行位置由 server/src/features.ts 保存，见 /api/features。
-- 离线应用守卫传入的合成客体安装和封闭接收端仅用于验证原应用、账号隔离及回执，不能证明正式客体安装、官方模型或公网最终出口。
+- **启动不校验**：虚拟机打不开、网络配置损坏、被另一个 Cosyee 占用都能正常启动进界面；发消息时只检查本次要用的账号，按「引擎 → 账号 → 登录 → 网络 → 虚拟机 → 安装」报第一项并给跳转按钮（`shared/src/engine/setup.ts`、`server/src/engine/runtime/ready.ts`、`engine/host/processPlacement.ts`）。配好后重发即可；占锁、网络配置损坏或虚拟机名写错处理后仍需重启。
+- `direct`（本机）复用账号服务及主机环境，不改变系统代理。仍绑着节点的账号只有它自己不能用，不影响其他本机账号；所有本机代发请求先过同一网络门禁。切回本机不再要求先解绑全部账号。
+- `wsl2`（虚拟机，界面保存使用 `processPlacement.ts` 的 `VM_SETTING` 固定 Codex 与 Pi 版本）使用当前服务根下的 `cosyee-engine-v2` 专用发行版，需要已构建的 `engine-host`。未安装也能启动服务，在用户点安装或首次使用时才安装。依赖现有 VM 模块的客体安装、节点和出口校验，缺账号绑定不得退回直连。
+- `server/src/engine/host/processPlacement.ts` 使用 `TopologyStore` 的读校验与写锁，`virtualPlacement.ts` 复用现有网关和运行桥。停止先释放会话、网络及自有 VM 再释放锁。运行位置由 `server/src/features.ts` 保存，见 `/api/features`。

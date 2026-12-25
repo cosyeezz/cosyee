@@ -1,12 +1,9 @@
 ---
 paths:
   - server/src/claude/handoff.ts
-  - server/src/claude/runner.ts
-  - server/src/engine/kit/core.ts
-  - server/src/engine/agy/index.ts
-  - server/src/engine/codex/index.ts
-  - server/src/engine/pi/index.ts
-  - server/src/engine/pi/bridge.ts
+  - server/src/engine/host/mainEngine.ts
+  - server/src/engine/runtime/session.ts
+  - server/src/engine/adapters/
   - server/src/delegate/jobs.ts
   - server/src/handoff.test.ts
   - server/src/claude/manager.ts

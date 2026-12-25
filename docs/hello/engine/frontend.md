@@ -32,13 +32,12 @@ paths:
 - 换号框以目标会话确定引擎，初开和切号不预取模型，展开下拉才查所选账号，从 engineConfigs 恢复偏好。`useSessionAccount` 的 `needModels` 缓存成功的空表，不缓存失败。非 Claude 需要模型时，目录未知且有加载回调可只换账号；无回调或已确认空表则禁止提交（`SwitchAccountDialog` 的 `modelBlocked`、`confirm`）。Codex 空默认 `'default'`，按模型实际档位收敛（`engineEmptyDefaults`）。见[换号和校验](../accounts/engine.md)。
 - Codex 新草稿 effort 默认 `'default'`；草稿/换号/交接框按模型实际档位收敛，未知或加载中保持、不支持回默认、支持保留（`useDraftModelMemory`、`fitCodexEffort`）；已有会话不支持强度时回默认并同步配置（MainApp.tsx）。主会话菜单只列实际档位 + 默认项（备注真实默认），persistent 最后提示「适合长时间任务」，无推荐（modelMenuItems.ts）。
 
-### 功能开关与新引擎接入
+### 运行设置与引擎接入
 
 以下路径相对 web/src。
 
-- `core/features.ts` 读写 `/api/features` 的 engineV2、usageV2、observability。`saved` 是已保存设置，`active` 是当前进程实际状态，`locked` 由环境变量固定。404 或格式不对时整节隐藏。开关在上下文面板「全局设置」的「新功能」（`ui/features/FeatureSection.tsx`），改后只提示手动重启。
-- 新引擎运行位置取 `engineV2.placement`（`saved`、`active`，值为 `direct` 或 `wsl2`），新引擎已保存开启或正在生效时才显示。旧服务端没有这一项或格式不对时只隐藏位置选择。切换时连同 `enabled` 一起 PUT，普通开关不带 `placement`。`locked` 时显示实际生效的位置并禁用。选虚拟机不弹确认，限制直接列在选项下方。
-- 新引擎总闸是 `features.engineV2.active`。关闭时不发 `/api/engines*`、`/api/engine/sessions*` 请求，相关 prop 全为 undefined。
+- `core/features.ts` 读写 `/api/features` 的 `observability` 与运行位置 `placement`（`saved`、`active`，值为 `direct` 或 `wsl2`）。已无「新引擎」「新用量」开关。原「新功能」在上下文面板「全局设置」改名为「运行设置」（`ui/features/FeatureSection.tsx`），只剩运行位置（本机 / 虚拟机），改后提示手动重启；切回本机不再要求先解绑全部账号。选虚拟机不弹确认，限制直接列在选项下方。
+- 引擎始终启用，正常请求 `/api/engines*`、`/api/engine/sessions*`。
 - `engine/queries.ts` 的 `useEngineCatalog` 给两个草稿选择器、交接框和账号 hook 提供可用性与原因。请求须带 `v=2`，不带时服务端返回旧格式；旧服务端不认这个参数，也会返回旧格式，按没有目录处理。目录外的引擎保持可选，当前选中不可用时只说明原因，不改选。
 - `EngineResources` 默认清单只传所选引擎和 `defaultCwd`，不沿用会话或活跃账号；无工作空间不请求。默认只读，不查策略；仅已支持策略写入的宿主传 `defaultPolicyWritable` 保留原保存入口。服务端校验工作空间并解析明确配置的默认账号，清单能读不代表策略能写。
 - 已有会话读取 `EngineSessionView`：`EngineSessionPanel` 显示出口与能力，传入的 `refreshKey` 变化时仅重查可见的 MCP 列表并取消旧请求，旧列表保留到新结果返回。`refreshKey` 由 `engine/useMcpRefreshKey.ts` 生成，只随运行状态、MCP 状态、配置保存或手动刷新变化，打开会话时的自动采集不触发；服务端不设 `toolsManaged=false`，`EngineResources` 正式界面走不到。会话 404 时隐藏并走旧通道。带会话的工具、Skill、MCP 查询返回 `SESSION_CLOSED`（未登记与已结束共用）时显示中性说明和「刷新」，其他错误写明读取的是哪一项（`engine/LoadFailure.tsx`）。

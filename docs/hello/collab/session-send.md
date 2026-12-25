@@ -3,7 +3,7 @@ paths:
   - server/src/collab/sessionMsg.ts
   - server/src/collab/mailbox.ts
   - server/src/collab/db.ts
-  - server/src/claude/runner.ts
+  - server/src/engine/host/appTools.ts
   - server/src/claude/manager.ts
   - server/src/server.ts
   - shared/src/peerHeader.ts
@@ -27,7 +27,7 @@ paths:
 
 会话 A 调 `mcp__cosyee__session_send` 把一段文字发给本机或其他机器上的会话 B，立即返回 `消息 id：<msgId>`，不等对方处理。**不传 `session_id` 时新建会话**：发送方预生成新会话 UUID，作为 `toSession` 随 `create: true` 信令发过去，返回文本里给出新会话 id（`消息 id：…；已新建会话，sessionId：…`）。
 
-- **工具注册**：`server/src/claude/runner.ts` 的 cosyee MCP `extra` 通道（与 `request_compaction` 同结构、`anthropic/alwaysLoad`），回调 `RunnerInit.sessionSend` 由 `Manager.createRunner` 注入，发送方 sessionId 用闭包 `this.sessionId`。只有 Runner 跑的会话（主会话、跨机执行方会话）有这个工具；委派子代理（delegate 后端）不挂 cosyee MCP，`DELEGATE_TOOL_NAMES` 里也没有它。`toolLoad.ts` always-load 名单与 `context.ts` 的 `COSYEE_DEFS` 同步加入。
+- **工具注册**：`server/src/engine/host/appTools.ts` 的宿主工具通道（与 `request_compaction` 同结构、常驻加载），回调 `RunnerInit.sessionSend` 由 `Manager.buildRunner` 注入，发送方 sessionId 绑定当前主会话。只有主会话与跨机执行方会话有这个工具；委派子代理不挂编排工具，`DELEGATE_TOOL_NAMES` 里也没有它。`toolLoad.ts` always-load 名单与 `context.ts` 的 `COSYEE_DEFS` 同步加入。
 - **参数**：`message`（必填）、`session_id`、`machine`、`cwd`、`mode`。`required` 只有 `message`。
 - **新建会话的目录（cwd）**：调用方显式给 `cwd` 就用它；不给时——本机目标用**发送方会话的工作目录**（`cwdOfSession`，内存或磁盘记录），跨机目标不填、交给对端用**协作工作空间**。本机新建时找不到发送方目录则直接报错「新建会话需要工作目录」；本机目录不存在报「工作目录不可用」。目标会话已存在时 `cwd` 被忽略。
 - **发送**（`SessionMessenger.send`，`server/src/collab/sessionMsg.ts`）：同步校验（session_id、message、mode、发给自己、本机目标不存在、未知机器）失败直接返回 isError 文本，不进信箱。通过后生成 msgId（UUID，同时作为邮件 id 和 task_id），本机走 `Mailbox.receiveLocal`（与远端收件同一个 `mail_in INSERT OR IGNORE`），跨机走 `Mailbox.enqueue(..., fixedId)` 进 `mail_out`。写盘成功才返回。

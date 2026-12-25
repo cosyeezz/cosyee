@@ -22,11 +22,11 @@ paths:
 
 ## 概要
 
-本页描述隔离候选。尚未通过两家官方 CLI 的完整验收，主仓与在用服务未切换。下文路径相对 server/src。
+服务只保留新引擎（`server/src/engine/`），旧主会话引擎与旧委派后端类已移除。下文路径相对 `server/src`。
 
-A5 接线前：`engine/host/oneshotRunner.ts` 注入 candidates 后沿用旧候选顺序和账号代次；`scheduler/tasks.ts` 可注入 runAgent、notice，不传沿用旧执行。`engine/host/automation.ts` 按会话归属分派，执行失败不再切换，避免重复；`notifier.ts` 用 accept 逐类替代旧广播。账号占用与模型校验仍需宿主处理，详见 `docs/engine-v2/wiring/stage7-oneshot-automation.md`。
-
-- 界面用 GET/PUT `/api/features` 管理 engineV2、usageV2、observability。saved 存在 state.json，重启才改变 active；启动参数或环境变量固定时 locked，写入返回 409。engineV2 另有 placement（saved、active 取 direct 或 wsl2，未启用时 active 为 null），PUT 可带 placement，不带则保留已保存的位置。保存的 direct 启动失败会告警并关闭重试一次，保留 saved；保存的 wsl2 与显式环境配置不降级，因为旧引擎走本机网络会绕过账号出口。界面保存的 wsl2 使用 `processPlacement.ts` 的 VM_SETTING 固定 CLI 版本。
+- 界面用 `GET/PUT /api/features` 管理 `observability` 与运行位置 `placement`（`saved`、`active` 取 `direct` 或 `wsl2`），不再有新引擎或新用量开关；`COSYEE_ENGINE_V2`、`COSYEE_USAGE_V2` 不再读取，设置了只打印一行提醒。`placement` 存在 `state.json`，重启后生效；切回本机不再要求先解绑全部账号。界面保存的 `wsl2` 使用 `processPlacement.ts` 的 `VM_SETTING` 固定 CLI 版本。
+- 启动不校验引擎环境：虚拟机打不开、网络配置损坏、被另一个 Cosyee 占用都能正常进界面；发消息时只检查本次要用的账号，按「引擎 → 账号 → 登录 → 网络 → 虚拟机 → 安装」报第一项并给跳转按钮（`shared/src/engine/setup.ts`、`engine/runtime/ready.ts`、`engine/host/processPlacement.ts`）。配好后重发即可；占锁、网络配置损坏或虚拟机名写错处理后仍需重启。本机模式下仍绑着节点的账号只有它自己不能用，所有本机代发请求先过同一网络门禁。
+- 行为边界：RTK 命令改写只在本机 Claude 主会话生效，虚拟机不改写；「连续查找提醒委派」只对 Claude 主会话生效；停用账号只拦新启动、切换和委派，不停正在运行的会话；一轮出错或限流后接着发排队的下一条。
 - 新目录用 GET `/api/engines?v=2`，不带版本仍走旧目录。新接口关闭返回 404；只接受界面会话，拒绝携带代理令牌的请求。会话写入前检查本机注册中心的持久聊天记录，不通过认领旧历史取得写权限。
 - 新目录随页面加载请求，`describe()` 只读宿主传入的 `installed`（server.ts 的 `environment`，来自路径查找和组件探测），不建驱动、不启动 CLI 或隔离环境；账号绑定隔离环境时只核对账号和出口。真正打开会话时 `open()` 仍执行 `driver.probe()`。未传 `installed` 的注册中心沿用驱动探测。
 - server.ts 的 startServer 向 Manager 注入 DualApplication，账号服务就绪后按需创建本服务的本机注册中心。engine-v2.sqlite 位于服务状态目录。应用编号和原生编号分开，Claude 沿用 UUID，Codex 将 thread.id 写入 SessionEngines。
@@ -34,7 +34,7 @@ A5 接线前：`engine/host/oneshotRunner.ts` 注入 candidates 后沿用旧候�
 - 委派取消先释放忙碌状态，不代表消息已撤回；续接等旧绑定关闭与只读还原，停服限时等待迟到绑定。`openSignal` 的异步上下文在 `LocalEngine.open` 第一行同步读出后立即 `withoutOpenSignal` 退出，内部等账号闸门和探测模型改由显式传参，避免懒建的虚拟机连接或探测池进程继承已取消信号；定时任务 `fitEffort` 另显式传信号；同驱动同账号最后一个等待者取消才中止探测（Codex 探测进程启动后取消不中止本次查询，查完回池最多留 10 分钟），不把信号绑到会话进程。Pi 仅对宿主取消并关闭的同一委派等 500ms 的 `abort` 应答；超时先结束输入、断开工具管道并等退出，再由原关闭流程兜底。Codex 仅对宿主取消的委派会话（`kind==='delegate'`）经 `abortCodexDelegate` 急停：无回合号时等 500ms 宽限期，期内拿到照常 `turn/interrupt`；到期独占进程先 `stdin.end()` 等退出 250ms 再 `rpc.stop()`（`release` 等退出后才结算 `closing`），共享进程立刻退役 worker、摘除监听并中止本次 `turn/start`（其他租户归还后旧进程才退出），主会话仍等 5 秒应答、10 秒中断看门狗且不走该分支。
 - 分支 B 续接 A 的委派时，持久 `parent.sessionId` 仍是 A，任务号、浏览器调用者不变。`delegateBackend.ts` 对非 Claude 的续接、换号、压缩用 `withDelegateSource` 传递本次来源，`identityEnv` 只在委派会话号匹配时用 B 生成 `COSYEE_SESSION_ID`。异步上下文不跨 Link，`runtime/sandbox.ts` 在 RPC 前用同一 `launchParent` 生成启动副本。Codex 每次按线程下发 shell 配置；Pi 先用委派自身编号校验启动归属，再换成来源编号。Claude 继续走 `delegateLaunch`。不要从持久父会话推断本次 `schedule create` 或 `rebuild` 的通知对象。
 - `runtime/placement.ts` 按账号类型选择本机启动器，`localProcess.ts` 清除继承的身份变量，再叠加本次驱动环境。Agy 保留动态定位，Windows 的 cmd/bat 只解析转发同目录 agy.exe 的固定样板，不执行脚本。
-- Agy 主会话历史走宿主投影。`mainEngine.ts` 与 `consumers/compaction.ts` 在压缩前保存原生编号；中断恢复时，编号变化且有待消费摘要才认定完成，编号未变可重试，证据不明停止自动重试。有运行中后台命令时不手动压缩。
+- Agy 主会话历史走宿主投影。`mainEngine.ts` 与 `consumers/compaction.ts` 在压缩前保存原生编号；中断恢复时，编号变化且有待消费摘要才认定完成，编号未变可重试，证据不明停止自动重试。Claude 有常驻后台命令时，手动、模型请求和到线压缩都会拒绝并说明原因（`mainEngine.ts:198-200`、`adapters/claude/session.ts:971`），靠命令行自动压缩兜底。
 - 本机能力服务与注册中心同属当前服务。Manager 将实际账号、环境、工作区与会话绑定后，才交给 [能力目录](capabilities.md)。打开静态管理页不能启动对话进程。装配、适配器及其会话兼容层保持冻结，普通工具与技能检查不改变双引擎验收结论。
 - claude/manager.ts 保留原订阅、账号租约、目录、配置、工具策略和回执处理。engine/host/application.ts 持有会话实例，mainEngine.ts 消费公开 EngineSession 的快照和事件，assemble.ts 注册适配器，localProcess.ts 启动 CLI。单独的旧 Runner 或 CodexPool 测试不能证明这条路径可用。
 - Claude 超强模式（ultracode）由宿主保存。`localProcess.ts` 按当前配置启动；热切换经 `mainEngine.ts` → `runtime/operations.ts` → Claude 适配器，与强度合发 `apply_flag_settings`。进程就绪和切模型、改强度或开关后从 `get_settings.applied` 取实际值和 `ultracodeAvailable`。请求值用于去重，不能当实际值；开着超强模式时失败提示一次，没开时不提示（只读回失败也不提示），两种情况都不拦消息、不重启。其他引擎忽略该字段。
@@ -71,7 +71,7 @@ A5 接线前：`engine/host/oneshotRunner.ts` 注入 candidates 后沿用旧候�
 
 ## 一次性调用与定时任务
 
-`server.ts` 的 `engineText` 复用原候选顺序、指定账号和执行代次。待接线的 `translate/engineText.ts` 才启用 `actualModelOnly`：以引擎的 settings 或 usage 报告为准，Pi 预热时也接收模型；没有报告便省略，不用请求或绑定的模型冒充实际结果。单次会话仍在执行后关闭。强度与图片查询按注册中心、机器、引擎、账号和代次共用 60 秒模型目录，账号或引擎变化时失效。仅 Claude 无人值守临时一次性调用允许显式菜单外别名，打开时不再重复查询目录；启动后仍校验已知模型的强度。普通会话和自动化不放宽。
+`server.ts` 的 `createEngineTextFactory`（`translate/engineText.ts`）复用原候选顺序、指定账号和执行代次，并启用 `actualModelOnly`：以引擎的 settings 或 usage 报告为准，Pi 预热时也接收模型；没有报告便省略，不用请求或绑定的模型冒充实际结果。单次会话仍在执行后关闭。强度与图片查询按注册中心、机器、引擎、账号和代次共用 60 秒模型目录，账号或引擎变化时失效。仅 Claude 无人值守临时一次性调用允许显式菜单外别名，打开时不再重复查询目录；启动后仍校验已知模型的强度。普通会话和自动化不放宽。
 
 定时任务复用编号时先查持久记录的用途，不能以进程是否已打开判断归属。`scheduleNotice` 将旧会话和主会话交 Manager，自动化通知直接排入原会话，投递结果不明不换路重发。`createGlobalNotifier` 仅转发自动化会话帧，不负责消息送达。
 

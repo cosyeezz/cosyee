@@ -14,9 +14,8 @@ paths:
   - server/src/claude/manager.ts
   - server/src/claude/bin.ts
   - server/src/delegate/kirocliAcp.ts
-  - server/src/engine/agy/index.ts
-  - server/src/engine/codex/index.ts
-  - server/src/engine/pi/index.ts
+  - server/src/translate/engineText.ts
+  - server/src/engine/adapters/
   - web/src/core/translateApi.ts
   - web/src/ui/context/ModelRoutePicker.tsx
   - web/src/ui/context/routeControls.tsx

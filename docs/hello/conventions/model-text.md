@@ -3,7 +3,8 @@ paths:
   - server/src/delegate/
   - server/src/evolve/
   - server/src/hello/
-  - server/src/claude/runner.ts
+  - server/src/engine/host/appResources.ts
+  - server/src/engine/host/appTools.ts
 ---
 
 ## 概要

@@ -1,5 +1,7 @@
 # Cosyee Usage Service 独立开发启动提示词
 
+> 现状：本文为历史离线开发启动提示词。`server/src/usageService/` 现已落地并由 `server/src/autoUsageBooks.ts` 作为唯一正式用量账本默认启用（详见 [usage-service.md](../hello/engine/usage-service.md)）。
+
 复制以下整段到用户自行创建的开发会话。
 
 ```text

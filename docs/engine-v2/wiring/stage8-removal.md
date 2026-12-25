@@ -1,5 +1,7 @@
 # 删除旧引擎：等价对照与删除顺序
 
+> 现状：块 0–4 已完成——新引擎与新用量开关、旧主会话执行器（含 `claude/runner.ts`、旧 Codex/Pi/Agy 引擎、`engine/kit/{core,events,shaper,plan,tools}.ts`、看门狗、`idleCompact.ts`）、旧用量写入与七家旧委派后端类均已删除。旧进程池（`AcpPool`/`CodexPool`）与旧翻译执行器留待块 5 清理。下文保留删除前的对照记录。
+
 本文只做对照，不删代码。以 `f7ab8527` 为准。
 
 路径省略 `server/src/` 前缀；以 `docs/`、`web/`、`shared/`、`server/`、`desktop/` 开头的是完整相对路径。

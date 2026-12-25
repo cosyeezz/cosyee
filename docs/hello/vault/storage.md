@@ -6,7 +6,7 @@ paths:
   - server/src/mail/
   - scripts/cosyee-vault-decrypt.mjs
   - server/src/claude/manager.ts
-  - server/src/engine/kit/mcpBridge.ts
+  - server/src/engine/host/appTools.ts
   - server/src/http.ts
   - server/src/server.ts
 ---

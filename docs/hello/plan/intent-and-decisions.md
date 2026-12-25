@@ -1,13 +1,13 @@
 ---
 paths:
   - server/src/claude/decisionStore.ts
-  - server/src/notes/*.ts
+  - server/src/notes/
   - server/src/engine/host/decisions.ts
   - server/src/engine/host/appResources.ts
   - server/src/engine/host/appTools.ts
-  - server/src/engine/pi/bridge.ts
+  - server/src/engine/host/mainEngine.ts
+  - server/src/engine/adapters/claude/session.ts
   - web/src/core/api.ts
-  - server/src/claude/runner.ts
   - server/src/claude/manager.ts
   - server/src/delegate/mcp.ts
   - server/src/delegate/texts.ts
@@ -26,7 +26,7 @@ paths:
   - web/src/ui/flow/DecisionPanel.tsx
   - web/src/ui/flow/SessionDock.tsx
   - web/src/core/decisions.ts
-  - server/src/engine/kit/core.ts
+  - server/src/engine/runtime/session.ts
   - web/src/app/MainApp.tsx
 ---
 
@@ -37,11 +37,11 @@ paths:
 主会话内置 MCP（`cosyee`）新增 `confirm_intent` / `record_decision` 两个常驻工具，同时为计划卡（`ExitPlanMode`）增加倒计时自动批准；进入计划模式不再确认，直接进入：
 
 - **倒计时设置（`shared/src/protocol.ts` / `workspaces.ts` / `http.ts`）**：`PromptCountdownSettings { intentSeconds, planSeconds }` 默认 60 / 180，允许 10–1800 整数或 0（不倒计时），经 `Bootstrap.promptCountdown` 下发、`GET/POST /api/prompt-countdown` 读写，变更广播 `{ t: 'promptCountdown', value }`。设置页已无此项，只在 `PromptBar` 上改。
-- **当前卡重新计时（`prompt.retime`）**：`ClientMsg` `{ t: 'prompt.retime', sessionId, id, seconds }` → `manager` 转 `retimePrompt(id, seconds)`（`runner.ts` 与 `engine/kit/core.ts` 同语义）：仅待处理 intent / 非 stale plan，seconds 为 0 或 10–1800 整数；清手动暂停、保留卡内 hold，按新秒数从头计时，0 即停表。到期回调抽成 `intentExpire` / `planExpire`，因为原本 0 秒的卡没有 countdown entry，retime 时要能重建 onExpire。
+- **当前卡重新计时（`prompt.retime`）**：`ClientMsg` `{ t: 'prompt.retime', sessionId, id, seconds }` → `manager` 转 `retimePrompt(id, seconds)`（`engine/host/mainEngine.ts`）：仅待处理 intent / 非 stale plan，seconds 为 0 或 10–1800 整数；清手动暂停、保留卡内 hold，按新秒数从头计时，0 即停表。到期回调抽成 `intentExpire` / `planExpire`，因为原本 0 秒的卡没有 countdown entry，retime 时要能重建 onExpire。
 - **意图确认（`confirm_intent`）**：runner extra 工具调用后生成 `PendingPrompt`（`kind: 'intent'`，仅内存不落 `PromptStore`）并挂起等待；支持 `PromptReply`（`intentConfirm` / `intentCorrect`）、`ClientMsg` `{ t: 'prompt.hold', sessionId, id, hold, manual? }` 暂停/恢复倒计时（`holdPrompt` 将停表原因拆为 `cardHeld` 与 `paused` 两路，任一为真即停表，非 `manual` 的 `hold=false` 不清除手动暂停；停表时 `PendingPrompt` 带 `paused` / `remainingMs` 以跨刷新/多端保持）、到点自动 `timeout`、中断/退出/shutdown 自动 `cancelled`。`corrected` 不再自动向 `DecisionStore` 记原话。
 - **纪要解析**：只记决定性信息，一行一条。`parseDecisionsMarkdown` 按最浅缩进分条，子项用分号连接，普通续行用空格连接。独立标题并入下一条，末尾标题丢弃。没有列表时每个非空行一条。
 - **位置与迁移**：`DecisionStore.notes`（`NotesStore`）把正文 `notes.md` 和详情 `<编号>.md` 放在 `<项目>/.cosyee/notes/<sessionId>/`。Git 工作树取主仓库；未知、网络路径、项目不可写或目录链接退到 `<stateDir>/notes/<sessionId>/`。`notes-index/<sessionId>.json` 记实际位置和上次提醒字数，重启后冷读不依赖进程。旧 `<stateDir>/decisions/` 的 `.md`、`.json` 只读带入，不再写归档。软删除、恢复和清理幽灵会话不删纪要；永久删除时在丢弃 cwd 前清理目录、索引、旧文件及归档。
-- **追加与整理**：新链路主会话用 `notesPrompt(dir)` 和 `RECORD_NOTE_TOOL`，子代理不放。Manager 持有 `DecisionHost`。`record_decision(text)` 只追加，返回「已记录，继续」；传 `all` 报错并指向实际文件。按非空白字数超过 2,000 提醒，以后每增 500 再提醒。整理直接编辑文件，行尾 `#3` 对应 `3.md`。不限制条数、字数，也不拦截清空或大幅缩短。旧 Runner 仍支持 `text` / `all`。分支和本机交接复制整个纪要目录，不共享后续修改；跨机见 [会话间消息](../collab/session-send.md)。
+- **追加与整理**：主会话用 `notesPrompt(dir)` 和 `RECORD_NOTE_TOOL`，子代理不放。Manager 持有 `DecisionHost`。`record_decision(text)` 只追加，返回「已记录，继续」；传 `all` 报错并指向实际文件。按非空白字数超过 2,000 提醒，以后每增 500 再提醒。整理直接编辑文件，行尾 `#3` 对应 `3.md`。不限制条数、字数，也不拦截清空或大幅缩短。分支和本机交接复制整个纪要目录，不共享后续修改；跨机见 [会话间消息](../collab/session-send.md)。
 - **读与刷新**：`GET /api/sessions/:id/decisions` 返回列表，`/decisions/archive` 只读旧归档；`archivedCount` 是归档有而当前没有的去重文本数。`/notes/:n` 只收 1–9 位、无前导零的正整数，返回 `{ text }`，缺文件为 `null`。追加后广播 `{ t: 'decisions', sessionId, items, archived }`；新链路轮末给订阅者刷新，涵盖直接编辑。`SessionDock` 按会话稳定传入 `loadDetail`，点编号才取详情。
 - **计划卡倒计时与 EnterPlanMode 直接进入**：`onCanUseTool` 处理 `ExitPlanMode` 且 `planSeconds > 0` 时附带 `seconds / deadline / held`，到点自动走 `runner.reply(id, { kind: 'approve' })` 并触发 `onPlanAutoApproved`（向 `PlanRecord` / `PlanBrief` 写入 `auto: true` 区分超时自动批准与手动批准）+ `onMode('auto')`；进入计划模式不再确认，`onCanUseTool` 处理 `EnterPlanMode` 时直接 `allow` 并 `enterPlanMode()`。
 - **主提示词与工具登记**：`buildArgs` 中 `intentTools` 默认跟随 `Boolean(opts.delegate)`（runner 与 `manager.appPromptParts` 为 `true`）；`confirm_intent` / `record_decision` 已登记到 `OVERRIDABLE_TOOLS`、`COSYEE_DEFS` 与 `evolve/apply.ts` 的 `ownToolBaseDefs`。

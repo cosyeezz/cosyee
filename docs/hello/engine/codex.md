@@ -1,6 +1,6 @@
 ---
 paths:
-  - server/src/engine/codex/
+  - server/src/engine/adapters/codex/
   - server/src/delegate/codexAppServer.ts
   - server/src/delegate/codexEvents.ts
   - server/src/engine/kit/transcript.ts
@@ -8,7 +8,7 @@ paths:
 
 ## 概要
 
-开发候选的默认主会话走 [Engine v2](local-dual.md)。以下 createCodexEngine、CodexProc 和 kit 说明适用于旧版独立运行器。委派、模型查询和辅助任务仍可使用单独的进程池。
+主会话与委派均走 [新引擎](local-dual.md)（`server/src/engine/adapters/codex/`），旧 `engine/codex/` 独立运行器已移除。账号服务与文本翻译仍暂用 `delegate/codexAppServer.ts` 的 `CodexPool`。
 - 本机 V2 续接核对应用会话、原生线程、工作目录和受管账号目录。换号需要源账号下匹配线程的 rollout，只有内存线程的合成 CLI 无法验证迁移。分支按新应用编号保存文件，原生编号另存。停服时后台池的 close 等待 whenClosed，版本查询仍有单独的退出窗口。
 - 合成验证仍观察到同一图片传两份、未回执即退出时普通输入转为已确认。turn/start 回应与通知同批到达也有丢失增量的风险。不要据此重发，先核查回执、原生历史和可见终态。
 - 按执行账号的 models_cache.json 和当前模型推断 MCP 默认加载策略，支持搜索或 code_mode_only 时按需访问。缓存缺失时不分类。模型信息不能证明具体工具已加载，不标 loaded。
