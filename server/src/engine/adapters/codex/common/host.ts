@@ -31,6 +31,12 @@ export interface HostOptions {
   // 旧绑定表没有 cwd 和模型，接线时与旧会话索引合并后传入。
   legacy?(id: string): Promise<(Omit<AdoptedSession, 'native'> & { engine: string; nativeId?: string }) | null>;
   takeReminders?(accountId: string, sessionId: string): Promise<string[]>;
+  /** Codex 运行期收到限额更新或主动查到原始限额时回写账号服务 */
+  onRateLimits?(accountId: string, raw: unknown): void;
+  /** Codex 运行期检测到 CLI 协议不兼容时通知宿主 */
+  onProtocolIncompatible?(accountId: string, reason: string): void;
+  /** Agy 会话子进程握手就绪时上报 PID，供账号服务从存活进程读额度 */
+  onProcReady?(accountId: string, pid: number): void;
   guest?: GuestInstall;
   cli?: Cli;
   /** 运行时注入的位置解析与宿主回环转发能力；缺省时 login 明确报不支持。 */
@@ -135,9 +141,26 @@ export function createAdapter(type: Family, options: HostOptions, createDriver: 
       if (codex && options.cli?.version) return { kind: 'npm', package: '@openai/codex', bin: type, version: options.cli.version };
       throw fault('ENGINE_UNAVAILABLE', '缺少与宿主版本匹配的 CLI 安装清单');
     },
-    async hostCall(op, _, { sessionId, accountId }) {
-      if (op !== 'takeReminders' || !sessionId) throw fault('UNSUPPORTED', '不支持该宿主操作');
-      return options.takeReminders?.(accountId, sessionId) ?? [];
+    async hostCall(op, payload, { sessionId, accountId }) {
+      if (op === 'takeReminders') {
+        if (!sessionId) throw fault('UNSUPPORTED', '不支持该宿主操作');
+        return options.takeReminders?.(accountId, sessionId) ?? [];
+      }
+      if (codex && op === 'observeRateLimits') {
+        options.onRateLimits?.(accountId, payload);
+        return null;
+      }
+      if (codex && op === 'protocolIncompatible') {
+        const reason = (payload as { reason?: unknown } | null)?.reason;
+        if (typeof reason === 'string' && reason) options.onProtocolIncompatible?.(accountId, reason);
+        return null;
+      }
+      if (!codex && op === 'procReady') {
+        const pid = (payload as { pid?: unknown } | null)?.pid;
+        if (typeof pid === 'number' && Number.isInteger(pid) && pid > 0) options.onProcReady?.(accountId, pid);
+        return null;
+      }
+      throw fault('UNSUPPORTED', '不支持该宿主操作');
     },
     async adopt(id) {
       const record = await options.legacy?.(id);

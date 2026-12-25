@@ -13,11 +13,17 @@ import { starts } from '../shared/startScope.js';
 import { currentOpenSignal, withoutOpenSignal } from './openSignal.js';
 import { raceAbort, trackCleanup } from './cancellation.js';
 
-type Probe = { result: ReturnType<EngineDriver['models']>; controller: AbortController; waiters: number };
+type Probe = { result: ReturnType<EngineDriver['models']>; controller: AbortController; waiters: number; fresh: boolean };
 const probes = new WeakMap<EngineDriver, Map<string, Probe>>();
 const cancelled = () => fault('CANCELLED', '已取消');
 
-async function sharedModels(registry: RuntimeRegistry, driver: EngineDriver, site: DriverAccount, signal?: AbortSignal): ReturnType<EngineDriver['models']> {
+async function sharedModels(
+  registry: RuntimeRegistry,
+  driver: EngineDriver,
+  site: DriverAccount,
+  signal?: AbortSignal,
+  fresh = false,
+): ReturnType<EngineDriver['models']> {
   if (signal?.aborted) throw cancelled();
   let group = probes.get(driver);
   if (!group) probes.set(driver, group = new Map());
@@ -27,15 +33,17 @@ async function sharedModels(registry: RuntimeRegistry, driver: EngineDriver, sit
   if (probe?.controller.signal.aborted) {
     const settled = probe.result.then(() => {}, () => {});
     await (signal ? raceAbort(settled, signal, cancelled) : settled);
-    return sharedModels(registry, driver, site, signal);
+    return sharedModels(registry, driver, site, signal, fresh);
   }
-  if (!probe) {
+  // 强刷不能复用已在途的普通探测，但多个强刷可共用同一趟强刷。
+  if (!probe || (fresh && !probe.fresh)) {
     const controller = new AbortController();
     const result = starts.run({ signal: controller.signal, children: new Set(), clean: fn => void fn().catch(() => {}) },
-      () => driver.models(site));
-    probe = { result, controller, waiters: 0 };
-    group.set(key, probe);
-    const done = () => group.delete(key);
+      () => driver.models(site, fresh ? { fresh: true } : undefined));
+    const created: Probe = { result, controller, waiters: 0, fresh };
+    probe = created;
+    group.set(key, created);
+    const done = () => { if (group.get(key) === created) group.delete(key); };
     void result.then(done, done);
   }
   const current = probe;
@@ -139,12 +147,13 @@ export class LocalEngine implements Engine {
   }
 
   // 定时任务在 open 前还要按模型目录校准强度；公开查询不携带取消信号。
-  async models(o?: { account?: AccountRef; openSignal?: AbortSignal }) {
+  async models(o?: { account?: AccountRef; fresh?: boolean; openSignal?: AbortSignal }) {
     const signal = o?.openSignal;
+    const fresh = o?.fresh === true;
     const ref = await this.account(o?.account);
     return withAccount(this.registry.gate, ref, '查询模型', async () => {
       const { driver, account } = await this.registry.placement.driver(ref);
-      return sharedModels(this.registry, driver, account, signal);
+      return sharedModels(this.registry, driver, account, signal, fresh);
     }, signal);
   }
 

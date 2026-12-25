@@ -4179,7 +4179,9 @@ export class Manager {
         try { models = await this.piModels?.(pi.id, refresh); }
         catch (error) {
           // 自动同步失败不能把旧目录当作本次刷新成功；保留缓存供普通读取回退。
-          if (refresh && error instanceof PiModelManagementError) throw new HttpError(502, error.message);
+          const mgmt = error instanceof PiModelManagementError ? error
+            : error instanceof Error && error.cause instanceof PiModelManagementError ? error.cause : null;
+          if (refresh && mgmt) throw new HttpError(502, mgmt.message);
         }
         if (this.engineAccount?.('pi', account)?.id !== pi.id) return [];
         if (models && this.modelRequests.get(key) === seq) this.modelLists.set(key, normalizePiModels(models));

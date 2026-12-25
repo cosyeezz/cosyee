@@ -563,6 +563,8 @@ async function assembleServer(
   // CLI 预读可能在账号经理装配前完成。账号自身的 onChanged 不接入环境探测。
   let syncCli: ((id: DelegateBackendId, updated?: boolean) => void) | undefined;
   let syncCodexProtocol: (() => void) | undefined;
+  let clearNewCodexIncompatible: () => void = () => {};
+  let dualPiRunning: () => number = () => 0;
   const agyCli = new AgyCli({ pool: acpPool, guestVersion: () => vmMode ? AGY_GUEST_INSTALL.version : null, onChanged: () => syncCli?.('agy') });
   const agyBackend = new AgyBackend({
     pool: acpPool,
@@ -592,6 +594,8 @@ async function assembleServer(
     pool: codexPool,
     onUpdated: () => {
       codexBackend.clearIncompatible();
+      clearNewCodexIncompatible();
+      syncCodexProtocol?.();
       notifyCodexChanged();
     },
     onChanged: () => { syncCli?.('codex'); notifyCodexChanged(); },
@@ -731,7 +735,7 @@ async function assembleServer(
     onChanged: () => notifyPiChanged(),
   });
   const piCli = new PiCli({
-    processes: () => piBackend.processes,
+    processes: () => piBackend.processes + dualPiRunning(),
     onUpdated: () => {
       syncCli?.('pi');
       piBackend.invalidate();
@@ -1189,25 +1193,21 @@ async function assembleServer(
     if (pathKey(normalizeDir(cwd)) !== pathKey(normalizeDir(store.collabWorkspace()))) workspaces.add(cwd);
     notifySidebar();
   };
-  const mapCodexModels = (list: DelegateModelList) => list.models.map(m => ({
-    id: m.value,
-    name: m.displayName,
-    efforts: m.efforts,
+  const mapEngineModels = (list: readonly import('@cosyee/shared').EngineModel[]) => list.map(m => ({
+    id: m.id, name: m.label || m.id,
+    ...(m.efforts ? { efforts: [...m.efforts] } : {}),
     ...(m.defaultEffort ? { defaultEffort: m.defaultEffort } : {}),
-    ...(m.effortDescriptions !== undefined ? { effortDescriptions: m.effortDescriptions } : {}),
-    ...(m.unsupportedEfforts !== undefined ? { unsupportedEfforts: m.unsupportedEfforts } : {}),
+    ...(m.effortDescriptions ? { effortDescriptions: { ...m.effortDescriptions } } : {}),
+    ...(m.unsupportedEfforts ? { unsupportedEfforts: [...m.unsupportedEfforts] } : {}),
+    ...(m.isDefault ? { isDefault: true } : {}),
   }));
-  // 不能从本机联网的账号改由引擎取模型，在它自己的位置运行
-  const engineModels = async (type: string, accountId: string) => {
-    const list = await (await dual.local.registry.get(type)).models({ account: { machine: 'local', type, accountId } });
-    return list.map(m => ({
-      id: m.id, name: m.label || m.id,
-      ...(m.efforts ? { efforts: [...m.efforts] } : {}),
-      ...(m.defaultEffort ? { defaultEffort: m.defaultEffort } : {}),
-      ...(m.effortDescriptions ? { effortDescriptions: { ...m.effortDescriptions } } : {}),
-      ...(m.unsupportedEfforts ? { unsupportedEfforts: [...m.unsupportedEfforts] } : {}),
-      ...(m.isDefault ? { isDefault: true } : {}),
-    }));
+  // 统一由新引擎在账号自己的运行位置取模型（支持 refresh 强刷）
+  const engineModels = async (type: string, accountId: string, refresh?: boolean) => {
+    const list = await (await dual.local.registry.get(type)).models({
+      account: { machine: 'local', type, accountId },
+      ...(refresh ? { fresh: true } : {}),
+    });
+    return mapEngineModels(list);
   };
   let stopDelegateWatch: (() => void) | undefined;
   let automationFrames: ReturnType<typeof createGlobalNotifier> | undefined;
@@ -1303,10 +1303,25 @@ async function assembleServer(
         const version = cliVersion?.match(/\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?/)?.[0];
         if (version) applyCli(type, true, version);
       },
-      onEvent: (id, event) => engineUsage?.(id, event), routing: placement.routing, piAdapter: localPi?.piAdapter ?? placement.piAdapter,
+      onEvent: (id, event) => {
+        engineUsage?.(id, event);
+        if (event.kind === 'turn.end' && accountsOpen()) {
+          const acc = dual.record(id)?.account;
+          if (acc?.type === 'agy') void agyAccounts?.refreshFromLiveProc(acc.accountId);
+          else if (acc?.type === 'dsh') dshAccounts?.refreshAfterRun(acc.accountId);
+          else if (acc?.type === 'kirocli' || (acc?.type === 'claude' && accounts?.isKiro(acc.accountId))) {
+            kiroBalanceCollector.poll(acc.accountId);
+          }
+        }
+      }, routing: placement.routing, piAdapter: localPi?.piAdapter ?? placement.piAdapter,
       watchClaudeAccounts(cb) { claudeListeners.add(cb); return () => { claudeListeners.delete(cb); }; },
       watchCodexAccounts(cb) { codexListeners.add(cb); return () => { codexListeners.delete(cb); }; },
-      agy: agyAccounts ? { accounts: agyAccounts, watch: watchAdapter('agy'), guest: guests?.agyGuest } : undefined,
+      onCodexRateLimits: (id, raw) => { if (accountsOpen()) codexAccounts?.noteRateLimits(id, raw); },
+      onCodexProtocolChange: () => { syncCodexProtocol?.(); notifyCodexChanged(); },
+      agy: agyAccounts ? {
+        accounts: agyAccounts, watch: watchAdapter('agy'), guest: guests?.agyGuest,
+        onProcReady: (id, pid) => void agyAccounts?.refreshFromLiveProc(id, pid, { retry: true }),
+      } : undefined,
       codebuddy: codebuddyAccounts ? { accounts: codebuddyAccounts, watch: watchAdapter('codebuddy') } : undefined,
       dsh: dshAccounts ? { accounts: dshAccounts, watch: watchAdapter('dsh') } : undefined,
       kirocli: kiro ? {
@@ -1326,6 +1341,8 @@ async function assembleServer(
       claudeGuest: guests?.claudeGuest,
       database: engineDatabase };
   }, () => mainPlugins.directory(), engineDatabase);
+  clearNewCodexIncompatible = () => dual.opened?.clearCodexIncompatible();
+  dualPiRunning = () => dual.opened?.running('pi') ?? 0;
   const keywordRoutes = new KeywordRoutes({
     auxiliary: () => store.getAuxiliaryConfig().title.route,
     accounts: () => subagentStateAccounts().accounts,
@@ -1378,46 +1395,17 @@ async function assembleServer(
     acpModels: engineModels,
     codexModels: async (accountId, refresh) => {
       const id = accountId || codexAccounts?.activeId();
-      if (id && hostGate('codex', id)) return engineModels('codex', id);
-      const list = await codexBackend.models({ cwd: cosyeeHome(), accountId, refresh });
-      return mapCodexModels(list);
+      return id ? engineModels('codex', id, refresh) : [];
     },
     agyModels: async (id, refresh) => {
       const account = id ? agyAccounts?.accountFor(id) : agyAccounts?.activeAccount();
-      if (vmMode) return account ? (await vmAgyModels(account.id)).map(m => ({ id: m.id, name: m.label, efforts: m.efforts })) : [];
-      if (account && hostGate('agy', account.id)) return engineModels('agy', account.id);
-      const binPath = resolveAgy();
-      if (!account || !binPath) return [];
-      if (refresh || !acpPool.cachedModels(binPath, account.id)) {
-        // 进程启动也计入等待上限，超时后停止后续临时会话重试。
-        const signal = AbortSignal.timeout(10_000);
-        await Promise.race([
-          acpPool.models({ binPath, account, cwd: cosyeeHome(), refresh, signal }),
-          new Promise<void>(resolve => signal.addEventListener('abort', () => resolve(), { once: true })),
-        ]);
-      }
-      const available = acpPool.cachedRawModels(binPath, account.id) as AvailableModel[] | undefined;
-      return (available ?? []).map(m => ({ ...m, efforts: ['low', 'medium', 'high', 'xhigh'] }));
+      if (!account) return [];
+      if (vmMode) return mapEngineModels(await vmAgyModels(account.id, refresh));
+      return engineModels('agy', account.id, refresh);
     },
     piModels: async (id, refresh) => {
       const acc = id ? piAccounts?.accountFor(id) : piAccounts?.active();
-      if (!acc) return [];
-      if (hostGate('pi', acc.id)) return engineModels('pi', acc.id);
-      const list = await piBackend.models({ cwd: cosyeeHome(), accountId: acc.id, refresh });
-      return list.models.map(m => {
-        const efforts = normalizePiEfforts(m.efforts);
-        const unsupported = normalizePiEfforts(m.unsupportedEfforts);
-        return {
-          id: acc.provider + '/' + m.value,
-          name: m.displayName,
-          ...(efforts !== undefined ? { efforts } : {}),
-          ...(typeof m.defaultEffort === 'string' ? { defaultEffort: piEffortValue(m.defaultEffort) } : {}),
-          ...(m.effortDescriptions !== undefined
-            ? { effortDescriptions: Object.fromEntries(Object.entries(m.effortDescriptions).map(([k, v]) => [piEffortValue(k), v])) }
-            : {}),
-          ...(unsupported !== undefined ? { unsupportedEfforts: unsupported } : {}),
-        };
-      });
+      return acc ? engineModels('pi', acc.id, refresh) : [];
     },
     engineDefaults: (engine, account) =>
       store.state.engineConfigs?.[engine + ':' + (account ?? '')] ?? store.state.engineConfigs?.[engine + ':'] ?? null,
@@ -1501,6 +1489,8 @@ async function assembleServer(
         const { row } = source;
         return cachedMappedDelegateModels(row.kiro?.models ?? row.api?.models, !!row.kiro);
       }
+      const bound = delegateBackends[source.row.family];
+      if (bound instanceof GenericDelegateBackend) return bound.cachedModels(id);
       return (source.row.family === 'agy' ? acpPool : codebuddyPool).peekCachedModels(id, source.generation);
     },
     delegateDefaultAccounts: () => routesReady() ? store.state.delegateDefaultAccounts : {},
@@ -1857,9 +1847,11 @@ async function assembleServer(
     egressInfo: ref => placement.routing.bindings.info(ref),
     vmRunning,
     quota: async ref => (await dual.local.registry.get(ref.type)).quota(ref),
-    models: async ref => (await dual.local.registry.get(ref.type)).models({ account: ref }),
+    models: async (ref, fresh) => (await dual.local.registry.get(ref.type)).models({
+      account: ref, ...(fresh ? { fresh: true } : {}),
+    }),
   } : undefined;
-  const vmAgyModels = async (id: string) => await fetchVmModels(vmBridge, 'agy', id) ?? [];
+  const vmAgyModels = async (id: string, fresh = false) => await fetchVmModels(vmBridge, 'agy', id, fresh) ?? [];
   const vmAgyQuota = async (id: string, signal?: AbortSignal, manual = false) =>
     quotaInfoToAgy(await fetchVmQuota(vmBridge, 'agy', id, manual, signal));
   // 用户手动刷新的额度可以拉起空闲的网络，后台刷新不行
@@ -1911,10 +1903,9 @@ async function assembleServer(
         if (!account || codexAccounts?.accountKind(account.id) === 'api' || hostGate('codex', account.id)) return Promise.resolve(null);
         const p: UsageProvider = providerFor(usages, () => new UsageProvider({
           async fetchWithInvalidation(invalidate) {
-            const info = resolveCodexInfo();
-            if (!info) return null;
+            if (!resolveCodexInfo()) return null;
             return accountSnapshots.directUsage({ family: 'codex', id: account.id }, account.dir,
-              () => codexPool.readRateLimitsRaw({ execPath: info.execPath, account, cwd: cosyeeHome() }),
+              () => dual.local.codexRateLimits(account.id),
               (raw, generation, at) => {
                 codexAccounts?.noteRateLimits(account.id, raw, generation, at);
                 return parseCodexUsage(raw, at);
@@ -1985,7 +1976,7 @@ async function assembleServer(
       if (isIsolatedDir(a.dir, 'claude')) {
         return providerFor(modelLists, () => new CliModelsProvider({
           id: a.id,
-          fetcher: () => fetchIsolatedClaudeModels(vmBridge, a.id),
+          fetcher: () => fetchIsolatedClaudeModels(vmBridge, a.id, true),
           disk: modelsDisk,
         }), a.id, a.dir).get(refresh);
       }
@@ -2004,20 +1995,19 @@ async function assembleServer(
     dsh: [dshPool], claude: [kirocliPool],
   };
   const codexPools = [codexPool];
-  // 新引擎的委派进程不经过 spawnSubagent，与旧入口的进程相加；旧后端的进程两边都记，取较大者。
-  // 虚拟机里的委派进程同样不经过连接池；本机模式的计数保持原样。
-  const vmDelegate = (backend: 'agy' | 'kirocli') => {
-    const bound = vmMode ? delegateBackends[backend] : undefined;
-    return bound instanceof GenericDelegateBackend ? bound : undefined;
-  };
+  const dualRunning = (type: string, id?: string) => dual.opened?.running(type, id) ?? 0;
+  const dualBusy = (type: string, id?: string) => dual.opened?.busy(type, id) ?? 0;
+  const dualStop = (type: string, id: string, force?: boolean) =>
+    !dual.opened || (force ? (dual.opened.reset(type, id), true) : dual.opened.stop(type, id));
   const claudeDelegates = (id?: string) => {
     const spawned = id === undefined ? [...subagentProcesses.values()].reduce((sum, n) => sum + n, 0) : subagentProcesses.get(id) ?? 0;
     const bound = delegateBackends.claude;
-    const claude = bound instanceof GenericDelegateBackend ? spawned + bound.runningCount(id) : Math.max(spawned, claudeBackend.runningCount(id));
-    return claude + (vmDelegate('kirocli')?.runningCount(id) ?? 0);
+    const claude = bound instanceof GenericDelegateBackend
+      ? spawned + Math.max(bound.runningCount(id), dualBusy('claude', id))
+      : Math.max(spawned, claudeBackend.runningCount(id)) + dualBusy('claude', id);
+    return claude + dualBusy('kirocli', id);
   };
-  const familyDelegates = (family: AccountFamily, id?: string) => family === 'claude' ? claudeDelegates(id)
-    : family === 'agy' ? vmDelegate('agy')?.runningCount(id) ?? 0 : 0;
+  const familyDelegates = (family: AccountFamily, id?: string) => family === 'claude' ? claudeDelegates(id) : dualBusy(family, id);
   const mainCount = (family: AccountFamily, id?: string, idle = false) => {
     // Kiro 账号归在 Claude 家族
     if (idle && id !== undefined) return manager.processCount(id, family) + (family === 'claude' ? manager.processCount(id, 'kirocli') : 0);
@@ -2032,8 +2022,8 @@ async function assembleServer(
   };
   const running = ({ family, id }: AccountKey) => {
     const main = mainCount(family, id);
-    if (family === 'pi') return main + (piAccounts?.running(id) ?? 0);
-    if (family === 'codex') return codexPools.reduce((n, pool) => n + pool.runningCount(id), main);
+    if (family === 'pi') return main + (piAccounts?.running(id) ?? 0) + dualBusy('pi', id);
+    if (family === 'codex') return codexPools.reduce((n, pool) => n + pool.runningCount(id), main) + dualBusy('codex', id);
     return acpPools[family].reduce((n, pool) => n + pool.runningCount(id),
       main + familyDelegates(family, id));
   };
@@ -2041,6 +2031,7 @@ async function assembleServer(
   const occupied = ({ family, id }: AccountKey) => {
     if (!id) return false;
     if (mainCount(family, id, true)) return true;
+    if (dualRunning(family, id) > 0 || (family === 'claude' && dualRunning('kirocli', id) > 0)) return true;
     if (family === 'pi') return !!piAccounts?.running(id);
     if (family === 'codex') return codexPools.some(pool => pool.stats(id).processes > 0);
     return acpPools[family].some(pool => pool.runningCount(id) > 0 || pool.hasAccountProcess(id))
@@ -2081,13 +2072,22 @@ async function assembleServer(
     } : undefined,
     vmTestAccount: vmTestDeps && (o => runVmAccountTest(vmTestDeps, { ...o, type: 'claude' })),
     running: claudeRunning,
-    processes: (id) => !id ? 0 : mainCount('claude', id, true) + claudeDelegates(id)
-      + acpPools.claude.reduce((n, pool) => n + Number(pool.hasAccountProcess(id)), 0),
+    processes: (id) => {
+      if (!id) return 0;
+      const spawned = subagentProcesses.get(id) ?? 0;
+      const bound = delegateBackends.claude;
+      const claude = bound instanceof GenericDelegateBackend
+        ? spawned + Math.max(bound.runningCount(id), dualRunning('claude', id))
+        : Math.max(spawned, claudeBackend.runningCount(id)) + dualRunning('claude', id);
+      return mainCount('claude', id, true) + claude + dualRunning('kirocli', id)
+        + acpPools.claude.reduce((n, pool) => n + Number(pool.hasAccountProcess(id)), 0);
+    },
     stop: (match) => (match ? manager.stopAccounts(match, 5000) : manager.resetAll(5000)),
     stopDelegate: (id) => {
       claudeBackend.stopAccount(id);
       if (delegateBackends.claude instanceof GenericDelegateBackend) delegateBackends.claude.stopAccount(id);
-      vmDelegate('kirocli')?.stopAccount(id);
+      dual.opened?.stop('claude', id);
+      dual.opened?.stop('kirocli', id);
     },
     vmTestKiro: vmTestDeps && ((id, timeoutMs) => runVmAccountTest(vmTestDeps, {
       type: 'kirocli', id, timeoutMs, prompt: AGY_TEST_PROMPT, model: null,
@@ -2163,6 +2163,7 @@ async function assembleServer(
       stopAccountProcesses: async (id) => {
         kiroTokens.forget(id);
         for (const pool of acpPools.claude) pool.stopAccount(id);
+        dual.opened?.stop('kirocli', id);
         await accounts!.stopAccountProcesses(id);
       },
       commitNew: (id, dir, label, models) => accounts!.commitNewKiro(id, dir, label, models),
@@ -2171,6 +2172,8 @@ async function assembleServer(
         // 重新登录后：Kiro CLI 进程里还是旧凭据，忙的排空、空闲的直接换掉
         kiroTokens.forget(id);
         for (const pool of acpPools.claude) pool.resetAccount(id);
+        dual.opened?.reset('kirocli', id);
+        dual.opened?.reset('claude', id);
       },
       discardDir: (dir) => accounts!.discardKiroDir(dir),
       applyAutoModelMap: (id, models, generation) => {
@@ -2243,15 +2246,13 @@ async function assembleServer(
     })),
     running: (id) => running({ family: 'agy', id }),
     ...externalOccupancy('agy'),
-    // 只有已捕获 Agy 原身份的池可提供额度来源；目录保护仍覆盖全部四池。
-    livePids: (id) => id ? acpPool.refreshablePids(id) : [],
-    stopAccount: (id, force) => {
-      const delegate = vmDelegate('agy');
-      if (!force && delegate?.runningCount(id)) return false;
-      delegate?.stopAccount(id);
-      return acpPools.agy.every(pool => pool.stopAccount(id, force));
+    // 只有已捕获 Agy 原身份的存活进程可提供额度来源；目录保护仍覆盖全部四池。
+    livePids: (id) => id ? [...new Set([...acpPool.refreshablePids(id), ...(dual.opened?.pids('agy', id) ?? [])])] : [],
+    stopAccount: (id, force) => dualStop('agy', id, force) && acpPools.agy.every(pool => pool.stopAccount(id, force)),
+    resetAccount: (id) => {
+      dual.opened?.reset('agy', id);
+      acpPools.agy.forEach(pool => pool.resetAccount(id));
     },
-    resetAccount: (id) => acpPools.agy.forEach(pool => pool.resetAccount(id)),
     onChanged: () => {
       for (const cb of adapterListeners.agy) cb();
       notifyProjection?.(['agy']);
@@ -2266,10 +2267,13 @@ async function assembleServer(
     loginBlocked: loginBlocked('codex'),
     running: (id) => running({ family: 'codex', id }),
     ...externalOccupancy('codex'),
-    stopAccount: (id, force) => codexPools.every(pool => pool.stopAccount(id, force)),
-    resetAccount: (id) => codexPools.forEach(pool => pool.resetAccount(id)),
-    readAccount: (o) => codexPool.readAccount(o),
-    readRateLimits: (o) => codexPool.readRateLimitsRaw(o),
+    stopAccount: (id, force) => dualStop('codex', id, force) && codexPools.every(pool => pool.stopAccount(id, force)),
+    resetAccount: (id) => {
+      dual.opened?.reset('codex', id);
+      codexPools.forEach(pool => pool.resetAccount(id));
+    },
+    readAccount: (o) => dual.local.codexAccount(o.account.id, o.signal),
+    readRateLimits: (o) => dual.local.codexRateLimits(o.account.id, o.signal),
     onChanged: () => { notifyProjection?.(['codex']); notifyCodexChanged(); },
   });
   codexAccounts.init();
@@ -2279,8 +2283,11 @@ async function assembleServer(
     loginBlocked: loginBlocked('codebuddy'),
     running: (id) => running({ family: 'codebuddy', id }),
     ...externalOccupancy('codebuddy'),
-    stopAccount: (id, force) => acpPools.codebuddy.every(pool => pool.stopAccount(id, force)),
-    resetAccount: (id) => acpPools.codebuddy.forEach(pool => pool.resetAccount(id)),
+    stopAccount: (id, force) => dualStop('codebuddy', id, force) && acpPools.codebuddy.every(pool => pool.stopAccount(id, force)),
+    resetAccount: (id) => {
+      dual.opened?.reset('codebuddy', id);
+      acpPools.codebuddy.forEach(pool => pool.resetAccount(id));
+    },
     onChanged: () => { notifyProjection?.(['codebuddy']); notifyCodeBuddyChanged(); },
     creditsOf: (id) => checkin?.getBalanceSnapshot(id) ?? null,
     refreshCredits: (id) => checkin?.refreshBalanceThrottled(id) ?? Promise.resolve(false),
@@ -2438,8 +2445,11 @@ async function assembleServer(
     loginBlocked: loginBlocked('dsh'),
     running: (id) => running({ family: 'dsh', id }),
     ...externalOccupancy('dsh'),
-    stopAccount: (id, force) => acpPools.dsh.every(pool => pool.stopAccount(id, force)),
-    resetAccount: (id) => acpPools.dsh.forEach(pool => pool.resetAccount(id)),
+    stopAccount: (id, force) => dualStop('dsh', id, force) && acpPools.dsh.every(pool => pool.stopAccount(id, force)),
+    resetAccount: (id) => {
+      dual.opened?.reset('dsh', id);
+      acpPools.dsh.forEach(pool => pool.resetAccount(id));
+    },
     onChanged: () => { notifyProjection?.(['dsh']); notifyDshChanged(); },
   });
   dshAccounts.init();
@@ -2452,8 +2462,14 @@ async function assembleServer(
       catch { return null; }
     },
     ...externalOccupancy('pi'),
-    resetAccount: (id) => piBackend.invalidate(id),
-    stopAccount: (id) => piBackend.stopAccount(id),
+    resetAccount: (id) => {
+      dual.opened?.reset('pi', id);
+      piBackend.invalidate(id);
+    },
+    stopAccount: (id) => {
+      dual.opened?.stop('pi', id);
+      return piBackend.stopAccount(id);
+    },
     onChanged: () => {
       notifyProjection?.(['pi']);
       piBackend.invalidate();
@@ -2476,7 +2492,7 @@ async function assembleServer(
   };
   const codexReason = (v: string | null) => v && versionLess(v, MIN_CODEX_VERSION)
     ? `Codex CLI 版本过低（${v}，需要 ${MIN_CODEX_VERSION} 或更新），请升级`
-    : codexPool.protocolIncompatible() ?? undefined;
+    : dual.opened?.codexProtocolIncompatible() ?? codexPool.protocolIncompatible() ?? undefined;
   syncCodexProtocol = () => {
     if (!accountsOpen()) return;
     const state = environment.codex;
@@ -2516,6 +2532,7 @@ async function assembleServer(
     if (!accountsOpen()) return;
     if (id === 'codex') {
       codexBackend.clearIncompatible();
+      dual.opened?.clearCodexIncompatible();
     }
     if (id === 'dsh') dshNodeReason = null;
     syncCli?.(id, true);
@@ -2750,7 +2767,8 @@ async function assembleServer(
 
   // 仅退役目标后端的已有进程，忙任务完成后再退出。
   const retireBackend = (id: DelegateBackendId) => {
-    if (id === 'pi') return; // 每次任务独立启动
+    dual.opened?.retire(id);
+    if (id === 'pi') return; // 旧后端每次任务独立启动
     if (id === 'claude') return claudeBackend.retireAll();
     if (id === 'codex') {
       for (const pool of codexPools) pool.retireAll();
@@ -2790,6 +2808,7 @@ async function assembleServer(
         if (id !== 'claude') retireBackend(id);
         if (id === 'codex') {
           codexBackend.clearIncompatible();
+          dual.opened?.clearCodexIncompatible();
         }
         syncCli?.(id, true);
       }

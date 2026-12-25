@@ -69,6 +69,9 @@ export class DualApplication {
   /** 启动时先打开一次，打不开抛出原因 */
   open() { return this.local; }
 
+  /** 已经打开的引擎服务；没打开或已关闭时为空，不会因查询而去打开 */
+  get opened(): LocalDualRuntime | undefined { return this.disposed ? undefined : this.runtime; }
+
   private readonly waiting: ((runtime: LocalDualRuntime) => void)[] = [];
 
   /** 引擎首次可用时调用一次，已经可用就立即调用。启动时打不开，下次使用成功后仍会补上。 */

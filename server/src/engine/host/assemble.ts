@@ -3,6 +3,7 @@ import { stat } from 'node:fs/promises';
 import path from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 import { codexAccountEnv } from '../../accounts/codex-env.js';
+import type { CodexAccountInfo } from '../../delegate/codexProtocol.js';
 import { isBackendDirect } from '../../proxy/env.js';
 import { onProxyRuntimeChange } from '../../proxy/runtime.js';
 import { claudeEnv, resolveClaude } from '../../claude/bin.js';
@@ -23,7 +24,9 @@ import { delegateLaunch } from '../adapters/claude/delegate.js';
 import { createClaudeAdapter } from '../adapters/claude/index.js';
 import { createCodexAdapter } from '../adapters/codex/index.js';
 import type { CodexPool } from '../adapters/codex/pool.js';
+import type { AccountRef } from '@cosyee/shared';
 import { fault, type EngineAdapter, type EngineSession } from '../contract.js';
+import { accountKey } from '../runtime/common.js';
 import { isAcpEngine } from '../types.js';
 import { migrateWithGate, withAccount } from '../runtime/gate.js';
 import { RuntimeRegistry } from '../runtime/index.js';
@@ -81,12 +84,12 @@ function localAdapter(adapter: EngineAdapter, o: LocalDualOptions): EngineAdapte
     if (!command) throw fault('ENGINE_UNAVAILABLE', '找不到本机引擎');
     const version = type === 'codex' ? await readCodexVersion(command, codexAccountEnv(null)) : undefined;
     const driver = await adapter.createDriver({ ...ctx, cli: { command, ...(version && { version }) } });
-    if (o.models) driver.models = a => o.models!(type, a.accountId);
+    if (o.models) driver.models = (a, opts) => o.models!(type, a.accountId, opts?.fresh);
     if (type === 'claude') {
       const normal = driver.models.bind(driver);
-      driver.models = account => {
+      driver.models = (account, opts) => {
         const scoped = delegateLaunch.getStore();
-        return scoped?.models && scoped.accountId === account.accountId ? scoped.models() : normal(account);
+        return scoped?.models && scoped.accountId === account.accountId ? scoped.models() : normal(account, opts);
       };
     }
     return driver;
@@ -111,6 +114,9 @@ export function createLocalDualRuntime(o: LocalDualOptions): LocalDualRuntime {
   const pending = new Map<string, Promise<void>>();
   const claims = new Map<string, LocalDualContext>();
   const codexPools = new Set<CodexPool>();
+  let codexIncompatible: string | null = null;
+  /** 等会话进程退出后再换代的账号 */
+  const stale = new Map<string, AccountRef>();
   let codexDirect = isBackendDirect('codex');
   let disposed: Promise<void> | undefined;
   const registry: RuntimeRegistry = new RuntimeRegistry({ machine, database, gate: tools.gate, resources: tools.resources,
@@ -119,7 +125,11 @@ export function createLocalDualRuntime(o: LocalDualOptions): LocalDualRuntime {
       o.toolResults && call.name === SEARCH_TOOL && registry.peekLocal(call.sessionId)?.record.kind === 'delegate'
         ? o.toolResults.recall(call, options) : tools.callTool(call, options)),
     toolResult: o.toolResults?.toolResult, api: tools.api, spawnFor: ref => localSpawn(o, id => owners.get(id)?.context, piOwner, ref.type),
-    onProcessesIdle: o.onProcessesIdle,
+    onProcessesIdle: account => {
+      const ref = stale.get(accountKey(account));
+      if (ref) renew(ref);
+      o.onProcessesIdle?.(account);
+    },
     sandbox: routing?.sandbox, onEvent: o.onEvent, acquireSessionUse: o.acquireSessionUse, installed: o.installed, onProbe: o.onProbe,
     bindings: routing?.bindings ?? { namespaceOf: () => null, info: () => ({ mode: 'direct', state: 'ok' }), onChange: () => () => {} },
     async fetch() { throw fault('UNSUPPORTED', '本机宿主未开放任意网络请求'); },
@@ -174,11 +184,19 @@ export function createLocalDualRuntime(o: LocalDualOptions): LocalDualRuntime {
       return api.baseUrl;
     },
   });
+  const refOf = (type: string, accountId: string): AccountRef => ({ machine, type, accountId });
   registry.register(localAdapter(claude, o));
   registry.register(localAdapter(createCodexAdapter({ machine, guest: o.codexGuest,
     watchAccounts: o.watchCodexAccounts,
     directKey: () => resolveSpawnDirect('codex').direct,
     onPool: pool => { codexPools.add(pool); },
+    onRateLimits: (id, raw) => o.onCodexRateLimits?.(id, raw),
+    onProtocolIncompatible: (id, reason) => {
+      if (disposed || registry.placement.resolve(refOf('codex', id)).mode !== 'host') return;
+      if (codexIncompatible === reason) return;
+      codexIncompatible = reason;
+      o.onCodexProtocolChange?.(reason);
+    },
     accounts: { list: () => codexAccounts.list({ probe: false }), accountFor: id => codexAccounts.accountFor(id) },
     async legacy(id) {
       const c = claims.get(id);
@@ -193,7 +211,11 @@ export function createLocalDualRuntime(o: LocalDualOptions): LocalDualRuntime {
 
   if (o.piAdapter) registry.register(o.piAdapter);
   // 四家各自定位 CLI，不能经过只区分 Claude 与 Codex 的 localAdapter。
+  const agyProcReady = o.agy?.onProcReady;
   const agy = o.agy && createAgyHost({ ...o.agy, machine, placement: () => registry.placement,
+    onProcReady: agyProcReady && ((id, pid) => {
+      if (!disposed && registry.placement.resolve(refOf('agy', id)).mode === 'host') agyProcReady(id, pid);
+    }),
     async takeReminders(accountId, sessionId) {
       const c = owners.get(sessionId)?.context;
       return c?.engine === 'agy' && c.accountId === accountId ? c.init.decisions?.takeReminders(accountId, sessionId) ?? [] : [];
@@ -218,6 +240,35 @@ export function createLocalDualRuntime(o: LocalDualOptions): LocalDualRuntime {
   const kiroAdapter = o.kirocli && createKiroCliAdapter({ machine, ...createKiroHost({ ...o.kirocli,
     vm: !!routing?.sandbox, legacy: id => legacyDelegate('kirocli', id) }) });
   if (kiroAdapter) registry.register(kiroAdapter);
+
+  // 主会话由会话层管，这里只算委派、一次性、压缩等其余会话。
+  const workers = (type: string, accountId?: string) => disposed ? []
+    : registry.liveSessions(type, accountId).filter(s => !owners.has(s.sessionId));
+  const residents = (type: string, accountId?: string) =>
+    type === 'codex' ? [...codexPools].reduce((n, pool) => n + pool.residents(accountId), 0) : 0;
+  /** 没有会话进程时独占账号一次：等短操作结束、释放驱动和常驻进程，之后按新凭据重建。 */
+  function renew(ref: AccountRef, force = false) {
+    const key = accountKey(ref);
+    if (disposed) { stale.delete(key); return; }
+    const sessions = registry.gate.holders(ref).filter(h => h.sessionId !== undefined);
+    if (sessions.length && (!force || sessions.some(h => owners.has(h.sessionId!)))) { stale.set(key, ref); return; }
+    stale.delete(key);
+    // 换代失败不影响调用方，下次使用时按原因报错
+    void registry.gate.exclusive(ref, '账号换代', async () => {}).catch(() => {});
+  }
+  function reset(type: string, accountId: string) {
+    if (type === 'codex') for (const pool of codexPools) pool.retire(undefined, { accountId });
+    renew(refOf(type, accountId));
+  }
+  async function inspectCodex<T>(accountId: string, op: 'account' | 'rateLimits', signal?: AbortSignal): Promise<T> {
+    if (disposed) throw fault('ENGINE_UNAVAILABLE', '本机引擎已关闭');
+    const ref = refOf('codex', accountId);
+    return withAccount(registry.gate, ref, '查询 Codex 账号', async () => {
+      const { driver, account } = await registry.placement.driver(ref);
+      if (!driver.inspect) throw fault('UNSUPPORTED', '驱动不支持账号探测');
+      return await driver.inspect(account, op) as T;
+    }, signal);
+  }
 
   function serial<T>(id: string, run: () => Promise<T>): Promise<T> {
     if (disposed) return Promise.reject(fault('ENGINE_UNAVAILABLE', '本机引擎已关闭'));
@@ -431,8 +482,38 @@ export function createLocalDualRuntime(o: LocalDualOptions): LocalDualRuntime {
     open: c => withoutDirectScope(() => serial(c.init.sessionId, () => acquire(c))),
     release: (id, expected) => serial(id, () => release(id, expected)),
     switchAccount: (id, from, to, restore) => serial(id, () => switchAccount(id, from, to, restore)),
+    running: (type, accountId) => workers(type, accountId).length + residents(type, accountId),
+    busy: (type, accountId) => workers(type, accountId).filter(s => s.busy).length,
+    pids(type, accountId) {
+      if (disposed || registry.placement.resolve(refOf(type, accountId)).mode !== 'host') return [];
+      return registry.liveSessions(type, accountId).map(s => s.processInfo()?.pid)
+        .filter((pid): pid is number => typeof pid === 'number');
+    },
+    stop(type, accountId) {
+      if (workers(type, accountId).some(s => s.busy)) return false;
+      if (type === 'codex') for (const pool of codexPools) pool.retire(undefined, { accountId });
+      // 空闲的委派进程一起停掉；主会话还在时由调用方先拦下。
+      renew(refOf(type, accountId), true);
+      return true;
+    },
+    reset,
+    retire(type) {
+      if (disposed) return;
+      if (type === 'codex') for (const pool of codexPools) pool.retire();
+      for (const ref of registry.placement.accounts(type)) renew(ref);
+    },
+    codexAccount: (accountId, signal) => inspectCodex<CodexAccountInfo>(accountId, 'account', signal),
+    codexRateLimits: (accountId, signal) => inspectCodex<unknown>(accountId, 'rateLimits', signal),
+    codexProtocolIncompatible: () => codexIncompatible,
+    clearCodexIncompatible() {
+      const changed = codexIncompatible !== null;
+      codexIncompatible = null;
+      for (const pool of codexPools) pool.clearIncompatible();
+      if (changed) o.onCodexProtocolChange?.(null);
+    },
     dispose() {
       stopProxyWatch();
+      stale.clear();
       return disposed ??= Promise.all([...pending.values()]).then(async () => {
         await Promise.all([...owners.keys()].map(id => release(id)));
         await drainCleanup(registry, CLOSE_WAIT_MS, async cancelled => {

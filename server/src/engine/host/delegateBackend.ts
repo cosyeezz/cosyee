@@ -980,11 +980,23 @@ export class GenericDelegateBackend implements DelegateBackend {
         : undefined;
       const raw = await engine.models({ ...(account ? { account } : {}), fresh: o.refresh === true });
       this.requireAvailable(generation);
-      const models: DelegateModel[] = raw.map((model: EngineModel) => ({
-        value: model.id,
-        displayName: model.label || model.id,
-        efforts: delegateEfforts(model.efforts),
-      }));
+      const models: DelegateModel[] = raw.map((model: EngineModel) => {
+        const defaultEffort = asDelegateEffort(model.defaultEffort);
+        const unsupportedEfforts = model.unsupportedEfforts ? delegateEfforts(model.unsupportedEfforts) : undefined;
+        const effortDescriptions = model.effortDescriptions
+          ? Object.fromEntries(Object.entries(model.effortDescriptions)
+              .filter(([, v]) => typeof v === 'string' && v.length > 0))
+          : undefined;
+        return {
+          value: model.id,
+          displayName: model.label || model.id,
+          efforts: delegateEfforts(model.efforts),
+          ...(defaultEffort ? { defaultEffort } : {}),
+          ...(effortDescriptions && Object.keys(effortDescriptions).length ? { effortDescriptions } : {}),
+          ...(unsupportedEfforts?.length ? { unsupportedEfforts } : {}),
+          ...(model.isDefault ? { isDefault: true } : {}),
+        };
+      });
       const def = raw.find((model) => model.isDefault) ?? raw[0];
       const current = def ? { model: def.id, effort: asDelegateEffort(def.defaultEffort) } : null;
       const list: DelegateModelList = { models, current, at: Date.now() };

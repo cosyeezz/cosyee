@@ -118,7 +118,7 @@ export interface VmModelsBridge {
   namespaceOf(ref: AccountRef): string | null | undefined;
   egressInfo(ref: AccountRef): EgressInfo;
   vmRunning(): Promise<boolean>;
-  models(ref: AccountRef): Promise<EngineModel[]>;
+  models(ref: AccountRef, fresh?: boolean): Promise<EngineModel[]>;
 }
 
 /** 独立账号的虚拟机模型查询：没配置网络或虚拟机未运行时返回 null，不回落本机。 */
@@ -126,6 +126,7 @@ export async function fetchVmModels(
   bridge: VmModelsBridge | undefined,
   type: 'claude' | 'agy',
   accountId: string,
+  fresh = false,
 ): Promise<EngineModel[] | null> {
   if (!bridge) return null;
   const ref: AccountRef = { machine: 'local', type, accountId };
@@ -134,7 +135,7 @@ export async function fetchVmModels(
   if (!vmEgress(egress) || (egress.state !== 'ok' && egress.state !== 'idle')) return null;
   if (!(await bridge.vmRunning())) return null;
   try {
-    return await bridge.models(ref);
+    return await bridge.models(ref, fresh);
   } catch {
     return null;
   }
@@ -143,8 +144,9 @@ export async function fetchVmModels(
 export async function fetchIsolatedClaudeModels(
   bridge: VmModelsBridge | undefined,
   accountId: string,
+  fresh = false,
 ): Promise<FetchedModels | null> {
-  const models = await fetchVmModels(bridge, 'claude', accountId);
+  const models = await fetchVmModels(bridge, 'claude', accountId, fresh);
   return models && engineModelsToFetched(models);
 }
 

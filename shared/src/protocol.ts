@@ -679,6 +679,8 @@ export interface DelegateModel extends ModelEffortMeta {
   efforts: DelegateEffort[];
   /** Codex：模型默认思考强度；不存在 / null = 没有明确默认值 */
   defaultEffort?: DelegateEffort | null;
+  /** 是否为引擎报告的默认模型 */
+  isDefault?: boolean;
 }
 
 /**

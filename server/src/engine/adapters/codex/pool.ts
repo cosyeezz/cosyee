@@ -46,12 +46,14 @@ export function limits(data: Json): QuotaWindow[] | null {
 export async function models(rpc: Rpc) {
   const list: EngineModel[] = [];
   const seen = new Set<string>();
+  const seenModels = new Set<string>();
   let cursor: string | null = null;
   do {
     const raw = await rpc.call('model/list', { cursor, limit: 100 });
     const page = parseModelPage(raw);
     for (const m of page.data) {
-      if (m.hidden) continue;
+      if (m.hidden || seenModels.has(m.model)) continue;
+      seenModels.add(m.model);
       const modalities = raw.data.find((v: Json) => (v?.model ?? v?.id) === m.model)?.inputModalities;
       list.push({ id: m.model, label: m.displayName, efforts: m.supportedReasoningEfforts,
         defaultEffort: m.defaultReasoningEffort ?? undefined, isDefault: m.isDefault, images: modalities?.includes('image') });
@@ -80,9 +82,13 @@ type Group = { account: string; purpose: 'text' | 'delegate' | 'probe'; direct: 
 export class CodexPool {
   private groups = new Map<string, Group>();
   private all = new Map<Rpc, string>();
+  private generations = new Map<string, number>();
+  private globalGen = 0;
+  private incompatible: string | null = null;
   /** 启动时带了结果钩子的进程；钩子要由线程配置放行才会运行 */
   readonly hooked = new WeakSet<Rpc>();
   readonly rates = new Map<string, { at: number; windows: QuotaWindow[] }>();
+  onInvalidate?: (accountId?: string) => void;
   constructor(
     private ctx: DriverContext,
     private cli?: Cli,
@@ -90,9 +96,22 @@ export class CodexPool {
     private directKey?: (purpose: 'text' | 'delegate' | 'probe') => boolean,
   ) {}
 
+  generationOf(accountId: string): string {
+    return `${this.globalGen}:${this.generations.get(accountId) ?? 0}`;
+  }
+
+  protocolIncompatible(): string | null {
+    return this.incompatible;
+  }
+
+  clearIncompatible(): void {
+    this.incompatible = null;
+  }
+
   async open(account: DriverAccount, cwd: string, textOnly = false, hidden: string[] = [], signal?: AbortSignal,
     worker?: Worker, shaping = false, confirmed?: string,
-    expectedDirect?: boolean, purpose?: 'text' | 'delegate' | 'probe'): Promise<Rpc> {
+    expectedDirect?: boolean, purpose?: 'text' | 'delegate' | 'probe', expectedGen?: string): Promise<Rpc> {
+    const gen = expectedGen ?? this.generationOf(account.accountId);
     const cli = await locate(this.ctx, 'codex', this.cli);
     checkCancelled(signal);
     const known = confirmed ?? cli.version;
@@ -109,8 +128,9 @@ export class CodexPool {
     }
     if (hooks) config.push(shapeHook);
     if (hidden.length) config.push('mcp_servers={ ' + hidden.map(n => JSON.stringify(n) + '={ enabled=false }').join(', ') + ' }');
-    // 若 await locate 或版本/文本重试期间直连判定已翻转，立刻标记退役，确保跨态进程绝不被复用。
-    if (worker && expectedDirect !== undefined && (this.directKey?.(purpose!) ?? false) !== expectedDirect) {
+    // 若 await locate 或版本/文本重试期间直连判定或账号代次已变，立刻标记退役，确保跨态进程绝不被复用。
+    if (worker && ((expectedDirect !== undefined && (this.directKey?.(purpose!) ?? false) !== expectedDirect)
+        || this.generationOf(account.accountId) !== gen)) {
       worker.retired = true;
     }
     const rpc = new Rpc(this.ctx, cli, [...config.flatMap(v => ['-c', v]), 'app-server', '--listen', 'stdio://'],
@@ -121,11 +141,24 @@ export class CodexPool {
           () => { /* 退出观察失败不是退出，继续保留给显式释放。 */ });
       });
     if (hooks) this.hooked.add(rpc);
+    const isCurrent = () => !rpc.closed && !worker?.retired && this.generationOf(account.accountId) === gen;
     rpc.onGlobal = (method, p) => {
-      if (rpc.closed || method !== 'account/rateLimits/updated') return;
+      if (!isCurrent() || method !== 'account/rateLimits/updated') return;
       const windows = limits(p);
       if (windows) this.rates.set(account.accountId, { at: Date.now(), windows });
+      void this.ctx.host.call('observeRateLimits', p).catch(() => {});
     };
+    if (!textOnly) {
+      rpc.onProtocolError = detail => {
+        if (!isCurrent()) return;
+        const msg = `Codex CLI 与委派所需的协议不兼容（${detail}），请升级 Codex CLI`;
+        if (this.incompatible !== msg) {
+          this.incompatible = msg;
+          void this.ctx.host.call('protocolIncompatible', { reason: msg }).catch(() => {});
+        }
+        return msg;
+      };
+    }
     let shaken = false;
     try {
       const res = await rpc.call('initialize', {
@@ -141,7 +174,7 @@ export class CodexPool {
         if (confirmed) throw fault('ENGINE_UNAVAILABLE', CODEX_VERSION_UNKNOWN);
         await rpc.stop();
         checkCancelled(signal);
-        return await this.open(account, cwd, textOnly, hidden, signal, worker, shaping, version, expectedDirect, purpose);
+        return await this.open(account, cwd, textOnly, hidden, signal, worker, shaping, version, expectedDirect, purpose, gen);
       }
       rpc.notify('initialized', {});
       if (textOnly) {
@@ -153,15 +186,17 @@ export class CodexPool {
         if (inherited.length) {
           if (hidden.length) throw fault('UNSUPPORTED', '无法关闭文本模式的 MCP 服务');
           await rpc.stop();
-          return await this.open(account, cwd, true, inherited, signal, worker, false, version, expectedDirect, purpose);
+          return await this.open(account, cwd, true, inherited, signal, worker, false, version, expectedDirect, purpose, gen);
         }
       }
       return rpc;
     } catch (e) {
       const died = !known && !shaken && !signal?.aborted && rpc.closed;
       await rpc.cleanup('启动撤回');
-      // 0.144.x 及更早不认识共用参数，会在握手前退出；原错误一并带上，不据此重试。
-      if (died) throw fault('ENGINE_UNAVAILABLE', CODEX_VERSION_UNKNOWN + '（' + (e instanceof Error ? e.message : String(e)) + '）');
+      // 0.144.x 及更早不认识共用参数，会在握手前退出；若 stderr 已识别出协议不兼容则原样抛该提示，否则带未知版本提示。
+      if (died && !(e instanceof Error && e.message.startsWith('Codex CLI 与委派所需的协议不兼容'))) {
+        throw fault('ENGINE_UNAVAILABLE', CODEX_VERSION_UNKNOWN + '（' + (e instanceof Error ? e.message : String(e)) + '）');
+      }
       throw e;
     }
   }
@@ -176,7 +211,7 @@ export class CodexPool {
     this.prune(key, group);
   }
 
-  private create(key: string, group: Group, account: DriverAccount, cwd: string, purpose: string) {
+  private create(key: string, group: Group, account: DriverAccount, cwd: string, purpose: string, gen: string) {
     const worker: Worker = { refs: 0, leases: 0, controller: new AbortController(), waiters: new Set() };
     group.workers.push(worker);
     // 进程、握手和退出回调都归池。首租户可能早于其他等待者离开。
@@ -184,7 +219,7 @@ export class CodexPool {
       const { signal } = worker.controller;
       try {
         const rpc = await this.open(account, cwd, purpose === 'text', [], signal, worker, purpose === 'delegate',
-          undefined, group.direct, group.purpose);
+          undefined, group.direct, group.purpose, gen);
         if (signal.aborted) return await rpc.cleanup('启动撤回');
         worker.rpc = rpc;
         const retire = () => {
@@ -232,12 +267,14 @@ export class CodexPool {
       };
     }
     let direct!: boolean;
+    let gen!: string;
     let key!: string;
     let group!: Group;
     let give!: () => void;
     for (;;) {
       direct = this.directKey?.(purpose) ?? false;
-      key = JSON.stringify([account.accountId, account.home, cwd, purpose, direct]);
+      gen = this.generationOf(account.accountId);
+      key = JSON.stringify([account.accountId, gen, account.home, cwd, purpose, direct]);
       group = this.groups.get(key) ?? { account: account.accountId, purpose, direct, slots: new Slots(12), workers: [] as Worker[] };
       this.groups.set(key, group);
       try { give = await group.slots.take(signal); }
@@ -247,8 +284,8 @@ export class CodexPool {
         this.prune(key, group);
         throw cancelled(signal);
       }
-      // 等待槽位期间若直连判定已翻转，释放槽位按最新判定重新分组，避免跨态复用或建错组。
-      if ((this.directKey?.(purpose) ?? false) !== direct) {
+      // 等待槽位期间若直连判定或账号代次已变，释放槽位按最新判定重新分组，避免跨态复用或建错组。
+      if ((this.directKey?.(purpose) ?? false) !== direct || this.generationOf(account.accountId) !== gen) {
         give();
         this.prune(key, group);
         continue;
@@ -256,7 +293,7 @@ export class CodexPool {
       break;
     }
     const worker = group.workers.find(w => !w.retired && !w.rpc?.closed && w.refs < 4)
-      ?? this.create(key, group, account, cwd, purpose);
+      ?? this.create(key, group, account, cwd, purpose, gen);
     clearTimeout(worker.timer);
     const alone = !worker.refs++;
     const lease = ++worker.leases;
@@ -306,11 +343,23 @@ export class CodexPool {
   }
 
   /** 仅标记退役：空闲进程立即退出，在途进程跑完归还后退出且不再复用；不触碰 chat 独占进程。 */
-  retire(purposes?: readonly ('text' | 'delegate' | 'probe')[], opts?: { direct?: boolean }) {
+  retire(purposes?: readonly ('text' | 'delegate' | 'probe')[], opts?: { direct?: boolean; accountId?: string }) {
+    if (!purposes && opts?.direct === undefined) {
+      if (opts?.accountId !== undefined) {
+        this.generations.set(opts.accountId, (this.generations.get(opts.accountId) ?? 0) + 1);
+        this.rates.delete(opts.accountId);
+        this.onInvalidate?.(opts.accountId);
+      } else {
+        this.globalGen++;
+        this.rates.clear();
+        this.onInvalidate?.();
+      }
+    }
     const allowed = purposes ? new Set(purposes) : undefined;
     for (const [key, group] of this.groups) {
       if (allowed && !allowed.has(group.purpose)) continue;
       if (opts?.direct !== undefined && group.direct !== opts.direct) continue;
+      if (opts?.accountId !== undefined && group.account !== opts.accountId) continue;
       for (const worker of [...group.workers]) {
         worker.retired = true;
         if (worker.refs) continue;
@@ -319,6 +368,16 @@ export class CodexPool {
         else worker.controller.abort();
       }
     }
+  }
+
+  /** 池里的常驻进程（含启动中、空闲待回收），不含 chat 独占进程 */
+  residents(accountId?: string) {
+    let count = 0;
+    for (const g of this.groups.values()) {
+      if (accountId !== undefined && g.account !== accountId) continue;
+      count += g.workers.filter(w => !w.rpc?.closed).length;
+    }
+    return count;
   }
 
   async release(accountId?: string) {

@@ -5,8 +5,8 @@ import { resolveAgy } from '../../../delegate/agy.js';
 import type { HostOptions } from '../codex/common/host.js';
 import type { Cli } from '../codex/common/rpc.js';
 
-/** guest、placement、takeReminders 原样交给公共适配器；不传 placement 时不能登录 */
-export interface AgyHostOptions extends Pick<HostOptions, 'guest' | 'placement' | 'takeReminders'> {
+/** guest、placement、takeReminders、onProcReady 原样交给公共适配器；不传 placement 时不能登录 */
+export interface AgyHostOptions extends Pick<HostOptions, 'guest' | 'placement' | 'takeReminders' | 'onProcReady'> {
   machine: string;
   accounts: Pick<AgyAccounts, 'list' | 'accountFor'>;
   /** 旧账号服务只有构造时的 onChanged，由宿主转成可订阅的形式 */
@@ -43,6 +43,7 @@ export function createAgyHost(o: AgyHostOptions): HostOptions {
     guest: o.guest,
     placement: o.placement,
     takeReminders: o.takeReminders,
+    onProcReady: o.onProcReady,
     ...(o.watch && { watchAccounts: o.watch }),
     async legacy(id) {
       const row = o.legacy?.(id);

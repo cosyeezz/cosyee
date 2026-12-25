@@ -1,6 +1,6 @@
 import path from 'node:path';
 import { contextWindowOf, type EngineError, type EngineModel } from '@cosyee/shared';
-import { N, SR } from '../../../delegate/codexProtocol.js';
+import { N, parseAccount, SR } from '../../../delegate/codexProtocol.js';
 import { fault, notSent, type DriverAccount, type DriverCompactOptions, type DriverContext, type DriverInventory, type DriverMessage,
   type DriverPatch, type DriverStart, type EngineDriver, type EngineProcessInfo } from '../../contract.js';
 import { currentStartSignal } from '../../shared/startScope.js';
@@ -886,6 +886,19 @@ export function createCodexDriver(ctx: DriverContext, opts: CodexOptions = {}): 
   opts.onPool?.(pool);
   type Catalog = { at: number; list: Promise<EngineModel[]>; ready?: EngineModel[]; waiters: Set<Waiter<EngineModel[]>> };
   const catalog = new Map<string, Catalog>();
+  let modelTicket = 0;
+  const latestModelTicket = new Map<string, number>();
+  const invalidateCatalog = (id?: string) => {
+    if (id) {
+      latestModelTicket.set(id, ++modelTicket);
+      catalog.delete(id);
+    } else {
+      modelTicket++;
+      latestModelTicket.clear();
+      catalog.clear();
+    }
+  };
+  pool.onInvalidate = invalidateCatalog;
   const starting = new Map<AbortController, { account: string; done: Promise<void> }>();
   const releasing = new Map<string | undefined, Promise<void>>();
   const sessions = new Map<CodexSession, string>();
@@ -905,8 +918,7 @@ export function createCodexDriver(ctx: DriverContext, opts: CodexOptions = {}): 
     for (const [session, account] of sessions) if (!id || account === id) closing.push(session.close());
     try { await Promise.all(closing); }
     finally {
-      if (id) catalog.delete(id);
-      else catalog.clear();
+      invalidateCatalog(id);
       await pool.release(id);
     }
   }
@@ -922,15 +934,24 @@ export function createCodexDriver(ctx: DriverContext, opts: CodexOptions = {}): 
       try { return { available: true, cliVersion: (await locate(ctx, 'codex', opts.cli)).version }; }
       catch { return { available: false, reason: '未安装 Codex' }; }
     },
-    async models(a) {
-      const hit = catalog.get(a.accountId);
+    async models(a, o) {
+      const hit = !o?.fresh ? catalog.get(a.accountId) : undefined;
       if (hit && Date.now() - hit.at < 60000) return hit.list;
+      const ticket = ++modelTicket;
+      latestModelTicket.set(a.accountId, ticket);
       const entry: Catalog = { at: Date.now(), list: probe(a, models), waiters: new Set() };
       catalog.set(a.accountId, entry);
       try {
-        entry.ready = await entry.list;
-        for (const waiter of entry.waiters) waiter.resolve(entry.ready);
-        return entry.ready;
+        const ready = await entry.list;
+        if (latestModelTicket.get(a.accountId) === ticket) {
+          entry.at = Date.now();
+          entry.ready = ready;
+          catalog.set(a.accountId, entry);
+        } else if (catalog.get(a.accountId) === entry) {
+          catalog.delete(a.accountId);
+        }
+        for (const waiter of entry.waiters) waiter.resolve(ready);
+        return ready;
       } catch (e) {
         if (catalog.get(a.accountId) === entry) catalog.delete(a.accountId);
         for (const waiter of entry.waiters) waiter.reject(e);
@@ -943,10 +964,28 @@ export function createCodexDriver(ctx: DriverContext, opts: CodexOptions = {}): 
       return probe(a, async rpc => {
         const { account } = await rpc.call('account/read', { refreshToken: false });
         if (account?.type === 'apiKey') return null;
-        const windows = limits(await rpc.call('account/rateLimits/read', {}));
+        const raw = await rpc.call('account/rateLimits/read', {});
+        void ctx.host.call('observeRateLimits', raw).catch(() => {});
+        const windows = limits(raw);
         if (windows) pool.rates.set(a.accountId, { windows, at: Date.now() });
         return windows;
       });
+    },
+    async inspect(a, op) {
+      if (op === 'account') {
+        return probe(a, async rpc => parseAccount(await rpc.call('account/read', { refreshToken: false })));
+      }
+      if (op === 'rateLimits') {
+        return probe(a, async rpc => {
+          const { account } = await rpc.call('account/read', { refreshToken: false });
+          if (account?.type === 'apiKey') return null;
+          const raw = await rpc.call('account/rateLimits/read', {});
+          const windows = limits(raw);
+          if (windows) pool.rates.set(a.accountId, { windows, at: Date.now() });
+          return raw;
+        });
+      }
+      throw fault('UNSUPPORTED', '不支持该探测操作');
     },
     async inventory(_a, { resources }) {
       validate('codex', resources, resources.tools.only?.length === 0);

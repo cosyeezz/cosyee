@@ -5,6 +5,7 @@ import type { DshHostOptions } from '../adapters/dsh/host.js';
 import type { KiroHostOptions } from './kiro.js';
 import type { Accounts } from '../../accounts/index.js';
 import type { CodexAccounts } from '../../accounts/codex.js';
+import type { CodexAccountInfo } from '../../delegate/codexProtocol.js';
 import type { RunnerInit } from '../../claude/runnerTypes.js';
 import type { ToolResults } from '../../toolResults/index.js';
 import type { AccountGate, DriverProcess, EngineSession, EngineAdapter, GuestInstall } from '../contract.js';
@@ -35,6 +36,8 @@ export interface LocalDualOptions {
   watchClaudeAccounts?(cb: () => void): () => void;
   codexAccounts: Pick<CodexAccounts, 'list' | 'accountFor'>;
   watchCodexAccounts?(cb: () => void): () => void;
+  onCodexRateLimits?(accountId: string, raw: unknown): void;
+  onCodexProtocolChange?(reason: string | null): void;
   phase3?: AppToolOptions['phase3'];
   /** 不传时不截短，也不登记回查工具 */
   toolResults?: Pick<ToolResults, 'toolResult' | 'recall'>;
@@ -56,7 +59,7 @@ export interface LocalDualOptions {
   acquireSessionUse?: RegistryOptions['acquireSessionUse'];
   installed?: RegistryOptions['installed'];
   onProbe?: RegistryOptions['onProbe'];
-  models?(engine: LocalDualContext['engine'], accountId: string): Promise<EngineModel[]>;
+  models?(engine: LocalDualContext['engine'], accountId: string, fresh?: boolean): Promise<EngineModel[]>;
 }
 export interface LocalDualRuntime {
   readonly registry: RuntimeRegistry;
@@ -77,5 +80,25 @@ export interface LocalDualRuntime {
   release(sessionId: string, expected?: EngineSession): Promise<void>;
   /** restore：换号失败退回时，把会话记录里的模型和强度一并还原 */
   switchAccount(sessionId: string, from: string, to: string, restore?: Pick<RecordData, 'model' | 'effort'>): Promise<void>;
+  /** 账号在用的进程数：委派、一次性等非主会话进程和常驻宿主（含空闲）。主会话由会话层计数 */
+  running(type: string, accountId?: string): number;
+  /** 正在跑一轮的非主会话数 */
+  busy(type: string, accountId?: string): number;
+  /** 本机账号所有会话进程的 PID（含主会话），虚拟机里的不给 */
+  pids(type: string, accountId: string): number[];
+  /** 移除账号前停掉它的空闲进程和驱动；还有一轮在跑时不动并返回 false */
+  stop(type: string, accountId: string): boolean;
+  /** 重新登录后换代：空闲的立即释放，在跑的等会话进程都退出后释放 */
+  reset(type: string, accountId: string): void;
+  /** 配置或组件变化后，该类引擎所有账号按 reset 换代 */
+  retire(type: string): void;
+  /** 通过新引擎/驱动读取 Codex 账号原始登录态与套餐信息 */
+  codexAccount(accountId: string, signal?: AbortSignal): Promise<CodexAccountInfo>;
+  /** 通过新引擎/驱动读取 Codex 账号原始多组限额（apiKey 返回 null） */
+  codexRateLimits(accountId: string, signal?: AbortSignal): Promise<unknown>;
+  /** 本机 Codex 运行期发现的协议不兼容提示；null 表示无 */
+  codexProtocolIncompatible(): string | null;
+  /** CLI 升级或文件变更后清除本机 Codex 协议不兼容标记 */
+  clearCodexIncompatible(): void;
   dispose(): Promise<void>;
 }

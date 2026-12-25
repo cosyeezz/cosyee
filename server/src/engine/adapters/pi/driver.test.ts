@@ -139,7 +139,7 @@ it('每轮开始经宿主取一次压缩后纪要提醒，仅拼进下一轮普�
   const calls: unknown[] = [];
   let pending = ['【纪要】\n- 保留结论'];
   vi.spyOn(f.ctx.host, 'call').mockImplementation(async (op, _payload, o) => {
-    if (op === 'prepare') return null;
+    if (op === 'prepare' || op === 'noteModels' || op === 'noteAuth' || op === 'checkDir') return null;
     calls.push([op, o?.sessionId]);
     if (op !== 'takeReminders') throw new Error('unexpected ' + op);
     const out = pending;
@@ -277,7 +277,7 @@ it('压缩回合与 ephemeral 回合不取提醒，提醒留给下一个普通�
   const calls: unknown[] = [];
   let pending = ['【纪要】\n- 留给下一轮'];
   vi.spyOn(f.ctx.host, 'call').mockImplementation(async (op, _payload, o) => {
-    if (op === 'prepare') return null;
+    if (op === 'prepare' || op === 'noteModels' || op === 'noteAuth' || op === 'checkDir') return null;
     calls.push([op, o?.sessionId]);
     if (op !== 'takeReminders') throw new Error('unexpected ' + op);
     const out = pending;

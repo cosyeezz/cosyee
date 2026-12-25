@@ -240,6 +240,10 @@ class AgySession extends Session {
       const lateError = guard.error ?? agyLogFault(rpc);
       if (lateError) throw lateError;
       await this.sync(true);
+      const pid = rpc.proc.pid;
+      if (typeof pid === 'number' && Number.isInteger(pid) && pid > 0) {
+        void this.ctx.host.call('procReady', { pid }).catch(() => {});
+      }
     } catch (e) {
       guard.cleanup();
       if (this.live === rpc) this.live = undefined;
@@ -844,6 +848,8 @@ export function createAgyDriver(ctx: DriverContext, opts: AgyOptions = {}): Engi
   const pools = new Map<string, { slots: Slots; accountId: string }>();
   const probes = new Map<Rpc, string>();
   const models = new Map<string, { at: number; value: Promise<EngineModel[]> }>();
+  let modelTicket = 0;
+  const latestModelTicket = new Map<string, number>();
   const rates = new Map<string, { at: number; value: Promise<QuotaWindow[] | null> }>();
 
   async function probe<T>(a: DriverAccount, fn: (rpc: Rpc, info: Json) => Promise<T>) {
@@ -868,8 +874,8 @@ export function createAgyDriver(ctx: DriverContext, opts: AgyOptions = {}): Engi
       ...[...live].filter(([, a]) => !id || a === id).map(([s]) => s.close()),
       ...[...probes].filter(([, a]) => !id || a === id).map(([p]) => p.stop()),
     ]);
-    if (id) { models.delete(id); rates.delete(id); }
-    else { models.clear(); rates.clear(); }
+    if (id) { latestModelTicket.set(id, ++modelTicket); models.delete(id); rates.delete(id); }
+    else { modelTicket++; latestModelTicket.clear(); models.clear(); rates.clear(); }
   }
 
   async function readQuota(a: DriverAccount) {
@@ -887,12 +893,26 @@ export function createAgyDriver(ctx: DriverContext, opts: AgyOptions = {}): Engi
       try { return { available: true, cliVersion: (await locate(ctx, 'agy', opts.cli)).version }; }
       catch { return { available: false, reason: '未安装 Antigravity CLI' }; }
     },
-    async models(a) {
-      const hit = models.get(a.accountId);
+    async models(a, o) {
+      const hit = !o?.fresh ? models.get(a.accountId) : undefined;
       if (hit && Date.now() - hit.at < 60000) return hit.value;
+      const ticket = ++modelTicket;
+      latestModelTicket.set(a.accountId, ticket);
       const value = probe(a, async (_, info) => catalog(info));
-      models.set(a.accountId, { at: Date.now(), value });
-      try { return await value; } catch (e) { models.delete(a.accountId); throw e; }
+      const entry = { at: Date.now(), value };
+      models.set(a.accountId, entry);
+      try {
+        const ready = await value;
+        if (latestModelTicket.get(a.accountId) === ticket) {
+          models.set(a.accountId, { at: Date.now(), value });
+        } else if (models.get(a.accountId) === entry) {
+          models.delete(a.accountId);
+        }
+        return ready;
+      } catch (e) {
+        if (models.get(a.accountId) === entry) models.delete(a.accountId);
+        throw e;
+      }
     },
     async quota(a) {
       const hit = rates.get(a.accountId);

@@ -196,6 +196,12 @@ export class RuntimePlacement implements Placement {
     return { driver, account, paths };
   }
 
+  /** 已建好驱动（含正在建）的账号 */
+  accounts(type?: string) {
+    return [...this.sites.values()].filter((item) => !item.closing && (type === undefined || item.ref.type === type))
+      .map((item) => ({ ...item.ref }));
+  }
+
   async releaseAccount(ref: AccountRef) {
     const key = accountKey(ref);
     const logins = this.stopLogins((item) => accountKey(item) === key);

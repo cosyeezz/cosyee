@@ -107,8 +107,8 @@ describe('D1 目录', () => {
 
     const models = await backend!.models({ cwd: f.cwd });
     expect(models.models).toEqual([
-      { value: 'small', displayName: 'small', efforts: ['low', 'high'] },
-      { value: 'large', displayName: 'large', efforts: ['low', 'high'] },
+      { value: 'small', displayName: 'small', efforts: ['low', 'high'], defaultEffort: 'low', isDefault: true },
+      { value: 'large', displayName: 'large', efforts: ['low', 'high'], defaultEffort: 'low' },
     ]);
     expect(models.current).toEqual({ model: 'small', effort: 'low' });
     expect(typeof models.at).toBe('number');

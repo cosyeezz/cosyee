@@ -372,11 +372,13 @@ export abstract class Session implements DriverSession {
   }
 }
 
+export const freshModelProbes = new WeakSet<DriverStart>();
+
 export function createDriver(type: Family, ctx: DriverContext, cli: Cli | undefined,
   make: (cli: Cli, spec: DriverStart, emit: Emit, dir: string) => Session,
   probeNode?: (cli: Cli) => Promise<void>): EngineDriver {
   const sessions = new Set<Session>();
-  const probes = new Map<string, Promise<EngineModel[]>>();
+  const probes = new Map<string, { fresh: boolean; promise: Promise<EngineModel[]> }>();
   let disposed = false;
 
   async function available() {
@@ -409,16 +411,19 @@ export function createDriver(type: Family, ctx: DriverContext, cli: Cli | undefi
 
   return {
     async probe() { return { available: true, cliVersion: (await available()).version }; },
-    models(a) {
+    models(a, o) {
+      const fresh = o?.fresh === true;
       const current = probes.get(a.accountId);
-      if (current) return current;
-      const probe = (async () => {
-        const s = await start({ sessionId: randomUUID(), account: a, cwd: ctx.workDir, kind: 'oneshot', ephemeral: true,
-          unattended: true, systemPrompt: '', resources: { revision: '', tools: { only: [] }, skills: [], mcp: [], cosyeeTools: [] } }, () => {});
+      if (current && (!fresh || current.fresh)) return current.promise;
+      const spec: DriverStart = { sessionId: randomUUID(), account: a, cwd: ctx.workDir, kind: 'oneshot', ephemeral: true,
+        unattended: true, systemPrompt: '', resources: { revision: '', tools: { only: [] }, skills: [], mcp: [], cosyeeTools: [] } };
+      if (fresh) freshModelProbes.add(spec);
+      const entry = { fresh, promise: (async () => {
+        const s = await start(spec, () => {});
         try { return s.models; } finally { await s.close(); }
-      })().finally(() => probes.delete(a.accountId));
-      probes.set(a.accountId, probe);
-      return probe;
+      })().finally(() => { if (probes.get(a.accountId) === entry) probes.delete(a.accountId); }) };
+      probes.set(a.accountId, entry);
+      return entry.promise;
     },
     async quota(a) {
       if (type === 'pi') return null;

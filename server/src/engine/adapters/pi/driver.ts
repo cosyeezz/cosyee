@@ -10,9 +10,9 @@ import { effectivePolicy, policyAllowed } from '../acp/policy.js';
 import { systemText, textContent } from '../acp/resources.js';
 import { piCancelClose } from './cancelClose.js';
 import { bounded, cliError, spawnRpc, type Cli, type Json } from '../acp/rpc.js';
-import { createDriver, environment, number, Session, type Emit, type Turn } from '../acp/session.js';
+import { createDriver, environment, freshModelProbes, number, Session, type Emit, type Turn } from '../acp/session.js';
 import {
-  effortToPiLevel, effortsForLevels, mergePiCapabilities, normalizePiLevel, parsePiModelList,
+  effortToPiLevel, effortsForLevels, isPiAuthError, mergePiCapabilities, normalizePiLevel, parsePiModelList,
   parsePiThinkingLevels, piLevelToEffort, piModelsRevision, piReloadModelsExtensionSource,
   PI_RELOAD_MODELS_COMMAND, readPiCapabilitiesFromDir, supportedPiLevels,
   type PiCapabilityMap,
@@ -78,6 +78,7 @@ class PiSession extends Session {
   /** 已换成截短版的工具结果原文，界面仍显示它 */
   private originals = new Map<string, string>();
   private error?: EngineError;
+  private rawAuthError?: string;
   private stopReason = 'stop';
   private trigger?: 'manual' | 'auto';
   private compactResult?: { operationId?: string; phase?: 'running' | 'ended'; resolve(data?: EngineCompaction): void };
@@ -87,6 +88,22 @@ class PiSession extends Session {
 
   constructor(ctx: DriverContext, cli: Cli, spec: DriverStart, emit: Emit, dir: string) {
     super(ctx, cli, spec, emit, dir, 'pi');
+  }
+
+  protected override finish(rawReason: string, error?: EngineError) {
+    const active = !!this.turn;
+    const interrupted = this.interrupted;
+    const authMessage = !interrupted
+      ? (this.rawAuthError ?? (error?.code === 'AUTH_REQUIRED' ? error.message : undefined))
+      : undefined;
+    this.rawAuthError = undefined;
+    super.finish(rawReason, error);
+    if (!active || interrupted) return;
+    if (authMessage) {
+      void this.ctx.host.call('noteAuth', { ok: false, message: authMessage }).catch(() => {});
+    } else if (!error) {
+      void this.ctx.host.call('noteAuth', { ok: true }).catch(() => {});
+    }
   }
 
   protected override hasGate() { return true; }
@@ -191,8 +208,10 @@ class PiSession extends Session {
       COSYEE_PI_RELOAD_MARKER: reloadMarker,
       COSYEE_PI_CANONICAL_TOOLS: JSON.stringify([...Object.keys(native), ...this.bridge.tools.map(t => t.name)]),
       COSYEE_PI_BOOT_ACTIVE_NATIVE: JSON.stringify(active) });
-    // 能力写在账号目录的 models.json，要赶在进程读取之前补好
-    await this.ctx.host.call('prepare', {}).catch(() => {});
+    // 能力写在账号目录的 models.json，要赶在进程读取之前补好；强刷时目录安全与同步错误必须直接抛回调用方
+    const refresh = freshModelProbes.has(s);
+    const callPrepare = this.ctx.host.call('prepare', refresh ? { refresh: true } : {});
+    const prepared = (refresh ? await callPrepare : await callPrepare.catch(() => null)) as { ticket?: number } | null;
     modelRevisions.set(this, piModelsRevision(s.account.home));
     if (this.closed) throw fault('SESSION_CLOSED', '会话已关闭');
     if (s.kind === 'oneshot' && s.ephemeral && s.unattended && s.cwd === this.ctx.workDir &&
@@ -211,6 +230,7 @@ class PiSession extends Session {
     this.native = uuid ? { kind: 'uuid', id: uuid } : this.fileRef(this.file);
     const modelsData = await rpc.request('get_available_models');
     const levelsData = await rpc.request('get_available_thinking_levels').catch(() => null);
+    if (refresh) await this.ctx.host.call('checkDir', {});
     const raw = Array.isArray(modelsData.models) ? modelsData.models : [];
     rawModels.set(this, raw);
     const currentId = state.model && typeof state.model.id === 'string'
@@ -218,6 +238,20 @@ class PiSession extends Session {
     const currentLevels = levelsData ? parsePiThinkingLevels(levelsData) : null;
     this.models = parseModels(raw, this.provider, readPiCapabilitiesFromDir(s.account.home),
       currentId && currentLevels ? { model: currentId, levels: currentLevels } : null);
+    const noteCall = this.ctx.host.call('noteModels', {
+      ...(typeof prepared?.ticket === 'number' ? { ticket: prepared.ticket } : {}),
+      ...(refresh ? { refresh: true } : {}),
+      models: this.models.map(m => {
+        const slash = m.id.indexOf('/');
+        return {
+          provider: slash >= 0 ? m.id.slice(0, slash) : (this.provider ?? ''),
+          id: slash >= 0 ? m.id.slice(slash + 1) : m.id,
+          contextWindow: m.contextWindow ?? null,
+        };
+      }),
+    });
+    if (refresh) await noteCall;
+    else await noteCall.catch(() => {});
     const current = state.model && state.model.provider + '/' + state.model.id;
     this.model = current ?? '';
     const model = s.model || (this.provider && state.model?.provider !== this.provider ? this.models[0]?.id : undefined);
@@ -588,7 +622,17 @@ class PiSession extends Session {
           if (b.type === 'text' || b.type === 'thinking') this.delta(b[b.type], b.type === 'thinking');
         });
         this.stopReason = m.stopReason ?? 'stop';
-        this.error = m.errorMessage || this.stopReason === 'error' ? cliError(m.errorMessage ?? this.text).error : undefined;
+        if (m.errorMessage || this.stopReason === 'error') {
+          const rawErr = String(m.errorMessage ?? this.text);
+          if (isPiAuthError(rawErr)) {
+            this.rawAuthError = rawErr;
+            this.error = fault('AUTH_REQUIRED', '登录已失效，请重新登录').error;
+          } else {
+            this.error = cliError(rawErr).error;
+          }
+        } else {
+          this.error = undefined;
+        }
         this.record(m.usage, m.responseId ?? m.id);
         break;
       case 'tool_execution_start': {
@@ -651,8 +695,12 @@ class PiSession extends Session {
           this.compacting = !!this.compactResult;
         }
         this.interrupted ||= !!e.aborted || this.stopReason === 'aborted';
-        if (!this.error && /^\s*(?:⚠\s*|error[: ]+|HTTP )?(?:429\b|too many requests|quota exceeded|rate.?limit exceeded|usage limit reached)/i.test(this.text))
+        if (!this.error && /^\s*(?:⚠\s*|error[: ]+|HTTP )?(?:429\b|too many requests|quota exceeded|rate.?limit exceeded|usage limit reached)/i.test(this.text)) {
           this.error = cliError(this.text).error;
+        } else if (!this.error && /^\s*(?:⚠\s*|error:\s+)/i.test(this.text) && isPiAuthError(this.text)) {
+          this.rawAuthError = this.text.trim();
+          this.error = fault('AUTH_REQUIRED', '登录已失效，请重新登录').error;
+        }
         this.finish(this.interrupted ? 'aborted' : this.stopReason, this.error);
         break;
     }

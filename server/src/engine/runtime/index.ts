@@ -278,6 +278,14 @@ export class RuntimeRegistry implements EngineRegistry, EngineSessionLookup {
     return this.handles.get(id);
   }
 
+  /** 本机持有账号占用（进程在或正在启动）的会话句柄 */
+  liveSessions(type?: string, accountId?: string) {
+    this.check();
+    return [...this.handles.values()].filter((s) => s.owns(s.record.account)
+      && (type === undefined || s.record.account.type === type)
+      && (accountId === undefined || s.record.account.accountId === accountId));
+  }
+
   /** 只取已登记的本机会话。同步固定句柄，不接管原生会话、不启动驱动。 */
   localSession(id: string) {
     const existing = this.peekLocal(id);

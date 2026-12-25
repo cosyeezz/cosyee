@@ -1,7 +1,18 @@
 import { createInterface } from 'node:readline';
 import { access } from 'node:fs/promises';
 import path from 'node:path';
+import { isProtocolIncompatible, RPC_METHOD_NOT_FOUND } from '../../../../delegate/codexProtocol.js';
 import { EngineFault, fault, type DriverAccount, type DriverContext, type DriverProcess } from '../../../contract.js';
+
+function cleanProtocolDetail(raw: string): string {
+  return raw
+    .replace(/https?:\/\/\S+/gi, '<url>')
+    .replace(/\S+@\S+/g, '<email>')
+    .replace(/\b(?:sk|cbk|ghp|gho|Bearer)[-_A-Za-z0-9.]+/gi, '<secret>')
+    .split(/\r?\n/)[0]!
+    .trim()
+    .slice(0, 120);
+}
 
 export type Json = Record<string, any>;
 export type Cli = NonNullable<DriverContext['cli']>;
@@ -75,12 +86,14 @@ export class Rpc {
   private stopTask?: Promise<void>;
   private dead = false;
   private exited = false;
+  private stderrTail = '';
   private reported?: (reason: unknown) => boolean;
   private readonly pooled: boolean;
   readonly listeners = new Map<string, Listener>();
   readonly proc: DriverProcess;
   onGlobal?: (method: string, params: Json) => void;
   onLateResult?: (result: Json) => void;
+  onProtocolError?: (detail: string) => string | void;
 
   constructor(private ctx: DriverContext, cli: Cli, args: string[], cwd: string, env: NodeJS.ProcessEnv,
     readonly acp = false, own?: (rpc: Rpc) => void) {
@@ -99,7 +112,9 @@ export class Rpc {
     own?.(this);
     child.on('error', fail);
     child.stdin?.on('error', fail);
-    child.stderr?.resume();
+    child.stderr?.on('data', chunk => {
+      if (!this.dead) this.stderrTail = (this.stderrTail + String(chunk)).slice(-512);
+    });
     if (!child.stdout || !child.stdin) {
       void this.cleanup('标准流不可用');
       throw fault('ENGINE_UNAVAILABLE', 'CLI 标准流不可用');
@@ -132,11 +147,17 @@ export class Rpc {
   private fail() {
     if (this.dead) return;
     this.dead = true;
+    const incompatible = this.stderrTail && isProtocolIncompatible(this.stderrTail)
+      ? this.onProtocolError?.(cleanProtocolDetail(this.stderrTail))
+      : undefined;
     const message = this.exited ? '引擎进程已退出' : '引擎进程连接已关闭';
-    const error = fault('ENGINE_UNAVAILABLE', message, { retryable: true });
+    const error = incompatible
+      ? fault('ENGINE_UNAVAILABLE', incompatible)
+      : fault('ENGINE_UNAVAILABLE', message, { retryable: true });
     if (this.pooled) {
       this.onGlobal = undefined;
       this.onLateResult = undefined;
+      this.onProtocolError = undefined;
     }
     for (const listener of this.listeners.values()) void this.disconnect(listener, error);
     this.listeners.clear();
@@ -184,6 +205,13 @@ export class Rpc {
         clearTimeout(timer);
         signal?.removeEventListener('abort', abort);
         let failure = error;
+        if (!failure && msg?.error) {
+          const rawMsg = String(msg.error?.message ?? '');
+          if (msg.error?.code === RPC_METHOD_NOT_FOUND || isProtocolIncompatible(rawMsg)) {
+            const incompatible = this.onProtocolError?.(cleanProtocolDetail(rawMsg || 'method not found'));
+            if (incompatible) failure = fault('ENGINE_UNAVAILABLE', incompatible);
+          }
+        }
         try {
           onSettle?.(msg, error);
         } catch (e) {
