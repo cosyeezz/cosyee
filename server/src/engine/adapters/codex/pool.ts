@@ -112,6 +112,8 @@ export class CodexPool {
     worker?: Worker, shaping = false, confirmed?: string,
     expectedDirect?: boolean, purpose?: 'text' | 'delegate' | 'probe', expectedGen?: string): Promise<Rpc> {
     const gen = expectedGen ?? this.generationOf(account.accountId);
+    const rawAccGen = await this.ctx.host.call('accountGeneration', {}).catch(() => null);
+    const accountGen = typeof rawAccGen === 'number' && Number.isInteger(rawAccGen) ? rawAccGen : undefined;
     const cli = await locate(this.ctx, 'codex', this.cli);
     checkCancelled(signal);
     const known = confirmed ?? cli.version;
@@ -146,7 +148,7 @@ export class CodexPool {
       if (!isCurrent() || method !== 'account/rateLimits/updated') return;
       const windows = limits(p);
       if (windows) this.rates.set(account.accountId, { at: Date.now(), windows });
-      void this.ctx.host.call('observeRateLimits', p).catch(() => {});
+      void this.ctx.host.call('observeRateLimits', accountGen !== undefined ? { raw: p, generation: accountGen } : p).catch(() => {});
     };
     if (!textOnly) {
       rpc.onProtocolError = detail => {

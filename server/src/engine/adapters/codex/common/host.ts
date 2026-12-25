@@ -26,14 +26,14 @@ export interface HostOptions {
   machine: string;
   accounts: {
     list(o?: { probe?: boolean }): { list: Entry[] };
-    accountFor(id: string): { dir: string | null } | null;
+    accountFor(id: string): { dir: string | null; generation?: number } | null;
   };
   watchAccounts?: EngineAdapter['watchAccounts'];
   // 旧绑定表没有 cwd 和模型，接线时与旧会话索引合并后传入。
   legacy?(id: string): Promise<(Omit<AdoptedSession, 'native'> & { engine: string; nativeId?: string }) | null>;
   takeReminders?(accountId: string, sessionId: string): Promise<string[]>;
-  /** Codex 运行期收到限额更新或主动查到原始限额时回写账号服务 */
-  onRateLimits?(accountId: string, raw: unknown): void;
+  /** Codex 运行期收到限额更新或主动查到原始限额时回写账号服务（带进程创建时代次） */
+  onRateLimits?(accountId: string, raw: unknown, generation?: number): void;
   /** Codex 运行期检测到 CLI 协议不兼容时通知宿主 */
   onProtocolIncompatible?(accountId: string, reason: string): void;
   /** Agy 会话子进程握手就绪时上报 PID，供账号服务从存活进程读额度 */
@@ -153,8 +153,16 @@ export function createAdapter(type: Family, options: HostOptions, createDriver: 
         if (!sessionId) throw fault('UNSUPPORTED', '不支持该宿主操作');
         return options.takeReminders?.(accountId, sessionId) ?? [];
       }
+      if (codex && op === 'accountGeneration') {
+        return options.accounts.accountFor(accountId)?.generation ?? null;
+      }
       if (codex && op === 'observeRateLimits') {
-        options.onRateLimits?.(accountId, payload);
+        const p = payload as { raw?: unknown; generation?: unknown } | null;
+        const wrapped = !!p && typeof p === 'object' && 'raw' in p && ('generation' in p);
+        const raw = wrapped ? p.raw : payload;
+        const generation = wrapped && typeof p.generation === 'number' && Number.isInteger(p.generation)
+          ? p.generation : undefined;
+        options.onRateLimits?.(accountId, raw, generation);
         return null;
       }
       if (codex && op === 'protocolIncompatible') {

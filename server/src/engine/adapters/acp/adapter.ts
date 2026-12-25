@@ -38,7 +38,8 @@ export interface AdapterOptions {
   install(): Promise<GuestInstall>;
   legacy?(sessionId: string): Promise<AdoptedSession | null>;
   quota?(account: AccountRef): Promise<QuotaWindow[] | null>;
-  observeQuota?(account: AccountRef, window: QuotaWindow): void;
+  accountGeneration?(account: AccountRef): number | undefined;
+  observeQuota?(account: AccountRef, window: QuotaWindow, generation?: number): void;
   /** 引擎支持但当前按会话无法保证可用的能力，原因直接给用户看 */
   disabledCapabilities?: Partial<Record<CapabilityId, string>>;
   /** 交互登录实现；只有注入时才声明并暴露 login 能力 */
@@ -122,8 +123,13 @@ export function adapter(type: Family, label: string, optional: OptionalCap[], o:
     async hostCall(op, payload, { accountId }) {
       const a = ref(accountId);
       if (op === 'quota' && o.quota) return o.quota(a);
+      if (op === 'accountGeneration') return o.accountGeneration?.(a) ?? null;
       if (op === 'observeQuota' && o.observeQuota) {
-        o.observeQuota(a, payload as QuotaWindow);
+        const p = payload as { window?: QuotaWindow; generation?: unknown } & QuotaWindow;
+        const window = p && typeof p === 'object' && 'window' in p && p.window ? p.window : p;
+        const generation = p && typeof p === 'object' && typeof p.generation === 'number' && Number.isInteger(p.generation)
+          ? p.generation : undefined;
+        o.observeQuota(a, window, generation);
         return null;
       }
       if (call) return call(op, a);

@@ -190,7 +190,7 @@ export function createLocalDualRuntime(o: LocalDualOptions): LocalDualRuntime {
     watchAccounts: o.watchCodexAccounts,
     directKey: () => resolveSpawnDirect('codex').direct,
     onPool: pool => { codexPools.add(pool); },
-    onRateLimits: (id, raw) => o.onCodexRateLimits?.(id, raw),
+    onRateLimits: (id, raw, generation) => o.onCodexRateLimits?.(id, raw, generation),
     onProtocolIncompatible: (id, reason) => {
       if (disposed || registry.placement.resolve(refOf('codex', id)).mode !== 'host') return;
       if (codexIncompatible === reason) return;

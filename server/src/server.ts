@@ -1138,27 +1138,17 @@ async function assembleServer(
       }, routing: placement.routing, piAdapter: localPi?.piAdapter ?? placement.piAdapter,
       watchClaudeAccounts(cb) { claudeListeners.add(cb); return () => { claudeListeners.delete(cb); }; },
       watchCodexAccounts(cb) { codexListeners.add(cb); return () => { codexListeners.delete(cb); }; },
-      onCodexRateLimits: (id, raw) => { if (accountsOpen()) codexAccounts?.noteRateLimits(id, raw); },
+      onCodexRateLimits: (id, raw, generation) => { if (accountsOpen()) codexAccounts?.noteRateLimits(id, raw, generation); },
       onCodexProtocolChange: () => { syncCodexProtocol?.(); notifyCodexChanged(); },
       agy: agyAccounts ? {
         accounts: agyAccounts, watch: watchAdapter('agy'), guest: guests?.agyGuest,
         onProcReady: (id, pid) => void agyAccounts?.refreshFromLiveProc(id, pid, { retry: true }),
       } : undefined,
-      codebuddy: codebuddyAccounts ? (() => {
-        const cb = codebuddyAccounts;
-        return {
-          accounts: {
-            list: (opts) => cb.list(opts),
-            accountFor: (id) => cb.accountFor(id),
-            noteQuota: (id, q, generation) => {
-              if (!accountsOpen()) return;
-              recordCodeBuddyQuotaSnapshot(id, q);
-              cb.noteQuota(id, q, generation);
-            },
-          },
-          watch: watchAdapter('codebuddy'),
-        };
-      })() : undefined,
+      codebuddy: codebuddyAccounts ? {
+        accounts: codebuddyAccounts,
+        recordQuotaHistory: (id, q) => { if (accountsOpen()) recordCodeBuddyQuotaSnapshot(id, q); },
+        watch: watchAdapter('codebuddy'),
+      } : undefined,
       dsh: dshAccounts ? { accounts: dshAccounts, watch: watchAdapter('dsh') } : undefined,
       kirocli: kiro ? {
         listKiroAccounts: () => accountsOpen() ? accounts?.listKiroAccounts() ?? [] : [],

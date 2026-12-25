@@ -961,11 +961,13 @@ export function createCodexDriver(ctx: DriverContext, opts: CodexOptions = {}): 
     async quota(a) {
       const hit = pool.rates.get(a.accountId);
       if (hit && Date.now() - hit.at < 60000) return hit.windows;
+      const rawAccGen = await ctx.host.call('accountGeneration', {}).catch(() => null);
+      const accountGen = typeof rawAccGen === 'number' && Number.isInteger(rawAccGen) ? rawAccGen : undefined;
       return probe(a, async rpc => {
         const { account } = await rpc.call('account/read', { refreshToken: false });
         if (account?.type === 'apiKey') return null;
         const raw = await rpc.call('account/rateLimits/read', {});
-        void ctx.host.call('observeRateLimits', raw).catch(() => {});
+        void ctx.host.call('observeRateLimits', accountGen !== undefined ? { raw, generation: accountGen } : raw).catch(() => {});
         const windows = limits(raw);
         if (windows) pool.rates.set(a.accountId, { windows, at: Date.now() });
         return windows;

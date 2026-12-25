@@ -1,6 +1,7 @@
 // CodeBuddy 的宿主投影：账号、定位和额度都读旧服务的本地状态，不另存一份，不触发联网刷新。
 import type { AccountRef, EngineAccountInfo, QuotaWindow } from '@cosyee/shared';
 import type { CodeBuddyAccounts } from '../../../accounts/codebuddy.js';
+import type { CodeBuddyQuota } from '../../../delegate/usage/codebuddyUsage.js';
 import { codebuddySpawnSpec, isNodeScript, resolveCodeBuddyInfo } from '../../../delegate/codebuddy.js';
 import { fault, type GuestInstall } from '../../contract.js';
 import type { Account, AdapterOptions } from '../acp/adapter.js';
@@ -15,6 +16,8 @@ export interface CodeBuddyHostOptions {
   install?(): Promise<GuestInstall>;
   /** 旧委派会话的绑定，没有记录返回空 */
   legacy?(sessionId: string): { accountId: string; cwd: string; nativeId: string } | null | undefined;
+  /** 额度快照写入历史账本（不受当前账号代次限制，缺失代次也照记） */
+  recordQuotaHistory?(accountId: string, q: CodeBuddyQuota): void;
   env?: NodeJS.ProcessEnv;
 }
 
@@ -58,9 +61,15 @@ export function createCodeBuddyHost(o: CodeBuddyHostOptions): AdapterOptions {
       return seen.map(q => ({ id: q.model, label: q.model, usedPercent: q.percent,
         ...(q.resetAt !== null && { resetsAt: q.resetAt }) }));
     },
-    observeQuota(ref, window) {
+    accountGeneration(ref) {
+      return o.accounts.accountFor(ref.accountId)?.generation;
+    },
+    observeQuota(ref, window, generation) {
       if (window.usedPercent === null) return;
-      o.accounts.noteQuota(ref.accountId, { model: window.id, percent: window.usedPercent, resetAt: window.resetsAt ?? null });
+      const q: CodeBuddyQuota = { model: window.id, percent: window.usedPercent, resetAt: window.resetsAt ?? null };
+      o.recordQuotaHistory?.(ref.accountId, q);
+      // 更新“当前额度”必须带进程创建时捕获的代次；代次缺失时不写当前额度，只记历史账本。
+      if (generation !== undefined) o.accounts.noteQuota(ref.accountId, q, generation);
     },
   };
 }

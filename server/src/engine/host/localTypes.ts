@@ -36,7 +36,7 @@ export interface LocalDualOptions {
   watchClaudeAccounts?(cb: () => void): () => void;
   codexAccounts: Pick<CodexAccounts, 'list' | 'accountFor'>;
   watchCodexAccounts?(cb: () => void): () => void;
-  onCodexRateLimits?(accountId: string, raw: unknown): void;
+  onCodexRateLimits?(accountId: string, raw: unknown, generation?: number): void;
   onCodexProtocolChange?(reason: string | null): void;
   phase3?: AppToolOptions['phase3'];
   /** 不传时不截短，也不登记回查工具 */

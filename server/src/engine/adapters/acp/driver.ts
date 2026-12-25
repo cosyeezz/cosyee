@@ -93,6 +93,8 @@ export class AcpSession extends Session {
   private temporary?: string;
   private closingRpc?: Promise<void>;
   private cancelCompact?: () => void;
+  /** 进程创建时从宿主捕获的账号代次（收到迟到额度帧时不再重读当前值） */
+  private accountGeneration?: number;
 
   constructor(readonly type: Acp, ctx: DriverContext, cli: Cli, s: DriverStart, emit: Emit, dir: string) {
     super(ctx, cli, s, emit, dir, type);
@@ -113,6 +115,8 @@ export class AcpSession extends Session {
     }
     if (this.type === 'codebuddy') {
       args = await codeBuddyArgs(this.dir, s.resources.tools, text, shaping ? await resultHook(this.dir, this.bridge.pipe) : undefined);
+      const g = await this.ctx.host.call('accountGeneration', {}, { sessionId: s.sessionId }).catch(() => null);
+      this.accountGeneration = typeof g === 'number' && Number.isInteger(g) ? g : undefined;
     } else if (this.type === 'dsh') {
       await mkdir(path.join(s.account.home, 'agents'), { recursive: true, mode: 0o700 });
       args = await patchArgs(s.account.home, this.dir, s.resources.tools, text, compact,
@@ -366,8 +370,9 @@ export class AcpSession extends Session {
   }
 
   private codeUsage() {
+    const generation = this.accountGeneration;
     return new CodeBuddyUsage(this.sid, window => {
-      void this.ctx.host.call('observeQuota', window, { sessionId: this.spec.sessionId }).catch(() => {});
+      void this.ctx.host.call('observeQuota', { window, generation }, { sessionId: this.spec.sessionId }).catch(() => {});
     });
   }
 
