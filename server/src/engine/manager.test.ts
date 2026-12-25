@@ -12,6 +12,7 @@ import { parseAgyUsage, parseCodexUsage } from '../usage.js';
 import { TranscriptStore } from './kit/transcript.js';
 import { SessionEngines } from './sessionEngines.js';
 import type { EngineModel } from './types.js';
+import { setupFault } from './runtime/ready.js';
 import { testDual } from './testing/testDual.js';
 import { fakeMainHost, type FakeMainHost } from './testing/fakeMain.js';
 
@@ -380,6 +381,19 @@ it('Pi validateEngineModels 按目标账号模型校验 effort', async () => {
   await expect(manager.validateEngineModels('pi', [
     { account: 'a', model: 'other', effort: 'none' },
   ])).rejects.toThrow('该账号不支持模型');
+});
+
+it.each(['codex', 'agy', 'pi', 'codebuddy', 'dsh', 'kirocli'] as const)('%s 没选网络时选模型报缺什么，配好后恢复；其他错误不带原文', async engine => {
+  observeModelSources();
+  const load = vi.fn<(...args: unknown[]) => Promise<EngineModel[]>>();
+  Object.assign(manager, { codexModels: load, agyModels: load, piModels: load, acpModels: load });
+  const pick = () => manager.validateEngineModels(engine, [{ account: 'a', model: 'm' }]);
+  load.mockRejectedValueOnce(setupFault('EGRESS_BLOCKED', '请先选择网络', 'network', { type: engine, accountId: 'a' }));
+  await expect(pick()).rejects.toMatchObject({ status: 409, message: '请先选择网络' });
+  load.mockRejectedValueOnce(new Error('upstream https://secret.example'));
+  await expect(pick()).rejects.toMatchObject({ status: 400, message: '该账号不支持模型 m' });
+  load.mockResolvedValueOnce([{ id: 'm', name: 'M' }]);
+  await expect(pick()).resolves.toBeUndefined();
 });
 
 it('Pi 换号校验按目标账号模型元数据校验动态 effort', async () => {

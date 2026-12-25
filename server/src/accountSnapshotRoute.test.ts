@@ -125,6 +125,7 @@ describe('按引擎查询', () => {
       return { id };
     });
     Object.assign(deps.manager, {
+      modelBlocks: new Map(), modelsOrBlock: Manager.prototype['modelsOrBlock'], noteModelBlock: Manager.prototype['noteModelBlock'],
       engineList: Manager.prototype.engineList, engineAccount, codexModels, agyModels: list, piModels: list,
       accountModels: { cliModels: list }, modelLists: new Map(), modelRequests: new Map(),
     });
@@ -142,6 +143,7 @@ describe('按引擎查询', () => {
     const previous = [{ id: 'custom/old', name: 'Old' }];
     const modelLists = new Map([['pi:' + key.id, previous]]);
     Object.assign(deps.manager, {
+      modelBlocks: new Map(), modelsOrBlock: Manager.prototype['modelsOrBlock'], noteModelBlock: Manager.prototype['noteModelBlock'],
       engineList: Manager.prototype.engineList, engineAccount: () => ({ id: key.id }),
       piModels: async () => { throw new PiModelManagementError('自定义接口未返回有效模型'); },
       modelLists, modelRequests: new Map(),

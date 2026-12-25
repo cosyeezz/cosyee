@@ -959,6 +959,8 @@ export class Manager {
   private readonly acpModels: ManagerOptions['acpModels'];
   private readonly engineDefaults: ManagerOptions['engineDefaults'];
   private readonly modelLists = new Map<string, EngineModelInfo[]>();
+  /** 上次取模型时账号缺的配置（没选网络、没登录等），键同 modelLists；取到了或是别的错误就清掉 */
+  private readonly modelBlocks = new Map<string, string>();
   private readonly engines?: SessionEngines;
   private readonly dual: DualApplication;
   readonly capabilities?: CapabilityService;
@@ -4106,6 +4108,8 @@ export class Manager {
       await this.engineList(account.id, false, engine);
       if (this.engineAccount?.(engine, id)?.id !== account.id) throw new HttpError(400, '账号不存在');
       const models = this.modelLists.get(engine + ':' + account.id);
+      const blocked = models?.length ? undefined : this.modelBlocks.get(engine + ':' + account.id);
+      if (blocked) throw new HttpError(409, blocked);
       for (const choice of choices) {
         if (choice.account !== id) continue;
         if (!models?.some(m => m.id === choice.model)) throw new HttpError(400, '该账号不支持模型 ' + choice.model);
@@ -4120,6 +4124,24 @@ export class Manager {
     }
   }
 
+  /** 取模型失败时返回空列表；账号缺配置就记下原因，选模型时才能告诉用户缺什么。其他错误可能带上游原文，不记。 */
+  private async modelsOrBlock(key: string, load: Promise<EngineModelInfo[]> | undefined): Promise<EngineModelInfo[] | undefined> {
+    try {
+      const models = await load;
+      this.modelBlocks.delete(key);
+      return models;
+    } catch (error) {
+      this.noteModelBlock(key, error);
+      return [];
+    }
+  }
+
+  private noteModelBlock(key: string, error: unknown): void {
+    const detail = error instanceof EngineFault ? error.error.detail : undefined;
+    if (detail && typeof detail === 'object' && 'setup' in detail && detail.setup) this.modelBlocks.set(key, (error as EngineFault).message);
+    else this.modelBlocks.delete(key);
+  }
+
   async engineList(account?: string, refresh = false, engine?: EngineId): Promise<EngineListEntry[]> {
     const selected: readonly EngineId[] = engine === undefined ? MAIN_ENGINE_IDS : [engine];
     const acp = (id: AcpEngineId, name: string) => ({ name, caps: mainCaps(id), load: async () => {
@@ -4131,7 +4153,7 @@ export class Manager {
       if ((cached && !refresh) || engine === undefined) return cached ?? [];
       const seq = (this.modelRequests.get(key) ?? 0) + 1;
       this.modelRequests.set(key, seq);
-      const models = await this.acpModels?.(id, row.id, refresh).catch(() => []);
+      const models = await this.modelsOrBlock(key, this.acpModels?.(id, row.id, refresh));
       if (this.engineAccount?.(id, account)?.id !== row.id) return [];
       if (models?.length && this.modelRequests.get(key) === seq) this.modelLists.set(key, models);
       return this.modelLists.get(key) ?? [];
@@ -4152,7 +4174,7 @@ export class Manager {
         if (account && agy?.id !== account) return [];
         if (!agy) return [];
         const key = 'agy:' + agy.id;
-        const models = await this.agyModels?.(agy.id, refresh).catch(() => []);
+        const models = await this.modelsOrBlock(key, this.agyModels?.(agy.id, refresh));
         if (models?.length) this.modelLists.set(key, models);
         return this.modelLists.get(key) ?? [];
       } },
@@ -4164,7 +4186,7 @@ export class Manager {
         if (cached && !refresh) return cached;
         const seq = (this.modelRequests.get(key) ?? 0) + 1;
         this.modelRequests.set(key, seq);
-        const models = await this.codexModels?.(codex.id, refresh).catch(() => []);
+        const models = await this.modelsOrBlock(key, this.codexModels?.(codex.id, refresh));
         if (this.engineAccount?.('codex', account)?.id !== codex.id) return [];
         if (models?.length && this.modelRequests.get(key) === seq) this.modelLists.set(key, models);
         return this.modelLists.get(key) ?? [];
@@ -4176,8 +4198,11 @@ export class Manager {
         const seq = (this.modelRequests.get(key) ?? 0) + 1;
         this.modelRequests.set(key, seq);
         let models: EngineModelInfo[] | undefined;
-        try { models = await this.piModels?.(pi.id, refresh); }
-        catch (error) {
+        try {
+          models = await this.piModels?.(pi.id, refresh);
+          this.modelBlocks.delete(key);
+        } catch (error) {
+          this.noteModelBlock(key, error);
           // 自动同步失败不能把旧目录当作本次刷新成功；保留缓存供普通读取回退。
           const mgmt = error instanceof PiModelManagementError ? error
             : error instanceof Error && error.cause instanceof PiModelManagementError ? error.cause : null;
@@ -8210,7 +8235,7 @@ export class Manager {
         const valid = this.validateHandoffChoice(e, choice, id);
         if (!valid.ok) return valid;
         const key = e + ':' + choice.account;
-        if (loaded.has(key) && !this.modelLists.get(key)?.length) return { ok: false, code: 400, error: '模型不可用' };
+        if (loaded.has(key) && !this.modelLists.get(key)?.length) return { ok: false, code: 400, error: this.modelBlocks.get(key) ?? '模型不可用' };
       }
       return { ok: true };
     };
@@ -8603,7 +8628,7 @@ export class Manager {
       if (error) return { ok: false, error, code: 400 };
       const engine = this.engineIdOf(id);
       if (engine !== 'claude' && !this.modelLists.get(engine + ':' + compact.account)?.length) {
-        return { ok: false, error: '压缩账号模型列表不可用', code: 400 };
+        return { ok: false, error: this.modelBlocks.get(engine + ':' + compact.account) ?? '压缩账号模型列表不可用', code: 400 };
       }
       this.stops!.set(id, { ...rest, onReset: action, onResetCompact: compact });
     } else if (action === 'retry' || action === 'handoff' || action === 'switch') {
