@@ -181,6 +181,7 @@ describe.skipIf(!live)('Kiro CLI 真机冒烟（COSYEE_KIROCLI_LIVE=1）', () =>
     expect(tokenCalls.length).toBeGreaterThan(0);
     expect(tokenCalls.every((c) => c === 'ok:IdC:BuilderId')).toBe(true);
     expect(err).toBeInstanceOf(Error);
+    expect((err as Error).message).toMatch(/^Kiro 账号「Kiro 冒烟」的凭据不可用/);
     expect(ms).toBeLessThan(120_000);
   }, 180_000);
 

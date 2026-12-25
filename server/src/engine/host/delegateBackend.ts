@@ -615,7 +615,12 @@ function formatHms(ms: number): string {
  * aborted/CANCELLED_RE 锚定 → quota → rate_limit → auth → agy 特判 → fatal → transient → 兜底 fatal。
  * 注意 ENGINE_UNAVAILABLE 若原文含「未安装」「当前不可用」「ENOENT」会先命中 FATAL_RE（failure.ts 现有语义）。
  */
-export function normalizeFailureMessage(backend: string, error: FailureInput, now = Date.now()): string {
+export function normalizeFailureMessage(
+  backend: string,
+  error: FailureInput,
+  now = Date.now(),
+  account?: { id?: string; label?: string },
+): string {
   const code = typeof error.code === 'string' ? error.code : '';
   const raw = typeof error.message === 'string' ? error.message.trim() : '';
   const retryAt = typeof error.retryAt === 'number' && Number.isFinite(error.retryAt) && error.retryAt > now
@@ -643,7 +648,28 @@ export function normalizeFailureMessage(backend: string, error: FailureInput, no
     const reset = retryAt !== null ? ` try again in ${seconds} seconds` : '';
     return withSuffix(`429 rate limit${reset}`);
   }
-  if (code === 'AUTH_REQUIRED') return withSuffix('authentication required');
+  if (code === 'AUTH_REQUIRED') {
+    const name = account?.label || account?.id;
+    if (name) {
+      if (backend === 'kirocli') {
+        const detail = raw && raw !== '登录已失效，请重新登录' ? raw : 'Kiro 拒绝了令牌，或连不上 Kiro 服务';
+        return `Kiro 账号「${name}」的凭据不可用（${detail}）：请在左下角账号菜单「管理账号」里检查这个 Kiro 账号和 kiro.rs authentication required`;
+      }
+      if (backend === 'agy') {
+        const msg = account?.id === 'default'
+          ? 'Antigravity 未登录：请在系统终端运行 agy login 完成登录'
+          : `Antigravity 账号「${name}」未登录：请在左下角账号菜单重新登录`;
+        return `${msg} authentication required`;
+      }
+      if (backend === 'codebuddy') {
+        return `CodeBuddy 账号「${name}」未登录：请在左下角账号菜单重新登录 authentication required`;
+      }
+      if (backend === 'dsh') {
+        return `DeepSeek 账号「${name}」未登录或凭据已失效：请在左下角账号菜单重新登录 authentication required`;
+      }
+    }
+    return withSuffix('authentication required');
+  }
   if (code === 'ACCOUNT_UNAVAILABLE') return withSuffix('账号不可用');
   if (code === 'ACCOUNT_NOT_FOUND') return withSuffix('账号不存在');
   if (code === 'ENGINE_UNAVAILABLE') return withSuffix('503 service unavailable');
@@ -657,6 +683,7 @@ export function normalizeFailureMessage(backend: string, error: FailureInput, no
 export interface BackendErrorOptions {
   sessionId?: string;
   accountId?: string;
+  accountLabel?: string;
   replyIsError?: boolean;
   now?: number;
 }
@@ -690,7 +717,10 @@ export function toBackendError(error: unknown, backend: string, options: Backend
     });
   }
   const raw = engineErrorOf(error);
-  const message = normalizeFailureMessage(backend, raw, options.now ?? Date.now());
+  const message = normalizeFailureMessage(backend, raw, options.now ?? Date.now(), {
+    id: options.accountId,
+    label: options.accountLabel,
+  });
   return new BackendError(message, options.sessionId, options.accountId, {
     replyIsError: options.replyIsError === true, setup: setupIssueOf(raw)?.need,
   });
@@ -855,6 +885,9 @@ export class GenericDelegateBackend implements DelegateBackend {
     return generation;
   }
   private readonly accounts = new Map<string, EngineAccountInfo>();
+  private accountLabel(id?: string): string | undefined {
+    return id ? this.accounts.get(id)?.label || undefined : undefined;
+  }
   private readonly modelCache = new Map<string, DelegateModelList>();
   private readonly busy = new Map<string, string | undefined>(); // sessionId → 已知的 accountId
   private readonly closing = new Map<string, Promise<void>>(); // sessionId → 在途 close
@@ -1003,7 +1036,7 @@ export class GenericDelegateBackend implements DelegateBackend {
       this.modelCache.set(targetId ?? '', structuredClone(list));
       return list;
     } catch (error) {
-      throw toBackendError(error, this.id, { accountId: targetId });
+      throw toBackendError(error, this.id, { accountId: targetId, accountLabel: this.accountLabel(targetId) });
     }
   }
 
@@ -1680,7 +1713,7 @@ export class GenericDelegateBackend implements DelegateBackend {
       const sid = info?.sessionId ?? o.sessionId;
       const aid = info?.account.accountId ?? o.accountId ?? o.routeAccountId;
       if (o.signal.aborted || stopped) throw new BackendError('已取消', sid, aid);
-      throw toBackendError(error, this.id, { sessionId: sid, accountId: aid });
+      throw toBackendError(error, this.id, { sessionId: sid, accountId: aid, accountLabel: this.accountLabel(aid) });
     } finally {
       watchdog?.dispose();
       o.signal.removeEventListener('abort', onAbort);
@@ -1726,7 +1759,7 @@ export class GenericDelegateBackend implements DelegateBackend {
     if (turn.outcome === 'error') {
       if (o.signal.aborted || isStopped()) throw new BackendError('已取消', sid, aid);
       const original = turn.error?.message ?? '';
-      const error = toBackendError(turn.error, this.id, { sessionId: sid, accountId: aid });
+      const error = toBackendError(turn.error, this.id, { sessionId: sid, accountId: aid, accountLabel: this.accountLabel(aid) });
       const seen = translator.seenText;
       const replyIsError = toolCalls === 0 && (
         !seen.trim()

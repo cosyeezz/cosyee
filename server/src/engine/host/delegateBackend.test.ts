@@ -8,8 +8,11 @@ import { BackendError } from '../../delegate/backend.js';
 import { ClaudeBackend } from '../../delegate/claudeBackend.js';
 import { classifyFailure } from '../../delegate/failure.js';
 import type { SyncedMcp } from '../../delegate/mcpSync.js';
-import type { EngineAdapter } from '../contract.js';
+import { fault, type EngineAdapter } from '../contract.js';
 import type { ConformanceFixture, ScriptStep } from '../conformance/fixture.js';
+import { FakeCli } from '../adapters/acp/fake.js';
+import { createKiroCliAdapter } from '../adapters/kirocli/index.js';
+import { createHostTestRegistry } from '../runtime/testing.js';
 import { createMockFixture } from '../testing/mock-engine.js';
 import { createKit } from './oneshotTestKit.js';
 import {
@@ -926,5 +929,108 @@ describe('独立 Claude 账号：委派拦截与模型钩子', () => {
     expect(cliModelList).toHaveBeenCalledWith('iso1', true);
     expect(Array.isArray(list.models)).toBe(true);
     expect(kit.starts).toHaveLength(0);
+  });
+
+  it('Kiro 令牌被服务端拒绝与宿主取令牌失败：报错均带账号备注名并归类为 auth', async () => {
+    const f = new FakeCli('kirocli');
+    cleanups.push(() => f.cleanup());
+    let failHostToken = false;
+    const tokenCalls: string[] = [];
+    const adapter = createKiroCliAdapter({
+      ...f.options,
+      accounts: async () => [
+        { id: 'kiro-smoke', label: 'Kiro 冒烟', home: f.home, isDefault: true, state: 'ready' },
+      ],
+      instances: {
+        async forAccount() {
+          return {
+            url: 'local',
+            credentialId: 1,
+            async quota() { return []; },
+            async apiKey() { return null; },
+            async accessToken() {
+              tokenCalls.push(failHostToken ? 'fail' : 'ok');
+              if (failHostToken) throw fault('AUTH_REQUIRED', 'Kiro 登录已过期或凭据不可用');
+              return {
+                accessToken: 'FAKE-ACCESS-TOKEN',
+                expiresAt: new Date(Date.now() + 3_600_000).toISOString(),
+                authMethod: 'IdC' as const,
+                provider: 'BuilderId',
+              };
+            },
+          };
+        },
+      },
+    });
+    const registry = createHostTestRegistry([adapter], {
+      machine: 'local',
+      workRoot: f.root,
+      spawn: f.ctx.spawn,
+      skills: [],
+      mcp: [],
+    });
+    cleanups.push(() => registry.dispose());
+    const backend = await createDelegateBackend(registry, 'kirocli');
+
+    // 1. 宿主返回假令牌后，kiro-cli 调远端被服务端拒绝（AccessDeniedException）
+    f.intercept = (m, child) => {
+      if (m.method !== 'session/prompt') return false;
+      const reqId = 9001;
+      child.send({ jsonrpc: '2.0', id: reqId, method: '_kiro/auth/getAccessToken', params: {} });
+      void waitFor(() => child.input.some(msg => msg.id === reqId && !msg.method)).then(() => {
+        child.send({ jsonrpc: '2.0', id: m.id, error: { code: -32000, message: 'AccessDeniedException: invalid token' } });
+      });
+      return true;
+    };
+    const rejected = await captureError(backend.run({
+      cwd: f.root,
+      prompt: 'hi',
+      signal: signal(),
+    }));
+    expect(tokenCalls).toEqual(['ok']);
+    expect(rejected).toBeInstanceOf(BackendError);
+    expect((rejected as BackendError).accountId).toBe('kiro-smoke');
+    expect((rejected as BackendError).message).toMatch(/^Kiro 账号「Kiro 冒烟」的凭据不可用（Kiro 拒绝了令牌，或连不上 Kiro 服务）：请在左下角账号菜单「管理账号」里检查这个 Kiro 账号和 kiro\.rs/);
+    expect(classifyFailure({ backend: 'kirocli', message: (rejected as BackendError).message }).kind).toBe('auth');
+
+    // 2. 宿主取令牌失败（host/kiro.ts 抛 AUTH_REQUIRED）
+    failHostToken = true;
+    f.intercept = (m, child) => {
+      if (m.method !== 'session/prompt') return false;
+      const reqId = 9002;
+      child.send({ jsonrpc: '2.0', id: reqId, method: '_kiro/auth/getAccessToken', params: {} });
+      void waitFor(() => child.input.some(msg => msg.id === reqId && !msg.method)).then(() => {
+        const reply = child.input.find(msg => msg.id === reqId && !msg.method);
+        child.send({
+          jsonrpc: '2.0',
+          id: m.id,
+          error: { code: -32000, message: `authentication required: ${String(reply?.error?.message ?? '')}` },
+        });
+      });
+      return true;
+    };
+    const hostFailed = await captureError(backend.run({
+      cwd: f.root,
+      prompt: 'hi',
+      signal: signal(),
+    }));
+    expect(tokenCalls).toEqual(['ok', 'fail']);
+    expect(hostFailed).toBeInstanceOf(BackendError);
+    expect((hostFailed as BackendError).accountId).toBe('kiro-smoke');
+    expect((hostFailed as BackendError).message).toMatch(/^Kiro 账号「Kiro 冒烟」的凭据不可用/);
+    expect(classifyFailure({ backend: 'kirocli', message: (hostFailed as BackendError).message }).kind).toBe('auth');
+
+    // 3. 其他 ACP 后端（agy / codebuddy / dsh）AUTH_REQUIRED 同样保留账号备注名且归类为 auth
+    const agyMsg = normalizeFailureMessage('agy', { code: 'AUTH_REQUIRED', message: '登录已失效，请重新登录' }, Date.now(), { id: 'a1', label: '工作号' });
+    expect(agyMsg).toMatch(/^Antigravity 账号「工作号」未登录/);
+    expect(classifyFailure({ backend: 'agy', message: agyMsg }).kind).toBe('auth');
+
+    const cbMsg = normalizeFailureMessage('codebuddy', { code: 'AUTH_REQUIRED', message: '登录已失效，请重新登录' }, Date.now(), { id: 'c1', label: 'CB号' });
+    expect(cbMsg).toMatch(/^CodeBuddy 账号「CB号」未登录/);
+    expect(classifyFailure({ backend: 'codebuddy', message: cbMsg }).kind).toBe('auth');
+
+    const dshMsg = normalizeFailureMessage('dsh', { code: 'AUTH_REQUIRED', message: '登录已失效，请重新登录' }, Date.now(), { id: 'd1', label: 'DS号' });
+    expect(dshMsg).toMatch(/^DeepSeek 账号「DS号」未登录或凭据已失效/);
+    expect(classifyFailure({ backend: 'dsh', message: dshMsg }).kind).toBe('auth');
   });
 });
