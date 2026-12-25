@@ -55,9 +55,7 @@ import type { RunnerTimings } from './claude/runnerTypes.js';
 import { isEngineId, SessionEngines } from './engine/sessionEngines.js';
 import { isAcpEngine, type EngineId } from './engine/types.js';
 import { cachedMappedDelegateModels } from './delegate/parse/claude.js';
-import { setCodeBuddyQuotaSink } from './delegate/codebuddyAcp.js';
 import { CodeBuddyCli } from './delegate/codebuddyCli.js';
-import { setKiroCliAuth } from './delegate/kirocliAcp.js';
 import { KiroCli } from './delegate/kirocliCli.js';
 import { KirocliAccountSource } from './accounts/kirocli-env.js';
 import { KiroTokenSource } from './kiro/accessToken.js';
@@ -587,7 +585,6 @@ async function assembleServer(
     accountDir: id => kiroTarget(id)?.dir ?? null,
     generation: id => kiroTarget(id)?.generation,
   });
-  setKiroCliAuth(kiroTokens);
   const kirocliCli = new KiroCli({
     pool: engineCliPool(() => engineRuntime(), 'kirocli'),
     guestVersion: () => vmMode ? KIRO_GUEST_INSTALL.version : null,
@@ -1147,7 +1144,21 @@ async function assembleServer(
         accounts: agyAccounts, watch: watchAdapter('agy'), guest: guests?.agyGuest,
         onProcReady: (id, pid) => void agyAccounts?.refreshFromLiveProc(id, pid, { retry: true }),
       } : undefined,
-      codebuddy: codebuddyAccounts ? { accounts: codebuddyAccounts, watch: watchAdapter('codebuddy') } : undefined,
+      codebuddy: codebuddyAccounts ? (() => {
+        const cb = codebuddyAccounts;
+        return {
+          accounts: {
+            list: (opts) => cb.list(opts),
+            accountFor: (id) => cb.accountFor(id),
+            noteQuota: (id, q, generation) => {
+              if (!accountsOpen()) return;
+              recordCodeBuddyQuotaSnapshot(id, q);
+              cb.noteQuota(id, q, generation);
+            },
+          },
+          watch: watchAdapter('codebuddy'),
+        };
+      })() : undefined,
       dsh: dshAccounts ? { accounts: dshAccounts, watch: watchAdapter('dsh') } : undefined,
       kirocli: kiro ? {
         listKiroAccounts: () => accountsOpen() ? accounts?.listKiroAccounts() ?? [] : [],
@@ -2147,16 +2158,6 @@ async function assembleServer(
     match: (c) => !!c.codebuddy,
     list: async () => (codebuddyGateway?.modelList() ?? []).map((m) => m.id),
     restore: (id) => accounts!.replaceModelMap(id, DEFAULT_CODEBUDDY_MODEL_MAP),
-  });
-  setCodeBuddyQuotaSink((id, q, generation) => {
-    if (!accountsOpen()) return;
-    // 原始帧仍记历史，只有进程创建时携带的代次可以更新当前额度。
-    recordCodeBuddyQuotaSnapshot(id, q);
-    if (generation === undefined || !codebuddyAccounts || codebuddyAccounts.isLoggingIn(id)) return;
-    const row = accountDb.get({ family: 'codebuddy', id });
-    if (row && row.generation === generation && row.removedAt === null && !row.disabled && !row.hiddenIdentity) {
-      codebuddyAccounts.noteQuota(id, q, generation);
-    }
   });
   checkin = new CheckinService({
     balanceGeneration: id => {
@@ -3192,7 +3193,6 @@ async function assembleServer(
       for (const provider of modelLists.values()) provider.stop();
       const probesClosed = modelProbes.stop();
       setClaudeRateLimitListener(null);
-      setCodeBuddyQuotaSink(null);
       unsubQuota();
       await scheduler.shutdown({ timeoutMs: 3000 });
       scheduleService.close();
@@ -3251,7 +3251,6 @@ async function assembleServer(
       codebuddyAccounts?.dispose();
       codebuddyCli.dispose();
       kirocliCli.dispose();
-      setKiroCliAuth(null);
       dshAccounts?.dispose();
       dshCli.dispose();
       piAccounts?.dispose();

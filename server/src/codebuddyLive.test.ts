@@ -10,7 +10,6 @@ import { CodeBuddyAccounts } from './accounts/codebuddy.js';
 import { CodexAccounts } from './accounts/codex.js';
 import { Accounts } from './accounts/index.js';
 import type { DelegateBackend } from './delegate/backend.js';
-import { setCodeBuddyQuotaSink } from './delegate/codebuddyAcp.js';
 import { createAppTools } from './engine/host/appTools.js';
 import { createLocalDualRuntime, type LocalDualRuntime } from './engine/host/assemble.js';
 import { bindLocalDelegates, holdLocalDelegates } from './engine/host/bindLocalDelegates.js';
@@ -43,10 +42,11 @@ describe.skipIf(!live)('CodeBuddy 真机冒烟（COSYEE_CODEBUDDY_LIVE=1）', ()
     acc = new CodeBuddyAccounts({ store });
     const l = await acc.startLogin({ method: 'importLocal' });
     accountId = l.accountId!;
-    setCodeBuddyQuotaSink((id, q) => {
+    const origNoteQuota = acc.noteQuota.bind(acc);
+    acc.noteQuota = (id, q, generation) => {
       quotas.push(q);
-      acc.noteQuota(id, q);
-    });
+      origNoteQuota(id, q, generation);
+    };
     runtime = createLocalDualRuntime({
       accounts: claudeAccounts,
       codexAccounts,
@@ -60,7 +60,6 @@ describe.skipIf(!live)('CodeBuddy 真机冒烟（COSYEE_CODEBUDDY_LIVE=1）', ()
   }, 60_000);
 
   afterAll(async () => {
-    setCodeBuddyQuotaSink(null);
     unbind?.();
     await runtime?.dispose();
     acc?.dispose();
