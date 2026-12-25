@@ -168,6 +168,25 @@ it('CodeBuddy 只认本命令的内部完成或用量下降，发送前的通知
   expect(compactions().at(-1)).toMatchObject({ operationId: 'stale', data: { phase: 'failed', afterTokens: null } });
 });
 
+it('CodeBuddy 压缩期间用量大于压缩前时仍报完成但不当作 afterTokens，且无 focus 时发纯净 /compact', async () => {
+  const { f, session, c, auto, compactions, method, success } = await setup('codebuddy');
+  auto();
+  f.intercept = m => {
+    if (m.method !== method) return false;
+    c.update(code);
+    c.update(usage(900_000));
+    c.reply(m, success);
+    return true;
+  };
+  await session.compact!({ operationId: 'bigger' });
+  const req = c.input.find(m => m.method === method);
+  expect(req?.params.prompt).toEqual([{ type: 'text', text: '/compact' }]);
+  expect(compactions().at(-1)).toMatchObject({
+    operationId: 'bigger',
+    data: { phase: 'done', trigger: 'manual', beforeTokens: 80_000, afterTokens: null },
+  });
+});
+
 it('dsh 校验不发命令，临时写者不吃旧进程回执，失败后新进程可再次压缩', async () => {
   const { f, session, c, auto, compactions } = await setup('dsh');
   await expect(session.compact!({ operationId: 'small' })).rejects.toMatchObject({ code: 'INVALID_ARGUMENT' });

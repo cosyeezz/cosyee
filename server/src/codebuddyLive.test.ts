@@ -1,5 +1,5 @@
 // CodeBuddy 真机冒烟（COSYEE_CODEBUDDY_LIVE=1 才跑）：在临时账号目录里复制本机登录（只读本机凭据，不改动它），
-// 用免费模型 hy4flash-free 跑真实委派：流式回答 + 用量、只读拦截写文件、可写能写、续接保留上下文、取消。
+// 通过新引擎用免费模型 hy4flash-free 跑真实委派：流式回答 + 用量、只读拦截写文件、可写能写、续接保留上下文、取消。
 // 绝不对本机 home 调 authenticate（会把本机登出）。
 import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
@@ -7,8 +7,13 @@ import os from 'node:os';
 import path from 'node:path';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { CodeBuddyAccounts } from './accounts/codebuddy.js';
-import { AcpPool } from './delegate/acpPool.js';
-import { CodeBuddyBackend, codebuddyAcpFlavor, setCodeBuddyQuotaSink } from './delegate/codebuddyAcp.js';
+import { CodexAccounts } from './accounts/codex.js';
+import { Accounts } from './accounts/index.js';
+import type { DelegateBackend } from './delegate/backend.js';
+import { setCodeBuddyQuotaSink } from './delegate/codebuddyAcp.js';
+import { createAppTools } from './engine/host/appTools.js';
+import { createLocalDualRuntime, type LocalDualRuntime } from './engine/host/assemble.js';
+import { bindLocalDelegates, holdLocalDelegates } from './engine/host/bindLocalDelegates.js';
 import { StateStore } from './workspaces.js';
 
 const live = process.env.COSYEE_CODEBUDDY_LIVE === '1';
@@ -16,9 +21,13 @@ const MODEL = process.env.COSYEE_CODEBUDDY_LIVE_MODEL || 'hy4flash-free';
 
 describe.skipIf(!live)('CodeBuddy 真机冒烟（COSYEE_CODEBUDDY_LIVE=1）', () => {
   let tmp = '';
+  let store: StateStore;
+  let claudeAccounts: Accounts;
+  let codexAccounts: CodexAccounts;
   let acc: CodeBuddyAccounts;
-  let pool: AcpPool;
-  let be: CodeBuddyBackend;
+  let runtime: LocalDualRuntime;
+  let unbind: (() => void) | null = null;
+  let be: DelegateBackend;
   let accountId = '';
   const quotas: unknown[] = [];
   const savedRoot = process.env.COSYEE_CODEBUDDY_ACCOUNTS_DIR;
@@ -26,7 +35,11 @@ describe.skipIf(!live)('CodeBuddy 真机冒烟（COSYEE_CODEBUDDY_LIVE=1）', ()
   beforeAll(async () => {
     tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'cosyee-codebuddy-live-'));
     process.env.COSYEE_CODEBUDDY_ACCOUNTS_DIR = path.join(tmp, 'accs');
-    const store = new StateStore(path.join(tmp, 'state.json'));
+    store = new StateStore(path.join(tmp, 'state.json'));
+    claudeAccounts = new Accounts({ store, running: () => 0, stop: async () => {}, onChanged: () => {} });
+    claudeAccounts.init();
+    codexAccounts = new CodexAccounts({ store, resolveCodex: () => null });
+    codexAccounts.init();
     acc = new CodeBuddyAccounts({ store });
     const l = await acc.startLogin({ method: 'importLocal' });
     accountId = l.accountId!;
@@ -34,22 +47,26 @@ describe.skipIf(!live)('CodeBuddy 真机冒烟（COSYEE_CODEBUDDY_LIVE=1）', ()
       quotas.push(q);
       acc.noteQuota(id, q);
     });
-    pool = new AcpPool({ flavor: codebuddyAcpFlavor, activeAccountId: () => acc.activeId() ?? '' });
-    be = new CodeBuddyBackend({
-      pool,
-      accounts: {
-        activeAccount: () => acc.activeAccount(),
-        accountFor: (id) => acc.accountFor(id),
-        isLoggedIn: () => acc.activeLoggedIn(),
-        isAccountLoggedIn: (id) => acc.loggedIn(id),
-      },
+    runtime = createLocalDualRuntime({
+      accounts: claudeAccounts,
+      codexAccounts,
+      createAppTools,
+      database: path.join(tmp, 'engine.sqlite'),
+      codebuddy: { accounts: acc },
     });
+    const table = holdLocalDelegates({}, 'init');
+    unbind = await bindLocalDelegates(runtime.registry, table);
+    be = table.codebuddy;
   }, 60_000);
 
-  afterAll(() => {
+  afterAll(async () => {
     setCodeBuddyQuotaSink(null);
-    pool?.dispose(true);
+    unbind?.();
+    await runtime?.dispose();
     acc?.dispose();
+    claudeAccounts?.dispose();
+    codexAccounts?.dispose();
+    store?.closeAccounts();
     if (savedRoot === undefined) delete process.env.COSYEE_CODEBUDDY_ACCOUNTS_DIR;
     else process.env.COSYEE_CODEBUDDY_ACCOUNTS_DIR = savedRoot;
     try {
@@ -69,10 +86,10 @@ describe.skipIf(!live)('CodeBuddy 真机冒烟（COSYEE_CODEBUDDY_LIVE=1）', ()
     const entry = acc.list().list[0]!;
     console.log('LIVE account', JSON.stringify({ plan: entry.plan, hasNick: !!entry.nickname, loggedIn: entry.loggedIn }));
     expect(entry.loggedIn).toBe(true);
-    expect(be.availability()).toEqual({ ok: true });
+    expect(be.availability?.()).toEqual({ ok: true });
 
     const dir = newDir();
-    const ml = await be.models({ cwd: dir });
+    const ml = await be.models!({ cwd: dir });
     console.log('LIVE models', ml.models.map((m) => m.value).join(','));
     expect(ml.models.some((m) => m.value === MODEL)).toBe(true);
 

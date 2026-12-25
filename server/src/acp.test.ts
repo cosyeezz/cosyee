@@ -32,7 +32,6 @@ import { agyModelNotReady, agyModelNotReadyPrefix, agyQuotaError, agyUpstreamErr
 import { BackendError } from './delegate/backend.js';
 import { AcpTranslatePools } from './translate/acpRunner.js';
 import type { TranslateRun } from './translate/engine.js';
-import { CodeBuddyBackend, codebuddyAcpFlavor } from './delegate/codebuddyAcp.js';
 
 type Json = Record<string, any>;
 type Reply = { result: Json } | { error: Json } | 'none' | undefined;
@@ -2446,63 +2445,5 @@ describe('AcpBackend.compact（宿主按需压缩）', () => {
     ac.abort();
     await expect(compactP).rejects.toThrow('已取消');
     expect(pool.stats()).toEqual({ processes: 1, sessions: 1, busy: 0 });
-  });
-
-  it('CodeBuddy：发 /compact，识别完成标记与 usage_update 返回 before/after；轮内错误返回 ok:false', async () => {
-    let failNext = false;
-    let bigAfter = false;
-    const { pool, children } = h({ flavor: codebuddyAcpFlavor }, (m, c) => {
-      if (m.method !== 'session/prompt') return undefined;
-      const text = m.params.prompt?.[0]?.text;
-      if (text === '/compact') {
-        if (failNext) {
-          return { error: { code: -32603, message: 'history_changed' } };
-        }
-        c.update(m.params.sessionId, {
-          sessionUpdate: 'agent_message_chunk',
-          content: { type: 'text', text: '' },
-          _meta: { 'codebuddy.ai/isCompactInternal': true, compactType: 'user-command' },
-        });
-        c.update(m.params.sessionId, { sessionUpdate: 'usage_update', used: bigAfter ? 900_000 : 40_017, size: 200_000 });
-        return { result: { stopReason: 'end_turn' } };
-      }
-      c.update(m.params.sessionId, { sessionUpdate: 'usage_update', used: 59_464, size: 200_000 });
-      return { result: { stopReason: 'end_turn' } };
-    });
-    const backend = new CodeBuddyBackend({ pool, binPath: 'codebuddy' });
-
-    const runRes = await backend.run({ cwd: process.cwd(), prompt: 'hello', systemPrompt: 'SYS', signal: new AbortController().signal });
-    const res = await backend.compact!({
-      cwd: process.cwd(),
-      sessionId: runRes.sessionId,
-      accountId: 'default',
-      signal: new AbortController().signal,
-    });
-    expect(res).toEqual({ ok: true, before: 59_464, after: 40_017 });
-    // 确认发出去的正文是纯净的 /compact，没有被加系统提示词前缀
-    const compactPrompt = children[0]!.prompts.at(-1)!;
-    expect(compactPrompt.params.prompt).toEqual([{ type: 'text', text: '/compact' }]);
-
-    // 压缩期间报的用量比压缩前还大（摘要请求本身的用量）：有完成标记仍 ok，但不当作 after 展示
-    bigAfter = true;
-    const bigRes = await backend.compact!({
-      cwd: process.cwd(),
-      sessionId: runRes.sessionId,
-      accountId: 'default',
-      signal: new AbortController().signal,
-    });
-    expect(bigRes.ok).toBe(true);
-    expect(bigRes.before).toBeDefined();
-    expect(bigRes.after).toBeUndefined();
-
-    failNext = true;
-    const errRes = await backend.compact!({
-      cwd: process.cwd(),
-      sessionId: runRes.sessionId,
-      accountId: 'default',
-      signal: new AbortController().signal,
-    });
-    expect(errRes.ok).toBe(false);
-    expect(errRes.detail).toContain('history_changed');
   });
 });

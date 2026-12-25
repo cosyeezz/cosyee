@@ -1,4 +1,4 @@
-// CodeBuddy Code（codebuddy --acp）的 ACP flavor 与 CodeBuddyBackend。
+// CodeBuddy Code（codebuddy --acp）的 ACP flavor。
 //
 // 实测（2.187.0，2026-11-28）要点：
 // - 启动：npm 包入口是 node 脚本，用 node 直接跑（codebuddySpawnSpec）；参数只有 --acp。
@@ -19,8 +19,8 @@
 import { DELEGATE_EFFORTS, type DelegateEffort, type DelegateModel } from '@cosyee/shared';
 import { codebuddyAccountEnv, ensureCodeBuddySettings } from '../accounts/codebuddy-env.js';
 import type { Json } from '../transcript.js';
-import { AcpBackend, AcpPool, type AcpCompactContext, type AcpFlavor, defaultPermissionResult } from './acpPool.js';
-import { type AcpAccountRef, type AcpAccountSource } from './parse/acp.js';
+import { type AcpCompactContext, type AcpFlavor, defaultPermissionResult } from './acpPool.js';
+import { type AcpAccountRef } from './parse/acp.js';
 import type { BackendCompactResult } from './backend.js';
 import { codebuddySpawnSpec, resolveCodeBuddy } from './codebuddy.js';
 import { type CodeBuddyQuota, CodeBuddyUsageAdapter } from './usage/codebuddyUsage.js';
@@ -277,35 +277,3 @@ export const codebuddyAcpFlavor: AcpFlavor = {
     }
   },
 };
-
-let shared: AcpPool | null = null;
-
-/** 服务端共享的 CodeBuddy AcpPool 单例；首次创建时注册退出钩子 */
-export function sharedCodeBuddyPool(): AcpPool {
-  if (!shared) {
-    const pool = new AcpPool({ flavor: codebuddyAcpFlavor });
-    process.once('exit', () => pool.dispose(true));
-    shared = pool;
-  }
-  return shared;
-}
-
-export interface CodeBuddyBackendOptions {
-  pool?: AcpPool;
-  /** 测试用：固定 CLI 路径（null = 不可用）；不传则每次按需解析 */
-  binPath?: string | null;
-  resolve?: () => string | null;
-  accounts?: AcpAccountSource;
-}
-
-export class CodeBuddyBackend extends AcpBackend {
-  constructor(opts: CodeBuddyBackendOptions = {}) {
-    super({
-      flavor: codebuddyAcpFlavor,
-      pool: opts.pool ?? sharedCodeBuddyPool(),
-      binPath: opts.binPath,
-      resolve: opts.resolve,
-      accounts: opts.accounts,
-    });
-  }
-}

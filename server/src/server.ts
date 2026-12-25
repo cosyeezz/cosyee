@@ -57,7 +57,7 @@ import { isAcpEngine, type EngineId } from './engine/types.js';
 import { AcpPool, AgyBackend } from './delegate/acp.js';
 import { ClaudeBackend } from './delegate/claudeBackend.js';
 import { cachedMappedDelegateModels } from './delegate/parse/claude.js';
-import { CodeBuddyBackend, codebuddyAcpFlavor, setCodeBuddyQuotaSink } from './delegate/codebuddyAcp.js';
+import { setCodeBuddyQuotaSink } from './delegate/codebuddyAcp.js';
 import { CodeBuddyCli } from './delegate/codebuddyCli.js';
 import { setKiroCliAuth } from './delegate/kirocliAcp.js';
 import { KiroCli } from './delegate/kirocliCli.js';
@@ -535,7 +535,6 @@ async function assembleServer(
     return () => accountsOpen() && !!current && current();
   };
   const agyGeneration = (id: string) => executionGeneration('agy', id);
-  const codebuddyGeneration = (id: string) => executionGeneration('codebuddy', id);
   const codexGeneration = (id: string) => executionGeneration('codex', id);
   const acpPool = new AcpPool({
     executionGeneration: agyGeneration,
@@ -613,30 +612,11 @@ async function assembleServer(
     onChanged: () => { syncCodexProtocol?.(); notifyCodexChanged(); },
   });
   codexCli.prefetchVersion();
-  const codebuddyPool = new AcpPool({
-    flavor: codebuddyAcpFlavor,
-    executionGeneration: codebuddyGeneration,
-    modelGeneration: codebuddyGeneration,
-    captureAccount: id => captureExecution('codebuddy', id),
-    activeAccountId: () => codebuddyAccounts?.activeId() ?? '',
-    heldAccountIds: () => heldAccountsFor('codebuddy'),
-  });
-  const onExitCodeBuddyPool = () => codebuddyPool.dispose(true);
-  process.once('exit', onExitCodeBuddyPool);
   let notifyCodeBuddyChanged: () => void = () => {};
   const codebuddyCli = new CodeBuddyCli({
-    pool: codebuddyPool,
+    pool: engineCliPool(() => engineRuntime(), 'codebuddy'),
     onUpdated: () => notifyCodeBuddyChanged(),
     onChanged: () => { syncCli?.('codebuddy'); notifyCodeBuddyChanged(); },
-  });
-  const codebuddyBackend = new CodeBuddyBackend({
-    pool: codebuddyPool,
-    accounts: {
-      activeAccount: () => codebuddyAccounts?.activeAccount() ?? null,
-      accountFor: (id) => codebuddyAccounts?.accountFor(id) ?? null,
-      isLoggedIn: () => codebuddyAccounts?.activeLoggedIn() ?? null,
-      isAccountLoggedIn: (id) => codebuddyAccounts?.loggedIn(id) ?? null,
-    },
   });
   let notifyDshChanged: () => void = () => {};
   // 复用 DshCli 在组件探测/更新时已有的 Node 校验，不为账号展示另跑 node --version。
@@ -1952,7 +1932,7 @@ async function assembleServer(
   };
   // 常驻占用以 Manager 的实际 runner（含替换中未退出的进程）为准。
   const acpPools = {
-    agy: [acpPool], codebuddy: [codebuddyPool],
+    agy: [acpPool],
   };
   const codexPools = [codexPool];
   const dualRunning = (type: string, id?: string) => dual.opened?.running(type, id) ?? 0;
@@ -1980,8 +1960,8 @@ async function assembleServer(
     const main = mainCount(family, id);
     if (family === 'pi') return main + (piAccounts?.running(id) ?? 0) + dualBusy('pi', id);
     if (family === 'codex') return codexPools.reduce((n, pool) => n + pool.runningCount(id), main) + dualBusy('codex', id);
-    if (family === 'claude' || family === 'dsh') return main + familyDelegates(family, id);
-    return acpPools[family].reduce((n, pool) => n + pool.runningCount(id),
+    if (family !== 'agy') return main + familyDelegates(family, id);
+    return acpPools.agy.reduce((n, pool) => n + pool.runningCount(id),
       main + familyDelegates(family, id));
   };
   // 经理自己核对登录、测试和 operation 租约（含自身登录豁免）。这里只看外部进程。
@@ -1991,8 +1971,8 @@ async function assembleServer(
     if (dualRunning(family, id) > 0 || (family === 'claude' && dualRunning('kirocli', id) > 0)) return true;
     if (family === 'pi') return !!piAccounts?.running(id);
     if (family === 'codex') return codexPools.some(pool => pool.stats(id).processes > 0);
-    if (family === 'claude' || family === 'dsh') return familyDelegates(family, id) > 0;
-    return acpPools[family].some(pool => pool.runningCount(id) > 0 || pool.hasAccountProcess(id))
+    if (family !== 'agy') return familyDelegates(family, id) > 0;
+    return acpPools.agy.some(pool => pool.runningCount(id) > 0 || pool.hasAccountProcess(id))
       || familyDelegates(family, id) > 0;
   };
   const externalOccupancy = (family: AccountFamily) => ({ occupied: (id: string) => occupied({ family, id }) });
@@ -2235,10 +2215,9 @@ async function assembleServer(
     loginBlocked: loginBlocked('codebuddy'),
     running: (id) => running({ family: 'codebuddy', id }),
     ...externalOccupancy('codebuddy'),
-    stopAccount: (id, force) => dualStop('codebuddy', id, force) && acpPools.codebuddy.every(pool => pool.stopAccount(id, force)),
+    stopAccount: (id, force) => dualStop('codebuddy', id, force),
     resetAccount: (id) => {
       dual.opened?.reset('codebuddy', id);
-      acpPools.codebuddy.forEach(pool => pool.resetAccount(id));
     },
     onChanged: () => { notifyProjection?.(['codebuddy']); notifyCodeBuddyChanged(); },
     creditsOf: (id) => checkin?.getBalanceSnapshot(id) ?? null,
@@ -2719,13 +2698,13 @@ async function assembleServer(
   // 仅退役目标后端的已有进程，忙任务完成后再退出。
   const retireBackend = (id: DelegateBackendId) => {
     dual.opened?.retire(id);
-    if (id === 'pi' || id === 'kirocli' || id === 'dsh') return;
+    if (id === 'pi' || id === 'kirocli' || id === 'dsh' || id === 'codebuddy') return;
     if (id === 'claude') return claudeBackend.retireAll();
     if (id === 'codex') {
       for (const pool of codexPools) pool.retireAll();
       return;
     }
-    ({ agy: acpPool, codebuddy: codebuddyPool })[id].retireAll();
+    acpPool.retireAll();
   };
   const unsubscribeBackendProxy = onProxyRuntimeChange((next, prev) => {
     for (const id of new Set([...next.directBackends, ...prev.directBackends])) {
@@ -3395,8 +3374,6 @@ async function assembleServer(
       acpPool.dispose();
       process.off('exit', onExitCodexPool);
       const codexClosed = codexPool.close();
-      process.off('exit', onExitCodeBuddyPool);
-      codebuddyPool.dispose();
       translate.dispose();
       let closeTimer: NodeJS.Timeout | undefined;
       try {
