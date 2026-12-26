@@ -899,53 +899,68 @@ export function createAccountFacade(deps: AccountFacadeDeps): AccountFacade {
           });
 
         if (candidates.length > 0) {
+          // 恢复旧登录路上统一核对闭包：每次 await 后同时核对原账号和候选账号，任一变化即拒绝，不检查目录也不转新登录
+          const recheckOriginAndCandidates = (
+            targetCandidates: readonly AccountRecord[] = candidates,
+          ): { snap: ReturnType<AccountDatabase['snapshot']>; row: AccountRecord } => {
+            const freshOrigin = requireTransitionOk({
+              key: originKey,
+              role: 'active',
+              expectedPlace: currentPlace,
+              expectedIdentity: initialOrigin.row.identityHash,
+              expectedKind: resolvedKind,
+              requireMovableDefault: true,
+              checkOccupancy: true,
+              excludeLockOwner: lockOwnerId,
+            });
+            for (const cand of targetCandidates) {
+              requireTransitionOk({
+                key: { family: cand.family, id: cand.id },
+                role: 'restorable',
+                expectedPlace: targetRoute.place,
+                expectedIdentity: freshOrigin.row.identityHash ?? initialOrigin.row.identityHash,
+                expectedKind: resolvedKind,
+                checkOccupancy: false,
+                excludeLockOwner: lockOwnerId,
+              });
+            }
+            latestOriginRow = freshOrigin.row;
+            return freshOrigin;
+          };
+
           let lease: VmLease | null = null;
           let skipRestoreForVmInstall = false;
-          if (targetRoute.place === 'vm') {
-            try {
-              const acquired = await deps.vmLifecycle.acquire(
-                { kind: 'login', id: `relocate_inspect_${randomUUID().slice(0, 8)}` },
-                { start: true, signal: disposeAbort.signal },
-              );
-              if (disposed) {
-                try { acquired.release(); } catch { /* 幂等 */ }
-                assertNotDisposed();
+          try {
+            if (targetRoute.place === 'vm') {
+              try {
+                const acquired = await deps.vmLifecycle.acquire(
+                  { kind: 'login', id: `relocate_inspect_${randomUUID().slice(0, 8)}` },
+                  { start: true, signal: disposeAbort.signal },
+                );
+                if (disposed) {
+                  try { acquired.release(); } catch { /* 幂等 */ }
+                  assertNotDisposed();
+                }
+                lease = acquired;
+                activeRelocateLeases.add(acquired);
+              } catch (err) {
+                if (disposed) assertNotDisposed();
+                if (isInstallRequiredError(err)) {
+                  // 虚拟机尚未安装：交给登录流程处理 need-vm → installing
+                  skipRestoreForVmInstall = true;
+                } else {
+                  throw err;
+                }
               }
-              lease = acquired;
-              activeRelocateLeases.add(acquired);
-            } catch (err) {
-              if (disposed) assertNotDisposed();
-              if (isInstallRequiredError(err)) {
-                // 虚拟机尚未安装：交给登录流程处理 need-vm → installing
-                skipRestoreForVmInstall = true;
-              } else {
-                throw err;
-              }
+              recheckOriginAndCandidates();
             }
-          }
 
-          let inspectedAsync = false;
-          if (!skipRestoreForVmInstall) {
-            try {
+            if (!skipRestoreForVmInstall) {
               for (const candidate of candidates) {
                 assertNotDisposed();
                 const inspectPath = resolveAccountDir(adapter, candidate);
-                inspectedAsync = true;
                 const info = await adapter.inspectDir(inspectPath, targetRoute.place, candidate.id);
-                assertNotDisposed();
-
-                // 检查目录后立刻用统一核对函数获取最新原账号，并与最新原账号身份比对
-                const latestOrigin = requireTransitionOk({
-                  key: originKey,
-                  role: 'active',
-                  expectedPlace: currentPlace,
-                  expectedIdentity: initialOrigin.row.identityHash,
-                  expectedKind: resolvedKind,
-                  requireMovableDefault: true,
-                  checkOccupancy: true,
-                  excludeLockOwner: lockOwnerId,
-                });
-                latestOriginRow = latestOrigin.row;
+                const latestOrigin = recheckOriginAndCandidates();
 
                 const originIdentity = latestOrigin.row.identityHash;
                 const identityMatches = Boolean(originIdentity) && (!info.identityHash || info.identityHash === originIdentity);
@@ -956,28 +971,7 @@ export function createAccountFacade(deps: AccountFacadeDeps): AccountFacade {
                     [originKey, candidateKey],
                     '目标位置的候选账号正在换位置或切换网络出口，请稍后重试',
                   );
-                  const verifyRestore = () => {
-                    const freshOrigin = requireTransitionOk({
-                      key: originKey,
-                      role: 'active',
-                      expectedPlace: currentPlace,
-                      expectedIdentity: originIdentity,
-                      expectedKind: resolvedKind,
-                      requireMovableDefault: true,
-                      checkOccupancy: true,
-                      excludeLockOwner: lockOwnerId,
-                    });
-                    requireTransitionOk({
-                      key: candidateKey,
-                      role: 'restorable',
-                      expectedPlace: targetRoute.place,
-                      expectedIdentity: freshOrigin.row.identityHash ?? originIdentity,
-                      expectedKind: resolvedKind,
-                      checkOccupancy: false,
-                      excludeLockOwner: lockOwnerId,
-                    });
-                    return freshOrigin;
-                  };
+                  const verifyRestore = () => recheckOriginAndCandidates([candidate]);
 
                   await withNetworkBindingRollback(
                     bindingOps,
@@ -1015,26 +1009,12 @@ export function createAccountFacade(deps: AccountFacadeDeps): AccountFacade {
                   };
                 }
               }
-            } finally {
-              if (lease) {
-                activeRelocateLeases.delete(lease);
-                try { lease.release(); } catch { /* 幂等 */ }
-              }
             }
-          }
-          if (inspectedAsync || targetRoute.place === 'vm') {
-            // 等完 VM 启动或检查目录后准备落到新登录前，再核对原账号仍有效
-            const latestOrigin = requireTransitionOk({
-              key: originKey,
-              role: 'active',
-              expectedPlace: currentPlace,
-              expectedIdentity: initialOrigin.row.identityHash,
-              expectedKind: resolvedKind,
-              requireMovableDefault: true,
-              checkOccupancy: true,
-              excludeLockOwner: lockOwnerId,
-            });
-            latestOriginRow = latestOrigin.row;
+          } finally {
+            if (lease) {
+              activeRelocateLeases.delete(lease);
+              try { lease.release(); } catch { /* 幂等 */ }
+            }
           }
         }
       }
