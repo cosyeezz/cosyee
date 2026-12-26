@@ -38,6 +38,7 @@ import {
   getLoginInProgressInfo,
   LoginFlowManager,
   LoginInProgressFault,
+  sanitizeErrorForThrow,
   waitWithTimeout,
   withNetworkBindingRollback,
   type DuplicateMatch,
@@ -172,6 +173,7 @@ interface TransitionVerifySpec {
   key: AccountKey;
   role: 'active' | 'restorable';
   expectedPlace: AccountPlace;
+  /** 不传表示不核对；null 表示当初没有身份，现在有了就算已变化 */
   expectedIdentity?: string | null;
   allowUnsetIdentity?: boolean;
   expectedKind?: AccountKind;
@@ -379,13 +381,10 @@ export function createAccountFacade(deps: AccountFacadeDeps): AccountFacade {
       return { status: 'changed', reason: '账号所在位置已变更' };
     }
 
-    if (spec.expectedIdentity) {
-      const actualIdentity = row.identityHash ?? (spec.role === 'restorable' ? row.hiddenIdentity : undefined);
-      if (spec.allowUnsetIdentity) {
-        if (actualIdentity && actualIdentity !== spec.expectedIdentity) {
-          return { status: 'changed', reason: '账号身份已变更' };
-        }
-      } else if (!actualIdentity || actualIdentity !== spec.expectedIdentity) {
+    if (spec.expectedIdentity !== undefined) {
+      const actualIdentity = row.identityHash || (spec.role === 'restorable' ? row.hiddenIdentity : null) || null;
+      const stillUnset = spec.allowUnsetIdentity === true && actualIdentity === null;
+      if (!stillUnset && actualIdentity !== (spec.expectedIdentity || null)) {
         return { status: 'changed', reason: '账号身份已变更' };
       }
     }
@@ -691,7 +690,9 @@ export function createAccountFacade(deps: AccountFacadeDeps): AccountFacade {
     kind?: AccountKind,
     opts?: RouteChangeOptions,
   ): Promise<RouteChangeResult> {
-    const task = runSetRoute(accountId, targetRoute, kind, opts);
+    const task = runSetRoute(accountId, targetRoute, kind, opts).catch((err: unknown) => {
+      throw sanitizeErrorForThrow(err, '切换运行位置或网络出口失败');
+    });
     inFlightRouteChanges.add(task);
     void task.then(
       () => { inFlightRouteChanges.delete(task); },
@@ -732,19 +733,21 @@ export function createAccountFacade(deps: AccountFacadeDeps): AccountFacade {
 
       activeRouteChanges.add(routeChangeKey);
       try {
+        const verifyStillInVm = () => {
+          requireTransitionOk({
+            key: { family: row.family, id: row.id },
+            role: 'active',
+            expectedPlace: 'vm',
+            expectedKind: resolvedKind,
+            checkOccupancy: false,
+          });
+        };
         await withNetworkBindingRollback(
           bindingOps,
           accountRefOf(resolvedKind, row.id),
           targetRoute,
-          () => {
-            requireTransitionOk({
-              key: { family: row.family, id: row.id },
-              role: 'active',
-              expectedPlace: 'vm',
-              expectedKind: resolvedKind,
-              checkOccupancy: false,
-            });
-          },
+          verifyStillInVm,
+          verifyStillInVm,
         );
         return { status: 'updated', accountId: row.id, route: { ...targetRoute } };
       } finally {
@@ -830,12 +833,11 @@ export function createAccountFacade(deps: AccountFacadeDeps): AccountFacade {
             return { freshOrigin, freshTarget };
           };
 
-          // 写绑定前先核对一次，失败不碰绑定也不写库
-          verifyUseExisting();
           await withNetworkBindingRollback(
             bindingOps,
             targetRoute.place === 'vm' ? accountRefOf(resolvedKind, existingAtTarget.id) : null,
             targetRoute,
+            verifyUseExisting,
             () => {
               const { freshOrigin } = verifyUseExisting();
               const changes: AccountChange[] = [
@@ -949,12 +951,11 @@ export function createAccountFacade(deps: AccountFacadeDeps): AccountFacade {
                     return freshOrigin;
                   };
 
-                  // 写网络绑定之前先核对一次，不通过直接拒绝且不碰绑定
-                  verifyRestore();
                   await withNetworkBindingRollback(
                     bindingOps,
                     targetRoute.place === 'vm' ? accountRefOf(resolvedKind, candidate.id) : null,
                     targetRoute,
+                    verifyRestore,
                     () => {
                       const freshOrigin = verifyRestore();
                       const changes: AccountChange[] = [

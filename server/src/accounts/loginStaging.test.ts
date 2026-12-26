@@ -291,4 +291,26 @@ describe('loginStaging 登录暂存与启动清理', () => {
     expect(okOrder).toEqual(['cred.json', LOGIN_STAGING_MARKER]);
     expect(fs.existsSync(dirInfo.dir)).toBe(false);
   });
+
+  it('主会话补丁：空目录被占用删不掉时标记要放回去，重试仍能认出并删除', async () => {
+    const info = allocateStagingDir({ root, family: 'claude', db, flowId: 'flow-busy' });
+    const origRmdir = fs.rmdirSync.bind(fs);
+    let failures = 1;
+    const spy = vi.spyOn(fs, 'rmdirSync').mockImplementation(((p: fs.PathLike) => {
+      if (path.basename(String(p)) === info.id && failures > 0) {
+        failures -= 1;
+        throw Object.assign(new Error('busy'), { code: 'EBUSY' });
+      }
+      return origRmdir(p);
+    }) as typeof fs.rmdirSync);
+    try {
+      expect(discardStagingDirSync({ dir: info.dir, root, family: 'claude', db, requireFlowId: 'flow-busy' })).toBe(false);
+      expect(verifyStagingMarker(info.dir, 'claude', 'flow-busy').ok).toBe(true);
+      failures = 1;
+      expect(await discardStagingDir({ dir: info.dir, root, family: 'claude', db, requireFlowId: 'flow-busy' })).toBe(true);
+    } finally {
+      spy.mockRestore();
+    }
+    expect(fs.existsSync(info.dir)).toBe(false);
+  });
 });

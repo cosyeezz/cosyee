@@ -68,7 +68,8 @@ const UNC_OR_WSL_PATH_RE = new RegExp(
   `(?:\\\\\\\\|\\/\\/)(?:wsl\\$|wsl\\.localhost|[A-Za-z0-9._-]+)(?:[\\\\/]${PATH_STOP_CLASS})+`,
   'gi',
 );
-const WIN_DRIVE_PATH_RE = new RegExp(`\\b[A-Za-z]:[\\\\/]${PATH_STOP_CLASS}`, 'g');
+// 目录名可能带括号或逗号（如 Program Files (x86)），先一路抹到同一行最后一个斜杠，再抹掉末段
+const WIN_DRIVE_PATH_RE = new RegExp(`\\b[A-Za-z]:[\\\\/](?:[^\\r\\n"'\`<>|]*[\\\\/])?(?:${PATH_STOP_CLASS})?`, 'g');
 const UNIX_SENSITIVE_PATH_RE = new RegExp(
   `(^|[\\s"'\`(\\[{:=,，。；：！？（【])(?:~\\/|\\/(?:home|root|Users|mnt|tmp|var)\\/)${PATH_STOP_CLASS}`,
   'g',
@@ -112,8 +113,9 @@ function sanitizeWaitingPayload(payload: LoginWaitingPayload): LoginWaitingPaylo
   return next;
 }
 
-function sanitizeErrorForThrow(err: unknown, fallback: string): EngineFault {
+export function sanitizeErrorForThrow(err: unknown, fallback: string): EngineFault {
   const msg = sanitizeLoginMessage(err, fallback);
+  if (err instanceof EngineFault && msg === err.message) return err;
   if (err instanceof LoginInProgressFault) {
     return new LoginInProgressFault(err.loginInProgress.flowId, msg);
   }
@@ -126,14 +128,16 @@ function sanitizeErrorForThrow(err: unknown, fallback: string): EngineFault {
 /**
  * 统一的网络出口写入与失败回滚助手（登录提交与换位置/改出口共用这一处实现）：
  * 1. 先读原绑定；读取失败或不可读时直接拒绝，绝不覆盖也不清空
- * 2. 写入新绑定；即使写入本身抛错也尝试恢复原绑定
- * 3. 执行后续提交/核对；失败时按原绑定恢复（原为 bound 还原原值，原为 none 才清空）
- * 4. 回滚失败时记日志并抛出明确提示“网络出口未能恢复，请检查”
+ * 2. 读完、写入之前调用 beforeWrite 再核对一次（关闭、账号变化），不通过就不碰绑定
+ * 3. 写入新绑定；即使写入本身抛错也尝试恢复原绑定
+ * 4. 执行后续提交/核对；失败时按原绑定恢复（原为 bound 还原原值，原为 none 才清空）
+ * 5. 回滚失败时记日志并抛出明确提示“网络出口未能恢复，请检查”
  */
 export async function withNetworkBindingRollback<T>(
   ops: NetworkBindingOps,
   ref: AccountRef | null,
   targetRoute: Route,
+  beforeWrite: () => void,
   work: () => Promise<T> | T,
 ): Promise<T> {
   if (!ref || targetRoute.place !== 'vm') {
@@ -149,6 +153,8 @@ export async function withNetworkBindingRollback<T>(
   if (previous.status === 'unreadable') {
     throw fault('CONFLICT', `原有网络出口配置不可读，已取消操作：${sanitizeLoginMessage(previous.reason, '配置异常')}`);
   }
+
+  beforeWrite();
 
   const rollback = async (): Promise<void> => {
     try {
@@ -199,6 +205,14 @@ class ReplaceBusyError extends Error {
   }
 }
 
+/** 确认重复账号失败时抛给调用方的错误：占用中可重试，其余照原错误脱敏 */
+function toReplaceError(err: unknown): EngineFault {
+  if (err instanceof ReplaceBusyError) {
+    return fault('CONFLICT', sanitizeLoginMessage(err.message, '原账号正在使用，无法替换'), { retryable: true });
+  }
+  return sanitizeErrorForThrow(err, '替换已有账号失败');
+}
+
 export interface DuplicateMatch {
   existingAccountId: string;
   existingFamily: AccountKey['family'];
@@ -230,16 +244,16 @@ export interface LoginFlowManagerDeps {
   setNetworkBinding: (ref: AccountRef, route: Route) => Promise<void> | void;
   clearNetworkBinding: (ref: AccountRef) => Promise<void> | void;
   /** 查重回调：检查另一处是否已有同类型同身份的活跃账号 */
-  findDuplicate?: (kind: AccountKind, place: AccountPlace, identityHash: string) => DuplicateMatch | null;
+  findDuplicate: (kind: AccountKind, place: AccountPlace, identityHash: string) => DuplicateMatch | null;
   /** 换位置登录成功后查目标处是否已并发出现同类型同身份的活跃账号 */
-  findDuplicateAtTarget?: (
+  findDuplicateAtTarget: (
     kind: AccountKind,
     place: AccountPlace,
     identityHash: string,
     excludeAccountId?: string,
   ) => DuplicateMatch | null;
   /** 统一核对待替换账号（存在/位置/身份/占用），区分 busy 与 changed */
-  checkReplace?: (target: ReplaceCheckTarget) => ReplaceCheckResult;
+  checkReplace: (target: ReplaceCheckTarget) => ReplaceCheckResult;
   /** 提交新账号（可选在同一事务替换多个旧账号）；原账号排第一，可返回实际写入的账号 ID */
   commitOutcome: (params: {
     kind: AccountKind;
@@ -584,7 +598,11 @@ export class LoginFlowManager {
     const flow = this.requireFlow(flowId);
     // 若并发已有一次提交正在进行，复用同一 Promise，避免重复写库或误报状态冲突
     if (flow.commitPromise) {
-      await flow.commitPromise;
+      try {
+        await flow.commitPromise;
+      } catch (err) {
+        throw toReplaceError(err);
+      }
       return this.toView(flow);
     }
     // 若流程已在失败收尾或已释放，等待收尾完成并返回最终状态，绝不进入提交
@@ -611,7 +629,7 @@ export class LoginFlowManager {
     // 第一次核对：busy 时保持 duplicate 状态并抛可重试冲突；changed 时失败收尾
     const firstCheck = this.checkReplaceTargets(targets);
     if (firstCheck.status === 'busy') {
-      throw fault('CONFLICT', sanitizeLoginMessage(firstCheck.reason, '原账号正在使用，无法替换'), { retryable: true });
+      throw toReplaceError(new ReplaceBusyError(firstCheck.reason));
     }
     if (firstCheck.status === 'changed') {
       const msg = sanitizeLoginMessage(firstCheck.reason, '待替换账号状态已变化');
@@ -637,9 +655,9 @@ export class LoginFlowManager {
       if (err instanceof ReplaceBusyError) {
         // 写绑定后再次核对发现账号正忙：绑定已回滚、提交锁已复位，保持 duplicate 状态允许稍后重试
         this.releaseVmLease(flow);
-        throw fault('CONFLICT', sanitizeLoginMessage(err.message, '原账号正在使用，无法替换'), { retryable: true });
+        throw toReplaceError(err);
       }
-      const safeErr = sanitizeErrorForThrow(err, '替换已有账号失败');
+      const safeErr = toReplaceError(err);
       if (!this.disposed && !flow.commitTimedOutOnDispose) {
         await this.failFlow(flow, safeErr.message);
       }
@@ -652,10 +670,9 @@ export class LoginFlowManager {
     if (isTerminal(flow.status)) {
       return this.toView(flow);
     }
-    // 已经进入提交临界区时不再中断，等待提交完成后返回最终状态
+    // 已经进入提交临界区时不再中断：提交成功就以成功为准，没提交成（含占用中退回确认页）再取消
     if (flow.committing && flow.commitPromise) {
       await flow.commitPromise.catch(() => {});
-      return this.toView(flow);
     }
     await this.failFlow(flow, sanitizeLoginMessage(reason, '用户已取消登录'));
     return this.toView(flow);
@@ -914,7 +931,7 @@ export class LoginFlowManager {
       }
 
       // 7. 查重与提交
-      if (flow.mode === 'add' && outcome.identityHash && this.deps.findDuplicate) {
+      if (flow.mode === 'add' && outcome.identityHash) {
         const dup = this.deps.findDuplicate(flow.kind, flow.route.place, outcome.identityHash);
         if (dup) {
           flow.pendingOutcome = outcome;
@@ -935,7 +952,7 @@ export class LoginFlowManager {
         }
       }
 
-      if (flow.mode === 'relocate' && outcome.identityHash && this.deps.findDuplicateAtTarget) {
+      if (flow.mode === 'relocate' && outcome.identityHash) {
         const targetDup = this.deps.findDuplicateAtTarget(
           flow.kind,
           flow.route.place,
@@ -1020,7 +1037,6 @@ export class LoginFlowManager {
   }
 
   private checkReplaceTargets(targets: readonly ReplaceCheckTarget[]): ReplaceCheckResult {
-    if (!this.deps.checkReplace) return { status: 'ok' };
     for (const target of targets) {
       const res = this.deps.checkReplace(target);
       if (res.status !== 'ok') return res;
@@ -1053,6 +1069,20 @@ export class LoginFlowManager {
         }
         : null;
 
+      // 写绑定前和写库前各核对一次：先看是否关闭，再核对全部待替换账号
+      const assertCommitAllowed = (): void => {
+        if (this.disposed || flow.disposed || flow.commitTimedOutOnDispose) {
+          throw fault('CONFLICT', '服务正在关闭，已取消写入账号库');
+        }
+        const check = this.checkReplaceTargets(targets);
+        if (check.status === 'busy') {
+          throw new ReplaceBusyError(check.reason);
+        }
+        if (check.status === 'changed') {
+          throw fault('CONFLICT', sanitizeLoginMessage(check.reason, '待替换账号状态已变化'), { retryable: false });
+        }
+      };
+
       try {
         const finalAccountId = await withNetworkBindingRollback(
           {
@@ -1063,20 +1093,10 @@ export class LoginFlowManager {
           },
           vmRef,
           flow.route,
+          assertCommitAllowed,
           () => {
-            // 写库前零 await：先检查关闭状态，再核对全部待替换账号，再原子提交
-            if (this.disposed || flow.disposed || flow.commitTimedOutOnDispose) {
-              throw fault('CONFLICT', '服务正在关闭，已取消写入账号库');
-            }
-            if (targets.length > 0) {
-              const check = this.checkReplaceTargets(targets);
-              if (check.status === 'busy') {
-                throw new ReplaceBusyError(check.reason);
-              }
-              if (check.status === 'changed') {
-                throw fault('CONFLICT', sanitizeLoginMessage(check.reason, '待替换账号状态已变化'), { retryable: false });
-              }
-            }
+            // 核对与写库之间不得有 await
+            assertCommitAllowed();
             const returnedId = this.deps.commitOutcome({
               kind: flow.kind,
               accountId: requestedId,

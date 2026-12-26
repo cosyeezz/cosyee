@@ -2767,6 +2767,7 @@ describe('AccountFacade 返工4（第 1–10 项与 2048 种子随机交错）',
       { input: 'key sk-ant-secret12345678 ksk_abcd12345678 ghp_tok123456789 AIzaSyAbCdEfGhIjKlMnOpQr', forbid: ['sk-ant-', 'ksk_abcd', 'ghp_tok', 'AIzaSy'] },
       { input: '{"password":"my-secret","refresh_token":"rt-999","client_secret":"cs-888","cookie":"sid=abc"}', forbid: ['my-secret', 'rt-999', 'cs-888', 'sid=abc'] },
       { input: '读取 C:\\Users\\dane\\My Docs\\测试账号\\cred.json，权限不足', forbid: ['C:\\Users', 'dane', 'cred.json'] },
+      { input: '打不开 C:\\Program Files (x86)\\张三, 备份\\cred.json', forbid: ['Program Files', '张三', '备份', 'cred.json'] },
       { input: '访问 \\\\wsl$\\Ubuntu\\home\\alice\\.claude\\a.json 失败', forbid: ['\\\\wsl$', 'alice', '.claude'] },
       { input: '读取 /home/alice/my dir/secret.txt 或 ~/private/key.pem 失败', forbid: ['/home/alice', '~/private', 'secret.txt', 'key.pem'] },
       { input: `${'a'.repeat(230)} Bearer tok_after_240_chars_secret`, forbid: ['tok_after_240'] },
@@ -2903,6 +2904,107 @@ describe('AccountFacade 返工4（第 1–10 项与 2048 种子随机交错）',
     expect(res.status).toBe('done');
     expect(bindings.get(`claude:${d.ctx.accountId}`)).toEqual({ place: 'vm', via: 'node', nodeId: 'n8' });
     expect(db.resolveMovedTo({ family: 'claude', id: 'dup8' }).id).toBe(d.ctx.accountId);
+  });
+
+  /** 主会话补丁用例共用：可在读绑定、写绑定处挂起 */
+  function createGatedFacade(name: string) {
+    const root = createTempDir();
+    tempRoots.push(root);
+    const db = createFileDb(path.join(root, `${name}.sqlite`));
+    openDbs.push(db);
+    const bindings = new Map<string, Route>();
+    const running = new Map<string, number>();
+    const driver = createDeferredDriver();
+    const gate = { read: null as Promise<void> | null, write: null as Promise<void> | null, reads: 0, writes: 0 };
+    const facade = createAccountFacade({
+      ...createBaseFacadeDeps(db, {
+        cleanupTimeoutMs: 60,
+        routeResolver: createDefaultRouteResolver(db, bindings),
+        checkUsage: key => ({ ...makeDefaultUsage(), running: running.get(key.id) ?? 0 }),
+        readNetworkBinding: async ref => {
+          gate.reads += 1;
+          if (gate.read) await gate.read;
+          return rawBindingReader(bindings)(ref);
+        },
+        setNetworkBinding: async (ref, route) => {
+          gate.writes += 1;
+          bindings.set(`${ref.type}:${ref.accountId}`, { ...route });
+          if (gate.write) await gate.write;
+        },
+        clearNetworkBinding: ref => { bindings.delete(`${ref.type}:${ref.accountId}`); },
+      }),
+      adapterDeps: createFullAdapterDeps(root, db, { claude: { beginLogin: driver.beginLogin } }),
+    });
+    activeFacades.push(facade);
+    const addAccount = (id: string, place: AccountPlace, identity?: string) => {
+      const dir = path.join(root, 'claude', place, id);
+      fs.mkdirSync(dir, { recursive: true });
+      db.write([{
+        op: 'add', family: 'claude', place,
+        account: { id, dir, label: id, createdAt: 1, ...(identity ? { identityHash: sha(identity) } : {}) },
+      }]);
+    };
+    return { db, bindings, running, driver, gate, facade, addAccount };
+  }
+
+  it('主会话补丁：发起时没有身份的原账号中途有了身份，而新登录读不到身份时拒绝替换', async () => {
+    const t = createGatedFacade('r4-main1');
+    t.addAccount('noid1', 'host');
+    const r = await t.facade.setRoute('noid1', { place: 'vm', via: 'direct' }, 'claude');
+    if (r.status !== 'login-started') throw new Error(r.status);
+    const d = await waitFor(() => t.driver.logins[0]);
+    t.db.write([{ op: 'patch', key: { family: 'claude', id: 'noid1' }, patch: { identityHash: sha('someone') } }]);
+    d.resolve({ dir: d.ctx.dir, identityHash: null, commitAccount: makeCommitAccount(t.db, 'claude') });
+    await waitFor(() => t.facade.getLogin(r.flow.flowId)?.status === 'failed');
+    expect(t.facade.getLogin(r.flow.flowId)?.error).toMatch(/身份已变更/);
+    expect(t.db.snapshot().accounts.map(a => a.id)).toContain('noid1');
+    expect(t.gate.writes).toBe(0);
+  });
+
+  it('主会话补丁：读旧绑定期间服务关闭或账号被移除，绝不写新绑定', async () => {
+    const t = createGatedFacade('r4-main2');
+    t.addAccount('vmr1', 'vm');
+    t.addAccount('vmr2', 'vm');
+    for (const id of ['vmr1', 'vmr2']) t.bindings.set(`claude:${id}`, { place: 'vm', via: 'node', nodeId: 'old' });
+    let release!: () => void;
+    t.gate.read = new Promise<void>(r => { release = r; });
+    const removed = t.facade.setRoute('vmr1', { place: 'vm', via: 'direct' }, 'claude');
+    const closed = t.facade.setRoute('vmr2', { place: 'vm', via: 'direct' }, 'claude');
+    const settled = Promise.allSettled([removed, closed]);
+    await waitFor(() => t.gate.reads === 2);
+    t.db.write([{ op: 'remove', key: { family: 'claude', id: 'vmr1' }, at: 5 }]);
+    const closing = t.facade.dispose();
+    release();
+    await closing;
+    expect((await settled).map(x => x.status)).toEqual(['rejected', 'rejected']);
+    expect(t.gate.writes).toBe(0);
+    expect(t.bindings.get('claude:vmr2')).toEqual({ place: 'vm', via: 'node', nodeId: 'old' });
+  });
+
+  it('主会话补丁：提交因占用退回确认页时，并发确认拿到可重试错误，期间的取消不丢', async () => {
+    const t = createGatedFacade('r4-main3');
+    t.addAccount('dupm3', 'host', 'id-m3');
+    const f = t.facade.startLogin({ kind: 'claude', route: { place: 'vm', via: 'direct' }, label: 'M3' });
+    const d = await waitFor(() => t.driver.logins[0]);
+    d.resolve({ dir: d.ctx.dir, identityHash: sha('id-m3'), commitAccount: makeCommitAccount(t.db, 'claude') });
+    await waitFor(() => t.facade.getLogin(f.flowId)?.status === 'duplicate');
+    let release!: () => void;
+    t.gate.write = new Promise<void>(r => { release = r; });
+    const confirms = Promise.allSettled([
+      t.facade.resolveDuplicate(f.flowId, 'use-new'),
+      t.facade.resolveDuplicate(f.flowId, 'use-new'),
+    ]);
+    await waitFor(() => t.gate.writes === 1);
+    t.running.set('dupm3', 1);
+    const cancelled = t.facade.cancelLogin(f.flowId);
+    release();
+    for (const res of await confirms) {
+      expect(res).toMatchObject({ status: 'rejected', reason: { code: 'CONFLICT', error: { retryable: true } } });
+    }
+    expect((await cancelled).status).toBe('failed');
+    expect(fs.existsSync(d.ctx.dir)).toBe(false);
+    expect(t.bindings.size).toBe(0);
+    expect(t.db.snapshot().accounts.map(a => a.id)).toContain('dupm3');
   });
 
   it('第 9 项：虚拟机内改出口互斥、允许运行中改出口、中途被删回滚绑定且阻止并发重登', async () => {

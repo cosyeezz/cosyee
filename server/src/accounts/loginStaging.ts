@@ -372,8 +372,18 @@ function removeDirContentsThenMarkerSync(dir: string): void {
       fs.unlinkSync(child);
     }
   }
+  const markerPath = path.join(dir, LOGIN_STAGING_MARKER);
+  const marker = hasStagingMarker(dir) ? fs.readFileSync(markerPath) : null;
   clearStagingMarker(dir);
-  fs.rmdirSync(dir);
+  try {
+    fs.rmdirSync(dir);
+  } catch (err) {
+    // 目录被占用删不掉时把标记放回去，否则重试和下次启动都认不出它
+    if (marker) {
+      try { fs.writeFileSync(markerPath, marker, { flag: 'wx', mode: 0o600 }); } catch { /* 只剩空目录 */ }
+    }
+    throw err;
+  }
 }
 
 /** 同步丢弃未登记的新账号/暂存目录 */
