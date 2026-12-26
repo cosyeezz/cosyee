@@ -1,5 +1,5 @@
 // 选线路的菜单：按 AccountCapabilities 展示可用位置与不可用原因，不硬编码引擎名单。
-import type { ReactElement } from 'react';
+import { useRef, type ReactElement } from 'react';
 import type { AccountCapabilities, Route, TopologyNode } from '@cosyee/shared';
 import { Latency } from '../evolve/topology/NodePicker';
 import { Icon } from '../icons/Icon';
@@ -43,6 +43,7 @@ export function RouteMenu({
     ? (capabilities?.vmUnavailableReason ?? '此类账号暂时只能在本机运行')
     : (moveVmBlockReason ?? null);
   const canVm = canVmByCap && !moveVmBlockReason;
+  const pickedRef = useRef(false);
   const sub = nodesOnly ? undefined : 'cz-mg-menu__sub';
 
   const item = (
@@ -59,7 +60,10 @@ export function RouteMenu({
         key={key}
         className={route.place === 'vm' ? sub : undefined}
         disabled={using || disabledExtra}
-        onSelect={() => onPick(route)}
+        onSelect={() => {
+          pickedRef.current = true;
+          onPick(route);
+        }}
       >
         <span className="cz-mg-menu__ico">{icon}</span>
         <span className="ui-menu__label" title={name}>{name}</span>
@@ -69,12 +73,19 @@ export function RouteMenu({
   };
 
   return (
-    <DropdownMenu>
+    <DropdownMenu onOpenChange={(open) => { if (open) pickedRef.current = false; }}>
       <DropdownMenuTrigger asChild>{children}</DropdownMenuTrigger>
       <DropdownMenuContent
         align="end"
         className="cz-mg-menu"
         aria-label={label}
+        onCloseAutoFocus={(e) => {
+          // 选中菜单项后常会立即打开二级弹窗或切换标签，阻止 Radix 把焦点拉回触发按钮
+          if (pickedRef.current) {
+            pickedRef.current = false;
+            e.preventDefault();
+          }
+        }}
         onEscapeKeyDown={(e) => e.stopImmediatePropagation()}
       >
         {!nodesOnly && places.length === 0 && (
@@ -116,7 +127,7 @@ export function RouteMenu({
               n.name,
               <Latency node={n} />,
             ))}
-            <DropdownMenuItem className={sub} onSelect={onAddNode}>
+            <DropdownMenuItem className={sub} onSelect={() => { pickedRef.current = true; onAddNode(); }}>
               <span className="cz-mg-menu__ico"><Icon name="node-add" size={21} /></span>
               <span className="ui-menu__label">添加代理节点</span>
             </DropdownMenuItem>

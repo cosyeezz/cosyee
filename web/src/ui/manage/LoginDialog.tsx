@@ -151,7 +151,7 @@ function PromptBlock({
 }: {
   prompt: AccountLoginPrompt;
   busy: boolean;
-  onAnswer: (promptId: string, value: string) => Promise<void>;
+  onAnswer: (promptId: string, value: string, sensitive?: boolean) => Promise<void>;
 }) {
   const [value, setValue] = useState('');
   const inputRef = useRef<HTMLInputElement>(null);
@@ -189,7 +189,8 @@ function PromptBlock({
     if (prompt.kind === 'code' && !value.trim()) return;
     const answer = value;
     setValue('');
-    void onAnswer(prompt.id, answer);
+    const sensitive = prompt.kind === 'secret' || prompt.kind === 'code';
+    void onAnswer(prompt.id, answer, sensitive);
   };
 
   return (
@@ -324,7 +325,7 @@ function DraftLoginDialog({
   env: ManageEnvironment;
   busy: boolean;
   error: string | null;
-  onStart: (draftId: number, input: StartLoginInput) => Promise<void>;
+  onStart: (draftId: number, input: StartLoginInput, secrets: readonly string[]) => Promise<void>;
   onClose: () => void;
 }) {
   const methods = useMemo(
@@ -385,6 +386,14 @@ function DraftLoginDialog({
     e.preventDefault();
     if (!currentMethod || !canSubmit) return;
     const payload = buildStartInput(draft, currentMethod, visibleFields, values);
+    // 收集本次提交的敏感字段值（按字段声明 type === 'secret' 判断，不按账号类型），仅传给本次请求脱敏，不进状态
+    const secrets: string[] = [];
+    for (const f of visibleFields) {
+      if (f.type === 'secret') {
+        const raw = values[f.name] ?? '';
+        if (raw) secrets.push(raw);
+      }
+    }
     // 提交后立即清空所有 secret 字段，避免密钥留在组件内存
     setValues((prev) => {
       const next = { ...prev };
@@ -393,7 +402,7 @@ function DraftLoginDialog({
       }
       return next;
     });
-    void onStart(draft.draftId, payload);
+    void onStart(draft.draftId, payload, secrets);
   };
 
   const title = draft.accountTitle
@@ -492,12 +501,12 @@ export interface LoginDialogProps {
   pollError?: string | null;
   /** 可选外部登录画面（如内置浏览器画面流） */
   loginView?: RenderLoginView;
-  onStart: (draftId: number, input: StartLoginInput) => Promise<void>;
+  onStart: (draftId: number, input: StartLoginInput, secrets: readonly string[]) => Promise<void>;
   /** 读取流程失败时重试读取 */
   onReloadFlow?: (flowId: string) => Promise<void>;
   onConfirmInstallVm: (flowId: string) => Promise<void>;
   onSubmitCode: (flowId: string, code: string) => Promise<void>;
-  onSubmitAnswer: (flowId: string, promptId: string, value: string) => Promise<void>;
+  onSubmitAnswer: (flowId: string, promptId: string, value: string, sensitive?: boolean) => Promise<void>;
   onRetry: (flowId: string) => Promise<void>;
   onUpdateRoute: (flowId: string, route: Route) => Promise<void>;
   onResolveDuplicate: (flowId: string, decision: 'use-new' | 'discard') => Promise<void>;
@@ -750,7 +759,7 @@ export function LoginDialog(props: LoginDialogProps) {
             <PromptBlock
               prompt={w.prompt}
               busy={busy}
-              onAnswer={(pid, val) => onSubmitAnswer(flow.flowId, pid, val)}
+              onAnswer={(pid, val, sensitive) => onSubmitAnswer(flow.flowId, pid, val, sensitive)}
             />
           )}
           {needCode && (

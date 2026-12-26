@@ -33,6 +33,10 @@ export type MockScene =
   | 'default'
   | 'empty'
   | 'resume'
+  | 'stress'
+  | 'list-error'
+  | 'relocate-waiting'
+  | 'relocate-duplicate'
   | 'quota-75'
   | 'quota-90'
   | 'quota-rejected'
@@ -55,8 +59,12 @@ export interface MockManageOptions {
   capabilitiesOverride?: Partial<Record<AccountKind, Partial<AccountCapabilities>>>;
   /** 是否返回空能力列表 */
   emptyCapabilities?: boolean;
-  /** 模拟换位置遇到同账号重复：key 为 accountId */
+  /** 模拟换位置遇到目标处已有同账号重复：key 为 accountId */
   relocateDuplicateMap?: Record<string, { existingAccountId: string; existingPlace: AccountPlace }>;
+  /** 模拟换位置目标处有以前登录可直接恢复：key 为 accountId */
+  relocateRestorableMap?: Record<string, { existingAccountId: string }>;
+  /** 模拟换位置登录中途目标处新出现同账号重复：key 为 accountId */
+  relocateMidwayDuplicateMap?: Record<string, { existingAccountId: string; existingPlace: AccountPlace; emailHint?: string }>;
   /** 模拟正在运行任务的账号（阻止删除和换位置） */
   runningAccountIds?: string[];
   /** 强制 startLogin 进入的流程状态 */
@@ -67,6 +75,8 @@ export interface MockManageOptions {
   forceSetRouteError?: string;
   /** 强制 removeAccount 抛出错误 */
   forceRemoveError?: string;
+  /** 强制 listLogins 抛出错误 */
+  forceListLoginsError?: string;
   /** 是否初始虚拟机未安装 */
   vmMissing?: boolean;
   /** 模拟无法连通的节点 ID 列表 */
@@ -94,39 +104,50 @@ export interface MockManageClient extends ManageClient {
   };
 }
 
-/** 8 种账号的默认能力声明（对齐 server/src/accounts/adapters/*.ts） */
+/** 8 种账号的默认能力声明（严格对齐 tasks/8a1-结果.md 与 server/src/accounts/adapters/*.ts） */
 export const DEFAULT_CAPABILITIES: Record<AccountKind, AccountCapabilities> = {
   claude: {
     kind: 'claude',
     family: 'claude',
     places: ['host', 'vm'],
-    canMoveLocalDefault: false,
+    canMoveLocalDefault: true,
     loginMethods: [
-      { id: 'oauth', label: '浏览器登录', places: ['host', 'vm'], fields: [] },
+      {
+        id: 'oauth',
+        label: '浏览器登录',
+        places: ['host', 'vm'],
+        fields: [
+          { name: 'label', label: '备注名', type: 'text', required: false },
+        ],
+      },
     ],
     needsAuthCode: false,
     supportsQuota: true,
     supportsRelogin: true,
     supportsTest: true,
-    supportsModels: false,
-    actions: [],
+    supportsModels: true,
+    actions: [
+      { name: 'reset-probe', label: '重置探测缓存' },
+    ],
   },
   api: {
     kind: 'api',
     family: 'claude',
-    places: ['host'],
-    canMoveLocalDefault: true,
+    places: ['host', 'vm'],
+    canMoveLocalDefault: false,
     loginMethods: [
       {
         id: 'apiKey',
-        label: '填写接口密钥',
-        places: ['host'],
+        label: '接口密钥',
+        places: ['host', 'vm'],
         needsApiKey: true,
         fields: [
-          { name: 'label', label: '名称', type: 'text', required: true, placeholder: '例如：工作接口' },
-          { name: 'baseUrl', label: '接口地址', type: 'url', required: true, placeholder: 'https://api.example.test' },
-          { name: 'apiKey', label: '密钥', type: 'secret', required: true, placeholder: 'sk-demo-...' },
-          { name: 'tag', label: '分组标签', type: 'text', required: false, placeholder: '可选' },
+          { name: 'apiKey', label: 'API Key', type: 'secret', required: true, placeholder: 'sk-demo-...' },
+          { name: 'baseUrl', label: '接口地址', type: 'url', required: false, placeholder: 'https://api.example.test' },
+          { name: 'authType', label: '认证头类型', type: 'select', required: false, options: ['apiKey', 'authToken'] },
+          { name: 'label', label: '备注名', type: 'text', required: false },
+          { name: 'tag', label: '分组标签', type: 'text', required: false },
+          { name: 'models', label: '模型映射', type: 'json', required: false },
         ],
       },
     ],
@@ -135,84 +156,174 @@ export const DEFAULT_CAPABILITIES: Record<AccountKind, AccountCapabilities> = {
     supportsRelogin: true,
     supportsTest: true,
     supportsModels: true,
-    actions: [{ name: 'model-map', label: '模型映射' }],
+    actions: [{ name: 'model-map', label: '模型映射配置' }],
   },
   kiro: {
     kind: 'kiro',
     family: 'claude',
     places: ['host', 'vm'],
-    canMoveLocalDefault: true,
+    canMoveLocalDefault: false,
     loginMethods: [
-      { id: 'google', label: 'Google 登录', places: ['host', 'vm'], fields: [] },
-      { id: 'github', label: 'GitHub 登录', places: ['host', 'vm'], fields: [] },
-      { id: 'builderId', label: 'AWS Builder ID', places: ['host', 'vm'], fields: [] },
-      { id: 'importLocal', label: '从本机导入', places: ['host'], fields: [] },
+      {
+        id: 'google',
+        label: 'Google 登录',
+        places: ['host', 'vm'],
+        fields: [{ name: 'label', label: '备注名', type: 'text', required: false }],
+      },
+      {
+        id: 'github',
+        label: 'GitHub 登录',
+        places: ['host', 'vm'],
+        fields: [{ name: 'label', label: '备注名', type: 'text', required: false }],
+      },
+      {
+        id: 'builderId',
+        label: 'AWS Builder ID',
+        places: ['host', 'vm'],
+        fields: [
+          { name: 'region', label: '区域', type: 'text', required: false },
+          { name: 'label', label: '备注名', type: 'text', required: false },
+        ],
+      },
+      {
+        id: 'idc',
+        label: 'AWS IAM Identity Center',
+        places: ['host', 'vm'],
+        fields: [
+          { name: 'startUrl', label: 'Start URL', type: 'url', required: true },
+          { name: 'region', label: '区域', type: 'text', required: false },
+          { name: 'label', label: '备注名', type: 'text', required: false },
+        ],
+      },
+      {
+        id: 'kiroIde',
+        label: '导入 Kiro IDE 本机登录',
+        places: ['host'],
+        fields: [{ name: 'label', label: '备注名', type: 'text', required: false }],
+      },
+      {
+        id: 'kiroCli',
+        label: '导入 Kiro CLI 本机登录',
+        places: ['host'],
+        fields: [{ name: 'label', label: '备注名', type: 'text', required: false }],
+      },
+      {
+        id: 'apiKey',
+        label: 'API Key',
+        places: ['host'],
+        needsApiKey: true,
+        fields: [
+          { name: 'apiKey', label: 'API Key', type: 'secret', required: true },
+          { name: 'label', label: '备注名', type: 'text', required: false },
+        ],
+      },
     ],
     needsAuthCode: false,
     supportsQuota: true,
     supportsRelogin: true,
     supportsTest: true,
-    supportsModels: false,
+    supportsModels: true,
     actions: [
-      { name: 'service-start', label: '启动 Kiro 服务' },
-      { name: 'service-stop', label: '停止 Kiro 服务' },
+      { name: 'service-status', label: '查看代理服务状态' },
+      { name: 'service-start', label: '启动代理服务' },
+      { name: 'service-stop', label: '停止代理服务' },
     ],
   },
   agy: {
     kind: 'agy',
     family: 'agy',
     places: ['host', 'vm'],
-    canMoveLocalDefault: true,
+    canMoveLocalDefault: false,
     loginMethods: [
-      { id: 'oauth', label: '浏览器登录', places: ['host', 'vm'], fields: [], needsAuthCode: true },
+      {
+        id: 'oauth',
+        label: '浏览器登录',
+        places: ['host', 'vm'],
+        needsAuthCode: true,
+        fields: [{ name: 'label', label: '备注名', type: 'text', required: false }],
+      },
     ],
     needsAuthCode: true,
     supportsQuota: true,
     supportsRelogin: true,
     supportsTest: true,
-    supportsModels: false,
-    actions: [],
+    supportsModels: true,
+    actions: [{ name: 'reset-probe', label: '重置探测缓存' }],
   },
   codex: {
     kind: 'codex',
     family: 'codex',
-    places: ['host', 'vm'],
+    places: ['host'],
+    vmUnavailableReason: '此类型当前仅支持在本机运行',
     canMoveLocalDefault: true,
     loginMethods: [
-      { id: 'oauth', label: '浏览器登录', places: ['host', 'vm'], fields: [] },
-      { id: 'deviceAuth', label: '设备码登录', places: ['host', 'vm'], fields: [] },
+      {
+        id: 'chatgpt',
+        label: 'ChatGPT 浏览器登录',
+        places: ['host'],
+        fields: [{ name: 'label', label: '备注名', type: 'text', required: false }],
+      },
+      {
+        id: 'deviceAuth',
+        label: '设备码登录',
+        places: ['host'],
+        fields: [{ name: 'label', label: '备注名', type: 'text', required: false }],
+      },
+      {
+        id: 'apiKey',
+        label: 'API Key',
+        places: ['host'],
+        needsApiKey: true,
+        fields: [
+          { name: 'apiKey', label: 'API Key', type: 'secret', required: true },
+          { name: 'label', label: '备注名', type: 'text', required: false },
+        ],
+      },
     ],
     needsAuthCode: false,
     supportsQuota: true,
     supportsRelogin: true,
     supportsTest: true,
-    supportsModels: false,
-    actions: [],
+    supportsModels: true,
+    actions: [{ name: 'reset-probe', label: '重置探测缓存' }],
   },
   pi: {
     kind: 'pi',
     family: 'pi',
     places: ['host'],
-    canMoveLocalDefault: true,
+    vmUnavailableReason: '此类型当前仅支持在本机运行',
+    canMoveLocalDefault: false,
     loginMethods: [
       {
         id: 'oauth',
-        label: '浏览器登录',
+        label: 'OAuth 登录',
         places: ['host'],
         fields: [
-          { name: 'provider', label: '服务商', type: 'select', required: true, options: ['anthropic', 'openai', 'google'] },
-          { name: 'label', label: '名称', type: 'text', required: false, placeholder: '可选' },
+          { name: 'provider', label: '服务商', type: 'text', required: true },
+          { name: 'label', label: '备注名', type: 'text', required: false },
         ],
       },
       {
         id: 'apiKey',
-        label: '填写接口密钥',
+        label: '接口密钥',
         places: ['host'],
         needsApiKey: true,
         fields: [
-          { name: 'provider', label: '服务商', type: 'select', required: true, options: ['anthropic', 'openai', 'deepseek'] },
-          { name: 'apiKey', label: '密钥', type: 'secret', required: true, placeholder: 'demo-key-...' },
-          { name: 'label', label: '名称', type: 'text', required: false, placeholder: '可选' },
+          { name: 'provider', label: '服务商', type: 'text', required: true },
+          { name: 'apiKey', label: 'API Key', type: 'secret', required: true },
+          { name: 'label', label: '备注名', type: 'text', required: false },
+        ],
+      },
+      {
+        id: 'custom',
+        label: '自定义兼容接口',
+        places: ['host'],
+        needsApiKey: true,
+        fields: [
+          { name: 'baseUrl', label: '接口地址', type: 'url', required: true },
+          { name: 'apiKey', label: 'API Key', type: 'secret', required: true },
+          { name: 'models', label: '模型列表', type: 'json', required: false },
+          { name: 'label', label: '备注名', type: 'text', required: false },
         ],
       },
     ],
@@ -221,48 +332,65 @@ export const DEFAULT_CAPABILITIES: Record<AccountKind, AccountCapabilities> = {
     supportsRelogin: true,
     supportsTest: true,
     supportsModels: true,
-    actions: [],
+    actions: [{ name: 'manage-models', label: '管理模型列表' }],
   },
   codebuddy: {
     kind: 'codebuddy',
     family: 'codebuddy',
     places: ['host'],
-    canMoveLocalDefault: true,
+    vmUnavailableReason: '此类型当前仅支持在本机运行',
+    canMoveLocalDefault: false,
     loginMethods: [
-      { id: 'oauth', label: '浏览器登录', places: ['host'], fields: [] },
-      { id: 'importLocal', label: '从本机导入', places: ['host'], fields: [] },
+      {
+        id: 'browser',
+        label: '浏览器登录',
+        places: ['host'],
+        fields: [{ name: 'label', label: '备注名', type: 'text', required: false }],
+      },
+      {
+        id: 'importLocal',
+        label: '导入本机登录',
+        places: ['host'],
+        fields: [{ name: 'label', label: '备注名', type: 'text', required: false }],
+      },
     ],
     needsAuthCode: false,
-    supportsQuota: false,
+    supportsQuota: true,
     supportsRelogin: true,
     supportsTest: true,
-    supportsModels: false,
-    actions: [],
+    supportsModels: true,
+    actions: [{ name: 'create-main', label: '绑定到主账号' }],
   },
   dsh: {
     kind: 'dsh',
     family: 'dsh',
     places: ['host'],
-    canMoveLocalDefault: true,
+    vmUnavailableReason: '此类型当前仅支持在本机运行',
+    canMoveLocalDefault: false,
     loginMethods: [
-      { id: 'browser', label: '网页登录', places: ['host'], fields: [] },
+      {
+        id: 'account',
+        label: '浏览器登录',
+        places: ['host'],
+        fields: [{ name: 'label', label: '备注名', type: 'text', required: false }],
+      },
       {
         id: 'apiKey',
-        label: '填写接口密钥',
+        label: 'API Key',
         places: ['host'],
         needsApiKey: true,
         fields: [
-          { name: 'apiKey', label: '密钥', type: 'secret', required: true, placeholder: 'demo-dsh-...' },
-          { name: 'baseUrl', label: '自定义接口地址', type: 'url', required: false, placeholder: '留空使用默认地址' },
-          { name: 'label', label: '名称', type: 'text', required: false, placeholder: '可选' },
+          { name: 'apiKey', label: 'API Key', type: 'secret', required: true },
+          { name: 'baseUrl', label: '接口地址', type: 'url', required: false },
+          { name: 'label', label: '备注名', type: 'text', required: false },
         ],
       },
     ],
     needsAuthCode: false,
-    supportsQuota: false,
-    supportsRelogin: false,
+    supportsQuota: true,
+    supportsRelogin: true,
     supportsTest: true,
-    supportsModels: false,
+    supportsModels: true,
     actions: [],
   },
 };
@@ -630,6 +758,32 @@ function buildPresetFlow(scene: MockScene): LoginFlowView | null {
         accountId: 'acc-claude-vm',
         warning: '账号已登录成功，但该位置暂未读取到历史会话，稍后可手动刷新。',
       };
+    case 'relocate-waiting':
+      return {
+        ...base,
+        mode: 'relocate',
+        targetAccountId: 'acc-claude-vm',
+        route: { place: 'host' },
+        status: 'waiting',
+        waiting: {
+          url: 'https://auth.example.test/relocate/demo-session',
+          progress: '正在目标位置重新登录以完成换位置，原账号暂不变更',
+        },
+      };
+    case 'relocate-duplicate':
+      return {
+        ...base,
+        mode: 'relocate',
+        targetAccountId: 'acc-claude-vm',
+        route: { place: 'host' },
+        status: 'duplicate',
+        duplicate: {
+          existingAccountId: 'default',
+          existingPlace: 'host',
+          emailHint: 'd***@example.test',
+          message: '换位置登录中途发现本机已有同一个账号，请选择改用新登录或放弃本次换位置。',
+        },
+      };
     case 'failed':
       return {
         ...base,
@@ -659,7 +813,38 @@ export function createMockManageClient(
   }));
   const metaMap: Record<string, AccountDisplayMeta> = { ...init.meta };
   const nowTs = Date.now();
-  if (scene === 'quota-75') {
+  if (scene === 'stress') {
+    accounts = Array.from({ length: 26 }, (_, idx) => {
+      const id = `acc-stress-${idx + 1}`;
+      const isRouteErr = idx % 2 === 0;
+      const longErr = isRouteErr
+        ? `节点连接超时：ERR_PROXY_HANDSHAKE_TIMEOUT_AT_EDGE_NODE_SINGAPORE_CLUSTER_${String(idx + 1).padStart(2, '0')}_RETRY_ENDPOINT_UNREACHABLE_0123456789ABCDEF`
+        : null;
+      metaMap[id] = {
+        title: `very-long-demo-account-organization-workspace-member-${String(idx + 1).padStart(2, '0')}@subdomain.example.test`,
+        plan: idx % 3 === 0 ? 'Max' : 'Pro',
+        summary: isRouteErr ? { kind: 'fail' } : { kind: 'pct', left: (idx * 17) % 100 },
+      };
+      return {
+        id,
+        family: 'claude',
+        kind: 'claude',
+        label: `超长演示账号名称第${idx + 1}号-用于380窄屏溢出压力测试`,
+        place: isRouteErr ? 'vm' : 'host',
+        route: isRouteErr ? { place: 'vm', via: 'node', nodeId: 'node-sg' } : { place: 'host' },
+        routeProblem: longErr,
+        disabled: idx % 7 === 0,
+        loggedIn: !isRouteErr && idx % 5 !== 0,
+        isDefault: idx === 0,
+        delegateDefaults: idx === 0 ? ['claude'] : [],
+        displayGroup: idx % 4 === 0 ? '超长分组名称示例组' : null,
+        maxRuns: null,
+        shown: true,
+        movedTo: null,
+        capabilities: getCapFor('claude'),
+      };
+    });
+  } else if (scene === 'quota-75') {
     metaMap.default = {
       title: 'demo-warn75@example.test',
       plan: 'Pro',
@@ -704,6 +889,9 @@ export function createMockManageClient(
   const nodeDownSet = new Set<string>(options.nodeDownIds ?? ['node-sg']);
   const runningSet = new Set<string>(options.runningAccountIds ?? []);
   const relocateDupMap = options.relocateDuplicateMap ?? {};
+  const relocateRestorableMap = options.relocateRestorableMap ?? {};
+  const relocateMidwayDupMap = options.relocateMidwayDuplicateMap ?? {};
+  const listLoginsError = options.forceListLoginsError ?? (scene === 'list-error' ? '无法读取登录进程列表：本地服务连接超时' : undefined);
 
   const flows = new Map<string, LoginFlowView>();
   const preset = buildPresetFlow(scene);
@@ -946,6 +1134,7 @@ export function createMockManageClient(
     },
 
     async listLogins(): Promise<LoginFlowSummary[]> {
+      if (listLoginsError) throw new Error(listLoginsError);
       return [...flows.values()].map(makeFlowSummary);
     },
 
@@ -1046,12 +1235,38 @@ export function createMockManageClient(
       if (!cur) throw new Error('登录流程已结束');
       if (decision === 'use-new') {
         const existingId = cur.duplicate?.existingAccountId;
+        const sourceAcc = cur.mode === 'relocate' && cur.targetAccountId
+          ? accounts.find((a) => a.id === cur.targetAccountId)
+          : undefined;
         if (existingId) {
-          accounts = accounts.map((a) => (
-            a.id === existingId
-              ? { ...a, place: cur.route.place, route: { ...cur.route }, loggedIn: true }
-              : a
-          ));
+          accounts = accounts.map((a) => {
+            if (sourceAcc && a.id === sourceAcc.id && sourceAcc.id !== existingId) {
+              return { ...a, movedTo: existingId, isDefault: false, delegateDefaults: [] };
+            }
+            if (a.id === existingId) {
+              return {
+                ...a,
+                place: cur.route.place,
+                route: { ...cur.route },
+                routeProblem: null,
+                loggedIn: true,
+                ...(sourceAcc
+                  ? {
+                    label: sourceAcc.label,
+                    isDefault: sourceAcc.isDefault || a.isDefault,
+                    displayGroup: sourceAcc.displayGroup ?? a.displayGroup,
+                    delegateDefaults: sourceAcc.delegateDefaults.length > 0 ? sourceAcc.delegateDefaults : a.delegateDefaults,
+                    disabled: sourceAcc.disabled,
+                    shown: sourceAcc.shown,
+                  }
+                  : {}),
+              };
+            }
+            if (sourceAcc?.isDefault && a.kind === sourceAcc.kind) {
+              return { ...a, isDefault: false };
+            }
+            return a;
+          });
         }
         return updateFlow(flowId, {
           status: 'done',
@@ -1113,15 +1328,53 @@ export function createMockManageClient(
       if (!target) throw new Error('找不到这个账号');
 
       const curRoute = effectiveRoute(target);
+
+      const transferAccountToExisting = (existingAccountId: string) => {
+        accounts = accounts.map((a) => {
+          if (a.id === accountId && accountId !== existingAccountId) {
+            return { ...a, movedTo: existingAccountId, isDefault: false, delegateDefaults: [] };
+          }
+          if (a.id === existingAccountId) {
+            return {
+              ...a,
+              place: route.place,
+              route: { ...route },
+              routeProblem: null,
+              loggedIn: true,
+              label: target.label,
+              isDefault: target.isDefault || a.isDefault,
+              displayGroup: target.displayGroup,
+              delegateDefaults: target.delegateDefaults.length > 0 ? [...target.delegateDefaults] : a.delegateDefaults,
+              disabled: target.disabled,
+              shown: target.shown,
+            };
+          }
+          if (target.isDefault && a.kind === target.kind) {
+            return { ...a, isDefault: false };
+          }
+          return a;
+        });
+        emitState();
+      };
+
+      // 同位置换线路（如虚拟机内切换节点或改直连）：直接更新
+      if (curRoute.place === route.place) {
+        const updated: ManagedAccountView = {
+          ...target,
+          place: route.place,
+          route: { ...route },
+          routeProblem: null,
+        };
+        accounts = accounts.map((a) => (a.id === accountId ? updated : a));
+        emitState();
+        return { status: 'updated', accountId, route: { ...route } };
+      }
+
+      // 跨位置 1：目标处已有同一账号 → duplicate，或带 onDuplicate 改用那一个并返回 restored
       const dup = relocateDupMap[accountId];
-      if (dup && curRoute.place !== route.place) {
+      if (dup) {
         if (routeOptions?.onDuplicate === 'use-existing') {
-          accounts = accounts.map((a) => (
-            a.kind === target.kind
-              ? { ...a, isDefault: a.id === dup.existingAccountId }
-              : a
-          ));
-          emitState();
+          transferAccountToExisting(dup.existingAccountId);
           return {
             status: 'restored',
             accountId: dup.existingAccountId,
@@ -1136,15 +1389,53 @@ export function createMockManageClient(
         };
       }
 
-      const updated: ManagedAccountView = {
-        ...target,
-        place: route.place,
-        route: { ...route },
-        routeProblem: null,
+      // 跨位置 2：目标处有以前的登录可直接恢复 → restored
+      const restorable = relocateRestorableMap[accountId];
+      if (restorable) {
+        transferAccountToExisting(restorable.existingAccountId);
+        return {
+          status: 'restored',
+          accountId: restorable.existingAccountId,
+          previousAccountId: accountId,
+          route: { ...route },
+        };
+      }
+
+      // 跨位置 3：一般情况必须走目标处登录（login-started），登录成功后才换账号；失败或取消原账号不变
+      const flowId = `flow-relocate-${seq++}`;
+      const now = Date.now();
+      let status: LoginFlowStatus = 'waiting';
+      let error: string | null = null;
+      let waiting: LoginFlowView['waiting'] = {
+        url: `https://auth.example.test/relocate/${flowId}`,
+        progress: '请在目标位置完成登录，完成后原账号将切换到新位置',
       };
-      accounts = accounts.map((a) => (a.id === accountId ? updated : a));
+      if (route.place === 'vm' && vm.state === 'missing') {
+        status = 'need-vm';
+        waiting = undefined;
+      } else if (route.place === 'vm' && route.via === 'node' && nodeDownSet.has(route.nodeId)) {
+        status = 'node-down';
+        waiting = undefined;
+        error = '所选代理节点暂时连不上，请重试、换节点或改用直连。';
+      }
+      const relocateFlow: LoginFlowView = {
+        flowId,
+        kind: target.kind,
+        family: ACCOUNT_KIND_FAMILY[target.kind],
+        route: { ...route },
+        mode: 'relocate',
+        targetAccountId: accountId,
+        accountId: null,
+        status,
+        waiting,
+        error,
+        createdAt: now,
+        updatedAt: now,
+      };
+      flows.set(flowId, relocateFlow);
+      emitFlow(relocateFlow);
       emitState();
-      return { status: 'updated', accountId, route: { ...route } };
+      return { status: 'login-started', flow: { ...relocateFlow, route: { ...relocateFlow.route } } };
     },
 
     async previewRemove(accountId: string): Promise<AccountRemovalCheck> {
@@ -1335,16 +1626,23 @@ export function createMockManageClient(
       if (opts?.fail) {
         return updateFlow(flowId, { status: 'failed', error: opts.fail, waiting: undefined });
       }
-      if (opts?.duplicate) {
-        const existing = accounts.find((a) => a.kind === cur.kind) ?? accounts[0];
+      const midwayDup = cur.mode === 'relocate' && cur.targetAccountId
+        ? relocateMidwayDupMap[cur.targetAccountId]
+        : undefined;
+      if (opts?.duplicate || midwayDup) {
+        const existing = midwayDup
+          ? accounts.find((a) => a.id === midwayDup.existingAccountId)
+          : (accounts.find((a) => a.kind === cur.kind && a.id !== cur.targetAccountId) ?? accounts[0]);
         return updateFlow(flowId, {
           status: 'duplicate',
           waiting: undefined,
           duplicate: {
-            existingAccountId: existing?.id ?? 'default',
-            existingPlace: existing?.place ?? 'host',
-            emailHint: 'd***@example.test',
-            message: '这个账号已经存在，请选择保留原位置或改用新位置。',
+            existingAccountId: midwayDup?.existingAccountId ?? existing?.id ?? 'default',
+            existingPlace: midwayDup?.existingPlace ?? existing?.place ?? cur.route.place,
+            emailHint: midwayDup?.emailHint ?? 'd***@example.test',
+            message: cur.mode === 'relocate'
+              ? '换位置登录中途发现目标处已有同一个账号，请选择改用这次新登录或放弃。'
+              : '这个账号已经存在，请选择保留原位置或改用新位置。',
           },
         });
       }

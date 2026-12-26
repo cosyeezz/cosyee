@@ -1,5 +1,7 @@
-// 统一登录流程 Hook：一处管理列表摘要、事件订阅、低频兜底轮询、关窗不中断、接回已有流程、取消与防重提交。
-// 敏感信息（登录地址、授权码、设备码、邮箱提示）仅存在组件内存 activeFlow 中，绝不写入日志、本地存储或地址栏。
+// 统一登录流程 Hook：以“窗口编号 + 流程编号”统一管理所有操作归属。
+// 规则：每次打开/切换/关闭窗口（含新增草稿、接回流程、直接重登、关窗）都推进窗口编号；
+// 每个在途操作记住自己的 (窗口编号, 流程编号)，返回时两者都匹配才改当前窗口，否则只刷新列表或触发新窗口重读。
+// 敏感信息（登录地址、授权码、设备码、密钥、邮箱提示）仅存在单次请求或组件内存，绝不写入日志、本地存储或错误回显。
 import { useCallback, useEffect, useRef, useState } from 'react';
 import type {
   LoginFlowSummary,
@@ -10,15 +12,68 @@ import type {
 import { extractLoginInProgress, type ManageClient } from './client';
 
 const POLL_INTERVAL_MS = 1000;
+const MIN_REDACT_LEN = 4;
+const REDACTED_MARK = '［已隐藏］';
 
 function errorMessage(error: unknown): string {
   if (error instanceof Error && error.message) return error.message;
   return '操作失败，请重试';
 }
 
+/**
+ * 统一错误出口脱敏：把本次提交的密钥、授权码等敏感值（含首尾空白差异与 URL 编码形式）替换为「［已隐藏］」。
+ * 少于 4 个字符的值不替换，避免把正常中文/英文错误句打碎。
+ */
+export function sanitizeErrorText(message: string, secrets?: readonly string[]): string {
+  if (!message || !secrets || secrets.length === 0) return message;
+  const candidates = new Set<string>();
+  for (const raw of secrets) {
+    if (!raw) continue;
+    const trimmed = raw.trim();
+    for (const variant of [raw, trimmed]) {
+      if (variant.length >= MIN_REDACT_LEN) {
+        candidates.add(variant);
+        try {
+          const encoded = encodeURIComponent(variant);
+          if (encoded.length >= MIN_REDACT_LEN) candidates.add(encoded);
+        } catch {
+          // 忽略无法编码的孤立代理项
+        }
+      }
+    }
+  }
+  if (candidates.size === 0) return message;
+  const ordered = [...candidates].sort((a, b) => b.length - a.length);
+  let out = message;
+  for (const token of ordered) {
+    if (out.includes(token)) {
+      out = out.split(token).join(REDACTED_MARK);
+    }
+  }
+  return out;
+}
+
+function sanitizeFlowView(
+  view: LoginFlowView | null,
+  secrets?: readonly string[],
+): LoginFlowView | null {
+  if (!view || !view.error || !secrets || secrets.length === 0) return view;
+  const nextErr = sanitizeErrorText(view.error, secrets);
+  return nextErr === view.error ? view : { ...view, error: nextErr };
+}
+
+export interface StartLoginOptions {
+  /** 来自草稿弹窗时传入其占有的窗口编号；未传时（如直接重登）自动推进新窗口编号 */
+  windowGen?: number;
+  /** 本次提交的敏感字段值（仅存单次请求内存，用于错误回显脱敏） */
+  secrets?: readonly string[];
+}
+
 export interface UseLoginFlowResult {
   /** 全部进行中流程的脱敏摘要 */
   flows: LoginFlowSummary[];
+  /** 登录列表读取失败原因（首次失败或刷新失败时在账号页展示，保留旧列表） */
+  listError: string | null;
   /** 当前弹窗展示的 flowId；null 表示窗口关闭 */
   openFlowId: string | null;
   /** 当前弹窗展示的完整流程视图（仅存组件内存） */
@@ -27,9 +82,7 @@ export interface UseLoginFlowResult {
   loadingFlow: boolean;
   /** 正在执行提交/重试/装虚拟机等操作（互斥防重复提交；不阻塞取消） */
   busy: boolean;
-  /** 是否有流程正在取消（独立于 busy，只防同一流程重复点取消） */
-  cancelling: boolean;
-  /** 正在取消中的流程 ID 集合（取消期间禁止在列表里点“继续登录”） */
+  /** 正在取消中的流程 ID 集合（按流程编号判断，互不影响其他流程的按钮） */
   cancellingIds: ReadonlySet<string>;
   /** 主动操作失败提示（窗口打开时显示在弹窗内，窗口关闭时显示在账号页） */
   error: string | null;
@@ -41,9 +94,13 @@ export interface UseLoginFlowResult {
   notice: string | null;
   clearError(): void;
   clearNotice(): void;
-  /** 启动新登录；若同一账号已有进行中流程，自动打开原流程；请求未返回前若用户关窗或切到别的流程则不再弹出 */
-  start(input: StartLoginInput): Promise<LoginFlowView | null>;
-  /** 打开并接回指定流程（推进窗口代数并立即清空旧流程内容） */
+  /** 重试读取登录列表 */
+  retryList(): Promise<void>;
+  /** 占有新的窗口编号（打开新增草稿或表单重登草稿时调用），使先前的在途登录请求归属失效 */
+  claimWindow(): number;
+  /** 启动新登录；若同一账号已有进行中流程，仅在窗口编号未变时自动接回打开 */
+  start(input: StartLoginInput, options?: StartLoginOptions): Promise<LoginFlowView | null>;
+  /** 打开并接回指定流程（推进窗口编号并立即清空旧流程内容） */
   open(flowId: string): Promise<LoginFlowView | null>;
   /** 关窗但不结束流程，保留在后台可随时接回 */
   hide(): void;
@@ -51,8 +108,8 @@ export interface UseLoginFlowResult {
   cancel(flowId: string): Promise<void>;
   /** 同步提交授权码 */
   submitCode(flowId: string, code: string): Promise<LoginFlowView | null>;
-  /** 回答登录流程提问 */
-  submitAnswer(flowId: string, promptId: string, value: string): Promise<LoginFlowView | null>;
+  /** 回答登录流程提问（sensitive=true 时错误文字脱敏） */
+  submitAnswer(flowId: string, promptId: string, value: string, sensitive?: boolean): Promise<LoginFlowView | null>;
   /** 同意安装虚拟机 */
   confirmInstallVm(flowId: string): Promise<LoginFlowView | null>;
   /** 重试当前流程 */
@@ -65,6 +122,7 @@ export interface UseLoginFlowResult {
 
 export function useLoginFlow(client: ManageClient): UseLoginFlowResult {
   const [flows, setFlows] = useState<LoginFlowSummary[]>([]);
+  const [listError, setListError] = useState<string | null>(null);
   const [openFlowId, setOpenFlowId] = useState<string | null>(null);
   const [activeFlow, setActiveFlow] = useState<LoginFlowView | null>(null);
   const [loadingFlow, setLoadingFlow] = useState(false);
@@ -80,7 +138,7 @@ export function useLoginFlow(client: ManageClient): UseLoginFlowResult {
   const openFlowIdRef = useRef<string | null>(null);
   openFlowIdRef.current = openFlowId;
 
-  /** 窗口代数：每次 hide()、open()、当前窗 cancel() 递增，确保旧请求晚到后不会抢走或重新弹出窗口 */
+  /** 窗口编号：每次打开草稿、接回流程、直接重登、关窗、取消当前窗都递增 */
   const windowGenRef = useRef(0);
 
   /** 每个流程的请求序号（单调递增），只接受不早于最近一次已采用结果的回复 */
@@ -91,10 +149,10 @@ export function useLoginFlow(client: ManageClient): UseLoginFlowResult {
   const nextListSeqRef = useRef(0);
   const appliedListSeqRef = useRef(0);
 
-  /** 正在取消中的流程集合（只防同一流程重复取消，失败或完成后立即移除，不再永久封锁） */
+  /** 正在取消中的流程集合（按 flowId 独立管理，互不干扰） */
   const cancellingFlowsRef = useRef<Set<string>>(new Set());
 
-  /** 每个流程最近一次取消时的请求序号：取消前发出的操作晚到后，成功和失败都不再改界面 */
+  /** 每个流程最近一次取消时的请求序号：取消前发出的操作晚到后不再改界面 */
   const cancelSeqRef = useRef<Map<string, number>>(new Map());
 
   const syncCancellingIds = useCallback(() => {
@@ -106,15 +164,16 @@ export function useLoginFlow(client: ManageClient): UseLoginFlowResult {
     flowId: string,
     seq: number,
     view: LoginFlowView | null,
-    reopenIfGen?: number,
+    expectedGen: number,
+    reopenWindow = false,
   ): boolean => {
     if (!mountedRef.current) return false;
+    if (windowGenRef.current !== expectedGen) return false;
     const lastApplied = appliedFlowSeqRef.current.get(flowId) ?? 0;
     if (seq < lastApplied) return false;
     appliedFlowSeqRef.current.set(flowId, seq);
 
-    if (reopenIfGen !== undefined) {
-      if (windowGenRef.current !== reopenIfGen) return false;
+    if (reopenWindow) {
       openFlowIdRef.current = flowId;
       setOpenFlowId(flowId);
     }
@@ -139,27 +198,32 @@ export function useLoginFlow(client: ManageClient): UseLoginFlowResult {
       if (seq < appliedListSeqRef.current) return;
       appliedListSeqRef.current = seq;
       setFlows(list);
-    } catch {
-      // 列表刷新失败不覆盖当前弹窗主动报错
+      setListError(null);
+    } catch (e) {
+      if (!mountedRef.current) return;
+      if (seq < appliedListSeqRef.current) return;
+      appliedListSeqRef.current = seq;
+      // 首次读取失败展示原因与重试；后续刷新失败保留旧列表并提示，不清空
+      setListError(errorMessage(e));
     }
   }, [client]);
 
   const fetchFlow = useCallback(async (
     flowId: string,
     isPoll = false,
-    expectedGen?: number,
+    expectedGen = windowGenRef.current,
   ): Promise<LoginFlowView | null> => {
     const seq = ++nextReqSeqRef.current;
     try {
       const view = await client.getLogin(flowId);
       if (!mountedRef.current) return null;
-      if (expectedGen !== undefined && windowGenRef.current !== expectedGen) return null;
-      const adopted = adoptFlowView(flowId, seq, view);
+      if (windowGenRef.current !== expectedGen) return null;
+      const adopted = adoptFlowView(flowId, seq, view, expectedGen);
       if (adopted && isPoll) setPollError(null);
       return view;
     } catch (e) {
       if (!mountedRef.current) return null;
-      if (expectedGen !== undefined && windowGenRef.current !== expectedGen) return null;
+      if (windowGenRef.current !== expectedGen) return null;
       const lastApplied = appliedFlowSeqRef.current.get(flowId) ?? 0;
       if (seq < lastApplied) return null;
       if (openFlowIdRef.current === flowId) {
@@ -203,26 +267,31 @@ export function useLoginFlow(client: ManageClient): UseLoginFlowResult {
   }, [shouldPoll, openFlowId, fetchFlow]);
 
   /**
-   * 流程内操作（提交、回答、装虚拟机、重试、换出口、重复账号选择）的唯一执行入口：互斥、采用结果、显示失败。
-   * 操作期间轮询可能先返回：失败原因仍要显示；成功结果若被更晚发出的读取挡下，再读一次最新状态。
+   * 流程内操作（提交、回答、装虚拟机、重试、换出口、重复账号选择）的唯一执行入口：
+   * 记住发起时的 (opGen, flowId)，返回时两者都匹配才改窗口；若已关窗再接回同一流程，
+   * 旧操作失败不写新窗口，旧操作成功也不直接覆盖新窗口，仅触发新窗口重新读取。
    */
   const runFlowOp = useCallback(async (
     flowId: string,
     call: () => Promise<LoginFlowView>,
-    closeOnSuccess = false,
+    opts?: { closeOnSuccess?: boolean; secrets?: readonly string[] },
   ): Promise<LoginFlowView | null> => {
     if (busyRef.current) return null;
     busyRef.current = true;
     setBusy(true);
     setError(null);
+    const opGen = windowGenRef.current;
     const seq = ++nextReqSeqRef.current;
-    const isCurrent = () => mountedRef.current
+    const notCancelled = () => seq > (cancelSeqRef.current.get(flowId) ?? 0);
+    const belongsToWindow = () => mountedRef.current
+      && windowGenRef.current === opGen
       && openFlowIdRef.current === flowId
-      && seq > (cancelSeqRef.current.get(flowId) ?? 0);
+      && notCancelled();
     try {
-      const view = await call();
-      if (closeOnSuccess) {
-        if (isCurrent()) {
+      const rawView = await call();
+      const view = sanitizeFlowView(rawView, opts?.secrets)!;
+      if (opts?.closeOnSuccess) {
+        if (belongsToWindow()) {
           appliedFlowSeqRef.current.set(flowId, ++nextReqSeqRef.current);
           windowGenRef.current += 1;
           openFlowIdRef.current = null;
@@ -231,19 +300,39 @@ export function useLoginFlow(client: ManageClient): UseLoginFlowResult {
           setLoadingFlow(false);
           setPollError(null);
         }
-      } else if (!adoptFlowView(flowId, seq, view) && isCurrent()) {
+      } else if (belongsToWindow()) {
+        if (!adoptFlowView(flowId, seq, view, opGen)) {
+          void fetchFlow(flowId, true, opGen);
+        }
+      } else if (mountedRef.current && openFlowIdRef.current === flowId && notCancelled()) {
+        // 同一流程关窗后又重新接回：不直接写新窗口，改由新窗口触发一次读取
         void fetchFlow(flowId, true, windowGenRef.current);
       }
       void refreshList();
       return view;
     } catch (e) {
-      if (isCurrent()) setError(errorMessage(e));
+      if (belongsToWindow()) {
+        setError(sanitizeErrorText(errorMessage(e), opts?.secrets));
+      }
       return null;
     } finally {
       busyRef.current = false;
       if (mountedRef.current) setBusy(false);
     }
   }, [adoptFlowView, fetchFlow, refreshList]);
+
+  const claimWindow = useCallback((): number => {
+    const gen = ++windowGenRef.current;
+    openFlowIdRef.current = null;
+    setOpenFlowId(null);
+    setActiveFlow(null);
+    setLoadingFlow(false);
+    setError(null);
+    setCancelError(null);
+    setPollError(null);
+    setNotice(null);
+    return gen;
+  }, []);
 
   const open = useCallback(async (flowId: string): Promise<LoginFlowView | null> => {
     // 取消进行中禁止重新打开该流程
@@ -252,7 +341,6 @@ export function useLoginFlow(client: ManageClient): UseLoginFlowResult {
     setCancelError(null);
     setPollError(null);
     setNotice(null);
-    // 推进窗口代数，防止先前在途的 start() 晚到后抢走当前窗口
     const gen = ++windowGenRef.current;
     // 切换流程时立即清空上一个流程的视图，避免短暂露出旧网址/设备码
     setActiveFlow((prev) => (prev?.flowId === flowId ? prev : null));
@@ -267,7 +355,10 @@ export function useLoginFlow(client: ManageClient): UseLoginFlowResult {
     return view;
   }, [fetchFlow, refreshList]);
 
-  const start = useCallback(async (input: StartLoginInput): Promise<LoginFlowView | null> => {
+  const start = useCallback(async (
+    input: StartLoginInput,
+    options?: StartLoginOptions,
+  ): Promise<LoginFlowView | null> => {
     if (busyRef.current) return null;
     busyRef.current = true;
     setBusy(true);
@@ -275,19 +366,33 @@ export function useLoginFlow(client: ManageClient): UseLoginFlowResult {
     setCancelError(null);
     setPollError(null);
     setNotice(null);
-    const gen = windowGenRef.current;
+    // 草稿启动沿用草稿占有的窗口编号；直接重登等无草稿场景推进一个新窗口编号并清掉上一窗口加载态
+    let gen: number;
+    if (options?.windowGen !== undefined) {
+      gen = options.windowGen;
+    } else {
+      gen = ++windowGenRef.current;
+      openFlowIdRef.current = null;
+      setOpenFlowId(null);
+      setActiveFlow(null);
+      setLoadingFlow(false);
+    }
     const seq = ++nextReqSeqRef.current;
+    const secrets = [
+      ...(options?.secrets ?? []),
+      ...(input.apiKey ? [input.apiKey] : []),
+    ];
     try {
-      const view = await client.startLogin(input);
+      const rawView = await client.startLogin(input);
       if (!mountedRef.current) return null;
-      // 如果用户在请求未返回前已经关窗或打开了另一条流程，只刷新后台列表，不再把窗口弹出
-      adoptFlowView(view.flowId, seq, view, gen);
+      const view = sanitizeFlowView(rawView, secrets)!;
+      // 仅当窗口编号仍属于本次启动时才弹出并展示，否则只刷新列表让用户在后台看到
+      adoptFlowView(view.flowId, seq, view, gen, true);
       void refreshList();
       return view;
     } catch (e) {
       const inProgress = extractLoginInProgress(e);
       if (inProgress) {
-        // 同一账号已有登录流程：仅在窗口代数未变时自动接回打开
         if (windowGenRef.current !== gen) {
           void refreshList();
           return null;
@@ -307,7 +412,7 @@ export function useLoginFlow(client: ManageClient): UseLoginFlowResult {
         return existing;
       }
       if (mountedRef.current && windowGenRef.current === gen) {
-        setError(errorMessage(e));
+        setError(sanitizeErrorText(errorMessage(e), secrets));
       }
       return null;
     } finally {
@@ -328,11 +433,10 @@ export function useLoginFlow(client: ManageClient): UseLoginFlowResult {
   }, [refreshList]);
 
   const cancel = useCallback(async (flowId: string) => {
-    // 取消独立于 runExclusive，不检查 busyRef，只防同一流程重复取消
+    // 取消独立于 busy，只防同一流程重复取消，绝不影响其他流程
     if (cancellingFlowsRef.current.has(flowId)) return;
     cancellingFlowsRef.current.add(flowId);
     syncCancellingIds();
-    // 推进序号，确保取消前已发出的在途请求晚到后全部被丢弃（不依赖永久标记）
     const cancelSeq = ++nextReqSeqRef.current;
     appliedFlowSeqRef.current.set(flowId, cancelSeq);
     cancelSeqRef.current.set(flowId, cancelSeq);
@@ -351,7 +455,6 @@ export function useLoginFlow(client: ManageClient): UseLoginFlowResult {
     try {
       await client.cancelLogin(flowId);
     } catch (e) {
-      // 取消失败时由账号页提示条显示原因，且在 finally 中撤销取消中标记
       if (mountedRef.current) setCancelError(errorMessage(e));
     } finally {
       cancellingFlowsRef.current.delete(flowId);
@@ -361,11 +464,15 @@ export function useLoginFlow(client: ManageClient): UseLoginFlowResult {
   }, [client, refreshList, syncCancellingIds]);
 
   const submitCode = useCallback((flowId: string, code: string) => (
-    runFlowOp(flowId, () => client.submitLoginCode(flowId, code))
+    runFlowOp(flowId, () => client.submitLoginCode(flowId, code), { secrets: [code] })
   ), [client, runFlowOp]);
 
-  const submitAnswer = useCallback((flowId: string, promptId: string, value: string) => (
-    runFlowOp(flowId, () => client.submitLoginAnswer(flowId, promptId, value))
+  const submitAnswer = useCallback((flowId: string, promptId: string, value: string, sensitive = false) => (
+    runFlowOp(
+      flowId,
+      () => client.submitLoginAnswer(flowId, promptId, value),
+      sensitive ? { secrets: [value] } : undefined,
+    )
   ), [client, runFlowOp]);
 
   const confirmInstallVm = useCallback((flowId: string) => (
@@ -380,18 +487,17 @@ export function useLoginFlow(client: ManageClient): UseLoginFlowResult {
     runFlowOp(flowId, () => client.updateLoginRoute(flowId, route))
   ), [client, runFlowOp]);
 
-  // 放弃本次登录成功后直接关窗，不再显示已作废的流程
   const resolveDuplicate = useCallback((flowId: string, decision: 'use-new' | 'discard') => (
-    runFlowOp(flowId, () => client.resolveDuplicate(flowId, decision), decision === 'discard')
+    runFlowOp(flowId, () => client.resolveDuplicate(flowId, decision), { closeOnSuccess: decision === 'discard' })
   ), [client, runFlowOp]);
 
   return {
     flows,
+    listError,
     openFlowId,
     activeFlow,
     loadingFlow,
     busy,
-    cancelling: cancellingIds.size > 0,
     cancellingIds,
     error,
     cancelError,
@@ -402,6 +508,8 @@ export function useLoginFlow(client: ManageClient): UseLoginFlowResult {
       setCancelError(null);
     }, []),
     clearNotice: useCallback(() => setNotice(null), []),
+    retryList: refreshList,
+    claimWindow,
     start,
     open,
     hide,

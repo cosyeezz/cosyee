@@ -1,8 +1,9 @@
 // 账号页：账号类型导航、进行中登录接回条、账号行、线路展开、能力驱动操作菜单。
-import { useRef, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import {
   quotaRemainTone,
   quotaSeverity,
+  type AccountActionName,
   type AccountCapabilities,
   type AccountKind,
   type AccountRemovalCheck,
@@ -34,6 +35,16 @@ import type { AccountDisplayMeta, ManageEnvironment, PageNotice, SnapshotState }
 
 /** 单行线路图里最多带几个走同一出口的账号 */
 const PEERS = 3;
+
+/** 本段无需参数界面即可直接执行的无参动作（按 AccountActionPayloadMap 契约判断，不按账号类型判断） */
+export type VoidAccountActionName = 'reset-probe' | 'service-status' | 'service-start' | 'service-stop';
+
+export function isVoidAccountAction(name: AccountActionName): name is VoidAccountActionName {
+  return name === 'reset-probe'
+    || name === 'service-status'
+    || name === 'service-start'
+    || name === 'service-stop';
+}
 
 function toRemovalCheck(check: AccountRemovalCheck | null): RemovalCheck | null {
   if (!check) return null;
@@ -125,6 +136,9 @@ export interface AccountsPageProps {
   statusNotice?: PageNotice | null;
   /** 正在取消中的登录流程 ID（取消期间禁用继续登录/放弃按钮） */
   cancellingFlowIds?: ReadonlySet<string>;
+  /** 登录列表读取失败原因与重试 */
+  flowListError?: string | null;
+  onRetryFlowList?: () => void;
   /** 首次读取状态 */
   snapshotState?: SnapshotState;
   snapshotError?: string | null;
@@ -140,7 +154,7 @@ export interface AccountsPageProps {
   onToggleDisabled: (account: ManagedAccountView) => void;
   onSetDefault: (account: ManagedAccountView) => void;
   onTestAccount: (account: ManagedAccountView) => void;
-  onRunAction: (account: ManagedAccountView, actionName: AccountCapabilities['actions'][number]['name']) => void;
+  onRunAction: (account: ManagedAccountView, actionName: VoidAccountActionName) => void;
   /** 去代理节点页添加；带账号时是给它换线路 */
   onAddNode: (account?: ManagedAccountView) => void;
 }
@@ -158,6 +172,8 @@ export function AccountsPage({
   getMeta,
   statusNotice,
   cancellingFlowIds,
+  flowListError,
+  onRetryFlowList,
   snapshotState = 'ready',
   snapshotError,
   onRetrySnapshot,
@@ -179,6 +195,26 @@ export function AccountsPage({
   const [removingId, setRemovingId] = useState<string | null>(null);
   const [removalCheck, setRemovalCheck] = useState<RemovalCheck | null>(null);
   const removalSeqRef = useRef(0);
+  const prevRemovingIdRef = useRef<string | null>(null);
+
+  // 移除确认卡关闭（取消/Esc/确认移除）后，把焦点归还到该行「⋯」按钮或账号页内合理位置
+  useEffect(() => {
+    const prev = prevRemovingIdRef.current;
+    prevRemovingIdRef.current = removingId;
+    if (!prev || removingId) return;
+    const raf = window.requestAnimationFrame(() => {
+      const rowMore = document.querySelector<HTMLElement>(`[data-row="${prev}"] button.cz-am-more`);
+      if (rowMore && rowMore.isConnected && rowMore.getClientRects().length > 0) {
+        rowMore.focus({ preventScroll: true });
+        return;
+      }
+      const fallback = document.querySelector<HTMLElement>(
+        '#cz-mg-accounts .cz-am-head-acts button:not(:disabled), #cz-mg-accounts .cz-am-row__head',
+      );
+      fallback?.focus({ preventScroll: true });
+    });
+    return () => window.cancelAnimationFrame(raf);
+  }, [removingId]);
 
   const list = accounts.filter((a) => a.kind === kind && !a.movedTo);
   const kindCap = capabilitiesMap[kind];
@@ -216,11 +252,13 @@ export function AccountsPage({
     const hasRouteProblem = Boolean(account.routeProblem || routeLost);
     const hasLoginProblem = !account.loggedIn;
 
-    // 节点不通优先于重新登录：先重试/换节点，纯登录失效才给重新登录
+    // 节点不通优先于重新登录：先重试/换节点（不支持测试的类型不显示「重试」），纯登录失效才给重新登录
     const problem = hasRouteProblem
       ? {
         text: account.routeProblem ?? '代理节点暂时连不上',
-        action: { label: '重试', onClick: () => onRetryRoute(account) },
+        action: account.capabilities.supportsTest
+          ? { label: '重试', onClick: () => onRetryRoute(account) }
+          : undefined,
       }
       : hasLoginProblem
         ? {
@@ -231,24 +269,37 @@ export function AccountsPage({
           ? { text: meta.problemText }
           : undefined;
 
-    const quotaWindows: QuotaWindow[] = (meta?.quotaWindows ?? []).map((w) => ({
-      key: w.key,
-      label: w.label,
-      percent: w.usedPercent,
-      severity: quotaSeverity(w.usedPercent, w.reported),
-      resetsAt: w.resetsAt ?? null,
-    }));
-    const worstReportedCritical = (meta?.quotaWindows ?? []).some((w) => w.reported === 'critical');
-    const summary: RowSummary = meta?.summary
-      ?? (quotaWindows.length > 0
-        ? { kind: 'pct', left: Math.max(0, Math.min(100, Math.round(100 - quotaWindows[0]!.percent))) }
-        : { kind: 'none' });
+    const showQuota = account.capabilities.supportsQuota;
+    const quotaWindows: QuotaWindow[] = showQuota
+      ? (meta?.quotaWindows ?? []).map((w) => ({
+        key: w.key,
+        label: w.label,
+        percent: w.usedPercent,
+        severity: quotaSeverity(w.usedPercent, w.reported),
+        resetsAt: w.resetsAt ?? null,
+      }))
+      : [];
+    const worstReportedCritical = showQuota && (meta?.quotaWindows ?? []).some((w) => w.reported === 'critical');
+    const summary: RowSummary = !showQuota
+      ? { kind: 'none' }
+      : (meta?.summary
+        ?? (quotaWindows.length > 0
+          ? { kind: 'pct', left: Math.max(0, Math.min(100, Math.round(100 - quotaWindows[0]!.percent))) }
+          : { kind: 'none' }));
     const summaryTone = summary.kind === 'pct' ? quotaRemainTone(summary.left) : 'ok';
     const flag = meta?.flag
       ?? (worstReportedCritical
         ? { text: '上游已拒绝请求', tone: 'danger' as const }
         : undefined);
-    const detailNode = meta?.detail ?? (quotaWindows.length > 0 ? <QuotaLines windows={quotaWindows} /> : null);
+    const detailNode = showQuota
+      ? (meta?.detail ?? (quotaWindows.length > 0 ? <QuotaLines windows={quotaWindows} /> : null))
+      : null;
+
+    // 动作按声明的位置过滤；需要参数且本段没有参数界面的动作不显示，不再传 undefined as never
+    const visibleActions = account.capabilities.actions.filter((act) => (
+      isVoidAccountAction(act.name)
+      && (!act.places || act.places.includes(curRoute.place))
+    ));
 
     const menu: RowMenuItem[] = [
       {
@@ -285,10 +336,12 @@ export function AccountsPage({
           onSelect: () => onTestAccount(account),
         }]
         : []),
-      ...account.capabilities.actions.map((act) => ({
+      ...visibleActions.map((act) => ({
         key: `act-${act.name}`,
         label: act.label,
-        onSelect: () => onRunAction(account, act.name),
+        onSelect: () => {
+          if (isVoidAccountAction(act.name)) onRunAction(account, act.name);
+        },
       })),
       {
         key: 'disabled',
@@ -451,6 +504,14 @@ export function AccountsPage({
             role={statusNotice.tone === 'danger' ? 'alert' : 'status'}
           >
             {statusNotice.text}
+          </div>
+        )}
+        {flowListError && (
+          <div className="cz-mg-notice is-bad cz-mg-notice--row" role="alert">
+            <span>读取进行中的登录失败：{flowListError}</span>
+            {onRetryFlowList && (
+              <Button size="sm" onClick={onRetryFlowList}>重试</Button>
+            )}
           </div>
         )}
         {kindCap && !kindCap.places.includes('vm') && kindCap.vmUnavailableReason && (

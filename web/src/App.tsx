@@ -8,7 +8,14 @@ import { lazyRetry } from './core/lazyRetry';
 
 const BrowserWindowApp = lazyRetry(() => import('./ui/browser/BrowserWindowApp').then((m) => ({ default: m.BrowserWindowApp })), 'browser-window-app');
 const PanelWindowApp = lazyRetry(() => import('./ui/popout/PanelWindowApp').then((m) => ({ default: m.PanelWindowApp })), 'panel-window-app');
-const devPages = import.meta.glob<{ default: React.ComponentType }>('./dev/*.tsx');
+const devPages = import.meta.glob<{ default: React.ComponentType }>(['./dev/*.tsx', '!./dev/manage.tsx']);
+
+function loadDevPage(dev: string): (() => Promise<{ default: React.ComponentType }>) | undefined {
+  if (import.meta.env.DEV && dev === 'manage') {
+    return () => import('./dev/manage.tsx');
+  }
+  return devPages[`./dev/${dev}.tsx`];
+}
 
 export function App() {
   // 内置浏览器的独立窗口（桌面端「在独立窗口中打开」）
@@ -32,8 +39,11 @@ export function App() {
   }
   const dev = new URLSearchParams(location.search).get('dev');
   if (dev) {
-    const loader = devPages[`./dev/${dev}.tsx`];
-    if (!loader) return <div style={{ padding: 24 }}>没有 dev 页：{dev}（可用：{Object.keys(devPages).join(', ')}）</div>;
+    const loader = loadDevPage(dev);
+    if (!loader) {
+      const avail = [...Object.keys(devPages), ...(import.meta.env.DEV ? ['./dev/manage.tsx'] : [])];
+      return <div style={{ padding: 24 }}>没有 dev 页：{dev}（可用：{avail.join(', ')}）</div>;
+    }
     const Page = lazy(loader);
     return (
       <Suspense fallback={null}>

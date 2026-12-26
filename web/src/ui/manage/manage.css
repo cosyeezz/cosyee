@@ -5,7 +5,24 @@
 .cz-mg-tabs { flex: none; }
 
 /* 账号行包装与线路标签条 */
-.cz-mg-row-wrap { display: flex; flex-direction: column; }
+.cz-mg-row-wrap { display: flex; flex-direction: column; min-width: 0; max-width: 100%; }
+/* ManageClient 暂未接额度面板眼睛开关回调，不渲染空按钮（第二段接线后放开） */
+.cz-mg .cz-am-eye { display: none; }
+/* 380px 窄屏与长连续错误文字保护：不改禁动文件 AccountManagerRow，在本块外层约束换行与边界 */
+.cz-mg .cz-am-row { min-width: 0; max-width: 100%; overflow: hidden; }
+.cz-mg .cz-am-row__head { min-width: 0; gap: var(--sp-2); }
+.cz-mg .cz-am-row__top { flex-wrap: wrap; row-gap: 2px; }
+.cz-mg .cz-am-problem {
+  min-width: 0; max-width: 100%; flex-wrap: wrap; align-items: flex-start; gap: 4px 8px;
+}
+.cz-mg .cz-am-problem > span {
+  flex: 1 1 120px; min-width: 0; max-width: 100%;
+  display: flex; align-items: flex-start; gap: 5px;
+  overflow-wrap: anywhere; word-break: break-word; line-height: 1.35;
+}
+.cz-mg .cz-am-problem i { flex: none; margin-top: 5px; }
+.cz-mg .cz-am-problem > .cz-am-fix { flex: none; }
+.cz-mg .cz-am-actions { flex: none; }
 .cz-mg-row-bar {
   display: flex; align-items: center; flex-wrap: wrap; gap: var(--sp-2);
   padding: 0 10px 6px;
@@ -15,7 +32,13 @@
   margin: 0 10px var(--sp-2); padding: var(--sp-1) var(--sp-2);
   border-radius: var(--r-sm); background: color-mix(in srgb, var(--accent) 10%, transparent);
   color: var(--text); font-size: var(--fs-xs);
+  overflow-wrap: anywhere;
 }
+.cz-mg-notice--row {
+  display: flex; align-items: center; justify-content: space-between; gap: var(--sp-2); flex-wrap: wrap;
+}
+.cz-mg-notice--row > span { flex: 1 1 140px; min-width: 0; }
+.cz-mg-notice--row > button { flex: none; }
 .cz-mg-notice.is-bad {
   background: color-mix(in srgb, var(--danger) 14%, transparent);
   color: var(--danger);

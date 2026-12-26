@@ -15,7 +15,7 @@ import { useMorph } from '../motion/morph';
 import { DialogError } from '../sidebar/accountDialogParts';
 import { useDismiss } from '../sidebar/useDismiss';
 import { useFocusTrap } from '../sidebar/useFocusTrap';
-import { AccountsPage } from './AccountsPage';
+import { AccountsPage, type VoidAccountActionName } from './AccountsPage';
 import { extractLoginInProgress, type ManageClient } from './client';
 import { LoginDialog, type LoginDraft } from './LoginDialog';
 import {
@@ -108,6 +108,7 @@ export function ManageDialog({
   const [snapshotState, setSnapshotState] = useState<SnapshotState>('loading');
   const [snapshotError, setSnapshotError] = useState<string | null>(null);
   const [pageNotice, setPageNotice] = useState<PageNotice | null>(null);
+  const [loginBusyNotice, setLoginBusyNotice] = useState(false);
   const [busyKeys, setBusyKeys] = useState<ReadonlySet<string>>(() => new Set());
 
   const [draft, setDraft] = useState<LoginDraft | null>(null);
@@ -121,9 +122,13 @@ export function ManageDialog({
   const snapshotSeqRef = useRef(0);
   const appliedSnapshotSeqRef = useRef(0);
   const busyKeysRef = useRef<Set<string>>(new Set());
-  const draftSeqRef = useRef(0);
 
   const loginFlow = useLoginFlow(client);
+
+  // 忙碌提示只由登录忙碌状态本身清除：不论上一个操作是新增草稿还是直接重登，结束即自动消失，不误清其他提示
+  useEffect(() => {
+    if (!loginFlow.busy) setLoginBusyNotice(false);
+  }, [loginFlow.busy]);
 
   const capabilitiesMap = useMemo(() => {
     const map: Partial<Record<AccountKind, AccountCapabilities>> = {};
@@ -224,6 +229,8 @@ export function ManageDialog({
 
   const scrimRef = useRef<HTMLDivElement>(null);
   const panelRef = useRef<HTMLDivElement>(null);
+  const lastPanelFocusRef = useRef<HTMLElement | null>(null);
+  const returnFocusRef = useRef<HTMLElement | null>(null);
   const { requestClose } = useMorph(panelRef, { scrimRef, restoreFocus: true });
   const close = useCallback(() => requestClose(onClose), [requestClose, onClose]);
   useFocusTrap(panelRef);
@@ -232,6 +239,53 @@ export function ManageDialog({
     if (!panelRef.current?.contains(document.activeElement)) {
       panelRef.current?.focus({ preventScroll: true });
     }
+  }, []);
+
+  // 记录管理面板内最近一次获得焦点或被按下的触发按钮（Radix 下拉菜单挂在 body 上，不会污染此记录）
+  useEffect(() => {
+    const panel = panelRef.current;
+    if (!panel) return;
+    const remember = (target: EventTarget | null) => {
+      if (!(target instanceof HTMLElement) || !panel.contains(target)) return;
+      const interactive = target.closest<HTMLElement>(
+        'button:not(:disabled), a[href], [role="tab"], [tabindex]:not([tabindex="-1"])',
+      );
+      if (interactive && panel.contains(interactive)) {
+        lastPanelFocusRef.current = interactive;
+      }
+    };
+    const onFocusIn = (e: FocusEvent) => remember(e.target);
+    const onPointerDown = (e: PointerEvent) => remember(e.target);
+    panel.addEventListener('focusin', onFocusIn, true);
+    panel.addEventListener('pointerdown', onPointerDown, true);
+    return () => {
+      panel.removeEventListener('focusin', onFocusIn, true);
+      panel.removeEventListener('pointerdown', onPointerDown, true);
+    };
+  }, []);
+
+  const restoreFocusToPanel = useCallback((preferred?: HTMLElement | null) => {
+    const panel = panelRef.current;
+    if (!panel) return;
+    const canFocus = (el: HTMLElement | null | undefined): el is HTMLElement => (
+      !!el
+      && el.isConnected
+      && panel.contains(el)
+      && !(el as HTMLButtonElement).disabled
+      && el.getClientRects().length > 0
+    );
+    if (canFocus(preferred)) {
+      preferred.focus({ preventScroll: true });
+      return;
+    }
+    const fallback = panel.querySelector<HTMLElement>(
+      '.cz-am-head-acts button:not(:disabled), .cz-am-row__head, .cz-mg-page button:not(:disabled), .cz-am-nav__item',
+    );
+    if (canFocus(fallback)) {
+      fallback.focus({ preventScroll: true });
+      return;
+    }
+    panel.focus({ preventScroll: true });
   }, []);
 
   const getMeta = useCallback(
@@ -244,9 +298,10 @@ export function ManageDialog({
   );
 
   const startAdd = useCallback((targetKind: AccountKind, route: Route) => {
-    loginFlow.clearError();
-    loginFlow.clearNotice();
-    setDraft({ draftId: ++draftSeqRef.current, kind: targetKind, route });
+    setLoginBusyNotice(false);
+    // 打开新增草稿必须推进窗口编号，使更早发起的直接重登等请求归属失效，不再抢走草稿窗口
+    const windowGen = loginFlow.claimWindow();
+    setDraft({ draftId: windowGen, kind: targetKind, route });
   }, [loginFlow]);
 
   const startRelogin = useCallback((account: ManagedAccountView) => {
@@ -262,21 +317,22 @@ export function ManageDialog({
       : [];
     if (single && singleVisible.every((f) => !f.required)) {
       if (loginFlow.busy) {
-        setPageNotice({ text: LOGIN_BUSY_TEXT, tone: 'info' });
+        setLoginBusyNotice(true);
         return;
       }
+      setLoginBusyNotice(false);
       void loginFlow.start({
         kind: account.kind,
         route,
         accountId: account.id,
         method: single.id,
-      }).then(() => {
-        if (mountedRef.current) setPageNotice((cur) => (cur?.text === LOGIN_BUSY_TEXT ? null : cur));
       });
       return;
     }
+    setLoginBusyNotice(false);
+    const windowGen = loginFlow.claimWindow();
     setDraft({
-      draftId: ++draftSeqRef.current,
+      draftId: windowGen,
       kind: account.kind,
       route,
       accountId: account.id,
@@ -409,27 +465,69 @@ export function ManageDialog({
 
   const activeFlow = loginFlow.activeFlow;
   const loginDialogOpen = Boolean(activeFlow || loginFlow.openFlowId || draft);
+  const subDialogOpen = Boolean(loginDialogOpen || moving || relocateDup);
+  const prevSubDialogOpenRef = useRef(false);
+
+  // 协调二级弹窗的进入与退出焦点：从下拉菜单打开时保证焦点落在弹窗内；关闭后无论中间是否按过 Tab 都回到触发按钮或合理位置
+  useEffect(() => {
+    const wasOpen = prevSubDialogOpenRef.current;
+    prevSubDialogOpenRef.current = subDialogOpen;
+    if (subDialogOpen && !wasOpen) {
+      returnFocusRef.current = lastPanelFocusRef.current;
+      const focusTopDialog = () => {
+        const dialogs = document.querySelectorAll<HTMLElement>('.ui-dialog');
+        const top = dialogs.item(dialogs.length - 1);
+        if (!top || top.contains(document.activeElement)) return;
+        const auto = top.querySelector<HTMLElement>('[data-autofocus]:not(:disabled)');
+        (auto ?? top).focus({ preventScroll: true });
+      };
+      const raf1 = window.requestAnimationFrame(() => {
+        focusTopDialog();
+      });
+      return () => window.cancelAnimationFrame(raf1);
+    }
+    if (!subDialogOpen && wasOpen) {
+      const target = returnFocusRef.current;
+      returnFocusRef.current = null;
+      // 同步立即归还一次避免出现 body 空窗期，并在下一帧兜底防动画/菜单收尾抢焦
+      restoreFocusToPanel(target);
+      const raf = window.requestAnimationFrame(() => {
+        if (!panelRef.current?.contains(document.activeElement)) {
+          restoreFocusToPanel(target);
+        }
+      });
+      return () => window.cancelAnimationFrame(raf);
+    }
+    return undefined;
+  }, [subDialogOpen, restoreFocusToPanel]);
+
   const activeAccount = activeFlow?.targetAccountId
     ? accounts.find((a) => a.id === activeFlow.targetAccountId)
     : activeFlow?.accountId
       ? accounts.find((a) => a.id === activeFlow.accountId)
       : undefined;
 
-  const handleDraftStart = async (draftId: number, input: StartLoginInput) => {
-    const started = await loginFlow.start(input);
+  const handleDraftStart = async (
+    draftId: number,
+    input: StartLoginInput,
+    secrets: readonly string[],
+  ) => {
+    const started = await loginFlow.start(input, { windowGen: draftId, secrets });
     // 只清除发起该次请求的那一份草稿，避免旧请求晚到清掉用户新打开的添加窗口
     if (started && mountedRef.current) {
       setDraft((cur) => (cur?.draftId === draftId ? null : cur));
     }
   };
 
-  // 登录弹窗未打开时，把登录流程错误（直接重登失败、取消失败）和流程提示（流程已结束）展示在账号页
+  // 登录弹窗未打开时，把登录流程错误（直接重登失败、取消失败）、忙碌提示和流程提示展示在账号页
   const flowError = loginFlow.error ?? loginFlow.cancelError;
   const accountNotice: PageNotice | null = !loginDialogOpen && flowError
     ? { text: flowError, tone: 'danger' }
-    : !loginDialogOpen && loginFlow.notice
-      ? { text: loginFlow.notice, tone: 'info' }
-      : pageNotice;
+    : !loginDialogOpen && loginBusyNotice
+      ? { text: LOGIN_BUSY_TEXT, tone: 'info' }
+      : !loginDialogOpen && loginFlow.notice
+        ? { text: loginFlow.notice, tone: 'info' }
+        : pageNotice;
 
   return (
     <>
@@ -480,12 +578,15 @@ export function ManageDialog({
                 getMeta={getMeta}
                 statusNotice={accountNotice}
                 cancellingFlowIds={loginFlow.cancellingIds}
+                flowListError={loginFlow.listError}
+                onRetryFlowList={() => void loginFlow.retryList()}
                 snapshotState={snapshotState}
                 snapshotError={snapshotError}
                 onRetrySnapshot={() => void loadSnapshot({ retryInitial: true })}
                 onStartAdd={startAdd}
                 onRelogin={startRelogin}
                 onRetryRoute={(a) => {
+                  if (!a.capabilities.supportsTest) return;
                   const r = effectiveRoute(a);
                   void runTask(
                     `retry-route-${a.id}`,
@@ -513,6 +614,12 @@ export function ManageDialog({
                     success: '已移除账号',
                     refresh: true,
                   });
+                  // 移除账号后原行的「⋯」触发按钮已销毁，若焦点掉到 body 则回到账号页内合理位置
+                  window.requestAnimationFrame(() => {
+                    if (!panelRef.current?.contains(document.activeElement)) {
+                      restoreFocusToPanel(null);
+                    }
+                  });
                 }}
                 onToggleDisabled={(a) => {
                   void runTask(`disable-${a.id}`, () => client.setDisabled(a.id, !a.disabled), {
@@ -535,9 +642,9 @@ export function ManageDialog({
                     refresh: false,
                   });
                 }}
-                onRunAction={(a, actionName) => {
+                onRunAction={(a, actionName: VoidAccountActionName) => {
                   const spec = a.capabilities.actions.find((x) => x.name === actionName);
-                  void runTask(`action-${a.id}-${actionName}`, () => client.runAction(a.id, actionName, undefined as never), {
+                  void runTask(`action-${a.id}-${actionName}`, () => client.runAction(a.id, actionName, undefined), {
                     success: `已执行「${spec?.label ?? actionName}」`,
                     refresh: true,
                   });
@@ -591,7 +698,7 @@ export function ManageDialog({
           env={env}
           accountTitle={activeAccount ? titleOf(activeAccount) : draft?.accountTitle}
           busy={loginFlow.busy}
-          cancelling={loginFlow.cancelling}
+          cancelling={Boolean(activeFlow && loginFlow.cancellingIds.has(activeFlow.flowId))}
           error={loginFlow.error}
           pollError={loginFlow.pollError}
           loginView={loginView}
@@ -599,7 +706,7 @@ export function ManageDialog({
           onReloadFlow={async (id) => { await loginFlow.open(id); }}
           onConfirmInstallVm={async (id) => { await loginFlow.confirmInstallVm(id); }}
           onSubmitCode={async (id, code) => { await loginFlow.submitCode(id, code); }}
-          onSubmitAnswer={async (id, pid, val) => { await loginFlow.submitAnswer(id, pid, val); }}
+          onSubmitAnswer={async (id, pid, val, sensitive) => { await loginFlow.submitAnswer(id, pid, val, sensitive); }}
           onRetry={async (id) => { await loginFlow.retry(id); }}
           onUpdateRoute={async (id, route) => { await loginFlow.updateRoute(id, route); }}
           onResolveDuplicate={async (id, decision) => {
