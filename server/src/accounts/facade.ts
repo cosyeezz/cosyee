@@ -38,6 +38,7 @@ import {
   DEFAULT_CLEANUP_TIMEOUT_MS,
   getLoginInProgressInfo,
   LoginFlowManager,
+  AccountBusyFault,
   LoginInProgressFault,
   sanitizeErrorForThrow,
   waitWithTimeout,
@@ -52,7 +53,7 @@ import {
 import { ROUTE_HOST_ONLY_ENGINES, type RouteResolver } from './route.js';
 import type { AccountAdapter } from './types.js';
 
-export { getLoginInProgressInfo, LoginInProgressFault, withNetworkBindingRollback };
+export { AccountBusyFault, getLoginInProgressInfo, LoginInProgressFault, withNetworkBindingRollback };
 export type { NetworkBindingOps, RawNetworkBinding, VmBoundRoute };
 
 export type NetworkRouteCheckResult =
@@ -419,7 +420,9 @@ export function createAccountFacade(deps: AccountFacadeDeps): AccountFacade {
     assertNotDisposed();
     const res = verifyAccountForTransition(spec);
     if (res.status !== 'ok') {
-      throw fault('CONFLICT', res.reason, { retryable: res.status === 'busy' });
+      throw res.status === 'busy'
+        ? new AccountBusyFault(res.reason)
+        : fault('CONFLICT', res.reason, { retryable: false });
     }
     return { snap: res.snap, row: res.row };
   }
@@ -490,7 +493,7 @@ export function createAccountFacade(deps: AccountFacadeDeps): AccountFacade {
     const { row, kind: resolvedKind } = findActiveRecord(accountId, kind);
     const check = checkRemoval(row);
     if (!check.canRemove) {
-      throw fault('CONFLICT', `账号正在使用，无法移除：${check.reasons.join('；')}`);
+      throw new AccountBusyFault(`账号正在使用，无法移除：${check.reasons.join('；')}`);
     }
     await adapterOfKind(resolvedKind).remove(row.id);
   }
@@ -677,7 +680,7 @@ export function createAccountFacade(deps: AccountFacadeDeps): AccountFacade {
     if (input.accountId) {
       const { row } = findActiveRecord(input.accountId, input.kind);
       if (accountLocks.isLocked({ family: row.family, id: row.id })) {
-        throw fault('CONFLICT', '该账号正在换位置或切换网络出口，请稍后再重登', { retryable: true });
+        throw new AccountBusyFault('该账号正在换位置或切换网络出口，请稍后再重登');
       }
       const existingPlace: AccountPlace = row.place ?? 'host';
       if (existingPlace !== input.route.place) {
@@ -735,7 +738,7 @@ export function createAccountFacade(deps: AccountFacadeDeps): AccountFacade {
       }
       const activeFlowId = loginManager.activeFlowIdForAccount(row.family, row.id);
       if (activeFlowId) {
-        throw fault('CONFLICT', `账号正在进行登录或换位置流程（${activeFlowId}），无法改出口`);
+        throw new LoginInProgressFault(activeFlowId, `账号正在进行登录或换位置流程（${activeFlowId}），无法改出口`);
       }
 
       accountLocks.acquireOrThrow(lockOwnerId, [originKey], '该账号正在切换网络出口或换位置，请勿重复操作');

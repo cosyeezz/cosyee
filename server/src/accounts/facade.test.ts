@@ -3555,7 +3555,83 @@ describe('返工 5：独立复核必修项与补测', () => {
     });
   }
 
-  it('第 5 项：脱敏按行截断，覆盖路径/UNC/POSIX/~/协议/认证头/凭据键与跨行JSON，普通提示与登录/注册不误隐藏', async () => {
+  /** 重登提交：账号行已存在，只更新身份 */
+  const reloginCommit = (db: AccountDatabase) => (params: { id: string; identityHash: string | null }) => {
+    db.write([{ op: 'patch', key: { family: 'claude', id: params.id }, patch: { identityHash: params.identityHash } }]);
+    return params.id;
+  };
+
+  it('返工 6：取得账号占用后任何一步抛错都归还占用，之后仍能改出口', async () => {
+    for (const issue of ['读取登录结果抛错', '名称不是文字'] as const) {
+      const r = createReviewRig();
+      r.add('orig', 'vm');
+      const vmDirect: Route = { place: 'vm', via: 'direct' };
+      const vmNode: Route = { place: 'vm', via: 'node', nodeId: 'n1' };
+      const { flowId } = r.facade.startLogin({
+        kind: 'claude',
+        route: vmDirect,
+        accountId: 'orig',
+        ...(issue === '名称不是文字' ? { label: 23 as unknown as string } : {}),
+      });
+      await waitFor(() => r.driver.logins[0]);
+      const d = r.driver.logins[0]!;
+      const commitAccount = reloginCommit(r.db);
+      d.resolve(issue === '读取登录结果抛错'
+        ? { get dir(): string { throw new Error('adapter read failure'); }, identityHash: r.hash, commitAccount }
+        : { dir: d.ctx.dir, identityHash: r.hash, commitAccount });
+      await waitFor(() => ['done', 'failed'].includes(r.facade.getLogin(flowId)?.status ?? ''));
+      expect(r.facade.getLogin(flowId)?.status, issue).toBe(issue === '读取登录结果抛错' ? 'failed' : 'done');
+      expect(r.vmLifecycle.activeLeases(), issue).toBe(0);
+      await expect(r.facade.setRoute('orig', vmNode, 'claude'), issue).resolves.toMatchObject({ status: 'updated' });
+    }
+  });
+
+  it('返工 6：账号被占用时改出口、移除、重登、换位置一律可稍后重试，登录占用带流程编号', async () => {
+    const r = createReviewRig();
+    r.add('other', 'vm');
+    const vmDirect: Route = { place: 'vm', via: 'direct' };
+    const vmNode: Route = { place: 'vm', via: 'node', nodeId: 'n1' };
+    const attempts = () => [
+      () => r.facade.setRoute('other', vmNode, 'claude'),
+      () => r.facade.setRoute('other', { place: 'host' }, 'claude'),
+      () => r.facade.remove('other', 'claude'),
+      async () => r.facade.startLogin({ kind: 'claude', route: vmDirect, accountId: 'other' }),
+    ];
+    const expectAllBusy = async (stage: string) => {
+      const errs: unknown[] = [];
+      for (const act of attempts()) {
+        const err = await act().then(() => null, (e: unknown) => e);
+        expect(err, stage).toMatchObject({ code: 'CONFLICT', error: { retryable: true } });
+        errs.push(err);
+      }
+      return errs;
+    };
+
+    // 登录进行中
+    const { flowId } = r.facade.startLogin({ kind: 'claude', route: vmDirect, accountId: 'other' });
+    await waitFor(() => r.driver.logins[0]);
+    const waiting = await expectAllBusy('登录进行中');
+    expect(getLoginInProgressInfo(waiting[0])?.flowId).toBe(flowId);
+    expect(getLoginInProgressInfo(waiting[3])?.flowId).toBe(flowId);
+
+    // 重登提交期间（停在写出口）
+    const g = r.ctrl.bind = makeGate();
+    const d = r.driver.logins[0]!;
+    d.resolve({ dir: d.ctx.dir, identityHash: r.hash, commitAccount: reloginCommit(r.db) });
+    await waitFor(() => r.ctrl.writes === 1);
+    await expectAllBusy('重登提交期间');
+    r.ctrl.bind = null;
+    g.release();
+    await waitFor(() => r.facade.getLogin(flowId)?.status === 'done');
+
+    // 运行中只挡移除、换位置，不挡改出口
+    r.ctrl.busy = 'other';
+    await expect(r.facade.remove('other', 'claude')).rejects.toMatchObject({ code: 'CONFLICT', error: { retryable: true } });
+    await expect(r.facade.setRoute('other', { place: 'host' }, 'claude')).rejects.toMatchObject({ code: 'CONFLICT', error: { retryable: true } });
+    await expect(r.facade.setRoute('other', vmNode, 'claude')).resolves.toMatchObject({ status: 'updated' });
+  });
+
+  it('第 5 项：脱敏截到整条消息末尾，覆盖路径/UNC/POSIX/~/协议/认证头/凭据键与跨行JSON，普通提示与登录/注册不误隐藏', async () => {
     const cases: Array<[string, string]> = [
       ['drive', 'C:\\space (x),a\\sample'],
       ['leaf', 'C:\\x\\abc,SENTINEL'],
@@ -3573,6 +3649,20 @@ describe('返工 5：独立复核必修项与补测', () => {
       ['email', '账号 user.name@example.com 异常'],
       ['prefix', '凭据 sk-ant-SENTINEL 或 ghp_SENTINEL'],
       ['kv-comma', '错误 token=abc,SENTINEL'],
+      // 返工 6：复核逐个找到的漏网格式
+      ['posix-single', '读取 /SENTINEL'],
+      ['posix-han', '失败 /私有目录/SENTINEL'],
+      ['posix-after-han', '读取/home/SENTINEL失败'],
+      ['posix-after-han-any', '读取/data1/SENTINEL失败'],
+      ['tilde-user', '读取 ~alice/SENTINEL'],
+      ['env-home', '读取 $HOME/SENTINEL'],
+      ['unc-han', '错误 \\\\主机\\文件\\SENTINEL'],
+      ['json-quote-newline', '失败 {"token":"abc\\"z\nSENTINEL"}'],
+      ['json-nested-newline', `错误 ${JSON.stringify(JSON.stringify({ token: 'a"b\nSENTINEL' })).replace('\\\\n', '\n')}`],
+      ['long-scheme', '失败 veryveryveryverylongprotocol://host?a=SENTINEL'],
+      ['plain-newline', '失败 token=abc\nSENTINEL'],
+      ['fullwidth-colon', '失败 password：SENTINEL'],
+      ['han-key', '失败 密码：SENTINEL'],
     ];
     for (const [name, sample] of cases) {
       const out = sanitizeLoginMessage(sample, '默认失败提示');
@@ -3586,16 +3676,17 @@ describe('返工 5：独立复核必修项与补测', () => {
     expect(sanitizeLoginMessage('Bearer ABCD', '登录失败')).toBe('登录失败');
     expect(sanitizeLoginMessage('{"password":"secret"}', '登录失败')).toBe('登录失败');
 
-    // 前面有可读文字时保留前缀并截到行尾为 [已隐藏]
+    // 前面有可读文字时保留前缀，之后整条都不再显示
     expect(sanitizeLoginMessage('读取 C:\\x\\abc,SENTINEL 失败', '登录失败')).toBe('读取 [已隐藏]');
     expect(sanitizeLoginMessage('第一行正常\n第二行 token=abc,SENTINEL\n第三行正常', '登录失败')).toBe(
-      '第一行正常\n第二行 [已隐藏]\n第三行正常',
+      '第一行正常\n第二行 [已隐藏]',
     );
 
     // 反例：普通中文提示与含“/”的“登录/注册”不能被误隐藏
     const normals = [
       '虚拟机启动超时，请重试',
       '请先完成登录/注册后再试',
+      '登录/注册 1/2 HTTP 403 虚拟机启动超时，请重试',
       '代理返回 HTTP 403，请检查节点',
       '区域 us-east-1 连接超时',
       '节点 日本节点-01 不可用',

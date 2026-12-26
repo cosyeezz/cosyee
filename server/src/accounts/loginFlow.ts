@@ -55,35 +55,41 @@ export interface NetworkBindingOps {
 
 const REDACTED_MARKER = '[已隐藏]';
 
-/** 按行截断的敏感起点列表：命中任意一条即从最早起点截断到行尾换成“[已隐藏]” */
+/** 先截到这个长度再查起点：输出最多 240 字，也避免超长返回内容拖慢匹配 */
+const SANITIZE_SCAN_LIMIT = 2048;
+
+/**
+ * 敏感起点列表：命中任意一条，就从最早的起点截到整条消息末尾。
+ * 只判断“从哪里开始敏感”，不判断到哪里结束，所以值里有空格、引号、换行都不会漏；宁可多隐藏。
+ */
 const SENSITIVE_START_PATTERNS: readonly RegExp[] = [
-  // 任意 协议://（含 http/https/cosyee/vscode/file 等）
-  /(?<![A-Za-z0-9+.-])[A-Za-z][A-Za-z0-9+.-]{1,20}:\/\//,
+  // 任意 协议://
+  /[A-Za-z0-9+.-]*:\/\//,
   // 盘符路径（C:\... 或 C:/...）
   /(?<![A-Za-z0-9_])[A-Za-z]:[\\/]/,
-  // UNC / WSL 路径（正反斜杠均算）
-  /(?:\\\\|\/\/)(?:wsl\$|wsl\.localhost|[A-Za-z0-9._-]+[\\/])/i,
-  // ~/ 家目录路径
-  /(?<![A-Za-z0-9_.-])~\//,
-  // POSIX 绝对路径（前置行首或空白/标点，避免误伤“登录/注册”或“1/2”）
-  /(?:^|(?<=[\s"'`(\[{:=,，。；：！？（【]))\/(?:[A-Za-z0-9._-]+\/[A-Za-z0-9._~-]*|(?:home|root|Users|mnt|tmp|var|etc|usr|opt|bin|sbin|dev|proc|sys|run|lib|srv|boot|Volumes|Applications|Library|System|private)\b)/,
-  // Bearer / Basic / Authorization 认证头
+  // 任何反斜杠：UNC / WSL 路径、转义过的 JSON（正常提示里不会出现）
+  /\\/,
+  // 正斜杠 UNC，以及不紧跟文字或数字的绝对路径（“登录/注册”“1/2”不算）
+  /(?<![\p{L}\p{N}])\/(?=\S)/u,
+  // 紧跟在中文后面的绝对路径：/home/…、/abc/…
+  /(?<=\p{Script=Han})\/(?:(?:home|root|Users|mnt|tmp|var|etc|usr|opt|bin|sbin|dev|proc|sys|run|lib|srv|boot|Volumes|Applications|Library|System|private)\b|[A-Za-z0-9._-]+\/)/u,
+  // ~/、~用户名/、$HOME/ 开头的路径
+  /(?:~[A-Za-z0-9._-]*|\$\{?[A-Za-z_][A-Za-z0-9_]*\}?)\//,
+  // Bearer / Basic 认证头
   /\b(?:Bearer|Basic)\s+\S/i,
-  /\bAuthorization\b\s*[:=]/i,
-  // 名字像凭据的键及其后的值（含 JSON 带引号与转义引号写法）
-  /(?:\\?["'])?(?<![A-Za-z0-9_])(?:[A-Za-z0-9_.-]*(?:token|secret|password|passwd|pwd|api[_ -]?key|apikey|auth[_ -]?code|code|cookie|session|refresh|access|credential|private[_ -]?key|authorization)[A-Za-z0-9_.-]*)(?:\\?["'])?\s*[:=]/i,
+  // 名字像凭据的键及其后的值（含 JSON 带引号写法）
+  /["']?(?<![A-Za-z0-9_])[A-Za-z0-9_.-]*(?:token|secret|password|passwd|pwd|api[_ -]?key|apikey|auth[_ -]?code|code|cookie|session|refresh|access|credential|private[_ -]?key|authorization)[A-Za-z0-9_.-]*["']?\s*[:=：]/i,
+  /(?:密码|口令|令牌|密钥)["']?\s*[:=：]/,
   // 邮箱
   /[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/,
   // 常见凭据前缀（sk-、ksk_、ghp_/gho_/ghu_/ghs_/ghr_、github_pat_、AIza、ya29.、xox*、AKIA、JWT eyJ...）
   /(?<![A-Za-z0-9_-])(?:sk-[A-Za-z0-9_-]{4,}|ksk_[A-Za-z0-9_-]{4,}|gh[pousr]_[A-Za-z0-9_-]{4,}|github_pat_[A-Za-z0-9_-]{4,}|AIza[0-9A-Za-z_-]{8,}|ya29\.[0-9A-Za-z._-]{6,}|xox[baprs]-[A-Za-z0-9_-]{6,}|AKIA[0-9A-Z]{12,}|eyJ[A-Za-z0-9_-]{6,}\.[A-Za-z0-9_-]{6,})/,
 ];
 
-type OpenQuoteState = '"' | "'" | '\\"' | null;
-
-function findEarliestSensitiveStart(line: string): number {
+function findEarliestSensitiveStart(text: string): number {
   let earliest = -1;
   for (const re of SENSITIVE_START_PATTERNS) {
-    const m = re.exec(line);
+    const m = re.exec(text);
     if (m && (earliest === -1 || m.index < earliest)) {
       earliest = m.index;
     }
@@ -91,67 +97,17 @@ function findEarliestSensitiveStart(line: string): number {
   return earliest;
 }
 
-/** 扫描被隐藏区间内是否存在未闭合引号，用于识别跨真实换行的 JSON 字符串值 */
-function scanUnclosedQuote(segment: string, initial: OpenQuoteState): OpenQuoteState {
-  if (initial === '\\"' || (initial === null && segment.startsWith('\\"'))) {
-    let open = initial === '\\"';
-    for (let i = 0; i < segment.length - 1; i += 1) {
-      if (segment[i] === '\\' && segment[i + 1] === '"') {
-        open = !open;
-        i += 1;
-      }
-    }
-    return open ? '\\"' : null;
-  }
-  let quote: '"' | "'" | null = initial;
-  for (let i = 0; i < segment.length; i += 1) {
-    const ch = segment[i]!;
-    if (ch === '\\') {
-      i += 1;
-      continue;
-    }
-    if (quote === null) {
-      if (ch === '"' || ch === "'") {
-        quote = ch;
-      }
-    } else if (ch === quote) {
-      quote = null;
-    }
-  }
-  return quote;
-}
-
-/** 脱敏错误与提示消息：逐行从最早敏感起点截断到行尾换成“[已隐藏]”，无可读文字时回落默认提示 */
+/** 脱敏错误与提示消息：从最早的敏感起点截到整条消息末尾换成“[已隐藏]”，没有可读文字时用默认提示 */
 export function sanitizeLoginMessage(raw: unknown, fallback = '登录失败'): string {
-  const text = raw instanceof Error ? raw.message : typeof raw === 'string' ? raw : '';
-  const trimmed = text.trim();
-  if (!trimmed) return fallback;
-
-  const lines = trimmed.split(/\r\n|\n|\r/);
-  const outLines: string[] = [];
-  let unclosedQuote: OpenQuoteState = null;
-
-  for (const line of lines) {
-    if (unclosedQuote !== null) {
-      outLines.push(REDACTED_MARKER);
-      unclosedQuote = scanUnclosedQuote(line, unclosedQuote);
-      continue;
-    }
-    const idx = findEarliestSensitiveStart(line);
-    if (idx === -1) {
-      outLines.push(line);
-      continue;
-    }
-    outLines.push(`${line.slice(0, idx)}${REDACTED_MARKER}`);
-    unclosedQuote = scanUnclosedQuote(line.slice(idx), null);
-  }
-
-  const cleaned = outLines.join('\n').trim();
-  const readable = cleaned.split(REDACTED_MARKER).join('');
-  if (!/[\p{L}\p{N}]/u.test(readable)) {
-    return fallback;
-  }
-  return cleaned.slice(0, 240);
+  const text = raw instanceof Error ? raw.message : raw;
+  if (typeof text !== 'string') return fallback;
+  const scanned = text.trim().slice(0, SANITIZE_SCAN_LIMIT);
+  if (!scanned) return fallback;
+  const idx = findEarliestSensitiveStart(scanned);
+  if (idx === -1) return scanned.slice(0, 240);
+  const prefix = scanned.slice(0, idx);
+  if (!/[\p{L}\p{N}]/u.test(prefix.split(REDACTED_MARKER).join(''))) return fallback;
+  return `${prefix}${REDACTED_MARKER}`.slice(0, 240);
 }
 
 function sanitizeWaitingPayload(payload: LoginWaitingPayload): LoginWaitingPayload {
@@ -179,6 +135,7 @@ export function sanitizeErrorForThrow(err: unknown, fallback: string): EngineFau
   if (err instanceof LoginInProgressFault) {
     return new LoginInProgressFault(err.loginInProgress.flowId, msg);
   }
+  if (err instanceof AccountBusyFault) return new AccountBusyFault(msg);
   if (err instanceof EngineFault) {
     return fault(err.code, msg, { retryable: err.error.retryable });
   }
@@ -244,11 +201,18 @@ export async function withNetworkBindingRollback<T>(
   }
 }
 
-/** 同一账号已有进行中的登录/换位置流程时抛出的结构化冲突错误 */
-export class LoginInProgressFault extends EngineFault {
+/** 账号正被占用（运行、登录、换位置、切换出口）的唯一错误，一律可稍后重试 */
+export class AccountBusyFault extends EngineFault {
+  constructor(message: string) {
+    super({ code: 'CONFLICT', message, retryable: true });
+  }
+}
+
+/** 同一账号已有进行中的登录/换位置流程：带上流程编号，供界面接回 */
+export class LoginInProgressFault extends AccountBusyFault {
   readonly loginInProgress: LoginInProgressInfo;
   constructor(flowId: string, message: string) {
-    super({ code: 'CONFLICT', message, retryable: false });
+    super(message);
     this.loginInProgress = { code: 'login-in-progress', flowId, message };
   }
 }
@@ -258,19 +222,12 @@ export function getLoginInProgressInfo(err: unknown): LoginInProgressInfo | null
   return null;
 }
 
-class ReplaceBusyError extends Error {
-  constructor(message: string) {
-    super(message);
-    this.name = 'ReplaceBusyError';
-  }
-}
-
 /** 确认重复账号失败时抛给调用方的错误：占用中可重试，其余照原错误脱敏 */
 function toReplaceError(err: unknown): EngineFault {
-  if (err instanceof ReplaceBusyError) {
-    return fault('CONFLICT', sanitizeLoginMessage(err.message, '原账号正在使用，无法替换'), { retryable: true });
-  }
-  return sanitizeErrorForThrow(err, '替换已有账号失败');
+  return sanitizeErrorForThrow(
+    err,
+    err instanceof AccountBusyFault ? '原账号正在使用，无法替换' : '替换已有账号失败',
+  );
 }
 
 export interface DuplicateMatch {
@@ -319,7 +276,7 @@ export class AccountLockPool {
 
   acquireOrThrow(ownerId: string, keys: readonly AccountKey[], message?: string): void {
     if (!this.tryAcquire(ownerId, keys)) {
-      throw fault('CONFLICT', message ?? '相关账号正在换位置或切换网络出口，请稍后重试', { retryable: true });
+      throw new AccountBusyFault(message ?? '相关账号正在换位置或切换网络出口，请稍后重试');
     }
   }
 
@@ -739,7 +696,7 @@ export class LoginFlowManager {
     // 第一次核对：busy 时保持 duplicate 状态并抛可重试冲突；changed 时失败收尾
     const firstCheck = this.checkReplaceTargets(targets);
     if (firstCheck.status === 'busy') {
-      throw toReplaceError(new ReplaceBusyError(firstCheck.reason));
+      throw toReplaceError(new AccountBusyFault(firstCheck.reason));
     }
     if (firstCheck.status === 'changed') {
       const msg = sanitizeLoginMessage(firstCheck.reason, '待替换账号状态已变化');
@@ -762,7 +719,7 @@ export class LoginFlowManager {
       await this.finalizeCommit(flow, outcome, targets);
       return this.toView(flow);
     } catch (err) {
-      if (err instanceof ReplaceBusyError) {
+      if (err instanceof AccountBusyFault) {
         // 写绑定后再次核对发现账号正忙：绑定已回滚、提交锁已复位，保持 duplicate 状态允许稍后重试
         this.releaseVmLease(flow);
         throw toReplaceError(err);
@@ -1187,38 +1144,41 @@ export class LoginFlowManager {
       ...targets.map(t => t.key),
     ];
     if (!this.deps.accountLocks.tryAcquire(lockOwnerId, lockKeys)) {
-      return Promise.reject(new ReplaceBusyError('相关账号正在换位置或切换网络出口，请稍后重试'));
+      return Promise.reject(new AccountBusyFault('相关账号正在换位置或切换网络出口，请稍后重试'));
     }
 
     flow.committing = true;
     this.clearTimeoutTimer(flow);
 
+    const textOf = (value: unknown): string => (typeof value === 'string' ? value.trim() : '');
+
+    // 占用已取得：之后的每一步（包括读取登录结果）都在 try 里，任何抛错都会归还占用
     const task = (async () => {
-      const dir = outcome.dir;
-      const label = (flow.input.label?.trim() || outcome.label?.trim() || requestedId).slice(0, 64);
-      const vmRef: AccountRef | null = flow.route.place === 'vm'
-        ? {
-          machine: this.deps.machineId,
-          type: ACCOUNT_KIND_ENGINE[flow.kind] as AccountRef['type'],
-          accountId: requestedId,
-        }
-        : null;
-
-      // 写绑定前和写库前各核对一次：先看是否关闭，再核对全部待替换账号
-      const assertCommitAllowed = (): void => {
-        if (this.disposed || flow.disposed || flow.commitTimedOutOnDispose) {
-          throw fault('CONFLICT', '服务正在关闭，已取消写入账号库');
-        }
-        const check = this.checkReplaceTargets(targets, lockOwnerId);
-        if (check.status === 'busy') {
-          throw new ReplaceBusyError(check.reason);
-        }
-        if (check.status === 'changed') {
-          throw fault('CONFLICT', sanitizeLoginMessage(check.reason, '待替换账号状态已变化'), { retryable: false });
-        }
-      };
-
       try {
+        const dir = outcome.dir;
+        const label = (textOf(flow.input.label) || textOf(outcome.label) || requestedId).slice(0, 64);
+        const vmRef: AccountRef | null = flow.route.place === 'vm'
+          ? {
+            machine: this.deps.machineId,
+            type: ACCOUNT_KIND_ENGINE[flow.kind] as AccountRef['type'],
+            accountId: requestedId,
+          }
+          : null;
+
+        // 写绑定前和写库前各核对一次：先看是否关闭，再核对全部待替换账号
+        const assertCommitAllowed = (): void => {
+          if (this.disposed || flow.disposed || flow.commitTimedOutOnDispose) {
+            throw fault('CONFLICT', '服务正在关闭，已取消写入账号库');
+          }
+          const check = this.checkReplaceTargets(targets, lockOwnerId);
+          if (check.status === 'busy') {
+            throw new AccountBusyFault(check.reason);
+          }
+          if (check.status === 'changed') {
+            throw fault('CONFLICT', sanitizeLoginMessage(check.reason, '待替换账号状态已变化'), { retryable: false });
+          }
+        };
+
         const finalAccountId = await withNetworkBindingRollback(
           {
             readNetworkBinding: this.deps.readNetworkBinding,
@@ -1285,7 +1245,8 @@ export class LoginFlowManager {
       }
     })();
 
-    flow.commitPromise = task;
+    // 同步就失败时 catch 已经复位，不要再把失败的提交挂回去
+    if (flow.committing) flow.commitPromise = task;
     return task;
   }
 
