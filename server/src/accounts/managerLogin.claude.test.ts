@@ -48,7 +48,7 @@ function setup(timeout = 5000) {
   };
   const manager = new Accounts({ store, running: () => 0, stop: async () => {}, onChanged,
     spawnLogin: env => spawn(env.CLAUDE_CONFIG_DIR!), vmLogin: {
-      ready: () => false, profile: async () => ({ accountUuid: 'one' }),
+      profile: async () => ({ accountUuid: 'one' }),
       start: async id => {
         const child = spawn(path.join(isolatedAccountsRoot(), id));
         return { child, stop: async () => { child.kill(); }, exited: new Promise(resolve => child.once('close', code => resolve({ code, signal: null }))) } as never;

@@ -702,9 +702,9 @@ describe('PiAccounts', () => {
   });
 });
 
-describe('HTTP /api/pi-accounts*', () => {
-  it('列表 / API Key 登录 / 轮询 / 回答 / 取消 / 改名 / 切换 / 去重 / 移除', async () => {
-    const { acc, store, procs, resetAccount } = setup();
+describe('Pi 模型强刷权限', () => {
+  it('代理不能通过引擎和委派入口写入模型目录', async () => {
+    const { acc, store } = setup();
     const workspaces = new Workspaces(store);
     const dots = new DotState(store);
     const sessions = new Sessions(dots);
@@ -731,8 +731,6 @@ describe('HTTP /api/pi-accounts*', () => {
       workspaces,
       sessions,
       manager,
-      account: { get: async () => null },
-      piAccounts: acc,
       delegateModels: async () => { throw new Error('拒绝的强刷不得调用后端'); },
       usage: { get: async () => null },
       store,
@@ -752,72 +750,14 @@ describe('HTTP /api/pi-accounts*', () => {
     await new Promise<void>((r) => srv.listen(0, '127.0.0.1', () => r()));
     port = (srv.address() as AddressInfo).port;
     const base = `http://127.0.0.1:${port}`;
-    const post = (p: string, body: unknown = {}) => fetch(`${base}${p}`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) });
     try {
-      expect(await (await fetch(`${base}/api/pi-accounts`)).json()).toEqual({ installed: true, list: [], login: null });
-
-      const bad = await post('/api/pi-accounts/login', { method: 'apiKey', provider: 'anthropic' });
-      expect(bad.status).toBe(400);
-
-      const started = (await (await post('/api/pi-accounts/login', { method: 'apiKey', provider: 'anthropic', apiKey: 'sk-http-secret', label: 'A' })).json()) as any;
-      expect(started.loginId).toMatch(/^[a-z0-9]+$/);
-      await until(() => acc.list().login?.status === 'done');
-      const polled = (await (await fetch(`${base}/api/pi-accounts/login/${started.loginId}`)).json()) as any;
-      expect(polled.status).toBe('done');
-      expect((await fetch(`${base}/api/pi-accounts/login/zzzz9999`)).status).toBe(404);
-
-      const list = (await (await fetch(`${base}/api/pi-accounts`)).json()) as any;
-      expect(list.list).toHaveLength(1);
-      expect(JSON.stringify(list)).not.toContain('sk-http-secret');
-      const id = list.list[0].id;
-
-      expect((await post('/api/pi-accounts/label', { id, label: '新名字' })).status).toBe(200);
-      expect(acc.list().list[0]!.label).toBe('新名字');
-      expect((await post('/api/pi-accounts/switch', { id })).status).toBe(200);
-      expect((await post('/api/pi-accounts/switch', {})).status).toBe(400);
-      expect(await (await post('/api/pi-accounts/dedupe')).json()).toEqual({ removed: 0, skipped: 0 });
-
-      // 订阅登录：回答问题 + 取消
-      const o = (await (await post('/api/pi-accounts/login', { method: 'oauth', provider: 'anthropic' })).json()) as any;
-      procs[0]!.out({ t: 'prompt', id: 'q1', kind: 'manual_code', message: '粘贴授权码' });
-      await until(() => acc.getLogin(o.loginId).prompt !== null);
-      expect(acc.getLogin(o.loginId).prompt?.kind).toBe('code');
-      expect((await post(`/api/pi-accounts/login/${o.loginId}/answer`, { promptId: 'q1', value: ' code123 ' })).status).toBe(200);
-      await until(() => procs[0]!.stdinLines.length > 0);
-      expect(procs[0]!.stdinLines[0]).toEqual({ t: 'answer', id: 'q1', value: 'code123' });
-      expect((await post(`/api/pi-accounts/login/${o.loginId}/cancel`)).status).toBe(200);
-      await until(() => acc.getLogin(o.loginId).status === 'failed');
-      procs[0]!.close(2);
-
-      const route = '/api/pi-accounts/models';
-      expect((await post(route, { id, action: 'read' })).status).toBe(400);
-      expect((await post('/api/pi-accounts/remove', { id })).status).toBe(200);
-      expect(acc.list().list).toEqual([]);
-
       acc.startLogin({ method: 'custom', baseUrl: `${base}/v1`, apiKey: 'test-pi-custom', models: 'original' });
       await until(() => acc.list().login?.status === 'done');
       const custom = acc.list().list[0]!.id;
-      const request = (action: string, options = {}) => post(route, { id: custom, action, ...options });
-      expect((await request('delete')).status).toBe(400);
-      // 会改写账号目录，只接受界面会话：带 Agent 令牌的请求拒绝
-      const agent = await fetch(`${base}${route}`, { method: 'POST',
-        headers: { 'content-type': 'application/json', 'x-cosyee-agent-token': 'x' },
-        body: JSON.stringify({ id: custom, action: 'save', range: 'specified', models: ['agent'] }) });
-      expect(agent.status).toBe(403);
       for (const url of ['/api/engines?engine=pi', '/api/engines?account=' + custom, '/api/delegate/models?backend=pi']) {
         const denied = await fetch(`${base}${url}&refresh=1`, { headers: { 'x-cosyee-agent-token': 'x' } });
         expect(denied.status, url).toBe(403);
       }
-      expect((await request('save', { range: 'specified', models: [] })).status).toBe(400);
-      expect((await request('save', { range: 'specified', models: ['valid', 'x'.repeat(201)] })).status).toBe(400);
-      expect(await (await request('preview')).json()).toMatchObject({ models: upstream });
-      expect(await (await request('read')).json()).toEqual({ range: 'specified', models: ['original'] });
-      resetAccount.mockClear();
-      expect(await (await request('save', { range: 'auto' })).json()).toEqual({ range: 'auto', models: upstream });
-      expect(resetAccount).toHaveBeenCalledWith(custom);
-      const selected = { range: 'specified', models: ['remote-80', 'manual'] };
-      expect(await (await request('save', selected)).json()).toEqual(selected);
-      expect(await (await request('read')).json()).toEqual(selected);
     } finally {
       await new Promise<void>((r) => srv.close(() => r()));
       pins.dispose();

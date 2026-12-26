@@ -26,7 +26,7 @@ function setup(bind = true, inject = true) {
   const vmUse = { async acquire(_use: unknown, opts: { start: boolean; signal?: AbortSignal }) { if (opts.start) await vm.ensure({ signal: opts.signal }); return { release() {} }; } };
   const entry = new VmBrowserEntry(local as unknown as BrowserManager, inject ? { vm, vmUse, network, sandbox, browserEgress } : undefined);
   entries.push(entry);
-  const user = (action: string, body = {}) => entry.request('POST', '/api/browser/tab', { action, ...body }, false);
+  const user = (action: string, body = {}) => entry.request('POST', '/api/browser/tab', { action, ...body }, false, () => true);
   const agent = (action: string, body = {}) => entry.request('POST', '/api/browser/agent/vm', { caller, action, ...body }, true);
   return { entry, sim, sandbox, user, agent, browserEgress };
 }
@@ -128,20 +128,19 @@ describe('虚拟机浏览器入口', () => {
   describe('账号登录身份', () => {
     const id = 'login-claude-acc1';
     const real = 'https://claude.ai/oauth/authorize?state=secret';
-    const page = `http://127.0.0.1:17878/api/accounts/login/job1/open?profile=${id}`;
+    const page = `http://127.0.0.1:17878/api/manage/logins/job1/open`;
 
-    it('管理登录不能经旧打开地址或未授权的通用浏览器入口打开', async () => {
+    it('管理登录不能经未授权的通用浏览器入口打开', async () => {
       const { entry, sim, browserEgress } = setup();
       browserEgress.set(id, 'ns-2');
-      const end = entry.beginLogin('claude', 'acc1', '工作', 'job1', () => real, true);
+      const end = entry.beginLogin('claude', 'acc1', '工作', 'job1', () => real);
       const body = { action: 'new', profile: id, url: 'http://127.0.0.1:17878/api/manage/logins/job1/open' };
-      await expect(entry.openLogin('job1')).rejects.toThrow(/登录已结束/);
       await expect(entry.request('POST', '/api/browser/tab', body, false)).rejects.toThrow(/发起登录/);
       expect(sim.actions).toHaveLength(0);
       await entry.request('POST', '/api/browser/tab', body, false, flow => flow === 'job1');
       expect(sim.actions).toContainEqual(expect.objectContaining({ type: 'navigate', url: real }));
       await end();
-      await expect(entry.openLogin('job1', true)).rejects.toThrow(/登录已结束/);
+      await expect(entry.openLogin('job1')).rejects.toThrow(/登录已结束/);
     });
 
     it('出口过期后不能把旧登录页送进新尝试', async () => {
@@ -166,7 +165,7 @@ describe('虚拟机浏览器入口', () => {
       expect(await ids()).toEqual([profile]);
       const end = entry.beginLogin('claude', 'acc1', '工作', 'job1', () => real);
       expect(await ids()).toEqual([profile, id]);
-      const reply = await entry.request('POST', '/api/browser/tab', { action: 'new', url: page, profile: id }, false);
+      const reply = await entry.request('POST', '/api/browser/tab', { action: 'new', url: page, profile: id }, false, () => true);
       expect(JSON.stringify(reply)).not.toContain('secret');
       expect(sim.actions).toContainEqual(expect.objectContaining({ type: 'navigate', url: real }));
       await end();

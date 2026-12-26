@@ -1885,7 +1885,7 @@ describe('CodexAccounts 管理、缓存与三种登录', () => {
 });
 
 describe('HTTP 路由与 Manager codex 路线选择', () => {
-  it('/api/codex-accounts* 与 /api/delegate/models?backend=codex 路由及 Manager routeStatus', async () => {
+  it('/api/delegate/models?backend=codex 路由及 Manager routeStatus', async () => {
     store = new StateStore(path.join(tmp, 'state.json'));
     const workspaces = new Workspaces(store);
     const dots = new DotState(store);
@@ -1943,8 +1943,6 @@ describe('HTTP 路由与 Manager codex 路线选择', () => {
       workspaces,
       sessions,
       manager,
-      account: { get: async () => null },
-      codexAccounts,
       delegateModels: async (_cwd, _refresh, backend) => {
         if (backend === 'codex') return fakeCodexBackend.models({ cwd: _cwd });
         throw new Error('not configured');
@@ -1962,10 +1960,6 @@ describe('HTTP 路由与 Manager codex 路线选择', () => {
     port = (srv.address() as AddressInfo).port;
     const base = `http://127.0.0.1:${port}`;
     try {
-      const accList = (await (await fetch(`${base}/api/codex-accounts`)).json()) as any;
-      expect(accList.installed).toBe(true);
-      expect(accList.list[0].id).toBe('default');
-
       const models = (await (await fetch(`${base}/api/delegate/models?backend=codex`)).json()) as any;
       expect(models.models[0].efforts).toContain('ultra');
 

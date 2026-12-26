@@ -21,7 +21,7 @@ import { claudeEnv, setBeforeClaudeEnv } from './claude/bin.js';
 import { createKiroAdapter } from './components/kiro.js';
 import { ComponentUpdater } from './components/updater.js';
 import { createHandler } from './http.js';
-import { KiroEngine, KiroService, KIRO_ENGINE_MISSING, KIRO_SERVICE_STOPPED } from './kiro/index.js';
+import { KiroService, KIRO_ENGINE_MISSING, KIRO_SERVICE_STOPPED } from './kiro/index.js';
 import { buildKiroModelMap, officialModelId } from './kiro/models.js';
 import {
   KiroProxyManager,
@@ -2864,7 +2864,7 @@ describe('旧格式（每账号一个进程）账号', () => {
   });
 });
 
-describe('HTTP /api/kiro 与 /api/components/kiro 路由（含 HTTP/1.0 无请求体、fromLocal 限制、服务启停）', () => {
+describe('HTTP Kiro 桌面管理与 /api/components/kiro 路由（含 HTTP/1.0 无请求体、fromLocal 限制、服务启停）', () => {
   it('覆盖 kiro 端点与组件启停，HTTP/1.0 无 Origin 响应无 chunked/gzip，远程 403，忙会话 409', async () => {
     const h = makeHarness();
     // 先建一个 Kiro 账号
@@ -2879,7 +2879,6 @@ describe('HTTP /api/kiro 与 /api/components/kiro 路由（含 HTTP/1.0 无请�
       workspaces,
       sessions: {} as never,
       manager: { runningCount: () => 0 } as never,
-      account: { get: async () => null },
       accounts: h.accounts,
       kiro: h.kiro,
       components: new ComponentUpdater({ adapters: [createKiroAdapter(h.kiro)], home: () => home }),
@@ -2896,80 +2895,6 @@ describe('HTTP /api/kiro 与 /api/components/kiro 路由（含 HTTP/1.0 无请�
     port = (srv.address() as AddressInfo).port;
 
     try {
-      // 1. GET /api/kiro & GET /api/kiro/balance
-      const stRes = await fetch(`http://127.0.0.1:${port}/api/kiro`);
-      expect(stRes.status).toBe(200);
-      const st = await stRes.json();
-      expect(st.service.enabled).toBe(true);
-      expect(st.service.accounts).toBe(1);
-
-      const cachedBefore = await fetch(`http://127.0.0.1:${port}/api/kiro/balance?account=${accId}&cached=1`);
-      expect(cachedBefore.status).toBe(200);
-      expect(await cachedBefore.json()).toBeNull();
-
-      const reset = Math.floor(Date.now() / 1000) + 3600.5;
-      h.server.balance.nextResetAt = reset;
-      const balRes = await fetch(`http://127.0.0.1:${port}/api/kiro/balance?account=${accId}`);
-      expect(balRes.status).toBe(200);
-      const bal = await balRes.json();
-
-      const cachedAfter = await fetch(`http://127.0.0.1:${port}/api/kiro/balance?account=${accId}&cached=1`);
-      expect(cachedAfter.status).toBe(200);
-      expect(await cachedAfter.json()).toEqual(bal);
-      expect(bal).toEqual({
-        subscription: 'KIRO PRO',
-        used: 12.5,
-        limit: 500,
-        resetsAt: reset * 1000,
-      });
-      h.server.balanceFail = () => true;
-      expect((await fetch(`http://127.0.0.1:${port}/api/kiro/balance?account=${accId}`)).status).toBe(502);
-      const afterFailure = await fetch(`http://127.0.0.1:${port}/api/kiro/balance?account=${accId}&cached=1`);
-      expect(afterFailure.status).toBe(200);
-      expect(await afterFailure.json()).toBeNull();
-      expect(h.kiro.cachedBalance(accId)).toEqual(bal);
-      h.server.balanceFail = () => { throw new Error('synthetic-transport /fake/private/file synthetic-response'); };
-      const failed = await fetch(`http://127.0.0.1:${port}/api/kiro/balance?account=${accId}`);
-      expect(failed.status).toBe(502);
-      expect(await failed.json()).toEqual({ error: 'Kiro 额度查询失败' });
-      h.server.balanceFail = () => false;
-
-      // GET / POST /api/accounts/model-map：拉模型列表、保存自定义映射、缺参数 400、账号不存在 404
-      expect((await fetch(`http://127.0.0.1:${port}/api/accounts/model-map`)).status).toBe(400);
-      expect((await fetch(`http://127.0.0.1:${port}/api/accounts/model-map?account=nope`)).status).toBe(404);
-      const ml = await fetch(`http://127.0.0.1:${port}/api/accounts/model-map?account=${accId}`);
-      expect(ml.status).toBe(200);
-      const mlBody = await ml.json();
-      expect(Array.isArray(mlBody.models)).toBe(true);
-      expect(mlBody.source).toEqual({ label: 'kiro.rs', autoUpdates: true });
-      const post = (body: unknown) => fetch(`http://127.0.0.1:${port}/api/accounts/model-map`, {
-        method: 'POST',
-        headers: { 'content-type': 'application/json' },
-        body: JSON.stringify(body),
-      });
-      expect((await post({ account: accId })).status).toBe(400);
-      const saved = await post({ account: accId, models: { alias: { opus: { id: 'claude-opus-4-8' } } } });
-      expect(saved.status).toBe(200);
-      expect(await saved.json()).toEqual({ ok: true });
-      expect((await post({ account: accId, models: null })).status).toBe(200);
-
-      // Google 登录：进度给出登录页与可粘贴标记；回调接口只回固定文案
-      const kiroPost = (path: string, body: unknown) => fetch(`http://127.0.0.1:${port}/api/kiro/login${path}`, {
-        method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body),
-      });
-      const { loginId } = await (await kiroPost('', { method: 'google' })).json();
-      await vi.waitFor(async () => {
-        const login = await (await fetch(`http://127.0.0.1:${port}/api/kiro/login/${loginId}`)).json();
-        expect(login).toMatchObject({ status: 'waiting', acceptsCallback: true, url: expect.stringMatching(/^https:\/\/app\.kiro\.dev\/signin\?/) });
-      });
-      const badCallback = await kiroPost(`/${loginId}/callback`, { url: 'https://evil.test/?code=code_secret' });
-      expect(badCallback.status).toBe(400);
-      expect(await badCallback.json()).toEqual({ error: '回调链接不合法，请粘贴浏览器地址栏里的完整链接' });
-      expect((await kiroPost('/abc123/callback', { url: 'x' })).status).toBe(404);
-      expect((await kiroPost(`/${loginId}/cancel`, {})).status).toBe(200);
-      await h.kiro.login.waitForLogin();
-      expect((await kiroPost(`/${loginId}/callback`, { url: 'x' })).status).toBe(404);
-
       // 2. 远程请求（带 Tailscale-User-Login 头）调 update 与 stop 返回 403；旧接口已删除
       expect((await fetch(`http://127.0.0.1:${port}/api/kiro/engine/build`, { method: 'POST' })).status).toBe(404);
       expect((await fetch(`http://127.0.0.1:${port}/api/kiro/service/stop`, { method: 'POST' })).status).toBe(404);
@@ -3022,7 +2947,7 @@ describe('HTTP /api/kiro 与 /api/components/kiro 路由（含 HTTP/1.0 无请�
       expect(startBody.service).toMatchObject({ enabled: true, state: 'ready', accounts: { total: 1, usable: 1 } });
       const listed = await (await fetch(`http://127.0.0.1:${port}/api/components`)).json();
       expect(listed.list.map((c: { id: string }) => c.id)).toEqual(['kiro']);
-      // GET /api/kiro 绝不包含 adminApiKey
+      // 组件响应绝不包含 adminApiKey
       const cfg = readKiroServiceConfig(serviceDir())!;
       expect(JSON.stringify(startBody)).not.toContain(cfg.adminApiKey);
       expect(JSON.stringify(startBody)).not.toContain(cfg.apiKey);
@@ -3076,11 +3001,6 @@ describe('HTTP /api/kiro 与 /api/components/kiro 路由（含 HTTP/1.0 无请�
       expect(h.spawned.length).toBe(3); // 登录时一次、stop 后 start 一次、restart 一次
       expect(h.spawned[2]!.args).toEqual(['--config', kiroConfigPath(serviceDir()), '--credentials', credsFile]);
 
-      // 8. 凭据在服务里被删掉时，查询余额给出明确 409 提示而非崩溃
-      h.server.creds.clear();
-      const missing = await fetch(`http://127.0.0.1:${port}/api/kiro/balance?account=${accId}`);
-      expect(missing.status).toBe(409);
-      expect((await missing.json()).error).toContain('重新登录');
     } finally {
       await new Promise<void>((r) => srv.close(() => r()));
       await h.kiro.dispose();

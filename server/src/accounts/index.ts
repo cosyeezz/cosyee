@@ -4,7 +4,7 @@
 // active 只决定无绑定的新会话用哪个账号，已有绑定不可静默换号。
 // 列表只下发显示名 / 套餐 / 是否已登录，绝不下发邮箱、uuid、令牌。
 // 账号有两种来源：claude.ai 登录（claude auth login），或 API 账号（API Key + 可选的自定义 Base URL，见 api-config.ts）。
-import { proxyPending, waitProxyReady, assertProxyReady } from '../proxy/runtime.js';
+import { assertProxyReady } from '../proxy/runtime.js';
 import { type ChildProcess, spawn } from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
@@ -100,7 +100,6 @@ function projectApi(cfg: ApiConfig): AccountApi {
 
 const LOGIN_TIMEOUT_MS = 10 * 60_000;
 /** 虚拟机里首次登录可能要先装好 Claude */
-const VM_START_TIMEOUT_MS = 15 * 60_000;
 const OUTPUT_MAX = 16 * 1024;
 /** 会话绑定账号的「文件层可用性」（目录在 + 已登录）缓存时长：会话列表每行都要解析一次账号，不能每次读凭据文件 */
 const USABLE_TTL_MS = 2_000;
@@ -109,13 +108,11 @@ const VM_KIRO_ONLY = '这个账号只能用于 Kiro';
 
 /** 在虚拟机里登录独立目录的账号，命令和登录页都走该账号的节点 */
 export interface VmLogin {
-  /** 账号是否已选节点 */
-  ready(accountId: string): boolean;
   start(accountId: string, signal: AbortSignal): Promise<DriverProcess>;
   /** 登录后的账号展示信息（oauthAccount），取不到为 null */
   profile(accountId: string): Promise<Record<string, unknown> | null>;
   /** 登记登录页。真实地址只经 page 读取，返回给界面的是 url */
-  page(login: { accountId: string; label: string; loginId: string; flowId?: string; page(): string | null }): { url: string; end(): Promise<void> };
+  page(login: { accountId: string; label: string; flowId: string; page(): string | null }): { url: string; end(): Promise<void> };
 }
 
 export interface AccountsDeps {
@@ -2260,19 +2257,15 @@ export class Accounts {
       if (this.isolated(d) !== vm) throw new HttpError(409, '账号目录与运行位置不符');
       const blocked = vm ? undefined : this.deps.hostBlocked?.(target);
       if (blocked) throw new HttpError(409, blocked);
-      if (!ctx && vm && !this.deps.vmLogin?.ready(target)) {
-        throw new HttpError(409, '请先到「虚拟机与网络」给这个账号选择网络，再重新登录');
-      }
     } else if (ctx) {
       dir = ctx.dir;
     } else if (vm) {
-      // 登录必须走账号自己的节点，新账号还没有节点，所以先登记
-      return { loginId: newId(), status: 'failed', url: null, accountId: this.createPending({ label: opts.label }),
-        error: '账号已添加，还没有登录。请到「虚拟机与网络」给它选择网络，再点重新登录' };
+      throw new HttpError(409, '请通过账号管理发起虚拟机登录');
     } else {
       const id = this.newAccountId();
       dir = path.join(accountsRoot(), id);
     }
+    if (vm && !ctx) throw new HttpError(409, '请通过账号管理发起虚拟机登录');
     const backup = target ? captureLoginBackup(target === DEFAULT_ID ? null : dir, this.deps.subagentSpace ?? {}) : null;
     if (target !== DEFAULT_ID) {
       if (!vm) {
@@ -2295,8 +2288,8 @@ export class Accounts {
       owner: this.loginKey(id), generation: row?.generation, previousLoginAt: row?.observation?.login.lastLoginAt, lease: lease ?? undefined };
     this.login = job;
     loginOwners.set(job.owner, job);
-    if (vm) {
-      void this.runVmLogin(job, id, this.deps.vmLogin!);
+    if (vm && ctx) {
+      void this.runVmLogin(job, id, this.deps.vmLogin!, ctx.flowId);
       return { ...state };
     }
     let proc: ChildProcess;
@@ -2338,18 +2331,11 @@ export class Accounts {
     proc.stdin?.on('error', () => {});
   }
 
-  private async runVmLogin(job: LoginJob, id: string, vm: VmLogin): Promise<void> {
+  private async runVmLogin(job: LoginJob, id: string, vm: VmLogin, flowId: string): Promise<void> {
     const { state } = job;
     const abort = new AbortController();
     const { signal } = abort;
     job.stop = () => abort.abort();
-    const limit = (ms: number) => {
-      if (job.attempt) return;
-      if (job.timer) clearTimeout(job.timer);
-      job.timer = setTimeout(() => this.stopLogin(job, '登录超时'), ms);
-      job.timer.unref?.();
-    };
-    limit(VM_START_TIMEOUT_MS);
     let code: number | null = null;
     let error: string | null = null;
     try {
@@ -2360,10 +2346,9 @@ export class Accounts {
       else {
         let page: string | null = null;
         try {
-          const shown = vm.page({ accountId: id, label: job.label || this.displayName(id) || id, loginId: state.loginId, flowId: job.attempt?.ctx.flowId, page: () => page });
+          const shown = vm.page({ accountId: id, label: job.label || this.displayName(id) || id, flowId, page: () => page });
           job.endPage = shown.end;
           this.watchLogin(job, proc.child, url => { page = url; return shown.url; });
-          limit(LOGIN_TIMEOUT_MS);
         } catch {
           error = '无法打开虚拟机登录页面';
           stop();

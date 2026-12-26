@@ -52,14 +52,12 @@ type Watcher = Awaited<ReturnType<BrowserFacade['watch']>>;
 interface LoginIdentity {
   namespaceId: string | null;
   name: string;
-  loginId: string;
-  managed: boolean;
+  flowId: string;
   page(): string | null;
 }
 
 /** 界面拿到的登录地址，指向本服务自己。 */
 export const loginPagePath = (flowId: string) => `/api/manage/logins/${flowId}/open`;
-export const legacyLoginPagePath = (loginId: string) => `/api/accounts/login/${loginId}/open`;
 
 /** 登录身份随账号，普通身份按实时网络绑定分流。 */
 export class VmBrowserEntry {
@@ -125,9 +123,9 @@ export class VmBrowserEntry {
   }
 
   /** 登记一次账号登录，它的浏览器身份随即出现在身份列表里。返回的函数结束登录并关掉这个浏览器。 */
-  beginLogin(type: LoginProfileType, accountId: string, label: string, loginId: string, page: () => string | null, managed = false): () => Promise<void> {
+  beginLogin(type: LoginProfileType, accountId: string, label: string, flowId: string, page: () => string | null): () => Promise<void> {
     const id = loginProfileId(type, accountId);
-    const login: LoginIdentity = { name: loginProfileName(type, label), loginId, page, managed,
+    const login: LoginIdentity = { name: loginProfileName(type, label), flowId, page,
       namespaceId: this.services?.browserEgress.namespaceOf(id) ?? null };
     this.logins.set(id, login);
     this.facade?.notifyChanged();
@@ -141,9 +139,9 @@ export class VmBrowserEntry {
   }
 
   /** 在登录身份里打开真正的登录页，返回身份名称供提示用。 */
-  async openLogin(loginId: string, managed = false): Promise<{ profile: string; name: string; targetId: string }> {
+  async openLogin(flowId: string): Promise<{ profile: string; name: string; targetId: string }> {
     try {
-      const found = [...this.logins].find(([, l]) => l.loginId === loginId && l.managed === managed);
+      const found = [...this.logins].find(([, l]) => l.flowId === flowId);
       if (found && (!found[1].namespaceId || found[1].namespaceId !== this.services?.browserEgress.namespaceOf(found[0]))) throw noExit();
       const url = found?.[1].page();
       if (!found || !url) throw new HttpError(404, '登录已结束，请重新登录');
@@ -161,7 +159,7 @@ export class VmBrowserEntry {
   private loginOf(url: string | undefined): [string, LoginIdentity] | undefined {
     if (!url || !this.logins.size) return;
     const { pathname } = new URL(url);
-    return [...this.logins].find(([, l]) => pathname === (l.managed ? loginPagePath : legacyLoginPagePath)(l.loginId));
+    return [...this.logins].find(([, l]) => pathname === loginPagePath(l.flowId));
   }
 
   private async open(id: string, actor: BrowserTabOwner): Promise<BrowserSession> {
@@ -229,9 +227,9 @@ export class VmBrowserEntry {
           (typeof body.targetId !== 'string' || !body.targetId)) throw new HttpError(400, '缺少标签页标识');
       const login = agent ? undefined : this.loginOf(url);
       if (login) {
-        if (login[1].managed && !allowLoginPage?.(login[1].loginId)) throw new HttpError(403, '仅允许发起登录的界面打开');
+        if (!allowLoginPage?.(login[1].flowId)) throw new HttpError(403, '仅允许发起登录的界面打开');
         if (login[0] !== id) throw new HttpError(409, `请先把浏览器身份切换为「${login[1].name}」，再打开登录页`);
-        const { targetId } = await this.openLogin(login[1].loginId, login[1].managed);
+        const { targetId } = await this.openLogin(login[1].flowId);
         return { targetId, url, title: '' };
       }
       const s = await this.open(id, actor);

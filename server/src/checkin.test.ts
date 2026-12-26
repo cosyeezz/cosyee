@@ -909,7 +909,6 @@ describe('HTTP 路由 /api/checkin*', () => {
       workspaces,
       sessions,
       manager,
-      account: { get: async () => null },
       usage: { get: async () => null },
       pricing: { table: () => ({ fetchedAt: 0, source: 'builtin', models: [] }) },
       store,

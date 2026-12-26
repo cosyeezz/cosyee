@@ -76,7 +76,7 @@ function setup(timeout = 5000) {
       close() {}
     } }),
     kiroIdeTokenPath: () => path.join(tmp, 'ide'), kiroCliDbPath: () => path.join(tmp, 'cli') },
-    vm: { createPending: pending, start: cli, ready: () => true,
+    vm: { start: cli,
       page: () => { pages++; return { url: 'synthetic', end: async () => { pages--; } }; } } });
   vi.spyOn(service.engine, 'isEnabled').mockReturnValue(true);
   vi.spyOn(service.engine, 'binaryPath').mockReturnValue('synthetic');
@@ -302,21 +302,15 @@ it('Kiro 本机放弃重复登录后回收新建的服务凭据', async () => {
   expect(fs.existsSync(h.ctx.dir)).toBe(false);
 });
 
-it('Kiro 旧入口预登记未登录行，并在旧登录期间拒绝门面', async () => {
+it('Kiro 门面登录期间拒绝第二个登录', async () => {
   const h = setup();
-  const old = h.service.startLogin({ place: 'vm', method: 'google', label: 'note' });
-  expect(old.status).toBe('failed');
-  const id = old.accountId!;
+  const id = h.pending('google');
   expect(h.service.reloginProblem(id)).toBeNull();
   expect(h.service.reloginProblem('missing1')).toMatch(/不可用/);
-  expect(h.row(id)).toMatchObject({ label: 'note', api: { kiroMethod: 'google' }, observation: { login: { status: 'loggedOut' } } });
-  expect(h.changed).toHaveBeenCalledTimes(1);
-  const first = h.start('vm');
+  const first = h.start('vm', id);
   await h.wait(first.flowId, 'waiting');
-  await h.facade.cancelLogin(first.flowId);
-  const login = h.service.startLogin({ accountId: id, method: 'google' });
   await expect(h.service.beginAccountLogin({ ...h.ctx, signal: new AbortController().signal })).rejects.toMatchObject({ code: 'CONFLICT', error: { retryable: true } });
-  h.service.cancelLogin(login.loginId);
+  await h.facade.cancelLogin(first.flowId);
   await vi.waitFor(() => expect(h.service.isLoggingIn(id)).toBe(false));
 });
 

@@ -48,7 +48,7 @@ function setup(timeout = 5000) {
   const changed = vi.fn();
   const manager = new AgyAccounts({ store, onChanged: changed, resolveAgy: () => 'fake',
     spawnLogin: (_, args) => spawn(path.join(args[args.indexOf('--gemini-dir') + 1]!, args[args.indexOf('--app-data-dir') + 1]!)),
-    vmLogin: { ready: () => false, start: async id => {
+    vmLogin: { start: async id => {
       const child = spawn(path.join(isolatedAccountsRoot('agy'), id));
       return { child, stop: async () => { child.kill(); }, exited: new Promise(resolve => child.once('close', code => resolve({ code, signal: null }))) } as never;
     }, page: () => { pages++; return { url: 'synthetic', end: async () => { pages--; } }; } } });

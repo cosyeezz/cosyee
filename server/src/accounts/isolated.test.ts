@@ -8,7 +8,6 @@ import { PassThrough } from 'node:stream';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { AccountFamilyStates } from '@cosyee/shared';
 import { accountsRoot, baseClaudeHome, setActiveConfigDir } from '../paths.js';
-import { runAuthStatus } from '../account.js';
 
 import { Scheduler } from '../scheduler/engine.js';
 import { fault } from '../engine/contract.js';
@@ -242,11 +241,8 @@ describe('独立账号目录（isolated）', () => {
       expect(listLinks(apiDir)).toEqual([]);
       expect(fs.existsSync(path.join(apiDir, '.claude.json'))).toBe(false);
 
-      // 2. 新建登录只登记账号，本机不起登录进程
-      const login = accounts.startLogin({ place: 'vm', label: '隔离登录' });
-      expect(login).toMatchObject({ status: 'failed', url: null, error: expect.stringContaining('虚拟机与网络') });
+      expect(() => accounts.startLogin({ place: 'vm' })).toThrow(/账号管理/);
       expect(spawnCalls).toHaveLength(0);
-      expect(isIsolatedDir(accounts.dirFor(login.accountId!), 'claude')).toBe(true);
 
       // 3. discardStagingDirSync 不得删除本机账号目录
       discardStagingDirSync({
@@ -348,8 +344,8 @@ describe('独立账号目录（isolated）', () => {
       expect(listLinks(dir)).toEqual([]);
       expect(fs.existsSync(path.join(dir, '.claude.json'))).toBe(false);
 
-      // 没选节点不能登录，本机也不起进程
-      expect(() => accounts.startLogin({ accountId: id })).toThrow(/选择网络/);
+      // 没有门面流程不能登录，本机也不起进程
+      expect(() => accounts.startLogin({ accountId: id })).toThrow(/账号管理/);
       expect(spawnLogin).not.toHaveBeenCalled();
 
       // 删除
@@ -366,18 +362,23 @@ describe('独立账号目录（isolated）', () => {
         let exit!: (code: number | null) => void;
         const stop = vi.fn(async () => { exit(null); });
         const end = vi.fn(async () => {});
-        const page = vi.fn((_: Parameters<VmLogin['page']>[0]) => ({ url: '/api/accounts/login/x/open', end }));
+        const page = vi.fn((_: Parameters<VmLogin['page']>[0]) => ({ url: '/api/manage/logins/x/open', end }));
         const profile = vi.fn(async (): Promise<Record<string, unknown> | null> => ({ accountUuid: 'iso-uuid', emailAddress: 'iso@example.invalid' }));
         const spawnLogin = vi.fn(() => makeFakeChild());
-        const ready = vi.fn(() => true);
-        const { accounts, store } = await openAccounts({ spawnLogin, vmLogin: { ready, profile, page,
+        const { accounts, store } = await openAccounts({ spawnLogin, vmLogin: { profile, page,
           start: async (_id, signal) => {
             await start?.(signal);
             const exited = new Promise<{ code: number | null; signal: null }>(r => { exit = code => r({ code, signal: null }); });
             return { child, pid: 1, exited, stop };
           } } });
         const id = accounts.createPending({ label: '虚拟机账号' });
-        return { accounts, store, id, dir: accounts.dirFor(id)!, child, exit: (code: number | null) => exit(code), stop, end, page, profile, spawnLogin };
+        const begin = async () => {
+          const handle = await accounts.beginClaudeLogin({ flowId: 'x', kind: 'claude', mode: 'relogin', accountId: id,
+            dir: accounts.dirFor(id)!, route: { place: 'vm', via: 'direct' }, signal: new AbortController().signal, onWaiting() {} });
+          void handle.done.catch(() => {});
+          return { loginId: accounts.currentLogin()!.loginId, done: handle.done };
+        };
+        return { accounts, begin, store, id, dir: accounts.dirFor(id)!, child, exit: (code: number | null) => exit(code), stop, end, page, profile, spawnLogin };
       }
 
       it('同时装配两种登录器时，本机新账号只启动本机登录', async () => {
@@ -406,17 +407,20 @@ describe('独立账号目录（isolated）', () => {
 
       it('真实地址只交给登录页，授权码送达，成功后登记展示信息', async () => {
         const t = await setup();
-        const { loginId } = t.accounts.startLogin({ accountId: t.id });
+        const { loginId, done } = await t.begin();
         await vi.waitFor(() => expect(t.page).toHaveBeenCalledOnce());
         t.child.stdout!.emit('data', Buffer.from(`visit: ${realUrl}\n`));
-        expect(t.accounts.getLogin(loginId)).toMatchObject({ status: 'waiting', url: '/api/accounts/login/x/open' });
+        expect(t.accounts.getLogin(loginId)).toMatchObject({ status: 'waiting', url: '/api/manage/logins/x/open' });
         expect(JSON.stringify(t.accounts.currentLogin())).not.toContain('oauth/authorize');
         expect(t.page.mock.calls[0]![0].page()).toBe(realUrl);
         t.accounts.submitCode(loginId, 'synthetic-code');
         expect(String((t.child.stdin as PassThrough).read())).toBe('synthetic-code\n');
         fs.writeFileSync(path.join(t.dir, '.credentials.json'), token('iso-token'));
         t.exit(0);
-        await vi.waitFor(() => expect(t.accounts.getLogin(loginId)).toMatchObject({ status: 'done', accountId: t.id, url: null }));
+        const outcome = await done;
+        await outcome.swapCredentials!(() => { outcome.commitAccount({ id: t.id, dir: t.dir, place: 'vm', label: '', identityHash: outcome.identityHash, replaces: [] }); });
+        outcome.afterCommit?.();
+        expect(t.page.mock.calls[0]![0].flowId).toBe('x');
         expect(t.end).toHaveBeenCalledOnce();
         expect(t.accounts.list().list.find(a => a.id === t.id)).toMatchObject({ loggedIn: true });
         expect(JSON.parse(fs.readFileSync(path.join(t.dir, '.claude.json'), 'utf8')).oauthAccount.accountUuid).toBe('iso-uuid');
@@ -426,53 +430,32 @@ describe('独立账号目录（isolated）', () => {
       it('等待虚拟机期间取消，进程到手后立即停掉，且结束前不能再次登录', async () => {
         let go!: () => void;
         const t = await setup(() => new Promise<void>(r => { go = r; }));
-        const { loginId } = t.accounts.startLogin({ accountId: t.id });
+        const { loginId, done } = await t.begin();
         t.accounts.cancelLogin(loginId);
         expect(() => t.accounts.startLogin({ accountId: t.id })).toThrow(/正在进行/);
         go();
         await vi.waitFor(() => expect(t.stop).toHaveBeenCalled());
         await vi.waitFor(() => expect(t.accounts.isLoggingIn(t.id)).toBe(false));
-        expect(t.accounts.getLogin(loginId)).toMatchObject({ status: 'failed', error: '已取消' });
+        await expect(done).rejects.toThrow('已取消');
         expect(t.page).not.toHaveBeenCalled();
       });
 
       it('登录失败恢复原凭据并关掉登录页', async () => {
         const t = await setup();
         fs.writeFileSync(path.join(t.dir, '.credentials.json'), token('old-token'));
-        const { loginId } = t.accounts.startLogin({ accountId: t.id });
+        const { loginId, done } = await t.begin();
         await vi.waitFor(() => expect(t.page).toHaveBeenCalledOnce());
         fs.writeFileSync(path.join(t.dir, '.credentials.json'), token('half-written'));
         t.exit(1);
-        await vi.waitFor(() => expect(t.accounts.getLogin(loginId).status).toBe('failed'));
+        await expect(done).rejects.toThrow();
         expect(fs.readFileSync(path.join(t.dir, '.credentials.json'), 'utf8')).toContain('old-token');
         expect(t.end).toHaveBeenCalledOnce();
       });
 
-      it('与本机账号同身份不算重复，与另一个虚拟机账号同身份才算', async () => {
-        const base = baseClaudeHome();
-        fs.mkdirSync(base, { recursive: true });
-        fs.writeFileSync(path.join(base, '.credentials.json'), token('host-token'));
-        fs.writeFileSync(path.join(base, '.claude.json'), JSON.stringify({ oauthAccount: { accountUuid: 'iso-uuid', emailAddress: 'iso@example.invalid' } }));
-        const t = await setup();
-        expect(t.accounts.list().list.find(a => a.isDefault)).toMatchObject({ loggedIn: true });
-        const login = async (id: string) => {
-          const calls = t.page.mock.calls.length;
-          const { loginId } = t.accounts.startLogin({ accountId: id });
-          await vi.waitFor(() => expect(t.page.mock.calls.length).toBe(calls + 1));
-          fs.writeFileSync(path.join(t.accounts.dirFor(id)!, '.credentials.json'), token('iso-token'));
-          t.exit(0);
-          await vi.waitFor(() => expect(['done', 'failed']).toContain(t.accounts.getLogin(loginId).status));
-          return t.accounts.getLogin(loginId);
-        };
-        expect(await login(t.id)).toMatchObject({ status: 'done' });
-        const second = t.accounts.createPending({ label: '第二个' });
-        expect(await login(second)).toMatchObject({ status: 'failed', error: '该账号已经添加过了' });
-      });
-
       it('虚拟机启动失败时报告原因，不改由本机登录', async () => {
         const t = await setup(async () => { throw fault('EGRESS_BLOCKED', '沙箱或网络出口不可用'); });
-        const { loginId } = t.accounts.startLogin({ accountId: t.id });
-        await vi.waitFor(() => expect(t.accounts.getLogin(loginId)).toMatchObject({ status: 'failed', error: '沙箱或网络出口不可用' }));
+        const { loginId, done } = await t.begin();
+        await expect(done).rejects.toThrow('沙箱或网络出口不可用');
         expect(t.spawnLogin).not.toHaveBeenCalled();
       });
     });
@@ -485,16 +468,6 @@ describe('独立账号目录（isolated）', () => {
       const store = new StateStore(stateFile);
       cleanup.push(() => store.closeAccounts());
       await expect(store.load()).rejects.toThrow('未成功加载');
-    });
-
-    it('runAuthStatus 对独立目录直接返回 null（0 次本机进程启动）', async () => {
-      const isoDir = path.join(isolatedAccountsRoot('claude'), 'iso-auth');
-      fs.mkdirSync(isoDir, { recursive: true });
-      const spy = vi.spyOn(childProcess, 'execFile');
-      syncBuiltinESMExports();
-      cleanup.push(() => { spy.mockRestore(); syncBuiltinESMExports(); });
-      expect(await runAuthStatus(isoDir)).toBeNull();
-      expect(spy).not.toHaveBeenCalled();
     });
 
     it('独立 Claude 账号：syncSubagentBack 拒绝、testAccount 走虚拟机、resetProbe 拒绝、modelList/modelMapOptions/apiGroupModelMap/saveModelMap 不发本机请求、本机与虚拟机共存', async () => {

@@ -28,8 +28,6 @@ const ERR = {
   notNeeded: '当前登录不需要回调链接',
 } as const;
 
-/** 可以原样显示给用户的固定文案 */
-export const KIRO_SOCIAL_ERRORS: readonly string[] = Object.values(ERR);
 
 export type SocialProvider = 'google' | 'github';
 

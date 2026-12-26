@@ -367,12 +367,19 @@ export function connectWs(srv: RunningServer) {
   return connectWebSocket(`ws://127.0.0.1:${srv.port}/ws`);
 }
 
+function managedLogin(base: string, options: Record<string, unknown>) {
+  return jsonFetch(base + '/api/manage/logins', {
+    method: 'POST', headers: { 'content-type': 'application/json', 'x-cosyee-ui-client': 'wsl-test-client-controlled' },
+    body: JSON.stringify({ ...options, route: { place: 'host' } }),
+  });
+}
+
 export async function createCodexAccount(srv: RunningServer, label: string, apiKey = 'sk-fake-codex-key') {
   const base = `http://127.0.0.1:${srv.port}`;
-  const cLogin = await postJson(base + '/api/codex-accounts/login', { method: 'apiKey', apiKey, label });
+  const cLogin = await managedLogin(base, { kind: 'codex', method: 'apiKey', apiKey, label });
   expect(cLogin.status).toBe(200);
   const codexEntry = await waitFor(async () => {
-    const r = await jsonFetch(base + '/api/codex-accounts');
+    const r = await jsonFetch(base + '/api/manage/accounts?kind=codex');
     return findAccount(r.body, label);
   }, 30_000, `codex account ${label}`);
   return codexEntry.id as string;
@@ -389,11 +396,11 @@ export async function createAccounts(srv: RunningServer, dirs: ReturnType<typeof
   try {
     const codexId = await createCodexAccount(srv, 'fake-codex');
 
-    const pLogin = await postJson(base + '/api/pi-accounts/login',
-      { method: 'custom', baseUrl: `http://127.0.0.1:${modelsPort}`, apiKey: 'sk-fake-pi-key', models: ['fake-model'], label: 'fake-pi' });
+    const pLogin = await managedLogin(base,
+      { kind: 'pi', method: 'custom', baseUrl: `http://127.0.0.1:${modelsPort}`, apiKey: 'sk-fake-pi-key', extra: { models: ['fake-model'] }, label: 'fake-pi' });
     expect(pLogin.status).toBe(200);
     const piEntry = await waitFor(async () => {
-      const r = await jsonFetch(base + '/api/pi-accounts');
+      const r = await jsonFetch(base + '/api/manage/accounts?kind=pi');
       return findAccount(r.body, 'fake-pi');
     }, 30_000, 'pi account');
     const piId = piEntry.id as string;

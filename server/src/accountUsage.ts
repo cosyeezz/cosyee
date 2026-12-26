@@ -2,10 +2,17 @@ import type { AccountKey, AccountUsage } from '@cosyee/shared';
 import { accountUseCount } from './accounts/account-purge.js';
 import type { AccountDatabase } from './accounts/database.js';
 import { snapshotRead } from './accounts/manageMutations.js';
-import type { HttpDeps } from './http.js';
+import type { AccountSnapshots } from './accountSnapshotRoute.js';
 
-type UsageSources = Pick<HttpDeps, 'accounts' | 'agyAccounts' | 'codexAccounts' | 'piAccounts' | 'dshAccounts' | 'codebuddyAccounts'> & {
-  accountSnapshots?: Pick<NonNullable<HttpDeps['accountSnapshots']>, 'accountUsage'>;
+type Pool = { runningCount(id: string): number };
+type UsageSources = {
+  accounts: Pool;
+  agyAccounts: Pool;
+  codexAccounts: Pool;
+  codebuddyAccounts: Pool;
+  dshAccounts: Pool;
+  piAccounts: { running(id: string): number };
+  accountSnapshots: Pick<AccountSnapshots, 'accountUsage'>;
 };
 
 export function readAccountUsage(sources: UsageSources, db: AccountDatabase, key: AccountKey,

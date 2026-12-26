@@ -4,8 +4,6 @@
 import type { ChildProcess } from 'node:child_process';
 import { EventEmitter } from 'node:events';
 import fs from 'node:fs';
-import http from 'node:http';
-import type { AddressInfo } from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 import { PassThrough } from 'node:stream';
@@ -14,12 +12,11 @@ import { AgyAccounts, extractIdentityHash, findAgyLoginUrl, hashEmail, readToken
 import { agyAccountArgs, agyAccountEnv, agyGeminiDir, agyLoginEnv } from './accounts/agy-env.js';
 import { type AgyStatus, findLsPort, parseQuota, quotaGroupName } from './accounts/agy-status.js';
 import type { AgyQuota } from '@cosyee/shared';
-import { createHandler } from './http.js';
 import { accountUseCount, acquireAccountUse, createAccountPurge } from './accounts/account-purge.js';
 import * as accountFiles from './accounts/fs.js';
 import * as agyLedger from './ledger/collect/agy.js';
 import { delegateQuota } from './delegate/quota.js';
-import { HttpError, sanitize, StateStore, Workspaces } from './workspaces.js';
+import { HttpError, sanitize, StateStore } from './workspaces.js';
 
 let tmp: string;
 let agyRoot: string;
@@ -956,142 +953,6 @@ describe('StateStore sanitize 兼容旧 state.json', () => {
   });
 });
 
-function startHttp(h: ReturnType<typeof makeHarness>, token: string) {
-  let port = 0;
-  const handler = createHandler({
-    port: () => port,
-    version: '0.0.0',
-    webDist: null,
-    workspaces: new Workspaces(h.store),
-    sessions: {} as any,
-    manager: { runningCount: () => 0 } as any,
-    account: { get: async () => null },
-    usage: { get: async () => null },
-    store: h.store,
-    previews: {} as any,
-    pins: {} as any,
-    trash: {} as any,
-    pricing: { table: () => ({}) as any },
-    agyAccounts: h.accounts,
-    authToken: token,
-  });
-  const srv = http.createServer((req, res) => void handler(req, res));
-  const ready = new Promise<void>((r) => srv.listen(0, '127.0.0.1', () => {
-    port = (srv.address() as AddressInfo).port;
-    r();
-  }));
-  const req = async (method: string, urlPath: string, body?: unknown, withToken = true) => {
-    const r = await fetch(`http://127.0.0.1:${port}${urlPath}`, {
-      method,
-      headers: {
-        ...(body !== undefined ? { 'content-type': 'application/json' } : {}),
-        ...(withToken ? { 'x-cosyee-token': token } : {}),
-      },
-      ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
-    });
-    return { status: r.status, json: await r.json() };
-  };
-  const close = () => new Promise<void>((r) => srv.close(() => r()));
-  return { ready, req, close };
-}
-
-describe('HTTP /api/agy-accounts 路由', () => {
-  it('完整覆盖 GET/POST 路由与 authToken 鉴权', async () => {
-    const h = makeHarness();
-    const s = startHttp(h, 'test-secret-token');
-    await s.ready;
-    const { req } = s;
-    try {
-      // 无令牌 403
-      expect((await req('GET', '/api/agy-accounts', undefined, false)).status).toBe(403);
-
-      // 没有账号时列表为空
-      const l0 = await req('GET', '/api/agy-accounts');
-      expect(l0.status).toBe(200);
-      expect(l0.json).toEqual({ installed: true, list: [], login: null });
-
-      // 登录 -> 查进度 -> 提交授权码 -> 完成
-      const start = await req('POST', '/api/agy-accounts/login', { label: '工作' });
-      expect(start.status).toBe(200);
-      const loginId = start.json.loginId as string;
-      const spawned = h.loginSpawns[0]!;
-      spawned.proc.stdout.write('https://accounts.google.com/o/oauth2/auth?s=1\n');
-      await until(() => h.accounts.getLogin(loginId).status === 'waiting');
-
-      const poll = await req('GET', `/api/agy-accounts/login/${loginId}`);
-      expect(poll.status).toBe(200);
-      expect(poll.json.status).toBe('waiting');
-
-      const submit = await req('POST', `/api/agy-accounts/login/${loginId}/code`, { code: '4/code-ok' });
-      expect(submit.status).toBe(200);
-      const accDir = dirFromArgs(spawned.args)!;
-      fs.writeFileSync(path.join(accDir, 'antigravity-oauth-token'), tokenJson('http@example.com'));
-      spawned.proc.stdout.write('Successfully authenticated as http@example.com.\n');
-      spawned.proc.exit(0);
-      await until(() => h.accounts.getLogin(loginId).status === 'done');
-      const accId = h.accounts.getLogin(loginId).accountId!;
-
-      const l1 = await req('GET', '/api/agy-accounts');
-      expect(l1.json.list).toHaveLength(1);
-      expect(l1.json.list[0]).toMatchObject({ id: accId, label: '工作', active: true, loggedIn: true, email: 'http@example.com' });
-
-      // 改备注名
-      expect((await req('POST', '/api/agy-accounts/label', { id: accId, label: '新备注' })).status).toBe(200);
-      expect(h.accounts.list().list.find((a) => a.id === accId)!.label).toBe('新备注');
-
-      // 切换账号
-      expect((await req('POST', '/api/agy-accounts/switch', { id: accId })).status).toBe(200);
-      expect(h.accounts.activeId()).toBe(accId);
-      // 缺少 id 400
-      expect((await req('POST', '/api/agy-accounts/switch', {})).status).toBe(400);
-
-      // 当前账号也能移除
-      const checkRemoval = captureRemoval(h, accId, accDir);
-      expect((await req('POST', '/api/agy-accounts/remove', { id: accId })).status).toBe(200);
-      checkRemoval();
-      expect((await req('GET', '/api/agy-accounts')).json.list).toEqual([]);
-
-      // 取消登录路由
-      const start2 = await req('POST', '/api/agy-accounts/login', {});
-      const cancel = await req('POST', `/api/agy-accounts/login/${start2.json.loginId}/cancel`);
-      expect(cancel.status).toBe(200);
-      h.loginSpawns[1]!.proc.exit(1);
-    } finally {
-      h.accounts.dispose();
-      await s.close();
-    }
-  });
-
-  it('POST /api/agy-accounts/dedupe 返回 AccountDedupeResult 并更新 duplicates', async () => {
-    const h = makeHarness();
-    const dupHash = hashOf('same@example.com');
-    const dirKeep = addStored(h, 'keep0001', 100, { identityHash: dupHash });
-    const dirDup = addStored(h, 'dup00001', 200, { identityHash: dupHash });
-    const checkDup = captureRemoval(h, 'dup00001', dirDup);
-    const s = startHttp(h, 'test-token-agy-dedupe');
-    await s.ready;
-    try {
-      const l0 = await s.req('GET', '/api/agy-accounts');
-      expect(l0.status).toBe(200);
-      expect(l0.json.duplicates).toBe(1);
-
-      const d = await s.req('POST', '/api/agy-accounts/dedupe', {});
-      expect(d.status).toBe(200);
-      expect(d.json).toEqual({ removed: 1, skipped: 0 });
-
-      const l1 = await s.req('GET', '/api/agy-accounts');
-      expect(l1.status).toBe(200);
-      expect(l1.json.duplicates).toBeUndefined();
-      expect(fs.existsSync(dirKeep)).toBe(true);
-      expect(h.store.accountDb.get({ family: 'agy', id: 'keep0001' })?.removedAt).toBeNull();
-      checkDup();
-    } finally {
-      h.accounts.dispose();
-      await s.close();
-    }
-  });
-});
-
 describe('历史重复条目', () => {
   it('list() 去重显示（当前 > 最早），没有哈希的按令牌邮箱判断，不静默删目录', async () => {
     const h = makeHarness();
@@ -1980,31 +1841,5 @@ describe('AgyAccounts 额度与账号信息刷新', () => {
     expect(probeStatus).toHaveBeenCalledTimes(3);
     expect(h.accounts.list().list[0]!.quota?.groups[0]!.buckets[0]!.percent).toBe(55);
     h.accounts.dispose();
-  });
-
-  it('HTTP GET /api/agy-accounts?refresh=1 触发超时账号刷新', async () => {
-    let clock = 5_000_000;
-    let pct = 10;
-    const spawnProbe = vi.fn(() => makeAutoProbeProc({ tierName: 'Pro' }) as unknown as ChildProcess);
-    const probeStatus = vi.fn(async () => ({ email: null, quota: sampleQuota(pct, clock) }));
-    const h = makeHarness({ now: () => clock, livePids: () => [], spawnProbe, probeStatus });
-    addStored(h, 'acc00007', 1);
-    const s = startHttp(h, 'tok-refresh');
-    await s.ready;
-    try {
-      await s.req('GET', '/api/agy-accounts');
-      await until(() => h.accounts.list().list[0]!.quota?.groups[0]!.buckets[0]!.percent === 10);
-      await h.accounts.waitCleanups();
-
-      clock += 95_000;
-      pct = 77;
-      await s.req('GET', '/api/agy-accounts?refresh=1');
-      await until(() => h.accounts.list().list[0]!.quota?.groups[0]!.buckets[0]!.percent === 77);
-      await h.accounts.waitCleanups();
-      expect(spawnProbe).toHaveBeenCalledTimes(2);
-    } finally {
-      h.accounts.dispose();
-      await s.close();
-    }
   });
 });

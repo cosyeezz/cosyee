@@ -7,7 +7,6 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { UsageInfo } from '@cosyee/shared';
 import { stubFixtureHome } from '../test-setup/fixture-home.js';
 import { TestStores } from '../test-setup/state-stores.js';
-import { AccountProvider } from './account.js';
 import { Accounts } from './accounts/index.js';
 import { writeApiConfig } from './accounts/api-config.js';
 import { cachedBinLookup, clearBinLookupCache } from './cli/process.js';
@@ -189,30 +188,6 @@ describe('UsageProvider stale-while-revalidate', () => {
     now += 1_000;
     expect(await p.afterTurn()).toEqual(u2);
     expect(fetcher).toHaveBeenCalledTimes(2);
-  });
-});
-
-describe('AccountProvider stale-while-revalidate', () => {
-  it('TTL 过期后立即返回旧缓存并后台刷新', async () => {
-    let now = 1_000_000;
-    let release!: (v: Record<string, unknown> | null) => void;
-    const authStatus = vi.fn<() => Promise<Record<string, unknown> | null>>()
-      .mockResolvedValueOnce({ loggedIn: true, subscriptionType: 'pro' })
-      .mockImplementationOnce(() => new Promise((r) => (release = r)));
-    const readJson = vi.fn(async () => ({ oauthAccount: { displayName: 'Alice' } }));
-
-    const p = new AccountProvider(null, { authStatus, readJson, now: () => now });
-    expect(await p.get()).toEqual({ name: 'Alice', plan: 'Pro' });
-    expect(authStatus).toHaveBeenCalledTimes(1);
-
-    // 超过 10 分钟 TTL：立即返回 Pro，后台刷新
-    now += 11 * 60_000;
-    expect(await p.get()).toEqual({ name: 'Alice', plan: 'Pro' });
-    expect(authStatus).toHaveBeenCalledTimes(2);
-
-    release({ loggedIn: true, subscriptionType: 'max' });
-    await p.waitForRefresh();
-    expect(await p.get()).toEqual({ name: 'Alice', plan: 'Max' });
   });
 });
 

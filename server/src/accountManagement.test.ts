@@ -6,6 +6,7 @@ import { Readable } from 'node:stream';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import { afterEach, expect, it, vi } from 'vitest';
 import type { ServerMsg } from '@cosyee/shared';
+import { readAccountUsage } from './accountUsage.js';
 import { acquireAccountUse } from './accounts/account-purge.js';
 import { AccountDatabase } from './accounts/database.js';
 import { cleanupStagingDirs, commitStagedAccount, hasStagingMarker } from './accounts/loginStaging.js';
@@ -53,13 +54,16 @@ function setup(online = true) {
   });
   const messages: ServerMsg[] = [];
   const manager = { reloginProblem: () => null };
+  const testAccount = vi.fn(async () => ({ ok: false, ms: 10, model: 'demo', reply: 'private-upstream', error: 'private-path', privateField: true }));
+  const runResetProbe = vi.fn(async () => ({ enabled: true, state: 'invalid', window: 'weekly', warning: 'private-path',
+    lastRun: { ok: false, at: 1, window: 'weekly', error: 'private-upstream' }, privateField: true }));
   const onDelegateDefaultChanged = vi.fn();
   const codebuddy = { ...manager, localImportStatus: () => ({ available: true, added: false, nickname: null }) };
   const kiro = { ...manager, importAvailability: () => ({ kiroIde: true, kiroCli: false }) };
   const { facade, manageRoutes } = assembleAccountManagement({ topology,
-    sources: { accounts: { beginClaudeLogin, runningCount, ...manager },
+    sources: { accounts: { beginClaudeLogin, runningCount, testAccount, runResetProbe, ...manager },
       pi: manager, agy: manager, kiro, codex: manager, dsh: manager, codebuddy,
-      accountDb: db, accountSnapshots: { accountUsage } } as never,
+      accountDb: db, accountSnapshots: { accountUsage, revision: () => db.revision, result: () => ({ revision: db.revision, delta: null }) } } as never,
     vmLifecycle: { acquire: async () => ({ release }), start: async () => {}, status: () => ({ state: 'running', kind: 'wsl2' }) },
     routeResolver: createRouteResolver({ placeOf: r => db.placeOf({ family: key.family, id: r.accountId }) }),
     boundSessionCount: () => 0, onDelegateDefaultChanged, broadcast: msg => messages.push(msg), openLogin,
@@ -82,7 +86,7 @@ function setup(online = true) {
     id: key.id, dir: path.join(tmp, 'accounts', key.id), label: '', createdAt: Date.now(),
   } }]);
   return { facade, db, call, seed, network, topology, change, release, cancel, cleanup, messages, expected, accountUsage,
-    runningCount, beginClaudeLogin, finish, openLogin, onDelegateDefaultChanged, get ctx() { return ctx; } };
+    runningCount, testAccount, runResetProbe, beginClaudeLogin, finish, openLogin, onDelegateDefaultChanged, get ctx() { return ctx; } };
 }
 
 it('无拓扑仍能通过管理路由在本机登录、写库、列出；虚拟机新增和换入均不写库', async () => {
@@ -152,6 +156,59 @@ it('管理器提供本机导入状态；并发上限写库后再改限额和通�
   expect(h.onDelegateDefaultChanged.mock.calls).toEqual([[key.family]]);
 });
 
+it('同名账号分族读运行池，只有 Claude 查绑定；运行池、快照与操作租约不累加，采集不占用', () => {
+  const h = setup(); h.seed();
+  const bound = vi.fn(() => 3);
+  const pool = (n: number) => ({ runningCount: vi.fn(() => n) });
+  const sources = { accounts: pool(0), agyAccounts: pool(1), codexAccounts: pool(2), codebuddyAccounts: pool(3),
+    dshAccounts: pool(4), piAccounts: { running: vi.fn(() => 5) }, accountSnapshots: { accountUsage: h.accountUsage } };
+  const collection = acquireAccountUse(h.db, key, 'collection');
+  expect(collection).not.toBeNull();
+  try {
+    for (const [running, family] of (['claude', 'agy', 'codex', 'codebuddy', 'dsh', 'pi'] as const).entries()) {
+      expect(readAccountUsage(sources, h.db, { family, id: key.id }, bound)).toEqual({
+        running, isDefault: false, delegateDefault: [], boundSessions: family === 'claude' ? 3 : 0,
+      });
+    }
+    expect(bound.mock.calls).toEqual([[key.id]]);
+    const use = acquireAccountUse(h.db, key);
+    try {
+      expect(use).not.toBeNull();
+      sources.accounts.runningCount.mockReturnValue(1);
+      h.accountUsage.mockReturnValue({ running: 1, isDefault: true, delegateDefault: [] });
+      expect(readAccountUsage(sources, h.db, key, bound)).toMatchObject({ running: 1, isDefault: true, nextDefault: null });
+    } finally { use?.release(); }
+  } finally { collection?.release(); }
+});
+
+it('上限写入后限流唤醒与通知都失败仍返回已提交版本，不重试或泄露异常', async () => {
+  const h = setup(); h.seed();
+  const fail = () => { throw new Error('private-hook'); };
+  const limit = vi.spyOn(delegateLimiter, 'updateLimit').mockImplementation(fail);
+  h.onDelegateDefaultChanged.mockImplementation(fail);
+  const before = h.db.revision;
+  const result = await h.call(`accounts/claude/${key.id}/max-runs`, { maxRuns: 6 });
+  expect(result).toMatchObject({ status: 200, value: { revision: before + 1, delta: null } });
+  expect(h.db.get(key)?.maxRuns).toBe(6);
+  expect(limit).toHaveBeenCalledOnce();
+  expect(h.onDelegateDefaultChanged).toHaveBeenCalledOnce();
+  expect(JSON.stringify(result)).not.toContain('private-hook');
+});
+
+it('管理路由拒绝代理与强制移除，手动测试、探测不回显内部字段和上游异常', async () => {
+  const h = setup(); h.seed();
+  const root = `accounts/claude/${key.id}/`;
+  expect((await h.call(root + 'test', {}, owner, 'agent')).status).toBe(403);
+  expect(h.testAccount).not.toHaveBeenCalled();
+  expect((await h.call(root + 'remove', { force: true })).status).toBe(400);
+  const test = await h.call(root + 'test', {});
+  expect(test).toMatchObject({ status: 200, value: { ok: false, model: 'demo', error: '连通性测试失败', reply: '连通性测试失败' } });
+  const probe = await h.call(root + 'actions/reset-probe', {});
+  expect(probe).toMatchObject({ status: 200, value: { value: { state: 'idle', warning: '重置探测失败', lastRun: { error: '重置探测失败' } } } });
+  expect(JSON.stringify([test, probe])).not.toContain('private');
+  expect(h.runResetProbe).toHaveBeenCalledTimes(1);
+});
+
 it.each(['快照', '运行池', '租约', '读取失败', '无效计数'])('%s阻止停用、移除、换位置', async source => {
   const h = setup(); h.seed();
   const before = h.db.snapshot();
@@ -161,8 +218,10 @@ it.each(['快照', '运行池', '租约', '读取失败', '无效计数'])('%s�
   if (source === '读取失败') h.accountUsage.mockImplementation(() => { throw new Error(); });
   if (source === '无效计数') h.runningCount.mockReturnValue(NaN);
   try {
-    expect(() => h.facade.setDisabled(key.id, true, 'claude')).toThrow();
-    await expect(h.facade.remove(key.id, 'claude')).rejects.toThrow();
+    const unknown = source === '读取失败' || source === '无效计数';
+    expect(() => h.facade.setDisabled(key.id, true, 'claude')).toThrow(unknown ? '无法确认当前账号' : '无法确认账号空闲');
+    await expect(h.facade.remove(key.id, 'claude')).rejects.toThrow(unknown ? /账号/ : /正在执行的会话或任务/);
+    if (!unknown) expect((await h.call(`accounts/claude/${key.id}/remove`, {})).status).toBe(409);
     await expect(h.facade.setRoute(key.id, vm, 'claude')).rejects.toThrow();
     expect(h.db.snapshot()).toEqual(before);
     expect(h.beginClaudeLogin).not.toHaveBeenCalled();

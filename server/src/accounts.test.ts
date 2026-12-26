@@ -1,8 +1,6 @@
 // 多账号：共享链接、MCP 三方同步、切换 / 登录流程。全部用临时目录，不碰真实的 ~/.claude。
 import { EventEmitter } from 'node:events';
 import fs from 'node:fs';
-import http from 'node:http';
-import type { AddressInfo } from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 import { PassThrough } from 'node:stream';
@@ -15,10 +13,9 @@ import { DEFAULT_CODEBUDDY_MODEL_MAP } from './codebuddy/anthropic.js';
 import { ensureLinks, unlinkShared } from './accounts/links.js';
 import { syncMcp } from './accounts/mcp-sync.js';
 import { claudeEnv, setClaudeApiResolver } from './claude/bin.js';
-import { createHandler } from './http.js';
 import { activeConfigDir, projectsDir, setActiveConfigDir } from './paths.js';
 import { SessionStore } from './session/store.js';
-import { StateStore, Workspaces } from './workspaces.js';
+import { StateStore } from './workspaces.js';
 
 vi.mock('node:child_process', async importOriginal => {
   const original = await importOriginal<typeof import('node:child_process')>();
@@ -27,7 +24,6 @@ vi.mock('node:child_process', async importOriginal => {
   return { ...original, ...methods, default: { ...original, ...methods } };
 });
 
-const loopbackFetch = globalThis.fetch;
 let tmp: string;
 let base: string;
 let root: string;
@@ -2234,65 +2230,6 @@ describe('Accounts', () => {
     expect(fs.existsSync(dirKeep)).toBe(true);
   });
 
-  it('HTTP POST /api/accounts/dedupe 返回 AccountDedupeResult 并同步更新 GET /api/accounts 的 duplicates', async () => {
-    loginFiles(base, 'u-default', 'Main');
-    const a = makeAccounts();
-    const { accounts, store } = a;
-    const dirDup = path.join(root, 'httpdup1');
-    fs.mkdirSync(dirDup, { recursive: true });
-    loginFiles(dirDup, 'u-default', '重复');
-    store.accountDb.write([{ op: 'add', family: 'claude', account: { id: 'httpdup1', label: '重复', dir: dirDup, createdAt: 100 } }]);
-
-    const token = 'test-token-claude';
-    let port = 0;
-    const handler = createHandler({
-      port: () => port,
-      version: '0.0.0',
-      webDist: null,
-      workspaces: new Workspaces(store),
-      sessions: {} as any,
-      manager: { runningCount: () => 0 } as any,
-      account: { get: async () => null },
-      usage: { get: async () => null },
-      store,
-      previews: {} as any,
-      pins: {} as any,
-      trash: {} as any,
-      pricing: { table: () => ({}) as any },
-      accounts,
-      authToken: token,
-    });
-    const srv = http.createServer((req, res) => void handler(req, res));
-    await new Promise<void>((r) => srv.listen(0, '127.0.0.1', () => r()));
-    port = (srv.address() as AddressInfo).port;
-    const req = async (method: string, urlPath: string, body?: unknown) => {
-      const r = await loopbackFetch(`http://127.0.0.1:${port}${urlPath}`, {
-        redirect: 'error',
-        method,
-        headers: { 'x-cosyee-token': token, ...(body !== undefined ? { 'content-type': 'application/json' } : {}) },
-        ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
-      });
-      return { status: r.status, json: await r.json() };
-    };
-    try {
-      const l0 = await req('GET', '/api/accounts');
-      expect(l0.status).toBe(200);
-      expect(l0.json.duplicates).toBe(1);
-
-      const d = await req('POST', '/api/accounts/dedupe', {});
-      expect(d.status).toBe(200);
-      expect(d.json).toEqual({ removed: 1, skipped: 0 });
-
-      const l1 = await req('GET', '/api/accounts');
-      expect(l1.status).toBe(200);
-      expect(l1.json.duplicates).toBeUndefined();
-      expect(fs.existsSync(dirDup)).toBe(true);
-      expect(store.accountDb.hasReservedDir(dirDup)).toBe(true);
-    } finally {
-      await new Promise<void>((r) => srv.close(() => r()));
-    }
-  });
-
   it('\u8fc1\u79fb\uff1a\u65e7 pins / mode \u5e76\u5165\u4f1a\u8bdd\u7ed1\u5b9a\uff08pin \u8986\u76d6\u3001once \u53ea\u8865\u7a7a\u7f3a\uff09\uff0c\u4e4b\u540e\u4e22\u5f03\u5b57\u6bb5\uff1b\u91cd\u590d\u8fc1\u79fb\u7ed3\u679c\u4e0d\u53d8\uff0c\u574f\u6570\u636e\u8fc7\u6ee4', () => {
     const accDir = path.join(root, 'acc1');
     fs.mkdirSync(accDir, { recursive: true });
@@ -2393,7 +2330,7 @@ describe('Accounts', () => {
     expect(fs.existsSync(gone)).toBe(false);
   });
 
-  it('通用模型映射：CodeBuddy 主账号保存后 modelsCustom 读回 true、恢复默认写回常量；路由 404 / 400 / 200', async () => {
+  it('通用模型映射：CodeBuddy 主账号保存后 modelsCustom 读回 true、恢复默认写回常量', async () => {
     loginFiles(base, 'u-default', 'Main');
     const a = makeAccounts({ extraDeps: { codebuddyBaseUrl: () => 'http://127.0.0.1:1/codebuddy' } });
     const { accounts, store } = a;
@@ -2424,41 +2361,6 @@ describe('Accounts', () => {
     const back = accounts.resolveApi(cbId, cbDir)!;
     expect(back.modelsCustom).toBeUndefined();
     expect(back.models).toEqual(DEFAULT_CODEBUDDY_MODEL_MAP);
-
-    const token = 'tok';
-    let port = 0;
-    const handler = createHandler({
-      port: () => port, version: '0.0.0', webDist: null, workspaces: new Workspaces(store), sessions: {} as any,
-      manager: { runningCount: () => 0 } as any, account: { get: async () => null }, usage: { get: async () => null },
-      store, previews: {} as any, pins: {} as any, trash: {} as any, pricing: { table: () => ({}) as any }, accounts, authToken: token,
-    });
-    const srv = http.createServer((req, res) => void handler(req, res));
-    await new Promise<void>((r) => srv.listen(0, '127.0.0.1', () => r()));
-    port = (srv.address() as AddressInfo).port;
-    const req = async (method: string, urlPath: string, body?: unknown) => {
-      const r = await loopbackFetch(`http://127.0.0.1:${port}${urlPath}`, {
-        redirect: 'error',
-        method,
-        headers: { 'x-cosyee-token': token, ...(body !== undefined ? { 'content-type': 'application/json' } : {}) },
-        ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
-      });
-      return { status: r.status, json: await r.json() };
-    };
-    try {
-      expect((await req('GET', '/api/accounts/model-map')).status).toBe(400);
-      expect((await req('GET', '/api/accounts/model-map?account=nope')).status).toBe(404);
-      expect((await req('GET', `/api/accounts/model-map?account=${plain.id}`)).status).toBe(400);
-      const ok = await req('GET', `/api/accounts/model-map?account=${cbId}`);
-      expect(ok.status).toBe(200);
-      expect(ok.json).toEqual({ source: { label: 'CodeBuddy 网关', autoUpdates: false }, models: listed });
-      expect((await req('POST', '/api/accounts/model-map', { account: cbId })).status).toBe(400);
-      expect((await req('POST', '/api/accounts/model-map', { account: cbId, models: custom })).status).toBe(200);
-      expect(accounts.resolveApi(cbId, cbDir)!.modelsCustom).toBe(true);
-      expect((await req('POST', '/api/accounts/model-map', { account: cbId, models: null })).status).toBe(200);
-      expect(accounts.resolveApi(cbId, cbDir)!.models).toEqual(DEFAULT_CODEBUDDY_MODEL_MAP);
-    } finally {
-      await new Promise<void>((r) => srv.close(() => r()));
-    }
   });
   it('API 类型标签：旧数据按来源推断、手动改写、清空后不再推断、apiTagOf 与保存', async () => {
     loginFiles(base, 'u-default', 'Main');

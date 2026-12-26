@@ -611,7 +611,6 @@ describe('HTTP 层 /api/subagents、/api/tools、/api/agents 并发串行化', (
       workspaces,
       sessions: {} as HttpDeps['sessions'],
       manager: fakeManager as unknown as HttpDeps['manager'],
-      account: { get: async () => null },
       usage: { get: async () => null },
       store,
       previews: {} as HttpDeps['previews'],

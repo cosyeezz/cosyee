@@ -421,7 +421,7 @@
     },
     {
       "file": "server/src/http.ts",
-      "count": 21,
+      "count": 14,
       "reason": "路由与服务编排按引擎名分支，协调器与能力注册表接管后清除"
     },
     {

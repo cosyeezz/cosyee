@@ -200,7 +200,6 @@ describe('GET / POST /api/subagents?cwd= 与代理类型列表', () => {
       workspaces,
       sessions,
       manager,
-      account: { get: async () => null },
       usage: { get: async () => null },
       store,
       previews: {} as HttpDeps['previews'],

@@ -1,8 +1,6 @@
 import { type ChildProcess } from 'node:child_process';
 import { EventEmitter } from 'node:events';
 import fs from 'node:fs';
-import http from 'node:http';
-import type { AddressInfo } from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 import { PassThrough } from 'node:stream';
@@ -17,19 +15,12 @@ import {
 import { cleanAuthUrl, CodeBuddyAccounts, hashUid, planName, readCredFile } from './accounts/codebuddy.js';
 import { accountUseCount, createAccountPurge } from './accounts/account-purge.js';
 import * as quotaIO from './accounts/codebuddy-quota.js';
-import { Manager } from './claude/manager.js';
 import { CodeBuddyCli } from './delegate/codebuddyCli.js';
 import { codebuddySpawnSpec, isNodeScript, parseCodeBuddyVersion, resolveCodeBuddyInfo } from './delegate/codebuddy.js';
 import { parseCodeBuddyModels } from './delegate/parse/codebuddy.js';
 import { CodeBuddyUsageAdapter, parseCodeBuddyQuota } from './engine/adapters/codebuddy/requestUsage.js';
-import { createHandler } from './http.js';
-import { Pins } from './pins.js';
-import { Previews } from './preview.js';
-import { Sessions } from './sessions.js';
-import { DotState } from './state.js';
-import { Trash } from './trash.js';
-import { StateStore, Workspaces } from './workspaces.js';
-import { testDual, testSessionStore } from './engine/testing/testDual.js';
+import { StateStore } from './workspaces.js';
+import { testDual } from './engine/testing/testDual.js';
 
 let tmp: string;
 const cleanups: (() => void)[] = [];
@@ -1259,80 +1250,6 @@ describe('CodeBuddyAccounts', () => {
     expect(acc.loggedIn(id!)).toBe(true);
   });
 });
-
-// ───────────── HTTP 路由 ─────────────
-
-describe('HTTP /api/codebuddy-accounts*', () => {
-  it('列表、复制登录、切换、改名、移除；不返回令牌', async () => {
-    const { acc, local, store } = await setup();
-    writeCred(local);
-    const workspaces = new Workspaces(store);
-    const dots = new DotState(store);
-    const sessions = new Sessions(dots);
-    const pins = new Pins(store);
-    const trash = new Trash(store, dots, pins);
-    const manager = new Manager({ sessionStore: testSessionStore(),
-      dual: testDual(),
-      dots,
-      sessions,
-      pins,
-      subagents: { get: () => store.state.subagents, set: () => {} },
-    });
-    let port = 0;
-    const handler = createHandler({
-      port: () => port,
-      version: '0.0.0',
-      webDist: null,
-      workspaces,
-      sessions,
-      manager,
-      account: { get: async () => null },
-      codebuddyAccounts: acc,
-      usage: { get: async () => null },
-      store,
-      previews: new Previews(),
-      pins,
-      trash,
-      pricing: { table: () => ({ source: 'builtin', fetchedAt: 0, models: [] }) },
-    } as any);
-    const srv = http.createServer((req, res) => void handler(req, res));
-    await new Promise<void>((r) => srv.listen(0, '127.0.0.1', () => r()));
-    port = (srv.address() as AddressInfo).port;
-    const base = `http://127.0.0.1:${port}`;
-    const post = (p: string, body: unknown) =>
-      fetch(`${base}${p}`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) });
-    try {
-      const l0 = (await (await fetch(`${base}/api/codebuddy-accounts`)).json()) as any;
-      expect(l0).toMatchObject({ installed: true, list: [], localImport: { available: true, added: false } });
-
-      const r1 = await post('/api/codebuddy-accounts/login', { method: 'importLocal', label: 'W' });
-      expect(r1.status).toBe(200);
-      const login = (await r1.json()) as any;
-      expect(login.status).toBe('done');
-      const id = login.accountId;
-      expect((await fetch(`${base}/api/codebuddy-accounts/login/${login.loginId}`)).status).toBe(200);
-      expect((await post('/api/codebuddy-accounts/login', { method: 'importLocal' })).status).toBe(409);
-      expect((await post('/api/codebuddy-accounts/login', { method: 'nope' })).status).toBe(400);
-
-      const l1 = (await (await fetch(`${base}/api/codebuddy-accounts?refresh=1`)).json()) as any;
-      expect(l1.list[0]).toMatchObject({ id, label: 'W', loggedIn: true, active: true });
-      expect(JSON.stringify(l1)).not.toContain(SECRET);
-
-      expect((await post('/api/codebuddy-accounts/label', { id, label: 'X' })).status).toBe(200);
-      expect((await post('/api/codebuddy-accounts/switch', { id })).status).toBe(200);
-      expect((await post('/api/codebuddy-accounts/switch', { id: 'zzzzzz' })).status).toBe(404);
-      expect((await fetch(`${base}/api/codebuddy-accounts/login/abcdef`)).status).toBe(404);
-      expect((await post('/api/codebuddy-accounts/dedupe', {})).status).toBe(200);
-      expect((await post('/api/codebuddy-accounts/remove', { id })).status).toBe(200);
-      const l2 = (await (await fetch(`${base}/api/codebuddy-accounts`)).json()) as any;
-      expect(l2.list).toEqual([]);
-    } finally {
-      acc.dispose();
-      await new Promise<void>((r) => srv.close(() => r()));
-    }
-  });
-});
-
 // ───────────── 组件：版本 / 升级 ─────────────
 
 describe('CodeBuddyCli', () => {

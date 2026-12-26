@@ -459,19 +459,23 @@ setInterval(() => {}, 1000);
     const base = `http://127.0.0.1:${srv.port}`;
     try {
       // 添加一个 API 账号并设为 Claude 子代理账号
-      const addResp = await fetch(`${base}/api/accounts/api`, {
-        method: 'POST',
-        headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({ label: 'SubApi', baseUrl: 'https://example.invalid', apiKey: 'sk-test-1' }),
+      const headers = { 'content-type': 'application/json', 'x-cosyee-ui-client': 'delegate-test-controlled' };
+      const login = (accountId?: string) => fetch(`${base}/api/manage/logins`, {
+        method: 'POST', headers, body: JSON.stringify({ kind: 'api', method: 'apiKey', route: { place: 'host' },
+          accountId, label: 'SubApi', baseUrl: 'https://example.invalid', apiKey: accountId ? 'sk-test-2' : 'sk-test-1' }),
       });
+      const addResp = await login();
       expect(addResp.status).toBe(200);
-      const { id: accId } = (await addResp.json()) as { ok: boolean; id: string };
+      const { flowId } = await addResp.json();
+      let accId = '';
+      await vi.waitFor(async () => {
+        const view = await (await fetch(`${base}/api/manage/logins/${flowId}`, { headers })).json();
+        expect(view.status).toBe('done');
+        accId = view.accountId;
+      });
       expect(accId).toBeTruthy();
-
-      const setSubResp = await fetch(`${base}/api/accounts/subagent`, {
-        method: 'POST',
-        headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({ id: accId }),
+      const setSubResp = await fetch(`${base}/api/manage/delegate-default`, {
+        method: 'POST', headers, body: JSON.stringify({ group: 'api', accountId: accId }),
       });
       expect(setSubResp.status).toBe(200);
       const routeAccountId = srv.store.state.delegateDefaultAccounts.api;
@@ -495,19 +499,15 @@ setInterval(() => {}, 1000);
       expect(operationCount()).toBeGreaterThan(0);
 
       // 运行中尝试删除账号 -> 必须返回 409 拒绝
-      const delBusy = await fetch(`${base}/api/accounts/remove`, {
+      const delBusy = await fetch(`${base}/api/manage/accounts/api/${accId}/remove`, {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({ id: accId }),
+        body: JSON.stringify({}),
       });
       expect(delBusy.status).toBe(409);
 
       // 运行中尝试修改该账号 API 配置 -> 必须返回 409 拒绝
-      const editBusy = await fetch(`${base}/api/accounts/api`, {
-        method: 'POST',
-        headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({ id: accId, label: 'SubApi', baseUrl: 'https://example.invalid', apiKey: 'sk-test-2' }),
-      });
+      const editBusy = await login(accId);
       expect(editBusy.status).toBe(409);
 
       // 取消先结束逻辑运行，子进程 close 后才释放账号占用。
@@ -516,10 +516,10 @@ setInterval(() => {}, 1000);
       expect(claudeBackend.runningCount(accId)).toBe(0);
       await vi.waitFor(() => expect(operationCount()).toBe(0));
 
-      const delOk = await fetch(`${base}/api/accounts/remove`, {
+      const delOk = await fetch(`${base}/api/manage/accounts/api/${accId}/remove`, {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({ id: accId }),
+        body: JSON.stringify({}),
       });
       expect(delOk.status).toBe(200);
     } finally {

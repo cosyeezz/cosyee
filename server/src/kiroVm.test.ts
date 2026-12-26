@@ -7,10 +7,8 @@ import path from 'node:path';
 import { PassThrough } from 'node:stream';
 import { syncBuiltinESMExports } from 'node:module';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { kiroLoginOutput, kiroLoginStatusOutput } from './accountProbeOutput.js';
 import { API_FILE, isVmKiro, KIRO_DB_FILE, readApiConfig, vmKiroLoggedIn, writeApiConfig } from './accounts/api-config.js';
 import { Accounts } from './accounts/index.js';
-import { isolatedAccountsRoot } from './accounts/isolated.js';
 import { KirocliAccountSource } from './accounts/kirocli-env.js';
 import { claudeEnv } from './claude/bin.js';
 import { AccountSites } from './engine/adapters/claude/accounts.js';
@@ -23,7 +21,6 @@ import { StateStore } from './workspaces.js';
 const REAL_URL = 'https://app.kiro.dev/device?user_code=WXYZ-1234';
 const PUBLIC_URL = '/api/login-page/abc';
 const PROMPT = `\u001b[1mOpen this URL:\u001b[0m ${REAL_URL}\nCode: WXYZ-1234\n`;
-const NETWORK = '账号已添加，还没有登录。请到「虚拟机与网络」给它选择网络，再点重新登录';
 
 let tmp: string;
 const cleanup: Array<() => void | Promise<void>> = [];
@@ -57,10 +54,9 @@ class FakeProc extends EventEmitter {
   get driver() { return { child: this as unknown as ChildProcess, pid: 1, exited: this.exited, stop: this.stop }; }
 }
 
-interface Opts { isolated?: boolean; ready?: boolean; startError?: Error; startTimeoutMs?: number; loginTimeoutMs?: number; running?: number; placeOf?: (id: string) => 'host' | 'vm' | null }
+interface Opts { isolated?: boolean; startError?: Error; running?: number; placeOf?: (id: string) => 'host' | 'vm' | null }
 
 async function harness(o: Opts = {}) {
-  const { ready = true } = o;
   const store = new StateStore(path.join(tmp, 'cosyee', 'state.json'));
   cleanup.push(() => store.closeAccounts());
   await store.load();
@@ -99,9 +95,8 @@ async function harness(o: Opts = {}) {
     proxy: { fetch: request as never },
     login: { fetch: request as never } as never,
     vm: {
-      ready: () => ready, start, createPending: (m, l) => accounts.createPendingKiro(m, l),
+      start,
       page: l => { pages.push(l.page); return { url: PUBLIC_URL, end }; },
-      startTimeoutMs: o.startTimeoutMs, loginTimeoutMs: o.loginTimeoutMs,
     },
   });
   cleanup.push(async () => { service['vmLogin']!.dispose(); await service['vmLogin']!.waitForLogin(); await service.dispose(); });
@@ -116,14 +111,20 @@ async function harness(o: Opts = {}) {
     }
     return { id, dir };
   };
-  /** 走到登录页已打开 */
+  const begin = async (id: string, method = 'google', extra?: Record<string, unknown>) => {
+    const handle = await service.beginAccountLogin({ flowId: 'kiro-flow', kind: 'kiro', mode: 'relogin', accountId: id,
+      dir: row(id)!.dir!, route: { place: 'vm', via: 'direct' }, method, extra, signal: new AbortController().signal, onWaiting() {} });
+    void handle.done.catch(() => {});
+    return handle;
+  };
   const open = async (id: string, method = 'google') => {
-    const login = service.startLogin({ accountId: id, method });
+    const handle = await begin(id, method);
+    const login = service['vmLogin']!.currentLogin()!;
     await vi.waitFor(() => expect(procs.at(-1)?.args[0]).toBe('login'), { interval: 5 });
     const proc = procs.at(-1)!;
     proc.stdout.write(PROMPT);
     await vi.waitFor(() => expect(service.getLogin(login.loginId).status).toBe('waiting'), { interval: 5 });
-    return { login, proc };
+    return { login, proc, handle };
   };
   const whoami = async (code: number, out: string) => {
     await vi.waitFor(() => expect(procs.at(-1)!.args[0]).toBe('whoami'), { interval: 5 });
@@ -132,7 +133,7 @@ async function harness(o: Opts = {}) {
     procs.at(-1)!.finish(code);
   };
   const settled = () => service['vmLogin']!.waitForLogin();
-  return { store, accounts, service, procs, pages, end, start, request, vmTestKiro, row, add, open, whoami, settled };
+  return { begin, store, accounts, service, procs, pages, end, start, request, vmTestKiro, row, add, open, whoami, settled };
 }
 
 const dbFiles = (dir: string) => fs.readdirSync(dir).filter(n => n.startsWith(KIRO_DB_FILE)).sort();
@@ -155,25 +156,13 @@ describe('输出解析', () => {
 });
 
 describe('虚拟机里的登录', () => {
-  it('新账号只登记独立目录，提示能原样显示，不启动任何进程', async () => {
+  it('不支持的方式直接拒绝', async () => {
     const h = await harness();
-    const login = h.service.startLogin({ place: 'vm', method: 'google', label: '工作' });
-    expect(kiroLoginOutput(login)).toMatchObject({ status: 'failed', url: null, error: NETWORK });
-    const dir = h.row(login.accountId!)!.dir!;
-    expect(path.dirname(dir)).toBe(isolatedAccountsRoot('kirocli'));
-    expect(readApiConfig(dir)).toMatchObject({ apiKey: '', kiro: { method: 'google', cli: true } });
-    expect(h.accounts.list().list.find(a => a.id === login.accountId)).toMatchObject({ label: '工作', loggedIn: false, kiro: { vm: true } });
-    expect(h.start).not.toHaveBeenCalled();
-  });
-
-  it('不支持的方式、没选网络、本机账号和正在使用的账号都直接拒绝', async () => {
-    const h = await harness({ ready: false });
     const { id, dir } = h.add('a', 'old');
     for (const method of ['kiroIde', 'kiroCli', 'apiKey']) {
-      expect(() => h.service.startLogin({ accountId: id, method })).toThrow(/这个账号在虚拟机里运行.*请选择网页登录方式/);
+      await expect(h.begin(id, method)).rejects.toThrow(/这个账号在虚拟机里运行.*请选择网页登录方式/);
     }
-    expect(() => h.service.startLogin({ accountId: id, method: 'x' })).toThrow();
-    expect(() => h.service.startLogin({ accountId: id, method: 'google' })).toThrow(/选择网络/);
+    await expect(h.begin(id, 'x')).rejects.toThrow();
     expect(() => h.service.submitLoginCallback('x', 'y')).toThrow(/登录已结束/);
     expect(h.start).not.toHaveBeenCalled();
     keepsOld(dir);
@@ -182,7 +171,7 @@ describe('虚拟机里的登录', () => {
   it('有会话在执行时拒绝重新登录', async () => {
     const h = await harness({ running: 2 });
     const { id, dir } = h.add('a', 'old');
-    expect(() => h.service.startLogin({ accountId: id, method: 'google' })).toThrow('2 个会话正在执行');
+    await expect(h.begin(id)).rejects.toThrow('2 个会话正在执行');
     keepsOld(dir);
   });
 
@@ -190,11 +179,11 @@ describe('虚拟机里的登录', () => {
     const h = await harness();
     const { id, dir } = h.add('工作', 'old');
     const before = h.row(id)!.generation;
-    const { login, proc } = await h.open(id);
+    const { login, proc, handle } = await h.open(id);
     expect(login.loginId).toMatch(/^[a-z0-9]{1,32}$/);
     expect(h.procs.map(p => p.args)).toEqual([
       ['settings', 'telemetry.enabled', 'false'], ['login', '--social', 'google', '--use-device-flow']]);
-    const seen = kiroLoginOutput(h.service.getLogin(login.loginId));
+    const seen = h.service.getLogin(login.loginId);
     expect(seen).toMatchObject({ url: PUBLIC_URL, userCode: 'WXYZ-1234' });
     expect(JSON.stringify([seen, h.service.loginStatus(), h.service.status(), h.accounts.list()])).not.toContain('kiro.dev');
     expect(h.pages[0]!()).toBe(REAL_URL);
@@ -202,14 +191,18 @@ describe('虚拟机里的登录', () => {
 
     fs.writeFileSync(path.join(dir, KIRO_DB_FILE), 'new');
     proc.finish(0);
-    await h.whoami(0, '{"account":{"email":"n@x.io"}}');
+    // 门面只允许同身份重登；身份变化由查重流程拒绝。
+    await h.whoami(0, '{"account":{"email":"old@x.io"}}');
+    const outcome = await handle.done;
+    await outcome.swapCredentials!(() => { outcome.commitAccount({ id, dir, place: 'vm', label: '工作', identityHash: outcome.identityHash, replaces: [] }); });
+    outcome.afterCommit?.();
     await h.settled();
-    expect(h.service.getLogin(login.loginId)).toMatchObject({ status: 'done', url: null, error: null });
+    expect(h.service.isLoggingIn(id)).toBe(false);
     expect(dbFiles(dir)).toEqual([KIRO_DB_FILE]);
-    expect(readApiConfig(dir)?.kiro).toEqual({ method: 'google', cli: true, loggedIn: true, email: 'n@x.io' });
+    expect(readApiConfig(dir)?.kiro).toEqual({ method: 'google', cli: true, loggedIn: true, email: 'old@x.io' });
     expect(h.row(id)!.generation).toBe(before + 1);
     expect(h.row(id)!.observation?.login.status).toBe('loggedIn');
-    expect(h.accounts.list().list.find(a => a.id === id)).toMatchObject({ loggedIn: true, kiro: { vm: true, email: 'n@x.io' } });
+    expect(h.accounts.list().list.find(a => a.id === id)).toMatchObject({ loggedIn: true, kiro: { vm: true, email: 'old@x.io' } });
     expect(h.end).toHaveBeenCalledTimes(1);
     expect(h.request).not.toHaveBeenCalled();
   });
@@ -217,13 +210,13 @@ describe('虚拟机里的登录', () => {
   it('企业登录和 Builder ID 用各自的参数，不合法的地址不启动', async () => {
     const h = await harness();
     const { id } = h.add();
-    expect(() => h.service.startLogin({ accountId: id, method: 'idc', startUrl: 'https://evil.example.invalid' })).toThrow(/Start URL/);
+    await expect(h.begin(id, 'idc', { startUrl: 'https://evil.example.invalid' })).rejects.toThrow(/Start URL/);
     expect(h.start).not.toHaveBeenCalled();
     const run = async (opts: object) => {
-      const login = h.service.startLogin({ accountId: id, ...opts } as never);
+      const handle = await h.begin(id, (opts as { method: string }).method, { ...opts });
       await vi.waitFor(() => expect(h.procs.at(-1)?.args[0]).toBe('login'), { interval: 5 });
       const { args } = h.procs.at(-1)!;
-      h.service.cancelLogin(login.loginId);
+      await handle.cancel();
       await h.settled();
       return args.join(' ');
     };
@@ -236,7 +229,6 @@ describe('虚拟机里的登录', () => {
   type H = Awaited<ReturnType<typeof harness>>;
   it.each<[string, Opts, (h: H, id: string) => void | Promise<void>, string]>([
     ['取消', {}, (h, id) => h.service.cancelLogin(id), '已取消'],
-    ['超时', { loginTimeoutMs: 80 }, () => {}, '登录超时'],
     ['命令失败', {}, h => h.procs.at(-1)!.finish(1), 'Kiro 登录没有完成，请重新登录'],
     ['核实不到身份', {}, h => { h.procs.at(-1)!.finish(0); return h.whoami(1, '{"account":null}'); }, 'Kiro 登录没有完成，请重新登录'],
   ])('%s后恢复原登录，并能再次登录', async (_, o, act, error) => {
@@ -248,12 +240,12 @@ describe('虚拟机里的登录', () => {
     fs.writeFileSync(path.join(dir, KIRO_DB_FILE), 'half');
     await act(h, login.loginId);
     await h.settled();
-    expect(kiroLoginOutput(h.service.getLogin(login.loginId))).toMatchObject({ status: 'failed', url: null, error });
+    expect(h.service.getLogin(login.loginId)).toMatchObject({ status: 'failed', url: null, error });
     keepsOld(dir);
     expect(fs.readFileSync(path.join(dir, API_FILE), 'utf8')).toBe(config);
     expect(h.accounts.list().list.find(a => a.id === id)?.loggedIn).toBe(true);
     expect(h.end).toHaveBeenCalledTimes(1);
-    expect(h.service.startLogin({ accountId: id, method: 'google' }).status).toBe('starting');
+    await (await h.begin(id)).cancel();
   });
 
   it.each([
@@ -262,24 +254,10 @@ describe('虚拟机里的登录', () => {
   ])('启动失败时恢复原登录，内部错误不外露', async (startError, error) => {
     const h = await harness({ startError });
     const { id, dir } = h.add('a', 'old');
-    const login = h.service.startLogin({ accountId: id, method: 'google' });
+    const handle = await h.begin(id);
     await h.settled();
-    expect(h.service.getLogin(login.loginId)).toMatchObject({ status: 'failed', error });
+    await expect(handle.done).rejects.toThrow(error);
     keepsOld(dir);
-  });
-
-  it('首次登录失败不留下半成品；同邮箱的另一个虚拟机账号算重复', async () => {
-    const h = await harness();
-    h.add('a', 'old');
-    const { id, dir } = h.add('b');
-    const { login, proc } = await h.open(id);
-    fs.writeFileSync(path.join(dir, KIRO_DB_FILE), 'new');
-    proc.finish(0);
-    await h.whoami(0, '{"account":{"email":"OLD@x.io"}}');
-    await h.settled();
-    expect(kiroLoginOutput(h.service.getLogin(login.loginId))).toMatchObject({ status: 'failed', error: '这个账号已经添加过了' });
-    expect(dbFiles(dir)).toEqual([]);
-    expect(readApiConfig(dir)?.kiro).not.toHaveProperty('loggedIn');
   });
 
   it('服务在登录任何一步退出，下次启动都换回原登录', async () => {
@@ -337,7 +315,7 @@ describe('本机 kiro.rs 与虚拟机账号隔离', () => {
     await expect(service.balance(id)).rejects.toMatchObject({ status: 409 });
     await service.refreshModels(id).catch(() => {});
     service.engine.maybeAutoInstall();
-    expect(kiroLoginStatusOutput(service.loginStatus('vm'), null)).toMatchObject({ vm: true, installed: true, imports: { kiroIde: false, kiroCli: false } });
+    expect(service.loginStatus('vm')).toMatchObject({ vm: true, installed: true, imports: { kiroIde: false, kiroCli: false } });
     expect(await service.cleanupRemoved(id, dir, () => {})).toBe('clean');
     expect(spawn).not.toHaveBeenCalled();
     expect(fetch).not.toHaveBeenCalled();

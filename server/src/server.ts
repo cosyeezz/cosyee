@@ -27,9 +27,8 @@ import type { AddressInfo } from 'node:net';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { sanitizeIdleCompact } from '@cosyee/shared';
-import { backendForGroup, DELEGATE_BACKEND_IDS, DIRECT_NAMESPACE_ID, familyForBackend, isDelegateBackendId, isMainEngineId, KIROCLI_NOT_INSTALLED, type ClientMsg, type DelegateAccountGroup, type DelegateBackendId, type DelegateEffort, type DelegateModelList, type PriceTable, type ServerMsg, type SubagentAccountOption, type UsageInfo } from '@cosyee/shared';
+import { backendForGroup, DELEGATE_BACKEND_IDS, familyForBackend, isDelegateBackendId, isMainEngineId, KIROCLI_NOT_INSTALLED, type ClientMsg, type DelegateAccountGroup, type DelegateBackendId, type DelegateEffort, type PriceTable, type ServerMsg, type SubagentAccountOption, type UsageInfo } from '@cosyee/shared';
 import { WebSocket, WebSocketServer } from 'ws';
-import { AccountProvider } from './account.js';
 import { AgyAccounts } from './accounts/agy.js';
 import { CodeBuddyAccounts } from './accounts/codebuddy.js';
 import { CheckinService } from './checkin/index.js';
@@ -41,7 +40,7 @@ import { PiAccounts } from './accounts/pi.js';
 import { Accounts, DEFAULT_ID, type VmLogin } from './accounts/index.js';
 import { AGY_TEST_PROMPT, pickAgyTestModel } from './accounts/agy-reset-probe.js';
 import { pickCodeBuddyTestModel, pickCodexTestModel, pickDshTestModel, pickPiTestModel, TEST_PROMPT, TEST_TIMEOUT_MS } from './accounts/reset-probe.js';
-import { loginProfileId, type LoginProfileType } from './egress/loginProfile.js';
+import { type LoginProfileType } from './egress/loginProfile.js';
 import { isIsolatedDir } from './accounts/isolated.js';
 import { filterRunnableAccounts } from './accounts/subagent-accounts.js';
 import { resolveLocalKiroEndpoint } from './engine/host/kiro.js';
@@ -78,7 +77,7 @@ import { createSnapshotService } from './vault/snapshotService.js';
 import { setBrowserCallerReleaser, setBrowserSessionLookup } from './browser/caller.js';
 import { BrowserManager } from './browser/manager.js';
 import { assembleAccountManagement, canReceiveGlobal, kiroLoginCommitted } from './accountManagement.js';
-import { legacyLoginPagePath, loginPagePath, VmBrowserEntry } from './browser/vm/entry.js';
+import { loginPagePath, VmBrowserEntry } from './browser/vm/entry.js';
 import { ensureBrowserPlugin, shq } from './browser/skill.js';
 import { ensureSocialPlugin } from './social/skill.js';
 import { createAgyAdapter } from './components/agy.js';
@@ -1595,7 +1594,6 @@ async function assembleServer(
   // 额度用完 / 恢复（含到点自动失效）会改变各类型实际走的路线。
   const unsubQuota = delegateQuota.subscribe(notifySubagentAccounts);
   // 账号信息与额度按账号分开缓存（并行模式下每个会话看它自己账号的）
-  const accountInfos = new Map<string, AccountProvider>();
   const usages = new Map<string, UsageProvider>();
   const modelLists = new Map<string, CliModelsProvider>();
   const modelProbes = new CliModelProbes();
@@ -1605,8 +1603,6 @@ async function assembleServer(
     usages.get(key)?.reset();
     usages.delete(key);
     if (family !== 'claude') return;
-    accountInfos.get(key)?.reset();
-    accountInfos.delete(key);
     const models = modelLists.get(key);
     if (models) models.reset();
     else modelsDisk.set(key, null);
@@ -1633,17 +1629,6 @@ async function assembleServer(
   // 用户手动刷新的额度可以拉起空闲的网络，后台刷新不行
   const manualAgyUsage = new Set<string>();
   const activeAccount = () => accounts ? { id: accounts.activeId(), dir: accounts.activeDir() } : { id: DEFAULT_ID, dir: null };
-  const account = {
-    get: () => {
-      const a = activeAccount();
-      if (!a.id) return Promise.resolve(null);
-      // Kiro 账号：名字用备注名 / Kiro，套餐显示为 Kiro
-      if (accounts?.isKiro(a.id)) return Promise.resolve({ name: accounts.displayName(a.id) ?? 'Kiro', plan: 'Kiro' });
-      // API 账号没有 claude.ai 登录信息：名字用备注名 / 主机名，套餐显示为 API
-      if (accounts?.isApi(a.id)) return Promise.resolve({ name: accounts.displayName(a.id) ?? 'API', plan: 'API' });
-      return providerFor(accountInfos, (d) => new AccountProvider(d), a.id, a.dir).get();
-    },
-  };
   // 仅同一条事件的同步 peek / merge 共享证据，不缓存到下一帧或异步返回。
   let usageEvent: { id: string; generation: number } | undefined;
   const claudeUsageProvider = (id: string) => providerFor(usages, () => new UsageProvider(
@@ -1804,17 +1789,11 @@ async function assembleServer(
     ? mainCount('claude') + claudeDelegates()
     : running({ family: 'claude', id });
   // 登录页的真实地址只经虚拟机浏览器打开，返回给界面的是本实例的地址
-  const vmLoginPage = (type: LoginProfileType): VmLogin['page'] => ({ accountId, label, loginId, flowId, page }) => {
-    if (!flowId) return {
-      url: `${legacyLoginPagePath(loginId)}?profile=${loginProfileId(type, accountId)}`,
-      end: vmBrowser.beginLogin(type, accountId, label, loginId, page),
-    };
+  const vmLoginPage = (type: LoginProfileType): VmLogin['page'] => ({ accountId, label, flowId, page }) => {
     const target = topology?.loginTargets.lookup({ machine: placement.routing.machine, type, accountId });
     if (!target?.namespaceId || target.flowId !== flowId || target.lifetime.aborted) throw fault('CONFLICT', '登录目标已失效');
-    return { url: loginPagePath(flowId), end: vmBrowser.beginLogin(type, accountId, label, flowId, page, true) };
+    return { url: loginPagePath(flowId), end: vmBrowser.beginLogin(type, accountId, label, flowId, page) };
   };
-  const vmLoginReady = (type: string) => (id: string) =>
-    !!placement.routing.bindings.namespaceOf({ machine: 'local', type, accountId: id });
   const accountTestDeps: AccountTestDeps = {
     namespaceOf: ref => placement.routing.bindings.namespaceOf(ref),
     vmUse: owned?.vmLifecycle ?? placement.routing.sandbox?.vmUse ?? { acquire: async () => { throw fault('vm_not_running', '虚拟机未运行'); } },
@@ -1842,7 +1821,6 @@ async function assembleServer(
     boundClaudeAccountIds: () => sessionStore.boundClaudeAccountIds(),
     hostBlocked: id => accounts?.isKiro(id) ? kiroBlocked(id) : hostGate('claude', id),
     vmLogin: {
-      ready: vmLoginReady('claude'),
       start: (id, signal) => dual.local.claudeLogin.start(id, signal),
       profile: id => dual.local.claudeLogin.profile(id),
       page: vmLoginPage('claude'),
@@ -1965,13 +1943,11 @@ async function assembleServer(
       runtimeChanged: targets => notifyProjection?.([], targets ?? 'all'),
     },
     vm: {
-      ready: vmLoginReady('kirocli'),
       start: async (id, signal, args) => {
         if (!dual.local.kiroLogin) throw new HttpError(409, '虚拟机不可用，无法登录');
         return dual.local.kiroLogin(id, args, signal);
       },
       page: vmLoginPage('kirocli'),
-      createPending: (method, label) => accounts!.createPendingKiro(method, label),
     },
   });
   kiro.init();
@@ -2010,7 +1986,6 @@ async function assembleServer(
     hostBlocked: hostBlocked('agy'),
     // 这时其他账号服务还没建好，不能在这里取引擎，登录时才取。
     vmLogin: {
-      ready: vmLoginReady('agy'),
       start: async (id, signal) => {
         if (!dual.local.agyLogin) throw new HttpError(409, '虚拟机不可用，无法登录');
         return dual.local.agyLogin(id, signal);
@@ -2752,7 +2727,7 @@ async function assembleServer(
     },
     sources: { ...sources, accounts, kiro, accountDb, accountSnapshots, cliModels, engineModels },
     boundSessionCount: id => store.boundSessionCount(id), onDelegateDefaultChanged,
-    broadcast: msg => broadcastGlobal(msg), openLogin: id => vmBrowser.openLogin(id, true),
+    broadcast: msg => broadcastGlobal(msg), openLogin: id => vmBrowser.openLogin(id),
   });
   const { facade: accountFacade, manageRoutes } = management;
   const handler = createHandler({
@@ -2792,7 +2767,6 @@ async function assembleServer(
     },
     delegateModels: (cwd, refresh, backend, account) =>
       delegateBackends[backend].models({ cwd, refresh, ...(account ? { accountId: account } : {}) }),
-    onDelegateDefaultChanged,
     port: () => actualPort,
     version: opts.version ?? readVersion(),
     webDist,
@@ -2800,18 +2774,12 @@ async function assembleServer(
     sessions,
     sessionStore,
     manager,
-    account,
     accounts,
     accountSnapshots,
-    agyAccounts,
-    codexAccounts,
-    codebuddyAccounts,
     checkin,
     mail,
     mailRouting,
     address,
-    dshAccounts,
-    piAccounts,
     components,
     browser,
     get vmBrowser() { return browserRequest.getStore() ? vmBrowser : undefined; },
@@ -2877,11 +2845,11 @@ async function assembleServer(
       req.setTimeout(0);
       res.setTimeout(0);
     }
-    if (route?.startsWith('/api/browser') || route?.startsWith('/api/accounts/login/')) {
+    if (route?.startsWith('/api/browser')) {
       const profile = req.headers['x-cosyee-browser-profile'];
       const stop = /^\/api\/browser\/profiles\/([\w-]+)\/stop$/.exec(route);
       const guest = route === '/api/browser' || route === '/api/browser/profile-tabs' || route === '/api/browser/agent/vm'
-        || route.startsWith('/api/accounts/login/') || (!!stop && vmBrowser.usesGuest(stop[1]!))
+        || (!!stop && vmBrowser.usesGuest(stop[1]!))
         || (typeof profile === 'string' && vmBrowser.usesGuest(profile));
       void browserRequest.run(guest, () => handler(req, res));
     } else void handler(req, res);

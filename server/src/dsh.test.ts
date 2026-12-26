@@ -1,6 +1,5 @@
 import fs from 'node:fs';
 import http from 'node:http';
-import type { AddressInfo } from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 import zlib from 'node:zlib';
@@ -23,7 +22,6 @@ import {
   unwrapPlatform,
 } from './accounts/dsh-status.js';
 import { DshAccounts, platformBrowserUrl } from './accounts/dsh.js';
-import { Manager } from './claude/manager.js';
 import { compareDshVersion, DshCli, isDshVersion } from './delegate/dshCli.js';
 import { dshNodeError, dshNodeProbeStats, nodeVersionOk, parseNodeVersion, readDshVersion, resetDshNodeCache, resolveDshInfo, resolveDshNode, resolveDshNodeDetailed } from './delegate/dsh.js';
 import { DELEGATE_AUTO_COMPACT_TOKENS, DELEGATE_NATIVE_COMPACT_RATIO } from './engine/shared/compact.js';
@@ -43,14 +41,8 @@ import {
   patchArgs,
 } from './engine/adapters/dsh/profile.js';
 import { bareModel, decodeZstdFrames, DshUsageAdapter, findDshSessionLog, parseDshTurnUsage, readDshSessionLog } from './delegate/usage/dshUsage.js';
-import { createHandler } from './http.js';
-import { Pins } from './pins.js';
-import { Previews } from './preview.js';
-import { Sessions } from './sessions.js';
-import { DotState } from './state.js';
-import { Trash } from './trash.js';
-import { sanitize, StateStore, Workspaces } from './workspaces.js';
-import { testDual, testSessionStore } from './engine/testing/testDual.js';
+import { sanitize, StateStore } from './workspaces.js';
+import { testDual } from './engine/testing/testDual.js';
 
 let tmp: string;
 /** 本用例里建的 StateStore：删临时目录前先等它们落盘完，免得删完又写出 state.json */
@@ -1179,80 +1171,6 @@ describe('DshAccounts', () => {
     acc.dispose();
   });
 });
-
-// ───────────── HTTP ─────────────
-
-describe('HTTP /api/dsh-accounts*', () => {
-  it('列表、API Key 登录、OAuth 轮询与取消、切换、改名、移除；不返回密钥', async () => {
-    const { acc, store } = await setup();
-    const workspaces = new Workspaces(store);
-    const dots = new DotState(store);
-    const sessions = new Sessions(dots);
-    const pins = new Pins(store);
-    const trash = new Trash(store, dots, pins);
-    const manager = new Manager({ sessionStore: testSessionStore(), dual: testDual(), dots, sessions, pins, subagents: { get: () => store.state.subagents, set: () => {} } });
-    let port = 0;
-    const handler = createHandler({
-      port: () => port,
-      version: '0.0.0',
-      webDist: null,
-      workspaces,
-      sessions,
-      manager,
-      account: { get: async () => null },
-      dshAccounts: acc,
-      usage: { get: async () => null },
-      store,
-      previews: new Previews(),
-      pins,
-      trash,
-      pricing: { table: () => ({ source: 'builtin', fetchedAt: 0, models: [] }) },
-    } as any);
-    const srv = http.createServer((req, res) => void handler(req, res));
-    await new Promise<void>((r) => srv.listen(0, '127.0.0.1', () => r()));
-    port = (srv.address() as AddressInfo).port;
-    const base = `http://127.0.0.1:${port}`;
-    const post = (p: string, body: unknown) =>
-      fetch(`${base}${p}`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) });
-    try {
-      expect(await (await fetch(`${base}/api/dsh-accounts`)).json()).toEqual({ installed: true, list: [], login: null });
-      const r1 = await post('/api/dsh-accounts/login', { method: 'apiKey', apiKey: API_KEY, label: 'K' });
-      expect(r1.status).toBe(200);
-      const login = (await r1.json()) as any;
-      expect(login).toMatchObject({ status: 'done', method: 'apiKey' });
-      expect(JSON.stringify(login)).not.toContain(API_KEY);
-      const id = login.accountId;
-      expect((await post('/api/dsh-accounts/login', { method: 'apiKey', apiKey: API_KEY })).status).toBe(409);
-      expect((await post('/api/dsh-accounts/login', { method: 'nope' })).status).toBe(400);
-      expect((await post('/api/dsh-accounts/login', { method: 'apiKey', apiKey: 'sk-unknown' })).status).toBe(400);
-
-      const l1 = (await (await fetch(`${base}/api/dsh-accounts?refresh=1`)).json()) as any;
-      expect(l1.list[0]).toMatchObject({ id, label: 'K', loggedIn: true, active: true, authMode: 'apiKey' });
-      expect(JSON.stringify(l1)).not.toContain(API_KEY);
-
-      const r2 = (await (await post('/api/dsh-accounts/login', { method: 'account' })).json()) as any;
-      expect(r2.status).toBe('starting');
-      await until(() => acc.getLogin(r2.loginId).status === 'waiting');
-      const polled = (await (await fetch(`${base}/api/dsh-accounts/login/${r2.loginId}`)).json()) as any;
-      expect(polled).toMatchObject({ status: 'waiting', url: `${PLATFORM}/dsh/authorize?authorize_id=az1` });
-      expect((await post(`/api/dsh-accounts/login/${r2.loginId}/cancel`, {})).status).toBe(200);
-      await until(() => acc.getLogin(r2.loginId).status === 'failed');
-
-      expect((await post('/api/dsh-accounts/label', { id, label: 'X' })).status).toBe(200);
-      expect((await post('/api/dsh-accounts/switch', { id })).status).toBe(200);
-      expect((await post('/api/dsh-accounts/switch', { id: 'zzzzzz' })).status).toBe(404);
-      expect((await fetch(`${base}/api/dsh-accounts/login/abcdef`)).status).toBe(404);
-      expect((await post('/api/dsh-accounts/dedupe', {})).status).toBe(200);
-      expect((await post('/api/dsh-accounts/remove', { id })).status).toBe(200);
-      expect(((await (await fetch(`${base}/api/dsh-accounts`)).json()) as any).list).toEqual([]);
-    } finally {
-      await new Promise<void>((r) => srv.close(() => r()));
-      pins.dispose();
-      sessions.titles.close();
-    }
-  });
-});
-
 // ───────────── 组件：版本 / 升级 ─────────────
 
 describe('DshCli', () => {

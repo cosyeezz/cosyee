@@ -5,8 +5,6 @@ import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { withEffectiveModels, writeApiConfig, type ApiConfig } from '../accounts/api-config.js';
 import type { PersistedJob } from '../delegate/record.js';
 import { accountCandidates, modelForAccount, setDefaultRouteDeps, type RouteDeps } from '../delegate/routes.js';
-import type { AccountEntry } from '@cosyee/shared';
-import { claudeListOutput } from '../accountProbeOutput.js';
 import { apiFlagEnv, claudeEnv, setBeforeClaudeEnv, setClaudeApiResolver } from './bin.js';
 import { Manager, type ManagerOptions, type SessionAccounts } from './manager.js';
 import { testDual } from '../engine/testing/testDual.js';
@@ -167,18 +165,9 @@ it('当前宿主拒绝或返回空时不回退到之前的解析器', () => {
   off();
 });
 
-it('显式空标签不推断，桥接不改动解析结果，不在列表泄露配置', () => {
+it('显式空标签不推断，桥接不改动解析结果', () => {
   const id = path.basename(dir);
   const api = Object.freeze({ ...base, tag: '', kiro: { method: 'apiKey' as const, credentialId: 1, keyId: 2 } });
-  const row: AccountEntry = {
-    id, name: null, label: 'test', plan: null, isDefault: false, loggedIn: true, active: true,
-    kiro: { method: 'apiKey', proxy: 'ready', error: null, credential: 'ok' }, apiTag: api.tag,
-    ...{ privateConfig: api },
-  };
-  const { list } = claudeListOutput({ list: [row], login: null });
-  expect(list[0]?.apiTag).toBe('');
-  expect(JSON.stringify(list)).not.toContain(base.baseUrl);
-  expect(JSON.stringify(list)).not.toContain(base.apiKey);
   const resolveApi = vi.fn((): ApiConfig | null => withEffectiveModels(api, { kiro: { models: alias('wrong') } }));
   const bridge = vi.fn();
   setClaudeApiResolver(resolveApi);

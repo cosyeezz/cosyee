@@ -19,7 +19,7 @@ import { KIRO_PROXY_FAILED, KiroProxyManager, type KiroProxyOptions } from './pr
 import { KIRO_ENGINE_MISSING } from './sanitize.js';
 import { KiroAccountAdmin, type KiroAccountAdminOptions } from './service-admin.js';
 import { KiroTailnetKey } from './tailnet.js';
-import { KiroVmLogin, type KiroVmAccountHooks, type KiroVmLoginBridge } from './vmLogin.js';
+import { KiroVmLogin, type KiroVmLoginBridge } from './vmLogin.js';
 import { delegateQuota } from '../delegate/quota.js';
 
 type RuntimeTarget = { id: string; generation: number };
@@ -60,11 +60,7 @@ export interface KiroServiceOptions {
   admin?: Omit<KiroAccountAdminOptions, 'onModelsChanged' | 'onInfoChanged' | 'generation' | 'isCurrent'>;
   login?: Omit<KiroLoginOptions, 'engine' | 'admin' | 'accounts' | 'onReloginCommitted'>;
   /** 虚拟机账号用官方 CLI，不经过本机 kiro.rs。 */
-  vm?: KiroVmLoginBridge & {
-    createPending: KiroVmAccountHooks['createPending'];
-    startTimeoutMs?: number;
-    loginTimeoutMs?: number;
-  };
+  vm?: KiroVmLoginBridge;
   /** 凭据状态有效期（ms），默认 30 秒；读取不会触发刷新。 */
   credentialsTtlMs?: number;
 }
@@ -135,10 +131,9 @@ export class KiroService {
       onReloginCommitted: id => this.forgetRuntime(id),
     });
     if (opts.vm) {
-      const { createPending, startTimeoutMs, loginTimeoutMs, ...bridge } = opts.vm;
       this.vmLogin = new KiroVmLogin({
-        accounts: Object.assign(Object.create(accounts) as KiroServiceAccounts, { createPending }),
-        vm: bridge, onReloginCommitted: id => this.forgetRuntime(id), startTimeoutMs, loginTimeoutMs,
+        accounts,
+        vm: opts.vm, onReloginCommitted: id => this.forgetRuntime(id),
       });
     }
     this.unsubscribeProxy = this.proxy.subscribeState(() => {
@@ -577,9 +572,8 @@ export class KiroService {
     const place = typeof opts.accountId === 'string'
       ? this.placeFor(opts.accountId, this.accounts.existingKiroDir(opts.accountId))
       : opts.place;
-    if (place !== 'vm') return this.login.startLogin(opts);
-    if (!this.vmLogin) throw new HttpError(503, '虚拟机引擎不可用');
-    return this.vmLogin.startLogin(opts);
+    if (place === 'vm') throw new HttpError(409, '请通过账号管理发起虚拟机登录');
+    return this.login.startLogin(opts);
   }
 
   getLogin(loginId: string): AccountLogin {

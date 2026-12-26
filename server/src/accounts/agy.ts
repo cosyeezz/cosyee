@@ -38,7 +38,6 @@ import { cleanLabel } from './label.js';
 
 const LOGIN_TIMEOUT_MS = 10 * 60_000;
 /** 虚拟机里首次登录可能要先装好 Antigravity */
-const VM_START_TIMEOUT_MS = 15 * 60_000;
 const PROBE_TIMEOUT_MS = 15_000;
 const TEST_TIMEOUT_MS = 60_000;
 const PROBE_OK_TTL_MS = 30 * 60_000;
@@ -1607,7 +1606,10 @@ export class AgyAccounts {
       target = opts.accountId;
     }
     const vm = ctx ? ctx.route.place === 'vm' : target !== null ? this.vm(target) : opts.place === 'vm';
-    if (vm) return this.startVmLogin(target, opts.label, attempt);
+    if (vm) {
+      if (!attempt) throw new HttpError(409, '请通过账号管理发起虚拟机登录');
+      return this.startVmLogin(target, opts.label, attempt);
+    }
     const agyPath = this.resolveFn();
     if (!agyPath) throw new HttpError(503, '没有安装 Antigravity CLI（agy）');
     const blocked = target !== null ? this.blocked(target) : undefined;
@@ -1701,60 +1703,29 @@ export class AgyAccounts {
     proc.stdin?.on('error', () => {});
   }
 
-  /** 只登记独立目录，不启动进程、不发请求 */
-  private createPending(label: unknown): string {
-    const dir = allocateStagingDir({ root: isolatedAccountsRoot('agy'), family: 'agy', db: this.deps.store.accountDb, mark: false }).dir;
-    const id = path.basename(dir);
-    const at = this.now();
-    try {
-      if (!isIsolatedDir(dir, 'agy')) throw new Error('账号目录无效');
-      this.deps.store.accountDb.write([
-        { op: 'add', family: 'agy', account: { id, label: cleanLabel(label), dir, createdAt: at } },
-        { op: 'observe', key: { family: 'agy', id }, generation: 1, value: { at, login: { status: 'loggedOut' } } },
-      ]);
-    } catch {
-      void this.cleanupLoginDir(dir);
-      throw new HttpError(500, '无法创建待登录账号');
-    }
-    this.deps.onChanged?.();
-    return id;
-  }
-
-  private startVmLogin(target: string | null, label: unknown, attempt?: AgyAttempt): AccountLogin {
-    const ctx = attempt?.ctx;
-    if (target === null && !ctx) {
-      // 登录必须走账号自己的网络，新账号还没有选，所以先登记
-      return { loginId: newId(), status: 'failed', url: null, accountId: this.createPending(label),
-        error: '账号已添加，还没有登录。请到「虚拟机与网络」给它选择网络，再点重新登录' };
-    }
-    const id = target ?? ctx!.accountId;
+  private startVmLogin(target: string | null, label: unknown, attempt: AgyAttempt): AccountLogin {
+    const ctx = attempt.ctx;
+    const id = target ?? ctx.accountId;
     const original = target ? this.reloginTarget(target) : null;
-    if (original && (ctx ? original.dir !== ctx.dir || !isIsolatedDir(original.dir, 'agy') : !this.usable(original.dir))) throw this.wrongMode();
+    if (original && (original.dir !== ctx.dir || !isIsolatedDir(original.dir, 'agy'))) throw this.wrongMode();
     const vm = this.deps.vmLogin;
-    if (!vm || (!ctx && !vm.ready(id))) throw new HttpError(409, '请先到「虚拟机与网络」给这个账号选择网络，再重新登录');
+    if (!vm) throw new HttpError(409, '请先到「虚拟机与网络」给这个账号选择网络，再重新登录');
     const use = target ? acquireAccountUse(this.deps.store.accountDb, { family: 'agy', id }) : undefined;
     if (target && !use) throw new HttpError(409, '该账号暂不可用');
     const abort = new AbortController();
     const job: LoginJob = {
       state: { loginId: newId(), status: 'starting', url: null, accountId: target, error: null },
-      attempt, proc: null, loginDir: ctx?.dir ?? original!.dir, target, original, use: use ?? undefined, label: cleanLabel(label), output: '', identityHash: null,
+      attempt, proc: null, loginDir: ctx.dir, target, original, use: use ?? undefined, label: cleanLabel(label), output: '', identityHash: null,
       codeSubmitted: false, timer: null, cancelTimer: null, finishing: false, abortReason: null,
       vm: { settled: false, stop: () => abort.abort() },
     };
     this.login = job;
-    void this.runVmLogin(job, id, vm, abort);
+    void this.runVmLogin(job, id, vm, abort, ctx.flowId);
     return { ...job.state };
   }
 
-  private async runVmLogin(job: LoginJob, id: string, vm: NonNullable<AgyAccountsDeps['vmLogin']>, abort: AbortController): Promise<void> {
+  private async runVmLogin(job: LoginJob, id: string, vm: NonNullable<AgyAccountsDeps['vmLogin']>, abort: AbortController, flowId: string): Promise<void> {
     const { signal } = abort;
-    const limit = (ms: number) => {
-      if (job.attempt) return;
-      if (job.timer) clearTimeout(job.timer);
-      job.timer = setTimeout(() => this.stopVmLogin(job, '登录超时'), ms);
-      job.timer.unref?.();
-    };
-    limit(VM_START_TIMEOUT_MS);
     let failure: string | null = null;
     let endPage: (() => Promise<void>) | undefined;
     try {
@@ -1769,10 +1740,9 @@ export class AgyAccounts {
       else {
         let page: string | null = null;
         try {
-          const shown = vm.page({ accountId: id, label: job.label || this.find(id)?.label || id, loginId: job.state.loginId, flowId: job.attempt?.ctx.flowId, page: () => page });
+          const shown = vm.page({ accountId: id, label: job.label || this.find(id)?.label || id, flowId, page: () => page });
           endPage = shown.end;
           this.watchLogin(job, proc.child, url => { page = url; return shown.url; });
-          limit(this.loginTimeoutMs);
         } catch {
           failure = '无法打开虚拟机登录页面';
           stop();
@@ -1788,40 +1758,8 @@ export class AgyAccounts {
     } catch (e) {
       failure = e instanceof EngineFault ? e.message : '无法在虚拟机里登录 Antigravity';
     }
-    if (job.timer) clearTimeout(job.timer);
-    job.timer = null;
-    if (job.attempt) {
-      await endPage?.().catch(() => {});
-      return this.finishAttempt(job, job.abortReason ?? failure);
-    }
-    failure = job.abortReason ?? failure;
-    if (failure === null) {
-      try {
-        const { email, hash, duplicate } = this.loginIdentity(job);
-        if (duplicate) failure = '这个账号已经添加过了';
-        else {
-          this.prepareLogin(job, hash, email).commitAccount();
-        }
-      } catch { failure = '更新登录凭据失败'; }
-    }
-    try {
-      if (failure !== null) {
-        if (job.vm!.stashed) restoreAuth(job.loginDir);
-      } else for (const name of AUTH_FILES) fs.rmSync(stashOf(job.loginDir, name), { force: true });
-    } catch {
-      if (failure !== null) failure = '登录失败，恢复原登录状态失败';
-    }
-    emailCache.delete(pathKey(path.join(job.loginDir, TOKEN_FILE)));
-    if (failure === null) this.cache.delete(id);
-    void endPage?.().catch(() => {});
-    job.output = '';
-    job.proc = null;
-    job.state.url = null;
-    job.state.status = failure === null ? 'done' : 'failed';
-    job.state.error = failure;
-    job.vm!.settled = true;
-    try { job.use?.release(); } catch { /* 关停时账号库可能已关闭 */ }
-    if (failure === null) this.deps.onChanged?.();
+    await endPage?.().catch(() => {});
+    return this.finishAttempt(job, job.abortReason ?? failure);
   }
 
   private stopVmLogin(job: LoginJob, reason: string): void {

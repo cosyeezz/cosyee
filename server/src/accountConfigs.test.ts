@@ -106,7 +106,6 @@ describe('HTTP：按账号记忆', () => {
       store,
       sessions: {} as HttpDeps['sessions'],
       manager: { runningCount: () => 0, setDraftAccount } as unknown as HttpDeps['manager'],
-      account: { get: async () => null },
       usage: { get: async () => null },
       previews: {} as HttpDeps['previews'],
       pins: {} as HttpDeps['pins'],
