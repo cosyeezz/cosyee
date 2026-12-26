@@ -708,4 +708,3 @@ export class AccountService implements AccountSnapshots {
     };
   }
 }
-

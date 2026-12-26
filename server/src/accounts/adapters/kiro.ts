@@ -74,6 +74,7 @@ export function createKiroAdapter(deps: KiroAdapterDeps): AccountAdapter {
             label: 'AWS Builder ID',
             places,
             fields: [
+              { name: 'region', label: '区域', type: 'text', required: false },
               { name: 'label', label: '备注名', type: 'text', required: false },
             ],
           },
@@ -83,7 +84,7 @@ export function createKiroAdapter(deps: KiroAdapterDeps): AccountAdapter {
             places,
             fields: [
               { name: 'startUrl', label: 'Start URL', type: 'url', required: true },
-              { name: 'region', label: '区域', type: 'text', required: true },
+              { name: 'region', label: '区域', type: 'text', required: false },
               { name: 'label', label: '备注名', type: 'text', required: false },
             ],
           },
@@ -106,7 +107,7 @@ export function createKiroAdapter(deps: KiroAdapterDeps): AccountAdapter {
           {
             id: 'apiKey',
             label: 'API Key',
-            places,
+            places: ['host'],
             needsApiKey: true,
             fields: [
               { name: 'apiKey', label: 'API Key', type: 'secret', required: true },

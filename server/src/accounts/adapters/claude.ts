@@ -92,7 +92,12 @@ export function createClaudeAdapter(deps: ClaudeAdapterDeps): AccountAdapter {
       return record.family === family && !record.api;
     },
     inspectDir: deps.inspectDir,
-    beginLogin: deps.beginLogin,
+    beginLogin(ctx) {
+      const normalized = ctx.params && ctx.params.baseUrl === undefined
+        ? { ...ctx, params: { ...ctx.params, baseUrl: '' } }
+        : (!ctx.params ? { ...ctx, params: { baseUrl: '' } } : ctx);
+      return deps.beginLogin(normalized);
+    },
     remove: deps.remove,
     setActive: deps.setActive,
     setLabel: deps.setLabel,
@@ -132,7 +137,7 @@ export function createApiAdapter(deps: ApiAdapterDeps): AccountAdapter {
             fields: [
               { name: 'apiKey', label: 'API Key', type: 'secret', required: true },
               { name: 'baseUrl', label: '接口地址', type: 'url', required: false },
-              { name: 'authType', label: '认证头类型', type: 'select', required: false, options: ['x-api-key', 'bearer'] },
+              { name: 'authType', label: '认证头类型', type: 'select', required: false, options: ['apiKey', 'authToken'] },
               { name: 'label', label: '备注名', type: 'text', required: false },
               { name: 'tag', label: '分组标签', type: 'text', required: false },
               { name: 'models', label: '模型映射', type: 'json', required: false },
@@ -160,7 +165,12 @@ export function createApiAdapter(deps: ApiAdapterDeps): AccountAdapter {
       return record.family === family && record.api?.kind === 'api';
     },
     inspectDir: deps.inspectDir,
-    beginLogin: deps.beginLogin,
+    beginLogin(ctx) {
+      const normalized = ctx.params && ctx.params.baseUrl === undefined
+        ? { ...ctx, params: { ...ctx.params, baseUrl: '' } }
+        : (!ctx.params ? { ...ctx, params: { baseUrl: '' } } : ctx);
+      return deps.beginLogin(normalized);
+    },
     remove: deps.remove,
     setActive: deps.setActive,
     setLabel: deps.setLabel,
