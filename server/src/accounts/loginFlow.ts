@@ -19,6 +19,7 @@ import {
   type LoginDuplicateInfo,
   type LoginFlowEvent,
   type LoginFlowStatus,
+  type LoginFlowSummary,
   type LoginFlowView,
   type LoginWaitingPayload,
   type StartLoginInput,
@@ -26,6 +27,7 @@ import {
 import type { NetworkRouteCheckResult } from './facade.js';
 
 const DEFAULT_LOGIN_TIMEOUT_MS = 10 * 60_000;
+const DEFAULT_CLEANUP_TIMEOUT_MS = 5_000;
 const FINISHED_FLOW_LIMIT = 64;
 
 const EMAIL_RE = /[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}/gi;
@@ -62,7 +64,7 @@ export interface LoginFlowManagerDeps {
   findDuplicate?: (kind: AccountKind, place: AccountPlace, identityHash: string) => DuplicateMatch | null;
   /** 替换重复账号或换位置提交前的占用检查；若在用必须抛出带原因的错误 */
   assertCanReplace?: (key: AccountKey) => void;
-  /** 提交新账号（可选替换旧账号）；实现者在单事务中完成写库 */
+  /** 提交新账号（可选替换旧账号）；实现者在单事务中完成写库，可返回实际写入的账号 ID */
   commitOutcome: (params: {
     kind: AccountKind;
     accountId: string;
@@ -71,10 +73,11 @@ export interface LoginFlowManagerDeps {
     label: string;
     outcome: AdapterLoginOutcome;
     replaceFrom?: AccountKey;
-  }) => void;
+  }) => string | void;
   onEvent?: (event: LoginFlowEvent) => void;
   machineId: string;
   timeoutMs?: number;
+  cleanupTimeoutMs?: number;
   log?: (message: string) => void;
 }
 
@@ -86,6 +89,8 @@ interface InternalFlow {
   route: Route;
   input: StartLoginInput;
   targetAccountId: string | null;
+  /** 重登时原账号目录，跨重试与换出口全程保留 */
+  existingDir: string | null;
   accountId: string | null;
   status: LoginFlowStatus;
   waiting?: LoginWaitingPayload;
@@ -93,6 +98,7 @@ interface InternalFlow {
   duplicateMatch?: DuplicateMatch;
   pendingOutcome?: AdapterLoginOutcome;
   error: string | null;
+  warning: string | null;
   createdAt: number;
   updatedAt: number;
   /** 本次新建的暂存目录（仅 add/relocate 有值；提交成功后清空，避免误删） */
@@ -103,11 +109,18 @@ interface InternalFlow {
   vmLease: VmLease | null;
   /** 当前正在执行的登录协议句柄 */
   handle: AdapterLoginHandle | null;
+  /** beginLogin 尚未返回时的进行中 Promise，用于取消时等待并清理 */
+  beginPromise: Promise<AdapterLoginHandle | null> | null;
   /** 当前尝试的取消控制器 */
   attemptAbort: AbortController | null;
   timeoutHandle: ReturnType<typeof setTimeout> | null;
   runToken: number;
   disposed: boolean;
+  /** 提交锁：进入后取消/超时不再破坏已提交状态，并发确认复用同一 Promise */
+  committing: boolean;
+  commitPromise: Promise<void> | null;
+  failPromise: Promise<void> | null;
+  terminalRecorded: boolean;
 }
 
 function isTerminal(status: LoginFlowStatus): boolean {
@@ -122,13 +135,32 @@ function defaultCheckRoute(route: Route): NetworkRouteCheckResult {
   return { ok: true };
 }
 
+async function waitWithTimeout<T>(
+  promise: Promise<T>,
+  timeoutMs: number,
+): Promise<{ settled: true; value: T } | { settled: false }> {
+  let timer: ReturnType<typeof setTimeout> | null = null;
+  try {
+    return await Promise.race([
+      promise.then(value => ({ settled: true as const, value })),
+      new Promise<{ settled: false }>(resolve => {
+        timer = setTimeout(() => resolve({ settled: false }), timeoutMs);
+      }),
+    ]);
+  } finally {
+    if (timer !== null) clearTimeout(timer);
+  }
+}
+
 export class LoginFlowManager {
   private readonly flows = new Map<string, InternalFlow>();
   private readonly finishedOrder: string[] = [];
   private readonly timeoutMs: number;
+  private readonly cleanupTimeoutMs: number;
 
   constructor(private readonly deps: LoginFlowManagerDeps) {
     this.timeoutMs = deps.timeoutMs ?? DEFAULT_LOGIN_TIMEOUT_MS;
+    this.cleanupTimeoutMs = deps.cleanupTimeoutMs ?? DEFAULT_CLEANUP_TIMEOUT_MS;
   }
 
   /** 启动登录（add / relogin / relocate） */
@@ -159,9 +191,11 @@ export class LoginFlowManager {
       route: { ...input.route },
       input: { ...input },
       targetAccountId,
+      existingDir: opts?.existingDir ?? null,
       accountId: null,
       status: 'preparing',
       error: null,
+      warning: null,
       createdAt: now,
       updatedAt: now,
       stagedDir: null,
@@ -169,29 +203,36 @@ export class LoginFlowManager {
       stagedAccountId: null,
       vmLease: null,
       handle: null,
+      beginPromise: null,
       attemptAbort: null,
       timeoutHandle: null,
       runToken: 0,
       disposed: false,
+      committing: false,
+      commitPromise: null,
+      failPromise: null,
+      terminalRecorded: false,
     };
 
     this.flows.set(flowId, flow);
     this.emit(flow);
     this.deps.log?.(`[login-flow] start flow=${flowId} kind=${flow.kind} mode=${flow.mode} place=${flow.route.place}`);
-    void this.runAttempt(flow, opts?.existingDir ?? null);
+    void this.runAttempt(flow);
     return this.toView(flow);
   }
 
-  list(): LoginFlowView[] {
-    const out: LoginFlowView[] = [];
+  /** 列表仅返回脱敏摘要（不含 url、userCode、prompt、emailHint） */
+  list(): LoginFlowSummary[] {
+    const out: LoginFlowSummary[] = [];
     for (const flow of this.flows.values()) {
       if (!isTerminal(flow.status)) {
-        out.push(this.toView(flow));
+        out.push(this.toSummary(flow));
       }
     }
     return out;
   }
 
+  /** 单个流程查询返回完整视图（含 waiting / duplicate 提示字段） */
   get(flowId: string): LoginFlowView | null {
     const flow = this.flows.get(flowId);
     return flow ? this.toView(flow) : null;
@@ -247,7 +288,7 @@ export class LoginFlowManager {
       throw fault('CONFLICT', '当前登录状态不支持直接重试');
     }
     this.transition(flow, 'preparing', { error: null, waiting: undefined });
-    void this.runAttempt(flow, null);
+    void this.runAttempt(flow);
     return this.toView(flow);
   }
 
@@ -256,23 +297,30 @@ export class LoginFlowManager {
     if (flow.status !== 'node-down') {
       throw fault('CONFLICT', '只有在节点不可用时才能切换登录网络出口');
     }
+    if (flow.mode === 'relogin' && nextRoute.place !== flow.route.place) {
+      throw fault('CONFLICT', '重登只能在同一位置切换网络出口，跨位置请使用换位置接口');
+    }
     const caps = flow.adapter.capabilities(this.deps.hostOnlyEngines);
     if (!caps.places.includes(nextRoute.place)) {
       throw fault('UNSUPPORTED', caps.vmUnavailableReason ?? `不支持切换到位置 ${nextRoute.place}`);
     }
-    // 如果切换了本机/虚拟机位置，清理之前可能已释放或不同的暂存目录
     if (nextRoute.place !== flow.route.place) {
       await this.discardStaged(flow);
       this.releaseVmLease(flow);
     }
     flow.route = { ...nextRoute };
     this.transition(flow, 'preparing', { error: null, waiting: undefined });
-    void this.runAttempt(flow, null);
+    void this.runAttempt(flow);
     return this.toView(flow);
   }
 
   async resolveDuplicate(flowId: string, choice: 'use-new' | 'discard'): Promise<LoginFlowView> {
     const flow = this.requireFlow(flowId);
+    // 若并发已有一次提交正在进行，复用同一 Promise，避免重复写库或误报状态冲突
+    if (flow.commitPromise) {
+      await flow.commitPromise;
+      return this.toView(flow);
+    }
     if (flow.status !== 'duplicate' || !flow.pendingOutcome || !flow.duplicateMatch) {
       throw fault('CONFLICT', '当前登录流程不在重复账号确认状态');
     }
@@ -304,13 +352,26 @@ export class LoginFlowManager {
     if (isTerminal(flow.status)) {
       return this.toView(flow);
     }
+    // 已经进入提交临界区时不再中断，等待提交完成后返回最终状态
+    if (flow.committing && flow.commitPromise) {
+      await flow.commitPromise.catch(() => {});
+      return this.toView(flow);
+    }
     await this.failFlow(flow, sanitizeLoginMessage(reason, '用户已取消登录'));
     return this.toView(flow);
   }
 
   async dispose(): Promise<void> {
     const active = [...this.flows.values()].filter(f => !isTerminal(f.status));
-    await Promise.allSettled(active.map(f => this.failFlow(f, '服务正在关闭，登录已中止')));
+    await Promise.allSettled(
+      active.map(async f => {
+        if (f.committing && f.commitPromise) {
+          await f.commitPromise.catch(() => {});
+          if (isTerminal(f.status)) return;
+        }
+        await this.failFlow(f, '服务正在关闭，登录已中止');
+      }),
+    );
   }
 
   private requireFlow(flowId: string): InternalFlow {
@@ -327,6 +388,7 @@ export class LoginFlowManager {
       await vm.start();
     } catch (err) {
       if (flow.disposed || flow.runToken !== token) return;
+      this.releaseVmLease(flow);
       const st = vm.status();
       if (st.needs === 'restart') {
         this.transition(flow, 'restart', { error: '虚拟机环境已安装，请重启电脑后再继续登录' });
@@ -338,14 +400,15 @@ export class LoginFlowManager {
     if (flow.disposed || flow.runToken !== token) return;
     const st = vm.status();
     if (st.needs === 'restart') {
+      this.releaseVmLease(flow);
       this.transition(flow, 'restart', { error: '虚拟机环境已安装，请重启电脑后再继续登录' });
       return;
     }
     this.transition(flow, 'preparing', { error: null });
-    await this.runAttempt(flow, null);
+    await this.runAttempt(flow);
   }
 
-  private async runAttempt(flow: InternalFlow, existingDir: string | null): Promise<void> {
+  private async runAttempt(flow: InternalFlow): Promise<void> {
     const token = ++flow.runToken;
     const abort = new AbortController();
     flow.attemptAbort = abort;
@@ -363,6 +426,7 @@ export class LoginFlowManager {
             flow.vmLease = await vm.acquire({ kind: 'login', id: flow.flowId }, { start: true, signal: abort.signal });
           } catch (err) {
             if (flow.disposed || flow.runToken !== token || abort.signal.aborted) return;
+            this.releaseVmLease(flow);
             if (isInstallRequiredError(err)) {
               this.transition(flow, 'need-vm', { error: '需要先安装虚拟机环境才能在虚拟机中登录' });
               return;
@@ -381,12 +445,13 @@ export class LoginFlowManager {
           return;
         }
 
-        // 2. 校验虚拟机网络出口（节点不通停在 node-down，绝不自动改直连）
+        // 2. 校验虚拟机网络出口（节点不通停在 node-down，释放占用，绝不自动改直连）
         const check = this.deps.checkRoute
           ? await this.deps.checkRoute(flow.route, abort.signal)
           : defaultCheckRoute(flow.route);
         if (flow.disposed || flow.runToken !== token || abort.signal.aborted) return;
         if (!check.ok) {
+          this.releaseVmLease(flow);
           this.transition(flow, 'node-down', {
             error: sanitizeLoginMessage(check.reason, '所选节点不可用，请重试、更换节点或显式改用直连'),
             waiting: undefined,
@@ -399,11 +464,11 @@ export class LoginFlowManager {
       let dir: string;
       let accountId: string;
       if (flow.mode === 'relogin') {
-        if (!flow.targetAccountId || !existingDir) {
+        if (!flow.targetAccountId || !flow.existingDir) {
           await this.failFlow(flow, '重登缺少原账号目录信息');
           return;
         }
-        dir = existingDir;
+        dir = flow.existingDir;
         accountId = flow.targetAccountId;
       } else {
         if (!flow.stagedDir || !flow.stagedAccountId) {
@@ -426,8 +491,8 @@ export class LoginFlowManager {
       // 4. 启动登录超时计时器
       this.armTimeout(flow, token);
 
-      // 5. 启动适配器登录协议
-      const handle = await flow.adapter.beginLogin({
+      // 5. 启动适配器登录协议（记录 beginPromise 以便取消时等待其落定）
+      const rawBegin = flow.adapter.beginLogin({
         flowId: flow.flowId,
         kind: flow.kind,
         route: { ...flow.route },
@@ -442,10 +507,21 @@ export class LoginFlowManager {
         extra: flow.input.extra,
         signal: abort.signal,
         onWaiting: payload => {
-          if (flow.disposed || flow.runToken !== token || isTerminal(flow.status)) return;
+          if (flow.disposed || flow.runToken !== token || isTerminal(flow.status) || flow.committing) return;
           this.transition(flow, 'waiting', { waiting: { ...payload }, error: null });
         },
       });
+      const trackedBegin: Promise<AdapterLoginHandle | null> = rawBegin.catch(() => null);
+      flow.beginPromise = trackedBegin;
+
+      let handle: AdapterLoginHandle;
+      try {
+        handle = await rawBegin;
+      } finally {
+        if (flow.beginPromise === trackedBegin) {
+          flow.beginPromise = null;
+        }
+      }
 
       handle.done.catch(() => {
         /* 取消或失败时防止未捕获拒绝 */
@@ -478,6 +554,8 @@ export class LoginFlowManager {
         if (dup) {
           flow.pendingOutcome = outcome;
           flow.duplicateMatch = dup;
+          // 保留暂存目录，立即释放 VM 占用，等用户确认
+          this.releaseVmLease(flow);
           this.transition(flow, 'duplicate', {
             waiting: undefined,
             error: null,
@@ -488,8 +566,6 @@ export class LoginFlowManager {
               message: `另一位置已存在同一账号，是否改用本次新登录？`,
             },
           });
-          // 保留暂存目录，先释放 VM 占用，等用户确认
-          this.releaseVmLease(flow);
           return;
         }
       }
@@ -505,7 +581,7 @@ export class LoginFlowManager {
 
       await this.finalizeCommit(flow, outcome, replaceFrom);
     } catch (err) {
-      if (flow.disposed || flow.runToken !== token) return;
+      if (flow.disposed || flow.runToken !== token || isTerminal(flow.status)) return;
       const msg = err instanceof EngineFault
         ? sanitizeLoginMessage(err.message, '登录失败')
         : sanitizeLoginMessage(err, '登录失败');
@@ -513,82 +589,154 @@ export class LoginFlowManager {
     }
   }
 
-  private async finalizeCommit(
+  private finalizeCommit(
     flow: InternalFlow,
     outcome: AdapterLoginOutcome,
     replaceFrom?: AccountKey,
   ): Promise<void> {
-    const accountId = flow.mode === 'relogin' ? flow.targetAccountId! : flow.stagedAccountId!;
-    const dir = outcome.dir;
-    const label = (flow.input.label?.trim() || outcome.label?.trim() || accountId).slice(0, 64);
+    if (flow.commitPromise) return flow.commitPromise;
 
-    // 1. 写入账号表（若是替换/换位置，在同一事务中完成旧行软移除与属性迁移）
-    this.deps.commitOutcome({
-      kind: flow.kind,
-      accountId,
-      dir,
-      place: flow.route.place,
-      label,
-      outcome,
-      replaceFrom,
-    });
-
-    // 2. 写库成功后再清除暂存标记，并清空 stagedDir 防止被当作未提交暂存目录误删
-    if (flow.stagedDir) {
-      clearStagingMarker(flow.stagedDir);
-      flow.stagedDir = null;
-      flow.stagedRoot = null;
-    }
-
-    // 3. 如为虚拟机账号，持久化网络出口绑定
-    if (flow.route.place === 'vm' && this.deps.setNetworkBinding) {
-      const ref: AccountRef = {
-        machine: this.deps.machineId,
-        type: ACCOUNT_KIND_ENGINE[flow.kind] as AccountRef['type'],
-        accountId,
-      };
-      await this.deps.setNetworkBinding(ref, flow.route);
-    }
-
-    // 4. 释放资源并进入 done
+    flow.committing = true;
     this.clearTimeoutTimer(flow);
-    this.releaseVmLease(flow);
-    flow.pendingOutcome = undefined;
-    flow.duplicateMatch = undefined;
-    flow.accountId = accountId;
-    this.transition(flow, 'done', { waiting: undefined, duplicate: undefined, error: null });
-    this.recordFinished(flow.flowId);
+
+    const task = (async () => {
+      const requestedId = flow.mode === 'relogin' ? flow.targetAccountId! : flow.stagedAccountId!;
+      const dir = outcome.dir;
+      const label = (flow.input.label?.trim() || outcome.label?.trim() || requestedId).slice(0, 64);
+
+      try {
+        // 1. 如为虚拟机账号，先持久化网络出口绑定，再写账号库；失败时账号库未写入
+        if (flow.route.place === 'vm' && this.deps.setNetworkBinding) {
+          const ref: AccountRef = {
+            machine: this.deps.machineId,
+            type: ACCOUNT_KIND_ENGINE[flow.kind] as AccountRef['type'],
+            accountId: requestedId,
+          };
+          await this.deps.setNetworkBinding(ref, flow.route);
+        }
+
+        // 2. 写入账号表（若是替换/换位置，在同一事务中完成旧行软移除/隐藏与属性迁移）
+        const returnedId = this.deps.commitOutcome({
+          kind: flow.kind,
+          accountId: requestedId,
+          dir,
+          place: flow.route.place,
+          label,
+          outcome,
+          replaceFrom,
+        });
+        const finalAccountId =
+          typeof returnedId === 'string' && returnedId.trim() ? returnedId.trim() : requestedId;
+
+        // 3. 写库成功后再清除暂存标记；若删标记失败绝不回退为 failed，仅记 warning 并进入 done
+        let warning: string | null = null;
+        if (flow.stagedDir) {
+          const stagedDir = flow.stagedDir;
+          flow.stagedDir = null;
+          flow.stagedRoot = null;
+          try {
+            clearStagingMarker(stagedDir);
+          } catch (err) {
+            warning = `账号已保存，但清理暂存标记失败：${sanitizeLoginMessage(err, '未知错误')}`;
+            this.deps.log?.(`[login-flow] clear-staging-marker-failed flow=${flow.flowId}`);
+          }
+        }
+
+        // 4. 释放资源并进入唯一终态 done
+        this.releaseVmLease(flow);
+        flow.pendingOutcome = undefined;
+        flow.duplicateMatch = undefined;
+        flow.accountId = finalAccountId;
+        this.transition(flow, 'done', {
+          waiting: undefined,
+          duplicate: undefined,
+          error: null,
+          warning,
+        });
+        this.recordFinished(flow);
+      } catch (err) {
+        flow.committing = false;
+        flow.commitPromise = null;
+        throw err;
+      }
+    })();
+
+    flow.commitPromise = task;
+    return task;
   }
 
-  private async failFlow(flow: InternalFlow, reason: string): Promise<void> {
-    if (flow.disposed && isTerminal(flow.status)) return;
-    flow.disposed = true;
-    flow.runToken += 1;
-    this.clearTimeoutTimer(flow);
+  private failFlow(flow: InternalFlow, reason: string): Promise<void> {
+    if (isTerminal(flow.status)) return Promise.resolve();
+    if (flow.failPromise) return flow.failPromise;
 
-    const abort = flow.attemptAbort;
-    flow.attemptAbort = null;
-    if (abort && !abort.signal.aborted) {
-      abort.abort();
-    }
+    const task = (async () => {
+      if (flow.committing && flow.commitPromise) {
+        await flow.commitPromise.catch(() => {});
+        if (isTerminal(flow.status)) return;
+      }
 
-    const handle = flow.handle;
-    flow.handle = null;
-    if (handle) {
-      await this.cleanupHandle(handle, reason);
-    }
+      flow.disposed = true;
+      flow.runToken += 1;
+      this.clearTimeoutTimer(flow);
 
-    this.releaseVmLease(flow);
-    await this.discardStaged(flow);
+      const abort = flow.attemptAbort;
+      flow.attemptAbort = null;
+      if (abort && !abort.signal.aborted) {
+        abort.abort();
+      }
 
-    flow.pendingOutcome = undefined;
-    flow.duplicateMatch = undefined;
-    this.transition(flow, 'failed', {
-      waiting: undefined,
-      duplicate: undefined,
-      error: reason,
-    });
-    this.recordFinished(flow.flowId);
+      let processSettled = true;
+      let handleToClean = flow.handle;
+      flow.handle = null;
+
+      // 若 beginLogin 尚未返回，等待其有上限地落定再决定是否清理目录
+      const pendingBegin = flow.beginPromise;
+      if (pendingBegin) {
+        const res = await waitWithTimeout(pendingBegin, this.cleanupTimeoutMs);
+        if (!res.settled) {
+          processSettled = false;
+        } else if (res.value && !handleToClean) {
+          handleToClean = res.value;
+        }
+      }
+
+      if (handleToClean) {
+        const cleanRes = await waitWithTimeout(
+          this.cleanupHandle(handleToClean, reason),
+          this.cleanupTimeoutMs,
+        );
+        if (!cleanRes.settled) {
+          processSettled = false;
+        }
+      }
+
+      // 无论清理是否超时，始终释放虚拟机占用，避免泄漏
+      this.releaseVmLease(flow);
+
+      if (processSettled) {
+        await this.discardStaged(flow);
+      } else if (flow.stagedDir) {
+        // 确认不了子进程已退出时，保留带标记目录留待下次启动清理，但退出活跃列表
+        this.deps.log?.(`[login-flow] retain-staging-dir-on-cleanup-timeout flow=${flow.flowId}`);
+        flow.stagedDir = null;
+        flow.stagedRoot = null;
+        flow.stagedAccountId = null;
+      }
+
+      flow.pendingOutcome = undefined;
+      flow.duplicateMatch = undefined;
+      if (!isTerminal(flow.status)) {
+        this.transition(flow, 'failed', {
+          waiting: undefined,
+          duplicate: undefined,
+          error: reason,
+        });
+        this.recordFinished(flow);
+      }
+    })();
+
+    flow.failPromise = task;
+    return task;
   }
 
   private async cleanupHandle(handle: AdapterLoginHandle, cancelReason?: string): Promise<void> {
@@ -638,7 +786,7 @@ export class LoginFlowManager {
   private armTimeout(flow: InternalFlow, token: number): void {
     this.clearTimeoutTimer(flow);
     flow.timeoutHandle = setTimeout(() => {
-      if (flow.disposed || flow.runToken !== token || isTerminal(flow.status)) return;
+      if (flow.disposed || flow.runToken !== token || isTerminal(flow.status) || flow.committing) return;
       void this.failFlow(flow, '登录超时，已自动取消');
     }, this.timeoutMs);
   }
@@ -657,12 +805,14 @@ export class LoginFlowManager {
       waiting?: LoginWaitingPayload | undefined;
       duplicate?: LoginDuplicateInfo | undefined;
       error?: string | null;
+      warning?: string | null;
     } = {},
   ): void {
     flow.status = status;
     if ('waiting' in patch) flow.waiting = patch.waiting;
     if ('duplicate' in patch) flow.duplicate = patch.duplicate;
     if ('error' in patch) flow.error = patch.error ?? null;
+    if ('warning' in patch) flow.warning = patch.warning ?? null;
     flow.updatedAt = Date.now();
     this.deps.log?.(`[login-flow] state flow=${flow.flowId} kind=${flow.kind} status=${flow.status}`);
     this.emit(flow);
@@ -681,6 +831,7 @@ export class LoginFlowManager {
       hasWaitingPrompt: Boolean(flow.waiting),
       hasDuplicate: Boolean(flow.duplicate),
       error: flow.error,
+      warning: flow.warning,
       updatedAt: flow.updatedAt,
     };
     try {
@@ -688,6 +839,25 @@ export class LoginFlowManager {
     } catch {
       /* 推送订阅异常不影响主流程 */
     }
+  }
+
+  private toSummary(flow: InternalFlow): LoginFlowSummary {
+    return {
+      flowId: flow.flowId,
+      kind: flow.kind,
+      family: flow.adapter.family,
+      route: { ...flow.route },
+      mode: flow.mode,
+      targetAccountId: flow.targetAccountId,
+      accountId: flow.accountId,
+      status: flow.status,
+      hasWaitingPrompt: Boolean(flow.waiting),
+      hasDuplicate: Boolean(flow.duplicate),
+      error: flow.error,
+      warning: flow.warning,
+      createdAt: flow.createdAt,
+      updatedAt: flow.updatedAt,
+    };
   }
 
   private toView(flow: InternalFlow): LoginFlowView {
@@ -703,13 +873,16 @@ export class LoginFlowManager {
       ...(flow.waiting ? { waiting: { ...flow.waiting } } : {}),
       ...(flow.duplicate ? { duplicate: { ...flow.duplicate } } : {}),
       error: flow.error,
+      warning: flow.warning,
       createdAt: flow.createdAt,
       updatedAt: flow.updatedAt,
     };
   }
 
-  private recordFinished(flowId: string): void {
-    this.finishedOrder.push(flowId);
+  private recordFinished(flow: InternalFlow): void {
+    if (flow.terminalRecorded) return;
+    flow.terminalRecorded = true;
+    this.finishedOrder.push(flow.flowId);
     while (this.finishedOrder.length > FINISHED_FLOW_LIMIT) {
       const oldest = this.finishedOrder.shift();
       if (oldest) this.flows.delete(oldest);

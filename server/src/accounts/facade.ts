@@ -21,11 +21,14 @@ import {
   ACCOUNT_KINDS,
   ACCOUNT_KIND_ENGINE,
   familyOfKind,
+  type AccountActionName,
+  type AccountActionPayloadMap,
   type AccountAdapter,
   type AccountCapabilities,
   type AccountKind,
   type AccountRemovalCheck,
   type LoginFlowEvent,
+  type LoginFlowSummary,
   type LoginFlowView,
   type ManagedAccountView,
   type RawQuotaResult,
@@ -37,18 +40,18 @@ export type NetworkRouteCheckResult =
   | { ok: true }
   | { ok: false; reason: string; code?: 'node-down' | 'unset' | 'config-broken' };
 
-export interface AccountFacadeDeps {
+export interface AccountFacadeBaseDeps {
   db: AccountDatabase;
-  adapters?: Partial<Record<AccountKind, AccountAdapter>>;
-  adapterDeps?: DefaultAdaptersDeps;
   /** 7b 的唯一位置解析入口；未传时仅从数据库 place 推导 */
   routeResolver?: RouteResolver;
   /** 虚拟机生命周期（用于登录、换位置时检查目标目录） */
   vmLifecycle?: VmLifecycle;
   /** 只能本机运行的引擎名单，默认取 7b 的 ROUTE_HOST_ONLY_ENGINES */
   hostOnlyEngines?: ReadonlySet<string>;
-  /** 检查账号当前占用情况（用于移除前检查、重复替换与换位置前检查） */
-  checkUsage?: (key: AccountKey, record: AccountRecord) => AccountUsage;
+  /** 检查账号当前占用情况（必填，用于停用、移除、重复替换与换位置前检查） */
+  checkUsage: (key: AccountKey, record: AccountRecord) => AccountUsage;
+  /** 停用/启用引起委派默认变更后的通知回调（必填，对应 http.ts 旧逻辑） */
+  onDelegateDefaultChanged: (family: AccountFamily) => void;
   /** 彻底清理账号目录（通常对接 AccountService.purge） */
   purgeAccount?: (req: AccountPurgeRequest) => Promise<void>;
   /** 校验虚拟机出口是否就绪（节点在线与否）；未传时默认仅拦截 via === 'unset' */
@@ -61,24 +64,31 @@ export interface AccountFacadeDeps {
   machineId?: string;
   /** 登录超时毫秒数，默认 10 分钟 */
   loginTimeoutMs?: number;
+  /** 取消/关闭时等待清理的超时毫秒数，默认 5 秒 */
+  cleanupTimeoutMs?: number;
   /** 日志回调（禁止写入邮箱、授权码、密钥、登录地址） */
   log?: (message: string) => void;
 }
+
+export type AccountFacadeDeps = AccountFacadeBaseDeps & (
+  | { adapters: Record<AccountKind, AccountAdapter>; adapterDeps?: never }
+  | { adapterDeps: DefaultAdaptersDeps; adapters?: Partial<Record<AccountKind, AccountAdapter>> }
+);
 
 export interface AccountFacade {
   /** 查询某类型或全部类型的账号能力 */
   capabilities(): Record<AccountKind, AccountCapabilities>;
   capabilities(kind: AccountKind): AccountCapabilities;
-  /** 列出未移除的账号，可按类型过滤 */
+  /** 列出未移除且未隐藏的账号，可按类型过滤 */
   list(kind?: AccountKind): ManagedAccountView[];
-  /** 按账号 ID（或 family + id）查询单个未移除账号 */
+  /** 按账号 ID（或 kind + id）查询单个未移除且未隐藏的账号 */
   get(accountId: string, kind?: AccountKind): ManagedAccountView | null;
-  /** 停用或启用账号 */
+  /** 停用或启用账号（当前默认账号不可停用，停用后触发委派默认变更通知） */
   setDisabled(accountId: string, disabled: boolean, kind?: AccountKind): ManagedAccountView;
-  /** 移除前占用检查（返回是否可移除及占用详情） */
+  /** 移除前占用检查（返回是否可移除及占用详情；boundSessions 仅展示不阻止） */
   previewRemove(accountId: string, kind?: AccountKind): AccountRemovalCheck;
-  /** 软移除账号（先做占用检查，在用时拒绝） */
-  remove(accountId: string, kind?: AccountKind): void;
+  /** 软移除账号（先做占用检查，再委托适配器调用原管理器移除） */
+  remove(accountId: string, kind?: AccountKind): Promise<void>;
   /** 彻底清理已移除账号的目录 */
   purge(req: AccountPurgeRequest): Promise<void>;
   /** 连通性测试 */
@@ -87,20 +97,28 @@ export interface AccountFacade {
   fetchRawQuota(accountId: string, opts?: { kind?: AccountKind; refresh?: boolean; signal?: AbortSignal }): Promise<RawQuotaResult>;
   /** 列出模型 */
   models(accountId: string, opts?: { kind?: AccountKind; fresh?: boolean }): Promise<CliModel[]>;
-  /** 修改标签 */
-  setLabel(accountId: string, label: string, kind?: AccountKind): ManagedAccountView;
+  /** 修改标签（委托适配器调用原管理器） */
+  setLabel(accountId: string, label: string, kind?: AccountKind): Promise<ManagedAccountView>;
   /** 管理显示分组 */
   displayGroups(): DisplayGroup[];
   setDisplayGroup(accountId: string, displayGroup: string | null, kind?: AccountKind): ManagedAccountView;
-  /** 切换默认账号 */
-  setActive(kind: AccountKind, accountId: string | null): void;
+  /** 切换默认账号（委托适配器调用原管理器） */
+  setActive(kind: AccountKind, accountId: string | null): Promise<void>;
   /** 切换委派组默认账号 */
   setDelegateDefault(group: DelegateAccountGroup, accountId: string | null): void;
-  /** 执行适配器声明的类型特有动作（拒绝未声明的动作名） */
-  runAction(accountId: string, action: string, opts?: { kind?: AccountKind; payload?: unknown }): Promise<unknown>;
-  /** 登录流程管理（提交 3 实现） */
+  /** 执行适配器声明的类型特有动作（强类型参数，拒绝未声明的动作名） */
+  runAction<A extends AccountActionName>(
+    accountId: string,
+    action: A,
+    ...rest: AccountActionPayloadMap[A] extends void
+      ? [opts?: { kind?: AccountKind; payload?: void }]
+      : [opts: { kind?: AccountKind; payload: AccountActionPayloadMap[A] }]
+  ): Promise<unknown>;
+  /** 登录流程管理 */
   startLogin(input: StartLoginInput): LoginFlowView;
-  listLogins(): LoginFlowView[];
+  /** 列表仅返回脱敏摘要（不含 url、userCode、prompt、emailHint） */
+  listLogins(): LoginFlowSummary[];
+  /** 单条查询返回完整视图 */
   getLogin(flowId: string): LoginFlowView | null;
   submitLoginCode(flowId: string, code: string): Promise<LoginFlowView>;
   submitLoginAnswer(flowId: string, value: unknown): Promise<LoginFlowView>;
@@ -109,7 +127,7 @@ export interface AccountFacade {
   updateLoginRoute(flowId: string, route: Route): Promise<LoginFlowView>;
   resolveDuplicate(flowId: string, choice: 'use-new' | 'discard'): Promise<LoginFlowView>;
   cancelLogin(flowId: string, reason?: string): Promise<LoginFlowView>;
-  /** 换位置与改出口（提交 4 实现） */
+  /** 换位置与改出口 */
   setRoute(accountId: string, targetRoute: Route, kind?: AccountKind): Promise<RouteChangeResult>;
   /** 当前正在登录中的暂存目录集合 */
   activeStagingDirs(): Set<string>;
@@ -119,28 +137,21 @@ export interface AccountFacade {
 
 const DEFAULT_MACHINE = 'local';
 
-function emptyUsage(isDefault: boolean, delegateDefault: DelegateAccountGroup[]): AccountUsage {
-  return {
-    running: 0,
-    boundSessions: 0,
-    isDefault,
-    delegateDefault,
-  };
-}
-
 function defaultLoggedIn(row: AccountRecord): boolean {
   if (row.api?.kind === 'api') return true;
   return row.observation?.login.status === 'loggedIn';
 }
 
+function isVisibleActiveRow(row: AccountRecord): boolean {
+  return row.removedAt === null && row.hiddenIdentity === undefined;
+}
+
 export function createAccountFacade(deps: AccountFacadeDeps): AccountFacade {
   const hostOnly = deps.hostOnlyEngines ?? ROUTE_HOST_ONLY_ENGINES;
   const machineId = deps.machineId ?? DEFAULT_MACHINE;
-  const baseAdapters = createDefaultAdapters(deps.adapterDeps);
-  const adapters: Record<AccountKind, AccountAdapter> = {
-    ...baseAdapters,
-    ...(deps.adapters ?? {}),
-  };
+  const adapters: Record<AccountKind, AccountAdapter> = deps.adapterDeps
+    ? { ...createDefaultAdapters(deps.adapterDeps), ...(deps.adapters ?? {}) }
+    : { ...deps.adapters };
 
   function adapterOfKind(kind: AccountKind): AccountAdapter {
     const adapter = adapters[kind];
@@ -161,13 +172,13 @@ export function createAccountFacade(deps: AccountFacadeDeps): AccountFacade {
     const snap = deps.db.snapshot();
     if (kind) {
       const family = familyOfKind(kind);
-      const row = snap.accounts.find(a => a.removedAt === null && a.family === family && a.id === accountId);
+      const row = snap.accounts.find(a => isVisibleActiveRow(a) && a.family === family && a.id === accountId);
       if (!row || !adapterOfKind(kind).ownsRecord(row)) {
         throw fault('ACCOUNT_NOT_FOUND', `账号不存在: ${accountId}`);
       }
       return { row, kind };
     }
-    const matches = snap.accounts.filter(a => a.removedAt === null && a.id === accountId);
+    const matches = snap.accounts.filter(a => isVisibleActiveRow(a) && a.id === accountId);
     if (matches.length === 0) {
       throw fault('ACCOUNT_NOT_FOUND', `账号不存在: ${accountId}`);
     }
@@ -215,7 +226,8 @@ export function createAccountFacade(deps: AccountFacadeDeps): AccountFacade {
     const caps = adapter.capabilities(hostOnly);
     const { route, problem } = resolveRouteForRow(row, kind);
     const delegateDefaults = delegateGroupsOf(snap, row);
-    const isDefault = snap.active[row.family] === row.id;
+    const activeId = snap.active[row.family];
+    const isDefault = activeId === row.id || (activeId === null && row.id === 'default');
     return {
       id: row.id,
       family: row.family,
@@ -237,21 +249,15 @@ export function createAccountFacade(deps: AccountFacadeDeps): AccountFacade {
   }
 
   function computeUsage(row: AccountRecord): AccountUsage {
-    if (deps.checkUsage) {
-      return deps.checkUsage({ family: row.family, id: row.id }, row);
-    }
-    const snap = deps.db.snapshot();
-    return emptyUsage(snap.active[row.family] === row.id, delegateGroupsOf(snap, row));
+    return deps.checkUsage({ family: row.family, id: row.id }, row);
   }
 
   function checkRemoval(row: AccountRecord): AccountRemovalCheck {
     const usage = computeUsage(row);
     const reasons: string[] = [];
+    // 只有真正运行中的会话/任务阻止移除与换位置；boundSessions 仅在 usage 中返回给界面确认，不阻止
     if (usage.running > 0) {
       reasons.push(`有 ${usage.running} 个正在执行的会话或任务`);
-    }
-    if (usage.boundSessions > 0) {
-      reasons.push(`有 ${usage.boundSessions} 个会话绑定了该账号`);
     }
     return {
       canRemove: reasons.length === 0,
@@ -277,7 +283,7 @@ export function createAccountFacade(deps: AccountFacadeDeps): AccountFacade {
     const snap = deps.db.snapshot();
     const out: ManagedAccountView[] = [];
     for (const row of snap.accounts) {
-      if (row.removedAt !== null) continue;
+      if (!isVisibleActiveRow(row)) continue;
       if (kind !== undefined) {
         if (adapterOfKind(kind).ownsRecord(row)) {
           out.push(toView(snap, row, kind));
@@ -301,7 +307,18 @@ export function createAccountFacade(deps: AccountFacadeDeps): AccountFacade {
 
   function setDisabled(accountId: string, disabled: boolean, kind?: AccountKind): ManagedAccountView {
     const { row, kind: resolvedKind } = findActiveRecord(accountId, kind);
+    if (disabled && !row.disabled) {
+      const usage = computeUsage(row);
+      if (usage.isDefault) {
+        throw fault('CONFLICT', '这是当前账号，先切换到其他账号再停用');
+      }
+    }
     deps.db.write([{ op: 'patch', key: { family: row.family, id: row.id }, patch: { disabled } }]);
+    try {
+      deps.onDelegateDefaultChanged(row.family);
+    } catch {
+      /* 数据库已提交，通知回调异常不影响本次结果 */
+    }
     const updated = findActiveRecord(accountId, resolvedKind);
     return toView(deps.db.snapshot(), updated.row, resolvedKind);
   }
@@ -311,13 +328,13 @@ export function createAccountFacade(deps: AccountFacadeDeps): AccountFacade {
     return checkRemoval(row);
   }
 
-  function remove(accountId: string, kind?: AccountKind): void {
-    const { row } = findActiveRecord(accountId, kind);
+  async function remove(accountId: string, kind?: AccountKind): Promise<void> {
+    const { row, kind: resolvedKind } = findActiveRecord(accountId, kind);
     const check = checkRemoval(row);
     if (!check.canRemove) {
       throw fault('CONFLICT', `账号正在使用，无法移除：${check.reasons.join('；')}`);
     }
-    deps.db.write([{ op: 'remove', key: { family: row.family, id: row.id }, at: Date.now() }]);
+    await adapterOfKind(resolvedKind).remove(row.id);
   }
 
   async function purge(req: AccountPurgeRequest): Promise<void> {
@@ -329,11 +346,7 @@ export function createAccountFacade(deps: AccountFacadeDeps): AccountFacade {
 
   async function test(accountId: string, opts?: { kind?: AccountKind; signal?: AbortSignal }): Promise<AccountTestResult> {
     const { row, kind } = findActiveRecord(accountId, opts?.kind);
-    const adapter = adapterOfKind(kind);
-    if (!adapter.test) {
-      throw fault('UNSUPPORTED', `该账号类型暂不支持连通性测试`);
-    }
-    return adapter.test(row.id, opts?.signal ? { signal: opts.signal } : undefined);
+    return adapterOfKind(kind).test(row.id, opts?.signal ? { signal: opts.signal } : undefined);
   }
 
   async function fetchRawQuota(
@@ -350,16 +363,12 @@ export function createAccountFacade(deps: AccountFacadeDeps): AccountFacade {
 
   async function models(accountId: string, opts?: { kind?: AccountKind; fresh?: boolean }): Promise<CliModel[]> {
     const { row, kind } = findActiveRecord(accountId, opts?.kind);
-    const adapter = adapterOfKind(kind);
-    if (!adapter.models) {
-      throw fault('UNSUPPORTED', `该账号类型不支持模型列表查询`);
-    }
-    return adapter.models(row.id, opts?.fresh !== undefined ? { fresh: opts.fresh } : undefined);
+    return adapterOfKind(kind).models(row.id, opts?.fresh !== undefined ? { fresh: opts.fresh } : undefined);
   }
 
-  function setLabel(accountId: string, label: string, kind?: AccountKind): ManagedAccountView {
+  async function setLabel(accountId: string, label: string, kind?: AccountKind): Promise<ManagedAccountView> {
     const { row, kind: resolvedKind } = findActiveRecord(accountId, kind);
-    deps.db.write([{ op: 'patch', key: { family: row.family, id: row.id }, patch: { label } }]);
+    await adapterOfKind(resolvedKind).setLabel(row.id, label);
     const updated = findActiveRecord(accountId, resolvedKind);
     return toView(deps.db.snapshot(), updated.row, resolvedKind);
   }
@@ -375,37 +384,46 @@ export function createAccountFacade(deps: AccountFacadeDeps): AccountFacade {
     return toView(deps.db.snapshot(), updated.row, resolvedKind);
   }
 
-  function setActive(kind: AccountKind, accountId: string | null): void {
-    const family: AccountFamily = familyOfKind(kind);
+  async function setActive(kind: AccountKind, accountId: string | null): Promise<void> {
     if (accountId !== null) {
       findActiveRecord(accountId, kind);
     }
-    deps.db.write([{ op: 'active', family, id: accountId }]);
+    await adapterOfKind(kind).setActive(accountId);
   }
 
   function setDelegateDefault(group: DelegateAccountGroup, accountId: string | null): void {
     deps.db.write([{ op: 'delegate', group, id: accountId }]);
   }
 
-  async function runAction(
+  async function runAction<A extends AccountActionName>(
     accountId: string,
-    action: string,
-    opts?: { kind?: AccountKind; payload?: unknown },
+    action: A,
+    ...rest: AccountActionPayloadMap[A] extends void
+      ? [opts?: { kind?: AccountKind; payload?: void }]
+      : [opts: { kind?: AccountKind; payload: AccountActionPayloadMap[A] }]
   ): Promise<unknown> {
+    const opts = rest[0];
     const { row, kind } = findActiveRecord(accountId, opts?.kind);
     const adapter = adapterOfKind(kind);
     const caps = adapter.capabilities(hostOnly);
     const declared = caps.actions.some(spec => spec.name === action);
-    if (!declared || !adapter.runAction) {
+    if (!declared) {
       throw fault('UNSUPPORTED', `账号类型 ${kind} 未声明动作 ${action}`);
     }
-    return adapter.runAction(row.id, action, opts?.payload);
+    return adapter.runAction(row.id, action, opts?.payload as AccountActionPayloadMap[A]);
   }
 
   function assertCanReplaceAccount(key: AccountKey): void {
     const snap = deps.db.snapshot();
-    const row = snap.accounts.find(a => a.removedAt === null && a.family === key.family && a.id === key.id);
+    const row = snap.accounts.find(a => isVisibleActiveRow(a) && a.family === key.family && a.id === key.id);
     if (!row) return;
+    if (row.id === 'default') {
+      const kind = resolveKind(row);
+      const caps = adapterOfKind(kind).capabilities(hostOnly);
+      if (!caps.canMoveLocalDefault) {
+        throw fault('UNSUPPORTED', '该类型的本机默认账号不支持替换或换位置');
+      }
+    }
     const check = checkRemoval(row);
     if (!check.canRemove) {
       throw fault('CONFLICT', `原账号正在使用，无法替换：${check.reasons.join('；')}`);
@@ -416,7 +434,7 @@ export function createAccountFacade(deps: AccountFacadeDeps): AccountFacade {
     const adapter = adapterOfKind(kind);
     const snap = deps.db.snapshot();
     for (const row of snap.accounts) {
-      if (row.removedAt !== null) continue;
+      if (!isVisibleActiveRow(row)) continue;
       if (!adapter.ownsRecord(row)) continue;
       if (row.identityHash !== identityHash) continue;
       const existingPlace: AccountPlace = row.place ?? 'host';
@@ -442,18 +460,26 @@ export function createAccountFacade(deps: AccountFacadeDeps): AccountFacade {
     findDuplicate: findDuplicateInOtherPlace,
     assertCanReplace: assertCanReplaceAccount,
     commitOutcome: ({ accountId, dir, place, label, outcome, replaceFrom }) => {
-      outcome.commitAccount({
+      let hideIdentity: string | undefined;
+      if (replaceFrom?.id === 'default') {
+        const snap = deps.db.snapshot();
+        const oldRow = snap.accounts.find(a => a.family === replaceFrom.family && a.id === 'default');
+        hideIdentity = oldRow?.identityHash ?? outcome.identityHash ?? undefined;
+      }
+      return outcome.commitAccount({
         id: accountId,
         dir,
         place,
         label,
         identityHash: outcome.identityHash,
         ...(replaceFrom ? { replaceFrom } : {}),
+        ...(hideIdentity ? { hideIdentity } : {}),
       });
     },
     onEvent: deps.onLoginEvent,
     machineId,
     timeoutMs: deps.loginTimeoutMs,
+    cleanupTimeoutMs: deps.cleanupTimeoutMs,
     log: deps.log,
   });
 
@@ -467,7 +493,7 @@ export function createAccountFacade(deps: AccountFacadeDeps): AccountFacade {
       return loginManager.start(input, {
         mode: 'relogin',
         targetAccountId: row.id,
-        existingDir: row.dir,
+        existingDir: row.dir ?? adapterOfKind(input.kind).rootDir(existingPlace),
       });
     }
     return loginManager.start(input, { mode: 'add' });
@@ -498,9 +524,17 @@ export function createAccountFacade(deps: AccountFacadeDeps): AccountFacade {
       return { status: 'updated', accountId: row.id, route: { ...targetRoute } };
     }
 
-    // 同在本机无需变更
+    // 同在本机：若数据库里 place 仍为空（旧记录），写回 'host'
     if (currentPlace === 'host' && targetRoute.place === 'host') {
+      if (row.place === undefined) {
+        deps.db.setPlace({ family: row.family, id: row.id }, 'host');
+      }
       return { status: 'updated', accountId: row.id, route: { place: 'host' } };
+    }
+
+    // 本机默认账号跨位置前先校验类型是否支持隐藏/迁移
+    if (row.id === 'default' && !caps.canMoveLocalDefault) {
+      throw fault('UNSUPPORTED', '该类型的本机默认账号不支持移除或换位置');
     }
 
     // 2. 跨位置（本机 ↔ 虚拟机）：先走移除同款占用检查
@@ -509,20 +543,19 @@ export function createAccountFacade(deps: AccountFacadeDeps): AccountFacade {
       throw fault('CONFLICT', `账号正在使用，无法换位置：${check.reasons.join('；')}`);
     }
 
-    // 3. 查目标处是否已有同类型同身份的已软移除账号且目录仍在
+    // 3. 查目标处是否已有同类型同身份的已软移除账号或已隐藏本机默认账号且目录仍在
     if (row.identityHash) {
       const candidates = deps.db
         .byIdentityAll(row.family, row.identityHash)
-        .filter(
-          c =>
-            c.removedAt !== null &&
-            c.id !== row.id &&
-            c.id !== 'default' &&
-            adapter.ownsRecord(c) &&
-            (c.place ?? 'host') === targetRoute.place &&
-            Boolean(c.dir) &&
-            fs.existsSync(c.dir!),
-        );
+        .filter(c => {
+          if (c.id === row.id) return false;
+          if (!adapter.ownsRecord(c)) return false;
+          if ((c.place ?? 'host') !== targetRoute.place) return false;
+          if (c.id === 'default') {
+            return caps.canMoveLocalDefault && c.removedAt === null && c.hiddenIdentity !== undefined;
+          }
+          return c.removedAt !== null && Boolean(c.dir) && fs.existsSync(c.dir!);
+        });
 
       if (candidates.length > 0) {
         let lease: VmLease | null = null;
@@ -549,28 +582,31 @@ export function createAccountFacade(deps: AccountFacadeDeps): AccountFacade {
         if (!skipRestoreForVmInstall) {
           try {
             for (const candidate of candidates) {
-              const info = await adapter.inspectDir(candidate.dir!, targetRoute.place, candidate.id);
+              const inspectPath = candidate.dir ?? adapter.rootDir(targetRoute.place);
+              const info = await adapter.inspectDir(inspectPath, targetRoute.place, candidate.id);
               const identityMatches = !info.identityHash || info.identityHash === row.identityHash;
               if (info.loggedIn && identityMatches) {
+                // 先持久化虚拟机网络出口绑定，再写账号库
+                if (targetRoute.place === 'vm' && deps.setNetworkBinding) {
+                  await deps.setNetworkBinding(accountRefOf(resolvedKind, candidate.id), targetRoute);
+                }
                 const now = Date.now();
                 const changes: AccountChange[] = [
                   {
                     op: 'restore',
                     key: { family: candidate.family, id: candidate.id },
                     place: targetRoute.place,
-                    label: row.label,
+                    ...(candidate.id !== 'default' ? { label: row.label } : {}),
                   },
                   {
                     op: 'replaceMoved',
                     from: { family: row.family, id: row.id },
                     to: { family: candidate.family, id: candidate.id },
                     at: now,
+                    ...(row.id === 'default' && row.identityHash ? { hideIdentity: row.identityHash } : {}),
                   },
                 ];
                 deps.db.write(changes);
-                if (targetRoute.place === 'vm' && deps.setNetworkBinding) {
-                  await deps.setNetworkBinding(accountRefOf(resolvedKind, candidate.id), targetRoute);
-                }
                 deps.log?.(`[account-facade] relocate-restored kind=${resolvedKind} from=${row.id} to=${candidate.id} place=${targetRoute.place}`);
                 return {
                   status: 'restored',
@@ -634,18 +670,3 @@ export function createAccountFacade(deps: AccountFacadeDeps): AccountFacade {
     dispose: () => loginManager.dispose(),
   };
 }
-
-export type {
-  AccountAdapter,
-  AccountCapabilities,
-  AccountKind,
-  AccountRemovalCheck,
-  LoginFlowEvent,
-  LoginFlowView,
-  ManagedAccountView,
-  RawQuotaResult,
-  RouteChangeResult,
-  StartLoginInput,
-} from './types.js';
-export type { AccountPlace, Route, RouteResolver } from './route.js';
-export type { VmLifecycle } from '../vm/lifecycle.js';
