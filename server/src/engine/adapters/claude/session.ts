@@ -103,6 +103,12 @@ export class ClaudeSession implements DriverSession {
         },
       });
       this.models = modelsFrom(init);
+      if (this.reportedOverride !== undefined) {
+        // 新进程按 spec.model 启动，上一进程自行切换的模型和它的窗口都作废；首次报告只作新基准。
+        this.reportedOverride = undefined;
+        this.lastReportedModel = undefined;
+        this.emitModelChangedContext();
+      }
       this.checkModel(this.spec.model, this.spec.effort);
       await this.restrictMcp();
       if (this.planMode) await this.plan(true);
