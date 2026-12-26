@@ -28,7 +28,8 @@ paths:
 - 工具用各后端自带，只禁编排 / 交互 / 定时类；MCP 只同步主代理有的（不给编排 MCP）；拿不到用户 MCP 的后端（独立账号目录）要补上。内置 skill 自包含，脚本自己发现本机服务；子代理可操作内置浏览器。
 - 工具、MCP、skill 关联考虑：传入的 skill 依赖的工具或 MCP 子代理必须有。
 - 内置命令由 `agentCommand` 统一生成。PATH 有 Node 时用 `node "<绝对路径>.mjs"`，否则保留 sh 包装。Windows PowerShell 直接打开无扩展名脚本会弹出应用选择器，批处理还会拆开参数中的 &。生成时把 agent-api.json、项目分节资源目录等路径写入脚本，显式环境变量优先。委派展开 hello 的 bang 行时校验插件路径并直接传参给 Node。Codex 事件按实际 shell 标为 PowerShell、Cmd 或 Bash。
-- hello 自动注入：research / verify / implement 在工作区有 `docs/hello/index.md` 且 hello 开关开着时自动带上 `cosyee:hello`（`jobs.ts` `AUTO_HELLO_AGENTS`、`resolveSkills`），找不到时静默跳过；调用参数 `no_auto_skills: true` 时不追加（回放评测的对照组用；重启恢复时 `skillNames` 已含当初追加的，也不再追加）。只读子代理不改知识库，在报告末尾写 `## 知识库不符`；宿主在 `delegate_result` 最后一段和前台返回末尾追加提醒（`helloMismatchNote`），存档原文不改，由主会话核实后更新。
+- hello 自动注入：research / verify / implement 在工作区有 `docs/hello/index.md` 且 hello 开关开着时自动带上 `cosyee:hello`（`format.ts` `AUTO_HELLO_AGENTS`、`jobs.ts` `resolveSkills`），找不到时静默跳过；调用参数 `no_auto_skills: true` 时不追加（回放评测的对照组用；重启恢复时 `skillNames` 已含当初追加的，也不再追加）。只读子代理不改知识库，在报告末尾写 `## 知识库不符`；宿主在 `delegate_result` 最后一段和前台返回末尾追加提醒（`helloMismatchNote`），存档原文不改，由主会话核实后更新。
+- 委派模块拆分：`jobs.ts` 负责状态机与调度入口；`format.ts` 放文案常量、结果/统计/进度格式化与编号校验；`toolSummary.ts` 放 ACP 工具更新的标题、摘要与错误提取；`persistence.ts`（`DelegatePersistence`）拥有写盘防抖定时器、编号缓存 `idMap`、结果缓存 `results`、已存标记 `savedResults` 与保存失败重试状态，经窄接口与 `DelegateJobs` 交互；`store.ts` 负责 SQLite 存储及快照/索引 JSON 解析，`record.ts` 负责过程记录与旧目录只读回读。
 
 ## 只读约定与宿主拦截边界
 
