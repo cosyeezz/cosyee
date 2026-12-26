@@ -142,10 +142,6 @@ export class Store {
       PRAGMA journal_mode=WAL;
       PRAGMA synchronous=NORMAL;
       CREATE TABLE IF NOT EXISTS sessions(id TEXT PRIMARY KEY, data TEXT NOT NULL, version TEXT NOT NULL);
-      CREATE TRIGGER IF NOT EXISTS session_binding_version AFTER UPDATE OF data ON sessions
-        WHEN json_extract(OLD.data,'$.cwd','$.account.machine','$.account.type','$.account.accountId')
-          IS NOT json_extract(NEW.data,'$.cwd','$.account.machine','$.account.type','$.account.accountId')
-        BEGIN UPDATE sessions SET version=lower(hex(randomblob(16))) WHERE id=NEW.id; END;
       CREATE TABLE IF NOT EXISTS stops(session_id TEXT PRIMARY KEY, data TEXT NOT NULL, updated_at INTEGER NOT NULL);
       CREATE TABLE IF NOT EXISTS quota_journals(
         s TEXT PRIMARY KEY NOT NULL, data TEXT, quarantine TEXT, CHECK(data IS NOT NULL OR quarantine IS NOT NULL)
@@ -274,12 +270,16 @@ export class Store {
       }
       const result = this.sql(`INSERT INTO sessions(id,data,version)
         SELECT id,${data},version FROM sessions WHERE ${sameBinding}
-        ON CONFLICT(id) DO UPDATE SET data=excluded.data`)
+        ON CONFLICT(id) DO UPDATE SET data=excluded.data${part === 'switch' ? ',version=lower(hex(randomblob(16)))' : ''}`)
         .run(...values, ...bindingValues(expected));
       if (result.changes > 0) return true;
       return;
     }
-    const result = this.sql('INSERT INTO sessions VALUES(?,?,?) ON CONFLICT(id) DO UPDATE SET data=excluded.data')
+    // 绑定改回原值也不能继承原实例的恢复授权。与账号、目录无关的保存不刷新版本。
+    const result = this.sql(`INSERT INTO sessions VALUES(?,?,?) ON CONFLICT(id) DO UPDATE SET data=excluded.data,
+      version=CASE WHEN json_extract(sessions.data,'$.cwd','$.account.machine','$.account.type','$.account.accountId')
+        IS NOT json_extract(excluded.data,'$.cwd','$.account.machine','$.account.type','$.account.accountId')
+        THEN excluded.version ELSE sessions.version END`)
       .run(record.sessionId, JSON.stringify(record), randomUUID());
     if (result.changes > 0) return true;
   }
@@ -548,6 +548,12 @@ export class Store {
   seen(s: string, id: string) {
     return !!this.sql(`SELECT 1 FROM inputs WHERE s=? AND id=? UNION ALL
       SELECT 1 FROM delivery_receipts WHERE s=? AND id=? AND state='confirmed' LIMIT 1`).get(s, id, s, id);
+  }
+  inputState(s: string, id: string) {
+    const row = this.sql(`SELECT i.item,r.attempt,r.state FROM (SELECT ? AS s, ? AS id) q
+      LEFT JOIN inputs i USING(s,id) LEFT JOIN delivery_receipts r USING(s,id)`).get(s, id)!;
+    return { attempt: row.attempt, state: row.state,
+      item: typeof row.item === 'string' ? JSON.parse(row.item) as EngineQueueItem : undefined };
   }
   pending(s: string, forDelivery?: boolean): EngineQueueItem[] {
     const query = forDelivery

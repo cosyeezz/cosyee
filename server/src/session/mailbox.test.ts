@@ -87,6 +87,182 @@ afterEach(() => {
 });
 
 describe('SessionMailbox', () => {
+  it.each([
+    { state: 'held' }, { state: 'started' }, { state: 'started', heldReason: 'restart' },
+    { state: 'unknown' }, { state: 'held', heldReason: 'other' },
+    { state: 'held', heldReason: 'restart', meta: { holdReasons: ['imported'] } },
+    { state: 'held', heldReason: 'restart', meta: { holdReasons: ['binding'] } },
+  ])('冷恢复整批检查，尾项异常或须用户授权时不发凭据：%j', async tail => {
+    const store = openStore(path.join(createTempDir(), 'engine.db'));
+    saveSessionRecord(store, 's');
+    const head: EngineQueueItem = { messageId: 'a', at: 1, content: [], mode: 'queue' };
+    store.enqueue('s', head);
+    store.enqueue('s', { ...head, ...tail, messageId: 'b' } as EngineQueueItem);
+    const prepare = vi.fn(defaultPrepare(store));
+    const box = new RealMailbox({ store, startClosed: true, delivery: { prepare, async deliver() { throw Error(); } } });
+    await box.startup(createTempDir(), () => new Map([['s', 'recovery']]));
+    expect(box.recoveryPermit('s', () => store)).toBeUndefined();
+    await box.pump('s');
+    expect(prepare).not.toHaveBeenCalled();
+    expect(store.pending('s')).toMatchObject([head, tail]);
+  });
+
+  it('错峰逐个放行，第二条拒收只重试该条，撤回独立暂扣不影响另一会话', async () => {
+    const store = openStore(path.join(createTempDir(), 'engine.db'));
+    const sent: string[] = [];
+    const notify = vi.fn();
+    const box = new RealMailbox({ store, startClosed: true, onDeliveryDeferred: notify,
+      delivery: { prepare: defaultPrepare(store), async deliver(_, item) {
+        sent.push(item.messageId);
+        return sent.length === 2 ? { status: 'deferred', error: '未发送' } : { status: 'confirmed' };
+      } } });
+    for (const sessionId of ['s', 'other']) {
+      saveSessionRecord(store, sessionId);
+      for (const messageId of ['a', 'b']) await box.accept({ sessionId, messageId, source: 'peer', text: messageId, mode: 'later' });
+    }
+    await box.hold('other', 'switch');
+    await box.hold('other', 'restart');
+    await box.startup(createTempDir(), () => new Map([['s', 'staggered'], ['other', 'staggered']]));
+    await box.release('other', 'restart');
+    expect(box.allowSession('s', 'staggered')).toBe(true);
+    await box.whenIdle('s');
+    expect(sent).toEqual(['a', 'b']);
+    expect(notify).toHaveBeenCalledOnce();
+    expect(box.queue('s').map(q => q.id)).toEqual(['b']);
+    box.wakeHead('s'); await box.whenIdle('s');
+    expect(sent).toEqual(['a', 'b', 'b']);
+    expect(box.queue('other').map(q => q.held)).toEqual(['switch', 'switch']);
+    expect(await box.cancel('other', 'a')).toEqual({ ok: true, text: 'a' });
+    await box.release('other', 'switch');
+    expect(sent).toEqual(['a', 'b', 'b']);
+    expect(box.allowSession('other', 'staggered')).toBe(true);
+    await box.whenIdle('other');
+    expect(sent).toEqual(['a', 'b', 'b', 'b']);
+  });
+
+  it('确认前绑定暂扣仍挡后项；前项未放行时不为后面的绑定消息准备', async () => {
+    const store = openStore(path.join(createTempDir(), 'engine.db'));
+    saveSessionRecord(store, 's');
+    const prepare = vi.fn(defaultPrepare(store));
+    const box = new RealMailbox({ store, delivery: { prepare, async deliver() { return { status: 'unknown' }; } } });
+    for (const messageId of ['a', 'b']) store.enqueue('s', { messageId, content: [], at: 1, mode: 'queue',
+      state: 'held', heldReason: 'restart', meta: { holdReasons: ['binding'] } });
+    expect((await box.sendNow('s', 'b')).ok).toBe(false);
+    expect(prepare).not.toHaveBeenCalled();
+    expect((await box.sendNow('s', 'a')).ok).toBe(false);
+    expect(box.messageState('s', 'a')).toBe('unknown');
+    expect((await box.sendNow('s', 'b')).ok).toBe(false);
+    expect(prepare).toHaveBeenCalledOnce();
+    expect(await box.resolve('s', 'a', 'discard')).toEqual({ ok: true });
+    expect(box.queue('s')).toMatchObject([{ id: 'b', held: 'binding' }]);
+  });
+  it('按单号区分受理、延后原始异常、未决与开轮；仅有回执、启动行或进行中的轮均为待办', async () => {
+    const store = openStore(path.join(createTempDir(), 'engine.db'));
+    const cause = Object.assign(Error('准备失败'), { code: 'CANCELLED' });
+    const notify = vi.fn();
+    let phase = 0;
+    const box = new RealMailbox({ store, onDeliveryDeferred: notify, delivery: {
+      async prepare() { if (!phase) throw cause; return { status: 'ready', reservation: { kind: 'prompt' } }; },
+      async deliver(id, item) {
+        expect(box.messageState(id, item.messageId)).toBe('delivering');
+        return phase === 1 ? { status: 'unknown' } : { status: 'confirmed' };
+      },
+    } });
+    const msg = { sessionId: 's', messageId: 'a', mode: 'later' as const, text: '首' };
+    await expect(box.accept(msg)).rejects.toThrow('缺少完整');
+    expect(box.messageState('s', 'a')).toBe('absent');
+    saveSessionRecord(store, 's');
+    await box.accept(msg); await box.whenIdle('s');
+    expect(box.messageState('s', 'a')).toBe('pending');
+    expect(notify.mock.calls[0]?.[3]).toBe(cause);
+    phase = 1;
+    box.wakeHead('s'); await box.whenIdle('s');
+    expect(box.messageState('s', 'a')).toBe('unknown');
+    expect(await box.resolve('s', 'a', 'discard')).toEqual({ ok: true });
+    expect(box.messageState('s', 'a')).toBe('discarded');
+    phase = 2;
+    await box.accept({ ...msg, messageId: 'b' }); await box.whenIdle('s');
+    expect(box.messageState('s', 'b')).toBe('confirmed');
+    expect(box.hasOutstanding('s')).toBe(false);
+    store.start('s', { turnId: 't', startedBy: 'message', messageIds: ['b'], startedAt: 1 });
+    store.insertOpening('only', { ...opening, at: 1 });
+    expect(store.receipts.reserve('r', 'attempt', [{ messageId: 'h', source: 'system', at: 1, mode: 'queue', content: [] }],
+      'prompt', { origin: { kind: 'system' } })).toBeTruthy();
+    expect(box.pendingSessions().slice().sort()).toEqual(['only', 'r', 's']);
+    for (const id of ['only', 'r', 's']) expect(box.hasOutstanding(id)).toBe(true);
+  });
+
+  it.each(['准备', '投递'])('forget 同号重建后，旧%s迟到失败不复活原件、通知、错误或暂扣', async stage => {
+    const store = openStore(path.join(createTempDir(), 'engine.db'));
+    const gate = deferred<void>(), entered = deferred<void>();
+    const notify = vi.fn();
+    const box = new SessionMailbox({ store, onDeliveryDeferred: notify, delivery: {
+      async prepare() {
+        if (stage === '准备') { entered.resolve(); await gate.promise; throw Error('旧错误'); }
+        return { status: 'ready', reservation: { kind: 'prompt' } };
+      },
+      async deliver() { entered.resolve(); await gate.promise; return { status: 'deferred', error: '旧错误', holdReason: 'compact' }; },
+    } });
+    saveSessionRecord(store, 's');
+    const m = { sessionId: 's', messageId: 'a', text: '原文', mode: 'later' as const };
+    await box.accept(m); await entered.promise;
+    const old = box.whenIdle('s');
+    await box.hold('s', 'handoff');
+    box.forget('s');
+    expect(box.hasOutstanding('s')).toBe(false);
+    expect(box.messageState('s', 'a')).toBe('absent');
+    expect(box.holdReasons('s')).toEqual([]);
+    await box.hold('s', 'switch');
+    await box.accept({ ...m, text: '新原文' });
+    gate.resolve(); await old;
+    expect(notify).not.toHaveBeenCalled();
+    expect(box.sessionError('s')).toBeUndefined();
+    expect(box.messageState('s', 'a')).toBe('held');
+    expect(box.queue('s')).toMatchObject([{ text: '新原文', held: 'switch' }]);
+    expect(await box.cancel('s', 'a')).toEqual({ ok: true, text: '新原文' });
+    expect(box.messageState('s', 'a')).toBe('withdrawn');
+  });
+
+  it('旧 restart 放行与新受理同事务，跨连接只见旧快照，失败重试只发布完整结果', async () => {
+    const db = path.join(createTempDir(), 'engine.db');
+    const store = openStore(db), reader = openStore(db);
+    saveSessionRecord(store, 's');
+    store.enqueue('s', { messageId: 'a', content: [{ type: 'text', text: '旧' }], at: 1, mode: 'queue', state: 'held', heldReason: 'restart' });
+    const snapshots: string[][] = [];
+    const box = new RealMailbox({ store, onQueueChange: id => snapshots.push(reader.pending(id).map(q => q.messageId)),
+      delivery: { async prepare() { return { status: 'busy' }; }, async deliver() { throw Error(); } } });
+    const m = { sessionId: 's', messageId: 'b', mode: 'later' as const, text: '新' };
+    vi.spyOn(store, 'enqueue').mockImplementationOnce(() => {
+      expect(reader.pending('s')).toMatchObject([{ messageId: 'a', heldReason: 'restart' }]);
+      throw Error('写入失败');
+    });
+    await expect(box.accept(m)).rejects.toThrow('写入失败');
+    expect(snapshots).toEqual([]);
+    expect(box.messageState('s', 'a')).toBe('held');
+    await box.accept(m); await box.whenIdle('s');
+    expect(snapshots).toEqual([['a', 'b']]);
+    expect(box.messageState('s', 'a')).toBe('pending');
+  });
+
+  it('系统头准备时立即发送不抢占，暂扣不拦系统头且不被它解除', async () => {
+    const store = openStore(path.join(createTempDir(), 'engine.db'));
+    saveSessionRecord(store, 's');
+    const prepare = vi.fn(defaultPrepare(store));
+    const box = new RealMailbox({ store, delivery: { prepare, async deliver() { throw Error(); } } });
+    await box.hold('s', 'compact');
+    await box.accept({ sessionId: 's', messageId: 'a', text: '普通', mode: 'next' });
+    const gate = deferred<boolean>();
+    const send = box.deliverSystemHead('s', { messageId: 'h', source: 'system', content: [], at: 1, mode: 'queue' }, {
+      origin: { kind: 'system' }, binding: JSON.stringify([JSON.stringify(['local', 'claude', 'acc-1']), '/work/demo']),
+      ready: () => true, prepare: () => gate.promise,
+      deliverReserved: async (_, claim) => store.receipts.release(claim),
+    });
+    expect(await box.sendNow('s', 'a')).toMatchObject({ ok: false, error: '正在投递' });
+    gate.resolve(true);
+    expect(await send).toBe(true);
+    expect(prepare).not.toHaveBeenCalled();
+    expect(box.queue('s')).toMatchObject([{ id: 'a', held: 'compact' }]);
+  });
   it('启动闸门挡全部唤醒、立即发送和系统头，导入迁移后先算暂扣再同步环境，仅放行授权会话', async () => {
     const dir = createTempDir();
     const store = openStore(path.join(dir, 'engine.db'));
@@ -291,7 +467,7 @@ describe('SessionMailbox', () => {
     expect(sent).toEqual(['old', 'restart', 'system', 'peer', 'auto', ...(action === '用户' ? ['user'] : [])]);
   });
 
-  it('排空与压缩叠加，新输入失败整批回滚，重试一次发布且不越过排空', async () => {
+  it('排空与压缩叠加，第二项解扣失败整批回滚，重试一次发布且不越过排空', async () => {
     const store = openStore(path.join(createTempDir(), 'engine.db'));
     saveSessionRecord(store, 's');
     const notify = vi.fn();

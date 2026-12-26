@@ -65,6 +65,7 @@ export interface LocalDualOptions {
 }
 export interface LocalDualRuntime {
   readonly registry: RuntimeRegistry;
+  readonly mailbox: import('../../session/mailbox.js').SessionMailbox;
   readonly store: Store;
   /** 在账号的执行位置登录 Claude，供账号服务调用 */
   readonly claudeLogin: {

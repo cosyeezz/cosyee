@@ -151,8 +151,9 @@ export function createLocalDualRuntime(o: LocalDualOptions): LocalDualRuntime {
   const stale = new Map<string, AccountRef>();
   let codexDirect = isBackendDirect('codex');
   let disposed: Promise<void> | undefined;
+  let mailbox!: SessionMailbox;
   const registry: RuntimeRegistry = new RuntimeRegistry({ machine, database, gate: tools.gate, resources: tools.resources,
-    createMailbox: store => createLocalMailbox(store, () => registry, o.mailboxVm && mailboxVmEnv(o.mailboxVm)),
+    createMailbox: store => mailbox = createLocalMailbox(store, () => registry, o.mailboxVm && mailboxVmEnv(o.mailboxVm)),
     // 委派会话不登记宿主工具，只有回查可用；归属和启用清单已由运行时核对。
     callTool: (call, options) => withoutDirectScope(() =>
       o.toolResults && call.name === SEARCH_TOOL && registry.peekLocal(call.sessionId)?.record.kind === 'delegate'
@@ -514,7 +515,7 @@ export function createLocalDualRuntime(o: LocalDualOptions): LocalDualRuntime {
       });
     });
   }
-  return { registry, store, nativeId, evidence,
+  return { registry, store, mailbox, nativeId, evidence,
     claudeLogin: { start: (id, signal) => claude.login!(id, { signal }), profile: id => claude.loginProfile(id) },
     ...(agyAdapter && { agyLogin: (id: string, signal: AbortSignal) => agyAdapter.login!(id, { signal }) }),
     ...(kiroAdapter && { kiroLogin: (id: string, args: readonly string[], signal: AbortSignal) =>

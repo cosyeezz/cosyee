@@ -8,8 +8,8 @@ import { fault } from '../contract.js';
 export abstract class DeliveryLane {
   protected readonly activeDeliveries = new Set<string>();
   protected readonly urgentCount = new Map<string, number>();
-  protected readonly systemHeads = new Set<string>();
-  protected readonly preparing = new Set<string>();
+  protected readonly systemHeads = new Map<string, symbol>();
+  protected readonly preparing = new Map<string, symbol>();
   protected disposed = false;
 
   constructor(protected readonly store: Store, private readonly wait?: (id: string) => boolean) {}
@@ -47,10 +47,11 @@ export abstract class DeliveryLane {
     const available = () => !this.disposed && this.canPump(id) && !this.systemHeads.has(id) && !this.urgentCount.has(id)
       && !this.liveEnvNeedsWait(id) && port.items()[0] === item;
     if (!item || this.preparing.has(id) || !available() || !port.allowed(item)) return;
-    this.preparing.add(id);
+    const token = Symbol();
+    this.preparing.set(id, token);
     try {
       const prepared = await port.prepare(item);
-      if (prepared === undefined || !available() || !port.allowed(item, prepared) || !available()) return;
+      if (this.preparing.get(id) !== token || prepared === undefined || !available() || !port.allowed(item, prepared) || !available()) return;
       if (!port.persistent) { await port.deliver(item, prepared); return; }
       let claim: DeliveryClaim | false;
       try {
@@ -66,7 +67,7 @@ export abstract class DeliveryLane {
       this.activeDeliveries.add(claim.attempt);
       try { await port.deliver(item, prepared, claim); }
       finally { this.activeDeliveries.delete(claim.attempt); }
-    } finally { this.preparing.delete(id); }
+    } finally { if (this.preparing.get(id) === token) this.preparing.delete(id); }
   }
 
   /** 只接受本机控制流程的显式授权。来源字段本身不代表授权。 */
@@ -79,12 +80,13 @@ export abstract class DeliveryLane {
     const available = () => !this.disposed && !this.preparing.has(sessionId) && !this.urgentCount.has(sessionId)
       && !this.liveEnvNeedsWait(sessionId) && !this.store.receipts.hasPending(sessionId);
     if (this.systemHeads.has(sessionId) || !available()) return;
-    this.systemHeads.add(sessionId);
+    const token = Symbol();
+    this.systemHeads.set(sessionId, token);
     let claim: DeliveryClaim | false = false;
     try {
       if (!options.ready() || !available()) return;
       const prepared = await options.prepare();
-      if (prepared === undefined || !available() || !options.ready(prepared) || !available()) return;
+      if (this.systemHeads.get(sessionId) !== token || prepared === undefined || !available() || !options.ready(prepared) || !available()) return;
       claim = this.store.receipts.reserve(sessionId, randomUUID(), [item, ...(options.batch ?? [])], 'prompt', {
         origin: options.origin, binding: options.binding,
       });
@@ -93,10 +95,12 @@ export abstract class DeliveryLane {
       return await options.deliverReserved(prepared, claim);
     } finally {
       if (claim) this.activeDeliveries.delete(claim.attempt);
-      this.systemHeads.delete(sessionId);
-      const wake = this.afterSystem.get(sessionId);
-      this.afterSystem.delete(sessionId);
-      wake?.();
+      if (this.systemHeads.get(sessionId) === token) {
+        this.systemHeads.delete(sessionId);
+        const wake = this.afterSystem.get(sessionId);
+        this.afterSystem.delete(sessionId);
+        wake?.();
+      }
     }
   }
 
