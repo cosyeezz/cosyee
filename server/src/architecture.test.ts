@@ -323,7 +323,11 @@ describe('架构扫描器规则夹具自测（内存源码，正例与反例）'
         const sql2 = 'INSERT OR IGNORE INTO sessions(id) VALUES(?)';
         // 9. 任意文件写入 session-engines.json
         fs.writeFileSync('session-engines.json', '{}');
-        return [sql1, sql2];
+        fs.writeFileSync('data/queues/' + id + '.json', '[]');
+        fs.writeFileSync(['data', 'queues', id].join('/'), '[]');
+        fs.writeFileSync('logs.json', 'queues');
+        const sql3 = 'UPDATE OR ABORT main."inputs" SET item=?';
+        return [sql1, sql2, sql3];
       }
     `;
 
@@ -353,6 +357,7 @@ describe('架构扫描器规则夹具自测（内存源码，正例与反例）'
         const q1 = 'SELECT * FROM inputs WHERE s=?';
         const q2 = 'SELECT * FROM sessions WHERE id=?';
         // 5. 纯读取 session-engines.json（文件无写操作）不应误报
+        fs.readFileSync('queues/legacy.json');
         const raw = fs.readFileSync('session-engines.json');
         return [x, keys, q1, q2, raw];
       }
@@ -383,9 +388,13 @@ describe('架构扫描器规则夹具自测（内存源码，正例与反例）'
       'message-queue:sql:inputs',
       'session-binding:sql:sessions',
       'session-binding:file:session-engines.json',
+      'message-queue:file:queues/',
     ]) {
       expect(posFields.has(expected), `应命中 ${expected}，实际命中：${[...posFields].join(', ')}`).toBe(true);
     }
+
+    expect(posHits.filter(h => h.field === 'sql:inputs')).toHaveLength(2);
+    expect(posHits.filter(h => h.field === 'file:queues/')).toHaveLength(2);
 
     // 同一文件若作为 plans 的登记负责模块（server/src/server.ts），写 plans 不算越界
     const ownerHits: R5Hit[] = [];

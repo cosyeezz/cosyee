@@ -107,7 +107,8 @@ const FILE_WRITE_CALLS = new Set([
   'appendFile',
 ]);
 const SQL_SESSIONS_WRITE_RE = /\b(?:INSERT(?:\s+OR\s+\w+)?\s+INTO|REPLACE\s+INTO|UPDATE|DELETE\s+FROM)\s+sessions\b/i;
-const SQL_INPUTS_WRITE_RE = /\b(?:INSERT(?:\s+OR\s+\w+)?\s+INTO|REPLACE\s+INTO|UPDATE|DELETE\s+FROM)\s+inputs\b/i;
+const SQL_INPUTS_WRITE_RE = /\b(?:INSERT(?:\s+OR\s+\w+)?\s+INTO|REPLACE\s+INTO|UPDATE(?:\s+OR\s+\w+)?|DELETE\s+FROM)\s+(?:main\s*\.\s*)?["`\[]?inputs\b/i;
+const QUEUE_PATH_RE = /(?:^|[\\/])queues(?:[\\/]|$)/i;
 
 interface TrackedField {
   path: string;
@@ -764,6 +765,19 @@ function checkR5StaticStringNode(
   }
   if (SQL_INPUTS_WRITE_RE.test(text)) {
     recordFact('message-queue', n, text.trim(), 'sql:inputs');
+  }
+  if (fileHasWriteCall && QUEUE_PATH_RE.test(text)) {
+    // 只检查写调用的目标路径（含 join、模板和拼接），不把同文件的旧队列导入当成写入。
+    for (let path = n; path.parent && !ts.isStatement(path); path = path.parent) {
+      const call = path.parent;
+      if (!ts.isCallExpression(call) || call.arguments[0] !== path) continue;
+      const fn = call.expression;
+      const name = ts.isPropertyAccessExpression(fn) ? fn.name.text : ts.isIdentifier(fn) ? fn.text : '';
+      if (FILE_WRITE_CALLS.has(name)) {
+        recordFact('message-queue', call, call.getText(), 'file:queues/');
+        break;
+      }
+    }
   }
   if (fileHasWriteCall && text.includes('session-engines.json')) {
     recordFact('session-binding', n, text.trim(), 'file:session-engines.json', SESSION_ENGINES_ALLOWED);
