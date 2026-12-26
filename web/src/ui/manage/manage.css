@@ -25,7 +25,6 @@
 .cz-mg .cz-am-actions { flex: none; }
 .cz-mg-row-bar {
   display: flex; align-items: center; flex-wrap: wrap; gap: var(--sp-2);
-  padding: 0 10px 6px;
 }
 .cz-mg-reason { color: var(--text-3); font-size: var(--fs-2xs); }
 .cz-mg-notice {
