@@ -124,6 +124,7 @@ export function ManageDialog({
   const busyKeysRef = useRef<Set<string>>(new Set());
 
   const loginFlow = useLoginFlow(client);
+  const { cleanText } = loginFlow;
 
   // 忙碌提示只由登录忙碌状态本身清除：不论上一个操作是新增草稿还是直接重登，结束即自动消失，不误清其他提示
   useEffect(() => {
@@ -153,8 +154,23 @@ export function ManageDialog({
       appliedSnapshotSeqRef.current = seq;
       const first = !hasLoadedRef.current;
       hasLoadedRef.current = true;
-      setAccounts(nextAccounts);
-      setCapabilities(nextCaps);
+      setAccounts(nextAccounts.map(a => a.reloginProblem ? { ...a, reloginProblem: cleanText(a.reloginProblem) } : a));
+      setCapabilities(nextCaps.map(c => ({
+        ...c,
+        loginMethods: c.loginMethods.map(m => ({
+          ...m,
+          description: m.description && cleanText(m.description),
+          disabledReason: m.disabledReason && Object.fromEntries(
+            Object.entries(m.disabledReason).map(([mode, reason]) => [mode, cleanText(reason)]),
+          ),
+          fields: m.fields.map(f => ({
+            ...f,
+            hint: f.hint && cleanText(f.hint),
+            defaultValue: f.defaultValue && cleanText(f.defaultValue),
+            options: f.options?.map(o => ({ ...o, label: cleanText(o.label) })),
+          })),
+        })),
+      })));
       setEnv(nextEnv);
       setSnapshotState('ready');
       setSnapshotError(null);
@@ -177,7 +193,7 @@ export function ManageDialog({
       }
       return false;
     }
-  }, [client, initialAccount, initialKind]);
+  }, [client, initialAccount, initialKind, cleanText]);
 
   useEffect(() => {
     mountedRef.current = true;
@@ -315,7 +331,7 @@ export function ManageDialog({
     const singleVisible = single
       ? single.fields.filter((f) => f.name !== 'label')
       : [];
-    if (single && singleVisible.every((f) => !f.required)) {
+    if (single && !single.disabledReason?.relogin && singleVisible.every((f) => !f.required && f.defaultValue === undefined)) {
       if (loginFlow.busy) {
         setLoginBusyNotice(true);
         return;
