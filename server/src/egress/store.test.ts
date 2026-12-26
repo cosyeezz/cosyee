@@ -61,6 +61,60 @@ describe('TopologyStore', () => {
     expect(await store.readVmOn()).toBe(true);
   });
 
+  it('虚拟机策略：保留 on 字段，非法值回落默认，越界写入拒绝', async () => {
+    expect(await store.readVmPolicy()).toEqual({ idleMinutes: 10, resident: false });
+    await store.writeVmOn(false);
+    await store.writeVmPolicy({ idleMinutes: 30, resident: true });
+    expect(await store.readVmOn()).toBe(false);
+    expect(await store.readVmPolicy()).toEqual({ idleMinutes: 30, resident: true });
+    await store.writeVmOn(true);
+    expect(await store.readVmPolicy()).toEqual({ idleMinutes: 30, resident: true });
+    await writeFile(path.join(home, 'engine-vm.json'), '{"on":false,"idleMinutes":99999,"resident":1}');
+    expect(await store.readVmPolicy()).toEqual({ idleMinutes: 10, resident: false });
+    const bad = await faultOf(() => store.writeVmPolicy({ idleMinutes: 0, resident: false }));
+    expect(bad.code).toBe('INVALID_ARGUMENT');
+  });
+
+  it('复核返工 2：engine-vm.json 跨实例并发写开关与策略串行不丢字段、保留未知字段、损坏不抛错、前次失败不卡后续', async () => {
+    // 写入含未知字段的初始内容
+    await writeFile(path.join(home, 'engine-vm.json'), JSON.stringify({ on: true, customField: 'keep-me', extra: { n: 1 } }));
+
+    // 两个不同的 TopologyStore 实例并发交替写开关与策略
+    const storeA = new TopologyStore(home);
+    const storeB = new TopologyStore(home);
+    await Promise.all([
+      storeA.writeVmOn(false),
+      storeB.writeVmPolicy({ idleMinutes: 25, resident: true }),
+      storeA.writeVmOn(false),
+      storeB.writeVmPolicy({ idleMinutes: 40, resident: true }),
+    ]);
+
+    const raw = JSON.parse(await readFile(path.join(home, 'engine-vm.json'), 'utf8'));
+    expect(raw).toEqual({
+      on: false,
+      idleMinutes: 40,
+      resident: true,
+      customField: 'keep-me',
+      extra: { n: 1 },
+    });
+
+    // 文件损坏时读写均不抛错，回落默认值并可正常覆写
+    await writeFile(path.join(home, 'engine-vm.json'), '{broken json!!!');
+    expect(await storeA.readVmOn()).toBe(true);
+    expect(await storeB.readVmPolicy()).toEqual({ idleMinutes: 10, resident: false });
+    await storeB.writeVmPolicy({ idleMinutes: 15, resident: false });
+    expect(await storeA.readVmPolicy()).toEqual({ idleMinutes: 15, resident: false });
+
+    // 前一个写入失败（例如目录名被文件占住或非法参数）不得卡住后续写入
+    const blockedHome = path.join(home, 'not-a-dir');
+    await writeFile(blockedHome, 'file-blocking-mkdir');
+    const badStore = new TopologyStore(blockedHome);
+    await expect(badStore.writeVmOn(false)).rejects.toThrow();
+    await rm(blockedHome);
+    await expect(badStore.writeVmOn(false)).resolves.toBeUndefined();
+    expect(await badStore.readVmOn()).toBe(false);
+  });
+
   it('写入按版本递增并原子落盘，不残留锁和临时文件', async () => {
     const first = config({ version: 1 });
     await store.write(first);

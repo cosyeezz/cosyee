@@ -148,6 +148,7 @@ async function fakeVm(initial: FakeState = {}) {
     },
     spawn() { throw new Error('unused'); },
     async stop() {},
+    async drain() {},
     onState() { return () => {}; },
   };
   const events = () => read('events')?.split(/\r?\n/) ?? [];

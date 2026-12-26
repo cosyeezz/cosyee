@@ -29,6 +29,7 @@ function fakeVm(handler: (argv: readonly string[], input?: string | Uint8Array) 
     },
     spawn() { throw Error('unused'); },
     async stop() {},
+    async drain() {},
     onState() { return () => {}; },
   };
   return { ...vm, calls };

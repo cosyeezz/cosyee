@@ -855,8 +855,52 @@
   ],
   "R6": [
     {
+      "file": "server/src/accounts/adapters/agy.ts",
+      "reason": "等块 8a 第二段装配"
+    },
+    {
+      "file": "server/src/accounts/adapters/claude.ts",
+      "reason": "等块 8a 第二段装配"
+    },
+    {
+      "file": "server/src/accounts/adapters/codebuddy.ts",
+      "reason": "等块 8a 第二段装配"
+    },
+    {
+      "file": "server/src/accounts/adapters/codex.ts",
+      "reason": "等块 8a 第二段装配"
+    },
+    {
+      "file": "server/src/accounts/adapters/dsh.ts",
+      "reason": "等块 8a 第二段装配"
+    },
+    {
+      "file": "server/src/accounts/adapters/index.ts",
+      "reason": "等块 8a 第二段装配"
+    },
+    {
+      "file": "server/src/accounts/adapters/kiro.ts",
+      "reason": "等块 8a 第二段装配"
+    },
+    {
+      "file": "server/src/accounts/adapters/pi.ts",
+      "reason": "等块 8a 第二段装配"
+    },
+    {
+      "file": "server/src/accounts/facade.ts",
+      "reason": "等块 8a 第二段装配"
+    },
+    {
+      "file": "server/src/accounts/loginFlow.ts",
+      "reason": "等块 8a 第二段装配"
+    },
+    {
       "file": "server/src/accounts/route.ts",
-      "reason": "未接入骨架接口定义，随对应实现模块落地后清除"
+      "reason": "等块 8a 第二段装配"
+    },
+    {
+      "file": "server/src/accounts/types.ts",
+      "reason": "等块 8a 第二段装配"
     },
     {
       "file": "server/src/egress/entry/entry.ts",
@@ -924,10 +968,6 @@
     },
     {
       "file": "server/src/session/types.ts",
-      "reason": "未接入骨架接口定义，随对应实现模块落地后清除"
-    },
-    {
-      "file": "server/src/vm/lifecycle.ts",
       "reason": "未接入骨架接口定义，随对应实现模块落地后清除"
     },
     {

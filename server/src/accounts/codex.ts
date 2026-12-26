@@ -32,7 +32,8 @@ import {
   parseCodexRateLimits,
   readAuthJsonMeta,
 } from './codex-status.js';
-import { lstat, mkdirPrivate, AuthFileRollbackError, replaceAuthFiles, cleanupEmptyAccountDirs, safeRemoveAccountDir } from './fs.js';
+import { lstat, mkdirPrivate, AuthFileRollbackError, replaceAuthFiles, cleanupEmptyAccountDirs } from './fs.js';
+import { allocateStagingDir, cleanupStagingDirs, discardStagingDir, hasStagingMarker } from './loginStaging.js';
 import { DEFAULT_ID, stripAnsi } from './index.js';
 import {
   ResetProbeScheduler,
@@ -397,6 +398,13 @@ export class CodexAccounts implements CodexAccountSource {
     let active = current && fs.existsSync(current.dir) ? current.id : null;
     if (!active && !this.isDefaultVisible()) active = this.firstUsableAccount();
     if (active !== this.s.active) this.deps.store.accountDb.write([{ op: 'active', family: 'codex', id: active }]);
+    const activeLoginDirs = this.login ? new Set([pathKey(this.login.loginDir)]) : undefined;
+    cleanupStagingDirs({
+      roots: [this.accountsRootFn()],
+      family: 'codex',
+      db: this.deps.store.accountDb,
+      activeDirs: activeLoginDirs,
+    });
     this.cleanupOrphanDirs();
     // 恢复 Codex 订阅账号的重置探测开关
     const allIds = [...(this.isDefaultVisible() ? [DEFAULT_ID] : []), ...this.s.list.map((a) => a.id)];
@@ -422,6 +430,7 @@ export class CodexAccounts implements CodexAccountSource {
       const db = this.deps.store.accountDb;
       if (db.hasReservedId({ family: 'codex', id: name }) || db.hasReservedDir(full)) return false;
       if (this.login && pathKey(this.login.loginDir) === pathKey(full)) return false;
+      if (hasStagingMarker(full)) return false;
       return !hasCodexAuthFile(full);
     });
   }
@@ -1135,16 +1144,6 @@ export class CodexAccounts implements CodexAccountSource {
     return { dir, generation: row.generation, identityHash: row.identityHash, hiddenIdentity: row.hiddenIdentity };
   }
 
-  private allocTempDir(): string {
-    const root = this.accountsRootFn();
-    let id = newId();
-    const db = this.deps.store.accountDb;
-    while (db.hasReservedId({ family: 'codex', id }) || db.hasReservedDir(path.join(root, id)) || fs.existsSync(path.join(root, id))) id = newId();
-    const dir = path.join(root, id);
-    mkdirPrivate(dir);
-    return dir;
-  }
-
   private defaultAccountLabel(): string {
     const used = new Set(this.s.list.map((a) => a.label));
     for (let n = this.s.list.length + 2; ; n++) {
@@ -1182,7 +1181,7 @@ export class CodexAccounts implements CodexAccountSource {
       apiKey = k;
     }
 
-    const loginDir = this.allocTempDir();
+    const loginDir = allocateStagingDir({ root: this.accountsRootFn(), family: 'codex', db: this.deps.store.accountDb, mark: false }).dir;
     ensureCodexHome(loginDir);
 
     const state: AccountLogin = {
@@ -1230,7 +1229,7 @@ export class CodexAccounts implements CodexAccountSource {
       }
     } catch (e) {
       job.use?.release();
-      void this.discardDir(loginDir);
+      void discardStagingDir({ dir: loginDir, root: this.accountsRootFn(), family: 'codex', db: () => this.deps.store.accountDb });
       if (e instanceof HttpError) throw e;
       throw new HttpError(500, '无法启动 Codex 登录进程');
     }
@@ -1434,10 +1433,10 @@ export class CodexAccounts implements CodexAccountSource {
             clearTimeout(job.cancelTimer);
             job.cancelTimer = null;
           }
-          void this.discardDir(job.loginDir);
+          void discardStagingDir({ dir: job.loginDir, root: this.accountsRootFn(), family: 'codex', db: () => this.deps.store.accountDb });
         });
       } else {
-        void this.discardDir(job.loginDir);
+        void discardStagingDir({ dir: job.loginDir, root: this.accountsRootFn(), family: 'codex', db: () => this.deps.store.accountDb });
       }
     };
 
@@ -1524,7 +1523,7 @@ export class CodexAccounts implements CodexAccountSource {
       }
       this.cache.delete(id);
       this.lastTests.delete(id);
-      void this.discardDir(job.loginDir);
+      void discardStagingDir({ dir: job.loginDir, root: this.accountsRootFn(), family: 'codex', db: () => this.deps.store.accountDb });
       job.use?.release();
       st.status = 'done';
       st.error = null;
@@ -1554,13 +1553,6 @@ export class CodexAccounts implements CodexAccountSource {
     st.status = 'done';
     st.error = null;
     this.notify();
-  }
-
-  private async discardDir(dir: string): Promise<void> {
-    try {
-      if (this.deps.store.accountDb.hasReservedDir(dir)) return;
-      await safeRemoveAccountDir(dir, this.accountsRootFn());
-    } catch { /* 下次启动超过 1 小时会被清理 */ }
   }
 
   // ───────────── 连通性测试与重置探测 ─────────────
