@@ -38,7 +38,6 @@ import { DEFAULT_ID, stripAnsi } from './index.js';
 import {
   ResetProbeScheduler,
   TEST_TIMEOUT_MS,
-  cleanupCodexSessionFile,
   codexQuotaToSnapshot,
   readResetProbeEnabled,
   toLastTest,
@@ -95,7 +94,7 @@ export interface CodexAccountsDeps {
   /** 测试替换：进程环境基底 */
   baseEnv?: NodeJS.ProcessEnv;
   /** 测试替换：执行一次性连通性测试 */
-  runTest?: (o: { execPath: string; account: CodexAccountRef; isSubscription: boolean; signal: AbortSignal }) => Promise<AccountTestResult & { quota?: CodexQuota | null; threadId?: string }>;
+  runTest?: (o: { execPath: string; account: CodexAccountRef; isSubscription: boolean; signal: AbortSignal }) => Promise<AccountTestResult & { quota?: CodexQuota | null }>;
   /** 测试替换：连通性测试超时 */
   testTimeoutMs?: number;
   /** 测试替换：重置探测调度定时器 */
@@ -1664,7 +1663,6 @@ export class CodexAccounts implements CodexAccountSource {
     try {
       const res = await this.deps.runTest({ execPath, account: acc, isSubscription: isSub, signal: ac.signal });
       if (!current() || ac.signal.aborted) throw new HttpError(409, '测试已失效');
-      if (res.threadId && acc.dir) cleanupCodexSessionFile(acc.dir, res.threadId);
       let freshQuota: CodexQuota | null = res.quota ?? null;
       if (res.quota) {
         const row = isSub && this.available(acc.id, generation);
@@ -1688,8 +1686,7 @@ export class CodexAccounts implements CodexAccountSource {
           }
         } catch { /* ignore */ }
       }
-      const { threadId: _t, ...out } = res;
-      return { ...out, ...(freshQuota !== null ? { quota: freshQuota } : {}) };
+      return { ...res, ...(freshQuota !== null ? { quota: freshQuota } : {}) };
     } catch {
       return {
         ok: false,

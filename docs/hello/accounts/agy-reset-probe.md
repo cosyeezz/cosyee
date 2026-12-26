@@ -24,9 +24,9 @@ paths:
   - **各类型测试路径与最便宜模型规则**：六家账号连通性测试统一经 `runAccountTest`（`server/src/engine/host/oneshotRunner.ts:753`）走新引擎一次性无工具会话执行（本机与虚拟机按 `namespaceOf` 分流，工具权限请求一律拒绝）：
     - **Antigravity（`AgyAccounts.testAccount`）**：`pickAgyTestModel` 取非 orchestrator Gemini 组 `findPrice` 最小 + 最低强度，退回 `gemini-4-hydrogen-low` / `currentModelId`；测试经 `runTest` 委托新引擎，成功后由 `readTestQuota` 回读额度并写入快照。`safeCleanupProbeSession` 只清理独立状态探测（`readStatus`）自己建的会话，不处理连通性测试。
     - **Claude 订阅 / API Key / Kiro / CodeBuddy 主代理（`Accounts.testAccount`）**：`pickClaudeTestModel` 有映射时按目标模型 `findPrice` 取最小，查不到退回映射 `haiku` 别名 / 首个映射模型 / 默认；无映射按 `fetchCliModels` + `findPrice` 取最小（订阅退回 `haiku`）。
-    - **Codex 订阅 / API Key（`CodexAccounts.testAccount`）**：`pickCodexTestModel` 按模型目录 + `findPrice` 最小 + 最低 reasoning effort；订阅测完经 `dual.local.codexRateLimits` 回读额度；`cleanupCodexSessionFile` 删 `$CODEX_HOME/sessions/**/rollout-*<threadId>*.jsonl`。
-    - **CodeBuddy（`CodeBuddyAccounts.testAccount`）**：`pickCodeBuddyTestModel` 按 `credits` 倍率取最小（免费 0 优先，不走 `findPrice`）+ 最低 effort，保留 `usage.quota` 观测回写（代次不符或缺失不更新当前额度）；`cleanupCodeBuddySessionFile` 删 `.codebuddy/projects/<proj>/<sid>.jsonl`。
-    - **DeepSeek（`DshAccounts.testAccount`）**：`pickDshTestModel` 按 `dshModelList` + `findPrice`（如 `deepseek-flash`）+ 最低 effort；`cleanupDshSessionFile` 删 `$DSH_HOME/sessions/` 中本次会话文件。
+    - **Codex 订阅 / API Key（`CodexAccounts.testAccount`）**：`pickCodexTestModel` 按模型目录 + `findPrice` 最小 + 最低 reasoning effort；订阅测完经 `dual.local.codexRateLimits` 回读额度；一次性测试由引擎发 `thread/start(ephemeral: true)`，不持久化 rollout，管理器不扫描会话目录。
+    - **CodeBuddy（`CodeBuddyAccounts.testAccount`）**：`pickCodeBuddyTestModel` 按 `credits` 倍率取最小（免费 0 优先，不走 `findPrice`）+ 最低 effort，保留 `usage.quota` 观测回写（代次不符或缺失不更新当前额度）；只有注入的测试实现返回会话编号，`cleanupCodeBuddySessionFile` 才能删 `.codebuddy/projects/<proj>/<sid>.jsonl`。
+    - **DeepSeek（`DshAccounts.testAccount`）**：`pickDshTestModel` 按 `dshModelList` + `findPrice`（如 `deepseek-flash`）+ 最低 effort；只有注入的测试实现返回会话编号，`cleanupDshSessionFile` 才能删 `$DSH_HOME/sessions/` 中本次会话文件。
     - **Pi（`PiAccounts.testAccount`）**：`pickPiTestModel` 按 `parsePiModels` + `findPrice` 取最小，无价格退回 `currentModelId`。
     - 所有会话文件清理前经 `isPathInsideDir` + `realpathSync` 严格校验路径在账号目录内，拒绝 `..` 逃逸与符号链接。
 - **通用窗口重置探测调度器（`ResetProbeScheduler`）**：
