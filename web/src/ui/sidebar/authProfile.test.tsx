@@ -23,7 +23,7 @@ import {
   type AccountAuthDetail,
   type AccountAuthKind,
 } from './authProfile';
-import { managerRowOf, managerSection, rowAct } from './managerTestUtils';
+vi.mock('../../core/manageClient', async () => ({ createManageClient: (await import('../../dev/manage/mock')).createMockManageClient }));
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -253,7 +253,7 @@ describe('authProfile 单元逻辑', () => {
 });
 
 describe('AccountMenu 授权身份上下文接线', () => {
-  it('从保险箱发起授权 -> 切目标沿用 profile -> 一键授权成功后记住绑定 -> 重登预选', async () => {
+  it('从保险箱发起授权 -> 切目标沿用 profile -> 一键授权成功后记住绑定 -> 打开统一管理', async () => {
     vi.useFakeTimers();
     let pollCount = 0;
     const codexList: CodexAccountEntry[] = [];
@@ -338,36 +338,9 @@ describe('AccountMenu 授权身份上下文接线', () => {
       await flush();
       click(findButton('管理账号')!);
       await flush();
-      const row = managerRowOf('Codex', '工作 Codex')!;
-      const reloginBtn = Array.from(row.querySelectorAll<HTMLButtonElement>('button')).find((b) => b.textContent?.includes('重新登录'));
-      if (reloginBtn) {
-        click(reloginBtn);
-        await flush();
-      } else {
-        await rowAct(row, '重新登录');
-        await flush();
-      }
-
-      // 开始重新登录，点击一键授权验证预选的身份仍是 work
-      pollCount = 0;
-      const reloginWaiting: AccountLogin = {
-        loginId: 'l-codex-relogin',
-        status: 'waiting',
-        method: 'chatgpt',
-        url: 'https://auth.openai.com/authorize?state=2',
-        accountId: 'cx-new',
-        error: null,
-      };
-      current = reloginWaiting;
-
-      click(findButton('打开浏览器登录')!);
-      await flush();
-      openedLinks.length = 0;
-      click(findButton('一键授权')!);
-      await flush();
-      expect(openedLinks).toEqual([{ url: reloginWaiting.url, profile: 'work' }]);
+      expect(document.querySelector('.cz-mg-tabs')).not.toBeNull();
+      expect(getAccountAuthProfile('codex', 'cx-new')).toBe('work');
       expect(mock.urls().filter(url => url === '/api/accounts/snapshot')).toHaveLength(1);
-      expect(mock.urls().filter(url => url === '/api/codex-accounts/login?accountDelta=1')).toHaveLength(2);
       expect(mock.urls()).not.toContain('/api/codex-accounts');
     } finally {
       window.removeEventListener(BROWSER_OPEN_EVENT, onBrowserOpen);

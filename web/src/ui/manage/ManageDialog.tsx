@@ -83,6 +83,7 @@ export interface ManageDialogProps {
   onClose: () => void;
   initialTab?: ManageTab;
   initialKind?: AccountKind;
+  install?: boolean;
   /** 打开时直接展开这个账号的线路 */
   initialAccount?: string;
   /** 打开时直接接回某个进行中的登录流程 */
@@ -95,6 +96,7 @@ export function ManageDialog({
   onClose,
   initialTab = 'accounts',
   initialKind,
+  install,
   initialAccount,
   initialFlowId,
 }: ManageDialogProps) {
@@ -176,8 +178,9 @@ export function ManageDialog({
       setSnapshotState('ready');
       setSnapshotError(null);
       // 只在首次读到列表时定位，之后的刷新不得把用户切走的类型拉回来
-      if (first && initialAccount && !initialKind) {
-        const hit = nextAccounts.find((a) => a.id === initialAccount);
+      if (first && initialAccount) {
+        const hit = nextAccounts.find(a => a.id === initialAccount && (!initialKind || a.kind === initialKind
+          || (initialKind === 'claude' && (a.kind === 'api' || a.kind === 'kiro'))));
         if (hit) setKind(hit.kind);
       }
       return true;
@@ -587,6 +590,7 @@ export function ManageDialog({
             {tab === 'accounts' && (
               <AccountsPage
                 client={client}
+                install={install && (kind === initialKind || kind === 'api' && initialKind === 'claude')}
                 reload={() => void loadSnapshot()}
                 accounts={accounts}
                 capabilitiesMap={capabilitiesMap}

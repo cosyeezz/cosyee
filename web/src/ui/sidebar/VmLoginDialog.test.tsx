@@ -4,7 +4,7 @@ import { act, type ReactElement } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import type { AccountLogin, KiroLoginStatus } from '@cosyee/shared';
 import { api, ApiError } from '../../core/api';
-import { NETWORK_OPEN_EVENT, type NetworkOpenDetail } from '../network/open';
+import { MANAGE_OPEN_EVENT, type ManageTarget } from '../manage/open';
 import { AgyAccountDialog } from './AgyAccountDialog';
 import { KiroAccountDialog } from './KiroAccountDialog';
 
@@ -18,8 +18,8 @@ const kiroVm: KiroLoginStatus = { login: null, enabled: true, installed: true, j
 
 let root: Root;
 let host: HTMLElement;
-let opened: NetworkOpenDetail[];
-const onOpen = (e: Event) => { opened.push((e as CustomEvent<NetworkOpenDetail>).detail); };
+let opened: ManageTarget[];
+const onOpen = (e: Event) => { opened.push((e as CustomEvent<ManageTarget>).detail); };
 const flush = async () => { for (let i = 0; i < 6; i++) await act(async () => { await Promise.resolve(); }); };
 const show = async (el: ReactElement) => { act(() => root.render(el)); await flush(); };
 const dialog = () => document.querySelector<HTMLElement>('[role="dialog"]')!;
@@ -33,13 +33,13 @@ const click = async (text: string) => {
 
 beforeEach(() => {
   opened = [];
-  window.addEventListener(NETWORK_OPEN_EVENT, onOpen);
+  window.addEventListener(MANAGE_OPEN_EVENT, onOpen);
   host = document.body.appendChild(document.createElement('div'));
   root = createRoot(host);
 });
 afterEach(() => {
   act(() => root.unmount());
-  window.removeEventListener(NETWORK_OPEN_EVENT, onOpen);
+  window.removeEventListener(MANAGE_OPEN_EVENT, onOpen);
   document.body.innerHTML = '';
   vi.restoreAllMocks();
 });
@@ -89,7 +89,7 @@ describe('添加虚拟机账号', () => {
       await c.begin();
       await click('去选择网络');
       await act(async () => { await new Promise(r => setTimeout(r, 400)); });
-      expect(opened).toEqual([{ member: `account:${c.type}:new1` }]);
+      expect(opened).toEqual([{ initialTab: 'accounts', initialKind: c.type === 'kirocli' ? 'kiro' : c.type, initialAccount: 'new1' }]);
     });
   }
 });

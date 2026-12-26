@@ -2,9 +2,9 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
-import { topologyMemberKey, type SetupNeed, type StopInfo } from '@cosyee/shared';
-import { NETWORK_OPEN_EVENT } from '../network/open';
-import { ACCOUNTS_OPEN_EVENT, PLACEMENT_OPEN_EVENT } from '../setup/open';
+import type { SetupNeed, StopInfo } from '@cosyee/shared';
+import { MANAGE_OPEN_EVENT } from '../manage/open';
+import { PLACEMENT_OPEN_EVENT } from '../setup/open';
 import { StopNotice, type StopNoticeProps } from './StopNotice';
 import { openSelect, pickSelect, selectValue } from '../kit/selectTestUtils';
 
@@ -46,16 +46,16 @@ describe('StopNotice', () => {
   it('带 setup 时按缺的那一项给唯一主按钮，点击跳到对应位置；不看原因文字', async () => {
     const seen: [string, unknown][] = [];
     const on = (e: Event) => void seen.push([e.type, (e as CustomEvent).detail]);
-    const events = [NETWORK_OPEN_EVENT, ACCOUNTS_OPEN_EVENT, PLACEMENT_OPEN_EVENT];
+    const events = [MANAGE_OPEN_EVENT, PLACEMENT_OPEN_EVENT];
     for (const type of events) window.addEventListener(type, on);
-    const member = topologyMemberKey({ kind: 'account', type: 'codex', accountId: 'x1' });
+    const target = { initialTab: 'accounts', initialKind: 'codex', initialAccount: 'x1' };
     const cases: [SetupNeed, string, string, unknown][] = [
       ['engine', '查看运行位置', PLACEMENT_OPEN_EVENT, null],
-      ['account', '管理账号', ACCOUNTS_OPEN_EVENT, { type: 'codex', accountId: 'x1' }],
-      ['login', '去登录', ACCOUNTS_OPEN_EVENT, { type: 'codex', accountId: 'x1' }],
-      ['network', '去选择网络', NETWORK_OPEN_EVENT, { member }],
-      ['vm', '查看虚拟机', NETWORK_OPEN_EVENT, { member }],
-      ['install', '去安装', ACCOUNTS_OPEN_EVENT, { type: 'codex', accountId: 'x1', install: true }],
+      ['account', '管理账号', MANAGE_OPEN_EVENT, target],
+      ['login', '去登录', MANAGE_OPEN_EVENT, target],
+      ['network', '去选择网络', MANAGE_OPEN_EVENT, target],
+      ['vm', '查看虚拟机', MANAGE_OPEN_EVENT, { initialTab: 'vm' }],
+      ['install', '去安装', MANAGE_OPEN_EVENT, { ...target, install: true }],
     ];
     const onChooseNetwork = vi.fn();
     try {

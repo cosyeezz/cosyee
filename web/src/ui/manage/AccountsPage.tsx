@@ -14,6 +14,7 @@ import {
 import { BrandIcon } from '../icons/BrandIcon';
 import { Icon } from '../icons/Icon';
 import { Button } from '../kit';
+import { CliInstall, CLI_OF, KiroEngines } from './CliInstall';
 import { AccountRow, type RemovalCheck, type RowMenuItem, type RowSummary } from '../sidebar/AccountManagerRow';
 import { AccountTools } from './AccountTools';
 import { QuotaLines, tightestWindow, windowTone, remainingOf, type QuotaWindow } from '../sidebar/AccountQuota';
@@ -121,6 +122,7 @@ function AccountRoute({
 }
 
 export interface AccountsPageProps {
+  install?: boolean;
   accounts: readonly ManagedAccountView[];
   capabilitiesMap: Readonly<Partial<Record<AccountKind, AccountCapabilities>>>;
   flows: readonly LoginFlowSummary[];
@@ -163,7 +165,7 @@ export interface AccountsPageProps {
 }
 
 export function AccountsPage({
-  client, reload, accounts,
+  client, reload, accounts, install,
   capabilitiesMap,
   flows,
   openFlowId,
@@ -222,6 +224,12 @@ export function AccountsPage({
 
   const list = accounts.filter((a) => a.kind === kind && !a.movedTo);
   const kindCap = capabilitiesMap[kind];
+  useEffect(() => {
+    if (!mapId || snapshotState !== 'ready') return;
+    const route = document.getElementById(`cz-mg-route-${mapId}`);
+    route?.closest('[data-row]')?.querySelector<HTMLElement>('.cz-mg-net')?.focus({ preventScroll: true });
+    route?.scrollIntoView?.({ block: 'nearest' });
+  }, [mapId, kind, snapshotState]);
   const pendingFlows = flows.filter((f) => f.kind === kind && f.flowId !== openFlowId && isFlowActive(f.status));
 
   const openRemove = (accountId: string) => {
@@ -424,6 +432,15 @@ export function AccountsPage({
             sub: meta?.note,
             tag: meta?.row && 'apiTag' in meta.row ? meta.row.apiTag ?? undefined : undefined,
             detail: detailNode,
+            route: routeBar,
+            below: showMap && <AccountRoute
+              account={account}
+              accounts={accounts}
+              env={env}
+              getMeta={getMeta}
+              onPick={(r) => onChangeRoute(account, r)}
+              onAddNode={() => onAddNode(account)}
+            />,
             menu,
             problem,
             remove: {
@@ -449,17 +466,6 @@ export function AccountsPage({
             setRemovalCheck(null);
           }}
         />
-        {routeBar}
-        {showMap && (
-          <AccountRoute
-            account={account}
-            accounts={accounts}
-            env={env}
-            getMeta={getMeta}
-            onPick={(r) => onChangeRoute(account, r)}
-            onAddNode={() => onAddNode(account)}
-          />
-        )}
       </div>
     );
   };
@@ -478,7 +484,7 @@ export function AccountsPage({
               className={`cz-am-nav__item${k.kind === kind ? ' is-on' : ''}`}
               aria-selected={k.kind === kind}
               aria-controls="cz-mg-accounts"
-              onClick={() => onKind(k.kind)}
+              onClick={() => { if (k.kind !== kind) onMap(null); onKind(k.kind); }}
             >
               <BrandIcon kind={k.kind} size={14} />
               <span className="cz-am-nav__name">{k.title}</span>
@@ -528,6 +534,7 @@ export function AccountsPage({
             )}
           </div>
         )}
+        {kind === 'kiro' ? <KiroEngines inspectNow={install} /> : install && <CliInstall key={kind} {...CLI_OF[kind]} />}
         {kindCap && !kindCap.places.includes('vm') && kindCap.vmUnavailableReason && (
           <p className="cz-mg-note">{kindCap.vmUnavailableReason}</p>
         )}

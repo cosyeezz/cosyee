@@ -22,6 +22,9 @@ import {
 import { sanitizeErrorText } from './useLoginFlow';
 import { kindTitle } from './logic';
 import { ManageDialog } from './ManageDialog';
+import { HubShell } from '../hub/HubShell';
+import { MANAGE_OPEN_EVENT, openManage } from './open';
+import { openNetworkPanel } from '../network/open';
 import type { ManageTab } from './types';
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
@@ -144,6 +147,36 @@ async function mountDialog(
   );
   return client;
 }
+
+describe('统一管理入口', () => {
+  it('管家入口可选，打开账号页，关闭后回到设置按钮', async () => {
+    const label = '管理账号、代理节点和虚拟机';
+    await renderNode(<HubShell showModeSwitch={false} />);
+    expect(document.querySelector(`[aria-label="${label}"]`)).toBeNull();
+    const shell = <HubShell showModeSwitch={false} onOpenSettings={() => openManage()} />;
+    await renderNode(shell);
+    const trigger = findButton(label);
+    trigger.focus();
+    const opened = vi.fn();
+    window.addEventListener(MANAGE_OPEN_EVENT, opened, { once: true });
+    await clickButton(label);
+    const target = opened.mock.calls[0][0].detail;
+    expect(target).toEqual({ initialTab: 'accounts' });
+    const close = vi.fn();
+    await renderNode(<>{shell}<ManageDialog {...target} client={createMockManageClient()} onClose={close} /></>);
+    expect(document.getElementById('cz-mg-accounts')).not.toBeNull();
+    await clickButton('关闭');
+    expect(close).toHaveBeenCalledOnce();
+    expect(document.activeElement).toBe(trigger);
+  });
+
+  it('没有指定账号的选择网络入口打开代理节点页', () => {
+    const opened = vi.fn();
+    window.addEventListener(MANAGE_OPEN_EVENT, opened, { once: true });
+    openNetworkPanel();
+    expect(opened.mock.calls[0][0].detail).toEqual({ initialTab: 'nodes' });
+  });
+});
 
 describe('全部 10 种登录流程状态', () => {
   it('need-vm：展示管理员确认说明，点安装后进入 installing', async () => {

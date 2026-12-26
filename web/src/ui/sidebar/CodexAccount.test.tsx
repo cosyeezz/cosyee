@@ -10,6 +10,7 @@ import { CardQuota, CodexQuotaView, codexWindows } from './AccountQuota';
 import { AddTargetSeg } from './AddTargetSeg';
 import { codexPlan, codexSubtitle, codexTitle, planChip } from './accountParts';
 import { managerRowOf, managerSection, menuLabelsOf, rowAct } from './managerTestUtils';
+vi.mock('../../core/manageClient', async () => ({ createManageClient: (await import('../../dev/manage/mock')).createMockManageClient }));
 import { menuFetch } from './accountMenuFixture';
 
 
@@ -170,7 +171,7 @@ describe('AccountMenu & AccountManager · Codex 分组', () => {
     vi.stubGlobal('fetch', vi.fn(menuFetch(() => routes, calls)));
   });
 
-  it('弹层只读展示 Codex 分组（没登录的标「需要登录」）；管理面板支持切换、去重与打开登录弹窗', async () => {
+  it('弹层只读展示 Codex 分组（没登录的标「需要登录」）；统一管理可切换到 Codex', async () => {
     mount(<AccountMenu account={{ name: 'cosyeey', plan: 'Pro' }} remote />);
     click(document.querySelector('[aria-label="账户菜单"]')!);
     await flush();
@@ -189,22 +190,8 @@ describe('AccountMenu & AccountManager · Codex 分组', () => {
 
     const sec = managerSection('Codex')!;
     expect(sec).toBeTruthy();
-    expect(sec.textContent).toContain('工作 Codex');
-    expect(sec.textContent).toContain('已登出');
+    expect(sec.querySelector('[data-row="acc-codex-1"]')).not.toBeNull();
+    expect(document.querySelector('.cz-mg-tabs')?.textContent).toContain('代理节点');
     expect(calls.map(c => c.url)).toEqual(['/api/vault/status', '/api/accounts/snapshot']);
-
-    // 切换工作 Codex
-    await rowAct(managerRowOf('Codex', '工作 Codex')!, '切换');
-    expect(calls.some((c) => c.method === 'POST' && c.url === '/api/codex-accounts/switch' && (c.body as { id: string }).id === 'cx-2')).toBe(true);
-    expect(await menuLabelsOf(managerRowOf('Codex', '工作 Codex')!)).not.toContain('切换');
-    expect(calls.map(c => c.url)).toEqual(['/api/vault/status', '/api/accounts/snapshot', '/api/codex-accounts/switch']);
-
-    // 点「登录 Codex」打开 CodexAccountDialog，且 remote=true 默认设备码
-    click([...sec.querySelectorAll('button')].find((b) => b.textContent?.includes('登录 Codex'))!);
-    await flush();
-    const dlg = document.querySelector<HTMLElement>('[role="dialog"][aria-label="添加 Codex 账号"]')!;
-    expect(dlg).toBeTruthy();
-    expect(dlg.querySelector('[data-method="deviceAuth"]')?.getAttribute('aria-checked')).toBe('true');
-    expect(calls.filter(c => c.url === '/api/accounts/current-login?family=codex')).toHaveLength(1);
   });
 });

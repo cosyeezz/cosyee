@@ -88,6 +88,10 @@ export interface RowModel {
   editing?: ReactNode;
   /** 类型标签（API 分组用） */
   tag?: string | null;
+  /** 名字旁的网络标签（统一配置页用） */
+  route?: ReactNode;
+  /** 行下方的附加内容，不随详情收起（统一配置页的线路图） */
+  below?: ReactNode;
 }
 
 export const NO_QUOTA_TITLE = '这个账号没有额度数据，不能在额度面板显示';
@@ -341,6 +345,7 @@ export function AccountRow({ model: m, open, onToggle, removing, removeUsage, on
               {planText && <span className="cz-am-plan" title={m.plan ?? undefined}>{planText}</span>}
               {m.active && <Badge variant="accent">当前</Badge>}
               {m.tag && <Badge title="类型：用于账号分组和共享模型映射">{m.tag}</Badge>}
+              {m.route}
               {m.badges.filter((b) => !m.disabled || b.tone === 'danger').map((b) => (
                 <Badge key={b.text} variant={b.tone === 'delegate' ? 'accent' : b.tone === 'danger' ? 'danger' : 'neutral'} data-tone={b.tone} title={b.title}>{b.text}</Badge>
               ))}
@@ -391,6 +396,7 @@ export function AccountRow({ model: m, open, onToggle, removing, removeUsage, on
           {m.detail}
         </div>
       )}
+      {m.below}
     </div>
   );
 }

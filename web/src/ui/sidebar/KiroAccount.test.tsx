@@ -7,6 +7,7 @@ import { AccountMenu, accountPage } from './AccountMenu';
 import { AddKindSeg, type AddKind } from './ApiAccountDialog';
 import { KiroAccountDialog } from './KiroAccountDialog';
 import { managerRowOf, managerSection, menuLabelsOf, rowAct } from './managerTestUtils';
+vi.mock('../../core/manageClient', async () => ({ createManageClient: (await import('../../dev/manage/mock')).createMockManageClient }));
 
 
 /** 路由表不区分 refresh=1 / cached=1 / turn=1：找不到精确匹配时去掉这几个参数再找 */
@@ -679,134 +680,12 @@ describe('AccountMenu Kiro 集成', () => {
       expect(pickOf('Kiro 异常')!.textContent).not.toContain('额度用完');
       expect(document.querySelector('.cz-kiro-eng')).toBeNull();
 
-      click(btnIn(document.querySelector('.cz-acct-menu'), '管理账号')!);
-      await flush();
-      // Kiro 主号（详情默认展开）：used / limit 与重置时间、没有订阅日期、菜单里是「重新登录」而不是「编辑」
-      const ok = cardOf('Kiro 主号')!;
-      expect(ok.querySelector('.cz-am-row__head')?.getAttribute('aria-expanded')).toBe('true');
-      expect(ok.textContent).toContain('已用120 / 500');
-      expect(ok.textContent).toContain('2小时后重置');
-      expect(ok.textContent).not.toContain('订阅约');
-      const okMenu = await menuLabelsOf(ok);
-      expect(okMenu).toContain('重新登录');
-      expect(okMenu).not.toContain('编辑');
-
-      // Kiro 异常（详情默认展开）：额度用完的红色标签与额度读取失败
-      const bad = cardOf('Kiro 异常')!;
-      expect(bad.querySelector('.ui-badge--danger')?.textContent).toBe('额度用完');
-      expect(ok.querySelector('.ui-badge--danger')).toBeNull();
-      expect(bad.querySelector('.cz-am-row__head')?.getAttribute('aria-expanded')).toBe('true');
-      expect(bad.textContent).toContain('额度读取失败');
-
-      // kiro.rs 一行（API 组标题下）：版本、运行中、可用账号数（不足时标黄），没有检查更新 / 更新按钮
-      await inspectEngines();
-      const eng = managerSection('Kiro')!.querySelector('.cz-am-engines .cz-kiro-eng')!;
-      expect(eng.textContent).toContain('kiro.rs');
-      expect(eng.textContent).toContain('运行中 · 1/2 账号可用');
-      expect(eng.querySelector('.cz-kiro-eng__step.is-warn')).not.toBeNull();
-      expect(eng.querySelectorAll('button').length).toBe(0);
-
-      // 菜单里的「重新登录」打开 KiroAccountDialog，叠在面板上
-      await rowAct(cardOf('Kiro 主号')!, '重新登录');
-      expect(topDlg()?.textContent).toContain('重新登录 Kiro：Kiro 主号');
-      expect(topDlg()?.textContent).toContain('AWS Builder ID');
-      expect(requests().slice(2)).toEqual([scopeKiro, loginOnly]);
-      expect(manager()).not.toBeNull();
     } finally {
       vi.useRealTimers();
     }
   });
 
-  it('管理面板：Kiro 卡片「模型映射」打开映射表，下拉来自 kiro.rs，保存为自定义，可恢复自动', async () => {
-    const auto = { alias: { opus: { id: 'claude-opus-5-5' } } };
-    let custom = false;
-    const kiroAcc = () => acctEntry({
-      id: 'k1', label: 'Kiro 主号', name: 'Kiro 主号', plan: null, loggedIn: true, active: false, isDefault: false,
-      kiro: { method: 'builderId', proxy: 'ready', error: null, credential: 'ok', models: auto, ...(custom ? { modelsCustom: true } : {}) },
-      modelMap: { custom, autoUpdates: true, source: 'kiro' },
-    });
-    routes = {
-      'GET /api/accounts': () => ({ body: { list: [acctEntry({}), kiroAcc()], login: null } satisfies AccountList }),
-      'GET /api/accounts/model-map?account=k1': () => ({ body: { source: { label: 'kiro.rs', autoUpdates: true }, models: ['claude-opus-5-5', 'claude-sonnet-5-5'] } }),
-      'POST /api/accounts/model-map': (b) => {
-        custom = (b as { models: unknown }).models !== null;
-        return { body: { ok: true } };
-      },
-    };
-    await openManager();
-    click(btnIn(document.querySelector('.cz-acct-menu'), '管理账号')!);
-    await flush();
-    await rowAct(cardOf('Kiro 主号')!, '模型映射');
-
-    const dlg = topDlg()!;
-    expect(dlg.getAttribute('aria-label')).toBe('模型映射：Kiro 主号');
-    expect(dlg.textContent).toContain('当前是自动映射');
-    expect(calls.some(c => c.url.includes('model-map'))).toBe(false);
-    expect([...dlg.querySelectorAll('input')].some(input => input.value === 'claude-opus-5-5')).toBe(true);
-    click(btnIn(dlg, '获取模型列表')!);
-    await flush();
-    expect(calls.filter(c => c.url === '/api/accounts/model-map?account=k1')).toHaveLength(1);
-    expect(dlg.textContent).toContain('从 kiro.rs 拉到 2 个模型');
-    expect(btnIn(dlg, '恢复自动')).toBeUndefined();
-    click(btnIn(dlg, '保存修改')!);
-    await flush();
-    expect(calls.find((c) => c.method === 'POST')?.body).toEqual({ account: 'k1', models: auto });
-
-    await flush();
-    await rowAct(cardOf('Kiro 主号')!, '模型映射');
-    expect(topDlg()!.textContent).toContain('当前是自定义映射');
-    click(btnIn(topDlg(), '恢复自动')!);
-    await flush();
-    expect(calls.filter((c) => c.method === 'POST').at(-1)?.body).toEqual({ account: 'k1', models: null });
-  });
-
-  it('管理面板：CodeBuddy 主会话账号同样有「模型映射」按钮，打开同一个对话框（默认映射、恢复默认）', async () => {
-    const dflt = { alias: { opus: { id: 'glm-5.2' } }, fallback: 'glm-5.2' };
-    let custom = false;
-    const cbAcc = () => acctEntry({
-      id: 'cb1', label: 'CB 主号', name: 'CB 主号', plan: 'CodeBuddy', loggedIn: true, active: false, isDefault: false,
-      api: { baseUrl: 'http://127.0.0.1:1/codebuddy', authType: 'apiKey', keyHint: '', models: dflt },
-      codebuddy: { accountId: 'x1', loggedIn: true },
-      modelMap: { custom, autoUpdates: false, source: 'codebuddy' },
-    });
-    routes = {
-      'GET /api/accounts': () => ({ body: { list: [acctEntry({}), cbAcc()], login: null } satisfies AccountList }),
-      'GET /api/accounts/model-map?account=cb1': () => ({ body: { source: { label: 'CodeBuddy 网关', autoUpdates: false }, models: ['glm-5.2', 'kimi-k2'] } }),
-      'POST /api/accounts/model-map': (b) => {
-        custom = (b as { models: unknown }).models !== null;
-        return { body: { ok: true } };
-      },
-    };
-    await openManager();
-    click(btnIn(document.querySelector('.cz-acct-menu'), '管理账号')!);
-    await flush();
-    const cbMenu = await menuLabelsOf(managerRowOf('API', 'CB 主号')!);
-    expect(cbMenu).not.toContain('编辑');
-    expect(cbMenu).toContain('模型映射');
-    await rowAct(managerRowOf('API', 'CB 主号')!, '模型映射');
-
-    const dlg = topDlg()!;
-    expect(dlg.getAttribute('aria-label')).toBe('模型映射：CB 主号');
-    expect(dlg.textContent).toContain('当前是默认映射');
-    expect(calls.some(c => c.url.includes('model-map'))).toBe(false);
-    click(btnIn(dlg, '获取模型列表')!);
-    await flush();
-    expect(calls.filter(c => c.url === '/api/accounts/model-map?account=cb1')).toHaveLength(1);
-    expect(dlg.textContent).toContain('从 CodeBuddy 网关 拉到 2 个模型');
-    expect(btnIn(dlg, '恢复默认')).toBeUndefined();
-    click(btnIn(dlg, '保存修改')!);
-    await flush();
-    expect(calls.find((c) => c.method === 'POST')?.body).toEqual({ account: 'cb1', models: dflt });
-
-    await flush();
-    await rowAct(managerRowOf('API', 'CB 主号')!, '模型映射');
-    expect(topDlg()!.textContent).toContain('当前是自定义映射');
-    click(btnIn(topDlg(), '恢复默认')!);
-    await flush();
-    expect(calls.filter((c) => c.method === 'POST').at(-1)?.body).toEqual({ account: 'cb1', models: null });
-  });
-
-  it('管理面板：手动停止时 kiro.rs 一行显示「已手动停止」，没装时只有「安装」；对话框提示到客户端「组件」启动', async () => {
+  it('管理面板：手动停止时 kiro.rs 一行显示「已手动停止」，没装时只有「安装」', async () => {
     const kiroAcc = acctEntry({
       id: 'k1', label: 'Kiro 主号', name: 'Kiro 主号', plan: null, loggedIn: true, active: false, isDefault: false,
       kiro: { method: 'builderId', proxy: 'stopped', error: null, credential: 'unknown' },
@@ -830,12 +709,6 @@ describe('AccountMenu Kiro 集成', () => {
     expect(eng.textContent).toContain('已手动停止');
     expect(eng.textContent).toContain('重启后用新版');
     expect(eng.querySelectorAll('button').length).toBe(0);
-
-    // 打开 Kiro 对话框：提示到客户端的「组件」启动
-    await rowAct(cardOf('Kiro 主号')!, '重新登录');
-    expect(topDlg()?.textContent).toContain('「组件」');
-    expect(btnIn(topDlg(), '获取登录链接')?.disabled).toBe(true);
-    expect(requests().slice(2)).toEqual([scopeKiro, loginOnly]);
   });
 
   it('管理面板：检查拿到全组件列表时拒绝展示和安装，仅点击重试后重新读取限定范围', async () => {

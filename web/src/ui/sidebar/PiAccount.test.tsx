@@ -4,6 +4,7 @@ import { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import type { AccountList, AccountLogin, AgyAccountList, CodexAccountList, PiAccountEntry, PiAccountList } from '@cosyee/shared';
 import { managerRowOf, managerSection, menuLabelsOf, rowAct } from './managerTestUtils';
+vi.mock('../../core/manageClient', async () => ({ createManageClient: (await import('../../dev/manage/mock')).createMockManageClient }));
 import { menuFetch } from './accountMenuFixture';
 import { AccountMenu } from './AccountMenu';
 import { PiCardBody } from './AccountCard';
@@ -371,21 +372,7 @@ describe('AccountMenu & AccountManager · Pi 分组', () => {
     };
   });
 
-  it('只有自定义接口显示管理模型，打开时只读取该账号', async () => {
-    routes['POST /api/pi-accounts/models'] = () => ({ body: { range: 'specified', models: ['example-model'] } });
-    mount(<AccountMenu account={{ name: 'test', plan: 'Pro' }} />);
-    click(document.querySelector('[aria-label="账户菜单"]')!);
-    await flush();
-    click([...document.querySelectorAll('button')].find(b => b.textContent?.includes('管理账号'))!);
-    await flush();
-    expect(await menuLabelsOf(managerRowOf('Pi', 'DeepSeek 工作')!)).not.toContain('管理模型');
-    await rowAct(managerRowOf('Pi', '测试网关')!, '管理模型');
-    await flush();
-    expect(calls.at(-1)?.body).toEqual({ id: 'p4', action: 'read' });
-    expect(document.querySelector('[aria-label="管理模型：测试网关"]')?.textContent).toContain('example-model');
-  });
-
-  it('Pi 没有额度数据：弹层看板里没有 Pi 分组；管理面板可切换、重新登录、打开添加对话框', async () => {
+  it('Pi 没有额度数据：弹层看板里没有 Pi 分组；统一管理仍可添加', async () => {
     mount(<AccountMenu account={{ name: 'cosyeey', plan: 'Pro' }} />);
     click(document.querySelector('[aria-label="账户菜单"]')!);
     await flush();
@@ -397,30 +384,7 @@ describe('AccountMenu & AccountManager · Pi 分组', () => {
     await flush();
     const sec = managerSection('Pi')!;
     expect(sec).toBeTruthy();
-    expect(sec.textContent).toContain('过期的');
-    expect(sec.textContent).toContain('不可查询');
+    expect(sec.textContent).toContain('新增账号');
     expect(calls.map(c => c.url)).toEqual(['/api/vault/status', '/api/accounts/snapshot']);
-
-    const work = managerRowOf('Pi', 'DeepSeek 工作')!;
-    // 没有额度数据：行尾「在额度面板显示」眼睛不可点
-    expect(work.querySelector<HTMLButtonElement>('.cz-am-eye')!.disabled).toBe(true);
-    await rowAct(work, '切换');
-    expect(calls.some((c) => c.method === 'POST' && c.url === '/api/pi-accounts/switch' && (c.body as { id: string }).id === 'p2')).toBe(true);
-    expect(await menuLabelsOf(managerRowOf('Pi', 'DeepSeek 工作')!)).not.toContain('切换');
-    expect(calls.map(c => c.url)).toEqual(['/api/vault/status', '/api/accounts/snapshot', '/api/pi-accounts/switch']);
-
-    const off = managerRowOf('Pi', '过期的')!;
-    click([...off.querySelectorAll('.cz-am-problem button')].find((b) => b.textContent === '重新登录')!);
-    await flush();
-    const re = document.querySelector<HTMLElement>('[role="dialog"][aria-label="重新登录 Pi：过期的"]')!;
-    expect(re).toBeTruthy();
-    expect(re.querySelector('.cz-pi-fixed')?.textContent).toBe('Anthropic');
-    expect(calls.filter(c => c.url === '/api/accounts/current-login?family=pi')).toHaveLength(1);
-    click([...re.querySelectorAll('button')].find((b) => b.textContent === '取消')!);
-    await act(async () => { await new Promise((r) => setTimeout(r, 400)); });
-
-    click([...sec.querySelectorAll('button')].find((b) => b.textContent?.includes('添加 Pi 账号'))!);
-    await flush();
-    expect(document.querySelector('[role="dialog"][aria-label="添加 Pi 账号"]')).toBeTruthy();
   });
 });

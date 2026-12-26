@@ -1,8 +1,8 @@
 // 左下角账户栏：额度看板、管理面板和悬浮卡片共享一个只读快照。写操作由 API / WS 回送增量。
 import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties } from 'react';
 import type {
-  Account, AccountApiInfo, AccountEntry, AccountFamily, AccountKey, AccountLogin, AccountTestResult,
-  ApiModelMap, DelegateAccountGroup, PiLoginMethod,
+  Account, AccountApiInfo, AccountFamily, AccountKey, AccountLogin,
+  PiLoginMethod,
 } from '@cosyee/shared';
 import { leavingProps, usePresence } from '../motion/usePresence';
 import { api } from '../../core/api';
@@ -17,11 +17,11 @@ import { ApiAccountDialog, type AddKind } from './ApiAccountDialog';
 import { CodeBuddyAccountDialog } from './CodeBuddyAccountDialog';
 import { CodexAccountDialog } from './CodexAccountDialog';
 import { DshAccountDialog } from './DshAccountDialog';
-import { PiModelsDialog } from './PiModelsDialog';
 import { PiAccountDialog } from './PiAccountDialog';
 import { KiroAccountDialog } from './KiroAccountDialog';
-import { ModelMapDialog, type ModelMapDialogProps } from './ModelMapDialog';
-import { AccountManager, type AddDialogKind } from './AccountManager';
+import type { AddDialogKind } from './AccountManager';
+import ManagePanel from '../manage/ManagePanel';
+import { accountTarget } from '../manage/open';
 import { agyTitle, codebuddyTitle, codexTitle, dshTitle, entryTitle, piTitle, loginPending } from './accountParts';
 import type { AccountsFocus } from '../setup/open';
 import { AccountFace } from './AccountFace';
@@ -33,7 +33,7 @@ import { boardUpdatedAt, buildBoard, loginIssue, quotaIssue, snapshotDisplay } f
 import { formatAbsoluteTime } from './formatTime';
 import { useDismiss } from './useDismiss';
 import {
-  ACCOUNT_AUTH_EVENT, AuthProfileProvider, authProfileFamily, clearAccountAuthProfile,
+  ACCOUNT_AUTH_EVENT, AuthProfileProvider, authProfileFamily,
   getAccountAuthProfile, normalizeAccountAuthKind, saveAccountAuthProfile,
   type AccountAuthDetail, type AccountAuthKind, type AuthProfileState,
 } from './authProfile';
@@ -102,17 +102,6 @@ const switchers = {
   agy: api.switchAgyAccount, codex: api.switchCodexAccount, codebuddy: api.switchCodeBuddyAccount,
   dsh: api.switchDshAccount, pi: api.switchPiAccount,
 };
-const testers = {
-  claude: api.testAccount, agy: api.testAgyAccount, codex: api.testCodexAccount,
-  codebuddy: api.testCodeBuddyAccount, dsh: api.testDshAccount, pi: api.testPiAccount,
-};
-const probes = {
-  claude: api.runAccountResetProbe, agy: api.runAgyResetProbe, codex: api.runCodexResetProbe,
-};
-const probeSwitches = {
-  claude: api.setAccountResetProbe, agy: api.setAgyResetProbe, codex: api.setCodexResetProbe,
-};
-
 export function AccountMenu({ account, remote = false, initialOpen = false, authRequest = null, focusRequest = null }: AccountMenuProps) {
   const [menuState, setMenuState] = useState<'open' | 'closed' | 'replaced'>(initialOpen ? 'open' : 'closed');
   const open = menuState === 'open';
@@ -121,12 +110,6 @@ export function AccountMenu({ account, remote = false, initialOpen = false, auth
   const vaultStatus = useVaultStatus();
   const [error, setError] = useState<string | null>(null);
   const [loadError, setLoadError] = useState<string | null>(null);
-  const [switching, setSwitching] = useState<Partial<Record<keyof typeof switchers, string | null>>>({});
-  const [accountTesting, setAccountTesting] = useState<Record<string, boolean>>({});
-  const [accountTestResults, setAccountTestResults] = useState<Record<string, AccountTestResult>>({});
-  const [delegateDefaultBusy, setDelegateDefaultBusy] = useState<string | null>(null);
-  const [disabledBusy, setDisabledBusy] = useState<string | null>(null);
-  const [maxRunsBusy, setMaxRunsBusy] = useState<string | null>(null);
   const [dialog, setDialog] = useState<DialogState | null>(null);
   const dialogRef = useRef<DialogState | null>(null);
   dialogRef.current = dialog;
@@ -135,8 +118,6 @@ export function AccountMenu({ account, remote = false, initialOpen = false, auth
   const authProfileRef = useRef(authProfile);
   authProfileRef.current = authProfile;
   const openedAuthProfileRef = useRef<string | null>(null);
-  const [piModels, setPiModels] = useState<{ id: string; title: string } | null>(null);
-  const [modelMap, setModelMap] = useState<ModelMapDialogProps['account'] | null>(null);
   const [now, setNow] = useState(() => Date.now());
   const wrapRef = useRef<HTMLDivElement>(null);
   const menuRef = useRef<HTMLDivElement>(null);
@@ -190,9 +171,7 @@ export function AccountMenu({ account, remote = false, initialOpen = false, auth
   }, []);
 
   const doSwitch = useCallback(async (family: keyof typeof switchers, id: string) => {
-    setSwitching((prev) => ({ ...prev, [family]: id }));
     await perform(() => switchers[family](id));
-    setSwitching((prev) => ({ ...prev, [family]: null }));
   }, [perform]);
 
   const onDialogDone = useCallback((accountId?: string | null) => {
@@ -204,7 +183,6 @@ export function AccountMenu({ account, remote = false, initialOpen = false, auth
   }, []);
 
   const loginSeq = useRef(0);
-  const cancelLoginLookup = useCallback(() => { ++loginSeq.current; }, []);
   const openDialog = useCallback((d: DialogState, initialProfile?: string | null) => {
     ++loginSeq.current;
     openedAuthProfileRef.current = null;
@@ -305,120 +283,6 @@ export function AccountMenu({ account, remote = false, initialOpen = false, auth
     add(target === 'claude' ? 'login' : target, { place: dialog?.place, enter: false, authProfile: authProfileRef.current });
   const switchClaudeKind = (kind: AddKind) =>
     add(kind, { place: dialog?.place, enter: false, authProfile: authProfileRef.current });
-
-  const editApi = useCallback((a: AccountEntry) => {
-    if (!a.api) return;
-    // 快照只有 origin，不能当成完整地址写回。
-    const api = { ...a.api, baseUrl: '', models: a.api.followsGroup ? undefined : a.api.models };
-    openDialog({ kind: 'api', resume: null, editApi: { id: a.id, label: a.label, title: entryTitle(a), api, tag: a.apiTag ?? '' } });
-  }, [openDialog]);
-
-  const editModelMap = useCallback((a: AccountEntry) => {
-    if (!a.modelMap) return;
-    ++loginSeq.current;
-    const groupTag = a.apiTag && accountStore.getSnapshot()?.apiGroups[a.apiTag] ? a.apiTag : undefined;
-    setModelMap({
-      id: a.id, title: entryTitle(a), models: a.api?.models ?? a.kiro?.models, custom: a.modelMap.custom, autoUpdates: a.modelMap.autoUpdates,
-      ...(groupTag ? { groupTag } : {}), ...(a.modelMap.followsGroup ? { followsGroup: true } : {}),
-    });
-  }, []);
-
-  const testAnyAccount = useCallback(async (family: AccountFamily, id: string) => {
-    const key = `${family}:${id}`;
-    setError(null);
-    setAccountTesting((prev) => ({ ...prev, [key]: true }));
-    try {
-      const res = await testers[family](id);
-      setAccountTestResults((prev) => ({ ...prev, [key]: { ...res, error: res.ok ? undefined : '测试失败' } }));
-    } catch {
-      setAccountTestResults((prev) => ({ ...prev, [key]: { ok: false, model: '', ms: 0, error: '测试失败' } }));
-    } finally {
-      setAccountTesting((prev) => {
-        const next = { ...prev };
-        delete next[key];
-        return next;
-      });
-    }
-  }, []);
-
-  // 与快照无关的操作复用回调。传给行的是该行自己的 entry，不能闭包捕获整份旧列表。
-  const actions = useMemo(() => {
-    const rename = (save: (id: string, label: string) => Promise<unknown>) =>
-      (a: { id: string }, label: string) => perform(() => save(a.id, label));
-    const remove = (family: AccountFamily, submit: (id: string) => Promise<unknown>) =>
-      (a: { id: string }) => void perform(async () => {
-        await submit(a.id);
-        clearAccountAuthProfile(family, a.id);
-      });
-    const pick = (family: keyof typeof switchers) => (a: { id: string; active: boolean }) => {
-      if (!a.active) void doSwitch(family, a.id);
-    };
-    const relogin = <T extends { id: string; active: boolean }>(kind: AddDialogKind, title: (a: T) => string) =>
-      (a: T) => void beginLogin({ kind, relogin: { id: a.id, title: title(a), active: a.active } });
-    return {
-      onToggleQuota: (family: AccountFamily, id: string, shown: boolean) => void perform(() => api.setShownInQuota(family, id, shown)),
-      onAdd: (kind: AddDialogKind, place?: 'host' | 'vm') => add(kind, { place }),
-      onRelogin: (a: AccountEntry) => relogin(a.kiro ? 'kiro' : 'login', entryTitle)(a),
-      onEditApi: editApi,
-      onEditGroupModelMap: (tag: string, models: ApiModelMap | undefined) => {
-        cancelLoginLookup();
-        setModelMap({ id: `group:${tag}`, title: tag, models, custom: !!models, autoUpdates: false, group: tag });
-      },
-      onEditModelMap: editModelMap,
-      onRename: rename(api.setAccountLabel),
-      onSetApiTag: rename(api.setApiTag),
-      onRemove: remove('claude', api.removeAccount),
-      onDedupe: api.dedupeAccounts,
-      onSwitchAgy: pick('agy'),
-      onReloginAgy: relogin('agy', agyTitle),
-      onRenameAgy: rename(api.setAgyLabel),
-      onRemoveAgy: remove('agy', api.removeAgyAccount),
-      onTestAccount: testAnyAccount,
-      onToggleResetProbe: (family: keyof typeof probes, id: string, enabled: boolean) => void perform(() => probeSwitches[family](id, enabled)),
-      onRunResetProbe: (family: keyof typeof probes, id: string) => void perform(() => probes[family](id)),
-      onDedupeAgy: api.dedupeAgyAccounts,
-      onSwitchCodex: pick('codex'),
-      onReloginCodex: relogin('codex', codexTitle),
-      onRenameCodex: rename(api.setCodexLabel),
-      onRemoveCodex: remove('codex', api.removeCodexAccount),
-      onDedupeCodex: api.dedupeCodexAccounts,
-      onSwitchCodeBuddy: pick('codebuddy'),
-      onReloginCodeBuddy: relogin('codebuddy', codebuddyTitle),
-      onRenameCodeBuddy: rename(api.setCodeBuddyLabel),
-      onUseCodeBuddyMain: async (a: { id: string }) => { await perform(() => api.addCodeBuddyMain(a.id)); },
-      onRemoveCodeBuddy: remove('codebuddy', api.removeCodeBuddyAccount),
-      onDedupeCodeBuddy: api.dedupeCodeBuddyAccounts,
-      onSwitchDsh: pick('dsh'),
-      onReloginDsh: (a: Parameters<typeof dshTitle>[0]) => void beginLogin({ kind: 'dsh', relogin: { id: a.id, title: dshTitle(a), active: a.active }, dshMethod: a.authMode ?? undefined }),
-      onRenameDsh: rename(api.setDshLabel),
-      onRemoveDsh: remove('dsh', api.removeDshAccount),
-      onDedupeDsh: api.dedupeDshAccounts,
-      onSwitchPi: pick('pi'),
-      onManagePiModels: (a: Parameters<typeof piTitle>[0]) => {
-        cancelLoginLookup();
-        setPiModels({ id: a.id, title: piTitle(a) });
-      },
-      onReloginPi: (a: Parameters<typeof piTitle>[0]) => void beginLogin({ kind: 'pi', relogin: { id: a.id, title: piTitle(a), active: a.active, provider: a.provider, authType: a.authType } }),
-      onRenamePi: rename(api.setPiLabel),
-      onRemovePi: remove('pi', api.removePiAccount),
-      onDedupePi: api.dedupePiAccounts,
-      onSetDelegateDefault: async (group: DelegateAccountGroup, id: string | null) => {
-        setDelegateDefaultBusy(`${group}:${id ?? ''}`);
-        await perform(() => api.setDelegateDefaultAccount(group, id));
-        setDelegateDefaultBusy(null);
-      },
-      onSetDisabled: async (family: AccountFamily, id: string, disabled: boolean) => {
-        setDisabledBusy(`${family}:${id}`);
-        await perform(() => api.setAccountDisabled(family, id, disabled));
-        setDisabledBusy(null);
-      },
-      onSetMaxRuns: async (family: AccountFamily, id: string, maxRuns: number | null) => {
-        setMaxRunsBusy(`${family}:${id}`);
-        await perform(() => api.setAccountMaxRuns(family, id, maxRuns));
-        setMaxRunsBusy(null);
-      },
-    };
-  }, [add, beginLogin, cancelLoginLookup, doSwitch, editApi, editModelMap, perform, testAnyAccount]);
 
   const board = useMemo(() => manage || !mounted || !lists ? [] : buildBoard({
     claude: lists.claude.list, ...display, now,
@@ -614,44 +478,15 @@ export function AccountMenu({ account, remote = false, initialOpen = false, auth
       </>}</AccountCardLayer>
 
       {manage && (
-        <AccountManager
+        <ManagePanel
           key={manageFocus?.seq ?? 0}
-          {...actions}
-          focus={manageFocus?.focus}
-          snapshot={snapshot}
-          sources={display.sources}
-          pending={pending}
-          refreshFailures={refreshFailures}
-          onRefresh={refreshOne}
-          onLeaveSection={cancelLoginLookup}
-          data={lists?.claude ?? null}
-          agyData={lists?.agy ?? null}
-          codexData={lists?.codex ?? null}
-          codebuddyData={lists?.codebuddy ?? null}
-          dshData={lists?.dsh ?? null}
-          piData={lists?.pi ?? null}
-          error={failure}
-          quotas={quotas}
-          kiroBalances={kiroBalances}
-          now={now}
-          agySwitching={switching.agy ?? null}
-          codexSwitching={switching.codex}
-          codebuddySwitching={switching.codebuddy}
-          dshSwitching={switching.dsh}
-          piSwitching={switching.pi}
-          covered={!!dialog || !!modelMap || !!piModels}
-          notice={notice}
+          {...(manageFocus && accountTarget(manageFocus.focus))}
           onClose={() => {
             ++loginSeq.current;
             setManage(false);
             setError(null);
             triggerRef.current?.focus({ preventScroll: true });
           }}
-          accountTesting={accountTesting}
-          accountTestResults={accountTestResults}
-          delegateDefaultBusy={delegateDefaultBusy}
-          disabledBusy={disabledBusy}
-          maxRunsBusy={maxRunsBusy}
         />
       )}
 
@@ -697,8 +532,6 @@ export function AccountMenu({ account, remote = false, initialOpen = false, auth
         })();
         return <AuthProfileProvider value={authProfileCtx}>{content}</AuthProfileProvider>;
       })()}
-      {piModels && <PiModelsDialog key={piModels.id} {...piModels} onClose={() => setPiModels(null)} />}
-      {modelMap && <ModelMapDialog account={modelMap} onClose={() => setModelMap(null)} onDone={() => setModelMap(null)} />}
     </div>
   );
 }
