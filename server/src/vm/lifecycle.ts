@@ -276,8 +276,9 @@ export function createVmLifecycle(deps: VmLifecycleDeps): VmLifecycle {
   }
   async function loadPolicy() {
     if (!policyStore) return;
+    let next: VmPolicy;
     try {
-      currentPolicy = normalizeVmPolicy(await policyStore.read());
+      next = normalizeVmPolicy(await policyStore.read());
     } catch (error) {
       const failure = error instanceof VmPolicyReadError ? error : new VmPolicyReadError(error);
       suspendPolicy(failure);
@@ -286,8 +287,17 @@ export function createVmLifecycle(deps: VmLifecycleDeps): VmLifecycle {
     const recovered = !!policyError;
     policyError = undefined;
     policyLoaded = true;
-    if (!shuttingDown && currentStatus.state === 'running' && leases.size === 0 && !startOp && !stopOp) {
-      scheduleIdleTimer(recovered);
+    applyPolicy(next, recovered);
+  }
+  /** 策略不可读或常驻期间不算空闲时间；只有后台占用时也要重置起点，否则占用一释放就会立即关机。 */
+  function applyPolicy(next: VmPolicy, recovered: boolean) {
+    const restart = recovered || (currentPolicy.resident && !next.resident);
+    currentPolicy = next;
+    if (restart && idleSince !== null) idleSince = clock.now();
+    if (currentStatus.state === 'running' && leases.size === 0 && !startOp && !stopOp && !shuttingDown) {
+      scheduleIdleTimer();
+    } else if (next.resident) {
+      clearIdleTimer();
     }
   }
   let policyQueue = loadPolicy().catch(() => {});
@@ -603,13 +613,7 @@ export function createVmLifecycle(deps: VmLifecycleDeps): VmLifecycle {
           if (error instanceof VmPolicyReadError) suspendPolicy(error);
           throw error;
         }
-        const turnedOffResident = currentPolicy.resident && !next.resident;
-        currentPolicy = next;
-        if (currentStatus.state === 'running' && leases.size === 0 && !startOp && !stopOp && !shuttingDown) {
-          scheduleIdleTimer(turnedOffResident);
-        } else if (next.resident) {
-          clearIdleTimer();
-        }
+        applyPolicy(next, false);
       });
       // 前一次写盘失败不阻塞后续修改
       policyQueue = run.catch(() => {});
