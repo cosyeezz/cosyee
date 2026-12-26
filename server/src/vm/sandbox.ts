@@ -214,9 +214,13 @@ async function openSandbox(o: SandboxOptions, spec: Open, forget: () => void): P
   if (spec.site.mounts.length > 256 || ports.length > 64) throw invalid();
   if (ports.some(p => !Number.isInteger(p) || p <= 0 || p > 65535)) throw fault('INVALID_ARGUMENT', '回环端口无效');
   const id = randomUUID();
-  const bootLease = await vmUse.acquire({ kind: 'session', id: 'sandbox-open:' + id }, { start: true });
+  const start = spec.startVm !== false;
+  const bootLease = await vmUse.acquire(
+    { kind: start ? 'session' : 'background', id: 'sandbox-open:' + id },
+    { start },
+  );
   try {
-  const { netns } = await network.ensure(spec.namespaceId);
+  const { netns } = await network.ensure(spec.namespaceId, { startVm: start });
   if (!netns || network.state(spec.namespaceId) !== 'ok') throw blocked();
   const net = netns.includes('/') ? netns : '/run/netns/' + netns;
   if (!/^\/(?:proc\/[1-9]\d*\/ns\/net|run\/netns\/[a-zA-Z0-9_.-]+)$/.test(net)
@@ -470,7 +474,7 @@ async function openBrowserSandbox(o: SandboxOptions, spec: BrowserOpen, forget: 
 }
 
 export function createSandboxHost(options: SandboxOptions): SandboxHost {
-  const live = new Map<string, { identity: string; handle: Promise<SandboxHandle> }>();
+  const live = new Map<string, { identity: string; handle: Promise<SandboxHandle>; opening: boolean }>();
   const browserLive = new Map<string, { identity: string; handle: Promise<SandboxHandle> }>();
   return {
     async open(spec) {
@@ -479,14 +483,36 @@ export function createSandboxHost(options: SandboxOptions): SandboxHost {
       const prior = live.get(key);
       if (prior) {
         if (identity !== prior.identity) throw fault('CONFLICT', '账号挂载已变化，请先关闭旧沙箱');
+        // 读取建沙箱期间若有真实发送加入，补一次活动占用，让空闲计时以真实发送为准。
+        if (spec.startVm !== false && prior.opening) {
+          const joinLease = await options.vmUse.acquire(
+            { kind: 'session', id: 'sandbox-join:' + randomUUID() },
+            { start: true },
+          );
+          try {
+            return await prior.handle;
+          } finally {
+            joinLease.release();
+          }
+        }
         return prior.handle;
       }
       const forget = () => { if (live.get(key)?.handle === handle) live.delete(key); };
-      const handle = openSandbox(options, spec, forget).catch(err => {
-        forget();
-        throw err instanceof EngineFault ? err : unavailable();
-      });
-      live.set(key, { identity, handle });
+      const entry = {
+        identity,
+        opening: true,
+        handle: Promise.resolve() as unknown as Promise<SandboxHandle>,
+      };
+      const handle = openSandbox(options, spec, forget).then(
+        result => { entry.opening = false; return result; },
+        err => {
+          entry.opening = false;
+          forget();
+          throw err instanceof EngineFault ? err : unavailable();
+        },
+      );
+      entry.handle = handle;
+      live.set(key, entry);
       return handle;
     },
     async openBrowser(spec) {

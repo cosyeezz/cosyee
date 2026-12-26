@@ -16,7 +16,7 @@ export interface Gateway {
 export type Outbound = ProxySpec | 'direct';
 
 export interface GatewayDriver {
-  create(): Promise<string>;
+  create(o?: { startVm?: boolean }): Promise<string>;
   start(netns: string, proxy: Outbound): Promise<Gateway>;
   remove(netns: string): Promise<void>;
   /** 浏览器身份 netns 的隔离核验；缺失时必须由调用方按断网处理，不能假成功。 */
@@ -182,9 +182,13 @@ export function vmGateways(vm: VmHost, lifecycle: VmUseTracker): GatewayDriver {
     return r.stdout;
   }
   return {
-    async create() {
+    async create(o?: { startVm?: boolean }) {
       const name = 'ce-' + randomBytes(12).toString('hex');
-      const lease = await lifecycle.acquire({ kind: 'node-test', id: 'gateway:' + name }, { start: true });
+      const start = o?.startVm !== false;
+      const lease = await lifecycle.acquire(
+        { kind: start ? 'node-test' : 'background', id: 'gateway:' + name },
+        { start },
+      );
       try {
         await command(['ip', 'netns', 'add', name]);
         return prefix + name;

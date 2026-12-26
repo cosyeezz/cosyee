@@ -35,6 +35,8 @@ export interface VmLifecycle {
   /** 用户手动启动和关闭。手动启动的同样会空闲关闭 */
   start(): Promise<void>;
   stop(): Promise<void>;
+  /** 退出收尾开始时立刻拒绝新占用并取消在途按需启动（不等待底层收尾完成） */
+  beginShutdown?(): void;
   /** 退出 Cosyee 时调用：之后不再受理占用，关闭虚拟机 */
   shutdown(): Promise<void>;
 }
@@ -76,7 +78,7 @@ interface LeaseRecord {
 interface StartOp {
   allowInstall: boolean;
   controller: AbortController;
-  waiters: Set<symbol>;
+  waiters: Map<symbol, (err: unknown) => void>;
   aborted: boolean;
   promise: Promise<void>;
 }
@@ -331,7 +333,7 @@ export function createVmLifecycle(deps: VmLifecycleDeps): VmLifecycle {
       const op: StartOp = {
         allowInstall,
         controller,
-        waiters: new Set(),
+        waiters: new Map(),
         aborted: false,
         promise: Promise.resolve(),
       };
@@ -348,10 +350,16 @@ export function createVmLifecycle(deps: VmLifecycleDeps): VmLifecycle {
 
     const op = startOp;
     const token = Symbol('vm-waiter');
-    op.waiters.add(token);
 
     return new Promise<void>((resolve, reject) => {
       let settled = false;
+      const failWaiter = (err: unknown) => {
+        if (settled) return;
+        settled = true;
+        signal?.removeEventListener('abort', onAbort);
+        op.waiters.delete(token);
+        reject(err);
+      };
       const onAbort = () => {
         if (settled) return;
         settled = true;
@@ -361,6 +369,7 @@ export function createVmLifecycle(deps: VmLifecycleDeps): VmLifecycle {
         }
         reject(fault('CANCELLED', '虚拟机启动已取消'));
       };
+      op.waiters.set(token, failWaiter);
       signal?.addEventListener('abort', onAbort, { once: true });
 
       op.promise.then(
@@ -376,11 +385,7 @@ export function createVmLifecycle(deps: VmLifecycleDeps): VmLifecycle {
           resolve();
         },
         err => {
-          if (settled) return;
-          settled = true;
-          signal?.removeEventListener('abort', onAbort);
-          op.waiters.delete(token);
-          reject(err);
+          failWaiter(err);
         },
       );
     });
@@ -628,8 +633,23 @@ export function createVmLifecycle(deps: VmLifecycleDeps): VmLifecycle {
       await runStop(true);
     },
 
-    shutdown() {
+    beginShutdown() {
       shuttingDown = true;
+      clearIdleTimer();
+      idleSince = null;
+      if (startOp) {
+        const op = startOp;
+        detachStartOp(op);
+        const err = fault('CANCELLED', '服务正在退出，无法使用虚拟机');
+        for (const rejectWaiter of [...op.waiters.values()]) {
+          rejectWaiter(err);
+        }
+        op.waiters.clear();
+      }
+    },
+
+    shutdown() {
+      this.beginShutdown?.();
       if (shutdownPromise) return shutdownPromise;
       shutdownPromise = (async () => {
         clearIdleTimer();

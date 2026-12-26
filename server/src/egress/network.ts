@@ -173,13 +173,13 @@ export class NamespaceNetworks implements NamespaceNetwork {
     if (failed) throw failed.reason;
   }
 
-  private async start(id: string, s: Space, proxy: Outbound) {
+  private async start(id: string, s: Space, proxy: Outbound, o?: { startVm?: boolean }) {
     try {
       const running = !!s.gateway && s.state === 'ok';
       if (!running) {
         this.publish(id, s, 'applying');
         await this.stop(id, s);
-        s.netns ??= await this.driver.create();
+        s.netns ??= await this.driver.create(o);
         if (this.spaces.get(id) !== s || this.closed || this.paused.has(id)) throw blocked();
         const gateway = await this.driver.start(s.netns, proxy);
         s.gateway = gateway;
@@ -217,7 +217,7 @@ export class NamespaceNetworks implements NamespaceNetwork {
     }
   }
 
-  private async connect(id: string, verify: boolean) {
+  private async connect(id: string, verify: boolean, o?: { startVm?: boolean }) {
     const proxy = this.proxy(id);
     if (!proxy || this.closed || this.paused.has(id)) throw blocked();
     this.faults.delete(id);
@@ -232,12 +232,12 @@ export class NamespaceNetworks implements NamespaceNetwork {
       if (!verify && s.state === 'ok' && s.gateway === gateway && !s.exited && s.netns &&
           !this.paused.has(id) && !this.closed && this.proxy(id)) return { netns: s.netns };
     }
-    s.opening = this.start(id, s, proxy).finally(() => { s.opening = undefined; });
+    s.opening = this.start(id, s, proxy, o).finally(() => { s.opening = undefined; });
     return s.opening;
   }
 
-  ensure(id: string) {
-    return this.connect(id, false);
+  ensure(id: string, o?: { startVm?: boolean }) {
+    return this.connect(id, false, o);
   }
 
   async attachBrowser(spec: {

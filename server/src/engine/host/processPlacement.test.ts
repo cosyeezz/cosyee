@@ -5,8 +5,9 @@ import { expect, it, vi } from 'vitest';
 import { createRouteResolver } from '../../accounts/route.js';
 import { fault, type EgressBindings, type EngineAdapter, type HostServices, type RouteResolver } from '../contract.js';
 import { RuntimePlacement } from '../runtime/placement.js';
+import { TopologyService } from '../../egress/topology.js';
 import { TopologyStore, type Configuration } from '../../egress/store.js';
-import { openPlacementOrBlocked, openProcessPlacement, parsePlacement, shutdownVmWithTimeout, type AccountPlacesSource } from './processPlacement.js';
+import { closePlacement, openPlacementOrBlocked, openProcessPlacement, parsePlacement, shutdownVmWithTimeout, type AccountPlacesSource } from './processPlacement.js';
 import { routeBindings } from './virtualPlacement.js';
 
 // 绝不碰这台电脑上真实的发行版：本文件一律使用假虚拟机。
@@ -117,6 +118,113 @@ it('shutdownVmWithTimeout 在超时或 shutdown 抛错时只记日志不中断�
     msg => logs.push(msg),
   )).resolves.toBeUndefined();
   expect(logs.some(m => m.includes('超过'))).toBe(true);
+});
+
+it('closePlacement 统一总时限：网关创建卡住与虚拟机启动卡住都在时限内退出、记日志并释放占用锁', async () => {
+  // 1) 网关创建卡住不返回：总时限覆盖 topology.close() + vmLifecycle.shutdown()，超时后锁照样释放
+  const root1 = await mkdtemp(join(tmpdir(), 'cosyee-pp-gw-stuck-'));
+  try {
+    const store = new TopologyStore(root1);
+    await store.write(bound());
+    const release = await store.hold();
+    let gwEntered!: () => void;
+    const gwStarted = new Promise<void>(r => { gwEntered = r; });
+    const vm = {
+      status: async () => ({ kind: 'wsl2' as const, state: 'stopped' as const }),
+      ensure: async () => {},
+      stop: async () => {},
+      drain: async () => {},
+      exec: async () => ({ code: 0, stdout: '', stderr: '' }),
+      spawn: () => { throw new Error('unused'); },
+      paths: { toGuest: (p: string) => p, toHost: (p: string) => p },
+      onState: () => () => {},
+    };
+    const topo = await TopologyService.open({
+      machine: 'local',
+      home: root1,
+      accounts: async () => [],
+      sessions: { byAccounts: async () => [] },
+      browsers: { list: async () => [], byProfiles: async () => [], stop: async () => {}, onChange: () => () => {} },
+      gate: { enter: async () => () => {}, holders: () => [], exclusive: async (_a, _r, fn) => fn() },
+      vm,
+      subscriptionFetch: fetch,
+      gateways: {
+        create: () => { gwEntered(); return new Promise<string>(() => {}); },
+        start: async () => { throw new Error('unused'); },
+        remove: async () => {},
+      },
+    }, store);
+    const ensureReq = topo.network.ensure('n');
+    ensureReq.catch(() => {});
+    await gwStarted;
+
+    const logs: string[] = [];
+    const t0 = Date.now();
+    try {
+      await closePlacement({ topology: topo, vmLifecycle: topo.lifecycle, timeoutMs: 120, log: m => logs.push(m) });
+    } finally {
+      await release();
+    }
+    const elapsed = Date.now() - t0;
+    expect(elapsed).toBeLessThan(1500);
+    expect(logs.some(m => m.includes('超过'))).toBe(true);
+    // 锁已释放，新实例可以立即持有
+    const nextHold = await new TopologyStore(root1).hold();
+    await nextHold();
+  } finally {
+    await rm(root1, { recursive: true, force: true });
+  }
+
+  // 2) 虚拟机启动卡住（且忽略 abort signal）：beginShutdown 立刻取消在途按需启动，整段收尾在时限内退出且锁释放
+  const root2 = await mkdtemp(join(tmpdir(), 'cosyee-pp-vm-stuck-'));
+  try {
+    const store = new TopologyStore(root2);
+    await store.write(bound());
+    const release = await store.hold();
+    let ensureEntered!: () => void;
+    const ensureStarted = new Promise<void>(r => { ensureEntered = r; });
+    const vm = {
+      status: async () => ({ kind: 'wsl2' as const, state: 'stopped' as const }),
+      ensure: () => { ensureEntered(); return new Promise<void>(() => {}); },
+      stop: async () => {},
+      drain: async () => {},
+      exec: async () => ({ code: 0, stdout: '', stderr: '' }),
+      spawn: () => { throw new Error('unused'); },
+      paths: { toGuest: (p: string) => p, toHost: (p: string) => p },
+      onState: () => () => {},
+    };
+    const topo = await TopologyService.open({
+      machine: 'local',
+      home: root2,
+      accounts: async () => [],
+      sessions: { byAccounts: async () => [] },
+      browsers: { list: async () => [], byProfiles: async () => [], stop: async () => {}, onChange: () => () => {} },
+      gate: { enter: async () => () => {}, holders: () => [], exclusive: async (_a, _r, fn) => fn() },
+      vm,
+      subscriptionFetch: fetch,
+    }, store);
+    const ensureReq = topo.network.ensure('n');
+    let reqError: unknown;
+    ensureReq.catch((e: unknown) => { reqError = e; });
+    await ensureStarted;
+
+    const logs: string[] = [];
+    const t0 = Date.now();
+    try {
+      await closePlacement({ topology: topo, vmLifecycle: topo.lifecycle, timeoutMs: 120, log: m => logs.push(m) });
+    } finally {
+      await release();
+    }
+    const elapsed = Date.now() - t0;
+    expect(elapsed).toBeLessThan(1500);
+    // 在途的网关启动已被 beginShutdown 立刻打断
+    expect(reqError).toBeTruthy();
+    expect(logs.some(m => m.includes('超过'))).toBe(true);
+    const nextHold = await new TopologyStore(root2).hold();
+    await nextHold();
+  } finally {
+    await rm(root2, { recursive: true, force: true });
+  }
 });
 
 const nodeProxy = { type: 'socks5' as const, server: '203.0.113.9', port: 1080, username: 'u', password: 'SECRET_PASSWORD_99' };
