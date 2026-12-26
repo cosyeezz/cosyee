@@ -604,6 +604,7 @@ export interface LoginDialogProps {
   onUpdateRoute: (flowId: string, route: Route) => Promise<void>;
   onResolveDuplicate: (flowId: string, decision: 'use-new' | 'discard') => Promise<void>;
   /** 关窗不结束进行中流程 */
+  onSetDefault?: () => void;
   onHide: () => void;
   /** 主动取消/放弃流程 */
   onCancel: (flowId: string) => Promise<void>;
@@ -633,7 +634,7 @@ export function LoginDialog(props: LoginDialogProps) {
     onRetry,
     onUpdateRoute,
     onResolveDuplicate,
-    onHide,
+    onHide, onSetDefault,
     onCancel,
     onAddNode,
   } = props;
@@ -937,9 +938,10 @@ export function LoginDialog(props: LoginDialogProps) {
         </div>
       );
       foot = (d) => (
-        <Button variant="primary" data-autofocus onClick={d.close}>
-          完成
-        </Button>
+        <>
+          {onSetDefault && <Button onClick={() => d.leave(onSetDefault)}>设为默认账号</Button>}
+          <Button variant="primary" data-autofocus onClick={d.close}>完成</Button>
+        </>
       );
       break;
 

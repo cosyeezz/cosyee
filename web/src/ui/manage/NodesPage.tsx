@@ -81,7 +81,7 @@ export function NodesPage({
   snapshotState = 'ready',
   snapshotError,
   onRetrySnapshot,
-  onShowAccount,
+  onShowAccount, onAdvanced,
 }: {
   accounts: readonly ManagedAccountView[];
   env: ManageEnvironment;
@@ -95,6 +95,7 @@ export function NodesPage({
   snapshotError?: string | null;
   onRetrySnapshot?: () => void;
   onShowAccount: (a: ManagedAccountView) => void;
+  onAdvanced: () => void;
 }) {
   const [adding, setAdding] = useState(false);
   const [removing, setRemoving] = useState<Removing | null>(null);
@@ -176,6 +177,7 @@ export function NodesPage({
         </div>
       )}
       <div className="cz-am-main__head">
+        {client.topology && <Button size="sm" onClick={onAdvanced}>高级网络设置</Button>}
         <h3 className="cz-am-main__title">代理节点</h3>
         <span className="cz-am-main__count">{nodes.length} 个</span>
         {nodes.length > 0 && (

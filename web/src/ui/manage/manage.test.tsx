@@ -22,6 +22,8 @@ import {
 import { sanitizeErrorText } from './useLoginFlow';
 import { kindTitle } from './logic';
 import { ManageDialog } from './ManageDialog';
+import { TopologyModel } from '../evolve/topology/topology';
+import { createManageClient } from '../../core/manageClient';
 import { HubShell } from '../hub/HubShell';
 import { MANAGE_OPEN_EVENT, openManage } from './open';
 import { openNetworkPanel } from '../network/open';
@@ -747,6 +749,9 @@ describe('返工 1：并发竞态、节点优先与额度色阶', () => {
     expect(rowRej.textContent).toContain('剩余80%');
     expect(rowRej.textContent).toContain('上游已拒绝请求');
     expect(rowRej.querySelector('.cz-acctq__line.is-critical')).toBeTruthy();
+    await act(async () => rowRej.querySelector<HTMLElement>('.cz-am-row__head')!.click());
+    expect(rowRej.querySelector('.cz-am-pct')?.getAttribute('data-tone')).toBe('danger');
+    expect(rowRej.querySelector('.cz-am-bar')?.getAttribute('data-tone')).toBe('danger');
   });
 });
 
@@ -767,6 +772,73 @@ const mountWithClient = async (
     />,
   );
 };
+
+describe('管理操作接线', () => {
+  it('登录完成后将返回的账号设为默认', async () => {
+    const client = await mountDialog('done');
+    const set = vi.spyOn(client, 'setActive');
+    await clickButton('设为默认账号');
+    await vi.waitFor(() => expect(set).toHaveBeenCalledWith('claude', 'acc-claude-vm'));
+  });
+
+  it('额度眼睛与委派默认独立写入，委派徽标随刷新更新', async () => {
+    const client = await mountDialog();
+    const shown = vi.spyOn(client, 'setShown');
+    const delegate = vi.spyOn(client, 'setDelegateDefault');
+    const row = () => document.querySelector<HTMLElement>('[data-row="acc-claude-vm"]')!;
+    await act(async () => row().querySelector<HTMLElement>('.cz-am-eye')!.click());
+    expect(shown).toHaveBeenCalledWith('claude', 'acc-claude-vm', false);
+    await openMenu('「demo-work@example.test」更多操作');
+    await pickMenuItem('设为委派默认');
+    expect(delegate).toHaveBeenCalledWith('claude', 'acc-claude-vm');
+    expect(row().textContent).toContain('委派默认');
+  });
+
+  it('分组改名、重复清理和跨页签彻底清理使用正确的族和种类', async () => {
+    const client = createMockManageClient();
+    client.groups = async () => [{ groupId: 'g', family: 'claude', name: '原组' }];
+    client.removed = () => [{ id: 'gone', family: 'claude', kind: 'kiro', label: '旧号', removedAt: 1 }];
+    const change = vi.spyOn(client, 'changeGroup');
+    const dedupe = vi.spyOn(client, 'dedupe');
+    const purge = vi.spyOn(client, 'purge');
+    await mountWithClient(client, { initialKind: 'api' });
+    await clickButton('分组与清理');
+    await setInputValue(document.querySelector<HTMLInputElement>('[aria-label="组名"]')!, '新组');
+    await clickButton('改为新组名');
+    expect(change).toHaveBeenCalledWith({ op: 'rename', family: 'claude', groupId: 'g', name: '新组' });
+    await clickButton('分组与清理');
+    await clickButton('清理重复账号');
+    expect(dedupe).not.toHaveBeenCalled();
+    await clickButton('确认');
+    expect(dedupe).toHaveBeenCalledWith('claude');
+    await clickButton('彻底清理 · 旧号');
+    expect(purge).not.toHaveBeenCalled();
+    await clickButton('确认');
+    expect(purge).toHaveBeenCalledWith('kiro', 'gone');
+  });
+
+  it('运行中的虚拟机在真实客户端能力下没有打开内部按钮', async () => {
+    const real = createManageClient();
+    expect(real.openVm).toBeUndefined();
+    await mountWithClient({ ...createMockManageClient(), openVm: real.openVm }, { initialTab: 'vm' });
+    expect(bodyText()).toContain('运行中');
+    expect(bodyText()).not.toContain('打开虚拟机内部');
+  });
+
+  it('代理节点进入高级网络设置复用已连接模型，返回后不重复连接', async () => {
+    const topology = new TopologyModel();
+    const connect = vi.spyOn(topology, 'connect').mockReturnValue(() => {});
+    await mountWithClient({ ...createMockManageClient(), topology }, { initialTab: 'nodes' });
+    await act(async () => {
+      findButton('高级网络设置').click();
+      await import('../evolve/topology/NetworkTopology');
+    });
+    expect(document.querySelector('.cz-mg-advanced .ntc')).not.toBeNull();
+    await clickButton('返回代理节点');
+    expect(document.querySelector('.cz-mg-advanced')).toBeNull();
+    expect(connect).not.toHaveBeenCalled();
+  });
+});
 
 describe('接口账号编辑', () => {
   const unchanged = { kind: 'api', accountId: 'acc-api-1', method: 'apiKey', route: { place: 'host' } };

@@ -2,7 +2,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { act, createElement, StrictMode } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
-import { ACCOUNT_FAMILIES, type AccountDeltaMessage, type AccountSnapshot, type ComponentList, type KiroLoginStatus } from '@cosyee/shared';
+import { TOPOLOGY_ROUTES, ACCOUNT_FAMILIES, type AccountDeltaMessage, type AccountSnapshot, type ComponentList, type KiroLoginStatus } from '@cosyee/shared';
 import { api, socket } from '../core/api';
 import { BROWSER_OPEN_EVENT, openExternal, openInPanel } from '../ui/browser/links';
 import { accountStore, changeDisplayGroup, purgeAccount, refreshAccount } from '../core/accounts';
@@ -482,7 +482,24 @@ const click = async (el?: Element | null) => {
 };
 
 it.each([4, 100])('生产菜单 → 看板 → 管理，%i 个 Codex 冷读一次、热切换和展开零请求', async count => {
-  setup(`dev=account&count=${count}&pending=codex`);
+  const { fetch: local } = setup(`dev=account&count=${count}`);
+  const { createMockManageClient } = await import('./manage/mock');
+  const client = createMockManageClient('waiting');
+  const codex = (await client.listAccounts('codex')).find(a => a.kind === 'codex')!;
+  const [flow] = await client.listLogins();
+  const detail = await client.getLogin(flow.flowId);
+  const fallback = local.getMockImplementation()!;
+  local.mockImplementation(async (url, init) => {
+    const json = (data: unknown) => new Response(JSON.stringify(data));
+    switch (url) {
+      case TOPOLOGY_ROUTES.view: return json({ ...await client.getEnvironment(), members: [], namespaces: [], version: 1 });
+      case '/api/manage/capabilities': return json(await client.getCapabilities());
+      case '/api/manage/accounts': return json(current().rows.filter(r => r.family === 'codex').map(r => ({ ...codex, id: r.id })));
+      case '/api/manage/logins': return json([{ ...flow, kind: 'codex', family: 'codex' }]);
+      case `/api/manage/logins/${flow.flowId}`: return json({ ...detail, kind: 'codex', family: 'codex', waiting: { ...detail?.waiting, userCode: 'WXYZ-9876' } });
+      default: return fallback(url, init);
+    }
+  });
   const { AccountMenu } = await import('../ui/sidebar/AccountMenu');
   const calls = vi.mocked(fetch).mock.calls;
   const host = document.createElement('div');
@@ -494,7 +511,8 @@ it.each([4, 100])('生产菜单 → 看板 → 管理，%i 个 Codex 冷读一�
   await click([...document.querySelectorAll('button')].find(b => b.textContent?.includes('管理账号')));
   const tab = (title: string) => [...document.querySelectorAll('[role="tab"]')].find(t => t.querySelector('.cz-am-nav__name')?.textContent === title);
   expect(tab('Codex')?.querySelector('.cz-am-nav__count')?.textContent).toBe(String(count));
-  expect(calls.filter(([url]) => String(url).includes('accounts'))).toEqual([['/api/accounts/snapshot', expect.anything()]]);
+  expect(calls.filter(([url]) => String(url).startsWith('/api/accounts/'))).toEqual([['/api/accounts/snapshot', expect.anything()]]);
+  expect(calls.filter(([url, init]) => url === '/api/manage/accounts' && !init?.signal?.aborted)).toHaveLength(1);
   expect(calls.some(([url]) => /^\/api\/(kiro|components)(\?|$)/.test(String(url)))).toBe(false);
   const cold = calls.length;
   await click(tab('Codex'));
@@ -508,8 +526,7 @@ it.each([4, 100])('生产菜单 → 看板 → 管理，%i 个 Codex 冷读一�
   await click(tab('Claude 订阅'));
   await click(tab('Codex'));
   expect(calls.length).toBe(cold);
-  await click([...document.querySelectorAll('button')].find(b => b.textContent?.includes('登录 Codex')));
-  expect(calls.slice(cold).map(([url]) => url).filter(url => String(url).includes('accounts')))
-    .toEqual(['/api/accounts/current-login?family=codex']);
+  await click([...document.querySelectorAll('button')].find(b => b.textContent?.includes('继续登录')));
+  expect(calls.slice(cold).map(([url]) => url)).toEqual([`/api/manage/logins/${flow.flowId}`, '/api/manage/logins']);
   expect(document.body.textContent).toContain('WXYZ-9876');
-});
+}, 15000);

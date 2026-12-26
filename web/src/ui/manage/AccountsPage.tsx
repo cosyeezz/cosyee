@@ -6,6 +6,7 @@ import {
   type AccountActionName,
   type AccountCapabilities,
   type AccountKind,
+  type DelegateAccountGroup,
   type AccountRemovalCheck,
   type LoginFlowSummary,
   type ManagedAccountView,
@@ -14,8 +15,10 @@ import {
 import { BrandIcon } from '../icons/BrandIcon';
 import { Icon } from '../icons/Icon';
 import { Button } from '../kit';
-import { CliInstall, CLI_OF, KiroEngines } from './CliInstall';
+import { CliInstall, CLI_OF } from './CliInstall';
+import { KiroEngines } from '../sidebar/AccountManager';
 import { AccountRow, type RemovalCheck, type RowMenuItem, type RowSummary } from '../sidebar/AccountManagerRow';
+import { UsageOverview, type UsageOverviewTarget } from '../ledger/UsageOverview';
 import { AccountTools } from './AccountTools';
 import { QuotaLines, tightestWindow, windowTone, remainingOf, type QuotaWindow } from '../sidebar/AccountQuota';
 import {
@@ -36,6 +39,7 @@ import type { AccountDisplayMeta, ManageEnvironment, PageNotice, SnapshotState }
 
 /** 单行线路图里最多带几个走同一出口的账号 */
 const PEERS = 3;
+const delegateLabels: Partial<Record<DelegateAccountGroup, string>> = { kirocli: 'Kiro CLI 默认' };
 
 /** 本段无需参数界面即可直接执行的无参动作（按 AccountActionPayloadMap 契约判断，不按账号类型判断） */
 export type VoidAccountActionName = 'reset-probe' | 'service-status' | 'service-start' | 'service-stop';
@@ -158,6 +162,7 @@ export interface AccountsPageProps {
   onShown: (account: ManagedAccountView, shown: boolean) => void;
   onToggleDisabled: (account: ManagedAccountView) => void;
   onSetDefault: (account: ManagedAccountView) => void;
+  onDelegate: (group: DelegateAccountGroup, id: string) => void;
   onTestAccount: (account: ManagedAccountView) => void;
   onRunAction: (account: ManagedAccountView, actionName: VoidAccountActionName) => void;
   /** 去代理节点页添加；带账号时是给它换线路 */
@@ -191,12 +196,13 @@ export function AccountsPage({
   onPreviewRemove,
   onRemoveAccount,
   onShown, onToggleDisabled,
-  onSetDefault,
+  onSetDefault, onDelegate,
   onTestAccount,
   onRunAction,
   onAddNode,
 }: AccountsPageProps) {
   const [closed, setClosed] = useState<ReadonlySet<string>>(new Set());
+  const [usage, setUsage] = useState<UsageOverviewTarget | 'all' | null>(null);
   const [tools, setTools] = useState<ManagedAccountView | 'groups' | null>(null);
   const [removingId, setRemovingId] = useState<string | null>(null);
   const [removalCheck, setRemovalCheck] = useState<RemovalCheck | null>(null);
@@ -295,10 +301,9 @@ export function AccountsPage({
     const tight = tightestWindow(quotaWindows);
     const summary: RowSummary = !showQuota
       ? { kind: 'none' }
-      : (meta?.summary
-        ?? (tight
-          ? { kind: 'pct', left: remainingOf(tight), tone: windowTone(tight) }
-          : { kind: 'none' }));
+      : tight
+        ? { kind: 'pct', left: remainingOf(tight), tone: windowTone(tight), reset: meta?.summary?.kind === 'pct' ? meta.summary.reset : undefined }
+        : meta?.summary ?? { kind: 'none' };
     const summaryTone = summary.kind === 'pct' ? summary.tone : 'ok';
     const flag = meta?.flag
       ?? (worstReportedCritical
@@ -314,6 +319,11 @@ export function AccountsPage({
       && (!act.places || act.places.includes(curRoute.place))
     ));
 
+    const delegates: DelegateAccountGroup[] = [];
+    if (account.loggedIn && !account.disabled) {
+      if (kind !== 'kiro' || curRoute.place !== 'vm') delegates.push(kind);
+      if (kind === 'kiro' && meta?.row && 'kiro' in meta.row && meta.row.kiro?.kirocli) delegates.push('kirocli');
+    }
     const menu: RowMenuItem[] = [
       {
         key: 'route',
@@ -341,6 +351,15 @@ export function AccountsPage({
           onSelect: () => onSetDefault(account),
         }]
         : []),
+      ...delegates.filter(group => !account.delegateDefaults.includes(group)).map(group => ({
+        key: `delegate:${group}`,
+        label: delegateLabels[group] ? `设为 ${delegateLabels[group]}` : '设为委派默认',
+        onSelect: () => onDelegate(group, account.id),
+      })),
+      {
+        key: 'usage', label: '查看用量', title: `查看「${title}」用量`,
+        onSelect: () => setUsage({ backend: account.family, account: account.id, accountName: title, plan: meta?.plan }),
+      },
       ...(account.capabilities.supportsTest
         ? [{
           key: 'test',
@@ -424,7 +443,10 @@ export function AccountsPage({
             flag,
             active: account.isDefault,
             disabled: account.disabled,
-            badges: account.displayGroup ? [{ text: account.displayGroup }] : [],
+            badges: [
+              ...(account.displayGroup ? [{ text: account.displayGroup }] : []),
+              ...account.delegateDefaults.map(group => ({ text: delegateLabels[group] ?? '委派默认', tone: 'delegate' as const })),
+            ],
             summary,
             hasQuota: account.capabilities.supportsQuota,
             shown: meta?.row?.showInQuota ?? account.shown,
@@ -501,9 +523,11 @@ export function AccountsPage({
             <BrandIcon kind={kind} size={16} />
             {kindTitle(kind)}
           </h3>
+          {usage && <UsageOverview initial={usage === 'all' ? null : usage} onClose={() => setUsage(null)} />}
           {tools && <AccountTools client={client} kind={kind} family={familyOfKind(kind)} account={tools === 'groups' ? undefined : tools}
             reload={reload} close={() => setTools(null)} />}
           <div className="cz-am-head-acts">
+            <Button size="sm" onClick={() => setUsage('all')}>总用量</Button>
             <Button size="sm" onClick={() => setTools('groups')}>分组与清理</Button>
             <RouteMenu
               capabilities={kindCap}

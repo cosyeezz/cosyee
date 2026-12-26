@@ -276,7 +276,9 @@ export function useLoginFlow(client: ManageClient): UseLoginFlowResult {
 
   useEffect(() => {
     mountedRef.current = true;
-    void refreshList();
+    // 等同一轮的状态订阅重建客户端生命周期，避免 StrictMode 重挂时沿用已取消的信号。
+    let disposed = false;
+    void Promise.resolve().then(() => { if (!disposed) void refreshList(); });
     const unsub = client.subscribeLoginEvents((event) => {
       void refreshList();
       if (openFlowIdRef.current === event.flowId && !cancellingFlowsRef.current.has(event.flowId)) {
@@ -289,6 +291,7 @@ export function useLoginFlow(client: ManageClient): UseLoginFlowResult {
       if (id && !cancellingFlowsRef.current.has(id)) void fetchFlow(id, true);
     });
     return () => {
+      disposed = true;
       mountedRef.current = false;
       offReconnect?.();
       unsub();

@@ -1,6 +1,7 @@
 // 统一配置页外框：账号 / 代理节点 / 虚拟机。所有数据经 ManageClient 访问，登录流程经 useLoginFlow 统一管理。
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
+import { ACCOUNT_KIND_ENGINE } from '@cosyee/shared';
 import type {
   AccountCapabilities,
   AccountKind,
@@ -66,6 +67,8 @@ function errorText(error: unknown, fallback = '操作失败，请重试'): strin
 const LOGIN_BUSY_TEXT = '上一个登录操作还没完成，请稍后再试';
 
 /** 去代理节点页之前在做什么 */
+const AdvancedNetwork = lazy(async () => ({ default: (await import('../evolve/topology/NetworkTopology')).NetworkTopology }));
+
 type Origin = { kind: AccountKind; accountId?: string; flowId?: string };
 
 /** 换位置遇重复时的等待确认态 */
@@ -100,6 +103,7 @@ export function ManageDialog({
   initialAccount,
   initialFlowId,
 }: ManageDialogProps) {
+  const [advanced, setAdvanced] = useState(false);
   const [tab, setTab] = useState<ManageTab>(initialTab);
   const [kind, setKind] = useState<AccountKind>(initialKind ?? 'claude');
   const [mapId, setMapId] = useState<string | null>(initialAccount ?? null);
@@ -179,8 +183,7 @@ export function ManageDialog({
       setSnapshotError(null);
       // 只在首次读到列表时定位，之后的刷新不得把用户切走的类型拉回来
       if (first && initialAccount) {
-        const hit = nextAccounts.find(a => a.id === initialAccount && (!initialKind || a.kind === initialKind
-          || (initialKind === 'claude' && (a.kind === 'api' || a.kind === 'kiro'))));
+        const hit = nextAccounts.find(a => a.id === initialAccount && (!initialKind || a.kind === initialKind || a.family === initialKind));
         if (hit) setKind(hit.kind);
       }
       return true;
@@ -573,6 +576,7 @@ export function ManageDialog({
                 items={TABS}
                 value={tab}
                 onChange={(next) => {
+                  setAdvanced(false);
                   setTab(next);
                   if (next !== 'nodes') setOrigin(null);
                 }}
@@ -590,7 +594,7 @@ export function ManageDialog({
             {tab === 'accounts' && (
               <AccountsPage
                 client={client}
-                install={install && (kind === initialKind || kind === 'api' && initialKind === 'claude')}
+                install={install && !!initialKind && ACCOUNT_KIND_ENGINE[kind] === ACCOUNT_KIND_ENGINE[initialKind]}
                 reload={() => void loadSnapshot()}
                 accounts={accounts}
                 capabilitiesMap={capabilitiesMap}
@@ -647,6 +651,7 @@ export function ManageDialog({
                     }
                   });
                 }}
+                onDelegate={(group, id) => void runTask(`delegate-${group}`, () => client.setDelegateDefault(group, id), { success: '已设为委派默认' })}
                 onShown={(a, shown) => void runTask(`shown-${a.kind}-${a.id}`, () => client.setShown(a.kind, a.id, shown), { refresh: true })}
                 onToggleDisabled={(a) => {
                   void runTask(`disable-${a.id}`, () => client.setDisabled(a.kind, a.id, !a.disabled), {
@@ -679,8 +684,17 @@ export function ManageDialog({
                 onAddNode={(a) => goNodes({ kind: a?.kind ?? kind, accountId: a?.id })}
               />
             )}
-            {tab === 'nodes' && (
+            {tab === 'nodes' && advanced && client.topology && (
+              <section className="cz-mg-advanced" role="tabpanel" aria-label="高级网络设置">
+                <Button size="sm" onClick={() => setAdvanced(false)}>返回代理节点</Button>
+                <Suspense fallback={<span>正在加载网络设置…</span>}>
+                  <AdvancedNetwork active connectedModel={client.topology} />
+                </Suspense>
+              </section>
+            )}
+            {tab === 'nodes' && !advanced && (
               <NodesPage
+                onAdvanced={() => setAdvanced(true)}
                 accounts={accounts}
                 env={env}
                 client={client}
@@ -714,7 +728,7 @@ export function ManageDialog({
         document.body,
       )}
 
-      {client.topology && <NetworkReview model={client.topology} />}
+      {!advanced && client.topology && <NetworkReview model={client.topology} />}
       {loginDialogOpen && (
         <LoginDialog
           client={client}
@@ -742,6 +756,11 @@ export function ManageDialog({
             await loginFlow.resolveDuplicate(id, decision);
             await loadSnapshot();
           }}
+          onSetDefault={activeFlow?.status === 'done' && activeFlow.accountId && !activeAccount?.isDefault && !activeAccount?.disabled ? () => {
+            setDraft(null);
+            loginFlow.hide();
+            void runTask(`default-${activeFlow.accountId}`, () => client.setActive(activeFlow.kind, activeFlow.accountId), { success: '已设为默认账号' });
+          } : undefined}
           onHide={() => {
             setDraft(null);
             loginFlow.hide();

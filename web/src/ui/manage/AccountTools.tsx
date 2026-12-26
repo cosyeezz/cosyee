@@ -129,7 +129,7 @@ export function AccountTools({ client, kind, family, account, close, reload }: P
         } })}>清理重复账号</Button>
         <b>已移除账号</b>
         {client.removed().filter(r => r.family === family).map(r => <Button key={r.id} onClick={() => setReview({
-          title: `彻底清理「${r.label || r.id}」？本地数据删除后无法恢复。`, apply: () => client.purge(kind, r.id),
+          title: `彻底清理「${r.label || r.id}」？本地数据删除后无法恢复。`, apply: () => client.purge(r.kind, r.id),
         })}>彻底清理 · {r.label || r.id}</Button>)}
       </>}
     </fieldset>
