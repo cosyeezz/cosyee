@@ -370,14 +370,14 @@ describe('独立账号目录（isolated）', () => {
         const profile = vi.fn(async (): Promise<Record<string, unknown> | null> => ({ accountUuid: 'iso-uuid', emailAddress: 'iso@example.invalid' }));
         const spawnLogin = vi.fn(() => makeFakeChild());
         const ready = vi.fn(() => true);
-        const { accounts } = await openAccounts({ spawnLogin, vmLogin: { ready, profile, page,
+        const { accounts, store } = await openAccounts({ spawnLogin, vmLogin: { ready, profile, page,
           start: async (_id, signal) => {
             await start?.(signal);
             const exited = new Promise<{ code: number | null; signal: null }>(r => { exit = code => r({ code, signal: null }); });
             return { child, pid: 1, exited, stop };
           } } });
         const id = accounts.createPending({ label: '虚拟机账号' });
-        return { accounts, id, dir: accounts.dirFor(id)!, child, exit: (code: number | null) => exit(code), stop, end, page, profile, spawnLogin };
+        return { accounts, store, id, dir: accounts.dirFor(id)!, child, exit: (code: number | null) => exit(code), stop, end, page, profile, spawnLogin };
       }
 
       it('同时装配两种登录器时，本机新账号只启动本机登录', async () => {
@@ -387,6 +387,21 @@ describe('独立账号目录（isolated）', () => {
         expect(t.spawnLogin).toHaveBeenCalledOnce();
         expect(start).not.toHaveBeenCalled();
         t.accounts.cancelLogin(login.loginId);
+      });
+
+      it('没选位置或位置与目录不符的账号不能重新登录，两边都不启动', async () => {
+        const start = vi.fn(async () => {});
+        const t = await setup(start);
+        t.store.accountDb.setPlace({ family: 'claude', id: t.id }, 'host');
+        expect(() => t.accounts.startLogin({ accountId: t.id })).toThrow('账号目录与运行位置不符');
+        const dir = path.join(accountsRoot(), 'unset001');
+        fs.mkdirSync(dir, { recursive: true });
+        t.store.accountDb.setNodeBindingCheck(() => 'node');
+        t.store.accountDb.write([{ op: 'add', family: 'claude', account: { id: 'unset001', label: '没选位置', dir, createdAt: 1 } }]);
+        expect(t.store.accountDb.placeOf({ family: 'claude', id: 'unset001' })).toBeNull();
+        expect(() => t.accounts.startLogin({ accountId: 'unset001' })).toThrow('请先选择运行位置');
+        expect(start).not.toHaveBeenCalled();
+        expect(t.spawnLogin).not.toHaveBeenCalled();
       });
 
       it('真实地址只交给登录页，授权码送达，成功后登记展示信息', async () => {

@@ -21,6 +21,8 @@ import { startServer } from './server.js';
 import { testDual, testSessionStore } from './engine/testing/testDual.js';
 import { testResourceRequest } from './engine/testing/specFixture.js';
 
+const dots = () => ({ markInflight: vi.fn(), clearInflight: vi.fn(), setBackground: vi.fn(), setRunning: vi.fn() }) as never;
+
 const noGit = async () => {
   throw new Error('no git');
 };
@@ -215,7 +217,7 @@ process.stdin.on('end', () => {
     });
     const m = new Manager({ sessionStore: testSessionStore(),
       dual: testDual(),
-      dots: {} as never,
+      dots: dots(),
       sessions: {} as never,
       delegateBackends: { claude: okBackend('claude'), agy: okBackend('agy') },
       subagents: {
@@ -285,7 +287,7 @@ process.stdin.on('end', () => {
     });
     const m = new Manager({ sessionStore: testSessionStore(),
       dual: testDual(),
-      dots: {} as never,
+      dots: dots(),
       sessions: {} as never,
       delegateBackends: { claude: okBackend('claude'), agy: okBackend('agy') },
       subagents: {
@@ -322,7 +324,7 @@ process.stdin.on('end', () => {
     });
     const m = new Manager({ sessionStore: testSessionStore(),
       dual: testDual(),
-      dots: {} as never,
+      dots: dots(),
       sessions: {} as never,
       delegateBackends: { claude: okBackend('claude'), agy: okBackend('agy') },
       subagents: {

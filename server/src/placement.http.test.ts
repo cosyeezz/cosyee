@@ -32,9 +32,9 @@ afterEach(async () => {
 });
 
 type Dispatch = (req: IncomingMessage, res: ServerResponse) => void;
-function request(dispatch: Dispatch, method: string, url: string, hint?: string) {
+function request(dispatch: Dispatch, method: string, url: string, hint?: string, agentToken?: string) {
   const stream = new PassThrough();
-  const req = Object.assign(stream, { method, url, headers: { host: '127.0.0.1:12345', 'x-cosyee-browser-profile': hint } });
+  const req = Object.assign(stream, { method, url, headers: { host: '127.0.0.1:12345', 'x-cosyee-browser-profile': hint, 'x-cosyee-agent-token': agentToken } });
   let status: number;
   const result = new Promise<{ status: number; body: unknown }>(resolve => {
     const res = { req, writeHead(code: number) { status = code; }, end(data: string) { resolve({ status, body: JSON.parse(data) }); } };
@@ -49,8 +49,8 @@ function policyFixture() {
   const vm = { status: async () => ({ kind: 'wsl2', state: 'running' }), onState: () => () => {}, ensure: async () => {}, drain: async () => {}, stop: async () => {} } as unknown as VmHost;
   const vmPolicy = createVmLifecycle({ vm, initialPolicy: initial, policyStore: { read: async () => initial, write } });
   cleanup.push(() => vmPolicy.shutdown());
-  const handler = createHandler({ port: () => 12345, vmPolicy } as unknown as HttpDeps);
-  return { write, vmPolicy, get: () => request(handler, 'GET', '/api/vm-policy')(), put: (body: unknown) => request(handler, 'PUT', '/api/vm-policy')(body) };
+  const handler = createHandler({ port: () => 12345, vmPolicy, agentToken: 'agent-token' } as unknown as HttpDeps);
+  return { handler, write, vmPolicy, get: () => request(handler, 'GET', '/api/vm-policy')(), put: (body: unknown) => request(handler, 'PUT', '/api/vm-policy')(body) };
 }
 
 it('策略 GET / PUT 返回实际占用和两端边界值，非法输入不落盘', async () => {
@@ -70,6 +70,15 @@ it('策略 GET / PUT 返回实际占用和两端边界值，非法输入不落�
     }
     expect(write).toHaveBeenCalledTimes(2);
   } finally { lease.release(); }
+});
+
+it.each(['agent-token', '伪造'])('代理令牌（%s）不能读写策略', async token => {
+  const { handler, write } = policyFixture();
+  for (const method of ['GET', 'PUT']) {
+    expect(await request(handler, method, '/api/vm-policy', undefined, token)({ idleMinutes: 5, resident: true }))
+      .toMatchObject({ status: 403, body: { error: '虚拟机策略仅限界面会话' } });
+  }
+  expect(write).not.toHaveBeenCalled();
 });
 
 it('策略持久化失败后 GET 仍是旧值，可重试', async () => {

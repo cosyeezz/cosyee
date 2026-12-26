@@ -111,6 +111,8 @@ function loginFiles(dir: string, uuid: string, name: string) {
 /** 默认账号 + 两个已登录的 Claude 订阅账号（w1 / w2） */
 async function seedAccounts() {
   const store = await openStore();
+  // 生产启动时先给已有账号填运行位置再建账号管理器；没有位置的账号不会成为当前账号。
+  store.accountDb.setPlace({ family: 'claude', id: DEFAULT_ID }, 'host');
   loginFiles(base, 'u-default', 'Main');
   for (const [id, n] of [['work0001', 1], ['work0002', 2]] as const) {
     const dir = path.join(root, id);

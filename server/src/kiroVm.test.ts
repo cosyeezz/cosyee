@@ -57,7 +57,7 @@ class FakeProc extends EventEmitter {
   get driver() { return { child: this as unknown as ChildProcess, pid: 1, exited: this.exited, stop: this.stop }; }
 }
 
-interface Opts { isolated?: boolean; ready?: boolean; startError?: Error; startTimeoutMs?: number; loginTimeoutMs?: number; running?: number }
+interface Opts { isolated?: boolean; ready?: boolean; startError?: Error; startTimeoutMs?: number; loginTimeoutMs?: number; running?: number; placeOf?: (id: string) => 'host' | 'vm' | null }
 
 async function harness(o: Opts = {}) {
   const { ready = true } = o;
@@ -88,6 +88,7 @@ async function harness(o: Opts = {}) {
       generation: id => row(id)?.generation,
       kiroEmailTaken: (email, except) => accounts.kiroEmailTaken(email, except),
       running: () => o.running ?? 0,
+      placeOf: o.placeOf,
       stopAccountProcesses: async () => {},
       commitNew: (id, dir, label, models) => accounts.commitNewKiro(id, dir, label, models),
       commitRelogin: (id, label, models, generation) => accounts.commitReloginKiro(id, label, models, generation),
@@ -341,6 +342,33 @@ describe('本机 kiro.rs 与虚拟机账号隔离', () => {
     expect(fetch).not.toHaveBeenCalled();
     expect(h.request).not.toHaveBeenCalled();
     expect(fs.existsSync(path.join(tmp, 'kiro-rs'))).toBe(false);
+  });
+
+  it('没选位置或位置与目录不符时不能重新登录', async () => {
+    let place: 'host' | null = null;
+    const h = await harness({ placeOf: () => place });
+    const { id, dir } = h.add('a', 'old');
+    const login = () => h.service.startLogin({ accountId: id, method: 'google' });
+    expect(login).toThrow('请先选择运行位置');
+    expect(h.service.reloginProblem(id)).toBe('请先选择运行位置');
+    place = 'host';
+    expect(login).toThrow('账号目录与运行位置不符');
+    expect(h.start).not.toHaveBeenCalled();
+    keepsOld(dir);
+  });
+
+  it('没选位置的本机目录账号不算本机账号，选了才自动安装', async () => {
+    let place: 'host' | null = null;
+    const { service, accounts } = await harness({ placeOf: () => place });
+    vi.spyOn(accounts, 'listKiroAccounts').mockReturnValue([{ id: 'aaaa1111', dir: path.join(tmp, 'local-accounts', 'aaaa1111'), label: 'A' }]);
+    const build = vi.spyOn(service.engine, 'startBuild').mockImplementation(() => { throw new Error('不真的下载'); });
+    service.init();
+    expect(service.serviceStatus().accounts).toBe(0);
+    expect(build).not.toHaveBeenCalled();
+    place = 'host';
+    service.init();
+    expect(service.serviceStatus().accounts).toBe(1);
+    expect(build).toHaveBeenCalledOnce();
   });
 
   it('连通性测试走虚拟机，没登录时不测', async () => {

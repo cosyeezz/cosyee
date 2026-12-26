@@ -183,6 +183,15 @@ describe('账号放置', () => {
     expect(f.registry.gate.holders(ref)).toEqual([]);
   });
 
+  it('资源已声明只读挂载项目目录时，不再追加可写挂载', async () => {
+    const f = setup();
+    const readonly = { host: cwd, guest: paths.toGuest(cwd), mode: 'ro' as const };
+    await f.p.mount(ref, [readonly], cwd);
+    expect(f.mount).toHaveBeenLastCalledWith([f.extra, readonly]);
+    await f.p.mount(ref, [f.resource], cwd);
+    expect(f.mount).toHaveBeenLastCalledWith([{ ...readonly, mode: 'rw' }, f.extra, f.resource]);
+  });
+
   it('idle 启动核验，复用账号沙箱，挂项目及资源，历史保留宿主路径', async () => {
     const f = setup();
     f.change('idle');

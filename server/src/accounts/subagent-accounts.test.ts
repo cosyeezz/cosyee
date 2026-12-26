@@ -32,9 +32,10 @@ const rows: AccountRow[] = [
 ];
 
 describe('子代理展示候选', () => {
-  it.each(rows)('$family 排除停用、已退出和确认失效；未知只保留旧列表允许的非默认账号', row => {
+  it.each(rows)('$family 排除停用、没选位置、已退出和确认失效；未知只保留旧列表允许的非默认账号', row => {
     expect(subagentOption(row)).toBeDefined();
     expect(subagentOption({ ...row, disabled: true })).toBeUndefined();
+    expect(subagentOption({ ...row, place: null })).toBeUndefined();
     for (const status of ['loggedOut', 'invalid'] as const) {
       expect(subagentOption({ ...row, login: { ...row.login, status } })).toBeUndefined();
     }

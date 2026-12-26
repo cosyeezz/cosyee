@@ -298,6 +298,40 @@ describe('虚拟机账号不启动本机 agy', () => {
     expect(h.vmQuota).not.toHaveBeenCalled();
   });
 
+  it('没选位置的账号只列出来，不当作可用账号，也不能登录或测试', async () => {
+    const h = harness();
+    h.store.accountDb.setNodeBindingCheck(() => 'node');
+    add(h, 'aaaa1111', { email: 'a@x.io', host: true });
+    expect(h.store.accountDb.placeOf({ family: 'agy', id: 'aaaa1111' })).toBeNull();
+    expect(h.accounts.activeId()).toBeNull();
+    expect(h.accounts.accountFor('aaaa1111')).toBeNull();
+    expect(h.accounts.list({ probe: false }).list).toEqual([expect.objectContaining({ id: 'aaaa1111', loggedIn: false, active: false })]);
+    await expect(h.accounts.testAccount('aaaa1111')).rejects.toThrow('请先选择运行位置');
+    expect(() => h.accounts.startLogin({ accountId: 'aaaa1111' })).toThrow('请先选择运行位置');
+    // 后面有能用的账号时跳过它
+    add(h, 'bbbb2222', { email: 'b@x.io' });
+    expect(h.accounts.activeId()).toBe('bbbb2222');
+    h.noHost();
+  });
+
+  it('本机网络不可用只拦本机账号', async () => {
+    const h = harness({ hostBlocked: () => '本机网络不可用' });
+    add(h, 'aaaa1111', { email: 'a@x.io', host: true });
+    add(h, 'bbbb2222', { email: 'b@x.io' });
+    await expect(h.accounts.testAccount('aaaa1111')).rejects.toThrow('本机网络不可用');
+    expect(() => h.accounts.startLogin({ accountId: 'aaaa1111' })).toThrow('本机网络不可用');
+    expect(await h.accounts.testAccount('bbbb2222')).toMatchObject({ ok: true });
+    await openPage(h, 'bbbb2222');
+    h.noHost();
+  });
+
+  it('列表不从虚拟机账号的凭据里读邮箱', () => {
+    const h = harness();
+    add(h, 'aaaa1111', { email: 'a@x.io', host: true });
+    add(h, 'bbbb2222', { email: 'b@x.io' });
+    expect(h.accounts.list({ probe: false }).list.map(a => a.email)).toEqual(['a@x.io', null]);
+  });
+
   it('本机的环境变量和参数都不接受独立目录', async () => {
     const dir = path.join(isolatedAccountsRoot('agy'), 'aaaa1111');
     fs.mkdirSync(dir, { recursive: true });
