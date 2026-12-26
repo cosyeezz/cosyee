@@ -6,7 +6,7 @@ import path from 'node:path';
 import { PassThrough } from 'node:stream';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { fault, type DriverContext, type DriverEvent, type DriverSession, type DriverStart, type EngineAdapter, type ResourceRequest } from '../contract.js';
-import { testDriverStart, testSessionSpec, testResourceRequest } from '../testing/specFixture.js';
+import { testDriverStart, testSessionSpec, testResourceRequest, type LegacyResourceRequestInput } from '../testing/specFixture.js';
 import { agyAgentForSpec } from '../adapters/agy/agents.js';
 import { codeBuddyArgs } from '../adapters/codebuddy/protocol.js';
 import { CodexPool } from '../adapters/codex/pool.js';
@@ -26,6 +26,7 @@ import type { Session as RuntimeSession } from '../runtime/session.js';
 import { createHostTestRegistry, createTestResources } from '../runtime/testing.js';
 import { setDelegateTuning } from '../../delegate/tuning.js';
 import { createResourceResolver } from './application.js';
+import { configuredMode } from './applicationSkills.js';
 import { registerTestEngineProfile } from '../spec.js';
 
 registerTestEngineProfile('unknown');
@@ -51,7 +52,7 @@ afterEach(async () => {
 const paths = { toGuest: (host: string) => '/shared/' + path.relative(root, host).replaceAll('\\', '/'), toHost: () => null };
 const resolver = () => createResourceResolver(() => ({ configDir: accountDir, pluginDir, definitions: [], prompt: () => '',
   policy: { skills: { 'cosyee:mine': 'on' } } }));
-const request = (o: Partial<ResourceRequest> = {}): ResourceRequest =>
+const request = (o: Partial<LegacyResourceRequestInput> = {}): ResourceRequest =>
   (testResourceRequest({ type: 'claude', accountId: 'a', cwd, kind: 'chat', unattended: false, ephemeral: false, paths, ...o }));
 
 describe('虚拟机里的主会话资源', () => {
@@ -72,6 +73,15 @@ describe('虚拟机里的主会话资源', () => {
   it('本机会话仍读账号自己的目录', async () => {
     const { resources } = await resolver().resolve(request({ paths: undefined }));
     expect(resources.mcp.map(m => m.name)).toContain('local');
+  });
+
+  it('临时会话不扫描技能，也不带入账号和项目的外部 MCP', async () => {
+    const { resources } = await resolver().resolve(request({ paths: undefined, ephemeral: true }));
+    expect(resources.skills).toEqual([]);
+    expect(resources.mcp).toEqual([]);
+    const mode = (ephemeral: boolean) => configuredMode('mine', { overrides: { mine: 'on' }, seen: [] }, undefined, request({ ephemeral }));
+    expect(mode(false)).toBe('on');
+    expect(mode(true)).toBe('off');
   });
 
   it.each(['agy', 'kirocli'])('%s 主会话同样能用内置 Skill，不带入本机 MCP', async type => {

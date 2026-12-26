@@ -662,9 +662,9 @@ echo ${version} > /opt/engine/version`], '虚拟机 Node 安装失败', { input:
   }
   const host: VmHost = {
     paths: drvfs,
-    installedLocally() {
-      if (platform !== 'win32') return false;
-      return existsSync(marker) || existsSync(readyFile) || existsSync(restartFile) || existsSync(join(disk, 'ext4.vhdx'));
+    knownStatus() {
+      if (platform === 'win32' && [marker, readyFile, restartFile, join(disk, 'ext4.vhdx')].some(f => existsSync(f))) return null;
+      return { ...current };
     },
     async status() {
       if (platform !== 'win32' || closed || pending || current.state === 'fault') return { ...current };

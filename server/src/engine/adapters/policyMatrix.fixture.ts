@@ -389,7 +389,7 @@ export async function resolveWithEditBridge(
     },
   };
   const resolver = createResourceResolver(r => {
-    if (r.kind === 'delegate') {
+    if (r.spec.origin.source === 'peer') {
       return {
         configDir: null,
         definitions: [EDIT_BRIDGE_PROBE_SPEC],

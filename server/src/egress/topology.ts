@@ -220,9 +220,8 @@ export class TopologyService {
   }
 
   private async currentVmStatus(probeVm: boolean): Promise<EngineVmStatus> {
-    if (!probeVm && this.o.vm.installedLocally && !this.o.vm.installedLocally()) {
-      return this.lastKnownVmStatus ? { ...this.lastKnownVmStatus } : { kind: 'wsl2', state: 'missing' };
-    }
+    const known = probeVm ? null : this.o.vm.knownStatus?.();
+    if (known) return { ...(this.lastKnownVmStatus ?? known) };
     const status = await this.o.vm.status();
     this.lastKnownVmStatus = { ...status };
     return status;

@@ -487,6 +487,14 @@ it('assemble directory 按账号位置解析站点：虚拟机/未选网 Agy、�
             : { mode: 'proxy', placement: 'vm', state: 'ok' },
         onChange: () => () => {},
       },
+      route: {
+        routeOf: (ref: { type: string; accountId: string }) => {
+          const ns = nsMap[`${ref.type}:${ref.accountId}`];
+          if (ns == null) return { place: 'host' };
+          return ns ? { place: 'vm', via: 'node', nodeId: ns } : { place: 'vm', via: 'unset' };
+        },
+        onChange: () => () => {},
+      },
     },
   } as never));
   const local = dual.local;

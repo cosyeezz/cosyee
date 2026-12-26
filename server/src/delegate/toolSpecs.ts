@@ -1,7 +1,8 @@
 import { posix, win32 } from 'node:path';
 import { isSafeId } from '../paths.js';
 import type { CosyeeToolResult } from '../engine/contract.js';
-import { permittedInMode, type ToolDefinition } from '../engine/tools/session.js';
+import { permittedInMode } from '../engine/resources/tools.js';
+import type { ToolDefinition } from '../engine/tools/session.js';
 import {
   agentNames, type AgentAccess, type AgentInvocation, type AgentName, type AgentPorts,
   type AgentRender, type AgentRoute, type AgentScope,

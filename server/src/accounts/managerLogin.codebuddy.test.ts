@@ -1,0 +1,194 @@
+import type { ChildProcess } from 'node:child_process';
+import { EventEmitter } from 'node:events';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { PassThrough } from 'node:stream';
+import { afterEach, expect, it, vi } from 'vitest';
+import type { AccountKind } from '@cosyee/shared';
+import { StateStore } from '../workspaces.js';
+import { accountUseCount } from './account-purge.js';
+import { loginDeps, occupyIdentity } from './managerLoginTestHelper.js';
+import { createCodebuddyAdapter } from './adapters/codebuddy.js';
+import { CodeBuddyAccounts } from './codebuddy.js';
+import { credFileIn } from './codebuddy-env.js';
+import { AccountDatabase } from './database.js';
+import { createAccountFacade, type AccountFacadeDeps } from './facade.js';
+import { hasStagingMarker } from './loginStaging.js';
+import { createRouteResolver } from './route.js';
+import type { AdapterLoginContext, AdapterLoginOutcome } from './types.js';
+
+const family = 'codebuddy';
+const route = { place: 'host' } as const;
+const options = { method: 'importLocal', label: 'A' };
+let teardown: () => Promise<void>;
+afterEach(async () => { await teardown(); vi.restoreAllMocks(); vi.unstubAllEnvs(); });
+
+function writeCred(file: string, uid: string, seq: number) {
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  fs.writeFileSync(file, JSON.stringify({ account: { uid, type: 'personal' }, auth: { accessToken: `fake-${seq}`, refreshToken: 'synthetic' } }));
+}
+
+function browser(dir: string, seq: number) {
+  const proc = Object.assign(new EventEmitter(), { stdin: new PassThrough(), stdout: new PassThrough(), stderr: new PassThrough(),
+    exitCode: null as number | null, signalCode: null, kill: vi.fn(() => { proc.exitCode = 1; proc.emit('close', 1); }) });
+  const reply = (obj: unknown) => proc.stdout.write(JSON.stringify(obj) + '\n');
+  let request = 0;
+  proc.stdin.on('data', chunk => {
+    const { method, id } = JSON.parse(chunk.toString());
+    if (method === 'initialize') reply({ id, result: { authMethods: [{ id: 'internal' }] } });
+    if (method === 'authenticate') {
+      request = id;
+      reply({ method: '_codebuddy.ai/authUrl', params: { authUrl: 'https://codebuddy.cn/synthetic' } });
+    }
+  });
+  return { dir, proc, finish(uid = 'one') {
+    writeCred(credFileIn(dir), uid, seq);
+    reply({ id: request, result: {} });
+  } };
+}
+
+function setup(timeout = 5000) {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'cosyee-login-codebuddy-'));
+  const root = path.join(tmp, 'accounts');
+  vi.stubEnv('COSYEE_CODEBUDDY_ACCOUNTS_DIR', root);
+  const local = credFileIn(path.join(tmp, 'local'));
+  writeCred(local, 'one', 0);
+  const db = new AccountDatabase({ file: ':memory:' });
+  const before = db.snapshot();
+  const store = Object.create(StateStore.prototype, { accountDb: { value: db }, state: { get: () => db.legacyFields() } }) as StateStore;
+  const changed = vi.fn();
+  const children: ReturnType<typeof browser>[] = [];
+  const deps = { store, onChanged: changed, resolveCodeBuddy: () => 'fake', localCredFile: () => local,
+    spawnAcp: (_: string, env: NodeJS.ProcessEnv) => {
+      const c = browser(path.dirname(env.CODEBUDDY_CONFIG_DIR!), children.length + 1);
+      children.push(c);
+      return c.proc as unknown as ChildProcess;
+    } };
+  const manager = new CodeBuddyAccounts(deps);
+  let prepared: AdapterLoginOutcome | undefined;
+  let context!: AdapterLoginContext;
+  let release!: () => void;
+  const gate = new Promise<void>(resolve => { release = resolve; });
+  const mapped = loginDeps(family, manager, db);
+  const adapter = createCodebuddyAdapter({ ...mapped, rootDir: () => root,
+    async beginLogin(ctx) {
+      context = ctx;
+      const h = await mapped.beginLogin(ctx);
+      return { ...h, done: h.done.then(async result => { prepared = result; await gate; return result; }) };
+    } });
+  const acquire = vi.fn();
+  const facade = createAccountFacade({ db, adapters: { codebuddy: adapter } as Record<AccountKind, typeof adapter>,
+    routeResolver: createRouteResolver({ placeOf: () => 'host', nodeIdOfNamespace: () => null }),
+    vmLifecycle: { acquire } as unknown as AccountFacadeDeps['vmLifecycle'], loginTimeoutMs: timeout,
+    checkUsage: () => ({ running: 0, boundSessions: 0, isDefault: false, delegateDefault: [] }),
+    onDelegateDefaultChanged: vi.fn(), purgeAccount: vi.fn(), checkRoute: vi.fn(), readNetworkBinding: vi.fn(), setNetworkBinding: vi.fn(), clearNetworkBinding: vi.fn() });
+  teardown = async () => {
+    release(); await facade.dispose(); manager.dispose(); db.close();
+    expect(acquire).not.toHaveBeenCalled();
+    expect(children.every(c => c.proc.exitCode !== null)).toBe(true);
+    if (path.dirname(tmp) === os.tmpdir() && path.basename(tmp).startsWith('cosyee-login-codebuddy-')) fs.rmSync(tmp, { recursive: true, force: true });
+  };
+  const start = async (accountId?: string) => {
+    const flow = facade.startLogin({ kind: family, route, method: 'browser', label: 'B', accountId }).flowId;
+    await vi.waitFor(() => expect(!!facade.getLogin(flow)?.waiting?.url).toBe(true), { interval: 5 });
+    return flow;
+  };
+  const wait = (id: string, status: string) => vi.waitFor(() => expect(facade.getLogin(id)?.status).toBe(status), { interval: 5 });
+  return { tmp, root, before, deps, manager, db, changed, facade, start, wait, children, release, prepared: () => prepared, context: () => context };
+}
+
+it('网页协议关闭进程后才交付；重登失败不改变原文件和账号行', async () => {
+  const s = setup();
+  const { start, manager, db, changed, facade, wait, children } = s;
+  const flow = await start();
+  expect(() => manager.startLogin(options)).toThrow(/已有一个登录/);
+  const c = children[0]!;
+  c.proc.kill.mockImplementationOnce(() => {});
+  c.finish(); await vi.waitFor(() => expect(c.proc.kill).toHaveBeenCalled());
+  expect(s.prepared()).toBeUndefined();
+  expect(() => manager.startLogin(options)).toThrow(/已有一个登录/);
+  c.proc.kill(); await vi.waitFor(() => expect(s.prepared()).toBeDefined());
+  expect(c.proc.exitCode).not.toBeNull();
+  expect(hasStagingMarker(c.dir)).toBe(true);
+  expect(db.snapshot()).toEqual(s.before);
+  expect(changed).not.toHaveBeenCalled();
+  s.release(); await wait(flow, 'done');
+  const id = facade.getLogin(flow)!.accountId!;
+  const key = { family, id } as const;
+  expect(manager.reloginProblem(id)).toBeNull();
+  expect(db.get(key)).toMatchObject({ label: 'B', source: 'browser', dir: c.dir });
+  expect((await manager.inspectAccountDir(c.dir, 'host')).identityHash).toBe(db.get(key)?.identityHash);
+  expect(hasStagingMarker(c.dir)).toBe(false);
+  const file = credFileIn(c.dir);
+  const old = fs.readFileSync(file);
+  for (const mode of ['failure', 'cancel', 'identity', 'occupied', 'write', 'success']) {
+    const release = mode === 'occupied' ? occupyIdentity(db, key) : undefined;
+    const retry = await start(id);
+    const child = children.at(-1)!;
+    expect(old.equals(fs.readFileSync(file))).toBe(true);
+    const spy = vi.spyOn(db, 'write');
+    if (mode === 'write') spy.mockImplementationOnce(() => { throw new Error('写入失败'); });
+    if (mode === 'cancel') await facade.cancelLogin(retry);
+    else if (mode === 'failure') child.proc.kill();
+    else child.finish(mode === 'identity' ? 'other' : 'one');
+    await wait(retry, mode === 'success' ? 'done' : 'failed');
+    spy.mockRestore();
+    release?.();
+    expect(old.equals(fs.readFileSync(file))).toBe(mode !== 'success');
+    expect(accountUseCount(db, key)).toBe(0);
+    expect(fs.existsSync(child.dir)).toBe(false);
+    expect(db.get(key)?.generation).toBe(mode === 'success' ? 2 : 1);
+    expect(changed).toHaveBeenCalledTimes(mode === 'success' ? 2 : 1);
+  }
+  db.write([{ op: 'active', family, id }]);
+  changed.mockClear();
+  const mapped = loginDeps(family, manager, db);
+  await mapped.setActive(null); await mapped.setActive(null);
+  expect(db.snapshot().active.codebuddy).toBeNull();
+  expect(changed).toHaveBeenCalledTimes(1);
+});
+
+it.each(['failure', 'cancel', 'timeout', 'restart'])('新增 %s 清理目录和进程', async mode => {
+  const s = setup(mode === 'timeout' ? 200 : 5000);
+  const flow = await s.start();
+  const c = s.children[0]!;
+  if (mode === 'failure') c.proc.kill();
+  if (mode === 'restart') {
+    c.finish(); await vi.waitFor(() => expect(s.prepared()).toBeDefined());
+    const fresh = new CodeBuddyAccounts(s.deps); fresh.init(); fresh.dispose();
+    expect(fs.existsSync(c.dir)).toBe(false);
+  }
+  if (mode === 'cancel' || mode === 'restart') await s.facade.cancelLogin(flow);
+  await s.wait(flow, 'failed');
+  expect(fs.existsSync(c.dir)).toBe(false);
+  expect(s.db.snapshot()).toEqual(s.before);
+  expect(s.changed).not.toHaveBeenCalled();
+  expect(s.manager.currentLogin()).toBeNull();
+});
+
+it('旧入口导入一次通知；重复待确认不占位；原账号优先且整批回滚', async () => {
+  const s = setup();
+  const old = await s.manager.startLogin(options);
+  expect(old).toMatchObject({ status: 'done', url: null, error: null });
+  expect(s.changed).toHaveBeenCalledTimes(1);
+  const key = { family, id: old.accountId! } as const;
+  expect(s.db.get(key)).toMatchObject({ label: 'A', source: 'importLocal' });
+  s.db.write([{ op: 'place', key, place: 'vm' }, { op: 'patch', key, patch: { maxRuns: 3 } }]);
+  const flow = s.facade.startLogin({ ...options, kind: family, route }).flowId;
+  s.release(); await s.wait(flow, 'duplicate');
+  const legacy = await s.manager.startLogin({ method: 'browser' });
+  await expect(s.manager.beginAccountLogin(s.context())).rejects.toMatchObject({ error: { code: 'CONFLICT', retryable: true } });
+  s.manager.cancelLogin(legacy.loginId);
+  await vi.waitFor(() => expect(s.manager.getLogin(legacy.loginId).status).toBe('failed'));
+  const result = s.prepared()!;
+  expect(result.label).toBe('A');
+  const id = path.basename(result.dir);
+  const commit = (second: string) => result.commitAccount({ id, dir: result.dir, place: 'host', label: 'B', identityHash: result.identityHash,
+    replaces: [{ key }, { key: { family, id: second } }] });
+  const before = s.db.snapshot();
+  expect(() => commit('missing1')).toThrow(); expect(s.db.snapshot()).toEqual(before);
+  s.db.write([{ op: 'add', family, account: { id: 'other001', label: 'C', dir: path.join(s.tmp, 'other001'), createdAt: 1 } }]);
+  commit('other001');
+  expect(s.db.get({ family, id })?.maxRuns).toBe(3);
+});

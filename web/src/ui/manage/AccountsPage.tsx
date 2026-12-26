@@ -24,7 +24,6 @@ import {
   kindTitle,
   moveLocalDefaultBlockReason,
   nodeOf,
-  reloginUnavailableReason,
   routeLabel,
   sameRoute,
   type MapAccountItem,
@@ -247,7 +246,7 @@ export function AccountsPage({
     const node = nodeOf(curRoute, env.nodes);
     const routeLost = curRoute.place === 'vm'
       && (curRoute.via === 'unset' || (curRoute.via === 'node' && (!node || node.state === 'failed')));
-    const reloginReason = reloginUnavailableReason(account.capabilities);
+    const reloginReason = account.reloginProblem;
 
     const hasRouteProblem = Boolean(account.routeProblem || routeLost);
     const hasLoginProblem = !account.loggedIn;
@@ -389,7 +388,7 @@ export function AccountsPage({
             </Button>
           </RouteMenu>
         )}
-        {!account.capabilities.supportsRelogin && (
+        {reloginReason && (
           <span className="cz-mg-reason" title={reloginReason ?? undefined}>
             {reloginReason}
           </span>

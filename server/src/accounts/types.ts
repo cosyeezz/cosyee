@@ -14,6 +14,14 @@ import {
   type Route,
 } from '@cosyee/shared';
 import { ROUTE_HOST_ONLY_ENGINES } from './route.js';
+import { EngineFault } from '../engine/contract.js';
+
+/** 账号被占用的唯一错误，一律可稍后重试。 */
+export class AccountBusyFault extends EngineFault {
+  constructor(message: string) {
+    super({ code: 'CONFLICT', message, retryable: true });
+  }
+}
 
 /** 从 7b 唯一常量 ROUTE_HOST_ONLY_ENGINES 推导该类型可用位置与不可用原因 */
 export function resolveSupportedPlaces(
@@ -35,6 +43,8 @@ export interface AdapterLoginContext {
   kind: AccountKind;
   route: Route;
   mode: 'add' | 'relogin' | 'relocate';
+  /** 换位置时的原账号，accountId 是新暂存编号。 */
+  originAccountId?: string;
   /** 新账号或换位置时，门面已分配好带暂存标记的最终目录 */
   dir: string;
   /** 新账号时门面分配的账号 ID；重登时为原账号 ID */
@@ -55,8 +65,19 @@ export interface AdapterLoginOutcome {
   dir: string;
   /** 用于跨位置查重的身份哈希；部分自定义接口取不到时返回 null */
   identityHash: string | null;
+  /** 重登的新旧身份是否可比；任一侧为密钥凭据时为 false。 */
+  canCompareIdentity: boolean;
+  /** 老账号未登记身份时，从换入前的凭据读取。 */
+  previousIdentityHash?: string | null;
   /** 仅用于 duplicate 提示的邮箱（可选，绝不写日志） */
   emailHint?: string | null;
+  /**
+   * 重登要换入新凭据时提供：异步备好新旧文件并换入，再同步调用一次 commit 写库；
+   * commit 抛错必须把旧凭据恢复原样后原样抛出。新账号直接登录在最终目录，不提供。
+   */
+  swapCredentials?(commit: () => void): Promise<void>;
+  /** 同步提交之后刷新缓存和通知；失败不得回滚已提交的凭据或账号行。 */
+  afterCommit?(): void;
   /** 建议显示名 */
   label?: string;
   /**
@@ -102,6 +123,7 @@ export interface AccountAdapter {
   ownsRecord(record: { family: AccountFamily; api?: { kind: string } }): boolean;
   /** 读取目录登录有效性与身份（不写库、不弹窗口） */
   inspectDir(dir: string, place: AccountPlace, accountId?: string): Promise<AdapterInspection>;
+  reloginProblem(accountId: string): string | null;
   /** 启动登录协议（新账号已在 ctx.dir 建好带标记目录） */
   beginLogin(ctx: AdapterLoginContext): Promise<AdapterLoginHandle>;
   /** 委托原管理器执行移除（软移除、清理缓存、隐藏本机默认账号等） */

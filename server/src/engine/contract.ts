@@ -568,13 +568,10 @@ export interface ResourceRequest {
   sessionId?: string;
   policy?: ResourcePolicy;
   systemPrompt?: string;
-  kind: SessionKind;
   /** 会话属性；必填，资源层只读它。 */
   spec: SessionSpec;
   /** 权限模式：资源层按它（例如 plan）裁剪工具 */
   permissionMode?: PermissionMode;
-  unattended: boolean;
-  ephemeral: boolean;
   /** 沙箱里的路径映射；宿主机为空 */
   paths?: PathMap;
 }
@@ -695,8 +692,8 @@ export interface VmStatus {
 }
 
 export interface VmHost {
-  /** 本数据目录下是否存在曾经安装/创建过虚拟机的本地痕迹；无痕迹时服务启动不探测 WSL */
-  installedLocally?(): boolean;
+  /** 不跑外部命令就能确定的状态：平台不支持，或本数据目录没有装过虚拟机的痕迹。返回 null 时要用 status() 查询 */
+  knownStatus?(): VmStatus | null;
   status(): Promise<VmStatus>;
   /** 安装、升级、启动；重复调用安全。install 为 false 时不执行首次安装，未安装时直接报错且不标 fault */
   ensure(o?: { onProgress?: (s: VmStatus) => void; signal?: AbortSignal; install?: boolean }): Promise<void>;

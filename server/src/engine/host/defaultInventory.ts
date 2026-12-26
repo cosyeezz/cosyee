@@ -70,7 +70,7 @@ export function createDefaultInventory(host: DefaultInventoryHost) {
     const skills = Object.fromEntries(Object.entries(host.skillOverrides()).map(([name, mode]) =>
       [name, mode === 'on' && !name.startsWith('cosyee:') ? 'user-invocable-only' : mode] as const));
     const request: ResourceRequest = {
-      type, cwd: dir, accountId: '', policy: {}, kind: 'chat',
+      type, cwd: dir, accountId: '', policy: {},
       spec: buildSessionSpec({
         engine: type,
         mode: 'chat',
@@ -79,7 +79,6 @@ export function createDefaultInventory(host: DefaultInventoryHost) {
         ephemeral: false,
         unattended: false,
       }),
-      ephemeral: false, unattended: false,
     };
     // 仅静态说明，不含隐私库工具：它们取决于隐私库状态和用户授权，默认范围无法判断。
     const definitions = kind !== 'tools' ? [] : [

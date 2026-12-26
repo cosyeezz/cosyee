@@ -608,8 +608,9 @@ describe('VmLifecycle 7 类占用与防漏放', () => {
         throw new Error('不应调用任何 wsl/PowerShell 命令');
       }) as never;
       const vm = createVmHost({ name: 'cosyee-engine-test-never', disk: join(emptyDir, 'cosyee-engine-test-never'), spawn: fakeSpawn }, 'win32');
-      expect(vm.installedLocally?.()).toBe(false);
+      expect(vm.knownStatus?.()).toEqual({ kind: 'wsl2', state: 'missing' });
       const lc = createVmLifecycle({ vm });
+      expect(lc.status().state).toBe('missing');
       await new Promise(r => setTimeout(r, 20));
       await lc.shutdown();
       expect(spawned).toEqual([]);
@@ -916,7 +917,7 @@ describe('VmLifecycle 7 类占用与防漏放', () => {
       }) as never;
 
       const vmEmpty = createVmHost({ name: 'cosyee-engine-test-empty-topo', disk: join(emptyHome, 'cosyee-engine-test-empty-topo'), spawn: fakeSpawn }, 'win32');
-      expect(vmEmpty.installedLocally?.()).toBe(false);
+      expect(vmEmpty.knownStatus?.()).toEqual({ kind: 'wsl2', state: 'missing' });
       const pushed: EngineVmStatus[] = [];
       const topoEmpty = await TopologyService.open({
         machine: 'local',
@@ -957,7 +958,7 @@ describe('VmLifecycle 7 类占用与防漏放', () => {
       writeFileSync(join(diskDir, 'engine-ready'), '1');
       let statusCalls = 0;
       const vmInstalled: VmHost = {
-        installedLocally: () => true,
+        knownStatus: () => null,
         status: async () => { statusCalls++; return { kind: 'wsl2', state: 'running', version: '1' }; },
         ensure: async () => {},
         stop: async () => {},

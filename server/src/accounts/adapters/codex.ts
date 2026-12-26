@@ -23,6 +23,7 @@ export interface CodexAdapterDeps {
   rootDir?: (place: AccountPlace) => string;
   defaultAccountDir?: () => string;
   inspectDir: (dir: string, place: AccountPlace, accountId?: string) => Promise<AdapterInspection>;
+  reloginProblem: AccountAdapter['reloginProblem'];
   beginLogin: (ctx: AdapterLoginContext) => Promise<AdapterLoginHandle>;
   remove: (accountId: string) => Promise<void> | void;
   setActive: (accountId: string | null) => Promise<void> | void;
@@ -51,6 +52,8 @@ export function createCodexAdapter(deps: CodexAdapterDeps): AccountAdapter {
         loginMethods: [
           {
             id: 'chatgpt',
+            authCode: 'none',
+            description: '请在运行服务的电脑上打开浏览器，远程访问建议用设备码。',
             label: 'ChatGPT 浏览器登录',
             places,
             fields: [
@@ -59,6 +62,8 @@ export function createCodexAdapter(deps: CodexAdapterDeps): AccountAdapter {
           },
           {
             id: 'deviceAuth',
+            authCode: 'none',
+            description: '若未开启设备码登录，请在 ChatGPT 设置 → 安全 中开启。',
             label: '设备码登录',
             places,
             fields: [
@@ -67,6 +72,7 @@ export function createCodexAdapter(deps: CodexAdapterDeps): AccountAdapter {
           },
           {
             id: 'apiKey',
+            authCode: 'none',
             label: 'API Key',
             places,
             needsApiKey: true,
@@ -76,7 +82,6 @@ export function createCodexAdapter(deps: CodexAdapterDeps): AccountAdapter {
             ],
           },
         ],
-        needsAuthCode: false,
         supportsQuota: true,
         supportsRelogin: true,
         supportsTest: true,
@@ -97,6 +102,7 @@ export function createCodexAdapter(deps: CodexAdapterDeps): AccountAdapter {
       return record.family === family;
     },
     inspectDir: deps.inspectDir,
+    reloginProblem: deps.reloginProblem,
     beginLogin: deps.beginLogin,
     remove: deps.remove,
     setActive: deps.setActive,
