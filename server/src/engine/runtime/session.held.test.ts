@@ -409,6 +409,30 @@ it('订阅准入后加载的两类暂扣和中间普通消息按原序逐轮单�
   queued();
 });
 
+it.each(['换进程', '暂停', '换号', '撤回'] as const)('首轮结束后%s，应用新设置只续发仍获准的原队首一次', async change => {
+  let starts = 0;
+  const { f, s, box, queued, sent } = await setup([compact, restart('b')], { starting() { starts++; } });
+  const observe = f.registry.options.onEvent!;
+  let action: Promise<unknown> | undefined;
+  f.registry.options.onEvent = (id, event) => {
+    observe(id, event);
+    if (event.kind !== 'turn.end') return;
+    f.registry.options.onEvent = observe;
+    s.restart = true;
+    if (change === '暂停') action = s.suspend();
+    if (change === '换号') action = s.configure({ account: { ...s.describe().account, accountId: 'b' } });
+    if (change === '撤回') action = box.cancel('s', 'b');
+  };
+  await s.resumeQueue(() => true);
+  await action;
+  await nextTurn();
+  if (change === '换号') expect(s.describe().account.accountId).toBe('b');
+  if (change === '换进程') expect(starts).toBe(2);
+  expect(sent()).toEqual(change === '换进程' ? [['a'], ['b']] : [['a']]);
+  if (change === '暂停' || change === '换号') queued('b');
+  else queued();
+});
+
 it('订阅恢复首项出队通知重入新增暂扣，旧队尾和新暂扣均不继承准入', async () => {
   const { f, s, box, queued, sent, notifications } = await setup([compact, restart('c')]);
   const onEvent = f.registry.options.onEvent!;

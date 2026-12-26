@@ -161,6 +161,10 @@ function extractText(item: EngineQueueItem): string {
     .join('');
 }
 
+function mutableHold(item: EngineQueueItem) {
+  return item.state === undefined || item.state === 'pending' || (item.state === 'held' && readItemHoldReasons(item).length > 0);
+}
+
 function withHoldReasons(item: EngineQueueItem, reasons: Iterable<HoldReason>): EngineQueueItem {
   const ordered = normalizeReasons(reasons);
   const nextMeta = item.meta ? { ...item.meta } : {};
@@ -753,7 +757,7 @@ export class SessionMailbox extends DeliveryLane implements Mailbox {
     if (user) this.userReady(m.sessionId);
     if (envWait && !this.disposed) this.addSessionHold(m.sessionId, 'env');
     this.onQueueChange?.(m.sessionId);
-    if (!this.disposed && holds.length === 0 && !this.store.receipts.hasPending(m.sessionId)) this.schedulePump(m.sessionId);
+    if (!this.disposed && holds.length === 0 && !this.store.receipts.hasPending(m.sessionId)) this.wakeHead(m.sessionId);
     return { messageId: m.messageId, duplicate: false, ...(holds.length && { held: holds }) };
   }
 
@@ -803,7 +807,7 @@ export class SessionMailbox extends DeliveryLane implements Mailbox {
       if (limit-- <= 0) break;
       const reasons = readItemHoldReasons(item);
       const keep = reasons.filter(r => !(r === 'restart' && !draining) && !(r === 'imported' && !restartOnly));
-      if (keep.length === reasons.length || this.store.receipts.protectedId(id, item.messageId)) continue;
+      if (keep.length === reasons.length || !mutableHold(item) || this.store.receipts.protectedId(id, item.messageId)) continue;
       if (!this.store.updatePending(id, item, withHoldReasons(item, keep))) throw new Error('队列已变更');
       changed = true;
     }
@@ -1080,7 +1084,7 @@ export class SessionMailbox extends DeliveryLane implements Mailbox {
     let changed = false;
     this.store.transaction(() => {
       for (const item of this.store.pending(sessionId, true)) {
-        if (this.store.receipts.protectedId(sessionId, item.messageId)) continue;
+        if (!mutableHold(item) || this.store.receipts.protectedId(sessionId, item.messageId)) continue;
         const reasons = normalizeReasons([...readItemHoldReasons(item), reason]);
         const next = withHoldReasons(item, reasons);
         if (!sameItem(item, next)) {
@@ -1124,8 +1128,9 @@ export class SessionMailbox extends DeliveryLane implements Mailbox {
 
     this.store.transaction(() => {
       for (const item of this.store.pending(sessionId, true)) {
-        if (this.store.receipts.protectedId(sessionId, item.messageId)) continue;
+        if (!mutableHold(item) || this.store.receipts.protectedId(sessionId, item.messageId)) continue;
         const nextReasons = new Set<HoldReason>(readItemHoldReasons(item));
+        if (!nextReasons.has(reason)) continue;
         nextReasons.delete(reason);
         for (const r of remainingSessionHolds) nextReasons.add(r);
         const next = withHoldReasons(item, nextReasons);

@@ -784,7 +784,7 @@
     {
       "fact": "message-queue",
       "file": "server/src/engine/runtime/store.ts",
-      "count": 5,
+      "count": 4,
       "reason": "引擎存储直接读写 SQLite inputs 表，信箱模块接管后清除"
     },
     {

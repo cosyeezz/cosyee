@@ -86,6 +86,108 @@ afterEach(() => {
   }
 });
 
+describe('从暂扣队列迁移：受理事务替代票据', () => {
+  const message = (messageId: string, text = messageId): IncomingMessage => ({ sessionId: 's', messageId, text, mode: 'later' });
+  function heldFixture(onChange?: () => void) {
+    const store = openStore(path.join(createTempDir(), 'queue.sqlite'));
+    saveSessionRecord(store, 's');
+    const publish = vi.fn(onChange ?? (() => {}));
+    const prepare = vi.fn(defaultPrepare(store));
+    const box = new SessionMailbox({ store, startClosed: true, onQueueChange: publish,
+      delivery: { prepare, deliver: async () => ({ status: 'unknown' }) } });
+    return { box, store, publish, prepare };
+  }
+
+  it.each(['撤回', '同号更新'] as const)('目标%s后迟到受理不能复活、覆盖或挪动邻项', async change => {
+    const { box, store, publish, prepare } = heldFixture();
+    await box.hold('s', 'compact');
+    for (const id of ['left', 'a', 'right']) await box.accept(message(id));
+    if (change === '撤回') expect(await box.cancel('s', 'a')).toStrictEqual({ ok: true, text: 'a' });
+    else expect(await box.accept(message('a', '新内容'))).toStrictEqual({ messageId: 'a', duplicate: true });
+    const before = store.pending('s');
+    expect(before.map(q => q.messageId)).toEqual(change === '撤回' ? ['left', 'right'] : ['left', 'a', 'right']);
+    publish.mockClear();
+    for (const text of ['旧票', '新票', '迟到确认']) expect(await box.accept(message('a', text))).toStrictEqual({ messageId: 'a', duplicate: true });
+    expect(store.pending('s')).toStrictEqual(before);
+    expect(prepare).not.toHaveBeenCalled();
+    expect(publish).not.toHaveBeenCalled();
+  });
+
+  it('只保存消息字段快照，重复确认与撤回不泄漏内部字段', async () => {
+    const { box, store, publish } = heldFixture();
+    await box.hold('s', 'compact');
+    const input = { ...message('a', '原文'), mode: 'next' as const, source: 'peer' as const, state: 'started', heldReason: 'restart', token: 'fake' };
+    await box.accept(input);
+    input.text = '修改';
+    await box.accept(input);
+    expect(store.pending('s')).toStrictEqual([{ messageId: 'a', mode: 'steer', source: 'peer', state: 'held', heldReason: 'compact',
+      at: expect.any(Number), content: [{ type: 'text', text: '原文' }], meta: { holdReasons: ['compact'] } }]);
+    expect(publish).toHaveBeenCalledTimes(1);
+    expect(await box.cancel('s', 'a')).toStrictEqual({ ok: true, text: '原文' });
+    expect(store.pending('s')).toEqual([]);
+    await expect(box.accept(message(''))).rejects.toThrow('messageId');
+  });
+
+  it('按原因保序放行 pending，compact 不改普通、restart、started、未知及无原因条目', async () => {
+    const { box, store, publish, prepare } = heldFixture();
+    const item = (messageId: string, extra: Partial<EngineQueueItem> = {}): EngineQueueItem => ({
+      messageId, content: [{ type: 'text', text: messageId }], mode: 'queue', at: 123, ...extra,
+    });
+    const untouched = [item('first', { state: 'pending' }), item('restart', { state: 'pending', heldReason: 'restart' }),
+      item('a', { state: 'started', heldReason: 'compact' }), item('b', { state: 'started', heldReason: 'restart' }),
+      item('c', { state: 'unknown' as EngineQueueItem['state'], heldReason: 'compact' }), item('d', { state: 'held' })];
+    for (const q of untouched) store.enqueue('s', q);
+    for (const id of ['take', 'send']) store.enqueue('s', item(id, { state: 'pending', heldReason: 'compact' }));
+    for (const q of untouched) expect(await box.accept(message(q.messageId, '覆盖'))).toMatchObject({ duplicate: true });
+    expect(await box.cancel('s', 'take')).toEqual({ ok: true, text: 'take' });
+    await box.release('s', 'compact');
+    await box.release('s', 'compact');
+    expect(store.pending('s')).toStrictEqual([...untouched, item('send')]);
+    expect(publish).toHaveBeenCalledTimes(2);
+    await box.release('s', 'restart');
+    await box.release('s', 'restart');
+    expect(store.pending('s')).toStrictEqual([untouched[0], item('restart'), ...untouched.slice(2), item('send')]);
+    expect(publish).toHaveBeenCalledTimes(3);
+    expect(prepare).not.toHaveBeenCalled();
+  });
+
+  it('提交失败保留原队列并允许重试，不发布或调度', async () => {
+    const { box, store, publish, prepare } = heldFixture();
+    await box.hold('s', 'compact');
+    await box.accept(message('a'));
+    const before = store.pending('s');
+    const fail = () => { throw new Error('保存失败'); };
+    vi.spyOn(store, 'enqueue').mockImplementationOnce(fail);
+    vi.spyOn(store.receipts, 'withdraw').mockImplementationOnce(fail);
+    vi.spyOn(store, 'updatePending').mockImplementationOnce(fail);
+    await expect(box.accept(message('b'))).rejects.toThrow('保存失败');
+    await expect(box.cancel('s', 'a')).rejects.toThrow('保存失败');
+    await expect(box.release('s', 'compact')).rejects.toThrow('保存失败');
+    expect(store.pending('s')).toStrictEqual(before);
+    expect(publish).toHaveBeenCalledTimes(1);
+    expect(prepare).not.toHaveBeenCalled();
+    expect(await box.accept(message('b'))).toMatchObject({ duplicate: false, held: ['compact'] });
+    expect(store.pending('s').map(q => q.messageId)).toEqual(['a', 'b']);
+  });
+
+  it('发布前已提交，观察者重入确认、撤回、同号重建不重发', async () => {
+    const actions: Promise<unknown>[] = [];
+    let entered = false;
+    const { box, store, prepare, publish } = heldFixture(() => {
+      if (entered) return;
+      entered = true;
+      actions.push(box.accept(message('a', '重复')), box.cancel('s', 'a'), box.accept(message('a', '重建')));
+    });
+    await box.hold('s', 'compact');
+    await box.accept(message('a'));
+    expect(await Promise.all(actions)).toEqual([{ messageId: 'a', duplicate: true }, { ok: true, text: 'a' }, { messageId: 'a', duplicate: true }]);
+    expect(store.pending('s')).toEqual([]);
+    expect(box.messageState('s', 'a')).toBe('withdrawn');
+    expect(publish).toHaveBeenCalledTimes(2);
+    expect(prepare).not.toHaveBeenCalled();
+  });
+});
+
 describe('SessionMailbox', () => {
   it.each([
     { state: 'held' }, { state: 'started' }, { state: 'started', heldReason: 'restart' },
