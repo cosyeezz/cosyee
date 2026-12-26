@@ -1,6 +1,8 @@
-// 账号管理页的唯一数据访问接口；只引用 @cosyee/shared 类型，真实实现由第二段接入。
+// 账号管理页的唯一数据访问接口；真实实现与预览页共用。
 import type {
-  AccountActionName,
+  AccountActionName, AccountDisplayGroup, AccountDisplayGroupRequest, AccountDedupeResult,
+  AccountFamily, AccountPlace, ApiAuthType, ApiModelListing, ApiModelMap, CliModel, ModelMapOptions,
+  RemovedAccount, VmPolicy, VmPolicyView,
   AccountActionPayloadMap,
   AccountCapabilities,
   AccountKind,
@@ -22,6 +24,7 @@ import type { AccountDisplayMeta, ManageEnvironment } from './types';
 
 /** 同一账号已有登录流程时抛出的结构化错误，供界面直接接回原流程 */
 export class LoginInProgressError extends Error {
+  readonly code = 'login-in-progress';
   readonly info: LoginInProgressInfo;
 
   constructor(info: LoginInProgressInfo) {
@@ -62,8 +65,22 @@ export interface ManageClient {
   listAccounts(kind?: AccountKind): Promise<ManagedAccountView[]>;
   /** 能力声明列表 */
   getCapabilities(kind?: AccountKind): Promise<AccountCapabilities[]>;
-  /** 账号列表行可选展示补充（套餐/额度摘要等，留待 8c 对接） */
-  getAccountDisplayMeta?(accountId: string): AccountDisplayMeta | undefined;
+  getAccountDisplayMeta?(kind: AccountKind, accountId: string): AccountDisplayMeta | undefined;
+  removed(): RemovedAccount[];
+  refresh(kind: AccountKind, id: string): Promise<void>;
+  localImports(kind: AccountKind): Promise<{ method: string; available: boolean; added: boolean; reason?: string }[]>;
+  setShown(kind: AccountKind, id: string, shown: boolean): Promise<void>;
+  setMaxRuns(kind: AccountKind, id: string, maxRuns: number | null): Promise<void>;
+  confirmInitialPlace(kind: AccountKind, id: string, place: AccountPlace): Promise<void>;
+  purge(kind: AccountKind, id: string): Promise<void>;
+  dedupe(family: AccountFamily): Promise<AccountDedupeResult>;
+  groups(): Promise<AccountDisplayGroup[]>;
+  changeGroup(change: Exclude<AccountDisplayGroupRequest, { op: 'set' }>): Promise<void>;
+  models(kind: AccountKind, id: string, refresh: boolean): Promise<CliModel[]>;
+  modelMap(kind: AccountKind, id: string): Promise<ModelMapOptions>;
+  groupModelMap(tag: string): Promise<{ models: ApiModelMap | null; members: number; options: string[] }>;
+  saveGroupModelMap(tag: string, models: ApiModelMap | null): Promise<void>;
+  previewApiModels(input: { id?: string; baseUrl?: string; apiKey?: string; authType?: ApiAuthType; place?: AccountPlace }): Promise<ApiModelListing>;
 
   /** 登录流程 */
   startLogin(input: StartLoginInput): Promise<LoginFlowView>;
@@ -79,17 +96,17 @@ export interface ManageClient {
   subscribeLoginEvents(listener: (event: LoginFlowEvent) => void): () => void;
 
   /** 换位置与账号维护 */
-  setRoute(accountId: string, route: Route, options?: RouteChangeOptions): Promise<RouteChangeResult>;
-  previewRemove(accountId: string): Promise<AccountRemovalCheck>;
-  removeAccount(accountId: string): Promise<void>;
-  setDisabled(accountId: string, disabled: boolean): Promise<void>;
-  setLabel(accountId: string, label: string): Promise<void>;
-  setDisplayGroup(accountId: string, group: string | null): Promise<void>;
+  setRoute(kind: AccountKind, accountId: string, route: Route, options?: RouteChangeOptions): Promise<RouteChangeResult>;
+  previewRemove(kind: AccountKind, accountId: string): Promise<AccountRemovalCheck>;
+  removeAccount(kind: AccountKind, accountId: string): Promise<void>;
+  setDisabled(kind: AccountKind, accountId: string, disabled: boolean): Promise<void>;
+  setLabel(kind: AccountKind, accountId: string, label: string): Promise<void>;
+  setDisplayGroup(kind: AccountKind, accountId: string, group: string | null): Promise<void>;
   setActive(kind: AccountKind, accountId: string | null): Promise<void>;
   setDelegateDefault(group: DelegateAccountGroup, accountId: string | null): Promise<void>;
-  testAccount(accountId: string): Promise<AccountTestResult>;
+  testAccount(kind: AccountKind, accountId: string, signal?: AbortSignal): Promise<AccountTestResult>;
   runAction<A extends AccountActionName>(
-    accountId: string,
+    kind: AccountKind, accountId: string,
     action: A,
     payload: AccountActionPayloadMap[A],
   ): Promise<unknown>;
@@ -102,7 +119,10 @@ export interface ManageClient {
   refreshSubscription(id: string): Promise<void>;
   removeSubscription(id: string): Promise<void>;
   vmAction(action: 'install' | 'start' | 'stop'): Promise<void>;
-  openVm(): void;
+  openVm?(): void;
+  vmPolicy(signal: AbortSignal): Promise<VmPolicyView>;
+  saveVmPolicy(policy: VmPolicy): Promise<VmPolicyView>;
+  topology?: import('../evolve/topology/topology').TopologyModel;
   /** 订阅账号/节点/虚拟机状态变更，触发页面刷新 */
-  subscribeState(listener: () => void): () => void;
+  subscribeState(listener: (env?: ManageEnvironment) => void): () => void;
 }

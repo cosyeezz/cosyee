@@ -8,7 +8,7 @@ type Catalog = Awaited<ReturnType<typeof api.piModels>>;
 const modes = [{ value: 'auto', label: '自动获取' }, { value: 'specified', label: '指定模型' }] as const;
 const pageSize = 100;
 
-export function PiModelsDialog({ id, title, onClose }: { id: string; title: string; onClose: () => void }) {
+export function PiModelsDialog({ id, title, onClose, load = api.piModels }: { id: string; title: string; onClose: () => void; load?: typeof api.piModels }) {
   const dialog = useRef<DialogHandle>(null);
   const [range, setRange] = useState<Catalog['range']>();
   const [catalog, setCatalog] = useState<string[]>();
@@ -25,7 +25,7 @@ export function PiModelsDialog({ id, title, onClose }: { id: string; title: stri
     setPending(body.action);
     setError('');
     try {
-      const result = await api.piModels(body);
+      const result = await load(body);
       if (!['auto', 'specified'].includes(result.range) || !Array.isArray(result.models)
         || !result.models.every(m => typeof m === 'string' && m.trim())) throw new Error('模型列表无效');
       if (body.action === 'save') {
@@ -46,7 +46,7 @@ export function PiModelsDialog({ id, title, onClose }: { id: string; title: stri
     } finally {
       setPending(null);
     }
-  }, [id]);
+  }, [id, load]);
   const readId = useRef<string>();
   useEffect(() => {
     if (readId.current === id) return;

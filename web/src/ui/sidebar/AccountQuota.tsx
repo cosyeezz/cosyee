@@ -27,8 +27,8 @@ export function meterInfo(q: UnifiedQuotaSnapshot): UsageInfo {
       ...(w.allowance !== undefined ? { allowance: w.allowance } : {}), ...(w.shares ? { shares: w.shares } : {}) }];
   }) };
 }
-import type { AgyQuota, CodeBuddyCredits, CodeBuddyQuotaObserved, CodexQuota, DshAccountEntry, DshQuota, DshWallet, KiroBalance, QuotaRemainTone, UsageInfo, UsageSeverity } from '@cosyee/shared';
-import { clampQuotaPercent, classifyAgyWindow, CODEBUDDY_CNY_PER_CREDIT, codexWindowLabel, quotaRemainTone, quotaSeverity } from '@cosyee/shared';
+import type { AgyQuota, CodeBuddyCredits, CodeBuddyQuotaObserved, CodexQuota, DshAccountEntry, DshQuota, DshWallet, KiroBalance, UsageInfo, UsageSeverity } from '@cosyee/shared';
+import { clampQuotaPercent, classifyAgyWindow, CODEBUDDY_CNY_PER_CREDIT, codexWindowLabel, quotaSeverity } from '@cosyee/shared';
 import { formatCredits, formatCreditsDelta } from '../checkin/credits';
 import { limitShortTitle, resetShort } from '../usage/format';
 import { formatAbsoluteTime, formatRelativeTime } from './formatTime';
@@ -252,14 +252,16 @@ export function nearestWindow(ws: QuotaWindow[]): QuotaWindow | null {
 export const remainingOf = (w: QuotaWindow): number => Math.max(0, Math.min(100, 100 - w.percent));
 
 /** 额度看板的颜色档：复用共享严重度（已用 ≥90% / 剩余 ≤10% 为 danger，已用 ≥75% / 剩余 ≤25% 为 warn） */
-export type RemainTone = QuotaRemainTone;
-export const remainTone: (left: number) => RemainTone = quotaRemainTone;
+export function windowTone(w: QuotaWindow) {
+  return w.rejected || w.severity === 'critical' ? 'danger' : w.severity === 'warning' ? 'warn' : 'ok';
+}
 
 /** 剩余最少的窗口（额度看板一行只看最紧张的那个）；剩余相同取先重置的 */
 export function tightestWindow(ws: QuotaWindow[]): QuotaWindow | null {
   let best: QuotaWindow | null = null;
   for (const w of ws) {
     if (!best) best = w;
+    else if (!!w.rejected !== !!best.rejected) { if (w.rejected) best = w; }
     else if (w.percent > best.percent) best = w;
     else if (w.percent === best.percent && (w.resetsAt ?? Infinity) < (best.resetsAt ?? Infinity)) best = w;
   }

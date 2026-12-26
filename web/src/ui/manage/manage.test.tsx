@@ -716,6 +716,33 @@ const mountWithClient = async (
   );
 };
 
+describe('登录归属与输入契约', () => {
+  it('其他界面只能查看摘要或放弃，不能拉取详情', async () => {
+    const base = createMockManageClient('resume');
+    const getLogin = vi.fn(base.getLogin);
+    await mountWithClient({ ...base, getLogin, listLogins: async () => (await base.listLogins()).map(f => ({ ...f, mine: false })) });
+    expect(bodyText()).toContain('在其他界面登录');
+    expect(bodyText()).not.toContain('继续登录');
+    expect(getLogin).not.toHaveBeenCalled();
+    await clickButton('放弃');
+    expect(await base.listLogins()).toEqual([]);
+  });
+  it('刷新后按 input 显示回调地址，不看 authCode；指定身份不能跳外部链接', async () => {
+    const base = createMockManageClient('resume');
+    const flow = (await base.getLogin((await base.listLogins())[0]!.flowId))!;
+    await mountWithClient({ ...base, getLogin: async () => ({ ...flow, waiting: { ...flow.waiting, authCode: 'none', input: 'callback', openIn: { profile: 'demo' } } }) });
+    await clickButton('继续登录');
+    expect(bodyText()).toContain('回调地址');
+    expect(document.querySelector('a.cz-mg-link__open')).toBeNull();
+  });
+  it.each([['critical', 'danger'], ['warning', 'warn']] as const)('42%% %s 折叠数字与条颜色一致', async (reported, tone) => {
+    const base = createMockManageClient('default');
+    await mountWithClient({ ...base, getAccountDisplayMeta: () => ({ quotaWindows: [{ key: '5h', label: '5h', usedPercent: 42, reported, rejected: reported === 'critical', resetsAt: null }] }) });
+    await act(async () => document.querySelector<HTMLElement>('[data-row="default"] .cz-am-row__head')!.click());
+    for (const el of ['.cz-am-pct', '.cz-am-bar']) expect(document.querySelector(`[data-row="default"] ${el}`)?.getAttribute('data-tone')).toBe(tone);
+  });
+});
+
 describe('返工 2：失败恢复、并发保护与字段边界', () => {
   it('1. 取消失败后撤销取消中标记、账号页提示原因、取消期间禁止继续登录，失败后可重新打开且旧请求不覆写', async () => {
     const base = createMockManageClient('resume');
@@ -858,10 +885,10 @@ describe('返工 2：失败恢复、并发保护与字段边界', () => {
 
     const client: ManageClient = {
       ...base,
-      setRoute: async (id, route, opts) => {
+      setRoute: async (kind, id, route, opts) => {
         if (setRouteShouldFail) throw new Error('节点配置写入失败');
         listShouldFail = true;
-        return base.setRoute(id, route, opts);
+        return base.setRoute(kind, id, route, opts);
       },
       listAccounts: async () => {
         if (listShouldFail) throw new Error('刷新快照超时');
@@ -1790,7 +1817,7 @@ describe('返工 3：窗口与流程归属、脱敏、能力约束、列表失�
 
     // 2) 失败：原账号不变
     const cFail = createMockManageClient('default');
-    const resFail = await cFail.setRoute('default', { place: 'vm', via: 'node', nodeId: 'node-jp' });
+    const resFail = await cFail.setRoute('claude', 'default', { place: 'vm', via: 'node', nodeId: 'node-jp' });
     expect(resFail.status).toBe('login-started');
     if (resFail.status === 'login-started') {
       cFail.simulateAuthorize(resFail.flow.flowId, { fail: '授权被拒' });
@@ -1799,7 +1826,7 @@ describe('返工 3：窗口与流程归属、脱敏、能力约束、列表失�
 
     // 3) 取消：原账号不变
     const cCancel = createMockManageClient('default');
-    const resCancel = await cCancel.setRoute('default', { place: 'vm', via: 'node', nodeId: 'node-jp' });
+    const resCancel = await cCancel.setRoute('claude', 'default', { place: 'vm', via: 'node', nodeId: 'node-jp' });
     expect(resCancel.status).toBe('login-started');
     if (resCancel.status === 'login-started') {
       await cCancel.cancelLogin(resCancel.flow.flowId);
@@ -1812,7 +1839,7 @@ describe('返工 3：窗口与流程归属、脱敏、能力约束、列表失�
         default: { existingAccountId: 'acc-claude-vm', existingPlace: 'vm', emailHint: 'd***@example.test' },
       },
     });
-    const resDup = await cDup.setRoute('default', { place: 'vm', via: 'node', nodeId: 'node-jp' });
+    const resDup = await cDup.setRoute('claude', 'default', { place: 'vm', via: 'node', nodeId: 'node-jp' });
     expect(resDup.status).toBe('login-started');
     if (resDup.status === 'login-started') {
       const afterAuth = cDup.simulateAuthorize(resDup.flow.flowId);

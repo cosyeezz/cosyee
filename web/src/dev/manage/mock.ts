@@ -576,7 +576,7 @@ function makeInitialAccounts(
     default: {
       title: 'demo-main@example.test',
       plan: 'Max',
-      summary: { kind: 'pct', left: 74, reset: '3h 后重置' },
+      summary: { kind: 'pct', tone: 'ok', left: 74, reset: '3h 后重置' },
       quotaWindows: [
         { key: '5h', label: '5h', usedPercent: 26, resetsAt: now + 3 * 3600_000 },
         { key: '7d', label: '本周', usedPercent: 18, resetsAt: now + 4 * 86400_000 },
@@ -585,7 +585,7 @@ function makeInitialAccounts(
     'acc-claude-vm': {
       title: 'demo-work@example.test',
       plan: 'Pro',
-      summary: { kind: 'pct', left: 91, reset: '4h 后重置' },
+      summary: { kind: 'pct', tone: 'ok', left: 91, reset: '4h 后重置' },
       quotaWindows: [
         { key: '5h', label: '5h', usedPercent: 9, resetsAt: now + 4 * 3600_000 },
         { key: '7d', label: '本周', usedPercent: 35, resetsAt: now + 5 * 86400_000 },
@@ -597,13 +597,13 @@ function makeInitialAccounts(
     'acc-kiro-1': {
       title: 'demo-kiro@example.test',
       plan: 'Free',
-      summary: { kind: 'pct', left: 84 },
+      summary: { kind: 'pct', tone: 'ok', left: 84 },
       quotaWindows: [{ key: 'month', label: '本月', usedPercent: 16, resetsAt: now + 12 * 86400_000 }],
     },
     'acc-codex-1': {
       title: 'demo-codex@example.test',
       plan: 'Plus',
-      summary: { kind: 'pct', left: 66 },
+      summary: { kind: 'pct', tone: 'ok', left: 66 },
       quotaWindows: [{ key: '5h', label: '5h', usedPercent: 34, resetsAt: now + 2 * 3600_000 }],
     },
     'acc-dsh-1': { title: 'demo-dsh@example.test', plan: 'Standard', summary: { kind: 'money', text: '¥42.50' } },
@@ -848,7 +848,7 @@ export function createMockManageClient(
       metaMap[id] = {
         title: `very-long-demo-account-organization-workspace-member-${String(idx + 1).padStart(2, '0')}@subdomain.example.test`,
         plan: idx % 3 === 0 ? 'Max' : 'Pro',
-        summary: isRouteErr ? { kind: 'fail' } : { kind: 'pct', left: (idx * 17) % 100 },
+        summary: isRouteErr ? { kind: 'fail' } : { kind: 'pct', tone: 'ok', left: (idx * 17) % 100 },
       };
       return {
         id,
@@ -874,7 +874,7 @@ export function createMockManageClient(
     metaMap.default = {
       title: 'demo-warn75@example.test',
       plan: 'Pro',
-      summary: { kind: 'pct', left: 25, reset: '2h 后重置' },
+      summary: { kind: 'pct', tone: 'warn', left: 25, reset: '2h 后重置' },
       quotaWindows: [
         { key: '5h', label: '5h', usedPercent: 75, resetsAt: nowTs + 2 * 3600_000 },
         { key: '7d', label: '本周', usedPercent: 40, resetsAt: nowTs + 4 * 86400_000 },
@@ -884,7 +884,7 @@ export function createMockManageClient(
     metaMap.default = {
       title: 'demo-crit90@example.test',
       plan: 'Pro',
-      summary: { kind: 'pct', left: 10, reset: '1h 后重置' },
+      summary: { kind: 'pct', tone: 'danger', left: 10, reset: '1h 后重置' },
       quotaWindows: [
         { key: '5h', label: '5h', usedPercent: 90, resetsAt: nowTs + 3600_000 },
         { key: '7d', label: '本周', usedPercent: 78, resetsAt: nowTs + 3 * 86400_000 },
@@ -894,10 +894,10 @@ export function createMockManageClient(
     metaMap.default = {
       title: 'demo-rejected@example.test',
       plan: 'Max',
-      summary: { kind: 'pct', left: 80, reset: '3h 后重置' },
+      summary: { kind: 'pct', tone: 'danger', left: 80, reset: '3h 后重置' },
       flag: { text: '上游已拒绝请求', tone: 'danger' },
       quotaWindows: [
-        { key: '5h', label: '5h', usedPercent: 20, reported: 'critical', resetsAt: nowTs + 3 * 3600_000 },
+        { key: '5h', label: '5h', usedPercent: 20, reported: 'critical', rejected: true, resetsAt: nowTs + 3 * 3600_000 },
         { key: '7d', label: '本周', usedPercent: 30, resetsAt: nowTs + 4 * 86400_000 },
       ],
     };
@@ -1010,7 +1010,24 @@ export function createMockManageClient(
       return ACCOUNT_KINDS.map((k) => getCapFor(k));
     },
 
-    getAccountDisplayMeta(accountId: string): AccountDisplayMeta | undefined {
+    removed: () => [],
+    async refresh() {},
+    async localImports() { return []; },
+    async setShown() {},
+    async setMaxRuns() {},
+    async confirmInitialPlace() {},
+    async purge() {},
+    async dedupe() { return { removed: 0, skipped: 0 }; },
+    async groups() { return []; },
+    async changeGroup() {},
+    async models() { return []; },
+    async modelMap() { return { source: { label: '示例', autoUpdates: false }, models: [] }; },
+    async groupModelMap() { return { models: null, members: 0, options: [] }; },
+    async saveGroupModelMap() {},
+    async previewApiModels() { return { url: '', models: ['demo-model'] }; },
+    async vmPolicy() { return { resident: false, idleMinutes: 10, activeUses: 0 }; },
+    async saveVmPolicy(policy) { return { ...policy, activeUses: 0 }; },
+    getAccountDisplayMeta(_kind: AccountKind, accountId: string): AccountDisplayMeta | undefined {
       return metaMap[accountId];
     },
 
@@ -1168,7 +1185,9 @@ export function createMockManageClient(
 
     async getLogin(flowId: string): Promise<LoginFlowView | null> {
       const f = flows.get(flowId);
-      return f ? { ...f, route: { ...f.route } } : null;
+      return f ? { ...f, route: { ...f.route }, waiting: f.waiting && {
+        ...f.waiting, input: f.waiting.input ?? (f.waiting.authCode === 'none' ? 'none' : 'code'),
+      } } : null;
     },
 
     async submitLoginCode(flowId: string, code: string): Promise<LoginFlowView> {
@@ -1334,7 +1353,7 @@ export function createMockManageClient(
     },
 
     async setRoute(
-      accountId: string,
+      _kind: AccountKind, accountId: string,
       route: Route,
       routeOptions?: RouteChangeOptions,
     ): Promise<RouteChangeResult> {
@@ -1470,7 +1489,7 @@ export function createMockManageClient(
       return { status: 'login-started', flow: { ...relocateFlow, route: { ...relocateFlow.route } } };
     },
 
-    async previewRemove(accountId: string): Promise<AccountRemovalCheck> {
+    async previewRemove(_kind: AccountKind, accountId: string): Promise<AccountRemovalCheck> {
       const target = accounts.find((a) => a.id === accountId);
       const emptyUsage = {
         running: runningSet.has(accountId) ? 1 : 0,
@@ -1486,24 +1505,24 @@ export function createMockManageClient(
       return { canRemove: true, reasons: [], usage: emptyUsage };
     },
 
-    async removeAccount(accountId: string): Promise<void> {
+    async removeAccount(_kind: AccountKind, accountId: string): Promise<void> {
       if (options.forceRemoveError) throw new Error(options.forceRemoveError);
       if (runningSet.has(accountId)) throw new Error('这个账号正在执行任务，暂时不能删除');
       accounts = accounts.filter((a) => a.id !== accountId);
       emitState();
     },
 
-    async setDisabled(accountId: string, disabled: boolean): Promise<void> {
+    async setDisabled(_kind: AccountKind, accountId: string, disabled: boolean): Promise<void> {
       accounts = accounts.map((a) => (a.id === accountId ? { ...a, disabled } : a));
       emitState();
     },
 
-    async setLabel(accountId: string, label: string): Promise<void> {
+    async setLabel(_kind: AccountKind, accountId: string, label: string): Promise<void> {
       accounts = accounts.map((a) => (a.id === accountId ? { ...a, label } : a));
       emitState();
     },
 
-    async setDisplayGroup(accountId: string, group: string | null): Promise<void> {
+    async setDisplayGroup(_kind: AccountKind, accountId: string, group: string | null): Promise<void> {
       accounts = accounts.map((a) => (a.id === accountId ? { ...a, displayGroup: group } : a));
       emitState();
     },
@@ -1522,7 +1541,7 @@ export function createMockManageClient(
       emitState();
     },
 
-    async testAccount(accountId: string): Promise<AccountTestResult> {
+    async testAccount(_kind: AccountKind, accountId: string): Promise<AccountTestResult> {
       const target = accounts.find((a) => a.id === accountId);
       if (!target) return { ok: false, model: '', ms: 0, error: '找不到账号' };
       const r = effectiveRoute(target);
@@ -1533,7 +1552,7 @@ export function createMockManageClient(
     },
 
     async runAction<A extends AccountActionName>(
-      _accountId: string,
+      _kind: AccountKind, _accountId: string,
       _action: A,
       _payload: AccountActionPayloadMap[A],
     ): Promise<unknown> {

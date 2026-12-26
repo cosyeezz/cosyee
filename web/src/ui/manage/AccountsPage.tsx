@@ -1,7 +1,7 @@
 // 账号页：账号类型导航、进行中登录接回条、账号行、线路展开、能力驱动操作菜单。
 import { useEffect, useRef, useState } from 'react';
 import {
-  quotaRemainTone,
+  familyOfKind,
   quotaSeverity,
   type AccountActionName,
   type AccountCapabilities,
@@ -15,7 +15,8 @@ import { BrandIcon } from '../icons/BrandIcon';
 import { Icon } from '../icons/Icon';
 import { Button } from '../kit';
 import { AccountRow, type RemovalCheck, type RowMenuItem, type RowSummary } from '../sidebar/AccountManagerRow';
-import { QuotaLines, type QuotaWindow } from '../sidebar/AccountQuota';
+import { AccountTools } from './AccountTools';
+import { QuotaLines, tightestWindow, windowTone, remainingOf, type QuotaWindow } from '../sidebar/AccountQuota';
 import {
   effectiveRoute,
   FLOW_STATUS_TEXT,
@@ -85,14 +86,14 @@ function AccountRoute({
   account: ManagedAccountView;
   accounts: readonly ManagedAccountView[];
   env: ManageEnvironment;
-  getMeta?: (id: string) => AccountDisplayMeta | undefined;
+  getMeta?: (a: ManagedAccountView) => AccountDisplayMeta | undefined;
   onPick: (route: Route) => void;
   onAddNode: () => void;
 }) {
   const curRoute = effectiveRoute(account);
   const peers = accounts.filter((x) => x.id !== account.id && sameRoute(effectiveRoute(x), curRoute));
   const more = peers.length - PEERS;
-  const mapItems = [account, ...peers.slice(0, PEERS)].map((a) => toMapItem(a, getMeta?.(a.id)));
+  const mapItems = [account, ...peers.slice(0, PEERS)].map((a) => toMapItem(a, getMeta?.(a)));
   const moveVmBlockReason = moveLocalDefaultBlockReason(account, 'vm');
 
   return (
@@ -130,7 +131,9 @@ export interface AccountsPageProps {
   /** 展开着线路图的账号 */
   mapId: string | null;
   onMap: (id: string | null) => void;
-  getMeta?: (id: string) => AccountDisplayMeta | undefined;
+  getMeta?: (a: ManagedAccountView) => AccountDisplayMeta | undefined;
+  client: import('./client').ManageClient;
+  reload: () => void;
   /** 操作提示条（含失败错误与流程提示） */
   statusNotice?: PageNotice | null;
   /** 正在取消中的登录流程 ID（取消期间禁用继续登录/放弃按钮） */
@@ -150,6 +153,7 @@ export interface AccountsPageProps {
   onChangeRoute: (account: ManagedAccountView, route: Route) => void;
   onPreviewRemove: (accountId: string) => Promise<AccountRemovalCheck>;
   onRemoveAccount: (accountId: string) => Promise<void>;
+  onShown: (account: ManagedAccountView, shown: boolean) => void;
   onToggleDisabled: (account: ManagedAccountView) => void;
   onSetDefault: (account: ManagedAccountView) => void;
   onTestAccount: (account: ManagedAccountView) => void;
@@ -159,7 +163,7 @@ export interface AccountsPageProps {
 }
 
 export function AccountsPage({
-  accounts,
+  client, reload, accounts,
   capabilitiesMap,
   flows,
   openFlowId,
@@ -184,13 +188,14 @@ export function AccountsPage({
   onChangeRoute,
   onPreviewRemove,
   onRemoveAccount,
-  onToggleDisabled,
+  onShown, onToggleDisabled,
   onSetDefault,
   onTestAccount,
   onRunAction,
   onAddNode,
 }: AccountsPageProps) {
   const [closed, setClosed] = useState<ReadonlySet<string>>(new Set());
+  const [tools, setTools] = useState<ManagedAccountView | 'groups' | null>(null);
   const [removingId, setRemovingId] = useState<string | null>(null);
   const [removalCheck, setRemovalCheck] = useState<RemovalCheck | null>(null);
   const removalSeqRef = useRef(0);
@@ -239,7 +244,7 @@ export function AccountsPage({
   };
 
   const renderRow = (account: ManagedAccountView) => {
-    const meta = getMeta?.(account.id);
+    const meta = getMeta?.(account);
     const title = accountTitle(account, meta);
     const curRoute = effectiveRoute(account);
     const showMap = mapId === account.id;
@@ -274,18 +279,19 @@ export function AccountsPage({
         key: w.key,
         label: w.label,
         percent: w.usedPercent,
-        severity: quotaSeverity(w.usedPercent, w.reported),
+        severity: quotaSeverity(w.usedPercent, w.reported), rejected: w.rejected,
         resetsAt: w.resetsAt ?? null,
       }))
       : [];
-    const worstReportedCritical = showQuota && (meta?.quotaWindows ?? []).some((w) => w.reported === 'critical');
+    const worstReportedCritical = showQuota && (meta?.quotaWindows ?? []).some(w => w.rejected);
+    const tight = tightestWindow(quotaWindows);
     const summary: RowSummary = !showQuota
       ? { kind: 'none' }
       : (meta?.summary
-        ?? (quotaWindows.length > 0
-          ? { kind: 'pct', left: Math.max(0, Math.min(100, Math.round(100 - quotaWindows[0]!.percent))) }
+        ?? (tight
+          ? { kind: 'pct', left: remainingOf(tight), tone: windowTone(tight) }
           : { kind: 'none' }));
-    const summaryTone = summary.kind === 'pct' ? quotaRemainTone(summary.left) : 'ok';
+    const summaryTone = summary.kind === 'pct' ? summary.tone : 'ok';
     const flag = meta?.flag
       ?? (worstReportedCritical
         ? { text: '上游已拒绝请求', tone: 'danger' as const }
@@ -342,6 +348,9 @@ export function AccountsPage({
           if (isVoidAccountAction(act.name)) onRunAction(account, act.name);
         },
       })),
+      {
+        key: 'settings', label: '账号设置', onSelect: () => setTools(account),
+      },
       {
         key: 'disabled',
         label: account.disabled ? '启用账号' : '停用账号',
@@ -410,7 +419,10 @@ export function AccountsPage({
             badges: account.displayGroup ? [{ text: account.displayGroup }] : [],
             summary,
             hasQuota: account.capabilities.supportsQuota,
-            shown: account.shown,
+            shown: meta?.row?.showInQuota ?? account.shown,
+            onToggleQuota: shown => onShown(account, shown),
+            sub: meta?.note,
+            tag: meta?.row?.family === 'claude' ? meta.row.apiTag ?? undefined : undefined,
             detail: detailNode,
             menu,
             problem,
@@ -457,7 +469,7 @@ export function AccountsPage({
       <nav className="cz-am-nav" role="tablist" aria-label="账号类型" aria-orientation="vertical">
         {KINDS.map((k) => {
           const own = accounts.filter((a) => a.kind === k.kind && !a.movedTo);
-          const bad = own.filter((a) => !a.loggedIn || a.routeProblem || getMeta?.(a.id)?.problemText).length;
+          const bad = own.filter((a) => !a.loggedIn || a.routeProblem || getMeta?.(a)?.problemText).length;
           return (
             <button
               key={k.kind}
@@ -482,7 +494,10 @@ export function AccountsPage({
             <BrandIcon kind={kind} size={16} />
             {kindTitle(kind)}
           </h3>
+          {tools && <AccountTools client={client} kind={kind} family={familyOfKind(kind)} account={tools === 'groups' ? undefined : tools}
+            reload={reload} close={() => setTools(null)} />}
           <div className="cz-am-head-acts">
+            <Button size="sm" onClick={() => setTools('groups')}>分组与清理</Button>
             <RouteMenu
               capabilities={kindCap}
               nodes={env.nodes}
@@ -518,7 +533,7 @@ export function AccountsPage({
         )}
         {pendingFlows.map((f) => {
           const target = accounts.find((a) => a.id === f.targetAccountId);
-          const who = target ? accountTitle(target, getMeta?.(target.id)) : null;
+          const who = target ? accountTitle(target, getMeta?.(target)) : null;
           const isCancelling = Boolean(cancellingFlowIds?.has(f.flowId));
           return (
             <div key={f.flowId} className="cz-mg-pending" role="status">
@@ -541,13 +556,13 @@ export function AccountsPage({
               >
                 放弃
               </Button>
-              <Button
+              {f.mine === false ? <span>在其他界面登录</span> : <Button
                 size="sm"
                 disabled={isCancelling}
                 onClick={() => onResumeFlow(f.flowId)}
               >
                 {f.status === 'installing' ? '查看进度' : '继续登录'}
-              </Button>
+              </Button>}
             </div>
           );
         })}

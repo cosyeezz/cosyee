@@ -19,7 +19,7 @@ import type { AccountsFocus } from '../setup/open';
 import { loginExpiry, subscriptionEstimate } from '../usage/format';
 import {
   AccountQuota, agyWindows, AgyQuotaView, claudeWindows, codebuddyWindows, CodeBuddyQuotaView, CodexQuotaView, codexWindows, creditBriefWindow, dshBalanceLow, DshQuotaView,
-  formatMoney, kiroWindows, KiroQuotaView, remainingOf, tightestWindow, type KiroBalanceState, type QuotaState, type QuotaWindow,
+  formatMoney, kiroWindows, KiroQuotaView, remainingOf, tightestWindow, windowTone, type KiroBalanceState, type QuotaState, type QuotaWindow,
 } from './AccountQuota';
 import { AccountRow, type RemoveUsageState, type RowAct, type RowBadge, type RowMenuItem, type RowModel, type RowSummary } from './AccountManagerRow';
 import { hasQuotaData } from './quotaBoardData';
@@ -948,7 +948,7 @@ export function AccountManager(p: AccountManagerProps) {
   );
 
   const fromWin = (w: QuotaWindow | null): RowSummary =>
-    w ? { kind: 'pct', left: remainingOf(w), reset: windowReset(w, now) } : { kind: 'fail' };
+    w ? { kind: 'pct', left: remainingOf(w), tone: windowTone(w), reset: windowReset(w, now) } : { kind: 'fail' };
 
   const eyeOf = (family: AccountFamily, id: string, a: { showInQuota?: boolean }, kind: Parameters<typeof hasQuotaData>[0], entry?: Parameters<typeof hasQuotaData>[1]) => ({
     hasQuota: hasQuotaData(kind, entry),

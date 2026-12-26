@@ -146,6 +146,7 @@ export function useLoginFlow(client: ManageClient): UseLoginFlowResult {
 
   const mountedRef = useRef(true);
   const busyRef = useRef(false);
+  const foreign = useRef(new Set<string>());
   const openFlowIdRef = useRef<string | null>(null);
   openFlowIdRef.current = openFlowId;
 
@@ -220,6 +221,13 @@ export function useLoginFlow(client: ManageClient): UseLoginFlowResult {
       if (!mountedRef.current) return;
       if (seq < appliedListSeqRef.current) return;
       appliedListSeqRef.current = seq;
+      foreign.current = new Set(list.filter(f => f.mine === false).map(f => f.flowId));
+      if (openFlowIdRef.current && foreign.current.has(openFlowIdRef.current)) {
+        ++windowGenRef.current;
+        openFlowIdRef.current = null;
+        setOpenFlowId(null); setLoadingFlow(false); setActiveFlow(null);
+        setNotice('请在发起登录的界面继续');
+      }
       setFlows(list.map(cleanSummary));
       setListError(null);
     } catch (e) {
@@ -250,6 +258,13 @@ export function useLoginFlow(client: ManageClient): UseLoginFlowResult {
       const lastApplied = appliedFlowSeqRef.current.get(flowId) ?? 0;
       if (seq < lastApplied) return null;
       if (openFlowIdRef.current === flowId) {
+        if (e && typeof e === 'object' && 'code' in e && e.code === 'login-owned-elsewhere') {
+          ++windowGenRef.current;
+          openFlowIdRef.current = null;
+          setOpenFlowId(null); setActiveFlow(null); setLoadingFlow(false);
+          setNotice('请在发起登录的界面继续');
+          return null;
+        }
         if (!isPoll) setLoadingFlow(false);
         const message = cleanText(errorMessage(e));
         if (isPoll) setPollError(message);
@@ -360,6 +375,10 @@ export function useLoginFlow(client: ManageClient): UseLoginFlowResult {
   }, []);
 
   const open = useCallback(async (flowId: string): Promise<LoginFlowView | null> => {
+    if (foreign.current.has(flowId)) {
+      setNotice('请在发起登录的界面继续');
+      return null;
+    }
     // 取消进行中禁止重新打开该流程
     if (cancellingFlowsRef.current.has(flowId)) return null;
     setError(null);

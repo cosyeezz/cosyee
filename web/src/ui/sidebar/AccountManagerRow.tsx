@@ -19,7 +19,7 @@ import {
   DropdownMenuTrigger,
 } from '../kit/DropdownMenu';
 import { IconButton } from '../kit/IconButton';
-import { remainTone } from './AccountQuota';
+import type { QuotaRemainTone } from '@cosyee/shared';
 import { planChip } from './accountParts';
 import { useDismiss } from './useDismiss';
 
@@ -45,7 +45,7 @@ export type RowMenuItem = RowAct | 'sep';
 
 /** 行右侧的大号额度：剩余百分比 / 金额 / 读取中 / 读取失败 / 没有额度数据 */
 export type RowSummary =
-  | { kind: 'pct'; left: number; reset?: string }
+  | { kind: 'pct'; left: number; tone: QuotaRemainTone; reset?: string }
   | { kind: 'money'; text: string; low?: boolean }
   | { kind: 'loading' }
   | { kind: 'fail' }
@@ -94,7 +94,7 @@ export const NO_QUOTA_TITLE = '这个账号没有额度数据，不能在额度�
 
 function Big({ s }: { s: RowSummary }) {
   if (s.kind === 'pct') {
-    return <span className="cz-am-pct" data-tone={remainTone(s.left)} title={`剩余 ${s.left}%`}>{s.left}<small>%</small></span>;
+    return <span className="cz-am-pct" data-tone={s.tone} title={`剩余 ${s.left}%`}>{s.left}<small>%</small></span>;
   }
   if (s.kind === 'money') return <span className="cz-am-pct is-money" data-tone={s.low ? 'danger' : 'ok'}>{s.text}</span>;
   if (s.kind === 'loading') return <span className="cz-am-pct is-loading" aria-hidden="true"><span className="cz-am-skel" /></span>;
@@ -104,7 +104,7 @@ function Big({ s }: { s: RowSummary }) {
 function Meter({ s }: { s: RowSummary }) {
   if (s.kind === 'pct') {
     return (
-      <span className="cz-am-bar" data-tone={remainTone(s.left)} role="progressbar" aria-label="剩余额度" aria-valuenow={s.left} aria-valuemin={0} aria-valuemax={100}>
+      <span className="cz-am-bar" data-tone={s.tone} role="progressbar" aria-label="剩余额度" aria-valuenow={s.left} aria-valuemin={0} aria-valuemax={100}>
         <span className="cz-am-bar__fill" style={{ '--cz-am-w': `${s.left}%` } as CSSProperties} />
       </span>
     );
