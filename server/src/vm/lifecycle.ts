@@ -27,7 +27,7 @@ export interface VmLifecycle {
   onStatus(cb: (s: VmStatus) => void): () => void;
   policy(): VmPolicy;
   /** 界面读取时与保存串行，重新确认磁盘策略。 */
-  refreshPolicy?(): Promise<void>;
+  refreshPolicy(): Promise<void>;
   setPolicy(p: Partial<VmPolicy>): Promise<void>;
   /** 用户手动启动和关闭。手动启动的同样会空闲关闭 */
   start(): Promise<void>;

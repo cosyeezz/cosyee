@@ -3353,7 +3353,7 @@ export function createHandler(deps: HttpDeps) {
           throw new HttpError(400, '请指定常驻策略和 1 至 1440 的整数分钟数');
         }
         await vm.setPolicy({ idleMinutes, resident });
-      } else if (method === 'GET') await vm.refreshPolicy?.();
+      } else if (method === 'GET') await vm.refreshPolicy();
       else throw new HttpError(405, '请求方法不支持');
       return sendJson(res, 200, { ...vm.policy(), activeUses: vm.activeUses() } satisfies import('@cosyee/shared').VmPolicyView);
     }
