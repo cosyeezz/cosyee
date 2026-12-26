@@ -37,11 +37,11 @@ export class DelegateNotifications {
 
   constructor(private readonly persistence: NotificationStorage, private readonly o: NotificationOptions) {}
 
-  pendingView(): readonly { readonly n: DelegateNotification }[] {
+  pendingView(): readonly { readonly n: Readonly<DelegateNotification> }[] {
     return this.pending;
   }
 
-  unreadView(): Iterable<DelegateNotification> {
+  unreadView(): Iterable<Readonly<DelegateNotification>> {
     return this.unread.values();
   }
 
