@@ -3,6 +3,7 @@
 // Kiro 本月、CodeBuddy 积分各一条），row.left 取各条里剩余最少的，用来排序。
 // 只收在管理账号里打开「在额度面板显示」（showInQuota）且没有停用的账号；没有额度数据的类型（API Key、Pi）不进看板。
 import type { AccountEntry, AccountKey, AccountRow, AgyAccountEntry, CodeBuddyAccountEntry, CodexAccountEntry, DshAccountEntry } from '@cosyee/shared';
+import { pickSessionAndWeekWindows, selectAgyBoardWindows, selectCodexBoardWindows, shortQuotaWindowLabel } from '@cosyee/shared';
 import type { BrandKind } from '../icons/BrandIcon';
 import { fmtCountdown } from '../usage/format';
 import {
@@ -58,12 +59,7 @@ export interface BoardGroup {
 }
 
 /** 窗口名统一成短写：5 小时 → 5h，本周 / 每周 → 7d */
-export function shortWin(label: string): string {
-  const t = label.replace(/\s+/g, '');
-  if (t === '5h' || t === '5小时') return '5h';
-  if (t === '本周' || t === '每周') return '7d';
-  return label;
-}
+export const shortWin = shortQuotaWindowLabel;
 
 /** DeepSeek 余额低于这个数（元 / 美元）标红 */
 export const DSH_LOW_AMOUNT = 5;
@@ -76,21 +72,13 @@ function fromWindows(ws: QuotaWindow[], now: number): Pick<BoardRow, 'left' | 'f
 }
 
 /** 5h 在前、7d 在后，只留这两档（Claude 的模型专属周额度、Codex 其他时长的窗口不进看板） */
-function sessionAndWeek(ws: QuotaWindow[]): QuotaWindow[] {
-  const pick = (s: string) => ws.find((w) => shortWin(w.label) === s);
-  return [pick('5h'), pick('7d')].filter((w): w is QuotaWindow => !!w);
-}
+const sessionAndWeek = pickSessionAndWeekWindows<QuotaWindow>;
 
 /** Antigravity 只看 Gemini 组；没有叫 Gemini 的组时取第一组 */
-export function agyBoardWindows(ws: QuotaWindow[]): QuotaWindow[] {
-  const group = ws.find((w) => /gemini/i.test(w.group ?? ''))?.group ?? ws[0]?.group;
-  return sessionAndWeek(ws.filter((w) => w.group === group));
-}
+export const agyBoardWindows = selectAgyBoardWindows<QuotaWindow>;
 
 /** Codex 只看第一个限额分组（通用额度） */
-function codexBoardWindows(ws: QuotaWindow[]): QuotaWindow[] {
-  return sessionAndWeek(ws.filter((w) => w.group === ws[0]?.group));
-}
+const codexBoardWindows = selectCodexBoardWindows<QuotaWindow>;
 
 const shown = (a: { showInQuota?: boolean; disabled?: boolean }) => a.showInQuota !== false && !a.disabled;
 /** 看板不写「额度用完」：红色 0% 已经说明 */

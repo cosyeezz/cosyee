@@ -7,7 +7,8 @@
 // 读不到（日志还没写、端口不通、接口变了）一律返回 null，不影响登录状态的判断。
 import fs from 'node:fs';
 import path from 'node:path';
-import type { AgyQuota, AgyQuotaBucket, AgyQuotaGroup, UsageSeverity } from '@cosyee/shared';
+import type { AgyQuota, AgyQuotaBucket, AgyQuotaGroup } from '@cosyee/shared';
+import { classifyAgyWindow, quotaSeverity } from '@cosyee/shared';
 import type { Json } from '../transcript.js';
 
 const SERVICE = 'exa.language_server_pb.LanguageServerService';
@@ -41,8 +42,6 @@ export function findLsPort(logDir: string, pid: number | undefined): number | nu
   return Number.isInteger(port) && port > 0 && port < 65536 ? port : null;
 }
 
-const severity = (p: number): UsageSeverity => (p >= 100 ? 'critical' : p >= 80 ? 'warning' : 'normal');
-
 const time = (v: unknown): number | null => {
   if (typeof v !== 'string') return null;
   const t = Date.parse(v);
@@ -70,18 +69,16 @@ export function parseQuota(j: Json, at: number): AgyQuota | null {
       buckets.push({
         window: typeof b.window === 'string' && b.window ? b.window : String(b.bucketId ?? ''),
         percent,
-        severity: severity(percent),
+        severity: quotaSeverity(percent),
         resetsAt: time(b.resetTime),
       });
     }
     // 5 小时窗口在前，每周在后
-    buckets.sort((a, b) => rank(a.window) - rank(b.window));
+    buckets.sort((a, b) => classifyAgyWindow(a.window).rank - classifyAgyWindow(b.window).rank);
     if (buckets.length) out.push({ name: quotaGroupName(String(g.displayName ?? '模型')), buckets });
   }
   return out.length ? { groups: out, at } : null;
 }
-
-const rank = (w: string) => (w === '5h' ? 0 : w === 'weekly' ? 1 : 2);
 
 async function call(port: number, method: string, signal: AbortSignal): Promise<Json | null> {
   try {
