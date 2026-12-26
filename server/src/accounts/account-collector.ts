@@ -17,9 +17,15 @@ export interface AccountCollectorDeps {
   concurrency?: number;
 }
 
+/** 账号管理器发起的后台探测和轮末补采也排入同一账号队列。 */
+export type QuotaRunner = (id: string, generation: number, manual: boolean,
+  run: (signal: AbortSignal) => Promise<boolean>) => Promise<boolean>;
+
 interface Work {
   controller: AbortController;
   scheduled: boolean;
+  immediate?: (signal: AbortSignal) => Promise<boolean>;
+  followup?: Work;
   manual: boolean;
   result: Promise<boolean>;
   resolve: (ok: boolean) => void;
@@ -77,8 +83,20 @@ export class AccountCollector {
     return (entry && this.request(entry, true)?.result) ?? Promise.resolve(false);
   }
 
-  private sync({ family, id }: AccountKey): Entry | undefined {
-    if (!this.started || this.stopped) return;
+  /** 即时查询与调度使用同一代次、队列和在途工作，另有自己的时效策略。 */
+  immediate(key: AccountKey, generation: number, manual: boolean, run: NonNullable<Work['immediate']>): Promise<boolean> {
+    const entry = this.sync(key, true);
+    if (entry?.generation !== generation) return Promise.resolve(false);
+    return this.request(entry, manual, run)?.result ?? Promise.resolve(false);
+  }
+
+  invalidate(key: AccountKey): void {
+    const entry = this.entries.get(`${key.family}:${key.id}`);
+    if (entry) this.cancel(entry);
+  }
+
+  private sync({ family, id }: AccountKey, immediate = false): Entry | undefined {
+    if (this.stopped || (!this.started && !immediate)) return;
     const token = `${family}:${id}`;
     const existing = this.entries.get(token);
     const key = existing?.key ?? { family, id };
@@ -87,7 +105,7 @@ export class AccountCollector {
       if (existing) {
         this.entries.delete(token);
         this.cancel(existing);
-        this.deps.scheduler.unregister(existing.jobId);
+        if (existing.jobId) this.deps.scheduler.unregister(existing.jobId);
       }
       return;
     }
@@ -99,16 +117,17 @@ export class AccountCollector {
         this.cancel(existing);
         if (existing.paused === false) this.deps.scheduler.wake(existing.jobId);
       }
-      return existing;
+      if (existing.jobId || !this.started) return existing;
     }
 
     // 调度面板、历史与持久化暂停状态都只使用稳定摘要。
     const digest = createHash('sha256').update(token).digest('hex');
-    const entry: Entry = {
+    const entry: Entry = existing ?? {
       key, generation, jobId: '',
       offset: (1 + this.sequence++ % 60) * 1000, delay: INTERVAL,
     };
     this.entries.set(token, entry);
+    if (!this.started) return entry;
     entry.jobId = this.deps.scheduler.upsertKeyed({
       id: 'account.collector',
       owner: OWNER,
@@ -125,7 +144,7 @@ export class AccountCollector {
       },
       onPauseChange: paused => {
         entry.paused = paused;
-        if (paused) this.cancel(entry);
+        if (paused && !entry.work?.immediate) this.cancel(entry);
       },
       run: async ({ signal, skip }) => {
         if (signal.aborted || this.entries.get(token) !== entry || this.sync(key) !== entry) {
@@ -164,16 +183,24 @@ export class AccountCollector {
     } catch { /* 资格未知时不发请求，也不把底层异常传给调度面板。 */ }
   }
 
-  private request(entry: Entry, manual = false): Work | undefined {
-    if (entry.work) {
-      // 只升级尚未出队的任务。已发出的请求沿用原参数，共享同一结果。
-      if (manual && this.pending.has(entry)) entry.work.manual = true;
-      return entry.work;
+  private request(entry: Entry, manual = false, immediate?: Work['immediate']): Work | undefined {
+    const active = entry.work;
+    if (active && (!manual || active.manual)) return active;
+    if (active?.followup) return active.followup;
+    // 暂停和退避只管周期采集，点刷新、轮末补采等即时查询照常执行。
+    if (!immediate && (entry.paused !== false || (entry.delay > INTERVAL && this.now() < (entry.nextAt ?? 0)))) return;
+    if (active && this.pending.has(entry)) {
+      active.manual = true;
+      active.immediate = immediate;
+      return active;
     }
-    if (entry.paused !== false || (entry.delay > INTERVAL && this.now() < (entry.nextAt ?? 0))) return;
     let resolve!: Work['resolve'];
     const result = new Promise<boolean>(done => { resolve = done; });
-    const work = { controller: new AbortController(), scheduled: false, manual, result, resolve };
+    const work: Work = { controller: new AbortController(), scheduled: false, manual, immediate, result, resolve };
+    if (active) {
+      active.followup = work;
+      return work;
+    }
     entry.work = work;
     this.pending.add(entry);
     this.drain();
@@ -187,6 +214,7 @@ export class AccountCollector {
     entry.work = undefined;
     work.controller.abort();
     work.resolve(false);
+    work.followup?.resolve(false);
   }
 
   private drain(): void {
@@ -204,12 +232,13 @@ export class AccountCollector {
 
   private async collect(entry: Entry, work: Work): Promise<void> {
     const { key, generation } = entry;
-    const current = () => entry.work === work && this.sync(key) === entry && entry.generation === generation;
+    const current = () => entry.work === work && this.sync(key, true) === entry && entry.generation === generation;
     if (!current()) return;
     const startedAt = this.now();
     let ok = false;
     try {
-      ok = await this.deps.refresh(key, generation, work.controller.signal, work.manual);
+      ok = work.immediate ? await work.immediate(work.controller.signal)
+        : await this.deps.refresh(key, generation, work.controller.signal, work.manual);
     } catch { /* 原始异常可能含有身份信息。 */ }
     if (!current()) return;
     if (!ok) {
@@ -218,11 +247,14 @@ export class AccountCollector {
       } catch { /* 标记失败也保留退避。 */ }
       if (!current()) return;
     }
-    entry.delay = ok ? INTERVAL : Math.min(MAX_DELAY, entry.delay * 2);
-    entry.nextAt = this.now() + entry.delay;
-    entry.work = undefined;
+    if (!work.immediate || work.scheduled) {
+      entry.delay = ok ? INTERVAL : Math.min(MAX_DELAY, entry.delay * 2);
+      entry.nextAt = this.now() + entry.delay;
+    }
+    entry.work = work.followup;
+    if (entry.work) this.pending.add(entry);
     work.resolve(ok);
     // 定时执行返回后 Scheduler 自行读取 nextAt，只有独立手动请求需重排。
-    if (!work.scheduled) this.deps.scheduler.wake(entry.jobId);
+    if (!work.scheduled && !work.immediate) this.deps.scheduler.wake(entry.jobId);
   }
 }

@@ -31,7 +31,7 @@ function fixture(vm = false) {
   const root = path.join(os.tmpdir(), 'cosyee-quota-synthetic');
   vi.stubEnv('COSYEE_HOME', root);
   const db = new AccountDatabase({ file: ':memory:' });
-  const scheduler = new Scheduler();
+  const scheduler = new Scheduler({ now: Date.now });
   const dir = path.join(vm ? isolatedAccountsRoot('claude') : root, key.id);
   const at = Date.now() - 200_000;
   db.write([{ op: 'add', family: 'claude', account: { id: key.id, label: '', dir, createdAt: 1 } }]);
@@ -45,8 +45,59 @@ function fixture(vm = false) {
     sources: { claude, agy: source, codex: source, pi: source, codebuddy: source, dsh: source },
     usage, record, balance: async () => null, cleanupKiro: async () => 'retry' });
   cleanup.push(async () => { accounts.stop(); await scheduler.shutdown(); db.close(); });
-  return { db, accounts, service: new QuotaService(accounts), usage, record, claude, at };
+  return { db, scheduler, source, accounts, service: new QuotaService(accounts), usage, record, claude, at };
 }
+
+it('最新拒绝事件不能延长普通读取的完整查询时效', async () => {
+  const { service, usage } = fixture();
+  service.noteClaudeEvent(key.id, event, Date.now() - 50, 1);
+  expect((await service.get(key)).stale).toBe(true);
+  await vi.waitFor(() => expect(usage).toHaveBeenCalledOnce());
+});
+
+it('采集返回 false 时即使并发写入新样本也不能清掉退避', async () => {
+  const { service, accounts, db } = fixture();
+  const collect = vi.spyOn(accounts, 'collectQuota').mockImplementation(async () => {
+    const at = Date.now();
+    db.write([{ op: 'observe', key, generation: 1, value: { at, quota: { kind: 'claude', info: sample(at) } } }]);
+    return false;
+  });
+  expect((await service.get(key, { refresh: true })).stale).toBe(true);
+  expect(service.peek(key).stale).toBe(true);
+  await service.get(key);
+  expect(collect).toHaveBeenCalledOnce();
+});
+
+it('新模型观测不能延长旧积分的时效', () => {
+  const { service, db, at } = fixture();
+  const buddy = { family: 'codebuddy', id: 'buddy' } as const;
+  db.write([{ op: 'add', family: buddy.family, account: { id: buddy.id, label: '', dir: path.join(os.tmpdir(), buddy.id), createdAt: 1 } }]);
+  const now = Date.now();
+  db.write([{ op: 'observe', key: buddy, generation: 1, value: { at: now,
+    credits: { at, credits: 10, total: 30, used: 20, today: -1, yesterday: 2, planName: 'Pro', groups: [] },
+    quota: [{ at: now, model: 'm', percent: 20, resetAt: null }] } }]);
+  expect(service.peek(buddy)).toMatchObject({ sampledAt: now, stale: true, detail: { kind: 'codebuddy' } });
+});
+
+it.each([null, 'https://example.invalid'])('DSH Key 仅官方接口采集钱包：%s', async origin => {
+  const { db, service, source, at } = fixture();
+  const dsh = { family: 'dsh', id: 'wallet' } as const;
+  db.write([{ op: 'add', family: dsh.family, account: { id: dsh.id, label: '', dir: path.join(os.tmpdir(), dsh.id), createdAt: 1 } }]);
+  const login = (at: number) => db.write([{ op: 'observe', key: dsh, generation: 1,
+    value: { at, authMode: 'apiKey', origin, login: { status: 'loggedIn' } } }]);
+  login(at);
+  // 已播种的 DSH 不重复写本地登录观测。
+  Object.assign(source, { observeLocalLogin: async () => {} });
+  const refresh = vi.spyOn(source, 'refreshSnapshot').mockImplementation(async () => {
+    const now = Date.now();
+    db.write([{ op: 'observe', key: dsh, generation: 1, value: { at: now, quota: { fetchedAt: now, available: true,
+      wallets: [{ currency: 'CNY', total: 10, granted: 0, toppedUp: 10 }] } } }]);
+    return true;
+  });
+  const result = await service.get(dsh, { refresh: true });
+  expect(refresh).toHaveBeenCalledTimes(origin ? 0 : 1);
+  if (!origin) expect(result).toMatchObject({ stale: false, windows: [{ amount: 10 }] });
+});
 
 it('十次刷新共享一次采集与记账，peek 只读内存', async () => {
   const { service, db, usage, record } = fixture();
@@ -104,18 +155,35 @@ it.each(['超时', '关闭'])('%s 结束共享等待，迟到结果不写入', a
 });
 
 it('普通采集结束才执行手动采集，十个手动请求只追加一次', async () => {
-  const { service, accounts, usage } = fixture();
-  const collect = vi.spyOn(accounts, 'collectQuota');
+  const { service, usage } = fixture(true);
   const result = deferred<UsageInfo>();
   usage.mockReturnValueOnce(result.promise);
   await service.get(key);
   const manual = Array.from({ length: 10 }, () => service.get(key, { refresh: true }));
-  expect(collect).toHaveBeenCalledOnce();
+  expect(usage).toHaveBeenCalledOnce();
   result.resolve(sample(Date.now() - 100));
   const values = await Promise.all(manual);
-  expect(collect.mock.calls.map(call => call[2])).toEqual([false, true]);
+  expect(usage.mock.calls.map(call => call[3])).toEqual([false, true]);
   expect(usage).toHaveBeenCalledTimes(2);
   expect(values.every(v => !v.stale)).toBe(true);
+});
+
+it('周期与轮末共用一次，手动等待其结束后只追加一次', async () => {
+  vi.useFakeTimers();
+  const { accounts, scheduler, service, usage } = fixture(true);
+  const result = deferred<UsageInfo>();
+  usage.mockReturnValueOnce(result.promise);
+  accounts.start(); scheduler.start();
+  await vi.advanceTimersByTimeAsync(5000);
+  const turn = service.get(key, { turn: true });
+  const pending = [accounts.refresh(key), service.get(key, { refresh: true }), service.get(key, { refresh: true })];
+  expect(usage.mock.calls.map(call => call[3])).toEqual([false]);
+  const at = Date.now();
+  vi.setSystemTime(at + 1);
+  result.resolve(sample(at));
+  expect((await turn).sampledAt).toBe(at);
+  expect(await Promise.all(pending)).toMatchObject([true, { sampledAt: at + 1 }, { sampledAt: at + 1 }]);
+  expect(usage.mock.calls.map(call => call[3])).toEqual([false, true]);
 });
 
 it.each(['invalidate', 'remove', 'login'] as const)('%s 后的旧结果不能写入', async op => {
@@ -138,7 +206,7 @@ it('事件保留 shares 和 scoped，不推进完整采集时钟，旧代与同�
   service.noteClaudeEvent(key.id, event, time, 2);
   expect(service.peek(key).sampledAt).toBe(at);
   service.noteClaudeEvent(key.id, event, time, 1);
-  expect(service.peek(key).windows).toMatchObject([{ usedPercent: 42, severity: 'critical', shares: [{ percent: 5 }] }, { label: 'M' }]);
+  expect(service.peek(key).windows).toMatchObject([{ usedPercent: 42, severity: 'critical', rejected: true, shares: [{ percent: 5 }] }, { label: 'M' }]);
   const revision = db.snapshot().revision;
   for (const t of [time, time - 1]) service.noteClaudeEvent(key.id, event, t, 1);
   expect(db.snapshot().revision).toBe(revision);

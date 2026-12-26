@@ -1,7 +1,6 @@
 // 输入框右下角的订阅额度：一个小圆环（颜色随最紧张的那条限制变化），点开看当前会话 / 本周 / 模型专属额度。
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import type { AccountRow, UsageInfo, UsageLimit } from '@cosyee/shared';
-import { quotaSeverity } from '@cosyee/shared';
 import { scheduleIdle } from '../../core/idle';
 import { leavingProps, usePresence } from '../motion/usePresence';
 import { meterInfo } from '../sidebar/AccountQuota';
@@ -28,7 +27,7 @@ function Bar({ l }: { l: UsageLimit }) {
   const segTotal = Math.min(l.percent, segs.reduce((a, s) => a + s.percent, 0));
   const note = l.kind === 'scoped' && l.allowance != null ? `最多可使用您每周限额的 ${l.allowance}%` : null;
   return (
-    <div className={`cz-usage__row is-${quotaSeverity(l.percent, l.severity)}`}>
+    <div className={`cz-usage__row is-${l.severity}`}>
       <div className="cz-usage__label">
         <div className="cz-usage__title">{limitTitle(l)}</div>
         {note && <div className="cz-usage__sub">{note}</div>}
@@ -140,7 +139,7 @@ export function UsageMeter({ load, running, usageTarget = load, usageSnapshot }:
     <div className="cz-usage" ref={boxRef}>
       <button
         type="button"
-        className={`cz-usage__btn is-${subscribed ? worst?.severity ?? 'normal' : quotaSeverity(worst?.percent, worst?.severity)}${open ? ' is-open' : ''}`}
+        className={`cz-usage__btn is-${worst?.severity ?? 'normal'}${open ? ' is-open' : ''}`}
         title={worst ? `订阅额度：${limitTitle(worst)}已使用 ${pct}%` : '订阅额度'}
         aria-haspopup="dialog"
         aria-expanded={open}

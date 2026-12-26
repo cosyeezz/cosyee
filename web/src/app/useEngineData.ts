@@ -84,8 +84,14 @@ type NativeEngine = Exclude<EngineId, 'claude' | 'kirocli'>;
 
 const orNull = (windows: QuotaWindow[]) => (windows.length ? windows : null);
 
-function selectable(q: AccountSnapshot['rows'][number]['unifiedQuota']) {
-  const ws = displayWindows(q);
+function selectable(row: AccountSnapshot['rows'][number]) {
+  const q = row.unifiedQuota;
+  // 仅按来源状态筛选；重置时间由 accountAvail 用本次推荐/渲染的时钟复核。
+  const ws = displayWindows(q).filter(w => {
+    const sample = w.kind === 'credit' && 'credits' in row ? row.credits : row.quota;
+    // 有窗口到点时整行是 resetPending，其余窗口仍然有效。
+    return (sample.status === 'ok' || sample.status === 'resetPending') && !w.unavailableReason;
+  });
   if (!q.windows.some(w => w.kind === 'credit')) return orNull(ws);
   const brief = ws.find(w => w.key.startsWith('cr:') && w.label === '今日') ?? ws.find(w => w.key === 'cr:total');
   return orNull([...(brief ? [brief] : []), ...ws.filter(w => w.key.startsWith('cb:'))]);
@@ -109,7 +115,7 @@ function engineList<K extends NativeEngine>(
   const quotas: NonNullable<EngineAccountList['quotas']> = Object.create(null);
   for (const row of snapshot.rows) {
     if (row.family !== engine) continue;
-    quotas[row.id] = selectable(row.unifiedQuota);
+    quotas[row.id] = selectable(row);
     if (row.login.status === 'unknown') unknownLogin.add(row.id);
     if (!row.disabled && row.login.status === 'loggedIn') {
       modelKeys.set(row.id, JSON.stringify([row.login.lastLoginAt, row.family === 'pi' ? [row.provider, versions?.get(row.id)] : null]));
@@ -128,7 +134,7 @@ function engineList<K extends NativeEngine>(
 
 function claudeList(snapshot: AccountSnapshot, lists: Lists): EngineAccountList {
   const quotas: NonNullable<EngineAccountList['quotas']> = Object.create(null);
-  const unified = new Map(snapshot.rows.flatMap(r => 'credits' in r ? [[r.id, r.unifiedQuota] as const] : []));
+  const unified = new Map(snapshot.rows.flatMap(r => 'credits' in r ? [[r.id, r] as const] : []));
   const unknownLogin = new Set<string>();
   for (const row of snapshot.rows) {
     if (row.family !== 'claude') continue;
@@ -137,10 +143,10 @@ function claudeList(snapshot: AccountSnapshot, lists: Lists): EngineAccountList 
     if (row.codebuddy) {
       const q = unified.get(row.codebuddy.accountId);
       quotas[row.id] = q ? selectable(q) : null;
-    } else if (row.quota.status === 'ok') {
+    } else if (row.quota.status === 'ok' || row.quota.status === 'resetPending') {
       quotas[row.id] = row.unifiedQuota.family === row.family && !row.unifiedQuota.windows.length
-        ? meterInfo(row.unifiedQuota) : selectable(row.unifiedQuota);
-    }
+        ? meterInfo(row.unifiedQuota) : selectable(row);
+    } else quotas[row.id] = null;
   }
   // 虚拟机里登录的 Kiro 账号只能用官方命令行，不能给 Claude 会话用
   const list = lists.claude.list.filter(a => !a.kiro?.vm);
@@ -158,7 +164,7 @@ function kiroList(snapshot: AccountSnapshot): EngineAccountList {
   const list = rows.map(({ row, kiro }) => {
     if (kiro.kirocli === undefined) unknownLogin.add(row.id);
     if (!row.disabled && kiro.kirocli) modelKeys.set(row.id, JSON.stringify([row.login.lastLoginAt]));
-    quotas[row.id] = row.quota.status === 'ok' ? selectable(row.unifiedQuota) : null;
+    quotas[row.id] = selectable(row);
     return {
       id: row.id, label: row.label, name: row.label || kiro.email || row.name || row.id, plan: row.plan,
       active: row === active?.row, disabled: row.disabled, loggedIn: kiro.kirocli === true, isDefault: false,

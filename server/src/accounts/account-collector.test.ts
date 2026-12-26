@@ -88,9 +88,9 @@ describe('AccountCollector', () => {
     await expect(three).resolves.toBe(true);
     first.resolve(true);
     expect(await Promise.all([one, two])).toEqual([true, true]);
-    expect(refresh.mock.calls.map(([key]) => key)).toEqual([a, b, c]);
+    expect(refresh.mock.calls.map(([key]) => key)).toEqual([a, b, c, a]);
     const modes: boolean[] = refresh.mock.calls.map(([, , , manual]) => manual);
-    expect(modes).toEqual([false, true, true]);
+    expect(modes).toEqual([false, true, true, true]);
   });
 
   it('失败指数退避，屏蔽原始异常，成功后恢复常规间隔', async () => {
@@ -162,7 +162,23 @@ describe('AccountCollector', () => {
     expect(sample).toHaveBeenCalledWith(a, 1, expect.any(AbortSignal));
   });
 
-  it('定时采集已发出时手动复用在途结果，不追加采样', async () => {
+  it('暂停只停周期采集，即时查询照常执行且不会被暂停打断', async () => {
+    collector.start([a]);
+    scheduler.start();
+    const result = deferred();
+    const run = vi.fn((_: AbortSignal) => result.promise);
+    const first = collector.immediate(a, 1, true, run);
+    await vi.advanceTimersByTimeAsync(0);
+    scheduler.pause(scheduler.snapshot()[0].id);
+    expect(run.mock.calls[0][0].aborted).toBe(false);
+    result.resolve(true);
+    expect(await first).toBe(true);
+    expect(await collector.refresh(a)).toBe(false);
+    expect(await collector.immediate(a, 1, false, async () => true)).toBe(true);
+    expect(refresh).not.toHaveBeenCalled();
+  });
+
+  it('定时采集已发出时多个手动请求只追加一次手动采样', async () => {
     collector.start([a]);
     scheduler.start();
     const first = deferred();
@@ -174,7 +190,7 @@ describe('AccountCollector', () => {
     first.resolve(true);
     expect(await joined).toBe(true);
     await vi.advanceTimersByTimeAsync(0);
-    expect(refresh).toHaveBeenCalledTimes(1);
+    expect(refresh.mock.calls.map(call => call[3])).toEqual([false, true]);
     expect(scheduler.snapshot()[0].nextAt).toBe(Date.now() + 5 * minute);
   });
 

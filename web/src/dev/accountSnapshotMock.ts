@@ -78,10 +78,10 @@ export function mockQuota(row: AccountRow): UnifiedQuotaSnapshot {
       const balance = value;
       q.detail = { kind: 'dsh', balance };
       q.windows = balance.wallets.map(w => ({ key: w.currency, kind: 'balance', label: '余额', amount: w.total, currency: w.currency,
-        usedPercent: null, resetsAt: null, sampledAt: q.sampledAt, severity: dshBalanceLow(balance) ? 'critical' : 'normal', unavailableReason: null }));
+        usedPercent: null, rejected: false, resetsAt: null, sampledAt: q.sampledAt, severity: dshBalanceLow(balance) ? 'critical' : 'normal', unavailableReason: null }));
       return { ...q, unavailableReason: null };
   }
-  q.windows = ws.filter(w => w.percent >= 0 && w.percent <= 100).map(w => ({ ...w, usedPercent: w.percent, sampledAt: q.sampledAt,
+  q.windows = ws.filter(w => w.percent >= 0 && w.percent <= 100).map(w => ({ ...w, rejected: w.rejected === true, usedPercent: w.percent, sampledAt: q.sampledAt,
     kind: w.label === '5h' ? 'session' : w.label === '本周' ? 'weekly' : family === 'kiro' ? 'monthly' : w.key.startsWith('cr:') ? 'credit' : 'scoped', unavailableReason: null }));
   if (q.windows.length) q.unavailableReason = null;
   return q;

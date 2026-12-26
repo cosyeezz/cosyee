@@ -26,7 +26,7 @@ export interface AccountLoginState {
  * 不推算已恢复；多窗口仍按各自 resetsAt / resetAt 判断。不可查询不等于余额为零。 */
 export type AccountQuota<T> = {
   checkedAt: number | null;
-  /** 仅流事件覆盖后存在；null 表示从未完成完整查询。 */
+  /** 最近一次完整查询的采样时间；缺失或 null 表示从未完成完整查询。 */
   fullAt?: number | null;
 } & (
   | { status: 'unknown' | 'unavailable' | 'failed'; value: null; fetchedAt: null }

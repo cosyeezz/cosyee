@@ -63,7 +63,7 @@ const Row = memo(function Row({ row, binding }: { row: BoardRow; binding: Return
   const issue = row.issue ?? (row.fail && row.left === null ? '查询失败' : null);
   const lines = row.lines?.length ? row.lines : null;
   return (
-    <div className={`cz-qb-row${row.active ? ' is-active' : ''}${lines ? ' has-lines' : ''}`} tabIndex={0} onPointerMove={spot} data-account={row.key} title={row.fetchedAt != null ? `采样于 ${formatAbsoluteTime(row.fetchedAt)}` : undefined} {...binding}>
+    <div className={`cz-qb-row${row.active ? ' is-active' : ''}${lines ? ' has-lines' : ''}`} tabIndex={0} onPointerMove={spot} data-account={row.key} data-tone={row.severity && tones[row.severity]} title={row.fetchedAt != null ? `采样于 ${formatAbsoluteTime(row.fetchedAt)}` : undefined} {...binding}>
       <div className="cz-qb-row__main">
         <div className="cz-qb-row__top">
           <span className="cz-qb-name" title={row.name}>{row.name}</span>

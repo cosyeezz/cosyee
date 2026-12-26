@@ -51,7 +51,8 @@ export function parseUsage(r: Json | null | undefined, at = Date.now()): UsageIn
     };
     raw.forEach((l, i) => {
       const p = pct(l?.percent);
-      const base = { percent: p, severity: quotaSeverity(p, l?.severity), resetsAt: time(l?.resets_at) };
+      const rejected = l?.status === 'rejected' || l?.severity === 'rejected';
+      const base = { percent: p, ...(rejected && { rejected }), severity: quotaSeverity(p, rejected ? 'rejected' : l?.severity ?? l?.status), resetsAt: time(l?.resets_at) };
       if (l?.kind === 'session') limits.push({ kind: 'session', ...base });
       else if (l?.kind === 'weekly_all') {
         const segs = shares
@@ -249,7 +250,7 @@ export function mergeClaudeEvent(prev: UsageInfo | null | undefined, ev: unknown
     const index = limits.findIndex(l => l.kind === kind);
     const shares = kind === 'weekly' ? limits[index]?.shares : undefined;
     limits[index < 0 ? limits.length : index] = {
-      kind, percent, severity: quotaSeverity(percent, raw.status), resetsAt: toEpochMs(raw.resetsAt ?? raw.resets_at),
+      kind, percent, ...(raw.status === 'rejected' && { rejected: true }), severity: quotaSeverity(percent, raw.status), resetsAt: toEpochMs(raw.resetsAt ?? raw.resets_at),
       ...(shares && { shares }),
     };
     changed = true;

@@ -3,7 +3,7 @@
 // Kiro 本月、CodeBuddy 积分各一条），row.left 取各条里剩余最少的，用来排序。
 // 只收在管理账号里打开「在额度面板显示」（showInQuota）且没有停用的账号；没有额度数据的类型（API Key、Pi）不进看板。
 import type { AccountEntry, AccountKey, AccountRow, AgyAccountEntry, CodeBuddyAccountEntry, CodexAccountEntry, DshAccountEntry } from '@cosyee/shared';
-import { pickSessionAndWeekWindows, selectAgyBoardWindows, selectCodexBoardWindows, shortQuotaWindowLabel } from '@cosyee/shared';
+import { worstQuotaSeverity, pickSessionAndWeekWindows, selectAgyBoardWindows, selectCodexBoardWindows, shortQuotaWindowLabel } from '@cosyee/shared';
 import type { BrandKind } from '../icons/BrandIcon';
 import { fmtCountdown } from '../usage/format';
 import {
@@ -67,8 +67,8 @@ export const shortWin = shortQuotaWindowLabel;
 function fromWindows(ws: QuotaWindow[], now: number): Pick<BoardRow, 'left' | 'fail' | 'lines' | 'severity'> {
   if (!ws.length) return { left: null, fail: true };
   const lines = ws.map((w): BoardLine => ({ key: w.key, severity: w.severity, label: shortWin(w.label), left: remainingOf(w), reset: windowReset(w, now) }));
-  const { left, severity } = lines.reduce((a, b) => b.left < a.left ? b : a);
-  return { left, severity, lines };
+  const { left } = lines.reduce((a, b) => b.left < a.left ? b : a);
+  return { left, lines };
 }
 
 /** 5h 在前、7d 在后，只留这两档（Claude 的模型专属周额度、Codex 其他时长的窗口不进看板） */
@@ -234,6 +234,10 @@ export function buildBoard(i: BoardInput): BoardGroup[] {
       const source = i.sources?.get(`${family}:${row.key.slice(2)}`);
       if (!source) continue;
       row.source = source;
+      if (row.left != null) {
+        const live = source.unifiedQuota.windows.filter(w => !w.unavailableReason && (w.resetsAt === null || w.resetsAt > now));
+        row.severity = worstQuotaSeverity(live);
+      }
       row.at = now;
       row.target = { family: source.family, id: source.id };
       const q = source.family === 'codebuddy' && !row.lines?.[0]?.key.startsWith('cb:')

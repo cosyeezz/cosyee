@@ -37,7 +37,7 @@ it('显示对照：订阅显示剩余，月额度显示已用和上限', () => {
 it.each(['claude', 'kiro', 'agy', 'codex', 'codebuddy', 'dsh', 'pi'] as const)('统一展示数据：%s', family => {
   const q: UnifiedQuotaSnapshot = { family, sampledAt: 10, unavailableReason: null, windows: [{
     kind: 'session', key: 'session', label: '5h', resetsAt: null, sampledAt: 10, severity: 'critical',
-    unavailableReason: null, usedPercent: 42,
+    unavailableReason: null, usedPercent: 42, rejected: family === 'claude',
   }] };
   if (family === 'pi') q.windows = [];
   if (family === 'dsh') q.windows[0] = { ...q.windows[0], kind: 'balance', usedPercent: null, amount: 0 };
@@ -69,7 +69,9 @@ it.each(['claude', 'kiro', 'agy', 'codex', 'codebuddy', 'dsh', 'pi'] as const)('
   const severity = family === 'agy' ? 'warning' : family === 'codex' ? 'normal' : 'critical';
   if (family === 'dsh') q.windows.forEach(w => { w.severity = 'critical'; });
   else if (family !== 'pi') q.windows = [{ kind: 'session', key: family === 'codebuddy' ? 'cb:model' : 'session',
-    label: '5h', resetsAt: null, sampledAt: now, severity, unavailableReason: null, usedPercent: 42 }];
+    label: '5h', resetsAt: null, sampledAt: now, severity, rejected: family === 'claude', unavailableReason: null, usedPercent: 42 }];
+  if (family === 'claude') q.windows.push({ ...q.windows[0], kind: 'weekly', key: 'weekly', label: '本周',
+    usedPercent: 80, severity: 'normal', rejected: false });
   const lists = accountLists(snapshot, { forDisplay: true });
   const display = snapshotDisplay(snapshot.rows);
   const groups = buildBoard({ ...display, now, claude: lists.claude.list, agy: lists.agy.list, codex: lists.codex.list,
@@ -102,7 +104,11 @@ it.each(['claude', 'kiro', 'agy', 'codex', 'codebuddy', 'dsh', 'pi'] as const)('
       } else expect(host.querySelector('.cz-qb-row')).toBeNull();
       return;
     }
-    expect(host.querySelector(`.cz-usage__btn.is-${severity}`)?.getAttribute('title')).toContain('42%');
+    expect(host.querySelector(`.cz-usage__btn.is-${severity}`)?.getAttribute('title')).toContain(family === 'claude' ? '80%' : '42%');
+    if (family === 'claude') {
+      expect(host.querySelector('.cz-avail')?.textContent).toContain('上游拒绝');
+      expect(host.querySelector('.cz-qb-row[data-tone=danger] .cz-qb-pct[data-tone=ok]')?.textContent).toContain('20%');
+    }
     const tone = { critical: 'danger', warning: 'warn', normal: 'ok' }[severity];
     expect(host.querySelector(`.cz-qb-pct[data-tone=${tone}]`)?.textContent).toContain('58%');
     expect(host.querySelector(`.cz-acctq__line.is-${severity} [role=progressbar]`)?.getAttribute('aria-valuenow')).toBe('58');

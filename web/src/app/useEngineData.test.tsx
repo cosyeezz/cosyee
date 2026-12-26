@@ -3,6 +3,7 @@ import { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, describe, expect, it } from 'vitest';
 import { MAIN_ENGINE_IDS, type AccountRow, type AccountSnapshot } from '@cosyee/shared';
+import { accountAvail, recommendAccount } from '../ui/header/accountAvail';
 import { engineModels, selectedAccount, useEngineAccountLists, type EngineAccountLists } from './useEngineData';
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
@@ -39,6 +40,42 @@ function lists(rows: AccountRow[]): EngineAccountLists {
 }
 
 describe('useEngineAccountLists', () => {
+  it.each(['failed', 'expired'] as const)('%s 旧值不参与换号和推荐，关联账号也不例外', status => {
+    const at = Date.now();
+    const window = { key: 'cb:m', kind: 'scoped' as const, label: 'm', usedPercent: 42, sampledAt: at, resetsAt: null,
+      severity: 'normal' as const, rejected: false, unavailableReason: null };
+    const stale = { status, checkedAt: at, fetchedAt: at };
+    const out = lists([
+      { ...common('a'), family: 'agy', quota: { ...stale, value: { at, groups: [] } }, unifiedQuota: { family: 'agy', windows: [window], sampledAt: at, unavailableReason: null } },
+      { ...common('x'), family: 'codex', authMode: 'chatgpt', quota: { ...stale, value: { fetchedAt: at, groups: [] } }, unifiedQuota: { family: 'codex', windows: [window], sampledAt: at, unavailableReason: null } },
+      { ...common('b'), family: 'codebuddy', nickname: null, source: null, quota: { ...stale, value: [] },
+        credits: { ...stale, value: { at, credits: 10, groups: [] } }, unifiedQuota: { family: 'codebuddy', sampledAt: at, unavailableReason: null,
+          windows: [window, { ...window, kind: 'credit', key: 'cr:total' }] } },
+      { ...common('c'), family: 'claude', name: 'c', subscribedAt: null, quota: none, codebuddy: { accountId: 'b', loggedIn: true } },
+    ]);
+    for (const quota of [out.agy?.quotas?.a, out.codex?.quotas?.x, out.codebuddy?.quotas?.b, out.claude?.quotas?.c]) {
+      expect(accountAvail({ quota }).state).toBe('unknown');
+      expect(recommendAccount([{ id: 'other', quota }], null)).toBeNull();
+    }
+  });
+
+  it('一个窗口到点只排除该窗口，其余窗口照常参与换号', () => {
+    const at = Date.now();
+    const live = { key: 'weekly', kind: 'weekly' as const, label: '本周', usedPercent: 95, sampledAt: at, resetsAt: at + 60_000,
+      severity: 'critical' as const, rejected: false, unavailableReason: null };
+    const due = { ...live, key: 'session', kind: 'session' as const, label: '5h', usedPercent: 100, resetsAt: at - 1, unavailableReason: 'expired' as const };
+    const quota = { status: 'resetPending' as const, checkedAt: at, fetchedAt: at };
+    const out = lists([
+      { ...common('x'), family: 'codex', authMode: 'chatgpt', quota: { ...quota, value: { fetchedAt: at, groups: [] } },
+        unifiedQuota: { family: 'codex', windows: [due, live], sampledAt: at, unavailableReason: null } },
+      { ...common('c'), family: 'claude', name: 'c', subscribedAt: null, quota: { ...quota, value: { kind: 'claude', info: { at, limits: [] } } },
+        unifiedQuota: { family: 'claude', windows: [due, live], sampledAt: at, unavailableReason: null } },
+    ]);
+    for (const q of [out.codex?.quotas?.x, out.claude?.quotas?.c]) {
+      expect(accountAvail({ quota: q }, at)).toMatchObject({ state: 'low', remain: 5, windows: [{ key: 'weekly' }] });
+    }
+  });
+
   it('七种主代理都有各自的列表', () => {
     expect(Object.keys(lists([])).sort()).toEqual([...MAIN_ENGINE_IDS].sort());
   });

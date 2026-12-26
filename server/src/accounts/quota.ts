@@ -68,7 +68,8 @@ export function claudeQuotaToUnified(info: UsageInfo | null | undefined, now = D
       usedPercent,
       resetsAt,
       sampledAt,
-      severity: quotaSeverity(usedPercent, l.severity),
+      rejected: l.rejected === true,
+      severity: quotaSeverity(usedPercent, l.rejected ? 'rejected' : l.severity),
       unavailableReason: expiredReason(resetsAt, now),
       ...(l.kind === 'session' ? { windowMs: QUOTA_FIVE_HOURS_MS } : l.kind === 'weekly' ? { windowMs: QUOTA_WEEK_MS } : {}),
       ...(l.kind === 'scoped' && l.allowance !== undefined ? { allowance: l.allowance } : {}),
@@ -114,6 +115,7 @@ export function kiroQuotaToUnified(
       usedPercent,
       resetsAt,
       sampledAt,
+      rejected: false,
       severity: quotaSeverity(usedPercent),
       unavailableReason: expired,
       value: `${fmtNum(bal.used)} / ${fmtNum(bal.limit)}`,
@@ -130,7 +132,7 @@ export function agyQuotaToUnified(quota: AgyQuota | null | undefined, now = Date
   const windows: UnifiedQuotaWindow[] = [];
   for (const g of quota.groups) {
     for (const b of g.buckets ?? []) {
-      if (!Number.isFinite(b.percent) || b.percent < 0 || b.percent > 100) continue;
+      if (!Number.isFinite(b.percent)) continue;
       const resetsAt = typeof b.resetsAt === 'number' && Number.isFinite(b.resetsAt) ? b.resetsAt : null;
       const cls = classifyAgyWindow(b.window);
       const usedPercent = limitPercent(b.percent);
@@ -141,6 +143,7 @@ export function agyQuotaToUnified(quota: AgyQuota | null | undefined, now = Date
         usedPercent,
         resetsAt,
         sampledAt,
+        rejected: false,
         severity: quotaSeverity(usedPercent, b.severity),
         unavailableReason: expiredReason(resetsAt, now),
         group: g.name,
@@ -182,7 +185,7 @@ export function codexQuotaToUnified(quota: CodexQuota | null | undefined, now = 
       ['secondary', g.secondary],
     ];
     for (const [slot, w] of slots) {
-      if (!w || !Number.isFinite(w.usedPercent) || w.usedPercent < 0 || w.usedPercent > 100) continue;
+      if (!w || !Number.isFinite(w.usedPercent)) continue;
       const resetsAt = typeof w.resetsAt === 'number' && Number.isFinite(w.resetsAt) ? w.resetsAt : null;
       const cls = classifyCodexWindow(w.windowMins, slot);
       const usedPercent = clampQuotaPercent(w.usedPercent);
@@ -193,6 +196,7 @@ export function codexQuotaToUnified(quota: CodexQuota | null | undefined, now = 
         usedPercent,
         resetsAt,
         sampledAt,
+        rejected: false,
         severity: quotaSeverity(usedPercent),
         unavailableReason: expiredReason(resetsAt, now),
         windowMs: cls.windowMs,
@@ -234,20 +238,9 @@ export function codebuddyQuotaToUnified(
         usedPercent,
         resetsAt,
         sampledAt: creditsAt,
+        rejected: false,
         severity: quotaSeverity(usedPercent),
         unavailableReason: expiredReason(resetsAt, now),
-      });
-    } else if (c && c.total && c.total > 0) {
-      const usedPercent = clampQuotaPercent(((c.used ?? 0) / c.total) * 100);
-      creditWins.push({
-        key: 'cr:total',
-        kind: 'credit',
-        label: '积分',
-        usedPercent,
-        resetsAt: null,
-        sampledAt: creditsAt,
-        severity: quotaSeverity(usedPercent),
-        unavailableReason: null,
       });
     }
   } else {
@@ -264,25 +257,22 @@ export function codebuddyQuotaToUnified(
           usedPercent,
           resetsAt,
           sampledAt: creditsAt,
+          rejected: false,
           severity: quotaSeverity(usedPercent),
           unavailableReason: expiredReason(resetsAt, now),
         };
       });
       // 今日切片排最前，其余保持原序
       creditWins.push(...mapped.filter((w) => w.label === '今日'), ...mapped.filter((w) => w.label !== '今日'));
-    } else if (c && c.total && c.total > 0) {
-      const usedPercent = clampQuotaPercent(((c.used ?? 0) / c.total) * 100);
-      creditWins.push({
-        key: 'cr:total',
-        kind: 'credit',
-        label: '积分',
-        usedPercent,
-        resetsAt: null,
-        sampledAt: creditsAt,
-        severity: quotaSeverity(usedPercent),
-        unavailableReason: null,
-      });
     }
+  }
+  if (!creditWins.length && c?.total && c.total > 0) {
+    const usedPercent = clampQuotaPercent(((c.used ?? 0) / c.total) * 100);
+    creditWins.push({
+      key: 'cr:total', kind: 'credit', label: '积分', usedPercent,
+      resetsAt: null, sampledAt: creditsAt, rejected: false,
+      severity: quotaSeverity(usedPercent), unavailableReason: null,
+    });
   }
 
   const modelWins: UnifiedQuotaWindow[] = [];
@@ -298,6 +288,7 @@ export function codebuddyQuotaToUnified(
       usedPercent,
       resetsAt: q.resetAt ?? null,
       sampledAt: Number.isFinite(q.at) ? q.at : null,
+      rejected: false,
       severity: quotaSeverity(usedPercent),
       unavailableReason: expiredReason(q.resetAt, now),
     });
@@ -341,6 +332,7 @@ export function dshQuotaToUnified(
     usedPercent: null,
     resetsAt: null,
     sampledAt,
+    rejected: false,
     severity: low ? 'critical' : 'normal',
     unavailableReason: null,
     currency: w.currency,
@@ -381,7 +373,7 @@ export function unifiedToUsageInfo(snapshot: UnifiedQuotaSnapshot, at: number): 
   const limits: UsageLimit[] = [];
   for (const w of snapshot.windows) {
     if (w.usedPercent === null) continue;
-    const base = { percent: w.usedPercent, severity: w.severity, resetsAt: w.resetsAt };
+    const base = { percent: w.usedPercent, severity: w.severity, resetsAt: w.resetsAt, ...(w.rejected && { rejected: true }) };
     if (w.kind === 'session') {
       limits.push({ kind: 'session', ...base });
     } else if (w.kind === 'weekly') {

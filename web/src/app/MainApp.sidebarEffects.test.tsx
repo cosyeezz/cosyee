@@ -107,7 +107,7 @@ describe('主会话轮末额度', () => {
     vi.spyOn(socket, 'on').mockImplementation(fn => { listeners.add(fn); return () => { listeners.delete(fn); }; });
     const state = { installed: true, duplicates: 0, login: null };
     const snapshot: AccountSnapshot = {
-      revision: 1, rows: rows.map(row => ({ ...row, unifiedQuota: mockQuota(row) })), removed: [], apiGroups: {}, displayGroups: [], delegateDefaults: {},
+      revision: 1, rows: rows.map(row => ({ ...row, unifiedQuota: row.unifiedQuota.windows.length ? row.unifiedQuota : mockQuota(row) })), removed: [], apiGroups: {}, displayGroups: [], delegateDefaults: {},
       families: { claude: state, agy: state, codex: state, dsh: state, pi: state,
         codebuddy: { ...state, localImport: { available: false, nickname: null, added: false } } },
     };
@@ -172,6 +172,26 @@ describe('主会话轮末额度', () => {
     expect(ring()?.title).toContain('51%');
     expect(ring()?.getAttribute('aria-expanded')).toBe('true');
     expect(usage).toHaveBeenCalledTimes(1);
+  });
+
+  it.each(['claude', 'codex', 'agy'] as const)('%s 圆环数字和严重度独立，统一窗口重置后无新帧也重算', async family => {
+    const row: AccountRow = family === 'claude' ? claude() : family === 'codex'
+      ? { ...codex, quota: { status: 'ok', checkedAt: at, fetchedAt: at, value: { fetchedAt: at, groups: [] } } }
+      : { ...common, family, quota: { status: 'ok', checkedAt: at, fetchedAt: at, value: { at, groups: [] } } };
+    row.unifiedQuota = { family, sampledAt: at, unavailableReason: null, windows: [
+      { key: 'session', label: '5h', kind: 'session', usedPercent: 42, severity: 'critical', rejected: true, resetsAt: now + 3000, sampledAt: at, unavailableReason: null },
+      { key: 'weekly', label: '本周', kind: 'weekly', usedPercent: 80, severity: 'normal', rejected: false, resetsAt: now + 5000, sampledAt: at, unavailableReason: null },
+    ] };
+    await mount(family === 'claude' ? [row] : [claude(), row], { engine: family, account: 'default' });
+    expect(ring()?.title).toContain('80%');
+    expect(ring()?.className).toContain('is-critical');
+    await act(async () => ring()!.click());
+    expect(host.querySelectorAll('.cz-usage__row.is-normal')).toHaveLength(1);
+    await tick(3000);
+    expect(ring()?.className).toContain('is-normal');
+    expect(host.querySelectorAll('.cz-usage__row')).toHaveLength(1);
+    await tick(2000);
+    expect(ring()).toBeNull();
   });
 
   it('Codex ChatGPT 无样本也通知，只有新快照能点亮圆环；旧接口取空、拒绝和过期窗口都不影响展示', async () => {

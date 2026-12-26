@@ -374,6 +374,9 @@ async function safeCleanupProbeSession(accountDir: string, sid: string): Promise
 }
 
 export class AgyAccounts {
+  private quotaRunner?: import('./account-collector.js').QuotaRunner;
+  bindQuotaRunner(run: import('./account-collector.js').QuotaRunner) { this.quotaRunner = run; }
+
   private login: LoginJob | null = null;
   private switching: Promise<void> = Promise.resolve();
   private readonly cache = new Map<string, StatusCache>();
@@ -790,19 +793,13 @@ export class AgyAccounts {
   }
 
   /** 虚拟机里取不到额度时保留原值，不算一次失败 */
-  private refreshVm(id: string, dir: string, g: number, signal: AbortSignal, manual: boolean): Promise<boolean> {
-    const existing = this.probing.get(id);
-    if (existing?.generation === g) return existing.promise;
+  private async refreshVm(id: string, dir: string, g: number, signal: AbortSignal, manual: boolean): Promise<boolean> {
     const at = this.now();
     const current = this.captureAccount(id);
-    const p = (async () => {
+    try {
       const quota = await this.deps.vmQuota?.(id, signal, manual);
       return !!quota && !signal.aborted && this.applyStatus(id, dir, g, at, current, { ok: true, quota }, 'snapshot');
-    })().catch(() => false).finally(() => {
-      if (this.probing.get(id)?.promise === p) this.probing.delete(id);
-    });
-    this.probing.set(id, { generation: g, promise: p });
-    return p;
+    } catch { return false; }
   }
 
   /** 用发起时的代次和时间拦截迟到结果；实际采集时间保留在 quota.at。 */
@@ -919,15 +916,15 @@ export class AgyAccounts {
   async triggerRefresh(id: string, dir: string): Promise<void> {
     const row = this.available(id);
     if (row?.dir !== dir || !hasTokenFile(dir) || !this.hostBin(dir) || this.blocked(id)) return;
-    await this.refresh(id, dir, row.generation);
+    if (this.quotaRunner) await this.quotaRunner(id, row.generation, false, signal => this.refresh(id, dir, row.generation, signal, 'probe'));
+    else await this.refresh(id, dir, row.generation);
   }
 
-  private refresh(id: string, dir: string, g: number, signal?: AbortSignal): Promise<boolean> {
+  private refresh(id: string, dir: string, g: number, signal?: AbortSignal, source: 'snapshot' | 'probe' = signal ? 'snapshot' : 'probe'): Promise<boolean> {
     const existing = this.probing.get(id);
-    if (existing?.generation === g) return existing.promise;
+    if (!this.quotaRunner && existing?.generation === g) return existing.promise;
     const at = this.now();
     const current = this.captureAccount(id);
-    const source = signal ? 'snapshot' : 'probe';
     const p = (async () => {
       const pids = this.deps.livePids?.(id) ?? [];
       if (pids.length > 0) {
@@ -953,10 +950,16 @@ export class AgyAccounts {
   async refreshFromLiveProc(id: string, pid?: number, opts: { retry?: boolean } = {}): Promise<void> {
     const acc = this.available(id);
     if (!acc?.dir || !hasTokenFile(acc.dir) || !this.hostBin(acc.dir) || this.blocked(id)) return;
-    const existing = this.probing.get(id);
-    if (existing?.generation === acc.generation) { await existing.promise; return; }
     const dir = acc.dir;
     const g = acc.generation;
+    const run = (signal?: AbortSignal) => this.refreshLive(id, dir, g, pid, !!opts.retry, signal);
+    if (this.quotaRunner) await this.quotaRunner(id, g, false, run);
+    else await run();
+  }
+
+  private refreshLive(id: string, dir: string, g: number, pid: number | undefined, retryPort: boolean, signal?: AbortSignal) {
+    const existing = this.probing.get(id);
+    if (!this.quotaRunner && existing?.generation === g) return existing.promise;
     const at = this.now();
     const current = this.captureAccount(id);
     const getPids = (): readonly number[] => (pid !== undefined ? [pid] : (this.deps.livePids?.(id) ?? []));
@@ -965,13 +968,13 @@ export class AgyAccounts {
         if (pid !== undefined && this.deps.livePids && !this.deps.livePids(id).includes(pid)) return null;
         return getPids();
       };
-      const st = await this.readLiveStatus(id, g, dir, getPids(), current, undefined, opts.retry ? retry : undefined);
-      return !!st && this.applyStatus(id, dir, g, at, current, { ok: true, email: st.email, quota: st.quota });
+      const st = await this.readLiveStatus(id, g, dir, getPids(), current, signal, retryPort ? retry : undefined);
+      return !signal?.aborted && !!st && this.applyStatus(id, dir, g, at, current, { ok: true, email: st.email, quota: st.quota });
     })().catch(() => false).finally(() => {
       if (this.probing.get(id)?.promise === p) this.probing.delete(id);
     });
     this.probing.set(id, { generation: g, promise: p });
-    await p;
+    return p;
   }
 
   private waitRetry(ms: number): Promise<boolean> {

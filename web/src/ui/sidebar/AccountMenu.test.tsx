@@ -2364,7 +2364,8 @@ describe('账号弹层分组与边界', () => {
     });
     routes = {
       'GET /api/accounts': () => ({ body: list([entry({})]) }),
-      'GET /api/agy-accounts': () => ({ body: { installed: true, list: [agyItem({ id: 'g1', label: '工作', email: 'w@example.com' })], login: null } satisfies AgyAccountList }),
+      'GET /api/agy-accounts': () => ({ body: { installed: true, list: [agyItem({ id: 'g1', label: '工作', email: 'w@example.com',
+        quota: { at: Date.now(), groups: [{ name: 'G', buckets: [{ window: '5h', percent: 42, severity: 'critical', resetsAt: null }] }] } })], login: null } satisfies AgyAccountList }),
     };
     try {
       await openMenu();
@@ -2374,6 +2375,7 @@ describe('账号弹层分组与边界', () => {
       const hoverCard = document.querySelector<HTMLElement>('.cz-acard');
       expect(hoverCard).not.toBeNull();
       expect(hoverCard!.textContent).toContain('w@example.com');
+      expect(hoverCard!.querySelector('.cz-acctq__line.is-critical [role=progressbar]')?.getAttribute('aria-valuenow')).toBe('58');
 
       click(row);
       await flush();

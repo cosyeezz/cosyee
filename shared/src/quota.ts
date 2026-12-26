@@ -25,6 +25,15 @@ export function quotaRemainTone(remainPercent: number | null | undefined): Quota
   return sev === 'critical' ? 'danger' : sev === 'warning' ? 'warn' : 'ok';
 }
 
+export function worstQuotaSeverity(windows: readonly { severity?: UsageSeverity }[]): UsageSeverity {
+  let worst: UsageSeverity = 'normal';
+  for (const w of windows) {
+    if (w.severity === 'critical') return 'critical';
+    if (w.severity === 'warning') worst = 'warning';
+  }
+  return worst;
+}
+
 export function clampQuotaPercent(n: number): number {
   return Math.max(0, Math.min(100, Math.round(n)));
 }
@@ -54,6 +63,8 @@ export interface UnifiedQuotaWindow {
   sampledAt: number | null;
   /** 严重度（统一由 quotaSeverity 计算；余额告急为 critical） */
   severity: UsageSeverity;
+  /** 明确拒绝与达到红色阈值是不同的状态。 */
+  rejected: boolean;
   /** 不可用原因（可用窗口为 null）；expired 表示已到重置时间、数字待确认，由使用方决定隐藏还是提示 */
   unavailableReason: QuotaUnavailableReason | null;
   /** 可选分组（Antigravity 模型组、Codex 多限额组） */

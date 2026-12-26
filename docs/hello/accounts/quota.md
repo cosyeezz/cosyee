@@ -33,9 +33,9 @@ paths:
 
 ## 概要
 
-- 统一额度窗口类型与唯一严重度规则在 `shared/src/quota.ts`：`UnifiedQuotaWindow` / `UnifiedQuotaSnapshot` 统一承载 `kind`、`label`、`usedPercent`、`resetsAt`、`sampledAt`、`severity`、`unavailableReason`；严重度全仓库只算一处（`quotaSeverity` / `quotaRemainTone`：`usedPercent >= 75` 为 `warning`/黄、`>= 90` 为 `critical`/红，即剩余 `<= 25%` 黄、`<= 10%` 红），同时集中提供 Codex/Agy 窗口分类、过期过滤与看板窗口筛选。七类账号（Claude、Kiro、Antigravity、Codex、CodeBuddy、DeepSeek、Pi）原始额度转统一窗口的纯函数在 `server/src/accounts/quota.ts`（`quotaWindows.ts`、`usage.ts`、`agy-status.ts`、账本采集与前端展示均共用此口径）。 上游明确给出的状态（`rejected`、`allowed_warning`、限额自带的 `severity`）作为 `quotaSeverity` 第二个参数传入，只加重颜色、不减轻。已到重置时间的窗口保留并在该窗口标 `expired`，隐藏还是提示「重置待确认」由使用方决定。
-- `AccountSnapshotIndex` 在整帧和增量行上投影 `unifiedQuota`。圆环、换号、看板和菜单详情共用窗口；Kiro 原始计数、CodeBuddy 积分与 DeepSeek 钱包明细放在 `detail`。旧管理页仍需要 `quota` 和 `credits`。换号和圆环过滤到点窗口，看板保留并显示「待确认」。看板和换号的末端组件仍按剩余百分比取色，尚未消费上游加重的严重度。
-- `QuotaService` 尚未装配到 HTTP。`peek` 只读内存投影；`get` 在 60 秒后先给旧值并后台取新，失败退避 30 秒，轮末按完整采集时间节流 180 秒，并发手动强刷合并，遇到普通采集先等其结束再强刷。请求取消只结束自身等待；共享采集受独立 30 秒总超时与服务关闭控制。采集走 `AccountService.collectQuota`，不复制当前额度、不重复写账本。Claude 流事件只改对应窗口，`fullAt` 保留最近一次完整采集时间。
+- 统一额度窗口类型与唯一严重度规则在 `shared/src/quota.ts`：`UnifiedQuotaWindow` / `UnifiedQuotaSnapshot` 统一承载 `kind`、`label`、`usedPercent`、`resetsAt`、`sampledAt`、`severity`、`rejected`、`unavailableReason`；严重度全仓库只算一处（`quotaSeverity` / `quotaRemainTone`：`usedPercent >= 75` 为 `warning`/黄、`>= 90` 为 `critical`/红，即剩余 `<= 25%` 黄、`<= 10%` 红），同时集中提供 Codex/Agy 窗口分类、过期过滤与看板窗口筛选。七类账号（Claude、Kiro、Antigravity、Codex、CodeBuddy、DeepSeek、Pi）原始额度转统一窗口的纯函数在 `server/src/accounts/quota.ts`（`quotaWindows.ts`、`usage.ts`、`agy-status.ts`、账本采集与前端展示均共用此口径）。 上游明确给出的状态（`rejected`、`allowed_warning`、限额自带的 `severity`）作为 `quotaSeverity` 第二个参数传入，只加重颜色、不减轻。已到重置时间的窗口保留并在该窗口标 `expired`，隐藏还是提示「重置待确认」由使用方决定。上游明确拒绝另用 `rejected` 标出，不能由红色反推；任一有效窗口被拒绝，换号就显示「上游拒绝」且不推荐。
+- `AccountSnapshotIndex` 在整帧和增量行上投影 `unifiedQuota`。圆环、换号、看板和菜单详情共用窗口；Kiro 原始计数、CodeBuddy 积分与 DeepSeek 钱包明细放在 `detail`。旧管理页仍需要 `quota` 和 `credits`。换号和圆环过滤到点窗口，看板保留并显示「待确认」。整行和圆环颜色由 `worstQuotaSeverity` 取有效窗口中最严重的，数字仍取剩余最少的，两者可以来自不同窗口。换号只用采集成功的额度：`failed`、`expired` 不参与，`resetPending` 只排除已到点的窗口。
+- `QuotaService` 尚未装配到 HTTP。`peek` 只读内存投影；`get` 在 60 秒后先给旧值并后台取新，失败退避 30 秒，轮末按完整采集时间节流 180 秒，请求取消只结束自身等待。成败以采集返回值为准，时效一律看 `fullAt`（CodeBuddy 看积分的抓取时间）。采集走 `AccountService.collectQuota`，不复制当前额度、不重复写账本。Claude 流事件只改对应窗口，`fullAt` 保留最近一次完整采集时间。
 - `fetchVmQuota` 状态检查与额度请求共用 20 秒期限，不启动虚拟机。取消或超时返回空结果，迟到响应不写回。虚拟机 Kiro 不支持余额读取。
 - 网页额度圆环只读[共享快照](account-snapshot.md)。`MainApp` 按引擎和账号 ID 取未停用、已登录的 Claude 订阅、Codex ChatGPT 或 Agy 行。`snapshotUsageForMeter` 只接收 `quota.status === 'ok'`，排除百分比无效或已到重置点的窗口。没有有效窗口就不显示，不拿 Kiro 或 CodeBuddy 余额当订阅额度。
 - `Composer` 把 `usageTarget` 传给 `UsageMeter`。会话从运行转为空闲时，只有授权仍有效、当前会话与视图一致且目标未变，才为 Claude 订阅或 Codex ChatGPT 发 `GET /api/usage?turn=1` 采集通知。响应不回填圆环。切草稿、切会话不发额度查询，换目标后丢弃迟到结果。`UsageProvider.afterTurn` 距上次真正抓取成功不足 3 分钟用缓存。Claude `rate_limit_event` 合并 5h / weekly，保留 shares 和模型窗口，不推进 provider 的抓取时钟，符合当前身份与代次的事件可更新快照。
@@ -45,7 +45,8 @@ paths:
 
 ### 采集与时效
 
-- 启动和重新启用先限并发补本地身份，不靠打开管理页触发。`AccountCollector` 按键登记，默认并发 2，正常间隔 5 分钟，暂停会推迟采集，失败翻倍退避至 60 分钟。`POST /api/accounts/refresh` 只刷新一项。收到 `refreshed: false` 先应用回执中的观测，再提示未能刷新。同键共享请求，手动只能升级未出队项，不能绕过暂停、退避或资格检查。取消可先应答，底层请求真正退出才释放名额和采集租约。
+- 启动和重新启用先限并发补本地身份，不靠打开管理页触发。`AccountCollector` 按键登记，默认并发 2，正常间隔 5 分钟，暂停会推迟采集，失败翻倍退避至 60 分钟。`POST /api/accounts/refresh` 只刷新一项。收到 `refreshed: false` 先应用回执中的观测，再提示未能刷新。
+- 每个账号只有一份在途采集：周期、手动、轮末和 Agy/Codex 管理器的后台补采都排在 `AccountCollector`。非手动请求共用在途结果；手动请求遇到未出队的就地升级，遇到已发出的非手动采集则等它结束再追加一次，多个手动只追加一次。`immediate` 是即时查询入口，不受暂停和退避限制，但仍查资格和代次，也不改周期节奏。单次采集最长 30 秒。取消可先应答，底层请求真正退出才释放名额和采集租约。
 - 先核登记、原址、代次与登录。隐藏的本机默认只核身份，Pi、API Key 等只更新适用的本地观测。后台可跳过 3 分钟内的新鲜额度，手动不走此捷径。Claude 订阅、Agy、Codex 直读要防等待期间身份变化或更新的事件被旧请求覆盖。账本记录与当前观测分开，不能用旧账本反推当前可用。
 - `checkedAt` 是检查时间，`fetchedAt` 是有效样本时间。登录、资料各字段、额度、积分、测试与探测分开比较时间，同一通道同刻先到者保留。CodeBuddy 按模型自己的 `at` 合并。新检查带回旧缓存不能续时或清除失败。失败保留旧值和抓取时间，没有成功样本就没有数值。时效投影保留失败，成功样本满 15 分钟或积分组到期标 `expired`，未过期但窗口到点标 `resetPending`，不自行恢复到满额。短令牌到期不代替登录检查。
 - CodeBuddy 的模型额度和签到积分分开。`checkin` 按 `balanceGeneration` 核来源，无归属、旧代或迟到的余额不显示、不挡新代首次刷新。新代首次成功不继承旧代日期基线、分组或失败侧的积分包，同代失败保留旧值和时间。签到历史和开关不随余额清空。Claude 主代理关联源账号，不复制积分。

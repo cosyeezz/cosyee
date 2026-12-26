@@ -1316,7 +1316,7 @@ it('本地观察没更新时不报刷新成功；API、未授权和无法确认�
   await tick();
   let at = Date.now();
   const observe = (key: AccountKey, generation: number) => db.write([{ op: 'observe', key, generation,
-    value: { at: ++at, login: { status: 'loggedIn' }, ...(key.family === 'dsh' && { authMode: 'apiKey' as const }) } }]);
+    value: { at: ++at, login: { status: 'loggedIn' }, ...(key.family === 'dsh' && { authMode: 'apiKey' as const, origin: 'https://example.invalid' }) } }]);
   deps.sources.claude.observeStatus = async (id, generation) => !!observe({ family: 'claude', id }, generation);
   sources.dsh.observeLocalLogin.mockImplementation(async (_id, generation) => { observe(dsh, generation); });
   sources.codebuddy.observeLocalLogin.mockImplementation(async (_id, generation) => {

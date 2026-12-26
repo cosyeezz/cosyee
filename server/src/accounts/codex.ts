@@ -227,6 +227,9 @@ function defaultSpawnLogin(execPath: string, args: string[], env: NodeJS.Process
 }
 
 export class CodexAccounts implements CodexAccountSource {
+  private quotaRunner?: import('./account-collector.js').QuotaRunner;
+  bindQuotaRunner(run: import('./account-collector.js').QuotaRunner) { this.quotaRunner = run; }
+
   private login: LoginJob | null = null;
   private switching: Promise<void> = Promise.resolve();
   private disposed = false;
@@ -728,11 +731,15 @@ export class CodexAccounts implements CodexAccountSource {
     const row = target ?? this.available(acc.id);
     if (!row || signal?.aborted) return Promise.resolve(false);
     const existing = this.probing.get(acc.id);
-    if (existing?.generation === row.generation) return existing.promise;
+    if ((!this.quotaRunner || !quota) && existing?.generation === row.generation) return existing.promise;
     const hit = this.cached(acc.id);
     const needAccount = force || !hit || !this.cacheValid(hit);
     const needQuota = quota && (force || !hit || (hit.loggedIn && hit.authMode !== 'apiKey' && !this.quotaValid(hit)));
     if (!needAccount && !needQuota) return Promise.resolve(false);
+    if (this.quotaRunner && needQuota && !signal) {
+      return this.quotaRunner(acc.id, row.generation, force, lifetime =>
+        this.available(acc.id, row.generation) ? this.triggerProbe(acc, force, quota, lifetime) : Promise.resolve(false));
+    }
     const info = this.resolveFn();
     if ((!info && !vm) || !this.available(acc.id, row.generation)) return Promise.resolve(false);
     const use = acquireAccountUse(this.deps.store.accountDb, { family: 'codex', id: acc.id }, 'collection');

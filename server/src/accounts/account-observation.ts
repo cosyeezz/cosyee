@@ -122,6 +122,7 @@ function severity(value: UsageLimit['severity']) {
 function usage(item: UsageLimit): UsageLimit {
   const result: UsageLimit = {
     kind: choice(item.kind, ['session', 'weekly', 'scoped']),
+    ...(item.rejected === true && { rejected: true }),
     severity: severity(item.severity), percent: percent(item.percent), resetsAt: nullable(item.resetsAt, time),
   };
   if (item.model !== undefined) result.model = text(item.model);
@@ -364,9 +365,9 @@ export function mergeObservation(
       sample.quotaFailed || sample.quota == null ? undefined : quota(family, sample.quota, old.quota.value),
     ) as AccountRow['quota'];
     if (next.quota !== old.quota) {
-      if (sample.claudeEvent && next.quota.status === 'ok' && 'kind' in next.quota.value && next.quota.value.kind === family) {
-        next.quota.fullAt = old.quota.fullAt === undefined ? old.quota.fetchedAt : old.quota.fullAt;
-      } else if (next.quota.status === 'failed' && old.quota.fullAt !== undefined) next.quota.fullAt = old.quota.fullAt;
+      if (sample.claudeEvent || next.quota.status === 'failed') {
+        if (old.quota.fullAt !== undefined) next.quota.fullAt = old.quota.fullAt;
+      } else next.quota.fullAt = next.quota.fetchedAt;
     }
   }
   if (family === 'codebuddy' && old.credits && (sample.credits !== undefined || sample.creditsFailed === true)) {
@@ -394,7 +395,7 @@ function view<T extends QuotaValue | CodeBuddyCredits>(q: AccountQuota<T>, now: 
   const expired = now - q.fetchedAt >= OBSERVATION_TTL_MS
     || ('credits' in q.value && q.value.groups.some(g => g.expiresAt !== undefined && g.expiresAt <= now));
   const status = expired ? 'expired' : resetDue(q.value, now) ? 'resetPending' : 'ok';
-  return status === q.status ? q : { status, checkedAt: q.checkedAt, fetchedAt: q.fetchedAt, value: q.value };
+  return status === q.status ? q : { ...q, status };
 }
 
 /** 时效只影响额度展示，短期令牌过期不能替代登录检查。 */

@@ -109,7 +109,7 @@ describe('Codex accountParts & AccountQuota', () => {
   it('CodexCardBody 显示 ChatGPT 额度与 API Key 计费说明', () => {
     const now = Date.now();
     mount(<CardQuota.Provider value={{ family: 'codex', sampledAt: now, unavailableReason: null, windows: [{
-      kind: 'session', key: 'primary', label: '5 小时', usedPercent: 42, severity: 'critical',
+      kind: 'session', key: 'primary', label: '5 小时', usedPercent: 42, severity: 'critical', rejected: false,
       resetsAt: null, sampledAt: now, unavailableReason: null,
     }] }}>
       <CodexCardBody a={codexEntry({ label: '主力 Pro', planType: 'pro', quota: sampleQuota(now) })} now={now} />

@@ -2632,8 +2632,17 @@ export function MainApp() {
     liveUsageTarget.current = usageTarget;
     return () => { liveUsageTarget.current = undefined; };
   }, [usageTarget]);
+  const [usageReset, setUsageReset] = useState(0);
   const usageSnapshot = useMemo(() => usageId && usageKind && usageRow
-    ? snapshotUsageForMeter(usageRow, Date.now()) : null, [usageId, usageKind, usageRow]);
+    ? snapshotUsageForMeter(usageRow, Date.now()) : null, [usageId, usageKind, usageRow, usageReset]);
+  useEffect(() => {
+    if (!usageSnapshot) return;
+    let next = Infinity;
+    for (const limit of usageSnapshot.limits) if (limit.resetsAt !== null) next = Math.min(next, limit.resetsAt);
+    if (!Number.isFinite(next)) return;
+    const timer = setTimeout(() => setUsageReset(n => n + 1), Math.max(0, Math.min(next - Date.now(), 2_147_483_647)));
+    return () => clearTimeout(timer);
+  }, [usageSnapshot]);
   const loadUsage = useCallback(async (refresh: boolean | 'turn') => {
     if (!usageId || !usageKind || !usageRow || authLostRef.current || liveUsageTarget.current !== usageTarget) return null;
     if (refresh === 'turn' && turnSession && (usageKind === 'claude' || usageKind === 'codex')) {

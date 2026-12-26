@@ -16,6 +16,7 @@ export interface AvailWindow {
   /** 剩余百分比 0–100 */
   remain: number;
   severity?: QuotaWindow['severity'];
+  rejected?: boolean;
   resetsAt: number | null;
 }
 
@@ -55,16 +56,16 @@ export function accountAvail(a: AvailInput, now = Date.now()): AccountAvail {
   const windows: AvailWindow[] = liveWindows(a.quota, now).map((w) => ({
     key: w.key,
     label: w.label,
-    remain: clamp(100 - w.percent), severity: w.severity,
+    remain: clamp(100 - w.percent), severity: w.severity, rejected: w.rejected,
     resetsAt: w.resetsAt,
   }));
   if (windows.length === 0) return { state: 'unknown', ...none };
   const bottleneck = windows.reduce((b, w) => (w.remain < b.remain ? w : b));
-  const out = windows.filter((w) => w.remain <= 0);
+  const out = windows.filter((w) => w.rejected || w.remain <= 0);
   if (out.length) {
     const known = out.map((w) => w.resetsAt).filter((t): t is number => t !== null);
     const until = known.length === out.length ? Math.max(...known) : null;
-    return { state: 'out', remain: 0, windows, until, bottleneck };
+    return { state: 'out', remain: bottleneck.remain, windows, until, bottleneck };
   }
   return { state: bottleneck.remain < LOW_REMAIN ? 'low' : 'ok', remain: bottleneck.remain, windows, until: null, bottleneck };
 }
@@ -83,7 +84,8 @@ export function availText(v: AccountAvail, note?: string, now = Date.now()): str
     case 'unknown': return '无额度信息';
     case 'out': {
       const r = recoverText(v.until, now);
-      return r ? `已用尽 · ${r}` : '已用尽';
+      const reason = v.windows.some(w => w.rejected) ? '上游拒绝' : '已用尽';
+      return r ? `${reason} · ${r}` : reason;
     }
     case 'low': return `偏低 · 余 ${v.remain}%`;
     default: return `可用 · 余 ${v.remain}%`;

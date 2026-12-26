@@ -10,7 +10,7 @@ import type { UnifiedQuotaSnapshot } from '@cosyee/shared';
 /** 旧管理弹窗仍按分族传参；菜单卡片由源行提供同一份统一快照。 */
 export const CardQuota = createContext<UnifiedQuotaSnapshot | undefined>(undefined);
 
-export function displayWindows(q: UnifiedQuotaSnapshot): QuotaWindow[] {
+export function displayWindows(q: UnifiedQuotaSnapshot) {
   return q.windows.flatMap(w => w.usedPercent == null ? [] : [{ ...w, percent: w.usedPercent }]);
 }
 
@@ -20,9 +20,9 @@ const meterTitles: Partial<Record<UnifiedQuotaSnapshot['family'], 'standard' | '
 
 export function meterInfo(q: UnifiedQuotaSnapshot): UsageInfo {
   return { at: q.sampledAt ?? 0, limits: q.windows.flatMap(w => {
-    if (w.usedPercent == null) return [];
+    if (w.usedPercent == null || w.unavailableReason) return [];
     const kind = meterTitles[q.family] === 'standard' && (w.kind === 'session' || w.kind === 'weekly') ? w.kind : 'scoped';
-    return [{ kind, percent: w.usedPercent, severity: w.severity, resetsAt: w.resetsAt,
+    return [{ kind, percent: w.usedPercent, ...(w.rejected && { rejected: true }), severity: w.severity, resetsAt: w.resetsAt,
       ...(kind === 'scoped' ? { model: w.group ? `${w.group} · ${w.label}` : w.label } : {}),
       ...(w.allowance !== undefined ? { allowance: w.allowance } : {}), ...(w.shares ? { shares: w.shares } : {}) }];
   }) };
@@ -46,6 +46,7 @@ export interface QuotaWindow {
   label: string;
   percent: number;
   severity: UsageSeverity;
+  rejected?: boolean;
   resetsAt: number | null;
   /** Antigravity 的模型组名（Gemini / Claude · GPT） */
   group?: string;
@@ -64,6 +65,7 @@ export function claudeWindows(info: UsageInfo): QuotaWindow[] {
     key: `${l.kind}:${l.model ?? ''}:${i}`,
     label: l.kind === 'session' ? '5h' : limitShortTitle(l),
     percent: l.percent,
+    ...(l.rejected && { rejected: true }),
     severity: quotaSeverity(l.percent, l.severity),
     resetsAt: l.resetsAt,
   }));

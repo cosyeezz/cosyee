@@ -9,7 +9,7 @@ import {
   accountsRoot, agyAccountsRoot, baseClaudeHome, codebuddyAccountsRoot, codexAccountsRoot, dshAccountsRoot, piAccountsRoot,
   kirocliHomeRoot, normalizeDir, pathKey, subagentAccountDir,
 } from '../paths.js';
-import { AccountCollector, type AccountCollectorDeps } from './account-collector.js';
+import { AccountCollector, type AccountCollectorDeps, type QuotaRunner } from './account-collector.js';
 import { accountUseCount, acquireAccountUse, assertAccountAvailable, createAccountPurge, type PurgeProtection } from './account-purge.js';
 import { localCredFile } from './codebuddy-env.js';
 import { isIsolatedDir, isolatedAccountsRoot } from './isolated.js';
@@ -18,6 +18,7 @@ import type { KiroRuntime } from './subagent-accounts.js';
 import type { AccountCommit, AccountDatabase, AccountRecord } from './database.js';
 
 interface RefreshSource {
+  bindQuotaRunner?(run: QuotaRunner): void;
   captureAccount?(id: string): () => boolean;
   observeLocalLogin?(id: string, generation: number, signal: AbortSignal): Promise<void>;
   supportsSnapshotRefresh(id: string): boolean;
@@ -103,7 +104,6 @@ export class AccountService implements AccountSnapshots {
   private seedTask?: NodeJS.Immediate;
   private readonly removedNames = new Map<string, string>();
   private readonly placeListeners = new Set<(keys: readonly AccountKey[]) => void>();
-  private readonly pending = new Map<string, { generation: number; manual: boolean; controller: AbortController; result: Promise<Sample | null> }>();
   readonly purge: AccountSnapshots['purge'];
 
   constructor(private readonly deps: AccountServiceDeps) {
@@ -112,8 +112,12 @@ export class AccountService implements AccountSnapshots {
       get: key => this.available() ? this.targets.get(token(key)) : undefined,
       // 注册、暂停恢复、换代只查能力，不在提交栈中检查文件或 CLI。
       supportsRefresh: ({ family }) => family !== 'pi' || !!deps.sources.pi.observeLocalLogin,
-      refresh: (key, generation, signal, manual) => this.collect(key, generation, signal, manual),
+      refresh: (key, generation, signal, manual) => this.timed(signal, lifetime => this.collect(key, generation, lifetime, manual)),
     });
+    for (const family of ['agy', 'codex'] as const) {
+      deps.sources[family].bindQuotaRunner?.((id, generation, manual, run) =>
+        this.collector.immediate({ family, id }, generation, manual, signal => this.timed(signal, run)));
+    }
     const purge = createAccountPurge(deps.db, {
       inspect: row => this.protection(row),
       cleanupExternal: async (row, recheck) => {
@@ -141,7 +145,6 @@ export class AccountService implements AccountSnapshots {
     this.history.length = 0;
     this.unsubscribe();
     this.collector.stop();
-    for (const task of this.pending.values()) task.controller.abort();
     clearTimeout(this.retry);
     clearImmediate(this.seedTask);
     this.seeds.clear();
@@ -294,7 +297,7 @@ export class AccountService implements AccountSnapshots {
     const tag = token(key);
     this.seeds.delete(tag);
     this.seeding.get(tag)?.controller.abort();
-    if (family === 'claude') this.pending.get(id)?.controller.abort();
+    this.collector.invalidate(key);
     for (const task of this.direct.get(tag) ?? []) task.abort();
     this.deps.onGenerationChange?.(key, identityChanged, kiro);
   }
@@ -307,23 +310,21 @@ export class AccountService implements AccountSnapshots {
   }
 
   /** 即时读取复用采集的租约与身份检查，独立于周期任务的三分钟捷径。 */
-  async collectQuota(key: AccountKey, generation: number, manual: boolean, signal?: AbortSignal) {
-    const tag = token(key);
-    const tasks = this.direct.get(tag) ?? new Set<AbortController>();
-    const controller = new AbortController();
-    tasks.add(controller);
-    this.direct.set(tag, tasks);
-    const lifetime = signal ? AbortSignal.any([signal, controller.signal]) : controller.signal;
+  collectQuota(key: AccountKey, generation: number, manual: boolean) {
+    return this.collector.immediate(key, generation, manual, signal =>
+      this.timed(signal, lifetime => this.collect(key, generation, lifetime, manual, true)));
+  }
+
+  private async timed(signal: AbortSignal, run: (signal: AbortSignal) => Promise<boolean>) {
+    const lifetime = AbortSignal.any([signal, AbortSignal.timeout(30_000)]);
     let cancel!: () => void;
     const aborted = new Promise<false>(resolve => { cancel = () => resolve(false); });
     lifetime.addEventListener('abort', cancel, { once: true });
     try {
       if (lifetime.aborted) return false;
-      return await Promise.race([this.collect(key, generation, lifetime, manual, true), aborted]);
+      return await Promise.race([run(lifetime), aborted]);
     } finally {
       lifetime.removeEventListener('abort', cancel);
-      tasks.delete(controller);
-      if (!tasks.size) this.direct.delete(tag);
     }
   }
 
@@ -360,11 +361,12 @@ export class AccountService implements AccountSnapshots {
       if (!lease || !row || row.hiddenIdentity) return false;
       const o = row.observation;
       const observed = (o?.login.checkedAt ?? -1) > (before.observation?.login.checkedAt ?? -1);
-      if (o?.login.status !== 'loggedIn' || family === 'pi' || o.authMode === 'apiKey'
-          || (row.api && row.api.kind !== 'kiro')) return observed;
+      if (o?.login.status !== 'loggedIn' || family === 'pi' || (row.api && row.api.kind !== 'kiro')
+          || (o.authMode === 'apiKey' && (family !== 'dsh' || o.origin))) return observed;
       // 本机身份未能确认时，不用旧观测推断当前仍可采集。
-      if (!observed && (family !== 'claude' || seed)) return false;
-      const fullAt = o.quota.fullAt === undefined ? o.quota.fetchedAt : o.quota.fullAt;
+      // DSH 仅首次播种登录；钱包请求自身核对凭据和身份哈希。
+      if (!observed && family !== 'dsh' && (family !== 'claude' || seed)) return false;
+      const fullAt = o.quota.fullAt;
       if (!immediate && !manual && o.quota.status === 'ok' && fullAt != null && Date.now() - fullAt < 180_000) {
         return family !== 'claude' || !!row.api || this.subscriptionCurrent(row);
       }
@@ -372,7 +374,8 @@ export class AccountService implements AccountSnapshots {
         const isolated = isIsolatedDir(row.dir, 'claude') || isIsolatedDir(row.dir, 'kirocli');
         // 没发请求不是失败，返回 true 避免采集器进入失败退避，放开后才能马上再查。
         if (!isolated && this.deps.hostBlocked?.(id)) return true;
-        const sampled = await this.sample(row, signal, manual);
+        if (!row.api && !this.subscriptionCurrent(row)) return false;
+        const sampled = await this.fetch(row, signal, manual);
         // 虚拟机独立账号未绑定节点或虚拟机未运行时取不到属常态，返回 true 避免采集器进入失败退避。
         return isolated || !!sampled;
       }
@@ -612,7 +615,7 @@ export class AccountService implements AccountSnapshots {
   /** 失证后即使原身份在请求返回前恢复，也不能再认领跨过失效期的结果。 */
   cancelUsage(id: string): void {
     if (this.targets.get(`claude:${id}`)?.kiro) return;
-    this.pending.get(id)?.controller.abort();
+    this.collector.invalidate({ family: 'claude', id });
     this.deps.onUsageInvalid?.(id);
   }
 
@@ -631,7 +634,7 @@ export class AccountService implements AccountSnapshots {
   async usage(id: string): Promise<UsageInfo | null> {
     const row = this.current(id);
     if (!row || row.api) return null;
-    const result = await this.sample(row, undefined, true);
+    const result = await this.sample(row, true);
     if (result?.kind !== 'claude') return null;
     const current = this.current(id, row.generation);
     return current && this.subscriptionCurrent(current) ? result.info : null;
@@ -651,29 +654,20 @@ export class AccountService implements AccountSnapshots {
       value: { at: info.at, claudeEvent: true, quota: { kind: 'claude', info } } }]);
   }
 
-  private sample(row: AccountRecord, signal?: AbortSignal, manual = false): Promise<Sample | null> {
+  private async sample(row: AccountRecord, manual = false): Promise<Sample | null> {
     const { id, generation } = row;
-    if (signal?.aborted || !this.available()) return Promise.resolve(null);
-    // 必须先核对当前公开身份，再复用同代的在途请求。Kiro 只采自己的余额。
-    if (row.api ? row.api.kind !== 'kiro' : !this.subscriptionCurrent(row)) return Promise.resolve(null);
-    const old = this.pending.get(id);
-    // 独立账号的后台采样不启动虚拟机，手动刷新不能拿它的空结果；本机账号始终共用在途请求。
-    const reusable = !manual || old?.manual || !isIsolatedDir(row.dir, 'claude');
-    if (old?.generation === generation && !old.controller.signal.aborted && reusable) return old.result;
-    // 调度采集已持有租约；直接用量、轮末余额独立持有。pending 只负责单飞，不代表占用。
-    const lease = signal ? null : acquireAccountUse(this.deps.db, row, 'collection');
-    if (!signal && !lease) return Promise.resolve(null);
-    old?.controller.abort();
-    const controller = new AbortController();
-    const cancel = () => controller.abort();
-    signal?.addEventListener('abort', cancel, { once: true });
-    const result = this.fetch(row, controller.signal, manual).finally(() => {
-      signal?.removeEventListener('abort', cancel);
-      lease?.release();
-      if (this.pending.get(id)?.result === result) this.pending.delete(id);
-    });
-    this.pending.set(id, { generation, manual, controller, result });
-    return result;
+    if (!row.api && !this.subscriptionCurrent(row)) return null;
+    const ok = await this.collector.immediate(row, generation, manual, signal => this.timed(signal, async lifetime => {
+      const current = this.current(id, generation);
+      if (!current || (!current.api && !this.subscriptionCurrent(current))) return false;
+      const lease = acquireAccountUse(this.deps.db, current, 'collection');
+      if (!lease) return false;
+      try { return !!await this.fetch(current, lifetime, manual); }
+      finally { lease.release(); }
+    }));
+    const quota = ok && this.current(id, generation)?.observation?.quota;
+    return quota && quota.status === 'ok' && quota.fullAt != null && quota.fullAt > (row.observation?.quota.fullAt ?? -1)
+      && 'kind' in quota.value ? quota.value : null;
   }
 
   private async fetch(row: AccountRecord, signal: AbortSignal, manual: boolean): Promise<Sample | null> {
@@ -691,7 +685,7 @@ export class AccountService implements AccountSnapshots {
         }
       } else {
         const info = isolated ? await this.deps.usage(id, row.dir, signal, manual)
-          : await this.deps.usage(id, id === 'default' ? null : row.dir, signal);
+          : await this.deps.usage(id, id === 'default' ? null : row.dir, signal, manual);
         if (info && info.at >= started) quota = { kind: 'claude', info };
       }
     } catch { /* 服务商异常只记录失败，保留原值。 */ }
