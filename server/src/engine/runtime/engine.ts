@@ -168,13 +168,13 @@ export class LocalEngine implements Engine {
     });
   }
 
-  specFor(o: Omit<OpenSession, 'parent'> & { account: AccountRef; parent?: OpenSession['parent'] }) {
+  specFor(o: Omit<OpenSession, 'parent' | 'account'> & { account?: AccountRef; parent?: OpenSession['parent'] }) {
     return buildSessionSpec({
       engine: this.type,
       mode: o.kind ?? 'chat',
       sessionId: o.sessionId,
       cwd: o.cwd,
-      account: o.account,
+      account: o.account ?? { type: this.type, machine: this.machine, accountId: '' },
       model: o.model,
       effort: o.effort,
       unattended: o.unattended,
@@ -237,21 +237,7 @@ export class LocalEngine implements Engine {
       if (signal?.aborted) throw cancelled();
       this.check();
       if (!o?.cwd?.trim() || o.sessionId === '') throw fault('INVALID_ARGUMENT', '缺少工作目录或会话 ID');
-      const initialSpec = buildSessionSpec({
-        engine: this.type,
-        mode: o.kind ?? 'chat',
-        sessionId: o.sessionId,
-        cwd: o.cwd,
-        account: o.account ?? { type: this.type, machine: this.machine, accountId: '' },
-        model: o.model,
-        effort: o.effort,
-        unattended: o.unattended,
-        ephemeral: o.ephemeral,
-        toolPolicy: o.resources?.tools,
-        readOnly: o.resources?.readOnly,
-        tuning: o.resources?.tuning,
-        parent: o.parent,
-      });
+      const initialSpec = this.specFor(o);
       const account = await this.account(o.account, { cwd: o.cwd, preferDelegate: initialSpec.launch.pool === 'task' });
       return withAccount(this.registry.gate, account, '登记会话', async () => {
         const { driver, account: site, paths } = await this.launch(account, () => this.registry.placement.driver(account));

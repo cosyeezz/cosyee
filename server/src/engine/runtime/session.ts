@@ -10,7 +10,7 @@ import {
   type ResolvedResources, type SessionParent,
 } from '../contract.js';
 import { launchParent } from '../delegateSource.js';
-import { buildSessionSpec } from '../spec.js';
+import type { SessionSpec } from '../spec.js';
 import { formatCardReply } from '../shared/planReply.js';
 import { accountKey, asFault, resolveResources, supported, userFrame } from './common.js';
 import { CompactionWatchdog } from './compactionWatchdog.js';
@@ -188,12 +188,15 @@ export class Session implements EngineSession {
   private dispatching = false;
   /** 父身份持久化失败时的单次启动兜底，驱动退出或停止时清除。 */
   private launchParent?: SessionParent;
+  /** 会话属性快照；在构造、配置变更、父身份变更与启动/换进程时更新，事件热路径直接读取。 */
+  spec: SessionSpec;
 
   constructor(readonly engine: LocalEngine, public record: RecordData,
       private readonly recoveryHint = '当前需重新打开服务才能继续。') {
     this.registry = engine.registry;
     this.sessionId = record.sessionId;
     this.machine = engine.machine;
+    this.spec = engine.specFor(record);
     this.stream = new SessionEvents(this.sessionId, {
       egress: this.registry.placement.egress(record.account),
       settings: { model: record.model, effort: record.effort, revision: record.revision },
@@ -223,6 +226,15 @@ export class Session implements EngineSession {
   get store() { return this.registry.store; }
   get current() { return this.stream.state; }
   get busy() { return !!this.current.turn || !!this.pending; }
+  refreshSpec(overrides?: { cwd?: string; parent?: SessionParent }): SessionSpec {
+    return this.spec = this.engine.specFor({
+      ...this.record,
+      cwd: overrides?.cwd ?? this.record.cwd,
+      parent: overrides && 'parent' in overrides
+        ? overrides.parent
+        : this.launchParent !== undefined ? this.launchParent : this.record.parent,
+    });
+  }
   owns(ref: AccountRef) { return !!this.leave && accountKey(ref) === accountKey(this.record.account); }
   private get persistent() { return !this.record.ephemeral; }
   private knownTurn(turnId: string) {
@@ -1226,6 +1238,7 @@ export class Session implements EngineSession {
 
   private releaseDriver() {
     this.launchParent = undefined;
+    this.refreshSpec();
     this.queueRecovery = undefined;
     this.generation++;
     const startup = this.live ? undefined : this.startup;
@@ -1487,11 +1500,15 @@ export class Session implements EngineSession {
   async startSwitch(previous: RecordData, next: RecordData) {
     const change = { previous, committed: false };
     this.record = next;
+    this.refreshSpec();
     try {
       await this.startFor('normal', true, change);
     } catch (error) {
       // 提交前只改过内存；提交后新驱动可能仍在运行，不能把旧账号写回。
-      if (!change.committed && this.record === next) this.record = previous;
+      if (!change.committed && this.record === next) {
+        this.record = previous;
+        this.refreshSpec();
+      }
       throw error;
     }
   }
@@ -1634,21 +1651,7 @@ export class Session implements EngineSession {
           parent: this.launchParent !== undefined ? this.launchParent : r.parent,
           spec: request.spec,
         });
-        const startSpec = buildSessionSpec({
-          engine: this.engine.type,
-          mode: r.kind,
-          sessionId: this.sessionId,
-          cwd,
-          account: r.account,
-          model: r.model || undefined,
-          effort: r.effort,
-          unattended: r.unattended,
-          ephemeral: r.ephemeral,
-          toolPolicy: r.resources?.tools,
-          readOnly: r.resources?.readOnly,
-          tuning: r.resources?.tuning,
-          parent: effectiveParent,
-        });
+        const startSpec = this.refreshSpec({ cwd, parent: effectiveParent });
         return this.engine.launch(r.account, () => driver.start({
           sessionId: this.sessionId, account, cwd, model: r.model || undefined, effort: r.effort,
           kind: r.kind, parent: effectiveParent, resources, systemPrompt, native: r.native,
@@ -2483,10 +2486,12 @@ export class Session implements EngineSession {
         this.saveConfiguration(this.record, saved => { saved.parent = target; });
         this.record.parent = target;
         this.launchParent = undefined;
+    this.refreshSpec();
         this.changed();
         return true;
       } catch {
         this.launchParent = fallback !== undefined ? structuredClone(fallback) : undefined;
+        this.refreshSpec();
         this.registry.options.log?.('warn', '会话父身份保存失败');
         return false;
       }
@@ -2510,6 +2515,7 @@ export class Session implements EngineSession {
 
   async stop(o?: { drain?: boolean }, hostClosing = false) {
     this.launchParent = undefined;
+    this.refreshSpec();
     this.compaction.reset();
     this.compactBase = undefined;
     this.stopping = true;

@@ -4,7 +4,6 @@ import {
   fault, type AccountGate, type DriverProbe, type Engine, type EngineAdapter, type EngineRegistry, type EngineSession, type EngineSessionLookup,
   type HostServices, type Link, type RegistryChange, type ResourceResolver, type SessionFilter, type SessionParent,
 } from '../contract.js';
-import { buildSessionSpec } from '../spec.js';
 import { accountKey, asFault, supported } from './common.js';
 import { bindGate, RuntimeGate } from './gate.js';
 import { RuntimePlacement, type PlacementOptions } from './placement.js';
@@ -328,15 +327,11 @@ export class RuntimeRegistry implements EngineRegistry, EngineSessionLookup {
         const missing = accountReady({ type: e.type, accountId }, bound);
         if (missing) throw missing;
         // 与新开会话一致：由会话属性决定是否无人值守与临时。
-        const spec = buildSessionSpec({
-          engine: e.type,
-          mode: o.kind ?? 'chat',
+        const spec = e.specFor({
+          ...o,
           sessionId: id,
-          cwd: o.cwd,
           account,
           model: model ?? '',
-          effort: o.effort,
-          parent: o.parent,
         });
         return this.localSession(id) ?? this.add(e, {
           ...o, sessionId: id, account, model: model ?? '',

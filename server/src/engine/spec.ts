@@ -283,12 +283,21 @@ export interface SessionSpecInput {
   tuning?: DelegateTuningPolicy;
 }
 
+const UNKNOWN_MODE_PROFILE: EngineModeProfile = {
+  ...BASE_MODE_PROFILES.oneshot,
+  persistence: 'durable',
+  textOnly: false,
+  pool: 'main',
+  accounting: 'skip',
+};
+
 /**
  * 唯一的「会话模式 → SessionSpec」纯映射函数。
  * 宿主入口、重启恢复与兼容兜底均通过此函数构造属性，不在运行层和适配器散落 kind 判断。
  */
 export function buildSessionSpec(input: SessionSpecInput): SessionSpec {
-  const profile = ENGINE_SPEC_PROFILES[input.engine][input.mode];
+  const table = ENGINE_SPEC_PROFILES[input.engine] ?? BASE_MODE_PROFILES;
+  const profile = table[input.mode] ?? UNKNOWN_MODE_PROFILE;
   const interactive = input.unattended === undefined ? profile.interactive : !input.unattended;
   const persistence: SessionSpec['persistence'] = input.ephemeral === true
     ? 'ephemeral'
