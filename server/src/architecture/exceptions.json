@@ -355,7 +355,7 @@
     },
     {
       "file": "server/src/claude/manager.ts",
-      "count": 101,
+      "count": 100,
       "reason": "服务端模块按引擎名分支，改查引擎能力声明后清除"
     },
     {
@@ -430,7 +430,7 @@
     },
     {
       "file": "server/src/engine/host/appResources.ts",
-      "count": 5,
+      "count": 2,
       "reason": "引擎层按引擎名分派，改查引擎能力声明与驱动注册表后清除"
     },
     {
@@ -510,7 +510,7 @@
     },
     {
       "file": "server/src/engine/kit/catalog.ts",
-      "count": 11,
+      "count": 10,
       "reason": "引擎层按引擎名分派，改查引擎能力声明与驱动注册表后清除"
     },
     {
@@ -620,7 +620,7 @@
     },
     {
       "file": "server/src/systemPrompt/runtime.ts",
-      "count": 1,
+      "count": 3,
       "reason": "服务端模块按引擎名分支，改查引擎能力声明后清除"
     },
     {
