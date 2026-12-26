@@ -6,7 +6,7 @@ import type { Duplex } from 'node:stream';
 import { fileURLToPath } from 'node:url';
 import { describe, expect, it } from 'vitest';
 import type { DriverSession, EngineDriver } from '../engine/contract.ts';
-import { bundleHost, dependencies } from '../../../engine-host/bundle.ts';
+import { bundleHost, dependencies, unusedAllowlistEntries } from '../../../engine-host/bundle.ts';
 import { bindDriver } from '../../../engine-host/host.ts';
 import { listenLoopback, serveLogin } from '../../../engine-host/ports.ts';
 import { memoryLink, tempDir, transportPair, waitFor } from './testkit.ts';
@@ -113,7 +113,7 @@ describe('打包依赖清单与宿主打包', () => {
     const inputs: Record<string, unknown> = {};
     for (const name of extra) inputs[name.replaceAll('/', '\\')] = { bytes: 0, imports: [] };
     if (imports.length) {
-      inputs['entry.ts'] = {
+      inputs['engine-host/entry.ts'] = {
         bytes: 0,
         imports: imports.map(dep => ({ path: dep.path, kind: 'import-statement', external: !!dep.external })),
       };
@@ -121,27 +121,34 @@ describe('打包依赖清单与宿主打包', () => {
     return { inputs, outputs: {} } as never;
   }
 
-  it('拒绝越界依赖、外部非内置依赖，并规范化排序清单', () => {
+  it('按白名单拒绝越界依赖并标注引入方，拒绝外部非允许依赖并规范化排序清单', () => {
     for (const bad of [
       'server/src/claude/manager.ts',
       'server/src/delegate/jobs.ts',
       'server/src/workspaces.ts',
       'server/src/sessions/index.ts',
+      'server/src/http.ts',
+      'server/src/engine/host/index.ts',
+      'server/src/engine/consumers/chat.ts',
+      'server/src/engine/runtime/store.ts',
+      'server/src/engine/runtime/deliveryReceipts.ts',
+      'server/src/engine/sessionEngines.ts',
       'node:sqlite',
       'server/src/sqlite/store.ts',
       'server/src/proxy/index.ts',
+      'node_modules/lodash/index.js',
       'C:/engine/server/src/claude/manager.ts',
     ]) {
-      expect(() => dependencies(meta([bad])), bad).toThrowError(/越界依赖/);
+      expect(() => dependencies(meta([], [{ path: bad }])), bad).toThrowError(/越界依赖.*引入方: engine-host\/entry\.ts/);
     }
     expect(() => dependencies(meta([], [{ path: 'ws', external: true }]))).toThrowError(/缺少依赖/);
     expect(() => dependencies(meta([], [{ path: 'node:sqlite', external: true }]))).toThrowError(/越界依赖/);
-    expect(dependencies(meta(['b.ts', 'a.ts'], [
+    expect(dependencies(meta(['engine-host/b.ts', 'server/src/paths.ts'], [
       { path: 'node:fs', external: true }, { path: 'bufferutil', external: true },
       { path: 'utf-8-validate', external: true }, { path: 'server/src/engine/contract.ts' },
     ]))).toEqual([
-      'a.ts', 'b.ts', 'bufferutil', 'entry.ts', 'node:fs',
-      'server/src/engine/contract.ts', 'utf-8-validate',
+      'bufferutil', 'engine-host/b.ts', 'engine-host/entry.ts', 'node:fs',
+      'server/src/engine/contract.ts', 'server/src/paths.ts', 'utf-8-validate',
     ]);
   });
 
@@ -193,6 +200,12 @@ describe('打包依赖清单与宿主打包', () => {
       ]) expect(manifest.some(name => name.endsWith(expected)), expected).toBe(true);
       expect(manifest.filter(name => /server\/src\/proxy\//.test(name))).toEqual([]);
       expect(manifest.some(name => /proxy\/(settings|service)\.ts$/.test(name))).toBe(false);
+      expect(unusedAllowlistEntries(manifest)).toEqual({
+        engineFiles: [],
+        serverFiles: [],
+        builtins: [],
+        packages: [],
+      });
       const host = await readFile(join(out, 'host.mjs'), 'utf8');
       for (const forbidden of ['withProxyChildEnv', 'proxyEnvValues', 'getProxyRuntime', 'onProxyRuntimeChange',
         'delegateEnv', 'delegateMeta', 'isBackendDirect', 'cleanEnv', 'claudeEnv', 'apiFlagEnv',
