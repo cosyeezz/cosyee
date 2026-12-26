@@ -104,13 +104,14 @@ export function mailboxVmEnv({ host, usesVm }: NonNullable<LocalDualOptions['mai
   let waiting = false;
   return {
     needsWait: id => waiting && usesVm(id),
-    onReady(notify) {
+    onReady(notify, onWaiting) {
       let observed = false;
       const update = ({ state }: Awaited<ReturnType<typeof host.status>>) => {
         const next = state === 'starting' || state === 'installing';
         if (waiting === next) return;
         waiting = next;
-        if (!waiting) notify();
+        if (waiting) onWaiting?.();
+        else notify();
       };
       const off = host.onState(status => { observed = true; update(status); });
       // 探测可能晚于状态推送，不能用过期的 starting 覆盖 running。

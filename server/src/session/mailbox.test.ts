@@ -3,6 +3,8 @@ import os from 'node:os';
 import path from 'node:path';
 import type { EngineQueueItem } from '@cosyee/shared';
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import { mailboxVmEnv } from '../engine/host/assemble.js';
+import type { VmStatus } from '../engine/contract.js';
 import { DeliveryReservationError } from '../engine/runtime/deliveryReceipts.js';
 import { Store, type RecordData } from '../engine/runtime/store.js';
 import {
@@ -80,6 +82,47 @@ afterEach(() => {
 });
 
 describe('SessionMailbox', () => {
+  it('停机时 prepare 触发按需启动，starting 推送等待且可撤回，running 只发剩余原件一次', async () => {
+    const store = openStore(path.join(createTempDir(), 'engine.db'));
+    saveSessionRecord(store, 'vm');
+    const started = deferred<void>();
+    const running = deferred<void>();
+    const sent: string[] = [];
+    const pushed: string[][] = [];
+    let emit!: (status: VmStatus) => void;
+    const off = vi.fn();
+    const status = vi.fn(async (): Promise<VmStatus> => ({ kind: 'wsl2', state: 'stopped' }));
+    const env = mailboxVmEnv({ usesVm: id => id === 'vm', host: { status, onState(cb) { emit = cb; return off; } } });
+    const box = new SessionMailbox({ store, env,
+      onQueueChange(id) { pushed.push(box.queue(id).filter(q => q.held === 'env').map(q => q.id)); },
+      delivery: {
+        async prepare(_, item) {
+          if (item.messageId === 'a') {
+            emit({ kind: 'wsl2', state: 'starting' });
+            started.resolve();
+            await running.promise;
+          }
+          return { status: 'ready', reservation: { kind: 'prompt' } };
+        },
+        async deliver(_, item) { sent.push(item.messageId); return { status: 'confirmed' }; },
+      },
+    });
+    await box.accept({ sessionId: 'vm', messageId: 'a', text: '撤回我', mode: 'later' });
+    await started.promise;
+    expect(pushed).toContainEqual(['a']);
+    expect(env.needsWait('host')).toBe(false);
+    await box.accept({ sessionId: 'vm', messageId: 'b', text: '发我', mode: 'later' });
+    expect(await box.cancel('vm', 'a')).toEqual({ ok: true, text: '撤回我' });
+    expect(sent).toEqual([]);
+    emit({ kind: 'wsl2', state: 'running' });
+    running.resolve();
+    await box.whenIdle('vm');
+    expect(sent).toEqual(['b']);
+    expect(status).toHaveBeenCalledTimes(1);
+    box.dispose();
+    expect(off).toHaveBeenCalledTimes(1);
+  });
+
   it.each(['confirmed', 'lost'] as const)('驱动已接收、开轮回执迟到：其他连接也不能提前处置（%s）', async result => {
     const file = path.join(createTempDir(), 'engine.db');
     const store = openStore(file);

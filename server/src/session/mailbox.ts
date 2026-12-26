@@ -65,7 +65,7 @@ export interface MailboxEnvPort {
   /** 只读判断该会话是否需等环境（如账号在虚拟机且虚拟机未就绪）。Mailbox 自身不启动虚拟机。 */
   needsWait(sessionId: string): boolean;
   /** 环境就绪通知；传 sessionId 表示单会话，省略表示检查所有等待环境的会话。 */
-  onReady?(cb: (sessionId?: string) => void): () => void;
+  onReady?(cb: (sessionId?: string) => void, onWaiting?: () => void): () => void;
 }
 
 export interface MailboxLogger {
@@ -260,6 +260,11 @@ export class SessionMailbox extends DeliveryLane implements Mailbox {
         void this.handleEnvReady(sessionId).catch((e) => {
           this.logger.warn('[mailbox] 处理环境就绪通知异常:', errorText(e));
         });
+      }, () => {
+        // 按需启动可能在 prepare 内发生。只标记受影响的会话，不唤醒其他队列。
+        for (const id of this.collectTrackedSessions()) {
+          if (this.liveEnvNeedsWait(id)) this.recordEnvHoldSync(id);
+        }
       });
     }
   }
