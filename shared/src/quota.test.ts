@@ -37,6 +37,14 @@ describe('quotaSeverity / quotaRemainTone 唯一阈值（75% 黄 / 90% 红）', 
     expect(quotaRemainTone(remain)).toBe(expected);
   });
 
+  it('上游明确给出的状态只加重、不减轻颜色', () => {
+    expect(quotaSeverity(42, 'critical')).toBe('critical');
+    expect(quotaSeverity(42, 'warning')).toBe('warning');
+    expect(quotaSeverity(80, 'normal')).toBe('warning');
+    expect(quotaSeverity(95, 'warning')).toBe('critical');
+    expect(quotaSeverity(42, '未知')).toBe('normal');
+  });
+
   it('无数据或非有限值安全降级为 normal / ok', () => {
     for (const bad of [null, undefined, Number.NaN, Number.POSITIVE_INFINITY]) {
       expect(quotaSeverity(bad)).toBe('normal');
@@ -79,6 +87,7 @@ describe('窗口分类、过期与看板筛选', () => {
   it('Antigravity 窗口分类与看板筛选', () => {
     expect(classifyAgyWindow('5h')).toMatchObject({ kind: 'session', label: '5h', rank: 0 });
     expect(classifyAgyWindow('weekly')).toMatchObject({ kind: 'weekly', label: '本周', rank: 1 });
+    for (const week of ['7d', 'seven_day', 'rolling_week']) expect(classifyAgyWindow(week)).toMatchObject({ kind: 'weekly', label: '本周' });
     expect(classifyAgyWindow('custom')).toMatchObject({ kind: 'scoped', label: 'custom', rank: 2 });
 
     expect(shortQuotaWindowLabel('5 小时')).toBe('5h');

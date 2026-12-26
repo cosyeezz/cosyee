@@ -42,7 +42,7 @@ export function claudeWindows(info: UsageInfo): QuotaWindow[] {
     key: `${l.kind}:${l.model ?? ''}:${i}`,
     label: l.kind === 'session' ? '5h' : limitShortTitle(l),
     percent: l.percent,
-    severity: quotaSeverity(l.percent),
+    severity: quotaSeverity(l.percent, l.severity),
     resetsAt: l.resetsAt,
   }));
 }
@@ -54,7 +54,7 @@ export function agyWindows(q: AgyQuota): QuotaWindow[] {
       key: `${g.name}:${b.window}`,
       label: classifyAgyWindow(b.window).label,
       percent: b.percent,
-      severity: quotaSeverity(b.percent),
+      severity: quotaSeverity(b.percent, b.severity),
       resetsAt: b.resetsAt,
       group: g.name,
     })),

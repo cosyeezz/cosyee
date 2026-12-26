@@ -5,11 +5,14 @@ import type { AccountFamily, UsageSeverity } from './protocol.ts';
 export const QUOTA_WARNING_PERCENT = 75;
 export const QUOTA_CRITICAL_PERCENT = 90;
 
-/** 唯一额度严重度计算函数（按已用百分比 0–100） */
-export function quotaSeverity(usedPercent: number | null | undefined): UsageSeverity {
-  if (typeof usedPercent !== 'number' || !Number.isFinite(usedPercent)) return 'normal';
-  if (usedPercent >= QUOTA_CRITICAL_PERCENT) return 'critical';
-  if (usedPercent >= QUOTA_WARNING_PERCENT) return 'warning';
+/**
+ * 唯一额度严重度计算函数（按已用百分比 0–100）。
+ * reported 是上游明确给出的状态（如已拒绝请求），只会让颜色更重，不会减轻。
+ */
+export function quotaSeverity(usedPercent: number | null | undefined, reported?: unknown): UsageSeverity {
+  const used = typeof usedPercent === 'number' && Number.isFinite(usedPercent) ? usedPercent : 0;
+  if (reported === 'critical' || used >= QUOTA_CRITICAL_PERCENT) return 'critical';
+  if (reported === 'warning' || used >= QUOTA_WARNING_PERCENT) return 'warning';
   return 'normal';
 }
 
@@ -43,7 +46,7 @@ export interface UnifiedQuotaWindow {
   kind: UnifiedQuotaWindowKind;
   /** 展示名称：5h / 本周 / 本月 / 今日 / 积分 / 模型名 / 余额 */
   label: string;
-  /** 已用百分比 0–100；按量余额类无百分比时为 null */
+  /** 已用百分比 0–100，不额外取整；按量余额类无百分比时为 null */
   usedPercent: number | null;
   /** 重置时间（Unix 毫秒）；无重置时间为 null */
   resetsAt: number | null;
@@ -51,7 +54,7 @@ export interface UnifiedQuotaWindow {
   sampledAt: number | null;
   /** 严重度（统一由 quotaSeverity 计算；余额告急为 critical） */
   severity: UsageSeverity;
-  /** 不可用原因（可用窗口为 null） */
+  /** 不可用原因（可用窗口为 null）；expired 表示已到重置时间、数字待确认，由使用方决定隐藏还是提示 */
   unavailableReason: QuotaUnavailableReason | null;
   /** 可选分组（Antigravity 模型组、Codex 多限额组） */
   group?: string;
@@ -139,7 +142,7 @@ export function classifyCodexWindow(
     : { kind: 'weekly', windowMs: QUOTA_WEEK_MS };
 }
 
-/** Antigravity 窗口分类与展示名 */
+/** Antigravity 窗口分类与展示名：现行上游只给 5h 和 weekly，其余写法按含义归入同一类 */
 export function classifyAgyWindow(window: string): {
   kind: 'session' | 'weekly' | 'scoped';
   label: string;
@@ -150,7 +153,7 @@ export function classifyAgyWindow(window: string): {
   if (w === '5h' || w === 'five_hour' || w === 'session') {
     return { kind: 'session', label: '5h', windowMs: QUOTA_FIVE_HOURS_MS, rank: 0 };
   }
-  if (w === 'weekly' || w === '7d' || w === 'seven_day') {
+  if (w === 'seven_day' || /week|7d/.test(w)) {
     return { kind: 'weekly', label: '本周', windowMs: QUOTA_WEEK_MS, rank: 1 };
   }
   return { kind: 'scoped', label: window, windowMs: null, rank: 2 };

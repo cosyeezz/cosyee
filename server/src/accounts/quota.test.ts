@@ -13,7 +13,7 @@ import {
 } from './quota.js';
 import { codebuddyUsage, dropExpiredWindows, kiroUsage } from './quotaWindows.js';
 import { parseQuota as parseAgyRaw } from './agy-status.js';
-import { parseUsage, parseCodexUsage } from '../usage.js';
+import { agyQuotaToUsage, parseUsage, parseCodexUsage } from '../usage.js';
 
 const NOW = 1_760_000_000_000;
 const H = 3_600_000;
@@ -51,6 +51,21 @@ describe('七类原始额度 → 统一额度窗口对照与边界', () => {
     expect(unified.windows[2]!.allowance).toBe(50);
   });
 
+  it('Claude：上游明确拒绝或告警时，低百分比也保留红黄；数字不取整，到点窗口保留并标 expired', () => {
+    const parsed = parseUsage({ rate_limits: { limits: [
+      { kind: 'session', percent: 42, severity: 'critical' }, { kind: 'weekly_all', percent: 42, severity: 'warning' },
+    ] } }, NOW);
+    expect(parsed!.limits.map((l) => l.severity)).toEqual(['critical', 'warning']);
+    expect(claudeQuotaToUnified(parsed, NOW).windows.map((w) => w.severity)).toEqual(['critical', 'warning']);
+
+    const mixed = claudeQuotaToUnified({ at: NOW, limits: [
+      { kind: 'session', percent: 42.6, severity: 'normal', resetsAt: null },
+      { kind: 'weekly', percent: 98, severity: 'critical', resetsAt: NOW },
+    ] }, NOW);
+    expect(mixed.windows.map((w) => [w.label, w.usedPercent, w.unavailableReason])).toEqual([['5h', 42.6, null], ['本周', 98, 'expired']]);
+    expect(mixed.unavailableReason).toBeNull();
+  });
+
   it('2. Kiro：合成原始数据转换前后对照（旧 80/100 统一为 75/90；过期/无效上限/VM 返回原因）', () => {
     const bal: KiroBalance = { subscription: 'Kiro Pro', used: 75, limit: 100, resetsAt: NOW + 10 * D };
     const unified = kiroQuotaToUnified(bal, NOW);
@@ -83,7 +98,7 @@ describe('七类原始额度 → 统一额度窗口对照与边界', () => {
     expect(kiroQuotaToUnified(bal, NOW, { vm: true }).unavailableReason).toBe('vm_unsupported');
   });
 
-  it('3. Antigravity：合成原始数据转换前后对照（5h 在前 weekly 在后，过期隐藏，阈值 75/90）', () => {
+  it('3. Antigravity：合成原始数据转换前后对照（5h 在前 weekly 在后，到点标 expired，阈值 75/90）', () => {
     const raw = {
       response: {
         groups: [
@@ -114,12 +129,19 @@ describe('七类原始额度 → 统一额度窗口对照与边界', () => {
 
     const unified = agyQuotaToUnified(agy, NOW);
     expect(unified.unavailableReason).toBeNull();
-    // 过期窗口（Claude · GPT 5h）被隐藏，其余顺序和数字保持一致
-    expect(unified.windows.map((w) => [w.group, w.kind, w.label, w.usedPercent, w.severity, w.resetsAt])).toEqual([
-      ['Gemini', 'session', '5h', 75, 'warning', NOW + 3 * H],
-      ['Gemini', 'weekly', '本周', 90, 'critical', NOW + 4 * D],
-      ['Claude · GPT', 'weekly', '本周', 89, 'warning', null],
+    // 到点的窗口（Claude · GPT 5h）保留并标 expired，由使用方决定隐藏还是提示
+    expect(unified.windows.map((w) => [w.group, w.kind, w.label, w.usedPercent, w.severity, w.resetsAt, w.unavailableReason])).toEqual([
+      ['Gemini', 'session', '5h', 75, 'warning', NOW + 3 * H, null],
+      ['Gemini', 'weekly', '本周', 90, 'critical', NOW + 4 * D, null],
+      ['Claude · GPT', 'session', '5h', 74, 'normal', NOW - 1000, 'expired'],
+      ['Claude · GPT', 'weekly', '本周', 89, 'warning', null, null],
     ]);
+
+    // 不重排、不取整；换算成 UsageInfo 时周窗口按同一分类
+    const bucket = (window: string, percent: number) => ({ window, percent, severity: 'normal' as const, resetsAt: null });
+    const kept: AgyQuota = { at: NOW, groups: [{ name: 'G', buckets: [bucket('weekly', 22.5), bucket('5h', 12), bucket('rolling_week', 1)] }] };
+    expect(agyQuotaToUnified(kept, NOW).windows.map((w) => [w.label, w.usedPercent])).toEqual([['本周', 22.5], ['5h', 12], ['本周', 1]]);
+    expect(agyQuotaToUsage(kept).limits.map((l) => l.kind)).toEqual(['weekly', 'session', 'weekly']);
   });
 
   it('4. Codex：合成原始数据转换前后对照 + 按时间合并（旧时间不覆盖新时间）', () => {
@@ -155,6 +177,7 @@ describe('七类原始额度 → 统一额度窗口对照与边界', () => {
       NOW - 1000,
     );
     expect(stale).toBe(merged);
+    expect(mergeCodexQuotaByTime(merged, { rateLimits: { limitId: 'codex', primary: { usedPercent: 10, windowDurationMins: 300 } } }, NOW)).toBe(merged);
     // 更新的推送按 limitId 合并，不丢弃 spark 组
     const updated = mergeCodexQuotaByTime(
       merged,
@@ -165,6 +188,9 @@ describe('七类原始额度 → 统一额度窗口对照与边界', () => {
     expect(updated!.groups[0]!.primary?.usedPercent).toBe(89);
     expect(updated!.groups[0]!.secondary?.usedPercent).toBe(90);
 
+    expect(codexQuotaToUnified(updated, NOW + 4 * H).windows.map((w) => [w.label, w.unavailableReason])).toEqual([
+      ['5 小时', 'expired'], ['每周', null], ['1 小时', null],
+    ]);
     const unified = codexQuotaToUnified(updated, NOW);
     expect(unified.windows.map((w) => [w.group, w.kind, w.label, w.usedPercent, w.severity])).toEqual([
       ['codex', 'session', '5 小时', 89, 'warning'],
@@ -203,6 +229,16 @@ describe('七类原始额度 → 统一额度窗口对照与边界', () => {
       ['今日', 90, 'critical'],
       ['glm-5', 75, 'warning'],
     ]);
+  });
+
+  it('账号额度接口：返回时间是读取时刻，今日切片到点后先保留、再由 dropExpiredWindows 去掉', () => {
+    const sliced: Pick<CodeBuddyAccountEntry, 'credits' | 'quota'> = { credits: { credits: 1, total: 2, used: 1, at: NOW - 300,
+      groups: [{ kind: 'slice:daily', name: '今日切片额度', total: 2, used: 1, remain: 1, resetsAt: NOW }] }, quota: [] };
+    const usage = codebuddyUsage(sliced, NOW);
+    expect(usage).toEqual({ at: NOW, limits: [{ kind: 'scoped', model: '今日', percent: 50, severity: 'normal', resetsAt: NOW }] });
+    expect(dropExpiredWindows(usage, NOW)).toEqual({ at: NOW, limits: [] });
+    expect(codebuddyQuotaToUnified(sliced, NOW).unavailableReason).toBe('expired');
+    expect(codebuddyUsage({ quota: [{ model: 'M', percent: 0, resetAt: null, at: NOW - 200 }] }, NOW)?.at).toBe(NOW);
   });
 
   it('6. DeepSeek：按量钱包余额、耗尽告急与自定义地址', () => {

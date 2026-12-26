@@ -28,7 +28,7 @@ function Bar({ l }: { l: UsageLimit }) {
   const segTotal = Math.min(l.percent, segs.reduce((a, s) => a + s.percent, 0));
   const note = l.kind === 'scoped' && l.allowance != null ? `最多可使用您每周限额的 ${l.allowance}%` : null;
   return (
-    <div className={`cz-usage__row is-${quotaSeverity(l.percent)}`}>
+    <div className={`cz-usage__row is-${quotaSeverity(l.percent, l.severity)}`}>
       <div className="cz-usage__label">
         <div className="cz-usage__title">{limitTitle(l)}</div>
         {note && <div className="cz-usage__sub">{note}</div>}
@@ -158,7 +158,7 @@ export function UsageMeter({ load, running, usageTarget = load, usageSnapshot }:
     <div className="cz-usage" ref={boxRef}>
       <button
         type="button"
-        className={`cz-usage__btn is-${quotaSeverity(worst?.percent)}${open ? ' is-open' : ''}`}
+        className={`cz-usage__btn is-${quotaSeverity(worst?.percent, worst?.severity)}${open ? ' is-open' : ''}`}
         title={worst ? `订阅额度：${limitTitle(worst)}已使用 ${pct}%` : '订阅额度'}
         aria-haspopup="dialog"
         aria-expanded={open}

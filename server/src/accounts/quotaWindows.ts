@@ -6,9 +6,7 @@ import { codebuddyQuotaToUnified, kiroQuotaToUnified, unifiedToUsageInfo } from 
 
 /** Kiro 月额度：一个「本月」窗口；没有总额度（limit ≤ 0）无从换算，返回 null */
 export function kiroUsage(bal: KiroBalance | null | undefined, now: number): UsageInfo | null {
-  // 保持原行为：kiroUsage 本身不过滤已过期重置时间，由调用方 dropExpiredWindows 统一处理
-  const snap = kiroQuotaToUnified(bal, -Infinity, { sampledAt: now });
-  return unifiedToUsageInfo(snap, now);
+  return unifiedToUsageInfo(kiroQuotaToUnified(bal, now), now);
 }
 
 /**
@@ -16,8 +14,7 @@ export function kiroUsage(bal: KiroBalance | null | undefined, now: number): Usa
  * + 未过期的按模型观测额度。两者都没有返回 null。
  */
 export function codebuddyUsage(entry: Pick<CodeBuddyAccountEntry, 'credits' | 'quota'> | null | undefined, now: number): UsageInfo | null {
-  const snap = codebuddyQuotaToUnified(entry, now, { mode: 'brief' });
-  return unifiedToUsageInfo(snap, now);
+  return unifiedToUsageInfo(codebuddyQuotaToUnified(entry, now, { mode: 'brief' }), now);
 }
 
 /** 去掉重置时间已过（≤ now）的窗口：已重置的额度旧百分比不再可信 */

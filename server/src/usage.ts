@@ -8,7 +8,7 @@ import { resolveAgy } from './delegate/agy.js';
 // 只下发 limits 里的百分比 / 重置时间 / 模型名，不含账号、花费、使用习惯等其它字段。
 import { execFile, spawn } from 'node:child_process';
 import os from 'node:os';
-import type { AccountRef, AgyQuota, EgressInfo, QuotaInfo, UsageInfo, UsageLimit, UsageSeverity } from '@cosyee/shared';
+import type { AccountRef, AgyQuota, EgressInfo, QuotaInfo, UsageInfo, UsageLimit } from '@cosyee/shared';
 import { classifyAgyWindow, quotaSeverity } from '@cosyee/shared';
 import { isIsolatedDir } from './accounts/isolated.js';
 import { vmEgress } from './engine/contract.js';
@@ -51,7 +51,7 @@ export function parseUsage(r: Json | null | undefined, at = Date.now()): UsageIn
     };
     raw.forEach((l, i) => {
       const p = pct(l?.percent);
-      const base = { percent: p, severity: quotaSeverity(p), resetsAt: time(l?.resets_at) };
+      const base = { percent: p, severity: quotaSeverity(p, l?.severity), resetsAt: time(l?.resets_at) };
       if (l?.kind === 'session') limits.push({ kind: 'session', ...base });
       else if (l?.kind === 'weekly_all') {
         const segs = shares
@@ -285,9 +285,8 @@ export class UsageProvider {
       const percent = utilizationToPercent(raw.utilization);
       if (percent === null) return null;
       const status = raw.status;
-      const sev: UsageSeverity =
-        status === 'rejected' ? 'critical' : status === 'allowed_warning' ? 'warning' : quotaSeverity(percent);
-      return { kind, percent, severity: sev, resetsAt: toEpochMs(raw.resetsAt ?? raw.resets_at) };
+      const reported = status === 'rejected' ? 'critical' : status === 'allowed_warning' ? 'warning' : null;
+      return { kind, percent, severity: quotaSeverity(percent, reported), resetsAt: toEpochMs(raw.resetsAt ?? raw.resets_at) };
     };
 
     const incoming: UsageLimit[] = [];
@@ -423,7 +422,7 @@ export function parseAgyUsage(raw: Json, at = Date.now()): UsageInfo | null {
 export function agyQuotaToUsage(quota: AgyQuota): UsageInfo {
   return { at: quota.at, limits: quota.groups.flatMap(group => group.buckets.map(b => ({
     kind: classifyAgyWindow(b.window).kind === 'weekly' ? 'weekly' as const : 'session' as const,
-    model: group.name, percent: b.percent, resetsAt: b.resetsAt, severity: quotaSeverity(b.percent),
+    model: group.name, percent: b.percent, resetsAt: b.resetsAt, severity: quotaSeverity(b.percent, b.severity),
   }))) };
 }
 
