@@ -2,6 +2,7 @@
 paths:
   - server/src/delegate/jobs.ts
   - server/src/delegate/jobTypes.ts
+  - server/src/delegate/job.ts
   - server/src/delegate/tools.ts
   - server/src/delegate/notifications.ts
   - server/src/delegate/notifications.test.ts
@@ -19,7 +20,7 @@ paths:
 
 delegate_send 追加的消息（steer 插话 / queue 排队 / 已结束续接）在子代理浮层以用户气泡开新轮显示，实时与刷新后一致。
 
-- 服务端（后端无关，覆盖所有后端与跨机 remote）：`jobTypes.ts` 的 `QItem.visible` 标记用户可见项——`jobs.ts` 的 `append` 在 steer/queue 入队时、`tools.ts` 的 `toolSend` 在续接 `start(..., {userVisible:true})` 时都带 visible；原始首条、`RESTART_RESUME_PROMPT`、compact handoff/resume 不带。`nextItem` 返回 `parts`（合并前原始项），`loop` 在构造 `backendPrompt` 后、运行后端前对每个 visible 项经 `onEvents` 发 `{type:'user', parent_tool_use_id, steer, message:{content:[{type:'text', text:原文}]}}`；相邻 steer 合并成一次后端调用但各发一条。`manager.onEvents` 同时推前端并由 `record.write` 落进 `<toolUseId>.jsonl`（user 条目保留 `steer`）。
+- 服务端（后端无关，覆盖所有后端与跨机 remote）：`jobTypes.ts` 的 `QItem.visible` 标记用户可见项——`jobs.ts` 的 `append` 在 steer/queue 入队时、`tools.ts` 的 `toolSend` 在续接 `start(..., {userVisible:true})` 时都带 visible；原始首条、`RESTART_RESUME_PROMPT`、compact handoff/resume 不带。`job.ts` 的 `nextItem` 返回 `parts`（合并前原始项），`loop` 在构造 `backendPrompt` 后、运行后端前对每个 visible 项经 `onEvents` 发 `{type:'user', parent_tool_use_id, steer, message:{content:[{type:'text', text:原文}]}}`；相邻 steer 合并成一次后端调用但各发一条。`manager.onEvents` 同时推前端并由 `record.write` 落进 `<toolUseId>.jsonl`（user 条目保留 `steer`）。
 - 首条 prompt 不进记录：前端从主会话 `mcp__cosyee__delegate` 的 tool_use input 取（`core.ts` `addSubagent` → `run.turn.userText`），记录回放时首轮 userText 保留页面值。
 - 前端多轮：`SubagentRun.prevTurns` + `run.turn`（末轮）。live：委派子代理的 scoped 纯文本 user 事件把当前轮收尾进 `prevTurns` 并 `makeTurn(...,{steer})` 开新轮；history：子代理记录首条 user 文本开首轮，之后按 `steer` 开新轮，`buildSubagentHistory` 返回 `turn + prevTurns`（id `sub-<id>` / `sub-<id>-<i>`）。`withRecord`/`recordFuller` 按轮数合并；`MainApp` 调 `subagentHistoryFromHistory` 必须传 `running`，否则末轮被收尾成 done。浮层 `turns=[...prevTurns, turn]`，插话样式沿用 `mergeSteer`。
 

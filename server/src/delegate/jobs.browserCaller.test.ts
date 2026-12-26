@@ -102,7 +102,7 @@ describe('委派结束时释放浏览器调用方', () => {
     });
     const signal = new AbortController().signal;
     const go = (tool: string, input: object, id: string) => jobs.callTool(tool, input, ctx, id, signal);
-    const loops = () => (jobs as unknown as { jobs: { loopP: Promise<void> }[] }).jobs[0]!.loopP;
+    const loops = () => (jobs as unknown as { table: { all: { loopP: Promise<void> }[] } }).table.all[0]!.loopP;
     const released: string[] = [];
     let finishCleanup!: () => void;
     const cleanup = new Promise<void>((resolve) => { finishCleanup = resolve; });

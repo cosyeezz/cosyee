@@ -352,7 +352,7 @@ describe('Manager 的委派任务表', () => {
     await jobs.callTool('delegate', { agent: 'general-purpose', description: 'd', prompt: 'p' }, ctx as never, 'toolu_bg', new AbortController().signal);
     await jobs.flushPersist();
     expect(rec.readJobs(SID)?.jobs[0]?.state).toBe('running');
-    for (let i = 0; i < 100 && !(jobs as any).jobs[0].cur; i++) await new Promise((r) => setTimeout(r, 5));
+    for (let i = 0; i < 100 && !(jobs as any).table.all[0].cur; i++) await new Promise((r) => setTimeout(r, 5));
 
     m.forgetSession(SID);
     expect(aborted).toBe(true);
