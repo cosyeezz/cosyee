@@ -130,6 +130,21 @@ describe('虚拟机浏览器入口', () => {
     const real = 'https://claude.ai/oauth/authorize?state=secret';
     const page = `http://127.0.0.1:17878/api/accounts/login/job1/open?profile=${id}`;
 
+    it('出口过期后不能把旧登录页送进新尝试', async () => {
+      const { entry, browserEgress, sandbox } = setup();
+      sandbox.linkImpl = () => createGuestLink().link;
+      browserEgress.set(id, 'first');
+      const end = entry.beginLogin('claude', 'acc1', '工作', 'job1', () => real);
+      await entry.openLogin('job1');
+      browserEgress.set(id, null);
+      await expect(entry.openLogin('job1')).rejects.toThrow(/绑定账号网络/);
+      browserEgress.set(id, 'next');
+      await expect(entry.openLogin('job1')).rejects.toThrow(/绑定账号网络/);
+      entry.beginLogin('claude', 'acc1', '工作', 'job2', () => real);
+      await end();
+      expect(await entry.openLogin('job2')).toMatchObject({ profile: id });
+    });
+
     it('只在登录期间出现，打开的是真正的登录页，且返回里不含真实地址', async () => {
       const { entry, sim, browserEgress } = setup();
       browserEgress.set(id, 'ns-2');

@@ -11,6 +11,7 @@ import { AccountDatabase } from './database.js';
 import { AgyAccounts } from './agy.js';
 import { loginDeps, occupyIdentity } from './managerLoginTestHelper.js';
 import { createAgyAdapter } from './adapters/index.js';
+import { LoginTargets } from './loginTargets.js';
 import { createAccountFacade } from './facade.js';
 import { createRouteResolver } from './route.js';
 import { isolatedAccountsRoot } from './isolated.js';
@@ -55,7 +56,7 @@ function setup(timeout = 5000) {
   const mapped = loginDeps('agy', manager, db);
   const adapter = createAgyAdapter({ ...mapped, rootDir,
     beginLogin: value => { ctx = value; return mapped.beginLogin(value); } });
-  const facade = createAccountFacade({ db, loginTimeoutMs: timeout, adapters: { agy: adapter } as Record<AccountKind, AccountAdapter>,
+  const facade = createAccountFacade({ db, loginTargets: new LoginTargets(() => {}), loginTimeoutMs: timeout, adapters: { agy: adapter } as Record<AccountKind, AccountAdapter>,
     routeResolver: createRouteResolver({ placeOf: ref => db.placeOf({ family: 'agy', id: ref.accountId }) }),
     vmLifecycle: { acquire: async () => { leases++; return { release: () => { leases--; } }; } } as never,
     checkUsage: () => ({ running: 0, boundSessions: 1, isDefault: false, delegateDefault: [] }),

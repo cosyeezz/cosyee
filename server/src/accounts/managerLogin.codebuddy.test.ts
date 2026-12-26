@@ -13,6 +13,7 @@ import { createCodebuddyAdapter } from './adapters/codebuddy.js';
 import { CodeBuddyAccounts } from './codebuddy.js';
 import { credFileIn } from './codebuddy-env.js';
 import { AccountDatabase } from './database.js';
+import { LoginTargets } from './loginTargets.js';
 import { createAccountFacade, type AccountFacadeDeps } from './facade.js';
 import { hasStagingMarker } from './loginStaging.js';
 import { createRouteResolver } from './route.js';
@@ -78,7 +79,7 @@ function setup(timeout = 5000) {
       return { ...h, done: h.done.then(async result => { prepared = result; await gate; return result; }) };
     } });
   const acquire = vi.fn();
-  const facade = createAccountFacade({ db, adapters: { codebuddy: adapter } as Record<AccountKind, typeof adapter>,
+  const facade = createAccountFacade({ db, loginTargets: new LoginTargets(() => {}), adapters: { codebuddy: adapter } as Record<AccountKind, typeof adapter>,
     routeResolver: createRouteResolver({ placeOf: () => 'host', nodeIdOfNamespace: () => null }),
     vmLifecycle: { acquire } as unknown as AccountFacadeDeps['vmLifecycle'], loginTimeoutMs: timeout,
     checkUsage: () => ({ running: 0, boundSessions: 0, isDefault: false, delegateDefault: [] }),

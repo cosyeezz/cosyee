@@ -10,6 +10,7 @@ import { accountUseCount } from './account-purge.js';
 import { loginDeps, occupyIdentity } from './managerLoginTestHelper.js';
 import { createPiAdapter } from './adapters/pi.js';
 import { AccountDatabase } from './database.js';
+import { LoginTargets } from './loginTargets.js';
 import { createAccountFacade, type AccountFacadeDeps } from './facade.js';
 import { hasStagingMarker } from './loginStaging.js';
 import { PiAccounts } from './pi.js';
@@ -68,7 +69,7 @@ function setup(timeout = 5000) {
       return { ...h, done: h.done.then(async result => { prepared = result; await gate; return result; }) };
     } });
   const acquire = vi.fn();
-  const facade = createAccountFacade({ db, adapters: { pi: adapter } as Record<import('@cosyee/shared').AccountKind, typeof adapter>,
+  const facade = createAccountFacade({ db, loginTargets: new LoginTargets(() => {}), adapters: { pi: adapter } as Record<import('@cosyee/shared').AccountKind, typeof adapter>,
     routeResolver: createRouteResolver({ placeOf: () => 'host', nodeIdOfNamespace: () => null }),
     vmLifecycle: { acquire } as unknown as AccountFacadeDeps['vmLifecycle'], loginTimeoutMs: timeout,
     checkUsage: () => ({ running: 0, boundSessions: 0, isDefault: false, delegateDefault: [] }),

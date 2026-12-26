@@ -5,6 +5,7 @@ import { PassThrough } from 'node:stream';
 import { afterEach, expect, it, vi } from 'vitest';
 import type { AccountKind, AccountPlace } from '@cosyee/shared';
 import { AccountDatabase } from '../accounts/database.js';
+import { LoginTargets } from '../accounts/loginTargets.js';
 import { createAccountFacade } from '../accounts/facade.js';
 import { createRouteResolver } from '../accounts/route.js';
 import { isolatedAccountsRoot } from '../accounts/isolated.js';
@@ -117,7 +118,7 @@ function setup(timeout = 5000) {
   const adapter = createKiroAdapter({ ...mapped,
     beginLogin: value => { ctx = value; return mapped.beginLogin(value); } });
   for (const place of ['host', 'vm'] as const) expect(adapter.rootDir(place)).toBe(rootDir(place));
-  const facade = createAccountFacade({ db, loginTimeoutMs: timeout, adapters: { kiro: adapter } as Record<AccountKind, AccountAdapter>,
+  const facade = createAccountFacade({ db, loginTargets: new LoginTargets(() => {}), loginTimeoutMs: timeout, adapters: { kiro: adapter } as Record<AccountKind, AccountAdapter>,
     routeResolver: createRouteResolver({ placeOf: ref => db.placeOf({ family: 'claude', id: ref.accountId }) }),
     vmLifecycle: { acquire: async () => { leases++; return { release: () => { leases--; } }; } } as never,
     checkUsage: () => ({ running: 0, boundSessions: 1, isDefault: false, delegateDefault: [] }),

@@ -9,6 +9,7 @@ import type { AccountKind, AccountPlace, Route } from '@cosyee/shared';
 import { StateStore } from '../workspaces.js';
 import { loginDeps, occupyIdentity } from './managerLoginTestHelper.js';
 import { createClaudeAdapter } from './adapters/index.js';
+import { LoginTargets } from './loginTargets.js';
 import { createAccountFacade } from './facade.js';
 import { createRouteResolver } from './route.js';
 import { AccountDatabase } from './database.js';
@@ -58,7 +59,7 @@ function setup(timeout = 5000) {
   const mapped = loginDeps('claude', manager, db);
   const adapter = createClaudeAdapter({ ...mapped, rootDir,
     beginLogin: value => { ctx = value; return mapped.beginLogin(value); } });
-  const facade = createAccountFacade({ db, loginTimeoutMs: timeout, adapters: { claude: adapter } as Record<AccountKind, AccountAdapter>,
+  const facade = createAccountFacade({ db, loginTargets: new LoginTargets(() => {}), loginTimeoutMs: timeout, adapters: { claude: adapter } as Record<AccountKind, AccountAdapter>,
     routeResolver: createRouteResolver({ placeOf: ref => db.placeOf({ family: 'claude', id: ref.accountId }) }),
     vmLifecycle: { acquire: async () => { leases++; return { release: () => { leases--; } }; } } as never,
     checkUsage: () => ({ running: 0, boundSessions: 1, isDefault: false, delegateDefault: [] }),

@@ -345,6 +345,8 @@ function rawBindingReader(bindingsMap: Map<string, Route>): (ref: AccountRef) =>
   };
 }
 
+import { LoginTargets } from './loginTargets.js';
+
 function createBaseFacadeDeps(
   db: AccountDatabase,
   overrides: Partial<AccountFacadeBaseDeps> = {},
@@ -353,6 +355,7 @@ function createBaseFacadeDeps(
   const defaultVm = createTrackedVmLifecycle(vmCtrl.host);
   return {
     db,
+    loginTargets: overrides.loginTargets ?? new LoginTargets(() => {}),
     routeResolver: overrides.routeResolver ?? createDefaultRouteResolver(db),
     vmLifecycle: overrides.vmLifecycle ?? defaultVm,
     checkUsage: overrides.checkUsage ?? makeDefaultUsage,

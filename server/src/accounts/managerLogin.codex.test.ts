@@ -10,6 +10,7 @@ import { loginDeps } from './managerLoginTestHelper.js';
 import { createCodexAdapter } from './adapters/codex.js';
 import { CodexAccounts } from './codex.js';
 import { AccountDatabase, accountFields } from './database.js';
+import { LoginTargets } from './loginTargets.js';
 import { createAccountFacade, type AccountFacade } from './facade.js';
 import { cleanupStagingDirs, hasStagingMarker } from './loginStaging.js';
 import { createRouteResolver } from './route.js';
@@ -92,6 +93,7 @@ function setup(timeout = 5000) {
   });
   const acquire = vi.fn(unused);
   const facade: AccountFacade = createAccountFacade({
+    loginTargets: new LoginTargets(() => {}),
     db, loginTimeoutMs: timeout, cleanupTimeoutMs: 1000,
     adapters: { codex: adapter, claude: adapter, api: adapter, kiro: adapter, agy: adapter, dsh: adapter, pi: adapter, codebuddy: adapter },
     routeResolver: createRouteResolver({ placeOf: ref => db.placeOf({ family, id: ref.accountId }) }),
