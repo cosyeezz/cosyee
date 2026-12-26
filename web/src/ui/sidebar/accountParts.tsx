@@ -1,13 +1,8 @@
-// 账号弹层（AccountMenu）和管理面板（AccountManager）共用的小工具与小组件。
+// 账号弹层（AccountMenu）和统一管理面板共用的小工具与小组件。
 import { useState, type CSSProperties } from 'react';
-import type { AccountApiInfo, AccountDedupeResult, AccountEntry, AccountLogin, AgyAccountEntry, CodeBuddyAccountEntry, CodexAccountEntry, DshAccountEntry, PiAccountEntry } from '@cosyee/shared';
+import type { AccountApiInfo, AccountEntry, AgyAccountEntry, CodeBuddyAccountEntry, CodexAccountEntry, DshAccountEntry, PiAccountEntry } from '@cosyee/shared';
 import { Icon } from '../icons/Icon';
 import { avatarColor, avatarInitial } from './avatar';
-
-export const msg = (e: unknown) => (e instanceof Error ? e.message : String(e));
-
-export const loginPending = (l: AccountLogin | null | undefined): l is AccountLogin =>
-  !!l && (l.status === 'starting' || l.status === 'waiting');
 
 /** API 账号显示的主机名（Base URL 为空 = 官方） */
 export function apiHost(baseUrl: string): string {
@@ -91,29 +86,9 @@ export function codebuddyTitle(a: CodeBuddyAccountEntry): string {
   return a.label || a.nickname || 'CodeBuddy 账号';
 }
 
-/** CodeBuddy 副标题：N 个执行中 · 昵称（标题是备注名时）· 需要登录 */
-export function codebuddySubtitle(a: CodeBuddyAccountEntry): string {
-  const parts: string[] = [];
-  if (a.running > 0) parts.push(`${a.running} 个执行中`);
-  if (a.nickname && a.nickname !== codebuddyTitle(a)) parts.push(a.nickname);
-  if (a.loggedIn === false) parts.push('需要登录');
-  return parts.join(' · ');
-}
-
 /** DeepSeek 标题：备注名 → 邮箱 / 手机号 → 「DeepSeek API Key」/「DeepSeek 账号」 */
 export function dshTitle(a: DshAccountEntry): string {
   return a.label || a.email || (a.authMode === 'apiKey' ? 'DeepSeek API Key' : 'DeepSeek 账号');
-}
-
-/** DeepSeek 副标题：N 个执行中 · 邮箱（标题是备注名时）· API Key · 自定义地址 · 需要登录 */
-export function dshSubtitle(a: DshAccountEntry): string {
-  const parts: string[] = [];
-  if (a.running > 0) parts.push(`${a.running} 个执行中`);
-  if (a.email && a.email !== dshTitle(a)) parts.push(a.email);
-  if (a.authMode === 'apiKey' && dshTitle(a) !== 'DeepSeek API Key') parts.push('API Key');
-  if (a.baseUrl) parts.push(a.baseUrl.replace(/^https?:\/\//, ''));
-  if (a.loggedIn === false) parts.push('需要登录');
-  return parts.join(' · ');
 }
 
 /** Codex 标题：备注名 → 登录邮箱 → 默认账号「本机 Codex」 → 「Codex 账号」 */
@@ -175,65 +150,12 @@ export function kiroIssue(a: AccountEntry): string | null {
   return c === 'quota' ? '额度用完' : c === 'disabled' ? '已停用' : null;
 }
 
-/** 弹层账号行右端的红色问题标签（额度用完 / 已停用）；管理面板里改用右上角的状态徽标 */
-export function IssueChip({ text }: { text: string | null | undefined }) {
-  if (!text) return null;
-  return <span className="cz-acct-chip is-danger">{text}</span>;
-}
-
 /** 选中账号的标记：实心小圆里一个勾 */
 export function ActiveMark() {
   return (
     <span className="cz-sidebar__acct-check" aria-hidden="true">
       <Icon name="check" size={10} />
     </span>
-  );
-}
-
-/** 有被隐藏的重复账号时的提示行：「有 N 个重复的账号已隐藏 · 清理」，清理后报告跳过了几个 */
-export function DuplicateNote({ count, onClean }: { count: number; onClean: () => Promise<AccountDedupeResult> }) {
-  const [busy, setBusy] = useState(false);
-  const [note, setNote] = useState<string | null>(null);
-  /** 上次清理跳过的个数：剩下的都是暂时删不掉的，就不再给「清理」按钮 */
-  const [skipped, setSkipped] = useState(0);
-  if (count <= 0 && !note) return null;
-  const clean = async () => {
-    setBusy(true);
-    setNote(null);
-    try {
-      const r = await onClean();
-      setSkipped(r.skipped);
-      setNote(
-        r.skipped > 0
-          ? `已清理 ${r.removed} 个；${r.skipped} 个正在使用（当前 / 默认账号或有任务在执行），暂时保留`
-          : `已清理 ${r.removed} 个重复账号`,
-      );
-    } catch (e) {
-      setNote(`清理失败：${msg(e)}`);
-    } finally {
-      setBusy(false);
-    }
-  };
-  return (
-    <div className="cz-acct-mgr__note cz-acct-dup" role="status">
-      {count > 0 && (
-        <span className="cz-acct-dup__line">
-          <span>有 {count} 个重复的账号已隐藏</span>
-          {count > skipped && (
-            <button
-              type="button"
-              className="cz-acct-mgr__btn"
-              disabled={busy}
-              title="删除重复添加的同一账号（保留列表里显示的那一个）"
-              onClick={() => void clean()}
-            >
-              {busy ? '清理中…' : '清理'}
-            </button>
-          )}
-        </span>
-      )}
-      {note && <span className="cz-acct-dup__result">{note}</span>}
-    </div>
   );
 }
 

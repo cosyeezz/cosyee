@@ -74,7 +74,7 @@ describe('useLoginFlow 随机交错不变量（1200 种子）', () => {
 
       const summaryOf = (f: LoginFlowView): LoginFlowSummary => ({
         mine: true,
-        flowId: f.flowId,
+        flowId: f.flowId, stopping: f.stopping,
         kind: f.kind,
         family: f.family,
         mode: f.mode,
@@ -131,7 +131,7 @@ describe('useLoginFlow 随机交错不变量（1200 种子）', () => {
           const id = `f-${seed}-${nextId++}`;
           const now = Date.now();
           const view: LoginFlowView = {
-            flowId: id,
+            flowId: id, stopping: false,
             kind: input.kind,
             family: 'claude',
             mode: input.accountId ? 'relogin' : 'add',
@@ -259,7 +259,7 @@ describe('useLoginFlow 随机交错不变量（1200 种子）', () => {
             if (f) {
               for (const fn of listeners) {
                 fn({
-                  flowId: pickId,
+                  flowId: pickId, stopping: f.stopping,
                   kind: f.kind,
                   family: f.family,
                   route: f.route,

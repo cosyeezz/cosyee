@@ -1,13 +1,22 @@
 import {
-  familyOfKind, isAccountDeltaChain, type AccountKind, type AccountRow, type LoginFlowEvent, type LoginFlowView,
-  type ManageReceipt, type TopologyChange, type TopologyView,
+  familyOfKind, type AccountKind, type AccountRow, type LoginFlowView,
+  type TopologyChange, type TopologyView,
 } from '@cosyee/shared';
-import { accountStore, refreshAccount } from './accounts';
+import { accountStore, mergeAccountReceipt, refreshAccount } from './accounts';
 import { api, socket } from './api';
-import { LoginInProgressError, type ManageClient } from '../ui/manage/client';
+import { accountDisplayName, LoginInProgressError, type ManageClient } from '../ui/manage/client';
 import { requiresReview, TopologyModel } from '../ui/evolve/topology/topology';
 
 const encode = encodeURIComponent;
+// 未识别的字段一律走管理视图重读，避免误用旧的认证、路由或操作资格。
+const displayFields = new Set(['label', 'running', 'quota', 'unifiedQuota', 'lastTest', 'resetProbe']);
+function displayChange(before: AccountRow, row: AccountRow) {
+  if (before === row) return true;
+  const keys = Object.keys(row) as (keyof AccountRow)[];
+  return keys.every(key => displayFields.has(key) || before[key] === row[key]
+    || (key === 'login' && JSON.stringify(before.login) === JSON.stringify(row.login)))
+    && Object.keys(before).every(key => displayFields.has(key) || key in row);
+}
 const account = (kind: AccountKind, id: string) => `accounts/${kind}/${encode(id)}`;
 const login = (id: string) => `logins/${encode(id)}`;
 
@@ -23,30 +32,10 @@ function uiId() {
 }
 
 export class ManageError extends Error {
-  constructor(readonly status: number, readonly code?: string) {
+  constructor(readonly status: number, readonly code?: string, readonly data: { running?: number } = {}) {
     super(code === 'login-owned-elsewhere' ? '请在发起登录的界面继续' : status === 409 ? '账号正在使用或状态已变化，请刷新后重试'
       : status === 403 ? '当前界面无权操作' : status === 404 ? '账号或登录流程不存在'
       : status === 400 ? '请检查输入和账号支持的操作' : status === 503 ? '服务尚未就绪' : '账号管理请求失败，请重试');
-  }
-}
-
-// 账号快照已由主界面订阅。推送可能先到，校验完整版本链后只交付缺少的后缀。
-function merge(result: ManageReceipt<unknown>) {
-  const revision = accountStore.getSnapshot()?.revision;
-  if (revision === undefined) return;
-  if (!Number.isSafeInteger(result.revision)) return accountStore.reconnect();
-  if (revision >= result.revision) return;
-  if (result.deltas === undefined) {
-    if (result.delta?.revision === result.revision) accountStore.apply(result.delta);
-    else accountStore.reconnect();
-    return;
-  }
-  if (result.delta !== null || !isAccountDeltaChain(result.deltas, result.revision)) return accountStore.reconnect();
-  const start = result.deltas.findIndex(d => d.baseRevision === revision);
-  if (start < 0) return accountStore.reconnect();
-  for (const frame of result.deltas.slice(start)) {
-    accountStore.apply(frame);
-    if ((accountStore.getSnapshot()?.revision ?? -1) < frame.revision) break;
   }
 }
 
@@ -62,6 +51,7 @@ export function createManageClient(): ManageClient {
       headers['x-cosyee-ui-client'] = uiId();
     }
     const scope = lifecycle.signal;
+    const generation = accountStore.getGeneration();
     let response: Response;
     let data;
     try {
@@ -71,17 +61,22 @@ export function createManageClient(): ManageClient {
       });
       data = await response.json();
     } catch { throw new ManageError(0); }
-    if (scope.aborted || signal?.aborted) throw new ManageError(0);
+    if (scope.aborted || signal?.aborted || generation !== accountStore.getGeneration()) throw new ManageError(0);
     if (!response.ok) {
       // 不透传任意响应正文、请求参数或解析异常。
       if (data?.code === 'login-in-progress' && typeof data.flowId === 'string') {
         throw new LoginInProgressError({ code: data.code, flowId: data.flowId, message: '这个账号正在登录中' });
       }
-      throw new ManageError(response.status, typeof data?.code === 'string' ? data.code : undefined);
+      throw new ManageError(response.status, data?.code === 'login-owned-elsewhere' || data?.code === 'bad-request' ? data.code : undefined,
+        Number.isSafeInteger(data?.running) ? { running: data.running } : {});
     }
     if (data && typeof data === 'object' && 'revision' in data && 'delta' in data) {
-      merge(data);
+      mergeAccountReceipt(data, generation, accountStore);
       return data.value;
+    }
+    if (path.endsWith('/actions/reset-probe-enabled') && data?.list) {
+      accountStore.reconnect();
+      return { ok: true } as T;
     }
     return data;
   }
@@ -132,8 +127,7 @@ export function createManageClient(): ManageClient {
       }
       const row = index.get(`${familyOfKind(kind)}:${id}`);
       if (!row) return;
-      const title = ('name' in row && row.name) || ('nickname' in row && row.nickname) || ('email' in row && row.email) || row.label || id;
-      return { row, title, plan: row.plan, note: row.label !== title ? row.label : undefined,
+      return { row, ...accountDisplayName(row), plan: row.plan,
         quotaWindows: row.unifiedQuota.windows.flatMap(w => w.usedPercent == null || w.unavailableReason ? [] : [
           { key: w.key, label: w.label, usedPercent: w.usedPercent, reported: w.severity, rejected: w.rejected, resetsAt: w.resetsAt },
         ]) };
@@ -141,7 +135,10 @@ export function createManageClient(): ManageClient {
     removed: () => accountStore.getSnapshot()?.removed ?? [],
     refresh: (kind, id) => refreshAccount({ family: familyOfKind(kind), id }),
     localImports: kind => request(`imports?kind=${kind}`),
-    startLogin: input => request('logins', input),
+    async startLogin(input) {
+      if (input.kind === 'api' && !input.accountId && !input.apiKey && input.baseUrl === undefined) throw new Error('缺少 Base URL');
+      return request<LoginFlowView>('logins', input);
+    },
     listLogins: () => request('logins'),
     getLogin: async id => {
       try { return await request<LoginFlowView>(login(id)); }
@@ -158,12 +155,15 @@ export function createManageClient(): ManageClient {
     updateLoginRoute: (id, route) => request(`${login(id)}/route`, { route }),
     resolveDuplicate: (id, decision) => request(`${login(id)}/duplicate`, { decision }),
     subscribeLoginEvents: listener => socket.on(message => {
-      const msg = message as typeof message | { t: 'accounts.login'; event: LoginFlowEvent };
-      if (msg.t === 'accounts.login') listener(msg.event);
+      if (message.t === 'accounts.login') listener(message.event);
     }),
+    onReconnect: listener => socket.onReconnect(listener),
     setRoute: (kind, id, route, options) => request(`${account(kind, id)}/route`, { route, ...options }),
     previewRemove: (kind, id) => request(`${account(kind, id)}/removal`),
-    removeAccount: (kind, id) => request(`${account(kind, id)}/remove`, {}),
+    async removeAccount(kind, id) {
+      if (arguments.length > 2) throw new Error('不支持强制移除');
+      await request(`${account(kind, id)}/remove`, {});
+    },
     purge: (kind, id) => request(`${account(kind, id)}/purge`, { confirm: 'purge' }),
     setDisabled: (kind, id, disabled) => request(`${account(kind, id)}/disabled`, { disabled }),
     setLabel: (kind, id, label) => request(`${account(kind, id)}/label`, { label }),
@@ -182,7 +182,10 @@ export function createManageClient(): ManageClient {
     modelMap: (kind, id) => request(`model-map?kind=${kind}&id=${encode(id)}`),
     groupModelMap: tag => request(`model-map?tag=${encode(tag)}`),
     saveGroupModelMap: (tag, models) => request('model-map', { tag, models }),
-    previewApiModels: input => request('api-models', input),
+    async previewApiModels(input) {
+      if (!input.id && !input.apiKey && input.baseUrl === undefined) throw new Error('缺少 Base URL');
+      return request<Awaited<ReturnType<ManageClient['previewApiModels']>>>('api-models', input);
+    },
     async getEnvironment() {
       if (!topology.snapshot().view) await (initialView ?? topology.reload());
       const { view, error } = topology.snapshot();
@@ -228,8 +231,20 @@ export function createManageClient(): ManageClient {
       void initialView.then(() => { if (!signal.aborted) initialView = undefined; });
       const disconnect = topology.connect();
       let timer: ReturnType<typeof setTimeout> | undefined;
+      let previous = accountStore.getSnapshot();
       const unsubscribe = accountStore.subscribe(() => {
-        timer ??= setTimeout(() => { timer = undefined; listener(); }, 100);
+        timer ??= setTimeout(() => {
+          timer = undefined;
+          const next = accountStore.getSnapshot();
+          const old = previous;
+          previous = next;
+          // 采样、运行数和备注的增量已在展示快照中。涉及路由、认证或成员变化仍重读管理视图。
+          const displayOnly = !!old && !!next && old.rows !== next.rows && old.rows.length === next.rows.length
+            && old.removed === next.removed && old.families === next.families && old.displayGroups === next.displayGroups
+            && old.apiGroups === next.apiGroups && old.delegateDefaults === next.delegateDefaults
+            && next.rows.every((row, i) => displayChange(old.rows[i]!, row));
+          listener(undefined, displayOnly);
+        }, 100);
       });
       return () => {
         clearTimeout(timer); lifecycle.abort(); initialView = undefined; unsubscribe(); off(); disconnect(); index.clear(); rows = undefined;

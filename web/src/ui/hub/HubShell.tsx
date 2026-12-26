@@ -2,6 +2,8 @@
 // 数据全由 props 传入；后端（前台 / 调度 / 任务表）接入前 MainApp 不传，界面显示空态。
 // 入口：app/MainApp.tsx 在 mode === 'hub' 时渲染它，替代三栏 AppShell。演示：?dev=fleet-demo。
 import { useCallback, useEffect, useState } from 'react';
+import { Icon } from '../icons/Icon';
+import { IconButton } from '../kit';
 import { HubComposer } from './HubComposer';
 import { HubFlow } from './HubFlow';
 import { ItemsCapsule } from './ItemsCapsule';
@@ -39,11 +41,13 @@ export interface HubShellProps {
   countdownRate?: number;
   /** 从外部打开某个面板；seq 变化时生效 */
   openRequest?: { view: HubView; tab?: TaskTab; seq: number };
+  /** 打开账号、代理节点和虚拟机的统一配置（ui/manage）；不传时不显示入口 */
+  onOpenSettings?: () => void;
 }
 
 export function HubShell({
   showModeSwitch, items = NO_ITEMS, flow = NO_FLOW, workspaces = NO_WORKSPACES,
-  onSend, onReply, onPick, onAction, onOpenSession, countdownRate, openRequest,
+  onSend, onReply, onPick, onAction, onOpenSession, countdownRate, openRequest, onOpenSettings,
 }: HubShellProps) {
   const [view, setView] = useState<HubView>('none');
   const [target, setTarget] = useState<SendTarget>(AUTO);
@@ -60,6 +64,9 @@ export function HubShell({
       <header className="cz-hub__top">
         {showModeSwitch && <ModeSwitch mode="hub" />}
         <span className="cz-hub-grow" />
+        {onOpenSettings && (
+          <IconButton aria-label="管理账号、代理节点和虚拟机" onClick={onOpenSettings}><Icon name="settings" size={16} /></IconButton>
+        )}
         <ItemsCapsule items={items} open={drawer !== 'none'} onClick={() => setView(drawer === 'none' ? 'list' : 'none')} />
       </header>
 

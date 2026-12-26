@@ -24,6 +24,7 @@ const SCENES: { id: MockScene; label: string }[] = [
   { id: 'preparing', label: '正在准备环境' },
   { id: 'node-down', label: '节点不通' },
   { id: 'waiting', label: '等待浏览器授权' },
+  { id: 'login-stopping', label: '正在停止登录' },
   { id: 'waiting-code', label: '设备码与授权码' },
   { id: 'waiting-prompt', label: '交互式选择' },
   { id: 'duplicate', label: '登录遇重复账号' },

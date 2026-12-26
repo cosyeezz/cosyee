@@ -1,4 +1,6 @@
 import { useEffect, useState } from 'react';
+import { DELEGATE_MAX_RUNS_LIMIT } from '@cosyee/shared';
+import { accountFacts } from './accountFacts';
 import type { AccountActionName, AccountDisplayGroup, AccountFamily, AccountKind, ApiModelMap, ManagedAccountView } from '@cosyee/shared';
 import { Button, Dialog, TextField } from '../kit';
 import { DialogError } from '../sidebar/accountDialogParts';
@@ -22,7 +24,7 @@ export function AccountTools({ client, kind, family, account, close, reload }: P
   const [label, setLabel] = useState(row?.label ?? account?.label ?? '');
   const [groupName, setGroupName] = useState('');
   const [apiTag, setApiTag] = useState(tag ?? '');
-  const [max, setMax] = useState(String(row?.maxRuns ?? ''));
+  const [max, setMax] = useState(String(account?.maxRuns ?? ''));
   const [groups, setGroups] = useState<AccountDisplayGroup[]>();
   const [error, setError] = useState('');
   const [message, setMessage] = useState('');
@@ -37,8 +39,8 @@ export function AccountTools({ client, kind, family, account, close, reload }: P
     }, () => { if (active) setError('无法读取展示分组'); });
     return () => { active = false; };
   }, [client, family]);
-  const supports = (name: AccountActionName) => account?.capabilities.actions.some(a => a.name === name &&
-    (!a.places || (account.place && a.places.includes(account.place))));
+  const facts = account && accountFacts(account, row);
+  const supports = (name: AccountActionName) => facts?.actions.some(a => a.name === name);
   const run = async (task: () => Promise<unknown>, finish = true) => {
     if (busy) return;
     setBusy(true); setError(''); setMessage('');
@@ -82,34 +84,40 @@ export function AccountTools({ client, kind, family, account, close, reload }: P
   return <Dialog title={title} dismiss="form" onClose={close}>
     <fieldset className="cz-mg-tools" disabled={busy || !!review}>
       {account ? <>
-        <TextField aria-label="备注" placeholder="备注" value={label} onChange={e => setLabel(e.target.value)} />
-        <Button onClick={() => run(() => client.setLabel(kind, id, label.trim()))}>保存备注</Button>
+        {facts?.canRename && <>
+          <TextField aria-label="备注" placeholder="备注" value={label} onChange={e => setLabel(e.target.value)} />
+          <Button onClick={() => run(() => client.setLabel(kind, id, label.trim()))}>保存备注</Button>
+        </>}
         <Button onClick={() => run(() => client.refresh(kind, id))}>刷新账号</Button>
         {!account.place && account.capabilities.places.map(place => <Button key={place} onClick={() => run(() => client.confirmInitialPlace(kind, id, place))}>
           位置设为{place === 'vm' ? '虚拟机' : '本机'}</Button>)}
-        {account.capabilities.supportsQuota && row && <Button onClick={() => run(() => client.setShown(kind, id, !row.showInQuota))}>
+        {facts?.quota && row && <Button onClick={() => run(() => client.setShown(kind, id, !row.showInQuota))}>
           {row.showInQuota ? '从额度面板隐藏' : '在额度面板显示'}</Button>}
-        <TextField aria-label="并发上限" type="number" min={1} max={64} placeholder="并发上限，留空使用默认值" value={max} onChange={e => setMax(e.target.value)} />
-        <Button disabled={!!max && (!Number.isInteger(+max) || +max < 1 || +max > 64)} onClick={() => run(() => client.setMaxRuns(kind, id, max ? +max : null))}>保存并发上限</Button>
+        <TextField aria-label="并发上限" inputMode="numeric" placeholder="并发上限，留空使用默认值" value={max} onChange={e => setMax(e.target.value)} />
+        <Button disabled={!!max && (!/^\d+$/.test(max) || +max < 1 || +max > DELEGATE_MAX_RUNS_LIMIT)} onClick={() => run(() => client.setMaxRuns(kind, id, max ? +max : null))}>保存并发上限</Button>
         {supports('reset-probe-enabled') && <Button onClick={() => run(() => client.runAction(kind, id, 'reset-probe-enabled', { enabled: !probe }))}>{probe ? '关闭' : '开启'}自动重置探测</Button>}
         {supports('api-tag') && <>
           <TextField aria-label="API 标签" placeholder="API 标签" value={apiTag} onChange={e => setApiTag(e.target.value)} />
           <Button onClick={() => run(() => client.runAction(kind, id, 'api-tag', { tag: apiTag.trim() || null }))}>保存 API 标签</Button>
         </>}
-        {supports('create-main') && <Button onClick={() => run(() => client.runAction(kind, id, 'create-main', label.trim() ? { label: label.trim() } : {}))}>按此备注创建主账号</Button>}
+        {supports('create-main') && <Button onClick={() => setReview({ title: `创建主账号「${label.trim() || id}」？`, apply: async () => {
+          await client.runAction(kind, id, 'create-main', label.trim() ? { label: label.trim() } : {});
+          setMessage('已创建主账号'); reload(); return 'stay';
+        } })}>按此备注创建主账号</Button>}
         {supports('manage-models') && supports('models-view') && <Button onClick={() => setPi(true)}>管理模型</Button>}
         {supports('model-map') && <>
+          {row && ('api' in row || 'modelMap' in row) && (row.api?.followsGroup || row.modelMap?.followsGroup) && <span>跟随分组 · {tag}</span>}
           <Button onClick={() => loadMap()}>账号模型映射</Button>
           {tag && <Button onClick={() => loadMap(tag)}>组模型映射 · {tag}</Button>}
           {map && <>
             <b>{map.tag ? `共享映射 · ${map.tag}` : '账号模型映射'}</b>
             <ModelMapTable value={map.value} options={map.options} fetching={busy} hint={null}
               onChange={value => setMap({ ...map, value })} onFetch={() => run(async () => {
-                const options = supports('api-tag') ? (await client.previewApiModels({ id })).models : (await client.modelMap(kind, id)).models;
+                const options = map.tag ? (await client.groupModelMap(map.tag)).options : supports('api-tag') ? (await client.previewApiModels({ id })).models : (await client.modelMap(kind, id)).models;
                 setMap({ ...map, options });
               }, false)} />
             <Button onClick={() => saveMap(map.value)}>保存映射</Button>
-            <Button onClick={() => saveMap(null)}>清除映射</Button>
+            <Button onClick={() => saveMap(null)}>{map.tag ? '清除映射' : tag ? '跟随分组' : row && 'modelMap' in row && row.modelMap?.autoUpdates ? '恢复自动' : '恢复默认'}</Button>
           </>}
         </>}
         {groups && <label>展示分组 <select value={row?.displayGroupId ?? ''} onChange={e => {
@@ -129,7 +137,10 @@ export function AccountTools({ client, kind, family, account, close, reload }: P
         } })}>清理重复账号</Button>
         <b>已移除账号</b>
         {client.removed().filter(r => r.family === family).map(r => <Button key={r.id} onClick={() => setReview({
-          title: `彻底清理「${r.label || r.id}」？本地数据删除后无法恢复。`, apply: () => client.purge(kind, r.id),
+          title: `彻底清理「${r.label || r.id}」？本地数据删除后无法恢复。`, apply: () => {
+            if (!client.removed().some(now => now.kind === r.kind && now.id === r.id && now.removedAt === r.removedAt)) throw new Error('移除记录已变化，请重新确认');
+            return client.purge(r.kind, r.id);
+          },
         })}>彻底清理 · {r.label || r.id}</Button>)}
       </>}
     </fieldset>

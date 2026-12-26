@@ -1,7 +1,7 @@
 // 管理账号面板里的一行账号（两行布局）：名字 + 套餐 + 标签 / 额度条或说明 / 大号剩余 / 眼睛（在额度面板显示）/ 「⋯」菜单。
 // 行默认展开详情（各窗口额度、到期、主机、备注…），展开时不再显示汇总条和大号剩余，点行收起后才回到汇总；
 // 异常（登录失效 / 需要登录）时第二行只给一个主按钮；已停用整行变淡。
-// 行的数据由 AccountManager 按服务商整理成 RowModel，这里只负责展示和交互。
+// 行的数据由 AccountsPage 按服务商整理成 RowModel，这里只负责展示和交互。
 import { useEffect, useRef, useState, type CSSProperties, type KeyboardEvent, type MouseEvent, type ReactNode } from 'react';
 import { Icon, type IconName } from '../icons/Icon';
 import { Badge } from '../kit/Badge';
@@ -21,10 +21,9 @@ import {
 import { IconButton } from '../kit/IconButton';
 import type { QuotaRemainTone } from '@cosyee/shared';
 import { planChip } from './accountParts';
-import { useDismiss } from './useDismiss';
 
 /** ⋯ 菜单里的一项 */
-export interface RowAct {
+interface RowAct {
   key: string;
   label: string;
   icon?: IconName;
@@ -51,7 +50,7 @@ export type RowSummary =
   | { kind: 'fail' }
   | { kind: 'none' };
 
-export interface RowBadge {
+interface RowBadge {
   text: string;
   tone?: 'danger' | 'delegate';
   title?: string;
@@ -88,9 +87,13 @@ export interface RowModel {
   editing?: ReactNode;
   /** 类型标签（API 分组用） */
   tag?: string | null;
+  /** 名字旁的网络标签（统一配置页用） */
+  route?: ReactNode;
+  /** 行下方的附加内容，不随详情收起（统一配置页的线路图） */
+  below?: ReactNode;
 }
 
-export const NO_QUOTA_TITLE = '这个账号没有额度数据，不能在额度面板显示';
+const NO_QUOTA_TITLE = '这个账号没有额度数据，不能在额度面板显示';
 
 function Big({ s }: { s: RowSummary }) {
   if (s.kind === 'pct') {
@@ -114,7 +117,7 @@ function Meter({ s }: { s: RowSummary }) {
   return null;
 }
 
-/** 移除确认的占用状态（由 AccountManager 查询 /api/account-usage 后传入） */
+/** 移除确认的占用状态（由统一管理页预检后传入） */
 export interface RemoveUsageState {
   loading: boolean;
   /** 格式化后的占用说明条；空数组表示无占用 */
@@ -341,6 +344,7 @@ export function AccountRow({ model: m, open, onToggle, removing, removeUsage, on
               {planText && <span className="cz-am-plan" title={m.plan ?? undefined}>{planText}</span>}
               {m.active && <Badge variant="accent">当前</Badge>}
               {m.tag && <Badge title="类型：用于账号分组和共享模型映射">{m.tag}</Badge>}
+              {m.route}
               {m.badges.filter((b) => !m.disabled || b.tone === 'danger').map((b) => (
                 <Badge key={b.text} variant={b.tone === 'delegate' ? 'accent' : b.tone === 'danger' ? 'danger' : 'neutral'} data-tone={b.tone} title={b.title}>{b.text}</Badge>
               ))}
@@ -391,7 +395,7 @@ export function AccountRow({ model: m, open, onToggle, removing, removeUsage, on
           {m.detail}
         </div>
       )}
+      {m.below}
     </div>
   );
 }
-

@@ -12,9 +12,11 @@ import type {
   Route,
   StartLoginInput,
 } from '@cosyee/shared';
+import type { PiLoginMethod } from '@cosyee/shared';
+import { KIND_UI } from './kindUi';
+import { isRemoteHost } from '../../core/api';
 import type { ManageClient } from './client';
-import { openInPanel } from '../browser/links';
-import { copyText } from '../../core/browser';
+import { LoginLinkActions } from '../sidebar/LoginLinkActions';
 import { Icon } from '../icons/Icon';
 import { Button, Dialog, SegmentedControl, Select, TextField, type DialogHandle } from '../kit';
 import { DeviceCodeBlock, DialogError, KEEP_FORM, LoginLead } from '../sidebar/accountDialogParts';
@@ -22,14 +24,15 @@ import { RouteMenu } from './RouteMenu';
 import {
   isFlowActive,
   kindTitle,
+  nextChoiceIndex,
   methodsForPlace,
   parseProgressRatio,
   placeLabel,
+  KINDS,
   routeLabel,
 } from './logic';
 import type { ManageEnvironment, RenderLoginView } from './types';
 
-const COPIED_MS = 1500;
 // 分段控件把空字符串视为取消选中，不会触发切回原设置的回调。
 const KEEP_AUTH = 'keep-original';
 
@@ -40,6 +43,7 @@ export interface LoginDraft {
   accountId?: string;
   accountTitle?: string;
   authType?: ApiAuthType;
+  pi?: { method: PiLoginMethod; provider: string };
 }
 
 function Progress({ value, label }: { value?: number; label: string }) {
@@ -60,43 +64,6 @@ function Progress({ value, label }: { value?: number; label: string }) {
         />
       </div>
       {pct != null && <span>{pct}%</span>}
-    </div>
-  );
-}
-
-/** 登录链接操作块（纯内存持有 url，不外泄到日志或本地存储） */
-function MemoryLoginLink({ url, profile }: { url: string; profile?: string }) {
-  const [failed, setFailed] = useState(false);
-  const [copied, setCopied] = useState(false);
-  const timerRef = useRef<number | undefined>(undefined);
-  useEffect(() => () => window.clearTimeout(timerRef.current), []);
-
-  const onCopy = async () => {
-    if (!(await copyText(url))) return;
-    setCopied(true);
-    window.clearTimeout(timerRef.current);
-    timerRef.current = window.setTimeout(() => setCopied(false), COPIED_MS);
-  };
-
-  return (
-    <div className="cz-mg-step">
-      <div className="cz-mg-step__head">登录链接</div>
-      <div className="cz-mg-link__btns">
-        {profile ? <Button variant="primary" onClick={() => setFailed(!openInPanel(url, profile))}>打开登录页</Button> : <Button asChild variant="primary">
-          <a className="cz-mg-link__open" href={url} target="_blank" rel="noreferrer noopener">
-            <Icon name="open-external" size={14} />
-            <span>打开登录页</span>
-          </a>
-        </Button>}
-        {failed && <DialogError>无法打开内置浏览器</DialogError>}
-        <Button onClick={() => void onCopy()}>
-          <Icon name={copied ? 'check' : 'copy'} size={14} />
-          <span>{copied ? '已复制' : '复制链接'}</span>
-        </Button>
-      </div>
-      <div className="cz-mg-link__url" title="登录地址仅保存在本次窗口内存中">
-        {url}
-      </div>
     </div>
   );
 }
@@ -327,9 +294,11 @@ function buildStartInput(
   return input;
 }
 
+const isLocalImport = (id?: string) => ['kiroIde', 'kiroCli', 'importLocal'].includes(id ?? '');
+
 /** 启动前配置弹窗：选择登录方式 + 填写服务端声明的 fields */
 function DraftLoginDialog({
-  client, draft,
+  client, draft, switchKind,
   capabilities,
   env,
   busy,
@@ -339,6 +308,7 @@ function DraftLoginDialog({
 }: {
   client?: ManageClient;
   draft: LoginDraft;
+  switchKind?: (kind: AccountKind) => void;
   capabilities?: AccountCapabilities;
   env: ManageEnvironment;
   busy: boolean;
@@ -346,34 +316,51 @@ function DraftLoginDialog({
   onStart: (draftId: number, input: StartLoginInput, secrets: readonly string[]) => Promise<void>;
   onClose: () => void;
 }) {
+  const { reloginProviders, remoteLogin } = KIND_UI[draft.kind];
+  const missingProvider = !!reloginProviders && !!draft.accountId && !draft.pi;
   const methods = useMemo(
-    () => methodsForPlace(capabilities, draft.route.place),
-    [capabilities, draft.route.place],
+    () => missingProvider ? [] : methodsForPlace(capabilities, draft.route.place).filter(m => !draft.pi || m.id === draft.pi.method),
+    [capabilities, draft.route.place, draft.pi, missingProvider],
   );
-  const [methodId, setMethodId] = useState<string>(() => methods[0]?.id ?? '');
+  const remote = remoteLogin && isRemoteHost() ? remoteLogin : undefined;
+  const [methodId, setMethodId] = useState<string>(() =>
+    methods.find(m => m.id === remote?.preferred)?.id ?? methods[0]?.id ?? '');
   const [values, setValues] = useState<Record<string, string>>({});
   const formId = `cz-mg-draft-${draft.kind}`;
 
   const currentMethod = methods.find((m) => m.id === methodId) ?? methods[0];
   const [imports, setImports] = useState<Awaited<ReturnType<ManageClient['localImports']>>>([]);
   const [importError, setImportError] = useState('');
+  const [importAttempt, setImportAttempt] = useState(0);
+  const checkImports = draft.route.place === 'host' && methods.some(m => isLocalImport(m.id));
   // 记下预览用的那份表单值，改了任何一项旧结果就不再显示。
   const [preview, setPreview] = useState<{ values: typeof values; text: string }>();
   const [fetching, setFetching] = useState(false);
   useEffect(() => {
     let active = true;
-    if (draft.route.place === 'host') void client?.localImports(draft.kind).then(list => {
-      if (active) setImports(list);
+    if (checkImports) void client?.localImports(draft.kind).then(list => {
+      if (!active) return;
+      if (!Array.isArray(list) || list.some(item => !item || typeof item.method !== 'string' || typeof item.available !== 'boolean' || typeof item.added !== 'boolean')) {
+        setImportError('无法检查本机可导入的账号');
+      } else setImports(list);
     }, () => { if (active) setImportError('无法检查本机可导入的账号'); });
     return () => { active = false; };
-  }, [client, draft.kind, draft.route.place]);
+  }, [client, draft.kind, checkImports, importAttempt]);
   const local = imports.find(item => item.method === currentMethod?.id);
   const disabledReason = currentMethod?.disabledReason?.[draft.accountId ? 'relogin' : 'add']
-    ?? (local && (!local.available || (local.added && !draft.accountId)) ? local.reason || (local.added ? '已经导入此账号' : '本机没有可导入的账号') : undefined);
+    ?? (local && (!local.available || (local.added && !draft.accountId)) ? local.reason || (local.added ? '已经导入此账号' : '本机没有可导入的账号') : undefined)
+    ?? (draft.route.place === 'host' && !local && isLocalImport(currentMethod?.id)
+      ? importError || '尚未确认本机可导入的账号' : undefined);
   const fields = useMemo(
     () => (currentMethod?.fields ?? []).filter((f) => !(draft.accountId && f.name === 'label')
-      && (!f.places || f.places.includes(draft.route.place))),
-    [currentMethod, draft.accountId, draft.route.place],
+      && (!f.places || f.places.includes(draft.route.place))).map((f): AccountLoginFieldSpec => {
+        if (!reloginProviders || f.name !== 'provider' || (currentMethod?.id !== 'oauth' && currentMethod?.id !== 'apiKey')) return f;
+        const oauth = currentMethod.id === 'oauth';
+        const options = reloginProviders.filter(p => (oauth ? p.oauth : p.apiKey) && (!draft.pi || p.id === draft.pi.provider))
+          .map(p => ({ value: p.id, label: oauth ? `${p.name} · ${p.oauth}` : p.name }));
+        return { ...f, type: 'select', options, defaultValue: options[0]?.value };
+      }),
+    [currentMethod, draft.accountId, draft.route.place, reloginProviders, draft.pi],
   );
   // 只有声明接口认证方式的表单支持复用原密钥，其他密钥登录仍按原声明校验。
   const canPreview = supportsApiPreview(fields);
@@ -412,7 +399,7 @@ function DraftLoginDialog({
     setValues((prev) => {
       const next = { ...prev };
       for (const f of currentMethod?.fields ?? []) {
-        if (f.type === 'secret') delete next[f.name];
+        if (f.type === 'secret' || f.name === 'provider') delete next[f.name];
       }
       return next;
     });
@@ -428,7 +415,8 @@ function DraftLoginDialog({
 
   const canSubmit = !busy && !needsNewKey
     && !!currentMethod && !disabledReason
-    && visibleFields.every((f) => !f.required || (values[f.name] ?? '').trim() !== '');
+    && visibleFields.every((f) => (!f.required || (values[f.name] ?? '').trim() !== '')
+      && (!reloginProviders || f.name !== 'provider' || !f.options || f.options.some(option => option.value === values[f.name])));
 
   const handleSubmit = (e: FormEvent) => {
     e.preventDefault();
@@ -455,13 +443,13 @@ function DraftLoginDialog({
 
   const renderField = (spec: AccountLoginFieldSpec, idx: number) => (
     <div key={`${currentMethod?.id}-${spec.name}`}>
-      <DynamicField
+      {draft.pi && spec.name === 'provider' ? <p>服务商：{spec.options?.[0]?.label ?? '原服务商不可用'}</p> : <DynamicField
         spec={editingApi && spec.name === 'baseUrl' && values.baseUrl === '' ? { ...spec, placeholder: '官方地址' } : spec}
         value={values[spec.name] ?? ''}
         busy={busy}
         autoFocus={!spec.advanced && idx === 0}
         onChange={(next) => setValues((prev) => ({ ...prev, [spec.name]: next }))}
-      />
+      />}
       {editingApi && spec.name === 'baseUrl' && (
         <>
           {values.baseUrl !== '' && <Button type="button" disabled={busy} onClick={() => setValues(prev => ({ ...prev, baseUrl: '' }))}>改用官方地址</Button>}
@@ -504,10 +492,15 @@ function DraftLoginDialog({
         </>
       )}
     >
+      {switchKind && <label className="ui-field">
+        <span>账号类型</span>
+        <Select aria-label="账号类型" value={draft.kind} disabled={busy} onValueChange={switchKind}
+          options={KINDS.map(k => ({ value: k.kind, label: k.title }))} />
+      </label>}
       <p className="cz-mg-login__route">{routeLabel(draft.route, env.nodes)}</p>
       {!currentMethod ? (
         <DialogError>
-          {capabilities?.places.includes(draft.route.place)
+          {missingProvider ? '无法确认原登录方式，请刷新后重试' : capabilities?.places.includes(draft.route.place)
             ? '当前运行位置没有可用的登录方式。'
             : (capabilities?.vmUnavailableReason ?? '此类账号暂时不支持在该位置登录。')}
         </DialogError>
@@ -527,6 +520,15 @@ function DraftLoginDialog({
                       aria-checked={selected}
                       className={`cz-mg-method${selected ? ' is-on' : ''}`}
                       disabled={busy}
+                      tabIndex={selected ? 0 : -1}
+                      onKeyDown={e => {
+                        if (!e.key.startsWith('Arrow')) return;
+                        const next = nextChoiceIndex(e.key, methods.indexOf(m), methods.length);
+                        if (next === undefined) return;
+                        e.preventDefault();
+                        switchMethod(methods[next]!.id);
+                        e.currentTarget.parentElement?.querySelectorAll('button')[next]?.focus();
+                      }}
                       onClick={() => switchMethod(m.id)}
                     >
                       <span>{m.label}</span>
@@ -536,8 +538,15 @@ function DraftLoginDialog({
               </div>
             </div>
           )}
+          {draft.pi && <p>登录方式：{currentMethod.label}（重新登录时不可更改）</p>}
+          {remote && currentMethod.id === remote.warnOn && <p>{remote.warning}</p>}
+          {local && <p>仅导入本机登录信息，不会自动同步后续变更。</p>}
           {currentMethod.description && <p>{currentMethod.description}</p>}
           {disabledReason && <DialogError>{disabledReason}</DialogError>}
+          {importError && disabledReason === importError && <Button type="button" onClick={() => {
+            setImportError('');
+            setImportAttempt(n => n + 1);
+          }}>重新检查本机导入</Button>}
           {canPreview && draft.route.place === 'vm' && <p className="cz-mg-note">虚拟机账号不支持预览模型</p>}
           {client && canPreview && draft.route.place === 'host' && (
             <Button type="button" disabled={busy || fetching || needsNewKey || (!editingApi && !values.apiKey?.trim())} onClick={async () => {
@@ -583,6 +592,7 @@ export interface LoginDialogProps {
   loading?: boolean;
   /** 尚未开始的表单草稿 */
   draft?: LoginDraft | null;
+  switchKind?: (kind: AccountKind) => void;
   capabilities?: AccountCapabilities;
   env: ManageEnvironment;
   /** 原账号标题（重登或换位置时用于标题显示） */
@@ -604,11 +614,24 @@ export interface LoginDialogProps {
   onUpdateRoute: (flowId: string, route: Route) => Promise<void>;
   onResolveDuplicate: (flowId: string, decision: 'use-new' | 'discard') => Promise<void>;
   /** 关窗不结束进行中流程 */
+  onSetDefault?: () => void;
   onHide: () => void;
   /** 主动取消/放弃流程 */
   onCancel: (flowId: string) => Promise<void>;
   /** 节点不通时去代理节点页添加，回来继续这次登录 */
   onAddNode: () => void;
+}
+
+function LoginBalance({ client, kind, id }: { client?: ManageClient; kind: AccountKind; id: string }) {
+  const row = client?.getAccountDisplayMeta?.(kind, id)?.row;
+  if (!row || !('kiro' in row) || !row.kiro || !row.quota) return null;
+  const info = row.quota.value?.info;
+  const balance = info && 'limit' in info ? info : null;
+  return <>
+    <span>{balance?.subscription ?? row.plan}</span>
+    {balance && balance.limit > 0 && <span>已用 {balance.used} / {balance.limit}</span>}
+    {row.quota.status === 'failed' && <span>额度读取失败</span>}
+  </>;
 }
 
 export function LoginDialog(props: LoginDialogProps) {
@@ -633,7 +656,7 @@ export function LoginDialog(props: LoginDialogProps) {
     onRetry,
     onUpdateRoute,
     onResolveDuplicate,
-    onHide,
+    onHide, onSetDefault,
     onCancel,
     onAddNode,
   } = props;
@@ -686,6 +709,7 @@ export function LoginDialog(props: LoginDialogProps) {
       <DraftLoginDialog
         client={props.client}
         draft={draft}
+        switchKind={props.switchKind}
         capabilities={capabilities}
         env={env}
         busy={busy}
@@ -710,6 +734,16 @@ export function LoginDialog(props: LoginDialogProps) {
 
   let body: ReactNode;
   let foot: ((d: DialogHandle) => ReactNode) | undefined;
+
+  if (flow.stopping) {
+    return (
+      <Dialog title={title} size="lg" dismiss="outside" onClose={onHide} className="cz-mg-login"
+        footer={(d: DialogHandle) => <Button onClick={d.close}>关闭</Button>}>
+        <LoginLead>正在停止登录…</LoginLead>
+        <Progress label="停止登录进度" />
+      </Dialog>
+    );
+  }
 
   switch (flow.status) {
     case 'need-vm':
@@ -848,7 +882,7 @@ export function LoginDialog(props: LoginDialogProps) {
           <LoginLead>{w?.progress ?? '请按下方提示完成登录'}</LoginLead>
           {customView && <div className="cz-mg-login__view">{customView}</div>}
           {w?.userCode && <DeviceCodeBlock code={w.userCode} />}
-          {w?.url && /^https?:\/\//i.test(w.url) && <MemoryLoginLink url={w.url} profile={w.openIn === null ? undefined : w.openIn.profile} />}
+          {w?.url && /^https?:\/\//i.test(w.url) && <LoginLinkActions url={w.url} profile={w.openIn === null ? undefined : w.openIn.profile} />}
           {w?.prompt && (
             <PromptBlock
               prompt={w.prompt}
@@ -928,6 +962,7 @@ export function LoginDialog(props: LoginDialogProps) {
                 ? '已迁移到新位置'
                 : '已添加到账号列表'}
           </span>
+          {KIND_UI[flow.kind].showLoginBalance && flow.accountId && <LoginBalance kind={flow.kind} client={props.client} id={flow.accountId} />}
           {flow.warning && (
             <div className="cz-mg-warning" role="note">
               <Icon name="alert" size={14} />
@@ -937,9 +972,10 @@ export function LoginDialog(props: LoginDialogProps) {
         </div>
       );
       foot = (d) => (
-        <Button variant="primary" data-autofocus onClick={d.close}>
-          完成
-        </Button>
+        <>
+          {onSetDefault && <Button onClick={() => d.leave(onSetDefault)}>设为默认账号</Button>}
+          <Button variant="primary" data-autofocus onClick={d.close}>完成</Button>
+        </>
       );
       break;
 

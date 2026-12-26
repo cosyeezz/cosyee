@@ -265,6 +265,7 @@ export function createAccountStore(fetchSnapshot: () => Promise<AccountSnapshot>
   }
 
   return {
+    getGeneration: () => generation,
     getSnapshot,
     subscribe(listener: () => void) {
       listeners.add(listener);

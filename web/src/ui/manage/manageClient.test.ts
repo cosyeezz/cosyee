@@ -6,10 +6,11 @@ import { accountStore } from '../../core/accounts';
 import { socket } from '../../core/api';
 import type { ManageClient } from './client';
 
-vi.mock('../../core/accounts', () => ({
+vi.mock('../../core/accounts', async importOriginal => ({
+  ...await importOriginal<typeof import('../../core/accounts')>(),
   refreshAccount: vi.fn(),
-  accountStore: { getSnapshot: vi.fn(() => ({ revision: 1, rows: [], removed: [] })), ensure: vi.fn(),
-    subscribe: () => () => {}, apply: vi.fn(), reconnect: vi.fn() },
+  accountStore: { getGeneration: () => 0, getSnapshot: vi.fn(() => ({ revision: 1, rows: [], removed: [] })), ensure: vi.fn(),
+    subscribe: vi.fn(() => () => {}), apply: vi.fn(), reconnect: vi.fn() },
 }));
 vi.mock('../../core/api', () => ({ socket: { on: vi.fn(() => () => {}), onReconnect: () => () => {} },
   api: { vmPolicy: vi.fn(), saveVmPolicy: vi.fn() },
@@ -62,6 +63,41 @@ it.each(requests)('%s 请求及结构化错误', async (path, call, body, identi
   expect(new Headers(fetcher.mock.calls[1]![1]?.headers).get('x-cosyee-ui-client')).toBe(id);
   expect(JSON.stringify(localStorage)).not.toContain('demo-private');
 });
+it.each([true, false])('快照改名后重新计算标题与备注，有邮箱：%s', hasEmail => {
+  const client = createManageClient();
+  const row = { family: 'codex', id: 'one', email: hasEmail ? '登录身份' : null, label: '旧备注', unifiedQuota: { windows: [] } };
+  const read = vi.spyOn(accountStore, 'getSnapshot').mockReturnValue({ rows: [row] } as never);
+  try {
+    const meta = () => client.getAccountDisplayMeta!('codex', row.id);
+    expect(meta()).toMatchObject({ title: row.email ?? '旧备注', note: hasEmail ? '旧备注' : undefined });
+    read.mockReturnValue({ rows: [{ ...row, label: '新备注' }] } as never);
+    expect(meta()).toMatchObject({ title: row.email ?? '新备注', note: hasEmail ? '新备注' : undefined });
+  } finally { read.mockRestore(); }
+});
+
+it('真实订阅合并展示增量；认证变化与全量替换仍通知管理视图重读', async () => {
+  const c = createManageClient();
+  const listener = vi.fn();
+  const row = { family: 'codex', id: 'one', label: '旧', login: { status: 'loggedIn' } };
+  let snapshot = { rows: [row], families: {}, removed: [], displayGroups: [] };
+  const read = vi.spyOn(accountStore, 'getSnapshot').mockImplementation(() => snapshot as never);
+  vi.spyOn(c.topology!, 'connect').mockReturnValue(() => {});
+  vi.useFakeTimers();
+  const off = c.subscribeState(listener);
+  try {
+    const update = vi.mocked(accountStore.subscribe).mock.calls.at(-1)![0];
+    snapshot = { ...snapshot, rows: [{ ...row, login: { ...row.login }, label: '新' }] };
+    update(); update();
+    await vi.advanceTimersByTimeAsync(100);
+    expect(listener.mock.calls).toEqual([[undefined, true]]);
+    snapshot = { ...snapshot, rows: [{ ...row, login: { status: 'loggedOut' } }] };
+    update(); await vi.advanceTimersByTimeAsync(100);
+    expect(listener).toHaveBeenLastCalledWith(undefined, false);
+    snapshot = { ...snapshot, families: {}, rows: [...snapshot.rows] };
+    update(); await vi.advanceTimersByTimeAsync(100);
+    expect(listener.mock.calls[2]).toEqual([undefined, false]);
+  } finally { off(); read.mockRestore(); vi.useRealTimers(); }
+});
 it('登录不存在返回 null，非发起者取消只返回状态', async () => {
   const c = createManageClient();
   fetcher.mockResolvedValueOnce(reply({}, 404)).mockResolvedValueOnce(reply({ status: 'failed' }));
@@ -76,8 +112,9 @@ it('登录接回、其他界面拒绝及广播', async () => {
   await expect(c.getLogin('l')).rejects.toMatchObject({ code: 'login-owned-elsewhere' });
   const receive = vi.fn();
   const off = c.subscribeLoginEvents(receive);
-  const event = { flowId: 'l' };
-  vi.mocked(socket.on).mock.calls[0]![0]({ t: 'accounts.login', event } as never);
+  const event = { flowId: 'l', kind: 'api', family: 'claude', route, mode: 'add', status: 'waiting', accountId: null,
+    stopping: false, hasWaitingPrompt: false, hasDuplicate: false, updatedAt: 1 } as const;
+  vi.mocked(socket.on).mock.calls[0]![0]({ t: 'accounts.login', event });
   expect(receive).toHaveBeenCalledWith(event); off();
 });
 it('写回执交付账号缓存，缺帧触发补读', async () => {

@@ -98,11 +98,11 @@ describe('ExternalLink 右键菜单', () => {
 
 describe('LoginLinkActions', () => {
   it('虚拟机登录只给一个按钮，用登录身份在内置浏览器里打开', async () => {
-    const url = 'http://127.0.0.1:17878/api/accounts/login/ab12/open?profile=login-agy-g1';
+    const url = 'http://127.0.0.1:17878/mock/authorize?profile=login-agy-g1';
     const opened = vi.fn((e: Event) => e.preventDefault());
     window.addEventListener(BROWSER_OPEN_EVENT, opened);
     try {
-      render(<LoginLinkActions url={url} />);
+      render(<LoginLinkActions url={url} profile="login-agy-g1" />);
       const buttons = Array.from(host!.querySelectorAll('button'));
       expect(buttons.map((b) => b.textContent)).toEqual(['在虚拟机浏览器里打开']);
       expect(host!.textContent).not.toContain(url);
@@ -112,7 +112,7 @@ describe('LoginLinkActions', () => {
   });
 
   it('虚拟机登录没有内置浏览器时提示重试', async () => {
-    render(<LoginLinkActions url="http://127.0.0.1/api/accounts/login/ab12/open?profile=login-kiro-k1" />);
+    render(<LoginLinkActions profile="login-kiro-k1" url="http://127.0.0.1/mock/authorize?profile=login-kiro-k1" />);
     await act(async () => host!.querySelector('button')!.click());
     expect(host!.querySelector('[role=alert]')?.textContent).toContain('内置浏览器暂不可用');
   });

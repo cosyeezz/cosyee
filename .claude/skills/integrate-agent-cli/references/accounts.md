@@ -167,7 +167,7 @@
   - 卡片操作：没登录时显示「重新登录」，否则显示「切换」；另有「改名」、「用量」（打开 LedgerPanel）、「移除」（二次确认；`running > 0` 时禁用，并说明原因）。
 - **`AccountMenu.tsx`**：左下角弹层的「仅展示」分组，只展示 `installed && loggedIn === true` 的账号（`DisplayRow` + `PlanChip` + `QuotaBrief` + 悬停卡片）。
 - **额度展示**：复用 `AccountQuota.tsx` 里的 `QuotaWindow`、`QuotaBrief`、`QuotaLines`、`nearestWindow`；新写一个 `<id>Windows(quota)` 做转换。
-- 对应的 dev mock 也要补：`dev/account-mock-data.ts`、`dev/account.tsx`。
+- 对应的 dev mock 也要补：`dev/accountSnapshotMock.ts`、`dev/manage/mock.ts`、`dev/manage.tsx`。
 
 ## 9. 必须有的测试（`server/src/<id>Accounts.test.ts`）
 

@@ -2,8 +2,8 @@
 import type {
   CapabilityActivity, CapabilityEdit, CapabilityMatches, CapabilityOverview, CapabilityQuery, CapabilitySettingsInput,
   DecisionEndpoint, DecisionRegistryView, SharedSkillSelection, SkillScanRow, SkillSyncSelection, SkillSyncResult,
-  AccountTestResult, AccountUsage, ResetProbeStatus, AgyAccountList, AgyResetProbeStatus, AgyTestResult, HandoffChoice, HandoffPrefs, BrowserCard, BrowserHistoryItem, BrowserMarks, CodeBuddyAccountList, CodeBuddyLoginMethod, DshAccountList, DshLoginMethod, DelegateAccountGroup, AccountFamily, DelegateBackendId, BrowserHover, BrowserPickResult, BrowserProfileStatus, BrowserProfileTabs, BrowserStatus, CodexAccountList, CodexLoginMethod, PiAccountList, PiLoginMethod, DelegateModelList, Account, AccountDedupeResult, AccountList, AccountLogin, ApiAuthType, ApiModelListing, ApiModelMap, Bootstrap, CliModelList, BrowseDir, ComponentId, ComponentList, ComponentStatus, ClientMsg, ContextUsage, DeletedSession, Effort, ExecResult, ExecStreamMsg, FilePreview, KiroBalance, KiroLoginMethod, KiroLoginStatus, KiroStatus, ModelMapOptions, LedgerBackend, LedgerSummary, LedgerSummaryRange, LedgerWindowDetail, LedgerWindowKind, LedgerWindowList, PickedItem, PreviewInfo, PriceTable, ReplyMap, ServerMsg, SessionConfig, SessionDetail, SessionSummary, SessionUsage, SessionActivity as SessionActivitySummary, SkillContent, SkillDetail, SkillMode, SkillSaveResult, SpeechKind, SpeechSettingsPatch, SpeechSettingsView, SpeechStatus, SpeechTestOptions, SpeechTestResult, SpeechUsageKind, SpeechUsageView, SubagentAgentPromptResponse, SubagentConfig, SubagentState, ToolProfileApply, ToolProfilePatch, TtsPrepared, SubagentCost, ToolStats, RecentCalls, UsageInfo, VideoSettings, VideoStatus, Workspace,
-  AccountDisplayGroupRequest, AccountMutationResult, AccountPurgeRequest, AccountRefreshRequest, AccountSnapshot,
+  HandoffChoice, HandoffPrefs, BrowserCard, BrowserHistoryItem, BrowserMarks, DelegateBackendId, BrowserHover, BrowserPickResult, BrowserProfileStatus, BrowserProfileTabs, BrowserStatus, DelegateModelList, Bootstrap, CliModelList, BrowseDir, ComponentId, ComponentList, ComponentStatus, ClientMsg, ContextUsage, DeletedSession, ExecResult, ExecStreamMsg, FilePreview, LedgerBackend, LedgerSummary, LedgerSummaryRange, LedgerWindowDetail, LedgerWindowKind, LedgerWindowList, PickedItem, PreviewInfo, PriceTable, ReplyMap, ServerMsg, SessionConfig, SessionDetail, SessionSummary, SessionUsage, SessionActivity as SessionActivitySummary, SkillContent, SkillDetail, SkillMode, SkillSaveResult, SpeechKind, SpeechSettingsPatch, SpeechSettingsView, SpeechStatus, SpeechTestOptions, SpeechTestResult, SpeechUsageKind, SpeechUsageView, SubagentAgentPromptResponse, SubagentConfig, SubagentState, ToolProfileApply, ToolProfilePatch, TtsPrepared, SubagentCost, ToolStats, RecentCalls, UsageInfo, VideoSettings, VideoStatus, Workspace,
+  AccountMutationResult, AccountRefreshRequest, AccountSnapshot,
   EvolveApplyInput, EvolveChange, EvolveGrowthOverview, EvolveIssue, EvolveIssueList, EvolveListResult, EvolveMemoryView, EvolveMetrics, EvolveReportInput, EvolveSkillRow, IssueLayer, IssueStatus, MonitorStats, NetworkFixPrompt, NetworkStatus, ProxyKernelKind, ProxyKernelView, ProxyMonitorView, ProxyRulesView, ProxySelfCheckResult, ProxySettings, ProxyStatus, SessionUsageByAccount,
   SkillOptSessionRef, SkillOptView, SkillStageActionInput, SkillStageStartInput, SkillConflictJob, SkillUpstreamInfo,
   TailnetAuthKey, TailnetAuthKeyInput, TailnetCredInfo, TailnetCredInput, TailnetDeviceList, TailnetOpResult, TailnetOverview, TailnetPruneResult, TransferRecord, TransferState, TransferTarget, AndroidRenameRequest, AndroidMirror, AndroidRemoteAvds, AndroidRemoteList, AndroidState, RemoteAction, RemoteCheck, RemoteCredentialInput, RemoteHostSessions, RemoteOutgoing, RemoteResult,
@@ -122,13 +122,6 @@ export function checkVaultLock(error: ApiError, sent: string) {
   }
 }
 
-// 账号缓存向传输层注册回执处理器，避免 api 反向依赖 React / accounts。换用户后旧请求不能交给新处理器。
-type AccountReplyHandler = (result: AccountMutationResult | null) => void;
-let accountReply: AccountReplyHandler | undefined;
-export function setAccountReplyHandler(handler: AccountReplyHandler) {
-  accountReply = handler;
-}
-
 // 仅 /api/bootstrap 与 /api/accounts/snapshot 的 403 是授权/来源拒绝。
 // 请求出发时的代次与回包时的代次相同才算当前失败；旧请求迟到不能清掉新身份的缓存。
 type AuthRejectedHandler = () => void;
@@ -138,22 +131,12 @@ let authBlocked = false;
 export function setAuthRejectedHandler(handler: AuthRejectedHandler | undefined) {
   authRejectedHandler = handler;
 }
+let accountGeneration = 0;
 export function advanceAuthEpoch() {
+  accountGeneration++;
   authEpoch++;
 }
 const authEndpoint = (url: string) => url === '/api/bootstrap' || url === '/api/accounts/snapshot';
-const accountFeatureRequest = (url: string) =>
-  /^\/api\/(?:account(?:[/?]|$)|account-usage\?|handoff-prefs(?:[/?]|$)|delegate\/models(?:\?|$)|kiro\/login(?:\/|$)|(?:models|engines)(?:\?|$)|(?:(?:agy|codex|codebuddy|dsh|pi)-)?accounts(?:[/?]|$))/.test(url);
-
-// 编辑可省略地址，由服务端复用原值；显式空串表示官方地址，不能用快照的 origin 补全。
-type ApiEndpoint = { place?: 'host' | 'vm'; authType: ApiAuthType; apiKey?: string } & (
-  | { id: string | undefined; baseUrl?: string }
-  | { id?: string; baseUrl: string }
-);
-
-// 只给旧管理写路由加参数；新协议、登录进度 GET、模型发现和会话运行接口保持原样。
-const legacyAccountWrite = /^\/api\/(?:accounts\/(?!api\/models$|refresh$|display-group$|purge$).+|(?:agy|codex|codebuddy|dsh)-accounts\/.+|pi-accounts\/(?!models$).+|kiro\/login(?:\/[^/]+\/cancel)?|account-place|account-disabled|quota-panel-account|account-max-runs|delegate-default-account)$/;
-
 async function req<T>(
   method: 'GET' | 'POST' | 'PUT' | 'PATCH' | 'DELETE',
   url: string,
@@ -173,22 +156,14 @@ async function req<T>(
   if (token && (sensitive || /^\/api\/(?:2fa|vault|mail|browser\/(?:keep-login|profile-tabs))(?:[/?]|$)/.test(url))) {
     headers['x-cosyee-vault-unlock'] = token;
   }
-  const wrapped = method === 'POST' && legacyAccountWrite.test(url);
-  const accountRequest = wrapped || /^\/api\/(?:(?:(?:agy|codex|codebuddy|dsh|pi)-)?accounts(?:[/?]|$)|account-usage\?|kiro\/login\/|(?:models|engines)(?:\?|$))/.test(url);
-  const scoped = accountRequest || url === '/api/handoff-prefs' || /^\/api\/delegate\/models(?:\?|$)/.test(url);
-  const reply = accountReply;
+  const accountRequest = /^\/api\/(?:accounts\/|(?:models|engines)(?:\?|$))/.test(url);
+  const scoped = accountRequest || /^\/api\/(?:handoff-prefs(?:[/?]|$)|delegate\/models(?:\?|$))/.test(url);
+  const generation = accountGeneration;
   const authEpochAtRequest = authEpoch;
-  if (authBlocked && (wrapped || accountFeatureRequest(url))) throw new ApiError('授权已失效，请重新授权', 403, {});
-  if (url === '/api/accounts/api' || url === '/api/accounts/api/models') {
-    const input = body as ApiEndpoint;
-    if (!input.id && typeof input.baseUrl !== 'string') throw new Error('请提供 Base URL');
-  }
-  if (wrapped && url.endsWith('/remove') && (body as { force?: boolean })?.force) {
-    throw new Error('不支持强制移除账号');
-  }
+  if (authBlocked && scoped) throw new ApiError('授权已失效，请重新授权', 403, {});
   let res: Response;
   try {
-    res = await fetch(wrapped ? `${url}?accountDelta=1` : url, {
+    res = await fetch(url, {
       method,
       headers,
       ...(url === '/api/vm-policy' && { cache: 'no-store' as const }),
@@ -197,13 +172,13 @@ async function req<T>(
       ...(signal ? { signal } : {}),
     });
   } catch (error) {
-    if (scoped && reply !== accountReply) throw new Error('账号缓存已清空');
+    if (scoped && generation !== accountGeneration) throw new Error('账号缓存已清空');
     if (accountRequest) throw new TypeError('账号请求失败，请稍后重试');
     throw error;
   }
   if (res.ok && responseType === 'blob') return await res.blob() as T;
   const raw = await res.json().catch(() => ({}));
-  if (scoped && reply !== accountReply) throw new Error('账号缓存已清空');
+  if (scoped && generation !== accountGeneration) throw new Error('账号缓存已清空');
   if (!res.ok) {
     if (res.status === 403 && authEndpoint(url)) {
       if (authEpochAtRequest === authEpoch) {
@@ -232,16 +207,6 @@ async function req<T>(
   if (url === '/api/bootstrap' && authEpochAtRequest === authEpoch) {
     authBlocked = false;
     authEpoch++;
-  }
-  if (wrapped) {
-    if (raw && typeof raw === 'object' && 'value' in raw && 'revision' in raw && 'delta' in raw) {
-      reply?.({ revision: raw.revision, delta: raw.delta, deltas: raw.deltas });
-      if (reply !== accountReply) throw new Error('账号缓存已清空');
-      return raw.value as T;
-    }
-    // 旧服务未提供版本，无法确认本地是否落后。只补已启用的快照，不重新取各族列表。
-    reply?.(null);
-    if (url.endsWith('/reset-probe')) return { ok: true } as T;
   }
   return raw as T;
 }
@@ -702,169 +667,8 @@ export const api = {
   /** account：同时记为该账号的最后一次模型配置（新会话切到该账号时选回） */
   saveDefaults: (c: SessionConfig, account?: string | null) =>
     req<{ ok: true }>('POST', '/api/defaults', { engine: c.engine, model: c.model, effort: c.effort, ...(account ? { account } : {}) }),
-  account: () => req<Account | null>('GET', '/api/account'),
   accountSnapshot: () => req<AccountSnapshot>('GET', '/api/accounts/snapshot'),
   refreshAccount: (key: AccountRefreshRequest) => req<AccountMutationResult>('POST', '/api/accounts/refresh', key),
-  changeDisplayGroup: (body: AccountDisplayGroupRequest) => req<AccountMutationResult>('POST', '/api/accounts/display-group', body),
-  purgeAccount: (body: AccountPurgeRequest) => req<AccountMutationResult>('POST', '/api/accounts/purge', body),
-  /** 多账号：列表、切换（有执行中的会话时抛 ApiError，status 409，data.running = 数量）、添加 / 重新登录、移除 */
-  accounts: () => req<AccountList>('GET', '/api/accounts'),
-  /** 各账号剩余额度汇总（复用服务端按账号缓存；API 账号为 null）；refresh = 强制刷新 */
-  accountsQuota: (o: { refresh?: boolean } = {}) =>
-    req<Record<string, UsageInfo | null>>('GET', `/api/accounts/quota${o.refresh ? '?refresh=1' : ''}`),
-  /** 仅用户主动继续登录时读取，不缓存授权详情。 */
-  currentAccountLogin: (family: AccountFamily) =>
-    req<AccountLogin | null>('GET', `/api/accounts/current-login?family=${encodeURIComponent(family)}`),
-  startAccountLogin: (o: { place?: 'host' | 'vm'; label?: string; accountId?: string }) => req<AccountLogin>('POST', '/api/accounts/login', o),
-  accountLogin: (loginId: string) => req<AccountLogin>('GET', `/api/accounts/login/${encodeURIComponent(loginId)}`),
-  submitAccountCode: (loginId: string, code: string) =>
-    req<{ ok: true }>('POST', `/api/accounts/login/${encodeURIComponent(loginId)}/code`, { code }),
-  cancelAccountLogin: (loginId: string) => req<{ ok: true }>('POST', `/api/accounts/login/${encodeURIComponent(loginId)}/cancel`, {}),
-  /** 移除账号：运行中的占用由服务端拒绝，不主动强制中断。 */
-  removeAccount: (id: string, force?: boolean) =>
-    reqDetailed<{ ok: true }>('POST', '/api/accounts/remove', force ? { id, force: true } : { id }),
-  /** 删掉列表里被隐藏的重复账号（同一个账号添加了多次）；默认 / 当前 / 忙碌的条目跳过 */
-  dedupeAccounts: () => req<AccountDedupeResult>('POST', '/api/accounts/dedupe', {}),
-  /** 设置或清除某个账号类型的默认委派账号 */
-  setDelegateDefaultAccount: (group: DelegateAccountGroup, accountId: string | null) =>
-    req<{ ok: true; group: DelegateAccountGroup; accountId: string | null; defaultAccounts: Partial<Record<DelegateAccountGroup, string>> }>(
-      'POST',
-      '/api/delegate-default-account',
-      { group, accountId },
-    ),
-  /** 查询某账号当前占用情况（执行中任务 / 绑定会话 / 新会话默认 / 委派默认），供移除确认提示 */
-  accountUsage: (family: AccountFamily, id: string) =>
-    req<AccountUsage>('GET', `/api/account-usage?family=${encodeURIComponent(family)}&id=${encodeURIComponent(id)}`),
-  /** 停用 / 启用账号：停用后保持登录与刷新，但不出现在可选列表、不能切换、不参与委派 */
-  setAccountPlace: (family: AccountFamily, id: string, place: 'host' | 'vm') =>
-    req<{ ok: true }>('POST', '/api/account-place', { family, id, place }),
-  setAccountDisabled: (family: AccountFamily, id: string, disabled: boolean) =>
-    req<{ ok: true }>('POST', '/api/account-disabled', { family, id, disabled }),
-  /** 设置账号是否在额度面板显示 */
-  setShownInQuota: (family: AccountFamily, id: string, shown: boolean) =>
-    req<{ ok: true }>('POST', '/api/quota-panel-account', { family, id, shown }),
-  /** 设置账号的委派同时运行上限（null 或 12 = 恢复默认） */
-  setAccountMaxRuns: (family: AccountFamily, id: string, maxRuns: number | null) =>
-    req<{ ok: true }>('POST', '/api/account-max-runs', { family, id, maxRuns }),
-  setAccountLabel: (id: string, label: string) => req<{ ok: true }>('POST', '/api/accounts/label', { id, label }),
-  /** 添加必传地址；修改时省略 baseUrl、留空 apiKey 或省略 models 均保留对应原值。 */
-  saveApiAccount: (o: ApiEndpoint & { label?: string; models?: ApiModelMap | null; tag?: string }) =>
-    req<{ ok: true; id: string }>('POST', '/api/accounts/api', o),
-  /** 只改 API 接入账号（含 Kiro / CodeBuddy 主账号）的类型标签；空 = 清空 */
-  setApiTag: (account: string, tag: string) => req<{ ok: true }>('POST', '/api/accounts/api-tag', { account, tag }),
-  /** 拉取服务商的模型列表（服务端代发）；apiKey 留空 = 用该账号已存的密钥 */
-  apiModelList: (o: ApiEndpoint) =>
-    req<ApiModelListing>('POST', '/api/accounts/api/models', o),
-  /** Kiro 账号（本机 kiro.rs 代理）：引擎状态 / 检查更新 / 编译安装 / 登录 / 额度 */
-  kiroStatus: () => req<KiroStatus>('GET', '/api/kiro'),
-  kiroLogin: (o: { place?: 'host' | 'vm'; method: KiroLoginMethod; label?: string; accountId?: string; startUrl?: string; region?: string; apiKey?: string }) =>
-    reqDetailed<AccountLogin>('POST', '/api/kiro/login', o),
-  /** 无参只读弹窗所需状态；已有登录仍按原 id 查询进度。 */
-  kiroLoginStatus: async <T extends [] | [loginId: string] | [options: { place: 'vm' }]>(...args: T) => {
-    const url = typeof args[0] === 'string' ? `/api/kiro/login/${encodeURIComponent(args[0])}` : `/api/kiro?loginOnly=1${args.length ? '&place=vm' : ''}`;
-    const reply = accountReply;
-    if (authBlocked) throw new ApiError('授权已失效，请重新授权', 403, {});
-    try {
-      const result = await reqDetailed<T extends [string] ? AccountLogin : KiroLoginStatus>('GET', url);
-      if (reply !== accountReply) throw new Error('账号缓存已清空');
-      return result;
-    } catch (e) {
-      if (args.length) throw e;
-      throw new Error('无法读取 Kiro 登录状态');
-    }
-  },
-  /** Google / GitHub 登录没有自动跳回时，提交浏览器地址栏里的回调链接 */
-  kiroLoginCallback: (loginId: string, url: string) =>
-    req<{ ok: true }>('POST', `/api/kiro/login/${encodeURIComponent(loginId)}/callback`, { url }),
-  kiroLoginCancel: (loginId: string) => req<{ ok: true }>('POST', `/api/kiro/login/${encodeURIComponent(loginId)}/cancel`, {}),
-  /** Kiro 余额；cached = 只读服务端已保存的值，没有时为 null */
-  kiroBalance: (account: string, cached = false) =>
-    req<KiroBalance | null>('GET', `/api/kiro/balance?${q(cached ? { account, cached: '1' } : { account })}`),
-  /** 账号的模型映射选项：来源信息 + 可选模型（映射表下拉用；账号有 modelMap 才能调） */
-  modelMapOptions: (account: string) => req<ModelMapOptions>('GET', `/api/accounts/model-map?${q({ account })}`),
-  /** 手动设置账号的模型映射；models = null = 恢复自动 / 默认 */
-  saveModelMap: (account: string, models: ApiModelMap | null) => req<{ ok: true }>('POST', '/api/accounts/model-map', { account, models }),
-  /** 同类型（tag）分组的共享模型映射：当前值、成员数与可选模型 */
-  groupModelMap: (tag: string) => req<{ tag: string; models: ApiModelMap | null; members: number; options: string[] }>('GET', `/api/accounts/group-model-map?${q({ tag })}`),
-  /** 设置 / 清除（models = null）分组映射 */
-  saveGroupModelMap: (tag: string, models: ApiModelMap | null) => req<{ ok: true }>('POST', '/api/accounts/group-model-map', { tag, models }),
-  testAccount: (id: string) => req<AccountTestResult>('POST', '/api/accounts/test', { id }),
-  setAccountResetProbe: (id: string, enabled: boolean) => req<{ ok: true }>('POST', '/api/accounts/reset-probe', { id, enabled }),
-  runAccountResetProbe: (id: string) => req<ResetProbeStatus>('POST', '/api/accounts/reset-probe/run', { id }),
-  /** Antigravity（agy）多账号：列表、切换、登录、授权码、取消、移除、改备注名 */
-  agyAccounts: (refresh = false) => req<AgyAccountList>('GET', '/api/agy-accounts' + (refresh ? '?refresh=1' : '')),
-  switchAgyAccount: (id: string) => req<{ ok: true }>('POST', '/api/agy-accounts/switch', { id }),
-  startAgyLogin: (o: { place?: 'host' | 'vm'; label?: string; accountId?: string }) => reqDetailed<AccountLogin>('POST', '/api/agy-accounts/login', o),
-  agyLogin: (loginId: string) => reqDetailed<AccountLogin>('GET', `/api/agy-accounts/login/${encodeURIComponent(loginId)}`),
-  submitAgyCode: (loginId: string, code: string) =>
-    req<{ ok: true }>('POST', `/api/agy-accounts/login/${encodeURIComponent(loginId)}/code`, { code }),
-  cancelAgyLogin: (loginId: string) => req<{ ok: true }>('POST', `/api/agy-accounts/login/${encodeURIComponent(loginId)}/cancel`, {}),
-  removeAgyAccount: (id: string, force?: boolean) =>
-    reqDetailed<{ ok: true }>('POST', '/api/agy-accounts/remove', force ? { id, force: true } : { id }),
-  dedupeAgyAccounts: () => req<AccountDedupeResult>('POST', '/api/agy-accounts/dedupe', {}),
-  setAgyLabel: (id: string, label: string) => req<{ ok: true }>('POST', '/api/agy-accounts/label', { id, label }),
-  testAgyAccount: (id: string) => req<AgyTestResult>('POST', '/api/agy-accounts/test', { id }),
-  setAgyResetProbe: (id: string, enabled: boolean) => req<{ ok: true }>('POST', '/api/agy-accounts/reset-probe', { id, enabled }),
-  runAgyResetProbe: (id: string) => req<AgyResetProbeStatus>('POST', '/api/agy-accounts/reset-probe/run', { id }),
-  /** CodeBuddy Code 多账号：列表、切换、登录（网页登录 / 复制本机登录）、取消、移除、去重、改备注名 */
-  codebuddyAccounts: (refresh = false) =>
-    req<CodeBuddyAccountList>('GET', refresh ? '/api/codebuddy-accounts?refresh=1' : '/api/codebuddy-accounts'),
-  switchCodeBuddyAccount: (id: string) => req<{ ok: true }>('POST', '/api/codebuddy-accounts/switch', { id }),
-  startCodeBuddyLogin: (o: { method: CodeBuddyLoginMethod; label?: string; accountId?: string }) =>
-    reqDetailed<AccountLogin>('POST', '/api/codebuddy-accounts/login', o),
-  codebuddyLogin: (loginId: string) => reqDetailed<AccountLogin>('GET', `/api/codebuddy-accounts/login/${encodeURIComponent(loginId)}`),
-  cancelCodeBuddyLogin: (loginId: string) => req<{ ok: true }>('POST', `/api/codebuddy-accounts/login/${encodeURIComponent(loginId)}/cancel`, {}),
-  removeCodeBuddyAccount: (id: string, force?: boolean) =>
-    reqDetailed<{ ok: true }>('POST', '/api/codebuddy-accounts/remove', force ? { id, force: true } : { id }),
-  dedupeCodeBuddyAccounts: () => req<AccountDedupeResult>('POST', '/api/codebuddy-accounts/dedupe', {}),
-  setCodeBuddyLabel: (id: string, label: string) => req<{ ok: true }>('POST', '/api/codebuddy-accounts/label', { id, label }),
-  testCodeBuddyAccount: (id: string) => req<AccountTestResult>('POST', '/api/codebuddy-accounts/test', { id }),
-  /** 用这个 CodeBuddy 账号生成主代理账号（走本机 CodeBuddy 网关），返回主代理账号 id */
-  addCodeBuddyMain: (id: string) => req<{ id: string }>('POST', `/api/codebuddy-accounts/${encodeURIComponent(id)}/main`, {}),
-  /** DeepSeek Harness 多账号：列表、切换、登录（DeepSeek 账号网页登录 / API Key）、取消、移除、去重、改备注名 */
-  dshAccounts: (refresh = false) =>
-    req<DshAccountList>('GET', refresh ? '/api/dsh-accounts?refresh=1' : '/api/dsh-accounts'),
-  switchDshAccount: (id: string) => req<{ ok: true }>('POST', '/api/dsh-accounts/switch', { id }),
-  startDshLogin: (o: { method: DshLoginMethod; label?: string; accountId?: string; apiKey?: string; baseUrl?: string }) =>
-    reqDetailed<AccountLogin>('POST', '/api/dsh-accounts/login', o),
-  dshLogin: (loginId: string) => reqDetailed<AccountLogin>('GET', `/api/dsh-accounts/login/${encodeURIComponent(loginId)}`),
-  cancelDshLogin: (loginId: string) => req<{ ok: true }>('POST', `/api/dsh-accounts/login/${encodeURIComponent(loginId)}/cancel`, {}),
-  removeDshAccount: (id: string, force?: boolean) =>
-    reqDetailed<{ ok: true }>('POST', '/api/dsh-accounts/remove', force ? { id, force: true } : { id }),
-  dedupeDshAccounts: () => req<AccountDedupeResult>('POST', '/api/dsh-accounts/dedupe', {}),
-  setDshLabel: (id: string, label: string) => req<{ ok: true }>('POST', '/api/dsh-accounts/label', { id, label }),
-  testDshAccount: (id: string) => req<AccountTestResult>('POST', '/api/dsh-accounts/test', { id }),
-  /** OpenAI Codex 多账号：列表、切换、登录（设备码 / 浏览器 / API Key）、取消、移除、去重、改备注名 */
-  codexAccounts: (refresh = false) =>
-    req<CodexAccountList>('GET', refresh ? '/api/codex-accounts?refresh=1' : '/api/codex-accounts'),
-  switchCodexAccount: (id: string) => req<{ ok: true }>('POST', '/api/codex-accounts/switch', { id }),
-  startCodexLogin: (o: { method: CodexLoginMethod; label?: string; accountId?: string; apiKey?: string }) =>
-    reqDetailed<AccountLogin>('POST', '/api/codex-accounts/login', o),
-  codexLogin: (loginId: string) => reqDetailed<AccountLogin>('GET', `/api/codex-accounts/login/${encodeURIComponent(loginId)}`),
-  cancelCodexLogin: (loginId: string) => req<{ ok: true }>('POST', `/api/codex-accounts/login/${encodeURIComponent(loginId)}/cancel`, {}),
-  removeCodexAccount: (id: string, force?: boolean) =>
-    reqDetailed<{ ok: true }>('POST', '/api/codex-accounts/remove', force ? { id, force: true } : { id }),
-  dedupeCodexAccounts: () => req<AccountDedupeResult>('POST', '/api/codex-accounts/dedupe', {}),
-  setCodexLabel: (id: string, label: string) => req<{ ok: true }>('POST', '/api/codex-accounts/label', { id, label }),
-  testCodexAccount: (id: string) => req<AccountTestResult>('POST', '/api/codex-accounts/test', { id }),
-  setCodexResetProbe: (id: string, enabled: boolean) => req<{ ok: true }>('POST', '/api/codex-accounts/reset-probe', { id, enabled }),
-  runCodexResetProbe: (id: string) => req<ResetProbeStatus>('POST', '/api/codex-accounts/reset-probe/run', { id }),
-  /** Pi 多账号：列表、切换、登录（订阅 OAuth / API Key / 自定义 OpenAI 兼容接口）、回答登录提问、取消、移除、去重、改备注名 */
-  piAccounts: () => req<PiAccountList>('GET', '/api/pi-accounts'),
-  switchPiAccount: (id: string) => req<{ ok: true }>('POST', '/api/pi-accounts/switch', { id }),
-  piModels: (o: { id: string; action: 'read' | 'preview' | 'save'; range?: 'auto' | 'specified'; models?: string[] }) =>
-    req<{ range: 'auto' | 'specified'; models: string[] }>('POST', '/api/pi-accounts/models', o),
-  startPiLogin: (o: { method: PiLoginMethod; provider: string; label?: string; accountId?: string; apiKey?: string; baseUrl?: string; models?: string }) =>
-    reqDetailed<AccountLogin>('POST', '/api/pi-accounts/login', o),
-  piLogin: (loginId: string) => reqDetailed<AccountLogin>('GET', `/api/pi-accounts/login/${encodeURIComponent(loginId)}`),
-  answerPiLogin: (loginId: string, promptId: string, value: string) =>
-    req<{ ok: true }>('POST', `/api/pi-accounts/login/${encodeURIComponent(loginId)}/answer`, { promptId, value }),
-  cancelPiLogin: (loginId: string) => req<{ ok: true }>('POST', `/api/pi-accounts/login/${encodeURIComponent(loginId)}/cancel`, {}),
-  removePiAccount: (id: string, force?: boolean) =>
-    reqDetailed<{ ok: true }>('POST', '/api/pi-accounts/remove', force ? { id, force: true } : { id }),
-  dedupePiAccounts: () => req<AccountDedupeResult>('POST', '/api/pi-accounts/dedupe', {}),
-  setPiLabel: (id: string, label: string) => req<{ ok: true }>('POST', '/api/pi-accounts/label', { id, label }),
-  testPiAccount: (id: string) => req<AccountTestResult>('POST', '/api/pi-accounts/test', { id }),
   /** 每日签到：获取概览（缓存或 refresh=1 强刷）、手动签到、切换自动签到 */
   checkinStatus: (refresh = false) =>
     req<CheckinOverview>('GET', refresh ? '/api/checkin?refresh=1' : '/api/checkin'),
@@ -999,10 +803,10 @@ export const api = {
   /** 本机组件：列表 / 安装或更新（内置浏览器面板里装 agent-browser 用；POST 仅本机连接，非本机 403） */
   components: () => req<ComponentList>('GET', '/api/components'),
   kiroComponents: async () => {
-    const reply = accountReply;
+    const generation = accountGeneration;
     if (authBlocked) throw new ApiError('授权已失效，请重新授权', 403, {});
     const result = await req<ComponentList>('GET', '/api/components?scope=kiro').catch(() => null);
-    if (reply !== accountReply || !Array.isArray(result?.list) || !result.list.length || result.list.length > 2
+    if (generation !== accountGeneration || !Array.isArray(result?.list) || !result.list.length || result.list.length > 2
       || result.list.some(c => (c?.id !== 'kiro' && c?.id !== 'kirocli') || typeof c.installed !== 'boolean')) {
       throw new Error('无法读取 Kiro 组件状态');
     }

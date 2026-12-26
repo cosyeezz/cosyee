@@ -140,7 +140,7 @@ export function QuotaBoard({
 /** 底部「管理账号 ›」 */
 export function QuotaBoardFoot({ onClick }: { onClick: () => void }) {
   return (
-    <button type="button" className="cz-qb-foot cz-acct-manage" onPointerMove={spot} onClick={onClick}>
+    <button type="button" aria-label="管理账号、代理节点和虚拟机" className="cz-qb-foot cz-acct-manage" onPointerMove={spot} onClick={onClick}>
       <Icon name="users" size={15} />
       <span>管理账号</span>
       <Icon name="chevron-right" size={14} />

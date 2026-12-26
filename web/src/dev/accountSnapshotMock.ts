@@ -1,9 +1,9 @@
 // 两个独立预览页共用的内存后端。只替换 fetch，保留真实 api 的拆包、增量合并和订阅路径。
 import {
-  COMPONENT_GROUPS, DEFAULT_DELEGATE_MAX_RUNS, isAccountFamily, isDelegateAccountGroup,
+  COMPONENT_GROUPS, DEFAULT_DELEGATE_MAX_RUNS, isAccountFamily, familyOfKind, isAccountKind,
   type AccountDelta, type AccountDisplayGroupRequest, type AccountFamily, type AccountKey, type AccountKind,
-  type AccountLogin, type AccountMutationResult, type AccountRow, type AccountSnapshot,
-  type AccountUsage, type ApiModelMap, type ComponentList, type DelegateAccountGroup, type KiroBalance, KiroLoginStatus, type KiroStatus,
+  type LoginFlowView, type AccountMutationResult, type AccountRow, type AccountSnapshot,
+  type AccountUsage, type ApiModelMap, type ComponentList, type DelegateAccountGroup,
   type PiLoginMethod, type UsageInfo,
 } from '@cosyee/shared';
 import { agyWindows, claudeWindows, codebuddyWindows, codexWindows, creditBriefWindow, creditWindows, dshBalanceLow, kiroWindows, type QuotaWindow } from '../ui/sidebar/AccountQuota';
@@ -17,11 +17,10 @@ const unavailable = { status: 'unavailable', checkedAt: null, fetchedAt: null, v
 const unknown = { ...unavailable, status: 'unknown' } as const;
 const sample = <T>(value: T, at: number) => ({ status: 'ok' as const, checkedAt: at, fetchedAt: at, value });
 const apiOrigin = 'https://gateway.example.invalid';
-export const mockApi = {
+const mockApi = {
   baseUrl: apiOrigin, authType: 'authToken' as const, keyHint: '',
   models: { alias: { opus: { id: 'glm-4.6', label: 'GLM 4.6', m1: true }, haiku: { id: 'glm-4.5-air' } }, extra: [{ id: 'kimi-k2-turbo-preview', label: 'Kimi' }] },
 };
-const modelOptions = ['claude-opus-4-5', 'claude-sonnet-4-5', 'claude-haiku-4-5'];
 const localImport = { available: false, nickname: null, added: false };
 const codePrompt = { id: 'p2', kind: 'code', message: '在浏览器完成授权后，把页面上显示的授权码粘贴到这里' } as const;
 const loginUrl = (kind: string) => kind === 'kiro' ? 'https://example.invalid/mock-kiro' : `about:blank#mock-${kind}`;
@@ -186,7 +185,7 @@ function initialSnapshot(params: URLSearchParams, now: number): AccountSnapshot 
   };
 }
 
-function groupOf(row: AccountRow): AccountKind {
+export function groupOf(row: AccountRow): AccountKind {
   return row.family !== 'claude' ? row.family : row.kiro ? 'kiro' : row.api ? 'api' : 'claude';
 }
 
@@ -212,7 +211,6 @@ function refreshed(row: AccountRow, at: number): AccountRow {
   }
 }
 
-const kiroImports = { kiroIde: true, kiroCli: false };
 const components: ComponentList = { list: ['kiro', 'kirocli'].map((id) => ({
   id: id === 'kiro' ? 'kiro' : 'kirocli', name: id === 'kiro' ? 'kiro.rs' : 'Kiro CLI', installed: true, custom: false,
   version: '0.9.9', latest: '0.9.9', updateAvailable: false, checkedAt: null, checkError: null, autoUpdate: true,
@@ -232,24 +230,19 @@ function kiroComponent(install: string | null): ComponentList['list'][number] {
 }
 
 type Kind = AccountFamily | 'kiro';
-interface LoginFlow {
-  login: AccountLogin;
-  label: string;
-  method?: string;
-}
-
-function newAccount(kind: Kind, flow: LoginFlow, id: string, at: number): AccountRow {
-  const base = common(id, flow.label, at);
-  const provider = flow.login.provider ?? 'anthropic';
+function newAccount(kind: Kind, flow: LoginFlowView, id: string, at: number): AccountRow {
+  const base = common(id, '', at);
+  const method = flow.waiting?.method;
+  const provider = 'anthropic';
   const email = `${id}@example.com`;
   switch (kind) {
     case 'claude': return { ...base, family: kind, name: email, quota: unknown };
-    case 'kiro': return { ...base, family: 'claude', name: email, kiro: { method: flow.method === 'apiKey' ? 'apiKey' : 'builderId', proxy: 'ready', credential: 'ok', kirocli: true }, quota: unknown };
+    case 'kiro': return { ...base, family: 'claude', name: email, kiro: { method: method === 'apiKey' ? 'apiKey' : 'builderId', proxy: 'ready', credential: 'ok', kirocli: true }, quota: unknown };
     case 'agy': return { ...base, family: kind, email, quota: unknown };
-    case 'pi': return { ...base, family: kind, provider, providerName: provider, authType: (flow.method ?? 'oauth') as PiLoginMethod, email: null, quota: unavailable };
-    case 'codebuddy': return { ...base, family: kind, source: flow.method === 'importLocal' ? 'importLocal' : 'browser', nickname: id, quota: unknown, credits: unknown };
-    case 'dsh': return { ...base, family: kind, authMode: flow.method === 'apiKey' ? 'apiKey' : 'account', origin: null, email, quota: unknown };
-    case 'codex': return flow.method === 'apiKey'
+    case 'pi': return { ...base, family: kind, provider, providerName: provider, authType: (method ?? 'oauth') as PiLoginMethod, email: null, quota: unavailable };
+    case 'codebuddy': return { ...base, family: kind, source: method === 'importLocal' ? 'importLocal' : 'browser', nickname: id, quota: unknown, credits: unknown };
+    case 'dsh': return { ...base, family: kind, authMode: method === 'apiKey' ? 'apiKey' : 'account', origin: null, email, quota: unknown };
+    case 'codex': return method === 'apiKey'
       ? { ...base, family: kind, authMode: 'apiKey', email: null, quota: unavailable }
       : { ...base, family: kind, authMode: 'chatgpt', email, plan: 'plus', planType: 'plus', quota: codexQuota(at, 'plus', 0, 0) };
   }
@@ -258,8 +251,6 @@ function newAccount(kind: Kind, flow: LoginFlow, id: string, at: number): Accoun
 /** GET 登录轮询完成没有写回执；只对这类后台变化模拟一次 WS 投递。 */
 export function createAccountSnapshotMock(params: URLSearchParams, now = Date.now(), push?: (message: import('@cosyee/shared').AccountDeltaMessage) => void) {
   const fixture = new URLSearchParams(params);
-  const guestLogin = params.get('vm') === '1';
-  const origin = typeof location === 'undefined' ? 'http://127.0.0.1' : location.origin;
   if (!fixture.has('dup')) fixture.set('dup', '2');
   if (!fixture.has('quota')) fixture.set('quota', 'failed');
   const state = initialSnapshot(fixture, now);
@@ -271,9 +262,8 @@ export function createAccountSnapshotMock(params: URLSearchParams, now = Date.no
     }
   }
   state.removed.push({ family: 'codex', kind: 'codex', id: 'codex-removed', label: '已移除的备用账号', removedAt: now - D });
-  const flows = new Map<Kind, LoginFlow>();
+  const flows = new Map<string, LoginFlowView>();
   let seq = 0;
-  let agyAttempts = 0;
   const clock = () => Math.max(now + 1, Date.now());
   const get = (key: AccountKey) => {
     const row = state.rows.find(r => matches(r, key));
@@ -352,117 +342,67 @@ export function createAccountSnapshotMock(params: URLSearchParams, now = Date.no
       ...(delegateDefault.length ? { delegateDefaults: Object.fromEntries(delegateDefault.map(g => [g, null])) } : {}) });
   }
 
-  function setDefault(group: DelegateAccountGroup, accountId: string | null) {
-    if (!isDelegateAccountGroup(group)) throw new Error('未知委派组');
-    const candidates = state.rows.filter(r => groupOf(r) === (group === 'kirocli' ? 'kiro' : group));
-    if (accountId && !candidates.some(r => r.id === accountId && r.login.status === 'loggedIn' && !r.disabled)) throw new Error('账号不可用');
-    const upserts: AccountRow[] = [];
-    for (const row of candidates) {
-      const selected = row.id === accountId;
-      if (group === 'kirocli' && row.family === 'claude' && row.kiro) {
-        if (!!row.kiro.kirocliDelegateDefault !== selected) upserts.push({ ...row, kiro: { ...row.kiro, kirocliDelegateDefault: selected } });
-      } else if (row.delegateDefault !== selected) upserts.push({ ...row, delegateDefault: selected });
-    }
-    return !upserts.length && (state.delegateDefaults[group] ?? null) === accountId ? commit() : commit({ upserts, delegateDefaults: { [group]: accountId } });
-  }
-
-  function loginChange(kind: Kind, flow: LoginFlow | undefined, row?: AccountRow) {
-    const family = kind === 'kiro' ? 'claude' : kind;
-    const l = flow?.login;
-    const login = l && (l.status === 'waiting' || l.status === 'starting')
-      ? { status: l.status, accountId: l.accountId, method: l.method, provider: l.provider } : null;
-    const meta = state.families[family];
-    const changed = JSON.stringify(meta.login) !== JSON.stringify(login);
-    return commit({ ...(changed ? { families: { [family]: { ...meta, login } } } : {}), ...(row ? { upserts: [row] } : {}) });
-  }
-  function finish(kind: Kind, flow: LoginFlow) {
-    const family = kind === 'kiro' ? 'claude' : kind;
-    const id = flow.login.accountId ?? `${kind}-new-${++seq}`;
-    const at = clock();
-    const row = flow.login.accountId ? get({ family, id }) : newAccount(kind, flow, id, at);
-    flow.login = { ...flow.login, status: 'done', url: null, prompt: null, progress: null, accountId: id };
-    return loginChange(kind, flow, { ...row, login: { status: 'loggedIn', checkedAt: at, lastLoginAt: at, expiresAt: null } });
-  }
-  function start(kind: Kind, body: { label?: string; accountId?: string; method?: string; provider?: string }, resume = false) {
-    const { method, provider, accountId } = body;
-    const login: AccountLogin = {
-      loginId: `${kind}-L${++seq}`, accountId: accountId ?? null, status: 'waiting', error: null, url: loginUrl(kind),
-      ...(kind === 'codex' || kind === 'dsh' ? { method: method as AccountLogin['method'] } : {}),
-      ...(kind === 'kiro' && (method === 'google' || method === 'github') ? { acceptsCallback: true }
-        : kind === 'kiro' || method === 'deviceAuth' ? { userCode: kind === 'kiro' ? 'ABCD-1234' : 'WXYZ-9876' } : {}),
+  function start(kind: Kind, method?: string) {
+    const family = familyOfKind(kind);
+    const failed = params.get('state') === 'failed';
+    const flow: LoginFlowView = {
+      stopping: false,
+      kind, family, flowId: `${kind}-L${++seq}`, route: { place: 'host' }, mode: 'add', targetAccountId: null,
+      accountId: null, status: failed ? 'failed' : 'waiting', createdAt: now, updatedAt: now,
+      ...(!failed && { waiting: { input: 'none' as const, openIn: null, authCode: 'none' as const, method,
+        url: loginUrl(kind), userCode: kind === 'kiro' ? 'ABCD-1234' : method === 'deviceAuth' ? 'WXYZ-9876' : null,
+        prompt: kind === 'pi' ? codePrompt : null } }),
     };
-    if (kind === 'pi') {
-      login.provider = provider ?? 'anthropic';
-      if (resume) login.prompt = codePrompt;
-      else Object.assign(login, { status: 'starting', url: null, progress: '正在启动 Pi 登录…' });
-    }
-    if (guestLogin && (kind === 'claude' || kind === 'agy' || kind === 'kiro')) {
-      // 先登记账号，选好网络再登录；network=ready 表示已经选好
-      if (!accountId && !resume) {
-        const id = `${kind}-new-${++seq}`;
-        const row = newAccount(kind, { label: body.label ?? '', method, login }, id, clock());
-        Object.assign(login, { status: 'failed', accountId: id, url: null, error: '账号已添加，还没有登录。请到「虚拟机与网络」给它选择网络，再点重新登录' });
-        const flow = { label: body.label ?? '', method, login };
-        flows.set(kind, flow);
-        if (row.family === 'claude' && row.kiro) row.kiro = { method: row.kiro.method, proxy: 'stopped', credential: 'unknown', vm: true, kirocli: false, kirocliReason: '还没有登录' };
-        return loginChange(kind, flow, { ...row, place: 'vm', login: { status: 'loggedOut', checkedAt: clock(), lastLoginAt: null, expiresAt: null } });
-      }
-      if (!resume && params.get('network') !== 'ready') throw new Error('请先到「虚拟机与网络」给这个账号选择网络，再重新登录');
-      login.url = `${origin}/api/accounts/login/mock/open?profile=login-${kind}-${accountId ?? 'new'}`;
-    }
-    if (params.get('state') === 'failed') Object.assign(login, { status: 'failed', url: null, prompt: null, error: '授权已过期或被取消，请重试' });
-    const flow = { label: body.label ?? '', method, login };
-    flows.set(kind, flow);
-    return !resume && login.status !== 'failed' && ['apiKey', 'custom', 'importLocal', 'kiroIde', 'kiroCli'].includes(method ?? '')
-      ? finish(kind, flow) : loginChange(kind, flow);
+    flows.set(flow.flowId, flow);
+    const login = failed ? null : { status: 'waiting' as const, accountId: null };
+    const receipt = commit({ families: { [family]: { ...state.families[family], login } } });
+    return { ...receipt, value: flow };
   }
   const dlg = params.get('dlg');
   if ((isAccountFamily(dlg) || dlg === 'kiro') && ['waiting', 'failed'].includes(params.get('state') ?? '')) {
-    start(dlg, { method: dlg === 'codex' ? 'deviceAuth' : params.get('method') ?? undefined }, true);
+    start(dlg, dlg === 'codex' ? 'deviceAuth' : params.get('method') ?? undefined);
   }
   const pending = params.get('pending');
-  if (!dlg && isAccountFamily(pending)) start(pending, { method: pending === 'codex' ? 'deviceAuth' : undefined }, true);
-  const resume = (kind: Kind) => flows.get(kind)?.login;
-  function kiroLoginStatus(): KiroLoginStatus {
-    const login = resume('kiro');
-    if (login?.status === 'starting' || login?.status === 'waiting') {
-      const { loginId, accountId, status, url, userCode, acceptsCallback } = login;
-      return { login: { loginId, accountId, status, url, userCode, acceptsCallback, error: null } };
-    }
-    const engine = kiroComponent(fixture.get('kiroInstall'));
-    return { login: null, enabled: engine.service?.enabled === true, imports: kiroImports,
-      installed: engine.installed, job: engine.job?.state ?? null, ...(guestLogin && { vm: true as const }) };
-  }
-  function currentLogin(family: string | null) {
-    if (!isAccountFamily(family)) throw new Error('未知服务商');
-    if (params.get('loginError') === '1') throw new Error('模拟登录查询失败');
-    const login = resume(family);
-    // 不走进度轮询：读取详情既不能完成登录，也不能复活取消、失败或已结束的流程。
-    return login?.status === 'starting' || login?.status === 'waiting' ? login : null;
-  }
-  function poll(kind: Kind, flow: LoginFlow) {
-    const l = flow.login;
-    let result: AccountMutationResult | undefined;
-    if (kind === 'pi' && l.status === 'starting') {
-      flow.login = { ...l, status: 'waiting', progress: null, prompt: { id: 'p1', kind: 'select', message: '选择登录方式', options: [
-        { id: 'browser', label: '浏览器登录', description: '本机打开浏览器授权' }, { id: 'manual', label: '手动粘贴授权码', description: '远程或无浏览器时使用' },
-      ] } };
-      result = loginChange(kind, flow);
-    } else if (l.status === 'waiting' && !['agy', 'claude', 'pi'].includes(kind) && params.get('state') !== 'waiting') {
-      result = finish(kind, flow);
-    }
-    if (result?.delta) push?.({ t: 'accounts.delta', delta: result.delta });
-    return flow.login;
-  }
+  if (!dlg && isAccountFamily(pending)) start(pending, pending === 'codex' ? 'deviceAuth' : undefined);
 
   function request(url: URL, method: string, body: Record<string, unknown>): unknown {
     const { pathname: path, searchParams: q } = url;
-    const write = (result: AccountMutationResult, value: unknown = { ok: true }) => q.get('accountDelta') === '1' ? { value, ...result } : value;
+    const write = (result: AccountMutationResult, value: unknown = { ok: true }) => ({ value, ...result });
+    const loginPath = '/api/manage/logins';
+    if (path === loginPath || path.startsWith(loginPath + '/')) {
+      if (url.search) throw new Error('无效登录查询');
+      if (method === 'GET' && path === loginPath) {
+        return [...flows.values()].filter(f => f.status === 'waiting').map(({ waiting, ...view }) => ({ ...view, hasWaitingPrompt: !!waiting?.prompt, hasDuplicate: false, mine: true }));
+      }
+      if (path !== loginPath) {
+        const [id, action, extra] = path.slice(loginPath.length + 1).split('/');
+        const flow = flows.get(id);
+        if (!flow) return new Response('{}', { status: 404 });
+        const { family, kind } = flow;
+        if (method === 'GET' && !action) {
+          if (params.get('loginError') === '1') throw new Error('模拟登录查询失败');
+          if (flow.status === 'waiting' && kind === 'codex' && !pending && !dlg) {
+            const accountId = `${kind}-new-${++seq}`;
+            const row = newAccount(kind, flow, accountId, clock());
+            Object.assign(flow, { status: 'done', accountId, waiting: undefined });
+            const { delta } = commit({ upserts: [row], families: { [family]: { ...state.families[family], login: null } } });
+            if (delta) push?.({ t: 'accounts.delta', delta });
+          }
+          return flow;
+        }
+        if (method === 'POST' && action === 'cancel' && !extra) {
+          flows.delete(id);
+          return write(commit({ families: { [family]: { ...state.families[family], login: null } } }), { status: 'failed' });
+        }
+        throw new Error('无效登录查询');
+      }
+      if (method !== 'POST' || !isAccountKind(body.kind)) throw new Error('无效登录查询');
+      if (body.kind !== 'api') return start(body.kind, String(body.method ?? ''));
+      body = { ...body, ...body.extra as object, id: body.accountId };
+    }
     if (method === 'GET') {
       switch (path) {
         case '/api/accounts/snapshot': return state;
-        case '/api/accounts/current-login': return currentLogin(q.get('family'));
-        case '/api/account-usage': return usage(get({ family: q.get('family') as AccountFamily, id: q.get('id')! }));
         case '/api/vault/status': return null;
         case '/api/features': {
           const off = { saved: false, active: false, locked: false };
@@ -473,60 +413,12 @@ export function createAccountSnapshotMock(params: URLSearchParams, now = Date.no
           if (!url.search || (q.size === 1 && COMPONENT_GROUPS.some(group => q.get('group') === group))) return components;
           if (url.search !== '?scope=kiro') throw new Error('无效组件查询');
           return { list: [kiroComponent(fixture.get('kiroInstall')), components.list[1]] } satisfies ComponentList;
-        case '/api/kiro':
-          if (url.search === '?loginOnly=1') return kiroLoginStatus();
-          if (url.search) throw new Error('无效登录查询');
-          return {
-            service: { enabled: true, accounts: 4, running: 1, failed: 0, busySessions: 0, outdated: 0, usable: 1 },
-            imports: kiroImports, login: resume('kiro') ?? null,
-          } satisfies KiroStatus;
-        case '/api/kiro/balance': return { subscription: 'KIRO PRO', used: 0.39, limit: 320, resetsAt: null } satisfies KiroBalance;
-        case '/api/accounts/model-map': return { source: { label: 'kiro.rs', autoUpdates: true }, models: modelOptions };
-        case '/api/accounts/group-model-map': {
-          const tag = q.get('tag')!;
-          return { tag, models: state.apiGroups[tag]?.models ?? null, members: state.rows.filter(r => r.family === 'claude' && r.apiTag === tag).length, options: modelOptions };
-        }
-      }
-    }
-    const route = /^\/api\/(?:(agy|codex|pi|codebuddy|dsh)-accounts|accounts|kiro)\/(.+)$/.exec(path);
-    const kind: Kind = path.startsWith('/api/kiro/') ? 'kiro' : (route?.[1] as AccountFamily | undefined) ?? 'claude';
-    const action = route?.[2];
-    if (method === 'POST' && action === 'login') {
-      if (body.accountId != null) get({ family: kind === 'kiro' ? 'claude' : kind, id: String(body.accountId) });
-      const result = start(kind, body);
-      return write(result, resume(kind));
-    }
-    const loginRoute = action && /^login\/([^/]+)(?:\/(code|answer|cancel|callback))?$/.exec(action);
-    if (loginRoute) {
-      const flow = flows.get(kind);
-      if (!flow || flow.login.loginId !== loginRoute[1]) throw new Error('登录不存在');
-      if (method === 'GET' && !loginRoute[2]) return poll(kind, flow);
-      if (method === 'POST') {
-        if (loginRoute[2] === 'cancel') { flows.delete(kind); return write(loginChange(kind, undefined)); }
-        if (flow.login.status !== 'waiting') throw new Error('登录已结束');
-        if (loginRoute[2] === 'answer' && kind === 'pi' && body.promptId === flow.login.prompt?.id) {
-          if (body.promptId === 'p1') {
-            flow.login = { ...flow.login, prompt: codePrompt, url: loginUrl(kind) };
-            return write(commit());
-          }
-          return write(finish(kind, flow));
-        }
-        if (loginRoute[2] === 'callback' && kind === 'kiro' && flow.login.acceptsCallback) {
-          if (!String(body.url ?? '').includes('/callback?')) throw new Error('回调链接不合法，请粘贴浏览器地址栏里的完整链接');
-          return write(finish(kind, flow));
-        }
-        if (loginRoute[2] === 'code' && (kind === 'agy' || kind === 'claude')) {
-          if (kind === 'agy' && ++agyAttempts === 1) {
-            flow.login = { ...flow.login, status: 'failed', error: '授权码无效或已过期，请重新登录' };
-            return write(loginChange(kind, flow));
-          }
-          return write(finish(kind, flow));
-        }
       }
     }
     if (method !== 'POST') throw new Error('模拟页未开放该请求');
-    const family = (route ? kind : body.family) as AccountFamily;
-    const id = (body.id ?? body.account) as string;
+    const target = /^\/api\/manage\/accounts\/([^/]+)\/([^/]+)\/([^/]+)$/.exec(path);
+    const id = target ? decodeURIComponent(target[2]) : body.id as string;
+    const action = target?.[3];
     switch (path) {
       case '/api/accounts/refresh': {
         const row = get(body as unknown as AccountKey);
@@ -547,28 +439,13 @@ export function createAccountSnapshotMock(params: URLSearchParams, now = Date.no
         const next = refreshed(row, at);
         return fail || next.quota.status === 'failed' ? failed(next) : commit({ upserts: [next] });
       }
-      case '/api/accounts/display-group': return displayGroup(body as unknown as AccountDisplayGroupRequest);
-      case '/api/accounts/purge': {
-        const key = { family: body.family as AccountFamily, id };
-        if (body.confirm !== 'purge' || 'force' in body || !isAccountFamily(key.family) || id === 'default'
-          || state.families[key.family].login?.accountId === id || !state.removed.some(r => matches(r, key))
-          || state.rows.some(r => matches(r, key))) throw new Error('请单独确认清理已移除的账号');
-        return commit({ removedRemovals: [key] });
-      }
-      case '/api/components/kiro/update': return components.list[0];
-      case '/api/components/kirocli/update': return components.list[1];
-      case '/api/delegate-default-account': {
-        const group = body.group as DelegateAccountGroup;
-        const accountId = body.accountId as string | null;
-        const result = setDefault(group, accountId);
-        return write(result, { ok: true, group, accountId, defaultAccounts: state.delegateDefaults });
-      }
-      case '/api/accounts/api/models':
-      case '/api/accounts/api': {
+      case '/api/manage/groups': return displayGroup(body as unknown as AccountDisplayGroupRequest);
+      case '/api/manage/api-models':
+      case '/api/manage/logins': {
         const old = id ? get({ family: 'claude', id }) : undefined;
         if (old && (old.family !== 'claude' || !old.api)) throw new Error('不是 API 账号');
         if ((!old || 'baseUrl' in body) && (typeof body.baseUrl !== 'string' || !String(body.apiKey ?? '').trim())) throw new Error('新地址需要模拟密钥');
-        if (path.endsWith('/models')) return { url: `${apiOrigin}/v1/models`, models: ['glm-4.6', 'glm-4.5-air', 'kimi-k2-turbo-preview', 'deepseek-v3.2-exp', 'qwen3-coder-plus-2025-09-23'] };
+        if (path.endsWith('/api-models')) return { url: `${apiOrigin}/v1/models`, models: ['glm-4.6', 'glm-4.5-air', 'kimi-k2-turbo-preview', 'deepseek-v3.2-exp', 'qwen3-coder-plus-2025-09-23'] };
         // 地址省略和显式清空不同。永远不存请求里的地址、密钥，也不把 origin 当完整地址回填。
         const origin = 'baseUrl' in body ? (body.baseUrl ? apiOrigin : null) : old?.api?.origin ?? null;
         const models = 'models' in body ? (body.models ?? undefined) as ApiModelMap | undefined : old?.api?.models;
@@ -576,73 +453,35 @@ export function createAccountSnapshotMock(params: URLSearchParams, now = Date.no
           label: String(body.label ?? old?.label ?? ''), apiTag: String(body.tag ?? old?.apiTag ?? '') || undefined, quota: unavailable,
           api: { ...old?.api, origin, authType: body.authType === 'apiKey' ? 'apiKey' : 'authToken', models } };
         const changed = !old || JSON.stringify(old) !== JSON.stringify(row);
-        return write(changed ? commit({ upserts: [row] }) : commit(), { ok: true, id: row.id });
-      }
-      case '/api/accounts/group-model-map': {
-        const models = body.models as ApiModelMap | null;
-        return write(commit({ apiGroups: { [String(body.tag)]: models && { models } } }));
+        return write(changed ? commit({ upserts: [row] }) : commit(), { kind: 'api', family: 'claude', flowId: `api-L${++seq}`,
+          route: { place: 'host' }, mode: old ? 'relogin' : 'add', targetAccountId: old?.id ?? null,
+          status: 'done', stopping: false, accountId: row.id, createdAt: now, updatedAt: now });
       }
     }
-    if (!isAccountFamily(family)) throw new Error('模拟页未开放该请求');
-    if (action === 'dedupe') {
-      const meta = state.families[family];
-      const skipped = Math.min(1, meta.duplicates);
-      const removed = meta.duplicates - skipped;
-      return write(removed ? commit({ families: { [family]: { ...meta, duplicates: skipped } } }) : commit(), { removed, skipped });
+    if (!target || !isAccountKind(target[1])) throw new Error('模拟页未开放该请求');
+    const family = familyOfKind(target[1]);
+    const key = { family, id };
+    if (action === 'purge') {
+      if (body.confirm !== 'purge' || 'force' in body || id === 'default' || state.families[family].login?.accountId === id
+        || !state.removed.some(r => matches(r, key) && r.kind === target[1]) || state.rows.some(r => matches(r, key))) throw new Error('请单独确认清理已移除的账号');
+      return write(commit({ removedRemovals: [key] }));
     }
-    if (family === 'codebuddy' && action?.endsWith('/main')) {
-      const accountId = decodeURIComponent(action.split('/')[0]!);
-      const source = get({ family, id: accountId });
-      const main: AccountRow = { ...common(`cb-main-${++seq}`, source.label || accountId, clock()), family: 'claude', name: null, quota: unavailable,
-        api: { origin: null, authType: 'authToken' }, apiTag: 'wb', codebuddy: { accountId, loggedIn: true } };
-      return write(commit({ upserts: [main] }), { id: main.id });
-    }
-    const row = get({ family, id });
-    const update = (next: AccountRow, value?: unknown) => write(JSON.stringify(row) === JSON.stringify(next) ? commit() : commit({ upserts: [next] }), value);
-    switch (action ?? path) {
-      case 'label': return update({ ...row, label: String(body.label ?? '') });
+    const row = get(key);
+    if (groupOf(row) !== target[1]) throw new Error('账号类型不符');
+    switch (action) {
+      case 'group': return write(displayGroup({ op: 'set', ...key, groupId: body.groupId as string | null }));
+      case 'disabled':
+        if (body.disabled && row.active) throw new Error('请先切换当前账号');
+        return write(commit({ upserts: [{ ...row, disabled: !!body.disabled }] }));
       case 'remove': {
         const login = state.families[family].login;
         if ('force' in body || row.running || row.isDefault || row.id === 'default'
           || (login && (!login.accountId || login.accountId === id))) throw new Error('账号受保护或正在使用');
         return write(remove(row));
       }
-      case 'switch': {
-        if (row.disabled || row.login.status !== 'loggedIn') throw new Error('账号不可用');
-        const upserts = state.rows.filter(r => r.family === family && r.active !== (r === row)).map(r => ({ ...r, active: r === row }));
-        return write(upserts.length ? commit({ upserts }) : commit());
-      }
-      case '/api/account-disabled': {
-        if (body.disabled === true && row.active) throw new Error('请先切换当前账号');
-        const disabled = body.disabled === true;
-        const delegateDefault = !disabled && (state.delegateDefaults[groupOf(row)] === row.id || row.delegateDefault);
-        return update({ ...row, disabled, delegateDefault });
-      }
-      case '/api/quota-panel-account': return update({ ...row, showInQuota: body.shown === true });
-      case '/api/account-max-runs': return update({ ...row, maxRuns: Number(body.maxRuns) || DEFAULT_DELEGATE_MAX_RUNS });
-      case 'test': {
-        const result = { ok: true, ms: 128, model: `mock-${family}` };
-        return update({ ...row, lastTest: { ...result, at: clock() } }, { ...result, reply: 'OK' });
-      }
-      case 'reset-probe': case 'reset-probe/run': {
-        if (row.family !== 'claude' && row.family !== 'agy' && row.family !== 'codex') break;
-        const enabled = action === 'reset-probe' ? !!body.enabled : !!row.resetProbe?.enabled;
-        const resetProbe = { ...row.resetProbe, enabled, state: 'idle' as const, window: '5h' as const,
-          ...(action === 'reset-probe/run' ? { lastRun: { at: clock(), window: '5h' as const, ok: true } } : {}) };
-        return update({ ...row, resetProbe }, action === 'reset-probe/run' ? resetProbe : undefined);
-      }
-      case 'api-tag': if (row.family === 'claude') return update({ ...row, apiTag: String(body.tag ?? '') || undefined }); break;
-      case 'model-map': {
-        if (row.family !== 'claude') break;
-        const models = (body.models ?? undefined) as ApiModelMap | undefined;
-        return update({ ...row, modelMap: { custom: !!models, autoUpdates: !models, source: 'kiro.rs' },
-          ...(row.kiro ? { kiro: { ...row.kiro, models, modelsCustom: !!models } } : {}), ...(row.api ? { api: { ...row.api, models } } : {}) });
-      }
     }
     throw new Error('模拟页未开放该请求');
   }
-
-  // 没有原 fetch 回退；即使增加新路由、传绝对 URL 或 Request，也只可能命中本地模拟或明确失败。
   const fetch: typeof globalThis.fetch = async (input, init) => {
     try {
       const req = input instanceof Request ? input : null;
@@ -650,16 +489,16 @@ export function createAccountSnapshotMock(params: URLSearchParams, now = Date.no
       const method = (init?.method ?? req?.method ?? 'GET').toUpperCase();
       const raw = init?.body ?? (req && method === 'POST' ? await req.text() : '');
       const body = raw ? JSON.parse(String(raw)) : {};
-      const delay = url.pathname === '/api/accounts/current-login' ? params.get('loginDelay')
+      const delay = method === 'GET' && url.pathname.startsWith('/api/manage/logins/') ? params.get('loginDelay')
         : url.pathname === '/api/accounts/refresh' ? params.get('refreshDelay') : null;
       if (Number(delay) > 0) await new Promise(resolve => setTimeout(resolve, Math.min(5000, Number(delay))));
-      return Response.json(request(url, method, body));
+      const result = request(url, method, body);
+      return result instanceof Response ? result : Response.json(result);
     } catch (e) {
       return Response.json({ error: e instanceof SyntaxError ? '无效请求' : e instanceof Error ? e.message : '模拟请求失败' }, { status: 400 });
     }
   };
-  // 失败态深链走原进度接口，不混入 current-login 的未完成结果。
-  return { fetch, failedLoginId: isAccountFamily(dlg) && resume(dlg)?.status === 'failed' ? resume(dlg)?.loginId : undefined };
+  return { fetch };
 }
 
 // 只有同源静态资源与 Vite 工具可使用原传输。应用路径（含未知 API）从不尝试真实请求。

@@ -1,8 +1,10 @@
+import { groupOf } from '../accountSnapshotMock';
 // 统一配置页假实现：实现 ManageClient 接口，覆盖全部登录流程状态、换位置遇重复、已有流程、节点不通与各种失败。
 // 仅用于本地预览与单元测试；不包含任何真实邮箱、密钥或真实账号，也不做按引擎名的分支判断。
 import {
   ACCOUNT_KIND_FAMILY,
   ACCOUNT_KINDS,
+  type AccountSnapshot,
   type AccountActionName,
   type AccountActionPayloadMap,
   type AccountCapabilities,
@@ -25,7 +27,7 @@ import {
   type TopologyNode,
   type TopologySubscription,
 } from '@cosyee/shared';
-import { LoginInProgressError, type ManageClient } from '../../ui/manage/client';
+import { accountDisplayName, LoginInProgressError, type ManageClient } from '../../ui/manage/client';
 import { effectiveRoute, kindTitle } from '../../ui/manage/logic';
 import type { AccountDisplayMeta, ManageEnvironment } from '../../ui/manage/types';
 
@@ -47,6 +49,7 @@ export type MockScene =
   | 'preparing'
   | 'node-down'
   | 'waiting'
+  | 'login-stopping'
   | 'waiting-code'
   | 'waiting-prompt'
   | 'duplicate'
@@ -55,6 +58,7 @@ export type MockScene =
   | 'failed';
 
 export interface MockManageOptions {
+  snapshot?: AccountSnapshot;
   /** 覆盖部分类型的能力声明（用于测试只支持一处、不可重登、不可挪默认账号等） */
   capabilitiesOverride?: Partial<Record<AccountKind, Partial<AccountCapabilities>>>;
   /** 是否返回空能力列表 */
@@ -624,6 +628,7 @@ function makeFlowSummary(flow: LoginFlowView): LoginFlowSummary {
     route: flow.route,
     mode: flow.mode,
     targetAccountId: flow.targetAccountId,
+    stopping: flow.stopping,
     accountId: flow.accountId,
     status: flow.status,
     hasWaitingPrompt: Boolean(flow.waiting?.prompt),
@@ -637,6 +642,7 @@ function makeFlowSummary(flow: LoginFlowView): LoginFlowSummary {
 
 function makeFlowEvent(flow: LoginFlowView): LoginFlowEvent {
   return {
+    stopping: flow.stopping,
     flowId: flow.flowId,
     kind: flow.kind,
     family: flow.family,
@@ -656,6 +662,7 @@ function buildPresetFlow(scene: MockScene): LoginFlowView | null {
   const now = Date.now();
   const base = {
     flowId: `flow-preset-${scene}`,
+    stopping: false,
     kind: 'claude' as AccountKind,
     family: 'claude' as const,
     route: { place: 'vm', via: 'node', nodeId: 'node-jp' } as Route,
@@ -724,6 +731,8 @@ function buildPresetFlow(scene: MockScene): LoginFlowView | null {
           progress: '请在浏览器中确认授权',
         },
       };
+    case 'login-stopping':
+      return { ...base, mode: 'relogin', targetAccountId: 'acc-claude-vm', status: 'waiting', stopping: true };
     case 'waiting-code':
       return {
         ...base,
@@ -830,13 +839,24 @@ export function createMockManageClient(
     return override ? { ...base, ...override } : base;
   };
 
-  const isEmpty = scene === 'empty';
+  const isEmpty = !!options.snapshot || scene === 'empty';
   const init = isEmpty ? { accounts: [], meta: {} } : makeInitialAccounts(getCapFor);
   let accounts: ManagedAccountView[] = init.accounts.map((a) => ({
     ...a,
     route: a.route ? { ...a.route } : null,
   }));
   const metaMap: Record<string, AccountDisplayMeta> = { ...init.meta };
+  if (options.snapshot) {
+    for (const row of options.snapshot.rows) {
+      const kind = groupOf(row);
+      accounts.push({ kind, family: row.family, id: row.id, label: row.label, place: row.place,
+        route: row.place === 'vm' ? { place: 'vm', via: 'unset' } : row.place ? { place: 'host' } : null,
+        disabled: row.disabled, loggedIn: row.login.status === 'loggedIn', isDefault: row.active,
+        delegateDefaults: row.delegateDefault ? [kind] : [], displayGroup: row.displayGroupId,
+        maxRuns: row.maxRuns, shown: row.showInQuota, movedTo: null, capabilities: getCapFor(kind), reloginProblem: null });
+      metaMap[`${row.family}:${row.id}`] = { row, ...accountDisplayName(row), plan: row.plan };
+    }
+  }
   const nowTs = Date.now();
   if (scene === 'stress') {
     accounts = Array.from({ length: 26 }, (_, idx) => {
@@ -1010,7 +1030,7 @@ export function createMockManageClient(
       return ACCOUNT_KINDS.map((k) => getCapFor(k));
     },
 
-    removed: () => [],
+    removed: () => options.snapshot?.removed ?? [],
     async refresh() {},
     async localImports() { return []; },
     async setShown() {},
@@ -1018,7 +1038,7 @@ export function createMockManageClient(
     async confirmInitialPlace() {},
     async purge() {},
     async dedupe() { return { removed: 0, skipped: 0 }; },
-    async groups() { return []; },
+    async groups() { return options.snapshot?.displayGroups ?? []; },
     async changeGroup() {},
     async models() { return []; },
     async modelMap() { return { source: { label: '示例', autoUpdates: false }, models: [] }; },
@@ -1028,7 +1048,7 @@ export function createMockManageClient(
     async vmPolicy() { return { resident: false, idleMinutes: 10, activeUses: 0 }; },
     async saveVmPolicy(policy) { return { ...policy, activeUses: 0 }; },
     getAccountDisplayMeta(_kind: AccountKind, accountId: string): AccountDisplayMeta | undefined {
-      return metaMap[accountId];
+      return metaMap[`${ACCOUNT_KIND_FAMILY[_kind]}:${accountId}`] ?? metaMap[accountId];
     },
 
     async startLogin(input: StartLoginInput): Promise<LoginFlowView> {
@@ -1057,6 +1077,7 @@ export function createMockManageClient(
 
       if (options.forceStartStatus) {
         const forced: LoginFlowView = {
+          stopping: false,
           flowId,
           kind: input.kind,
           family: ACCOUNT_KIND_FAMILY[input.kind],
@@ -1090,6 +1111,7 @@ export function createMockManageClient(
 
       if (route.place === 'vm' && vm.state === 'missing') {
         const needVm: LoginFlowView = {
+          stopping: false,
           flowId,
           kind: input.kind,
           family: ACCOUNT_KIND_FAMILY[input.kind],
@@ -1111,6 +1133,7 @@ export function createMockManageClient(
       if (route.place === 'vm' && route.via === 'node' && nodeDownSet.has(route.nodeId)) {
         const node = nodes.find((n) => n.id === route.nodeId);
         const downFlow: LoginFlowView = {
+          stopping: false,
           flowId,
           kind: input.kind,
           family: ACCOUNT_KIND_FAMILY[input.kind],
@@ -1133,6 +1156,7 @@ export function createMockManageClient(
       const isDirectImport = input.method === 'importLocal';
       if (hasSecretField || isDirectImport) {
         const doneFlow: LoginFlowView = {
+          stopping: false,
           flowId,
           kind: input.kind,
           family: ACCOUNT_KIND_FAMILY[input.kind],
@@ -1154,6 +1178,7 @@ export function createMockManageClient(
 
       const isDevice = input.method === 'deviceAuth';
       const waitingFlow: LoginFlowView = {
+        stopping: false,
         flowId,
         kind: input.kind,
         family: ACCOUNT_KIND_FAMILY[input.kind],
@@ -1343,6 +1368,7 @@ export function createMockManageClient(
       return cancelled;
     },
 
+    onReconnect: () => () => {},
     subscribeLoginEvents(listener: (event: LoginFlowEvent) => void): () => void {
       flowListeners.add(listener);
       return () => {
@@ -1468,6 +1494,7 @@ export function createMockManageClient(
         error = '所选代理节点暂时连不上，请重试、换节点或改用直连。';
       }
       const relocateFlow: LoginFlowView = {
+        stopping: false,
         flowId,
         kind: target.kind,
         family: ACCOUNT_KIND_FAMILY[target.kind],
@@ -1515,8 +1542,17 @@ export function createMockManageClient(
       emitState();
     },
 
-    async setLabel(_kind: AccountKind, accountId: string, label: string): Promise<void> {
-      accounts = accounts.map((a) => (a.id === accountId ? { ...a, label } : a));
+    async setLabel(kind: AccountKind, accountId: string, label: string): Promise<void> {
+      accounts = accounts.map(a => a.kind === kind && a.id === accountId ? { ...a, label } : a);
+      const key = `${ACCOUNT_KIND_FAMILY[kind]}:${accountId}`;
+      const meta = metaMap[key] ?? metaMap[accountId];
+      if (meta?.row) {
+        const row = { ...meta.row, label };
+        metaMap[key] = { ...meta, row, ...accountDisplayName(row) };
+      } else if (meta?.title) {
+        // 无快照的演示场景用固定标题模拟登录身份。
+        metaMap[accountId] = { ...meta, ...accountDisplayName({ id: accountId, name: meta.title, label }) };
+      }
       emitState();
     },
 

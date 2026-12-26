@@ -4,7 +4,7 @@
 - 交接/纪要复制与回退/安全点/到点 → handoff.md
 - MCP → mcp-sync.md
 - 授权、kiro.rs 手动安装和启停 → account-menu.md
-- 看板/并发 → quota-panel.md
+- 看板/并发/账号管理界面登记表 kindUi → quota-panel.md
 - 停用 → disable.md
 - 模型 → model-map.md
 - API → api-accounts.md

@@ -22,6 +22,13 @@ import type {
 } from '@cosyee/shared';
 import type { AccountDisplayMeta, ManageEnvironment } from './types';
 
+export function accountDisplayName(row: {
+  id: string; label: string; name?: string | null; nickname?: string | null; email?: string | null;
+}) {
+  const title = row.name || row.nickname || row.email || row.label || row.id;
+  return { title, note: row.label !== title ? row.label : undefined };
+}
+
 /** 同一账号已有登录流程时抛出的结构化错误，供界面直接接回原流程 */
 export class LoginInProgressError extends Error {
   readonly code = 'login-in-progress';
@@ -94,6 +101,7 @@ export interface ManageClient {
   resolveDuplicate(flowId: string, decision: 'use-new' | 'discard'): Promise<LoginFlowView>;
   cancelLogin(flowId: string): Promise<LoginFlowView | Pick<LoginFlowView, 'status'>>;
   subscribeLoginEvents(listener: (event: LoginFlowEvent) => void): () => void;
+  onReconnect(listener: () => void): () => void;
 
   /** 换位置与账号维护 */
   setRoute(kind: AccountKind, accountId: string, route: Route, options?: RouteChangeOptions): Promise<RouteChangeResult>;
@@ -124,5 +132,5 @@ export interface ManageClient {
   saveVmPolicy(policy: VmPolicy): Promise<VmPolicyView>;
   topology?: import('../evolve/topology/topology').TopologyModel;
   /** 订阅账号/节点/虚拟机状态变更，触发页面刷新 */
-  subscribeState(listener: (env?: ManageEnvironment) => void): () => void;
+  subscribeState(listener: (env?: ManageEnvironment, displayOnly?: boolean) => void): () => void;
 }
