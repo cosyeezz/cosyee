@@ -175,7 +175,7 @@ const modeCheck = manual
     expect(BUILTIN_MANUAL_SKILLS).toContain(${upper}_FULL_SKILL);`
   : `    expect(isBuiltinSkill(${upper}_FULL_SKILL)).toBe(true);`;
 const modeImport = manual
-  ? `import { BUILTIN_MANUAL_SKILLS } from '../claude/manager.js';\n`
+  ? `import { BUILTIN_MANUAL_SKILLS } from '../capabilities/skillMode.js';\n`
   : `import { isBuiltinSkill } from '@cosyee/shared';\n`;
 
 const testTs = `import fs from 'node:fs';
@@ -319,9 +319,9 @@ out.push(`2. server/src/evolve/userAssets.ts ASSET_DIRS：加 '${dir}'`);
 out.push(`3. server/src/evolve/targets.ts SKILL_DIR_BY_NAME：加 '${name}': '${dir}'`);
 out.push(`4. server/src/evolve/skill.ts EVOLVE_SKILL_DIRS：加 '${full}': '${dir}'（并同步 evolve/skill.test.ts 的键集合断言）`);
 out.push(manual
-  ? `5. server/src/claude/manager.ts BUILTIN_MANUAL_SKILLS：加 '${full}'`
+  ? `5. server/src/capabilities/skillMode.ts BUILTIN_MANUAL_SKILLS：加 '${full}'`
   : `5. shared/src/protocol.ts BUILTIN_SKILLS：加 '${full}'`);
-out.push(`6. 整合外部 skill 时：server/src/claude/manager.ts BUILTIN_OVERLAP_SKILLS 加 '${full}': [...]`);
+out.push(`6. 整合外部 skill 时：server/src/capabilities/skillMode.ts BUILTIN_OVERLAP_SKILLS 加 '${full}': [...]`);
 out.push('7. 填写 assets/SKILL.md 正文与 references/，按 references/writing.md 自查');
 out.push(`验证：npm test -w server -- builtinSkills ${dir} evolve && npm run typecheck`);
 process.stdout.write(out.join('\n') + '\n');

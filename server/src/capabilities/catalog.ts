@@ -13,7 +13,7 @@ import { capabilityId, compatibilityMode, digest, type Binding, type AccessRule 
 import { loadShared, skillDocument, type SharedSkill, type SkillEnvironment } from './skills.js';
 import { requireSafe } from './files.js';
 import { modes } from './preferences.js';
-import { activeOverlapBases, resolveSkillMode } from './skillMode.js';
+import { resolveSkillMode } from './skillMode.js';
 
 export interface Offered {
   name: string;
@@ -127,19 +127,23 @@ function builtin(dir: string, name: string) {
   builtinCache.set(key, {mtimeNs: stat.mtimeNs, ctimeNs: stat.ctimeNs, size: stat.size, ino: stat.ino, value});
   return value;
 }
+const NO_OVERLAP: ReadonlySet<string> = new Set();
+
 function skill(scope: Binding, row: SharedSkill | {name: string; version: string; description: string; dir: string},
-               existing: Readonly<Record<string, SkillMode>>, overlapHidden: ReadonlySet<string>): Definition {
+               existing: Readonly<Record<string, SkillMode>>): Definition {
   const {name, description, version, dir} = row;
   const kind = 'skill';
   const range = 'range' in row ? row.range : 'builtin';
   const origin = range === 'builtin' ? 'builtin' : 'shared';
   const provider = origin === 'builtin' ? 'cosyee' : 'agents';
   const id = capabilityId(scope, {name, kind, range, origin, provider});
+  // 目录层保留技能自身的全局/用户默认模式，不把内置重叠隐藏固化进 defaultMode；
+  // 重叠隐藏由 CapabilitySession 按本会话实际生效的内置技能动态计算。
   const mode = resolveSkillMode({
     name,
     origin,
     userOverrides: existing,
-    overlapHidden,
+    overlapHidden: NO_OVERLAP,
     onDisk: true,
   });
   const document = () => {
@@ -157,17 +161,16 @@ function skill(scope: Binding, row: SharedSkill | {name: string; version: string
 export function skills(scope: Binding, env: SkillEnvironment, plugin: string | undefined,
                        existing: Readonly<Record<string, SkillMode>>, only?: ReadonlySet<string>) {
   const result: Definition[] = [];
-  const overlapHidden = activeOverlapBases({ userOverrides: existing });
   if (plugin) {
     for (const row of builtinSkills(plugin)) {
       if (only && !only.has(row.name.normalize('NFC').toLowerCase())) continue;
       try {
         const {version, description} = builtin(row.dir, row.name);
-        result.push(skill(scope, {...row, version, description}, existing, overlapHidden));
+        result.push(skill(scope, {...row, version, description}, existing));
       } catch { /* missing generated asset */ }
     }
   }
-  for (const row of loadShared(env,only)) result.push(skill(scope, row, existing, overlapHidden));
+  for (const row of loadShared(env,only)) result.push(skill(scope, row, existing));
   const byName = new Map<string, Definition[]>();
   for (const d of result) {
     const key = d.name.normalize('NFC').toLowerCase();

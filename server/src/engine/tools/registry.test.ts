@@ -1,22 +1,32 @@
 import { describe, expect, it } from 'vitest';
+import { COSYEE_DEFS } from '../../context.js';
 import {
   CONFIRM_INTENT_TOOL_NAME,
   DELEGATE_AUX_TOOL_NAMES,
   DELEGATE_TOOL_NAME,
   DELEGATE_TOOL_NAMES,
+  DELEGATE_TOOLS,
   RECORD_DECISION_TOOL_NAME,
   REQUEST_COMPACTION_TOOL_NAME,
 } from '../../delegate/mcp.js';
 import { OWN_TOOL_NAMES } from '../../evolve/targets.js';
 import { mainPromptPreview } from '../../systemPrompt/preview.js';
+import type { RunnerInit } from '../../claude/runnerTypes.js';
+import type { ResourceRequest } from '../contract.js';
+import { definitions } from '../host/appResources.js';
 import { buildToolCatalog, eagerBridgeTool, hostBridgeTools } from '../kit/catalog.js';
 import { hostedName, hostedPermission } from './hosted.js';
 import {
   DELEGATE_HOST_TOOL_CANONICAL_NAMES,
+  DELEGATE_HOST_TOOL_NAMES,
+  HOST_DEFINITION_TOOL_NAMES,
   HOST_TOOLS,
+  HOSTED_KIT_TOOL_NAMES,
+  LEGACY_AGENT_HOST_TOOL_NAMES,
   OVERRIDABLE_HOST_TOOL_NAMES,
   PREVIEW_MAIN_HOST_TOOLS,
   SUBAGENT_GUARDED_MAIN_TOOLS,
+  selectByRegistry,
 } from './registry.js';
 
 describe('宿主工具唯一登记表（registry.ts）与派生一致性', () => {
@@ -155,5 +165,67 @@ describe('宿主工具唯一登记表（registry.ts）与派生一致性', () =>
     expect(preview.tools.find((t) => t.name === 'confirm_intent')?.description).not.toBe('Should not apply');
     expect(preview.tools.find((t) => t.name === 'record_decision')?.description).not.toBe('Should not apply');
     expect(preview.tools.find((t) => t.name === 'session_send')?.description).not.toBe('Should not apply');
+  });
+
+  it('DELEGATE_TOOLS、LEGACY_AGENT_HOST_TOOL_NAMES、context.COSYEE_DEFS 与 appResources.definitions 均由登记表派生，对不上时报错', () => {
+    // 1. delegate/mcp.ts DELEGATE_TOOLS 顺序与成员由登记表决定
+    expect(DELEGATE_TOOLS.map((t) => t.name)).toEqual(DELEGATE_HOST_TOOL_NAMES);
+
+    // 2. appTools.ts 旧代理工具集合由登记表派生
+    expect([...LEGACY_AGENT_HOST_TOOL_NAMES]).toEqual([
+      'delegate',
+      'delegate_send',
+      'delegate_stop',
+      'delegate_result',
+      'delegate_agents',
+      'session_send',
+    ]);
+
+    // 3. context.ts COSYEE_DEFS 说明清单由登记表派生
+    expect([...COSYEE_DEFS.keys()]).toEqual(PREVIEW_MAIN_HOST_TOOLS.map((t) => t.name));
+
+    // 4. appResources.ts definitions() 全开关启用时的工具名单与顺序由登记表决定
+    const req: ResourceRequest = {
+      type: 'codex',
+      accountId: 'acc-1',
+      sessionId: 'sess-1',
+      cwd: process.cwd(),
+      kind: 'chat',
+      ephemeral: false,
+      unattended: false,
+    };
+    const allDefs = definitions(
+      {
+        engine: 'codex',
+        accountId: 'acc-1',
+        onNativeId() {},
+        intent: async () => ({ outcome: 'confirmed' }),
+        requestCompaction: () => undefined,
+        init: {
+          sessionId: 'sess-1',
+          cwd: process.cwd(),
+          isNew: true,
+          config: { model: 'gpt-5', effort: 'medium' },
+          hooks: {},
+          capabilities: {} as never,
+          delegateJobs: {} as never,
+          sessionSend: async () => ({ ok: true } as never),
+          decisions: {} as never,
+          vaultDeps: { vault: {} as never, cards: {} as never },
+        } as unknown as RunnerInit,
+      },
+      req,
+      true,
+    );
+    expect(allDefs.map((d) => d.name)).toEqual([...HOSTED_KIT_TOOL_NAMES, ...HOST_DEFINITION_TOOL_NAMES]);
+
+    // 5. 登记表与定义表对不上（缺少定义或存在未登记的孤立定义）时必须抛出异常
+    const defsMap = new Map([
+      ['a', { name: 'a' }],
+      ['b', { name: 'b' }],
+    ]);
+    expect(selectByRegistry(['b', 'a'], defsMap, 'test').map((d) => d.name)).toEqual(['b', 'a']);
+    expect(() => selectByRegistry(['a', 'b', 'missing'], defsMap, 'test')).toThrow(/missing/);
+    expect(() => selectByRegistry(['a'], defsMap, 'test')).toThrow(/b/);
   });
 });

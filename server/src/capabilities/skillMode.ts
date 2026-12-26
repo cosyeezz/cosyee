@@ -73,6 +73,7 @@ function lookupOverride(
 ): SkillMode | undefined {
   if (!settings) return undefined;
   if (Object.hasOwn(settings, id)) return settings[id];
+  if (isCosyeeSkill(id)) return undefined;
   const base = skillBase(id);
   if (Object.hasOwn(settings, base)) return settings[base];
   return undefined;

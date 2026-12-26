@@ -1,7 +1,12 @@
 // Cosyee 内置委派与控制工具的定义及覆盖辅助函数。
 // 工具逻辑与任务状态在 DelegateJobs（jobs.ts，由 Manager 持有，比 runner / CLI 进程活得久）。
 import { DELEGATE_ROUTE_SUBTYPE } from '@cosyee/shared';
-import { DELEGATE_HOST_TOOL_CANONICAL_NAMES, hostToolCanonicalName } from '../engine/tools/registry.js';
+import {
+  DELEGATE_HOST_TOOL_CANONICAL_NAMES,
+  DELEGATE_HOST_TOOL_NAMES,
+  hostToolCanonicalName,
+  selectByRegistry,
+} from '../engine/tools/registry.js';
 import type { Json } from '../transcript.js';
 import { BUILTIN_AGENTS, type DelegateAgent } from './agents.js';
 import type { BackendResult, BackendRunOptions } from './backend.js';
@@ -229,7 +234,26 @@ export const DELEGATE_AGENTS_TOOL = {
   annotations: READ_ONLY,
 };
 
-export const DELEGATE_TOOLS = [DELEGATE_TOOL, DELEGATE_SEND_TOOL, DELEGATE_STOP_TOOL, DELEGATE_RESULT_TOOL, DELEGATE_AGENTS_TOOL];
+type DelegateToolEntry =
+  | typeof DELEGATE_TOOL
+  | typeof DELEGATE_SEND_TOOL
+  | typeof DELEGATE_STOP_TOOL
+  | typeof DELEGATE_RESULT_TOOL
+  | typeof DELEGATE_AGENTS_TOOL;
+
+const DELEGATE_TOOL_DEFS = new Map<string, DelegateToolEntry>([
+  [DELEGATE_TOOL.name, DELEGATE_TOOL],
+  [DELEGATE_SEND_TOOL.name, DELEGATE_SEND_TOOL],
+  [DELEGATE_STOP_TOOL.name, DELEGATE_STOP_TOOL],
+  [DELEGATE_RESULT_TOOL.name, DELEGATE_RESULT_TOOL],
+  [DELEGATE_AGENTS_TOOL.name, DELEGATE_AGENTS_TOOL],
+]);
+
+export const DELEGATE_TOOLS: DelegateToolEntry[] = selectByRegistry(
+  DELEGATE_HOST_TOOL_NAMES,
+  DELEGATE_TOOL_DEFS,
+  'DELEGATE_TOOLS',
+);
 /** 带 mcp__cosyee__ 前缀的完整工具名（放行权限用，从统一宿主工具登记表派生） */
 export const DELEGATE_TOOL_NAMES = [...DELEGATE_HOST_TOOL_CANONICAL_NAMES];
 /** 跟随 delegate 一起启停的辅助工具（不允许单独停用） */

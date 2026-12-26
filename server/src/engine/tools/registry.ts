@@ -23,6 +23,10 @@ export interface HostToolEntry {
   readonly promptTarget?: `tool:${string}`;
   /** 是否属于 delegate 系列工具（用于 delegate/mcp.ts 名单派生） */
   readonly delegateGroup?: boolean;
+  /** 是否属于旧委派/协作工具（用于 appTools.ts 的 legacyAgent 门禁） */
+  readonly legacyAgent?: boolean;
+  /** 在 appResources.ts definitions() 中的排列顺序（未设置则不经 MCP definitions 下发） */
+  readonly definitionsOrder?: number;
   /** 在宿主桥目录 HOST_BRIDGE_META 中的来源标记 */
   readonly bridgeSource?: 'mcp:cosyee' | 'hosted';
   /** 在宿主桥目录 HOST_BRIDGE_META 中的中文说明 */
@@ -47,6 +51,7 @@ export const HOST_TOOLS: readonly HostToolEntry[] = [
     mainOnly: true,
     eager: true,
     overridable: false,
+    definitionsOrder: 1,
     bridgeSource: 'mcp:cosyee',
     bridgeDescription: '按需发现可用的工具和技能',
   },
@@ -103,6 +108,8 @@ export const HOST_TOOLS: readonly HostToolEntry[] = [
     overridable: true,
     promptTarget: 'tool:delegate',
     delegateGroup: true,
+    legacyAgent: true,
+    definitionsOrder: 2,
     bridgeSource: 'mcp:cosyee',
     bridgeDescription: '向子代理委派独立任务（支持前台等待或后台并发）',
     bridgeOrder: 5,
@@ -118,6 +125,8 @@ export const HOST_TOOLS: readonly HostToolEntry[] = [
     overridable: true,
     promptTarget: 'tool:delegate_send',
     delegateGroup: true,
+    legacyAgent: true,
+    definitionsOrder: 3,
     bridgeSource: 'mcp:cosyee',
     bridgeDescription: '向运行中的委派子代理追加消息或指令',
     bridgeOrder: 6,
@@ -133,6 +142,8 @@ export const HOST_TOOLS: readonly HostToolEntry[] = [
     overridable: true,
     promptTarget: 'tool:delegate_stop',
     delegateGroup: true,
+    legacyAgent: true,
+    definitionsOrder: 4,
     bridgeSource: 'mcp:cosyee',
     bridgeDescription: '终止指定的委派子代理任务',
     bridgeOrder: 7,
@@ -148,6 +159,8 @@ export const HOST_TOOLS: readonly HostToolEntry[] = [
     overridable: true,
     promptTarget: 'tool:delegate_result',
     delegateGroup: true,
+    legacyAgent: true,
+    definitionsOrder: 5,
     bridgeSource: 'mcp:cosyee',
     bridgeDescription: '查询委派子代理的运行状态与输出结果',
     bridgeOrder: 8,
@@ -163,6 +176,8 @@ export const HOST_TOOLS: readonly HostToolEntry[] = [
     overridable: true,
     promptTarget: 'tool:delegate_agents',
     delegateGroup: true,
+    legacyAgent: true,
+    definitionsOrder: 6,
     bridgeSource: 'mcp:cosyee',
     bridgeDescription: '列出当前可用的委派子代理类型与路由',
     bridgeOrder: 9,
@@ -178,6 +193,7 @@ export const HOST_TOOLS: readonly HostToolEntry[] = [
     eager: true,
     overridable: true,
     promptTarget: 'tool:request_compaction',
+    definitionsOrder: 9,
     bridgeSource: 'mcp:cosyee',
     bridgeDescription: '向宿主申请在安全边界压缩当前会话上下文',
     bridgeOrder: 10,
@@ -191,6 +207,7 @@ export const HOST_TOOLS: readonly HostToolEntry[] = [
     subagentGuard: true,
     eager: true,
     overridable: false,
+    definitionsOrder: 8,
     bridgeSource: 'mcp:cosyee',
     bridgeDescription: '记录关键设计决策与里程碑到会话纪要',
     bridgeOrder: 11,
@@ -203,6 +220,7 @@ export const HOST_TOOLS: readonly HostToolEntry[] = [
     mainOnly: false,
     eager: false,
     overridable: false,
+    definitionsOrder: 10,
     bridgeSource: 'mcp:cosyee',
     bridgeDescription: '在被截短的工具结果里查找',
     bridgeOrder: 12,
@@ -215,6 +233,7 @@ export const HOST_TOOLS: readonly HostToolEntry[] = [
     subagentGuard: true,
     eager: true,
     overridable: false,
+    definitionsOrder: 11,
     bridgeSource: 'mcp:cosyee',
     bridgeDescription: '执行高影响操作前弹出意图确认卡片',
     bridgeOrder: 13,
@@ -228,6 +247,8 @@ export const HOST_TOOLS: readonly HostToolEntry[] = [
     mainOnly: false,
     eager: true,
     overridable: false,
+    legacyAgent: true,
+    definitionsOrder: 7,
     bridgeSource: 'mcp:cosyee',
     bridgeDescription: '向同机或跨机的其他会话发送协作消息',
     bridgeOrder: 14,
@@ -241,6 +262,7 @@ export const HOST_TOOLS: readonly HostToolEntry[] = [
     mainOnly: false,
     eager: false,
     overridable: false,
+    definitionsOrder: 12,
     bridgeSource: 'mcp:cosyee',
     bridgeDescription: '将敏感凭据或私密信息加密存入隐私库',
     bridgeOrder: 15,
@@ -253,6 +275,7 @@ export const HOST_TOOLS: readonly HostToolEntry[] = [
     mainOnly: false,
     eager: false,
     overridable: false,
+    definitionsOrder: 13,
     bridgeSource: 'mcp:cosyee',
     bridgeDescription: '按关键词检索隐私库中的条目摘要',
     bridgeOrder: 16,
@@ -265,6 +288,7 @@ export const HOST_TOOLS: readonly HostToolEntry[] = [
     mainOnly: false,
     eager: false,
     overridable: false,
+    definitionsOrder: 14,
     bridgeSource: 'mcp:cosyee',
     bridgeDescription: '读取隐私库条目的非敏感元数据详情',
     bridgeOrder: 17,
@@ -277,6 +301,7 @@ export const HOST_TOOLS: readonly HostToolEntry[] = [
     mainOnly: false,
     eager: false,
     overridable: false,
+    definitionsOrder: 15,
     bridgeSource: 'mcp:cosyee',
     bridgeDescription: '经用户授权后提取隐私库中的敏感密钥值',
     bridgeOrder: 18,
@@ -344,10 +369,31 @@ export const OVERRIDABLE_HOST_TOOL_NAMES = HOST_TOOLS.filter((t) => t.overridabl
   | 'request_compaction'
 )[];
 
+/** 委派系列工具的裸名列表（顺序由登记表决定） */
+export const DELEGATE_HOST_TOOL_NAMES: readonly string[] = HOST_TOOLS
+  .filter((t) => t.delegateGroup)
+  .map((t) => t.name);
+
 /** 委派系列工具的规范名列表 */
 export const DELEGATE_HOST_TOOL_CANONICAL_NAMES: readonly string[] = HOST_TOOLS
   .filter((t) => t.delegateGroup)
   .map((t) => t.canonicalName);
+
+/** 旧委派/协作工具裸名集合（用于 appTools.ts 的 legacyAgent 门禁） */
+export const LEGACY_AGENT_HOST_TOOL_NAMES: ReadonlySet<string> = new Set(
+  HOST_TOOLS.filter((t) => t.legacyAgent).map((t) => t.name),
+);
+
+/** 非 Claude 引擎下发的宿主套件工具名（Skill / 计划模式 / 问答卡） */
+export const HOSTED_KIT_TOOL_NAMES: readonly string[] = HOST_TOOLS
+  .filter((t) => t.bridgeSource === 'hosted')
+  .map((t) => t.name);
+
+/** appResources.ts definitions() 中宿主 MCP 工具的唯一下发顺序 */
+export const HOST_DEFINITION_TOOL_NAMES: readonly string[] = HOST_TOOLS
+  .filter((t) => t.definitionsOrder !== undefined)
+  .sort((a, b) => a.definitionsOrder! - b.definitionsOrder!)
+  .map((t) => t.name);
 
 /** 在 appTools.dispatch 入口直接拦截子代理调用的主会话工具名集合 */
 export const SUBAGENT_GUARDED_MAIN_TOOLS: ReadonlySet<string> = new Set(
@@ -358,3 +404,16 @@ export const SUBAGENT_GUARDED_MAIN_TOOLS: ReadonlySet<string> = new Set(
 export const PREVIEW_MAIN_HOST_TOOLS: readonly HostToolEntry[] = HOST_TOOLS
   .filter((t) => t.previewOrder !== undefined)
   .sort((a, b) => a.previewOrder! - b.previewOrder!);
+
+/** 按登记表顺序提取并校验定义映射与登记表完全一致（缺定义或存在未登记孤立定义时抛错） */
+export function selectByRegistry<T>(names: readonly string[], defs: ReadonlyMap<string, T>, label: string): T[] {
+  const expected = new Set(names);
+  for (const key of defs.keys()) {
+    if (!expected.has(key)) throw new Error(`${label}: definition "${key}" is not registered in HOST_TOOLS`);
+  }
+  return names.map((name) => {
+    const def = defs.get(name);
+    if (def === undefined) throw new Error(`${label}: missing definition for registered tool "${name}"`);
+    return def;
+  });
+}

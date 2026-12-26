@@ -581,7 +581,6 @@ export interface SkillStore {
 }
 
 /** MCP 服务器还在连接（pending）时，隔多久再采一次上下文、最多几次 */
-export { BUILTIN_MANUAL_SKILLS };
 /** skill 映射的稳定签名（键排序后序列化），用于判断是否需要补发 */
 const legacySkillMode = (v: SkillPolicyView): SkillMode =>
   v.mode === 'resident' ? 'on' : v.mode === 'disabled' ? 'off' : 'user-invocable-only';
@@ -4522,7 +4521,7 @@ export class Manager {
           const stored = this.skills?.get() ?? {};
           if (stored[name] === 'off') return false;
           if (isCosyeeSkill(name)) return true;
-          return !isForcedOffSkill({ name, overlapHidden: activeOverlapBases({ userOverrides: stored }), onDisk: true });
+          return !isUnusableSkill(name, true);
         }
         const canonical = canonicalCosyeeToolName(name);
         return !isHostBlockedTool(canonical, engine) && (isLockedTool(canonical, engine) ||

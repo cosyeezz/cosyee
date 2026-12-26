@@ -14,7 +14,7 @@ import { createResourceResolver } from '../resources/application.js';
 import { toolAllowed } from '../resources/tools.js';
 import { RuntimeGate } from '../runtime/gate.js';
 import { claudeSdk, hostedDefinition, hostedPermission, hostRegistrations } from '../tools/hosted.js';
-import { SUBAGENT_GUARDED_MAIN_TOOLS } from '../tools/registry.js';
+import { LEGACY_AGENT_HOST_TOOL_NAMES, SUBAGENT_GUARDED_MAIN_TOOLS } from '../tools/registry.js';
 import { EngineTools, permittedInMode, type ToolDefinition, type ToolScope } from '../tools/session.js';
 import { appResources, liveDeny } from './appResources.js';
 import { appDelegateContext } from './appToolsDelegate.js';
@@ -36,7 +36,6 @@ export interface AppToolContext {
   requestCompaction?(focus: string): string | undefined;
 }
 
-const oldAgentNames = new Set(['delegate','delegate_send','delegate_stop','delegate_result','delegate_agents','session_send']);
 type LegacyPermit = (call: Readonly<CosyeeToolCall>) => boolean;
 export interface AppToolOptions {
   /** Optional trusted registration. Aborted on ownership loss. Never supplied by a tool call. */
@@ -307,10 +306,10 @@ export function createAppTools(options: AppToolOptions = {}) {
       return text(`${name} 只能在主会话调用，不能在子代理中调用。`, true);
     }
     if (signal.aborted) throw cancelled();
-    if (entry.agents && (oldAgentNames.has(name) || agentNames.some(n => n === name)) &&
+    if (entry.agents && (LEGACY_AGENT_HOST_TOOL_NAMES.has(name) || agentNames.some(n => n === name)) &&
         (request.kind !== 'chat' || request.ephemeral || request.unattended || request.policy?.tools?.unattended ||
          entry.agentAccess?.() !== true)) throw fault('UNSUPPORTED', 'Agent authority revoked');
-    if (entry.agents && oldAgentNames.has(name) &&
+    if (entry.agents && LEGACY_AGENT_HOST_TOOL_NAMES.has(name) &&
         (call.subagent || !init.capabilities || init.capabilities !== entry.capability ||
          owner(sessionId) !== entry || entry.legacy?.(call) !== true))
       throw fault('UNSUPPORTED','Legacy agent access denied');

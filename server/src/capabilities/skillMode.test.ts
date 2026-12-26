@@ -8,6 +8,7 @@ import type { ResourceRequest } from '../engine/contract.js';
 import { testDual } from '../engine/testing/testDual.js';
 import { resolveSkills } from '../engine/resources/applicationSkills.js';
 import { skills as catalogSkills } from './catalog.js';
+import { CapabilityService } from './service.js';
 import type { Binding } from './access.js';
 import {
   BUILTIN_MANUAL_SKILLS,
@@ -162,9 +163,10 @@ describe('skillMode 唯一规则与三方对照', () => {
       for (const [name, expectedMode] of Object.entries(c.expected)) {
         const origin = name.startsWith('cosyee:') ? 'builtin' : 'shared';
         const direct = resolveSkillMode({ name, origin, userOverrides: c.userOverrides, overlapHidden, onDisk: true });
+        const catalogExpected = resolveSkillMode({ name, origin, userOverrides: c.userOverrides, overlapHidden: new Set(), onDisk: true });
         expect(direct, `${c.label} / pure / ${name}`).toBe(expectedMode);
         expect(runtimeMap.get(name), `${c.label} / runtime / ${name}`).toBe(expectedMode);
-        expect(catalogMap.get(name), `${c.label} / catalog / ${name}`).toBe(expectedMode);
+        expect(catalogMap.get(name), `${c.label} / catalog / ${name}`).toBe(catalogExpected);
       }
     }
   });
@@ -226,7 +228,7 @@ describe('skillMode 唯一规则与三方对照', () => {
       expect(runtime.get('cosyee:2fa')).toBe('user-invocable-only');
       expect(catalogMap.get('cosyee:2fa')).toBe('user-invocable-only');
       expect(runtime.get('docx')).toBe('off');
-      expect(catalogMap.get('docx')).toBe('off');
+      expect(catalogMap.get('docx')).toBe('user-invocable-only');
       // 非 Claude 引擎（含 kirocli / agy）支持 deferred
       expect(defs.find((d) => d.name === 'cosyee:hello')?.supported).toContain('deferred');
     }
@@ -283,5 +285,101 @@ describe('skillMode 唯一规则与三方对照', () => {
     // 用户把 docx 设为 off：策略关掉 offices → docx 仍尊重用户设置的 off
     const userOff = createManager({ docx: 'off' });
     expect(userOff.skillModes('s1', '/tmp/proj', policy('disabled')).docx).toBe('off');
+  });
+
+  it('内置技能只按完整名读用户设置，裸名外部设置不影响同名内置技能与 activeOverlapBases', () => {
+    const bareOff: Record<string, SkillMode> = { hello: 'off', offices: 'off' };
+    expect(resolveSkillMode({ name: 'cosyee:hello', origin: 'builtin', userOverrides: bareOff })).toBe('on');
+    expect(resolveSkillMode({ name: 'cosyee:offices', origin: 'builtin', userOverrides: bareOff })).toBe('on');
+    expect(activeOverlapBases({ userOverrides: bareOff }).has('docx')).toBe(true);
+    // 按完整名关闭时仍正常生效
+    expect(resolveSkillMode({ name: 'cosyee:hello', origin: 'builtin', userOverrides: { 'cosyee:hello': 'off' } })).toBe('off');
+    expect(activeOverlapBases({ userOverrides: { 'cosyee:offices': 'off' } }).has('docx')).toBe(false);
+    // 外部技能的裸名回退查找不变
+    expect(
+      resolveSkillMode({
+        name: 'anthropic-skills:docx',
+        origin: 'external',
+        userOverrides: { 'cosyee:offices': 'off', docx: 'off' },
+      }),
+    ).toBe('off');
+  });
+
+  it('真实能力链路：会话策略关掉 cosyee:offices 后被盖住的外部 docx 恢复用户设置，重开时重新盖住，用户禁用时保持 off', () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'cosyee-skill-policy-real-'));
+    dirs.push(root);
+    const home = path.join(root, 'home');
+    const project = path.join(root, 'proj');
+    const plugin = path.join(home, '.cosyee', 'claude-plugin');
+    const addSkill = (base: string, name: string) => {
+      const dir = path.join(base, 'skills', name);
+      fs.mkdirSync(dir, { recursive: true });
+      fs.writeFileSync(path.join(dir, 'SKILL.md'), `---\ndescription: ${name}\n---\n正文\n`);
+    };
+    addSkill(plugin, 'offices');
+    addSkill(path.join(project, '.agents'), 'docx');
+    const saved = process.env.COSYEE_HOME;
+    process.env.COSYEE_HOME = path.join(home, '.cosyee');
+    try {
+      const openReal = (stored: Record<string, SkillMode>, stateSubdir: string) => {
+        const capabilities = new CapabilityService({ state: path.join(root, stateSubdir) });
+        const m = new Manager({
+          dual: testDual(),
+          skills: { get: () => stored, set: () => stored },
+          capabilities,
+          pluginDir: () => plugin,
+        } as never);
+        const raw = m as unknown as {
+          openCapabilities: (id: string, cwd: string, account?: { id: string }) => NonNullable<ReturnType<CapabilityService['get']>>;
+          skillModes: (id: string, cwd: string | null, policies?: Map<string, SkillPolicyView>) => Record<string, SkillMode>;
+        };
+        const session = raw.openCapabilities('s', project, { id: 'a' });
+        return { m: raw, session };
+      };
+
+      // 场景 1：用户把 docx 设为 on 且已确认；会话策略关掉 cosyee:offices → docx 恢复 on；重开 → docx 变回 off
+      const { m: m1, session: s1 } = openReal({ docx: 'on' }, 'state-on');
+      const pol0 = s1.skillPolicies();
+      expect(pol0.get('docx')?.mode).toBe('disabled');
+      expect(s1.effectiveSkills(m1.skillModes('s', project, pol0)).docx).toBe('off');
+
+      // 确认项目外部技能 docx 的全局 on 选择
+      const selection = pol0.get('docx')?.selection;
+      expect(selection).toBeTruthy();
+      s1.prepareGlobalSelection({ docx: 'on' }, { docx: selection! })();
+
+      // 会话策略关掉 cosyee:offices
+      const view1 = s1.view();
+      const offices1 = view1.items.find((i) => i.name === 'cosyee:offices')!;
+      s1.edit({ id: offices1.id, mode: 'disabled', revision: view1.revision });
+
+      const polDisabled = s1.skillPolicies();
+      expect(polDisabled.get('cosyee:offices')?.mode).toBe('disabled');
+      expect(polDisabled.get('docx')?.mode).toBe('resident');
+      expect(polDisabled.get('docx')?.block).toBeUndefined();
+      expect(s1.effectiveSkills(m1.skillModes('s', project, polDisabled)).docx).toBe('on');
+
+      // 反方向：会话策略重新打开 cosyee:offices → docx 重新被盖住
+      const view2 = s1.view();
+      s1.edit({ id: offices1.id, mode: 'resident', revision: view2.revision });
+      const polReenabled = s1.skillPolicies();
+      expect(polReenabled.get('cosyee:offices')?.mode).toBe('resident');
+      expect(polReenabled.get('docx')?.mode).toBe('disabled');
+      expect(s1.effectiveSkills(m1.skillModes('s', project, polReenabled)).docx).toBe('off');
+      s1.close();
+
+      // 场景 2：用户自己把 docx 设为 off → 会话策略关掉 cosyee:offices 后 docx 仍为 off
+      const { m: m2, session: s2 } = openReal({ docx: 'off' }, 'state-off');
+      const viewOff = s2.view();
+      const offices2 = viewOff.items.find((i) => i.name === 'cosyee:offices')!;
+      s2.edit({ id: offices2.id, mode: 'disabled', revision: viewOff.revision });
+      const polOff = s2.skillPolicies();
+      expect(polOff.get('docx')?.mode).toBe('disabled');
+      expect(s2.effectiveSkills(m2.skillModes('s', project, polOff)).docx).toBe('off');
+      s2.close();
+    } finally {
+      if (saved === undefined) delete process.env.COSYEE_HOME;
+      else process.env.COSYEE_HOME = saved;
+    }
   });
 });

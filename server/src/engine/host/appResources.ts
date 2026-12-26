@@ -24,6 +24,7 @@ import { fault, type CosyeeToolSpec, type ResourceRequest } from '../contract.js
 import { isAcpEngine } from '../types.js';
 import { defaultCosyeeTools } from '../resources/catalog.js';
 import { toolAllowed, toolCategory } from '../resources/tools.js';
+import { HOST_DEFINITION_TOOL_NAMES, HOSTED_KIT_TOOL_NAMES } from '../tools/registry.js';
 import type { LocalResources } from '../resources/application.js';
 import type { AppToolContext } from './appTools.js';
 import type { StartInputs } from './mainEngine.js';
@@ -76,6 +77,9 @@ function skillModes(value: unknown): Record<string, SkillMode> {
   return Object.fromEntries(entries);
 }
 
+const HOSTED_KIT_TOOL_SET: ReadonlySet<string> = new Set(HOSTED_KIT_TOOL_NAMES);
+const HOST_DEFINITION_TOOL_SET: ReadonlySet<string> = new Set(HOST_DEFINITION_TOOL_NAMES);
+
 export function definitions(
   c: AppToolContext,
   r: ResourceRequest,
@@ -86,27 +90,41 @@ export function definitions(
   if (r.ephemeral || r.kind !== 'chat') return [];
   const snap = overrides ?? readToolOverrides();
   const ov = snap.overrides;
-  const defs = [
-    ...(init.capabilities ? [searchTool] : []),
-    ...(init.delegateJobs
-      ? [
-          delegateTool(
-            listAgents(agentScope(init)),
-            applyToolOverride(DELEGATE_TOOL_BASE, ov, { placeholders: [AGENT_LIST_PLACEHOLDER], source: snap.source }),
-          ),
-          ...DELEGATE_TOOLS.slice(1).map((t) => applyToolOverride(t, ov, { source: snap.source })),
-        ]
-      : []),
-    ...(init.sessionSend ? [SESSION_SEND_TOOL] : []),
-    ...(init.decisions ? [RECORD_NOTE_TOOL] : init.decisionStore ? [RECORD_DECISION_TOOL] : []),
-    ...(init.decisions && c.requestCompaction ? [applyToolOverride(REQUEST_COMPACTION_TOOL, ov, { source: snap.source })] : []),
-    ...(recall ? [SEARCH_TOOL_SPEC] : []),
-    ...(c.intent ? [CONFIRM_INTENT_TOOL] : []),
-    ...(init.vaultDeps ? vaultTools({ ...init.vaultDeps, sessionId: init.sessionId, immediate: false }).map(t => t.def) : []),
-  ];
-  // 非 Claude 驱动拦截卡片；按引擎目录排除原生工具（例如 Agy 自带提问）。
-  const kit = c.engine !== 'claude' ? defaultCosyeeTools(r).filter(t =>
-    ['Skill', 'EnterPlanMode', 'ExitPlanMode', 'AskUserQuestion'].includes(t.name)) : [];
+  type RawDef = { name: string; description: string; inputSchema: Record<string, unknown> };
+  const available = new Map<string, RawDef>();
+  const add = (d: RawDef) => {
+    if (!HOST_DEFINITION_TOOL_SET.has(d.name)) {
+      throw new Error(`appResources.definitions: tool "${d.name}" is not registered in HOST_DEFINITION_TOOL_NAMES`);
+    }
+    available.set(d.name, d);
+  };
+  if (init.capabilities) add(searchTool);
+  if (init.delegateJobs) {
+    add(
+      delegateTool(
+        listAgents(agentScope(init)),
+        applyToolOverride(DELEGATE_TOOL_BASE, ov, { placeholders: [AGENT_LIST_PLACEHOLDER], source: snap.source }),
+      ),
+    );
+    for (const t of DELEGATE_TOOLS.slice(1)) add(applyToolOverride(t, ov, { source: snap.source }));
+  }
+  if (init.sessionSend) add(SESSION_SEND_TOOL);
+  if (init.decisions) add(RECORD_NOTE_TOOL);
+  else if (init.decisionStore) add(RECORD_DECISION_TOOL);
+  if (init.decisions && c.requestCompaction) add(applyToolOverride(REQUEST_COMPACTION_TOOL, ov, { source: snap.source }));
+  if (recall) add(SEARCH_TOOL_SPEC);
+  if (c.intent) add(CONFIRM_INTENT_TOOL);
+  if (init.vaultDeps) {
+    for (const t of vaultTools({ ...init.vaultDeps, sessionId: init.sessionId, immediate: false })) {
+      add(t.def as RawDef);
+    }
+  }
+  const defs = HOST_DEFINITION_TOOL_NAMES.flatMap((name) => {
+    const d = available.get(name);
+    return d ? [d] : [];
+  });
+  // 非 Claude 驱动拦截卡片；按引擎目录排除原生工具（例如 Agy 自带提问），名单从登记表派生。
+  const kit = c.engine !== 'claude' ? defaultCosyeeTools(r).filter(t => HOSTED_KIT_TOOL_SET.has(t.name)) : [];
   return [...kit, ...defs.map(d => ({ name: d.name, description: d.description, inputSchema: d.inputSchema,
     category: toolCategory(d.name) }))];
 }
