@@ -2661,7 +2661,7 @@ export class DelegateJobs {
    * 一次运行的外壳：等上一代收尾（有上限）→ 等工作区名额 → 计时 → 跑 loop；loop 意外抛错时按出错结束，名额总会归还
    */
   private async runGen(job: Job, gen: Gen, prev: Promise<void>): Promise<void> {
-    const queued = beginSpan('delegate.queue');
+    const queued = beginSpan('delegate.queue', DLG_RE.test(job.conversationId) ? { operationId: job.conversationId } : undefined);
     // 上一代的 prompt 可能还在收尾（被停止后等后端返回）：等它退出再发新 prompt，免得会话还在忙；
     // 后端一直不理会取消时不能把续跑也卡死
     let waitTimer: ReturnType<typeof setTimeout> | null = null;
@@ -2913,7 +2913,7 @@ export class DelegateJobs {
         if (silent && this.live(job, gen)) this.reportLongRun(job, gen, 'silent');
       }, this.silentJobMs);
       job.silentTimer.unref?.();
-      executed = beginSpan('delegate.execute');
+      executed = beginSpan('delegate.execute', DLG_RE.test(job.conversationId) ? { operationId: job.conversationId } : undefined);
       await this.loop(job, gen);
     } catch (e) {
       if (this.closing) {

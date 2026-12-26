@@ -18,7 +18,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import zlib from 'node:zlib';
-import { type CachePoint, contextWindowOf } from '@cosyee/shared';
+import { type CachePoint, resolveContextWindow } from '@cosyee/shared';
 import type { UsageAdapter } from './index.js';
 
 type Obj = Record<string, unknown>;
@@ -205,7 +205,7 @@ export class DshUsageAdapter implements UsageAdapter {
   }
 
   window(): number | null {
-    return this.ctxWindow ?? contextWindowOf(this.model ?? undefined);
+    return resolveContextWindow({ measured: this.ctxWindow, model: this.model }).tokens;
   }
 
   reasoningOf(id: string): number {

@@ -9,34 +9,24 @@ import {
   type ToolLoadEntry,
 } from '@cosyee/shared';
 import type { EngineId } from '../types.js';
+import { HOST_TOOLS } from '../tools/registry.js';
 
 interface StaticToolMeta {
   description: string;
   source: string;
 }
 
-/** 宿主桥工具元数据（归一化名 → 中文说明与来源） */
-const HOST_BRIDGE_META: Record<string, StaticToolMeta> = {
-  mcp__cosyee__CapabilitySearch: { description: '按需发现可用的工具和技能', source: 'mcp:cosyee' },
-  Skill: { description: '加载并调用已启用的技能（Skill）指令', source: 'hosted' },
-  EnterPlanMode: { description: '切换到只读计划模式，先拟定方案再执行', source: 'hosted' },
-  ExitPlanMode: { description: '提交计划供用户审批并退出计划模式', source: 'hosted' },
-  AskUserQuestion: { description: '向用户展示结构化问答卡片并等待回复', source: 'hosted' },
-  mcp__cosyee__delegate: { description: '向子代理委派独立任务（支持前台等待或后台并发）', source: 'mcp:cosyee' },
-  mcp__cosyee__delegate_send: { description: '向运行中的委派子代理追加消息或指令', source: 'mcp:cosyee' },
-  mcp__cosyee__delegate_stop: { description: '终止指定的委派子代理任务', source: 'mcp:cosyee' },
-  mcp__cosyee__delegate_result: { description: '查询委派子代理的运行状态与输出结果', source: 'mcp:cosyee' },
-  mcp__cosyee__delegate_agents: { description: '列出当前可用的委派子代理类型与路由', source: 'mcp:cosyee' },
-  mcp__cosyee__request_compaction: { description: '向宿主申请在安全边界压缩当前会话上下文', source: 'mcp:cosyee' },
-  mcp__cosyee__record_decision: { description: '记录关键设计决策与里程碑到会话纪要', source: 'mcp:cosyee' },
-  mcp__cosyee__confirm_intent: { description: '执行高影响操作前弹出意图确认卡片', source: 'mcp:cosyee' },
-  mcp__cosyee__session_send: { description: '向同机或跨机的其他会话发送协作消息', source: 'mcp:cosyee' },
-  mcp__cosyee__tool_result_search: { description: '在被截短的工具结果里查找', source: 'mcp:cosyee' },
-  mcp__cosyee__vault_save: { description: '将敏感凭据或私密信息加密存入隐私库', source: 'mcp:cosyee' },
-  mcp__cosyee__vault_search: { description: '按关键词检索隐私库中的条目摘要', source: 'mcp:cosyee' },
-  mcp__cosyee__vault_get: { description: '读取隐私库条目的非敏感元数据详情', source: 'mcp:cosyee' },
-  mcp__cosyee__vault_request_secret: { description: '经用户授权后提取隐私库中的敏感密钥值', source: 'mcp:cosyee' },
-};
+/** 宿主桥工具元数据（归一化名 → 中文说明与来源，从统一登记表派生） */
+const HOST_BRIDGE_META: Record<string, StaticToolMeta> = Object.fromEntries(
+  HOST_TOOLS
+    .filter((t): t is typeof t & { bridgeDescription: string; bridgeSource: 'mcp:cosyee' | 'hosted' } =>
+      Boolean(t.bridgeDescription && t.bridgeSource))
+    .map((t) => [t.canonicalName, { description: t.bridgeDescription, source: t.bridgeSource }]),
+);
+
+const ORDERED_BRIDGE_TOOLS = HOST_TOOLS
+  .filter((t) => t.bridgeOrder !== undefined)
+  .sort((a, b) => a.bridgeOrder! - b.bridgeOrder!);
 
 /** agy 1.5.30 静态原生与固定内置工具目录 */
 const AGY_NATIVE_META: Record<string, StaticToolMeta> = {
@@ -148,31 +138,11 @@ export interface HostBridgeCatalogOptions {
 
 /** 返回指定引擎启用的 Cosyee 宿主桥工具清单（归一化名，含 delegate 4 项从属工具以便归组） */
 export function hostBridgeTools(engine: EngineId, opts: HostBridgeCatalogOptions = {}): string[] {
-  const out: string[] = [
-    'Skill',
-    'EnterPlanMode',
-    'ExitPlanMode',
-  ];
-  if (engine !== 'agy') out.push('AskUserQuestion');
-  out.push(
-    'mcp__cosyee__delegate',
-    'mcp__cosyee__delegate_send',
-    'mcp__cosyee__delegate_stop',
-    'mcp__cosyee__delegate_result',
-    'mcp__cosyee__delegate_agents',
-    'mcp__cosyee__request_compaction',
-    'mcp__cosyee__record_decision',
-    'mcp__cosyee__tool_result_search',
-  );
-  if (opts.intentEnabled !== false) out.push('mcp__cosyee__confirm_intent');
-  if (opts.sessionSendEnabled !== false) out.push('mcp__cosyee__session_send');
-  if (opts.vaultEnabled !== false) {
-    out.push(
-      'mcp__cosyee__vault_save',
-      'mcp__cosyee__vault_search',
-      'mcp__cosyee__vault_get',
-      'mcp__cosyee__vault_request_secret',
-    );
+  const out: string[] = [];
+  for (const entry of ORDERED_BRIDGE_TOOLS) {
+    if (entry.bridgeExcludeEngines?.includes(engine)) continue;
+    if (entry.bridgeOption && opts[entry.bridgeOption] === false) continue;
+    out.push(entry.canonicalName);
   }
   return out;
 }
@@ -249,13 +219,7 @@ export function buildToolCatalog(opts: BuildToolCatalogOptions): Record<string, 
   return catalog;
 }
 
-const coreBridge = new Set([
-  'mcp__cosyee__CapabilitySearch',
-  'Skill', 'AskUserQuestion', 'EnterPlanMode', 'ExitPlanMode',
-  ...['AgentList', 'AgentStart', 'AgentAppend', 'AgentCancel', 'AgentResult',
-    'delegate', 'delegate_send', 'delegate_result', 'delegate_stop', 'request_compaction',
-    'confirm_intent', 'record_decision', 'session_send'].map(n => 'mcp__cosyee__' + n),
-]);
+const coreBridge = new Set(HOST_TOOLS.filter((t) => t.eager).map((t) => t.canonicalName));
 export function eagerBridgeTool(name: string): boolean {
   return coreBridge.has(canonicalCosyeeToolName(name));
 }

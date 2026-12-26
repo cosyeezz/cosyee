@@ -1,9 +1,10 @@
 import { randomUUID } from 'node:crypto';
 import path from 'node:path';
 import { parsePackSkill } from '../pack/subSkill.js';
-import type {
-  CapabilityEdit, CapabilityKind, CapabilityMatches, CapabilityMode, CapabilityOverview, CapabilityQuery,
-  CapabilitySettingsInput, EngineToolSnapshot, SkillMode, SkillPolicyView,
+import {
+  skillBase,
+  type CapabilityEdit, type CapabilityKind, type CapabilityMatches, type CapabilityMode, type CapabilityOverview, type CapabilityQuery,
+  type CapabilitySettingsInput, type EngineToolSnapshot, type SkillMode, type SkillPolicyView,
 } from '@cosyee/shared';
 import { renderSkillBlock, TASK_SKILL_NOTE } from '../skillMention.js';
 import { accessTo, capabilityId, CapabilityGrant, digest, explicitMentions, scopeKey, type AccessRule, type Binding, type Timeline } from './access.js';
@@ -16,7 +17,12 @@ import { requireSafe } from './files.js';
 import { LocalRanking } from './ranking.js';
 import { observations } from './local.js';
 import type { CapabilityService, PolicyOwner } from './service.js';
+import { activeOverlapBases, BUILTIN_OVERLAP_SKILLS } from './skillMode.js';
 import type { NativeSkillSource, SkillEnvironment } from './skills.js';
+
+const OVERLAP_BUILTIN_NAMES: ReadonlySet<string> = new Set(
+  Object.keys(BUILTIN_OVERLAP_SKILLS).map(n => n.normalize('NFC').toLowerCase()),
+);
 
 export interface CapabilityHost {
   current(): Binding;
@@ -137,12 +143,35 @@ export class CapabilitySession {
     }
     return () => this.service.choices.confirm(confirmed);
   }
-  private rule(def: Definition, plan = this.host.plan()): AccessRule {
+  /** 本会话当前生效的重叠隐藏基名集合（唯一算法在能力会话，管理页直接引用） */
+  overlapHidden(): ReadonlySet<string> {
+    return this.sessionOverlapHidden();
+  }
+  /** 按本会话实际生效的内置技能模式现算重叠隐藏集合（先合并会话策略再算一次） */
+  private sessionOverlapHidden(docs?: readonly Definition[]): Set<string> {
+    const userOverrides = this.host.modes();
+    const policyOverrides: Record<string, SkillMode> = {};
+    const currentDocs = docs ?? this.definitions(OVERLAP_BUILTIN_NAMES);
+    const byName = new Map(currentDocs.map(d => [d.name, d]));
+    for (const name of Object.keys(BUILTIN_OVERLAP_SKILLS)) {
+      const def = byName.get(name);
+      if (def?.origin === 'builtin') {
+        const pref = this.owner.preferences.mode(def.id);
+        if (pref) policyOverrides[name] = textMode(pref);
+      }
+      if (!this.host.allowed('skill', name) || userOverrides[name] === 'off') policyOverrides[name] = 'off';
+    }
+    return activeOverlapBases({ policyOverrides, userOverrides });
+  }
+  private rule(def: Definition, plan = this.host.plan(), overlapHidden?: ReadonlySet<string>): AccessRule {
     const {name, kind, origin, id, version, route, permission, conflict} = def;
     const requested = def.locked ? undefined : this.owner.preferences.mode(id, def.installation);
     const mode = requested && def.supported.includes(requested) ? requested
       : this.manualDefault(def) ? 'manual' : def.defaultMode;
+    const overlapped = kind === 'skill' && origin !== 'builtin'
+      && (overlapHidden ?? this.sessionOverlapHidden()).has(skillBase(name));
     const allowed = this.host.allowed(kind, name)
+      && !overlapped
       && !(origin === 'shared' && def.defaultMode === 'disabled' && mode !== 'disabled')
       && !(origin === 'builtin' && this.host.modes()[name] === 'off');
     return {id, kind, name, permission, mode, plan, version, conflict, route, allowed};
@@ -169,8 +198,10 @@ export class CapabilitySession {
   /** Never call view() for context or preview. These reads cannot enable background generation. */
   skillPolicies(collect?: (row: {name:string; description:string; source:'userSettings'|'projectSettings'}) => void) {
     const policies = new Map<string, SkillPolicyView>();
-    for (const d of this.definitions()) {
-      policies.set(d.name, this.policyView(d,this.rule(d)));
+    const docs = this.definitions();
+    const overlapHidden = this.sessionOverlapHidden(docs);
+    for (const d of docs) {
+      policies.set(d.name, this.policyView(d,this.rule(d, undefined, overlapHidden)));
       if (collect && d.origin === 'shared' && !d.conflict) {
         collect({name:d.name, description:d.description, source:d.range === 'global' ? 'userSettings' : 'projectSettings'});
       }
@@ -207,10 +238,11 @@ export class CapabilitySession {
     }
     if (!only) for (const id of this.local.keys()) if (!known.has(id)) this.local.delete(id);
     const snapshot = this.host.status?.(), plan = this.host.plan();
+    const overlapHidden = only ? this.sessionOverlapHidden() : this.sessionOverlapHidden(definitions);
     const grants = this.owner.preferences.wordGrants(() => this.service.destinations(this.binding));
     return definitions.map((definition): CatalogItem => {
       const {id, name, kind, origin, range, description, category, permission, version, provider, locked, supported} = definition;
-      const rule = this.rule(definition, plan);
+      const rule = this.rule(definition, plan, overlapHidden);
       const reason = accessTo(rule, kind === 'skill' ? 'load' : 'execute', this.binding, this.grant);
       const status = facts(this.binding, definition, snapshot, observedById.get(id), rule, reason, this.offered);
       if (idle && definition.origin === 'host') {
@@ -351,6 +383,7 @@ export class CapabilitySession {
       signal.throwIfAborted();
       const rows = this.build(), entries = this.entries(rows);
       const byId = new Map(rows.map(r => [r.rule.id, r.definition]));
+      const overlapHidden = this.sessionOverlapHidden(rows.map(r => r.definition));
       this.scheduleWords(rows);
       const safe = usableText(input.query) && entries.every(r =>
         (input.type && input.type !== 'all' && r.kind !== input.type)
@@ -361,7 +394,7 @@ export class CapabilitySession {
         fallback: eligible => this.localRanking(input.type ?? 'all',eligible),
         allowed: r => {
           const d = byId.get(r.id);
-          return !!d && !signal.aborted && d.version === r.version && isIndexable(this.rule(d),this.binding);
+          return !!d && !signal.aborted && d.version === r.version && isIndexable(this.rule(d, undefined, overlapHidden),this.binding);
         },
         ...(external && {decide: (business, request, abort) => {
           this.assertCurrent();
@@ -521,14 +554,17 @@ export class CapabilitySession {
   delegateVersion(name: string, cwd: string) {
     try {
       const pack = parsePackSkill(name);
-      const entry = this.definitions().find(d=>d.name === (pack ? 'cosyee:' + pack.pack : name));
-      if (!entry || !isIndexable(this.rule(entry),this.binding)) return;
+      const docs = this.definitions();
+      const entry = docs.find(d=>d.name === (pack ? 'cosyee:' + pack.pack : name));
+      if (!entry) return;
+      const rule = this.rule(entry, undefined, this.sessionOverlapHidden(docs));
+      if (!isIndexable(rule,this.binding)) return;
       if (entry.origin === 'shared' && path.relative(this.binding.project,cwd) !== '') return;
-      return digest([this.key, entry.id, entry.version, this.rule(entry).mode]);
+      return digest([this.key, entry.id, entry.version, rule.mode]);
     } catch { return; }
   }
-  private deliver(def: Definition, grant?: CapabilityGrant): SkillRef {
-    const rule = this.rule(def);
+  private deliver(def: Definition, grant?: CapabilityGrant, overlapHidden?: ReadonlySet<string>): SkillRef {
+    const rule = this.rule(def, undefined, overlapHidden);
     const reason = accessTo(rule,'load',this.binding,grant);
     if (!def.document || reason || this.delivered.has(def.id)) {
       this.events.start('denied',rule,reason ?? (def.document ? 'duplicate' : 'missing'));
@@ -549,13 +585,14 @@ export class CapabilitySession {
   }
   load(reference: string) {
     this.assertCurrent();
-    const choices = this.definitions().filter(d => d.id === reference || d.name === reference);
+    const docs = this.definitions();
+    const choices = docs.filter(d => d.id === reference || d.name === reference);
     if (choices.length !== 1) {
       this.events.start('denied',undefined,choices.length ? 'collision' : 'missing');
       throw Error('技能未启用、已经交付或需要用户点名');
     }
     // A driver cannot claim an unconsumed user mention by supplying a name, path or id.
-    return this.deliver(choices[0]);
+    return this.deliver(choices[0], undefined, this.sessionOverlapHidden(docs));
   }
   expand(text: string, messageId?: string, steer = false) {
     this.assertCurrent();
@@ -563,7 +600,9 @@ export class CapabilitySession {
     if (!mark) return text;
     const selected = explicitMentions(text);
     if (!selected.size) return text;
-    const docs = this.definitions(), rules = [...docs,...this.tools.values()].map(d=>this.rule(d));
+    const docs = this.definitions();
+    const overlapHidden = this.sessionOverlapHidden(docs);
+    const rules = [...docs,...this.tools.values()].map(d=>this.rule(d, undefined, overlapHidden));
     const token = new CapabilityGrant(this.binding,rules,'user',text);
     // A queued or steered message cannot lend a tool authorization to the currently executing turn.
     if (!mark.busy) {
@@ -574,7 +613,7 @@ export class CapabilitySession {
     const content = [];
     try {
       for (const def of docs) {
-        const rule = this.rule(def);
+        const rule = this.rule(def, undefined, overlapHidden);
         if (!token.permits(rule,this.binding) || this.delivered.has(def.id)) continue;
         // The frozen driver already expands its startup set. Never append the same skill twice.
         if (this.startedSkills.has(def.name) && (this.binding.engine === 'claude'
@@ -583,10 +622,10 @@ export class CapabilitySession {
           continue;
         }
         if (mark.busy && this.binding.engine !== 'pi') continue;
-        const doc = this.deliver(def,token);
+        const doc = this.deliver(def,token,overlapHidden);
         content.push({name:doc.name, body:doc.body, dir:doc.root});
       }
-      if (this.tools.size && [...this.tools.values()].some(d=>token.permits(this.rule(d),this.binding))) this.notify();
+      if (this.tools.size && [...this.tools.values()].some(d=>token.permits(this.rule(d, undefined, overlapHidden),this.binding))) this.notify();
       return content.length ? text+'\n\n'+renderSkillBlock(content,TASK_SKILL_NOTE) : text;
     } finally { if (mark.busy) token.close(); }
   }

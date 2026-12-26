@@ -2,7 +2,7 @@
 // 复用 sessionCost 与 inputOf，提供占用分段、走势、缓存命中率、花费、按请求柱状数据及子代理窗口推算。
 import { useMemo } from 'react';
 import {
-  ZERO_COST, contextWindowOf, modelKey, requestCost,
+  ZERO_COST, modelKey, requestCost, resolveContextWindow,
   type AccountEntry, type ApiModelMap, type CachePoint, type CliModelCost, type PriceTable,
   type SubagentAccountOption, type SubagentConfig, type SubagentCost, type SubagentRun, type Turn, type UsageTrack,
 } from '@cosyee/shared';
@@ -91,7 +91,7 @@ export function computeUsageStats(track: UsageTrack, opts: UsageStatsOptions): U
   let occupancy: OccupancyStats;
   if (track.breakdown) {
     const bd = track.breakdown;
-    const window = bd.totalTokens > 0 ? bd.totalTokens : (track.window && track.window > 0 ? track.window : null);
+    const window = resolveContextWindow({ measured: bd.totalTokens, catalog: track.window }).tokens;
     occupancy = {
       used: bd.usedTokens,
       window,
@@ -104,7 +104,7 @@ export function computeUsageStats(track: UsageTrack, opts: UsageStatsOptions): U
   } else {
     const last = points[points.length - 1];
     const used = last ? inputOf(last) : 0;
-    const window = track.window != null && Number.isFinite(track.window) && track.window > 0 ? track.window : null;
+    const window = resolveContextWindow({ measured: track.window }).tokens;
     const percent = last && window !== null ? (used / window) * 100 : null;
     const segments: OccupancySegment[] = [];
     if (last && creditsOnly) {
@@ -219,19 +219,24 @@ export function resolveSubagentContextWindow(opts: {
   fallbackModel?: string;
 }): number | null {
   const { run, cliCost, modelMap, fallbackModel } = opts;
-  if (typeof run.contextWindow === 'number' && Number.isFinite(run.contextWindow) && run.contextWindow > 0) {
-    return run.contextWindow;
-  }
   const lastModel = run.cache?.length ? run.cache[run.cache.length - 1]!.model : undefined;
   const model = lastModel ?? run.model ?? fallbackModel;
+  let cliWindow: number | null = null;
   if (model && cliCost?.length) {
     const exact = cliCost.find((c) => c.model === model && typeof c.contextWindow === 'number' && c.contextWindow > 0);
-    if (exact?.contextWindow) return exact.contextWindow;
-    const key = modelKey(model);
-    if (key) {
-      const byKey = cliCost.find((c) => modelKey(c.model) === key && typeof c.contextWindow === 'number' && c.contextWindow > 0);
-      if (byKey?.contextWindow) return byKey.contextWindow;
+    if (exact?.contextWindow) cliWindow = exact.contextWindow;
+    else {
+      const key = modelKey(model);
+      if (key) {
+        const byKey = cliCost.find((c) => modelKey(c.model) === key && typeof c.contextWindow === 'number' && c.contextWindow > 0);
+        if (byKey?.contextWindow) cliWindow = byKey.contextWindow;
+      }
     }
   }
-  return contextWindowOf(model, { m1: isModelM1(model, modelMap) });
+  return resolveContextWindow({
+    measured: run.contextWindow,
+    catalog: cliWindow,
+    model,
+    hint: { m1: isModelM1(model, modelMap) },
+  }).tokens;
 }

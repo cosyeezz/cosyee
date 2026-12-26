@@ -5,7 +5,14 @@ import { fileURLToPath } from 'node:url';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { agentSystemPrompt, BUILTIN_AGENTS, resolveAgent } from './agents.js';
 import { DelegateJobs, formatProgressText } from './jobs.js';
-import { CosyeeMcp, DELEGATE_SEND_TOOL, DELEGATE_TOOLS, delegateTool, REQUEST_COMPACTION_TOOL } from './mcp.js';
+import { DELEGATE_SEND_TOOL, DELEGATE_TOOLS, delegateTool, REQUEST_COMPACTION_TOOL } from './mcp.js';
+import type { RunnerInit } from '../claude/runnerTypes.js';
+import type { ResourceRequest } from '../engine/contract.js';
+import { appResources, startInputs } from '../engine/host/appResources.js';
+import { createAppTools, type AppToolContext } from '../engine/host/appTools.js';
+import { toolCategory } from '../engine/resources/tools.js';
+import { RECORD_NOTE_TOOL } from '../notes/index.js';
+import { mainPromptPreview } from '../systemPrompt/preview.js';
 import {
   agentPromptText,
   evolveConfig,
@@ -499,53 +506,139 @@ describe('进度提醒', () => {
   });
 });
 
-describe('CosyeeMcp 冻结', () => {
-  const make = () =>
-    new CosyeeMcp({
-      jobs: new DelegateJobs(),
-      agents: BUILTIN_AGENTS,
-      ctx: () => {
-        throw new Error('unused');
-      },
-      extra: [{ def: REQUEST_COMPACTION_TOOL, call: async () => ({}) }],
+describe('生产工具定义覆盖与会话内冻结', () => {
+  function openSession(engine: AppToolContext['engine'], sessionId = `sess-${engine}`) {
+    const cwd = path.join(tmp, `ws-${sessionId}`);
+    fs.mkdirSync(cwd, { recursive: true });
+    const tools = createAppTools();
+    const unregister = tools.register({
+      engine,
+      accountId: 'acc-1',
+      onNativeId() {},
+      requestCompaction: () => undefined,
+      init: {
+        sessionId,
+        cwd,
+        isNew: true,
+        config: { model: 'sonnet', effort: 'medium' },
+        hooks: {},
+        delegateJobs: {},
+        decisions: { resetCycle() {} },
+        account: { id: 'acc-1', dir: path.join(tmp, 'empty-config') },
+      } as unknown as RunnerInit,
     });
-  const list = async (mcp: CosyeeMcp) => (await mcp.handle({ jsonrpc: '2.0', id: 1, method: 'tools/list' })).result.tools;
+    const req: ResourceRequest = {
+      type: engine,
+      accountId: 'acc-1',
+      sessionId,
+      cwd,
+      kind: 'chat',
+      ephemeral: false,
+      unattended: false,
+    };
+    return {
+      tools,
+      req,
+      unregister,
+      resolve: (patch: Partial<ResourceRequest> = {}) => tools.resources.resolve({ ...req, ...patch }),
+    };
+  }
 
-  it('没有覆盖时 tools/list 与出厂定义逐字一致', async () => {
-    const expected = [delegateTool(BUILTIN_AGENTS), ...DELEGATE_TOOLS.slice(1), REQUEST_COMPACTION_TOOL];
-    expect(JSON.stringify(await list(make()))).toBe(JSON.stringify(expected));
+  it('没有 tools.json 时，生产工具清单整对象与出厂定义逐字节一致', async () => {
+    const s = openSession('claude', 'factory-exact');
+    const resolved = await s.resolve();
+    const expected = [delegateTool(BUILTIN_AGENTS), ...DELEGATE_TOOLS.slice(1), RECORD_NOTE_TOOL, REQUEST_COMPACTION_TOOL].map((d) => ({
+      name: d.name,
+      description: d.description,
+      inputSchema: d.inputSchema,
+      category: toolCategory(d.name),
+    }));
+    expect(resolved.resources.cosyeeTools).toEqual(expected);
+    expect(
+      JSON.stringify(resolved.resources.cosyeeTools.map(({ name, description, inputSchema }) => ({ name, description, inputSchema }))),
+    ).toBe(
+      JSON.stringify(expected.map(({ name, description, inputSchema }) => ({ name, description, inputSchema }))),
+    );
     expect(issues).toEqual([]);
   });
 
-  it('覆盖与指引在构造时冻结；新实例才读新内容', async () => {
-    const before = make();
-    const listed = JSON.stringify(await list(before));
+  it.each(['claude', 'codex', 'kirocli'] as const)(
+    '%s：tools.json 覆盖进入实际工具清单，delegate 占位符被替换且与预览一致',
+    async (engine) => {
+      write(
+        'tools.json',
+        JSON.stringify({
+          delegate: {
+            description: 'Custom delegate summary.',
+            properties: { agent: { description: 'Agent name, one of:\n{{AGENT_LIST}}' } },
+          },
+          delegate_send: { description: 'Send a follow-up.' },
+          request_compaction: { description: 'Compact now.' },
+        }),
+      );
+      const s = openSession(engine, `override-${engine}`);
+      const resolved = await s.resolve();
+      const byName = new Map(resolved.resources.cosyeeTools.map((t) => [t.name, t]));
+
+      const dlg = byName.get('delegate')!;
+      expect(dlg.description).toBe('Custom delegate summary.');
+      const agentDesc = (dlg.inputSchema as { properties: { agent: { description: string } } }).properties.agent.description;
+      expect(agentDesc.startsWith('Agent name, one of:\n- research: ')).toBe(true);
+      expect(agentDesc).not.toContain('{{');
+      expect(byName.get('delegate_send')!.description).toBe('Send a follow-up.');
+      expect(byName.get('request_compaction')!.description).toBe('Compact now.');
+
+      // 预览与生产实际一致
+      const preview = mainPromptPreview({ appPromptParts: () => [] }, s.req.sessionId ?? null);
+      const previewByName = new Map(preview.tools.map((t) => [t.name, t.description]));
+      expect(previewByName.get('delegate')).toBe(dlg.description);
+      expect(previewByName.get('delegate_send')).toBe(byName.get('delegate_send')!.description);
+      expect(previewByName.get('request_compaction')).toBe(byName.get('request_compaction')!.description);
+      expect(issues).toEqual([]);
+      // 出厂常量未被就地修改
+      expect(REQUEST_COMPACTION_TOOL.description).toContain('Compact this conversation');
+    },
+  );
+
+  it('会话启动时冻结 tools.json，中途改文件不影响同一会话（含权限切换与目录查询），新会话才生效且单会话最多读一次', async () => {
+    const readSpy = vi.spyOn(fs, 'readFileSync');
+    const toolsJsonReads = () =>
+      readSpy.mock.calls.filter(([file]) => path.basename(String(file)) === 'tools.json').length;
+
+    const s1 = openSession('codex', 'freeze-1');
+    const before = await s1.resolve();
+    const beforeSend = before.resources.cosyeeTools.find((t) => t.name === 'delegate_send')!.description;
+    expect(beforeSend).toBe(DELEGATE_SEND_TOOL.description);
+
+    // 会话中途写入新的 tools.json
     write(
       'tools.json',
       JSON.stringify({
-        delegate: { properties: { agent: { description: 'Agent name, one of:\n{{AGENT_LIST}}' } } },
-        delegate_send: { description: 'Send a follow-up.' },
-        request_compaction: { description: 'Compact now.' },
+        delegate_send: { description: 'Updated mid-session.' },
+        request_compaction: { description: 'Compact updated.' },
       }),
     );
-    write('prompts/guidance.md', readFactory('prompts/guidance.md').replace('不重做', '不全部重做'));
-    expect(JSON.stringify(await list(before))).toBe(listed);
-    expect(before.guidance).toBe(FACTORY_TEXTS['prompts/guidance.md']);
+    const readsAfterWrite = toolsJsonReads();
 
-    const after = make();
-    const tools = await list(after);
-    const agentDesc: string = tools[0].inputSchema.properties.agent.description;
-    expect(agentDesc.startsWith('Agent name, one of:\n- research: ')).toBe(true);
-    expect(agentDesc).not.toContain('{{');
-    expect(tools[1].description).toBe('Send a follow-up.');
-    expect(tools.at(-1).description).toBe('Compact now.');
-    expect(after.guidance).toContain('不全部重做');
-    expect(issues).toEqual([]);
-    // 出厂常量没被改
-    expect(REQUEST_COMPACTION_TOOL.description).toContain('Compact this conversation');
+    // 同一会话内切权限、重复 resolve、查目录，都不重读 tools.json 且保持原说明
+    const planRes = await s1.resolve({ permissionMode: 'plan' });
+    const againRes = await s1.resolve();
+    await s1.tools.resources.tools(s1.req, null);
+    expect(planRes.resources.cosyeeTools.find((t) => t.name === 'delegate_send')!.description).toBe(beforeSend);
+    expect(againRes.resources.cosyeeTools.find((t) => t.name === 'delegate_send')!.description).toBe(beforeSend);
+    expect(toolsJsonReads()).toBe(readsAfterWrite);
+
+    // 新登记会话在启动时读取一次新 tools.json
+    s1.unregister();
+    const s2 = openSession('codex', 'freeze-2');
+    const after = await s2.resolve();
+    expect(after.resources.cosyeeTools.find((t) => t.name === 'delegate_send')!.description).toBe('Updated mid-session.');
+    expect(after.resources.cosyeeTools.find((t) => t.name === 'request_compaction')!.description).toBe('Compact updated.');
+    expect(toolsJsonReads() - readsAfterWrite).toBe(1);
+    readSpy.mockRestore();
   });
 
-  it('不合法的覆盖整份作废并按工具上报一次', async () => {
+  it('不合法的覆盖回落到出厂整对象并按工具上报一次，不影响启动', async () => {
     write(
       'tools.json',
       JSON.stringify({
@@ -554,10 +647,104 @@ describe('CosyeeMcp 冻结', () => {
         nope: {},
       }),
     );
-    const tools = await list(make());
-    make();
-    expect(tools[0].inputSchema.properties.agent.description).toContain('- research: ');
-    expect(tools[2]).toEqual(DELEGATE_TOOLS[2]);
+    const s1 = openSession('claude', 'invalid-1');
+    const resolved = await s1.resolve();
+    const s2 = openSession('claude', 'invalid-2');
+    await s2.resolve();
+
+    const expected = [delegateTool(BUILTIN_AGENTS), ...DELEGATE_TOOLS.slice(1), RECORD_NOTE_TOOL, REQUEST_COMPACTION_TOOL].map((d) => ({
+      name: d.name,
+      description: d.description,
+      inputSchema: d.inputSchema,
+      category: toolCategory(d.name),
+    }));
+    expect(resolved.resources.cosyeeTools).toEqual(expected);
+    expect(
+      JSON.stringify(resolved.resources.cosyeeTools.map(({ name, description, inputSchema }) => ({ name, description, inputSchema }))),
+    ).toBe(
+      JSON.stringify(expected.map(({ name, description, inputSchema }) => ({ name, description, inputSchema }))),
+    );
     expect(issues.map((i) => i.target).sort()).toEqual(['tool:delegate', 'tool:delegate_stop']);
+  });
+
+  it('已冻结的非法 tools.json 在磁盘文件更新后，旧会话再次解析不会用新 mtime 重复上报', async () => {
+    write(
+      'tools.json',
+      JSON.stringify({
+        delegate_stop: { description: 'Stop.', required: [] },
+      }),
+    );
+    const s1 = openSession('codex', 'frozen-invalid-1');
+    await s1.resolve();
+    expect(issues.map((i) => i.target)).toEqual(['tool:delegate_stop']);
+
+    // 磁盘改为合法内容，新会话读取刷新模块级 source 后，旧会话再次 resolve 不应重复上报
+    write('tools.json', JSON.stringify({ delegate_send: { description: 'Valid update.' } }));
+    const s2 = openSession('codex', 'frozen-invalid-2');
+    await s2.resolve();
+    issues.length = 0;
+
+    await s1.resolve({ permissionMode: 'plan' });
+    await s1.resolve();
+    expect(issues).toEqual([]);
+  });
+
+  it('tools.json 里出现 confirm_intent / record_decision 等不可改宿主工具时，给出明确不支持修改提示', () => {
+    write(
+      'tools.json',
+      JSON.stringify({
+        confirm_intent: { description: 'override intent' },
+        record_decision: { description: 'override decision' },
+        unknown_xyz: { description: 'unknown' },
+      }),
+    );
+    expect(toolOverrides()).toEqual({});
+    expect(issues).toHaveLength(1);
+    expect(issues[0]!.note).toContain('这个工具的说明不支持修改: confirm_intent');
+    expect(issues[0]!.note).toContain('这个工具的说明不支持修改: record_decision');
+    expect(issues[0]!.note).toContain('未知工具: unknown_xyz');
+    expect(issues[0]!.note).not.toContain('未知工具: confirm_intent');
+    expect(issues[0]!.note).not.toContain('未知工具: record_decision');
+  });
+
+  it('guidance.md 修改后由 startInputs 感知变更，新会话生效而运行中旧会话不主动重载', () => {
+    const cwd = path.join(tmp, 'ws-guidance');
+    fs.mkdirSync(cwd, { recursive: true });
+    const ctx: AppToolContext = {
+      engine: 'claude',
+      accountId: 'acc-1',
+      onNativeId() {},
+      init: {
+        sessionId: 'sess-guidance',
+        cwd,
+        isNew: true,
+        config: { model: 'sonnet', effort: 'medium' },
+        hooks: {},
+        delegateJobs: {},
+        account: { id: 'acc-1', dir: path.join(tmp, 'empty-config') },
+      } as unknown as RunnerInit,
+    };
+    const req: ResourceRequest = {
+      type: 'claude',
+      accountId: 'acc-1',
+      sessionId: 'sess-guidance',
+      cwd,
+      kind: 'chat',
+      ephemeral: false,
+      unattended: false,
+    };
+    const beforeInputs = startInputs(ctx);
+    const beforePrompt = appResources(ctx, req).prompt();
+    expect(beforePrompt).toContain('不重做；不合格用 delegate_send 在原会话纠正。');
+
+    write(
+      'prompts/guidance.md',
+      readFactory('prompts/guidance.md').replace('不重做；不合格用 delegate_send 在原会话纠正。', '不全部重做；不合格用 delegate_send 在原会话纠正。'),
+    );
+    const afterInputs = startInputs(ctx);
+    expect(afterInputs.prompt).not.toBe(beforeInputs.prompt);
+    const afterPrompt = appResources(ctx, req).prompt();
+    expect(afterPrompt).toContain('不全部重做；不合格用 delegate_send 在原会话纠正。');
+    expect(beforePrompt).not.toContain('不全部重做');
   });
 });

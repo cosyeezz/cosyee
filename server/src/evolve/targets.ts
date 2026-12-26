@@ -4,6 +4,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { evolveTargetLabel, type EvolveTarget } from '@cosyee/shared';
+import { OVERRIDABLE_HOST_TOOL_NAMES } from '../engine/tools/registry.js';
 import { baseClaudeHome } from '../paths.js';
 import { listDiskSkills } from '../skillsDisk.js';
 import { helloFiles, listMdFiles, memoryDirs, workspaceByKey } from './roots.js';
@@ -35,14 +36,7 @@ export const SKILL_NAME_BY_DIR: Readonly<Record<string, string>> = Object.fromEn
 export const BUILTIN_AGENT_NAMES = ['Explore', 'Plan', 'general-purpose', 'research', 'verify', 'implement', 'ui-review'] as const;
 export type BuiltinAgentTargetName = (typeof BUILTIN_AGENT_NAMES)[number];
 
-export const OWN_TOOL_NAMES = [
-  'delegate',
-  'delegate_send',
-  'delegate_stop',
-  'delegate_result',
-  'delegate_agents',
-  'request_compaction',
-] as const;
+export const OWN_TOOL_NAMES = OVERRIDABLE_HOST_TOOL_NAMES;
 export type OwnToolName = (typeof OWN_TOOL_NAMES)[number];
 
 const DELEGATE_GUIDANCE_FILES: readonly string[] = [

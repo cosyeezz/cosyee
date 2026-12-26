@@ -5,7 +5,7 @@ import path from 'node:path';
 import type { Decision } from '@cosyee/shared';
 import { isSafeId } from '../paths.js';
 import { isRealDir, isRealFile, lstatOrNull, readTextOrNull, renameWithRetry, tmpSuffix, writeFileSynced, writeTextAtomicSync } from './files.js';
-import { createNotesDir, fallbackNotesDir, isRemovableNotesDir, NOTES_FILE, projectNotesDir } from './location.js';
+import { canWriteNotesDir, createNotesDir, fallbackNotesDir, isRemovableNotesDir, NOTES_FILE, projectNotesDir } from './location.js';
 import { parseDecisionsMarkdown, readLegacyJson, toBullets } from './markdown.js';
 import { countNoteChars, nextTidy } from './prompts.js';
 import { checkBundle, collectFiles, type NoteFile } from './transfer.js';
@@ -51,13 +51,19 @@ export class NotesStore {
     return { dir, file: path.join(dir, NOTES_FILE) };
   }
 
+  /** 只读解析会话纪要目录（不创建任何目录或文件），与 prepare() 选址口径一致 */
+  resolveDir(sessionId: string, cwd = this.cwdOf(sessionId)): string {
+    this.assertId(sessionId);
+    const found = this.locate(sessionId);
+    if (found) return found.dir;
+    const preferred = projectNotesDir(cwd, sessionId);
+    if (preferred && canWriteNotesDir(preferred)) return preferred;
+    return fallbackNotesDir(this.stateDir, sessionId);
+  }
+
   /** 纪要文件的位置，不创建 */
   filePath(sessionId: string): string {
-    this.assertId(sessionId);
-    const dir = this.locate(sessionId)?.dir
-      ?? projectNotesDir(this.cwdOf(sessionId), sessionId)
-      ?? fallbackNotesDir(this.stateDir, sessionId);
-    return path.join(dir, NOTES_FILE);
+    return path.join(this.resolveDir(sessionId), NOTES_FILE);
   }
 
   /** notes.md 原文；没有纪要返回空串 */

@@ -256,16 +256,16 @@ describe.each(links)('%s：标题等辅助文本', (_name, open) => {
     const link = open();
     const deps = { factory: link.factory };
     link.plan('x1', { hang: true });
-    await expect(runAuxiliaryText(deps, { ...request, route: route('codex'), timeoutMs: 80 })).rejects.toThrow('已取消');
+    await expect(runAuxiliaryText(deps, { ...request, route: route('codex'), timeoutMs: 80, onUsage: () => {} })).rejects.toThrow('已取消');
     link.plan('x1', { hang: true });
     const ac = new AbortController();
-    const task = runAuxiliaryText(deps, { ...request, route: route('codex'), signal: ac.signal });
+    const task = runAuxiliaryText(deps, { ...request, route: route('codex'), signal: ac.signal, onUsage: () => {} });
     await until(() => link.used.length === 2);
     ac.abort();
     await expect(task).rejects.toThrow('已取消');
-    await expect(runAuxiliaryText(deps, { ...request, route: route('codex'), validate: () => null }))
+    await expect(runAuxiliaryText(deps, { ...request, route: route('codex'), validate: () => null, onUsage: () => {} }))
       .rejects.toThrow('辅助模型返回内容无效或为空');
-    await expect(runAuxiliaryText({ factory: open({}).factory }, { ...request, route: route('codex') }))
+    await expect(runAuxiliaryText({ factory: open({}).factory }, { ...request, route: route('codex'), onUsage: () => {} }))
       .rejects.toBeInstanceOf(NoTranslateAccountError);
   });
 });

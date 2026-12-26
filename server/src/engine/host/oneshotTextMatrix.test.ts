@@ -527,6 +527,7 @@ async function runTask(backend: Backend, task: TaskKind): Promise<{ text: string
       userMessage: spec.userText,
       signal: new AbortController().signal,
       timeoutMs: 15_000,
+      onUsage: () => {},
     },
   );
   return { text: res.text, harness };
@@ -556,6 +557,7 @@ describe('host/oneshotTextMatrix — 三类文本任务 × 七家后端（工具
         userMessage: TASK_PROMPTS.title.userText,
         signal: new AbortController().signal,
         timeoutMs: 15_000,
+        onUsage: () => {},
       },
     );
     expect(res.text).toBe('codebuddy-ok');

@@ -17,7 +17,7 @@ import { BackendError, type BackendResult, type BackendRunOptions, type Delegate
 import type { GitRunner } from './delegate/context.js';
 import { type DelegateCtx, DelegateJobs, type DelegateJobsOptions, HELLO_MISMATCH_NOTE, helloMismatchNote, normFilePath } from './delegate/jobs.js';
 import { WorkspaceLimiter } from './delegate/limiter.js';
-import { CosyeeMcp, DELEGATE_TOOL_NAME, DELEGATE_TOOL_NAMES, DELEGATE_TOOLS, delegateTool } from './delegate/mcp.js';
+import { DELEGATE_TOOL_NAME, DELEGATE_TOOL_NAMES, DELEGATE_TOOLS, delegateTool } from './delegate/mcp.js';
 import { AcpProgress } from './delegate/progress.js';
 import type { DelegateIdRecord } from './delegate/record.js';
 import type { DelegateCommit } from './delegate/store.js';
@@ -87,33 +87,26 @@ describe('resolveAgy', () => {
   });
 });
 
-describe('CosyeeMcp', () => {
+describe('委派工具定义与 DelegateJobs.callTool', () => {
   const okResult: BackendResult = { stopReason: 'end_turn', response: '搞定', sessionId: 'sess-9999', toolCalls: 2, usage: { inputTokens: 10, outputTokens: 20 } };
   const mk = (
     run: any = vi.fn(async () => okResult),
     extra: Partial<DelegateJobsOptions> = {},
-    agents: DelegateAgent[] = BUILTIN_AGENTS,
     ctxOver: Partial<DelegateCtx> = {},
   ) => {
     const jobs = new DelegateJobs({ run, git: noGit, limiter: new WorkspaceLimiter(), retryDelaysMs: [0, 0, 0], ...extra });
     const ctx = makeCtx(ctxOver);
-    const mcp = new CosyeeMcp({ jobs, agents, ctx: () => ctx });
-    return { mcp, run, jobs };
-  };
-  const call = (args: Json, id: number | string = 1, name = 'delegate') => ({
-    jsonrpc: '2.0',
-    id,
-    method: 'tools/call',
-    params: {
-      name,
-      arguments:
+    const invoke = (args: Json, name = 'delegate', toolUseId = '', signal = new AbortController().signal) => {
+      const normalized =
         name === 'delegate'
           ? { run_in_background: false, ...(!('conversation_id' in args) && !('agent' in args) ? { agent: 'general-purpose' } : {}), ...args }
-          : args,
-    },
-  });
+          : args;
+      return jobs.callTool(name, normalized, ctx, toolUseId, signal);
+    };
+    return { invoke, run, jobs, ctx };
+  };
 
-  it('initialize / tools/list：5 个工具全部 readOnlyHint，delegate_agents 无 alwaysLoad，无后端品牌字样，不含自定义正文与描述', async () => {
+  it('DELEGATE_TOOLS：5 个工具全部 readOnlyHint，delegate_agents 无 alwaysLoad，无后端品牌字样，不含自定义正文与描述', () => {
     const custom: DelegateAgent[] = [
       ...BUILTIN_AGENTS,
       {
@@ -125,14 +118,7 @@ describe('CosyeeMcp', () => {
         omitGitStatus: false,
       },
     ];
-    const { mcp } = mk(undefined, {}, custom);
-    expect((await mcp.handle({ jsonrpc: '2.0', id: 0, method: 'initialize', params: { protocolVersion: '2025-06-18' } })).result).toEqual({
-      protocolVersion: '2025-06-18',
-      capabilities: { tools: {} },
-      serverInfo: { name: 'cosyee', version: '1' },
-    });
-    const list = await mcp.handle({ jsonrpc: '2.0', id: 2, method: 'tools/list' });
-    const tools: Json[] = list.result.tools;
+    const tools: Json[] = [delegateTool(custom), ...DELEGATE_TOOLS.slice(1)];
     expect(tools.map((t) => t.name)).toEqual(['delegate', 'delegate_send', 'delegate_stop', 'delegate_result', 'delegate_agents']);
     for (const t of tools) {
       expect(t.annotations?.readOnlyHint).toBe(true);
@@ -195,28 +181,27 @@ describe('CosyeeMcp', () => {
   });
 
   it('delegate_agents 列出智能体并支持 query 过滤', async () => {
-    const { mcp } = mk();
-    const all = await mcp.handle(call({}, 1, 'delegate_agents'));
-    expect(all.result.isError).toBeUndefined();
-    expect(all.result.content[0].text).toContain('- Explore:');
-    expect(all.result.content[0].text).toContain('- Plan:');
-    expect(all.result.content[0].text).toContain('- general-purpose:');
+    const { invoke } = mk();
+    const all = await invoke({}, 'delegate_agents');
+    expect(all.isError).toBeUndefined();
+    expect(all.content[0].text).toContain('- Explore:');
+    expect(all.content[0].text).toContain('- Plan:');
+    expect(all.content[0].text).toContain('- general-purpose:');
 
-    const filtered = await mcp.handle(call({ query: 'architect' }, 2, 'delegate_agents'));
-    expect(filtered.result.content[0].text).toContain('- Plan:');
-    expect(filtered.result.content[0].text).not.toContain('- Explore:');
+    const filtered = await invoke({ query: 'architect' }, 'delegate_agents');
+    expect(filtered.content[0].text).toContain('- Plan:');
+    expect(filtered.content[0].text).not.toContain('- Explore:');
   });
 
-  it('tools/call 成功：带 hand-back 框、缩进正文、conversation_id 与 usage 页脚', async () => {
+  it('callTool 成功：带 hand-back 框、缩进正文、conversation_id 与 usage 页脚', async () => {
     let t = 1000;
     const run = vi.fn(async (_o: BackendRunOptions) => {
       t = 1250;
       return okResult;
     });
-    const { mcp } = mk(run, { now: () => t });
-    const r = await mcp.handle(call({ description: 'd', prompt: 'do work' }, 7));
-    expect(r.error).toBeUndefined();
-    const out: string = r.result.content[0].text;
+    const { invoke } = mk(run, { now: () => t });
+    const res = await invoke({ description: 'd', prompt: 'do work' });
+    const out: string = res.content[0].text;
     expect(out).toContain('[Delegate hand-back]');
     expect(out).toContain('\n  搞定\n');
     expect(out).toMatch(/conversation_id: dlg_[0-9a-f]{24} \(use delegate_send to continue this conversation\)/);
@@ -231,29 +216,29 @@ describe('CosyeeMcp', () => {
 
   it('新委派一上来就空结束算出错；用过工具的空报告输出占位行；max_tokens / refusal 照常返回并附说明', async () => {
     const a = mk(vi.fn(async () => ({ stopReason: 'end_turn', response: '', sessionId: 's1', toolCalls: 0 })));
-    const resA0 = (await a.mcp.handle(call({ description: '', prompt: 'p' }))).result;
+    const resA0 = await a.invoke({ description: '', prompt: 'p' });
     expect(resA0.isError).toBe(true);
     expect(resA0.content[0].text).toContain('后端没有返回任何内容就结束了');
 
     const a2 = mk(vi.fn(async () => ({ stopReason: 'end_turn', response: '', sessionId: 's1', toolCalls: 2 })));
-    const outA: string = (await a2.mcp.handle(call({ description: '', prompt: 'p' }))).result.content[0].text;
+    const outA: string = (await a2.invoke({ description: '', prompt: 'p' })).content[0].text;
     expect(outA).toContain('  (Delegate completed but returned no output.)');
     expect(outA).not.toContain('total_tokens');
 
     const rf = mk(vi.fn(async () => ({ ...okResult, stopReason: 'refusal', response: 'I cannot help with that.' })));
-    const resRf = (await rf.mcp.handle(call({ description: 'd', prompt: 'p' }))).result;
+    const resRf = await rf.invoke({ description: 'd', prompt: 'p' });
     expect(resRf.isError).toBeFalsy();
     expect(resRf.content[0].text).toContain('I cannot help with that.');
     expect(resRf.content[0].text).toContain('委派任务提前结束：refusal');
 
     const b = mk(vi.fn(async () => ({ ...okResult, stopReason: 'max_tokens' })));
-    const outB: string = (await b.mcp.handle(call({ description: '', prompt: 'p' }))).result.content[0].text;
+    const outB: string = (await b.invoke({ description: '', prompt: 'p' })).content[0].text;
     expect(outB).toContain('委派任务提前结束：max_tokens');
     expect(outB).not.toMatch(/Antigravity|Gemini/i);
   });
 
   it('参数校验失败与未知智能体都是工具错误', async () => {
-    const { mcp, run } = mk();
+    const { invoke, run } = mk();
     const bad: Json[] = [
       { description: 'd' },
       { description: 'd', prompt: '  ' },
@@ -264,9 +249,8 @@ describe('CosyeeMcp', () => {
       { description: 'd', prompt: 'p', run_in_background: 'yes' },
     ];
     for (const a of bad) {
-      const r = await mcp.handle(call(a));
-      expect(r.error).toBeUndefined();
-      expect(r.result.isError).toBe(true);
+      const r = await invoke(a);
+      expect(r.isError).toBe(true);
     }
     const others: [string, Json][] = [
       ['delegate_send', { conversation_id: 'abcd-1234', message: ' ' }],
@@ -279,25 +263,24 @@ describe('CosyeeMcp', () => {
       ['delegate_result', { result_id: `res_${'0'.repeat(32)}`, offset: -1 }],
       ['delegate_agents', { query: 123 }],
       ['delegate_status', {}],
+      ['other', {}],
     ];
-    for (const [name, a] of others) expect((await mcp.handle(call(a, 1, name))).result.isError).toBe(true);
-    const r = await mcp.handle({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'other', arguments: {} } });
-    expect(r.result.isError).toBe(true);
+    for (const [name, a] of others) expect((await invoke(a, name)).isError).toBe(true);
     expect(run).not.toHaveBeenCalled();
   });
 
   it('其它 stopReason / 抛错 -> isError，BackendError 带页脚', async () => {
     const a = mk(vi.fn(async () => ({ ...okResult, stopReason: 'error', response: '' })));
-    const resA = (await a.mcp.handle(call({ description: 'd', prompt: 'p' }))).result;
+    const resA = await a.invoke({ description: 'd', prompt: 'p' });
     expect(resA.isError).toBe(true);
     expect(resA.content[0].text).toContain('委派任务异常结束（error）');
     expect(resA.content[0].text).not.toMatch(/Antigravity|Gemini/i);
 
     const b = mk(vi.fn(async () => { throw new Error('未登录'); }));
-    expect((await b.mcp.handle(call({ description: 'd', prompt: 'p' }))).result.content[0].text).toContain('未登录');
+    expect((await b.invoke({ description: 'd', prompt: 'p' })).content[0].text).toContain('未登录');
 
     const c = mk(vi.fn(async () => { throw new BackendError('卡住了', 'sess-1111'); }));
-    const resC = (await c.mcp.handle(call({ description: 'd', prompt: 'p' }))).result;
+    const resC = await c.invoke({ description: 'd', prompt: 'p' });
     expect(resC.isError).toBe(true);
     expect(resC.content[0].text).toContain('卡住了');
     expect(resC.content[0].text).toMatch(/conversation_id: dlg_[0-9a-f]{24}/);
@@ -312,13 +295,8 @@ describe('CosyeeMcp', () => {
     const evs: Json[] = [];
     let agy: any = { model: 'neon', effort: null };
     const jobs = new DelegateJobs({ run, git: noGit, onEvents: (e) => evs.push(...e) });
-    const mcp = new CosyeeMcp({
-      jobs,
-      agents: BUILTIN_AGENTS,
-      ctx: () => makeCtx({ defaults: agy }),
-    });
     const args = { agent: 'general-purpose', description: 'd', prompt: 'p', run_in_background: false };
-    await mcp.handle({ ...call(args), params: { name: 'delegate', arguments: args, _meta: { 'claudecode/toolUseId': 'toolu_1' } } });
+    await jobs.callTool('delegate', args, makeCtx({ defaults: agy }), 'toolu_1', new AbortController().signal);
     expect(run.mock.calls[0]![0]).toMatchObject({ defaults: { model: 'neon', effort: null } });
     // 实际路线：开始时按设置报一次，确定实际模型后再报一次（只给前端显示 / 落盘，与过程事件分开）
     const routes = evs.filter((e) => e.subtype === 'cosyee_delegate_route');
@@ -331,7 +309,7 @@ describe('CosyeeMcp', () => {
     expect(rest[0]).toEqual({ type: 'system', subtype: 'cosyee_agent_params', tool_use_id: 'toolu_1', model: 'gemini-4-neon', effort: 'high' });
     expect(rest[1].event.message.model).toBe('gemini-4-neon');
     agy = { model: null, effort: null };
-    await mcp.handle(call({ description: 'd', prompt: 'p' }));
+    await jobs.callTool('delegate', args, makeCtx({ defaults: agy }), '', new AbortController().signal);
     expect(run.mock.calls[1]![0]).not.toHaveProperty('defaults');
   });
 
@@ -342,34 +320,26 @@ describe('CosyeeMcp', () => {
     });
     const evs: Json[] = [];
     const jobs = new DelegateJobs({ run, git: noGit, onEvents: (e) => evs.push(...e) });
-    const mcp = new CosyeeMcp({ jobs, agents: BUILTIN_AGENTS, ctx: () => makeCtx({ account: { id: 'acc-a' } as any }) });
     const args = { agent: 'general-purpose', description: 'd', prompt: 'p', run_in_background: false };
-    await mcp.handle({ ...call(args), params: { name: 'delegate', arguments: args, _meta: { 'claudecode/toolUseId': 'toolu_2' } } });
+    await jobs.callTool('delegate', args, makeCtx({ account: { id: 'acc-a' } as any }), 'toolu_2', new AbortController().signal);
     const routes = evs.filter((e) => e.subtype === 'cosyee_delegate_route').map((e) => e.account_id);
     expect(routes).toEqual(['default', 'acc-b']);
   });
 
-  it('notifications/cancelled 中止对应前台调用；abortAll 中止全部前台调用', async () => {
+  it('中止信号取消进行中的前台调用', async () => {
     let sig: AbortSignal | undefined;
     const run = vi.fn((o: BackendRunOptions) => new Promise<BackendResult>((_, rej) => {
       sig = o.signal;
       o.signal.addEventListener('abort', () => rej(new Error('已取消')));
     }));
-    const { mcp } = mk(run as any);
-    const pending = mcp.handle(call({ description: 'd', prompt: 'p' }, 5));
+    const { invoke } = mk(run as any);
+    const ctl = new AbortController();
+    const pending = invoke({ description: 'd', prompt: 'p' }, 'delegate', '', ctl.signal);
     await until(() => !!sig);
     expect(sig!.aborted).toBe(false);
-    const ack = await mcp.handle({ jsonrpc: '2.0', method: 'notifications/cancelled', params: { requestId: 5 } });
-    expect(ack).toEqual({ jsonrpc: '2.0', id: 0, result: {} });
+    ctl.abort();
     expect(sig!.aborted).toBe(true);
-    expect((await pending).result.isError).toBe(true);
-
-    sig = undefined;
-    const p2 = mcp.handle(call({ description: 'd', prompt: 'p' }, 6));
-    await until(() => !!sig);
-    mcp.abortAll();
-    expect(sig!.aborted).toBe(true);
-    await p2;
+    expect((await pending).isError).toBe(true);
   });
 });
 

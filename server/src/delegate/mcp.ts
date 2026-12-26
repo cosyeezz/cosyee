@@ -1,19 +1,23 @@
-// Cosyee 自己充当进程内（SDK 类型）MCP 服务器 "cosyee"，提供 delegate 系列工具。
-// claude CLI 经 control_request(mcp_message) 把 JSON-RPC 转给我们，runner 负责收发，这里只管协议层；
+// Cosyee 内置委派与控制工具的定义及覆盖辅助函数。
 // 工具逻辑与任务状态在 DelegateJobs（jobs.ts，由 Manager 持有，比 runner / CLI 进程活得久）。
 import { DELEGATE_ROUTE_SUBTYPE } from '@cosyee/shared';
+import {
+  DELEGATE_HOST_TOOL_CANONICAL_NAMES,
+  DELEGATE_HOST_TOOL_NAMES,
+  hostToolCanonicalName,
+  selectByRegistry,
+} from '../engine/tools/registry.js';
 import type { Json } from '../transcript.js';
-import { BUILTIN_AGENTS, type DelegateAgent, listAgents } from './agents.js';
+import { BUILTIN_AGENTS, type DelegateAgent } from './agents.js';
 import type { BackendResult, BackendRunOptions } from './backend.js';
-import type { DelegateCtx, DelegateJobs } from './jobs.js';
 import { applySchemaOverride, type ToolDef } from './schemaOverride.js';
-import { guidanceTemplate, reportInvalidToolOverride, toolOverrides } from './texts.js';
+import { reportInvalidToolOverride, type ToolOverridesSource } from './texts.js';
 
 export const MCP_SERVER = 'cosyee';
-export const DELEGATE_TOOL_NAME = 'mcp__cosyee__delegate';
-export const REQUEST_COMPACTION_TOOL_NAME = 'mcp__cosyee__request_compaction';
-export const CONFIRM_INTENT_TOOL_NAME = 'mcp__cosyee__confirm_intent';
-export const RECORD_DECISION_TOOL_NAME = 'mcp__cosyee__record_decision';
+export const DELEGATE_TOOL_NAME = hostToolCanonicalName('delegate');
+export const REQUEST_COMPACTION_TOOL_NAME = hostToolCanonicalName('request_compaction');
+export const CONFIRM_INTENT_TOOL_NAME = hostToolCanonicalName('confirm_intent');
+export const RECORD_DECISION_TOOL_NAME = hostToolCanonicalName('record_decision');
 
 /** 直接加载，不经 ToolSearch */
 const ALWAYS_LOAD = { 'anthropic/alwaysLoad': true };
@@ -230,9 +234,28 @@ export const DELEGATE_AGENTS_TOOL = {
   annotations: READ_ONLY,
 };
 
-export const DELEGATE_TOOLS = [DELEGATE_TOOL, DELEGATE_SEND_TOOL, DELEGATE_STOP_TOOL, DELEGATE_RESULT_TOOL, DELEGATE_AGENTS_TOOL];
-/** 带 mcp__cosyee__ 前缀的完整工具名（放行权限用） */
-export const DELEGATE_TOOL_NAMES = DELEGATE_TOOLS.map((t) => `mcp__${MCP_SERVER}__${t.name}`);
+type DelegateToolEntry =
+  | typeof DELEGATE_TOOL
+  | typeof DELEGATE_SEND_TOOL
+  | typeof DELEGATE_STOP_TOOL
+  | typeof DELEGATE_RESULT_TOOL
+  | typeof DELEGATE_AGENTS_TOOL;
+
+const DELEGATE_TOOL_DEFS = new Map<string, DelegateToolEntry>([
+  [DELEGATE_TOOL.name, DELEGATE_TOOL],
+  [DELEGATE_SEND_TOOL.name, DELEGATE_SEND_TOOL],
+  [DELEGATE_STOP_TOOL.name, DELEGATE_STOP_TOOL],
+  [DELEGATE_RESULT_TOOL.name, DELEGATE_RESULT_TOOL],
+  [DELEGATE_AGENTS_TOOL.name, DELEGATE_AGENTS_TOOL],
+]);
+
+export const DELEGATE_TOOLS: DelegateToolEntry[] = selectByRegistry(
+  DELEGATE_HOST_TOOL_NAMES,
+  DELEGATE_TOOL_DEFS,
+  'DELEGATE_TOOLS',
+);
+/** 带 mcp__cosyee__ 前缀的完整工具名（放行权限用，从统一宿主工具登记表派生） */
+export const DELEGATE_TOOL_NAMES = [...DELEGATE_HOST_TOOL_CANONICAL_NAMES];
 /** 跟随 delegate 一起启停的辅助工具（不允许单独停用） */
 export const DELEGATE_AUX_TOOL_NAMES: readonly string[] = DELEGATE_TOOL_NAMES.filter((n) => n !== DELEGATE_TOOL_NAME);
 
@@ -306,137 +329,21 @@ export function delegateRouteEvent(
 
 export type RunFn = (o: BackendRunOptions) => Promise<BackendResult>;
 
-const toolError = (text: string): Json => ({ content: [{ type: 'text', text }], isError: true });
-
-export interface CosyeeMcpExtraTool {
+export interface HostExtraTool {
   def: Json;
   call(args: Json, meta: { toolUseId: string | undefined }): Promise<Json>;
 }
 
-/** 套上 tools.json 里这个工具的覆盖；没有覆盖或覆盖不合法（上报）时用原定义 */
-function overridden<T>(base: T, overrides: Record<string, unknown>, placeholders?: string[]): T {
+/** 套上 tools.json 里这个工具的覆盖；没有覆盖或覆盖不合法（可选上报）时退回原定义 */
+export function applyToolOverride<T>(
+  base: T,
+  overrides: Record<string, unknown>,
+  options: { placeholders?: string[]; report?: boolean; source?: ToolOverridesSource } = {},
+): T {
   const def = base as unknown as ToolDef;
   if (!Object.hasOwn(overrides, def.name)) return base;
-  const r = applySchemaOverride(def, overrides[def.name], placeholders ? { placeholders } : {});
+  const r = applySchemaOverride(def, overrides[def.name], options.placeholders ? { placeholders: options.placeholders } : {});
   if (r.ok) return r.tool as unknown as T;
-  reportInvalidToolOverride(def.name, r.errors);
+  if (options.report !== false) reportInvalidToolOverride(def.name, r.errors, options.source);
   return base;
-}
-
-export class CosyeeMcp {
-  private readonly jobs: DelegateJobs;
-  private readonly ctx: () => DelegateCtx;
-  private readonly getAgents: () => DelegateAgent[];
-  private readonly extra: CosyeeMcpExtraTool[];
-  /** 以下在构造时冻结，进程内不变（中途改会让提示词缓存整段失效）；新建实例才读新内容 */
-  readonly guidance: string;
-  private readonly delegateBase: typeof DELEGATE_TOOL_BASE;
-  private readonly staticDefs: Json[];
-  private readonly extraDefs: Json[];
-  /** 进行中的 tools/call（前台调用）：JSON-RPC id -> 取消器 */
-  private inflight = new Map<string, AbortController>();
-
-  /** jobs：任务状态机（共享、长寿）；ctx：每次调用时读取工作目录 / 后端 / 默认模型 / 智能体范围；agents 缺省时每次 tools/list 按 ctx().agents 动态扫描 */
-  constructor(o: {
-    jobs: DelegateJobs;
-    ctx: () => DelegateCtx;
-    agents?: DelegateAgent[] | (() => DelegateAgent[]);
-    extra?: CosyeeMcpExtraTool[];
-  }) {
-    this.jobs = o.jobs;
-    this.ctx = o.ctx;
-    this.extra = o.extra ?? [];
-    this.guidance = guidanceTemplate();
-    const overrides = toolOverrides();
-    this.delegateBase = overridden(DELEGATE_TOOL_BASE, overrides, [AGENT_LIST_PLACEHOLDER]);
-    this.staticDefs = DELEGATE_TOOLS.slice(1).map((t) => overridden<Json>(t, overrides));
-    this.extraDefs = this.extra.map((e) => overridden<Json>(e.def, overrides));
-    const raw = o.agents;
-    this.getAgents =
-      typeof raw === 'function'
-        ? raw
-        : Array.isArray(raw)
-          ? () => raw
-          : () => {
-              try {
-                return listAgents(this.ctx().agents);
-              } catch {
-                return BUILTIN_AGENTS;
-              }
-            };
-  }
-
-  async handle(msg: Json): Promise<Json> {
-    const id = msg?.id;
-    const method = msg?.method;
-    const params: Json = msg?.params && typeof msg.params === 'object' ? msg.params : {};
-    if (id === undefined || id === null) {
-      // 通知：notifications/cancelled 中止对应调用，其余只确认
-      if (method === 'notifications/cancelled') this.inflight.get(String(params.requestId))?.abort();
-      return { jsonrpc: '2.0', id: 0, result: {} };
-    }
-    const ok = (result: Json): Json => ({ jsonrpc: '2.0', id, result });
-    switch (method) {
-      case 'initialize':
-        return ok({
-          protocolVersion: params.protocolVersion ?? '2024-11-05',
-          capabilities: { tools: {} },
-          serverInfo: { name: MCP_SERVER, version: '1' },
-        });
-      case 'tools/list':
-        return ok({ tools: [delegateTool(this.getAgents(), this.delegateBase), ...this.staticDefs, ...this.extraDefs] });
-      case 'tools/call':
-        return ok(await this.call(id, params));
-      default:
-        return { jsonrpc: '2.0', id, error: { code: -32601, message: `Method not found: ${String(method)}` } };
-    }
-  }
-
-  /** 中止所有进行中的调用（会话进程退出时）。只中止「等待」：后台任务本身继续跑 */
-  abortAll(): void {
-    for (const c of this.inflight.values()) c.abort();
-  }
-
-  private async call(id: string | number, params: Json): Promise<Json> {
-    const name = String(params.name);
-    const a: Json = params.arguments && typeof params.arguments === 'object' ? params.arguments : {};
-    const meta: Json = params._meta && typeof params._meta === 'object' ? params._meta : {};
-    const toolUseId = typeof meta['claudecode/toolUseId'] === 'string' ? meta['claudecode/toolUseId']
-      : typeof meta['cosyee/toolUseId'] === 'string' ? meta['cosyee/toolUseId'] : '';
-    const extraTool = this.extra.find((e) => e.def?.name === name);
-    if (extraTool) {
-      try {
-        return await extraTool.call(a, { toolUseId: toolUseId || undefined });
-      } catch (e) {
-        return toolError(e instanceof Error ? e.message : String(e));
-      }
-    }
-    if (!DELEGATE_TOOLS.some((t) => t.name === name)) return toolError(`未知工具: ${name}`);
-    const key = String(id);
-    const ctl = new AbortController();
-    this.inflight.set(key, ctl);
-    try {
-      return await this.jobs.callTool(name, a, this.ctx(), toolUseId, ctl.signal);
-    } catch (e) {
-      return toolError(e instanceof Error ? e.message : String(e));
-    } finally {
-      if (this.inflight.get(key) === ctl) this.inflight.delete(key);
-    }
-  }
-}
-
-/** 仅供外部引擎注册。旧会话迟到的清理不能撤销新实例。 */
-const sessionHandlers = new Map<string, CosyeeMcp>();
-
-export function registerSessionMcp(sessionId: string, handler: CosyeeMcp): () => void {
-  sessionHandlers.set(sessionId, handler);
-  return () => {
-    if (sessionHandlers.get(sessionId) !== handler) return;
-    sessionHandlers.delete(sessionId);
-    handler.abortAll();
-  };
-}
-
-export function mcpForSession(sessionId: string): CosyeeMcp | undefined {
-  return sessionHandlers.get(sessionId);
 }
