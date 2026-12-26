@@ -29,6 +29,9 @@ export abstract class DeliveryLane {
 
   protected liveEnvNeedsWait(id: string) { return this.wait?.(id) ?? false; }
 
+  protected canPump(_id: string): boolean { return true; }
+  protected canStartSystem(): boolean { return true; }
+
   protected readonly afterSystem = new Map<string, () => void>();
 
   /** 冷恢复和换代后的续发资格只授权调用时的队首，不授权后来补进的消息。 */
@@ -41,7 +44,7 @@ export abstract class DeliveryLane {
     deliver: (item: EngineQueueItem, prepared: T, claim?: DeliveryClaim) => Promise<unknown>;
   }) {
     const item = port.items()[0];
-    const available = () => !this.disposed && !this.systemHeads.has(id) && !this.urgentCount.has(id)
+    const available = () => !this.disposed && this.canPump(id) && !this.systemHeads.has(id) && !this.urgentCount.has(id)
       && !this.liveEnvNeedsWait(id) && port.items()[0] === item;
     if (!item || this.preparing.has(id) || !available() || !port.allowed(item)) return;
     this.preparing.add(id);
@@ -72,6 +75,7 @@ export abstract class DeliveryLane {
     prepare: () => Promise<T | undefined>; deliverReserved: (prepared: T, claim: DeliveryClaim) => Promise<R>;
     binding: string;
   }): Promise<R | undefined> {
+    if (!this.canStartSystem()) throw fault('CONFLICT', '正在恢复，请稍后');
     const available = () => !this.disposed && !this.preparing.has(sessionId) && !this.urgentCount.has(sessionId)
       && !this.liveEnvNeedsWait(sessionId) && !this.store.receipts.hasPending(sessionId);
     if (this.systemHeads.has(sessionId) || !available()) return;
@@ -98,7 +102,7 @@ export abstract class DeliveryLane {
 
   reservePrepared(sessionId: string, attempt: string, item: EngineQueueItem, kind: DeliveryClaim['kind'],
       options: Omit<NonNullable<Parameters<Store['receipts']['reserve']>[4]>, 'registerSteer'> & { steerOnly?: boolean }) {
-    if (this.disposed || this.systemHeads.has(sessionId) || this.liveEnvNeedsWait(sessionId)) return false;
+    if (this.disposed || !this.canPump(sessionId) || this.systemHeads.has(sessionId) || this.liveEnvNeedsWait(sessionId)) return false;
     return this.store.receipts.reserve(sessionId, attempt, [item], kind, options.steerOnly
       ? { ...options, registerSteer: (id, input) => this.store.enqueue(id, input) } : options);
   }

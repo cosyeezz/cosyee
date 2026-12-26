@@ -142,6 +142,10 @@ export class Store {
       PRAGMA journal_mode=WAL;
       PRAGMA synchronous=NORMAL;
       CREATE TABLE IF NOT EXISTS sessions(id TEXT PRIMARY KEY, data TEXT NOT NULL, version TEXT NOT NULL);
+      CREATE TRIGGER IF NOT EXISTS session_binding_version AFTER UPDATE OF data ON sessions
+        WHEN json_extract(OLD.data,'$.cwd','$.account.machine','$.account.type','$.account.accountId')
+          IS NOT json_extract(NEW.data,'$.cwd','$.account.machine','$.account.type','$.account.accountId')
+        BEGIN UPDATE sessions SET version=lower(hex(randomblob(16))) WHERE id=NEW.id; END;
       CREATE TABLE IF NOT EXISTS stops(session_id TEXT PRIMARY KEY, data TEXT NOT NULL, updated_at INTEGER NOT NULL);
       CREATE TABLE IF NOT EXISTS quota_journals(
         s TEXT PRIMARY KEY NOT NULL, data TEXT, quarantine TEXT, CHECK(data IS NOT NULL OR quarantine IS NOT NULL)
