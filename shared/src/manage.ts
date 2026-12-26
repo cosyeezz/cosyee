@@ -4,8 +4,22 @@ import type {
   AccountLoginPrompt,
   AccountUsage,
   ApiModelMap,
+  ApiAuthType,
+  ModelMapOptions,
   DelegateAccountGroup,
 } from './protocol.ts';
+
+import type { AccountMutationResult, AccountDisplayGroupRequest } from './accountSnapshot.ts';
+
+export type ManageReceipt<T> = Pick<AccountMutationResult, 'revision' | 'delta' | 'deltas'> & { value: T };
+export type ManageGroupInput = Exclude<AccountDisplayGroupRequest, { op: 'set' }>;
+export interface LocalImportStatus { method: string; available: boolean; added: boolean; reason?: string }
+export interface PreviewApiModelsInput { id?: string; baseUrl?: string; apiKey?: string; authType?: ApiAuthType; place?: AccountPlace }
+export type ModelMapQuery = { kind: AccountKind; id: string } | { tag: string };
+export interface GroupModelMapOptions { tag: string; models: ApiModelMap | null; members: number; options: string[] }
+export type ManageModelMapOptions = ModelMapOptions | GroupModelMapOptions;
+export interface GroupModelMapInput { tag: string; models: ApiModelMap | null }
+export interface ManageModelsView { range: 'auto' | 'specified'; models: string[] }
 
 export type AccountPlace = 'host' | 'vm';
 
@@ -109,11 +123,14 @@ export interface AccountLoginMethodSpec {
 /** 类型特有动作参数契约（按动作名强类型约束） */
 export type AccountActionPayloadMap = {
   'reset-probe': void;
+  'reset-probe-enabled': { enabled: boolean };
+  'api-tag': { tag: string | null };
   'model-map': { models: ApiModelMap | null; tag?: string | null };
   'service-status': void;
   'service-start': void;
   'service-stop': void;
-  'manage-models': { models: string[] };
+  'manage-models': { mode: 'auto' } | { mode: 'list'; models: string[] };
+  'models-view': { preview?: boolean };
   'create-main': { label?: string };
 };
 
@@ -153,6 +170,8 @@ export type LoginFlowStatus =
   | 'failed';
 
 export interface LoginWaitingPayload {
+  input: 'none' | 'code' | 'callback';
+  openIn: { profile: string } | null;
   /** 登录地址：只返回给发起登录的界面连接，绝不进日志、列表或全局广播 */
   url?: string | null;
   userCode?: string | null;
@@ -194,6 +213,7 @@ export interface LoginFlowView {
 
 /** 脱敏流程摘要（供列表查询使用，不含 url、userCode、prompt、emailHint） */
 export interface LoginFlowSummary {
+  mine: boolean;
   flowId: string;
   kind: AccountKind;
   family: AccountFamily;

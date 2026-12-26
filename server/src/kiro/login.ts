@@ -467,7 +467,7 @@ export class KiroLogin {
       job.state.url = auth.url;
       job.state.acceptsCallback = true;
       job.state.status = 'waiting';
-      job.attempt?.ctx.onWaiting({ url: auth.url, authCode: 'none' });
+      job.attempt?.ctx.onWaiting({ url: auth.url, authCode: 'none', input: 'callback' });
       const grant = await auth.callback;
       signal.throwIfAborted();
       // 回调已收到：登录页与粘贴入口都不再有用。

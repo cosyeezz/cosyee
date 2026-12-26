@@ -510,8 +510,8 @@ export class LoginFlowManager {
   }
 
   /** 列表仅返回脱敏摘要（不含 url、userCode、prompt、emailHint） */
-  list(): LoginFlowSummary[] {
-    const out: LoginFlowSummary[] = [];
+  list(): Omit<LoginFlowSummary, 'mine'>[] {
+    const out: Omit<LoginFlowSummary, 'mine'>[] = [];
     for (const flow of this.flows.values()) {
       if (!isTerminal(flow.status)) {
         out.push(this.toSummary(flow));
@@ -942,7 +942,11 @@ export class LoginFlowManager {
         signal: abort.signal,
         onWaiting: payload => {
           if (this.disposed || flow.disposed || flow.runToken !== token || isTerminal(flow.status) || flow.committing) return;
-          this.transition(flow, 'waiting', { waiting: sanitizeWaitingPayload(payload), error: null });
+          this.transition(flow, 'waiting', { waiting: sanitizeWaitingPayload({
+            ...payload,
+            input: payload.input ?? (payload.authCode === 'none' ? 'none' : 'code'),
+            openIn: flow.route.place === 'vm' ? { profile: `login-${ACCOUNT_KIND_ENGINE[flow.kind]}-${accountId}` } : null,
+          }), error: null });
         },
       });
       const trackedBegin: Promise<AdapterLoginHandle | null> = rawBegin.catch(() => null);
@@ -1507,7 +1511,7 @@ export class LoginFlowManager {
     }
   }
 
-  private toSummary(flow: InternalFlow): LoginFlowSummary {
+  private toSummary(flow: InternalFlow): Omit<LoginFlowSummary, 'mine'> {
     return {
       flowId: flow.flowId,
       kind: flow.kind,

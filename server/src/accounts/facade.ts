@@ -142,7 +142,7 @@ export interface AccountFacade {
   /** 登录流程管理 */
   startLogin(input: StartLoginInput): LoginFlowView;
   /** 列表仅返回脱敏摘要（不含 url、userCode、prompt、emailHint） */
-  listLogins(): LoginFlowSummary[];
+  listLogins(): Omit<LoginFlowSummary, 'mine'>[];
   /** 单条查询返回完整视图 */
   getLogin(flowId: string): LoginFlowView | null;
   submitLoginCode(flowId: string, code: string): Promise<LoginFlowView>;

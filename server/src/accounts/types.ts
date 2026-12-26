@@ -57,7 +57,7 @@ export interface AdapterLoginContext {
   extra?: Record<string, unknown>;
   signal: AbortSignal;
   /** 更新 waiting 展示（如网址、设备码、问题） */
-  onWaiting(payload: LoginWaitingPayload): void;
+  onWaiting(payload: Omit<LoginWaitingPayload, 'openIn' | 'input'> & { input?: LoginWaitingPayload['input'] }): void;
 }
 
 export interface AdapterLoginOutcome {

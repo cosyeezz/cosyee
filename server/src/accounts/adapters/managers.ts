@@ -105,7 +105,8 @@ export function createManagerAdapterDeps(sources: ManagerSources): DefaultAdapte
       beginLogin: ctx => pi.beginAccountLogin(ctx),
       inspectDir: (dir, place) => pi.inspectAccountDir(dir, place),
       reloginProblem: id => pi.reloginProblem(id),
-      manageModels: (id, { models }) => pi.manageModels(id, { action: 'save', range: 'specified', models }),
+      manageModels: (id, input) => pi.manageModels(id, input.mode === 'auto'
+        ? { action: 'save', range: 'auto' } : { action: 'save', range: 'specified', models: input.models }),
     },
     codebuddy: {
       ...delegate('codebuddy', () => codebuddy.clearActive()), fetchRawQuota: quota('codebuddy'),

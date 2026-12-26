@@ -73,6 +73,7 @@ describe('useLoginFlow 随机交错不变量（1200 种子）', () => {
       const failedCancelIds = new Set<string>();
 
       const summaryOf = (f: LoginFlowView): LoginFlowSummary => ({
+        mine: true,
         flowId: f.flowId,
         kind: f.kind,
         family: f.family,
@@ -138,7 +139,7 @@ describe('useLoginFlow 随机交错不变量（1200 种子）', () => {
             targetAccountId: input.accountId ?? null,
             accountId: null,
             status: 'waiting',
-            waiting: { authCode: 'none', progress: `等待中-${nextId}` },
+            waiting: { authCode: 'none', input: 'none', openIn: null, progress: `等待中-${nextId}` },
             createdAt: now,
             updatedAt: now,
           };
@@ -160,7 +161,7 @@ describe('useLoginFlow 随机交错不变量（1200 种子）', () => {
         retryLogin: (flowId) => {
           const cur = serverFlows.get(flowId);
           const next: LoginFlowView | null = cur
-            ? { ...cur, status: 'waiting', waiting: { authCode: 'none', progress: `重试-${Math.floor(rand() * 100)}` } }
+            ? { ...cur, status: 'waiting', waiting: { authCode: 'none', input: 'none', openIn: null, progress: `重试-${Math.floor(rand() * 100)}` } }
             : null;
           if (next) serverFlows.set(flowId, next);
           return enqueue('retry', flowId, () => (

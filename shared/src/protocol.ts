@@ -3623,6 +3623,7 @@ export type ServerMsg =
   /** 账号变了。reload = true：前端整页刷新（已不再发出，保留兼容）；false：只重取账号列表 / 会话列表 / 额度 */
   | { t: 'account.changed'; reload: boolean }
   | AccountDeltaMessage
+  | { t: 'accounts.login'; event: import('./manage.ts').LoginFlowEvent }
   /** Antigravity 账号列表 / 当前账号 / 登录状态变了：前端重取列表，并丢掉缓存的委派模型列表 */
   | { t: 'agy.changed' }
   | { t: 'codex.changed' }
