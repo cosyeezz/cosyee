@@ -244,10 +244,11 @@ export class SessionMailbox implements Mailbox {
     this.env = deps.env;
     this.now = deps.now ?? (() => Date.now());
     this.logger = deps.logger ?? console;
-    this.onQueueChange = deps.onQueueChange;
-    this.onQueueEmpty = deps.onQueueEmpty;
-    this.onDeliveryDeferred = deps.onDeliveryDeferred;
-    this.onDeliveryUnknown = deps.onDeliveryUnknown;
+    // 通知回调抛错只记日志：不得让已完成的投递报失败，也不得打断投递循环
+    this.onQueueChange = this.guardCallback('队列变化', deps.onQueueChange);
+    this.onQueueEmpty = this.guardCallback('队列清空', deps.onQueueEmpty);
+    this.onDeliveryDeferred = this.guardCallback('投递延后', deps.onDeliveryDeferred);
+    this.onDeliveryUnknown = this.guardCallback('投递结果不明', deps.onDeliveryUnknown);
 
     if (this.env?.onReady) {
       this.unsubEnv = this.env.onReady((sessionId) => {
@@ -256,6 +257,20 @@ export class SessionMailbox implements Mailbox {
         });
       });
     }
+  }
+
+  private guardCallback<A extends unknown[]>(
+    name: string,
+    fn: ((...args: A) => void) | undefined,
+  ): ((...args: A) => void) | undefined {
+    if (!fn) return undefined;
+    return (...args) => {
+      try {
+        fn(...args);
+      } catch (e) {
+        this.logger.warn(`[mailbox] ${name}通知回调异常:`, e instanceof Error ? e.message : e);
+      }
+    };
   }
 
   dispose(): void {
@@ -555,14 +570,14 @@ export class SessionMailbox implements Mailbox {
 
       this.urgentCount.set(sessionId, (this.urgentCount.get(sessionId) ?? 0) + 1);
       let outcome: DeliverResult;
-      let isLastUrgent = false;
       try {
         outcome = await this.deliverItem(sessionId, target, true);
       } finally {
         const left = (this.urgentCount.get(sessionId) ?? 1) - 1;
         if (left <= 0) {
           this.urgentCount.delete(sessionId);
-          isLastUrgent = true;
+          // 最后一个立即发送无论正常返回还是抛错，都按当前状态判断是否唤醒队首（一次事件只试一次，不自动循环）
+          this.wakeAfterUrgent(sessionId);
         } else {
           this.urgentCount.set(sessionId, left);
         }
@@ -577,11 +592,6 @@ export class SessionMailbox implements Mailbox {
       }
       if (outcome === 'disposed') {
         return { ok: false, code: 409, error: '正在关闭' };
-      }
-
-      // 最后一个立即发送结束时，按当前状态判断是否需要唤醒队首（不依赖历史标记；一次事件只试一次，不自动循环）
-      if (isLastUrgent) {
-        this.wakeAfterUrgent(sessionId);
       }
 
       if (outcome === 'confirmed') {
@@ -922,13 +932,28 @@ export class SessionMailbox implements Mailbox {
           await this.pumpLoop(sessionId);
         } while (this.pumpAgain.has(sessionId) && !this.disposed);
       } catch (e) {
-        this.logger.warn(`[mailbox] 投递循环异常 (${sessionId}):`, e instanceof Error ? e.message : e);
+        const msg = e instanceof Error ? e.message : String(e);
+        this.logger.warn(`[mailbox] 投递循环异常 (${sessionId}):`, msg);
+        this.markHeadStopped(sessionId, msg);
       } finally {
         this.pumping.delete(sessionId);
       }
     })();
     this.pumping.set(sessionId, run);
     return run;
+  }
+
+  /** 投递循环异常中断后给队首留下可见原因，避免消息无理由停住 */
+  private markHeadStopped(sessionId: string, error: string): void {
+    if (this.disposed) return;
+    try {
+      const head = this.store.pending(sessionId, true)[0];
+      if (!head || this.getItemError(sessionId, head.messageId)) return;
+      this.setItemError(sessionId, head.messageId, error);
+      this.onQueueChange?.(sessionId);
+    } catch (e) {
+      this.logger.warn(`[mailbox] 记录队首停住原因失败 (${sessionId}):`, e instanceof Error ? e.message : e);
+    }
   }
 
   private async pumpLoop(sessionId: string): Promise<void> {
@@ -1151,7 +1176,8 @@ export class SessionMailbox implements Mailbox {
       let persisted = false;
       try {
         const ok = this.store.receipts.confirm(claim, (id) => this.store.acknowledge(sessionId, id));
-        if (ok) {
+        // 运行层开轮时可能已经结清同一份回执：回执已确认且消息已出队就算成功
+        if (ok || this.settledElsewhere(sessionId, item.messageId, claim.attempt)) {
           persisted = true;
         } else {
           this.logger.warn(`[mailbox] 确认投递回执失败 (${sessionId}/${item.messageId})`);
@@ -1189,6 +1215,12 @@ export class SessionMailbox implements Mailbox {
     this.onQueueChange?.(sessionId);
     this.onDeliveryUnknown?.(sessionId, item.messageId, outcome.error);
     return 'unknown';
+  }
+
+  private settledElsewhere(sessionId: string, messageId: string, attempt: string): boolean {
+    return this.store.receipts.stateOf(sessionId, messageId)?.state === 'confirmed'
+      && !this.store.receipts.hasPending(sessionId, attempt)
+      && !this.store.pending(sessionId, true).some((entry) => entry.messageId === messageId);
   }
 
   private isStillPending(sessionId: string, messageId: string): boolean {

@@ -2553,6 +2553,102 @@ describe('SessionMailbox', () => {
     expect(warnings.length).toBeGreaterThan(0);
   });
 
+  it.each(['runtime', 'notify', 'envThrow'] as const)(
+    '[返工4] 最后一个立即发送以 %s 方式结束后，剩余队首自动发出',
+    async (mode) => {
+      const store = openStore(path.join(createTempDir(), 'engine.db'));
+      const sid = `s-r4-${mode}`;
+      const sent: string[] = [];
+      let throwNotify = false;
+      let throwEnv = false;
+      const mb: SessionMailbox = new SessionMailbox({
+        store,
+        logger: { warn: () => {} },
+        env: {
+          needsWait: () => {
+            if (throwEnv) {
+              throwEnv = false;
+              throw new Error('env read');
+            }
+            return false;
+          },
+        },
+        onQueueChange: () => {
+          if (throwNotify) {
+            throwNotify = false;
+            throw new Error('notify');
+          }
+        },
+        delivery: {
+          prepare: async (id, _item, opts) => {
+            if (!store.get(id)) saveSessionRecord(store, id);
+            if (opts?.urgent && mode === 'envThrow') throwEnv = true;
+            return { status: 'ready', reservation: { kind: 'prompt' } };
+          },
+          deliver: async (id, item, claim, opts) => {
+            sent.push(item.messageId);
+            if (opts?.urgent && mode === 'runtime') {
+              // 运行层在开轮时自己结清回执，并按约定显式唤醒
+              expect(store.receipts.confirm(claim, (mid) => store.acknowledge(id, mid))).toBe(true);
+              void mb.pump(id);
+            }
+            if (opts?.urgent && mode === 'notify') throwNotify = true;
+            return { status: 'confirmed' };
+          },
+        },
+      });
+
+      await Promise.all([
+        mb.accept({ sessionId: sid, messageId: 'a', text: 'a', mode: 'later' }),
+        mb.accept({ sessionId: sid, messageId: 'b', text: 'b', mode: 'later' }),
+        mb.sendNow(sid, 'b').then((res) => expect(res.ok).toBe(mode !== 'envThrow')),
+      ]);
+      await mb.whenIdle(sid);
+      await new Promise((r) => setTimeout(r, 25));
+      await mb.whenIdle(sid);
+
+      expect([...sent].sort()).toEqual(['a', 'b']);
+      expect(mb.entries(sid)).toEqual([]);
+      mb.dispose();
+      store.close();
+    },
+  );
+
+  it('[返工4] 自动投递循环异常中断时队首留下可见原因', async () => {
+    const store = openStore(path.join(createTempDir(), 'engine.db'));
+    let calls = 0;
+    let armed = false;
+    const mb = new SessionMailbox({
+      store,
+      logger: { warn: () => {} },
+      env: {
+        needsWait: () => {
+          if (armed) {
+            armed = false;
+            throw new Error('环境状态读取失败');
+          }
+          return false;
+        },
+      },
+      delivery: {
+        prepare: async (id) => {
+          if (!store.get(id)) saveSessionRecord(store, id);
+          calls += 1;
+          armed = calls === 1;
+          return { status: 'ready', reservation: { kind: 'prompt' } };
+        },
+        deliver: async () => ({ status: 'confirmed' }),
+      },
+    });
+    await mb.accept({ sessionId: 's-r4-loop', messageId: 'x', text: 'x', mode: 'later' });
+    await mb.whenIdle('s-r4-loop');
+    expect(mb.entries('s-r4-loop')[0]?.error).toBe('环境状态读取失败');
+    await mb.pump('s-r4-loop');
+    expect(mb.entries('s-r4-loop')).toEqual([]);
+    mb.dispose();
+    store.close();
+  });
+
   it('[返工3-5] 准备期间消息被撤回后迟到的 deferred（含错误与暂扣）必须丢弃，不污染会话错误或暂扣状态', async () => {
     const dir = createTempDir();
     const store = openStore(path.join(dir, 'engine.db'));
