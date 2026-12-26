@@ -5,6 +5,8 @@ import type { AccountKey, AccountRecord } from './database.ts';
 const OWNER = 'account-collector';
 const INTERVAL = 5 * 60_000;
 const MAX_DELAY = 60 * 60_000;
+/** 单次采集最长时间，到点先按失败应答。 */
+const TIMEOUT = 30_000;
 
 export interface AccountCollectorDeps {
   scheduler: Pick<Scheduler, 'upsertKeyed' | 'unregister' | 'wake' | 'disposeOwner'>;
@@ -139,7 +141,8 @@ export class AccountCollector {
         nextAt: ({ now }) => {
           // Scheduler 先恢复暂停状态，再计算首轮时间。在此之前周期采集不放行。
           entry.paused ??= false;
-          return entry.nextAt ?? now + entry.offset;
+          // 首次计划也记下来，手动刷新失败才不会把它当成没有计划而推迟。
+          return entry.nextAt ??= now + entry.offset;
         },
       },
       onPauseChange: paused => {
@@ -235,7 +238,7 @@ export class AccountCollector {
       const entry = this.pending.values().next().value!;
       this.pending.delete(entry);
       this.active++;
-      // 即使调用方忽略 abort，也要等真实请求退出后才释放名额。
+      // 取消和超时先应答，即使底层忽略 abort，也要等它退出后才释放名额。
       void this.collect(entry, entry.work!).finally(() => {
         this.active--;
         this.drain();
@@ -248,11 +251,18 @@ export class AccountCollector {
     const current = () => entry.work === work && this.sync(key, true) === entry && entry.generation === generation;
     if (!current()) return;
     const startedAt = this.now();
-    let ok = false;
-    try {
-      ok = work.immediate ? await work.immediate(work.controller.signal)
-        : await this.deps.refresh(key, generation, work.controller.signal, work.manual);
-    } catch { /* 原始异常可能含有身份信息。 */ }
+    const signal = AbortSignal.any([work.controller.signal, AbortSignal.timeout(TIMEOUT)]);
+    const request = (async () => work.immediate ? work.immediate(signal) : this.deps.refresh(key, generation, signal, work.manual))()
+      .catch(() => false); // 原始异常可能含有身份信息。
+    const aborted = new Promise<false>(done => signal.addEventListener('abort', () => done(false), { once: true }));
+    await this.settle(entry, work, startedAt, Promise.race([request, aborted]), current);
+    this.drain();
+    await request;
+  }
+
+  private async settle(entry: Entry, work: Work, startedAt: number, answer: Promise<boolean>, current: () => boolean): Promise<void> {
+    const { key, generation } = entry;
+    const ok = await answer;
     if (!current()) return;
     if (!ok) {
       try {

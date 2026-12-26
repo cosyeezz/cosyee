@@ -113,11 +113,11 @@ export class AccountService implements AccountSnapshots {
       get: key => this.available() ? this.targets.get(token(key)) : undefined,
       // 注册、暂停恢复、换代只查能力，不在提交栈中检查文件或 CLI。
       supportsRefresh: ({ family }) => family !== 'pi' || !!deps.sources.pi.observeLocalLogin,
-      refresh: (key, generation, signal, manual) => this.timed(signal, lifetime => this.collect(key, generation, lifetime, manual)),
+      refresh: (key, generation, signal, manual) => this.collect(key, generation, signal, manual),
     });
     for (const family of ['agy', 'codex'] as const) {
       deps.sources[family].bindQuotaRunner?.((id, generation, manual, run) =>
-        this.collector.immediate({ family, id }, generation, manual, signal => this.timed(signal, run)));
+        this.collector.immediate({ family, id }, generation, manual, run));
     }
     const purge = createAccountPurge(deps.db, {
       inspect: row => this.protection(row),
@@ -313,20 +313,7 @@ export class AccountService implements AccountSnapshots {
   /** 即时读取复用采集的租约与身份检查，独立于周期任务的三分钟捷径。 */
   collectQuota(key: AccountKey, generation: number, manual: boolean) {
     return this.collector.immediate(key, generation, manual, signal =>
-      this.timed(signal, lifetime => this.collect(key, generation, lifetime, manual, true)));
-  }
-
-  private async timed(signal: AbortSignal, run: (signal: AbortSignal) => Promise<boolean>) {
-    const lifetime = AbortSignal.any([signal, AbortSignal.timeout(30_000)]);
-    let cancel!: () => void;
-    const aborted = new Promise<false>(resolve => { cancel = () => resolve(false); });
-    lifetime.addEventListener('abort', cancel, { once: true });
-    try {
-      if (lifetime.aborted) return false;
-      return await Promise.race([run(lifetime), aborted]);
-    } finally {
-      lifetime.removeEventListener('abort', cancel);
-    }
+      this.collect(key, generation, signal, manual, true));
   }
 
   private async collect(key: AccountKey, generation: number, signal: AbortSignal, manual: boolean, immediate = false) {
@@ -659,14 +646,14 @@ export class AccountService implements AccountSnapshots {
   private async sample(row: AccountRecord, manual = false): Promise<Sample | null> {
     const { id, generation } = row;
     if (!row.api && !this.subscriptionCurrent(row)) return null;
-    const ok = await this.collector.immediate(row, generation, manual, signal => this.timed(signal, async lifetime => {
+    const ok = await this.collector.immediate(row, generation, manual, async signal => {
       const current = this.current(id, generation);
       if (!current || (!current.api && !this.subscriptionCurrent(current))) return false;
       const lease = acquireAccountUse(this.deps.db, current, 'collection');
       if (!lease) return false;
-      try { return !!await this.fetch(current, lifetime, manual); }
+      try { return !!await this.fetch(current, signal, manual); }
       finally { lease.release(); }
-    }));
+    });
     const quota = ok && this.current(id, generation)?.observation?.quota;
     return quota && quota.status === 'ok' && quota.fullAt != null && quota.fullAt > (row.observation?.quota.fullAt ?? -1)
       && 'kind' in quota.value ? quota.value : null;

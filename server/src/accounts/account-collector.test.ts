@@ -111,20 +111,72 @@ describe('AccountCollector', () => {
     expect(scheduler.snapshot()[0].nextAt).toBe(Date.now() + 5 * minute);
   });
 
-  it('手动请求以真实发起时间标记失败，还没有周期计划时从现在排一个正常间隔', async () => {
+  it('手动请求以真实发起时间标记失败，首次周期采集仍按原计划执行', async () => {
     collector.start([a]);
     scheduler.start();
     const first = deferred();
     refresh.mockReturnValueOnce(first.promise);
     const startedAt = Date.now();
+    const planned = scheduler.snapshot()[0].nextAt!;
+    expect(planned).toBe(startedAt + 1000);
     const result = collector.refresh(a);
     await vi.advanceTimersByTimeAsync(500);
     first.resolve(false);
     expect(await result).toBe(false);
     expect(onFailure).toHaveBeenCalledWith(a, 1, startedAt);
+    expect(scheduler.snapshot()[0].nextAt).toBe(planned);
+    await vi.advanceTimersByTimeAsync(499);
+    expect(refresh).toHaveBeenCalledTimes(1);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(refresh.mock.calls.map(([, , , manual]) => manual)).toEqual([true, false]);
+  });
+
+  it('手动请求进行中周期到点，失败后重新排期，不会立刻再跑一次', async () => {
+    collector.start([a]);
+    scheduler.start();
+    await vi.advanceTimersByTimeAsync(1000);
+    const slow = deferred();
+    refresh.mockReturnValueOnce(slow.promise);
+    await vi.advanceTimersByTimeAsync(5 * minute - 1000);
+    const manual = collector.refresh(a);
+    await vi.advanceTimersByTimeAsync(2000);
+    slow.resolve(false);
+    expect(await manual).toBe(false);
+    await vi.advanceTimersByTimeAsync(0);
     expect(scheduler.snapshot()[0].nextAt).toBe(Date.now() + 5 * minute);
     await vi.advanceTimersByTimeAsync(5 * minute - 1);
-    expect(refresh).toHaveBeenCalledTimes(1);
+    expect(refresh).toHaveBeenCalledTimes(2);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(refresh).toHaveBeenCalledTimes(3);
+  });
+
+  it('超时先按失败应答，底层退出前仍占用名额', async () => {
+    const limits: AbortController[] = [];
+    const timeout = vi.spyOn(AbortSignal, 'timeout').mockImplementation(() => {
+      const limit = new AbortController();
+      limits.push(limit);
+      return limit.signal;
+    });
+    try {
+      collector.start([a, b, c]);
+      scheduler.start();
+      const stuck = deferred();
+      const other = deferred();
+      refresh.mockReturnValueOnce(stuck.promise).mockReturnValueOnce(other.promise);
+      const first = collector.refresh(a);
+      const second = collector.refresh(b);
+      const queued = collector.refresh(c);
+      expect(timeout).toHaveBeenCalledWith(30_000);
+      limits[0].abort();
+      expect(await first).toBe(false);
+      expect(onFailure).toHaveBeenCalledOnce();
+      await vi.advanceTimersByTimeAsync(0);
+      expect(refresh).toHaveBeenCalledTimes(2);
+      stuck.resolve(true);
+      expect(await queued).toBe(true);
+      other.resolve(true);
+      expect(await second).toBe(true);
+    } finally { timeout.mockRestore(); }
   });
 
   it('连续失败退避封顶，重登清除上一代的退避', async () => {

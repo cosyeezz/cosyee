@@ -1398,13 +1398,21 @@ it('手动刷新并发 2、同键单飞、失败后再点照常排队；取消�
   db.write([{ op: 'patch', key: keys[1], patch: { disabled: true } }]);
   expect(await two).toBe(false);
   expect(waiting[1].signal.aborted).toBe(true);
+  await tick();
+  // 取消已经应答，但底层没退出，名额和占用都还在，后面的继续等。
   expect(accountUseCount(db, keys[1], 'collection')).toBe(1);
+  expect(waiting).toHaveLength(3);
+  waiting[1].finish(true);
+  await tick();
+  await tick();
+  expect(accountUseCount(db, keys[1], 'collection')).toBe(0);
+  expect(waiting.map(w => w.id)).toEqual(['test', 'next', 'last', 'test']);
   service.stop();
   expect(await three).toBe(false);
   expect(await again).toBe(false);
   expect(waiting[2].signal.aborted).toBe(true);
   expect(accountUseCount(db, keys[2])).toBe(1);
-  for (const item of waiting.slice(1)) item.finish(true);
+  for (const item of waiting.slice(2)) item.finish(true);
   await tick();
   for (const key of keys) expect(accountUseCount(db, key)).toBe(0);
 });
