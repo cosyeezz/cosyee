@@ -12,7 +12,7 @@ import { withOpenSignal } from '../runtime/openSignal.js';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import type { MigrateOptions, MigrateResult } from '../../delegate/migrate/index.js';
 import {
-  DELEGATE_EFFORTS, EFFORTS, PRIMARY_MODELS, hasModelMapping, isDelegateBackendId, isTunableDelegateBackend, tunedDenyList,
+  DELEGATE_EFFORTS, EFFORTS, PRIMARY_MODELS, hasModelMapping, isDelegateBackendId,
   type CachePoint,
   type ConfigureSession,
   type DelegateEffort,
@@ -38,7 +38,6 @@ import { delegateLaunch, type DelegateLaunch } from '../adapters/claude/delegate
 import { withDelegateSource } from '../delegateSource.js';
 import { withDirectScope, withoutDirectScope } from './directScope.js';
 import {
-  CLAUDE_DELEGATE_DISALLOWED_TOOLS,
   type ClaudeBackendOptions,
   cachedMappedDelegateModels,
   mappedDelegateModels,
@@ -50,8 +49,8 @@ import {
 } from '../../delegate/parse/claude.js';
 import { ClaudeUsageAdapter } from '../../delegate/usage/claudeUsage.js';
 import { safePush } from '../../delegate/usage/index.js';
-import { NATIVE_SUBAGENT_TOOLS } from '../../delegate/mcp.js';
 import { getDelegateTuning } from '../../delegate/tuning.js';
+import { delegateResourcePolicy } from './delegatePolicy.js';
 import { redactSecrets } from '../../delegate/jsonRpc.js';
 import { captureClaudeGeneration, recordClaudeRateLimitEvent } from '../../ledger/collect/claudeSnapshots.js';
 import { scheduler } from '../../scheduler/index.js';
@@ -68,7 +67,7 @@ import type { SyncedMcp } from '../../delegate/mcpSync.js';
 import { EngineFault, type EngineRegistry, type EngineSession } from '../contract.js';
 import {
   appendReadOnlyNote, configure, openSession, READ_ONLY_PROMPT, restoreReadOnlyOnFailure,
-  restrictedResources, resumeSession, WRITABLE_RELEASE_PROMPT, type ReadOnlySendState,
+  resumeSession, WRITABLE_RELEASE_PROMPT, type ReadOnlySendState,
 } from '../consumers/session.js';
 import { runTurn, type StopEvidence, type TurnResult } from '../consumers/turn.js';
 
@@ -1349,36 +1348,15 @@ export class GenericDelegateBackend implements DelegateBackend {
   }
 
   private resourcesFor(o: BackendRunOptions, reuse = false): ResourcePolicy | undefined {
-    const readOnly = !!(o.readOnly || o.agentReadOnly);
-    if (this.id === 'claude') {
-      const raw = (o.tools ?? []).map(t => t.trim()).filter(Boolean);
-      const only = raw.length && !raw.includes('*') ? [...new Set(raw.filter(t => !t.startsWith('mcp__'))
-        .map(t => t.replace(/\(.*$/, '').trim()).filter(Boolean))] : undefined;
-      const disable = [...new Set([...NATIVE_SUBAGENT_TOOLS,
-        ...tunedDenyList(CLAUDE_DELEGATE_DISALLOWED_TOOLS, 'claude', getDelegateTuning()),
-        ...(o.disallowedTools ?? []).map(t => t.trim()).filter(Boolean)])];
-      return {
-        tools: { only, disable, unattended: true },
-        ...(readOnly ? { readOnly: true } : reuse ? { readOnly: false } : {}),
-      };
-    }
-    const base = restrictedResources(
-      syncedMcpPolicy(o.mcpServers),
-      readOnly,
-      o.tools ? [...o.tools] : undefined,
-      o.disallowedTools ? [...o.disallowedTools] : undefined,
+    return delegateResourcePolicy({
+      type: this.id,
+      tools: o.tools,
+      disallowedTools: o.disallowedTools,
+      readOnly: !!(o.readOnly || o.agentReadOnly),
+      mcpPolicy: this.id === 'claude' ? undefined : syncedMcpPolicy(o.mcpServers),
+      tuning: getDelegateTuning(),
       reuse,
-    );
-    if (!isTunableDelegateBackend(this.id)) return base;
-    const raw = getDelegateTuning();
-    const deny = raw.extraDenied[this.id];
-    const allow = raw.allowed[this.id];
-    if (!deny?.length && !allow?.length) return base;
-    const tuning = {
-      ...(deny?.length ? { deny: [...deny] } : {}),
-      ...(allow?.length ? { allow: [...allow] } : {}),
-    };
-    return { ...base, tuning };
+    });
   }
 
   private readonly workers = new Map<DelegateLaunch, Set<() => void>>();

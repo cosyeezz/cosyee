@@ -5,9 +5,11 @@ import { createInterface } from 'node:readline';
 import { PassThrough } from 'node:stream';
 import {
   isLockedTool,
+  type DelegateTuning,
   type DelegateTuningPolicy,
   type McpServerSpec,
   type PermissionMode,
+  type ResourcePolicy,
   type ToolCategory,
   type ToolPolicy,
 } from '@cosyee/shared';
@@ -20,11 +22,11 @@ import type {
   DriverStart,
   ResolvedResources,
 } from '../contract.js';
-import {
-  blockEditForReadOnly,
-  toolAllowed,
-} from '../resources/tools.js';
+import { toolAllowed } from '../resources/tools.js';
+import { createResourceResolver } from '../resources/application.js';
+import { appResources } from '../host/appResources.js';
 import { createAppTools, type AppToolContext } from '../host/appTools.js';
+import { delegateResourcePolicy } from '../host/delegatePolicy.js';
 import { resolveResources } from '../runtime/common.js';
 import { ToolBridge } from './acp/resources.js';
 import { createAgyDriver } from './agy/driver.js';
@@ -176,8 +178,42 @@ export interface HostResolveOptions {
   permissionMode?: PermissionMode;
   tools?: ToolPolicy;
   tuning?: DelegateTuningPolicy;
+  delegateTuning?: DelegateTuning;
+  reuse?: boolean;
   deny?: readonly string[];
   capabilities?: AppToolContext['init']['capabilities'];
+}
+
+export const EDIT_BRIDGE_PROBE_SPEC: CosyeeToolSpec = {
+  name: 'matrix_edit_probe',
+  category: 'edit',
+  description: 'ReadOnly edit bridge probe',
+  inputSchema: { type: 'object' },
+};
+
+function buildDelegatePolicy(type: MatrixEngine, opts: HostResolveOptions): ResourcePolicy | undefined {
+  const tuning: DelegateTuning | undefined = opts.delegateTuning ?? (opts.tuning
+    ? {
+      allowed: opts.tuning.allow?.length ? { [type]: [...opts.tuning.allow] } : {},
+      extraDenied: opts.tuning.deny?.length ? { [type]: [...opts.tuning.deny] } : {},
+    }
+    : undefined);
+  const policy = delegateResourcePolicy({
+    type,
+    tools: opts.tools?.only,
+    disallowedTools: opts.tools?.disable,
+    readOnly: opts.readOnly,
+    tuning,
+    reuse: opts.reuse,
+  });
+  if (!opts.tools?.disableCategories?.length) return policy;
+  return {
+    ...policy,
+    tools: {
+      ...policy?.tools,
+      disableCategories: [...opts.tools.disableCategories],
+    },
+  };
 }
 
 export interface HostSessionHandle {
@@ -261,6 +297,13 @@ export async function withHostSession<T>(
   try {
     const unattended = kind === 'chat' ? (opts.unattended ?? false) : (opts.unattended ?? true);
     const ephemeral = opts.ephemeral ?? (kind === 'oneshot');
+    const policy: ResourcePolicy | undefined = kind === 'delegate'
+      ? buildDelegatePolicy(type, opts)
+      : {
+        ...(opts.tools ? { tools: opts.tools } : {}),
+        ...(opts.readOnly ? { readOnly: true } : {}),
+        ...(opts.tuning ? { tuning: opts.tuning } : {}),
+      };
     const resolved = await resolveResources(tools.resources, {
       type,
       accountId,
@@ -270,11 +313,7 @@ export async function withHostSession<T>(
       ephemeral,
       unattended,
       ...(opts.permissionMode ? { permissionMode: opts.permissionMode } : {}),
-      policy: {
-        ...(opts.tools ? { tools: opts.tools } : {}),
-        ...(opts.readOnly ? { readOnly: true } : {}),
-        ...(opts.tuning ? { tuning: opts.tuning } : {}),
-      },
+      ...(policy ? { policy } : {}),
     });
     return await fn({
       sessionId,
@@ -299,6 +338,72 @@ export async function resolveWithHost(
     systemPrompt,
     mounts,
   }));
+}
+
+/**
+ * 在真实宿主解析链路（appResources / worker -> createResourceResolver -> resolveResources）中
+ * 放入一个 category='edit' 的桥工具，用于逐引擎验证 readOnly 的实际过滤效果。
+ */
+export async function resolveWithEditBridge(
+  workRoot: string,
+  type: MatrixEngine,
+  kind: SessionKind,
+  opts: { readOnly?: boolean } = {},
+) {
+  const sessionId = `matrix-edit-${type}-${kind}`;
+  const accountId = 'acc-1';
+  const accountDir = path.join(workRoot, 'account');
+  const context: AppToolContext = {
+    engine: type,
+    accountId,
+    onNativeId() {},
+    init: {
+      sessionId,
+      cwd: workRoot,
+      isNew: true,
+      account: { id: accountId, dir: accountDir },
+      config: { model: 'test', effort: 'medium', permissionMode: 'auto' },
+      hooks: {
+        onEvent() {},
+        onSettings() {},
+        onStatus() {},
+        onTurnEnd() {},
+        onExit() {},
+        onDecisions() {},
+      },
+      pluginDir: () => path.join(workRoot, 'no-plugin'),
+      peerPrompt: () => '',
+    },
+  };
+  const resolver = createResourceResolver(r => {
+    if (r.kind === 'delegate') {
+      return {
+        configDir: null,
+        definitions: [EDIT_BRIDGE_PROBE_SPEC],
+        policy: { ...r.policy, tools: { ...r.policy?.tools, unattended: true } },
+        prompt: () => '',
+      };
+    }
+    const local = appResources(context, r, false);
+    return {
+      ...local,
+      definitions: [...local.definitions, EDIT_BRIDGE_PROBE_SPEC],
+      policy: { ...local.policy, ...(r.policy?.readOnly !== undefined ? { readOnly: r.policy.readOnly } : {}) },
+    };
+  });
+  const policy = kind === 'delegate'
+    ? buildDelegatePolicy(type, { readOnly: opts.readOnly })
+    : (opts.readOnly ? { readOnly: true } : {});
+  return resolveResources(resolver, {
+    type,
+    accountId,
+    ...(kind === 'chat' ? { sessionId } : {}),
+    cwd: workRoot,
+    kind,
+    ephemeral: false,
+    unattended: kind === 'delegate',
+    ...(policy ? { policy } : {}),
+  });
 }
 
 export function probesFromCosyeeTools(tools: readonly CosyeeToolSpec[]): ToolProbe[] {
@@ -329,16 +434,17 @@ export async function rejectsUnsupported(fn: () => Promise<unknown>): Promise<bo
 }
 
 /**
- * 公共规则输出：严格基于 toolAllowed 与 blockEditForReadOnly，不含各引擎特例。
+ * 公共规则输出：严格基于 toolAllowed 与写死的只读期望（只读一律拒绝 edit 类桥工具），
+ * 不调用生产的 blockEditForReadOnly，也不含各引擎特例。
  */
 export function publicAllowedFor(
   engine: MatrixEngine,
-  session: SessionKind,
+  _session: SessionKind,
   policy: ToolPolicy & { unattended?: boolean },
   tool: ToolProbe,
   opts: { readOnly?: boolean } = {},
 ): boolean {
-  if (tool.bridge && opts.readOnly && blockEditForReadOnly(true, engine, session) && tool.category === 'edit') {
+  if (tool.bridge && opts.readOnly && tool.category === 'edit') {
     return false;
   }
   const locked = isLockedTool(tool.id, engine);

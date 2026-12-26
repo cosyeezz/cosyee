@@ -1,4 +1,4 @@
-import type { DelegateTuningPolicy, EngineModel, QuotaWindow } from '@cosyee/shared';
+import { isLockedTool, type DelegateTuningPolicy, type EngineModel, type QuotaWindow } from '@cosyee/shared';
 import { CODEX_VERSION_UNKNOWN, codexHandshakeVersion, codexVersionTooOldMessage, MIN_CODEX_VERSION, parseModelPage,
   versionLess } from '../../../delegate/codexProtocol.js';
 import { fault, type DriverAccount, type DriverContext, type EngineProcessInfo } from '../../contract.js';
@@ -17,6 +17,17 @@ export const CODEX_LOCKED_DISABLED_FEATURES: readonly string[] = CODEX_DELEGATE_
   f => LOCKED_DISABLED_FEATURES.has(f),
 );
 
+/** Codex 功能开关与原生工具的对应关系：任一对应工具为锁定工具时，delegateTuning.deny 不能关闭该开关 */
+const CODEX_FEATURE_TOOLS: Readonly<Record<string, readonly string[]>> = {
+  shell_tool: ['exec_command', 'write_stdin'],
+  view_image: ['view_image'],
+};
+
+function isLockedCodexFeature(feature: string): boolean {
+  const tools = CODEX_FEATURE_TOOLS[feature];
+  return !!tools?.some(t => isLockedTool(t, 'codex'));
+}
+
 export function codexDisabledFeatures(tuning?: DelegateTuningPolicy): string[] {
   const allow = new Set((tuning?.allow ?? []).filter(
     f => (CODEX_DELEGATE_DISABLED_FEATURES as readonly string[]).includes(f) && !LOCKED_DISABLED_FEATURES.has(f),
@@ -25,6 +36,7 @@ export function codexDisabledFeatures(tuning?: DelegateTuningPolicy): string[] {
   for (const f of [...CODEX_DELEGATE_DISABLED_FEATURES, ...(tuning?.deny ?? [])]) {
     if (!FEATURE_RE.test(f)) continue;
     if (f === 'hooks' || f === 'multi_agent_v2' || f.startsWith('multi_agent_v2.')) continue;
+    if (isLockedCodexFeature(f)) continue;
     if (allow.has(f)) continue;
     if (!out.includes(f)) out.push(f);
   }

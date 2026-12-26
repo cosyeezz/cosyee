@@ -12,6 +12,9 @@ import { DSH_DISABLED_PLUGINS, patchArgs as dshPatchArgs } from '../adapters/dsh
 import { kiroMeta } from '../adapters/kirocli/protocol.js';
 import { appResources } from '../host/appResources.js';
 import { createAppTools } from '../host/appTools.js';
+import { GenericDelegateBackend } from '../host/delegateBackend.js';
+import { configure } from '../runtime/operations.js';
+import { setDelegateTuning } from '../../delegate/tuning.js';
 import { createResourceResolver } from './application.js';
 
 let root: string, accountDir: string, pluginDir: string, cwd: string;
@@ -294,5 +297,182 @@ describe('生产解析器传递 delegateTuning 与五家真实驱动生效', () 
     expect(kiroTunedMeta.kiro.customAgents[0]!.excludedTools).not.toContain('update_session_information');
     expect(kiroTunedMeta.kiro.customAgents[0]!.excludedTools).toContain('web_fetch');
     expect(kiroTunedMeta.kiro.customAgents[0]!.excludedTools).toContain('invoke_sub_agent');
+  });
+
+  it('续接委派更新或清空 tuning 时经真实后端、configure 与解析器生效，五家可调引擎全覆盖；内容未变不重启，写入失败不留半截', async () => {
+    const tools = appTools();
+    const cases: readonly {
+      type: 'codex' | 'agy' | 'codebuddy' | 'dsh' | 'kirocli';
+      allow1: string;
+      allow2: string;
+      deny1: string;
+    }[] = [
+      { type: 'agy', allow1: 'schedule', allow2: 'update_steps', deny1: 'custom_deny' },
+      { type: 'codex', allow1: 'goals', allow2: 'apps', deny1: 'custom_feat' },
+      { type: 'codebuddy', allow1: 'TaskCreate', allow2: 'CronCreate', deny1: 'WebFetch' },
+      { type: 'dsh', allow1: 'tool-todo', allow2: 'otel', deny1: 'tool-web' },
+      { type: 'kirocli', allow1: 'update_session_information', allow2: 'update_session_information', deny1: 'fs_write' },
+    ];
+    type ResourcesForBackend = { resourcesFor(o: Record<string, unknown>, reuse?: boolean): unknown };
+    const makeStub = (type: (typeof cases)[number]['type'], liveRunning: boolean) => {
+      const record: Record<string, unknown> = {
+        account: { type, machine: 'local', accountId: 'a' },
+        kind: 'delegate',
+        unattended: true,
+        ephemeral: false,
+        cwd,
+        revision: 1,
+      };
+      const saved = structuredClone(record);
+      let stops = 0;
+      let starts = 0;
+      let liveConfigures = 0;
+      let failSave = false;
+      let failStart = false;
+      const stub = {
+        registry: {
+          resources: tools.resources,
+          placement: { mount: async () => {} },
+        },
+        record,
+        paths: undefined,
+        busy: false,
+        restart: false,
+        tools: new Set<string>(),
+        live: liveRunning ? {
+          configure: async () => { liveConfigures++; return {}; },
+        } : undefined,
+        engine: {
+          request: (rec: Record<string, unknown>) => ({
+            type,
+            accountId: 'a',
+            cwd,
+            kind: 'delegate' as const,
+            unattended: true,
+            ephemeral: false,
+            policy: rec.resources,
+          }),
+        },
+        saveConfiguration(_r: unknown, apply: (s: Record<string, unknown>) => void) {
+          if (failSave) throw new Error('disk-write-failed');
+          apply(saved);
+        },
+        async stop() { stops++; },
+        async start() {
+          if (failStart) throw new Error('restart-failed');
+          starts++;
+          stub.restart = false;
+        },
+        changed() {},
+        stream: { publish() {} },
+      };
+      return {
+        stub,
+        record,
+        saved,
+        stats: () => ({ stops, starts, liveConfigures }),
+        setFailSave: (v: boolean) => { failSave = v; },
+        setFailStart: (v: boolean) => { failStart = v; },
+      };
+    };
+
+    try {
+      for (const c of cases) {
+        const backend = new GenericDelegateBackend({} as never, { type: c.type } as never) as unknown as ResourcesForBackend;
+        const { stub, record, saved, stats } = makeStub(c.type, true);
+
+        // 1. 首次设为 allow1
+        setDelegateTuning({ allowed: { [c.type]: [c.allow1] }, extraDenied: {} });
+        const initPolicy = backend.resourcesFor({}, false) as Record<string, unknown>;
+        record.resources = structuredClone(initPolicy);
+        saved.resources = structuredClone(initPolicy);
+        let resolved = await tools.resources.resolve(request({
+          type: c.type, kind: 'delegate', unattended: true, ephemeral: false, paths: undefined,
+          policy: saved.resources as ResourceRequest['policy'],
+        }));
+        expect(resolved.resources.tuning).toEqual({ allow: [c.allow1] });
+
+        // 2. 续接内容未变：不触发 live.configure、不触发重启
+        const samePolicy = backend.resourcesFor({}, true) as Record<string, unknown>;
+        await configure(stub as never, { resources: samePolicy as never });
+        expect(stats()).toEqual({ stops: 0, starts: 0, liveConfigures: 0 });
+        expect((saved.resources as { tuning?: unknown }).tuning).toEqual({ allow: [c.allow1] });
+
+        // 3. 改为 allow2（kirocli 用 allow2 + deny1 区分变化）
+        if (c.type === 'kirocli') {
+          setDelegateTuning({ allowed: { [c.type]: [c.allow2] }, extraDenied: { [c.type]: ['web_fetch'] } });
+        } else {
+          setDelegateTuning({ allowed: { [c.type]: [c.allow2] }, extraDenied: {} });
+        }
+        const changedPolicy = backend.resourcesFor({}, true) as Record<string, unknown>;
+        const changedRes = await configure(stub as never, { resources: changedPolicy as never });
+        expect(changedRes.fields.tools?.effective).toBe('next-start');
+        expect(stats().stops).toBe(1);
+        expect(stats().starts).toBe(1);
+        resolved = await tools.resources.resolve(request({
+          type: c.type, kind: 'delegate', unattended: true, ephemeral: false, paths: undefined,
+          policy: saved.resources as ResourceRequest['policy'],
+        }));
+        expect(resolved.resources.tuning?.allow).toEqual([c.allow2]);
+        if (c.type !== 'kirocli') expect(resolved.resources.tuning?.allow).not.toContain(c.allow1);
+
+        // 4. 清空设置：续接必须带空 tuning，configure 清除 record 与 saved，解析结果不再含 tuning
+        setDelegateTuning({ allowed: {}, extraDenied: {} });
+        const clearedPolicy = backend.resourcesFor({}, true) as Record<string, unknown>;
+        expect('tuning' in clearedPolicy).toBe(true);
+        await configure(stub as never, { resources: clearedPolicy as never });
+        expect((record.resources as { tuning?: unknown }).tuning).toBeUndefined();
+        expect((saved.resources as { tuning?: unknown }).tuning).toBeUndefined();
+        expect(stats().stops).toBe(2);
+        resolved = await tools.resources.resolve(request({
+          type: c.type, kind: 'delegate', unattended: true, ephemeral: false, paths: undefined,
+          policy: saved.resources as ResourceRequest['policy'],
+        }));
+        expect(resolved.resources.tuning).toBeUndefined();
+
+        // 5. 清空后再以空设置续接：内容未变，不重启
+        const stillEmptyPolicy = backend.resourcesFor({}, true) as Record<string, unknown>;
+        await configure(stub as never, { resources: stillEmptyPolicy as never });
+        expect(stats().stops).toBe(2);
+
+        // 6. 停用一项
+        setDelegateTuning({ allowed: {}, extraDenied: { [c.type]: [c.deny1] } });
+        const denyPolicy = backend.resourcesFor({}, true) as Record<string, unknown>;
+        await configure(stub as never, { resources: denyPolicy as never });
+        expect((saved.resources as { tuning?: unknown }).tuning).toEqual({ deny: [c.deny1] });
+        expect(stats().stops).toBe(3);
+        resolved = await tools.resources.resolve(request({
+          type: c.type, kind: 'delegate', unattended: true, ephemeral: false, paths: undefined,
+          policy: saved.resources as ResourceRequest['policy'],
+        }));
+        expect(resolved.resources.tuning).toEqual({ deny: [c.deny1] });
+      }
+
+      // 落盘失败与重启失败回滚：内存与持久化两边都不留半截
+      const agyBackend = new GenericDelegateBackend({} as never, { type: 'agy' } as never) as unknown as ResourcesForBackend;
+      const failEnv = makeStub('agy', true);
+      setDelegateTuning({ allowed: { agy: ['schedule'] }, extraDenied: {} });
+      const basePol = agyBackend.resourcesFor({}, false) as Record<string, unknown>;
+      failEnv.record.resources = structuredClone(basePol);
+      failEnv.saved.resources = structuredClone(basePol);
+
+      // 落盘失败
+      failEnv.setFailSave(true);
+      setDelegateTuning({ allowed: { agy: ['update_steps'] }, extraDenied: {} });
+      await expect(configure(failEnv.stub as never, { resources: agyBackend.resourcesFor({}, true) as never }))
+        .rejects.toThrow('disk-write-failed');
+      expect((failEnv.record.resources as { tuning?: unknown }).tuning).toEqual({ allow: ['schedule'] });
+      expect((failEnv.saved.resources as { tuning?: unknown }).tuning).toEqual({ allow: ['schedule'] });
+
+      // 重启失败
+      failEnv.setFailSave(false);
+      failEnv.setFailStart(true);
+      await expect(configure(failEnv.stub as never, { resources: agyBackend.resourcesFor({}, true) as never }))
+        .rejects.toThrow('restart-failed');
+      expect((failEnv.record.resources as { tuning?: unknown }).tuning).toEqual({ allow: ['schedule'] });
+      expect((failEnv.saved.resources as { tuning?: unknown }).tuning).toEqual({ allow: ['schedule'] });
+    } finally {
+      setDelegateTuning(undefined);
+    }
   });
 });

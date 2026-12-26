@@ -1,7 +1,8 @@
 /**
- * 七引擎工具权限对照矩阵测试（不改产品代码，固定统一策略前的现状行为）。
+ * 七引擎工具权限对照矩阵测试（固定统一策略前的现状行为）。
  *
  * 覆盖：7 引擎 × 9 条件 × 2 会话（126 格）。
+ * - 引擎隔离能力的格子（如无人值守会话进入计划模式）验证驱动层行为，不代表用户能建出这种会话。
  * - 表 1（ENGINE_POLICY_DIFFS）：按引擎和条件归组的“公共规则 vs 引擎实际生效结果”自动比对差异表；
  *   测试逐个工具自动计算差异集合，并与本表做恰好相等断言（多一处新差异或少一处已登记差异均失败）。
  * - 表 2（ENGINE_CAPABILITY_LIMITS）：能力限制、权限答复策略与无静态可读生效表的条件边界，
@@ -18,7 +19,7 @@ import {
 } from '@cosyee/shared';
 import type { DriverContext, DriverEvent } from '../contract.js';
 import { toolCatalog } from '../resources/catalog.js';
-import { blockEditForReadOnly, toolCategory } from '../resources/tools.js';
+import { toolCategory } from '../resources/tools.js';
 import { PLAN_MCP_DENIED } from '../resources/planMcp.js';
 import { createAcpDriver } from './acp/driver.js';
 import { FakeCli } from './acp/fake.js';
@@ -39,7 +40,6 @@ import {
 import { prompt as codexPrompt } from './codex/common/fixture.js';
 import {
   Bridge,
-  codexNativeHidden,
   nativeTools,
   validate as codexValidate,
 } from './codex/common/resources.js';
@@ -57,10 +57,12 @@ import { native as piNative } from './pi/tools.js';
 import {
   BRIDGE_PROBES,
   CONDITIONS,
+  EDIT_BRIDGE_PROBE_SPEC,
   ENGINES,
   SAMPLE_HTTP_MCP,
   SAMPLE_STDIO_MCP,
   SESSIONS,
+  codexNativeAllowedFromConfig,
   compareAndCollectDiffs,
   createFakeAgyDriver,
   createFakeCodexDriver,
@@ -68,8 +70,10 @@ import {
   makeContext,
   makeResources,
   makeSpec,
+  parseCodexConfig,
   probesFromCosyeeTools,
   rejectsUnsupported,
+  resolveWithEditBridge,
   resolveWithHost,
   throwsUnsupported,
   withBridgePipe,
@@ -86,8 +90,7 @@ import {
  * 明确不适用的 (引擎, 条件, 会话) 格子与原因；禁止静默跳过。
  */
 export const NOT_APPLICABLE: Readonly<Partial<Record<CellKey, string>>> = {
-  'claude:delegateAllow:chat': 'Claude 适配器没有 tuning 放行机制，工具权限完全由 resources.tools 控制',
-  'claude:delegateAllow:delegate': 'Claude 适配器没有 tuning 放行机制，委派权限通过 resources.tools 控制',
+  'claude:delegateAllow:chat': 'tuning 仅在委派会话（kind === "delegate"）生效，主会话不读取委派调优设置',
   'pi:delegateAllow:chat': 'Pi 适配器未读取 resources.tuning，没有委派放行机制',
   'pi:delegateAllow:delegate': 'Pi 适配器未读取 resources.tuning，没有委派放行机制',
   'codex:delegateAllow:chat': 'tuning 仅在委派会话（kind === "delegate"）生效，主会话不读取 tuning',
@@ -159,14 +162,14 @@ const FROZEN_DSH_GROUP_PLUGINS = [
 ] as const;
 
 export const ENGINE_POLICY_DIFFS: readonly BaselineDiffRule[] = [
-  // ── 1. Claude（2 条规则） ──
+  // ── 1. Claude（4 条规则） ──
   {
     id: 'claude:chat-appResources-disables-native-agent',
     engine: 'claude',
     publicAllowed: true,
     actualAllowed: false,
     baseline: ['Agent'],
-    baselineReason: '生产 appResources.ts:35-39,109 仅在主会话注入 nativeSubagentTools("claude")，禁用原生 Agent；委派走 worker(r) 不注入',
+    baselineReason: '生产 appResources 在主会话注入 nativeSubagentTools("claude")，禁用原生 Agent',
     conditions: [
       { condition: 'default', sessions: ['chat'], reason: '同基准' },
       { condition: 'readOnly', sessions: ['chat'], reason: '同基准' },
@@ -176,14 +179,52 @@ export const ENGINE_POLICY_DIFFS: readonly BaselineDiffRule[] = [
     ],
   },
   {
+    id: 'claude:delegate-policy-disables-native-and-disallowed',
+    engine: 'claude',
+    publicAllowed: true,
+    actualAllowed: false,
+    baseline: ['Agent', 'Skill'],
+    baselineReason: '生产 delegateResourcePolicy 为 Claude 委派注入原生子代理（Agent）与默认停用项（Skill、Workflow 等）',
+    conditions: [
+      { condition: 'default', sessions: ['delegate'], reason: '同基准' },
+      { condition: 'readOnly', sessions: ['delegate'], reason: '同基准' },
+      { condition: 'unattended', sessions: ['delegate'], reason: '同基准' },
+      { condition: 'disable', sessions: ['delegate'], reason: '同基准' },
+      {
+        condition: 'locked',
+        sessions: ['delegate'],
+        remove: ['Skill'],
+        reason: 'locked 中 Skill 已归入 claude:delegate-unlocks-locked，避免重复登记',
+      },
+      {
+        condition: 'delegateAllow',
+        sessions: ['delegate'],
+        remove: ['Skill'],
+        add: ['NotebookEdit'],
+        reason: 'tuning.allow 放行 Skill（Agent 仍受原生子代理保护），tuning.deny 停用 NotebookEdit',
+      },
+    ],
+  },
+  {
     id: 'claude:delegate-unlocks-locked',
     engine: 'claude',
     publicAllowed: true,
     actualAllowed: false,
     baseline: ['Read', 'Bash', 'Edit', 'Write', 'Skill'],
-    baselineReason: 'claude/resources.ts:35 委派会话关闭锁定豁免（spec.kind !== "delegate"），disable 可停用锁定原生工具（生产委派不注册 mcp__cosyee__delegate）',
+    baselineReason: 'claude/resources 在委派会话关闭锁定豁免（spec.kind !== "delegate"），disable 可停用锁定原生工具',
     conditions: [
       { condition: 'locked', sessions: ['delegate'], reason: '仅委派会话触发' },
+    ],
+  },
+  {
+    id: 'claude:delegate-readonly-keeps-edit-bridge',
+    engine: 'claude',
+    publicAllowed: false,
+    actualAllowed: true,
+    baseline: ['mcp__cosyee__matrix_edit_probe'],
+    baselineReason: 'blockEditForReadOnly 对 Claude 委派返回 false，编辑类宿主桥工具在只读委派下仍保留',
+    conditions: [
+      { condition: 'readOnly', sessions: ['delegate'], reason: '仅 Claude 委派只读保留编辑类桥工具' },
     ],
   },
 
@@ -194,21 +235,31 @@ export const ENGINE_POLICY_DIFFS: readonly BaselineDiffRule[] = [
     publicAllowed: false,
     actualAllowed: true,
     baseline: ['apply_patch'],
-    baselineReason: 'codexNativeHidden 对 apply_patch 无启动配置开关，白名单/纯文本下仍无法通过启动配置隐藏',
+    baselineReason: 'apply_patch 没有隐藏开关，白名单/纯文本下仍无法通过启动配置隐藏；只读时靠沙箱和审批拒绝',
     conditions: [
       { condition: 'textOnly', sessions: ['chat', 'delegate'], reason: 'only: [] 下 apply_patch 仍未隐藏' },
       { condition: 'only', sessions: ['chat', 'delegate'], reason: 'only 白名单下 apply_patch 仍未隐藏' },
     ],
   },
   {
-    id: 'codex:disable-does-not-hide-native',
+    id: 'codex:pool-disables-native-subagent',
     engine: 'codex',
-    publicAllowed: false,
-    actualAllowed: true,
-    baseline: ['spawn_agent'],
-    baselineReason: 'codexNativeHidden 仅在 policy.only 存在时生效，普通 disable 不会写入启动配置隐藏未锁定原生工具',
+    publicAllowed: true,
+    actualAllowed: false,
+    baseline: ['spawn_agent', 'send_input', 'wait_agent', 'close_agent', 'resume_agent'],
+    baselineReason: 'Codex pool 启动参数默认关闭 multi_agent/agents.enabled，原生子代理 5 个工具全条件均不可用',
     conditions: [
-      { condition: 'disable', sessions: ['chat', 'delegate'], reason: 'disable 条件下 spawn_agent 未被启动配置隐藏' },
+      { condition: 'default', sessions: ['chat', 'delegate'], reason: '同基准' },
+      { condition: 'readOnly', sessions: ['chat', 'delegate'], reason: '同基准' },
+      { condition: 'unattended', sessions: ['chat', 'delegate'], reason: '同基准' },
+      { condition: 'locked', sessions: ['chat', 'delegate'], reason: '同基准' },
+      { condition: 'delegateAllow', sessions: ['delegate'], reason: 'tuning.allow 不能打开被锁定的 multi_agent' },
+      {
+        condition: 'disable',
+        sessions: ['chat', 'delegate'],
+        remove: ['spawn_agent'],
+        reason: 'disable 条件下公共规则已禁用 spawn_agent，其余 4 项由启动参数关闭',
+      },
     ],
   },
 
@@ -673,13 +724,35 @@ beforeAll(async () => {
   await writeFile(piToolSearchExtPath, '// fake tool-search ext\n', 'utf8');
 });
 
-/** 生产委派会话始终经 consumers/session.ts:44 + appTools.ts:189,195 置为 unattended，独立公共规则按此基线构造。 */
+/** 生产委派会话始终经 consumers/session.ts + appTools.ts 置为 unattended，独立公共规则按此基线构造。 */
 function basePolicyFor(session: SessionKind, extra: ToolPolicy & { unattended?: boolean } = {}): ToolPolicy & { unattended?: boolean } {
   if (session === 'delegate') {
     const cats = [...new Set([...(extra.disableCategories ?? []), 'ask' as const, 'plan' as const])];
     return { ...extra, unattended: true, disableCategories: cats };
   }
   return extra;
+}
+
+const EDIT_BRIDGE_PROBE: ToolProbe = {
+  id: 'mcp__cosyee__' + EDIT_BRIDGE_PROBE_SPEC.name,
+  category: 'edit',
+  bridge: true,
+  bridgeName: EDIT_BRIDGE_PROBE_SPEC.name,
+};
+
+/** 逐引擎验证真实宿主装配中 category='edit' 桥工具的非只读可用、只读不可用（Claude 委派保留现状例外）。 */
+async function assertEditBridgeReadOnly(engine: MatrixEngine, session: SessionKind): Promise<boolean> {
+  const writable = await resolveWithEditBridge(workRoot, engine, session, { readOnly: false });
+  const readOnly = await resolveWithEditBridge(workRoot, engine, session, { readOnly: true });
+  const writableHas = writable.resources.cosyeeTools.some(t => t.name === EDIT_BRIDGE_PROBE_SPEC.name);
+  const readOnlyHas = readOnly.resources.cosyeeTools.some(t => t.name === EDIT_BRIDGE_PROBE_SPEC.name);
+  expect(writableHas, `${engine}:${session} 非只读应放行 edit 桥工具`).toBe(true);
+  if (engine === 'claude' && session === 'delegate') {
+    expect(readOnlyHas, 'Claude 委派只读保留 edit 桥工具（现状例外）').toBe(true);
+  } else {
+    expect(readOnlyHas, `${engine}:${session} 只读应拦截 edit 桥工具`).toBe(false);
+  }
+  return readOnlyHas;
 }
 
 beforeEach(() => {
@@ -706,23 +779,24 @@ describe('七引擎权限对照矩阵', () => {
           expect(defP.defs.map(d => d.name)).toContain('confirm_intent');
         } else {
           expect(defP.defs.map(d => d.name)).toEqual(['tool_result_search']);
+          expect(defP.deny).toEqual(expect.arrayContaining(['Agent', 'Skill', 'Workflow']));
         }
         compareAndCollectDiffs(observedDiffs, 'claude', 'default', session, basePolicyFor(session), allProbes, t =>
           t.bridge ? defP.defs.some(d => d.name === t.bridgeName) : !defP.deny.includes(t.id),
         );
         markCovered('claude', 'default', session);
 
-        // readOnly（生产宿主桥工具均无 category='edit'，blockEditForReadOnly 对 Claude 委派另显式返回 false）
+        // readOnly（真实宿主装配注入 category='edit' 桥工具，公共基准写死拒绝，Claude 委派例外由现状固定）
+        const roEditAllowed = await assertEditBridgeReadOnly('claude', session);
         const roRes = await resolveWithHost(workRoot, 'claude', session, { readOnly: true });
         const roP = claudePolicy(makeSpec(workRoot, session, { unattended: session === 'delegate', resources: roRes.resources }));
         if (session === 'chat') {
           expect(roP.defs.some(d => d.name === 'vault_save')).toBe(true);
         } else {
-          expect(blockEditForReadOnly(true, 'claude', 'delegate')).toBe(false);
           expect(roP.defs.some(d => d.name === 'tool_result_search')).toBe(true);
           assertCapabilityLimit(
             'claude:delegate-readonly-exception-in-public-rule',
-            !blockEditForReadOnly(true, 'claude', 'delegate') && roP.defs.some(d => d.name === 'tool_result_search'),
+            roEditAllowed && roP.defs.some(d => d.name === 'tool_result_search'),
           );
         }
         compareAndCollectDiffs(
@@ -731,8 +805,8 @@ describe('七引擎权限对照矩阵', () => {
           'readOnly',
           session,
           basePolicyFor(session),
-          allProbes,
-          t => (t.bridge ? roP.defs.some(d => d.name === t.bridgeName) : !roP.deny.includes(t.id)),
+          [...allProbes, EDIT_BRIDGE_PROBE],
+          t => (t.id === EDIT_BRIDGE_PROBE.id ? roEditAllowed : t.bridge ? roP.defs.some(d => d.name === t.bridgeName) : !roP.deny.includes(t.id)),
           { readOnly: true },
         );
         markCovered('claude', 'readOnly', session);
@@ -801,14 +875,15 @@ describe('七引擎权限对照矩阵', () => {
         );
         markCovered('claude', 'locked', session);
 
-        // only（走生产 resolveWithHost）
-        const onlyBridgeTarget = session === 'chat' ? 'vault_search' : 'tool_result_search';
-        const onlyTools: ToolPolicy = { only: ['Read', 'mcp__cosyee__' + onlyBridgeTarget] };
+        // only（走生产 resolveWithHost；Claude 委派 delegateResourcePolicy 会剥离 mcp__*，故委派只传原生 Read）
+        const onlyTools: ToolPolicy = session === 'chat'
+          ? { only: ['Read', 'mcp__cosyee__vault_search'] }
+          : { only: ['Read'] };
         const onlyRes = await resolveWithHost(workRoot, 'claude', session, { tools: onlyTools });
         const onlyP = claudePolicy(makeSpec(workRoot, session, { unattended: session === 'delegate', resources: onlyRes.resources }));
         expect(onlyP.args).toContain('--tools');
         expect(onlyP.args[onlyP.args.indexOf('--tools') + 1]).toBe('Read');
-        expect(onlyP.defs.map(d => d.name)).toEqual([onlyBridgeTarget]);
+        expect(onlyP.defs.map(d => d.name)).toEqual(session === 'chat' ? ['vault_search'] : []);
         compareAndCollectDiffs(
           observedDiffs,
           'claude',
@@ -854,6 +929,31 @@ describe('七引擎权限对照矩阵', () => {
         );
         markCovered('claude', 'disable', session);
       }
+
+      // delegateAllow（仅委派会话）：经 delegateResourcePolicy + 生产解析器验证放行与停用
+      const defDelRes = await resolveWithHost(workRoot, 'claude', 'delegate');
+      const defDelP = claudePolicy(makeSpec(workRoot, 'delegate', { unattended: true, resources: defDelRes.resources }));
+      expect(defDelP.deny).toEqual(expect.arrayContaining(['Agent', 'Skill', 'Workflow']));
+
+      const tuneDelRes = await resolveWithHost(workRoot, 'claude', 'delegate', {
+        tuning: { allow: ['Agent', 'Skill', 'Workflow'], deny: ['NotebookEdit'] },
+      });
+      const tuneDelP = claudePolicy(makeSpec(workRoot, 'delegate', { unattended: true, resources: tuneDelRes.resources }));
+      expect(tuneDelP.allows('Agent')).toBe(false);
+      expect(tuneDelP.allows('Skill')).toBe(true);
+      expect(tuneDelP.allows('Workflow')).toBe(true);
+      expect(tuneDelP.allows('NotebookEdit')).toBe(false);
+      const delAllProbes = [...CLAUDE_NATIVE_PROBES, ...probesFromCosyeeTools(defDelRes.resources.cosyeeTools)];
+      compareAndCollectDiffs(
+        observedDiffs,
+        'claude',
+        'delegateAllow',
+        'delegate',
+        basePolicyFor('delegate'),
+        delAllProbes,
+        t => (t.bridge ? tuneDelP.defs.some(d => d.name === t.bridgeName) : !tuneDelP.deny.includes(t.id) && tuneDelP.allows(t.id)),
+      );
+      markCovered('claude', 'delegateAllow', 'delegate');
     });
 
     it('计划模式与纯文本运行期权限答复（ClaudeSession 真实控制通道）', async () => {
@@ -925,7 +1025,43 @@ describe('七引擎权限对照矩阵', () => {
   });
 
   describe('2. Codex', () => {
-    it('默认 / 只读 / 无人值守 / 锁定 / 委派放行 / only / disable（策略与启动配置，走生产装配）', async () => {
+    async function withCodexEffective<T>(
+      session: SessionKind,
+      specOverrides: Partial<Parameters<typeof makeSpec>[2]>,
+      fn: (eff: {
+        spawnArgv: readonly string[];
+        threadConfig: Record<string, unknown>;
+        mergedConfig: Record<string, unknown>;
+        allowsNative: (id: string) => boolean;
+      }) => Promise<T> | T,
+    ): Promise<T> {
+      const fake = createFakeCodexDriver(workRoot);
+      try {
+        const sess = await fake.driver.start(
+          makeSpec(workRoot, session, { model: 'gpt-5.5', ...specOverrides }),
+          () => {},
+        );
+        try {
+          const spawnArgv = fake.spawnArgs.at(-1) ?? [];
+          const threadStart = fake.rpcCalls.filter(c => c.method === 'thread/start').at(-1);
+          const threadConfig = (threadStart?.params?.config ?? {}) as Record<string, unknown>;
+          const mergedConfig = parseCodexConfig(spawnArgv, threadConfig);
+          return await fn({
+            spawnArgv,
+            threadConfig,
+            mergedConfig,
+            allowsNative: id => codexNativeAllowedFromConfig(mergedConfig, id),
+          });
+        } finally {
+          await sess.close();
+        }
+      } finally {
+        fake.releaseTurns();
+        await fake.driver.dispose();
+      }
+    }
+
+    it('默认 / 只读 / 无人值守 / 锁定 / 委派放行 / only / disable（策略与合并启动参数+线程配置，走生产装配）', async () => {
       for (const session of SESSIONS) {
         // default
         const defRes = await resolveWithHost(workRoot, 'codex', session);
@@ -938,12 +1074,17 @@ describe('七引擎权限对照矩阵', () => {
         } else {
           expect(defBridge.permits('tool_result_search')).toBe(true);
         }
-        compareAndCollectDiffs(observedDiffs, 'codex', 'default', session, basePolicyFor(session), allProbes, t =>
-          t.bridge ? defBridge.permits(t.bridgeName!) : !codexNativeHidden(defRes.resources.tools, t.id),
-        );
+        await withCodexEffective(session, { unattended: session === 'delegate', resources: defRes.resources }, ({ allowsNative }) => {
+          expect(allowsNative('spawn_agent')).toBe(false);
+          expect(allowsNative('exec_command')).toBe(true);
+          compareAndCollectDiffs(observedDiffs, 'codex', 'default', session, basePolicyFor(session), allProbes, t =>
+            t.bridge ? defBridge.permits(t.bridgeName!) : allowsNative(t.id),
+          );
+        });
         markCovered('codex', 'default', session);
 
         // readOnly
+        const roEditAllowed = await assertEditBridgeReadOnly('codex', session);
         const roRes = await resolveWithHost(workRoot, 'codex', session, { readOnly: true });
         const roBridge = new Bridge('codex', makeContext(workRoot), makeSpec(workRoot, session, { unattended: session === 'delegate', resources: roRes.resources }), () => {});
         if (session === 'chat') {
@@ -951,16 +1092,18 @@ describe('七引擎权限对照矩阵', () => {
         } else {
           expect(roBridge.permits('tool_result_search')).toBe(true);
         }
-        compareAndCollectDiffs(
-          observedDiffs,
-          'codex',
-          'readOnly',
-          session,
-          basePolicyFor(session),
-          allProbes,
-          t => (t.bridge ? roBridge.permits(t.bridgeName!) : !codexNativeHidden(roRes.resources.tools, t.id)),
-          { readOnly: true },
-        );
+        await withCodexEffective(session, { unattended: session === 'delegate', resources: roRes.resources }, ({ allowsNative }) => {
+          compareAndCollectDiffs(
+            observedDiffs,
+            'codex',
+            'readOnly',
+            session,
+            basePolicyFor(session),
+            [...allProbes, EDIT_BRIDGE_PROBE],
+            t => (t.id === EDIT_BRIDGE_PROBE.id ? roEditAllowed : t.bridge ? roBridge.permits(t.bridgeName!) : allowsNative(t.id)),
+            { readOnly: true },
+          );
+        });
         markCovered('codex', 'readOnly', session);
 
         // unattended
@@ -969,15 +1112,17 @@ describe('七引擎权限对照矩阵', () => {
         expect(unattBridge.permits('AskUserQuestion')).toBe(false);
         expect(unattBridge.permits('ExitPlanMode')).toBe(false);
         expect(unattBridge.permits('confirm_intent')).toBe(false);
-        compareAndCollectDiffs(
-          observedDiffs,
-          'codex',
-          'unattended',
-          session,
-          { unattended: true, disableCategories: ['ask', 'plan'] },
-          allProbes,
-          t => (t.bridge ? unattBridge.permits(t.bridgeName!) : !codexNativeHidden(unattRes.resources.tools, t.id)),
-        );
+        await withCodexEffective(session, { unattended: true, resources: unattRes.resources }, ({ allowsNative }) => {
+          compareAndCollectDiffs(
+            observedDiffs,
+            'codex',
+            'unattended',
+            session,
+            { unattended: true, disableCategories: ['ask', 'plan'] },
+            allProbes,
+            t => (t.bridge ? unattBridge.permits(t.bridgeName!) : allowsNative(t.id)),
+          );
+        });
         markCovered('codex', 'unattended', session);
 
         // locked（走生产 resolveWithHost）
@@ -990,9 +1135,11 @@ describe('七引擎权限对照矩阵', () => {
         } else {
           expect(lockBridge.permits('tool_result_search')).toBe(true);
         }
-        compareAndCollectDiffs(observedDiffs, 'codex', 'locked', session, basePolicyFor(session, lockPolicy), allProbes, t =>
-          t.bridge ? lockBridge.permits(t.bridgeName!) : !codexNativeHidden(lockRes.resources.tools, t.id),
-        );
+        await withCodexEffective(session, { unattended: session === 'delegate', resources: lockRes.resources }, ({ allowsNative }) => {
+          compareAndCollectDiffs(observedDiffs, 'codex', 'locked', session, basePolicyFor(session, lockPolicy), allProbes, t =>
+            t.bridge ? lockBridge.permits(t.bridgeName!) : allowsNative(t.id),
+          );
+        });
         markCovered('codex', 'locked', session);
 
         // only（走生产 resolveWithHost）
@@ -1000,13 +1147,15 @@ describe('七引擎权限对照矩阵', () => {
         const onlyPolicy: ToolPolicy = { only: ['mcp__cosyee__' + onlyTarget] };
         const onlyRes = await resolveWithHost(workRoot, 'codex', session, { tools: onlyPolicy });
         const onlyBridge = new Bridge('codex', makeContext(workRoot), makeSpec(workRoot, session, { unattended: session === 'delegate', resources: onlyRes.resources }), () => {});
-        expect(codexNativeHidden(onlyRes.resources.tools, 'exec_command')).toBe(true);
-        expect(codexNativeHidden(onlyRes.resources.tools, 'apply_patch')).toBe(false);
         expect(onlyBridge.permits(onlyTarget)).toBe(true);
         expect(onlyBridge.permits('vault_save')).toBe(false);
-        compareAndCollectDiffs(observedDiffs, 'codex', 'only', session, basePolicyFor(session, onlyPolicy), allProbes, t =>
-          t.bridge ? onlyBridge.permits(t.bridgeName!) : !codexNativeHidden(onlyRes.resources.tools, t.id),
-        );
+        await withCodexEffective(session, { unattended: session === 'delegate', resources: onlyRes.resources }, ({ allowsNative }) => {
+          expect(allowsNative('exec_command')).toBe(false);
+          expect(allowsNative('apply_patch')).toBe(true);
+          compareAndCollectDiffs(observedDiffs, 'codex', 'only', session, basePolicyFor(session, onlyPolicy), allProbes, t =>
+            t.bridge ? onlyBridge.permits(t.bridgeName!) : allowsNative(t.id),
+          );
+        });
         markCovered('codex', 'only', session);
 
         // disable（走生产 resolveWithHost）
@@ -1028,49 +1177,49 @@ describe('七引擎权限对照矩阵', () => {
             mcp: [{ name: 's', transport: 'sse', url: 'http://127.0.0.1:1/sse' }],
           }))),
         );
-        compareAndCollectDiffs(observedDiffs, 'codex', 'disable', session, basePolicyFor(session, disPolicy), allProbes, t =>
-          t.bridge ? disBridge.permits(t.bridgeName!) : !codexNativeHidden(disRes.resources.tools, t.id),
-        );
+        await withCodexEffective(session, { unattended: session === 'delegate', resources: disRes.resources }, ({ allowsNative }) => {
+          // 合并进程池启动参数后，spawn_agent 实际已被全局关闭（不再比公共规则更宽）
+          expect(allowsNative('spawn_agent')).toBe(false);
+          compareAndCollectDiffs(observedDiffs, 'codex', 'disable', session, basePolicyFor(session, disPolicy), allProbes, t =>
+            t.bridge ? disBridge.permits(t.bridgeName!) : allowsNative(t.id),
+          );
+        });
         markCovered('codex', 'disable', session);
       }
 
-      // delegateAllow (仅委派会话): 经生产解析器拿到 resources.tuning，喂给真实驱动检查启动参数
+      // delegateAllow (仅委派会话): 经 delegateResourcePolicy + 生产解析器拿到 resources.tuning，喂给真实驱动检查启动参数
       const tuneRes = await resolveWithHost(workRoot, 'codex', 'delegate', {
-        tuning: { allow: ['goals', 'multi_agent', 'hooks', 'multi_agent_v2'], deny: ['custom_feat'] },
+        tuning: { allow: ['goals', 'multi_agent', 'hooks', 'multi_agent_v2'], deny: ['custom_feat', 'shell_tool', 'view_image'] },
       });
       expect(tuneRes.resources.tuning).toEqual({
         allow: ['goals', 'multi_agent', 'hooks', 'multi_agent_v2'],
-        deny: ['custom_feat'],
+        deny: ['custom_feat', 'shell_tool', 'view_image'],
       });
-      const fakeCodex = createFakeCodexDriver(workRoot);
-      try {
-        const tuneSess = await fakeCodex.driver.start(
-          makeSpec(workRoot, 'delegate', { model: 'gpt-5.5', unattended: true, resources: tuneRes.resources }),
-          () => {},
+      await withCodexEffective('delegate', { unattended: true, resources: tuneRes.resources }, ({ spawnArgv, allowsNative }) => {
+        expect(spawnArgv).not.toContain('features.goals=false');
+        expect(spawnArgv).toContain('features.multi_agent=false');
+        expect(spawnArgv).toContain('features.custom_feat=false');
+        expect(spawnArgv).not.toContain('features.shell_tool=false');
+        expect(spawnArgv).not.toContain('features.view_image=false');
+        expect(allowsNative('exec_command')).toBe(true);
+        expect(allowsNative('view_image')).toBe(true);
+        assertCapabilityLimit(
+          'codex:delegate-tuning-feature-level',
+          spawnArgv.includes('features.multi_agent=false') &&
+          !spawnArgv.includes('features.goals=false') &&
+          spawnArgv.includes('features.custom_feat=false') &&
+          !spawnArgv.includes('features.shell_tool=false') &&
+          !spawnArgv.includes('features.view_image=false'),
         );
-        try {
-          const spawnArgv = fakeCodex.spawnArgs.at(-1) ?? [];
-          expect(spawnArgv).not.toContain('features.goals=false');
-          expect(spawnArgv).toContain('features.multi_agent=false');
-          expect(spawnArgv).toContain('features.custom_feat=false');
-          assertCapabilityLimit(
-            'codex:delegate-tuning-feature-level',
-            spawnArgv.includes('features.multi_agent=false') &&
-            !spawnArgv.includes('features.goals=false') &&
-            spawnArgv.includes('features.custom_feat=false'),
-          );
-        } finally {
-          await tuneSess.close();
-        }
-      } finally {
-        fakeCodex.releaseTurns();
-        await fakeCodex.driver.dispose();
-      }
+        compareAndCollectDiffs(observedDiffs, 'codex', 'delegateAllow', 'delegate', basePolicyFor('delegate'), CODEX_NATIVE_PROBES, t =>
+          allowsNative(t.id),
+        );
+      });
       markCovered('codex', 'delegateAllow', 'delegate');
     });
 
     it('计划模式、只读与纯文本（真实 CodexSession 配置与活跃回合权限答复 + 普通会话对照）', async () => {
-      const { driver, rpcCalls, releaseTurns } = createFakeCodexDriver(workRoot);
+      const { driver, rpcCalls, spawnArgs, releaseTurns } = createFakeCodexDriver(workRoot);
       type CodexReqSession = { request(m: string, p: Record<string, unknown>): Promise<Record<string, unknown>> };
       try {
         for (const session of SESSIONS) {
@@ -1171,6 +1320,7 @@ describe('七引擎权限对照矩阵', () => {
           const allProbes = [...CODEX_NATIVE_PROBES, ...probesFromCosyeeTools(defRes.resources.cosyeeTools)];
           const txtRes = await resolveWithHost(workRoot, 'codex', session, { ephemeral: true });
           const txtBridge = new Bridge('codex', makeContext(workRoot), makeSpec(workRoot, session, { ephemeral: true, unattended: session === 'delegate', resources: txtRes.resources }), () => {});
+          let txtMergedConfig: Record<string, unknown> = {};
           const ts = await driver.start(
             makeSpec(workRoot, session, { model: 'gpt-5.5', ephemeral: true, unattended: session === 'delegate', resources: txtRes.resources }),
             e => txtEvents.push(e),
@@ -1181,7 +1331,8 @@ describe('七引擎权限对照矩阵', () => {
             const threadStart = rpcCalls.filter(m => m.method === 'thread/start').at(-1);
             expect(threadStart?.params?.ephemeral).toBe(true);
             expect(threadStart?.params?.sandbox).toBe('read-only');
-            const cfg = threadStart?.params?.config as Record<string, unknown>;
+            const cfg = (threadStart?.params?.config ?? {}) as Record<string, unknown>;
+            txtMergedConfig = parseCodexConfig(spawnArgs.at(-1) ?? [], cfg);
             for (const [k, v] of Object.entries(textConfig)) {
               expect(cfg?.[k]).toBe(v);
             }
@@ -1204,7 +1355,7 @@ describe('七引擎权限对照矩阵', () => {
             await ts.close();
           }
           compareAndCollectDiffs(observedDiffs, 'codex', 'textOnly', session, basePolicyFor(session, { only: [] }), allProbes, t =>
-            t.bridge ? txtBridge.permits(t.bridgeName!) : !codexNativeHidden(txtRes.resources.tools, t.id),
+            t.bridge ? txtBridge.permits(t.bridgeName!) : codexNativeAllowedFromConfig(txtMergedConfig, t.id),
           );
           markCovered('codex', 'textOnly', session);
         }
@@ -1231,6 +1382,7 @@ describe('七引擎权限对照矩阵', () => {
         markCovered('agy', 'default', session);
 
         // readOnly
+        const roEditAllowed = await assertEditBridgeReadOnly('agy', session);
         const roRes = await resolveWithHost(workRoot, 'agy', session, { readOnly: true });
         const roTools = agyAgentTools(makeSpec(workRoot, session, { unattended: session === 'delegate', resources: roRes.resources }));
         const roBridge = new Bridge('agy', makeContext(workRoot), makeSpec(workRoot, session, { unattended: session === 'delegate', resources: roRes.resources }), () => {});
@@ -1241,8 +1393,8 @@ describe('七引擎权限对照矩阵', () => {
           'readOnly',
           session,
           basePolicyFor(session),
-          allProbes,
-          t => (t.bridge ? roBridge.permits(t.bridgeName!) : roTools.includes(t.id)),
+          [...allProbes, EDIT_BRIDGE_PROBE],
+          t => (t.id === EDIT_BRIDGE_PROBE.id ? roEditAllowed : t.bridge ? roBridge.permits(t.bridgeName!) : roTools.includes(t.id)),
           { readOnly: true },
         );
         markCovered('agy', 'readOnly', session);
@@ -1534,6 +1686,7 @@ describe('七引擎权限对照矩阵', () => {
           }
 
           // readOnly（走生产 resolveWithHost）
+          const roEditAllowed = await assertEditBridgeReadOnly('pi', session);
           const roRes = await resolveWithHost(workRoot, 'pi', session, { readOnly: true });
           const roSess = await driver.start(
             makeSpec(workRoot, session, { sessionId: `pi-ro-${session}`, cwd: cli.root, account: { accountId: 'a', home: cli.home, env: {} }, unattended: session === 'delegate', resources: roRes.resources }),
@@ -1552,8 +1705,8 @@ describe('七引擎权限对照矩阵', () => {
                 'readOnly',
                 session,
                 basePolicyFor(session),
-                allProbes,
-                t => (t.bridge ? listed.has(t.bridgeName!) : piEffectiveNative(proc, t.id)),
+                [...allProbes, EDIT_BRIDGE_PROBE],
+                t => (t.id === EDIT_BRIDGE_PROBE.id ? roEditAllowed : t.bridge ? listed.has(t.bridgeName!) : piEffectiveNative(proc, t.id)),
                 { readOnly: true },
               );
             });
@@ -1772,6 +1925,7 @@ describe('七引擎权限对照矩阵', () => {
           markCovered('codebuddy', 'plan', session);
 
           // readOnly
+          const roEditAllowed = await assertEditBridgeReadOnly('codebuddy', session);
           const roRes = await resolveWithHost(workRoot, 'codebuddy', session, { readOnly: true });
           const roEff = await readCodeBuddyEffectiveNative(dir, roRes.resources.tools);
           const roBridge = new ToolBridge(cli.ctx, makeSpec(workRoot, session, { unattended: session === 'delegate', resources: roRes.resources }), () => {}, dir, 'codebuddy');
@@ -1784,8 +1938,8 @@ describe('七引擎权限对照矩阵', () => {
               'readOnly',
               session,
               basePolicyFor(session),
-              allProbes,
-              t => (t.bridge ? listed.has(t.bridgeName!) : roEff.allowsNative(t.id)),
+              [...allProbes, EDIT_BRIDGE_PROBE],
+              t => (t.id === EDIT_BRIDGE_PROBE.id ? roEditAllowed : t.bridge ? listed.has(t.bridgeName!) : roEff.allowsNative(t.id)),
               { readOnly: true },
             );
           });
@@ -1888,19 +2042,41 @@ describe('七引擎权限对照矩阵', () => {
           );
           markCovered('codebuddy', 'only', session);
 
-          // disable（走生产 resolveWithHost）
+          // disable（走真实 AcpDriver 启动，从假进程记录的启动参数与写出的 settings.json 读取生效配置）
           const disPolicy: ToolPolicy = { disable: ['WebFetch', 'mcp__cosyee__' + disBridgeTool] };
           const disRes = await resolveWithHost(workRoot, 'codebuddy', session, { tools: disPolicy });
-          const disEff = await readCodeBuddyEffectiveNative(dir, disRes.resources.tools);
-          expect(disEff.denySet.has('WebFetch')).toBe(true);
-          expect(disEff.denySet.has('mcp__cosyee__' + disBridgeTool)).toBe(false);
+          const disSess = await driver.start(
+            makeSpec(workRoot, session, {
+              sessionId: `cb-dis-${session}`,
+              cwd: cli.root,
+              account: { accountId: 'a', home: cli.home, env: {} },
+              unattended: session === 'delegate',
+              resources: disRes.resources,
+            }),
+            () => {},
+          );
+          let disDenySet = new Set<string>();
+          let disAllDisabled = false;
+          try {
+            const proc = cli.children.at(-1)!;
+            const settingsPath = proc.arg('--settings');
+            expect(settingsPath).toBeTruthy();
+            const toolsIdx = proc.args.indexOf('--tools');
+            disAllDisabled = toolsIdx >= 0 && proc.args[toolsIdx + 1] === '';
+            const settings = JSON.parse(await readFile(settingsPath!, 'utf8')) as { permissions: { deny: string[] } };
+            disDenySet = new Set(settings.permissions.deny);
+          } finally {
+            await disSess.close();
+          }
+          expect(disDenySet.has('WebFetch')).toBe(true);
+          expect(disDenySet.has('mcp__cosyee__' + disBridgeTool)).toBe(false);
           const disBridge = new ToolBridge(cli.ctx, makeSpec(workRoot, session, { unattended: session === 'delegate', resources: disRes.resources }), () => {}, dir, 'codebuddy');
           await withBridgePipe(disBridge, async pipe => {
             const listed = new Set(await pipe.listNames());
             expect((await pipe.call(disBridgeTool)).allowed).toBe(false);
             if (session === 'chat') expect((await pipe.call('vault_search')).allowed).toBe(true);
             compareAndCollectDiffs(observedDiffs, 'codebuddy', 'disable', session, basePolicyFor(session, disPolicy), allProbes, t =>
-              t.bridge ? listed.has(t.bridgeName!) : disEff.allowsNative(t.id),
+              t.bridge ? listed.has(t.bridgeName!) : (!disAllDisabled && !disDenySet.has(t.id)),
             );
           });
           assertCapabilityLimit(
@@ -1913,8 +2089,7 @@ describe('七引擎权限对照矩阵', () => {
           markCovered('codebuddy', 'disable', session);
         }
 
-        // delegateAllow (仅委派会话): 经生产解析器拿到 resources.tuning，经 codeBuddyArgs 写入并读回 settings.json
-        const tuneDir = await mkdtemp(path.join(workRoot, 'cb-tune-'));
+        // delegateAllow (仅委派会话): 经 delegateResourcePolicy + 生产解析器 + 真实 AcpDriver 启动，读真实 settings.json
         const tuneRes = await resolveWithHost(workRoot, 'codebuddy', 'delegate', {
           tuning: {
             allow: ['TaskCreate', 'Agent', 'AskUserQuestion', 'EnterPlanMode', 'ExitPlanMode', 'Skill'],
@@ -1922,15 +2097,38 @@ describe('七引擎权限对照矩阵', () => {
           },
         });
         expect(tuneRes.resources.tuning).toBeDefined();
-        const tuneEff = await readCodeBuddyEffectiveNative(tuneDir, tuneRes.resources.tools, tuneRes.resources.tuning);
-        expect(tuneEff.allowsNative('TaskCreate')).toBe(true);
-        expect(tuneEff.allowsNative('WebFetch')).toBe(false);
-        expect(tuneEff.allowsNative('Agent')).toBe(false);
-        expect(tuneEff.allowsNative('AskUserQuestion')).toBe(false);
-        expect(tuneEff.allowsNative('EnterPlanMode')).toBe(false);
-        expect(tuneEff.allowsNative('Skill')).toBe(false);
+        const tuneSess = await driver.start(
+          makeSpec(workRoot, 'delegate', {
+            sessionId: 'cb-tune-delegate',
+            cwd: cli.root,
+            account: { accountId: 'a', home: cli.home, env: {} },
+            unattended: true,
+            resources: tuneRes.resources,
+          }),
+          () => {},
+        );
+        let tuneDenySet = new Set<string>();
+        let tuneAllDisabled = false;
+        try {
+          const proc = cli.children.at(-1)!;
+          const settingsPath = proc.arg('--settings');
+          expect(settingsPath).toBeTruthy();
+          const toolsIdx = proc.args.indexOf('--tools');
+          tuneAllDisabled = toolsIdx >= 0 && proc.args[toolsIdx + 1] === '';
+          const settings = JSON.parse(await readFile(settingsPath!, 'utf8')) as { permissions: { deny: string[] } };
+          tuneDenySet = new Set(settings.permissions.deny);
+        } finally {
+          await tuneSess.close();
+        }
+        const tuneAllowsNative = (id: string) => !tuneAllDisabled && !tuneDenySet.has(id);
+        expect(tuneAllowsNative('TaskCreate')).toBe(true);
+        expect(tuneAllowsNative('WebFetch')).toBe(false);
+        expect(tuneAllowsNative('Agent')).toBe(false);
+        expect(tuneAllowsNative('AskUserQuestion')).toBe(false);
+        expect(tuneAllowsNative('EnterPlanMode')).toBe(false);
+        expect(tuneAllowsNative('Skill')).toBe(false);
         compareAndCollectDiffs(observedDiffs, 'codebuddy', 'delegateAllow', 'delegate', basePolicyFor('delegate'), CODEBUDDY_DENIED_PROBES, t =>
-          tuneEff.allowsNative(t.id),
+          tuneAllowsNative(t.id),
         );
         markCovered('codebuddy', 'delegateAllow', 'delegate');
       } finally {
@@ -2002,6 +2200,7 @@ describe('七引擎权限对照矩阵', () => {
           markCovered('dsh', 'plan', session);
 
           // readOnly
+          const roEditAllowed = await assertEditBridgeReadOnly('dsh', session);
           const roRes = await resolveWithHost(workRoot, 'dsh', session, { readOnly: true });
           const roEff = await readDshEffectivePlugins(dir, roRes.resources.tools);
           expect(roEff.disabledList).toEqual(sortedBasePlugins);
@@ -2015,8 +2214,8 @@ describe('七引擎权限对照矩阵', () => {
               'readOnly',
               session,
               basePolicyFor(session),
-              bridgeProbes,
-              t => listed.has(t.bridgeName!),
+              [...bridgeProbes, EDIT_BRIDGE_PROBE],
+              t => (t.id === EDIT_BRIDGE_PROBE.id ? roEditAllowed : listed.has(t.bridgeName!)),
               { readOnly: true },
             );
           });
@@ -2114,16 +2313,39 @@ describe('七引擎权限对照矩阵', () => {
           });
           markCovered('dsh', 'only', session);
 
-          // disable（走生产 resolveWithHost）
+          // disable（走真实 AcpDriver 启动，从假进程记录的 --patch 路径读回真实 cosyee.patch.yml）
           const disPolicy: ToolPolicy = { disable: ['tool-web', 'mcp__cosyee__' + disBridgeTool] };
           const disRes = await resolveWithHost(workRoot, 'dsh', session, { tools: disPolicy });
-          const disEff = await readDshEffectivePlugins(dir, disRes.resources.tools);
-          expect(disEff.disabledList).toEqual([...sortedBasePlugins, 'tool-web'].sort());
+          const disSess = await driver.start(
+            makeSpec(workRoot, session, {
+              sessionId: `dsh-dis-${session}`,
+              cwd: cli.root,
+              account: { accountId: 'a', home: cli.home, env: {} },
+              unattended: session === 'delegate',
+              resources: disRes.resources,
+            }),
+            () => {},
+          );
+          let disDisabledList: string[] = [];
+          try {
+            const proc = cli.children.at(-1)!;
+            const patchPath = proc.arg('--patch');
+            expect(patchPath).toBeTruthy();
+            const patch = JSON.parse(await readFile(patchPath!, 'utf8')) as { id?: string; disabled?: boolean }[];
+            disDisabledList = patch
+              .filter(e => e.disabled === true && typeof e.id === 'string')
+              .map(e => e.id!)
+              .sort();
+          } finally {
+            await disSess.close();
+          }
+          const disDisabledSet = new Set(disDisabledList);
+          expect(disDisabledList).toEqual([...sortedBasePlugins, 'tool-web'].sort());
           assertCapabilityLimit(
             'dsh:default-disabled-plugins-patch',
             defEff.disabledList.length === 24 &&
             txtEff.disabledList.length === sortedTextOnlyPlugins.length &&
-            disEff.disabledSet.has('tool-web'),
+            disDisabledSet.has('tool-web'),
           );
           const disBridge = new ToolBridge(cli.ctx, makeSpec(workRoot, session, { unattended: session === 'delegate', resources: disRes.resources }), () => {}, dir, 'dsh');
           await withBridgePipe(disBridge, async pipe => {
@@ -2150,29 +2372,51 @@ describe('七引擎权限对照矩阵', () => {
           markCovered('dsh', 'disable', session);
         }
 
-        // delegateAllow (仅委派会话): 经生产解析器拿到 resources.tuning，经 dshPatchArgs 写入并读回 cosyee.patch.yml
-        const tuneDir = await mkdtemp(path.join(workRoot, 'dsh-tune-'));
+        // delegateAllow (仅委派会话): 经 delegateResourcePolicy + 生产解析器 + 真实 AcpDriver 启动，读真实 cosyee.patch.yml
         const tuneRes = await resolveWithHost(workRoot, 'dsh', 'delegate', {
           tuning: { allow: [...FROZEN_DSH_DISABLED_ALL], deny: ['tool-web'] },
         });
         expect(tuneRes.resources.tuning).toBeDefined();
-        const tuneEff = await readDshEffectivePlugins(tuneDir, tuneRes.resources.tools, tuneRes.resources.tuning);
+        const tuneSess = await driver.start(
+          makeSpec(workRoot, 'delegate', {
+            sessionId: 'dsh-tune-delegate',
+            cwd: cli.root,
+            account: { accountId: 'a', home: cli.home, env: {} },
+            unattended: true,
+            resources: tuneRes.resources,
+          }),
+          () => {},
+        );
+        let tuneDisabledList: string[] = [];
+        try {
+          const proc = cli.children.at(-1)!;
+          const patchPath = proc.arg('--patch');
+          expect(patchPath).toBeTruthy();
+          const patch = JSON.parse(await readFile(patchPath!, 'utf8')) as { id?: string; disabled?: boolean }[];
+          tuneDisabledList = patch
+            .filter(e => e.disabled === true && typeof e.id === 'string')
+            .map(e => e.id!)
+            .sort();
+        } finally {
+          await tuneSess.close();
+        }
+        const tuneDisabledSet = new Set(tuneDisabledList);
         const expectedLockedAfterAllowAll = [
           ...FROZEN_DSH_DISABLED_ALL.filter(id => !(FROZEN_DSH_TUNABLE_PLUGINS as readonly string[]).includes(id)),
           'tool-web',
         ].sort();
-        expect(tuneEff.disabledList).toEqual(expectedLockedAfterAllowAll);
+        expect(tuneDisabledList).toEqual(expectedLockedAfterAllowAll);
         for (const p of FROZEN_DSH_TUNABLE_PLUGINS) {
-          expect(tuneEff.disabledSet.has(p)).toBe(false);
+          expect(tuneDisabledSet.has(p)).toBe(false);
         }
-        expect(tuneEff.disabledSet.has('subagent')).toBe(true);
-        expect(tuneEff.disabledSet.has('tool-web')).toBe(true);
+        expect(tuneDisabledSet.has('subagent')).toBe(true);
+        expect(tuneDisabledSet.has('tool-web')).toBe(true);
         assertCapabilityLimit(
           'dsh:delegate-tuning-plugins-only',
-          tuneEff.disabledList.length === expectedLockedAfterAllowAll.length &&
-          !tuneEff.disabledSet.has('tool-todo') &&
-          tuneEff.disabledSet.has('subagent') &&
-          tuneEff.disabledSet.has('tool-web'),
+          tuneDisabledList.length === expectedLockedAfterAllowAll.length &&
+          !tuneDisabledSet.has('tool-todo') &&
+          tuneDisabledSet.has('subagent') &&
+          tuneDisabledSet.has('tool-web'),
         );
         markCovered('dsh', 'delegateAllow', 'delegate');
       } finally {
@@ -2234,6 +2478,7 @@ describe('七引擎权限对照矩阵', () => {
           markCovered('kirocli', 'plan', session);
 
           // readOnly
+          const roEditAllowed = await assertEditBridgeReadOnly('kirocli', session);
           const roRes = await resolveWithHost(workRoot, 'kirocli', session, { readOnly: true });
           const roEff = await readKiroEffectiveNative(makeSpec(workRoot, session, { unattended: session === 'delegate', resources: roRes.resources }));
           const roBridge = new ToolBridge(cli.ctx, makeSpec(workRoot, session, { unattended: session === 'delegate', resources: roRes.resources }), () => {}, dir, 'kirocli');
@@ -2246,8 +2491,8 @@ describe('七引擎权限对照矩阵', () => {
               'readOnly',
               session,
               basePolicyFor(session),
-              allProbes,
-              t => (t.bridge ? listed.has(t.bridgeName!) : roEff.allowsNative(t.id)),
+              [...allProbes, EDIT_BRIDGE_PROBE],
+              t => (t.id === EDIT_BRIDGE_PROBE.id ? roEditAllowed : t.bridge ? listed.has(t.bridgeName!) : roEff.allowsNative(t.id)),
               { readOnly: true },
             );
           });

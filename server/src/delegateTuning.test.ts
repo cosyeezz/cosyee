@@ -105,6 +105,20 @@ describe('各后端默认不变、覆盖生效', () => {
     expect(out).toContain(DSH_DISABLED_PLUGINS[0]!);
   });
 
+  it('codex：deny 忽略锁定工具对应的功能开关（shell_tool / view_image），设置页视图一致', () => {
+    const features = codexDisabledFeatures({ deny: ['shell_tool', 'view_image', 'custom_feat'], allow: ['goals', 'multi_agent'] });
+    expect(features).not.toContain('shell_tool');
+    expect(features).not.toContain('view_image');
+    expect(features).not.toContain('goals');
+    expect(features).toContain('multi_agent');
+    expect(features).toContain('custom_feat');
+    const view = delegateTuningView({ extraDenied: { codex: ['shell_tool', 'view_image', 'custom_feat'] }, allowed: { codex: ['goals'] } });
+    expect(view.backends.codex.effective).not.toContain('shell_tool');
+    expect(view.backends.codex.effective).not.toContain('view_image');
+    expect(view.backends.codex.effective).not.toContain('goals');
+    expect(view.backends.codex.effective).toContain('custom_feat');
+  });
+
   it('codebuddy：settings.json 补上追加的、去掉可放开的、守住底线项，保留用户自己的', () => {
     const home = fs.mkdtempSync(path.join(os.tmpdir(), 'test-cb-tuning-'));
     try {

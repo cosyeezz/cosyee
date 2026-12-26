@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import type { AccountRef, ConfigField, ConfigureResult, ConfigureSession } from '@cosyee/shared';
 import { EngineFault, fault, type DriverPatch, type NativeSessionRef } from '../contract.js';
-import { accountKey, asFault, mergePolicy, resolveResources, supported } from './common.js';
+import { accountKey, asFault, mergePolicy, normalizeTuning, resolveResources, supported, tuningEqual } from './common.js';
 import { migrateWithGate } from './gate.js';
 import type { Session } from './session.js';
 
@@ -59,16 +59,20 @@ export async function configure(s: Session, patch: ConfigureSession): Promise<Co
   }
   const keys = (['tools', 'skills', 'mcp'] as const).filter((key) => patch.resources?.[key] !== undefined);
   const hasReadOnly = !!patch.resources && 'readOnly' in patch.resources;
+  const hasTuning = !!patch.resources && 'tuning' in patch.resources;
   const prevReadOnly = r.resources?.readOnly;
+  const prevTuning = normalizeTuning(r.resources?.tuning);
   const resources = patch.resources ? mergePolicy(r.resources, patch.resources) : r.resources;
+  const readOnlyChanged = hasReadOnly && (!!prevReadOnly !== !!resources?.readOnly);
+  const tuningChanged = hasTuning && !tuningEqual(prevTuning, resources?.tuning);
   if (patch.resources || patch.systemPrompt !== undefined) {
     const request = s.engine.request({ ...r, resources, systemPrompt: patch.systemPrompt ?? r.systemPrompt });
     const result = await resolveResources(s.registry.resources, { ...request, paths: s.paths });
     if (s.live) await s.registry.placement.mount(r.account, result.mounts, r.cwd);
-    if (patch.resources && (keys.length || hasReadOnly)) {
+    if (patch.resources && (keys.length || readOnlyChanged || tuningChanged)) {
       changes.resources = result.resources;
       requested.push(...keys);
-      if (hasReadOnly && !keys.includes('tools')) requested.push('tools');
+      if ((readOnlyChanged || tuningChanged) && !keys.includes('tools')) requested.push('tools');
     }
     if (patch.systemPrompt !== undefined) {
       changes.systemPrompt = result.systemPrompt;
@@ -79,6 +83,15 @@ export async function configure(s: Session, patch: ConfigureSession): Promise<Co
   if (r.account.type === 'claude' && patch.ultracode !== undefined) changes.ultracode = patch.ultracode;
   const applied = s.live && Object.keys(changes).length ? await s.live.configure(changes) : {};
   if (applied.ultracode) fields.ultracode = applied.ultracode;
+  const prevSnapshot = {
+    model: r.model,
+    effort: r.effort,
+    systemPrompt: r.systemPrompt,
+    title: r.title,
+    resources: r.resources,
+    tools: s.tools,
+    restart: s.restart,
+  };
   for (const key of requested) {
     const value = applied[key] ?? { effective: 'next-start' as const };
     fields[key] = value;
@@ -91,10 +104,16 @@ export async function configure(s: Session, patch: ConfigureSession): Promise<Co
     }
     if (value.effective === 'next-start' && !value.enforced && s.live) s.restart = true;
   }
-  if (hasReadOnly && !fields.tools?.error) {
+  if ((hasReadOnly || hasTuning) && !fields.tools?.error) {
     const next = { ...r.resources };
-    if (patch.resources?.readOnly === undefined) delete next.readOnly;
-    else next.readOnly = patch.resources.readOnly;
+    if (hasReadOnly) {
+      if (patch.resources?.readOnly === undefined) delete next.readOnly;
+      else next.readOnly = patch.resources.readOnly;
+    }
+    if (hasTuning) {
+      if (resources?.tuning === undefined) delete next.tuning;
+      else next.tuning = structuredClone(resources.tuning);
+    }
     r.resources = next;
   }
   if (changes.resources && !fields.tools?.error) s.tools = new Set(changes.resources.cosyeeTools.map((t) => t.name));
@@ -102,37 +121,67 @@ export async function configure(s: Session, patch: ConfigureSession): Promise<Co
     r.title = patch.title;
     fields.title = { effective: 'now' };
   }
-  s.saveConfiguration(r, saved => {
-    if (fields.model && !fields.model.error) saved.model = r.model;
-    if (fields.effort && !fields.effort.error) saved.effort = r.effort;
-    if (fields.systemPrompt && !fields.systemPrompt.error) saved.systemPrompt = r.systemPrompt;
-    for (const key of keys) {
-      if (fields[key] && !fields[key].error) saved.resources = { ...saved.resources, [key]: r.resources?.[key] };
-    }
-    if (hasReadOnly && !fields.tools?.error) {
-      const next = { ...saved.resources };
-      if (r.resources?.readOnly === undefined) delete next.readOnly;
-      else next.readOnly = r.resources.readOnly;
-      saved.resources = next;
-    }
-    if (fields.title) saved.title = r.title;
-    r.revision = ++saved.revision;
-  });
+  try {
+    s.saveConfiguration(r, saved => {
+      if (fields.model && !fields.model.error) saved.model = r.model;
+      if (fields.effort && !fields.effort.error) saved.effort = r.effort;
+      if (fields.systemPrompt && !fields.systemPrompt.error) saved.systemPrompt = r.systemPrompt;
+      for (const key of keys) {
+        if (fields[key] && !fields[key].error) saved.resources = { ...saved.resources, [key]: r.resources?.[key] };
+      }
+      if ((hasReadOnly || hasTuning) && !fields.tools?.error) {
+        const next = { ...saved.resources };
+        if (hasReadOnly) {
+          if (r.resources?.readOnly === undefined) delete next.readOnly;
+          else next.readOnly = r.resources.readOnly;
+        }
+        if (hasTuning) {
+          if (r.resources?.tuning === undefined) delete next.tuning;
+          else next.tuning = structuredClone(r.resources.tuning);
+        }
+        saved.resources = next;
+      }
+      if (fields.title) saved.title = r.title;
+      r.revision = ++saved.revision;
+    });
+  } catch (error) {
+    // 落盘失败时还原内存记录，避免内存与持久化状态不一致。
+    r.model = prevSnapshot.model;
+    r.effort = prevSnapshot.effort;
+    r.systemPrompt = prevSnapshot.systemPrompt;
+    r.title = prevSnapshot.title;
+    r.resources = prevSnapshot.resources;
+    s.tools = prevSnapshot.tools;
+    s.restart = prevSnapshot.restart;
+    throw error;
+  }
   const revision = r.revision;
   if (s.restart && !s.busy) {
     try {
       await s.stop();
       await s.start();
     } catch (error) {
-      if (hasReadOnly && !fields.tools?.error) {
+      if ((hasReadOnly || hasTuning) && !fields.tools?.error) {
         const next = { ...r.resources };
-        if (prevReadOnly === undefined) delete next.readOnly;
-        else next.readOnly = prevReadOnly;
+        if (hasReadOnly) {
+          if (prevReadOnly === undefined) delete next.readOnly;
+          else next.readOnly = prevReadOnly;
+        }
+        if (hasTuning) {
+          if (prevTuning === undefined) delete next.tuning;
+          else next.tuning = structuredClone(prevTuning);
+        }
         r.resources = next;
         s.saveConfiguration(r, saved => {
           const savedNext = { ...saved.resources };
-          if (prevReadOnly === undefined) delete savedNext.readOnly;
-          else savedNext.readOnly = prevReadOnly;
+          if (hasReadOnly) {
+            if (prevReadOnly === undefined) delete savedNext.readOnly;
+            else savedNext.readOnly = prevReadOnly;
+          }
+          if (hasTuning) {
+            if (prevTuning === undefined) delete savedNext.tuning;
+            else savedNext.tuning = structuredClone(prevTuning);
+          }
           saved.resources = savedNext;
           r.revision = ++saved.revision;
         });
