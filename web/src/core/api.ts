@@ -162,6 +162,9 @@ async function req<T>(
 ): Promise<T> {
   const token = vaultUnlockToken();
   const headers: Record<string, string> = { 'content-type': 'application/json' };
+  if (url.startsWith('/api/browser/') && body && typeof body === 'object' && 'profile' in body && typeof body.profile === 'string') {
+    headers['x-cosyee-browser-profile'] = body.profile;
+  }
   const management = /^\/api\/(?:capabilities|decision-engine)(?:\/|$)/.test(url);
   if (management && (isRemoteHost() || authBlocked)) throw new ApiError('仅限本机已登录的界面',403,{});
   const sensitive = method === 'POST' && (url === '/api/capabilities/preferences'

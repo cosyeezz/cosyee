@@ -4,7 +4,7 @@ import path from 'node:path';
 import { describe, expect, it, onTestFinished, vi } from 'vitest';
 import { CodexAccounts } from '../../accounts/codex.js';
 import { PiAccounts } from '../../accounts/pi.js';
-import { subagentUnavailableReason } from '../../accounts/subagent-accounts.js';
+import { ROUTE_HOST_ONLY_ENGINES } from '../../accounts/route.js';
 import { StateStore } from '../../workspaces.js';
 import { piPlacement } from './piPlacement.js';
 
@@ -175,10 +175,8 @@ describe('虚拟机模式下恢复 Codex / Pi', () => {
     expect(accounts.map((a) => a.ref.accountId)).toEqual(['abcd4001']);
   });
 
-  it('subagentUnavailableReason 在虚拟机模式下放行 codex 与 pi', () => {
-    expect(subagentUnavailableReason('codex', true, '未安装 Codex CLI')).toBeUndefined();
-    expect(subagentUnavailableReason('pi', true, '未安装 Pi')).toBeUndefined();
-    expect(subagentUnavailableReason('codex', false, '未安装 Codex CLI')).toBe('未安装 Codex CLI');
-    expect(subagentUnavailableReason('pi', false, '未安装 Pi')).toBe('未安装 Pi');
+  it('保留客体装配但生产路由不放行 codex 与 pi', () => {
+    expect(ROUTE_HOST_ONLY_ENGINES.has('codex')).toBe(true);
+    expect(ROUTE_HOST_ONLY_ENGINES.has('pi')).toBe(true);
   });
 });

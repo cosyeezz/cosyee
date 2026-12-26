@@ -297,7 +297,10 @@ export class RuntimePlacement implements Placement {
     const extra: SandboxMount[] = [];
     if (cwd) {
       const guestCwd = paths!.toGuest(cwd);
-      extra.push({ host: cwd, guest: guestCwd, mode: 'rw' });
+      // 资源策略已显式声明只读挂载时不能再追加可写挂载。
+      if (!mounts.some(m => m.host === cwd && m.guest === guestCwd && m.mode === 'ro')) {
+        extra.push({ host: cwd, guest: guestCwd, mode: 'rw' });
+      }
       extra.push(...await this.adapter(ref.type).projectMounts?.(ref.accountId, { hostCwd: cwd, guestCwd }) ?? []);
     }
     this.check(ref, target);

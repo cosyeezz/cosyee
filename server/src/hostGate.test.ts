@@ -53,11 +53,12 @@ it('读取绑定抛错时拒绝，不会当成可以从本机联网', () => {
   expect(createBrowserGate(broken as never)('p1')).toBe('读不出这个浏览器身份的网络设置，已拒绝打开');
 });
 
-it('浏览器身份：没绑和直连能打开，绑节点的单独拒绝；网络配置读不出时全部拒绝', () => {
+it('浏览器身份：没绑能打开，虚拟机直连和节点都不走本机；网络配置读不出时全部拒绝', () => {
   const bound: Record<string, string> = { p1: 'node1', p2: DIRECT_NAMESPACE_ID };
   const egress = { namespaceOf: (id: string) => bound[id] ?? null };
   const gate = createBrowserGate(egress);
-  expect([gate('default'), gate('p2')]).toEqual([undefined, undefined]);
-  expect(gate('p1')).toContain('请到「虚拟机与网络」清除');
+  expect(gate('default')).toBeUndefined();
+  expect(gate('p1')).toContain('不能从本机打开');
+  expect(gate('p2')).toContain('不能从本机打开');
   expect(createBrowserGate(egress, '网络配置已损坏')('default')).toBe('网络配置已损坏');
 });

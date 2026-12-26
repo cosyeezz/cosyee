@@ -100,26 +100,9 @@ export function kiroProjection(runtime: KiroRuntime | undefined, selectable: boo
   return { fields, eligible: selectable && verified };
 }
 
-/** 虚拟机模式下 Claude 委派不依赖本机 CLI 安装。 */
-export function claudeCliInstalledForSubagents(vmMode: boolean, localInstalled: boolean): boolean {
-  return vmMode || localInstalled;
-}
-
-/** 虚拟机模式下在虚拟机内运行的后端展示不可用原因不取本机 CLI 缺失。 */
-export function subagentUnavailableReason(
-  id: DelegateBackendId,
-  vmMode: boolean,
-  envReason: string | undefined,
-): string | undefined {
-  return vmMode && (id === 'claude' || id === 'agy' || id === 'kirocli' || id === 'codex' || id === 'pi') ? undefined : envReason;
-}
-
-/** 虚拟机模式下子代理展示候选里的 Claude、Agy、Kiro 只保留独立目录的账号。 */
-export function filterSubagentAccountsForMode(
+export function filterRunnableAccounts(
   accounts: SubagentAccountOption[],
-  vmMode: boolean,
-  isIsolated: (id: string, type: 'claude' | 'agy' | 'kirocli') => boolean,
+  available: (backend: DelegateBackendId, id: string) => boolean,
 ): SubagentAccountOption[] {
-  if (!vmMode) return accounts;
-  return accounts.filter(a => (a.backend !== 'claude' && a.backend !== 'agy' && a.backend !== 'kirocli') || isIsolated(a.id, a.backend));
+  return accounts.filter(a => available(a.backend, a.id));
 }
