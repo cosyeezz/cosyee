@@ -51,7 +51,7 @@ interface AccountServiceDeps {
   /** 不能从本机替这个 Claude / Kiro 账号查额度时为 true；没给就不限制 */
   hostBlocked?(id: string): boolean;
   usage(id: string, dir: string | null, signal: AbortSignal, manual?: boolean): Promise<UsageInfo | null>;
-  balance(id: string, dir: string, signal: AbortSignal): Promise<KiroBalance | null>;
+  balance(id: string, dir: string, signal: AbortSignal, manual?: boolean): Promise<KiroBalance | null>;
   record(id: string, sample: Sample, at: number): void;
   cleanupKiro(id: string, dir: string, recheck: () => void): Promise<'clean' | 'retry'>;
 }
@@ -299,7 +299,29 @@ export class AccountService implements AccountSnapshots {
     this.deps.onGenerationChange?.(key, identityChanged, kiro);
   }
 
-  private async collect(key: AccountKey, generation: number, signal: AbortSignal, manual: boolean) {
+  quotaSource(key: AccountKey) {
+    if (!this.available()) return;
+    const target = this.targets.get(token(key));
+    const row = this.ready().view(key);
+    if (target && row) return { row, generation: target.generation, epoch: target as object };
+  }
+
+  /** 即时读取复用采集的租约与身份检查，独立于周期任务的三分钟捷径。 */
+  async collectQuota(key: AccountKey, generation: number, manual: boolean, signal?: AbortSignal) {
+    const tag = token(key);
+    const tasks = this.direct.get(tag) ?? new Set<AbortController>();
+    const controller = new AbortController();
+    tasks.add(controller);
+    this.direct.set(tag, tasks);
+    try {
+      return await this.collect(key, generation, signal ? AbortSignal.any([signal, controller.signal]) : controller.signal, manual, true);
+    } finally {
+      tasks.delete(controller);
+      if (!tasks.size) this.direct.delete(tag);
+    }
+  }
+
+  private async collect(key: AccountKey, generation: number, signal: AbortSignal, manual: boolean, immediate = false) {
     const { db, sources } = this.deps;
     const { family, id } = key;
     const current = () => {
@@ -336,7 +358,8 @@ export class AccountService implements AccountSnapshots {
           || (row.api && row.api.kind !== 'kiro')) return observed;
       // 本机身份未能确认时，不用旧观测推断当前仍可采集。
       if (!observed && (family !== 'claude' || seed)) return false;
-      if (!manual && o.quota.status === 'ok' && Date.now() - o.quota.fetchedAt < 180_000) {
+      const fullAt = o.quota.fullAt === undefined ? o.quota.fetchedAt : o.quota.fullAt;
+      if (!immediate && !manual && o.quota.status === 'ok' && fullAt != null && Date.now() - fullAt < 180_000) {
         return family !== 'claude' || !!row.api || this.subscriptionCurrent(row);
       }
       if (family === 'claude') {
@@ -619,7 +642,7 @@ export class AccountService implements AccountSnapshots {
     const row = this.current(id, generation);
     if (!row || row.api || info.at < row.createdAt || !this.subscriptionCurrent(row)) return;
     this.deps.db.write([{ op: 'observe', key: { family: 'claude', id }, generation: row.generation,
-      value: { at: info.at, quota: { kind: 'claude', info } } }]);
+      value: { at: info.at, claudeEvent: true, quota: { kind: 'claude', info } } }]);
   }
 
   private sample(row: AccountRecord, signal?: AbortSignal, manual = false): Promise<Sample | null> {
@@ -657,7 +680,7 @@ export class AccountService implements AccountSnapshots {
     try {
       if (row.api?.kind === 'kiro') {
         if (!isolated) {
-          const info = row.dir && await this.deps.balance(id, row.dir, signal);
+          const info = row.dir && await this.deps.balance(id, row.dir, signal, manual);
           if (info) quota = { kind: 'kiro', info };
         }
       } else {

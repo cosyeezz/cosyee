@@ -2,6 +2,7 @@
 // 名称、数字、顺序与管理面板现有窗口一致；已到重置时间的窗口保留并标 expired，隐藏还是提示「重置待确认」由使用方决定。
 // 严重度统一使用 @cosyee/shared 的 quotaSeverity（75% 黄 / 90% 红）。
 import type {
+  AccountRow,
   AgyQuota,
   CodeBuddyAccountEntry,
   CodexQuota,
@@ -351,6 +352,40 @@ export function dshQuotaToUnified(
 /** 7. Pi：无官方额度查询接口 */
 export function piQuotaToUnified(): UnifiedQuotaSnapshot {
   return { family: 'pi', windows: [], sampledAt: null, unavailableReason: 'unsupported' };
+}
+
+type Projection = AccountRow extends infer R ? R extends AccountRow ? Omit<R, 'unifiedQuota'> : never : never;
+
+export function rowQuota(row: Projection, now: number): UnifiedQuotaSnapshot {
+  switch (row.family) {
+    case 'claude': {
+      const value = row.quota.value;
+      if (row.kiro) return kiroQuotaToUnified(value?.kind === 'kiro' ? value.info : null, now,
+        { vm: row.kiro.vm, sampledAt: row.quota.fetchedAt });
+      if (!row.api) return claudeQuotaToUnified(value?.kind === 'claude' ? value.info : null, now);
+      break;
+    }
+    case 'agy': return agyQuotaToUnified(row.quota.value, now);
+    case 'codex':
+      if (row.authMode !== 'apiKey') return codexQuotaToUnified(row.quota.value, now);
+      break;
+    case 'codebuddy': {
+      const credits = row.credits.value ?? undefined;
+      const result = codebuddyQuotaToUnified({ quota: row.quota.value ?? undefined, credits }, now);
+      // 有分组无今日切片时，看板还需要总进度，详情仍只列分组。
+      if (credits?.total && !result.windows.some(w => w.key === 'cr:total' || w.label === '今日')) {
+        const total = codebuddyQuotaToUnified({ credits }, now, { mode: 'brief' }).windows[0];
+        if (total) {
+          result.windows.push(total);
+          result.unavailableReason = null;
+        }
+      }
+      return result;
+    }
+    case 'dsh': return dshQuotaToUnified({ quota: row.quota.value, baseUrl: row.origin });
+    case 'pi': return piQuotaToUnified();
+  }
+  return { family: row.family, windows: [], sampledAt: null, unavailableReason: 'unsupported' };
 }
 
 /** 将统一快照转为 UsageInfo（供 /api/accounts/quota 使用）；到点的窗口由调用方用 dropExpiredWindows 去掉 */

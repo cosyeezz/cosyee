@@ -1,0 +1,121 @@
+import path from 'node:path';
+import os from 'node:os';
+import { afterEach, expect, it, vi } from 'vitest';
+import type { UsageInfo } from '@cosyee/shared';
+import { Scheduler } from '../scheduler/engine.js';
+import { fetchIsolatedClaudeQuota, type VmQuotaBridge } from '../usage.js';
+import { AccountService } from './account-service.js';
+import { AccountSnapshotIndex } from './account-snapshot.js';
+import { AccountDatabase } from './database.js';
+import { isolatedAccountsRoot } from './isolated.js';
+import { QuotaService } from './quotaService.js';
+
+const key = { family: 'claude', id: 'sub1' } as const;
+const sample = (at: number): UsageInfo => ({ at, limits: [
+  { kind: 'weekly', percent: 12, severity: 'normal', resetsAt: null, shares: [{ model: 'M', percent: 5 }] },
+  { kind: 'scoped', model: 'M', percent: 5, severity: 'normal', resetsAt: null },
+] });
+const event = { type: 'rate_limit_event', rate_limit_info: { rateLimitType: 'seven_day', utilization: 0.42, status: 'rejected' } };
+const cleanup: Array<() => Promise<void>> = [];
+afterEach(async () => {
+  for (const close of cleanup.splice(0)) await close();
+  vi.restoreAllMocks(); vi.unstubAllEnvs(); vi.useRealTimers();
+});
+function fixture(vm = false) {
+  const root = path.join(os.tmpdir(), 'cosyee-quota-synthetic');
+  vi.stubEnv('COSYEE_HOME', root);
+  const db = new AccountDatabase({ file: ':memory:' });
+  const scheduler = new Scheduler();
+  const dir = path.join(vm ? isolatedAccountsRoot('claude') : root, key.id);
+  const at = Date.now() - 200_000;
+  db.write([{ op: 'add', family: 'claude', account: { id: key.id, label: '', dir, createdAt: 1 } }]);
+  db.write([{ op: 'observe', key, generation: 1, value: { at, login: { status: 'loggedIn' }, quota: { kind: 'claude', info: sample(at) } } }]);
+  const source = { isLoggingIn: () => false, supportsSnapshotRefresh: () => true, refreshSnapshot: async () => false };
+  const claude = { isLoggingIn: vi.fn(() => false), observeStatus: async () => true };
+  const usage = vi.fn<ConstructorParameters<typeof AccountService>[0]['usage']>(async () => sample(Date.now()));
+  const record = vi.fn();
+  const accounts = new AccountService({ db, scheduler, running: () => 0, occupied: () => false, broadcast: () => {},
+    families: () => new AccountSnapshotIndex(db.snapshot()).snapshot().families,
+    sources: { claude, agy: source, codex: source, pi: source, codebuddy: source, dsh: source },
+    usage, record, balance: async () => null, cleanupKiro: async () => 'retry' });
+  cleanup.push(async () => { accounts.stop(); await scheduler.shutdown(); db.close(); });
+  return { db, accounts, service: new QuotaService(accounts), usage, record, claude, at };
+}
+
+it('十次刷新共享一次采集与记账，peek 只读内存', async () => {
+  const { service, db, usage, record } = fixture();
+  const values = await Promise.all(Array.from({ length: 10 }, () => service.get(key, { refresh: true })));
+  expect(values.every(v => !v.stale)).toBe(true);
+  expect(usage).toHaveBeenCalledTimes(1);
+  expect(record).toHaveBeenCalledTimes(1);
+  const get = vi.spyOn(db, 'get');
+  expect(service.peek(key)).toEqual(values[0]);
+  expect(get).not.toHaveBeenCalled();
+});
+
+it.each(['invalidate', 'remove', 'login'] as const)('%s 后的旧结果不能写入', async op => {
+  const { service, db, usage, record, claude, at } = fixture();
+  const started = Promise.withResolvers<void>();
+  const result = Promise.withResolvers<UsageInfo>();
+  usage.mockImplementation(() => { started.resolve(); return result.promise; });
+  const work = service.get(key, { refresh: true });
+  await started.promise;
+  if (op === 'login') claude.isLoggingIn.mockReturnValue(true);
+  else db.write([op === 'remove' ? { op, key, at: Date.now() } : { op, key }]);
+  result.resolve(sample(Date.now())); await work;
+  expect(db.get(key)?.observation?.quota.fetchedAt ?? at).toBe(at);
+  expect(record).not.toHaveBeenCalled();
+});
+
+it('事件保留 shares 和 scoped，不推进完整采集时钟，旧代与同刻不覆盖', async () => {
+  const { service, usage, at, db } = fixture();
+  const time = Date.now() - 500;
+  service.noteClaudeEvent(key.id, event, time, 2);
+  expect(service.peek(key).sampledAt).toBe(at);
+  service.noteClaudeEvent(key.id, event, time, 1);
+  expect(service.peek(key).windows).toMatchObject([{ usedPercent: 42, severity: 'critical', shares: [{ percent: 5 }] }, { label: 'M' }]);
+  const revision = db.snapshot().revision;
+  for (const t of [time, time - 1]) service.noteClaudeEvent(key.id, event, t, 1);
+  expect(db.snapshot().revision).toBe(revision);
+  expect(db.get(key)?.observation?.quota.fullAt).toBe(at);
+  await service.get(key, { turn: true });
+  await service.get(key, { turn: true });
+  expect(usage).toHaveBeenCalledTimes(1);
+});
+
+it('失败保留旧值，普通读退避，手动刷新强制取', async () => {
+  const { service, usage, at } = fixture();
+  usage.mockResolvedValue(null);
+  expect(await service.get(key, { refresh: true })).toMatchObject({ stale: true, sampledAt: at });
+  await service.get(key);
+  expect(usage).toHaveBeenCalledTimes(1);
+  await service.get(key, { refresh: true });
+  expect(usage).toHaveBeenCalledTimes(2);
+});
+
+it.each([{}, { refresh: true }, { turn: true }])('未运行的虚拟机不启动、不查询 %j', async options => {
+  const { service, usage, at } = fixture(true);
+  const start = vi.fn();
+  const bridge: VmQuotaBridge = { namespaceOf: () => 'ns', egressInfo: () => ({ mode: 'proxy', state: 'ok' }),
+    vmRunning: vi.fn(async () => false), quota: vi.fn(async () => { start(); return null; }) };
+  usage.mockImplementation((id, _, signal, manual) => fetchIsolatedClaudeQuota(bridge, id, !!manual, signal));
+  expect(await service.get(key, options)).toMatchObject({ stale: true, sampledAt: at });
+  await vi.waitFor(() => expect(bridge.vmRunning).toHaveBeenCalledOnce());
+  expect(bridge.quota).not.toHaveBeenCalled(); expect(start).not.toHaveBeenCalled();
+});
+
+it('100 账号投影，五组各取 20 次平均', () => {
+  const { db } = fixture();
+  const state = db.snapshot();
+  const row = state.accounts.find(a => a.id === key.id)!;
+  state.accounts = Array.from({ length: 100 }, (_, i) => ({ ...row, id: `sub${i}`, position: i + 1 }));
+  const project = () => new AccountSnapshotIndex(state).snapshot();
+  expect(project().rows).toHaveLength(100);
+  for (let i = 0; i < 20; i++) project();
+  const times = Array.from({ length: 5 }, () => {
+    const start = performance.now();
+    for (let i = 0; i < 20; i++) project();
+    return (performance.now() - start) / 20;
+  });
+  console.log('projection ms', times.join(', '));
+});

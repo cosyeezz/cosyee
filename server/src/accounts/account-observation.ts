@@ -26,6 +26,7 @@ export interface ObservationSample extends Profile {
   quota?: AccountRow['quota']['value'];
   credits?: CodeBuddyCredits | null;
   quotaFailed?: boolean;
+  claudeEvent?: boolean;
   creditsFailed?: boolean;
   lastTest?: LastTest;
   resetProbe?: Probe;
@@ -362,6 +363,11 @@ export function mergeObservation(
     next.quota = update<QuotaValue>(old.quota, at, () =>
       sample.quotaFailed || sample.quota == null ? undefined : quota(family, sample.quota, old.quota.value),
     ) as AccountRow['quota'];
+    if (next.quota !== old.quota) {
+      if (sample.claudeEvent && next.quota.status === 'ok' && 'kind' in next.quota.value && next.quota.value.kind === family) {
+        next.quota.fullAt = old.quota.fullAt === undefined ? old.quota.fetchedAt : old.quota.fullAt;
+      } else if (next.quota.status === 'failed' && old.quota.fullAt !== undefined) next.quota.fullAt = old.quota.fullAt;
+    }
   }
   if (family === 'codebuddy' && old.credits && (sample.credits !== undefined || sample.creditsFailed === true)) {
     next.credits = update(old.credits, at, () =>

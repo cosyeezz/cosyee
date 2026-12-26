@@ -147,7 +147,8 @@ function quotaState<T>(source: AccountQuota<T>, value: T | null): AccountQuota<T
   const fetchedAt = natural(source?.fetchedAt);
   if (value !== null && fetchedAt !== undefined) {
     const status = choice(source.status, 'ok', 'expired', 'resetPending', 'failed') ?? 'failed';
-    return { status, checkedAt, fetchedAt, value };
+    return { status, checkedAt, fetchedAt, value,
+      ...(source.fullAt !== undefined && { fullAt: natural(source.fullAt) ?? null }) };
   }
   const status = choice(source?.status, 'unavailable', 'failed', 'unknown') ?? 'unknown';
   return { status, checkedAt, fetchedAt: null, value: null };
