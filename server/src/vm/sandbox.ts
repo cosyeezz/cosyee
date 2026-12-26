@@ -474,7 +474,7 @@ async function openBrowserSandbox(o: SandboxOptions, spec: BrowserOpen, forget: 
 }
 
 export function createSandboxHost(options: SandboxOptions): SandboxHost {
-  const live = new Map<string, { identity: string; handle: Promise<SandboxHandle>; opening: boolean }>();
+  const live = new Map<string, { identity: string; handle: Promise<SandboxHandle> }>();
   const browserLive = new Map<string, { identity: string; handle: Promise<SandboxHandle> }>();
   return {
     async open(spec) {
@@ -483,36 +483,14 @@ export function createSandboxHost(options: SandboxOptions): SandboxHost {
       const prior = live.get(key);
       if (prior) {
         if (identity !== prior.identity) throw fault('CONFLICT', '账号挂载已变化，请先关闭旧沙箱');
-        // 读取建沙箱期间若有真实发送加入，补一次活动占用，让空闲计时以真实发送为准。
-        if (spec.startVm !== false && prior.opening) {
-          const joinLease = await options.vmUse.acquire(
-            { kind: 'session', id: 'sandbox-join:' + randomUUID() },
-            { start: true },
-          );
-          try {
-            return await prior.handle;
-          } finally {
-            joinLease.release();
-          }
-        }
         return prior.handle;
       }
       const forget = () => { if (live.get(key)?.handle === handle) live.delete(key); };
-      const entry = {
-        identity,
-        opening: true,
-        handle: Promise.resolve() as unknown as Promise<SandboxHandle>,
-      };
-      const handle = openSandbox(options, spec, forget).then(
-        result => { entry.opening = false; return result; },
-        err => {
-          entry.opening = false;
-          forget();
-          throw err instanceof EngineFault ? err : unavailable();
-        },
-      );
-      entry.handle = handle;
-      live.set(key, entry);
+      const handle = openSandbox(options, spec, forget).catch(err => {
+        forget();
+        throw err instanceof EngineFault ? err : unavailable();
+      });
+      live.set(key, { identity, handle });
       return handle;
     },
     async openBrowser(spec) {

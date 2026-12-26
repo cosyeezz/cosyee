@@ -217,8 +217,9 @@ it('closePlacement 统一总时限：网关创建卡住与虚拟机启动卡住�
     }
     const elapsed = Date.now() - t0;
     expect(elapsed).toBeLessThan(1500);
-    // 在途的网关启动已被 beginShutdown 立刻打断
+    // 在途的网关启动已被 beginShutdown 立刻打断，拓扑收尾不用等到自己的时限
     expect(reqError).toBeTruthy();
+    expect(logs.some(m => m.includes('拓扑收尾超过'))).toBe(false);
     expect(logs.some(m => m.includes('超过'))).toBe(true);
     const nextHold = await new TopologyStore(root2).hold();
     await nextHold();
