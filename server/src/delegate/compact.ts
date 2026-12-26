@@ -44,8 +44,13 @@ function verifyBinding(item: UsageHost, done: Handoff, host: CompactHost, bound?
   if (!(status?.ok ?? runner.available())) throw new Error('委派账号不可用');
 }
 
-/** 只有已把续接项插到队首时才继续循环。 */
-export async function compactAfterHandoff(item: UsageHost, done: Handoff, host: CompactHost): Promise<boolean> {
+type Completion = { result: BackendCompactResult } | { error: unknown };
+
+/** 无需等后端时同步收尾；只有已把续接项插到队首时才返回 true。 */
+export function beginCompact(item: UsageHost, done: Handoff, host: CompactHost): boolean | {
+  pending: Promise<BackendCompactResult>;
+  finish(outcome: Completion): boolean;
+} {
   const { job, progress } = item;
   const interrupted = (ctl?: AbortController) => {
     if (!item.live()) {
@@ -66,38 +71,61 @@ export async function compactAfterHandoff(item: UsageHost, done: Handoff, host: 
   job.tail = '正在压缩上下文…';
   host.changed();
   emitCompact(item, { phase: 'compacting' });
-  let result: BackendCompactResult;
+  let immediate: Completion | null = null;
   try {
     if (!done.runner.compact || !done.sessionId) {
-      result = { ok: false, detail: !done.sessionId ? 'missing sessionId' : 'backend does not support compact' };
+      immediate = { result: { ok: false, detail: !done.sessionId ? 'missing sessionId' : 'backend does not support compact' } };
     } else {
       const bound = host.persistence.getId(job.conversationId);
+      let ready = false;
       try {
-        if (!item.live()) return false;
-        verifyBinding(item, done, host, bound);
+        if (item.live()) {
+          verifyBinding(item, done, host, bound);
+          ready = true;
+        }
       } catch {
         host.unavailable();
-        return false;
       }
-      result = await done.runner.compact({
-        taskId: job.conversationId, parentSessionId: item.options.sessionId,
-        cwd: host.cwd, sessionId: done.sessionId, accountId: done.accountId,
-        instructions: COMPACT_INSTRUCTIONS, signal: ctl.signal,
-        onUpdate: u => { pushProgress(item, u); },
-        onUsage: (point, win) => handleUsage(item, done, point, win),
-        onWarn: message => emitWarn(item, message),
-      });
+      if (ready) {
+        const pending = done.runner.compact({
+          taskId: job.conversationId, parentSessionId: item.options.sessionId,
+          cwd: host.cwd, sessionId: done.sessionId, accountId: done.accountId,
+          instructions: COMPACT_INSTRUCTIONS, signal: ctl.signal,
+          onUpdate: u => { pushProgress(item, u); },
+          onUsage: (point, win) => handleUsage(item, done, point, win),
+          onWarn: message => emitWarn(item, message),
+        });
+        return { pending, finish };
+      }
     }
-  } catch (e) {
-    if (interrupted(ctl) || ctl.signal.aborted) return false;
-    result = { ok: false, detail: errMsg(e) };
-  } finally {
-    job.compactRunning = false;
-    job.compacting = false;
-    if (job.cur === ctl) job.cur = null;
-    if (item.live() && progress) item.emit(progress.finish());
+  } catch (error) {
+    immediate = { error };
   }
-  if (interrupted(ctl)) return false;
+  return finish(immediate);
+
+  function finish(outcome: Completion | null): boolean {
+    let result: BackendCompactResult;
+    try {
+      if (!outcome) return false;
+      if ('error' in outcome) {
+        if (interrupted(ctl) || ctl.signal.aborted) return false;
+        result = { ok: false, detail: errMsg(outcome.error) };
+      } else result = outcome.result;
+    } finally {
+      if (job.gen === item.gen) {
+        job.compactRunning = false;
+        job.compacting = false;
+      }
+      if (job.cur === ctl) job.cur = null;
+      if (item.live() && progress) item.emit(progress.finish());
+    }
+    if (interrupted(ctl)) return false;
+    return enqueueResume(item, host, result);
+  }
+}
+
+function enqueueResume(item: UsageHost, host: CompactHost, result: BackendCompactResult): boolean {
+  const { job } = item;
   const note = job.compactNote ?? '';
   if (!result.ok) job.compactDisabled = true;
   emitCompact(item, {

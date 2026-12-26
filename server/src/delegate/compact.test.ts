@@ -1,7 +1,10 @@
 import { expect, it, vi } from 'vitest';
 import type { BackendCompactOptions, DelegateBackend } from './backend.js';
-import { compactAfterHandoff } from './compact.js';
+import { beginCompact } from './compact.js';
 import { newGen } from './job.js';
+import { isDelegateCompactEvent } from '@cosyee/shared';
+import { DelegateJobs } from './jobs.js';
+import { WorkspaceLimiter } from './limiter.js';
 import type { DelegateCtx, Job } from './jobTypes.js';
 
 function setup() {
@@ -25,7 +28,14 @@ function setup() {
     routing: { checkUse: vi.fn(), checkResumeAccount: vi.fn() }, changed: vi.fn(),
     closing: vi.fn(() => false), draining: vi.fn(() => false), stopSilently: vi.fn(), pause: vi.fn(), unavailable: vi.fn(),
   };
-  return { compact, bound, job, host, item, run: () => compactAfterHandoff(item, done, host) };
+  const begin = () => beginCompact(item, done, host);
+  const run = () => {
+    const plan = begin();
+    return typeof plan === 'boolean' ? plan : plan.pending.then(
+      result => plan.finish({ result }), error => plan.finish({ error }),
+    );
+  };
+  return { compact, bound, job, host, item, run, begin };
 }
 
 it.each(['backend', 'accountId', 'sessionId'] as const)('压缩前复核绑定：%s 变化不压缩也不续接', async field => {
@@ -61,7 +71,11 @@ it.each(['关闭', '排空', '换代'])('压缩迟到返回：%s 后不续接，
   const { compact, host, run, job, item } = setup();
   const next = new AbortController();
   compact.mockImplementation(async () => {
-    if (mode === '换代') job.gen = newGen();
+    if (mode === '换代') {
+      job.gen = newGen();
+      job.compacting = true;
+      job.compactRunning = true;
+    }
     if (mode === '关闭') {
       item.live.mockReturnValue(false);
       host.closing.mockReturnValue(true);
@@ -72,7 +86,84 @@ it.each(['关闭', '排空', '换代'])('压缩迟到返回：%s 后不续接，
   });
   expect(await run()).toBe(false);
   expect(job.cur).toBe(next);
+  expect(job.compacting).toBe(mode === '换代');
+  expect(job.compactRunning).toBe(mode === '换代');
   expect(host.stopSilently).toHaveBeenCalledTimes(mode === '关闭' ? 1 : 0);
   expect(host.pause).toHaveBeenCalledTimes(mode === '排空' ? 1 : 0);
   expect(job.queue).toHaveLength(1);
+});
+
+it('直接交出后端的 Promise，排空抛错时先暂停再清理', async () => {
+  const { compact, begin, host, job } = setup();
+  const pending = Promise.reject(new Error('drain'));
+  compact.mockReturnValueOnce(pending);
+  const plan = begin();
+  if (typeof plan === 'boolean') throw new Error('未调用压缩');
+  expect(plan.pending).toBe(pending);
+  host.draining.mockReturnValue(true);
+  host.pause.mockImplementation(() => {
+    expect(job.compactRunning).toBe(true);
+    expect(job.cur).not.toBeNull();
+  });
+  const error = await pending.catch(e => e);
+  expect(plan.finish({ error })).toBe(false);
+  expect(host.pause).toHaveBeenCalledOnce();
+  expect(job.compactRunning).toBe(false);
+  expect(job.cur).toBeNull();
+});
+
+async function drainOnResume(mode: string) {
+  const order: string[] = [];
+  const prompts: string[] = [];
+  let drain: ReturnType<DelegateJobs['drain']> | undefined;
+  let ticks = 0;
+  let resumedAt = -1;
+  const backend: DelegateBackend = {
+    id: 'codex', label: 'fake', available: () => true, models: async () => ({ models: [], current: null, at: 0 }),
+    compact: () => {
+      if (mode === '同步抛错') throw new Error('sync');
+      if (mode === '异步抛错') return Promise.reject(new Error('async'));
+      return Promise.resolve({ ok: mode === '成功' });
+    },
+    run: async opts => {
+      prompts.push(opts.prompt);
+      opts.onSession?.('sess', 'acc');
+      if (prompts.length === 1) {
+        opts.onUsage?.({ id: 'p', turn: 1, input: 200000, read: 0, create: 0, rate: 0 }, 200000);
+        return { stopReason: 'cancelled', response: '', sessionId: 'sess', toolCalls: 0 };
+      }
+      order.push('run');
+      if (mode === '不支持') delete backend.compact;
+      return { stopReason: 'end_turn', response: 'handoff-note', sessionId: 'sess', toolCalls: 0 };
+    },
+  };
+  const jobs = new DelegateJobs({ git: async () => '', limiter: new WorkspaceLimiter(), onEvents: events => {
+    for (const event of events) {
+      if (!isDelegateCompactEvent(event)) continue;
+      if (event.phase === 'compacting') queueMicrotask(() => {
+        ticks++;
+        queueMicrotask(() => { ticks++; });
+      });
+      if (event.phase === 'resumed') {
+        resumedAt = ticks;
+        queueMicrotask(() => {
+          order.push('drain');
+          drain = jobs.drain({ timeoutMs: 1000 });
+        });
+      }
+    }
+  } });
+  try {
+    await jobs.callTool('delegate', { agent: 'general-purpose', prompt: 'p', run_in_background: false },
+      { cwd: '/work', backend, agents: { configDir: '', cwd: '', disabled: [] } }, 'tu-drain', new AbortController().signal);
+    return { order, resumedAt, resumed: prompts[2]?.includes('handoff-note') ?? false, report: await drain, cid: jobs.list()[0]?.conversationId };
+  } finally { jobs.abortAll(); }
+}
+
+it.each(['成功', '返回失败', '异步抛错', '同步抛错', '不支持'])('压缩%s：resumed 后微任务排空不抢走续接项', async mode => {
+  const { order, resumedAt, resumed, report, cid } = await drainOnResume(mode);
+  expect(report).toEqual({ finished: [cid], paused: [], forced: [] });
+  expect(order).toEqual(['run', 'drain', 'run']);
+  expect(resumed).toBe(true);
+  expect(resumedAt).toBe(mode === '不支持' || mode === '同步抛错' ? 0 : 1);
 });

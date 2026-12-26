@@ -6,7 +6,7 @@ import { agentSystemPrompt, isReadOnlyAgent } from './agents.js';
 import { RunAttempt } from './attempt.js';
 import { BackendError, type BackendResult, type BackendRunOptions } from './backend.js';
 import { AttemptBrowserCaller } from './browserCaller.js';
-import { compactAfterHandoff, type Handoff } from './compact.js';
+import { beginCompact, type Handoff } from './compact.js';
 import { taskContext } from './context.js';
 import { classifyFailure } from './failure.js';
 import { continuationPrompt, errMsg, extractTotalTokens, routeText, TAIL_MAX } from './format.js';
@@ -451,14 +451,22 @@ export async function runTurns(h: TurnHost, job: Job, gen: Gen): Promise<void> {
       }
     }
     if (t.handoff) {
-      const resume = await compactAfterHandoff(t, t.handoff, {
+      const plan = beginCompact(t, t.handoff, {
         ctx, cwd, persistence, routing, closing: h.closing, draining: h.draining, changed: h.changed,
         stopSilently: () => h.stopSilently(job), pause: () => h.pause(job, gen),
         unavailable: () => h.endGen(job, gen, {
           state: 'error', response: '', error: '委派交接会话或账号不可用', conv: job.conversationId,
         }),
       });
-      if (!resume) return;
+      if (typeof plan === 'boolean') {
+        if (!plan) return;
+      } else {
+        // resumed 到取出续接项之间不能让排空微任务插入。
+        let outcome: Parameters<typeof plan.finish>[0];
+        try { outcome = { result: await plan.pending }; }
+        catch (error) { outcome = { error }; }
+        if (!plan.finish(outcome)) return;
+      }
     } else job.compacting = false;
   }
   if (h.closing()) { h.stopSilently(job); return; }
