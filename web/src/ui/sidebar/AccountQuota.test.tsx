@@ -3,7 +3,14 @@ import { act } from 'react';
 import { createRoot } from 'react-dom/client';
 import { describe, expect, it } from 'vitest';
 import { accountAvail } from '../header/accountAvail';
-import { snapshotUsageForMeter } from '../usage/UsageMeter';
+import { snapshotUsageForMeter, UsageMeter } from '../usage/UsageMeter';
+import { AccountAvailRow } from '../header/AccountAvailRow';
+import { QuotaBoard } from './QuotaBoard';
+import { CardQuota } from './AccountQuota';
+import { AgyCardBody, ClaudeCardBody, CodeBuddyCardBody, CodexCardBody, DshCardBody, PiCardBody } from './AccountCard';
+import { createAccountSnapshotMock } from '../../dev/accountSnapshotMock';
+import { accountLists } from '../../core/accountView';
+import type { AccountSnapshot } from '@cosyee/shared';
 import { buildBoard, snapshotDisplay } from './quotaBoardData';
 import { displayWindows, meterInfo } from './AccountQuota';
 import type { AccountEntry, AccountRow, UnifiedQuotaSnapshot, CodeBuddyCredits } from '@cosyee/shared';
@@ -49,6 +56,55 @@ it.each(['claude', 'kiro', 'agy', 'codex', 'codebuddy', 'dsh', 'pi'] as const)('
   const board = buildBoard({ ...snapshotDisplay([row]), now: 11, claude: [{ id: 'a', loggedIn: true } as AccountEntry],
     agy: null, codex: null, codebuddy: null, dsh: null });
   expect(board[0].rows[0].lines?.[0]).toMatchObject({ left: 58, severity: 'critical' });
+});
+
+it.each(['claude', 'kiro', 'agy', 'codex', 'codebuddy', 'dsh', 'pi'] as const)('四处最终 DOM：%s', async family => {
+  const now = Date.now();
+  const mock = createAccountSnapshotMock(new URLSearchParams('quota=ok'), now);
+  const snapshot: AccountSnapshot = await (await mock.fetch('/api/accounts/snapshot')).json();
+  const row = snapshot.rows.find(r => r.unifiedQuota.family === family)!;
+  snapshot.rows = [row];
+  const q = row.unifiedQuota;
+  const severity = family === 'agy' ? 'warning' : family === 'codex' ? 'normal' : 'critical';
+  if (family === 'dsh') q.windows.forEach(w => { w.severity = 'critical'; });
+  else if (family !== 'pi') q.windows = [{ kind: 'session', key: family === 'codebuddy' ? 'cb:model' : 'session',
+    label: '5h', resetsAt: null, sampledAt: now, severity, unavailableReason: null, usedPercent: 42 }];
+  const lists = accountLists(snapshot, { forDisplay: true });
+  const display = snapshotDisplay(snapshot.rows);
+  const groups = buildBoard({ ...display, now, claude: lists.claude.list, agy: lists.agy.list, codex: lists.codex.list,
+    codebuddy: lists.codebuddy.list, dsh: lists.dsh.list });
+  const detail = family === 'agy' ? <AgyCardBody a={lists.agy.list[0]} now={now} />
+    : family === 'codex' ? <CodexCardBody a={lists.codex.list[0]} now={now} />
+    : family === 'codebuddy' ? <CodeBuddyCardBody a={lists.codebuddy.list[0]} now={now} />
+    : family === 'dsh' ? <DshCardBody a={lists.dsh.list[0]} now={now} />
+    : family === 'pi' ? <PiCardBody a={lists.pi.list[0]} />
+    : <ClaudeCardBody a={lists.claude.list[0]} quota={display.quotas[row.id]} balance={display.kiroBalances[row.id]} now={now} />;
+  const host = document.createElement('div');
+  const root = createRoot(host);
+  try {
+    act(() => root.render(<>
+      <UsageMeter usageSnapshot={snapshotUsageForMeter(row, now)} running={false} load={async () => null} />
+      <QuotaBoard groups={groups} loading={false} updatedAt={now} now={now} card={() => ({})} onRefresh={() => {}} empty={null} footer={null} />
+      <CardQuota.Provider value={q}>{detail}</CardQuota.Provider>
+      <AccountAvailRow label="测试" avail={accountAvail({ quota: displayWindows(q) }, now)} />
+    </>));
+    if (family === 'pi' || family === 'dsh') {
+      expect(host.querySelector('.cz-usage__btn,.cz-avail__win,.cz-acctq__line,[role=progressbar]')).toBeNull();
+      if (family === 'dsh') {
+        expect(host.querySelector('.cz-qb-pct[data-tone=danger]')?.textContent).toBe(host.querySelector('.cz-acctq-bal.is-critical .cz-acctq-bal__amt')?.textContent);
+        expect(host.querySelector('.cz-acctq-bal.is-critical')).not.toBeNull();
+      } else expect(host.querySelector('.cz-qb-row')).toBeNull();
+      return;
+    }
+    expect(host.querySelector(`.cz-usage__btn.is-${severity}`)?.getAttribute('title')).toContain('42%');
+    const tone = { critical: 'danger', warning: 'warn', normal: 'ok' }[severity];
+    expect(host.querySelector(`.cz-qb-pct[data-tone=${tone}]`)?.textContent).toContain('58%');
+    expect(host.querySelector(`.cz-acctq__line.is-${severity} [role=progressbar]`)?.getAttribute('aria-valuenow')).toBe('58');
+    const win = host.querySelector('.cz-avail__win');
+    expect(win?.textContent).toContain('58%');
+    expect(win?.classList.contains('is-out')).toBe(severity === 'critical');
+    expect(win?.classList.contains('is-low')).toBe(severity === 'warning');
+  } finally { act(() => root.unmount()); }
 });
 
 const credits: CodeBuddyCredits = {

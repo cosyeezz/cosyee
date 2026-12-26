@@ -1101,6 +1101,7 @@ describe('管理账号面板', () => {
     act(() => accountStore.apply({ baseRevision: snap.revision, revision: snap.revision + 1, removals: [],
       families: { codebuddy: { ...snap.families.codebuddy, installed: true } },
       upserts: [{ family: 'codebuddy', id: 'cb', label: common.label, login: snap.rows[0].login, plan: null,
+        unifiedQuota: { family: 'codebuddy', windows: [], sampledAt: null, unavailableReason: 'no_data' },
         active: false, isDefault: false, disabled: false, delegateDefault: false, showInQuota: true, maxRuns: 12,
         displayGroupId: null, quota: empty, credits: empty }] }));
     for (const [group, tag] of [['Kiro', 'kiro'], ['API', 'cb'], ['CodeBuddy', ''], ['DeepSeek', ''], ['Pi', '']]) {
@@ -2116,6 +2117,7 @@ describe('账号悬浮详情卡', () => {
     const now = Date.now();
     const observed = now - 3600_000;
     const cb = { family: 'codebuddy' as const, id: 'cb', label: '观测账号', isDefault: false, active: false,
+      unifiedQuota: { family: 'codebuddy' as const, windows: [], sampledAt: null, unavailableReason: 'no_data' as const },
       login: first.login, plan: null, disabled: false, delegateDefault: false, showInQuota: true, maxRuns: 12, displayGroupId: null,
       quota: { status: 'expired' as const, checkedAt: observed, fetchedAt: observed,
         value: [{ model: 'demo', percent: 23, at: observed, resetAt: null }] },

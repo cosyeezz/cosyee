@@ -84,7 +84,7 @@ type NativeEngine = Exclude<EngineId, 'claude' | 'kirocli'>;
 
 const orNull = (windows: QuotaWindow[]) => (windows.length ? windows : null);
 
-function selectable(q: NonNullable<AccountSnapshot['rows'][number]['unifiedQuota']>) {
+function selectable(q: AccountSnapshot['rows'][number]['unifiedQuota']) {
   const ws = displayWindows(q);
   if (!q.windows.some(w => w.kind === 'credit')) return orNull(ws);
   const brief = ws.find(w => w.key.startsWith('cr:') && w.label === '今日') ?? ws.find(w => w.key === 'cr:total');
@@ -109,7 +109,7 @@ function engineList<K extends NativeEngine>(
   const quotas: NonNullable<EngineAccountList['quotas']> = Object.create(null);
   for (const row of snapshot.rows) {
     if (row.family !== engine) continue;
-    quotas[row.id] = row.unifiedQuota ? selectable(row.unifiedQuota) : null;
+    quotas[row.id] = selectable(row.unifiedQuota);
     if (row.login.status === 'unknown') unknownLogin.add(row.id);
     if (!row.disabled && row.login.status === 'loggedIn') {
       modelKeys.set(row.id, JSON.stringify([row.login.lastLoginAt, row.family === 'pi' ? [row.provider, versions?.get(row.id)] : null]));
@@ -128,7 +128,7 @@ function engineList<K extends NativeEngine>(
 
 function claudeList(snapshot: AccountSnapshot, lists: Lists): EngineAccountList {
   const quotas: NonNullable<EngineAccountList['quotas']> = Object.create(null);
-  const unified = new Map(snapshot.rows.flatMap(r => 'credits' in r && r.unifiedQuota ? [[r.id, r.unifiedQuota] as const] : []));
+  const unified = new Map(snapshot.rows.flatMap(r => 'credits' in r ? [[r.id, r.unifiedQuota] as const] : []));
   const unknownLogin = new Set<string>();
   for (const row of snapshot.rows) {
     if (row.family !== 'claude') continue;
@@ -137,7 +137,7 @@ function claudeList(snapshot: AccountSnapshot, lists: Lists): EngineAccountList 
     if (row.codebuddy) {
       const q = unified.get(row.codebuddy.accountId);
       quotas[row.id] = q ? selectable(q) : null;
-    } else if (row.unifiedQuota && row.quota.status === 'ok') {
+    } else if (row.quota.status === 'ok') {
       quotas[row.id] = row.unifiedQuota.family === row.family && !row.unifiedQuota.windows.length
         ? meterInfo(row.unifiedQuota) : selectable(row.unifiedQuota);
     }
@@ -158,7 +158,7 @@ function kiroList(snapshot: AccountSnapshot): EngineAccountList {
   const list = rows.map(({ row, kiro }) => {
     if (kiro.kirocli === undefined) unknownLogin.add(row.id);
     if (!row.disabled && kiro.kirocli) modelKeys.set(row.id, JSON.stringify([row.login.lastLoginAt]));
-    quotas[row.id] = row.quota.status === 'ok' && row.unifiedQuota ? selectable(row.unifiedQuota) : null;
+    quotas[row.id] = row.quota.status === 'ok' ? selectable(row.unifiedQuota) : null;
     return {
       id: row.id, label: row.label, name: row.label || kiro.email || row.name || row.id, plan: row.plan,
       active: row === active?.row, disabled: row.disabled, loggedIn: kiro.kirocli === true, isDefault: false,

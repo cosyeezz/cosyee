@@ -74,6 +74,7 @@ describe('主会话轮末额度', () => {
   const info = (percent: number): UsageInfo => ({ at, limits: [{ kind: 'session', severity: 'normal', percent, resetsAt }] });
   const common = {
     id: 'default', label: '', plan: null, active: true, isDefault: true, disabled: false, delegateDefault: false,
+    unifiedQuota: { family: 'claude' as const, windows: [], sampledAt: null, unavailableReason: 'no_data' as const },
     showInQuota: true, maxRuns: 12, displayGroupId: null,
     login: { status: 'loggedIn' as const, checkedAt: at, expiresAt: null, lastLoginAt: at },
   };

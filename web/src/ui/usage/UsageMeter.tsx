@@ -57,7 +57,7 @@ export function usageForMeter(info: UsageInfo, now?: number): UsageInfo {
 }
 
 export function snapshotUsageForMeter(row: AccountRow, now: number): UsageInfo | null {
-  if (row.quota.status !== 'ok' || !row.unifiedQuota) return null;
+  if (row.quota.status !== 'ok') return null;
   return usageForMeter(meterInfo(row.unifiedQuota), now);
 }
 
@@ -140,7 +140,7 @@ export function UsageMeter({ load, running, usageTarget = load, usageSnapshot }:
     <div className="cz-usage" ref={boxRef}>
       <button
         type="button"
-        className={`cz-usage__btn is-${quotaSeverity(worst?.percent, worst?.severity)}${open ? ' is-open' : ''}`}
+        className={`cz-usage__btn is-${subscribed ? worst?.severity ?? 'normal' : quotaSeverity(worst?.percent, worst?.severity)}${open ? ' is-open' : ''}`}
         title={worst ? `订阅额度：${limitTitle(worst)}已使用 ${pct}%` : '订阅额度'}
         aria-haspopup="dialog"
         aria-expanded={open}

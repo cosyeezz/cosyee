@@ -12,6 +12,7 @@ afterEach(() => { act(() => root?.unmount()); root = null; });
 
 const common = (id: string) => ({
   id, label: '', plan: null, active: false, isDefault: false, disabled: false, delegateDefault: false,
+  unifiedQuota: { family: 'claude' as const, windows: [], sampledAt: null, unavailableReason: 'no_data' as const },
   showInQuota: true, maxRuns: 12, displayGroupId: null,
   login: { status: 'loggedIn' as const, checkedAt: null, expiresAt: null, lastLoginAt: null },
 });

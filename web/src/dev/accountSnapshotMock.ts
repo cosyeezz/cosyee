@@ -30,6 +30,7 @@ const matches = (a: AccountKey, b: AccountKey) => a.family === b.family && a.id 
 function common(id: string, label: string, at: number) {
   return {
     id, label, plan: null, active: false, isDefault: id === 'default', disabled: false, delegateDefault: false,
+    unifiedQuota: { family: 'claude' as const, windows: [], sampledAt: null, unavailableReason: 'no_data' as const },
     running: 0, showInQuota: true, maxRuns: DEFAULT_DELEGATE_MAX_RUNS, displayGroupId: null,
     login: { status: 'loggedIn' as const, checkedAt: at, lastLoginAt: at - 3 * D, expiresAt: null },
   };

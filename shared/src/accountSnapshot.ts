@@ -63,8 +63,7 @@ type ClaudeRow = Pick<AccountEntry, 'name' | 'subscribedAt' | 'apiTag'> & {
 /** 一次 upsert 替换一整行。active、delegateDefault 是当前生效值，isDefault 仅指本机默认账号。
  * disabled 仍留在管理面板，不进入候选；showInQuota 是展示偏好，不覆盖停用状态。 */
 export type AccountRow = AccountKey & {
-  /** 服务端投影必填；历史帧可能没有该字段。 */
-  unifiedQuota?: import('./quota.ts').UnifiedQuotaSnapshot;
+  unifiedQuota: import('./quota.ts').UnifiedQuotaSnapshot;
   label: string;
   plan: string | null;
   login: AccountLoginState;

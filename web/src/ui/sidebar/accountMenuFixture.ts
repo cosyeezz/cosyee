@@ -30,6 +30,7 @@ function seed(routes: Routes, revision: number): AccountSnapshot {
   }) {
     const status: AccountRow['login']['status'] = a.loggedIn === null ? 'unknown' : a.loggedIn ? 'loggedIn' : 'loggedOut';
     return { id: a.id, label: a.label, plan: a.plan, active: a.active, isDefault: !!a.isDefault, running: a.running ?? 0,
+      unifiedQuota: { family: 'claude' as const, windows: [], sampledAt: null, unavailableReason: 'no_data' as const },
       disabled: !!a.disabled, delegateDefault: !!a.delegateDefault, showInQuota: a.showInQuota !== false, maxRuns: a.maxRuns ?? 12,
       displayGroupId: null, login: { status, lastLoginAt: null, checkedAt: null, expiresAt: a.loginExpiresAt ?? null } };
   }

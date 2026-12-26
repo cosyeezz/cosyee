@@ -142,6 +142,7 @@ it('引擎目录兼容无参及旧双参，指定引擎只发一个参数，空�
 it('主窗口初始化不探测同名账号；展开主会话模型菜单只请求当前 Codex，关闭和重开复用', async () => {
   const row = {
     id: 'default', label: '', plan: null, active: true, isDefault: true, disabled: false, delegateDefault: false,
+    unifiedQuota: { family: 'claude' as const, windows: Array.of<never>(), sampledAt: null, unavailableReason: 'no_data' as const },
     showInQuota: true, maxRuns: 12, displayGroupId: null,
     login: { status: 'loggedIn', checkedAt: 1, expiresAt: null, lastLoginAt: 1 },
     quota: { status: 'unavailable', checkedAt: null, fetchedAt: null, value: null },

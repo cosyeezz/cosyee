@@ -35,6 +35,7 @@ export interface BoardRow {
   plan?: string | null;
   /** 剩余百分比；null = 还在读 */
   left: number | null;
+  severity?: BoardLine['severity'];
   /** 查询失败 / 没有额度信息 */
   fail?: boolean;
   /** 已采样但没有可计算的额度窗口，不是失败或读取中。 */
@@ -63,10 +64,11 @@ export interface BoardGroup {
 export const shortWin = shortQuotaWindowLabel;
 
 /** 窗口 → 行的额度部分；没有窗口算读取失败 */
-function fromWindows(ws: QuotaWindow[], now: number): Pick<BoardRow, 'left' | 'fail' | 'lines'> {
+function fromWindows(ws: QuotaWindow[], now: number): Pick<BoardRow, 'left' | 'fail' | 'lines' | 'severity'> {
   if (!ws.length) return { left: null, fail: true };
   const lines = ws.map((w): BoardLine => ({ key: w.key, severity: w.severity, label: shortWin(w.label), left: remainingOf(w), reset: windowReset(w, now) }));
-  return { left: Math.min(...lines.map((l) => l.left)), lines };
+  const { left, severity } = lines.reduce((a, b) => b.left < a.left ? b : a);
+  return { left, severity, lines };
 }
 
 /** 5h 在前、7d 在后，只留这两档（Claude 的模型专属周额度、Codex 其他时长的窗口不进看板） */
@@ -114,14 +116,11 @@ export function snapshotDisplay(rows?: readonly AccountRow[]) {
     sources.set(`${row.family}:${row.id}`, row);
     if (row.family !== 'claude') continue;
     const q = row.unifiedQuota;
-    if (q) {
-      if (q.detail?.kind === 'kiro') kiroBalances[row.id] = { status: 'ok', info: q.detail.balance };
-      else if (row.kiro) {
-        if (row.quota.status === 'failed') kiroBalances[row.id] = { status: 'fail' };
-      } else quotas[row.id] = q.sampledAt != null ? { status: 'ok', info: meterInfo(q) }
-        : { status: row.quota.status === 'failed' ? 'fail' : 'none' };
-      continue;
-    }
+    if (q.detail?.kind === 'kiro') kiroBalances[row.id] = { status: 'ok', info: q.detail.balance };
+    else if (row.kiro) {
+      if (row.quota.status === 'failed') kiroBalances[row.id] = { status: 'fail' };
+    } else quotas[row.id] = q.sampledAt != null ? { status: 'ok', info: meterInfo(q) }
+      : { status: row.quota.status === 'failed' ? 'fail' : 'none' };
   }
   return { sources, quotas, kiroBalances };
 }
