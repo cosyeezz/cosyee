@@ -567,8 +567,8 @@ export interface ResourceRequest {
   policy?: ResourcePolicy;
   systemPrompt?: string;
   kind: SessionKind;
-  /** 会话属性；非禁区调用方均应显式传入，暂留可选以兼容 delegate/texts.test.ts 和 systemPrompt/*.test.ts 三个禁区测试文件。 */
-  spec?: SessionSpec;
+  /** 会话属性；必填，资源层只读它。 */
+  spec: SessionSpec;
   /** 权限模式：资源层按它（例如 plan）裁剪工具 */
   permissionMode?: PermissionMode;
   unattended: boolean;

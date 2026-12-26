@@ -4,7 +4,6 @@ import {
   type EngineToolInfo, type ToolPolicy,
 } from '@cosyee/shared';
 import type { CosyeeToolSpec, DriverInventory, ResourceRequest } from '../contract.js';
-import { buildSessionSpec } from '../spec.js';
 import { buildToolCatalog, hostBridgeTools, staticEngineTools } from '../kit/catalog.js';
 import { SEARCH_TOOL_SPEC } from '../../toolResults/recall.js';
 import { toolAllowed, toolCategory } from './tools.js';
@@ -54,18 +53,7 @@ function legacyEngine(type: string) {
 
 export function defaultCosyeeTools(r: ResourceRequest): CosyeeToolSpec[] {
   // 按属性决定是否带宿主自带工具。Claude 已有原生 Skill、提问和计划工具，Agy 自带提问。
-  const spec = r.spec ?? buildSessionSpec({
-    engine: r.type,
-    mode: r.kind,
-    sessionId: r.sessionId ?? '',
-    cwd: r.cwd,
-    account: { type: r.type, machine: 'local', accountId: r.accountId },
-    ephemeral: r.ephemeral,
-    unattended: r.unattended,
-    toolPolicy: r.policy?.tools,
-    tuning: r.policy?.tuning,
-  });
-  if (!spec.policy.hostTools) return [];
+  if (!r.spec.policy.hostTools) return [];
   const engine = legacyEngine(r.type) ?? 'pi';
   const tools = hostBridgeTools(engine, { vaultEnabled: false })
     .filter(id => r.type !== 'claude' || id.startsWith('mcp__'));

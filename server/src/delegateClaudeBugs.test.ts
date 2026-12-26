@@ -19,6 +19,7 @@ import { definitions } from './engine/host/appResources.js';
 import type { DelegateIdRecord, PersistedJobs } from './delegate/record.js';
 import { startServer } from './server.js';
 import { testDual } from './engine/testing/testDual.js';
+import { testResourceRequest } from './engine/testing/specFixture.js';
 
 const noGit = async () => {
   throw new Error('no git');
@@ -793,7 +794,7 @@ setInterval(() => {}, 1000);
     const ws = fs.mkdtempSync(path.join(tmp, 'mcp-refresh-'));
     const agentsDir = path.join(ws, '.claude', 'agents');
     let disabled: string[] = [];
-    const req: ResourceRequest = {
+    const req: ResourceRequest = testResourceRequest({
       type: 'claude',
       accountId: 'a',
       sessionId: 's',
@@ -801,7 +802,7 @@ setInterval(() => {}, 1000);
       kind: 'chat',
       ephemeral: false,
       unattended: false,
-    };
+    });
     const delegateAgentDesc = () => {
       const list = definitions(
         {

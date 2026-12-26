@@ -93,8 +93,7 @@ export class AccountSites {
     return (await this.o.accounts.listAsync()).list.filter(a => !a.kiro?.vm).map(a => this.info(a));
   }
 
-  async defaultAccount(preferDelegate?: boolean | 'main' | 'delegate') {
-    const delegate = typeof preferDelegate === 'boolean' ? preferDelegate : Boolean(preferDelegate && preferDelegate !== 'main');
+  async defaultAccount(delegate = false) {
     const preferred = delegate ? this.o.accounts.subagentClaudeId() : this.o.accounts.activeId();
     // 虚拟机模式下无可用独立账号时 activeId/subagentClaudeId 返回空串，不得再落回 default 或本机账号。
     if (!preferred) return null;

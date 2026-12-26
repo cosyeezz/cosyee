@@ -1,6 +1,5 @@
 import { isLockedTool, type AccountRef, type DelegateTuningPolicy, type EngineContent, type EngineQueueItem, type ResourcePolicy, type ToolCategory } from '@cosyee/shared';
 import { EngineFault, fault, type EngineSession, type ResourceRequest, type ResourceResolver } from '../contract.js';
-import { buildSessionSpec } from '../spec.js';
 import { blockEditForReadOnly, toolAllowed, type EffectiveToolPolicy } from '../resources/tools.js';
 export { blockEditForReadOnly };
 
@@ -60,20 +59,9 @@ export function mergePolicy(base?: ResourcePolicy, patch?: ResourcePolicy): Reso
 }
 
 export async function resolveResources(resolver: ResourceResolver, request: ResourceRequest) {
-  const spec = request.spec ?? buildSessionSpec({
-    engine: request.type,
-    mode: request.kind,
-    sessionId: request.sessionId ?? '',
-    cwd: request.cwd,
-    account: { type: request.type, machine: 'local', accountId: request.accountId },
-    ephemeral: request.ephemeral,
-    unattended: request.unattended,
-    toolPolicy: request.policy?.tools,
-    tuning: request.policy?.tuning,
-  });
+  const { spec } = request;
   const effective: ResourceRequest = {
     ...request,
-    spec,
     unattended: !spec.policy.interactive,
     ephemeral: spec.persistence === 'ephemeral',
   };

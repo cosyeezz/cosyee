@@ -152,7 +152,8 @@ export class PiSession extends Session {
     }
     const exclude = Object.keys(native).filter(n => !this.permitted(n));
     if (exclude.length) args.push('--exclude-tools', exclude.join(','));
-    const bootNative = this.sessionSpec.launch.nativeToolSet ?? 'main';
+    const bootNative = this.sessionSpec.launch.nativeToolSet;
+    if (!bootNative) throw fault('INTERNAL', 'Pi 会话属性缺少自带工具组');
     const active = (bootNative === 'task' ? ['read', 'grep', 'find', 'ls', 'bash', 'edit', 'write', 'powershell'] :
       bootNative === 'none' ? [] : ['read', 'bash', 'edit', 'write']).filter(n => this.permitted(n));
     if (s.resources.tools.only) for (const n of s.resources.tools.only) {

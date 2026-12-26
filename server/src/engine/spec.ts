@@ -352,14 +352,6 @@ export interface SessionSpecInput {
   tuning?: DelegateTuningPolicy;
 }
 
-const UNKNOWN_MODE_PROFILE: EngineModeProfile = {
-  ...BASE_MODE_PROFILES.oneshot,
-  persistence: 'durable',
-  textOnly: false,
-  pool: 'main',
-  accounting: 'skip',
-};
-
 const testEngineProfiles = new Map<string, typeof BASE_MODE_PROFILES>();
 
 /** 仅供测试夹具为假引擎（如 scripted）登记基础映射表；生产代码禁止调用。 */
@@ -371,7 +363,7 @@ export function registerTestEngineProfile(engine: string): void {
 
 /**
  * 唯一的「会话模式 → SessionSpec」纯映射函数。
- * 宿主入口、重启恢复与兼容兜底均通过此函数构造属性，不在运行层和适配器散落 kind 判断。
+ * 宿主入口与重启恢复均通过此函数构造属性，不在运行层和适配器散落 kind 判断。
  */
 export function buildSessionSpec(input: SessionSpecInput): SessionSpec {
   const table = Object.hasOwn(ENGINE_SPEC_PROFILES, input.engine)
@@ -380,7 +372,10 @@ export function buildSessionSpec(input: SessionSpecInput): SessionSpec {
   if (!table) {
     throw fault('UNSUPPORTED', `未知引擎类型: ${input.engine}`);
   }
-  const profile = table[input.mode] ?? UNKNOWN_MODE_PROFILE;
+  if (!Object.hasOwn(table, input.mode)) {
+    throw fault('UNSUPPORTED', `未知会话模式: ${input.mode}`);
+  }
+  const profile = table[input.mode];
   const interactive = input.unattended === undefined ? profile.interactive : !input.unattended;
   const persistence: SessionSpec['persistence'] = input.ephemeral === true
     ? 'ephemeral'

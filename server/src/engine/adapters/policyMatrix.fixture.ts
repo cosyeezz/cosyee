@@ -23,7 +23,7 @@ import type {
   ResolvedResources,
 } from '../contract.js';
 import { toolAllowed } from '../resources/tools.js';
-import { testDriverStart, type LegacyDriverStartInput } from '../testing/specFixture.js';
+import { testDriverStart, type LegacyDriverStartInput, testResourceRequest } from '../testing/specFixture.js';
 import { createResourceResolver } from '../resources/application.js';
 import { appResources } from '../host/appResources.js';
 import { createAppTools, type AppToolContext } from '../host/appTools.js';
@@ -317,7 +317,7 @@ export async function withHostSession<T>(
         ...(opts.readOnly ? { readOnly: true } : {}),
         ...(opts.tuning ? { tuning: opts.tuning } : {}),
       };
-    const resolved = await resolveResources(tools.resources, {
+    const resolved = await resolveResources(tools.resources, testResourceRequest({
       type,
       accountId,
       ...(kind === 'chat' ? { sessionId } : {}),
@@ -327,7 +327,7 @@ export async function withHostSession<T>(
       unattended,
       ...(opts.permissionMode ? { permissionMode: opts.permissionMode } : {}),
       ...(policy ? { policy } : {}),
-    });
+    }));
     return await fn({
       sessionId,
       ...resolved,
@@ -407,7 +407,7 @@ export async function resolveWithEditBridge(
   const policy = kind === 'delegate'
     ? buildDelegatePolicy(type, { readOnly: opts.readOnly })
     : (opts.readOnly ? { readOnly: true } : {});
-  return resolveResources(resolver, {
+  return resolveResources(resolver, testResourceRequest({
     type,
     accountId,
     ...(kind === 'chat' ? { sessionId } : {}),
@@ -416,7 +416,7 @@ export async function resolveWithEditBridge(
     ephemeral: false,
     unattended: kind === 'delegate',
     ...(policy ? { policy } : {}),
-  });
+  }));
 }
 
 export function probesFromCosyeeTools(tools: readonly CosyeeToolSpec[]): ToolProbe[] {

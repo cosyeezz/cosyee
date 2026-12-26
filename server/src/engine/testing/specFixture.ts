@@ -50,9 +50,8 @@ export type LegacyResourceRequestInput = Omit<ResourceRequest, 'spec'> & {
   spec?: SessionSpec;
 };
 
-/** 测试专用：给旧式 ResourceRequest 补全必填的 SessionSpec。 */
+/** 测试专用：按请求字段生成 SessionSpec；总是重算，展开已有请求再改字段时不会带着旧属性。 */
 export function testResourceRequest(input: LegacyResourceRequestInput): ResourceRequest {
-  if (input.spec) return { ...input, spec: input.spec };
   const engine = input.type as EngineType;
   const spec = buildSessionSpec({
     engine,

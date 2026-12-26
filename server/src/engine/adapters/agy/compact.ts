@@ -39,7 +39,7 @@ function minimalSpec(spec: DriverStart, overrides: Partial<DriverStart> = {}): D
     mode: 'oneshot',
     sessionId: next.sessionId,
     cwd: next.cwd,
-    account: { type: 'agy', machine: 'local', accountId: next.account.accountId },
+    account: spec.spec.account,
     unattended: true,
     ephemeral: true,
   });

@@ -17,12 +17,13 @@ import {
   activeOverlapBases,
   resolveSkillMode,
 } from './skillMode.js';
+import { testResourceRequest } from '../engine/testing/specFixture.js';
 
 const toLegacy = (m: CapabilityMode): SkillMode =>
   m === 'resident' ? 'on' : m === 'disabled' ? 'off' : 'user-invocable-only';
 
 function makeRequest(engine: ResourceRequest['type'], overrides?: Record<string, SkillMode>, ephemeral = false): ResourceRequest {
-  return {
+  return testResourceRequest({
     type: engine,
     accountId: 'acc-1',
     sessionId: 'sess-1',
@@ -31,7 +32,7 @@ function makeRequest(engine: ResourceRequest['type'], overrides?: Record<string,
     ephemeral,
     unattended: false,
     ...(overrides ? { policy: { skills: overrides } } : {}),
-  };
+  });
 }
 
 describe('skillMode 唯一规则与三方对照', () => {

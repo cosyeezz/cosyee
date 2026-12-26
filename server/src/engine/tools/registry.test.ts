@@ -30,6 +30,7 @@ import {
   SUBAGENT_GUARDED_MAIN_TOOLS,
   selectByRegistry,
 } from './registry.js';
+import { testResourceRequest } from '../testing/specFixture.js';
 
 describe('宿主工具唯一登记表（registry.ts）与派生一致性', () => {
   it('hostBridgeTools 顺序、成员与说明逐字节锁定（进提示缓存）', () => {
@@ -187,7 +188,7 @@ describe('宿主工具唯一登记表（registry.ts）与派生一致性', () =>
     expect([...COSYEE_DEFS.keys()]).toEqual(PREVIEW_MAIN_HOST_TOOLS.map((t) => t.name));
 
     // 4. appResources.ts definitions() 全开关启用时的工具名单与顺序由登记表决定
-    const req: ResourceRequest = {
+    const req: ResourceRequest = testResourceRequest({
       type: 'codex',
       accountId: 'acc-1',
       sessionId: 'sess-1',
@@ -195,7 +196,7 @@ describe('宿主工具唯一登记表（registry.ts）与派生一致性', () =>
       kind: 'chat',
       ephemeral: false,
       unattended: false,
-    };
+    });
     const allDefs = definitions(
       {
         engine: 'codex',

@@ -11,7 +11,7 @@ import type {
   CosyeeToolSpec, DriverContext, DriverEvent, DriverMessage, DriverStart, HostServices,
 } from '../contract.js';
 import { createDecisionHost } from '../host/decisions.js';
-import { testSessionSpec } from '../testing/specFixture.js';
+import { testSessionSpec, testResourceRequest } from '../testing/specFixture.js';
 import { createCosyeeMcp } from './mcp.js';
 
 const emptyResources: DriverStart['resources'] = {
@@ -113,7 +113,7 @@ describe('Claude 适配器的真实子代理标记仍能拒绝主会话专用工
       init: { cwd: root, sessionId, isNew: true, account: { id: 'one', dir: root }, decisions,
         config: { model: 'fake', effort: 'medium', permissionMode: 'plan' },
         hooks: { onEvent: vi.fn(), onSettings: vi.fn(), onStatus: vi.fn(), onTurnEnd: vi.fn(), onExit: vi.fn(), onDecisions: vi.fn() } } });
-    const resolved = await resources.resolve({ type: 'claude', accountId: 'one', cwd: root, sessionId, kind: 'chat', ephemeral: false, unattended: false });
+    const resolved = await resources.resolve(testResourceRequest({ type: 'claude', accountId: 'one', cwd: root, sessionId, kind: 'chat', ephemeral: false, unattended: false }));
     const cli = new FakeClaude(root);
     const ctx: DriverContext = {
       machine: 'local', platform: process.platform, workDir: root,

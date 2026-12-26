@@ -2492,7 +2492,7 @@ export class Session implements EngineSession {
         this.saveConfiguration(this.record, saved => { saved.parent = target; });
         this.record.parent = target;
         this.launchParent = undefined;
-    this.refreshSpec();
+        this.refreshSpec();
         this.changed();
         return true;
       } catch {

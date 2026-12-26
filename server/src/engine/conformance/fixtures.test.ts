@@ -2,12 +2,13 @@ import { describe, expect, it } from 'vitest';
 import type { ResourceRequest, ResourceResolver } from '../contract.js';
 import { resolveResources } from '../runtime/common.js';
 import { createTestResources } from '../runtime/testing.js';
+import { testResourceRequest } from '../testing/specFixture.js';
 
 function request(overrides: Partial<ResourceRequest> = {}): ResourceRequest {
-  return {
+  return testResourceRequest({
     type: 'scripted', accountId: 'a', cwd: '/tmp', kind: 'chat',
     unattended: false, ephemeral: false, ...overrides,
-  };
+  });
 }
 
 const seen = {

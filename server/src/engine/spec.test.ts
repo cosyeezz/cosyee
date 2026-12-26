@@ -26,6 +26,13 @@ describe('SessionSpec mapping (7 engines × 4 modes)', () => {
     }
   });
 
+  it('未知引擎和未知会话模式直接报错，不按别的模式兜底', () => {
+    expect(() => makeSpec('nope' as EngineType, 'chat')).toThrow('未知引擎类型');
+    for (const mode of ['main', 'toString', '']) {
+      expect(() => makeSpec('claude', mode as SessionKind)).toThrow('未知会话模式');
+    }
+  });
+
   it('maps core mode attributes identically across all 7 engines', () => {
     for (const engine of ENGINES) {
       const chat = makeSpec(engine, 'chat');

@@ -6,7 +6,7 @@ import type {
 import type {
   CosyeeToolSpec, EngineAdapter, ResolvedSkill, ResourceRequest, ResourceResolver,
 } from '../contract.js';
-import { buildSessionSpec, registerTestEngineProfile } from '../spec.js';
+import { registerTestEngineProfile } from '../spec.js';
 import { allowed, blockEditForReadOnly, mergePolicy } from './common.js';
 import { RuntimeRegistry, type RegistryOptions } from './index.js';
 
@@ -49,17 +49,7 @@ export function createTestResources(o: HostTestOptions = {}): ResourceResolver {
       const listed = list(r);
       const resolved = listed.flatMap((s, i) => s.mode === 'off' ? [] : [{ ...skills[i], mode: s.mode }]);
       const disabledSkills = listed.flatMap((s) => s.mode === 'off' ? [{ id: s.id, name: s.name }] : []);
-      const spec = r.spec ?? buildSessionSpec({
-        engine: r.type,
-        mode: r.kind,
-        sessionId: r.sessionId ?? '',
-        cwd: r.cwd,
-        account: { type: r.type, machine: 'local', accountId: r.accountId },
-        ephemeral: r.ephemeral,
-        unattended: r.unattended,
-        toolPolicy: r.policy?.tools,
-        tuning: r.policy?.tuning,
-      });
+      const { spec } = r;
       const readOnlyBlocked = blockEditForReadOnly(p.readOnly, spec);
       const cosyeeTools = (o.cosyeeTools ?? []).filter((t) => !readOnlyBlocked || t.category !== 'edit');
       const resources = {

@@ -4,7 +4,7 @@ import { join } from 'node:path';
 import { describe, expect, it, vi } from 'vitest';
 import type { CapabilityMode, SkillMode } from '@cosyee/shared';
 import { fault, type ResourceRequest } from '../engine/contract.js';
-import { testDriverStart } from '../engine/testing/specFixture.js';
+import { testDriverStart, testResourceRequest } from '../engine/testing/specFixture.js';
 import { policy, sdkRequest } from '../engine/adapters/claude/resources.js';
 import { createAppTools, type AppToolContext } from '../engine/host/appTools.js';
 import { CapabilityService } from './service.js';
@@ -40,7 +40,7 @@ async function fixture(engine: 'codex' | 'claude', before?: SkillMode, intent?: 
     hooks:{onEvent:vi.fn(),onSettings:vi.fn(),onStatus:vi.fn(),onTurnEnd:vi.fn(),onExit:vi.fn()},
     sessionSend:send,capabilities:session,flagSettings:()=>({skillOverrides:modes}),
   }};
-  const request:ResourceRequest={type:engine,accountId:account,sessionId,cwd,kind:'chat',ephemeral:false,unattended:false};
+  const request:ResourceRequest=testResourceRequest({type:engine,accountId:account,sessionId,cwd,kind:'chat',ephemeral:false,unattended:false});
   const off=tools.register(context);
   const boot=await tools.resources.resolve(request);
   const row=(name:string)=>session.view().items.find(i=>i.name===name)!;

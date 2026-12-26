@@ -6,7 +6,7 @@ import path from 'node:path';
 import { PassThrough } from 'node:stream';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { fault, type DriverContext, type DriverEvent, type DriverSession, type DriverStart, type EngineAdapter, type ResourceRequest } from '../contract.js';
-import { testDriverStart, testSessionSpec } from '../testing/specFixture.js';
+import { testDriverStart, testSessionSpec, testResourceRequest } from '../testing/specFixture.js';
 import { agyAgentForSpec } from '../adapters/agy/agents.js';
 import { codeBuddyArgs } from '../adapters/codebuddy/protocol.js';
 import { CodexPool } from '../adapters/codex/pool.js';
@@ -49,7 +49,7 @@ const paths = { toGuest: (host: string) => '/shared/' + path.relative(root, host
 const resolver = () => createResourceResolver(() => ({ configDir: accountDir, pluginDir, definitions: [], prompt: () => '',
   policy: { skills: { 'cosyee:mine': 'on' } } }));
 const request = (o: Partial<ResourceRequest> = {}): ResourceRequest =>
-  ({ type: 'claude', accountId: 'a', cwd, kind: 'chat', unattended: false, ephemeral: false, paths, ...o });
+  (testResourceRequest({ type: 'claude', accountId: 'a', cwd, kind: 'chat', unattended: false, ephemeral: false, paths, ...o }));
 
 describe('虚拟机里的主会话资源', () => {
   it('Claude 能用内置 Skill，不带入本机账号和项目授权的 MCP', async () => {
