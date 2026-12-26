@@ -33,9 +33,6 @@ function nativeUserId(entry: unknown) {
 
 const REQUEST_SAVE_ERROR = '待答状态保存失败，请修复存储后再继续。';
 
-// 同进程另一个连接冷读到的占用也可能仍在驱动中。这里只否决处置，身份核验仍在库中完成。
-const activeAttempts = new Set<string>();
-
 function reservationError(cause: unknown, messageId: string) {
   return fault('INTERNAL', '消息投递预留失败，本次未发送，请从队列重试。', {
     cause, retryable: true, detail: { phase: 'delivery-reservation', sent: false, messageId },
@@ -463,7 +460,7 @@ export class Session implements EngineSession {
     // 只释放进程内占用，原输入、未决凭证和回合均留在库中，不合成回执或结束事件。
     const pending = this.pending;
     const claim = pending?.claim ?? this.failedStart?.claim;
-    if (claim) activeAttempts.delete(claim.attempt);
+    if (claim) this.finishClaim(claim);
     this.pending = undefined;
     this.failedStart = undefined;
     this.pendingExit = undefined;
@@ -625,9 +622,9 @@ export class Session implements EngineSession {
       && !this.failedStart && !this.busy && idle() && this.registry.isCurrent(this) && this.record === record
       && accountKey(record.account) === account && record.cwd === cwd
       && this.current.queue === queue && this.current.lastTurn === lastTurn;
-    const eligible = captured && !activeAttempts.has(captured.attempt) && current(before);
+    const eligible = captured && !this.registry.mailbox.isDelivering(captured.attempt) && current(before);
     const resolved = await this.serial(async () => {
-      if (!eligible || !captured || activeAttempts.has(captured.attempt) || this.unknown.get(messageId) !== captured
+      if (!eligible || !captured || this.registry.mailbox.isDelivering(captured.attempt) || this.unknown.get(messageId) !== captured
           || !sameDriver() || !current(before) || !['resend', 'discard', 'confirm'].includes(action)) return false;
       const { store, sessionId } = this;
       const { attempt } = captured;
@@ -847,7 +844,11 @@ export class Session implements EngineSession {
         this.saveDelivery(this.record, turnId, item, 'next', claim);
       }
     });
-    activeAttempts.delete(claim.attempt);
+    this.finishClaim(claim);
+  }
+
+  private finishClaim(claim: DeliveryClaim) {
+    this.registry.mailbox.finishAttempt(this.sessionId, claim.attempt);
   }
 
   private saveUnsavedSteers() {
@@ -868,7 +869,7 @@ export class Session implements EngineSession {
     this.pending = undefined;
     delivery.accepted = true;
     if (delivery.claim) {
-      activeAttempts.delete(delivery.claim.attempt);
+      this.finishClaim(delivery.claim);
       for (const id of delivery.claim.ids) this.unknown.delete(id);
     }
     if (delivery.batch) {
@@ -999,7 +1000,7 @@ export class Session implements EngineSession {
     }
     failed.settled = true;
     failed.unconfirmed = remaining;
-    activeAttempts.delete(claim.attempt);
+    this.finishClaim(claim);
     for (const id of claim.ids) this.unknown.delete(id);
   }
 
@@ -1035,12 +1036,12 @@ export class Session implements EngineSession {
     const queue = this.persistent && this.current.queue.map(item => {
       const pending = this.steering.get(item.messageId);
       if (!pending?.claim || pending.item !== item) return item;
-      activeAttempts.delete(pending.claim.attempt);
+      this.finishClaim(pending.claim);
       return this.projectUnknown(pending.claim.attempt, item);
     });
     if (queue) for (const pending of this.steering.values()) {
       if (!pending.steerOnly || !pending.claim) continue;
-      activeAttempts.delete(pending.claim.attempt);
+      this.finishClaim(pending.claim);
       queue.push(this.projectUnknown(pending.claim.attempt, pending.item));
     }
     this.steering.clear();
@@ -1180,7 +1181,7 @@ export class Session implements EngineSession {
       this.pending = undefined;
       if (!queued && !batch) this.queue([item, ...this.current.queue]);
     }
-    if (claim) activeAttempts.delete(claim.attempt);
+    if (claim) this.finishClaim(claim);
     if (this.failedStart) {
       // 先隔离旧代回调，再通知观察者。保留原 inflight，不用 closed 撤掉旧计划。
       this.releaseDriver();
@@ -1291,7 +1292,7 @@ export class Session implements EngineSession {
     leave(!!startup);
     startup?.attempt.cancel(fault('ENGINE_UNAVAILABLE', '引擎启动时退出'));
     if (this.persistent) {
-      for (const { claim } of this.unsavedSteers.values()) activeAttempts.delete(claim.attempt);
+      for (const { claim } of this.unsavedSteers.values()) this.finishClaim(claim);
       this.finishSteers();
     }
   }
@@ -1918,7 +1919,7 @@ export class Session implements EngineSession {
       interrupted: origin?.kind === 'interrupted' ? origin.turnId : undefined };
     if (reserved) {
       delivery.claim = reserved;
-      activeAttempts.add(reserved.attempt);
+      this.registry.mailbox.beginAttempt(reserved.attempt);
     } else if (this.persistent) {
       const { sessionId } = this;
       if (this.live !== live) throw fault('TRANSPORT_LOST', '引擎已退出');
@@ -1939,7 +1940,7 @@ export class Session implements EngineSession {
       }
       if (!claim) throw fault('CONFLICT', '消息已变更或正在投递');
       delivery.claim = claim;
-      activeAttempts.add(claim.attempt);
+      this.registry.mailbox.beginAttempt(claim.attempt);
     }
     this.pending = delivery;
     const unconfirmed = () => !delivery.accepted;
@@ -1980,7 +1981,7 @@ export class Session implements EngineSession {
             return true;
           });
           if (released) {
-            activeAttempts.delete(claim.attempt);
+            this.finishClaim(claim);
             this.pending = undefined;
           }
         }
@@ -2292,7 +2293,7 @@ export class Session implements EngineSession {
         }
         if (!reserved) throw fault('CONFLICT', '消息已变更或正在投递');
         claim = reserved;
-        activeAttempts.add(claim.attempt);
+        this.registry.mailbox.beginAttempt(claim.attempt);
       }
       const pending = { turnId, item, claim, consumed: false, steerOnly };
       this.steering.set(id, pending);
@@ -2331,7 +2332,7 @@ export class Session implements EngineSession {
       if (!this.store.receipts.release(claim)) throw fault('CONFLICT', '插话占用已变更');
       if (drop) this.store.reject(this.sessionId, id);
     });
-    activeAttempts.delete(claim.attempt);
+    this.finishClaim(claim);
     this.steering.delete(id);
     this.unknown.delete(id);
     const own = (q: EngineQueueItem) => q === item || q === held?.item;
@@ -2351,7 +2352,7 @@ export class Session implements EngineSession {
       released = this.store.receipts.release(claim);
       return released;
     } finally {
-      activeAttempts.delete(claim.attempt);
+      this.finishClaim(claim);
       if (!released) this.holdDelivery({ claim, item, turnId, queued: true, accepted: false });
     }
   }

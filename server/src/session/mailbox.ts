@@ -241,6 +241,7 @@ export class SessionMailbox extends DeliveryLane implements Mailbox {
   private readonly pumping = new Map<string, Promise<void>>();
   private readonly pumpAgain = new Set<string>();
   private readonly unsubEnv?: () => void;
+  private readonly awaitingStart = new Set<string>();
 
   constructor(deps: MailboxDeps) {
     super(deps.store, deps.env && (id => deps.env!.needsWait(id)));
@@ -463,7 +464,7 @@ export class SessionMailbox extends DeliveryLane implements Mailbox {
 
     for (const { attempt, item } of blocked) {
       blockedIds.add(item.messageId);
-      const delivering = this.activeDeliveries.has(attempt);
+      const delivering = this.isDelivering(attempt);
       out.push({
         id: item.messageId,
         text: extractText(item),
@@ -640,7 +641,7 @@ export class SessionMailbox extends DeliveryLane implements Mailbox {
    * 撤回、处置、解除暂扣、环境就绪、最后一个立即发送结束后共用的唤醒：队首现在能发就安排投递一次。
    * 状态读取抛错时照样安排，由投递循环重新判断；仍读不出则在队首留下可见原因，不会无理由停住。
    */
-  private wakeHead(sessionId: string): void {
+  wakeHead(sessionId: string): void {
     if (this.disposed || (this.urgentCount.get(sessionId) ?? 0) > 0) return;
     try {
       const head = this.store.pending(sessionId, true)[0];
@@ -656,6 +657,16 @@ export class SessionMailbox extends DeliveryLane implements Mailbox {
       this.logger.warn(`[mailbox] 唤醒前读取状态失败，改由投递循环重新判断 (${sessionId}):`, errorText(e));
     }
     this.schedulePump(sessionId);
+  }
+
+  /** 运行层提交开轮事务或失去驱动所有权后，才结束投递中的保护。 */
+  override finishAttempt(sessionId: string, attempt: string): void {
+    super.finishAttempt(sessionId, attempt);
+    if (!this.awaitingStart.delete(attempt)) return;
+    this.activeDeliveries.delete(attempt);
+    if (this.disposed) return;
+    this.onQueueChange?.(sessionId);
+    this.wakeHead(sessionId);
   }
 
   /** 对会话施加一种暂扣原因，并将所有未投递项标记为暂扣（可与其它原因叠加）。 */
@@ -751,7 +762,7 @@ export class SessionMailbox extends DeliveryLane implements Mailbox {
     if (!hit) {
       return { ok: false, code: 404, error: '找不到该未决投递记录' };
     }
-    if (this.activeDeliveries.has(hit.attempt)) {
+    if (this.isDelivering(hit.attempt)) {
       return { ok: false, code: 409, error: '正在投递，请稍后' };
     }
 
@@ -1186,7 +1197,9 @@ export class SessionMailbox extends DeliveryLane implements Mailbox {
     }
 
     if (outcome.status === 'awaiting') {
-      this.activeDeliveries.delete(claim.attempt);
+      // 驱动接收不等于开轮。同一进程仍可能补报，期间不能显示成未决供用户重投。
+      if (this.store.receipts.hasPending(sessionId, claim.attempt)) this.awaitingStart.add(claim.attempt);
+      else this.activeDeliveries.delete(claim.attempt);
       return 'confirmed';
     }
     if (outcome.status === 'confirmed') {

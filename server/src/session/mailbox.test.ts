@@ -80,6 +80,40 @@ afterEach(() => {
 });
 
 describe('SessionMailbox', () => {
+  it.each(['confirmed', 'lost'] as const)('驱动已接收、开轮回执迟到：其他连接也不能提前处置（%s）', async result => {
+    const file = path.join(createTempDir(), 'engine.db');
+    const store = openStore(file);
+    const sent: string[] = [];
+    let first!: Parameters<MailboxDeliveryPort['deliver']>[2];
+    const delivery: MailboxDeliveryPort = {
+      prepare: defaultPrepare(store),
+      async deliver(_sid, item, claim) {
+        sent.push(item.messageId);
+        if (item.messageId !== 'a') return { status: 'confirmed' };
+        first = claim;
+        box.beginAttempt(claim.attempt);
+        return { status: 'awaiting' };
+      },
+    };
+    const box = new SessionMailbox({ store, delivery });
+    const other = new SessionMailbox({ store: openStore(file), delivery });
+    for (const messageId of ['a', 'b']) await box.accept({ sessionId: 's', messageId, text: messageId, mode: 'later' });
+    await box.whenIdle('s');
+    try {
+      for (const reader of [box, other]) {
+        expect(reader.entries('s')[0]?.state).toBe('delivering');
+        expect(reader.queue('s').map(item => item.id)).toEqual(['b']);
+        expect(await reader.resolve('s', 'a', 'resend')).toMatchObject({ ok: false, code: 409 });
+      }
+      if (result === 'confirmed') expect(store.receipts.confirm(first, id => store.acknowledge('s', id))).toBe(true);
+    } finally {
+      box.finishAttempt('s', first.attempt);
+    }
+    await box.whenIdle('s');
+    expect(sent).toEqual(result === 'confirmed' ? ['a', 'b'] : ['a']);
+    if (result === 'lost') expect(other.entries('s')[0]?.state).toBe('unknown');
+  });
+
   it('先落库再启动：accept 返回前已写入真实引擎库 inputs，新会话无 sessions 行也可受理', async () => {
     const dir = createTempDir();
     const dbFile = path.join(dir, 'engine.db');

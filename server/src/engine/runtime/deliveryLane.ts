@@ -16,6 +16,15 @@ export class DeliveryLane {
 
   dispose() { this.disposed = true; }
 
+  // 同进程另一个连接冷读到的占用也可能仍在驱动中。这里只否决处置，身份核验仍在库中完成。
+  private static readonly liveAttempts = new Set<string>();
+
+  beginAttempt(attempt: string) { DeliveryLane.liveAttempts.add(attempt); }
+  isDelivering(attempt: string) { return this.activeDeliveries.has(attempt) || DeliveryLane.liveAttempts.has(attempt); }
+  finishAttempt(_sessionId: string, attempt: string): void {
+    DeliveryLane.liveAttempts.delete(attempt);
+  }
+
   protected liveEnvNeedsWait(id: string) { return this.wait?.(id) ?? false; }
 
   protected readonly afterSystem = new Map<string, () => void>();
