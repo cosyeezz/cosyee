@@ -953,7 +953,8 @@ rm -f -- "$1"`, 'stop', id, String(seconds)], { timeoutMs: 35_000 });
         await pending.promise.catch(() => {});
       }
       await endRun(currentRun);
-      await Promise.allSettled([...settlingProbes, ...settlingChecks]);
+      // 已经开始的停机还会发核实和关闭命令，等它做完才算收尾；失败由停机的调用方处理。
+      await Promise.allSettled([...settlingProbes, ...settlingChecks, stoppingOp]);
     },
     onState(cb) { listeners.add(cb); return () => listeners.delete(cb); },
   };
