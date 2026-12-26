@@ -15,7 +15,8 @@ import {
 import { BrandIcon } from '../icons/BrandIcon';
 import { Icon } from '../icons/Icon';
 import { Button } from '../kit';
-import { CliInstall, CLI_OF } from './CliInstall';
+import { CliInstall } from './CliInstall';
+import { DELEGATE_UI, KIND_UI } from './kindUi';
 import { KiroEngines } from './KiroEngines';
 import { AccountRow, type RemovalCheck, type RowMenuItem, type RowSummary } from '../sidebar/AccountManagerRow';
 import { UsageOverview, type UsageOverviewTarget } from '../ledger/UsageOverview';
@@ -41,7 +42,6 @@ import type { AccountDisplayMeta, ManageEnvironment, PageNotice, SnapshotState }
 
 /** 单行线路图里最多带几个走同一出口的账号 */
 const PEERS = 3;
-const delegateLabels: Partial<Record<DelegateAccountGroup, string>> = { kirocli: 'Kiro CLI 默认' };
 
 /** 本段无需参数界面即可直接执行的无参动作（按 AccountActionPayloadMap 契约判断，不按账号类型判断） */
 export type VoidAccountActionName = 'reset-probe' | 'service-status' | 'service-start' | 'service-stop';
@@ -58,14 +58,14 @@ function toRemovalCheck(check: AccountRemovalCheck | null, label: (id: string) =
   if (!check || !usage || typeof check.canRemove !== 'boolean' || !Array.isArray(check.reasons)
     || !Number.isSafeInteger(usage.running) || usage.running < 0 || !Number.isSafeInteger(usage.boundSessions) || usage.boundSessions < 0
     || typeof usage.isDefault !== 'boolean' || !Array.isArray(usage.delegateDefault)
-    || !usage.delegateDefault.every(g => g === 'kirocli' || KINDS.some(k => k.kind === g))
+    || !usage.delegateDefault.every(g => typeof g === 'string' && Object.hasOwn(DELEGATE_UI, g))
     || !check.reasons.every(r => typeof r === 'string' && r.trim())
     || (usage.isDefault && usage.nextDefault !== null && (typeof usage.nextDefault !== 'string' || !usage.nextDefault.trim()))) return null;
   const lines: string[] = [];
   if (check.usage.running > 0) lines.push(`${check.usage.running} 个会话正在使用这个账号`);
   if (check.usage.boundSessions > 0) lines.push(`${check.usage.boundSessions} 个历史会话绑定了这个账号`);
   if (usage.isDefault) lines.push(`它是当前默认账号，移除后${usage.nextDefault ? `改用「${label(usage.nextDefault)}」` : '没有可用账号'}`);
-  if (usage.delegateDefault.length) lines.push(`它是 ${usage.delegateDefault.map(g => g === 'kirocli' ? 'Kiro CLI' : kindTitle(g)).join('、')} 的委派默认`);
+  if (usage.delegateDefault.length) lines.push(`它是 ${usage.delegateDefault.map(g => DELEGATE_UI[g].title).join('、')} 的委派默认`);
   for (const r of check.reasons) {
     if (!lines.includes(r)) lines.push(r);
   }
@@ -250,6 +250,7 @@ export function AccountsPage({
 
   const list = accounts.filter((a) => a.kind === kind && !a.movedTo);
   const kindCap = capabilitiesMap[kind];
+  const ui = KIND_UI[kind];
   useEffect(() => {
     if (editing && (editing.kind !== kind || !list.some(a => a.id === editing.id))) setEditing(undefined);
     if (removingId && !list.some(a => a.id === removingId)) {
@@ -333,7 +334,6 @@ export function AccountsPage({
         || (row.running !== undefined && (!Number.isSafeInteger(row.running) || row.running < 0)) ? '无法确认账号状态'
       : locked ? '正在登录或换位置' : flowListError || !flowListReady ? '无法确认登录状态' : undefined;
     const edit = editing?.kind === kind && editing.id === account.id ? editing : undefined;
-    const subscription = account.kind === 'claude';
     const quotaWindows: QuotaWindow[] = showQuota
       ? (meta?.quotaWindows ?? []).map((w) => ({
         key: w.key,
@@ -351,7 +351,7 @@ export function AccountsPage({
         ? { kind: 'pct', left: remainingOf(tight), tone: windowTone(tight), reset: meta?.summary?.kind === 'pct' ? meta.summary.reset : undefined }
         : meta?.summary ?? { kind: 'none' };
     const summaryTone = summary.kind === 'pct' ? summary.tone : 'ok';
-    const credential = kind === 'kiro' && curRoute.place !== 'vm' && row?.family === 'claude' ? row.kiro?.credential : undefined;
+    const credential = ui.showHostCredential && curRoute.place !== 'vm' && row && 'kiro' in row ? row.kiro?.credential : undefined;
     const issue = credential === 'quota' ? '额度用完' : credential === 'disabled' ? '凭据已停用' : credential === 'missing' ? '凭据缺失' : null;
     const flag = meta?.flag
       ?? (issue ? { text: issue, tone: 'danger' as const } : undefined)
@@ -368,8 +368,8 @@ export function AccountsPage({
 
     const delegates: DelegateAccountGroup[] = [];
     if (account.loggedIn && !account.disabled) {
-      if (kind !== 'kiro' || curRoute.place !== 'vm') delegates.push(kind);
-      if (kind === 'kiro' && meta?.row && 'kiro' in meta.row && meta.row.kiro?.kirocli) delegates.push('kirocli');
+      if (!ui.hostOnlyDelegate || curRoute.place !== 'vm') delegates.push(kind);
+      if (ui.cliDelegate && row && 'kiro' in row && row.kiro?.kirocli) delegates.push(ui.cliDelegate);
     }
     const menu: RowMenuItem[] = [
       {
@@ -400,14 +400,14 @@ export function AccountsPage({
         : []),
       ...delegates.filter(group => !account.delegateDefaults.includes(group)).map(group => ({
         key: `delegate:${group}`,
-        label: delegateLabels[group] ? `设为 ${delegateLabels[group]}` : '设为委派默认',
+        label: DELEGATE_UI[group].badge ? `设为 ${DELEGATE_UI[group].badge}` : '设为委派默认',
         onSelect: () => onDelegate(group, account.id),
       })),
       {
         key: 'usage', label: '查看用量', title: `查看「${title}」用量`,
         onSelect: () => setUsage({ backend: account.family, account: account.id, accountName: title, plan: meta?.plan }),
       },
-      ...(subscription && account.capabilities.supportsRelogin && !reloginReason ? [{ key: 'renew', label: '续期', onSelect: () => onRelogin(account) }] : []),
+      ...(ui.showRenew && account.capabilities.supportsRelogin && !reloginReason ? [{ key: 'renew', label: '续期', onSelect: () => onRelogin(account) }] : []),
       ...(canRename ? [{ key: 'rename', label: '改名', opensInlineEditor: true,
         onSelect: () => setEditing({ kind, id: account.id, tag: false, initial: row?.label ?? account.label }) }] : []),
       ...(canTag ? [{ key: 'tag', label: '类型', opensInlineEditor: true,
@@ -501,7 +501,7 @@ export function AccountsPage({
             badges: [
               ...(probe?.enabled && probe.state === 'warn' ? [{ text: probeText(probe)?.startsWith('探测失败') ? '探测失败' : '探测告警', title: probeText(probe), tone: 'danger' as const }] : []),
               ...(account.displayGroup ? [{ text: account.displayGroup }] : []),
-              ...account.delegateDefaults.map(group => ({ text: delegateLabels[group] ?? '委派默认', tone: 'delegate' as const })),
+              ...account.delegateDefaults.map(group => ({ text: DELEGATE_UI[group]?.badge ?? '委派默认', tone: 'delegate' as const })),
             ],
             summary,
             hasQuota: showQuota,
@@ -637,7 +637,7 @@ export function AccountsPage({
             )}
           </div>
         )}
-        {kind === 'kiro' ? <KiroEngines inspectNow={install} /> : install && <CliInstall key={kind} {...CLI_OF[kind]} />}
+        {ui.install === 'enginePanel' ? <KiroEngines inspectNow={install} /> : install && <CliInstall key={kind} {...ui.install} />}
         {kindCap && !kindCap.places.includes('vm') && kindCap.vmUnavailableReason && (
           <p className="cz-mg-note">{kindCap.vmUnavailableReason}</p>
         )}

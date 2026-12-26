@@ -3,6 +3,7 @@ import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } fro
 import { createPortal } from 'react-dom';
 import { AuthProfileProvider, clearAccountAuthProfile, finishProfileBinding, getAccountAuthProfile, markProfileOpened } from '../sidebar/authProfile';
 import { isFlowActive } from './logic';
+import { KIND_UI } from './kindUi';
 import { ACCOUNT_KIND_ENGINE, familyOfKind } from '@cosyee/shared';
 import type {
   AccountCapabilities,
@@ -358,7 +359,7 @@ export function ManageDialog({
     const singleVisible = single
       ? single.fields.filter((f) => f.name !== 'label')
       : [];
-    if (account.kind !== 'pi' && single && !single.disabledReason?.relogin && singleVisible.every((f) => !f.required && f.defaultValue === undefined)) {
+    if (!KIND_UI[account.kind].reloginProviders && single && !single.disabledReason?.relogin && singleVisible.every((f) => !f.required && f.defaultValue === undefined)) {
       if (loginFlow.busy) {
         setLoginBusyNotice(true);
         return;
@@ -378,7 +379,7 @@ export function ManageDialog({
     setDraft({
       draftId: windowGen,
       authType: row && 'api' in row ? row.api?.authType : undefined,
-      pi: row?.family === 'pi' && row.provider?.trim() && row.authType ? { method: row.authType, provider: row.provider } : undefined,
+      pi: row && 'provider' in row && row.provider?.trim() && row.authType ? { method: row.authType, provider: row.provider } : undefined,
       kind: account.kind,
       route,
       accountId: account.id,

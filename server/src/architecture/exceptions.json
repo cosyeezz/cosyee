@@ -575,18 +575,8 @@
       "reason": "前端界面按引擎名分支，改由后端下发的引擎能力声明驱动后清除"
     },
     {
-      "file": "web/src/dev/account-mock.tsx",
-      "count": 3,
-      "reason": "前端界面按引擎名分支，改由后端下发的引擎能力声明驱动后清除"
-    },
-    {
-      "file": "web/src/dev/account.tsx",
-      "count": 6,
-      "reason": "前端界面按引擎名分支，改由后端下发的引擎能力声明驱动后清除"
-    },
-    {
       "file": "web/src/dev/accountSnapshotMock.ts",
-      "count": 46,
+      "count": 27,
       "reason": "前端界面按引擎名分支，改由后端下发的引擎能力声明驱动后清除"
     },
     {
@@ -705,13 +695,8 @@
       "reason": "前端账号与额度界面按引擎名渲染，改由引擎元数据驱动后清除"
     },
     {
-      "file": "web/src/ui/sidebar/AccountManager.tsx",
-      "count": 54,
-      "reason": "前端账号与额度界面按引擎名渲染，改由引擎元数据驱动后清除"
-    },
-    {
       "file": "web/src/ui/sidebar/AccountMenu.tsx",
-      "count": 19,
+      "count": 7,
       "reason": "前端账号与额度界面按引擎名渲染，改由引擎元数据驱动后清除"
     },
     {

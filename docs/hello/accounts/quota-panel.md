@@ -3,9 +3,13 @@ paths:
   - shared/src/quota.ts
   - web/src/ui/sidebar/QuotaBoard.tsx
   - web/src/ui/sidebar/quotaBoardData.ts
-  - web/src/ui/sidebar/AccountManager.tsx
+  - web/src/ui/manage/AccountsPage.tsx
+  - web/src/ui/manage/kindUi.ts
+  - web/src/ui/manage/accountFacts.tsx
+  - web/src/ui/manage/LoginDialog.tsx
+  - web/src/ui/manage/ManageDialog.tsx
   - web/src/ui/sidebar/AccountManagerRow.tsx
-  - web/src/ui/sidebar/AccountManager.css
+  - web/src/ui/sidebar/AccountRows.css
   - web/src/ui/designSystem/DesignPopover.tsx
   - server/src/quotaPanelRoute.ts
   - server/src/accountMaxRunsRoute.ts
@@ -16,7 +20,8 @@ paths:
 - 账户弹层（`AccountMenu`）= 只读额度看板 `QuotaBoard`：标题栏「额度 · N 分钟前更新 · 刷新」→ 按服务商分组（组标题右侧写一次口径：「剩余」，DeepSeek「余额」）→ 每账号第一行名字 + 套餐 + 异常标签，下面每个窗口一条「短名 · 细条 · 紧凑倒计时 · **剩余**百分比」（Claude / Codex 取 5h + 7d 两条，Claude 模型专属周额度不进看板；Antigravity 只看 Gemini 组的 5h + 7d；Kiro 本月、CodeBuddy 积分各一条）；读取中 / 失败 / DeepSeek 金额仍是「细条 + 右侧大号数字」。侧栏弹层只有约 300px，名字独占第一行，底部只有「管理账号 ›」。刷新只取当前看板有目标的行。`refreshBoard` 最多三个前端请求并行，同键复用，失败标在该行并继续其它行，关菜单不再派下一项。服务端[采集并发](quota.md)另算。弹层里不能换号、没有模式切换和外观。
 - 数据整理在 `quotaBoardData.ts`（纯函数）：剩余 = 100 − 已用（`remainingOf`），每个窗口一条 `BoardLine`（委托 `@cosyee/shared` 的 `pickSessionAndWeekWindows` / `selectAgyBoardWindows` / `selectCodexBoardWindows` 挑窗口），`row.left` 取各条最小剩余用于排序；倒计时 `fmtCountdown`（`4h09m` / `2d03h`，在 `usage/format.ts`）。阈值统一来自 `@cosyee/shared`（`quotaSeverity` / `quotaRemainTone`）：已用 ≥75%（剩余 ≤25%）warn、已用 ≥90%（剩余 ≤10%）danger。不写「额度用完」（红色 0% 已表达）。DeepSeek 大数字位置显示金额，余额 < ¥5 标红。组内按剩余升序。`snapshotDisplay` 按族和 id 取[快照](account-snapshot.md)来源。「N 分钟前更新」取实际显示数值中最早的 `fetchedAt`，不用检查时间。登录未知、未登录、失效分开提示。额度失败、过期、重置待确认时旧数标「上次有效值」。
 - 显示名单：只显示 `showInQuota !== false` 且未停用的账号；无额度数据的账号（API Key、Pi、Codex / DeepSeek 的 API Key 账号，`hasQuotaData`）不进看板。SQLite 区分没初始化和显式空名单。前者默认全选，首次 `POST /api/quota-panel-account {family,id,shown}` 按当时账号初始化再改，之后新增默认不显示。`quotaPanelAccounts` 是兼容投影，不再写回状态文件。
-- 管理账号（`AccountManager` + `AccountManagerRow`，样式 `AccountManager.css`）：左侧服务商导航 + 右侧两行账号列表；窄于 720px（容器查询 `cz-am`）导航变顶部横向标签。行尾眼睛按钮 = 在额度面板显示（无额度数据时 disabled 并提示），`⋯` 菜单（Radix DropdownMenu）收纳全部操作：设为委派默认、设为 Kiro CLI 默认、测试连通性 / 重置探测（Antigravity）、编辑、重新登录、模型映射、改名、类型、切换（仅非 Claude 族，且仅非当前、未停用、已登录的行显示；Claude 行没有）、用作主代理、同时运行上限、用量、续期（Claude 订阅专属，调 `onRelogin` 重新授权以延长登录有效期，正常 / 临期 / 失效 / 停用态均显示）、停用 / 启用、移除。管理行保护本机 `default`，登录中、状态不明也不能移除。兼容路径隐藏本机默认只记身份，不动本机凭据，切换身份后可再出现。
+- 管理界面的 `kindUi.ts` 只补充服务端能力之外的规则。`KIND_UI` 按 `AccountKind` 登记默认改名、过期测试、续期、探测条件、委派、安装区块、远程登录建议和重登提供方；`DELEGATE_UI` 统一移除确认、菜单与徽标的委派组名称。登录方式、位置和动作先看 `capabilities`，本机导入随当前位置的登录方式判断。登记表随 `ManagePanel` 懒加载。
+- 管理账号（`AccountsPage` + `AccountManagerRow`，样式 `AccountRows.css`）：左侧服务商导航 + 右侧两行账号列表；窄于 720px（容器查询 `cz-am`）导航变顶部横向标签。行尾眼睛按钮 = 在额度面板显示（无额度数据时 disabled 并提示），`⋯` 菜单（Radix DropdownMenu）收纳全部操作：设为委派默认、设为 Kiro CLI 默认、测试连通性 / 重置探测（Antigravity）、编辑、重新登录、模型映射、改名、类型、切换（仅非 Claude 族，且仅非当前、未停用、已登录的行显示；Claude 行没有）、用作主代理、同时运行上限、用量、续期（Claude 订阅专属，调 `onRelogin` 重新授权以延长登录有效期，正常 / 临期 / 失效 / 停用态均显示）、停用 / 启用、移除。管理行保护本机 `default`，登录中、状态不明也不能移除。兼容路径隐藏本机默认只记身份，不动本机凭据，切换身份后可再出现。
 - 「同时运行上限」子菜单可选 1/2/3/4/6/8/12/16/24。改值时只发一次 `POST /api/account-max-runs`，选「12（默认）」传 `maxRuns: null`。重开菜单勾选当前值，非默认值在副标题显示「并发 N」。Radix 把子菜单单独挂到 Portal，`RowMenu` 将 `contentRef` 和 `subContentRef` 一起传给 `useDismiss`，避免 `mousedown` 被当成外点，在 `click` 保存前关闭菜单。
 - 点「移除」或「重新检查占用」才查 `GET /api/account-usage?family=&id=`。`RemoveConfirm` 分列运行任务、Claude 绑定会话、生效默认与回落项、委派默认。运行数取运行统计与 `operation` 租约数的较大值，不相加，后台采集不算任务。空闲回包只能修正点击时同一行的旧运行数，不能覆盖新行或登录保护。行变了、结果不合法或仍在运行须取消后重查。服务端提交时还查进程、诊断和登录占用，运行数为零不保证可移除。普通移除不删文件，彻底清理见[清理边界](account-snapshot.md)。
 - 异常（没登录 / 登录失效）第二行只给一个主按钮；已停用整行变淡 + 虚线「已停用」；行默认展开详情（到期、映射说明、各窗口额度；展开时行头不再显示汇总细条 / 大号剩余 / 倒计时，点行收起后才显示汇总；收起状态存在 `closedRows`）。各窗口行（`AccountQuota.tsx` 的 `QuotaLines`，悬浮详情卡共用）按**剩余**口径：进度条为剩余，数字前小字「剩余」，Kiro 这类给了用量值的写「已用 x / y」。`⋯` 菜单每项都带图标（停用 pause / 启用 play 等），文字对齐。组标题「N 个 · M 个在额度面板」不计停用账号；没有账号的服务商显示「还没有 … 账号」。组级：添加、清理重复、组模型映射（API / Kiro 组）、显式查看 kiro.rs / Kiro CLI 引擎状态（Kiro 组）。同族展示分组不改 API 类型标签或委派组。

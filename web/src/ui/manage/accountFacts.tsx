@@ -2,12 +2,14 @@ import type { AccountRow, ManagedAccountView, ResetProbeStatus } from '@cosyee/s
 import { hasQuotaData, quotaIssue } from '../sidebar/quotaBoardData';
 import { formatAbsoluteTime } from '../sidebar/formatTime';
 import { loginExpiry, subscriptionEstimate } from '../usage/format';
+import { KIND_UI } from './kindUi';
 
 export function accountFacts(a: ManagedAccountView, row?: AccountRow) {
   const guest = a.place === 'vm';
   // 接口账号旧界面在编辑表单里改备注名，新表单不带备注名，所以这里也给改名入口。
-  const canRename = !row?.isDefault || (a.family !== 'claude' && a.kind !== 'codex');
-  const canTest = a.loggedIn && !(a.kind === 'claude' && row?.login?.expiresAt != null && row.login.expiresAt <= Date.now());
+  const ui = KIND_UI[a.kind];
+  const canRename = !row?.isDefault || ui.renameDefault;
+  const canTest = a.loggedIn && !(ui.blockExpiredTest && row?.login?.expiresAt != null && row.login.expiresAt <= Date.now());
   const quota = a.capabilities.supportsQuota && hasQuotaData(a.kind, {
     authMode: row && 'authMode' in row ? row.authMode : undefined,
     baseUrl: row && 'origin' in row ? row.origin : null,
@@ -17,11 +19,11 @@ export function accountFacts(a: ManagedAccountView, row?: AccountRow) {
     if (action.places && (!a.place || !action.places.includes(a.place))) return false;
     switch (action.name) {
       case 'reset-probe': case 'reset-probe-enabled':
-        return canTest && (a.kind === 'claude' || (a.kind === 'agy' && !guest)
-          || (a.kind === 'codex' && row?.family === 'codex' && row.authMode === 'chatgpt'));
+        return canTest && (ui.resetProbe === 'any' || (ui.resetProbe === 'hostOnly' && !guest)
+          || (ui.resetProbe === 'chatgpt' && row && 'authMode' in row && row.authMode === 'chatgpt'));
       case 'manage-models': case 'models-view':
         return row && 'authType' in row && row.authType === 'custom' && !a.disabled;
-      case 'model-map': return !(guest && a.kind === 'kiro');
+      case 'model-map': return !(guest && ui.hostOnlyModelMap);
       case 'service-status': case 'service-start': case 'service-stop': return !guest;
       case 'create-main': return a.loggedIn && !a.disabled;
       default: return true;
