@@ -10,6 +10,8 @@ paths:
   - server/src/delegate/record.ts
   - server/src/delegate/limiter.ts
   - server/src/delegate/failure.ts
+  - server/src/delegate/recovery.ts
+  - server/src/delegate/recovery.test.ts
   - server/src/delegate/quota.ts
   - shared/src/protocol.ts
   - web/src/ui/context/Subagents.tsx
@@ -26,9 +28,9 @@ paths:
 委派路线 = 账号类型（group，唯一决定 backend）+ 模型 + 强度，配在 `SubagentConfig.delegate`：`default` 是默认路线，`agents[类型名]` 是代理类型自己的路线。生效优先级是代理类型自己的路线 > 默认路线；智能体定义只提供模型与强度兜底，不改变账号类型路线。
 
 - 路线解析（`routes.ts`）：`resolveRoute` 先走类型自己的路线链，取第一个可用类型；整条链不可用才退到默认路线链（原因写进 `fallbackReason`）；默认路线都不可用返回 null。可用 = 该 group 下有可用账号（`accountCandidates` 非空）且额度没被回避。默认路线先按看额度挑，链上全部额度用完时退回不看额度、取第一个有账号的（默认路线额度用完也没别的可退，照样跑）。
-- 类型内账号挑选：`accountCandidates` 按「pinAccount → 默认账号 → 其余账号」排，额度用完的挪到末尾。`jobs.ts` 决定同账号退避重试（最多 3 次）或同类型换号；`routing.ts` 的 `DelegateRouting.switchAccount` 执行迁移。迁移前取得目标占用，迁移、缓存清理和兜底摘要读取后复核任务代次、会话绑定、两端账号状态及占用代次，再保存绑定、转移名额。探测占用只比较代次，当场归还。
+- 类型内账号挑选：`accountCandidates` 按「pinAccount → 默认账号 → 其余账号」排，额度用完的挪到末尾。`recovery.ts` 的 `judgeResult` 先区分打断、正常回答和报错；`failure.ts` 分类后，`effectiveFailure` 将等待超过两分钟的限流按额度用完处理。`jobs.ts` 记额度后由每轮新建的 `TurnRecovery.next` 决定同账号退避重试（最多 3 次）、同类型换号、回退或结束，按需查询候选和路线链。换号重置次数，回退还清空失败账号。续聊前的预检仍在 `jobs.ts` 单独筛选；`routing.ts` 的 `DelegateRouting.switchAccount` 执行迁移。迁移前取得目标占用，迁移、缓存清理和兜底摘要读取后复核任务代次、会话绑定、两端账号状态及占用代次，再保存绑定、转移名额。探测占用只比较代次，当场归还。
 - 链式回退：`SubagentRoute.fallbacks?: SubagentRouteStep[]`（`{group, model, effort}`，各项自己选模型与强度）。同一条路线里 group 只能出现一次（主类型也算，按 group 去重，不是按 backend：claude / api / kiro 三个 group 同属 backend claude）。`sanitizeRoute` / `sanitizeRouteSteps`（workspaces.ts）丢非法项与重复 group，数量上限 = group 总数 - 1；强度白名单：Claude `EFFORT_IDS`，Codex `DELEGATE_EFFORTS`（含 persistent），其它委托后端不含 persistent，Kiro 无（workspaces.ts:554、571–583）。`routeChain` 把路线展开成单步路线数组（主类型去掉 fallbacks，备选由 `backendForGroup` 推 backend）；`ResolvedRoute.route` 永远是选中的那一步，不带 fallbacks，`chainIndex` / `chainSkipped` 记录第几项与被跳过的原因。`routeAvailability` / `ownRouteAvailability` / `routeStatus` 按链判断（任一类型可用即 ok，`routeStatus[*].chainIndex` 告诉界面生效的是第几项）；`routeStatus` 另有 `group:<类型>` key，仅当该类型有已登录且未停用的候选账号、但全部因运行环境被筛掉时给出受控的版本原因（目前只有 dsh，`filteredGroupReason` 只透出以 `DeepSeek Harness 需要 Node.js ` 开头的原因，每条合格候选各查一次后端可用性）。主备链解析与调度以第一个可用类型及其首选账号为准，备选项的 `model`（如 CodeBuddy 的 `deepseek-v4.1-flash`）只在该备选被选中时随 `routeDefaults` 下发。
-- 启动失败（任务还没开始：`initialIsNewSession && responses.length===0 && notStarted`）：同类型全部账号失败后，`jobs.ts` 记下 `chainFailed`（`{group, own}`）调 `ctx.fallbackRoute`。`fallbackRoute` 顺序：自己链里下一个类型（kind=chain）→ 默认链第一个没失败的类型（kind=default；已经在默认路线上时 kind=chain）→ 同账号默认模型（kind=accountDefault，只做一次）。从自己的路线改走默认路线后传 `afterDefault`，之后只剩默认链里的下一个类型。没配备选的路线行为与旧版完全一致（没有 `chainInfo` 时 jobs 不传 `failed`）。
+- 启动失败（任务还没开始：`initialIsNewSession && responses.length===0 && notStarted`）：同类型全部账号失败后，`TurnRecovery` 记下 `chainFailed`（`{group, own}`）调 `ctx.fallbackRoute`。`fallbackRoute` 顺序：自己链里下一个类型（kind=chain）→ 默认链第一个没失败的类型（kind=default；已经在默认路线上时 kind=chain）→ 同账号默认模型（kind=accountDefault，只做一次）。从自己的路线改走默认路线后传 `afterDefault`，之后只剩默认链里的下一个类型。没配备选的路线行为与旧版完全一致（没有 `chainInfo` 时不传 `failed`）。
 - 持久化：job 的 `persistedRoute` 记实际选中的那一步（单步路线）。需要原链时用 agent 名在当前配置里查（`nextChainGroup`：自己的链里有该 group 就用自己的链，否则用默认链），不把链写进 jobs.json。
 - 路线固定：新会话在 `jobs.ts` 的 `start()` 接到委派时即解析并固定路线（存入 `gen.initialRouted`），立即发 `cosyee_delegate_route` 事件、写 `job.runRoute` 并落盘；排队等名额期间修改子代理设置不影响已派出的委派，`loop()` 直接使用固定路线（运行中换账号 / 回退 / 后端上报实际模型时仍正常更新）。前端委派卡片（`resolveDelegateRoute` / `runParams` / `inferRunSource` / `isSubSourceSubscription` / `SubagentList`）一律不读当前子代理设置兜底，未收到路线且无模型/用量时显示中性图标占位。
 - 名额与账号占用分开归还：`jobs.ts` 的 `runGen` 通过 `requestSlot` 走同一套本地和远端排队流程，拿到名额后同步登记，在 `try` 中激活本地账号占用。停止或强制暂停后 `releaseAfterGrace` 只代还并发名额；这一代后端退出时 `finally` 才归还原占用和未移交的目标占用。远端不占本地账号。
