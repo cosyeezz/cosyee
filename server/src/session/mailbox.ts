@@ -1,12 +1,10 @@
 import { randomUUID } from 'node:crypto';
-import fs from 'node:fs';
-import path from 'node:path';
+import { importQueues, migrateSends, type LegacyImportOptions, type LegacyImportReport } from './legacyImport.js';
 import { isMainEngineId } from '@cosyee/shared';
 import type { EngineQueueItem, QueueItem, QueueMode } from '@cosyee/shared';
 import { DeliveryLane } from '../engine/runtime/deliveryLane.js';
 import type { DeliveryClaim } from '../engine/runtime/deliveryReceipts.js';
 import type { Store } from '../engine/runtime/store.js';
-import { isSafeId } from '../paths.js';
 import type { Accepted, HoldReason, IncomingMessage, Mailbox, Result } from './types.js';
 
 const HOLD_ORDER: readonly HoldReason[] = ['compact', 'handoff', 'switch', 'env', 'restart', 'imported', 'binding'];
@@ -98,19 +96,6 @@ export interface MailboxEntry {
   state: 'pending' | 'held' | 'delivering' | 'unknown';
   heldReasons: HoldReason[];
   error?: string;
-}
-
-export interface LegacyImportOptions {
-  /** 仅供测试注入崩溃或占用点，默认使用 fs.renameSync */
-  renameFile?: (from: string, to: string) => void;
-}
-
-export interface LegacyImportReport {
-  importedFiles: number;
-  importedMessages: number;
-  skippedDuplicates: number;
-  corruptFiles: string[];
-  failedFiles: string[];
 }
 
 type DeliverResult =
@@ -209,16 +194,6 @@ function isNonEmptyString(value: unknown): value is string {
 function errorText(e: unknown): string {
   const text = (e instanceof Error ? e.message : String(e ?? '')).trim();
   return text || '出现未知错误，请重试';
-}
-
-/** 选取不覆盖既有 `.imported` 备份的目标文件名，避免退回旧版再升级时覆盖旧备份。 */
-function pickImportedTarget(filePath: string): string {
-  const base = `${filePath}.imported`;
-  if (!fs.existsSync(base)) return base;
-  for (let i = 1; ; i++) {
-    const candidate = `${base}.${i}`;
-    if (!fs.existsSync(candidate)) return candidate;
-  }
 }
 
 /**
@@ -400,11 +375,30 @@ export class SessionMailbox extends DeliveryLane implements Mailbox {
     if (!isNonEmptyString(m.sessionId)) throw new Error('sessionId 不能为空');
     if (!isNonEmptyString(m.messageId)) throw new Error('messageId 不能为空');
     if (typeof m.text !== 'string') throw new Error('消息正文必须是字符串');
-    const mode: QueueMode = VALID_MODES.has(m.mode) ? m.mode : 'later';
-
     const envWait = this.liveEnvNeedsWait(m.sessionId);
     const user = !m.source && !m.auto && !m.machine;
     let holds: HoldReason[] = [];
+    const baseItem = this.inputItem(m);
+    const inserted = this.store.transaction(() => {
+      if (this.store.seen(m.sessionId, m.messageId) || this.store.receipts.stateOf(m.sessionId, m.messageId) !== undefined) {
+        return false;
+      }
+      this.ensureOpening(m, baseItem.at);
+      if (user) this.releaseLegacy(m.sessionId);
+      const inherited = this.recordedHoldReasons(m.sessionId).filter(r => !itemOnly(r));
+      holds = envWait ? normalizeReasons([...inherited, 'env']) : inherited;
+      this.store.enqueue(m.sessionId, holds.length ? withHoldReasons(baseItem, holds) : baseItem);
+      return true;
+    });
+    if (!inserted) return { messageId: m.messageId, duplicate: true };
+    if (envWait && !this.disposed) this.addSessionHold(m.sessionId, 'env');
+    this.onQueueChange?.(m.sessionId);
+    if (!this.disposed && holds.length === 0 && !this.store.receipts.hasPending(m.sessionId)) this.schedulePump(m.sessionId);
+    return { messageId: m.messageId, duplicate: false, ...(holds.length && { held: holds }) };
+  }
+
+  private inputItem(m: IncomingMessage): EngineQueueItem {
+    const mode: QueueMode = VALID_MODES.has(m.mode) ? m.mode : 'later';
 
     const meta: Record<string, unknown> = {};
     if (m.config !== undefined) meta.config = m.config;
@@ -421,32 +415,7 @@ export class SessionMailbox extends DeliveryLane implements Mailbox {
       ...(Object.keys(meta).length > 0 ? { meta } : {}),
     };
 
-    const inserted = this.store.transaction(() => {
-      if (this.store.seen(m.sessionId, m.messageId) || this.store.receipts.stateOf(m.sessionId, m.messageId) !== undefined) {
-        return false;
-      }
-      this.ensureOpening(m, baseItem.at);
-      if (user) this.releaseLegacy(m.sessionId);
-      const inherited = this.recordedHoldReasons(m.sessionId).filter(r => !itemOnly(r));
-      holds = envWait ? normalizeReasons([...inherited, 'env']) : inherited;
-      this.store.enqueue(m.sessionId, holds.length ? withHoldReasons(baseItem, holds) : baseItem);
-      return true;
-    });
-
-    if (!inserted) {
-      return { messageId: m.messageId, duplicate: true };
-    }
-
-    if (envWait && !this.disposed) this.addSessionHold(m.sessionId, 'env');
-    this.onQueueChange?.(m.sessionId);
-
-    if (!this.disposed && holds.length === 0 && !this.store.receipts.hasPending(m.sessionId)) {
-      this.schedulePump(m.sessionId);
-    }
-
-    return holds.length > 0
-      ? { messageId: m.messageId, duplicate: false, held: holds }
-      : { messageId: m.messageId, duplicate: false };
+    return baseItem;
   }
 
   opening(id: string) { return this.store.opening(id); }
@@ -831,124 +800,22 @@ export class SessionMailbox extends DeliveryLane implements Mailbox {
 
   /** 启动时一次性导入旧 `<stateDir>/queues/*.json` 到 `inputs`，成功后改名为 `.imported`，坏文件原样保留。 */
   importLegacyQueues(queuesDir: string, options?: LegacyImportOptions): LegacyImportReport {
-    const report: LegacyImportReport = {
-      importedFiles: 0,
-      importedMessages: 0,
-      skippedDuplicates: 0,
-      corruptFiles: [],
-      failedFiles: [],
-    };
-    if (!fs.existsSync(queuesDir)) return report;
+    return importQueues(queuesDir, options, this.store, this.logger, this.now, withHoldReasons);
+  }
 
-    let names: string[];
-    try {
-      names = fs.readdirSync(queuesDir).sort();
-    } catch (e) {
-      this.logger.warn(`[mailbox] 读取旧队列目录失败: ${queuesDir}`, errorText(e));
-      return report;
-    }
-
-    const renameFile = options?.renameFile ?? fs.renameSync;
-
-    for (const name of names) {
-      if (!name.endsWith('.json')) continue;
-      const sessionId = name.slice(0, -5);
-      if (!isSafeId(sessionId)) {
-        this.logger.warn(`[mailbox] 跳过非法旧队列文件名: ${name}`);
-        report.corruptFiles.push(name);
-        continue;
-      }
-
-      const filePath = path.join(queuesDir, name);
-      let raw: unknown;
-      try {
-        raw = JSON.parse(fs.readFileSync(filePath, 'utf8'));
-      } catch (e) {
-        this.logger.warn(`[mailbox] 旧队列文件损坏，原样保留: ${name}`, errorText(e));
-        report.corruptFiles.push(name);
-        continue;
-      }
-      if (!Array.isArray(raw)) {
-        this.logger.warn(`[mailbox] 旧队列文件格式非法（非数组），原样保留: ${name}`);
-        report.corruptFiles.push(name);
-        continue;
-      }
-
-      const seenInFile = new Set<string>();
-      const validItems: EngineQueueItem[] = [];
-      for (const entry of raw) {
-        if (!entry || typeof entry !== 'object' || Array.isArray(entry)) continue;
-        const r = entry as Record<string, unknown>;
-        if (!isNonEmptyString(r.id) || typeof r.text !== 'string') continue;
-        if (seenInFile.has(r.id)) continue;
-        seenInFile.add(r.id);
-        if (r.state === 'started') continue;
-
-        // 与旧 QueueStore 保持一致：非法或缺失 mode 按 next 处理
-        const mode: QueueMode = r.mode === 'later' ? 'later' : 'next';
-        // 旧 QueueStore 对缺失 createdAt 填 0 会显示 1970-01-01；改用当前时间，顺序由 SQLite rowid 严格保证
-        const at = typeof r.createdAt === 'number' && Number.isFinite(r.createdAt) ? r.createdAt : this.now();
-        const source = r.source === 'system' || r.source === 'peer' ? r.source : undefined;
-        const meta: Record<string, unknown> = {};
-        if (r.auto === true) meta.auto = true;
-
-        const base: EngineQueueItem = {
-          messageId: r.id,
-          content: [{ type: 'text', text: r.text }],
-          mode: mode === 'next' ? 'steer' : 'queue',
-          at,
-          ...(source ? { source } : {}),
-          ...(Object.keys(meta).length > 0 ? { meta } : {}),
-        };
-
-        if (r.state === 'held') {
-          const reason: HoldReason = r.heldReason === 'compact' ? 'compact' : 'restart';
-          validItems.push(withHoldReasons(base, [reason]));
-        } else {
-          validItems.push(withHoldReasons(base, ['imported']));
-        }
-      }
-
-      let importedForFile = 0;
-      let skippedForFile = 0;
-      try {
-        this.store.transaction(() => {
-          for (const item of validItems) {
-            if (
-              this.store.seen(sessionId, item.messageId) ||
-              this.store.receipts.stateOf(sessionId, item.messageId) !== undefined
-            ) {
-              skippedForFile++;
-              continue;
-            }
-            this.store.enqueue(sessionId, item);
-            importedForFile++;
-          }
-        });
-      } catch (e) {
-        this.logger.warn(`[mailbox] 导入旧队列写库失败，跳过并保留原文件: ${name}`, errorText(e));
-        report.failedFiles.push(name);
-        continue;
-      }
-
-      report.importedMessages += importedForFile;
-      report.skippedDuplicates += skippedForFile;
-
-      try {
-        const targetPath = pickImportedTarget(filePath);
-        renameFile(filePath, targetPath);
-      } catch (e) {
-        this.logger.warn(
-          `[mailbox] 旧队列已入库但改名失败（下次启动靠去重补改名）: ${name}`,
-          errorText(e),
-        );
-        report.failedFiles.push(name);
-        continue;
-      }
-      report.importedFiles++;
-    }
-
-    return report;
+  migrateLegacySends() {
+    return migrateSends(this.store, this.logger, m => {
+      const id = m.sessionId;
+      const original = m.opening!;
+      const record = this.store.get(id);
+      const bound = record?.cwd && record.account?.machine && record.account.type && record.account.accountId
+        ? { cwd: record.cwd, engine: record.account.type, machine: record.account.machine, accountId: record.account.accountId }
+        : this.opening(id);
+      const item = this.inputItem(m);
+      if (!bound) this.ensureOpening(m, item.at);
+      const changed = bound && (['cwd', 'engine', 'machine', 'accountId'] as const).some(k => original[k] !== bound[k]);
+      this.store.enqueue(id, changed ? withHoldReasons(item, ['binding']) : item);
+    });
   }
 
   /** 等待该会话当前正在进行的后台投递循环结束（测试和关闭排空用）。 */

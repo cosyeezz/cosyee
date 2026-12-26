@@ -87,6 +87,49 @@ afterEach(() => {
 });
 
 describe('SessionMailbox', () => {
+  it('旧意图逐条提交：第二条结清前断电，重开原库只补一次，坏数据隔离，同号不覆盖', async () => {
+    const db = path.join(createTempDir(), 'engine.db');
+    const warn = vi.fn();
+    const boot = () => {
+      const store = openStore(db);
+      const box = new RealMailbox({ store, logger: { warn }, delivery: { prepare: defaultPrepare(store), async deliver() { throw Error(); } } });
+      return { store, box };
+    };
+    let { store, box } = boot();
+    const config = { model: 'sonnet', effort: 'high' };
+    const send = (id: string) => ({ ...opening, args: ['首\n条', config, id, 'next', 'continue', 'peer', true] });
+    for (const id of ['a', 'b']) store.stage('s', id, send(id));
+    const finish = store.finishIntent.bind(store);
+    vi.spyOn(store, 'finishIntent').mockImplementationOnce(finish).mockImplementationOnce(() => { throw Error('断电'); });
+    expect(box.migrateLegacySends()).toEqual({ migrated: 1, duplicates: 0, failed: 1 });
+    expect(store.pending('s').map(i => i.messageId)).toEqual(['a']);
+    box.dispose(); store.close();
+    ({ store, box } = boot());
+    expect(store.intents('send').map(i => i.id)).toEqual(['b']);
+    store.intent('s', 'send', 'waiting', {}, 'a');
+    store.stage('s', 'bad', {});
+    store.stage('s', 'c', send('c'));
+    expect(box.migrateLegacySends()).toEqual({ migrated: 2, duplicates: 1, failed: 1 });
+    expect(warn).toHaveBeenCalledTimes(2);
+    expect(box.opening('s')).toMatchObject(opening);
+    expect(store.pending('s')).toMatchObject(['a', 'b', 'c'].map(messageId => ({ messageId, mode: 'steer', source: 'peer',
+      content: [{ type: 'text', text: '首\n条' }], meta: { config, origin: 'continue', auto: true } })));
+    expect(store.intents('send')).toMatchObject([{ id: 'bad', data: {} }]);
+  });
+
+  it.each([{ cwd: '/else' }, { accountId: 'acc-2' }, { engine: 'codex' }])('迁移绑定变更 %j 不投，可撤回原文', async change => {
+    const store = openStore(path.join(createTempDir(), 'engine.db'));
+    saveSessionRecord(store, 's');
+    const prepare = vi.fn(defaultPrepare(store));
+    const box = new RealMailbox({ store, delivery: { prepare, async deliver() { throw Error(); } } });
+    store.stage('s', 'm', { ...opening, ...change, args: ['旧\n意图', { model: 'a', effort: 'high' }, 'm', 'later'] });
+    expect(box.migrateLegacySends().migrated).toBe(1);
+    expect(store.intents('send')).toEqual([]);
+    await box.pump('s');
+    expect(prepare).not.toHaveBeenCalled();
+    expect(box.queue('s')).toMatchObject([{ id: 'm', held: 'binding', mode: 'later' }]);
+    expect(await box.cancel('s', 'm')).toEqual({ ok: true, text: '旧\n意图' });
+  });
   it('首条受理原子写启动信息，建行后首轮前重启仍是新会话，开轮回滚不清除', async () => {
     const db = path.join(createTempDir(), 'engine.db');
     const boot = () => {

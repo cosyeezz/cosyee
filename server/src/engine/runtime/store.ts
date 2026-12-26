@@ -302,6 +302,21 @@ export class Store {
       : this.sql('SELECT * FROM operations WHERE s=? AND kind=? ORDER BY rowid').all(session, kind);
     return rows.map(r => ({ session: String(r.s), id: String(r.id), step: String(r.step), data: JSON.parse(String(r.data)) as T }));
   }
+  *rawSendIntents() {
+    // 分页读取，逐行解析，损坏的 JSON 不妨碍下一条。写事务开始前先结束 SELECT。
+    let cursor = 0;
+    for (;;) {
+      const rows = this.sql(`SELECT rowid,s,id,data FROM operations WHERE kind='send' AND rowid>? ORDER BY rowid LIMIT 128`).all(cursor);
+      if (!rows.length) return;
+      for (const row of rows) {
+        cursor = Number(row.rowid);
+        yield { session: String(row.s), id: String(row.id), raw: String(row.data) };
+      }
+    }
+  }
+  hasSendIntent(s: string, id: string, raw: string) {
+    return !!this.sql(`SELECT 1 FROM operations WHERE s=? AND kind='send' AND id=? AND data=?`).get(s, id, raw);
+  }
   stage(s: string, id: string, data: unknown) {
     return this.sql(`INSERT OR IGNORE INTO operations SELECT ?,'send',?,'waiting',?,?
       WHERE NOT EXISTS(SELECT 1 FROM inputs WHERE s=? AND id=?)`)
