@@ -5,7 +5,7 @@ import { isDeepStrictEqual } from 'node:util';
 import { codexAccountEnv } from '../../accounts/codex-env.js';
 import type { CodexAccountInfo } from '../adapters/codex/protocol.js';
 import { isBackendDirect } from '../../proxy/env.js';
-import { onProxyRuntimeChange } from '../../proxy/runtime.js';
+import { onProxyRuntimeChange, proxyPending, waitProxyReady } from '../../proxy/runtime.js';
 import { claudeEnv, resolveClaude } from '../../claude/bin.js';
 import { readCodexVersion, resolveCodexInfo } from '../../delegate/codex.js';
 import { baseClaudeHome, cosyeeHome, encodeCwdCandidates, isSafeId, isSessionUuid } from '../../paths.js';
@@ -24,7 +24,7 @@ import { delegateLaunch } from '../adapters/claude/delegate.js';
 import { createClaudeAdapter } from '../adapters/claude/index.js';
 import { createCodexAdapter } from '../adapters/codex/index.js';
 import type { CodexPool } from '../adapters/codex/pool.js';
-import type { AccountRef } from '@cosyee/shared';
+import { isMainEngineId, type AccountRef, type EngineQueueItem, type SessionConfig } from '@cosyee/shared';
 import { EngineFault, fault, type EngineAdapter, type EngineSession } from '../contract.js';
 import { accountKey } from '../runtime/common.js';
 import { isAcpEngine } from '../types.js';
@@ -39,7 +39,7 @@ import { rtkRewrite } from '../../toolkit/rtk.js';
 import { legacyDelegate } from './delegateBackend.js';
 import { localSpawn } from './localProcess.js';
 import { resolveSpawnDirect, withoutDirectScope } from './directScope.js';
-import type { LocalDualContext, LocalDualOptions, LocalDualRuntime } from './localTypes.js';
+import type { LocalDualContext, LocalDualOptions, LocalDualRuntime, MainBinding, MainMailboxOwners } from './localTypes.js';
 
 export type { LocalDualContext, LocalDualOptions, LocalDualRuntime } from './localTypes.js';
 const machine = 'local';
@@ -121,16 +121,102 @@ export function mailboxVmEnv({ host, usesVm }: NonNullable<LocalDualOptions['mai
   };
 }
 
-export function createLocalMailbox(store: RuntimeRegistry['store'], registry: () => RuntimeRegistry, env?: MailboxEnvPort) {
-  return new SessionMailbox({ store, env, delivery: {
-    prepare: async (id, item, opts) => registry().peekLocal(id)?.prepareDelivery(item, opts?.urgent)
-      ?? { status: 'deferred', error: '会话未打开' },
-    deliver: async (id, item, claim) => registry().peekLocal(id)?.deliverReserved(item, claim)
-      ?? { status: 'deferred', error: '会话已关闭' },
-  } });
+function deliveryConfig(value: unknown): SessionConfig | undefined {
+  if (value === undefined) return;
+  if (!value || typeof value !== 'object' || !('model' in value) || typeof value.model !== 'string'
+      || !('effort' in value) || typeof value.effort !== 'string') throw fault('INVALID_ARGUMENT', '待发消息配置不完整');
+  return value as SessionConfig;
 }
 
-export function createLocalDualRuntime(o: LocalDualOptions): LocalDualRuntime {
+export function createLocalMailbox(store: RuntimeRegistry['store'], registry: () => RuntimeRegistry,
+    env?: MailboxEnvPort, main?: MainMailboxOwners) {
+  // 裸引擎没有主会话宿主。只有 DualApplication 的主会话需要等启动导入与恢复分流。
+  const prepared = new WeakMap<EngineQueueItem, { session: Session; current(): boolean }>();
+  function binding(id: string): MainBinding {
+    const row = store.get(id);
+    const first = store.opening(id);
+    if (!row) {
+      if (!first || first.machine !== machine) throw conflict();
+      return first;
+    }
+    const { type: engine, accountId } = row.account;
+    if (row.kind !== 'chat' || row.ephemeral || row.account.machine !== machine || !isMainEngineId(engine)) throw conflict();
+    return { engine, machine, accountId, cwd: row.cwd, isNew: first?.isNew ?? false };
+  }
+  return new SessionMailbox({ store, env, startClosed: !!main,
+    ...(main && {
+      onQueueChange: id => main.host().onQueueChange(id),
+      onQueueEmpty: id => main.host().onQueueEmpty(id),
+      onDeliveryDeferred: (id, key, error, cause) => main.host().onDeliveryDeferred(id, key, error, cause),
+      onDeliveryUnknown: (id, key, error) => main.host().onDeliveryUnknown(id, key, error),
+    }),
+    delivery: {
+      async prepare(id, item, opts) {
+        if (!main) {
+          const session = registry().peekLocal(id);
+          if (!session) return { status: 'deferred', error: '会话未打开' };
+          const result = await session.prepareDelivery(item, opts?.urgent);
+          if (result.status === 'ready') prepared.set(item, { session, current: () => registry().isCurrent(session) });
+          return result;
+        }
+        const host = main.host();
+        const expected = binding(id);
+        const epoch = store.bindingEpoch(id);
+        let registered = store.get(id) ? epoch : undefined;
+        const next = deliveryConfig(item.meta?.config);
+        if (proxyPending()) await waitProxyReady({ signal: main.signal });
+        const retiring = main.retiring(id);
+        const old = main.owner(id);
+        if (old?.closing) retiring.push(old.whenClosed());
+        if (retiring.length) await Promise.all(retiring);
+        main.signal.throwIfAborted();
+        if (!store.inputState(id, item.messageId).item) return { status: 'busy' };
+        if (epoch !== store.bindingEpoch(id) || !host.matches(id, expected)) throw conflict();
+        if (old?.closing) {
+          // 旧句柄退出会 detach 当前准备代次，下一次唤醒才能使用新端口。
+          registry().mailbox.wakeHead(id);
+          return { status: 'busy' };
+        }
+        const existing = main.owner(id);
+        const owner = existing ?? host.create(id, expected, next);
+        const runner = main.owner(id);
+        if (!runner || runner !== owner) throw conflict();
+        const current = () => !main.signal.aborted && !runner.closing && main.owner(id) === runner && runner.engine === expected.engine
+          && runner.accountId === expected.accountId && runner.cwd === expected.cwd && host.matches(id, expected);
+        try {
+          if (!current()) throw conflict();
+          const result = await runner.prepareMainDelivery(item, next, !!opts?.urgent, () => {
+            // 首次登记会生成绑定代次。应用配置和启动进程前记住它，防止换号再换回。
+            registered ??= store.bindingEpoch(id);
+            if (!current() || registered !== store.bindingEpoch(id)) throw conflict();
+            return !!store.inputState(id, item.messageId).item;
+          });
+          if (result.status !== 'ready') return result;
+          const session = registry().peekLocal(id);
+          if (!session || !current() || registered !== store.bindingEpoch(id) || !store.matchesSession(session.record)) throw conflict();
+          if (!store.inputState(id, item.messageId).item) {
+            if (!existing && !session.busy && !store.pending(id, true, 1).length) runner.shutdown();
+            return { status: 'busy' };
+          }
+          prepared.set(item, { session, current: () => current() && registry().isCurrent(session)
+            && registered === store.bindingEpoch(id) });
+          return result;
+        } catch (error) {
+          if (!existing && !registry().peekLocal(id)?.busy) runner.shutdown();
+          throw error;
+        }
+      },
+      async deliver(id, item, claim) {
+        const target = prepared.get(item);
+        prepared.delete(item);
+        if (!target || target.session.sessionId !== id || !target.current()) return { status: 'deferred', error: '会话已变更' };
+        return target.session.deliverReserved(item, claim);
+      },
+    },
+  });
+}
+
+export function createLocalDualRuntime(o: LocalDualOptions, main?: MainMailboxOwners): LocalDualRuntime {
   if (o.piAdapter && o.piAdapter.type !== 'pi') throw fault('INVALID_ARGUMENT', 'Pi 适配器类型不符');
   const routing = o.routing;
   if (routing && (routing.machine !== machine || !routing.gate || !routing.bindings || !routing.route ||
@@ -153,7 +239,7 @@ export function createLocalDualRuntime(o: LocalDualOptions): LocalDualRuntime {
   let disposed: Promise<void> | undefined;
   let mailbox!: SessionMailbox;
   const registry: RuntimeRegistry = new RuntimeRegistry({ machine, database, gate: tools.gate, resources: tools.resources,
-    createMailbox: store => mailbox = createLocalMailbox(store, () => registry, o.mailboxVm && mailboxVmEnv(o.mailboxVm)),
+    createMailbox: store => mailbox = createLocalMailbox(store, () => registry, o.mailboxVm && mailboxVmEnv(o.mailboxVm), main),
     // 委派会话不登记宿主工具，只有回查可用；归属和启用清单已由运行时核对。
     callTool: (call, options) => withoutDirectScope(() =>
       o.toolResults && call.name === SEARCH_TOOL && registry.peekLocal(call.sessionId)?.record.kind === 'delegate'
@@ -522,7 +608,13 @@ export function createLocalDualRuntime(o: LocalDualOptions): LocalDualRuntime {
       spawnKiroLogin(kiroAdapter, registry.placement, { machine, type: 'kirocli', accountId: id }, args, signal) }),
     open: c => withoutDirectScope(() => serial(c.init.sessionId, () => acquire(c))),
     release: (id, expected) => serial(id, () => release(id, expected)),
-    switchAccount: (id, from, to, restore) => serial(id, () => switchAccount(id, from, to, restore)),
+    switchAccount: (id, from, to, restore) => serial(id, async () => {
+      await switchAccount(id, from, to, restore);
+      if (from !== to) {
+        mailbox.detach(id);
+        mailbox.wakeHead(id);
+      }
+    }),
     running: (type, accountId) => workers(type, accountId).length + residents(type, accountId),
     busy: (type, accountId) => workers(type, accountId).filter(s => s.busy).length,
     pids(type, accountId) {

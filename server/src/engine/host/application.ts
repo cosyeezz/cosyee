@@ -5,9 +5,9 @@ import { createLocalDualRuntime } from './assemble.js';
 import { createAppTools, type AppToolContext } from './appTools.js';
 import { setupFault } from '../runtime/ready.js';
 import type { ForkIntent } from '../runtime/operations.js';
-import type { LocalDualContext, LocalDualOptions, LocalDualRuntime } from './localTypes.js';
+import type { LocalDualContext, LocalDualOptions, LocalDualRuntime, MainMailboxHost } from './localTypes.js';
 import { readHasAnyTurn, readRecord } from '../runtime/store.js';
-import { createV2MainEngine, type V2MainEngine, type V2MainOptions } from './mainEngine.js';
+import { createV2MainEngine, type LocalMainEngine, type V2MainEngine, type V2MainOptions } from './mainEngine.js';
 import { ApplicationQueue } from './applicationQueue.js';
 import { startInputs } from './appResources.js';
 
@@ -30,7 +30,7 @@ export class DualApplication {
   private queues?: ApplicationQueue;
   private disposed = false;
   private disposal?: Promise<void>;
-  private readonly owners = new Map<string, V2MainEngine>();
+  private readonly owners = new Map<string, LocalMainEngine>();
   // A replacement may itself close without ever opening the old session.
   // Keep every outstanding close visible until its own promise succeeds.
   private readonly retiring = new Map<string, Set<V2MainEngine>>();
@@ -45,6 +45,14 @@ export class DualApplication {
   ) {}
 
   private readonly unused = new Set<string>();
+  private readonly shutdown = new AbortController();
+  private host?: MainMailboxHost;
+
+  /** Manager 构造后登记，不在此处打开引擎库或放行恢复。 */
+  connectMailbox(host: MainMailboxHost) {
+    if (this.host || this.disposed) throw fault('CONFLICT', '信箱宿主已登记或已关闭');
+    this.host = host;
+  }
 
   get local(): LocalDualRuntime {
     if (this.disposed) throw fault('ENGINE_UNAVAILABLE', '本机引擎服务已关闭');
@@ -55,7 +63,15 @@ export class DualApplication {
         const tools = createAppTools(options);
         this.tools = tools;
         return tools;
-      } });
+      } }, {
+        signal: this.shutdown.signal,
+        host: () => {
+          if (!this.host || this.disposed) throw fault('ENGINE_UNAVAILABLE', '信箱宿主尚未登记或已关闭');
+          return this.host;
+        },
+        owner: id => this.owners.get(id),
+        retiring: id => Array.from(this.retiring.get(id) ?? [], owner => owner.whenClosed()),
+      });
     } catch (error) {
       this.tools = undefined;
       if (error instanceof EngineFault) throw error;
@@ -142,6 +158,7 @@ export class DualApplication {
     const local = this.local;
     const prior = this.owners.get(id);
     if (prior?.alive) throw fault('CONFLICT', '同一会话仍有运行中的实例');
+    if (prior) local.mailbox.detach(id);
     if (prior && !prior.exited) {
       const pending = this.retiring.get(id) ?? new Set<V2MainEngine>();
       this.retiring.set(id, pending);
@@ -153,7 +170,7 @@ export class DualApplication {
       prior.shutdown();
     }
     let session: EngineSession | undefined;
-    const runner: V2MainEngine = createV2MainEngine({
+    const runner = createV2MainEngine({
       init, engine, accountId, onContext, onConfigured: context.onConfigured,
       stage: (messageId, send) => local.store.stage(id, messageId, send),
       onDelivery: messageId => {
@@ -196,6 +213,7 @@ export class DualApplication {
       },
     });
     this.owners.set(id, runner);
+    if (prior) local.mailbox.wakeHead(id);
     // A failed close must remain visible to switch/dispose callers. Observe the
     // promise even when the idle timer initiates shutdown without a waiter.
     void runner.whenClosed().then(() => {
@@ -258,6 +276,7 @@ export class DualApplication {
 
   dispose(): Promise<void> {
     this.disposed = true;
+    this.shutdown.abort();
     return this.disposal ??= this.closeOwners();
   }
 

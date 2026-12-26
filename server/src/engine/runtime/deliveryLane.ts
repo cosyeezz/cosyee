@@ -40,6 +40,7 @@ export abstract class DeliveryLane {
   abstract invalidateRecovery(id: string): void;
   abstract hold(id: string, reason: 'compact' | 'restart' | 'switch' | 'handoff'): Promise<void>;
   abstract release(id: string, reason: 'compact' | 'restart' | 'switch' | 'handoff'): Promise<void>;
+  abstract finishCompact(id: string, restart: boolean): void;
   abstract carryRecovery(id: string): () => void;
   abstract recoveryPermit(id: string, instance: () => unknown): (() => boolean) | undefined;
   abstract detach(id: string): void;

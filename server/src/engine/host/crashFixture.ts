@@ -648,7 +648,9 @@ export function crashFixture(
       };
     })() : undefined;
     const dual = new DualApplication(() => ({ accounts, database: path.join(dir, 'engine.db'),
-      ...(routing ? { routing, claudeGuest: CLAUDE_GUEST_INSTALL } : {}),
+      ...(routing ? { routing, claudeGuest: CLAUDE_GUEST_INSTALL,
+        mailboxVm: { host: vmHost, usesVm: (id: string) => configuredAccounts?.some(
+          account => account.id === boundTo(id) && account.placement === 'vm') === true } } : {}),
       codexAccounts: engine === 'claude' ? { list: () => ({ list: [] }), accountFor: () => null } : {
         list: () => ({ list: [{ id: 'a', label: 'A', loggedIn: true, active: true }] }),
         accountFor: (id: string) => id === 'a' ? { id, dir: codexHome } : null } }) as unknown as Omit<LocalDualOptions, 'createAppTools'>);

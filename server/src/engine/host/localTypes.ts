@@ -10,9 +10,25 @@ import type { RunnerInit } from '../../claude/runnerTypes.js';
 import type { ToolResults } from '../../toolResults/index.js';
 import type { AccountGate, DriverProcess, EngineSession, EngineAdapter, GuestInstall, VmHost } from '../contract.js';
 import type { RuntimeRegistry, RegistryOptions } from '../runtime/index.js';
-import type { RecordData, Store } from '../runtime/store.js';
+import type { MailboxDeps } from '../../session/mailbox.js';
+import type { LocalMainEngine, V2MainEngine } from './mainEngine.js';
+import type { Opening, RecordData, Store } from '../runtime/store.js';
 import type { Evidence } from '../runtime/nativeEvidence.js';
 import type { createAppTools, AppToolOptions } from './appTools.js';
+
+export type MainBinding = Omit<Opening, 'at'>;
+export type MainMailboxHost = Required<Pick<MailboxDeps,
+  'onQueueChange' | 'onQueueEmpty' | 'onDeliveryDeferred' | 'onDeliveryUnknown'>> & {
+  /** 走正常的业务登记路径，包含工具权限、账号租约和退出回调。 */
+  create(id: string, binding: MainBinding, config: SessionConfig | undefined): V2MainEngine;
+  matches(id: string, binding: MainBinding): boolean;
+};
+export interface MainMailboxOwners {
+  host(): MainMailboxHost;
+  owner(id: string): LocalMainEngine | undefined;
+  retiring(id: string): Promise<void>[];
+  signal: AbortSignal;
+}
 
 export interface LocalDualContext {
   engine: MainEngineId;

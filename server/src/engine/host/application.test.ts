@@ -415,7 +415,8 @@ it('rejects a purge while switching, then closes the idle owner before forgettin
 it('does not lose a failed prior owner when a replacement is closed before opening', async () => {
   const { dual, manager } = fixture();
   const dispose = vi.fn(async () => {});
-  dual['runtime'] = { dispose } as never;
+  const detach = vi.fn(), wake = vi.fn();
+  dual['runtime'] = { dispose, mailbox: { detach, wakeHead: wake } } as never;
   const error = new Error('old owner not closed');
   const prior = { shutdown: vi.fn(), whenClosed: () => Promise.reject(error), alive: false, exited: false };
   dual['owners'].set(id, prior as never);
@@ -424,6 +425,8 @@ it('does not lose a failed prior owner when a replacement is closed before openi
       engine: 'claude', accountId: 'dev',
       init: { sessionId: id, cwd: '.', config, hooks: { onStatus: vi.fn(), onExit: vi.fn() } },
     } as never);
+    expect(detach).toHaveBeenCalledWith(id);
+    expect(wake).toHaveBeenCalledWith(id);
     next.shutdown();
     await next.whenClosed();
     await expect(dual.dispose()).rejects.toMatchObject({ errors: [error] });

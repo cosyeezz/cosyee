@@ -1161,6 +1161,13 @@ export class SessionMailbox extends DeliveryLane implements Mailbox {
     if (!itemOnly(reason)) this.releaseSync(sessionId, reason);
   }
 
+  /** 打开会话时同步清理遗留压缩；无压缩时不能重入正在准备的队首。 */
+  finishCompact(id: string, restart: boolean) {
+    if (this.disposed || (!this.sessionHolds.get(id)?.has('compact') && !this.recordedHoldReasons(id).includes('compact'))) return;
+    if (restart) this.applyHoldSync(id, 'restart');
+    this.releaseSync(id, 'compact');
+  }
+
   private releaseSync(sessionId: string, reason: HoldReason): void {
     if (this.disposed) return;
     this.clearHoldSync(sessionId, reason);

@@ -129,7 +129,13 @@ function queueItem(item: EngineQueueItem): QueueItem {
   return { id: item.messageId, text, mode: item.mode === 'steer' ? 'next' : 'later', at: item.at, held: item.heldReason };
 }
 
-export function createV2MainEngine(options: V2MainOptions): V2MainEngine {
+export interface LocalMainEngine extends V2MainEngine {
+  readonly closing: boolean;
+  prepareMainDelivery(item: EngineQueueItem, next: SessionConfig | undefined, urgent: boolean,
+    current: () => boolean): ReturnType<Session['prepareDelivery']>;
+}
+
+export function createV2MainEngine(options: V2MainOptions): LocalMainEngine {
   const { init, engine, accountId } = options;
   const { hooks, sessionId, cwd, promptStore } = init;
   const acp = isAcpEngine(engine);
@@ -156,6 +162,7 @@ export function createV2MainEngine(options: V2MainOptions): V2MainEngine {
   let applied: SessionConfig | undefined;
   let settingsRevision = -1;
   let desiredSeq = 0;
+  let settingsAt = -Infinity;
   let pendingConfig: number | undefined;
   let ultraWarning: string | undefined;
   function warnUltra(message: string) {
@@ -381,7 +388,9 @@ export function createV2MainEngine(options: V2MainOptions): V2MainEngine {
       completed: previous => agyRotationCompleted(previous, session instanceof Session ? session.record.native : undefined),
     } : undefined,
     holdQueued: () => { if (session instanceof Session) session.compactHeld.holdPending(); },
-    unhold: () => { if (session instanceof Session) session.compactHeld.release(parked ? 'restart' : 'send'); },
+    unhold: () => {
+      if (session instanceof Session) session.registry.mailbox.finishCompact(sessionId, parked);
+    },
     tidy: (messageId, steer) => run('压缩前整理', async s => {
       const text = init.decisions?.compactContext({ sessionId, phase: 'before' });
       if (!text) throw fault('UNSUPPORTED', '没有整理提示');
@@ -907,10 +916,26 @@ export function createV2MainEngine(options: V2MainOptions): V2MainEngine {
       throw error;
     });
   }
-  const main: V2MainEngine = {
+  const main: LocalMainEngine = {
+    get closing() { return closing; },
     engine, accountId, sessionId, cwd, pid: undefined,
     caps: mainCaps(engine),
     get status() { return status; }, get config() { return config; },
+    prepareMainDelivery(item, next, urgent, current) {
+      const valid = guard(current);
+      const seq = desiredSeq;
+      return run('准备投递', async s => {
+        const target = local(s);
+        if (!valid() || compaction.active || (!urgent && target.busy && (acp || item.mode !== 'steer'))) {
+          return { status: 'busy' as const };
+        }
+        // 排队期间用户显式更新过的设置优先；等待配置时的新设置由后续串行命令应用。
+        if (next && item.at > settingsAt && seq === desiredSeq) config = { ...next };
+        await apply(s, config, seq);
+        if (!valid()) return { status: 'busy' as const };
+        return target.prepareDelivery(item, urgent);
+      }, true);
+    },
     get phase() {
       const p = state.phase;
       return p === 'generating' || p === 'waiting-user' || p === 'tool-running' || p === 'tool-boundary' ? p : null;
@@ -1110,6 +1135,7 @@ export function createV2MainEngine(options: V2MainOptions): V2MainEngine {
     markInputsChanged: checkInputs,
     get configPending() { return pendingConfig !== undefined; },
     setConfig(next) {
+      settingsAt = Date.now();
       config = { ...next };
       const seq = pendingConfig = ++desiredSeq;
       const done = () => { if (pendingConfig === seq) pendingConfig = undefined; };
