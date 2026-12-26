@@ -536,7 +536,11 @@ export function createV2MainEngine(options: V2MainOptions): LocalMainEngine {
         break;
       }
       case 'request': case 'request.closed': syncCards(); break;
-      case 'queue': hooks.onQueue?.(queue()); break;
+      case 'queue':
+        // 用户说了新话就重新计数，不等它投递：排队期间再提醒会和新要求冲突。
+        if (state.queue.some(q => !prior.queue.some(p => p.messageId === q.messageId))) streak.reset();
+        hooks.onQueue?.(queue());
+        break;
       case 'settings': case 'phase': case 'status': break;
       case 'background': case 'context': case 'compaction': break;
       case 'notice':
