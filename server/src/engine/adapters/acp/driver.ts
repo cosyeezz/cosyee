@@ -2,7 +2,7 @@ import { mkdir, unlink, writeFile } from 'node:fs/promises';
 import { randomUUID } from 'node:crypto';
 import path from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
-import type { EngineBackgroundTask, EngineContextUsage, EngineModel, EngineUsage } from '@cosyee/shared';
+import { preferContextWindow, resolveContextWindow, type ContextWindowInput, type ContextWindowResult, type ContextWindowSource, type EngineBackgroundTask, type EngineContextUsage, type EngineModel, type EngineUsage } from '@cosyee/shared';
 import { fault, type DriverCompactOptions, type DriverContext, type DriverInventory, type DriverPatch, type DriverStart } from '../../contract.js';
 import { shorten } from '../../shared/toolOutput.js';
 import { resultHook } from '../codebuddy/hook.js';
@@ -220,6 +220,7 @@ export class AcpSession extends Session {
         // load 后即使相同也要设，否则历史回放会吞掉本轮 usage_update。
         await this.rpc.request('session/set_model', { sessionId: this.sid, modelId: model });
       } else await this.set('model', model);
+      if (model !== this.model) this.lastWindow = null;
       this.model = model;
     }
     if (patch.effort !== undefined) {
@@ -283,13 +284,18 @@ export class AcpSession extends Session {
       }
     }
     // 接口上的占用都是 CLI 本地估算，CodeBuddy 在回合结束时换成会话记录里的真实值。
-    if (kind === 'usage_update' && number(u.used)) this.contextUsage(u.used, number(u.size) || this.modelWindow(), true);
+    if (kind === 'usage_update' && number(u.used)) {
+      const win = this.resolveWindow({ measured: number(u.size), catalog: this.modelWindow(), model: this.model });
+      this.contextUsage(u.used, win.tokens, true, undefined, win.source);
+    }
     if (meta?.kind === 'context_usage') {
       const v = kiroContext(meta, this.windows?.get(this.model));
       if (v) {
         if (v.measured && v.window) this.windows?.learn(this.model, v.window);
         this.compactAt = v.compactAt;
-        this.contextUsage(v.used, v.window, true, v.percent);
+        // Kiro 接口只给百分比，usedTokens 始终按窗口反推估算，因此保持 estimated=true。
+        const win = this.resolveWindow({ measured: v.window });
+        this.contextUsage(v.used, win.tokens, true, v.percent, win.source);
       }
     }
     const point = meta?.kind === 'turn_completion' ? kiroCredits(this.sid, meta) : kind === 'usage_update' ? this.code?.push(u) : undefined;
@@ -303,7 +309,10 @@ export class AcpSession extends Session {
     let reported: number | null = null;
     if (compacted && this.type === 'dsh') {
       const after = reported = number(u.after ?? u.tokensAfter ?? u.usedAfter ?? u.used);
-      if (after !== null) this.contextUsage(after, this.usage?.windowTokens ?? null, true);
+      if (after !== null) {
+        const win = this.resolveWindow({ catalog: this.modelWindow(), model: this.model });
+        this.contextUsage(after, win.tokens, true, undefined, win.source);
+      }
     }
     if (this.compactReceipt) {
       if (compacted) {
@@ -379,10 +388,17 @@ export class AcpSession extends Session {
 
   private modelWindow() { return this.models.find(m => m.id === this.model)?.contextWindow ?? null; }
 
-  protected override contextUsage(used: number | null, window: number | null, estimated = false, percent?: number) {
+  private lastWindow: ContextWindowResult | null = null;
+  private resolveWindow(input: ContextWindowInput): ContextWindowResult {
+    this.lastWindow = preferContextWindow(this.lastWindow, resolveContextWindow(input));
+    return this.lastWindow;
+  }
+
+  protected override contextUsage(used: number | null, window: number | null, estimated = false, percent?: number, windowSource?: ContextWindowSource) {
     this.usage = { usedTokens: used, windowTokens: window, estimated, asOf: Date.now(),
       percent: percent ?? (window && used != null ? used * 100 / window : null),
-      ...(this.compactAt !== undefined && { compactAt: this.compactAt }) };
+      ...(this.compactAt !== undefined && { compactAt: this.compactAt }),
+      ...(windowSource && windowSource !== 'unknown' && { windowSource }) };
     this.emit({ kind: 'context', data: this.usage });
   }
 
@@ -407,7 +423,7 @@ export class AcpSession extends Session {
     if (p.event === 'limit' && number(p.compactAt)) {
       this.compactAt = p.compactAt;
       const u = this.usage;
-      if (u) this.contextUsage(u.usedTokens, u.windowTokens, u.estimated, u.percent ?? undefined);
+      if (u) this.contextUsage(u.usedTokens, u.windowTokens, u.estimated, u.percent ?? undefined, u.windowSource);
     }
     if (p.event === 'job' && p.id) this.task(String(p.id), { kind: p.jobKind, description: p.description, command: p.command,
       toolUseId: p.toolUseId, outputPath: p.outputPath, state: p.state, startedAt: p.startedAt, endedAt: p.endedAt });
@@ -476,8 +492,10 @@ export class AcpSession extends Session {
         for (const { id, usage, request } of points) this.point(id, { ...usage, ...this.code!.amounts(id), final: true }, request);
         // 压缩那次请求自己的占用不是压缩后的占用。
         const before = this.usage?.usedTokens;
-        if (contextTokens && !(this.compacting && before && contextTokens >= before))
-          this.contextUsage(contextTokens, this.usage?.windowTokens ?? this.modelWindow());
+        if (contextTokens && !(this.compacting && before && contextTokens >= before)) {
+          const win = this.resolveWindow({ catalog: this.modelWindow(), model: this.model });
+          this.contextUsage(contextTokens, win.tokens, false, undefined, win.source);
+        }
       }
     } catch {
       if (controller.signal.aborted) return;

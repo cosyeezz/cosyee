@@ -6,7 +6,7 @@ import type { DiskSkill } from './skillsDisk.js';
 import { engineToolLoad, type EngineExposure } from './engine/kit/catalog.js';
 import type { EngineId } from './engine/types.js';
 import { allocateLargestRemainder, classifyTools, STATIC_DEFERRED_TOOLS, type TranscriptToolState, weightOfTool } from './toolLoad.js';
-import { compareSkills, correctAgentTokens, isCosyeeSkill, skillBase, type ContextMcpServer, type ContextSkill, type ContextUsage, type SkillMode, type ToolLoadEntry, type ToolLoadSource, type ToolTokenEntry } from '@cosyee/shared';
+import { compareSkills, correctAgentTokens, isCosyeeSkill, resolveContextWindow, skillBase, type ContextMcpServer, type ContextSkill, type ContextUsage, type SkillMode, type ToolLoadEntry, type ToolLoadSource, type ToolTokenEntry } from '@cosyee/shared';
 
 type Raw = Record<string, any>; // eslint-disable-line @typescript-eslint/no-explicit-any
 
@@ -230,7 +230,7 @@ function mcpServerOf(toolName: string): string {
 
 /** 不下发 path 等本机路径字段，只取名字与 token 数。 */
 export function toContextUsage(raw: Raw, at: number = Date.now(), extra: ContextExtra = {}): ContextUsage {
-  const max = num(raw.maxTokens);
+  const max = resolveContextWindow({ measured: raw.maxTokens }).tokens ?? 0;
   const rawUsed = num(raw.totalTokens);
   const cats: Raw[] = Array.isArray(raw.categories) ? raw.categories : [];
 

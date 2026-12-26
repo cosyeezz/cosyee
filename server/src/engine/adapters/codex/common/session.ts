@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import type { ConfigField, ConfigFieldResult, EngineContextUsage, EngineError, EngineReply, EngineUsage } from '@cosyee/shared';
+import type { ConfigField, ConfigFieldResult, ContextWindowSource, EngineContextUsage, EngineError, EngineReply, EngineUsage } from '@cosyee/shared';
 import { EngineFault, fault, toEngineError, type DriverCompactOptions, type DriverContext, type DriverInventory, type DriverMessage, type DriverPatch,
   type DriverSession, type DriverStart, type NativeSessionRef } from '../../../contract.js';
 import { CcShaper, type EngineEvent } from './frames.js';
@@ -165,9 +165,10 @@ export abstract class Session implements DriverSession, Listener {
       model: this.model, at: Date.now() } });
   }
 
-  protected contextUpdate(used: number | null, size: number | null) {
+  protected contextUpdate(used: number | null, size: number | null, windowSource?: ContextWindowSource) {
     this.contextValue = { usedTokens: used, windowTokens: size, percent: used != null && size ? used * 100 / size : null,
-      estimated: false, asOf: Date.now(), ...(this.compactAt !== undefined && { compactAt: this.compactAt }) };
+      estimated: false, asOf: Date.now(), ...(this.compactAt !== undefined && { compactAt: this.compactAt }),
+      ...(windowSource && windowSource !== 'unknown' && { windowSource }) };
     this.emit({ kind: 'context', data: this.contextValue });
   }
 

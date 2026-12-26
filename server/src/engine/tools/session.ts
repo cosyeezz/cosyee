@@ -270,7 +270,7 @@ export class EngineTools {
     const display: EngineToolActivity = { callId, toolUseId, toolId: id, name: d.name, source: d.source,
       server: d.server, started: true, phase: 'running' };
     this.active.set(callId, { display, revoked, subagent });
-    const executed = beginSpan('tool.execute');
+    const executed = beginSpan('tool.execute', { operationId: callId });
     let phase: EngineToolActivity['phase'] = 'error';
     try {
       if (signal.aborted) throw cancelled();

@@ -1,4 +1,4 @@
-import { appendHandoff, classifyBackgroundTask, HANDOFF_BLOCK, type ConfigField, type ConfigFieldResult, type EngineBackgroundTask,
+import { appendHandoff, classifyBackgroundTask, HANDOFF_BLOCK, preferContextWindow, resolveContextWindow, type ConfigField, type ConfigFieldResult, type ContextWindowResult, type EngineBackgroundTask,
   type EngineContextUsage, type EngineModel, type EngineReply, type EngineTurnEnd, type EngineUsage, type ReplyResult } from '@cosyee/shared';
 import { fault, notSent, toEngineError, type DriverCompactOptions, type DriverContext, type DriverEvent, type DriverMessage, type DriverPatch,
   type DriverSession, type DriverStart, type NativeSessionRef } from '../../contract.js';
@@ -31,6 +31,7 @@ export class ClaudeSession implements DriverSession {
   private initTools?: string[];
   private turn?: { id: string; interrupted: boolean; text?: string; limit?: Json; compacted?: boolean };
   private lastContext: EngineContextUsage | null = null;
+  private lastWindow: ContextWindowResult | null = null;
   /** 主代理正在流式输出的那次请求 */
   private streamed?: EngineUsage;
   private readonly cards = new Map<string, Json>();
@@ -159,6 +160,9 @@ export class ClaudeSession implements DriverSession {
     if (this.exited) return this.lastContext;
     const raw = await this.cli.request('get_context_usage');
     this.lastContext = contextFrom(raw);
+    if (this.lastContext.windowTokens != null) {
+      this.lastWindow = preferContextWindow(this.lastWindow, { tokens: this.lastContext.windowTokens, source: 'measured' });
+    }
     return this.lastContext;
   }
 
@@ -166,6 +170,9 @@ export class ClaudeSession implements DriverSession {
     if (this.exited) return null;
     const raw = await this.cli.request('get_context_usage');
     this.lastContext = contextFrom(raw);
+    if (this.lastContext.windowTokens != null) {
+      this.lastWindow = preferContextWindow(this.lastWindow, { tokens: this.lastContext.windowTokens, source: 'measured' });
+    }
     return raw;
   }
 
@@ -303,7 +310,7 @@ export class ClaudeSession implements DriverSession {
     void this.cli.request('interrupt', {}, 5000).catch(() => {});
   }
 
-  private async refreshSettings() {
+  private async refreshSettings(clearOnModelChange = true) {
     const cli = this.cli, read = ++this.settingsRead;
     const response = await cli.request('get_settings').catch(() => null);
     // 就绪时异步查询，不能让旧进程或较早请求覆盖切换后的状态。
@@ -313,6 +320,10 @@ export class ClaudeSession implements DriverSession {
     if (!a) {
       this.emit({ kind: 'notice', data: { level: 'warn', code: 'ULTRACODE', message: '无法确认超强模式的实际状态' } });
       return;
+    }
+    if (clearOnModelChange && typeof a.model === 'string' && this.spec.model && a.model !== this.spec.model) {
+      this.lastWindow = null;
+      this.lastContext = null;
     }
     const data = {
       ...(typeof a.model === 'string' && { model: a.model }),
@@ -326,6 +337,7 @@ export class ClaudeSession implements DriverSession {
 
   async configure(patch: DriverPatch) {
     const fields: Partial<Record<ConfigField, ConfigFieldResult>> = {};
+    const prevModel = this.spec.model;
     if (patch.resources) {
       const next = { ...this.spec, resources: patch.resources };
       const desired = policy(next);
@@ -375,8 +387,15 @@ export class ClaudeSession implements DriverSession {
       }
     }
     if (hasFlags || fields.model && !fields.model.error) {
-      const actual = await this.refreshSettings();
-      if (fields.model && !fields.model.error) fields.model.actual = this.spec.model = actual?.model ?? this.spec.model;
+      const actual = await this.refreshSettings(!(fields.model && !fields.model.error));
+      if (fields.model && !fields.model.error) {
+        const nextModel = actual?.model ?? this.spec.model;
+        fields.model.actual = this.spec.model = nextModel;
+        if (nextModel !== prevModel) {
+          this.lastWindow = null;
+          this.lastContext = null;
+        }
+      }
       if ('effortLevel' in flags && !fields.effort) {
         this.spec.effort = actual?.effort ?? (rejected ? this.spec.effort : patch.effort);
         fields.effort = { effective: 'next-turn', actual: this.spec.effort ?? undefined };
@@ -797,9 +816,12 @@ export class ClaudeSession implements DriverSession {
     }
     if (msg.parent_tool_use_id || !this.turn) return;
     if (usage && usage.input != null) {
-      const window = this.models.find(m => m.id === (this.spec.model ?? usage.model))?.contextWindow;
+      const model = this.spec.model ?? usage.model;
+      const catalog = this.models.find(m => m.id === model)?.contextWindow;
+      const resolved = preferContextWindow(this.lastWindow, resolveContextWindow({ catalog, model }));
+      this.lastWindow = resolved;
       const totalTokens = usage.input + (usage.cacheRead ?? 0) + (usage.cacheWrite ?? 0) + (usage.output ?? 0);
-      this.lastContext = contextFrom({ totalTokens, maxTokens: window }, true);
+      this.lastContext = contextFrom({ totalTokens, maxTokens: resolved.tokens }, true, resolved.source);
       this.emit({ kind: 'context', data: this.lastContext });
     }
     const content = msg.message?.content;
@@ -857,7 +879,7 @@ export class ClaudeSession implements DriverSession {
       this.startCompaction('auto');
       if (this.turn) this.turn.compacted = true;
       const metadata = msg.compact_metadata ?? {};
-      this.lastContext = contextFrom({ totalTokens: metadata.post_tokens, maxTokens: this.lastContext?.windowTokens });
+      this.lastContext = contextFrom({ totalTokens: metadata.post_tokens, maxTokens: this.lastContext?.windowTokens }, false, this.lastWindow?.source);
       this.emit({ kind: 'context', data: this.lastContext });
       if (this.compacting?.trigger === 'auto') this.endCompaction();
       return;
@@ -903,9 +925,11 @@ export class ClaudeSession implements DriverSession {
       end.outcome = 'error';
       end.error = failure(msg, turn.limit);
     } else if (typeof msg.result === 'string' && !this.compacting) end.text = msg.result || turn.text;
-    const window = msg.modelUsage?.[this.spec.model ?? '']?.contextWindow;
-    if (window && this.lastContext) {
-      this.lastContext = contextFrom({ totalTokens: this.lastContext.usedTokens, maxTokens: window }, this.lastContext.estimated);
+    const measured = msg.modelUsage?.[this.spec.model ?? '']?.contextWindow;
+    if (this.lastContext && typeof measured === 'number' && Number.isFinite(measured) && measured > 0) {
+      const upgraded = preferContextWindow(this.lastWindow, resolveContextWindow({ measured }));
+      this.lastWindow = upgraded;
+      this.lastContext = contextFrom({ totalTokens: this.lastContext.usedTokens, maxTokens: upgraded.tokens }, this.lastContext.estimated, upgraded.source);
       this.emit({ kind: 'context', data: this.lastContext });
     }
     // 等待型后台任务可能在 result 后继续输出，常驻任务允许后续自行开轮。

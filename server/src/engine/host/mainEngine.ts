@@ -580,10 +580,14 @@ export function createV2MainEngine(options: V2MainOptions): V2MainEngine {
       if (!tasks.length && prior.background.length) hooks.onTasksEmpty?.();
     }
     if (state.context && state.context !== prior.context) {
-      options.onContext?.(state.context);
-      const { usedTokens, windowTokens } = state.context;
-      if (ran && usedTokens !== null && windowTokens) {
-        compaction.usage(usedTokens, windowTokens, state.context.compactAt);
+      // 实测与目录都缺失、仅按模型名推断的窗口只用于展示，不触发宿主自动压缩和提醒（Agy 改前已按模型名推断，保持原行为）。
+      const inferredOnly = engine !== 'agy' && state.context.windowSource === 'inferred' && state.context.usedTokens !== null;
+      if (!inferredOnly) {
+        options.onContext?.(state.context);
+        const { usedTokens, windowTokens } = state.context;
+        if (ran && usedTokens !== null && windowTokens) {
+          compaction.usage(usedTokens, windowTokens, state.context.compactAt);
+        }
       }
     }
     if (state.compaction && state.compaction !== prior.compaction) {

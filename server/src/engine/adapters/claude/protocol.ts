@@ -1,4 +1,4 @@
-import type { EngineContextUsage, EngineError, EngineModel, EngineUsage, QuotaWindow } from '@cosyee/shared';
+import { resolveContextWindow, type ContextWindowSource, type EngineContextUsage, type EngineError, type EngineModel, type EngineUsage, type QuotaWindow } from '@cosyee/shared';
 import type { Json } from './resources.js';
 
 const number = (n: unknown) => typeof n === 'number' && Number.isFinite(n) ? n : null;
@@ -46,12 +46,15 @@ export function quotaFrom(raw: Json): QuotaWindow[] | null {
   return windows.length ? windows : null;
 }
 
-export function contextFrom(raw: Json, estimated = false): EngineContextUsage {
-  const windowTokens = number(raw.maxTokens);
+export function contextFrom(raw: Json, estimated = false, windowSource?: ContextWindowSource): EngineContextUsage {
+  const resolved = resolveContextWindow({ measured: raw.maxTokens });
+  const windowTokens = resolved.tokens;
+  const source = windowSource ?? (resolved.source !== 'unknown' ? resolved.source : undefined);
   const usedTokens = number(raw.totalTokens);
   const compactAt = number(raw.autoCompactThreshold);
   return { windowTokens, usedTokens, estimated, asOf: Date.now(),
     ...(compactAt !== null && { compactAt }),
+    ...(source && source !== 'unknown' && { windowSource: source }),
     percent: number(raw.percentage) ?? (windowTokens && usedTokens != null ? usedTokens * 100 / windowTokens : null) };
 }
 

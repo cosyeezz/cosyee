@@ -1,6 +1,8 @@
 // 通用单轮辅助文本生成：按配置顺序遍历路线候选链 [主候选, ...fallbacks]，
 // 同候选内支持额度耗尽换号；支持自定义 systemPrompt、rawMessage、超时、结果校验清洗与用量回调。
-import type { CachePoint, SubagentRoute } from '@cosyee/shared';
+import type { CachePoint, LedgerAccountKind, LedgerBackend, SubagentRoute } from '@cosyee/shared';
+import { cachePointToRequest, emitLedgerRequest } from '../ledger/collect/common.js';
+import type { LedgerRequest } from '../ledger/sink.js';
 import { routeChain } from '../delegate/routes.js';
 import { proxyPending, waitProxyReady } from '../proxy/runtime.js';
 import {
@@ -29,7 +31,8 @@ export interface AuxiliaryTextRequest {
   signal?: AbortSignal;
   /** 校验并清洗模型输出；返回 null 视为该次生成无效，继续尝试下一候选 */
   validate?: (raw: string) => string | null;
-  onUsage?: (info: AuxiliaryTextUsageInfo) => void;
+  /** 用量记账回调（必填，避免辅助模型调用漏记账） */
+  onUsage: (info: AuxiliaryTextUsageInfo) => void;
 }
 
 export interface AuxiliaryTextResult {
@@ -43,6 +46,39 @@ export interface AuxiliaryTextDeps {
   factory: TranslateRunnerFactory;
   quota?: TranslateQuotaHooks;
   log?: (msg: string) => void;
+}
+
+export interface AuxiliaryUsageRecorderOptions {
+  /** 账本行 id 前缀（如 `title:${sessionId}`、`keep-login-rule:${siteId}`），最终 id 为 `${idPrefix}:${point.id}` */
+  idPrefix: string;
+  agent: string;
+  session: string | null;
+  resolveAccountKind: (backend: LedgerBackend, account: string) => LedgerAccountKind;
+  emit?: (req: LedgerRequest) => void;
+}
+
+/** 构造辅助模型单轮调用的账本记账回调（标题、规则建议等共用） */
+export function createAuxiliaryUsageRecorder(opts: AuxiliaryUsageRecorderOptions): AuxiliaryTextRequest['onUsage'] {
+  const emit = opts.emit ?? emitLedgerRequest;
+  return ({ step, point, meta }) => {
+    try {
+      if (!point.id) return;
+      const account = meta.account || 'default';
+      const accountKind = meta.accountKind ?? opts.resolveAccountKind(meta.backend, account);
+      emit(cachePointToRequest(point, {
+        backend: meta.backend,
+        id: `${opts.idPrefix}:${point.id}`,
+        at: point.at ?? Date.now(),
+        account,
+        accountKind,
+        session: opts.session,
+        layer: 'internal',
+        agent: opts.agent,
+        toolUseId: null,
+        effort: step.effort ?? null,
+      }));
+    } catch { /* 用量只为记账 */ }
+  };
 }
 
 function errorAccount(e: unknown): string | undefined {
@@ -89,15 +125,11 @@ export async function runAuxiliaryText(deps: AuxiliaryTextDeps, req: AuxiliaryTe
           images: req.images,
           signal: ac.signal,
           onDelta: () => {},
-          ...(req.onUsage
-            ? {
-                onUsage: (point, meta) => {
-                  try {
-                    req.onUsage!({ step, accountId: meta.account ?? runner.accountId, point, meta });
-                  } catch { /* 用量只为记账 */ }
-                },
-              }
-            : {}),
+          onUsage: (point, meta) => {
+            try {
+              req.onUsage({ step, accountId: meta.account ?? runner.accountId, point, meta });
+            } catch { /* 用量只为记账 */ }
+          },
         });
         rawText = res.text;
         model = res.model;

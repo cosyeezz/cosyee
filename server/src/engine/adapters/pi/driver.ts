@@ -2,7 +2,7 @@ import { piModelProbe } from './probe.js';
 import { randomUUID } from 'node:crypto';
 import { access, mkdir, readFile, realpath, rm, stat, writeFile } from 'node:fs/promises';
 import path from 'node:path';
-import type { EngineCompaction, EngineError, EngineModel } from '@cosyee/shared';
+import { preferContextWindow, resolveContextWindow, type ContextWindowResult, type EngineCompaction, type EngineError, type EngineModel } from '@cosyee/shared';
 import { fault, notSent, type DriverCompactOptions, type DriverContext, type DriverInventory, type DriverMessage,
   type DriverPatch, type DriverStart, type NativeSessionRef } from '../../contract.js';
 import { safeName } from '../acp/migrate.js';
@@ -71,7 +71,7 @@ async function images(messages: DriverMessage[], cwd: string) {
   return list;
 }
 
-class PiSession extends Session {
+export class PiSession extends Session {
   private file = '';
   private seen?: DriverInventory;
   private streamed = new Set<number>();
@@ -404,7 +404,10 @@ class PiSession extends Session {
     const actualModel = state.model && typeof state.model.provider === 'string' && typeof state.model.id === 'string'
       ? state.model.provider + '/' + state.model.id : this.model;
     if (syncModel && actualModel !== selected) throw fault('MODEL_UNAVAILABLE', 'Pi 没有采用指定模型');
-    if (actualModel) this.model = actualModel;
+    if (actualModel) {
+      if (actualModel !== this.model) this.lastWindow = null;
+      this.model = actualModel;
+    }
     const actualLevel = typeof state.thinkingLevel === 'string' ? normalizePiLevel(state.thinkingLevel) : null;
     if (targetLevel !== null && actualLevel !== targetLevel) throw fault('UNSUPPORTED', 'Pi 没有采用指定思考档位');
     if (actualLevel) this.effort = piLevelToEffort(actualLevel);
@@ -412,11 +415,16 @@ class PiSession extends Session {
     this.emit({ kind: 'settings', data: { model: this.model, effort: this.effort } });
   }
 
+  private lastWindow: ContextWindowResult | null = null;
   async inventory() { return this.seen!; }
   override async context() {
     const stats = await this.rpc.request('get_session_stats');
     const c = stats.contextUsage;
-    if (c) this.contextUsage(number(c.tokens), number(c.contextWindow) ?? this.window());
+    if (c) {
+      const win = preferContextWindow(this.lastWindow, resolveContextWindow({ measured: number(c.contextWindow), catalog: this.window(), model: this.model }));
+      this.lastWindow = win;
+      this.contextUsage(number(c.tokens), win.tokens, false, undefined, win.source);
+    }
     return this.usage ?? null;
   }
   private window() { return this.models.find(m => m.id === this.model)?.contextWindow ?? null; }
@@ -590,8 +598,12 @@ class PiSession extends Session {
     const values = { input: number(u.input), output: number(u.output), cacheRead: number(u.cacheRead), cacheWrite: number(u.cacheWrite) };
     this.point('pi:' + this.spec.sessionId + ':' + (mid || (this.turn?.turnId ?? randomUUID()) + ':' + ++this.seq),
       { ...values, final: true, ...(number(u.cost?.total) != null && { amounts: [{ unit: 'usd', value: u.cost.total }] }) });
-    if (!this.compacting && values.input != null) this.contextUsage(Object.values(values).reduce<number>((a, b) => a + (b ?? 0), 0),
-      this.window(), Object.values(values).includes(null));
+    if (!this.compacting && values.input != null) {
+      const win = preferContextWindow(this.lastWindow, resolveContextWindow({ catalog: this.window(), model: this.model }));
+      this.lastWindow = win;
+      this.contextUsage(Object.values(values).reduce<number>((a, b) => a + (b ?? 0), 0),
+        win.tokens, Object.values(values).includes(null), undefined, win.source);
+    }
   }
 
   private receive(e: Json) {

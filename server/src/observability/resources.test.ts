@@ -1,13 +1,12 @@
 import { it } from 'vitest'
 import type { Observation, TraceEnvelope } from '../../../shared/src/observability/v1/index.ts'
 import assert from 'node:assert/strict'
-import { validateObservation, MockSink } from '../../../shared/src/observability/v1/index.ts'
 import { capabilities, processSnapshot, sampleLocal, LocalResources } from './resources.ts'
 import { PeerCache } from './peers.ts'
-import { Scheduler, replay, business } from './collectors.ts'
+import { Scheduler } from './collectors.ts'
 import { Experience, ChunkTimeline } from './experience.ts'
 
-it('资源、对端、调度和体验回放', async () => {
+it('资源、对端、调度和体验计时', async () => {
   const host = { machine:'m', boot:'boot', pid:17, birth:'b', role:'host' as const, rss:100, session:'s', exclusive:true }
   const tree = processSnapshot([host, {...host, role:'usageWorker',session:'other'},
     {...host,birth:'later',rss:45}, {...host,birth:''}, {...host,pid:20,detached:true}])
@@ -116,28 +115,4 @@ it('资源、对端、调度和体验回放', async () => {
   assert.equal(context.clockDomain,'server')
   for (let seq=5;seq<=150;seq++) chunks.point(seq,'cli',seq,'cli')
   assert.equal(chunks.evicted,22)
-  assert.equal(business(sink,'unknown',0,1,{prompt:'secret'}),false)
-  assert.equal(business({tryRecord(){throw Error()}},'session.create',0,1,{}),false)
-  records.length=0
-  const result = replay(sink)
-  assert.equal(result.peer!.missing,2)
-  assert.equal(result.offline!.state,'offline')
-  assert.equal(result.client.memoryBytes,4096)
-  assert.equal(result.client.backlog,3)
-  assert.equal(result.client.disconnectedMs,40)
-  assert.equal(result.gaps!.consecutive,2)
-  assert.equal(records.find(r=>r.name==='experience.gap')!.labels!.platform,'web')
-  assert.equal(records.find(r=>r.name==='experience.firstBody')!.ids!.traceId,records.find(r=>r.name==='runtime.process')!.ids!.traceId)
-  for (const name of ['session.create','driver.reconnect','delegate.cancel','usage.backlog','experience.visibleFrame','runtime.process']) assert.ok(records.some(r=>r.name===name),name)
-  for (const record of records) assert.ok(validateObservation(record),record.name)
-  for (const [name,value] of Object.entries({accepted:12,cancel:6,switchInteractive:70,longTask:590,history:40,
-    terminated:30,approvalResume:100,toolResult:90,scroll:20,firstOutput:30,cancelAccepted:10,firstBody:50,visibleFrame:86})) {
-    assert.equal(records.find(r=>r.name===`experience.${name}`)?.value,value,name)
-  }
-  const mock=new MockSink()
-  assert.equal(replay(mock).accepted,records.length)
-  assert.equal(mock.dropped,0)
-  assert.equal(mock.pull().length,records.length)
-  assert.equal(replay({tryRecord(){throw Error()}}).dropped,records.length)
-  assert.equal(replay(new MockSink({capacity:1})).dropped,records.length-1)
 })

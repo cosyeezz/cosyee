@@ -14,9 +14,14 @@ import {
   modelKey,
   pushCachePoint,
   requestCost,
+  resolveContextWindow,
   uncachedCost,
   type CachePoint,
 } from '@cosyee/shared';
+import { toContextUsage } from './context.js';
+import { contextFrom } from './engine/adapters/claude/protocol.js';
+import { kiroContext } from './engine/adapters/kirocli/protocol.js';
+import { AgyUsageAdapter } from './engine/adapters/agy/usage.js';
 
 describe('cachePointOf / mergeTools / pushCachePoint', () => {
   it('跨多行同一 message.id 合并 tools，且 output 取较大值', () => {
@@ -175,6 +180,88 @@ describe('contextWindowOf', () => {
     expect(contextWindowOf('<synthetic>')).toBeNull();
     expect(contextWindowOf('orch')).toBeNull();
     expect(contextWindowOf('glm-4.6')).toBeNull();
+  });
+});
+
+describe('resolveContextWindow 统一来源优先级与七引擎对照', () => {
+  it('按优先级返回窗口与来源：measured > catalog > inferred > unknown', () => {
+    expect(resolveContextWindow({ measured: 512_000, catalog: 200_000, model: 'claude-opus-5-5' }))
+      .toEqual({ tokens: 512_000, source: 'measured' });
+    expect(resolveContextWindow({ measured: 0, catalog: 256_000, model: 'claude-opus-5-5' }))
+      .toEqual({ tokens: 256_000, source: 'catalog' });
+    expect(resolveContextWindow({ measured: null, catalog: null, model: 'claude-opus-5-5' }))
+      .toEqual({ tokens: 1_000_000, source: 'inferred' });
+    expect(resolveContextWindow({ measured: null, catalog: null, model: 'claude-sonnet-4-5', hint: { m1: true } }))
+      .toEqual({ tokens: 1_000_000, source: 'inferred' });
+    expect(resolveContextWindow({ measured: -1, catalog: Number.NaN, model: 'unknown-custom-model' }))
+      .toEqual({ tokens: null, source: 'unknown' });
+  });
+
+  it('Claude：实测 maxTokens、百分比与自动压缩触发点不变', () => {
+    const raw = { totalTokens: 60_000, maxTokens: 200_000, percentage: 30, autoCompactThreshold: 167_000 };
+    const ctx = contextFrom(raw);
+    expect(ctx.windowTokens).toBe(200_000);
+    expect(ctx.percent).toBe(30);
+    expect(ctx.compactAt).toBe(167_000);
+
+    const panel = toContextUsage(raw, 1000);
+    expect(panel.totalTokens).toBe(200_000);
+    expect(panel.percent).toBe(30);
+    expect(panel.autoCompactThreshold).toBe(167_000);
+    expect(panel.untilAutocompact).toBe(107_000);
+  });
+
+  it('Codex：实测窗口与 90% 自动压缩触发点不变', () => {
+    const inferred = resolveContextWindow({ model: 'gpt-5.3-codex' });
+    expect(inferred).toEqual({ tokens: 400_000, source: 'inferred' });
+    expect(Math.floor(inferred.tokens! * 0.9)).toBe(360_000);
+
+    const measured = resolveContextWindow({ measured: 1_050_000, catalog: 400_000, model: 'gpt-5.4' });
+    expect(measured).toEqual({ tokens: 1_050_000, source: 'measured' });
+    expect((210_000 / measured.tokens!) * 100).toBe(20);
+  });
+
+  it('Agy：usage_update.size 实测优先，缺失时按模型名推断', () => {
+    const meter = new AgyUsageAdapter({ sessionId: 's-agy', model: 'gemini-3.1-pro-preview' });
+    expect(meter.window()).toBe(1_048_576);
+    meter.push({ sessionUpdate: 'usage_update', used: 100_000, size: 1_000_000 });
+    expect(meter.measuredWindow()).toBe(1_000_000);
+    expect(meter.window()).toBe(1_000_000);
+    expect((100_000 / meter.window()!) * 100).toBe(10);
+  });
+
+  it('Pi：RPC 实测 > 模型目录 > 模型推断', () => {
+    const measured = resolveContextWindow({ measured: 128_000, catalog: 200_000, model: 'claude-opus-5-5' });
+    expect(measured).toEqual({ tokens: 128_000, source: 'measured' });
+    expect((32_000 / measured.tokens!) * 100).toBe(25);
+
+    const catalog = resolveContextWindow({ measured: null, catalog: 200_000, model: 'claude-opus-5-5' });
+    expect(catalog).toEqual({ tokens: 200_000, source: 'catalog' });
+  });
+
+  it('CodeBuddy：usage_update.size 优先，缺失时回退模型目录', () => {
+    const measured = resolveContextWindow({ measured: 256_000, catalog: 200_000, model: 'glm-4.6' });
+    expect(measured).toEqual({ tokens: 256_000, source: 'measured' });
+    expect((64_000 / measured.tokens!) * 100).toBe(25);
+
+    const catalog = resolveContextWindow({ measured: null, catalog: 200_000, model: 'glm-4.6' });
+    expect(catalog).toEqual({ tokens: 200_000, source: 'catalog' });
+  });
+
+  it('DSH：实测/目录优先，缺失时按 DeepSeek 模型推断 1_048_576', () => {
+    const inferred = resolveContextWindow({ measured: null, catalog: null, model: 'deepseek-official/deepseek-chat' });
+    expect(inferred).toEqual({ tokens: 1_048_576, source: 'inferred' });
+    expect((104_857.6 / inferred.tokens!) * 100).toBeCloseTo(10, 6);
+  });
+
+  it('Kiro：由 breakdown 反推窗口与 80% 压缩线，无明细无缓存保持未知', () => {
+    const measured = kiroContext({ usagePercentage: 50, breakdown: { conversation: { tokens: 90_000, percent: 45 } } });
+    expect(measured).toEqual({ used: 100_000, percent: 50, window: 200_000, measured: true, compactAt: 160_000 });
+    expect(resolveContextWindow({ measured: measured?.window })).toEqual({ tokens: 200_000, source: 'measured' });
+
+    const unknown = kiroContext({ usagePercentage: 13 });
+    expect(unknown).toEqual({ used: null, percent: 13, window: null, measured: false });
+    expect(resolveContextWindow({ measured: unknown?.window })).toEqual({ tokens: null, source: 'unknown' });
   });
 });
 

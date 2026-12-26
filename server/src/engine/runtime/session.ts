@@ -2237,7 +2237,9 @@ export class Session implements EngineSession {
     if (id && this.persistent && this.current.turn?.turnId !== id) this.store.finishInflight(this.sessionId, id);
   }
 
-  interrupt(o?: { turnId?: string }, accepted = cancelRequest?.()): Promise<boolean> {
+  interrupt(o?: { turnId?: string }, accepted?: ReturnType<NonNullable<typeof cancelRequest>>): Promise<boolean> {
+    const turnId = o?.turnId ?? this.prompting?.delivery.turnId ?? this.current.turn?.turnId ?? this.pending?.turnId;
+    const accept = accepted ?? cancelRequest?.(turnId ? { turnId } : undefined);
     const control = this.prompting;
     if (control) {
       const target = control.delivery.turnId;
@@ -2247,11 +2249,11 @@ export class Session implements EngineSession {
         this.check();
         this.checkWritable();
         if (this.live !== control.live || this.current.turn?.turnId !== target) return false;
-        if (control.settled) return this.interrupt({ turnId: target }, accepted);
+        if (control.settled) return this.interrupt({ turnId: target }, accept);
         if (this.prompting !== control) return false;
         this.interruptedTurn = target;
         try { await control.live.interrupt(); } catch (error) { throw asFault(error); }
-        accepted?.(this, target);
+        accept?.(this, target);
         return true;
       });
     }
@@ -2261,7 +2263,7 @@ export class Session implements EngineSession {
       if (!id || !this.live || id !== requested) return false;
       this.interruptedTurn = id;
       await this.live.interrupt();
-      accepted?.(this, id);
+      accept?.(this, id);
       return true;
     });
   }

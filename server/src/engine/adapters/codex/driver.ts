@@ -1,5 +1,5 @@
 import path from 'node:path';
-import { contextWindowOf, type EngineError, type EngineModel } from '@cosyee/shared';
+import { preferContextWindow, resolveContextWindow, type ContextWindowResult, type EngineError, type EngineModel } from '@cosyee/shared';
 import { N, parseAccount, SR } from '../../../delegate/codexProtocol.js';
 import { fault, notSent, type DriverAccount, type DriverCompactOptions, type DriverContext, type DriverInventory, type DriverMessage,
   type DriverPatch, type DriverStart, type EngineDriver, type EngineProcessInfo } from '../../contract.js';
@@ -98,12 +98,18 @@ interface ManualCompact {
   ordinary?: boolean;
 }
 
-function configFor(spec: DriverStart, url: string) {
+/** Codex 自动压缩触发点：传给命令行的 model_auto_compact_token_limit 与界面上报的 compactAt 共用同一计算（按模型名推断，保持改前一致） */
+export function codexAutoCompactLimit(model: string | null | undefined): number | undefined {
+  const win = resolveContextWindow({ model }).tokens;
+  return win ? compactLimit(win) : undefined;
+}
+
+export function configFor(spec: DriverStart, url: string) {
   const config: Json = {};
   for (const [key, value] of Object.entries(identityEnv(spec))) config['shell_environment_policy.set.' + key] = value;
-  const win = contextWindowOf(spec.model ?? '');
-  if (win) {
-    config.model_auto_compact_token_limit = compactLimit(win);
+  const limit = codexAutoCompactLimit(spec.model);
+  if (limit) {
+    config.model_auto_compact_token_limit = limit;
     config.model_auto_compact_token_limit_scope = 'total';
   }
   const policy = spec.resources.tools;
@@ -157,7 +163,7 @@ async function input(spec: DriverStart, messages: DriverMessage[]) {
 
 const injection = (text: string) => ({ type: 'message', role: 'developer', content: [{ type: 'input_text', text }] });
 
-class CodexSession extends Session {
+export class CodexSession extends Session {
   private lease?: Lease;
   private get rpc() { return this.lease!.rpc; }
   private get id() { return this.native!.id; }
@@ -178,6 +184,7 @@ class CodexSession extends Session {
   private files = new Set<string>();
   private exits = new Map<string, number>();
   private total?: Json;
+  private lastWindow: ContextWindowResult | null = null;
   private manual?: ManualCompact;
   private external: DriverInventory = { tools: [], mcp: [] };
   private readOnlyTools = new Map<string, Set<string>>();
@@ -185,7 +192,10 @@ class CodexSession extends Session {
   constructor(ctx: DriverContext, spec: DriverStart, emit: Emit, private pool: CodexPool, private catalog: EngineModel[],
     limits: Limits | undefined, private cleanup: () => void) {
     super('codex', ctx, spec, emit, limits);
-    if (spec.model) { const win = contextWindowOf(spec.model); if (win) this.compactAt = compactLimit(win); }
+    if (spec.model) {
+      const limit = codexAutoCompactLimit(spec.model);
+      if (limit) this.compactAt = limit;
+    }
   }
 
   async open(signal: AbortSignal, claim: (id: string) => void) {
@@ -354,6 +364,7 @@ class CodexSession extends Session {
     }
     this.checkIdle();
     this.reset(t);
+    if (model !== this.model) this.lastWindow = null;
     this.model = model;
     this.effort = effort;
     this.emit({ kind: 'settings', data: { model, effort } });
@@ -690,10 +701,18 @@ class CodexSession extends Session {
     this.finish(status);
   }
 
+  private resolveWindow(measured: unknown): ContextWindowResult {
+    const catalog = this.catalog.find(m => m.id === this.model)?.contextWindow;
+    const next = resolveContextWindow({ measured: typeof measured === 'number' ? measured : null, catalog, model: this.model });
+    this.lastWindow = preferContextWindow(this.lastWindow, next);
+    return this.lastWindow;
+  }
+
   private tokens(u: Json) {
     if (!u?.last) return;
     const { last, total } = u;
-    this.contextUpdate(last.totalTokens ?? null, u.modelContextWindow ?? null);
+    const win = this.resolveWindow(u.modelContextWindow);
+    this.contextUpdate(last.totalTokens ?? null, win.tokens, win.source);
     if (total && this.total && total.totalTokens === this.total.totalTokens && total.inputTokens === this.total.inputTokens) return;
     const delta = (key: string) => {
       const prev = this.total?.[key];
@@ -716,7 +735,8 @@ class CodexSession extends Session {
       total.totalTokens < this.total.totalTokens;
     if (stale) return;
     this.total = total;
-    this.contextUpdate(last.totalTokens ?? null, u.modelContextWindow ?? null);
+    const win = this.resolveWindow(u.modelContextWindow);
+    this.contextUpdate(last.totalTokens ?? null, win.tokens, win.source);
   }
 
   private lateTokens(u: Json, nativeId: string) {
@@ -831,6 +851,7 @@ class CodexSession extends Session {
     if (result.thread?.id !== this.id) throw fault('CONFLICT', '回退线程不匹配');
     this.total = undefined;
     this.turnIds.clear();
+    this.lastWindow = null;
     this.contextUpdate(null, null);
     return this.native!;
   }
