@@ -1,6 +1,7 @@
 import { isLockedTool, type AccountRef, type DelegateTuningPolicy, type EngineContent, type EngineQueueItem, type ResourcePolicy, type ToolCategory } from '@cosyee/shared';
 import { EngineFault, fault, type EngineSession, type ResourceRequest, type ResourceResolver } from '../contract.js';
 import { blockEditForReadOnly, toolAllowed, type EffectiveToolPolicy } from '../resources/tools.js';
+import { resolveResourceSpec } from '../spec.js';
 export { blockEditForReadOnly };
 
 export function asFault(e: unknown) {
@@ -59,21 +60,28 @@ export function mergePolicy(base?: ResourcePolicy, patch?: ResourcePolicy): Reso
 }
 
 export async function resolveResources(resolver: ResourceResolver, request: ResourceRequest) {
-  const result = await resolver.resolve(request);
+  const spec = resolveResourceSpec(request);
+  const effective: ResourceRequest = {
+    ...request,
+    spec,
+    unattended: !spec.policy.interactive,
+    ephemeral: spec.persistence === 'ephemeral',
+  };
+  const result = await resolver.resolve(effective);
   const r = result.resources;
   let tools: EffectiveToolPolicy = { ...r.tools };
-  if (request.unattended) {
+  if (!spec.policy.interactive) {
     tools = {
       ...tools, unattended: true,
       disableCategories: [...new Set([...(tools.disableCategories ?? []), 'ask', 'plan'])],
     };
   }
-  if (request.ephemeral) tools = { ...tools, only: tools.only ?? [] };
-  const readOnlyBlocked = blockEditForReadOnly(request.policy?.readOnly, request.type, request.kind);
+  if (spec.persistence === 'ephemeral') tools = { ...tools, only: tools.only ?? [] };
+  const readOnlyBlocked = blockEditForReadOnly(request.policy?.readOnly, spec);
   return { ...result, resources: {
     ...r, tools,
-    skills: request.ephemeral && !Object.keys(request.policy?.skills ?? {}).length ? [] : r.skills,
-    mcp: request.ephemeral && !request.policy?.mcp?.add?.length ? [] : r.mcp,
+    skills: spec.persistence === 'ephemeral' && !Object.keys(request.policy?.skills ?? {}).length ? [] : r.skills,
+    mcp: spec.persistence === 'ephemeral' && !request.policy?.mcp?.add?.length ? [] : r.mcp,
     cosyeeTools: r.cosyeeTools.filter((t) => {
       if (readOnlyBlocked && t.category === 'edit') return false;
       // 工具目录以 MCP id 下策略，反向调用使用裸名。两种形式的禁用都应生效。

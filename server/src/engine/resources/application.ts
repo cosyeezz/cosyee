@@ -5,6 +5,7 @@ import { isDelegateBackendId, type ResourcePolicy } from '@cosyee/shared';
 import { baseClaudeHome, claudeJsonPath, cosyeeHome } from '../../paths.js';
 import { fault, type CosyeeToolSpec, type DriverInventory, type ResourceRequest, type ResourceResolver,
   type ResolvedResources, type SandboxMount } from '../contract.js';
+import { resolveResourceSpec } from '../spec.js';
 import { bridgeId, toolCatalog } from './catalog.js';
 import { externalServers, mcpInventory } from './external.js';
 import { readJson, ResourceWatch } from './files.js';
@@ -25,33 +26,34 @@ export interface LocalResources {
 export function createResourceResolver(bind: (r: ResourceRequest) => LocalResources): ResourceResolver {
   const changes = new ResourceWatch();
   function context(r: ResourceRequest) {
-    const isolated = r.kind === 'automation' || r.kind === 'oneshot';
-    const worker = (r.kind === 'delegate' || isolated) && isDelegateBackendId(r.type);
-    if (r.paths && !worker && !(r.kind === 'chat' && ['codex', 'pi', 'claude', 'agy', 'kirocli'].includes(r.type))) throw fault('UNSUPPORTED', '不支持跨机资源');
+    const spec = resolveResourceSpec(r);
+    const discovery = spec.policy.discovery;
+    const worker = spec.visibility !== 'sidebar' && isDelegateBackendId(r.type);
+    if (r.paths && !worker && !(spec.visibility === 'sidebar' && ['codex', 'pi', 'claude', 'agy', 'kirocli'].includes(r.type))) throw fault('UNSUPPORTED', '不支持跨机资源');
     const local = bind(r);
     const tools = local.policy.tools ?? {};
     const removed = new Set(local.policy.mcp?.remove);
-    const readOnlyBlocked = blockEditForReadOnly(local.policy.readOnly, r.type, r.kind);
+    const readOnlyBlocked = blockEditForReadOnly(local.policy.readOnly, spec);
     const bridge = removed.has('cosyee') ? [] : local.definitions;
     const cosyeeTools = bridge.filter(t => (!readOnlyBlocked || t.category !== 'edit') && toolAllowed(tools, bridgeId(t.name), t.category));
     const roots = { configDir: local.configDir ?? baseClaudeHome(),
       pluginDir: local.pluginDir ?? path.join(cosyeeHome(), 'claude-plugin') };
-    const request = { ...r, policy: local.policy };
+    const request = { ...r, spec, policy: local.policy };
     const account = () => {
-      if (worker || r.paths) return Promise.resolve({});
+      if (!discovery.accountConfig || r.paths) return Promise.resolve({});
       const file = claudeJsonPath(local.configDir);
       changes.track(file);
       return readJson(file);
     };
     const discover = async (json: Awaited<ReturnType<typeof readJson>>) => {
-      if (worker || r.ephemeral) return [];
+      if (!discovery.skills || spec.persistence === 'ephemeral') return [];
       const disk = await scanSkills(request, roots, json, changes);
       return resolveSkills(disk, { seen: [] }, undefined, request);
     };
-    const external = (json: Awaited<ReturnType<typeof readJson>>) => isolated || (worker && r.type === 'claude')
+    const external = (json: Awaited<ReturnType<typeof readJson>>) => !discovery.externalMcp
       ? Promise.resolve({ servers: new Map(), specs: [], disabled: new Set<string>() }) : externalServers(
       request, json, local.policy.mcp ?? {}, {}, changes);
-    return { local, tools, bridge, cosyeeTools, removed, account, discover, external };
+    return { spec, local, tools, bridge, cosyeeTools, removed, account, discover, external };
   }
   return {
     watch: cb => changes.watch(cb),
@@ -107,7 +109,7 @@ export function createResourceResolver(bind: (r: ResourceRequest) => LocalResour
       }
       const disabledSkills = Array.from(disabled, name => ({ id: name, name }));
       const systemPrompt = [c.local.prompt(), r.systemPrompt].filter(Boolean).join('\n\n');
-      const rawTuning = r.kind === 'delegate' && !r.ephemeral ? c.local.policy.tuning : undefined;
+      const rawTuning = c.spec.launch.pool === 'task' && c.spec.persistence !== 'ephemeral' ? c.local.policy.tuning : undefined;
       const deny = rawTuning?.deny?.length ? [...rawTuning.deny] : undefined;
       const allow = rawTuning?.allow?.length ? [...rawTuning.allow] : undefined;
       const tuning = deny || allow ? { ...(deny ? { deny } : {}), ...(allow ? { allow } : {}) } : undefined;

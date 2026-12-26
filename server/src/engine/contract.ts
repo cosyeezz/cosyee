@@ -288,7 +288,7 @@ export interface EngineAdapter {
   readonly history: 'native' | 'runtime';
   accounts(): Promise<EngineAccountInfo[]>;
   /** 没传账号时的默认规则，与改造前一致；没有可用账号返回 null */
-  defaultAccount(o: { cwd?: string; kind?: SessionKind; preferDelegate?: boolean }): Promise<string | null>;
+  defaultAccount(o: { cwd?: string; preferDelegate?: boolean }): Promise<string | null>;
   watchAccounts?(cb: () => void): () => void;
   site(accountId: string, where: 'host' | 'sandbox'): Promise<AccountSite>;
   /** 沙箱里按项目追加的挂载，如 Claude 历史目录别名 */

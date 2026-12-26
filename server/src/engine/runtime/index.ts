@@ -4,6 +4,7 @@ import {
   fault, type AccountGate, type DriverProbe, type Engine, type EngineAdapter, type EngineRegistry, type EngineSession, type EngineSessionLookup,
   type HostServices, type Link, type RegistryChange, type ResourceResolver, type SessionFilter, type SessionParent,
 } from '../contract.js';
+import { buildSessionSpec } from '../spec.js';
 import { accountKey, asFault, supported } from './common.js';
 import { bindGate, RuntimeGate } from './gate.js';
 import { RuntimePlacement, type PlacementOptions } from './placement.js';
@@ -326,10 +327,22 @@ export class RuntimeRegistry implements EngineRegistry, EngineSessionLookup {
           ref.machine === this.machine && ref.type === e.type && ref.accountId === accountId);
         const missing = accountReady({ type: e.type, accountId }, bound);
         if (missing) throw missing;
-        // 与新开会话一致：不是聊天的会话没有人答复。
-        const unattended = (o.kind ?? 'chat') !== 'chat';
-        return this.localSession(id) ?? this.add(e, { ...o, sessionId: id, account, model: model ?? '', unattended },
-          { native, createdAt: createdAt ?? Date.now() });
+        // 与新开会话一致：由会话属性决定是否无人值守与临时。
+        const spec = buildSessionSpec({
+          engine: e.type,
+          mode: o.kind ?? 'chat',
+          sessionId: id,
+          cwd: o.cwd,
+          account,
+          model: model ?? '',
+          effort: o.effort,
+          parent: o.parent,
+        });
+        return this.localSession(id) ?? this.add(e, {
+          ...o, sessionId: id, account, model: model ?? '',
+          unattended: !spec.policy.interactive,
+          ephemeral: spec.persistence === 'ephemeral',
+        }, { native, createdAt: createdAt ?? Date.now() });
       }
     }
     throw fault('SESSION_NOT_FOUND', '会话不存在');

@@ -4,6 +4,7 @@ import {
   type EngineToolInfo, type ToolPolicy,
 } from '@cosyee/shared';
 import type { CosyeeToolSpec, DriverInventory, ResourceRequest } from '../contract.js';
+import { resolveResourceSpec } from '../spec.js';
 import { buildToolCatalog, hostBridgeTools, staticEngineTools } from '../kit/catalog.js';
 import { SEARCH_TOOL_SPEC } from '../../toolResults/recall.js';
 import { toolAllowed, toolCategory } from './tools.js';
@@ -52,8 +53,8 @@ function legacyEngine(type: string) {
 }
 
 export function defaultCosyeeTools(r: ResourceRequest): CosyeeToolSpec[] {
-  // 普通委派只带外部 MCP。Claude 已有原生 Skill、提问和计划工具，Agy 自带提问。
-  if (r.kind === 'delegate') return [];
+  // 任务池会话只带外部 MCP。Claude 已有原生 Skill、提问和计划工具，Agy 自带提问。
+  if (resolveResourceSpec(r).launch.pool === 'task') return [];
   const engine = legacyEngine(r.type) ?? 'pi';
   const tools = hostBridgeTools(engine, { vaultEnabled: false })
     .filter(id => r.type !== 'claude' || id.startsWith('mcp__'));

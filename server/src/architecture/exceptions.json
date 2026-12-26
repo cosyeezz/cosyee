@@ -115,12 +115,6 @@
       "reason": "适配器直接读取账号模块，改由位置解析与凭据接口注入后清除"
     },
     {
-      "from": "server/src/engine/adapters/codex/common/resources.ts",
-      "to": "server/src/browser/caller.ts",
-      "kind": "value",
-      "reason": "直接依赖浏览器调用器，改由宿主工具桥注入后清除"
-    },
-    {
       "from": "server/src/engine/adapters/codex/common/rpc.ts",
       "to": "server/src/delegate/codexProtocol.ts",
       "kind": "value",
@@ -183,89 +177,9 @@
   ],
   "R2": [
     {
-      "file": "server/src/engine/adapters/acp/driver.ts",
-      "count": 4,
-      "reason": "ACP 适配器按会话身份决定启动与回收策略，改用会话属性后清除"
-    },
-    {
-      "file": "server/src/engine/adapters/agy/agents.ts",
-      "count": 1,
-      "reason": "Agy 适配器按会话身份控制协议与子代理行为，改用会话属性后清除"
-    },
-    {
-      "file": "server/src/engine/adapters/agy/driver.ts",
-      "count": 7,
-      "reason": "Agy 适配器按会话身份控制协议与子代理行为，改用会话属性后清除"
-    },
-    {
-      "file": "server/src/engine/adapters/agy/protocol.ts",
-      "count": 2,
-      "reason": "Agy 适配器按会话身份控制协议与子代理行为，改用会话属性后清除"
-    },
-    {
-      "file": "server/src/engine/adapters/claude/accounts.ts",
-      "count": 1,
-      "reason": "Claude 适配器按会话身份控制 CLI 参数/历史/资源，改用会话属性后清除"
-    },
-    {
-      "file": "server/src/engine/adapters/claude/cli.ts",
-      "count": 4,
-      "reason": "Claude 适配器按会话身份控制 CLI 参数/历史/资源，改用会话属性后清除"
-    },
-    {
       "file": "server/src/engine/adapters/claude/history.ts",
       "count": 1,
       "reason": "Claude 适配器按会话身份控制 CLI 参数/历史/资源，改用会话属性后清除"
-    },
-    {
-      "file": "server/src/engine/adapters/claude/resources.ts",
-      "count": 1,
-      "reason": "Claude 适配器按会话身份控制 CLI 参数/历史/资源，改用会话属性后清除"
-    },
-    {
-      "file": "server/src/engine/adapters/claude/session.ts",
-      "count": 4,
-      "reason": "Claude 适配器按会话身份控制 CLI 参数/历史/资源，改用会话属性后清除"
-    },
-    {
-      "file": "server/src/engine/adapters/codex/common/host.ts",
-      "count": 1,
-      "reason": "Codex 适配器按会话身份控制进程复用与资源，改用会话属性后清除"
-    },
-    {
-      "file": "server/src/engine/adapters/codex/common/resources.ts",
-      "count": 2,
-      "reason": "Codex 适配器按会话身份控制进程复用与资源，改用会话属性后清除"
-    },
-    {
-      "file": "server/src/engine/adapters/codex/common/session.ts",
-      "count": 1,
-      "reason": "Codex 适配器按会话身份控制进程复用与资源，改用会话属性后清除"
-    },
-    {
-      "file": "server/src/engine/adapters/codex/driver.ts",
-      "count": 7,
-      "reason": "Codex 适配器按会话身份控制进程复用与资源，改用会话属性后清除"
-    },
-    {
-      "file": "server/src/engine/adapters/kirocli/protocol.ts",
-      "count": 2,
-      "reason": "Kiro CLI 适配器按会话身份拼装协议参数，改用会话属性后清除"
-    },
-    {
-      "file": "server/src/engine/adapters/pi/driver.ts",
-      "count": 4,
-      "reason": "Pi 适配器按会话身份控制生命周期与模式，改用会话属性后清除"
-    },
-    {
-      "file": "server/src/engine/runtime/engine.ts",
-      "count": 1,
-      "reason": "运行层按会话身份分支，改用会话属性后清除"
-    },
-    {
-      "file": "server/src/engine/runtime/index.ts",
-      "count": 1,
-      "reason": "运行层按会话身份分支，改用会话属性后清除"
     }
   ],
   "R3": [
@@ -519,11 +433,6 @@
       "reason": "引擎层按引擎名分派，改查引擎能力声明与驱动注册表后清除"
     },
     {
-      "file": "server/src/engine/resources/application.ts",
-      "count": 1,
-      "reason": "引擎层按引擎名分派，改查引擎能力声明与驱动注册表后清除"
-    },
-    {
       "file": "server/src/engine/resources/catalog.ts",
       "count": 3,
       "reason": "引擎层按引擎名分派，改查引擎能力声明与驱动注册表后清除"
@@ -535,11 +444,6 @@
     },
     {
       "file": "server/src/engine/resources/tools.ts",
-      "count": 1,
-      "reason": "引擎层按引擎名分派，改查引擎能力声明与驱动注册表后清除"
-    },
-    {
-      "file": "server/src/engine/runtime/engine.ts",
       "count": 1,
       "reason": "引擎层按引擎名分派，改查引擎能力声明与驱动注册表后清除"
     },
@@ -1036,10 +940,6 @@
     {
       "file": "server/src/engine/runtime/windowsProcess.ts",
       "reason": "Windows 进程托管，去留待定"
-    },
-    {
-      "file": "server/src/engine/spec.ts",
-      "reason": "未接入骨架接口定义，随对应实现模块落地后清除"
     },
     {
       "file": "server/src/picker/try.ts",

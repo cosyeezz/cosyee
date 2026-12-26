@@ -13,6 +13,7 @@ import {
 } from '../contract.js';
 import type { ConformanceFixture, ModelRequest, ScriptStep } from '../conformance/fixture.js';
 import { blockEditForReadOnly, toolAllowed, type EffectiveToolPolicy } from '../resources/tools.js';
+import { buildSessionSpec } from '../spec.js';
 
 type MockCap = 'steer' | 'ask' | 'plan' | 'background' | 'quota' | 'effort' | 'images';
 const defaults: MockCap[] = ['steer', 'ask', 'plan', 'background', 'quota', 'effort', 'images'];
@@ -140,7 +141,18 @@ class MockEngine implements Engine {
     const toolPolicy: EffectiveToolPolicy = { ...policy.tools };
     if (unattended) toolPolicy.unattended = true;
     if (ephemeral) toolPolicy.only ??= [];
-    const readOnlyBlocked = blockEditForReadOnly(policy.readOnly, this.type, s?.options.kind);
+    const spec = buildSessionSpec({
+      engine: this.type,
+      mode: s?.options.kind ?? 'chat',
+      cwd: s?.options.cwd ?? scope.cwd ?? '',
+      account: { type: this.type, machine: this.machine, accountId: '' },
+      unattended,
+      ephemeral,
+      toolPolicy: policy.tools,
+      readOnly: policy.readOnly,
+      tuning: policy.tuning,
+    });
+    const readOnlyBlocked = blockEditForReadOnly(policy.readOnly, spec);
     const tools: EngineToolInfo[] = [];
     const add = (name: string, category: ToolCategory, server?: string) => {
       const enabled = !(readOnlyBlocked && category === 'edit')

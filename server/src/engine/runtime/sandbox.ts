@@ -5,6 +5,7 @@ import {
   type GuestInstall, type HostServices, type Link, type NamespaceNetwork, type PathMap, type SandboxHost,
 } from '../contract.js';
 import { launchParent } from '../delegateSource.js';
+import { buildSessionSpec } from '../spec.js';
 import { currentStartSignal, StartAttempt } from './startAttempt.js';
 
 // SandboxHandle 只公开 Link。H 组可注入自己的方法映射，避免把传输层或驱动包引入运行时。
@@ -101,7 +102,27 @@ export async function connectSandbox(link: Link, host: HostServices, ref: Accoun
       if (link.state !== 'open') throw fault('TRANSPORT_LOST', '沙箱连接中断');
       // 异步上下文不跨 Link，只给本次 RPC 的启动副本带上来源。
       const parent = launchParent(spec);
-      if (parent !== spec.parent) spec = { ...spec, parent };
+      if (parent !== spec.parent) {
+        const nextSpec = spec.spec
+          ? buildSessionSpec({
+              engine: spec.spec.account.type,
+              mode: spec.kind,
+              sessionId: spec.sessionId,
+              cwd: spec.spec.cwd,
+              account: spec.spec.account,
+              model: spec.model,
+              effort: spec.effort,
+              unattended: !spec.spec.policy.interactive,
+              ephemeral: spec.spec.persistence === 'ephemeral',
+              parent,
+              role: spec.spec.origin.role,
+              toolPolicy: spec.resources.tools,
+              readOnly: spec.spec.policy.readOnly,
+              tuning: spec.resources.tuning,
+            })
+          : undefined;
+        spec = { ...spec, parent, ...(nextSpec ? { spec: nextSpec } : {}) };
+      }
       checkStartData(spec);
       const id = randomUUID();
       const attempt = new StartAttempt();

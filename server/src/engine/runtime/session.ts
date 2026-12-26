@@ -9,6 +9,8 @@ import {
   EngineFault, fault, isNotSent, type DriverEvent, type DriverMessage, type DriverSession, type EngineSession, type PathMap, type PlacementTarget,
   type ResolvedResources, type SessionParent,
 } from '../contract.js';
+import { launchParent } from '../delegateSource.js';
+import { buildSessionSpec } from '../spec.js';
 import { formatCardReply } from '../shared/planReply.js';
 import { accountKey, asFault, resolveResources, supported, userFrame } from './common.js';
 import { CompactionWatchdog } from './compactionWatchdog.js';
@@ -1626,10 +1628,32 @@ export class Session implements EngineSession {
         placement.check(r.account, this.target);
         check();
         startup.startingRecovery = purpose === 'recovery';
+        const effectiveParent = launchParent({
+          kind: r.kind,
+          sessionId: this.sessionId,
+          parent: this.launchParent !== undefined ? this.launchParent : r.parent,
+          spec: request.spec,
+        });
+        const startSpec = buildSessionSpec({
+          engine: this.engine.type,
+          mode: r.kind,
+          sessionId: this.sessionId,
+          cwd,
+          account: r.account,
+          model: r.model || undefined,
+          effort: r.effort,
+          unattended: r.unattended,
+          ephemeral: r.ephemeral,
+          toolPolicy: r.resources?.tools,
+          readOnly: r.resources?.readOnly,
+          tuning: r.resources?.tuning,
+          parent: effectiveParent,
+        });
         return this.engine.launch(r.account, () => driver.start({
           sessionId: this.sessionId, account, cwd, model: r.model || undefined, effort: r.effort,
-          kind: r.kind, parent: this.launchParent !== undefined ? this.launchParent : r.parent, resources, systemPrompt, native: r.native,
-          unattended: !!r.unattended, ephemeral: !!r.ephemeral,
+          kind: r.kind, parent: effectiveParent, resources, systemPrompt, native: r.native,
+          unattended: !startSpec.policy.interactive, ephemeral: startSpec.persistence === 'ephemeral',
+          spec: startSpec,
         }, emit));
       }, guard ? event => this.receiveRecovery(event) : event => {
         if (!buffered) return this.receive(event);

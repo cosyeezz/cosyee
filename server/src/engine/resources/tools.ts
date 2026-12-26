@@ -1,5 +1,6 @@
 // 驱动可直接使用的纯策略函数，不引用宿主目录或业务实现。
 import { canonicalCosyeeToolName, isLockedTool, type ToolCategory, type ToolPolicy } from '@cosyee/shared';
+import type { SessionSpec } from '../spec.js';
 
 const categories = new Map<string, ToolCategory>();
 for (const [category, names] of Object.entries({
@@ -42,7 +43,10 @@ export function toolAllowed(
     || !policy.disable?.some(n => canonicalCosyeeToolName(n) === 'mcp__cosyee__delegate');
 }
 
-/** 只读任务在宿主侧按 edit 类别拦截工具；Claude 委派沿用原约定不额外拦截。 */
-export function blockEditForReadOnly(readOnly: boolean | undefined, type: string, kind?: string): boolean {
-  return readOnly === true && !(type === 'claude' && kind === 'delegate');
+/** 只读任务在宿主侧按 edit 类别拦截工具；Claude 任务池沿用原约定不额外拦截。 */
+export function blockEditForReadOnly(
+  readOnly: boolean | undefined,
+  spec: Pick<SessionSpec, 'account' | 'launch'>,
+): boolean {
+  return readOnly === true && !(spec.account.type === 'claude' && spec.launch.pool === 'task');
 }
