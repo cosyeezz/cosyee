@@ -1431,6 +1431,7 @@ export class LoginFlowManager {
         family: flow.adapter.family,
         db: this.deps.db,
         requireFlowId: flow.flowId,
+        isProtected: id => flow.adapter.isDirProtected(id),
         onSkip: reason => {
           this.deps.log?.(`[login-flow] discard-staging-skipped flow=${flow.flowId} reason=${reason}`);
         },

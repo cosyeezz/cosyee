@@ -264,7 +264,7 @@ describe('TopologyService', () => {
     let finish!: (result: AdapterLoginOutcome) => void;
     let fail!: (error: Error) => void;
     const done = new Promise<AdapterLoginOutcome>((resolve, reject) => { finish = resolve; fail = reject; });
-    const adapter = createClaudeAdapter({ rootDir: () => path.join(home, 'stage'),
+    const adapter = createClaudeAdapter({ isDirProtected: () => false, rootDir: () => path.join(home, 'stage'),
       async beginLogin(input: AdapterLoginContext) {
         ctx = input;
         if (mode === '启动取消') await new Promise<void>(resolve => input.signal.addEventListener('abort', () => resolve(), { once: true }));

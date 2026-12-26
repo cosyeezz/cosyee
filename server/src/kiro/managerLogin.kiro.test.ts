@@ -113,7 +113,7 @@ function setup(timeout = 5000) {
     return { ok: true, status: 200, json } as never;
   });
   const mapped = loginDeps('kiro', service, db);
-  const adapter = createKiroAdapter({ ...mapped,
+  const adapter = createKiroAdapter({ ...mapped, isDirProtected: () => false,
     beginLogin: value => { ctx = value; return mapped.beginLogin(value); } });
   for (const place of ['host', 'vm'] as const) expect(adapter.rootDir(place)).toBe(rootDir(place));
   const facade = createAccountFacade({ db, loginTargets: new LoginTargets(() => {}), loginTimeoutMs: timeout, adapters: { kiro: adapter } as Record<AccountKind, AccountAdapter>,

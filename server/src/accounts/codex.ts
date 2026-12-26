@@ -416,6 +416,7 @@ export class CodexAccounts implements CodexAccountSource {
       family: 'codex',
       db: this.deps.store.accountDb,
       activeDirs: activeLoginDirs,
+      isProtected: id => this.isDirProtected(id),
     });
     this.cleanupOrphanDirs();
     // 恢复 Codex 订阅账号的重置探测开关
@@ -434,6 +435,10 @@ export class CodexAccounts implements CodexAccountSource {
         if (change) this.deps.store.accountDb.write([change]);
       }
     }
+  }
+
+  isDirProtected(id: string): boolean {
+    return this.runningCount(id) > 0 || !!this.deps.occupied?.(id);
   }
 
   private cleanupOrphanDirs(): void {

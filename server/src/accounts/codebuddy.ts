@@ -581,8 +581,13 @@ export class CodeBuddyAccounts {
       family: 'codebuddy',
       db: this.db,
       activeDirs: activeLoginDirs,
+      isProtected: id => this.isDirProtected(id),
     });
     this.cleanupOrphanDirs();
+  }
+
+  isDirProtected(id: string): boolean {
+    return this.runningCount(id) > 0 || !!this.deps.occupied?.(id);
   }
 
   private cleanupOrphanDirs(): void {

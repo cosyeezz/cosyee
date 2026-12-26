@@ -1056,6 +1056,7 @@ export class Accounts {
       family: 'claude',
       db: this.db,
       activeDirs: activeLoginDirs,
+      isProtected: id => this.isDirProtected(id),
     });
     setActiveConfigDir(this.activeDir());
     // 启动时所有账号都还没有进程：逐个补链接并同步 MCP（不只当前账号，并行运行的账号早就可能与主文件漂移）
@@ -1572,7 +1573,7 @@ export class Accounts {
     }
     if (ensureLinks(baseClaudeHome(), dir).includes('projects')) {
       this.pendingSync.delete(dir);
-      discardStagingDirSync({ dir, root: accountsRoot(), family: 'claude', db: () => this.db, isProtected: accId => this.isDirProtected(accId) });
+      discardStagingDirSync({ dir, root: accountsRoot(), family: 'claude', db: () => this.db, isProtected: accId => this.isLoggingIn(accId) || this.isDirProtected(accId) });
       throw new HttpError(500, '无法在账号目录里创建共享链接');
     }
     this.sync(dir);
@@ -1612,7 +1613,7 @@ export class Accounts {
         this.commitNewKiro(id, dir, label || this.deps.codebuddyInfo?.(codebuddyAccountId)?.name || '', models, source);
       } catch {
         this.pendingSync.delete(dir);
-        discardStagingDirSync({ dir, root: accountsRoot(), family: 'claude', db: () => this.db, isProtected: accId => this.isDirProtected(accId) });
+        discardStagingDirSync({ dir, root: accountsRoot(), family: 'claude', db: () => this.db, isProtected: accId => this.isLoggingIn(accId) || this.isDirProtected(accId) });
         throw new HttpError(500, '无法登记 CodeBuddy 账号');
       }
       return id;
@@ -1823,7 +1824,7 @@ export class Accounts {
   discardKiroDir(dir: string): void {
     this.pendingSync.delete(dir);
     const root = isIsolatedDir(dir, 'kirocli') ? isolatedAccountsRoot('kirocli') : accountsRoot();
-    discardStagingDirSync({ dir, root, family: 'claude', db: () => this.db, isProtected: accId => this.isDirProtected(accId) });
+    discardStagingDirSync({ dir, root, family: 'claude', db: () => this.db, isProtected: accId => this.isLoggingIn(accId) || this.isDirProtected(accId) });
   }
 
   /** origin 仅限定候选。完整路径与凭据在原目录比较，空地址不等同于显式官方域名。 */
@@ -1997,7 +1998,7 @@ export class Accounts {
       const discard = () => {
         if (ctx) return;
         this.pendingSync.delete(dir);
-        discardStagingDirSync({ dir, root, family: 'claude', db: () => this.db, isProtected: accId => this.isDirProtected(accId) });
+        discardStagingDirSync({ dir, root, family: 'claude', db: () => this.db, isProtected: accId => this.isLoggingIn(accId) || this.isDirProtected(accId) });
       };
       try {
         if (vm) {
@@ -2515,9 +2516,8 @@ export class Accounts {
     }
   }
 
-  private isDirProtected(id: string): boolean {
-    return this.boundClaudeIds().has(id) || this.isLoggingIn(id)
-      || this.deps.running(id) > 0 || (this.deps.processes?.(id) ?? 0) > 0;
+  isDirProtected(id: string): boolean {
+    return this.boundClaudeIds().has(id) || this.deps.running(id) > 0 || (this.deps.processes?.(id) ?? 0) > 0;
   }
 
   /** 服务关闭时：结束进行中的登录进程，停止重置探测调度 */

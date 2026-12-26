@@ -126,6 +126,8 @@ export interface AccountAdapter {
   /** 读取目录登录有效性与身份（不写库、不弹窗口） */
   inspectDir(dir: string, place: AccountPlace, accountId?: string): Promise<AdapterInspection>;
   reloginProblem(accountId: string): string | null;
+  /** 只检查流程之外的目录引用和占用，不能把登录自身算进去。 */
+  isDirProtected(accountId: string): boolean;
   /** 启动登录协议（新账号已在 ctx.dir 建好带标记目录） */
   beginLogin(ctx: AdapterLoginContext): Promise<AdapterLoginHandle>;
   /** 委托原管理器执行移除（软移除、清理缓存、隐藏本机默认账号等） */

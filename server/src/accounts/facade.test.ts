@@ -404,6 +404,7 @@ function createFullAdapterDeps(
     const family = ACCOUNT_KIND_FAMILY[kind];
     return {
       rootDir: (place: AccountPlace) => path.join(root, kind, place),
+      isDirProtected: () => false,
       reloginProblem: () => null,
       inspectDir: async () => ({ loggedIn: false, identityHash: null }),
       beginLogin: async () => {

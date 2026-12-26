@@ -520,6 +520,7 @@ export class AgyAccounts {
       family: 'agy',
       db: this.deps.store.accountDb,
       activeDirs: activeLoginDirs,
+      isProtected: id => this.isDirProtected(id),
     });
     this.cleanupOrphanDirs();
     for (const { dir, id } of this.s.list) {
@@ -541,6 +542,10 @@ export class AgyAccounts {
         if (change) this.deps.store.accountDb.write([change]);
       }
     }
+  }
+
+  isDirProtected(id: string): boolean {
+    return this.runningCount(id) > 0 || !!this.deps.occupied?.(id);
   }
 
   /**

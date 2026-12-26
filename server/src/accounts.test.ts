@@ -1110,17 +1110,48 @@ describe('Accounts', () => {
     expect(accountUseCount(store.accountDb, { family: 'claude', id: DEFAULT_ID })).toBe(0);
   });
 
-  it('新登录目录被历史绑定保留时拒绝登记，也不删除该目录', () => {
-    const a = makeAccounts();
-    const job = a.accounts.startLogin({});
+  it.each(['历史绑定', '运行中', '进程占用', '读取抛错', '失败', '取消'])('新登录目录保护：%s，流程结束和启动清理一致', async mode => {
+    const running: Record<string, number> = {};
+    let processId: string | undefined;
+    const processes = (id?: string | null) => Number(!!id && id === processId);
+    const a = makeAccounts({ running, extraDeps: { processes } });
+    const { loginFacade } = await import('./accounts/managerLoginTestHelper.js');
+    const h = loginFacade('claude', a.accounts, a.store.accountDb);
+    const flow = h.start({ method: 'oauth' });
+    await vi.waitFor(() => expect(a.proc()).toBeTruthy());
     const dir = a.env().CLAUDE_CONFIG_DIR!;
     const id = path.basename(dir);
-    a.store.state.accounts.sessions.history = id;
+    if (mode === '历史绑定') a.store.state.accounts.sessions.history = id;
+    if (mode === '运行中') running[id] = 1;
+    if (mode === '进程占用') processId = id;
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    if (mode === '读取抛错') vi.spyOn(a.sessionStore, 'boundClaudeAccountIds').mockImplementation(() => { throw new Error('private-error'); });
     loginFiles(dir, 'new', 'New');
-    a.proc().exit(0);
-    expect(a.accounts.getLogin(job.loginId).status).toBe('failed');
+    const file = path.join(dir, '.claude.json');
+    const original = fs.readFileSync(file);
+    if (mode === '取消') await h.facade.cancelLogin(flow);
+    else a.proc().exit(mode === '失败' || mode === '读取抛错' ? 1 : 0);
+    await h.wait(flow, 'failed');
+    await h.facade.dispose();
     expect(a.store.accountDb.get({ family: 'claude', id })).toBeUndefined();
-    expect(fs.existsSync(dir)).toBe(true);
+    const verify = () => {
+      if (mode === '失败' || mode === '取消') expect(fs.existsSync(dir)).toBe(false);
+      else {
+        expect(fs.existsSync(dir)).toBe(true);
+        expect(fs.readFileSync(file).equals(original)).toBe(true);
+      }
+    };
+    verify();
+    a.accounts.dispose();
+    const restarted = new Accounts({ store: a.store, processes, running: key => key ? running[key] ?? 0 : 0,
+      boundClaudeAccountIds: () => a.sessionStore.boundClaudeAccountIds(), stop: async () => {}, onChanged: () => {} });
+    instances.push(restarted);
+    restarted.init();
+    verify();
+    if (mode === '读取抛错') {
+      expect(warn).toHaveBeenCalledTimes(2);
+      expect(JSON.stringify(warn.mock.calls)).not.toContain('private-error');
+    }
   });
 
   it('原登录字段和文件缺失时，撤销新字段并保留新增非登录设置', () => {

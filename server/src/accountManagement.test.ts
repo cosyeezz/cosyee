@@ -53,7 +53,7 @@ function setup(online = true) {
     } }, [], commit),
   });
   const messages: ServerMsg[] = [];
-  const manager = { reloginProblem: () => null };
+  const manager = { reloginProblem: () => null, isDirProtected: () => false };
   const testAccount = vi.fn(async () => ({ ok: false, ms: 10, model: 'demo', reply: 'private-upstream', error: 'private-path', privateField: true }));
   const runResetProbe = vi.fn(async () => ({ enabled: true, state: 'invalid', window: 'weekly', warning: 'private-path',
     lastRun: { ok: false, at: 1, window: 'weekly', error: 'private-upstream' }, privateField: true }));

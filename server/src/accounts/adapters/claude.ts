@@ -22,6 +22,7 @@ import {
 } from '../types.js';
 
 export interface ClaudeAdapterDeps {
+  isDirProtected: AccountAdapter['isDirProtected'];
   reloginProblem: AccountAdapter['reloginProblem'];
   rootDir?: (place: AccountPlace) => string;
   defaultAccountDir?: () => string;
@@ -38,6 +39,7 @@ export interface ClaudeAdapterDeps {
 }
 
 export interface ApiAdapterDeps {
+  isDirProtected: AccountAdapter['isDirProtected'];
   reloginProblem: AccountAdapter['reloginProblem'];
   rootDir?: (place: AccountPlace) => string;
   inspectDir: (dir: string, place: AccountPlace, accountId?: string) => Promise<AdapterInspection>;
@@ -99,6 +101,7 @@ export function createClaudeAdapter(deps: ClaudeAdapterDeps): AccountAdapter {
     },
     inspectDir: deps.inspectDir,
     reloginProblem: deps.reloginProblem,
+    isDirProtected: deps.isDirProtected,
     beginLogin: deps.beginLogin,
     remove: deps.remove,
     setActive: deps.setActive,
@@ -173,6 +176,7 @@ export function createApiAdapter(deps: ApiAdapterDeps): AccountAdapter {
     },
     inspectDir: deps.inspectDir,
     reloginProblem: deps.reloginProblem,
+    isDirProtected: deps.isDirProtected,
     beginLogin(ctx) {
       const normalized = ctx.mode !== 'relogin' && ctx.baseUrl === undefined ? { ...ctx, baseUrl: '' } : ctx;
       return deps.beginLogin(normalized);
