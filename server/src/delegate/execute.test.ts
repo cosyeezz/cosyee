@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
+import { scheduler } from '../scheduler/index.js';
 import { DelegateExecution } from './execute.js';
 import { clearRun, JobTable, newGen } from './job.js';
 import type { DelegateCtx, Gen, Job } from './jobTypes.js';
@@ -67,7 +68,8 @@ function setup(queue = false) {
     prevRunWaitMs: 10, maxJobMs: 100, warnAfterMs: 20, longJobMs: 30, silentJobMs: 40,
   }, host);
   const start = (requestedAccountId?: string) => execution.start(job, '任务', ctx, { background: true, routed: route, requestedAccountId });
-  return { job, ctx, route, start, host, state, routing, persistence, events, slot, waiting };
+  const attach = () => execution.start(job, '任务', ctx, { background: true, routed: route, attach: true });
+  return { job, ctx, route, start, attach, host, state, routing, persistence, events, slot, waiting };
 }
 
 it('同步发路线事件，早于排队，启动只落盘和推送一次', async () => {
@@ -184,6 +186,27 @@ it('换代后四个旧计时器都不生效', async () => {
   expect(s.host.stopJob).not.toHaveBeenCalled();
   expect(s.host.warn).not.toHaveBeenCalled();
   expect(s.host.reportLongRun).not.toHaveBeenCalled();
+});
+
+it('接回远端任务：不当成新会话，不固定路线，不上报路线事件', async () => {
+  const s = setup();
+  const gen = s.attach();
+  await s.job.loopP;
+  expect(gen.attach).toBe(true);
+  expect(gen.hasInitialRouted).toBeFalsy();
+  expect(gen.initialRouted).toBeFalsy();
+  expect(s.events).toEqual(['save', 'change', 'slot']);
+  expect(s.host.loop).toHaveBeenCalledWith(s.job, gen);
+});
+
+it('开始运行时登记看门狗，清理后注销', async () => {
+  const s = setup();
+  const watching = () => scheduler.snapshot().some(j => j.id === 'delegate.job.watchdog:call');
+  s.start();
+  await s.job.loopP;
+  expect(watching()).toBe(true);
+  clearRun(s.job);
+  expect(watching()).toBe(false);
 });
 
 it('远端不设运行上限，仍有提醒和监控', async () => {

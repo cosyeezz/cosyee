@@ -21,6 +21,19 @@ it('任务集合独立，恢复不带上下文或进度，保留指定账号和�
   expect(b).toMatchObject({ state: 'done', ctx: null, progress: null, toolCalls: 3, skillNames: ['hello'], compactNote: 'note', gen: { requestedAccountId: 'second' } });
 });
 
+it.each([
+  ['活跃前台任务', false, undefined, true, true],
+  ['活跃后台任务', true, undefined, true, false],
+  ['曾是前台、已转后台', true, true, true, true],
+  ['已结束的前台任务', false, undefined, false, false],
+] as const)('恢复时记住原来是否前台：%s', (_name, background, wasForeground, wasActive, expected) => {
+  const job = new JobTable(vi.fn()).restore({
+    toolUseId: 'f', conversationId: 'dlg_f', description: '任务', agent: 'agent', background, startedAt: 2,
+    state: wasActive ? 'paused' : 'done', ...(wasForeground ? { wasForeground } : {}),
+  }, wasActive, false, 4);
+  expect(job.wasForeground).toBe(expected);
+});
+
 function dirty(job: Job) {
   job.inProgressTools.add('tool');
   job.pendingSteer = job.pendingCompact = job.compacting = job.compactRunning = true;
@@ -37,6 +50,7 @@ function expectCleared(job: Job) {
 it('换代重置输出、统计和队列，结束清空打断与排空标记', () => {
   const job = create();
   dirty(job);
+  addUsage(job, { id: 'old', turn: 1, input: 3, read: 2, create: 1, output: 4, rate: 0 });
   Object.assign(job, { endedAt: 3, error: 'error', tail: 'old', turnText: 'old', responses: ['old'], toolCalls: 4, totalTokens: 7 });
   job.filesChanged.add('file');
   const gen = newGen('a', 'test', 'next');
@@ -47,6 +61,8 @@ it('换代重置输出、统计和队列，结束清空打断与排空标记', (
   expect(job.error).toBeUndefined();
   expect(job.endedAt).toBeUndefined();
   expect(job.filesChanged.size).toBe(0);
+  expect(job.usageSum).toBeNull();
+  expect(job.usagePoints.size).toBe(0);
   expectCleared(job);
   dirty(job);
   clearRun(job);
