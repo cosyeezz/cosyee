@@ -950,7 +950,7 @@ export class DshAccounts {
       ...result,
       commitAccount: commit => {
         ctx.signal.throwIfAborted();
-        const account = { id, label: commit.label, dir, createdAt: at, ...(hash && { identityHash: hash }) };
+        const account = { id, label, dir, createdAt: at, ...(hash && { identityHash: hash }) };
         try {
           commitStagedAccount(this.db, { op: 'add', family, account }, [
             { op: 'observe', key, generation, value },

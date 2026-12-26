@@ -847,6 +847,8 @@ describe('DshAccounts', () => {
   it('自定义 Base URL：不查余额，列表显示 host，覆盖层带地址', async () => {
     const { acc, login, store, plat } = await setup();
     await login.add({ method: 'apiKey', apiKey: 'sk-relay', baseUrl: 'https://relay.example.com/v1/' });
+    // 没填备注就留空，由界面显示邮箱或地址，不能拿账号编号当备注
+    expect(store.state.dshAccounts.list[0]!.label).toBe('');
     expect(plat.calls.filter((c) => c.url.includes('/user/balance'))).toHaveLength(0);
     const a = store.state.dshAccounts.list[0]!;
     expect(readDshAccountMeta(a.dir)).toEqual({ method: 'apiKey', baseUrl: 'https://relay.example.com/v1' });

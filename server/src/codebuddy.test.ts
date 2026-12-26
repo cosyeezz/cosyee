@@ -432,6 +432,8 @@ describe('CodeBuddyAccounts', () => {
     const { acc, local, store } = await setup();
     writeCred(local);
     const id = await flows.add({ method: 'importLocal' });
+    // 没填备注就留空，不能拿账号编号当备注
+    expect(store.state.codebuddyAccounts.list[0]!.label).toBe('');
     const dir = store.state.codebuddyAccounts.list[0]!.dir;
     fs.writeFileSync(`${credFileIn(dir)}.logged-out`, '');
     expect(acc.loggedIn(id!)).toBe(false);
