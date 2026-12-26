@@ -60,6 +60,7 @@ function createFakeHostEnv(disk: string, name: string) {
   let inspectFailCount = 0;
   let terminateFailCount = 0;
   let commandDelayMs = 0;
+  let ignoreKill = false;
   let pauseFirstInspect: (() => void) | null = null;
   let inspectGate: Promise<void> | null = null;
   const calls: SpawnCall[] = [];
@@ -97,6 +98,12 @@ function createFakeHostEnv(disk: string, name: string) {
   const fakeSpawn = ((file: string, args: readonly string[] = []) => {
     calls.push({ file, args: [...args] });
     const child = makeFakeChild();
+    if (ignoreKill) {
+      child.kill = () => {
+        child.killed = true;
+        return true;
+      };
+    }
 
     // 1. PowerShell 注册表核实发行版位置
     if (/powershell\.exe$/i.test(file)) {
@@ -251,6 +258,18 @@ function createFakeHostEnv(disk: string, name: string) {
     setInspectFailCount: (n: number) => { inspectFailCount = n; },
     setTerminateFailCount: (n: number) => { terminateFailCount = n; },
     setCommandDelayMs: (ms: number) => { commandDelayMs = ms; },
+    setIgnoreKill: (v: boolean) => { ignoreKill = v; },
+    runTimersWithMs(ms: number) {
+      let ran = 0;
+      for (const [id, entry] of [...timers]) {
+        if (entry.ms === ms) {
+          timers.delete(id);
+          entry.fn();
+          ran += 1;
+        }
+      }
+      return ran;
+    },
     pauseOn(predicate: (file: string, args: readonly string[]) => boolean, onAfterFinish?: () => void) {
       let releaseFn!: () => void;
       let hitFn!: () => void;
@@ -1134,5 +1153,211 @@ describe('启动、停止、取消交错不变量（真实 createVmHost + 真实
     await shutP2;
     expect(beforeShutdownCalled).toBe(true);
     expect(beforeShutdownSawRunning).toBe(false);
+  });
+
+  it('返工4-反例1（不变量C）：慢 policyStore.read() 期间 start/stop/shutdown，beforeStop 只跑一次且 shutdown 不等策略读盘', async () => {
+    const name = 'cosyee-engine-test-r4-slow-policy';
+    const disk = await makeReadyDisk('cosyee-vm-r4-slow-policy-', name);
+    const env = createFakeHostEnv(disk, name);
+    const vm = createVmHost({ name, disk, spawn: env.spawn, setTimeout: env.setTimeout, clearTimeout: env.clearTimeout }, 'win32');
+    let beforeStopCount = 0;
+    const neverPolicy = new Promise<{ idleMinutes: number; resident: boolean }>(() => {});
+    const lc = createVmLifecycle({
+      vm,
+      policyStore: {
+        read: () => neverPolicy,
+        write: async () => {},
+      },
+      beforeStop: () => { beforeStopCount += 1; },
+    });
+
+    await lc.start();
+    expect(env.isRunning()).toBe(true);
+    await lc.stop();
+    expect(beforeStopCount).toBe(1);
+    expect(env.isRunning()).toBe(false);
+
+    // shutdown 不等待永不完成的 policyStore.read()，且不重复调用 beforeStop
+    await lc.shutdown();
+    expect(beforeStopCount).toBe(1);
+    expect(env.isRunning()).toBe(false);
+    expect(env.activeHolders()).toBe(0);
+    expect(lc.status().state).toBe('stopped');
+  });
+
+  it('返工4-反例2（不变量D）：旧运行的保活核查未收尾时，新运行的保活退出立即触发核查且不受旧核查阻塞或干扰', async () => {
+    const name = 'cosyee-engine-test-r4-runid';
+    const disk = await makeReadyDisk('cosyee-vm-r4-runid-', name);
+    const env = createFakeHostEnv(disk, name);
+    const vm = createVmHost({ name, disk, spawn: env.spawn, setTimeout: env.setTimeout, clearTimeout: env.clearTimeout }, 'win32');
+    const states: VmStatus[] = [];
+    vm.onState(s => states.push(s));
+
+    // 第一次运行
+    await vm.ensure({ install: false });
+    expect(env.holders).toHaveLength(1);
+    const holder1 = env.holders[0]!;
+
+    // 暂停第一次保活退出触发的 inspect（且忽略 kill，模拟旧核查未收尾）
+    env.setIgnoreKill(true);
+    const oldCheckPause = env.pauseOn((file, args) => /powershell\.exe$/i.test(file) && args.at(-1)?.includes('CurrentVersion\\Lxss') === true);
+    holder1.emit('close', 1, null);
+    await oldCheckPause.hit;
+    env.setIgnoreKill(false);
+
+    // 不放行旧核查，直接再次 ensure() 建立第二次运行（产生新 VmRun 与新保活）
+    await vm.ensure({ install: false });
+    expect(env.holders).toHaveLength(2);
+    const holder2 = env.holders[1]!;
+
+    // 在新运行仍处于 running 时让旧核查收尾：旧核查因不再是当前运行，不得排重试定时器也不得干扰新运行
+    oldCheckPause.release();
+    env.runTimersWithMs(5_000);
+    await new Promise(r => setTimeout(r, 15));
+    expect(env.hasHoldRetryTimer()).toBe(false);
+    expect(env.activeHolders()).toBe(1);
+
+    // 模拟外部停机并关闭新保活 -> 新运行的 verifyAfterHoldExit 必须立刻执行，不得被旧核查阻塞
+    env.setRunning(false);
+    const statesBefore = states.length;
+    holder2.emit('close', 1, null);
+    await waitFor(() => states.slice(statesBefore).some(s => s.state === 'stopped'));
+    expect((await vm.status()).state).toBe('stopped');
+    await expect(vm.exec(['true'])).rejects.toMatchObject({ code: 'ENGINE_UNAVAILABLE' });
+    expect(env.activeHolders()).toBe(0);
+    await vm.stop();
+  });
+
+  it('返工4-反例3（不变量B）：外部停机或启动经 status() 必须 publish 同步状态并维持 exec/lease 边界；缺少 engine-ready 时不留旧版本', async () => {
+    const name = 'cosyee-engine-test-r4-probe-publish';
+    const disk = await makeReadyDisk('cosyee-vm-r4-probe-publish-', name);
+    const env = createFakeHostEnv(disk, name);
+    const vm = createVmHost({ name, disk, spawn: env.spawn, setTimeout: env.setTimeout, clearTimeout: env.clearTimeout }, 'win32');
+    const lc = createVmLifecycle({ vm, initialPolicy: { idleMinutes: 5, resident: true } });
+    await waitFor(() => !!lc.status().version);
+
+    await lc.start();
+    const vmEvents: VmStatus[] = [];
+    const lcEvents: VmStatus[] = [];
+    vm.onState(s => vmEvents.push(s));
+    lc.onStatus(s => lcEvents.push(s));
+
+    // 1. 外部停机后调 status()：必须 publish stopped，结束当前运行，两层状态一致，exec 和 acquire(start:false) 都拒绝
+    env.setRunning(false);
+    const afterExternalStop = await vm.status();
+    expect(afterExternalStop.state).toBe('stopped');
+    expect(vmEvents.some(s => s.state === 'stopped')).toBe(true);
+    expect(lcEvents.some(s => s.state === 'stopped')).toBe(true);
+    expect(lc.status().state).toBe('stopped');
+    await waitFor(() => env.activeHolders() === 0);
+    await expect(vm.exec(['true'])).rejects.toMatchObject({ code: 'ENGINE_UNAVAILABLE' });
+    await expect(lc.acquire({ kind: 'account-test', id: 'q1' }, { start: false })).rejects.toMatchObject({ code: 'vm_not_running' });
+
+    // 2. 清空 engine-ready 后再查 stopped 状态：不应沿用旧 version，应报告安装未完成
+    await rm(path.join(disk, 'engine-ready'), { force: true });
+    const halfInstalled = await vm.status();
+    expect(halfInstalled.state).toBe('stopped');
+    expect(halfInstalled.version).toBeUndefined();
+    expect(halfInstalled.reason).toBe('上次安装没有完成');
+
+    // 3. 外部启动后调 status()：publish running，但未 ensure 前 exec 和 acquire(start:false) 仍拒绝
+    await writeFile(path.join(disk, 'engine-ready'), '1-node24.24.0');
+    env.setRunning(true);
+    const afterExternalStart = await vm.status();
+    expect(afterExternalStart.state).toBe('running');
+    expect(lc.status().state).toBe('running');
+    await expect(vm.exec(['true'])).rejects.toMatchObject({ code: 'ENGINE_UNAVAILABLE' });
+    await expect(lc.acquire({ kind: 'account-test', id: 'q2' }, { start: false })).rejects.toMatchObject({ code: 'vm_not_running' });
+
+    await lc.shutdown();
+    expect(env.isRunning()).toBe(false);
+  });
+
+  it('返工4-反例4：并发 status() 合并为单次 inspect，不会乱序覆盖', async () => {
+    const name = 'cosyee-engine-test-r4-coalesce';
+    const disk = await makeReadyDisk('cosyee-vm-r4-coalesce-', name);
+    const env = createFakeHostEnv(disk, name);
+    const vm = createVmHost({ name, disk, spawn: env.spawn, setTimeout: env.setTimeout, clearTimeout: env.clearTimeout }, 'win32');
+
+    const inspectPause = env.pauseOn((file, args) => /powershell\.exe$/i.test(file) && args.at(-1)?.includes('CurrentVersion\\Lxss') === true);
+    const p1 = vm.status();
+    const p2 = vm.status();
+    const p3 = vm.status();
+    await inspectPause.hit;
+
+    const psCallsBeforeRelease = env.calls.filter(c => /powershell\.exe$/i.test(c.file)).length;
+    expect(psCallsBeforeRelease).toBe(1);
+
+    inspectPause.release();
+    const [r1, r2, r3] = await Promise.all([p1, p2, p3]);
+    expect(r1.state).toBe('stopped');
+    expect(r2).toEqual(r1);
+    expect(r3).toEqual(r1);
+    expect(env.calls.filter(c => /powershell\.exe$/i.test(c.file)).length).toBe(1);
+  });
+
+  it('返工4-反例5（不变量A）：status() 探测阻塞期间调用 shutdown()，探测被取消并返回停机后状态，退出后 0 后续命令', async () => {
+    const name = 'cosyee-engine-test-r4-stop-probe';
+    const disk = await makeReadyDisk('cosyee-vm-r4-stop-probe-', name);
+    const env = createFakeHostEnv(disk, name);
+    const vm = createVmHost({ name, disk, spawn: env.spawn, setTimeout: env.setTimeout, clearTimeout: env.clearTimeout }, 'win32');
+    const lc = createVmLifecycle({ vm, initialPolicy: { idleMinutes: 5, resident: true } });
+    await waitFor(() => !!lc.status().version);
+
+    await lc.start();
+    // 让探测子进程不立即响应 kill()，验证 shutdown() 必须等在途探测真正收尾后才返回
+    env.setIgnoreKill(true);
+    const probePause = env.pauseOn((file, args) => /powershell\.exe$/i.test(file) && args.at(-1)?.includes('CurrentVersion\\Lxss') === true);
+    const statusP = vm.status();
+    await probePause.hit;
+    env.setIgnoreKill(false);
+
+    let shutdownDone = false;
+    const shutP = lc.shutdown().then(() => { shutdownDone = true; });
+    await new Promise(r => setTimeout(r, 20));
+    // 在途探测尚未收尾，shutdown() 不得提前返回
+    expect(shutdownDone).toBe(false);
+
+    // 触发 5 秒兜底定时器让在途探测结算，随后 shutdown() 才返回，且返回后 0 条后续命令
+    expect(env.runTimersWithMs(5_000)).toBeGreaterThanOrEqual(1);
+    await shutP;
+    expect(shutdownDone).toBe(true);
+    const callsAfterShutdown = env.calls.length;
+    const statusRes = await statusP;
+    expect(statusRes.state).toBe('stopped');
+
+    probePause.release();
+    await new Promise(r => setTimeout(r, 20));
+    expect(env.calls.length).toBe(callsAfterShutdown);
+    expect(env.isRunning()).toBe(false);
+    expect(env.activeHolders()).toBe(0);
+    expect(lc.status().state).toBe('stopped');
+  });
+
+  it('返工4-反例6（不变量A）：子进程忽略 kill() 时，5 秒兜底定时器让 run() 结算，stop()/shutdown() 不会永久挂死', async () => {
+    const name = 'cosyee-engine-test-r4-killcap';
+    const disk = await makeReadyDisk('cosyee-vm-r4-killcap-', name);
+    const env = createFakeHostEnv(disk, name);
+    const vm = createVmHost({ name, disk, spawn: env.spawn, setTimeout: env.setTimeout, clearTimeout: env.clearTimeout }, 'win32');
+    const lc = createVmLifecycle({ vm, initialPolicy: { idleMinutes: 5, resident: true } });
+    await waitFor(() => !!lc.status().version);
+
+    // 启动卡在 inspect，且子进程忽略 kill()（不触发 close）
+    env.setIgnoreKill(true);
+    const inspectPause = env.pauseOn((file, args) => /powershell\.exe$/i.test(file) && args.at(-1)?.includes('CurrentVersion\\Lxss') === true);
+    const startP = lc.start();
+    await inspectPause.hit;
+
+    const shutP = lc.shutdown();
+    await waitFor(() => [...env.timers.values()].some(t => t.ms === 5_000));
+    // 之后后续命令恢复正常 kill 行为
+    env.setIgnoreKill(false);
+    expect(env.runTimersWithMs(5_000)).toBeGreaterThanOrEqual(1);
+
+    await expect(startP).rejects.toMatchObject({ code: 'CANCELLED' });
+    await shutP;
+    expect(env.isRunning()).toBe(false);
+    expect(env.activeHolders()).toBe(0);
+    expect(lc.status().state).toBe('stopped');
   });
 });

@@ -993,4 +993,76 @@ describe('createVmLifecycle', () => {
     expect(lc3.policy()).toEqual({ resident: false, idleMinutes: 18 });
     await lc3.shutdown();
   });
+
+  it('返工4：策略未读完前不触发空闲关闭；读完后按 resident 与 idleSince 计时；永不返回不阻塞 shutdown 且退出后不排定时器', async () => {
+    // 1. 慢策略读盘（最终 resident: true）：读完前即使推进 15 分钟也不得误关，读完后保持常驻
+    const fake1 = createFakeVm();
+    const { clock: clock1, advance: advance1 } = createFakeClock();
+    const readGate1 = deferred<VmPolicy>();
+    const lc1 = createVmLifecycle({
+      vm: fake1.vm,
+      clock: clock1,
+      policyStore: {
+        read: () => readGate1.promise,
+        write: async () => {},
+      },
+    });
+    await lc1.start();
+    await advance1(15 * 60_000);
+    expect(fake1.stopCalls).toBe(0);
+    expect(lc1.status().state).toBe('running');
+
+    readGate1.resolve({ resident: true, idleMinutes: 1 });
+    await flushMicrotasks();
+    await advance1(15 * 60_000);
+    expect(fake1.stopCalls).toBe(0);
+    expect(lc1.status().state).toBe('running');
+    await lc1.shutdown();
+
+    // 2. 慢策略读盘（最终 resident: false, idleMinutes: 10）：读完前过了 6 分钟，读完后只需再过 4 分钟即关
+    const fake2 = createFakeVm();
+    const { clock: clock2, advance: advance2 } = createFakeClock();
+    const readGate2 = deferred<VmPolicy>();
+    const lc2 = createVmLifecycle({
+      vm: fake2.vm,
+      clock: clock2,
+      policyStore: {
+        read: () => readGate2.promise,
+        write: async () => {},
+      },
+    });
+    await lc2.start();
+    await advance2(6 * 60_000);
+    expect(fake2.stopCalls).toBe(0);
+
+    readGate2.resolve({ resident: false, idleMinutes: 10 });
+    await flushMicrotasks();
+    await advance2(3 * 60_000);
+    expect(fake2.stopCalls).toBe(0);
+    await advance2(1 * 60_000);
+    expect(fake2.stopCalls).toBe(1);
+    expect(lc2.status().state).toBe('stopped');
+    await lc2.shutdown();
+
+    // 3. policyStore.read() 挂起时 shutdown() 立即完成；之后 read 才返回也不排定时器
+    const fake3 = createFakeVm();
+    const { clock: clock3, advance: advance3 } = createFakeClock();
+    const readGate3 = deferred<VmPolicy>();
+    const lc3 = createVmLifecycle({
+      vm: fake3.vm,
+      clock: clock3,
+      policyStore: {
+        read: () => readGate3.promise,
+        write: async () => {},
+      },
+    });
+    await lc3.start();
+    await lc3.shutdown();
+    expect(fake3.stopCalls).toBe(1);
+
+    readGate3.resolve({ resident: false, idleMinutes: 1 });
+    await flushMicrotasks();
+    await advance3(5 * 60_000);
+    expect(fake3.stopCalls).toBe(1);
+  });
 });
