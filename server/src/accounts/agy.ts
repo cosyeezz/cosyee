@@ -428,18 +428,22 @@ export class AgyAccounts {
     return id === 'default' ? undefined : this.s.list.find((a) => a.id === id);
   }
 
+  private isolated(dir: string): boolean {
+    return isIsolatedDir(dir, 'agy');
+  }
+
   private vm(id: string): boolean {
     return this.deps.store.accountDb.placeOf({ family: 'agy', id }) === 'vm';
   }
 
   private usable(dir: string, id = path.basename(dir)): boolean {
     const place = this.deps.store.accountDb.placeOf({ family: 'agy', id });
-    return !!place && isIsolatedDir(dir, 'agy') === (place === 'vm');
+    return !!place && this.isolated(dir) === (place === 'vm');
   }
 
   /** 本机 agy 的路径。虚拟机模式和独立账号一律没有，本机进程和本机请求都要先从这里取到路径 */
   private hostBin(dir: string): string | null {
-    return isIsolatedDir(dir, 'agy') ? null : this.resolveFn();
+    return this.isolated(dir) ? null : this.resolveFn();
   }
 
   /** 虚拟机模式全程走虚拟机，不经过这个判断 */

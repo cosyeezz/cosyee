@@ -588,8 +588,12 @@ export class Accounts {
   }
 
   /** 不允许由本机启动 Claude 或发请求：虚拟机模式下的所有账号，以及任何模式下的独立账号。 */
+  private isolated(dir: string | null | undefined): boolean {
+    return isIsolatedDir(dir, 'claude');
+  }
+
   private noHost(dir: string | null | undefined): boolean {
-    return isIsolatedDir(dir, 'claude') || isIsolatedDir(dir, 'kirocli');
+    return this.isolated(dir) || isIsolatedDir(dir, 'kirocli');
   }
 
   /** Kiro 账号在当前模式下是否已登录：本机与虚拟机的登录互不通用 */
@@ -2127,7 +2131,7 @@ export class Accounts {
       dir = d ?? baseClaudeHome();
       if (!row.place) throw new HttpError(409, '请先选择运行位置');
       vm = row.place === 'vm';
-      if (isIsolatedDir(d, 'claude') !== vm) throw new HttpError(409, '账号目录与运行位置不符');
+      if (this.isolated(d) !== vm) throw new HttpError(409, '账号目录与运行位置不符');
       const blocked = vm ? undefined : this.deps.hostBlocked?.(target);
       if (blocked) throw new HttpError(409, blocked);
       if (vm && !this.deps.vmLogin?.ready(target)) {
@@ -2369,12 +2373,12 @@ export class Accounts {
     st.status = 'done';
     this.names = null;
     // 账号目录此时可能有进程在跑（并行模式下重新登录），只在没有进程时同步
-    if (!isDefault && !isIsolatedDir(job.dir, 'claude')
+    if (!isDefault && !this.isolated(job.dir)
       && !(job.target && (this.deps.processes?.(job.target) ?? 0) > 0)) this.sync(job.dir);
     // 重新登录：凭据变了，该账号的信息与额度要重取；下次启动子代理时会同步新凭据
     if (job.target) {
       this.clearStatus(id);
-      if (!isIsolatedDir(job.dir, 'claude') && !this.deps.store.isAccountDisabled('claude', id) && readResetProbeEnabled(job.dir)) this.resetProbe.setEnabled(id, true);
+      if (!this.isolated(job.dir) && !this.deps.store.isAccountDisabled('claude', id) && readResetProbeEnabled(job.dir)) this.resetProbe.setEnabled(id, true);
       if (this.subagentClaudeError && job.target === this.subagentClaudeId()) this.subagentClaudeError = null;
       this.notifyChange({ reset: job.target });
     }

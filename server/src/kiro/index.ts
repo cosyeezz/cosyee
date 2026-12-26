@@ -403,8 +403,12 @@ export class KiroService {
     return p;
   }
 
+  private isolated(dir: string | null | undefined): boolean {
+    return isIsolatedDir(dir, 'kirocli');
+  }
+
   private hostAccounts() {
-    return this.accounts.listKiroAccounts().filter(a => !isIsolatedDir(a.dir, 'kirocli') && (!this.accounts.placeOf || this.accounts.placeOf(a.id) === 'host'));
+    return this.accounts.listKiroAccounts().filter(a => !this.isolated(a.dir) && (!this.accounts.placeOf || this.accounts.placeOf(a.id) === 'host'));
   }
 
   private currentLogin() {
@@ -493,7 +497,7 @@ export class KiroService {
     if (current?.status === 'starting' || current?.status === 'waiting') throw new HttpError(409, '已有一个登录正在进行');
     let vm = opts.place === 'vm';
     if (typeof opts.accountId === 'string') {
-      const isolated = isIsolatedDir(this.accounts.existingKiroDir(opts.accountId), 'kirocli');
+      const isolated = this.isolated(this.accounts.existingKiroDir(opts.accountId));
       const place = this.accounts.placeOf?.(opts.accountId);
       if (place === null) throw new HttpError(409, '请先选择运行位置');
       vm = place === undefined ? isolated : place === 'vm';
