@@ -5,6 +5,7 @@ import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { appendHandoff, HANDOFF_BLOCK } from '@cosyee/shared';
 import { PLAN_APPROVED_NOTE } from '../../../claude/notices.js';
 import type { DriverContext, DriverEvent, DriverMessage, DriverStart } from '../../contract.js';
+import { testDriverStart } from '../../testing/specFixture.js';
 import { createClaudeDriver } from './driver.js';
 import { FakeClaude } from './fake.js';
 import type { Json } from './resources.js';
@@ -56,7 +57,7 @@ beforeEach(async () => {
     host: { api: vi.fn(), call: vi.fn(), callTool: vi.fn(async () => ({ content: [] })) },
   };
   driver = createClaudeDriver(ctx);
-  spec = {
+  spec = testDriverStart('claude', {
     cwd: root,
     sessionId: crypto.randomUUID(),
     kind: 'chat',
@@ -65,7 +66,7 @@ beforeEach(async () => {
     account: { accountId: 'one', home: root, env: {} },
     systemPrompt: '规则',
     resources: { revision: '1', tools: {}, mcp: [], skills: [], cosyeeTools: [] },
-  };
+  });
 });
 
 afterEach(async () => {

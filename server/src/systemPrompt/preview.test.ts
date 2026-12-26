@@ -23,6 +23,7 @@ import {
   PromptPreviewError,
 } from './preview.js';
 import { testDual, testSessionStore } from '../engine/testing/testDual.js';
+import { testResourceRequest } from '../engine/testing/specFixture.js';
 
 describe('mainPromptPreview', () => {
   const dirs: string[] = [];
@@ -77,7 +78,7 @@ describe('mainPromptPreview', () => {
         flagSettings: () => ({ ...manager['toolFlagSettings']('test'), skillOverrides }),
       } as unknown as RunnerInit,
     });
-    const request: ResourceRequest = { type: engine, accountId: 'a', sessionId: 'test', cwd, kind: 'chat', ephemeral: false, unattended: false };
+    const request: ResourceRequest = testResourceRequest({ type: engine, accountId: 'a', sessionId: 'test', cwd, kind: 'chat', ephemeral: false, unattended: false });
     return {
       root, cwd,
       resolve: () => tools.resources.resolve(request),

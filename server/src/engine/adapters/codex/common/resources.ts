@@ -1,4 +1,3 @@
-import { launchParent } from '../../../delegateSource.js';
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import { createServer } from 'node:http';
 import { once } from 'node:events';
@@ -8,26 +7,27 @@ import { canonicalCosyeeToolName, isLockedTool, type EngineContent, type EngineR
   type EngineRequest, type ReplyResult, type ToolCategory, type ToolPolicy } from '@cosyee/shared';
 import { fault, type DriverStart, type DriverEvent, type DriverContext, type DriverInventory, type ResolvedResources } from '../../../contract.js';
 import { toolAllowed, type EffectiveToolPolicy } from '../../../resources/tools.js';
-import { browserCallerOf } from '../../../../browser/caller.js';
+import type { SessionSpec } from '../../../spec.js';
 import { cleanQuestions, formatCardReply } from '../../../shared/planReply.js';
 import type { Json } from './rpc.js';
 
 export type Emit = (event: DriverEvent) => void;
 export type Family = 'codex' | 'agy';
-export const caller = (id: string) => 's' + createHash('sha1').update(id).digest('hex').slice(0, 14);
 
-/** 子进程身份。委派用发起会话、任务号和任务级浏览器标识（缺父会话号时省略 COSYEE_SESSION_ID，缺任务号时退回 browserCallerOf(sessionId)）；自动化用自身编号加委派级浏览器标识；其他会话用自身编号与会话级标识。 */
-export function identityEnv(spec: Pick<DriverStart, 'sessionId' | 'kind' | 'parent'>): Record<string, string> {
-  const { sessionId, kind } = spec;
-  if (kind === 'automation') return { COSYEE_SESSION_ID: sessionId, COSYEE_BROWSER_CALLER: browserCallerOf(sessionId) };
-  if (kind !== 'delegate') return { COSYEE_SESSION_ID: sessionId, COSYEE_BROWSER_CALLER: caller(sessionId) };
-  const parent = launchParent(spec);
-  const task = parent?.taskId;
+export function identityEnvFromSpec(spec: SessionSpec): Record<string, string> {
+  const identity = spec.origin.identity;
+  const task = spec.origin.task;
+  if (!identity && !task) return {};
   return {
-    ...(parent?.sessionId ? { COSYEE_SESSION_ID: parent.sessionId } : {}),
+    ...(identity?.sessionId ? { COSYEE_SESSION_ID: identity.sessionId } : {}),
     ...(task ? { COSYEE_TASK_ID: task } : {}),
-    COSYEE_BROWSER_CALLER: browserCallerOf(task ?? sessionId),
+    ...(identity?.browserCaller ? { COSYEE_BROWSER_CALLER: identity.browserCaller } : {}),
   };
+}
+
+/** 子进程身份：直接读取宿主构造好的 SessionSpec.origin.identity。 */
+export function identityEnv(spec: SessionSpec | Pick<DriverStart, 'spec'>): Record<string, string> {
+  return identityEnvFromSpec('origin' in spec ? spec : spec.spec);
 }
 
 export const natives: Record<Family, Record<string, string[]>> = {
@@ -65,8 +65,8 @@ export function effectivePolicy(policy: ToolPolicy, unattended?: boolean): Effec
   return current.unattended || !unattended ? current : { ...current, unattended: true };
 }
 
-export function isUnattended(spec: Pick<DriverStart, 'unattended' | 'resources'>) {
-  return !!effectivePolicy(spec.resources.tools, spec.unattended).unattended;
+export function isUnattended(spec: Pick<DriverStart, 'resources' | 'spec'>) {
+  return !!effectivePolicy(spec.resources.tools, !spec.spec.policy.interactive).unattended;
 }
 
 export function allowed(policy: ToolPolicy, id: string, category: ToolCategory, type?: Family, unattended?: boolean) {
@@ -284,11 +284,11 @@ export class Bridge {
   }
 
   private tools() {
-    return bridgeTools(this.type, this.resources, this.spec.unattended);
+    return bridgeTools(this.type, this.resources, !this.spec.spec.policy.interactive);
   }
 
   get unattended() {
-    return !!effectivePolicy(this.resources.tools, this.spec.unattended).unattended;
+    return isUnattended({ ...this.spec, resources: this.resources });
   }
 
   async listen() {
@@ -311,7 +311,7 @@ export class Bridge {
     return this.tools().some(t => !this.boot.some(b => b.name === t.name));
   }
   permitsExternal(id: string, server: string) {
-    return allowed(this.resources.tools, id, 'other', this.type, this.spec.unattended) &&
+    return allowed(this.resources.tools, id, 'other', this.type, !this.spec.spec.policy.interactive) &&
       (!this.spec.resources.mcp.some(m => m.name === server) || this.resources.mcp.some(m => m.name === server));
   }
   permits(name: string) {

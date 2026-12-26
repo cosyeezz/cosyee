@@ -4,6 +4,7 @@ import path from 'node:path';
 import type { PassThrough } from 'node:stream';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import type { DriverContext, DriverEvent, DriverStart } from '../../contract.js';
+import { testDriverStart } from '../../testing/specFixture.js';
 import { createClaudeDriver } from './driver.js';
 import { FakeClaude } from './fake.js';
 
@@ -36,9 +37,9 @@ beforeEach(async () => {
       return proc;
     } };
   driver = createClaudeDriver(ctx);
-  spec = { cwd: root, sessionId: crypto.randomUUID(), kind: 'chat', ephemeral: false, unattended: false,
+  spec = testDriverStart('claude', { cwd: root, sessionId: crypto.randomUUID(), kind: 'chat', ephemeral: false, unattended: false,
     account: { accountId: 'one', home: root, env: {} }, systemPrompt: '规则',
-    resources: { revision: '1', tools: {}, mcp: [], skills: [], cosyeeTools: [] } };
+    resources: { revision: '1', tools: {}, mcp: [], skills: [], cosyeeTools: [] } });
 });
 afterEach(async () => {
   await driver.dispose();

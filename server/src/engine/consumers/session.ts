@@ -37,7 +37,6 @@ export async function openSession(
   const engine = await registry.get(type, machine);
   const session = await engine.open({
     ...spec, parent: spec.parent as OpenSession['parent'], account: accountRef({ type, machine, accountId }, engine.machine), kind,
-    unattended: kind !== 'chat', ephemeral: kind === 'oneshot',
   });
   beforeInfo?.(session);
   try {

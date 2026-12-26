@@ -11,6 +11,7 @@ import type { RegistryOptions } from './runtime/index.js';
 import type { Session } from './runtime/session.js';
 import type { QueuedMessageHeldReason, QueuedMessageState } from '../claude/queueStore.js';
 import { fixture } from './runtime/fake-adapter.js';
+import { testResourceRequest } from './testing/specFixture.js';
 
 type Equal<A, B> = (<T>() => T extends A ? 1 : 2) extends (<T>() => T extends B ? 1 : 2) ? true : false;
 type Expect<T extends true> = T;
@@ -76,9 +77,9 @@ describe('契约只增类型', () => {
     const queued: EngineQueueItem = {
       messageId: 'm', content: [{ type: 'text', text: '问' }], mode: 'queue', at: 1,
     };
-    const request: ResourceRequest = {
+    const request: ResourceRequest = testResourceRequest({
       type: 'claude', accountId: 'a', cwd: '/tmp', kind: 'chat', unattended: false, ephemeral: false,
-    };
+    });
     const status: ServerMsg = { t: 'status', sessionId: 's', status: 'idle' };
     const error: ServerMsg = { t: 'error', message: '失败', sessionId: 's' };
     const options: Pick<RegistryOptions, 'onEvent'> = {};

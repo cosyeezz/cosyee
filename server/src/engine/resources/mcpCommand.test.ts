@@ -6,6 +6,7 @@ import type { ResourceRequest } from '../contract.js';
 import { resolveMcpCommand } from './command.js';
 import { externalServers, mcpInventory, validateMcp } from './external.js';
 import { ResourceWatch } from './files.js';
+import { testResourceRequest } from '../testing/specFixture.js';
 
 const tool = 'sample tool';
 let cwd: string;
@@ -76,9 +77,9 @@ describe('外部 MCP 配置与宿主路径', () => {
   const env = { TOOL: tool, LABEL: 'two words', PATH: 'expansion only' };
 
   function sources(paths?: ResourceRequest['paths']) {
-    const request: ResourceRequest = {
+    const request: ResourceRequest = testResourceRequest({
       type: 'pi', accountId: 'test', kind: 'chat', cwd, unattended: false, ephemeral: false, paths,
-    };
+    });
     const json = {
       mcpServers: {
         user: {

@@ -4,6 +4,7 @@ import fs from 'node:fs/promises';
 import { PassThrough } from 'node:stream';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { fault, type DriverContext, type DriverEvent, type DriverProcess, type DriverStart } from '../../contract.js';
+import { testDriverStart } from '../../testing/specFixture.js';
 import { createClaudeDriver } from './driver.js';
 import type { Json } from './resources.js';
 import type { ClaudeIdleOptions } from './session.js';
@@ -76,9 +77,9 @@ beforeEach(() => {
       setup(p);
       return { child: p.child as unknown as DriverProcess['child'], pid: 1, exited: p.exited.promise, stop: p.stop };
     } };
-  spec = { cwd: root, sessionId: 'chat', kind: 'chat', ephemeral: false, unattended: false,
+  spec = testDriverStart('claude', { cwd: root, sessionId: 'chat', kind: 'chat', ephemeral: false, unattended: false,
     account: { accountId: 'one', home: root, env: {} }, systemPrompt: '',
-    resources: { revision: '1', tools: {}, mcp: [], skills: [], cosyeeTools: [] } };
+    resources: { revision: '1', tools: {}, mcp: [], skills: [], cosyeeTools: [] } });
   driver = createClaudeDriver(ctx);
 });
 
@@ -768,7 +769,7 @@ it('关闭待确认时仍允许同号无持久化查询，并发 close / release
   p.stop.mockImplementation(() => hold.promise);
   const closing = s.close();
   await tick();
-  const ephemeral = await driver.start({ ...spec, ephemeral: true }, emit).catch(() => undefined);
+  const ephemeral = await driver.start(testDriverStart('claude', { ...spec, spec: undefined, ephemeral: true }), emit).catch(() => undefined);
   const all = Promise.allSettled([closing, s.close(), driver.release('one'), driver.dispose()]);
   hold.reject(failure);
   const result = await all;

@@ -26,7 +26,7 @@ export const HOST_BUNDLE_ALLOWED_ENGINE_DIRS = [
 /** `server/src/engine/` 中上述子目录以外、允许打进宿主包的单文件（相对仓库根，正斜杠） */
 export const HOST_BUNDLE_ALLOWED_ENGINE_FILES = [
   'server/src/engine/contract.ts',
-  'server/src/engine/delegateSource.ts',
+  'server/src/engine/spec.ts',
   'server/src/engine/runtime/nodeBin.ts',
   'server/src/engine/runtime/startAttempt.ts',
   'server/src/engine/tools/registry.ts',
