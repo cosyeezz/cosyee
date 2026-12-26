@@ -8,6 +8,8 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { TopologyService } from '../../egress/topology.js';
 import type { EngineAdapter } from '../contract.js';
 import { RuntimeGate } from '../runtime/gate.js';
+import { Store } from '../runtime/store.js';
+import type { StagedSend } from './mainEngine.js';
 import { RuntimePlacement } from '../runtime/placement.js';
 import { CONFIG, crashFixture, SID, until, untilTurn, type Host } from './crashFixture.js';
 
@@ -25,6 +27,14 @@ const SID_HOST = SID;
 const SID_VM = '33333333-3333-4333-8333-333333333333';
 const SID_BAD = '44444444-4444-4444-8444-444444444444';
 const M = (n: number) => `${String(n).padStart(8, '0')}-0000-4000-8000-000000000000`;
+
+const samples = 200;
+function latency(label: string, times: number[]) {
+  expect(times).toHaveLength(samples);
+  expect(times.every(Number.isFinite)).toBe(true);
+  times.sort((a, b) => a - b);
+  console.log(`${label} n=${samples} ms p50=${times[99]!.toFixed(3)} p95=${times[189]!.toFixed(3)}`);
+}
 
 const settled = (h: Host, sessionId = SID_HOST) => until(
   () => !h.dual.queue.outstanding(sessionId)
@@ -137,24 +147,29 @@ describe('生产装配：旧队列与热会话', () => {
     await untilTurn(h, 'running', M(1), '首轮未开始');
     await client.subscribe();
     const times: number[] = [];
-    for (let i = 2; i <= 11; i++) {
+    const accepted: number[] = [];
+    for (let i = 2; i <= samples + 1; i++) {
       const start = performance.now();
       const id = M(i);
       client.sendLater(`撤回${i}`, id);
+      accepted.push(performance.now() - start);
+      expect(h.store.intents('send', SID).map(x => x.id)).toEqual([id]);
       await until(() => client.snapshots.has(id));
       times.push(client.snapshots.get(id)! - start);
       await client.cancel(id);
       expect(client.messages).toContainEqual({ t: 'queue.cancelled', sessionId: SID, id, ok: true, text: `撤回${i}` });
     }
-    console.log('热会话受理快照 ms', times);
-    h.send('立即执行', M(12));
-    await until(() => h.dual.queue.pending(SID).some(q => q.id === M(12)));
-    await h.manager['queueSendNow'](client.client as never, SID, M(12));
-    await untilTurn(h, 'idle', M(12), '立即发送未完成');
+    latency('热会话受理返回', accepted);
+    latency('热会话受理快照', times);
+    const urgent = M(samples + 2);
+    h.send('立即执行', urgent);
+    await until(() => h.dual.queue.pending(SID).some(q => q.id === urgent));
+    await h.manager['queueSendNow'](client.client as never, SID, urgent);
+    await untilTurn(h, 'idle', urgent, '立即发送未完成');
     expect(f.received()).toEqual(['首轮 HOLD', '立即执行']);
     expect(f.interrupts()).toBe(1);
     client.detach();
-  });
+  }, 60_000);
 
   it('本机热会话按消息编号核对命令行接收时间', async () => {
     const f = activeFixture = crashFixture('claude');
@@ -163,7 +178,7 @@ describe('生产装配：旧队列与热会话', () => {
     await untilTurn(h, 'idle', M(1), '预热未完成');
     const client = attachClient(h, SID);
     const times: number[] = [];
-    for (let i = 2; i <= 11; i++) {
+    for (let i = 2; i <= samples + 1; i++) {
       const start = performance.timeOrigin + performance.now();
       client.sendLater(`热会话${i}`, M(i));
       await untilTurn(h, 'idle', M(i), '热会话未完成');
@@ -172,8 +187,186 @@ describe('生产装配：旧队列与热会话', () => {
       times.push(row!.receivedAt! - start);
     }
     client.detach();
-    console.log('热会话命令行 ms', times);
+    expect(f.starts()).toHaveLength(1);
+    latency('热会话命令行', times);
+  }, 60_000);
+});
+
+describe('生产装配：升级前后恢复资格', () => {
+  const oldSend = (h: Host): StagedSend => ({ cwd: h.cwd, engine: 'claude', accountId: 'a', isNew: false,
+    args: ['旧意图', CONFIG, M(2), 'later'] });
+
+  async function seed() {
+    const f = activeFixture = crashFixture();
+    const h = f.boot();
+    h.send('首轮', M(1), true);
+    await untilTurn(h, 'idle', M(1), '首轮未完成');
+    return { f, h };
+  }
+
+  it('只订阅残留队列：完整快照可撤回，不启动命令行', async () => {
+    const { f, h } = await seed();
+    h.queues.write(SID, [
+      { id: M(2), text: '前\n原文', createdAt: 2, state: 'pending', mode: 'next' },
+      { id: M(3), text: '后', createdAt: 3, state: 'held', heldReason: 'restart', mode: 'later' },
+    ]);
+    const copy = f.crash();
+    await h.close();
+    f.clear();
+    const next = f.boot(copy);
+    next.recover();
+    const client = attachClient(next, SID);
+    await client.subscribe();
+    const snapshots = () => client.messages.filter(m => m.t === 'queue').at(-1)?.items;
+    expect(snapshots()).toMatchObject([{ id: M(2), text: '前\n原文', mode: 'next' },
+      { id: M(3), text: '后', mode: 'later', held: 'restart' }]);
+    await client.cancel(M(2));
+    expect(client.messages).toContainEqual({ t: 'queue.cancelled', sessionId: SID, id: M(2), ok: true, text: '前\n原文' });
+    expect(snapshots()?.map(q => q.id)).toEqual([M(3)]);
+    expect(next.manager['runners'].has(SID)).toBe(false);
+    expect(f.starts()).toEqual([]);
+    client.detach();
   });
+
+  for (const state of ['pending', 'mixed', 'restart'] as const) {
+    it.fails(`目标：决策67 导入 ${state} 后连续两次重启不改变资格`, async () => {
+      const { f, h } = await seed();
+      h.queues.write(SID, [
+        { id: M(2), text: '前', createdAt: 2, mode: 'later', ...(state === 'restart'
+          ? { state: 'held' as const, heldReason: 'restart' as const } : { state: 'pending' as const }) },
+        { id: M(3), text: '后', createdAt: 3, mode: 'later', ...(state !== 'pending'
+          ? { state: 'held' as const, heldReason: 'restart' as const } : { state: 'pending' as const }) },
+      ]);
+      let copy = f.crash();
+      await h.close();
+      f.clear();
+      for (let generation = 0; generation < 3; generation++) {
+        const next = f.boot(copy);
+        next.recover();
+        if (state === 'restart' && !generation) await untilTurn(next, 'idle', M(3), '纯重启暂扣应续发');
+        const file = path.join(next.home, 'state', 'queues', `${SID}.json`);
+        expect(fs.existsSync(file + '.imported')).toBe(true);
+        expect(fs.existsSync(file)).toBe(false);
+        expect(next.store.pending(SID, true).map(q => q.messageId)).toEqual(state === 'restart' ? [] : [M(2), M(3)]);
+        expect(f.received()).toEqual(state === 'restart' ? ['前', '后'] : []);
+        if (state !== 'restart') {
+          expect(next.manager['pendingResume'].has(SID)).toBe(false);
+          expect(next.manager['mergedQueueItems'](SID)[0]?.held).toBeUndefined();
+        }
+        if (generation === 2) {
+          next.send('新消息', M(4));
+          await untilTurn(next, 'idle', M(4), '新消息未完成');
+          expect(f.received()).toEqual(['前', '后', '新消息']);
+        } else copy = f.crash();
+        await next.close();
+      }
+    });
+  }
+
+  it('首条受理时无 sessions 行，重启按旧 send 的目录、引擎与账号只发一次', async () => {
+    const f = activeFixture = crashFixture();
+    const h = f.boot();
+    h.send('首条', M(1), true);
+    const copy = f.crash();
+    await h.close();
+    f.clear();
+    const next = f.boot(copy);
+    next.manager['cwdOf'].delete(SID);
+    expect(next.store.get(SID)).toBeFalsy();
+    expect(next.store.pending(SID)).toEqual([]);
+    expect(next.store.intents('send', SID)).toMatchObject([{ id: M(1), data: {
+      cwd: h.cwd, engine: 'claude', accountId: 'a', isNew: true,
+    } }]);
+    next.recover();
+    await untilTurn(next, 'idle', M(1), '首条未恢复');
+    expect(next.store.get(SID)).toMatchObject({ cwd: h.cwd, account: { type: 'claude', accountId: 'a' } });
+    expect(next.store.hasStaged(SID)).toBe(false);
+    expect(f.starts()).toMatchObject([{ account: 'claude', resume: false }]);
+    expect(f.received()).toEqual(['首条']);
+  });
+
+  it.fails('目标：决策66 首条仅信箱受理，无 sessions 和旧 send 时也能恢复原绑定', async () => {
+    const f = activeFixture = crashFixture();
+    const h = f.boot();
+    h.send('新会话首条', M(1), true);
+    const copy = f.crash();
+    await h.close();
+    f.clear();
+    const next = f.boot(copy);
+    next.manager['cwdOf'].delete(SID);
+    expect(next.store.get(SID)).toBeFalsy();
+    expect(next.store.pending(SID).map(q => q.messageId)).toEqual([M(1)]);
+    expect(next.store.hasStaged(SID)).toBe(false);
+    next.recover();
+    await untilTurn(next, 'idle', M(1), '首条丢失');
+    expect(next.store.get(SID)).toMatchObject({ cwd: h.cwd, account: { type: 'claude', accountId: 'a' } });
+    expect(f.starts()).toMatchObject([{ resume: false }]);
+    expect(f.received()).toEqual(['新会话首条']);
+  });
+
+  it('旧意图已由 inputs 接管：同号再暂存被拒，重启只投原件', async () => {
+    const { f, h } = await seed();
+    expect(h.store.stage(SID, M(2), oldSend(h))).toBe(true);
+    h.store.enqueue(SID, { messageId: M(2), mode: 'queue', at: 2, content: [{ type: 'text', text: '原件' }] });
+    expect(h.store.stage(SID, M(2), oldSend(h))).toBe(false);
+    const copy = f.crash();
+    await h.close();
+    f.clear();
+    const next = f.boot(copy);
+    expect(next.store.hasStaged(SID)).toBe(false);
+    next.recover();
+    await untilTurn(next, 'idle', M(2), '原件未送达');
+    expect(f.received()).toEqual(['原件']);
+  });
+
+  for (const state of ['未受理', '同号已受理', '账号已变', '目录已变'] as const) {
+    const changed = state === '账号已变' || state === '目录已变';
+    async function restart() {
+      const { f, h } = await seed();
+      const data = oldSend(h);
+      if (state === '账号已变') data.accountId = 'b';
+      if (state === '目录已变') data.cwd = f.root;
+      if (state === '同号已受理') h.store.enqueue(SID, {
+        messageId: M(2), mode: 'queue', at: 2, content: [{ type: 'text', text: '原件' }],
+      });
+      // 绕开 stage 的防重条件，构造升级前两份同号记录共存的数据库。
+      h.store.intent(SID, 'send', 'waiting', data, M(2));
+      const copy = f.crash();
+      await h.close();
+      f.clear();
+      const next = f.boot(copy);
+      next.recover();
+      return { f, next };
+    }
+    if (changed) it(`旧意图${state}：不投给当前绑定，${state === '账号已变' ? '保留意图' : '明确失败后删除意图'}`, async () => {
+      const { f, next } = await restart();
+      await until(() => next.errors.length > 0, '绑定不符未报告');
+      // 决策66要求两者都转暂扣。此处仅固定旧版差异，目录变更走 onSendFailed，不能作为迁移目标。
+      expect(next.errors[0]).toContain('已变更');
+      expect(next.store.intents('send', SID).map(s => s.id)).toEqual(state === '账号已变' ? [M(2)] : []);
+      expect(next.store.pending(SID)).toEqual([]);
+      expect(f.received()).toEqual([]);
+      expect(f.starts()).toEqual([]);
+    });
+    it.fails(`目标：决策66 ${state}的旧 send 转受理一次，绑定不符暂扣`, async () => {
+      const { f, next } = await restart();
+      expect(next.store.hasStaged(SID)).toBe(false);
+      expect(next.store.pending(SID, true).map(q => q.messageId)).toEqual([M(2)]);
+      if (changed) {
+        expect(next.store.pending(SID)[0]?.heldReason).toBeTruthy();
+        expect(f.starts()).toEqual([]);
+        expect(next.manager['mergedQueueItems'](SID)).toMatchObject([{ id: M(2), text: '旧意图' }]);
+        const client = attachClient(next, SID);
+        await client.cancel(M(2));
+        expect(client.messages).toContainEqual({ t: 'queue.cancelled', sessionId: SID, id: M(2), ok: true, text: '旧意图' });
+        client.detach();
+      } else {
+        await untilTurn(next, 'idle', M(2), '未恢复旧意图');
+        expect(f.received()).toEqual([state === '未受理' ? '旧意图' : '原件']);
+        expect(f.inputs().filter(row => row.uuid === M(2))).toHaveLength(1);
+      }
+    });
+  }
 });
 
 describe('生产装配：混合位置与等待虚拟机', () => {
@@ -416,7 +609,7 @@ describe('生产装配：三时点崩溃恢复、用户停止、恢复中关闭'
     await settled(h);
 
     // 预留投递回执后、驱动尚未落盘开轮前断电
-    const copy = f.crashAt(h.store.receipts, 'reserve');
+    const copy = new Promise<string>(resolve => f.atCommit(h.store, SID, M(2), 'reserved', () => resolve(f.crash())));
     h.send('开轮前一', M(2));
     h.send('开轮前二', M(3));
     const home = await copy;
@@ -424,6 +617,8 @@ describe('生产装配：三时点崩溃恢复、用户停止、恢复中关闭'
     f.clear();
 
     const next = f.boot(home);
+    expect(next.store.receipts.blocked(SID).map(r => r.item.messageId)).toEqual([M(2)]);
+    expect(next.store.hasAnyInflight(SID)).toBe(false);
     next.recover();
     await until(() => f.received().length === 2);
     await settled(next);
@@ -444,7 +639,15 @@ describe('生产装配：三时点崩溃恢复、用户停止、恢复中关闭'
     await settled(h);
 
     // 开轮后（store.inflight 非空）挂两条后续消息，然后断电
+    const committed = new Promise<string>(resolve => f.atCommit(h.store, SID, M(2), 'started', () => resolve(f.crash())));
     h.send('开轮后 HOLD', M(2));
+    const saved = new Store(f.databaseOf(await committed));
+    try {
+      expect(saved.hasAnyInflight(SID)).toBe(true);
+      expect(saved.receipts.hasPending(SID)).toBe(false);
+      expect(saved.pending(SID)).toEqual([]);
+      expect(saved.turnInput(SID, [...saved.inflight()][0]!.turnId)).toEqual([{ id: M(2), text: '开轮后 HOLD' }]);
+    } finally { saved.close(); }
     await until(() => [...h.store.inflight()].some(x => x.sessionId === SID_HOST) && f.received().length === 2);
     h.send('开轮后续一', M(3));
     h.send('开轮后续二', M(4));
@@ -568,7 +771,28 @@ describe('生产装配：三时点崩溃恢复、用户停止、恢复中关闭'
 });
 
 describe('目标行为（尚未实现，后续块实现后去掉 .fails）', () => {
-  it.fails('目标：等虚拟机期间消息在队列里看得见且撤得回', async () => {
+  it('准备中断点：等待虚拟机时副本已有旧意图，尚无预留和开轮', async () => {
+    const f = activeFixture = mixedFixture();
+    const h = f.boot();
+    h.bindAccount(SID_VM, 'vm-a');
+    const gate = f.vm.block();
+    try {
+      h.sendTo(SID_VM, '准备中', M(10), true);
+      await until(() => gate.waiting);
+      const saved = new Store(f.databaseOf(f.crash()));
+      try {
+        expect(saved.intents('send', SID_VM).map(i => i.id)).toEqual([M(10)]);
+        expect(saved.receipts.hasPending(SID_VM)).toBe(false);
+        expect(saved.hasAnyInflight(SID_VM)).toBe(false);
+        expect(f.starts()).toEqual([]);
+      } finally { saved.close(); }
+    } finally { gate.resolve(); }
+    await until(() => f.received().includes('准备中'));
+    await settled(h, SID_VM);
+    expect(f.received()).toEqual(['准备中']);
+  });
+
+  it.fails('目标：决策49 等虚拟机期间消息在队列里看得见且撤得回', async () => {
     const f = activeFixture = mixedFixture();
     const h = f.boot();
     h.bindAccount(SID_VM, 'vm-a');
@@ -582,9 +806,9 @@ describe('目标行为（尚未实现，后续块实现后去掉 .fails）', () 
     try {
       // 期望：等虚拟机期间，持久队列和推送给前端的 queue 快照里都能看到这条消息
       const queueEvents = client.messages.filter(m => m.t === 'queue');
-      const visibleInPush = queueEvents.some(m => m.items.some(item => item.id === msgId));
-      const visibleInStore = h.queues.read(SID_VM).some(item => item.id === msgId);
-      expect(visibleInPush || visibleInStore).toBe(true);
+      const visibleInPush = queueEvents.some(m => m.items.some(item => item.id === msgId && item.held === 'env'));
+      expect(visibleInPush).toBe(true);
+      expect(h.store.pending(SID_VM).map(item => item.messageId)).toEqual([msgId]);
 
       // 期望：能撤回并拿到原文，且虚拟机就绪后不会再发给命令行
       await client.cancel(msgId);
@@ -598,7 +822,7 @@ describe('目标行为（尚未实现，后续块实现后去掉 .fails）', () 
     expect(f.received()).not.toContain('等虚拟机撤回测试');
   });
 
-  it.fails('目标：等虚拟机期间崩溃重启消息不丢，就绪后只发一次', async () => {
+  it.fails('目标：决策49、66 等虚拟机期间崩溃重启消息不丢，就绪后只发一次', async () => {
     const f = activeFixture = mixedFixture();
     const h = f.boot();
     h.bindAccount(SID_VM, 'vm-a');
@@ -607,7 +831,7 @@ describe('目标行为（尚未实现，后续块实现后去掉 .fails）', () 
     const msgId = h.sendTo(SID_VM, '等虚拟机重启不丢', M(11), true);
     await until(() => gate.waiting);
 
-    // 等待虚拟机期间断电：队列里应当已经落盘（重启可恢复）
+    // gate.waiting 是准备中断点：ensure 已进入，尚未获准启动驱动。
     const persisted = h.queues.read(SID_VM).some(item => item.id === msgId)
       || h.dual.queue.pending(SID_VM).some(item => item.id === msgId);
     const home = f.crash();

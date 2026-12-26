@@ -663,7 +663,25 @@ export function crashFixture(
     fs.cpSync(current, copy, { recursive: true, filter: copyable });
     return copy;
   }
-  /** 第 nth 次调用时断电；before=true 表示在调用发生前。旧实例继续跑完，不影响副本 */
+  /** 预留和开轮都必须等根事务提交；同步截取副本，避免等到下一微任务才观察。 */
+  function atCommit(store: Host['store'], sessionId: string, messageId: string, phase: 'reserved' | 'started',
+      stop: () => void) {
+    const original = store.transaction;
+    store.transaction = function<T>(work: () => T): T {
+      const value = original.call(store, work) as T;
+      if (!store['depth']) {
+        const hit = phase === 'reserved'
+          ? store.receipts.blocked(sessionId).some(r => r.item.messageId === messageId)
+          : [...store.inflight()].some(r => r.sessionId === sessionId && store.turnInput(sessionId, r.turnId).some(m => m.id === messageId));
+        if (hit) {
+          store.transaction = original;
+          stop();
+        }
+      }
+      return value;
+    };
+  }
+  /** 第 nth 次同步调用时断电；before=true 表示在调用发生前。不要用它判断异步完成或嵌套事务提交。 */
   function crashAt<T extends object>(target: T, method: keyof T & string, { before = false, nth = 1 } = {}): Promise<string> {
     const original = target[method] as (...args: unknown[]) => unknown;
     return new Promise(resolve => {
@@ -680,7 +698,7 @@ export function crashFixture(
   const read = (): Trace[] => fs.existsSync(trace)
     ? fs.readFileSync(trace, 'utf8').trim().split('\n').filter(Boolean).map(line => JSON.parse(line) as Trace) : [];
   return {
-    root, cwd, boot, crash, crashAt,
+    root, cwd, boot, crash, crashAt, atCommit,
     vm: fakeVm,
     vmSpawns: () => vmSpawnCount,
     /** 副本里的历史文件 */
