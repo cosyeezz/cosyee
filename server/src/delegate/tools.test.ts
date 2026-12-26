@@ -1,7 +1,8 @@
 import { afterEach, expect, it, vi } from 'vitest';
 import type { Json } from '../transcript.js';
 import type { DelegateBackend } from './backend.js';
-import { type DelegateCtx, DelegateJobs } from './jobs.js';
+import { DelegateJobs } from './jobs.js';
+import type { DelegateCtx } from './jobTypes.js';
 import { WorkspaceLimiter } from './limiter.js';
 import type { DelegateIdRecord } from './record.js';
 

@@ -112,8 +112,6 @@ import {
 } from './jobTypes.js';
 import { DelegateTools } from './tools.js';
 
-export type { DelegateChainInfo, DelegateCtx, DelegateLongRunInfo, DelegateRouteChoice, DelegateWarnKind } from './jobTypes.js';
-
 type AccountKey = import('../accounts/database.js').AccountKey;
 type AccountUseLease = import('../accounts/account-purge.js').AccountUseLease;
 interface HeldSlot extends AcquiredSlot {
