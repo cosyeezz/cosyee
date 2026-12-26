@@ -57,6 +57,21 @@ export function sanitizeErrorText(message: string, secrets?: Iterable<string>): 
   return out;
 }
 
+/** 登录必须原样使用或展示的字段：编号、枚举、登录地址、设备码、账号邮箱提示。其余文字字段一律脱敏，新增字段默认也脱敏 */
+const VERBATIM_FIELDS: ReadonlySet<string> = new Set([
+  'flowId', 'kind', 'family', 'route', 'mode', 'status', 'targetAccountId', 'accountId',
+  'url', 'userCode', 'method', 'id', 'existingAccountId', 'existingPlace', 'emailHint',
+]);
+
+function cleanFields<T>(value: T, cleanText: (text: string) => string): T {
+  if (typeof value === 'string') return cleanText(value) as T;
+  if (Array.isArray(value)) return value.map((item) => cleanFields(item, cleanText)) as T;
+  if (!value || typeof value !== 'object') return value;
+  return Object.fromEntries(
+    Object.entries(value).map(([key, v]) => [key, VERBATIM_FIELDS.has(key) ? v : cleanFields(v, cleanText)]),
+  ) as T;
+}
+
 export interface StartLoginOptions {
   /** 来自草稿弹窗时传入其占有的窗口编号；未传时（如直接重登）自动推进新窗口编号 */
   windowGen?: number;
@@ -155,26 +170,12 @@ export function useLoginFlow(client: ManageClient): UseLoginFlowResult {
 
   const cleanText = useCallback((text: string) => sanitizeErrorText(text, secretsRef.current), []);
 
-  const cleanSummary = useCallback(<T extends { error?: string | null; warning?: string | null }>(item: T): T => ({
-    ...item,
-    ...(item.error ? { error: cleanText(item.error) } : {}),
-    ...(item.warning ? { warning: cleanText(item.warning) } : {}),
-  }), [cleanText]);
+  const cleanSummary = useCallback((item: LoginFlowSummary) => cleanFields(item, cleanText), [cleanText]);
 
-  const cleanView = useCallback((view: LoginFlowView | null): LoginFlowView | null => {
-    if (!view) return view;
-    const next = cleanSummary(view);
-    if (next.waiting) {
-      const { prompt, progress } = next.waiting;
-      next.waiting = {
-        ...next.waiting,
-        ...(progress ? { progress: cleanText(progress) } : {}),
-        ...(prompt ? { prompt: { ...prompt, message: cleanText(prompt.message) } } : {}),
-      };
-    }
-    if (next.duplicate) next.duplicate = { ...next.duplicate, message: cleanText(next.duplicate.message) };
-    return next;
-  }, [cleanSummary, cleanText]);
+  const cleanView = useCallback(
+    (view: LoginFlowView | null): LoginFlowView | null => view && cleanFields(view, cleanText),
+    [cleanText],
+  );
 
   const syncCancellingIds = useCallback(() => {
     if (!mountedRef.current) return;

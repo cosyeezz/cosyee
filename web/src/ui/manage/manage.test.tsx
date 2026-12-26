@@ -1338,6 +1338,37 @@ describe('慢请求与刷新穿插', () => {
     expect(document.body.innerHTML).not.toContain(secret);
   });
 
+  it('提交过的授权码出现在下一步提问里要隐藏，登录地址、设备码和回答用的编号保持原样', async () => {
+    const secret = 'AUTH-SLOW-2';
+    const { base, client, submit, state } = slowSubmitClient();
+    const answers: string[][] = [];
+    client.submitLoginAnswer = async (...a) => { answers.push(a); return state.view!; };
+    await mountWithClient(client, { initialFlowId: base.initialFlowId });
+    await submitCode();
+    const cur = (await base.getLogin(base.initialFlowId!))!;
+    const ask = (prompt: NonNullable<NonNullable<LoginFlowView['waiting']>['prompt']>): LoginFlowView => ({
+      ...cur, status: 'waiting', error: null, warning: null,
+      waiting: { url: `https://example.test/?s=${secret}`, userCode: secret, needsAuthCode: false, prompt },
+    });
+    const select = ask({
+      id: 'q1', kind: 'select', message: `请选择 ${secret}`,
+      options: [{ id: secret, label: `选项 ${secret}`, description: `说明 ${secret}` }],
+    });
+    const text = ask({ id: 'q2', kind: 'text', message: '请输入', placeholder: `例如 ${secret}` });
+    state.view = select;
+    await act(async () => { submit.resolve(select); });
+    await flush(6);
+    const choice = document.querySelector<HTMLButtonElement>('.cz-adlg__choice')!;
+    expect(choice.textContent).toBe('选项 ［已隐藏］说明 ［已隐藏］');
+    expect(document.querySelector('.cz-adlg__choices')!.getAttribute('aria-label')).toBe('请选择 ［已隐藏］');
+    expect(bodyText()).toContain(secret); // 设备码照常展示
+    state.view = text;
+    await act(async () => { choice.click(); });
+    await flush(6);
+    expect(answers.at(-1)).toContain(secret);
+    expect(document.querySelector('input[placeholder="例如 ［已隐藏］"]')).toBeTruthy();
+  });
+
   it('敏感值的各种编码写法都会隐藏', () => {
     const secret = ' a+b/c d"e(f)中 ';
     const value = secret.trim();
