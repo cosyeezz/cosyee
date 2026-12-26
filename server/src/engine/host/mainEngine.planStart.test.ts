@@ -1,17 +1,17 @@
 import { afterEach, expect, it } from 'vitest';
 import { HANDOFF_BLOCK, type SessionConfig } from '@cosyee/shared';
-import { CONFIG, crashFixture, SID, until, type Host } from './crashFixture.js';
+import { CONFIG, crashFixture, SID, untilTurn, type Host } from './crashFixture.js';
 
 let f: ReturnType<typeof crashFixture>;
 afterEach(() => f.dispose());
 
 async function say(h: Host, text: string, permissionMode: 'plan' | 'auto', isNew = false) {
   const config: SessionConfig = { ...CONFIG, permissionMode };
-  const mark = h.raw().length;
+  const mark = h.raw().length, msgId = crypto.randomUUID();
   h.manager['configs']!.set(SID, config);
-  h.manager['sendInternal'](SID, h.cwd, text, config, { msgId: crypto.randomUUID(), mode: 'later', isNew });
+  h.manager['sendInternal'](SID, h.cwd, text, config, { msgId, mode: 'later', isNew });
   const users = () => h.raw().slice(mark).filter(t => t.user !== undefined);
-  await until(() => users().length && h.manager['runners'].get(SID)?.status === 'idle', text);
+  await untilTurn(h, 'idle', msgId, text);
   expect(users()).toHaveLength(1);
   expect(users()[0]!.user).toContain(text);
   return users()[0]!;
