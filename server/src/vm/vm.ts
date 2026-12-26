@@ -1,5 +1,6 @@
 import { spawn, type ChildProcess } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
+import { existsSync } from 'node:fs';
 import { mkdir, readFile, rm, stat, writeFile } from 'node:fs/promises';
 import { assets, ensureAsset } from './assets.ts';
 import { prepareImage, wslConf } from './image.ts';
@@ -661,6 +662,10 @@ echo ${version} > /opt/engine/version`], '虚拟机 Node 安装失败', { input:
   }
   const host: VmHost = {
     paths: drvfs,
+    installedLocally() {
+      if (platform !== 'win32') return false;
+      return existsSync(marker) || existsSync(readyFile) || existsSync(restartFile) || existsSync(join(disk, 'ext4.vhdx'));
+    },
     async status() {
       if (platform !== 'win32' || closed || pending || current.state === 'fault') return { ...current };
       if (stoppingOp) {

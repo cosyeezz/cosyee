@@ -6,8 +6,8 @@ import { join } from 'node:path';
 import type { Duplex } from 'node:stream';
 import { DIRECT_NAMESPACE_ID, setupIssueOf, type AccountRef, type EgressInfo } from '@cosyee/shared';
 import {
-  EngineFault, fault, vmEgress, type AccountGate, type DriverContext, type DriverSpawnOptions, type EgressBindings, type EngineAdapter, type EngineLog,
-  type HostServices, type Placement, type PlacementTarget, type RouteResolver, type SandboxHandle, type SandboxMount,
+  EngineFault, fault, vmEgress, type AccountGate, type DriverAccount, type DriverContext, type DriverSpawnOptions, type EgressBindings, type EngineAdapter, type EngineDriver, type EngineLog,
+  type HostServices, type PathMap, type Placement, type PlacementTarget, type RouteResolver, type SandboxHandle, type SandboxMount,
 } from '../contract.js';
 import { accountKey, asFault } from './common.js';
 import { egressFault, setupFault } from './ready.js';
@@ -226,24 +226,37 @@ export class RuntimePlacement implements Placement {
     return result;
   }
 
-  async driver(ref: AccountRef, options?: { startVm?: boolean }) {
+  async driver(ref: AccountRef, options?: { startVm?: boolean }): Promise<{ driver: EngineDriver; account: DriverAccount; paths?: PathMap }> {
     if (options?.startVm === false) {
+      return this.withDriver(ref, { startVm: false }, async site => site);
+    }
+    const { driver, account, paths } = await this.site(ref, await this.prepare(ref));
+    return { driver, account, paths };
+  }
+
+  async withDriver<T>(
+    ref: AccountRef,
+    options: { startVm?: boolean },
+    fn: (site: { driver: EngineDriver; account: DriverAccount; paths?: PathMap }) => Promise<T>,
+  ): Promise<T> {
+    if (options.startVm === false) {
       const target = this.resolve(ref);
       if (target.mode === 'vm' && this.options.sandbox?.vmUse) {
+        // 非活动占用必须覆盖整个读取过程，避免读取途中被空闲停机；结束或抛错一律释放。
         const lease = await this.options.sandbox.vmUse.acquire(
-          { kind: 'account-test', id: `read:${accountKey(ref)}` },
+          { kind: 'background', id: `read:${accountKey(ref)}` },
           { start: false },
         );
         try {
           const { driver, account, paths } = await this.site(ref, await this.prepare(ref));
-          return { driver, account, paths };
+          return await fn({ driver, account, paths });
         } finally {
           lease.release();
         }
       }
     }
     const { driver, account, paths } = await this.site(ref, await this.prepare(ref));
-    return { driver, account, paths };
+    return await fn({ driver, account, paths });
   }
 
   /** 已建好驱动（含正在建）的账号 */

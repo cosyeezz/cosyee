@@ -149,7 +149,7 @@ export interface Engine {
   accounts(): Promise<EngineAccountInfo[]>;
   /** 引擎没有额度接口时返回 null */
   quota(account?: AccountRef, o?: { fresh?: boolean }): Promise<QuotaInfo | null>;
-  models(o?: { account?: AccountRef; fresh?: boolean }): Promise<EngineModel[]>;
+  models(o?: { account?: AccountRef; fresh?: boolean; startVm?: boolean }): Promise<EngineModel[]>;
   tools(scope: ResourceScope): Promise<EngineToolInfo[]>;
   skills(scope: ResourceScope): Promise<EngineSkillInfo[]>;
   mcp(scope: ResourceScope): Promise<EngineMcpInfo[]>;
@@ -626,6 +626,12 @@ export interface Placement {
     account: AccountRef,
     options?: { startVm?: boolean },
   ): Promise<{ driver: EngineDriver; account: DriverAccount; paths?: PathMap }>;
+  /** 在虚拟机占用期（startVm=false 时为非活动占用）内使用驱动执行回调，结束或抛错自动释放占用 */
+  withDriver<T>(
+    account: AccountRef,
+    options: { startVm?: boolean },
+    fn: (site: { driver: EngineDriver; account: DriverAccount; paths?: PathMap }) => Promise<T>,
+  ): Promise<T>;
   /** 沙箱里补挂项目目录；宿主机为空操作 */
   mount(account: AccountRef, mounts: SandboxMount[], cwd?: string): Promise<void>;
   /** 宿主机侧代码替账号发 HTTP；绑定后由沙箱里的引擎宿主程序代发，支持流式 */
@@ -689,6 +695,8 @@ export interface VmStatus {
 }
 
 export interface VmHost {
+  /** 本数据目录下是否存在曾经安装/创建过虚拟机的本地痕迹；无痕迹时服务启动不探测 WSL */
+  installedLocally?(): boolean;
   status(): Promise<VmStatus>;
   /** 安装、升级、启动；重复调用安全。install 为 false 时不执行首次安装，未安装时直接报错且不标 fault */
   ensure(o?: { onProgress?: (s: VmStatus) => void; signal?: AbortSignal; install?: boolean }): Promise<void>;

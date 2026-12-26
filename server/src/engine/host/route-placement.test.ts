@@ -9,6 +9,7 @@ import { createVmLifecycle, type VmLifecycle } from '../../vm/lifecycle.js';
 import { fault, type EngineAdapter, type EngineDriver, type HostServices, type Link, type VmHost } from '../contract.js';
 import { RuntimeRegistry } from '../runtime/index.js';
 import { RuntimePlacement } from '../runtime/placement.js';
+import { fitEffort } from './oneshotRunner.js';
 import { openPlacementOrBlocked } from './processPlacement.js';
 
 const temps: string[] = [];
@@ -243,6 +244,135 @@ describe('RouteResolver 接入放置层与降级行为', () => {
     expect(fake.ensureCount).toBe(startsBeforeStop);
     expect(openCount).toBe(openCountAfterStop);
     expect(lc.activeUses()).toBe(0);
+
+    await registry.dispose();
+  });
+
+  it('读取期间全程持有非活动占用、抛错必放；停机改模型不误报且不启动虚拟机；账号变更后清空额度与模型缓存；定时任务/委派校准强度会按需拉起虚拟机', async () => {
+    const fake = makeFakeVm({ kind: 'wsl2', state: 'stopped', version: '1' });
+    const lc = createVmLifecycle({ vm: fake.vm });
+    lifecycles.push(lc);
+
+    const route = createRouteResolver({
+      placeOf: () => 'vm',
+      bindings: { namespaceOf: () => DIRECT_NAMESPACE_ID, onChange: () => () => {} },
+    });
+
+    let activeUsesDuringQuota = -1;
+    let failQuota = false;
+    let quotaVal = 42;
+    let watchCb: (() => void) | undefined;
+
+    const driver: EngineDriver = {
+      probe: async () => ({ available: true }),
+      models: async () => [{ id: 'm-1', label: 'M1', efforts: ['low', 'high'], isDefault: true }],
+      quota: async () => {
+        activeUsesDuringQuota = lc.activeUses();
+        if (failQuota) throw new Error('quota boom');
+        return [{ label: '5h', usedPercent: quotaVal }];
+      },
+      start: async () => { throw new Error('unused'); },
+      release: async () => {},
+      dispose: async () => {},
+    };
+
+    const registry = new RuntimeRegistry({
+      machine: 'local',
+      database: ':memory:',
+      route,
+      resources: {
+        resolve: async () => ({
+          resources: { revision: '1', tools: { only: [] }, skills: [], mcp: [], cosyeeTools: [] },
+          mounts: [],
+          systemPrompt: '',
+        }),
+        watch: () => () => {},
+      },
+      bindings: {
+        namespaceOf: () => DIRECT_NAMESPACE_ID,
+        info: () => ({ mode: 'direct', placement: 'vm', state: 'ok' }),
+        onChange: () => () => {},
+      },
+      sandbox: {
+        paths: fake.vm.paths,
+        vmUse: lc,
+        host: {
+          open: async () => {
+            const boot = await lc.acquire({ kind: 'session', id: 'boot' }, { start: true });
+            try {
+              return {
+                link: {
+                  id: 'l1',
+                  get state() { return lc.status().state === 'running' ? 'open' : 'closed'; },
+                  call: (async () => ({})) as Link['call'], handle: () => () => {},
+                  emit: () => {}, on: () => () => {}, openStream: async () => { throw new Error('unused'); },
+                  onStream: () => () => {}, onState: () => () => {}, close: () => {},
+                } as Link,
+                mount: async () => {},
+                close: async () => {},
+              };
+            } finally {
+              boot.release();
+            }
+          },
+        },
+        connect: async () => ({ driver }),
+      },
+    });
+
+    const ref: AccountRef = { machine: 'local', type: 'claude', accountId: 'vm-a' };
+    registry.register({
+      type: 'claude',
+      label: 'Claude',
+      icon: 'claude',
+      capabilities: [{ id: 'quota' }, { id: 'effort' }],
+      accounts: async () => [{ ref, label: 'vm-a', status: 'ready' }],
+      defaultAccount: async () => 'vm-a',
+      watchAccounts: cb => { watchCb = cb; return () => { watchCb = undefined; }; },
+      site: async () => ({ home: '/h', env: {} }),
+      guestInstall: async () => ({ kind: 'npm', package: '@test/pkg', version: '1.0.0', bin: 'claude' }),
+      createDriver: async () => driver,
+    } as unknown as EngineAdapter);
+
+    const eng = await registry.get('claude');
+
+    // 1. 先打开会话登记，随后停掉虚拟机并清空缓存（模拟重启后未开虚拟机且无模型缓存的场景）
+    const session = await eng.open({ cwd: '/w', account: ref });
+    await lc.stop();
+    watchCb?.();
+    const startsBeforeConfigure = fake.ensureCount;
+    // 虚拟机停着且无缓存时，改会话模型/强度不得误报“所选模型不可用”，也不得拉起虚拟机
+    const cfgRes = await session.configure({ model: 'm-custom', effort: 'high' });
+    expect(cfgRes.fields.model?.error).toBeUndefined();
+    expect(cfgRes.fields.effort?.error).toBeUndefined();
+    expect((await session.info()).model).toBe('m-custom');
+    expect((await session.info()).effort).toBe('high');
+    expect(fake.ensureCount).toBe(startsBeforeConfigure);
+    await session.close();
+
+    // 2. 定时任务/委派 open 前校准强度（fitEffort）：即使虚拟机停着也能按需拉起并校准到一致结果
+    const effortFromStopped = await fitEffort(registry, eng, 'vm-a', 'm-1', 'medium', undefined);
+    expect(effortFromStopped).toBe('low'); // nearest(['low', 'high'], 'medium')
+    expect(fake.ensureCount).toBe(startsBeforeConfigure + 1);
+
+    // 3. 虚拟机运行时读额度：读取期间全程持有非活动占用，结束后释放；抛错也释放
+    const q1 = await eng.quota(ref);
+    expect(q1?.windows[0]?.usedPercent).toBe(42);
+    expect(activeUsesDuringQuota).toBe(1);
+    expect(lc.activeUses()).toBe(0);
+
+    failQuota = true;
+    await expect(eng.quota(ref)).rejects.toThrow();
+    expect(lc.activeUses()).toBe(0);
+    failQuota = false;
+
+    // 4. 账号变更（重登/换身份/移除触发 watchAccounts）后，停机读取不得返回旧身份的缓存
+    const startsBeforeWatch = fake.ensureCount;
+    watchCb?.();
+    await lc.stop();
+    expect(await eng.quota(ref)).toBeNull();
+    expect(await eng.models({ account: ref })).toEqual([]);
+    expect(fake.ensureCount).toBe(startsBeforeWatch);
 
     await registry.dispose();
   });

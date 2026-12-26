@@ -194,12 +194,12 @@ const probeCaches = new WeakMap<EngineRegistry, Map<string, Probe>>();
 const PROBE_CACHE_LIMIT = 64;
 const PROBE_CACHE_TTL_MS = 60_000;
 
-/** 账号/模型查询失败返回 undefined，交给 openSession 报更准确的账号或模型错误。 */
+/** 账号/模型查询失败返回 undefined，交给 openSession 报更准确的账号或模型错误。调用处紧接着就会打开会话，允许按需拉起虚拟机。 */
 async function loadModels(engine: Engine, accountId?: string, signal?: AbortSignal): Promise<EngineModel[] | undefined> {
   try {
     const account = accountId ? { type: engine.type, machine: engine.machine, accountId } : undefined;
-    if (signal && engine instanceof LocalEngine) return await engine.models({ account, openSignal: signal });
-    return await engine.models(account ? { account } : undefined);
+    if (signal && engine instanceof LocalEngine) return await engine.models({ account, openSignal: signal, startVm: true });
+    return await engine.models({ ...(account ? { account } : {}), startVm: true });
   } catch {
     return;
   }

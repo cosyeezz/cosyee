@@ -86,16 +86,22 @@ export async function configure(s: Session, patch: ConfigureSession): Promise<Co
   if (patch.model !== undefined || patch.effort != null) {
     // 正在运行的会话已经占用账号，排空时不可在同一条命令链里再次等闸门。
     const site = s.live ? await s.registry.placement.driver(r.account) : undefined;
-    const models = site ? await site.driver.models(site.account) : await s.engine.models({ account: r.account });
-    if (patch.effort != null && !models.find((m) => m.id === (patch.model ?? r.model))?.efforts.includes(patch.effort)) {
-      failed('effort', fault('UNSUPPORTED', '所选模型不支持该思考强度'));
-    }
-    if (patch.model !== undefined) {
-      if (!models.some((m) => m.id === patch.model)) failed('model', fault('MODEL_UNAVAILABLE', '所选模型不可用'));
-      else {
-        changes.model = patch.model;
-        requested.push('model');
+    const models = site ? await site.driver.models(site.account) : await s.engine.modelsIfAvailable({ account: r.account });
+    if (models !== null) {
+      if (patch.effort != null && !models.find((m) => m.id === (patch.model ?? r.model))?.efforts.includes(patch.effort)) {
+        failed('effort', fault('UNSUPPORTED', '所选模型不支持该思考强度'));
       }
+      if (patch.model !== undefined) {
+        if (!models.some((m) => m.id === patch.model)) failed('model', fault('MODEL_UNAVAILABLE', '所选模型不可用'));
+        else {
+          changes.model = patch.model;
+          requested.push('model');
+        }
+      }
+    } else if (patch.model !== undefined) {
+      // 目录暂时拿不到（例如虚拟机未运行且无缓存）时不判不可用，先保存用户选择，待真正启动时由引擎校验。
+      changes.model = patch.model;
+      requested.push('model');
     }
   }
   if (patch.effort !== undefined && !fields.effort) {

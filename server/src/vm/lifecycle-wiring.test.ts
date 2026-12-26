@@ -1,5 +1,10 @@
 // VmLifecycle 接线后的 7 类占用与生命周期边界验证：不漏占、不漏放。
+import { EventEmitter } from 'node:events';
+import { mkdtempSync, rmSync } from 'node:fs';
 import net from 'node:net';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { PassThrough } from 'node:stream';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { AccountRef, EngineVmStatus } from '@cosyee/shared';
 import { fault, type DriverEvent, type EngineAdapter, type GuestInstall, type HostServices, type VmHost } from '../engine/contract.js';
@@ -11,7 +16,8 @@ import { VmBrowserManager } from '../browser/vm/manager.js';
 import { createGuestLink, FakeEgress, FakeNetwork, FakeSandboxHost, FakeVmHost } from '../browser/vm/fakes.js';
 import { vmGateways } from '../egress/gateway.js';
 import { sandboxSpawn } from './client.js';
-import { createVmLifecycle, type VmLifecycle } from './lifecycle.js';
+import { createVmLifecycle, type VmClock, type VmLifecycle } from './lifecycle.js';
+import { createVmHost } from './vm.js';
 import { memoryLink } from './testkit.js';
 
 function makeFakeVm(initial: EngineVmStatus = { kind: 'wsl2', state: 'stopped', version: '1' }) {
@@ -333,5 +339,171 @@ describe('VmLifecycle 7 类占用与防漏放', () => {
     expect(runningRes.ok).toBe(true);
     expect(seenUses).toBe(1);
     expect(lc.activeUses()).toBe(0);
+  });
+
+  it('后台只读占用（start:false）不重置空闲计时：10 分钟空闲每 3 分钟读一次仍在第 10 分钟关；读中到点不关、读完即关；抛错必放；混合占用以最后 start:true 释放为准', async () => {
+    let now = 0;
+    const timers = new Map<number, { at: number; fn: () => void }>();
+    let seq = 0;
+    const clock: VmClock = {
+      now: () => now,
+      setTimeout: (fn, ms) => {
+        const id = ++seq;
+        timers.set(id, { at: now + ms, fn });
+        return id;
+      },
+      clearTimeout: handle => { timers.delete(handle as number); },
+    };
+    const advance = async (ms: number) => {
+      const target = now + ms;
+      while (true) {
+        let nextId: number | undefined;
+        let nextAt = Infinity;
+        for (const [id, t] of timers) {
+          if (t.at <= target && t.at < nextAt) { nextAt = t.at; nextId = id; }
+        }
+        if (nextId === undefined) break;
+        const t = timers.get(nextId)!;
+        timers.delete(nextId);
+        now = t.at;
+        t.fn();
+        await Promise.resolve();
+        await Promise.resolve();
+      }
+      now = target;
+    };
+
+    // 场景 A：空闲 10 分钟，每 3 分钟一次 start:false 读取，仍在第 10 分钟关闭
+    const fake1 = makeFakeVm();
+    const lc1 = track(createVmLifecycle({ vm: fake1.vm, clock, initialPolicy: { resident: false, idleMinutes: 10 } }));
+    await lc1.start();
+    for (const min of [3, 6, 9]) {
+      await advance((min === 3 ? 3 : 3) * 60_000);
+      const lease = await lc1.acquire({ kind: 'background', id: `q-${min}` }, { start: false });
+      expect(lc1.activeUses()).toBe(1);
+      lease.release();
+      expect(lc1.activeUses()).toBe(0);
+      expect(fake1.stopCount).toBe(0);
+    }
+    await advance(59_000);
+    expect(fake1.stopCount).toBe(0);
+    await advance(1_000);
+    expect(fake1.stopCount).toBe(1);
+
+    // 场景 B：第 9.5 分钟开始读取，第 10 分钟到点不关，第 10.5 分钟读完（含抛错场景）立即关
+    const fake2 = makeFakeVm();
+    const lc2 = track(createVmLifecycle({ vm: fake2.vm, clock, initialPolicy: { resident: false, idleMinutes: 10 } }));
+    await lc2.start();
+    await advance(9.5 * 60_000);
+    const readLease = await lc2.acquire({ kind: 'background', id: 'slow-read' }, { start: false });
+    await advance(1 * 60_000); // 10.5 分钟，读取仍在进行
+    expect(fake2.stopCount).toBe(0);
+    readLease.release();
+    await Promise.resolve();
+    expect(fake2.stopCount).toBe(1);
+
+    // 场景 C：混合占用：start:true 在 t+5m 释放，start:false 持续到 t+6m，空闲终点应为 t+5m+10m = t+15m
+    const fake3 = makeFakeVm();
+    const lc3 = track(createVmLifecycle({ vm: fake3.vm, clock, initialPolicy: { resident: false, idleMinutes: 10 } }));
+    const active = await lc3.acquire({ kind: 'session', id: 's1' }, { start: true });
+    await advance(4 * 60_000);
+    const bg = await lc3.acquire({ kind: 'background', id: 'b1' }, { start: false });
+    await advance(1 * 60_000); // t+5m
+    active.release();
+    await advance(1 * 60_000); // t+6m
+    bg.release();
+    await advance(8.9 * 60_000); // t+14.9m
+    expect(fake3.stopCount).toBe(0);
+    await advance(0.1 * 60_000); // t+15.0m
+    expect(fake3.stopCount).toBe(1);
+  });
+
+  it('publishStatus 遇到 fault（查询临时失败）不清空活动占用，恢复 running 后不会被空闲误关', async () => {
+    let now = 0;
+    const timers = new Map<number, { at: number; fn: () => void }>();
+    let seq = 0;
+    const clock: VmClock = {
+      now: () => now,
+      setTimeout: (fn, ms) => { const id = ++seq; timers.set(id, { at: now + ms, fn }); return id; },
+      clearTimeout: handle => { timers.delete(handle as number); },
+    };
+    const fake = makeFakeVm();
+    const lc = track(createVmLifecycle({ vm: fake.vm, clock, initialPolicy: { resident: false, idleMinutes: 1 } }));
+    const lease = await lc.acquire({ kind: 'session', id: 'alive-session' }, { start: true });
+    expect(lc.activeUses()).toBe(1);
+
+    // 模拟一次状态查询失败报 fault，随后恢复 running
+    fake.set({ kind: 'wsl2', state: 'fault', reason: '无法读取 WSL 状态' });
+    expect(lc.activeUses()).toBe(1);
+    fake.set({ kind: 'wsl2', state: 'running', version: '1' });
+    expect(lc.activeUses()).toBe(1);
+    expect(timers.size).toBe(0); // 仍有活动占用，不得排空闲停机
+    expect(fake.stopCount).toBe(0);
+
+    lease.release();
+    expect(lc.activeUses()).toBe(0);
+    expect(timers.size).toBe(1);
+  });
+
+  it('从未安装过虚拟机的数据目录：启动与退出全程 0 次调用 wsl/PowerShell', async () => {
+    const emptyDir = mkdtempSync(join(tmpdir(), 'cosyee-vm-empty-'));
+    try {
+      const spawned: string[] = [];
+      const fakeSpawn = ((file: string, args: readonly string[]) => {
+        spawned.push(`${file} ${args.join(' ')}`);
+        throw new Error('不应调用任何 wsl/PowerShell 命令');
+      }) as never;
+      const vm = createVmHost({ name: 'cosyee-engine-test-never', disk: join(emptyDir, 'cosyee-engine-test-never'), spawn: fakeSpawn }, 'win32');
+      expect(vm.installedLocally?.()).toBe(false);
+      const lc = createVmLifecycle({ vm });
+      await new Promise(r => setTimeout(r, 20));
+      await lc.shutdown();
+      expect(spawned).toEqual([]);
+    } finally {
+      rmSync(emptyDir, { recursive: true, force: true });
+    }
+  });
+
+  it('同机双实例不同数据目录同默认发行版名：第二个实例启动、探测、退出绝不对对方发行版发 --terminate', async () => {
+    const dir1 = mkdtempSync(join(tmpdir(), 'cosyee-vm-inst1-'));
+    const dir2 = mkdtempSync(join(tmpdir(), 'cosyee-vm-inst2-'));
+    try {
+      const disk1 = join(dir1, 'cosyee-engine-v2');
+      const disk2 = join(dir2, 'cosyee-engine-v2');
+      const cmds: { file: string; args: readonly string[] }[] = [];
+      const fakeSpawn = ((file: string, args: readonly string[]) => {
+        cmds.push({ file, args });
+        const child = Object.assign(new EventEmitter(), {
+          stdout: new PassThrough(),
+          stderr: new PassThrough(),
+          stdin: new PassThrough(),
+          kill: () => true,
+        });
+        queueMicrotask(() => {
+          if (file.toLowerCase().includes('powershell')) {
+            // 注册表返回的是实例 1 的磁盘路径，不属于实例 2
+            child.stdout.end(`${disk1}\r\n`);
+          } else {
+            child.stdout.end('');
+          }
+          child.emit('close', 0, null);
+        });
+        return child;
+      }) as never;
+
+      const vm2 = createVmHost({ name: 'cosyee-engine-v2', disk: disk2, spawn: fakeSpawn }, 'win32');
+      const lc2 = createVmLifecycle({ vm: vm2 });
+      // 模拟用户打开网络页主动查状态：归属不符返回 fault，绝不误认 running
+      const st = await vm2.status();
+      expect(st.state).toBe('fault');
+      expect(st.reason).toContain('不属于当前引擎');
+      // 即使调用 stop / shutdown 也绝不发出 --terminate
+      await expect(vm2.stop()).rejects.toThrow(/不属于当前引擎/);
+      await lc2.shutdown();
+      expect(cmds.some(c => c.args.includes('--terminate'))).toBe(false);
+    } finally {
+      rmSync(dir1, { recursive: true, force: true });
+      rmSync(dir2, { recursive: true, force: true });
+    }
   });
 });

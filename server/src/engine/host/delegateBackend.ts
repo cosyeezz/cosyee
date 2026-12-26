@@ -987,7 +987,7 @@ export class GenericDelegateBackend implements DelegateBackend {
     return (list.find((a) => a.isDefault) ?? list.find((a) => a.state === 'ready') ?? list[0])?.ref.accountId;
   }
 
-  async models(o: { cwd: string; refresh?: boolean; accountId?: string }): Promise<DelegateModelList> {
+  async models(o: { cwd: string; refresh?: boolean; accountId?: string; startVm?: boolean }): Promise<DelegateModelList> {
     const generation = this.requireAvailable();
     const targetId = o.accountId ?? this.defaultAccountId();
     const hooks = this.options.claude;
@@ -1008,7 +1008,11 @@ export class GenericDelegateBackend implements DelegateBackend {
       const account = o.accountId
         ? { machine: this.registry.machine, type: this.id, accountId: o.accountId }
         : undefined;
-      const raw = await engine.models({ ...(account ? { account } : {}), fresh: o.refresh === true });
+      const raw = await engine.models({
+        ...(account ? { account } : {}),
+        fresh: o.refresh === true,
+        ...(o.startVm ? { startVm: true } : {}),
+      });
       this.requireAvailable(generation);
       const models: DelegateModel[] = raw.map((model: EngineModel) => {
         const defaultEffort = asDelegateEffort(model.defaultEffort);
@@ -1383,7 +1387,7 @@ export class GenericDelegateBackend implements DelegateBackend {
     if (hooks) {
       scope.acquire = () => hooks.useAccount(accountId);
       scope.models = async () => {
-        const list = await this.models({ accountId, cwd: o.cwd });
+        const list = await this.models({ accountId, cwd: o.cwd, startVm: true });
         // 命令行接受的写法多于菜单（完整名、[1m]、第三方名），所选模型和强度由它自己校验。
         const id = scope.model ?? '';
         return [{ id, label: id, efforts: EFFORTS.map(e => e.id).filter(e => e !== 'default'), isDefault: true },

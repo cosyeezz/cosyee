@@ -68,6 +68,8 @@ export interface VmLifecycleDeps {
 interface LeaseRecord {
   kind: VmUseKind;
   id: string;
+  /** true 表示真实活动（start:true），会重置空闲起点；false 表示只读/后台查询（start:false），不重置空闲起点 */
+  activity: boolean;
   released: boolean;
 }
 
@@ -154,8 +156,9 @@ export function createVmLifecycle(deps: VmLifecycleDeps): VmLifecycle {
       idleSince = null;
       if (
         !startOp &&
-        (next.state === 'stopped' || next.state === 'missing' || next.state === 'fault' || next.state === 'unsupported')
+        (next.state === 'stopped' || next.state === 'missing' || next.state === 'unsupported')
       ) {
+        // fault 可能是状态查询临时失败而虚拟机仍在运行，绝不清空活动占用，防止恢复 running 后被空闲误关。
         for (const rec of leases) rec.released = true;
         leases.clear();
       }
@@ -178,10 +181,17 @@ export function createVmLifecycle(deps: VmLifecycleDeps): VmLifecycle {
     }
   }
 
+  function hasActivityLease(): boolean {
+    for (const rec of leases) {
+      if (rec.activity) return true;
+    }
+    return false;
+  }
+
   function scheduleIdleTimer(resetStart = false): void {
     clearIdleTimer();
     if (shuttingDown || stopOp || startOp || currentStatus.state !== 'running' || leases.size > 0) {
-      if (leases.size > 0 || currentStatus.state !== 'running' || stopOp || shuttingDown) {
+      if (hasActivityLease() || currentStatus.state !== 'running' || stopOp || shuttingDown) {
         idleSince = null;
       }
       return;
@@ -227,18 +237,24 @@ export function createVmLifecycle(deps: VmLifecycleDeps): VmLifecycle {
     }
   }
 
-  function createLease(use: { kind: VmUseKind; id: string }): VmLease {
+  function createLease(use: { kind: VmUseKind; id: string }, activity: boolean): VmLease {
     clearIdleTimer();
-    idleSince = null;
-    const rec: LeaseRecord = { kind: use.kind, id: use.id, released: false };
+    if (activity) {
+      idleSince = null;
+    }
+    const rec: LeaseRecord = { kind: use.kind, id: use.id, activity, released: false };
     leases.add(rec);
     return {
       release() {
         if (rec.released) return;
         rec.released = true;
         if (!leases.delete(rec)) return;
+        if (rec.activity && !hasActivityLease()) {
+          // 混合占用时以最后一个 start:true 占用的释放时刻为空闲起点。
+          idleSince = clock.now();
+        }
         if (leases.size === 0 && currentStatus.state === 'running' && !shuttingDown && !stopOp && !startOp) {
-          scheduleIdleTimer(true);
+          scheduleIdleTimer(false);
         }
       },
     };
@@ -264,23 +280,25 @@ export function createVmLifecycle(deps: VmLifecycleDeps): VmLifecycle {
     : Promise.resolve();
   let policyQueue: Promise<void> = policyLoad;
 
-  // 启动时独立探测是否有上次异常退出留下的运行中虚拟机；绝不触发启动，也不等待策略读盘。
-  const vmProbe: Promise<void> = (async () => {
-    const startEpoch = statusEpoch;
-    const probedStatus = await vm.status().catch(() => null);
-    if (probedStatus?.state === 'running') {
-      needsStop = true;
-    }
-    if (shuttingDown) return;
-    if (probedStatus && statusEpoch === startEpoch) {
-      publishStatus(probedStatus);
-    }
-    if (currentStatus.state === 'running' && leases.size === 0 && !startOp && !stopOp && !shuttingDown) {
-      scheduleIdleTimer(false);
-    }
-  })().finally(() => {
-    vmProbeDone = true;
-  });
+  // 启动时仅当数据目录下存在本引擎虚拟机的磁盘/标记痕迹时才探测认领；从未装过虚拟机的用户启动阶段 0 次调用 wsl/PowerShell。
+  const vmProbe: Promise<void> = (vm.installedLocally && !vm.installedLocally())
+    ? Promise.resolve().finally(() => { vmProbeDone = true; })
+    : (async () => {
+        const startEpoch = statusEpoch;
+        const probedStatus = await vm.status().catch(() => null);
+        if (probedStatus?.state === 'running') {
+          needsStop = true;
+        }
+        if (shuttingDown) return;
+        if (probedStatus && statusEpoch === startEpoch) {
+          publishStatus(probedStatus);
+        }
+        if (currentStatus.state === 'running' && leases.size === 0 && !startOp && !stopOp && !shuttingDown) {
+          scheduleIdleTimer(false);
+        }
+      })().finally(() => {
+        vmProbeDone = true;
+      });
 
   async function doStart(allowInstall: boolean, signal: AbortSignal): Promise<void> {
     if (signal.aborted) throw fault('CANCELLED', '虚拟机启动已取消');
@@ -458,7 +476,7 @@ export function createVmLifecycle(deps: VmLifecycleDeps): VmLifecycle {
         if (stopOp || startOp || !prepared || currentStatus.state !== 'running') {
           throw fault('vm_not_running', '虚拟机未运行');
         }
-        return createLease(use);
+        return createLease(use, false);
       }
 
       const entryStopEpoch = manualStopEpoch;
@@ -482,7 +500,7 @@ export function createVmLifecycle(deps: VmLifecycleDeps): VmLifecycle {
           continue;
         }
         if (prepared && currentStatus.state === 'running' && !startOp) {
-          return createLease(use);
+          return createLease(use, true);
         }
 
         await joinStart(false, o.signal);
@@ -500,7 +518,7 @@ export function createVmLifecycle(deps: VmLifecycleDeps): VmLifecycle {
           continue;
         }
         if (prepared && currentStatus.state === 'running') {
-          return createLease(use);
+          return createLease(use, true);
         }
       }
     },

@@ -269,15 +269,15 @@ export function createLocalDualRuntime(o: LocalDualOptions): LocalDualRuntime {
     if (disposed) throw fault('ENGINE_UNAVAILABLE', '本机引擎已关闭');
     const ref = refOf('codex', accountId);
     return withAccount(registry.gate, ref, '查询 Codex 账号', async () => {
-      let site: Awaited<ReturnType<typeof registry.placement.driver>>;
       try {
-        site = await registry.placement.driver(ref, { startVm: false });
+        return await registry.placement.withDriver(ref, { startVm: false }, async site => {
+          if (!site.driver.inspect) throw fault('UNSUPPORTED', '驱动不支持账号探测');
+          return await site.driver.inspect(site.account, op) as T;
+        });
       } catch (err) {
         if (err instanceof EngineFault && err.code === 'vm_not_running') return null as T;
         throw err;
       }
-      if (!site.driver.inspect) throw fault('UNSUPPORTED', '驱动不支持账号探测');
-      return await site.driver.inspect(site.account, op) as T;
     }, signal);
   }
 

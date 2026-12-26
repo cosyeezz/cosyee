@@ -63,6 +63,7 @@ export class LocalEngine implements Engine {
   readonly type: string;
   closing?: Promise<void>;
   private readonly off?: () => void;
+  private readonly offPlacement?: () => void;
   private disabled?: DriverProbe['disabled'];
   private readonly cachedModels = new Map<string, EngineModel[]>();
   private readonly cachedQuota = new Map<string, QuotaInfo>();
@@ -71,7 +72,16 @@ export class LocalEngine implements Engine {
     this.type = adapter.type;
     this.machine = registry.machine;
     this.off = adapter.watchAccounts?.(() => {
+      // 账号增删、重登或换身份时立即清空缓存，防止返回旧身份的额度与模型列表。
+      this.cachedModels.clear();
+      this.cachedQuota.clear();
       registry.notify({ kind: 'accounts', type: this.type, machine: this.machine });
+    });
+    this.offPlacement = registry.placement.onChange(({ account }) => {
+      if (account.type !== this.type || account.machine !== this.machine) return;
+      const key = accountKey(account);
+      this.cachedModels.delete(key);
+      this.cachedQuota.delete(key);
     });
   }
 
@@ -82,6 +92,9 @@ export class LocalEngine implements Engine {
   unregister() {
     return this.closing ??= Promise.resolve().then(() => {
       this.off?.();
+      this.offPlacement?.();
+      this.cachedModels.clear();
+      this.cachedQuota.clear();
       return this.registry.detach(this);
     }).catch((e) => { throw asFault(e); });
   }
@@ -149,25 +162,36 @@ export class LocalEngine implements Engine {
     }
   }
 
-  // 定时任务在 open 前还要按模型目录校准强度；公开查询不携带取消信号，默认不拉起虚拟机。
-  async models(o?: { account?: AccountRef; fresh?: boolean; openSignal?: AbortSignal; startVm?: boolean }) {
+  /**
+   * 查询模型目录；返回 null 表示目录暂时拿不到（例如虚拟机未运行且无缓存），
+   * 与拿到空目录 [] 区分，避免停机改设置时误判“所选模型不可用”。
+   */
+  async modelsIfAvailable(o?: { account?: AccountRef; fresh?: boolean; openSignal?: AbortSignal; startVm?: boolean }): Promise<EngineModel[] | null> {
     const signal = o?.openSignal;
     const fresh = o?.fresh === true;
     const ref = await this.account(o?.account);
     const key = accountKey(ref);
     return withAccount(this.registry.gate, ref, '查询模型', async () => {
       try {
-        const { driver, account } = await this.registry.placement.driver(ref, { startVm: o?.startVm ?? false });
-        const list = await sharedModels(this.registry, driver, account, signal, fresh);
+        const list = await this.registry.placement.withDriver(
+          ref,
+          { startVm: o?.startVm ?? false },
+          async ({ driver, account }) => sharedModels(this.registry, driver, account, signal, fresh),
+        );
         if (list.length) this.cachedModels.set(key, list);
         return list;
       } catch (err) {
         if (err instanceof EngineFault && err.code === 'vm_not_running') {
-          return this.cachedModels.get(key) ?? [];
+          return this.cachedModels.get(key) ?? null;
         }
         throw err;
       }
     }, signal);
+  }
+
+  // 定时任务在 open 前还要按模型目录校准强度；公开查询不携带取消信号，默认不拉起虚拟机。
+  async models(o?: { account?: AccountRef; fresh?: boolean; openSignal?: AbortSignal; startVm?: boolean }) {
+    return (await this.modelsIfAvailable(o)) ?? [];
   }
 
   async quota(a?: AccountRef, o?: { fresh?: boolean }) {
@@ -176,8 +200,11 @@ export class LocalEngine implements Engine {
     const key = accountKey(ref);
     return withAccount(this.registry.gate, ref, '查询额度', async () => {
       try {
-        const { driver, account } = await this.registry.placement.driver(ref, { startVm: false });
-        const windows = await driver.quota?.(account, o?.fresh ? { fresh: true } : undefined);
+        const windows = await this.registry.placement.withDriver(
+          ref,
+          { startVm: false },
+          async ({ driver, account }) => driver.quota?.(account, o?.fresh ? { fresh: true } : undefined),
+        );
         if (!windows) return null;
         const result: QuotaInfo = { account: ref, windows, asOf: Date.now() };
         this.cachedQuota.set(key, result);
