@@ -56,6 +56,7 @@ export interface SessionStoreFs {
   readFileSync(file: string): Buffer;
   lstatSync(file: string, opts: { throwIfNoEntry: false }): fs.Stats | undefined;
   copyFileSync(src: string, dest: string, mode?: number): void;
+  writeJsonAtomicSync(file: string, data: unknown, tag: string): void;
 }
 
 export interface SessionStoreOptions {
@@ -99,6 +100,7 @@ const DEFAULT_FS_OPS: SessionStoreFs = {
   readFileSync: (file) => fs.readFileSync(file),
   lstatSync: (file, opts) => fs.lstatSync(file, opts),
   copyFileSync: (src, dest, mode) => fs.copyFileSync(src, dest, mode),
+  writeJsonAtomicSync: (file, data, tag) => writeJsonAtomicSync(file, data, tag),
 };
 
 function sleepSync(ms: number): void {
@@ -361,12 +363,18 @@ export class SessionStore {
       this.table.set(sid, binding);
     }
     if (this.rebuiltMeta) {
-      // 重启后延续重建标记时，从引擎库加载已知 Claude 会话编号供列表识别（不写盘）
+      // 重启后延续重建标记时，从引擎库加载已知 Claude 会话编号供列表识别；上次重建时引擎库读不出的，这次补齐缺的绑定
       const dbRes = readEngineDbRowsResult(this.engineDbFile);
       if (dbRes.status === 'ok') {
+        const backfill = this.rebuiltMeta.dbIncomplete === true;
         for (const { id, row } of dbRes.data) {
           const ext = extractDbBinding(row);
           if (ext?.kind === 'default') this.engineDbClaudeIds.add(id);
+          else if (ext && backfill && !this.table.has(id) && !this.state.state.accounts.sessions[id]) this.table.set(id, ext.binding);
+        }
+        if (backfill) {
+          this.rebuiltMeta = { at: this.rebuiltMeta.at };
+          this.saveEnginesOnLoad();
         }
       }
     }
@@ -451,7 +459,7 @@ export class SessionStore {
     if (this.backupCorruptFile(rawBytes)) {
       this.enginesFileState = 'ok';
       this.pendingBackupBytes = null;
-      this.saveEngines();
+      this.saveEnginesOnLoad();
       const dbNote = dbIncomplete ? '（引擎库暂不可读，后续按需补查）' : '';
       this.log(`[session-store] 绑定文件已损坏，已保留原文件副本并从引擎库重建 ${rebuiltCount} 条非 Claude 绑定${dbNote}`);
     } else {
@@ -472,7 +480,16 @@ export class SessionStore {
     for (const [sid, binding] of this.table) {
       out[sid] = binding;
     }
-    writeJsonAtomicSync(this.enginesFile, out, String(++this.seq));
+    this.fsOps.writeJsonAtomicSync(this.enginesFile, out, String(++this.seq));
+  }
+
+  /** 加载时补写：写不进只记日志，Cosyee 照常启动，内容留在内存，下次写入时一并落盘 */
+  private saveEnginesOnLoad(): void {
+    try {
+      this.saveEngines();
+    } catch (err) {
+      this.log(`[session-store] 重建后的绑定暂时写不进文件（${(err as NodeJS.ErrnoException).code ?? '未知错误'}），已留在内存，下次写入时落盘`);
+    }
   }
 
   /** 写入绑定文件前的闸门：暂不可读时先重读，待留副本时先留副本；失败则抛错绝不覆盖原文件 */
@@ -529,16 +546,6 @@ export class SessionStore {
   hasEngineBinding(id: string): boolean {
     if (id === REBUILT_META_KEY) return false;
     return this.table.has(id);
-  }
-
-  /** 列举 session-engines.json 中的全部绑定（保留键不出现） */
-  listEngineBindings(): Array<{ sessionId: string; binding: StoredBinding }> {
-    const out: Array<{ sessionId: string; binding: StoredBinding }> = [];
-    for (const [sessionId, b] of this.table) {
-      if (sessionId === REBUILT_META_KEY) continue;
-      out.push({ sessionId, binding: { ...b } });
-    }
-    return out;
   }
 
   /** 只读查询 Claude 账号绑定（供 AccountManager 注入使用） */

@@ -361,7 +361,8 @@ describe('SessionStore', () => {
     expect(disk[REBUILT_META_KEY]?.engine).toBeUndefined(); // old code ignores entries without engine
     expect(store.hasEngineBinding(REBUILT_META_KEY)).toBe(false);
     expect(store.has(REBUILT_META_KEY)).toBe(false);
-    expect(store.listEngineBindings().map(e => e.sessionId)).toEqual(['codex-main']);
+    expect(store.hasEngineBinding(REBUILT_META_KEY)).toBe(false);
+    expect(store.hasEngineBinding('codex-main')).toBe(true);
 
     // 4. Outcome A: Rebuilt from engine DB (non-Claude chat rebuilt; delegate & ephemeral skipped)
     expect(store.resolveExistingBinding('codex-main')).toEqual({
@@ -651,6 +652,69 @@ describe('SessionStore', () => {
     // setConfig after backfill stores codex, not claude
     store.setConfig('late-codex', { model: 'o3', effort: 'high' });
     expect(store.configOf('late-codex')).toEqual({ engine: 'codex', model: 'o3', effort: 'high' });
+  });
+
+  it('backfills missing bindings on the next start once the engine DB is readable, without touching existing or Claude-bound sessions', () => {
+    const dir = makeTempDir();
+    const state = openState(path.join(dir, 'state.json'));
+    const enginesFile = path.join(dir, 'session-engines.json');
+    const engineDbFile = path.join(dir, 'engine-v2.sqlite');
+    const row = (id: string, accountId: string) => ({
+      id,
+      data: { sessionId: id, kind: 'chat', account: { machine: 'local', type: 'codex', accountId }, native: { kind: 'codex', id: `thr-${id}` } },
+    });
+    fs.writeFileSync(enginesFile, '{ broken-json', 'utf8');
+    fs.writeFileSync(engineDbFile, 'not-a-valid-sqlite-database', 'utf8');
+    const open = () => new SessionStore({ state, enginesFile, engineDbFile, now: () => 1700000003500, log: () => {}, hasClaudeTranscript: () => false });
+
+    const first = open();
+    first.bind('kept', { engine: 'pi', accountId: 'pi-1' });
+    first.bind('moved', { engine: 'claude', accountId: 'cl-1' });
+
+    fs.unlinkSync(engineDbFile);
+    createEngineDb(engineDbFile, [row('late', 'cx-1'), row('kept', 'cx-2'), row('moved', 'cx-3')]);
+
+    const second = open();
+    const late = { engine: 'codex', accountId: 'cx-1', nativeId: 'thr-late' };
+    expect(second.binding('late')).toEqual(late);
+    expect(second.binding('kept')).toEqual({ engine: 'pi', accountId: 'pi-1' });
+    expect(second.hasEngineBinding('moved')).toBe(false);
+    expect(JSON.parse(fs.readFileSync(enginesFile, 'utf8'))).toEqual({
+      [REBUILT_META_KEY]: { at: 1700000003500 },
+      kept: { engine: 'pi', accountId: 'pi-1' },
+      late,
+    });
+  });
+
+  it('starts and keeps the original when the rebuilt file cannot be written, then persists on the next write', () => {
+    const dir = makeTempDir();
+    const state = openState(path.join(dir, 'state.json'));
+    const enginesFile = path.join(dir, 'session-engines.json');
+    fs.writeFileSync(enginesFile, '{ broken-json', 'utf8');
+    let blocked = true;
+    const logs: string[] = [];
+    const store = new SessionStore({
+      state,
+      enginesFile,
+      now: () => 1700000003600,
+      log: (m) => logs.push(m),
+      fsOps: {
+        writeJsonAtomicSync: (file, data) => {
+          if (blocked) throw Object.assign(new Error('busy'), { code: 'EBUSY' });
+          fs.writeFileSync(file, JSON.stringify(data));
+        },
+      },
+    });
+    expect(store.isRebuilt()).toBe(true);
+    expect(fs.readFileSync(enginesFile, 'utf8')).toBe('{ broken-json');
+    expect(logs.some((m) => m.includes('EBUSY'))).toBe(true);
+
+    blocked = false;
+    store.bind('next', { engine: 'pi', accountId: 'pi-1' });
+    expect(JSON.parse(fs.readFileSync(enginesFile, 'utf8'))).toEqual({
+      [REBUILT_META_KEY]: { at: 1700000003600 },
+      next: { engine: 'pi', accountId: 'pi-1' },
+    });
   });
 
   it('rejects unconfirmable rebuilt sessions across real Manager execution entry points while allowing new drafts', async () => {
