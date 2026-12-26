@@ -26,6 +26,8 @@ export interface AccountLoginState {
  * 不推算已恢复；多窗口仍按各自 resetsAt / resetAt 判断。不可查询不等于余额为零。 */
 export type AccountQuota<T> = {
   checkedAt: number | null;
+  /** 最近一次完整查询的采样时间；缺失或 null 表示从未完成完整查询。 */
+  fullAt?: number | null;
 } & (
   | { status: 'unknown' | 'unavailable' | 'failed'; value: null; fetchedAt: null }
   | { status: 'ok' | 'expired' | 'resetPending' | 'failed'; value: T; fetchedAt: number }
@@ -61,6 +63,7 @@ type ClaudeRow = Pick<AccountEntry, 'name' | 'subscribedAt' | 'apiTag'> & {
 /** 一次 upsert 替换一整行。active、delegateDefault 是当前生效值，isDefault 仅指本机默认账号。
  * disabled 仍留在管理面板，不进入候选；showInQuota 是展示偏好，不覆盖停用状态。 */
 export type AccountRow = AccountKey & {
+  unifiedQuota: import('./quota.ts').UnifiedQuotaSnapshot;
   label: string;
   plan: string | null;
   login: AccountLoginState;
@@ -89,7 +92,7 @@ export type AccountRow = AccountKey & {
       family: 'dsh'; origin: string | null; quota: AccountQuota<DshQuota>;
     })
   | (Pick<PiAccountEntry, 'email' | 'provider' | 'providerName' | 'authType'> & {
-      family: 'pi'; quota: { status: 'unavailable'; value: null; checkedAt: null; fetchedAt: null };
+      family: 'pi'; quota: { status: 'unavailable'; value: null; checkedAt: null; fetchedAt: null; fullAt?: never };
     })
 );
 

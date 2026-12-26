@@ -2,7 +2,7 @@
 // 样式、延时、定位和动效都沿用会话悬浮卡片（SessionCard）：首次停留 400ms 打开，卡片开着时换行很快跟过去，
 // 移开 220ms 内可以把鼠标移进卡片；触屏不弹。点击账号、滚动列表、窗口失焦、Esc 时关闭。
 import {
-  useCallback, useEffect, useId, useLayoutEffect, useRef, useState,
+  useCallback, useContext, useEffect, useId, useLayoutEffect, useRef, useState,
   type CSSProperties, type FocusEvent, type PointerEvent, type ReactNode,
 } from 'react';
 import { createPortal } from 'react-dom';
@@ -13,7 +13,7 @@ import { viewportBounds } from '../layout/viewport';
 import { reducedMotion } from '../motion/reduced';
 import { leavingProps, usePresence } from '../motion/usePresence';
 import { loginExpiry, subscriptionEstimate } from '../usage/format';
-import { AccountQuota, AgyQuotaView, CodeBuddyQuotaView, CodexQuotaView, DshQuotaView, codexWindows, KiroQuotaView, type KiroBalanceState, type QuotaState } from './AccountQuota';
+import { AccountQuota, AgyQuotaView, CodeBuddyQuotaView, CodexQuotaView, DshQuotaView, CardQuota, KiroQuotaView, type KiroBalanceState, type QuotaState } from './AccountQuota';
 import { agyTitle, claudeKind, codebuddyTitle, codexPlan, codexTitle, dshTitle, entryTitle, piPlan, piTitle, PlanChip, planChip } from './accountParts';
 import { formatAbsoluteTime, formatFullTime } from './formatTime';
 import {
@@ -378,6 +378,7 @@ export function ClaudeCardBody({
 }
 
 export function AgyCardBody({ a, now }: { a: AgyAccountEntry; now: number }) {
+  const unified = useContext(CardQuota);
   const title = agyTitle(a);
   const facts: Fact[] = [];
   if (a.email && a.email !== title) facts.push({ label: '邮箱', value: a.email });
@@ -392,7 +393,7 @@ export function AgyCardBody({ a, now }: { a: AgyAccountEntry; now: number }) {
       plan={a.plan}
       active={a.active}
       status={a.active ? '新委派使用' : '可切换'}
-      quota={a.quota && (a.quota.groups ?? []).length > 0
+      quota={a.quota && !!unified?.windows.length
         ? <AgyQuotaView quota={a.quota} now={now} />
         : <span className="cz-acctq__hint">暂无额度信息</span>}
       facts={facts}
@@ -401,6 +402,7 @@ export function AgyCardBody({ a, now }: { a: AgyAccountEntry; now: number }) {
 }
 
 export function CodexCardBody({ a, now }: { a: CodexAccountEntry; now: number }) {
+  const unified = useContext(CardQuota);
   const title = codexTitle(a);
   const plan = codexPlan(a);
   const facts: Fact[] = [];
@@ -411,7 +413,7 @@ export function CodexCardBody({ a, now }: { a: CodexAccountEntry; now: number })
   if (a.quota) facts.push({ label: '额度更新', value: formatFullTime(a.quota.fetchedAt, now) });
   const quota = a.authMode === 'apiKey'
     ? <span className="cz-acctq__hint">按量计费（API Key）</span>
-    : a.quota && codexWindows(a.quota).length > 0
+    : a.quota && !!unified?.windows.length
       ? <CodexQuotaView quota={a.quota} now={now} />
       : <span className="cz-acctq__hint">暂无额度信息</span>;
   return (

@@ -6,6 +6,8 @@ import {
   type AccountUsage, type ApiModelMap, type ComponentList, type DelegateAccountGroup, type KiroBalance, KiroLoginStatus, type KiroStatus,
   type PiLoginMethod, type UsageInfo,
 } from '@cosyee/shared';
+import { agyWindows, claudeWindows, codebuddyWindows, codexWindows, creditBriefWindow, creditWindows, dshBalanceLow, kiroWindows, type QuotaWindow } from '../ui/sidebar/AccountQuota';
+import type { UnifiedQuotaSnapshot } from '@cosyee/shared';
 import { accountStore } from '../core/accounts';
 import { BROWSER_OPEN_EVENT } from '../ui/browser/links';
 
@@ -28,6 +30,7 @@ const matches = (a: AccountKey, b: AccountKey) => a.family === b.family && a.id 
 function common(id: string, label: string, at: number) {
   return {
     id, label, plan: null, active: false, isDefault: id === 'default', disabled: false, delegateDefault: false,
+    unifiedQuota: { family: 'claude' as const, windows: [], sampledAt: null, unavailableReason: 'no_data' as const },
     running: 0, showInQuota: true, maxRuns: DEFAULT_DELEGATE_MAX_RUNS, displayGroupId: null,
     login: { status: 'loggedIn' as const, checkedAt: at, lastLoginAt: at - 3 * D, expiresAt: null },
   };
@@ -39,6 +42,49 @@ function codexQuota(at: number, planType: string, short: number, week: number) {
     primary: { usedPercent: short, windowMins: 300, resetsAt: at + (planType === 'pro' ? 55 * 60_000 : 2.4 * H) },
     secondary: { usedPercent: week, windowMins: 10080, resetsAt: at + (planType === 'pro' ? 2.5 : 4) * D },
   }] }, at);
+}
+
+export function withMockQuota(row: AccountRow): AccountRow {
+  return { ...row, unifiedQuota: mockQuota(row) };
+}
+
+export function mockQuota(row: AccountRow): UnifiedQuotaSnapshot {
+  const value = row.quota.value;
+  const family = ('kiro' in row && row.kiro) || (value && 'kind' in value && value.kind === 'kiro') ? 'kiro' : row.family;
+  const q: UnifiedQuotaSnapshot = { family, sampledAt: row.quota.fetchedAt, windows: [], unavailableReason: 'no_data' };
+  let ws: QuotaWindow[] = [];
+  if ('kiro' in row && row.kiro?.vm) return { ...q, sampledAt: null, unavailableReason: 'vm_unsupported' };
+  if ('provider' in row) return { ...q, unavailableReason: 'unsupported' };
+  if (value && 'kind' in value) {
+    if ('limits' in value.info) { ws = claudeWindows(value.info); q.sampledAt = value.info.at; }
+    else { ws = kiroWindows(value.info); q.detail = { kind: 'kiro', balance: value.info }; }
+  } else if (value && 'groups' in value) {
+    if ('at' in value) { ws = agyWindows(value); q.sampledAt = value.at; }
+    else {
+      const valid = (w: { usedPercent: number } | null) => w && w.usedPercent >= 0 && w.usedPercent <= 100;
+      ws = codexWindows({ ...value, groups: value.groups.map(g => ({ ...g,
+        primary: valid(g.primary) ? g.primary : null, secondary: valid(g.secondary) ? g.secondary : null })) });
+    }
+  } else if ('credits' in row) {
+      const c = row.credits.value;
+      if (c) {
+        q.detail = { kind: 'codebuddy', credits: c }; q.sampledAt = c.at;
+        ws = creditWindows(c);
+        const brief = creditBriefWindow(c);
+        if (brief?.key === 'cr:total') ws.push(brief);
+      }
+      ws.push(...codebuddyWindows(row.quota.value ?? [], -Infinity));
+  } else if (value && 'wallets' in value) {
+      const balance = value;
+      q.detail = { kind: 'dsh', balance };
+      q.windows = balance.wallets.map(w => ({ key: w.currency, kind: 'balance', label: '余额', amount: w.total, currency: w.currency,
+        usedPercent: null, rejected: false, resetsAt: null, sampledAt: q.sampledAt, severity: dshBalanceLow(balance) ? 'critical' : 'normal', unavailableReason: null }));
+      return { ...q, unavailableReason: null };
+  }
+  q.windows = ws.filter(w => w.percent >= 0 && w.percent <= 100).map(w => ({ ...w, rejected: w.rejected === true, usedPercent: w.percent, sampledAt: q.sampledAt,
+    kind: w.label === '5h' ? 'session' : w.label === '本周' ? 'weekly' : family === 'kiro' ? 'monthly' : w.key.startsWith('cr:') ? 'credit' : 'scoped', unavailableReason: null }));
+  if (q.windows.length) q.unavailableReason = null;
+  return q;
 }
 
 function initialSnapshot(params: URLSearchParams, now: number): AccountSnapshot {
@@ -132,7 +178,7 @@ function initialSnapshot(params: URLSearchParams, now: number): AccountSnapshot 
   }
   const duplicates = Number(params.get('dup'));
   return {
-    revision: 1, rows: rows.filter(r => enabled(r.family)), removed: [], displayGroups: [], apiGroups: {}, delegateDefaults: {},
+    revision: 1, rows: rows.filter(r => enabled(r.family)).map(r => ({ ...r, unifiedQuota: mockQuota(r) })), removed: [], displayGroups: [], apiGroups: {}, delegateDefaults: {},
     families: {
       claude: { ...familyState('claude'), duplicates: Number.isSafeInteger(duplicates) && duplicates > 0 ? duplicates : 0 },
       agy: familyState('agy'), codex: familyState('codex'), pi: familyState('pi'), dsh: familyState('dsh'),
@@ -240,6 +286,7 @@ export function createAccountSnapshotMock(params: URLSearchParams, now = Date.no
     const delta: AccountDelta = { baseRevision: state.revision, revision: ++state.revision, upserts: [], removals: [], ...changes };
     for (const key of delta.removals) state.rows.splice(state.rows.indexOf(get(key)), 1);
     for (const row of delta.upserts) {
+      row.unifiedQuota = mockQuota(row);
       const i = state.rows.findIndex(r => matches(row, r));
       state.rows[i < 0 ? state.rows.length : i] = row;
     }

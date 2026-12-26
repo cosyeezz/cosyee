@@ -1,6 +1,6 @@
 // 账号可用性：把一个账号的额度窗口（5h / 本周 / 模型专属）归成「能不能用」的结论，供切换框 / 交接框的账号行使用。
 // 任一窗口用尽即「已用尽」（例：5h 剩 100% 但本周用完，照样不能用），恢复时间取用尽窗口里最晚重置的那个。
-import type { UsageInfo } from '@cosyee/shared';
+import { dropExpiredQuotaWindows, type UsageInfo } from '@cosyee/shared';
 import { claudeWindows, type QuotaWindow } from '../sidebar/AccountQuota';
 import { resetShort } from '../usage/format';
 
@@ -15,6 +15,8 @@ export interface AvailWindow {
   label: string;
   /** 剩余百分比 0–100 */
   remain: number;
+  severity?: QuotaWindow['severity'];
+  rejected?: boolean;
   resetsAt: number | null;
 }
 
@@ -43,7 +45,7 @@ const clamp = (n: number) => Math.max(0, Math.min(100, Math.round(n)));
 /** 统一成还没到重置时间的窗口（已过重置时间的窗口数据已失效，那个窗口已经恢复，不计入） */
 export function liveWindows(q: AvailQuota, now = Date.now()): QuotaWindow[] {
   const ws = Array.isArray(q) ? q : claudeWindows(q);
-  return ws.filter((w) => w.resetsAt === null || w.resetsAt > now);
+  return dropExpiredQuotaWindows(ws, now);
 }
 
 export function accountAvail(a: AvailInput, now = Date.now()): AccountAvail {
@@ -54,16 +56,16 @@ export function accountAvail(a: AvailInput, now = Date.now()): AccountAvail {
   const windows: AvailWindow[] = liveWindows(a.quota, now).map((w) => ({
     key: w.key,
     label: w.label,
-    remain: clamp(100 - w.percent),
+    remain: clamp(100 - w.percent), severity: w.severity, rejected: w.rejected,
     resetsAt: w.resetsAt,
   }));
   if (windows.length === 0) return { state: 'unknown', ...none };
   const bottleneck = windows.reduce((b, w) => (w.remain < b.remain ? w : b));
-  const out = windows.filter((w) => w.remain <= 0);
+  const out = windows.filter((w) => w.rejected || w.remain <= 0);
   if (out.length) {
     const known = out.map((w) => w.resetsAt).filter((t): t is number => t !== null);
     const until = known.length === out.length ? Math.max(...known) : null;
-    return { state: 'out', remain: 0, windows, until, bottleneck };
+    return { state: 'out', remain: bottleneck.remain, windows, until, bottleneck };
   }
   return { state: bottleneck.remain < LOW_REMAIN ? 'low' : 'ok', remain: bottleneck.remain, windows, until: null, bottleneck };
 }
@@ -82,7 +84,8 @@ export function availText(v: AccountAvail, note?: string, now = Date.now()): str
     case 'unknown': return '无额度信息';
     case 'out': {
       const r = recoverText(v.until, now);
-      return r ? `已用尽 · ${r}` : '已用尽';
+      const reason = v.windows.some(w => w.rejected) ? '上游拒绝' : '已用尽';
+      return r ? `${reason} · ${r}` : reason;
     }
     case 'low': return `偏低 · 余 ${v.remain}%`;
     default: return `可用 · 余 ${v.remain}%`;
