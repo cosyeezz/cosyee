@@ -55,6 +55,17 @@ it('最新拒绝事件不能延长普通读取的完整查询时效', async () =
   await vi.waitFor(() => expect(usage).toHaveBeenCalledOnce());
 });
 
+it('只收到过限额事件、从没完整查过时算过期，轮末照样查一次', async () => {
+  const { service, db, usage } = fixture();
+  const fresh = { family: 'claude', id: 'pushed' } as const;
+  db.write([{ op: 'add', family: 'claude', account: { id: fresh.id, label: '', dir: path.join(os.tmpdir(), fresh.id), createdAt: 1 } }]);
+  db.write([{ op: 'observe', key: fresh, generation: 1, value: { at: Date.now() - 10, login: { status: 'loggedIn' },
+    partialQuota: true, quota: { kind: 'claude', info: sample(Date.now() - 10) } } }]);
+  expect(service.peek(fresh)).toMatchObject({ stale: true, windows: [{ usedPercent: 12 }, {}] });
+  await service.get(fresh, { turn: true });
+  expect(usage).toHaveBeenCalledOnce();
+});
+
 it('采集返回 false 时即使并发写入新样本也不能清掉退避', async () => {
   const { service, accounts, db } = fixture();
   const collect = vi.spyOn(accounts, 'collectQuota').mockImplementation(async () => {

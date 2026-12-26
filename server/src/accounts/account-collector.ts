@@ -261,9 +261,10 @@ export class AccountCollector {
       if (!current()) return;
     }
     if (!work.immediate || work.scheduled) {
-      // 反复手动刷新失败不能把周期采集越推越远。
-      entry.delay = ok ? INTERVAL : work.manual ? Math.max(entry.delay, INTERVAL * 2) : Math.min(MAX_DELAY, entry.delay * 2);
-      entry.nextAt = this.now() + entry.delay;
+      if (ok) entry.delay = INTERVAL;
+      else if (!work.manual) entry.delay = Math.min(MAX_DELAY, entry.delay * 2);
+      // 手动失败不加重退避，也不动还没到点的周期计划，反复点刷新不会把它越推越远。
+      if (ok || !work.manual || (entry.nextAt ?? 0) <= this.now()) entry.nextAt = this.now() + entry.delay;
     }
     entry.work = work.followup;
     if (entry.work) this.pending.add(entry);

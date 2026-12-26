@@ -685,7 +685,7 @@ export class CodexAccounts implements CodexAccountSource {
     if (savedQuota?.checkedAt !== at || savedQuota.fetchedAt !== at) return;
     if (prev) {
       prev.quota = merged;
-      prev.quotaAt = at;
+      if (queriedAt !== undefined) prev.quotaAt = at;
       if (merged.planType && !prev.planType) prev.planType = merged.planType;
     } else {
       this.cache.set(accountId, {
@@ -697,7 +697,7 @@ export class CodexAccounts implements CodexAccountSource {
         accountId: meta?.accountId ?? null,
         quota: merged,
         probedAt: at,
-        quotaAt: at,
+        quotaAt: queriedAt ?? 0,
         identityHash,
       });
     }

@@ -704,6 +704,7 @@ it('Claude 订阅：SQL 尚未换代时换号、失证及恢复均不能接收�
   expect(accountUseCount(db, key, 'collection')).toBe(2);
   waiting[2].finish(true);
   expect(await old).toBeNull();
+  await tick(); // 取消先应答，底层请求退出后才归还占用。
   expect(accountUseCount(db, key, 'collection')).toBe(1);
   expect(db.get(key)?.observation?.quota).toEqual(saved);
   waiting[3].finish(true);
@@ -822,6 +823,7 @@ it('旧代未退、新代先结束：同库跨连接仍阻止清理，迟到不�
   const before = db.revision;
   waiting[0].finish();
   expect(await old).toBeNull();
+  await tick(); // 取消先应答，底层请求退出后才归还占用。
   expect(db.revision).toBe(before);
   expect(deps.record).toHaveBeenCalledOnce();
   expect(accountUseCount(peer, key)).toBe(0);
@@ -1262,7 +1264,7 @@ it('真实调度入口区分后台和手动刷新：新鲜窗口仅跳过后台�
   await scheduler.runNow(job.id);
   expect(deps.usage).not.toHaveBeenCalled();
   expect(await service.refresh(claude)).toBe(true);
-  expect(deps.usage).toHaveBeenCalledWith('default', null, expect.any(AbortSignal));
+  expect(deps.usage).toHaveBeenCalledWith('default', null, expect.any(AbortSignal), true);
   expect(deps.record).toHaveBeenCalledOnce();
   expect(accountUseCount(db, claude)).toBe(0);
 });
@@ -1362,11 +1364,12 @@ it('StateStore 同步失败在提交栈内取消慢请求，退出前仍持有�
   expect(accountUseCount(db, claude)).toBe(1);
   finish();
   expect(await task).toBeNull();
+  await tick(); // 取消先应答，底层请求退出后才归还占用。
   expect(accountUseCount(db, claude)).toBe(0);
   expect(deps.record).not.toHaveBeenCalled();
 });
 
-it('手动刷新并发 2、同键单飞、失败退避；取消先应答，实际结束后释放 collection', async () => {
+it('手动刷新并发 2、同键单飞、失败后再点照常排队；取消先应答，实际结束后释放 collection', async () => {
   const db = memory();
   const { sources, open, scheduler } = fixture(db);
   const keys = ['test', 'next', 'last'].map(id => ({ family: 'agy' as const, id }));
@@ -1390,7 +1393,7 @@ it('手动刷新并发 2、同键单飞、失败退避；取消先应答，实�
   waiting[0].finish(false);
   expect(await one).toBe(false);
   await tick();
-  expect(await service.refresh(keys[0])).toBe(false);
+  const again = service.refresh(keys[0]); // 名额占满，排着等。
   expect(waiting.map(w => w.id)).toEqual(['test', 'next', 'last']);
   db.write([{ op: 'patch', key: keys[1], patch: { disabled: true } }]);
   expect(await two).toBe(false);
@@ -1398,6 +1401,7 @@ it('手动刷新并发 2、同键单飞、失败退避；取消先应答，实�
   expect(accountUseCount(db, keys[1], 'collection')).toBe(1);
   service.stop();
   expect(await three).toBe(false);
+  expect(await again).toBe(false);
   expect(waiting[2].signal.aborted).toBe(true);
   expect(accountUseCount(db, keys[2])).toBe(1);
   for (const item of waiting.slice(1)) item.finish(true);
@@ -1440,9 +1444,9 @@ it('Claude 订阅：显式身份检查失败不探额度、不复用新鲜成功
   scheduler.start();
   for (const job of scheduler.snapshot()) await scheduler.runNow(job.id);
   expect(check.mock.calls).toEqual([[claude.id], [claude.id], [claude.id]]);
-  // 失证不能按新鲜成功返回；真实调度器会让失败的目标进入退避。
+  // 失证不能按新鲜成功返回；手动刷新不受退避限制，仍要重新核对身份。
   expect(await service.refresh(claude)).toBe(false);
-  expect(check).toHaveBeenCalledTimes(3);
+  expect(check).toHaveBeenCalledTimes(4);
   expect(db.revision).toBe(revision);
   expect(deps.usage).not.toHaveBeenCalled();
   expect(deps.balance).not.toHaveBeenCalled();
