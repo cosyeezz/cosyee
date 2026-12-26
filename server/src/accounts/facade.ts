@@ -3,7 +3,9 @@ import { randomUUID } from 'node:crypto';
 import {
   ACCOUNT_KINDS,
   ACCOUNT_KIND_ENGINE,
-  familyOfKind,
+  familyOfKind, familyForGroup, isDelegateAccountGroup,
+  type AccountDedupeResult, type ApiModelListing, type ApiModelMap, type PreviewApiModelsInput,
+  type LocalImportStatus, type ManageModelMapOptions, type ModelMapQuery,
   type AccountActionName,
   type AccountActionPayloadMap,
   type AccountCapabilities,
@@ -29,6 +31,9 @@ import {
   type StartLoginInput,
 } from '@cosyee/shared';
 import { EngineFault, fault } from '../engine/contract.js';
+import { HttpError, ACCOUNT_ID_RE, ROUTE_ACCOUNT_RE } from '../workspaces.js';
+import { isIsolatedDir } from './isolated.js';
+import { requireAccount, writeGroup, writeMaxRuns, writeShown, type UpdateLimit } from './manageMutations.js';
 import { AccountBusyFault } from './types.js';
 import type { VmLease, VmLifecycle } from '../vm/lifecycle.js';
 import { isInstallRequiredError } from '../vm/vm.js';
@@ -60,8 +65,18 @@ export type { NetworkBindingOps, RawNetworkBinding, VmBoundRoute };
 import type { NetworkRouteCheckResult } from './loginTargets.js';
 export type { NetworkRouteCheckResult };
 
+export interface ManagementSources {
+  dedupe(family: AccountFamily): Promise<AccountDedupeResult>;
+  modelMapOptions(query: ModelMapQuery, signal?: AbortSignal): Promise<ManageModelMapOptions>;
+  saveGroupModelMap(tag: string, models: ApiModelMap | null): Promise<void>;
+  previewApiModels(input: PreviewApiModelsInput, signal?: AbortSignal): Promise<ApiModelListing>;
+  localImports(kind: AccountKind): LocalImportStatus[];
+}
+
 export interface AccountFacadeBaseDeps extends NetworkBindingOps {
   loginTargets: import('./loginTargets.js').LoginTargets;
+  management: ManagementSources;
+  updateLimit: UpdateLimit;
   db: AccountDatabase;
   /** 7b 的唯一位置解析入口（必填） */
   routeResolver: RouteResolver;
@@ -72,7 +87,7 @@ export interface AccountFacadeBaseDeps extends NetworkBindingOps {
   /** 检查账号当前占用情况（必填，用于停用、移除、重复替换与换位置前检查） */
   checkUsage: (key: AccountKey, record: AccountRecord) => AccountUsage;
   /** 停用/启用引起委派默认变更后的通知回调（必填，对应 http.ts 旧逻辑） */
-  onDelegateDefaultChanged: (family: AccountFamily) => void;
+  onDelegateDefaultChanged: (group: DelegateAccountGroup) => void;
   /** 彻底清理账号目录（必填，对接 AccountService.purge） */
   purgeAccount: (req: AccountPurgeRequest) => Promise<void>;
   /** 校验虚拟机出口是否就绪（必填，节点在线与否） */
@@ -94,7 +109,13 @@ export type AccountFacadeDeps = AccountFacadeBaseDeps & (
   | { adapterDeps: DefaultAdaptersDeps; adapters?: Partial<Record<AccountKind, AccountAdapter>> }
 );
 
-export interface AccountFacade {
+export interface AccountFacade extends ManagementSources {
+  setShown(accountId: string, shown: boolean, kind: AccountKind): void;
+  setMaxRuns(accountId: string, maxRuns: number | null, kind: AccountKind): void;
+  confirmInitialPlace(accountId: string, place: AccountPlace, kind: AccountKind): void;
+  createDisplayGroup(family: AccountFamily, name: string): void;
+  renameDisplayGroup(family: AccountFamily, groupId: string, name: string): void;
+  deleteDisplayGroup(family: AccountFamily, groupId: string): void;
   /** 查询某类型或全部类型的账号能力 */
   capabilities(): Record<AccountKind, AccountCapabilities>;
   capabilities(kind: AccountKind): AccountCapabilities;
@@ -109,13 +130,13 @@ export interface AccountFacade {
   /** 软移除账号（先做占用检查，再委托适配器调用原管理器移除） */
   remove(accountId: string, kind?: AccountKind): Promise<void>;
   /** 彻底清理已移除账号的目录 */
-  purge(req: AccountPurgeRequest): Promise<void>;
+  purge(req: AccountPurgeRequest, kind?: AccountKind): Promise<void>;
   /** 连通性测试 */
   test(accountId: string, opts?: { kind?: AccountKind; signal?: AbortSignal }): Promise<AccountTestResult>;
   /** 留给 8c 的原始额度入口，不定义颜色和窗口分类 */
   fetchRawQuota(accountId: string, opts?: { kind?: AccountKind; refresh?: boolean; signal?: AbortSignal }): Promise<RawQuotaResult>;
   /** 列出模型 */
-  models(accountId: string, opts?: { kind?: AccountKind; fresh?: boolean }): Promise<CliModel[]>;
+  models(accountId: string, opts?: { kind?: AccountKind; fresh?: boolean; signal?: AbortSignal }): Promise<CliModel[]>;
   /** 修改标签（委托适配器调用原管理器） */
   setLabel(accountId: string, label: string, kind?: AccountKind): Promise<ManagedAccountView>;
   /** 管理显示分组 */
@@ -124,19 +145,19 @@ export interface AccountFacade {
   /** 切换默认账号（委托适配器调用原管理器） */
   setActive(kind: AccountKind, accountId: string | null): Promise<void>;
   /** 切换委派组默认账号 */
-  setDelegateDefault(group: DelegateAccountGroup, accountId: string | null): void;
+  setDelegateDefault(group: DelegateAccountGroup, accountId: string | null): { ok: true; group: DelegateAccountGroup; accountId: string | null; defaultAccounts: Partial<Record<DelegateAccountGroup, string>> };
   /** 执行适配器声明的类型特有动作（强类型参数，拒绝未声明的动作名） */
   runAction<A extends AccountActionName>(
     accountId: string,
     action: A,
     ...rest: AccountActionPayloadMap[A] extends void
       ? [opts?: { kind?: AccountKind; payload?: void }]
-      : [opts: { kind?: AccountKind; payload: AccountActionPayloadMap[A] }]
+      : [opts: { kind?: AccountKind; payload: AccountActionPayloadMap[A]; signal?: AbortSignal }]
   ): Promise<unknown>;
   /** 登录流程管理 */
   startLogin(input: StartLoginInput): LoginFlowView;
   /** 列表仅返回脱敏摘要（不含 url、userCode、prompt、emailHint） */
-  listLogins(): LoginFlowSummary[];
+  listLogins(): Omit<LoginFlowSummary, 'mine'>[];
   /** 单条查询返回完整视图 */
   getLogin(flowId: string): LoginFlowView | null;
   submitLoginCode(flowId: string, code: string): Promise<LoginFlowView>;
@@ -236,8 +257,8 @@ export function createAccountFacade(deps: AccountFacadeDeps): AccountFacade {
     const snap = deps.db.snapshot();
     if (kind) {
       const family = familyOfKind(kind);
-      const row = snap.accounts.find(a => isVisibleActiveRow(a) && a.family === family && a.id === accountId);
-      if (!row || !adapterOfKind(kind).ownsRecord(row)) {
+      const row = snap.accounts.find(a => a.family === family && a.id === accountId);
+      if (!row || !isVisibleActiveRow(row) || !adapterOfKind(kind).ownsRecord(row)) {
         throw fault('ACCOUNT_NOT_FOUND', `账号不存在: ${accountId}`);
       }
       return { row, kind };
@@ -466,8 +487,15 @@ export function createAccountFacade(deps: AccountFacadeDeps): AccountFacade {
   function setDisabled(accountId: string, disabled: boolean, kind?: AccountKind): ManagedAccountView {
     const { row, kind: resolvedKind } = findActiveRecord(accountId, kind);
     if (disabled && !row.disabled) {
-      const usage = computeUsage(row);
-      if (usage.isDefault) {
+      const login = loginManager.activeFlowIdForAccount(row.family, row.id);
+      if (login) throw new LoginInProgressFault(login, '正在登录，无法停用');
+      let check: AccountRemovalCheck;
+      try { check = checkRemoval(row); }
+      catch { throw new AccountBusyFault('无法确认当前账号，请刷新后重试'); }
+      if (!check.canRemove || check.usage.running !== 0 || typeof check.usage.isDefault !== 'boolean') {
+        throw new AccountBusyFault('无法确认账号空闲，请刷新后重试');
+      }
+      if (check.usage.isDefault) {
         throw fault('CONFLICT', '这是当前账号，先切换到其他账号再停用');
       }
     }
@@ -488,6 +516,8 @@ export function createAccountFacade(deps: AccountFacadeDeps): AccountFacade {
 
   async function remove(accountId: string, kind?: AccountKind): Promise<void> {
     const { row, kind: resolvedKind } = findActiveRecord(accountId, kind);
+    const login = loginManager.activeFlowIdForAccount(row.family, row.id);
+    if (login) throw new LoginInProgressFault(login, `正在登录（${login}），无法移除`);
     const check = checkRemoval(row);
     if (!check.canRemove) {
       throw new AccountBusyFault(`账号正在使用，无法移除：${check.reasons.join('；')}`);
@@ -495,8 +525,13 @@ export function createAccountFacade(deps: AccountFacadeDeps): AccountFacade {
     await adapterOfKind(resolvedKind).remove(row.id);
   }
 
-  async function purge(req: AccountPurgeRequest): Promise<void> {
-    return deps.purgeAccount(req);
+  async function purge(req: AccountPurgeRequest, kind?: AccountKind): Promise<void> {
+    if (req.confirm !== 'purge') throw new HttpError(400, '清理账号需要明确确认');
+    const row = deps.db.get(req);
+    if (!row || (kind && !adapterOfKind(kind).ownsRecord(row))) throw fault('ACCOUNT_NOT_FOUND', '账号不存在');
+    if (row.removedAt === null) throw fault('CONFLICT', '只能清理已移除的账号');
+    try { await deps.purgeAccount(req); }
+    catch { throw new AccountBusyFault('账号暂不可清理'); }
   }
 
   async function test(accountId: string, opts?: { kind?: AccountKind; signal?: AbortSignal }): Promise<AccountTestResult> {
@@ -516,9 +551,9 @@ export function createAccountFacade(deps: AccountFacadeDeps): AccountFacade {
     return adapter.fetchRawQuota(row.id, { refresh: opts?.refresh, signal: opts?.signal });
   }
 
-  async function models(accountId: string, opts?: { kind?: AccountKind; fresh?: boolean }): Promise<CliModel[]> {
+  async function models(accountId: string, opts?: { kind?: AccountKind; fresh?: boolean; signal?: AbortSignal }): Promise<CliModel[]> {
     const { row, kind } = findActiveRecord(accountId, opts?.kind);
-    return adapterOfKind(kind).models(row.id, opts?.fresh !== undefined ? { fresh: opts.fresh } : undefined);
+    return adapterOfKind(kind).models(row.id, { fresh: opts?.fresh, signal: opts?.signal });
   }
 
   async function setLabel(accountId: string, label: string, kind?: AccountKind): Promise<ManagedAccountView> {
@@ -534,7 +569,7 @@ export function createAccountFacade(deps: AccountFacadeDeps): AccountFacade {
 
   function setDisplayGroup(accountId: string, displayGroup: string | null, kind?: AccountKind): ManagedAccountView {
     const { row, kind: resolvedKind } = findActiveRecord(accountId, kind);
-    deps.db.write([{ op: 'patch', key: { family: row.family, id: row.id }, patch: { displayGroup } }]);
+    writeGroup(deps.db, { op: 'set', family: row.family, id: row.id, groupId: displayGroup });
     const updated = findActiveRecord(accountId, resolvedKind);
     return toView(deps.db.snapshot(), updated.row, resolvedKind);
   }
@@ -546,8 +581,20 @@ export function createAccountFacade(deps: AccountFacadeDeps): AccountFacade {
     await adapterOfKind(kind).setActive(accountId);
   }
 
-  function setDelegateDefault(group: DelegateAccountGroup, accountId: string | null): void {
+  function setDelegateDefault(group: DelegateAccountGroup, accountId: string | null) {
+    if (!isDelegateAccountGroup(group)) throw new HttpError(400, 'group 不合法');
+    if (accountId === '') accountId = null;
+    if (accountId !== null) {
+      if (!ROUTE_ACCOUNT_RE.test(accountId)) throw new HttpError(400, 'accountId 不合法');
+      if (!ACCOUNT_ID_RE.test(accountId)) throw new HttpError(404, '账号不存在或不属于该类型');
+      const row = requireAccount(deps.db, { family: familyForGroup(group), id: accountId });
+      const expected = row.api?.kind === 'kiro' ? 'kiro' : row.api ? 'api' : row.family;
+      if (expected !== group && !(expected === 'kiro' && group === ACCOUNT_KIND_ENGINE.kiro)) throw new HttpError(404, '账号不存在或不属于该类型');
+      if (row.disabled) throw new HttpError(400, '账号已停用');
+    }
     deps.db.write([{ op: 'delegate', group, id: accountId }]);
+    try { deps.onDelegateDefaultChanged(group); } catch { /* 已提交 */ }
+    return { ok: true as const, group, accountId, defaultAccounts: deps.db.snapshot().delegateDefaults ?? {} };
   }
 
   async function runAction<A extends AccountActionName>(
@@ -555,7 +602,7 @@ export function createAccountFacade(deps: AccountFacadeDeps): AccountFacade {
     action: A,
     ...rest: AccountActionPayloadMap[A] extends void
       ? [opts?: { kind?: AccountKind; payload?: void }]
-      : [opts: { kind?: AccountKind; payload: AccountActionPayloadMap[A] }]
+      : [opts: { kind?: AccountKind; payload: AccountActionPayloadMap[A]; signal?: AbortSignal }]
   ): Promise<unknown> {
     const opts = rest[0];
     const { row, kind } = findActiveRecord(accountId, opts?.kind);
@@ -565,7 +612,7 @@ export function createAccountFacade(deps: AccountFacadeDeps): AccountFacade {
     if (!declared) {
       throw fault('UNSUPPORTED', `账号类型 ${kind} 未声明动作 ${action}`);
     }
-    return adapter.runAction(row.id, action, opts?.payload as AccountActionPayloadMap[A]);
+    return adapter.runAction(row.id, action, opts?.payload as AccountActionPayloadMap[A], opts && 'signal' in opts ? opts.signal : undefined);
   }
 
   function checkReplaceTarget(target: ReplaceCheckTarget): ReplaceCheckResult {
@@ -675,6 +722,7 @@ export function createAccountFacade(deps: AccountFacadeDeps): AccountFacade {
 
   function startLogin(input: StartLoginInput): LoginFlowView {
     assertNotDisposed();
+    if (input.kind === 'api' && input.accountId === 'default') throw new HttpError(400, '默认账号不能改为 API 账号');
     if (input.accountId) {
       const { row } = findActiveRecord(input.accountId, input.kind);
       if (accountLocks.isLocked({ family: row.family, id: row.id })) {
@@ -1076,6 +1124,38 @@ export function createAccountFacade(deps: AccountFacadeDeps): AccountFacade {
     list,
     get,
     setDisabled,
+    setShown(id, shown, kind) {
+      const { row } = findActiveRecord(id, kind);
+      writeShown(deps.db, { family: row.family, id }, shown, deps.onDelegateDefaultChanged);
+    },
+    setMaxRuns(id, maxRuns, kind) {
+      const { row } = findActiveRecord(id, kind);
+      writeMaxRuns(deps.db, { family: row.family, id }, maxRuns, deps.updateLimit, deps.onDelegateDefaultChanged);
+    },
+    confirmInitialPlace(id, place, kind) {
+      const { row } = findActiveRecord(id, kind);
+      if (row.place) throw fault('CONFLICT', '账号已选择运行位置');
+      if (place !== (isIsolatedDir(row.dir, ACCOUNT_KIND_ENGINE[kind]) ? 'vm' : 'host')) throw new HttpError(400, '账号目录与运行位置不符');
+      if (!deps.db.seedPlaces([{ key: { family: row.family, id }, place }])) throw fault('CONFLICT', '账号位置已变化');
+    },
+    createDisplayGroup: (family, name) => writeGroup(deps.db, { op: 'create', family, name }),
+    renameDisplayGroup: (family, groupId, name) => writeGroup(deps.db, { op: 'rename', family, groupId, name }),
+    deleteDisplayGroup: (family, groupId) => writeGroup(deps.db, { op: 'delete', family, groupId }),
+    dedupe: family => deps.management.dedupe(family),
+    localImports: kind => deps.management.localImports(kind),
+    modelMapOptions(query, signal) {
+      if ('kind' in query) {
+        findActiveRecord(query.id, query.kind);
+        if (!adapters[query.kind].capabilities(hostOnly).actions.some(a => a.name === 'model-map')) throw fault('UNSUPPORTED', '不支持模型映射');
+      }
+      return deps.management.modelMapOptions(query, signal);
+    },
+    saveGroupModelMap: (tag, models) => deps.management.saveGroupModelMap(tag, models),
+    previewApiModels(input, signal) {
+      if (input.id === 'default') throw new HttpError(400, '默认账号不能使用此接口');
+      if (input.id) findActiveRecord(input.id, 'api');
+      return deps.management.previewApiModels(input, signal);
+    },
     previewRemove,
     remove,
     purge,

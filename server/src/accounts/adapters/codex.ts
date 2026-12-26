@@ -31,6 +31,7 @@ export interface CodexAdapterDeps {
   test: (accountId: string, opts?: { signal?: AbortSignal }) => Promise<AccountTestResult>;
   fetchRawQuota: (accountId: string, opts: { refresh?: boolean; signal?: AbortSignal }) => Promise<RawQuotaResult>;
   models: (accountId: string, opts?: { fresh?: boolean }) => Promise<CliModel[]>;
+  setResetProbe: (id: string, enabled: boolean) => void;
   resetProbe: (accountId: string) => Promise<unknown> | unknown;
 }
 
@@ -87,7 +88,8 @@ export function createCodexAdapter(deps: CodexAdapterDeps): AccountAdapter {
         supportsTest: true,
         supportsModels: true,
         actions: [
-          { name: 'reset-probe', label: '重置探测缓存' },
+          { name: 'reset-probe', label: '立即探测' },
+          { name: 'reset-probe-enabled', label: '开关探测' },
         ],
       };
     },
@@ -111,6 +113,7 @@ export function createCodexAdapter(deps: CodexAdapterDeps): AccountAdapter {
     fetchRawQuota: deps.fetchRawQuota,
     models: deps.models,
     async runAction<A extends AccountActionName>(accountId: string, action: A, _payload: AccountActionPayloadMap[A]) {
+      if (action === 'reset-probe-enabled') return deps.setResetProbe(accountId, (_payload as AccountActionPayloadMap['reset-probe-enabled']).enabled);
       if (action === 'reset-probe') {
         return deps.resetProbe(accountId);
       }

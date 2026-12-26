@@ -139,7 +139,7 @@ export interface AccountsDeps {
   /** 测试替换：启动登录进程 */
   spawnLogin?: (env: NodeJS.ProcessEnv) => ChildProcess;
   /** 虚拟机里登录的 Kiro 账号的连通性测试 */
-  vmTestKiro?: (id: string, timeoutMs: number) => Promise<AccountTestResult>;
+  vmTestKiro?: (id: string, timeoutMs: number, signal?: AbortSignal) => Promise<AccountTestResult>;
   /** Kiro 账号的服务与凭据状态（供 list() 下发 AccountKiroInfo） */
   kiroState?: (id: string, dir: string) => Pick<AccountKiroInfo, 'proxy' | 'error' | 'credential' | 'credentialReason' | 'kirocli' | 'kirocliReason'>;
   /** 单账号本地观测。已确认缺失或来源不匹配时传 undefined，临时读错不通知。 */
@@ -156,7 +156,7 @@ export interface AccountsDeps {
   /** 测试替换：解析 claude 可执行文件路径（未安装返回 null） */
   resolveClaude?: () => string | null;
   /** 连通性测试入口（统一走新引擎一次性会话） */
-  runTest?: (opts: { id: string; model: string | null; prompt: string; timeoutMs: number }) => Promise<AccountTestResult>;
+  runTest?: (opts: { signal?: AbortSignal; id: string; model: string | null; prompt: string; timeoutMs: number }) => Promise<AccountTestResult>;
   /** 测试替换：读取订阅额度 */
   fetchUsage?: (dir?: string | null) => Promise<UsageInfo | null>;
   /** 测试替换：读取 CLI 模型列表 */
@@ -167,7 +167,7 @@ export interface AccountsDeps {
   testTimeoutMs?: number;
   vmLogin?: VmLogin;
   /** 虚拟机独立账号的连通性测试入口（在虚拟机内执行一次最小对话，绝不回落本机） */
-  vmTestAccount?: (opts: { id: string; model: string | null; prompt: string; timeoutMs: number }) => Promise<AccountTestResult>;
+  vmTestAccount?: (opts: { signal?: AbortSignal; id: string; model: string | null; prompt: string; timeoutMs: number }) => Promise<AccountTestResult>;
   /** 测试替换：重置探测调度定时器 */
   setTimer?: (fn: () => void, ms: number) => unknown;
   clearTimer?: (handle: unknown) => void;
@@ -1510,19 +1510,20 @@ export class Accounts {
   }
 
   /** 组映射编辑用：当前组映射、成员数、可选模型（成员各自来源 / 服务商的模型列表合并，拉不到的忽略） */
-  async apiGroupModelMap(tagRaw: unknown): Promise<{ tag: string; models: ApiModelMap | null; members: number; options: string[] }> {
+  async apiGroupModelMap(tagRaw: unknown, signal?: AbortSignal): Promise<{ tag: string; models: ApiModelMap | null; members: number; options: string[] }> {
     const tag = normalizeApiTag(tagRaw);
     if (!tag) throw new HttpError(400, '类型不合法');
     const members = this.apiGroupMembers(tag);
     const options = new Set<string>();
     await mapLimited(members, 4, async (m) => {
-      if (this.noHost(m.dir)) return;
+      if (signal?.aborted || this.noHost(m.dir)) return;
       try {
         const src = this.modelMapSourceOf(m.cfg);
-        const list = src ? await src.list(m.id) : (await this.modelList({ id: m.id })).models;
+        const list = src ? await src.list(m.id, signal) : (await this.modelList({ id: m.id }, signal)).models;
         for (const x of list) options.add(x);
       } catch { /* 拉不到就少一些候选 */ }
     });
+    signal?.throwIfAborted();
     return { tag, models: this.db.groupModels(tag) ?? null, members: members.length, options: [...options] };
   }
 
@@ -1765,10 +1766,13 @@ export class Accounts {
   }
 
   /** 映射表下拉用：来源信息 + 可选模型 id */
-  async modelMapOptions(id: string): Promise<ModelMapOptions> {
+  async modelMapOptions(id: string, signal?: AbortSignal): Promise<ModelMapOptions> {
+    if (this.record(id)?.api?.kind === 'api') {
+      return { source: { label: 'API', autoUpdates: false }, models: (await this.modelList({ id }, signal)).models };
+    }
     const { dir, source } = this.modelMapTarget(id);
     if (this.noHost(dir)) throw new HttpError(400, '这个账号在虚拟机里运行，请手动填写模型');
-    return { source: { label: source.label, autoUpdates: source.autoUpdates }, models: await source.list(id) };
+    return { source: { label: source.label, autoUpdates: source.autoUpdates }, models: await source.list(id, signal) };
   }
 
   /**
@@ -1777,6 +1781,11 @@ export class Accounts {
    * 有执行中的会话就拒绝；空闲的进程先停掉（环境变量还是旧映射）。
    */
   async saveModelMap(id: string, models: unknown): Promise<void> {
+    if (this.record(id)?.api?.kind === 'api') {
+      if (models !== null && !normalizeModelMap(models)) throw new HttpError(400, '模型映射是空的');
+      await this.saveApi({ id, models });
+      return;
+    }
     const { dir, source } = await this.serial(async () => {
       const { dir, source } = this.modelMapTarget(id);
       const map = models === null ? null : normalizeModelMap(models);
@@ -1865,7 +1874,7 @@ export class Accounts {
   }
 
   /** 兼容端点的每次尝试都检查原代次，不允许携带认证头跟随重定向。 */
-  async modelList(opts: ApiTargetInput & { id?: unknown; place?: unknown }): Promise<ApiModelListing> {
+  async modelList(opts: ApiTargetInput & { id?: unknown; place?: unknown }, signal?: AbortSignal): Promise<ApiModelListing> {
     const account = opts.id == null ? undefined : this.editableApi(opts.id);
     if (opts.place === 'vm' || this.noHost(account?.dir)) {
       throw new HttpError(400, '这个账号在虚拟机里运行，请手动填写模型');
@@ -1877,7 +1886,7 @@ export class Accounts {
     try {
       const { url, models } = await fetchModelList(cfg, (input, init) => {
         if (!valid()) throw new HttpError(409, '账号状态已变化');
-        return fetch(input, { ...init, redirect: 'error' });
+        return fetch(input, { ...init, signal: signal && init?.signal ? AbortSignal.any([signal, init.signal]) : signal ?? init?.signal, redirect: 'error' });
       });
       if (valid()) {
         // 上游返回的模型 id 也可能回显请求地址或认证值。
@@ -2592,11 +2601,11 @@ export class Accounts {
   }
 
   /** 一次性连通性测试（支持订阅 / API Key / Kiro / CodeBuddy 主代理，disabled 允许，同账号并发去重） */
-  testAccount(id: string): Promise<AccountTestResult> {
-    return this.runTestAccount(id, true).then(({ usage: _u, ...res }) => res);
+  testAccount(id: string, signal?: AbortSignal): Promise<AccountTestResult> {
+    return this.runTestAccount(id, true, signal).then(({ usage: _u, ...res }) => res);
   }
 
-  private async runTestAccount(id: string, manual: boolean): Promise<AccountTestResult & { usage?: UsageInfo | null }> {
+  private async runTestAccount(id: string, manual: boolean, signal?: AbortSignal): Promise<AccountTestResult & { usage?: UsageInfo | null }> {
     const key = claudeKey(id);
     const row = this.record(id);
     if (!row || row.hiddenIdentity) throw new HttpError(404, '账号不存在');
@@ -2628,18 +2637,19 @@ export class Accounts {
       let res: AccountTestResult & { usage?: UsageInfo | null };
       if (apiCfg?.kiro && isVmKiro(apiCfg.kiro)) {
         res = this.deps.vmTestKiro
-          ? await this.deps.vmTestKiro(id, this.testTimeoutMs)
+          ? await this.deps.vmTestKiro(id, this.testTimeoutMs, signal)
           : { ok: false, model: '', ms: 0, error: '虚拟机不可用，无法测试该账号' };
       } else if (isIsolatedDir(dir, 'claude')) {
         const chosenModel = pickClaudeTestModel({ cliModels: null, apiMap: apiCfg?.models ?? null, isSubscription: !apiCfg });
         const testFn = this.deps.vmTestAccount ?? this.deps.runTest;
         res = testFn
-          ? await testFn({ id, model: chosenModel, prompt: TEST_PROMPT, timeoutMs: this.testTimeoutMs })
+          ? await testFn({ id, signal, model: chosenModel, prompt: TEST_PROMPT, timeoutMs: this.testTimeoutMs })
           : { ok: false, model: chosenModel ?? '', ms: 0, error: '虚拟机不可用，无法测试该账号' };
       } else {
         if (!this.resolveClaudeFn()) throw new HttpError(503, '没有安装 Claude CLI');
-        res = await this.execTestAccount(id, dir, apiCfg, row.generation);
+        res = await this.execTestAccount(id, dir, apiCfg, row.generation, signal);
       }
+      signal?.throwIfAborted();
       if (this.current(id, row.generation)) {
         const at = this.now();
         const lastTest = toLastTest(res, at);
@@ -2670,6 +2680,7 @@ export class Accounts {
     dir: string | null,
     apiCfg: ApiConfig | null,
     generation: number,
+    signal?: AbortSignal,
   ): Promise<AccountTestResult & { usage?: UsageInfo | null }> {
     const startMs = this.now();
     const isSub = !apiCfg;
@@ -2684,8 +2695,9 @@ export class Accounts {
     }
     const chosenModel = pickClaudeTestModel({ cliModels, apiMap, isSubscription: isSub });
     if (!this.current(id, generation)) throw new HttpError(409, '账号状态已变化');
+    signal?.throwIfAborted();
     const res: AccountTestResult = this.deps.runTest
-      ? await this.deps.runTest({ id, model: chosenModel, prompt: TEST_PROMPT, timeoutMs: this.testTimeoutMs })
+      ? await this.deps.runTest({ id, signal, model: chosenModel, prompt: TEST_PROMPT, timeoutMs: this.testTimeoutMs })
           .catch(() => ({ ok: false, model: chosenModel ?? '', ms: Math.max(0, this.now() - startMs), error: 'Claude 连通性测试失败' }))
       : { ok: false, model: chosenModel ?? '', ms: Math.max(0, this.now() - startMs), error: 'Claude 连通性测试失败' };
 

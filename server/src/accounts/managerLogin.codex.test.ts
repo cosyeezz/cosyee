@@ -99,7 +99,7 @@ function setup(timeout = 5000) {
     routeResolver: createRouteResolver({ placeOf: ref => db.placeOf({ family, id: ref.accountId }) }),
     vmLifecycle: { acquire, status: unused, policy: unused, onStatus: unused, refreshPolicy: unused, setPolicy: unused, start: unused, stop: unused, activeUses: unused, beginShutdown: unused, shutdown: unused },
     checkUsage: () => ({ running: 0, boundSessions: 0, isDefault: false, delegateDefault: [] }),
-    checkRoute: () => ({ ok: true }), purgeAccount: unused, onDelegateDefaultChanged: unused,
+    checkRoute: () => ({ ok: true }), purgeAccount: unused, management: {} as never, updateLimit: unused, onDelegateDefaultChanged: unused,
     readNetworkBinding: unused, setNetworkBinding: unused, clearNetworkBinding: unused,
   });
   cleanup.push(async () => {

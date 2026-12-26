@@ -88,9 +88,9 @@ export interface AgyAccountsDeps {
   vmLogin?: Omit<VmLogin, 'profile'>;
   vmQuota?: (id: string, signal: AbortSignal, manual: boolean) => Promise<AgyQuota | null>;
   /** 供测试注入虚拟机连通性检查。 */
-  vmTest?: (id: string, timeoutMs: number) => Promise<Omit<AgyTestResult, 'quota'>>;
+  vmTest?: (id: string, timeoutMs: number, signal?: AbortSignal) => Promise<Omit<AgyTestResult, 'quota'>>;
   /** 统一连通性测试入口（走新引擎一次性会话） */
-  runTest?: (id: string, timeoutMs: number) => Promise<Omit<AgyTestResult, 'quota'>>;
+  runTest?: (id: string, timeoutMs: number, signal?: AbortSignal) => Promise<Omit<AgyTestResult, 'quota'>>;
   /** 测试成功后实时回读最新额度（跳过 60 秒缓存，读失败不影响测试结果） */
   readTestQuota?: (id: string) => Promise<AgyQuota | null>;
   /** 测试替换：解析 agy 路径 */
@@ -1234,11 +1234,11 @@ export class AgyAccounts {
    * 起 agy acp → initialize → session/new → 挑最便宜的 Gemini 组低强度模型 → session/set_model →
    * 发固定英文短问候 → 收集回复并回读最新额度 → 杀进程并清理 conversations/brain 垃圾。
    */
-  testAccount(id: string): Promise<AgyTestResult> {
-    return this.runTestAccount(id, true);
+  testAccount(id: string, signal?: AbortSignal): Promise<AgyTestResult> {
+    return this.runTestAccount(id, true, signal);
   }
 
-  private runTestAccount(id: string, manual: boolean): Promise<AgyTestResult> {
+  private runTestAccount(id: string, manual: boolean, signal?: AbortSignal): Promise<AgyTestResult> {
     if (this.isLoggingIn(id)) return Promise.reject(new HttpError(409, '该账号正在登录'));
     const stored = this.find(id);
     if (stored && !this.usable(stored.dir)) return Promise.reject(this.wrongMode());
@@ -1259,8 +1259,9 @@ export class AgyAccounts {
     const key = { family: 'agy', id } as const;
     if (this.drainingTests.has(id)) return Promise.reject(new HttpError(409, '该账号暂不可用'));
     const g = row.generation;
-    const current = this.captureTask(id, manual);
-    const p = this.execEngineTest(id, dir, g, manual, current, testFn)
+    const valid = this.captureTask(id, manual);
+    const current = () => !signal?.aborted && valid();
+    const p = this.execEngineTest(id, dir, g, manual, current, testFn && ((accountId, timeout) => testFn(accountId, timeout, signal)))
       .then((res) => {
         if (!current()) return { ok: false, model: '', ms: res.ms, error: '测试已失效', quota: null };
         if (this.available(id, g, true)) {

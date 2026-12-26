@@ -270,7 +270,7 @@ describe('TopologyService', () => {
         if (mode === '启动取消') await new Promise<void>(resolve => input.signal.addEventListener('abort', () => resolve(), { once: true }));
         return { done, cancel() { fail(new Error('取消')); } };
       } } as unknown as ClaudeAdapterDeps);
-    const facade = createAccountFacade({ db, adapters: { claude: adapter } as never, loginTargets: s.loginTargets,
+    const facade = createAccountFacade({ db, adapters: { claude: adapter } as never, loginTargets: s.loginTargets, management: {} as never, updateLimit: vi.fn(),
       vmLifecycle: { acquire } as never, routeResolver: createRouteResolver({ placeOf: () => undefined, bindings: s.bindings }),
       checkUsage: () => ({ running: 0, boundSessions: 0, isDefault: false, delegateDefault: [] }),
       onDelegateDefaultChanged: vi.fn(), purgeAccount: vi.fn(), checkRoute: s.checkRoute, readNetworkBinding: s.readNetworkBinding,

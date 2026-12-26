@@ -57,7 +57,7 @@ export interface AdapterLoginContext {
   extra?: Record<string, unknown>;
   signal: AbortSignal;
   /** 更新 waiting 展示（如网址、设备码、问题） */
-  onWaiting(payload: LoginWaitingPayload): void;
+  onWaiting(payload: Omit<LoginWaitingPayload, 'openIn' | 'input'> & { input?: LoginWaitingPayload['input'] }): void;
 }
 
 export interface AdapterLoginOutcome {
@@ -137,11 +137,12 @@ export interface AccountAdapter {
   /** 留给 8c 的原始额度入口，不定义颜色和窗口分类（supportsQuota 为 false 的类型不提供） */
   fetchRawQuota?(accountId: string, opts: { refresh?: boolean; signal?: AbortSignal }): Promise<RawQuotaResult>;
   /** 拉取或列出模型 */
-  models(accountId: string, opts?: { fresh?: boolean }): Promise<CliModel[]>;
+  models(accountId: string, opts?: { fresh?: boolean; signal?: AbortSignal }): Promise<CliModel[]>;
   /** 类型特有动作（只接受 capabilities().actions 里声明过的名字） */
   runAction<A extends AccountActionName>(
     accountId: string,
     action: A,
     payload: AccountActionPayloadMap[A],
+    signal?: AbortSignal,
   ): Promise<unknown>;
 }

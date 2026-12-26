@@ -29,6 +29,7 @@ export interface PiAdapterDeps {
   setLabel: (accountId: string, label: string) => Promise<void> | void;
   test: (accountId: string, opts?: { signal?: AbortSignal }) => Promise<AccountTestResult>;
   models: (accountId: string, opts?: { fresh?: boolean }) => Promise<CliModel[]>;
+  modelsView: (id: string, preview: boolean, signal?: AbortSignal) => Promise<unknown>;
   manageModels: (accountId: string, payload: AccountActionPayloadMap['manage-models']) => Promise<unknown> | unknown;
 }
 
@@ -91,6 +92,7 @@ export function createPiAdapter(deps: PiAdapterDeps): AccountAdapter {
         supportsModels: true,
         actions: [
           { name: 'manage-models', label: '管理模型列表' },
+          { name: 'models-view', label: '查看模型列表' },
         ],
       };
     },
@@ -112,7 +114,8 @@ export function createPiAdapter(deps: PiAdapterDeps): AccountAdapter {
     setLabel: deps.setLabel,
     test: deps.test,
     models: deps.models,
-    async runAction<A extends AccountActionName>(accountId: string, action: A, payload: AccountActionPayloadMap[A]) {
+    async runAction<A extends AccountActionName>(accountId: string, action: A, payload: AccountActionPayloadMap[A], signal?: AbortSignal) {
+      if (action === 'models-view') return deps.modelsView(accountId, !!(payload as AccountActionPayloadMap['models-view']).preview, signal);
       if (action === 'manage-models') {
         return deps.manageModels(accountId, payload as AccountActionPayloadMap['manage-models']);
       }

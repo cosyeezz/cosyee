@@ -28,12 +28,14 @@ paths:
 - 普通 API 的 `Accounts.beginApiLogin` 与旧 `saveApi` 共用 `prepareApi`。新增只写指定目录，重登在同步提交前复核执行中任务及重新启动的空闲进程，只有仍空闲且进程已停才换入凭据，写库失败时恢复原文件。旧入口在串行区内立即提交，门面提交成功后才调 `afterCommit`，刷新失败只附警告。
 - `loginStaging.commitStagedAccount` 将新行、附加变更与按顺序的迁移合为一次写入。第一项迁入原账号属性，其余只接管默认指向。
 
-- 登录方式逐项声明 `authCode`，Claude 可选、Agy 必填，其他方式无独立授权码框。设备码给用户查看，不是让用户填回。等待时以 `waiting.authCode` 为准。字段可限制位置、下发默认值、提示及折叠选项；是否允许重登看账号行 `reloginProblem`，由适配器按账号提供长期原因，门面脱敏后下发，不按类型推断，也不把临时占用当成长久限制。安装进度只读 `install.percent`，没有实测值时为 `null`。
+- 登录方式逐项声明 `authCode`，Claude 可选、Agy 必填，其他方式无独立授权码框。设备码给用户查看，不是让用户填回。等待输入以 `waiting.input` 为准（Kiro 社交登录为 callback），`openIn` 指定虚拟机浏览器身份。`LoginFlowSummary.mine` 由 HTTP 层按发起者补充，门面不识别客户端。字段可限制位置、下发默认值、提示及折叠选项；是否允许重登看账号行 `reloginProblem`，由适配器按账号提供长期原因，门面脱敏后下发，不按类型推断，也不把临时占用当成长久限制。安装进度只读 `install.percent`，没有实测值时为 `null`。
 
 - **共用与服务端类型**：对外类型与无环境依赖常量统一位于 `shared/src/manage.ts`（经 `shared/src/index.ts` 导出），包含 8 种 `AccountKind`、`ACCOUNT_KIND_FAMILY`、`ACCOUNT_KIND_ENGINE`、`ACCOUNT_KIND_CONTINUITY`、`AccountPlace`、`Route`、`AccountCapabilities`、`AccountActionPayloadMap`、`LoginFlowStatus/View/Summary/Event`、`LoginInProgressInfo`、`RouteChangeResult`（含 `duplicate` 分支）、`RouteChangeOptions` 等；`server/src/accounts/types.ts` 定义服务端适配器契约（含 `defaultAccountDir()`）、`AccountBusyFault` 与 `resolveSupportedPlaces`（唯一读取 7b `ROUTE_HOST_ONLY_ENGINES`），无转出、无两份定义。
 - **备注清洗**：`accounts/label.ts` 的 `cleanLabel` 是唯一规则（压成一行、去首尾空白、最多 40 字），各管理器和门面提交都用它，与账号库校验上限一致。
 - **管理器装配**：`adapters/managers.ts` 的 `createManagerAdapterDeps` 连接现有管理器、`cliModels`、`engineModels` 和账号观测。额度按需调用 `AccountService.refresh` 后读取已有观测及采样时间，不自行采集。清空显式默认走管理器串行写入及通知，Codex 切回本机默认。尚未接入生产入口；装配时须把 Kiro 的 `accounts.accountDb`、`accounts.loginCommitted(id, relogin)` 改为必填（目前任一缺失时门面登录直接报错，不退回旧通知），复用账号刷新及重登进程缓存失效通知。混合位置下的旧服务级 `isolated` 判断仍待 7b 按账号位置替换。
 - **适配器**：`server/src/accounts/adapters/` 为七类账号（含 `api` 子适配器）提供薄封装，统一要求必填依赖（`inspectDir`、`beginLogin`、`remove`、`setActive`、`setLabel`、`test`、`models`、动作回调及有额度类型的 `fetchRawQuota`），并实现 `defaultAccountDir()`（`claude` / `codex` 返回真实默认目录，其余类型明确报错），不保留「尚未装配」默认值。
+- **管理 HTTP**：`server/src/accounts/manageRoutes.ts` 的 `createManageRoutes({ facade, beginAccountMutation })` 每个门面只创建一次，传入请求、响应、URL 和认证类型。仅允许无代理令牌的界面会话；登录发起者以请求头的 SHA-256 摘要识别，其他窗口只能看摘要、取消。`loginPush` 生成广播状态，装配时须排除代理。账号写入复用增量回执，登录和换位置不因请求断开而取消。未接入生产 HTTP。
+- **共用校验与来源**：`server/src/accounts/manageMutations.ts` 供旧路由与门面共用展示组、显示、并发上限校验。门面必传 `updateLimit`（更新委派名额）和 `management`（由 `adapters/managers.ts` 的 `createManagementSources` 连接去重、导入状态、模型映射和预览）。
 - **统一门面**：`server/src/accounts/facade.ts` 提供 `createAccountFacade`（`db`、`routeResolver`、`vmLifecycle`、`checkUsage`、`onDelegateDefaultChanged`、`purgeAccount`、`checkRoute`、`readNetworkBinding`、`setNetworkBinding`、`clearNetworkBinding` 及全量适配器全部必填）：
   - `remove` / `setActive` / `setLabel` 委托适配器调用原管理器方法，不绕过直接写库；
   - `setDisabled` 实现最终停用规则（默认账号不可停用，写库后触发 `onDelegateDefaultChanged`）；
@@ -61,7 +63,7 @@ paths:
 ## 踩坑
 
 - 架构规则 R4 扫描 `===`/`!==`/`case` 与引擎名字面量的比较，适配器 `ownsRecord` 与 `database.ts` 必须通过 `familyOfKind(kind)` 或 `localFamilies.includes(...)` 比较而非硬编码字面量。
-- 架构规则 R6 禁止通过已有生产文件转出来掩盖未接入的新文件，本段未接入生产的 11 个文件（`accounts/facade.ts`、`accounts/loginFlow.ts` 及 `accounts/adapters/*`）如实登记在 `server/src/architecture/exceptions.json`，待生产装配后收缩。
+- 架构规则 R6 禁止通过已有生产文件转出来掩盖未接入的新文件，本段未接入生产的文件（`accounts/manageRoutes.ts`、`accounts/facade.ts`、`accounts/loginFlow.ts` 及 `accounts/adapters/*`）如实登记在 `server/src/architecture/exceptions.json`，待生产装配后收缩。
 - `AccountDatabase.transaction(false, ...)` 捕获异常后会统一包装成通用提示，`resolveMovedTo` 需在事务内返回判别结果并在事务外抛出具体的成环/缺失错误。
 
 ## 关键变更

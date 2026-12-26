@@ -29,6 +29,8 @@ import {
 import { AccountDatabase, type AccountChange } from './database.js';
 import { Accounts } from './index.js';
 import { StateStore } from '../workspaces.js';
+import { createServer } from 'node:http';
+import { createManageRoutes, loginPush } from './manageRoutes.js';
 import { API_FILE } from './api-config.js';
 import { replaceAuthFiles } from './fs.js';
 import { sanitizeLoginMessage } from './loginFlow.js';
@@ -357,6 +359,14 @@ function createBaseFacadeDeps(
   return {
     db,
     loginTargets: overrides.loginTargets ?? new LoginTargets(() => {}),
+    management: {
+      dedupe: async () => ({ removed: 0, skipped: 0 }),
+      modelMapOptions: async () => ({ source: { label: 'test', autoUpdates: false }, models: [] }),
+      saveGroupModelMap: async () => {},
+      previewApiModels: async () => ({ url: '', models: [] }),
+      localImports: () => [],
+    },
+    updateLimit: () => {},
     routeResolver: overrides.routeResolver ?? createDefaultRouteResolver(db),
     vmLifecycle: overrides.vmLifecycle ?? defaultVm,
     checkUsage: overrides.checkUsage ?? makeDefaultUsage,
@@ -402,6 +412,7 @@ function createFullAdapterDeps(
       },
       test: async () => ({ ok: true, model: 'test-model', ms: 10 }),
       models: async () => [],
+      setResetProbe: () => {},
     };
   };
 
@@ -418,6 +429,7 @@ function createFullAdapterDeps(
     api: mergeDefined(
       {
         ...baseFor('api'),
+        setApiTag: () => {},
         updateModelMap: () => ({ ok: true }),
       },
       overrides.api,
@@ -426,6 +438,7 @@ function createFullAdapterDeps(
       {
         ...baseFor('kiro'),
         fetchRawQuota: async accountId => ({ kind: 'kiro', accountId, sampledAt: Date.now(), raw: {} }),
+        updateModelMap: async () => {},
         serviceStatus: () => ({ running: false }),
         serviceStart: () => ({ running: true }),
         serviceStop: () => ({ running: false }),
@@ -452,6 +465,7 @@ function createFullAdapterDeps(
     pi: mergeDefined(
       {
         ...baseFor('pi'),
+        modelsView: async () => ({ range: 'auto', models: [] }),
         manageModels: () => ({ ok: true }),
       },
       overrides.pi,
@@ -490,6 +504,140 @@ afterEach(async () => {
     if (dir.startsWith(os.tmpdir()) && path.basename(dir).startsWith('cosyee-')) {
       fs.rmSync(dir, { recursive: true, force: true });
     }
+  }
+});
+
+it('管理 HTTP：文件库、回执、权限、所有路由的参数边界及登录发起者', async () => {
+  const root = createTempDir();
+  tempRoots.push(root);
+  const db = createFileDb(path.join(root, 'accounts.sqlite'));
+  openDbs.push(db);
+  const key = { family: 'claude' as const, id: 'acc1' };
+  const dir = path.join(root, 'account');
+  fs.mkdirSync(dir);
+  db.setNodeBindingCheck(() => 'unreadable');
+  db.write([{ op: 'add', family: 'claude', account: { id: key.id, dir, label: 'test', createdAt: 1 } }]);
+  const driver = createDeferredDriver(), updateLimit = vi.fn(), notify = vi.fn(), purge = vi.fn();
+  const seen: string[] = [];
+  let busy = false, unknown = false;
+  const facade = createAccountFacade({
+    ...createBaseFacadeDeps(db, {
+      updateLimit, purgeAccount: purge, onDelegateDefaultChanged: notify,
+      checkUsage: () => { if (unknown) throw new Error(SYNTH_EMAIL); return { ...makeDefaultUsage(), running: +busy }; },
+      onLoginEvent: e => seen.push(JSON.stringify(loginPush(e))), log: s => seen.push(s),
+    }),
+    adapterDeps: createFullAdapterDeps(root, db, { claude: { beginLogin: driver.beginLogin } }),
+  });
+  activeFacades.push(facade);
+  const handle = createManageRoutes({ facade, beginAccountMutation: () => (res, { value }) => {
+    res.end(JSON.stringify({ value, delta: null, revision: db.revision }));
+  } });
+  const server = createServer((req, res) => { void handle(req, res, new URL(req.url!, 'http://localhost'), 'session'); });
+  await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
+  const addr = server.address();
+  if (!addr || typeof addr === 'string') throw new Error('未监听');
+  const owner = sha('owner'), other = sha('other');
+  const base = `http://127.0.0.1:${addr.port}/api/manage/`;
+  async function call(url: string, body?: object, status = 200, ui = owner, agent = false) {
+    const res = await fetch(base + url, { method: body ? 'POST' : 'GET', body: JSON.stringify(body),
+      headers: { ...(ui && { 'x-cosyee-ui-client': ui }), ...(agent && { 'x-cosyee-agent-token': 'test' }) } });
+    const raw = await res.text();
+    expect(res.status, url).toBe(status);
+    const result = JSON.parse(raw);
+    if (!(ui === owner && status === 200 && result?.flowId)) seen.push(raw);
+    return result;
+  }
+  async function check(url: string, body?: object) {
+    await call(url, body, 403, owner, true);
+    await call(body ? url : url + (url.includes('?') ? '&' : '?') + 'unexpected=1', body && { ...body, unexpected: 1 }, 400);
+    return call(url, body);
+  }
+  const prefix = 'accounts/claude/acc1/';
+  try {
+    expect(await check('capabilities')).toHaveLength(8);
+    await check('accounts?kind=claude'); await call('accounts?kind=invalid', undefined, 400);
+    await call('accounts/claude/missing/removal', undefined, 404);
+    await check('imports?kind=kiro');
+    await call(prefix + 'place', { place: 'vm' }, 400);
+    await check(prefix + 'place', { place: 'host' });
+    await call(prefix + 'place', { place: 'host' }, 409);
+    await check(prefix + 'route', { route: { place: 'host' } });
+    await call(prefix + 'route', { route: { place: 'vm', via: 'direct' } }, 400, '');
+    await check(prefix + 'label', { label: 'new' });
+    await call(prefix + 'label', { label: 'x'.repeat(4096) }, 413);
+    await check(prefix + 'shown', { shown: false });
+    await call(prefix + 'max-runs', { maxRuns: 65 }, 400);
+    expect(await check(prefix + 'max-runs', { maxRuns: 64 })).toMatchObject({ revision: db.revision, delta: null });
+    expect(updateLimit).toHaveBeenCalledWith(key, 64);
+    await check('groups', { op: 'create', family: key.family, name: 'A' });
+    const [{ groupId }] = await check('groups');
+    await check(prefix + 'group', { groupId });
+    await check('groups', { op: 'rename', groupId, family: key.family, name: 'B' });
+    await check('groups', { op: 'delete', groupId, family: key.family });
+    await call('groups', { op: 'delete', groupId, family: key.family }, 404);
+    await check('active', { kind: key.family, accountId: null });
+    busy = true; await call(prefix + 'disabled', { disabled: true }, 409); busy = false;
+    unknown = true; await call(prefix + 'disabled', { disabled: true }, 409); unknown = false;
+    await check(prefix + 'disabled', { disabled: true });
+    const delegate = { group: key.family, accountId: key.id };
+    await call('delegate-default', delegate, 400);
+    await check(prefix + 'disabled', { disabled: false });
+    await call('delegate-default', { ...delegate, group: 'api' }, 404);
+    notify.mockClear(); await check('delegate-default', delegate); expect(notify).toHaveBeenCalledWith('claude');
+    await check('delegate-default', { ...delegate, accountId: null });
+    for (const family of new Set(Object.values(ACCOUNT_KIND_FAMILY))) await check('dedupe', { family });
+    await check(prefix + 'test', {}); await check(prefix + 'models?refresh=1');
+    for (const op of ['test', 'models'] as const) {
+      let pending: AbortSignal | undefined;
+      const waitForAbort = (_id: string, opts?: { signal?: AbortSignal }) => new Promise<never>((_, reject) => {
+        pending = opts?.signal;
+        pending?.addEventListener('abort', () => reject(new Error('aborted')), { once: true });
+      });
+      const spy = op === 'test' ? vi.spyOn(facade, 'test').mockImplementation(waitForAbort)
+        : vi.spyOn(facade, 'models').mockImplementation(waitForAbort);
+      const ac = new AbortController();
+      const request = fetch(base + prefix + op, { signal: ac.signal, method: op === 'test' ? 'POST' : 'GET' }).catch(() => null);
+      await waitFor(() => pending);
+      ac.abort(); await request; await waitFor(() => pending?.aborted);
+      spy.mockRestore();
+    }
+    await check(prefix + 'actions/reset-probe-enabled', { enabled: true });
+    await call(prefix + 'actions/service-stop', {}, 400);
+    await check('model-map?tag=team'); await check('model-map', { tag: 'team', models: { fallback: 'm' } });
+    await check('api-models', { baseUrl: '', apiKey: SYNTH_API_KEY });
+    await call('api-models', { apiKey: 'x'.repeat(1024 * 1024) }, 413);
+    const login = { kind: 'claude', route: { place: 'host' } };
+    await call('logins', login, 400, '');
+    const { flowId } = await check('logins', login);
+    const path = `logins/${flowId}`;
+    await waitFor(() => driver.logins[0]);
+    expect((await check(path)).waiting.url === SYNTH_URL).toBe(true);
+    expect((await check('logins'))[0].mine).toBe(true);
+    expect((await call('logins', undefined, 200, other))[0].mine).toBe(false);
+    expect((await call(path, undefined, 403, other)).code).toBe('login-owned-elsewhere');
+    await call(path + '/code', { code: SYNTH_CODE }, 403, other);
+    await check(path + '/code', { code: SYNTH_CODE });
+    expect(driver.logins[0].submittedCodes).toHaveLength(1);
+    await call(path + '/answer', { promptId: 'old', value: SYNTH_CODE }, 409);
+    // 登录状态机各分支由下方门面用例覆盖，这里隔离 HTTP 分派与字段校验。
+    const view = facade.getLogin(flowId)!;
+    vi.spyOn(facade, 'getLogin').mockReturnValue({ ...view, waiting: { ...view.waiting!, prompt: { id: 'p', kind: 'text', message: '?' } } });
+    for (const method of ['submitLoginAnswer', 'retryLogin', 'confirmInstallVm', 'updateLoginRoute', 'resolveDuplicate'] as const) {
+      vi.spyOn(facade, method).mockResolvedValue(view);
+    }
+    await check(path + '/answer', { promptId: 'p', value: SYNTH_CODE });
+    await check(path + '/install', {}); await check(path + '/retry', {});
+    await check(path + '/route', { route: { place: 'host' } }); await check(path + '/duplicate', { decision: 'discard' });
+    vi.restoreAllMocks();
+    await call(path + '/cancel', { unknown: true }, 400); await call(path + '/cancel', {}, 200, other);
+    expect(driver.logins[0].cancelled).toBe(true);
+    await check(prefix + 'removal'); await check(prefix + 'remove', {});
+    await check(prefix + 'purge', { confirm: 'purge' }); expect(purge).toHaveBeenCalledTimes(1);
+    for (const secret of [SYNTH_URL, SYNTH_EMAIL, SYNTH_CODE, SYNTH_API_KEY, owner, other]) expect(seen.some(s => s.includes(secret))).toBe(false);
+  } finally {
+    vi.restoreAllMocks();
+    server.closeAllConnections();
+    await new Promise<void>(resolve => server.close(() => resolve()));
   }
 });
 
@@ -569,6 +717,16 @@ describe('真实管理器延迟提交', () => {
       await waitFor(() => facade.getLogin(success.flowId)?.status === 'done');
       expect(original.equals(fs.readFileSync(file))).toBe(false);
       expect(onChanged).toHaveBeenCalledTimes(2);
+      const edit = async (patch: { baseUrl?: string; apiKey?: string }) => {
+        const flow = facade.startLogin({ kind: 'api', route: { place: 'host' }, accountId: id, ...patch });
+        await waitFor(() => facade.getLogin(flow.flowId)?.status === 'done');
+        return JSON.parse(fs.readFileSync(file, 'utf8'));
+      };
+      const custom = { baseUrl: 'https://api.example.invalid', apiKey: 'synthetic-custom' };
+      expect(await edit(custom)).toMatchObject(custom);
+      expect(await edit({})).toMatchObject(custom);
+      expect(await edit({ baseUrl: '', apiKey: 'synthetic-official' })).toMatchObject({ baseUrl: '' });
+      expect(() => facade.startLogin({ kind: 'api', route: { place: 'host' }, accountId: 'default' })).toThrow();
     } finally {
       gate.resolve();
       await facade.dispose();
@@ -742,7 +900,7 @@ describe('AccountFacade 能力契约、必填依赖与委托语义（A2/A3/A11/B
     const setLabelSpy = vi.fn((id: string, label: string) => {
       db.write([{ op: 'patch', key: { family: 'claude', id }, patch: { label } }]);
     });
-    const delegateChanged: AccountFamily[] = [];
+    const delegateChanged: string[] = [];
     let isDefaultAcc = true;
 
     const facade = createAccountFacade({
@@ -3948,7 +4106,7 @@ describe('返工 5：独立复核必修项与补测', () => {
         supportsRelogin: true,
         supportsTest: true,
         supportsModels: true,
-        actions: ['reset-probe'],
+        actions: ['reset-probe', 'reset-probe-enabled'],
         loginMethods: [
           { id: 'oauth', places: ['host', 'vm'], fields: [{ name: 'label', type: 'text', required: false }] },
         ],
@@ -3961,7 +4119,7 @@ describe('返工 5：独立复核必修项与补测', () => {
         supportsRelogin: true,
         supportsTest: true,
         supportsModels: true,
-        actions: ['model-map'],
+        actions: ['model-map', 'api-tag'],
         loginMethods: [
           {
             id: 'apiKey',
@@ -3986,7 +4144,7 @@ describe('返工 5：独立复核必修项与补测', () => {
         supportsRelogin: true,
         supportsTest: true,
         supportsModels: true,
-        actions: ['service-status', 'service-start', 'service-stop'],
+        actions: ['model-map', 'service-status', 'service-start', 'service-stop'],
         loginMethods: [
           { id: 'google', places: ['host', 'vm'], fields: [{ name: 'label', type: 'text', required: false }] },
           { id: 'github', places: ['host', 'vm'], fields: [{ name: 'label', type: 'text', required: false }] },
@@ -4028,7 +4186,7 @@ describe('返工 5：独立复核必修项与补测', () => {
         supportsRelogin: true,
         supportsTest: true,
         supportsModels: true,
-        actions: ['reset-probe'],
+        actions: ['reset-probe', 'reset-probe-enabled'],
         loginMethods: [
           {
             id: 'oauth',
@@ -4045,7 +4203,7 @@ describe('返工 5：独立复核必修项与补测', () => {
         supportsRelogin: true,
         supportsTest: true,
         supportsModels: true,
-        actions: ['reset-probe'],
+        actions: ['reset-probe', 'reset-probe-enabled'],
         loginMethods: [
           { id: 'chatgpt', places: ['host'], fields: [{ name: 'label', type: 'text', required: false }] },
           { id: 'deviceAuth', places: ['host'], fields: [{ name: 'label', type: 'text', required: false }] },
@@ -4068,7 +4226,7 @@ describe('返工 5：独立复核必修项与补测', () => {
         supportsRelogin: true,
         supportsTest: true,
         supportsModels: true,
-        actions: ['manage-models'],
+        actions: ['manage-models', 'models-view'],
         loginMethods: [
           {
             id: 'oauth',

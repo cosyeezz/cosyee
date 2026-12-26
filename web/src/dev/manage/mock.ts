@@ -617,6 +617,7 @@ function isTerminal(status: LoginFlowStatus): boolean {
 
 function makeFlowSummary(flow: LoginFlowView): LoginFlowSummary {
   return {
+    mine: true,
     flowId: flow.flowId,
     kind: flow.kind,
     family: flow.family,
@@ -672,7 +673,7 @@ function buildPresetFlow(scene: MockScene): LoginFlowView | null {
         status: 'waiting',
         waiting: {
           authCode: 'optional',
-          url: 'https://auth.example.test/oauth/authorize?session=demo-resume',
+          input: 'code', openIn: null, url: 'https://auth.example.test/oauth/authorize?session=demo-resume',
           progress: '等待浏览器完成授权',
         },
       };
@@ -680,7 +681,7 @@ function buildPresetFlow(scene: MockScene): LoginFlowView | null {
       return {
         ...base,
         status: 'need-vm',
-        waiting: { authCode: 'none', progress: '需要先安装虚拟机才能在该位置独立运行账号。' },
+        waiting: { authCode: 'none', input: 'none', openIn: null, progress: '需要先安装虚拟机才能在该位置独立运行账号。' },
       };
     case 'installing':
       return {
@@ -698,13 +699,13 @@ function buildPresetFlow(scene: MockScene): LoginFlowView | null {
       return {
         ...base,
         status: 'restart',
-        waiting: { authCode: 'none', progress: '虚拟机组件已安装完成，需要重启电脑后继续。' },
+        waiting: { authCode: 'none', input: 'none', openIn: null, progress: '虚拟机组件已安装完成，需要重启电脑后继续。' },
       };
     case 'preparing':
       return {
         ...base,
         status: 'preparing',
-        waiting: { authCode: 'none', progress: '正在启动隔离环境并检查线路连接…' },
+        waiting: { authCode: 'none', input: 'none', openIn: null, progress: '正在启动隔离环境并检查线路连接…' },
       };
     case 'node-down':
       return {
@@ -719,7 +720,7 @@ function buildPresetFlow(scene: MockScene): LoginFlowView | null {
         status: 'waiting',
         waiting: {
           authCode: 'optional',
-          url: 'https://auth.example.test/oauth/authorize?session=demo-waiting',
+          input: 'code', openIn: null, url: 'https://auth.example.test/oauth/authorize?session=demo-waiting',
           progress: '请在浏览器中确认授权',
         },
       };
@@ -732,7 +733,7 @@ function buildPresetFlow(scene: MockScene): LoginFlowView | null {
         status: 'waiting',
         waiting: {
           url: 'https://auth.example.test/device',
-          userCode: 'DEMO-4829',
+          input: 'code', openIn: null, userCode: 'DEMO-4829',
           authCode: 'required',
           progress: '打开授权页输入上方设备码，或把授权码粘贴到下面',
         },
@@ -745,7 +746,7 @@ function buildPresetFlow(scene: MockScene): LoginFlowView | null {
         route: { place: 'host' },
         status: 'waiting',
         waiting: {
-          authCode: 'none',
+          input: 'none', openIn: null, authCode: 'none',
           prompt: {
             id: 'prompt-region',
             kind: 'select',
@@ -790,7 +791,7 @@ function buildPresetFlow(scene: MockScene): LoginFlowView | null {
         status: 'waiting',
         waiting: {
           authCode: 'optional',
-          url: 'https://auth.example.test/relocate/demo-session',
+          input: 'code', openIn: null, url: 'https://auth.example.test/relocate/demo-session',
           progress: '正在目标位置重新登录以完成换位置，原账号暂不变更',
         },
       };
@@ -1048,7 +1049,7 @@ export function createMockManageClient(
           accountId: null,
           status: options.forceStartStatus,
           waiting: options.forceStartStatus === 'waiting'
-            ? { authCode: methodSpec?.authCode ?? 'none', url: `https://auth.example.test/${input.kind}/${flowId}`, progress: '等待浏览器完成授权' }
+            ? { input: 'none', openIn: null, authCode: methodSpec?.authCode ?? 'none', url: `https://auth.example.test/${input.kind}/${flowId}`, progress: '等待浏览器完成授权' }
             : undefined,
           install: options.forceStartStatus === 'installing' ? { percent: 35 } : undefined,
           error: (options.forceStartStatus === 'node-down' || options.forceStartStatus === 'failed' || options.forceStartStatus === 'install-failed')
@@ -1080,7 +1081,7 @@ export function createMockManageClient(
           targetAccountId: input.accountId ?? null,
           accountId: null,
           status: 'need-vm',
-          waiting: { authCode: 'none', progress: '该位置需要先安装虚拟机。' },
+          waiting: { authCode: 'none', input: 'none', openIn: null, progress: '该位置需要先安装虚拟机。' },
           createdAt: now,
           updatedAt: now,
         };
@@ -1146,7 +1147,7 @@ export function createMockManageClient(
         status: 'waiting',
         waiting: {
           url: `https://auth.example.test/login/${flowId}`,
-          userCode: isDevice ? `DEMO-${1000 + seq}` : null,
+          input: 'none', openIn: null, userCode: isDevice ? `DEMO-${1000 + seq}` : null,
           authCode: methodSpec?.authCode ?? 'none',
           method: input.method ?? null,
           progress: isDevice ? '打开授权页输入设备码，或粘贴授权码完成登录' : '请在打开的网页中完成授权',
@@ -1231,7 +1232,7 @@ export function createMockManageClient(
         error: null,
         waiting: {
           authCode: 'none',
-          url: `https://auth.example.test/retry/${flowId}`,
+          input: 'none', openIn: null, url: `https://auth.example.test/retry/${flowId}`,
           progress: '已重新发起登录，请在浏览器中确认',
         },
       })!;
@@ -1253,7 +1254,7 @@ export function createMockManageClient(
         error: null,
         waiting: {
           authCode: 'none',
-          url: `https://auth.example.test/route/${flowId}`,
+          input: 'none', openIn: null, url: `https://auth.example.test/route/${flowId}`,
           progress: '已切换到新线路，请在浏览器中完成授权',
         },
       })!;
@@ -1436,6 +1437,7 @@ export function createMockManageClient(
       let status: LoginFlowStatus = 'waiting';
       let error: string | null = null;
       let waiting: LoginFlowView['waiting'] = {
+        input: 'code', openIn: null,
         authCode: 'optional',
         url: `https://auth.example.test/relocate/${flowId}`,
         progress: '请在目标位置完成登录，完成后原账号将切换到新位置',
@@ -1695,12 +1697,12 @@ export function createMockManageClient(
       }
       if (result === 'restart') {
         vm = { kind: 'wsl2', state: 'missing', needs: 'restart' };
-        return updateFlow(flowId, { status: 'restart', waiting: { authCode: 'none', progress: '安装完成，需要重启电脑后继续。' } });
+        return updateFlow(flowId, { status: 'restart', waiting: { authCode: 'none', input: 'none', openIn: null, progress: '安装完成，需要重启电脑后继续。' } });
       }
       vm = { kind: 'wsl2', state: 'running', version: '1.0.0' };
       return updateFlow(flowId, {
         status: 'waiting',
-        waiting: { authCode: 'optional', url: `https://auth.example.test/vm-ready/${flowId}`, progress: '虚拟机已就绪，请在浏览器完成授权' },
+        waiting: { authCode: 'optional', input: 'code', openIn: null, url: `https://auth.example.test/vm-ready/${flowId}`, progress: '虚拟机已就绪，请在浏览器完成授权' },
       });
     },
 

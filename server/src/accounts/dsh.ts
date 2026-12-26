@@ -1300,7 +1300,7 @@ export class DshAccounts {
   }
 
   /** 一次性连通性测试（disabled 允许，同账号并发去重；测完清理本次会话文件） */
-  testAccount(id: string): Promise<AccountTestResult> {
+  testAccount(id: string, signal?: AbortSignal): Promise<AccountTestResult> {
     const a = this.find(id);
     if (!a) return Promise.reject(new HttpError(404, '账号不存在'));
     const blocked = this.deps.hostBlocked?.(id);
@@ -1324,10 +1324,11 @@ export class DshAccounts {
     const p = (async () => {
       if (!this.isLoggedIn(a)) throw new HttpError(400, '该账号还没有登录');
       const ref: DshAccountRef = { id: a.id, dir: a.dir, label: a.label || this.cache.get(a.id)?.contact || undefined };
-      return this.execTestAccount(binPath, ref);
+      return this.execTestAccount(binPath, ref, signal);
     })()
       .then((res) => {
         if (!this.disposed && this.db.get(key)?.generation === generation) {
+          signal?.throwIfAborted();
           const lastTest = toLastTest(res, this.now());
           this.db.write([{ op: 'observe', key, generation, value: { at: lastTest.at, lastTest } }]);
           this.lastTests.set(id, lastTest);
@@ -1343,7 +1344,7 @@ export class DshAccounts {
     return p;
   }
 
-  private async execTestAccount(binPath: string, ref: DshAccountRef): Promise<AccountTestResult> {
+  private async execTestAccount(binPath: string, ref: DshAccountRef, signal?: AbortSignal): Promise<AccountTestResult> {
     const startMs = this.now();
     if (!this.deps.runTest) {
       return { ok: false, model: '', ms: Math.max(0, this.now() - startMs), error: '账号连通性测试不可用' };
@@ -1352,7 +1353,7 @@ export class DshAccounts {
     const timer = setTimeout(() => ac.abort(), this.testTimeoutMs);
     timer.unref?.();
     try {
-      const res = await this.deps.runTest({ binPath, account: ref, signal: ac.signal });
+      const res = await this.deps.runTest({ binPath, account: ref, signal: signal ? AbortSignal.any([ac.signal, signal]) : ac.signal });
       if (res.sessionId && ref.dir) cleanupDshSessionFile(ref.dir, res.sessionId);
       const { sessionId: _s, ...out } = res;
       if (ac.signal.aborted) {

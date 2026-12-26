@@ -904,7 +904,7 @@ export function piCustomModelsUrl(baseUrl: string): string | null {
   return piCustomModelsEndpoint(baseUrl, 'client_version=1');
 }
 
-async function fetchPiJson(baseUrl: string, endpoint: string | null, apiKey: string, timeoutMs: number): Promise<unknown> {
+async function fetchPiJson(baseUrl: string, endpoint: string | null, apiKey: string, timeoutMs: number, signal?: AbortSignal): Promise<unknown> {
   if (!endpoint) throw new PiModelsFetchError('invalid', undefined, '接口地址不合法');
   const baseOrigin = new URL(normalizeBaseUrl(baseUrl)!).origin;
   const ac = new AbortController();
@@ -916,7 +916,7 @@ async function fetchPiJson(baseUrl: string, endpoint: string | null, apiKey: str
       headers: { authorization: `Bearer ${apiKey}`, accept: 'application/json' },
       credentials: 'omit',
       redirect: 'error',
-      signal: ac.signal,
+      signal: signal ? AbortSignal.any([signal, ac.signal]) : ac.signal,
     });
     if ((res as { redirected?: boolean }).redirected === true) throw new PiModelsFetchError('network', undefined, '接口返回了重定向');
     if (typeof res.url === 'string' && res.url) {
@@ -946,8 +946,8 @@ async function fetchPiJson(baseUrl: string, endpoint: string | null, apiKey: str
  * 安全读取普通 /models 全量模型列表：
  * 不跟随重定向、只向同源发 Key、限制超时/大小；兼容 {data:[{id}]} / {models:[...]}。
  */
-export async function fetchPiModelsList(baseUrl: string, apiKey: string, timeoutMs = PI_FETCH_TIMEOUT_MS): Promise<string[]> {
-  const body = await fetchPiJson(baseUrl, piCustomModelsListUrl(baseUrl), apiKey, timeoutMs);
+export async function fetchPiModelsList(baseUrl: string, apiKey: string, timeoutMs = PI_FETCH_TIMEOUT_MS, signal?: AbortSignal): Promise<string[]> {
+  const body = await fetchPiJson(baseUrl, piCustomModelsListUrl(baseUrl), apiKey, timeoutMs, signal);
   return parsePiModelsListResponse(body);
 }
 
@@ -1056,8 +1056,8 @@ function managementError(error: unknown, fallback: string): PiModelManagementErr
   return new PiModelManagementError(fallback);
 }
 
-async function upstreamIds(acc: CustomAuth): Promise<string[]> {
-  const ids = await fetchPiModelsList(acc.baseUrl, acc.apiKey);
+async function upstreamIds(acc: CustomAuth, signal?: AbortSignal): Promise<string[]> {
+  const ids = await fetchPiModelsList(acc.baseUrl, acc.apiKey, PI_FETCH_TIMEOUT_MS, signal);
   if (!ids.length) throw new PiModelManagementError('自定义接口未返回有效模型');
   return ids;
 }
@@ -1069,7 +1069,7 @@ function customRange(dir: string, acc: CustomAuth): PiCustomRange {
 
 export async function managePiCustomModels(
   dir: string,
-  request: { action: 'read' | 'preview' | 'save'; range?: PiCustomRange; models?: string[] },
+  request: { action: 'read' | 'preview' | 'save'; range?: PiCustomRange; models?: string[]; signal?: AbortSignal },
   root?: string,
 ): Promise<{ range: PiCustomRange; models: string[] }> {
   try {
@@ -1078,7 +1078,7 @@ export async function managePiCustomModels(
     if (!acc) throw new PiModelManagementError('仅支持已配置凭据和模型的自定义接口');
     if (request.action === 'read') return { range: customRange(resolved, acc), models: acc.view.modelIds };
     if (request.action === 'preview') {
-      const models = await upstreamIds(acc);
+      const models = await upstreamIds(acc, request.signal);
       plainPiAccountDir(resolved, root);
       requireCurrent(resolved, acc);
       return { range: 'auto', models };

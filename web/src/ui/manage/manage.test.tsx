@@ -605,7 +605,7 @@ describe('返工 1：并发竞态、节点优先与额度色阶', () => {
     await act(async () => {
       const flow = await client.pushFlowUpdate('flow-1', {
         status: 'waiting',
-        waiting: { authCode: 'none', url: 'https://auth.example.test/bg', progress: '后台等待授权' },
+        waiting: { authCode: 'none', url: 'https://auth.example.test/bg', input: 'none', openIn: null, progress: '后台等待授权' },
       });
       pendingStart.resolve(flow ?? {
         flowId: 'flow-bg',
@@ -616,7 +616,7 @@ describe('返工 1：并发竞态、节点优先与额度色阶', () => {
         targetAccountId: null,
         accountId: null,
         status: 'waiting',
-        waiting: { authCode: 'none', url: 'https://auth.example.test/bg', progress: '后台等待授权' },
+        waiting: { authCode: 'none', url: 'https://auth.example.test/bg', input: 'none', openIn: null, progress: '后台等待授权' },
         createdAt: Date.now(),
         updatedAt: Date.now(),
       });
@@ -1052,7 +1052,7 @@ describe('返工 2：失败恢复、并发保护与字段边界', () => {
         targetAccountId: 'acc-claude-relogin',
         accountId: null,
         status: 'waiting',
-        waiting: { authCode: 'none', progress: '不应抢占窗口的旧重登' },
+        waiting: { authCode: 'none', input: 'none', openIn: null, progress: '不应抢占窗口的旧重登' },
         createdAt: 1,
         updatedAt: 1,
       });
@@ -1252,10 +1252,10 @@ describe('返工 2：失败恢复、并发保护与字段边界', () => {
         accountId: null,
         status: 'waiting',
         waiting: mode === 'false'
-          ? { progress: '仅浏览器完成', url: 'https://auth.example.test/no-code', authCode: 'none' }
+          ? { input: 'none', openIn: null, progress: '仅浏览器完成', url: 'https://auth.example.test/no-code', authCode: 'none' }
           : {
             progress: '请输入回调授权码',
-            authCode: 'required',
+            input: 'code', openIn: null, authCode: 'required',
             prompt: { id: 'p-code', kind: 'code', message: '粘贴回调里的授权码' },
           },
         createdAt: 1,
@@ -1360,7 +1360,7 @@ describe('慢请求与刷新穿插', () => {
     const cur = (await base.getLogin(base.initialFlowId!))!;
     const ask = (prompt: NonNullable<NonNullable<LoginFlowView['waiting']>['prompt']>): LoginFlowView => ({
       ...cur, status: 'waiting', error: null, warning: null,
-      waiting: { url: `https://example.test/?s=${secret}`, userCode: secret, authCode: 'none', prompt },
+      waiting: { url: `https://example.test/?s=${secret}`, userCode: secret, input: 'none', openIn: null, authCode: 'none', prompt },
     });
     const select = ask({
       id: 'q1', kind: 'select', message: `请选择 ${secret}`,
@@ -1479,7 +1479,7 @@ describe('返工 3：窗口与流程归属、脱敏、能力约束、列表失�
       targetAccountId: 'acc-claude-relogin',
       accountId: null,
       status: 'waiting',
-      waiting: { authCode: 'none', progress: 'LATE_RELOGIN_PROGRESS', url: 'https://auth.example.test/late' },
+      waiting: { authCode: 'none', input: 'none', openIn: null, progress: 'LATE_RELOGIN_PROGRESS', url: 'https://auth.example.test/late' },
       createdAt: 1,
       updatedAt: 1,
     };
@@ -1497,7 +1497,7 @@ describe('返工 3：窗口与流程归属、脱敏、能力约束、列表失�
         accountId: f.accountId,
         status: f.status,
         hasWaitingPrompt: false,
-        hasDuplicate: false,
+        hasDuplicate: false, mine: true,
         createdAt: f.createdAt,
         updatedAt: f.updatedAt,
       })),
@@ -1558,7 +1558,7 @@ describe('返工 3：窗口与流程归属、脱敏、能力约束、列表失�
     const pOk = deferred<LoginFlowView>();
     const latestServerView: LoginFlowView = {
       ...(await codeClient2.getLogin(codeFlowId2))!,
-      waiting: { progress: 'SERVER_LATEST_PROGRESS', authCode: 'required' },
+      waiting: { input: 'code', openIn: null, progress: 'SERVER_LATEST_PROGRESS', authCode: 'required' },
     };
     let reads = 0;
     codeClient2.getLogin = async () => {
@@ -1579,7 +1579,7 @@ describe('返工 3：窗口与流程归属、脱敏、能力约束、列表失�
     await act(async () => {
       pOk.resolve({
         ...latestServerView,
-        waiting: { progress: 'STALE_OP_RESULT', authCode: 'required' },
+        waiting: { input: 'code', openIn: null, progress: 'STALE_OP_RESULT', authCode: 'required' },
       });
     });
     await flush(6);
@@ -1623,7 +1623,7 @@ describe('返工 3：窗口与流程归属、脱敏、能力约束、列表失�
           targetAccountId: fromDraft ? null : 'acc-claude-relogin',
           accountId: null,
           status: 'waiting',
-          waiting: { authCode: 'none', progress: '等待中' },
+          waiting: { input: 'none', openIn: null, authCode: 'none', progress: '等待中' },
           createdAt: 1,
           updatedAt: 1,
         });
