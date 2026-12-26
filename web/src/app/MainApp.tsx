@@ -78,7 +78,7 @@ import { isHiddenTurn } from '../ui/flow/format';
 import { scrollBehavior } from '../ui/flow/motion';
 import { ConversationView } from '../ui/flow/ConversationView';
 import type { DeliveryAction } from '../ui/flow/StopNotice';
-import { MANAGE_OPEN_EVENT, openManage, type ManageTarget } from '../ui/manage/open';
+import { openManage, useManageRequest } from '../ui/manage/open';
 import { PLACEMENT_OPEN_EVENT } from '../ui/setup/open';
 import type { SelectionSource } from '../ui/flow/SelectionToolbar';
 import { useTranslations } from '../ui/flow/translate/useTranslations';
@@ -157,7 +157,7 @@ import { TransferNotice } from '../ui/transfer/TransferNotice';
 import { MailNotice } from '../ui/mail/MailNotice';
 import { usePanelWindowChannel } from '../ui/popout/usePanelWindowChannel';
 import { VaultHost } from '../ui/vault/VaultHost';
-import { ACCOUNT_AUTH_EVENT, listenAccountAuthChannel, startAccountAuth } from '../ui/sidebar/authProfile';
+import { ACCOUNT_AUTH_EVENT, finishProfileBinding, listenAccountAuthChannel, startAccountAuth } from '../ui/sidebar/authProfile';
 import { useEvolveFeed } from '../ui/evolve/useEvolveFeed';
 import { BootSkeleton, ContextSkeleton } from './BootSkeleton';
 import { draftDir, runStartInNewSession } from './startInNewSession';
@@ -816,6 +816,7 @@ export function MainApp() {
   vaultOpenRef.current = vaultOpen;
   useEffect(() => socket.on(m => {
     if (m.t === 'vault.lock' && m.state === 'locked') clearVaultUnlock();
+    if (m.t === 'accounts.login') finishProfileBinding(m.event);
   }), []);
 
   const openHub = useCallback(async (request: HubRequest) => {
@@ -1766,16 +1767,8 @@ export function MainApp() {
   const openEvolve = useCallback((target: string | null = null, tab?: import('../ui/evolve/model').EvolveTab) => {
     setEvolveOpen((prev) => ({ target, tab, nonce: (prev?.nonce ?? 0) + 1 }));
   }, []);
-  const [manage, setManage] = useState<{ target: ManageTarget; seq: number } | null>(null);
+  const [manage, closeManage] = useManageRequest();
   const openNetwork = useCallback(() => openManage({ initialTab: 'vm' }), []);
-  useEffect(() => {
-    const open = (e: Event) => {
-      const target = (e as CustomEvent<ManageTarget>).detail;
-      setManage(prev => ({ target, seq: (prev?.seq ?? 0) + 1 }));
-    };
-    window.addEventListener(MANAGE_OPEN_EVENT, open);
-    return () => window.removeEventListener(MANAGE_OPEN_EVENT, open);
-  }, []);
   // 引擎打不开时的「查看运行位置」：露出右侧栏，再由「运行设置」小节自己展开并滚到位
   const [placementLocate, setPlacementLocate] = useState(false);
   const placementLocated = useCallback(() => setPlacementLocate(false), []);
@@ -4409,7 +4402,6 @@ export function MainApp() {
             deleted={deleted}
             currentSessionId={sel?.id ?? null}
             account={account}
-            remote={boot?.remote ?? false}
             collabDir={collabDir}
             evolveFocusId={evolveFocusId}
             onNewSession={onSidebarNewSession}
@@ -4624,7 +4616,7 @@ export function MainApp() {
       )}
       {manage && (
         <Suspense fallback={null}>
-          <ManagePanel key={manage.seq} {...manage.target} onClose={() => setManage(null)} />
+          <ManagePanel key={manage.seq} {...manage.target} onClose={closeManage} />
         </Suspense>
       )}
       {serverAnchor && (

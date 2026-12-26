@@ -1,10 +1,12 @@
 // @vitest-environment jsdom
+import { accountTarget, openManage } from '../manage/open';
+import { MenuWithHost } from './ManageHost.testUtils';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { act, StrictMode } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import type { AccountDelta, AccountEntry, AccountList, AccountLogin, AgyAccountEntry, AgyAccountList, KiroLoginStatus, SessionSummary } from '@cosyee/shared';
 import type { AccountsFocus } from '../setup/open';
-import { AccountMenu, accountPage, agySubtitle, agyTitle, apiMapNote, entrySubtitle, entryTitle, planChip } from './AccountMenu';
+import { accountPage, agySubtitle, agyTitle, apiMapNote, entrySubtitle, entryTitle, planChip } from './AccountMenu';
 import { SessionRow } from './SessionRow';
 import * as motion from '../motion/reduced';
 
@@ -13,7 +15,9 @@ import { accountStore, useAppAccountSnapshot } from '../../core/accounts';
 import { fixtureDelta, menuFetch } from './accountMenuFixture';
 import { formatAbsoluteTime } from './formatTime';
 
-vi.mock('../../core/manageClient', async () => ({ createManageClient: (await import('../../dev/manage/mock')).createMockManageClient }));
+import { createMockManageClient } from '../../dev/manage/mock';
+let deepClient: ReturnType<typeof createMockManageClient> | undefined;
+vi.mock('../../core/manageClient', () => ({ createManageClient: () => deepClient ?? createMockManageClient() }));
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -75,7 +79,7 @@ function holdRefresh(id: string) {
 }
 
 const openMenu = async () => {
-  mount(<AccountMenu account={{ name: 'cosyeey', plan: 'Pro' }} />);
+  mount(<MenuWithHost account={{ name: 'cosyeey', plan: 'Pro' }} />);
   click(document.querySelector('[aria-label="账户菜单"]')!);
   await flush();
 };
@@ -194,7 +198,7 @@ describe('AccountMenu 弹层', () => {
       'POST /api/accounts/refresh': () => ({ status: 500, body: { error: 'private-origin/path' } }),
       'GET /api/agy-accounts': () => ({ body: { installed: true, list: [], login: null } }),
     };
-    const el = (version: number) => <AccountMenu account={{ name: 'cosyeey', plan: 'Pro' }} version={version} />;
+    const el = (version: number) => <MenuWithHost account={{ name: 'cosyeey', plan: 'Pro' }} version={version} />;
     mount(el(0));
     click(document.querySelector('[aria-label="账户菜单"]')!);
     await flush();
@@ -306,7 +310,7 @@ describe('AccountMenu 弹层', () => {
       ] } }),
       'GET /api/usage?account=a1': () => ({ status: 500, body: { error: 'x' } }),
     };
-    mount(<AccountMenu account={{ name: 'cosyeey', plan: 'Pro' }} />);
+    mount(<MenuWithHost account={{ name: 'cosyeey', plan: 'Pro' }} />);
     click(document.querySelector('[aria-label="账户菜单"]')!);
     // 额度请求还没返回前显示骨架
     expect(document.querySelectorAll('[data-testid="quota-skeleton"]').length).toBeLessThanOrEqual(2);
@@ -418,13 +422,14 @@ describe('统一管理入口', () => {
           kiro: { method: 'builderId', proxy: 'stopped', error: null, credential: 'unknown' } } as Partial<AccountEntry>),
       ]) }),
     };
-    const el = (focus: AccountsFocus | null, seq = 0) => <AccountMenu account={{ name: 'cosyeey', plan: 'Pro' }} focusRequest={focus && { focus, seq }} />;
+    const el = () => <MenuWithHost account={{ name: 'cosyeey', plan: 'Pro' }} />;
     const shown = () => manager()?.querySelector('section.cz-am-main')?.getAttribute('aria-label');
     const located = () => [...document.querySelectorAll<HTMLElement>('[data-row]:has(.cz-mg-route)')].map((r) => r.dataset.row);
-    mount(el(null));
+    mount(el());
     expect(manager()).toBeNull();
     for (const [i, [type, accountId, title]] of ([['claude', 'acc-api-1', 'API'], ['kirocli', 'acc-kiro-1', 'Kiro'], ['claude', 'default', 'Claude 订阅']] as const).entries()) {
-      act(() => root!.render(el({ type, accountId }, i + 1)));
+      act(() => openManage(accountTarget({ type, accountId })));
+      expect(document.querySelectorAll('[role=dialog].cz-am')).toHaveLength(1);
       await flush();
       expect(shown()).toBe(title);
       expect(located()).toEqual([accountId]);
@@ -454,7 +459,8 @@ describe('统一管理入口', () => {
         'POST /api/components/codex/update': () => ({ status, body: status === 200 ? now : { error: '仅限本机' } }),
         'GET /api/components': () => ({ body: { list: [now] } }),
       };
-      mount(<AccountMenu account={{ name: 'cosyeey', plan: 'Pro' }} focusRequest={{ focus: { type: 'codex', install: true }, seq: 1 }} />);
+      mount(<MenuWithHost account={{ name: 'cosyeey', plan: 'Pro' }} />);
+      act(() => openManage(accountTarget({ type: 'codex', install: true })));
       await flush();
       const box = () => manager()!.querySelector<HTMLElement>('.cz-am-install')!;
       const go = async () => { click(box().querySelector('button')!); await flush(); };
@@ -611,12 +617,13 @@ describe('Antigravity 多账号', () => {
 });
 
 describe('深链 ?add=kiro', () => {
-  const kiroStatus = (login: AccountLogin | null = null): KiroLoginStatus => login ? { login } : {
-    enabled: true, installed: true, job: null,
-    imports: { kiroIde: true, kiroCli: true }, login: null,
-  };
-  const kiroRequests = () => calls.filter(c => /^\/api\/(kiro|components|accounts\/current-login)/.test(c.url))
-    .map(c => `${c.method} ${c.url}`);
+  beforeEach(() => {
+    deepClient = createMockManageClient();
+    vi.spyOn(deepClient, 'listLogins');
+  });
+  afterEach(() => { deepClient = undefined; });
+  const kiroRequests = () => calls.filter(c => /^\/api\/(kiro|components)/.test(c.url));
+  const loginDialog = '[role="dialog"].cz-mg-login';
 
   const savedUrl = `${window.location.pathname}${window.location.search}${window.location.hash}`;
   const savedState: unknown = window.history.state;
@@ -627,59 +634,58 @@ describe('深链 ?add=kiro', () => {
 
   it('带 ?add=kiro 时弹出 Kiro 对话框、不打开菜单，且只删除 add 参数并保留其它参数、hash 和 history.state', async () => {
     routes = {
-      'GET /api/kiro?loginOnly=1': () => ({ body: kiroStatus() }),
       'GET /api/accounts': () => ({ body: list([entry({})]) }),
     };
     window.history.replaceState({ keep: 1 }, '', '/?foo=1&add=kiro&bar=2#sec');
-    mount(<AccountMenu account={{ name: 'cosyeey', plan: 'Pro' }} />);
+    mount(<MenuWithHost account={{ name: 'cosyeey', plan: 'Pro' }} />);
     await flush();
 
-    const dlgs = document.querySelectorAll('[role="dialog"]');
+    const dlgs = document.querySelectorAll(loginDialog);
     expect(dlgs.length).toBe(1);
     expect(dlgs[0].textContent).toContain('AWS Builder ID');
     expect(document.querySelector('.cz-sidebar__menu')).toBeNull();
     expect(window.location.search).toBe('?foo=1&bar=2');
     expect(window.location.hash).toBe('#sec');
     expect(window.history.state).toEqual({ keep: 1 });
-    expect(kiroRequests()).toEqual(['GET /api/kiro?loginOnly=1']);
+    expect(kiroRequests()).toEqual([]);
+    expect(deepClient!.listLogins).toHaveBeenCalledTimes(1);
   });
 
   it('StrictMode 下带 ?add=kiro 只弹出一个对话框且参数被清', async () => {
     routes = {
-      'GET /api/kiro?loginOnly=1': () => ({ body: kiroStatus() }),
       'GET /api/accounts': () => ({ body: list([entry({})]) }),
     };
     window.history.replaceState(null, '', '/?add=kiro');
     mount(
       <StrictMode>
-        <AccountMenu account={{ name: 'cosyeey', plan: 'Pro' }} />
+        <MenuWithHost account={{ name: 'cosyeey', plan: 'Pro' }} />
       </StrictMode>,
     );
     await flush();
 
-    const dlgs = document.querySelectorAll('[role="dialog"]');
+    const dlgs = document.querySelectorAll(loginDialog);
     expect(dlgs.length).toBe(1);
     expect(dlgs[0].textContent).toContain('AWS Builder ID');
-    expect(kiroRequests()).toEqual(['GET /api/kiro?loginOnly=1']);
+    expect(kiroRequests()).toEqual([]);
+    expect(deepClient!.listLogins).toHaveBeenCalledTimes(1);
     expect(window.location.search).toBe('');
   });
 
   it('无参数或 add 为其它值时不弹对话框，也不修改 URL', async () => {
     routes = {
-      'GET /api/kiro?loginOnly=1': () => ({ body: kiroStatus() }),
       'GET /api/accounts': () => ({ body: list([entry({})]) }),
     };
     window.history.replaceState(null, '', '/');
-    mount(<AccountMenu account={{ name: 'cosyeey', plan: 'Pro' }} />);
+    mount(<MenuWithHost account={{ name: 'cosyeey', plan: 'Pro' }} />);
     await flush();
-    expect(document.querySelector('[role="dialog"]')).toBeNull();
+    expect(document.querySelector(loginDialog)).toBeNull();
     expect(window.location.search).toBe('');
 
     act(() => root?.unmount());
     window.history.replaceState({ stay: true }, '', '/?add=claude&foo=1#h');
-    mount(<AccountMenu account={{ name: 'cosyeey', plan: 'Pro' }} />);
+    mount(<MenuWithHost account={{ name: 'cosyeey', plan: 'Pro' }} />);
     await flush();
-    expect(document.querySelector('[role="dialog"]')).toBeNull();
+    expect(document.querySelector(loginDialog)).toBeNull();
     expect(window.location.search).toBe('?add=claude&foo=1');
     expect(window.location.hash).toBe('#h');
     expect(window.history.state).toEqual({ stay: true });
@@ -688,62 +694,53 @@ describe('深链 ?add=kiro', () => {
 
   it('关闭对话框后重新渲染或重新挂载不再弹出', async () => {
     routes = {
-      'GET /api/kiro?loginOnly=1': () => ({ body: kiroStatus() }),
       'GET /api/accounts': () => ({ body: list([entry({})]) }),
     };
     window.history.replaceState(null, '', '/?add=kiro');
-    mount(<AccountMenu account={{ name: 'cosyeey', plan: 'Pro' }} version={0} />);
+    mount(<MenuWithHost account={{ name: 'cosyeey', plan: 'Pro' }} version={0} />);
     await flush();
-    expect(document.querySelector('[role="dialog"]')).not.toBeNull();
+    expect(document.querySelector(loginDialog)).not.toBeNull();
 
     click([...document.querySelectorAll('[role="dialog"] button')].find((b) => b.textContent === '取消')!);
     await flush();
-    expect(document.querySelector('[role="dialog"]')).toBeNull();
+    expect(document.querySelector(loginDialog)).toBeNull();
 
     // 重新渲染不再弹
-    act(() => root!.render(<AccountMenu account={{ name: 'cosyeey', plan: 'Pro' }} version={1} />));
+    act(() => root!.render(<MenuWithHost account={{ name: 'cosyeey', plan: 'Pro' }} version={1} />));
     await flush();
-    expect(document.querySelector('[role="dialog"]')).toBeNull();
+    expect(document.querySelector(loginDialog)).toBeNull();
 
     // 卸载后再挂载也不再弹
     act(() => root?.unmount());
-    mount(<AccountMenu account={{ name: 'cosyeey', plan: 'Pro' }} version={2} />);
+    mount(<MenuWithHost account={{ name: 'cosyeey', plan: 'Pro' }} version={2} />);
     await flush();
-    expect(document.querySelector('[role="dialog"]')).toBeNull();
-    expect(kiroRequests()).toEqual(['GET /api/kiro?loginOnly=1']);
+    expect(document.querySelector(loginDialog)).toBeNull();
+    expect(kiroRequests()).toEqual([]);
+    expect(deepClient!.listLogins).toHaveBeenCalledTimes(2);
   });
 
   it('服务端已有进行中的 Kiro 登录时，带 ?add=kiro 弹出后自动续接该登录', async () => {
     vi.useFakeTimers();
-    const ongoing: AccountLogin = {
-      loginId: 'L-kiro-1',
-      status: 'waiting',
-      userCode: 'ABCD-1234',
-      url: 'https://view.awsapps.com/start/#/device',
-      accountId: null,
-      error: null,
-    };
-    routes = {
-      'GET /api/kiro?loginOnly=1': () => ({ body: kiroStatus(ongoing) }),
-      'GET /api/kiro/login/L-kiro-1': () => ({ body: ongoing }),
-      'GET /api/accounts': () => ({ body: list([entry({})]) }),
-    };
+    const ongoing = await deepClient!.startLogin({ kind: 'kiro', route: { place: 'host' }, method: 'github' });
+    deepClient!.pushFlowUpdate(ongoing.flowId, { waiting: { ...ongoing.waiting!, url: 'https://view.awsapps.com/start/#/device', userCode: 'ABCD-1234' } });
+    const read = vi.spyOn(deepClient!, 'getLogin');
     try {
       window.history.replaceState(null, '', '/?add=kiro');
-      mount(<AccountMenu account={{ name: 'cosyeey', plan: 'Pro' }} />);
+      mount(<MenuWithHost account={{ name: 'cosyeey', plan: 'Pro' }} />);
       await flush();
 
-      const dlg = document.querySelector('[role="dialog"]')!;
+      const dlg = document.querySelector(loginDialog)!;
       expect(dlg).not.toBeNull();
       expect(dlg.textContent).toContain('ABCD-1234');
       expect(dlg.querySelector('a')?.getAttribute('href')).toBe('https://view.awsapps.com/start/#/device');
       expect(dlg.querySelector('[role="radiogroup"][aria-label="登录方式"]')).toBeNull();
       expect(dlg.querySelector('[aria-label="Kiro 登录方式"]')).toBeNull();
       expect(window.location.search).toBe('');
-      expect(kiroRequests()).toEqual(['GET /api/kiro?loginOnly=1']);
+      expect(kiroRequests()).toEqual([]);
+    expect(deepClient!.listLogins).toHaveBeenCalledTimes(2);
       await act(async () => { vi.advanceTimersByTime(1000); });
       await flush();
-      expect(kiroRequests()).toEqual(['GET /api/kiro?loginOnly=1', 'GET /api/kiro/login/L-kiro-1']);
+      expect(read.mock.calls).toEqual([[ongoing.flowId], [ongoing.flowId]]);
     } finally {
       vi.useRealTimers();
     }
@@ -1074,7 +1071,7 @@ describe('账号弹层分组与边界', () => {
   it('菜单保持打开时清空身份不重读；下一次 bootstrap 只首读一次', async () => {
     function Bootstrap({ home }: { home?: string }) {
       useAppAccountSnapshot(home);
-      return <AccountMenu account={{ name: '合成账号', plan: 'Pro' }} />;
+      return <MenuWithHost account={{ name: '合成账号', plan: 'Pro' }} />;
     }
     routes = { 'GET /api/accounts': () => ({ body: list([entry({ name: '旧账号' })]) }) };
     mount(<Bootstrap home="first" />);
@@ -1107,13 +1104,13 @@ describe('账号弹层分组与边界', () => {
       'GET /api/accounts': () => ({ body: list([entry({})]) }),
     };
 
-    mount(<AccountMenu account={{ name: 'cosyeey', plan: 'Pro' }} version={0} />);
+    mount(<MenuWithHost account={{ name: 'cosyeey', plan: 'Pro' }} version={0} />);
     click(document.querySelector('[aria-label="账户菜单"]')!);
     await flush();
     expect(menu()!.textContent).toContain('无法读取账号');
     expect(menu()!.textContent).not.toContain('临时网络故障');
     delete routes['GET /api/accounts/snapshot'];
-    act(() => root!.render(<AccountMenu account={{ name: 'cosyeey', plan: 'Pro' }} version={1} />));
+    act(() => root!.render(<MenuWithHost account={{ name: 'cosyeey', plan: 'Pro' }} version={1} />));
     await flush();
     expect(calls.map(c => c.url)).toEqual(['/api/vault/status', '/api/accounts/snapshot']);
     click(btnIn(menu(), '重试')!);
@@ -1162,4 +1159,9 @@ describe('账号停用', () => {
     expect(picks().map(rowName)).toEqual(['cosyeey', 'Carol']);
     expect(agyRows().map(rowName)).toEqual(['a@example.com']);
   });
+});
+
+it('侧栏入口不静态引入管理弹窗', async () => {
+  const sources = await Promise.all([import('./Sidebar.tsx?raw'), import('./AccountMenu.tsx?raw')]);
+  for (const source of sources) expect(source.default).not.toMatch(/from ['"][^'"]*manage\/(ManagePanel|ManageDialog)['"]/);
 });

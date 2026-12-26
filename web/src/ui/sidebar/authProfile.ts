@@ -1,10 +1,9 @@
 // AI 账号官方授权使用的浏览器身份（profile）状态、事件总线与绑定记忆。
 // - startAccountAuth(profile, kind)：从保险箱条目发起授权（默认 codex），优先在当前窗口派发；无接收方时（如独立隐私窗口）经 BroadcastChannel 转给主窗口。
-// - AuthProfileProvider / useAuthProfile()：由 AccountMenu 包住当前账号弹窗，供 7 个弹窗共用的 LoginLinkActions 读取/切换/记录实际打开内置浏览器授权的身份。
+// - AuthProfileProvider / useAuthProfile()：由统一管理页包住当前登录流程，供 LoginLinkActions 读取/切换/记录实际打开内置浏览器授权的身份。
 // - 绑定记忆（localStorage 键 cz-account-auth-profiles）：仅在点击内置浏览器授权（opened）且官方登录成功（onDone）后按 `${family}:${accountId}` 记住，取消或失败不记忆；重新登录时按该绑定预选。
 import { createContext, useCallback, useContext, useState } from 'react';
-import type { AccountFamily } from '@cosyee/shared';
-import type { AddDialogKind } from './AccountManager';
+import type { AccountFamily, LoginFlowEvent } from '@cosyee/shared';
 
 export const ACCOUNT_AUTH_EVENT = 'cosyee:account-auth';
 export const ACCOUNT_AUTH_CHANNEL = 'cosyee-account-auth';
@@ -52,7 +51,7 @@ export function useAuthProfile(): AuthProfileState {
 }
 
 /** 弹窗类型对应的账号家族（Claude 订阅 / API / Kiro 共用 claude 列表） */
-export function authProfileFamily(kind: AddDialogKind): AccountFamily {
+export function authProfileFamily(kind: AccountAuthKind | 'api'): AccountFamily {
   if (kind === 'login' || kind === 'api' || kind === 'kiro') return 'claude';
   return kind;
 }
@@ -146,6 +145,26 @@ export function saveAccountAuthProfile(family: AccountFamily, accountId: string,
   const map = readBindings();
   map[bindingKey(family, id)] = clean;
   writeBindings(map);
+}
+
+// 登录可在关窗后完成；只暂存实际打开过的流程，不把地址、身份候选或未完成绑定写入存储。
+const openedProfiles = new Map<string, string>();
+export function markProfileOpened(flowId: string, profile: string) {
+  openedProfiles.set(flowId, profile);
+  if (openedProfiles.size > 64) openedProfiles.delete(openedProfiles.keys().next().value!);
+}
+
+export function discardProfileBinding(flowId: string) {
+  openedProfiles.delete(flowId);
+}
+
+export function finishProfileBinding(flow: Pick<LoginFlowEvent, 'flowId' | 'status' | 'family' | 'accountId' | 'route'>) {
+  const profile = openedProfiles.get(flow.flowId);
+  if (!profile || (flow.status !== 'done' && flow.status !== 'failed')) return;
+  openedProfiles.delete(flow.flowId);
+  if (flow.status === 'done' && flow.accountId && flow.route.place === 'host') {
+    saveAccountAuthProfile(flow.family, flow.accountId, profile);
+  }
 }
 
 export function clearAccountAuthProfile(family: AccountFamily, accountId: string): void {

@@ -7,19 +7,9 @@ import { Icon } from '../icons/Icon';
 import { Button, IconButton } from '../kit';
 import './accountDialogParts.css';
 
-/** 复制后对勾保持多久（ms） */
 const COPIED_MS = 1500;
 
-/** 虚拟机账号返回本服务的地址，真正的登录页只在它指定的虚拟机浏览器身份里打开；普通登录链接返回 null */
-export function vmLoginProfile(url: string): string | null {
-  try {
-    const { pathname, searchParams } = new URL(url);
-    return /^\/api\/accounts\/login\/[a-z0-9]{1,32}\/open$/.test(pathname) ? searchParams.get('profile') : null;
-  } catch { return null; }
-}
-
-export function LoginLinkActions({ url }: { url: string }) {
-  const profile = vmLoginProfile(url);
+export function LoginLinkActions({ url, profile }: { url: string; profile?: string | null }) {
   return profile ? <VmLoginLink url={url} profile={profile} /> : <WebLoginLink url={url} />;
 }
 

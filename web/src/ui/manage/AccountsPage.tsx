@@ -16,8 +16,8 @@ import { BrandIcon } from '../icons/BrandIcon';
 import { Icon } from '../icons/Icon';
 import { Button } from '../kit';
 import { CliInstall, CLI_OF } from './CliInstall';
-import { KiroEngines } from '../sidebar/AccountManager';
-import { AccountRow, type RemovalCheck, type RowMenuItem, type RowSummary } from '../sidebar/AccountManagerRow';
+import { KiroEngines } from './KiroEngines';
+import { AccountRow, RenameField, type RemovalCheck, type RowMenuItem, type RowSummary } from '../sidebar/AccountManagerRow';
 import { UsageOverview, type UsageOverviewTarget } from '../ledger/UsageOverview';
 import { AccountTools } from './AccountTools';
 import { QuotaLines, tightestWindow, windowTone, remainingOf, type QuotaWindow } from '../sidebar/AccountQuota';
@@ -201,6 +201,8 @@ export function AccountsPage({
   onRunAction,
   onAddNode,
 }: AccountsPageProps) {
+  const [renaming, setRenaming] = useState<string>();
+  useEffect(() => setRenaming(undefined), [kind]);
   const [closed, setClosed] = useState<ReadonlySet<string>>(new Set());
   const [usage, setUsage] = useState<UsageOverviewTarget | 'all' | null>(null);
   const [tools, setTools] = useState<ManagedAccountView | 'groups' | null>(null);
@@ -325,6 +327,7 @@ export function AccountsPage({
       if (kind === 'kiro' && meta?.row && 'kiro' in meta.row && meta.row.kiro?.kirocli) delegates.push('kirocli');
     }
     const menu: RowMenuItem[] = [
+      { key: 'rename', label: '改名', opensInlineEditor: true, onSelect: () => setRenaming(account.id) },
       {
         key: 'route',
         label: showMap ? '收起线路' : '查看线路',
@@ -437,6 +440,20 @@ export function AccountsPage({
         <AccountRow
           model={{
             key: account.id,
+            editing: renaming === account.id ? <RenameField
+              key={kind}
+              initial={meta?.row?.label ?? account.label ?? ''}
+              onCancel={() => setRenaming(undefined)}
+              onSave={async value => {
+                try {
+                  await client.setLabel(kind, account.id, value);
+                  reload();
+                  return true;
+                } catch {
+                  return false;
+                }
+              }}
+            /> : null,
             title,
             plan: meta?.plan,
             note: meta?.note ?? (!account.capabilities.supportsQuota ? '此类型不支持额度查询' : undefined),

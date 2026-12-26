@@ -1,8 +1,8 @@
 // 管理账号面板里的一行账号（两行布局）：名字 + 套餐 + 标签 / 额度条或说明 / 大号剩余 / 眼睛（在额度面板显示）/ 「⋯」菜单。
 // 行默认展开详情（各窗口额度、到期、主机、备注…），展开时不再显示汇总条和大号剩余，点行收起后才回到汇总；
 // 异常（登录失效 / 需要登录）时第二行只给一个主按钮；已停用整行变淡。
-// 行的数据由 AccountManager 按服务商整理成 RowModel，这里只负责展示和交互。
-import { useEffect, useRef, useState, type CSSProperties, type KeyboardEvent, type MouseEvent, type ReactNode } from 'react';
+// 行的数据由 AccountsPage 按服务商整理成 RowModel，这里只负责展示和交互。
+import { useLayoutEffect, useEffect, useRef, useState, type CSSProperties, type KeyboardEvent, type MouseEvent, type ReactNode } from 'react';
 import { Icon, type IconName } from '../icons/Icon';
 import { Badge } from '../kit/Badge';
 import { Button } from '../kit/Button';
@@ -118,7 +118,7 @@ function Meter({ s }: { s: RowSummary }) {
   return null;
 }
 
-/** 移除确认的占用状态（由 AccountManager 查询 /api/account-usage 后传入） */
+/** 移除确认的占用状态（由统一管理页预检后传入） */
 export interface RemoveUsageState {
   loading: boolean;
   /** 格式化后的占用说明条；空数组表示无占用 */
@@ -401,3 +401,99 @@ export function AccountRow({ model: m, open, onToggle, removing, removeUsage, on
   );
 }
 
+/** 行内备注：框内 Esc 和显式结束才归焦，外点仍由 useDismiss 分层处理。 */
+export function RenameField({ initial, onSave, onCancel }: {
+  initial: string;
+  onSave: (v: string) => Promise<boolean>;
+  onCancel: () => void;
+}) {
+  const [failed, setFailed] = useState(false);
+  const [draft, setDraft] = useState(initial);
+  const [busy, setBusy] = useState(false);
+  const boxRef = useRef<HTMLDivElement>(null);
+  const inputRef = useRef<HTMLInputElement>(null);
+  const restoreAfterBusy = useRef(false);
+  useDismiss(true, boxRef, onCancel);
+  useEffect(() => {
+    inputRef.current?.focus();
+    inputRef.current?.select();
+  }, []);
+  useLayoutEffect(() => {
+    if (busy || !restoreAfterBusy.current) return;
+    restoreAfterBusy.current = false;
+    if (document.activeElement === document.body && !boxRef.current?.closest('[inert]')) {
+      inputRef.current?.focus({ preventScroll: true });
+    }
+  }, [busy]);
+  useLayoutEffect(() => {
+    const box = boxRef.current;
+    if (!busy || !restoreAfterBusy.current || !box) return;
+    const panel = box.closest('.cz-am');
+    if (!panel) return;
+    // disabled 可能使焦点落到 BODY；若用户已转到别处，即使随后失焦也不再归焦。
+    const moved = (event: Event) => {
+      if (event.target instanceof Node && !box.contains(event.target)) restoreAfterBusy.current = false;
+    };
+    panel.addEventListener('focusin', moved);
+    return () => panel.removeEventListener('focusin', moved);
+  }, [busy]);
+  const finish = () => {
+    const box = boxRef.current;
+    if (!box?.isConnected) return;
+    const active = document.activeElement;
+    const restore = box.contains(active) || (restoreAfterBusy.current && active === document.body);
+    if (restore) {
+      const more = box.closest('[data-row]')?.querySelector<HTMLButtonElement>('.cz-am-more');
+      if (more?.isConnected && more.tabIndex >= 0 && !more.matches(':disabled') && !more.closest('[inert]')) {
+        more.focus({ preventScroll: true });
+      }
+    }
+    onCancel();
+  };
+  const save = async () => {
+    const box = boxRef.current;
+    if (busy || !box?.isConnected) return;
+    restoreAfterBusy.current = box.contains(document.activeElement);
+    setBusy(true);
+    setFailed(false);
+    const value = draft.trim();
+    const ok = await onSave(value);
+    // 外点、切族或重开后，旧请求只能更新数据，不能结束新的编辑器。
+    if (boxRef.current !== box || !box.isConnected) return;
+    if (ok) finish();
+    else {
+      setFailed(true);
+      setBusy(false);
+    }
+  };
+  return (
+    <div ref={boxRef} className="cz-acct-card__edit" onKeyDown={e => {
+      if (e.key !== 'Escape') return;
+      e.stopPropagation();
+      if (e.nativeEvent.isComposing || e.nativeEvent.keyCode === 229) return;
+      e.preventDefault();
+      finish();
+    }}>
+      <input
+        ref={inputRef}
+        className="cz-acct-card__input"
+        aria-label="修改备注名"
+        value={draft}
+        maxLength={40}
+        disabled={busy}
+        placeholder="输入备注名"
+        onChange={(e) => setDraft(e.target.value)}
+        onKeyDown={(e) => {
+          if (e.key === 'Enter') {
+            if (e.nativeEvent.isComposing || e.nativeEvent.keyCode === 229) return;
+            e.preventDefault();
+            void save();
+          }
+        }}
+      />
+      {failed && <span role="alert">改名失败，请重试</span>}
+      <button type="button" className="cz-acct-mgr__btn" aria-label="保存备注名" disabled={busy} onClick={() => void save()}>保存</button>
+      <button type="button" className="cz-acct-mgr__btn" aria-label="取消修改" disabled={busy} onClick={() => finish()}>取消</button>
+    </div>
+  );
+}

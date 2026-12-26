@@ -391,73 +391,6 @@ describe('模拟页安装边界', () => {
   });
 });
 
-it('Kiro 待授权优先于安装失败；真实弹窗点击不外发，只轮询原登录且不提交', async () => {
-  history.replaceState({}, '', '/?dev=account&dlg=kiro&state=waiting&kiroInstall=failed');
-  vi.stubGlobal('cosyeeDesktop', { openExternal: blocked });
-  vi.stubGlobal('__cosyeeOpenExternal', blocked);
-  vi.stubGlobal('open', blocked);
-  const panel = vi.fn();
-  window.addEventListener(BROWSER_OPEN_EVENT, panel);
-  const mock = installAccountSnapshotMock(new URLSearchParams(location.search));
-  const requests = vi.spyOn(window, 'fetch');
-  const progress = vi.spyOn(api, 'kiroLoginStatus');
-  try {
-    const { KiroAccountDialog } = await import('../ui/sidebar/KiroAccountDialog');
-    vi.useFakeTimers();
-    const host = document.createElement('div');
-    document.body.append(host);
-    root = createRoot(host);
-    await act(async () => { root!.render(createElement(StrictMode, null, createElement(KiroAccountDialog, { onClose: vi.fn(), onDone: vi.fn() }))); });
-    expect(document.body.textContent).toContain('等你在浏览器里完成授权');
-    expect(document.body.textContent).toContain('ABCD-1234');
-    const link = document.querySelector<HTMLAnchorElement>('a[href="https://example.invalid/mock-kiro"]')!;
-    const authorize = [...document.querySelectorAll('button')].find(b => b.textContent?.includes('一键授权'))!;
-    expect(authorize.disabled).toBe(false);
-    await act(async () => {
-      expect(link.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true }))).toBe(false);
-      authorize.click();
-    });
-    for (let i = 0; i < 2; i++) await act(async () => { await vi.advanceTimersByTimeAsync(1000); });
-    expect(document.body.textContent).not.toMatch(/无法确认当前登录或安装状态|登录状态已变化/);
-    expect(document.body.textContent).toContain('ABCD-1234');
-    const paths = requests.mock.calls.map(([path, init]) => {
-      expect(init?.method ?? 'GET').toBe('GET');
-      return String(path);
-    });
-    expect(paths).toContain('/api/browser');
-    const initial = await progress.mock.results[0].value;
-    if (!('login' in initial) || !initial.login) throw new Error('缺少原登录');
-    const poll = `/api/kiro/login/${initial.login.loginId}`;
-    expect(paths.filter(p => p !== '/api/browser')).toEqual(['/api/kiro?loginOnly=1', poll, poll]);
-    expect(panel).not.toHaveBeenCalled();
-    expect(blocked).not.toHaveBeenCalled();
-  } finally {
-    act(() => root?.unmount());
-    root = undefined;
-    requests.mockRestore();
-    mock.uninstall();
-    window.removeEventListener(BROWSER_OPEN_EVENT, panel);
-  }
-  expect(window.open).toBe(blocked);
-  expect(window.cosyeeDesktop?.openExternal).toBe(blocked);
-  expect(window.__cosyeeOpenExternal).toBe(blocked);
-});
-
-it('账号深链只取一次当前登录，存储与授权详情均不回退', async () => {
-  history.replaceState({}, '', '/?dev=account&dlg=codex&state=waiting');
-  const query = vi.spyOn(api, 'currentAccountLogin');
-  const storage = window.localStorage;
-  const { default: Page } = await import('./account');
-  expect(window.localStorage).not.toBe(storage);
-  const host = document.createElement('div');
-  document.body.append(host);
-  root = createRoot(host);
-  await act(async () => { root!.render(createElement(StrictMode, null, createElement(Page))); });
-  expect(query.mock.calls).toEqual([['codex']]);
-  expect(document.body.textContent).toContain('WXYZ-9876');
-  expect((await window.fetch('/api/accounts/not-mocked')).ok).toBe(false);
-});
-
 it('账本管理入口也只取一份快照，账号时钟不受账本固定时间影响', async () => {
   history.replaceState({}, '', '/?dev=ledger&scene=manager&count=100');
   const { default: Page } = await import('./ledger');
@@ -467,7 +400,7 @@ it('账本管理入口也只取一份快照，账号时钟不受账本固定时�
   root = createRoot(host);
   await act(async () => { root!.render(createElement(StrictMode, null, createElement(Page))); });
   expect(reads).toHaveBeenCalledTimes(1);
-  expect(document.querySelector('[role="dialog"][aria-label="管理账号"]')).not.toBeNull();
+  expect(document.querySelector('[role="dialog"][aria-label="管理账号、代理节点和虚拟机"]')).not.toBeNull();
   const rows = current().rows.filter(r => r.family === 'codex');
   expect(rows).toHaveLength(100);
   expect(rows[0].quota.status).toBe('ok');
@@ -482,7 +415,7 @@ const click = async (el?: Element | null) => {
 };
 
 it.each([4, 100])('生产菜单 → 看板 → 管理，%i 个 Codex 冷读一次、热切换和展开零请求', async count => {
-  const { fetch: local } = setup(`dev=account&count=${count}`);
+  const { fetch: local } = setup(`count=${count}`);
   const { createMockManageClient } = await import('./manage/mock');
   const client = createMockManageClient('waiting');
   const codex = (await client.listAccounts('codex')).find(a => a.kind === 'codex')!;
@@ -500,7 +433,7 @@ it.each([4, 100])('生产菜单 → 看板 → 管理，%i 个 Codex 冷读一�
       default: return fallback(url, init);
     }
   });
-  const { AccountMenu } = await import('../ui/sidebar/AccountMenu');
+  const { MenuWithHost: AccountMenu } = await import('../ui/sidebar/ManageHost.testUtils');
   const calls = vi.mocked(fetch).mock.calls;
   const host = document.createElement('div');
   document.body.append(host);
@@ -527,6 +460,6 @@ it.each([4, 100])('生产菜单 → 看板 → 管理，%i 个 Codex 冷读一�
   await click(tab('Codex'));
   expect(calls.length).toBe(cold);
   await click([...document.querySelectorAll('button')].find(b => b.textContent?.includes('继续登录')));
-  expect(calls.slice(cold).map(([url]) => url)).toEqual([`/api/manage/logins/${flow.flowId}`, '/api/manage/logins']);
+  expect(calls.slice(cold).map(([url]) => url)).toEqual([`/api/manage/logins/${flow.flowId}`, '/api/manage/logins', '/api/browser', '/api/browser']);
   expect(document.body.textContent).toContain('WXYZ-9876');
 }, 15000);

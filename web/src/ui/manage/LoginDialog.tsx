@@ -13,8 +13,7 @@ import type {
   StartLoginInput,
 } from '@cosyee/shared';
 import type { ManageClient } from './client';
-import { openInPanel } from '../browser/links';
-import { copyText } from '../../core/browser';
+import { LoginLinkActions } from '../sidebar/LoginLinkActions';
 import { Icon } from '../icons/Icon';
 import { Button, Dialog, SegmentedControl, Select, TextField, type DialogHandle } from '../kit';
 import { DeviceCodeBlock, DialogError, KEEP_FORM, LoginLead } from '../sidebar/accountDialogParts';
@@ -25,11 +24,11 @@ import {
   methodsForPlace,
   parseProgressRatio,
   placeLabel,
-  routeLabel,
+  KINDS, routeLabel,
 } from './logic';
 import type { ManageEnvironment, RenderLoginView } from './types';
 
-const COPIED_MS = 1500;
+
 // 分段控件把空字符串视为取消选中，不会触发切回原设置的回调。
 const KEEP_AUTH = 'keep-original';
 
@@ -60,43 +59,6 @@ function Progress({ value, label }: { value?: number; label: string }) {
         />
       </div>
       {pct != null && <span>{pct}%</span>}
-    </div>
-  );
-}
-
-/** 登录链接操作块（纯内存持有 url，不外泄到日志或本地存储） */
-function MemoryLoginLink({ url, profile }: { url: string; profile?: string }) {
-  const [failed, setFailed] = useState(false);
-  const [copied, setCopied] = useState(false);
-  const timerRef = useRef<number | undefined>(undefined);
-  useEffect(() => () => window.clearTimeout(timerRef.current), []);
-
-  const onCopy = async () => {
-    if (!(await copyText(url))) return;
-    setCopied(true);
-    window.clearTimeout(timerRef.current);
-    timerRef.current = window.setTimeout(() => setCopied(false), COPIED_MS);
-  };
-
-  return (
-    <div className="cz-mg-step">
-      <div className="cz-mg-step__head">登录链接</div>
-      <div className="cz-mg-link__btns">
-        {profile ? <Button variant="primary" onClick={() => setFailed(!openInPanel(url, profile))}>打开登录页</Button> : <Button asChild variant="primary">
-          <a className="cz-mg-link__open" href={url} target="_blank" rel="noreferrer noopener">
-            <Icon name="open-external" size={14} />
-            <span>打开登录页</span>
-          </a>
-        </Button>}
-        {failed && <DialogError>无法打开内置浏览器</DialogError>}
-        <Button onClick={() => void onCopy()}>
-          <Icon name={copied ? 'check' : 'copy'} size={14} />
-          <span>{copied ? '已复制' : '复制链接'}</span>
-        </Button>
-      </div>
-      <div className="cz-mg-link__url" title="登录地址仅保存在本次窗口内存中">
-        {url}
-      </div>
     </div>
   );
 }
@@ -329,7 +291,7 @@ function buildStartInput(
 
 /** 启动前配置弹窗：选择登录方式 + 填写服务端声明的 fields */
 function DraftLoginDialog({
-  client, draft,
+  client, draft, switchKind,
   capabilities,
   env,
   busy,
@@ -339,6 +301,7 @@ function DraftLoginDialog({
 }: {
   client?: ManageClient;
   draft: LoginDraft;
+  switchKind?: (kind: AccountKind) => void;
   capabilities?: AccountCapabilities;
   env: ManageEnvironment;
   busy: boolean;
@@ -504,6 +467,9 @@ function DraftLoginDialog({
         </>
       )}
     >
+      {switchKind && <label>账号类型<select value={draft.kind} disabled={busy} onChange={e => switchKind(e.target.value as AccountKind)}>
+        {KINDS.map(k => <option key={k.kind} value={k.kind}>{k.title}</option>)}
+      </select></label>}
       <p className="cz-mg-login__route">{routeLabel(draft.route, env.nodes)}</p>
       {!currentMethod ? (
         <DialogError>
@@ -583,6 +549,7 @@ export interface LoginDialogProps {
   loading?: boolean;
   /** 尚未开始的表单草稿 */
   draft?: LoginDraft | null;
+  switchKind?: (kind: AccountKind) => void;
   capabilities?: AccountCapabilities;
   env: ManageEnvironment;
   /** 原账号标题（重登或换位置时用于标题显示） */
@@ -687,6 +654,7 @@ export function LoginDialog(props: LoginDialogProps) {
       <DraftLoginDialog
         client={props.client}
         draft={draft}
+        switchKind={props.switchKind}
         capabilities={capabilities}
         env={env}
         busy={busy}
@@ -849,7 +817,7 @@ export function LoginDialog(props: LoginDialogProps) {
           <LoginLead>{w?.progress ?? '请按下方提示完成登录'}</LoginLead>
           {customView && <div className="cz-mg-login__view">{customView}</div>}
           {w?.userCode && <DeviceCodeBlock code={w.userCode} />}
-          {w?.url && /^https?:\/\//i.test(w.url) && <MemoryLoginLink url={w.url} profile={w.openIn === null ? undefined : w.openIn.profile} />}
+          {w?.url && /^https?:\/\//i.test(w.url) && <LoginLinkActions url={w.url} profile={w.openIn === null ? undefined : w.openIn.profile} />}
           {w?.prompt && (
             <PromptBlock
               prompt={w.prompt}

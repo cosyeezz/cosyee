@@ -4,6 +4,7 @@
 // 敏感信息（登录地址、授权码、设备码、密钥、邮箱提示）仅存在组件内存，绝不写入日志、本地存储或错误回显。
 // 脱敏规则：本页打开期间提交过的敏感值都登记在 secretsRef（只在内存，卸载即清）；
 // 服务端返回的任何文字（流程视图、列表摘要、各类错误）进入状态或返回给调用方之前，一律经 cleanText / cleanView / cleanSummary。
+import { discardProfileBinding } from '../sidebar/authProfile';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import type {
   LoginFlowSummary,
@@ -84,6 +85,7 @@ export interface UseLoginFlowResult {
   /** 全部进行中流程的脱敏摘要 */
   flows: LoginFlowSummary[];
   /** 登录列表读取失败原因（首次失败或刷新失败时在账号页展示，保留旧列表） */
+  listReady: boolean;
   listError: string | null;
   /** 当前弹窗展示的 flowId；null 表示窗口关闭 */
   openFlowId: string | null;
@@ -133,6 +135,7 @@ export interface UseLoginFlowResult {
 
 export function useLoginFlow(client: ManageClient): UseLoginFlowResult {
   const [flows, setFlows] = useState<LoginFlowSummary[]>([]);
+  const [listReady, setListReady] = useState(false);
   const [listError, setListError] = useState<string | null>(null);
   const [openFlowId, setOpenFlowId] = useState<string | null>(null);
   const [activeFlow, setActiveFlow] = useState<LoginFlowView | null>(null);
@@ -229,6 +232,7 @@ export function useLoginFlow(client: ManageClient): UseLoginFlowResult {
         setNotice('请在发起登录的界面继续');
       }
       setFlows(list.map(cleanSummary));
+      setListReady(true);
       setListError(null);
     } catch (e) {
       if (!mountedRef.current) return;
@@ -285,7 +289,7 @@ export function useLoginFlow(client: ManageClient): UseLoginFlowResult {
         void fetchFlow(event.flowId, true, windowGenRef.current);
       }
     });
-    const offReconnect = client.onReconnect?.(() => {
+    const offReconnect = client.onReconnect(() => {
       void refreshList();
       const id = openFlowIdRef.current;
       if (id && !cancellingFlowsRef.current.has(id)) void fetchFlow(id, true);
@@ -293,7 +297,7 @@ export function useLoginFlow(client: ManageClient): UseLoginFlowResult {
     return () => {
       disposed = true;
       mountedRef.current = false;
-      offReconnect?.();
+      offReconnect();
       unsub();
     };
   }, [client, refreshList, fetchFlow]);
@@ -505,6 +509,7 @@ export function useLoginFlow(client: ManageClient): UseLoginFlowResult {
     }
     try {
       await client.cancelLogin(flowId);
+      discardProfileBinding(flowId);
     } catch (e) {
       if (mountedRef.current) setCancelError(cleanText(errorMessage(e)));
     } finally {
@@ -545,7 +550,7 @@ export function useLoginFlow(client: ManageClient): UseLoginFlowResult {
   return {
     cleanText,
     flows,
-    listError,
+    listReady, listError,
     openFlowId,
     activeFlow,
     loadingFlow,

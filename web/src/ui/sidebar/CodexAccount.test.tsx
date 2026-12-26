@@ -1,13 +1,13 @@
 // @vitest-environment jsdom
+import { MenuWithHost } from './ManageHost.testUtils';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import type { AccountList, AgyAccountList, CodexAccountEntry, CodexAccountList, CodexQuota } from '@cosyee/shared';
 import { codexWindowLabel } from '@cosyee/shared';
-import { AccountMenu } from './AccountMenu';
+
 import { CodexCardBody } from './AccountCard';
 import { CardQuota, CodexQuotaView, codexWindows } from './AccountQuota';
-import { AddTargetSeg } from './AddTargetSeg';
 import { codexPlan, codexSubtitle, codexTitle, planChip } from './accountParts';
 import { managerRowOf, managerSection, menuLabelsOf, rowAct } from './managerTestUtils';
 vi.mock('../../core/manageClient', async () => ({ createManageClient: (await import('../../dev/manage/mock')).createMockManageClient }));
@@ -124,14 +124,6 @@ describe('Codex accountParts & AccountQuota', () => {
     expect(host!.textContent).toContain('按量计费（API Key）');
   });
 
-  it('AddTargetSeg 支持 codex 选项与禁用提示', () => {
-    const onChange = vi.fn();
-    mount(<AddTargetSeg target="claude" codexDisabled onChange={onChange} />);
-    const codexRadio = [...host!.querySelectorAll<HTMLButtonElement>('[aria-label="添加到"] button')]
-      .find((b) => b.textContent?.trim() === 'Codex')!;
-    expect(codexRadio.disabled).toBe(true);
-    expect(host!.textContent).toContain('没有安装 Codex CLI');
-  });
 });
 
 describe('AccountMenu & AccountManager · Codex 分组', () => {
@@ -172,7 +164,7 @@ describe('AccountMenu & AccountManager · Codex 分组', () => {
   });
 
   it('弹层只读展示 Codex 分组（没登录的标「需要登录」）；统一管理可切换到 Codex', async () => {
-    mount(<AccountMenu account={{ name: 'cosyeey', plan: 'Pro' }} remote />);
+    mount(<MenuWithHost account={{ name: 'cosyeey', plan: 'Pro' }} />);
     click(document.querySelector('[aria-label="账户菜单"]')!);
     await flush();
 
