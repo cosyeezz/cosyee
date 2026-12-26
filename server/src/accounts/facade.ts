@@ -35,6 +35,8 @@ import { HttpError, ACCOUNT_ID_RE, ROUTE_ACCOUNT_RE } from '../workspaces.js';
 import { isIsolatedDir } from './isolated.js';
 import { requireAccount, writeGroup, writeMaxRuns, writeShown, type UpdateLimit } from './manageMutations.js';
 import { AccountBusyFault } from './types.js';
+import { groupOf } from './account-snapshot.js';
+import { kindOfRecord as resolveKind } from './record-kind.js';
 import type { VmLease, VmLifecycle } from '../vm/lifecycle.js';
 import { isInstallRequiredError } from '../vm/vm.js';
 import { createDefaultAdapters, type DefaultAdaptersDeps } from './adapters/index.js';
@@ -252,13 +254,6 @@ export function createAccountFacade(deps: AccountFacadeDeps): AccountFacade {
     return adapter;
   }
 
-  function resolveKind(row: AccountRecord): AccountKind {
-    for (const kind of ACCOUNT_KINDS) {
-      if (adapters[kind].ownsRecord(row)) return kind;
-    }
-    throw fault('INTERNAL', `无法识别账号类型: ${row.family}/${row.id}`);
-  }
-
   function findActiveRecord(accountId: string, kind?: AccountKind): { row: AccountRecord; kind: AccountKind } {
     const snap = deps.db.snapshot();
     if (kind) {
@@ -313,12 +308,9 @@ export function createAccountFacade(deps: AccountFacadeDeps): AccountFacade {
   }
 
   function delegateGroupsOf(snap: ReturnType<AccountDatabase['snapshot']>, row: AccountRecord): DelegateAccountGroup[] {
-    const groups: DelegateAccountGroup[] = [];
-    for (const [group, id] of Object.entries(snap.delegateDefaults ?? {})) {
-      if (id === row.id) {
-        groups.push(group as DelegateAccountGroup);
-      }
-    }
+    const group = groupOf(row);
+    const groups: DelegateAccountGroup[] = snap.delegateDefaults?.[group] === row.id ? [group] : [];
+    if (group === 'kiro' && snap.delegateDefaults?.kirocli === row.id) groups.push('kirocli');
     return groups;
   }
 
@@ -328,8 +320,7 @@ export function createAccountFacade(deps: AccountFacadeDeps): AccountFacade {
     const { route, problem } = resolveRouteForRow(row, kind);
     const delegateDefaults = delegateGroupsOf(snap, row);
     const reloginProblem = adapter.reloginProblem(row.id);
-    const activeId = snap.active[row.family];
-    const isDefault = activeId === row.id || (activeId === null && row.id === 'default');
+    const isDefault = isDefaultRow(snap, row);
     return {
       id: row.id,
       family: row.family,
@@ -594,7 +585,7 @@ export function createAccountFacade(deps: AccountFacadeDeps): AccountFacade {
       if (!ROUTE_ACCOUNT_RE.test(accountId)) throw new HttpError(400, 'accountId 不合法');
       if (!ACCOUNT_ID_RE.test(accountId)) throw new HttpError(404, '账号不存在或不属于该类型');
       const row = requireAccount(deps.db, { family: familyForGroup(group), id: accountId });
-      const expected = row.api?.kind === 'kiro' ? 'kiro' : row.api ? 'api' : row.family;
+      const expected = groupOf(row);
       if (expected !== group && !(expected === 'kiro' && group === ACCOUNT_KIND_ENGINE.kiro)) throw new HttpError(404, '账号不存在或不属于该类型');
       if (row.disabled) throw new HttpError(400, '账号已停用');
     }
@@ -737,7 +728,10 @@ export function createAccountFacade(deps: AccountFacadeDeps): AccountFacade {
       if (existingPlace !== input.route.place) {
         throw fault('CONFLICT', '重登必须保持在原位置，跨位置请使用换位置接口');
       }
-      const existingDir = resolveAccountDir(adapterOfKind(input.kind), row);
+      const adapter = adapterOfKind(input.kind);
+      const problem = input.kind === 'api' && adapter.reloginProblem(row.id);
+      if (problem) throw new HttpError(400, problem);
+      const existingDir = resolveAccountDir(adapter, row);
       return loginManager.start(input, {
         mode: 'relogin',
         expectedIdentityHash: row.identityHash ?? null,
@@ -831,6 +825,8 @@ export function createAccountFacade(deps: AccountFacadeDeps): AccountFacade {
       }
     }
 
+    const problem = resolvedKind === 'api' && adapter.reloginProblem(row.id);
+    if (problem) throw new HttpError(400, problem);
     // 本机默认账号跨位置前先校验类型是否支持隐藏/迁移
     if (row.id === 'default' && !caps.canMoveLocalDefault) {
       throw fault('UNSUPPORTED', '该类型的本机默认账号不支持移除或换位置');

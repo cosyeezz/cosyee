@@ -9,6 +9,8 @@
 import { proxyPending, waitProxyReady, assertProxyReady } from '../proxy/runtime.js';
 import { type ChildProcess, spawn } from 'node:child_process';
 import crypto from 'node:crypto';
+import { SharedProbe } from './shared-probe.js';
+import { safeModelId } from './model-id.js';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -198,7 +200,7 @@ export class PiAccounts implements PiAccountSource {
   private readonly runningCount = new Map<string, number>();
   // 运行回调只带 id，跨代并发时等旧任务退出再采信，避免旧错误污染新登录。
   private readonly runs = new Map<string, Set<{ generation: number; identity: string | null }>>();
-  private readonly testing = new Map<string, Promise<AccountTestResult>>();
+  private readonly testing = new Map<string, SharedProbe<AccountTestResult>>();
   private readonly lastTests = new Map<string, AccountLastTest>();
   private readonly now: () => number;
   private readonly resolveFn: () => PiInfo | null;
@@ -966,6 +968,7 @@ export class PiAccounts implements PiAccountSource {
               }
               if (!ids.length) throw new HttpError(400, '接口没有返回模型，请手动填写模型');
             }
+            ids = ids.filter(id => safeModelId(id, apiKey!));
             if (!ids.length) throw new HttpError(400, '接口没有返回模型，请手动填写模型');
             if (this.disposed || job.cancelled || this.login !== job) return;
             if (targetAccount) this.loginTarget(targetAccount.id, targetAccount, job);
@@ -1276,7 +1279,7 @@ export class PiAccounts implements PiAccountSource {
   }
 
   /** 一次性连通性测试（disabled 允许，同账号并发去重；--no-session 不留会话文件） */
-  testAccount(id: string, signal?: AbortSignal): Promise<AccountTestResult> {
+  testAccount(id: string, caller?: AbortSignal): Promise<AccountTestResult> {
     const a = this.find(id);
     if (!a) return Promise.reject(new HttpError(404, '账号不存在'));
     const vm = !!this.deps.isVmAccount?.(id);
@@ -1284,8 +1287,11 @@ export class PiAccounts implements PiAccountSource {
     if (blocked) return Promise.reject(new HttpError(409, blocked));
     const info = this.resolveFn();
     if (!info && !vm) return Promise.reject(new HttpError(503, '没有安装 Pi'));
+    if (caller?.aborted) return Promise.reject(caller.reason);
     const existing = this.testing.get(id);
-    if (existing) return existing;
+    if (existing) return existing.wait(caller);
+    const controller = caller && new AbortController();
+    const signal = controller?.signal;
 
     const key = { family: 'pi' as const, id };
     const row = this.db.get(key);
@@ -1314,11 +1320,12 @@ export class PiAccounts implements PiAccountSource {
         return res;
       })
       .finally(() => {
-        if (this.testing.get(id) === p) this.testing.delete(id);
+        if (this.testing.get(id)?.work === p) this.testing.delete(id);
         use.release();
       });
-    this.testing.set(id, p);
-    return p;
+    const probe = new SharedProbe(p, controller);
+    this.testing.set(id, probe);
+    return probe.wait(caller);
   }
 
   private async execTestAccount(info: PiInfo | null, ref: PiAccountRef, signal?: AbortSignal): Promise<AccountTestResult> {

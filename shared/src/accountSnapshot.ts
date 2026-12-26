@@ -1,3 +1,4 @@
+import { familyOfKind, isAccountKind, type AccountKind } from './manage.ts';
 import type {
   AccountApiInfo, AccountEntry, AccountFamily, AccountKiroInfo, AccountLastTest, AccountList,
   AccountLogin, AccountModelMapInfo, AgyAccountEntry, AgyQuota, ApiModelMap, CodeBuddyAccountEntry,
@@ -99,6 +100,7 @@ export type AccountRow = AccountKey & {
 
 /** 只供清理面板，不参与任何选择、默认值、额度或分组。 */
 export interface RemovedAccount extends AccountKey {
+  kind: AccountKind;
   label: string;
   removedAt: number;
 }
@@ -165,7 +167,11 @@ function isDenseArray(value: unknown): value is unknown[] {
   return true;
 }
 
-/** 仅校验帧外层，行和元信息仍由各自的严格投影生成。兼容跨多个版本的单帧。 */
+export function hasRemovedAccountKind(row: unknown): boolean {
+  return isRecord(row) && isAccountKind(row.kind) && familyOfKind(row.kind) === row.family;
+}
+
+/** 校验帧外层和清理所需的账号类型，其余字段由各自的严格投影生成。兼容跨多个版本的单帧。 */
 export function isAccountDeltaEnvelope(raw: unknown): raw is AccountDelta {
   if (!isRecord(raw)) return false;
   for (const key of Reflect.ownKeys(raw)) {
@@ -178,6 +184,7 @@ export function isAccountDeltaEnvelope(raw: unknown): raw is AccountDelta {
       case 'upserts': case 'removals': case 'removedUpserts': case 'removedRemovals':
       case 'displayGroupUpserts': case 'displayGroupRemovals':
         if (!isDenseArray(field.value)) return false;
+        if (key === 'removedUpserts' && !field.value.every(hasRemovedAccountKind)) return false;
         break;
       case 'families': case 'apiGroups': case 'delegateDefaults':
         if (!isRecord(field.value)) return false;

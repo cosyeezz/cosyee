@@ -60,11 +60,13 @@ describe('isAccountDeltaEnvelope', () => {
   it('软移除和关联元信息可同帧提交', () => {
     const key = { family: 'claude', id: 'mock' } as const;
     const delta: AccountDelta = {
-      ...frame(0), removals: [key], removedUpserts: [{ ...key, label: 'mock', removedAt: 1 }],
+      ...frame(0), removals: [key], removedUpserts: [{ ...key, kind: 'api', label: 'mock', removedAt: 1 }],
       removedRemovals: [], families: {}, displayGroupUpserts: [], displayGroupRemovals: [],
       apiGroups: { mock: null }, delegateDefaults: { claude: null },
     };
     expect(isAccountDeltaEnvelope(delta)).toBe(true);
+    expect(isAccountDeltaEnvelope({ ...delta, removedUpserts: [key] })).toBe(false);
+    expect(isAccountDeltaEnvelope({ ...delta, removedUpserts: [{ ...key, kind: 'pi' }] })).toBe(false);
     expect(isAccountDeltaEnvelope(Object.assign(Object.create(null), delta))).toBe(true);
     expect(isAccountDeltaChain([delta, frame(1)], 2, 0)).toBe(true);
   });

@@ -10,6 +10,7 @@
 // 确认有效并读余额（都不调用模型），仅持久化白名单观测。401 / 40003 = 凭据失效。
 // 判重：开放平台账号用平台用户 id 的哈希，API Key 用 key（+ Base URL）的哈希；账号库里只存哈希。
 import crypto from 'node:crypto';
+import { SharedProbe } from './shared-probe.js';
 import fs from 'node:fs';
 import http from 'node:http';
 import type { AddressInfo } from 'node:net';
@@ -193,7 +194,7 @@ export class DshAccounts {
   private switching: Promise<void> = Promise.resolve();
   private readonly cache = new Map<string, StatusCache>();
   private readonly probing = new Map<string, { generation: number; credKey: string; result: Promise<boolean> }>();
-  private readonly testing = new Map<string, Promise<AccountTestResult>>();
+  private readonly testing = new Map<string, SharedProbe<AccountTestResult>>();
   private readonly lastTests = new Map<string, AccountLastTest>();
   private readonly lastRunRefresh = new Map<string, { generation: number; at: number }>();
   private disposed = false;
@@ -1300,15 +1301,18 @@ export class DshAccounts {
   }
 
   /** 一次性连通性测试（disabled 允许，同账号并发去重；测完清理本次会话文件） */
-  testAccount(id: string, signal?: AbortSignal): Promise<AccountTestResult> {
+  testAccount(id: string, caller?: AbortSignal): Promise<AccountTestResult> {
     const a = this.find(id);
     if (!a) return Promise.reject(new HttpError(404, '账号不存在'));
     const blocked = this.deps.hostBlocked?.(id);
     if (blocked) return Promise.reject(new HttpError(409, blocked));
     const binPath = this.resolveFn();
     if (!binPath) return Promise.reject(new HttpError(503, '没有安装 DeepSeek Harness（dsh）'));
+    if (caller?.aborted) return Promise.reject(caller.reason);
     const existing = this.testing.get(id);
-    if (existing) return existing;
+    if (existing) return existing.wait(caller);
+    const controller = caller && new AbortController();
+    const signal = controller?.signal;
 
     const key = { family: 'dsh' as const, id };
     const row = this.db.get(key);
@@ -1337,11 +1341,12 @@ export class DshAccounts {
         return res;
       })
       .finally(() => {
-        if (this.testing.get(id) === p) this.testing.delete(id);
+        if (this.testing.get(id)?.work === p) this.testing.delete(id);
         use.release();
       });
-    this.testing.set(id, p);
-    return p;
+    const probe = new SharedProbe(p, controller);
+    this.testing.set(id, probe);
+    return probe.wait(caller);
   }
 
   private async execTestAccount(binPath: string, ref: DshAccountRef, signal?: AbortSignal): Promise<AccountTestResult> {

@@ -28,7 +28,12 @@ import {
 } from './facade.js';
 import { AccountDatabase, type AccountChange } from './database.js';
 import { Accounts } from './index.js';
+import { DshAccounts } from './dsh.js';
+import { createAccountPurge } from './account-purge.js';
+import { createManagementSources, createManagerAdapterDeps } from './adapters/managers.js';
+import { DEFAULT_CODEBUDDY_MODEL_MAP } from '../codebuddy/anthropic.js';
 import { StateStore } from '../workspaces.js';
+import { setActiveConfigDir } from '../paths.js';
 import { createServer } from 'node:http';
 import { createManageRoutes, loginPush } from './manageRoutes.js';
 import { API_FILE } from './api-config.js';
@@ -503,6 +508,114 @@ afterEach(async () => {
   }
 });
 
+it('跨族同 ID 不共享委派默认和当前账号', () => {
+  const root = createTempDir(), db = createMemoryDb();
+  tempRoots.push(root); openDbs.push(db);
+  const id = 'same0001';
+  for (const family of ['claude', 'dsh'] as const) db.write([{ op: 'add', family, place: 'host',
+    account: { id, dir: path.join(root, family), createdAt: 1, label: '' } }]);
+  db.write([{ op: 'delegate', group: 'dsh', id }, { op: 'active', family: 'dsh', id }]);
+  const facade = createAccountFacade({ ...createBaseFacadeDeps(db), adapterDeps: createFullAdapterDeps(root, db) });
+  activeFacades.push(facade);
+  expect(facade.list('dsh').find(a => a.id === id)).toMatchObject({ isDefault: true, delegateDefaults: ['dsh'] });
+  expect(facade.list('claude').find(a => a.id === id)).toMatchObject({ isDefault: false, delegateDefaults: [] });
+});
+
+it('管理 HTTP：真实桥接主账号的生命周期与 Claude、DSH 去重', async () => {
+  const root = createTempDir(), dirs = path.join(root, 'accounts');
+  tempRoots.push(root);
+  vi.stubEnv('COSYEE_ACCOUNTS_DIR', dirs);
+  vi.stubEnv('CLAUDE_CONFIG_DIR', path.join(root, 'base'));
+  fs.mkdirSync(path.join(root, 'base'));
+  fs.writeFileSync(path.join(root, 'base', '.credentials.json'), JSON.stringify({ claudeAiOauth: { accessToken: 'mock', refreshToken: 'mock' } }));
+  fs.writeFileSync(path.join(root, 'base', '.claude.json'), JSON.stringify({ oauthAccount: { accountUuid: 'local' } }));
+  const file = path.join(root, 'state.json');
+  fs.writeFileSync(file, JSON.stringify({ accounts: { list: [], active: null, sessions: {} } }));
+  const store = new StateStore(file, { file: file + '.sqlite' });
+  const db = store.accountDb;
+  const accounts = new Accounts({ store, running: () => 0, stop: async () => {}, onChanged: () => {},
+    codebuddyBaseUrl: () => 'http://127.0.0.1:1/codebuddy', codebuddyInfo: () => ({ name: 'source', loggedIn: true }),
+    resolveClaude: () => 'fake', runTest: async () => ({ ok: true, ms: 1, model: 'm' }), fetchCliModels: async () => null });
+  const dsh = new DshAccounts({ store, running: () => 0 });
+  const sources = { accounts, dsh, accountDb: db } as unknown as Parameters<typeof createManagementSources>[0];
+  const { api, claude } = createManagerAdapterDeps(sources);
+  const facade = createAccountFacade({ ...createBaseFacadeDeps(db), management: createManagementSources(sources),
+    adapterDeps: createFullAdapterDeps(root, db, { api, claude }), purgeAccount: createAccountPurge(db, { inspect: () => ({
+      root: dirs, protectedDirs: [], running: false, loggingIn: false, shared: false, sourceBound: false,
+      ownsDirectory: true, external: 'localOnly',
+    }) }) });
+  const handle = createManageRoutes({ facade, beginAccountMutation: () => (res, { value }) => res.end(JSON.stringify({ value })) });
+  const server = createServer((req, res) => { void handle(req, res, new URL(req.url!, 'http://localhost'), 'session'); });
+  try {
+    await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
+    const addr = server.address();
+    if (!addr || typeof addr === 'string') throw new Error('未监听');
+    const call = async (url: string, body?: object, status = 200) => {
+      const res = await fetch(`http://127.0.0.1:${addr.port}/api/manage/${url}`, {
+        method: body ? 'POST' : 'GET', body: JSON.stringify(body), headers: { 'x-cosyee-ui-client': sha('owner') },
+      });
+      expect(res.status, url).toBe(status);
+      return res.json();
+    };
+    const source = 'buddy001';
+    db.write([{ op: 'add', family: 'codebuddy', place: 'host', account: {
+      id: source, label: '', dir: path.join(root, source), createdAt: 1, source: 'browser',
+    } }]);
+    accounts.registerModelMapSource({ id: 'codebuddy', label: 'CodeBuddy', autoUpdates: false,
+      match: c => !!c.codebuddy, list: async () => ['m'], restore: id => accounts.replaceModelMap(id, DEFAULT_CODEBUDDY_MODEL_MAP) });
+    const id = await accounts.addCodeBuddyMain(source, '', SYNTH_API_KEY, DEFAULT_CODEBUDDY_MODEL_MAP);
+    const key = { family: 'claude', id } as const, prefix = `accounts/api/${id}/`;
+    expect(await call('accounts')).toContainEqual(expect.objectContaining({ id, kind: 'api', reloginProblem: '由 CodeBuddy 账号生成，请到来源账号重新登录' }));
+    await call('api-models', { id }, 400);
+    await call('logins', { kind: 'api', accountId: id, route: { place: 'host' }, method: 'apiKey' }, 400);
+    expect(await call(`model-map?kind=api&id=${id}`)).toMatchObject({ models: ['m'] });
+    await call(prefix + 'actions/model-map', { models: { fallback: 'm' } });
+    await call(prefix + 'actions/api-tag', { tag: 'team' });
+    await call(prefix + 'label', { label: 'bridge' });
+    await call(prefix + 'max-runs', { maxRuns: 3 });
+    await call(prefix + 'shown', { shown: false });
+    expect(db.get(key)?.shown).toBe(false);
+    await call(prefix + 'shown', { shown: true });
+    await call('active', { kind: 'api', accountId: id });
+    await call('delegate-default', { group: 'api', accountId: id });
+    expect(await call('accounts?kind=api')).toContainEqual(expect.objectContaining({ id, isDefault: true, delegateDefaults: ['api'] }));
+    await call('delegate-default', { group: 'api', accountId: null });
+    await call('active', { kind: 'api', accountId: null });
+    await call(prefix + 'disabled', { disabled: true });
+    expect(await call(prefix + 'test', {})).toMatchObject({ ok: true });
+    expect(db.get(key)).toMatchObject({ label: 'bridge', disabled: true, maxRuns: 3, api: { tag: 'team', models: { fallback: 'm' } } });
+    await call(prefix + 'remove', {});
+    expect(db.get(key)?.removedAt).toEqual(expect.any(Number));
+    await call(prefix + 'purge', { confirm: 'purge' });
+    expect(db.hasReservedId(key)).toBe(true);
+    expect(db.get({ family: 'codebuddy', id: source })?.removedAt).toBeNull();
+    for (const family of ['claude', 'dsh'] as const) {
+      const add = (id: string, createdAt: number) => {
+        const dir = path.join(root, family, id);
+        fs.mkdirSync(dir, { recursive: true });
+        if (family === 'claude') {
+          fs.writeFileSync(path.join(dir, '.credentials.json'), JSON.stringify({ claudeAiOauth: { accessToken: 'mock', refreshToken: 'mock' } }));
+          fs.writeFileSync(path.join(dir, '.claude.json'), JSON.stringify({ oauthAccount: { accountUuid: 'same' } }));
+        }
+        db.write([{ op: 'add', family, place: 'host', account: { id, dir, label: '', createdAt, identityHash: sha('same') } }]);
+      };
+      add('keep0001', 1); add('old00001', 2);
+      const old = await (family === 'claude' ? accounts : dsh).dedupe();
+      expect(old).toEqual({ removed: 1, skipped: 0 });
+      expect(db.get({ family, id: 'old00001' })?.removedAt).toEqual(expect.any(Number));
+      add('new00001', 3);
+      expect((await call('dedupe', { family })).value).toEqual(old);
+      expect(db.get({ family, id: 'new00001' })?.removedAt).toEqual(expect.any(Number));
+      expect(db.get({ family, id: 'keep0001' })?.removedAt).toBeNull();
+    }
+  } finally {
+    server.closeAllConnections();
+    await new Promise<void>(resolve => server.close(() => resolve()));
+    await facade.dispose(); accounts.dispose(); dsh.dispose(); await store.idle(); store.closeAccounts();
+    setActiveConfigDir(null); vi.unstubAllEnvs();
+  }
+});
+
 it('管理 HTTP：文件库、回执、权限、所有路由的参数边界及登录发起者', async () => {
   const root = createTempDir();
   tempRoots.push(root);
@@ -829,9 +942,9 @@ describe('AccountFacade 能力契约、必填依赖与委托语义（A2/A3/A11/B
     await expect(facade.runAction('acc1', 'reset-probe', { kind: 'claude' })).resolves.toEqual({ cleared: true });
     expect(resetSpy).toHaveBeenCalledWith('acc1');
     await expect(
-      facade.runAction('api1', 'model-map', { kind: 'api', payload: { models: { fallback: 'm1' }, tag: 'team' } }),
+      facade.runAction('api1', 'model-map', { kind: 'api', payload: { models: { fallback: 'm1' } } }),
     ).resolves.toEqual({ updated: true });
-    expect(modelMapSpy).toHaveBeenCalledWith('api1', { models: { fallback: 'm1' }, tag: 'team' });
+    expect(modelMapSpy).toHaveBeenCalledWith('api1', { models: { fallback: 'm1' } });
     await expect(
       facade.runAction('acc1', 'service-status', { kind: 'claude' }),
     ).rejects.toThrow(/未声明动作/);

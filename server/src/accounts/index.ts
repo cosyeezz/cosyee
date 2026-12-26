@@ -17,6 +17,8 @@ import { claudeEnv, findClaude, resolveClaude } from '../claude/bin.js';
 import { spawnSpec, watchProxyChild } from '../cli/process.js';
 import { fetchCliModels, type FetchedModels } from '../cliModels.js';
 import { accountsRoot, baseClaudeHome, claudeJsonPath, pathKey, setActiveConfigDir } from '../paths.js';
+import { SharedProbe } from './shared-probe.js';
+import { safeModelId } from './model-id.js';
 import { fetchUsage } from '../usage.js';
 import { ACCOUNT_ID_RE, HttpError, effectiveDefaultAccount, type StateStore, type StoredAccount } from '../workspaces.js';
 import { API_FILE, type ApiConfig, type ApiGroupMaps, apiHost, apiInfo, effectiveApiTag, isLegacyKiro, isVmKiro, joinApiConfig, kiroEmail, type KiroVmMeta, normalizeApiKey, normalizeApiTag, normalizeBaseUrl, normalizeModelMap, readApiConfig, readApiConfigAsync, followsGroupModels, vmKiroLoggedIn, withEffectiveModels, writeApiConfig } from './api-config.js';
@@ -158,9 +160,9 @@ export interface AccountsDeps {
   /** 连通性测试入口（统一走新引擎一次性会话） */
   runTest?: (opts: { signal?: AbortSignal; id: string; model: string | null; prompt: string; timeoutMs: number }) => Promise<AccountTestResult>;
   /** 测试替换：读取订阅额度 */
-  fetchUsage?: (dir?: string | null) => Promise<UsageInfo | null>;
+  fetchUsage?: (dir?: string | null, signal?: AbortSignal) => Promise<UsageInfo | null>;
   /** 测试替换：读取 CLI 模型列表 */
-  fetchCliModels?: (dir?: string | null) => Promise<FetchedModels | null>;
+  fetchCliModels?: (dir?: string | null, signal?: AbortSignal) => Promise<FetchedModels | null>;
   /** 测试替换：时间源 */
   now?: () => number;
   /** 测试替换：连通性测试超时 */
@@ -544,13 +546,13 @@ export class Accounts {
   /** 最近一次子代理（claude）复制 / 同步登录态失败的原因；正常时为 null */
   private subagentClaudeError: string | null = null;
   private disposed = false;
-  private readonly testing = new Map<string, Promise<AccountTestResult & { usage?: UsageInfo | null }>>();
+  private readonly testing = new Map<string, SharedProbe<AccountTestResult & { usage?: UsageInfo | null }>>();
   private readonly lastTests = new Map<string, AccountLastTest>();
   private readonly usageCache = new Map<string, UsageInfo>();
   private readonly now: () => number;
   private readonly resolveClaudeFn: () => string | null;
-  private readonly fetchUsageFn: (dir?: string | null) => Promise<UsageInfo | null>;
-  private readonly fetchCliModelsFn: (dir?: string | null) => Promise<FetchedModels | null>;
+  private readonly fetchUsageFn: NonNullable<AccountsDeps['fetchUsage']>;
+  private readonly fetchCliModelsFn: NonNullable<AccountsDeps['fetchCliModels']>;
   private readonly testTimeoutMs: number;
   private readonly resetProbe: ResetProbeScheduler<AccountTestResult & { usage?: UsageInfo | null }>;
 
@@ -558,7 +560,7 @@ export class Accounts {
     this.now = deps.now ?? Date.now;
     this.resolveClaudeFn = deps.resolveClaude ?? (() => findClaude());
     this.fetchUsageFn = deps.fetchUsage ?? fetchUsage;
-    this.fetchCliModelsFn = deps.fetchCliModels ?? fetchCliModels;
+    this.fetchCliModelsFn = deps.fetchCliModels ?? ((dir, signal) => fetchCliModels(dir, undefined, signal));
     this.testTimeoutMs = deps.testTimeoutMs ?? TEST_TIMEOUT_MS;
     this.resetProbe = new ResetProbeScheduler<AccountTestResult & { usage?: UsageInfo | null }>({
       testAccount: (id) => this.runTestAccount(id, false),
@@ -1890,7 +1892,7 @@ export class Accounts {
       });
       if (valid()) {
         // 上游返回的模型 id 也可能回显请求地址或认证值。
-        return { url: new URL(url).origin, models: models.filter(id => !id.includes('://') && !id.includes(cfg.apiKey)) };
+        return { url: new URL(url).origin, models: models.filter(id => safeModelId(id, cfg.apiKey)) };
       }
     } catch {
       if (valid()) throw new HttpError(502, '拉取模型列表失败');
@@ -2175,7 +2177,7 @@ export class Accounts {
 
   private claudeLoginTypeProblem(api: AccountRecord['api']): string | null {
     if (api?.kind === 'kiro') return 'Kiro 账号请通过 Kiro 登录';
-    if (api?.kind === 'codebuddy') return 'CodeBuddy 主代理账号不需要登录，它用的是已登录的 CodeBuddy 账号';
+    if (api?.kind === 'codebuddy') return '由 CodeBuddy 账号生成，请到来源账号重新登录';
     return null;
   }
 
@@ -2605,7 +2607,7 @@ export class Accounts {
     return this.runTestAccount(id, true, signal).then(({ usage: _u, ...res }) => res);
   }
 
-  private async runTestAccount(id: string, manual: boolean, signal?: AbortSignal): Promise<AccountTestResult & { usage?: UsageInfo | null }> {
+  private async runTestAccount(id: string, manual: boolean, caller?: AbortSignal): Promise<AccountTestResult & { usage?: UsageInfo | null }> {
     const key = claudeKey(id);
     const row = this.record(id);
     if (!row || row.hiddenIdentity) throw new HttpError(404, '账号不存在');
@@ -2614,8 +2616,11 @@ export class Accounts {
     if ((row.place === 'vm') !== (isIsolatedDir(row.dir, 'claude') || isIsolatedDir(row.dir, 'kirocli'))) throw new HttpError(409, '账号目录与运行位置不符');
     const blocked = isIsolatedDir(row.dir, 'claude') || isIsolatedDir(row.dir, 'kirocli') ? undefined : this.deps.hostBlocked?.(id);
     if (blocked) throw new HttpError(409, blocked);
+    caller?.throwIfAborted();
     const existing = this.testing.get(id);
-    if (existing) return existing;
+    if (existing) return existing.wait(caller);
+    const controller = caller && new AbortController();
+    const signal = controller?.signal;
     const lease = manual ? acquireAccountDiagnosticUse(this.db, key) : acquireAccountUse(this.db, key);
     if (!lease) throw new HttpError(409, '账号状态已变化');
 
@@ -2668,11 +2673,12 @@ export class Accounts {
       if (e instanceof HttpError) throw e;
       throw new HttpError(500, 'Claude 连通性测试失败');
     }).finally(() => {
-      if (this.testing.get(id) === p) this.testing.delete(id);
+      if (this.testing.get(id)?.work === p) this.testing.delete(id);
       lease.release();
     });
-    this.testing.set(id, p);
-    return p;
+    const probe = new SharedProbe(p, controller);
+    this.testing.set(id, probe);
+    return probe.wait(caller);
   }
 
   private async execTestAccount(
@@ -2688,7 +2694,7 @@ export class Accounts {
     let cliModels = null;
     if (!apiMap) {
       try {
-        cliModels = (await this.fetchCliModelsFn(dir))?.models ?? null;
+        cliModels = (await this.fetchCliModelsFn(dir, signal))?.models ?? null;
       } catch {
         cliModels = null;
       }
@@ -2701,11 +2707,12 @@ export class Accounts {
           .catch(() => ({ ok: false, model: chosenModel ?? '', ms: Math.max(0, this.now() - startMs), error: 'Claude 连通性测试失败' }))
       : { ok: false, model: chosenModel ?? '', ms: Math.max(0, this.now() - startMs), error: 'Claude 连通性测试失败' };
 
+    signal?.throwIfAborted();
     if (res.ok && isSub && this.current(id, generation)) {
       let usage: UsageInfo | null = null;
       try {
-        usage = await this.fetchUsageFn(dir);
-        if (usage && this.current(id, generation)) this.usageCache.set(id, usage);
+        usage = await this.fetchUsageFn(dir, signal);
+        if (!signal?.aborted && usage && this.current(id, generation)) this.usageCache.set(id, usage);
       } catch {
         usage = null;
       }

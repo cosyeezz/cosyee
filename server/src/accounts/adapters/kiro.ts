@@ -1,3 +1,4 @@
+import { kindOfRecord } from '../record-kind.js';
 import {
   ACCOUNT_KIND_ENGINE,
   familyOfKind,
@@ -146,7 +147,7 @@ export function createKiroAdapter(deps: KiroAdapterDeps): AccountAdapter {
       throw fault('UNSUPPORTED', 'Kiro 账号不支持本机默认账号目录');
     },
     ownsRecord(record) {
-      return record.family === family && record.api?.kind === 'kiro';
+      return kindOfRecord(record) === kind;
     },
     inspectDir: deps.inspectDir,
     reloginProblem: deps.reloginProblem,

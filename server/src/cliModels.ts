@@ -9,6 +9,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { EFFORTS, type AccountRef, type CliModel, type CliModelList, type Effort, type EgressInfo, type EngineModel } from '@cosyee/shared';
+import { waitForProbe } from './accounts/shared-probe.js';
 import { isIsolatedDir } from './accounts/isolated.js';
 import { vmEgress } from './engine/contract.js';
 import { activeConfigDir } from './paths.js';
@@ -152,9 +153,11 @@ export async function fetchIsolatedClaudeModels(
 }
 
 /** dir：账号的配置目录（null = 默认账号） */
-export async function fetchCliModels(dir?: string | null, probes?: CliModelProbes): Promise<FetchedModels | null> {
+export async function fetchCliModels(dir?: string | null, probes?: CliModelProbes, signal?: AbortSignal): Promise<FetchedModels | null> {
+  signal?.throwIfAborted();
   if (isIsolatedDir(dir === undefined ? activeConfigDir() : dir, 'claude')) return null;
-  if (proxyPending()) await waitProxyReady();
+  if (proxyPending()) await waitForProbe(waitProxyReady(), signal);
+  signal?.throwIfAborted();
   if (probes?.stopped) return null;
   return new Promise((resolve) => {
     const args = ['-p', '--input-format', 'stream-json', '--output-format', 'stream-json', '--verbose', '--no-session-persistence'];
@@ -181,6 +184,7 @@ export async function fetchCliModels(dir?: string | null, probes?: CliModelProbe
     const finish = (v: FetchedModels | null) => {
       if (done) return;
       done = true;
+      signal?.removeEventListener('abort', abort);
       clearTimeout(timer);
       removePrivateSettings(settingsFile);
       try { proc.stdin?.end(); } catch { /* ignore */ }
@@ -204,6 +208,10 @@ export async function fetchCliModels(dir?: string | null, probes?: CliModelProbe
     }
     if (proc.pid) recordChild(proc.pid, 'cli-models', formatSpawnCmd(spec.command, spec.args));
     watchProxyChild(proc);
+    const abort = () => {
+      finish(null);
+      if (!closed) try { proc.kill('SIGKILL'); } catch { /* 已退出 */ }
+    };
     const timer = setTimeout(() => finish(null), TIMEOUT);
     probes?.track(proc, () => finish(null));
     const splitter = new LineSplitter();
@@ -221,6 +229,8 @@ export async function fetchCliModels(dir?: string | null, probes?: CliModelProbe
     proc.stdin!.on('error', () => { /* 进程已退出 */ });
     proc.on('error', () => finish(null));
     proc.once('close', () => { closed = true; clearTimeout(reap); finish(null); });
+    signal?.addEventListener('abort', abort, { once: true });
+    if (signal?.aborted) return abort();
     proc.stdin!.write(JSON.stringify({ type: 'control_request', request_id: 'models', request: { subtype: 'initialize' } }) + '\n');
   });
 }

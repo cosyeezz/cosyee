@@ -75,7 +75,8 @@ export function fixtureDelta(routes: Routes): AccountDelta {
   const families = Object.fromEntries((Object.keys(after.families) as AccountFamily[])
     .filter(k => JSON.stringify(before.families[k]) !== JSON.stringify(after.families[k])).map(k => [k, after.families[k]]));
   return { baseRevision: before.revision, revision: after.revision, upserts, removals, families,
-    removedUpserts: [...old.values()].map(({ family, id, label }) => ({ family, id, label, removedAt: Date.now() })) };
+    removedUpserts: [...old.values()].map(row => ({ family: row.family, id: row.id, label: row.label, removedAt: Date.now(),
+      kind: row.family !== 'claude' ? row.family : row.kiro ? 'kiro' : row.api ? 'api' : 'claude' })) };
 }
 
 export function menuFetch(routesOf: () => Routes, calls: Call[]) {

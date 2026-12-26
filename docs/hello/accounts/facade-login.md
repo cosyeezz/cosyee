@@ -30,6 +30,8 @@ paths:
 - **适配器**：`server/src/accounts/adapters/` 为七类账号（含 `api` 子适配器）提供薄封装，统一要求必填依赖（`inspectDir`、`beginLogin`、`remove`、`setActive`、`setLabel`、`test`、`models`、动作回调及有额度类型的 `fetchRawQuota`），并实现 `defaultAccountDir()`（`claude` / `codex` 返回真实默认目录，其余类型明确报错），不保留「尚未装配」默认值。
 - **管理 HTTP**：`server/src/accounts/manageRoutes.ts` 的 `createManageRoutes({ facade, beginAccountMutation })` 每个门面只创建一次，传入请求、响应、URL 和认证类型。仅允许无代理令牌的界面会话；登录发起者以请求头的 SHA-256 摘要识别，其他窗口只能看摘要、取消。`loginPush` 生成广播状态，装配时须排除代理。账号写入复用增量回执，登录和换位置不因请求断开而取消。未接入生产 HTTP。
 - **共用校验与来源**：`server/src/accounts/manageMutations.ts` 供旧路由与门面共用展示组、显示、并发上限校验。门面必传 `updateLimit`（更新委派名额）和 `management`（由 `adapters/managers.ts` 的 `createManagementSources` 连接去重、导入状态、模型映射和预览）。
+- **账号归属**：`accounts/record-kind.ts` 的 `kindOfRecord` 供适配器、门面和墓碑共用。CodeBuddy 来源账号仍属 `codebuddy`，生成的 Claude 主账号按 `api` 管理，可改映射、标签和备注，但不能编辑接口或重登，需到来源账号登录。委派默认按组和编号共同匹配。
+- **查询安全**：普通 API、Pi 列表和能力目录丢弃含地址或当前密钥的模型 ID。诊断按账号共享在途任务，单个请求断开只结束自己的等待，最后一个等待者离开才取消底层查询。其他界面取消登录只收到状态。
 - **统一门面**：`server/src/accounts/facade.ts` 提供 `createAccountFacade`（`db`、`routeResolver`、`vmLifecycle`、`checkUsage`、`onDelegateDefaultChanged`、`purgeAccount`、`checkRoute`、`readNetworkBinding`、`setNetworkBinding`、`clearNetworkBinding` 及全量适配器全部必填）：
   - `remove` / `setActive` / `setLabel` 委托适配器调用原管理器方法，不绕过直接写库；
   - `setDisabled` 实现最终停用规则（默认账号不可停用，写库后触发 `onDelegateDefaultChanged`）；

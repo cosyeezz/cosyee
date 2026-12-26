@@ -10,6 +10,7 @@ import {
   type RawQuotaResult,
 } from '@cosyee/shared';
 import { baseCodexHome, codexAccountsRoot } from '../../paths.js';
+import { kindOfRecord } from '../record-kind.js';
 import { isolatedAccountsRoot } from '../isolated.js';
 import {
   resolveSupportedPlaces,
@@ -101,7 +102,7 @@ export function createCodexAdapter(deps: CodexAdapterDeps): AccountAdapter {
       return deps.defaultAccountDir ? deps.defaultAccountDir() : baseCodexHome();
     },
     ownsRecord(record) {
-      return record.family === family;
+      return kindOfRecord(record) === kind;
     },
     inspectDir: deps.inspectDir,
     reloginProblem: deps.reloginProblem,

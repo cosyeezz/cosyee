@@ -11,6 +11,7 @@ import type { AccountDatabase } from '../database.js';
 import type { DshAccounts } from '../dsh.js';
 import type { Accounts } from '../index.js';
 import type { PiAccounts } from '../pi.js';
+import { waitForProbe } from '../shared-probe.js';
 import type { ManagementSources } from '../facade.js';
 import { probeOutput } from '../../accountProbeOutput.js';
 import type { DefaultAdaptersDeps } from './index.js';
@@ -73,7 +74,8 @@ export function createManagerAdapterDeps(sources: ManagerSources): DefaultAdapte
     setLabel: (id: string, label: string) => accounts.setLabel(id, label),
     test: (id: string, opts?: { signal?: AbortSignal }) => accounts.testAccount(id, opts?.signal),
     models: async (id: string, opts?: { fresh?: boolean; signal?: AbortSignal }) => {
-      const list = await cliModels.get(!!opts?.fresh, null, id, opts?.signal);
+      opts?.signal?.throwIfAborted();
+      const list = await waitForProbe(cliModels.get(!!opts?.fresh, null, id, opts?.signal), opts?.signal);
       if (!list) throw fault('UNSUPPORTED', '当前无法读取这个账号的模型');
       return list.models;
     },
@@ -104,8 +106,7 @@ export function createManagerAdapterDeps(sources: ManagerSources): DefaultAdapte
       inspectDir: dir => accounts.inspectApiDir(dir),
       reloginProblem: id => accounts.reloginProblem(id),
       setApiTag: (id, tag) => accounts.setApiTag(id, tag),
-      updateModelMap: (id, { tag, models }) => tag == null
-        ? accounts.saveModelMap(id, models) : accounts.saveApiGroupModelMap(tag, models),
+      updateModelMap: (id, { models }) => accounts.saveModelMap(id, models),
     },
     kiro: {
       ...main, fetchRawQuota: quota('kiro'),

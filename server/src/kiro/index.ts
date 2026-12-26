@@ -673,9 +673,9 @@ export class KiroService {
   }
 
   /** 账号可用的模型列表（映射表下拉用） */
-  async modelList(accountId: string): Promise<ApiModelListing> {
+  async modelList(accountId: string, signal?: AbortSignal): Promise<ApiModelListing> {
     this.assertNetwork(accountId);
-    return this.admin.listModels(this.accounts.existingKiroDir(accountId));
+    return this.admin.listModels(this.accounts.existingKiroDir(accountId), signal);
   }
 
   /** 兼容软移除通知：只丢弃内存缓存，绝不操作服务和账号目录。 */

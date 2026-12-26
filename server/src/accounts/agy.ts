@@ -7,6 +7,7 @@
 import { proxyPending, waitProxyReady, assertProxyReady } from '../proxy/runtime.js';
 import { type ChildProcess, spawn } from 'node:child_process';
 import crypto from 'node:crypto';
+import { SharedProbe } from './shared-probe.js';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -389,7 +390,7 @@ export class AgyAccounts {
   private switching: Promise<void> = Promise.resolve();
   private readonly cache = new Map<string, StatusCache>();
   private readonly probing = new Map<string, { generation: number; promise: Promise<boolean> }>();
-  private readonly testing = new Map<string, Promise<AgyTestResult>>();
+  private readonly testing = new Map<string, SharedProbe<AgyTestResult>>();
   private readonly drainingTests = new Set<string>();
   /** 正在运行或挂起的探测清理任务（用于 dispose 与删目录前避让，不阻塞结果返回） */
   private readonly pendingCleanups = new Set<Promise<void>>();
@@ -1238,7 +1239,7 @@ export class AgyAccounts {
     return this.runTestAccount(id, true, signal);
   }
 
-  private runTestAccount(id: string, manual: boolean, signal?: AbortSignal): Promise<AgyTestResult> {
+  private runTestAccount(id: string, manual: boolean, caller?: AbortSignal): Promise<AgyTestResult> {
     if (this.isLoggingIn(id)) return Promise.reject(new HttpError(409, '该账号正在登录'));
     const stored = this.find(id);
     if (stored && !this.usable(stored.dir)) return Promise.reject(this.wrongMode());
@@ -1253,8 +1254,11 @@ export class AgyAccounts {
     if (!this.vm(id) && !agyPath) return Promise.reject(new HttpError(503, '没有安装 Antigravity CLI（agy）'));
     if (!hasTokenFile(dir)) return Promise.reject(new HttpError(400, '该账号还没有登录'));
 
+    if (caller?.aborted) return Promise.reject(caller.reason);
     const existing = this.testing.get(id);
-    if (existing) return existing;
+    if (existing) return existing.wait(caller);
+    const controller = caller && new AbortController();
+    const signal = controller?.signal;
 
     const key = { family: 'agy', id } as const;
     if (this.drainingTests.has(id)) return Promise.reject(new HttpError(409, '该账号暂不可用'));
@@ -1275,10 +1279,11 @@ export class AgyAccounts {
         return res;
       })
       .finally(() => {
-        if (this.testing.get(id) === p) this.testing.delete(id);
+        if (this.testing.get(id)?.work === p) this.testing.delete(id);
       });
-    this.testing.set(id, p);
-    return p;
+    const probe = new SharedProbe(p, controller);
+    this.testing.set(id, probe);
+    return probe.wait(caller);
   }
 
   private async execEngineTest(

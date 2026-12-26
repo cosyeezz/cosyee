@@ -240,6 +240,40 @@ function makeAccounts(opts: { running?: number | Record<string, number>; extraDe
   return { store, sessionStore, accounts, events, proc: () => proc!, env: () => env!, stopMatch: () => stopMatch };
 }
 
+it.each(['fetchCliModels', 'fetchUsage'] as const)('连通性测试取消传到 %s，最后一个等待者离开才停止', async stage => {
+  const pending = vi.fn((_dir?: string | null, signal?: AbortSignal) => new Promise<null>(resolve => {
+    signal?.addEventListener('abort', () => resolve(null), { once: true });
+  }));
+  const a = makeAccounts({ extraDeps: { [stage]: pending, runTest: async () => ({ ok: true, ms: 1, model: 'm' }) } });
+  const { id } = addAccount(a, 'test-user', 'Test');
+  const first = new AbortController(), second = new AbortController();
+  const one = a.accounts.testAccount(id, first.signal);
+  const two = a.accounts.testAccount(id, second.signal);
+  await vi.waitFor(() => expect(pending).toHaveBeenCalledOnce());
+  const signal = pending.mock.calls[0][1];
+  first.abort();
+  expect(signal?.aborted).toBe(false);
+  await expect(one).rejects.toMatchObject({ name: 'AbortError' });
+  second.abort();
+  await expect(two).rejects.toMatchObject({ name: 'AbortError' });
+  expect(signal?.aborted).toBe(true);
+});
+
+it('首个请求断开，复用测试的第二个请求仍取得成功结果', async () => {
+  let finish!: () => void;
+  const fetchCliModels = vi.fn(() => new Promise<null>(r => { finish = () => r(null); }));
+  const a = makeAccounts({ extraDeps: { fetchCliModels, runTest: async () => ({ ok: true, ms: 1, model: 'm' }) } });
+  const { id } = addAccount(a, 'test-user', 'Test');
+  const first = new AbortController();
+  const one = a.accounts.testAccount(id, first.signal).catch(() => null);
+  const two = a.accounts.testAccount(id);
+  first.abort();
+  finish();
+  await expect(two).resolves.toMatchObject({ ok: true });
+  expect(await one).toBeNull();
+  expect(fetchCliModels).toHaveBeenCalledOnce();
+});
+
 function seedBuddy(store: StateStore, id = 'buddy001') {
   store.accountDb.write([{ op: 'add', family: 'codebuddy', account: {
     id, label: '', dir: path.join(tmp, id), createdAt: 1, source: 'browser',

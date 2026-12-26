@@ -3,7 +3,7 @@ import type { IncomingMessage, ServerResponse } from 'node:http';
 import {
   familyOfKind, isAccountFamily, isAccountKind, isDelegateAccountGroup, MODEL_ALIASES,
   type AccountActionName, type AccountActionPayloadMap, type AccountKind, type ApiModelMap,
-  type LoginFlowEvent, type LoginFlowView, type PreviewApiModelsInput, type Route, type StartLoginInput,
+  type CancelLoginResult, type LoginFlowEvent, type LoginFlowView, type PreviewApiModelsInput, type Route, type StartLoginInput,
 } from '@cosyee/shared';
 import { EngineFault } from '../engine/contract.js';
 import { testOutput } from '../accountProbeOutput.js';
@@ -218,7 +218,7 @@ export function createManageRoutes({ facade: f, beginAccountMutation }: ManageRo
           else switch (id) {
             case 'cancel': {
               fields(b); const result = await f.cancelLogin(key);
-              send(own ? result : { status: result.status }); break;
+              send((own ? result : { status: result.status }) satisfies CancelLoginResult); break;
             }
             case 'code': fields(b, 'code'); send(await f.submitLoginCode(key, text(b.code))); break;
             case 'answer':

@@ -13,6 +13,7 @@ import { formatSpawnCmd, recordChild } from '../childRegistry.js';
 import { proxyPending, waitProxyReady, assertProxyReady } from '../proxy/runtime.js';
 import { type ChildProcess, spawn } from 'node:child_process';
 import crypto from 'node:crypto';
+import { SharedProbe } from './shared-probe.js';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -338,7 +339,7 @@ export class CodeBuddyAccounts {
   private switching: Promise<void> = Promise.resolve();
   private readonly cache = new Map<string, StatusCache>();
   private readonly probing = new Map<string, { generation: number; credKey: string; result: Promise<boolean> }>();
-  private readonly testing = new Map<string, Promise<AccountTestResult>>();
+  private readonly testing = new Map<string, SharedProbe<AccountTestResult>>();
   private readonly lastTests = new Map<string, AccountLastTest>();
   private readonly activeProbes = new Set<ChildProcess>();
   private readonly quota: Map<string, Map<string, CodeBuddyQuotaObserved>> = new Map();
@@ -1441,15 +1442,18 @@ export class CodeBuddyAccounts {
   }
 
   /** 一次性连通性测试（disabled 允许，同账号并发去重；保留 usage.quota → noteQuota 副作用；测完删本次会话文件） */
-  testAccount(id: string, signal?: AbortSignal): Promise<AccountTestResult> {
+  testAccount(id: string, caller?: AbortSignal): Promise<AccountTestResult> {
     const a = this.find(id);
     if (!a) return Promise.reject(new HttpError(404, '账号不存在'));
     const blocked = this.deps.hostBlocked?.(id);
     if (blocked) return Promise.reject(new HttpError(409, blocked));
     const binPath = this.resolveFn();
     if (!binPath) return Promise.reject(new HttpError(503, '没有安装 CodeBuddy Code'));
+    if (caller?.aborted) return Promise.reject(caller.reason);
     const existing = this.testing.get(id);
-    if (existing) return existing;
+    if (existing) return existing.wait(caller);
+    const controller = caller && new AbortController();
+    const signal = controller?.signal;
 
     const key = { family: 'codebuddy' as const, id };
     const row = this.db.get(key);
@@ -1478,11 +1482,12 @@ export class CodeBuddyAccounts {
         return res;
       })
       .finally(() => {
-        if (this.testing.get(id) === p) this.testing.delete(id);
+        if (this.testing.get(id)?.work === p) this.testing.delete(id);
         use.release();
       });
-    this.testing.set(id, p);
-    return p;
+    const probe = new SharedProbe(p, controller);
+    this.testing.set(id, probe);
+    return probe.wait(caller);
   }
 
   private async execTestAccount(binPath: string, ref: CodeBuddyAccountRef, signal?: AbortSignal): Promise<AccountTestResult> {

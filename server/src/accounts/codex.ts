@@ -5,6 +5,7 @@
 import { assertProxyReady } from '../proxy/runtime.js';
 import { type ChildProcess, spawn } from 'node:child_process';
 import crypto from 'node:crypto';
+import { SharedProbe } from './shared-probe.js';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -241,7 +242,7 @@ export class CodexAccounts implements CodexAccountSource {
   private disposed = false;
   private readonly cache = new Map<string, ProbeCache>();
   private readonly probing = new Map<string, { generation: number; promise: Promise<boolean> }>();
-  private readonly testing = new Map<string, Promise<AccountTestResult & { quota?: CodexQuota | null }>>();
+  private readonly testing = new Map<string, SharedProbe<AccountTestResult & { quota?: CodexQuota | null }>>();
   private readonly lastTests = new Map<string, { generation: number; value: AccountLastTest }>();
   private readonly now: () => number;
   private readonly resolveFn: () => CodexInfo | null;
@@ -1704,7 +1705,7 @@ export class CodexAccounts implements CodexAccountSource {
     return this.runTestAccount(id, true, signal).then(({ quota: _q, ...res }) => res);
   }
 
-  private runTestAccount(id: string, manual: boolean, signal?: AbortSignal): Promise<AccountTestResult & { quota?: CodexQuota | null }> {
+  private runTestAccount(id: string, manual: boolean, caller?: AbortSignal): Promise<AccountTestResult & { quota?: CodexQuota | null }> {
     if (this.isLoggingIn(id)) return Promise.reject(new HttpError(409, '该账号正在登录'));
     const key = { family: 'codex', id } as const;
     const db = this.deps.store.accountDb;
@@ -1719,8 +1720,11 @@ export class CodexAccounts implements CodexAccountSource {
     if (!info && !vm) return Promise.reject(new HttpError(503, '没有安装 Codex CLI'));
     if (!hasCodexAuthFile(acc.dir)) return Promise.reject(new HttpError(400, '该账号还没有登录'));
 
+    if (caller?.aborted) return Promise.reject(caller.reason);
     const existing = this.testing.get(id);
-    if (existing) return existing;
+    if (existing) return existing.wait(caller);
+    const controller = caller && new AbortController();
+    const signal = controller?.signal;
 
     const valid = this.captureTask(id, manual);
     const current = () => !signal?.aborted && valid();
@@ -1747,10 +1751,11 @@ export class CodexAccounts implements CodexAccountSource {
       })
       .finally(() => {
         use.release();
-        if (this.testing.get(id) === p) this.testing.delete(id);
+        if (this.testing.get(id)?.work === p) this.testing.delete(id);
       });
-    this.testing.set(id, p);
-    return p;
+    const probe = new SharedProbe(p, controller);
+    this.testing.set(id, probe);
+    return probe.wait(caller);
   }
 
   private async execTestAccount(
