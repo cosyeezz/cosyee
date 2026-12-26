@@ -28,6 +28,7 @@ import { EngineFault, type DriverProcess } from '../engine/contract.js';
 import { isIsolatedDir, isolatedAccountsRoot } from './isolated.js';
 import { ensureLinks, removeLink, unlinkShared } from './links.js';
 import { lstat } from './fs.js';
+import { cleanupStagingDirs, discardStagingDirSync } from './loginStaging.js';
 import { fetchModelList } from './model-list.js';
 import type { ModelMapSource } from './model-map-source.js';
 import { SNAPSHOT_FILE, syncMcp } from './mcp-sync.js';
@@ -1061,6 +1062,13 @@ export class Accounts {
       }
     }
     if (changes.length) this.db.write(changes);
+    const activeLoginDirs = this.login ? new Set([pathKey(this.login.dir)]) : undefined;
+    cleanupStagingDirs({
+      roots: [this.accountRoot(), ...(this.isolated ? [isolatedAccountsRoot('kirocli')] : [])],
+      family: 'claude',
+      db: this.db,
+      activeDirs: activeLoginDirs,
+    });
     setActiveConfigDir(this.activeDir());
     // 启动时所有账号都还没有进程：逐个补链接并同步 MCP（不只当前账号，并行运行的账号早就可能与主文件漂移）
     const initIds = [...(this.isDefaultVisible() ? [DEFAULT_ID] : []), ...this.s.list.map((a) => a.id)];
@@ -1575,7 +1583,8 @@ export class Accounts {
       return { id, dir };
     }
     if (ensureLinks(baseClaudeHome(), dir).includes('projects')) {
-      this.discardDir(dir);
+      this.pendingSync.delete(dir);
+      discardStagingDirSync({ dir, root: accountsRoot(), family: 'claude', db: this.db, isProtected: accId => this.isDirProtected(accId) });
       throw new HttpError(500, '无法在账号目录里创建共享链接');
     }
     this.sync(dir);
@@ -1594,7 +1603,8 @@ export class Accounts {
       writeApiConfig(dir, { baseUrl: '', apiKey: '', authType: 'apiKey', kiro: { method, cli: true } });
       this.commitNewKiro(id, dir, typeof label === 'string' ? label : '');
     } catch (e) {
-      this.discardDir(dir);
+      this.pendingSync.delete(dir);
+      discardStagingDirSync({ dir, root, family: 'claude', db: this.db, isProtected: accId => this.isDirProtected(accId) });
       if (e instanceof HttpError) throw e;
       throw new HttpError(500, '无法创建待登录账号');
     }
@@ -1633,7 +1643,8 @@ export class Accounts {
         writeApiConfig(dir, { baseUrl: base, apiKey, authType: 'apiKey', codebuddy: { accountId: codebuddyAccountId } });
         this.commitNewKiro(id, dir, label || this.deps.codebuddyInfo?.(codebuddyAccountId)?.name || '', models, source);
       } catch {
-        this.discardDir(dir);
+        this.pendingSync.delete(dir);
+        discardStagingDirSync({ dir, root: accountsRoot(), family: 'claude', db: this.db, isProtected: accId => this.isDirProtected(accId) });
         throw new HttpError(500, '无法登记 CodeBuddy 账号');
       }
       return id;
@@ -1834,7 +1845,9 @@ export class Accounts {
 
   /** Kiro 登录失败时清理未登记的新目录 */
   discardKiroDir(dir: string): void {
-    this.discardDir(dir);
+    this.pendingSync.delete(dir);
+    const root = isIsolatedDir(dir, 'kirocli') ? isolatedAccountsRoot('kirocli') : accountsRoot();
+    discardStagingDirSync({ dir, root, family: 'claude', db: this.db, isProtected: accId => this.isDirProtected(accId) });
   }
 
   /** origin 仅限定候选。完整路径与凭据在原目录比较，空地址不等同于显式官方域名。 */
@@ -1976,7 +1989,9 @@ export class Accounts {
         this.db.write([{ op: 'add', family: 'claude', api,
           account: { id, label: cleanLabel(opts.label), dir, createdAt: this.now() } }], revision);
       } catch {
-        this.discardDir(dir);
+        this.pendingSync.delete(dir);
+        const root = isolated ? isolatedAccountsRoot('claude') : accountsRoot();
+        discardStagingDirSync({ dir, root, family: 'claude', db: this.db, isProtected: accId => this.isDirProtected(accId) });
         throw new HttpError(500, '无法添加 API 账号');
       }
       if (!isolated) this.sync(dir);
@@ -2103,7 +2118,8 @@ export class Accounts {
       ], revision);
       if (!committed) throw new Error('账号库版本已变化');
     } catch (e) {
-      this.discardDir(dir);
+      this.pendingSync.delete(dir);
+      discardStagingDirSync({ dir, root, family: 'claude', db: this.db, isProtected: accId => this.isDirProtected(accId) });
       if (e instanceof HttpError) throw e;
       throw new HttpError(500, '无法创建待登录账号');
     }
@@ -2388,7 +2404,11 @@ export class Accounts {
       job.proc = null;
       void job.endPage?.().catch(() => {});
       st.url = null;
-      if (st.error && !job.target) this.discardDir(job.dir);
+      if (st.error && !job.target) {
+        this.pendingSync.delete(job.dir);
+        const root = isIsolatedDir(job.dir, 'claude') ? isolatedAccountsRoot('claude') : accountsRoot();
+        discardStagingDirSync({ dir: job.dir, root, family: 'claude', db: this.db, isProtected: accId => this.isDirProtected(accId) });
+      }
     }
     st.accountId = id;
     st.status = 'done';
@@ -2405,16 +2425,9 @@ export class Accounts {
     }
   }
 
-  /** 丢弃没登录成功的新账号目录（只删 accountsRoot 下、未登记的目录） */
-  private discardDir(dir: string): void {
-    this.pendingSync.delete(dir);
-    try {
-      const id = path.basename(dir);
-      if (!ACCOUNT_ID_RE.test(id) || this.db.hasReservedId(claudeKey(id)) || this.db.hasReservedDir(dir)
-        || Object.values(this.s.sessions).includes(id) || this.isLoggingIn(id) || this.deps.running(id)
-        || this.deps.processes?.(id)) return;
-      this.removeDir(dir);
-    } catch { /* 留着也无害 */ }
+  private isDirProtected(id: string): boolean {
+    return Object.values(this.s.sessions).includes(id) || this.isLoggingIn(id)
+      || this.deps.running(id) > 0 || (this.deps.processes?.(id) ?? 0) > 0;
   }
 
   /** 服务关闭时：结束进行中的登录进程，停止重置探测调度 */

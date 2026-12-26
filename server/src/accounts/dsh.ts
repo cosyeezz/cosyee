@@ -41,7 +41,8 @@ import {
   writeDshAccountMeta,
 } from './dsh-status.js';
 import { accountUseCount, acquireAccountDiagnosticUse, acquireAccountUse, assertAccountAvailable, type AccountUseLease } from './account-purge.js';
-import { AuthFileRollbackError, lstat, mkdirPrivate, replaceAuthFiles, cleanupEmptyAccountDirs, safeRemoveAccountDir } from './fs.js';
+import { AuthFileRollbackError, lstat, replaceAuthFiles, cleanupEmptyAccountDirs } from './fs.js';
+import { allocateStagingDir, cleanupStagingDirs, discardStagingDir, hasStagingMarker } from './loginStaging.js';
 import {
   TEST_TIMEOUT_MS,
   cleanupDshSessionFile,
@@ -370,6 +371,13 @@ export class DshAccounts {
   init(): void {
     const id = this.activeId();
     if (id !== this.s.active) this.db.write([{ op: 'active', family: 'dsh', id }]);
+    const activeLoginDirs = this.login ? new Set([pathKey(this.login.loginDir)]) : undefined;
+    cleanupStagingDirs({
+      roots: [dshAccountsRoot()],
+      family: 'dsh',
+      db: this.db,
+      activeDirs: activeLoginDirs,
+    });
     this.cleanupOrphanDirs();
   }
 
@@ -378,6 +386,7 @@ export class DshAccounts {
       const db = this.db;
       if (db.hasReservedId({ family: 'dsh', id: name }) || db.hasReservedDir(full)) return false;
       if (this.login && pathKey(this.login.loginDir) === pathKey(full)) return false;
+      if (hasStagingMarker(full)) return false;
       return !lstat(path.join(full, DSH_CRED_FILE));
     });
   }
@@ -803,16 +812,6 @@ export class DshAccounts {
     return { ...this.login.state };
   }
 
-  private allocDir(): string {
-    const root = dshAccountsRoot();
-    let id = newId();
-    while (this.db.hasReservedId({ family: 'dsh', id }) || this.db.hasReservedDir(path.join(root, id)) || fs.existsSync(path.join(root, id))) id = newId();
-    const dir = path.join(root, id);
-    mkdirPrivate(dir);
-    ensureDshHome(dir);
-    return dir;
-  }
-
   private loginTarget(id: string, expected?: LoginTarget, job?: LoginJob): LoginTarget {
     if (id === 'default' || !ACCOUNT_ID_RE.test(id)) throw new HttpError(404, '账号不存在');
     const key = { family: 'dsh' as const, id };
@@ -896,16 +895,16 @@ export class DshAccounts {
       }
       if (this.disposed) throw new HttpError(503, '服务已关闭');
       const state: AccountLogin = { loginId: newId(), status: 'done', url: null, accountId: target?.id ?? null, error: null, method: 'apiKey' };
-      const tmp = this.allocDir();
+      const tmp = allocateStagingDir({ root: dshAccountsRoot(), family: 'dsh', db: this.db, mark: false, prepare: ensureDshHome }).dir;
       try {
         fs.writeFileSync(path.join(tmp, DSH_CRED_FILE), renderApiKeyCredentials(apiKey), { mode: 0o600 });
         writeDshAccountMeta(tmp, { method: 'apiKey', baseUrl });
       } catch {
-        await this.discardDir(tmp);
+        await discardStagingDir({ dir: tmp, root: dshAccountsRoot(), family: 'dsh', db: this.db });
         throw new HttpError(500, '保存 API Key 失败');
       }
       const id = await this.commitLogin(tmp, target, label, hash, 'apiKey', null, quota).catch(async (e: unknown) => {
-        await this.discardDir(tmp);
+        await discardStagingDir({ dir: tmp, root: dshAccountsRoot(), family: 'dsh', db: this.db });
         throw e instanceof HttpError ? e : new HttpError(500, e instanceof AuthFileRollbackError ? e.message : '保存 API Key 失败');
       });
       state.accountId = id;
@@ -958,7 +957,7 @@ export class DshAccounts {
           { op: 'observe', key, generation, value },
         ]);
       });
-      await this.discardDir(tmp);
+      await discardStagingDir({ dir: tmp, root: dshAccountsRoot(), family: 'dsh', db: this.db });
       this.probing.delete(id);
       this.lastTests.delete(id);
       this.lastRunRefresh.delete(id);
@@ -975,7 +974,7 @@ export class DshAccounts {
   }
 
   private startAccountLogin(target: LoginTarget | null, label: string): AccountLogin {
-    const loginDir = this.allocDir();
+    const loginDir = allocateStagingDir({ root: dshAccountsRoot(), family: 'dsh', db: this.db, mark: false, prepare: ensureDshHome }).dir;
     const verifier = b64url(crypto.randomBytes(32));
     const challenge = b64url(crypto.createHash('sha256').update(verifier).digest());
     const oauthState = b64url(crypto.randomBytes(24));
@@ -1171,7 +1170,7 @@ export class DshAccounts {
       this.closeServer(job);
       st.status = 'failed';
       st.error = msg;
-      await this.discardDir(job.loginDir);
+      await discardStagingDir({ dir: job.loginDir, root: dshAccountsRoot(), family: 'dsh', db: this.db });
       this.deps.onChanged?.();
     };
     if (job.cancelled) return fail('已取消');
@@ -1192,14 +1191,6 @@ export class DshAccounts {
     st.status = 'done';
     st.error = null;
     this.deps.onChanged?.();
-  }
-
-  private async discardDir(dir: string): Promise<void> {
-    if (!dir) return;
-    try {
-      if (this.db.hasReservedDir(dir)) return;
-      await safeRemoveAccountDir(dir, dshAccountsRoot());
-    } catch { /* 留着也无害，下次启动超过 1 小时会被清理 */ }
   }
 
   /** 一次性连通性测试（disabled 允许，同账号并发去重；测完清理本次会话文件） */

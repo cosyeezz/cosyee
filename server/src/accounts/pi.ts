@@ -35,7 +35,8 @@ import { parseHelperLine, PI_LOGIN_HELPER_SOURCE } from '../delegate/piLoginHelp
 import { piAccountsRoot, pathKey } from '../paths.js';
 import { ACCOUNT_ID_RE, HttpError, PI_PROVIDER_RE, effectiveDefaultAccount, type PiStoredAccount, type StateStore } from '../workspaces.js';
 import { accountUseCount, acquireAccountDiagnosticUse, acquireAccountUse, assertAccountAvailable, type AccountUseLease } from './account-purge.js';
-import { AuthFileRollbackError, mkdirPrivate, replaceAuthFiles, cleanupEmptyAccountDirs, safeRemoveAccountDir } from './fs.js';
+import { AuthFileRollbackError, replaceAuthFiles, cleanupEmptyAccountDirs } from './fs.js';
+import { allocateStagingDir, cleanupStagingDirs, discardStagingDir, hasStagingMarker } from './loginStaging.js';
 import { ensurePiAgentDir, piAccountEnv } from './pi-env.js';
 import {
   authFile,
@@ -481,6 +482,13 @@ export class PiAccounts implements PiAccountSource {
     if (this.s.active && !this.find(this.s.active)) {
       this.db.write([{ op: 'active', family: 'pi', id: null }]);
     }
+    const activeLoginDirs = this.login ? new Set([pathKey(this.login.loginDir)]) : undefined;
+    cleanupStagingDirs({
+      roots: [this.rootFn()],
+      family: 'pi',
+      db: this.db,
+      activeDirs: activeLoginDirs,
+    });
     this.cleanupOrphanDirs();
   }
 
@@ -489,6 +497,7 @@ export class PiAccounts implements PiAccountSource {
       const db = this.db;
       if (db.hasReservedId({ family: 'pi', id: name }) || db.hasReservedDir(full)) return false;
       if (this.login && pathKey(this.login.loginDir) === pathKey(full)) return false;
+      if (hasStagingMarker(full)) return false;
       return !fs.existsSync(path.join(full, 'auth.json'));
     });
   }
@@ -668,16 +677,6 @@ export class PiAccounts implements PiAccountSource {
     return { ...this.login.state };
   }
 
-  private allocTempDir(): string {
-    const root = this.rootFn();
-    let id = newId();
-    while (this.db.hasReservedId({ family: 'pi', id }) || this.db.hasReservedDir(path.join(root, id)) || fs.existsSync(path.join(root, id))) id = newId();
-    const dir = path.join(root, id);
-    mkdirPrivate(dir);
-    ensurePiAgentDir(dir);
-    return dir;
-  }
-
   async manageModels(id: string, request: Parameters<typeof managePiCustomModels>[1]) {
     const account = this.accountFor(id);
     if (!account) throw new HttpError(409, 'Pi 账号不可用，请检查登录和启用状态');
@@ -774,7 +773,7 @@ export class PiAccounts implements PiAccountSource {
       oauthModule = file;
     }
 
-    const loginDir = this.allocTempDir();
+    const loginDir = allocateStagingDir({ root: this.rootFn(), family: 'pi', db: this.db, mark: false, prepare: ensurePiAgentDir }).dir;
     const state: AccountLogin = {
       loginId: newId(),
       status: 'starting',
@@ -804,7 +803,7 @@ export class PiAccounts implements PiAccountSource {
     if (target) {
       const use = acquireAccountUse(this.db, { family: 'pi', id: target.id });
       if (!use) {
-        void this.discardDir(loginDir);
+        void discardStagingDir({ dir: loginDir, root: this.rootFn(), family: 'pi', db: this.db });
         throw new HttpError(409, '该账号暂不可用');
       }
       target.use = use;
@@ -817,7 +816,7 @@ export class PiAccounts implements PiAccountSource {
       } catch {
         this.login = null;
         target?.use?.release();
-        void this.discardDir(loginDir);
+        void discardStagingDir({ dir: loginDir, root: this.rootFn(), family: 'pi', db: this.db });
         throw new HttpError(500, '无法启动登录');
       }
       job.timer = setTimeout(() => {
@@ -1082,8 +1081,8 @@ export class PiAccounts implements PiAccountSource {
       st.prompt = null;
       st.progress = null;
       const p = job.proc;
-      if (p && p.exitCode === null && p.signalCode === null) p.once('close', () => void this.discardDir(job.loginDir));
-      else void this.discardDir(job.loginDir);
+      if (p && p.exitCode === null && p.signalCode === null) p.once('close', () => void discardStagingDir({ dir: job.loginDir, root: this.rootFn(), family: 'pi', db: this.db }));
+      else void discardStagingDir({ dir: job.loginDir, root: this.rootFn(), family: 'pi', db: this.db });
       this.notify();
     };
     if (job.cancelled) return fail('已取消');
@@ -1125,7 +1124,7 @@ export class PiAccounts implements PiAccountSource {
       } catch (e) {
         return fail(e instanceof AuthFileRollbackError ? e.message : '更新登录凭据失败');
       }
-      await this.discardDir(job.loginDir);
+      await discardStagingDir({ dir: job.loginDir, root: this.rootFn(), family: 'pi', db: this.db });
       this.authErrors.delete(stored.id);
       this.authErrorAt.delete(stored.id);
       this.lastTests.delete(stored.id);
@@ -1161,13 +1160,6 @@ export class PiAccounts implements PiAccountSource {
     st.prompt = null;
     st.progress = null;
     this.notify();
-  }
-
-  private async discardDir(dir: string): Promise<void> {
-    try {
-      if (this.db.hasReservedDir(dir)) return;
-      await safeRemoveAccountDir(dir, this.rootFn());
-    } catch { /* 下次启动超过 1 小时会被清理 */ }
   }
 
   /** 一次性连通性测试（disabled 允许，同账号并发去重；--no-session 不留会话文件） */

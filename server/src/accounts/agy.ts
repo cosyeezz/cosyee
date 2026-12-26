@@ -25,6 +25,7 @@ import { agyQuotaToSnapshot } from './agy-reset-probe.js';
 import { ResetProbeScheduler } from './reset-probe.js';
 import { type AgyStatus, fetchAgyStatus, findLsPort } from './agy-status.js';
 import { hashEmail, lstat, mkdirPrivate, AuthFileRollbackError, replaceAuthFiles, retrySilently, cleanupEmptyAccountDirs, safeRemoveAccountDir, safeRemoveTreeSync } from './fs.js';
+import { allocateStagingDir, cleanupStagingDirs, discardStagingDir, hasStagingMarker } from './loginStaging.js';
 import { stripAnsi, type VmLogin } from './index.js';
 import { isIsolatedDir, isolatedAccountsRoot } from './isolated.js';
 import { EngineFault } from '../engine/contract.js';
@@ -503,6 +504,13 @@ export class AgyAccounts {
     const id = this.activeId();
     // 虚拟机模式不改本机模式记下的当前账号
     if (!this.isolated && this.s.active !== id) this.deps.store.accountDb.write([{ op: 'active', family: 'agy', id }]);
+    const activeLoginDirs = this.login ? new Set([pathKey(this.login.loginDir)]) : undefined;
+    cleanupStagingDirs({
+      roots: [this.root()],
+      family: 'agy',
+      db: this.deps.store.accountDb,
+      activeDirs: activeLoginDirs,
+    });
     this.cleanupOrphanDirs();
     if (this.isolated) {
       for (const { dir } of this.s.list) {
@@ -537,6 +545,7 @@ export class AgyAccounts {
       const db = this.deps.store.accountDb;
       if (db.hasReservedId({ family: 'agy', id: name }) || db.hasReservedDir(full)) return false;
       if (this.login && pathKey(this.login.loginDir) === pathKey(full)) return false;
+      if (hasStagingMarker(full)) return false;
       return !hasTokenFile(full);
     });
   }
@@ -1529,15 +1538,6 @@ export class AgyAccounts {
     return { dir, generation: row.generation, identityHash: row.identityHash };
   }
 
-  private allocAccountDir(root: string): string {
-    let id = newId();
-    const db = this.deps.store.accountDb;
-    while (db.hasReservedId({ family: 'agy', id }) || db.hasReservedDir(path.join(root, id)) || fs.existsSync(path.join(root, id))) id = newId();
-    const dir = path.join(root, id);
-    mkdirPrivate(dir);
-    return dir;
-  }
-
   /** 添加账号（不传 accountId）或重新登录：后台运行 agy acp --login，不弹浏览器，等待粘贴授权码 */
   startLogin(opts: { label?: unknown; accountId?: unknown }): AccountLogin {
     const agyPath = this.isolated ? null : this.resolveFn();
@@ -1556,7 +1556,7 @@ export class AgyAccounts {
     const original = target !== null ? this.reloginTarget(target) : null;
     if (original && !this.usable(original.dir)) throw this.wrongMode();
     // 重新登录也先登录到临时目录，成功后再只替换令牌文件，失败不破坏原登录与会话记录
-    const loginDir = this.allocAccountDir(agyAccountsRoot());
+    const loginDir = allocateStagingDir({ root: agyAccountsRoot(), family: 'agy', db: this.deps.store.accountDb, mark: false }).dir;
 
     const state: AccountLogin = { loginId: newId(), status: 'starting', url: null, accountId: target, error: null };
     const job: LoginJob = {
@@ -1587,7 +1587,7 @@ export class AgyAccounts {
       proc = (this.deps.spawnLogin ?? defaultSpawnLogin)(agyPath, args, env);
     } catch (e) {
       job.use?.release();
-      void this.discardDir(loginDir);
+      void this.cleanupLoginDir(loginDir);
       if (e instanceof HttpError) throw e;
       throw new HttpError(500, '无法启动 agy 登录进程');
     }
@@ -1634,7 +1634,7 @@ export class AgyAccounts {
 
   /** 只登记独立目录，不启动进程、不发请求 */
   private createPending(label: unknown): string {
-    const dir = this.allocAccountDir(this.root());
+    const dir = allocateStagingDir({ root: this.root(), family: 'agy', db: this.deps.store.accountDb, mark: false }).dir;
     const id = path.basename(dir);
     const at = this.now();
     try {
@@ -1644,7 +1644,7 @@ export class AgyAccounts {
         { op: 'observe', key: { family: 'agy', id }, generation: 1, value: { at, login: { status: 'loggedOut' } } },
       ]);
     } catch {
-      void this.discardDir(dir);
+      void this.cleanupLoginDir(dir);
       throw new HttpError(500, '无法创建待登录账号');
     }
     this.deps.onChanged?.();
@@ -1840,10 +1840,10 @@ export class AgyAccounts {
             clearTimeout(job.cancelTimer);
             job.cancelTimer = null;
           }
-          void this.discardDir(job.loginDir);
+          void this.cleanupLoginDir(job.loginDir);
         });
       } else {
-        void this.discardDir(job.loginDir);
+        void this.cleanupLoginDir(job.loginDir);
       }
     };
 
@@ -1889,7 +1889,7 @@ export class AgyAccounts {
       }
       this.cache.delete(id);
       emailCache.delete(pathKey(path.join(job.original!.dir, TOKEN_FILE)));
-      void this.discardDir(job.loginDir);
+      void this.cleanupLoginDir(job.loginDir);
       job.use?.release();
       st.status = 'done';
       st.error = null;
@@ -1923,14 +1923,10 @@ export class AgyAccounts {
     this.deps.onChanged?.();
   }
 
-  /** 丢弃未登记的新账号 / 临时目录（只删 agyAccountsRoot 下、未登记的直接子目录） */
-  private async discardDir(dir: string): Promise<void> {
+  private async cleanupLoginDir(dir: string): Promise<void> {
     emailCache.delete(pathKey(path.join(dir, TOKEN_FILE)));
     await this.waitDirCleanups(dir);
-    try {
-      if (this.deps.store.accountDb.hasReservedDir(dir)) return;
-      await safeRemoveAccountDir(dir, this.root());
-    } catch { /* 留着也无害，下次启动超过 1 小时会被清理 */ }
+    await discardStagingDir({ dir, root: this.root(), family: 'agy', db: this.deps.store.accountDb });
   }
 
   /** 服务关闭时：结束进行中的登录与探测进程，停止重置探测调度，并触发探测残留清理 */
