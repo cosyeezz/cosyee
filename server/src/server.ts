@@ -151,7 +151,7 @@ import type { AvailableModel } from './delegate/models.js';
 import { AgyCli } from './delegate/agyCli.js';
 import { DelegateRecorder } from './delegate/record.js';
 import { delegateQuota } from './delegate/quota.js';
-import { setDelegatePluginDir } from './delegate/jobs.js';
+import { setDelegatePluginDir } from './delegate/agentResolution.js';
 import { TAILSCALE_MODE, connectionAllowed, isLoopbackAddr, listenAddress, originAllowed, requestAuthorized } from './security.js';
 import { Sessions } from './sessions.js';
 import { createEngineTextFactory } from './translate/engineText.js';
