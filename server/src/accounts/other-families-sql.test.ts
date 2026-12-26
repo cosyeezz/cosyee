@@ -1005,8 +1005,7 @@ describe('Pi 私有地址和被动观测', () => {
     });
     dispose.push(() => acc.dispose());
     const revision = store.accountDb.revision;
-    const job = acc.startLogin({ method: 'apiKey', accountId: key.id, apiKey: 'mock-private-value' });
-    await vi.waitFor(() => expect(acc.getLogin(job.loginId).status).toBe('done'));
+    await flows(acc).add({ method: 'apiKey', accountId: key.id, apiKey: 'mock-private-value' });
     expect(store.accountDb.revision).toBe(revision + 1);
     expect(store.accountDb.get(key)).toMatchObject({
       generation: 2, authType: 'apiKey', observation: { login: { status: 'loggedIn' } },
@@ -1022,12 +1021,12 @@ describe('Pi 私有地址和被动观测', () => {
       resolvePi: () => ({ rawPath: path.join(tmp, 'mock'), cliJs: null, pkgRoot: null, installKind: 'custom' }),
     });
     dispose.push(() => acc.dispose());
-    const job = acc.startLogin({ method: 'custom', apiKey: 'first', baseUrl: 'https://mock.invalid/original' });
-    expect(acc.currentLogin()?.loginId).toBe(job.loginId);
+    const { start, wait, facade, add } = flows(acc);
+    const job = start({ method: 'custom', apiKey: 'first', baseUrl: 'https://mock.invalid/original' });
+    expect(facade.getLogin(job)).toMatchObject({ flowId: job, status: 'waiting' });
+    const id = (await wait(job, 'done')).accountId!;
     expect(fetchModels).toHaveBeenCalledTimes(1);
-    await vi.waitFor(() => expect(acc.getLogin(job.loginId).status).toBe('done'));
-    expect(acc.currentLogin()).toBeNull();
-    const id = acc.getLogin(job.loginId).accountId!;
+    expect(facade.listLogins()).toHaveLength(0);
     const key = { family: 'pi' as const, id };
     const previous = store.accountDb.get(key)!;
     const dir = previous.dir!;
@@ -1041,10 +1040,8 @@ describe('Pi 私有地址和被动观测', () => {
       throw new Error('mock-secret');
     });
     try {
-      const failed = acc.startLogin(retry);
-      await vi.waitFor(() => expect(acc.getLogin(failed.loginId).status).toBe('failed'));
-      expect(acc.getLogin(failed.loginId).error).not.toContain('mock-secret');
-      expect(acc.currentLogin()).toBeNull();
+      expect((await wait(start(retry), 'failed')).error).not.toContain('mock-secret');
+      expect(facade.listLogins()).toHaveLength(0);
     } finally {
       write.mockRestore();
     }
@@ -1052,8 +1049,7 @@ describe('Pi 私有地址和被动观测', () => {
     expect(files()).toEqual(original);
     expect(fs.readdirSync(dir)).toEqual(entries);
     expect(store.accountDb.get(key)).toEqual(previous);
-    const done = acc.startLogin(retry);
-    await vi.waitFor(() => expect(acc.getLogin(done.loginId).status).toBe('done'));
+    expect(await add(retry)).toBe(id);
     expect(store.accountDb.get(key)).toMatchObject({ generation: 2, baseUrl: 'https://second.invalid' });
     expect(readCustomModels(dir)?.baseUrl).toBe(retry.baseUrl);
     expect(JSON.stringify(store.accountDb.get(key))).not.toContain('/private');
@@ -1069,9 +1065,8 @@ describe('Pi 私有地址和被动观测', () => {
     });
     dispose.push(() => acc.dispose());
     const login = { method: 'custom', apiKey: 'mock-key', baseUrl };
-    const job = acc.startLogin(login);
-    await vi.waitFor(() => expect(acc.getLogin(job.loginId).status).toBe('done'));
-    const id = acc.getLogin(job.loginId).accountId!;
+    const { start, wait, add } = flows(acc);
+    const id = await add(login);
     const key = { family: 'pi' as const, id };
     const row = () => store.accountDb.get(key)!;
     expect(row().baseUrl).toBe('https://mock.invalid');
@@ -1089,7 +1084,7 @@ describe('Pi 私有地址和被动观测', () => {
     expect(acc.loggedIn(id)).toBe(true);
     const releaseOld = acc.track(id);
     const retry = { method: 'custom', accountId: id, apiKey: 'mock-key-2' };
-    expect(() => acc.startLogin(retry)).toThrow(/任务/);
+    expect((await wait(start(retry), 'failed')).error).toMatch(/任务/);
     expect(fetchModels).toHaveBeenCalledTimes(1);
     store.accountDb.write([
       { op: 'invalidate', key },
@@ -1100,10 +1095,14 @@ describe('Pi 私有地址和被动观测', () => {
     expect(acc.loggedIn(id)).toBe(true);
     expect(row().observation?.login.status).toBe('loggedIn');
     releaseOld();
-    const again = acc.startLogin(retry);
+    let release!: () => void;
+    fetchModels.mockImplementationOnce(() => new Promise(resolve => { release = () => resolve(['sample']); }));
+    const again = start(retry);
+    await wait(again, 'waiting');
     expect(acc.isLoggingIn(id)).toBe(true);
     await expect(acc.remove(id)).rejects.toMatchObject({ status: 409 });
-    await vi.waitFor(() => expect(acc.getLogin(again.loginId).status).toBe('done'));
+    release();
+    await wait(again, 'done');
     expect(fetchModels).toHaveBeenLastCalledWith(baseUrl, 'mock-key-2');
     expect(row().generation).toBe(3);
     expect(acc.loggedIn(id)).toBe(true);

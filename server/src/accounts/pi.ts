@@ -8,7 +8,6 @@
 // 绝不对外返回或记录令牌 / Key；判重只存哈希。
 import { proxyPending, waitProxyReady, assertProxyReady } from '../proxy/runtime.js';
 import { type ChildProcess, spawn } from 'node:child_process';
-import crypto from 'node:crypto';
 import { SharedProbe } from './shared-probe.js';
 import { safeModelId } from './model-id.js';
 import fs from 'node:fs';
@@ -19,7 +18,6 @@ import {
   PI_PROVIDERS,
   type AccountDedupeResult,
   type AccountLastTest,
-  type AccountLogin,
   type AccountLoginPrompt,
   type AccountTestResult,
   type LedgerAccountKind,
@@ -37,7 +35,7 @@ import { parseHelperLine, PI_LOGIN_HELPER_SOURCE } from '../delegate/piLoginHelp
 import { piAccountsRoot, pathKey } from '../paths.js';
 import { ACCOUNT_ID_RE, HttpError, PI_PROVIDER_RE, effectiveDefaultAccount, type PiStoredAccount, type StateStore } from '../workspaces.js';
 import { accountUseCount, acquireAccountDiagnosticUse, acquireAccountUse, assertAccountAvailable, type AccountUseLease } from './account-purge.js';
-import { AuthFileRollbackError, replaceAuthFiles, cleanupEmptyAccountDirs } from './fs.js';
+import { replaceAuthFiles, cleanupEmptyAccountDirs } from './fs.js';
 import { fault } from '../engine/contract.js';
 import type { AccountPlace } from '@cosyee/shared';
 import type { AdapterInspection, AdapterLoginContext, AdapterLoginHandle, AdapterLoginOutcome } from './types.js';
@@ -74,9 +72,7 @@ import {
 } from './reset-probe.js';
 import { cleanLabel } from './label.js';
 
-const LOGIN_TIMEOUT_MS = 10 * 60_000;
 const ORPHAN_MAX_AGE_MS = 60 * 60_000;
-const CANCEL_KILL_GRACE_MS = 1500;
 const ANSWER_MAX = 8192;
 /** Pi 账号认证失败标记的有效期：过期后再试一次（凭据可能在外面刷新过） */
 const AUTH_ERROR_TTL = 15 * 60_000;
@@ -108,7 +104,6 @@ export interface PiAccountsDeps {
   /** 自定义接口：普通 /models 全量列表（测试可注入 string[] 或能力对象） */
   fetchModels?: (baseUrl: string, apiKey: string) => Promise<unknown>;
   now?: () => number;
-  loginTimeoutMs?: number;
   baseEnv?: NodeJS.ProcessEnv;
   /** 测试替换：执行一次性连通性测试 */
   runTest?: (o: { info: PiInfo | null; account: PiAccountRef; signal: AbortSignal }) => Promise<AccountTestResult>;
@@ -132,9 +127,9 @@ interface AdapterAttempt {
 }
 
 interface LoginJob {
-  adapter?: AdapterAttempt;
+  adapter: AdapterAttempt;
   closed?: Promise<void>;
-  state: AccountLogin;
+  state: { url: string | null; userCode: string | null; prompt: AccountLoginPrompt | null; progress: string | null };
   method: PiLoginMethod;
   provider: string;
   proc: ChildProcess | null;
@@ -143,16 +138,10 @@ interface LoginJob {
   label: string;
   baseUrl: string | null;
   error: string | null;
-  timer: ReturnType<typeof setTimeout> | null;
-  cancelTimer: ReturnType<typeof setTimeout> | null;
   finishing: boolean;
   cancelled: boolean;
   /** 辅助脚本已报告 done（凭据已写入 auth.json） */
   succeeded?: boolean;
-}
-
-function newId(): string {
-  return crypto.randomBytes(5).toString('hex');
 }
 
 function killProc(proc: ChildProcess): void {
@@ -206,7 +195,6 @@ export class PiAccounts implements PiAccountSource {
   private readonly now: () => number;
   private readonly resolveFn: () => PiInfo | null;
   private readonly rootFn: () => string;
-  private readonly loginTimeoutMs: number;
   private readonly testTimeoutMs: number;
   private readonly baseEnv: NodeJS.ProcessEnv;
 
@@ -214,7 +202,6 @@ export class PiAccounts implements PiAccountSource {
     this.now = deps.now ?? Date.now;
     this.resolveFn = deps.resolvePi ?? (() => resolvePiInfo());
     this.rootFn = deps.accountsRoot ?? piAccountsRoot;
-    this.loginTimeoutMs = deps.loginTimeoutMs ?? LOGIN_TIMEOUT_MS;
     this.testTimeoutMs = deps.testTimeoutMs ?? TEST_TIMEOUT_MS;
     this.baseEnv = deps.baseEnv ?? process.env;
   }
@@ -224,7 +211,7 @@ export class PiAccounts implements PiAccountSource {
   }
 
   isLoggingIn(id: string): boolean {
-    return this.login?.target?.id === id && this.busy();
+    return this.login?.target?.id === id;
   }
 
   private get s() {
@@ -572,11 +559,11 @@ export class PiAccounts implements PiAccountSource {
 
   list(): PiAccountList {
     const installed = this.installed();
-    if (!installed && !this.deps.isVmAccount) return { installed: false, list: [], login: this.login ? { ...this.login.state } : null };
+    if (!installed && !this.deps.isVmAccount) return { installed: false, list: [], login: null };
     const activeId = this.activeId();
     const { kept: allKept, hiddenIds } = this.partition();
     const kept = installed ? allKept : allKept.filter((a) => this.deps.isVmAccount?.(a.id));
-    if (!installed && !kept.length) return { installed: false, list: [], login: this.login ? { ...this.login.state } : null };
+    if (!installed && !kept.length) return { installed: false, list: [], login: null };
     const list = kept.map((a) => this.entryOf(a, activeId));
     for (const e of list) if (this.deps.store.isAccountDisabled('pi', e.id)) e.disabled = true;
     for (const e of list) e.showInQuota = this.deps.store.isShownInQuota('pi', e.id);
@@ -593,7 +580,7 @@ export class PiAccounts implements PiAccountSource {
     return {
       installed,
       list,
-      login: this.login ? { ...this.login.state } : null,
+      login: null,
       ...(hiddenIds.length ? { duplicates: hiddenIds.length } : {}),
     };
   }
@@ -683,20 +670,6 @@ export class PiAccounts implements PiAccountSource {
 
   // ───────────── 登录 ─────────────
 
-  private busy(): boolean {
-    const st = this.login?.state.status;
-    return st === 'starting' || st === 'waiting';
-  }
-
-  currentLogin(): AccountLogin | null {
-    return this.login && this.busy() ? structuredClone(this.login.state) : null;
-  }
-
-  getLogin(loginId: string): AccountLogin {
-    if (!this.login || this.login.state.loginId !== loginId) throw new HttpError(404, '登录已结束或不存在');
-    return { ...this.login.state };
-  }
-
   async manageModels(id: string, request: Parameters<typeof managePiCustomModels>[1]) {
     const account = this.accountFor(id);
     if (!account) throw new HttpError(409, 'Pi 账号不可用，请检查登录和启用状态');
@@ -721,7 +694,7 @@ export class PiAccounts implements PiAccountSource {
     if (id === 'default' || !row?.provider || row.removedAt !== null || row.hiddenIdentity) return '这个账号不支持重新登录';
     if (row.place === 'vm') return 'Pi 账号只能在本机登录';
     if (!row.dir || !fs.statSync(row.dir, { throwIfNoEntry: false })?.isDirectory()) return '账号目录不存在，请重新添加';
-    return null;
+    return this.deps.loginBlocked?.(id) ?? null;
   }
 
   async inspectAccountDir(dir: string, place: AccountPlace): Promise<AdapterInspection> {
@@ -745,7 +718,7 @@ export class PiAccounts implements PiAccountSource {
     if (!row?.dir || row.removedAt !== null || row.hiddenIdentity || !row.provider) throw new HttpError(404, '账号不存在');
     if (this.disposed || row.disabled || row.family !== key.family || row.id !== id ||
         (expected && (expected.id !== id || expected.generation !== row.generation || expected.dir !== row.dir || expected.provider !== row.provider)) ||
-        (job && ((!job.adapter && this.login !== job) || job.cancelled || job.target !== expected))) {
+        (job && (job.cancelled || job.target !== expected))) {
       throw new HttpError(409, '账号状态已变化，请重新登录');
     }
     return { id, dir: row.dir, generation: row.generation, identityHash: row.identityHash, authType: row.authType, provider: row.provider };
@@ -758,19 +731,15 @@ export class PiAccounts implements PiAccountSource {
    * - custom {baseUrl, apiKey, models?}：models 留空时新账号自动读取，重登沿用原范围模式。
    * 重新登录时提供方沿用原账号的（自定义接口账号只能用 custom 重新填）。
    */
-  startLogin(opts: { method?: unknown; provider?: unknown; label?: unknown; accountId?: unknown; apiKey?: unknown; baseUrl?: unknown; models?: unknown }): AccountLogin {
-    return { ...this.runLogin(opts).state };
-  }
-
   async beginAccountLogin(ctx: AdapterLoginContext): Promise<AdapterLoginHandle> {
     ctx.signal.throwIfAborted();
     let attempt!: AdapterAttempt;
     const done = new Promise<AdapterLoginOutcome>((resolve, reject) => { attempt = { ctx, resolve, reject }; });
-    const job = this.runLogin({ ...ctx, accountId: ctx.mode === 'relogin' ? ctx.accountId : undefined, models: ctx.extra?.models }, attempt);
+    const job = this.runLogin(attempt);
     const cancel = () => {
       if (job.cancelled || job.finishing) return;
       job.cancelled = true;
-      this.terminateJobProc(job, true);
+      this.terminateJobProc(job);
       void this.finishLogin(job, '已取消');
     };
     ctx.signal.addEventListener('abort', cancel, { once: true });
@@ -779,7 +748,7 @@ export class PiAccounts implements PiAccountSource {
       done,
       submitAnswer: answer => {
         const data = answer as { promptId?: unknown; value?: unknown } | null;
-        this.answer(job.state.loginId, data?.promptId ?? job.state.prompt?.id, typeof answer === 'string' ? answer : data?.value);
+        this.answer(job, data?.promptId ?? job.state.prompt?.id, typeof answer === 'string' ? answer : data?.value);
       },
       cancel,
       cleanup: async () => {
@@ -790,20 +759,17 @@ export class PiAccounts implements PiAccountSource {
     };
   }
 
-  private runLogin(opts: Parameters<PiAccounts['startLogin']>[0], adapter?: AdapterAttempt): LoginJob {
+  private runLogin(adapter: AdapterAttempt): LoginJob {
+    const opts = adapter.ctx;
     const info = this.resolveFn();
     if (!info) throw new HttpError(503, '没有安装 Pi');
-    if (this.busy()) {
-      if (adapter) throw fault('CONFLICT', '已有一个登录正在进行，请完成或取消后再试', { retryable: true });
-      throw new HttpError(409, '已有一个登录正在进行');
-    }
+    if (this.login) throw fault('CONFLICT', '已有一个登录正在进行，请完成或取消后再试', { retryable: true });
     const method = opts.method;
     if (typeof method !== 'string' || !(METHODS as readonly string[]).includes(method)) throw new HttpError(400, '登录方式必须是 oauth、apiKey 或 custom');
 
     let target: LoginTarget | null = null;
-    if (opts.accountId !== undefined && opts.accountId !== null) {
-      if (typeof opts.accountId !== 'string') throw new HttpError(400, 'accountId 不合法');
-      const blocked = adapter ? this.reloginProblem(opts.accountId) : this.deps.loginBlocked?.(opts.accountId);
+    if (opts.mode === 'relogin') {
+      const blocked = this.reloginProblem(opts.accountId);
       if (blocked) throw new HttpError(409, blocked);
       target = this.loginTarget(opts.accountId);
     }
@@ -834,8 +800,9 @@ export class PiAccounts implements PiAccountSource {
         : target ? readCustomModels(target.dir)?.baseUrl ?? '' : '';
       if (!rawBaseUrl) throw new HttpError(400, '请填写接口地址');
       baseUrl = normalizeBaseUrl(rawBaseUrl);
-      if (!baseUrl) throw new HttpError(400, '接口地址必须是 http(s):// 开头的网址');
-      models = parseModelIds(typeof opts.models === 'string' || Array.isArray(opts.models) ? (opts.models as string | string[]) : '');
+      if (!baseUrl) throw new HttpError(400, '接口地址必须以 http 或 https 开头');
+      const rawModels = opts.extra?.models;
+      models = parseModelIds(typeof rawModels === 'string' || Array.isArray(rawModels) ? rawModels : '');
     }
 
     let oauthModule: string | null = null;
@@ -847,20 +814,10 @@ export class PiAccounts implements PiAccountSource {
       oauthModule = file;
     }
 
-    const loginDir = adapter && !target ? adapter.ctx.dir
-      : allocateStagingDir({ root: this.rootFn(), family: 'pi', db: this.db, mark: !!adapter, prepare: ensurePiAgentDir }).dir;
-    if (adapter && !target) ensurePiAgentDir(loginDir);
-    const state: AccountLogin = {
-      loginId: newId(),
-      status: 'starting',
-      url: null,
-      userCode: null,
-      provider,
-      prompt: null,
-      progress: null,
-      accountId: target?.id ?? null,
-      error: null,
-    };
+    const loginDir = !target ? opts.dir
+      : allocateStagingDir({ root: this.rootFn(), family: 'pi', db: this.db, mark: true, prepare: ensurePiAgentDir }).dir;
+    if (!target) ensurePiAgentDir(loginDir);
+    const state: LoginJob['state'] = { url: null, userCode: null, prompt: null, progress: null };
     const job: LoginJob = {
       adapter, state,
       method: method as PiLoginMethod,
@@ -871,8 +828,6 @@ export class PiAccounts implements PiAccountSource {
       label: cleanLabel(opts.label),
       baseUrl,
       error: null,
-      timer: null,
-      cancelTimer: null,
       finishing: false,
       cancelled: false,
     };
@@ -892,17 +847,12 @@ export class PiAccounts implements PiAccountSource {
       } catch {
         this.login = null;
         target?.use?.release();
-        if (!adapter || target) void this.discardLogin(job);
+        if (target) void this.discardLogin(job);
         throw new HttpError(500, '无法启动登录');
       }
-      if (adapter) return job;
-      job.timer = setTimeout(() => {
-        void this.finishLogin(job, '登录超时');
-        this.terminateJobProc(job, true);
-      }, this.loginTimeoutMs);
-      job.timer.unref?.();
     } else {
       state.progress = method === 'custom' && !models.length ? '正在读取接口的模型列表…' : '正在保存凭据…';
+      this.waiting(job);
       void (async () => {
         try {
           if (method === 'custom') {
@@ -992,7 +942,6 @@ export class PiAccounts implements PiAccountSource {
         }
       })();
     }
-    if (!adapter) this.notify();
     return job;
   }
 
@@ -1022,10 +971,6 @@ export class PiAccounts implements PiAccountSource {
     proc.stdin?.on('error', () => {});
     proc.on('error', () => void this.finishLogin(job, '启动登录进程失败'));
     proc.on('close', (code) => {
-      if (job.cancelTimer) {
-        clearTimeout(job.cancelTimer);
-        job.cancelTimer = null;
-      }
       // Windows 上 Node 退出时偶发 libuv 断言崩溃（0xC0000409），凭据已写好就按成功处理
       if ((code === 0 || job.succeeded) && !job.cancelled) void this.finishLogin(job, null);
       else if (code === 2 || job.cancelled) void this.finishLogin(job, '已取消');
@@ -1035,7 +980,7 @@ export class PiAccounts implements PiAccountSource {
 
   private onHelperLine(job: LoginJob, line: string): void {
     const m = parseHelperLine(line);
-    if (!m || job.state.status === 'done' || job.state.status === 'failed') return;
+    if (!m || job.finishing) return;
     const st = job.state;
     let changed = true;
     switch (m.t) {
@@ -1048,7 +993,6 @@ export class PiAccounts implements PiAccountSource {
           placeholder: m.placeholder ? m.placeholder.slice(0, 200) : null,
           options: kind === 'select' && m.options ? m.options.slice(0, 20).map((o) => ({ id: o.id.slice(0, 100), label: o.label.slice(0, 200), description: o.description ? o.description.slice(0, 300) : null })) : null,
         };
-        st.status = 'waiting';
         break;
       }
       case 'prompt_done':
@@ -1058,13 +1002,11 @@ export class PiAccounts implements PiAccountSource {
         if (/^https?:\/\//i.test(m.url)) {
           st.url = m.url;
           if (m.instructions) st.progress = sanitizeLogLine(m.instructions).slice(0, 300);
-          st.status = 'waiting';
         }
         break;
       case 'device':
         st.userCode = m.userCode.slice(0, 64);
         if (/^https?:\/\//i.test(m.url)) st.url = m.url;
-        st.status = 'waiting';
         break;
       case 'info':
         if (m.message) st.progress = sanitizeLogLine(m.message).slice(0, 300);
@@ -1089,16 +1031,13 @@ export class PiAccounts implements PiAccountSource {
   }
 
   private waiting(job: LoginJob): void {
-    if (!job.adapter) return this.notify();
     const { url, userCode, prompt, progress } = job.state;
     job.adapter.ctx.onWaiting({ authCode: 'none', url, userCode, prompt, progress, method: job.method });
   }
 
   /** 回答登录流程的问题 */
-  answer(loginId: string, promptId: unknown, value: unknown): void {
-    const job = this.login;
-    if (!job || job.state.loginId !== loginId) throw new HttpError(404, '登录已结束或不存在');
-    if (!this.busy()) throw new HttpError(409, '登录已结束');
+  private answer(job: LoginJob, promptId: unknown, value: unknown): void {
+    if (this.login !== job || job.finishing) throw new HttpError(409, '登录已结束');
     const p = job.state.prompt;
     if (!p || typeof promptId !== 'string' || p.id !== promptId) throw new HttpError(409, '这个问题已经过期了，请刷新');
     if (typeof value !== 'string' || value.length > ANSWER_MAX) throw new HttpError(400, '回答不合法');
@@ -1112,49 +1051,29 @@ export class PiAccounts implements PiAccountSource {
     this.waiting(job);
   }
 
-  private terminateJobProc(job: LoginJob, hard = false): void {
+  private terminateJobProc(job: LoginJob): void {
     const proc = job.proc;
     if (!proc || proc.exitCode !== null || proc.signalCode !== null) return;
     try {
       proc.stdin?.write(`${JSON.stringify({ t: 'cancel' })}\n`);
       proc.stdin?.end();
     } catch { /* ignore */ }
-    if (hard) {
-      killProc(proc);
-      return;
-    }
-    if (!job.cancelTimer) {
-      job.cancelTimer = setTimeout(() => {
-        job.cancelTimer = null;
-        killProc(proc);
-      }, CANCEL_KILL_GRACE_MS);
-      job.cancelTimer.unref?.();
-    }
-  }
-
-  cancelLogin(loginId: string): void {
-    const job = this.login;
-    if (!job || job.state.loginId !== loginId || !this.busy()) return;
-    job.cancelled = true;
-    this.terminateJobProc(job);
-    void this.finishLogin(job, '已取消');
+    killProc(proc);
   }
 
   private async finishLogin(job: LoginJob, error: string | null): Promise<void> {
-    const st = job.state;
-    const terminal = (): boolean => st.status === 'done' || st.status === 'failed';
-    if (terminal() || job.finishing) return;
+    if (job.finishing) return;
     job.finishing = true;
     try {
       if (job.closed) {
-        if (error && !job.cancelled) this.terminateJobProc(job, true);
+        if (error && !job.cancelled) this.terminateJobProc(job);
         await job.closed;
       }
       await this.completeLogin(job, error);
     } finally {
       job.target?.use?.release();
       if (job.target) delete job.target.use;
-      if (job.adapter && this.login === job) this.login = null;
+      if (this.login === job) this.login = null;
     }
   }
 
@@ -1163,21 +1082,9 @@ export class PiAccounts implements PiAccountSource {
   }
 
   private async completeLogin(job: LoginJob, error: string | null): Promise<void> {
-    const st = job.state;
-    const terminal = (): boolean => st.status === 'done' || st.status === 'failed';
-    if (job.timer) {
-      clearTimeout(job.timer);
-      job.timer = null;
-    }
-    const fail = (msg: string): void => {
-      if (terminal()) return;
-      st.status = 'failed';
-      st.error = msg;
-      st.prompt = null;
-      st.progress = null;
-      if (!job.adapter || job.target) void this.discardLogin(job);
-      if (job.adapter) job.adapter.reject(new Error(msg));
-      else this.notify();
+    const fail = async (msg: string) => {
+      if (job.target) await this.discardLogin(job);
+      job.adapter.reject(new Error(msg));
     };
     if (job.cancelled) return fail('已取消');
     if (error !== null) return fail(error);
@@ -1186,27 +1093,7 @@ export class PiAccounts implements PiAccountSource {
     const cred = readPiCredential(job.loginDir, job.provider);
     if (!cred) return fail('登录没有完成（没有拿到凭据）');
     const { identity, email } = piIdentity(job.provider, cred);
-    if (!job.adapter && identity && this.db.byIdentity('pi', identity).some((a) => a.id !== job.target?.id)) return fail('这个账号已经添加过了');
-    const outcome = this.prepareLogin(job, identity, email);
-    if (job.adapter) {
-      st.status = 'done';
-      job.adapter.resolve(outcome);
-      return;
-    }
-    const id = job.target?.id ?? path.basename(job.loginDir);
-    const commit = () => { outcome.commitAccount({ id, dir: outcome.dir, place: 'host', label: outcome.label ?? '', identityHash: identity, replaces: [] }); };
-    try {
-      if (outcome.swapCredentials) await outcome.swapCredentials(commit);
-      else commit();
-    } catch (e) {
-      return fail(e instanceof AuthFileRollbackError ? e.message : job.target ? '更新登录凭据失败' : '保存账号信息失败');
-    }
-    st.accountId = id;
-    st.status = 'done';
-    st.error = null;
-    st.prompt = null;
-    st.progress = null;
-    outcome.afterCommit?.();
+    job.adapter.resolve(this.prepareLogin(job, identity, email));
   }
 
   private prepareLogin(job: LoginJob, identity: string | null, email: string | null): AdapterLoginOutcome {
@@ -1223,16 +1110,16 @@ export class PiAccounts implements PiAccountSource {
       const key = { family, id: stored.id } as const;
       const names = job.method === 'custom' ? ['auth.json', 'models.json', PI_CAPABILITIES_FILE] : ['auth.json'];
       const discard = () => { void this.discardLogin(job); };
-      const signal = job.adapter?.ctx.signal;
-      signal?.addEventListener('abort', discard, { once: true });
+      const signal = job.adapter.ctx.signal;
+      signal.addEventListener('abort', discard, { once: true });
       return {
         previousIdentityHash: stored.identityHash ?? piIdentity(stored.provider, readPiCredential(stored.dir, stored.provider)).identity,
         canCompareIdentity: authType === 'oauth' && stored.authType !== 'apiKey' && stored.authType !== 'custom',
         dir: stored.dir, identityHash: identity, emailHint: email, label: job.label,
         swapCredentials: async commit => {
-          signal?.removeEventListener('abort', discard);
+          signal.removeEventListener('abort', discard);
           try {
-            signal?.throwIfAborted();
+            signal.throwIfAborted();
             this.loginTarget(stored.id, stored, job);
             this.deps.resetAccount?.(stored.id);
             this.loginTarget(stored.id, stored, job);
@@ -1240,13 +1127,17 @@ export class PiAccounts implements PiAccountSource {
           } finally { await this.discardLogin(job); }
         },
         commitAccount: () => {
-          signal?.throwIfAborted();
+          signal.throwIfAborted();
           this.loginTarget(stored.id, stored, job);
-          this.db.write([
-            { op: 'patch', key, patch: { identityHash: identity, authType, baseUrl: baseUrl ?? null } },
-            ...((stored.identityHash ?? null) === identity ? [{ op: 'invalidate' as const, key }] : []),
-            { op: 'observe', key, generation: stored.generation + 1, value },
-          ]);
+          try {
+            this.db.write([
+              { op: 'patch', key, patch: { identityHash: identity, authType, baseUrl: baseUrl ?? null } },
+              ...((stored.identityHash ?? null) === identity ? [{ op: 'invalidate' as const, key }] : []),
+              { op: 'observe', key, generation: stored.generation + 1, value },
+            ]);
+          } catch (e) {
+            throw e instanceof HttpError ? e : new HttpError(500, '更新登录凭据失败');
+          }
         },
         afterCommit: () => {
           this.authErrors.delete(stored.id);
@@ -1270,11 +1161,16 @@ export class PiAccounts implements PiAccountSource {
       canCompareIdentity: authType === 'oauth',
       dir, identityHash: identity, emailHint: email, label,
       commitAccount: commit => {
-        job.adapter?.ctx.signal.throwIfAborted();
-        commitStagedAccount(this.db, { op: 'add', family, account: { ...account, label: commit.label } }, [
-          { op: 'observe', key: { family, id }, generation: 1, value },
-          ...(!this.s.active ? [{ op: 'active' as const, family, id }] : []),
-        ], job.adapter ? commit : undefined);
+        job.adapter.ctx.signal.throwIfAborted();
+        try {
+          // 门面用编号兜底；Pi 的空标签需保留，展示时才按提供方命名。
+          commitStagedAccount(this.db, { op: 'add', family, account }, [
+            { op: 'observe', key: { family, id }, generation: 1, value },
+            ...(!this.s.active ? [{ op: 'active' as const, family, id }] : []),
+          ], commit);
+        } catch (e) {
+          throw e instanceof HttpError ? e : new HttpError(500, '保存账号信息失败');
+        }
       },
       afterCommit: () => this.notify(),
     };
@@ -1362,7 +1258,7 @@ export class PiAccounts implements PiAccountSource {
   }
 
   dispose(): void {
-    if (this.login && this.busy()) {
+    if (this.login && !this.login.finishing) {
       const job = this.login;
       job.cancelled = true;
       if (job.proc) killProc(job.proc);

@@ -11,4 +11,4 @@
 - 积分、用量账本切换 → ledger.md
 - 重置 → agy-reset-probe.md
 - SQLite/快照/运行位置/AccountRow.place → account-snapshot.md
-- 账号门面/旧 HTTP 入口移除/生产装配/无拓扑本机管理/占用校验/登录推送/manage 路由/展示组与并发校验/本机导入状态/登录发起者/管理器装配/登录临时身份与沙箱/出口核验与绑定回滚/登录流程/七类重登身份与查重/DeepSeek 登录句柄/Kiro 导入状态与虚拟机登录句柄/Kiro 换位置登录参数/API 延迟提交/授权码/暂存清理/换位置/moved_to → facade-login.md
+- 账号门面/旧 HTTP 入口移除/生产装配/无拓扑本机管理/占用校验/登录推送/manage 路由/展示组与并发校验/本机导入状态/登录发起者/管理器装配/登录临时身份与沙箱/出口核验与绑定回滚/登录流程/七类重登身份与查重/DeepSeek 与 Pi 登录句柄/Kiro 导入状态与虚拟机登录句柄/Kiro 换位置登录参数/API 延迟提交/授权码/暂存清理/换位置/moved_to → facade-login.md

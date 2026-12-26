@@ -26,6 +26,7 @@ paths:
 
 ## 概要
 
+- Pi 只由门面经适配器调用 `beginAccountLogin`。助手问题由句柄回答，取消时终止助手并等进程退出；自定义接口通过 `extra.models` 传模型，重登失败恢复凭据、模型和能力目录。
 - DeepSeek 只由门面经适配器调用 `beginAccountLogin`。管理器负责回调端口、授权作废和凭据换入；浏览器授权完成不代表已写库。总超时、查重与最终状态归登录流程，余额刷新仍独立核验身份。
 
 - Codex 的 `startLogin` 与 `beginAccountLogin` 共用 `launchLogin` / `finishLogin`，登录占位一直保留到进程关闭。旧入口自行查重并立即提交；门面新增在标记目录验凭据，同位置重复直接拒绝，另一位置重复等用户决定。换位置仍核对已有身份；Codex 重登只在 `swapCredentials` 内换入临时凭据，同步提交失败恢复旧文件，提交后再刷新缓存和通知。

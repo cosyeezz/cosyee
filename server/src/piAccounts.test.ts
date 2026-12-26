@@ -9,6 +9,7 @@ import { PassThrough } from 'node:stream';
 import { PI_CUSTOM_PROVIDER } from '@cosyee/shared';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { AccountSnapshotIndex } from './accounts/account-snapshot.js';
+import { loginFacade } from './accounts/managerLoginTestHelper.js';
 import { PiAccounts, type PiAccountsDeps } from './accounts/pi.js';
 import { Manager } from './claude/manager.js';
 import type { PiInfo } from './delegate/pi.js';
@@ -73,7 +74,7 @@ function fakeJwt(payload: Record<string, unknown>): string {
 
 let tmp: string;
 let store: StateStore;
-const instances: PiAccounts[] = [];
+const instances = new Map<PiAccounts, ReturnType<typeof loginFacade>>();
 beforeEach(async () => {
   tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'cosyee-pi-acc-'));
   for (const key of [
@@ -89,7 +90,8 @@ beforeEach(async () => {
   await store.load();
 });
 afterEach(async () => {
-  for (const acc of instances.splice(0)) acc.dispose();
+  for (const [acc, login] of instances) { await login.facade.dispose(); acc.dispose(); }
+  instances.clear();
   try { await store.idle(); } finally {
     store.closeAccounts();
     vi.restoreAllMocks();
@@ -117,7 +119,7 @@ function expectPublicOrigin(store: StateStore, id: string, origin: string) {
   expect(JSON.stringify([row, mirror, snapshot])).not.toContain('/v1');
 }
 
-function setup(o: Partial<PiAccountsDeps> = {}) {
+function setup(o: Partial<PiAccountsDeps> = {}, loginTimeoutMs?: number) {
   const root = path.join(tmp, 'pi-accounts');
   fs.mkdirSync(root, { recursive: true });
   // 假的 Pi 安装：pi-ai 的 providers 目录里放登录模块
@@ -151,39 +153,36 @@ function setup(o: Partial<PiAccountsDeps> = {}) {
     baseEnv: { PATH: process.env.PATH ?? '', ANTHROPIC_API_KEY: 'sk-host-leak', PI_CODING_AGENT_DIR: '/host/.pi' },
     ...o,
   });
-  instances.push(acc);
+  const flows = loginFacade('pi', acc, store.accountDb, { loginTimeoutMs });
+  instances.set(acc, flows);
   acc.init();
-  return { acc, store, root, procs, spawnEnvs, spawnArgs, onChanged, resetAccount, fetchModels, setInstalled: (v: boolean) => (installed = v) };
+  return { ...flows, acc, store, root, procs, spawnEnvs, spawnArgs, onChanged, resetAccount, fetchModels, setInstalled: (v: boolean) => (installed = v) };
 }
 
 async function addKey(acc: PiAccounts, provider: string, apiKey: string, label?: string) {
-  const s = acc.startLogin({ method: 'apiKey', provider, apiKey, label });
-  await until(() => {
-    const st = acc.list().login?.status;
-    return st === 'done' || st === 'failed';
-  });
-  return { s, login: acc.getLogin(s.loginId) };
+  const { start, wait } = instances.get(acc)!;
+  return { login: await wait(start({ method: 'apiKey', provider, apiKey, label }), 'done') };
 }
 
 describe('PiAccounts', () => {
-  it('没装 Pi：列表为空，不能登录', () => {
-    const { acc, setInstalled } = setup();
+  it('没装 Pi：列表为空，不能登录', async () => {
+    const { acc, setInstalled, start, wait } = setup();
     setInstalled(false);
     expect(acc.list()).toEqual({ installed: false, list: [], login: null });
     expect(acc.installed()).toBe(false);
-    expect(() => acc.startLogin({ method: 'apiKey', provider: 'anthropic', apiKey: 'k' })).toThrow('没有安装 Pi');
+    expect((await wait(start({ method: 'apiKey', provider: 'anthropic', apiKey: 'k' }), 'failed')).error).toContain('没有安装 Pi');
   });
 
   it('不能从本机联网时：测试和重新登录报原因、不起进程，新增账号不受影响', async () => {
     let blocked: string | undefined;
     const runTest = vi.fn(async () => ({ ok: true, model: 'm', ms: 1 }));
-    const { acc, store, procs } = setup({ hostBlocked: () => blocked, loginBlocked: () => blocked, runTest });
+    const { acc, store, procs, start, wait } = setup({ hostBlocked: () => blocked, loginBlocked: () => blocked, runTest });
     await addKey(acc, 'anthropic', 'mock-first');
     const { id } = store.state.piAccounts.list[0]!;
     blocked = '这个账号选了节点';
     const before = procs.length;
     await expect(acc.testAccount(id)).rejects.toMatchObject({ status: 409, message: blocked });
-    expect(() => acc.startLogin({ method: 'apiKey', accountId: id, apiKey: 'mock-new' })).toThrow(blocked);
+    expect((await wait(start({ method: 'apiKey', accountId: id, apiKey: 'mock-new' }), 'failed')).error).toBe(blocked);
     expect(procs).toHaveLength(before);
     expect(runTest).not.toHaveBeenCalled();
     expect((await addKey(acc, 'openai', 'mock-second')).login.status).toBe('done');
@@ -193,10 +192,8 @@ describe('PiAccounts', () => {
 
   it('自定义接口不能从本机联网时：只拦需要联网的模型操作，读取照常', async () => {
     let blocked: string | undefined;
-    const { acc, store, fetchModels } = setup({ hostBlocked: () => blocked });
-    const s = acc.startLogin({ method: 'custom', baseUrl: 'https://api.example.com/v1', apiKey: 'mock-key', api: 'openai-completions' } as Parameters<PiAccounts['startLogin']>[0]);
-    await until(() => ['done', 'failed'].includes(acc.getLogin(s.loginId).status));
-    expect(acc.getLogin(s.loginId)).toMatchObject({ status: 'done' });
+    const { acc, store, fetchModels, add } = setup({ hostBlocked: () => blocked });
+    await add({ method: 'custom', baseUrl: 'https://api.example.com/v1', apiKey: 'mock-key', extra: { api: 'openai-completions' } });
     const { id } = store.state.piAccounts.list[0]!;
     blocked = '这个账号选了节点';
     const calls = fetchModels.mock.calls.length;
@@ -261,10 +258,15 @@ describe('PiAccounts', () => {
 
     db.write([{ op: 'active', family: 'pi', id: null }]);
     const current = acc.captureAccount(second.id);
-    const login = acc.startLogin({ method: 'apiKey', accountId: second.id, apiKey: 'mock-replaced' });
-    expect(acc.activeId()).toBe(second.id);
-    expect(acc.active()).toBeNull();
-    await until(() => acc.getLogin(login.loginId).status === 'done');
+    const begin = acc.beginAccountLogin.bind(acc);
+    const during = vi.spyOn(acc, 'beginAccountLogin').mockImplementationOnce(ctx => {
+      const handle = begin(ctx);
+      expect(acc.activeId()).toBe(second.id);
+      expect(acc.active()).toBeNull();
+      return handle;
+    });
+    await instances.get(acc)!.add({ method: 'apiKey', accountId: second.id, apiKey: 'mock-replaced' });
+    expect(during).toHaveBeenCalledOnce();
     expect(current()).toBe(false);
     expect(acc.active()).toMatchObject({ id: second.id, generation: 2 });
   });
@@ -322,8 +324,9 @@ describe('PiAccounts', () => {
   it('同一个 Key 不能重复添加；不同 Key 同提供方自动编号', async () => {
     const { acc } = setup();
     await addKey(acc, 'deepseek', 'sk-d1');
-    const dup = await addKey(acc, 'deepseek', 'sk-d1');
-    expect(dup.login).toMatchObject({ status: 'failed', error: '这个账号已经添加过了' });
+    const { start, wait } = instances.get(acc)!;
+    const dup = start({ method: 'apiKey', provider: 'deepseek', apiKey: 'sk-d1' });
+    expect((await wait(dup, 'failed')).error).toBe('这个账号已经添加过了');
     await addKey(acc, 'deepseek', 'sk-d2');
     const labels = acc.list().list.map((a) => a.label);
     expect(labels).toEqual(['', 'DeepSeek 2']);
@@ -332,24 +335,28 @@ describe('PiAccounts', () => {
     expect(fs.readdirSync(path.join(tmp, 'pi-accounts'))).toHaveLength(2);
   });
 
-  it('参数校验：登录方式 / 提供方 / 订阅支持 / Key 格式', () => {
-    const { acc } = setup();
-    expect(() => acc.startLogin({ method: 'pwd' })).toThrow('登录方式必须是');
-    expect(() => acc.startLogin({ method: 'apiKey', provider: 'nope', apiKey: 'k' })).toThrow('不支持这个模型提供方');
-    expect(() => acc.startLogin({ method: 'apiKey', provider: '../x', apiKey: 'k' })).toThrow('请选择模型提供方');
-    expect(() => acc.startLogin({ method: 'oauth', provider: 'deepseek' })).toThrow('不支持订阅登录');
-    expect(() => acc.startLogin({ method: 'apiKey', provider: 'openai-codex', apiKey: 'k' })).toThrow('只支持订阅登录');
-    expect(() => acc.startLogin({ method: 'apiKey', provider: 'anthropic', apiKey: 'a b' })).toThrow('API Key 格式不合法');
-    expect(() => acc.startLogin({ method: 'apiKey', provider: PI_CUSTOM_PROVIDER, apiKey: 'k' })).toThrow('自定义接口账号请用 custom');
-    expect(() => acc.startLogin({ method: 'custom', baseUrl: 'ftp://x', apiKey: 'k' })).toThrow('http(s)://');
-    expect(() => acc.startLogin({ method: 'oauth', provider: 'github-copilot' })).toThrow('找不到 Pi 的登录模块');
+  it('参数校验：登录方式 / 提供方 / 订阅支持 / Key 格式', async () => {
+    const { start, wait } = setup();
+    const failure = async (input: Parameters<typeof start>[0]) => (await wait(start(input), 'failed')).error;
+    expect(await failure({ method: 'pwd' })).toContain('登录方式必须是');
+    expect(await failure({ method: 'apiKey', provider: 'nope', apiKey: 'k' })).toContain('不支持这个模型提供方');
+    expect(await failure({ method: 'apiKey', provider: '../x', apiKey: 'k' })).toContain('请选择模型提供方');
+    expect(await failure({ method: 'oauth', provider: 'deepseek' })).toContain('不支持订阅登录');
+    expect(await failure({ method: 'apiKey', provider: 'openai-codex', apiKey: 'k' })).toContain('只支持订阅登录');
+    expect(await failure({ method: 'apiKey', provider: 'anthropic', apiKey: 'a b' })).toContain('API Key 格式不合法');
+    expect(await failure({ method: 'apiKey', provider: PI_CUSTOM_PROVIDER, apiKey: 'k' })).toContain('自定义接口账号请用 custom');
+    expect(await failure({ method: 'custom', baseUrl: 'ftp://x', apiKey: 'k' })).toBe('接口地址必须以 http 或 https 开头');
+    expect(await failure({ method: 'oauth', provider: 'github-copilot' })).toContain('找不到 Pi 的登录模块');
   });
 
   it('自定义接口：没填模型就读 /models，写 models.json；填了就不读', async () => {
-    const { acc, store, fetchModels } = setup();
-    const s = acc.startLogin({ method: 'custom', baseUrl: 'http://127.0.0.1:4399/v1/', apiKey: 'sk-custom' });
-    expect(s.progress).toBe('正在读取接口的模型列表…');
-    await until(() => acc.list().login?.status === 'done');
+    const { acc, store, fetchModels, start, wait, add } = setup();
+    let release!: () => void;
+    fetchModels.mockImplementationOnce(async () => { await new Promise<void>(resolve => { release = resolve; }); return ['m-a', 'm-b']; });
+    const s = start({ method: 'custom', baseUrl: 'http://127.0.0.1:4399/v1/', apiKey: 'sk-custom' });
+    expect((await wait(s, 'waiting')).waiting?.progress).toBe('正在读取接口的模型列表…');
+    release();
+    await wait(s, 'done');
     expect(fetchModels).toHaveBeenCalledWith('http://127.0.0.1:4399/v1', 'sk-custom');
     const a = store.state.piAccounts.list[0]!;
     expect(a).toMatchObject({ provider: PI_CUSTOM_PROVIDER, authType: 'custom', baseUrl: 'http://127.0.0.1:4399' });
@@ -360,8 +367,7 @@ describe('PiAccounts', () => {
     expect(acc.list().list[0]).toMatchObject({ providerName: '127.0.0.1:4399', authType: 'custom' });
 
     fetchModels.mockClear();
-    acc.startLogin({ method: 'custom', baseUrl: 'https://api.example.com/v1', apiKey: 'sk-c2', models: 'x1, x2\nx3' });
-    await until(() => acc.list().login?.status === 'done');
+    await add({ method: 'custom', baseUrl: 'https://api.example.com/v1', apiKey: 'sk-c2', extra: { models: 'x1, x2\nx3' } });
     expect(fetchModels).not.toHaveBeenCalled();
     const b = store.state.piAccounts.list[1]!;
     const m2 = JSON.parse(fs.readFileSync(path.join(b.dir, 'models.json'), 'utf8'));
@@ -375,22 +381,20 @@ describe('PiAccounts', () => {
     const { acc, store, fetchModels } = setup();
     const origin = 'https://gw.example.com';
     const baseUrl = `${origin}/v1`;
-    const first = acc.startLogin({ method: 'custom', baseUrl, apiKey: 'mock-first', models: ['old'] });
-    await until(() => acc.getLogin(first.loginId).status === 'done');
+    const { add, start, wait } = instances.get(acc)!;
+    await add({ method: 'custom', baseUrl, apiKey: 'mock-first', extra: { models: ['old'] } });
     const { id, dir } = store.state.piAccounts.list[0]!;
     expectPublicOrigin(store, id, origin);
-    const next = acc.startLogin({ method: 'custom', accountId: id, apiKey: 'mock-next' });
-    await until(() => acc.getLogin(next.loginId).status === 'done');
+    await add({ method: 'custom', accountId: id, apiKey: 'mock-next' });
     expect(fetchModels).toHaveBeenCalledWith(baseUrl, 'mock-next');
     expect(acc.accountFor(id)).toMatchObject({ id, dir, generation: 2 });
     expectPublicOrigin(store, id, origin);
     const files = () => ['auth.json', 'models.json'].map(name => fs.readFileSync(path.join(dir, name)));
     const saved = files();
     const write = vi.spyOn(store.accountDb, 'write').mockImplementationOnce(() => { throw new Error('mock commit'); });
-    const failed = acc.startLogin({ method: 'custom', accountId: id, apiKey: 'mock-failed', models: ['changed'] });
-    await until(() => acc.getLogin(failed.loginId).status === 'failed');
+    const failed = start({ method: 'custom', accountId: id, apiKey: 'mock-failed', extra: { models: ['changed'] } });
+    expect((await wait(failed, 'failed')).error).toBe('更新登录凭据失败');
     expect(write).toHaveBeenCalledOnce();
-    expect(acc.getLogin(failed.loginId).error).toBe('更新登录凭据失败');
     expect(files()).toEqual(saved);
     expect(acc.accountFor(id)).toMatchObject({ id, dir, generation: 2 });
     expectPublicOrigin(store, id, origin);
@@ -398,28 +402,27 @@ describe('PiAccounts', () => {
 
   it('自定义接口读模型失败：登录失败带原因', async () => {
     const list = vi.spyOn(globalThis, 'fetch').mockRejectedValue(new Error('refused'));
-    const { acc } = setup({ fetchModels: undefined });
-    acc.startLogin({ method: 'custom', baseUrl: 'http://127.0.0.1:1/v1', apiKey: 'k' });
-    await until(() => acc.list().login?.status === 'failed');
+    const { acc, start, wait } = setup({ fetchModels: undefined });
+    const failed = await wait(start({ method: 'custom', baseUrl: 'http://127.0.0.1:1/v1', apiKey: 'k' }), 'failed');
     expect(list).toHaveBeenCalledOnce();
     expect(list).toHaveBeenCalledWith('http://127.0.0.1:1/v1/models', expect.objectContaining({ redirect: 'error' }));
-    expect(acc.list().login?.error).toBe('连接接口失败，请检查地址，或手动填写模型');
+    expect(failed.error).toBe('连接接口失败，请检查地址，或手动填写模型');
     expect(acc.list().list).toEqual([]);
   });
 
   it('自定义接口读模型时的原始异常不透传', async () => {
-    const { acc } = setup({ fetchModels: async () => { throw new Error('连接接口失败（refused）'); } });
-    const login = acc.startLogin({ method: 'custom', baseUrl: 'http://127.0.0.1:1/v1', apiKey: 'k' });
-    await until(() => acc.getLogin(login.loginId).status === 'failed');
-    expect(acc.getLogin(login.loginId).error).toBe('保存登录失败');
+    const { acc, start, wait } = setup({ fetchModels: async () => { throw new Error('连接接口失败（refused）'); } });
+    const login = start({ method: 'custom', baseUrl: 'http://127.0.0.1:1/v1', apiKey: 'k' });
+    expect((await wait(login, 'failed')).error).toBe('保存登录失败');
     expect(acc.list().list).toEqual([]);
   });
 
   it('订阅登录：助手进程隔离环境；问题 → 回答 → 链接 → 完成，邮箱进列表', async () => {
-    const { acc, procs, spawnEnvs, spawnArgs, store } = setup();
-    const s = acc.startLogin({ method: 'oauth', provider: 'openai-codex' });
-    expect(s.status).toBe('starting');
-    expect(() => acc.startLogin({ method: 'apiKey', provider: 'anthropic', apiKey: 'k' })).toThrow('已有一个登录正在进行');
+    const { acc, procs, spawnEnvs, spawnArgs, store, start, facade, wait } = setup();
+    const s = start({ method: 'oauth', provider: 'openai-codex' });
+    expect(facade.getLogin(s)?.status).toBe('preparing');
+    await wait(s, 'waiting');
+    expect((await wait(start({ method: 'apiKey', provider: 'anthropic', apiKey: 'k' }), 'failed')).error).toContain('已有一个登录正在进行');
     const env = spawnEnvs[0]!;
     expect(env.ANTHROPIC_API_KEY).toBeUndefined();
     expect(env.PI_CODING_AGENT_DIR).not.toBe('/host/.pi');
@@ -431,25 +434,25 @@ describe('PiAccounts', () => {
 
     const p = procs[0]!;
     p.out({ t: 'prompt', id: 'p1', kind: 'select', message: '选择登录方式', options: [{ id: 'browser', label: '浏览器' }, { id: 'device', label: '设备码' }] });
-    await until(() => acc.getLogin(s.loginId).prompt !== null);
-    expect(acc.getLogin(s.loginId)).toMatchObject({ status: 'waiting', prompt: { id: 'p1', kind: 'select', options: [{ id: 'browser' }, { id: 'device' }] } });
-    expect(() => acc.answer(s.loginId, 'p0', 'browser')).toThrow('过期');
-    expect(() => acc.answer(s.loginId, 'p1', 'other')).toThrow('请选择一个选项');
-    acc.answer(s.loginId, 'p1', 'device');
+    await until(() => !!facade.getLogin(s)?.waiting?.prompt);
+    expect(facade.getLogin(s)?.waiting?.prompt).toMatchObject({ id: 'p1', kind: 'select', options: [{ id: 'browser' }, { id: 'device' }] });
+    await expect(facade.submitLoginAnswer(s, { promptId: 'p0', value: 'browser' })).rejects.toThrow('过期');
+    await expect(facade.submitLoginAnswer(s, { promptId: 'p1', value: 'other' })).rejects.toThrow('请选择一个选项');
+    await facade.submitLoginAnswer(s, { promptId: 'p1', value: 'device' });
     await until(() => p.stdinLines.length > 0);
     expect(p.stdinLines[0]).toEqual({ t: 'answer', id: 'p1', value: 'device' });
-    expect(acc.getLogin(s.loginId).prompt).toBeNull();
+    expect(facade.getLogin(s)?.waiting?.prompt).toBeNull();
 
     p.out({ t: 'device', userCode: 'ABCD-1234', url: 'https://auth.openai.com/codex/device' });
     p.out({ t: 'url', url: 'javascript:alert(1)' });
-    await until(() => acc.getLogin(s.loginId).userCode !== null);
-    expect(acc.getLogin(s.loginId)).toMatchObject({ userCode: 'ABCD-1234', url: 'https://auth.openai.com/codex/device' });
+    await until(() => !!facade.getLogin(s)?.waiting?.userCode);
+    expect(facade.getLogin(s)?.waiting).toMatchObject({ userCode: 'ABCD-1234', url: 'https://auth.openai.com/codex/device' });
 
     const access = fakeJwt({ 'https://api.openai.com/profile': { email: 'me@example.com' }, 'https://api.openai.com/auth': { chatgpt_account_id: 'acct-1' } });
     fs.writeFileSync(env.COSYEE_PI_LOGIN_AUTH!, JSON.stringify({ 'openai-codex': { type: 'oauth', access, refresh: 'r-secret', expires: Date.now() + 3600_000 } }));
     p.out({ t: 'done' });
     p.close(0);
-    await until(() => acc.getLogin(s.loginId).status === 'done');
+    await wait(s, 'done');
     const e = acc.list().list[0]!;
     expect(e).toMatchObject({ authType: 'oauth', plan: 'ChatGPT Plus / Pro', email: 'me@example.com', loggedIn: true, label: '' });
     expect(acc.accountKind(e.id)).toBe('subscription');
@@ -458,13 +461,13 @@ describe('PiAccounts', () => {
   });
 
   it('订阅登录：取消 → 给助手发 cancel，状态已取消，临时目录被清', async () => {
-    const { acc, procs, spawnEnvs } = setup();
-    const s = acc.startLogin({ method: 'oauth', provider: 'anthropic' });
+    const { acc, procs, spawnEnvs, start, wait, facade } = setup();
+    const s = start({ method: 'oauth', provider: 'anthropic' });
+    await wait(s, 'waiting');
     const dir = spawnEnvs[0]!.PI_CODING_AGENT_DIR!;
     expect(fs.existsSync(dir)).toBe(true);
-    acc.cancelLogin(s.loginId);
-    await until(() => acc.getLogin(s.loginId).status === 'failed');
-    expect(acc.getLogin(s.loginId).error).toBe('已取消');
+    await facade.cancelLogin(s);
+    expect((await wait(s, 'failed')).error).toBe('用户已取消登录');
     expect(procs[0]!.stdinLines).toContainEqual({ t: 'cancel' });
     procs[0]!.close(2);
     await until(() => !fs.existsSync(dir));
@@ -473,28 +476,29 @@ describe('PiAccounts', () => {
 
   it('订阅登录：助手报错 / 异常退出 / 没拿到凭据 / 超时', async () => {
     const a = setup();
-    const s1 = a.acc.startLogin({ method: 'oauth', provider: 'anthropic' });
+    const oauth = { method: 'oauth', provider: 'anthropic' };
+    const s1 = a.start(oauth);
+    await a.wait(s1, 'waiting');
     a.procs[0]!.out({ t: 'error', message: 'invalid_grant' });
     await tick();
     a.procs[0]!.close(1);
-    await until(() => a.acc.getLogin(s1.loginId).status === 'failed');
-    expect(a.acc.getLogin(s1.loginId).error).toBe('登录失败');
-    expect(JSON.stringify(a.acc.getLogin(s1.loginId))).not.toContain('invalid_grant');
+    const failed = await a.wait(s1, 'failed');
+    expect(failed.error).toBe('登录失败');
+    expect(JSON.stringify(failed)).not.toContain('invalid_grant');
 
-    const s2 = a.acc.startLogin({ method: 'oauth', provider: 'anthropic' });
+    const s2 = a.start(oauth);
+    await a.wait(s2, 'waiting');
     a.procs[1]!.close(0);
-    await until(() => a.acc.getLogin(s2.loginId).status === 'failed');
-    expect(a.acc.getLogin(s2.loginId).error).toBe('登录没有完成（没有拿到凭据）');
+    expect((await a.wait(s2, 'failed')).error).toBe('登录没有完成（没有拿到凭据）');
 
-    const crashed = a.acc.startLogin({ method: 'oauth', provider: 'anthropic' });
+    const crashed = a.start(oauth);
+    await a.wait(crashed, 'waiting');
     a.procs[2]!.close(7);
-    await until(() => a.acc.getLogin(crashed.loginId).status === 'failed');
-    expect(a.acc.getLogin(crashed.loginId).error).toBe('登录进程异常退出（7）');
+    expect((await a.wait(crashed, 'failed')).error).toBe('登录进程异常退出（7）');
 
-    const b = setup({ loginTimeoutMs: 30 });
-    const s3 = b.acc.startLogin({ method: 'oauth', provider: 'anthropic' });
-    await until(() => b.acc.getLogin(s3.loginId).status === 'failed');
-    expect(b.acc.getLogin(s3.loginId).error).toBe('登录超时');
+    const b = setup({}, 150);
+    const s3 = b.start(oauth);
+    expect((await b.wait(s3, 'failed')).error).toBe('登录超时，已自动取消');
     b.procs[0]!.close(2);
     await until(() => !fs.existsSync(b.spawnEnvs[0]!.PI_CODING_AGENT_DIR!));
   });
@@ -508,11 +512,17 @@ describe('PiAccounts', () => {
     expect(acc.list().list[0]).toMatchObject({ loggedIn: false, authError: 'HTTP 401 invalid x-api-key' });
     const previous = acc.accountFor(id)!;
     const current = acc.captureAccount(id);
-    const s = acc.startLogin({ method: 'apiKey', accountId: id, provider: 'openai', apiKey: 'sk-new' });
-    expect(acc.accountFor(id)).toBeNull();
-    expect(current()).toBe(false);
-    expect(s.provider).toBe('anthropic');
-    await until(() => acc.getLogin(s.loginId).status === 'done');
+    const { start, wait, add } = instances.get(acc)!;
+    const begin = acc.beginAccountLogin.bind(acc);
+    const during = vi.spyOn(acc, 'beginAccountLogin').mockImplementationOnce(ctx => {
+      const handle = begin(ctx);
+      expect(acc.accountFor(id)).toBeNull();
+      expect(current()).toBe(false);
+      return handle;
+    });
+    expect(await add({ method: 'apiKey', accountId: id, provider: 'openai', apiKey: 'sk-new' })).toBe(id);
+    expect(during).toHaveBeenCalledOnce();
+    expect(store.state.piAccounts.list[0]?.provider).toBe('anthropic');
     expect(resetAccount).toHaveBeenCalledWith(id);
     expect(previous.generation).toBe(1);
     expect(acc.accountFor(id)).toEqual({ ...previous, generation: 2 });
@@ -521,8 +531,8 @@ describe('PiAccounts', () => {
     expect(acc.list().list[0]).toMatchObject({ id, loggedIn: true, authError: null });
     const auth = JSON.parse(fs.readFileSync(path.join(store.state.piAccounts.list[0]!.dir, 'auth.json'), 'utf8'));
     expect(auth.anthropic.key).toBe('sk-new');
-    expect(() => acc.startLogin({ method: 'custom', accountId: id, baseUrl: 'http://x/v1', apiKey: 'k' })).toThrow('不是自定义接口账号');
-    expect(() => acc.startLogin({ method: 'apiKey', accountId: 'nope', apiKey: 'k' })).toThrow('账号不存在');
+    expect((await wait(start({ method: 'custom', accountId: id, baseUrl: 'http://x/v1', apiKey: 'k' }), 'failed')).error).toContain('不是自定义接口账号');
+    expect(() => start({ method: 'apiKey', accountId: 'nope', apiKey: 'k' })).toThrow('账号不存在');
   });
 
   it.each([true, false])('已知身份=%s，外部替换后旧运行的认证成功和失败都不能写回', async (known) => {
@@ -751,8 +761,7 @@ describe('Pi 模型强刷权限', () => {
     port = (srv.address() as AddressInfo).port;
     const base = `http://127.0.0.1:${port}`;
     try {
-      acc.startLogin({ method: 'custom', baseUrl: `${base}/v1`, apiKey: 'test-pi-custom', models: 'original' });
-      await until(() => acc.list().login?.status === 'done');
+      await instances.get(acc)!.add({ method: 'custom', baseUrl: `${base}/v1`, apiKey: 'test-pi-custom', extra: { models: 'original' } });
       const custom = acc.list().list[0]!.id;
       for (const url of ['/api/engines?engine=pi', '/api/engines?account=' + custom, '/api/delegate/models?backend=pi']) {
         const denied = await fetch(`${base}${url}&refresh=1`, { headers: { 'x-cosyee-agent-token': 'x' } });

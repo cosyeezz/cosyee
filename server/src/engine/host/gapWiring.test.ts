@@ -563,8 +563,11 @@ describe('块 8 补缺口：Pi 压缩兜底设置写入与认证状态回写', (
     });
     piAccounts.init();
     // 写入一个已登录的 API Key 账号
-    const login = piAccounts.startLogin({ method: 'apiKey', provider: 'anthropic', apiKey: 'sk-ant-test-key-123456', label: 'Pi 测试' });
-    expect(login.status).toBe('done');
+    const { loginFacade } = await import('../../accounts/managerLoginTestHelper.js');
+    const login = loginFacade('pi', piAccounts, store.accountDb);
+    try {
+      await login.add({ method: 'apiKey', provider: 'anthropic', apiKey: 'sk-ant-test-key-123456', label: 'Pi 测试' });
+    } finally { await login.facade.dispose(); }
     const acc = piAccounts.list().list[0]!;
     expect(acc.loggedIn).toBe(true);
     const accDir = piAccounts.accountFor(acc.id)!.dir;
