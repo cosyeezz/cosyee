@@ -622,6 +622,11 @@ it('管理 HTTP：真实桥接主账号的生命周期与 Claude、DSH 去重', 
   }
 });
 
+it('登录广播不带错误和提示正文', () => {
+  const event = { flowId: 'flow', error: SYNTH_EMAIL, warning: SYNTH_URL } as unknown as Parameters<typeof loginPush>[0];
+  expect(loginPush(event)).toEqual({ t: 'accounts.login', event: { flowId: 'flow' } });
+});
+
 it('管理 HTTP：文件库、回执、权限、所有路由的参数边界及登录发起者', async () => {
   const root = createTempDir();
   tempRoots.push(root);
