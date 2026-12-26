@@ -11,41 +11,21 @@ import {
 } from '@cosyee/shared';
 import { collectDescendants, listProcesses, type ProcessInfo } from '../cli/process.js';
 import type { Monitor } from '../evolve/monitor.js';
-import { currentEvolveWrapper } from '../evolve/skill.js';
-import { RunAttempt } from './attempt.js';
-import { AttemptBrowserCaller } from './browserCaller.js';
-import { resolveAccountKind } from './usage.js';
-import { emitCompact, emitWarn, type ItemUpdates, RunUpdates } from './updates.js';
-import { compactAfterHandoff, type Handoff } from './compact.js';
-import { runOptions } from './runOptions.js';
+import { RunUpdates } from './updates.js';
+import { runTurns } from './turn.js';
 import type { Json } from '../transcript.js';
+import { allowedInPlanMode } from './agents.js';
+import type { GitRunner } from './context.js';
 import {
-  agentSystemPrompt,
-  allowedInPlanMode,
-  isReadOnlyAgent,
-} from './agents.js';
-import { BackendError, type BackendResult, type BackendRunOptions } from './backend.js';
-import { COMPACT_HANDOFF_PROMPT } from '../engine/shared/compact.js';
-import { type GitRunner, taskContext } from './context.js';
-import {
-  classifyFailure,
   RATE_LIMIT_MAX_WAIT_MS,
   TRANSIENT_RETRY_DELAYS_MS,
 } from './failure.js';
 import type { RunFn } from './mcp.js';
 import { AcpProgress } from './progress.js';
-import { delegateQuota, routePool } from './quota.js';
 import { type DelegateIdRecord, type DelegateIndexEntry, extractTranscriptSummary, type PersistedJob, type PersistedJobs } from './record.js';
 import type { DelegateCommit } from './store.js';
-import { effectiveFailure, judgeResult, TurnRecovery } from './recovery.js';
-import { accountCandidates, groupLabel, modelForAccount } from './routes.js';
-import { mcpServersFor, readMainMcpServers, type SyncedMcp } from './mcpSync.js';
-import { injectSkills } from './skillInject.js';
 import { evolveConfig } from './texts.js';
 import {
-  continuationPrompt,
-  errMsg,
-  extractTotalTokens,
   FG_RESTART_PAUSE_TEXT,
   formatHandback,
   formatProgressText,
@@ -53,11 +33,7 @@ import {
   RESTART_ERROR,
   RESTART_RESUME_PROMPT,
   RESTART_SKILL_ERROR,
-  routeText,
   staleBody,
-  type StaleInfo,
-  staleSummary,
-  TAIL_MAX,
   toolError,
   toolText,
   TRUNCATED,
@@ -69,8 +45,8 @@ import {
   type DelegateCtx, type DelegateLongRunInfo, type DelegateRouteChoice, type DelegateWarnKind,
   type Gen, isActiveState, type Job, type Outcome, type StopBy, type WaitResult,
 } from './jobTypes.js';
-import { DelegateRouting, parentAccountId, runDefaults, type RoutingOptions } from './routing.js';
-import { JobTable, appendFallbackNote, clearRun, collectPartialOutput, fullPartial, nextItem, statsOf } from './job.js';
+import { DelegateRouting, type RoutingOptions } from './routing.js';
+import { JobTable, clearRun, collectPartialOutput, fullPartial, statsOf } from './job.js';
 import { DelegateExecution } from './execute.js';
 import { DelegateTools } from './tools.js';
 
@@ -211,9 +187,6 @@ export function helloMismatchNote(text: string): string {
   return HELLO_MISMATCH_RE.test(text) ? `\n\n${HELLO_MISMATCH_NOTE}` : '';
 }
 
-/** 内置的只读智能体（Explore / Plan）；同名磁盘定义视为可写 */
-const isReadOnly = isReadOnlyAgent;
-
 export class DelegateJobs {
   private readonly tools: DelegateTools;
   private readonly table = new JobTable(job => this.persistence.upsertEvictedIndex(job));
@@ -250,8 +223,6 @@ export class DelegateJobs {
   private readonly prevRunWaitMs: number;
   private readonly orphanCheckDelayMs: number;
   private readonly routing: DelegateRouting;
-  private readonly retryDelaysMs: readonly number[];
-  private readonly rateLimitMaxWaitMs: number;
   /** 等待二次快照的孤儿检测定时器（abortAll / forget 时清理） */
   private readonly orphanTimers = new Set<ReturnType<typeof setTimeout>>();
 
@@ -267,8 +238,8 @@ export class DelegateJobs {
     this.tailThrottleMs = o.tailThrottleMs ?? 1000;
     this.prevRunWaitMs = o.prevRunWaitMs ?? 30_000;
     this.orphanCheckDelayMs = o.orphanCheckDelayMs ?? 10_000;
-    this.retryDelaysMs = o.retryDelaysMs ?? TRANSIENT_RETRY_DELAYS_MS;
-    this.rateLimitMaxWaitMs = o.rateLimitMaxWaitMs ?? RATE_LIMIT_MAX_WAIT_MS;
+    const retryDelaysMs = o.retryDelaysMs ?? TRANSIENT_RETRY_DELAYS_MS;
+    const rateLimitMaxWaitMs = o.rateLimitMaxWaitMs ?? RATE_LIMIT_MAX_WAIT_MS;
     this.persistence = new DelegatePersistence({
       storage: { results: o.results, ids: o.ids, persist: o.persist },
       persistDebounceMs: o.persistDebounceMs ?? 200,
@@ -304,7 +275,16 @@ export class DelegateJobs {
       closing: () => this.closing,
       draining: () => this.draining,
       waitDrainRelease: (job, gen) => this.waitDrainRelease(job, gen),
-      loop: (job, gen) => this.loop(job, gen),
+      loop: (job, gen) => runTurns({
+        options: o, persistence: this.persistence, routing: this.routing, updates: this.updates,
+        now: this.now, retryDelaysMs, rateLimitMaxWaitMs,
+        disposed: () => this.disposed, closing: () => this.closing, draining: () => this.draining,
+        live: (j, g) => this.live(j, g), changed: () => this.changed(),
+        markRunning: (j, g) => this.markRunning(j, g), pause: (j, g) => this.pauseJob(j, g, 'paused'),
+        stopSilently: j => this.stopJob(j, 'abort', true), endGen: (j, g, result) => this.endGen(j, g, result),
+        recordBackendSession: (...args) => this.recordBackendSession(...args),
+        sleepAbortable: (j, g, ms) => this.sleepAbortable(j, g, ms),
+      }, job, gen),
       stopJob: (job, by, silent) => this.stopJob(job, by, silent),
       endGen: (job, gen, result) => this.endGen(job, gen, result),
       changed: () => this.changed(),
@@ -985,574 +965,6 @@ export class DelegateJobs {
       `[前一会话已完成工作的摘要（会话迁移失败兜底，已在新账号新开会话）]\n${summary}\n\n` +
       `请先检查当前工作区进度，避免重复已完成步骤，从中断处继续完成上述任务。`
     );
-  }
-
-  private async loop(job: Job, gen: Gen): Promise<void> {
-    let firstInRun = true;
-    turn: while (this.live(job, gen)) {
-      if (!firstInRun && this.draining && job.queue.length > 0) {
-        this.pauseJob(job, gen, 'paused');
-        return;
-      }
-      const item = nextItem(job);
-      if (!item) break;
-      const prompt = item.text;
-      const compactPhase = item.compact;
-      const ctx = job.ctx!;
-      // 新任务指定了目录：任务目录就是它（主会话的 ctx 只作默认）
-      const jobCwd = job.cwd || ctx.cwd;
-      let rec = await this.persistence.resolveIdRecord(job.conversationId);
-      if (!this.live(job, gen)) return;
-      const isAttach = firstInRun && gen.attach === true;
-      const initialIsNewSession = !rec?.sessionId;
-      let isNewSession = initialIsNewSession;
-      let backendPrompt = prompt;
-      /** 首轮的环境上下文前缀，随系统提示存档 */
-      let recordedCtx = '';
-      if (!isAttach && isNewSession && firstInRun) {
-        const ctxPrefix = await taskContext({
-          agent: job.agent,
-          cwd: jobCwd,
-          configDir: ctx.agents.configDir,
-          now: new Date(this.now()),
-          ...(this.o.git ? { git: this.o.git } : {}),
-        });
-        if (!this.live(job, gen)) return;
-        recordedCtx = ctxPrefix || '';
-        if (ctxPrefix) backendPrompt = `${ctxPrefix}\n\n${prompt}`;
-        backendPrompt = injectSkills(backendPrompt, job.skills);
-      }
-      firstInRun = false;
-      // 追加消息真正下发时才发用户事件（原文，不带前缀/上下文）；steer 合并的每条各发一个
-      if (job.toolUseId && !this.disposed) {
-        const userEvs = item.parts
-          .filter((p) => p.visible)
-          .map((p) => ({
-            type: 'user',
-            parent_tool_use_id: job.toolUseId,
-            steer: p.steer,
-            message: { role: 'user', content: [{ type: 'text', text: p.text }] },
-          }));
-        if (userEvs.length) this.o.onEvents?.(userEvs);
-      }
-
-      job.turnText = '';
-      job.tail = '';
-      job.inProgressTools.clear();
-      job.toolKinds.clear();
-      job.pendingSteer = false;
-      job.pendingCompact = false;
-      job.compacting = compactPhase === 'handoff';
-      if (job.steerTimer) {
-        clearTimeout(job.steerTimer);
-        job.steerTimer = null;
-      }
-      if (job.compactTimer) {
-        clearTimeout(job.compactTimer);
-        job.compactTimer = null;
-      }
-      this.changed();
-      const progress = job.progress;
-      const toolUseId = job.toolUseId;
-      const emit = (evs: Json[]) => {
-        if (evs.length && !this.disposed) this.o.onEvents?.(evs);
-      };
-      const updates: ItemUpdates = {
-        options: this.o, job, gen, toolUseId, progress, now: this.now, emit,
-        ctxCwd: ctx.cwd, compactPhase, compactFiredThisItem: false,
-        markRunning: () => this.markRunning(job, gen), live: () => this.live(job, gen),
-      };
-      // 只读智能体不禁用任何工具（只读只靠提示词）；只传智能体 frontmatter 自己写的 disallowedTools
-      const agentDisallowed: string[] = [];
-      if (job.agent.disallowedTools?.length) {
-        for (const t of job.agent.disallowedTools) {
-          if (!agentDisallowed.includes(t)) agentDisallowed.push(t);
-        }
-      }
-      // 新会话优先用 start() 接到时固定的委派路线，不再重读配置；续接沿用记录里的后端与账号（若不可用或额度用完则按规则换账号迁移）。
-      let routed: DelegateRouteChoice | null = isNewSession
-        ? (gen.hasInitialRouted ? (gen.initialRouted ?? null) : (ctx.route?.(job.agent.name) ?? null))
-        : null;
-      if (routed?.route) job.persistedRoute = routed.route;
-      const recovery = new TurnRecovery({
-        initialIsNewSession, requestedAccountId: gen.requestedAccountId, retryDelaysMs: this.retryDelaysMs,
-        agent: job.agent, ctx, skipped: routed?.skipped,
-      });
-      const quota = this.o.quota ?? delegateQuota;
-
-      // 已有绑定失效时保留原记录。临时不可用、额度不足仍走原换号规则。
-      if (!isNewSession && rec?.sessionId) {
-        const origRunner =
-          rec.backend === (routed?.backend ?? ctx.backend).id
-            ? (routed?.backend ?? ctx.backend)
-            : (ctx.backendFor?.(rec.backend) ?? null);
-        if (origRunner && origRunner.id !== 'remote') {
-          const curAcc = rec.accountId ?? 'default';
-          const status = this.routing.checkResumeAccount(origRunner, curAcc);
-          const group = this.routing.inferGroup(origRunner.id, curAcc, rec.group);
-          if (group && !gen.requestedAccountId && !this.o.run) {
-            const deps = this.routing.effectiveRouteDeps(ctx, quota);
-            const routeModel = job.persistedRoute?.model ?? null;
-            const availOk = status?.ok ?? origRunner.availability?.().ok ?? origRunner.available();
-            const listed = deps?.accountsForGroup ? deps.accountsForGroup(group) : null;
-            const unlisted = listed !== null && !listed.includes(curAcc);
-            const quotaBlock = quota.check({ backend: origRunner.id, accountId: curAcc, model: routeModel });
-            if (!availOk || unlisted || quotaBlock) {
-              const reasonLabel = unlisted || !availOk ? '未登录或不可用' : '额度已用完';
-              const pool = routePool(origRunner.id, routeModel);
-              const candidates = accountCandidates(group, { pool, model: routeModel, deps });
-              const nextAcc = candidates.find((id) => {
-                if (id === curAcc) return false;
-                if (job.persistedRoute?.model && modelForAccount(job.persistedRoute, id, deps) === null) return false;
-                if (!unlisted && availOk && quotaBlock) {
-                  const m = job.persistedRoute ? modelForAccount(job.persistedRoute, id, deps) : routeModel;
-                  if (quota.check({ backend: origRunner.id, accountId: id, model: m })) return false;
-                }
-                return true;
-              });
-              if (nextAcc) {
-                const sw = await this.routing.switchAccount({
-                  job,
-                  gen,
-                  ctx,
-                  runner: origRunner,
-                  backendId: origRunner.id,
-                  group,
-                  fromAccountId: curAcc,
-                  toAccountId: nextAcc,
-                  rec,
-                  reasonLabel,
-                  originalPrompt: job.originalPrompt || prompt,
-                  currentPrompt: backendPrompt,
-                  preservePrompt: true,
-                });
-                if (!this.live(job, gen)) return;
-                rec = sw.rec;
-                backendPrompt = sw.prompt;
-                isNewSession = sw.isNewSession;
-                appendFallbackNote(job, sw.note);
-                job.tail = sw.note;
-                this.changed();
-              } else {
-                // 同类型全部不可用：路线链配了备选时不跨类型迁移，按「账号中途失效」结束
-                const info = ctx.chainInfo?.(job.agent.name, group) ?? null;
-                if (info?.hasChain) {
-                  const st: StaleInfo = { label: groupLabel(group), accounts: [[curAcc, reasonLabel]], next: info.next?.label ?? null };
-                  const hasSess = !!this.persistence.getId(job.conversationId)?.sessionId;
-                  this.endGen(job, gen, {
-                    state: 'error',
-                    response: '',
-                    error: staleSummary(st, reasonLabel),
-                    conv: hasSess ? job.conversationId : null,
-                    stale: st,
-                  });
-                  return;
-                }
-              }
-            }
-          }
-        }
-      }
-
-      let attemptPrompt = backendPrompt;
-      let handoffDone: Handoff | null = null;
-      attempt: for (;;) {
-        const baseBackend = routed?.backend ?? ctx.backend;
-        const defaults = routed ? routed.defaults : ctx.defaults;
-        const ctxAccount = parentAccountId(baseBackend.id, ctx);
-        const tried = new RunAttempt(baseBackend, rec?.sessionId
-          ? rec.accountId ?? 'default'
-          : rec?.accountId ?? routed?.accountId ?? gen.slotAccountId ?? ctxAccount ?? 'default', rec?.sessionId ?? '');
-        const { ctl } = tried;
-        job.cur = ctl;
-        const quotaCurrent = (id: string) => !this.o.useAccount || tried.ownsLease(job, id, this.routing);
-        tried.group = this.routing.inferGroup(tried.backendId, tried.accountId, routed?.group ?? rec?.group);
-        const caller = new AttemptBrowserCaller(job, gen, this.o.sessionId);
-        try {
-          caller.begin();
-          if (!this.o.run && isAttach) {
-            const remoteRunner = ctx.backendFor?.('remote');
-            if (remoteRunner?.available()) {
-              tried.runner = remoteRunner;
-            }
-          } else if (!this.o.run && rec?.sessionId && rec.backend && rec.backend !== baseBackend.id) {
-            const orig = ctx.backendFor?.(rec.backend);
-            if (!orig?.available()) {
-              throw new BackendError(`创建该委派会话的后端（${rec.backend}）当前不可用，请新建委派`, rec.sessionId, rec.accountId);
-            }
-            tried.runner = orig;
-          }
-          tried.group = this.routing.inferGroup(tried.runner.id, tried.accountId, routed?.group ?? rec?.group);
-          tried.activate(gen);
-          const { runner, backendId: activeBackendId, group: activeGroup } = tried;
-          const { resolvedDefaults, fallbackEffort } = isNewSession
-            ? runDefaults(job.agent, activeBackendId, defaults, routed?.accountDefault === true)
-            : { resolvedDefaults: undefined, fallbackEffort: undefined };
-          const resume: BackendRunOptions['resume'] =
-            !isNewSession && job.persistedRoute && job.persistedRoute.backend === activeBackendId
-              ? {
-                  model: modelForAccount(job.persistedRoute, tried.accountId, this.routing.effectiveRouteDeps(ctx, quota)),
-                  effort: job.persistedRoute.effort,
-                }
-              : undefined;
-          tried.model = resolvedDefaults?.model ?? resume?.model ?? null;
-          const fallback = recovery.fallback;
-          if (routed?.chainSkipped?.length && (!fallback || fallback.skipped) && !job.fallbackNote) {
-            const skippedText = routed.chainSkipped.map((c) => `${groupLabel(c.group)}（${c.reason}）`).join('、');
-            job.fallbackNote = `${skippedText} 暂不可用，已改用备选账号类型 ${groupLabel(activeGroup ?? routed.group ?? 'claude')}`;
-          } else if (fallback?.skipped && !job.fallbackNote) {
-            const target = routeText({ backend: runner.id, accountId: tried.accountId, model: tried.model });
-            job.fallbackNote = `${routeText(fallback.from)} 暂不可用（${fallback.reason}），已改用默认路线 ${target}`;
-          }
-          tried.effort = resolvedDefaults?.effort ?? fallbackEffort ?? resume?.effort ?? null;
-          const emitRoute = () => this.updates.route(updates, tried, fallback);
-          emitRoute();
-          const evolveCli = this.o.evolveEnabled?.() ? currentEvolveWrapper() : null;
-          if (isNewSession && !isAttach) {
-            this.updates.recordPrompt(updates, activeBackendId, recordedCtx, evolveCli, !!this.o.authorizeSkill);
-          }
-          // 主代理配置的 MCP 按后端能接收的类型带上（Claude 走配置空间同步，这里为空）；读失败不影响委派
-          let syncedMcp: SyncedMcp[] = [];
-          try {
-            syncedMcp = mcpServersFor(activeBackendId, readMainMcpServers({ cwd: jobCwd, accountDir: ctx.account?.dir ?? null }));
-          } catch { /* ignore */ }
-          const opts: BackendRunOptions = {
-            ...runOptions({
-              job, ctx, attempt: tried, rec, routed, cwd: jobCwd, prompt: attemptPrompt,
-              parentSessionId: this.o.sessionId, agentReadOnly: isReadOnly(job.agent), disallowedTools: agentDisallowed,
-              systemPrompt: agentSystemPrompt(job.restored ? resolveRecordedAgent(ctx, rec?.agent) : job.agent, evolveCli),
-              defaults: resolvedDefaults, effort: fallbackEffort, resume, mcpServers: syncedMcp, attach: isAttach,
-              origin: activeBackendId === 'remote' ? {
-                sessionId: this.o.sessionId ?? '',
-                title: this.o.sessionId ? (this.o.titleOf?.(this.o.sessionId) ?? '') : '',
-              } : undefined,
-            }),
-            ...this.updates.callbacks(updates, tried, emitRoute, accountId => {
-              caller.onSession(tried, activeBackendId === 'codex');
-              this.markRunning(job, gen);
-              emitRoute();
-              this.recordBackendSession(job, tried.sessionId, accountId ?? gen.requestedAccountId, activeBackendId, activeGroup);
-            }),
-          };
-          if (!this.live(job, gen)) return;
-          if (this.o.useAccount && runner.id !== 'remote') {
-            try {
-              tried.use = this.routing.checkUse(job, runner.id, tried.accountId);
-              if (!opts.sessionId) opts.routeAccountId = tried.accountId;
-            } catch {
-              this.endGen(job, gen, { state: 'error', response: '', error: '委派账号不可用，请重新选择账号', conv: job.conversationId });
-              return;
-            }
-          }
-          const captured = compactPhase === 'handoff' && opts.sessionId
-            ? { accountId: tried.accountId, sessionId: opts.sessionId, backend: runner.id }
-            : null;
-          let changed = false;
-          if (captured) {
-            const onSession = opts.onSession;
-            opts.onSession = (sid, account) => {
-              if (sid !== captured.sessionId || (account && account !== captured.accountId)) {
-                changed = true;
-                return;
-              }
-              onSession?.(sid, account);
-            };
-          }
-          const authorize = this.o.authorizeSkill;
-          if (authorize && isNewSession && !isAttach && job.skills.length) {
-            let valid = false;
-            try {
-              valid = runner.id !== 'remote' && job.skills.every(sk =>
-                !!sk.capabilityVersion && authorize(sk.name, jobCwd) === sk.capabilityVersion);
-            } catch { /* 复核异常同样终止，不进入后端重试或回退 */ }
-            if (!valid) {
-              this.endGen(job, gen, { state: 'error', response: '', error: '委派技能权限或内容已变化，没有发送', conv: job.conversationId });
-              return;
-            }
-          }
-          const r: BackendResult = await (this.o.run ? this.o.run(opts) : runner.run(opts));
-          if (captured && this.live(job, gen) && (changed || runner.id !== captured.backend ||
-              (r.accountId ?? tried.accountId) !== captured.accountId ||
-              (r.sessionId || tried.sessionId) !== captured.sessionId)) {
-            this.endGen(job, gen, { state: 'error', response: '', error: '委派交接会话已变化', conv: job.conversationId });
-            return;
-          }
-          if (r.accountId) tried.accountId = r.accountId;
-          if (job.gen === gen) {
-            if (r.sessionId) gen.activeBackendSessionId = r.sessionId;
-            if (r.accountId) gen.activeAccountId = r.accountId;
-          }
-          emitRoute();
-          if (activeBackendId === 'kirocli' || (activeBackendId === 'claude' && resolveAccountKind(this.o, 'claude', tried.accountId) === 'kiro')) {
-            try {
-              this.o.onKiroTurnEnd?.(tried.accountId);
-            } catch { /* ignore */ }
-          }
-          if (!this.live(job, gen)) {
-            if (this.closing) this.stopJob(job, 'abort', true);
-            return;
-          }
-          this.recordBackendSession(job, r.sessionId, r.accountId ?? tried.accountId, activeBackendId, activeGroup);
-          // 排空协议级取消后后端正常返回（如 stopReason='cancelled'）：置 paused 并立即落盘，不走错误/完成通知与失败分类
-          if (job.drainAborted.has(ctl) && r.stopReason !== 'end_turn') {
-            this.pauseJob(job, gen, 'paused');
-            return;
-          }
-          this.updates.reconcileTools(job, tried, r.toolCalls);
-          const tok = extractTotalTokens(r.usage);
-          if (tok !== undefined) job.totalTokens = (job.totalTokens ?? 0) + tok;
-          // 排队的追加会接着跑新的 prompt：前面的回答也要留在最终结果里
-          const reply = r.response || job.turnText;
-          const result = judgeResult(r, {
-            reply, backend: activeBackendId, quotaModel: tried.quotaModel, now: this.now,
-            compact: job.compactAborted.has(ctl), steered: job.steered.has(ctl), aborted: ctl.signal.aborted,
-            started: tried.started, initialIsNewSession, responses: job.responses.length,
-          });
-          const warnIfZeroUsage = () => {
-            if (tried.usagePoints > 0) return;
-            if (!tried.started && !tried.sawText && r.toolCalls === 0 && !reply.trim()) return;
-            emitWarn(updates,
-              `本轮有模型输出或工具调用但零用量点（backend=${activeBackendId}, account=${tried.accountId}, model=${tried.routeModel ?? 'unknown'}, session=${r.sessionId || tried.sessionId || 'unknown'}）`,
-            );
-          };
-          // 宿主压缩打断后后端按取消 / 其它原因收尾（没抛错）：保留已产出文字，插交接轮到队首
-          if (result.kind === 'compact') {
-            warnIfZeroUsage();
-            if (reply.trim()) {
-              job.responses.push(`${reply}\n\n(interrupted for context compaction)`);
-              job.lastResponse = job.responses.join('\n\n---\n\n');
-            }
-            if (this.draining) {
-              this.pauseJob(job, gen, 'paused');
-              return;
-            }
-            job.queue.unshift({ text: COMPACT_HANDOFF_PROMPT, steer: false, compact: 'handoff' });
-            this.persistence.schedulePersist(false);
-            continue turn;
-          }
-          // steer 打断后后端按取消 / 其它原因收尾（没抛错）：同样当作被打断，接着发新消息
-          if (result.kind === 'steer') {
-            warnIfZeroUsage();
-            if (reply.trim()) {
-              job.responses.push(`${reply}\n\n(interrupted by a new message)`);
-              job.lastResponse = job.responses.join('\n\n---\n\n');
-            }
-            continue turn;
-          }
-          if (result.kind === 'failure' && result.replyIsError) {
-            throw new BackendError(result.message, r.sessionId || undefined, r.accountId, { replyIsError: true });
-          }
-          warnIfZeroUsage();
-          if (result.kind === 'failure') {
-            throw new BackendError(result.message, r.sessionId || undefined, r.accountId ?? tried.accountId);
-          }
-          if (compactPhase === 'handoff') {
-            // 交接轮回答不并入 job.responses（不进最终结果），保存为 job.compactNote 随任务持久化
-            job.compactNote = reply.trim();
-            this.persistence.schedulePersist(true);
-            emitCompact(updates, { phase: 'handoff', note: job.compactNote });
-            handoffDone = {
-              runner,
-              backendId: activeBackendId,
-              accountId: captured?.accountId ?? r.accountId ?? tried.accountId,
-              sessionId: captured?.sessionId ?? (r.sessionId || tried.sessionId || ''),
-              effort: tried.effort,
-            };
-          } else {
-            if (reply) job.responses.push(reply);
-            job.lastResponse = job.responses.join('\n\n---\n\n');
-            job.lastStop = r.stopReason;
-            job.tail = reply.slice(-TAIL_MAX);
-          }
-          // 正常跑完：这个账号（这个模型所在的额度池）之前记下的「额度用完」作废
-          if (activeBackendId !== 'remote' && r.stopReason !== 'refusal' && quotaCurrent(tried.accountId)) {
-            quota.noteSuccess(activeBackendId, tried.accountId, tried.quotaModel);
-          }
-        } catch (e) {
-          const { runner, backendId: activeBackendId, group: activeGroup, quotaModel } = tried;
-          if (!this.live(job, gen)) {
-            if (this.closing) this.stopJob(job, 'abort', true);
-            return;
-          }
-          // 排空协议级取消（工具终态后触发）：保留后端会话 id，置 paused 并立即落盘，不进失败分类/换号/通知
-          if (job.drainAborted.has(ctl)) {
-            const failedAccId = (e instanceof BackendError && e.accountId) || tried.accountId;
-            if (e instanceof BackendError && e.sessionId) {
-              if (job.gen === gen) gen.activeBackendSessionId = e.sessionId;
-              this.recordBackendSession(job, e.sessionId, failedAccId, activeBackendId, activeGroup);
-            }
-            this.pauseJob(job, gen, 'paused');
-            return;
-          }
-          const msg = errMsg(e);
-          // 宿主压缩打断（不管后端报的是「已取消」还是别的）：保留打断前已产出的文字，插交接轮到队首
-          if (job.compactAborted.has(ctl)) {
-            const abortedAccId = (e instanceof BackendError && e.accountId) || tried.accountId;
-            if (e instanceof BackendError && e.sessionId) {
-              if (job.gen === gen) gen.activeBackendSessionId = e.sessionId;
-              this.recordBackendSession(job, e.sessionId, abortedAccId, activeBackendId, activeGroup);
-            }
-            if (job.turnText.trim()) {
-              job.responses.push(`${job.turnText}\n\n(interrupted for context compaction)`);
-              job.lastResponse = job.responses.join('\n\n---\n\n');
-            }
-            if (this.draining) {
-              this.pauseJob(job, gen, 'paused');
-              return;
-            }
-            job.queue.unshift({ text: COMPACT_HANDOFF_PROMPT, steer: false, compact: 'handoff' });
-            this.persistence.schedulePersist(false);
-            continue turn;
-          }
-          // steer 打断（不管后端报的是「已取消」还是别的）：保留打断前已产出的文字，再进入下一轮
-          if (job.steered.has(ctl)) {
-            if (job.turnText.trim()) {
-              job.responses.push(`${job.turnText}\n\n(interrupted by a new message)`);
-              job.lastResponse = job.responses.join('\n\n---\n\n');
-            }
-            continue turn;
-          }
-          const failedAccId = (e instanceof BackendError && e.accountId) || tried.accountId;
-          if (e instanceof BackendError && e.sessionId) {
-            if (job.gen === gen) gen.activeBackendSessionId = e.sessionId;
-            this.recordBackendSession(job, e.sessionId, failedAccId, activeBackendId, activeGroup);
-          }
-          rec = this.persistence.getId(job.conversationId) ?? rec;
-
-          const now = this.now();
-          const cls = classifyFailure({
-            backend: activeBackendId,
-            message: msg,
-            model: tried.quotaModel,
-            now,
-            aborted: ctl.signal.aborted,
-            ...(e instanceof BackendError && e.setup && { setup: e.setup }),
-          });
-
-          const failure = effectiveFailure(cls, now, this.rateLimitMaxWaitMs);
-
-          // 记额度（quota / auth 沿用 quota.noteFailure；rate_limit 超 2 分钟直接记 quota）
-          if (activeBackendId !== 'remote' && failure.kind !== 'cancelled' && quotaCurrent(failedAccId)) {
-            try {
-              const noted = quota.noteFailure(activeBackendId, failedAccId, quotaModel, msg);
-              if (failure.rateLimitTooLong && !noted && quotaCurrent(failedAccId)) {
-                quota.record({
-                  backend: activeBackendId,
-                  accountId: failedAccId,
-                  pool: routePool(activeBackendId, quotaModel),
-                  resetsAt: cls.resetsAt,
-                  source: 'error',
-                });
-              }
-            } catch { /* 记忆出错不影响委派 */ }
-          }
-
-          const action = recovery.next(failure, {
-            backend: activeBackendId, accountId: failedAccId, group: activeGroup, own: routed?.own,
-            tried, message: msg, replyIsError: e instanceof BackendError && !!e.replyIsError,
-            responses: job.responses.length, aborted: ctl.signal.aborted,
-          }, (group) => {
-            const deps = this.routing.effectiveRouteDeps(ctx, quota);
-            const route = routed?.route ?? job.persistedRoute;
-            const pool = routePool(activeBackendId, quotaModel);
-            const ids = accountCandidates(group, { pool, model: route?.model ?? quotaModel, deps });
-            return { ids, route, deps };
-          });
-          if (action.kind === 'retry') {
-            const { waitMs, reasonLabel, note: retryNote } = action;
-            gen.retries++;
-            appendFallbackNote(job, retryNote);
-            job.tail = retryNote;
-            this.changed();
-            const okToContinue = await this.sleepAbortable(job, gen, waitMs);
-            if (!okToContinue) return;
-            if (rec?.sessionId) {
-              this.routing.checkResumeAccount(runner, rec.accountId ?? 'default');
-              isNewSession = false;
-              attemptPrompt = continuationPrompt(reasonLabel);
-            }
-            job.turnText = '';
-            continue attempt;
-          }
-
-          if (action.kind === 'account') {
-            gen.retries++;
-            const sw = await this.routing.switchAccount({
-              job, gen, ctx, runner, backendId: activeBackendId, group: action.group,
-              fromAccountId: failedAccId, toAccountId: action.accountId, rec, reasonLabel: action.reasonLabel,
-              originalPrompt: job.originalPrompt || prompt, currentPrompt: backendPrompt, preservePrompt: false,
-            });
-            if (!this.live(job, gen)) return;
-            rec = sw.rec;
-            attemptPrompt = sw.prompt;
-            isNewSession = sw.isNewSession;
-            routed = this.routing.updateRoutedAccount(routed, job.agent.name, action.accountId, action.route, action.deps);
-            appendFallbackNote(job, sw.note);
-            job.tail = sw.note;
-            this.changed();
-            job.turnText = '';
-            continue attempt;
-          }
-
-          if (action.kind === 'fallback') {
-            const fb = action.choice;
-            job.fallbackNote = action.note;
-            rec = this.routing.switchFallback(job, ctx, fb);
-            routed = fb.own === undefined ? { ...fb, own: false } : fb;
-            if (fb.route) job.persistedRoute = fb.route;
-            isNewSession = true;
-            attemptPrompt = backendPrompt;
-            gen.retries++;
-            job.turnText = '';
-            job.tail = '';
-            continue attempt;
-          }
-
-          const { stale, error } = action;
-
-          const hasSession = !!this.persistence.getId(job.conversationId)?.sessionId;
-          const conv = e instanceof BackendError ? (e.sessionId ? job.conversationId : null) : hasSession ? job.conversationId : null;
-          if (compactPhase === 'handoff') {
-            job.compactDisabled = true;
-            job.turnText = '';
-            emitCompact(updates, { phase: 'failed', detail: `交接轮失败：${action.detail}` });
-          }
-          this.endGen(job, gen, { state: 'error', response: '', error, conv, ...(stale ? { stale } : {}) });
-          return;
-        } finally {
-          const cleanup = caller.release();
-          if (cleanup) {
-            await cleanup;
-            if (job.browserRelease === cleanup) delete job.browserRelease;
-          }
-          tried.clear(job);
-          this.updates.finish(updates);
-        }
-        break;
-      }
-
-      // 交接轮正常结束 → 调后端按需压缩 → 插续接轮到队首
-      if (handoffDone) {
-        const resume = await compactAfterHandoff(updates, handoffDone, {
-          ctx, cwd: jobCwd, persistence: this.persistence, routing: this.routing,
-          closing: () => this.closing, draining: () => this.draining, changed: () => this.changed(),
-          stopSilently: () => this.stopJob(job, 'abort', true),
-          pause: () => this.pauseJob(job, gen, 'paused'),
-          unavailable: () => this.endGen(job, gen, {
-            state: 'error', response: '', error: '委派交接会话或账号不可用', conv: job.conversationId,
-          }),
-        });
-        if (!resume) return;
-        continue turn;
-      } else {
-        job.compacting = false;
-      }
-    }
-    if (this.closing) {
-      this.stopJob(job, 'abort', true);
-      return;
-    }
-    this.endGen(job, gen, { state: 'done', response: job.lastResponse, stopReason: job.lastStop, conv: job.conversationId || null });
   }
 
   /** 结束监控：先把运行中的调用标为 cancelled，再写且仅写一次 JobRecord；返回是否还有未结束的调用 */

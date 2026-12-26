@@ -4,6 +4,7 @@ import {
   isDelegateBackendId, isDelegateEffort,
 } from '@cosyee/shared';
 import type { Json } from '../transcript.js';
+import { resolveAccountKind } from './usage.js';
 import type { DelegateAgent } from './agents.js';
 import type { BackendDefaults, BackendRunOptions, DelegateBackend } from './backend.js';
 import { continuationPrompt, QUEUED_NOTE_ACCOUNT, QUEUED_NOTE_REMOTE } from './format.js';
@@ -61,14 +62,23 @@ interface SlotRequest {
 const policies: Partial<Record<DelegateBackendId, {
   parentAccount: boolean;
   agentModel: boolean;
-  groupForKind(kind?: LedgerAccountKind): DelegateAccountGroup;
+  groupForKind?(kind?: LedgerAccountKind): DelegateAccountGroup;
+  taskCallerFirst?: boolean;
+  kiroBalance?(options: Pick<RoutingOptions, 'accountKind'>, account: string): boolean;
 }>> = {
+  codex: { parentAccount: false, agentModel: false, taskCallerFirst: true },
+  kirocli: { parentAccount: false, agentModel: false, kiroBalance: () => true },
   claude: {
     parentAccount: true,
     agentModel: true,
+    kiroBalance: (options, account) => resolveAccountKind(options, 'claude', account) === 'kiro',
     groupForKind: kind => kind === 'api' || kind === 'kiro' ? kind : 'claude',
   },
 };
+
+export function runPolicy(backendId: string) {
+  return isDelegateBackendId(backendId) ? policies[backendId] : undefined;
+}
 
 export function parentAccountId(backendId: string, ctx?: DelegateCtx | null): string | undefined {
   return isDelegateBackendId(backendId) && policies[backendId]?.parentAccount ? ctx?.account?.id : undefined;
@@ -159,7 +169,7 @@ export class DelegateRouting {
     if (explicit) return explicit;
     if (backendId === 'remote') return undefined;
     const policy = isDelegateBackendId(backendId) ? policies[backendId] : undefined;
-    if (!policy) return isDelegateAccountGroup(backendId) ? backendId : 'claude';
+    if (!policy?.groupForKind) return isDelegateAccountGroup(backendId) ? backendId : 'claude';
     try {
       return policy.groupForKind(this.o.accountKind?.('claude', accountId ?? 'default'));
     } catch {

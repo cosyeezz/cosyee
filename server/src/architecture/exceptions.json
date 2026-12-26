@@ -240,11 +240,6 @@
       "reason": "委派层按引擎名分派，改查后端能力表后清除"
     },
     {
-      "file": "server/src/delegate/jobs.ts",
-      "count": 3,
-      "reason": "委派层按引擎名分派，改查后端能力表后清除"
-    },
-    {
       "file": "server/src/delegate/mcpSync.ts",
       "count": 5,
       "reason": "委派层按引擎名分派，改查后端能力表后清除"
