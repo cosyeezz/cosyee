@@ -14,9 +14,11 @@ import { createResourceResolver } from '../resources/application.js';
 import { toolAllowed } from '../resources/tools.js';
 import { RuntimeGate } from '../runtime/gate.js';
 import { claudeSdk, hostedDefinition, hostedPermission, hostRegistrations } from '../tools/hosted.js';
+import { SUBAGENT_GUARDED_MAIN_TOOLS } from '../tools/registry.js';
 import { EngineTools, permittedInMode, type ToolDefinition, type ToolScope } from '../tools/session.js';
 import { appResources, liveDeny } from './appResources.js';
 import { appDelegateContext } from './appToolsDelegate.js';
+import { readToolOverrides, type ToolOverridesSnapshot } from '../../delegate/texts.js';
 import { documentText, searchText, searchTool } from '../../capabilities/bridge.js';
 import type { Operation } from '../../capabilities/activity.js';
 
@@ -124,6 +126,8 @@ export function createAppTools(options: AppToolOptions = {}) {
   const gate = options.gate ?? new RuntimeGate();
   type Entry = { agentAccess?: () => boolean; legacy?: LegacyPermit; agents?: ReturnType<typeof createAgentTools>; capability?: AppToolContext['init']['capabilities']; context: AppToolContext; stop: AbortController; request?: ResourceRequest; checklist: boolean;
     enabled?: Set<string>; tools?: EngineTools; resolving?: ResourceRequest;
+    /** 进程/会话内冻结的 tools.json 覆盖与来源标记：首次解析读一次，会话中途改文件不破坏提示词缓存也不重复上报 */
+    toolOverrides?: ToolOverridesSnapshot;
     accountId: string; engine: AppToolContext['engine']; cwd: string; dir?: string | null };
   const sessions = new Map<string, Entry>();
   function register(context: AppToolContext) {
@@ -195,7 +199,8 @@ export function createAppTools(options: AppToolOptions = {}) {
         policy: { ...r.policy, tools: { ...r.policy?.tools, unattended: true } }, prompt: () => '' };
     }
     const entry = owner(r.sessionId);
-    const local = appResources(entry.context, r, !!options.recall);
+    const overrides = r.ephemeral || r.kind !== 'chat' ? undefined : (entry.toolOverrides ??= readToolOverrides());
+    const local = appResources(entry.context, r, !!options.recall, overrides);
     const defs = staged.get(r);
     const caps = entry.context.init.capabilities;
     if (entry.agents && caps && caps === entry.capability && r.kind === 'chat' && !r.ephemeral && !r.unattended &&
@@ -298,7 +303,7 @@ export function createAppTools(options: AppToolOptions = {}) {
     // 所有到达原宿主分发点的写操作都执行同一检查，不能只依赖驱动的类别门禁。
     const permission = hostedPermission(name);
     if (permission && !permittedInMode(mode(entry), permission)) throw fault('UNSUPPORTED', '计划模式禁止写操作');
-    if (call.subagent && ['confirm_intent', 'record_decision', 'request_compaction'].includes(name)) {
+    if (call.subagent && SUBAGENT_GUARDED_MAIN_TOOLS.has(name)) {
       return text(`${name} 只能在主会话调用，不能在子代理中调用。`, true);
     }
     if (signal.aborted) throw cancelled();

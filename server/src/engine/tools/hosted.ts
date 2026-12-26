@@ -3,24 +3,19 @@ import {
 } from '@cosyee/shared';
 import { fault, type CosyeeToolSpec } from '../contract.js';
 import { eagerBridgeTool } from '../kit/catalog.js';
+import { HOST_TOOLS } from './registry.js';
 import { EngineTools, type ToolDefinition, type ToolScope } from './session.js';
 
 export const claudeSdk: ToolDriverCapabilities = {
   registration: 'sdk-mcp', discovery: 'driver', update: 'next-start', visibility: 'unknown', callId: 'optional',
 };
 
-// 仅宿主声明的工具可获得 read/control。委派仍通过原有的只读角色与续接检查。
-const permissions = new Map<string, EngineToolPermission>([
-  ['AgentList','read'], ['AgentStart','write'], ['AgentAppend','write'], ['AgentCancel','write'], ['AgentResult','read'],
-  ['CapabilitySearch', 'read'],
-  ['delegate', 'control'], ['delegate_send', 'control'], ['delegate_stop', 'control'],
-  ['delegate_result', 'read'], ['delegate_agents', 'read'],
-  ['request_compaction', 'control'], ['confirm_intent', 'control'], ['record_decision', 'control'],
-  ['EnterPlanMode', 'control'], ['ExitPlanMode', 'control'], ['AskUserQuestion', 'control'],
-  ['session_send', 'write'], ['vault_save', 'write'], ['vault_get', 'read'], ['vault_search', 'read'],
-  ['vault_request_secret', 'control'], ['tool_result_search', 'read'],
-]);
-const mainOnly = new Set(['AgentList', 'AgentStart', 'AgentAppend', 'AgentCancel', 'AgentResult', 'CapabilitySearch', 'confirm_intent', 'record_decision', 'request_compaction']);
+// 仅宿主声明的工具可获得 read/control/write；从统一登记表派生。
+const permissions = new Map<string, EngineToolPermission>(
+  HOST_TOOLS.filter((t): t is typeof t & { permission: EngineToolPermission } => t.permission !== undefined)
+    .map((t) => [t.name, t.permission]),
+);
+const mainOnly = new Set(HOST_TOOLS.filter((t) => t.mainOnly).map((t) => t.name));
 
 export function hostedPermission(name: string) { return permissions.get(name); }
 

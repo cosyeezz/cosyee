@@ -65,6 +65,26 @@ export function fallbackNotesDir(stateDir: string, sessionId: string): string {
   return path.join(path.resolve(stateDir), 'notes', sessionId);
 }
 
+/** 只读检查能否在 dir 下建立会话纪要目录（不创建任何目录或文件） */
+export function canWriteNotesDir(dir: string): boolean {
+  let probe = path.resolve(dir);
+  for (;;) {
+    const st = lstatOrNull(probe);
+    if (st) {
+      if (!st.isDirectory() || st.isSymbolicLink()) return false;
+      try {
+        fs.accessSync(probe, fs.constants.W_OK);
+        return true;
+      } catch {
+        return false;
+      }
+    }
+    const parent = path.dirname(probe);
+    if (parent === probe) return false;
+    probe = parent;
+  }
+}
+
 /** 建好会话目录和 .gitignore；失败时抛出 */
 export function createNotesDir(dir: string): void {
   const root = path.dirname(dir);

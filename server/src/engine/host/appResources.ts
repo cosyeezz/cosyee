@@ -1,17 +1,24 @@
-import { readFileSync } from 'node:fs';
-import { join } from 'node:path';
 import { canonicalCosyeeToolName, isLockedTool, SKILL_MODES, type SkillMode, type ToolPolicy } from '@cosyee/shared';
 import { reportPrompt, type RunnerInit } from '../../claude/runnerTypes.js';
 import { SESSION_SEND_TOOL } from '../../collab/sessionMsg.js';
 import { listAgents } from '../../delegate/agents.js';
-import { CONFIRM_INTENT_TOOL, DELEGATE_TOOLS, delegateTool, NATIVE_SUBAGENT_TOOLS,
-  RECORD_DECISION_TOOL, REQUEST_COMPACTION_TOOL } from '../../delegate/mcp.js';
-import { notesPrompt, RECORD_NOTE_TOOL } from '../../notes/index.js';
+import {
+  AGENT_LIST_PLACEHOLDER,
+  applyToolOverride,
+  CONFIRM_INTENT_TOOL,
+  DELEGATE_TOOL_BASE,
+  DELEGATE_TOOLS,
+  delegateTool,
+  NATIVE_SUBAGENT_TOOLS,
+  RECORD_DECISION_TOOL,
+  REQUEST_COMPACTION_TOOL,
+} from '../../delegate/mcp.js';
+import { RECORD_NOTE_TOOL } from '../../notes/index.js';
 import { SEARCH_TOOL_SPEC } from '../../toolResults/index.js';
-import { guidanceTemplate } from '../../delegate/texts.js';
+import { guidanceTemplate, readToolOverrides, type ToolOverridesSnapshot } from '../../delegate/texts.js';
 import { readGlobalInjection } from '../../hello/global.js';
 import { baseClaudeHome } from '../../paths.js';
-import { assembleMainPrompt, enabledDelegateCoreAgents, joinPromptSegments } from '../../systemPrompt/assemble.js';
+import { composeMainPrompt } from '../../systemPrompt/runtime.js';
 import { vaultTools } from '../../vault/mcp.js';
 import { fault, type CosyeeToolSpec, type ResourceRequest } from '../contract.js';
 import { isAcpEngine } from '../types.js';
@@ -20,18 +27,10 @@ import { toolAllowed, toolCategory } from '../resources/tools.js';
 import type { LocalResources } from '../resources/application.js';
 import type { AppToolContext } from './appTools.js';
 import type { StartInputs } from './mainEngine.js';
-import { discoveryPrompt, searchTool } from '../../capabilities/bridge.js';
+import { searchTool } from '../../capabilities/bridge.js';
 
 export function agentScope(init: RunnerInit) {
   return { cwd: init.cwd, configDir: init.account?.dir ?? baseClaudeHome(), disabled: init.disabledAgents?.() ?? [] };
-}
-
-/** Codex 和 Pi 自己不读（或读不全）CLAUDE.md，由宿主附在提示词后面。 */
-function claudeMemory(engine: string, cwd: string): string[] {
-  if (engine !== 'codex' && engine !== 'pi') return [];
-  return [join(baseClaudeHome(), 'CLAUDE.md'), join(cwd, 'CLAUDE.md'), join(cwd, '.claude', 'CLAUDE.md')].flatMap(file => {
-    try { return [readFileSync(file, 'utf8')]; } catch { return []; }
-  });
 }
 
 /** 委派由宿主接管，各引擎自带的子代理工具一律禁用。 */
@@ -77,15 +76,30 @@ function skillModes(value: unknown): Record<string, SkillMode> {
   return Object.fromEntries(entries);
 }
 
-export function definitions(c: AppToolContext, r: ResourceRequest, recall = false): CosyeeToolSpec[] {
+export function definitions(
+  c: AppToolContext,
+  r: ResourceRequest,
+  recall = false,
+  overrides?: ToolOverridesSnapshot,
+): CosyeeToolSpec[] {
   const { init } = c;
   if (r.ephemeral || r.kind !== 'chat') return [];
+  const snap = overrides ?? readToolOverrides();
+  const ov = snap.overrides;
   const defs = [
     ...(init.capabilities ? [searchTool] : []),
-    ...(init.delegateJobs ? [delegateTool(listAgents(agentScope(init))), ...DELEGATE_TOOLS.slice(1)] : []),
+    ...(init.delegateJobs
+      ? [
+          delegateTool(
+            listAgents(agentScope(init)),
+            applyToolOverride(DELEGATE_TOOL_BASE, ov, { placeholders: [AGENT_LIST_PLACEHOLDER], source: snap.source }),
+          ),
+          ...DELEGATE_TOOLS.slice(1).map((t) => applyToolOverride(t, ov, { source: snap.source })),
+        ]
+      : []),
     ...(init.sessionSend ? [SESSION_SEND_TOOL] : []),
     ...(init.decisions ? [RECORD_NOTE_TOOL] : init.decisionStore ? [RECORD_DECISION_TOOL] : []),
-    ...(init.decisions && c.requestCompaction ? [REQUEST_COMPACTION_TOOL] : []),
+    ...(init.decisions && c.requestCompaction ? [applyToolOverride(REQUEST_COMPACTION_TOOL, ov, { source: snap.source })] : []),
     ...(recall ? [SEARCH_TOOL_SPEC] : []),
     ...(c.intent ? [CONFIRM_INTENT_TOOL] : []),
     ...(init.vaultDeps ? vaultTools({ ...init.vaultDeps, sessionId: init.sessionId, immediate: false }).map(t => t.def) : []),
@@ -97,7 +111,12 @@ export function definitions(c: AppToolContext, r: ResourceRequest, recall = fals
     category: toolCategory(d.name) }))];
 }
 
-export function appResources(c: AppToolContext, r: ResourceRequest, recall = false): LocalResources {
+export function appResources(
+  c: AppToolContext,
+  r: ResourceRequest,
+  recall = false,
+  overrides?: ToolOverridesSnapshot,
+): LocalResources {
   const { init, engine } = c;
   if (r.accountId !== c.accountId || r.type !== engine || r.cwd !== init.cwd || r.kind !== 'chat') {
     throw fault('SESSION_CLOSED', '会话资源归属不符');
@@ -115,32 +134,37 @@ export function appResources(c: AppToolContext, r: ResourceRequest, recall = fal
     ...nativeSubagentTools(engine)])];
   const tools: ToolPolicy = { ...policy, disable, only: r.ephemeral ? [] : policy?.only?.map(canonicalCosyeeToolName),
     unattended: r.unattended || policy?.unattended };
-  const defs = definitions(c, r, recall);
+  const defs = definitions(c, r, recall, overrides);
   const pluginDir = init.pluginDir?.();
   const allowed = (name: string) => !r.policy?.mcp?.remove?.includes('cosyee') &&
     defs.some(t => t.name === name && toolAllowed(tools, name, t.category));
-  // Agy 由权限模式决定是否讲计划流程，其他引擎能调用进入计划的工具就要讲。
-  const planPrompt = () => {
-    const mode = r.permissionMode ?? (c.config?.() ?? init.config).permissionMode;
-    c.onPromptMode?.(mode);
-    return engine === 'agy' ? mode === 'plan' : toolAllowed(tools, 'EnterPlanMode', 'plan');
-  };
   return {
     configDir: init.account?.dir ?? null, pluginDir, definitions: defs,
     controlledMentions: !!init.capabilities,
     policy: { tools, skills, mcp: r.policy?.mcp },
-    prompt: () => r.ephemeral ? '' : [joinPromptSegments(assembleMainPrompt({
-      engine, planMode: planPrompt(),
-      intentTools: allowed('confirm_intent') && allowed('record_decision'),
-      notesPrompt: allowed('record_decision') && init.decisions && init.decisionStore
-        ? notesPrompt(init.decisionStore.notes.prepare(init.sessionId, init.cwd).dir) : undefined,
-      delegate: allowed('delegate') ? { enabled: enabledDelegateCoreAgents(init.disabledAgents?.()), template: guidanceTemplate() } : null,
-      global: readGlobalInjection('main'), caveman: init.cavemanLevel?.() ?? null,
-      peer: init.peerPrompt?.() ?? '', report: reportPrompt(init.evolve?.enabled ?? true),
-      cwd: init.cwd, configDir: init.account?.dir ?? undefined, pluginDir: pluginDir ?? undefined, skillOverrides: skills,
-    }).filter(s => s.id !== 'main:skills')),
-      init.capabilities && discoveryPrompt(init.capabilities, allowed(searchTool.name)),
-      ...claudeMemory(engine, init.cwd),
-    ].filter(Boolean).join('\n\n'),
+    prompt: () => {
+      if (r.ephemeral) return '';
+      const mode = r.permissionMode ?? (c.config?.() ?? init.config).permissionMode;
+      c.onPromptMode?.(mode);
+      return composeMainPrompt({
+        engine,
+        ephemeral: r.ephemeral,
+        permissionMode: mode,
+        toolsPolicy: tools,
+        toolAllowed: allowed,
+        notesDir: () => init.decisions && init.decisionStore
+          ? init.decisionStore.notes.prepare(init.sessionId, init.cwd).dir
+          : undefined,
+        disabledAgents: init.disabledAgents?.(),
+        peer: init.peerPrompt?.() ?? '',
+        caveman: init.cavemanLevel?.() ?? null,
+        evolveEnabled: init.evolve?.enabled ?? true,
+        cwd: init.cwd,
+        configDir: init.account?.dir ?? undefined,
+        pluginDir: pluginDir ?? undefined,
+        skillOverrides: skills,
+        capabilities: init.capabilities,
+      }).text;
+    },
   };
 }

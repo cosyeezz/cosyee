@@ -1,0 +1,159 @@
+import { describe, expect, it } from 'vitest';
+import {
+  CONFIRM_INTENT_TOOL_NAME,
+  DELEGATE_AUX_TOOL_NAMES,
+  DELEGATE_TOOL_NAME,
+  DELEGATE_TOOL_NAMES,
+  RECORD_DECISION_TOOL_NAME,
+  REQUEST_COMPACTION_TOOL_NAME,
+} from '../../delegate/mcp.js';
+import { OWN_TOOL_NAMES } from '../../evolve/targets.js';
+import { mainPromptPreview } from '../../systemPrompt/preview.js';
+import { buildToolCatalog, eagerBridgeTool, hostBridgeTools } from '../kit/catalog.js';
+import { hostedName, hostedPermission } from './hosted.js';
+import {
+  DELEGATE_HOST_TOOL_CANONICAL_NAMES,
+  HOST_TOOLS,
+  OVERRIDABLE_HOST_TOOL_NAMES,
+  PREVIEW_MAIN_HOST_TOOLS,
+  SUBAGENT_GUARDED_MAIN_TOOLS,
+} from './registry.js';
+
+describe('宿主工具唯一登记表（registry.ts）与派生一致性', () => {
+  it('hostBridgeTools 顺序、成员与说明逐字节锁定（进提示缓存）', () => {
+    const expectedAll = [
+      'Skill',
+      'EnterPlanMode',
+      'ExitPlanMode',
+      'AskUserQuestion',
+      'mcp__cosyee__delegate',
+      'mcp__cosyee__delegate_send',
+      'mcp__cosyee__delegate_stop',
+      'mcp__cosyee__delegate_result',
+      'mcp__cosyee__delegate_agents',
+      'mcp__cosyee__request_compaction',
+      'mcp__cosyee__record_decision',
+      'mcp__cosyee__tool_result_search',
+      'mcp__cosyee__confirm_intent',
+      'mcp__cosyee__session_send',
+      'mcp__cosyee__vault_save',
+      'mcp__cosyee__vault_search',
+      'mcp__cosyee__vault_get',
+      'mcp__cosyee__vault_request_secret',
+    ];
+    expect(hostBridgeTools('codex')).toEqual(expectedAll);
+    expect(hostBridgeTools('agy')).toEqual(expectedAll.filter((n) => n !== 'AskUserQuestion'));
+    expect(hostBridgeTools('pi', { vaultEnabled: false, intentEnabled: false, sessionSendEnabled: false })).toEqual(
+      expectedAll.filter((n) => !n.includes('vault_') && n !== 'mcp__cosyee__confirm_intent' && n !== 'mcp__cosyee__session_send'),
+    );
+
+    const expectedDescriptions: Record<string, string> = {
+      mcp__cosyee__CapabilitySearch: '按需发现可用的工具和技能',
+      Skill: '加载并调用已启用的技能（Skill）指令',
+      EnterPlanMode: '切换到只读计划模式，先拟定方案再执行',
+      ExitPlanMode: '提交计划供用户审批并退出计划模式',
+      AskUserQuestion: '向用户展示结构化问答卡片并等待回复',
+      mcp__cosyee__delegate: '向子代理委派独立任务（支持前台等待或后台并发）',
+      mcp__cosyee__delegate_send: '向运行中的委派子代理追加消息或指令',
+      mcp__cosyee__delegate_stop: '终止指定的委派子代理任务',
+      mcp__cosyee__delegate_result: '查询委派子代理的运行状态与输出结果',
+      mcp__cosyee__delegate_agents: '列出当前可用的委派子代理类型与路由',
+      mcp__cosyee__request_compaction: '向宿主申请在安全边界压缩当前会话上下文',
+      mcp__cosyee__record_decision: '记录关键设计决策与里程碑到会话纪要',
+      mcp__cosyee__tool_result_search: '在被截短的工具结果里查找',
+      mcp__cosyee__confirm_intent: '执行高影响操作前弹出意图确认卡片',
+      mcp__cosyee__session_send: '向同机或跨机的其他会话发送协作消息',
+      mcp__cosyee__vault_save: '将敏感凭据或私密信息加密存入隐私库',
+      mcp__cosyee__vault_search: '按关键词检索隐私库中的条目摘要',
+      mcp__cosyee__vault_get: '读取隐私库条目的非敏感元数据详情',
+      mcp__cosyee__vault_request_secret: '经用户授权后提取隐私库中的敏感密钥值',
+    };
+
+    const catalog = buildToolCatalog({ engine: 'codex', tools: Object.keys(expectedDescriptions) });
+    for (const [name, desc] of Object.entries(expectedDescriptions)) {
+      expect(catalog[name]?.description, name).toBe(desc);
+    }
+  });
+
+  it('hosted.ts 权限与名称映射从登记表派生且与原规则一致', () => {
+    // Skill 不在 hostedPermission / hostedName 表内（走独立文档路径）
+    expect(hostedPermission('Skill')).toBeUndefined();
+    expect(hostedName('Skill')).toBeUndefined();
+
+    for (const entry of HOST_TOOLS) {
+      if (entry.permission) {
+        expect(hostedPermission(entry.name)).toBe(entry.permission);
+        expect(hostedName(entry.canonicalName)).toBe(entry.name);
+      }
+      expect(eagerBridgeTool(entry.canonicalName)).toBe(entry.eager);
+    }
+  });
+
+  it('delegate/mcp.ts 名单与 appTools 主会话拦截集合从登记表派生', () => {
+    expect(DELEGATE_TOOL_NAME).toBe('mcp__cosyee__delegate');
+    expect(REQUEST_COMPACTION_TOOL_NAME).toBe('mcp__cosyee__request_compaction');
+    expect(CONFIRM_INTENT_TOOL_NAME).toBe('mcp__cosyee__confirm_intent');
+    expect(RECORD_DECISION_TOOL_NAME).toBe('mcp__cosyee__record_decision');
+    expect(DELEGATE_TOOL_NAMES).toEqual([...DELEGATE_HOST_TOOL_CANONICAL_NAMES]);
+    expect(DELEGATE_AUX_TOOL_NAMES).toEqual([
+      'mcp__cosyee__delegate_send',
+      'mcp__cosyee__delegate_stop',
+      'mcp__cosyee__delegate_result',
+      'mcp__cosyee__delegate_agents',
+    ]);
+    expect([...SUBAGENT_GUARDED_MAIN_TOOLS].sort()).toEqual([
+      'confirm_intent',
+      'record_decision',
+      'request_compaction',
+    ]);
+  });
+
+  it('可覆盖工具白名单（OWN_TOOL_NAMES）与预览 target 保持一致，不可改工具不显示 target', () => {
+    expect(OWN_TOOL_NAMES).toEqual(OVERRIDABLE_HOST_TOOL_NAMES);
+    expect(OWN_TOOL_NAMES).toEqual([
+      'delegate',
+      'delegate_send',
+      'delegate_stop',
+      'delegate_result',
+      'delegate_agents',
+      'request_compaction',
+    ]);
+
+    const preview = mainPromptPreview(
+      {
+        appPromptParts: () => [],
+        toolOverrides: () => ({
+          delegate: { description: 'Overridden delegate description' },
+          // 不可覆盖工具即使出现在 overrides 里也不应生效
+          confirm_intent: { description: 'Should not apply' },
+          record_decision: { description: 'Should not apply' },
+          session_send: { description: 'Should not apply' },
+        }),
+      },
+      null,
+    );
+
+    expect(preview.tools.map((t) => t.name)).toEqual(PREVIEW_MAIN_HOST_TOOLS.map((t) => t.name));
+    expect(preview.tools.map((t) => t.name)).toEqual([
+      'delegate',
+      'delegate_send',
+      'delegate_stop',
+      'delegate_result',
+      'delegate_agents',
+      'request_compaction',
+      'session_send',
+      'confirm_intent',
+      'record_decision',
+    ]);
+
+    for (const tool of preview.tools) {
+      const entry = HOST_TOOLS.find((e) => e.name === tool.name)!;
+      expect(tool.target).toBe(entry.overridable ? `tool:${tool.name}` : undefined);
+    }
+
+    expect(preview.tools.find((t) => t.name === 'delegate')?.description).toBe('Overridden delegate description');
+    expect(preview.tools.find((t) => t.name === 'confirm_intent')?.description).not.toBe('Should not apply');
+    expect(preview.tools.find((t) => t.name === 'record_decision')?.description).not.toBe('Should not apply');
+    expect(preview.tools.find((t) => t.name === 'session_send')?.description).not.toBe('Should not apply');
+  });
+});

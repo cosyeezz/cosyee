@@ -88,9 +88,9 @@ describe('SkillOptStore 五阶段状态、锁、过期与写回', () => {
 
   it('可见清单选最近非隐藏缓存，排除关闭、仅手动和短名重叠的 skill', async () => {
     const manager = Object.create(Manager.prototype) as Manager;
-    const skills = ['cosyee:browser', 'mytool', 'manual', 'plugin:overlap', 'off'].map(name => ({ name, mode: 'on' }));
+    const skills = ['cosyee:browser', 'mytool', 'manual', 'plugin:agent-browser', 'off'].map(name => ({ name, mode: 'on' }));
     const cwd = dataHome;
-    const external = ['mytool', 'manual', 'plugin:overlap', 'off'].map(name => ({
+    const external = ['mytool', 'manual', 'plugin:agent-browser', 'off'].map(name => ({
       name, dir: path.join(userSkillsRoot, 'skills', 'mytool'), source: 'userSettings',
     }));
     Object.assign(manager, {
@@ -98,7 +98,7 @@ describe('SkillOptStore 五阶段状态、锁、过期与写回', () => {
       contextCache: new Map(['old', 'new', 'hidden'].map(id => [id, { skills }])),
       sessions: { get: async (id: string) => ({ id, cwd, lastActiveAt: id === 'hidden' ? 3 : id === 'new' ? 2 : 1, hidden: id === 'hidden' }) },
       scanDiskSkills: () => external, scanSyncedSkills: () => new Map(),
-      skillModes: () => ({ manual: 'user-invocable-only', off: 'off' }), activeOverlapBases: () => new Set(['overlap']),
+      skillModes: () => ({ manual: 'user-invocable-only', off: 'off' }),
     });
     const result = await manager.listModelVisibleSkills();
     expect(result).toMatchObject({ source: 'session', sessionId: 'new', catalog: [
