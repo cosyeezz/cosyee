@@ -735,6 +735,16 @@ export function LoginDialog(props: LoginDialogProps) {
   let body: ReactNode;
   let foot: ((d: DialogHandle) => ReactNode) | undefined;
 
+  if (flow.stopping) {
+    return (
+      <Dialog title={title} size="lg" dismiss="outside" onClose={onHide} className="cz-mg-login"
+        footer={(d: DialogHandle) => <Button onClick={d.close}>关闭</Button>}>
+        <LoginLead>正在停止登录…</LoginLead>
+        <Progress label="停止登录进度" />
+      </Dialog>
+    );
+  }
+
   switch (flow.status) {
     case 'need-vm':
       body = (

@@ -344,6 +344,7 @@ export function ManageDialog({
     if (!initialLogin || !initialKind || initialLoginOpened.current || !capabilitiesMap[initialKind] || !loginFlow.listReady) return;
     initialLoginOpened.current = true;
     const pending = loginFlow.flows.find(f => f.mine && f.kind === initialKind && isFlowActive(f.status));
+    if (pending?.stopping) return;
     if (pending) void loginFlow.open(pending.flowId);
     else startAdd(initialKind, { place: 'host' });
   }, [initialLogin, initialKind, capabilitiesMap, loginFlow, startAdd]);
@@ -482,7 +483,7 @@ export function ManageDialog({
 
   const originFlow = loginFlow.flows.find((f) => f.flowId === origin?.flowId);
   const originAccount = accounts.find((a) => a.id === origin?.accountId);
-  const back: NodeReturn | null = origin && {
+  const back: NodeReturn | null = origin && !originFlow?.stopping ? {
     text: originFlow
       ? `正在登录 ${originAccount ? titleOf(originAccount) : kindTitle(origin.kind)}`
       : originAccount
@@ -508,7 +509,7 @@ export function ManageDialog({
       setOrigin(null);
       if (originFlow) void loginFlow.open(originFlow.flowId);
     },
-  };
+  } : null;
 
   const activeFlow = loginFlow.activeFlow;
   useEffect(() => {

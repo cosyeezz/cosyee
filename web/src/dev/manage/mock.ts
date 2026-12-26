@@ -49,6 +49,7 @@ export type MockScene =
   | 'preparing'
   | 'node-down'
   | 'waiting'
+  | 'login-stopping'
   | 'waiting-code'
   | 'waiting-prompt'
   | 'duplicate'
@@ -627,6 +628,7 @@ function makeFlowSummary(flow: LoginFlowView): LoginFlowSummary {
     route: flow.route,
     mode: flow.mode,
     targetAccountId: flow.targetAccountId,
+    stopping: flow.stopping,
     accountId: flow.accountId,
     status: flow.status,
     hasWaitingPrompt: Boolean(flow.waiting?.prompt),
@@ -640,6 +642,7 @@ function makeFlowSummary(flow: LoginFlowView): LoginFlowSummary {
 
 function makeFlowEvent(flow: LoginFlowView): LoginFlowEvent {
   return {
+    stopping: flow.stopping,
     flowId: flow.flowId,
     kind: flow.kind,
     family: flow.family,
@@ -659,6 +662,7 @@ function buildPresetFlow(scene: MockScene): LoginFlowView | null {
   const now = Date.now();
   const base = {
     flowId: `flow-preset-${scene}`,
+    stopping: false,
     kind: 'claude' as AccountKind,
     family: 'claude' as const,
     route: { place: 'vm', via: 'node', nodeId: 'node-jp' } as Route,
@@ -727,6 +731,8 @@ function buildPresetFlow(scene: MockScene): LoginFlowView | null {
           progress: '请在浏览器中确认授权',
         },
       };
+    case 'login-stopping':
+      return { ...base, mode: 'relogin', targetAccountId: 'acc-claude-vm', status: 'waiting', stopping: true };
     case 'waiting-code':
       return {
         ...base,
@@ -1071,6 +1077,7 @@ export function createMockManageClient(
 
       if (options.forceStartStatus) {
         const forced: LoginFlowView = {
+          stopping: false,
           flowId,
           kind: input.kind,
           family: ACCOUNT_KIND_FAMILY[input.kind],
@@ -1104,6 +1111,7 @@ export function createMockManageClient(
 
       if (route.place === 'vm' && vm.state === 'missing') {
         const needVm: LoginFlowView = {
+          stopping: false,
           flowId,
           kind: input.kind,
           family: ACCOUNT_KIND_FAMILY[input.kind],
@@ -1125,6 +1133,7 @@ export function createMockManageClient(
       if (route.place === 'vm' && route.via === 'node' && nodeDownSet.has(route.nodeId)) {
         const node = nodes.find((n) => n.id === route.nodeId);
         const downFlow: LoginFlowView = {
+          stopping: false,
           flowId,
           kind: input.kind,
           family: ACCOUNT_KIND_FAMILY[input.kind],
@@ -1147,6 +1156,7 @@ export function createMockManageClient(
       const isDirectImport = input.method === 'importLocal';
       if (hasSecretField || isDirectImport) {
         const doneFlow: LoginFlowView = {
+          stopping: false,
           flowId,
           kind: input.kind,
           family: ACCOUNT_KIND_FAMILY[input.kind],
@@ -1168,6 +1178,7 @@ export function createMockManageClient(
 
       const isDevice = input.method === 'deviceAuth';
       const waitingFlow: LoginFlowView = {
+        stopping: false,
         flowId,
         kind: input.kind,
         family: ACCOUNT_KIND_FAMILY[input.kind],
@@ -1483,6 +1494,7 @@ export function createMockManageClient(
         error = '所选代理节点暂时连不上，请重试、换节点或改用直连。';
       }
       const relocateFlow: LoginFlowView = {
+        stopping: false,
         flowId,
         kind: target.kind,
         family: ACCOUNT_KIND_FAMILY[target.kind],

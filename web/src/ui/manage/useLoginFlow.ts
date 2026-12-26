@@ -73,6 +73,11 @@ function cleanFields<T>(value: T, cleanText: (text: string) => string): T {
   ) as T;
 }
 
+function markStopping(view: LoginFlowView | null, update: Pick<LoginFlowView, 'flowId' | 'updatedAt'>) {
+  return view?.flowId === update.flowId && view.updatedAt <= update.updatedAt
+    ? { ...view, stopping: true, updatedAt: update.updatedAt, waiting: undefined, duplicate: undefined } : view;
+}
+
 export interface StartLoginOptions {
   /** 来自草稿弹窗时传入其占有的窗口编号；未传时（如直接重登）自动推进新窗口编号 */
   windowGen?: number;
@@ -243,6 +248,8 @@ export function useLoginFlow(client: ManageClient): UseLoginFlowResult {
         setNotice('请在发起登录的界面继续');
       }
       setFlows(list.map(cleanSummary));
+      const stopping = list.find(f => f.flowId === openFlowIdRef.current && f.stopping);
+      if (stopping) setActiveFlow(view => markStopping(view, stopping));
       setListReady(true);
       setListError(null);
     } catch (e) {
@@ -304,6 +311,16 @@ export function useLoginFlow(client: ManageClient): UseLoginFlowResult {
     let disposed = false;
     void Promise.resolve().then(() => { if (!disposed) void refreshList(); });
     const unsub = client.subscribeLoginEvents((event) => {
+      // 停止后不能再提交旧提示。先封住交互，不等列表和详情回读。
+      if (event.stopping) {
+        appliedListSeqRef.current = ++nextListSeqRef.current;
+        setFlows(list => list.map(f => f.flowId === event.flowId && f.updatedAt <= event.updatedAt
+          ? { ...f, stopping: true, updatedAt: event.updatedAt } : f));
+        if (openFlowIdRef.current === event.flowId) {
+          appliedFlowSeqRef.current.set(event.flowId, ++nextReqSeqRef.current);
+          setActiveFlow(view => markStopping(view, event));
+        }
+      }
       void refreshList();
       if (openFlowIdRef.current === event.flowId && !cancellingFlowsRef.current.has(event.flowId)) {
         void fetchFlow(event.flowId, true, windowGenRef.current);
@@ -326,7 +343,7 @@ export function useLoginFlow(client: ManageClient): UseLoginFlowResult {
   const shouldPoll = !!openFlowId
     && !!activeFlow
     && activeFlow.flowId === openFlowId
-    && (activeFlow.status === 'installing' || activeFlow.status === 'preparing' || activeFlow.status === 'waiting');
+    && (activeFlow.stopping || activeFlow.status === 'installing' || activeFlow.status === 'preparing' || activeFlow.status === 'waiting');
 
   useEffect(() => {
     if (!shouldPoll || !openFlowId) return;

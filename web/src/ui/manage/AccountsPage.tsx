@@ -310,7 +310,9 @@ export function AccountsPage({
     const node = nodeOf(curRoute, env.nodes);
     const routeLost = curRoute.place === 'vm'
       && (curRoute.via === 'unset' || (curRoute.via === 'node' && (!node || node.state === 'failed')));
-    const reloginReason = account.reloginProblem;
+    const stopping = flows.some(f => f.stopping && f.family === account.family
+      && (f.targetAccountId === account.id || f.accountId === account.id));
+    const reloginReason = stopping ? '正在停止登录' : account.reloginProblem;
 
     const hasRouteProblem = Boolean(account.routeProblem || routeLost);
     const hasLoginProblem = !account.loggedIn;
@@ -677,10 +679,10 @@ export function AccountsPage({
                     : '未完成的登录'}
                 </b>
                 <span>
-                  {routeLabel(f.route, env.nodes)} · {isCancelling ? '正在取消…' : FLOW_STATUS_TEXT[f.status]}
+                  {routeLabel(f.route, env.nodes)} · {f.stopping ? '正在停止登录' : isCancelling ? '正在取消…' : FLOW_STATUS_TEXT[f.status]}
                 </span>
               </span>
-              <Button
+              {!f.stopping && <Button
                 size="sm"
                 variant="ghost"
                 disabled={isCancelling}
@@ -688,8 +690,8 @@ export function AccountsPage({
                 onClick={() => onCancelFlow(f.flowId)}
               >
                 放弃
-              </Button>
-              {f.mine === false ? <span>在其他界面登录</span> : <Button
+              </Button>}
+              {f.stopping ? null : f.mine === false ? <span>在其他界面登录</span> : <Button
                 size="sm"
                 disabled={isCancelling}
                 onClick={() => onResumeFlow(f.flowId)}

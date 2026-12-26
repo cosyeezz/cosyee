@@ -113,7 +113,7 @@ it('登录接回、其他界面拒绝及广播', async () => {
   const receive = vi.fn();
   const off = c.subscribeLoginEvents(receive);
   const event = { flowId: 'l', kind: 'api', family: 'claude', route, mode: 'add', status: 'waiting', accountId: null,
-    hasWaitingPrompt: false, hasDuplicate: false, updatedAt: 1 } as const;
+    stopping: false, hasWaitingPrompt: false, hasDuplicate: false, updatedAt: 1 } as const;
   vi.mocked(socket.on).mock.calls[0]![0]({ t: 'accounts.login', event });
   expect(receive).toHaveBeenCalledWith(event); off();
 });

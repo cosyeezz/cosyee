@@ -360,7 +360,7 @@ describe('登录流程生命周期与防错', () => {
 
     await act(async () => {
       resolveStart({
-        flowId: 'flow-manual',
+        flowId: 'flow-manual', stopping: false,
         kind: 'api',
         family: 'claude',
         route: { place: 'host' },
@@ -540,7 +540,7 @@ describe('返工 1：并发竞态、节点优先与额度色阶', () => {
     // 先前的 submitLoginCode 晚到返回 done，不得再改界面或重新弹出登录窗口
     await act(async () => {
       pendingSubmit.resolve({
-        flowId: client.initialFlowId!,
+        flowId: client.initialFlowId!, stopping: false,
         kind: 'codex',
         family: 'codex',
         route: { place: 'host' },
@@ -603,7 +603,7 @@ describe('返工 1：并发竞态、节点优先与额度色阶', () => {
     // 此时较早发出的 getLogin 晚到返回旧状态 node-down，以及较早发出的 listLogins 返回空列表
     await act(async () => {
       slowOldGet.resolve({
-        flowId,
+        flowId, stopping: false,
         kind: 'claude',
         family: 'claude',
         route: { place: 'vm', via: 'node', nodeId: 'node-sg' },
@@ -664,7 +664,7 @@ describe('返工 1：并发竞态、节点优先与额度色阶', () => {
         waiting: { authCode: 'none', url: 'https://auth.example.test/bg', input: 'none', openIn: null, progress: '后台等待授权' },
       });
       pendingStart.resolve(flow ?? {
-        flowId: 'flow-bg',
+        flowId: 'flow-bg', stopping: false,
         kind: 'api',
         family: 'claude',
         route: { place: 'host' },
@@ -900,6 +900,54 @@ describe('统一管理的旧行为', () => {
   const rowMenu = async (id: string) => openMenu(document.querySelector(`[data-row="${id}"] button[title="更多操作"]`)!.getAttribute('aria-label')!);
   const item = (label: string) => queryAll('[role="menuitem"]').find(el => el.textContent?.startsWith(label));
 
+  it('停止登录可关窗，账号仍占用且不能接回、重登或续期', async () => {
+    const client = await mountDialog('login-stopping');
+    const dialog = document.querySelector('.cz-mg-login')!;
+    expect(dialog.textContent).toContain('正在停止登录…');
+    expect(dialog.querySelector('[role="progressbar"]')?.hasAttribute('aria-valuenow')).toBe(false);
+    await act(async () => (Array.from(dialog.querySelectorAll('button')).find(b => b.textContent === '关闭')!).click());
+    await flush(4);
+    expect(document.querySelector('.cz-mg-login')).toBeNull();
+    expect(tab('Claude').textContent).toContain('登录中');
+    expect(document.querySelector('.cz-mg-pending')?.textContent).toContain('正在停止登录');
+    expect(document.querySelector('.cz-mg-pending button')).toBeNull();
+    await rowMenu('acc-claude-vm');
+    expect(item('重新登录')?.getAttribute('aria-disabled')).toBe('true');
+    expect(item('续期')).toBeUndefined();
+    expect((await client.listLogins())[0]?.stopping).toBe(true);
+  });
+
+  it.each(['waiting-code', 'duplicate', 'installing'] as const)('停止登录事件立即遮掉 %s 的旧内容，不等待回读', async scene => {
+    const client = await mountDialog(scene);
+    vi.spyOn(client, 'getLogin').mockImplementation(() => new Promise(() => {}));
+    vi.spyOn(client, 'listLogins').mockImplementation(() => new Promise(() => {}));
+    await act(async () => { client.pushFlowUpdate(client.initialFlowId!, { stopping: true }); });
+    const dialog = document.querySelector('.cz-mg-login')!;
+    expect(dialog.textContent).toContain('正在停止登录…');
+    expect(dialog.textContent).not.toMatch(/请按下方|随时|取消登录|放弃|改用|设备码|安装虚拟机/);
+    expect(dialog.querySelector('input, textarea, a, code')).toBeNull();
+  });
+
+  it.each(['列表', '详情'])('waiting 暂无提示不是停止登录，重连从%s回读停止标记，结束后显示失败', async source => {
+    const client = createMockManageClient('waiting');
+    const id = client.initialFlowId!;
+    client.pushFlowUpdate(id, { waiting: undefined });
+    let reconnect!: () => void;
+    const connected = { ...client, subscribeLoginEvents: () => () => {}, onReconnect(fn: () => void) { reconnect = fn; return () => {}; } };
+    await renderNode(<ManageDialog client={connected} initialFlowId={id} onClose={() => {}} />);
+    expect(bodyText()).toContain('请按下方提示完成登录');
+    expect(findButton('取消登录').disabled).toBe(false);
+    client.pushFlowUpdate(id, { stopping: true });
+    if (source === '列表') vi.spyOn(connected, 'getLogin').mockImplementationOnce(() => new Promise(() => {}));
+    else vi.spyOn(connected, 'listLogins').mockImplementationOnce(() => new Promise(() => {}));
+    await act(async () => reconnect());
+    expect(bodyText()).toContain('正在停止登录…');
+    client.pushFlowUpdate(id, { stopping: false, status: 'failed', error: '登录已超时' });
+    await act(async () => reconnect());
+    expect(bodyText()).toContain('登录已超时');
+    expect(bodyText()).not.toContain('正在停止登录');
+  });
+
   it('账号类型单一 Tab 停靠点，方向键循环、首尾跳转并同步焦点与面板', async () => {
     await mountDialog();
     const tabs = Array.from(document.querySelectorAll<HTMLButtonElement>('.cz-am-nav [role="tab"]'));
@@ -1026,7 +1074,7 @@ describe('统一管理的旧行为', () => {
     await act(async () => late.resolve(valid));
     expect(findButton('移除账号').disabled).toBe(true);
     client.listLogins = async () => [{ flowId: 'other', family: 'claude', kind: 'claude', targetAccountId: id,
-      status: 'waiting', mine: false, route: { place: 'host' }, accountId: null, mode: 'relogin', hasWaitingPrompt: false } as never];
+      status: 'waiting', stopping: false, mine: false, route: { place: 'host' }, accountId: null, mode: 'relogin', hasWaitingPrompt: false } as never];
     await act(async () => reconnect());
     await act(async () => last.resolve(valid));
     expect(bodyText()).toContain('正在登录或换位置');
@@ -1699,7 +1747,7 @@ describe('返工 2：失败恢复、并发保护与字段边界', () => {
     // 取消前发出的旧 getLogin 晚到，不得自动弹窗或覆盖状态
     await act(async () => {
       staleGet.resolve({
-        flowId: 'flow-resume',
+        flowId: 'flow-resume', stopping: false,
         kind: 'claude',
         family: 'claude',
         mode: 'relogin',
@@ -1932,7 +1980,7 @@ describe('返工 2：失败恢复、并发保护与字段边界', () => {
     // 此时草稿 A 的 startLogin 晚到返回
     await act(async () => {
       firstStart.resolve({
-        flowId: 'flow-draft-a',
+        flowId: 'flow-draft-a', stopping: false,
         kind: 'api',
         family: 'claude',
         mode: 'add',
@@ -1975,7 +2023,7 @@ describe('返工 2：失败恢复、并发保护与字段边界', () => {
     // 旧重登 start 晚到返回
     await act(async () => {
       reloginStart.resolve({
-        flowId: 'flow-relogin-late',
+        flowId: 'flow-relogin-late', stopping: false,
         kind: 'claude',
         family: 'claude',
         mode: 'relogin',
@@ -2092,7 +2140,7 @@ describe('返工 2：失败恢复、并发保护与字段边界', () => {
       startLogin: async (input) => {
         startedInputs.push(input);
         return {
-          flowId: 'flow-api-relogin',
+          flowId: 'flow-api-relogin', stopping: false,
           kind: input.kind,
           family: 'claude',
           mode: 'relogin',
@@ -2174,7 +2222,7 @@ describe('返工 2：失败恢复、并发保护与字段边界', () => {
     const client: ManageClient = {
       ...base,
       getLogin: async () => ({
-        flowId: 'flow-code-check',
+        flowId: 'flow-code-check', stopping: false,
         kind: 'claude',
         family: 'claude',
         mode: 'add',
@@ -2229,7 +2277,7 @@ describe('慢请求与刷新穿插', () => {
         for (const fn of listeners) {
           fn({
             flowId: cur.flowId, kind: cur.kind, family: cur.family, route: cur.route, mode: cur.mode,
-            accountId: cur.accountId, status: cur.status, hasWaitingPrompt: false, hasDuplicate: false,
+            accountId: cur.accountId, status: cur.status, stopping: cur.stopping, hasWaitingPrompt: false, hasDuplicate: false,
             error: null, warning: null, updatedAt: cur.updatedAt,
           });
         }
@@ -2402,7 +2450,7 @@ describe('返工 3：窗口与流程归属、脱敏、能力约束、列表失�
     const base = createMockManageClient('default');
     const pendingRelogin = deferred<LoginFlowView>();
     const lateFlow: LoginFlowView = {
-      flowId: 'flow-late-relogin',
+      flowId: 'flow-late-relogin', stopping: false,
       kind: 'claude',
       family: 'claude',
       mode: 'relogin',
@@ -2427,7 +2475,7 @@ describe('返工 3：窗口与流程归属、脱敏、能力约束、列表失�
         targetAccountId: f.targetAccountId,
         accountId: f.accountId,
         status: f.status,
-        hasWaitingPrompt: false,
+        stopping: f.stopping, hasWaitingPrompt: false,
         hasDuplicate: false, mine: true,
         createdAt: f.createdAt,
         updatedAt: f.updatedAt,
@@ -2546,7 +2594,7 @@ describe('返工 3：窗口与流程归属、脱敏、能力约束、列表失�
       // 上一个操作结束后，忙碌提示必须消失
       await act(async () => {
         p.resolve({
-          flowId: `flow-busy-${fromDraft ? 'draft' : 'direct'}`,
+          flowId: `flow-busy-${fromDraft ? 'draft' : 'direct'}`, stopping: false,
           kind: 'claude',
           family: 'claude',
           mode: fromDraft ? 'add' : 'relogin',

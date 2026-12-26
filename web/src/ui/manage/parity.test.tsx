@@ -188,7 +188,7 @@ it('Kiro 安装轮询瞬时失败继续，任务失败可重装，成功后停�
 
 const flow = (kind: AccountKind, change: Partial<LoginFlowView> = {}): LoginFlowView => ({
   kind, family: DEFAULT_CAPABILITIES[kind].family, flowId: 'progress', route: { place: 'host' },
-  mode: 'add', targetAccountId: null, accountId: null, status: 'waiting', createdAt: 1, updatedAt: 1,
+  mode: 'add', targetAccountId: null, accountId: null, status: 'waiting', stopping: false, createdAt: 1, updatedAt: 1,
   waiting: { authCode: 'none', input: 'none', openIn: null, progress: '等待确认' }, ...change,
 });
 const done = (kind: AccountKind) => flow(kind, { status: 'done', accountId: 'created', waiting: undefined });

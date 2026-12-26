@@ -346,6 +346,7 @@ export function createAccountSnapshotMock(params: URLSearchParams, now = Date.no
     const family = familyOfKind(kind);
     const failed = params.get('state') === 'failed';
     const flow: LoginFlowView = {
+      stopping: false,
       kind, family, flowId: `${kind}-L${++seq}`, route: { place: 'host' }, mode: 'add', targetAccountId: null,
       accountId: null, status: failed ? 'failed' : 'waiting', createdAt: now, updatedAt: now,
       ...(!failed && { waiting: { input: 'none' as const, openIn: null, authCode: 'none' as const, method,
@@ -454,7 +455,7 @@ export function createAccountSnapshotMock(params: URLSearchParams, now = Date.no
         const changed = !old || JSON.stringify(old) !== JSON.stringify(row);
         return write(changed ? commit({ upserts: [row] }) : commit(), { kind: 'api', family: 'claude', flowId: `api-L${++seq}`,
           route: { place: 'host' }, mode: old ? 'relogin' : 'add', targetAccountId: old?.id ?? null,
-          status: 'done', accountId: row.id, createdAt: now, updatedAt: now });
+          status: 'done', stopping: false, accountId: row.id, createdAt: now, updatedAt: now });
       }
     }
     if (!target || !isAccountKind(target[1])) throw new Error('模拟页未开放该请求');
