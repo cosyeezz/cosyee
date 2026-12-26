@@ -132,7 +132,7 @@ export function extractTotalTokens(usage: Json | undefined): number | undefined 
   return undefined;
 }
 
-export interface ProgressNoticeInput {
+interface ProgressNoticeInput {
   conversationId: string;
   toolUseId: string;
   description: string;

@@ -286,10 +286,10 @@ describe('DelegateJobs.callTool 完整返回文本快照（5 工具 × 7 情形�
         'duration_ms: <MS></usage>',
       ].join('\n'));
 
-      // delegate_result offset 越界
+      // delegate_result offset 越界（createJobs 使用确定性时钟，duration_ms 固定为 3 位数，全文长度恒为 154）
       const pastRes = await jobs.callTool('delegate_result', { result_id: rid, offset: 99999 }, ctx, 'tu-res-2', sig);
       expect(pastRes.isError).toBeUndefined();
-      expect(toolResultText(pastRes)).toMatch(/^offset 99999 is past the end of this result \(\d+ characters\); read it with offset 0$/);
+      expect(toolResultText(pastRes)).toBe('offset 99999 is past the end of this result (154 characters); read it with offset 0');
     });
 
     it('delegate_agents：按 query 过滤并附带路线账号并发信息', async () => {
@@ -436,7 +436,38 @@ describe('DelegateJobs.callTool 完整返回文本快照（5 工具 × 7 情形�
         'duration_ms: <MS></usage>',
       ].join('\n'));
 
-      // delegate_stop / delegate_result / delegate_agents 不适用计划模式拦截（只读或停止操作不受 readOnly 限制）
+      // 独立任务用于验证计划模式下的 delegate_result（不拦截读取结果）
+      let planBgStarted!: () => void;
+      const planBgStartedP = new Promise<void>((r) => { planBgStarted = r; });
+      const planReadBackend = makeBackend('claude', async (o) => {
+        o.onSession?.('bs-plan-res', 'default');
+        o.onUpdate?.({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'plan result body' } });
+        planBgStarted();
+        await new Promise<void>((r) => o.signal.addEventListener('abort', () => r(), { once: true }));
+        return { stopReason: 'cancelled', response: 'plan result body', sessionId: 'bs-plan-res', toolCalls: 0 };
+      });
+      const planReadBg = await jobs.callTool(
+        'delegate',
+        { agent: 'Explore', prompt: 'scan for result', no_auto_skills: true },
+        makeCtx(planReadBackend, { readOnly: true }),
+        'tu-p-res-1',
+        sig,
+      );
+      const planReadCid = extractConvId(planReadBg);
+      await planBgStartedP;
+      const planReadStop = await jobs.callTool('delegate_stop', { conversation_id: planReadCid }, planCtx, 'tu-p-res-2', sig);
+      const planReadRid = extractResultId(planReadStop);
+
+      const resultInPlan = await jobs.callTool('delegate_result', { result_id: planReadRid }, planCtx, 'tu-p-res-3', sig);
+      expect(resultInPlan.isError).toBeUndefined();
+      expect(normalize(toolResultText(resultInPlan), cwd)).toBe([
+        'plan result body',
+        'conversation_id: <CONV_ID> (use delegate_send to continue this conversation)',
+        '<usage>tool_uses: 0',
+        'duration_ms: <MS></usage>',
+      ].join('\n'));
+
+      // delegate_stop / delegate_agents 不受计划模式拦截（只读或停止操作不受 readOnly 限制）
       const stopInPlan = await jobs.callTool('delegate_stop', { conversation_id: writeCid }, planCtx, 'tu-p4', sig);
       expect(stopInPlan.isError).toBeUndefined();
       expect(normalize(toolResultText(stopInPlan), cwd)).toBe([
@@ -578,8 +609,29 @@ describe('DelegateJobs.callTool 完整返回文本快照（5 工具 × 7 情形�
         'duration_ms: <MS></usage>',
       ].join('\n'));
 
-      // 用 delegate_send 续跑已停止/空闲任务
-      const resumeViaSend = await jobs.callTool('delegate_send', { conversation_id: cid, message: 'send again' }, ctx, 'tu-st-6', sig);
+      // 独立任务：真正处于 stopped 状态时直接调用 delegate_send 续跑
+      let started2!: () => void;
+      const started2P = new Promise<void>((r) => { started2 = r; });
+      let runCount2 = 0;
+      const backend2 = makeBackend('claude', async (o) => {
+        runCount2++;
+        o.onSession?.('bs-stopped-send', 'default');
+        if (runCount2 === 1) {
+          started2();
+          await new Promise<void>((r) => o.signal.addEventListener('abort', () => r(), { once: true }));
+          return { stopReason: 'cancelled', response: '', sessionId: 'bs-stopped-send', toolCalls: 0 };
+        }
+        return { stopReason: 'end_turn', response: 'sent-after-stop', sessionId: 'bs-stopped-send', toolCalls: 0 };
+      });
+      const ctx2 = makeCtx(backend2);
+      const bg2 = await jobs.callTool('delegate', { agent: 'general-purpose', prompt: 'work 2', no_auto_skills: true }, ctx2, 'tu-st-send-1', sig);
+      const cid2 = extractConvId(bg2);
+      await started2P;
+      const stop2 = await jobs.callTool('delegate_stop', { conversation_id: cid2 }, ctx2, 'tu-st-send-2', sig);
+      expect(stop2.isError).toBeUndefined();
+      expect(jobs.list().find((j) => j.conversationId === cid2)?.state).toBe('stopped');
+
+      const resumeViaSend = await jobs.callTool('delegate_send', { conversation_id: cid2, message: 'send to stopped' }, ctx2, 'tu-st-6', sig);
       expect(resumeViaSend.isError).toBeUndefined();
       expect(normalize(toolResultText(resumeViaSend), cwd)).toBe([
         'Continuing the delegate conversation in the background. A <delegate-notification> with a result_id arrives automatically when it finishes; do not poll.',

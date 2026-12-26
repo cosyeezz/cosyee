@@ -1886,7 +1886,8 @@ export class DelegateJobs {
       return toolError('参数错误：result_id 不合法。它只出现在 <delegate-notification> 里，任务结束前没有');
     }
     if (a.offset !== undefined && (!Number.isInteger(a.offset) || a.offset < 0)) return toolError('参数错误：offset 必须是非负整数');
-    const full = await this.persistence.readResult(a.result_id);
+    const cached = this.persistence.getCachedResult(a.result_id);
+    const full = cached !== undefined ? cached : await this.persistence.readResult(a.result_id);
     if (full === null) return toolError(`Unknown result_id ${a.result_id}`);
     const from: number = a.offset ?? 0;
     let end = Math.min(full.length, from + RESULT_CHUNK);

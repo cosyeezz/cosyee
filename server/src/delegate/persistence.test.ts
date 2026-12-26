@@ -71,17 +71,16 @@ describe('DelegatePersistence', () => {
     vi.useFakeTimers();
     try {
       const saves: Array<{ data: PersistedJobs; commit: DelegateCommit }> = [];
-      let resolveSave: (() => void) | null = null;
+      let blockNextSave = false;
+      let releaseSave: (() => void) | null = null;
       const storage: PersistenceStorage = {
         persist: {
           save: async (data, commit) => {
             saves.push({ data, commit });
-            if (resolveSave) {
+            if (blockNextSave) {
+              blockNextSave = false;
               await new Promise<void>((r) => {
-                const done = resolveSave;
-                resolveSave = null;
-                done?.();
-                r();
+                releaseSave = r;
               });
             }
           },
@@ -119,11 +118,23 @@ describe('DelegatePersistence', () => {
       vi.advanceTimersByTime(200);
       expect(saves).toHaveLength(2);
 
-      // 非立即调度后直接 flushPersist：应立刻刷出且不再延迟触发
+      // 非立即调度后直接 flushPersist：应立刻刷出、真正等待在途写入完成后才 resolve，且不再延迟触发
+      blockNextSave = true;
       p.schedulePersist(false);
       expect(saves).toHaveLength(2);
-      await p.flushPersist();
+      let flushed = false;
+      const flushP = p.flushPersist().then(() => {
+        flushed = true;
+      });
       expect(saves).toHaveLength(3);
+      expect(releaseSave).not.toBeNull();
+      await Promise.resolve();
+      await Promise.resolve();
+      expect(flushed).toBe(false);
+
+      releaseSave!();
+      await flushP;
+      expect(flushed).toBe(true);
       vi.advanceTimersByTime(200);
       expect(saves).toHaveLength(3);
     } finally {
@@ -584,5 +595,62 @@ describe('DelegateJobs 持久化集成', () => {
     expect(text).toContain(longBody);
     await jobs2.flushPersist();
     expect(jobs2.unreadResultIds(sessionId)).toEqual([]);
+  });
+
+  it('缓存命中 delegate_result 同步清除未读，与同一轮 flushPersist/drain/beginClosing 并发时已读状态必落盘', async () => {
+    const sessionId = '33333333-3333-4333-8333-333333333333';
+    const unreadCounts: number[] = [];
+    const finished: DelegateNotification[] = [];
+    const backend = fakeBackend(async () => ({
+      sessionId: 'sess_sync',
+      response: 'cached body',
+      stopReason: 'end_turn',
+      toolCalls: 0,
+    }));
+    const jobs = new DelegateJobs({
+      sessionId,
+      limiter: new WorkspaceLimiter(),
+      git: async () => '',
+      persistDebounceMs: 200,
+      onFinish: (n) => finished.push(n),
+      persist: {
+        save: async (data) => {
+          unreadCounts.push(data.unreadNotifications?.length ?? 0);
+        },
+        load: () => null,
+      },
+    });
+    const ctx = makeCtx(tmpDir, backend);
+    const sig = new AbortController().signal;
+
+    // 1. 后台任务完成并缓存结果
+    const launchRes = await jobs.callTool(
+      'delegate',
+      { agent: 'general-purpose', description: 'sync-hit', prompt: 'run', run_in_background: true, no_auto_skills: true },
+      ctx,
+      'toolu_sync_1',
+      sig,
+    );
+    expect(launchRes.isError).toBeUndefined();
+    await waitUntil(() => finished.length === 1);
+    await jobs.flushPersist();
+
+    // 2. ackNotification 标记未读
+    jobs.ackNotification(finished[0]!);
+    expect(jobs.unreadResultIds(sessionId)).toEqual([finished[0]!.resultId]);
+
+    // 3. 调用 delegate_result 不等返回，同一轮同步调 flushPersist / drain / beginClosing
+    const readP = jobs.callTool('delegate_result', { result_id: finished[0]!.resultId }, ctx, 'toolu_sync_2', sig);
+    // 命中内存缓存时不挂起：同步即已清掉未读
+    expect(jobs.unreadResultIds(sessionId)).toEqual([]);
+    const flushP = jobs.flushPersist();
+    const drainP = jobs.drain({ timeoutMs: 500 });
+    jobs.beginClosing();
+
+    const [readRes] = await Promise.all([readP, flushP, drainP]);
+    expect(readRes.isError).toBeUndefined();
+    expect(jobs.unreadResultIds(sessionId)).toEqual([]);
+    // 5 次落盘：start(0) -> endGen(0) -> notify(0) -> ackNotification(1) -> toolResult(0)
+    expect(unreadCounts).toEqual([0, 0, 0, 1, 0]);
   });
 });

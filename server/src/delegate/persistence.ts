@@ -45,7 +45,7 @@ export interface PersistenceStorage {
   };
 }
 
-export interface DelegatePersistenceOptions {
+interface DelegatePersistenceOptions {
   storage: PersistenceStorage;
   persistDebounceMs: number;
   getJobs: () => readonly PersistableJob[];
@@ -55,7 +55,7 @@ export interface DelegatePersistenceOptions {
   warn?: (msg: string, err: unknown) => void;
 }
 
-export function toIndexEntry(j: PersistableJob): DelegateIndexEntry {
+function toIndexEntry(j: PersistableJob): DelegateIndexEntry {
   return {
     toolUseId: j.toolUseId,
     conversationId: j.conversationId,
