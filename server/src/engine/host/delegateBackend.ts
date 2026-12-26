@@ -1095,7 +1095,7 @@ export class GenericDelegateBackend implements DelegateBackend {
         return { ok: false, reason: '委派会话绑定已变化' };
       }
       session = binding.session;
-      if (this.id !== 'claude' && o.parentSessionId) releaseSource = session.overrideLaunchParent?.(o.parentSessionId);
+      if (o.parentSessionId) releaseSource = session.overrideLaunchParent?.(o.parentSessionId);
       this.requireAvailable(generation);
       const scope = this.id === 'claude' ? delegateLaunch.getStore() : undefined;
       if (scope) scope.model = info.model;
@@ -1206,7 +1206,7 @@ export class GenericDelegateBackend implements DelegateBackend {
       }
       this.requireAvailable(generation);
       const { session, info } = binding;
-      if (this.id !== 'claude' && o.parentSessionId) releaseSource = session.overrideLaunchParent?.(o.parentSessionId);
+      if (o.parentSessionId) releaseSource = session.overrideLaunchParent?.(o.parentSessionId);
       const sid = info.sessionId;
       const aid = info.account.accountId;
       if (info.cwd !== o.cwd) return { ok: false, detail: '委派续接目录不一致' };
@@ -1523,7 +1523,7 @@ export class GenericDelegateBackend implements DelegateBackend {
         this.requireAvailable(generation);
         const binding = await opening(this.resume({ ...o, sessionId: o.sessionId }));
         session = binding.session;
-        if (this.id !== 'claude' && o.parentSessionId) releaseSource = session.overrideLaunchParent?.(o.parentSessionId);
+        if (o.parentSessionId) releaseSource = session.overrideLaunchParent?.(o.parentSessionId);
         info = binding.info;
         this.requireAvailable(generation);
         if (info.cwd !== o.cwd) {

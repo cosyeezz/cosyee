@@ -7,13 +7,12 @@ import { canonicalCosyeeToolName, isLockedTool, type EngineContent, type EngineR
   type EngineRequest, type ReplyResult, type ToolCategory, type ToolPolicy } from '@cosyee/shared';
 import { fault, type DriverStart, type DriverEvent, type DriverContext, type DriverInventory, type ResolvedResources } from '../../../contract.js';
 import { toolAllowed, type EffectiveToolPolicy } from '../../../resources/tools.js';
-import { sessionBrowserCaller, type SessionSpec } from '../../../spec.js';
+import type { SessionSpec } from '../../../spec.js';
 import { cleanQuestions, formatCardReply } from '../../../shared/planReply.js';
 import type { Json } from './rpc.js';
 
 export type Emit = (event: DriverEvent) => void;
 export type Family = 'codex' | 'agy';
-export const caller = (id: string) => sessionBrowserCaller(id);
 
 export function identityEnvFromSpec(spec: SessionSpec): Record<string, string> {
   const identity = spec.origin.identity;

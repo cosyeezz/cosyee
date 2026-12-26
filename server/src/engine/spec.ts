@@ -1,5 +1,5 @@
-import { createHash } from 'node:crypto';
 import type { AccountRef, DelegateTuningPolicy, EngineType, SessionKind, ToolPolicy } from '@cosyee/shared';
+import { browserCallerOf, sessionCallerOf } from '../browser/caller.js';
 import { fault } from './contract.js';
 import type { ToolDefinition } from './tools/session.js';
 
@@ -83,7 +83,7 @@ export interface SessionSpec {
     role?: string;
     /** 宿主为子进程算好的身份环境变量（COSYEE_SESSION_ID / COSYEE_BROWSER_CALLER） */
     identity?: SessionIdentity;
-    /** 谁记账。delegate 只由任务管理记一次，用量账本看到它直接跳过 */
+    /** 记到用量账本的哪一层，skip 表示别处已记；委派为 skip，除 Claude 外的定时任务记在 delegate 层 */
     accounting: 'main' | 'delegate' | 'skip';
   };
   visibility: 'sidebar' | 'hidden';
@@ -312,17 +312,6 @@ export const ENGINE_SPEC_PROFILES: Record<EngineType, Record<SessionKind, Engine
   }),
 };
 
-/** 与 server/src/browser/caller.ts 的 sessionCallerOf 保持完全一致，不引入外部模块依赖。 */
-export function sessionBrowserCaller(sessionId: string): string {
-  return 's' + createHash('sha1').update(sessionId).digest('hex').slice(0, 14);
-}
-
-/** 与 server/src/browser/caller.ts 的 browserCallerOf 保持完全一致，不引入外部模块依赖。 */
-export function taskBrowserCaller(id: string): string {
-  if (/^[A-Za-z0-9_-]{1,24}$/.test(id)) return id;
-  return 't' + createHash('sha1').update(id).digest('hex').slice(0, 14);
-}
-
 export function computeSessionIdentity(
   mode: IdentityMode,
   sessionId?: string,
@@ -331,17 +320,17 @@ export function computeSessionIdentity(
   if (mode === 'none') return undefined;
   if (mode === 'session') {
     if (!sessionId) return undefined;
-    return { sessionId, browserCaller: sessionBrowserCaller(sessionId) };
+    return { sessionId, browserCaller: sessionCallerOf(sessionId) };
   }
   if (mode === 'automation') {
     if (!sessionId) return undefined;
-    return { sessionId, browserCaller: taskBrowserCaller(sessionId) };
+    return { sessionId, browserCaller: browserCallerOf(sessionId) };
   }
   const callerId = parent?.taskId ?? sessionId;
   if (!parent?.sessionId && !callerId) return undefined;
   return {
     ...(parent?.sessionId ? { sessionId: parent.sessionId } : {}),
-    ...(callerId ? { browserCaller: taskBrowserCaller(callerId) } : {}),
+    ...(callerId ? { browserCaller: browserCallerOf(callerId) } : {}),
   };
 }
 
