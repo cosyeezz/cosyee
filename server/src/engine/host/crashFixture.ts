@@ -99,7 +99,7 @@ process.stdin.on('data', d => {
     const m = JSON.parse(buffer.slice(0, i)); buffer = buffer.slice(i + 1);
     if (m.type === 'user') {
       const text = m.message.content.map(c => c.text || '').join('');
-      trace({ user: text, uuid: m.uuid });
+      trace({ user: text, uuid: m.uuid, receivedAt: performance.timeOrigin + performance.now() });
       if (held && m.priority === 'next') { send({ ...m, isReplay: true }); say('插话:' + text); done(); continue; }
       if (text.startsWith('/compact')) { held = compacting = true; continue; }
       save(m);
@@ -214,7 +214,7 @@ require('readline').createInterface({ input: process.stdin }).on('close', () => 
 });
 `;
 
-export interface Trace { flags?: { effortLevel?: string; ultracode?: boolean }; readFlags?: boolean; setModel?: string; fork?: string; start?: string; resume?: boolean; user?: string; uuid?: string; rewind?: string;
+export interface Trace { receivedAt?: number; flags?: { effortLevel?: string; ultracode?: boolean }; readFlags?: boolean; setModel?: string; fork?: string; start?: string; resume?: boolean; user?: string; uuid?: string; rewind?: string;
   account?: string; model?: string; sandbox?: string; interrupt?: string; answer?: string; mode?: string; setMode?: string; rename?: string;
   appendPrompt?: string; disallowedTools?: string; settingsDeny?: string[]; ultracode?: boolean; effort?: string; settings?: string; compactProc?: boolean;
   path?: string; rtkQuiet?: string; policy?: string | null; updatedInput?: Record<string, unknown>; carried?: string | null; reminded?: string | null }

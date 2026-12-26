@@ -9,7 +9,7 @@ import type { TopologyService } from '../../egress/topology.js';
 import type { EngineAdapter } from '../contract.js';
 import { RuntimeGate } from '../runtime/gate.js';
 import { RuntimePlacement } from '../runtime/placement.js';
-import { crashFixture, SID, until, type Host } from './crashFixture.js';
+import { CONFIG, crashFixture, SID, until, untilTurn, type Host } from './crashFixture.js';
 
 // 仅用于“打开 Cosyee 不启动虚拟机”目标用例，绝不碰本机真实发行版。
 const fakeBootVm = vi.hoisted(() => ({ current: undefined as unknown }));
@@ -45,13 +45,21 @@ function mixedFixture() {
 
 function attachClient(h: Host, sessionId: string) {
   const messages: ServerMsg[] = [];
-  const send = vi.fn((msg: ServerMsg) => { messages.push(msg); });
+  const snapshots = new Map<string, number>();
+  const send = vi.fn((msg: ServerMsg) => {
+    if (msg.t === 'queue') for (const q of msg.items) if (!snapshots.has(q.id)) snapshots.set(q.id, performance.now());
+    messages.push(msg);
+  });
   const client = { send };
   h.manager.addClient(client);
   return {
     client,
     send,
     messages,
+    snapshots,
+    sendLater: (text: string, id: string) => h.manager.handle(client as never, {
+      t: 'send', sessionId, isNew: false, cwd: h.cwd, config: CONFIG, text, id, mode: 'later',
+    }),
     subscribe: () => h.manager['subscribe'](client as never, sessionId),
     cancel: (msgId: string) => h.manager['queueCancel'](client as never, sessionId, msgId),
     detach: () => h.manager.removeClient(client),
@@ -75,6 +83,76 @@ afterEach(async ctx => {
     const dir = tempDirs.pop()!;
     await rm(dir, { recursive: true, force: true });
   }
+});
+
+describe('生产装配：旧队列与热会话', () => {
+  it.each(['pending', 'held'] as const)('旧文件 %s：跳过 started，只有纯重启暂扣自动恢复', async state => {
+    const f = activeFixture = crashFixture('claude');
+    const h = f.boot();
+    h.send('首轮', M(1), true);
+    await untilTurn(h, 'idle', M(1), '首轮没有结束');
+    h.queues.write(SID, [
+      { id: M(1), text: '首轮', createdAt: 1, state: 'started', mode: 'later' },
+      { id: M(2), text: '旧消息', createdAt: 2, state, mode: 'later', ...(state === 'held' && { heldReason: 'restart' as const }) },
+    ]);
+    const snapshot = f.crash();
+    await h.close();
+    const next = f.boot(snapshot);
+    expect(next.queues.read(SID).map(q => q.id)).toEqual([M(2)]);
+    next.recover();
+    expect(next.manager['pendingResume'].has(SID)).toBe(state === 'held');
+    if (state === 'held') await untilTurn(next, 'idle', M(2), '重启暂扣未恢复');
+    else expect(f.received()).toEqual(['首轮']);
+    next.send('新消息', M(3));
+    await untilTurn(next, 'idle', M(3), '新消息未结束');
+    expect(f.received()).toEqual(['首轮', '旧消息', '新消息']);
+  });
+
+  it('忙时按编号推送快照，撤回归还原文，立即发送打断当前轮', async () => {
+    const f = activeFixture = crashFixture('claude');
+    const h = f.boot();
+    const client = attachClient(h, SID);
+    h.send('首轮 HOLD', M(1), true);
+    await untilTurn(h, 'running', M(1), '首轮未开始');
+    await client.subscribe();
+    const times: number[] = [];
+    for (let i = 2; i <= 11; i++) {
+      const start = performance.now();
+      const id = M(i);
+      client.sendLater(`撤回${i}`, id);
+      await until(() => client.snapshots.has(id));
+      times.push(client.snapshots.get(id)! - start);
+      await client.cancel(id);
+      expect(client.messages).toContainEqual({ t: 'queue.cancelled', sessionId: SID, id, ok: true, text: `撤回${i}` });
+    }
+    console.log('热会话受理快照 ms', times);
+    h.send('立即执行', M(12));
+    await until(() => h.dual.queue.pending(SID).some(q => q.id === M(12)));
+    await h.manager['queueSendNow'](client.client as never, SID, M(12));
+    await untilTurn(h, 'idle', M(12), '立即发送未完成');
+    expect(f.received()).toEqual(['首轮 HOLD', '立即执行']);
+    expect(f.interrupts()).toBe(1);
+    client.detach();
+  });
+
+  it('本机热会话按消息编号核对命令行接收时间', async () => {
+    const f = activeFixture = crashFixture('claude');
+    const h = f.boot();
+    h.send('预热', M(1), true);
+    await untilTurn(h, 'idle', M(1), '预热未完成');
+    const client = attachClient(h, SID);
+    const times: number[] = [];
+    for (let i = 2; i <= 11; i++) {
+      const start = performance.timeOrigin + performance.now();
+      client.sendLater(`热会话${i}`, M(i));
+      await untilTurn(h, 'idle', M(i), '热会话未完成');
+      const row = f.inputs().find(r => r.uuid === M(i));
+      expect(row?.user).toBe(`热会话${i}`);
+      times.push(row!.receivedAt! - start);
+    }
+    client.detach();
+    console.log('热会话命令行 ms', times);
+  });
 });
 
 describe('生产装配：混合位置与等待虚拟机', () => {
