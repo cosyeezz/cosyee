@@ -38,6 +38,7 @@ function fakeDriver(options: { verify?: (proxy: Outbound) => Promise<TopologyExi
   let failStart = false;
   let verify = options.verify ?? (async () => ({ ip: '198.51.100.1', country: 'US', checkedAt: 100 }));
   const driver: GatewayDriver = {
+    async hold() { return { release() {} }; },
     async create() {
       created++;
       events.push('create');
@@ -220,8 +221,10 @@ describe('NamespaceNetworks', () => {
       await network.close();
     });
 
-    it('后台建立因虚拟机没运行失败时，真实使用自己启动虚拟机再建，后台读取仍报失败', async () => {
-      const { settle, create, network } = pending();
+    it('后台建立因虚拟机没运行失败时，真实使用占住虚拟机后再建，后台读取仍报失败', async () => {
+      const { fake, settle, create, network } = pending();
+      const release = vi.fn();
+      const hold = vi.spyOn(fake.driver, 'hold').mockImplementation(async () => ({ release }));
       const read = faultOf(() => network.ensure('ns1', { startVm: false }));
       await vi.waitFor(() => expect(settle).toHaveLength(1));
       const other = faultOf(() => network.ensure('ns1', { startVm: false }));
@@ -232,7 +235,10 @@ describe('NamespaceNetworks', () => {
       expect(await Promise.all(uses)).toEqual([{ netns: '/run/netns/ce-two' }, { netns: '/run/netns/ce-two' }]);
       expect((await read).code).toBe('EGRESS_BLOCKED');
       expect((await other).code).toBe('EGRESS_BLOCKED');
-      expect(create.mock.calls).toEqual([[{ startVm: false }], [{ startVm: true }]]);
+      // 启动虚拟机只由取占用完成，重建本身不再启动；后台读取不取占用
+      expect(create.mock.calls).toEqual([[{ startVm: false }], [{ startVm: false }]]);
+      expect(hold).toHaveBeenCalledTimes(2);
+      expect(release).toHaveBeenCalledTimes(2);
       expect(network.state('ns1')).toBe('ok');
       await network.close();
     });

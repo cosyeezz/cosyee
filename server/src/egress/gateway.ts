@@ -16,6 +16,8 @@ export interface Gateway {
 export type Outbound = ProxySpec | 'direct';
 
 export interface GatewayDriver {
+  /** 真实使用等待后台建立期间占住虚拟机：没运行就启动，空闲到点不停；手动停机照常生效。 */
+  hold(): Promise<{ release(): void }>;
   create(o?: { startVm?: boolean }): Promise<string>;
   start(netns: string, proxy: Outbound): Promise<Gateway>;
   remove(netns: string): Promise<void>;
@@ -182,6 +184,7 @@ export function vmGateways(vm: VmHost, lifecycle: VmUseTracker): GatewayDriver {
     return r.stdout;
   }
   return {
+    hold: () => lifecycle.acquire({ kind: 'node-test', id: 'gateway-join:' + randomBytes(6).toString('hex') }, { start: true }),
     async create(o?: { startVm?: boolean }) {
       const name = 'ce-' + randomBytes(12).toString('hex');
       const start = o?.startVm !== false;

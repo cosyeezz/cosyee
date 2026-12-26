@@ -460,6 +460,118 @@ describe('VmLifecycle 7 类占用与防漏放', () => {
     }
   });
 
+  describe('真实使用加入后台正在进行的建网', () => {
+    function joining() {
+      vi.useFakeTimers();
+      const fake = makeFakeVm();
+      const settle: ((code: number) => void)[] = [];
+      vi.spyOn(fake.vm, 'exec').mockImplementation(argv => argv[2] !== 'add'
+        ? Promise.resolve({ code: 0, stdout: 'ip=198.51.100.1\nloc=US\n', stderr: '' })
+        : new Promise(resolve => { settle.push(code => resolve({ code, stdout: '', stderr: '' })); }));
+      const lc = createVmLifecycle({ vm: fake.vm, initialPolicy: { resident: false, idleMinutes: 10 } });
+      const driver = vmGateways(fake.vm, lc);
+      driver.start = async () => ({
+        exited: new Promise<void>(() => {}), stop: async () => {},
+        verify: async () => ({ ip: '198.51.100.1', country: 'US', checkedAt: 1 }),
+      });
+      const network = new NamespaceNetworks(driver, () => ({
+        version: 1, subscriptions: [], bindings: [],
+        nodes: [{ id: 'n1', name: '节点', source: 'manual', proxy: { type: 'socks5', server: '203.0.113.9', port: 1080 } }],
+        namespaces: [{ id: 'ns1', name: '出口', nodeId: 'n1' }],
+      }));
+      const off = fake.vm.onState(s => { if (s.state === 'stopped') network.reset('idle'); });
+      const start = async () => {
+        await lc.start();
+        const read = network.ensure('ns1', { startVm: false }).then(() => 'ok', () => 'failed');
+        await vi.advanceTimersByTimeAsync(0);
+        expect(settle).toHaveLength(1);
+        const use = network.ensure('ns1', { startVm: true }).then(() => 'ok', () => 'failed');
+        return { read, use };
+      };
+      const close = async () => {
+        off();
+        await network.close();
+        await lc.shutdown();
+        vi.useRealTimers();
+      };
+      return { fake, lc, network, settle, start, close };
+    }
+
+    it.each([['停机后才返回成功', 0, true], ['停机后才返回失败', 1, true], ['停机途中就返回失败', 1, false]] as const)(
+      '等待期间手动停机，建网%s：真实使用被拒绝，虚拟机不再启动', async (_name, code, late) => {
+        const f = joining();
+        try {
+          const { read, use } = await f.start();
+          await vi.advanceTimersByTimeAsync(0);
+          const realStop = f.fake.vm.stop.bind(f.fake.vm);
+          let finish!: () => void;
+          vi.spyOn(f.fake.vm, 'stop').mockImplementation(async () => {
+            if (!late) await new Promise<void>(resolve => { finish = resolve; });
+            await realStop();
+          });
+          const stopped = f.lc.stop();
+          await vi.advanceTimersByTimeAsync(0);
+          if (late) await stopped;
+          f.settle[0](code);
+          await vi.advanceTimersByTimeAsync(0);
+          if (!late) { finish(); await stopped; }
+          expect(await Promise.all([read, use])).toEqual(['failed', 'failed']);
+          await vi.advanceTimersByTimeAsync(60_000);
+          expect(f.fake.ensureCount).toBe(1);
+          expect(f.settle).toHaveLength(1);
+          expect(f.lc.status().state).toBe('stopped');
+          expect(f.lc.activeUses()).toBe(0);
+        } finally { await f.close(); }
+      });
+
+    it('等待期间空闲到点不停机，用完才重新计时', async () => {
+      const f = joining();
+      try {
+        const { read, use } = await f.start();
+        await vi.advanceTimersByTimeAsync(11 * 60_000);
+        expect(f.fake.stopCount).toBe(0);
+        f.settle[0](0);
+        expect(await Promise.all([read, use])).toEqual(['ok', 'ok']);
+        expect(f.lc.activeUses()).toBe(0);
+        await vi.advanceTimersByTimeAsync(10 * 60_000 - 1000);
+        expect(f.fake.stopCount).toBe(0);
+        await vi.advanceTimersByTimeAsync(2000);
+        expect(f.fake.stopCount).toBe(1);
+        expect(f.fake.ensureCount).toBe(1);
+      } finally { await f.close(); }
+    });
+
+    it('加入时虚拟机正在空闲停机：等停完再启动一次，用新网关', async () => {
+      const f = joining();
+      try {
+        await f.lc.start();
+        const realStop = f.fake.vm.stop.bind(f.fake.vm);
+        let finish!: () => void;
+        vi.spyOn(f.fake.vm, 'stop').mockImplementationOnce(async () => {
+          await new Promise<void>(resolve => { finish = resolve; });
+          await realStop();
+        });
+        // 建网请求已发出、占用已放掉，核验还没完成时空闲到点
+        const read = f.network.ensure('ns1', { startVm: false }).then(() => 'ok', () => 'failed');
+        await vi.advanceTimersByTimeAsync(10 * 60_000);
+        expect(f.settle).toHaveLength(1);
+        f.settle[0](1);
+        expect(await read).toBe('failed');
+        await vi.advanceTimersByTimeAsync(0);
+        const again = f.network.ensure('ns1', { startVm: false }).then(() => 'ok', () => 'failed');
+        const use = f.network.ensure('ns1', { startVm: true }).then(() => 'ok', () => 'failed');
+        await vi.advanceTimersByTimeAsync(0);
+        finish();
+        await vi.advanceTimersByTimeAsync(0);
+        expect(f.settle).toHaveLength(2);
+        f.settle[1](0);
+        expect(await Promise.all([again, use])).toEqual(['failed', 'ok']);
+        expect(f.fake.ensureCount).toBe(2);
+        expect(f.network.state('ns1')).toBe('ok');
+      } finally { await f.close(); }
+    });
+  });
+
   it('publishStatus 遇到 fault（查询临时失败）不清空活动占用，恢复 running 后不会被空闲误关', async () => {
     let now = 0;
     const timers = new Map<number, { at: number; fn: () => void }>();

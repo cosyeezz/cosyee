@@ -240,13 +240,23 @@ export class NamespaceNetworks implements NamespaceNetwork {
     return s.opening;
   }
 
-  /** 真实使用加入后台发起的建立：后台那次因虚拟机停机没建成时，自己再建一次。 */
+  /**
+   * 真实使用加入后台发起的建立：先占住虚拟机再等，后台那次因虚拟机没运行而没建成时再建一次。
+   * 只有取占用这一步能启动虚拟机，之后一律按不启动执行，所以等待期间的手动停机不会被重建推翻。
+   */
   private async join(id: string, s: Space, o?: { startVm?: boolean }): Promise<{ netns: string }> {
-    const passive = s.passive;
-    try { return await s.opening!; } catch (error) {
-      const unbuilt = this.spaces.get(id) === s ? !s.netns : this.state(id) === 'idle';
-      if (!passive || o?.startVm === false || !unbuilt) throw error;
-      return this.connect(id, false, o);
+    const opening = s.opening!;
+    if (!s.passive || o?.startVm === false) return opening;
+    const lease = await this.driver.hold();
+    try {
+      // 取占用时等过一次空闲停机，旧空间已作废。
+      if (this.spaces.get(id) !== s) return await this.connect(id, false, { startVm: false });
+      try { return await opening; } catch (error) {
+        if (this.spaces.get(id) !== s || s.netns) throw error;
+        return await this.connect(id, false, { startVm: false });
+      }
+    } finally {
+      lease.release();
     }
   }
 

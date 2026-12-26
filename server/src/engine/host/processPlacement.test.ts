@@ -149,7 +149,7 @@ it('closePlacement 统一总时限：网关创建卡住与虚拟机启动卡住�
       vm,
       subscriptionFetch: fetch,
       gateways: {
-        create: () => { gwEntered(); return new Promise<string>(() => {}); },
+        hold: async () => ({ release() {} }), create: () => { gwEntered(); return new Promise<string>(() => {}); },
         start: async () => { throw new Error('unused'); },
         remove: async () => {},
       },

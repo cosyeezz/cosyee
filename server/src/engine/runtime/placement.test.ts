@@ -225,7 +225,7 @@ describe('账号放置', () => {
     let created!: (netns: string) => void;
     const create = vi.fn((_o?: { startVm?: boolean }) => new Promise<string>(resolve => { created = resolve; }));
     const networks = new NamespaceNetworks({
-      create, remove: async () => {},
+      hold: async () => ({ release() {} }), create, remove: async () => {},
       start: async () => ({
         exited: new Promise<void>(() => {}), stop: async () => {},
         verify: async () => ({ ip: '198.51.100.1', country: 'US', checkedAt: 1 }),

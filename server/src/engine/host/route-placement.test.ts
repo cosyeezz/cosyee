@@ -395,6 +395,7 @@ describe('RouteResolver 接入放置层与降级行为', () => {
     await store.write(makeConfig());
 
     const gateways: GatewayDriver = {
+      hold: async () => ({ release() {} }),
       create: async () => '/run/netns/ce-0123456789abcdef01234567',
       remove: async () => {},
       start: async () => ({
