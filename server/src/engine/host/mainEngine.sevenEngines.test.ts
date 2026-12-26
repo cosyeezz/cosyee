@@ -467,15 +467,15 @@ describe('七引擎上下文窗口与压缩触发真实链路对照（项5：真
     expect(h1.rawContexts.at(-1)).toMatchObject({ windowTokens: 200_000, windowSource: 'measured', percent: 25, compactAt: 160_000 });
     expect(h1.getCompactCalls()).toBe(0);
 
-    // 实测后不带 breakdown：75.999% -> Math.round(200000 * 0.75999) = 151_998 < 152_000 不触发；76% -> 152_000 触发
-    p1.update({ sessionUpdate: '_kiro', _meta: { kiro: { kind: 'context_usage', usagePercentage: 75.999 } } });
+    // 实测后不带 breakdown：75.9995% -> Math.round(200000 * 0.759995) = 151_999 (阈值 152_000 - 1) 不触发；76% -> 152_000 触发
+    p1.update({ sessionUpdate: '_kiro', _meta: { kiro: { kind: 'context_usage', usagePercentage: 75.9995 } } });
     await h1.flush();
-    expect(h1.rawContexts.at(-1)).toMatchObject({ windowTokens: 200_000, windowSource: 'measured', compactAt: 160_000 });
+    expect(h1.rawContexts.at(-1)).toMatchObject({ usedTokens: 151_999, windowTokens: 200_000, windowSource: 'measured', compactAt: 160_000 });
     expect(h1.getCompactCalls()).toBe(0);
 
     p1.update({ sessionUpdate: '_kiro', _meta: { kiro: { kind: 'context_usage', usagePercentage: 76 } } });
     await h1.flush();
-    expect(h1.rawContexts.at(-1)).toMatchObject({ windowTokens: 200_000, windowSource: 'measured', percent: 76, compactAt: 160_000 });
+    expect(h1.rawContexts.at(-1)).toMatchObject({ usedTokens: 152_000, windowTokens: 200_000, windowSource: 'measured', percent: 76, compactAt: 160_000 });
     expect(h1.getCompactCalls()).toBe(1);
 
     // 4. 换模型后：旧窗口与 compactAt 清空（新模型无缓存 -> 未知）

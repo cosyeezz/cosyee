@@ -30,7 +30,7 @@ paths:
 - 子代理 MCP 由 mcpSync 从主配置同步，stdio 的裸命令按服务进程 PATH 解析为绝对路径（dsh ACP 要求绝对路径），找不到时保留原值。
 
 - 七种委派运行看门狗统一由 `GenericDelegateBackend`（`engine/host/delegateBackend.ts:846`）以 `delegate.engine.watchdog:<uuid>` 登记到调度面板只读展示（`observe`），停服排空期间继续生效；Codex 进程池由 `engine/adapters/codex/pool.ts` 管理。
-- **上下文窗口统一解析（`shared/src/usage.ts`）**：`resolveContextWindow` 与 `preferContextWindow` 按 `measured > catalog > inferred > unknown` 优先级解析并合并窗口（高优先级不被后续缺窗口/低优先级估算覆写；Claude `result.modelUsage` 按 `catalog` 处理）。切换模型时各适配器与运行层（`runtime/session.ts` `syncModelContext`）同步清掉旧模型的 `lastWindow`、`lastContext`、`compactAt`（Claude 记上次 CLI 报告的实际模型，避免别名与全名误清；dsh `plugin.ts` 按「服务商+模型+压缩线」判断是否重报）。宿主 `mainEngine.ts` `TRIGGER_WINDOW_SOURCES` 控制触发提醒与自动压缩的来源：Agy 含 `inferred`，Codex 仅 `measured`（目录窗口只展示不触发），其余引擎含 `measured`/`catalog`。
+- **上下文窗口统一解析（`shared/src/usage.ts`）**：`resolveContextWindow` 与 `preferContextWindow` 按 `measured > catalog > inferred > unknown` 优先级解析并合并窗口（高优先级不被后续缺窗口/低优先级估算覆写；Claude `result.modelUsage` 按 `catalog` 处理）。存活驱动确认模型变化时由驱动清旧 `lastWindow`/`compactAt` 并按新模型发 `context` 事件（Claude 记上次 CLI 报告的实际模型且不改写 `spec.model`，避免别名与全名误清或被拒；Codex、Agy 在下一轮 prompt 生效时切换；dsh `plugin.ts` 按「服务商+模型+压缩线」判断是否重报）；运行层（`runtime/operations.ts`）仅在无存活驱动（冷会话或配置期间驱动退出）或配置需重启驱动（`effective: 'next-start'`）时调用 `clearModelContext` 清掉旧窗口。宿主 `mainEngine.ts` `TRIGGER_WINDOW_SOURCES` 控制触发提醒与自动压缩的来源：Agy 含 `inferred`，Codex 仅 `measured`（目录窗口只展示不触发），其余引擎含 `measured`/`catalog`。
 
 ## 踩坑
 

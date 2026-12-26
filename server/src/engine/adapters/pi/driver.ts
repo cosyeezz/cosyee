@@ -408,6 +408,7 @@ export class PiSession extends Session {
       const changed = actualModel !== this.model;
       this.model = actualModel;
       if (changed) {
+        this.modelGeneration++;
         this.lastWindow = null;
         if (this.started) {
           const win = resolveContextWindow({ catalog: this.window(), model: this.model });
@@ -424,14 +425,25 @@ export class PiSession extends Session {
   }
 
   private lastWindow: ContextWindowResult | null = null;
+  private modelGeneration = 0;
   async inventory() { return this.seen!; }
   override async context() {
-    const stats = await this.rpc.request('get_session_stats');
+    const rpc = this.rpc, gen = this.modelGeneration;
+    const stats = await rpc.request('get_session_stats');
+    if (rpc !== this.rpc || gen !== this.modelGeneration || this.closed) return this.usage ?? null;
     const c = stats.contextUsage;
     if (c) {
-      const win = preferContextWindow(this.lastWindow, resolveContextWindow({ measured: number(c.contextWindow), catalog: this.window(), model: this.model }));
+      const tokens = number(c.tokens);
+      const measured = number(c.contextWindow);
+      if (tokens === null && !this.usage) {
+        if (measured !== null) {
+          this.lastWindow = preferContextWindow(this.lastWindow, resolveContextWindow({ measured }));
+        }
+        return null;
+      }
+      const win = preferContextWindow(this.lastWindow, resolveContextWindow({ measured, catalog: this.window(), model: this.model }));
       this.lastWindow = win;
-      this.contextUsage(number(c.tokens), win.tokens, false, undefined, win.source);
+      this.contextUsage(tokens, win.tokens, false, undefined, win.source);
     }
     return this.usage ?? null;
   }

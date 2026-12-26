@@ -60,6 +60,8 @@ export class ClaudeSession implements DriverSession {
   private compacting?: { trigger: 'manual' | 'auto'; operationId?: string };
   private rotating?: Promise<void>;
   private settingsRead = 0;
+  private modelGeneration = 0;
+  private reportedOverride?: string;
   private lastSkillOverrides?: Json;
   private planMode = false;
   private handoffNoted = false;
@@ -160,7 +162,9 @@ export class ClaudeSession implements DriverSession {
 
   async context() {
     if (this.exited) return this.lastContext;
-    const raw = await this.cli.request('get_context_usage');
+    const cli = this.cli, gen = this.modelGeneration;
+    const raw = await cli.request('get_context_usage');
+    if (cli !== this.cli || gen !== this.modelGeneration || this.exited) return this.lastContext;
     this.lastContext = contextFrom(raw);
     if (this.lastContext.windowTokens != null) {
       this.lastWindow = preferContextWindow(this.lastWindow, { tokens: this.lastContext.windowTokens, source: 'measured' });
@@ -170,7 +174,9 @@ export class ClaudeSession implements DriverSession {
 
   async rawContext(): Promise<Json | null> {
     if (this.exited) return null;
-    const raw = await this.cli.request('get_context_usage');
+    const cli = this.cli, gen = this.modelGeneration;
+    const raw = await cli.request('get_context_usage');
+    if (cli !== this.cli || gen !== this.modelGeneration || this.exited) return raw;
     this.lastContext = contextFrom(raw);
     if (this.lastContext.windowTokens != null) {
       this.lastWindow = preferContextWindow(this.lastWindow, { tokens: this.lastContext.windowTokens, source: 'measured' });
@@ -312,9 +318,16 @@ export class ClaudeSession implements DriverSession {
     void this.cli.request('interrupt', {}, 5000).catch(() => {});
   }
 
-  /** 确认实际模型变化时清旧窗口，并按新模型目录/推断（无则未知）发一次 context 事件，不带旧 percent/compactAt */
-  private emitModelChangedContext(model?: string) {
+  /** 查目录与推断时使用的模型名：CLI 自行切模型时优先用 CLI 报告的模型，避免回退到旧 spec.model 的目录，也不改写 spec.model。 */
+  private activeModel(fallback?: string) {
+    return this.reportedOverride ?? this.spec.model ?? fallback;
+  }
+
+  /** 确认实际模型变化时递增模型代际、清旧窗口，并按新模型目录/推断（无则未知）发一次 context 事件，不带旧 percent/compactAt */
+  private emitModelChangedContext() {
     const prev = this.lastContext;
+    const model = this.activeModel();
+    this.modelGeneration++;
     this.lastWindow = null;
     const catalog = this.models.find(m => m.id === model)?.contextWindow;
     const win = resolveContextWindow({ catalog, model });
@@ -340,9 +353,10 @@ export class ClaudeSession implements DriverSession {
     }
     if (typeof a.model === 'string') {
       // 首次收到只记录、不清；之后拿本次 CLI 报告与上次报告比，不同才清并发新模型 context（避免别名 vs 全名误清）。
+      // 不改写 this.spec.model，防止 CLI 报告不在 models 目录的模型名导致下一轮 prepare() 校验被拒。
       if (clearOnModelChange && this.lastReportedModel !== undefined && a.model !== this.lastReportedModel) {
-        this.spec.model = a.model;
-        this.emitModelChangedContext(a.model);
+        this.reportedOverride = a.model;
+        this.emitModelChangedContext();
       }
       this.lastReportedModel = a.model;
     }
@@ -411,16 +425,18 @@ export class ClaudeSession implements DriverSession {
     if (hasFlags || fields.model && !fields.model.error) {
       const actual = await this.refreshSettings(!(fields.model && !fields.model.error));
       if (fields.model && !fields.model.error) {
+        const hadOverride = this.reportedOverride !== undefined;
+        this.reportedOverride = undefined;
         const nextModel = actual?.model ?? this.spec.model;
         fields.model.actual = this.spec.model = nextModel;
         // 有过上次 CLI 报告且本次也拿到报告时，按两次实际报告比对（同一模型的别名/全名互换不清）；
-        // 首次改模型尚无上次报告时，按请求的模型与原 spec.model 比对。
+        // 首次改模型尚无上次报告时，按请求的模型与原 spec.model 比对；若之前被 CLI 自行改过则也视为变化。
         const changed = prevReported !== undefined && actual?.model !== undefined
           ? actual.model !== prevReported
-          : patch.model !== prevModel;
+          : patch.model !== prevModel || hadOverride;
         if (changed) {
           if (actual?.model === undefined) this.lastReportedModel = undefined;
-          this.emitModelChangedContext(nextModel);
+          this.emitModelChangedContext();
         }
       }
       if ('effortLevel' in flags && !fields.effort) {
@@ -843,7 +859,7 @@ export class ClaudeSession implements DriverSession {
     }
     if (msg.parent_tool_use_id || !this.turn) return;
     if (usage && usage.input != null) {
-      const model = this.spec.model ?? usage.model;
+      const model = this.activeModel(usage.model);
       const catalog = this.models.find(m => m.id === model)?.contextWindow;
       const resolved = preferContextWindow(this.lastWindow, resolveContextWindow({ catalog, model }));
       this.lastWindow = resolved;
@@ -952,7 +968,7 @@ export class ClaudeSession implements DriverSession {
       end.outcome = 'error';
       end.error = failure(msg, turn.limit);
     } else if (typeof msg.result === 'string' && !this.compacting) end.text = msg.result || turn.text;
-    const catalog = msg.modelUsage?.[this.spec.model ?? '']?.contextWindow;
+    const catalog = msg.modelUsage?.[this.activeModel() ?? '']?.contextWindow;
     if (this.lastContext && typeof catalog === 'number' && Number.isFinite(catalog) && catalog > 0) {
       const resolved = preferContextWindow(this.lastWindow, resolveContextWindow({ catalog }));
       this.lastWindow = resolved;
