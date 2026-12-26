@@ -5037,7 +5037,7 @@ export class Manager {
       else rows.set(old.name, { ...old, onDisk:false, removable:false });
     }
     for (const item of disk) {
-      if (this.managedHiddenReason(item.name, id, cwd, policies)) continue;
+      if (this.managedHiddenReason(item.name, id, cwd)) continue;
       const previous = prior.get(item.name);
       const desc = item.description;
       rows.set(item.name, {
@@ -5071,20 +5071,16 @@ export class Manager {
     name: string,
     sessionId?: string | null,
     cwd?: string | null,
-    policies?: Map<string, SkillPolicyView> | null,
   ): string | null {
     if (isCosyeeSkill(name)) return null;
     if (isUnusableSkill(name, !name.includes(':') && this.hasDiskSkill(name, sessionId, cwd))) {
       return `skill「${name}」在当前应用不可用，不能操作`;
     }
-    const stored = this.skills?.get() ?? {};
-    const activePolicies = policies ?? (sessionId ? this.skillPoliciesFor(sessionId, cwd ?? null) : null);
-    let policyOverrides: Record<string, SkillMode> | undefined;
-    if (activePolicies) {
-      policyOverrides = {};
-      for (const [k, v] of activePolicies) policyOverrides[k] = legacySkillMode(v);
-    }
-    if (activeOverlapBases({ policyOverrides, userOverrides: stored }).has(skillBase(name))) {
+    const scope = sessionId ? this.capabilities?.get(sessionId) : undefined;
+    const hidden = scope && (!cwd || !path.relative(scope.binding.project, cwd))
+      ? scope.overlapHidden()
+      : activeOverlapBases({ userOverrides: this.skills?.get() ?? {} });
+    if (hidden.has(skillBase(name))) {
       return `skill「${name}」已由内置 skill 整合接管，不能直接操作`;
     }
     return null;
@@ -5677,7 +5673,8 @@ export class Manager {
     const entries = Object.entries(modes);
     if (entries.length === 0) return;
     for (const [name] of entries) {
-      const reason = this.managedHiddenReason(name, selection?.session);
+      const inTargets = !!(selection && Object.hasOwn(selection.targets, name));
+      const reason = this.managedHiddenReason(name, inTargets ? selection.session : null);
       if (reason) throw new HttpError(400, reason);
     }
     let confirm: (()=>void) | undefined;

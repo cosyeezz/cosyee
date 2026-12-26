@@ -20,6 +20,10 @@ import type { CapabilityService, PolicyOwner } from './service.js';
 import { activeOverlapBases, BUILTIN_OVERLAP_SKILLS } from './skillMode.js';
 import type { NativeSkillSource, SkillEnvironment } from './skills.js';
 
+const OVERLAP_BUILTIN_NAMES: ReadonlySet<string> = new Set(
+  Object.keys(BUILTIN_OVERLAP_SKILLS).map(n => n.normalize('NFC').toLowerCase()),
+);
+
 export interface CapabilityHost {
   current(): Binding;
   home: string;
@@ -139,11 +143,15 @@ export class CapabilitySession {
     }
     return () => this.service.choices.confirm(confirmed);
   }
+  /** 本会话当前生效的重叠隐藏基名集合（唯一算法在能力会话，管理页直接引用） */
+  overlapHidden(): ReadonlySet<string> {
+    return this.sessionOverlapHidden();
+  }
   /** 按本会话实际生效的内置技能模式现算重叠隐藏集合（先合并会话策略再算一次） */
   private sessionOverlapHidden(docs?: readonly Definition[]): Set<string> {
     const userOverrides = this.host.modes();
     const policyOverrides: Record<string, SkillMode> = {};
-    const currentDocs = docs ?? this.definitions();
+    const currentDocs = docs ?? this.definitions(OVERLAP_BUILTIN_NAMES);
     const byName = new Map(currentDocs.map(d => [d.name, d]));
     for (const name of Object.keys(BUILTIN_OVERLAP_SKILLS)) {
       const def = byName.get(name);
@@ -230,7 +238,7 @@ export class CapabilitySession {
     }
     if (!only) for (const id of this.local.keys()) if (!known.has(id)) this.local.delete(id);
     const snapshot = this.host.status?.(), plan = this.host.plan();
-    const overlapHidden = this.sessionOverlapHidden(definitions);
+    const overlapHidden = only ? this.sessionOverlapHidden() : this.sessionOverlapHidden(definitions);
     const grants = this.owner.preferences.wordGrants(() => this.service.destinations(this.binding));
     return definitions.map((definition): CatalogItem => {
       const {id, name, kind, origin, range, description, category, permission, version, provider, locked, supported} = definition;

@@ -589,4 +589,236 @@ describe('skillMode 唯一规则与三方对照', () => {
       else process.env.COSYEE_HOME = saved;
     }
   });
+
+  it('管理页直接引用能力会话的重叠隐藏：evolve 默认未设、会话停用 evolve、会话停用 offices 均与 view/load 一致', async () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'cosyee-overlap-reuse-'));
+    dirs.push(root);
+    const home = path.join(root, 'home');
+    const project = path.join(root, 'proj');
+    const otherProject = path.join(root, 'other-proj');
+    const plugin = path.join(home, '.cosyee', 'claude-plugin');
+    const addSkill = (base: string, name: string) => {
+      const dir = path.join(base, 'skills', name);
+      fs.mkdirSync(dir, { recursive: true });
+      fs.writeFileSync(path.join(dir, 'SKILL.md'), `---\ndescription: ${name}\n---\n正文 ${name}\n`);
+    };
+    addSkill(plugin, 'evolve');
+    addSkill(plugin, 'offices');
+    addSkill(path.join(project, '.agents'), 'skill-creator');
+    addSkill(path.join(project, '.agents'), 'docx');
+    fs.mkdirSync(otherProject, { recursive: true });
+
+    const saved = process.env.COSYEE_HOME;
+    process.env.COSYEE_HOME = path.join(home, '.cosyee');
+    try {
+      const stored: Record<string, SkillMode> = { 'skill-creator': 'on', docx: 'on' };
+      const capabilities = new CapabilityService({ state: path.join(root, 'state') });
+      const m = new Manager({
+        dual: testDual(),
+        skills: {
+          get: () => ({ ...stored }),
+          set: (k: string, v: SkillMode) => { stored[k] = v; return { ...stored }; },
+          setMany: (next: Record<string, SkillMode>) => { Object.assign(stored, next); return { ...stored }; },
+        },
+        capabilities,
+        pluginDir: () => plugin,
+      } as never);
+      const raw = m as unknown as {
+        openCapabilities: (id: string, cwd: string, account?: { id: string }) => NonNullable<ReturnType<CapabilityService['get']>>;
+        managedHiddenReason: (name: string, sessionId?: string | null, cwd?: string | null) => string | null;
+        updateSkillContext: (id: string) => void;
+        contextCache: Map<string, { skills: Array<{ name: string; source?: string; onDisk?: boolean; skillPolicy?: SkillPolicyView }> }>;
+      };
+      const session = raw.openCapabilities('s', project, { id: 'a' });
+      const pol0 = session.skillPolicies();
+      session.prepareGlobalSelection(
+        { 'skill-creator': 'on', docx: 'on' },
+        { 'skill-creator': pol0.get('skill-creator')!.selection!, docx: pol0.get('docx')!.selection! },
+      )();
+
+      // 情况 1：cosyee:evolve 未显式设置（默认 off 但仍盖住 skill-creator）
+      expect(session.view().items.find((i) => i.name === 'skill-creator')?.mode).toBe('disabled');
+      expect(() => session.load('skill-creator')).toThrow();
+      expect(raw.managedHiddenReason('skill-creator', 's', project)).toContain('已由内置 skill 整合接管');
+      raw.contextCache.set('s', { skills: [] });
+      raw.updateSkillContext('s');
+      expect(raw.contextCache.get('s')?.skills.some((s) => s.name === 'skill-creator')).toBe(false);
+      const detailDefaultEvolve = await m.readSkillDetail('s', 'skill-creator', project);
+      expect(detailDefaultEvolve.writable).toBe(false);
+      await expect(m.removeSkill('s', 'skill-creator', project)).rejects.toThrow('已由内置 skill 整合接管');
+
+      // 情况 2：会话明确停用 cosyee:evolve → skill-creator 全面解锁
+      const v1 = session.view();
+      const evolveItem = v1.items.find((i) => i.name === 'cosyee:evolve')!;
+      session.edit({ id: evolveItem.id, mode: 'disabled', revision: v1.revision });
+      expect(session.view().items.find((i) => i.name === 'skill-creator')?.mode).toBe('resident');
+      expect(session.load('skill-creator').name).toBe('skill-creator');
+      expect(raw.managedHiddenReason('skill-creator', 's', project)).toBeNull();
+      raw.contextCache.set('s', { skills: [] });
+      raw.updateSkillContext('s');
+      expect(raw.contextCache.get('s')?.skills.some((s) => s.name === 'skill-creator')).toBe(true);
+      const detailDisabledEvolve = await m.readSkillDetail('s', 'skill-creator', project);
+      expect(detailDisabledEvolve.writable).toBe(true);
+
+      // 情况 3：会话明确停用 cosyee:offices → docx 在本项目中全面解锁，项目不匹配时回落全局仍拒绝
+      const v2 = session.view();
+      const officesItem = v2.items.find((i) => i.name === 'cosyee:offices')!;
+      session.edit({ id: officesItem.id, mode: 'disabled', revision: v2.revision });
+      expect(session.view().items.find((i) => i.name === 'docx')?.mode).toBe('resident');
+      expect(session.load('docx').name).toBe('docx');
+      expect(raw.managedHiddenReason('docx', 's', project)).toBeNull();
+      expect(raw.managedHiddenReason('docx', 's', otherProject)).toContain('已由内置 skill 整合接管');
+      raw.contextCache.set('s', { skills: [] });
+      raw.updateSkillContext('s');
+      expect(raw.contextCache.get('s')?.skills.some((s) => s.name === 'docx')).toBe(true);
+      const detailDisabledOffices = await m.readSkillDetail('s', 'docx', project);
+      expect(detailDisabledOffices.writable).toBe(true);
+
+      // 停用后删除两个已解锁的外部技能均可成功
+      await expect(m.removeSkill('s', 'skill-creator', project)).resolves.toHaveProperty('backup');
+      await expect(m.removeSkill('s', 'docx', project)).resolves.toHaveProperty('backup');
+      session.close();
+    } finally {
+      if (saved === undefined) delete process.env.COSYEE_HOME;
+      else process.env.COSYEE_HOME = saved;
+    }
+  });
+
+  it('带会话的批量 setSkillModes 只对 selection.targets 内名称按会话判断，未确认夹带项按全局拒绝且无部分修改', async () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'cosyee-batch-targets-'));
+    dirs.push(root);
+    const home = path.join(root, 'home');
+    const projA = path.join(root, 'projA');
+    const projB = path.join(root, 'projB');
+    const plugin = path.join(home, '.cosyee', 'claude-plugin');
+    const addSkill = (base: string, name: string) => {
+      const dir = path.join(base, 'skills', name);
+      fs.mkdirSync(dir, { recursive: true });
+      fs.writeFileSync(path.join(dir, 'SKILL.md'), `---\ndescription: ${name}\n---\n正文 ${name}\n`);
+    };
+    addSkill(plugin, 'offices');
+    addSkill(path.join(projA, '.agents'), 'docx');
+    addSkill(path.join(projA, '.agents'), 'other');
+    addSkill(path.join(projB, '.agents'), 'docx');
+
+    const saved = process.env.COSYEE_HOME;
+    process.env.COSYEE_HOME = path.join(home, '.cosyee');
+    try {
+      const stored: Record<string, SkillMode> = {};
+      const capabilities = new CapabilityService({ state: path.join(root, 'state') });
+      const m = new Manager({
+        dual: testDual(),
+        skills: {
+          get: () => ({ ...stored }),
+          set: (k: string, v: SkillMode) => { stored[k] = v; return { ...stored }; },
+          setMany: (next: Record<string, SkillMode>) => { Object.assign(stored, next); return { ...stored }; },
+        },
+        capabilities,
+        pluginDir: () => plugin,
+      } as never);
+      const raw = m as unknown as {
+        openCapabilities: (id: string, cwd: string, account?: { id: string }) => NonNullable<ReturnType<CapabilityService['get']>>;
+      };
+      const sessA = raw.openCapabilities('a', projA, { id: 'acc' });
+      const sessB = raw.openCapabilities('b', projB, { id: 'acc' });
+
+      // A、B 两个会话都停用 cosyee:offices
+      for (const sess of [sessA, sessB]) {
+        const v = sess.view();
+        const offices = v.items.find((i) => i.name === 'cosyee:offices')!;
+        sess.edit({ id: offices.id, mode: 'disabled', revision: v.revision });
+      }
+
+      // 会话 B 通过带凭据的 setSkillModes 启用 docx
+      const selDocxB = sessB.skillPolicies().get('docx')!.selection!;
+      await expect(
+        m.setSkillModes({ docx: 'on' }, { session: 'b', targets: { docx: selDocxB } }),
+      ).resolves.toBeUndefined();
+      expect(stored.docx).toBe('on');
+      expect(sessB.skillPolicies().get('docx')?.mode).toBe('resident');
+
+      // 会话 A 批量修改夹带 docx: 'off'，但 targets 仅包含 other → 整个请求按全局拒绝，不留部分修改
+      const selOtherA = sessA.skillPolicies().get('other')!.selection!;
+      await expect(
+        m.setSkillModes({ docx: 'off', other: 'on' }, { session: 'a', targets: { other: selOtherA } }),
+      ).rejects.toThrow('已由内置 skill 整合接管，不能直接操作');
+      expect(stored.docx).toBe('on');
+      expect(stored.other).toBeUndefined();
+      expect(sessB.skillPolicies().get('docx')?.mode).toBe('resident');
+
+      // 单个 docx: 'off' 带会话（不在 targets 中）仍拒绝，全局值不变
+      await expect(
+        m.setSkillModes({ docx: 'off' }, { session: 'a', targets: {} }),
+      ).rejects.toThrow('已由内置 skill 整合接管，不能直接操作');
+      expect(stored.docx).toBe('on');
+
+      // 会话 A 带凭据的 docx: 'on' 仍正常成功
+      const selDocxA = sessA.skillPolicies().get('docx')!.selection!;
+      await expect(
+        m.setSkillModes({ docx: 'on' }, { session: 'a', targets: { docx: selDocxA } }),
+      ).resolves.toBeUndefined();
+      expect(sessA.skillPolicies().get('docx')?.mode).toBe('resident');
+
+      sessA.close();
+      sessB.close();
+    } finally {
+      if (saved === undefined) delete process.env.COSYEE_HOME;
+      else process.env.COSYEE_HOME = saved;
+    }
+  });
+
+  it('按名称缩小目录时仍按完整内置技能算重叠隐藏：真实 search 命中 docx 且 guardHits 复查正确', async () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'cosyee-search-overlap-'));
+    dirs.push(root);
+    const home = path.join(root, 'home');
+    const project = path.join(root, 'proj');
+    const plugin = path.join(home, '.cosyee', 'claude-plugin');
+    const addSkill = (base: string, name: string) => {
+      const dir = path.join(base, 'skills', name);
+      fs.mkdirSync(dir, { recursive: true });
+      fs.writeFileSync(path.join(dir, 'SKILL.md'), `---\ndescription: ${name} document processor\n---\n正文 ${name}\n`);
+    };
+    addSkill(plugin, 'offices');
+    addSkill(path.join(project, '.agents'), 'docx');
+
+    const saved = process.env.COSYEE_HOME;
+    process.env.COSYEE_HOME = path.join(home, '.cosyee');
+    try {
+      const stored: Record<string, SkillMode> = { docx: 'on' };
+      const capabilities = new CapabilityService({ state: path.join(root, 'state') });
+      const m = new Manager({
+        dual: testDual(),
+        skills: { get: () => ({ ...stored }), set: () => ({ ...stored }) },
+        capabilities,
+        pluginDir: () => plugin,
+      } as never);
+      const raw = m as unknown as {
+        openCapabilities: (id: string, cwd: string, account?: { id: string }) => NonNullable<ReturnType<CapabilityService['get']>>;
+      };
+      const session = raw.openCapabilities('s', project, { id: 'a' });
+      const sel = session.skillPolicies().get('docx')!.selection!;
+      session.prepareGlobalSelection({ docx: 'on' }, { docx: sel })();
+
+      // 会话停用 cosyee:offices → 真实 search 必须能搜到 docx，guardHits 复查通过
+      const v1 = session.view();
+      const offices = v1.items.find((i) => i.name === 'cosyee:offices')!;
+      session.edit({ id: offices.id, mode: 'disabled', revision: v1.revision });
+
+      const found = await session.search({ type: 'skill', query: 'docx' });
+      expect(found.hits.some((h) => h.name === 'docx')).toBe(true);
+      const guard = session.guardHits(found.hits);
+      expect(() => guard()).not.toThrow();
+
+      // 重新启用 cosyee:offices → search 搜不到 docx，且旧 hits 的 guardHits 复查拒绝
+      const v2 = session.view();
+      session.edit({ id: offices.id, mode: 'resident', revision: v2.revision });
+      const afterReenable = await session.search({ type: 'skill', query: 'docx' });
+      expect(afterReenable.hits.some((h) => h.name === 'docx')).toBe(false);
+      expect(() => guard()).toThrow();
+      session.close();
+    } finally {
+      if (saved === undefined) delete process.env.COSYEE_HOME;
+      else process.env.COSYEE_HOME = saved;
+    }
+  });
 });
