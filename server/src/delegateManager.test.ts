@@ -1,3 +1,4 @@
+import { testSessionStore } from './engine/testing/testDual.js';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -37,7 +38,7 @@ const jobInfo = (state: DelegateJobInfo['state']): DelegateJobInfo => ({
 
 describe('Manager 的委派任务表', () => {
   it('探测进程与对话进程用同一张会话任务表：打开会话后马上发消息，探测进程会转正', () => {
-    const m = new Manager({ dual: fakeMainHost().dual } as never) as any;
+    const m = new Manager({ sessionStore: testSessionStore(), dual: fakeMainHost().dual } as never) as any;
     const make = (probe: boolean) => m.createRunner(SID, dir, false, { model: 'sonnet', effort: 'medium' }, probe).init.delegateJobs as DelegateJobs;
     const probe = make(true);
     expect(probe).toBeDefined();
@@ -46,7 +47,7 @@ describe('Manager 的委派任务表', () => {
 
   it('过程事件既写盘也广播', async () => {
     const rec = new DelegateRecorder(dir);
-    const m = new Manager({ dual: fakeMainHost().dual, delegateRecord: rec } as never) as any;
+    const m = new Manager({ sessionStore: testSessionStore(), dual: fakeMainHost().dual, delegateRecord: rec } as never) as any;
     const sent: any[] = [];
     m.emit = (_id: string, msg: unknown) => sent.push(msg);
     m.jobsFor(SID).o.onEvents([{ type: 'user', parent_tool_use_id: 'toolu_1', message: { content: 'x' } }]);
@@ -56,7 +57,7 @@ describe('Manager 的委派任务表', () => {
 
   it('后台委派运行中保持绿点，全部结束后通知侧栏并按订阅状态置 unread / null', () => {
     const dots = makeDots();
-    const m = new Manager({ dual: fakeMainHost().dual, dots } as never) as any;
+    const m = new Manager({ sessionStore: testSessionStore(), dual: fakeMainHost().dual, dots } as never) as any;
     const broadcast: ServerMsg[] = [];
     m.addClient({ send: (msg: ServerMsg) => broadcast.push(msg) });
     m.cwdOf.set(SID, dir);
@@ -84,7 +85,7 @@ describe('Manager 的委派任务表', () => {
   });
 
   it('切换账号（resetAll）不停掉后台委派，完成后照常通知', async () => {
-    const m = new Manager({ dual: fakeMainHost().dual } as never) as any;
+    const m = new Manager({ sessionStore: testSessionStore(), dual: fakeMainHost().dual } as never) as any;
     m.cwdOf.set(SID, dir);
     const notified: any[] = [];
     m.notifyDelegate = (_id: string, n: unknown) => notified.push(n);
@@ -117,7 +118,7 @@ describe('Manager 的委派任务表', () => {
 
   it('进程退出清掉 Claude 后台任务但不影响仍在运行的 delegate 绿点', () => {
     const dots = makeDots();
-    const m = new Manager({ dual: fakeMainHost().dual, dots } as never) as any;
+    const m = new Manager({ sessionStore: testSessionStore(), dual: fakeMainHost().dual, dots } as never) as any;
     const broadcast: ServerMsg[] = [];
     m.addClient({ send: (msg: ServerMsg) => broadcast.push(msg) });
     m.cwdOf.set(SID, dir);
@@ -141,7 +142,7 @@ describe('Manager 的委派任务表', () => {
   it('notifyDelegate：inject 抛错时保留 pending 并落盘，下次用户 send 时补发成功才移出', async () => {
     const rec = new DelegateRecorder(dir);
     const dots = makeDots();
-    const m = new Manager({ dual: fakeMainHost().dual, dots, delegateRecord: rec } as never) as any;
+    const m = new Manager({ sessionStore: testSessionStore(), dual: fakeMainHost().dual, dots, delegateRecord: rec } as never) as any;
     m.cwdOf.set(SID, dir);
 
     let failInject = true;
@@ -189,7 +190,7 @@ describe('Manager 的委派任务表', () => {
 
   it('notifyDelegate：引擎受理后才确认；等待期间不重复投同一条，拒绝时保留，会话删除后不再写任务表', async () => {
     const rec = new DelegateRecorder(dir);
-    const m = new Manager({ dual: fakeMainHost().dual, delegateRecord: rec } as never) as any;
+    const m = new Manager({ sessionStore: testSessionStore(), dual: fakeMainHost().dual, delegateRecord: rec } as never) as any;
     m.cwdOf.set(SID, dir);
     const calls: { id?: string; resolve(): void; reject(e: Error): void }[] = [];
     m.runners.set(SID, { sessionId: SID, cwd: dir, alive: true, accountId: null,
@@ -232,7 +233,7 @@ describe('Manager 的委派任务表', () => {
     const rec = new DelegateRecorder(dir);
     let foundCwd: string | null = null;
     const sessions = { findCwd: async () => foundCwd };
-    const m = new Manager({ dual: fakeMainHost().dual, sessions, delegateRecord: rec } as never) as any;
+    const m = new Manager({ sessionStore: testSessionStore(), dual: fakeMainHost().dual, sessions, delegateRecord: rec } as never) as any;
     const jobs = m.jobsFor(SID) as DelegateJobs;
     const n = {
       conversationId: `dlg_${'b'.repeat(24)}`,
@@ -267,7 +268,7 @@ describe('Manager 的委派任务表', () => {
     });
 
     const dots = makeDots();
-    const m = new Manager({ dual: fakeMainHost().dual, dots, delegateRecord: rec } as never) as any;
+    const m = new Manager({ sessionStore: testSessionStore(), dual: fakeMainHost().dual, dots, delegateRecord: rec } as never) as any;
     m.cwdOf.set(SID, dir);
     let createdRunners = 0;
     const injected: string[] = [];
@@ -301,7 +302,7 @@ describe('Manager 的委派任务表', () => {
   it('notifyDelegate：续跑完成（fromRestart: true）在主会话未运行时自动拉起 runner 并投递通知', async () => {
     const rec = new DelegateRecorder(dir);
     const dots = makeDots();
-    const m = new Manager({ dual: fakeMainHost().dual, dots, delegateRecord: rec } as never) as any;
+    const m = new Manager({ sessionStore: testSessionStore(), dual: fakeMainHost().dual, dots, delegateRecord: rec } as never) as any;
     m.cwdOf.set(SID, dir);
     let createdRunners = 0;
     const injected: string[] = [];
@@ -338,7 +339,7 @@ describe('Manager 的委派任务表', () => {
   it('forgetSession：静默停掉任务、丢弃任务表与待送达通知，并删除 <recordDir>/<sessionId>/', async () => {
     const rec = new DelegateRecorder(dir);
     const dots = makeDots();
-    const m = new Manager({ dual: fakeMainHost().dual, dots, delegateRecord: rec } as never) as any;
+    const m = new Manager({ sessionStore: testSessionStore(), dual: fakeMainHost().dual, dots, delegateRecord: rec } as never) as any;
     let aborted = false;
     const backend = {
       id: 'fake', label: 'fake', available: () => true, models: async () => ({ models: [] }),

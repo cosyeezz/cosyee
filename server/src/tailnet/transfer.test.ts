@@ -17,7 +17,7 @@ import { StateStore, Workspaces } from '../workspaces.js';
 import { TestStores } from '../../test-setup/state-stores.js';
 import { setTailscaleCliForTest } from './cli.js';
 import { TransferService, cpTarget, lastError, parseReceiveLine, parseTargets, validTransferName } from './transfer.js';
-import { testDual } from '../engine/testing/testDual.js';
+import { testDual, testSessionStore } from '../engine/testing/testDual.js';
 
 describe('文件传输解析', () => {
   it('解析 file cp --targets', () => {
@@ -165,7 +165,7 @@ describe('TransferService', () => {
     let port = 0;
     const handler = createHandler({
       port: () => port, version: 'test', webDist: null, workspaces: new Workspaces(store), sessions,
-      manager: new Manager({ dual: testDual(), dots, sessions, pins }), account: { get: async () => null }, usage: { get: async () => null },
+      manager: new Manager({ sessionStore: testSessionStore(), dual: testDual(), dots, sessions, pins }), account: { get: async () => null }, usage: { get: async () => null },
       pricing: { table: () => ({ fetchedAt: 0, source: 'builtin', models: [] }) }, store, previews: new Previews(), pins,
       trash: new Trash(store, dots, pins), transfer: svc,
     });

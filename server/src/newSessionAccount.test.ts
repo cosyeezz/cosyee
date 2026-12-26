@@ -8,6 +8,7 @@ import { DotState } from './state.js';
 import { StateStore } from './workspaces.js';
 import { stubFixtureHome } from '../test-setup/fixture-home.js';
 import { TestStores } from '../test-setup/state-stores.js';
+import { SessionStore } from './session/store.js';
 import { testDual } from './engine/testing/testDual.js';
 
 const SID = '22222222-2222-4222-8222-222222222222';
@@ -41,9 +42,15 @@ describe('新会话首条消息指定执行账号', () => {
     const pinned: [string, string][] = [];
     const defaults: string[] = [];
     const started: [string, unknown][] = [];
-    const bound = new Map<string, string>();
+    const sessionStore = new SessionStore({ state: store, enginesFile: path.join(dir, 'session-engines.json'), log: () => {} });
+    const origBind = sessionStore.bind.bind(sessionStore);
+    sessionStore.bind = (id, b) => {
+      if (b.engine === 'claude' && b.accountId) pinned.push([id, b.accountId]);
+      origBind(id, b);
+    };
     const m = new Manager({
       dual: testDual(),
+      sessionStore,
       dots: new DotState(store),
       delegateBackends: {},
       onNewSessionStart: (acc: string, cfg: unknown) => started.push([acc, cfg]),
@@ -51,9 +58,8 @@ describe('新会话首条消息指定执行账号', () => {
         ? {
             accounts: {
               validateTarget: validate,
-              bind: (id: string, acc: string) => { pinned.push([id, acc]); bound.set(id, acc); },
               // 绑定优先，否则回落默认账号 acc1
-              resolve: (id: string) => ({ id: bound.get(id) ?? 'acc1', dir: null }),
+              resolve: (id: string) => ({ id: sessionStore.boundClaudeAccount(id) ?? 'acc1', dir: null }),
               setDefaultAccount: (acc: string) => { defaults.push(acc); },
             } as any,
           }
