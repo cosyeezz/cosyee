@@ -36,7 +36,10 @@ describe('Cosyee MCP 入口', () => {
   it('SDK 握手和清单只带 MCP 定义，通知不返回响应', async () => {
     const { mcp } = fixture();
     expect(await mcp.handle({ method: 'initialize', id: 0, params: { protocolVersion: '2024-11-05' } }))
-      .toMatchObject({ id: 0, result: { protocolVersion: '2024-11-05', capabilities: { tools: {} } } });
+      .toMatchObject({
+        id: 0,
+        result: { protocolVersion: '2024-11-05', capabilities: { tools: {} }, serverInfo: { name: 'cosyee', version: '1.0.0' } },
+      });
     expect(await mcp.handle({ method: 'notifications/initialized' })).toBeUndefined();
     expect(await mcp.handle(list)).toEqual({
       jsonrpc: '2.0', id: 1,
@@ -135,6 +138,24 @@ describe('Cosyee MCP 入口', () => {
     expect(await mcp.handle(call)).toMatchObject({ result: { content: [] } });
     mcp.close();
     expect(await second).toMatchObject({ id: 0, error: { code: -32800 } });
+  });
+
+  it('close 同时中止全部并发在途调用（等价于旧 abortAll）', async () => {
+    const { mcp, callTool } = fixture();
+    callTool.mockImplementation(() => new Promise(() => {}));
+    const p1 = mcp.handle({ ...call, id: 'c1' });
+    const p2 = mcp.handle({ ...call, id: 'c2' });
+    await vi.waitFor(() => expect(callTool).toHaveBeenCalledTimes(2));
+    const s1 = callTool.mock.calls[0][1]?.signal;
+    const s2 = callTool.mock.calls[1][1]?.signal;
+    expect(s1?.aborted).toBe(false);
+    expect(s2?.aborted).toBe(false);
+    mcp.close();
+    expect(s1?.aborted).toBe(true);
+    expect(s2?.aborted).toBe(true);
+    expect(await p1).toMatchObject({ id: 'c1', error: { code: -32800 } });
+    expect(await p2).toMatchObject({ id: 'c2', error: { code: -32800 } });
+    expect(await mcp.handle({ ...call, id: 'c3' })).toMatchObject({ id: 'c3', error: { code: -32000 } });
   });
 
   it('独立回环 HTTP 入口拒绝错误路径和浏览器来源，POST 转发', async () => {

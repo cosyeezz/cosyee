@@ -29,6 +29,7 @@ export const HOST_BUNDLE_ALLOWED_ENGINE_FILES = [
   'server/src/engine/delegateSource.ts',
   'server/src/engine/runtime/nodeBin.ts',
   'server/src/engine/runtime/startAttempt.ts',
+  'server/src/engine/tools/registry.ts',
 ] as const;
 
 /** `server/src/` 下、且位于 `server/src/engine/` 以外允许打进宿主包的文件（相对仓库根，正斜杠） */

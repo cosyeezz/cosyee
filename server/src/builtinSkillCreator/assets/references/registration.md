@@ -9,8 +9,8 @@
 | 3 | `server/src/evolve/targets.ts` | `SKILL_DIR_BY_NAME` | `'<name>': '<dir>',` |
 | 4 | `server/src/evolve/skill.ts` | `EVOLVE_SKILL_DIRS` | `'cosyee:<name>': '<dir>',` |
 | 5 | `shared/src/protocol.ts` | `BUILTIN_SKILLS`（默认开启的才加） | `'cosyee:<name>'` |
-| 6 | `server/src/claude/manager.ts` | `BUILTIN_MANUAL_SKILLS`（默认仅手动的才加，与第 5 项二选一） | `'cosyee:<name>'` |
-| 7 | `server/src/claude/manager.ts` | `BUILTIN_OVERLAP_SKILLS`（整合了外部 skill 才加） | `'cosyee:<name>': ['外部短名', ...],` |
+| 6 | `server/src/capabilities/skillMode.ts` | `BUILTIN_MANUAL_SKILLS`（默认仅手动的才加，与第 5 项二选一） | `'cosyee:<name>'` |
+| 7 | `server/src/capabilities/skillMode.ts` | `BUILTIN_OVERLAP_SKILLS`（整合了外部 skill 才加） | `'cosyee:<name>': ['外部短名', ...],` |
 
 同步修改的测试：
 - `server/src/evolve/skill.test.ts`：`EVOLVE_SKILL_DIRS` 键集合的 `toEqual` 断言加上新全名（按字母序）。
