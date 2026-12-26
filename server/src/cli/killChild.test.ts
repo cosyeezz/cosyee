@@ -1,4 +1,6 @@
 // 取消查询时，包装脚本（.cmd / sh）和它拉起的实际进程都要退出，查询在退出之后才返回。
+import { spawn, type ChildProcess } from 'node:child_process';
+import { once } from 'node:events';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -6,6 +8,7 @@ import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { stubFixtureHome } from '../../test-setup/fixture-home.js';
 import { fetchCliModels } from '../cliModels.js';
 import { fetchUsage } from '../usage.js';
+import { killChild } from './process.js';
 
 let tmp: string;
 let pidFile: string;
@@ -28,6 +31,21 @@ beforeEach(() => {
 afterEach(() => {
   vi.unstubAllEnvs();
   try { fs.rmSync(tmp, { recursive: true, force: true, maxRetries: 5 }); } catch { /* Windows 句柄释放稍慢 */ }
+});
+
+it('子进程已退出时不再按编号终止，免得误杀重用该编号的进程', async () => {
+  const other = spawn(process.execPath, ['-e', 'setTimeout(() => {}, 30000)'], { stdio: 'ignore', windowsHide: true });
+  const closed = once(other, 'exit');
+  try {
+    for (const state of [{ exitCode: 0, signalCode: null }, { exitCode: null, signalCode: 'SIGKILL' }]) {
+      killChild({ pid: other.pid, ...state } as ChildProcess);
+    }
+    await new Promise(r => setTimeout(r, 1500));
+    expect(alive(other.pid!)).toBe(true);
+  } finally {
+    killChild(other);
+    await closed;
+  }
 });
 
 const alive = (pid: number) => { try { process.kill(pid, 0); return true; } catch { return false; } };
