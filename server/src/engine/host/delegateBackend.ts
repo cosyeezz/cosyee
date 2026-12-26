@@ -1353,7 +1353,7 @@ export class GenericDelegateBackend implements DelegateBackend {
       tools: o.tools,
       disallowedTools: o.disallowedTools,
       readOnly: !!(o.readOnly || o.agentReadOnly),
-      mcpPolicy: this.id === 'claude' ? undefined : syncedMcpPolicy(o.mcpServers),
+      mcpPolicy: syncedMcpPolicy(o.mcpServers),
       tuning: getDelegateTuning(),
       reuse,
     });

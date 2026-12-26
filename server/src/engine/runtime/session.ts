@@ -88,6 +88,8 @@ export class Session implements EngineSession {
   paths?: PathMap;
   private target?: PlacementTarget;
   restart = false;
+  /** 启动读过设置之后设置又变了，接管后按 restart 处理 */
+  launchStale = false;
   private invalid = false;
   private chain = Promise.resolve();
   private generation = 0;
@@ -1588,6 +1590,7 @@ export class Session implements EngineSession {
         check();
         this.target = placement.check(r.account);
         this.paths = paths;
+        this.launchStale = false;
         const request = { ...this.engine.request(r), paths };
         check();
         const { resources, systemPrompt, mounts } = await resolveResources(this.registry.resources, request);
@@ -1651,7 +1654,7 @@ export class Session implements EngineSession {
           check();
           this.live = session;
           this.activeResources = startedResources;
-          this.restart = false;
+          this.restart = this.launchStale;
         },
         onCleanupError,
       });
@@ -1900,7 +1903,14 @@ export class Session implements EngineSession {
 
   private async pump(allowRecovery = true, onUnconfirmed?: () => void) {
     if (this.suspended || this.failedStart || this.busy || this.unknown.size || !this.live) return;
-    if (this.restart) await this.start();
+    if (this.restart) {
+      const held = this.queueRecovery;
+      const carry = held && this.currentRecovery(held) ? held : undefined;
+      const live = await this.start();
+      // 只为应用新设置换进程，记录和队列都没变时，暂扣项的续发资格跟到新进程。
+      const next = carry && { ...carry, live, generation: this.generation };
+      if (next && this.currentRecovery(next)) this.queueRecovery = next;
+    }
     const item = this.activeQueue[0];
     if (!item || this.queueHeld) return;
     // 先取走资格，拒收或启动失败不能留给下一次 pump。普通队首也要传递到后续暂扣项。

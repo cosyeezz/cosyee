@@ -37,7 +37,7 @@ function mergeActiveResources(
   const skillsOk = !fields.skills?.error;
   const mcpOk = !fields.mcp?.error;
   return {
-    revision: toolsOk || skillsOk || mcpOk ? next.revision : current.revision,
+    revision: toolsOk && skillsOk && mcpOk ? next.revision : current.revision,
     tools: toolsOk ? next.tools : current.tools,
     cosyeeTools: toolsOk ? next.cosyeeTools : current.cosyeeTools,
     tuning: toolsOk ? next.tuning : current.tuning,
@@ -58,6 +58,14 @@ function applyResourceFlags(base: ResourcePolicy | undefined, flags: ResourceFla
     else next.tuning = structuredClone(flags.tuning);
   }
   return next;
+}
+
+async function revertLive(s: Session, patch: DriverPatch, what: string) {
+  if (!s.live) return;
+  const warn = (message: string) => s.registry.options?.log?.('warn', `配置保存失败后${what}失败: ${message}`);
+  try {
+    for (const field of Object.values(await s.live.configure(patch))) if (field?.error) warn(field.error.message);
+  } catch (e) { warn(asFault(e).message); }
 }
 
 export async function configure(s: Session, patch: ConfigureSession): Promise<ConfigureResult> {
@@ -186,12 +194,10 @@ export async function configure(s: Session, patch: ConfigureSession): Promise<Co
     r.revision = prevSnapshot.revision;
     s.tools = prevSnapshot.tools;
     s.restart = s.live && Object.keys(changes).length > 0 ? true : prevSnapshot.restart;
-    if (s.live && changes.resources && s.activeResources) {
-      try {
-        await s.live.configure({ resources: s.activeResources });
-      } catch (revokeError) {
-        s.registry.options?.log?.('warn', `配置保存失败后收回驱动权限失败: ${asFault(revokeError).message}`);
-      }
+    // 权限和模型分两次退，模型退不回去不能连累权限收回；模型退回后由驱动重发旧模型的窗口。
+    if (changes.resources && s.activeResources) await revertLive(s, { resources: s.activeResources }, '收回驱动权限');
+    if (changes.model !== undefined && !fields.model?.error && prevModel && prevModel !== changes.model) {
+      await revertLive(s, { model: prevModel }, '退回驱动模型');
     }
     throw error;
   }
@@ -203,6 +209,8 @@ export async function configure(s: Session, patch: ConfigureSession): Promise<Co
   if (s.live && changes.resources && (!fields.tools?.error || !fields.skills?.error || !fields.mcp?.error)) {
     s.activeResources = mergeActiveResources(s.activeResources, changes.resources, fields);
   }
+  // 正在启动的驱动用的是改动前的设置，接管后要在下一轮开始前重建。
+  if (!s.live && Object.keys(changes).length) s.launchStale = true;
   const revision = r.revision;
   if (s.restart && !s.busy) {
     try {

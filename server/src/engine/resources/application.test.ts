@@ -4,7 +4,7 @@ import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { PassThrough } from 'node:stream';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { fault, type DriverContext, type DriverEvent, type DriverSession, type DriverStart, type EngineAdapter, type ResourceRequest } from '../contract.js';
 import { agyAgentForSpec } from '../adapters/agy/agents.js';
 import { codeBuddyArgs } from '../adapters/codebuddy/protocol.js';
@@ -1073,6 +1073,106 @@ describe('生产解析器传递 delegateTuning 与五家真实驱动生效', () 
       expect(calls).toBe(2);
       expect(s.restart).toBe(true);
       expect(warnings.some(w => w.includes('收回'))).toBe(true);
+      await s.close();
+    } finally {
+      await registry.dispose();
+      await fake.driver.dispose();
+    }
+  });
+
+  it('返工7：启动期间保存的收紧设置下一轮前重建生效；写库失败时收回权限返回字段错误也记日志、模型退回旧值', async () => {
+    const warnings: string[] = [];
+    const fake = createFakeCodexDriver(root);
+    let startCount = 0;
+    let gate: Promise<void> | undefined;
+    const adapter = makeTestAdapter('codex', async (spec, emit) => {
+      startCount++;
+      await gate;
+      return fake.driver.start({ ...spec, account: { accountId: 'a', home: accountDir, env: {} }, model: 'gpt-5.5' }, emit);
+    });
+    const resources = createTestResources({ mcp: [], skills: [], cosyeeTools: [EDIT_BRIDGE_PROBE_SPEC] });
+    const registry = createHostTestRegistry([adapter], {
+      resources, log: (level, message) => { if (level === 'warn') warnings.push(message); },
+    });
+    const permits = (s: RuntimeSession) =>
+      (s.live as unknown as { bridge: { permits(name: string): boolean } }).bridge.permits('matrix_edit_probe');
+    try {
+      const eng = await registry.get('codex');
+      const s = (await eng.open({ cwd, kind: 'chat', unattended: false, model: 'gpt-5.5', resources: { readOnly: false } })) as unknown as RuntimeSession;
+      let open!: () => void;
+      gate = new Promise<void>(resolve => { open = resolve; });
+      const starting = s.start();
+      await vi.waitFor(() => expect(startCount).toBe(1), { interval: 5 });
+      await s.configure({ resources: { readOnly: true } });
+      gate = undefined;
+      open();
+      await starting;
+      expect(s.restart).toBe(true);
+      await s.send({ messageId: 'after-race', content: [{ type: 'text', text: 'next' }] });
+      expect(startCount).toBe(2);
+      expect(s.restart).toBe(false);
+      expect(permits(s)).toBe(false);
+      fake.releaseTurns();
+      await vi.waitFor(() => expect(s.busy).toBe(false), { interval: 5 });
+
+      const patches: Parameters<NonNullable<RuntimeSession['live']>['configure']>[0][] = [];
+      s.live!.configure = async p => {
+        patches.push(p);
+        const error = { code: 'INTERNAL' as const, message: 'revoke-refused', retryable: false };
+        if (patches.length === 1) return { model: { effective: 'now' }, tools: { effective: 'now' } };
+        return p.resources ? { tools: { effective: 'now', error } } : {};
+      };
+      s.engine.models = async () => [{ id: 'other', label: 'other', efforts: [] }];
+      const driverOf = s.registry.placement.driver.bind(s.registry.placement);
+      s.registry.placement.driver = async ref => {
+        const site = await driverOf(ref);
+        return { ...site, driver: Object.assign(Object.create(site.driver), { models: async () => [{ id: 'other', label: 'other', efforts: [] }] }) };
+      };
+      const before = s.record.model;
+      const origSave = registry.store.save.bind(registry.store);
+      registry.store.save = () => { registry.store.save = origSave; throw fault('INTERNAL', 'store-save-failed'); };
+      await expect(s.configure({ model: 'other', resources: { readOnly: false } })).rejects.toThrow('store-save-failed');
+      expect(warnings.filter(w => w.includes('收回驱动权限') && w.includes('revoke-refused'))).toHaveLength(1);
+      expect(patches.slice(1).map(p => Object.keys(p))).toEqual([['resources'], ['model']]);
+      expect(patches[2].model).toBe(before);
+      expect(s.record.model).toBe(before);
+      expect(s.restart).toBe(true);
+      await s.close();
+    } finally {
+      await registry.dispose();
+      await fake.driver.dispose();
+    }
+  });
+
+  it('返工7：回合中改设置后换进程，受信暂扣的下一条仍自动续发且只发一次', async () => {
+    const fake = createFakeCodexDriver(root);
+    let startCount = 0;
+    const adapter = makeTestAdapter('codex', async (spec, emit) => {
+      startCount++;
+      return fake.driver.start({ ...spec, account: { accountId: 'a', home: accountDir, env: {} }, model: 'gpt-5.5' }, emit);
+    });
+    const registry = createHostTestRegistry([adapter], { resources: createTestResources({ mcp: [], skills: [], cosyeeTools: [] }) });
+    const sid = crypto.randomUUID();
+    const texts = () => fake.rpcCalls.filter(c => c.method === 'turn/start').map(c => /first|second/.exec(JSON.stringify(c.params))?.[0]);
+    try {
+      registry.store.save({
+        sessionId: sid, kind: 'chat', account: { machine: 'local', type: 'codex', accountId: 'a' }, cwd, model: 'gpt-5.5',
+        resources: {}, revision: 0, createdAt: 1, lastActiveAt: 1,
+      });
+      const item = (text: string) => ({ messageId: text, mode: 'queue' as const, at: 1, content: [{ type: 'text' as const, text }] });
+      registry.store.enqueue(sid, item('first'));
+      registry.store.enqueue(sid, { ...item('second'), state: 'held', heldReason: 'restart' });
+      const s = (await registry.session(sid)) as unknown as RuntimeSession;
+      await s.resumeQueue(() => true);
+      await vi.waitFor(() => expect(texts()).toEqual(['first']), { interval: 5 });
+      await s.configure({ resources: { tuning: { allow: ['goals'] } } });
+      expect(s.restart).toBe(true);
+      fake.releaseTurns();
+      await vi.waitFor(() => expect(texts()).toEqual(['first', 'second']), { interval: 5 });
+      expect(startCount).toBe(2);
+      fake.releaseTurns();
+      await vi.waitFor(() => expect(s.busy).toBe(false), { interval: 5 });
+      expect(texts()).toEqual(['first', 'second']);
       await s.close();
     } finally {
       await registry.dispose();

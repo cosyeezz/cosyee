@@ -15,6 +15,7 @@ export interface DelegateResourcePolicyInput {
   tools?: readonly string[];
   disallowedTools?: readonly string[];
   readOnly?: boolean;
+  /** Claude 委派不读这一项 */
   mcpPolicy?: ResourcePolicy;
   tuning?: DelegateTuning;
   reuse?: boolean;
