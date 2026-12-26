@@ -74,7 +74,12 @@ export class RuntimeRegistry implements EngineRegistry, EngineSessionLookup {
   constructor(readonly options: RegistryOptions) {
     this.machine = options.machine;
     this.store = new Store(options.database);
-    this.mailbox = options.createMailbox?.(this.store) ?? new DeliveryLane(this.store);
+    const handles = this.handles;
+    this.mailbox = options.createMailbox?.(this.store) ?? new class extends DeliveryLane {
+      wakeHead(id: string) {
+        if (!this.disposed) handles.get(id)?.schedule();
+      }
+    }(this.store);
     const bound = bindGate(options.gate ?? new RuntimeGate(), (account) => this.placement.releaseAccount(account));
     this.gate = options.onProcessesIdle || options.acquireSessionUse ? this.watchProcesses(bound.gate) : bound.gate;
     this.resources = options.resources;

@@ -108,6 +108,27 @@ describe('生产装配：旧队列与热会话', () => {
     expect(f.received()).toEqual(['首轮', '旧消息', '新消息']);
   });
 
+  it('旧文件混合 pending 和 restart：启动不拆队抢发，显式恢复按文件顺序送达一次', async () => {
+    const f = activeFixture = crashFixture('claude');
+    const h = f.boot();
+    h.send('首轮', M(1), true);
+    await untilTurn(h, 'idle', M(1), '首轮没有结束');
+    h.queues.write(SID, [
+      { id: M(2), text: '前', createdAt: 2, state: 'pending', mode: 'later' },
+      { id: M(3), text: '后', createdAt: 3, state: 'held', heldReason: 'restart', mode: 'later' },
+    ]);
+    const snapshot = f.crash();
+    await h.close();
+    const next = f.boot(snapshot);
+    next.recover();
+    expect(next.manager['pendingResume'].has(SID)).toBe(false);
+    expect(f.received()).toEqual(['首轮']);
+    await next.manager['deliverRecoveredQueue'](SID);
+    await untilTurn(next, 'idle', M(3), '混合队列没有恢复');
+    await next.manager['deliverRecoveredQueue'](SID);
+    expect(f.received()).toEqual(['首轮', '前', '后']);
+  });
+
   it('忙时按编号推送快照，撤回归还原文，立即发送打断当前轮', async () => {
     const f = activeFixture = crashFixture('claude');
     const h = f.boot();

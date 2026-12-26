@@ -5,7 +5,7 @@ import type { Store } from './store.js';
 import { fault } from '../contract.js';
 
 /** 裸引擎和宿主信箱共用同一个预留通道。运行层不依赖宿主的消息协议。 */
-export class DeliveryLane {
+export abstract class DeliveryLane {
   protected readonly activeDeliveries = new Set<string>();
   protected readonly urgentCount = new Map<string, number>();
   protected readonly systemHeads = new Set<string>();
@@ -16,7 +16,7 @@ export class DeliveryLane {
 
   dispose() { this.disposed = true; }
 
-  wakeHead?(sessionId: string): void;
+  abstract wakeHead(sessionId: string): void;
 
   // 同进程另一个连接冷读到的占用也可能仍在驱动中。这里只否决处置，身份核验仍在库中完成。
   private static readonly liveAttempts = new Set<string>();

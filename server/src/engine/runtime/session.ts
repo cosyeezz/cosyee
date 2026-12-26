@@ -1101,7 +1101,7 @@ export class Session implements EngineSession {
     if (this.autoTurn) this.restorePlanSoon();
     if (!this.stopping) {
       if (this.activeQueue.length || this.restart) this.schedule();
-      else if (this.persistent) this.registry.mailbox.wakeHead?.(this.sessionId);
+      else if (this.persistent) this.registry.mailbox.wakeHead(this.sessionId);
     }
   }
 
@@ -2010,7 +2010,7 @@ export class Session implements EngineSession {
     return { state: 'started', turnId };
   }
 
-  private schedule() {
+  schedule() {
     if (!this.activeQueue.length && !this.restart) return;
     let warned = false;
     void this.serial(() => this.pump(true, () => { warned = true; })).catch((e) => {
