@@ -105,7 +105,7 @@ it('虚拟机模式与本机模式启动时不自动打开虚拟机，退出经�
 it('shutdownVmWithTimeout 在超时或 shutdown 抛错时只记日志不中断退出', async () => {
   const logs: string[] = [];
   await expect(shutdownVmWithTimeout(
-    { shutdown: async () => { throw new Error('shutdown boom'); } },
+    { beginShutdown: () => {}, shutdown: async () => { throw new Error('shutdown boom'); } },
     50,
     msg => logs.push(msg),
   )).resolves.toBeUndefined();
@@ -113,7 +113,7 @@ it('shutdownVmWithTimeout 在超时或 shutdown 抛错时只记日志不中断�
 
   logs.length = 0;
   await expect(shutdownVmWithTimeout(
-    { shutdown: () => new Promise<void>(() => {}) },
+    { beginShutdown: () => {}, shutdown: () => new Promise<void>(() => {}) },
     20,
     msg => logs.push(msg),
   )).resolves.toBeUndefined();

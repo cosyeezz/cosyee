@@ -295,6 +295,7 @@ function createTrackedVmLifecycle(
     setPolicy: p => inner.setPolicy(p),
     start: () => inner.start(),
     stop: () => inner.stop(),
+    beginShutdown: () => inner.beginShutdown(),
     shutdown: () => inner.shutdown(),
     activeUses: () => inner.activeUses(),
     activeLeases: () => live.size,
@@ -1539,6 +1540,7 @@ describe('AccountFacade 返工2（第 1–15 项）', () => {
       setPolicy: async () => {},
       start: async () => {},
       stop: async () => {},
+      beginShutdown: () => {},
       shutdown: async () => {},
       activeUses: () => 0,
     };

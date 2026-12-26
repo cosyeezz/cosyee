@@ -36,7 +36,7 @@ export interface VmLifecycle {
   start(): Promise<void>;
   stop(): Promise<void>;
   /** 退出收尾开始时立刻拒绝新占用并取消在途按需启动（不等待底层收尾完成） */
-  beginShutdown?(): void;
+  beginShutdown(): void;
   /** 退出 Cosyee 时调用：之后不再受理占用，关闭虚拟机 */
   shutdown(): Promise<void>;
 }
@@ -468,6 +468,18 @@ export function createVmLifecycle(deps: VmLifecycleDeps): VmLifecycle {
     });
   }
 
+  function beginShutdown(): void {
+    shuttingDown = true;
+    clearIdleTimer();
+    idleSince = null;
+    if (!startOp) return;
+    const op = startOp;
+    detachStartOp(op);
+    const err = fault('CANCELLED', '服务正在退出，无法使用虚拟机');
+    for (const rejectWaiter of [...op.waiters.values()]) rejectWaiter(err);
+    op.waiters.clear();
+  }
+
   return {
     async acquire(use, o) {
       if (shuttingDown) {
@@ -633,23 +645,10 @@ export function createVmLifecycle(deps: VmLifecycleDeps): VmLifecycle {
       await runStop(true);
     },
 
-    beginShutdown() {
-      shuttingDown = true;
-      clearIdleTimer();
-      idleSince = null;
-      if (startOp) {
-        const op = startOp;
-        detachStartOp(op);
-        const err = fault('CANCELLED', '服务正在退出，无法使用虚拟机');
-        for (const rejectWaiter of [...op.waiters.values()]) {
-          rejectWaiter(err);
-        }
-        op.waiters.clear();
-      }
-    },
+    beginShutdown,
 
     shutdown() {
-      this.beginShutdown?.();
+      beginShutdown();
       if (shutdownPromise) return shutdownPromise;
       shutdownPromise = (async () => {
         clearIdleTimer();

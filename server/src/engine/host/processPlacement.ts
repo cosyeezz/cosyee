@@ -34,7 +34,7 @@ export async function closePlacement(options: {
   } = options;
   const budget = Math.max(0, timeoutMs);
   // 一开始就取消在途的按需启动，避免 topology.close() 等在途网关/虚拟机启动卡住。
-  try { vmLifecycle.beginShutdown?.(); } catch (err) { log('[vm] 取消在途启动失败，继续退出服务', err); }
+  try { vmLifecycle.beginShutdown(); } catch (err) { log('[vm] 取消在途启动失败，继续退出服务', err); }
 
   let totalTimer: ReturnType<typeof setTimeout> | undefined;
   let timedOut = false;
