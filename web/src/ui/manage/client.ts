@@ -94,6 +94,7 @@ export interface ManageClient {
   resolveDuplicate(flowId: string, decision: 'use-new' | 'discard'): Promise<LoginFlowView>;
   cancelLogin(flowId: string): Promise<LoginFlowView | Pick<LoginFlowView, 'status'>>;
   subscribeLoginEvents(listener: (event: LoginFlowEvent) => void): () => void;
+  onReconnect?(listener: () => void): () => void;
 
   /** 换位置与账号维护 */
   setRoute(kind: AccountKind, accountId: string, route: Route, options?: RouteChangeOptions): Promise<RouteChangeResult>;

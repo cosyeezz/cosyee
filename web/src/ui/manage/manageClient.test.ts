@@ -76,8 +76,9 @@ it('登录接回、其他界面拒绝及广播', async () => {
   await expect(c.getLogin('l')).rejects.toMatchObject({ code: 'login-owned-elsewhere' });
   const receive = vi.fn();
   const off = c.subscribeLoginEvents(receive);
-  const event = { flowId: 'l' };
-  vi.mocked(socket.on).mock.calls[0]![0]({ t: 'accounts.login', event } as never);
+  const event = { flowId: 'l', kind: 'api', family: 'claude', route, mode: 'add', status: 'waiting', accountId: null,
+    hasWaitingPrompt: false, hasDuplicate: false, updatedAt: 1 } as const;
+  vi.mocked(socket.on).mock.calls[0]![0]({ t: 'accounts.login', event });
   expect(receive).toHaveBeenCalledWith(event); off();
 });
 it('写回执交付账号缓存，缺帧触发补读', async () => {

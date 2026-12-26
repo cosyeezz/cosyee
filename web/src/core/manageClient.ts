@@ -1,5 +1,5 @@
 import {
-  familyOfKind, isAccountDeltaChain, type AccountKind, type AccountRow, type LoginFlowEvent, type LoginFlowView,
+  familyOfKind, isAccountDeltaChain, type AccountKind, type AccountRow, type LoginFlowView,
   type ManageReceipt, type TopologyChange, type TopologyView,
 } from '@cosyee/shared';
 import { accountStore, refreshAccount } from './accounts';
@@ -158,9 +158,9 @@ export function createManageClient(): ManageClient {
     updateLoginRoute: (id, route) => request(`${login(id)}/route`, { route }),
     resolveDuplicate: (id, decision) => request(`${login(id)}/duplicate`, { decision }),
     subscribeLoginEvents: listener => socket.on(message => {
-      const msg = message as typeof message | { t: 'accounts.login'; event: LoginFlowEvent };
-      if (msg.t === 'accounts.login') listener(msg.event);
+      if (message.t === 'accounts.login') listener(message.event);
     }),
+    onReconnect: listener => socket.onReconnect(listener),
     setRoute: (kind, id, route, options) => request(`${account(kind, id)}/route`, { route, ...options }),
     previewRemove: (kind, id) => request(`${account(kind, id)}/removal`),
     removeAccount: (kind, id) => request(`${account(kind, id)}/remove`, {}),

@@ -283,8 +283,14 @@ export function useLoginFlow(client: ManageClient): UseLoginFlowResult {
         void fetchFlow(event.flowId, true, windowGenRef.current);
       }
     });
+    const offReconnect = client.onReconnect?.(() => {
+      void refreshList();
+      const id = openFlowIdRef.current;
+      if (id && !cancellingFlowsRef.current.has(id)) void fetchFlow(id, true);
+    });
     return () => {
       mountedRef.current = false;
+      offReconnect?.();
       unsub();
     };
   }, [client, refreshList, fetchFlow]);

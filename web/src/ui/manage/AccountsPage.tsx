@@ -488,6 +488,7 @@ export function AccountsPage({
             >
               <BrandIcon kind={k.kind} size={14} />
               <span className="cz-am-nav__name">{k.title}</span>
+              {flows.some(f => f.kind === k.kind && f.mine && isFlowActive(f.status)) && <small>登录中</small>}
               {bad > 0 && <i className="cz-am-nav__dot" title={`${bad} 个异常`} />}
               <span className="cz-am-nav__count">{own.length}</span>
             </button>

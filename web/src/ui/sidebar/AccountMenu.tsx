@@ -20,6 +20,7 @@ import { DshAccountDialog } from './DshAccountDialog';
 import { PiAccountDialog } from './PiAccountDialog';
 import { KiroAccountDialog } from './KiroAccountDialog';
 import type { AddDialogKind } from './AccountManager';
+import { createManageClient } from '../../core/manageClient';
 import ManagePanel from '../manage/ManagePanel';
 import { accountTarget } from '../manage/open';
 import { agyTitle, codebuddyTitle, codexTitle, dshTitle, entryTitle, piTitle, loginPending } from './accountParts';
@@ -98,10 +99,7 @@ function resumeTarget(family: AccountFamily, login: AccountLogin): DialogState['
   }
 }
 
-const switchers = {
-  agy: api.switchAgyAccount, codex: api.switchCodexAccount, codebuddy: api.switchCodeBuddyAccount,
-  dsh: api.switchDshAccount, pi: api.switchPiAccount,
-};
+type SwitchKind = 'agy' | 'codex' | 'codebuddy' | 'dsh' | 'pi';
 export function AccountMenu({ account, remote = false, initialOpen = false, authRequest = null, focusRequest = null }: AccountMenuProps) {
   const [menuState, setMenuState] = useState<'open' | 'closed' | 'replaced'>(initialOpen ? 'open' : 'closed');
   const open = menuState === 'open';
@@ -170,8 +168,8 @@ export function AccountMenu({ account, remote = false, initialOpen = false, auth
     }
   }, []);
 
-  const doSwitch = useCallback(async (family: keyof typeof switchers, id: string) => {
-    await perform(() => switchers[family](id));
+  const doSwitch = useCallback(async (family: SwitchKind, id: string) => {
+    await perform(() => createManageClient().setActive(family, id));
   }, [perform]);
 
   const onDialogDone = useCallback((accountId?: string | null) => {
@@ -221,7 +219,7 @@ export function AccountMenu({ account, remote = false, initialOpen = false, auth
     openedAuthProfileRef.current = null;
     setDialog(null);
   };
-  const dialogSwitch = (family: keyof typeof switchers) => (id: string) => {
+  const dialogSwitch = (family: SwitchKind) => (id: string) => {
     closeDialog();
     if (!manage) setMenuState('open');
     void doSwitch(family, id);

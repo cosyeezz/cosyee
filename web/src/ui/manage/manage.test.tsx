@@ -277,6 +277,24 @@ describe('全部 10 种登录流程状态', () => {
 });
 
 describe('登录流程生命周期与防错', () => {
+  it('重连补拉一次，卸载解绑，重新打开管理仍能找回登录', async () => {
+    const client = createMockManageClient('waiting');
+    const list = vi.spyOn(client, 'listLogins');
+    let reconnect!: () => void;
+    const off = vi.fn();
+    const connected = { ...client, onReconnect(fn: () => void) { reconnect = fn; return off; } };
+    const dialog = <ManageDialog client={connected} onClose={() => {}} />;
+    await renderNode(dialog);
+    list.mockClear();
+    await act(async () => reconnect());
+    expect(list).toHaveBeenCalledOnce();
+    await renderNode(<div />);
+    expect(off).toHaveBeenCalledOnce();
+    await renderNode(dialog);
+    expect(document.querySelector('.cz-am-nav')?.textContent).toContain('登录中');
+    await clickButton('继续登录');
+    expect(bodyText()).toContain('请在浏览器中确认授权');
+  });
   it('关窗不中断流程，再从横幅接回原流程；点取消才结束且不留空账号', async () => {
     const client = await mountDialog('waiting');
     const beforeCount = client.getSnapshot().accounts.length;
