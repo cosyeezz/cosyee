@@ -6,25 +6,16 @@ import path from 'node:path';
 import {
   type CachePoint,
   cosyeeUsageEvent,
-  type AccountFamily,
   type DelegateAccountGroup,
-  type DelegateBackendId,
   delegateCompactEvent,
   type DelegateCompactPhase,
   type DelegateJobInfo,
   type DelegateNotification,
   type DelegateSendMode,
   delegateRouteOf,
-  EFFORTS,
-  familyForBackend,
-  familyForGroup,
-  isDelegateAccountGroup,
-  isDelegateBackendId,
-  isDelegateEffort,
   type LedgerAccountKind,
   type LedgerBackend,
   type OrphanProcess,
-  type SubagentRoute,
 } from '@cosyee/shared';
 import { collectDescendants, listProcesses, type ProcessInfo } from '../cli/process.js';
 import type { Monitor } from '../evolve/monitor.js';
@@ -37,7 +28,7 @@ import {
   type DelegateAgent,
   isReadOnlyAgent,
 } from './agents.js';
-import { type BackendCompactResult, type BackendDefaults, BackendError, type BackendResult, type BackendRunOptions, type DelegateBackend } from './backend.js';
+import { type BackendCompactResult, BackendError, type BackendResult, type BackendRunOptions, type DelegateBackend } from './backend.js';
 import { COMPACT_HANDOFF_PROMPT, compactResumePrompt, delegateCompactTokens } from '../engine/shared/compact.js';
 import { type GitRunner, taskContext } from './context.js';
 import {
@@ -47,14 +38,12 @@ import {
   TRANSIENT_RETRY_DELAYS_MS,
 } from './failure.js';
 import { agentParamsEvent, delegateRouteEvent, delegateWarnEvent, type RunFn } from './mcp.js';
-import { type MigrateOptions, type MigrateResult, migrateSession } from './migrate/index.js';
 import { AcpProgress, delegateToolId } from './progress.js';
-import { accountLimiterKey, delegateLimiter, remoteLimiterKey, type AcquiredSlot, type ReleaseSlot, type WorkspaceLimiter } from './limiter.js';
-import { delegateQuota, type QuotaMemory, routePool } from './quota.js';
+import { delegateQuota, routePool } from './quota.js';
 import { type DelegateIdRecord, type DelegateIndexEntry, extractTranscriptSummary, type PersistedJob, type PersistedJobs } from './record.js';
 import type { DelegateCommit } from './store.js';
 import { isErrorReply } from './replyCheck.js';
-import { accountCandidates, groupLabel, modelForAccount, type RouteDeps } from './routes.js';
+import { accountCandidates, groupLabel, modelForAccount } from './routes.js';
 import { scheduler } from '../scheduler/index.js';
 import { mcpServersFor, readMainMcpServers, type SyncedMcp } from './mcpSync.js';
 import { injectSkills } from './skillInject.js';
@@ -83,8 +72,6 @@ import {
   formatProgressText,
   handbackFooter,
   MAX_JOBS,
-  QUEUED_NOTE_ACCOUNT,
-  QUEUED_NOTE_REMOTE,
   RESTART_ERROR,
   RESTART_RESUME_PROMPT,
   RESTART_SKILL_ERROR,
@@ -110,25 +97,16 @@ import {
   type DelegateCtx, type DelegateLongRunInfo, type DelegateRouteChoice, type DelegateWarnKind,
   type Gen, isActiveState, type Job, type Outcome, type QItem, type StopBy, type WaitResult,
 } from './jobTypes.js';
+import { DelegateRouting, parentAccountId, runDefaults, type RoutingOptions } from './routing.js';
 import { DelegateTools } from './tools.js';
 
-type AccountKey = import('../accounts/database.js').AccountKey;
 type AccountUseLease = import('../accounts/account-purge.js').AccountUseLease;
-interface HeldSlot extends AcquiredSlot {
-  account?: AccountKey;
-  use?: AccountUseLease;
-  target?: { account: AccountKey; use: AccountUseLease };
-  activate?: () => void;
-}
 
-export interface DelegateJobsOptions extends SkillOptions {
-  useAccount?: (key: AccountKey) => AccountUseLease | null;
+export interface DelegateJobsOptions extends SkillOptions, RoutingOptions {
   /** 测试用：覆盖 backend.run */
   run?: RunFn;
   /** 测试用：覆盖 taskContext 的 git 调用 */
   git?: GitRunner;
-  /** 后端进度翻译成的子代理事件，交给 runner 推给前端 */
-  onEvents?: (evs: Json[]) => void;
   /** 任务列表变化（状态 / 排队数立即发，尾部输出按 tailThrottleMs 节流），给完整快照 */
   onChange?: (jobs: DelegateJobInfo[]) => void;
   /** 后台任务结束（done/error），或被用户停止时调用；模型主动停止、abortAll、前台任务不调用 */
@@ -155,12 +133,6 @@ export interface DelegateJobsOptions extends SkillOptions {
   resolveResumeCtx?: (job: PersistedJob) => Promise<DelegateCtx | null> | DelegateCtx | null;
   /** 查询跨机信箱里是否有未出结果的发起方任务（有则重启后以 attach 模式恢复为运行中） */
   getPendingRemoteTask?: (conversationId: string) => { peer: string; sessionId: string | null } | null;
-  /** 路线依赖（账号列表、默认账号等）；优先级低于 ctx.routeDeps，高于进程默认 */
-  routeDeps?: RouteDeps;
-  /** 跨账号会话迁移实现（默认 migrateSession，测试可注入） */
-  migrate?: (backend: DelegateBackendId, opts: MigrateOptions) => Promise<MigrateResult>;
-  /** 停用保留登录态，不能从候选列表或登录检查反推。 */
-  isAccountDisabled?: (family: AccountFamily, id: string) => boolean;
   /** transient / rate_limit 同账号重试退避序列（默认 [5000, 20000, 60000]，测试可注入缩短） */
   retryDelaysMs?: readonly number[];
   /** rate_limit 带 resetsAt 时最多原地等待多久（默认 2 分钟，超过按 quota 换账号） */
@@ -173,18 +145,10 @@ export interface DelegateJobsOptions extends SkillOptions {
   steerWaitMs?: number;
   /** 非状态变更的落盘防抖间隔，默认 200ms */
   persistDebounceMs?: number;
-  /** 父会话 id（供账本记录委派归属会话；跨机协同用于填 origin.sessionId） */
-  sessionId?: string;
   /** 查询父会话标题（跨机协同委派给远端机器时填入 origin.title） */
   titleOf?: (sessionId: string) => string;
-  /** 查询指定后端账号的计费类型（账本用；不传默认 'subscription'） */
-  accountKind?: (backend: LedgerBackend, accountId: string) => LedgerAccountKind;
   /** Kiro 账号完成一轮委派后触发余额节流查询（账本用） */
   onKiroTurnEnd?: (accountId: string) => void;
-  /** 额度用完的记忆（失败时记、跑完时清；默认进程内共用的 delegateQuota，测试可注入） */
-  quota?: QuotaMemory;
-  /** 工作区并发上限（默认进程内共用的 delegateLimiter：所有会话合计，同一工作区最多同时 12 个） */
-  limiter?: WorkspaceLimiter;
   /** 续跑时最多等上一次运行收尾多久（后端不理会取消、一直不返回时不能把续跑也卡住），默认 30s */
   prevRunWaitMs?: number;
   /** 运行监控：记录每次子代理工具调用与委派任务结束 */
@@ -275,37 +239,6 @@ export function helloMismatchNote(text: string): string {
   return HELLO_MISMATCH_RE.test(text) ? `\n\n${HELLO_MISMATCH_NOTE}` : '';
 }
 
-/**
- * 新会话传给后端的模型 / 强度：Claude 后端依次看类型路线 > 智能体定义 > 默认路线 > 主会话；其它后端看类型路线 > 默认路线，
- * 智能体定义的强度另作兜底。accountDefault（回退到账号默认模型）时不传模型，强度照旧
- */
-function runDefaults(
-  agent: DelegateAgent,
-  backendId: string,
-  defaults: BackendDefaults | null | undefined,
-  accountDefault: boolean,
-): { resolvedDefaults: BackendDefaults | undefined; fallbackEffort: BackendRunOptions['effort'] } {
-  const ov = defaults?.agents?.[agent.name];
-  let model: string | null;
-  let effort: BackendDefaults['effort'];
-  let fallbackEffort: BackendRunOptions['effort'];
-  if (backendId === 'claude') {
-    const fmModel = agent.model === 'inherit' ? (defaults?.parentModel ?? null) : (agent.model ?? null);
-    const agentEffort = isDelegateEffort(agent.effort) ? agent.effort : null;
-    const parentRaw = defaults?.parentEffort;
-    const parentEffort = isDelegateEffort(parentRaw) && EFFORTS.some((e) => e.id === parentRaw) ? parentRaw : null;
-    model = ov?.model ?? fmModel ?? defaults?.model ?? defaults?.parentModel ?? null;
-    effort = ov?.effort ?? agentEffort ?? defaults?.effort ?? parentEffort ?? null;
-  } else {
-    const agentEffort = isDelegateEffort(agent.effort) ? agent.effort : null;
-    model = ov?.model ?? defaults?.model ?? null;
-    effort = ov?.effort ?? defaults?.effort ?? null;
-    if (agentEffort) fallbackEffort = agentEffort;
-  }
-  if (accountDefault) model = null;
-  return { resolvedDefaults: model || effort ? { model, effort } : undefined, fallbackEffort };
-}
-
 /** 委派回退：配置的路线没能开始（失败原因、原来实际用的后端 / 账号 / 模型），换了默认重跑；chain = 换了路线链里的下一个账号类型 */
 interface DelegateFallback {
   reason: string;
@@ -374,12 +307,9 @@ export class DelegateJobs {
   private readonly steerWaitMs: number;
   private readonly prevRunWaitMs: number;
   private readonly orphanCheckDelayMs: number;
-  private readonly limiter: WorkspaceLimiter;
+  private readonly routing: DelegateRouting;
   private readonly retryDelaysMs: readonly number[];
   private readonly rateLimitMaxWaitMs: number;
-  private readonly migrateFn: (backend: DelegateBackendId, opts: MigrateOptions) => Promise<MigrateResult>;
-  /** 任务当前占着的并发名额（随运行中换号转移）：被停止后后端迟迟不返回时，过一会儿由 stopJob 代为归还 */
-  private readonly heldSlots = new WeakMap<Job, HeldSlot>();
   /** 等待二次快照的孤儿检测定时器（abortAll / forget 时清理） */
   private readonly orphanTimers = new Set<ReturnType<typeof setTimeout>>();
 
@@ -397,10 +327,8 @@ export class DelegateJobs {
     this.steerWaitMs = o.steerWaitMs ?? 30_000;
     this.prevRunWaitMs = o.prevRunWaitMs ?? 30_000;
     this.orphanCheckDelayMs = o.orphanCheckDelayMs ?? 10_000;
-    this.limiter = o.limiter ?? delegateLimiter;
     this.retryDelaysMs = o.retryDelaysMs ?? TRANSIENT_RETRY_DELAYS_MS;
     this.rateLimitMaxWaitMs = o.rateLimitMaxWaitMs ?? RATE_LIMIT_MAX_WAIT_MS;
-    this.migrateFn = o.migrate ?? migrateSession;
     this.persistence = new DelegatePersistence({
       storage: { results: o.results, ids: o.ids, persist: o.persist },
       persistDebounceMs: o.persistDebounceMs ?? 200,
@@ -416,6 +344,12 @@ export class DelegateJobs {
       isClosed: () => this.disposed || this.closing,
       isActiveState,
     });
+    this.routing = new DelegateRouting(o, {
+      persistence: this.persistence,
+      live: (job, gen) => this.live(job, gen),
+      disposed: () => this.disposed,
+      buildMigrationFallbackPrompt: (...args) => this.buildMigrationFallbackPrompt(...args),
+    });
     this.tools = new DelegateTools({
       draining: () => this.draining,
       wrapping: () => this.wrapping,
@@ -424,11 +358,7 @@ export class DelegateJobs {
       skills: o,
       persistence: this.persistence,
       notifications: this.notifications,
-      routeAccountIds: (ctx, route) => this.routeAccountIds(ctx, route),
-      selectAccount: (...args) => this.selectAccount(...args),
-      activeCount: key => this.limiter.activeCount(key),
-      slotLimitFor: (...args) => this.slotLimitFor(...args),
-      inferGroup: (...args) => this.inferGroup(...args),
+      routing: this.routing,
       find: id => this.find(id),
       someJob: test => this.jobs.some(test),
       create: (...args) => this.create(...args),
@@ -772,14 +702,7 @@ export class DelegateJobs {
     }
     job.retryAbort?.abort();
     job.retryAbort = null;
-    if (forced) {
-      const held = this.heldSlots.get(job);
-      if (held) {
-        this.heldSlots.delete(job);
-        const t = setTimeout(() => held.release(), this.prevRunWaitMs);
-        t.unref?.();
-      }
-    }
+    if (forced) this.routing.releaseAfterGrace(job, this.prevRunWaitMs);
     const conv = job.conversationId || null;
     const stats = this.statsOf(job, this.now());
     const files = [...job.filesChanged];
@@ -1044,58 +967,7 @@ export class DelegateJobs {
     }
   }
 
-  private routeAccountIds(ctx: DelegateCtx, route: SubagentRoute): Set<string> {
-    const deps = ctx.routeDeps ?? this.o.routeDeps;
-    const ids = deps?.accountsForGroup?.(route.group) ?? ['default'];
-    return new Set(ids.filter(id => id && (!route.pinAccount || id === route.pinAccount)));
-  }
-
-  /** 列表和执行共用校验。只读取本地登录状态、模型缓存和额度记忆。 */
-  private selectAccount(
-    ctx: DelegateCtx, agent: DelegateAgent, choice: DelegateRouteChoice | null, id: string, ids?: Set<string>,
-  ): DelegateRouteChoice | { error: string; quota?: boolean } {
-    if (agent.remote || choice?.backend.id === 'remote') return { error: '远端委派不支持 account_id' };
-    if (!choice?.route) return { error: '当前没有可用的本地委派路线' };
-    const { route, backend } = choice;
-    if (!(ids ?? this.routeAccountIds(ctx, route)).has(id)) {
-      return { error: `该账号不在当前 ${groupLabel(route.group)} 路线内，请用 delegate_agents 查看可选账号` };
-    }
-    const availability = backend.accountAvailability?.(id) ?? backend.availability?.() ?? { ok: backend.available() };
-    if (!availability.ok) return { error: availability.reason || '账号未登录或不可用' };
-    const deps = this.effectiveRouteDeps(ctx, this.o.quota ?? delegateQuota);
-    const selected = this.updateRoutedAccount(choice, agent.name, id, route, deps)!;
-    const accountDefaults = selected.defaults.agents?.[agent.name] ?? selected.defaults;
-    if (route.model && !accountDefaults.model) return { error: `账号不支持模型 ${route.model}` };
-    const model = runDefaults(agent, backend.id, selected.defaults, false).resolvedDefaults?.model ?? null;
-    const ref = { backend: backend.id, accountId: id, model };
-    const blocked = deps?.quota ? deps.quota(ref) : (this.o.quota ?? delegateQuota).check(ref);
-    if (blocked) return { error: blocked.reason, quota: true };
-    return selected;
-  }
-
   // ───────────── id 映射 ─────────────
-
-  /** 回退重跑前：丢掉失败那次的后端会话，之后续接用回退后的会话 */
-  private resetBackendSession(
-    job: Job,
-    backendId: string,
-    group?: DelegateAccountGroup,
-    accountId?: string,
-  ): DelegateIdRecord {
-    const cur = this.persistence.getId(job.conversationId);
-    const nextGroup = group ?? this.inferGroup(backendId, accountId);
-    const next: DelegateIdRecord = {
-      backend: backendId,
-      ...(nextGroup ? { group: nextGroup } : {}),
-      ...(accountId ? { accountId } : {}),
-      agent: cur?.agent ?? job.agent.name,
-      cwd: cur?.cwd ?? job.ctx?.cwd ?? '',
-      createdAt: cur?.createdAt ?? job.startedAt,
-      ...((cur?.toolUseId ?? job.toolUseId) ? { toolUseId: cur?.toolUseId ?? job.toolUseId } : {}),
-    };
-    this.persistence.saveIdRecord(job.conversationId, next);
-    return next;
-  }
 
   private recordBackendSession(
     job: Job,
@@ -1115,7 +987,7 @@ export class DelegateJobs {
     };
     const nextAcc = accountId && cur.accountId !== accountId ? accountId : undefined;
     const nextBackend = !cur.sessionId && backendId && cur.backend !== backendId ? backendId : undefined;
-    const effGroup = group ?? cur.group ?? this.inferGroup(nextBackend ?? cur.backend, nextAcc ?? cur.accountId);
+    const effGroup = group ?? cur.group ?? this.routing.inferGroup(nextBackend ?? cur.backend, nextAcc ?? cur.accountId);
     const nextGroup = cur.group !== effGroup ? effGroup : undefined;
     if (cur.sessionId !== backendSessionId || nextAcc || nextBackend || nextGroup) {
       cur.sessionId = backendSessionId;
@@ -1297,7 +1169,7 @@ export class DelegateJobs {
     if (isNewSession && job.toolUseId && !this.disposed) {
       const baseBackend = initialRouted?.backend ?? ctx.backend;
       const defaults = initialRouted ? initialRouted.defaults : ctx.defaults;
-      const ctxAccount = baseBackend.id === 'claude' ? ctx.account?.id : undefined;
+      const ctxAccount = parentAccountId(baseBackend.id, ctx);
       const accountId = rec?.accountId ?? initialRouted?.accountId ?? ctxAccount ?? 'default';
       const { resolvedDefaults, fallbackEffort } = runDefaults(job.agent, baseBackend.id, defaults, initialRouted?.accountDefault === true);
       const skipped: DelegateFallback | null = initialRouted?.skipped
@@ -1351,7 +1223,8 @@ export class DelegateJobs {
     const remoteMachine =
       job.agent.remote?.machine ??
       (rec0?.backend === 'remote' && rec0.accountId ? rec0.accountId : undefined);
-    let acquired: AcquiredSlot | null = null;
+    let request: ReturnType<DelegateRouting['requestSlot']>;
+    let acquired: typeof request.acquired;
     for (;;) {
       if (this.draining) {
         job.queuedForSlot = true;
@@ -1366,175 +1239,49 @@ export class DelegateJobs {
         }
         continue;
       }
-      if (remoteMachine) {
-        const key = remoteLimiterKey(remoteMachine);
-        const slotLimit = this.limiter.limit;
-        const rel = this.limiter.tryAcquire(key, slotLimit);
-        if (rel) {
-          acquired = { key, release: rel };
-        } else {
-          job.queuedForSlot = true;
-          const ac = new AbortController();
-          job.slotAbort = ac;
-          const note = QUEUED_NOTE_REMOTE(remoteMachine, this.limiter.activeCount(key) || slotLimit);
-          job.queuedNote = note;
-          job.tail = note;
-          this.changed();
-          const queueTimer = setTimeout(() => {
-            if (this.live(job, gen)) this.stopJob(job, 'timeout');
-          }, this.maxJobMs);
-          queueTimer.unref?.();
-          let waited: ReleaseSlot | null = null;
-          try {
-            waited = await this.limiter.acquire(key, ac.signal, slotLimit);
-          } finally {
-            clearTimeout(queueTimer);
-          }
-          if (job.slotAbort === ac) job.slotAbort = null;
-          if (!waited) {
-            if (this.closing) this.stopJob(job, 'abort', true);
-            return;
-          }
-          if (!this.live(job, gen)) {
-            waited();
-            if (this.closing) this.stopJob(job, 'abort', true);
-            return;
-          }
-          if (this.draining) {
-            waited();
-            continue;
-          }
-          acquired = { key, release: waited };
+      request = this.routing.requestSlot(job, gen, rec0, remoteMachine);
+      acquired = request.acquired;
+      if (!acquired) {
+        job.queuedForSlot = true;
+        const ac = new AbortController();
+        job.slotAbort = ac;
+        const note = request.queuedNote();
+        job.queuedNote = note;
+        job.tail = note;
+        this.changed();
+        // 排队也有上限：名额一直被占着时按超时结束，不无限等
+        const queueTimer = setTimeout(() => {
+          if (this.live(job, gen)) this.stopJob(job, 'timeout');
+        }, this.maxJobMs);
+        queueTimer.unref?.();
+        try {
+          acquired = await request.wait(ac.signal);
+        } finally {
+          clearTimeout(queueTimer);
         }
-      } else {
-        const ctx = job.ctx;
-        const isResume = !gen.attach && !!rec0?.sessionId;
-        const routed0 = !isResume && gen.hasInitialRouted ? (gen.initialRouted ?? null) : null;
-        const backendId = isResume
-          ? (rec0.backend ?? ctx?.backend.id ?? 'claude')
-          : (routed0?.backend.id ?? ctx?.backend.id ?? 'claude');
-        const ctxAccount = backendId === 'claude' ? ctx?.account?.id : undefined;
-        const initialAccountId = isResume
-          ? (rec0.accountId ?? 'default')
-          : (rec0?.accountId ?? routed0?.accountId ?? ctxAccount ?? 'default');
-        const group = this.inferGroup(backendId, initialAccountId, isResume ? rec0.group : (routed0?.group ?? rec0?.group));
-        const family = this.slotFamily(backendId, group);
-        const currentRoute = routed0?.route ?? job.persistedRoute;
-        const deps = ctx ? this.effectiveRouteDeps(ctx, this.o.quota ?? delegateQuota) : undefined;
-        // 续接只等原账号；新会话且无 pinAccount 时按同账号类型（group）候选顺序寻找空位，满额自动换号
-        let candidates: string[] = [];
-        if (gen.requestedAccountId) {
-          candidates = [gen.requestedAccountId];
-        } else if (isResume) {
-          candidates = [initialAccountId];
-        } else if (routed0?.route?.pinAccount) {
-          candidates = [routed0.route.pinAccount];
-        } else if (group && deps) {
-          const routeModel = currentRoute?.model ?? null;
-          const pool = routePool(backendId, routeModel);
-          candidates = accountCandidates(group, { pool, model: routeModel, deps }).filter((id) => {
-            if (currentRoute?.model && modelForAccount(currentRoute, id, deps) === null) return false;
-            return true;
-          });
+        if (job.slotAbort === ac) job.slotAbort = null;
+        if (!acquired) {
+          if (this.closing) this.stopJob(job, 'abort', true);
+          return;
         }
-        if (!candidates.length) candidates = [initialAccountId];
-        const keys: string[] = [];
-        const accountByKey = new Map<string, string>();
-        for (const id of candidates) {
-          const k = accountLimiterKey(family, id);
-          if (accountByKey.has(k)) continue;
-          accountByKey.set(k, id);
-          keys.push(k);
+        if (!this.live(job, gen)) {
+          acquired.release();
+          if (this.closing) this.stopJob(job, 'abort', true);
+          return;
         }
-        const limitOf = (k: string) => this.slotLimitFor(ctx, family, accountByKey.get(k) ?? initialAccountId);
-        let got = this.limiter.tryAcquireAny(keys, limitOf);
-        if (!got) {
-          job.queuedForSlot = true;
-          const ac = new AbortController();
-          job.slotAbort = ac;
-          const running = keys.reduce((sum, k) => sum + this.limiter.activeCount(k), 0);
-          const label = group ? groupLabel(group) : backendId;
-          const note = gen.requestedAccountId
-            ? `排队中：指定账号 ${gen.requestedAccountId} 已达同时运行上限（${running} 个在运行）`
-            : QUEUED_NOTE_ACCOUNT(label, running);
-          job.queuedNote = note;
-          job.tail = note;
-          this.changed();
-          // 排队也有上限：名额一直被占着时按超时结束，不无限等
-          const queueTimer = setTimeout(() => {
-            if (this.live(job, gen)) this.stopJob(job, 'timeout');
-          }, this.maxJobMs);
-          queueTimer.unref?.();
-          try {
-            got = await this.limiter.acquireAny(keys, ac.signal, limitOf);
-          } finally {
-            clearTimeout(queueTimer);
-          }
-          if (job.slotAbort === ac) job.slotAbort = null;
-          if (!got) {
-            if (this.closing) this.stopJob(job, 'abort', true);
-            return;
-          }
-          if (!this.live(job, gen)) {
-            got.release();
-            if (this.closing) this.stopJob(job, 'abort', true);
-            return;
-          }
-          if (this.draining) {
-            got.release();
-            continue;
-          }
+        if (this.draining) {
+          acquired.release();
+          continue;
         }
-        const acquiredAccountId = accountByKey.get(got.key) ?? initialAccountId;
-        const slot: HeldSlot = got;
-        slot.activate = () => {
-          if (this.o.useAccount && backendId !== 'remote') {
-            const actual = familyForBackend(backendId);
-            if (!actual || actual !== family) throw new Error('委派账号类型不匹配');
-            slot.account = { family: actual, id: acquiredAccountId };
-            slot.use = this.acquireUse(slot.account);
-          }
-          if (isResume || acquiredAccountId === initialAccountId) return;
-          gen.slotAccountId = acquiredAccountId;
-          if (gen.hasInitialRouted && gen.initialRouted) {
-            gen.initialRouted = this.updateRoutedAccount(gen.initialRouted, job.agent.name, acquiredAccountId, currentRoute, deps);
-          }
-          if (job.toolUseId && !this.disposed && ctx) {
-            const nextRouted = gen.hasInitialRouted ? (gen.initialRouted ?? null) : null;
-            const baseBackend = nextRouted?.backend ?? ctx.backend;
-            const defaults = nextRouted ? nextRouted.defaults : ctx.defaults;
-            const { resolvedDefaults, fallbackEffort } = runDefaults(job.agent, baseBackend.id, defaults, nextRouted?.accountDefault === true);
-            const skipped: DelegateFallback | null = nextRouted?.skipped
-              ? { reason: nextRouted.skipped.reason, from: nextRouted.skipped.from, to: 'default', skipped: true }
-              : null;
-            const ev = delegateRouteEvent(job.toolUseId, {
-              backend: baseBackend.id,
-              accountId: acquiredAccountId,
-              model: resolvedDefaults?.model ?? null,
-              effort: resolvedDefaults?.effort ?? fallbackEffort ?? null,
-              ...(skipped ? { fallback: skipped } : {}),
-            });
-            const rk = JSON.stringify(ev);
-            if (rk !== gen.lastRouteKey) {
-              gen.lastRouteKey = rk;
-              const rr = delegateRouteOf(ev);
-              if (rr) job.runRoute = rr;
-              this.o.onEvents?.([ev]);
-            }
-          }
-        };
-        acquired = slot;
       }
       break;
     }
     job.queuedForSlot = false;
     queued?.();
-    const held: HeldSlot = acquired;
-    this.heldSlots.set(job, held);
+    const release = this.routing.hold(job, acquired);
     let executed: ReturnType<typeof beginSpan>;
     try {
-      held.activate?.();
-      delete held.activate;
+      request.activate?.(acquired);
       if (job.queuedNote && job.tail === job.queuedNote) {
         job.tail = '';
         this.changed();
@@ -1543,7 +1290,7 @@ export class DelegateJobs {
       // 排队或自动恢复期间账号可能被移除、登出或耗尽额度。仍按派发时的路线检查。
       if (gen.requestedAccountId && job.ctx) {
         const choice = gen.initialRouted ?? job.ctx.route?.(job.agent.name) ?? null;
-        const checked = this.selectAccount(job.ctx, job.agent, choice, gen.requestedAccountId);
+        const checked = this.routing.selectAccount(job.ctx, job.agent, choice, gen.requestedAccountId);
         if ('error' in checked) throw new Error(`account_id=${gen.requestedAccountId}：${checked.error}`);
         if (gen.hasInitialRouted) gen.initialRouted = checked;
       }
@@ -1587,11 +1334,7 @@ export class DelegateJobs {
       }
     } finally {
       executed?.(job.state === 'error' ? 'error' : job.state === 'stopped' ? 'cancelled' : 'ok');
-      // stopJob 可以提前归还并发名额，目录占用只能在这一代后端实际退场后归还。
-      held.target?.use.release();
-      held.use?.release();
-      held.release();
-      if (this.heldSlots.get(job) === held) this.heldSlots.delete(job);
+      release();
     }
   }
 
@@ -1775,28 +1518,6 @@ export class DelegateJobs {
     }
   }
 
-  private effectiveRouteDeps(ctx: DelegateCtx, quota: QuotaMemory): RouteDeps | undefined {
-    const base = ctx.routeDeps ?? this.o.routeDeps;
-    if (!base) return undefined;
-    if (base.quota) return base;
-    return { ...base, quota: (ref) => quota.check(ref) };
-  }
-
-  private inferGroup(backendId: string, accountId?: string, explicit?: DelegateAccountGroup): DelegateAccountGroup | undefined {
-    if (explicit) return explicit;
-    if (backendId === 'remote') return undefined;
-    if (backendId !== 'claude' && isDelegateAccountGroup(backendId)) return backendId;
-    if (backendId === 'claude') {
-      try {
-        const kind = this.o.accountKind?.('claude', accountId ?? 'default');
-        if (kind === 'api') return 'api';
-        if (kind === 'kiro') return 'kiro';
-      } catch { /* ignore */ }
-      return 'claude';
-    }
-    return 'claude';
-  }
-
   private appendFallbackNote(job: Job, note: string): void {
     job.fallbackNote = job.fallbackNote ? `${job.fallbackNote}；${note}` : note;
   }
@@ -1847,223 +1568,6 @@ export class DelegateJobs {
       `[前一会话已完成工作的摘要（会话迁移失败兜底，已在新账号新开会话）]\n${summary}\n\n` +
       `请先检查当前工作区进度，避免重复已完成步骤，从中断处继续完成上述任务。`
     );
-  }
-
-  private slotFamily(backendId: string, group?: DelegateAccountGroup): string {
-    if (group) return familyForGroup(group);
-    return familyForBackend(backendId) ?? backendId;
-  }
-
-  private slotLimitFor(ctx: DelegateCtx | null | undefined, family: string, accountId: string): number {
-    return ctx?.maxRuns?.(family, accountId) ?? this.limiter.limit;
-  }
-
-  /**
-   * 运行中换号（失败换号 / 续接预检换号 / 跨类型回退）时，把持有的名额从旧账号转移到新账号。
-   * 策略：立即释放旧账号名额，并用 forceAcquire 对新账号做允许临时超额的计数占用。
-   * 理由：已在执行中的任务若阻塞等待新账号空位，在两账号互换或新账号满载时会死锁或长时间卡死；
-   * forceAcquire 既能及时归还旧账号名额，又如实累加新账号的 active 计数，使后续新委派看到满额并避开。
-   */
-  private transferSlot(
-    job: Job,
-    backendId: string,
-    accountId: string,
-    group: DelegateAccountGroup | undefined,
-    ctx: DelegateCtx | null | undefined,
-  ): void {
-    if (backendId === 'remote') return;
-    const held = this.heldSlots.get(job);
-    if (!held) return;
-    const family = this.slotFamily(backendId, group);
-    const nextKey = accountLimiterKey(family, accountId);
-    if (held.key === nextKey) return;
-    const target = held.target;
-    if (this.o.useAccount && (target?.account.family !== family || target.account.id !== accountId)) {
-      throw new Error('目标委派账号不可用');
-    }
-    const release = this.limiter.forceAcquire(nextKey, this.slotLimitFor(ctx, family, accountId));
-    held.release();
-    held.use?.release();
-    held.key = nextKey;
-    held.release = release;
-    held.account = target?.account;
-    held.use = target?.use;
-    delete held.target;
-  }
-
-  private acquireUse(key: AccountKey): AccountUseLease {
-    try {
-      const lease = this.o.useAccount?.(key);
-      if (lease) return lease;
-    } catch { /* 账号库的内部错误不进入任务记录 */ }
-    throw new Error('委派账号不可用，请重新选择账号');
-  }
-
-  private checkUse(job: Job, backendId: string, id: string, target = false): AccountUseLease | undefined {
-    if (!this.o.useAccount || backendId === 'remote') return;
-    const held = this.heldSlots.get(job);
-    const slot = target ? held?.target : held;
-    const key = slot?.account;
-    if (!slot?.use || !key || key.family !== familyForBackend(backendId) || key.id !== id) throw new Error('委派账号绑定已变化');
-    // 停用后重新启用仍是同一 id。复核只比较代次，不能让旧任务取得新代次。
-    const probe = this.acquireUse(key);
-    try {
-      if (probe.generation !== slot.use.generation) throw new Error('委派账号已变化，请重新续接');
-      return slot.use;
-    } finally {
-      probe.release();
-    }
-  }
-
-  private holdTarget(job: Job, backendId: string, id: string, group?: DelegateAccountGroup): void {
-    if (!this.o.useAccount || backendId === 'remote') return;
-    const held = this.heldSlots.get(job);
-    const family = familyForBackend(backendId);
-    if (!held || !family || family !== this.slotFamily(backendId, group) || held.target) {
-      throw new Error('目标委派账号不可用');
-    }
-    const account = { family, id };
-    const use = this.acquireUse(account);
-    if (held.key === accountLimiterKey(family, id)) use.release();
-    else held.target = { account, use };
-  }
-
-  // 候选列表还会过滤未登录等暂时不可用的账号，只有明确移除或停用才禁止原会话续接和迁移。
-  private checkResumeAccount(runner: DelegateBackend, id: string, role: '原' | '目标' = '原') {
-    const family = familyForBackend(runner.id);
-    let disabled, status;
-    try {
-      disabled = family && this.o.isAccountDisabled?.(family, id);
-      if (!disabled) status = runner.accountAvailability?.(id);
-    } catch {
-      throw new Error(`${role}委派账号状态不可用，请重新选择账号`);
-    }
-    if (disabled) throw new Error(`${role}委派账号已停用，请重新选择账号`);
-    if (status && !status.ok && /账号(?:已移除|不存在|已停用|已禁用|正在清理|清理中)/.test(status.reason ?? '')) {
-      throw new Error(`${role}委派账号已移除、停用或清理中，请重新选择账号`);
-    }
-    return status;
-  }
-
-  private async switchAccount(params: {
-    job: Job;
-    gen: Gen;
-    ctx: DelegateCtx;
-    runner: DelegateBackend;
-    backendId: string;
-    group: DelegateAccountGroup;
-    fromAccountId: string;
-    toAccountId: string;
-    rec: DelegateIdRecord | null;
-    reasonLabel: string;
-    originalPrompt: string;
-    currentPrompt: string;
-    preservePrompt: boolean;
-  }): Promise<{
-    rec: DelegateIdRecord;
-    prompt: string;
-    isNewSession: boolean;
-    note: string;
-  }> {
-    const { job, ctx, runner, backendId, group, fromAccountId, toAccountId, rec, reasonLabel, originalPrompt, currentPrompt, preservePrompt } = params;
-    this.checkUse(job, backendId, fromAccountId);
-    this.holdTarget(job, backendId, toAccountId, group);
-    if (rec?.sessionId && isDelegateBackendId(backendId)) {
-      const sessionId = rec.sessionId;
-      const checkBinding = () => {
-        if (!this.live(job, params.gen)) throw new Error('已取消');
-        const bound = this.persistence.getId(job.conversationId);
-        if (bound?.sessionId !== sessionId || bound.backend !== backendId || (bound.accountId ?? 'default') !== fromAccountId) {
-          throw new Error('委派会话绑定已变化，请重新续接');
-        }
-        this.checkResumeAccount(runner, fromAccountId);
-        this.checkResumeAccount(runner, toAccountId, '目标');
-        this.checkUse(job, backendId, fromAccountId);
-        this.checkUse(job, backendId, toAccountId, true);
-      };
-      checkBinding();
-      let mig: MigrateResult;
-      try {
-        const move = { sessionId, cwd: rec.cwd || ctx.cwd, fromAccountId, toAccountId };
-        mig = runner.migrate ? await runner.migrate({ ...move, taskId: job.conversationId, parentSessionId: this.o.sessionId })
-          : await this.migrateFn(backendId, move);
-      } catch {
-        throw new Error('委派会话迁移失败，请重新续接');
-      }
-      checkBinding();
-      if (mig.ok) {
-        try {
-          runner.forgetSession?.(toAccountId, mig.sessionId);
-        } catch { /* 缓存清理失败不影响续接 */ }
-        checkBinding();
-        const updated: DelegateIdRecord = {
-          ...rec,
-          backend: backendId,
-          group,
-          accountId: toAccountId,
-          sessionId: mig.sessionId,
-        };
-        this.persistence.saveIdRecord(job.conversationId, updated);
-        this.transferSlot(job, backendId, toAccountId, group, ctx);
-        return {
-          rec: updated,
-          prompt: preservePrompt ? currentPrompt : continuationPrompt(reasonLabel),
-          isNewSession: false,
-          note: `账号 ${fromAccountId} ${reasonLabel}，已切换到账号 ${toAccountId} 续接`,
-        };
-      }
-      // 迁移失败兜底：在新账号新开会话，附前一会话已完成工作摘要
-      const fallbackPrompt = await this.buildMigrationFallbackPrompt(job, originalPrompt, currentPrompt);
-      checkBinding();
-      const resetRec = this.resetBackendSession(job, backendId, group, toAccountId);
-      this.transferSlot(job, backendId, toAccountId, group, ctx);
-      return {
-        rec: resetRec,
-        prompt: fallbackPrompt,
-        isNewSession: true,
-        note: `账号 ${fromAccountId} ${reasonLabel}，会话迁移失败${mig.reason === '源文件不存在' ? '（源文件不存在）' : ''}，已兜底在账号 ${toAccountId} 新开会话继续`,
-      };
-    }
-    const updated: DelegateIdRecord = {
-      backend: backendId,
-      group,
-      accountId: toAccountId,
-      agent: rec?.agent ?? job.agent.name,
-      cwd: rec?.cwd ?? ctx.cwd,
-      createdAt: rec?.createdAt ?? job.startedAt,
-      ...((rec?.toolUseId ?? job.toolUseId) ? { toolUseId: rec?.toolUseId ?? job.toolUseId } : {}),
-    };
-    this.persistence.saveIdRecord(job.conversationId, updated);
-    this.transferSlot(job, backendId, toAccountId, group, ctx);
-    return {
-      rec: updated,
-      prompt: currentPrompt,
-      isNewSession: true,
-      note: `账号 ${fromAccountId} ${reasonLabel}，已切换到账号 ${toAccountId} 重试`,
-    };
-  }
-
-  private updateRoutedAccount(
-    routed: DelegateRouteChoice | null,
-    agentName: string,
-    nextAcc: string,
-    route: SubagentRoute | null,
-    deps: RouteDeps | undefined,
-  ): DelegateRouteChoice | null {
-    if (!routed) return null;
-    const effectiveRoute = routed.route ?? route;
-    if (!effectiveRoute) return { ...routed, accountId: nextAcc };
-    const nextModel = modelForAccount(effectiveRoute, nextAcc, deps);
-    const nextDefaults: BackendDefaults = routed.defaults.agents?.[agentName]
-      ? {
-          ...routed.defaults,
-          agents: {
-            ...routed.defaults.agents,
-            [agentName]: { ...routed.defaults.agents[agentName]!, model: nextModel },
-          },
-        }
-      : { ...routed.defaults, model: nextModel };
-    return { ...routed, accountId: nextAcc, defaults: nextDefaults };
   }
 
   private async loop(job: Job, gen: Gen): Promise<void> {
@@ -2175,10 +1679,10 @@ export class DelegateJobs {
             : (ctx.backendFor?.(rec.backend) ?? null);
         if (origRunner && origRunner.id !== 'remote') {
           const curAcc = rec.accountId ?? 'default';
-          const status = this.checkResumeAccount(origRunner, curAcc);
-          const group = this.inferGroup(origRunner.id, curAcc, rec.group);
+          const status = this.routing.checkResumeAccount(origRunner, curAcc);
+          const group = this.routing.inferGroup(origRunner.id, curAcc, rec.group);
           if (group && !gen.requestedAccountId && !this.o.run) {
-            const deps = this.effectiveRouteDeps(ctx, quota);
+            const deps = this.routing.effectiveRouteDeps(ctx, quota);
             const routeModel = job.persistedRoute?.model ?? null;
             const availOk = status?.ok ?? origRunner.availability?.().ok ?? origRunner.available();
             const listed = deps?.accountsForGroup ? deps.accountsForGroup(group) : null;
@@ -2198,7 +1702,7 @@ export class DelegateJobs {
                 return true;
               });
               if (nextAcc) {
-                const sw = await this.switchAccount({
+                const sw = await this.routing.switchAccount({
                   job,
                   gen,
                   ctx,
@@ -2259,7 +1763,7 @@ export class DelegateJobs {
         let activeBackendId = baseBackend.id;
         /** 这次尝试实际用的账号 / 配置的模型，以及有没有真正开始（catch 里判断能否回退） */
         // 主会话的账号只对 Claude 后端有意义；其它后端没路线账号时就是它的默认账号
-        const ctxAccount = baseBackend.id === 'claude' ? ctx.account?.id : undefined;
+        const ctxAccount = parentAccountId(baseBackend.id, ctx);
         const tried = {
           accountId: rec?.sessionId
             ? rec.accountId ?? 'default'
@@ -2277,13 +1781,13 @@ export class DelegateJobs {
           if (!this.o.useAccount) return true;
           if (attemptUse?.generation === undefined) return false;
           try {
-            return this.checkUse(job, activeBackendId, accountId) === attemptUse;
+            return this.routing.checkUse(job, activeBackendId, accountId) === attemptUse;
           } catch {
             return false;
           }
         };
         let runner = baseBackend;
-        let activeGroup = this.inferGroup(activeBackendId, tried.accountId, routed?.group ?? rec?.group);
+        let activeGroup = this.routing.inferGroup(activeBackendId, tried.accountId, routed?.group ?? rec?.group);
         let registeredTaskCaller: string | null = null;
         let taskCallerToken: symbol | undefined;
         let registeredProcCaller: string | null = null;
@@ -2314,7 +1818,7 @@ export class DelegateJobs {
             runner = orig;
           }
           activeBackendId = runner.id;
-          activeGroup = this.inferGroup(activeBackendId, tried.accountId, routed?.group ?? rec?.group);
+          activeGroup = this.routing.inferGroup(activeBackendId, tried.accountId, routed?.group ?? rec?.group);
           gen.backendId = activeBackendId;
           gen.activeRunner = runner;
           gen.activeAccountId = tried.accountId;
@@ -2334,7 +1838,7 @@ export class DelegateJobs {
           const resume: BackendRunOptions['resume'] =
             !isNewSession && job.persistedRoute && job.persistedRoute.backend === activeBackendId
               ? {
-                  model: modelForAccount(job.persistedRoute, tried.accountId, this.effectiveRouteDeps(ctx, quota)),
+                  model: modelForAccount(job.persistedRoute, tried.accountId, this.routing.effectiveRouteDeps(ctx, quota)),
                   effort: job.persistedRoute.effort,
                 }
               : undefined;
@@ -2653,7 +2157,7 @@ export class DelegateJobs {
           if (!this.live(job, gen)) return;
           if (this.o.useAccount && runner.id !== 'remote') {
             try {
-              attemptUse = this.checkUse(job, runner.id, tried.accountId);
+              attemptUse = this.routing.checkUse(job, runner.id, tried.accountId);
               if (!opts.sessionId) opts.routeAccountId = tried.accountId;
             } catch {
               this.endGen(job, gen, { state: 'error', response: '', error: '委派账号不可用，请重新选择账号', conv: job.conversationId });
@@ -2899,7 +2403,7 @@ export class DelegateJobs {
             const okToContinue = await this.sleepAbortable(job, gen, waitMs);
             if (!okToContinue) return;
             if (rec?.sessionId) {
-              this.checkResumeAccount(runner, rec.accountId ?? 'default');
+              this.routing.checkResumeAccount(runner, rec.accountId ?? 'default');
               isNewSession = false;
               attemptPrompt = continuationPrompt(reasonLabel);
             }
@@ -2915,7 +2419,7 @@ export class DelegateJobs {
             (effectiveKind === 'quota' || effectiveKind === 'auth' || effectiveKind === 'transient' || effectiveKind === 'rate_limit')
           ) {
             failedAccounts.set(failedAccId, msg);
-            const deps = this.effectiveRouteDeps(ctx, quota);
+            const deps = this.routing.effectiveRouteDeps(ctx, quota);
             const currentRoute = routed?.route ?? job.persistedRoute;
             const pool = routePool(activeBackendId, quotaModel());
             const candidates = accountCandidates(activeGroup, { pool, model: currentRoute?.model ?? quotaModel(), deps });
@@ -2927,7 +2431,7 @@ export class DelegateJobs {
             if (nextAcc) {
               sameAccountRetries = 0;
               gen.retries++;
-              const sw = await this.switchAccount({
+              const sw = await this.routing.switchAccount({
                 job,
                 gen,
                 ctx,
@@ -2946,7 +2450,7 @@ export class DelegateJobs {
               rec = sw.rec;
               attemptPrompt = sw.prompt;
               isNewSession = sw.isNewSession;
-              routed = this.updateRoutedAccount(routed, job.agent.name, nextAcc, currentRoute, deps);
+              routed = this.routing.updateRoutedAccount(routed, job.agent.name, nextAcc, currentRoute, deps);
               this.appendFallbackNote(job, sw.note);
               job.tail = sw.note;
               this.changed();
@@ -2987,9 +2491,7 @@ export class DelegateJobs {
               job.fallbackNote = `${routeText(failed)} 没能开始（${msg}），已改用${what} ${target} 重新运行`;
               if (fbKind === 'accountDefault') usedAccountDefault = true;
               if (fbKind === 'default' || fbKind === 'accountDefault') usedDefaultFallback = true;
-              this.holdTarget(job, fb.backend.id, fb.accountId, fb.group);
-              rec = this.resetBackendSession(job, fb.backend.id, fb.group, fb.accountId);
-              this.transferSlot(job, fb.backend.id, fb.accountId, fb.group, ctx);
+              rec = this.routing.switchFallback(job, ctx, fb);
               routed = fb.own === undefined ? { ...fb, own: false } : fb;
               if (fb.route) job.persistedRoute = fb.route;
               isNewSession = true;
@@ -3130,8 +2632,8 @@ export class DelegateJobs {
                   current !== runner) {
                 throw new Error('委派交接会话已变化');
               }
-              this.checkUse(job, backendId, accountId);
-              const status = this.checkResumeAccount(runner, accountId) ?? runner.availability?.();
+              this.routing.checkUse(job, backendId, accountId);
+              const status = this.routing.checkResumeAccount(runner, accountId) ?? runner.availability?.();
               if (!(status?.ok ?? runner.available())) throw new Error('委派账号不可用');
             } catch {
               this.endGen(job, gen, { state: 'error', response: '', error: '委派交接会话或账号不可用', conv: job.conversationId });
@@ -3484,13 +2986,7 @@ export class DelegateJobs {
     job.slotAbort = null;
     job.retryAbort?.abort();
     job.retryAbort = null;
-    // 后端不理会取消、一直不返回时名额也不能永远占着：宽限一段时间后代为归还（归还是幂等的）
-    const held = this.heldSlots.get(job);
-    if (held) {
-      this.heldSlots.delete(job);
-      const t = setTimeout(() => held.release(), this.prevRunWaitMs);
-      t.unref?.();
-    }
+    this.routing.releaseAfterGrace(job, this.prevRunWaitMs);
     if (job.queuedNote && job.tail === job.queuedNote) job.tail = '';
     job.queuedNote = null;
     const conv = job.conversationId || null;

@@ -1,6 +1,9 @@
 ---
 paths:
   - server/src/delegate/routes.ts
+  - server/src/delegate/routing.ts
+  - server/src/delegate/routing.test.ts
+  - server/src/delegate/tools.ts
   - server/src/delegate/jobs.ts
   - server/src/delegate/mcp.ts
   - server/src/delegate/agents.ts
@@ -23,12 +26,13 @@ paths:
 委派路线 = 账号类型（group，唯一决定 backend）+ 模型 + 强度，配在 `SubagentConfig.delegate`：`default` 是默认路线，`agents[类型名]` 是代理类型自己的路线。生效优先级是代理类型自己的路线 > 默认路线；智能体定义只提供模型与强度兜底，不改变账号类型路线。
 
 - 路线解析（`routes.ts`）：`resolveRoute` 先走类型自己的路线链，取第一个可用类型；整条链不可用才退到默认路线链（原因写进 `fallbackReason`）；默认路线都不可用返回 null。可用 = 该 group 下有可用账号（`accountCandidates` 非空）且额度没被回避。默认路线先按看额度挑，链上全部额度用完时退回不看额度、取第一个有账号的（默认路线额度用完也没别的可退，照样跑）。
-- 类型内账号挑选：`accountCandidates` 按「pinAccount → 默认账号 → 其余账号」排，额度用完的挪到末尾。运行中的同账号退避重试（最多 3 次）、同类型换号续接会话（`switchAccount`）都在 `jobs.ts`，与链无关。
+- 类型内账号挑选：`accountCandidates` 按「pinAccount → 默认账号 → 其余账号」排，额度用完的挪到末尾。`jobs.ts` 决定同账号退避重试（最多 3 次）或同类型换号；`routing.ts` 的 `DelegateRouting.switchAccount` 执行迁移。迁移前取得目标占用，迁移、缓存清理和兜底摘要读取后复核任务代次、会话绑定、两端账号状态及占用代次，再保存绑定、转移名额。探测占用只比较代次，当场归还。
 - 链式回退：`SubagentRoute.fallbacks?: SubagentRouteStep[]`（`{group, model, effort}`，各项自己选模型与强度）。同一条路线里 group 只能出现一次（主类型也算，按 group 去重，不是按 backend：claude / api / kiro 三个 group 同属 backend claude）。`sanitizeRoute` / `sanitizeRouteSteps`（workspaces.ts）丢非法项与重复 group，数量上限 = group 总数 - 1；强度白名单：Claude `EFFORT_IDS`，Codex `DELEGATE_EFFORTS`（含 persistent），其它委托后端不含 persistent，Kiro 无（workspaces.ts:554、571–583）。`routeChain` 把路线展开成单步路线数组（主类型去掉 fallbacks，备选由 `backendForGroup` 推 backend）；`ResolvedRoute.route` 永远是选中的那一步，不带 fallbacks，`chainIndex` / `chainSkipped` 记录第几项与被跳过的原因。`routeAvailability` / `ownRouteAvailability` / `routeStatus` 按链判断（任一类型可用即 ok，`routeStatus[*].chainIndex` 告诉界面生效的是第几项）；`routeStatus` 另有 `group:<类型>` key，仅当该类型有已登录且未停用的候选账号、但全部因运行环境被筛掉时给出受控的版本原因（目前只有 dsh，`filteredGroupReason` 只透出以 `DeepSeek Harness 需要 Node.js ` 开头的原因，每条合格候选各查一次后端可用性）。主备链解析与调度以第一个可用类型及其首选账号为准，备选项的 `model`（如 CodeBuddy 的 `deepseek-v4.1-flash`）只在该备选被选中时随 `routeDefaults` 下发。
 - 启动失败（任务还没开始：`initialIsNewSession && responses.length===0 && notStarted`）：同类型全部账号失败后，`jobs.ts` 记下 `chainFailed`（`{group, own}`）调 `ctx.fallbackRoute`。`fallbackRoute` 顺序：自己链里下一个类型（kind=chain）→ 默认链第一个没失败的类型（kind=default；已经在默认路线上时 kind=chain）→ 同账号默认模型（kind=accountDefault，只做一次）。从自己的路线改走默认路线后传 `afterDefault`，之后只剩默认链里的下一个类型。没配备选的路线行为与旧版完全一致（没有 `chainInfo` 时 jobs 不传 `failed`）。
 - 持久化：job 的 `persistedRoute` 记实际选中的那一步（单步路线）。需要原链时用 agent 名在当前配置里查（`nextChainGroup`：自己的链里有该 group 就用自己的链，否则用默认链），不把链写进 jobs.json。
 - 路线固定：新会话在 `jobs.ts` 的 `start()` 接到委派时即解析并固定路线（存入 `gen.initialRouted`），立即发 `cosyee_delegate_route` 事件、写 `job.runRoute` 并落盘；排队等名额期间修改子代理设置不影响已派出的委派，`loop()` 直接使用固定路线（运行中换账号 / 回退 / 后端上报实际模型时仍正常更新）。前端委派卡片（`resolveDelegateRoute` / `runParams` / `inferRunSource` / `isSubSourceSubscription` / `SubagentList`）一律不读当前子代理设置兜底，未收到路线且无模型/用量时显示中性图标占位。
-- 并发上限（`limiter.ts` / `jobs.ts`）：本地委派按**单个账号**全局计数（`account:<family>:<accountId>`，不再按工作区或代理类型区分）；上限存在 `PersistedState.accountMaxRuns`（key `${family}:${id}`，整数 1..64，缺省 `DEFAULT_DELEGATE_MAX_RUNS = 12`，设回 12 删键），由 `POST /api/account-max-runs` 写入并经 `DelegateCtx.maxRuns(family, accountId)` 读取。新会话拿名额时按 `accountCandidates` 顺序（`pinAccount` 存在时只认该账号）逐个 `tryAcquire`，第一个有空位的账号即采用并同步更新 `gen.initialRouted` / `job.runRoute` 及路线事件；同类型全部满额时经 `WorkspaceLimiter.acquireAny` 排队等该 group 内任一候选账号腾出名额（FIFO 公平、可取消、调大上限经 `updateLimit` 立即放行）。续接（已有 `sessionId`）只等原账号 `rec.accountId`；运行中换号（`switchAccount` / 跨类型回退）通过 `transferSlot` 立即归还旧账号名额并以 `forceAcquire` 计入新账号，避免换号阻塞死锁。远端机器（`remote:<machine>`）仍按目标机器单独计数、沿用默认上限 12。
+- 名额与账号占用分开归还：`jobs.ts` 的 `runGen` 通过 `requestSlot` 走同一套本地和远端排队流程，拿到名额后同步登记，在 `try` 中激活本地账号占用。停止或强制暂停后 `releaseAfterGrace` 只代还并发名额；这一代后端退出时 `finally` 才归还原占用和未移交的目标占用。远端不占本地账号。
+- 并发上限（`limiter.ts` / `routing.ts`）：本地委派按**单个账号**全局计数（`account:<family>:<accountId>`，不再按工作区或代理类型区分）；上限存在 `PersistedState.accountMaxRuns`（key `${family}:${id}`，整数 1..64，缺省 `DEFAULT_DELEGATE_MAX_RUNS = 12`，设回 12 删键），由 `POST /api/account-max-runs` 写入并经 `DelegateCtx.maxRuns(family, accountId)` 读取。新会话拿名额时按 `accountCandidates` 顺序（`pinAccount` 存在时只认该账号）逐个 `tryAcquire`，第一个有空位的账号即采用并同步更新 `gen.initialRouted` / `job.runRoute` 及路线事件；同类型全部满额时经 `WorkspaceLimiter.acquireAny` 排队等该 group 内任一候选账号腾出名额（FIFO 公平、可取消、调大上限经 `updateLimit` 立即放行）。续接（已有 `sessionId`）只等原账号 `rec.accountId`；运行中换号（`switchAccount` / 跨类型回退）通过 `transferSlot` 先以 `forceAcquire` 计入新账号，再立即归还旧账号名额，避免换号阻塞死锁。远端机器（`remote:<machine>`）仍按目标机器单独计数、沿用默认上限 12。
 
 ## 新建委派指定账号
 
