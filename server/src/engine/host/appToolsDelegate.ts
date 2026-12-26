@@ -1,7 +1,7 @@
 import { DEFAULT_SUBAGENTS, DEFAULT_DELEGATE_MAX_RUNS, isAccountFamily, type SessionConfig } from '@cosyee/shared';
 import type { RunnerInit } from '../../claude/runnerTypes.js';
 import { resolveAgent } from '../../delegate/agents.js';
-import type { DelegateCtx } from '../../delegate/jobs.js';
+import type { DelegateCtx } from '../../delegate/jobTypes.js';
 import { delegateAvailability, fallbackRoute, nextChainGroup, resolveRoute, routeDefaults, type RouteDeps } from '../../delegate/routes.js';
 import { routeUnavailableReason, unavailableDelegateBackend } from '../kit/routeReason.js';
 import { agentScope } from './appResources.js';

@@ -6,7 +6,8 @@ import path from 'node:path';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import type { DelegateNotification } from '@cosyee/shared';
 import type { DelegateBackend } from './backend.js';
-import { type DelegateCtx, DelegateJobs } from './jobs.js';
+import { DelegateJobs } from './jobs.js';
+import type { DelegateCtx } from './jobTypes.js';
 import { WorkspaceLimiter } from './limiter.js';
 import { type DelegateIdRecord, DelegateRecorder, type PersistedJobs } from './recordFixture.js';
 

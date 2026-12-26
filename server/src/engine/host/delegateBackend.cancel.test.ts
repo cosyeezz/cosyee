@@ -13,7 +13,8 @@ import { abortCodexDelegate, createCodexDriver } from '../adapters/codex/driver.
 import { testDriverStart } from '../testing/specFixture.js';
 import { createPiAdapter } from '../adapters/pi/index.js';
 import { spawnHost } from '../runtime/process.js';
-import { type DelegateCtx, DelegateJobs } from '../../delegate/jobs.js';
+import { DelegateJobs } from '../../delegate/jobs.js';
+import type { DelegateCtx } from '../../delegate/jobTypes.js';
 import { WorkspaceLimiter } from '../../delegate/limiter.js';
 import type { RouteDeps } from '../../delegate/routes.js';
 import { SqliteSchedulerPersist } from '../../scheduler/db.js';

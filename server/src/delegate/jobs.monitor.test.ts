@@ -10,14 +10,8 @@ import type { ProcessInfo } from '../cli/process.js';
 import { Monitor, type MonitorSignal } from '../evolve/monitor.js';
 import type { BackendResult, BackendRunOptions, DelegateBackend } from './backend.js';
 import type { GitRunner } from './context.js';
-import {
-  type DelegateCtx,
-  DelegateJobs,
-  type DelegateJobResultInfo,
-  type DelegateJobsOptions,
-  type DelegateLongRunInfo,
-  type DelegateProgressNotice,
-} from './jobs.js';
+import { DelegateJobs, type DelegateJobResultInfo, type DelegateJobsOptions, type DelegateProgressNotice } from './jobs.js';
+import type { DelegateCtx, DelegateLongRunInfo } from './jobTypes.js';
 import { WorkspaceLimiter } from './limiter.js';
 
 const noGit: GitRunner = async () => {

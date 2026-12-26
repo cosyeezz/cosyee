@@ -6,7 +6,8 @@ import path from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import type { DelegateAccountGroup, DelegateBackendId, DelegateNotification } from '@cosyee/shared';
 import type { BackendResult, BackendRunOptions, DelegateBackend } from './delegate/backend.js';
-import { DelegateJobs, type DelegateCtx, type DelegateRouteChoice } from './delegate/jobs.js';
+import { DelegateJobs } from './delegate/jobs.js';
+import type { DelegateCtx, DelegateRouteChoice } from './delegate/jobTypes.js';
 import type { DelegateIdRecord } from './delegate/record.js';
 import type { Json } from './transcript.js';
 

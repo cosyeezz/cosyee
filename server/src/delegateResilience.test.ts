@@ -9,7 +9,8 @@ import { BackendError, type BackendResult, type BackendRunOptions, type Delegate
 import { isErrorReply } from './delegate/replyCheck.js';
 import { SETUP_NEEDS } from '@cosyee/shared';
 import { classifyFailure, parseRateLimitReset } from './delegate/failure.js';
-import { type DelegateCtx, DelegateJobs, type DelegateJobsOptions } from './delegate/jobs.js';
+import { DelegateJobs, type DelegateJobsOptions } from './delegate/jobs.js';
+import type { DelegateCtx } from './delegate/jobTypes.js';
 import type { MigrateOptions, MigrateResult } from './delegate/migrate/index.js';
 import { QuotaMemory } from './delegate/quota.js';
 import { DelegateRecorder, type DelegateIdRecord } from './delegate/recordFixture.js';
