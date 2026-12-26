@@ -11,7 +11,9 @@
  */
 import type { ChildProcess } from 'node:child_process';
 import type { Duplex } from 'node:stream';
+import type { SessionSpec } from './spec.js';
 import type {
+  AccountPlace,
   AccountRef,
   CapabilityDecl,
   CapabilityOps,
@@ -50,6 +52,7 @@ import type {
   QuotaWindow,
   ReplyResult,
   ResourcePolicy,
+  Route,
   SendResult,
   SessionKind,
   ToolCategory,
@@ -185,8 +188,8 @@ export interface EngineSession {
   unqueue(messageId: string): Promise<boolean>;
   /** 把已排队的一条提前：中断当前回合后立刻执行 */
   sendNow(messageId: string): Promise<SendResult>;
-  /** 指定 turnId 时只中断那一回合，已结束返回 false */
-  interrupt(o?: { turnId?: string }): Promise<boolean>;
+  /** 指定 turnId 时只中断那一回合，已结束返回 false；fastCancel 仅对支持急停的引擎生效 */
+  interrupt(o?: { turnId?: string; fastCancel?: boolean }): Promise<boolean>;
   configure(patch: ConfigureSession): Promise<ConfigureResult>;
   reply(requestId: string, reply: EngineReply): Promise<ReplyResult>;
   /** 读历史不启动进程 */
@@ -197,6 +200,8 @@ export interface EngineSession {
   processInfo?(): EngineProcessInfo | null;
   /** 仅用于无父会话号的会话在定时任务续用时更新任务号；持久化失败时可用 fallback 兜底本次启动。 */
   syncParent?(parent: SessionParent, fallback?: SessionParent): Promise<boolean>;
+  /** 分支续接时显式覆写本次启动的父会话来源，不改持久归属；返回释放函数。 */
+  overrideLaunchParent?(parentSessionId: string): () => void;
   /** 可选能力；未声明抛 UNSUPPORTED */
   invoke<C extends keyof CapabilityOps, O extends keyof CapabilityOps[C]>(
     cap: C,
@@ -204,7 +209,7 @@ export interface EngineSession {
     payload: CapabilityOps[C][O] extends { in: infer I } ? I : never,
   ): Promise<CapabilityOps[C][O] extends { out: infer R } ? R : never>;
   /** 结束进程，会话仍可接着聊；drain 等当前回合做完 */
-  close(o?: { drain?: boolean }): Promise<void>;
+  close(o?: { drain?: boolean; fastCancel?: boolean }): Promise<void>;
   /** 关闭并删除会话记录和引擎的原生历史 */
   remove(): Promise<void>;
 }
@@ -263,6 +268,9 @@ export interface AdoptedSession {
   effort?: string;
   title?: string;
   createdAt?: number;
+  unattended?: boolean;
+  ephemeral?: boolean;
+  resources?: ResourcePolicy;
 }
 
 /** history 为 native 的引擎实现：只读宿主机文件，不启动 CLI */
@@ -287,7 +295,7 @@ export interface EngineAdapter {
   readonly history: 'native' | 'runtime';
   accounts(): Promise<EngineAccountInfo[]>;
   /** 没传账号时的默认规则，与改造前一致；没有可用账号返回 null */
-  defaultAccount(o: { cwd?: string; kind?: SessionKind }): Promise<string | null>;
+  defaultAccount(o: { cwd?: string; preferDelegate?: boolean }): Promise<string | null>;
   watchAccounts?(cb: () => void): () => void;
   site(accountId: string, where: 'host' | 'sandbox'): Promise<AccountSite>;
   /** 沙箱里按项目追加的挂载，如 Claude 历史目录别名 */
@@ -410,11 +418,10 @@ export interface DriverStart {
   /** 最终文本，已按位置渲染；新开、续接、重启都要重新传给引擎 */
   systemPrompt: string;
   resources: ResolvedResources;
-  kind: SessionKind;
+  /** 会话属性；必填，驱动和适配器只读它。 */
+  spec: SessionSpec;
   /** 委派的发起会话与任务，供子进程身份使用 */
   parent?: { sessionId?: string; taskId?: string };
-  unattended: boolean;
-  ephemeral: boolean;
   /** 有值为续接 */
   native?: NativeSessionRef;
 }
@@ -471,7 +478,7 @@ export interface DriverSession {
   steer?(message: DriverMessage): Promise<void>;
   /** 撤回已插话但还没被读到的消息 */
   retract?(messageId: string): Promise<boolean>;
-  interrupt(): Promise<void>;
+  interrupt(o?: { fastCancel?: boolean }): Promise<void>;
   configure(patch: DriverPatch): Promise<Partial<Record<ConfigField, ConfigFieldResult>>>;
   reply(requestId: string, reply: EngineReply): Promise<ReplyResult>;
   inventory(): Promise<DriverInventory>;
@@ -487,7 +494,7 @@ export interface DriverSession {
   plan?(on: boolean): Promise<void>;
   stopBackground?(taskId: string): Promise<boolean>;
   /** 等进程真正退出才 resolve：同一原生会话同一时刻只能有一个写入者 */
-  close(o?: { drain?: boolean }): Promise<void>;
+  close(o?: { drain?: boolean; fastCancel?: boolean }): Promise<void>;
 }
 
 export interface EngineDriver {
@@ -562,6 +569,8 @@ export interface ResourceRequest {
   policy?: ResourcePolicy;
   systemPrompt?: string;
   kind: SessionKind;
+  /** 会话属性；必填，资源层只读它。 */
+  spec: SessionSpec;
   /** 权限模式：资源层按它（例如 plan）裁剪工具 */
   permissionMode?: PermissionMode;
   unattended: boolean;
@@ -598,14 +607,7 @@ export interface PathMap {
   toHost(guestPath: string): string | null;
 }
 
-export type AccountPlace = 'host' | 'vm';
-
-/** 账号现在的运行位置和出口。unset 表示还没选网络，不能当成直连 */
-export type Route =
-  | { place: 'host' }
-  | { place: 'vm'; via: 'direct' }
-  | { place: 'vm'; via: 'node'; nodeId: string }
-  | { place: 'vm'; via: 'unset' };
+export type { AccountPlace, Route };
 
 /** 查询位置的唯一入口。只读账号表和网络配置，不启动虚拟机 */
 export interface RouteResolver {

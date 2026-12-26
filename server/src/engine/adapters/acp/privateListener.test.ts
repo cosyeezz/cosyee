@@ -5,15 +5,21 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { expect, it, onTestFinished, vi } from 'vitest';
 import type { DriverContext, DriverStart } from '../../contract.js';
+import { testDriverStart } from '../../testing/specFixture.js';
 import { ToolBridge } from './resources.js';
 import { StdioRelay } from './stdio.js';
 import { PrivateListener } from './privateListener.js';
+
+const fixtureStart = (home: string, resources: Partial<DriverStart['resources']>) => testDriverStart('pi', {
+  sessionId: 'fixture', cwd: home, account: { accountId: 'a', home, env: {} }, systemPrompt: '',
+  resources: { revision: '1', tools: {}, mcp: [], skills: [], cosyeeTools: [], ...resources },
+});
 
 const windows = it.runIf(process.platform === 'win32');
 
 windows('StdioRelay bypasses the default Node DACL and rejects a duplicate name', async () => {
   const ctx = { platform: 'win32' } as DriverContext;
-  const start = { sessionId: 'fixture', resources: { tools: {}, cosyeeTools: [], mcp: [] } } as unknown as DriverStart;
+  const start = fixtureStart('.', { tools: {}, cosyeeTools: [], mcp: [] });
   const relay = new StdioRelay(ctx, '.', start, 'pi',
     { name: 'fixture', transport: 'stdio', command: 'never-executed' }, () => start.resources.tools);
   const old = vi.spyOn(Server.prototype, 'listen').mockImplementation(() => {
@@ -43,7 +49,7 @@ windows('invalid namespace fails closed without a fallback', async () => {
 });
 
 const bridge = () => {
-  const start = { sessionId: 'fixture', resources: { tools: {}, cosyeeTools: [], mcp: [] } } as unknown as DriverStart;
+  const start = fixtureStart('.', { tools: {}, cosyeeTools: [], mcp: [] });
   return new ToolBridge({ platform: process.platform } as DriverContext, start, () => {}, '.', 'pi');
 };
 
@@ -96,15 +102,10 @@ it('桌面打包版 execPath 为 Cosyee.exe 时，ToolBridge.mcp 与 StdioRelay 
   if ('Path' in process.env) process.env.Path = binDir;
 
   const ctx = { platform: process.platform } as DriverContext;
-  const start = {
-    sessionId: 'fixture',
-    account: { accountId: 'a', home: root, env: {} },
-    resources: {
-      tools: {},
-      cosyeeTools: [{ name: 'demo_tool', description: 'demo', inputSchema: { type: 'object' } }],
-      mcp: [{ name: 'ext', transport: 'stdio', command: 'never-executed' }],
-    },
-  } as unknown as DriverStart;
+  const start = fixtureStart(root, {
+    cosyeeTools: [{ name: 'demo_tool', description: 'demo', category: 'other', inputSchema: { type: 'object' } }],
+    mcp: [{ name: 'ext', transport: 'stdio', command: 'never-executed' }],
+  });
   const tools = new ToolBridge(ctx, start, () => {}, root, 'codebuddy');
   try {
     const servers = await tools.mcp(root);

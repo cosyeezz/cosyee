@@ -7,6 +7,7 @@ import { createCodexDriver } from '../adapters/codex/driver.js';
 import { fakeAdapter } from './fake-adapter.js';
 import { RuntimePlacement } from './placement.js';
 import { StartAttempt } from './startAttempt.js';
+import { testSessionSpec } from '../testing/specFixture.js';
 
 function worker(pid: number, signal?: AbortSignal) {
   const stdin = new PassThrough(), stdout = new PassThrough();
@@ -77,7 +78,8 @@ it('宿主 Codex 的 B 提交后取消首租户 A，B 仍能完成一轮，共�
   const { ctx, account, workers } = await host();
   const driver = createCodexDriver({ ...ctx, cli: { command: 'fake', version: '0.175.0' } });
   const spec: DriverStart = {
-    cwd: process.cwd(), account, kind: 'delegate', sessionId: 'a', systemPrompt: '', unattended: false, ephemeral: false,
+    cwd: process.cwd(), account, sessionId: 'a', systemPrompt: '',
+    spec: testSessionSpec('codex', 'delegate', { sessionId: 'a', unattended: false }),
     resources: { revision: '1', skills: [], mcp: [], tools: {}, cosyeeTools: [] },
   };
   const a = new StartAttempt(), b = new StartAttempt();

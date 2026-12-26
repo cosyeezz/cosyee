@@ -1,0 +1,161 @@
+import {
+  ACCOUNT_KIND_ENGINE,
+  familyOfKind,
+  type AccountActionName,
+  type AccountActionPayloadMap,
+  type AccountCapabilities,
+  type AccountFamily,
+  type AccountPlace,
+  type AccountTestResult,
+  type CliModel,
+  type RawQuotaResult,
+} from '@cosyee/shared';
+import { fault } from '../../engine/contract.js';
+import { kirocliHomeRoot } from '../../paths.js';
+import { isolatedAccountsRoot } from '../isolated.js';
+import {
+  resolveSupportedPlaces,
+  type AccountAdapter,
+  type AdapterInspection,
+  type AdapterLoginContext,
+  type AdapterLoginHandle,
+} from '../types.js';
+
+export interface KiroAdapterDeps {
+  rootDir?: (place: AccountPlace) => string;
+  inspectDir: (dir: string, place: AccountPlace, accountId?: string) => Promise<AdapterInspection>;
+  beginLogin: (ctx: AdapterLoginContext) => Promise<AdapterLoginHandle>;
+  remove: (accountId: string) => Promise<void> | void;
+  setActive: (accountId: string | null) => Promise<void> | void;
+  setLabel: (accountId: string, label: string) => Promise<void> | void;
+  test: (accountId: string, opts?: { signal?: AbortSignal }) => Promise<AccountTestResult>;
+  fetchRawQuota: (accountId: string, opts: { refresh?: boolean; signal?: AbortSignal }) => Promise<RawQuotaResult>;
+  models: (accountId: string, opts?: { fresh?: boolean }) => Promise<CliModel[]>;
+  serviceStatus: (accountId: string) => Promise<unknown> | unknown;
+  serviceStart: (accountId: string) => Promise<unknown> | unknown;
+  serviceStop: (accountId: string) => Promise<unknown> | unknown;
+}
+
+export function createKiroAdapter(deps: KiroAdapterDeps): AccountAdapter {
+  const kind = 'kiro' as const;
+  const family: AccountFamily = familyOfKind(kind);
+  const isolatedType = ACCOUNT_KIND_ENGINE[kind];
+
+  return {
+    kind,
+    family,
+    capabilities(hostOnlyEngines): AccountCapabilities {
+      const { places, vmUnavailableReason } = resolveSupportedPlaces(kind, hostOnlyEngines);
+      return {
+        kind,
+        family,
+        places,
+        ...(vmUnavailableReason ? { vmUnavailableReason } : {}),
+        canMoveLocalDefault: false,
+        loginMethods: [
+          {
+            id: 'google',
+            label: 'Google 登录',
+            places,
+            fields: [
+              { name: 'label', label: '备注名', type: 'text', required: false },
+            ],
+          },
+          {
+            id: 'github',
+            label: 'GitHub 登录',
+            places,
+            fields: [
+              { name: 'label', label: '备注名', type: 'text', required: false },
+            ],
+          },
+          {
+            id: 'builderId',
+            label: 'AWS Builder ID',
+            places,
+            fields: [
+              { name: 'region', label: '区域', type: 'text', required: false },
+              { name: 'label', label: '备注名', type: 'text', required: false },
+            ],
+          },
+          {
+            id: 'idc',
+            label: 'AWS IAM Identity Center',
+            places,
+            fields: [
+              { name: 'startUrl', label: 'Start URL', type: 'url', required: true },
+              { name: 'region', label: '区域', type: 'text', required: false },
+              { name: 'label', label: '备注名', type: 'text', required: false },
+            ],
+          },
+          {
+            id: 'kiroIde',
+            label: '导入 Kiro IDE 本机登录',
+            places: ['host'],
+            fields: [
+              { name: 'label', label: '备注名', type: 'text', required: false },
+            ],
+          },
+          {
+            id: 'kiroCli',
+            label: '导入 Kiro CLI 本机登录',
+            places: ['host'],
+            fields: [
+              { name: 'label', label: '备注名', type: 'text', required: false },
+            ],
+          },
+          {
+            id: 'apiKey',
+            label: 'API Key',
+            places: ['host'],
+            needsApiKey: true,
+            fields: [
+              { name: 'apiKey', label: 'API Key', type: 'secret', required: true },
+              { name: 'label', label: '备注名', type: 'text', required: false },
+            ],
+          },
+        ],
+        needsAuthCode: false,
+        supportsQuota: true,
+        supportsRelogin: true,
+        supportsTest: true,
+        supportsModels: true,
+        actions: [
+          { name: 'service-status', label: '查看代理服务状态' },
+          { name: 'service-start', label: '启动代理服务' },
+          { name: 'service-stop', label: '停止代理服务' },
+        ],
+      };
+    },
+    rootDir(place) {
+      if (deps.rootDir) return deps.rootDir(place);
+      return place === 'vm' ? isolatedAccountsRoot(isolatedType) : kirocliHomeRoot();
+    },
+    defaultAccountDir() {
+      throw fault('UNSUPPORTED', 'Kiro 账号不支持本机默认账号目录');
+    },
+    ownsRecord(record) {
+      return record.family === family && record.api?.kind === 'kiro';
+    },
+    inspectDir: deps.inspectDir,
+    beginLogin: deps.beginLogin,
+    remove: deps.remove,
+    setActive: deps.setActive,
+    setLabel: deps.setLabel,
+    test: deps.test,
+    fetchRawQuota: deps.fetchRawQuota,
+    models: deps.models,
+    async runAction<A extends AccountActionName>(accountId: string, action: A, _payload: AccountActionPayloadMap[A]) {
+      if (action === 'service-status') {
+        return deps.serviceStatus(accountId);
+      }
+      if (action === 'service-start') {
+        return deps.serviceStart(accountId);
+      }
+      if (action === 'service-stop') {
+        return deps.serviceStop(accountId);
+      }
+      throw new Error(`Kiro 账号不支持动作: ${action}`);
+    },
+  };
+}

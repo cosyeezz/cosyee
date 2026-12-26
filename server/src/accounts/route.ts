@@ -1,10 +1,11 @@
-import { DIRECT_NAMESPACE_ID, type AccountRef } from '@cosyee/shared';
+import { DIRECT_NAMESPACE_ID, type AccountPlace, type AccountRef, type Route } from '@cosyee/shared';
 import {
-  EngineFault, fault, type AccountPlace, type EgressBindings, type Route, type RouteResolver,
+  EngineFault, fault, type EgressBindings, type RouteResolver,
 } from '../engine/contract.js';
 import type { Configuration } from '../egress/store.js';
 
-export type { AccountPlace, Route, RouteResolver } from '../engine/contract.js';
+export type { AccountPlace, Route } from '@cosyee/shared';
+export type { RouteResolver } from '../engine/contract.js';
 
 /** 暂不支持在虚拟机里运行的引擎名单；名单切换生效在 7b，此处仅供新位置解析器使用 */
 export const ROUTE_HOST_ONLY_ENGINES: ReadonlySet<string> = new Set(['codex', 'pi', 'dsh', 'codebuddy']);

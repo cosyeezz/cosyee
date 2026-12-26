@@ -13,6 +13,7 @@ import {
   type DriverProcess, type GuestInstall, type HostServices, type SandboxHandle, type VmHost,
 } from '../engine/contract.ts';
 import { connectSandbox } from '../engine/runtime/sandbox.ts';
+import { testSessionSpec } from '../engine/testing/specFixture.ts';
 import { createLink, webSocketOverDuplex } from '../engine/transport/index.ts';
 import { withSandboxIO } from './client.ts';
 import { createSandboxHost } from './sandbox.ts';
@@ -350,8 +351,8 @@ describe.runIf(enabled)('真实 WSL2 专用发行版集成（H 组）', () => {
       const events: unknown[] = [];
       const session = await client.driver.start({
         sessionId: 'fake-session', account: { accountId: 'account-a', home: '/home/self', env: {} },
-        cwd: '/home/self', systemPrompt: '', resources: {} as never, kind: 'chat' as never,
-        unattended: false, ephemeral: false,
+        cwd: '/home/self', systemPrompt: '', resources: {} as never,
+        spec: testSessionSpec('claude', 'chat', { sessionId: 'fake-session' }),
       }, event => events.push(event));
       expect(session.native).toEqual({ kind: 'uuid', id: 'fake-native-fake-session' });
       const prompt = await session.prompt({ turnId: 'turn-1', messages: [] }) as unknown as Record<string, unknown>;

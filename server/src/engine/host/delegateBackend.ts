@@ -6,7 +6,6 @@
 // 并经 processFor 提供给 DelegateJobs 做残留子进程检测（不含旧进程池的 browserCaller）。
 import { randomUUID } from 'node:crypto';
 import { abortCodexDelegate } from '../adapters/codex/driver.js';
-import { piCancelClose } from '../adapters/pi/cancelClose.js';
 import { raceAbort, trackCleanup } from '../runtime/cancellation.js';
 import { withOpenSignal } from '../runtime/openSignal.js';
 import { AsyncLocalStorage } from 'node:async_hooks';
@@ -35,7 +34,6 @@ import {
   setupIssueOf,
 } from '@cosyee/shared';
 import { delegateLaunch, type DelegateLaunch } from '../adapters/claude/delegate.js';
-import { withDelegateSource } from '../delegateSource.js';
 import { withDirectScope, withoutDirectScope } from './directScope.js';
 import {
   type ClaudeBackendOptions,
@@ -1078,7 +1076,7 @@ export class GenericDelegateBackend implements DelegateBackend {
   migrate(o: MigrateOptions): Promise<MigrateResult> {
     // 换号会用新账号拉起进程，Claude 须带上委派身份和账号占用。
     return this.withDirect(() => this.id === 'claude' ? delegateLaunch.run(this.claudeScope(o, o.toAccountId), () => this.migrateSession(o))
-      : withDelegateSource(o, () => this.migrateSession(o)));
+      : this.migrateSession(o));
   }
 
   private async migrateSession(o: MigrateOptions): Promise<MigrateResult> {
@@ -1086,6 +1084,7 @@ export class GenericDelegateBackend implements DelegateBackend {
     if (this.busy.has(sessionId)) return { ok: false, reason: '委派会话正在执行' };
     this.busy.set(sessionId, fromAccountId);
     let session: EngineSession | undefined;
+    let releaseSource: (() => void) | undefined;
     try {
       const generation = this.requireAvailable();
       await this.closing.get(sessionId);
@@ -1096,6 +1095,7 @@ export class GenericDelegateBackend implements DelegateBackend {
         return { ok: false, reason: '委派会话绑定已变化' };
       }
       session = binding.session;
+      if (o.parentSessionId) releaseSource = session.overrideLaunchParent?.(o.parentSessionId);
       this.requireAvailable(generation);
       const scope = this.id === 'claude' ? delegateLaunch.getStore() : undefined;
       if (scope) scope.model = info.model;
@@ -1104,6 +1104,7 @@ export class GenericDelegateBackend implements DelegateBackend {
     } catch (error) {
       return { ok: false, reason: errorMessageOf(error) };
     } finally {
+      releaseSource?.();
       await session?.close().catch(() => {});
       this.busy.delete(sessionId);
     }
@@ -1156,7 +1157,7 @@ export class GenericDelegateBackend implements DelegateBackend {
    */
   async compact(o: BackendCompactOptions): Promise<BackendCompactResult> {
     return this.withDirect(async () => {
-      if (this.id !== 'claude') return withDelegateSource(o, () => this.compactSession(o));
+      if (this.id !== 'claude') return this.compactSession(o);
       const scope = this.claudeScope(o, o.accountId);
       const result = await delegateLaunch.run(scope, () => this.compactSession(o));
       if (!result.ok) result.detail = (scope.error ?? result.detail ?? '压缩失败') + (scope.diagnostic ?? '');
@@ -1173,6 +1174,7 @@ export class GenericDelegateBackend implements DelegateBackend {
     if (this.busy.has(o.sessionId)) return { ok: false, detail: '会话正在执行中，无法压缩' };
 
     let binding: Awaited<ReturnType<typeof resumeSession>> | undefined;
+    let releaseSource: (() => void) | undefined;
     let timer: ReturnType<typeof setTimeout> | undefined;
     let timedOut = false;
     let stopped = false;
@@ -1204,6 +1206,7 @@ export class GenericDelegateBackend implements DelegateBackend {
       }
       this.requireAvailable(generation);
       const { session, info } = binding;
+      if (o.parentSessionId) releaseSource = session.overrideLaunchParent?.(o.parentSessionId);
       const sid = info.sessionId;
       const aid = info.account.accountId;
       if (info.cwd !== o.cwd) return { ok: false, detail: '委派续接目录不一致' };
@@ -1331,6 +1334,7 @@ export class GenericDelegateBackend implements DelegateBackend {
     } finally {
       clearTimeout(timer);
       o.signal.removeEventListener('abort', onOuterAbort);
+      releaseSource?.();
       try {
         if (binding) {
           // 取消或超时时驱动可能仍卡在 compact，不能让串行队列里的关闭拖住返回。
@@ -1435,7 +1439,7 @@ export class GenericDelegateBackend implements DelegateBackend {
 
   async run(o: BackendRunOptions): Promise<BackendResult> {
     return this.withDirect(async () => {
-      if (this.id !== 'claude') return withDelegateSource(o, () => this.runSession(o));
+      if (this.id !== 'claude') return this.runSession(o);
       if (o.signal.aborted) throw new BackendError('已取消');
       const id = o.accountId ?? o.routeAccountId ?? o.account?.id ?? this.defaultAccountId() ?? 'default';
       const scope = this.claudeScope(o, id);
@@ -1470,18 +1474,18 @@ export class GenericDelegateBackend implements DelegateBackend {
     const ac = new AbortController();
     let timeout: BackendError | undefined;
     let watchdog: ReturnType<typeof runWatchdog> | undefined;
-    const cancelling = <T>(fn: () => T) => this.id === 'pi' && activeId && stopped && !timeout
-      ? piCancelClose.run(activeId, fn) : fn();
+    const fastCancel = () => this.id === 'pi' && Boolean(activeId) && stopped && !timeout;
     const onAbort = () => {
       stopped = true;
       watchdog?.dispose();
       if (this.id === 'codex' && !timeout) {
         abortCodexDelegate((session as { live?: unknown } | undefined)?.live);
       }
-      cancelling(() => ac.abort());
+      ac.abort();
     };
     o.signal.addEventListener('abort', onAbort, { once: true });
     let session: EngineSession | undefined;
+    let releaseSource: (() => void) | undefined;
     let info: EngineSessionInfo | undefined;
     let activeId: string | undefined;
     const nextReadOnly = !!(o.readOnly || o.agentReadOnly);
@@ -1519,6 +1523,7 @@ export class GenericDelegateBackend implements DelegateBackend {
         this.requireAvailable(generation);
         const binding = await opening(this.resume({ ...o, sessionId: o.sessionId }));
         session = binding.session;
+        if (o.parentSessionId) releaseSource = session.overrideLaunchParent?.(o.parentSessionId);
         info = binding.info;
         this.requireAvailable(generation);
         if (info.cwd !== o.cwd) {
@@ -1666,6 +1671,7 @@ export class GenericDelegateBackend implements DelegateBackend {
           mode: 'queue',
         }, {
           signal: ac.signal,
+          fastCancel,
           onSendState: (state) => { sendState = state; },
           onStopEvidence: (evidence) => {
             stopEvidence = evidence;
@@ -1705,6 +1711,7 @@ export class GenericDelegateBackend implements DelegateBackend {
     } finally {
       watchdog?.dispose();
       o.signal.removeEventListener('abort', onAbort);
+      releaseSource?.();
       if (activeId) {
         if (session && this.active.get(activeId) === session) this.active.delete(activeId);
         this.activeRuns.delete(activeId);
@@ -1716,7 +1723,10 @@ export class GenericDelegateBackend implements DelegateBackend {
             if (finalProc) this.recordProcess(activeId, finalProc);
           }
           // 还原算在关闭过程里：下一次续接等它写完，旧标记不会盖掉新任务的。
-          const closing = Promise.allSettled([restoring, cancelling(() => session!.close())]).then(() => {});
+          const closing = Promise.allSettled([
+            restoring,
+            session!.close(fastCancel() ? { fastCancel: true } : undefined),
+          ]).then(() => {});
           if (timeout || stopped) {
             // Codex 未确认 turn/start 时 close 排在 RPC 后。仅主动取消的原句柄在停服时加速关闭。
             this.trackClosing(activeId ?? session.sessionId, closing,

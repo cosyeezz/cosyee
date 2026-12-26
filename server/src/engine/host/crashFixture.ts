@@ -591,7 +591,7 @@ export function crashFixture(
             const driver: EngineDriver = {
               ...rawDriver,
               start: async (spec, emit) => {
-                const kind = spec.kind === 'delegate' ? 'delegate' : 'session';
+                const kind = spec.parent ? 'delegate' : 'session';
                 const lease = await vmLifecycle.acquire({ kind, id: `fake-driver:${ref.accountId}:${++fakeUseSeq}` }, { start: true });
                 let released = false;
                 const releaseLease = () => {

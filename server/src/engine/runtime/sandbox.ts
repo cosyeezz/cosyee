@@ -5,7 +5,6 @@ import {
   type GuestInstall, type HostServices, type Link, type NamespaceNetwork, type PathMap, type SandboxHost,
   type VmUseKind, type VmUseLease, type VmUseTracker,
 } from '../contract.js';
-import { launchParent } from '../delegateSource.js';
 import { currentStartSignal, StartAttempt } from './startAttempt.js';
 
 // SandboxHandle 只公开 Link。H 组可注入自己的方法映射，避免把传输层或驱动包引入运行时。
@@ -120,12 +119,9 @@ export async function connectSandbox(
     async start(spec, emit) {
       if (disposed) throw fault('SESSION_CLOSED', '沙箱驱动已释放');
       if (link.state !== 'open') throw fault('TRANSPORT_LOST', '沙箱连接中断');
-      // 异步上下文不跨 Link，只给本次 RPC 的启动副本带上来源。
-      const parent = launchParent(spec);
-      if (parent !== spec.parent) spec = { ...spec, parent };
       checkStartData(spec);
       const id = randomUUID();
-      const useKind: VmUseKind = parent ? 'delegate' : 'session';
+      const useKind: VmUseKind = spec.parent ? 'delegate' : 'session';
       const lease = vmUse
         ? await vmUse.acquire({ kind: useKind, id: `${useKind}:${id}` }, { start: true, signal: currentStartSignal() })
         : undefined;
@@ -156,7 +152,7 @@ export async function connectSandbox(
           });
           return {
             native, prompt: (turn) => send('prompt', turn), steer: (message) => send('steer', message),
-            retract: (messageId) => send('retract', messageId), interrupt: () => send('interrupt'),
+            retract: (messageId) => send('retract', messageId), interrupt: (o) => send('interrupt', o),
             configure: (patch) => send('configure', patch), reply: (requestId, reply) => send('reply', requestId, reply),
             inventory: () => send('inventory'), context: () => send('context'), rewind: (to) => send('rewind', to),
             fork: (at) => send('fork', at), compact: (o) => send('compact', o), plan: (on) => send('plan', on),

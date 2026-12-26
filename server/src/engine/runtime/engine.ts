@@ -5,6 +5,7 @@ import {
   EngineFault, fault, type DriverAccount, type EngineDriver, type DriverInventory, type DriverProbe, type Engine, type EngineAdapter,
   type ResourceRequest, type ResourceScope,
 } from '../contract.js';
+import { buildSessionSpec } from '../spec.js';
 import { accountReady } from './ready.js';
 import { accountKey, asFault, resolveResources, supported } from './common.js';
 import { withAccount } from './gate.js';
@@ -124,7 +125,7 @@ export class LocalEngine implements Engine {
     try { return structuredClone(await this.adapter.accounts()); } catch (e) { throw asFault(e); }
   }
 
-  async account(explicit?: AccountRef, o: Pick<OpenSession, 'kind' | 'cwd'> | { cwd?: string } = {}) {
+  async account(explicit?: AccountRef, o: { cwd?: string; preferDelegate?: boolean } = {}) {
     this.check();
     const id = explicit ? explicit.accountId : await this.adapter.defaultAccount(o);
     const { placement } = this.registry;
@@ -190,10 +191,31 @@ export class LocalEngine implements Engine {
     });
   }
 
-  request(o: Omit<OpenSession, 'parent'> & { account: AccountRef }): ResourceRequest {
-    return { type: this.type, accountId: o.account.accountId, cwd: o.cwd, sessionId: o.sessionId,
+  specFor(o: Omit<OpenSession, 'parent' | 'account'> & { account?: AccountRef; parent?: OpenSession['parent'] }) {
+    return buildSessionSpec({
+      engine: this.type,
+      mode: o.kind ?? 'chat',
+      sessionId: o.sessionId,
+      cwd: o.cwd,
+      account: o.account ?? { type: this.type, machine: this.machine, accountId: '' },
+      model: o.model,
+      effort: o.effort,
+      unattended: o.unattended,
+      ephemeral: o.ephemeral,
+      toolPolicy: o.resources?.tools,
+      readOnly: o.resources?.readOnly,
+      tuning: o.resources?.tuning,
+      parent: o.parent,
+    });
+  }
+
+  request(o: Omit<OpenSession, 'parent'> & { account: AccountRef; parent?: OpenSession['parent'] }): ResourceRequest {
+    const spec = this.specFor(o);
+    return {
+      type: this.type, accountId: o.account.accountId, cwd: o.cwd, sessionId: o.sessionId,
       kind: o.kind ?? 'chat', policy: o.resources, systemPrompt: o.systemPrompt,
-      ephemeral: !!o.ephemeral, unattended: !!o.unattended };
+      ephemeral: spec.persistence === 'ephemeral', unattended: !spec.policy.interactive, spec,
+    };
   }
 
   private async scope(scope: ResourceScope, inventory = false) {
@@ -238,7 +260,8 @@ export class LocalEngine implements Engine {
       if (signal?.aborted) throw cancelled();
       this.check();
       if (!o?.cwd?.trim() || o.sessionId === '') throw fault('INVALID_ARGUMENT', '缺少工作目录或会话 ID');
-      const account = await this.account(o.account, { cwd: o.cwd, kind: o.kind ?? 'chat' });
+      const initialSpec = this.specFor(o);
+      const account = await this.account(o.account, { cwd: o.cwd, preferDelegate: initialSpec.launch.defaultAccount === 'delegate' });
       return withAccount(this.registry.gate, account, '登记会话', async () => {
         const { driver, account: site, paths } = await this.launch(account, () => this.registry.placement.driver(account));
         const probe = await driver.probe();
@@ -248,10 +271,10 @@ export class LocalEngine implements Engine {
         }
         this.disabled = probe.disabled;
         if (this.registry.placement.resolve(account).mode === 'host') this.registry.options.onProbe?.(this.type, probe);
-        // Claude 一次性任务沿用旧调用方指定的完整模型名，菜单不完整时由 CLI 校验。
+        // 别名校验模式沿用旧调用方指定的完整模型名，菜单不完整时由 CLI 校验。
         // 已指定模型的强度在运行器中按账号菜单选择，实际启动时适配器再次校验。
         let modelId: string;
-        if (this.type === 'claude' && o.kind === 'oneshot' && o.ephemeral && o.unattended && o.model?.trim()) {
+        if (initialSpec.launch.modelCheck === 'alias' && initialSpec.persistence === 'ephemeral' && !initialSpec.policy.interactive && o.model?.trim()) {
           modelId = o.model;
         } else {
           const models = await sharedModels(this.registry, driver, site, signal);
@@ -265,7 +288,11 @@ export class LocalEngine implements Engine {
         const { mounts } = await resolveResources(this.registry.resources, { ...request, paths });
         if (signal?.aborted) throw cancelled();
         this.registry.placement.check(account);
-        return this.registry.add(this, { ...o, account, model: modelId }, {
+        return this.registry.add(this, {
+          ...o, account, model: modelId,
+          unattended: !initialSpec.policy.interactive,
+          ephemeral: initialSpec.persistence === 'ephemeral',
+        }, {
           paths: paths && [{ host: o.cwd, guest: paths.toGuest(o.cwd) },
             ...mounts.map(({ host, guest }) => ({ host, guest }))],
         });

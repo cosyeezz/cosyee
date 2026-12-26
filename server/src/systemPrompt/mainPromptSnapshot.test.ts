@@ -13,6 +13,7 @@ import { encodeCwd } from '../paths.js';
 import { assetDir } from '../skillAssets.js';
 import { joinPromptSegments } from './assemble.js';
 import { composeMainPrompt } from './runtime.js';
+import { testResourceRequest } from '../engine/testing/specFixture.js';
 
 const ENGINES = ['claude', 'codex', 'codebuddy', 'agy', 'pi', 'dsh', 'kirocli'] as const;
 
@@ -174,7 +175,7 @@ describe('七引擎 × 五场景真实启动提示词现状快照', () => {
             flagSettings: () => ({ skillOverrides }),
           } as unknown as RunnerInit,
         });
-        const request: ResourceRequest = {
+        const request: ResourceRequest = testResourceRequest({
           type: engine as ResourceRequest['type'],
           accountId: 'acc-1',
           sessionId: 'snap-session',
@@ -183,7 +184,7 @@ describe('七引擎 × 五场景真实启动提示词现状快照', () => {
           ephemeral: false,
           unattended: scenario.unattended ?? false,
           permissionMode: scenario.permissionMode,
-        };
+        });
         const resolved = await tools.resources.resolve(request);
         expect(normalize(resolved.systemPrompt ?? '')).toMatchSnapshot();
         // 基线 ba6ef0f9d 生产路径未接入 tools.json 覆盖；此处按新行为断言覆盖后的工具说明进入实际清单。

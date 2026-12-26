@@ -4,6 +4,7 @@ import { setImmediate as tick } from 'node:timers/promises';
 import { afterEach, expect, it, onTestFinished, vi } from 'vitest';
 import { codexNativeSubagentArgs, versionLess } from '../../../delegate/codexProtocol.js';
 import { fault, type DriverContext, type DriverEvent, type DriverProcess, type DriverStart } from '../../contract.js';
+import { testDriverStart, type LegacyDriverStartInput } from '../../testing/specFixture.js';
 import { StartAttempt, trackStartSpawn } from '../../runtime/startAttempt.js';
 import { Bridge } from './common/resources.js';
 import { Slots, waitFor, type Json, type Waiter } from './common/rpc.js';
@@ -71,20 +72,21 @@ function fixture(...held: string[]) {
     }),
   };
   const account = { accountId: 'a', home: cwd, env: {} };
-  const spec: DriverStart = {
+  const base: LegacyDriverStartInput = {
     cwd, sessionId: 'session', systemPrompt: '', account, kind: 'delegate', unattended: false, ephemeral: false,
     resources: { revision: '1', skills: [], mcp: [], tools: {}, cosyeeTools: [] },
   };
+  const spec: DriverStart = testDriverStart('codex', base);
   const driver = createCodexDriver(ctx);
   const pool = new CodexPool(ctx);
-  const start = (sessionId: string, overrides?: Partial<DriverStart>,
+  const start = (sessionId: string, overrides?: Partial<LegacyDriverStartInput>,
     options: { timeoutMs?: number; onNative?: () => void; commit?: () => void } = {}) => {
     const attempt = new StartAttempt();
     const events: DriverEvent[] = [];
     let inner!: ReturnType<typeof observe>;
     const result = attempt.run(emit => {
       // 假 CLI 按发起会话号给线程起名；委派没有父会话时不传这个变量，线程会重名。
-      const opening = driver.start({ ...spec, sessionId, parent: { sessionId }, ...overrides }, emit);
+      const opening = driver.start(testDriverStart('codex', { ...base, sessionId, parent: { sessionId }, ...overrides }), emit);
       inner = observe(opening);
       return opening;
     }, event => {

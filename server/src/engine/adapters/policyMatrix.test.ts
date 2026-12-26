@@ -1373,8 +1373,8 @@ describe('七引擎权限对照矩阵', () => {
         const defRes = await resolveWithHost(workRoot, 'agy', session);
         const bridgeProbes = probesFromCosyeeTools(defRes.resources.cosyeeTools);
         const allProbes = [...AGY_NATIVE_PROBES, ...bridgeProbes];
-        const defTools = agyAgentTools(makeSpec(workRoot, session, { unattended: session === 'delegate', resources: defRes.resources }));
-        const defBridge = new Bridge('agy', makeContext(workRoot), makeSpec(workRoot, session, { unattended: session === 'delegate', resources: defRes.resources }), () => {});
+        const defTools = agyAgentTools(makeSpec(workRoot, session, { engine: 'agy', unattended: session === 'delegate', resources: defRes.resources }));
+        const defBridge = new Bridge('agy', makeContext(workRoot), makeSpec(workRoot, session, { engine: 'agy', unattended: session === 'delegate', resources: defRes.resources }), () => {});
         expect(defBridge.permits('AskUserQuestion')).toBe(false);
         compareAndCollectDiffs(observedDiffs, 'agy', 'default', session, basePolicyFor(session), allProbes, t =>
           t.bridge ? defBridge.permits(t.bridgeName!) : defTools.includes(t.id),
@@ -1384,8 +1384,8 @@ describe('七引擎权限对照矩阵', () => {
         // readOnly
         const roEditAllowed = await assertEditBridgeReadOnly('agy', session);
         const roRes = await resolveWithHost(workRoot, 'agy', session, { readOnly: true });
-        const roTools = agyAgentTools(makeSpec(workRoot, session, { unattended: session === 'delegate', resources: roRes.resources }));
-        const roBridge = new Bridge('agy', makeContext(workRoot), makeSpec(workRoot, session, { unattended: session === 'delegate', resources: roRes.resources }), () => {});
+        const roTools = agyAgentTools(makeSpec(workRoot, session, { engine: 'agy', unattended: session === 'delegate', resources: roRes.resources }));
+        const roBridge = new Bridge('agy', makeContext(workRoot), makeSpec(workRoot, session, { engine: 'agy', unattended: session === 'delegate', resources: roRes.resources }), () => {});
         expect(roBridge.permits(session === 'chat' ? 'vault_search' : 'tool_result_search')).toBe(true);
         compareAndCollectDiffs(
           observedDiffs,
@@ -1401,8 +1401,8 @@ describe('七引擎权限对照矩阵', () => {
 
         // unattended
         const unattRes = await resolveWithHost(workRoot, 'agy', session, { unattended: true });
-        const unattTools = agyAgentTools(makeSpec(workRoot, session, { unattended: true, resources: unattRes.resources }));
-        const unattBridge = new Bridge('agy', makeContext(workRoot), makeSpec(workRoot, session, { unattended: true, resources: unattRes.resources }), () => {});
+        const unattTools = agyAgentTools(makeSpec(workRoot, session, { engine: 'agy', unattended: true, resources: unattRes.resources }));
+        const unattBridge = new Bridge('agy', makeContext(workRoot), makeSpec(workRoot, session, { engine: 'agy', unattended: true, resources: unattRes.resources }), () => {});
         expect(unattTools).not.toContain('ask_question');
         expect(unattBridge.permits('ExitPlanMode')).toBe(false);
         expect(unattBridge.permits('confirm_intent')).toBe(false);
@@ -1420,8 +1420,8 @@ describe('七引擎权限对照矩阵', () => {
         // locked（走生产 resolveWithHost）
         const lockPolicy: ToolPolicy = { disable: ['read_file', 'run_command', 'Skill', 'mcp__cosyee__delegate'] };
         const lockRes = await resolveWithHost(workRoot, 'agy', session, { tools: lockPolicy });
-        const lockTools = agyAgentTools(makeSpec(workRoot, session, { unattended: session === 'delegate', resources: lockRes.resources }));
-        const lockBridge = new Bridge('agy', makeContext(workRoot), makeSpec(workRoot, session, { unattended: session === 'delegate', resources: lockRes.resources }), () => {});
+        const lockTools = agyAgentTools(makeSpec(workRoot, session, { engine: 'agy', unattended: session === 'delegate', resources: lockRes.resources }));
+        const lockBridge = new Bridge('agy', makeContext(workRoot), makeSpec(workRoot, session, { engine: 'agy', unattended: session === 'delegate', resources: lockRes.resources }), () => {});
         expect(lockTools).toContain('read_file');
         expect(lockTools).toContain('run_command');
         if (session === 'chat') {
@@ -1436,8 +1436,8 @@ describe('七引擎权限对照矩阵', () => {
         // only（走生产 resolveWithHost）
         const onlyPolicy: ToolPolicy = { only: ['read_file'] };
         const onlyRes = await resolveWithHost(workRoot, 'agy', session, { tools: onlyPolicy });
-        const onlyTools = agyAgentTools(makeSpec(workRoot, session, { unattended: session === 'delegate', resources: onlyRes.resources }));
-        const onlyBridge = new Bridge('agy', makeContext(workRoot), makeSpec(workRoot, session, { unattended: session === 'delegate', resources: onlyRes.resources }), () => {});
+        const onlyTools = agyAgentTools(makeSpec(workRoot, session, { engine: 'agy', unattended: session === 'delegate', resources: onlyRes.resources }));
+        const onlyBridge = new Bridge('agy', makeContext(workRoot), makeSpec(workRoot, session, { engine: 'agy', unattended: session === 'delegate', resources: onlyRes.resources }), () => {});
         expect(onlyTools).toEqual(['read_file']);
         expect(await rejectsUnsupported(() =>
           agyMcpServers(makeContext(workRoot), { mcp: [SAMPLE_STDIO_MCP], tools: { only: ['mcp__stdioext__ping'] } }),
@@ -1451,8 +1451,8 @@ describe('七引擎权限对照矩阵', () => {
         const disTarget = session === 'chat' ? 'mcp__cosyee__vault_save' : 'mcp__cosyee__tool_result_search';
         const disPolicy: ToolPolicy = { disable: [disTarget] };
         const disRes = await resolveWithHost(workRoot, 'agy', session, { tools: disPolicy });
-        const disTools = agyAgentTools(makeSpec(workRoot, session, { unattended: session === 'delegate', resources: disRes.resources }));
-        const disBridge = new Bridge('agy', makeContext(workRoot), makeSpec(workRoot, session, { unattended: session === 'delegate', resources: disRes.resources }), () => {});
+        const disTools = agyAgentTools(makeSpec(workRoot, session, { engine: 'agy', unattended: session === 'delegate', resources: disRes.resources }));
+        const disBridge = new Bridge('agy', makeContext(workRoot), makeSpec(workRoot, session, { engine: 'agy', unattended: session === 'delegate', resources: disRes.resources }), () => {});
         if (session === 'chat') {
           expect(disBridge.permits('vault_save')).toBe(false);
           expect(disBridge.permits('vault_search')).toBe(true);
@@ -1490,7 +1490,7 @@ describe('七引擎权限对照矩阵', () => {
         deny: ['run_command'],
       });
       const tunedAgent = agyAgentForSpec(
-        makeSpec(workRoot, 'delegate', { unattended: true, resources: tuneRes.resources }),
+        makeSpec(workRoot, 'delegate', { engine: 'agy', unattended: true, resources: tuneRes.resources }),
       );
       expect(tunedAgent.tools).toContain('update_steps');
       expect(tunedAgent.tools).toContain('run_command');
@@ -1513,7 +1513,7 @@ describe('七引擎权限对照矩阵', () => {
         for (const session of SESSIONS) {
           // plan: 走真实 AgySession.plan(true/false) + 开轮后测 session/request_permission
           const defRes = await resolveWithHost(workRoot, 'agy', session);
-          const s = await driver.start(makeSpec(workRoot, session, { resources: defRes.resources }), () => {});
+          const s = await driver.start(makeSpec(workRoot, session, { engine: 'agy', resources: defRes.resources }), () => {});
           const req = (name: string, rawInput: Record<string, unknown>) =>
             (s as unknown as { request(m: string, p: Record<string, unknown>): Promise<Record<string, unknown>> })
               .request('session/request_permission', { toolCall: { name, rawInput }, options: permOpts });
@@ -1553,10 +1553,10 @@ describe('七引擎权限对照矩阵', () => {
           // textOnly: 开轮后测 ephemeral=true 拒绝，并用同条件普通会话（ephemeral=false）开轮放行作对照
           const allProbes = [...AGY_NATIVE_PROBES, ...probesFromCosyeeTools(defRes.resources.cosyeeTools)];
           const txtRes = await resolveWithHost(workRoot, 'agy', session, { ephemeral: true });
-          const txtTools = agyAgentTools(makeSpec(workRoot, session, { ephemeral: true, unattended: session === 'delegate', resources: txtRes.resources }));
-          const txtBridge = new Bridge('agy', makeContext(workRoot), makeSpec(workRoot, session, { ephemeral: true, unattended: session === 'delegate', resources: txtRes.resources }), () => {});
-          const txtSess = await driver.start(makeSpec(workRoot, session, { ephemeral: true, unattended: session === 'delegate', resources: txtRes.resources }), () => {});
-          const ctrlSess = await driver.start(makeSpec(workRoot, session, { ephemeral: false, unattended: session === 'delegate', resources: defRes.resources }), () => {});
+          const txtTools = agyAgentTools(makeSpec(workRoot, session, { engine: 'agy', ephemeral: true, unattended: session === 'delegate', resources: txtRes.resources }));
+          const txtBridge = new Bridge('agy', makeContext(workRoot), makeSpec(workRoot, session, { engine: 'agy', ephemeral: true, unattended: session === 'delegate', resources: txtRes.resources }), () => {});
+          const txtSess = await driver.start(makeSpec(workRoot, session, { engine: 'agy', ephemeral: true, unattended: session === 'delegate', resources: txtRes.resources }), () => {});
+          const ctrlSess = await driver.start(makeSpec(workRoot, session, { engine: 'agy', ephemeral: false, unattended: session === 'delegate', resources: defRes.resources }), () => {});
           try {
             await txtSess.prompt(codexPrompt(`agy-txt-${session}`));
             await ctrlSess.prompt(codexPrompt(`agy-ctrl-${session}`));

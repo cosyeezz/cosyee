@@ -192,6 +192,7 @@ export async function configure(s: Session, patch: ConfigureSession): Promise<Co
     r.title = prevSnapshot.title;
     r.resources = prevSnapshot.resources;
     r.revision = prevSnapshot.revision;
+    s.refreshSpec?.();
     s.tools = prevSnapshot.tools;
     s.restart = s.live && Object.keys(changes).length > 0 ? true : prevSnapshot.restart;
     // 权限和模型分两次退，模型退不回去不能连累权限收回；模型退回后由驱动重发旧模型的窗口。
@@ -226,6 +227,7 @@ export async function configure(s: Session, patch: ConfigureSession): Promise<Co
           });
           r.resources = applyResourceFlags(r.resources, revert);
           r.revision = nextRevision;
+          s.refreshSpec?.();
         } catch (revertError) {
           s.registry.options?.log?.('warn', `配置重启失败后回滚保存失败: ${asFault(revertError).message}`);
         }
@@ -233,6 +235,7 @@ export async function configure(s: Session, patch: ConfigureSession): Promise<Co
       throw error;
     }
   }
+  s.refreshSpec?.();
   s.stream.publish('settings', { revision, model: r.model, effort: r.effort ?? null });
   s.changed();
   return { revision, fields };

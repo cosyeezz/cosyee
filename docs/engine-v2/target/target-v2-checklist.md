@@ -20,7 +20,7 @@
 | A3 | L2 | Session | 汇总各领域服务的状态，对外提供统一视图；Session 长期保留，与 CLI 不是一一对应 | 部分实现 | sessions.ts:477；session/store.ts:128；server.ts:413,417 | `session/index.ts` 尚未建立；生产由 `sessions.ts` 读转录、`session/store.ts` 管绑定/配置/来源，各领域状态尚未收敛为统一 Session 视图。 |
 | A4 | L2 | 会话协调器 Coordinator | 由 Manager 收敛而来，负责生命周期、安全点、压缩、交接、恢复 | 部分实现 | claude/manager.ts:820；engine/host/mainEngine.ts:124；engine/runtime/session.ts:80 | 已有 Manager、MainEngine、Runtime Session 分别承担生命周期、安全点、压缩与交接；缺单一独立协调器收口。 |
 | A5 | L2 | 信箱 Mailbox | 统一调度消息，安全点期间暂存，之后释放 | 部分实现 | engine/runtime/heldQueue.ts:52；engine/host/mainEngine.ts:280,339-340；collab/mailbox.ts:8 | 已有安全点暂存/释放（`HeldQueue`）和跨机信箱；缺全链路统一的本地+跨机信箱调度层。 |
-| A6 | L3 | 主子委派 | 主子会话结构相同，委派关系记在 SQLite，底层 Agent 不感知主子身份 | 部分实现 | delegate/phase3-jobs.ts:48；engine/adapters/agy/driver.ts:121；delegate/store.ts:100-144 | 已持久化，Phase3Jobs 未接生产；Claude、Agy 仍感知委派身份。 |
+| A6 | L3 | 主子委派 | 主子会话结构相同，委派关系记在 SQLite，底层 Agent 不感知主子身份 | 部分实现 | delegate/phase3-jobs.ts:48；engine/spec.ts；delegate/store.ts:100-144 | 委派关系已持久化，运行层、资源层、用量账本与七引擎适配器已改由单一映射函数 `buildSessionSpec` 生成的 `SessionSpec` 驱动，底层驱动不再按 `kind` 感知主子身份（仅 `claude/history.ts` 保留旧持久化目录回退）；`Phase3Jobs` 未接生产。 |
 | A7 | L3 | 会话纪要 | 由所属服务维护；压缩、交接、重启恢复都复用它，不另存副本 | 按图实现 | notes/store.ts:31；engine/host/decisions.ts:86-93 | 纪要由所属服务保存，压缩后重读；整理能力差异见 B5。 |
 | A8 | L3 | 提示词 | 独立服务 | 部分实现 | systemPrompt/assemble.ts:13；claude/promptStore.ts:1 | 提示词装配与存储分开，未统一版本表。 |
 | A9 | L3 | 能力 | 独立服务 | 按图实现 | capabilities/service.ts:31 | 独立能力服务。 |

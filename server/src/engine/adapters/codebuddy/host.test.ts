@@ -45,7 +45,7 @@ it('停用账号不能启动，默认账号可用，未接登录时不声明登�
   const engine = createCodeBuddyAdapter(host);
   await expect(engine.site('c', 'host')).rejects.toMatchObject({ code: 'ACCOUNT_UNAVAILABLE' });
   expect((await engine.site('a', 'host')).home).toBe(dir);
-  expect(await engine.defaultAccount({ kind: 'delegate' })).toBe('a');
+  expect(await engine.defaultAccount({ preferDelegate: true })).toBe('a');
   expect(engine.capabilities.some(c => c.id === 'login')).toBe(false);
   expect(engine.capabilities.some(c => c.id === 'quota')).toBe(true);
 });

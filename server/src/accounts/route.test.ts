@@ -1,11 +1,10 @@
 import { describe, expect, it } from 'vitest';
-import { DIRECT_NAMESPACE_ID, type AccountRef } from '@cosyee/shared';
+import { DIRECT_NAMESPACE_ID, type AccountPlace, type AccountRef } from '@cosyee/shared';
 import { EngineFault, fault } from '../engine/contract.js';
 import {
   createRouteResolver,
   nodeIdFromTopologyConfig,
   ROUTE_HOST_ONLY_ENGINES,
-  type AccountPlace,
 } from './route.js';
 
 const ref = (type: string, accountId: string): AccountRef => ({ machine: 'local', type, accountId });

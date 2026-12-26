@@ -4,6 +4,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { AccountRef, EngineVmStatus } from '@cosyee/shared';
 import { fault, type DriverEvent, type EngineAdapter, type GuestInstall, type HostServices, type VmHost } from '../engine/contract.js';
 import { connectSandbox } from '../engine/runtime/sandbox.js';
+import { testSessionSpec } from '../engine/testing/specFixture.js';
 import { RuntimePlacement } from '../engine/runtime/placement.js';
 import { runAccountTest } from '../engine/host/oneshotRunner.js';
 import { VmBrowserManager } from '../browser/vm/manager.js';
@@ -116,7 +117,7 @@ describe('VmLifecycle 7 类占用与防漏放', () => {
     const s1 = await driver.start({
       sessionId: 's1', account: { accountId: 'acc-1', home: '/h', env: {} }, cwd: '/w',
       resources: { revision: '1', tools: { only: [] }, skills: [], mcp: [], cosyeeTools: [] },
-      systemPrompt: '', kind: 'oneshot', ephemeral: false, unattended: false,
+      systemPrompt: '', spec: testSessionSpec('claude', 'oneshot'),
     }, e => events1.push(e));
     expect(lc.activeUses()).toBe(1);
     pair.b.emit('driver.event', { id: starts[0].id, event: { kind: 'exit', data: { reason: 'closed' } } });
@@ -127,7 +128,7 @@ describe('VmLifecycle 7 类占用与防漏放', () => {
     const s2 = await driver.start({
       sessionId: 's2', account: { accountId: 'acc-1', home: '/h', env: {} }, cwd: '/w',
       resources: { revision: '1', tools: { only: [] }, skills: [], mcp: [], cosyeeTools: [] },
-      systemPrompt: '', kind: 'delegate', parent: { sessionId: 's1' }, ephemeral: false, unattended: false,
+      systemPrompt: '', parent: { sessionId: 's1' }, spec: testSessionSpec('claude', 'delegate'),
     }, () => {});
     expect(lc.activeUses()).toBe(1);
     pair.b.emit('driver.event', { id: starts[1].id, event: { kind: 'exit', data: { reason: 'crashed' } } });
@@ -139,7 +140,7 @@ describe('VmLifecycle 7 类占用与防漏放', () => {
     await expect(driver.start({
       sessionId: 's3', account: { accountId: 'acc-1', home: '/h', env: {} }, cwd: '/w',
       resources: { revision: '1', tools: { only: [] }, skills: [], mcp: [], cosyeeTools: [] },
-      systemPrompt: '', kind: 'oneshot', ephemeral: false, unattended: false,
+      systemPrompt: '', spec: testSessionSpec('claude', 'oneshot'),
     }, () => {})).rejects.toThrow(/启动失败/);
     expect(lc.activeUses()).toBe(0);
     failStart = false;
@@ -148,7 +149,7 @@ describe('VmLifecycle 7 类占用与防漏放', () => {
     const s4 = await driver.start({
       sessionId: 's4', account: { accountId: 'acc-1', home: '/h', env: {} }, cwd: '/w',
       resources: { revision: '1', tools: { only: [] }, skills: [], mcp: [], cosyeeTools: [] },
-      systemPrompt: '', kind: 'oneshot', ephemeral: true, unattended: false,
+      systemPrompt: '', spec: testSessionSpec('claude', 'oneshot', { ephemeral: true }),
     }, () => {});
     expect(lc.activeUses()).toBe(1);
     await s4.close();
@@ -158,7 +159,7 @@ describe('VmLifecycle 7 类占用与防漏放', () => {
     await driver.start({
       sessionId: 's5', account: { accountId: 'acc-1', home: '/h', env: {} }, cwd: '/w',
       resources: { revision: '1', tools: { only: [] }, skills: [], mcp: [], cosyeeTools: [] },
-      systemPrompt: '', kind: 'oneshot', ephemeral: false, unattended: false,
+      systemPrompt: '', spec: testSessionSpec('claude', 'oneshot'),
     }, () => {});
     expect(lc.activeUses()).toBe(1);
     fake.set({ kind: 'wsl2', state: 'stopped', version: '1' });

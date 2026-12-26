@@ -15,6 +15,7 @@ import { fault, type EngineAdapter } from '../contract.js';
 import { bindLocalDelegates, holdLocalDelegates } from './bindLocalDelegates.js';
 import { GenericDelegateBackend } from './delegateBackend.js';
 import type { DelegateBackend } from '../../delegate/backend.js';
+import { testResourceRequest } from '../testing/specFixture.js';
 function fixture() {
   const dir = mkdtempSync(join(tmpdir(),'cosyee-placement-'));
   const gate = new RuntimeGate();
@@ -90,17 +91,17 @@ it.each(['codex','pi'])('isolates %s delegate resources on host and VM',async ty
     const r = { type, paths, accountId:'worker', sessionId:'child', kind:'delegate' as const,
       cwd:tmpdir(), systemPrompt:'worker only', unattended:true, ephemeral:false,
       policy:{tools:{only:['Read'],disable:['Write']}} };
-    const result = await resources.resolve(r);
+    const result = await resources.resolve(testResourceRequest(r));
     expect(result.systemPrompt).toBe('worker only');
     expect(result.resources.tools).toMatchObject(r.policy.tools);
     expect(result.resources.cosyeeTools).toEqual([]);
     expect(result.resources.skills).toEqual([]);
     expect(result.resources.mcp).toEqual([]);
     expect(result.mounts).toEqual([]);
-    await expect(resources.resolve({...r,unattended:false})).rejects.toMatchObject({code:'UNSUPPORTED'});
-    await expect(resources.resolve({...r,policy:{mcp:{add:[{name:'extra',transport:'stdio',command:'untrusted'}]}}}))
+    await expect(resources.resolve(testResourceRequest({...r,unattended:false}))).rejects.toMatchObject({code:'UNSUPPORTED'});
+    await expect(resources.resolve(testResourceRequest({...r,policy:{mcp:{add:[{name:'extra',transport:'stdio',command:'untrusted'}]}}})))
       .rejects.toMatchObject({code:'UNSUPPORTED'});
-    await expect(resources.resolve({...r,kind:'chat'})).rejects.toMatchObject({code:'SESSION_CLOSED'});
+    await expect(resources.resolve(testResourceRequest({...r,kind:'chat'}))).rejects.toMatchObject({code:'SESSION_CLOSED'});
   }
 });
 
