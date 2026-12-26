@@ -332,7 +332,7 @@ export class TopologyService {
         (staged && !this.loginTargets.permitsCommit(ref, write.permit))) throw conflict();
     if (!p.moves.length) return;
     try {
-      await this.publishPlan(p);
+      await this.publishPlan(p, true);
     } catch (err) {
       if (err instanceof EngineFault && err.code === 'CONFLICT') throw conflict();
       throw fault('INTERNAL', '网络出口保存失败');
@@ -541,7 +541,8 @@ export class TopologyService {
     return this.view();
   }
 
-  private async publishPlan(p: Entry) {
+  /** idle：没有经用户确认的改动，取得独占时账号必须空闲，不能停掉刚进入的会话。 */
+  private async publishPlan(p: Entry, idle = false) {
     if (this.closed || this.applying || this.config.version + 1 !== p.next.version) throw fault('CONFLICT', '拓扑已变化，请重新预览');
     check(!p.impact.blocked, '当前变更无法应用');
     this.applying = true;
@@ -565,8 +566,12 @@ export class TopologyService {
           await this.network.switch(p.spaces, publish);
         };
         // 固定顺序嵌套，最后一个账号也排空后才允许改变绑定。
-        const lock = (i: number): Promise<void> => i === refs.length ? apply() :
-          this.o.gate.exclusive(refs[i], '网络出口变更', () => lock(i + 1));
+        const lock = async (i: number): Promise<void> => {
+          if (i === refs.length) return apply();
+          // 与 exclusive 设屏障之间不能有 await，否则又会漏进新的使用者。
+          if (idle && this.o.gate.holders(refs[i]).length) throw fault('CONFLICT', '账号正在使用');
+          return this.o.gate.exclusive(refs[i], '网络出口变更', () => lock(i + 1));
+        };
         await lock(0);
       });
     } finally {
