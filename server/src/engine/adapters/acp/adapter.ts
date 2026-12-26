@@ -1,6 +1,7 @@
 import { access } from 'node:fs/promises';
 import path from 'node:path';
-import { REQUIRED_CAPS, type AccountRef, type CapabilityId, type EngineAccountInfo, type OptionalCap, type QuotaWindow } from '@cosyee/shared';
+import { ADAPTER_DECLARATIONS } from '../declarations.js';
+import { ENGINE_LABELS, REQUIRED_CAPS, type AccountRef, type CapabilityId, type EngineAccountInfo, type QuotaWindow } from '@cosyee/shared';
 import { fault, type AccountSite, type AdoptedSession, type DriverProcess, type EngineAdapter, type GuestInstall } from '../../contract.js';
 import { accountReady } from '../../runtime/ready.js';
 import { isTesting } from '../../runtime/diagnostic.js';
@@ -51,10 +52,12 @@ export function unsetIdentity() {
   return Object.keys(process.env).filter(k => identity.test(k));
 }
 
-export function adapter(type: Family, label: string, optional: OptionalCap[], o: AdapterOptions,
+export function adapter(type: Family, o: AdapterOptions,
   makeSite: (account: Account, sandbox: boolean) => AccountSite,
   driver: (ctx: Parameters<EngineAdapter['createDriver']>[0], cli?: Cli) => ReturnType<EngineAdapter['createDriver']>,
   call?: (op: string, account: AccountRef) => Promise<unknown>): EngineAdapter {
+  const label = ENGINE_LABELS[type];
+  const { optional } = ADAPTER_DECLARATIONS[type];
   const ref = (accountId: string) => ({ machine: o.machine, type, accountId });
   const login = o.login;
   const hasLogin = typeof login === 'function';

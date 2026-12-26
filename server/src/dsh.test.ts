@@ -26,7 +26,7 @@ import { DshAccounts, platformBrowserUrl } from './accounts/dsh.js';
 import { Manager } from './claude/manager.js';
 import { compareDshVersion, DshCli, isDshVersion } from './delegate/dshCli.js';
 import { dshNodeError, dshNodeProbeStats, nodeVersionOk, parseNodeVersion, readDshVersion, resetDshNodeCache, resolveDshInfo, resolveDshNode, resolveDshNodeDetailed } from './delegate/dsh.js';
-import { DELEGATE_AUTO_COMPACT_TOKENS, DELEGATE_NATIVE_COMPACT_RATIO } from './delegate/compact.js';
+import { DELEGATE_AUTO_COMPACT_TOKENS, DELEGATE_NATIVE_COMPACT_RATIO } from './engine/shared/compact.js';
 import {
   DSH_COMPACT_HEADROOM,
   DSH_COMPACT_RETAIN_RATIO,

@@ -21,7 +21,7 @@ import {
   stopPool,
 } from '../cli/manager.js';
 import { type CodexInfo, resolveCodexInfo } from './codex.js';
-import { parseCodexVersion } from './codexProtocol.js';
+import { parseCodexVersion } from '../engine/adapters/codex/protocol.js';
 
 /** npm 官方 latest tag（稳定版） */
 export const CODEX_NPM_LATEST_URL = 'https://registry.npmjs.org/@openai/codex/latest';

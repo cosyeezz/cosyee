@@ -2,6 +2,7 @@
 // 这里只做纯计算：给定配置与后端集合，算出候选账号顺序、某个类型实际走哪条路线、委派整体能不能生效。
 import {
   backendForGroup,
+  DELEGATE_LABELS,
   type DelegateAccountGroup,
   type DelegateBackendId,
   type DelegateModelList,
@@ -16,27 +17,8 @@ import type { BackendDefaults, DelegateBackend } from './backend.js';
 import { splitModelId } from './models.js';
 import { delegateQuota, type QuotaBlock, type QuotaRouteRef } from './quota.js';
 
-const LABEL: Record<string, string> = {
-  claude: 'Claude',
-  agy: 'Antigravity',
-  codex: 'Codex',
-  codebuddy: 'CodeBuddy',
-  dsh: 'DeepSeek',
-  pi: 'Pi',
-  kirocli: 'Kiro CLI',
-};
-
-const GROUP_LABEL: Record<DelegateAccountGroup, string> = {
-  claude: 'Claude',
-  api: 'API',
-  kiro: 'Kiro',
-  agy: 'Antigravity',
-  codex: 'Codex',
-  codebuddy: 'CodeBuddy',
-  dsh: 'DeepSeek',
-  pi: 'Pi',
-  kirocli: 'Kiro CLI',
-};
+const LABEL: Record<string, string> = DELEGATE_LABELS;
+const GROUP_LABEL: Record<DelegateAccountGroup, string> = { ...DELEGATE_LABELS, api: 'API', kiro: 'Kiro' };
 
 export interface RouteDeps {
   backendFor(id: string): DelegateBackend | null;

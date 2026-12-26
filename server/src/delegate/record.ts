@@ -5,6 +5,8 @@ import fs from 'node:fs';
 import path from 'node:path';
 import {
   type CachePoint,
+  type MainEngineId,
+  USAGE_ENGINE_IDS,
   COSYEE_USAGE_SUBTYPE,
   DELEGATE_COMPACT_SUBTYPE,
   DELEGATE_ROUTE_SUBTYPE,
@@ -146,7 +148,7 @@ export interface DelegateIndexEntry {
   wasForeground?: boolean;
 }
 
-export type DelegateUsageSource = 'claude' | 'codex' | 'agy' | 'codebuddy' | 'dsh' | 'pi' | 'kirocli';
+export type DelegateUsageSource = MainEngineId;
 
 export interface DelegateUsageRecord {
   /** 委派任务 conversationId；没有持久化任务元信息时回退为 toolUseId */
@@ -161,7 +163,7 @@ export interface DelegateUsageRecord {
   points: CachePoint[];
 }
 
-const DELEGATE_SOURCES = new Set<DelegateUsageSource>(['claude', 'codex', 'agy', 'codebuddy', 'dsh', 'pi', 'kirocli']);
+const DELEGATE_SOURCES = new Set<DelegateUsageSource>(USAGE_ENGINE_IDS);
 
 function asDelegateSource(v: unknown): DelegateUsageSource | undefined {
   return typeof v === 'string' && DELEGATE_SOURCES.has(v as DelegateUsageSource) ? (v as DelegateUsageSource) : undefined;

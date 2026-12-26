@@ -140,7 +140,7 @@
   | `limboQuietMs: number` | 20 秒。无 awaited/已投递续轮/注入时的 limbo 计时。若后台委派仍活跃会重新挂计时。`server/src/claude/runner.ts:156-163,3137-3161` |
   | `limboBusyMs: number` | 15 分钟。还有 awaited、排队续轮或注入时使用。`server/src/claude/runner.ts:156-163,3137-3161` |
   | `limboGraceMs: number` | 500 毫秒。可结束 limbo 后留出续轮抵达时间，账号排空至少 5 秒。`server/src/claude/runner.ts:156-163,2967-2990` |
-  | `requestTimeoutMs: number` | 30 秒。传给 `ControlTracker`，单个 `request` 可覆盖。`server/src/claude/runner.ts:156-163,630-630,1821-1825`，`server/src/claude/control.ts:27-42` |
+  | `requestTimeoutMs: number` | 30 秒。传给 `ControlTracker`，单个 `request` 可覆盖。`server/src/claude/runner.ts:156-163,630-630,1821-1825`，`server/src/engine/adapters/claude/control.ts:27-42` |
   
   ## 3. Runner 的全部公开成员及 Manager 调用点
   
@@ -265,7 +265,7 @@
   
   | 项目 | 已确认的边界与仍缺的证据 |
   |---|---|
-  | Claude CLI 版本兼容性 | 仓库确认了送出的 flags、control 名与响应解析。未验证各安装版本对 `cancel_async_message`、`interrupt.send_now`、`rewind_conversation`、Ultracode、MCP 及 `skillOverrides` 的实机支持、原子性和失败码。需后续在授权的隔离环境做协议测试。`server/src/claude/control.ts:27-70`，`server/src/claude/runner.ts:1762-1825,2625-2691` |
+  | Claude CLI 版本兼容性 | 仓库确认了送出的 flags、control 名与响应解析。未验证各安装版本对 `cancel_async_message`、`interrupt.send_now`、`rewind_conversation`、Ultracode、MCP 及 `skillOverrides` 的实机支持、原子性和失败码。需后续在授权的隔离环境做协议测试。`server/src/engine/adapters/claude/control.ts:27-70`，`server/src/claude/runner.ts:1762-1825,2625-2691` |
   | 工具从真实模型请求移除的精确时点 | 确认了启动 deny、热 gate、UI 推导和重建判定。未实测各 CLI 版本的 `api-request-shape.tools`，尤其是 deferred/MCP 工具、热变更及重建后的真实定义集合。`server/src/claude/runner.ts:923-967,1086-1119`，`server/src/context.ts:416-512` |
   | Skill 的 CLI 规则矩阵 | 句首执行、`off` 的真实拒绝、项目/用户/插件同名优先级、自动发现时延、热重载与排队插话场景均需用隔离数据实测。宿主实现已确认的句中局限见第 5 节。`server/src/skillMention.ts:1-4,27-57`，`server/src/skillsDisk.ts:38-104`，`server/src/claude/manager.ts:4288-4300,4670-4680` |
   | 外部 MCP 完整发现和持久开关 | 宿主只证明它同步 `.claude.json` 字段并请求 CLI。项目 `.mcp.json` 的查找范围、用户/项目/本地/插件同名优先级、传输种类、`mcp_toggle` 实际写键和全部账号的同步结果需要实测。主空间与委派空间的同步键也有差异，例如 `enableAllProjectMcpServers` 出现在子代理空间同步表里，主账号三方同步表未列。`server/src/accounts/mcp-sync.ts:12-23`，`server/src/accounts/subagent-space.ts:326-339,375-384` |
