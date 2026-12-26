@@ -11,6 +11,8 @@ interface Space {
   state: State;
   timer?: NodeJS.Timeout;
   opening?: Promise<{ netns: string }>;
+  /** 正在进行的这次建立不允许启动虚拟机（后台读取或自动重试发起） */
+  passive?: boolean;
   exited?: boolean;
   /** 已连通后连续核验失败的次数 */
   misses?: number;
@@ -148,7 +150,8 @@ export class NamespaceNetworks implements NamespaceNetwork {
     clearTimeout(s.timer);
     if (this.closed || this.spaces.get(id) !== s || this.paused.has(id) || !this.proxy(id)) return;
     s.timer = setTimeout(() => {
-      void this.connect(id, true).catch(() => {});
+      // 自动核验和重试不是真实使用：不启动虚拟机，也不刷新空闲计时。
+      void this.connect(id, true, { startVm: false }).catch(() => {});
     }, s.state === 'ok' && !s.misses ? 60_000 : 10_000);
     s.timer.unref();
   }
@@ -173,13 +176,13 @@ export class NamespaceNetworks implements NamespaceNetwork {
     if (failed) throw failed.reason;
   }
 
-  private async start(id: string, s: Space, proxy: Outbound) {
+  private async start(id: string, s: Space, proxy: Outbound, o?: { startVm?: boolean }) {
     try {
       const running = !!s.gateway && s.state === 'ok';
       if (!running) {
         this.publish(id, s, 'applying');
         await this.stop(id, s);
-        s.netns ??= await this.driver.create();
+        s.netns ??= await this.driver.create(o);
         if (this.spaces.get(id) !== s || this.closed || this.paused.has(id)) throw blocked();
         const gateway = await this.driver.start(s.netns, proxy);
         s.gateway = gateway;
@@ -217,27 +220,48 @@ export class NamespaceNetworks implements NamespaceNetwork {
     }
   }
 
-  private async connect(id: string, verify: boolean) {
+  private async connect(id: string, verify: boolean, o?: { startVm?: boolean }) {
     const proxy = this.proxy(id);
     if (!proxy || this.closed || this.paused.has(id)) throw blocked();
     this.faults.delete(id);
     const s: Space = this.spaces.get(id) ?? { state: 'idle' };
     this.spaces.set(id, s);
-    if (s.opening) return s.opening;
+    if (s.opening) return this.join(id, s, o);
     if (!verify && s.state === 'ok' && s.gateway && s.netns && !s.exited) {
       const gateway = s.gateway;
       // 让已 resolve 的 exited 回调先运行，再复核引用与存活标志，避免返回刚退出的网关。
       await Promise.resolve();
-      if (s.opening) return s.opening;
+      if (s.opening) return this.join(id, s, o);
       if (!verify && s.state === 'ok' && s.gateway === gateway && !s.exited && s.netns &&
           !this.paused.has(id) && !this.closed && this.proxy(id)) return { netns: s.netns };
     }
-    s.opening = this.start(id, s, proxy).finally(() => { s.opening = undefined; });
+    s.passive = o?.startVm === false;
+    s.opening = this.start(id, s, proxy, o).finally(() => { s.opening = undefined; });
     return s.opening;
   }
 
-  ensure(id: string) {
-    return this.connect(id, false);
+  /**
+   * 真实使用加入后台发起的建立：先占住虚拟机再等，后台那次因虚拟机没运行而没建成时再建一次。
+   * 只有取占用这一步能启动虚拟机，之后一律按不启动执行，所以等待期间的手动停机不会被重建推翻。
+   */
+  private async join(id: string, s: Space, o?: { startVm?: boolean }): Promise<{ netns: string }> {
+    const opening = s.opening!;
+    if (!s.passive || o?.startVm === false) return opening;
+    const lease = await this.driver.hold();
+    try {
+      // 取占用时等过一次空闲停机，旧空间已作废。
+      if (this.spaces.get(id) !== s) return await this.connect(id, false, { startVm: false });
+      try { return await opening; } catch (error) {
+        if (this.spaces.get(id) !== s || s.netns) throw error;
+        return await this.connect(id, false, { startVm: false });
+      }
+    } finally {
+      lease.release();
+    }
+  }
+
+  ensure(id: string, o?: { startVm?: boolean }) {
+    return this.connect(id, false, o);
   }
 
   async attachBrowser(spec: {
@@ -322,7 +346,7 @@ export class NamespaceNetworks implements NamespaceNetwork {
           this.faults.delete(id);
           if (s.netns) await this.driver.remove(s.netns).catch(() => {});
         } else if (this.proxy(id)) {
-          void this.ensure(id).catch(() => {});
+          void this.ensure(id, { startVm: false }).catch(() => {});
         } else this.publish(id, s, 'blocked');
       }
     }

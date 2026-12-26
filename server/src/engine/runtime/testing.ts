@@ -91,6 +91,10 @@ export function createHostTestRegistry(adapters: readonly EngineAdapter[], o: Ho
   const registry = new RuntimeRegistry({
     ...o, machine: o.machine ?? 'local', database: o.database ?? ':memory:',
     resources: o.resources ?? createTestResources(o),
+    route: o.route ?? {
+      routeOf: () => ({ place: 'host' }),
+      onChange(cb) { listeners.add(cb); return () => { listeners.delete(cb); }; },
+    },
     bindings: {
       namespaceOf: () => null,
       info: () => ({ mode: 'direct', state }),

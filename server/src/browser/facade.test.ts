@@ -116,6 +116,7 @@ function makeHarness(options: HarnessOptions = {}) {
   const manager = new VmBrowserManager({
     profiles: () => manageProfiles,
     vm: vmHost,
+    vmUse: { async acquire(_use, opts) { if (opts.start) await vmHost.ensure({ signal: opts.signal }); return { release() {} }; } },
     network,
     sandbox,
     egress,

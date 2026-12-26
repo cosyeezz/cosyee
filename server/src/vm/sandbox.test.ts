@@ -338,7 +338,8 @@ describe.runIf(isWindows)('沙箱挂载校验与生命周期', () => {
       return pair.a;
     };
     const host = createSandboxHost({
-      vm, network, machine: 'local', bundle, connect,
+      vm, vmUse: { async acquire(_u, o) { if (o.start) await vm.ensure({ signal: o.signal }); return { release() {} }; } },
+      network, machine: 'local', bundle, connect,
       guestInstall: async type => { installTypes.push(type); return installSpec; },
       report: message => { reports.push(message); },
       isolate: options.isolate,

@@ -66,7 +66,8 @@ ${prefix.join(' ')} ip addr add 10.89.0.8/32 dev lo`], { input: binary });
       server.child.stderr!.resume();
       const event = async () => String((await once(server.child.stdout!, 'data', { signal: AbortSignal.timeout(5000) }))[0]).trim();
       expect(await event()).toBe('ready');
-      const driver = vmGateways({ ...vm, spawn: cmd => vm.spawn([...prefix, ...cmd]) });
+      const vmUse = { async acquire(_u: unknown, o: { start: boolean }) { if (o.start) await vm.ensure(); return { release() {} }; } };
+      const driver = vmGateways({ ...vm, spawn: cmd => vm.spawn([...prefix, ...cmd]) }, vmUse);
       const request = (ns: string) => vm.exec(['nsenter', '--net=' + ns, '--', 'env', '-i', '/usr/bin/curl', '-q', '-fsS',
         '--max-time', '3', 'http://10.89.0.8:8080/']);
       const refs = ['a', 'b'].map(accountId => ({ machine: 'local', type: 'codex', accountId }));

@@ -25,11 +25,11 @@ import { createClaudeAdapter } from '../adapters/claude/index.js';
 import { createCodexAdapter } from '../adapters/codex/index.js';
 import type { CodexPool } from '../adapters/codex/pool.js';
 import type { AccountRef } from '@cosyee/shared';
-import { fault, type EngineAdapter, type EngineSession } from '../contract.js';
+import { EngineFault, fault, type EngineAdapter, type EngineSession } from '../contract.js';
 import { accountKey } from '../runtime/common.js';
 import { isAcpEngine } from '../types.js';
 import { migrateWithGate, withAccount } from '../runtime/gate.js';
-import { RuntimeRegistry } from '../runtime/index.js';
+import { hostOnlyRouteResolver, RuntimeRegistry } from '../runtime/index.js';
 import type { Session } from '../runtime/session.js';
 import type { RecordData } from '../runtime/store.js';
 import { nativeEvidence, nativeFile } from '../runtime/nativeEvidence.js';
@@ -101,7 +101,7 @@ type Owner = { context: LocalDualContext; session: Session; unregister(): void; 
 export function createLocalDualRuntime(o: LocalDualOptions): LocalDualRuntime {
   if (o.piAdapter && o.piAdapter.type !== 'pi') throw fault('INVALID_ARGUMENT', 'Pi 适配器类型不符');
   const routing = o.routing;
-  if (routing && (routing.machine !== machine || !routing.gate || !routing.bindings ||
+  if (routing && (routing.machine !== machine || !routing.gate || !routing.bindings || !routing.route ||
       (o.gate && routing.gate !== o.gate))) {
     throw fault('INVALID_ARGUMENT', '账号门控与执行环境不一致');
   }
@@ -130,7 +130,7 @@ export function createLocalDualRuntime(o: LocalDualOptions): LocalDualRuntime {
       if (ref) renew(ref);
       o.onProcessesIdle?.(account);
     },
-    sandbox: routing?.sandbox, onEvent: o.onEvent, acquireSessionUse: o.acquireSessionUse, installed: o.installed, onProbe: o.onProbe,
+    sandbox: routing?.sandbox, route: routing ? routing.route : hostOnlyRouteResolver(), onEvent: o.onEvent, acquireSessionUse: o.acquireSessionUse, installed: o.installed, onProbe: o.onProbe,
     bindings: routing?.bindings ?? { namespaceOf: () => null, info: () => ({ mode: 'direct', state: 'ok' }), onChange: () => () => {} },
     async fetch() { throw fault('UNSUPPORTED', '本机宿主未开放任意网络请求'); },
   });
@@ -269,9 +269,15 @@ export function createLocalDualRuntime(o: LocalDualOptions): LocalDualRuntime {
     if (disposed) throw fault('ENGINE_UNAVAILABLE', '本机引擎已关闭');
     const ref = refOf('codex', accountId);
     return withAccount(registry.gate, ref, '查询 Codex 账号', async () => {
-      const { driver, account } = await registry.placement.driver(ref);
-      if (!driver.inspect) throw fault('UNSUPPORTED', '驱动不支持账号探测');
-      return await driver.inspect(account, op) as T;
+      try {
+        return await registry.placement.withDriver(ref, { startVm: false }, async site => {
+          if (!site.driver.inspect) throw fault('UNSUPPORTED', '驱动不支持账号探测');
+          return await site.driver.inspect(site.account, op) as T;
+        });
+      } catch (err) {
+        if (err instanceof EngineFault && err.code === 'vm_not_running') return null as T;
+        throw err;
+      }
     }, signal);
   }
 

@@ -66,7 +66,7 @@ afterEach(async () => {
 });
 
 async function connect(client: Link) {
-  return (await connectSandbox(client, host, ref, install)).driver;
+  return (await connectSandbox(client, host, ref, install, { acquire: async () => ({ release() {} }) })).driver;
 }
 
 // Link.call 只承诺返回 Promise。底层调用仍走真实 Link，外层允许在 abort 监听中直接拒绝。
@@ -250,7 +250,7 @@ describe('虚拟机启动的双向 Link', () => {
     const result = attempt.run(send => f.driver.start(spec('target'), send), vi.fn());
     await bound.promise;
     await tick();
-    const [, params, options] = f.call.mock.calls[1];
+    const [, params, options] = f.call.mock.calls.filter(c => c[0] === 'driver.start').at(-1)!;
     const { id } = params as { id: string };
     const rpc = f.call.mock.results[1].value;
     const signal = options!.signal!;
@@ -387,7 +387,8 @@ describe('虚拟机启动的双向 Link', () => {
     expect(live.close).toHaveBeenCalledTimes(outcome === '成功' ? 1 : 0);
     expect(f.stopped).not.toHaveBeenCalled();
     expect(vi.getTimerCount()).toBe(0);
-    for (const signal of [attempt.signal, f.call.mock.calls[0][2]!.signal!, f.signals[0]]) {
+    const startCall = f.call.mock.calls.find(c => c[0] === 'driver.start')!;
+    for (const signal of [attempt.signal, startCall[2]!.signal!, f.signals[0]]) {
       expect(getEventListeners(signal, 'abort')).toHaveLength(0);
     }
   });
@@ -397,8 +398,8 @@ describe('虚拟机启动的双向 Link', () => {
     const f = await pair(async () => { bound.resolve(); return live.session; });
     f.sockets[0].pause();
     const result = f.driver.start(spec('undelivered'), vi.fn()).then(() => 'started', e => e.code);
-    const [, params, options] = f.call.mock.calls[0];
     await bound.promise;
+    const [, params, options] = f.call.mock.calls.find(c => c[0] === 'driver.start')!;
     await tick();
     expect(f.sockets[0].readableLength).toBeGreaterThan(0);
     vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
@@ -589,7 +590,7 @@ describe('虚拟机启动的双向 Link', () => {
     expect(getEventListeners(signal, 'abort')).toHaveLength(0);
     const code = mode.includes('dispose') ? 'CANCELLED' : 'TRANSPORT_LOST';
     await expect(Promise.race([result, tick('pending')])).resolves.toMatchObject({ code });
-    const [, params, options] = f.call.mock.calls[1];
+    const [, params, options] = f.call.mock.calls.filter(c => c[0] === 'driver.start').at(-1)!;
     expect(getEventListeners(options!.signal!, 'abort')).toHaveLength(0);
     if (mode === '重连') expectSingleDiscard(f, (params as { id: string }).id);
     else {
@@ -634,6 +635,7 @@ describe('虚拟机启动的双向 Link', () => {
     b.on('driver.discardStart', close);
     const driver = await connect(a), attempt = new StartAttempt(), emit = vi.fn();
     const result = attempt.run(send => driver.start(spec('one'), send), emit).catch(e => e);
+    await tick();
     attempt.cancel();
     await expect(Promise.race([result, tick('pending')])).resolves.toMatchObject({ code: 'CANCELLED' });
     expect(close).toHaveBeenCalledOnce();

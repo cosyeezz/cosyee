@@ -64,8 +64,9 @@ function makeHarness(options: HarnessOptions = {}) {
     idleCalls.push(entry);
     return entry.cancel;
   });
+  const vmUse = { async acquire(_use: unknown, opts: { start: boolean; signal?: AbortSignal }) { if (opts.start) await vm.ensure({ signal: opts.signal }); return { release() {} }; } };
   const manager = new VmBrowserManager({
-    profiles: () => profiles, vm, network, sandbox, egress, authorize, scheduleIdle, onFailure: failureHandler,
+    profiles: () => profiles, vm, vmUse, network, sandbox, egress, authorize, scheduleIdle, onFailure: failureHandler,
   });
   if (options.bindProfile1 !== false) egress.set(PROFILE, NS);
   const activeIdle = () => idleCalls.filter(entry => !entry.cancelled);

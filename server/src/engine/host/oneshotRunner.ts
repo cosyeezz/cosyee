@@ -8,7 +8,7 @@ import type {
   AccountFamily, AccountRef, AccountTestResult, CachePoint, EngineAccountInfo, EngineContent, EngineModel, EngineUsage,
   LedgerAccountKind, LedgerBackend,
 } from '@cosyee/shared';
-import { EngineFault, fault, type Engine, type EngineRegistry, type EngineSession } from '../contract.js';
+import { EngineFault, fault, type Engine, type EngineRegistry, type EngineSession, type VmUseLease, type VmUseTracker } from '../contract.js';
 import { LocalEngine } from '../runtime/engine.js';
 import { isTesting, testingAccount } from '../runtime/diagnostic.js';
 import { waitForReady } from '../consumers/oneshot.js';
@@ -194,12 +194,12 @@ const probeCaches = new WeakMap<EngineRegistry, Map<string, Probe>>();
 const PROBE_CACHE_LIMIT = 64;
 const PROBE_CACHE_TTL_MS = 60_000;
 
-/** 账号/模型查询失败返回 undefined，交给 openSession 报更准确的账号或模型错误。 */
+/** 账号/模型查询失败返回 undefined，交给 openSession 报更准确的账号或模型错误。调用处紧接着就会打开会话，允许按需拉起虚拟机。 */
 async function loadModels(engine: Engine, accountId?: string, signal?: AbortSignal): Promise<EngineModel[] | undefined> {
   try {
     const account = accountId ? { type: engine.type, machine: engine.machine, accountId } : undefined;
-    if (signal && engine instanceof LocalEngine) return await engine.models({ account, openSignal: signal });
-    return await engine.models(account ? { account } : undefined);
+    if (signal && engine instanceof LocalEngine) return await engine.models({ account, openSignal: signal, startVm: true });
+    return await engine.models({ ...(account ? { account } : {}), startVm: true });
   } catch {
     return;
   }
@@ -694,7 +694,7 @@ export const ACCOUNT_TEST_REPLY_MAX = 200;
 export interface AccountTestDeps {
   namespaceOf(ref: AccountRef): string | null | undefined;
   blockedReason?(ref: AccountRef): string | undefined;
-  vmRunning(): Promise<boolean>;
+  vmUse: VmUseTracker;
   factory(accountId: string, opts?: { vm: boolean }): TranslateRunnerFactory;
   models?(type: DelegateBackendId, accountId: string, signal?: AbortSignal): Promise<EngineModel[]>;
   now?: () => number;
@@ -768,11 +768,29 @@ export async function runAccountTest(
     };
   }
   const isVm = ns !== null;
-  if (isVm && !(await deps.vmRunning())) {
-    return { ok: false, model: initialModel, ms: Math.max(0, now() - startMs), error: '虚拟机未运行，无法测试该账号' };
-  }
   if (opts.signal?.aborted) {
     return { ok: false, model: initialModel, ms: Math.max(0, now() - startMs), error: opts.cancelError ?? '测试已取消' };
+  }
+  let vmLease: VmUseLease | undefined;
+  if (isVm) {
+    try {
+      vmLease = await deps.vmUse.acquire(
+        { kind: 'account-test', id: `account-test:${opts.type}:${opts.id}:${randomUUID()}` },
+        { start: false, signal: opts.signal },
+      );
+    } catch (e) {
+      if (opts.signal?.aborted) {
+        return { ok: false, model: initialModel, ms: Math.max(0, now() - startMs), error: opts.cancelError ?? '测试已取消' };
+      }
+      return {
+        ok: false,
+        model: initialModel,
+        ms: Math.max(0, now() - startMs),
+        error: e instanceof EngineFault && e.code === 'vm_not_running'
+          ? '虚拟机未运行，无法测试该账号'
+          : formatAccountTestError(e, { isVm: true, timedOut: false, canceled: false, timeoutError: opts.timeoutError, cancelError: opts.cancelError }),
+      };
+    }
   }
   const exec = async (): Promise<AccountTestResult> => {
     let runner: TranslateRunner | undefined;
@@ -823,7 +841,11 @@ export async function runAccountTest(
       runner?.dispose();
     }
   };
-  return isVm ? exec() : testingAccount({ type: opts.type, accountId: opts.id }, exec);
+  try {
+    return await (isVm ? exec() : testingAccount({ type: opts.type, accountId: opts.id }, exec));
+  } finally {
+    vmLease?.release();
+  }
 }
 
 export type { TextRouteStep, TranslateRunnerFactory };

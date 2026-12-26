@@ -129,7 +129,7 @@ paths:
 
 - 工具权限、驱动登记和模型可见性分别记录，未知可见性保留 null。AgentList、AgentStart、AgentAppend、AgentCancel、AgentResult 与 CapabilitySearch 仅属于主会话的宿主命名空间。外部 MCP 同名项不继承权限。名称和目录定义本身不会注册执行处理者。
 
-- 进程放置由受信启动方打开，持有拓扑锁直到关闭。启动阶段不因虚拟机打不开、网络配置损坏或锁被占用而阻止进界面，发消息时再按目标账号检查并提示（详见 [vm-delegates.md](vm-delegates.md) 与 [local-dual.md](local-dual.md)）。本机模式下仍绑着节点的账号只拒绝它自己，切回本机不再要求先解绑全部账号；占锁、网络配置损坏或虚拟机名写错处理后仍需重启。wsl2 要求固定的 Codex 与 Pi 版本（Claude 版本是代码常量）、已停机的专用发行版和匹配的本机账号绑定。VM 桥接复用同一网络、闸门和账号绑定，宿主直连仍受系统代理影响。
+- 进程放置由受信启动方打开，持有拓扑锁直到关闭；退出经 `closePlacement()` 以单份 20 秒总时限统一覆盖拓扑收尾与 `VmLifecycle.shutdown()`，收尾入口即调用 `beginShutdown()` 取消在途按需启动，超时或抛错只记日志且照常释放锁。启动阶段不因虚拟机打不开、网络配置损坏或锁被占用而阻止进界面，也不自动拉起虚拟机；发消息时按账号级 `place` 经 `RouteResolver`（`accounts/route.ts`）唯一入口解析：本机账号（`place = 'host'`）直接走本机且忽略残留节点绑定，不受网络配置损坏或占锁影响；虚拟机账号（`place = 'vm'`）走对应网络出口；未选位置（`place = null`）报“请先选择运行位置”；账号库未打开或读库异常报“账号位置暂时读不出”（不落本机也不报不存在）。历史无 `place` 账号在开库后经 `backfillAccountPlaces` 按 4 来源×7 类幂等首次填充（日志把 `unset` 与 `unreadable` 分开计数，单账号读绑定抛错单记仅含类型和编号的日志）；新插入账号在 `AccountDatabase` 写入处自动填默认 `place`（隔离目录填 `vm`，经三态节点检查明确 `'none'` 填 `host`，`'node'` 或 `'unreadable'` 留空待恢复后补填）。翻译预热（`TranslateEngine`）对 `place = 'vm'` 账号不建待命，本机切虚拟机时丢弃已有待命；`LocalEngine` 缓存额度和模型列表记住 `(mode, namespaceId)` 与账号代次，停机不误清缓存、在途旧身份/旧位置晚到响应不回写、`sharedModels` 不跨代次合并，停机改模型/强度遇到目录暂不可用（`modelsIfAvailable() === null`）时保存选择留待启动校验；`connectSandbox` 在 `session.close()` 失败时保留占用并记日志，待重试/`exit`/链路关闭/`dispose` 收敛，取消启动立即释放占用。占锁、网络配置损坏或虚拟机名写错处理后仍需重启。wsl2 要求固定的 Codex 与 Pi 版本（Claude 版本是代码常量）、已停机的专用发行版和匹配的本机账号绑定。VM 桥接复用同一网络、闸门、生命周期和路由解析器，宿主直连仍受系统代理影响。
 
 - 停止委派时，直接投递的消息按原轮次等开轮或投递结束。已受理但未开轮的队首和恢复批次仍受保护，不能撤回，也不必等待开轮。驱动等待接收期间允许中断已发布的原轮次，真实队列撤回仍串行。停止请求不代表中断成功，终态以驱动事件为准。迟到的停止不得作用于下一轮。见 server/src/engine/runtime/promptControl.test.ts。
 

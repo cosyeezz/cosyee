@@ -13,6 +13,7 @@ import type { ChildProcess } from 'node:child_process';
 import type { Duplex } from 'node:stream';
 import type { SessionSpec } from './spec.js';
 import type {
+  AccountPlace,
   AccountRef,
   CapabilityDecl,
   CapabilityOps,
@@ -51,6 +52,7 @@ import type {
   QuotaWindow,
   ReplyResult,
   ResourcePolicy,
+  Route,
   SendResult,
   SessionKind,
   ToolCategory,
@@ -147,7 +149,7 @@ export interface Engine {
   accounts(): Promise<EngineAccountInfo[]>;
   /** 引擎没有额度接口时返回 null */
   quota(account?: AccountRef, o?: { fresh?: boolean }): Promise<QuotaInfo | null>;
-  models(o?: { account?: AccountRef; fresh?: boolean }): Promise<EngineModel[]>;
+  models(o?: { account?: AccountRef; fresh?: boolean; startVm?: boolean }): Promise<EngineModel[]>;
   tools(scope: ResourceScope): Promise<EngineToolInfo[]>;
   skills(scope: ResourceScope): Promise<EngineSkillInfo[]>;
   mcp(scope: ResourceScope): Promise<EngineMcpInfo[]>;
@@ -602,14 +604,31 @@ export interface PathMap {
   toHost(guestPath: string): string | null;
 }
 
+export type { AccountPlace, Route };
+
+/** 查询位置的唯一入口。只读账号表和网络配置，不启动虚拟机 */
+export interface RouteResolver {
+  routeOf(ref: AccountRef): Route;
+  onChange(cb: (refs: AccountRef[]) => void): () => void;
+}
+
 export type PlacementTarget = { mode: 'host' } | { mode: 'vm'; namespaceId: string };
 
 export interface Placement {
-  /** 同步读当前绑定；没绑定就是 host */
+  /** 同步读当前位置；接入 RouteResolver 后只读账号表 place 与网络绑定 */
   resolve(account: AccountRef): PlacementTarget;
   egress(account: AccountRef): EgressInfo;
-  /** 该账号当前位置上的驱动；绑定了但没节点或故障时抛 EGRESS_BLOCKED，绝不返回宿主机驱动 */
-  driver(account: AccountRef): Promise<{ driver: EngineDriver; account: DriverAccount; paths?: PathMap }>;
+  /** 该账号当前位置上的驱动；startVm=false 时虚拟机未运行直接抛 vm_not_running 不拉起 */
+  driver(
+    account: AccountRef,
+    options?: { startVm?: boolean },
+  ): Promise<{ driver: EngineDriver; account: DriverAccount; paths?: PathMap }>;
+  /** 在虚拟机占用期（startVm=false 时为非活动占用）内使用驱动执行回调，结束或抛错自动释放占用 */
+  withDriver<T>(
+    account: AccountRef,
+    options: { startVm?: boolean },
+    fn: (site: { driver: EngineDriver; account: DriverAccount; paths?: PathMap }) => Promise<T>,
+  ): Promise<T>;
   /** 沙箱里补挂项目目录；宿主机为空操作 */
   mount(account: AccountRef, mounts: SandboxMount[], cwd?: string): Promise<void>;
   /** 宿主机侧代码替账号发 HTTP；绑定后由沙箱里的引擎宿主程序代发，支持流式 */
@@ -673,6 +692,8 @@ export interface VmStatus {
 }
 
 export interface VmHost {
+  /** 不跑外部命令就能确定的状态：平台不支持，或本数据目录没有装过虚拟机的痕迹。返回 null 时要用 status() 查询 */
+  knownStatus?(): VmStatus | null;
   status(): Promise<VmStatus>;
   /** 安装、升级、启动；重复调用安全。install 为 false 时不执行首次安装，未安装时直接报错且不标 fault */
   ensure(o?: { onProgress?: (s: VmStatus) => void; signal?: AbortSignal; install?: boolean }): Promise<void>;
@@ -728,7 +749,7 @@ export interface BrowserEgress {
 
 /** 由 I 组实现：建好网络命名空间、TUN 和网关 */
 export interface NamespaceNetwork {
-  ensure(namespaceId: string): Promise<{ netns: string }>;
+  ensure(namespaceId: string, o?: { startVm?: boolean }): Promise<{ netns: string }>;
   state(namespaceId: string): EgressInfo['state'];
   onState(cb: (namespaceId: string, state: EgressInfo['state']) => void): () => void;
   /** 为浏览器 netns 挂到所属 Namespace 网关；浏览器专用入口，不得用账号沙箱或父 netns 代替 */
@@ -748,6 +769,8 @@ export interface SandboxHost {
     namespaceId: string;
     type: EngineType;
     site: AccountSite;
+    /** 仅用于只读查询时传 false，内层占位不拉起虚拟机也不重置空闲计时 */
+    startVm?: boolean;
   }): Promise<SandboxHandle>;
   /** 普通用户，私有 /tmp、IPC 和 PID；dataDir 只挂到 /home/browser，不挂项目或宿主套接字 */
   openBrowser?(spec: {
@@ -765,6 +788,19 @@ export interface SandboxHandle {
   mount(mounts: SandboxMount[]): Promise<void>;
   /** 结束沙箱内全部进程 */
   close(): Promise<void>;
+}
+
+/** 占用虚拟机的事。有任何一项在用就不算空闲 */
+export type VmUseKind = 'session' | 'delegate' | 'background' | 'login' | 'browser' | 'node-test' | 'account-test';
+
+export interface VmUseLease {
+  /** 可重复调用，只生效一次 */
+  release(): void;
+}
+
+/** L4/运行时向虚拟机启停层登记占用的最小接口，避免反向引用 L3 */
+export interface VmUseTracker {
+  acquire(use: { kind: VmUseKind; id: string }, o: { start: boolean; signal?: AbortSignal }): Promise<VmUseLease>;
 }
 
 // ───────────────────────── 第三层：链路 ─────────────────────────

@@ -1,19 +1,106 @@
 import path from 'node:path';
-import { DIRECT_NAMESPACE_ID, type AccountRef } from '@cosyee/shared';
+import type { AccountRef } from '@cosyee/shared';
+import { createRouteResolver, type AccountPlace, type RouteResolver } from '../../accounts/route.js';
 import type { VmBrowserServices } from '../../browser/vm/entry.js';
 import { TopologyService, type TopologyOptions } from '../../egress/topology.js';
 import { LockUnavailable } from '../../egress/lock.js';
-import { placementVm, virtualPlacement } from './virtualPlacement.js';
+import { placementVm, routeBindings, virtualPlacement } from './virtualPlacement.js';
 import { TopologyStore } from '../../egress/store.js';
-import { EngineFault, fault, type AccountGate, type EgressBindings, type GuestInstall, type VmHost } from '../contract.js';
+import { createVmLifecycle, type VmLifecycle } from '../../vm/lifecycle.js';
+import { EngineFault, fault, type AccountGate, type GuestInstall, type VmHost } from '../contract.js';
 import { RuntimeGate } from '../runtime/gate.js';
 import type { RegistryOptions } from '../runtime/index.js';
 
-type Routing = Pick<RegistryOptions, 'machine' | 'bindings' | 'sandbox'> & { gate: AccountGate };
+type Routing = Pick<RegistryOptions, 'machine' | 'bindings' | 'route' | 'sandbox'> & { gate: AccountGate };
+export const VM_SHUTDOWN_TIMEOUT_MS = 20_000;
+
+/**
+ * 退出服务时统一收尾拓扑与虚拟机：
+ * 1. 先取消在途的按需虚拟机启动，不再让网络/沙箱干等；
+ * 2. 用同一个总时限覆盖拓扑收尾和虚拟机停机（拓扑超时不饿死虚拟机停机）；
+ * 3. 超时或抛错只记日志，不中断退出，外层仍会释放占用锁。
+ */
+export async function closePlacement(options: {
+  topology?: Pick<TopologyService, 'close'>;
+  vmLifecycle: Pick<VmLifecycle, 'beginShutdown' | 'shutdown'>;
+  timeoutMs?: number;
+  log?: (msg: string, err?: unknown) => void;
+}): Promise<void> {
+  const {
+    topology,
+    vmLifecycle,
+    timeoutMs = VM_SHUTDOWN_TIMEOUT_MS,
+    log = (msg, err) => console.warn(msg, err ?? ''),
+  } = options;
+  const budget = Math.max(0, timeoutMs);
+  // 一开始就取消在途的按需启动，避免 topology.close() 等在途网关/虚拟机启动卡住。
+  try { vmLifecycle.beginShutdown(); } catch (err) { log('[vm] 取消在途启动失败，继续退出服务', err); }
+
+  let totalTimer: ReturnType<typeof setTimeout> | undefined;
+  let timedOut = false;
+  const totalTimeout = new Promise<void>(resolve => {
+    totalTimer = setTimeout(() => {
+      timedOut = true;
+      log(`[vm] 退出收尾超过 ${budget}ms，继续退出服务`);
+      resolve();
+    }, budget);
+    totalTimer.unref?.();
+  });
+
+  const run = (async () => {
+    if (topology) {
+      const topoBudget = Math.floor(budget / 2);
+      let topoTimer: ReturnType<typeof setTimeout> | undefined;
+      let topoTimedOut = false;
+      const topoTimeout = new Promise<void>(resolve => {
+        topoTimer = setTimeout(() => {
+          topoTimedOut = true;
+          log(`[vm] 拓扑收尾超过 ${topoBudget}ms，先执行虚拟机停机`);
+          resolve();
+        }, topoBudget);
+        topoTimer.unref?.();
+      });
+      const topoRun = Promise.resolve().then(() => topology.close()).catch(err => {
+        log('[vm] 拓扑收尾失败，继续退出服务', err);
+      });
+      try {
+        await Promise.race([topoRun, topoTimeout]);
+      } finally {
+        if (topoTimer) clearTimeout(topoTimer);
+        if (!topoTimedOut) await topoRun;
+      }
+    }
+    if (timedOut) return;
+    try {
+      await vmLifecycle.shutdown();
+    } catch (err) {
+      log('[vm] 退出停机失败，继续退出服务', err);
+    }
+  })();
+
+  try {
+    await Promise.race([run, totalTimeout]);
+  } finally {
+    if (totalTimer) clearTimeout(totalTimer);
+    if (!timedOut) await run;
+  }
+}
+
+/** 退出服务时收尾虚拟机：加总时限，shutdown() 抛错或超时只记日志不中断退出。 */
+export async function shutdownVmWithTimeout(
+  lifecycle: Pick<VmLifecycle, 'beginShutdown' | 'shutdown'>,
+  timeoutMs = VM_SHUTDOWN_TIMEOUT_MS,
+  log: (msg: string, err?: unknown) => void = (msg, err) => console.warn(msg, err ?? ''),
+): Promise<void> {
+  await closePlacement({ vmLifecycle: lifecycle, timeoutMs, log });
+}
+
 export interface ProcessPlacement {
   /** 网络配置读不出时没有，界面不能查看 */
   topology?: TopologyService;
   vm: VmHost;
+  vmLifecycle: VmLifecycle;
+  route: RouteResolver;
   /** 仅虚拟机模式提供，与引擎共用虚拟机、网络和沙箱宿主 */
   browser?: VmBrowserServices;
   routing: Routing;
@@ -35,8 +122,9 @@ export interface OpenedPlacement {
   problem?: string;
 }
 
-/** 界面保存虚拟机模式时安装的 CLI 版本，升级前须在虚拟机里重新验证 */
-export const VM_SETTING = 'wsl2:0.179.0:1.11.0';
+/** 界面保存虚拟机模式时安装的 CLI 版本，升级前须在虚拟机里重新验证（唯一版本来源） */
+const VM_VERSIONS = { codex: '0.179.0', pi: '1.11.0' } as const;
+export const VM_SETTING = `wsl2:${VM_VERSIONS.codex}:${VM_VERSIONS.pi}`;
 
 export function parsePlacement(value: string) {
   if (value === 'direct') return { mode: 'direct' } as const;
@@ -49,28 +137,6 @@ function denied(message = '执行环境与账号出口不匹配，已拒绝启�
   throw fault('EGRESS_BLOCKED', message);
 }
 
-const HOST_BLOCKED = '这个账号选了节点，但现在是在本机运行。请到「虚拟机与网络」清除，或改回在虚拟机运行';
-
-/** 本机模式按账号判断，每次读实时配置：没设或选直连的在本机运行，留着节点的只拒绝它自己。 */
-export function hostBindings(live: EgressBindings): EgressBindings {
-  function namespaceOf(ref: AccountRef) {
-    if (ref.machine !== 'local' || !ref.accountId) return denied();
-    const id = live.namespaceOf(ref);
-    return id === null || id === DIRECT_NAMESPACE_ID ? null : '';
-  }
-  return {
-    namespaceOf,
-    info: ref => namespaceOf(ref) === null ? { mode: 'direct', state: 'ok' }
-      : { mode: 'proxy', state: 'blocked', reason: HOST_BLOCKED },
-    onChange: live.onChange,
-  };
-}
-
-/** 这次不能运行：所有账号都没有可用位置，放置层一律拒绝，不会落到本机网络。 */
-function blockedBindings(reason: string, need: 'engine' | 'vm'): EgressBindings {
-  return { namespaceOf: () => '', info: () => ({ mode: 'proxy', state: 'blocked', reason, need }), onChange: () => () => {} };
-}
-
 /** 占位虚拟机：只说明原因。另一个 Cosyee 可能正在用真的那台，这里不能碰它。 */
 function blockedVm(reason: string): VmHost {
   const reject = () => { throw fault('ENGINE_UNAVAILABLE', reason); };
@@ -81,9 +147,17 @@ function blockedVm(reason: string): VmHost {
   };
 }
 
-type Sources = Partial<Pick<TopologyOptions, 'accounts' | 'browsers' | 'push'>>;
+export interface AccountPlacesSource {
+  placeOf(ref: AccountRef): AccountPlace | null | undefined;
+  onPlaceChange?(cb: (refs: AccountRef[]) => void): () => void;
+}
 
-export async function openProcessTopology(home: string, sources: Sources = {}, writable = false, store = new TopologyStore(home), blocked?: string) {
+type TopologySources = Partial<Pick<TopologyOptions, 'accounts' | 'browsers' | 'push'>>;
+export type PlacementSources = TopologySources & {
+  places: AccountPlacesSource;
+};
+
+export async function openProcessTopology(home: string, sources: TopologySources = {}, writable = false, store = new TopologyStore(home), blocked?: string) {
   const gate = new RuntimeGate();
   const vm = blocked === undefined ? placementVm(home) : blockedVm(blocked);
   const topology = await TopologyService.open({
@@ -101,7 +175,7 @@ export async function openProcessTopology(home: string, sources: Sources = {}, w
   return { topology, gate, vm };
 }
 
-export async function openProcessPlacement(homeDir: string, setting: string, sources: Sources = {}): Promise<ProcessPlacement & { topology: TopologyService }> {
+export async function openProcessPlacement(homeDir: string, setting: string, sources: PlacementSources): Promise<ProcessPlacement & { topology: TopologyService }> {
   const choice = parsePlacement(setting);
   const store = new TopologyStore(homeDir);
   const release = await store.hold();
@@ -113,18 +187,19 @@ export async function openProcessPlacement(homeDir: string, setting: string, sou
     })();
   }
   try {
-    const { topology, gate, vm } = await openProcessTopology(homeDir, sources, choice.mode === 'wsl2', store);
-    shutdown = async () => {
-      try { await topology.close(); } finally { if (choice.mode === 'wsl2') await vm.stop(); }
-    };
-    if (choice.mode === 'direct') {
-      return { topology, vm, routing: { machine: 'local', gate, bindings: hostBindings(topology.bindings) },
-        piGuest: async () => denied(), close };
-    }
-    const placement = virtualPlacement(vm, topology, gate, choice);
-    const browser = { vm, network: topology.network, sandbox: placement.routing.sandbox.host, browserEgress: topology.browserEgress };
-    void topology.autoStart();
-    return { topology, vm, browser, ...placement, close };
+    const { topology, gate, vm } = await openProcessTopology(homeDir, sources, true, store);
+    const vmLifecycle = topology.lifecycle;
+    shutdown = () => closePlacement({ topology, vmLifecycle });
+    const route = createRouteResolver({
+      placeOf: sources.places.placeOf,
+      onPlaceChange: sources.places.onPlaceChange,
+      bindings: topology.bindings,
+      nodeIdOfNamespace: nsId => topology.nodeIdOf(nsId),
+    });
+    const versions = choice.mode === 'wsl2' ? choice : VM_VERSIONS;
+    const placement = virtualPlacement(vm, topology, gate, versions, vmLifecycle, route);
+    const browser = { vm, vmUse: vmLifecycle, network: topology.network, sandbox: placement.routing.sandbox.host, browserEgress: topology.browserEgress };
+    return { topology, vm, vmLifecycle, route, browser, ...placement, close };
   } catch (error) {
     await close();
     throw error;
@@ -145,18 +220,27 @@ function problemOf(error: unknown, home: string, mode: PlacementMode): { problem
 }
 
 /** 不抛错。打不开时返回一个不能运行的位置和原因，服务照常启动，发消息时再说明。 */
-export async function openPlacementOrBlocked(home: string, mode: PlacementMode, sources: Sources = {}): Promise<OpenedPlacement> {
+export async function openPlacementOrBlocked(home: string, mode: PlacementMode, sources: PlacementSources): Promise<OpenedPlacement> {
   try {
     return { mode, placement: await openProcessPlacement(home, mode === 'wsl2' ? VM_SETTING : 'direct', sources) };
   } catch (error) {
     const { problem, need } = problemOf(error, home, mode);
     // 只供查看，配置读不出就没有。
     const topology = await openProcessTopology(home, sources, false, undefined, problem).then(x => x.topology, () => undefined);
+    const vm = blockedVm(problem);
+    const vmLifecycle = topology?.lifecycle ?? createVmLifecycle({ vm });
+    // 锁被占或网络配置损坏只挡虚拟机账号与网络页，本机账号经 RouteResolver 照常运行。
+    const route = createRouteResolver({
+      placeOf: sources.places.placeOf,
+      onPlaceChange: sources.places.onPlaceChange,
+      networkProblem: () => problem,
+    });
+    const bindings = routeBindings(route, undefined, need);
     return { mode, problem, placement: {
-      topology, vm: blockedVm(problem),
-      routing: { machine: 'local', gate: new RuntimeGate(), bindings: blockedBindings(problem, need) },
+      topology, vm, vmLifecycle, route,
+      routing: { machine: 'local', gate: new RuntimeGate(), bindings, route },
       piGuest: async () => denied(problem),
-      close: async () => { await topology?.close(); },
+      close: () => closePlacement({ topology, vmLifecycle }),
     } };
   }
 }

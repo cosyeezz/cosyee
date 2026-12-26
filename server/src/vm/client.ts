@@ -6,10 +6,10 @@ import { Readable, type Duplex } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 import {
   EngineFault, fault, type DriverContext, type DriverProcess, type EngineDriver, type GuestInstall, type HostServices,
-  type Link,
+  type Link, type VmUseLease, type VmUseTracker,
 } from '../engine/contract.ts';
 
-type ConnectDriver = (link: Link, host: HostServices, ref: AccountRef, install: GuestInstall) =>
+type ConnectDriver = (link: Link, host: HostServices, ref: AccountRef, install: GuestInstall, vmUse: VmUseTracker) =>
   Promise<{ driver: EngineDriver }>;
 const lost = () => fault('TRANSPORT_LOST', '沙箱字节流已断开');
 const missing = (message: string, cause: unknown) =>
@@ -88,11 +88,13 @@ export function sandboxFetch(link: Link): typeof globalThis.fetch {
 
 type Exit = Awaited<DriverProcess['exited']>;
 
-export function sandboxSpawn(link: Link) {
+export function sandboxSpawn(link: Link, vmUse: VmUseTracker) {
   return async (command: string, args: readonly string[], options: Parameters<DriverContext['spawn']>[2] = {})
     : Promise<DriverProcess> => {
     const { signal, ...params } = options;
     const id = randomUUID();
+    const vmLease: VmUseLease = await vmUse.acquire({ kind: 'login', id: 'spawn:' + id }, { start: true, signal });
+    const releaseVmLease = () => { vmLease.release(); };
     const io = channels(link, id, ['stdin', 'stdout', 'stderr']);
     const child = new EventEmitter() as ChildProcess;
     let resolve!: (result: Exit) => void;
@@ -117,6 +119,7 @@ export function sandboxSpawn(link: Link) {
     const finish = (value: Exit) => {
       if (finished) return;
       finished = true;
+      releaseVmLease();
       off();
       state();
       signal?.removeEventListener('abort', abort);
@@ -150,6 +153,7 @@ export function sandboxSpawn(link: Link) {
       if (finished) setImmediate(emit);
       return { child, pid, exited, stop };
     } catch (err) {
+      releaseVmLease();
       io.destroy();
       off();
       state();
@@ -159,10 +163,10 @@ export function sandboxSpawn(link: Link) {
 }
 
 /** Supply A1's connectSandbox to share its driver protocol and host authorization. */
-export function withSandboxIO(connectDriver: ConnectDriver) {
-  return async (link: Link, host: HostServices, ref: AccountRef, install: GuestInstall) => ({
-    ...await connectDriver(link, host, ref, install),
+export function withSandboxIO(connectDriver: ConnectDriver, vmUse: VmUseTracker) {
+  return async (link: Link, host: HostServices, ref: AccountRef, install: GuestInstall, tracker: VmUseTracker = vmUse) => ({
+    ...await connectDriver(link, host, ref, install, tracker),
     fetch: sandboxFetch(link),
-    spawn: sandboxSpawn(link),
+    spawn: sandboxSpawn(link, tracker),
   });
 }

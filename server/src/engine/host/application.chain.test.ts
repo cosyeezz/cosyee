@@ -225,6 +225,7 @@ describe('生产装配：混合位置与等待虚拟机', () => {
       ['acc-direct', { mode: 'direct', state: 'ok' }],
     ]);
     const fakeTopology = {
+      lifecycle: f.vm.lifecycle,
       bindings: {
         namespaceOf: (ref: AccountRef) => nsByAccount.get(ref.accountId) ?? null,
         info: (ref: AccountRef) => infoByAccount.get(ref.accountId) ?? { mode: 'proxy', state: 'blocked', reason: '请先为账号选择网络' },
@@ -233,7 +234,16 @@ describe('生产装配：混合位置与等待虚拟机', () => {
       network: { ensure: vi.fn(async () => {}) },
     } as unknown as TopologyService;
     const gate = new RuntimeGate();
-    const placed = virtualPlacement(f.vm.vm, fakeTopology, gate, { codex: '0.177.1', pi: '0.1.0' });
+    const route = {
+      routeOf: (ref: AccountRef) => {
+        const ns = nsByAccount.get(ref.accountId);
+        if (!ns) return { place: 'vm' as const, via: 'unset' as const };
+        if (ns === DIRECT_NAMESPACE_ID) return { place: 'vm' as const, via: 'direct' as const };
+        return { place: 'vm' as const, via: 'node' as const, nodeId: ns };
+      },
+      onChange: () => () => {},
+    };
+    const placed = virtualPlacement(f.vm.vm, fakeTopology, gate, { codex: '0.177.1', pi: '0.1.0' }, f.vm.lifecycle, route);
     const hostSpawn = vi.fn();
     const createDriver = vi.fn();
     const adapter = {
@@ -524,7 +534,7 @@ describe('目标行为（尚未实现，后续块实现后去掉 .fails）', () 
     expect(f.received()).toEqual(['等虚拟机重启不丢']);
   });
 
-  it.fails('目标：虚拟机停掉后再发消息能重新启动', async () => {
+  it('虚拟机停掉后再发消息能重新启动', async () => {
     const f = activeFixture = mixedFixture();
     const h = f.boot();
     h.bindAccount(SID_VM, 'vm-a');
@@ -547,13 +557,15 @@ describe('目标行为（尚未实现，后续块实现后去掉 .fails）', () 
     expect(f.received()).toEqual(['停前第一条', '停后第二条']);
   });
 
-  it.fails('目标：打开 Cosyee 不启动虚拟机', async () => {
+  it('打开 Cosyee 不启动虚拟机', async () => {
     const f = activeFixture = mixedFixture();
     const dir = await mkdtemp(path.join(os.tmpdir(), 'cosyee-boot-no-vm-'));
     tempDirs.push(dir);
     fakeBootVm.current = f.vm.vm;
 
-    const opened = await openProcessPlacement(dir, VM_SETTING);
+    const opened = await openProcessPlacement(dir, VM_SETTING, {
+      places: { placeOf: ref => (ref.accountId === 'vm-a' ? 'vm' : 'host') },
+    });
     try {
       // 等一个确定会发生的完成点：拓扑视图查询 + 一次完整本机发送回合结束
       await opened.topology.view();
@@ -565,6 +577,50 @@ describe('目标行为（尚未实现，后续块实现后去掉 .fails）', () 
       expect(f.vm.startCount).toBe(0);
     } finally {
       await opened.close();
+    }
+  });
+
+  it('关闭服务后占用归零、虚拟机已关；无虚拟机账号发本机消息全程不调 wsl 命令', async () => {
+    const f = activeFixture = mixedFixture();
+    const h = f.boot();
+    h.bindAccount(SID_VM, 'vm-a');
+
+    // 发送一条虚拟机消息，进程存活期间占用 > 0
+    h.sendTo(SID_VM, '关闭校验 HOLD', M(40), true);
+    await until(() => f.received().includes('关闭校验 HOLD'));
+    expect(f.vm.lifecycle.activeUses()).toBeGreaterThan(0);
+
+    // 正常关闭宿主并停机，占用归零、虚拟机变为 stopped
+    f.release(SID_VM);
+    await settled(h, SID_VM);
+    await h.close();
+    await f.vm.lifecycle.shutdown();
+    expect(f.vm.lifecycle.activeUses()).toBe(0);
+    expect(f.vm.state).toBe('stopped');
+
+    // 无虚拟机账号发本机消息：全程不触碰任何 vm/wsl 方法
+    const hostOnly = crashFixture('claude', undefined, {
+      accounts: [{ id: 'host-only', label: '仅本机', placement: 'host' }],
+    });
+    try {
+      const statusSpy = vi.spyOn(hostOnly.vm.vm, 'status');
+      const ensureSpy = vi.spyOn(hostOnly.vm.vm, 'ensure');
+      const execSpy = vi.spyOn(hostOnly.vm.vm, 'exec');
+      const spawnSpy = vi.spyOn(hostOnly.vm.vm, 'spawn');
+      const stopSpy = vi.spyOn(hostOnly.vm.vm, 'stop');
+      const h2 = hostOnly.boot();
+      h2.bindAccount(SID_HOST, 'host-only');
+      h2.sendTo(SID_HOST, '纯本机零WSL', M(41), true);
+      await until(() => hostOnly.received().includes('纯本机零WSL'));
+      await settled(h2, SID_HOST);
+      expect(statusSpy).not.toHaveBeenCalled();
+      expect(ensureSpy).not.toHaveBeenCalled();
+      expect(execSpy).not.toHaveBeenCalled();
+      expect(spawnSpy).not.toHaveBeenCalled();
+      expect(stopSpy).not.toHaveBeenCalled();
+      await h2.close();
+    } finally {
+      await hostOnly.dispose();
     }
   });
 });

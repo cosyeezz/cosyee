@@ -64,7 +64,8 @@ it('打开期间留一个进程，免得 WSL 把空闲的发行版关掉；停�
   state.imports = 1;
   await vm.ensure();
   await vm.ensure();
-  expect(state.held).toBe(1);
+  // 新的留守进程先起来，旧的随后退出，最后只剩一个。
+  await vi.waitFor(() => expect(state.held).toBe(1));
   await vm.stop();
   await vi.waitFor(() => expect(state.held).toBe(0));
   await vm.ensure();

@@ -16,7 +16,17 @@ import {
   listField, localFamilies, modelMap, natural, panelKey, prepareLegacy, projectFields, rollbackBindings, runs, stored, text,
   type AccountApi, type AccountFields, type AccountLegacy, type AccountRollback, type LocalFamily,
 } from './account-migration.js';
+import { isIsolatedDir } from './isolated.js';
+import { ROUTE_HOST_ONLY_ENGINES } from './route.js';
 export type { AccountApi, AccountFields, AccountLegacy, AccountRollback } from './account-migration.js';
+
+const ISOLATED_DIR_BY_FAMILY: Partial<Record<AccountFamily, string>> = {
+  claude: 'claude',
+  agy: 'agy',
+};
+const API_KIND_DIR_TYPE: Partial<Record<string, string>> = {
+  kiro: 'kirocli',
+};
 
 export interface AccountDatabaseOptions {
   file: string;
@@ -26,6 +36,8 @@ export interface AccountDatabaseOptions {
   expectedMigrationId?: string;
 }
 export interface AccountKey { family: AccountFamily; id: string }
+/** 新增非隔离账号检查同编号已有网络绑定时的三态结果：没绑节点、绑了节点、网络配置读不出。 */
+export type NodeBindingStatus = 'none' | 'node' | 'unreadable';
 export interface DisplayGroup extends AccountKey { name: string; position: number }
 /** 服务端内部行，不是下发 DTO。默认账号不进 legacy.list，可能没有独立目录。 */
 export interface AccountRecord extends AccountKey {
@@ -319,7 +331,13 @@ export class AccountDatabase {
   private closed = false;
   private rollbackBatch?: RollbackBatch;
   private readonly listeners = new Set<(event: AccountCommit) => void>();
+  private nodeBindingCheck?: (family: AccountFamily, id: string, apiKind?: string) => NodeBindingStatus;
   readonly migrationId: string;
+
+  /** 注册节点绑定检查器：新增非隔离账号且未显式指定 place 时，仅明确为 'none' 才写 host，'node' 与 'unreadable' 均保持 place 为空。 */
+  setNodeBindingCheck(checkFn?: (family: AccountFamily, id: string, apiKind?: string) => NodeBindingStatus): void {
+    this.nodeBindingCheck = checkFn;
+  }
 
   constructor({ file, legacy, requireMigrated, expectedMigrationId }: AccountDatabaseOptions) {
     let db: DatabaseSync | undefined;
@@ -746,6 +764,19 @@ export class AccountDatabase {
           const place = placeValue(change.place);
           this.run('UPDATE accounts SET place=? WHERE family=? AND id=?', place, family, a.id);
           affected.touchPlace({ family, id: a.id });
+        } else {
+          const dirType = (change.api?.kind ? API_KIND_DIR_TYPE[change.api.kind] : undefined) ?? ISOLATED_DIR_BY_FAMILY[family];
+          let resolved: AccountPlace | null;
+          if (dirType && !ROUTE_HOST_ONLY_ENGINES.has(family) && a.dir && isIsolatedDir(a.dir, dirType)) {
+            resolved = 'vm';
+          } else {
+            const bindingStatus: NodeBindingStatus = this.nodeBindingCheck?.(family, a.id, change.api?.kind) ?? 'none';
+            resolved = bindingStatus === 'none' ? 'host' : null;
+          }
+          if (resolved !== null) {
+            this.run('UPDATE accounts SET place=? WHERE family=? AND id=?', resolved, family, a.id);
+            affected.touchPlace({ family, id: a.id });
+          }
         }
         if (change.api) {
           check(family === 'claude');

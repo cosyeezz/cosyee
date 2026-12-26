@@ -1,5 +1,6 @@
 import { spawn, type ChildProcess } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
+import { existsSync } from 'node:fs';
 import { mkdir, readFile, rm, stat, writeFile } from 'node:fs/promises';
 import { assets, ensureAsset } from './assets.ts';
 import { prepareImage, wslConf } from './image.ts';
@@ -661,6 +662,10 @@ echo ${version} > /opt/engine/version`], '虚拟机 Node 安装失败', { input:
   }
   const host: VmHost = {
     paths: drvfs,
+    knownStatus() {
+      if (platform === 'win32' && [marker, readyFile, restartFile, join(disk, 'ext4.vhdx')].some(f => existsSync(f))) return null;
+      return { ...current };
+    },
     async status() {
       if (platform !== 'win32' || closed || pending || current.state === 'fault') return { ...current };
       if (stoppingOp) {
@@ -953,7 +958,8 @@ rm -f -- "$1"`, 'stop', id, String(seconds)], { timeoutMs: 35_000 });
         await pending.promise.catch(() => {});
       }
       await endRun(currentRun);
-      await Promise.allSettled([...settlingProbes, ...settlingChecks]);
+      // 已经开始的停机还会发核实和关闭命令，等它做完才算收尾；失败由停机的调用方处理。
+      await Promise.allSettled([...settlingProbes, ...settlingChecks, stoppingOp]);
     },
     onState(cb) { listeners.add(cb); return () => listeners.delete(cb); },
   };

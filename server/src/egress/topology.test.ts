@@ -7,7 +7,7 @@ import {
   type TopologyView,
 } from '@cosyee/shared';
 import {
-  EngineFault, type AccountGate, type BrowserProfileLookup, type EngineAdapter, type EngineSessionLookup,
+  EngineFault, fault, type AccountGate, type BrowserProfileLookup, type EngineAdapter, type EngineSessionLookup,
   type HostServices, type NamespaceNetwork, type VmHost,
 } from '../engine/contract.js';
 import { RuntimeGate } from '../engine/runtime/gate.js';
@@ -42,6 +42,7 @@ function makeGatewayDriver() {
   let created = 0;
   let failure: 'start' | 'verify' | null = null;
   const driver: GatewayDriver = {
+    async hold() { return { release() {} }; },
     async create() {
       created++;
       return `/run/netns/ce-${created.toString(16).padStart(24, '0')}`;
@@ -126,7 +127,11 @@ function makeSessions(sessions: SessionFixture[]) {
 function makeVm(initial: EngineVmStatus = { kind: 'wsl2', state: 'running', version: '1' }) {
   let status = { ...initial };
   const listeners = new Set<(s: EngineVmStatus) => void>();
-  const ensure = vi.fn(async (o?: { onProgress?: (s: EngineVmStatus) => void }) => {
+  const ensure = vi.fn(async (o?: { onProgress?: (s: EngineVmStatus) => void; install?: boolean }) => {
+    const current = await vm.status();
+    if (o?.install === false && (current.state === 'missing' || !current.version)) {
+      throw fault('ENGINE_UNAVAILABLE', '需要安装虚拟机', { detail: { installRequired: true } });
+    }
     o?.onProgress?.({ ...status, state: 'installing', progress: 0.5 });
     status = { ...status, state: 'running' };
   });
@@ -1092,103 +1097,33 @@ describe('TopologyService', () => {
     expect(reread.bindings).toEqual([]);
   });
 
-  describe('记住虚拟机开关', () => {
+  describe('虚拟机启停统一经由 VmLifecycle', () => {
     const off: EngineVmStatus = { kind: 'wsl2', state: 'stopped', version: '1' };
     const act = (service: TopologyService, action: string) => service.handle('POST', TOPOLOGY_ROUTES.vm, { action });
-    const remembered = (home: string) => new TopologyStore(home).readVmOn();
-    const saved = (on: boolean) => (home: string) => new TopologyStore(home).writeVmOn(on);
 
-    it('没设过或上次开着就打开，上次关着保持关闭', async () => {
-      for (const [beforeOpen, times] of [[undefined, 1], [saved(true), 1], [saved(false), 0]] as const) {
-        const { service, vmFake } = await setup({ vmStatus: off, beforeOpen });
-        await service.autoStart();
-        expect(vmFake.ensure).toHaveBeenCalledTimes(times);
-      }
-    });
-
-    it('没装过、没装完、不支持或查不到状态时不动；已在运行的也要认领', async () => {
-      for (const vmStatus of [
-        { kind: 'wsl2', state: 'missing' }, { kind: 'wsl2', state: 'stopped' }, { kind: 'wsl2', state: 'running' },
-        { kind: 'none', state: 'unsupported' }, { kind: 'wsl2', state: 'fault' },
-      ] as EngineVmStatus[]) {
-        const { service, vmFake } = await setup({ vmStatus });
-        await service.autoStart();
-        expect(vmFake.ensure, JSON.stringify(vmStatus)).not.toHaveBeenCalled();
-      }
-      const { service, vmFake } = await setup();
-      await service.autoStart();
-      expect(vmFake.ensure).toHaveBeenCalledTimes(1);
-    });
-
-    it('手动开、关、安装都会记住；无效操作、失败的打开和退出不改变选择', async () => {
-      const { home, service, vmFake } = await setup({ vmStatus: off });
-      expect((await act(service, 'stop')).status).toBe(200);
-      expect(await remembered(home)).toBe(false);
-      expect((await act(service, 'bad')).status).toBe(400);
-      expect(await remembered(home)).toBe(false);
-      for (const action of ['start', 'install']) {
-        await act(service, 'stop');
-        vmFake.ensure.mockRejectedValueOnce(new Error('boom'));
-        expect((await act(service, action)).status).toBe(503);
-        expect(await remembered(home)).toBe(true);
-      }
-      await service.close();
-      expect(await remembered(home)).toBe(true);
-    });
-
-    it('会话临时启动不改变选择', async () => {
-      const { home, service, vmFake } = await setup({ vmStatus: off, beforeOpen: saved(false) });
-      await vmFake.vm.ensure();
-      expect((await service.view()).vm.state).toBe('running');
-      await service.close();
-      expect(await remembered(home)).toBe(false);
-    });
-
-    it('选择存不下时报明原因，不动虚拟机', async () => {
-      const { home, service, vmFake } = await setup();
-      await mkdir(path.join(home, 'engine-vm.json'));
-      expect(await act(service, 'stop')).toMatchObject({ status: 503, body: { error: { message: '开关状态保存失败' } } });
-      expect(vmFake.stop).not.toHaveBeenCalled();
-      expect(await readdir(home)).toEqual(['engine-vm.json']);
-    });
-
-    it('自动打开失败不抛错；关闭服务会中止它，之后不再拉起', async () => {
-      const failed = await setup({ vmStatus: off });
-      failed.vmFake.ensure.mockRejectedValue(new Error('boom'));
-      await expect(failed.service.autoStart()).resolves.toBeUndefined();
-
+    it('打开拓扑不自动启动虚拟机，手动 start / install / stop 经由 lifecycle', async () => {
       const { service, vmFake } = await setup({ vmStatus: off });
-      let signal: AbortSignal | undefined;
-      vmFake.ensure.mockImplementation((async (o?: { signal?: AbortSignal }) => {
-        signal = o?.signal;
-        await new Promise((_, reject) => signal!.addEventListener('abort', () => reject(new Error('cancelled'))));
-      }) as never);
-      const starting = service.autoStart();
-      await vi.waitFor(() => expect(signal).toBeDefined());
-      await service.close();
-      await starting;
-      expect(signal!.aborted).toBe(true);
-
-      const late = await setup({ vmStatus: off });
-      const pending = late.service.autoStart();
-      await late.service.close();
-      await pending;
-      expect(late.vmFake.ensure).not.toHaveBeenCalled();
-    });
-
-    it('自动打开还在查状态时点了关闭，不会再被打开', async () => {
-      const { service, vmFake } = await setup({ vmStatus: off });
-      let answer!: (s: EngineVmStatus) => void;
-      vi.spyOn(vmFake.vm, 'status').mockImplementationOnce(() => new Promise(resolve => { answer = resolve; }));
-      const starting = service.autoStart();
-      await vi.waitFor(() => expect(answer).toBeDefined());
-      expect((await act(service, 'stop')).status).toBe(200);
-      answer(off);
-      await starting;
       expect(vmFake.ensure).not.toHaveBeenCalled();
+
+      expect((await act(service, 'start')).status).toBe(200);
+      expect(vmFake.ensure).toHaveBeenCalledTimes(1);
+      expect((await service.view()).vm.state).toBe('running');
+
+      expect((await act(service, 'stop')).status).toBe(200);
+      expect(vmFake.stop).toHaveBeenCalledTimes(1);
+      expect((await service.view()).vm.state).toBe('stopped');
+
+      expect((await act(service, 'bad')).status).toBe(400);
     });
 
-    it('本机模式不自动打开，安装也不写选择', async () => {
+    it('手动启动失败返回 503 且不改变已停机状态', async () => {
+      const { service, vmFake } = await setup({ vmStatus: off });
+      vmFake.ensure.mockRejectedValueOnce(new Error('boom'));
+      expect((await act(service, 'start')).status).toBe(503);
+      expect((await service.view()).vm.state).toBe('stopped');
+    });
+
+    it('本机模式不自动打开，且只允许 install 动作', async () => {
       const home = await tempHome();
       const fake = makeVm(off);
       const service = await TopologyService.open({
@@ -1197,10 +1132,9 @@ describe('TopologyService', () => {
         subscriptionFetch: fetch, gateways: makeGatewayDriver().driver,
       });
       services.push(service);
-      await service.autoStart();
       expect(fake.ensure).not.toHaveBeenCalled();
       expect((await act(service, 'install')).status).toBe(200);
-      expect(await readdir(home)).toEqual([]);
+      expect(fake.ensure).toHaveBeenCalledTimes(1);
     });
   });
 
@@ -1240,11 +1174,15 @@ describe('TopologyService', () => {
       expect(saved.namespaces).toEqual([]);
     });
 
-    it('安装完就停掉虚拟机；失败返回真实原因且不停机，需要重启不算失败', async () => {
+    it('安装走 VmLifecycle；失败返回真实原因且不停机，需要重启不算失败', async () => {
       const fake = makeVm({ kind: 'wsl2', state: 'missing' });
       const { service } = await open(fake);
       const install = () => service.handle('POST', TOPOLOGY_ROUTES.vm, { action: 'install' });
-      expect(await install()).toMatchObject({ status: 200, body: { state: 'stopped' } });
+      expect(await install()).toMatchObject({ status: 200, body: { state: 'running' } });
+      expect(fake.stop).not.toHaveBeenCalled();
+
+      // 停掉后再测安装失败路径
+      await service.lifecycle.stop();
       expect(fake.stop).toHaveBeenCalledTimes(1);
 
       const status = vi.spyOn(fake.vm, 'status');
@@ -1260,7 +1198,7 @@ describe('TopologyService', () => {
       expect(await install()).toMatchObject({ status: 200, body: { needs: 'restart' } });
     });
 
-    it('测速借用虚拟机，全部测完才停；没装好时提示先安装', async () => {
+    it('测速持有 node-test 占用，全部测完归零；没装好时提示先安装', async () => {
       const fake = makeVm({ kind: 'wsl2', state: 'missing' });
       const { service, gateways, change } = await open(fake);
       await change({ op: 'node.add', id: 'n1', uri: 'socks5://203.0.113.3:1080#N1' },
@@ -1272,10 +1210,11 @@ describe('TopologyService', () => {
         expect(await test('n1')).toMatchObject({ status: 503, body: { error: { message: '请先安装虚拟机' } } });
       }
       expect((await service.view()).nodes[0].state).not.toBe('failed');
-      expect(fake.ensure).not.toHaveBeenCalled();
+      expect(service.lifecycle.activeUses()).toBe(0);
       fake.stop.mockClear();
 
-      status.mockResolvedValue({ kind: 'wsl2', state: 'stopped', version: '1' });
+      status.mockRestore();
+      fake.setStatus({ kind: 'wsl2', state: 'stopped', version: '1' });
       let release!: () => void;
       const hold = new Promise<void>(resolve => { release = resolve; });
       const start = gateways.driver.start;
@@ -1285,10 +1224,12 @@ describe('TopologyService', () => {
       };
       const slow = test('n2');
       expect(await test('n1')).toMatchObject({ status: 200, body: { state: 'ok' } });
+      // n2 仍在测速，占用大于 0
+      expect(service.lifecycle.activeUses()).toBeGreaterThan(0);
       expect(fake.stop).not.toHaveBeenCalled();
       release();
       expect(await slow).toMatchObject({ status: 200, body: { state: 'ok' } });
-      expect(fake.stop).toHaveBeenCalledTimes(1);
+      expect(service.lifecycle.activeUses()).toBe(0);
     });
   });
 
@@ -1369,6 +1310,7 @@ describe('TopologyService', () => {
       {
         machine: 'local',
         bindings: service.bindings,
+        route: { routeOf: () => ({ place: 'vm', via: 'node', nodeId: 'n1' }), onChange: service.bindings.onChange },
         sandbox: { network: service.network } as unknown as SandboxOptions,
       },
       () => ({} as EngineAdapter),

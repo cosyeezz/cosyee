@@ -174,7 +174,7 @@ describe('F1 账号测试失败原因白名单与脱敏（防泄漏 CLI 帧 / st
     const res = await runAccountTest(
       {
         namespaceOf: () => null,
-        vmRunning: async () => false,
+        vmUse: { acquire: async () => ({ release() {} }) },
         factory: (accountId) => createEngineRunnerFactory({ registry: kit.registry, cwd, candidates: () => [accountId] }),
       },
       { type: 'claude', id: 'c1', prompt: 'OK', timeoutMs: 50 },
@@ -192,7 +192,7 @@ describe('F1 账号测试失败原因白名单与脱敏（防泄漏 CLI 帧 / st
     });
     const deps = {
       namespaceOf: () => null as null,
-      vmRunning: async () => false,
+      vmUse: { acquire: async () => ({ release() {} }) },
       factory: (accountId: string) => createEngineRunnerFactory({ registry: kit.registry, cwd, candidates: () => [accountId] }),
     };
 
@@ -272,7 +272,7 @@ describe('F2 外层 testTimeoutMs 先到期时统一报超时（不误报测试�
     return runAccountTest(
       {
         namespaceOf: () => null,
-        vmRunning: async () => false,
+        vmUse: { acquire: async () => ({ release() {} }) },
         factory: (accountId) => createEngineRunnerFactory({ registry: kit.registry, cwd, candidates: () => [accountId] }),
       },
       { type, id, prompt: 'OK', timeoutMs: 5000, signal },

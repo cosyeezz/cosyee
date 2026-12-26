@@ -23,7 +23,8 @@ function setup(bind = true, inject = true) {
   const sim = createGuestLink();
   sandbox.linkImpl = () => sim.link;
   if (bind) browserEgress.set(profile, 'ns-1');
-  const entry = new VmBrowserEntry(local as unknown as BrowserManager, inject ? { vm, network, sandbox, browserEgress } : undefined);
+  const vmUse = { async acquire(_use: unknown, opts: { start: boolean; signal?: AbortSignal }) { if (opts.start) await vm.ensure({ signal: opts.signal }); return { release() {} }; } };
+  const entry = new VmBrowserEntry(local as unknown as BrowserManager, inject ? { vm, vmUse, network, sandbox, browserEgress } : undefined);
   entries.push(entry);
   const user = (action: string, body = {}) => entry.request('POST', '/api/browser/tab', { action, ...body }, false);
   const agent = (action: string, body = {}) => entry.request('POST', '/api/browser/agent/vm', { caller, action, ...body }, true);
