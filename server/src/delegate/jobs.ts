@@ -33,7 +33,6 @@ import { COMPACT_HANDOFF_PROMPT, compactResumePrompt, delegateCompactTokens } fr
 import { type GitRunner, taskContext } from './context.js';
 import {
   classifyFailure,
-  MAX_SAME_ACCOUNT_RETRIES,
   RATE_LIMIT_MAX_WAIT_MS,
   TRANSIENT_RETRY_DELAYS_MS,
 } from './failure.js';
@@ -42,7 +41,7 @@ import { AcpProgress, delegateToolId } from './progress.js';
 import { delegateQuota, routePool } from './quota.js';
 import { type DelegateIdRecord, type DelegateIndexEntry, extractTranscriptSummary, type PersistedJob, type PersistedJobs } from './record.js';
 import type { DelegateCommit } from './store.js';
-import { isErrorReply } from './replyCheck.js';
+import { effectiveFailure, judgeResult, TurnRecovery } from './recovery.js';
 import { accountCandidates, groupLabel, modelForAccount } from './routes.js';
 import { scheduler } from '../scheduler/index.js';
 import { mcpServersFor, readMainMcpServers, type SyncedMcp } from './mcpSync.js';
@@ -237,16 +236,6 @@ export const HELLO_MISMATCH_NOTE = '[知识库不符] 子代理报告项目知�
 /** 结果里有「## 知识库不符」标题时返回给主会话的提醒，否则空串；只在返回时追加，存档原文不改 */
 export function helloMismatchNote(text: string): string {
   return HELLO_MISMATCH_RE.test(text) ? `\n\n${HELLO_MISMATCH_NOTE}` : '';
-}
-
-/** 委派回退：配置的路线没能开始（失败原因、原来实际用的后端 / 账号 / 模型），换了默认重跑；chain = 换了路线链里的下一个账号类型 */
-interface DelegateFallback {
-  reason: string;
-  from: { backend: string; accountId: string; model: string | null };
-  /** default = 改走默认路线；accountDefault = 同账号改用账号默认模型 */
-  to: 'default' | 'accountDefault' | 'chain';
-  /** true = 原路线一开始就判为不可用、没去跑（未登录 / 额度用完等）；否则是跑了没能开始 */
-  skipped?: boolean;
 }
 
 function newGen(jobId = '', backendId = '', prompt = ''): Gen {
@@ -1172,8 +1161,8 @@ export class DelegateJobs {
       const ctxAccount = parentAccountId(baseBackend.id, ctx);
       const accountId = rec?.accountId ?? initialRouted?.accountId ?? ctxAccount ?? 'default';
       const { resolvedDefaults, fallbackEffort } = runDefaults(job.agent, baseBackend.id, defaults, initialRouted?.accountDefault === true);
-      const skipped: DelegateFallback | null = initialRouted?.skipped
-        ? { reason: initialRouted.skipped.reason, from: initialRouted.skipped.from, to: 'default', skipped: true }
+      const skipped = initialRouted?.skipped
+        ? { reason: initialRouted.skipped.reason, from: initialRouted.skipped.from, to: 'default' as const, skipped: true }
         : null;
       const ev = delegateRouteEvent(job.toolUseId, {
         backend: baseBackend.id,
@@ -1658,17 +1647,10 @@ export class DelegateJobs {
         ? (gen.hasInitialRouted ? (gen.initialRouted ?? null) : (ctx.route?.(job.agent.name) ?? null))
         : null;
       if (routed?.route) job.persistedRoute = routed.route;
-      let fellBack: DelegateFallback | null = null;
-      /** 已经走到「改走默认路线」或「同账号默认模型」：之后只剩默认路线链里的下一个类型 */
-      let usedDefaultFallback = false;
-      /** 同账号默认模型回退只做一次 */
-      let usedAccountDefault = false;
-      /** 没能开始的账号类型（own = 在类型自己的路线里），换链里下一个类型时避开 */
-      const chainFailed: { group: DelegateAccountGroup; own: boolean }[] = [];
-      // 类型自己的路线一开始就不可用、直接走了默认：记进路线事件与回退说明（不占「没能开始换默认重跑一次」的机会）
-      const skipped: DelegateFallback | null = routed?.skipped
-        ? { reason: routed.skipped.reason, from: routed.skipped.from, to: 'default', skipped: true }
-        : null;
+      const recovery = new TurnRecovery({
+        initialIsNewSession, requestedAccountId: gen.requestedAccountId, retryDelaysMs: this.retryDelaysMs,
+        agent: job.agent, ctx, skipped: routed?.skipped,
+      });
       const quota = this.o.quota ?? delegateQuota;
 
       // 已有绑定失效时保留原记录。临时不可用、额度不足仍走原换号规则。
@@ -1745,8 +1727,6 @@ export class DelegateJobs {
         }
       }
 
-      const failedAccounts = new Map<string, string>();
-      let sameAccountRetries = 0;
       let attemptPrompt = backendPrompt;
       let handoffDone: {
         runner: DelegateBackend;
@@ -1843,12 +1823,13 @@ export class DelegateJobs {
                 }
               : undefined;
           tried.model = resolvedDefaults?.model ?? resume?.model ?? null;
-          if (routed?.chainSkipped?.length && !fellBack && !job.fallbackNote) {
+          const fallback = recovery.fallback;
+          if (routed?.chainSkipped?.length && (!fallback || fallback.skipped) && !job.fallbackNote) {
             const skippedText = routed.chainSkipped.map((c) => `${groupLabel(c.group)}（${c.reason}）`).join('、');
             job.fallbackNote = `${skippedText} 暂不可用，已改用备选账号类型 ${groupLabel(activeGroup ?? routed.group ?? 'claude')}`;
-          } else if (skipped && !fellBack && !job.fallbackNote) {
+          } else if (fallback?.skipped && !job.fallbackNote) {
             const target = routeText({ backend: runner.id, accountId: tried.accountId, model: tried.model });
-            job.fallbackNote = `${routeText(skipped.from)} 暂不可用（${skipped.reason}），已改用默认路线 ${target}`;
+            job.fallbackNote = `${routeText(fallback.from)} 暂不可用（${fallback.reason}），已改用默认路线 ${target}`;
           }
           let currentAccountId = tried.accountId;
           let currentBackendSessionId = rec?.sessionId ?? '';
@@ -1862,7 +1843,7 @@ export class DelegateJobs {
               accountId: currentAccountId,
               model: routeModel,
               effort: currentEffort,
-              ...(fellBack || skipped ? { fallback: (fellBack ?? skipped)! } : {}),
+              ...(fallback ? { fallback } : {}),
             });
             const key = JSON.stringify(ev);
             if (key === gen.lastRouteKey) return;
@@ -2224,7 +2205,11 @@ export class DelegateJobs {
           if (tok !== undefined) job.totalTokens = (job.totalTokens ?? 0) + tok;
           // 排队的追加会接着跑新的 prompt：前面的回答也要留在最终结果里
           const reply = r.response || job.turnText;
-          const normalEnd = r.stopReason === 'end_turn' || TRUNCATED.has(r.stopReason);
+          const result = judgeResult(r, {
+            reply, backend: activeBackendId, quotaModel: quotaModel(), now: this.now,
+            compact: job.compactAborted.has(ctl), steered: job.steered.has(ctl), aborted: ctl.signal.aborted,
+            started: tried.started, initialIsNewSession, responses: job.responses.length,
+          });
           const warnIfZeroUsage = () => {
             if (turnUsagePoints > 0) return;
             if (!tried.started && !tried.sawText && r.toolCalls === 0 && !reply.trim()) return;
@@ -2233,7 +2218,7 @@ export class DelegateJobs {
             );
           };
           // 宿主压缩打断后后端按取消 / 其它原因收尾（没抛错）：保留已产出文字，插交接轮到队首
-          if (job.compactAborted.has(ctl) && r.stopReason !== 'end_turn') {
+          if (result.kind === 'compact') {
             warnIfZeroUsage();
             if (reply.trim()) {
               job.responses.push(`${reply}\n\n(interrupted for context compaction)`);
@@ -2248,7 +2233,7 @@ export class DelegateJobs {
             continue turn;
           }
           // steer 打断后后端按取消 / 其它原因收尾（没抛错）：同样当作被打断，接着发新消息
-          if (job.steered.has(ctl) && r.stopReason !== 'end_turn') {
+          if (result.kind === 'steer') {
             warnIfZeroUsage();
             if (reply.trim()) {
               job.responses.push(`${reply}\n\n(interrupted by a new message)`);
@@ -2256,32 +2241,12 @@ export class DelegateJobs {
             }
             continue turn;
           }
-          // 不是我们取消的「cancelled」（CLI 自己的取消竞态 / Codex interrupted）：什么都没做就按没能开始处理，可以重试或回退
-          if (r.stopReason === 'cancelled' && !ctl.signal.aborted && r.toolCalls === 0 && !tried.started && job.responses.length === 0) {
-            throw new BackendError(
-              reply.trim() ? `后端中途取消了这一轮：${reply.trim().slice(0, 500)}` : '后端中途取消了这一轮，没有返回内容',
-              r.sessionId || undefined,
-              r.accountId,
-              { replyIsError: true },
-            );
-          }
-          if (normalEnd && r.toolCalls === 0 && !tried.started) {
-            // 一上来就结束、什么也没给：当作没能开始（可以重试或回退）
-            if (!reply.trim() && initialIsNewSession && job.responses.length === 0) {
-              throw new BackendError('后端没有返回任何内容就结束了', r.sessionId || undefined, r.accountId, { replyIsError: true });
-            }
-            // 回答其实就是后端的报错（额度用完 / 未登录 / 限流等）：按出错处理
-            if (reply.trim() && isErrorReply(activeBackendId, reply, quotaModel(), this.now())) {
-              throw new BackendError(reply.trim(), r.sessionId || undefined, r.accountId, { replyIsError: true });
-            }
+          if (result.kind === 'failure' && result.replyIsError) {
+            throw new BackendError(result.message, r.sessionId || undefined, r.accountId, { replyIsError: true });
           }
           warnIfZeroUsage();
-          if (!normalEnd) {
-            throw new BackendError(
-              `委派任务异常结束（${r.stopReason}）${r.response ? `：${r.response}` : ''}`,
-              r.sessionId || undefined,
-              r.accountId ?? currentAccountId,
-            );
+          if (result.kind === 'failure') {
+            throw new BackendError(result.message, r.sessionId || undefined, r.accountId ?? currentAccountId);
           }
           if (compactPhase === 'handoff') {
             // 交接轮回答不并入 job.responses（不进最终结果），保存为 job.compactNote 随任务持久化
@@ -2365,17 +2330,13 @@ export class DelegateJobs {
             ...(e instanceof BackendError && e.setup && { setup: e.setup }),
           });
 
-          // rate_limit 若 resetsAt 超过 2 分钟，按 quota 处理
-          const rateLimitTooLong =
-            cls.kind === 'rate_limit' && cls.resetsAt !== null && cls.resetsAt - now > this.rateLimitMaxWaitMs;
-          const effectiveKind = rateLimitTooLong ? 'quota' : cls.kind;
-          const reasonLabel = rateLimitTooLong ? '限流等待过长' : cls.label;
+          const failure = effectiveFailure(cls, now, this.rateLimitMaxWaitMs);
 
           // 记额度（quota / auth 沿用 quota.noteFailure；rate_limit 超 2 分钟直接记 quota）
-          if (activeBackendId !== 'remote' && effectiveKind !== 'cancelled' && quotaCurrent(failedAccId)) {
+          if (activeBackendId !== 'remote' && failure.kind !== 'cancelled' && quotaCurrent(failedAccId)) {
             try {
               const noted = quota.noteFailure(activeBackendId, failedAccId, quotaModel(), msg);
-              if (rateLimitTooLong && !noted && quotaCurrent(failedAccId)) {
+              if (failure.rateLimitTooLong && !noted && quotaCurrent(failedAccId)) {
                 quota.record({
                   backend: activeBackendId,
                   accountId: failedAccId,
@@ -2387,16 +2348,20 @@ export class DelegateJobs {
             } catch { /* 记忆出错不影响委派 */ }
           }
 
-          // 1) transient / rate_limit（resetsAt 在 2 分钟内或未知）：同账号同会话退避重试最多 3 次（remote 自带 WS 重连，不走账号重试）
-          if (activeBackendId !== 'remote' && (effectiveKind === 'transient' || effectiveKind === 'rate_limit') && sameAccountRetries < MAX_SAME_ACCOUNT_RETRIES) {
-            const waitMs =
-              effectiveKind === 'rate_limit' && cls.resetsAt !== null && cls.resetsAt > now
-                ? Math.min(this.rateLimitMaxWaitMs, cls.resetsAt - now)
-                : (this.retryDelaysMs[Math.min(sameAccountRetries, this.retryDelaysMs.length - 1)] ?? 60_000);
-            sameAccountRetries++;
+          const action = recovery.next(failure, {
+            backend: activeBackendId, accountId: failedAccId, group: activeGroup, own: routed?.own,
+            tried, message: msg, replyIsError: e instanceof BackendError && !!e.replyIsError,
+            responses: job.responses.length, aborted: ctl.signal.aborted,
+          }, (group) => {
+            const deps = this.routing.effectiveRouteDeps(ctx, quota);
+            const route = routed?.route ?? job.persistedRoute;
+            const pool = routePool(activeBackendId, quotaModel());
+            const ids = accountCandidates(group, { pool, model: route?.model ?? quotaModel(), deps });
+            return { ids, route, deps };
+          });
+          if (action.kind === 'retry') {
+            const { waitMs, reasonLabel, note: retryNote } = action;
             gen.retries++;
-            const waitSec = Math.max(1, Math.ceil(waitMs / 1000));
-            const retryNote = `账号 ${failedAccId} ${reasonLabel}，${waitSec}s 后第 ${sameAccountRetries} 次重试`;
             this.appendFallbackNote(job, retryNote);
             job.tail = retryNote;
             this.changed();
@@ -2411,128 +2376,48 @@ export class DelegateJobs {
             continue attempt;
           }
 
-          // 2) quota / auth / transient 重试 3 次仍失败 → 同类型换账号（remote 无账号体系，跳过）
-          if (
-            !gen.requestedAccountId &&
-            activeBackendId !== 'remote' &&
-            activeGroup &&
-            (effectiveKind === 'quota' || effectiveKind === 'auth' || effectiveKind === 'transient' || effectiveKind === 'rate_limit')
-          ) {
-            failedAccounts.set(failedAccId, msg);
-            const deps = this.routing.effectiveRouteDeps(ctx, quota);
-            const currentRoute = routed?.route ?? job.persistedRoute;
-            const pool = routePool(activeBackendId, quotaModel());
-            const candidates = accountCandidates(activeGroup, { pool, model: currentRoute?.model ?? quotaModel(), deps });
-            const nextAcc = candidates.find((id) => {
-              if (failedAccounts.has(id)) return false;
-              if (currentRoute?.model && modelForAccount(currentRoute, id, deps) === null) return false;
-              return true;
+          if (action.kind === 'account') {
+            gen.retries++;
+            const sw = await this.routing.switchAccount({
+              job, gen, ctx, runner, backendId: activeBackendId, group: action.group,
+              fromAccountId: failedAccId, toAccountId: action.accountId, rec, reasonLabel: action.reasonLabel,
+              originalPrompt: job.originalPrompt || prompt, currentPrompt: backendPrompt, preservePrompt: false,
             });
-            if (nextAcc) {
-              sameAccountRetries = 0;
-              gen.retries++;
-              const sw = await this.routing.switchAccount({
-                job,
-                gen,
-                ctx,
-                runner,
-                backendId: activeBackendId,
-                group: activeGroup,
-                fromAccountId: failedAccId,
-                toAccountId: nextAcc,
-                rec,
-                reasonLabel,
-                originalPrompt: job.originalPrompt || prompt,
-                currentPrompt: backendPrompt,
-                preservePrompt: false,
-              });
-              if (!this.live(job, gen)) return;
-              rec = sw.rec;
-              attemptPrompt = sw.prompt;
-              isNewSession = sw.isNewSession;
-              routed = this.routing.updateRoutedAccount(routed, job.agent.name, nextAcc, currentRoute, deps);
-              this.appendFallbackNote(job, sw.note);
-              job.tail = sw.note;
-              this.changed();
-              job.turnText = '';
-              continue attempt;
-            }
+            if (!this.live(job, gen)) return;
+            rec = sw.rec;
+            attemptPrompt = sw.prompt;
+            isNewSession = sw.isNewSession;
+            routed = this.routing.updateRoutedAccount(routed, job.agent.name, action.accountId, action.route, action.deps);
+            this.appendFallbackNote(job, sw.note);
+            job.tail = sw.note;
+            this.changed();
+            job.turnText = '';
+            continue attempt;
           }
 
-          // 3) 同类型全部账号失败（或 fatal 且未开始）：保留现有「类型自己的路线 → 默认路线 / 账号默认模型」回退，仅在还没产出时做
-          const replyIsError = e instanceof BackendError && e.replyIsError;
-          const notStarted = !tried.started && (!tried.sawText || replyIsError);
-          const startFailed =
-            activeBackendId !== 'remote' &&
-            initialIsNewSession &&
-            job.responses.length === 0 &&
-            notStarted &&
-            effectiveKind !== 'cancelled' &&
-            !ctl.signal.aborted &&
-            msg !== '已取消';
-          if (!gen.requestedAccountId && startFailed && !usedAccountDefault) {
-            const failed = { backend: activeBackendId, accountId: failedAccId, model: tried.model };
-            const ranOwn = routed?.own ?? !skipped;
-            if (activeGroup) chainFailed.push({ group: activeGroup, own: ranOwn });
-            const fbOpts = {
-              ...(skipped || routed?.own === false ? { onDefault: true } : {}),
-              ...(ctx.chainInfo && chainFailed.length ? { failed: [...chainFailed] } : {}),
-              ...(usedDefaultFallback ? { afterDefault: true } : {}),
-            };
-            const fb = ctx.fallbackRoute?.(job.agent.name, Object.keys(fbOpts).length ? fbOpts : undefined) ?? null;
-            const fbModel = fb ? (runDefaults(job.agent, fb.backend.id, fb.defaults, fb.accountDefault === true).resolvedDefaults?.model ?? null) : null;
-            const fbKind = fb ? (fb.fallbackKind ?? (fb.accountDefault ? 'accountDefault' : 'default')) : null;
-            // 兼容没带 fallbackKind 的旧回调：它们只有「默认路线 / 账号默认」一次机会
-            const legacyUsed = fb && !fb.fallbackKind && usedDefaultFallback;
-            if (fb && !legacyUsed && !(fb.backend.id === failed.backend && fb.accountId === failed.accountId && fbModel === failed.model)) {
-              fellBack = { reason: msg, from: failed, to: fbKind === 'accountDefault' ? 'accountDefault' : fbKind === 'chain' ? 'chain' : 'default' };
-              const target = routeText({ backend: fb.backend.id, accountId: fb.accountId, model: fbModel });
-              const what = fbKind === 'accountDefault' ? '同账号的默认模型' : fbKind === 'chain' ? `备选账号类型 ${groupLabel(fb.group ?? activeGroup ?? 'claude')}` : '默认路线';
-              job.fallbackNote = `${routeText(failed)} 没能开始（${msg}），已改用${what} ${target} 重新运行`;
-              if (fbKind === 'accountDefault') usedAccountDefault = true;
-              if (fbKind === 'default' || fbKind === 'accountDefault') usedDefaultFallback = true;
-              rec = this.routing.switchFallback(job, ctx, fb);
-              routed = fb.own === undefined ? { ...fb, own: false } : fb;
-              if (fb.route) job.persistedRoute = fb.route;
-              isNewSession = true;
-              attemptPrompt = backendPrompt;
-              failedAccounts.clear();
-              sameAccountRetries = 0;
-              gen.retries++;
-              job.turnText = '';
-              job.tail = '';
-              continue attempt;
-            }
+          if (action.kind === 'fallback') {
+            const fb = action.choice;
+            job.fallbackNote = action.note;
+            rec = this.routing.switchFallback(job, ctx, fb);
+            routed = fb.own === undefined ? { ...fb, own: false } : fb;
+            if (fb.route) job.persistedRoute = fb.route;
+            isNewSession = true;
+            attemptPrompt = backendPrompt;
+            gen.retries++;
+            job.turnText = '';
+            job.tail = '';
+            continue attempt;
           }
 
-          // 任务中途失败（已有输出 / 工具调用后断掉）且同类型账号都失效：路线链配了备选时不跨类型，按「账号中途失效」结束
-          let stale: StaleInfo | undefined;
-          const accountClass = effectiveKind === 'quota' || effectiveKind === 'auth' || effectiveKind === 'transient' || effectiveKind === 'rate_limit';
-          if (!gen.requestedAccountId && !startFailed && activeBackendId !== 'remote' && activeGroup && accountClass) {
-            const info = ctx.chainInfo?.(job.agent.name, activeGroup) ?? null;
-            if (info?.hasChain) {
-              const accounts = [...failedAccounts.entries()];
-              if (!accounts.length) accounts.push([failedAccId, msg]);
-              stale = { label: groupLabel(activeGroup), accounts, next: info.next?.label ?? null };
-            }
-          }
+          const { stale, error } = action;
 
           const hasSession = !!this.persistence.getId(job.conversationId)?.sessionId;
           const conv = e instanceof BackendError ? (e.sessionId ? job.conversationId : null) : hasSession ? job.conversationId : null;
-          let error = msg;
-          if (failedAccounts.size > 1) {
-            const details = [...failedAccounts.entries()].map(([acc, r]) => `${acc}（${r}）`).join('；');
-            error = `所有候选账号均失败：${details}`;
-          }
-          if (fellBack) {
-            error = `${error}（这是回退后的重跑；原来的 ${routeText(fellBack.from)} 也没能开始：${fellBack.reason}）`;
-          }
           if (compactPhase === 'handoff') {
             job.compactDisabled = true;
             job.turnText = '';
-            emitCompact({ phase: 'failed', detail: `交接轮失败：${error}` });
+            emitCompact({ phase: 'failed', detail: `交接轮失败：${action.detail}` });
           }
-          if (stale) error = staleSummary(stale, reasonLabel);
           this.endGen(job, gen, { state: 'error', response: '', error, conv, ...(stale ? { stale } : {}) });
           return;
         } finally {
