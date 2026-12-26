@@ -221,6 +221,10 @@
 }
 /* @spec-gen:end */
 
+/* 小号错误文字：浅色要兼顾红底通知，深色要兼顾亮内容上的半透明弹窗。 */
+:root { --danger-text: color-mix(in srgb, var(--danger) 60%, var(--text)); }
+:root[data-theme="light"] { --danger-text: color-mix(in srgb, var(--danger) 75%, var(--text)); }
+
 /* 切换主题的那一刻：所有颜色一起过渡（core/theme.ts 临时加这个类） */
 .cz-theme-fade,
 .cz-theme-fade *,
