@@ -9,7 +9,8 @@ import {
 } from '../browser/caller.js';
 import type { BackendResult, BackendRunOptions, DelegateBackend } from './backend.js';
 import type { GitRunner } from './context.js';
-import { type DelegateCtx, DelegateJobs } from './jobs.js';
+import { DelegateJobs } from './jobs.js';
+import type { DelegateCtx } from './jobTypes.js';
 import { WorkspaceLimiter } from './limiter.js';
 
 const noGit: GitRunner = async () => {

@@ -1,4 +1,4 @@
-- 按需委派/深度调研/三角色/覆盖回退/上下文/技能/权限 → principles.md
+- 按需委派/深度调研/三角色/五工具/参数校验/覆盖回退/上下文/技能/权限 → principles.md
 - 进程池/看门狗/后端/报错/用量/KiroCLI/DeepSeek Harness Node 版本与路径 → backends.md
 - agy 模型重载/模型发现/守卫/hook → agy.md
 - 自动压缩/阈值/交接续接/失败 → compact.md

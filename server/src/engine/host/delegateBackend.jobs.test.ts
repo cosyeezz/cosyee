@@ -7,7 +7,8 @@ import {
   type DelegateNotification,
 } from '@cosyee/shared';
 import type { GitRunner } from '../../delegate/context.js';
-import { type DelegateCtx, DelegateJobs, type DelegateJobsOptions } from '../../delegate/jobs.js';
+import { DelegateJobs, type DelegateJobsOptions } from '../../delegate/jobs.js';
+import type { DelegateCtx } from '../../delegate/jobTypes.js';
 import { WorkspaceLimiter } from '../../delegate/limiter.js';
 import { delegateQuota } from '../../delegate/quota.js';
 import type { RouteDeps } from '../../delegate/routes.js';

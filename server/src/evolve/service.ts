@@ -35,7 +35,8 @@ import type {
 } from '@cosyee/shared';
 import { killTree } from '../cli/process.js';
 import { isInside } from '../files.js';
-import type { DelegateJobResultInfo, DelegateLongRunInfo } from '../delegate/jobs.js';
+import type { DelegateJobResultInfo } from '../delegate/jobs.js';
+import type { DelegateLongRunInfo } from '../delegate/jobTypes.js';
 import { classifyFailure } from '../delegate/failure.js';
 import { isErrorReply } from '../delegate/replyCheck.js';
 import { evolveConfig, setOverrideIssueReporter } from '../delegate/texts.js';
