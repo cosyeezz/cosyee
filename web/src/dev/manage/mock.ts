@@ -1343,6 +1343,7 @@ export function createMockManageClient(
       return cancelled;
     },
 
+    onReconnect: () => () => {},
     subscribeLoginEvents(listener: (event: LoginFlowEvent) => void): () => void {
       flowListeners.add(listener);
       return () => {

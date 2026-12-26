@@ -1,7 +1,9 @@
 // 统一配置页外框：账号 / 代理节点 / 虚拟机。所有数据经 ManageClient 访问，登录流程经 useLoginFlow 统一管理。
 import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
-import { ACCOUNT_KIND_ENGINE } from '@cosyee/shared';
+import { AuthProfileProvider, clearAccountAuthProfile, finishProfileBinding, getAccountAuthProfile, markProfileOpened } from '../sidebar/authProfile';
+import { isFlowActive } from './logic';
+import { ACCOUNT_KIND_ENGINE, familyOfKind } from '@cosyee/shared';
 import type {
   AccountCapabilities,
   AccountKind,
@@ -86,6 +88,7 @@ export interface ManageDialogProps {
   onClose: () => void;
   initialTab?: ManageTab;
   initialKind?: AccountKind;
+  initialLogin?: { profile?: string };
   install?: boolean;
   /** 打开时直接展开这个账号的线路 */
   initialAccount?: string;
@@ -99,6 +102,7 @@ export function ManageDialog({
   onClose,
   initialTab = 'accounts',
   initialKind,
+  initialLogin,
   install,
   initialAccount,
   initialFlowId,
@@ -328,6 +332,17 @@ export function ManageDialog({
     setDraft({ draftId: windowGen, kind: targetKind, route });
   }, [loginFlow]);
 
+  const [selection, setSelection] = useState<{ flowId: string; profile: string }>();
+  const initialLoginOpened = useRef(false);
+  const entryProfile = useRef(initialLogin?.profile);
+  useEffect(() => {
+    if (!initialLogin || !initialKind || initialLoginOpened.current || !capabilitiesMap[initialKind] || !loginFlow.listReady) return;
+    initialLoginOpened.current = true;
+    const pending = loginFlow.flows.find(f => f.mine && f.kind === initialKind && isFlowActive(f.status));
+    if (pending) void loginFlow.open(pending.flowId);
+    else startAdd(initialKind, { place: 'host' });
+  }, [initialLogin, initialKind, capabilitiesMap, loginFlow, startAdd]);
+
   const startRelogin = useCallback((account: ManagedAccountView) => {
     const route = effectiveRoute(account);
     const methods = methodsForPlace(account.capabilities, route.place);
@@ -491,6 +506,22 @@ export function ManageDialog({
   };
 
   const activeFlow = loginFlow.activeFlow;
+  useEffect(() => {
+    if (activeFlow) finishProfileBinding(activeFlow);
+  }, [activeFlow]);
+  const browserProfile = useMemo(() => {
+    const flowId = activeFlow?.flowId ?? '';
+    const remembered = activeFlow?.targetAccountId && getAccountAuthProfile(activeFlow.family, activeFlow.targetAccountId);
+    const select = (profile: string) => setSelection({ flowId, profile });
+    return {
+      profile: selection?.flowId === flowId ? selection.profile : entryProfile.current || remembered || 'default',
+      select,
+      opened(profile: string) {
+        select(profile);
+        markProfileOpened(flowId, profile);
+      },
+    };
+  }, [activeFlow, selection]);
   const loginDialogOpen = Boolean(activeFlow || loginFlow.openFlowId || draft);
   const subDialogOpen = Boolean(loginDialogOpen || moving || relocateDup);
   const prevSubDialogOpenRef = useRef(false);
@@ -642,7 +673,10 @@ export function ManageDialog({
                 onChangeRoute={handleChangeRoute}
                 onPreviewRemove={(id) => client.previewRemove(kind, id)}
                 onRemoveAccount={async (id) => {
-                  await runTask(`remove-account-${id}`, () => client.removeAccount(kind, id), {
+                  await runTask(`remove-account-${id}`, async () => {
+                    await client.removeAccount(kind, id);
+                    clearAccountAuthProfile(familyOfKind(kind), id);
+                  }, {
                     success: '已移除账号',
                     refresh: true,
                   });
@@ -732,12 +766,17 @@ export function ManageDialog({
 
       {!advanced && client.topology && <NetworkReview model={client.topology} />}
       {loginDialogOpen && (
+        <AuthProfileProvider value={browserProfile}>
         <LoginDialog
           client={client}
           key={activeFlow ? activeFlow.flowId : loginFlow.openFlowId ? `loading-${loginFlow.openFlowId}` : `draft-${draft?.draftId}`}
           flow={activeFlow}
           openFlowId={loginFlow.openFlowId}
           loading={loginFlow.loadingFlow}
+          switchKind={entryProfile.current && draft && !draft.accountId ? next => {
+            setKind(next);
+            startAdd(next, draft.route);
+          } : undefined}
           draft={loginFlow.openFlowId ? null : draft}
           capabilities={capabilitiesMap[activeFlow?.kind ?? draft?.kind ?? kind]}
           env={env}
@@ -764,10 +803,12 @@ export function ManageDialog({
             void runTask(`default-${activeFlow.accountId}`, () => client.setActive(activeFlow.kind, activeFlow.accountId), { success: '已设为默认账号' });
           } : undefined}
           onHide={() => {
+            entryProfile.current = undefined;
             setDraft(null);
             loginFlow.hide();
           }}
           onCancel={async (id) => {
+            entryProfile.current = undefined;
             await loginFlow.cancel(id);
             await loadSnapshot();
           }}
@@ -781,6 +822,7 @@ export function ManageDialog({
             });
           }}
         />
+        </AuthProfileProvider>
       )}
 
       {moving && (

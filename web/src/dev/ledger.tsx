@@ -3,10 +3,9 @@
 //   scene=claude|agy|codex|kiro|empty|disabled|error|manager|overview|overview-acct|overview-empty
 //   range=1d|7d|30d（总用量场景的初始范围）
 //   theme=dark|light
-//   expand=1（自动展开首个窗口）；scene=manager&count=4|100（与 dev=account 共用模拟后端）
-import { useEffect, useMemo, useState } from 'react';
+//   expand=1（自动展开首个窗口）；scene=manager&count=4|100
+import { useEffect, useState } from 'react';
 import type {
-  AccountKey,
   LedgerBackend,
   LedgerSummaryRange,
   LedgerWindowDetail,
@@ -20,10 +19,9 @@ import { TOKEN_UNIT_ORDER, TOKEN_UNIT_STORAGE_KEY } from '../ui/ledger/format';
 import { LedgerPanel, type LedgerTarget } from '../ui/ledger/LedgerPanel';
 import { UsageOverview } from '../ui/ledger/UsageOverview';
 import { mockLedgerSummary } from './ledger-summary-mock';
-import { AccountManager } from '../ui/sidebar/AccountManager';
-import { snapshotDisplay } from '../ui/sidebar/quotaBoardData';
-import { refreshAccount, useAccountSnapshot } from '../core/accounts';
-import { accountLists } from '../core/accountView';
+import { useAccountSnapshot } from '../core/accounts';
+import { createMockManageClient } from './manage/mock';
+import { ManageDialog } from '../ui/manage/ManageDialog';
 import { installAccountSnapshotMock } from './accountSnapshotMock';
 
 const H = 3_600_000;
@@ -609,49 +607,11 @@ const SCENE_TARGETS: Record<Exclude<SceneId, 'manager' | OverviewScene>, LedgerT
 // 账本窗口保持固定时间；仅管理面板使用与账号模拟页一致的实时采样时钟。
 installAccountSnapshotMock(new URLSearchParams(location.search), Date.now(), import.meta.hot);
 
-// 账本场景仍直达管理面板；登录、编辑对话框在 dev=account 单独验收。
-const rename = (save: (id: string, label: string) => Promise<unknown>) =>
-  async ({ id }: AccountKey | { id: string }, label: string) => { await save(id, label); return true; };
-const pick = (run: (id: string) => Promise<unknown>) => ({ id }: { id: string }) => { void run(id); };
-const managerActions = {
-  onAdd: () => {}, onRelogin: () => {}, onEditApi: () => {}, onReloginAgy: () => {}, onReloginCodex: () => {},
-  onRename: rename(api.setAccountLabel), onRemove: pick(api.removeAccount), onDedupe: api.dedupeAccounts,
-  onSwitchAgy: pick(api.switchAgyAccount), onRenameAgy: rename(api.setAgyLabel), onRemoveAgy: pick(api.removeAgyAccount), onDedupeAgy: api.dedupeAgyAccounts,
-  onSwitchCodex: pick(api.switchCodexAccount), onRenameCodex: rename(api.setCodexLabel), onRemoveCodex: pick(api.removeCodexAccount), onDedupeCodex: api.dedupeCodexAccounts,
-  onSwitchPi: pick(api.switchPiAccount), onRenamePi: rename(api.setPiLabel), onRemovePi: pick(api.removePiAccount), onDedupePi: api.dedupePiAccounts,
-  onSwitchDsh: pick(api.switchDshAccount), onRenameDsh: rename(api.setDshLabel), onRemoveDsh: pick(api.removeDshAccount), onDedupeDsh: api.dedupeDshAccounts,
-  onSwitchCodeBuddy: pick(api.switchCodeBuddyAccount), onRenameCodeBuddy: rename(api.setCodeBuddyLabel), onRemoveCodeBuddy: pick(api.removeCodeBuddyAccount), onDedupeCodeBuddy: api.dedupeCodeBuddyAccounts,
-  onToggleQuota: api.setShownInQuota, onSetDisabled: api.setAccountDisabled, onSetMaxRuns: api.setAccountMaxRuns,
-  onSetDelegateDefault: api.setDelegateDefaultAccount,
-};
 
 function LedgerManager({ onClose }: { onClose: () => void }) {
   const snapshot = useAccountSnapshot();
-  const display = useMemo(() => snapshotDisplay(snapshot?.rows), [snapshot?.rows]);
-  const [pending, setPending] = useState(new Set<string>());
-  const refresh = async (key: AccountKey) => {
-    const id = `${key.family}:${key.id}`;
-    setPending(prev => new Set(prev).add(id));
-    try { await refreshAccount(key); }
-    finally { setPending(prev => { const next = new Set(prev); next.delete(id); return next; }); }
-  };
-  const [now, setNow] = useState(Date.now);
-  useEffect(() => {
-    const timer = window.setInterval(() => setNow(Date.now()), 60_000);
-    return () => window.clearInterval(timer);
-  }, []);
-  if (!snapshot) return null;
-  const lists = accountLists(snapshot, { forDisplay: true });
-  return (
-    <AccountManager
-      {...managerActions}
-      snapshot={snapshot} sources={display.sources} pending={pending} onRefresh={refresh}
-      data={lists.claude} agyData={lists.agy} codexData={lists.codex}
-      piData={lists.pi} dshData={lists.dsh} codebuddyData={lists.codebuddy}
-      quotas={display.quotas} kiroBalances={display.kiroBalances}
-      now={now} error={null} agySwitching={null} codexSwitching={null} covered={false} onClose={onClose}
-    />
-  );
+  const [client] = useState(createMockManageClient);
+  return snapshot ? <ManageDialog client={client} onClose={onClose} /> : null;
 }
 
 // 替换 api 方法（不连后端）

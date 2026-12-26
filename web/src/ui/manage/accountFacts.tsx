@@ -5,8 +5,8 @@ import { loginExpiry, subscriptionEstimate } from '../usage/format';
 
 export function accountFacts(a: ManagedAccountView, row?: AccountRow) {
   const guest = a.place === 'vm';
-  const canRename = a.family === 'claude' ? !row?.isDefault && (a.kind !== 'api' || !!(row && 'codebuddy' in row && row.codebuddy))
-    : a.kind !== 'codex' || !row?.isDefault;
+  // 接口账号旧界面在编辑表单里改备注名，新表单不带备注名，所以这里也给改名入口。
+  const canRename = !row?.isDefault || (a.family !== 'claude' && a.kind !== 'codex');
   const canTest = a.loggedIn && !(a.kind === 'claude' && row?.login?.expiresAt != null && row.login.expiresAt <= Date.now());
   const quota = a.capabilities.supportsQuota && hasQuotaData(a.kind, {
     authMode: row && 'authMode' in row ? row.authMode : undefined,

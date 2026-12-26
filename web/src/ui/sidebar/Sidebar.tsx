@@ -10,7 +10,6 @@ import { lazyRetry } from '../../core/lazyRetry';
 import { ErrorBoundary } from '../kit';
 import { Icon } from '../icons/Icon';
 import { AccountFace } from './AccountFace';
-import { ACCOUNT_AUTH_EVENT, normalizeAccountAuthKind, type AccountAuthDetail, type AccountAuthKind } from './authProfile';
 import { ConfirmActionButton, useDeletePreview } from './ActionButtons';
 
 const loadAccountMenu = () => import('./AccountMenu');
@@ -41,8 +40,6 @@ export interface SidebarProps {
   account: Account | null;
   /** 账号信息有变化但没有整页刷新时递增（并行模式下切换新会话用的账号等）：账号菜单重新读取 */
   accountVersion?: number;
-  /** 是否远程访问（bootstrap.remote）：Codex 登录对话框默认选设备码 */
-  remote?: boolean;
   /** 本机跨机协作目录：「跨机协作」组头悬停显示 */
   collabDir?: string | null;
   /**
@@ -84,7 +81,6 @@ export const Sidebar = memo(function Sidebar({
   currentSessionId,
   account,
   accountVersion = 0,
-  remote = false,
   collabDir = null,
   evolveFocusId = null,
   onNewSession,
@@ -403,37 +399,19 @@ export const Sidebar = memo(function Sidebar({
 
       {/* 底部账户栏：首屏只渲染轻量按钮，点击（或带 ?add=kiro 深链）后再按需加载完整账号弹层与管理面板 */}
       <div className="cz-sidebar__account">
-        <LazyAccountMenu account={account} version={accountVersion} remote={remote} />
+        <LazyAccountMenu account={account} version={accountVersion} />
       </div>
       </div>
     </SessionCardProvider>
   );
 });
 
-function LazyAccountMenu({ account, version, remote }: { account: Account | null; version: number; remote: boolean }) {
-  const [loaded, setLoaded] = useState(() =>
-    typeof window !== 'undefined' && new URLSearchParams(window.location.search).get('add') === 'kiro',
-  );
+function LazyAccountMenu({ account, version }: { account: Account | null; version: number }) {
+  const [loaded, setLoaded] = useState(false);
   const [openOnLoad, setOpenOnLoad] = useState(false);
-  const [authRequest, setAuthRequest] = useState<{ profile: string; kind: AccountAuthKind; seq: number } | null>(null);
   const [AccountMenu, setAccountMenu] = useState(makeAccountMenu);
   // 空闲时预加载账号弹层分块，点击时不用等网络；与 lazy 复用同一个分块
   useEffect(() => scheduleIdle(() => void loadAccountMenu().catch(() => {}), { delayMs: 3000, timeoutMs: 6000 }), []);
-  // 保险箱条目发起账号授权时按需加载并透传指定浏览器身份与服务商
-  useEffect(() => {
-    const onAuth = (e: Event) => {
-      if (e.defaultPrevented) return;
-      const detail = (e as CustomEvent<Partial<AccountAuthDetail> | null>).detail;
-      const profile = detail?.profile;
-      if (typeof profile !== 'string' || !profile.trim()) return;
-      e.preventDefault();
-      const kind = normalizeAccountAuthKind(detail?.kind);
-      setAuthRequest((prev) => ({ profile: profile.trim(), kind, seq: (prev?.seq ?? 0) + 1 }));
-      setLoaded(true);
-    };
-    window.addEventListener(ACCOUNT_AUTH_EVENT, onAuth);
-    return () => window.removeEventListener(ACCOUNT_AUTH_EVENT, onAuth);
-  }, []);
 
   const trigger = (failed?: () => void) => (
     <div className="cz-sidebar__account-wrap">
@@ -469,7 +447,7 @@ function LazyAccountMenu({ account, version, remote }: { account: Account | null
       }
     >
       <Suspense fallback={trigger()}>
-        <AccountMenu account={account} version={version} remote={remote} initialOpen={openOnLoad} authRequest={authRequest} />
+        <AccountMenu account={account} version={version} initialOpen={openOnLoad} />
       </Suspense>
     </ErrorBoundary>
   );

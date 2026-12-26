@@ -16,7 +16,7 @@ import { BrandIcon } from '../icons/BrandIcon';
 import { Icon } from '../icons/Icon';
 import { Button } from '../kit';
 import { CliInstall, CLI_OF } from './CliInstall';
-import { KiroEngines } from '../sidebar/AccountManager';
+import { KiroEngines } from './KiroEngines';
 import { AccountRow, type RemovalCheck, type RowMenuItem, type RowSummary } from '../sidebar/AccountManagerRow';
 import { UsageOverview, type UsageOverviewTarget } from '../ledger/UsageOverview';
 import { AccountTools } from './AccountTools';
