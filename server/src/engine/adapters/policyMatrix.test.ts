@@ -43,7 +43,7 @@ import {
   nativeTools,
   validate as codexValidate,
 } from './codex/common/resources.js';
-import { textConfig } from './codex/pool.js';
+import { codexDisabledFeatures, textConfig } from './codex/pool.js';
 import {
   disabledPlugins as dshDisabledPlugins,
   patchArgs as dshPatchArgs,
@@ -766,6 +766,38 @@ afterAll(async () => {
 });
 
 describe('七引擎权限对照矩阵', () => {
+  it.each(ENGINES)('%s：独立委派停用、主会话不继承调优、会话停用', async engine => {
+    const deny = { claude: 'NotebookEdit', codex: 'custom_feat', agy: 'run_command', pi: 'ls',
+      codebuddy: 'WebFetch', dsh: 'tool-web', kirocli: 'fs_write' }[engine];
+    const tuning = { deny: [deny] };
+    const chat = await resolveWithHost(workRoot, engine, 'chat', { tuning, deny: ['vault_save'] });
+    expect(chat.resources.tuning).toBeUndefined();
+    expect(chat.resources.cosyeeTools.map(t => t.name)).not.toContain('vault_save');
+    expect(chat.resources.cosyeeTools.map(t => t.name)).toContain('vault_search');
+    const { resources } = await resolveWithHost(workRoot, engine, 'delegate', { tuning });
+    const start = makeSpec(workRoot, 'delegate', { engine, resources, unattended: true });
+    switch (engine) {
+      case 'claude': expect(claudePolicy(start).allows(deny)).toBe(false); break;
+      case 'codex': expect(codexDisabledFeatures(resources.tuning)).toContain(deny); break;
+      case 'agy': expect(agyAgentForSpec(start).tools).toContain(deny); break; // 全部候选锁定
+      case 'pi': {
+        expect(resources.tuning).toBeUndefined();
+        const pi = await resolveWithHost(workRoot, engine, 'delegate', { tuning: { allow: ['ls'] }, tools: { disable: ['ls'] } });
+        expect(pi.resources.tuning).toBeUndefined();
+        expect(pi.resources.tools.disable).toContain('ls');
+        break;
+      }
+      case 'codebuddy': {
+        const dir = await mkdtemp(path.join(workRoot, 'deny-'));
+        await codeBuddyArgs(dir, resources.tools, '', undefined, resources.tuning);
+        expect(JSON.parse(await readFile(path.join(dir, 'settings.json'), 'utf8')).permissions.deny).toContain(deny);
+        break;
+      }
+      case 'dsh': expect(dshDisabledPlugins(resources.tools, resources.tuning)).toContain(deny); break;
+      case 'kirocli': expect((await kiroMeta(start)).kiro.customAgents[0].excludedTools).toContain(deny); break;
+    }
+  });
+
   describe('1. Claude', () => {
     it('默认 / 只读 / 无人值守 / 纯文本 / 锁定 / only / disable（主会话与委派，走生产装配）', async () => {
       for (const session of SESSIONS) {
