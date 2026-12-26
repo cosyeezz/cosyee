@@ -86,7 +86,7 @@ it.each(['失败', '取消', '超时', '重启'])('agy 新增%s不改默认账�
   await h.wait(flowId, 'waiting');
   expect(hasStagingMarker(h.dir)).toBe(true);
   expect(h.db.snapshot()).toEqual(before);
-  expect(() => h.manager.startLogin({})).toThrow(/已有/);
+  await expect(h.manager.beginAccountLogin(h.ctx)).rejects.toThrow(/已有/);
   if (mode === '失败') h.finish(1);
   if (mode === '取消') await h.facade.cancelLogin(flowId);
   if (mode === '重启') {
@@ -198,17 +198,18 @@ it('agy 虚拟机备份第二个文件失败时，两个原件均保留', async 
   expect(h.changed).toHaveBeenCalledTimes(1);
 });
 
-it('agy 旧入口对照并阻止新入口', async () => {
+it('agy 取消后可再登录，新句柄仍拒绝并发启动', async () => {
   const h = setup();
   const first = h.start();
   await h.wait(first.flowId, 'waiting');
   await h.facade.cancelLogin(first.flowId);
-  const old = h.manager.startLogin({ label: 'note' });
-  expect(old.status).toBe('starting');
+  const next = h.start();
+  expect(next.status).toBe('preparing');
+  await h.wait(next.flowId, 'waiting');
   await expect(h.manager.beginAccountLogin({ ...h.ctx, signal: new AbortController().signal })).rejects.toMatchObject({ code: 'CONFLICT', error: { retryable: true } });
   h.finish();
   const id = path.basename(h.dir);
-  expect(h.manager.getLogin(old.loginId)).toMatchObject({ status: 'done', accountId: id });
+  expect(await h.wait(next.flowId, 'done')).toBe(id);
   expect(h.db.get({ family: 'agy', id })).toMatchObject({ label: 'note', dir: h.dir });
   expect(h.changed).toHaveBeenCalledTimes(1);
 });
@@ -233,8 +234,9 @@ for (const place of ['host', 'vm'] as const) it.each(['空', '重复', '回滚']
   h.finish();
   if (mode !== '空') {
     await h.wait(flowId, 'duplicate');
-    const other = h.manager.startLogin({});
-    h.manager.cancelLogin(other.loginId);
+    const other = h.start();
+    await h.wait(other.flowId, 'waiting');
+    await h.facade.cancelLogin(other.flowId);
     await new Promise(resolve => setImmediate(resolve));
     if (mode === '回滚') {
       const write = h.db.write.bind(h.db);
