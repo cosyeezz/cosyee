@@ -137,10 +137,10 @@ export function createAdapter(type: Family, options: HostOptions, createDriver: 
     type, label, icon: type, history: 'runtime', accounts, site, createDriver, watchAccounts: options.watchAccounts,
     capabilities: [...REQUIRED_CAPS, 'steer', 'fork', 'compact', 'images', 'ask', 'plan', 'effort', 'quota', 'login',
       ...codex ? ['rewind'] : []].map(id => ({ id, version: 1 })),
-    async defaultAccount({ kind }) {
+    async defaultAccount({ preferDelegate, kind }) {
       const entries = list();
       const all = await accounts(entries);
-      const preferred = kind === 'delegate' && all.find((a, i) => entries[i].delegateDefault && a.state === 'ready');
+      const preferred = (preferDelegate ?? kind === 'delegate') && all.find((a, i) => entries[i].delegateDefault && a.state === 'ready');
       return (preferred || all.find(a => a.isDefault))?.ref.accountId ?? null;
     },
     async guestInstall() {

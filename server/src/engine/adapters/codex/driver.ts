@@ -3,6 +3,7 @@ import { preferContextWindow, resolveContextWindow, type ContextWindowResult, ty
 import { N, parseAccount, SR } from '../../../delegate/codexProtocol.js';
 import { fault, notSent, type DriverAccount, type DriverCompactOptions, type DriverContext, type DriverInventory, type DriverMessage,
   type DriverPatch, type DriverStart, type EngineDriver, type EngineProcessInfo } from '../../contract.js';
+import { resolveDriverSpec } from '../../spec.js';
 import { currentStartSignal } from '../../shared/startScope.js';
 import { codexNativeHidden, expand, identityEnv, imageBlock, instructions, inventory, validate, type Emit } from './common/resources.js';
 import { cancelled, checkCancelled, locate, rpcError, waitFor, type Cli, type Json, type Waiter } from './common/rpc.js';
@@ -105,15 +106,16 @@ export function codexAutoCompactLimit(model: string | null | undefined): number 
 }
 
 export function configFor(spec: DriverStart, url: string) {
+  const sessionSpec = resolveDriverSpec('codex', spec);
   const config: Json = {};
-  for (const [key, value] of Object.entries(identityEnv(spec))) config['shell_environment_policy.set.' + key] = value;
+  for (const [key, value] of Object.entries(identityEnv(sessionSpec))) config['shell_environment_policy.set.' + key] = value;
   const limit = codexAutoCompactLimit(spec.model);
   if (limit) {
     config.model_auto_compact_token_limit = limit;
     config.model_auto_compact_token_limit_scope = 'total';
   }
   const policy = spec.resources.tools;
-  if (spec.ephemeral) return { ...config, ...textConfig };
+  if (sessionSpec.persistence === 'ephemeral') return { ...config, ...textConfig };
   if (policy.only) {
     if (codexNativeHidden(policy, 'exec_command')) config['features.shell_tool'] = false;
     if (codexNativeHidden(policy, 'view_image')) config['features.view_image'] = false;
@@ -133,14 +135,15 @@ export function configFor(spec: DriverStart, url: string) {
       ...(otherDisabled ? { enabled: false }
         : enabled ? { enabled_tools: enabled, enabled: !!enabled.length } : {}),
       disabled_tools: forServer(policy.disable ?? []),
-      // 默认的 auto 会让部分未声明只读的工具免询问，计划模式就拦不住，所以每次都问宿主。
-      ...(spec.kind === 'chat' && !spec.unattended ? { default_tools_approval_mode: 'prompt' } : {}),
+      // 默认的 auto 会让部分未声明只读的工具免询问，计划模式就拦不住，所以交互会话每次都问宿主。
+      ...(sessionSpec.policy.interactive ? { default_tools_approval_mode: 'prompt' } : {}),
     };
   }
   return config;
 }
 
 async function input(spec: DriverStart, messages: DriverMessage[]) {
+  const sessionSpec = resolveDriverSpec('codex', spec);
   const items: Json[] = [];
   for (const m of messages) {
     for (const block of await expand(spec, m.content)) {
@@ -150,7 +153,7 @@ async function input(spec: DriverStart, messages: DriverMessage[]) {
         for (const match of text.matchAll(/@"([^"]+\.(?:png|jpe?g|gif|webp))"/gi)) {
           items.push({ type: 'localImage', path: path.resolve(spec.cwd, match[1]) });
         }
-      } else if (block.path && spec.kind !== 'delegate') {
+      } else if (block.path && sessionSpec.launch.pool !== 'task') {
         items.push({ type: 'localImage', path: path.resolve(spec.cwd, block.path) });
       } else {
         const b = await imageBlock(block, spec.cwd);
@@ -200,7 +203,8 @@ export class CodexSession extends Session {
 
   async open(signal: AbortSignal, claim: (id: string) => void) {
     const spec = this.spec;
-    const purpose = spec.ephemeral ? 'text' : spec.kind === 'delegate' ? 'delegate' : 'chat';
+    const ephemeral = this.sessionSpec.persistence === 'ephemeral';
+    const purpose = ephemeral ? 'text' : this.sessionSpec.launch.pool === 'task' ? 'delegate' : 'chat';
     const resume = spec.native?.id;
     await this.bridge.listen();
     this.lease = await this.pool.acquire(spec.account, spec.cwd, purpose, signal,
@@ -209,7 +213,7 @@ export class CodexSession extends Session {
     checkCancelled(signal);
     const params = {
       threadId: spec.native?.id, cwd: spec.cwd, model: spec.model, developerInstructions: instructions(spec),
-      config: { ...configFor(spec, this.bridge.url), ...hooks }, ...(spec.ephemeral ? { ephemeral: true, environments: [], sandbox: 'read-only' } : {}),
+      config: { ...configFor(spec, this.bridge.url), ...hooks }, ...(ephemeral ? { ephemeral: true, environments: [], sandbox: 'read-only' } : {}),
     };
     // resume 的累计用量会早于响应到达。只接收基线，绝不重放历史消息。
     if (resume) {
@@ -354,10 +358,10 @@ export class CodexSession extends Session {
     const model = this.spec.model || this.model;
     const entry = this.catalog.find(m => m.id === model);
     if (entry?.images === false && blocks.some(b => b.type !== 'text')) throw fault('UNSUPPORTED', '模型不接受图片');
-    const textOnly = this.spec.ephemeral;
+    const textOnly = this.sessionSpec.persistence === 'ephemeral' || Boolean(this.sessionSpec.launch.textOnly);
     const requested = this.spec.effort;
     const effort = requested && (!entry || entry.efforts.includes(requested)) ? requested : entry?.defaultEffort ?? entry?.efforts[0];
-    if (!textOnly && normal.length && this.spec.kind === 'chat') {
+    if (!textOnly && normal.length && this.sessionSpec.visibility === 'sidebar') {
       const reminders = await this.reminders();
       if (reminders.length) hidden.unshift({ messageId: 'cosyee-hidden:' + t.turnId, source: 'system',
         content: reminders.map(text => ({ type: 'text', text })) });
@@ -387,7 +391,7 @@ export class CodexSession extends Session {
       const { turn } = await this.rpc.call('turn/start', {
         threadId: this.id, cwd: this.spec.cwd, input: blocks, model, effort,
         clientUserMessageId: (normal[0] ?? hidden[0]).messageId,
-        approvalPolicy: textOnly || this.bridge.unattended ? 'never' : 'untrusted', approvalsReviewer: 'user',
+        approvalPolicy: textOnly || !this.sessionSpec.policy.interactive || this.bridge.unattended ? 'never' : 'untrusted', approvalsReviewer: 'user',
         sandboxPolicy: textOnly ? { type: 'readOnly', networkAccess: false } :
           { type: this.bridge.readOnly ? 'readOnly' : 'dangerFullAccess' },
         ...(textOnly ? { environments: [] } : {}),
@@ -465,7 +469,7 @@ export class CodexSession extends Session {
 
   /** 仅委派会话取消急停：无回合号时等 500ms 宽限期，到期独占结束进程、共享退役并中止本次 turn/start。 */
   cancelDelegate() {
-    if (this.spec.kind !== 'delegate' || !this.turn) return;
+    if (this.sessionSpec.launch.pool !== 'task' || !this.turn) return;
     if (this.turnId) {
       void this.interrupt();
       return;
@@ -551,7 +555,7 @@ export class CodexSession extends Session {
       case SR.fileApproval: return { decision: yes && this.files.has(p.itemId) ? 'accept' : 'decline' };
       case SR.permissionsApproval: return { permissions: yes ? p.permissions ?? {} : {}, scope: 'turn' };
       case SR.legacyExecApproval:
-      case SR.legacyPatchApproval: return { decision: yes && this.spec.kind === 'delegate' ? 'approved' : 'denied' };
+      case SR.legacyPatchApproval: return { decision: yes && this.sessionSpec.launch.pool === 'task' ? 'approved' : 'denied' };
       case SR.userInput: {
         const questions: Json[] = p.questions ?? [];
         if (!allow || questions.some(q => q.isSecret)) return { answers: {} };
@@ -894,7 +898,7 @@ export class CodexSession extends Session {
         }
       } else if (this.native && this.rpc.listeners.get(this.id) === this) {
         this.rpc.listeners.delete(this.id);
-        if (!this.rpc.closed && (this.spec.kind === 'delegate' || this.spec.ephemeral)) {
+        if (!this.rpc.closed && (this.sessionSpec.launch.pool === 'task' || this.sessionSpec.persistence === 'ephemeral')) {
           await this.rpc.call('thread/unsubscribe', { threadId: this.id }, 5000).catch(() => { force = true; });
         }
       }

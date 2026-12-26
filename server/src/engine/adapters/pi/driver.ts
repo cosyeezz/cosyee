@@ -5,6 +5,7 @@ import path from 'node:path';
 import { preferContextWindow, resolveContextWindow, type ContextWindowResult, type EngineCompaction, type EngineError, type EngineModel } from '@cosyee/shared';
 import { fault, notSent, type DriverCompactOptions, type DriverContext, type DriverInventory, type DriverMessage,
   type DriverPatch, type DriverStart, type NativeSessionRef } from '../../contract.js';
+import { resolveDriverSpec, type SessionSpec } from '../../spec.js';
 import { safeName } from '../acp/migrate.js';
 import { effectivePolicy, policyAllowed } from '../acp/policy.js';
 import { systemText, textContent } from '../acp/resources.js';
@@ -72,6 +73,7 @@ async function images(messages: DriverMessage[], cwd: string) {
 }
 
 export class PiSession extends Session {
+  private readonly sessionSpec: SessionSpec;
   private file = '';
   private seen?: DriverInventory;
   private streamed = new Set<number>();
@@ -88,6 +90,7 @@ export class PiSession extends Session {
 
   constructor(ctx: DriverContext, cli: Cli, spec: DriverStart, emit: Emit, dir: string) {
     super(ctx, cli, spec, emit, dir, 'pi');
+    this.sessionSpec = resolveDriverSpec('pi', spec);
   }
 
   protected override finish(rawReason: string, error?: EngineError) {
@@ -109,7 +112,7 @@ export class PiSession extends Session {
   protected override hasGate() { return true; }
 
   private permitted(name: string) {
-    const policy = effectivePolicy(this.resources.tools, this.spec.unattended);
+    const policy = effectivePolicy(this.resources.tools, !this.sessionSpec.policy.interactive);
     const tool = this.resources.cosyeeTools.find(t => t.name === name);
     if (tool) return policyAllowed('pi', policy, 'mcp__cosyee__' + name, tool.category);
     if (name.startsWith('mcp__')) return this.resources.mcp.some(m => name.startsWith('mcp__' + m.name + '__')) &&
@@ -150,8 +153,9 @@ export class PiSession extends Session {
     }
     const exclude = Object.keys(native).filter(n => !this.permitted(n));
     if (exclude.length) args.push('--exclude-tools', exclude.join(','));
-    const active = (s.kind === 'delegate' ? ['read', 'grep', 'find', 'ls', 'bash', 'edit', 'write', 'powershell'] :
-      ['read', 'bash', 'edit', 'write']).filter(n => this.permitted(n));
+    const bootNative = this.sessionSpec.launch.bootNativeTools ?? 'main';
+    const active = (bootNative === 'full' ? ['read', 'grep', 'find', 'ls', 'bash', 'edit', 'write', 'powershell'] :
+      bootNative === 'none' ? [] : ['read', 'bash', 'edit', 'write']).filter(n => this.permitted(n));
     if (s.resources.tools.only) for (const n of s.resources.tools.only) {
       if (Object.hasOwn(native, n) && this.permitted(n) && !active.includes(n)) active.push(n);
     }
@@ -201,7 +205,7 @@ export class PiSession extends Session {
       };
     };
     // 宿主按本会话编号核对启动归属，核对后再换成发起会话（缺父会话号时传空串指示宿主省略 COSYEE_SESSION_ID）。
-    const identity = identityEnv(s);
+    const identity = identityEnv(this.sessionSpec);
     Object.assign(env, identity, { COSYEE_SESSION_ID: s.sessionId,
       COSYEE_PI_PARENT_SESSION: identity.COSYEE_SESSION_ID ?? '',
       COSYEE_PI_PIPE: this.bridge.pipe,
@@ -214,7 +218,8 @@ export class PiSession extends Session {
     const prepared = (refresh ? await callPrepare : await callPrepare.catch(() => null)) as { ticket?: number } | null;
     modelRevisions.set(this, piModelsRevision(s.account.home));
     if (this.closed) throw fault('SESSION_CLOSED', '会话已关闭');
-    if (s.kind === 'oneshot' && s.ephemeral && s.unattended && s.cwd === this.ctx.workDir &&
+    if (this.sessionSpec.launch.textOnly && this.sessionSpec.persistence === 'ephemeral' &&
+        !this.sessionSpec.policy.interactive && s.cwd === this.ctx.workDir &&
         s.systemPrompt === '' && s.resources.tools.only?.length === 0 && !s.resources.mcp.length &&
         !s.resources.cosyeeTools.length && !s.resources.skills.length) {
       Object.defineProperty(env, piModelProbe, { value: {
@@ -473,7 +478,7 @@ export class PiSession extends Session {
     this.stopReason = 'stop';
     const compact = /^\/compact(?:\s+([\s\S]*))?$/.exec(params.message.trim());
     let reminders: string[] = [];
-    if (!compact && !this.spec.ephemeral && this.spec.kind === 'chat') {
+    if (!compact && this.sessionSpec.persistence === 'durable' && this.sessionSpec.visibility === 'sidebar') {
       reminders = await this.reminders();
       if (reminders.length) params.message = [...reminders, params.message].join('\n\n');
       try {
@@ -517,7 +522,7 @@ export class PiSession extends Session {
     this.interrupted = true;
     this.bridge.cancel();
     this.watch(10_000, () => this.crash(fault('TIMEOUT', '中断 Pi 超时').error));
-    const closing = this.spec.kind === 'delegate' && piCancelClose.getStore() === this.spec.sessionId;
+    const closing = this.sessionSpec.launch.pool === 'task' && piCancelClose.getStore() === this.spec.sessionId;
     try {
       await this.rpc.request('abort', {}, closing ? 500 : 5000);
     } catch (e) {

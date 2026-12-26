@@ -2,6 +2,7 @@ import { randomUUID } from 'node:crypto';
 import type { ConfigField, ConfigFieldResult, ContextWindowSource, EngineContextUsage, EngineError, EngineReply, EngineUsage } from '@cosyee/shared';
 import { EngineFault, fault, toEngineError, type DriverCompactOptions, type DriverContext, type DriverInventory, type DriverMessage, type DriverPatch,
   type DriverSession, type DriverStart, type NativeSessionRef } from '../../../contract.js';
+import { resolveDriverSpec, type SessionSpec } from '../../../spec.js';
 import { CcShaper, type EngineEvent } from './frames.js';
 import { Bridge, codexNativeHidden, effectivePolicy, nativeTools, validate, type Emit, type Family } from './resources.js';
 import type { Json, Listener } from './rpc.js';
@@ -12,6 +13,7 @@ export type Limits = Partial<Record<'first' | 'idle' | 'tool' | 'compact' | 'can
 
 export abstract class Session implements DriverSession, Listener {
   native: NativeSessionRef | null = null;
+  protected readonly sessionSpec: SessionSpec;
   protected readonly bridge: Bridge;
   protected model: string;
   protected effort?: string | null;
@@ -35,6 +37,7 @@ export abstract class Session implements DriverSession, Listener {
 
   constructor(protected type: Family, protected ctx: DriverContext, protected spec: DriverStart,
     protected emit: Emit, protected limits: Limits = {}) {
+    this.sessionSpec = resolveDriverSpec(type, spec);
     this.model = spec.model ?? '';
     this.effort = spec.effort;
     this.bridge = new Bridge(type, ctx, spec, emit);
@@ -65,7 +68,7 @@ export abstract class Session implements DriverSession, Listener {
   async context() { return this.contextValue; }
   async inventory(): Promise<DriverInventory> {
     const { tools, mcp } = this.bridge.inventory();
-    const policy = effectivePolicy(this.spec.resources.tools, this.spec.unattended);
+    const policy = effectivePolicy(this.spec.resources.tools, !this.sessionSpec.policy.interactive);
     const native = nativeTools(this.type, this.model).map(t => {
       if (this.type !== 'codex') return t;
       // apply_patch 没有启动隐藏开关，只有按配置确认隐藏的工具才能标 visible:false。
@@ -80,10 +83,10 @@ export abstract class Session implements DriverSession, Listener {
     const fields: Settings = {};
     if (p.resources) {
       try {
-        validate(this.type, p.resources, this.spec.ephemeral);
+        validate(this.type, p.resources, this.sessionSpec.persistence === 'ephemeral');
         this.bridge.update(p.resources);
-        // 委派和定时任务放开只读后，要重启才有新工具；主会话等下次启动再带上，不为此重启。
-        const restart = ['delegate', 'automation'].includes(this.spec.kind) && this.bridge.hasNewBootTools();
+        // 放开只读后按会话属性决定是否需要重启生效新工具。
+        const restart = Boolean(this.sessionSpec.launch.restartOnNewTools) && this.bridge.hasNewBootTools();
         fields.tools = { effective: 'next-start', enforced: !restart };
         fields.skills = fields.mcp = { effective: 'next-start' };
       } catch (e) {
