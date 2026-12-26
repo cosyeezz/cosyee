@@ -23,7 +23,7 @@ paths:
   - server/src/engine/conformance/
   - server/src/engine/consumers/bridge.ts
   - server/src/egress/topology.ts
-  - server/src/egress/kiro.ts
+  - server/src/engine/host/kiro.ts
   - server/src/egress/network.ts
   - server/src/egress/gateway.ts
   - server/src/egress/subscription.ts
@@ -78,7 +78,7 @@ paths:
 ## 虚拟机里的 Claude
 
 - 安装：版本固定在 `engine/host/virtualPlacement.ts` 的常量（现为 2.1.357），取 npm 平台包 `@anthropic-ai/claude-code-linux-x64` 里的原生程序，按 sha512 校验。入口包 `@anthropic-ai/claude-code` 在虚拟机里是占位脚本，不能用。下载在账号自己的网络命名空间里进行，节点不通就报错，不改走虚拟机默认网络。升级时版本和校验值要一起改。
-- 账号：虚拟机模式下新加的 Claude 账号放在 `engine-isolated/accounts/claude/<id>`，由 `accounts/isolated.ts` 判断。凭据在沙箱里挂到 `/storage`；`/home/self/.claude` 是临时目录，沙箱关闭就没了。本机已有的 Claude 账号、CodeBuddy 和 Kiro 桥接账号一律拒绝。
+- 账号：选择虚拟机的新 Claude 账号放在 `engine-isolated/accounts/claude/<id>`，由 `accounts/isolated.ts` 判断。凭据在沙箱里挂到 `/storage`；`/home/self/.claude` 是临时目录，沙箱关闭就没了。本机已有的 Claude 账号、CodeBuddy 和 Kiro 桥接账号一律拒绝。
 - 登录顺序：加号只登记，不起进程；在「虚拟机与网络」选好节点；再点重新登录。登录命令在虚拟机里跑，界面拿到的是本实例的 `/api/accounts/login/<loginId>/open`。必须用「Claude 登录 · 账号名」这个浏览器身份打开，用其他身份返回 409 并提示该选哪个。真正的登录地址不下发给界面，也不写日志。
 - 首次打开虚拟机浏览器要下载运行环境，实测约 4 分钟。登录页可能出现人机验证，只能由用户本人完成。
 - 资源：不带入本机用户级设置、插件和 MCP，项目 `.mcp.json` 也不带入。
@@ -87,9 +87,9 @@ paths:
 - 换节点会重建出口，进行中的请求会中断重试；同一会话可以接着用，重启服务后也可以续发。
 - 本机旁路：独立账号的任何本机启动和本机请求都拒绝，总闸在 `claude/bin.ts` 的 `claudeEnv`、`apiFlagEnv`，报 `ACCOUNT_UNAVAILABLE`。新增会用到 Claude 账号目录的本机入口时，先用 `isIsolatedDir` 判断。
 - 额度、模型列表和连通性测试只走虚拟机，未绑节点或虚拟机没运行就留空或报原因，不回落本机。定时采集只在出口已是 `ok` 时进行，不为它启动虚拟机；取不到不记为采集失败。
-- 暂不支持：重置探测；API 账号拉取模型列表（提示手动填写）；在虚拟机模式新建 Kiro、CodeBuddy 桥接的 Claude 账号。
-- 委派：默认账号和候选只取独立账号，没有时为空，不落回本机默认账号；是否可用不看本机有没有装 `claude`。选中的独立账号没登录时只换另一个独立账号。
-- 本机 Claude 账号（默认账号和本机目录里的账号）在虚拟机模式一律不能用：连通性测试和重置探测报错并提示重新添加账号，额度和模型列表留空，辅助任务也不从本机启动 Claude。判断集中在 `accounts/index.ts` 的 `noHost`，新增入口要先过它。
+- 虚拟机账号不支持重置探测，API 账号手动填写模型。CodeBuddy 桥接只走本机。
+- 两处账号同时展示。委派、默认和换号排除未选位置的账号；虚拟机账号不看本机是否安装 CLI。显式委派目录按目标账号校验，存本机路径，运行时映射为客体路径；只读会话不可再叠加可写挂载。
+- 本机账号不受虚拟机故障影响；虚拟机账号不得回落本机。`accounts/index.ts` 的 `noHost` 仍检查隔离目录。
 
 ## 踩坑
 
@@ -129,7 +129,7 @@ paths:
 
 - 工具权限、驱动登记和模型可见性分别记录，未知可见性保留 null。AgentList、AgentStart、AgentAppend、AgentCancel、AgentResult 与 CapabilitySearch 仅属于主会话的宿主命名空间。外部 MCP 同名项不继承权限。名称和目录定义本身不会注册执行处理者。
 
-- 进程放置由受信启动方打开，持有拓扑锁直到关闭。启动阶段不因虚拟机打不开、网络配置损坏或锁被占用而阻止进界面，发消息时再按目标账号检查并提示（详见 [vm-delegates.md](vm-delegates.md) 与 [local-dual.md](local-dual.md)）。本机模式下仍绑着节点的账号只拒绝它自己，切回本机不再要求先解绑全部账号；占锁、网络配置损坏或虚拟机名写错处理后仍需重启。wsl2 要求固定的 Codex 与 Pi 版本（Claude 版本是代码常量）、已停机的专用发行版和匹配的本机账号绑定。VM 桥接复用同一网络、闸门和账号绑定，宿主直连仍受系统代理影响。
+- 进程放置由受信启动方打开，持有拓扑锁直到关闭。启动阶段不因虚拟机打不开、网络配置损坏或锁被占用而阻止进界面，发消息时再按目标账号检查并提示（详见 [vm-delegates.md](vm-delegates.md) 与 [local-dual.md](local-dual.md)）。本机账号不看旧节点绑定；占锁、网络配置损坏或虚拟机名写错只阻断虚拟机账号，处理后需重启。Codex、Pi、DSH、CodeBuddy 仅支持本机。VM 桥接复用同一网络、闸门和账号绑定，宿主直连仍受系统代理影响。
 
 - 停止委派时，直接投递的消息按原轮次等开轮或投递结束。已受理但未开轮的队首和恢复批次仍受保护，不能撤回，也不必等待开轮。驱动等待接收期间允许中断已发布的原轮次，真实队列撤回仍串行。停止请求不代表中断成功，终态以驱动事件为准。迟到的停止不得作用于下一轮。见 server/src/engine/runtime/promptControl.test.ts。
 

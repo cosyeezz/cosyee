@@ -35,6 +35,37 @@ function event(s: AccountSnapshot, patch: Partial<AccountCommit> = {}): AccountC
 }
 
 describe('AccountSnapshotIndex', () => {
+  it('同一快照七类账号：两处同列，留空不做默认、换号或子代理候选', () => {
+    const families = ['claude', 'agy', 'codex', 'pi', 'codebuddy', 'dsh'] as const;
+    const records = families.flatMap(family => [
+      account(family, `${family}-unset`, 1, { place: undefined }),
+      account(family, `${family}-host`, 2),
+      account(family, `${family}-next`, 3, { place: family === 'claude' || family === 'agy' ? 'vm' : 'host' }),
+    ]);
+    for (const [i, place] of ([undefined, 'host', 'vm'] as const).entries()) {
+      records.push(account('claude', `kiro-${place ?? 'unset'}`, 4 + i, { place, api: { kind: 'kiro' } }));
+    }
+    const initial = state(records);
+    for (const family of families) initial.active[family] = `${family}-unset`;
+    initial.delegateDefaults.kirocli = 'kiro-unset';
+    const index = new AccountSnapshotIndex(initial, {
+      kiroRuntime: () => ({ proxy: 'ready', credential: 'unknown', legacy: false, kirocliInstalled: true }),
+    });
+    const rows = index.snapshot().rows;
+    const options = index.subagentAccounts(true);
+    expect(rows.filter(r => r.place === null)).toHaveLength(7);
+    expect(rows.filter(r => r.place === 'vm')).toHaveLength(3);
+    expect(options.some(o => o.id.endsWith('-unset'))).toBe(false);
+    for (const family of families) {
+      const id = `${family}-host`;
+      expect(rows.find(r => r.family === family && r.active)?.id).toBe(id);
+      expect(index.accountUsage({ family, id })).toMatchObject({ isDefault: true, nextDefault: `${family}-next` });
+      expect(options.filter(o => o.backend === family).map(o => o.id)).toEqual(expect.arrayContaining([id, `${family}-next`]));
+    }
+    expect(index.accountUsage({ family: 'claude', id: 'kiro-host' })?.delegateDefault).toContain('kirocli');
+    expect(options.filter(o => o.backend === 'kirocli').map(o => o.id)).toEqual(['kiro-host', 'kiro-vm']);
+  });
+
   it('直接输入的对象、非法枚举及回显的认证信息不能进入快照、增量或重建结果', () => {
     const raw = 'opaque-raw-123';
     const auth = 'opaque-auth-456';

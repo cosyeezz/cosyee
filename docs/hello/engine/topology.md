@@ -17,7 +17,7 @@ paths:
 ## 页面
 
 - 入口在右侧栏最下方的「虚拟机与网络」（`web/src/ui/network/NetworkSection.tsx`），能直接开关虚拟机，点「打开」进独立窗口（`NetworkPanel.tsx`）。首次读取返回 404 时整个模块不显示，其他错误照常显示，不能当成不支持。
-- 虚拟机开关由服务端记住（`topology.ts` 的 `rememberVm`），重启后恢复原状态，没装过不会自动安装。前端不存。
+- 重启服务不恢复开机状态，不读取旧的 `on`。虚拟机卡片经 `/api/vm-policy` 显示占用数、空闲分钟数（默认 10）和后台常驻；使用时按需启动，首次安装须手动确认。
 - 窗口默认是拓扑图（`NetworkTopology.tsx`），点齿轮进配置页（`ConfigPage.tsx`），配置页按 Esc 先回拓扑图。两页共用一个 `TopologyModel` 和同一套弹窗，都能管理分组。
 - 选择类（选节点、换分组）用 `NodePicker` / `AnchorPanel`，锚在触发元素旁，窄于 600px 变底部抽屉；填表和确认类用居中的原生 `<dialog>`。不用系统下拉框。`NodePicker` 放在原生 `<dialog>` 里时要传 `container`，否则弹层会被盖住。
 - 账号只能在代理的分组之间拖。本机和代理之间不能拖，因为虚拟机里的账号要单独登录；点账号打开的面板仍可跨过去。锁定的账号拖不动，会提示原因。
@@ -73,10 +73,7 @@ paths:
 
 ## Kiro
 
-- 每个 Namespace 一个 kiro.rs 实例，直连的账号共用一个；每个账号一组，每组恰好一条凭据。
-- `kiro-instances/owner.lock` 保证同一时间只有一个宿主写凭据。锁只在单机内有效，多台机器不能共用数据目录。能确认原进程已死的残留锁才会自动回收，判断不了就保留。
-- 迁移时先停源和目标两个实例，等最后一次凭据刷新落盘，再移动凭据。失败会写回原内容；写回也失败就标记损坏并保留锁，需要人工处理。
-- 取地址走 `KiroEndpoints.resolve(account)`，每次现取，不要缓存。迁移期间会返回 `CONFLICT`，重试即可。
+- 仅本机 Kiro 账号需要 kiro.rs，`resolveLocalKiroEndpoint` 拒绝隔离账号。虚拟机账号单独登录；网络变更不移动凭据。共享登录态的成员按 `loginId` 联动。
 
 ## 改哪里
 
@@ -84,11 +81,11 @@ paths:
 |---|---|
 | 预览、应用、接口、降级白名单 | `topology.ts` |
 | 虚拟机安装与状态 | `../vm/vm.ts` |
-| 虚拟机启停、占用与空闲策略（尚未接线） | `../vm/lifecycle.ts` |
+| 虚拟机启停、占用与空闲策略 | `../vm/lifecycle.ts` |
 | 各种变更怎么合成新配置 | `changes.ts` |
 | 配置读写与锁、虚拟机策略持久化 | `store.ts`、`lock.ts` |
 | 节点、订阅解析和脱敏 | `nodes.ts`、`subscription.ts` |
 | netns、网关、浏览器出口 | `network.ts`、`gateway.ts` |
-| Kiro 实例与凭据 | `kiro.ts` |
+| Kiro 本机端点 | `../engine/host/kiro.ts` |
 
 排空语义的测试在 `topology.test.ts`（用真实 `RuntimeGate`）。真实虚拟机网络只有 `*.wsl.*.test.ts` 覆盖，默认不跑。

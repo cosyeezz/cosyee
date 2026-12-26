@@ -380,6 +380,15 @@ describe('独立账号目录（isolated）', () => {
         return { accounts, id, dir: accounts.dirFor(id)!, child, exit: (code: number | null) => exit(code), stop, end, page, profile, spawnLogin };
       }
 
+      it('同时装配两种登录器时，本机新账号只启动本机登录', async () => {
+        const start = vi.fn(async () => {});
+        const t = await setup(start);
+        const login = t.accounts.startLogin({ place: 'host', label: '本机' });
+        expect(t.spawnLogin).toHaveBeenCalledOnce();
+        expect(start).not.toHaveBeenCalled();
+        t.accounts.cancelLogin(login.loginId);
+      });
+
       it('真实地址只交给登录页，授权码送达，成功后登记展示信息', async () => {
         const t = await setup();
         const { loginId } = t.accounts.startLogin({ accountId: t.id });

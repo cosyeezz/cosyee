@@ -552,7 +552,7 @@ export class AgyAccounts {
 
   /** 账号的身份哈希：已存哈希优先，其次令牌文件里的邮箱，最后探测缓存里的邮箱 */
   private identityHashOf(a: StoredAccount): string | null {
-    return a.identityHash ?? hashEmail(readTokenEmail(a.dir)) ?? hashEmail(this.cache.get(a.id)?.email);
+    return a.identityHash ?? (isIsolatedDir(a.dir, 'agy') ? null : hashEmail(readTokenEmail(a.dir))) ?? hashEmail(this.cache.get(a.id)?.email);
   }
 
   /** 把账号按身份哈希分为「列表保留项」与「去重隐藏项」；优先级 当前账号 > 最早添加；未知身份不去重 */
@@ -580,7 +580,7 @@ export class AgyAccounts {
           active: a.id === active,
           isDefault: false,
           running: this.deps.running?.(a.id) ?? 0,
-          email: usable ? readTokenEmail(a.dir) ?? c?.email ?? null : null,
+          email: usable && !isIsolatedDir(a.dir, 'agy') ? readTokenEmail(a.dir) ?? c?.email ?? null : c?.email ?? null,
           quota: c?.quota ?? null,
         } satisfies AgyAccountEntry,
       };
@@ -1754,7 +1754,7 @@ export class AgyAccounts {
   private loginIdentity(job: LoginJob) {
     const email = readTokenEmail(job.loginDir);
     const hash = hashEmail(email) ?? job.identityHash;
-    const duplicate = !!hash && this.s.list.some(a => a.id !== job.target && this.vm(a.id) && this.usable(a.dir) && this.identityHashOf(a) === hash);
+    const duplicate = !!hash && this.s.list.some(a => a.id !== job.target && this.vm(a.id) === !!job.vm && this.usable(a.dir) && this.identityHashOf(a) === hash);
     return { email, hash, duplicate };
   }
 

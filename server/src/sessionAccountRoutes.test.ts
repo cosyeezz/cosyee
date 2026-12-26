@@ -65,6 +65,7 @@ async function openStore(tmp: string) {
   const store = new StateStore(path.join(tmp, 'state.json'));
   stores.push(store);
   await store.load();
+  store.accountDb.seedPlaces([{ key: { family: 'claude', id: 'default' }, place: 'host' }]);
   return store;
 }
 

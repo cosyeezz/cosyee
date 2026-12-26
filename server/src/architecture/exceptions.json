@@ -461,7 +461,7 @@
     },
     {
       "file": "server/src/server.ts",
-      "count": 90,
+      "count": 89,
       "reason": "路由与服务编排按引擎名分支，协调器与能力注册表接管后清除"
     },
     {
@@ -855,22 +855,6 @@
     {
       "file": "server/src/accounts/types.ts",
       "reason": "等块 8a 第二段装配"
-    },
-    {
-      "file": "server/src/egress/entry/entry.ts",
-      "reason": "未接入的虚拟机出站入口骨架，随出站代理接入或清理后清除"
-    },
-    {
-      "file": "server/src/egress/entry/index.ts",
-      "reason": "未接入的虚拟机出站入口骨架，随出站代理接入或清理后清除"
-    },
-    {
-      "file": "server/src/egress/entry/io.ts",
-      "reason": "未接入的虚拟机出站入口骨架，随出站代理接入或清理后清除"
-    },
-    {
-      "file": "server/src/egress/entry/tunnel.ts",
-      "reason": "未接入的虚拟机出站入口骨架，随出站代理接入或清理后清除"
     },
     {
       "file": "server/src/engine/consumers/bridge.ts",

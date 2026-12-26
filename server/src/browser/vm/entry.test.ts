@@ -39,6 +39,13 @@ afterEach(async () => {
 });
 
 describe('虚拟机浏览器入口', () => {
+  it('同一入口按身份分流，查询位置不启动会话', async () => {
+    const { agent, browserEgress } = setup(false);
+    browserEgress.set('guest', 'ns-1');
+    await expect(agent('location', { profile })).resolves.toEqual({ guest: false });
+    await expect(agent('location', { profile: 'guest' })).resolves.toEqual({ guest: true });
+  });
+
   it.each([true, false])('未绑定、没有拓扑都拒绝打开（已注入：%s）', async inject => {
     const { user, sandbox, entry } = setup(false, inject);
     await expect(user('new')).rejects.toThrow(/绑定账号网络/);

@@ -27,7 +27,7 @@ import type { AddressInfo } from 'node:net';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { sanitizeIdleCompact } from '@cosyee/shared';
-import { backendForGroup, DELEGATE_BACKEND_IDS, DIRECT_NAMESPACE_ID, familyForBackend, isDelegateBackendId, isMainEngineId, KIROCLI_NOT_INSTALLED, type AccountRef, type ClientMsg, type DelegateAccountGroup, type DelegateBackendId, type DelegateEffort, type DelegateModelList, type PriceTable, type ServerMsg, type SubagentAccountOption, type UsageInfo } from '@cosyee/shared';
+import { backendForGroup, DELEGATE_BACKEND_IDS, DIRECT_NAMESPACE_ID, familyForBackend, isDelegateBackendId, isMainEngineId, KIROCLI_NOT_INSTALLED, type ClientMsg, type DelegateAccountGroup, type DelegateBackendId, type DelegateEffort, type DelegateModelList, type PriceTable, type ServerMsg, type SubagentAccountOption, type UsageInfo } from '@cosyee/shared';
 import { WebSocket, WebSocketServer } from 'ws';
 import { AccountProvider } from './account.js';
 import { AgyAccounts } from './accounts/agy.js';
@@ -45,7 +45,8 @@ import { pickCodeBuddyTestModel, pickCodexTestModel, pickDshTestModel, pickPiTes
 import { loginProfileId, type LoginProfileType } from './egress/loginProfile.js';
 import { isIsolatedDir } from './accounts/isolated.js';
 import { filterRunnableAccounts } from './accounts/subagent-accounts.js';
-import { hasKiroCredential, isLegacyKiro, isVmKiro } from './accounts/api-config.js';
+import { resolveLocalKiroEndpoint } from './engine/host/kiro.js';
+import { hasKiroCredential, isVmKiro } from './accounts/api-config.js';
 import { AccountService } from './accounts/account-service.js';
 import { accountPlacesSource, backfillAccountPlaces } from './accounts/place-backfill.js';
 import { acquireAccountUse, assertAccountAvailable } from './accounts/account-purge.js';
@@ -1483,7 +1484,7 @@ async function assembleServer(
         exclude,
         list.map((a) => ({
           id: a.id,
-          loggedIn: a.loggedIn && accounts!.validateTarget(a.id).ok,
+          loggedIn: a.loggedIn && canRun('claude', a.id) && accounts!.validateTarget(a.id).ok,
           isApi: Boolean(a.api || a.kiro || accounts!.isApi(a.id)),
           usage: usages.get(a.id)?.peek() ?? null,
         })),
@@ -2462,7 +2463,7 @@ async function assembleServer(
   const loginStore = createLoginStore(vault);
   const keepLogin = new KeepLoginService({
     store: loginStore,
-    listProfiles: () => browser.status().profiles.map(p => p.id),
+    listProfiles: () => browser.status().profiles.filter(p => !browserBlocked?.(p.id)).map(p => p.id),
     profileBlocked: browserBlocked,
     isVaultLocked: () => !vault.isEnabled() || vault.isLocked(),
     awaitMigration: true,
@@ -3304,24 +3305,4 @@ export function suggestAccountFromQuota(
     }
   }
   return best;
-}
-
-export interface LocalKiroPoolDeps {
-  namespaceOf?: (ref: AccountRef) => string | null | undefined;
-  kiroTarget: (accountId: string) => { dir?: string | null } | null | undefined;
-  resolveApi: (accountId: string, dir?: string | null) => { baseUrl: string; kiro?: Parameters<typeof isLegacyKiro>[0] } | null | undefined;
-}
-
-/** 解析本机 Kiro CLI 账号对应的端点；非本机、非 kirocli、已绑定隔离环境或非新版 Kiro 配置时拒绝。 */
-export function resolveLocalKiroEndpoint(
-  ref: AccountRef,
-  deps: LocalKiroPoolDeps,
-): { namespaceId: null; group: string; credentialId: number; baseUrl: string } {
-  // 本机实例按账号分组；绑定隔离环境的账号不得改走本机端点。
-  if (ref.machine !== 'local' || ref.type !== 'kirocli' || deps.namespaceOf?.(ref) != null)
-    throw new Error('没有对应位置的 Kiro 实例');
-  const target = deps.kiroTarget(ref.accountId);
-  const api = target && deps.resolveApi(ref.accountId, target.dir);
-  if (!api?.kiro || !hasKiroCredential(api.kiro)) throw new Error('Kiro 账号配置不可用');
-  return { namespaceId: null, group: ref.accountId, credentialId: api.kiro.credentialId, baseUrl: api.baseUrl };
 }

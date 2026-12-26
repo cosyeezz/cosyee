@@ -195,6 +195,7 @@ describe('CodexAccounts 管理、缓存与三种登录', () => {
     const root = path.join(tmp, 'codex-accounts');
     const home = 'baseHome' in opts ? opts.baseHome?.() ?? path.join(root, 'default') : baseHome;
     store = new StateStore(path.join(tmp, 'state.json'), { defaultDirs: { codex: home } });
+    store.accountDb.seedPlaces([{ key: { family: 'codex', id: 'default' }, place: 'host' }]);
     fs.mkdirSync(baseHome, { recursive: true });
     fs.mkdirSync(root, { recursive: true });
     let clock = 1_700_000_000_000;

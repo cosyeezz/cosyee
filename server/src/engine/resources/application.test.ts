@@ -55,6 +55,12 @@ const request = (o: Partial<ResourceRequest> = {}): ResourceRequest =>
   (testResourceRequest({ type: 'claude', accountId: 'a', cwd, kind: 'chat', unattended: false, ephemeral: false, paths, ...o }));
 
 describe('虚拟机里的主会话资源', () => {
+  it('只读会话按客体路径只读挂载工作目录', async () => {
+    const readOnly = createResourceResolver(() => ({ configDir: accountDir, pluginDir, definitions: [], prompt: () => '', policy: { readOnly: true } }));
+    const { mounts } = await readOnly.resolve(request());
+    expect(mounts.filter(m => m.host === cwd)).toEqual([{ host: cwd, guest: paths.toGuest(cwd), mode: 'ro' }]);
+  });
+
   it('Claude 能用内置 Skill，不带入本机账号和项目授权的 MCP', async () => {
     const { resources, mounts } = await resolver().resolve(request());
     const dir = path.join(pluginDir, 'skills', 'mine');

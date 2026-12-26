@@ -17,14 +17,11 @@ import { changedSpaces, NamespaceNetworks } from './network.js';
 import { legacySource, publicNode, publicSubscription, validId, type LegacySource } from './nodes.js';
 import { loginProfileAccount, loginProfileId, loginProfileType } from './loginProfile.js';
 import { check, TopologyStore, type Configuration } from './store.js';
-import type { KiroMove, KiroPool } from './kiro.js';
 import { createVmLifecycle, type VmLifecycle } from '../vm/lifecycle.js';
 import { isInstallRequiredError } from '../vm/vm.js';
 
 export interface TopologyAccount extends EngineAccountInfo {
   groupLabel: string;
-  /** Claude 的 Kiro 账号和 Kiro CLI 都提供同一个实际分组 ID。 */
-  kiroId?: string;
   /** 这种账号还不能在虚拟机里运行的原因；有值时也不能绑定。 */
   unsupported?: string;
   /** 只能选直连的原因；这种账号在本机运行。 */
@@ -44,7 +41,6 @@ export interface TopologyOptions {
   readOnly?: boolean;
   /** 这次不能运行的原因；有值时只能查看 */
   blocked?: string;
-  kiro?: KiroPool;
   push?(event: Extract<ServerMsg, { t: 'engine.topology' }>): void;
 }
 
@@ -52,7 +48,6 @@ interface Entry extends Awaited<ReturnType<typeof plan>> {
   catalogId: string;
   spaces: Set<string>;
   stop: TopologyMember[];
-  migrations: Map<string, KiroMove>;
   scope: string;
   impact: TopologyImpact;
   expires: number;
@@ -244,7 +239,6 @@ export class TopologyService {
     const [accounts, profiles] = await Promise.all([this.o.accounts(), this.o.browsers.list()]);
     const members: TopologyMemberInfo[] = [];
     const groups = new Map<string, TopologyMemberInfo[]>();
-    const kiro = new Map<string, string>();
     const unsupported = this.o.blocked ?? (this.o.readOnly ? '未启用虚拟机执行环境' :
       vm.state === 'unsupported' ? vm.reason || '本机不支持虚拟机' : undefined);
     const seen = new Set<string>();
@@ -262,8 +256,7 @@ export class TopologyService {
         ...(this.o.readOnly && namespaceId !== null && !a.locked ? { unbindOnly: true } : {}),
         namespaceId, active: 0,
       };
-      if (a.kiroId) kiro.set(key(member), a.kiroId);
-      const login = a.loginId || (a.kiroId && 'kiro:' + a.kiroId);
+      const login = a.loginId;
       if (login) {
         const group = groups.get(login) ?? [];
         group.push(info);
@@ -309,11 +302,11 @@ export class TopologyService {
           namespaceId: b.namespaceId, locked: '浏览器配置已删除，只能解除绑定', unbindOnly: true, missing: true, active: 0,
         });
     }
-    return { members, kiro };
+    return { members };
   }
 
   async view(): Promise<TopologyView> {
-    const vm = await this.o.vm.status();
+    const vm = this.lifecycle.status();
     const [{ members }, legacy] = await Promise.all([this.catalog(vm), this.legacy()]);
     const refs = members.map(m => m.member).filter(account).map(a => this.ref(a));
     const counts = new Map<string, number>();
@@ -347,24 +340,17 @@ export class TopologyService {
   /** 不从客户端接收候选配置。只留有时限、数量受限的一次性快照，应用时不再次下载订阅。 */
   private async prepare(request: TopologyRequest, previous?: Entry): Promise<Entry> {
     this.version(request);
-    const { members, kiro } = await this.catalog(await this.o.vm.status());
-    const catalogId = digest([members.map(({ active, ...m }) => m), [...kiro]]);
+    const { members } = await this.catalog(this.lifecycle.status());
+    const catalogId = digest(members.map(({ active, ...m }) => m));
     const reuse = previous && previous.catalogId === catalogId;
     const { next, moves, blocked } = reuse ? previous : await plan(this.config, request.changes, members, {
       fetch: this.o.subscriptionFetch, legacy: await this.legacy(),
     });
     const spaces = changedSpaces(this.config, next);
     const effects = new Map<string, 'stop' | 'reconnect'>();
-    const migrations = new Map<string, KiroMove>();
-    for (const move of moves) {
-      effects.set(key(move.member), 'stop');
-      const id = kiro.get(key(move.member));
-      if (id && !this.o.readOnly) migrations.set(id, { id, from: move.from, to: move.to });
-    }
-    const restart = new Set([...migrations.values()].flatMap(m => [m.from, m.to]));
+    for (const move of moves) effects.set(key(move.member), 'stop');
     for (const { member, namespaceId } of members) {
       const k = key(member);
-      if (kiro.has(k) && restart.has(namespaceId)) effects.set(k, 'stop');
       if (!effects.has(k) && namespaceId && spaces.has(namespaceId)) effects.set(k, 'reconnect');
     }
     const affected = members.map(m => m.member).filter(m => effects.has(key(m)));
@@ -376,7 +362,7 @@ export class TopologyService {
     ]);
     const impact: TopologyImpact = {
       token: randomUUID(), moves,
-      blocked: blocked || (migrations.size && !this.o.kiro ? 'Kiro 服务尚未就绪，无法安全移交凭据' : undefined),
+      blocked,
       sessions: sessions.map(({ sessionId, title, kind, type, accountId, running }) => ({
         sessionId, title, kind, type, accountId, running,
         effect: effects.get(key({ kind: 'account', type, accountId }))!,
@@ -396,10 +382,10 @@ export class TopologyService {
     };
     const stop = affected.filter(m => effects.get(key(m)) === 'stop').sort((a, b) => key(a).localeCompare(key(b)));
     const holders = stop.filter(account).map(m => this.o.gate.holders(this.ref(m)));
-    const scope = digest([{ ...impact, token: '' }, holders, stop, [...migrations]]);
+    const scope = digest([{ ...impact, token: '' }, holders, stop]);
     this.version(request);
     return {
-      next, moves, blocked, catalogId, spaces, stop, migrations, scope, impact,
+      next, moves, blocked, catalogId, spaces, stop, scope, impact,
       expires: Date.now() + 120_000, requestId: digest([request.version, request.changes]),
     };
   }
@@ -443,8 +429,7 @@ export class TopologyService {
             this.notify([...p.moves.map(m => m.member), ...p.next.bindings.filter(b =>
               p.spaces.has(b.namespaceId) || renamed.has(b.namespaceId))]);
           };
-          await this.network.switch(p.spaces, () => p.migrations.size ?
-            this.o.kiro!.transfer([...p.migrations.values()], publish) : publish());
+          await this.network.switch(p.spaces, publish);
         };
         // 固定顺序嵌套，最后一个账号也排空后才允许改变绑定。
         const lock = (i: number): Promise<void> => i === refs.length ? apply() :
@@ -559,7 +544,6 @@ export class TopologyService {
     this.closed = true;
     for (const fn of this.release) fn();
     this.previews.clear();
-    await this.o.kiro?.close();
     await this.network.close();
   }
 }

@@ -91,6 +91,28 @@ describe('DelegateJobs remote routing', () => {
     jobs.endWrapUp();
   });
 
+  it.each([['vm', 'host'], ['host', 'vm']])('父会话 %s → %s：显式目录交给目标后端和账号换算', async (parent, target) => {
+    const done: DelegateNotification[] = [];
+    const jobs = new DelegateJobs({ sessionId: parent, git: noGit, limiter: new WorkspaceLimiter(),
+      onEvents: () => {}, onFinish: n => done.push(n) });
+    const source = makeBackend('agy', async () => { throw new Error('不应启动父后端'); });
+    source.hostDirectory = vi.fn(() => { throw new Error('不应由父后端解析'); });
+    const child = makeBackend('claude', async o => {
+      expect(o.cwd).toBe(process.cwd());
+      return { stopReason: 'end_turn', response: '完成', sessionId: 'child', accountId: target, toolCalls: 0 };
+    });
+    child.hostDirectory = vi.fn(() => process.cwd());
+    const cwd = parent === 'vm' ? '/mnt/f/project' : 'F:/project';
+    const result = await jobs.callTool('delegate', { agent: 'general-purpose', description: '读目录', prompt: '检查', cwd }, {
+      cwd: process.cwd(), backend: source, backendFor: () => child, agents: { configDir: '', cwd: '', disabled: [] },
+      route: () => ({ backend: child, accountId: target, defaults: { model: null, effort: null } }),
+    }, 'tu_cwd', new AbortController().signal);
+    expect(child.hostDirectory).toHaveBeenCalledWith(cwd, target);
+    expect(source.hostDirectory).not.toHaveBeenCalled();
+    extractConvId(result);
+    await waitUntil(() => done.length === 1);
+  });
+
   it('passes origin, emits DELEGATE_ROUTE_SUBTYPE with backend remote, and does not infer group as claude', async () => {
     setRemoteAgentsProvider(() => [makeRemoteAgent('mac-mini')]);
 
