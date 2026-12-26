@@ -296,7 +296,7 @@ describe('AgyAccounts 没有账号时', () => {
   it('列表为空、没有当前账号、未登录', () => {
     const h = makeHarness();
     h.accounts.init();
-    expect(h.accounts.list()).toEqual({ installed: true, list: [], login: null });
+    expect(h.accounts.list()).toEqual({ installed: true, list: [] });
     expect(h.accounts.activeId()).toBeNull();
     expect(h.accounts.activeAccount()).toBeNull();
     expect(h.accounts.activeLoggedIn()).toBe(false);
@@ -306,7 +306,7 @@ describe('AgyAccounts 没有账号时', () => {
 
   it('agy 未安装：installed=false、list=[]、句柄 503、流程明确失败', async () => {
     const h = makeHarness({ agyPath: null });
-    expect(h.accounts.list()).toEqual({ installed: false, list: [], login: null });
+    expect(h.accounts.list()).toEqual({ installed: false, list: [] });
     await expect(h.accounts.beginAccountLogin({ kind: 'agy', mode: 'add', route: { place: 'host' }, flowId: 'missing',
       accountId: 'missing1', dir: agyRoot, signal: new AbortController().signal, onWaiting() {} })).rejects.toMatchObject({ status: 503 });
     expect((await h.wait(h.start(), 'failed')).error).toContain('没有安装');
@@ -1663,7 +1663,7 @@ describe('AgyAccounts 额度与账号信息刷新', () => {
     // 未安装 agy 时不探测
     const hNoAgy = makeHarness({ agyPath: null, spawnProbe, probeStatus });
     addStored(hNoAgy, 'acc00003', 1);
-    expect(hNoAgy.accounts.list()).toEqual({ installed: false, list: [], login: null });
+    expect(hNoAgy.accounts.list()).toEqual({ installed: false, list: [] });
     await tick();
     expect(spawnProbe).toHaveBeenCalledTimes(2);
 

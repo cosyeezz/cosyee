@@ -89,7 +89,7 @@ export function mockQuota(row: AccountRow): UnifiedQuotaSnapshot {
 function initialSnapshot(params: URLSearchParams, now: number): AccountSnapshot {
   const ledger = params.get('dev') === 'ledger';
   const enabled = (family: AccountFamily) => !['none', 'missing'].includes(params.get(family) ?? '');
-  const familyState = (family: AccountFamily) => ({ installed: params.get(family) !== 'missing', login: null, duplicates: 0 });
+  const familyState = (family: AccountFamily) => ({ installed: params.get(family) !== 'missing', duplicates: 0 });
   const base = (id: string, label = '') => common(id, label, now);
   const loggedOut = { status: 'loggedOut' as const, checkedAt: now, lastLoginAt: null, expiresAt: null };
   const usage = (limits: UsageInfo['limits']) => sample({ kind: 'claude' as const, info: { at: now, limits } }, now);
@@ -354,9 +354,7 @@ export function createAccountSnapshotMock(params: URLSearchParams, now = Date.no
         prompt: kind === 'pi' ? codePrompt : null } }),
     };
     flows.set(flow.flowId, flow);
-    const login = failed ? null : { status: 'waiting' as const, accountId: null };
-    const receipt = commit({ families: { [family]: { ...state.families[family], login } } });
-    return { ...receipt, value: flow };
+    return { ...commit(), value: flow };
   }
   const dlg = params.get('dlg');
   if ((isAccountFamily(dlg) || dlg === 'kiro') && ['waiting', 'failed'].includes(params.get('state') ?? '')) {
@@ -372,27 +370,27 @@ export function createAccountSnapshotMock(params: URLSearchParams, now = Date.no
     if (path === loginPath || path.startsWith(loginPath + '/')) {
       if (url.search) throw new Error('无效登录查询');
       if (method === 'GET' && path === loginPath) {
-        return [...flows.values()].filter(f => f.status === 'waiting').map(({ waiting, ...view }) => ({ ...view, hasWaitingPrompt: !!waiting?.prompt, hasDuplicate: false, mine: true }));
+        return [...flows.values()].filter(f => f.status === 'waiting').map(({ waiting, ...view }) => ({ ...view, hasWaitingPrompt: !!waiting, hasDuplicate: false, mine: true }));
       }
       if (path !== loginPath) {
         const [id, action, extra] = path.slice(loginPath.length + 1).split('/');
         const flow = flows.get(id);
         if (!flow) return new Response('{}', { status: 404 });
-        const { family, kind } = flow;
+        const { kind } = flow;
         if (method === 'GET' && !action) {
           if (params.get('loginError') === '1') throw new Error('模拟登录查询失败');
           if (flow.status === 'waiting' && kind === 'codex' && !pending && !dlg) {
             const accountId = `${kind}-new-${++seq}`;
             const row = newAccount(kind, flow, accountId, clock());
             Object.assign(flow, { status: 'done', accountId, waiting: undefined });
-            const { delta } = commit({ upserts: [row], families: { [family]: { ...state.families[family], login: null } } });
+            const { delta } = commit({ upserts: [row] });
             if (delta) push?.({ t: 'accounts.delta', delta });
           }
           return flow;
         }
         if (method === 'POST' && action === 'cancel' && !extra) {
           flows.delete(id);
-          return write(commit({ families: { [family]: { ...state.families[family], login: null } } }), { status: 'failed' });
+          return write(commit(), { status: 'failed' });
         }
         throw new Error('无效登录查询');
       }
@@ -461,8 +459,10 @@ export function createAccountSnapshotMock(params: URLSearchParams, now = Date.no
     if (!target || !isAccountKind(target[1])) throw new Error('模拟页未开放该请求');
     const family = familyOfKind(target[1]);
     const key = { family, id };
+    const busy = (includeAdd: boolean) => [...flows.values()].some(flow => flow.family === family && flow.status === 'waiting'
+      && (flow.targetAccountId === id || (includeAdd && !flow.targetAccountId)));
     if (action === 'purge') {
-      if (body.confirm !== 'purge' || 'force' in body || id === 'default' || state.families[family].login?.accountId === id
+      if (body.confirm !== 'purge' || 'force' in body || id === 'default' || busy(false)
         || !state.removed.some(r => matches(r, key) && r.kind === target[1]) || state.rows.some(r => matches(r, key))) throw new Error('请单独确认清理已移除的账号');
       return write(commit({ removedRemovals: [key] }));
     }
@@ -474,9 +474,7 @@ export function createAccountSnapshotMock(params: URLSearchParams, now = Date.no
         if (body.disabled && row.active) throw new Error('请先切换当前账号');
         return write(commit({ upserts: [{ ...row, disabled: !!body.disabled }] }));
       case 'remove': {
-        const login = state.families[family].login;
-        if ('force' in body || row.running || row.isDefault || row.id === 'default'
-          || (login && (!login.accountId || login.accountId === id))) throw new Error('账号受保护或正在使用');
+        if ('force' in body || row.running || row.isDefault || row.id === 'default' || busy(true)) throw new Error('账号受保护或正在使用');
         return write(remove(row));
       }
     }

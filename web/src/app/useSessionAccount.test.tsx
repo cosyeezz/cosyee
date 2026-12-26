@@ -22,7 +22,6 @@ let latestApi: ReturnType<typeof useSessionAccount> | null = null;
 const emptyPricing: PriceTable = { source: 'builtin', fetchedAt: 0, models: [] };
 
 const sampleAccounts = (ids: { id: string; name: string; active?: boolean }[]): AccountList => ({
-  login: null,
   list: ids.map((x, i) => ({
     id: x.id,
     label: '',
@@ -55,7 +54,7 @@ import { mockQuota } from '../dev/accountSnapshotMock';
 
 function snapshot(rows: AccountRow[]): AccountSnapshot {
   rows = rows.map(row => ({ ...row, unifiedQuota: mockQuota(row) }));
-  const state = { installed: true, duplicates: 0, login: null };
+  const state = { installed: true, duplicates: 0 };
   return {
     revision: 1, rows, removed: [], apiGroups: {}, displayGroups: [], delegateDefaults: {},
     families: {

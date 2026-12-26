@@ -460,17 +460,9 @@ export class AccountSnapshotIndex {
     const result = {} as AccountFamilyStates;
     for (const family of ACCOUNT_FAMILIES) {
       const source = given?.[family];
-      const login = source?.login;
-      const status = choice(login?.status, 'starting', 'waiting', 'done', 'failed');
-      const method = choice(login?.method, 'chatgpt', 'deviceAuth', 'apiKey', 'account');
-      const provider = text(login?.provider, 64);
       const count = this.duplicates.get(family) ?? 0;
       const state: AccountFamilyStates[AccountFamily] = {
         installed: source?.installed === true, duplicates: count,
-        login: login && status ? {
-          status, accountId: validId(login.accountId) ? login.accountId : null,
-          ...(method && { method }), ...(provider && { provider }),
-        } : null,
       };
       Object.assign(result, { [family]: state });
     }

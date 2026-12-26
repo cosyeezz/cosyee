@@ -986,8 +986,8 @@ export class LoginFlowManager {
       // 协议完成后即可清理登录子进程与端口转发（受 cleanupTimeoutMs 限制；超时或异常记 warning 后照常提交）
       this.clearTimeoutTimer(flow);
       flow.handle = null;
-      // Kiro 换入后还可能等待旧凭据回收，期间不能继续展示已消费的设备码。
-      if (flow.kind === 'kiro' && flow.waiting) this.transition(flow, flow.status, { waiting: undefined });
+      // 清理和提交可能耗时，期间不再展示已消费的提示。
+      if (flow.waiting) this.transition(flow, flow.status, { waiting: undefined });
       const cleanRes = await this.cleanupFlowHandle(flow, handle, token);
       if (this.isAttemptAborted(flow, token, abort)) {
         return;

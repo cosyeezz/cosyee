@@ -359,7 +359,7 @@ const until = async (fn: () => boolean, ms = 3000) => {
 describe('CodeBuddyAccounts', () => {
   it('没装 CLI：列表为空，不能登录', async () => {
     const { acc } = await setup({ resolveCodeBuddy: () => null });
-    expect(acc.list()).toMatchObject({ installed: false, list: [], login: null });
+    expect(acc.list()).toMatchObject({ installed: false, list: [] });
     expect(await failure({ method: 'importLocal' })).toMatch(/没有安装/);
   });
 

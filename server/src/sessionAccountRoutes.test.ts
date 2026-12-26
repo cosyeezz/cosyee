@@ -44,7 +44,7 @@ let scheduler: Scheduler | undefined;
 function makeSnapshots(store: StateStore) {
   scheduler = new Scheduler(); // 只用提交订阅与真实索引，不启动采集或调度。
   const source = { supportsSnapshotRefresh: () => false, refreshSnapshot: async () => false, isLoggingIn: () => false };
-  const state = { installed: true, duplicates: 0, login: null };
+  const state = { installed: true, duplicates: 0 };
   snapshots = new AccountService({
     db: store.accountDb, scheduler,
     sources: {

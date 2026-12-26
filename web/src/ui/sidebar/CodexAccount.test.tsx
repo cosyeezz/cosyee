@@ -136,9 +136,8 @@ describe('AccountMenu & AccountManager · Codex 分组', () => {
     const now = Date.now();
     const accounts: AccountList = {
       list: [{ id: 'default', label: '', name: 'cosyeey', plan: 'Pro', loggedIn: true, active: true, isDefault: true }],
-      login: null,
     };
-    const agy: AgyAccountList = { installed: false, list: [], login: null };
+    const agy: AgyAccountList = { installed: false, list: [] };
     const codex: CodexAccountList = {
       installed: true,
       list: [
@@ -146,7 +145,6 @@ describe('AccountMenu & AccountManager · Codex 分组', () => {
         codexEntry({ id: 'cx-2', label: '工作 Codex', email: 'work@openai.com', planType: 'team', isDefault: false, active: false }),
         codexEntry({ id: 'cx-off', label: '已登出', email: null, loggedIn: false, isDefault: false, active: false }),
       ],
-      login: null,
       duplicates: 1,
     };
     routes = {

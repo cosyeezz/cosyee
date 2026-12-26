@@ -564,11 +564,11 @@ export class PiAccounts implements PiAccountSource {
 
   list(): PiAccountList {
     const installed = this.installed();
-    if (!installed && !this.deps.isVmAccount) return { installed: false, list: [], login: null };
+    if (!installed && !this.deps.isVmAccount) return { installed: false, list: [] };
     const activeId = this.activeId();
     const { kept: allKept, hiddenIds } = this.partition();
     const kept = installed ? allKept : allKept.filter((a) => this.deps.isVmAccount?.(a.id));
-    if (!installed && !kept.length) return { installed: false, list: [], login: null };
+    if (!installed && !kept.length) return { installed: false, list: [] };
     const list = kept.map((a) => this.entryOf(a, activeId));
     for (const e of list) if (this.deps.store.isAccountDisabled('pi', e.id)) e.disabled = true;
     for (const e of list) e.showInQuota = this.deps.store.isShownInQuota('pi', e.id);
@@ -585,7 +585,6 @@ export class PiAccounts implements PiAccountSource {
     return {
       installed,
       list,
-      login: null,
       ...(hiddenIds.length ? { duplicates: hiddenIds.length } : {}),
     };
   }

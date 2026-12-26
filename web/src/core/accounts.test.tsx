@@ -15,7 +15,7 @@ const client = createManageClient();
 const snapshotUrl = '/api/accounts/snapshot';
 const key = { family: 'claude', id: 'a' } as const;
 function snapshot(revision: number): AccountSnapshot {
-  const state = { installed: true, duplicates: 0, login: null };
+  const state = { installed: true, duplicates: 0 };
   return {
     revision, rows: [], removed: [], displayGroups: [], apiGroups: {}, delegateDefaults: {},
     families: {

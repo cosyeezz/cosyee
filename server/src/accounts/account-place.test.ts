@@ -33,7 +33,7 @@ describe('AccountService place APIs', () => {
       refreshSnapshot: async () => false,
       isLoggingIn: () => false,
     });
-    const state = { installed: false, duplicates: 0, login: null };
+    const state = { installed: false, duplicates: 0 };
     const families: AccountFamilyStates = {
       claude: state, agy: state, codex: state, dsh: state, pi: state,
       codebuddy: { ...state, localImport: { available: false, added: false, nickname: null } },

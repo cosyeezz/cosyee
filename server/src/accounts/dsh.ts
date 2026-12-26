@@ -473,7 +473,7 @@ export class DshAccounts {
   }
 
   list(opts: { refresh?: boolean; probe?: boolean } = {}): DshAccountList {
-    if (!this.installed()) return { installed: false, list: [], login: null };
+    if (!this.installed()) return { installed: false, list: [] };
     if (opts.refresh && opts.probe !== false) {
       for (const a of this.s.list) {
         const c = this.cache.get(a.id);
@@ -496,7 +496,6 @@ export class DshAccounts {
     return {
       installed: true,
       list: kept,
-      login: null,
       ...(hiddenIds.length > 0 ? { duplicates: hiddenIds.length } : {}),
     };
   }

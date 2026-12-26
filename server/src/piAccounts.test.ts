@@ -168,7 +168,7 @@ describe('PiAccounts', () => {
   it('没装 Pi：列表为空，不能登录', async () => {
     const { acc, setInstalled, start, wait } = setup();
     setInstalled(false);
-    expect(acc.list()).toEqual({ installed: false, list: [], login: null });
+    expect(acc.list()).toEqual({ installed: false, list: [] });
     expect(acc.installed()).toBe(false);
     expect((await wait(start({ method: 'apiKey', provider: 'anthropic', apiKey: 'k' }), 'failed')).error).toContain('没有安装 Pi');
   });

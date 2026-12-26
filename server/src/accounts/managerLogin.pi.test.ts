@@ -103,7 +103,8 @@ it('OAuth 提问、双向占位、提交前无副作用，重登失败原样恢�
   expect(db.snapshot().active.pi).toBeNull();
   expect(changed).not.toHaveBeenCalled();
   s.release(); await wait(flow, 'done');
-  expect(manager.list().login === null).toBe(true);
+  expect(manager.list()).not.toHaveProperty('login');
+  expect(facade.listLogins()).toEqual([]);
   const id = facade.getLogin(flow)!.accountId!;
   const key = { family, id } as const;
   expect(manager.reloginProblem(id)).toBeNull();
@@ -124,7 +125,8 @@ it('OAuth 提问、双向占位、提交前无副作用，重登失败原样恢�
     else if (mode === 'failure') child.close(1);
     else child.finish(mode === 'identity' ? 'other' : 'one');
     await wait(retry, mode === 'success' ? 'done' : 'failed');
-    expect(manager.list().login === null).toBe(true);
+    expect(manager.list()).not.toHaveProperty('login');
+    expect(facade.listLogins()).toEqual([]);
     spy.mockRestore();
     release?.();
     expect(old.equals(fs.readFileSync(file))).toBe(mode !== 'success');

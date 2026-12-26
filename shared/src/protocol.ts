@@ -354,7 +354,7 @@ export interface AccountModelMapInfo {
   followsGroup?: boolean;
 }
 
-/** GET /api/accounts/model-map：模型来源信息与可选模型 */
+/** GET /api/manage/model-map：模型来源信息与可选模型 */
 export interface ModelMapOptions {
   source: { label: string; autoUpdates: boolean };
   models: string[];
@@ -472,7 +472,7 @@ export function familyForBackend(backendId: string): AccountFamily | null {
   return isMainEngineId(backendId) ? MAIN_ENGINES[backendId].family : null;
 }
 
-/** GET /api/account-usage 返回：账号当前占用情况（移除确认提示用） */
+/** GET /api/manage/accounts/:kind/:id/removal 返回：账号当前占用情况（移除确认提示用） */
 export interface AccountUsage {
   /** 正在执行的会话或委派任务数 */
   running: number;
@@ -694,8 +694,6 @@ export interface DelegateModelList {
 
 export interface AccountList {
   list: AccountEntry[];
-  /** 当前正在进行的登录（添加 / 重新登录账号），没有为 null */
-  login: AccountLogin | null;
   /** list() 去重时隐藏的重复条目数（同一个真实账号添加了多次）；没有时省略或为 0 */
   duplicates?: number;
   /** 上面的重复数按账号类型拆开：订阅（同一个 Claude 账号）、API（同一个地址 + Key）、Kiro（同一个登录邮箱） */
@@ -715,7 +713,6 @@ export interface AccountList {
  *   每个账号另有一个子代理配置空间，登录态从主代理空间复制过去（双向同步令牌刷新），会话记录、输入历史等运行状态各自独立，
  *   skill / 智能体 / 命令 / 插件 / 设置 / 全局 CLAUDE.md 与主代理共享。
  *   Antigravity 委派：就是 AgyAccountList 里 active 的那个账号（原有接口不变）。
- * POST /api/accounts/subagent {id} → AccountList   设置 Claude 委派用的账号；只影响新的委派，已有的委派继续用原来的账号。
  */
 export interface SubagentAccounts {
   /** Claude 委派使用的账号 id（AccountEntry.id）；该账号被移除时服务端退回 'default' */
@@ -1441,43 +1438,6 @@ export interface ComponentSummary {
   at: number | null;
 }
 
-export interface KiroStatus {
-  service: KiroServiceStatus;
-  /** 本机有没有可导入的登录（只看文件 / 记录是否存在） */
-  imports: { kiroIde: boolean; kiroCli: boolean };
-  login: AccountLogin | null;
-}
-
-/** GET /api/kiro?loginOnly=1：仅供明确打开登录弹窗；有待续接任务时只返回登录进度。 */
-export type KiroLoginStatus =
-  | { login: NonNullable<KiroStatus['login']> }
-  | { login: null; enabled: boolean; imports: KiroStatus['imports']; installed: boolean; job: 'running' | 'failed' | null;
-      /** 虚拟机账号只支持网页登录和设备码登录，先添加账号、选好网络再登录 */
-      vm?: true };
-
-/** 添加 / 重新登录账号的进度 */
-export interface AccountLogin {
-  /** 设备码登录（Kiro）时要在网页上核对的验证码 */
-  userCode?: string | null;
-  /** Kiro 的 Google / GitHub 登录：正在等浏览器回调，也可以手动提交回调链接 */
-  acceptsCallback?: boolean;
-  /** 登录方式：Codex 为 CodexLoginMethod，DeepSeek Harness 为 DshLoginMethod（其它后端不给） */
-  method?: CodexLoginMethod | DshLoginMethod;
-  /** Pi 登录：模型提供方 id（如 'anthropic'、'openai-codex'）；其它后端不给 */
-  provider?: string;
-  /** Pi 登录：登录流程正在等用户回答的问题（选登录方式、粘贴授权码等）；没有为 null */
-  prompt?: AccountLoginPrompt | null;
-  /** Pi 登录：最近一条进度说明（如「正在换取令牌…」）；没有为 null */
-  progress?: string | null;
-  loginId: string;
-  status: 'starting' | 'waiting' | 'done' | 'failed';
-  /** 浏览器没自动打开时手动打开的登录页 */
-  url: string | null;
-  /** 完成后对应的账号 id */
-  accountId: string | null;
-  error: string | null;
-}
-
 /** Antigravity 一条额度窗口（同组模型共享）：window = '5h' | 'weekly' | 其它原样透传 */
 export interface AgyQuotaBucket {
   window: string;
@@ -1559,9 +1519,7 @@ export interface ResetProbeStatus {
   lastRun?: ResetProbeLastRun;
 }
 
-export type AgyResetProbeState = ResetProbeState;
 export type AgyResetProbeWindow = ResetProbeWindow;
-export type AgyResetProbeLastRun = ResetProbeLastRun;
 export type AgyResetProbeStatus = ResetProbeStatus;
 
 /** Antigravity（agy）账号列表里的一项；委派任务用。不含令牌；邮箱只用来显示。 */
@@ -1600,14 +1558,12 @@ export interface AgyAccountList {
   /** 本机装了 agy；没装时 list 为空，不能添加 */
   installed: boolean;
   list: AgyAccountEntry[];
-  /** 当前正在进行的登录，没有为 null */
-  login: AccountLogin | null;
   /** list() 去重时隐藏的重复条目数（同一个真实账号添加了多次）；没有时省略或为 0 */
   duplicates?: number;
 }
 
 /**
- * 登录流程里要用户回答的一个问题（Pi 的 OAuth 登录）。回答：POST /api/pi-accounts/login/:loginId/answer {id, value}
+ * 登录流程里要用户回答的一个问题（Pi 的 OAuth 登录）。回答：POST /api/manage/logins/:flowId/answer {promptId, value}
  * - select：value 为选中项的 id；text / secret：输入的文字（可以为空）；code：浏览器里拿到的授权码或完整回调网址
  */
 export interface AccountLoginPrompt {
@@ -1705,8 +1661,6 @@ export interface PiAccountList {
   /** 本机装了 pi；没装时 list 为空，不能添加 */
   installed: boolean;
   list: PiAccountEntry[];
-  /** 当前正在进行的登录，没有为 null */
-  login: AccountLogin | null;
   /** list() 去重时隐藏的重复条目数（同一个真实账号添加了多次）；没有时省略或为 0 */
   duplicates?: number;
 }
@@ -1781,8 +1735,6 @@ export interface CodexAccountList {
   /** 本机装了 codex；没装时 list 为空，不能添加 */
   installed: boolean;
   list: CodexAccountEntry[];
-  /** 当前正在进行的登录，没有为 null */
-  login: AccountLogin | null;
   /** list() 去重时隐藏的重复条目数（同一个真实账号添加了多次）；没有时省略或为 0 */
   duplicates?: number;
 }
@@ -1880,8 +1832,6 @@ export interface CodeBuddyAccountList {
   /** 本机装了 codebuddy；没装时 list 为空，不能添加 */
   installed: boolean;
   list: CodeBuddyAccountEntry[];
-  /** 当前正在进行的登录，没有为 null */
-  login: AccountLogin | null;
   /** 本机 CodeBuddy 已登录、可以直接复制登录（只看凭据文件是否存在且有效，不读令牌内容） */
   localImport: { available: boolean; nickname: string | null; added: boolean };
   /** list() 去重时隐藏的重复条目数；没有时省略或为 0 */
@@ -1954,8 +1904,6 @@ export interface DshAccountList {
   /** 本机装了 dsh；没装时 list 为空，不能添加 */
   installed: boolean;
   list: DshAccountEntry[];
-  /** 当前正在进行的登录，没有为 null */
-  login: AccountLogin | null;
   /** list() 去重时隐藏的重复条目数（同一个真实账号添加了多次）；没有时省略或为 0 */
   duplicates?: number;
 }
@@ -2593,24 +2541,9 @@ export interface UsageInfo {
 // POST /api/deleted/purge   {ids}           → { purged: number; failed: number; error: string | null }   批量永久删除；
 //                                             每个 id 走单个 purge 的全部校验，单个失败不影响其它，error 为第一个失败的原因
 // GET  /api/git?cwd=                        → { branch: string | null }
-// GET  /api/account                         → Account | null   新会话默认使用的账号
-// GET  /api/accounts                        → AccountList   账号列表（默认账号 + 添加的账号）与进行中的登录
-// GET  /api/accounts/quota[?refresh=1]      → Record<账号 id, UsageInfo | null>   各账号额度窗口：订阅账号 = 订阅额度；Kiro = 「本月」一个窗口；
-//                                             CodeBuddy 主代理账号 = 「积分」窗口 + 未过期的按模型观测额度；普通 API 账号 / 未登录 = null；
-//                                             已过重置时间的窗口不返回；refresh=1 强制刷新（订阅账号 / Kiro balance / CodeBuddy refresh）
+// 账号管理与登录（/api/manage/*、accounts.login）见 shared/src/manage.ts。
 // POST /api/sessions/:id/account {account, model?, effort?, run?, wait?, force?} → 200 { ok: true } | 202 { ok: true, pending: true }
 //                                             会话换绑账号；给 model 时必须在目标账号可用（400「该账号不支持模型 X」）；run:true 只在会话有停止记录且空闲时允许（否则 400）
-// POST /api/accounts/login {label?, accountId?} → AccountLogin   添加账号（或给已有账号重新登录）：后台运行 claude auth login，
-//                                             自动打开浏览器；同一时间只允许一个
-// GET  /api/accounts/login/:loginId         → AccountLogin
-// POST /api/accounts/login/:loginId/code {code} → { ok: true }   浏览器回调失败时，把页面上的授权码交给 CLI
-// POST /api/accounts/login/:loginId/cancel  → { ok: true }
-// POST /api/accounts/remove {id}            → { ok: true }   移除添加的账号（删除其配置目录里的私有内容，共享内容只解除链接）；
-//                                             默认账号与当前账号不能移除；并行模式下还有执行中会话的账号不能移除
-// POST /api/accounts/label {id, label}      → { ok: true }   修改备注名
-// POST /api/accounts/api {id?, label?, baseUrl?, apiKey?, authType?} → { ok: true, id }   添加（不带 id）或修改 API 账号。
-//                                             baseUrl 空 = 官方地址；修改时 apiKey 留空 = 不变；该账号有执行中的会话时 409，空闲进程会先停掉
-// GET  /api/kiro                            → KiroStatus   内置 kiro.rs 服务概况、可导入的登录、进行中的登录（安装 / 更新 / 启停走 /api/components/kiro/*）
 // POST /api/kiro/service/admin              → { url, key }     内置 kiro.rs 服务的管理页面地址与管理密钥（全部账号共用）；服务没运行时先启动。仅本机的非浏览器请求（带 Origin / Sec-Fetch-Site 的一律 403），不写日志
 // GET  /api/components                      → ComponentList   本机组件版本与自动更新状态；带服务的组件（kiro）附 service
 // POST /api/components/<id>/check           → ComponentStatus   立即查询最新版；仅本机连接
@@ -2630,43 +2563,6 @@ export interface UsageInfo {
 // GET  /api/<pack>/agent/job?id=&wait=<ms>   → data: { job, detail }   wait 最多 30000；detail 是任务最近一行日志
 // POST /api/<pack>/agent/prepare {cmd}       → data: { job: PackJob | null }   运行命令前按需补装依赖；不用装时 job 为 null
 // GET  /api/<pack>/agent/env                 → data: Record<string,string>   相对服务进程有变化的环境变量（空串 = 去掉这个变量）
-// POST /api/kiro/login {method, label?, accountId?, startUrl?, region?, apiKey?} → AccountLogin   添加或重新登录 Kiro 账号；同一时间只允许一个
-// GET  /api/kiro/login/:loginId             → AccountLogin
-// POST /api/kiro/login/:loginId/cancel      → { ok: true }
-// GET  /api/kiro/balance?account=<id>       → KiroBalance   Kiro 账号额度（会按需启动服务）
-// GET  /api/agy-accounts                    → AgyAccountList   在 Cosyee 里登录的 Antigravity（agy）账号与进行中的登录；
-//                                             登录状态看令牌文件，邮箱优先读自令牌文件，套餐与额度优先读存活委派进程、无进程时后台探测，变化时广播 agy.changed；
-//                                             ?refresh=1 时对超过 90 秒没更新的已登录账号触发后台刷新
-// POST /api/agy-accounts/switch {id}        → { ok: true }   新的委派任务改用该账号；执行中的任务和已有的委派会话继续用原来的账号，不停止任何进程
-// POST /api/agy-accounts/login {label?, accountId?} → AccountLogin   添加账号（或重新登录）：后台运行 agy acp --login，不打开本机浏览器，
-//                                             只给出登录链接，登录后把页面上的授权码（或完整网址）交回来；同一时间只允许一个
-// GET  /api/agy-accounts/login/:loginId     → AccountLogin
-// POST /api/agy-accounts/login/:loginId/code {code} → { ok: true }
-// POST /api/agy-accounts/login/:loginId/cancel → { ok: true }
-// POST /api/agy-accounts/remove {id}        → { ok: true }   移除账号并删除它的数据目录；正在登录 / 有执行中任务的不能移除（409）；移除当前账号后自动换到下一个
-// POST /api/agy-accounts/label {id, label}  → { ok: true }   修改备注名
-// GET  /api/codebuddy-accounts              → CodeBuddyAccountList   在 Cosyee 里添加的 CodeBuddy 账号；登录状态看隔离目录里的凭据文件，
-//                                             昵称 / 账号类型后台用 _codebuddy.ai/getUserInfo 探测（不调用模型），变化时广播 codebuddy.changed
-// POST /api/codebuddy-accounts/switch {id}  → { ok: true }   新的委派任务改用该账号
-// POST /api/codebuddy-accounts/login {method, label?, accountId?} → AccountLogin   method = browser（网页登录，给出链接）或 importLocal（复制本机登录，立即完成）
-// GET  /api/codebuddy-accounts/login/:loginId → AccountLogin
-// POST /api/codebuddy-accounts/login/:loginId/cancel → { ok: true }
-// POST /api/codebuddy-accounts/remove {id}  → { ok: true }   移除账号并删除它的数据目录；正在登录 / 有执行中任务的不能移除（409）
-// POST /api/codebuddy-accounts/dedupe       → AccountDedupeResult
-// POST /api/codebuddy-accounts/label {id, label} → { ok: true }
-// GET  /api/pi-accounts                     → PiAccountList   在 Cosyee 里登录的 Pi 账号（每个账号一个独立的 PI_CODING_AGENT_DIR）与进行中的登录；
-//                                             登录状态看凭据文件 + 最近一次运行是否报认证失败；没有额度接口；变化时广播 pi.changed
-// POST /api/pi-accounts/switch {id}         → { ok: true }   新的委派任务改用该账号；执行中的任务不受影响
-// POST /api/pi-accounts/login {method, provider?, label?, accountId?, apiKey?, baseUrl?, models?} → AccountLogin
-//                                             添加账号（或重新登录）：oauth 在后台跑 Pi 自带的登录流程，不打开本机浏览器，只给出登录链接 / 设备码，
-//                                             要选择 / 粘贴授权码时由 AccountLogin.prompt 给出问题；apiKey / custom 直接写入凭据
-//                                             （Key 只进账号目录里的文件，不进命令行和日志）；同一时间只允许一个
-// GET  /api/pi-accounts/login/:loginId      → AccountLogin
-// POST /api/pi-accounts/login/:loginId/answer {id, value} → { ok: true }   回答 AccountLogin.prompt；id 不是当前问题时 409
-// POST /api/pi-accounts/login/:loginId/cancel → { ok: true }
-// POST /api/pi-accounts/remove {id}         → { ok: true }   移除账号并删除它的数据目录；有执行中任务的不能移除（409）
-// POST /api/pi-accounts/dedupe              → AccountDedupeResult
-// POST /api/pi-accounts/label {id, label}   → { ok: true }   修改备注名
 // POST /api/pick {mode?: 'mixed'|'files'|'folders'} → { items: PickedItem[]; supportsMixed: boolean }   系统对话框，仅本机连接
 // GET  /api/browse?path=                    → BrowseDir   网页版选择窗口（远程连接）：列出服务端目录
 // POST /api/pick/paths {paths: string[]}    → { items: PickedItem[]; supportsMixed: true }   登记网页里选好的路径

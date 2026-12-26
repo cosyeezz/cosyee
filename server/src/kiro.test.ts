@@ -1348,7 +1348,7 @@ describe('账号与内置服务的映射（添加、回滚、重新登录、移�
     const scheduler = new Scheduler();
     const tokens = new KiroTokenSource({ request: vi.fn(), dataDir: () => root, accountDir: id => h.accounts.dirFor(id) ?? null });
     const forget = vi.spyOn(tokens, 'forget');
-    const state = { installed: false, duplicates: 0, login: null };
+    const state = { installed: false, duplicates: 0 };
     const source = { supportsSnapshotRefresh: () => false, refreshSnapshot: async () => false, isLoggingIn: () => false };
     const onGenerationChange = vi.fn((key: { id: string }, _changed: boolean, kiro: boolean) => {
       if (kiro) tokens.forget(key.id);

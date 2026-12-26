@@ -270,7 +270,7 @@ describe('独立账号目录（isolated）', () => {
       await accounts.remove(apiId);
       const scheduler = new Scheduler();
       cleanup.push(async () => { await scheduler.shutdown(); });
-      const emptyState = { installed: false, duplicates: 0, login: null };
+      const emptyState = { installed: false, duplicates: 0 };
       const families: AccountFamilyStates = {
         claude: emptyState, agy: emptyState, codex: emptyState, dsh: emptyState, pi: emptyState,
         codebuddy: { ...emptyState, localImport: { available: false, added: false, nickname: null } },
@@ -666,12 +666,12 @@ describe('独立账号目录（isolated）', () => {
         isLoggingIn: () => false,
       };
       const families = (): AccountFamilyStates => ({
-        claude: { installed: true, duplicates: 0, login: null },
-        agy: { installed: false, duplicates: 0, login: null },
-        codex: { installed: false, duplicates: 0, login: null },
-        codebuddy: { installed: false, duplicates: 0, login: null, localImport: { available: false, nickname: null, added: false } },
-        dsh: { installed: false, duplicates: 0, login: null },
-        pi: { installed: false, duplicates: 0, login: null },
+        claude: { installed: true, duplicates: 0 },
+        agy: { installed: false, duplicates: 0 },
+        codex: { installed: false, duplicates: 0 },
+        codebuddy: { installed: false, duplicates: 0, localImport: { available: false, nickname: null, added: false } },
+        dsh: { installed: false, duplicates: 0 },
+        pi: { installed: false, duplicates: 0 },
       });
 
       const svc = new AccountService({
@@ -728,12 +728,12 @@ describe('独立账号目录（isolated）', () => {
         isLoggingIn: () => false,
       };
       const families = (): AccountFamilyStates => ({
-        claude: { installed: true, duplicates: 0, login: null },
-        agy: { installed: false, duplicates: 0, login: null },
-        codex: { installed: false, duplicates: 0, login: null },
-        codebuddy: { installed: false, duplicates: 0, login: null, localImport: { available: false, nickname: null, added: false } },
-        dsh: { installed: false, duplicates: 0, login: null },
-        pi: { installed: false, duplicates: 0, login: null },
+        claude: { installed: true, duplicates: 0 },
+        agy: { installed: false, duplicates: 0 },
+        codex: { installed: false, duplicates: 0 },
+        codebuddy: { installed: false, duplicates: 0, localImport: { available: false, nickname: null, added: false } },
+        dsh: { installed: false, duplicates: 0 },
+        pi: { installed: false, duplicates: 0 },
       });
 
       const onClaudeAccountsChanged = vi.fn();

@@ -597,7 +597,6 @@ export async function createMatrixHarness() {
   const piAccountsStub = {
     list: () => ({
       installed: true,
-      login: null,
       list: [
         { id: 'acc-first', label: 'First', loggedIn: true, disabled: false, delegateDefault: false },
         { id: 'acc-main', label: 'Main', loggedIn: true, disabled: false, delegateDefault: true },

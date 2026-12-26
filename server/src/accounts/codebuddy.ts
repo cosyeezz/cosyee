@@ -773,7 +773,7 @@ export class CodeBuddyAccounts {
 
   list(opts: { refresh?: boolean; probe?: boolean } = {}): CodeBuddyAccountList {
     const localImport = this.localImportStatus();
-    if (!this.installed()) return { installed: false, list: [], login: null, localImport };
+    if (!this.installed()) return { installed: false, list: [], localImport };
     if (opts.refresh && opts.probe !== false) {
       for (const a of this.s.list) {
         const c = this.cache.get(a.id);
@@ -804,7 +804,6 @@ export class CodeBuddyAccounts {
     return {
       installed: true,
       list: kept,
-      login: null,
       localImport,
       ...(hiddenIds.length > 0 ? { duplicates: hiddenIds.length } : {}),
     };

@@ -9,17 +9,11 @@ import type {
   DelegateAccountGroup,
 } from './protocol.ts';
 
-import type { AccountMutationResult, AccountDisplayGroupRequest } from './accountSnapshot.ts';
-
-export type ManageReceipt<T> = Pick<AccountMutationResult, 'revision' | 'delta' | 'deltas'> & { value: T };
-export type ManageGroupInput = Exclude<AccountDisplayGroupRequest, { op: 'set' }>;
 export interface LocalImportStatus { method: string; available: boolean; added: boolean; reason?: string }
 export interface PreviewApiModelsInput { id?: string; baseUrl?: string; apiKey?: string; authType?: ApiAuthType; place?: AccountPlace }
 export type ModelMapQuery = { kind: AccountKind; id: string } | { tag: string };
 export interface GroupModelMapOptions { tag: string; models: ApiModelMap | null; members: number; options: string[] }
 export type ManageModelMapOptions = ModelMapOptions | GroupModelMapOptions;
-export interface GroupModelMapInput { tag: string; models: ApiModelMap | null }
-export interface ManageModelsView { range: 'auto' | 'specified'; models: string[] }
 
 export type AccountPlace = 'host' | 'vm';
 

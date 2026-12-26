@@ -196,10 +196,9 @@ describe('AccountMenu & AccountManager · Pi 分组', () => {
     vi.stubGlobal('fetch', vi.fn(menuFetch(() => routes, calls)));
     const accounts: AccountList = {
       list: [{ id: 'default', label: '', name: 'cosyeey', plan: 'Pro', loggedIn: true, active: true, isDefault: true }],
-      login: null,
     };
-    const agy: AgyAccountList = { installed: false, list: [], login: null };
-    const codex: CodexAccountList = { installed: false, list: [], login: null };
+    const agy: AgyAccountList = { installed: false, list: [] };
+    const codex: CodexAccountList = { installed: false, list: [] };
     const pi: PiAccountList = {
       installed: true,
       list: [
@@ -208,7 +207,6 @@ describe('AccountMenu & AccountManager · Pi 分组', () => {
         piEntry({ id: 'p4', label: '测试网关', provider: 'cosyee-custom', authType: 'custom', active: false, email: null }),
         piEntry({ id: 'p3', label: '过期的', loggedIn: false, authError: 'HTTP 401', active: false, email: null }),
       ],
-      login: null,
     };
     routes = {
       'seed:claude': () => ({ body: accounts }),

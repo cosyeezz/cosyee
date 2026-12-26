@@ -970,7 +970,7 @@ export class CodexAccounts implements CodexAccountSource {
   /** 返回账号列表（不阻塞）；按需在后台触发探测 */
   list(opts: { refresh?: boolean; probe?: boolean } = {}): CodexAccountList {
     if (!this.installed()) {
-      return { installed: false, list: [], login: null };
+      return { installed: false, list: [] };
     }
     const refresh = Boolean(opts.refresh);
     // 后台触发探测（单飞，不阻塞返回）
@@ -1006,7 +1006,6 @@ export class CodexAccounts implements CodexAccountSource {
     return {
       installed: true,
       list: kept,
-      login: null,
       ...(hiddenIds.length > 0 ? { duplicates: hiddenIds.length } : {}),
     };
   }
@@ -1811,7 +1810,6 @@ export class CodexAccounts implements CodexAccountSource {
     return {
       get installed() { return read().installed; },
       get list() { return read().list; },
-      get login() { return read().login; },
       get duplicates() { return read().duplicates; },
     };
   }

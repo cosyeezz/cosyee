@@ -1382,7 +1382,6 @@ export class Accounts {
     }
     return {
       list: kept,
-      login: null,
       ...(hiddenIds.length > 0 ? { duplicates: hiddenIds.length, duplicateKinds: byKind } : {}),
       ...(Object.keys(groups).length ? { apiGroups: groups } : {}),
       subagent: {
@@ -1402,7 +1401,6 @@ export class Accounts {
     const read = () => value ??= this.list();
     return {
       get list() { return read().list; },
-      get login() { return read().login; },
       get duplicates() { return read().duplicates; },
       get duplicateKinds() { return read().duplicateKinds; },
       get apiGroups() { return read().apiGroups; },

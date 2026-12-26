@@ -202,14 +202,18 @@ it('agy 取消后可再登录，新句柄仍拒绝并发启动', async () => {
   const h = setup();
   const first = h.start();
   await h.wait(first.flowId, 'waiting');
+  expect(h.facade.listLogins()).toMatchObject([{ flowId: first.flowId, status: 'waiting' }]);
   await h.facade.cancelLogin(first.flowId);
+  expect(h.facade.listLogins()).toEqual([]);
   const next = h.start();
   expect(next.status).toBe('preparing');
+  expect(h.facade.listLogins()).toMatchObject([{ flowId: next.flowId, status: 'preparing' }]);
   await h.wait(next.flowId, 'waiting');
   await expect(h.manager.beginAccountLogin({ ...h.ctx, signal: new AbortController().signal })).rejects.toMatchObject({ code: 'CONFLICT', error: { retryable: true } });
   h.finish();
   const id = path.basename(h.dir);
   expect(await h.wait(next.flowId, 'done')).toBe(id);
+  expect(h.facade.listLogins()).toEqual([]);
   expect(h.db.get({ family: 'agy', id })).toMatchObject({ label: 'note', dir: h.dir });
   expect(h.changed).toHaveBeenCalledTimes(1);
 });

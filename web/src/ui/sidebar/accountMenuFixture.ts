@@ -1,6 +1,6 @@
 // 菜单集成测试的合成数据。复用各用例的分族样本构造器，不注册分族读取路由。
 import type {
-  AccountDelta, AccountEntry, AccountFamily, AccountList, AccountLogin, AccountQuota, AccountRow, AccountSnapshot,
+  AccountDelta, AccountEntry, AccountFamily, AccountList, AccountQuota, AccountRow, AccountSnapshot,
   AgyAccountList, CodexAccountList, DshAccountList, KiroBalance, PiAccountList, UsageInfo,
 } from '@cosyee/shared';
 import { mockQuota } from '../../dev/accountSnapshotMock';
@@ -20,10 +20,8 @@ function seed(routes: Routes, revision: number): AccountSnapshot {
   const codex = read<CodexAccountList>('seed:codex');
   const dsh = read<DshAccountList>('seed:dsh');
   const pi = read<PiAccountList>('seed:pi');
-  function family(data?: { installed?: boolean; duplicates?: number; login: AccountLogin | null }) {
-    const l = data?.login;
-    return { installed: data?.installed ?? !!data, duplicates: data?.duplicates ?? 0,
-      login: l ? { status: l.status, accountId: l.accountId, method: l.method, provider: l.provider } : null };
+  function family(data?: { installed?: boolean; duplicates?: number }) {
+    return { installed: data?.installed ?? !!data, duplicates: data?.duplicates ?? 0 };
   }
   function common(a: Pick<AccountEntry, 'id' | 'label' | 'active' | 'plan' | 'disabled' | 'maxRuns' | 'delegateDefault' | 'showInQuota'> & {
     place?: AccountRow['place']; loggedIn: boolean | null; isDefault?: boolean; running?: number; loginExpiresAt?: number | null;

@@ -2346,15 +2346,7 @@ async function assembleServer(
       if (listening) setImmediate(() => { void stop().catch(() => console.error('[accounts] 账号库失效，服务关闭异常')); });
     },
     families: () => {
-      const flows = management?.facade.listLogins() ?? [];
-      const state = (family: keyof typeof sources) => {
-        const flow = flows.find(item => item.family === family);
-        const login = flow ? {
-          status: flow.status === 'preparing' || flow.status === 'installing' ? 'starting' as const : 'waiting' as const,
-          accountId: flow.accountId ?? flow.targetAccountId,
-        } : null;
-        return { installed: environment[family].installed, duplicates: 0, login };
-      };
+      const state = (family: keyof typeof sources) => ({ installed: environment[family].installed, duplicates: 0 });
       const claude = store.state.delegateDefaultAccounts.claude;
       return {
         claude: { ...state('claude'), ...(claude && { subagent: { claude } }) },

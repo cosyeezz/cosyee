@@ -1835,6 +1835,8 @@ describe('AccountFacade 返工2（第 1–15 项）', () => {
 
     // 等 runAttempt 进入登录后 cleanup 挂起点
     await cleanupEntered.promise;
+    expect(facade.getLogin(flow.flowId)?.waiting).toBeUndefined();
+    expect(facade.listLogins()).toMatchObject([{ flowId: flow.flowId, hasWaitingPrompt: false }]);
     const cancelP = facade.cancelLogin(flow.flowId, '取消于清理阶段');
     cleanupGate.resolve();
     const res = await cancelP;

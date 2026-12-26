@@ -765,7 +765,7 @@ const until = async (fn: () => boolean, ms = 3000) => {
 describe('DshAccounts', () => {
   it('没装 dsh：列表为空，不能登录；method 不对 400', async () => {
     const { acc, login } = await setup({ resolveDsh: () => null });
-    expect(acc.list()).toEqual({ installed: false, list: [], login: null });
+    expect(acc.list()).toEqual({ installed: false, list: [] });
     expect((await login.wait(login.start({ method: 'apiKey', apiKey: API_KEY }), 'failed')).error).toMatch(/没有安装/);
     const installed = await setup();
     expect((await installed.login.wait(installed.login.start({ method: 'oauth' }), 'failed')).error).toMatch(/method/);

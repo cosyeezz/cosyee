@@ -613,7 +613,7 @@ export class AgyAccounts {
 
   list(opts: { refresh?: boolean; probe?: boolean } = {}): AgyAccountList {
     if (!this.installed()) {
-      return { installed: false, list: [], login: null };
+      return { installed: false, list: [] };
     }
     const { kept, hiddenIds } = this.partition({ probe: opts.probe !== false, refresh: opts.refresh });
     for (const e of kept) if (this.deps.store.isAccountDisabled('agy', e.id)) e.disabled = true;
@@ -631,7 +631,6 @@ export class AgyAccounts {
     return {
       installed: true,
       list: kept,
-      login: null,
       ...(hiddenIds.length > 0 ? { duplicates: hiddenIds.length } : {}),
     };
   }
@@ -1386,7 +1385,6 @@ export class AgyAccounts {
     return {
       get installed() { return read().installed; },
       get list() { return read().list; },
-      get login() { return read().login; },
       get duplicates() { return read().duplicates; },
     };
   }

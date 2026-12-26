@@ -68,7 +68,8 @@ describe('独立账号模拟协议', () => {
     const detail = await manage.getLogin(`${family}-L1`);
     expect(detail?.status).toBe('waiting');
     expect(detail?.waiting?.url).toBe(`about:blank#mock-${family}`);
-    expect(before.families[family].login).not.toHaveProperty('loginId');
+    expect(before.families[family]).not.toHaveProperty('login');
+    expect(await manage.listLogins()).toMatchObject([{ family, status: 'waiting', hasWaitingPrompt: true }]);
     expect(JSON.stringify(before)).not.toContain('about:blank');
     detail!.status = 'done';
     expect((await manage.getLogin(`${family}-L1`))?.status).toBe('waiting');
@@ -108,12 +109,12 @@ describe('独立账号模拟协议', () => {
     const before = await accountStore.ensure();
     const login = await startCodex();
     expect(fetch.mock.calls[1][0]).toBe('/api/manage/logins');
-    expect(current().revision).toBe(before.revision + 1);
-    expect(current().families.codex.login?.status).toBe('waiting');
+    expect(current().revision).toBe(before.revision);
+    expect(await manage.listLogins()).toMatchObject([{ flowId: login.flowId, status: 'waiting' }]);
     const result = await manage.getLogin(login.flowId);
     expect(result?.status).toBe('done');
     expect((await manage.getLogin(login.flowId))?.waiting).toBeUndefined();
-    expect(frames).toMatchObject([{ t: 'accounts.delta', delta: { baseRevision: before.revision + 1, revision: before.revision + 2 } }]);
+    expect(frames).toMatchObject([{ t: 'accounts.delta', delta: { baseRevision: before.revision, revision: before.revision + 1 } }]);
     const after = current();
     accountStore.apply(frames[0].delta);
     expect(current()).toBe(after);

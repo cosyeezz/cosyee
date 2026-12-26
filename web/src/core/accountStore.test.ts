@@ -19,7 +19,7 @@ function claude(id: string): Extract<AccountRow, { family: 'claude' }> {
 }
 
 function snapshot(revision: number, rows: AccountRow[] = []): AccountSnapshot {
-  const state = { installed: true, duplicates: 0, login: null };
+  const state = { installed: true, duplicates: 0 };
   return {
     revision, rows, removed: [], displayGroups: [], apiGroups: {}, delegateDefaults: {},
     families: {
@@ -335,7 +335,7 @@ describe('createAccountStore', () => {
     store.subscribe(() => seen.push(store.getSnapshot()));
     const removed = { family: 'claude', kind: 'api', id: a.id, label: a.label, removedAt: 123 } as const;
     const models = { alias: { opus: { id: 'test', m1: true } } };
-    const codex = { installed: false, duplicates: 2, login: null };
+    const codex = { installed: false, duplicates: 2 };
     store.apply({
       ...frame(5, 6, [claude('new')]), removals: [a], removedUpserts: [removed],
       families: { codex }, displayGroupUpserts: [{ ...group, name: '新组' }],
@@ -401,7 +401,7 @@ describe('createAccountStore', () => {
       { removedUpserts: [{ ...claude('a'), kind: 'claude', removedAt: 1 }] }, { removedRemovals: [claude('a')] },
       { displayGroupUpserts: [{ family: 'pi', groupId: 'g', name: 'g' }] },
       { displayGroupRemovals: [{ family: 'pi', groupId: 'g' }] },
-      { families: { pi: { installed: false, duplicates: 0, login: null } } },
+      { families: { pi: { installed: false, duplicates: 0 } } },
       { apiGroups: { x: null } }, { delegateDefaults: { codex: null } },
     ];
     for (const change of [null, ...changes]) {
@@ -927,7 +927,7 @@ describe('accountLists', () => {
     store.apply({
       ...frame(1, 2), delegateDefaults: { claude: 'b' },
       apiGroups: { g: { models: { alias: { opus: { id: 'new' } } } } },
-      families: { codex: { installed: false, duplicates: 1, login: null } },
+      families: { codex: { installed: false, duplicates: 1 } },
     });
     const after = accountLists(store.getSnapshot()!);
     expect(after.claude).not.toBe(before.claude);
@@ -953,13 +953,12 @@ describe('accountLists', () => {
       { ...row, family: 'dsh', origin: null, quota: unknown, login: { ...row.login, status: 'invalid' } },
       { ...row, family: 'pi', provider: 'test', providerName: 'Test', authType: 'apiKey', quota: { ...unknown, status: 'unavailable' } },
     ]);
-    input.families.claude.login = { status: 'waiting', accountId: 'default' };
     input.families.claude.subagent = { claude: 'k' };
     input.removed.push({ family: 'pi', kind: 'pi', id: 'gone', label: '', removedAt: 1 });
     const before = structuredClone(input);
     const lists = accountLists(input);
     expect(input).toEqual(before);
-    expect(lists.claude.login).toBeNull();
+    expect(lists.claude).not.toHaveProperty('login');
     expect(lists.claude.subagent).toEqual({ claude: 'k' });
     expect(lists.claude.list[0]).toMatchObject({
       loggedIn: true, loginExpiresAt: 33, api: { baseUrl: '', keyHint: '', models },

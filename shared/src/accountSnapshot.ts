@@ -1,7 +1,7 @@
 import { familyOfKind, isAccountKind, type AccountKind } from './manage.ts';
 import type {
   AccountApiInfo, AccountEntry, AccountFamily, AccountKiroInfo, AccountLastTest, AccountList,
-  AccountLogin, AccountModelMapInfo, AgyAccountEntry, AgyQuota, ApiModelMap, CodeBuddyAccountEntry,
+  AccountModelMapInfo, AgyAccountEntry, AgyQuota, ApiModelMap, CodeBuddyAccountEntry,
   CodeBuddyAccountList, CodeBuddyCredits, CodeBuddyQuotaObserved, CodexAccountEntry, CodexQuota,
   DelegateAccountGroup, DshAccountEntry, DshQuota, KIROCLI_NOT_INSTALLED, KiroBalance, PiAccountEntry, ResetProbeLastRun,
   ResetProbeStatus, UsageInfo,
@@ -105,11 +105,10 @@ export interface RemovedAccount extends AccountKey {
   removedAt: number;
 }
 
-/** 族级信息不含账号列表。登录详情继续走原登录流程，不在快照里传授权参数。 */
+/** 族级信息不含账号列表和登录进度。 */
 export type AccountFamilyStates = Record<AccountFamily, {
   installed: boolean;
   duplicates: number;
-  login: Pick<AccountLogin, 'status' | 'accountId' | 'method' | 'provider'> | null;
 }> & {
   claude: Pick<AccountList, 'duplicateKinds'> & { subagent?: { claude: string } };
   codebuddy: Pick<CodeBuddyAccountList, 'localImport'>;

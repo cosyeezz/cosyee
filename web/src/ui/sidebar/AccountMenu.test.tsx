@@ -4,7 +4,7 @@ import { MenuWithHost } from './ManageHost.testUtils';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { act, StrictMode } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
-import type { AccountEntry, AccountList, AccountLogin, AgyAccountEntry, AgyAccountList, SessionSummary } from '@cosyee/shared';
+import type { AccountEntry, AccountList, AgyAccountEntry, AgyAccountList, SessionSummary } from '@cosyee/shared';
 import type { AccountsFocus } from '../setup/open';
 import { accountPage, agySubtitle, agyTitle, apiMapNote, entrySubtitle, entryTitle, planChip } from './AccountMenu';
 import { SessionRow } from './SessionRow';
@@ -63,7 +63,7 @@ afterEach(() => {
   vi.restoreAllMocks();
 });
 
-const list = (l: AccountEntry[]): AccountList => ({ list: l, login: null });
+const list = (l: AccountEntry[]): AccountList => ({ list: l });
 
 // 只延迟指定合成账号的 HTTP 回执，仍由真实 API 与缓存处理响应。
 function holdRefresh(id: string) {
@@ -196,7 +196,7 @@ describe('AccountMenu 弹层', () => {
         { kind: 'session', percent: 12, severity: 'normal', resetsAt: soon },
       ] } }),
       'POST /api/accounts/refresh': () => ({ status: 500, body: { error: 'private-origin/path' } }),
-      'seed:agy': () => ({ body: { installed: true, list: [], login: null } }),
+      'seed:agy': () => ({ body: { installed: true, list: [] } }),
     };
     const el = (version: number) => <MenuWithHost account={{ name: 'cosyeey', plan: 'Pro' }} version={version} />;
     mount(el(0));
@@ -455,7 +455,7 @@ describe('统一管理入口', () => {
       let status = 403;
       routes = {
         'seed:claude': () => ({ body: list([entry({})]) }),
-        'seed:codex': () => ({ body: { installed: false, login: null, list: [] } }),
+        'seed:codex': () => ({ body: { installed: false, list: [] } }),
         'POST /api/components/codex/update': () => ({ status, body: status === 200 ? now : { error: '仅限本机' } }),
         'GET /api/components': () => ({ body: { list: [now] } }),
       };
@@ -505,8 +505,8 @@ describe('Antigravity 多账号', () => {
     id: 'g1', label: '', plan: 'Google AI Pro', loggedIn: true, active: true, isDefault: false, running: 0, ...over,
     email: over.email !== undefined ? over.email : over.id ? null : 'main@example.com',
   });
-  const agyList = (l: AgyAccountEntry[], installed = true, login: AccountLogin | null = null): AgyAccountList => ({
-    installed, list: l, login,
+  const agyList = (l: AgyAccountEntry[], installed = true): AgyAccountList => ({
+    installed, list: l,
   });
   const dlgInput = () => dlg()!.querySelector<HTMLInputElement>('input')!;
 
@@ -1021,7 +1021,7 @@ describe('账号弹层分组与边界', () => {
   it('无分页，按「Claude 订阅 / Kiro → Antigravity」顺序展示；看板只读，点账号不切换', async () => {
     routes = {
       'seed:claude': () => ({ body: mixedList() }),
-      'seed:agy': () => ({ body: { installed: true, list: [agyItem({})], login: null } satisfies AgyAccountList }),
+      'seed:agy': () => ({ body: { installed: true, list: [agyItem({})] } satisfies AgyAccountList }),
     };
     await openMenu();
     expect(menu()!.querySelector('[role="tablist"]')).toBeNull();
@@ -1048,7 +1048,7 @@ describe('账号弹层分组与边界', () => {
     routes = {
       'seed:claude': () => ({ body: list([entry({})]) }),
       'seed:agy': () => ({ body: { installed: true, list: [agyItem({ id: 'g1', label: '工作', email: 'w@example.com',
-        quota: { at: Date.now(), groups: [{ name: 'G', buckets: [{ window: '5h', percent: 42, severity: 'critical', resetsAt: null }] }] } })], login: null } satisfies AgyAccountList }),
+        quota: { at: Date.now(), groups: [{ name: 'G', buckets: [{ window: '5h', percent: 42, severity: 'critical', resetsAt: null }] }] } })] } satisfies AgyAccountList }),
     };
     try {
       await openMenu();
@@ -1151,7 +1151,6 @@ describe('账号停用', () => {
             { id: 'g1', label: '', email: 'a@example.com', plan: 'Pro', loggedIn: true, active: true, isDefault: false, running: 0 },
             { id: 'g2', label: '备用', email: 'b@example.com', plan: 'Pro', loggedIn: true, active: false, isDefault: false, running: 0, disabled: true },
           ],
-          login: null,
         } satisfies AgyAccountList,
       }),
     };

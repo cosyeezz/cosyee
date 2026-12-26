@@ -121,7 +121,7 @@ describe('AccountMenu Kiro 集成', () => {
       kiro: { method: 'apiKey', proxy: 'ready', error: null, credential: 'quota', credentialReason: 'QuotaExceeded' },
     });
     routes = {
-      'seed:claude': () => ({ body: { list: [acctEntry({}), kiroOk, kiroFail], login: null } satisfies AccountList }),
+      'seed:claude': () => ({ body: { list: [acctEntry({}), kiroOk, kiroFail] } satisfies AccountList }),
       'seed:quota:default': () => ({ body: { at: base, limits: [] } }),
       'seed:quota:k1': () => ({
         body: { subscription: 'Kiro Pro', used: 120, limit: 500, resetsAt: base + 2 * 3_600_000 } satisfies KiroBalance,
@@ -162,7 +162,7 @@ describe('AccountMenu Kiro 集成', () => {
       service: { state: 'stopped', error: null, enabled: false, outdated: true, port: null, accounts: { total: 1, usable: 0 } },
     });
     routes = {
-      'seed:claude': () => ({ body: { list: [acctEntry({}), kiroAcc], login: null } satisfies AccountList }),
+      'seed:claude': () => ({ body: { list: [acctEntry({}), kiroAcc] } satisfies AccountList }),
       'seed:quota:default': () => ({ body: { at: 1, limits: [] } }),
       'seed:quota:k1': () => ({ status: 500, body: { error: 'stopped' } }),
       [scopeKiro]: () => compsOf(comp),
@@ -180,7 +180,7 @@ describe('AccountMenu Kiro 集成', () => {
 
   it('管理面板：检查拿到全组件列表时拒绝展示和安装，仅点击重试后重新读取限定范围', async () => {
     routes = {
-      'seed:claude': () => ({ body: { list: [acctEntry({})], login: null } }),
+      'seed:claude': () => ({ body: { list: [acctEntry({})] } }),
       [scopeKiro]: () => ({ body: { list: [notInstalled(), kiroComp({ id: 'server' })] } }),
     };
     await openManager();
@@ -205,7 +205,7 @@ describe('AccountMenu Kiro 集成', () => {
       kiro: { method: 'builderId', proxy: 'stopped', error: null, credential: 'unknown' },
     });
     routes = {
-      'seed:claude': () => ({ body: { list: [acctEntry({}), kiroAcc], login: null } satisfies AccountList }),
+      'seed:claude': () => ({ body: { list: [acctEntry({}), kiroAcc] } satisfies AccountList }),
       'seed:quota:default': () => ({ body: { at: 1, limits: [] } }),
       'seed:quota:k1': () => ({ status: 500, body: { error: 'stopped' } }),
       [scopeKiro]: () => compsOf(notInstalled()),

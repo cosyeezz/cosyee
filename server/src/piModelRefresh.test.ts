@@ -23,7 +23,7 @@ it.each(['before', 'models', 'levels', 'sessions', 'settings', 'outside', 'norma
   const row = { id: 'a', label: 'fake', loggedIn: true, disabled: false };
   const ref = { id: 'a', dir: accountDir, provider: 'test', label: 'fake' };
   const source = {
-    list: () => ({ installed: true, list: [row], login: null }),
+    list: () => ({ installed: true, list: [row] }),
     loggedIn: () => true,
     accountFor: () => ref,
   } as unknown as PiAccounts;
