@@ -1124,7 +1124,7 @@ export class Manager {
         ?? this.dots.getInflight?.(id)?.cwd ?? this.stops?.get(id)?.cwd,
     }) : undefined);
     if (this.decisionStore) this.decisions = createDecisionHost({
-      store: this.decisionStore, notesPrompts: true, now: this.now,
+      store: this.decisionStore, now: this.now,
       onChange: (sessionId, items, archived) => this.emit(sessionId, { t: 'decisions', sessionId, items, archived }),
     });
     this.promptCountdown = opts.promptCountdown;

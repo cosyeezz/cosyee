@@ -166,7 +166,7 @@ describe('七引擎 × 五场景真实启动提示词现状快照', () => {
             account: { id: 'acc-1', dir: claudeDir },
             evolve: { enabled: true },
             decisionStore,
-            decisions: createDecisionHost({ store: decisionStore, notesPrompts: true }),
+            decisions: createDecisionHost({ store: decisionStore }),
             delegateJobs: scenario.delegateEnabled === false ? undefined : {},
             disabledAgents: () => ['verify'],
             pluginDir: () => pluginDir,

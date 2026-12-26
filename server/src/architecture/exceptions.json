@@ -346,7 +346,7 @@
     },
     {
       "file": "server/src/engine/host/mainEngine.ts",
-      "count": 21,
+      "count": 20,
       "reason": "引擎层按引擎名分派，改查引擎能力声明与驱动注册表后清除"
     },
     {
@@ -901,6 +901,10 @@
     {
       "file": "server/src/picker/try.ts",
       "reason": "独立命令行校验/基准脚本，非服务主入口加载，移出 src 或归档后清除"
+    },
+    {
+      "file": "server/src/session/coordinator/handoffStore.ts",
+      "reason": "等块 4 交接搬迁接入"
     },
     {
       "file": "server/src/session/types.ts",
