@@ -143,12 +143,6 @@
       "to": "server/src/codebuddy/native/codebuddy/models.ts",
       "kind": "value",
       "reason": "复用原生模型目录常量，下沉到共享模型定义后清除"
-    },
-    {
-      "from": "server/src/engine/adapters/dsh/profile.ts",
-      "to": "server/src/delegate/compact.ts",
-      "kind": "value",
-      "reason": "适配器复用旧委派协议/工具，下沉到 engine/shared 或适配器内部后清除"
     }
   ],
   "R2": [

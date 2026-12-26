@@ -1,6 +1,6 @@
 ---
 paths:
-  - server/src/delegate/compact.ts
+  - server/src/engine/shared/compact.ts
   - server/src/delegate/jobs.ts
   - server/src/delegate/backend.ts
   - server/src/engine/host/delegateBackend.ts
@@ -31,7 +31,7 @@ paths:
 
 委派子代理统一由宿主控制自动压缩（等工具结束中断 → 交接轮 → 后端按需压缩 → 带交接笔记续接），各后端原生自动压缩退居窗口 90% 兜底。
 
-- **阈值与提示词**（`server/src/delegate/compact.ts:4-34`）：`delegateCompactTokens()` 默认 `DELEGATE_AUTO_COMPACT_TOKENS = 190_000`，可用环境变量 `COSYEE_DELEGATE_COMPACT_TOKENS`（≥1000 整数，测试/验证用）覆盖；`nativeCompactTokens(window)` 返回 `max(190000, floor(window * 0.9))`；`COMPACT_HANDOFF_PROMPT` 与 `compactResumePrompt(note, compacted)` 定义交接与续接提示。
+- **阈值与提示词**（`server/src/engine/shared/compact.ts:4-34`）：`delegateCompactTokens()` 默认 `DELEGATE_AUTO_COMPACT_TOKENS = 190_000`，可用环境变量 `COSYEE_DELEGATE_COMPACT_TOKENS`（≥1000 整数，测试/验证用）覆盖；`nativeCompactTokens(window)` 返回 `max(190000, floor(window * 0.9))`；`COMPACT_HANDOFF_PROMPT` 与 `compactResumePrompt(note, compacted)` 定义交接与续接提示。
 - **宿主编排**（`server/src/delegate/jobs.ts`）：
   - **触发与去重**（`jobs.ts:3957-3968`）。上下文达到阈值且后端支持压缩时，`compactFiredThisItem` 保证一个队列项只触发一次。交接轮不触发，也不清除 `compactAwaitDrop`，避免 agy 回放用量导致重复中断。
   - **中断与交接**。`scheduleCompactInterrupt` 等工具结束或 `steerWaitMs` 超时，`fireCompactInterrupt` 中断本轮并标记 `compactAborted`。交接回复存入 `job.compactNote`，不进入最终结果。交接和压缩期间 `compacting` 屏蔽 steer，排空可取消正在压缩的请求。

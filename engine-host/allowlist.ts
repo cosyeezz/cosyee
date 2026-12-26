@@ -49,7 +49,6 @@ export const HOST_BUNDLE_ALLOWED_SERVER_FILES = [
   'server/src/claude/promptStore.ts',
   'server/src/codebuddy/native/codebuddy/models.ts',
   'server/src/delegate/agents.ts',
-  'server/src/delegate/compact.ts',
   'server/src/delegate/mcp.ts',
   'server/src/delegate/schemaOverride.ts',
   'server/src/delegate/texts.ts',
