@@ -21,6 +21,7 @@ import {
 } from '../types.js';
 
 export interface ClaudeAdapterDeps {
+  reloginProblem: AccountAdapter['reloginProblem'];
   rootDir?: (place: AccountPlace) => string;
   defaultAccountDir?: () => string;
   inspectDir: (dir: string, place: AccountPlace, accountId?: string) => Promise<AdapterInspection>;
@@ -35,6 +36,7 @@ export interface ClaudeAdapterDeps {
 }
 
 export interface ApiAdapterDeps {
+  reloginProblem: AccountAdapter['reloginProblem'];
   rootDir?: (place: AccountPlace) => string;
   inspectDir: (dir: string, place: AccountPlace, accountId?: string) => Promise<AdapterInspection>;
   beginLogin: (ctx: AdapterLoginContext) => Promise<AdapterLoginHandle>;
@@ -92,6 +94,7 @@ export function createClaudeAdapter(deps: ClaudeAdapterDeps): AccountAdapter {
       return record.family === family && !record.api;
     },
     inspectDir: deps.inspectDir,
+    reloginProblem: deps.reloginProblem,
     beginLogin: deps.beginLogin,
     remove: deps.remove,
     setActive: deps.setActive,
@@ -163,6 +166,7 @@ export function createApiAdapter(deps: ApiAdapterDeps): AccountAdapter {
       return record.family === family && record.api?.kind === 'api';
     },
     inspectDir: deps.inspectDir,
+    reloginProblem: deps.reloginProblem,
     beginLogin(ctx) {
       const normalized = ctx.baseUrl === undefined ? { ...ctx, baseUrl: '' } : ctx;
       return deps.beginLogin(normalized);

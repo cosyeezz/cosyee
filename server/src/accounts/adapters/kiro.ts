@@ -24,6 +24,7 @@ import {
 export interface KiroAdapterDeps {
   rootDir?: (place: AccountPlace) => string;
   inspectDir: (dir: string, place: AccountPlace, accountId?: string) => Promise<AdapterInspection>;
+  reloginProblem: AccountAdapter['reloginProblem'];
   beginLogin: (ctx: AdapterLoginContext) => Promise<AdapterLoginHandle>;
   remove: (accountId: string) => Promise<void> | void;
   setActive: (accountId: string | null) => Promise<void> | void;
@@ -146,6 +147,7 @@ export function createKiroAdapter(deps: KiroAdapterDeps): AccountAdapter {
       return record.family === family && record.api?.kind === 'kiro';
     },
     inspectDir: deps.inspectDir,
+    reloginProblem: deps.reloginProblem,
     beginLogin: deps.beginLogin,
     remove: deps.remove,
     setActive: deps.setActive,

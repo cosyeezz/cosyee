@@ -380,6 +380,7 @@ function createFullAdapterDeps(
     const family = ACCOUNT_KIND_FAMILY[kind];
     return {
       rootDir: (place: AccountPlace) => path.join(root, kind, place),
+      reloginProblem: () => null,
       inspectDir: async () => ({ loggedIn: false, identityHash: null }),
       beginLogin: async () => {
         throw new Error(`unexpected beginLogin for ${kind}`);
@@ -501,6 +502,7 @@ describe('真实管理器延迟提交', () => {
       ...createBaseFacadeDeps(db),
       adapterDeps: createFullAdapterDeps(root, db, {
         api: {
+          reloginProblem: id => db.get({ family: 'claude', id })?.disabled ? '该账号已停用' : null,
           inspectDir: dir => manager.inspectApiDir(dir),
           beginLogin: async ctx => {
             const handle = await manager.beginApiLogin(ctx);
@@ -529,6 +531,11 @@ describe('真实管理器延迟提交', () => {
       expect(db.get({ family: 'claude', id })?.api).toMatchObject({ authType: 'authToken', tag: 'group' });
       expect(hasStagingMarker(staged.dir)).toBe(false);
       expect(onChanged).toHaveBeenCalledTimes(1);
+      expect(facade.list('api')[0]?.reloginProblem).toBeNull();
+      const key = { family: 'claude' as const, id };
+      db.write([{ op: 'patch', key, patch: { disabled: true } }]);
+      expect(facade.list('api')[0]?.reloginProblem).toBe('该账号已停用');
+      db.write([{ op: 'patch', key, patch: { disabled: false } }]);
       const file = path.join(staged.dir, API_FILE);
       const original = fs.readFileSync(file);
       prepared = undefined;

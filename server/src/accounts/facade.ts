@@ -38,6 +38,7 @@ import {
   DEFAULT_CLEANUP_TIMEOUT_MS,
   getLoginInProgressInfo,
   LoginFlowManager,
+  sanitizeLoginMessage,
   AccountBusyFault,
   LoginInProgressFault,
   sanitizeErrorForThrow,
@@ -305,6 +306,7 @@ export function createAccountFacade(deps: AccountFacadeDeps): AccountFacade {
     const caps = adapter.capabilities(hostOnly);
     const { route, problem } = resolveRouteForRow(row, kind);
     const delegateDefaults = delegateGroupsOf(snap, row);
+    const reloginProblem = adapter.reloginProblem(row.id);
     const activeId = snap.active[row.family];
     const isDefault = activeId === row.id || (activeId === null && row.id === 'default');
     return {
@@ -324,7 +326,7 @@ export function createAccountFacade(deps: AccountFacadeDeps): AccountFacade {
       shown: row.shown,
       movedTo: row.movedTo ?? null,
       capabilities: caps,
-      reloginProblem: caps.supportsRelogin ? null : '此类账号不支持重新登录，请移除后重新添加',
+      reloginProblem: reloginProblem === null ? null : sanitizeLoginMessage(reloginProblem, '暂时无法重新登录'),
     };
   }
 

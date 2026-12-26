@@ -23,6 +23,7 @@ import {
 export interface AgyAdapterDeps {
   rootDir?: (place: AccountPlace) => string;
   inspectDir: (dir: string, place: AccountPlace, accountId?: string) => Promise<AdapterInspection>;
+  reloginProblem: AccountAdapter['reloginProblem'];
   beginLogin: (ctx: AdapterLoginContext) => Promise<AdapterLoginHandle>;
   remove: (accountId: string) => Promise<void> | void;
   setActive: (accountId: string | null) => Promise<void> | void;
@@ -79,6 +80,7 @@ export function createAgyAdapter(deps: AgyAdapterDeps): AccountAdapter {
       return record.family === family;
     },
     inspectDir: deps.inspectDir,
+    reloginProblem: deps.reloginProblem,
     beginLogin: deps.beginLogin,
     remove: deps.remove,
     setActive: deps.setActive,
