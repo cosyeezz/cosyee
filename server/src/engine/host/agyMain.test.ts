@@ -8,7 +8,8 @@ import type { RunnerInit, TurnEndInfo } from '../../claude/runnerTypes.js';
 import type { DriverContext } from '../contract.js';
 import { claudeLaunch } from '../adapters/claude/cli.js';
 import { RuntimeGate } from '../runtime/index.js';
-import { DualApplication } from './application.js';
+import { DualApplication, type ApplicationContext } from './application.js';
+import { registerTestMailbox } from '../testing/mainMailbox.js';
 import { createPiAdapter } from '../adapters/pi/index.js';
 import { isolatedAccountsRoot } from '../../accounts/isolated.js';
 import { localSpawn } from './localProcess.js';
@@ -98,7 +99,7 @@ async function openHarness(env: ReturnType<typeof fakeWork>, sessionId = 's1') {
       },
     },
   } as unknown as RunnerInit;
-  const runner = dual.create({
+  const context = {
     engine: 'agy', accountId: 'worker', init,
     onNativeId: (id: string) => nativeReported.push(id),
     deny: () => [],
@@ -106,7 +107,10 @@ async function openHarness(env: ReturnType<typeof fakeWork>, sessionId = 's1') {
     onSendFailed: (id: string, error: unknown) => failed.push({ id, error }),
     onContext: (ctx: unknown) => contexts.push(ctx),
     onCompression: (p: CompressionProgress) => progress.push(p),
-  } as never);
+  } satisfies ApplicationContext;
+  const mailbox = registerTestMailbox(dual, path.dirname(env.database), context, true);
+  await mailbox.start();
+  const runner = dual.create(context);
   let stopped = false;
   const stop = async () => {
     if (stopped) return;

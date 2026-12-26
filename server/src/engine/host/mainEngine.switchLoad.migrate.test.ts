@@ -18,6 +18,7 @@ import { SessionStore } from '../../session/store.js';
 import { createPiAdapter } from '../adapters/pi/index.js';
 import { RuntimeGate } from '../runtime/index.js';
 import { DualApplication } from './application.js';
+import { registerTestMailbox } from '../testing/mainMailbox.js';
 import type { LocalDualOptions } from './assemble.js';
 
 type NativeEngine = 'codex' | 'pi' | 'agy';
@@ -589,6 +590,7 @@ function createHarness(engine: NativeEngine, opts: { timings?: Partial<RunnerTim
     engineLoggedIn: (eng, id) => eng === engine && (id === 'a' || id === 'b'),
   });
   manager['cwdOf'].set(SID, cwd);
+  registerTestMailbox(dual, home, manager);
 
   const errors: string[] = [];
   const switchEvents: Array<{ state: string; from: string; to: string; error?: string }> = [];

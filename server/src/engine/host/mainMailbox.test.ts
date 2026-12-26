@@ -1,8 +1,6 @@
-import path from 'node:path';
 import { afterEach, expect, it, vi } from 'vitest';
 import { getProxyReadiness, setProxyReadiness } from '../../proxy/runtime.js';
 import { CONFIG, crashFixture, SID, until, type CrashFixtureOptions } from './crashFixture.js';
-import type { MainMailboxHost } from './localTypes.js';
 
 const key = '11111111-1111-4111-8111-111111111111';
 const original = getProxyReadiness();
@@ -15,19 +13,13 @@ afterEach(async () => {
 
 function setup(options?: CrashFixtureOptions) {
   const f = fixture = crashFixture('claude', undefined, options);
-  const h = f.boot();
+  const h = f.boot(undefined, { manualMailbox: true });
   const accountId = options?.accounts?.[0]?.id ?? 'a';
   h.bindAccount(SID, accountId);
-  const host: MainMailboxHost = {
-    matches: (id, target) => h.sessionStore.boundClaudeAccount(id) === target.accountId && target.cwd === h.cwd,
-    create: (id, target, next) => h.manager['createEngine'](id, target.cwd, target.isNew, next ?? CONFIG, false),
-    onQueueChange: vi.fn(), onQueueEmpty: vi.fn(), onDeliveryDeferred: vi.fn(), onDeliveryUnknown: vi.fn(),
-  };
-  h.dual.connectMailbox(host);
+  const { host, start } = h.mainMailbox;
   const box = h.dual.local.mailbox;
   const accept = (text = '首条', messageId = key) => box.accept({ sessionId: SID, messageId, text, mode: 'later',
     config: CONFIG, opening: { engine: 'claude', machine: 'local', accountId, cwd: h.cwd, isNew: true } });
-  const start = () => box.startup(path.join(f.root, 'queues'), () => new Map([[SID, 'ready']]));
   return { f, h, box, host, accept, start };
 }
 

@@ -19,6 +19,7 @@ import { createPiAdapter } from '../adapters/pi/index.js';
 import { LocalEngine } from '../runtime/engine.js';
 import { RuntimeGate } from '../runtime/index.js';
 import { DualApplication } from './application.js';
+import { registerTestMailbox } from '../testing/mainMailbox.js';
 import type { LocalDualOptions } from './assemble.js';
 
 type NativeEngine = 'codex' | 'pi' | 'agy';
@@ -642,6 +643,7 @@ function createSwitchHarness(engine: NativeEngine, opts: { timings?: Partial<Run
     engineLoggedIn: (eng, id) => eng === engine && (id === 'a' || id === 'b'),
   });
   manager['cwdOf'].set(SID, cwd);
+  registerTestMailbox(dual, home, manager);
 
   const errors: string[] = [];
   const shownConfigs: SessionConfig[] = [];

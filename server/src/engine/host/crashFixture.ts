@@ -26,6 +26,7 @@ import { SessionStore } from '../../session/store.js';
 import { createVmLifecycle, type VmLifecycle } from '../../vm/lifecycle.js';
 import { memoryLink } from '../../vm/testkit.js';
 import { DualApplication } from './application.js';
+import { registerTestMailbox } from '../testing/mainMailbox.js';
 import type { LocalDualOptions } from './assemble.js';
 import { CLAUDE_GUEST_INSTALL } from './virtualPlacement.js';
 
@@ -253,6 +254,7 @@ export interface Host {
   sessionStore: SessionStore; state: StateStore; mail: CollabDb; mailbox: Mailbox; promptStore: PromptStore;
   home: string; cwd: string; errors: string[];
   readonly store: DualApplication['local']['store'];
+  mainMailbox: ReturnType<typeof registerTestMailbox>;
   readonly stop: StopInfo | null;
   stopOf(sessionId: string): StopInfo | null;
   errorsOf(sessionId: string): string[];
@@ -444,7 +446,7 @@ export function crashFixture(
   }
 
   /** 每次都用独立目录。from 省略时是全新环境 */
-  function boot(from?: string, opts?: { cavemanLevel?: () => CavemanLevel | null; rtkBin?: () => string | null }): Host {
+  function boot(from?: string, opts?: { manualMailbox?: boolean; cavemanLevel?: () => CavemanLevel | null; rtkBin?: () => string | null }): Host {
     const home = path.join(root, 'run' + ++generation);
     if (from) fs.cpSync(from, home, { recursive: true, filter: copyable });
     const base = path.join(home, 'claude');
@@ -682,6 +684,7 @@ export function crashFixture(
     const errors = ensureSub(SID);
     let closed: Promise<void> | undefined;
     const host: Host = { manager, dual, stops, queues, dots, sessionStore, state, mail, mailbox, promptStore, home, cwd, errors,
+      mainMailbox: registerTestMailbox(dual, dir, manager, opts?.manualMailbox),
       get store() { return dual.local.store; },
       get stop(): StopInfo | null { return stops.get(SID); },
       stopOf: (sessionId: string) => stops.get(sessionId),

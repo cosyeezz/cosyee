@@ -23,6 +23,7 @@ import { createPiAdapter } from '../adapters/pi/index.js';
 import { engineRoute } from '../consumers/routes.js';
 import { SessionStore } from '../../session/store.js';
 import { DualApplication } from './application.js';
+import { registerTestMailbox } from '../testing/mainMailbox.js';
 import * as assemble from './assemble.js';
 import type { LocalDualOptions } from './assemble.js';
 
@@ -478,6 +479,7 @@ export function settingsFixture(engine: EngineName, initialCfg: SessionConfig) {
       },
     });
     manager['cwdOf'].set(SID, cwd);
+    registerTestMailbox(dual, stateDir, manager);
 
     const errors: string[] = [];
     const broadcasts: Record<string, any>[] = [];
