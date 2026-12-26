@@ -647,8 +647,9 @@ export class CodexAccounts implements CodexAccountSource {
     return !signal.aborted && ok;
   }
 
-  /** 收到 app-server 的 account/rateLimits/updated 推送时更新缓存 */
-  noteRateLimits(accountId: string, raw: unknown, generation?: number, at = this.now()): void {
+  /** 写入额度。queriedAt 是完整查询的发起时刻；不传表示 account/rateLimits/updated 推送，只更新带到的窗口，不算完整采集 */
+  noteRateLimits(accountId: string, raw: unknown, generation?: number, queriedAt?: number): void {
+    const at = queriedAt ?? this.now();
     let row;
     try { row = this.available(accountId, generation); } catch { return; }
     if (!row || row.observation?.login.status === 'loggedOut' || row.observation?.authMode === 'apiKey'
@@ -675,7 +676,7 @@ export class CodexAccounts implements CodexAccountSource {
     this.deps.store.accountDb.write([{
       op: 'observe', key: { family: 'codex', id: accountId }, generation: row.generation,
       value: {
-        at, quota: merged, planType: merged.planType ?? undefined, plan: merged.planType ?? undefined,
+        at, quota: merged, partialQuota: queriedAt === undefined, planType: merged.planType ?? undefined, plan: merged.planType ?? undefined,
         login: { status: 'loggedIn' }, email: prev?.email ?? meta?.email ?? undefined,
         authMode: prev?.authMode ?? meta?.authMode ?? 'chatgpt',
       },

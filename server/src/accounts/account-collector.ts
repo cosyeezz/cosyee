@@ -137,14 +137,14 @@ export class AccountCollector {
       schedule: {
         kind: 'nextAt',
         nextAt: ({ now }) => {
-          // Scheduler 先恢复暂停状态，再计算首轮时间。在此之前手动入口也不放行。
+          // Scheduler 先恢复暂停状态，再计算首轮时间。在此之前周期采集不放行。
           entry.paused ??= false;
           return entry.nextAt ?? now + entry.offset;
         },
       },
       onPauseChange: paused => {
         entry.paused = paused;
-        if (paused && !entry.work?.immediate) this.cancel(entry);
+        if (paused) this.cancelPeriodic(entry);
       },
       run: async ({ signal, skip }) => {
         if (signal.aborted || this.entries.get(token) !== entry || this.sync(key) !== entry) {
@@ -188,7 +188,7 @@ export class AccountCollector {
     if (active && (!manual || active.manual)) return active;
     if (active?.followup) return active.followup;
     // 暂停和退避只管周期采集，点刷新、轮末补采等即时查询照常执行。
-    if (!immediate && (entry.paused !== false || (entry.delay > INTERVAL && this.now() < (entry.nextAt ?? 0)))) return;
+    if (!manual && !immediate && (entry.paused !== false || (entry.delay > INTERVAL && this.now() < (entry.nextAt ?? 0)))) return;
     if (active && this.pending.has(entry)) {
       active.manual = true;
       active.immediate = immediate;
@@ -205,6 +205,19 @@ export class AccountCollector {
     this.pending.add(entry);
     this.drain();
     return work;
+  }
+
+  /** 暂停只撤下周期采集。排在它后面的手动请求接着执行。 */
+  private cancelPeriodic(entry: Entry): void {
+    const work = entry.work;
+    if (!work || work.manual || work.immediate) return;
+    const next = work.followup;
+    work.followup = undefined;
+    this.cancel(entry);
+    if (!next) return;
+    entry.work = next;
+    this.pending.add(entry);
+    this.drain();
   }
 
   private cancel(entry: Entry): void {
@@ -248,7 +261,8 @@ export class AccountCollector {
       if (!current()) return;
     }
     if (!work.immediate || work.scheduled) {
-      entry.delay = ok ? INTERVAL : Math.min(MAX_DELAY, entry.delay * 2);
+      // 反复手动刷新失败不能把周期采集越推越远。
+      entry.delay = ok ? INTERVAL : work.manual ? Math.max(entry.delay, INTERVAL * 2) : Math.min(MAX_DELAY, entry.delay * 2);
       entry.nextAt = this.now() + entry.delay;
     }
     entry.work = work.followup;

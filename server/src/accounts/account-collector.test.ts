@@ -48,7 +48,6 @@ describe('AccountCollector', () => {
     const register = vi.spyOn(scheduler, 'upsertKeyed');
     collector.start([a, b, a]);
     collector.start([c]);
-    expect(await collector.refresh(a)).toBe(false);
     await vi.advanceTimersByTimeAsync(2 * minute);
     expect(refresh).not.toHaveBeenCalled();
     scheduler.start();
@@ -103,7 +102,6 @@ describe('AccountCollector', () => {
     expect(onFailure).toHaveBeenCalledWith(a, 1, Date.now());
     expect(job.nextAt).toBe(Date.now() + 10 * minute);
     expect(JSON.stringify([job, scheduler.history(job.id)])).not.toMatch(/sample-a|sensitive/);
-    expect(await collector.refresh(a)).toBe(false);
     await vi.advanceTimersByTimeAsync(10 * minute - 1);
     expect(refresh).toHaveBeenCalledTimes(1);
     await vi.advanceTimersByTimeAsync(1);
@@ -162,6 +160,44 @@ describe('AccountCollector', () => {
     expect(sample).toHaveBeenCalledWith(a, 1, expect.any(AbortSignal));
   });
 
+  it('调度器启动前手动刷新照常采集，周期采集仍等调度器', async () => {
+    collector.start([a]);
+    expect(await collector.refresh(a)).toBe(true);
+    await vi.advanceTimersByTimeAsync(10 * minute);
+    expect(refresh).toHaveBeenCalledOnce();
+  });
+
+  it('退避期间手动刷新照常采集，反复失败不再推远周期采集，成功即恢复', async () => {
+    collector.start([a]);
+    scheduler.start();
+    refresh.mockResolvedValue(false);
+    await vi.advanceTimersByTimeAsync(1000);
+    for (let i = 0; i < 3; i++) expect(await collector.refresh(a)).toBe(false);
+    expect(refresh.mock.calls.map(call => call[3])).toEqual([false, true, true, true]);
+    expect(scheduler.snapshot()[0].nextAt).toBe(Date.now() + 10 * minute);
+    refresh.mockResolvedValue(true);
+    expect(await collector.refresh(a)).toBe(true);
+    expect(scheduler.snapshot()[0].nextAt).toBe(Date.now() + 5 * minute);
+  });
+
+  it.each(['账号刷新', '即时查询'])('周期采集在途时排队的手动%s不被暂停取消', async kind => {
+    collector.start([a]);
+    scheduler.start();
+    const first = deferred();
+    refresh.mockReturnValueOnce(first.promise);
+    await vi.advanceTimersByTimeAsync(1000);
+    const run = vi.fn(async () => true);
+    const manual = kind === '账号刷新' ? collector.refresh(a) : collector.immediate(a, 1, true, run);
+    scheduler.pause(scheduler.snapshot()[0].id);
+    expect(refresh.mock.calls[0][2].aborted).toBe(true);
+    expect(await manual).toBe(true);
+    expect(refresh).toHaveBeenCalledTimes(kind === '账号刷新' ? 2 : 1);
+    expect(run).toHaveBeenCalledTimes(kind === '账号刷新' ? 0 : 1);
+    first.resolve(true);
+    await vi.advanceTimersByTimeAsync(10 * minute);
+    expect(refresh).toHaveBeenCalledTimes(kind === '账号刷新' ? 2 : 1);
+  });
+
   it('暂停只停周期采集，即时查询照常执行且不会被暂停打断', async () => {
     collector.start([a]);
     scheduler.start();
@@ -173,9 +209,11 @@ describe('AccountCollector', () => {
     expect(run.mock.calls[0][0].aborted).toBe(false);
     result.resolve(true);
     expect(await first).toBe(true);
-    expect(await collector.refresh(a)).toBe(false);
     expect(await collector.immediate(a, 1, false, async () => true)).toBe(true);
     expect(refresh).not.toHaveBeenCalled();
+    expect(await collector.refresh(a)).toBe(true);
+    await vi.advanceTimersByTimeAsync(10 * minute);
+    expect(refresh).toHaveBeenCalledOnce();
   });
 
   it('定时采集已发出时多个手动请求只追加一次手动采样', async () => {
@@ -337,10 +375,10 @@ describe('AccountCollector', () => {
     expect(refresh.mock.calls[0][2].aborted).toBe(true);
     state(a).generation++;
     collector.reconcile(a);
-    expect(await collector.refresh(a)).toBe(false);
+    expect(await collector.refresh(a)).toBe(true);
     first.resolve(true);
     await vi.advanceTimersByTimeAsync(10 * minute);
-    expect(refresh).toHaveBeenCalledTimes(1);
+    expect(refresh).toHaveBeenCalledTimes(2);
     expect(scheduler.snapshot()[0]).toMatchObject({ id, paused: true });
     scheduler.resume(id);
     expect(await collector.refresh(a)).toBe(true);
@@ -356,7 +394,7 @@ describe('AccountCollector', () => {
     state(a).disabled = false;
     collector.reconcile(a);
     expect(scheduler.snapshot()).toMatchObject([{ id, paused: true }]);
-    expect(await collector.refresh(a)).toBe(false);
+    await vi.advanceTimersByTimeAsync(10 * minute);
     expect(refresh).not.toHaveBeenCalled();
   });
 

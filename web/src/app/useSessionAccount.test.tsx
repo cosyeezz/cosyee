@@ -1153,7 +1153,7 @@ describe('选择执行账号额度', () => {
 
   it('Kiro 只有有效的 ok 月度窗口参与选号：零用量可推荐，超额用尽，非法或失效样本未知', () => {
     function kiro(id: string, used: number, limit: number, status: 'ok' | 'failed' | 'expired' | 'resetPending' = 'ok'): AccountRow {
-      const info = { subscription: null, used, limit, resetsAt: 100 };
+      const info = { subscription: null, used, limit, resetsAt: status === 'resetPending' ? 98 : 100 };
       return { ...common(id), family: 'claude', name: id,
         quota: { status, value: { kind: 'kiro', info }, fetchedAt: 1, checkedAt: 1 } };
     }
@@ -1180,7 +1180,8 @@ describe('选择执行账号额度', () => {
       } else if (target.id === 'over') {
         expect(accountAvail(target, 99)).toMatchObject({ state: 'out', remain: 0, until: 100 });
       } else {
-        expect(target.quota, target.id).toBeNull();
+        // resetPending 只排除到点的窗口，账号本身仍带着额度。
+        if (target.id !== 'pending') expect(target.quota, target.id).toBeNull();
         expect(accountAvail(target, 99).state).toBe('unknown');
       }
     }

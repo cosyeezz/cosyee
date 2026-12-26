@@ -13,6 +13,7 @@ import { AccountCollector, type AccountCollectorDeps, type QuotaRunner } from '.
 import { accountUseCount, acquireAccountUse, assertAccountAvailable, createAccountPurge, type PurgeProtection } from './account-purge.js';
 import { localCredFile } from './codebuddy-env.js';
 import { isIsolatedDir, isolatedAccountsRoot } from './isolated.js';
+import { fullSample } from './account-observation.js';
 import { AccountSnapshotIndex } from './account-snapshot.js';
 import type { KiroRuntime } from './subagent-accounts.js';
 import type { AccountCommit, AccountDatabase, AccountRecord } from './database.js';
@@ -360,14 +361,15 @@ export class AccountService implements AccountSnapshots {
       const row = current();
       if (!lease || !row || row.hiddenIdentity) return false;
       const o = row.observation;
+      const wallet = family === 'dsh';
       const observed = (o?.login.checkedAt ?? -1) > (before.observation?.login.checkedAt ?? -1);
       if (o?.login.status !== 'loggedIn' || family === 'pi' || (row.api && row.api.kind !== 'kiro')
-          || (o.authMode === 'apiKey' && (family !== 'dsh' || o.origin))) return observed;
+          || (o.authMode === 'apiKey' && (!wallet || o.origin))) return observed;
       // 本机身份未能确认时，不用旧观测推断当前仍可采集。
       // DSH 仅首次播种登录；钱包请求自身核对凭据和身份哈希。
-      if (!observed && family !== 'dsh' && (family !== 'claude' || seed)) return false;
-      const fullAt = o.quota.fullAt;
-      if (!immediate && !manual && o.quota.status === 'ok' && fullAt != null && Date.now() - fullAt < 180_000) {
+      if (!observed && !wallet && (family !== 'claude' || seed)) return false;
+      const { sample, at: fullAt } = fullSample(o);
+      if (!immediate && !manual && sample.status === 'ok' && fullAt !== null && Date.now() - fullAt < 180_000) {
         return family !== 'claude' || !!row.api || this.subscriptionCurrent(row);
       }
       if (family === 'claude') {
@@ -651,7 +653,7 @@ export class AccountService implements AccountSnapshots {
     const row = this.current(id, generation);
     if (!row || row.api || info.at < row.createdAt || !this.subscriptionCurrent(row)) return;
     this.deps.db.write([{ op: 'observe', key: { family: 'claude', id }, generation: row.generation,
-      value: { at: info.at, claudeEvent: true, quota: { kind: 'claude', info } } }]);
+      value: { at: info.at, partialQuota: true, quota: { kind: 'claude', info } } }]);
   }
 
   private async sample(row: AccountRecord, manual = false): Promise<Sample | null> {

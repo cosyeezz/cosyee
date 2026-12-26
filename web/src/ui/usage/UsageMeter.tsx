@@ -56,8 +56,10 @@ export function usageForMeter(info: UsageInfo, now?: number): UsageInfo {
 }
 
 export function snapshotUsageForMeter(row: AccountRow, now: number): UsageInfo | null {
-  if (row.quota.status !== 'ok') return null;
-  return usageForMeter(meterInfo(row.unifiedQuota), now);
+  // resetPending 只说明有窗口到点，没到点的窗口仍然有效。
+  if (row.quota.status !== 'ok' && row.quota.status !== 'resetPending') return null;
+  const info = usageForMeter(meterInfo(row.unifiedQuota), now);
+  return info.limits.length ? info : null;
 }
 
 export function UsageMeter({ load, running, usageTarget = load, usageSnapshot }: UsageMeterProps) {

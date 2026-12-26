@@ -1,15 +1,9 @@
 import type { AccountKey, UnifiedQuotaSnapshot } from '@cosyee/shared';
 import { mergeClaudeEvent } from '../usage.js';
+import { fullSample } from './account-observation.js';
 import type { AccountService } from './account-service.js';
 
 type Result = UnifiedQuotaSnapshot & { stale: boolean };
-type Source = NonNullable<ReturnType<AccountService['quotaSource']>>;
-
-function sampleOf({ row }: Source) {
-  // 模型观测不能给积分续时；Claude 事件不代表完整查询。
-  if ('credits' in row && row.credits.fetchedAt !== null) return { sample: row.credits, at: row.credits.fetchedAt };
-  return { sample: row.quota, at: row.quota.fullAt ?? null };
-}
 
 function waitFor(result: Promise<Result>, signal: AbortSignal | undefined, old: Result): Promise<Result> {
   if (!signal) return result;
@@ -36,7 +30,7 @@ export class QuotaService {
     const { row, epoch } = source;
     const now = this.now();
     const snapshot = row.unifiedQuota;
-    const { at, sample } = sampleOf(source);
+    const { at, sample } = fullSample(row);
     const stale = at === null || sample.status !== 'ok' || now - at >= TTL || (this.failed.get(epoch) ?? -1) >= at;
     return { ...snapshot, stale };
   }
@@ -49,7 +43,7 @@ export class QuotaService {
     if (!source || source.row.disabled || signal?.aborted || ['unsupported', 'vm_unsupported', 'custom_base_url'].includes(old.unavailableReason ?? '')) return old;
     const { epoch, generation } = source;
     const now = this.now();
-    const { at: full, sample } = sampleOf(source);
+    const { at: full, sample } = fullSample(source.row);
     if (!refresh) {
       const failed = this.failed.get(epoch) ?? (sample.status === 'failed' ? sample.checkedAt : null);
       if (failed != null && now - failed < RETRY) return old;
@@ -58,7 +52,7 @@ export class QuotaService {
     const work = this.accounts.collectQuota(key, generation, refresh).then(ok => {
       const next = this.accounts.quotaSource(key);
       if (next?.epoch !== epoch) return this.read(key, next);
-      const at = sampleOf(next).at;
+      const { at } = fullSample(next.row);
       if (!ok || at === null || at <= (full ?? -1)) {
         this.failed.set(epoch, this.now());
         return { ...this.read(key, next), stale: true };

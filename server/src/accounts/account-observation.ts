@@ -26,7 +26,8 @@ export interface ObservationSample extends Profile {
   quota?: AccountRow['quota']['value'];
   credits?: CodeBuddyCredits | null;
   quotaFailed?: boolean;
-  claudeEvent?: boolean;
+  /** 事件或推送只带部分窗口，不推进完整采集时间。 */
+  partialQuota?: boolean;
   creditsFailed?: boolean;
   lastTest?: LastTest;
   resetProbe?: Probe;
@@ -365,7 +366,7 @@ export function mergeObservation(
       sample.quotaFailed || sample.quota == null ? undefined : quota(family, sample.quota, old.quota.value),
     ) as AccountRow['quota'];
     if (next.quota !== old.quota) {
-      if (sample.claudeEvent || next.quota.status === 'failed') {
+      if (sample.partialQuota || next.quota.status === 'failed') {
         if (old.quota.fullAt !== undefined) next.quota.fullAt = old.quota.fullAt;
       } else next.quota.fullAt = next.quota.fetchedAt;
     }
@@ -396,6 +397,11 @@ function view<T extends QuotaValue | CodeBuddyCredits>(q: AccountQuota<T>, now: 
     || ('credits' in q.value && q.value.groups.some(g => g.expiresAt !== undefined && g.expiresAt <= now));
   const status = expired ? 'expired' : resetDue(q.value, now) ? 'resetPending' : 'ok';
   return status === q.status ? q : { ...q, status };
+}
+
+/** 判断时效用的样本。CodeBuddy 的模型观测不能代替积分采集，事件和推送也不算完整采集。 */
+export function fullSample({ quota, credits }: { quota: AccountRow['quota']; credits?: AccountQuota<CodeBuddyCredits> }) {
+  return credits ? { sample: credits, at: credits.fetchedAt } : { sample: quota, at: quota.fullAt ?? null };
 }
 
 /** 时效只影响额度展示，短期令牌过期不能替代登录检查。 */

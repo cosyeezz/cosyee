@@ -68,15 +68,38 @@ it('采集返回 false 时即使并发写入新样本也不能清掉退避', asy
   expect(collect).toHaveBeenCalledOnce();
 });
 
-it('新模型观测不能延长旧积分的时效', () => {
-  const { service, db, at } = fixture();
+it.each([true, false])('新模型观测不能当成积分采集，已有旧积分：%s', async credits => {
+  const { service, db, at, source } = fixture();
   const buddy = { family: 'codebuddy', id: 'buddy' } as const;
   db.write([{ op: 'add', family: buddy.family, account: { id: buddy.id, label: '', dir: path.join(os.tmpdir(), buddy.id), createdAt: 1 } }]);
   const now = Date.now();
   db.write([{ op: 'observe', key: buddy, generation: 1, value: { at: now,
-    credits: { at, credits: 10, total: 30, used: 20, today: -1, yesterday: 2, planName: 'Pro', groups: [] },
+    login: { status: 'loggedIn' },
+    ...(credits && { credits: { at, credits: 10, total: 30, used: 20, today: -1, yesterday: 2, planName: 'Pro', groups: [] } }),
     quota: [{ at: now, model: 'm', percent: 20, resetAt: null }] } }]);
-  expect(service.peek(buddy)).toMatchObject({ sampledAt: now, stale: true, detail: { kind: 'codebuddy' } });
+  expect(service.peek(buddy)).toMatchObject({ sampledAt: now, stale: true });
+  Object.assign(source, { observeLocalLogin: async (_: string, generation: number) => {
+    db.write([{ op: 'observe', key: buddy, generation, value: { at: Date.now() + 1, login: { status: 'loggedIn' } } }]);
+  } });
+  const refresh = vi.spyOn(source, 'refreshSnapshot');
+  await service.get(buddy, { turn: true });
+  expect(refresh).toHaveBeenCalledOnce();
+});
+
+it('周期采集不因新模型观测跳过积分', async () => {
+  vi.useFakeTimers();
+  const { accounts, scheduler, db, source } = fixture();
+  const buddy = { family: 'codebuddy', id: 'buddy' } as const;
+  db.write([{ op: 'patch', key, patch: { disabled: true } }]);
+  db.write([{ op: 'add', family: buddy.family, account: { id: buddy.id, label: '', dir: path.join(os.tmpdir(), buddy.id), createdAt: 1 } }]);
+  Object.assign(source, { observeLocalLogin: async (_: string, generation: number) => {
+    const at = Date.now();
+    db.write([{ op: 'observe', key: buddy, generation, value: { at, login: { status: 'loggedIn' }, quota: [{ at, model: 'm', percent: 20, resetAt: null }] } }]);
+  } });
+  const refresh = vi.spyOn(source, 'refreshSnapshot');
+  accounts.start(); scheduler.start();
+  await vi.advanceTimersByTimeAsync(60_000);
+  expect(refresh).toHaveBeenCalled();
 });
 
 it.each([null, 'https://example.invalid'])('DSH Key 仅官方接口采集钱包：%s', async origin => {
@@ -97,7 +120,7 @@ it.each([null, 'https://example.invalid'])('DSH Key 仅官方接口采集钱包�
   const result = await service.get(dsh, { refresh: true });
   expect(refresh).toHaveBeenCalledTimes(origin ? 0 : 1);
   if (!origin) expect(result).toMatchObject({ stale: false, windows: [{ amount: 10 }] });
-  // 周期采集不经过额度服务入口的自定义接口判断，采集层自己也要挡住。
+  // 直接进采集层时不经过额度服务入口的自定义接口判断，采集层自己也要挡住。
   refresh.mockClear();
   await accounts.collectQuota(dsh, 1, true);
   expect(refresh).toHaveBeenCalledTimes(origin ? 0 : 1);
@@ -144,12 +167,13 @@ it('请求收到旧值结束后，后台刷新仍落库', async () => {
 it.each(['超时', '关闭'])('%s 结束共享等待，迟到结果不写入', async reason => {
   const { service, accounts, usage, db, at } = fixture();
   const timer = new AbortController();
-  vi.spyOn(AbortSignal, 'timeout').mockReturnValue(timer.signal);
+  const timeout = vi.spyOn(AbortSignal, 'timeout').mockReturnValue(timer.signal);
   const started = deferred<void>();
   const result = deferred<UsageInfo>();
   usage.mockImplementation(() => { started.resolve(); return result.promise; });
   const work = service.get(key, { refresh: true });
   await started.promise;
+  expect(timeout.mock.calls).toEqual([[30_000]]);
   if (reason === '关闭') accounts.stop();
   else timer.abort();
   expect((await work).stale).toBe(true);
@@ -158,8 +182,8 @@ it.each(['超时', '关闭'])('%s 结束共享等待，迟到结果不写入', a
   expect(db.get(key)?.observation?.quota.fetchedAt).toBe(at);
 });
 
-it('普通采集结束才执行手动采集，十个手动请求只追加一次', async () => {
-  const { service, usage } = fixture(true);
+it.each([false, true])('普通采集结束才执行手动采集，十个手动请求只追加一次，虚拟机账号：%s', async vm => {
+  const { service, usage } = fixture(vm);
   const result = deferred<UsageInfo>();
   usage.mockReturnValueOnce(result.promise);
   await service.get(key);

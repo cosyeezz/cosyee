@@ -580,6 +580,29 @@ describe('CodexAccounts 管理、缓存与三种登录', () => {
     expect(limitCalls).toBe(3);
   });
 
+  it('额度推送只更新带到的窗口，不推进完整采集时间；完整查询才推进', async () => {
+    const { acc, store, baseHome, advance } = setup();
+    const db = store.accountDb;
+    const key = { family: 'codex', id: 'default' } as const;
+    writeChatgptAuth(baseHome, 'def@example.com', 'ws-def', 'plus');
+    await acc.observeLocalLogin(key.id, 1, new AbortController().signal);
+    const { generation } = db.get(key)!;
+    const quota = () => db.get(key)!.observation!.quota;
+    const limits = (usedPercent: number) => ({ rateLimits: { limitId: 'codex', primary: { usedPercent } } });
+    advance(10);
+    acc.noteRateLimits(key.id, limits(10), generation);
+    expect(quota().status).toBe('ok');
+    expect(quota().fullAt).toBeUndefined();
+    const queriedAt = quota().fetchedAt! + 5;
+    advance(10);
+    acc.noteRateLimits(key.id, limits(20), generation, queriedAt);
+    expect(quota().fullAt).toBe(queriedAt);
+    advance(200_000);
+    acc.noteRateLimits(key.id, limits(30), generation);
+    expect(quota().fetchedAt).toBeGreaterThan(queriedAt);
+    expect(quota().fullAt).toBe(queriedAt);
+  });
+
   it('loggedIn 触发默认账号探测时只查登录态，不顺带查额度', async () => {
     let accountCalls = 0;
     let limitCalls = 0;

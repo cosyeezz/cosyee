@@ -83,6 +83,9 @@ describe('主会话轮末额度', () => {
     ...common, family: 'claude', name: '订阅',
     quota: { status, checkedAt: at, fetchedAt: at, value: { kind: 'claude', info: info(percent) } },
   });
+  const allDue: AccountRow = { ...claude(), quota: { status: 'resetPending', checkedAt: at, fetchedAt: at, value: { kind: 'claude', info: {
+    at, limits: [{ ...info(96).limits[0], resetsAt: now }],
+  } } } };
   const codex = { ...common, family: 'codex', authMode: 'chatgpt', quota: empty } satisfies AccountRow;
   const session: SessionSummary = { id: 's1', cwd: '/mock', title: '模拟会话', lastActiveAt: at, dot: null, pinned: null };
   const listeners = new Set<(msg: ServerMsg) => void>();
@@ -194,6 +197,18 @@ describe('主会话轮末额度', () => {
     expect(ring()).toBeNull();
   });
 
+  it('一个窗口到点后重新收到 resetPending 快照，圆环保留没到点的窗口', async () => {
+    const due = { ...claude(42, 'resetPending'), unifiedQuota: { family: 'claude' as const, sampledAt: at, unavailableReason: null, windows: [
+      { key: 'session', label: '5h', kind: 'session' as const, usedPercent: 42, severity: 'critical' as const, rejected: true, resetsAt: now - 1, sampledAt: at, unavailableReason: null },
+      { key: 'weekly', label: '本周', kind: 'weekly' as const, usedPercent: 60, severity: 'normal' as const, rejected: false, resetsAt: now + 60_000, sampledAt: at, unavailableReason: null },
+    ] } };
+    await mount([claude()]);
+    expect(ring()?.title).toContain('32%');
+    await emit({ t: 'accounts.delta', delta: { baseRevision: 1, revision: 2, upserts: [due], removals: [] } });
+    expect(ring()?.title).toContain('60%');
+    expect(ring()?.className).toContain('is-normal');
+  });
+
   it('Codex ChatGPT 无样本也通知，只有新快照能点亮圆环；旧接口取空、拒绝和过期窗口都不影响展示', async () => {
     const { usage, props } = await mount([claude(), codex], { engine: 'codex', account: 'default' });
     await status('running');
@@ -230,7 +245,7 @@ describe('主会话轮末额度', () => {
     await tick(1500);
     await act(async () => ring()!.click());
     const target = props().usageTarget;
-    const invalid: AccountRow[] = [claude(96, 'failed'), claude(96, 'expired'), claude(96, 'resetPending'),
+    const invalid: AccountRow[] = [claude(96, 'failed'), claude(96, 'expired'), allDue,
       { ...claude(), quota: { ...empty, status: 'unknown' } },
       { ...claude(), quota: { status: 'ok', fetchedAt: now - 16 * 60_000, checkedAt: now, value: { kind: 'claude', info: info(94) } } },
       { ...claude(), quota: { status: 'ok', fetchedAt: now, checkedAt: now, value: { kind: 'claude', info: {
@@ -253,7 +268,7 @@ describe('主会话轮末额度', () => {
     expect(ring()?.getAttribute('aria-expanded')).toBe('false');
   });
 
-  it('Agy 保留原生采集时间、组名和窗口，点击和轮末均只读快照，重置到点不再显示', async () => {
+  it('Agy 保留原生采集时间、组名和窗口，点击和轮末均只读快照，到点的窗口撤下、其余保留', async () => {
     const agy: AccountRow = { ...common, family: 'agy', quota: { status: 'ok', fetchedAt: at + 1, checkedAt: now, value: {
       at, groups: [{ name: '模拟组', buckets: [
         { window: '5h', percent: 63, severity: 'normal', resetsAt: now + 3000 },
@@ -272,7 +287,8 @@ describe('主会话轮末额度', () => {
     await status('idle');
     expect(ring()?.title).toContain('63%');
     await tick(1500);
-    expect(ring()).toBeNull();
+    expect(ring()?.title).toContain(' 0%');
+    expect(host.querySelectorAll('.cz-usage__row')).toHaveLength(1);
     expect(usage).not.toHaveBeenCalled();
   });
 
@@ -404,7 +420,7 @@ describe('主会话轮末额度', () => {
     const { usage, props } = await mount([claude()]);
     await tick(1500);
     const target = props().usageTarget;
-    const invalid: AccountRow[] = [claude(96, 'failed'), claude(96, 'expired'), claude(96, 'resetPending'),
+    const invalid: AccountRow[] = [claude(96, 'failed'), claude(96, 'expired'), allDue,
       { ...claude(), quota: { ...empty, status: 'unknown' } },
       { ...claude(), quota: { status: 'ok', checkedAt: now, fetchedAt: at, value: { kind: 'claude', info: { at, limits: [] } } } },
     ];
