@@ -53,44 +53,104 @@ export interface NetworkBindingOps {
   log?: (message: string) => void;
 }
 
-const URL_RE = /\b[a-z][a-z0-9+.-]{1,20}:\/\/[^\s"'<>()[\]]+/gi;
-const EMAIL_RE = /[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}/gi;
-const JWT_RE = /\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b/g;
-const AUTH_SCHEME_RE = /\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=-]{6,}/gi;
-const KNOWN_SECRET_PREFIX_RE =
-  /\b(?:sk-[A-Za-z0-9_-]{8,}|ksk_[A-Za-z0-9_-]{8,}|gh[pous]_[A-Za-z0-9_-]{8,}|AIza[0-9A-Za-z_-]{16,}|ya29\.[0-9A-Za-z._-]{12,})/g;
-const JSON_SECRET_RE =
-  /"(api[_-]?key|access[_-]?token|refresh[_-]?token|id[_-]?token|token|client[_-]?secret|secret|password|passwd|pwd|authorization|set-cookie|cookie|session(?:[_-]?id)?|auth[_-]?code|code)"\s*:\s*"[^"]*"/gi;
-const KV_SECRET_RE =
-  /\b(api[_-]?key|access[_-]?token|refresh[_-]?token|id[_-]?token|token|client[_-]?secret|secret|password|passwd|pwd|authorization|set-cookie|cookie|session(?:[_-]?id)?|auth[_-]?code|code)\s*[:=]\s*(?:"[^"]*"|'[^']*'|[^\s,;&"']+)/gi;
-const PATH_STOP_CLASS = '[^\\r\\n"\'`<>|;,:!?()[\\]{}，。；：！？（）【】]+';
-const UNC_OR_WSL_PATH_RE = new RegExp(
-  `(?:\\\\\\\\|\\/\\/)(?:wsl\\$|wsl\\.localhost|[A-Za-z0-9._-]+)(?:[\\\\/]${PATH_STOP_CLASS})+`,
-  'gi',
-);
-// 目录名可能带括号或逗号（如 Program Files (x86)），先一路抹到同一行最后一个斜杠，再抹掉末段
-const WIN_DRIVE_PATH_RE = new RegExp(`\\b[A-Za-z]:[\\\\/](?:[^\\r\\n"'\`<>|]*[\\\\/])?(?:${PATH_STOP_CLASS})?`, 'g');
-const UNIX_SENSITIVE_PATH_RE = new RegExp(
-  `(^|[\\s"'\`(\\[{:=,，。；：！？（【])(?:~\\/|\\/(?:home|root|Users|mnt|tmp|var)\\/)${PATH_STOP_CLASS}`,
-  'g',
-);
+const REDACTED_MARKER = '[已隐藏]';
 
-/** 脱敏错误与提示消息：先脱敏再截断，绝不泄露邮箱、网址、密钥、授权码、令牌或本机路径 */
+/** 按行截断的敏感起点列表：命中任意一条即从最早起点截断到行尾换成“[已隐藏]” */
+const SENSITIVE_START_PATTERNS: readonly RegExp[] = [
+  // 任意 协议://（含 http/https/cosyee/vscode/file 等）
+  /(?<![A-Za-z0-9+.-])[A-Za-z][A-Za-z0-9+.-]{1,20}:\/\//,
+  // 盘符路径（C:\... 或 C:/...）
+  /(?<![A-Za-z0-9_])[A-Za-z]:[\\/]/,
+  // UNC / WSL 路径（正反斜杠均算）
+  /(?:\\\\|\/\/)(?:wsl\$|wsl\.localhost|[A-Za-z0-9._-]+[\\/])/i,
+  // ~/ 家目录路径
+  /(?<![A-Za-z0-9_.-])~\//,
+  // POSIX 绝对路径（前置行首或空白/标点，避免误伤“登录/注册”或“1/2”）
+  /(?:^|(?<=[\s"'`(\[{:=,，。；：！？（【]))\/(?:[A-Za-z0-9._-]+\/[A-Za-z0-9._~-]*|(?:home|root|Users|mnt|tmp|var|etc|usr|opt|bin|sbin|dev|proc|sys|run|lib|srv|boot|Volumes|Applications|Library|System|private)\b)/,
+  // Bearer / Basic / Authorization 认证头
+  /\b(?:Bearer|Basic)\s+\S/i,
+  /\bAuthorization\b\s*[:=]/i,
+  // 名字像凭据的键及其后的值（含 JSON 带引号与转义引号写法）
+  /(?:\\?["'])?(?<![A-Za-z0-9_])(?:[A-Za-z0-9_.-]*(?:token|secret|password|passwd|pwd|api[_ -]?key|apikey|auth[_ -]?code|code|cookie|session|refresh|access|credential|private[_ -]?key|authorization)[A-Za-z0-9_.-]*)(?:\\?["'])?\s*[:=]/i,
+  // 邮箱
+  /[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/,
+  // 常见凭据前缀（sk-、ksk_、ghp_/gho_/ghu_/ghs_/ghr_、github_pat_、AIza、ya29.、xox*、AKIA、JWT eyJ...）
+  /(?<![A-Za-z0-9_-])(?:sk-[A-Za-z0-9_-]{4,}|ksk_[A-Za-z0-9_-]{4,}|gh[pousr]_[A-Za-z0-9_-]{4,}|github_pat_[A-Za-z0-9_-]{4,}|AIza[0-9A-Za-z_-]{8,}|ya29\.[0-9A-Za-z._-]{6,}|xox[baprs]-[A-Za-z0-9_-]{6,}|AKIA[0-9A-Z]{12,}|eyJ[A-Za-z0-9_-]{6,}\.[A-Za-z0-9_-]{6,})/,
+];
+
+type OpenQuoteState = '"' | "'" | '\\"' | null;
+
+function findEarliestSensitiveStart(line: string): number {
+  let earliest = -1;
+  for (const re of SENSITIVE_START_PATTERNS) {
+    const m = re.exec(line);
+    if (m && (earliest === -1 || m.index < earliest)) {
+      earliest = m.index;
+    }
+  }
+  return earliest;
+}
+
+/** 扫描被隐藏区间内是否存在未闭合引号，用于识别跨真实换行的 JSON 字符串值 */
+function scanUnclosedQuote(segment: string, initial: OpenQuoteState): OpenQuoteState {
+  if (initial === '\\"' || (initial === null && segment.startsWith('\\"'))) {
+    let open = initial === '\\"';
+    for (let i = 0; i < segment.length - 1; i += 1) {
+      if (segment[i] === '\\' && segment[i + 1] === '"') {
+        open = !open;
+        i += 1;
+      }
+    }
+    return open ? '\\"' : null;
+  }
+  let quote: '"' | "'" | null = initial;
+  for (let i = 0; i < segment.length; i += 1) {
+    const ch = segment[i]!;
+    if (ch === '\\') {
+      i += 1;
+      continue;
+    }
+    if (quote === null) {
+      if (ch === '"' || ch === "'") {
+        quote = ch;
+      }
+    } else if (ch === quote) {
+      quote = null;
+    }
+  }
+  return quote;
+}
+
+/** 脱敏错误与提示消息：逐行从最早敏感起点截断到行尾换成“[已隐藏]”，无可读文字时回落默认提示 */
 export function sanitizeLoginMessage(raw: unknown, fallback = '登录失败'): string {
   const text = raw instanceof Error ? raw.message : typeof raw === 'string' ? raw : '';
   const trimmed = text.trim();
   if (!trimmed) return fallback;
-  const cleaned = trimmed
-    .replace(URL_RE, '[url]')
-    .replace(EMAIL_RE, '[email]')
-    .replace(JWT_RE, '[redacted]')
-    .replace(AUTH_SCHEME_RE, '$1 [redacted]')
-    .replace(KNOWN_SECRET_PREFIX_RE, '[redacted]')
-    .replace(JSON_SECRET_RE, '"$1":"[redacted]"')
-    .replace(KV_SECRET_RE, '$1=[redacted]')
-    .replace(UNC_OR_WSL_PATH_RE, '[path]')
-    .replace(WIN_DRIVE_PATH_RE, '[path]')
-    .replace(UNIX_SENSITIVE_PATH_RE, '$1[path]');
+
+  const lines = trimmed.split(/\r\n|\n|\r/);
+  const outLines: string[] = [];
+  let unclosedQuote: OpenQuoteState = null;
+
+  for (const line of lines) {
+    if (unclosedQuote !== null) {
+      outLines.push(REDACTED_MARKER);
+      unclosedQuote = scanUnclosedQuote(line, unclosedQuote);
+      continue;
+    }
+    const idx = findEarliestSensitiveStart(line);
+    if (idx === -1) {
+      outLines.push(line);
+      continue;
+    }
+    outLines.push(`${line.slice(0, idx)}${REDACTED_MARKER}`);
+    unclosedQuote = scanUnclosedQuote(line.slice(idx), null);
+  }
+
+  const cleaned = outLines.join('\n').trim();
+  const readable = cleaned.split(REDACTED_MARKER).join('');
+  if (!/[\p{L}\p{N}]/u.test(readable)) {
+    return fallback;
+  }
   return cleaned.slice(0, 240);
 }
 
