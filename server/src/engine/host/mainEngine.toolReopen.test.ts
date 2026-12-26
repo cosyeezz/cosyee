@@ -117,11 +117,11 @@ function boot(engine: Family) {
     });
   }
   const h = f.boot();
-  h.engines.set(SID, { engine, accountId: 'a' });
+  h.sessionStore.bind(SID, { engine, accountId: 'a' });
   const runner = () => h.manager['runners'].get(SID);
   // Pi 的模型编号带提供方
   const config = { ...CONFIG, ...(engine === 'pi' && { model: 'test/sonnet' }) };
-  h.manager['configs']!.set(SID, config);
+  h.sessionStore.setConfig(SID, config);
   const send = (text: string, isNew = false) =>
     void h.manager['sendInternal'](SID, h.cwd, text, config, { msgId: crypto.randomUUID(), mode: 'later', isNew });
   const got = (text: string) => f.received().some(t => t.includes(text));

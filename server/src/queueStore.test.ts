@@ -11,6 +11,7 @@ import type { QueueItem, ServerMsg, SessionConfig } from '@cosyee/shared';
 import { type Client, Manager } from './claude/manager.js';
 import { QueueStore, toQueueItems } from './claude/queueStore.js';
 import { Sessions } from './sessions.js';
+import { SessionStore } from './session/store.js';
 import { DotState } from './state.js';
 import { StateStore } from './workspaces.js';
 import { TestStores } from '../test-setup/state-stores.js';
@@ -200,10 +201,7 @@ describe('Manager 排空、重启恢复、订阅快照与 forgetSession', () => 
       dots: dots2,
       sessions: { findCwd: async () => cwd } as any,
       queues: qs2,
-      configs: {
-        get: (id) => store2.state.sessionConfigs[id] ?? null,
-        set: (id, c) => { store2.state.sessionConfigs[id] = c; },
-      },
+      sessionStore: new SessionStore({ state: store2, enginesFile: path.join(dir, 'session-engines.json') }),
       retryPollMs: 0,
     });
     managers.push(m2);
@@ -273,10 +271,7 @@ describe('Manager 排空、重启恢复、订阅快照与 forgetSession', () => 
       dots: dots2,
       sessions: { findCwd: async (id: string) => (id === SID2 ? cwd : null) } as any,
       queues: qs2,
-      configs: {
-        get: (id) => store2.state.sessionConfigs[id] ?? null,
-        set: (id, c) => { store2.state.sessionConfigs[id] = c; },
-      },
+      sessionStore: new SessionStore({ state: store2, enginesFile: path.join(dir, 'session-engines.json') }),
       retryPollMs: 0,
     });
     managers.push(m2);
@@ -351,18 +346,12 @@ describe('Manager 排空、重启恢复、订阅快照与 forgetSession', () => 
     const host = fakeMainHost({ prepare: autoFinish });
     const store = stores.track(new StateStore(path.join(dir, 'state.json')));
     const dots = new DotState(store);
-    const peerMap = new Map<string, { machine: string; sessionId: string; title: string }>();
+    const sessionStore = new SessionStore({ state: store, enginesFile: path.join(dir, 'session-engines.json') });
     const manager = new Manager({
       dual: host.dual,
       dots,
       sessions: new Sessions(dots),
-      peers: {
-        get: (id) => peerMap.get(id),
-        set: (id, p) => {
-          peerMap.set(id, p);
-          return true;
-        },
-      },
+      sessionStore,
       retryPollMs: 0,
     });
     managers.push(manager);

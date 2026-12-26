@@ -1,10 +1,12 @@
 ---
 paths:
-  - server/src/engine/sessionEngines.ts
+  - server/src/session/store.ts
+  - server/src/session/store.test.ts
   - server/src/server.ts
   - server/src/engine/validate.ts
   - server/src/claude/manager.ts
   - server/src/workspaces.ts
+  - server/src/accounts/index.ts
   - server/src/sessionConfig.test.ts
   - server/src/http.ts
 ---
@@ -13,12 +15,15 @@ paths:
 
 以下路径相对 server/src。
 
-- workspaces.ts 加载 sessionConfigs 时，显式字符串引擎未通过 isEngineId 就先分流。即使模型名是 sonnet，也只把模型非空、effort 合法的配置放入 unknownSessionConfigs（effort 只接受 ALL_EFFORT_VALUES 中的已知值，不套用 Pi 的动态语法），保留 engine、model、effort 和有效的 ultracode、permissionMode。Pi 的 effort 按安全字符集 `^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$` 保留动态值（含 none/minimal/自定义），其他已知引擎仍按原档位规则（Codex 含 CODEX_EFFORTS 与 default）；engineConfigs、sessionConfigs、handoffPrefs 与额度压缩快照都不丢已有 Pi 配置。保存其他会话时合回磁盘 sessionConfigs，显式清除该会话时一并删除。
-- SessionEngines 按宿主会话 id 原子保存 `{engine, accountId?, nativeId?}`。默认文件为 `~/.cosyee/session-engines.json`，随 cosyeeHome 变化。get 仅在缺项时返回 claude。遇到当前版本不支持的引擎字符串，has 仍为真，get 和落盘保留原 engine、accountId、nativeId。requireKnownBinding 在执行前用 isEngineId 收窄类型，未知绑定在解析账号前报错。
-- server.ts 的 configs.set 先用 knownEngineId 检查绑定，未知时保留原配置。去重比较引擎时将缺省值视为 claude。会话额度查询先检查持久化绑定，未知时直接返回 null，即使请求显式指定引擎或账号也不查询凭据或调用 CLI。
-- 草稿创建、WS config 与首条 send 都经过 Manager.validateSessionConfig（claude/manager.ts）。省略 engine 沿用绑定。只允许尚无绑定（或首条消息全部失败退回草稿、从未成功开过轮）且无正式 runner、档案绑定和历史的草稿改引擎；换引擎不沿用旧引擎账号，切回 Claude 时清除旧引擎绑定。非 Claude 草稿校验后写账号，已有 nativeId 或档案绑定时不能借草稿改账号。
-- validateEngineConfig 对 Claude 调 validateConfig；Agy 要求非空模型，账号模型表非空时命中，effort 限 low/medium/high/xhigh；Codex 接受 CODEX_EFFORTS 与 `'default'`，模型表非空时命中；Pi 始终校验 effort 的安全语法。模型表缺失或为空时不做成员判断；表非空时必须命中模型，先排除 `unsupportedEfforts`，再看 `efforts`：未声明不再限档，`[]` 只接受 `none`，非空则必须命中声明值。permissionMode 可省略或选 auto、plan（engine/validate.ts、claude/manager.ts validateSessionConfig/validateEngineModels）。基础校验不等于请求准入：非 Claude 默认设置、交接、显式指定模型的换号另经 `validateEngineModels`，须命中目标账号实际模型表，空表不能通过。pickPiEffort 保留可用值、尊重 defaultEffort 与声明顺序，模型不支持可选档位时落回 none。
-- 正常服务把 [DualApplication](local-dual.md) 传给 Manager。Claude 仍经 createRunner 做账号准备，Claude 和 Codex 在 buildRunner 中创建新版会话外观，复用原 hooks 和账号租约。onNativeId 更新绑定，Agy 保存原生 sessionId，Codex 保存 thread.id，Pi 保存会话文件路径，初始指向数据目录的 pi-sessions/<id>.jsonl。
+- `session/store.ts`（`SessionStore`）是会话绑定、配置与来源关系的唯一写入口，不改变物理文件与字段格式：非 Claude 引擎绑定原子写 `~/.cosyee/session-engines.json`（随 `cosyeeHome` 变化），Claude 账号绑定（`accounts.sessions`）、`sessionConfigs`（含 `unknownSessionConfigs` 清理）、`forks`、`planOrigins`、`handoffOrigins`、`sendOrigins`、`sessionPeers`、`sessionCreatedBy` 经 `StateStore` 写 `state.json`；`remove(id)` 一次清掉上述全部条目。原 `engine/sessionEngines.ts`、`server.ts` 中的对应闭包、`AccountManager.bind/unbind` 与 `workspaces.ts` 中对应写方法已移除；引擎 ID 判定统一使用 `@cosyee/shared` 的 `isMainEngineId`。
+- `AccountManager` 不再直接写 `accounts.sessions`，只经注入的只读回调查询 Claude 绑定账号与占用集合，并提供 `isAccountAvailable` 给 `SessionStore.bind` 校验。
+- `SessionStore.binding(id)` 缺项时返回 `claude` 并附带 Claude 绑定账号；遇到当前版本不支持的引擎字符串，`hasEngineBinding` 仍为真，`binding` 和落盘保留原 `engine`、`accountId`、`nativeId`。`requireKnownBinding` 在执行前用 `isMainEngineId` 收窄类型，未知绑定在解析账号前报错。相同内容重复写入不触发落盘。
+- `session-engines.json` 损坏（无法读取或非对象 JSON）时：`SessionStore` 先保留原文件副本 `session-engines.json.corrupt-<时间戳>`，记录不含隐私的日志，再从引擎库 `engine-v2.sqlite` 的 `sessions` 表重建非 Claude 主会话绑定（取 `account.type`、`account.accountId`、`native.id`，排除临时与非 chat 会话），并写入保留键 `__rebuilt__`（无 `engine` 字段，旧版本忽略且不出现在列表接口中）。重建后已有会话若文件和引擎库均无记录，仅在找得到 Claude 转录（仅查 Claude 目录，排除 `engine-projects`）时按 Claude 续跑，否则明确报错「无法确认这个会话使用的引擎，绑定记录已损坏，原文件已保留」，绝不静默当 Claude 续跑；新会话不受影响，文件不存在仍按空表处理。
+- `workspaces.ts` 加载 `sessionConfigs` 时，显式字符串引擎未通过 `isMainEngineId` 就先分流。即使模型名是 sonnet，也只把模型非空、effort 合法的配置放入 `unknownSessionConfigs`（effort 只接受 `ALL_EFFORT_VALUES` 中的已知值，不套用 Pi 的动态语法），保留 `engine`、`model`、`effort` 和有效的 `ultracode`、`permissionMode`。Pi 的 effort 按安全字符集 `^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$` 保留动态值（含 none/minimal/自定义），其他已知引擎仍按原档位规则（Codex 含 `CODEX_EFFORTS` 与 `default`）；`engineConfigs`、`sessionConfigs`、`handoffPrefs` 与额度压缩快照都不丢已有 Pi 配置。保存其他会话时合回磁盘 `sessionConfigs`，显式清除该会话时由 `SessionStore.deleteConfig/remove` 一并删除。
+- `SessionStore.setConfig` 先用 `knownEngineId` 检查绑定，未知时保留原配置；去重比较引擎时将缺省值视为 `claude`；超过 `MAX_SESSION_CONFIGS` 时按最久未用淘汰，带 `permissionMode` 的条目豁免淘汰。会话额度查询先检查持久化绑定，未知时直接返回 null，即使请求显式指定引擎或账号也不查询凭据或调用 CLI。
+- 草稿创建、WS config 与首条 send 都经过 `Manager.validateSessionConfig`（`claude/manager.ts`）。省略 engine 沿用绑定。只允许尚无绑定（或首条消息全部失败退回草稿、从未成功开过轮）且无正式 runner、档案绑定和历史的草稿改引擎；换引擎不沿用旧引擎账号，切回 Claude 时清除旧引擎绑定。非 Claude 草稿校验后写账号，已有 nativeId 或档案绑定时不能借草稿改账号。
+- `validateEngineConfig` 对 Claude 调 `validateConfig`；Agy 要求非空模型，账号模型表非空时命中，effort 限 low/medium/high/xhigh；Codex 接受 `CODEX_EFFORTS` 与 `'default'`，模型表非空时命中；Pi 始终校验 effort 的安全语法。模型表缺失或为空时不做成员判断；表非空时必须命中模型，先排除 `unsupportedEfforts`，再看 `efforts`：未声明不再限档，`[]` 只接受 `none`，非空则必须命中声明值。permissionMode 可省略或选 auto、plan（`engine/validate.ts`、`claude/manager.ts` `validateSessionConfig`/`validateEngineModels`）。基础校验不等于请求准入：非 Claude 默认设置、交接、显式指定模型的换号另经 `validateEngineModels`，须命中目标账号实际模型表，空表不能通过。`pickPiEffort` 保留可用值、尊重 `defaultEffort` 与声明顺序，模型不支持可选档位时落回 none。
+- 正常服务把 [DualApplication](local-dual.md) 传给 Manager。Claude 仍经 `createRunner` 做账号准备，Claude 和 Codex 在 `buildRunner` 中创建新版会话外观，复用原 hooks 和账号租约。`onNativeId` 经 `SessionStore.bind` 更新绑定，Agy 保存原生 sessionId，Codex 保存 thread.id，Pi 保存会话文件路径，初始指向数据目录的 `pi-sessions/<id>.jsonl`。
 - [额度压缩](../accounts/quota.md)按快照恢复原来的 accountId，包括原本省略的情况。反向迁移成功时保留最新 nativeId。Agy 复制会话数据库，Codex 复制 rollout，Pi 沿用会话文件。
 
 ## 踩坑
@@ -30,4 +35,4 @@ paths:
 
 ## 关键变更
 
-- 0b1e5d7e 用缺省绑定兼容历史 Claude 会话，旧数据无需逐条迁移（`SessionEngines.get`）。
+- 0b1e5d7e 用缺省绑定兼容历史 Claude 会话，旧数据无需逐条迁移（现收口至 `SessionStore.binding`）。

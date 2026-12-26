@@ -994,7 +994,7 @@ describe('公共委派账号视图', () => {
       dual: testDual(),
       dots, sessions: new Sessions(dots), deferRecover: true,
       subagents: { get: () => config, set: c => { config = c; } },
-      accounts: { resolve: privateRead, bind: privateRead, prepare: privateRead, activeDir: privateRead },
+      accounts: { resolve: privateRead, prepare: privateRead, activeDir: privateRead },
       delegateBackends: {
         claude: backend, codex: { ...backend, id: 'codex' },
         codebuddy: { ...backend, id: 'codebuddy' }, agy: { ...backend, id: 'agy' },

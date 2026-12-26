@@ -10,7 +10,7 @@ import { StateStore } from '../workspaces.js';
 import { Sessions } from '../sessions.js';
 import { parseAgyUsage, parseCodexUsage } from '../usage.js';
 import { TranscriptStore } from './kit/transcript.js';
-import { SessionEngines } from './sessionEngines.js';
+import { SessionStore } from '../session/store.js';
 import type { EngineModel } from './types.js';
 import { setupFault } from './runtime/ready.js';
 import { testDual } from './testing/testDual.js';
@@ -28,7 +28,13 @@ vi.mock('../delegate/pi.js', async importOriginal => ({
 
 const id = '22222222-2222-4222-8222-222222222222';
 let root: string;
-let engines: SessionEngines;
+let stateStore: StateStore;
+let sessionStore: SessionStore;
+let engines: {
+  get: (sid: string) => ReturnType<SessionStore['binding']>;
+  set: (sid: string, b: Parameters<SessionStore['bind']>[1]) => void;
+  has: (sid: string) => boolean;
+};
 let manager: Manager;
 let host: FakeMainHost;
 const codexModels = vi.fn<(account?: string, refresh?: boolean) => Promise<EngineModel[]>>();
@@ -36,12 +42,27 @@ const agyModels = vi.fn<() => Promise<{ id: string; name: string }[]>>();
 const piModels = vi.fn<(account?: string, refresh?: boolean) => Promise<(EngineModel & ModelEffortMeta)[]>>();
 const config = { model: 'gemini-4-neon-low', effort: 'high' } as const;
 
+function makeEnginesAdapter(ss: SessionStore) {
+  return {
+    get: (sid: string) => ss.binding(sid),
+    set: (sid: string, b: Parameters<SessionStore['bind']>[1]) => ss.bind(sid, b),
+    has: (sid: string) => ss.hasEngineBinding(sid),
+  };
+}
+
+function reloadSessionStore() {
+  return new SessionStore({ state: stateStore });
+}
+
 beforeEach(() => {
   root = fs.mkdtempSync(path.join(os.tmpdir(), 'cosyee-engine-'));
   vi.stubEnv('COSYEE_HOME', root);
   vi.stubEnv('CLAUDE_CONFIG_DIR', path.join(root, 'claude'));
-  engines = new SessionEngines();
-  const dots = new DotState(new StateStore(path.join(root, 'state.json')));
+  stateStore = new StateStore(path.join(root, 'state.json'));
+  sessionStore = new SessionStore({ state: stateStore });
+  sessionStore.setConfig(id, { ...config });
+  engines = makeEnginesAdapter(sessionStore);
+  const dots = new DotState(stateStore);
   agyModels.mockReset().mockResolvedValue([]);
   codexModels.mockReset().mockResolvedValue([]);
   piModels.mockReset().mockResolvedValue([{ id: 'provider/model', name: 'Model' }]);
@@ -50,10 +71,9 @@ beforeEach(() => {
     dual: host.dual,
     browserCardDir: root,
     agyModels, codexModels,
-    engines, dots, sessions: new Sessions(dots),
+    sessionStore, dots, sessions: new Sessions(dots),
     engineAccount: (_engine: string, account = 'a') => ({ id: account, dir: path.join(root, account) }),
     piModels,
-    configs: { get: () => config, set: vi.fn() },
   } as never);
 });
 afterEach(() => {
@@ -90,7 +110,7 @@ it.each(['agy', 'pi', 'codex'] as const)('%s 主会话占用被拒绝时不创�
   const engineAccount = vi.fn(() => ({ id: 'a', dir: path.join(root, 'a') }));
   const m = new Manager({
     dual: testDual(),
-    dots: manager['dots'], sessions: manager['sessions'], engines, deferRecover: true, engineAccount, useAccount,
+    dots: manager['dots'], sessions: manager['sessions'], sessionStore, deferRecover: true, engineAccount, useAccount,
   });
   try {
     const create = () => m['createEngine'](id, root, true, config, false);
@@ -111,12 +131,12 @@ it('列表按已知类型读取时保留未知引擎的历史和账号', async (
   fs.writeFileSync(path.join(root, 'session-engines.json'), JSON.stringify({
     [id]: { engine: 'retired', accountId: 'old', nativeId: 'native' },
   }));
-  const bindings = new SessionEngines();
+  const bindings = reloadSessionStore();
   const sessions = manager['sessions'];
   sessions.setFlags({
     isDeleted: () => false, pinKind: () => null,
     engineOf: sid => bindings.knownEngineId(sid),
-    accountOf: sid => bindings.get(sid).accountId ?? null,
+    accountOf: sid => bindings.binding(sid).accountId ?? null,
   });
   await new TranscriptStore(id, root).user('first', '33333333-3333-4333-8333-333333333333');
   expect(await sessions.list(root)).toMatchObject([{ id, engine: undefined, account: 'old' }]);
@@ -129,7 +149,7 @@ it.each([undefined, 'claude', 'agy', 'retired'])('未知绑定拒绝 WS 发送�
   const engineAccount = vi.fn();
   const m = new Manager({
     dual: testDual(),
-    engines: new SessionEngines(), dots: manager['dots'], sessions: manager['sessions'],
+    sessionStore: reloadSessionStore(), dots: manager['dots'], sessions: manager['sessions'],
     accounts: { resolve }, engineAccount, retryPollMs: 0,
   } as never);
   const build = vi.spyOn(m as any, 'buildRunner');
@@ -142,7 +162,7 @@ it.each([undefined, 'claude', 'agy', 'retired'])('未知绑定拒绝 WS 发送�
   expect(build).not.toHaveBeenCalled();
   expect(resolve).not.toHaveBeenCalled();
   expect(engineAccount).not.toHaveBeenCalled();
-  expect(new SessionEngines().get(id)).toEqual(old);
+  expect(reloadSessionStore().binding(id)).toEqual(old);
 });
 
 it('WS 新建时保存引擎与账号，拒绝更换引擎', () => {
@@ -151,7 +171,7 @@ it('WS 新建时保存引擎与账号，拒绝更换引擎', () => {
     t: 'send', sessionId: id, cwd: root, text: 'test', isNew: true, account: 'b', config: { ...config, engine: 'agy' },
   } as never);
   expect(send).toHaveBeenCalledOnce();
-  expect(new SessionEngines().get(id)).toEqual({ engine: 'agy', accountId: 'b' });
+  expect(reloadSessionStore().binding(id)).toEqual({ engine: 'agy', accountId: 'b' });
   expect(() => manager.validateSessionConfig(id, { ...config, engine: 'pi' }, true)).toThrow();
 });
 
@@ -171,7 +191,7 @@ it.each(['agy', 'pi'] as const)('%s 排空停机后换号，以原生会话启�
   });
   expect(await manager.switchSessionAccount(id, 'b')).toEqual({ ok: true });
   expect(steps).toEqual(['drain', 'exit', 'load', 'resume']);
-  expect(new SessionEngines().get(id)).toEqual({ engine, accountId: 'b', nativeId });
+  expect(reloadSessionStore().binding(id)).toEqual({ engine, accountId: 'b', nativeId });
   const dest = path.join(root, 'b', 'conversations');
   if (engine === 'pi') expect(fs.existsSync(dest)).toBe(false);
   else for (const suffix of ['', '-wal', '-shm']) {
@@ -402,14 +422,15 @@ it('Pi 换号校验按目标账号模型元数据校验动态 effort', async () 
   await manager.engineList('a');
   expect(manager.validateAccountSwitch(id, 'a', { model: 'provider/model', effort: 'custom' as never })).toEqual({ ok: true });
   expect(manager.validateAccountSwitch(id, 'a', { model: 'provider/model', effort: 'medium' })).toMatchObject({ ok: false, code: 400 });
+  const freshStore = reloadSessionStore();
+  freshStore.bind(id, { engine: 'pi', accountId: 'a' });
+  freshStore.setConfig(id, { engine: 'pi', model: 'any/model', effort: 'custom' as never });
   const fresh = new Manager({
     dual: testDual(),
-    engines: new SessionEngines(), dots: manager['dots'], sessions: manager['sessions'],
+    sessionStore: freshStore, dots: manager['dots'], sessions: manager['sessions'],
     engineAccount: (_engine: string, account = 'a') => ({ id: account, dir: path.join(root, account) }),
     piModels,
-    configs: { get: () => ({ engine: 'pi', model: 'any/model', effort: 'custom' }), set: vi.fn() },
   } as never);
-  fresh['engines']!.set(id, { engine: 'pi', accountId: 'a' });
   expect(fresh.validateAccountSwitch(id, 'a', { effort: 'custom' as never })).toEqual({ ok: true });
   expect(fresh.validateAccountSwitch(id, 'a', { effort: 'bad value' as never })).toMatchObject({ ok: false, code: 400, error: 'effort 不合法' });
 });
@@ -423,7 +444,7 @@ it('Pi 会话配置按模型动态档位校验，空模型表时只查语法不�
   // 模型表为空：允许语法安全的动态值，但拒绝不安全值
   const empty = new Manager({
     dual: testDual(),
-    engines, dots: manager['dots'], sessions: manager['sessions'],
+    sessionStore, dots: manager['dots'], sessions: manager['sessions'],
     engineAccount: (_engine: string, account = 'a') => ({ id: account, dir: path.join(root, account) }),
     piModels: async () => [],
   } as never);
@@ -436,30 +457,28 @@ it('Pi applyModelToSession / alignConfigToAccount 保留并拟合动态强度，
   piModels.mockResolvedValue([{ id: 'provider/model', name: 'Model', efforts: ['none', 'high', 'max'], defaultEffort: 'high' }]);
   const m = new Manager({
     dual: testDual(),
-    engines, dots: manager['dots'], sessions: manager['sessions'],
+    sessionStore, dots: manager['dots'], sessions: manager['sessions'],
     engineAccount: (_engine: string, account = 'a') => ({ id: account, dir: path.join(root, account) }),
-    piModels, configs: { get: () => null, set: vi.fn() },
+    piModels,
   } as never);
   await m.engineList('a');
   const sid = '22222222-2222-4222-8222-222222222224';
   engines.set(sid, { engine: 'pi', accountId: 'a' });
-  const cfgMap = new Map<string, SessionConfig>([[sid, { engine: 'pi', model: 'provider/model', effort: 'max' }]]);
-  Object.assign(m, { configs: { get: (k: string) => cfgMap.get(k) ?? null, set: (k: string, c: SessionConfig) => void cfgMap.set(k, { ...c }) } });
+  sessionStore.setConfig(sid, { engine: 'pi', model: 'provider/model', effort: 'max' });
   expect(m.applyModelToSession(sid, 'a', 'provider/model')).toMatchObject({ effort: 'max' });
   expect(m.applyModelToSession(sid, 'a', 'provider/model', 'medium')).toMatchObject({ effort: 'high' });
   expect(m.alignConfigToAccount(sid, 'a')).toMatchObject({ model: 'provider/model', effort: 'high' });
   // 当前模型不在目标账号列表：按账号默认/首个可用模型对齐；空目录保持原样
-  cfgMap.set(sid, { engine: 'pi', model: 'old/model', effort: 'none' });
+  sessionStore.setConfig(sid, { engine: 'pi', model: 'old/model', effort: 'none' });
   expect(m.alignConfigToAccount(sid, 'a')).toMatchObject({ model: 'provider/model', effort: 'none' });
   const empty = new Manager({
     dual: testDual(),
-    engines, dots: manager['dots'], sessions: manager['sessions'],
+    sessionStore, dots: manager['dots'], sessions: manager['sessions'],
     engineAccount: (_engine: string, account = 'a') => ({ id: account, dir: path.join(root, account) }),
     piModels: async () => [],
-    configs: { get: (k: string) => cfgMap.get(k) ?? null, set: (k: string, c: SessionConfig) => void cfgMap.set(k, { ...c }) },
   } as never);
   await empty.engineList('a');
-  cfgMap.set(sid, { engine: 'pi', model: 'old/model', effort: 'custom' as never });
+  sessionStore.setConfig(sid, { engine: 'pi', model: 'old/model', effort: 'custom' as never });
   expect(empty.alignConfigToAccount(sid, 'a')).toMatchObject({ model: 'old/model', effort: 'custom' });
 });
 
@@ -519,14 +538,14 @@ it.each(['agy', 'pi', 'codex'] as const)('%s 额度压缩往返迁移并恢复�
   const loggedIn = vi.fn(() => true);
   const m = new Manager({
     dual: testDual(),
-    engines, stops, dots: new DotState(store), sessions: manager['sessions'], retryPollMs: 0,
-    configs: { get: () => current, set: (_, cfg) => { current = cfg; } },
+    sessionStore, stops, dots: new DotState(store), sessions: manager['sessions'], retryPollMs: 0,
     engineAccount: (_, account = 'a') => ({ id: account, dir: path.join(root, account) }),
     engineLoggedIn: loggedIn, agyModels: models, codexModels: models, piModels: models,
   });
   const nativeId = 'native';
   const binding = { engine, nativeId, ...(engine === 'pi' ? {} : { accountId: 'a' }) };
   engines.set(id, binding);
+  sessionStore.setConfig(id, original);
   vi.stubEnv('COSYEE_CODEX_ACCOUNTS_DIR', path.join(root, 'codex-accounts'));
   const file = (account: string) => engine === 'agy' ? path.join(root, account, 'conversations', 'native.db')
     : engine === 'codex' ? path.join(root, 'codex-accounts', account, 'sessions', 'native.jsonl') : path.join(root, 'shared.jsonl');
@@ -560,7 +579,7 @@ it.each(['agy', 'pi', 'codex'] as const)('%s 额度压缩往返迁移并恢复�
   expect(events).toEqual([
     'load b initial', 'b provider/compact 压缩', 'stop b', 'load a compacted', 'a original ' + retryPromptText('rate_limit'),
   ]);
-  expect(current).toEqual(original);
+  expect(sessionStore.configOf(id)).toEqual(original);
   expect(engines.get(id)).toEqual(engine === 'pi' ? { engine, nativeId: 'updated' } : binding);
   expect(stops.get(id)?.state).toBe('retrying');
   await m.awaitRunnerExit(id);
@@ -584,11 +603,10 @@ it('等待启动恢复时不投递消息，启动后按实际绑定反向迁移 
   const file = (account: string) => path.join(root, 'codex-accounts', account, 'sessions', 'native.jsonl');
   fs.mkdirSync(path.dirname(file('b')), { recursive: true });
   fs.writeFileSync(file('b'), 'compacted');
-  const set = vi.fn();
+  const set = vi.spyOn(sessionStore, 'setConfig');
   const m = new Manager({
     dual: testDual(),
-    engines, stops, dots: new DotState(store), sessions: manager['sessions'], deferRecover: true, retryPollMs: 0,
-    configs: { get: () => null, set },
+    sessionStore, stops, dots: new DotState(store), sessions: manager['sessions'], deferRecover: true, retryPollMs: 0,
     engineAccount: (_, account = 'a') => ({ id: account, dir: path.join(root, account) }),
   });
   const create = vi.spyOn(m as any, 'createEngine');
@@ -612,12 +630,12 @@ it.each(['迁移失败', '拒绝切换模型'])('Agy 额度压缩%s 不转为交
   const stops = new StopStore(store);
   const m = new Manager({
     dual: testDual(),
-    engines, stops, dots: new DotState(store), sessions: manager['sessions'], retryPollMs: 0,
-    configs: { get: () => ({ ...config, engine: 'agy' }), set: vi.fn() },
+    sessionStore, stops, dots: new DotState(store), sessions: manager['sessions'], retryPollMs: 0,
     engineAccount: (_, account = 'a') => ({ id: account, dir: path.join(root, account) }),
     agyModels: async () => [{ id: 'compact', name: 'Compact' }],
   });
   engines.set(id, { engine: 'agy', accountId: 'a', nativeId: 'missing' });
+  sessionStore.setConfig(id, { ...config, engine: 'agy' });
   const send = vi.fn();
   if (mode === '拒绝切换模型') {
     const src = path.join(root, 'a', 'conversations');
@@ -753,7 +771,7 @@ it('Codex 缺失 rollout 时保留原绑定并报错', async () => {
   manager['cwdOf'].set(id, root);
   vi.spyOn(manager, 'drainSession').mockResolvedValue('idle');
   const events = vi.spyOn(manager, 'emitAccountSwitch');
-  const bind = vi.spyOn(engines, 'set');
+  const bind = vi.spyOn(sessionStore, 'bind');
   const error = '未找到 Codex 会话记录';
   expect(await manager.switchSessionAccount(id, 'b')).toEqual({ ok: false, code: 409, error });
   expect(events).toHaveBeenLastCalledWith({ sessionId: id, state: 'failed', from: 'a', to: 'b', error });

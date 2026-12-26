@@ -9,7 +9,7 @@ import { Sessions } from '../../sessions.js';
 import { DotState } from '../../state.js';
 import { StopStore } from '../../stops.js';
 import { StateStore } from '../../workspaces.js';
-import { SessionEngines } from '../sessionEngines.js';
+import { SessionStore } from '../../session/store.js';
 import { fault } from '../contract.js';
 import { Store, type RecordData } from '../runtime/store.js';
 import { DualApplication } from './application.js';
@@ -39,13 +39,17 @@ function setup(engineAccount?: (engine: unknown, account?: string) => { id: stri
   vi.stubEnv('COSYEE_HOME', dir);
   vi.stubEnv('CLAUDE_CONFIG_DIR', join(dir, 'claude'));
   const state = new StateStore(join(dir, 'state.json')), dots = new DotState(state), stops = new StopStore(state);
-  const engines = new SessionEngines(join(dir, 'bindings.json'));
+  const sessionStore = new SessionStore({ state, enginesFile: join(dir, 'bindings.json') });
+  const engines = {
+    get: (s: string) => sessionStore.binding(s),
+    set: (s: string, b: { engine: any; accountId?: string; nativeId?: string }) => sessionStore.bind(s, b),
+    has: (s: string) => sessionStore.hasEngineBinding(s),
+  };
   const { dual, store, options } = setupDual(dir);
   const discard = vi.spyOn(dual, 'discard');
-  const saved = new Map<string, unknown>();
-  const configs = { get: (s: string) => saved.get(s) ?? null, set: (s: string, c: unknown) => { saved.set(s, c); } };
+  const saved = { get: (s: string) => sessionStore.configOf(s) ?? undefined };
   const manager = new Manager({
-    dual, engines, dots, stops, configs, queues: new QueueStore(dir), sessions: new Sessions(dots),
+    dual, sessionStore, dots, stops, queues: new QueueStore(dir), sessions: new Sessions(dots),
     engineAccount: engineAccount ?? ((_: unknown, account = 'dev') => ({ id: account, dir })), deferRecover: true, retryPollMs: 0,
   } as never);
   type Made = { context: Parameters<DualApplication['create']>[0]; runner: { shutdown: ReturnType<typeof vi.fn>; send: ReturnType<typeof vi.fn> } };

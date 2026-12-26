@@ -5,6 +5,7 @@ import { sessionOriginChain, type DeletedSession } from '@cosyee/shared';
 import { cosyeeHome, isSessionUuid, projectsDir } from './paths.js';
 import type { Pins } from './pins.js';
 import type { LocatedSession } from './sessions.js';
+import type { SessionStore } from './session/store.js';
 import type { DotState } from './state.js';
 import type { StopStore } from './stops.js';
 import { HttpError, type StateStore } from './workspaces.js';
@@ -24,7 +25,12 @@ export class Trash {
     private readonly now: () => number = Date.now,
     private readonly stops?: StopStore,
     private readonly preparePurge?: (ids: string[]) => Promise<PurgeGuard>,
+    private readonly sessionStore?: Pick<SessionStore, 'originOf' | 'remove'>,
   ) {}
+
+  private originOf(id: string) {
+    return this.sessionStore ? this.sessionStore.originOf(id) : this.store.sessionOriginOf(id);
+  }
 
   isDeleted(id: string): boolean {
     return !!this.store.state.deleted[id];
@@ -33,7 +39,7 @@ export class Trash {
   list(): DeletedSession[] {
     return Object.entries(this.store.state.deleted)
       .map(([id, e]): DeletedSession => {
-        const origin = this.store.sessionOriginOf(id);
+        const origin = this.originOf(id);
         return { id, cwd: e.cwd, title: e.title, deletedAt: e.deletedAt, ...(origin ? { origin } : {}) };
       })
       .sort((a, b) => b.deletedAt - a.deletedAt);
@@ -45,7 +51,7 @@ export class Trash {
     for (const root of items) {
       const seen = new Set([root.id]);
       for (let row: TrashItem | null | undefined = root; row;) {
-        const id = this.store.sessionOriginOf(row.id)?.sessionId;
+        const id = this.originOf(row.id)?.sessionId;
         if (!id || seen.has(id) || exclude.has(id) || this.isDeleted(id)) break;
         seen.add(id);
         if (!rows.has(id)) rows.set(id, await find(id, row.cwd));
@@ -58,7 +64,7 @@ export class Trash {
   private expandSoftDelete(items: TrashItem[], rows: ReadonlyMap<string, TrashItem | null>, exclude: ReadonlySet<string>) {
     return items.filter((item) => !this.isDeleted(item.id)).map((root) => {
       const chain = sessionOriginChain(root, (row) => {
-        const origin = this.store.sessionOriginOf(row.id);
+        const origin = this.originOf(row.id);
         if (!origin || exclude.has(origin.sessionId) || this.isDeleted(origin.sessionId)) return undefined;
         const id = origin.sessionId;
         if (origin.kind === 'send' && this.dots.isRunning(id)) return undefined;
@@ -120,7 +126,7 @@ export class Trash {
   private deletedGroup(id: string): string[] {
     const root = { id };
     return [root, ...sessionOriginChain(root, (row) => {
-      const origin = this.store.sessionOriginOf(row.id);
+      const origin = this.originOf(row.id);
       return origin && this.isDeleted(origin.sessionId) ? { id: origin.sessionId } : undefined;
     })].map((row) => row.id);
   }
@@ -221,6 +227,7 @@ export class Trash {
     this.dots.viewed(id);
     this.pins.clear(id);
     this.stops?.clear(id);
+    this.sessionStore?.remove(id);
     this.store.clearSessionState(id);
   }
 }

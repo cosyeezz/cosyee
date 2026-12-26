@@ -27,6 +27,7 @@ import { createReferenceLedger } from './usageService/reference.fixture.ts';
 import { Pins } from './pins.js';
 import { Previews } from './preview.js';
 import { suggestAccountFromQuota } from './server.js';
+import { SessionStore } from './session/store.js';
 import { Sessions } from './sessions.js';
 import { DotState } from './state.js';
 import { StopStore } from './stops.js';
@@ -83,10 +84,11 @@ async function fixture(prefix: string) {
   vi.stubEnv('COSYEE_ACCOUNTS_DIR', path.join(tmp, 'accounts'));
   // 先完成新装，再写模拟凭据；非空账号根目录不能当作新装。
   const store = await openStore(tmp);
+  const sessionStore = new SessionStore({ state: store, enginesFile: path.join(tmp, 'session-engines.json') });
   const dots = new DotState(store);
   const sessions = new Sessions(dots);
   sessionStores.push(sessions);
-  return { tmp, claudeDir, store, dots, sessions };
+  return { tmp, claudeDir, store, sessionStore, dots, sessions };
 }
 
 function makePins(store: StateStore) {
@@ -95,8 +97,17 @@ function makePins(store: StateStore) {
   return pins;
 }
 
-function makeAccounts(store: StateStore) {
-  const accounts = new Accounts({ store, running: () => 0, stop: async () => {}, onChanged: () => {} });
+function makeAccounts(store: StateStore, sessionStore?: SessionStore) {
+  const ss = sessionStore ?? new SessionStore({ state: store, enginesFile: path.join(os.tmpdir(), `cosyee-sar-${Math.random().toString(36).slice(2)}.json`) });
+  const accounts = new Accounts({
+    store,
+    running: () => 0,
+    stop: async () => {},
+    onChanged: () => {},
+    boundAccount: (id) => ss.boundClaudeAccount(id),
+    boundClaudeAccountIds: () => ss.boundClaudeAccountIds(),
+  });
+  ss.setClaudeAccountChecker((id) => accounts.isAccountAvailable(id));
   disposables.push(accounts);
   return accounts;
 }
@@ -213,14 +224,13 @@ describe('HTTP 路由：单会话切换 / 取消 / 强停 / 已删路由 / quota
       sessions,
       pins,
       switchLog,
+      sessionStore: new SessionStore({ state: store, enginesFile: path.join(tmp, 'session-engines.json') }),
       accounts: {
         resolve: (id) => accounts.resolve(id),
         activeDir: () => accounts.activeDir(),
         prepare: () => {},
-        bind: (s, a) => accounts.bind(s, a),
         validateTarget: (id) => accounts.validateTarget(id),
         boundAccount: (s) => accounts.boundAccount(s),
-        unbind: (s) => accounts.unbind(s),
       },
     });
 
@@ -406,10 +416,10 @@ describe('HTTP 路由：单会话切换 / 取消 / 强停 / 已删路由 / quota
       dots,
       sessions,
       pins,
+      sessionStore: new SessionStore({ state: store, enginesFile: path.join(tmp, 'session-engines.json') }),
       accounts: {
         resolve: (id) => accounts.resolve(id),
         prepare: () => {},
-        bind: (s, a) => accounts.bind(s, a),
         validateTarget: (id) => accounts.validateTarget(id),
       },
     });
@@ -952,24 +962,22 @@ describe('HTTP 换号：model / effort / run 校验与执行', () => {
     store.accountDb.write([{ op: 'add', family: 'claude', account: { id: 'acca', label: 'A', dir: accA, createdAt: 1 } }]);
     const pins = makePins(store);
     const stops = new StopStore(store);
-    const cfgMap = new Map<string, SessionConfig>([[sid, { model: 'sonnet', effort: 'medium' }]]);
-    const configs = { get: (id: string) => cfgMap.get(id) ?? null, set: (id: string, c: SessionConfig) => void cfgMap.set(id, { ...c }) };
-    const accounts = makeAccounts(store);
+    const sessionStore = new SessionStore({ state: store, enginesFile: path.join(tmp, 'session-engines.json') });
+    sessionStore.setConfig(sid, { model: 'sonnet', effort: 'medium' });
+    const accounts = makeAccounts(store, sessionStore);
     const manager = new Manager({
       dual: testDual(),
       dots,
       sessions,
       pins,
       stops,
-      configs,
+      sessionStore,
       accounts: {
         resolve: (id) => accounts.resolve(id),
         activeDir: () => accounts.activeDir(),
         prepare: () => {},
-        bind: (s, a) => accounts.bind(s, a),
         validateTarget: (id) => accounts.validateTarget(id),
         boundAccount: (s) => accounts.boundAccount(s),
-        unbind: (s) => accounts.unbind(s),
       },
     });
     vi.spyOn(manager, 'drainSession').mockResolvedValue('idle');
@@ -1003,6 +1011,7 @@ describe('HTTP 换号：model / effort / run 校验与执行', () => {
       });
     const setStop = () =>
       stops.set(sid, { kind: 'rate_limit', reason: '已达额度上限', attempts: 0, state: 'waiting', retryAt: Date.now() + 3_600_000, cwd, at: Date.now() });
+    const cfgMap = { get: (id: string) => sessionStore.configOf(id) };
     return { srv, post, manager, accounts, cfgMap, retrySpy, recv, setStop };
   }
 
@@ -1156,7 +1165,9 @@ describe('accountOf 会话绑定与 accountSwitching', () => {
     expect(accounts.boundAccount(sid)).toBeNull();
 
     // 绑定到 acca
-    accounts.bind(sid, 'acca');
+    const sessionStore = new SessionStore({ state: store, enginesFile: path.join(tmp, 'session-engines.json') });
+    sessionStore.setClaudeAccountChecker((id) => accounts.isAccountAvailable(id));
+    sessionStore.bind(sid, { engine: 'claude', accountId: 'acca' });
     pendingSwitch = { to: 'acca', since: 12345 };
     expect(accounts.boundAccount(sid)).toBe('acca');
     expect(store.state.accounts.sessions[sid]).toBeTruthy();
@@ -1172,7 +1183,7 @@ describe('accountOf 会话绑定与 accountSwitching', () => {
     expect(d2.accountSwitching).toBeNull();
 
     // 解绑后回落默认账号；setDefaultAccount 改的是新会话默认账号，未绑定会话跟随
-    accounts.unbind(sid);
+    sessionStore.unbind(sid);
     expect(accounts.boundAccount(sid)).toBeNull();
     expect((await sessions.get(sid, cwd))?.account).toBe(DEFAULT_ID);
     accounts.setDefaultAccount('acca');
@@ -1227,7 +1238,6 @@ describe('StopInfo.account 与 StopInfo.suggest 选择', () => {
         resolve: () => ({ id: 'acc1', dir: null }),
         activeDir: () => null,
         prepare: () => {},
-        bind: () => {},
       },
       suggestAccount: suggestSpy,
     });
@@ -1306,7 +1316,6 @@ describe('WS account-switch 事件推送与 sendToRunner 等待旧进程退出',
         resolve: () => ({ id: resolvedAccount, dir: null }),
         activeDir: () => null,
         prepare: () => {},
-        bind: () => {},
       },
     });
 

@@ -271,12 +271,6 @@
   "R3": [
     {
       "from": "server/src/http.ts",
-      "to": "server/src/engine/sessionEngines.ts",
-      "kind": "value",
-      "reason": "HTTP 入口直接读写会话引擎绑定文件，会话存储模块接管后清除"
-    },
-    {
-      "from": "server/src/http.ts",
       "to": "server/src/sessions.ts",
       "kind": "type",
       "reason": "HTTP 入口引用转录模块类型，改由会话查询服务导出类型后清除"
@@ -605,7 +599,7 @@
     },
     {
       "file": "server/src/server.ts",
-      "count": 98,
+      "count": 97,
       "reason": "路由与服务编排按引擎名分支，协调器与能力注册表接管后清除"
     },
     {
@@ -938,12 +932,6 @@
     },
     {
       "fact": "session-binding",
-      "file": "server/src/accounts/index.ts",
-      "count": 2,
-      "reason": "账号模块直接写 state.json accounts.sessions，会话存储模块接管后清除"
-    },
-    {
-      "fact": "session-binding",
       "file": "server/src/delegate/store.ts",
       "count": 1,
       "reason": "委派存储直接写 sessions 表，会话存储模块接管后清除"
@@ -956,14 +944,8 @@
     },
     {
       "fact": "session-binding",
-      "file": "server/src/server.ts",
-      "count": 13,
-      "reason": "主服务直接写 sessionConfigs/forks/origins，会话存储模块接管后清除"
-    },
-    {
-      "fact": "session-binding",
       "file": "server/src/workspaces.ts",
-      "count": 28,
+      "count": 13,
       "reason": "state.json 读写与清理直接操作会话绑定/配置/来源字段，会话存储模块接管后清除"
     }
   ],

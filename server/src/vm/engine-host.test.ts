@@ -132,7 +132,7 @@ describe('打包依赖清单与宿主打包', () => {
       'server/src/engine/consumers/chat.ts',
       'server/src/engine/runtime/store.ts',
       'server/src/engine/runtime/deliveryReceipts.ts',
-      'server/src/engine/sessionEngines.ts',
+      'server/src/session/store.ts',
       'node:sqlite',
       'server/src/sqlite/store.ts',
       'server/src/proxy/index.ts',

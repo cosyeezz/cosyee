@@ -179,7 +179,6 @@ describe('GET / POST /api/subagents?cwd= 与代理类型列表', () => {
         resolve: () => ({ id: 'acc1', dir: configDir }),
         activeDir: () => configDir,
         prepare: () => {},
-        bind: () => {},
       },
       tools: {
         get: () => store.state.disabledTools,

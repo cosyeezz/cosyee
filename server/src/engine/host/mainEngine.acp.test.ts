@@ -13,7 +13,7 @@ const texts = () => f!.requests.map(r => r.messages.flatMap(m => m.content.map(c
 const idle = (h: Host) => until(() => h.errors.length || status(h) === 'idle' && !h.dual.queue.outstanding(SID) && !h.store.hasStaged(SID), '会话没有回到空闲');
 function post(h: Host, text: string, o: { isNew?: boolean; mode?: 'next' | 'later'; config?: SessionConfig } = {}) {
   const config = o.config ?? CONFIG;
-  h.manager['configs']!.set(SID, config);
+  h.sessionStore.setConfig(SID, config);
   h.manager['sendInternal'](SID, h.cwd, text, config, { msgId: crypto.randomUUID(), mode: o.mode ?? 'later', isNew: !!o.isNew });
 }
 async function chat(h: Host, text: string, isNew = false, config?: SessionConfig) {
@@ -39,7 +39,7 @@ describe.each(ACP_ENGINES)('%s 作主代理', engine => {
     await chat(h, '第一句', true);
     const row = h.store.get(SID)!;
     expect(row).toMatchObject({ kind: 'chat', model: 'one', account: { type: engine, accountId: 'a' }, native: { kind: 'acp' } });
-    expect(h.engines.get(SID)).toEqual({ engine, accountId: 'a', nativeId: row.native!.id });
+    expect(h.sessionStore.binding(SID)).toEqual({ engine, accountId: 'a', nativeId: row.native!.id });
     await chat(h, '第二句');
     expect(f.starts).toHaveLength(1);
     expect(f.starts[0]).toMatchObject({ accountId: 'a', model: 'one' });
@@ -82,7 +82,7 @@ describe.each(ACP_ENGINES)('%s 作主代理', engine => {
     expect(f.leases).toContainEqual({ family: engine === 'kirocli' ? 'claude' : engine, id: 'b' });
     await chat(h, '第二句');
     expect(f.starts.at(-1)).toMatchObject({ accountId: 'b', native });
-    expect(h.engines.get(SID)).toMatchObject({ engine, accountId: 'b' });
+    expect(h.sessionStore.binding(SID)).toMatchObject({ engine, accountId: 'b' });
   }, 40_000);
 
   it('停用账号时停掉它的会话', async () => {
@@ -114,7 +114,7 @@ describe.each(ACP_ENGINES)('%s 作主代理', engine => {
   it('旧编号没有运行记录时报错，不新开一个冒充', async () => {
     f = acpMainFixture(engine);
     const h = f.boot();
-    h.engines.set(SID, { engine, accountId: 'a', nativeId: 'old-native' });
+    h.sessionStore.bind(SID, { engine, accountId: 'a', nativeId: 'old-native' });
     post(h, '继续');
     await until(() => h.errors.length);
     expect(h.errors.join()).toContain('找不到这个会话的运行记录，请新建会话');

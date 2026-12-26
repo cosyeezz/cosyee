@@ -20,7 +20,7 @@ import { Trash } from './trash.js';
 import { Pins } from './pins.js';
 import { DotState } from './state.js';
 import { StopStore } from './stops.js';
-import { SessionEngines } from './engine/sessionEngines.js';
+import { SessionStore } from './session/store.js';
 import type { BackendResult, BackendRunOptions } from './delegate/backend.js';
 import { StateStore, sanitizeHandoffPrefs } from './workspaces.js';
 import { TestStores } from '../test-setup/state-stores.js';
@@ -62,12 +62,6 @@ function makeAccounts() {
       return { id: 'default', dir: null };
     },
     prepare: () => {},
-    bind: (sid, account) => {
-      bindings.set(sid, account);
-    },
-    unbind: (sid) => {
-      bindings.delete(sid);
-    },
     boundAccount: (sid) => {
       const b = bindings.get(sid);
       return b && valid.has(b) ? b : null;
@@ -88,33 +82,47 @@ function makeHarness(opts: {
   suggestAccount?: (excludeAccount: string) => { account: string; remainPct: number } | null;
 } = {}) {
   const store = stores.track(new StateStore(path.join(dir, 'state.json')));
+  const sessionStore = new SessionStore({ state: store, enginesFile: path.join(dir, 'session-engines.json') });
   const dots = new DotState(store);
   const queues = new QueueStore(dir);
   const stops = new StopStore(store, opts.now ? { now: opts.now } : undefined);
   const accounts = makeAccounts();
-  const cfgMap = new Map<string, SessionConfig>();
+  const origBind = sessionStore.bind.bind(sessionStore);
+  vi.spyOn(sessionStore, 'bind').mockImplementation((sid, input) => {
+    if (input.accountId) accounts.bindings.set(sid, input.accountId);
+    origBind(sid, input);
+  });
+  const origUnbind = sessionStore.unbind.bind(sessionStore);
+  vi.spyOn(sessionStore, 'unbind').mockImplementation((sid, scope) => {
+    if (scope !== 'engine') accounts.bindings.delete(sid);
+    origUnbind(sid, scope);
+  });
   const configs = {
-    get: (id: string) => cfgMap.get(id) ?? null,
-    set: (id: string, c: SessionConfig) => {
-      cfgMap.set(id, { ...c });
-    },
+    get: (id: string) => sessionStore.configOf(id),
+    set: (id: string, c: SessionConfig) => sessionStore.setConfig(id, c),
   };
   const sessions = { findCwd: async (id: string) => (id === SID ? dir : null), locate: async () => null, scan: async () => null } as any;
   const host = fakeMainHost();
   const started: Array<{ from: string; pref: HandoffPref }> = [];
   const handoffOrigins: Record<string, string> = {};
   const sendOrigins: Record<string, string> = {};
+  const origSetOrigin = sessionStore.setOrigin.bind(sessionStore);
+  vi.spyOn(sessionStore, 'setOrigin').mockImplementation(((kind: any, newId: string, value: any) => {
+    if (kind === 'handoff') handoffOrigins[newId] = value;
+    if (kind === 'send') sendOrigins[newId] = value;
+    origSetOrigin(kind, newId, value);
+  }) as any);
   const prefs = opts.prefs ?? {};
   const manager = new Manager({
     dual: host.dual,
     dots,
     deferRecover: opts.deferRecover,
     sessions,
-    configs,
+    sessionStore,
     queues,
     accounts,
     stops,
-    plans: { upsert: () => {}, get: () => undefined, setOrigin: () => {}, setHandoffOrigin: (n, f) => { handoffOrigins[n] = f; }, setSendOrigin: (n, f) => { sendOrigins[n] = f; }, forget: () => {} },
+    plans: { upsert: () => {}, get: () => undefined, forget: () => {} },
     ...(opts.now ? { now: opts.now } : {}),
     ...(opts.suggestAccount ? { suggestAccount: opts.suggestAccount } : {}),
     sessionDefaults: () => (opts.sessionDefaults === undefined ? { model: 'sonnet', effort: 'medium' } : opts.sessionDefaults),
@@ -140,7 +148,7 @@ function makeHarness(opts: {
     at: Date.now(),
     ...extra,
   });
-  return { store, stops, accounts, configs, manager, queues, host, started, handoffOrigins, sendOrigins, startSession, waitingStop };
+  return { store, sessionStore, stops, accounts, configs, manager, queues, host, started, handoffOrigins, sendOrigins, startSession, waitingStop };
 }
 
 const PREF: HandoffPref = {
@@ -352,9 +360,8 @@ describe('交接安全点与委派等待', () => {
   it.each((['codex', 'agy', 'pi'] as const).flatMap(engine => (['running', 'idle'] as const).map(status => [engine, status] as const)))(
     '%s 主轮 %s 时按真实委派表等待，后台计数不会挡住准入或收尾', async (engine, status) => {
     const h = wrapHarness();
-    const engines = new SessionEngines(path.join(dir, 'engines.json'));
-    engines.set(SID, { engine, accountId: 'default', nativeId: SID });
-    Object.assign(h.manager, { engines, engineAccount: () => ({ id: 'default', dir }) });
+    h.sessionStore.bind(SID, { engine, accountId: 'default', nativeId: SID });
+    Object.assign(h.manager, { engineAccount: () => ({ id: 'default', dir }) });
     const config: SessionConfig = { engine, model: 'native/model', effort: 'high' };
     const pref: HandoffPref = { organize: { ...config, account: 'default' }, target: { ...PREF.target, engine: 'claude' } };
     const r = h.startSession(SID, '开始', config);
@@ -595,6 +602,7 @@ describe('交接安全点与委派等待', () => {
       expect(h.manager.rejectHandoffDelivery(SID, MSG, NEW_SID, new Error('暂时失败'))).toBe(false);
       expect(h.jobs.wrapping).toBe(true);
       if (issue === '账号失效') h.accounts.valid.delete(PREF.target.account);
+      if (issue === '引擎不可用') Object.assign(h.manager, { sessionStore: undefined });
       const delivery = vi.spyOn(h.manager, 'deliverSessionMessage');
       const sent = await h.manager['sessionSender']!(SID, { message: '交接说明' });
       if (!sent.ok) throw new Error(sent.error);
@@ -841,9 +849,8 @@ describe('交接安全点与委派等待', () => {
 describe('deliverSessionMessage：新会话按交接设置绑号设模型', () => {
   it.each(['agy', 'codex', 'pi', 'claude'] as const)('新会话绑定目标引擎 %s 与账号', async engine => {
     const h = makeHarness({ sessionDefaults: { model: 'opus', effort: 'max' } });
-    const engines = new SessionEngines(path.join(dir, 'engines.json'));
-    if (engine === 'claude') engines.set(SID, { engine: 'agy', accountId: 'native' });
-    Object.assign(h.manager, { engines, engineAccount: (e: string, id: string) => e === engine && id === 'native' ? { id, dir } : null });
+    if (engine === 'claude') h.sessionStore.bind(SID, { engine: 'agy', accountId: 'native' });
+    Object.assign(h.manager, { engineAccount: (e: string, id: string) => e === engine && id === 'native' ? { id, dir } : null });
     const send = vi.spyOn(h.manager as any, 'sendInternal').mockImplementation(() => {});
     const handoff: HandoffPref['target'] = engine === 'claude' ? { ...PREF.target, engine }
       : { engine, account: 'native', model: 'native/model', effort: engine === 'agy' ? 'max' : engine === 'pi' ? 'high' : undefined };
@@ -851,7 +858,7 @@ describe('deliverSessionMessage：新会话按交接设置绑号设模型', () =
     expect(h.manager.engineIdOf(NEW_SID)).toBe(engine);
     if (engine === 'claude') expect(h.accounts.boundAccount(NEW_SID)).toBe('acc-c');
     else {
-      expect(engines.get(NEW_SID).accountId).toBe('native');
+      expect(h.sessionStore.binding(NEW_SID).accountId).toBe('native');
       expect(send.mock.calls[0]?.[3]).toEqual({
         engine,
         model: 'native/model',
@@ -1302,7 +1309,7 @@ describe('额度压缩与原账号续跑', () => {
 
   function setup(bound: string | null = null, deferRecover = false) {
     const h = makeHarness({ deferRecover });
-    if (bound) h.accounts.bind(SID, bound);
+    if (bound) h.accounts.bindings.set(SID, bound);
     h.configs.set(SID, original);
     const stop = h.waitingStop({ retryAt: 100, resetsAt: 1, account: bound ?? 'default', onReset: 'compact', onResetCompact: compact });
     h.stops.set(SID, stop);
@@ -1481,7 +1488,7 @@ describe('额度压缩与原账号续跑', () => {
     new DotState(store).markInflight(SID, dir, 'generating');
     await store.idle();
     const h = makeHarness();
-    h.accounts.bind(SID, 'acc-b');
+    h.accounts.bindings.set(SID, 'acc-b');
     h.configs.set(SID, { ...CFG, model: 'haiku' });
     await vi.waitFor(() => expect(h.stops.get(SID)?.state).toBe('waiting'));
     expect(h.stops.get(SID)).toMatchObject({ error: expect.stringContaining('服务重启'), retryAt: 300, onResetCompact: compact });
@@ -1636,11 +1643,9 @@ describe('HTTP：handoff / handoff-prefs / retry-action', () => {
 
   it('HTTP 交接经本机信箱投递到 Pi 新会话，保留自定义档而非模型默认档', async () => {
     const h = makeHarness();
-    const engines = new SessionEngines(path.join(dir, 'engines.json'));
     const target = { engine: 'pi', account: 'pi-b', model: 'provider/model', effort: 'custom-1' };
     Object.assign(h.manager['sessions'], { locateSync: () => null });
     Object.assign(h.manager, {
-      engines,
       engineAccount: (engine: string, id: string) => engine === 'pi' && id === target.account ? { id, dir } : null,
       piModels: async () => [{ id: target.model, name: 'Model', efforts: ['low', 'custom-1'], defaultEffort: 'low' }],
     });
@@ -1663,7 +1668,7 @@ describe('HTTP：handoff / handoff-prefs / retry-action', () => {
       expect(JSON.parse(db.getMailIn(sent.msgId)!.payload).handoff).toEqual(target);
       await mailbox.drainDispatch();
       await expect(deliver.mock.results[0]?.value).resolves.toBe('ok');
-      expect(engines.get(sent.sessionId)).toMatchObject({ engine: 'pi', accountId: target.account });
+      expect(h.sessionStore.binding(sent.sessionId)).toMatchObject({ engine: 'pi', accountId: target.account });
       expect(send.mock.calls[0]?.[0]).toBe(sent.sessionId);
       expect(send.mock.calls[0]?.[3]).toEqual({ engine: 'pi', model: target.model, effort: 'custom-1' });
       expect(h.handoffOrigins[sent.sessionId]).toBe(SID);
@@ -1682,7 +1687,6 @@ describe('HTTP：handoff / handoff-prefs / retry-action', () => {
       efforts: ['none', 'low', 'max', 'custom-1'], defaultEffort: 'low',
     }];
     Object.assign(h.manager, {
-      engines: new SessionEngines(path.join(dir, 'engines.json')),
       engineAccount: (engine: string, id?: string) => engine === 'pi' ? { id: id ?? 'default', dir } : null,
       piModels,
     });
@@ -1708,7 +1712,7 @@ describe('HTTP：handoff / handoff-prefs / retry-action', () => {
       expect(h.store.state.handoffPrefs['pi:default']?.target.effort).toBe('max');
       expect((await put({ engine: 'pi', organize: choice, target: { ...target, effort: 'medium' } })).status).toBe(400);
 
-      (h.manager as unknown as { engines: SessionEngines }).engines.set(NEW_SID, { engine: 'pi', accountId: 'default' });
+      h.sessionStore.bind(NEW_SID, { engine: 'pi', accountId: 'default' });
       const send = vi.spyOn(h.manager as any, 'sendInternal').mockImplementation(() => {});
       const out = await h.manager.deliverSessionMessage({
         toId: NEW_SID, text: '交接', msgId: MSG, mode: 'next', createCwd: dir,
@@ -1724,17 +1728,15 @@ describe('HTTP：handoff / handoff-prefs / retry-action', () => {
 
   it('Pi 换号 HTTP 按目标账号模型校验动态 effort 并写回配置', async () => {
     const h = makeHarness();
-    const engines = new SessionEngines(path.join(dir, 'engines.json'));
     const piModels = async () => [{
       id: 'provider/model', name: 'Model',
       efforts: ['none', 'max', 'custom-1'], defaultEffort: 'custom-1',
     }];
     Object.assign(h.manager, {
-      engines,
       engineAccount: (engine: string, id?: string) => engine === 'pi' ? { id: id ?? 'default', dir } : null,
       piModels,
     });
-    engines.set(SID, { engine: 'pi', accountId: 'default' });
+    h.sessionStore.bind(SID, { engine: 'pi', accountId: 'default' });
     h.configs.set(SID, { engine: 'pi', model: 'provider/model', effort: 'none' });
     const srv = await startHttp(h);
     const post = (body: unknown) => fetch(`${srv.base}/api/sessions/${SID}/account`, {

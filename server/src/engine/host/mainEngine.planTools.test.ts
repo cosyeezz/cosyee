@@ -139,9 +139,9 @@ it.each(['pi', 'agy'] as const)('%s 计划新建及重启续聊拒绝原生和�
   async function say(h: Host, n: number) {
     const permissionMode = n === 3 ? 'auto' : 'plan';
     const config = { ...CONFIG, model: engine === 'pi' ? 'test/sonnet' : 'sonnet', permissionMode } as const;
-    if (n === 2) expect(h.manager['configs']!.get(SID)?.permissionMode).toBe('plan');
-    else h.manager['configs']!.set(SID, config);
-    h.manager['sendInternal'](SID, h.cwd, '第' + n + '轮', h.manager['configs']!.get(SID)!,
+    if (n === 2) expect(h.sessionStore.configOf(SID)?.permissionMode).toBe('plan');
+    else h.sessionStore.setConfig(SID, config);
+    h.manager['sendInternal'](SID, h.cwd, '第' + n + '轮', h.sessionStore.configOf(SID)!,
       { msgId: crypto.randomUUID(), mode: 'later', isNew: n === 1 });
     await until(() => h.errors.length || h.stop || h.manager['runners'].get(SID)?.status === 'idle' && rows().length >= n,
       engine + ' 第' + n + '轮未结束');
@@ -164,7 +164,7 @@ it.each(['pi', 'agy'] as const)('%s 计划新建及重启续聊拒绝原生和�
   }
   function boot(from?: string) {
     const h = f.boot(from);
-    if (!from) h.engines.set(SID, { engine, accountId: 'a' });
+    if (!from) h.sessionStore.bind(SID, { engine, accountId: 'a' });
     return h;
   }
   try {
