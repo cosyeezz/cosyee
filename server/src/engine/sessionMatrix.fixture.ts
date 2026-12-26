@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { createInterface } from 'node:readline';
 import { PassThrough } from 'node:stream';
-import type { EngineType } from '@cosyee/shared';
+import type { EngineEvent, EngineType } from '@cosyee/shared';
 import { vi } from 'vitest';
 import type { PiAccounts } from '../accounts/pi.js';
 import type { DriverContext, DriverProcess, DriverSpawnOptions } from './contract.js';
@@ -54,6 +54,12 @@ export interface RetryObservation {
   closed: boolean;
   reloaded: boolean;
   resent: boolean;
+  promptTexts: string[];
+  injectedCount: number;
+  turnEndCount: number;
+  outcome: string | null;
+  errorCode: string | null;
+  errorRetryable: boolean | null;
 }
 
 export interface CellObservation {
@@ -170,6 +176,7 @@ class FakeCodexHub {
     args: readonly string[];
     env: Record<string, string | undefined>;
     messages: Json[];
+    injectedCount: number;
     stopped: boolean;
     stop(): Promise<void>;
   }[] = [];
@@ -191,6 +198,7 @@ class FakeCodexHub {
       args: [...args],
       env: { ...(options?.env ?? {}) },
       messages,
+      injectedCount: 0,
       stopped: false,
       async stop() {
         if (entry.stopped) return;
@@ -251,6 +259,7 @@ class FakeCodexHub {
           queueMicrotask(() => {
             send({ method: 'turn/started', params: { threadId, turn: { id: turnId } } });
             if (text === 'trigger-retry-error') {
+              entry.injectedCount++;
               send({
                 method: 'turn/completed',
                 params: {
@@ -301,6 +310,7 @@ class FakeAgyHub {
     args: readonly string[];
     env: Record<string, string | undefined>;
     messages: Json[];
+    injectedCount: number;
     stopped: boolean;
     stop(): Promise<void>;
   }[] = [];
@@ -322,6 +332,7 @@ class FakeAgyHub {
       args: [...args],
       env: { ...(options?.env ?? {}) },
       messages,
+      injectedCount: 0,
       stopped: false,
       async stop() {
         if (entry.stopped) return;
@@ -366,6 +377,7 @@ class FakeAgyHub {
         case 'session/prompt': {
           const text = String(p.prompt?.[0]?.text ?? '');
           if (text === 'trigger-retry-error' && retryAttempts++ === 0) {
+            entry.injectedCount++;
             send({
               method: 'session/update',
               params: {
@@ -497,7 +509,7 @@ export async function createMatrixHarness() {
     kirocli: wrapSpawn('kirocli', fakeKiro.ctx.spawn),
   };
 
-  let turnEndHook: ((sessionId: string, ev: { kind: string }) => void) | undefined;
+  let turnEndHook: ((sessionId: string, ev: EngineEvent) => void) | undefined;
 
   registry = new RuntimeRegistry({
     machine: 'local',
@@ -900,21 +912,26 @@ export async function createMatrixHarness() {
   }
 
   /**
-   * 独立重试用例：与正常轮次分开，为每个引擎注入一次该引擎真实存在的可重试错误，观察：
-   * - extraSpawns：重试期间额外启动的进程数
-   * - closed：旧会话/旧进程是否被关闭
-   * - reloaded：是否触发重新载入会话（session/load、thread/resume、switch_session 等）
-   * - resent：同一条用户消息是否被自动重发
+   * 独立重试用例：与正常轮次分开，为每个引擎注入一次该引擎真实存在的可重试错误（或针对 DSH/Kiro CLI 的空输出取消场景），观察：
+   * - spawns / closed / reloaded / resent：进程启动次数、旧进程/会话是否关闭、是否重载会话、是否重发同一原消息
+   * - promptTexts：每次发往假进程的用户消息原文，验证重发内容严格等于原消息且无多余发送
+   * - injectedCount / turnEndCount / outcome / errorCode / errorRetryable：验证注入确实命中、收到恰好一个 turn.end 且结束结果符合真实错误性质
    *
-   * 各引擎注入的真实可重试错误与选择原因：
-   * - claude：FakeClaude 内置 fail(QUOTA_EXCEEDED)（rate_limit_event + result is_error），验证无自动重开重发。
-   * - codex：turn/completed status='failed' + UsageLimitExceeded，验证驱动不重开线程、不重发 turn/start。
-   * - agy：首次 session/prompt 返回 MODEL_PLACEHOLDER_M437 模型未就绪警告，触发 agy/driver.ts 的重试路径（delegate 走 close+load，其他模式同会话重发）。
-   * - pi：prompt 返回 message_end stopReason='error'（overloaded_error），验证驱动不切会话、不重发 prompt。
-   * - codebuddy：首次 session/prompt 空输出返回 stopReason='cancelled'，命中 acp/driver.ts:618-629（retire 关闭旧进程 → open 重启并 session/load → 重发 session/prompt）。
-   * - dsh / kirocli：与 codebuddy 共用 acp/driver.ts，注入完全相同的空输出 stopReason='cancelled'，验证非 codebuddy 不会触发重开与重发。
+   * 各引擎注入选择：
+   * - claude：FakeClaude 内置 fail(QUOTA_EXCEEDED)（retryable=true），验证不重开不重发。
+   * - codex：turn/completed status='failed' + UsageLimitExceeded（QUOTA_EXCEEDED, retryable=true），验证不重开不重发。
+   * - agy：首次 session/prompt 返回 MODEL_PLACEHOLDER_M437，验证 delegate 走 close+load+原消息重发，其余模式同会话原消息重发并成功。
+   * - pi：prompt 返回 429 rate limit（RATE_LIMITED, retryable=true），验证不切会话不重发。
+   * - codebuddy：首次 session/prompt 空输出返回 stopReason='cancelled'，命中 acp/driver.ts 重开并原消息重发后成功。
+   * - dsh / kirocli：
+   *   - scenario='retryable'：注入 429 rate limit（RATE_LIMITED, retryable=true），验证不重开不重发；
+   *   - scenario='empty-cancel'：注入空输出 stopReason='cancelled'（interrupted, error=null），独立守卫 CodeBuddy 特判不扩散。
    */
-  async function runRetry(engine: MatrixEngine, mode: MatrixMode): Promise<RetryObservation> {
+  async function runRetry(
+    engine: MatrixEngine,
+    mode: MatrixMode,
+    scenario: 'retryable' | 'empty-cancel' = 'retryable',
+  ): Promise<RetryObservation> {
     const parent = mode === 'delegate' ? { sessionId: 'parent-retry-1', taskId: 'task-retry-1' } : undefined;
     const binding = await openSession(registry, {
       type: engine as EngineType,
@@ -927,17 +944,20 @@ export async function createMatrixHarness() {
     const codexStart = fakeCodex.procs.length;
     const agyStart = fakeAgy.procs.length;
     const acpStart = acpHub(engine)?.children.length ?? 0;
+    const promptText = scenario === 'empty-cancel' ? 'trigger-empty-cancel' : 'trigger-retry-error';
 
     const hub = acpHub(engine);
     const prevIntercept = hub?.intercept;
-    let acpInjected = false;
+    let acpInjectedCount = 0;
+    let claudeScriptsBefore = 0;
     if (engine === 'claude') {
       fakeClaude.scripts.push([{ kind: 'fail', code: 'QUOTA_EXCEEDED' }]);
+      claudeScriptsBefore = fakeClaude.scripts.length;
     } else if (engine === 'pi' && hub) {
       hub.intercept = (m, proc) => {
-        if (m.type === 'prompt' && m.message === 'trigger-retry-error' && !acpInjected) {
-          acpInjected = true;
-          proc.reject(m, { message: 'overloaded_error' });
+        if (m.type === 'prompt' && m.message === promptText && acpInjectedCount === 0) {
+          acpInjectedCount++;
+          proc.reject(m, { message: '429 rate limit' });
           return true;
         }
         return false;
@@ -945,9 +965,13 @@ export async function createMatrixHarness() {
     } else if ((engine === 'codebuddy' || engine === 'dsh' || engine === 'kirocli') && hub) {
       hub.intercept = (m, proc) => {
         const text = String(m.params?.prompt?.[0]?.text ?? '');
-        if (m.method === 'session/prompt' && text === 'trigger-retry-error' && !acpInjected) {
-          acpInjected = true;
-          proc.reply(m, { stopReason: 'cancelled' });
+        if (m.method === 'session/prompt' && text === promptText && acpInjectedCount === 0) {
+          acpInjectedCount++;
+          if (engine === 'codebuddy' || scenario === 'empty-cancel') {
+            proc.reply(m, { stopReason: 'cancelled' });
+          } else {
+            proc.reject(m, { message: '429 rate limit' });
+          }
           return true;
         }
         return false;
@@ -956,10 +980,18 @@ export async function createMatrixHarness() {
       if (engine === 'codebuddy') queueReply('codebuddy');
     }
 
-    // 在 turn.end 瞬间快照旧进程/旧会话是否已关闭，避免把 oneshot 轮次结束后的自动关闭误判为重试关闭
+    // 在 turn.end 瞬间快照旧进程/旧会话关闭状态及真实结束结果，避免 oneshot 轮后自动关闭掩盖结果
     let closedAtTurnEnd = false;
+    let turnEndCount = 0;
+    let outcome: string | null = null;
+    let errorCode: string | null = null;
+    let errorRetryable: boolean | null = null;
     turnEndHook = (sessionId, ev) => {
       if (ev.kind !== 'turn.end' || sessionId !== binding.session.sessionId) return;
+      turnEndCount++;
+      outcome = typeof ev.data?.outcome === 'string' ? ev.data.outcome : null;
+      errorCode = typeof ev.data?.error?.code === 'string' ? ev.data.error.code : null;
+      errorRetryable = typeof ev.data?.error?.retryable === 'boolean' ? ev.data.error.retryable : null;
       if (engine === 'claude') {
         closedAtTurnEnd = fakeClaude.processes[claudeStart]?.stopped ?? false;
       } else if (engine === 'codex') {
@@ -977,13 +1009,12 @@ export async function createMatrixHarness() {
     };
 
     try {
-      await runTurn(binding, {
-        messageId: randomUUID(),
-        source: 'user',
-        content: [{ type: 'text', text: 'trigger-retry-error' }],
-      });
-    } catch {
-      // 不重开的引擎收到可重试错误后本轮以错误结束，属预期行为
+      await runTurn(
+        binding,
+        scenario === 'empty-cancel'
+          ? { messageId: randomUUID(), source: 'user', content: [{ type: 'text', text: 'trigger-empty-cancel' }] }
+          : { messageId: randomUUID(), source: 'user', content: [{ type: 'text', text: 'trigger-retry-error' }] },
+      );
     } finally {
       turnEndHook = undefined;
       if (hub) hub.intercept = prevIntercept;
@@ -991,42 +1022,76 @@ export async function createMatrixHarness() {
 
     let processSpawns = 0;
     let reloaded = false;
-    let resent = false;
+    let promptTexts: string[] = [];
+    let injectedCount = 0;
 
     if (engine === 'claude') {
       const procs = fakeClaude.processes.slice(claudeStart);
       processSpawns = procs.length;
       reloaded = procs.slice(1).some(p => p.args.includes('--resume'));
-      const userMsgs = procs.reduce((n, p) => n + p.stdin.filter(m => m.type === 'user').length, 0);
-      resent = userMsgs > 1;
+      promptTexts = procs.flatMap(p =>
+        p.stdin
+          .filter(m => m.type === 'user')
+          .map(m => String(m.message?.content?.find((c: Json) => c.type === 'text')?.text ?? '')),
+      );
+      injectedCount = claudeScriptsBefore - fakeClaude.scripts.length;
     } else if (engine === 'codex') {
       const procs = fakeCodex.procs.slice(codexStart).filter(p => p.messages.some(m => m.method === 'thread/start' || m.method === 'thread/resume'));
       processSpawns = procs.length;
       reloaded = procs.some(p => p.messages.some(m => m.method === 'thread/resume'));
-      const turnStarts = procs.reduce((n, p) => n + p.messages.filter(m => m.method === 'turn/start').length, 0);
-      resent = turnStarts > 1;
+      promptTexts = procs.flatMap(p =>
+        p.messages
+          .filter(m => m.method === 'turn/start')
+          .map(m => String(m.params?.input?.[0]?.text ?? '')),
+      );
+      injectedCount = procs.reduce((n, p) => n + p.injectedCount, 0);
     } else if (engine === 'agy') {
       const procs = fakeAgy.procs.slice(agyStart).filter(p => p.messages.some(m => m.method === 'session/prompt'));
       processSpawns = procs.length;
       reloaded = procs.some(p => p.messages.some(m => m.method === 'session/load'));
-      const prompts = procs.reduce((n, p) => n + p.messages.filter(m => m.method === 'session/prompt').length, 0);
-      resent = prompts > 1;
+      promptTexts = procs.flatMap(p =>
+        p.messages
+          .filter(m => m.method === 'session/prompt')
+          .map(m => String(m.params?.prompt?.[0]?.text ?? '')),
+      );
+      injectedCount = procs.reduce((n, p) => n + p.injectedCount, 0);
     } else if (engine === 'pi') {
       const children = fakePi.children.slice(acpStart);
       processSpawns = children.length;
       reloaded = children.some(c => c.input.some(m => m.type === 'switch_session'));
-      const prompts = children.reduce((n, c) => n + c.input.filter(m => m.type === 'prompt').length, 0);
-      resent = prompts > 1;
+      promptTexts = children.flatMap(c =>
+        c.input
+          .filter(m => m.type === 'prompt')
+          .map(m => String(m.message ?? '')),
+      );
+      injectedCount = acpInjectedCount;
     } else if (engine === 'codebuddy' || engine === 'dsh' || engine === 'kirocli') {
       const children = acpHub(engine)!.children.slice(acpStart).filter(c => c.args[0] !== '--version');
       processSpawns = children.length;
       reloaded = children.some(c => c.input.some(m => m.method === 'session/load'));
-      const prompts = children.reduce((n, c) => n + c.input.filter(m => m.method === 'session/prompt').length, 0);
-      resent = prompts > 1;
+      promptTexts = children.flatMap(c =>
+        c.input
+          .filter(m => m.method === 'session/prompt')
+          .map(m => String(m.params?.prompt?.[0]?.text ?? '')),
+      );
+      injectedCount = acpInjectedCount;
     }
 
+    const resent = promptTexts.length > 1 && promptTexts.every(t => t === promptText);
+
     await binding.session.close();
-    return { spawns: processSpawns, closed: closedAtTurnEnd, reloaded, resent };
+    return {
+      spawns: processSpawns,
+      closed: closedAtTurnEnd,
+      reloaded,
+      resent,
+      promptTexts,
+      injectedCount,
+      turnEndCount,
+      outcome,
+      errorCode,
+      errorRetryable,
+    };
   }
 
   /**

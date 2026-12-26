@@ -124,8 +124,78 @@ const CODEBUDDY_ONESHOT_ARGS = ['--acp', '--settings', '<CONFIG_FILE>', '--stric
 const DSH_ARGS = ['--profile', 'acp', '--patch', '<CONFIG_FILE>'];
 const KIRO_ARGS = ['acp', '--agent-engine', 'v3', '--auth-method', 'client'];
 
-const NO_RETRY: RetryObservation = { spawns: 1, closed: false, reloaded: false, resent: false };
-const CODEBUDDY_REOPEN_RETRY: RetryObservation = { spawns: 2, closed: true, reloaded: true, resent: true };
+const QUOTA_NO_RETRY: RetryObservation = {
+  spawns: 1,
+  closed: false,
+  reloaded: false,
+  resent: false,
+  promptTexts: ['trigger-retry-error'],
+  injectedCount: 1,
+  turnEndCount: 1,
+  outcome: 'error',
+  errorCode: 'QUOTA_EXCEEDED',
+  errorRetryable: true,
+};
+const RATE_NO_RETRY: RetryObservation = {
+  spawns: 1,
+  closed: false,
+  reloaded: false,
+  resent: false,
+  promptTexts: ['trigger-retry-error'],
+  injectedCount: 1,
+  turnEndCount: 1,
+  outcome: 'error',
+  errorCode: 'RATE_LIMITED',
+  errorRetryable: true,
+};
+const AGY_INLINE_RETRY: RetryObservation = {
+  spawns: 1,
+  closed: false,
+  reloaded: false,
+  resent: true,
+  promptTexts: ['trigger-retry-error', 'trigger-retry-error'],
+  injectedCount: 1,
+  turnEndCount: 1,
+  outcome: 'ok',
+  errorCode: null,
+  errorRetryable: null,
+};
+const AGY_RELOAD_RETRY: RetryObservation = {
+  spawns: 1,
+  closed: true,
+  reloaded: true,
+  resent: true,
+  promptTexts: ['trigger-retry-error', 'trigger-retry-error'],
+  injectedCount: 1,
+  turnEndCount: 1,
+  outcome: 'ok',
+  errorCode: null,
+  errorRetryable: null,
+};
+const CODEBUDDY_REOPEN_RETRY: RetryObservation = {
+  spawns: 2,
+  closed: true,
+  reloaded: true,
+  resent: true,
+  promptTexts: ['trigger-retry-error', 'trigger-retry-error'],
+  injectedCount: 1,
+  turnEndCount: 1,
+  outcome: 'ok',
+  errorCode: null,
+  errorRetryable: null,
+};
+const EMPTY_CANCEL_NO_REOPEN: RetryObservation = {
+  spawns: 1,
+  closed: false,
+  reloaded: false,
+  resent: false,
+  promptTexts: ['trigger-empty-cancel'],
+  injectedCount: 1,
+  turnEndCount: 1,
+  outcome: 'interrupted',
+  errorCode: null,
+  errorRetryable: null,
+};
 
 /**
  * 7 引擎 × 4 会话模式（28 格）的正常轮次固定字面量预期表。
@@ -653,24 +723,28 @@ const EXPECTED: Record<MatrixEngine, Record<MatrixMode, ExpectedCell>> = {
  * 7 引擎 × 4 会话模式（28 格）的异常重试重开固定字面量预期表（独立于正常轮次实测）。
  */
 const EXPECTED_RETRY: Record<MatrixEngine, Record<MatrixMode, RetryObservation>> = {
-  claude: { chat: NO_RETRY, delegate: NO_RETRY, automation: NO_RETRY, oneshot: NO_RETRY },
-  codex: { chat: NO_RETRY, delegate: NO_RETRY, automation: NO_RETRY, oneshot: NO_RETRY },
+  claude: { chat: QUOTA_NO_RETRY, delegate: QUOTA_NO_RETRY, automation: QUOTA_NO_RETRY, oneshot: QUOTA_NO_RETRY },
+  codex: { chat: QUOTA_NO_RETRY, delegate: QUOTA_NO_RETRY, automation: QUOTA_NO_RETRY, oneshot: QUOTA_NO_RETRY },
   agy: {
-    chat: { spawns: 1, closed: false, reloaded: false, resent: true },
-    delegate: { spawns: 1, closed: true, reloaded: true, resent: true },
-    automation: { spawns: 1, closed: false, reloaded: false, resent: true },
-    oneshot: { spawns: 1, closed: false, reloaded: false, resent: true },
+    chat: AGY_INLINE_RETRY,
+    delegate: AGY_RELOAD_RETRY,
+    automation: AGY_INLINE_RETRY,
+    oneshot: AGY_INLINE_RETRY,
   },
-  pi: { chat: NO_RETRY, delegate: NO_RETRY, automation: NO_RETRY, oneshot: NO_RETRY },
+  pi: { chat: RATE_NO_RETRY, delegate: RATE_NO_RETRY, automation: RATE_NO_RETRY, oneshot: RATE_NO_RETRY },
   codebuddy: {
     chat: CODEBUDDY_REOPEN_RETRY,
     delegate: CODEBUDDY_REOPEN_RETRY,
     automation: CODEBUDDY_REOPEN_RETRY,
     oneshot: CODEBUDDY_REOPEN_RETRY,
   },
-  dsh: { chat: NO_RETRY, delegate: NO_RETRY, automation: NO_RETRY, oneshot: NO_RETRY },
-  kirocli: { chat: NO_RETRY, delegate: NO_RETRY, automation: NO_RETRY, oneshot: NO_RETRY },
+  dsh: { chat: RATE_NO_RETRY, delegate: RATE_NO_RETRY, automation: RATE_NO_RETRY, oneshot: RATE_NO_RETRY },
+  kirocli: { chat: RATE_NO_RETRY, delegate: RATE_NO_RETRY, automation: RATE_NO_RETRY, oneshot: RATE_NO_RETRY },
 };
+
+const NON_CODEBUDDY_ACP_CASES = (['dsh', 'kirocli'] as const).flatMap(
+  engine => MODES.map(mode => [engine, mode] as const),
+);
 
 describe('7 引擎 × 4 会话模式现状矩阵（11a 固定现状）', () => {
   const cleanups: (() => Promise<void>)[] = [];
@@ -701,12 +775,20 @@ describe('7 引擎 × 4 会话模式现状矩阵（11a 固定现状）', () => {
     expect(observed.ledgerLayer).toBe(expected.ledgerLayer);
   });
 
-  it.each(cases)('%s × %s：异常重试重开实测（进程启动/关闭/重载/重发）', async (engine, mode) => {
+  it.each(cases)('%s × %s：异常重试重开实测（进程启动/关闭/重载/原消息重发/真实结束结果）', async (engine, mode) => {
     const harness = await createMatrixHarness();
     cleanups.push(() => harness.dispose());
 
     const observed = await harness.runRetry(engine, mode);
     expect(observed).toEqual(EXPECTED_RETRY[engine][mode]);
+  });
+
+  it.each(NON_CODEBUDDY_ACP_CASES)('%s × %s：空输出取消不重开（守卫 CodeBuddy 特判不扩散）', async (engine, mode) => {
+    const harness = await createMatrixHarness();
+    cleanups.push(() => harness.dispose());
+
+    const observed = await harness.runRetry(engine, mode, 'empty-cancel');
+    expect(observed).toEqual(EMPTY_CANCEL_NO_REOPEN);
   });
 
   it('codex：delegate 同组复用进程池，与 oneshot 及同配置 probe 按用途分池隔离', async () => {
