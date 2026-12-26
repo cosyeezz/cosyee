@@ -4,6 +4,16 @@ import { accountAvail, availText, recommendAccount } from './accountAvail';
 
 const NOW = new Date(2026, 11, 2, 12, 0, 0).getTime();
 const H = 3_600_000;
+it('拒绝独立于红色阈值；重置后不阻挡其余窗口', () => {
+  const denied = { key: 's', label: '5h', percent: 42, severity: 'critical' as const, rejected: true, resetsAt: 100 };
+  const high = { ...denied, key: 'w', percent: 91, rejected: false, resetsAt: null };
+  const target = { id: 'b', quota: [high, denied] };
+  expect(accountAvail(target, 99).state).toBe('out');
+  expect(recommendAccount([target], null, 99)).toBeNull();
+  expect(accountAvail(target, 100)).toMatchObject({ state: 'low', remain: 9 });
+  expect(recommendAccount([target], null, 100)).toBe('b');
+});
+
 const info = (...ls: [kind: 'session' | 'weekly', percent: number, resetsAt: number | null][]): UsageInfo => ({
   at: 0,
   limits: ls.map(([kind, percent, resetsAt]) => ({ kind, percent, severity: 'normal', resetsAt })) as never,

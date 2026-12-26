@@ -12,6 +12,7 @@ import { createEngineRegistry, type RuntimeRegistry, type SandboxClient } from '
 import { fakeAdapter } from './fake-adapter.js';
 import { memoryPair } from './fake-link.js';
 import { createTestResources } from './testing.js';
+import { NamespaceNetworks } from '../../egress/network.js';
 import { memoryLink, waitFor } from '../../vm/testkit.js';
 
 const machine = 'local';
@@ -32,6 +33,7 @@ function setup(pair: readonly Link[] = memoryPair()) {
   const f = fakeAdapter();
   let namespaceId: string | null = 'space';
   let info: EgressInfo = { mode: 'proxy', state: 'ok' };
+  let ensureNetwork = async (_id: string, _o?: { startVm?: boolean }) => { change('ok'); return { netns: 'test' }; };
   const listeners = new Set<(refs: AccountRef[]) => void>();
   const bindings: EgressBindings = {
     namespaceOf: () => namespaceId,
@@ -67,8 +69,19 @@ function setup(pair: readonly Link[] = memoryPair()) {
   const starts: DriverStart[] = [];
   const release = vi.fn<EngineDriver['release']>(async () => {});
   const registry = createEngineRegistry({ machine, bindings, database: ':memory:', resources,
+    route: {
+      routeOf: () => namespaceId === null
+        ? { place: 'host' }
+        : namespaceId === 'direct'
+          ? { place: 'vm', via: 'direct' }
+          : namespaceId
+            ? { place: 'vm', via: 'node', nodeId: namespaceId }
+            : { place: 'vm', via: 'unset' },
+      onChange: bindings.onChange,
+    },
     spawn: hostSpawn, fetch: hostFetch, sandbox: {
-      host: { open }, paths, network: { async ensure() { change('ok'); return { netns: 'test' }; } },
+      host: { open }, paths, vmUse: { acquire: async () => ({ release() {} }) },
+      network: { ensure: (id, o) => ensureNetwork(id, o) },
       async connect(_link, host) {
         const driver = await create({ host, workDir: '/work', log() {}, platform: 'linux', machine,
           spawn: hostSpawn, fetch: vmFetch });
@@ -81,7 +94,7 @@ function setup(pair: readonly Link[] = memoryPair()) {
   });
   cleanups.push(registry);
   registry.register(adapter);
-  return { ...f, registry, change, open, mount, close, site, hostFetch, hostSpawn, hostDriver, vmFetch, vmSpawn,
+  return { ...f, registry, change, setEnsure(fn: typeof ensureNetwork) { ensureNetwork = fn; }, open, mount, close, site, hostFetch, hostSpawn, hostDriver, vmFetch, vmSpawn,
     release, starts, guest, extra, resource, p: registry.placement };
 }
 
@@ -154,6 +167,8 @@ describe('账号放置', () => {
   it.each(['blocked', 'fault', 'applying'] as const)('%s 拒绝全部出口并且不启动直连', async (state) => {
     const f = setup();
     const port = await freePort();
+    // 正在切换节点时出口层拒绝建立网关
+    f.setEnsure(async () => { throw fault('EGRESS_BLOCKED', '网络不可用，已断网'); });
     f.change(state);
     const engine = await f.registry.get(ref.type);
     for (const work of [
@@ -205,7 +220,42 @@ describe('账号放置', () => {
     expect((await s.info()).paths).toBeUndefined();
   });
 
-  it('虚拟机直连进沙箱；本机目标遇到标为虚拟机的直连一律阻断', async () => {
+  it('后台读取正在建立网关时，真实发送等同一次结果，不被拒绝', async () => {
+    const f = setup();
+    let created!: (netns: string) => void;
+    const create = vi.fn((_o?: { startVm?: boolean }) => new Promise<string>(resolve => { created = resolve; }));
+    const networks = new NamespaceNetworks({
+      hold: async () => ({ release() {} }), create, remove: async () => {},
+      start: async () => ({
+        exited: new Promise<void>(() => {}), stop: async () => {},
+        verify: async () => ({ ip: '198.51.100.1', country: 'US', checkedAt: 1 }),
+      }),
+    }, () => ({
+      version: 1, subscriptions: [], bindings: [],
+      nodes: [{ id: 'n1', name: '节点', source: 'manual', proxy: { type: 'socks5', server: '203.0.113.9', port: 1080 } }],
+      namespaces: [{ id: 'space', name: '出口', nodeId: 'n1' }],
+    }));
+    networks.onState((_id, state) => { f.change(state); });
+    f.setEnsure((id, o) => networks.ensure(id, o));
+    f.change('idle');
+    try {
+      const engine = await f.registry.get(ref.type);
+      const read = networks.ensure('space', { startVm: false });
+      await vi.waitFor(() => expect(create).toHaveBeenCalledOnce());
+      expect(networks.state('space')).toBe('applying');
+      const sent = engine.open({ cwd }).then(s => s.send({ messageId: 'one', content: [{ type: 'text', text: 'x' }] }));
+      const early = await Promise.race([sent.then(() => 'sent', e => e), new Promise(r => setTimeout(r, 50, 'waiting'))]);
+      expect(early).toBe('waiting');
+      created('/run/netns/ce-one');
+      await read;
+      await sent;
+      expect(f.starts).toHaveLength(1);
+      expect(create).toHaveBeenCalledOnce();
+      expect(f.hostSpawn).not.toHaveBeenCalled();
+    } finally { await networks.close(); }
+  });
+
+  it('虚拟机直连进沙箱；本机目标不受残留虚拟机出口信息影响，未选网络阻断', async () => {
     const f = setup();
     const direct = { mode: 'direct', placement: 'vm', state: 'ok' } as const;
     const info = vi.spyOn(f.p.options.bindings, 'info').mockReturnValue(direct);
@@ -216,11 +266,12 @@ describe('账号放置', () => {
     // 没有标记的直连只能在本机，不能配虚拟机目标。
     info.mockReturnValue({ mode: 'direct', state: 'ok' });
     expect(() => f.p.check(ref)).toThrowError(expect.objectContaining({ code: 'EGRESS_BLOCKED' }));
-    const namespace = vi.spyOn(f.p.options.bindings, 'namespaceOf').mockReturnValue(null);
+    const routeOf = vi.spyOn(f.p.options.route, 'routeOf').mockReturnValue({ place: 'host' });
     expect(f.p.check(ref)).toEqual({ mode: 'host' });
+    // 本机目标由 RouteResolver 直接放行，无视残留的虚拟机出口信息。
     info.mockReturnValue(direct);
-    expect(() => f.p.check(ref)).toThrowError(expect.objectContaining({ code: 'EGRESS_BLOCKED' }));
-    namespace.mockReturnValue('');
+    expect(f.p.check(ref)).toEqual({ mode: 'host' });
+    routeOf.mockReturnValue({ place: 'vm', via: 'unset' });
     expect(() => f.p.check(ref)).toThrowError(expect.objectContaining({ code: 'EGRESS_BLOCKED' }));
   });
 

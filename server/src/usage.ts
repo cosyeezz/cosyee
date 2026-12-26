@@ -51,7 +51,8 @@ export function parseUsage(r: Json | null | undefined, at = Date.now()): UsageIn
     };
     raw.forEach((l, i) => {
       const p = pct(l?.percent);
-      const base = { percent: p, severity: quotaSeverity(p, l?.severity), resetsAt: time(l?.resets_at) };
+      const rejected = l?.status === 'rejected' || l?.severity === 'rejected';
+      const base = { percent: p, ...(rejected && { rejected }), severity: quotaSeverity(p, rejected ? 'rejected' : l?.severity ?? l?.status), resetsAt: time(l?.resets_at) };
       if (l?.kind === 'session') limits.push({ kind: 'session', ...base });
       else if (l?.kind === 'weekly_all') {
         const segs = shares
@@ -119,8 +120,10 @@ export interface VmQuotaBridge {
   namespaceOf(ref: AccountRef): string | null | undefined;
   egressInfo(ref: AccountRef): EgressInfo;
   vmRunning(): Promise<boolean>;
-  quota(ref: AccountRef): Promise<QuotaInfo | null>;
+  quota(ref: AccountRef, signal: AbortSignal): Promise<QuotaInfo | null>;
 }
+
+const VM_QUOTA_TIMEOUT_MS = 20_000;
 
 /**
  * 独立账号的虚拟机额度查询：
@@ -134,19 +137,31 @@ export async function fetchVmQuota(
   accountId: string,
   manual: boolean,
   signal?: AbortSignal,
+  timeoutMs = VM_QUOTA_TIMEOUT_MS,
 ): Promise<QuotaInfo | null> {
   if (!bridge || signal?.aborted) return null;
-  const ref: AccountRef = { machine: 'local', type, accountId };
-  if (!bridge.namespaceOf(ref)) return null;
-  const egress = bridge.egressInfo(ref);
-  if (!vmEgress(egress)) return null;
-  if (manual ? egress.state !== 'ok' && egress.state !== 'idle' : egress.state !== 'ok') return null;
-  if (!(await bridge.vmRunning())) return null;
-  if (signal?.aborted) return null;
+  const controller = new AbortController();
+  const abort = () => controller.abort();
+  const timer = setTimeout(abort, timeoutMs);
+  signal?.addEventListener('abort', abort, { once: true });
+  const cancelled = new Promise<null>(resolve => controller.signal.addEventListener('abort', () => resolve(null), { once: true }));
+  const query = async () => {
+    const ref: AccountRef = { machine: 'local', type, accountId };
+    if (!bridge.namespaceOf(ref)) return null;
+    const egress = bridge.egressInfo(ref);
+    if (!vmEgress(egress)) return null;
+    if (manual ? egress.state !== 'ok' && egress.state !== 'idle' : egress.state !== 'ok') return null;
+    if (!(await bridge.vmRunning()) || controller.signal.aborted) return null;
+    return bridge.quota(ref, controller.signal);
+  };
   try {
-    return await bridge.quota(ref);
+    const result = await Promise.race([query(), cancelled]);
+    return controller.signal.aborted ? null : result;
   } catch {
     return null;
+  } finally {
+    clearTimeout(timer);
+    signal?.removeEventListener('abort', abort);
   }
 }
 
@@ -221,6 +236,33 @@ export function fetchUsage(dir?: string | null, signal?: AbortSignal): Promise<U
   });
 }
 
+export function mergeClaudeEvent(prev: UsageInfo | null | undefined, ev: unknown, at: number): UsageInfo | null {
+  if (!Number.isSafeInteger(at) || at < 0 || (prev && at <= prev.at)) return null;
+  if (!isObj(ev) || ev.type !== 'rate_limit_event' || !isObj(ev.rate_limit_info)) return null;
+  const info = ev.rate_limit_info;
+  const limits = prev?.limits.slice() ?? [];
+  let changed = false;
+  const apply = (type: unknown, raw: unknown) => {
+    const kind = type === 'five_hour' ? 'session' : type === 'seven_day' ? 'weekly' : null;
+    if (!kind || !isObj(raw)) return;
+    const percent = utilizationToPercent(raw.utilization);
+    if (percent === null) return;
+    const index = limits.findIndex(l => l.kind === kind);
+    const shares = kind === 'weekly' ? limits[index]?.shares : undefined;
+    limits[index < 0 ? limits.length : index] = {
+      kind, percent, ...(raw.status === 'rejected' && { rejected: true }), severity: quotaSeverity(percent, raw.status), resetsAt: toEpochMs(raw.resetsAt ?? raw.resets_at),
+      ...(shares && { shares }),
+    };
+    changed = true;
+  };
+  if (isObj(info.unifiedWindows)) {
+    apply('five_hour', info.unifiedWindows.five_hour);
+    apply('seven_day', info.unifiedWindows.seven_day);
+  }
+  if (!changed) apply(info.rateLimitType ?? info.rate_limit_type, info);
+  return changed ? { limits, at } : null;
+}
+
 export class UsageProvider {
   /** at 用于计算缓存期限和失败退避，只有 value.at 表示有效样本的采集时间。 */
   private cached: { at: number; ttl: number; value: UsageInfo | null } | null = null;
@@ -275,65 +317,8 @@ export class UsageProvider {
   /** 将 CLI 推送的 rate_limit_event 合并到内存缓存（覆盖 session / weekly，保留 weekly.shares 与 scoped）；不改 fetchedAt / pending */
   mergeEvent(ev: unknown, at = this.now()): void {
     if (this.checkedGeneration() === undefined) return;
-    const prev = this.cached?.value;
-    if (!Number.isFinite(at) || (prev && at <= prev.at)) return;
-    if (!isObj(ev) || ev.type !== 'rate_limit_event') return;
-    const info = ev.rate_limit_info;
-    if (!isObj(info)) return;
-
-    const toLimit = (kind: 'session' | 'weekly', raw: Record<string, unknown>): UsageLimit | null => {
-      const percent = utilizationToPercent(raw.utilization);
-      if (percent === null) return null;
-      const status = raw.status;
-      const reported = status === 'rejected' ? 'critical' : status === 'allowed_warning' ? 'warning' : null;
-      return { kind, percent, severity: quotaSeverity(percent, reported), resetsAt: toEpochMs(raw.resetsAt ?? raw.resets_at) };
-    };
-
-    const incoming: UsageLimit[] = [];
-    const unified = info.unifiedWindows;
-    if (isObj(unified)) {
-      const map: ReadonlyArray<readonly [string, 'session' | 'weekly']> = [
-        ['five_hour', 'session'],
-        ['seven_day', 'weekly'],
-      ];
-      for (const [key, kind] of map) {
-        const w = unified[key];
-        if (!isObj(w)) continue;
-        const lim = toLimit(kind, w);
-        if (lim) incoming.push(lim);
-      }
-    }
-
-    if (!incoming.length) {
-      const rawType = info.rateLimitType ?? info.rate_limit_type;
-      const kind = rawType === 'five_hour' ? 'session' : rawType === 'seven_day' ? 'weekly' : null;
-      if (kind) {
-        const lim = toLimit(kind, info);
-        if (lim) incoming.push(lim);
-      }
-    }
-
-    if (!incoming.length) return;
-
-    let limits: UsageLimit[];
-    if (prev) {
-      limits = [...prev.limits];
-      for (const lim of incoming) {
-        const idx = limits.findIndex((x) => x.kind === lim.kind);
-        if (idx >= 0) {
-          const existing = limits[idx]!;
-          limits[idx] = lim.kind === 'weekly' && existing.shares !== undefined
-            ? { ...lim, shares: existing.shares }
-            : lim;
-        } else {
-          limits.push(lim);
-        }
-      }
-    } else {
-      limits = incoming;
-    }
-
-    this.cached = { at, ttl: TTL_OK, value: { limits, at } };
+    const value = mergeClaudeEvent(this.cached?.value, ev, at);
+    if (value) this.cached = { at, ttl: TTL_OK, value };
   }
 
   /** 轮末补全按模型每周额度：距上次真正的 get_usage 不足 minGapMs 时直接返回缓存 */

@@ -180,7 +180,7 @@ describe('沙箱客户端流式 HTTP 与进程转发', () => {
     try {
       const fetch = sandboxFetch(noHandlers.client);
       await expect(fetch(base + '/echo')).rejects.toMatchObject({ code: 'EGRESS_BLOCKED' });
-      const spawn = sandboxSpawn(noHandlers.client);
+      const spawn = sandboxSpawn(noHandlers.client, { acquire: async () => ({ release() {} }) });
       await expect(spawn(process.execPath, ['-e', ''])).rejects.toMatchObject({ code: 'EGRESS_BLOCKED' });
     } finally { noHandlers.close(); }
   });
@@ -189,7 +189,7 @@ describe('沙箱客户端流式 HTTP 与进程转发', () => {
     const dir = await tempDir('cosyee-spawn-');
     const pair = await openPair();
     try {
-      const spawn = sandboxSpawn(clientLink(pair));
+      const spawn = sandboxSpawn(clientLink(pair), { acquire: async () => ({ release() {} }) });
       const script = `
         process.stdin.on('data', c => {
           process.stdout.write('out:' + c.toString());
@@ -223,7 +223,7 @@ describe('沙箱客户端流式 HTTP 与进程转发', () => {
   it('缺少处理器映射 EGRESS_BLOCKED；已取消的启动报 CANCELLED', async () => {
     const pair = await openPair();
     try {
-      const spawn = sandboxSpawn(clientLink(pair));
+      const spawn = sandboxSpawn(clientLink(pair), { acquire: async () => ({ release() {} }) });
       const ctrl = new AbortController();
       ctrl.abort();
       await expect(spawn(process.execPath, ['-e', ''], { signal: ctrl.signal }))
@@ -234,7 +234,7 @@ describe('沙箱客户端流式 HTTP 与进程转发', () => {
   it('极快退出也触发 child exit/close 事件，stop 可等待退出', async () => {
     const pair = await openPair();
     try {
-      const spawn = sandboxSpawn(clientLink(pair));
+      const spawn = sandboxSpawn(clientLink(pair), { acquire: async () => ({ release() {} }) });
       const fast = await spawn(process.execPath, ['-e', 'process.exit(7)']);
       const exitedEvent = new Promise<unknown[]>(resolve => fast.child.once('exit', (...args) => resolve(args)));
       const closedEvent = new Promise<unknown[]>(resolve => fast.child.once('close', (...args) => resolve(args)));
@@ -254,7 +254,7 @@ describe('沙箱客户端流式 HTTP 与进程转发', () => {
   it('极快退出的进程仍完整转发 stdout，不因事件竞态丢失', async () => {
     const pair = await openPair();
     try {
-      const spawn = sandboxSpawn(clientLink(pair));
+      const spawn = sandboxSpawn(clientLink(pair), { acquire: async () => ({ release() {} }) });
       for (let i = 0; i < 12; i++) {
         const child = await spawn(process.execPath, ['-e', `process.stdout.write('fast-${i}')`]);
         child.child.stdin!.end();
@@ -272,7 +272,7 @@ describe('沙箱客户端流式 HTTP 与进程转发', () => {
         await new Promise(resolve => setTimeout(resolve, 60));
         return original(name, meta);
       };
-      const spawn = sandboxSpawn(clientLink(pair));
+      const spawn = sandboxSpawn(clientLink(pair), { acquire: async () => ({ release() {} }) });
       const child = await spawn(process.execPath, ['-e', `process.stdout.write('delayed-fast')`]);
       child.child.stdin!.end();
       const [stdout, exit] = await Promise.all([readAll(child.child.stdout as Readable), child.exited]);
@@ -283,7 +283,7 @@ describe('沙箱客户端流式 HTTP 与进程转发', () => {
   it('链路关闭时尚未退出的进程收到 TRANSPORT_LOST 式结果，之后清理', async () => {
     const pair = await openPair();
     try {
-      const spawn = sandboxSpawn(clientLink(pair));
+      const spawn = sandboxSpawn(clientLink(pair), { acquire: async () => ({ release() {} }) });
       const child = await spawn(process.execPath, ['-e', 'setTimeout(() => process.exit(0), 80)']);
       const event = new Promise<unknown[]>(resolve => child.child.once('exit', (...args) => resolve(args)));
       pair.close();
@@ -298,7 +298,7 @@ describe('沙箱客户端流式 HTTP 与进程转发', () => {
     try {
       const driver = { type: 'fake' } as never;
       const connect = async () => ({ driver });
-      const client = await withSandboxIO(connect)(clientLink(pair), {} as never, {} as never, {} as never);
+      const client = await withSandboxIO(connect, { acquire: async () => ({ release() {} }) })(clientLink(pair), {} as never, {} as never, {} as never);
       expect(client.driver).toBe(driver);
       expect(typeof client.fetch).toBe('function');
       expect(typeof client.spawn).toBe('function');

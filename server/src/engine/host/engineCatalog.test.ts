@@ -76,6 +76,7 @@ it('账号绑定隔离环境时不套用本机安装状态，也不启动隔离�
   const info = vi.fn(() => ({ mode: 'proxy', state: 'ok' } as { mode: 'proxy'; state: 'ok' | 'fault' | 'idle'; reason?: string }));
   const { runtime } = await setup(state, { machine: 'local', gate,
     bindings: { namespaceOf: () => 'private', info, onChange: () => () => {} },
+    route: { routeOf: () => ({ place: 'vm', via: 'node', nodeId: 'private' }), onChange: () => () => {} },
     sandbox: { host: { open }, network: { ensure } } } as unknown as LocalDualOptions['routing']);
   try {
     for (const value of ['ok', 'idle'] as const) {

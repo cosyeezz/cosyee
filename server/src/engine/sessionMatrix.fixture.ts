@@ -526,6 +526,7 @@ export async function createMatrixHarness(waitForEnv = false) {
     database: ':memory:',
     workRoot: workDir,
     resources,
+    route: { routeOf: () => ({ place: 'host' }), onChange: () => () => {} },
     bindings: {
       namespaceOf: () => null,
       info: () => ({ mode: 'direct', state: 'ok' }),

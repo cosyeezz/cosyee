@@ -1,5 +1,5 @@
 // 统一额度窗口类型、唯一严重度阈值与窗口分类/筛选纯函数（前后端共用）。
-import type { AccountFamily, UsageSeverity } from './protocol.ts';
+import type { AccountFamily, CodeBuddyCredits, DshQuota, KiroBalance, UsageSeverity } from './protocol.ts';
 
 /** 唯一额度严重度阈值：已用达到 75% 黄（warning），达到 90% 红（critical） */
 export const QUOTA_WARNING_PERCENT = 75;
@@ -11,8 +11,8 @@ export const QUOTA_CRITICAL_PERCENT = 90;
  */
 export function quotaSeverity(usedPercent: number | null | undefined, reported?: unknown): UsageSeverity {
   const used = typeof usedPercent === 'number' && Number.isFinite(usedPercent) ? usedPercent : 0;
-  if (reported === 'critical' || used >= QUOTA_CRITICAL_PERCENT) return 'critical';
-  if (reported === 'warning' || used >= QUOTA_WARNING_PERCENT) return 'warning';
+  if (reported === 'critical' || reported === 'rejected' || used >= QUOTA_CRITICAL_PERCENT) return 'critical';
+  if (reported === 'warning' || reported === 'allowed_warning' || used >= QUOTA_WARNING_PERCENT) return 'warning';
   return 'normal';
 }
 
@@ -23,6 +23,15 @@ export function quotaRemainTone(remainPercent: number | null | undefined): Quota
   if (typeof remainPercent !== 'number' || !Number.isFinite(remainPercent)) return 'ok';
   const sev = quotaSeverity(100 - remainPercent);
   return sev === 'critical' ? 'danger' : sev === 'warning' ? 'warn' : 'ok';
+}
+
+export function worstQuotaSeverity(windows: readonly { severity?: UsageSeverity }[]): UsageSeverity {
+  let worst: UsageSeverity = 'normal';
+  for (const w of windows) {
+    if (w.severity === 'critical') return 'critical';
+    if (w.severity === 'warning') worst = 'warning';
+  }
+  return worst;
 }
 
 export function clampQuotaPercent(n: number): number {
@@ -54,6 +63,8 @@ export interface UnifiedQuotaWindow {
   sampledAt: number | null;
   /** 严重度（统一由 quotaSeverity 计算；余额告急为 critical） */
   severity: UsageSeverity;
+  /** 明确拒绝与达到红色阈值是不同的状态。 */
+  rejected: boolean;
   /** 不可用原因（可用窗口为 null）；expired 表示已到重置时间、数字待确认，由使用方决定隐藏还是提示 */
   unavailableReason: QuotaUnavailableReason | null;
   /** 可选分组（Antigravity 模型组、Codex 多限额组） */
@@ -73,7 +84,13 @@ export interface UnifiedQuotaWindow {
 
 export type UnifiedQuotaFamily = AccountFamily | 'kiro';
 
+export type QuotaDetail =
+  | { kind: 'kiro'; balance: KiroBalance }
+  | { kind: 'codebuddy'; credits: CodeBuddyCredits }
+  | { kind: 'dsh'; balance: DshQuota };
+
 export interface UnifiedQuotaSnapshot {
+  detail?: QuotaDetail;
   family: UnifiedQuotaFamily;
   windows: UnifiedQuotaWindow[];
   /** 采样时间（Unix 毫秒）；无有效样本为 null */

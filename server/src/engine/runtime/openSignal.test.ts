@@ -75,6 +75,7 @@ describe('openSignal 上下文切断', () => {
             host as never,
             ref,
             { kind: 'npm', package: 't', version: '1', bin: 't' },
+            { acquire: async () => ({ release() {} }) },
           );
         }
         return origPlacementDriver(ref);

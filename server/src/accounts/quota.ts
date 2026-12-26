@@ -2,6 +2,7 @@
 // 名称、数字、顺序与管理面板现有窗口一致；已到重置时间的窗口保留并标 expired，隐藏还是提示「重置待确认」由使用方决定。
 // 严重度统一使用 @cosyee/shared 的 quotaSeverity（75% 黄 / 90% 红）。
 import type {
+  AccountRow,
   AgyQuota,
   CodeBuddyAccountEntry,
   CodexQuota,
@@ -67,7 +68,8 @@ export function claudeQuotaToUnified(info: UsageInfo | null | undefined, now = D
       usedPercent,
       resetsAt,
       sampledAt,
-      severity: quotaSeverity(usedPercent, l.severity),
+      rejected: l.rejected === true,
+      severity: quotaSeverity(usedPercent, l.rejected ? 'rejected' : l.severity),
       unavailableReason: expiredReason(resetsAt, now),
       ...(l.kind === 'session' ? { windowMs: QUOTA_FIVE_HOURS_MS } : l.kind === 'weekly' ? { windowMs: QUOTA_WEEK_MS } : {}),
       ...(l.kind === 'scoped' && l.allowance !== undefined ? { allowance: l.allowance } : {}),
@@ -96,7 +98,7 @@ export function kiroQuotaToUnified(
     return { family: 'kiro', windows: [], sampledAt: null, unavailableReason: 'no_data' };
   }
   if (!Number.isFinite(bal.used) || bal.used < 0 || !Number.isFinite(bal.limit) || bal.limit <= 0) {
-    return { family: 'kiro', windows: [], sampledAt, unavailableReason: 'invalid_limit' };
+    return { family: 'kiro', windows: [], sampledAt, detail: { kind: 'kiro', balance: bal }, unavailableReason: 'invalid_limit' };
   }
   const resetsAt = typeof bal.resetsAt === 'number' && Number.isFinite(bal.resetsAt) ? bal.resetsAt : null;
   const expired = expiredReason(resetsAt, now);
@@ -104,6 +106,7 @@ export function kiroQuotaToUnified(
   return {
     family: 'kiro',
     sampledAt,
+    detail: { kind: 'kiro', balance: bal },
     unavailableReason: expired,
     windows: [{
       key: 'kiro',
@@ -112,6 +115,7 @@ export function kiroQuotaToUnified(
       usedPercent,
       resetsAt,
       sampledAt,
+      rejected: false,
       severity: quotaSeverity(usedPercent),
       unavailableReason: expired,
       value: `${fmtNum(bal.used)} / ${fmtNum(bal.limit)}`,
@@ -128,7 +132,7 @@ export function agyQuotaToUnified(quota: AgyQuota | null | undefined, now = Date
   const windows: UnifiedQuotaWindow[] = [];
   for (const g of quota.groups) {
     for (const b of g.buckets ?? []) {
-      if (typeof b.percent !== 'number' || !Number.isFinite(b.percent)) continue;
+      if (!Number.isFinite(b.percent)) continue;
       const resetsAt = typeof b.resetsAt === 'number' && Number.isFinite(b.resetsAt) ? b.resetsAt : null;
       const cls = classifyAgyWindow(b.window);
       const usedPercent = limitPercent(b.percent);
@@ -139,6 +143,7 @@ export function agyQuotaToUnified(quota: AgyQuota | null | undefined, now = Date
         usedPercent,
         resetsAt,
         sampledAt,
+        rejected: false,
         severity: quotaSeverity(usedPercent, b.severity),
         unavailableReason: expiredReason(resetsAt, now),
         group: g.name,
@@ -180,7 +185,7 @@ export function codexQuotaToUnified(quota: CodexQuota | null | undefined, now = 
       ['secondary', g.secondary],
     ];
     for (const [slot, w] of slots) {
-      if (!w || typeof w.usedPercent !== 'number' || !Number.isFinite(w.usedPercent)) continue;
+      if (!w || !Number.isFinite(w.usedPercent)) continue;
       const resetsAt = typeof w.resetsAt === 'number' && Number.isFinite(w.resetsAt) ? w.resetsAt : null;
       const cls = classifyCodexWindow(w.windowMins, slot);
       const usedPercent = clampQuotaPercent(w.usedPercent);
@@ -191,6 +196,7 @@ export function codexQuotaToUnified(quota: CodexQuota | null | undefined, now = 
         usedPercent,
         resetsAt,
         sampledAt,
+        rejected: false,
         severity: quotaSeverity(usedPercent),
         unavailableReason: expiredReason(resetsAt, now),
         windowMs: cls.windowMs,
@@ -206,7 +212,7 @@ export function codexQuotaToUnified(quota: CodexQuota | null | undefined, now = 
   };
 }
 
-/** 5. CodeBuddy：积分 + 按模型观测额度 → 统一额度窗口（今日切片排最前；模型观测额度到点后不再可信，直接去掉） */
+/** 5. CodeBuddy：积分 + 按模型观测额度 → 统一额度窗口（今日切片排最前；模型观测额度到点保留并标 expired） */
 export function codebuddyQuotaToUnified(
   entry: Pick<CodeBuddyAccountEntry, 'credits' | 'quota'> | null | undefined,
   now = Date.now(),
@@ -232,20 +238,9 @@ export function codebuddyQuotaToUnified(
         usedPercent,
         resetsAt,
         sampledAt: creditsAt,
+        rejected: false,
         severity: quotaSeverity(usedPercent),
         unavailableReason: expiredReason(resetsAt, now),
-      });
-    } else if (c && c.total && c.total > 0) {
-      const usedPercent = clampQuotaPercent(((c.used ?? 0) / c.total) * 100);
-      creditWins.push({
-        key: 'cr:total',
-        kind: 'credit',
-        label: '积分',
-        usedPercent,
-        resetsAt: null,
-        sampledAt: creditsAt,
-        severity: quotaSeverity(usedPercent),
-        unavailableReason: null,
       });
     }
   } else {
@@ -262,25 +257,22 @@ export function codebuddyQuotaToUnified(
           usedPercent,
           resetsAt,
           sampledAt: creditsAt,
+          rejected: false,
           severity: quotaSeverity(usedPercent),
           unavailableReason: expiredReason(resetsAt, now),
         };
       });
       // 今日切片排最前，其余保持原序
       creditWins.push(...mapped.filter((w) => w.label === '今日'), ...mapped.filter((w) => w.label !== '今日'));
-    } else if (c && c.total && c.total > 0) {
-      const usedPercent = clampQuotaPercent(((c.used ?? 0) / c.total) * 100);
-      creditWins.push({
-        key: 'cr:total',
-        kind: 'credit',
-        label: '积分',
-        usedPercent,
-        resetsAt: null,
-        sampledAt: creditsAt,
-        severity: quotaSeverity(usedPercent),
-        unavailableReason: null,
-      });
     }
+  }
+  if (!creditWins.length && c?.total && c.total > 0) {
+    const usedPercent = clampQuotaPercent(((c.used ?? 0) / c.total) * 100);
+    creditWins.push({
+      key: 'cr:total', kind: 'credit', label: '积分', usedPercent,
+      resetsAt: null, sampledAt: creditsAt, rejected: false,
+      severity: quotaSeverity(usedPercent), unavailableReason: null,
+    });
   }
 
   const modelWins: UnifiedQuotaWindow[] = [];
@@ -296,6 +288,7 @@ export function codebuddyQuotaToUnified(
       usedPercent,
       resetsAt: q.resetAt ?? null,
       sampledAt: Number.isFinite(q.at) ? q.at : null,
+      rejected: false,
       severity: quotaSeverity(usedPercent),
       unavailableReason: expiredReason(q.resetAt, now),
     });
@@ -307,6 +300,7 @@ export function codebuddyQuotaToUnified(
     : (creditsAt ?? maxObservedAt);
   return {
     family: 'codebuddy',
+    ...(c && { detail: { kind: 'codebuddy' as const, credits: c } }),
     windows,
     sampledAt,
     unavailableReason: overallReason(windows),
@@ -338,12 +332,13 @@ export function dshQuotaToUnified(
     usedPercent: null,
     resetsAt: null,
     sampledAt,
+    rejected: false,
     severity: low ? 'critical' : 'normal',
     unavailableReason: null,
     currency: w.currency,
     amount: w.total,
   }));
-  return { family: 'dsh', windows, sampledAt, unavailableReason: null };
+  return { family: 'dsh', windows, sampledAt, detail: { kind: 'dsh', balance: q }, unavailableReason: null };
 }
 
 /** 7. Pi：无官方额度查询接口 */
@@ -351,12 +346,34 @@ export function piQuotaToUnified(): UnifiedQuotaSnapshot {
   return { family: 'pi', windows: [], sampledAt: null, unavailableReason: 'unsupported' };
 }
 
+export function subscriptionQuota(row: Pick<Extract<AccountRow, { family: 'claude' }>, 'family' | 'quota' | 'kiro' | 'api'>, now: number) {
+  const value = row.quota.value;
+  if (row.kiro) return kiroQuotaToUnified(value?.kind === 'kiro' ? value.info : null, now,
+    { vm: row.kiro.vm, sampledAt: row.quota.fetchedAt });
+  if (!row.api) return claudeQuotaToUnified(value?.kind === row.family ? value.info : null, now);
+  return { family: row.family, windows: [], sampledAt: null, unavailableReason: 'unsupported' } as UnifiedQuotaSnapshot;
+}
+
+export function buddyQuota(entry: Pick<CodeBuddyAccountEntry, 'credits' | 'quota'>, now: number) {
+  const result = codebuddyQuotaToUnified(entry, now);
+  // 有分组无今日切片时，看板还需要总进度，详情仍只列分组。
+  const credits = entry.credits;
+  if (credits?.total && !result.windows.some(w => w.kind === 'credit' && (w.key === 'cr:total' || w.label === '今日'))) {
+    const total = codebuddyQuotaToUnified({ credits }, now, { mode: 'brief' }).windows[0];
+    if (total) {
+      result.windows.push(total);
+      result.unavailableReason = null;
+    }
+  }
+  return result;
+}
+
 /** 将统一快照转为 UsageInfo（供 /api/accounts/quota 使用）；到点的窗口由调用方用 dropExpiredWindows 去掉 */
 export function unifiedToUsageInfo(snapshot: UnifiedQuotaSnapshot, at: number): UsageInfo | null {
   const limits: UsageLimit[] = [];
   for (const w of snapshot.windows) {
     if (w.usedPercent === null) continue;
-    const base = { percent: w.usedPercent, severity: w.severity, resetsAt: w.resetsAt };
+    const base = { percent: w.usedPercent, severity: w.severity, resetsAt: w.resetsAt, ...(w.rejected && { rejected: true }) };
     if (w.kind === 'session') {
       limits.push({ kind: 'session', ...base });
     } else if (w.kind === 'weekly') {

@@ -53,7 +53,7 @@ describe('runAccountTest 统一账号测试', () => {
       const res = await runAccountTest(
         {
           namespaceOf: () => null,
-          vmRunning: async () => false,
+          vmUse: { acquire: async () => ({ release() {} }) },
           factory: (accountId) => createEngineRunnerFactory({
             registry: kit.registry,
             cwd,
@@ -107,7 +107,7 @@ describe('runAccountTest 统一账号测试', () => {
     const testPromise = runAccountTest(
       {
         namespaceOf: () => null,
-        vmRunning: async () => false,
+        vmUse: { acquire: async () => ({ release() {} }) },
         factory: () => sharedFactory,
       },
       {
@@ -181,7 +181,7 @@ describe('runAccountTest 统一账号测试', () => {
     const res = await runAccountTest(
       {
         namespaceOf: () => 'ns-vm-1',
-        vmRunning: async () => true,
+        vmUse: { acquire: async () => ({ release() {} }) },
         factory: (accountId) => createEngineRunnerFactory({ registry: kit.registry, cwd, candidates: () => [accountId] }),
       },
       {
@@ -238,7 +238,7 @@ describe('runAccountTest 统一账号测试', () => {
       {
         namespaceOf: () => '',
         blockedReason: () => '该账号未绑定虚拟机网络',
-        vmRunning: async () => true,
+        vmUse: { acquire: async () => ({ release() {} }) },
         factory,
       },
       {
@@ -266,7 +266,7 @@ describe('runAccountTest 统一账号测试', () => {
     const canceled = await runAccountTest(
       {
         namespaceOf: () => null,
-        vmRunning: async () => false,
+        vmUse: { acquire: async () => ({ release() {} }) },
         factory: (accountId) => createEngineRunnerFactory({ registry: kit.registry, cwd, candidates: () => [accountId] }),
       },
       {
@@ -286,7 +286,7 @@ describe('runAccountTest 统一账号测试', () => {
     const timedOut = await runAccountTest(
       {
         namespaceOf: () => null,
-        vmRunning: async () => false,
+        vmUse: { acquire: async () => ({ release() {} }) },
         factory: (accountId) => createEngineRunnerFactory({ registry: kit.registry, cwd, candidates: () => [accountId] }),
       },
       {
@@ -366,7 +366,7 @@ describe('ClaudeSession api_retry 处理（仅限 oneshot）', () => {
     const res = await runAccountTest(
       {
         namespaceOf: () => null,
-        vmRunning: async () => false,
+        vmUse: { acquire: async () => ({ release() {} }) },
         factory: (accountId) => createEngineRunnerFactory({ registry: kit.registry, cwd, candidates: () => [accountId] }),
       },
       {

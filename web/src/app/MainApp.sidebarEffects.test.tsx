@@ -6,6 +6,7 @@ import type { AccountRow, AccountSnapshot, ServerMsg, SessionActivity, SessionSu
 import { api, socket } from '../core/api';
 import { accountStore } from '../core/accounts';
 import { hasOpenLayer } from '../ui/sidebar/useDismiss';
+import { mockQuota } from '../dev/accountSnapshotMock';
 import * as meter from '../ui/usage/UsageMeter';
 import { clearActivitySummary, peekActivitySummary } from '../core/activitySummary';
 import { MainApp, useSessionActivitySync, useSessionCostsAndUsage } from './MainApp';
@@ -73,6 +74,7 @@ describe('主会话轮末额度', () => {
   const info = (percent: number): UsageInfo => ({ at, limits: [{ kind: 'session', severity: 'normal', percent, resetsAt }] });
   const common = {
     id: 'default', label: '', plan: null, active: true, isDefault: true, disabled: false, delegateDefault: false,
+    unifiedQuota: { family: 'claude' as const, windows: [], sampledAt: null, unavailableReason: 'no_data' as const },
     showInQuota: true, maxRuns: 12, displayGroupId: null,
     login: { status: 'loggedIn' as const, checkedAt: at, expiresAt: null, lastLoginAt: at },
   };
@@ -81,6 +83,9 @@ describe('主会话轮末额度', () => {
     ...common, family: 'claude', name: '订阅',
     quota: { status, checkedAt: at, fetchedAt: at, value: { kind: 'claude', info: info(percent) } },
   });
+  const allDue: AccountRow = { ...claude(), quota: { status: 'resetPending', checkedAt: at, fetchedAt: at, value: { kind: 'claude', info: {
+    at, limits: [{ ...info(96).limits[0], resetsAt: now }],
+  } } } };
   const codex = { ...common, family: 'codex', authMode: 'chatgpt', quota: empty } satisfies AccountRow;
   const session: SessionSummary = { id: 's1', cwd: '/mock', title: '模拟会话', lastActiveAt: at, dot: null, pinned: null };
   const listeners = new Set<(msg: ServerMsg) => void>();
@@ -92,7 +97,7 @@ describe('主会话轮末额度', () => {
   const ring = () => host.querySelector<HTMLButtonElement>('.cz-usage__btn');
   const update = (row: AccountRow) => {
     const baseRevision = accountStore.getSnapshot()!.revision;
-    return emit({ t: 'accounts.delta', delta: { baseRevision, revision: baseRevision + 1, upserts: [row], removals: [] } });
+    return emit({ t: 'accounts.delta', delta: { baseRevision, revision: baseRevision + 1, upserts: [{ ...row, unifiedQuota: mockQuota(row) }], removals: [] } });
   };
   async function mount(rows: AccountRow[], overrides: Partial<SessionSummary> | null = {}) {
     vi.setSystemTime(now);
@@ -105,7 +110,7 @@ describe('主会话轮末额度', () => {
     vi.spyOn(socket, 'on').mockImplementation(fn => { listeners.add(fn); return () => { listeners.delete(fn); }; });
     const state = { installed: true, duplicates: 0, login: null };
     const snapshot: AccountSnapshot = {
-      revision: 1, rows, removed: [], apiGroups: {}, displayGroups: [], delegateDefaults: {},
+      revision: 1, rows: rows.map(row => ({ ...row, unifiedQuota: row.unifiedQuota.windows.length ? row.unifiedQuota : mockQuota(row) })), removed: [], apiGroups: {}, displayGroups: [], delegateDefaults: {},
       families: { claude: state, agy: state, codex: state, dsh: state, pi: state,
         codebuddy: { ...state, localImport: { available: false, nickname: null, added: false } } },
     };
@@ -164,12 +169,44 @@ describe('主会话轮末额度', () => {
     expect(usage.mock.calls).toEqual([[false, 's1', 'default', 'turn', 'claude']]);
     expect(ring()?.title).toContain('43%');
     await update(claude(51));
-    await emit({ t: 'accounts.delta', delta: { baseRevision: 1, revision: 2, upserts: [claude(97)], removals: [] } });
+    await emit({ t: 'accounts.delta', delta: { baseRevision: 1, revision: 2, upserts: [{ ...claude(97), unifiedQuota: mockQuota(claude(97)) }], removals: [] } });
     expect(ring()?.title).toContain('51%');
     await act(async () => finish({ ...info(99), at: now - 16 * 60_000 }));
     expect(ring()?.title).toContain('51%');
     expect(ring()?.getAttribute('aria-expanded')).toBe('true');
     expect(usage).toHaveBeenCalledTimes(1);
+  });
+
+  it.each(['claude', 'codex', 'agy'] as const)('%s 圆环数字和严重度独立，统一窗口重置后无新帧也重算', async family => {
+    const row: AccountRow = family === 'claude' ? claude() : family === 'codex'
+      ? { ...codex, quota: { status: 'ok', checkedAt: at, fetchedAt: at, value: { fetchedAt: at, groups: [] } } }
+      : { ...common, family, quota: { status: 'ok', checkedAt: at, fetchedAt: at, value: { at, groups: [] } } };
+    row.unifiedQuota = { family, sampledAt: at, unavailableReason: null, windows: [
+      { key: 'session', label: '5h', kind: 'session', usedPercent: 42, severity: 'critical', rejected: true, resetsAt: now + 3000, sampledAt: at, unavailableReason: null },
+      { key: 'weekly', label: '本周', kind: 'weekly', usedPercent: 80, severity: 'normal', rejected: false, resetsAt: now + 5000, sampledAt: at, unavailableReason: null },
+    ] };
+    await mount(family === 'claude' ? [row] : [claude(), row], { engine: family, account: 'default' });
+    expect(ring()?.title).toContain('80%');
+    expect(ring()?.className).toContain('is-critical');
+    await act(async () => ring()!.click());
+    expect(host.querySelectorAll('.cz-usage__row.is-normal')).toHaveLength(1);
+    await tick(3000);
+    expect(ring()?.className).toContain('is-normal');
+    expect(host.querySelectorAll('.cz-usage__row')).toHaveLength(1);
+    await tick(2000);
+    expect(ring()).toBeNull();
+  });
+
+  it('一个窗口到点后重新收到 resetPending 快照，圆环保留没到点的窗口', async () => {
+    const due = { ...claude(42, 'resetPending'), unifiedQuota: { family: 'claude' as const, sampledAt: at, unavailableReason: null, windows: [
+      { key: 'session', label: '5h', kind: 'session' as const, usedPercent: 42, severity: 'critical' as const, rejected: true, resetsAt: now - 1, sampledAt: at, unavailableReason: null },
+      { key: 'weekly', label: '本周', kind: 'weekly' as const, usedPercent: 60, severity: 'normal' as const, rejected: false, resetsAt: now + 60_000, sampledAt: at, unavailableReason: null },
+    ] } };
+    await mount([claude()]);
+    expect(ring()?.title).toContain('32%');
+    await emit({ t: 'accounts.delta', delta: { baseRevision: 1, revision: 2, upserts: [due], removals: [] } });
+    expect(ring()?.title).toContain('60%');
+    expect(ring()?.className).toContain('is-normal');
   });
 
   it('Codex ChatGPT 无样本也通知，只有新快照能点亮圆环；旧接口取空、拒绝和过期窗口都不影响展示', async () => {
@@ -208,7 +245,7 @@ describe('主会话轮末额度', () => {
     await tick(1500);
     await act(async () => ring()!.click());
     const target = props().usageTarget;
-    const invalid: AccountRow[] = [claude(96, 'failed'), claude(96, 'expired'), claude(96, 'resetPending'),
+    const invalid: AccountRow[] = [claude(96, 'failed'), claude(96, 'expired'), allDue,
       { ...claude(), quota: { ...empty, status: 'unknown' } },
       { ...claude(), quota: { status: 'ok', fetchedAt: now - 16 * 60_000, checkedAt: now, value: { kind: 'claude', info: info(94) } } },
       { ...claude(), quota: { status: 'ok', fetchedAt: now, checkedAt: now, value: { kind: 'claude', info: {
@@ -231,7 +268,7 @@ describe('主会话轮末额度', () => {
     expect(ring()?.getAttribute('aria-expanded')).toBe('false');
   });
 
-  it('Agy 保留原生采集时间、组名和窗口，点击和轮末均只读快照，重置到点不再显示', async () => {
+  it('Agy 保留原生采集时间、组名和窗口，点击和轮末均只读快照，到点的窗口撤下、其余保留', async () => {
     const agy: AccountRow = { ...common, family: 'agy', quota: { status: 'ok', fetchedAt: at + 1, checkedAt: now, value: {
       at, groups: [{ name: '模拟组', buckets: [
         { window: '5h', percent: 63, severity: 'normal', resetsAt: now + 3000 },
@@ -250,7 +287,8 @@ describe('主会话轮末额度', () => {
     await status('idle');
     expect(ring()?.title).toContain('63%');
     await tick(1500);
-    expect(ring()).toBeNull();
+    expect(ring()?.title).toContain(' 0%');
+    expect(host.querySelectorAll('.cz-usage__row')).toHaveLength(1);
     expect(usage).not.toHaveBeenCalled();
   });
 
@@ -382,7 +420,7 @@ describe('主会话轮末额度', () => {
     const { usage, props } = await mount([claude()]);
     await tick(1500);
     const target = props().usageTarget;
-    const invalid: AccountRow[] = [claude(96, 'failed'), claude(96, 'expired'), claude(96, 'resetPending'),
+    const invalid: AccountRow[] = [claude(96, 'failed'), claude(96, 'expired'), allDue,
       { ...claude(), quota: { ...empty, status: 'unknown' } },
       { ...claude(), quota: { status: 'ok', checkedAt: now, fetchedAt: at, value: { kind: 'claude', info: { at, limits: [] } } } },
     ];

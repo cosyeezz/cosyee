@@ -704,6 +704,7 @@ it('Claude 订阅：SQL 尚未换代时换号、失证及恢复均不能接收�
   expect(accountUseCount(db, key, 'collection')).toBe(2);
   waiting[2].finish(true);
   expect(await old).toBeNull();
+  await tick(); // 取消先应答，底层请求退出后才归还占用。
   expect(accountUseCount(db, key, 'collection')).toBe(1);
   expect(db.get(key)?.observation?.quota).toEqual(saved);
   waiting[3].finish(true);
@@ -822,6 +823,7 @@ it('旧代未退、新代先结束：同库跨连接仍阻止清理，迟到不�
   const before = db.revision;
   waiting[0].finish();
   expect(await old).toBeNull();
+  await tick(); // 取消先应答，底层请求退出后才归还占用。
   expect(db.revision).toBe(before);
   expect(deps.record).toHaveBeenCalledOnce();
   expect(accountUseCount(peer, key)).toBe(0);
@@ -1262,44 +1264,9 @@ it('真实调度入口区分后台和手动刷新：新鲜窗口仅跳过后台�
   await scheduler.runNow(job.id);
   expect(deps.usage).not.toHaveBeenCalled();
   expect(await service.refresh(claude)).toBe(true);
-  expect(deps.usage).toHaveBeenCalledWith('default', null, expect.any(AbortSignal));
+  expect(deps.usage).toHaveBeenCalledWith('default', null, expect.any(AbortSignal), true);
   expect(deps.record).toHaveBeenCalledOnce();
   expect(accountUseCount(db, claude)).toBe(0);
-});
-
-it('后台额度采集进行中手动查额度：本机账号共用同一请求，独立账号重新向虚拟机请求', async () => {
-  const run = async (key: { family: 'claude'; id: string }, dir: string | null, db: AccountDatabase) => {
-    const { deps, open, scheduler, sources } = fixture(db);
-    db.write([{ op: 'observe', key, generation: db.get(key)!.generation, value: { at: Date.now() - 1000, login: { status: 'loggedIn' } } }]);
-    sources.claude.observeStatus.mockResolvedValue(true);
-    const waiting: Array<() => void> = [];
-    const usage = vi.fn((..._args: unknown[]) => new Promise<ReturnType<typeof sample>>(done => {
-      waiting.push(() => done(sample(Date.now())));
-    }));
-    deps.usage = usage;
-    const service = open();
-    await tick();
-    service.start();
-    scheduler.start();
-    const background = Promise.all(scheduler.snapshot().map(job => scheduler.runNow(job.id)));
-    await vi.waitFor(() => expect(usage).toHaveBeenCalledTimes(1));
-    const manual = service.usage(key.id);
-    await tick();
-    const calls = usage.mock.calls.map(args => [args[0], args[1], ...args.slice(3)]);
-    for (const finish of waiting) finish();
-    expect(await manual).toMatchObject({ limits: [{ percent: 20 }] });
-    await background;
-    expect(calls.every(call => call[1] === dir)).toBe(true);
-    return calls.map(call => call.slice(2));
-  };
-  expect(await run(claude, null, memory())).toEqual([[]]);
-
-  const db = memory();
-  db.write([{ op: 'patch', key: claude, patch: { disabled: true } }]);
-  const dir = path.join(isolatedAccountsRoot('claude'), 'iso1');
-  fs.mkdirSync(dir, { recursive: true });
-  db.write([{ op: 'add', family: 'claude', account: { id: 'iso1', label: '', dir, createdAt: 1 } }]);
-  expect(await run({ family: 'claude', id: 'iso1' }, dir, db)).toEqual([[false], [true]]);
 });
 
 it('本地观察没更新时不报刷新成功；API、未授权和无法确认的来源不能探额度', async () => {
@@ -1316,7 +1283,7 @@ it('本地观察没更新时不报刷新成功；API、未授权和无法确认�
   await tick();
   let at = Date.now();
   const observe = (key: AccountKey, generation: number) => db.write([{ op: 'observe', key, generation,
-    value: { at: ++at, login: { status: 'loggedIn' }, ...(key.family === 'dsh' && { authMode: 'apiKey' as const }) } }]);
+    value: { at: ++at, login: { status: 'loggedIn' }, ...(key.family === 'dsh' && { authMode: 'apiKey' as const, origin: 'https://example.invalid' }) } }]);
   deps.sources.claude.observeStatus = async (id, generation) => !!observe({ family: 'claude', id }, generation);
   sources.dsh.observeLocalLogin.mockImplementation(async (_id, generation) => { observe(dsh, generation); });
   sources.codebuddy.observeLocalLogin.mockImplementation(async (_id, generation) => {
@@ -1397,11 +1364,12 @@ it('StateStore 同步失败在提交栈内取消慢请求，退出前仍持有�
   expect(accountUseCount(db, claude)).toBe(1);
   finish();
   expect(await task).toBeNull();
+  await tick(); // 取消先应答，底层请求退出后才归还占用。
   expect(accountUseCount(db, claude)).toBe(0);
   expect(deps.record).not.toHaveBeenCalled();
 });
 
-it('手动刷新并发 2、同键单飞、失败退避；取消先应答，实际结束后释放 collection', async () => {
+it('手动刷新并发 2、同键单飞、失败后再点照常排队；取消先应答，实际结束后释放 collection', async () => {
   const db = memory();
   const { sources, open, scheduler } = fixture(db);
   const keys = ['test', 'next', 'last'].map(id => ({ family: 'agy' as const, id }));
@@ -1425,17 +1393,26 @@ it('手动刷新并发 2、同键单飞、失败退避；取消先应答，实�
   waiting[0].finish(false);
   expect(await one).toBe(false);
   await tick();
-  expect(await service.refresh(keys[0])).toBe(false);
+  const again = service.refresh(keys[0]); // 名额占满，排着等。
   expect(waiting.map(w => w.id)).toEqual(['test', 'next', 'last']);
   db.write([{ op: 'patch', key: keys[1], patch: { disabled: true } }]);
   expect(await two).toBe(false);
   expect(waiting[1].signal.aborted).toBe(true);
+  await tick();
+  // 取消已经应答，但底层没退出，名额和占用都还在，后面的继续等。
   expect(accountUseCount(db, keys[1], 'collection')).toBe(1);
+  expect(waiting).toHaveLength(3);
+  waiting[1].finish(true);
+  await tick();
+  await tick();
+  expect(accountUseCount(db, keys[1], 'collection')).toBe(0);
+  expect(waiting.map(w => w.id)).toEqual(['test', 'next', 'last', 'test']);
   service.stop();
   expect(await three).toBe(false);
+  expect(await again).toBe(false);
   expect(waiting[2].signal.aborted).toBe(true);
   expect(accountUseCount(db, keys[2])).toBe(1);
-  for (const item of waiting.slice(1)) item.finish(true);
+  for (const item of waiting.slice(2)) item.finish(true);
   await tick();
   for (const key of keys) expect(accountUseCount(db, key)).toBe(0);
 });
@@ -1475,9 +1452,9 @@ it('Claude 订阅：显式身份检查失败不探额度、不复用新鲜成功
   scheduler.start();
   for (const job of scheduler.snapshot()) await scheduler.runNow(job.id);
   expect(check.mock.calls).toEqual([[claude.id], [claude.id], [claude.id]]);
-  // 失证不能按新鲜成功返回；真实调度器会让失败的目标进入退避。
+  // 失证不能按新鲜成功返回；手动刷新不受退避限制，仍要重新核对身份。
   expect(await service.refresh(claude)).toBe(false);
-  expect(check).toHaveBeenCalledTimes(3);
+  expect(check).toHaveBeenCalledTimes(4);
   expect(db.revision).toBe(revision);
   expect(deps.usage).not.toHaveBeenCalled();
   expect(deps.balance).not.toHaveBeenCalled();

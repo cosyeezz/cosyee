@@ -10,6 +10,8 @@ import { directory } from './account-migration.js';
 import { mergeObservation, observationView, type AccountObservation } from './account-observation.js';
 import { kiroProjection, subagentLabel, subagentOption, type KiroProjection, type KiroRuntime } from './subagent-accounts.js';
 
+import { agyQuotaToUnified, buddyQuota, codexQuotaToUnified, dshQuotaToUnified, piQuotaToUnified, subscriptionQuota } from './quota.js';
+
 interface Options {
   now?: () => number;
   families?: () => Partial<AccountFamilyStates>;
@@ -147,7 +149,8 @@ function quotaState<T>(source: AccountQuota<T>, value: T | null): AccountQuota<T
   const fetchedAt = natural(source?.fetchedAt);
   if (value !== null && fetchedAt !== undefined) {
     const status = choice(source.status, 'ok', 'expired', 'resetPending', 'failed') ?? 'failed';
-    return { status, checkedAt, fetchedAt, value };
+    return { status, checkedAt, fetchedAt, value,
+      ...(source.fullAt !== undefined && { fullAt: natural(source.fullAt) ?? null }) };
   }
   const status = choice(source?.status, 'unavailable', 'failed', 'unknown') ?? 'unknown';
   return { status, checkedAt, fetchedAt: null, value: null };
@@ -546,32 +549,39 @@ export class AccountSnapshotIndex {
     type Quota<F extends AccountFamily> = Extract<AccountRow, { family: F }>['quota'];
     switch (family) {
       case 'agy':
-        return { ...common, family, email, quota: o.quota as Quota<'agy'>, ...probe };
-      case 'codex':
+        return { ...common, family, email, quota: o.quota as Quota<'agy'>, ...probe,
+          unifiedQuota: agyQuotaToUnified((o.quota as Quota<'agy'>).value, now) };
+      case 'codex': {
+        const quota = displayQuota(family, o) as Quota<'codex'>;
         return {
-          ...common, family, email, quota: displayQuota(family, o) as Quota<'codex'>, planType: o.planType ?? null,
+          ...common, family, email, quota, planType: o.planType ?? null,
+          unifiedQuota: o.authMode === 'apiKey' ? { family, windows: [], sampledAt: null, unavailableReason: 'unsupported' }
+            : codexQuotaToUnified(quota.value, now),
           authMode: o.authMode === 'account' ? null : o.authMode ?? null, ...probe,
         };
+      }
       case 'dsh':
         return {
           ...common, family, email, quota: o.quota as Quota<'dsh'>, origin: o.origin ?? null,
+          unifiedQuota: dshQuotaToUnified({ quota: (o.quota as Quota<'dsh'>).value, baseUrl: o.origin }),
           authMode: o.authMode === 'chatgpt' ? null : o.authMode ?? null,
         };
       case 'pi':
         return {
-          ...common, family, email, quota: o.quota as Quota<'pi'>, provider: a.provider!,
+          ...common, family, email, quota: o.quota as Quota<'pi'>, unifiedQuota: piQuotaToUnified(), provider: a.provider!,
           providerName: o.name ?? a.provider!, authType: a.authType!,
         };
       case 'codebuddy':
         return {
           ...common, family, nickname: o.nickname ?? null, source: a.source ?? null,
           quota: o.quota as Quota<'codebuddy'>, credits: o.credits!,
+          unifiedQuota: buddyQuota({ quota: (o.quota as Quota<'codebuddy'>).value ?? undefined, credits: o.credits?.value ?? undefined }, now),
         };
       case 'claude': {
-        const row: Extract<AccountRow, { family: 'claude' }> = {
+        const row: Omit<Extract<AccountRow, { family: 'claude' }>, 'unifiedQuota'> = {
           ...common, family, name: o.name ?? null, quota: o.quota as Quota<'claude'>,
         };
-        if (!api) return { ...row, ...probe };
+        if (!api) return { ...row, ...probe, unifiedQuota: subscriptionQuota(row, now) };
         const tag = tagOf(api);
         if (tag) row.apiTag = tag;
         const custom = !!(api.modelsCustom && api.models);
@@ -606,7 +616,7 @@ export class AccountSnapshotIndex {
             if (accountId) row.codebuddy = { accountId, loggedIn: row.login.status === 'loggedIn' };
           }
         }
-        return row;
+        return { ...row, unifiedQuota: subscriptionQuota(row, now) };
       }
     }
   }
@@ -657,6 +667,7 @@ export class AccountSnapshotIndex {
     if (sameFields) return;
     const { kirocli, kirocliReason, lastCredential, ...base } = old.kiro;
     const row = { ...old, kiro: { ...base, ...next.fields } };
+    row.unifiedQuota = subscriptionQuota(row, now);
     this.rows.set(key, row);
     delta.upserts.push(row);
   }
@@ -665,8 +676,15 @@ export class AccountSnapshotIndex {
     const o = observationView(row.family, this.records.get(keyOf(row))!.observation, now);
     const running = natural(this.options.running?.(keyOnly(row)));
     const quota = displayQuota(row.family, o);
-    if (quota === row.quota && running === row.running && (row.family !== 'codebuddy' || o.credits === row.credits)) return row;
+    const expired = row.unifiedQuota.windows.some(w => !w.unavailableReason && w.resetsAt !== null && w.resetsAt <= now);
+    if (!expired && quota === row.quota && running === row.running && (row.family !== 'codebuddy' || o.credits === row.credits)) return row;
     const updated = { ...row };
+    if (expired) {
+      const windows = row.unifiedQuota.windows.map(w => w.resetsAt !== null && w.resetsAt <= now
+        ? { ...w, unavailableReason: 'expired' as const } : w);
+      updated.unifiedQuota = { ...row.unifiedQuota, windows,
+        unavailableReason: windows.every(w => w.unavailableReason) ? 'expired' : null };
+    }
     updated.quota = quota;
     if (updated.family === 'codebuddy') updated.credits = o.credits!;
     if (running !== undefined) updated.running = running;

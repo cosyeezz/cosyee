@@ -102,9 +102,12 @@ it('浏览器身份进入拓扑，未绑定拒绝打开，绑定后只使用共�
 });
 
 it('同一放置实例应用绑定和撤销，不把空绑定解释成直连', async () => {
-  const placement = await openProcessPlacement(home, setting, { accounts: async () => [
-    { ref: account, label: 'A', groupLabel: 'Codex', isDefault: false, state: 'ready' },
-  ] });
+  const placement = await openProcessPlacement(home, setting, {
+    accounts: async () => [
+      { ref: account, label: 'A', groupLabel: 'Codex', isDefault: false, state: 'ready' },
+    ],
+    places: { placeOf: () => 'vm' },
+  });
   const { topology, routing } = placement;
   async function apply(version: number, changes: TopologyChange[]) {
     const { token } = await topology.preview({ version, changes });

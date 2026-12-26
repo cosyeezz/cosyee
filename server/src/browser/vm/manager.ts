@@ -1,5 +1,8 @@
 import type { BrowserTabOwner } from '@cosyee/shared';
-import { fault, vmEgress, type BrowserEgress, type BrowserProfileLookup, type SandboxHandle, type VmHost } from '../../engine/contract.js';
+import {
+  fault, vmEgress,
+  type BrowserEgress, type BrowserProfileLookup, type SandboxHandle, type VmHost, type VmUseLease, type VmUseTracker,
+} from '../../engine/contract.js';
 import {
   blocked, browserSite, prepareNetwork, removeNetwork, verifyNetwork,
   type BrowserNetwork, type BrowserSandboxHost, type BrowserSite,
@@ -14,6 +17,7 @@ interface Profile {
 export interface VmBrowserOptions {
   profiles(): readonly Profile[];
   vm: VmHost;
+  vmUse: VmUseTracker;
   network: BrowserNetwork;
   sandbox: BrowserSandboxHost;
   egress: BrowserEgress;
@@ -30,6 +34,7 @@ interface Instance {
   session?: BrowserSession;
   sandbox?: SandboxHandle;
   lease?: Awaited<ReturnType<BrowserNetwork['attachBrowser']>>;
+  vmLease?: VmUseLease;
   networkCreated: boolean;
   networkTask?: Promise<void>;
   abort: AbortController;
@@ -289,9 +294,10 @@ export class VmBrowserManager implements BrowserProfileLookup {
       await this.waitPrevious(id, instance);
       if (instance.stopped) throw blocked();
       const report = (message: string) => this.options.onProgress?.(id, message);
-      await vm.ensure({ signal: instance.abort.signal, onProgress: s => {
-        if (s.reason) report(s.progress === undefined ? s.reason : `${s.reason}（${Math.round(s.progress * 100)}%）`);
-      } });
+      instance.vmLease = await this.options.vmUse.acquire(
+        { kind: 'browser', id: 'browser:' + id },
+        { start: true, signal: instance.abort.signal },
+      );
       if (instance.stopped) throw blocked();
       const parent = await network.ensure(site.namespaceId);
       instance.networkCreated = true;
@@ -339,7 +345,7 @@ export class VmBrowserManager implements BrowserProfileLookup {
 
   private needsCleanup(instance: Instance): boolean {
     return !!instance.session || instance.off.length > 0 || !!instance.sandbox ||
-      !!instance.lease || instance.networkCreated;
+      !!instance.lease || !!instance.vmLease || instance.networkCreated;
   }
 
   private async cleanResources(instance: Instance): Promise<void> {
@@ -352,6 +358,10 @@ export class VmBrowserManager implements BrowserProfileLookup {
       instance.lease = undefined;
     }
     await this.cleanupNetwork(instance);
+    if (instance.vmLease) {
+      instance.vmLease.release();
+      instance.vmLease = undefined;
+    }
   }
 
   private cleanupOnce(instance: Instance): Promise<void> {

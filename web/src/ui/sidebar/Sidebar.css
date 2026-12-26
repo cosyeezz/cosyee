@@ -1142,6 +1142,8 @@ html.cz-browser-docked .ui-dialog__scrim { right: var(--cz-browser-w, 0px); }
 .cz-qb-row__top { display: flex; align-items: center; gap: 6px; min-width: 0; height: 20px; }
 .cz-qb-name { flex: 0 1 auto; min-width: 3em; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-weight: 500; }
 .cz-acct-menu .cz-qb-name { flex: 1 1 auto; }
+.cz-qb-row[data-tone="warn"] .cz-qb-name { color: var(--acct-warn-text, var(--warn)); }
+.cz-qb-row[data-tone="danger"] .cz-qb-name { color: var(--danger); }
 @media (max-width: 599px) {
   .cz-acct-menu .cz-qb-row { padding-left: 6px; padding-right: 6px; }
   .cz-acct-menu .cz-qb-row__top { gap: 2px; }

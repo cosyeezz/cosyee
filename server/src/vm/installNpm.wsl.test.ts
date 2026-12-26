@@ -179,6 +179,7 @@ it.runIf(target !== null)('真实 npm 安装 Codex/Pi 并在沙箱内验证版�
     await bundleHost(bundle, transport, { codex: driverFile, pi: driverFile });
     const sandboxHost = createSandboxHost({
       vm,
+      vmUse: { async acquire(_u, o) { if (o.start) await vm.ensure({ signal: o.signal }); return { release() {} }; } },
       network: {
         async ensure() { return { netns: '/run/netns/' + ns }; },
         state() { return 'ok'; },
@@ -210,7 +211,7 @@ it.runIf(target !== null)('真实 npm 安装 Codex/Pi 并在沙箱内验证版�
         site: { home: '/home/self', env: {}, unset: [], mounts: [] },
       });
       try {
-        const client = await withSandboxIO(connectSandbox)(handle.link, services, ref, spec);
+        const client = await withSandboxIO(connectSandbox, { acquire: async () => ({ release() {} }) })(handle.link, services, ref, spec);
         try {
           const probe = await client.driver.probe();
           const data = JSON.parse(probe.reason ?? '{}');

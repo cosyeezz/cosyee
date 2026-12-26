@@ -62,6 +62,7 @@ const time = Date.UTC(2026, 1, 10, 15);
 const sampleAt = time - 3600_000;
 const codex = (i: number): Extract<SourceRow, { family: 'codex' }> => ({
   family: 'codex', id: `id${i}`, label: `测试${i}`, authMode: 'chatgpt', plan: 'Plus', running: 0,
+  unifiedQuota: { family: 'codex', windows: [], sampledAt: null, unavailableReason: 'no_data' },
   active: false, isDefault: false, disabled: false, showInQuota: true, delegateDefault: false, maxRuns: 12,
   displayGroupId: null, login: { status: 'loggedIn', lastLoginAt: null, checkedAt: time, expiresAt: null },
   quota: { status: 'failed', checkedAt: time, fetchedAt: sampleAt, value: { fetchedAt: sampleAt, groups: [{

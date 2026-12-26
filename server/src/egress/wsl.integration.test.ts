@@ -99,7 +99,7 @@ mkdir -p /opt/spike
           const child = spawn('wsl.exe', [...prefix, ...args], { windowsHide: true });
           return { child, exited: new Promise(resolve => child.once('close', resolve)) };
         },
-      } as unknown as VmHost);
+      } as unknown as VmHost, { async acquire() { return { release() {} }; } });
       const ns = await driver.create();
       try {
         const gw = await driver.start(ns, proxy);

@@ -2538,6 +2538,8 @@ export type UsageSeverity = 'normal' | 'warning' | 'critical';
 
 /** 订阅额度的一项限制（来自 CLI control_request get_usage 的 rate_limits.limits） */
 export interface UsageLimit {
+  /** 上游明确拒绝，不由百分比或颜色推断。 */
+  rejected?: boolean;
   /** session=当前 5 小时会话窗口；weekly=每周总额；scoped=某个模型单独的每周额度 */
   kind: 'session' | 'weekly' | 'scoped';
   /** 0–100 */

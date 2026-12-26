@@ -1083,11 +1083,11 @@ describe('换号加载 - 公共场景', () => {
     const nativeId = h.engines.get(SID)?.nativeId;
 
     // 第一次是会话外的查询，第二次在会话命令里，把它拖过时限。
-    const query = LocalEngine.prototype.models;
+    const query = LocalEngine.prototype.modelsIfAvailable;
     let calls = 0;
     let go!: () => void;
     const gate = new Promise<void>(r => { go = r; });
-    vi.spyOn(LocalEngine.prototype, 'models').mockImplementation(async function (this: LocalEngine, ...a) {
+    vi.spyOn(LocalEngine.prototype, 'modelsIfAvailable').mockImplementation(async function (this: LocalEngine, ...a) {
       const list = await query.apply(this, a);
       if (++calls === 2) await gate;
       return list;

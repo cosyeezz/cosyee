@@ -1,6 +1,6 @@
 import type { BrowserTabOwner } from '@cosyee/shared';
 import type WebSocket from 'ws';
-import { EngineFault, type BrowserEgress, type NamespaceNetwork, type SandboxHost, type VmHost } from '../../engine/contract.js';
+import { EngineFault, type BrowserEgress, type NamespaceNetwork, type SandboxHost, type VmHost, type VmUseTracker } from '../../engine/contract.js';
 import { loginProfileAccount, loginProfileId, loginProfileName, type LoginProfileType } from '../../egress/loginProfile.js';
 import { scheduler } from '../../scheduler/index.js';
 import { HttpError } from '../../workspaces.js';
@@ -13,6 +13,7 @@ import type { BrowserSession } from './session.js';
 
 export interface VmBrowserServices {
   vm: VmHost;
+  vmUse: VmUseTracker;
   network: NamespaceNetwork;
   sandbox: SandboxHost;
   browserEgress: BrowserEgress;
@@ -69,9 +70,9 @@ export class VmBrowserEntry {
 
   constructor(private readonly local: BrowserManager, services?: VmBrowserServices, private readonly problem?: string) {
     if (!services) return;
-    const { vm, network, sandbox, browserEgress: egress } = services;
+    const { vm, vmUse, network, sandbox, browserEgress: egress } = services;
     if (!network.attachBrowser || !sandbox.openBrowser || !egress) return;
-    const manager = this.manager = new VmBrowserManager({ vm, egress,
+    const manager = this.manager = new VmBrowserManager({ vm, vmUse, egress,
       network: { ensure: network.ensure.bind(network), state: network.state.bind(network), onState: network.onState.bind(network),
         attachBrowser: network.attachBrowser.bind(network) },
       sandbox: { open: sandbox.open.bind(sandbox), openBrowser: sandbox.openBrowser.bind(sandbox) },

@@ -1,4 +1,4 @@
-import type { AccountGate, EgressBindings, GuestInstall, NamespaceNetwork, VmHost } from '../engine/contract.js';
+import type { AccountGate, EgressBindings, GuestInstall, NamespaceNetwork, RouteResolver, VmHost, VmUseTracker } from '../engine/contract.js';
 import { createLink, webSocketOverDuplex } from '../engine/transport/index.js';
 import { connectSandbox, type SandboxOptions } from '../engine/runtime/sandbox.js';
 import { createSandboxHost } from './sandbox.js';
@@ -7,27 +7,32 @@ import { withSandboxIO } from './client.js';
 interface Routing {
   machine: string;
   bindings: EgressBindings;
+  route: RouteResolver;
   network: NamespaceNetwork;
   gate: AccountGate;
 }
 
 /** Share one topology and the same account gate with the registry. No direct fallback. */
 export function vmRuntimeBridge(routing: Routing, vm: VmHost, options: {
+  vmUse: VmUseTracker;
   bundle?: string;
   guestInstall(type: string): Promise<GuestInstall>;
   report(message: string): void;
 }) {
-  const { machine, bindings, network, gate } = routing;
-  if (!machine.trim() || !bindings || !network || !gate || (options.bundle !== undefined && !options.bundle.trim())) {
+  const { machine, bindings, route, network, gate } = routing;
+  if (!machine.trim() || !bindings || !route || !network || !gate || !options.vmUse || (options.bundle !== undefined && !options.bundle.trim())) {
     throw new Error('Missing VM placement dependencies');
   }
   const host = createSandboxHost({
-    machine, network, vm, bundle: options.bundle, guestInstall: options.guestInstall, report: options.report,
+    machine, network, vm, vmUse: options.vmUse, bundle: options.bundle, guestInstall: options.guestInstall, report: options.report,
     connect: dial => createLink({
       reconnectDelayMs: 100, handshakeTimeoutMs: 15000,
       connect: async signal => webSocketOverDuplex(await dial(signal), signal),
     }),
   });
-  const sandbox: SandboxOptions = { host, network, paths: vm.paths, connect: withSandboxIO(connectSandbox) };
-  return { machine, bindings, gate, sandbox };
+  const sandbox: SandboxOptions = {
+    host, network, paths: vm.paths, vmUse: options.vmUse,
+    connect: withSandboxIO(connectSandbox, options.vmUse),
+  };
+  return { machine, bindings, route, gate, sandbox };
 }

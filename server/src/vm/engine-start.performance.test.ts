@@ -86,7 +86,7 @@ async function open(receive?: (spec: DriverStart) => void) {
   handle('driver.init', async () => {});
   handle('driver.dispose', cleanup);
   await transport.open();
-  const { driver } = await connectSandbox(client, host, ref, install);
+  const { driver } = await connectSandbox(client, host, ref, install, { acquire: async () => ({ release() {} }) });
   const call = client.call.bind(client);
   const timing = { begin: 0, pre: [] as number[] };
   client.call = function<T>(method: string, params: unknown, options?: Parameters<Link['call']>[2]) {

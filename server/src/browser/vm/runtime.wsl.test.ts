@@ -32,7 +32,8 @@ it.skipIf(!root || !name || process.env.COSYEE_ENGINE_WSL_BROWSER !== '1')('安�
   const network = new FakeNetwork();
   const egress = new FakeEgress();
   egress.set('test', 'ns');
-  const host = createSandboxHost({ vm, network, bundle, machine: 'local', report: console.log,
+  const vmUse = { async acquire(_use: unknown, opts: { start: boolean; signal?: AbortSignal }) { if (opts.start) await vm.ensure({ signal: opts.signal }); return { release() {} }; } };
+  const host = createSandboxHost({ vm, vmUse, network, bundle, machine: 'local', report: console.log,
     guestInstall: async () => { throw new Error('不启动 CLI'); },
     connect: dial => createLink({ reconnectDelayMs: 100, handshakeTimeoutMs: 15000,
       connect: async signal => webSocketOverDuplex(await dial(signal), signal) }),
@@ -59,7 +60,7 @@ server=HTTPServer(('127.0.0.1',18789), Handler); print('ready'); server.serve_fo
     return { verified: true, close: async () => { await web.stop({ graceMs: 100 }); } };
   };
   let failed = false;
-  const manager = new VmBrowserManager({ vm, network, egress, sandbox: { ...host, openBrowser: host.openBrowser! },
+  const manager = new VmBrowserManager({ vm, vmUse, network, egress, sandbox: { ...host, openBrowser: host.openBrowser! },
     authorize: () => true, profiles: () => [{ profileId: 'test', label: 'test' }],
     scheduleIdle: () => () => {}, onFailure: () => { failed = true; } });
   const one = sessionActor('one'), two = sessionActor('two');
@@ -96,7 +97,7 @@ server=HTTPServer(('127.0.0.1',18789), Handler); print('ready'); server.serve_fo
   } finally { await manager.dispose(); }
 
   const local = { allTabs: () => [{ id: 'test', name: 'test', running: false, tabs: [] }] } as unknown as BrowserManager;
-  const entry = new VmBrowserEntry(local, { vm, network, sandbox: host, browserEgress: egress });
+  const entry = new VmBrowserEntry(local, { vm, vmUse, network, sandbox: host, browserEgress: egress });
   registerBrowserCaller(one);
   try {
     const agent = (action: string) => entry.request('POST', '/api/browser/agent/vm',

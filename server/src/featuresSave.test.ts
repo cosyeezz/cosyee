@@ -90,7 +90,9 @@ describe('运行位置与开关的读取和保存', () => {
       bindings: [{ kind: 'account', type: 'codex', accountId: 'a1', namespaceId: 'ns1' }],
     });
     expect((await api({ placement: 'direct' })).placement.saved).toBe('direct');
-    const opened = await openProcessPlacement(dir, 'direct');
+    const opened = await openProcessPlacement(dir, 'direct', {
+      places: { placeOf: ref => (ref.accountId === 'a1' ? null : 'host') },
+    });
     try {
       const at = (accountId: string) => opened.routing.bindings.namespaceOf({ machine: 'local', type: 'codex', accountId });
       expect([at('a1'), at('a2')]).toEqual(['', null]);

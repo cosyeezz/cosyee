@@ -1,15 +1,15 @@
 import { DIRECT_NAMESPACE_ID, type AccountPlace, type AccountRef, type Route } from '@cosyee/shared';
-import { EngineFault, fault, type EgressBindings } from '../engine/contract.js';
+import {
+  EngineFault, fault, type EgressBindings, type RouteResolver,
+} from '../engine/contract.js';
 import type { Configuration } from '../egress/store.js';
 
-/** 查询位置的唯一入口。只读账号表和网络配置，不启动虚拟机 */
-export interface RouteResolver {
-  routeOf(ref: AccountRef): Route;
-  onChange(cb: (refs: AccountRef[]) => void): () => void;
-}
+export type { AccountPlace, Route } from '@cosyee/shared';
+export type { RouteResolver } from '../engine/contract.js';
 
 /** 暂不支持在虚拟机里运行的引擎名单；名单切换生效在 7b，此处仅供新位置解析器使用 */
 export const ROUTE_HOST_ONLY_ENGINES: ReadonlySet<string> = new Set(['codex', 'pi', 'dsh', 'codebuddy']);
+const DEFAULT_HOST_ENGINES: ReadonlySet<string> = new Set(['claude']);
 
 export interface RouteResolverDeps {
   /**
@@ -103,10 +103,12 @@ export function createRouteResolver(deps: RouteResolverDeps): RouteResolver {
     routeOf(ref: AccountRef): Route {
       const place = deps.placeOf(ref);
       if (place === undefined) {
+        // 默认 Claude 账号（没有目录行的本机登录）按本机处理，不报“账号不存在”。
+        if (ref.accountId === 'default' && DEFAULT_HOST_ENGINES.has(ref.type)) return { place: 'host' };
         throw fault('ACCOUNT_NOT_FOUND', '账号不存在');
       }
       if (place === null) {
-        throw fault('ACCOUNT_UNAVAILABLE', '账号尚未设置运行位置');
+        throw fault('ACCOUNT_UNAVAILABLE', '请先选择运行位置');
       }
       if (place === 'host') {
         // 本机账号一律走本机；旧节点绑定或网络配置损坏均不影响本机账号解析。

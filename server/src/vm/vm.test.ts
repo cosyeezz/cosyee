@@ -1656,6 +1656,29 @@ describe('启动、停止、取消交错不变量（真实 createVmHost + 真实
     expect(env.timers.size).toBe(0);
   });
 
+  it('返工7：drain() 等已经开始的停机做完，返回后不再发命令', async () => {
+    const name = 'cosyee-engine-test-r7';
+    const disk = await makeReadyDisk('cosyee-vm-r7-', name);
+    const env = createFakeHostEnv(disk, name);
+    const vm = createVmHost({ name, disk, spawn: env.spawn, setTimeout: env.setTimeout, clearTimeout: env.clearTimeout }, 'win32');
+    await vm.ensure({ install: false });
+    const paused = env.pauseOn(isRegistryProbe);
+    const stop = vm.stop();
+    await paused.hit;
+    let drained = false;
+    const drain = vm.drain().then(() => { drained = true; });
+    await new Promise(r => setTimeout(r, 15));
+    expect(drained).toBe(false);
+    paused.release();
+    await drain;
+    const callsAfter = env.calls.length;
+    await stop;
+    await new Promise(r => setTimeout(r, 15));
+    expect(env.calls.length).toBe(callsAfter);
+    expect(env.calls.at(-1)?.args).toContain('--terminate');
+    expect(env.timers.size).toBe(0);
+  });
+
   it('返工6-3：drain() 会取消在途的保活核查和在途启动，不只是干等', async () => {
     for (const kind of ['check', 'boot'] as const) {
       const name = `cosyee-engine-test-r6-3-${kind}`;

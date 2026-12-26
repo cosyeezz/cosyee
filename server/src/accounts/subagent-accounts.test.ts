@@ -14,6 +14,7 @@ import {
 import { testDual, testSessionStore } from '../engine/testing/testDual.js';
 
 const common = {
+  unifiedQuota: { family: 'claude' as const, windows: Array.of<never>(), sampledAt: null, unavailableReason: 'no_data' as const },
   id: 'same', label: '', active: true, isDefault: false, disabled: false, delegateDefault: true,
   showInQuota: false, maxRuns: 2, running: 1, displayGroupId: 'team', plan: null,
   login: { status: 'loggedIn', checkedAt: 1, lastLoginAt: 1, expiresAt: null },

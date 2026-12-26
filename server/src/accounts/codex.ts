@@ -233,6 +233,9 @@ function defaultSpawnLogin(execPath: string, args: string[], env: NodeJS.Process
 }
 
 export class CodexAccounts implements CodexAccountSource {
+  private quotaRunner?: import('./account-collector.js').QuotaRunner;
+  bindQuotaRunner(run: import('./account-collector.js').QuotaRunner) { this.quotaRunner = run; }
+
   private login: LoginJob | null = null;
   private switching: Promise<void> = Promise.resolve();
   private disposed = false;
@@ -650,8 +653,9 @@ export class CodexAccounts implements CodexAccountSource {
     return !signal.aborted && ok;
   }
 
-  /** 收到 app-server 的 account/rateLimits/updated 推送时更新缓存 */
-  noteRateLimits(accountId: string, raw: unknown, generation?: number, at = this.now()): void {
+  /** 写入额度。queriedAt 是完整查询的发起时刻；不传表示 account/rateLimits/updated 推送，只更新带到的窗口，不算完整采集 */
+  noteRateLimits(accountId: string, raw: unknown, generation?: number, queriedAt?: number): void {
+    const at = queriedAt ?? this.now();
     let row;
     try { row = this.available(accountId, generation); } catch { return; }
     if (!row || row.observation?.login.status === 'loggedOut' || row.observation?.authMode === 'apiKey'
@@ -678,7 +682,7 @@ export class CodexAccounts implements CodexAccountSource {
     this.deps.store.accountDb.write([{
       op: 'observe', key: { family: 'codex', id: accountId }, generation: row.generation,
       value: {
-        at, quota: merged, planType: merged.planType ?? undefined, plan: merged.planType ?? undefined,
+        at, quota: merged, partialQuota: queriedAt === undefined, planType: merged.planType ?? undefined, plan: merged.planType ?? undefined,
         login: { status: 'loggedIn' }, email: prev?.email ?? meta?.email ?? undefined,
         authMode: prev?.authMode ?? meta?.authMode ?? 'chatgpt',
       },
@@ -687,7 +691,7 @@ export class CodexAccounts implements CodexAccountSource {
     if (savedQuota?.checkedAt !== at || savedQuota.fetchedAt !== at) return;
     if (prev) {
       prev.quota = merged;
-      prev.quotaAt = at;
+      if (queriedAt !== undefined) prev.quotaAt = at;
       if (merged.planType && !prev.planType) prev.planType = merged.planType;
     } else {
       this.cache.set(accountId, {
@@ -699,7 +703,7 @@ export class CodexAccounts implements CodexAccountSource {
         accountId: meta?.accountId ?? null,
         quota: merged,
         probedAt: at,
-        quotaAt: at,
+        quotaAt: queriedAt ?? 0,
         identityHash,
       });
     }
@@ -734,11 +738,15 @@ export class CodexAccounts implements CodexAccountSource {
     const row = target ?? this.available(acc.id);
     if (!row || signal?.aborted) return Promise.resolve(false);
     const existing = this.probing.get(acc.id);
-    if (existing?.generation === row.generation) return existing.promise;
+    if ((!this.quotaRunner || !quota) && existing?.generation === row.generation) return existing.promise;
     const hit = this.cached(acc.id);
     const needAccount = force || !hit || !this.cacheValid(hit);
     const needQuota = quota && (force || !hit || (hit.loggedIn && hit.authMode !== 'apiKey' && !this.quotaValid(hit)));
     if (!needAccount && !needQuota) return Promise.resolve(false);
+    if (this.quotaRunner && needQuota && !signal) {
+      return this.quotaRunner(acc.id, row.generation, force, lifetime =>
+        this.available(acc.id, row.generation) ? this.triggerProbe(acc, force, quota, lifetime) : Promise.resolve(false));
+    }
     const info = this.resolveFn();
     if ((!info && !vm) || !this.available(acc.id, row.generation)) return Promise.resolve(false);
     const use = acquireAccountUse(this.deps.store.accountDb, { family: 'codex', id: acc.id }, 'collection');

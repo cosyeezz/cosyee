@@ -156,6 +156,8 @@ export interface TranslateEngineOptions {
   quota?: TranslateQuotaHooks;
   /** 账号显示名（换号提示用；缺省显示 id） */
   accountLabel?: (backend: string, accountId: string) => string | null | undefined;
+  /** 是否允许为该候选预热待命（例如虚拟机账号不做预热，用到时再启动） */
+  canStandby?: (step: TextRouteStep) => boolean;
 }
 
 export interface TranslateEngineRequest extends Pick<TranslateRun, 'lang' | 'text' | 'signal' | 'onDelta' | 'onUsage'> {
@@ -261,6 +263,25 @@ export class TranslateEngine {
     if (!accountCurrent(s.runner)) this.discardStandby(s);
   }
 
+  /** 账号位置变化（如从本机改到虚拟机）时丢弃命中的空闲待命；不主动拉起新待命。 */
+  dropStandby(match?: (runner: TranslateRunner) => boolean): void {
+    const s = this.standby;
+    if (!s || s.taken) return;
+    const first = this.config.route ? routeChain(this.config.route)[0]! : null;
+    if ((match && match(s.runner)) || !this.shouldStandby(first)) {
+      this.discardStandby(s);
+    }
+  }
+
+  private shouldStandby(step: TextRouteStep | null): boolean {
+    if (!step || !this.config.warm) return false;
+    try {
+      return this.o.canStandby ? this.o.canStandby(step) : true;
+    } catch {
+      return false;
+    }
+  }
+
   private discardStandby(slot: Slot): void {
     if (this.standby !== slot) return;
     this.standby = null;
@@ -283,11 +304,11 @@ export class TranslateEngine {
     } catch { /* 广播失败不影响引擎 */ }
   }
 
-  /** 保证有一个待命运行器（warm 且选了路线、没有待命、没有等待重启时才建；仅预热首候选） */
+  /** 保证有一个待命运行器（warm 且允许待命、没有待命、没有等待重启时才建；仅预热首候选） */
   private ensureStandby(): void {
     if (this.disposed) return;
     const first = this.config.route ? routeChain(this.config.route)[0]! : null;
-    if (!first || !this.config.warm) {
+    if (!first || !this.shouldStandby(first)) {
       this.setStatus('off');
       return;
     }
@@ -386,8 +407,8 @@ export class TranslateEngine {
       runner.dispose();
       throw new StaleTranslateAccountError();
     }
-    // 失效回收后直到真的有请求才恢复待命；只创建这次要用的进程。
-    if (useStandby && this.config.warm && !this.standby && this.status === 'off' && !this.restartPending) {
+    // 失效回收后直到真的有请求才恢复待命；只创建这次要用的进程。允许待命时才挂到待命槽。
+    if (useStandby && this.shouldStandby(step) && !this.standby && this.status === 'off' && !this.restartPending) {
       return this.take(this.installStandby(runner, this.gen));
     }
     this.temps.add(runner);
@@ -405,12 +426,13 @@ export class TranslateEngine {
   /** 归还运行器；drop = 账号额度用尽，常驻的待命运行器也丢掉，按新的候选顺序重建 */
   private release(lease: Lease, gen: number, drop: boolean): void {
     const { runner, slot } = lease;
+    const first = this.config.route ? routeChain(this.config.route)[0]! : null;
     if (!slot) {
       this.temps.delete(runner);
       runner.dispose();
     } else if (this.standby !== slot) {
       if (slot.taken) runner.dispose();
-    } else if (!accountCurrent(runner)) {
+    } else if (!accountCurrent(runner) || !this.shouldStandby(first)) {
       this.discardStandby(slot);
     } else if (runner.oneShot || drop) {
       // 用完即换：单次进程不复用，保证下一次是全新上下文
@@ -445,8 +467,9 @@ export class TranslateEngine {
     if (this.disposed) throw new Error('翻译服务已关闭');
     const t0 = this.now();
     const gen = this.gen;
-    // 待命进程连续失败后停了自动重启：新请求就是一次重试机会
-    if (!this.standby && this.config.warm && !this.restartPending && this.failures >= this.maxRestarts) {
+    const firstStep = routeChain(route)[0] ?? null;
+    // 待命进程连续失败后停了自动重启：新请求就是一次重试机会（仅允许待命的路线）
+    if (!this.standby && this.shouldStandby(firstStep) && !this.restartPending && this.failures >= this.maxRestarts) {
       this.failures = 0;
       this.ensureStandby();
     }

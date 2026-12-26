@@ -92,7 +92,7 @@ async function open(carrier: Carrier, root: string, cleanups: Cleanup[]) {
     const { ref } = (await adapter.accounts())[0];
     return (await connectSandbox(pair.client, ctx.host, ref, {
       kind: 'npm', package: 'test', version: '1', bin: 'test',
-    })).driver;
+    }, { acquire: async () => ({ release() {} }) })).driver;
   } };
 
   const registry = createHostTestRegistry([controlled], { database: ':memory:', workRoot: root });

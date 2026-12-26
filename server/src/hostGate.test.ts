@@ -1,7 +1,8 @@
 import { DIRECT_NAMESPACE_ID } from '@cosyee/shared';
 import { expect, it } from 'vitest';
+import { createRouteResolver } from './accounts/route.js';
 import type { EgressBindings } from './engine/contract.js';
-import { hostBindings } from './engine/host/processPlacement.js';
+import { routeBindings } from './engine/host/virtualPlacement.js';
 import { createBrowserGate, createCanRun, createHostGate } from './hostGate.js';
 
 const live = (bound: Record<string, string>) => ({
@@ -18,16 +19,17 @@ it('没有绑定信息时不限制', () => {
   expect(createBrowserGate(undefined)('default')).toBeUndefined();
 });
 
-it('本机运行：没选网络和直连的放行，留着节点的拒绝并说明去哪清除；改绑后立即生效', () => {
-  const bound: Record<string, string> = { codex: 'node1', pi: DIRECT_NAMESPACE_ID };
-  const bindings = hostBindings(live(bound));
+it('RouteResolver 位置路由：已选本机的放行，未选位置的拒绝并说明请先选择运行位置；改位置后立即生效', () => {
+  const places: Record<string, 'host' | 'vm' | null> = { claude: 'host', pi: 'host', codex: null };
+  const route = createRouteResolver({ placeOf: ref => places[ref.type] ?? null, bindings: live({}) });
+  const bindings = routeBindings(route);
   const gate = createHostGate(bindings);
   const canRun = createCanRun(bindings);
   expect(gate('claude', 'a')).toBeUndefined();
   expect(gate('pi', 'a')).toBeUndefined();
-  expect(gate('codex', 'a')).toContain('在本机运行。请到「虚拟机与网络」清除');
+  expect(gate('codex', 'a')).toContain('请先选择运行位置');
   expect([canRun('claude', 'a'), canRun('codex', 'a')]).toEqual([true, false]);
-  delete bound.codex;
+  places.codex = 'host';
   expect(gate('codex', 'a')).toBeUndefined();
   expect(canRun('codex', 'a')).toBe(true);
 });

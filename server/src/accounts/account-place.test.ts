@@ -63,10 +63,12 @@ describe('AccountService place APIs', () => {
     const { db, service } = createService();
     const a1: AccountKey = { family: 'claude', id: 'acct1' };
     const a2: AccountKey = { family: 'claude', id: 'acct2' };
+    db.setNodeBindingCheck(() => 'node');
     db.write([
       { op: 'add', family: 'claude', account: { id: 'acct1', label: 'A1', dir: path.join(root, 'acct1'), createdAt: 1 } },
       { op: 'add', family: 'claude', account: { id: 'acct2', label: 'A2', dir: path.join(root, 'acct2'), createdAt: 2 } },
     ]);
+    db.setNodeBindingCheck(undefined);
 
     const notified: AccountKey[][] = [];
     const off = service.onPlaceChange(keys => notified.push([...keys]));
@@ -111,12 +113,14 @@ describe('AccountService place APIs', () => {
     const vmKey: AccountKey = { family: 'claude', id: 'acctvm' };
     const removedKey: AccountKey = { family: 'claude', id: 'acctremoved' };
 
+    db.setNodeBindingCheck((_f, id) => (id === unsetKey.id ? 'node' : 'none'));
     db.write([
       { op: 'add', family: 'claude', account: { id: unsetKey.id, label: 'Unset', dir: path.join(root, 'u'), createdAt: 1 } },
       { op: 'add', family: 'claude', account: { id: hostKey.id, label: 'Host', dir: path.join(root, 'h'), createdAt: 2 } },
       { op: 'add', family: 'claude', account: { id: vmKey.id, label: 'VM', dir: path.join(root, 'v'), createdAt: 3 } },
       { op: 'add', family: 'claude', account: { id: removedKey.id, label: 'Removed', dir: path.join(root, 'r'), createdAt: 4 } },
     ]);
+    db.setNodeBindingCheck(undefined);
     db.setPlace(hostKey, 'host');
     db.setPlace(vmKey, 'vm');
     db.setPlace(removedKey, 'host');

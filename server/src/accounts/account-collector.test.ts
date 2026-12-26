@@ -48,7 +48,6 @@ describe('AccountCollector', () => {
     const register = vi.spyOn(scheduler, 'upsertKeyed');
     collector.start([a, b, a]);
     collector.start([c]);
-    expect(await collector.refresh(a)).toBe(false);
     await vi.advanceTimersByTimeAsync(2 * minute);
     expect(refresh).not.toHaveBeenCalled();
     scheduler.start();
@@ -88,9 +87,9 @@ describe('AccountCollector', () => {
     await expect(three).resolves.toBe(true);
     first.resolve(true);
     expect(await Promise.all([one, two])).toEqual([true, true]);
-    expect(refresh.mock.calls.map(([key]) => key)).toEqual([a, b, c]);
+    expect(refresh.mock.calls.map(([key]) => key)).toEqual([a, b, c, a]);
     const modes: boolean[] = refresh.mock.calls.map(([, , , manual]) => manual);
-    expect(modes).toEqual([false, true, true]);
+    expect(modes).toEqual([false, true, true, true]);
   });
 
   it('失败指数退避，屏蔽原始异常，成功后恢复常规间隔', async () => {
@@ -103,7 +102,6 @@ describe('AccountCollector', () => {
     expect(onFailure).toHaveBeenCalledWith(a, 1, Date.now());
     expect(job.nextAt).toBe(Date.now() + 10 * minute);
     expect(JSON.stringify([job, scheduler.history(job.id)])).not.toMatch(/sample-a|sensitive/);
-    expect(await collector.refresh(a)).toBe(false);
     await vi.advanceTimersByTimeAsync(10 * minute - 1);
     expect(refresh).toHaveBeenCalledTimes(1);
     await vi.advanceTimersByTimeAsync(1);
@@ -113,20 +111,72 @@ describe('AccountCollector', () => {
     expect(scheduler.snapshot()[0].nextAt).toBe(Date.now() + 5 * minute);
   });
 
-  it('手动请求以真实发起时间标记失败并延后定时采集', async () => {
+  it('手动请求以真实发起时间标记失败，首次周期采集仍按原计划执行', async () => {
     collector.start([a]);
     scheduler.start();
     const first = deferred();
     refresh.mockReturnValueOnce(first.promise);
     const startedAt = Date.now();
+    const planned = scheduler.snapshot()[0].nextAt!;
+    expect(planned).toBe(startedAt + 1000);
     const result = collector.refresh(a);
     await vi.advanceTimersByTimeAsync(500);
     first.resolve(false);
     expect(await result).toBe(false);
     expect(onFailure).toHaveBeenCalledWith(a, 1, startedAt);
-    expect(scheduler.snapshot()[0].nextAt).toBe(Date.now() + 10 * minute);
-    await vi.advanceTimersByTimeAsync(5 * minute);
+    expect(scheduler.snapshot()[0].nextAt).toBe(planned);
+    await vi.advanceTimersByTimeAsync(499);
     expect(refresh).toHaveBeenCalledTimes(1);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(refresh.mock.calls.map(([, , , manual]) => manual)).toEqual([true, false]);
+  });
+
+  it('手动请求进行中周期到点，失败后重新排期，不会立刻再跑一次', async () => {
+    collector.start([a]);
+    scheduler.start();
+    await vi.advanceTimersByTimeAsync(1000);
+    const slow = deferred();
+    refresh.mockReturnValueOnce(slow.promise);
+    await vi.advanceTimersByTimeAsync(5 * minute - 1000);
+    const manual = collector.refresh(a);
+    await vi.advanceTimersByTimeAsync(2000);
+    slow.resolve(false);
+    expect(await manual).toBe(false);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(scheduler.snapshot()[0].nextAt).toBe(Date.now() + 5 * minute);
+    await vi.advanceTimersByTimeAsync(5 * minute - 1);
+    expect(refresh).toHaveBeenCalledTimes(2);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(refresh).toHaveBeenCalledTimes(3);
+  });
+
+  it('超时先按失败应答，底层退出前仍占用名额', async () => {
+    const limits: AbortController[] = [];
+    const timeout = vi.spyOn(AbortSignal, 'timeout').mockImplementation(() => {
+      const limit = new AbortController();
+      limits.push(limit);
+      return limit.signal;
+    });
+    try {
+      collector.start([a, b, c]);
+      scheduler.start();
+      const stuck = deferred();
+      const other = deferred();
+      refresh.mockReturnValueOnce(stuck.promise).mockReturnValueOnce(other.promise);
+      const first = collector.refresh(a);
+      const second = collector.refresh(b);
+      const queued = collector.refresh(c);
+      expect(timeout).toHaveBeenCalledWith(30_000);
+      limits[0].abort();
+      expect(await first).toBe(false);
+      expect(onFailure).toHaveBeenCalledOnce();
+      await vi.advanceTimersByTimeAsync(0);
+      expect(refresh).toHaveBeenCalledTimes(2);
+      stuck.resolve(true);
+      expect(await queued).toBe(true);
+      other.resolve(true);
+      expect(await second).toBe(true);
+    } finally { timeout.mockRestore(); }
   });
 
   it('连续失败退避封顶，重登清除上一代的退避', async () => {
@@ -162,7 +212,120 @@ describe('AccountCollector', () => {
     expect(sample).toHaveBeenCalledWith(a, 1, expect.any(AbortSignal));
   });
 
-  it('定时采集已发出时手动复用在途结果，不追加采样', async () => {
+  it('调度器启动前手动刷新照常采集，周期采集仍等调度器', async () => {
+    collector.start([a]);
+    expect(await collector.refresh(a)).toBe(true);
+    await vi.advanceTimersByTimeAsync(10 * minute);
+    expect(refresh).toHaveBeenCalledOnce();
+  });
+
+  it('退避期间手动刷新照常采集，反复失败不再推远周期采集，成功即恢复', async () => {
+    collector.start([a]);
+    scheduler.start();
+    refresh.mockResolvedValue(false);
+    await vi.advanceTimersByTimeAsync(1000);
+    const nextAt = Date.now() + 10 * minute;
+    for (let i = 0; i < 3; i++) {
+      await vi.advanceTimersByTimeAsync(3 * minute);
+      expect(await collector.refresh(a)).toBe(false);
+      expect(scheduler.snapshot()[0].nextAt).toBe(nextAt);
+    }
+    expect(refresh.mock.calls.map(call => call[3])).toEqual([false, true, true, true]);
+    // 到点照常周期采集，失败只按周期自己的次数翻倍。
+    await vi.advanceTimersByTimeAsync(minute);
+    expect(refresh.mock.calls.map(call => call[3])).toEqual([false, true, true, true, false]);
+    expect(scheduler.snapshot()[0].nextAt).toBe(Date.now() + 20 * minute);
+    refresh.mockResolvedValue(true);
+    expect(await collector.refresh(a)).toBe(true);
+    expect(scheduler.snapshot()[0].nextAt).toBe(Date.now() + 5 * minute);
+  });
+
+  it('暂停期间手动刷新失败不改周期计划，恢复时已到点就立即采集', async () => {
+    collector.start([a]);
+    scheduler.start();
+    refresh.mockResolvedValue(false);
+    await vi.advanceTimersByTimeAsync(1000);
+    const [{ id }] = scheduler.snapshot();
+    scheduler.pause(id);
+    await vi.advanceTimersByTimeAsync(9 * minute);
+    expect(await collector.refresh(a)).toBe(false);
+    await vi.advanceTimersByTimeAsync(2 * minute);
+    expect(refresh).toHaveBeenCalledTimes(2);
+    scheduler.resume(id);
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(refresh.mock.calls.map(call => call[3])).toEqual([false, true, false]);
+  });
+
+  it.each([false, true])('周期采集还在排队时暂停：升级成手动 %s', async manual => {
+    collector.start([c, a, b]);
+    scheduler.start();
+    const first = deferred();
+    refresh.mockReturnValueOnce(first.promise).mockReturnValueOnce(first.promise);
+    const busy = [collector.refresh(a), collector.refresh(b)];
+    await vi.advanceTimersByTimeAsync(1000);
+    const joined = manual ? collector.refresh(c) : undefined;
+    scheduler.pause(scheduler.snapshot().find(job => job.running)!.id);
+    first.resolve(true);
+    await Promise.all(busy);
+    await vi.advanceTimersByTimeAsync(1000);
+    if (joined) expect(await joined).toBe(true);
+    expect(refresh.mock.calls.filter(([key]) => key.id === c.id).map(call => call[3])).toEqual(manual ? [true] : []);
+  });
+
+  it('换代时旧周期采集后面排着的手动请求一起作废，不串到新账号', async () => {
+    collector.start([a]);
+    scheduler.start();
+    const old = deferred();
+    refresh.mockReturnValueOnce(old.promise);
+    await vi.advanceTimersByTimeAsync(1000);
+    const queued = collector.refresh(a);
+    state(a).generation++;
+    collector.reconcile(a);
+    expect(await queued).toBe(false);
+    old.resolve(true);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(refresh).toHaveBeenCalledTimes(1);
+    expect(await collector.refresh(a)).toBe(true);
+    expect(refresh.mock.calls[1].slice(0, 2)).toEqual([a, 2]);
+  });
+
+  it.each(['账号刷新', '即时查询'])('周期采集在途时排队的手动%s不被暂停取消', async kind => {
+    collector.start([a]);
+    scheduler.start();
+    const first = deferred();
+    refresh.mockReturnValueOnce(first.promise);
+    await vi.advanceTimersByTimeAsync(1000);
+    const run = vi.fn(async () => true);
+    const manual = kind === '账号刷新' ? collector.refresh(a) : collector.immediate(a, 1, true, run);
+    scheduler.pause(scheduler.snapshot()[0].id);
+    expect(refresh.mock.calls[0][2].aborted).toBe(true);
+    expect(await manual).toBe(true);
+    expect(refresh).toHaveBeenCalledTimes(kind === '账号刷新' ? 2 : 1);
+    expect(run).toHaveBeenCalledTimes(kind === '账号刷新' ? 0 : 1);
+    first.resolve(true);
+    await vi.advanceTimersByTimeAsync(10 * minute);
+    expect(refresh).toHaveBeenCalledTimes(kind === '账号刷新' ? 2 : 1);
+  });
+
+  it('暂停只停周期采集，即时查询照常执行且不会被暂停打断', async () => {
+    collector.start([a]);
+    scheduler.start();
+    const result = deferred();
+    const run = vi.fn((_: AbortSignal) => result.promise);
+    const first = collector.immediate(a, 1, true, run);
+    await vi.advanceTimersByTimeAsync(0);
+    scheduler.pause(scheduler.snapshot()[0].id);
+    expect(run.mock.calls[0][0].aborted).toBe(false);
+    result.resolve(true);
+    expect(await first).toBe(true);
+    expect(await collector.immediate(a, 1, false, async () => true)).toBe(true);
+    expect(refresh).not.toHaveBeenCalled();
+    expect(await collector.refresh(a)).toBe(true);
+    await vi.advanceTimersByTimeAsync(10 * minute);
+    expect(refresh).toHaveBeenCalledOnce();
+  });
+
+  it('定时采集已发出时多个手动请求只追加一次手动采样', async () => {
     collector.start([a]);
     scheduler.start();
     const first = deferred();
@@ -174,7 +337,7 @@ describe('AccountCollector', () => {
     first.resolve(true);
     expect(await joined).toBe(true);
     await vi.advanceTimersByTimeAsync(0);
-    expect(refresh).toHaveBeenCalledTimes(1);
+    expect(refresh.mock.calls.map(call => call[3])).toEqual([false, true]);
     expect(scheduler.snapshot()[0].nextAt).toBe(Date.now() + 5 * minute);
   });
 
@@ -321,10 +484,10 @@ describe('AccountCollector', () => {
     expect(refresh.mock.calls[0][2].aborted).toBe(true);
     state(a).generation++;
     collector.reconcile(a);
-    expect(await collector.refresh(a)).toBe(false);
+    expect(await collector.refresh(a)).toBe(true);
     first.resolve(true);
     await vi.advanceTimersByTimeAsync(10 * minute);
-    expect(refresh).toHaveBeenCalledTimes(1);
+    expect(refresh).toHaveBeenCalledTimes(2);
     expect(scheduler.snapshot()[0]).toMatchObject({ id, paused: true });
     scheduler.resume(id);
     expect(await collector.refresh(a)).toBe(true);
@@ -340,7 +503,7 @@ describe('AccountCollector', () => {
     state(a).disabled = false;
     collector.reconcile(a);
     expect(scheduler.snapshot()).toMatchObject([{ id, paused: true }]);
-    expect(await collector.refresh(a)).toBe(false);
+    await vi.advanceTimersByTimeAsync(10 * minute);
     expect(refresh).not.toHaveBeenCalled();
   });
 

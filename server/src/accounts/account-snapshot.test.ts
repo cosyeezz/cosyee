@@ -208,7 +208,7 @@ describe('AccountSnapshotIndex', () => {
     o.login = { ...o.login, ...extra };
     const window = { usedPercent: 20, windowMins: 300, resetsAt: 20, ...extra };
     const value = { fetchedAt: 8, groups: [{ limitId: 'codex', primary: window, secondary: null, ...extra }], ...extra };
-    o.quota = { status: 'ok', checkedAt: 10, fetchedAt: 8, value, ...extra };
+    o.quota = { status: 'ok', checkedAt: 10, fetchedAt: 8, fullAt: 7, value, ...extra };
     o.lastTest = { ok: false, at: 7, ms: 1, model: 'test', ...extra };
     o.resetProbe = { enabled: true, state: 'warn', window: 'weekly', lastTest: o.lastTest, ...extra };
     const api = account('claude', 'a', 1, {
@@ -234,9 +234,10 @@ describe('AccountSnapshotIndex', () => {
     expect(first.rows[3]).toMatchObject({ providerName: 'custom', quota: { status: 'unavailable' } });
     first.rows[1].login.status = 'invalid';
     now = 20;
-    expect(index.snapshot().rows[1]).toMatchObject({ login: { status: 'loggedIn' }, quota: { status: 'resetPending' } });
+    expect(index.snapshot().rows[1]).toMatchObject({ login: { status: 'loggedIn' }, quota: { status: 'resetPending', fullAt: 7 } });
+    expect(index.snapshot().rows[1].unifiedQuota.windows[0].unavailableReason).toBe('expired');
     now = 8 + OBSERVATION_TTL_MS;
-    expect(index.snapshot().rows[1].quota.status).toBe('expired');
+    expect(index.snapshot().rows[1].quota).toMatchObject({ status: 'expired', fullAt: 7 });
     const changed = state([{ ...codex, label: 'changed' }], 2);
     const delta = index.apply(event(changed), changed);
     expect(delta.upserts[0].quota.status).toBe('expired');

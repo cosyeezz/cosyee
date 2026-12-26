@@ -95,7 +95,7 @@ function setup(timeout = 5000) {
     db, loginTimeoutMs: timeout, cleanupTimeoutMs: 1000,
     adapters: { codex: adapter, claude: adapter, api: adapter, kiro: adapter, agy: adapter, dsh: adapter, pi: adapter, codebuddy: adapter },
     routeResolver: createRouteResolver({ placeOf: ref => db.placeOf({ family, id: ref.accountId }) }),
-    vmLifecycle: { acquire, status: unused, policy: unused, onStatus: unused, setPolicy: unused, start: unused, stop: unused, shutdown: unused },
+    vmLifecycle: { acquire, status: unused, policy: unused, onStatus: unused, setPolicy: unused, start: unused, stop: unused, activeUses: unused, beginShutdown: unused, shutdown: unused },
     checkUsage: () => ({ running: 0, boundSessions: 0, isDefault: false, delegateDefault: [] }),
     checkRoute: () => ({ ok: true }), purgeAccount: unused, onDelegateDefaultChanged: unused,
     readNetworkBinding: unused, setNetworkBinding: unused, clearNetworkBinding: unused,

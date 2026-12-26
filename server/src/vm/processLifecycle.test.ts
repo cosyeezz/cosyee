@@ -444,7 +444,7 @@ describe('强制收尾与输出完整性', () => {
     const f = fixture(b);
     const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
     const emit = vi.spyOn(b, 'emit');
-    const remote = await sandboxSpawn(a)('fake', []);
+    const remote = await sandboxSpawn(a, { acquire: async () => ({ release() {} }) })('fake', []);
     const exited = observe(remote.exited);
     const stopping = observe(remote.stop({ graceMs: 1_000_000 }));
     await vi.advanceTimersByTimeAsync(10_000);
@@ -482,7 +482,7 @@ describe('强制收尾与输出完整性', () => {
       channels.push(stream);
       return stream;
     };
-    const remote = await sandboxSpawn(a)('fake', []);
+    const remote = await sandboxSpawn(a, { acquire: async () => ({ release() {} }) })('fake', []);
     const done = observe(remote.exited);
     const { child, exit, close } = f.spawned[0];
     if (mode === 'write') child.stdout.end(Buffer.alloc(1_048_576, 'x'));
@@ -564,7 +564,7 @@ describe('强制收尾与输出完整性', () => {
     const { a, b } = memoryLink();
     const f = fixture(b);
     const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
-    const remote = await sandboxSpawn(a)('fake', []);
+    const remote = await sandboxSpawn(a, { acquire: async () => ({ release() {} }) })('fake', []);
     const done = observe(remote.exited);
     vi.spyOn(b, 'emit').mockImplementation(() => { throw new Error('send failed'); });
     remote.child.stdout!.resume();
@@ -589,7 +589,7 @@ describe('强制收尾与输出完整性', () => {
     }
     try {
       await pair.open();
-      const remote = await sandboxSpawn(pair.client)('fake', []);
+      const remote = await sandboxSpawn(pair.client, { acquire: async () => ({ release() {} }) })('fake', []);
       remote.child.stdin!.end();
       const stdout = remote.child.stdout!;
       const stderr = remote.child.stderr!;

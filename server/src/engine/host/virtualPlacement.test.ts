@@ -1,7 +1,9 @@
 import path from 'node:path';
 import { DIRECT_NAMESPACE_ID } from '@cosyee/shared';
 import { afterEach, expect, it, vi } from 'vitest';
+import { createRouteResolver, ROUTE_HOST_ONLY_ENGINES } from '../../accounts/route.js';
 import type { TopologyService } from '../../egress/topology.js';
+import type { VmLifecycle } from '../../vm/lifecycle.js';
 import type { AccountGate, GuestInstall, VmHost } from '../contract.js';
 import { checkInstall } from '../../vm/install.js';
 
@@ -48,10 +50,12 @@ it('Claude 安装描述正确，Codex 和 Pi 安装描述不变', async () => {
     'base64',
   ).toString('hex');
   const topology = {
+    lifecycle: { acquire: async () => ({ release() {} }) },
     bindings: { namespaceOf: () => null, info: () => ({ mode: 'proxy', state: 'ok' }), onChange: () => () => {} },
     network: { ensure: async () => ({ netns: '/run/netns/t' }), state: () => 'ok', onState: () => () => {} },
   } as unknown as TopologyService;
-  const result = virtualPlacement({} as VmHost, topology, {} as AccountGate, { codex: '0.179.0', pi: '1.11.0' });
+  const route = createRouteResolver({ placeOf: () => 'vm', bindings: topology.bindings });
+  const result = virtualPlacement({} as VmHost, topology, {} as AccountGate, { codex: '0.179.0', pi: '1.11.0' }, topology.lifecycle as VmLifecycle, route);
 
   expect(result.claudeGuest).toEqual(CLAUDE_GUEST_INSTALL);
   expect(result.claudeGuest).toEqual({
@@ -83,40 +87,50 @@ it('Claude 安装描述正确，Codex 和 Pi 安装描述不变', async () => {
   await expect(bridgeOpts[0].guestInstall('unknown')).rejects.toMatchObject({ code: 'UNSUPPORTED' });
 });
 
-function bindings(bound: Record<string, string>) {
-  const topology = { bindings: {
-    namespaceOf: (ref: { type: string }) => bound[ref.type] ?? null,
-    info: () => ({ mode: 'direct', placement: 'vm', state: 'fault' }), onChange: () => () => {},
-  }, network: {} } as unknown as TopologyService;
+function bindings(bound: Record<string, string>, places?: Record<string, 'host' | 'vm' | null>) {
+  const topology = {
+    lifecycle: { acquire: async () => ({ release() {} }) },
+    bindings: {
+      namespaceOf: (ref: { type: string }) => bound[ref.type] ?? null,
+      info: () => ({ mode: 'direct', placement: 'vm', state: 'fault' }), onChange: () => () => {},
+    },
+    network: {},
+  } as unknown as TopologyService;
   const vm = { paths: {}, onState: vi.fn(() => () => {}) } as unknown as VmHost;
-  const { routing } = virtualPlacement(vm, topology, {} as AccountGate, { codex: '1.2.3', pi: '4.5.6' });
+  const route = createRouteResolver({
+    placeOf: ref => places ? (places[ref.type] ?? null) : (ROUTE_HOST_ONLY_ENGINES.has(ref.type) ? 'host' : 'vm'),
+    bindings: topology.bindings,
+  });
+  const { routing } = virtualPlacement(vm, topology, {} as AccountGate, { codex: '1.2.3', pi: '4.5.6' }, topology.lifecycle as VmLifecycle, route);
   return (type: string) => {
     const ref = { machine: 'local', type, accountId: 'a' };
     return [routing.bindings.namespaceOf(ref), routing.bindings.info(ref)];
   };
 }
-const blocked = ['', { mode: 'proxy', state: 'blocked', reason: '请先为账号选择网络' }];
-const needDirect = ['', { mode: 'proxy', state: 'blocked', reason: '请先到「虚拟机与网络」给这个账号选择直连' }];
+const blocked = ['', { mode: 'proxy', state: 'blocked', reason: '请先为账号选择网络', need: 'network' }];
+const hostOk = [null, { mode: 'direct', placement: 'host', label: '直连', state: 'ok' }];
 
-it('没配置网络的账号都不能启动，不会得到本机运行', () => {
+it('虚拟机账号没配置网络时阻断，四类本机引擎始终走本机直连', () => {
   const at = bindings({});
-  for (const type of ['claude', 'codex', 'pi', 'agy', 'kirocli', 'unknown']) expect(at(type)).toEqual(blocked);
-  for (const type of ['codebuddy', 'dsh']) expect(at(type)).toEqual(needDirect);
+  for (const type of ['claude', 'agy', 'kirocli', 'unknown']) expect(at(type)).toEqual(blocked);
+  for (const type of ['codex', 'pi', 'codebuddy', 'dsh']) expect(at(type)).toEqual(hostOk);
 });
 
-it('只有 CodeBuddy 和 DSH 选直连后在本机运行，其余类型的直连仍在虚拟机', () => {
-  const at = bindings(Object.fromEntries(['claude', 'agy', 'kirocli', 'codebuddy', 'dsh', 'unknown'].map(t => [t, DIRECT_NAMESPACE_ID])));
-  for (const type of ['codebuddy', 'dsh']) {
+it('四类本机引擎（codex/pi/codebuddy/dsh）在本机运行，其余类型的直连仍在虚拟机', () => {
+  const at = bindings(Object.fromEntries(['claude', 'agy', 'kirocli', 'codex', 'pi', 'codebuddy', 'dsh', 'unknown'].map(t => [t, DIRECT_NAMESPACE_ID])));
+  for (const type of ['codex', 'pi', 'codebuddy', 'dsh']) {
     // 虚拟机直连的故障状态不影响在本机运行的账号。
-    expect(at(type)).toEqual([null, { mode: 'direct', placement: 'host', label: '直连', state: 'ok' }]);
+    expect(at(type)).toEqual(hostOk);
   }
   for (const type of ['claude', 'agy', 'kirocli', 'unknown']) {
     expect(at(type)).toEqual([DIRECT_NAMESPACE_ID, { mode: 'direct', placement: 'vm', state: 'fault' }]);
   }
 });
 
-it('配置文件被手工改成节点时，CodeBuddy 和 DSH 仍然阻断', () => {
-  const at = bindings({ codebuddy: 'ns1', dsh: 'ns1' });
-  expect(at('codebuddy')).toEqual(needDirect);
-  expect(at('dsh')).toEqual(needDirect);
+it('配置文件被手工改成 vm 时，四类本机引擎按 RouteResolver 拒绝', () => {
+  const at = bindings({ codex: 'ns1', pi: 'ns1', codebuddy: 'ns1', dsh: 'ns1' }, { codex: 'vm', pi: 'vm', codebuddy: 'vm', dsh: 'vm' });
+  for (const type of ['codex', 'pi', 'codebuddy', 'dsh']) {
+    expect(at(type)[0]).toBe('');
+    expect(at(type)[1]).toMatchObject({ mode: 'proxy', state: 'blocked' });
+  }
 });

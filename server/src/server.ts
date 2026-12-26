@@ -1,6 +1,7 @@
 // 组装并启动服务：HTTP + WebSocket。index.ts 与 smoke 脚本都通过 startServer 使用它。
 import { getProxyReadiness, waitProxyReady, onProxyRuntimeChange } from './proxy/runtime.js';
 import { engineCliPool } from './engine/host/cliPool.js';
+import { fault } from './engine/contract.js';
 import type { LocalDualRuntime } from './engine/host/localTypes.js';
 import { bindLocalDelegates, holdLocalDelegates } from './engine/host/bindLocalDelegates.js';
 import { piPlacement } from './engine/host/piPlacement.js';
@@ -25,7 +26,7 @@ import type { AddressInfo } from 'node:net';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { sanitizeIdleCompact } from '@cosyee/shared';
-import { backendForGroup, DELEGATE_BACKEND_IDS, familyForBackend, isDelegateBackendId, isMainEngineId, KIROCLI_NOT_INSTALLED, type AccountRef, type ClientMsg, type DelegateAccountGroup, type DelegateBackendId, type DelegateEffort, type DelegateModelList, type PriceTable, type ServerMsg, type SubagentAccountOption, type UsageInfo } from '@cosyee/shared';
+import { backendForGroup, DELEGATE_BACKEND_IDS, DIRECT_NAMESPACE_ID, familyForBackend, isDelegateBackendId, isMainEngineId, KIROCLI_NOT_INSTALLED, type AccountRef, type ClientMsg, type DelegateAccountGroup, type DelegateBackendId, type DelegateEffort, type DelegateModelList, type PriceTable, type ServerMsg, type SubagentAccountOption, type UsageInfo } from '@cosyee/shared';
 import { WebSocket, WebSocketServer } from 'ws';
 import { AccountProvider } from './account.js';
 import { AgyAccounts } from './accounts/agy.js';
@@ -45,6 +46,7 @@ import { isIsolatedDir } from './accounts/isolated.js';
 import { claudeCliInstalledForSubagents, filterSubagentAccountsForMode, subagentUnavailableReason } from './accounts/subagent-accounts.js';
 import { hasKiroCredential, isLegacyKiro, isVmKiro } from './accounts/api-config.js';
 import { AccountService } from './accounts/account-service.js';
+import { accountFamilyOfRefType, accountPlacesSource, backfillAccountPlaces, createNodeBindingChecker } from './accounts/place-backfill.js';
 import { acquireAccountUse, assertAccountAvailable } from './accounts/account-purge.js';
 import { DEFAULT_CODEBUDDY_MODEL_MAP } from './codebuddy/anthropic.js';
 import { CodeBuddyGateway } from './codebuddy/gateway.js';
@@ -346,8 +348,13 @@ export async function startServer(opts: StartOptions = {}): Promise<RunningServe
       list: () => sources.browsers.list(), byProfiles: ids => sources.browsers.byProfiles(ids),
       stop: id => sources.browsers.stop(id), onChange: () => () => {},
     };
+    const places = accountPlacesSource(() => {
+      try { return store.accountDb; } catch { return null; }
+    });
     if (!opts.enginePlacement) {
-      opened = await openPlacementOrBlocked(home, settings.placement.active, { accounts, browsers, push: msg => sources.push?.(msg) });
+      opened = await openPlacementOrBlocked(home, settings.placement.active, {
+        accounts, browsers, push: msg => sources.push?.(msg), places,
+      });
       topology = opened.placement.topology;
       if (opened.problem) {
         settings.placement.problem = opened.problem;
@@ -361,6 +368,13 @@ export async function startServer(opts: StartOptions = {}): Promise<RunningServe
       });
     }
     await store.load();
+    places.attach();
+    store.accountDb.setNodeBindingCheck(createNodeBindingChecker(topology?.bindings));
+    backfillAccountPlaces({
+      db: store.accountDb,
+      bindings: topology?.bindings,
+      oldPlacement: store.state.features?.placement,
+    });
     return await assembleServer(opts, bindHost, store, settings, cleanup => { rollback = cleanup; }, topology, sources, opened);
   } catch (error) {
     try { await rollback(); } catch { console.error('[accounts] 启动失败后清理异常'); }
@@ -987,12 +1001,40 @@ async function assembleServer(
   const accountKind: UsageLedgerOptions['accountKind'] = ({ type, accountId: id }) => ledgerAccountKind(type, id, {
     claude: accounts, codex: codexAccounts, pi: piAccounts, known: (engine, account) => !!executionTarget(engine, account),
   });
+  // 虚拟机账号不做预热待命，避免启动服务或翻译完后拉起/长期占用虚拟机；本机账号照常预热。
+  const canTranslateStandby = (step: import('./translate/engine.js').TextRouteStep): boolean => {
+    const type = backendForGroup(step.group);
+    const ids = translateCandidates(step);
+    const firstId = ids.find(id => executionGeneration(type, id) !== undefined) ?? ids[0];
+    if (!firstId) return true;
+    try {
+      return placement.routing.route.routeOf({ machine: 'local', type, accountId: firstId }).place !== 'vm';
+    } catch {
+      return false;
+    }
+  };
   const translateEngine = new TranslateEngine({
     factory: textFactory(),
     onState: (state) => broadcastGlobal({ t: 'translate.state', state }),
     // 翻译失败认出额度用尽：记进委派共用的额度记忆（选号排到最后），换下一个账号重试
     quota: delegateQuota,
     accountLabel: (backend, id) => subagentStateAccounts().accounts.find(a => a.backend === backend && a.id === id)?.label,
+    canStandby: canTranslateStandby,
+  });
+  const offTranslatePlace = placement.routing.route.onChange(refs => {
+    for (const ref of refs) {
+      let drop = false;
+      try {
+        drop = placement.routing.route.routeOf(ref).place === 'vm';
+      } catch {
+        drop = true;
+      }
+      if (!drop) continue;
+      const family = accountFamilyOfRefType(ref.type);
+      translateEngine.dropStandby(r =>
+        r.accountId === ref.accountId && (!family || !r.accountFamily || r.accountFamily === family),
+      );
+    }
   });
   const translate = new TranslateService({
     engine: translateEngine,
@@ -1583,8 +1625,8 @@ async function assembleServer(
     if (!p) map.set(id, (p = make(dir)));
     return p;
   };
-  const vmRunning = async () => (await owned?.vm.status().catch(() => null))?.state === 'running';
-  const vmBridge: (VmQuotaBridge & VmModelsBridge) | undefined = vmMode ? {
+  const vmRunning = async () => owned?.vmLifecycle.status().state === 'running';
+  const vmBridge: (VmQuotaBridge & VmModelsBridge) | undefined = (vmMode || placement.routing.sandbox) ? {
     namespaceOf: ref => placement.routing.bindings.namespaceOf(ref),
     egressInfo: ref => placement.routing.bindings.info(ref),
     vmRunning,
@@ -1778,7 +1820,7 @@ async function assembleServer(
     !!placement.routing.bindings.namespaceOf({ machine: 'local', type, accountId: id });
   const accountTestDeps: AccountTestDeps = {
     namespaceOf: ref => placement.routing.bindings.namespaceOf(ref),
-    vmRunning,
+    vmUse: owned?.vmLifecycle ?? placement.routing.sandbox?.vmUse ?? { acquire: async () => { throw fault('vm_not_running', '虚拟机未运行'); } },
     models: async (type, id) => (await dual.local.registry.get(type)).models({
       account: { machine: 'local', type, accountId: id },
     }),
@@ -3197,6 +3239,7 @@ async function assembleServer(
       await terminals.dispose();
       process.off('exit', onExitKiro);
       await kiro?.dispose();
+      offTranslatePlace();
       translate.dispose();
       let closeTimer: NodeJS.Timeout | undefined;
       try {

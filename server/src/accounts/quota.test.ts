@@ -144,6 +144,15 @@ describe('七类原始额度 → 统一额度窗口对照与边界', () => {
     expect(agyQuotaToUsage(kept).limits.map((l) => l.kind)).toEqual(['weekly', 'session', 'weekly']);
   });
 
+  it('Agy 和 Codex 夹取越界百分比，忽略非有限数', () => {
+    const values = [-2, 103, Infinity, NaN];
+    const buckets = values.map(percent => ({ percent, severity: 'normal' as const, window: '5h', resetsAt: null }));
+    const groups = values.map((usedPercent, i) => ({ limitId: String(i), secondary: null,
+      primary: { usedPercent, resetsAt: null, windowMins: 300 } }));
+    expect(agyQuotaToUnified({ at: NOW, groups: [{ name: 'G', buckets }] }, NOW).windows.map(w => w.usedPercent)).toEqual([0, 100]);
+    expect(codexQuotaToUnified({ fetchedAt: NOW, groups }, NOW).windows.map(w => w.usedPercent)).toEqual([0, 100]);
+  });
+
   it('4. Codex：合成原始数据转换前后对照 + 按时间合并（旧时间不覆盖新时间）', () => {
     const raw = {
       rateLimitsByLimitId: {
