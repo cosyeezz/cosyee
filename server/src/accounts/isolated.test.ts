@@ -16,6 +16,7 @@ import { StateStore } from '../workspaces.js';
 import { AccountService } from './account-service.js';
 import { Accounts, type VmLogin } from './index.js';
 import { isIsolatedDir, isolatedAccountsRoot } from './isolated.js';
+import { discardStagingDirSync } from './loginStaging.js';
 
 function snapshotTree(root: string): Map<string, Buffer | string> {
   const out = new Map<string, Buffer | string>();
@@ -249,8 +250,13 @@ describe('独立账号目录（isolated）', () => {
       expect(spawnCalls).toHaveLength(0);
       expect(isIsolatedDir(accounts.dirFor(login.accountId!), 'claude')).toBe(true);
 
-      // 3. 隔离模式下 discardDir 不得删除本机账号目录
-      (accounts as unknown as { discardDir(d: string): void }).discardDir(localAccDir);
+      // 3. 隔离模式下 discardStagingDirSync 不得删除本机账号目录
+      discardStagingDirSync({
+        dir: localAccDir,
+        root: isolatedAccountsRoot('claude'),
+        family: 'claude',
+        db: store.accountDb,
+      });
       expect(fs.existsSync(localAccDir)).toBe(true);
 
       // 4. 软删除并 purge 独立账号，只删独立目录，不动本机目录

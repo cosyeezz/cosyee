@@ -47,7 +47,8 @@ import {
 import { currentModelQuota, loadQuotaFile, saveQuotaFile, scanTranscriptQuota } from './codebuddy-quota.js';
 import type { AccountRecord } from './database.js';
 import { accountUseCount, acquireAccountDiagnosticUse, acquireAccountUse, assertAccountAvailable, type AccountUseLease } from './account-purge.js';
-import { AuthFileRollbackError, lstat, mkdirPrivate, replaceAuthFiles, cleanupEmptyAccountDirs, safeRemoveAccountDir } from './fs.js';
+import { AuthFileRollbackError, lstat, mkdirPrivate, replaceAuthFiles, cleanupEmptyAccountDirs } from './fs.js';
+import { allocateStagingDir, cleanupStagingDirs, discardStagingDir, hasStagingMarker } from './loginStaging.js';
 import {
   TEST_TIMEOUT_MS,
   cleanupCodeBuddySessionFile,
@@ -568,6 +569,13 @@ export class CodeBuddyAccounts {
   init(): void {
     const id = this.activeId();
     if (id !== this.s.active) this.db.write([{ op: 'active', family: 'codebuddy', id }]);
+    const activeLoginDirs = this.login ? new Set([pathKey(this.login.loginDir)]) : undefined;
+    cleanupStagingDirs({
+      roots: [codebuddyAccountsRoot()],
+      family: 'codebuddy',
+      db: this.db,
+      activeDirs: activeLoginDirs,
+    });
     this.cleanupOrphanDirs();
   }
 
@@ -576,6 +584,7 @@ export class CodeBuddyAccounts {
       const db = this.db;
       if (db.hasReservedId({ family: 'codebuddy', id: name }) || db.hasReservedDir(full)) return false;
       if (this.login && pathKey(this.login.loginDir) === pathKey(full)) return false;
+      if (hasStagingMarker(full)) return false;
       return !lstat(credFileIn(full));
     });
   }
@@ -1051,15 +1060,6 @@ export class CodeBuddyAccounts {
     return { ...this.login.state };
   }
 
-  private allocDir(): string {
-    const root = codebuddyAccountsRoot();
-    let id = newId();
-    while (this.db.hasReservedId({ family: 'codebuddy', id }) || this.db.hasReservedDir(path.join(root, id)) || fs.existsSync(path.join(root, id))) id = newId();
-    const dir = path.join(root, id);
-    mkdirPrivate(dir);
-    return dir;
-  }
-
   private loginTarget(id: string, expected?: LoginTarget, job?: LoginJob): LoginTarget {
     if (id === 'default' || !ACCOUNT_ID_RE.test(id)) throw new HttpError(404, '账号不存在');
     const key = { family: 'codebuddy' as const, id };
@@ -1201,7 +1201,7 @@ export class CodeBuddyAccounts {
       const state: AccountLogin = { loginId: newId(), status: 'done', url: null, accountId: target?.id ?? null, error: null };
 
       if (target) {
-        const tmp = this.allocDir();
+        const tmp = allocateStagingDir({ root: codebuddyAccountsRoot(), family: 'codebuddy', db: this.db, mark: false }).dir;
         try {
           fs.copyFileSync(src, path.join(tmp, CODEBUDDY_CRED_FILE));
           await this.replaceLogin(target, tmp, 'importLocal', info);
@@ -1209,14 +1209,14 @@ export class CodeBuddyAccounts {
           if (e instanceof HttpError && e.status === 409) throw e;
           throw new HttpError(500, e instanceof AuthFileRollbackError ? e.message : '复制本机登录失败');
         } finally {
-          await this.discardDir(tmp);
+          await discardStagingDir({ dir: tmp, root: codebuddyAccountsRoot(), family: 'codebuddy', db: () => this.db });
         }
         this.deps.onChanged?.();
         this.login = { state, method: 'importLocal', proc: null, loginDir: '', target, label, timer: null, finishing: false, cancelled: false };
         return { ...state };
       }
 
-      const dir = this.allocDir();
+      const dir = allocateStagingDir({ root: codebuddyAccountsRoot(), family: 'codebuddy', db: this.db, mark: false }).dir;
       try {
         const credDir = path.join(dir, credDirRel());
         mkdirPrivate(credDir);
@@ -1226,14 +1226,14 @@ export class CodeBuddyAccounts {
         } catch { /* Windows 忽略 */ }
         ensureCodeBuddySettings(dir);
       } catch {
-        await this.discardDir(dir);
+        await discardStagingDir({ dir, root: codebuddyAccountsRoot(), family: 'codebuddy', db: () => this.db });
         throw new HttpError(500, '复制本机登录失败');
       }
       const id = path.basename(dir);
       try {
         this.commitLogin(dir, label, 'importLocal', info, null);
       } catch {
-        await this.discardDir(dir);
+        await discardStagingDir({ dir, root: codebuddyAccountsRoot(), family: 'codebuddy', db: () => this.db });
         throw new HttpError(500, '保存账号信息失败');
       }
       state.accountId = id;
@@ -1246,7 +1246,7 @@ export class CodeBuddyAccounts {
   /** 网页登录：在全新的空目录里起 codebuddy --acp 调 authenticate，拿到登录链接后等用户在浏览器里完成 */
   private startBrowserLogin(bin: string, target: LoginTarget | null, label: string): AccountLogin {
     // 重新登录也先登录到新的空目录（authenticate 对已登录的目录会先登出），成功后只替换凭据文件
-    const loginDir = this.allocDir();
+    const loginDir = allocateStagingDir({ root: codebuddyAccountsRoot(), family: 'codebuddy', db: this.db, mark: false }).dir;
     ensureCodeBuddySettings(loginDir);
     const state: AccountLogin = { loginId: newId(), status: 'starting', url: null, accountId: target?.id ?? null, error: null };
     const job: LoginJob = { state, method: 'browser', proc: null, loginDir, target, label, timer: null, finishing: false, cancelled: false };
@@ -1254,7 +1254,7 @@ export class CodeBuddyAccounts {
     try {
       proc = (this.deps.spawnAcp ?? defaultSpawnAcp)(bin, codebuddyAccountEnv(loginDir), os.tmpdir());
     } catch {
-      void this.discardDir(loginDir);
+      void discardStagingDir({ dir: loginDir, root: codebuddyAccountsRoot(), family: 'codebuddy', db: () => this.db });
       throw new HttpError(500, '无法启动 CodeBuddy');
     }
     job.proc = proc;
@@ -1322,7 +1322,7 @@ export class CodeBuddyAccounts {
       stop();
       st.status = 'failed';
       st.error = msg;
-      await this.discardDir(job.loginDir);
+      await discardStagingDir({ dir: job.loginDir, root: codebuddyAccountsRoot(), family: 'codebuddy', db: () => this.db });
       this.deps.onChanged?.();
     };
     if (job.cancelled) return fail('已取消');
@@ -1346,7 +1346,7 @@ export class CodeBuddyAccounts {
         }
         return fail('更新登录凭据失败');
       }
-      await this.discardDir(job.loginDir);
+      await discardStagingDir({ dir: job.loginDir, root: codebuddyAccountsRoot(), family: 'codebuddy', db: () => this.db });
       st.status = 'done';
       st.error = null;
       this.deps.onChanged?.();
@@ -1363,14 +1363,6 @@ export class CodeBuddyAccounts {
     st.status = 'done';
     st.error = null;
     this.deps.onChanged?.();
-  }
-
-  private async discardDir(dir: string): Promise<void> {
-    if (!dir) return;
-    try {
-      if (this.db.hasReservedDir(dir)) return;
-      await safeRemoveAccountDir(dir, codebuddyAccountsRoot());
-    } catch { /* 留着也无害，下次启动超过 1 小时会被清理 */ }
   }
 
   /** 一次性连通性测试（disabled 允许，同账号并发去重；保留 usage.quota → noteQuota 副作用；测完删本次会话文件） */

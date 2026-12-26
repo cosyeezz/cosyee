@@ -8,6 +8,7 @@ import type { AccountLogin, KiroLoginMethod } from '@cosyee/shared';
 import { API_FILE, cleanKiroEmail, isVmKiro, KIRO_DB_FILE, readApiConfig, writeApiConfig } from '../accounts/api-config.js';
 import { stripAnsi } from '../accounts/index.js';
 import { isIsolatedDir } from '../accounts/isolated.js';
+import { hasStagingMarker } from '../accounts/loginStaging.js';
 import { EngineFault, type DriverProcess } from '../engine/contract.js';
 import { HttpError } from '../workspaces.js';
 import type { KiroAccountHooks, StartKiroLoginOpts } from './login.js';
@@ -156,10 +157,11 @@ export class KiroVmLogin {
 
   constructor(private readonly o: KiroVmLoginOptions) {}
 
-  /** 启动时还原上次没有完成的登录 */
+  /** 启动时还原上次没有完成的登录（跳过带暂存标记的新登录目录） */
   recover(accounts: Array<{ dir: string }>): void {
     for (const { dir } of accounts) {
       if (!isIsolatedDir(dir, 'kirocli')) continue;
+      if (hasStagingMarker(dir)) continue;
       try { restore(dir); } catch { /* 下次登录前再还原 */ }
     }
   }
