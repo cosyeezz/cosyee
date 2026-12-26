@@ -5,8 +5,9 @@
 // 颜色阈值沿用输入框里的额度面板（severity：normal / warning / critical → 主题色 / 警告色 / 危险色）。
 // 进度条第一次出现时从 0 长到目标值（transform: scaleX + @starting-style），数据刷新时从当前值平滑过渡，减少动态效果时不动。
 import type { CSSProperties, ReactNode } from 'react';
-import type { AgyQuota, CodeBuddyCredits, CodeBuddyQuotaObserved, CodexQuota, DshAccountEntry, DshQuota, DshWallet, KiroBalance, UsageInfo, UsageSeverity } from '@cosyee/shared';
-import { CODEBUDDY_CNY_PER_CREDIT } from '@cosyee/shared';
+import type { AgyQuota, CodeBuddyCredits, CodeBuddyQuotaObserved, CodexQuota, DshAccountEntry, DshQuota, DshWallet, KiroBalance, QuotaRemainTone, UsageInfo, UsageSeverity } from '@cosyee/shared';
+import { clampQuotaPercent, classifyAgyWindow, CODEBUDDY_CNY_PER_CREDIT, codexWindowLabel, quotaRemainTone, quotaSeverity } from '@cosyee/shared';
+export { codexWindowLabel };
 import { formatCredits, formatCreditsDelta } from '../checkin/credits';
 import { limitShortTitle, resetShort } from '../usage/format';
 import { formatAbsoluteTime, formatRelativeTime } from './formatTime';
@@ -35,8 +36,6 @@ export interface QuotaWindow {
   resetText?: string;
 }
 
-const WINDOW_SHORT: Record<string, string> = { '5h': '5h', weekly: '本周' };
-
 /** Claude 订阅的各条限制 */
 export function claudeWindows(info: UsageInfo): QuotaWindow[] {
   if (!Array.isArray(info.limits)) return [];
@@ -44,7 +43,7 @@ export function claudeWindows(info: UsageInfo): QuotaWindow[] {
     key: `${l.kind}:${l.model ?? ''}:${i}`,
     label: l.kind === 'session' ? '5h' : limitShortTitle(l),
     percent: l.percent,
-    severity: l.severity,
+    severity: quotaSeverity(l.percent),
     resetsAt: l.resetsAt,
   }));
 }
@@ -54,9 +53,9 @@ export function agyWindows(q: AgyQuota): QuotaWindow[] {
   return (q.groups ?? []).flatMap((g) =>
     g.buckets.map((b) => ({
       key: `${g.name}:${b.window}`,
-      label: WINDOW_SHORT[b.window] ?? b.window,
+      label: classifyAgyWindow(b.window).label,
       percent: b.percent,
-      severity: b.severity,
+      severity: quotaSeverity(b.percent),
       resetsAt: b.resetsAt,
       group: g.name,
     })),
@@ -74,7 +73,7 @@ export function codebuddyWindows(q: readonly CodeBuddyQuotaObserved[], now = Dat
       key: `cb:${x.model}`,
       label: x.model,
       percent: x.percent,
-      severity: codexSeverity(x.percent),
+      severity: quotaSeverity(x.percent),
       resetsAt: x.resetAt,
     }));
 }
@@ -93,7 +92,7 @@ export function creditWindows(c: CodeBuddyCredits | undefined, now = Date.now())
   const ws = (c?.groups ?? [])
     .filter((g) => g.total > 0)
     .map((g) => {
-      const percent = Math.max(0, Math.min(100, Math.round((g.used / g.total) * 100)));
+      const percent = clampQuotaPercent((g.used / g.total) * 100);
       const slice = isSliceGroup(g);
       const expiry = g.expiresAt && g.expiresAt > now ? expiryText(g.expiresAt, now) : null;
       const farReset = g.resetsAt && g.resetsAt - now > 2 * DAY ? `${shortDate(g.resetsAt)}重置` : undefined;
@@ -101,7 +100,7 @@ export function creditWindows(c: CodeBuddyCredits | undefined, now = Date.now())
         key: `cr:${g.kind || g.name}`,
         label: slice ? '今日' : creditGroupLabel(g.name, g.kind),
         percent,
-        severity: codexSeverity(percent),
+        severity: quotaSeverity(percent),
         resetsAt: g.resetsAt ?? null,
         resetText: expiry ?? farReset,
         tip: `${slice ? '今日切片额度' : g.name}：已用 ${formatCredits(g.used)} / ${formatCredits(g.total)} ≈ ${cny(g.used)}，剩余 ${formatCredits(g.remain)} ≈ ${cny(g.remain)}（${PRICE_NOTE}）${
@@ -132,46 +131,27 @@ function expiryText(expiresAt: number, now: number): string {
 export function creditBriefWindow(c: CodeBuddyCredits | undefined): QuotaWindow | null {
   const slice = (c?.groups ?? []).find((g) => isSliceGroup(g) && g.total > 0);
   if (slice) {
-    const percent = Math.max(0, Math.min(100, Math.round((slice.used / slice.total) * 100)));
+    const percent = clampQuotaPercent((slice.used / slice.total) * 100);
     return {
       key: 'cr:today',
       label: '今日',
       percent,
-      severity: codexSeverity(percent),
+      severity: quotaSeverity(percent),
       resetsAt: slice.resetsAt ?? null,
       tip: `今日切片额度已用 ${formatCredits(slice.used)} / ${formatCredits(slice.total)} ≈ ${cny(slice.used)}，剩余 ${formatCredits(slice.remain)}（${PRICE_NOTE}）`,
     };
   }
   if (!c || !c.total || c.total <= 0) return null;
   const used = c.used ?? 0;
-  const percent = Math.max(0, Math.min(100, Math.round((used / c.total) * 100)));
+  const percent = clampQuotaPercent((used / c.total) * 100);
   return {
     key: 'cr:total',
     label: '积分',
     percent,
-    severity: codexSeverity(percent),
+    severity: quotaSeverity(percent),
     resetsAt: null,
     tip: `积分已用 ${formatCredits(used)} / ${formatCredits(c.total)} ≈ ${cny(used)}，剩余 ${formatCredits(c.credits)} ≈ ${cny(c.credits)}（${PRICE_NOTE}）`,
   };
-}
-
-const codexSeverity = (usedPercent: number): UsageSeverity =>
-  usedPercent >= 90 ? 'critical' : usedPercent >= 75 ? 'warning' : 'normal';
-
-/** Codex 窗口时长 → 友好名称：300 →「5 小时」、10080 →「每周」、其余按分钟 / 小时 / 天 */
-export function codexWindowLabel(windowMins: number | null, slot: 'primary' | 'secondary'): string {
-  if (windowMins == null || !Number.isFinite(windowMins) || windowMins <= 0) {
-    return slot === 'primary' ? '5 小时' : '每周';
-  }
-  if (windowMins === 300) return '5 小时';
-  if (windowMins === 10080) return '每周';
-  if (windowMins < 60) return `${Math.round(windowMins)} 分钟`;
-  if (windowMins < 1440) {
-    const h = windowMins / 60;
-    return `${Number.isInteger(h) ? h : Number(h.toFixed(1))} 小时`;
-  }
-  const d = windowMins / 1440;
-  return `${Number.isInteger(d) ? d : Number(d.toFixed(1))} 天`;
 }
 
 /** Codex 各限额分组的 primary / secondary 窗口 */
@@ -183,23 +163,23 @@ export function codexWindows(q: CodexQuota): QuotaWindow[] {
     const group = multi || (g.limitName && g.limitName.trim().toLowerCase() !== 'codex') ? rawGroup : undefined;
     const out: QuotaWindow[] = [];
     if (g.primary) {
-      const p = Math.max(0, Math.min(100, Math.round(g.primary.usedPercent)));
+      const p = clampQuotaPercent(g.primary.usedPercent);
       out.push({
         key: `${g.limitId}:primary`,
         label: codexWindowLabel(g.primary.windowMins, 'primary'),
         percent: p,
-        severity: codexSeverity(p),
+        severity: quotaSeverity(p),
         resetsAt: g.primary.resetsAt,
         group,
       });
     }
     if (g.secondary) {
-      const p = Math.max(0, Math.min(100, Math.round(g.secondary.usedPercent)));
+      const p = clampQuotaPercent(g.secondary.usedPercent);
       out.push({
         key: `${g.limitId}:secondary`,
         label: codexWindowLabel(g.secondary.windowMins, 'secondary'),
         percent: p,
-        severity: codexSeverity(p),
+        severity: quotaSeverity(p),
         resetsAt: g.secondary.resetsAt,
         group,
       });
@@ -218,12 +198,12 @@ export function kiroWindows(info: KiroBalance): QuotaWindow[] {
 
 /** 将已确认有窗口的 Kiro 月度额度转换为单条进度。 */
 export function kiroWindow(info: KiroBalance): QuotaWindow {
-  const percent = Math.min(100, Math.round((info.used / info.limit) * 100));
+  const percent = clampQuotaPercent((info.used / info.limit) * 100);
   return {
     key: 'kiro',
     label: '本月',
     percent,
-    severity: percent >= 100 ? 'critical' : percent >= 80 ? 'warning' : 'normal',
+    severity: quotaSeverity(percent),
     resetsAt: info.resetsAt,
     value: `${fmtNum(info.used)} / ${fmtNum(info.limit)}`,
   };
@@ -241,9 +221,9 @@ export function nearestWindow(ws: QuotaWindow[]): QuotaWindow | null {
 /** 剩余百分比（窗口里存的都是已用百分比） */
 export const remainingOf = (w: QuotaWindow): number => Math.max(0, Math.min(100, 100 - w.percent));
 
-/** 额度看板的颜色档：剩余 0 为 danger，≤20 为 warn */
-export type RemainTone = 'ok' | 'warn' | 'danger';
-export const remainTone = (left: number): RemainTone => (left <= 0 ? 'danger' : left <= 20 ? 'warn' : 'ok');
+/** 额度看板的颜色档：复用共享严重度（已用 ≥90% / 剩余 ≤10% 为 danger，已用 ≥75% / 剩余 ≤25% 为 warn） */
+export type RemainTone = QuotaRemainTone;
+export const remainTone: (left: number) => RemainTone = quotaRemainTone;
 
 /** 剩余最少的窗口（额度看板一行只看最紧张的那个）；剩余相同取先重置的 */
 export function tightestWindow(ws: QuotaWindow[]): QuotaWindow | null {
