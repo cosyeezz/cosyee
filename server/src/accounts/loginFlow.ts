@@ -21,6 +21,7 @@ import { EngineFault, fault } from '../engine/contract.js';
 import { pathKey } from '../paths.js';
 import type { VmLease, VmLifecycle } from '../vm/lifecycle.js';
 import { isInstallRequiredError } from '../vm/vm.js';
+import type { CommitPermit, LoginTargets } from './loginTargets.js';
 import type { AccountDatabase } from './database.js';
 import {
   allocateStagingDir,
@@ -40,18 +41,13 @@ export const DEFAULT_LOGIN_TIMEOUT_MS = 10 * 60_000;
 export const DEFAULT_CLEANUP_TIMEOUT_MS = 5_000;
 const FINISHED_FLOW_LIMIT = 64;
 
-export type VmBoundRoute = Extract<Route, { place: 'vm'; via: 'direct' | 'node' }>;
-
-/** 虚拟机账号原始网络出口绑定状态（不依赖 routeResolver，避免已移除/损坏配置误判为空） */
-export type RawNetworkBinding =
-  | { status: 'none' }
-  | { status: 'bound'; route: VmBoundRoute }
-  | { status: 'unreadable'; reason: string };
+import type { BindingWrite, RawNetworkBinding } from './loginTargets.js';
+export type { RawNetworkBinding, VmBoundRoute } from './loginTargets.js';
 
 export interface NetworkBindingOps {
   readNetworkBinding: (ref: AccountRef) => Promise<RawNetworkBinding> | RawNetworkBinding;
-  setNetworkBinding: (ref: AccountRef, route: Route) => Promise<void> | void;
-  clearNetworkBinding: (ref: AccountRef) => Promise<void> | void;
+  setNetworkBinding: (ref: AccountRef, route: Route, write: BindingWrite) => Promise<void> | void;
+  clearNetworkBinding: (ref: AccountRef, write: BindingWrite) => Promise<void> | void;
   log?: (message: string) => void;
 }
 
@@ -158,6 +154,7 @@ export async function withNetworkBindingRollback<T>(
   targetRoute: Route,
   beforeWrite: () => void,
   work: () => Promise<T> | T,
+  permit?: CommitPermit,
 ): Promise<T> {
   if (!ref || targetRoute.place !== 'vm') {
     return await work();
@@ -178,18 +175,18 @@ export async function withNetworkBindingRollback<T>(
   const rollback = async (): Promise<void> => {
     try {
       if (previous.status === 'bound') {
-        await ops.setNetworkBinding(ref, previous.route);
+        await ops.setNetworkBinding(ref, previous.route, { expected: previous, permit, rollback: true });
       } else {
-        await ops.clearNetworkBinding(ref);
+        await ops.clearNetworkBinding(ref, { expected: previous, permit, rollback: true });
       }
     } catch {
-      ops.log?.(`[network-binding] rollback-failed account=${ref.accountId}`);
+      (ops.log ?? console.error)('[network-binding] rollback-failed');
       throw fault('INTERNAL', '操作失败，且原网络出口未能恢复，请检查该账号的网络出口设置');
     }
   };
 
   try {
-    await ops.setNetworkBinding(ref, targetRoute);
+    await ops.setNetworkBinding(ref, targetRoute, { expected: previous, permit });
   } catch (writeErr) {
     await rollback();
     throw writeErr;
@@ -298,15 +295,13 @@ export interface ReplaceCheckTarget {
   excludeLockOwner?: string;
 }
 
-export interface LoginFlowManagerDeps {
+export interface LoginFlowManagerDeps extends NetworkBindingOps {
+  loginTargets: LoginTargets;
   db: AccountDatabase;
   getAdapter: (kind: AccountKind) => AccountAdapter;
   hostOnlyEngines: ReadonlySet<string>;
   vmLifecycle: VmLifecycle;
   checkRoute: (route: Route, signal: AbortSignal) => Promise<NetworkRouteCheckResult> | NetworkRouteCheckResult;
-  readNetworkBinding: (ref: AccountRef) => Promise<RawNetworkBinding> | RawNetworkBinding;
-  setNetworkBinding: (ref: AccountRef, route: Route) => Promise<void> | void;
-  clearNetworkBinding: (ref: AccountRef) => Promise<void> | void;
   /** 查重回调：检查另一处是否已有同类型同身份的活跃账号 */
   findDuplicate: (kind: AccountKind, place: AccountPlace, identityHash: string) => DuplicateMatch | null;
   /** 换位置登录成功后查目标处是否已并发出现同类型同身份的活跃账号 */
@@ -838,6 +833,7 @@ export class LoginFlowManager {
       this.disposeAbort.signal.addEventListener('abort', onDisposeAbort, { once: true });
     }
 
+    let releaseTarget: (() => void) | undefined;
     try {
       // 1. 虚拟机位置先通过 VmLifecycle 申请 login 占用
       if (flow.route.place === 'vm') {
@@ -917,6 +913,13 @@ export class LoginFlowManager {
         accountId = flow.stagedAccountId;
       }
 
+      const row = flow.mode === 'relogin' ? this.deps.db.get({ family: flow.adapter.family, id: accountId }) : null;
+      if (flow.mode === 'relogin' && !row) throw fault('ACCOUNT_NOT_FOUND', '重登账号不存在');
+      releaseTarget = this.deps.loginTargets.register({
+        machine: this.deps.machineId, type: ACCOUNT_KIND_ENGINE[flow.kind], accountId, dir,
+        generation: row?.generation ?? 1, flowId: flow.flowId, attempt: token, route: flow.route, signal: abort.signal,
+      });
+
       // 4. 启动登录超时计时器
       this.armTimeout(flow, token);
 
@@ -977,6 +980,7 @@ export class LoginFlowManager {
       }
 
       const outcome = await handle.done;
+      releaseTarget();
       if (this.isAttemptAborted(flow, token, abort)) {
         await this.cleanupFlowHandle(flow, handle, token, '登录已取消');
         return;
@@ -1077,6 +1081,7 @@ export class LoginFlowManager {
       const msg = sanitizeLoginMessage(err, '登录失败');
       await this.failFlow(flow, msg);
     } finally {
+      releaseTarget?.();
       this.disposeAbort.signal.removeEventListener('abort', onDisposeAbort);
     }
   }
@@ -1186,7 +1191,7 @@ export class LoginFlowManager {
         };
 
         const warnings: string[] = [];
-        const finalAccountId = await withNetworkBindingRollback(
+        const save = (permit?: CommitPermit) => withNetworkBindingRollback(
           {
             readNetworkBinding: this.deps.readNetworkBinding,
             setNetworkBinding: this.deps.setNetworkBinding,
@@ -1227,7 +1232,10 @@ export class LoginFlowManager {
             if (committed.id === null) throw fault('INTERNAL', '登录凭据已换入但没有写入账号库');
             return committed.id;
           },
+          permit,
         );
+        const finalAccountId = vmRef && flow.mode !== 'relogin'
+          ? await this.deps.loginTargets.committing(vmRef, save) : await save();
 
         // 写库成功后再清除暂存标记；若删标记失败绝不回退为 failed，仅记 warning 并进入 done
         try { outcome.afterCommit?.(); }

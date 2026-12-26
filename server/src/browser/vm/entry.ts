@@ -50,6 +50,7 @@ type Watcher = Awaited<ReturnType<BrowserFacade['watch']>>;
 
 /** 正在进行的账号登录。真实登录地址只在这里取用，不返回给界面。 */
 interface LoginIdentity {
+  namespaceId: string | null;
   name: string;
   loginId: string;
   page(): string | null;
@@ -77,7 +78,7 @@ export class VmBrowserEntry {
         attachBrowser: network.attachBrowser.bind(network) },
       sandbox: { open: sandbox.open.bind(sandbox), openBrowser: sandbox.openBrowser.bind(sandbox) },
       profiles: () => [...local.allTabs().map(p => ({ profileId: p.id, label: p.name })),
-        ...[...this.logins].map(([profileId, l]) => ({ profileId, label: l.name }))],
+        ...this.activeLogins().map(([profileId, l]) => ({ profileId, label: l.name }))],
       authorize: (actor, id) => {
         // 登录页里有账号凭据，只有用户能看和操作。
         if (loginProfileAccount(id) && actor.kind !== 'user') return false;
@@ -117,10 +118,15 @@ export class VmBrowserEntry {
     await this.manager?.dispose();
   }
 
+  private activeLogins() {
+    return [...this.logins].filter(([id, l]) => l.namespaceId && l.namespaceId === this.services?.browserEgress.namespaceOf(id));
+  }
+
   /** 登记一次账号登录，它的浏览器身份随即出现在身份列表里。返回的函数结束登录并关掉这个浏览器。 */
   beginLogin(type: LoginProfileType, accountId: string, label: string, loginId: string, page: () => string | null): () => Promise<void> {
     const id = loginProfileId(type, accountId);
-    const login: LoginIdentity = { name: loginProfileName(type, label), loginId, page };
+    const login: LoginIdentity = { name: loginProfileName(type, label), loginId, page,
+      namespaceId: this.services?.browserEgress.namespaceOf(id) ?? null };
     this.logins.set(id, login);
     this.facade?.notifyChanged();
     return async () => {
@@ -136,10 +142,12 @@ export class VmBrowserEntry {
   async openLogin(loginId: string): Promise<{ profile: string; name: string; targetId: string }> {
     try {
       const found = [...this.logins].find(([, l]) => l.loginId === loginId);
+      if (found && (!found[1].namespaceId || found[1].namespaceId !== this.services?.browserEgress.namespaceOf(found[0]))) throw noExit();
       const url = found?.[1].page();
       if (!found || !url) throw new HttpError(404, '登录已结束，请重新登录');
       const [id, { name }] = found;
       const s = await this.open(id, user);
+      if (this.logins.get(id) !== found[1] || found[1].namespaceId !== this.services?.browserEgress.namespaceOf(id)) throw noExit();
       const target = this.target(id, s, user) ?? await s.create(user);
       this.select(id, user, target);
       await s.operate(user, target, { type: 'navigate', url });
@@ -182,7 +190,7 @@ export class VmBrowserEntry {
           if (!this.usesGuest(p.id)) return p;
           const running = !!this.manager?.current(p.id);
           return { ...p, running, display: running ? 'hidden' : 'closed' };
-        }).concat(agent ? [] : [...this.logins].map(([id, l]) => {
+        }).concat(agent ? [] : this.activeLogins().map(([id, l]) => {
           const running = !!this.manager?.current(id);
           return { ...status.profiles[0], id, name: l.name, url: null, title: null, running, display: running ? 'hidden' : 'closed' };
         })) };
@@ -192,7 +200,7 @@ export class VmBrowserEntry {
           if (!this.usesGuest(p.id)) return p;
           const s = this.manager?.current(p.id);
           return { ...p, running: !!s, tabs: s?.list(user, this.viewing.get(p.id)?.get(user.caller)).tabs ?? [] };
-        }).concat(agent ? [] : [...this.logins].map(([id, l]) => {
+        }).concat(agent ? [] : this.activeLogins().map(([id, l]) => {
           const s = this.manager?.current(id);
           return { id, name: l.name, running: !!s, tabs: s?.list(user, this.viewing.get(id)?.get(user.caller)).tabs ?? [] };
         })) };

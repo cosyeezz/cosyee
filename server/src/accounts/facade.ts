@@ -57,11 +57,11 @@ import type { AccountAdapter } from './types.js';
 export { AccountBusyFault, getLoginInProgressInfo, LoginInProgressFault, withNetworkBindingRollback };
 export type { NetworkBindingOps, RawNetworkBinding, VmBoundRoute };
 
-export type NetworkRouteCheckResult =
-  | { ok: true }
-  | { ok: false; reason: string; code?: 'node-down' | 'unset' | 'config-broken' };
+import type { NetworkRouteCheckResult } from './loginTargets.js';
+export type { NetworkRouteCheckResult };
 
-export interface AccountFacadeBaseDeps {
+export interface AccountFacadeBaseDeps extends NetworkBindingOps {
+  loginTargets: import('./loginTargets.js').LoginTargets;
   db: AccountDatabase;
   /** 7b 的唯一位置解析入口（必填） */
   routeResolver: RouteResolver;
@@ -77,12 +77,6 @@ export interface AccountFacadeBaseDeps {
   purgeAccount: (req: AccountPurgeRequest) => Promise<void>;
   /** 校验虚拟机出口是否就绪（必填，节点在线与否） */
   checkRoute: (route: Route, signal: AbortSignal) => Promise<NetworkRouteCheckResult> | NetworkRouteCheckResult;
-  /** 读取账号在虚拟机里的原始出口绑定（必填，不走 routeResolver，避免误判为空） */
-  readNetworkBinding: (ref: AccountRef) => Promise<RawNetworkBinding> | RawNetworkBinding;
-  /** 持久化账号在虚拟机里的出口绑定（必填，direct / node） */
-  setNetworkBinding: (ref: AccountRef, route: Route) => Promise<void> | void;
-  /** 清除账号在虚拟机里的出口绑定（必填，用于写库失败时回滚） */
-  clearNetworkBinding: (ref: AccountRef) => Promise<void> | void;
   /** 推送给所有客户端的登录流程变化（已脱敏，不含 url/授权码/密钥/邮箱） */
   onLoginEvent?: (event: LoginFlowEvent) => void;
   /** 本机标识，用于构造 AccountRef，默认 'local' */
@@ -645,6 +639,7 @@ export function createAccountFacade(deps: AccountFacadeDeps): AccountFacade {
     getAdapter: adapterOfKind,
     hostOnlyEngines: hostOnly,
     vmLifecycle: deps.vmLifecycle,
+    loginTargets: deps.loginTargets,
     checkRoute: deps.checkRoute,
     readNetworkBinding: deps.readNetworkBinding,
     setNetworkBinding: deps.setNetworkBinding,
@@ -980,9 +975,10 @@ export function createAccountFacade(deps: AccountFacadeDeps): AccountFacade {
                   );
                   const verifyRestore = () => recheckOriginAndCandidates([candidate]);
 
-                  await withNetworkBindingRollback(
+                  const ref = accountRefOf(resolvedKind, candidate.id);
+                  const restore = (permit?: import('./loginTargets.js').CommitPermit) => withNetworkBindingRollback(
                     bindingOps,
-                    targetRoute.place === 'vm' ? accountRefOf(resolvedKind, candidate.id) : null,
+                    ref,
                     targetRoute,
                     verifyRestore,
                     () => {
@@ -1006,7 +1002,10 @@ export function createAccountFacade(deps: AccountFacadeDeps): AccountFacade {
                       ];
                       deps.db.write(changes);
                     },
+                    permit,
                   );
+                  if (targetRoute.place === 'vm') await deps.loginTargets.committing(ref, restore);
+                  else await restore();
                   deps.log?.(`[account-facade] relocate-restored kind=${resolvedKind} from=${row.id} to=${candidate.id} place=${targetRoute.place}`);
                   return {
                     status: 'restored',

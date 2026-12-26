@@ -31,19 +31,7 @@ export function createKiroCliAdapter(o: AdapterOptions & { instances: KiroAccess
         ...o.disabledCapabilities,
         skills: 'Kiro 文档对自定义 agent 是否默认继承 skills 互相矛盾，chat.disableInheritingDefaultResources 是 CLI 全局/工作区设置，ACP _meta 无法按会话传入，excludedTools 只排除工具不等于关闭原生 skills 资源发现',
       },
-    }, (a, sandbox) => {
-      if (!!a.vm !== sandbox) throw fault('ACCOUNT_UNAVAILABLE', a.vm ? '这个账号只能在虚拟机里使用' : '请重新添加账号，在虚拟机里登录');
-      const site = homeSite(a, sandbox, '.kiro');
-      if (a.vm) site.auth = 'cli';
-      site.env = {
-        KIRO_HOME: site.home,
-        KIRO_TEST_DB_PATH: site.home + '/data.sqlite3',
-        KIRO_DISABLE_SESSION_TITLE_LLM: '1',
-        // 沙箱 /mnt 仅 256m，Kiro 3.14 运行时由安装阶段预解包到只读 /cli/runtime 跨账号复用。
-        ...(sandbox ? { KIRO_RUNTIME_DIR: '/cli/runtime' } : {}),
-      };
-      return site;
-    }, async (ctx, cli) => createAcpDriver('kirocli', ctx, cli), async (op, ref) => {
+    }, kiroSite, async (ctx, cli) => createAcpDriver('kirocli', ctx, cli), async (op, ref) => {
       if (await cliAuth(ref)) throw fault('UNSUPPORTED', '这个账号的登录信息只在虚拟机里');
       if (op === 'kiro.apiKey') return (await get(ref)).apiKey();
       if (op !== 'kiro.accessToken') throw fault('UNSUPPORTED', '未知的 Kiro 操作');
@@ -54,8 +42,22 @@ export function createKiroCliAdapter(o: AdapterOptions & { instances: KiroAccess
     });
 }
 
+export function kiroSite(a: Parameters<typeof homeSite>[0], sandbox: boolean) {
+  if (!!a.vm !== sandbox) throw fault('ACCOUNT_UNAVAILABLE', a.vm ? '这个账号只能在虚拟机里使用' : '请重新添加账号，在虚拟机里登录');
+  const site = homeSite(a, sandbox, '.kiro');
+  if (a.vm) site.auth = 'cli';
+  site.env = {
+    KIRO_HOME: site.home,
+    KIRO_TEST_DB_PATH: site.home + '/data.sqlite3',
+    KIRO_DISABLE_SESSION_TITLE_LLM: '1',
+    // 沙箱 /mnt 仅 256m，Kiro 3.14 运行时由安装阶段预解包到只读 /cli/runtime 跨账号复用。
+    ...(sandbox ? { KIRO_RUNTIME_DIR: '/cli/runtime' } : {}),
+  };
+  return site;
+}
+
 /** 在账号的沙箱里运行一条 kiro-cli 登录相关命令，与会话用同一个目录和网络 */
-export async function spawnKiroLogin(adapter: EngineAdapter, placement: Pick<Placement, 'resolve' | 'spawn'>, ref: AccountRef,
+export async function spawnKiroLogin(adapter: Pick<EngineAdapter, 'site'>, placement: Pick<Placement, 'resolve' | 'spawn'>, ref: AccountRef,
   args: readonly string[], signal: AbortSignal): Promise<DriverProcess> {
   if (placement.resolve(ref).mode !== 'vm') throw fault('UNSUPPORTED', '只能在虚拟机里登录 Kiro 命令行');
   const { home, env, unset } = await adapter.site(ref.accountId, 'sandbox');

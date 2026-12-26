@@ -1,7 +1,7 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { hostname } from 'node:os';
 import {
-  TOPOLOGY_ROUTES, topologyMemberKey as key,
+  DIRECT_NAMESPACE_ID, TOPOLOGY_ROUTES, topologyMemberKey as key, type Route, type TopologyChange,
   type AccountRef, type EgressInfo, type EngineAccountInfo, type EngineVmStatus,
   type ServerMsg,
   type TopologyApply, type TopologyImpact, type TopologyMember, type TopologyMemberInfo, type TopologyNode,
@@ -11,6 +11,7 @@ import {
   EngineFault, fault, type AccountGate, type BrowserEgress, type BrowserProfileLookup,
   type EgressBindings, type EngineSessionLookup, type VmHost,
 } from '../engine/contract.js';
+import type { ActiveLogin, BindingWrite, NetworkRouteCheckResult, RawNetworkBinding } from '../accounts/loginTargets.js';
 import { plan } from './changes.js';
 import { vmGateways, type GatewayDriver } from './gateway.js';
 import { changedSpaces, NamespaceNetworks } from './network.js';
@@ -144,7 +145,8 @@ export class TopologyService {
       },
       beforeStop: () => this.beginIntentionalStop(),
     });
-    this.network = new NamespaceNetworks(o.gateways ?? vmGateways(o.vm, this.lifecycle), () => this.config);
+    this.network = new NamespaceNetworks(o.gateways ?? vmGateways(o.vm, this.lifecycle), () => this.config,
+      target => this.loginChanged(target));
     const lookup = (m: TopologyMember) => this.bindingsByKey.get(key(m)) ?? null;
     const info = (id: string | null): EgressInfo => {
       if (id === null) return { mode: 'direct', state: 'ok' };
@@ -163,13 +165,21 @@ export class TopologyService {
     this.browserEgress = {
       namespaceOf: profileId => {
         const login = loginProfileAccount(profileId);
-        return lookup(login ? { kind: 'account', ...login } : { kind: 'browser', profileId });
+        if (!login) return lookup({ kind: 'browser', profileId });
+        return this.loginTargets.lookup({ machine: o.machine, ...login })?.namespaceId || null;
       },
-      info: id => info(this.browserEgress.namespaceOf(id)),
+      info: id => {
+        const namespaceId = this.browserEgress.namespaceOf(id);
+        return !namespaceId && loginProfileAccount(id) ? { mode: 'proxy', state: 'blocked' } : info(namespaceId);
+      },
       onChange: this.browserEvents.on,
     };
     this.release.push(
-      this.network.onState(id => this.notify(this.config.bindings.filter(b => b.namespaceId === id))),
+      this.network.onState(id => {
+        const login = this.network.loginTarget(id);
+        if (login) this.loginChanged(login);
+        else if (!id.startsWith('login:')) this.notify(this.config.bindings.filter(b => b.namespaceId === id));
+      }),
       this.lifecycle.onStatus(() => this.changed()),
       o.vm.onState(s => {
         this.lastKnownVmStatus = { ...s };
@@ -185,6 +195,12 @@ export class TopologyService {
     );
   }
 
+  get loginTargets() { return this.network.loginTargets; }
+
+  private loginChanged(target: ActiveLogin) {
+    if (loginProfileType(target.type)) this.browserEvents.emit([loginProfileId(target.type, target.accountId)]);
+  }
+
   private index() {
     this.bindingsByKey = new Map(this.config.bindings.map(b => [key(b), b.namespaceId]));
   }
@@ -195,8 +211,7 @@ export class TopologyService {
 
   private notify(members: TopologyMember[]) {
     this.accountEvents.emit(members.filter(account).map(m => this.ref(m)));
-    this.browserEvents.emit([...members.filter(browser).map(m => m.profileId),
-      ...members.filter(account).flatMap(m => loginProfileType(m.type) ? [loginProfileId(m.type, m.accountId)] : [])]);
+    this.browserEvents.emit(members.filter(browser).map(m => m.profileId));
     this.changed();
   }
 
@@ -231,6 +246,99 @@ export class TopologyService {
     const ns = this.config.namespaces.find(n => n.id === namespaceId);
     if (!ns || !ns.nodeId) return null;
     return this.config.nodes.some(n => n.id === ns.nodeId) ? ns.nodeId : null;
+  }
+
+  readonly checkRoute = async (route: Route, signal: AbortSignal): Promise<NetworkRouteCheckResult> => {
+    if (signal.aborted) return { ok: false, reason: '已取消核验' };
+    if (route.place === 'host') return { ok: true };
+    if (route.via === 'unset') return { ok: false, code: 'unset', reason: '请先选择网络出口' };
+    if (this.closed || this.o.blocked !== undefined || this.o.readOnly)
+      return { ok: false, code: 'config-broken', reason: '网络配置不可用' };
+    const proxy = route.via === 'direct' ? 'direct' : this.config.nodes.find(n => n.id === route.nodeId)?.proxy;
+    if (!proxy) return { ok: false, code: 'config-broken', reason: '所选节点不存在' };
+    const version = this.config.version;
+    try {
+      await this.network.test(proxy, signal);
+      if (version !== this.config.version || this.closed) return { ok: false, reason: '网络配置已变化，请重试' };
+      if (!signal.aborted) return { ok: true };
+    } catch { /* 不透传驱动异常 */ }
+    return signal.aborted ? { ok: false, reason: '已取消核验' }
+      : { ok: false, code: 'node-down', reason: '所选网络出口核验失败' };
+  };
+
+  // 读结果本身是一次性写入凭据，不把内部快照或节点配置交给调用方。
+  private readonly snapshots = new WeakMap<RawNetworkBinding, {
+    member: string; before: Configuration; after?: Configuration; used?: boolean;
+  }>();
+
+  readonly readNetworkBinding = async (ref: AccountRef): Promise<RawNetworkBinding> => {
+    const unreadable: RawNetworkBinding = { status: 'unreadable', reason: '网络出口配置不可读' };
+    if (this.closed || this.o.blocked !== undefined || ref.machine !== this.o.machine) return unreadable;
+    try {
+      const before = this.config;
+      if (digest(await this.store.read()) !== digest(before) || before !== this.config) return unreadable;
+      const id = this.bindings.namespaceOf(ref);
+      let result: RawNetworkBinding = { status: 'none' };
+      if (id !== null) {
+        const nodeId = this.nodeIdOf(id);
+        if (!nodeId && id !== DIRECT_NAMESPACE_ID) return unreadable;
+        result = { status: 'bound', route: nodeId ? { place: 'vm', via: 'node', nodeId } : { place: 'vm', via: 'direct' } };
+      }
+      this.snapshots.set(result, { member: key({ kind: 'account', type: ref.type, accountId: ref.accountId }), before });
+      return result;
+    } catch { return unreadable; }
+  };
+
+  readonly setNetworkBinding = async (ref: AccountRef, route: Route, write: BindingWrite) => {
+    if (route.place !== 'vm' || (route.via !== 'direct' && (route.via !== 'node' || !route.nodeId)))
+      throw fault('CONFLICT', '请先选择网络出口');
+    await this.writeBinding(ref, route, write);
+  };
+
+  readonly clearNetworkBinding = async (ref: AccountRef, write: BindingWrite) => {
+    await this.writeBinding(ref, null, write);
+  };
+
+  private async writeBinding(ref: AccountRef, route: Route | null, write: BindingWrite) {
+    const member: Account = { kind: 'account', type: ref.type, accountId: ref.accountId };
+    const conflict = () => fault('CONFLICT', '账号或网络出口已变化，请重新确认');
+    const snapshot = this.snapshots.get(write.expected);
+    if (!snapshot || ref.machine !== this.o.machine || snapshot.member !== key(member)) throw conflict();
+    if (write.rollback && !snapshot.after) return;
+    if (this.closed || this.o.blocked !== undefined || (this.o.readOnly && route) ||
+        this.config !== (write.rollback ? snapshot.after : snapshot.before)) throw conflict();
+    if (!write.rollback && snapshot.used) throw conflict();
+    snapshot.used = true;
+    const changes: TopologyChange[] = [];
+    if (write.rollback) {
+      const oldId = snapshot.before.bindings.find(b => key(b) === key(member))?.namespaceId ?? null;
+      const old = snapshot.before.namespaces.find(n => n.id === oldId);
+      if (old && old.kind !== 'direct' && !this.config.namespaces.some(n => n.id === old.id))
+        changes.push({ op: 'namespace.create', id: old.id, name: old.name, nodeId: old.nodeId });
+      changes.push({ op: 'bind', member, namespaceId: oldId });
+    } else if (!route) {
+      if (!this.bindings.namespaceOf(ref)) return;
+      changes.push({ op: 'assign', member, nodeId: null });
+    } else if (route.place === 'vm' && route.via === 'node') {
+      changes.push({ op: 'assign', member, nodeId: route.nodeId });
+    } else changes.push({ op: 'assign', member, direct: true });
+    const request = { version: this.config.version, changes };
+    const staged = this.loginTargets.permitsCommit(ref, write.permit) ? member : undefined;
+    const preview = await this.prepare(request, undefined, staged);
+    const p = await this.prepare(request, preview, staged);
+    if (preview.expires <= Date.now() || preview.scope !== p.scope || preview.catalogId !== p.catalogId ||
+        p.blocked || p.moves.some(m => key(m.member) !== key(member)) || p.impact.browsers.length ||
+        p.impact.sessions.some(s => s.running) || (p.moves.length && this.o.gate.holders(ref).length) ||
+        (staged && !this.loginTargets.permitsCommit(ref, write.permit))) throw conflict();
+    if (!p.moves.length) return;
+    try {
+      await this.publishPlan(p);
+    } catch (err) {
+      if (err instanceof EngineFault && err.code === 'CONFLICT') throw conflict();
+      throw fault('INTERNAL', '网络出口保存失败');
+    } finally {
+      if (this.config === p.next && !write.rollback) snapshot.after = p.next;
+    }
   }
 
   invalidateLegacy() {
@@ -350,9 +458,16 @@ export class TopologyService {
   }
 
   /** 不从客户端接收候选配置。只留有时限、数量受限的一次性快照，应用时不再次下载订阅。 */
-  private async prepare(request: TopologyRequest, previous?: Entry): Promise<Entry> {
+  private async prepare(request: TopologyRequest, previous?: Entry, staged?: Account): Promise<Entry> {
     this.version(request);
     const { members } = await this.catalog(this.lifecycle.status());
+    if (staged) {
+      const prior = members.find(m => key(m.member) === key(staged));
+      if (prior && !prior.missing) throw fault('CONFLICT', '账号已变化，请重新确认');
+      if (prior) members.splice(members.indexOf(prior), 1);
+      members.push({ member: staged, label: '待提交账号', groupLabel: staged.type,
+        namespaceId: prior?.namespaceId ?? null, active: 0 });
+    }
     const catalogId = digest(members.map(({ active, ...m }) => m));
     const reuse = previous && previous.catalogId === catalogId;
     const { next, moves, blocked } = reuse ? previous : await plan(this.config, request.changes, members, {
@@ -422,6 +537,12 @@ export class TopologyService {
       this.previews.set(p.impact.token, p);
       throw new ImpactConflict(p.impact);
     }
+    await this.publishPlan(p);
+    return this.view();
+  }
+
+  private async publishPlan(p: Entry) {
+    if (this.closed || this.applying || this.config.version + 1 !== p.next.version) throw fault('CONFLICT', '拓扑已变化，请重新预览');
     check(!p.impact.blocked, '当前变更无法应用');
     this.applying = true;
     try {
@@ -451,7 +572,6 @@ export class TopologyService {
     } finally {
       this.applying = false;
     }
-    return this.view();
   }
 
   /** 标记即将主动停止虚拟机，使期间收到的 stopped 回到 idle；返回的释放函数幂等。 */
