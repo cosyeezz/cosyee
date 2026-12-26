@@ -199,6 +199,12 @@ function isNonEmptyString(value: unknown): value is string {
   return typeof value === 'string' && value.length > 0;
 }
 
+/** 异常说明：没有内容的异常也必须给出可见文字，否则队首会无理由停住 */
+function errorText(e: unknown): string {
+  const text = (e instanceof Error ? e.message : String(e ?? '')).trim();
+  return text || '出现未知错误，请重试';
+}
+
 /** 选取不覆盖既有 `.imported` 备份的目标文件名，避免退回旧版再升级时覆盖旧备份。 */
 function pickImportedTarget(filePath: string): string {
   const base = `${filePath}.imported`;
@@ -253,7 +259,7 @@ export class SessionMailbox implements Mailbox {
     if (this.env?.onReady) {
       this.unsubEnv = this.env.onReady((sessionId) => {
         void this.handleEnvReady(sessionId).catch((e) => {
-          this.logger.warn('[mailbox] 处理环境就绪通知异常:', e instanceof Error ? e.message : e);
+          this.logger.warn('[mailbox] 处理环境就绪通知异常:', errorText(e));
         });
       });
     }
@@ -268,7 +274,7 @@ export class SessionMailbox implements Mailbox {
       try {
         fn(...args);
       } catch (e) {
-        this.logger.warn(`[mailbox] ${name}通知回调异常:`, e instanceof Error ? e.message : e);
+        this.logger.warn(`[mailbox] ${name}通知回调异常:`, errorText(e));
       }
     };
   }
@@ -294,7 +300,7 @@ export class SessionMailbox implements Mailbox {
           this.releaseSync(sid, 'env');
         }
       } catch (e) {
-        this.logger.warn(`[mailbox] 同步环境状态失败 (${sid}):`, e instanceof Error ? e.message : e);
+        this.logger.warn(`[mailbox] 同步环境状态失败 (${sid}):`, errorText(e));
       }
     }
   }
@@ -308,21 +314,12 @@ export class SessionMailbox implements Mailbox {
         if (this.liveEnvNeedsWait(sid)) continue;
         if (this.recordedHoldReasons(sid).includes('env')) {
           this.releaseSync(sid, 'env');
-        } else if (
-          !this.disposed &&
-          (this.urgentCount.get(sid) ?? 0) === 0 &&
-          !this.store.receipts.hasPending(sid) &&
-          this.recordedHoldReasons(sid).length === 0 &&
-          !this.liveEnvNeedsWait(sid)
-        ) {
-          // 按当前状态判断：即使之前未记过 env 暂扣（如 sendNow 结束瞬间环境未就绪），队列非空且队首无暂扣时也安排投递一次
-          const head = this.store.pending(sid, true)[0];
-          if (head && readItemHoldReasons(head).length === 0) {
-            this.schedulePump(sid);
-          }
+        } else {
+          // 按当前状态判断：即使之前未记过 env 暂扣（如 sendNow 结束瞬间环境未就绪）也唤醒一次
+          this.wakeHead(sid);
         }
       } catch (e) {
-        this.logger.warn(`[mailbox] 环境就绪释放失败 (${sid}):`, e instanceof Error ? e.message : e);
+        this.logger.warn(`[mailbox] 环境就绪释放失败 (${sid}):`, errorText(e));
       }
     }
   }
@@ -526,15 +523,7 @@ export class SessionMailbox implements Mailbox {
     this.onQueueChange?.(sessionId);
 
     // 若撤回的是卡住队列的队首，唤醒后续未暂扣消息继续投递
-    if (
-      !empty &&
-      !this.disposed &&
-      !this.store.receipts.hasPending(sessionId) &&
-      this.recordedHoldReasons(sessionId).length === 0 &&
-      !this.liveEnvNeedsWait(sessionId)
-    ) {
-      this.schedulePump(sessionId);
-    }
+    if (!empty) this.wakeHead(sessionId);
 
     return { ok: true, text };
   }
@@ -577,7 +566,7 @@ export class SessionMailbox implements Mailbox {
         if (left <= 0) {
           this.urgentCount.delete(sessionId);
           // 最后一个立即发送无论正常返回还是抛错，都按当前状态判断是否唤醒队首（一次事件只试一次，不自动循环）
-          this.wakeAfterUrgent(sessionId);
+          this.wakeHead(sessionId);
         } else {
           this.urgentCount.set(sessionId, left);
         }
@@ -622,28 +611,32 @@ export class SessionMailbox implements Mailbox {
         error: this.getItemError(sessionId, messageId) ?? '会话当前无法立即发送',
       };
     } catch (e) {
-      const msg = e instanceof Error ? e.message : String(e);
+      const msg = errorText(e);
       this.logger.warn(`[mailbox] 立即发送异常 (${sessionId}/${messageId}):`, msg);
       return { ok: false, code: 500, error: msg };
     }
   }
 
-  private wakeAfterUrgent(sessionId: string): void {
+  /**
+   * 撤回、处置、解除暂扣、环境就绪、最后一个立即发送结束后共用的唤醒：队首现在能发就安排投递一次。
+   * 状态读取抛错时照样安排，由投递循环重新判断；仍读不出则在队首留下可见原因，不会无理由停住。
+   */
+  private wakeHead(sessionId: string): void {
     if (this.disposed || (this.urgentCount.get(sessionId) ?? 0) > 0) return;
     try {
+      const head = this.store.pending(sessionId, true)[0];
       if (
-        !this.store.receipts.hasPending(sessionId) &&
-        this.recordedHoldReasons(sessionId).length === 0 &&
-        !this.liveEnvNeedsWait(sessionId)
+        !head ||
+        this.store.receipts.hasPending(sessionId) ||
+        this.recordedHoldReasons(sessionId).length > 0 ||
+        this.liveEnvNeedsWait(sessionId)
       ) {
-        const head = this.store.pending(sessionId, true)[0];
-        if (head && readItemHoldReasons(head).length === 0) {
-          this.schedulePump(sessionId);
-        }
+        return;
       }
     } catch (e) {
-      this.logger.warn(`[mailbox] sendNow 后补唤醒失败 (${sessionId}):`, e instanceof Error ? e.message : e);
+      this.logger.warn(`[mailbox] 唤醒前读取状态失败，改由投递循环重新判断 (${sessionId}):`, errorText(e));
     }
+    this.schedulePump(sessionId);
   }
 
   /** 对会话施加一种暂扣原因，并将所有未投递项标记为暂扣（可与其它原因叠加）。 */
@@ -705,15 +698,7 @@ export class SessionMailbox implements Mailbox {
     if (changed) this.onQueueChange?.(sessionId);
 
     // 落库后只安排异步投递，不等待耗时的引擎启动或投递完成
-    if (
-      !this.disposed &&
-      (this.urgentCount.get(sessionId) ?? 0) === 0 &&
-      this.recordedHoldReasons(sessionId).length === 0 &&
-      !this.liveEnvNeedsWait(sessionId) &&
-      !this.store.receipts.hasPending(sessionId)
-    ) {
-      this.schedulePump(sessionId);
-    }
+    this.wakeHead(sessionId);
   }
 
   /**
@@ -751,14 +736,7 @@ export class SessionMailbox implements Mailbox {
     this.onQueueChange?.(sessionId);
 
     // 落库后只安排异步投递，不等待投递完成
-    if (
-      !this.disposed &&
-      !this.store.receipts.hasPending(sessionId) &&
-      this.recordedHoldReasons(sessionId).length === 0 &&
-      !this.liveEnvNeedsWait(sessionId)
-    ) {
-      this.schedulePump(sessionId);
-    }
+    this.wakeHead(sessionId);
 
     return { ok: true };
   }
@@ -778,7 +756,7 @@ export class SessionMailbox implements Mailbox {
     try {
       names = fs.readdirSync(queuesDir).sort();
     } catch (e) {
-      this.logger.warn(`[mailbox] 读取旧队列目录失败: ${queuesDir}`, e instanceof Error ? e.message : e);
+      this.logger.warn(`[mailbox] 读取旧队列目录失败: ${queuesDir}`, errorText(e));
       return report;
     }
 
@@ -798,7 +776,7 @@ export class SessionMailbox implements Mailbox {
       try {
         raw = JSON.parse(fs.readFileSync(filePath, 'utf8'));
       } catch (e) {
-        this.logger.warn(`[mailbox] 旧队列文件损坏，原样保留: ${name}`, e instanceof Error ? e.message : e);
+        this.logger.warn(`[mailbox] 旧队列文件损坏，原样保留: ${name}`, errorText(e));
         report.corruptFiles.push(name);
         continue;
       }
@@ -860,7 +838,7 @@ export class SessionMailbox implements Mailbox {
           }
         });
       } catch (e) {
-        this.logger.warn(`[mailbox] 导入旧队列写库失败，跳过并保留原文件: ${name}`, e instanceof Error ? e.message : e);
+        this.logger.warn(`[mailbox] 导入旧队列写库失败，跳过并保留原文件: ${name}`, errorText(e));
         report.failedFiles.push(name);
         continue;
       }
@@ -874,7 +852,7 @@ export class SessionMailbox implements Mailbox {
       } catch (e) {
         this.logger.warn(
           `[mailbox] 旧队列已入库但改名失败（下次启动靠去重补改名）: ${name}`,
-          e instanceof Error ? e.message : e,
+          errorText(e),
         );
         report.failedFiles.push(name);
         continue;
@@ -932,7 +910,7 @@ export class SessionMailbox implements Mailbox {
           await this.pumpLoop(sessionId);
         } while (this.pumpAgain.has(sessionId) && !this.disposed);
       } catch (e) {
-        const msg = e instanceof Error ? e.message : String(e);
+        const msg = errorText(e);
         this.logger.warn(`[mailbox] 投递循环异常 (${sessionId}):`, msg);
         this.markHeadStopped(sessionId, msg);
       } finally {
@@ -952,7 +930,7 @@ export class SessionMailbox implements Mailbox {
       this.setItemError(sessionId, head.messageId, error);
       this.onQueueChange?.(sessionId);
     } catch (e) {
-      this.logger.warn(`[mailbox] 记录队首停住原因失败 (${sessionId}):`, e instanceof Error ? e.message : e);
+      this.logger.warn(`[mailbox] 记录队首停住原因失败 (${sessionId}):`, errorText(e));
     }
   }
 
@@ -1082,7 +1060,7 @@ export class SessionMailbox implements Mailbox {
     try {
       prepared = await this.delivery.prepare(sessionId, item, urgent ? { urgent: true } : undefined);
     } catch (e) {
-      const msg = e instanceof Error ? e.message : String(e);
+      const msg = errorText(e);
       prepared = { status: 'deferred', error: msg };
     }
 
@@ -1151,7 +1129,7 @@ export class SessionMailbox implements Mailbox {
             })
           : this.store.receipts.reserve(sessionId, attempt, [item], 'prompt', { binding });
     } catch (e) {
-      const msg = e instanceof Error ? e.message : String(e);
+      const msg = errorText(e);
       this.logger.warn(`[mailbox] 投递预留落盘失败 (${sessionId}/${item.messageId}):`, msg);
       this.setItemError(sessionId, item.messageId, msg);
       this.onQueueChange?.(sessionId);
@@ -1168,7 +1146,7 @@ export class SessionMailbox implements Mailbox {
     try {
       outcome = await this.delivery.deliver(sessionId, item, claim, urgent ? { urgent: true } : undefined);
     } catch (e) {
-      const msg = e instanceof Error ? e.message : String(e);
+      const msg = errorText(e);
       outcome = { status: 'unknown', error: msg };
     }
 
@@ -1185,7 +1163,7 @@ export class SessionMailbox implements Mailbox {
       } catch (e) {
         this.logger.warn(
           `[mailbox] 结清已确认回执失败（可能数据库已关闭）(${sessionId}/${item.messageId}):`,
-          e instanceof Error ? e.message : e,
+          errorText(e),
         );
       } finally {
         this.activeDeliveries.delete(claim.attempt);
@@ -1201,7 +1179,7 @@ export class SessionMailbox implements Mailbox {
       } catch (e) {
         this.logger.warn(
           `[mailbox] 释放延迟投递回执失败（可能数据库已关闭）(${sessionId}/${item.messageId}):`,
-          e instanceof Error ? e.message : e,
+          errorText(e),
         );
       } finally {
         this.activeDeliveries.delete(claim.attempt);
@@ -1217,10 +1195,10 @@ export class SessionMailbox implements Mailbox {
     return 'unknown';
   }
 
+  /** 必须是本次投递自己的回执已确认，且原始队列里已经没有这条消息（不能用会排除已确认消息的投递视图） */
   private settledElsewhere(sessionId: string, messageId: string, attempt: string): boolean {
-    return this.store.receipts.stateOf(sessionId, messageId)?.state === 'confirmed'
-      && !this.store.receipts.hasPending(sessionId, attempt)
-      && !this.store.pending(sessionId, true).some((entry) => entry.messageId === messageId);
+    return this.store.receipts.confirmedBy(sessionId, messageId, attempt)
+      && !this.store.pending(sessionId).some((entry) => entry.messageId === messageId);
   }
 
   private isStillPending(sessionId: string, messageId: string): boolean {
@@ -1259,7 +1237,7 @@ export class SessionMailbox implements Mailbox {
       try {
         this.applyHoldSync(sessionId, holdReason);
       } catch (e) {
-        this.logger.warn(`[mailbox] 写入延迟暂扣失败 (${sessionId}/${messageId}):`, e instanceof Error ? e.message : e);
+        this.logger.warn(`[mailbox] 写入延迟暂扣失败 (${sessionId}/${messageId}):`, errorText(e));
       }
     } else {
       this.onQueueChange?.(sessionId);

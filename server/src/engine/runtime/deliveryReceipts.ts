@@ -332,6 +332,12 @@ export class DeliveryReceipts {
     return { state: String(row.state), ...(typeof row.replacement === 'string' && { replacement: row.replacement }) };
   }
 
+  /** 这条消息是否由指定的那次投递确认；换过一次投递的不算 */
+  confirmedBy(sessionId: string, messageId: string, attempt: string): boolean {
+    return !!this.sql("SELECT 1 FROM delivery_receipts WHERE s=? AND id=? AND attempt=? AND state='confirmed'")
+      .get(sessionId, messageId, attempt);
+  }
+
   protectedId(sessionId: string, messageId: string): boolean {
     return !!this.sql("SELECT 1 FROM delivery_receipts WHERE s=? AND id=? AND state='reserved'")
       .get(sessionId, messageId);

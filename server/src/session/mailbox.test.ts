@@ -2649,6 +2649,127 @@ describe('SessionMailbox', () => {
     store.close();
   });
 
+  it.each(['sendNow', 'cancel', 'release', 'resolve'] as const)(
+    '[返工5] %s 结束时唤醒前读取环境抛错一次，队首仍自动发出',
+    async (mode) => {
+      const store = openStore(path.join(createTempDir(), 'engine.db'));
+      const sid = `s-r5-${mode}`;
+      saveSessionRecord(store, sid);
+      const sent: string[] = [];
+      let armed = false;
+      let gated = mode === 'cancel';
+      const mb = new SessionMailbox({
+        store,
+        logger: { warn: () => {} },
+        env: {
+          needsWait: () => {
+            if (armed) {
+              armed = false;
+              throw new Error('wake read');
+            }
+            return false;
+          },
+        },
+        delivery: {
+          prepare: async () => gated ? { status: 'busy' } : { status: 'ready', reservation: { kind: 'prompt' } },
+          deliver: async (_id, item, _claim, opts) => {
+            sent.push(item.messageId);
+            if (opts?.urgent) armed = true;
+            return mode === 'resolve' && item.messageId === 'a' ? { status: 'unknown', error: 'x' } : { status: 'confirmed' };
+          },
+        },
+      });
+      if (mode === 'release') await mb.hold(sid, 'compact');
+      const accepted = Promise.all([
+        mb.accept({ sessionId: sid, messageId: 'a', text: 'a', mode: 'later' }),
+        mb.accept({ sessionId: sid, messageId: 'b', text: 'b', mode: 'later' }),
+      ]);
+      if (mode === 'sendNow') {
+        expect(await mb.sendNow(sid, 'b')).toEqual({ ok: true });
+      } else {
+        await accepted;
+        await mb.whenIdle(sid);
+        gated = false;
+        armed = true;
+        if (mode === 'cancel') expect((await mb.cancel(sid, 'a')).ok).toBe(true);
+        if (mode === 'release') await mb.release(sid, 'compact');
+        if (mode === 'resolve') expect(await mb.resolve(sid, 'a', 'discard')).toEqual({ ok: true });
+      }
+      await accepted;
+      await mb.whenIdle(sid);
+      expect(armed).toBe(false);
+      expect(sent).toEqual({ sendNow: ['b', 'a'], cancel: ['b'], release: ['a', 'b'], resolve: ['a', 'b'] }[mode]);
+      expect(mb.entries(sid)).toEqual([]);
+      mb.dispose();
+      store.close();
+    },
+  );
+
+  it('[返工5] 投递循环以没有内容的异常中断时，队首仍有可见原因', async () => {
+    const store = openStore(path.join(createTempDir(), 'engine.db'));
+    saveSessionRecord(store, 's-r5-empty');
+    let armed = false;
+    let calls = 0;
+    const mb = new SessionMailbox({
+      store,
+      logger: { warn: () => {} },
+      env: {
+        needsWait: () => {
+          if (armed) {
+            armed = false;
+            throw new Error();
+          }
+          return false;
+        },
+      },
+      delivery: {
+        prepare: async () => {
+          armed = ++calls === 1;
+          return { status: 'ready', reservation: { kind: 'prompt' } };
+        },
+        deliver: async () => ({ status: 'confirmed' }),
+      },
+    });
+    await mb.accept({ sessionId: 's-r5-empty', messageId: 'x', text: 'x', mode: 'later' });
+    await mb.whenIdle('s-r5-empty');
+    expect(mb.entries('s-r5-empty')[0]?.error).toBe('出现未知错误，请重试');
+    mb.dispose();
+    store.close();
+  });
+
+  it.each(['noAck', 'otherAttempt'] as const)(
+    '[返工5] 回执虽已确认但不是本次投递结清出队时（%s），立即发送不得报成功',
+    async (mode) => {
+      const store = openStore(path.join(createTempDir(), 'engine.db'));
+      const sid = `s-r5-${mode}`;
+      saveSessionRecord(store, sid);
+      const mb = new SessionMailbox({
+        store,
+        logger: { warn: () => {} },
+        delivery: {
+          prepare: async (_id, _item, opts) =>
+            opts?.urgent ? { status: 'ready', reservation: { kind: 'prompt' } } : { status: 'busy' },
+          deliver: async (id, item, claim) => {
+            if (mode === 'noAck') {
+              expect(store.receipts.confirm(claim, () => {})).toBe(true);
+            } else {
+              expect(store.receipts.release(claim)).toBe(true);
+              const other = store.receipts.reserve(id, 'other', [item], 'prompt');
+              expect(other && store.receipts.confirm(other, (mid) => store.acknowledge(id, mid))).toBe(true);
+            }
+            return { status: 'confirmed' };
+          },
+        },
+      });
+      await mb.accept({ sessionId: sid, messageId: 'b', text: 'b', mode: 'later' });
+      await mb.whenIdle(sid);
+      expect(await mb.sendNow(sid, 'b')).toMatchObject({ ok: false, code: 500 });
+      await mb.whenIdle(sid);
+      mb.dispose();
+      store.close();
+    },
+  );
+
   it('[返工3-5] 准备期间消息被撤回后迟到的 deferred（含错误与暂扣）必须丢弃，不污染会话错误或暂扣状态', async () => {
     const dir = createTempDir();
     const store = openStore(path.join(dir, 'engine.db'));
