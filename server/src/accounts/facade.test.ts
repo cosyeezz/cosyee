@@ -14,7 +14,7 @@ import {
   type LoginFlowEvent,
   type Route,
 } from '@cosyee/shared';
-import { fault, type VmHost, type VmStatus } from '../engine/contract.js';
+import { EngineFault, fault, type VmHost, type VmStatus } from '../engine/contract.js';
 import { sanitize } from '../workspaces.js';
 import { createVmLifecycle, type VmLease, type VmLifecycle } from '../vm/lifecycle.js';
 import type { DefaultAdaptersDeps } from './adapters/index.js';
@@ -3300,4 +3300,735 @@ describe('AccountFacade 返工4（第 1–10 项与 2048 种子随机交错）',
       db.close();
     }
   }, 60_000);
+});
+
+describe('返工 5：独立复核必修项与补测', () => {
+  const tempRoots: string[] = [];
+  const openDbs: AccountDatabase[] = [];
+  const activeFacades: AccountFacade[] = [];
+
+  afterEach(async () => {
+    while (activeFacades.length > 0) {
+      const f = activeFacades.pop()!;
+      await f.dispose().catch(() => {});
+    }
+    while (openDbs.length > 0) {
+      try { openDbs.pop()!.close(); } catch { /* ignore */ }
+    }
+    while (tempRoots.length > 0) {
+      const dir = tempRoots.pop()!;
+      try { fs.rmSync(dir, { recursive: true, force: true }); } catch { /* ignore */ }
+    }
+  });
+
+  function makeGate() {
+    let release!: () => void;
+    const wait = new Promise<void>(r => { release = r; });
+    return { wait, release };
+  }
+
+  function createReviewRig(opts: { cleanupTimeoutMs?: number } = {}) {
+    const root = createTempDir();
+    tempRoots.push(root);
+    const db = createFileDb(path.join(root, 'r5.sqlite'));
+    openDbs.push(db);
+    const bindings = new Map<string, Route>();
+    const events: LoginFlowEvent[] = [];
+    const driver = createDeferredDriver();
+    const ctrl: {
+      busy: string;
+      expired: boolean;
+      inspected: boolean;
+      writes: number;
+      read: ReturnType<typeof makeGate> | null;
+      bind: ReturnType<typeof makeGate> | null;
+      acquire: ReturnType<typeof makeGate> | null;
+      inspect: ReturnType<typeof makeGate> | null;
+      clean: ReturnType<typeof makeGate> | null;
+    } = {
+      busy: '',
+      expired: false,
+      inspected: false,
+      writes: 0,
+      read: null,
+      bind: null,
+      acquire: null,
+      inspect: null,
+      clean: null,
+    };
+
+    const vmCtrl = createFakeVmHost('running');
+    const vmLifecycle = createTrackedVmLifecycle(vmCtrl.host, { kind: 'wsl2', state: 'running' });
+    const origAcquire = vmLifecycle.acquire.bind(vmLifecycle);
+    vmLifecycle.acquire = async (...args) => {
+      if (ctrl.acquire) await ctrl.acquire.wait;
+      return origAcquire(...args);
+    };
+
+    const hash = sha('r5-identity');
+    const facade = createAccountFacade({
+      ...createBaseFacadeDeps(db, {
+        vmLifecycle,
+        cleanupTimeoutMs: opts.cleanupTimeoutMs ?? 80,
+        routeResolver: createDefaultRouteResolver(db, bindings),
+        checkUsage: key => ({ ...makeDefaultUsage(), running: key.id === ctrl.busy ? 1 : 0 }),
+        readNetworkBinding: async ref => {
+          if (ctrl.read) await ctrl.read.wait;
+          return rawBindingReader(bindings)(ref);
+        },
+        setNetworkBinding: async (ref, r) => {
+          ctrl.writes += 1;
+          bindings.set(`${ref.type}:${ref.accountId}`, { ...r });
+          if (ctrl.bind) await ctrl.bind.wait;
+        },
+        clearNetworkBinding: ref => { bindings.delete(`${ref.type}:${ref.accountId}`); },
+        onLoginEvent: e => events.push(e),
+      }),
+      adapterDeps: createFullAdapterDeps(root, db, {
+        claude: {
+          beginLogin: async ctx => {
+            const handle = await driver.beginLogin(ctx);
+            return {
+              ...handle,
+              cleanup: () => ctrl.clean?.wait,
+            };
+          },
+          inspectDir: async () => {
+            ctrl.inspected = true;
+            if (ctrl.inspect) await ctrl.inspect.wait;
+            return { loggedIn: !ctrl.expired, identityHash: hash };
+          },
+        },
+      }),
+    });
+    activeFacades.push(facade);
+
+    const add = (id = 'orig', place: AccountPlace = 'host', identityHash: string | null = hash) => {
+      const dir = path.join(root, 'claude', place, id);
+      fs.mkdirSync(dir, { recursive: true });
+      db.write([{
+        op: 'add',
+        family: 'claude',
+        place,
+        account: { id, dir, label: id, createdAt: 1, ...(identityHash ? { identityHash } : {}) },
+      }]);
+      return dir;
+    };
+
+    const finish = (identityHash: string | null = hash) => {
+      const d = driver.logins[0];
+      d?.resolve({
+        dir: d.ctx.dir,
+        identityHash,
+        commitAccount: makeCommitAccount(db, 'claude'),
+      });
+    };
+
+    return { root, db, bindings, events, driver, ctrl, vmLifecycle, facade, add, finish, hash };
+  }
+
+  const tick = () => new Promise<void>(r => setImmediate(r));
+
+  it('第 1 项：使用目标处已有账号时按被写账号互斥，并发改出口与移除被拒绝且不冲掉成功绑定', async () => {
+    const r = createReviewRig();
+    r.add('orig', 'host');
+    r.add('other', 'vm');
+    const vmDirect: Route = { place: 'vm', via: 'direct' };
+    const vmNode: Route = { place: 'vm', via: 'node', nodeId: 'n-keep' };
+
+    const g = r.ctrl.bind = makeGate();
+    const a = r.facade.setRoute('orig', vmDirect, 'claude', { onDuplicate: 'use-existing' }).catch(e => e);
+    await tick();
+    r.ctrl.bind = null;
+
+    // other 已被使用已有账号流程占用，并发改出口和移除都必须被拒绝（可重试 CONFLICT）
+    const bErr = await r.facade.setRoute('other', vmNode, 'claude').catch(e => e);
+    expect(bErr).toBeInstanceOf(EngineFault);
+    expect(bErr.code).toBe('CONFLICT');
+    expect(bErr.error.retryable).toBe(true);
+    await expect(r.facade.remove('other', 'claude')).rejects.toThrow(/正在使用|正在换位置|切换网络出口/);
+
+    // 放行 a 并让 orig 变忙触发回滚：回滚只还原 a 写前的空绑定，不会误伤成功的并发写入
+    r.ctrl.busy = 'orig';
+    g.release();
+    const aRes = await a;
+    expect(aRes).toBeInstanceOf(EngineFault);
+    expect(r.bindings.has('claude:other')).toBe(false);
+
+    // 反向场景：other 正在改出口时，orig 使用已有账号也必须立即被可重试 CONFLICT 拒绝且不动绑定
+    r.ctrl.busy = '';
+    const g2 = r.ctrl.bind = makeGate();
+    const b2 = r.facade.setRoute('other', vmNode, 'claude');
+    await tick();
+    r.ctrl.bind = null;
+    const a2Err = await r.facade.setRoute('orig', vmDirect, 'claude', { onDuplicate: 'use-existing' }).catch(e => e);
+    expect(a2Err).toBeInstanceOf(EngineFault);
+    expect(a2Err.code).toBe('CONFLICT');
+    expect(a2Err.error.retryable).toBe(true);
+    g2.release();
+    await expect(b2).resolves.toMatchObject({ status: 'updated', accountId: 'other' });
+    expect(r.bindings.get('claude:other')).toEqual(vmNode);
+  });
+
+  for (const pt of ['read', 'bind'] as const) {
+    it(`第 2 项：dispose 等待提交超时（卡在 ${pt}）时立即置为唯一 failed 终态，醒来不写库且仅回滚绑定`, async () => {
+      const r = createReviewRig({ cleanupTimeoutMs: 60 });
+      const vmDirect: Route = { place: 'vm', via: 'direct' };
+      const flowId = r.facade.startLogin({ kind: 'claude', route: vmDirect }).flowId;
+      await tick();
+      const g = r.ctrl[pt] = makeGate();
+      r.finish();
+      await tick();
+
+      await r.facade.dispose();
+      // dispose 返回那一刻必须已经进入 failed 终态、退出进行中列表、释放 VM 占用、发且只发一次终态事件
+      expect(r.facade.getLogin(flowId)?.status).toBe('failed');
+      expect(r.facade.listLogins()).toHaveLength(0);
+      expect(r.vmLifecycle.activeLeases()).toBe(0);
+      expect(r.events.filter(e => e.status === 'done' || e.status === 'failed')).toHaveLength(1);
+      if (pt === 'read') {
+        expect(r.bindings.size).toBe(0);
+      }
+
+      // 放行挂起的读/写绑定：醒来后严禁写库、不再发终态事件、已写绑定回滚为空、目录保留带标记
+      g.release();
+      await tick();
+      await tick();
+      const d = r.driver.logins[0]!.ctx.dir;
+      expect(r.db.snapshot().accounts.filter(a => a.dir)).toHaveLength(0);
+      expect(r.bindings.size).toBe(0);
+      expect(r.vmLifecycle.activeLeases()).toBe(0);
+      expect(hasStagingMarker(d)).toBe(true);
+      expect(r.facade.getLogin(flowId)?.status).toBe('failed');
+      expect(r.facade.listLogins()).toHaveLength(0);
+      expect(r.events.filter(e => e.status === 'done' || e.status === 'failed')).toHaveLength(1);
+    });
+  }
+
+  for (const pt of ['read', 'bind'] as const) {
+    it(`第 3 项：关闭超时叠加提交中取消（卡在 ${pt}）时目录一律保留带标记`, async () => {
+      const r = createReviewRig({ cleanupTimeoutMs: 60 });
+      const vmDirect: Route = { place: 'vm', via: 'direct' };
+      const flowId = r.facade.startLogin({ kind: 'claude', route: vmDirect }).flowId;
+      await tick();
+      const g = r.ctrl[pt] = makeGate();
+      r.finish();
+      await tick();
+
+      const cancelP = r.facade.cancelLogin(flowId);
+      await r.facade.dispose();
+      g.release();
+      await cancelP;
+      await tick();
+
+      const d = r.driver.logins[0]!.ctx.dir;
+      expect(fs.existsSync(d)).toBe(true);
+      expect(hasStagingMarker(d)).toBe(true);
+      expect(r.facade.getLogin(flowId)?.status).toBe('failed');
+      expect(r.events.filter(e => e.status === 'done' || e.status === 'failed')).toHaveLength(1);
+    });
+  }
+
+  for (const pt of ['acquire', 'inspect'] as const) {
+    it(`第 4 项：候选账号在 ${pt} 期间变化且旧登录已失效时直接拒绝，不再检查目录也不转新登录`, async () => {
+      const r = createReviewRig();
+      r.add('orig', 'host');
+      r.add('other', 'vm');
+      r.db.write([{ op: 'remove', key: { family: 'claude', id: 'other' }, at: 9 }]);
+      r.ctrl.expired = true;
+
+      const g = r.ctrl[pt] = makeGate();
+      const p = r.facade.setRoute('orig', { place: 'vm', via: 'direct' }, 'claude').then(
+        z => z.status,
+        () => 'rejected',
+      );
+      await tick();
+      r.db.write([{ op: 'restore', key: { family: 'claude', id: 'other' }, place: 'vm', identityHash: sha('changed') }]);
+      g.release();
+
+      const res = await p;
+      expect(res).toBe('rejected');
+      if (pt === 'acquire') {
+        expect(r.ctrl.inspected).toBe(false);
+      }
+      expect(r.facade.listLogins()).toHaveLength(0);
+    });
+  }
+
+  it('第 5 项：脱敏按行截断，覆盖路径/UNC/POSIX/~/协议/认证头/凭据键与跨行JSON，普通提示与登录/注册不误隐藏', async () => {
+    const cases: Array<[string, string]> = [
+      ['drive', 'C:\\space (x),a\\sample'],
+      ['leaf', 'C:\\x\\abc,SENTINEL'],
+      ['unc-bs', '\\\\host\\share (x)\\SENTINEL'],
+      ['unc-fs', '//host/share (x)/SENTINEL'],
+      ['posix', '打开 /etc/secret/SENTINEL 失败'],
+      ['tilde', '读取 ~/private/SENTINEL 失败'],
+      ['json-escaped', JSON.stringify({ password: 'hi"SENTINEL' })],
+      ['json-escaped-quotes', 'body {\\"token\\":\\"hi\\"SENTINEL\\"}'],
+      ['json-multiline-real', '{"password":"line1\nSENTINEL_LINE2\nSENTINEL_LINE3"}\n请稍后重试'],
+      ['json-multiline-escaped', '{"password":"line1\\nSENTINEL_ESCAPED"}'],
+      ['callback', 'cosyee://synthetic/?a=(x)&b=SENTINEL'],
+      ['scheme', 'Bearer ABCD'],
+      ['auth-header', '请求头 Authorization: SECRET_VAL'],
+      ['email', '账号 user.name@example.com 异常'],
+      ['prefix', '凭据 sk-ant-SENTINEL 或 ghp_SENTINEL'],
+      ['kv-comma', '错误 token=abc,SENTINEL'],
+    ];
+    for (const [name, sample] of cases) {
+      const out = sanitizeLoginMessage(sample, '默认失败提示');
+      expect(out, `case=${name}`).not.toMatch(/SENTINEL|sample|ABCD|SECRET_VAL|example\.com/);
+    }
+
+    // 整行被截断没有可读文字时回落到该操作的默认中文提示
+    expect(sanitizeLoginMessage('C:\\space (x),sub\\SENTINEL', '切换运行位置或网络出口失败')).toBe(
+      '切换运行位置或网络出口失败',
+    );
+    expect(sanitizeLoginMessage('Bearer ABCD', '登录失败')).toBe('登录失败');
+    expect(sanitizeLoginMessage('{"password":"secret"}', '登录失败')).toBe('登录失败');
+
+    // 前面有可读文字时保留前缀并截到行尾为 [已隐藏]
+    expect(sanitizeLoginMessage('读取 C:\\x\\abc,SENTINEL 失败', '登录失败')).toBe('读取 [已隐藏]');
+    expect(sanitizeLoginMessage('第一行正常\n第二行 token=abc,SENTINEL\n第三行正常', '登录失败')).toBe(
+      '第一行正常\n第二行 [已隐藏]\n第三行正常',
+    );
+
+    // 反例：普通中文提示与含“/”的“登录/注册”不能被误隐藏
+    const normals = [
+      '虚拟机启动超时，请重试',
+      '请先完成登录/注册后再试',
+      '代理返回 HTTP 403，请检查节点',
+      '区域 us-east-1 连接超时',
+      '节点 日本节点-01 不可用',
+      '上次同步于 2026-12-25，进度 1/2',
+    ];
+    for (const text of normals) {
+      expect(sanitizeLoginMessage(text, '登录失败')).toBe(text);
+    }
+
+    // setRoute 抛错脱敏验证
+    const r = createReviewRig();
+    r.add('orig', 'vm');
+    vi.spyOn(r.db, 'snapshot').mockImplementationOnce(() => {
+      throw new Error('C:\\space (x),sub\\SENTINEL');
+    });
+    const err = await r.facade.setRoute('orig', { place: 'vm', via: 'direct' }, 'claude').catch(e => e);
+    expect(err.message).toBe('切换运行位置或网络出口失败');
+    expect(err.message).not.toContain('SENTINEL');
+  });
+
+  it('第 6 项：七个管理器（八种账号类型）能力表逐类、逐登录方式、逐字段（含必填）全量对照', () => {
+    const root = createTempDir();
+    tempRoots.push(root);
+    const db = createMemoryDb();
+    openDbs.push(db);
+    const facade = createAccountFacade({
+      ...createBaseFacadeDeps(db),
+      adapterDeps: createFullAdapterDeps(root, db),
+    });
+    activeFacades.push(facade);
+
+    const caps = facade.capabilities();
+    type ExpectedField = { name: string; type: string; required: boolean; options?: readonly string[] };
+    type ExpectedMethod = {
+      id: string;
+      places: readonly AccountPlace[];
+      needsAuthCode?: boolean;
+      needsApiKey?: boolean;
+      fields: readonly ExpectedField[];
+    };
+    type ExpectedCap = {
+      family: AccountFamily;
+      places: readonly AccountPlace[];
+      canMoveLocalDefault: boolean;
+      needsAuthCode: boolean;
+      supportsQuota: boolean;
+      supportsRelogin: boolean;
+      supportsTest: boolean;
+      supportsModels: boolean;
+      actions: readonly string[];
+      loginMethods: readonly ExpectedMethod[];
+    };
+
+    const expected: Record<AccountKind, ExpectedCap> = {
+      claude: {
+        family: 'claude',
+        places: ['host', 'vm'],
+        canMoveLocalDefault: true,
+        needsAuthCode: false,
+        supportsQuota: true,
+        supportsRelogin: true,
+        supportsTest: true,
+        supportsModels: true,
+        actions: ['reset-probe'],
+        loginMethods: [
+          { id: 'oauth', places: ['host', 'vm'], fields: [{ name: 'label', type: 'text', required: false }] },
+        ],
+      },
+      api: {
+        family: 'claude',
+        places: ['host', 'vm'],
+        canMoveLocalDefault: false,
+        needsAuthCode: false,
+        supportsQuota: false,
+        supportsRelogin: true,
+        supportsTest: true,
+        supportsModels: true,
+        actions: ['model-map'],
+        loginMethods: [
+          {
+            id: 'apiKey',
+            places: ['host', 'vm'],
+            needsApiKey: true,
+            fields: [
+              { name: 'apiKey', type: 'secret', required: true },
+              { name: 'baseUrl', type: 'url', required: false },
+              { name: 'authType', type: 'select', required: false, options: ['apiKey', 'authToken'] },
+              { name: 'label', type: 'text', required: false },
+              { name: 'tag', type: 'text', required: false },
+              { name: 'models', type: 'json', required: false },
+            ],
+          },
+        ],
+      },
+      kiro: {
+        family: 'claude',
+        places: ['host', 'vm'],
+        canMoveLocalDefault: false,
+        needsAuthCode: false,
+        supportsQuota: true,
+        supportsRelogin: true,
+        supportsTest: true,
+        supportsModels: true,
+        actions: ['service-status', 'service-start', 'service-stop'],
+        loginMethods: [
+          { id: 'google', places: ['host', 'vm'], fields: [{ name: 'label', type: 'text', required: false }] },
+          { id: 'github', places: ['host', 'vm'], fields: [{ name: 'label', type: 'text', required: false }] },
+          {
+            id: 'builderId',
+            places: ['host', 'vm'],
+            fields: [
+              { name: 'region', type: 'text', required: false },
+              { name: 'label', type: 'text', required: false },
+            ],
+          },
+          {
+            id: 'idc',
+            places: ['host', 'vm'],
+            fields: [
+              { name: 'startUrl', type: 'url', required: true },
+              { name: 'region', type: 'text', required: false },
+              { name: 'label', type: 'text', required: false },
+            ],
+          },
+          { id: 'kiroIde', places: ['host'], fields: [{ name: 'label', type: 'text', required: false }] },
+          { id: 'kiroCli', places: ['host'], fields: [{ name: 'label', type: 'text', required: false }] },
+          {
+            id: 'apiKey',
+            places: ['host'],
+            needsApiKey: true,
+            fields: [
+              { name: 'apiKey', type: 'secret', required: true },
+              { name: 'label', type: 'text', required: false },
+            ],
+          },
+        ],
+      },
+      agy: {
+        family: 'agy',
+        places: ['host', 'vm'],
+        canMoveLocalDefault: false,
+        needsAuthCode: true,
+        supportsQuota: true,
+        supportsRelogin: true,
+        supportsTest: true,
+        supportsModels: true,
+        actions: ['reset-probe'],
+        loginMethods: [
+          {
+            id: 'oauth',
+            places: ['host', 'vm'],
+            needsAuthCode: true,
+            fields: [{ name: 'label', type: 'text', required: false }],
+          },
+        ],
+      },
+      codex: {
+        family: 'codex',
+        places: ['host'],
+        canMoveLocalDefault: true,
+        needsAuthCode: false,
+        supportsQuota: true,
+        supportsRelogin: true,
+        supportsTest: true,
+        supportsModels: true,
+        actions: ['reset-probe'],
+        loginMethods: [
+          { id: 'chatgpt', places: ['host'], fields: [{ name: 'label', type: 'text', required: false }] },
+          { id: 'deviceAuth', places: ['host'], fields: [{ name: 'label', type: 'text', required: false }] },
+          {
+            id: 'apiKey',
+            places: ['host'],
+            needsApiKey: true,
+            fields: [
+              { name: 'apiKey', type: 'secret', required: true },
+              { name: 'label', type: 'text', required: false },
+            ],
+          },
+        ],
+      },
+      pi: {
+        family: 'pi',
+        places: ['host'],
+        canMoveLocalDefault: false,
+        needsAuthCode: false,
+        supportsQuota: false,
+        supportsRelogin: true,
+        supportsTest: true,
+        supportsModels: true,
+        actions: ['manage-models'],
+        loginMethods: [
+          {
+            id: 'oauth',
+            places: ['host'],
+            fields: [
+              { name: 'provider', type: 'text', required: true },
+              { name: 'label', type: 'text', required: false },
+            ],
+          },
+          {
+            id: 'apiKey',
+            places: ['host'],
+            needsApiKey: true,
+            fields: [
+              { name: 'provider', type: 'text', required: true },
+              { name: 'apiKey', type: 'secret', required: true },
+              { name: 'label', type: 'text', required: false },
+            ],
+          },
+          {
+            id: 'custom',
+            places: ['host'],
+            needsApiKey: true,
+            fields: [
+              { name: 'baseUrl', type: 'url', required: true },
+              { name: 'apiKey', type: 'secret', required: true },
+              { name: 'models', type: 'json', required: false },
+              { name: 'label', type: 'text', required: false },
+            ],
+          },
+        ],
+      },
+      codebuddy: {
+        family: 'codebuddy',
+        places: ['host'],
+        canMoveLocalDefault: false,
+        needsAuthCode: false,
+        supportsQuota: true,
+        supportsRelogin: true,
+        supportsTest: true,
+        supportsModels: true,
+        actions: ['create-main'],
+        loginMethods: [
+          { id: 'browser', places: ['host'], fields: [{ name: 'label', type: 'text', required: false }] },
+          { id: 'importLocal', places: ['host'], fields: [{ name: 'label', type: 'text', required: false }] },
+        ],
+      },
+      dsh: {
+        family: 'dsh',
+        places: ['host'],
+        canMoveLocalDefault: false,
+        needsAuthCode: false,
+        supportsQuota: true,
+        supportsRelogin: true,
+        supportsTest: true,
+        supportsModels: true,
+        actions: [],
+        loginMethods: [
+          { id: 'account', places: ['host'], fields: [{ name: 'label', type: 'text', required: false }] },
+          {
+            id: 'apiKey',
+            places: ['host'],
+            needsApiKey: true,
+            fields: [
+              { name: 'apiKey', type: 'secret', required: true },
+              { name: 'baseUrl', type: 'url', required: false },
+              { name: 'label', type: 'text', required: false },
+            ],
+          },
+        ],
+      },
+    };
+
+    expect(Object.keys(caps).sort()).toEqual([...ACCOUNT_KINDS].sort());
+    for (const kind of ACCOUNT_KINDS) {
+      const actual = caps[kind];
+      const projected: ExpectedCap = {
+        family: actual.family,
+        places: actual.places,
+        canMoveLocalDefault: actual.canMoveLocalDefault,
+        needsAuthCode: actual.needsAuthCode,
+        supportsQuota: actual.supportsQuota,
+        supportsRelogin: actual.supportsRelogin,
+        supportsTest: actual.supportsTest,
+        supportsModels: actual.supportsModels,
+        actions: actual.actions.map(a => a.name),
+        loginMethods: actual.loginMethods.map(m => ({
+          id: m.id,
+          places: m.places,
+          ...(m.needsAuthCode !== undefined ? { needsAuthCode: m.needsAuthCode } : {}),
+          ...(m.needsApiKey !== undefined ? { needsApiKey: m.needsApiKey } : {}),
+          fields: m.fields.map(f => ({
+            name: f.name,
+            type: f.type,
+            required: f.required,
+            ...(f.options !== undefined ? { options: f.options } : {}),
+          })),
+        })),
+      };
+      expect(projected, `kind=${kind}`).toEqual(expected[kind]);
+    }
+  });
+
+  it('随机交叉压力测试：两笔不同发起账号竞争同一目标账号绑定 × 关闭超时 × 提交中取消', async () => {
+    const baseRoot = createTempDir();
+    tempRoots.push(baseRoot);
+    const SEEDS = 120;
+    const vmDirect: Route = { place: 'vm', via: 'direct' };
+    const vmNodeA: Route = { place: 'vm', via: 'node', nodeId: 'n-a' };
+    const vmNodeB: Route = { place: 'vm', via: 'node', nodeId: 'n-b' };
+
+    for (let seed = 1; seed <= SEEDS; seed += 1) {
+      let x = (seed * 2654435761) >>> 0;
+      const rand = (n: number) => {
+        x = (Math.imul(x, 1664525) + 1013904223) >>> 0;
+        return Math.floor((x / 0x100000000) * n);
+      };
+
+      const iterRoot = path.join(baseRoot, `r5s${seed}`);
+      fs.mkdirSync(iterRoot, { recursive: true });
+      const db = createMemoryDb();
+      const bindings = new Map<string, Route>();
+      const events: LoginFlowEvent[] = [];
+      const vmCtrl = createFakeVmHost('running');
+      const vmLifecycle = createTrackedVmLifecycle(vmCtrl.host, { kind: 'wsl2', state: 'running' });
+      const driver = createDeferredDriver();
+      const hash = sha(`r5-seed-${seed}`);
+
+      let disposedDone = false;
+      let dbWriteAfterDispose = false;
+      const origWrite = db.write.bind(db);
+      db.write = (changes: AccountChange[]) => {
+        if (disposedDone) dbWriteAfterDispose = true;
+        return origWrite(changes);
+      };
+
+      const scenario = rand(3); // 0: 双发起竞争同一目标绑定; 1: 登录提交卡住 + dispose 超时 + cancel; 2: 候选恢复中途变化
+      const hangRead = rand(2) === 0;
+      let busyId = '';
+      let gateObj: ReturnType<typeof makeGate> | null = null;
+      let gateArmed = false;
+
+      const facade = createAccountFacade({
+        ...createBaseFacadeDeps(db, {
+          vmLifecycle,
+          cleanupTimeoutMs: 12,
+          routeResolver: createDefaultRouteResolver(db, bindings),
+          checkUsage: key => ({ ...makeDefaultUsage(), running: key.id === busyId ? 1 : 0 }),
+          readNetworkBinding: async ref => {
+            if (gateArmed && hangRead && gateObj) {
+              gateArmed = false;
+              await gateObj.wait;
+            }
+            return rawBindingReader(bindings)(ref);
+          },
+          setNetworkBinding: async (ref, r) => {
+            bindings.set(`${ref.type}:${ref.accountId}`, { ...r });
+            if (gateArmed && !hangRead && gateObj) {
+              gateArmed = false;
+              await gateObj.wait;
+            }
+          },
+          clearNetworkBinding: ref => { bindings.delete(`${ref.type}:${ref.accountId}`); },
+          onLoginEvent: e => events.push(e),
+        }),
+        adapterDeps: createFullAdapterDeps(iterRoot, db, {
+          claude: {
+            beginLogin: driver.beginLogin,
+            inspectDir: async () => ({ loggedIn: false, identityHash: hash }),
+          },
+        }),
+      });
+
+      const addAcc = (id: string, place: AccountPlace) => {
+        const d = path.join(iterRoot, 'claude', place, id);
+        fs.mkdirSync(d, { recursive: true });
+        origWrite([{
+          op: 'add',
+          family: 'claude',
+          place,
+          account: { id, dir: d, label: id, createdAt: 1, identityHash: hash },
+        }]);
+      };
+
+      if (scenario === 0) {
+        addAcc('orig1', 'host');
+        addAcc('target', 'vm');
+        const g = gateObj = makeGate();
+        gateArmed = true;
+        const p1 = facade.setRoute('orig1', vmNodeA, 'claude', { onDuplicate: 'use-existing' }).catch(() => null);
+        await tick();
+        const p2 = facade.setRoute('target', vmNodeB, 'claude').catch(() => null);
+        if (rand(2) === 0) busyId = 'orig1';
+        g.release();
+        const [r1, r2] = await Promise.all([p1, p2]);
+        await facade.dispose();
+        disposedDone = true;
+        // 若任一方成功返回，其写入的绑定绝不能被另一方回滚冲掉
+        if (r2?.status === 'updated') {
+          expect(bindings.get('claude:target'), `seed=${seed} r2 binding lost`).toEqual(vmNodeB);
+        }
+        if (r1?.status === 'restored') {
+          expect(bindings.get('claude:target'), `seed=${seed} r1 binding lost`).toEqual(vmNodeA);
+        }
+        expect(!(r1?.status === 'restored' && r2?.status === 'updated'), `seed=${seed} both succeeded`).toBe(true);
+      } else if (scenario === 1) {
+        const flowId = facade.startLogin({ kind: 'claude', route: vmDirect }).flowId;
+        await tick();
+        const g = gateObj = makeGate();
+        gateArmed = true;
+        const d = driver.logins[0]!;
+        d.resolve({ dir: d.ctx.dir, identityHash: hash, commitAccount: makeCommitAccount(db, 'claude') });
+        await tick();
+        const cancelAlso = rand(2) === 0;
+        const cancelP = cancelAlso ? facade.cancelLogin(flowId).catch(() => null) : Promise.resolve(null);
+        await facade.dispose();
+        disposedDone = true;
+        // dispose 超时那一刻必须已终态、列表为空、VM 占用归零
+        expect(facade.getLogin(flowId)?.status, `seed=${seed} status`).toBe('failed');
+        expect(facade.listLogins(), `seed=${seed} list`).toHaveLength(0);
+        expect(vmLifecycle.activeLeases(), `seed=${seed} leases`).toBe(0);
+        g.release();
+        await cancelP;
+        await tick();
+        await tick();
+        expect(events.filter(e => e.status === 'done' || e.status === 'failed'), `seed=${seed} terminal count`).toHaveLength(1);
+        expect(hasStagingMarker(d.ctx.dir), `seed=${seed} dir deleted after dispose timeout`).toBe(true);
+        expect(bindings.size, `seed=${seed} leaked binding`).toBe(0);
+      } else {
+        addAcc('orig2', 'host');
+        addAcc('cand2', 'vm');
+        origWrite([{ op: 'remove', key: { family: 'claude', id: 'cand2' }, at: 5 }]);
+        const p = facade.setRoute('orig2', vmDirect, 'claude').then(z => z.status, () => 'rejected');
+        origWrite([{ op: 'restore', key: { family: 'claude', id: 'cand2' }, place: 'vm', identityHash: sha('mut') }]);
+        await p;
+        await facade.dispose();
+        disposedDone = true;
+      }
+
+      expect(dbWriteAfterDispose, `seed=${seed} db write after dispose`).toBe(false);
+      expect(vmLifecycle.activeLeases(), `seed=${seed} final leases`).toBe(0);
+      expect(facade.listLogins(), `seed=${seed} final list`).toHaveLength(0);
+      db.close();
+    }
+  }, 55_000);
 });
