@@ -1661,7 +1661,7 @@ export class Manager {
         const r = this.runners.get(sid);
         r?.clearHeldForRestart();
         if (r && r.alive && r.status !== 'idle') {
-          const config = this.sessionStore.configOf(sid) ?? r.config ?? { model: 'sonnet', effort: 'medium' };
+          const config = this.sessionStore.configOf(sid) ?? r.config ?? this.defaultFallbackConfig(sid);
           this.flushPersistedQueueBeforeSend(sid, r.cwd, config, false, new Set(restartHeld.map(m => m.id)));
         } else {
           void this.deliverRecoveredQueue(sid);
@@ -2224,7 +2224,7 @@ export class Manager {
     if (!set) this.subs.set(id, (set = new Set()));
     set.add(client);
 
-    const prevCfg = this.sessionStore.configOf(id) ?? this.runners.get(id)?.config ?? { model: 'sonnet', effort: 'medium' };
+    const prevCfg = this.sessionStore.configOf(id) ?? this.runners.get(id)?.config ?? this.defaultFallbackConfig(id);
     const nextCfg: SessionConfig = formatted.switchToAuto
       ? { ...prevCfg, permissionMode: 'auto' }
       : prevCfg;
@@ -2437,7 +2437,7 @@ export class Manager {
     const use = this.acquireAgentAccount('claude', p.accountId, id);
     if (use === null) return { state: 'unavailable', cause: 'account' };
     try {
-      const config = this.sessionConfigOf(id) ?? this.sessionDefaults() ?? { model: 'sonnet', effort: 'medium' };
+      const config = this.sessionConfigOf(id) ?? this.defaultFallbackConfig(id);
       this.sendInternal(id, cwd, p.text, config, { msgId: p.runId, mode: 'later', source: 'system', auto: true, preserveBinding: true });
     } catch (error) {
       use?.release();
@@ -2560,7 +2560,7 @@ export class Manager {
       cwd = target;
     }
     let config =
-      (creating ? null : (this.sessionStore.configOf(p.toId) ?? null)) ?? this.sessionDefaults() ?? { model: 'sonnet', effort: 'medium' };
+      (creating ? null : (this.sessionStore.configOf(p.toId) ?? null)) ?? this.defaultFallbackConfig(p.toId);
     if (p.strictAccount) {
       const expected = p.strictAccount;
       const current = this.acquireAgentAccount('claude', expected.accountId, p.toId);
@@ -3847,7 +3847,7 @@ export class Manager {
     const failed = (e: unknown) => console.warn(`[manager] 委派进度提醒注入失败 (${id.slice(0, 8)}):`, e instanceof Error ? e.message : e);
     try {
       this.checkRunnerAccount(id, r);
-      void r.inject(text, this.sessionStore.configOf(id) ?? { model: 'sonnet', effort: 'medium' })?.catch(failed);
+      void r.inject(text, this.sessionStore.configOf(id) ?? this.defaultFallbackConfig(id))?.catch(failed);
     } catch (e) { failed(e); }
   }
 
@@ -7215,11 +7215,11 @@ export class Manager {
   private recoverOperations() {
     const store = this.dual.queue.store;
     for (const { session: id, data } of store.intents<{ from: string; target: string; model?: string; effort?: Effort }>('switch')) {
-      const row = store.get(id);
-      if (!row) continue;
-      const { type, accountId } = row.account;
-      if (accountId !== data.from && accountId !== data.target) continue;
       try {
+        const row = store.get(id);
+        if (!row) continue;
+        const { type, accountId } = row.account;
+        if (accountId !== data.from && accountId !== data.target) continue;
         if (type === 'claude') this.sessionStore.bind(id, { engine: 'claude', accountId });
         else if (type === 'codex' || type === 'pi' || isAcpEngine(type)) this.sessionStore.bind(id, { ...this.knownBinding(id), engine: type, accountId });
         else continue;
@@ -7234,9 +7234,9 @@ export class Manager {
       }
     }
     for (const { session: id, data } of store.intents<ForkIntent>('fork')) {
-      const row = store.get(id);
-      if (!row || row.account.type === 'claude') continue;
       try {
+        const row = store.get(id);
+        if (!row || row.account.type === 'claude') continue;
         // 历史文件可能已经可见，先绑好引擎，否则会被当成 Claude 会话打开。
         this.bindFork(data.from, id, { engine: row.account.type as EngineId, accountId: row.account.accountId, nativeId: data.nativeId });
         void this.recoverFork(id, data);

@@ -889,6 +889,14 @@ describe('SessionStore', () => {
     const fallbackClaude = manager['defaultFallbackConfig']('x2c');
     expect(fallbackClaude.model).toBe('sonnet');
 
+    // 委派进度提醒注入活着的主会话时，也用当前引擎的默认配置
+    const inject = vi.fn((_text: string, _config: { engine?: string; model: string }) => Promise.resolve());
+    manager['runners'].set('c2x', { alive: true, accountId: 'cx-1', engine: 'codex', inject } as never);
+    manager['notifyDelegateProgress']('c2x', '进度');
+    manager['runners'].delete('c2x');
+    expect(inject).toHaveBeenCalledOnce();
+    expect(inject.mock.calls[0]![1]).toEqual(fallbackCodex);
+
     // Unknown/corrupt binding returns stored config as-is
     fs.writeFileSync(enginesFile, '{ broken', 'utf8');
     const store3 = new SessionStore({ state: state2, enginesFile, log: () => {}, hasClaudeTranscript: () => false });
@@ -985,6 +993,81 @@ describe('SessionStore', () => {
     await new Promise(r => setTimeout(r, 50));
     await manager2.shutdown();
     await dual2.dispose();
+  });
+
+  it.each(['switch', 'fork'] as const)('Item 5: a %s row that cannot be read does not stop later handoff recovery', async (kind) => {
+    const dir = makeTempDir();
+    const broken = '33333333-3333-4333-8333-333333333333';
+    const handoffId = '55555555-5555-4555-8555-555555555555';
+    const state = openState(path.join(dir, 'state.json'));
+    const dots = new DotState(state);
+    const dual = testDual({ database: path.join(dir, 'engine.db') });
+    const db = dual.queue.store;
+    db.intent(broken, kind, 'copied', { from: 'a', target: 'b', cwd: dir, nativeId: 'n' });
+    db.intent(handoffId, 'handoff', 'writing', { cwd: dir });
+    const manager = new Manager({
+      dual,
+      dots,
+      sessions: new Sessions(dots),
+      store: state,
+      sessionStore: new SessionStore({ state, enginesFile: path.join(dir, 'session-engines.json'), log: () => {} }),
+      deferRecover: true,
+    });
+    const get = db.get.bind(db);
+    const read = vi.spyOn(db, 'get').mockImplementation(((id: string) => {
+      if (id === broken) throw new Error('row read error');
+      return get(id);
+    }) as typeof db.get);
+    expect(() => manager['recoverOperations']()).not.toThrow();
+    expect(read).toHaveBeenCalledWith(broken);
+    expect(db.intents(kind, broken)).toHaveLength(1);
+    expect(state.state.unread[broken]).toBe(true);
+    expect(db.intents('handoff', handoffId)[0]?.step).toBe('lost');
+    read.mockRestore();
+    await manager.shutdown();
+    await dual.dispose();
+  });
+
+  it('Item 3: switch and fork recovery only reuse a stored config that belongs to the bound engine', async () => {
+    const dir = makeTempDir();
+    const [same, stale, child] = ['3', '4', '5'].map((c) => `${c.repeat(8)}-${c.repeat(4)}-4${c.repeat(3)}-8${c.repeat(3)}-${c.repeat(12)}`) as [string, string, string];
+    const state = openState(path.join(dir, 'state.json'));
+    const sessionStore = new SessionStore({ state, enginesFile: path.join(dir, 'session-engines.json'), log: () => {} });
+    const dual = testDual({ database: path.join(dir, 'engine.db') });
+    const db = dual.queue.store;
+    for (const id of [same, stale, child]) {
+      db.save({
+        sessionId: id, kind: 'chat', cwd: dir, model: 'gpt-5',
+        account: { machine: 'local', type: 'codex', accountId: 'cx-2' },
+        native: { kind: 'thread', id: 'thr-' + id }, createdAt: 1, lastActiveAt: 1, revision: 1,
+      });
+    }
+    for (const id of [same, stale]) {
+      sessionStore.bind(id, { engine: 'codex', accountId: 'cx-1' });
+      db.intent(id, 'switch', 'copied', { from: 'cx-1', target: 'cx-2', model: 'gpt-6', effort: 'high' });
+    }
+    db.intent(child, 'fork', 'copied', { from: same, cwd: dir, nativeId: 'thr-' + child });
+    sessionStore.setConfig(same, { engine: 'codex', model: 'gpt-5', effort: 'low' });
+    // 草稿换引擎中途留下的 Claude 设置
+    state.state.sessionConfigs[stale] = { model: 'sonnet', effort: 'medium' };
+    state.state.sessionConfigs[child] = { model: 'sonnet', effort: 'medium' };
+    const dots = new DotState(state);
+    const manager = new Manager({ dual, dots, sessions: new Sessions(dots), store: state, sessionStore, deferRecover: true });
+    const recoverFork = vi.spyOn(manager as never as { recoverFork(id: string): Promise<void> }, 'recoverFork').mockResolvedValue();
+    manager['recoverOperations']();
+    expect(sessionStore.binding(same)).toMatchObject({ engine: 'codex', accountId: 'cx-2' });
+    expect(sessionStore.configOf(same)).toEqual({ engine: 'codex', model: 'gpt-6', effort: 'high' });
+    expect(recoverFork).toHaveBeenCalledOnce();
+    // 分支沿用来源会话的设置，盖掉残留的 Claude 设置
+    expect(sessionStore.binding(child)).toMatchObject({ engine: 'codex', accountId: 'cx-2' });
+    expect(sessionStore.configOf(child)).toEqual(sessionStore.configOf(same));
+    expect(sessionStore.binding(stale)).toMatchObject({ engine: 'codex', accountId: 'cx-2' });
+    expect(sessionStore.configOf(stale)).toBeNull();
+    expect(manager['defaultFallbackConfig'](stale)).toMatchObject({ engine: 'codex' });
+    expect(manager['defaultFallbackConfig'](stale).model).not.toBe('sonnet');
+    await new Promise((r) => setTimeout(r, 50));
+    await manager.shutdown();
+    await dual.dispose();
   });
 
   it('Item 7: configOf returns defensive copy, setConfig refreshes LRU order, and legacy sessionEngines semantics hold across restart', () => {

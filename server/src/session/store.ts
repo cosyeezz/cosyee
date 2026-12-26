@@ -538,9 +538,12 @@ export class SessionStore {
     }
   }
 
-  /** 永久删除等不可逆操作前的预检：确认绑定文件可读可写（暂不可读先重读，待留副本先留副本），失败则抛错 */
+  /** 永久删除等不可逆操作前的预检：把当前绑定表原样写一次，确认真的写得进去；失败则抛错，内容不变 */
   assertEnginesWritable(): void {
     this.ensureEnginesWritable();
+    if (!this.table.size && !this.pendingEnginesPersist) return;
+    this.writeEnginesTable(this.table, this.rebuiltMeta);
+    this.pendingEnginesPersist = false;
   }
 
   private isDegraded(): boolean {
