@@ -1,7 +1,7 @@
 // 虚拟机页：状态、启停安装控制与全部账号线路图。
 import { useState, type CSSProperties } from 'react';
 import type { ManagedAccountView } from '@cosyee/shared';
-import { formatBytes, vmStateLabel, vmUnavailable, vmUnavailableReason } from '../evolve/topology/dialogs';
+import { VmPolicyForm, formatBytes, vmStateLabel, vmUnavailable, vmUnavailableReason } from '../evolve/topology/dialogs';
 import { Button, Dialog, StatusDot } from '../kit';
 import type { ManageClient } from './client';
 import { effectiveRoute, type MapAccountItem } from './logic';
@@ -29,7 +29,7 @@ export function VmPage({
   accounts: readonly ManagedAccountView[];
   env: ManageEnvironment;
   client: ManageClient;
-  getMeta?: (id: string) => AccountDisplayMeta | undefined;
+  getMeta?: (a: ManagedAccountView) => AccountDisplayMeta | undefined;
   notice?: PageNotice | null;
   busyKeys: ReadonlySet<string>;
   runTask: RunManageTask;
@@ -39,6 +39,7 @@ export function VmPage({
 }) {
   const [stopping, setStopping] = useState(false);
   const { vm, nodes } = env;
+  const locked = env.blocked || (env.readOnly ? '网络配置只读' : '');
   const visible = accounts.filter((a) => !a.movedTo);
   const inside = visible.filter((a) => effectiveRoute(a).place === 'vm').length;
   const off = vmUnavailable(vm);
@@ -64,7 +65,7 @@ export function VmPage({
   const mapItems: MapAccountItem[] = visible.map((a) => ({
     id: a.id,
     kind: a.kind,
-    title: getMeta?.(a.id)?.title || a.label || a.id,
+    title: getMeta?.(a)?.title || a.label || a.id,
     route: effectiveRoute(a),
   }));
 
@@ -76,18 +77,18 @@ export function VmPage({
           <StatusDot tone={vm.state === 'running' ? 'ok' : vm.state === 'fault' ? 'danger' : 'muted'} />
           {vmStateLabel(vm)}
         </span>
-        {!off && (
+        {!off && !locked && (
           <div className="cz-am-head-acts">
             {vm.state === 'running' && (
               <Button size="sm" variant="ghost" onClick={() => setStopping(true)}>
                 关闭虚拟机
               </Button>
             )}
-            {vm.state === 'running' && (
+            {vm.state === 'running' && client.openVm && (
               <Button
                 size="sm"
                 disabled={busyKeys.has('vm-open')}
-                onClick={() => void runTask('vm-open', () => Promise.resolve(client.openVm()), { refresh: false })}
+                onClick={() => void runTask('vm-open', () => Promise.resolve(client.openVm?.()), { refresh: false })}
               >
                 打开虚拟机内部
               </Button>
@@ -170,6 +171,7 @@ export function VmPage({
               <span>{pct}%</span>
             </div>
           )}
+          {locked ? <p role="alert">{locked}</p> : <VmPolicyForm service={client} />}
           {size && <p className="cz-mg-vm__meta">{size}</p>}
         </div>
         {mapItems.length > 0 && (
@@ -180,7 +182,7 @@ export function VmPage({
         )}
       </div>
       )}
-      {stopping && (
+      {!locked && stopping && (
         <Dialog
           title="关闭虚拟机？"
           dismiss="form"

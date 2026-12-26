@@ -10,6 +10,7 @@ import type {
   StartLoginInput,
 } from '@cosyee/shared';
 import { Icon } from '../icons/Icon';
+import { NetworkReview } from './NetworkReview';
 import { Button, Dialog, SegmentedControl } from '../kit';
 import { useMorph } from '../motion/morph';
 import { DialogError } from '../sidebar/accountDialogParts';
@@ -197,10 +198,11 @@ export function ManageDialog({
 
   useEffect(() => {
     mountedRef.current = true;
-    void loadSnapshot();
-    const unsub = client.subscribeState(() => {
-      void loadSnapshot();
+    const unsub = client.subscribeState((view) => {
+      if (view) setEnv(view);
+      else void loadSnapshot();
     });
+    void loadSnapshot();
     return () => {
       mountedRef.current = false;
       unsub();
@@ -305,11 +307,11 @@ export function ManageDialog({
   }, []);
 
   const getMeta = useCallback(
-    (id: string) => client.getAccountDisplayMeta?.(id),
+    (a: ManagedAccountView) => client.getAccountDisplayMeta?.(a.kind, a.id),
     [client],
   );
   const titleOf = useCallback(
-    (a: ManagedAccountView) => getMeta(a.id)?.title || a.label || a.id,
+    (a: ManagedAccountView) => getMeta(a)?.title || a.label || a.id,
     [getMeta],
   );
 
@@ -369,7 +371,7 @@ export function ManageDialog({
     let res;
     try {
       res = await client.setRoute(
-        account.id,
+        account.kind, account.id,
         route,
         opts?.onDuplicate ? { onDuplicate: opts.onDuplicate } : undefined,
       );
@@ -582,6 +584,8 @@ export function ManageDialog({
             </div>
             {tab === 'accounts' && (
               <AccountsPage
+                client={client}
+                reload={() => void loadSnapshot()}
                 accounts={accounts}
                 capabilitiesMap={capabilitiesMap}
                 flows={loginFlow.flows}
@@ -610,7 +614,7 @@ export function ManageDialog({
                       if (r.place === 'vm' && r.via === 'node') {
                         await client.testNodes([r.nodeId]);
                       }
-                      return client.testAccount(a.id);
+                      return client.testAccount(a.kind, a.id);
                     },
                     {
                       pending: `正在重试「${titleOf(a)}」的节点连接…`,
@@ -624,9 +628,9 @@ export function ManageDialog({
                 onResumeFlow={(id) => void loginFlow.open(id)}
                 onCancelFlow={(id) => void loginFlow.cancel(id)}
                 onChangeRoute={handleChangeRoute}
-                onPreviewRemove={(id) => client.previewRemove(id)}
+                onPreviewRemove={(id) => client.previewRemove(kind, id)}
                 onRemoveAccount={async (id) => {
-                  await runTask(`remove-account-${id}`, () => client.removeAccount(id), {
+                  await runTask(`remove-account-${id}`, () => client.removeAccount(kind, id), {
                     success: '已移除账号',
                     refresh: true,
                   });
@@ -637,8 +641,9 @@ export function ManageDialog({
                     }
                   });
                 }}
+                onShown={(a, shown) => void runTask(`shown-${a.kind}-${a.id}`, () => client.setShown(a.kind, a.id, shown), { refresh: true })}
                 onToggleDisabled={(a) => {
-                  void runTask(`disable-${a.id}`, () => client.setDisabled(a.id, !a.disabled), {
+                  void runTask(`disable-${a.id}`, () => client.setDisabled(a.kind, a.id, !a.disabled), {
                     success: a.disabled ? `已启用「${titleOf(a)}」` : `已停用「${titleOf(a)}」`,
                     refresh: true,
                   });
@@ -650,7 +655,7 @@ export function ManageDialog({
                   });
                 }}
                 onTestAccount={(a) => {
-                  void runTask(`test-${a.id}`, () => client.testAccount(a.id), {
+                  void runTask(`test-${a.id}`, () => client.testAccount(a.kind, a.id), {
                     pending: `正在测试「${titleOf(a)}」…`,
                     success: (res) => (res.ok
                       ? `「${titleOf(a)}」测试通过（${res.ms}ms）`
@@ -660,7 +665,7 @@ export function ManageDialog({
                 }}
                 onRunAction={(a, actionName: VoidAccountActionName) => {
                   const spec = a.capabilities.actions.find((x) => x.name === actionName);
-                  void runTask(`action-${a.id}-${actionName}`, () => client.runAction(a.id, actionName, undefined), {
+                  void runTask(`action-${a.id}-${actionName}`, () => client.runAction(a.kind, a.id, actionName, undefined), {
                     success: `已执行「${spec?.label ?? actionName}」`,
                     refresh: true,
                   });
@@ -703,8 +708,10 @@ export function ManageDialog({
         document.body,
       )}
 
+      {client.topology && <NetworkReview model={client.topology} />}
       {loginDialogOpen && (
         <LoginDialog
+          client={client}
           key={activeFlow ? activeFlow.flowId : loginFlow.openFlowId ? `loading-${loginFlow.openFlowId}` : `draft-${draft?.draftId}`}
           flow={activeFlow}
           openFlowId={loginFlow.openFlowId}

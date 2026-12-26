@@ -11,6 +11,8 @@ import type {
   Route,
   StartLoginInput,
 } from '@cosyee/shared';
+import type { ManageClient } from './client';
+import { openInPanel } from '../browser/links';
 import { copyText } from '../../core/browser';
 import { Icon } from '../icons/Icon';
 import { Button, Dialog, SegmentedControl, Select, TextField, type DialogHandle } from '../kit';
@@ -59,7 +61,8 @@ function Progress({ value, label }: { value?: number; label: string }) {
 }
 
 /** 登录链接操作块（纯内存持有 url，不外泄到日志或本地存储） */
-function MemoryLoginLink({ url }: { url: string }) {
+function MemoryLoginLink({ url, profile }: { url: string; profile?: string }) {
+  const [failed, setFailed] = useState(false);
   const [copied, setCopied] = useState(false);
   const timerRef = useRef<number | undefined>(undefined);
   useEffect(() => () => window.clearTimeout(timerRef.current), []);
@@ -75,12 +78,13 @@ function MemoryLoginLink({ url }: { url: string }) {
     <div className="cz-mg-step">
       <div className="cz-mg-step__head">登录链接</div>
       <div className="cz-mg-link__btns">
-        <Button asChild variant="primary">
+        {profile ? <Button variant="primary" onClick={() => setFailed(!openInPanel(url, profile))}>打开登录页</Button> : <Button asChild variant="primary">
           <a className="cz-mg-link__open" href={url} target="_blank" rel="noreferrer noopener">
             <Icon name="open-external" size={14} />
             <span>打开登录页</span>
           </a>
-        </Button>
+        </Button>}
+        {failed && <DialogError>无法打开内置浏览器</DialogError>}
         <Button onClick={() => void onCopy()}>
           <Icon name={copied ? 'check' : 'copy'} size={14} />
           <span>{copied ? '已复制' : '复制链接'}</span>
@@ -95,12 +99,13 @@ function MemoryLoginLink({ url }: { url: string }) {
 
 /** 授权码输入块 */
 function AuthCodeForm({
-  busy,
+  callback, busy,
   error,
   onSubmit,
 }: {
   busy: boolean;
   error: string | null;
+  callback: boolean;
   onSubmit: (code: string) => Promise<void>;
 }) {
   const [code, setCode] = useState('');
@@ -121,7 +126,7 @@ function AuthCodeForm({
   return (
     <form className="cz-mg-form" onSubmit={handleSubmit}>
       <label className={`ui-field${error ? ' is-invalid' : ''}`}>
-        <span className="ui-field__label">授权码或回调网址</span>
+        <span className="ui-field__label">{callback ? '回调地址' : '授权码'}</span>
         <span className="cz-adlg__row">
           <TextField
             ref={inputRef}
@@ -130,7 +135,7 @@ function AuthCodeForm({
             onChange={(e) => setCode(e.target.value)}
             invalid={!!error}
             disabled={busy}
-            placeholder="粘贴登录页给出的授权码"
+            placeholder={callback ? '粘贴浏览器跳转后的完整回调地址' : '粘贴登录页给出的授权码'}
             autoComplete="off"
             spellCheck={false}
           />
@@ -312,7 +317,7 @@ function buildStartInput(
 
 /** 启动前配置弹窗：选择登录方式 + 填写服务端声明的 fields */
 function DraftLoginDialog({
-  draft,
+  client, draft,
   capabilities,
   env,
   busy,
@@ -320,6 +325,7 @@ function DraftLoginDialog({
   onStart,
   onClose,
 }: {
+  client?: ManageClient;
   draft: LoginDraft;
   capabilities?: AccountCapabilities;
   env: ManageEnvironment;
@@ -337,7 +343,19 @@ function DraftLoginDialog({
   const formId = `cz-mg-draft-${draft.kind}`;
 
   const currentMethod = methods.find((m) => m.id === methodId) ?? methods[0];
-  const disabledReason = currentMethod?.disabledReason?.[draft.accountId ? 'relogin' : 'add'];
+  const [imports, setImports] = useState<Awaited<ReturnType<ManageClient['localImports']>>>([]);
+  const [preview, setPreview] = useState('');
+  const [fetching, setFetching] = useState(false);
+  useEffect(() => {
+    let active = true;
+    if (draft.route.place === 'host') void client?.localImports(draft.kind).then(list => {
+      if (active) setImports(list);
+    }, () => { if (active) setPreview('无法检查本机可导入的账号'); });
+    return () => { active = false; };
+  }, [client, draft.kind, draft.route.place]);
+  const local = imports.find(item => item.method === currentMethod?.id);
+  const disabledReason = currentMethod?.disabledReason?.[draft.accountId ? 'relogin' : 'add']
+    ?? (local && (!local.available || (local.added && !draft.accountId)) ? local.reason || (local.added ? '已经导入此账号' : '本机没有可导入的账号') : undefined);
   const visibleFields = useMemo(
     () => (currentMethod?.fields ?? []).filter((f) => !(draft.accountId && f.name === 'label')
       && (!f.places || f.places.includes(draft.route.place))),
@@ -482,6 +500,18 @@ function DraftLoginDialog({
           )}
           {currentMethod.description && <p>{currentMethod.description}</p>}
           {disabledReason && <DialogError>{disabledReason}</DialogError>}
+          {client && visibleFields.some(f => f.name === 'authType') && visibleFields.some(f => f.name === 'apiKey') && (
+            <Button type="button" disabled={busy || fetching || !values.apiKey} onClick={async () => {
+              setFetching(true);
+              try {
+                const result = await client.previewApiModels({ apiKey: values.apiKey, baseUrl: values.baseUrl,
+                  authType: values.authType === 'authToken' ? 'authToken' : 'apiKey', place: draft.route.place });
+                setPreview(result.models.slice(0, 100).join('、') || '未找到模型');
+              } catch { setPreview('无法获取模型列表，请检查接口和密钥'); }
+              finally { setFetching(false); }
+            }}>预览模型</Button>
+          )}
+          {preview && <p className="cz-mg-note" role="status">{preview}</p>}
           {visibleFields.filter((f) => !f.advanced).map(renderField)}
           {visibleFields.some((f) => f.advanced) && (
             <details key={currentMethod.id}>
@@ -497,6 +527,7 @@ function DraftLoginDialog({
 }
 
 export interface LoginDialogProps {
+  client?: ManageClient;
   /** 进行中的流程视图（与 draft 二选一） */
   flow?: LoginFlowView | null;
   /** 当前正在打开但尚未返回视图的 flowId */
@@ -606,6 +637,7 @@ export function LoginDialog(props: LoginDialogProps) {
   if (!flow && draft) {
     return (
       <DraftLoginDialog
+        client={props.client}
         draft={draft}
         capabilities={capabilities}
         env={env}
@@ -763,13 +795,13 @@ export function LoginDialog(props: LoginDialogProps) {
       const customView = loginView ? loginView(flow) : null;
       const hasCodePrompt = w?.prompt?.kind === 'code';
       const needCode = !hasCodePrompt
-        && (w?.authCode === 'required' || w?.authCode === 'optional');
+        && (w?.input === 'code' || w?.input === 'callback');
       body = (
         <div className="cz-mg-steps">
           <LoginLead>{w?.progress ?? '请按下方提示完成登录'}</LoginLead>
           {customView && <div className="cz-mg-login__view">{customView}</div>}
           {w?.userCode && <DeviceCodeBlock code={w.userCode} />}
-          {w?.url && <MemoryLoginLink url={w.url} />}
+          {w?.url && /^https?:\/\//i.test(w.url) && <MemoryLoginLink url={w.url} profile={w.openIn?.profile} />}
           {w?.prompt && (
             <PromptBlock
               prompt={w.prompt}
@@ -779,6 +811,7 @@ export function LoginDialog(props: LoginDialogProps) {
           )}
           {needCode && (
             <AuthCodeForm
+              key={w.input} callback={w.input === 'callback'}
               busy={busy}
               error={error}
               onSubmit={(code) => onSubmitCode(flow.flowId, code)}

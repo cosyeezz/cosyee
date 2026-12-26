@@ -103,6 +103,9 @@
 .ui-menu .cz-mg-danger { color: var(--danger); }
 
 /* 代理节点 / 虚拟机：整页一栏 */
+.cz-mg-tools { display: flex; flex-wrap: wrap; align-items: center; gap: var(--sp-2); min-width: 0; padding: 0; border: 0; overflow-wrap: anywhere; }
+.cz-mg-tools > * { min-width: 0; max-width: 100%; }
+.cz-mg-tools select { max-width: 100%; color: inherit; background: inherit; }
 .cz-mg-page { flex: 1; min-height: 0; display: flex; flex-direction: column; padding: 0 var(--sp-3) var(--sp-3) var(--sp-2); }
 .cz-mg-scroll { flex: 1; min-height: 0; overflow-y: auto; overscroll-behavior: contain; padding-bottom: var(--sp-2); }
 .cz-mg-back { flex: none; display: flex; align-items: center; justify-content: space-between; gap: var(--sp-2); margin: 0 0 var(--sp-1) 10px; padding: var(--sp-1) var(--sp-1) var(--sp-1) var(--sp-3); border-radius: var(--r-sm); background: color-mix(in srgb, var(--accent) 9%, transparent); font-weight: 500; }
