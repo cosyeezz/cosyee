@@ -15,6 +15,7 @@ export type DeliveryChoice = 'resend' | 'discard' | 'confirm';
 export type DeliveryOrigin = { kind: 'interrupted'; turnId: string } | { kind: 'retry'; token: string } | { kind: 'system' };
 
 type ReservationOptions = { origin?: DeliveryOrigin; steerOwner?: string; steerTurnId?: string; binding?: string;
+  checkQueue?: () => boolean;
   bindingConsent?: EngineQueueItem;
   recoveryHead?: EngineQueueItem };
 
@@ -251,6 +252,7 @@ export class DeliveryReceipts {
     if (new Set(ids).size !== ids.length) return false;
     const payloads = items.map(item => ({ id: item.messageId, body: JSON.stringify(item) }));
     return this.atomic(() => {
+      if (options.checkQueue && !options.checkQueue()) throw stale;
       if (kind === 'steer' && steerOwner && steerTurnId) {
         this.reserveSteer(sessionId, attempt, head.messageId, steerOwner, steerTurnId);
       } else {
@@ -421,7 +423,7 @@ export class DeliveryReceipts {
     return rows.map(row => {
       const item: EngineQueueItem = JSON.parse(String(row.item));
       const held = (row.origin === 'interrupted' && row.position !== 0 && recoveryMember(item))
-        || (row.origin == null && row.total === 1 && bindingOnly(item));
+        || (row.origin == null && row.total === 1 && (bindingOnly(item) || recoveryMember(item)));
       if (typeof row.attempt !== 'string' || row.total !== row.members || (!pending(item) && !held)
           || item.messageId !== row.id) throw new Error('未决投递记录不完整');
       return { attempt: row.attempt, item };

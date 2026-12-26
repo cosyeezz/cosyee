@@ -5,6 +5,7 @@ import type { EngineQueueItem } from '@cosyee/shared';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { mailboxVmEnv } from '../engine/host/assemble.js';
 import type { VmStatus } from '../engine/contract.js';
+import type { EnginePort } from '../engine/runtime/deliveryLane.js';
 import { DeliveryReservationError } from '../engine/runtime/deliveryReceipts.js';
 import { Store, type RecordData } from '../engine/runtime/store.js';
 import {
@@ -84,6 +85,157 @@ afterEach(() => {
       fs.rmSync(dir, { recursive: true, force: true });
     }
   }
+});
+
+describe('端口代次与队首复查', () => {
+  function fixture() {
+    const store = openStore(path.join(createTempDir(), 'ports.db'));
+    const { account, cwd } = saveSessionRecord(store, 's');
+    const binding = JSON.stringify([JSON.stringify([account.machine, account.type, account.accountId]), cwd]);
+    const item: EngineQueueItem = { messageId: 'a', content: [], at: 1, mode: 'queue' };
+    const deliver = vi.fn<MailboxDeliveryPort['deliver']>(async () => ({ status: 'confirmed' }));
+    const prepare = vi.fn(defaultPrepare(store));
+    const box = new SessionMailbox({ store, delivery: { prepare, deliver } });
+    const port: EnginePort = { binding, valid: () => true, warn: vi.fn(), write: f => store.transaction(f), serial: f => f(),
+      prepare: async () => ({ ready: () => true, async deliver(claim) {
+        expect(store.receipts.confirm(claim)).toBe(true);
+        return { state: 'started', turnId: 't' };
+      } }) };
+    return { store, box, item, port, prepare, deliver };
+  }
+
+  it.each(['引擎', '宿主'])('%s准备中 detach，换另一端口后迟到结果不能投递或结清新预留', async kind => {
+    const { store, box, item, port, prepare, deliver } = fixture();
+    const gate = deferred<void>(), entered = deferred<void>();
+    const late = vi.fn(async () => ({ state: 'started' as const, turnId: 'old' }));
+    store.enqueue('s', item);
+    if (kind === '宿主') prepare.mockImplementationOnce(async () => {
+      entered.resolve(); await gate.promise;
+      return { status: 'ready', reservation: { kind: 'prompt' } };
+    });
+    const old = kind === '引擎' ? box.resumeQueue('s', { ...port, async prepare() {
+      entered.resolve(); await gate.promise;
+      return { ready: () => true, deliver: late };
+    } }, false) : box.pump('s');
+    await entered.promise;
+    box.detach('s');
+    if (kind === '引擎') {
+      deliver.mockResolvedValueOnce({ status: 'unknown' });
+      await box.pump('s');
+    } else await box.resumeQueue('s', { ...port, async prepare() {
+      return { ready: () => true, deliver: async () => ({ state: 'started', turnId: 'new' }) };
+    } }, false);
+    const pending = store.receipts.blocked('s');
+    expect(pending).toHaveLength(1);
+    gate.resolve(); await old;
+    expect(store.receipts.blocked('s')).toEqual(pending);
+    expect(late).not.toHaveBeenCalled();
+    expect(deliver).toHaveBeenCalledTimes(kind === '引擎' ? 1 : 0);
+  });
+
+  it('旧宿主投递迟到确认，不得结清同号重接后的新预留', async () => {
+    const { store, box, item, port, deliver } = fixture();
+    const gate = deferred<void>(), entered = deferred<void>();
+    store.enqueue('s', item);
+    deliver.mockImplementationOnce(async () => {
+      entered.resolve(); await gate.promise;
+      return { status: 'confirmed' };
+    });
+    const old = box.pump('s');
+    await entered.promise;
+    const previous = deliver.mock.calls[0]![2];
+    box.detach('s');
+    // 模拟另一连接已证明旧调用未收到，独立解除旧回执。
+    expect(store.receipts.release(previous)).toBe(true);
+    await box.resumeQueue('s', { ...port, async prepare() {
+      return { ready: () => true, deliver: async () => ({ state: 'started', turnId: 'new' }) };
+    } }, false);
+    const next = store.receipts.blocked('s');
+    expect(next).toHaveLength(1);
+    expect(next[0]!.attempt).not.toBe(previous.attempt);
+    gate.resolve(); await old;
+    expect(store.receipts.blocked('s')).toEqual(next);
+    expect(store.pending('s')).toEqual([item]);
+  });
+
+  it('旧引擎串行唤醒在 detach 后迟到，不能调用新引擎的准备或借用它的串行权', async () => {
+    const { store, box, item, port } = fixture();
+    const gate = deferred<void>(), entered = deferred<void>();
+    const old = { ...port, prepare: vi.fn(async () => undefined), serial: vi.fn(async (run: () => Promise<void>) => {
+      entered.resolve(); await gate.promise; await run();
+    }) };
+    store.enqueue('s', item);
+    await box.resumeQueue('s', old, false);
+    box.wakeHead('s'); await entered.promise;
+    box.detach('s');
+    const next = { ...port, prepare: vi.fn(port.prepare).mockResolvedValueOnce(undefined) };
+    await box.resumeQueue('s', next, false);
+    gate.resolve(); await old.serial.mock.results[0]!.value;
+    expect(next.prepare).toHaveBeenCalledOnce();
+    expect(old.prepare).toHaveBeenCalledOnce();
+    expect(store.pending('s')).toEqual([item]);
+    await box.resumeQueue('s', next, false);
+    expect(store.pending('s')).toEqual([]);
+  });
+
+  it('冷授权后另加 0、99、999 条，准备完成至确认只复查原批次', async () => {
+    const counts: number[] = [];
+    for (const size of [1, 100, 1000]) {
+      const { store, box, item, port } = fixture();
+      store.enqueue('s', item);
+      const prefix = vi.spyOn(store, 'deliveryPrefix');
+      const pending = vi.spyOn(store, 'pending');
+      const sql = vi.spyOn(store as unknown as { sql(query: string): unknown }, 'sql');
+      const exec = vi.spyOn(store['db'], 'exec');
+      let start = 0;
+      await box.resumeQueue('s', { ...port, async prepare(...args) {
+        const prepared = await port.prepare(...args);
+        store.transaction(() => {
+          for (let i = 1; i < size; i++) store.enqueue('s', { ...item, messageId: String(i) });
+        });
+        sql.mockClear(); exec.mockClear(); pending.mockClear();
+        start = performance.now();
+        return prepared;
+      } }, true);
+      const ms = performance.now() - start;
+      const count = sql.mock.calls.length + exec.mock.calls.length;
+      counts.push(count);
+      console.log(`冷批次 size=${size} sql=${count} prepared=${sql.mock.calls.length} exec=${exec.mock.calls.length} ms=${ms.toFixed(3)}`);
+      expect(pending).not.toHaveBeenCalled();
+      expect(prefix.mock.calls).toEqual([['s', 1]]);
+      expect(store.pending('s')).toHaveLength(size - 1);
+      expect(store.receipts.stateOf('s', 'a')?.state).toBe('confirmed');
+    }
+    expect(new Set(counts).size).toBe(1);
+  });
+
+  it('队长 1、100、1000：一次热队首投递只复查一条，SQL 数量不随队长增长', async () => {
+    const counts: number[] = [];
+    for (const size of [1, 100, 1000]) {
+      const { store, box, item, port } = fixture();
+      store.transaction(() => {
+        for (let i = 0; i < size; i++) store.enqueue('s', { ...item, messageId: String(i) });
+      });
+      const prefix = vi.spyOn(store, 'deliveryPrefix');
+      const sql = vi.spyOn(store as unknown as { sql(query: string): unknown }, 'sql');
+      const exec = vi.spyOn(store['db'], 'exec');
+      const start = performance.now();
+      await box.resumeQueue('s', port, false);
+      const ms = performance.now() - start;
+      const count = sql.mock.calls.length + exec.mock.calls.length;
+      counts.push(count);
+      console.log(`热队首 size=${size} sql=${count} prepared=${sql.mock.calls.length} exec=${exec.mock.calls.length} ms=${ms.toFixed(3)}`);
+      const viewStart = performance.now();
+      const view = box.projection('s');
+      const viewMs = performance.now() - viewStart;
+      console.log(`完整投影 size=${size} sql=${sql.mock.calls.length + exec.mock.calls.length - count} ms=${viewMs.toFixed(3)}`);
+      expect(view.queue).toHaveLength(size - 1);
+      expect(prefix.mock.calls).toEqual([['s', 1], ['s', 1]]);
+      expect(store.pending('s')).toHaveLength(size - 1);
+      expect(store.receipts.stateOf('s', '0')?.state).toBe('confirmed');
+    }
+    expect(new Set(counts).size).toBe(1);
+  });
 });
 
 describe('从暂扣队列迁移：受理事务替代票据', () => {

@@ -30,7 +30,9 @@ export abstract class DeliveryLane {
 
   dispose() { this.disposed = true; }
 
-  abstract wakeHead(sessionId: string): void;
+  abstract wakeHead(sessionId: string, recovery?: {
+    port: EnginePort; batch: readonly EngineQueueItem[]; epoch: string;
+  }): void | Promise<void>;
   abstract submit(id: string, item: EngineQueueItem, port: EnginePort, onlyTurn: boolean, retry?: string): Promise<SendResult>;
   abstract sendQueued(id: string, messageId: string, port: EnginePort): Promise<SendResult>;
   abstract cancel(id: string, messageId: string): Promise<{ ok: boolean }>;
@@ -44,7 +46,9 @@ export abstract class DeliveryLane {
   onProjection?: (id: string) => void;
   /** 在回退事务内调用，提交后再公布结果。 */
   abstract discardInputs(sessionId: string): () => void;
-  abstract projection(sessionId: string): {
+  abstract projection(sessionId: string, options?: {
+    confirmed?: DeliveryClaim; frozen?: string; consumed?: ReadonlySet<string>;
+  }): {
     queue: EngineQueueItem[];
     unknown: Map<string, { attempt: string; item: EngineQueueItem }>;
     unsent?: Map<string, string>;
@@ -85,7 +89,8 @@ export abstract class DeliveryLane {
       // 只授权准备开始时的完整批次；预留写锁内再核对顺序及原文。
       const batch = options.origin.kind === 'interrupted' ? this.store.pending(sessionId, true) : [];
       const prepared = await options.prepare();
-      if (this.systemHeads.get(sessionId) !== token || prepared === undefined || !available() || !options.ready(prepared) || !available()) return;
+      if (this.systemHeads.get(sessionId) !== token || prepared === undefined || !available() || !options.ready(prepared) || !available()
+          || this.systemHeads.get(sessionId) !== token) return;
       claim = this.store.receipts.reserve(sessionId, randomUUID(), [item, ...batch], 'prompt', {
         origin: options.origin, binding: options.binding,
       });

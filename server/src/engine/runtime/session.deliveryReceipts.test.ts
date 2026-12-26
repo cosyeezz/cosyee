@@ -332,6 +332,33 @@ it('预留已提交但未调用驱动，重启原位阻断，双击放弃只处�
   } finally { await h.dispose(); }
 });
 
+it.each(['confirm', 'discard'] as const)('未决处置 %s：确认接收交给中断续跑，放弃后仍须原批次资格', async action => {
+  const file = database();
+  const first = queued('first');
+  const before = await open(file, [first, ...tail()]);
+  const attempt = randomUUID();
+  try {
+    expect(before.store.receipts.reserve('s', attempt, [first])).toBeTruthy();
+  } finally { await before.dispose(); }
+  const h = await open(file);
+  try {
+    const wake = vi.spyOn(h.s.registry.mailbox, 'wakeHead');
+    const ready = vi.fn(() => {
+      const set = h.db.prepare("UPDATE sessions SET data=json_set(data,'$.account.accountId',?) WHERE id='s'");
+      set.run('b'); set.run('a');
+      return true;
+    });
+    expect(await h.s.resolveUnknown('first', action, ready)).toBe(true);
+    expect(wake).toHaveBeenCalledTimes(action === 'confirm' ? 0 : 1);
+    if (action === 'confirm') expect(h.store.hasInflight('s', attempt)).toBe(true);
+    else expect(ready).toHaveBeenCalled();
+    await nextTurn();
+    expect(h.prompts).toEqual([]);
+    expect(h.store.pending('s')).toEqual(tail());
+    expect(reserved(h)).toEqual([]);
+  } finally { await h.dispose(); }
+});
+
 it('普通冷队列启动挂起到 900000ms 超时，关库重开后同文异 ID 原序各投一次', async () => {
   const file = database();
   const items = [queued('first', '同文'), ...tail(), queued('last', '末尾')];
@@ -775,6 +802,65 @@ it('立即发送会打断当前回合并优先投递这一条，其余排队消�
     await expect.poll(sent).toEqual(['base', 'now', 'first']);
     h.emit({ kind: 'turn.end', data: { outcome: 'ok' } });
     await expect.poll(sent).toEqual(['base', 'now', 'first', 'second']);
+  } finally { await h.dispose(); }
+});
+
+it.each(['回合结束', '进程退出'])('限本轮插话和预留同事务，未确认时%s不能续投', async end => {
+  const file = database();
+  const h = await open(file, []);
+  try {
+    const { live } = await startForSteer(h);
+    const enqueue = h.store.enqueue.bind(h.store);
+    let observed = false;
+    vi.spyOn(h.store, 'enqueue').mockImplementation((s, item) => {
+      enqueue(s, item);
+      if (item.messageId !== 'only') return;
+      observed = true;
+      expect(h.db.prepare("SELECT id FROM inputs WHERE s='s' AND id='only'").get()).toBeUndefined();
+    });
+    live.steer = vi.fn(async () => {
+      expect(reserved(h)).toMatchObject([{ id: 'only', kind: 'steer' }]);
+      expect(h.db.prepare("SELECT item FROM inputs WHERE s='s' AND id='only'").get()?.item).toBeTruthy();
+      if (end === '回合结束') h.emit({ kind: 'turn.end', data: { outcome: 'ok' } });
+      else h.emit({ kind: 'exit', data: { reason: 'crashed' } });
+    });
+    expect(await h.s.sendSteer(msg('only'))).toMatchObject({ state: 'steered' });
+    expect(observed).toBe(true);
+    await nextTurn();
+    expect(live.steer).toHaveBeenCalledOnce();
+    expect(h.prompts).toHaveLength(1);
+    expect(h.s.state().queue).toMatchObject([{ messageId: 'only', state: 'started' }]);
+  } finally { await h.dispose(); }
+  const next = await open(file);
+  try {
+    await next.s.resumeQueue(() => true);
+    expect(await next.s.send(msg('only'))).toEqual({ state: 'duplicate' });
+    expect(next.prompts).toEqual([]);
+    expect(reserved(next)).toMatchObject([{ id: 'only', kind: 'steer' }]);
+  } finally { await next.dispose(); }
+});
+
+it.each(['准备中', '首轮中'])('另一连接在%s换号再换回，原引擎许可不能续投', async phase => {
+  const h = await open(database(), tail());
+  try {
+    const change = () => {
+      const set = h.db.prepare("UPDATE sessions SET data=json_set(data,'$.account.accountId',?) WHERE id='s'");
+      set.run('b'); set.run('a');
+    };
+    if (phase === '准备中') {
+      const start = h.driver.start.bind(h.driver);
+      h.driver.start = async (...args) => { const live = await start(...args); change(); return live; };
+    }
+    h.hooks.prompt = async request => { h.emit(startEvent(request)); };
+    await h.s.resumeQueue(() => true);
+    if (phase === '首轮中') {
+      change();
+      h.emit({ kind: 'turn.end', data: { outcome: 'ok' } });
+    }
+    await nextTurn();
+    expect(h.prompts).toHaveLength(phase === '准备中' ? 0 : 1);
+    expect(h.store.pending('s')).toEqual(phase === '准备中' ? tail() : tail().slice(1));
+    expect(reserved(h)).toEqual([]);
   } finally { await h.dispose(); }
 });
 
