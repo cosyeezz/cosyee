@@ -64,6 +64,7 @@ function createFakeHostEnv(disk: string, name: string) {
   let inspectGate: Promise<void> | null = null;
   const calls: SpawnCall[] = [];
   const holders: FakeChild[] = [];
+  const openHolders = new Set<FakeChild>();
   let activeHolders = 0;
   let maxActiveHolders = 0;
   const timers = new Map<number, { fn: () => void; ms: number }>();
@@ -152,6 +153,9 @@ function createFakeHostEnv(disk: string, name: string) {
           return;
         }
         running = false;
+        for (const h of [...openHolders]) {
+          h.emit('close', 1, null);
+        }
         child.finish(0);
       });
       return child as unknown as ChildProcess;
@@ -164,12 +168,14 @@ function createFakeHostEnv(disk: string, name: string) {
       if (cmd[0] === 'cat' && cmd.length === 1) {
         // 保活进程：保持打开，等测试手动关闭或 stdin.end()
         holders.push(child);
+        openHolders.add(child);
         activeHolders += 1;
         if (activeHolders > maxActiveHolders) maxActiveHolders = activeHolders;
         let closed = false;
         child.once('close', () => {
           if (closed) return;
           closed = true;
+          openHolders.delete(child);
           activeHolders -= 1;
         });
         child.stdin.once('finish', () => {
@@ -570,6 +576,25 @@ describe('启动、停止、取消交错不变量（真实 createVmHost + 真实
     await writeFile(path.join(disk, 'engine-ready'), '1-node24.24.0');
     return disk;
   }
+
+  it('未拥有且无在途启动时 stop() 同步收尾不抛错且清空 stoppingOp，之后 ensure 能照常启动', async () => {
+    const name = 'cosyee-engine-test-idle-stop';
+    const disk = await makeReadyDisk('cosyee-vm-idle-stop-', name);
+    const env = createFakeHostEnv(disk, name);
+    const vm = createVmHost({ name, disk, spawn: env.spawn, setTimeout: env.setTimeout, clearTimeout: env.clearTimeout }, 'win32');
+
+    // owned=false、无 adopted、无 pending 时 stop() 正常完成
+    await expect(vm.stop()).resolves.toBeUndefined();
+    expect(env.calls.some(c => c.args[0] === '--terminate')).toBe(false);
+
+    // stoppingOp 已被清理，之后 ensure 能照常启动
+    await expect(vm.ensure({ install: false })).resolves.toBeUndefined();
+    expect(env.isRunning()).toBe(true);
+    expect(env.activeHolders()).toBe(1);
+    await vm.stop();
+    expect(env.isRunning()).toBe(false);
+    expect(env.activeHolders()).toBe(0);
+  });
 
   it('问题 A1：inspect 阻塞时两个并发 ensure({ install: false }) 遇到 stop()，全部以 CANCELLED 结束且停机后不再拉起', async () => {
     const name = 'cosyee-engine-test-a1';

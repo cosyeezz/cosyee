@@ -717,9 +717,10 @@ rm -f -- "$1"`, 'stop', id, String(seconds)], { timeoutMs: 35_000 });
           }
         } finally {
           stopping = false;
-          if (stoppingOp === op) stoppingOp = undefined;
         }
-      })();
+      })().finally(() => {
+        if (stoppingOp === op) stoppingOp = undefined;
+      });
       stoppingOp = op;
       return op;
     },
