@@ -149,8 +149,8 @@ export interface Gen {
   peakContextTokens?: number;
   /** 本代次已上报过的长上下文 / 长耗时问题类型（每代每类最多报一次） */
   longRunReported: Set<DelegateLongRunInfo['kind']>;
-  /** 仅引用本轮 nextItem 取出的追加原项，未建会话就暂停时放回。 */
-  sending?: QItem[];
+  /** 取出后仍可能等待迁移；首次调用后端才算交付。 */
+  sending?: { parts: QItem[]; handedOff: boolean };
   /** 跨机重启恢复模式：只等待信箱结果，不重新发信 */
   attach?: boolean;
   /** 新会话在 start() 时已固定好的委派路线；loop() 优先使用，不再重读配置 */
@@ -176,6 +176,12 @@ export interface QItem {
 
 export function isFollowUp(item: QItem): boolean {
   return !item.initial && !item.compact;
+}
+
+export function pendingFollowUps(job: { gen: Pick<Gen, 'sending'>; queue: readonly QItem[] }): QItem[] {
+  const sending = job.gen.sending;
+  const queued = job.queue.filter(isFollowUp);
+  return sending && !sending.handedOff ? sending.parts.concat(queued) : queued;
 }
 
 export interface Job {

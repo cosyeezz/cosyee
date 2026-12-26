@@ -213,8 +213,8 @@ export class DelegateFinish {
     job.state = 'paused';
     if (!job.background) job.wasForeground = true;
     // 换号或回退可能清掉原会话；此时恢复会重跑原任务，追加仍须按合并前的原项发送。
-    if (gen.sending && !this.h.persistence.getId(job.conversationId)?.sessionId) {
-      job.queue = gen.sending.concat(job.queue);
+    if (gen.sending && (!gen.sending.handedOff || !this.h.persistence.getId(job.conversationId)?.sessionId)) {
+      job.queue = gen.sending.parts.concat(job.queue);
     }
     clearRun(job);
     if (forced) {

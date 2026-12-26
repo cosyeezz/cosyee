@@ -69,13 +69,6 @@ interface Turn extends ItemUpdates {
 function prepare(h: TurnHost, item: Item, data: Pick<Turn,
   'job' | 'gen' | 'ctx' | 'cwd' | 'rec' | 'attach' | 'initialIsNewSession' | 'recordedCtx' | 'prompt'>): Turn {
   const { job, gen, ctx, initialIsNewSession, prompt } = data;
-  if (job.toolUseId && !h.disposed()) {
-    const events = item.parts.filter(p => p.visible).map(p => ({
-      type: 'user', parent_tool_use_id: job.toolUseId, steer: p.steer,
-      message: { role: 'user', content: [{ type: 'text', text: p.text }] },
-    }));
-    if (events.length) h.options.onEvents?.(events);
-  }
   job.turnText = '';
   job.tail = '';
   job.inProgressTools.clear();
@@ -348,10 +341,8 @@ export async function runTurns(h: TurnHost, job: Job, gen: Gen): Promise<void> {
     if (!first && h.draining() && job.queue.length) { h.pause(job, gen); return; }
     const item = nextItem(job);
     if (!item) break;
-    if (isFollowUp(item.parts[0]!)) {
-      gen.sending = item.parts;
-      persistence.schedulePersist(true);
-    }
+    if (isFollowUp(item.parts[0]!)) gen.sending = { parts: item.parts, handedOff: false };
+    let firstAttempt = true;
     const ctx = job.ctx!;
     const cwd = job.cwd || ctx.cwd;
     const rec = await persistence.resolveIdRecord(job.conversationId);
@@ -400,6 +391,25 @@ export async function runTurns(h: TurnHost, job: Job, gen: Gen): Promise<void> {
         const { opts, emitRoute } = optionsFor(h, t, tried, caller, defaults);
         const captured = beforeSend(h, t, tried, opts);
         if (captured === undefined) return;
+        if (firstAttempt) {
+          firstAttempt = false;
+          if (job.toolUseId && !h.disposed() && o.onEvents) {
+            const events = item.parts.filter(p => p.visible).map(p => ({
+              type: 'user', parent_tool_use_id: job.toolUseId, steer: p.steer,
+              message: { role: 'user', content: [{ type: 'text', text: p.text }] },
+            }));
+            if (events.length) {
+              // 无会话暂停后可能重发，已显示的原项不再发用户事件。
+              if (gen.sending) gen.sending.parts = item.parts.map(p => p.visible ? { ...p, visible: false } : p);
+              o.onEvents(events);
+              if (!t.live()) return;
+            }
+          }
+          if (gen.sending) {
+            gen.sending.handedOff = true;
+            persistence.schedulePersist(true);
+          }
+        }
         const r = await (o.run ? o.run(opts) : tried.runner.run(opts));
         const result = accept(h, t, tried, r, emitRoute, captured);
         if (result === 'stop') return;

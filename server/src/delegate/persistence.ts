@@ -10,7 +10,7 @@ import {
   PERSIST_RESULT_MAX,
   PERSIST_TRUNC_MARK,
 } from './format.js';
-import { isFollowUp, type QItem } from './jobTypes.js';
+import { pendingFollowUps, type Gen, type QItem } from './jobTypes.js';
 import type { DelegateIdRecord, DelegateIndexEntry, PersistedJob, PersistedJobs } from './record.js';
 import type { DelegateCommit } from './store.js';
 
@@ -29,7 +29,7 @@ export interface PersistableJob {
   cwdExplicit?: boolean;
   persistedRoute: SubagentRoute | null;
   runRoute?: DelegateRunRoute;
-  gen: { requestedAccountId?: string };
+  gen: Pick<Gen, 'requestedAccountId' | 'sending'>;
   skillNames: string[];
   toolCalls: number;
   wasForeground: boolean;
@@ -76,8 +76,7 @@ function toIndexEntry(j: PersistableJob): DelegateIndexEntry {
 export function toPersistedJob(j: PersistableJob): PersistedJob {
   const followUps: NonNullable<PersistedJob['followUps']> = [];
   if (isUnfinishedDelegate(j.state)) {
-    for (const item of j.queue) {
-      if (!isFollowUp(item)) continue;
+    for (const item of pendingFollowUps(j)) {
       const { text, steer, visible } = item;
       followUps.push({ text, steer, ...(visible !== undefined ? { visible } : {}) });
     }

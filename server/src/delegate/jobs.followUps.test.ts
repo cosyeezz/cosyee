@@ -104,6 +104,92 @@ for (const timing of ['上下文前', '上下文后']) {
   });
 }
 
+it.each(['暂停', '停止', '超时', '迁移抛错', '静默关闭'])('追加等待迁移时%s：未交给后端的原项排在队首', async mode => {
+  const visible: string[] = [];
+  let finish!: () => void;
+  const snapshots: PersistedJob[] = [];
+  const s = make({
+    ...(mode === '超时' ? { maxJobMs: 150 } : {}),
+    migrate: async () => {
+      await new Promise<void>(r => { finish = r; });
+      if (mode === '迁移抛错') throw new Error('failed');
+      return { ok: true, sessionId: 'moved' };
+    },
+    persist: { load: () => ({ jobs: [saved], pendingNotifications: [] }), save: async data => { snapshots.push(data.jobs[0]!); } },
+    onEvents: events => { for (const e of events) if (e.type === 'user') visible.push(e.message.content[0].text); },
+  });
+  s.ctx.routeDeps = { backendFor: () => s.backend, accountsForGroup: () => ['b'] };
+  s.backend.run = async o => { s.calls.push(o); return { ...done, accountId: 'a' }; };
+  await vi.waitFor(() => expect(finish).toBeDefined(), { interval: 5 });
+  if (mode === '暂停') await s.jobs.drain({ timeoutMs: 0 });
+  if (mode === '停止') s.jobs.stopByToolUse('task');
+  if (mode === '静默关闭') s.jobs.abortAll();
+  if (mode === '超时') await s.wait('error');
+  finish();
+  if (mode === '迁移抛错') await s.wait('error');
+  await s.jobs.flushPersist();
+  expect(s.calls).toHaveLength(1);
+  if (mode === '暂停' || mode === '静默关闭') {
+    expect(snapshots.at(-1)?.followUps).toEqual([first, second]);
+    expect(s.jobs.pendingNotifications()).toEqual([]);
+    expect(visible).toEqual([]);
+    if (mode === '暂停') {
+      s.ctx.routeDeps = undefined;
+      s.jobs.cancelDrain();
+      await s.wait();
+      expect(s.calls.slice(2).map(o => o.prompt)).toEqual([first.text, second.text]);
+      expect(visible).toEqual([first.text, second.text]);
+    } else {
+      const next = make({}, snapshots.at(-1)!);
+      await next.wait();
+      expect(next.calls.slice(1).map(o => o.prompt)).toEqual([first.text, second.text]);
+    }
+  } else {
+    expect(s.jobs.pendingNotifications().map(p => p.n.result)).toEqual([expect.stringContaining('unsent_messages: 2')]);
+    expect(s.jobs.pendingNotifications()[0]!.n.result).toContain('"追加甲" | "追加乙"');
+    expect(visible).toEqual([]);
+  }
+});
+
+it('beforeSend 拒绝追加，未送达仍包含取出的第一条', async () => {
+  let valid = true;
+  const s = make({ useAccount: () => valid ? { release: vi.fn(), generation: 1 } : null });
+  s.backend.run = async o => { s.calls.push(o); valid = false; return done; };
+  await s.wait('error');
+  expect(s.calls).toHaveLength(1);
+  expect(s.jobs.pendingNotifications()[0]!.n.result).toContain('"追加甲" | "追加乙"');
+});
+
+it('已交给后端但无会话：暂停放回，恢复不重复显示用户原文', async () => {
+  const visible: string[] = [];
+  const s = make({ onEvents: events => { for (const e of events) if (e.type === 'user') visible.push(e.message.content[0].text); } });
+  s.backend.run = async o => {
+    s.calls.push(o);
+    if (s.calls.length === 1) return { ...done, sessionId: '' };
+    if (s.calls.length === 2) return blocked(o);
+    return done;
+  };
+  await vi.waitFor(() => expect(s.calls).toHaveLength(2), { interval: 5 });
+  await s.jobs.drain({ timeoutMs: 0 });
+  s.jobs.cancelDrain();
+  await s.wait();
+  expect(s.calls.slice(3).map(o => o.prompt)).toEqual([first.text, second.text]);
+  expect(visible).toEqual([first.text, second.text]);
+});
+
+it('追加已交给后端再失败，未送达只列下一条', async () => {
+  const s = make();
+  s.backend.run = async o => {
+    if (o.prompt === first.text) throw new Error('fatal');
+    return done;
+  };
+  await s.wait('error');
+  const text = s.jobs.pendingNotifications()[0]!.n.result;
+  expect(text).toContain('unsent_messages: 1');
+  expect(text).toContain(second.text);
+  expect(text).not.toContain(first.text);
+});
+
 function disk() {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'cosyee-follow-ups-'));
   dirs.push(dir);

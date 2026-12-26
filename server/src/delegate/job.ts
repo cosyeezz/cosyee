@@ -3,7 +3,7 @@ import { scheduler } from '../scheduler/index.js';
 import { placeholderAgent } from './agentResolution.js';
 import type { DelegateAgent } from './agents.js';
 import { MAX_JOBS, RESTART_ERROR, splitSum, STEER_PREFIX, type RunStats, type UsagePoint } from './format.js';
-import { isActiveState, isFollowUp, type DelegateCtx, type Gen, type Job, type Outcome, type QItem } from './jobTypes.js';
+import { isActiveState, isFollowUp, pendingFollowUps, type DelegateCtx, type Gen, type Job, type Outcome, type QItem } from './jobTypes.js';
 import type { PersistedJob } from './record.js';
 
 export function newGen(jobId = '', backendId = '', prompt = ''): Gen {
@@ -276,6 +276,7 @@ export function clearTimers(job: Job): void {
 }
 
 export function statsOf(job: Job, endedAt: number, silent = false): RunStats {
+  const dropped = !silent && job.state !== 'paused' ? pendingFollowUps(job) : [];
   let outputPending = false;
   if (job.usageSum && job.usageSum.output === 0) {
     for (const p of job.usagePoints.values()) {
@@ -294,7 +295,7 @@ export function statsOf(job: Job, endedAt: number, silent = false): RunStats {
         ? { totalTokens: job.totalTokens }
         : {}),
     ...(job.fallbackNote ? { fallback: job.fallbackNote } : {}),
-    ...(!silent && job.state !== 'paused' && job.queue.some(isFollowUp) ? { dropped: job.queue.filter(isFollowUp).map(q => q.text) } : {}),
+    ...(dropped.length ? { dropped: dropped.map(q => q.text) } : {}),
   };
 }
 
