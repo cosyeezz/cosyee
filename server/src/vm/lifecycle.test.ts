@@ -565,7 +565,38 @@ describe('createVmLifecycle', () => {
     off();
   });
 
-  it('规则 10：策略存储沿用 engine-vm.json，写入保留 on，非法或缺失回落默认值', async () => {
+  it('策略首次读取或后续读取失败都暂停空闲关闭，重新读成功后恢复', async () => {
+    const fake = createFakeVm();
+    const { clock, advance } = createFakeClock();
+    let broken = true;
+    let writes = 0;
+    const lc = createVmLifecycle({ vm: fake.vm, clock, policyStore: {
+      async read() {
+        if (broken) throw new Error('EACCES /private/config');
+        return { idleMinutes: 1, resident: false };
+      },
+      async write() { writes++; },
+    } });
+    await lc.start();
+    await advance(15 * 60_000);
+    expect(fake.stopCalls).toBe(0);
+    await expect(lc.setPolicy({ resident: true })).rejects.toThrow('无法读取');
+    expect(writes).toBe(0);
+    broken = false;
+    await lc.refreshPolicy!();
+    expect(lc.policy()).toEqual({ idleMinutes: 1, resident: false });
+    broken = true;
+    await expect(lc.refreshPolicy!()).rejects.toThrow('无法读取');
+    await advance(15 * 60_000);
+    expect(fake.stopCalls).toBe(0);
+    broken = false;
+    await lc.refreshPolicy!();
+    await advance(60_000);
+    expect(fake.stopCalls).toBe(1);
+    await lc.shutdown();
+  });
+
+  it('规则 10：策略存储沿用 engine-vm.json，写入保留 on，非法字段或文件缺失回落默认值', async () => {
     const dir = await mkdtemp(path.join(tmpdir(), 'cosyee-vm-policy-'));
     dirs.push(dir);
     const store = new TopologyStore(dir);
@@ -592,7 +623,7 @@ describe('createVmLifecycle', () => {
     await expect(lc.setPolicy({ idleMinutes: 1441 })).rejects.toMatchObject({ code: 'INVALID_ARGUMENT' });
     await expect(lc.setPolicy({ idleMinutes: 2.5 })).rejects.toMatchObject({ code: 'INVALID_ARGUMENT' });
 
-    // 文件损坏或字段非法时回落默认值
+    // 单个字段非法时回落默认值
     await writeFile(path.join(dir, 'engine-vm.json'), '{"on":true,"idleMinutes":-5,"resident":"yes"}');
     expect(await store.readVmPolicy()).toEqual({ idleMinutes: 10, resident: false });
   });

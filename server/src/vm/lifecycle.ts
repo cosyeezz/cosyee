@@ -2,6 +2,7 @@ import type { VmPolicy } from '@cosyee/shared';
 import { fault, type VmHost, type VmStatus, type VmUseKind, type VmUseLease } from '../engine/contract.js';
 import {
   DEFAULT_VM_POLICY,
+  VmPolicyReadError,
   isValidIdleMinutes,
   normalizeVmPolicy,
   VM_IDLE_MINUTES_MAX,
@@ -25,6 +26,8 @@ export interface VmLifecycle {
   status(): VmStatus;
   onStatus(cb: (s: VmStatus) => void): () => void;
   policy(): VmPolicy;
+  /** 界面读取时与保存串行，重新确认磁盘策略。 */
+  refreshPolicy?(): Promise<void>;
   setPolicy(p: Partial<VmPolicy>): Promise<void>;
   /** 用户手动启动和关闭。手动启动的同样会空闲关闭 */
   start(): Promise<void>;
@@ -265,17 +268,29 @@ export function createVmLifecycle(deps: VmLifecycleDeps): VmLifecycle {
   });
 
   // 先异步加载已存策略，供后续 setPolicy 串行合并；不与 vmProbe 或 shutdown 耦合。
-  const policyLoad: Promise<void> = policyStore
-    ? policyStore.read().then(loaded => {
-        currentPolicy = normalizeVmPolicy(loaded);
-      }).catch(() => {}).finally(() => {
-        policyLoaded = true;
-        if (!shuttingDown && currentStatus.state === 'running' && leases.size === 0 && !startOp && !stopOp) {
-          scheduleIdleTimer(false);
-        }
-      })
-    : Promise.resolve();
-  let policyQueue: Promise<void> = policyLoad;
+  let policyError: VmPolicyReadError | undefined;
+  function suspendPolicy(error: VmPolicyReadError) {
+    policyError = error;
+    policyLoaded = false;
+    clearIdleTimer();
+  }
+  async function loadPolicy() {
+    if (!policyStore) return;
+    try {
+      currentPolicy = normalizeVmPolicy(await policyStore.read());
+    } catch (error) {
+      const failure = error instanceof VmPolicyReadError ? error : new VmPolicyReadError(error);
+      suspendPolicy(failure);
+      throw failure;
+    }
+    const recovered = !!policyError;
+    policyError = undefined;
+    policyLoaded = true;
+    if (!shuttingDown && currentStatus.state === 'running' && leases.size === 0 && !startOp && !stopOp) {
+      scheduleIdleTimer(recovered);
+    }
+  }
+  let policyQueue = loadPolicy().catch(() => {});
 
   // 启动时仅当数据目录下存在本引擎虚拟机的磁盘/标记痕迹时才探测认领；从未装过虚拟机的用户启动阶段 0 次调用 wsl/PowerShell。
   const vmProbe: Promise<void> = knownStatus
@@ -551,7 +566,14 @@ export function createVmLifecycle(deps: VmLifecycleDeps): VmLifecycle {
     },
 
     policy() {
+      if (policyError) throw policyError;
       return { ...currentPolicy };
+    },
+
+    refreshPolicy() {
+      const run = policyQueue.then(loadPolicy);
+      policyQueue = run.catch(() => {});
+      return run;
     },
 
     setPolicy(patch) {
@@ -564,6 +586,7 @@ export function createVmLifecycle(deps: VmLifecycleDeps): VmLifecycle {
         return Promise.reject(fault('INVALID_ARGUMENT', '常驻开关必须为布尔值'));
       }
       const run = policyQueue.then(async () => {
+        if (policyError) throw policyError;
         const next: VmPolicy = {
           idleMinutes: patch.idleMinutes !== undefined ? patch.idleMinutes : currentPolicy.idleMinutes,
           resident: patch.resident !== undefined ? patch.resident : currentPolicy.resident,
@@ -574,7 +597,12 @@ export function createVmLifecycle(deps: VmLifecycleDeps): VmLifecycle {
         if (typeof next.resident !== 'boolean') {
           throw fault('INVALID_ARGUMENT', '常驻开关必须为布尔值');
         }
-        await policyStore?.write(next);
+        try {
+          await policyStore?.write(next);
+        } catch (error) {
+          if (error instanceof VmPolicyReadError) suspendPolicy(error);
+          throw error;
+        }
         const turnedOffResident = currentPolicy.resident && !next.resident;
         currentPolicy = next;
         if (currentStatus.state === 'running' && leases.size === 0 && !startOp && !stopOp && !shuttingDown) {

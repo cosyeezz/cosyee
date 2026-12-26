@@ -102,6 +102,12 @@ function serializeVmFile<T>(file: string, fn: () => Promise<T>): Promise<T> {
 /** 空闲关闭分钟数的允许范围：最少 1 分钟，最多 24 小时 */
 export const VM_IDLE_MINUTES_MIN = 1;
 export const VM_IDLE_MINUTES_MAX = 1440;
+export class VmPolicyReadError extends Error {
+  constructor(cause?: unknown) {
+    super('无法读取虚拟机策略，请检查 engine-vm.json 的内容和读取权限后重试', { cause });
+  }
+}
+
 export const DEFAULT_VM_POLICY: Readonly<VmPolicy> = Object.freeze({ idleMinutes: 10, resident: false });
 
 export function isValidIdleMinutes(value: unknown): value is number {
@@ -129,10 +135,12 @@ export class TopologyStore {
   private async readVmFileRaw(): Promise<Record<string, unknown>> {
     try {
       const parsed = JSON.parse(await readFile(this.vmFile, 'utf8'));
-      return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed as Record<string, unknown> : {};
-    } catch {
-      return {};
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) return parsed;
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === 'ENOENT') return {};
+      throw new VmPolicyReadError(error);
     }
+    throw new VmPolicyReadError();
   }
 
   private async writeVmFileRaw(data: Record<string, unknown>): Promise<void> {
@@ -149,7 +157,7 @@ export class TopologyStore {
   /** 用户最后一次手动开关虚拟机的选择；从没设过或文件损坏都按“开”。 */
   async readVmOn(): Promise<boolean> {
     try {
-      return JSON.parse(await readFile(this.vmFile, 'utf8'))?.on !== false;
+      return (await this.readVmFileRaw()).on !== false;
     } catch {
       return true;
     }
@@ -163,7 +171,7 @@ export class TopologyStore {
     });
   }
 
-  /** 读取虚拟机空闲策略；文件不存在、损坏或字段非法时回落默认值。 */
+  /** 读取虚拟机空闲策略；只有文件不存在或单个字段非法时才使用默认值。 */
   async readVmPolicy(): Promise<VmPolicy> {
     return normalizeVmPolicy(await this.readVmFileRaw());
   }

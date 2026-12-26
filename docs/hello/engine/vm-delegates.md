@@ -20,9 +20,9 @@ V2 委派停止时，stopped 表示宿主停止等待。当前任务列表的 st
 
 ## 运行位置与启动
 
-独立服务和桌面均经过 `server/src/server.ts` 的 `startServer`。`COSYEE_ENGINE_V2` 已不再读取（设置时只打印提醒），运行位置由「全局设置 → 运行设置」（`/api/features` 的 `placement`）保存，切换需重启。
+独立服务和桌面均经过 `server/src/server.ts` 的 `startServer`。运行位置按账号登记，未选时经 `POST /api/account-place` 首次选择；`GET/PUT /api/vm-policy` 只管理空闲关闭与后台常驻。
 
 - **启动不校验**：虚拟机打不开、网络配置损坏、被另一个 Cosyee 占用都能正常启动进界面；发消息时只检查本次要用的账号，按「引擎 → 账号 → 登录 → 网络 → 虚拟机 → 安装」报第一项并给跳转按钮（`shared/src/engine/setup.ts`、`server/src/engine/runtime/ready.ts`、`engine/host/processPlacement.ts`）。配好后重发即可；占锁、网络配置损坏或虚拟机名写错处理后仍需重启。
-- `direct`（本机）复用账号服务及主机环境，不改变系统代理。仍绑着节点的账号只有它自己不能用，不影响其他本机账号；所有本机代发请求先过同一网络门禁。切回本机不再要求先解绑全部账号。
-- `wsl2`（虚拟机，界面保存使用 `processPlacement.ts` 的 `VM_SETTING` 固定 Codex 与 Pi 版本）使用当前服务根下的 `cosyee-engine-v2` 专用发行版，需要已构建的 `engine-host`。未安装也能启动服务，在用户点安装或首次使用时才安装。依赖现有 VM 模块的客体安装、节点和出口校验，缺账号绑定不得退回直连。
-- `server/src/engine/host/processPlacement.ts` 使用 `TopologyStore` 的读校验与写锁，`virtualPlacement.ts` 复用现有网关和运行桥。停止先释放会话、网络及自有 VM 再释放锁。运行位置由 `server/src/features.ts` 保存，见 `/api/features`。
+- 本机账号忽略残留节点绑定。委派目录先换算到本机路径，目标账号在虚拟机时校验可映射性，实际启动再按最终账号转为客体路径。浏览器按请求身份分派：登录身份和绑定分组的身份走虚拟机，本机入口再经门禁复核，不能靠伪造提示绕过绑定。
+- 虚拟机（`processPlacement.ts` 的 `VM_SETTING` 固定 CLI 版本）使用当前服务根下的 `cosyee-engine-v2` 专用发行版，需要已构建的 `engine-host`。未安装也能启动服务，在用户点安装或首次使用时才安装。依赖现有 VM 模块的客体安装、节点和出口校验，缺账号绑定不得退回直连。
+- `server/src/engine/host/processPlacement.ts` 使用 `TopologyStore` 的读校验与写锁，`virtualPlacement.ts` 复用现有网关和运行桥。停止先释放会话、网络及自有 VM 再释放锁。配置损坏时拓扑接口返回 503，浏览器打开请求由门禁说明恢复原因。
