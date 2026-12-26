@@ -85,6 +85,23 @@ it.each(['取消', '超时'])('排队%s后移除等待，不取得账号占用',
   await h.clear();
 });
 
+it.each(['停止', '排空'])('刚排到名额就%s：归还名额，不启动后端', async mode => {
+  const h = fixture();
+  const release = h.limiter.tryAcquire(h.key('a'))!;
+  const result = h.resume();
+  await vi.waitFor(() => expect(h.limiter.waitingCount(h.key('a'))).toBe(1), { interval: 5 });
+  release(); // 名额已转给排队的任务，它还没来得及继续执行
+  expect(h.active('a')).toBe(1);
+  if (mode === '停止') h.jobs.stopByToolUse('tool');
+  else await h.jobs.drain({ timeoutMs: 1000 });
+  await vi.waitFor(() => expect(h.active('a')).toBe(0));
+  expect(h.run).not.toHaveBeenCalled();
+  if (mode === '排空') h.jobs.cancelDrain();
+  await result;
+  expect(h.run).toHaveBeenCalledTimes(mode === '排空' ? 1 : 0);
+  await h.clear();
+});
+
 it('激活占用抛错时归还已登记名额', async () => {
   const useAccount = vi.fn(() => { throw new Error('failed'); });
   const h = fixture('a', 'a', { useAccount });
@@ -164,6 +181,33 @@ it('用户停止后只提前还名额，后端退场才且仅归还一次占用'
     exit.open();
   }
   await result;
+  await h.clear();
+});
+
+it('旧一代迟到退场不动新一代的名额登记', async () => {
+  const h = fixture('a', 'a', { prevRunWaitMs: 5 });
+  const exits = [gate(), gate()];
+  for (const exit of exits) h.run.mockImplementationOnce(async () => {
+    await exit.wait;
+    return { stopReason: 'cancelled', response: '', sessionId: 'saved', accountId: 'a', toolCalls: 0 };
+  });
+  const results = [h.resume()];
+  try {
+    await vi.waitFor(() => expect(h.run).toHaveBeenCalledTimes(1));
+    h.jobs.stopByToolUse('tool');
+    await results[0];
+    results.push(h.resume());
+    await vi.waitFor(() => expect(h.run).toHaveBeenCalledTimes(2));
+    exits[0]!.open();
+    await vi.waitFor(() => expect(h.held()).toEqual(['a']));
+    expect(h.active('a')).toBe(1);
+    h.jobs.stopByToolUse('tool');
+    await vi.waitFor(() => expect(h.active('a')).toBe(0));
+    expect(h.held()).toEqual(['a']);
+  } finally {
+    for (const exit of exits) exit.open();
+  }
+  await Promise.all(results);
   await h.clear();
 });
 
