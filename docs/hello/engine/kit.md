@@ -2,6 +2,7 @@
 paths:
   - shared/src/protocol.ts
   - server/src/engine/types.ts
+  - server/src/engine/adapters/declarations.ts
   - server/src/engine/kit/
   - shared/src/agyFile.ts
   - shared/src/lockedTools.ts
@@ -19,7 +20,7 @@ paths:
 - 非 CC 引擎由 `kit/catalog.ts` 的 `engineToolLoad` 独立分类。`eagerBridgeTool` 标记核心入口，按需工具还要满足驱动能力和当轮权限。统一发现入口 `CapabilitySearch` 只返回获准条目的简介与用法。具体调用和 Skill 正文读取仍由原通道复核，见 [能力管理](capabilities.md)。缺少实际回执时不推断加载状态。
 - 接入新主会话引擎时手动调用内置 skill `cosyee:engine-onboarding`，参考 [SKILL.md](../../../server/src/engineOnboarding/assets/SKILL.md)、[alignment](../../../server/src/engineOnboarding/assets/references/alignment.md) 和 [pitfalls](../../../server/src/engineOnboarding/assets/references/pitfalls.md)。
 - `shared/src/protocol.ts` 的 `MAIN_ENGINES` 定义引擎编号、显示名、账号族和 ACP 分组。主会话按键顺序，委派与费用按各自序号；Agy 虽用 ACP 协议，不属于共用 ACP 驱动的三家。
-- `server/src/engine/types.ts` 定义`MainEngine` 与 `EngineCaps`（声明 steer、rewind、fork、压缩归属、控制请求、图片和模型查询）。
+- `server/src/engine/types.ts` 定义`MainEngine` 与 `EngineCaps`（声明 steer、rewind、fork、压缩归属、控制请求、图片和模型查询）。`mainCaps` 从 `adapters/declarations.ts` 的静态声明投影，不加载驱动工厂。窗口触发来源也在此声明，宿主仍使用 `mainEngine.ts` 原表。
 - 四引擎工具锁定与适用性收敛在 `shared/src/lockedTools.ts`：`LOCKED_TOOLS_BY_ENGINE` 定义核心必需原生工具，`FIXED_BUILTIN_TOOLS_BY_ENGINE` 定义 CLI 固定内置工具（agy 7 项），`HOST_BLOCKED_TOOLS_BY_ENGINE` 定义宿主永久封禁原生工具（agy 9 项），`UNIVERSAL_OPTIONAL_BRIDGE_TOOLS` 定义全引擎可选桥工具；通过 `canonicalCosyeeToolName`、`isLockedTool`、`isFixedBuiltinTool`、`isHostBlockedTool`、`isToolApplicableToEngine`、`filterDisabledToolsForEngine` 统一归一化与过滤。
 - 静态目录与冷启动见 `engine/kit/catalog.ts`、`claude/manager.ts`。非 Claude 引擎冷启动时，`probeContext` 从缓存或静态目录构造工具清单，无需启动 CLI。会话存活时，`fetchContext` 使用当前权限和驱动回执补充状态。Pi 及无用量回执的 Claude 会话显示占用未知。详见 [tooling.md](tooling.md)。
 - 工具展示名与入参映射由各家驱动自带（Pi 在 `engine/adapters/pi/tools.ts`，Codex 在 `engine/adapters/codex/items.ts`）；`engine/kit/transcript.ts` 提供 `TranscriptStore` 续读并串行追加到 `engine-projects/<编码 cwd>/<会话 id>.jsonl`；`engine/kit/routeReason.ts` 生成无可用委派路线时的原因说明。

@@ -4,7 +4,9 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { expect, it } from 'vitest';
 import type { EngineAdapter, GuestInstall } from '../contract.js';
-import { mainCaps, type EngineId } from '../types.js';
+import { MAIN_ENGINE_IDS } from '@cosyee/shared';
+import { ADAPTER_DECLARATIONS } from './declarations.js';
+import { ACP_ENGINES, isAcpEngine, mainCaps, type EngineId } from '../types.js';
 
 const install: GuestInstall = { kind: 'npm', package: 'fixture', bin: 'fixture', version: '1' };
 const adaptersDir = path.dirname(fileURLToPath(import.meta.url));
@@ -57,12 +59,32 @@ async function loadAdapters() {
   return adapters;
 }
 
-it.each(knownTypes)('%s 作主会话时的能力与适配器声明一致', async type => {
+const standard = ['get_context_usage', 'get_settings', 'rename_session'];
+const claude = ['apply_flag_settings', 'get_context_usage', 'get_settings', 'mcp_status', 'mcp_toggle', 'rename_session'];
+const windows = ['measured', 'catalog'];
+
+it('共享名单覆盖全部适配器，ACP 分组不含 Agy 和 Pi', () => {
+  expect([...MAIN_ENGINE_IDS].sort()).toEqual(knownTypes);
+  expect(ACP_ENGINES).toEqual(['codebuddy', 'dsh', 'kirocli']);
+  expect(knownTypes.filter(isAcpEngine)).toEqual(['codebuddy', 'dsh', 'kirocli']);
+});
+
+it.each([
+  ['claude', true, 'native', true, 'native', true, claude, windows],
+  ['agy', true, false, true, 'host', true, standard, ['measured', 'catalog', 'inferred']],
+  ['codex', true, 'native', true, 'host', true, standard, ['measured']],
+  ['pi', true, 'fork', true, 'native', true, standard, windows],
+  ['codebuddy', false, false, false, 'native', false, standard, windows],
+  ['dsh', false, false, false, 'native', false, standard, windows],
+  ['kirocli', false, false, false, 'native', false, standard, windows],
+] as const)('%s 主会话能力和窗口触发来源保持原值', async (type, steer, rewind, fork, compact, images, controlRequests, sources) => {
+  const { models, ...caps } = mainCaps(type as EngineId);
+  expect(caps).toEqual({ steer, rewind, fork, compact, images, controlRequests });
+  expect(await models()).toEqual([]);
+  expect(ADAPTER_DECLARATIONS[type].triggerWindowSources).toEqual(sources);
   const adapter = (await loadAdapters()).find(a => a.type === type)!;
   const declared = (id: string) => adapter.capabilities.some(c => c.id === id && !c.disabledReason);
-  const caps = mainCaps(type as EngineId);
-  expect({ steer: caps.steer, rewind: !!caps.rewind, fork: caps.fork, compact: !!caps.compact, images: caps.images })
-    .toEqual({ steer: declared('steer'), rewind: declared('rewind'), fork: declared('fork'), compact: declared('compact'), images: declared('images') });
+  expect(['steer', 'rewind', 'fork', 'compact', 'images'].map(declared)).toEqual([steer, !!rewind, fork, true, images]);
 });
 
 it('自动枚举所有已注册适配器，login 能力声明与实际实现一致', async () => {

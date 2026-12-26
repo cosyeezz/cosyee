@@ -69,7 +69,7 @@
   | 后端 | 共用模块 | 仍未共用/各自实现 |
   |---|---|---|
   | claude | `claude/bin.ts:14-23,73-110,113-135,327-337`（环境、API 参数、spawn、watch/kill） | 回合状态机/解析：主 `Runner`+`parseLine` vs 委派 `ClaudeStreamTranslator`（`claudeBackend.ts:206`）；主历史是 CLI transcript，委派是 `--resume`+`record.ts` |
-  | codex | `delegate/codexAppServer.ts`（`CodexProc`）、`codexProtocol.ts`、`codexEvents.ts`、`usage/codexUsage.ts`、`engine/codex/bridge.ts` 1-88 | 主引擎直接 `new CodexProc`（`engine/codex/index.ts:323-339`），委派有独立 `CodexPool`/`CodexBackend` 池化和生命周期（`codexAppServer.ts:687,1900,1935`） |
+  | codex | `delegate/codexAppServer.ts`（`CodexProc`）、`engine/adapters/codex/protocol.ts`、`codexEvents.ts`、`usage/codexUsage.ts`、`engine/codex/bridge.ts` 1-88 | 主引擎直接 `new CodexProc`（`engine/codex/index.ts:323-339`），委派有独立 `CodexPool`/`CodexBackend` 池化和生命周期（`codexAppServer.ts:687,1900,1935`） |
   | agy | `delegate/agyAcp.ts` 的响应/额度/错误辅助、`delegate/failure.ts`、`delegate/jobs.ts`、`delegate/routes.ts` | 主引擎自建 `engine/agy/acp.ts` 子进程类与 `turn.ts`，不用 `AcpPool`；桥/系统提示/历史各自实现（`engine/agy/bridge.ts`、`TranscriptStore`） |
   | pi | `delegate/pi.ts`（resolve/spawn args）、`delegate/piRpc.ts`、`delegate/piEvents.ts`、`usage/piUsage.ts` | 主引擎自建 `PiEngine`/`PiBridge` 启动参数、门禁、历史落盘；委派 `PiBackend` 独立池/生命周期（`piBackend.ts:213`） |
   
