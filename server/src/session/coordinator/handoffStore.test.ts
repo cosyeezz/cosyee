@@ -133,6 +133,14 @@ it('损坏 JSON 和未知状态分别报告编号，不影响其他来源恢复'
   db.exec(`UPDATE handoffs SET data='{' WHERE s='bad'; UPDATE handoffs SET state='unknown' WHERE s='unknown'`);
   expect(store.unfinished()).toEqual([good]);
   for (const { id } of [bad, unknown]) expect(warn).toHaveBeenCalledWith('跳过损坏的交接记录', id);
+  for (const { id, s } of [bad, unknown]) {
+    expect.soft(db.prepare('SELECT state, data FROM handoffs WHERE id=?').get(id)).toEqual({
+      state: 'interrupted', data: s === 'bad' ? '{' : '{}',
+    });
+    expect.soft(() => store.begin(s, 'new')).not.toThrow();
+  }
+  expect(store.unfinished()).toHaveLength(3);
+  expect(warn).toHaveBeenCalledTimes(2);
 });
 
 it('两个连接并发推进同一版本，只有一个成功', async () => {

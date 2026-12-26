@@ -109,9 +109,16 @@ export class HandoffStore {
 
   unfinished(): HandoffRecord[] {
     const records: HandoffRecord[] = [];
+    const damaged: Row[] = [];
     for (const row of this.db.prepare(`SELECT * FROM handoffs WHERE ${unfinished}`).iterate()) {
       try { records.push(decode(row)); }
-      catch { console.warn('跳过损坏的交接记录', row.id); }
+      catch { damaged.push(row); }
+    }
+    // 扫描结束再释放来源，损坏的 data 不能走 json_patch，也不能覆盖并发推进。
+    for (const row of damaged) {
+      console.warn('跳过损坏的交接记录', row.id);
+      this.db.prepare(`UPDATE handoffs SET state='interrupted', version=version+1, updated_at=?
+        WHERE id=? AND version=? AND state=?`).run(Date.now(), String(row.id), Number(row.version), String(row.state));
     }
     return records;
   }
