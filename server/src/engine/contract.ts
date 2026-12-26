@@ -598,14 +598,32 @@ export interface PathMap {
   toHost(guestPath: string): string | null;
 }
 
+export type AccountPlace = 'host' | 'vm';
+
+/** 账号现在的运行位置和出口。unset 表示还没选网络，不能当成直连 */
+export type Route =
+  | { place: 'host' }
+  | { place: 'vm'; via: 'direct' }
+  | { place: 'vm'; via: 'node'; nodeId: string }
+  | { place: 'vm'; via: 'unset' };
+
+/** 查询位置的唯一入口。只读账号表和网络配置，不启动虚拟机 */
+export interface RouteResolver {
+  routeOf(ref: AccountRef): Route;
+  onChange(cb: (refs: AccountRef[]) => void): () => void;
+}
+
 export type PlacementTarget = { mode: 'host' } | { mode: 'vm'; namespaceId: string };
 
 export interface Placement {
-  /** 同步读当前绑定；没绑定就是 host */
+  /** 同步读当前位置；接入 RouteResolver 后只读账号表 place 与网络绑定 */
   resolve(account: AccountRef): PlacementTarget;
   egress(account: AccountRef): EgressInfo;
-  /** 该账号当前位置上的驱动；绑定了但没节点或故障时抛 EGRESS_BLOCKED，绝不返回宿主机驱动 */
-  driver(account: AccountRef): Promise<{ driver: EngineDriver; account: DriverAccount; paths?: PathMap }>;
+  /** 该账号当前位置上的驱动；startVm=false 时虚拟机未运行直接抛 vm_not_running 不拉起 */
+  driver(
+    account: AccountRef,
+    options?: { startVm?: boolean },
+  ): Promise<{ driver: EngineDriver; account: DriverAccount; paths?: PathMap }>;
   /** 沙箱里补挂项目目录；宿主机为空操作 */
   mount(account: AccountRef, mounts: SandboxMount[], cwd?: string): Promise<void>;
   /** 宿主机侧代码替账号发 HTTP；绑定后由沙箱里的引擎宿主程序代发，支持流式 */

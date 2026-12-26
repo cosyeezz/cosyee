@@ -221,6 +221,12 @@ export class TopologyService {
     });
   }
 
+  nodeIdOf(namespaceId: string): string | null {
+    const ns = this.config.namespaces.find(n => n.id === namespaceId);
+    if (!ns || !ns.nodeId) return null;
+    return this.config.nodes.some(n => n.id === ns.nodeId) ? ns.nodeId : null;
+  }
+
   invalidateLegacy() {
     this.imported = undefined;
     this.changed();

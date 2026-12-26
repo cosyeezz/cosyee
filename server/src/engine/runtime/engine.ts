@@ -1,12 +1,12 @@
 import {
-  ENGINE_CONTRACT_VERSION, setupIssueOf, type AccountRef, type EngineDescriptor, type OpenSession, type ResourcePolicy,
+  ENGINE_CONTRACT_VERSION, setupIssueOf, type AccountRef, type EngineDescriptor, type EngineModel, type OpenSession, type QuotaInfo, type ResourcePolicy,
 } from '@cosyee/shared';
 import {
-  fault, type DriverAccount, type EngineDriver, type DriverInventory, type DriverProbe, type Engine, type EngineAdapter,
+  EngineFault, fault, type DriverAccount, type EngineDriver, type DriverInventory, type DriverProbe, type Engine, type EngineAdapter,
   type ResourceRequest, type ResourceScope,
 } from '../contract.js';
 import { accountReady } from './ready.js';
-import { asFault, resolveResources, supported } from './common.js';
+import { accountKey, asFault, resolveResources, supported } from './common.js';
 import { withAccount } from './gate.js';
 import type { RuntimeRegistry } from './index.js';
 import { starts } from '../shared/startScope.js';
@@ -63,6 +63,8 @@ export class LocalEngine implements Engine {
   closing?: Promise<void>;
   private readonly off?: () => void;
   private disabled?: DriverProbe['disabled'];
+  private readonly cachedModels = new Map<string, EngineModel[]>();
+  private readonly cachedQuota = new Map<string, QuotaInfo>();
 
   constructor(readonly registry: RuntimeRegistry, readonly adapter: EngineAdapter) {
     this.type = adapter.type;
@@ -146,24 +148,45 @@ export class LocalEngine implements Engine {
     }
   }
 
-  // 定时任务在 open 前还要按模型目录校准强度；公开查询不携带取消信号。
-  async models(o?: { account?: AccountRef; fresh?: boolean; openSignal?: AbortSignal }) {
+  // 定时任务在 open 前还要按模型目录校准强度；公开查询不携带取消信号，默认不拉起虚拟机。
+  async models(o?: { account?: AccountRef; fresh?: boolean; openSignal?: AbortSignal; startVm?: boolean }) {
     const signal = o?.openSignal;
     const fresh = o?.fresh === true;
     const ref = await this.account(o?.account);
+    const key = accountKey(ref);
     return withAccount(this.registry.gate, ref, '查询模型', async () => {
-      const { driver, account } = await this.registry.placement.driver(ref);
-      return sharedModels(this.registry, driver, account, signal, fresh);
+      try {
+        const { driver, account } = await this.registry.placement.driver(ref, { startVm: o?.startVm ?? false });
+        const list = await sharedModels(this.registry, driver, account, signal, fresh);
+        if (list.length) this.cachedModels.set(key, list);
+        return list;
+      } catch (err) {
+        if (err instanceof EngineFault && err.code === 'vm_not_running') {
+          return this.cachedModels.get(key) ?? [];
+        }
+        throw err;
+      }
     }, signal);
   }
 
   async quota(a?: AccountRef, o?: { fresh?: boolean }) {
     const ref = await this.account(a);
     if (!this.has('quota')) return null;
+    const key = accountKey(ref);
     return withAccount(this.registry.gate, ref, '查询额度', async () => {
-      const { driver, account } = await this.registry.placement.driver(ref);
-      const windows = await driver.quota?.(account, o?.fresh ? { fresh: true } : undefined);
-      return windows ? { account: ref, windows, asOf: Date.now() } : null;
+      try {
+        const { driver, account } = await this.registry.placement.driver(ref, { startVm: false });
+        const windows = await driver.quota?.(account, o?.fresh ? { fresh: true } : undefined);
+        if (!windows) return null;
+        const result: QuotaInfo = { account: ref, windows, asOf: Date.now() };
+        this.cachedQuota.set(key, result);
+        return result;
+      } catch (err) {
+        if (err instanceof EngineFault && err.code === 'vm_not_running') {
+          return this.cachedQuota.get(key) ?? null;
+        }
+        throw err;
+      }
     });
   }
 

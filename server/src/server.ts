@@ -45,6 +45,7 @@ import { isIsolatedDir } from './accounts/isolated.js';
 import { claudeCliInstalledForSubagents, filterSubagentAccountsForMode, subagentUnavailableReason } from './accounts/subagent-accounts.js';
 import { hasKiroCredential, isLegacyKiro, isVmKiro } from './accounts/api-config.js';
 import { AccountService } from './accounts/account-service.js';
+import { accountPlacesSource, backfillAccountPlaces } from './accounts/place-backfill.js';
 import { acquireAccountUse, assertAccountAvailable } from './accounts/account-purge.js';
 import { DEFAULT_CODEBUDDY_MODEL_MAP } from './codebuddy/anthropic.js';
 import { CodeBuddyGateway } from './codebuddy/gateway.js';
@@ -346,8 +347,13 @@ export async function startServer(opts: StartOptions = {}): Promise<RunningServe
       list: () => sources.browsers.list(), byProfiles: ids => sources.browsers.byProfiles(ids),
       stop: id => sources.browsers.stop(id), onChange: () => () => {},
     };
+    const places = accountPlacesSource(() => {
+      try { return store.accountDb; } catch { return null; }
+    });
     if (!opts.enginePlacement) {
-      opened = await openPlacementOrBlocked(home, settings.placement.active, { accounts, browsers, push: msg => sources.push?.(msg) });
+      opened = await openPlacementOrBlocked(home, settings.placement.active, {
+        accounts, browsers, push: msg => sources.push?.(msg), places,
+      });
       topology = opened.placement.topology;
       if (opened.problem) {
         settings.placement.problem = opened.problem;
@@ -361,6 +367,11 @@ export async function startServer(opts: StartOptions = {}): Promise<RunningServe
       });
     }
     await store.load();
+    backfillAccountPlaces({
+      db: store.accountDb,
+      bindings: topology?.bindings,
+      oldPlacement: store.state.features?.placement,
+    });
     return await assembleServer(opts, bindHost, store, settings, cleanup => { rollback = cleanup; }, topology, sources, opened);
   } catch (error) {
     try { await rollback(); } catch { console.error('[accounts] 启动失败后清理异常'); }
@@ -1584,7 +1595,7 @@ async function assembleServer(
     return p;
   };
   const vmRunning = async () => owned?.vmLifecycle.status().state === 'running';
-  const vmBridge: (VmQuotaBridge & VmModelsBridge) | undefined = vmMode ? {
+  const vmBridge: (VmQuotaBridge & VmModelsBridge) | undefined = (vmMode || placement.routing.sandbox) ? {
     namespaceOf: ref => placement.routing.bindings.namespaceOf(ref),
     egressInfo: ref => placement.routing.bindings.info(ref),
     vmRunning,

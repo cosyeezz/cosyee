@@ -1,11 +1,12 @@
 import path from 'node:path';
 import { DIRECT_NAMESPACE_ID, type AccountRef, type EgressInfo } from '@cosyee/shared';
+import { ROUTE_HOST_ONLY_ENGINES } from '../../accounts/route.js';
 import type { TopologyService } from '../../egress/topology.js';
 import { checkInstall } from '../../vm/install.js';
 import type { VmLifecycle } from '../../vm/lifecycle.js';
 import { vmRuntimeBridge } from '../../vm/runtimeBridge.js';
 import { createVmHost } from '../../vm/vm.js';
-import { fault, type AccountGate, type EgressBindings, type GuestInstall, type VmHost } from '../contract.js';
+import { EngineFault, fault, type AccountGate, type EgressBindings, type GuestInstall, type RouteResolver, type VmHost } from '../contract.js';
 
 /** 发行版名整机唯一；同机再开一份服务时用 COSYEE_ENGINE_VM_NAME 换名，合法性由 createVmHost 把关。 */
 export function placementVm(home: string) {
@@ -13,8 +14,42 @@ export function placementVm(home: string) {
   return createVmHost({ name, disk: path.join(home, name) });
 }
 
-/** 还不能在虚拟机里运行、只能选直连的引擎，在本机启动。 */
-export const HOST_ONLY_ENGINES: ReadonlySet<string> = new Set(['codebuddy', 'dsh']);
+/** 将 RouteResolver 投影为 EgressBindings，供 hostGate、canRun 等只读绑定接口复用同一真相。 */
+export function routeBindings(
+  route: RouteResolver,
+  topology?: Pick<TopologyService, 'bindings'>,
+  blockedNeed?: 'engine' | 'vm',
+): EgressBindings {
+  function namespaceOf(ref: AccountRef): string | null {
+    try {
+      const r = route.routeOf(ref);
+      if (r.place === 'host') return null;
+      if (r.via === 'unset') return '';
+      if (r.via === 'direct') return DIRECT_NAMESPACE_ID;
+      return topology?.bindings.namespaceOf(ref) ?? '';
+    } catch {
+      return '';
+    }
+  }
+  function info(ref: AccountRef): EgressInfo {
+    try {
+      const r = route.routeOf(ref);
+      if (r.place === 'host') return { mode: 'direct', placement: 'host', label: '直连', state: 'ok' };
+      if (r.via === 'unset') return { mode: 'proxy', state: 'blocked', reason: '请先为账号选择网络', need: 'network' };
+      return topology?.bindings.info(ref)
+        ?? { mode: 'proxy', state: 'blocked', reason: '请先为账号选择网络', need: 'network' };
+    } catch (err) {
+      const reason = err instanceof Error && err.message ? err.message : '无法确定账号运行位置';
+      const need = err instanceof EngineFault && err.code === 'EGRESS_BLOCKED' ? blockedNeed : undefined;
+      return { mode: 'proxy', state: 'blocked', reason, ...(need ? { need } : {}) };
+    }
+  }
+  return {
+    namespaceOf,
+    info,
+    onChange: route.onChange,
+  };
+}
 
 export const CLAUDE_GUEST_INSTALL: GuestInstall = {
   kind: 'archive',
@@ -44,28 +79,30 @@ export const KIRO_GUEST_INSTALL: GuestInstall = {
 };
 
 export function virtualPlacement(vm: VmHost, topology: TopologyService, gate: AccountGate,
-  versions: { codex: string; pi: string }, vmLifecycle: VmLifecycle = topology.lifecycle) {
+  versions: { codex: string; pi: string }, vmLifecycle: VmLifecycle = topology.lifecycle, route?: RouteResolver) {
   const codexGuest: GuestInstall = { kind: 'npm', package: '@openai/codex', bin: 'codex', version: versions.codex };
   const pi: GuestInstall = { kind: 'npm', package: '@earendil-works/pi-coding-agent', bin: 'pi', version: versions.pi };
   const guests = { claudeGuest: CLAUDE_GUEST_INSTALL, codexGuest, agyGuest: AGY_GUEST_INSTALL, kiroGuest: KIRO_GUEST_INSTALL };
   for (const spec of [pi, ...Object.values(guests)]) checkInstall(spec);
-  // null 在放置协议中表示本机运行，只在 namespaceOf 这一处产生；没配置网络必须保持虚拟机目标且不可通过核验。
-  function namespaceOf(ref: AccountRef) {
-    const id = topology.bindings.namespaceOf(ref);
-    if (!HOST_ONLY_ENGINES.has(ref.type)) return id ?? '';
-    return id === DIRECT_NAMESPACE_ID ? null : '';
+  let bindings: EgressBindings;
+  if (route) {
+    bindings = routeBindings(route, topology);
+  } else {
+    // 未提供 RouteResolver 时的兜底（仅测试/旧调用方）；生产一律经 RouteResolver。
+    const namespaceOf = (ref: AccountRef) => {
+      const id = topology.bindings.namespaceOf(ref);
+      if (!ROUTE_HOST_ONLY_ENGINES.has(ref.type)) return id ?? '';
+      return id === DIRECT_NAMESPACE_ID ? null : '';
+    };
+    const info = (ref: AccountRef): EgressInfo => {
+      const id = namespaceOf(ref);
+      if (id === null) return { mode: 'direct', placement: 'host', label: '直连', state: 'ok' };
+      if (id) return topology.bindings.info(ref);
+      return { mode: 'proxy', state: 'blocked', reason: ROUTE_HOST_ONLY_ENGINES.has(ref.type) ? '请先到「虚拟机与网络」给这个账号选择直连' : '请先为账号选择网络' };
+    };
+    bindings = { namespaceOf, info, onChange: topology.bindings.onChange };
   }
-  function info(ref: AccountRef): EgressInfo {
-    const id = namespaceOf(ref);
-    if (id === null) return { mode: 'direct', placement: 'host', label: '直连', state: 'ok' };
-    if (id) return topology.bindings.info(ref);
-    return { mode: 'proxy', state: 'blocked', reason: HOST_ONLY_ENGINES.has(ref.type) ? '请先到「虚拟机与网络」给这个账号选择直连' : '请先为账号选择网络' };
-  }
-  const bindings: EgressBindings = {
-    namespaceOf, info,
-    onChange: topology.bindings.onChange,
-  };
-  const routing = vmRuntimeBridge({ machine: 'local', gate, bindings, network: topology.network }, vm, {
+  const routing = vmRuntimeBridge({ machine: 'local', gate, bindings, ...(route ? { route } : {}), network: topology.network }, vm, {
     vmUse: vmLifecycle,
     async guestInstall(type) {
       if (type === 'codex') return codexGuest;

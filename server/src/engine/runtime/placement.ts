@@ -4,10 +4,10 @@ import { createServer, type Socket } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { Duplex } from 'node:stream';
-import { setupIssueOf, type AccountRef } from '@cosyee/shared';
+import { DIRECT_NAMESPACE_ID, setupIssueOf, type AccountRef, type EgressInfo } from '@cosyee/shared';
 import {
   EngineFault, fault, vmEgress, type AccountGate, type DriverContext, type DriverSpawnOptions, type EgressBindings, type EngineAdapter, type EngineLog,
-  type HostServices, type Placement, type PlacementTarget, type SandboxHandle, type SandboxMount,
+  type HostServices, type Placement, type PlacementTarget, type RouteResolver, type SandboxHandle, type SandboxMount,
 } from '../contract.js';
 import { accountKey, asFault } from './common.js';
 import { egressFault, setupFault } from './ready.js';
@@ -18,6 +18,8 @@ import { trackStartSpawn } from './startAttempt.js';
 
 export interface PlacementOptions {
   bindings: EgressBindings;
+  /** 接入后 resolve/egress/onChange 均直接由 RouteResolver 决定，不再从 namespaceOf 猜本机 */
+  route?: RouteResolver;
   sandbox?: SandboxOptions;
   machine?: string;
   workRoot?: string;
@@ -78,16 +80,36 @@ export class RuntimePlacement implements Placement {
     } };
   }
 
-  resolve(ref: AccountRef) {
+  resolve(ref: AccountRef): PlacementTarget {
+    if (this.options.route) {
+      const route = this.options.route.routeOf(ref);
+      if (route.place === 'host') return { mode: 'host' };
+      if (route.via === 'unset') return { mode: 'vm', namespaceId: '' };
+      if (route.via === 'direct') return { mode: 'vm', namespaceId: DIRECT_NAMESPACE_ID };
+      return { mode: 'vm', namespaceId: this.options.bindings.namespaceOf(ref) ?? '' };
+    }
     const namespaceId = this.options.bindings.namespaceOf(ref);
     return namespaceId === null ? { mode: 'host' as const } : { mode: 'vm' as const, namespaceId };
   }
 
-  egress(ref: AccountRef) { return this.options.bindings.info(ref); }
+  egress(ref: AccountRef): EgressInfo {
+    if (this.options.route) {
+      try {
+        const route = this.options.route.routeOf(ref);
+        if (route.place === 'host') return { mode: 'direct', placement: 'host', label: '直连', state: 'ok' };
+        if (route.via === 'unset') return { mode: 'proxy', state: 'blocked', reason: '请先为账号选择网络', need: 'network' };
+        return this.options.bindings.info(ref);
+      } catch (e) {
+        const err = asFault(e);
+        return { mode: 'proxy', state: 'blocked', reason: err.message };
+      }
+    }
+    return this.options.bindings.info(ref);
+  }
 
   check(ref: AccountRef, expected?: PlacementTarget) {
-    const info = this.egress(ref);
     const target = this.resolve(ref);
+    const info = this.egress(ref);
     if ((this.options.machine !== undefined && ref.machine !== this.options.machine)
         || (expected && !same(target, expected))
         || (target.mode === 'vm' ? !this.options.sandbox || !target.namespaceId || !vmEgress(info) : vmEgress(info))
@@ -109,9 +131,18 @@ export class RuntimePlacement implements Placement {
   }
 
   onChange(cb: Parameters<Placement['onChange']>[0]) {
-    return this.options.bindings.onChange((refs) => {
-      for (const account of refs) cb({ account, target: this.resolve(account), egress: this.egress(account) });
-    });
+    const notify = (refs: AccountRef[]) => {
+      for (const account of refs) {
+        let target: PlacementTarget;
+        try {
+          target = this.resolve(account);
+        } catch {
+          target = { mode: 'vm', namespaceId: '' };
+        }
+        cb({ account, target, egress: this.egress(account) });
+      }
+    };
+    return this.options.route ? this.options.route.onChange(notify) : this.options.bindings.onChange(notify);
   }
 
   private async create(ref: AccountRef, target: PlacementTarget): Promise<Site> {
@@ -195,7 +226,22 @@ export class RuntimePlacement implements Placement {
     return result;
   }
 
-  async driver(ref: AccountRef) {
+  async driver(ref: AccountRef, options?: { startVm?: boolean }) {
+    if (options?.startVm === false) {
+      const target = this.resolve(ref);
+      if (target.mode === 'vm' && this.options.sandbox?.vmUse) {
+        const lease = await this.options.sandbox.vmUse.acquire(
+          { kind: 'account-test', id: `read:${accountKey(ref)}` },
+          { start: false },
+        );
+        try {
+          const { driver, account, paths } = await this.site(ref, await this.prepare(ref));
+          return { driver, account, paths };
+        } finally {
+          lease.release();
+        }
+      }
+    }
     const { driver, account, paths } = await this.site(ref, await this.prepare(ref));
     return { driver, account, paths };
   }

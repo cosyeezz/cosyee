@@ -1,4 +1,4 @@
-import type { AccountGate, EgressBindings, GuestInstall, NamespaceNetwork, VmHost, VmUseTracker } from '../engine/contract.js';
+import type { AccountGate, EgressBindings, GuestInstall, NamespaceNetwork, RouteResolver, VmHost, VmUseTracker } from '../engine/contract.js';
 import { createLink, webSocketOverDuplex } from '../engine/transport/index.js';
 import { connectSandbox, type SandboxOptions } from '../engine/runtime/sandbox.js';
 import { createSandboxHost } from './sandbox.js';
@@ -7,6 +7,7 @@ import { withSandboxIO } from './client.js';
 interface Routing {
   machine: string;
   bindings: EgressBindings;
+  route?: RouteResolver;
   network: NamespaceNetwork;
   gate: AccountGate;
 }
@@ -18,7 +19,7 @@ export function vmRuntimeBridge(routing: Routing, vm: VmHost, options: {
   guestInstall(type: string): Promise<GuestInstall>;
   report(message: string): void;
 }) {
-  const { machine, bindings, network, gate } = routing;
+  const { machine, bindings, route, network, gate } = routing;
   if (!machine.trim() || !bindings || !network || !gate || !options.vmUse || (options.bundle !== undefined && !options.bundle.trim())) {
     throw new Error('Missing VM placement dependencies');
   }
@@ -33,5 +34,5 @@ export function vmRuntimeBridge(routing: Routing, vm: VmHost, options: {
     host, network, paths: vm.paths, vmUse: options.vmUse,
     connect: withSandboxIO(connectSandbox, options.vmUse),
   };
-  return { machine, bindings, gate, sandbox };
+  return { machine, bindings, ...(route ? { route } : {}), gate, sandbox };
 }

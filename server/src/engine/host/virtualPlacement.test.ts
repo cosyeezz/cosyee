@@ -48,6 +48,7 @@ it('Claude 安装描述正确，Codex 和 Pi 安装描述不变', async () => {
     'base64',
   ).toString('hex');
   const topology = {
+    lifecycle: { acquire: async () => ({ release() {} }) },
     bindings: { namespaceOf: () => null, info: () => ({ mode: 'proxy', state: 'ok' }), onChange: () => () => {} },
     network: { ensure: async () => ({ netns: '/run/netns/t' }), state: () => 'ok', onState: () => () => {} },
   } as unknown as TopologyService;
@@ -84,10 +85,14 @@ it('Claude 安装描述正确，Codex 和 Pi 安装描述不变', async () => {
 });
 
 function bindings(bound: Record<string, string>) {
-  const topology = { bindings: {
-    namespaceOf: (ref: { type: string }) => bound[ref.type] ?? null,
-    info: () => ({ mode: 'direct', placement: 'vm', state: 'fault' }), onChange: () => () => {},
-  }, network: {} } as unknown as TopologyService;
+  const topology = {
+    lifecycle: { acquire: async () => ({ release() {} }) },
+    bindings: {
+      namespaceOf: (ref: { type: string }) => bound[ref.type] ?? null,
+      info: () => ({ mode: 'direct', placement: 'vm', state: 'fault' }), onChange: () => () => {},
+    },
+    network: {},
+  } as unknown as TopologyService;
   const vm = { paths: {}, onState: vi.fn(() => () => {}) } as unknown as VmHost;
   const { routing } = virtualPlacement(vm, topology, {} as AccountGate, { codex: '1.2.3', pi: '4.5.6' });
   return (type: string) => {
@@ -100,13 +105,13 @@ const needDirect = ['', { mode: 'proxy', state: 'blocked', reason: '请先到「
 
 it('没配置网络的账号都不能启动，不会得到本机运行', () => {
   const at = bindings({});
-  for (const type of ['claude', 'codex', 'pi', 'agy', 'kirocli', 'unknown']) expect(at(type)).toEqual(blocked);
-  for (const type of ['codebuddy', 'dsh']) expect(at(type)).toEqual(needDirect);
+  for (const type of ['claude', 'agy', 'kirocli', 'unknown']) expect(at(type)).toEqual(blocked);
+  for (const type of ['codex', 'pi', 'codebuddy', 'dsh']) expect(at(type)).toEqual(needDirect);
 });
 
-it('只有 CodeBuddy 和 DSH 选直连后在本机运行，其余类型的直连仍在虚拟机', () => {
-  const at = bindings(Object.fromEntries(['claude', 'agy', 'kirocli', 'codebuddy', 'dsh', 'unknown'].map(t => [t, DIRECT_NAMESPACE_ID])));
-  for (const type of ['codebuddy', 'dsh']) {
+it('四类本机引擎（codex/pi/codebuddy/dsh）选直连后在本机运行，其余类型的直连仍在虚拟机', () => {
+  const at = bindings(Object.fromEntries(['claude', 'agy', 'kirocli', 'codex', 'pi', 'codebuddy', 'dsh', 'unknown'].map(t => [t, DIRECT_NAMESPACE_ID])));
+  for (const type of ['codex', 'pi', 'codebuddy', 'dsh']) {
     // 虚拟机直连的故障状态不影响在本机运行的账号。
     expect(at(type)).toEqual([null, { mode: 'direct', placement: 'host', label: '直连', state: 'ok' }]);
   }
@@ -115,8 +120,7 @@ it('只有 CodeBuddy 和 DSH 选直连后在本机运行，其余类型的直连
   }
 });
 
-it('配置文件被手工改成节点时，CodeBuddy 和 DSH 仍然阻断', () => {
-  const at = bindings({ codebuddy: 'ns1', dsh: 'ns1' });
-  expect(at('codebuddy')).toEqual(needDirect);
-  expect(at('dsh')).toEqual(needDirect);
+it('配置文件被手工改成节点时，四类本机引擎仍然阻断', () => {
+  const at = bindings({ codex: 'ns1', pi: 'ns1', codebuddy: 'ns1', dsh: 'ns1' });
+  for (const type of ['codex', 'pi', 'codebuddy', 'dsh']) expect(at(type)).toEqual(needDirect);
 });
