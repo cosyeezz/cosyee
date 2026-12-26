@@ -474,7 +474,7 @@ it('恢复通知启动失败不确认送达，下一次成功启动持有到退�
     conversationId: 'conversation', toolUseId: 'task', status: 'done' as const,
     description: 'test', resultId: 'result', result: 'ok',
   };
-  jobs['pending'].push({ n, fromRestart: true });
+  jobs['notifications'].enqueue(n, true);
   const notify = () => manager['deliverNotification']('session', n, { allowSpawn: true });
   spawn.mockImplementationOnce(() => { throw new Error('fake spawn failed'); });
   expect(await notify()).toBe(false);
