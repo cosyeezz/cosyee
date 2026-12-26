@@ -11,6 +11,7 @@
  */
 import type { ChildProcess } from 'node:child_process';
 import type { Duplex } from 'node:stream';
+import type { SessionSpec } from './spec.js';
 import type {
   AccountRef,
   CapabilityDecl,
@@ -287,7 +288,7 @@ export interface EngineAdapter {
   readonly history: 'native' | 'runtime';
   accounts(): Promise<EngineAccountInfo[]>;
   /** 没传账号时的默认规则，与改造前一致；没有可用账号返回 null */
-  defaultAccount(o: { cwd?: string; kind?: SessionKind }): Promise<string | null>;
+  defaultAccount(o: { cwd?: string; kind?: SessionKind; preferDelegate?: boolean }): Promise<string | null>;
   watchAccounts?(cb: () => void): () => void;
   site(accountId: string, where: 'host' | 'sandbox'): Promise<AccountSite>;
   /** 沙箱里按项目追加的挂载，如 Claude 历史目录别名 */
@@ -411,6 +412,8 @@ export interface DriverStart {
   systemPrompt: string;
   resources: ResolvedResources;
   kind: SessionKind;
+  /** 会话属性；运行时始终填充，驱动和适配器只读它。 */
+  spec?: SessionSpec;
   /** 委派的发起会话与任务，供子进程身份使用 */
   parent?: { sessionId?: string; taskId?: string };
   unattended: boolean;
@@ -562,6 +565,8 @@ export interface ResourceRequest {
   policy?: ResourcePolicy;
   systemPrompt?: string;
   kind: SessionKind;
+  /** 会话属性；运行时始终填充，资源层只读它。 */
+  spec?: SessionSpec;
   /** 权限模式：资源层按它（例如 plan）裁剪工具 */
   permissionMode?: PermissionMode;
   unattended: boolean;
