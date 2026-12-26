@@ -466,7 +466,7 @@ export function isAccountFamily(v: unknown): v is AccountFamily {
   return typeof v === 'string' && (ACCOUNT_FAMILIES as readonly string[]).includes(v);
 }
 export function familyForGroup(group: DelegateAccountGroup): AccountFamily {
-  return MAIN_ENGINES[backendForGroup(group)].family;
+  return isDelegateAccountGroup(group) ? MAIN_ENGINES[backendForGroup(group)].family : group;
 }
 export function familyForBackend(backendId: string): AccountFamily | null {
   return isMainEngineId(backendId) ? MAIN_ENGINES[backendId].family : null;

@@ -18,7 +18,11 @@ it('委派组保留 API 和 Kiro，Kiro CLI 使用 Claude 账号族', () => {
   expect(DELEGATE_ACCOUNT_GROUPS).toEqual(['claude', 'api', 'kiro', 'agy', 'codex', 'codebuddy', 'dsh', 'pi', 'kirocli']);
   expect(ACCOUNT_FAMILIES).toEqual(['claude', 'agy', 'codex', 'codebuddy', 'dsh', 'pi']);
   expect(DELEGATE_ACCOUNT_GROUPS.map(familyForGroup)).toEqual(['claude', 'claude', 'claude', 'agy', 'codex', 'codebuddy', 'dsh', 'pi', 'claude']);
-  expect(familyForBackend('kirocli')).toBe('claude');
-  expect(familyForBackend('api')).toBeNull();
+  expect(DELEGATE_ACCOUNT_GROUPS.map(familyForBackend)).toEqual(['claude', null, null, 'agy', 'codex', 'codebuddy', 'dsh', 'pi', 'claude']);
   expect(isMainEngineId('toString')).toBe(false);
+});
+
+it.each(['unknown', 'toString', 'constructor', '__proto__', '', null, 42])('未知账号组 %j 原样返回，未知后端返回 null', value => {
+  expect(familyForGroup(value as typeof DELEGATE_ACCOUNT_GROUPS[number])).toBe(value);
+  expect(familyForBackend(value as string)).toBeNull();
 });
