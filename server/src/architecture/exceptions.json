@@ -346,7 +346,7 @@
     },
     {
       "file": "server/src/engine/host/mainEngine.ts",
-      "count": 21,
+      "count": 20,
       "reason": "引擎层按引擎名分派，改查引擎能力声明与驱动注册表后清除"
     },
     {

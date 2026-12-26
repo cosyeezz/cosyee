@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { basename, join } from 'node:path';
 import { afterEach, expect, it, vi } from 'vitest';
-import { AUTO_CONTINUE_TEXT, type CompressionProgress, type EngineCompaction } from '@cosyee/shared';
+import { AUTO_CONTINUE_TEXT, MAIN_ENGINE_IDS, type MainEngineId, type CompressionProgress, type EngineCompaction } from '@cosyee/shared';
 import type { RunnerInit, TurnEndInfo } from '../../claude/runnerTypes.js';
 import { DelegateJobs } from '../../delegate/jobs.js';
 import { PromptStore } from '../../claude/promptStore.js';
@@ -20,12 +20,12 @@ const done: Compact = emit => { emit(event('running')); emit(event('done')); };
 const failed: Compact = emit => { emit(event('running')); emit(event('failed')); };
 
 /** 真运行时加模拟驱动。同一个 database 再开一次就是重启 */
-async function open(o: { claude?: boolean; jobs?: DelegateJobs; database?: string; compact?: Compact; compacted?: boolean; notes?: string; agy?: boolean; promptStore?: PromptStore; inputs?: () => StartInputs } = {}) {
+async function open(o: { engine?: MainEngineId; claude?: boolean; jobs?: DelegateJobs; database?: string; compact?: Compact; compacted?: boolean; notes?: string; agy?: boolean; promptStore?: PromptStore; inputs?: () => StartInputs } = {}) {
   const database = o.database ?? join(process.env.COSYEE_HOME!, randomUUID() + '.sqlite');
   const f = fixture(true, { database });
   const { store } = f.registry;
   const sessionId = o.agy ? basename(database, '.sqlite') : 's';
-  const type = o.claude ? 'claude' : o.agy ? 'agy' : f.type;
+  const type = o.engine ?? (o.claude ? 'claude' : o.agy ? 'agy' : f.type);
   if (!o.database) store.save({ sessionId, kind: 'chat', account: { type, machine: f.registry.machine, accountId: 'a' },
     cwd: '/work', model: 'one', revision: 0, createdAt: 1, lastActiveAt: 1,
     ...(o.agy && { native: { kind: 'session', id: 'original', extra: { pendingSummary: '上一次摘要' } } }) });
@@ -43,12 +43,12 @@ async function open(o: { claude?: boolean; jobs?: DelegateJobs; database?: strin
     };
     return driver;
   };
-  if (o.agy || o.claude) f.registry.register({ ...f.adapter, type, accounts:async () =>
+  if (o.engine || o.agy || o.claude) f.registry.register({ ...f.adapter, type, accounts:async () =>
     (await f.adapter.accounts()).map(a => ({ ...a, ref:{ ...a.ref, type } })) });
   const resets: number[] = [];
   const ends: TurnEndInfo[] = [], shown: string[] = [], progress: CompressionProgress[] = [];
   const main = createV2MainEngine({
-    engine: type as 'claude' | 'agy' | 'pi', accountId: 'a', nativeId: () => undefined,
+    engine: type as MainEngineId, accountId: 'a', nativeId: () => undefined,
     init: { sessionId, delegateJobs: o.jobs, cwd: '/work', config, promptStore: o.promptStore, decisions: {
       compactContext: ({ phase }: { phase: string }) => (phase === 'before' ? '整理提示' : o.notes ?? '【纪要】选甲'), resetCycle() {},
     }, hooks: {
@@ -99,7 +99,7 @@ it.each(['question', 'plan'] as const)('重启恢复旧 %s 卡，双击只续跑
   expect(again.asked()).toEqual([]);
 });
 
-it('Claude 摘要无编号时只补回本会话未读引用，不重发通知或注入结果正文', async () => {
+it.each(MAIN_ENGINE_IDS)('%s 摘要无编号时只补回本会话未读引用，不重发通知或注入结果正文', async engine => {
   const id = 'res_' + 'a'.repeat(32);
   const readId = 'res_' + 'b'.repeat(32);
   const jobs = new DelegateJobs({ sessionId: 's', results: { readResult: async key => `正文-${key}` },
@@ -109,17 +109,14 @@ it('Claude 摘要无编号时只补回本会话未读引用，不重发通知或
   vi.spyOn(jobs, 'list').mockReturnValue(['running', 'resuming'].map(state => ({ state, conversationId: `job-${state}`, description: state })) as never);
   const read = (result_id: string) => jobs.callTool('delegate_result', { result_id }, {} as never, 'tool', new AbortController().signal);
   await read(readId);
-  const h = await open({ claude: true, jobs, notes: '没有编号的摘要' });
-  h.main.send('/compact', config);
-  await h.phase('done');
-  h.main.send('继续', config);
-  await expect.poll(() => h.asked().length).toBe(2);
-  const text = h.asked()[1]!;
+  const h = await open({ engine, jobs, notes: '没有编号的摘要' });
+  const text = h.main.compactContext()!;
   expect(text).toContain('没有编号的摘要');
   expect(text).toContain('job-running');
   expect(text).toContain('job-resuming');
   expect(text).not.toContain('正文-');
   expect(text).not.toContain(readId);
+  expect(text).toContain(`【未读委派结果】用 delegate_result 读取：\nresult_id ${id}`);
   expect(text.split(id)).toHaveLength(2);
   expect(jobs.compactNote()).toContain(id);
   expect(jobs.pendingNotifications()).toEqual([]);
@@ -129,13 +126,32 @@ it('Claude 摘要无编号时只补回本会话未读引用，不重发通知或
   await jobs.flushPersist();
 });
 
-it.each([['other', true], ['s', false]] as const)('其他归属或非 Claude 不回注：%s %s', async (sessionId, claude) => {
+it.each(MAIN_ENGINE_IDS)('%s 不回注其他会话的结果', async engine => {
   const id = 'res_' + 'c'.repeat(32);
-  const jobs = new DelegateJobs({ sessionId, persist: { load: () => ({ jobs: [], pendingNotifications: [],
+  const jobs = new DelegateJobs({ sessionId: 'other', persist: { load: () => ({ jobs: [], pendingNotifications: [],
     unreadNotifications: [{ resultId: id, conversationId: 'other', status: 'done', result: '' }] }) } as never });
-  const h = await open({ jobs, claude });
+  const h = await open({ jobs, engine });
   expect(jobs.compactNote()).toContain(id);
   expect(h.main.compactContext() ?? '').not.toContain(id);
+});
+
+it('Claude 流程压缩时 SessionStart(compact) 不与消息载体重复注入未读编号', async () => {
+  const id = 'res_' + 'd'.repeat(32);
+  const jobs = new DelegateJobs({ sessionId: 's', persist: { load: () => ({ jobs: [], pendingNotifications: [],
+    unreadNotifications: [{ resultId: id, conversationId: 'finished', status: 'done', result: '' }] }) } as never });
+  const hook: (string | null)[] = [];
+  const h = await open({ claude: true, jobs, compact: emit => {
+    emit(event('running'));
+    hook.push(h.main.compactContext());
+    emit(event('done'));
+  } });
+  h.main.send('/compact', config);
+  await h.phase('done');
+  expect(hook).toEqual([null]);
+  expect(h.main.compactContext()).toBeNull();
+  h.main.send('继续', config);
+  await expect.poll(() => h.asked().length).toBe(2);
+  expect(h.asked().join('').split(id)).toHaveLength(2);
 });
 
 it('交接排空与原生压缩同时开始，不中断压缩中的回合', async () => {

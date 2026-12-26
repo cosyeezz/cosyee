@@ -337,7 +337,7 @@ export function createV2MainEngine(options: V2MainOptions): V2MainEngine {
   /** 压缩后要带回的内容：纪要原文、接力重点、仍在跑的后台任务、启动后的工具限制 */
   function contextText(record?: CompactionRecord): string {
     const focus = [record?.focus, record?.userFocus].filter(Boolean).join('\n');
-    const unread = engine === 'claude' ? init.delegateJobs?.unreadResultIds(sessionId) : undefined;
+    const unread = init.delegateJobs?.unreadResultIds(sessionId);
     return [
       init.decisions?.compactContext({ sessionId, phase: 'after' }) ?? '',
       focus && `【接力重点】\n${focus}`,
