@@ -5,7 +5,7 @@ import type { CapabilityMode, SkillMode, SkillPolicyView } from '@cosyee/shared'
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { Manager } from '../claude/manager.js';
 import type { ResourceRequest } from '../engine/contract.js';
-import { testDual } from '../engine/testing/testDual.js';
+import { testDual, testSessionStore } from '../engine/testing/testDual.js';
 import { resolveSkills } from '../engine/resources/applicationSkills.js';
 import { skills as catalogSkills } from './catalog.js';
 import { CapabilityService } from './service.js';
@@ -256,6 +256,7 @@ describe('skillMode 唯一规则与三方对照', () => {
     const createManager = (stored: Record<string, SkillMode>) => {
       const m = new Manager({
         dual: testDual(),
+        sessionStore: testSessionStore(),
         skills: { get: () => stored, set: () => stored },
       } as never);
       const fake = m as unknown as {
@@ -326,6 +327,7 @@ describe('skillMode 唯一规则与三方对照', () => {
         const capabilities = new CapabilityService({ state: path.join(root, stateSubdir) });
         const m = new Manager({
           dual: testDual(),
+          sessionStore: testSessionStore(),
           skills: { get: () => stored, set: () => stored },
           capabilities,
           pluginDir: () => plugin,
@@ -407,6 +409,7 @@ describe('skillMode 唯一规则与三方对照', () => {
       const capabilitiesA = new CapabilityService({ state: stateDirA });
       const mA = new Manager({
         dual: testDual(),
+        sessionStore: testSessionStore(),
         skills: { get: () => ({ docx: 'on' }), set: () => ({ docx: 'on' }) },
         capabilities: capabilitiesA,
         pluginDir: () => plugin,
@@ -447,6 +450,7 @@ describe('skillMode 唯一规则与三方对照', () => {
       const capabilitiesB = new CapabilityService({ state: stateDirA });
       const mB = new Manager({
         dual: testDual(),
+        sessionStore: testSessionStore(),
         skills: { get: () => ({ docx: 'on' }), set: () => ({ docx: 'on' }) },
         capabilities: capabilitiesB,
         pluginDir: () => missingPlugin,
@@ -495,6 +499,7 @@ describe('skillMode 唯一规则与三方对照', () => {
       const capabilities = new CapabilityService({ state: path.join(root, 'state') });
       const m = new Manager({
         dual: testDual(),
+        sessionStore: testSessionStore(),
         skills: {
           get: () => ({ ...stored }),
           set: (k: string, v: SkillMode) => { stored[k] = v; return { ...stored }; },
@@ -566,6 +571,7 @@ describe('skillMode 唯一规则与三方对照', () => {
       const capabilities = new CapabilityService({ state: path.join(root, 'state') });
       const m = new Manager({
         dual: testDual(),
+        sessionStore: testSessionStore(),
         skills: { get: () => ({}), set: () => ({}) },
         capabilities,
         pluginDir: () => plugin,
@@ -616,6 +622,7 @@ describe('skillMode 唯一规则与三方对照', () => {
       const capabilities = new CapabilityService({ state: path.join(root, 'state') });
       const m = new Manager({
         dual: testDual(),
+        sessionStore: testSessionStore(),
         skills: {
           get: () => ({ ...stored }),
           set: (k: string, v: SkillMode) => { stored[k] = v; return { ...stored }; },
@@ -709,6 +716,7 @@ describe('skillMode 唯一规则与三方对照', () => {
       const capabilities = new CapabilityService({ state: path.join(root, 'state') });
       const m = new Manager({
         dual: testDual(),
+        sessionStore: testSessionStore(),
         skills: {
           get: () => ({ ...stored }),
           set: (k: string, v: SkillMode) => { stored[k] = v; return { ...stored }; },
@@ -789,6 +797,7 @@ describe('skillMode 唯一规则与三方对照', () => {
       const capabilities = new CapabilityService({ state: path.join(root, 'state') });
       const m = new Manager({
         dual: testDual(),
+        sessionStore: testSessionStore(),
         skills: { get: () => ({ ...stored }), set: () => ({ ...stored }) },
         capabilities,
         pluginDir: () => plugin,

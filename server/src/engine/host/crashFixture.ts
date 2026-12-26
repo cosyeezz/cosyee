@@ -6,7 +6,7 @@ import path from 'node:path';
 import { vi } from 'vitest';
 import type { AccountRef, EgressInfo, SessionConfig, StopInfo } from '@cosyee/shared';
 import type { CavemanLevel } from '../../toolkit/caveman.js';
-import { Manager, type SessionConfigStore } from '../../claude/manager.js';
+import { Manager } from '../../claude/manager.js';
 import { CollabDb } from '../../collab/db.js';
 import { Mailbox } from '../../collab/mailbox.js';
 import { SessionMessenger } from '../../collab/sessionMsg.js';
@@ -22,7 +22,7 @@ import { createClaudeDriver } from '../adapters/claude/driver.js';
 import { EngineFault, fault, type EgressBindings, type EngineDriver, type Link, type PathMap, type SandboxHandle, type VmHost, type VmStatus } from '../contract.js';
 import { RuntimeGate } from '../runtime/gate.js';
 import { spawnHost } from '../runtime/process.js';
-import { SessionEngines } from '../sessionEngines.js';
+import { SessionStore } from '../../session/store.js';
 import { memoryLink } from '../../vm/testkit.js';
 import { DualApplication } from './application.js';
 import type { LocalDualOptions } from './assemble.js';
@@ -246,7 +246,7 @@ export interface FakeVmController {
 }
 export interface Host {
   manager: Manager; dual: DualApplication; stops: StopStore; queues: QueueStore; dots: DotState;
-  engines: SessionEngines; state: StateStore; mail: CollabDb; mailbox: Mailbox; promptStore: PromptStore;
+  sessionStore: SessionStore; state: StateStore; mail: CollabDb; mailbox: Mailbox; promptStore: PromptStore;
   home: string; cwd: string; errors: string[];
   readonly store: DualApplication['local']['store'];
   readonly stop: StopInfo | null;
@@ -490,12 +490,14 @@ export function crashFixture(
       accountDirs.set('b', second);
       accountIds = [{ id: 'a', label: 'A' }, { id: 'b', label: 'B' }];
     }
-    const saved = path.join(dir, 'fixture.json');
-    const kept: { bound: Record<string, string>; configs: Record<string, SessionConfig> } =
-      fs.existsSync(saved) ? JSON.parse(fs.readFileSync(saved, 'utf8')) : { bound: {}, configs: {} };
-    const keep = () => fs.writeFileSync(saved, JSON.stringify(kept));
     const dirOf = (id: string) => accountDirs.get(id);
-    const boundTo = (id: string) => kept.bound[id] ?? defaultAccountId;
+    const sessionStore = new SessionStore({
+      state,
+      enginesFile: path.join(dir, 'bindings.json'),
+      engineDbFile: path.join(dir, 'engine.db'),
+      checkClaudeAccount: id => Boolean(dirOf(id)),
+    });
+    const boundTo = (id: string) => sessionStore.boundClaudeAccount(id) ?? defaultAccountId;
     const dots = new DotState(state);
     const stops = new StopStore(state);
     const queues = new QueueStore(dir);
@@ -505,8 +507,7 @@ export function crashFixture(
       dirFor: dirOf, activeId: () => defaultAccountId, subagentClaudeId: () => defaultAccountId,
       sessionAccountState: (id: string) => ({ id: boundTo(id), missing: false }),
       resolveApi: () => null, resolve: (id: string) => ({ id: boundTo(id), dir: dirOf(boundTo(id))! }), prepare() {},
-      boundAccount: (id: string) => kept.bound[id] ?? null,
-      bind(id: string, account: string) { kept.bound[id] = account; keep(); },
+      boundAccount: (id: string) => sessionStore.boundClaudeAccount(id),
       validateTarget: (id: string) => dirOf(id) ? { ok: true, dir: dirOf(id)! } : { ok: false, code: 404, error: '账号不存在' },
     };
     const routing = configuredAccounts ? (() => {
@@ -592,15 +593,13 @@ export function crashFixture(
       codexAccounts: engine === 'claude' ? { list: () => ({ list: [] }), accountFor: () => null } : {
         list: () => ({ list: [{ id: 'a', label: 'A', loggedIn: true, active: true }] }),
         accountFor: (id: string) => id === 'a' ? { id, dir: codexHome } : null } }) as unknown as Omit<LocalDualOptions, 'createAppTools'>);
-    const engines = new SessionEngines(path.join(dir, 'bindings.json'));
-    if (engine === 'codex' && !from) engines.set(SID, { engine, accountId: 'a' });
-    const forks = { set: (id: string, forkCwd: string, src: string) => { state.state.forks[id] = { cwd: forkCwd, src, at: Date.now() }; state.save(); } };
+    if (engine === 'codex' && !from) sessionStore.bind(SID, { engine, accountId: 'a' });
+    if (!from && !sessionStore.configOf(SID)) sessionStore.setConfig(SID, CONFIG);
     const promptStore = new PromptStore(dir);
-    const manager = new Manager({ forks, dual, ...(engine === 'codex' && { engineAccount: () => ({ id: 'a', dir: codexHome }) }), dots, stops, queues, sessions, prompts: promptStore, store: state, retryPollMs: 0, deferRecover: true,
+    const manager = new Manager({ dual, ...(engine === 'codex' && { engineAccount: () => ({ id: 'a', dir: codexHome }) }), dots, stops, queues, sessions, prompts: promptStore, store: state, retryPollMs: 0, deferRecover: true,
       ...(opts?.cavemanLevel ? { cavemanLevel: opts.cavemanLevel } : {}),
       ...(opts?.rtkBin ? { rtkBin: opts.rtkBin } : {}),
-      accounts: accounts as never, engines,
-      configs: { get: (id: string) => kept.configs[id] ?? CONFIG, set(id: string, config: SessionConfig) { kept.configs[id] = config; keep(); } } as SessionConfigStore });
+      accounts: accounts as never, sessionStore });
     manager['cwdOf'].set(SID, cwd);
     const mail = new CollabDb(path.join(dir, 'collab.db'));
     const peers = { selfName: () => 'local', resolve: () => undefined, refresh: async () => [] };
@@ -621,13 +620,13 @@ export function crashFixture(
     };
     const errors = ensureSub(SID);
     let closed: Promise<void> | undefined;
-    const host: Host = { manager, dual, stops, queues, dots, engines, state, mail, mailbox, promptStore, home, cwd, errors,
+    const host: Host = { manager, dual, stops, queues, dots, sessionStore, state, mail, mailbox, promptStore, home, cwd, errors,
       get store() { return dual.local.store; },
       get stop(): StopInfo | null { return stops.get(SID); },
       stopOf: (sessionId: string) => stops.get(sessionId),
       errorsOf: (sessionId: string) => ensureSub(sessionId),
       bindAccount(sessionId: string, accountId: string) {
-        accounts.bind(sessionId, accountId);
+        sessionStore.bind(sessionId, { engine: 'claude', accountId });
         manager['cwdOf'].set(sessionId, cwd);
         ensureSub(sessionId);
       },

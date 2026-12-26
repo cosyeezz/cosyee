@@ -1,3 +1,4 @@
+import { testSessionStore } from './engine/testing/testDual.js';
 import { randomUUID } from 'node:crypto';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -18,7 +19,7 @@ it('忘记会话、停止账号、全部重置时，清掉对应会话的提醒�
   const host = fakeMainHost();
   const stores = new TestStores();
   const dots = new DotState(stores.track(new StateStore(join(cwd, 'state.json'))));
-  const manager = new Manager({ dots, sessions: new Sessions(dots), dual: host.dual });
+  const manager = new Manager({ sessionStore: testSessionStore(), dots, sessions: new Sessions(dots), dual: host.dual });
   try {
     const client = { id: 'c1', send: vi.fn() };
     manager.addClient(client);

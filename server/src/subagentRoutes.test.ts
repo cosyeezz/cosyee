@@ -23,7 +23,7 @@ import { activeConfigDir, baseClaudeHome, setActiveConfigDir } from './paths.js'
 import { DotState } from './state.js';
 import { Sessions } from './sessions.js';
 import { migrateSubagents, parseSubagents, sanitizeRoute, StateStore, Workspaces } from './workspaces.js';
-import { testDual } from './engine/testing/testDual.js';
+import { testDual, testSessionStore } from './engine/testing/testDual.js';
 
 const temps: string[] = [];
 function mkTmp(prefix = 'cosyee-routes-'): string {
@@ -990,11 +990,11 @@ describe('公共委派账号视图', () => {
       ...makeFakeBackend('claude'), available: privateRead, availability: privateRead,
       accountAvailability: probe, cachedModels: privateRead,
     };
-    const manager = new Manager({
+    const manager = new Manager({ sessionStore: testSessionStore(),
       dual: testDual(),
       dots, sessions: new Sessions(dots), deferRecover: true,
       subagents: { get: () => config, set: c => { config = c; } },
-      accounts: { resolve: privateRead, bind: privateRead, prepare: privateRead, activeDir: privateRead },
+      accounts: { resolve: privateRead, prepare: privateRead, activeDir: privateRead },
       delegateBackends: {
         claude: backend, codex: { ...backend, id: 'codex' },
         codebuddy: { ...backend, id: 'codebuddy' }, agy: { ...backend, id: 'agy' },
@@ -1387,7 +1387,7 @@ describe('POST /api/delegate-default-account 与默认账号删除回落', () =>
     agyBackend.accountAvailability = probe;
     const snapshot = vi.spyOn(store.accountDb, 'snapshot');
     const dots = new DotState(store);
-    const manager = new Manager({
+    const manager = new Manager({ sessionStore: testSessionStore(),
       dual: testDual(),
       dots, sessions: new Sessions(dots), deferRecover: true,
       delegateBackends: { agy: agyBackend },
@@ -1517,7 +1517,7 @@ describe('POST /api/delegate-default-account 与默认账号删除回落', () =>
 
     const store = await openStore(path.join(dir, 'state.json'));
     const workspaces = new Workspaces(store);
-    const manager = new Manager({
+    const manager = new Manager({ sessionStore: testSessionStore(),
       dual: testDual(),
       dots: {} as never,
       sessions: {} as never,

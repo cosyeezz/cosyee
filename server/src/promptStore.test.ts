@@ -11,6 +11,7 @@ import { Manager, STALE_PLAN_APPROVE_TEXT, formatStalePromptReply } from './clau
 import { PLAN_APPROVED_NOTE } from './claude/notices.js';
 import { PromptStore, toPendingPrompt } from './claude/promptStore.js';
 import { DotState } from './state.js';
+import { SessionStore } from './session/store.js';
 import { StateStore } from './workspaces.js';
 import { TestStores } from '../test-setup/state-stores.js';
 import { fakeMainHost } from './engine/testing/fakeMain.js';
@@ -143,6 +144,15 @@ describe('Manager 重启恢复：快照带 stale、三条回应路径、P3 planH
     const dots = new DotState(store);
     const configs = opts.configs ?? new Map<string, SessionConfig>([[SID1, { ...PLAN_CFG }]]);
     const bound: [string, string][] = [];
+    const sessionStore = new SessionStore({ state: store, enginesFile: path.join(dir, 'session-engines.json') });
+    for (const [k, v] of configs) sessionStore.setConfig(k, v);
+    const origSetCfg = sessionStore.setConfig.bind(sessionStore);
+    vi.spyOn(sessionStore, 'setConfig').mockImplementation((id, c) => { configs.set(id, c); origSetCfg(id, c); });
+    const origBind = sessionStore.bind.bind(sessionStore);
+    vi.spyOn(sessionStore, 'bind').mockImplementation((id, input) => {
+      if (input.accountId) bound.push([id, input.accountId]);
+      origBind(id, input);
+    });
     const m = new Manager({
       dual: host.dual,
       dots,
@@ -150,14 +160,10 @@ describe('Manager 重启恢复：快照带 stale、三条回应路径、P3 planH
         findCwd: async () => cwd,
         locate: async () => ({ file: path.join(dir, `${SID1}.jsonl`) }),
       } as any,
-      configs: {
-        get: (id: string) => configs.get(id) ?? null,
-        set: (id: string, c: SessionConfig) => { configs.set(id, c); },
-      },
+      sessionStore,
       accounts: {
         resolve: () => ({ id: 'acc-1', dir: null }),
         prepare: () => {},
-        bind: (id: string, acc: string) => { bound.push([id, acc]); },
       },
     });
     return { m, host, dots, configs, bound, promptStore: new PromptStore(dots.stateDir) };

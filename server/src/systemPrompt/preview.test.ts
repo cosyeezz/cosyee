@@ -22,7 +22,7 @@ import {
   mainPromptPreview,
   PromptPreviewError,
 } from './preview.js';
-import { testDual } from '../engine/testing/testDual.js';
+import { testDual, testSessionStore } from '../engine/testing/testDual.js';
 import { testResourceRequest } from '../engine/testing/specFixture.js';
 
 describe('mainPromptPreview', () => {
@@ -56,13 +56,15 @@ describe('mainPromptPreview', () => {
     const subagents = { delegate: { default: { backend: 'claude', group: 'claude', model: null, effort: null } } };
     const disabledAgents = ['verify'];
     const delegateBackends = { claude: { id: 'claude', available: () => true } };
-    const config = { model: 'sonnet', effort: 'medium', permissionMode: o.permissionMode } as const;
+    const config = { ...(engine === 'claude' ? {} : { engine }), model: 'sonnet', effort: 'medium', permissionMode: o.permissionMode } as const;
     const decisionStore = new DecisionStore(root);
     const evolve = { enabled: o.evolve ?? false };
+    const sessionStore = testSessionStore();
+    if (engine !== 'claude') sessionStore.bind('test', { engine });
+    sessionStore.setConfig('test', config);
     const manager = new Manager({
-      dual: testDual(), decisions: decisionStore, evolve, delegateBackends, dots: {},
-      skills: { get: () => ({ ...skillOverrides }) }, configs: { get: () => config },
-      engines: { get: () => ({ engine }) },
+      dual: testDual(), sessionStore, decisions: decisionStore, evolve, delegateBackends, dots: {},
+      skills: { get: () => ({ ...skillOverrides }) },
       toolProfiles: { resolve: () => 'test', get: () => ({ disabledTools: o.disabledTools ?? [], disabledAgents, subagents }) },
     } as never);
     manager['cwdOf'].set('test', cwd);

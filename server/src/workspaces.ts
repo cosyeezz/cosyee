@@ -1,11 +1,10 @@
 // 工作空间列表与持久化：~/.cosyee/state.json = { workspaces, current, unread }，原子写。
-import { isEngineId } from './engine/sessionEngines.js';
 import { cloneStop } from './stops.js';
 import type { EngineId } from './engine/types.js';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { isLockedTool, isMainEffort, DEFAULT_SPEECH_EDGE_VOICE, DEFAULT_SPEECH_END_SILENCE_MS, DEFAULT_SPEECH_MONTHLY_CAP_YUAN, DEFAULT_SPEECH_SETTINGS, DEFAULT_SPEECH_VOICE, DEFAULT_SPEECH_VOICE3, DEFAULT_SUBAGENTS, normalizeDisabledAgents, DEFAULT_AUXILIARY_MODELS_CONFIG, DEFAULT_AUXILIARY_TITLE_CONFIG, DEFAULT_AUXILIARY_TRANSLATE_CONFIG, DEFAULT_VIDEO_SETTINGS, copyAuxiliaryModelsConfig, copyAuxiliaryTitleConfig, copyAuxiliaryTranslateConfig, isTranslateLang, ACCOUNT_FAMILIES, isAccountFamily, CODEX_EFFORTS, DELEGATE_ACCOUNT_GROUPS, DELEGATE_BACKEND_IDS, DELEGATE_EFFORTS, SKILL_MODES, SKILL_STAGES, backendForGroup, isDelegateAccountGroup, isDelegateBackendId, sanitizeDelegateTuning, type AccountFamily, type AuxiliaryModelsConfig, type AuxiliaryTitleConfig, type AuxiliaryTranslateConfig, type CollabSettings, type DelegateAccountGroup, type DelegateBackendId, type DelegateEffort, type DelegateProbeRecord, type DelegateProbeStale, type DelegateTuning, type Effort, type HandoffChoice, type HandoffPref, type PeerOrigin, type PlanStatus, type ReplyMap, type SessionConfig, type SkillMode, type SkillStageKey, type SpeechBillingPolicy, type SpeechPronunciationRule, type SpeechProvider, type SpeechSettings, type StopInfo, type StopKind, type StopState, type SubagentConfig, type SubagentRoute, type SubagentRouteStep, type ToolProfile, type VideoSettings, type Workspace } from '@cosyee/shared';
+import { isMainEngineId, isLockedTool, isMainEffort, DEFAULT_SPEECH_EDGE_VOICE, DEFAULT_SPEECH_END_SILENCE_MS, DEFAULT_SPEECH_MONTHLY_CAP_YUAN, DEFAULT_SPEECH_SETTINGS, DEFAULT_SPEECH_VOICE, DEFAULT_SPEECH_VOICE3, DEFAULT_SUBAGENTS, normalizeDisabledAgents, DEFAULT_AUXILIARY_MODELS_CONFIG, DEFAULT_AUXILIARY_TITLE_CONFIG, DEFAULT_AUXILIARY_TRANSLATE_CONFIG, DEFAULT_VIDEO_SETTINGS, copyAuxiliaryModelsConfig, copyAuxiliaryTitleConfig, copyAuxiliaryTranslateConfig, isTranslateLang, ACCOUNT_FAMILIES, isAccountFamily, CODEX_EFFORTS, DELEGATE_ACCOUNT_GROUPS, DELEGATE_BACKEND_IDS, DELEGATE_EFFORTS, SKILL_MODES, SKILL_STAGES, backendForGroup, isDelegateAccountGroup, isDelegateBackendId, sanitizeDelegateTuning, type AccountFamily, type AuxiliaryModelsConfig, type AuxiliaryTitleConfig, type AuxiliaryTranslateConfig, type CollabSettings, type DelegateAccountGroup, type DelegateBackendId, type DelegateEffort, type DelegateProbeRecord, type DelegateProbeStale, type DelegateTuning, type Effort, type HandoffChoice, type HandoffPref, type PeerOrigin, type PlanStatus, type ReplyMap, type SessionConfig, type SkillMode, type SkillStageKey, type SpeechBillingPolicy, type SpeechPronunciationRule, type SpeechProvider, type SpeechSettings, type StopInfo, type StopKind, type StopState, type SubagentConfig, type SubagentRoute, type SubagentRouteStep, type ToolProfile, type VideoSettings, type Workspace } from '@cosyee/shared';
 import { sanitizeIdleCompact, DEFAULT_DELEGATE_MAX_RUNS, DELEGATE_MAX_RUNS_LIMIT, DEFAULT_MAIL_SETTINGS, DEFAULT_VAULT_SETTINGS, isVaultAutoLock, type VaultSettings, type VaultSettingsPatch, DEFAULT_PROMPT_COUNTDOWN, MAIL_AI_BACKENDS, MAIL_SYNC_CHOICES, type IdleCompactSettings, type MailSettings, type PromptCountdownSettings, type SessionOrigin } from '@cosyee/shared';
 import { readApiConfig } from './accounts/api-config.js';
 import type { AccountDatabase, AccountFields } from './accounts/database.js';
@@ -901,7 +900,7 @@ export function sanitize(raw: unknown, fields?: AccountFields): PersistedState {
   }
   if (o.engineConfigs && typeof o.engineConfigs === 'object') {
     for (const [key, c] of Object.entries(o.engineConfigs as Record<string, SessionConfig>)) {
-      if (!c || !isEngineId(c.engine) || c.engine === 'claude' || !key.startsWith(c.engine + ':')) continue;
+      if (!c || !isMainEngineId(c.engine) || c.engine === 'claude' || !key.startsWith(c.engine + ':')) continue;
       if (typeof c.model !== 'string' || !c.model.trim() || !isMainEffort(c.engine, c.effort)) continue;
       (s.engineConfigs ??= {})[key] = { engine: c.engine, model: c.model, effort: c.effort };
     }
@@ -914,7 +913,7 @@ export function sanitize(raw: unknown, fields?: AccountFields): PersistedState {
       s.accountConfigs[aid] = { model: c.model, effort: c.effort as Effort };
     }
   }
-  if (isEngineId(o.lastDraftEngine)) {
+  if (isMainEngineId(o.lastDraftEngine)) {
     s.lastDraftEngine = o.lastDraftEngine;
   }
   if (typeof o.lastDraftAccount === 'string' && (o.lastDraftAccount === 'default' || ACCOUNT_ID_RE.test(o.lastDraftAccount))) {
@@ -922,7 +921,7 @@ export function sanitize(raw: unknown, fields?: AccountFields): PersistedState {
   }
   if (o.lastDraftAccounts && typeof o.lastDraftAccounts === 'object' && !Array.isArray(o.lastDraftAccounts)) {
     for (const [eng, aid] of Object.entries(o.lastDraftAccounts as Record<string, unknown>)) {
-      if (!isEngineId(eng) || typeof aid !== 'string') continue;
+      if (!isMainEngineId(eng) || typeof aid !== 'string') continue;
       if (!(aid === 'default' || ACCOUNT_ID_RE.test(aid))) continue;
       (s.lastDraftAccounts ??= {})[eng] = aid;
     }
@@ -956,8 +955,8 @@ export function sanitize(raw: unknown, fields?: AccountFields): PersistedState {
       const c = v as Record<string, unknown> | null;
       if (!isSafeId(sid) || !c || typeof c !== 'object') continue;
       if (typeof c.model !== 'string') continue;
-      const unknownEngine = typeof c.engine === 'string' && !isEngineId(c.engine);
-      const engine = isEngineId(c.engine) && c.engine !== 'claude' ? c.engine : undefined;
+      const unknownEngine = typeof c.engine === 'string' && !isMainEngineId(c.engine);
+      const engine = isMainEngineId(c.engine) && c.engine !== 'claude' ? c.engine : undefined;
       const effortOk = unknownEngine ? ALL_EFFORT_VALUES.includes(c.effort as string) : isMainEffort(engine ?? 'claude', c.effort);
       if (!effortOk) continue;
       if (unknownEngine) {
@@ -1385,7 +1384,7 @@ const ALL_EFFORT_VALUES: readonly string[] = [...new Set([...EFFORT_IDS, ...CODE
 function sanitizeHandoffChoice(v: unknown, accountOk: (aid: string, engine?: SessionConfig['engine']) => boolean, source: SessionConfig['engine'], target: boolean): HandoffChoice | null {
   if (!v || typeof v !== 'object' || Array.isArray(v)) return null;
   const c = v as Record<string, unknown>;
-  if (c.engine !== undefined && (!isEngineId(c.engine) || (!target && c.engine !== source))) return null;
+  if (c.engine !== undefined && (!isMainEngineId(c.engine) || (!target && c.engine !== source))) return null;
   const engine = c.engine ?? source;
   if (typeof c.account !== 'string' || !accountOk(c.account, engine)) return null;
   if (typeof c.model !== 'string' || !(engine !== 'claude' ? c.model.trim() : MODEL_ID_RE.test(c.model))) return null;
@@ -1402,7 +1401,7 @@ export function sanitizeHandoffPrefs(raw: unknown, accountOk: (aid: string, engi
   for (const [aid, v] of Object.entries(raw as Record<string, unknown>)) {
     const match = /^([a-z]+):(.+)$/.exec(aid);
     const engine = match ? match[1] : 'claude';
-    if (!isEngineId(engine) || (match && engine === 'claude')) continue;
+    if (!isMainEngineId(engine) || (match && engine === 'claude')) continue;
     const known = (id: string) => accountOk(id, engine);
     if (!known(match?.[2] ?? aid) || !v || typeof v !== 'object' || Array.isArray(v)) continue;
     const o = v as Record<string, unknown>;
@@ -1545,52 +1544,9 @@ export class StateStore {
     return p ? { ...p } : undefined;
   }
 
-  /** 记录或刷新会话的跨机协同来源（每次刷新 title；内容不变不写盘）。返回是否有变更 */
-  setSessionPeer(id: string, peer: PeerOrigin): boolean {
-    if (!isSafeId(id)) return false;
-    const clean = sanitizePeerOrigin(peer);
-    if (!clean) return false;
-    const map = (this.data.sessionPeers ??= {});
-    const cur = map[id];
-    if (cur && cur.machine === clean.machine && cur.sessionId === clean.sessionId && cur.title === clean.title) {
-      return false;
-    }
-    map[id] = clean;
-    this.save();
-    return true;
-  }
-
-  /** 清除会话的跨机协同来源 */
-  deleteSessionPeer(id: string): boolean {
-    if (!this.data.sessionPeers || !(id in this.data.sessionPeers)) return false;
-    delete this.data.sessionPeers[id];
-    this.save();
-    return true;
-  }
-
   /** 读取跨机 session_send 新建会话的来源机器名 */
   getSessionCreatedBy(id: string): string | undefined {
     return this.data.sessionCreatedBy?.[id];
-  }
-
-  /** 记录跨机 session_send 新建会话的来源机器名（内容不变不写盘）。返回是否有变更 */
-  setSessionCreatedBy(id: string, machine: string): boolean {
-    if (!isSafeId(id)) return false;
-    const m = machine.trim();
-    if (!m || m.length > 120) return false;
-    const map = (this.data.sessionCreatedBy ??= {});
-    if (map[id] === m) return false;
-    map[id] = m;
-    this.save();
-    return true;
-  }
-
-  /** 清除会话的跨机新建来源记录 */
-  deleteSessionCreatedBy(id: string): boolean {
-    if (!this.data.sessionCreatedBy || !(id in this.data.sessionCreatedBy)) return false;
-    delete this.data.sessionCreatedBy[id];
-    this.save();
-    return true;
   }
 
   /** 读取 Skill 优化阶段隐藏会话标记（副本） */
@@ -1658,7 +1614,7 @@ export class StateStore {
     return count;
   }
 
-  /** 检查 state.json 里是否存在以该会话 id 为键的残留记录（不含回收站 deleted） */
+  /** 检查 state.json 里是否存在由 StateStore 管辖的残留记录（不含回收站 deleted 与 SessionStore 管辖字段） */
   hasSessionState(id: string): boolean {
     const st = this.data;
     const has = (map: Record<string, unknown> | undefined): boolean =>
@@ -1667,25 +1623,16 @@ export class StateStore {
       has(st.unread) ||
       has(st.pinned) ||
       has(st.autoPinned) ||
-      has(st.sessionConfigs) ||
-      has(st.unknownSessionConfigs) ||
-      has(st.forks) ||
       has(st.replies) ||
       has(st.sessionProfiles) ||
-      has(st.accounts.sessions) ||
       has(st.stops) ||
       has(st.inflight) ||
       has(st.plans) ||
-      has(st.planOrigins) ||
-      has(st.handoffOrigins) ||
-      has(st.sendOrigins) ||
-      has(st.sessionPeers) ||
-      has(st.sessionCreatedBy) ||
       has(st.skillOptSessions)
     );
   }
 
-  /** 清掉 state.json 里以该会话 id 为键的所有记录；返回是否有改动。 */
+  /** 清掉 state.json 里由 StateStore 管辖的会话记录（绑定/配置/来源由 SessionStore.remove 负责）；返回是否有改动。 */
   clearSessionState(id: string): boolean {
     const st = this.data;
     let dirty = false;
@@ -1699,20 +1646,11 @@ export class StateStore {
     drop(st.pinned);
     drop(st.autoPinned);
     drop(st.deleted);
-    drop(st.sessionConfigs);
-    drop(st.unknownSessionConfigs);
-    drop(st.forks);
     drop(st.replies);
     drop(st.sessionProfiles);
-    drop(st.accounts.sessions);
     drop(st.stops);
     drop(st.inflight);
     drop(st.plans);
-    drop(st.planOrigins);
-    drop(st.handoffOrigins);
-    drop(st.sendOrigins);
-    drop(st.sessionPeers);
-    drop(st.sessionCreatedBy);
     drop(st.skillOptSessions);
     if (dirty) this.save();
     return dirty;
@@ -1905,7 +1843,7 @@ export class StateStore {
 
   /** 记住上次新会话底栏选的主代理类型；有变化才落盘 */
   setLastDraftEngine(engine: EngineId): void {
-    if (!isEngineId(engine)) return;
+    if (!isMainEngineId(engine)) return;
     if (this.data.lastDraftEngine === engine) return;
     this.data.lastDraftEngine = engine;
     this.save();
@@ -1913,7 +1851,7 @@ export class StateStore {
 
   /** 记住上次新会话选的账号（按主代理类型分别记忆；空 / 不合法 = 清掉，下次回落该类型默认账号）；有变化才落盘 */
   setLastDraftAccount(account: string | null | undefined, engine: EngineId = 'claude'): void {
-    if (!isEngineId(engine)) return;
+    if (!isMainEngineId(engine)) return;
     const last = account && (account === 'default' || ACCOUNT_ID_RE.test(account)) ? account : undefined;
     const prevMapVal = this.data.lastDraftAccounts?.[engine];
     const prevLegacy = engine === 'claude' ? this.data.lastDraftAccount : undefined;

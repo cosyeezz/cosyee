@@ -14,7 +14,7 @@ describe.each(['codex', 'pi', 'agy'] as const)('%s：重启后批准旧计划卡
       await until(() => h.errors.length || (f.turns.length && h.manager['runners'].get(SID)?.status === 'idle'));
       expect(h.errors).toEqual([]);
       const config = { ...CONFIG, permissionMode: 'plan' as const };
-      h.manager['configs']!.set(SID, config);
+      h.sessionStore.setConfig(SID, config);
       f.script([{ kind: 'plan', plan: '待审批方案' }]);
       h.manager['sendInternal'](SID, h.cwd, '写方案', config, { isNew: false, mode: 'later', msgId: crypto.randomUUID() });
       await until(() => h.promptStore.read(SID).prompts.length === 1);
@@ -23,6 +23,7 @@ describe.each(['codex', 'pi', 'agy'] as const)('%s：重启后批准旧计划卡
       expect(f.switches).toEqual([true]);
       expect(h.dual.local.registry.peekLocal(SID)?.state().settings.permissionMode).toBe('plan');
       h.promptStore.addNote(SID, PLAN_APPROVED_NOTE);
+      await h.sessionStore.idle();
       const copy = f.crash();
       await h.close();
 
@@ -35,7 +36,7 @@ describe.each(['codex', 'pi', 'agy'] as const)('%s：重启后批准旧计划卡
       const client = { send: (m: ServerMsg) => got.push(m) };
       manager.addClient(client as never);
       manager.handle(client as never, { t: 'subscribe', sessionId: SID });
-      expect(manager['configs']!.get(SID)?.permissionMode).toBe('plan');
+      expect(n.sessionStore.configOf(SID)?.permissionMode).toBe('plan');
       expect(runner()).toBeUndefined();
       if (preload) {
         await manager['startProbe'](SID, n.cwd);
@@ -53,7 +54,7 @@ describe.each(['codex', 'pi', 'agy'] as const)('%s：重启后批准旧计划卡
       expect(result()).toMatchObject({ ok: true });
       await until(() => n.errors.length || (f.turns.length > mark && runner()?.status === 'idle'));
       expect(n.errors).toEqual([]);
-      expect({ saved: manager['configs']!.get(SID)?.permissionMode, running: runner()?.config.permissionMode,
+      expect({ saved: n.sessionStore.configOf(SID)?.permissionMode ?? 'auto', running: runner()?.config.permissionMode,
         runtime: runtime()?.settings.permissionMode, switches: f.switches.slice(modeMark),
         turns: f.turns.slice(mark).map(({ planning, saved, running }) => ({ planning, saved, running })) }).toEqual({
         saved: 'auto', running: 'auto', runtime: 'auto', switches: preload ? [false] : [],

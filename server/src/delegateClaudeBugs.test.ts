@@ -18,7 +18,7 @@ import type { ResourceRequest } from './engine/contract.js';
 import { definitions } from './engine/host/appResources.js';
 import type { DelegateIdRecord, PersistedJobs } from './delegate/record.js';
 import { startServer } from './server.js';
-import { testDual } from './engine/testing/testDual.js';
+import { testDual, testSessionStore } from './engine/testing/testDual.js';
 import { testResourceRequest } from './engine/testing/specFixture.js';
 
 const noGit = async () => {
@@ -213,7 +213,7 @@ process.stdin.on('end', () => {
       models: async () => ({ models: [], current: null, at: 0 }),
       run: async () => ({ stopReason: 'end_turn', response: '', sessionId: 's', toolCalls: 0 }),
     });
-    const m = new Manager({
+    const m = new Manager({ sessionStore: testSessionStore(),
       dual: testDual(),
       dots: {} as never,
       sessions: {} as never,
@@ -283,7 +283,7 @@ process.stdin.on('end', () => {
       models: async () => ({ models: [], current: null, at: 0 }),
       run: async () => ({ stopReason: 'end_turn', response: '', sessionId: 's', toolCalls: 0 }),
     });
-    const m = new Manager({
+    const m = new Manager({ sessionStore: testSessionStore(),
       dual: testDual(),
       dots: {} as never,
       sessions: {} as never,
@@ -320,7 +320,7 @@ process.stdin.on('end', () => {
       models: async () => ({ models: [], current: null, at: 0 }),
       run: async () => ({ stopReason: 'end_turn', response: '', sessionId: 's', toolCalls: 0 }),
     });
-    const m = new Manager({
+    const m = new Manager({ sessionStore: testSessionStore(),
       dual: testDual(),
       dots: {} as never,
       sessions: {} as never,

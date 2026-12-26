@@ -1033,7 +1033,7 @@ export function scanR5InSourceFile(
     if (!sym) return false;
     if (sym.flags & ts.SymbolFlags.Alias) sym = checker.getAliasedSymbol(sym);
     const decls = sym.declarations ?? (sym.valueDeclaration ? [sym.valueDeclaration] : []);
-    return decls.some(d => d.getSourceFile().fileName.replaceAll('\\', '/').endsWith('/engine/sessionEngines.ts'));
+    return decls.some(d => d.getSourceFile().fileName.replaceAll('\\', '/').endsWith('/session/store.ts'));
   };
 
   // 第二遍：扫描全部写入点
@@ -1041,7 +1041,7 @@ export function scanR5InSourceFile(
     // 1. SQL 写 sessions / inputs 表 & 任意文件写入 session-engines.json
     if (checkR5StaticStringNode(n, fileHasWriteCall, recordFact)) return;
 
-    // 1b. 非属主文件引用 sessionEngines.ts 导出的路径函数 defaultSessionEnginesFile
+    // 1b. 非属主文件引用 session/store.ts 导出的路径函数 defaultSessionEnginesFile
     if (ts.isIdentifier(n) && n.text === 'defaultSessionEnginesFile' && isSessionEnginesPathHelper(n)) {
       recordFact('session-binding', n, n.parent.getText(sf), 'file:session-engines.json', SESSION_ENGINES_ALLOWED);
     }

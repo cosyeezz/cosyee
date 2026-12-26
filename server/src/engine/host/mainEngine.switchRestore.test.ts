@@ -15,20 +15,20 @@ it.each((['写绑定', '续跑前'] as const).flatMap(at => [[at, '已指定'], 
     // session.config 由 broadcast 发给全部连接，不走会话订阅
     m['clients'].add({ send: (x: { t: string; config?: SessionConfig }) => { if (x.t === 'session.config') shown.push(x.config!); } } as never);
     const chat = async (text: string, isNew = false) => {
-      m['sendInternal'](SID, h.cwd, text, m['configs']!.get(SID)!, { msgId: crypto.randomUUID(), mode: 'later', isNew });
+      m['sendInternal'](SID, h.cwd, text, h.sessionStore.configOf(SID)!, { msgId: crypto.randomUUID(), mode: 'later', isNew });
       await until(() => h.errors.length || f!.received().some(t => t.includes(text)), text);
       expect(h.errors).toEqual([]);
       await until(() => !h.dual.queue.outstanding(SID) && !h.store.hasStaged(SID) && m['runners'].get(SID)?.status === 'idle', '会话没有回到空闲');
     };
     const pick = () => { const r = h.store.get(SID)!; return structuredClone({ account: r.account, native: r.native, model: r.model, effort: r.effort,
-      bound: m['accounts']!.boundAccount!(SID) ?? 'a', config: m['configs']!.get(SID) }); };
+      bound: m['accounts']!.boundAccount!(SID) ?? 'a', config: h.sessionStore.configOf(SID) }); };
     await chat('你好', true);
     if (kind === '未指定') h.store.save({ ...h.store.get(SID)!, model: '', effort: undefined });
     const before = pick();
     expect(before).toMatchObject({ account: { accountId: 'a' }, bound: 'a', config: CONFIG });
     shown.length = 0;
 
-    if (at === '写绑定') vi.spyOn(m['accounts']!, 'bind').mockImplementationOnce(() => { throw Error('目标账号已停用'); });
+    if (at === '写绑定') vi.spyOn(h.sessionStore, 'bind').mockImplementationOnce(() => { throw Error('目标账号已停用'); });
     else vi.spyOn(m, 'resumeSession').mockRejectedValueOnce(Error('目标账号已停用'));
     expect(await m.switchSessionAccount(SID, 'b', { force: true, model: 'haiku', effort: 'high' })).toMatchObject({ ok: false });
     expect(pick()).toEqual(before);
@@ -55,13 +55,13 @@ it.each(['等待排空', '续跑前'] as const)('S22: Claude 换号中（%s）�
   } } as never;
   m['clients'].add(client);
   const chat = async (text: string, isNew = false) => {
-    m['sendInternal'](SID, h.cwd, text, m['configs']!.get(SID)!, { msgId: crypto.randomUUID(), mode: 'later', isNew });
+    m['sendInternal'](SID, h.cwd, text, h.sessionStore.configOf(SID)!, { msgId: crypto.randomUUID(), mode: 'later', isNew });
     await until(() => h.errors.length || f!.received().some(t => t.includes(text)), text);
     expect(h.errors).toEqual([]);
     await until(() => !h.dual.queue.outstanding(SID) && !h.store.hasStaged(SID) && m['runners'].get(SID)?.status === 'idle', '会话没有回到空闲');
   };
   await chat('你好', true);
-  const picked = { ...m['configs']!.get(SID)!, model: 'opus', effort: 'medium' as const };
+  const picked = { ...h.sessionStore.configOf(SID)!, model: 'opus', effort: 'medium' as const };
   // 用户改完后界面就显示所选值，只看之后推送的配置
   const pick = () => { shown.length = 0; m.handle(client, { t: 'config', sessionId: SID, config: picked } as never); };
   if (at === '等待排空') {
@@ -72,10 +72,10 @@ it.each(['等待排空', '续跑前'] as const)('S22: Claude 换号中（%s）�
   const res = await m.switchSessionAccount(SID, 'b', { force: true, model: 'haiku', effort: 'high' });
   await new Promise(r => setTimeout(r, 500));
   const row = h.store.get(SID)!;
-  console.log(`S22 claude ${at}`, JSON.stringify({ res, errors: h.errors, config: m['configs']!.get(SID), shown, row: { model: row.model, effort: row.effort, account: row.account.accountId } }));
+  console.log(`S22 claude ${at}`, JSON.stringify({ res, errors: h.errors, config: h.sessionStore.configOf(SID), shown, row: { model: row.model, effort: row.effort, account: row.account.accountId } }));
   expect(res).toMatchObject({ ok: false });
   expect(h.errors).toEqual([]);
-  expect(m['configs']!.get(SID)).toMatchObject({ model: 'opus', effort: 'medium' });
+  expect(h.sessionStore.configOf(SID)).toMatchObject({ model: 'opus', effort: 'medium' });
   expect(shown.at(-1) ?? picked).toMatchObject({ model: 'opus', effort: 'medium' });
   await chat('退回后续聊');
   expect(f.starts().at(-1)).toMatchObject({ account: 'claude', resume: true });
@@ -96,7 +96,7 @@ it('S23: Claude 换号中用户选了原账号不支持的模型，退回后保�
   m['clients'].add(client);
   m['subs'].set(SID, new Set([client]) as never);
   const chat = async (text: string, isNew = false) => {
-    m['sendInternal'](SID, h.cwd, text, m['configs']!.get(SID)!, { msgId: crypto.randomUUID(), mode: 'later', isNew });
+    m['sendInternal'](SID, h.cwd, text, h.sessionStore.configOf(SID)!, { msgId: crypto.randomUUID(), mode: 'later', isNew });
     await until(() => f!.received().some(t => t.includes(text)), text);
     await until(() => !h.dual.queue.outstanding(SID) && !h.store.hasStaged(SID) && m['runners'].get(SID)?.status === 'idle', '会话没有回到空闲');
   };
@@ -104,12 +104,12 @@ it('S23: Claude 换号中用户选了原账号不支持的模型，退回后保�
   const available = m.modelAvailableOnAccount.bind(m);
   vi.spyOn(m, 'modelAvailableOnAccount').mockImplementation((id, account, model) => !(account === 'a' && model === 'opus') && available(id, account, model));
   vi.spyOn(m, 'resumeSession').mockImplementationOnce(async () => {
-    m.handle(client, { t: 'config', sessionId: SID, config: { ...m['configs']!.get(SID)!, model: 'opus', effort: 'medium' } } as never);
+    m.handle(client, { t: 'config', sessionId: SID, config: { ...h.sessionStore.configOf(SID)!, model: 'opus', effort: 'medium' } } as never);
     throw Error('目标账号已停用');
   });
   expect(await m.switchSessionAccount(SID, 'b', { force: true, model: 'haiku', effort: 'high' })).toMatchObject({ ok: false, code: 409 });
   expect(errors).toEqual(['该账号不支持模型 opus']);
-  expect(m['configs']!.get(SID)).toMatchObject(CONFIG);
+  expect(h.sessionStore.configOf(SID)).toMatchObject(CONFIG);
   await chat('退回后续聊');
   expect(errors).toHaveLength(1);
   expect(h.store.get(SID)).toMatchObject({ account: { accountId: 'a' }, model: CONFIG.model });
@@ -124,11 +124,11 @@ it('Claude 换号写入目标模型后用户只切换计划模式，退回后恢
   await until(() => f!.received().includes('你好'));
   await until(() => !h.dual.queue.outstanding(SID) && m['runners'].get(SID)?.status === 'idle');
   vi.spyOn(m, 'resumeSession').mockImplementationOnce(async () => {
-    const shown = m['configs']!.get(SID)!;
+    const shown = h.sessionStore.configOf(SID)!;
     expect(shown).toMatchObject({ model: 'haiku', effort: 'high' });
     m.handle({ send() {} } as never, { t: 'config', sessionId: SID, config: { ...shown, permissionMode: 'plan' } } as never);
     throw Error('目标账号已停用');
   });
   expect(await m.switchSessionAccount(SID, 'b', { force: true, model: 'haiku', effort: 'high' })).toMatchObject({ ok: false });
-  expect(m['configs']!.get(SID)).toMatchObject({ ...CONFIG, permissionMode: 'plan' });
+  expect(h.sessionStore.configOf(SID)).toMatchObject({ ...CONFIG, permissionMode: 'plan' });
 }, 40_000);
