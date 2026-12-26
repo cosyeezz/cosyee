@@ -10,6 +10,14 @@ paths:
   - server/src/usage.ts
   - shared/src/quota.ts
   - server/src/accounts/quota.ts
+  - server/src/accounts/quotaService.ts
+  - server/src/accounts/account-snapshot.ts
+  - shared/src/accountSnapshot.ts
+  - web/src/app/useEngineData.ts
+  - web/src/ui/header/accountAvail.ts
+  - web/src/ui/sidebar/AccountMenu.tsx
+  - web/src/ui/sidebar/AccountQuota.tsx
+  - web/src/ui/sidebar/quotaBoardData.ts
   - server/src/accounts/quotaWindows.ts
   - server/src/checkin/service.ts
   - server/src/accounts/account-observation.ts
@@ -26,9 +34,12 @@ paths:
 ## 概要
 
 - 统一额度窗口类型与唯一严重度规则在 `shared/src/quota.ts`：`UnifiedQuotaWindow` / `UnifiedQuotaSnapshot` 统一承载 `kind`、`label`、`usedPercent`、`resetsAt`、`sampledAt`、`severity`、`unavailableReason`；严重度全仓库只算一处（`quotaSeverity` / `quotaRemainTone`：`usedPercent >= 75` 为 `warning`/黄、`>= 90` 为 `critical`/红，即剩余 `<= 25%` 黄、`<= 10%` 红），同时集中提供 Codex/Agy 窗口分类、过期过滤与看板窗口筛选。七类账号（Claude、Kiro、Antigravity、Codex、CodeBuddy、DeepSeek、Pi）原始额度转统一窗口的纯函数在 `server/src/accounts/quota.ts`（`quotaWindows.ts`、`usage.ts`、`agy-status.ts`、账本采集与前端展示均共用此口径）。 上游明确给出的状态（`rejected`、`allowed_warning`、限额自带的 `severity`）作为 `quotaSeverity` 第二个参数传入，只加重颜色、不减轻。已到重置时间的窗口保留并在该窗口标 `expired`，隐藏还是提示「重置待确认」由使用方决定。
+- `AccountSnapshotIndex` 在整帧和增量行上投影 `unifiedQuota`。圆环、换号、看板和菜单详情共用窗口；Kiro 原始计数、CodeBuddy 积分与 DeepSeek 钱包明细放在 `detail`。旧管理页仍需要 `quota` 和 `credits`。换号和圆环过滤到点窗口，看板保留并显示「待确认」。看板和换号的末端组件仍按剩余百分比取色，尚未消费上游加重的严重度。
+- `QuotaService` 尚未装配到 HTTP。`peek` 只读内存投影；`get` 在 60 秒后先给旧值并后台取新，失败退避 30 秒，轮末按完整采集时间节流 180 秒，手动强刷。采集走 `AccountService.collectQuota`，不复制当前额度、不重复写账本。Claude 流事件只改对应窗口，`fullAt` 保留最近一次完整采集时间。
+- `fetchVmQuota` 状态检查与额度请求共用 20 秒期限，不启动虚拟机。取消或超时返回空结果，迟到响应不写回。虚拟机 Kiro 不支持余额读取。
 - 网页额度圆环只读[共享快照](account-snapshot.md)。`MainApp` 按引擎和账号 ID 取未停用、已登录的 Claude 订阅、Codex ChatGPT 或 Agy 行。`snapshotUsageForMeter` 只接收 `quota.status === 'ok'`，排除百分比无效或已到重置点的窗口。没有有效窗口就不显示，不拿 Kiro 或 CodeBuddy 余额当订阅额度。
 - `Composer` 把 `usageTarget` 传给 `UsageMeter`。会话从运行转为空闲时，只有授权仍有效、当前会话与视图一致且目标未变，才为 Claude 订阅或 Codex ChatGPT 发 `GET /api/usage?turn=1` 采集通知。响应不回填圆环。切草稿、切会话不发额度查询，换目标后丢弃迟到结果。`UsageProvider.afterTurn` 距上次真正抓取成功不足 3 分钟用缓存。Claude `rate_limit_event` 合并 5h / weekly，保留 shares 和模型窗口，不推进 provider 的抓取时钟，符合当前身份与代次的事件可更新快照。
-- Agy 主会话的 `usage` 表示上下文用量，主会话 PID 不能证明仍是同一身份和代次。网页轮末不为 Agy 另起额度 CLI。新引擎 Agy 适配器在进程就绪（`onProcReady`，`server.ts:1146`）或一轮结束（`turn.end`，`server.ts:1132`）时调用 `agyAccounts.refreshFromLiveProc`（`accounts/agy.ts:944`）从存活进程读取语言服务（LSP）补采额度，并按账号身份和代次校验。主会话和其他文本任务不保证轮末即时刷新，另靠常规采集或按项刷新。
+- Agy 主会话的 `usage` 表示上下文用量，主会话 PID 不能证明仍是同一身份和代次。网页轮末不为 Agy 另起额度 CLI。新引擎 Agy 适配器在进程就绪（`onProcReady`）或一轮结束（`turn.end`）时调用 `agyAccounts.refreshFromLiveProc`从存活进程读取语言服务（LSP）补采额度，并按账号身份和代次校验。主会话和其他文本任务不保证轮末即时刷新，另靠常规采集或按项刷新。
 - Agy 主会话命中额度时，从回复原文的 `Resets in …` 解析重置时长，换算为 Unix 秒写入停止信息和 `rateLimit` 事件的 `resetsAt`。原文未写时长且未达自动重试上限时，按 `RATE_LIMIT_FALLBACK_MS` 兜底等 5 分钟。
 - Pi 无额度查询接口。快照额度状态是 `unavailable`，兼容列表的 `quota` 与会话 usage 为 null，不表示已耗尽。RPC 错误或回复开头的 429 等文本仍可触发 rate_limit 停止（`server/src/engine/adapters/pi/`、`server/src/accounts/pi.ts`）。
 
