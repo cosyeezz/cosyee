@@ -30,7 +30,7 @@ import {
 } from './logic';
 import { RouteMap } from './RouteMap';
 import { RouteMenu } from './RouteMenu';
-import type { AccountDisplayMeta, ManageEnvironment } from './types';
+import type { AccountDisplayMeta, ManageEnvironment, PageNotice, SnapshotState } from './types';
 
 /** 单行线路图里最多带几个走同一出口的账号 */
 const PEERS = 3;
@@ -121,8 +121,14 @@ export interface AccountsPageProps {
   mapId: string | null;
   onMap: (id: string | null) => void;
   getMeta?: (id: string) => AccountDisplayMeta | undefined;
-  /** 操作提示条 */
-  statusNotice?: string | null;
+  /** 操作提示条（含失败错误与流程提示） */
+  statusNotice?: PageNotice | null;
+  /** 正在取消中的登录流程 ID（取消期间禁用继续登录/放弃按钮） */
+  cancellingFlowIds?: ReadonlySet<string>;
+  /** 首次读取状态 */
+  snapshotState?: SnapshotState;
+  snapshotError?: string | null;
+  onRetrySnapshot?: () => void;
   onStartAdd: (kind: AccountKind, route: Route) => void;
   onRelogin: (account: ManagedAccountView) => void;
   onRetryRoute: (account: ManagedAccountView) => void;
@@ -151,6 +157,10 @@ export function AccountsPage({
   onMap,
   getMeta,
   statusNotice,
+  cancellingFlowIds,
+  snapshotState = 'ready',
+  snapshotError,
+  onRetrySnapshot,
   onStartAdd,
   onRelogin,
   onRetryRoute,
@@ -430,8 +440,11 @@ export function AccountsPage({
           </div>
         </div>
         {statusNotice && (
-          <div className="cz-mg-notice" role="status">
-            {statusNotice}
+          <div
+            className={`cz-mg-notice${statusNotice.tone === 'danger' ? ' is-bad' : ''}`}
+            role={statusNotice.tone === 'danger' ? 'alert' : 'status'}
+          >
+            {statusNotice.text}
           </div>
         )}
         {kindCap && !kindCap.places.includes('vm') && kindCap.vmUnavailableReason && (
@@ -440,6 +453,7 @@ export function AccountsPage({
         {pendingFlows.map((f) => {
           const target = accounts.find((a) => a.id === f.targetAccountId);
           const who = target ? accountTitle(target, getMeta?.(target.id)) : null;
+          const isCancelling = Boolean(cancellingFlowIds?.has(f.flowId));
           return (
             <div key={f.flowId} className="cz-mg-pending" role="status">
               <span className="cz-mg-pending__text">
@@ -449,21 +463,44 @@ export function AccountsPage({
                     : '未完成的登录'}
                 </b>
                 <span>
-                  {routeLabel(f.route, env.nodes)} · {FLOW_STATUS_TEXT[f.status]}
+                  {routeLabel(f.route, env.nodes)} · {isCancelling ? '正在取消…' : FLOW_STATUS_TEXT[f.status]}
                 </span>
               </span>
-              <Button size="sm" variant="ghost" onClick={() => onCancelFlow(f.flowId)}>
+              <Button
+                size="sm"
+                variant="ghost"
+                disabled={isCancelling}
+                loading={isCancelling}
+                onClick={() => onCancelFlow(f.flowId)}
+              >
                 放弃
               </Button>
-              <Button size="sm" onClick={() => onResumeFlow(f.flowId)}>
+              <Button
+                size="sm"
+                disabled={isCancelling}
+                onClick={() => onResumeFlow(f.flowId)}
+              >
                 {f.status === 'installing' ? '查看进度' : '继续登录'}
               </Button>
             </div>
           );
         })}
-        {list.length === 0
-          ? <div className="cz-am-empty">还没有 {kindTitle(kind)} 账号</div>
-          : <div className="cz-am-list" role="list">{list.map(renderRow)}</div>}
+        {snapshotState === 'loading' ? (
+          <div className="cz-mg-state" role="status">正在读取账号列表…</div>
+        ) : snapshotState === 'error' ? (
+          <div className="cz-mg-state is-bad" role="alert">
+            <span>{snapshotError ?? '读取账号列表失败'}</span>
+            {onRetrySnapshot && (
+              <Button size="sm" variant="primary" onClick={onRetrySnapshot}>
+                重试
+              </Button>
+            )}
+          </div>
+        ) : list.length === 0 ? (
+          <div className="cz-am-empty">还没有 {kindTitle(kind)} 账号</div>
+        ) : (
+          <div className="cz-am-list" role="list">{list.map(renderRow)}</div>
+        )}
       </section>
     </div>
   );

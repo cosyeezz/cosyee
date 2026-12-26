@@ -45,3 +45,22 @@ export interface ManageEnvironment {
 
 /** 登录页画面由外部提供（例如内置浏览器画面流）；没有时不渲染额外画框 */
 export type RenderLoginView = (flow: LoginFlowView) => ReactNode;
+
+/** 页面顶部统一提示条（普通消息 / 失败原因） */
+export interface PageNotice {
+  text: string;
+  tone?: 'info' | 'danger';
+}
+
+/** 三个配置页共用的异步操作执行器：防重复点、统一捕错提示、完成后独立刷新列表 */
+export type RunManageTask = <T = void>(
+  key: string,
+  task: () => Promise<T>,
+  options?: {
+    pending?: string;
+    success?: string | ((result: T) => string | null | undefined);
+    refresh?: boolean;
+  },
+) => Promise<T | null>;
+
+export type SnapshotState = 'loading' | 'ready' | 'error';

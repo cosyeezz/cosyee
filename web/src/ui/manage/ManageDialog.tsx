@@ -29,7 +29,14 @@ import {
   sameRoute,
 } from './logic';
 import { NodesPage, type NodeReturn } from './NodesPage';
-import type { ManageEnvironment, ManageTab, RenderLoginView } from './types';
+import type {
+  ManageEnvironment,
+  ManageTab,
+  PageNotice,
+  RenderLoginView,
+  RunManageTask,
+  SnapshotState,
+} from './types';
 import { useLoginFlow } from './useLoginFlow';
 import { VmPage } from './VmPage';
 import '../sidebar/Sidebar.css';
@@ -49,6 +56,11 @@ const EMPTY_ENV: ManageEnvironment = {
   subscriptions: [],
   vm: { kind: 'wsl2', state: 'missing' },
 };
+
+function errorText(error: unknown, fallback = '操作失败，请重试'): string {
+  if (error instanceof Error && error.message) return error.message;
+  return fallback;
+}
 
 /** 去代理节点页之前在做什么 */
 type Origin = { kind: AccountKind; accountId?: string; flowId?: string };
@@ -91,13 +103,23 @@ export function ManageDialog({
   const [accounts, setAccounts] = useState<ManagedAccountView[]>([]);
   const [capabilities, setCapabilities] = useState<AccountCapabilities[]>([]);
   const [env, setEnv] = useState<ManageEnvironment>(EMPTY_ENV);
-  const [statusNotice, setStatusNotice] = useState<string | null>(null);
+  const [snapshotState, setSnapshotState] = useState<SnapshotState>('loading');
+  const [snapshotError, setSnapshotError] = useState<string | null>(null);
+  const [pageNotice, setPageNotice] = useState<PageNotice | null>(null);
+  const [busyKeys, setBusyKeys] = useState<ReadonlySet<string>>(() => new Set());
 
   const [draft, setDraft] = useState<LoginDraft | null>(null);
   const [moving, setMoving] = useState<{ account: ManagedAccountView; route: Route } | null>(null);
   const [moveError, setMoveError] = useState<string | null>(null);
   const [moveBusy, setMoveBusy] = useState(false);
   const [relocateDup, setRelocateDup] = useState<RelocateDuplicateState | null>(null);
+
+  const mountedRef = useRef(true);
+  const hasLoadedRef = useRef(false);
+  const snapshotSeqRef = useRef(0);
+  const appliedSnapshotSeqRef = useRef(0);
+  const busyKeysRef = useRef<Set<string>>(new Set());
+  const draftSeqRef = useRef(0);
 
   const loginFlow = useLoginFlow(client);
 
@@ -107,27 +129,87 @@ export function ManageDialog({
     return map;
   }, [capabilities]);
 
-  const loadSnapshot = useCallback(async () => {
-    const [nextAccounts, nextCaps, nextEnv] = await Promise.all([
-      client.listAccounts(),
-      client.getCapabilities(),
-      client.getEnvironment(),
-    ]);
-    setAccounts(nextAccounts);
-    setCapabilities(nextCaps);
-    setEnv(nextEnv);
-    if (initialAccount && !initialKind) {
-      const hit = nextAccounts.find((a) => a.id === initialAccount);
-      if (hit) setKind(hit.kind);
+  const loadSnapshot = useCallback(async (opts?: { retryInitial?: boolean }) => {
+    const seq = ++snapshotSeqRef.current;
+    if (!hasLoadedRef.current && opts?.retryInitial && mountedRef.current) {
+      setSnapshotState('loading');
+      setSnapshotError(null);
+    }
+    try {
+      const [nextAccounts, nextCaps, nextEnv] = await Promise.all([
+        client.listAccounts(),
+        client.getCapabilities(),
+        client.getEnvironment(),
+      ]);
+      if (!mountedRef.current) return false;
+      if (seq < appliedSnapshotSeqRef.current) return false;
+      appliedSnapshotSeqRef.current = seq;
+      hasLoadedRef.current = true;
+      setAccounts(nextAccounts);
+      setCapabilities(nextCaps);
+      setEnv(nextEnv);
+      setSnapshotState('ready');
+      setSnapshotError(null);
+      if (initialAccount && !initialKind) {
+        const hit = nextAccounts.find((a) => a.id === initialAccount);
+        if (hit) setKind(hit.kind);
+      }
+      return true;
+    } catch (e) {
+      if (!mountedRef.current) return false;
+      if (seq < appliedSnapshotSeqRef.current) return false;
+      appliedSnapshotSeqRef.current = seq;
+      const msg = errorText(e, '读取列表失败，请重试');
+      if (!hasLoadedRef.current) {
+        setSnapshotState('error');
+        setSnapshotError(msg);
+      } else {
+        setPageNotice({ text: `刷新列表失败：${msg}`, tone: 'danger' });
+      }
+      return false;
     }
   }, [client, initialAccount, initialKind]);
 
   useEffect(() => {
+    mountedRef.current = true;
     void loadSnapshot();
-    return client.subscribeState(() => {
+    const unsub = client.subscribeState(() => {
       void loadSnapshot();
     });
+    return () => {
+      mountedRef.current = false;
+      unsub();
+    };
   }, [client, loadSnapshot]);
+
+  const runTask: RunManageTask = useCallback(async (key, task, options) => {
+    if (busyKeysRef.current.has(key)) return null;
+    busyKeysRef.current.add(key);
+    if (mountedRef.current) {
+      setBusyKeys(new Set(busyKeysRef.current));
+      loginFlow.clearError();
+      loginFlow.clearNotice();
+      if (options?.pending) setPageNotice({ text: options.pending, tone: 'info' });
+    }
+    try {
+      const result = await task();
+      if (!mountedRef.current) return result;
+      const msg = typeof options?.success === 'function' ? options.success(result) : options?.success;
+      if (msg) setPageNotice({ text: msg, tone: 'info' });
+      if (options?.refresh !== false) {
+        await loadSnapshot();
+      }
+      return result;
+    } catch (e) {
+      if (mountedRef.current) {
+        setPageNotice({ text: errorText(e), tone: 'danger' });
+      }
+      return null;
+    } finally {
+      busyKeysRef.current.delete(key);
+      if (mountedRef.current) setBusyKeys(new Set(busyKeysRef.current));
+    }
+  }, [loadSnapshot, loginFlow]);
 
   const initialFlowOpened = useRef(false);
   useEffect(() => {
@@ -159,24 +241,32 @@ export function ManageDialog({
 
   const startAdd = useCallback((targetKind: AccountKind, route: Route) => {
     loginFlow.clearError();
-    setDraft({ kind: targetKind, route });
+    loginFlow.clearNotice();
+    setDraft({ draftId: ++draftSeqRef.current, kind: targetKind, route });
   }, [loginFlow]);
 
   const startRelogin = useCallback((account: ManagedAccountView) => {
     const route = effectiveRoute(account);
     const methods = methodsForPlace(account.capabilities, route.place);
     loginFlow.clearError();
-    // 只有 1 种方式且无必填字段时，重登可直接启动（若已有流程会自动接回）
-    if (methods.length === 1 && methods[0]!.fields.every((f) => !f.required)) {
+    loginFlow.clearNotice();
+    setPageNotice(null);
+    // 只有 1 种方式且无必填可见字段时，重登可直接启动（若已有流程会自动接回）
+    const single = methods.length === 1 ? methods[0]! : null;
+    const singleVisible = single
+      ? single.fields.filter((f) => f.name !== 'label')
+      : [];
+    if (single && singleVisible.every((f) => !f.required)) {
       void loginFlow.start({
         kind: account.kind,
         route,
         accountId: account.id,
-        method: methods[0]!.id,
+        method: single.id,
       });
       return;
     }
     setDraft({
+      draftId: ++draftSeqRef.current,
       kind: account.kind,
       route,
       accountId: account.id,
@@ -187,51 +277,72 @@ export function ManageDialog({
   const executeRouteChange = useCallback(async (
     account: ManagedAccountView,
     route: Route,
-    onDuplicate?: 'use-existing',
+    opts?: { onDuplicate?: 'use-existing'; fromModal?: boolean },
   ) => {
+    if (moveBusy) return;
     setMoveBusy(true);
     setMoveError(null);
+    loginFlow.clearError();
+    loginFlow.clearNotice();
+    let res;
     try {
-      const res = await client.setRoute(
+      res = await client.setRoute(
         account.id,
         route,
-        onDuplicate ? { onDuplicate } : undefined,
+        opts?.onDuplicate ? { onDuplicate: opts.onDuplicate } : undefined,
       );
-      if (res.status === 'updated') {
-        setMoving(null);
-        setRelocateDup(null);
-        setStatusNotice(`已把「${titleOf(account)}」切换到「${routeLabel(res.route, env.nodes)}」`);
-      } else if (res.status === 'restored') {
-        setMoving(null);
-        setRelocateDup(null);
-        setStatusNotice(`已改用「${placeLabel(res.route.place)}」处已有的同一账号，原配置已同步`);
-      } else if (res.status === 'login-started') {
-        setMoving(null);
-        setRelocateDup(null);
-        await loginFlow.open(res.flow.flowId);
-      } else if (res.status === 'duplicate') {
-        setMoving(null);
-        setRelocateDup({
-          account,
-          route,
-          existingAccountId: res.existingAccountId,
-          existingPlace: res.existingPlace,
-        });
-      }
-      await loadSnapshot();
     } catch (e) {
+      if (!mountedRef.current) return;
       const inProgress = extractLoginInProgress(e);
       if (inProgress) {
         setMoving(null);
         setRelocateDup(null);
+        setMoveBusy(false);
         await loginFlow.open(inProgress.flowId);
         return;
       }
-      setMoveError(e instanceof Error ? e.message : '换位置失败，请重试');
-    } finally {
+      const msg = errorText(e, '换位置失败，请重试');
+      if (opts?.fromModal) {
+        setMoveError(msg);
+      } else {
+        setPageNotice({ text: msg, tone: 'danger' });
+      }
       setMoveBusy(false);
+      return;
     }
-  }, [client, env.nodes, loadSnapshot, loginFlow, titleOf]);
+
+    if (!mountedRef.current) return;
+    if (res.status === 'updated') {
+      setMoving(null);
+      setRelocateDup(null);
+      setPageNotice({
+        text: `已把「${titleOf(account)}」切换到「${routeLabel(res.route, env.nodes)}」`,
+        tone: 'info',
+      });
+    } else if (res.status === 'restored') {
+      setMoving(null);
+      setRelocateDup(null);
+      setPageNotice({
+        text: `已改用「${placeLabel(res.route.place)}」处已有的同一账号，原配置已同步`,
+        tone: 'info',
+      });
+    } else if (res.status === 'login-started') {
+      setMoving(null);
+      setRelocateDup(null);
+      await loginFlow.open(res.flow.flowId);
+    } else if (res.status === 'duplicate') {
+      setMoving(null);
+      setRelocateDup({
+        account,
+        route,
+        existingAccountId: res.existingAccountId,
+        existingPlace: res.existingPlace,
+      });
+    }
+    setMoveBusy(false);
+    // 换线路已经成功；随后刷新列表独立处理，刷新失败绝不误报成“换位置失败”
+    await loadSnapshot();
+  }, [client, env.nodes, loadSnapshot, loginFlow, moveBusy, titleOf]);
 
   const handleChangeRoute = useCallback((account: ManagedAccountView, route: Route) => {
     const cur = effectiveRoute(account);
@@ -240,7 +351,7 @@ export function ManageDialog({
     if (needsRelogin(cur, route)) {
       setMoving({ account, route });
     } else {
-      void executeRouteChange(account, route);
+      void executeRouteChange(account, route, { fromModal: false });
     }
   }, [executeRouteChange]);
 
@@ -287,16 +398,27 @@ export function ManageDialog({
   };
 
   const activeFlow = loginFlow.activeFlow;
+  const loginDialogOpen = Boolean(activeFlow || loginFlow.openFlowId || draft);
   const activeAccount = activeFlow?.targetAccountId
     ? accounts.find((a) => a.id === activeFlow.targetAccountId)
     : activeFlow?.accountId
       ? accounts.find((a) => a.id === activeFlow.accountId)
       : undefined;
 
-  const handleDraftStart = async (input: StartLoginInput) => {
+  const handleDraftStart = async (draftId: number, input: StartLoginInput) => {
     const started = await loginFlow.start(input);
-    if (started) setDraft(null);
+    // 只清除发起该次请求的那一份草稿，避免旧请求晚到清掉用户新打开的添加窗口
+    if (started && mountedRef.current) {
+      setDraft((cur) => (cur?.draftId === draftId ? null : cur));
+    }
   };
+
+  // 登录弹窗未打开时，把登录流程错误（直接重登失败、取消失败）和流程提示（流程已结束）展示在账号页
+  const accountNotice: PageNotice | null = !loginDialogOpen && loginFlow.error
+    ? { text: loginFlow.error, tone: 'danger' }
+    : !loginDialogOpen && loginFlow.notice
+      ? { text: loginFlow.notice, tone: 'info' }
+      : pageNotice;
 
   return (
     <>
@@ -345,73 +467,69 @@ export function ManageDialog({
                 mapId={mapId}
                 onMap={setMapId}
                 getMeta={getMeta}
-                statusNotice={statusNotice}
+                statusNotice={accountNotice}
+                cancellingFlowIds={loginFlow.cancellingIds}
+                snapshotState={snapshotState}
+                snapshotError={snapshotError}
+                onRetrySnapshot={() => void loadSnapshot({ retryInitial: true })}
                 onStartAdd={startAdd}
                 onRelogin={startRelogin}
                 onRetryRoute={(a) => {
                   const r = effectiveRoute(a);
-                  setStatusNotice(`正在重试「${titleOf(a)}」的节点连接…`);
-                  void (async () => {
-                    try {
+                  void runTask(
+                    `retry-route-${a.id}`,
+                    async () => {
                       if (r.place === 'vm' && r.via === 'node') {
                         await client.testNodes([r.nodeId]);
                       }
-                      const res = await client.testAccount(a.id);
-                      await loadSnapshot();
-                      setStatusNotice(
-                        res.ok
-                          ? `「${titleOf(a)}」节点连接已恢复（${res.ms}ms）`
-                          : `「${titleOf(a)}」节点仍连不上：${res.error ?? '请换一个节点'}`,
-                      );
-                    } catch (e) {
-                      setStatusNotice(e instanceof Error ? e.message : '重试失败');
-                    }
-                  })();
+                      return client.testAccount(a.id);
+                    },
+                    {
+                      pending: `正在重试「${titleOf(a)}」的节点连接…`,
+                      success: (res) => (res.ok
+                        ? `「${titleOf(a)}」节点连接已恢复（${res.ms}ms）`
+                        : `「${titleOf(a)}」节点仍连不上：${res.error ?? '请换一个节点'}`),
+                      refresh: true,
+                    },
+                  );
                 }}
                 onResumeFlow={(id) => void loginFlow.open(id)}
                 onCancelFlow={(id) => void loginFlow.cancel(id)}
                 onChangeRoute={handleChangeRoute}
                 onPreviewRemove={(id) => client.previewRemove(id)}
                 onRemoveAccount={async (id) => {
-                  await client.removeAccount(id);
-                  setStatusNotice('已移除账号');
-                  await loadSnapshot();
+                  await runTask(`remove-account-${id}`, () => client.removeAccount(id), {
+                    success: '已移除账号',
+                    refresh: true,
+                  });
                 }}
                 onToggleDisabled={(a) => {
-                  void client.setDisabled(a.id, !a.disabled).then(
-                    () => {
-                      setStatusNotice(a.disabled ? `已启用「${titleOf(a)}」` : `已停用「${titleOf(a)}」`);
-                      return loadSnapshot();
-                    },
-                    (e: unknown) => setStatusNotice(e instanceof Error ? e.message : '操作失败'),
-                  );
+                  void runTask(`disable-${a.id}`, () => client.setDisabled(a.id, !a.disabled), {
+                    success: a.disabled ? `已启用「${titleOf(a)}」` : `已停用「${titleOf(a)}」`,
+                    refresh: true,
+                  });
                 }}
                 onSetDefault={(a) => {
-                  void client.setActive(a.kind, a.id).then(
-                    () => {
-                      setStatusNotice(`已将「${titleOf(a)}」设为默认账号`);
-                      return loadSnapshot();
-                    },
-                    (e: unknown) => setStatusNotice(e instanceof Error ? e.message : '设置失败'),
-                  );
+                  void runTask(`default-${a.id}`, () => client.setActive(a.kind, a.id), {
+                    success: `已将「${titleOf(a)}」设为默认账号`,
+                    refresh: true,
+                  });
                 }}
                 onTestAccount={(a) => {
-                  setStatusNotice(`正在测试「${titleOf(a)}」…`);
-                  void client.testAccount(a.id).then(
-                    (res) => setStatusNotice(
-                      res.ok
-                        ? `「${titleOf(a)}」测试通过（${res.ms}ms）`
-                        : `「${titleOf(a)}」测试失败：${res.error ?? '无法连接'}`,
-                    ),
-                    (e: unknown) => setStatusNotice(e instanceof Error ? e.message : '测试失败'),
-                  );
+                  void runTask(`test-${a.id}`, () => client.testAccount(a.id), {
+                    pending: `正在测试「${titleOf(a)}」…`,
+                    success: (res) => (res.ok
+                      ? `「${titleOf(a)}」测试通过（${res.ms}ms）`
+                      : `「${titleOf(a)}」测试失败：${res.error ?? '无法连接'}`),
+                    refresh: false,
+                  });
                 }}
                 onRunAction={(a, actionName) => {
                   const spec = a.capabilities.actions.find((x) => x.name === actionName);
-                  void client.runAction(a.id, actionName, undefined as never).then(
-                    () => setStatusNotice(`已执行「${spec?.label ?? actionName}」`),
-                    (e: unknown) => setStatusNotice(e instanceof Error ? e.message : '执行失败'),
-                  );
+                  void runTask(`action-${a.id}-${actionName}`, () => client.runAction(a.id, actionName, undefined as never), {
+                    success: `已执行「${spec?.label ?? actionName}」`,
+                    refresh: true,
+                  });
                 }}
                 onAddNode={(a) => goNodes({ kind: a?.kind ?? kind, accountId: a?.id })}
               />
@@ -423,6 +541,12 @@ export function ManageDialog({
                 client={client}
                 getMeta={getMeta}
                 back={back}
+                notice={pageNotice}
+                busyKeys={busyKeys}
+                runTask={runTask}
+                snapshotState={snapshotState}
+                snapshotError={snapshotError}
+                onRetrySnapshot={() => void loadSnapshot({ retryInitial: true })}
                 onShowAccount={showAccount}
               />
             )}
@@ -432,6 +556,12 @@ export function ManageDialog({
                 env={env}
                 client={client}
                 getMeta={getMeta}
+                notice={pageNotice}
+                busyKeys={busyKeys}
+                runTask={runTask}
+                snapshotState={snapshotState}
+                snapshotError={snapshotError}
+                onRetrySnapshot={() => void loadSnapshot({ retryInitial: true })}
               />
             )}
           </div>
@@ -439,11 +569,12 @@ export function ManageDialog({
         document.body,
       )}
 
-      {(activeFlow || loginFlow.openFlowId || draft) && (
+      {loginDialogOpen && (
         <LoginDialog
-          key={activeFlow ? activeFlow.flowId : loginFlow.openFlowId ? `loading-${loginFlow.openFlowId}` : `draft-${draft?.kind}-${draft?.accountId ?? 'new'}`}
+          key={activeFlow ? activeFlow.flowId : loginFlow.openFlowId ? `loading-${loginFlow.openFlowId}` : `draft-${draft?.draftId}`}
           flow={activeFlow}
-          loading={!!loginFlow.openFlowId && !activeFlow}
+          openFlowId={loginFlow.openFlowId}
+          loading={loginFlow.loadingFlow}
           draft={loginFlow.openFlowId ? null : draft}
           capabilities={capabilitiesMap[activeFlow?.kind ?? draft?.kind ?? kind]}
           env={env}
@@ -454,6 +585,7 @@ export function ManageDialog({
           pollError={loginFlow.pollError}
           loginView={loginView}
           onStart={handleDraftStart}
+          onReloadFlow={async (id) => { await loginFlow.open(id); }}
           onConfirmInstallVm={async (id) => { await loginFlow.confirmInstallVm(id); }}
           onSubmitCode={async (id, code) => { await loginFlow.submitCode(id, code); }}
           onSubmitAnswer={async (id, pid, val) => { await loginFlow.submitAnswer(id, pid, val); }}
@@ -499,7 +631,7 @@ export function ManageDialog({
                 variant="primary"
                 data-autofocus
                 loading={moveBusy}
-                onClick={() => void executeRouteChange(moving.account, moving.route)}
+                onClick={() => void executeRouteChange(moving.account, moving.route, { fromModal: true })}
               >
                 继续换位置
               </Button>
@@ -527,7 +659,10 @@ export function ManageDialog({
                 variant="primary"
                 data-autofocus
                 loading={moveBusy}
-                onClick={() => void executeRouteChange(relocateDup.account, relocateDup.route, 'use-existing')}
+                onClick={() => void executeRouteChange(relocateDup.account, relocateDup.route, {
+                  onDuplicate: 'use-existing',
+                  fromModal: true,
+                })}
               >
                 改用那一个
               </Button>

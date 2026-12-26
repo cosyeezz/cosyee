@@ -6,18 +6,36 @@ import { Button, Dialog, StatusDot } from '../kit';
 import type { ManageClient } from './client';
 import { effectiveRoute, type MapAccountItem } from './logic';
 import { RouteMap } from './RouteMap';
-import type { AccountDisplayMeta, ManageEnvironment } from './types';
+import type {
+  AccountDisplayMeta,
+  ManageEnvironment,
+  PageNotice,
+  RunManageTask,
+  SnapshotState,
+} from './types';
 
 export function VmPage({
   accounts,
   env,
   client,
   getMeta,
+  notice,
+  busyKeys,
+  runTask,
+  snapshotState = 'ready',
+  snapshotError,
+  onRetrySnapshot,
 }: {
   accounts: readonly ManagedAccountView[];
   env: ManageEnvironment;
   client: ManageClient;
   getMeta?: (id: string) => AccountDisplayMeta | undefined;
+  notice?: PageNotice | null;
+  busyKeys: ReadonlySet<string>;
+  runTask: RunManageTask;
+  snapshotState?: SnapshotState;
+  snapshotError?: string | null;
+  onRetrySnapshot?: () => void;
 }) {
   const [stopping, setStopping] = useState(false);
   const { vm, nodes } = env;
@@ -66,17 +84,39 @@ export function VmPage({
               </Button>
             )}
             {vm.state === 'running' && (
-              <Button size="sm" onClick={() => client.openVm()}>
+              <Button
+                size="sm"
+                disabled={busyKeys.has('vm-open')}
+                onClick={() => void runTask('vm-open', () => Promise.resolve(client.openVm()), { refresh: false })}
+              >
                 打开虚拟机内部
               </Button>
             )}
             {vm.state === 'stopped' && vm.version && (
-              <Button size="sm" onClick={() => void client.vmAction('start')}>
+              <Button
+                size="sm"
+                disabled={busyKeys.has('vm-start')}
+                loading={busyKeys.has('vm-start')}
+                onClick={() => void runTask('vm-start', () => client.vmAction('start'), {
+                  pending: '正在启动虚拟机…',
+                  success: '已启动虚拟机',
+                  refresh: true,
+                })}
+              >
                 启动虚拟机
               </Button>
             )}
             {install && (
-              <Button size="sm" onClick={() => void client.vmAction('install')}>
+              <Button
+                size="sm"
+                disabled={busyKeys.has('vm-install')}
+                loading={busyKeys.has('vm-install')}
+                onClick={() => void runTask('vm-install', () => client.vmAction('install'), {
+                  pending: '正在安装虚拟机…',
+                  success: '已开始安装虚拟机',
+                  refresh: true,
+                })}
+              >
                 {vm.state === 'fault'
                   ? '重试'
                   : vm.state === 'stopped' || vm.needs === 'restart'
@@ -87,6 +127,26 @@ export function VmPage({
           </div>
         )}
       </div>
+      {notice && (
+        <div
+          className={`cz-mg-notice${notice.tone === 'danger' ? ' is-bad' : ''}`}
+          role={notice.tone === 'danger' ? 'alert' : 'status'}
+        >
+          {notice.text}
+        </div>
+      )}
+      {snapshotState === 'loading' ? (
+        <div className="cz-mg-state" role="status">正在读取虚拟机状态…</div>
+      ) : snapshotState === 'error' ? (
+        <div className="cz-mg-state is-bad" role="alert">
+          <span>{snapshotError ?? '读取虚拟机状态失败'}</span>
+          {onRetrySnapshot && (
+            <Button size="sm" variant="primary" onClick={onRetrySnapshot}>
+              重试
+            </Button>
+          )}
+        </div>
+      ) : (
       <div className="cz-mg-scroll">
         <div className="cz-mg-vm">
           <p>虚拟机里的账号各走各的网络，只能访问当前项目。</p>
@@ -119,6 +179,7 @@ export function VmPage({
           </>
         )}
       </div>
+      )}
       {stopping && (
         <Dialog
           title="关闭虚拟机？"
@@ -132,7 +193,11 @@ export function VmPage({
                 variant="danger"
                 onClick={() => leave(() => {
                   setStopping(false);
-                  void client.vmAction('stop');
+                  void runTask('vm-stop', () => client.vmAction('stop'), {
+                    pending: '正在关闭虚拟机…',
+                    success: '已关闭虚拟机',
+                    refresh: true,
+                  });
                 })}
               >
                 关闭虚拟机

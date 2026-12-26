@@ -2,7 +2,15 @@
 import { act, type ReactNode } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { ACCOUNT_KIND_CONTINUITY, ACCOUNT_KINDS, type AccountKind } from '@cosyee/shared';
+import {
+  ACCOUNT_KIND_CONTINUITY,
+  ACCOUNT_KINDS,
+  type AccountKind,
+  type LoginFlowView,
+  type ManagedAccountView,
+  type StartLoginInput,
+} from '@cosyee/shared';
+import type { ManageClient } from './client';
 import {
   createMockManageClient,
   DEFAULT_CAPABILITIES,
@@ -659,5 +667,571 @@ describe('返工 1：并发竞态、节点优先与额度色阶', () => {
     expect(rowRej.textContent).toContain('剩余80%');
     expect(rowRej.textContent).toContain('上游已拒绝请求');
     expect(rowRej.querySelector('.cz-acctq__line.is-critical')).toBeTruthy();
+  });
+});
+
+const mountWithClient = async (
+  client: ManageClient,
+  opts?: { initialTab?: ManageTab; initialKind?: AccountKind; initialFlowId?: string | null },
+) => {
+  const key = ++mountSeq;
+  await renderNode(
+    <ManageDialog
+      key={key}
+      client={client}
+      onClose={() => {}}
+      initialTab={opts?.initialTab}
+      initialKind={opts?.initialKind}
+      initialFlowId={opts?.initialFlowId}
+    />,
+  );
+};
+
+describe('返工 2：失败恢复、并发保护与字段边界', () => {
+  it('1. 取消失败后撤销取消中标记、账号页提示原因、取消期间禁止继续登录，失败后可重新打开且旧请求不覆写', async () => {
+    const base = createMockManageClient('resume');
+    const pendingCancel = deferred<LoginFlowView | null>();
+    const staleGet = deferred<LoginFlowView | null>();
+    let getCount = 0;
+
+    const client: ManageClient = {
+      ...base,
+      cancelLogin: () => pendingCancel.promise,
+      getLogin: (id) => {
+        getCount += 1;
+        if (getCount === 1) return staleGet.promise;
+        return base.getLogin(id);
+      },
+    };
+
+    await mountWithClient(client);
+    // 先点继续登录发出一个挂起的 getLogin，再关窗（模拟取消前有旧请求在途）
+    await act(async () => {
+      findButton('继续登录')!.click();
+    });
+    await flush(4);
+    await act(async () => {
+      findButton('关闭')!.click();
+    });
+    await flush(4);
+
+    // 在账号页点「放弃」触发取消，但先挂起
+    await act(async () => {
+      findButton('放弃')!.click();
+    });
+    await flush(4);
+
+    // 取消期间：继续登录按钮禁用且显示「正在取消…」
+    const resumeBtn = findButton('继续登录')!;
+    expect(resumeBtn.disabled).toBe(true);
+    expect(bodyText()).toContain('正在取消…');
+
+    // 取消请求失败
+    await act(async () => {
+      pendingCancel.reject(new Error('网络断开，取消失败'));
+    });
+    await flush(8);
+
+    // 账号页显示失败原因，且继续登录恢复可点
+    expect(bodyText()).toContain('网络断开，取消失败');
+    expect(findButton('继续登录')!.disabled).toBe(false);
+
+    // 取消前发出的旧 getLogin 晚到，不得自动弹窗或覆盖状态
+    await act(async () => {
+      staleGet.resolve({
+        flowId: 'flow-resume',
+        kind: 'claude',
+        family: 'claude',
+        mode: 'relogin',
+        route: { place: 'vm', via: 'node', nodeId: 'node-sg' },
+        targetAccountId: 'acc-claude-err',
+        accountId: null,
+        status: 'failed',
+        error: '旧请求晚到错误',
+        createdAt: 1,
+        updatedAt: 1,
+      });
+    });
+    await flush(6);
+    expect(bodyText()).not.toContain('旧请求晚到错误');
+
+    // 取消失败后点「继续登录」可以正常重新打开流程，不会卡在正在读取
+    await act(async () => {
+      findButton('继续登录')!.click();
+    });
+    await flush(8);
+    expect(bodyText()).not.toContain('正在读取登录进度');
+    expect(bodyText()).toContain('等待浏览器完成授权');
+  });
+
+  it('2. 读取流程失败显示错误与重试/关闭（不卡加载），返回 null 时关窗并提示已结束', async () => {
+    const base = createMockManageClient('resume');
+    let attempt = 0;
+    const client: ManageClient = {
+      ...base,
+      getLogin: async (id) => {
+        attempt += 1;
+        if (attempt === 1) throw new Error('读取流程超时');
+        if (attempt === 2) return base.getLogin(id);
+        return null;
+      },
+    };
+
+    await mountWithClient(client);
+    await act(async () => {
+      findButton('继续登录')!.click();
+    });
+    await flush(8);
+
+    // 失败后不卡加载，显示错误原因和「重试」「关闭」
+    expect(bodyText()).toContain('读取流程超时');
+    expect(findButton('重试')).toBeTruthy();
+    expect(findButton('关闭')).toBeTruthy();
+    expect(bodyText()).not.toContain('正在读取登录进度…');
+
+    // 点重试成功加载
+    await act(async () => {
+      findButton('重试')!.click();
+    });
+    await flush(8);
+    expect(bodyText()).toContain('等待浏览器完成授权');
+
+    // 关窗后再次打开，服务端返回 null -> 自动关窗并提示「这次登录已经结束」
+    await clickButton('在后台继续');
+    await clickButton('继续登录');
+    expect(bodyText()).toContain('这次登录已经结束');
+  });
+
+  it('3. 直接重新登录失败时在账号页显示错误提示', async () => {
+    const base = createMockManageClient('default');
+    const client: ManageClient = {
+      ...base,
+      startLogin: async () => {
+        throw new Error('后端拒绝重登：账号已被锁定');
+      },
+    };
+
+    await mountWithClient(client);
+    const expiredRow = document.querySelector<HTMLElement>('[data-row="acc-claude-relogin"]')!;
+    const reloginBtn = Array.from(expiredRow.querySelectorAll('button')).find((b) => b.textContent?.includes('重新登录'))!;
+    await act(async () => {
+      reloginBtn.click();
+    });
+    await flush(8);
+
+    expect(bodyText()).toContain('后端拒绝重登：账号已被锁定');
+  });
+
+  it('4. 同位置换线路失败显示在账号页；换线路成功后刷新列表失败不误报成换位置失败', async () => {
+    const base = createMockManageClient('default');
+    let setRouteShouldFail = true;
+    let listShouldFail = false;
+
+    const client: ManageClient = {
+      ...base,
+      setRoute: async (id, route, opts) => {
+        if (setRouteShouldFail) throw new Error('节点配置写入失败');
+        listShouldFail = true;
+        return base.setRoute(id, route, opts);
+      },
+      listAccounts: async () => {
+        if (listShouldFail) throw new Error('刷新快照超时');
+        return base.listAccounts();
+      },
+    };
+
+    await mountWithClient(client);
+    // 展开 acc-claude-vm（当前在虚拟机 · 日本东京），同位置换到「直连（虚拟机）」
+    const workWrap = document.querySelector<HTMLElement>('[data-row="acc-claude-vm"]')!.closest('.cz-mg-row-wrap')!;
+    const netBtn = workWrap.querySelector<HTMLButtonElement>('.cz-mg-net')!;
+    await act(async () => {
+      netBtn.click();
+    });
+    await flush(6);
+    await openMenu('改连接方式');
+    await pickMenuItem('直连');
+
+    // 无确认框时失败显示到账号页提示条
+    expect(bodyText()).toContain('节点配置写入失败');
+
+    // 第二次：setRoute 成功，但随后 listAccounts 失败 -> 不得报成「换位置失败」
+    setRouteShouldFail = false;
+    await openMenu('改连接方式');
+    await pickMenuItem('直连');
+
+    expect(bodyText()).not.toContain('换位置失败');
+    expect(bodyText()).toContain('刷新列表失败：刷新快照超时');
+  });
+
+  it('5. 首次读取中不显示空列表、首次失败显示原因与重试；节点与虚拟机操作失败统一提示', async () => {
+    const base = createMockManageClient('default');
+    const firstList = deferred<ManagedAccountView[]>();
+    let listCalls = 0;
+
+    const client: ManageClient = {
+      ...base,
+      listAccounts: () => {
+        listCalls += 1;
+        if (listCalls === 1) return firstList.promise;
+        return base.listAccounts();
+      },
+      refreshSubscription: async () => {
+        throw new Error('订阅地址连接失败');
+      },
+      vmAction: async () => {
+        throw new Error('虚拟机启动被拒绝');
+      },
+    };
+
+    await mountWithClient(client);
+    // 首次读取中：显示读取中，绝不显示「还没有 Claude 订阅 账号」
+    expect(bodyText()).toContain('正在读取账号列表');
+    expect(bodyText()).not.toContain('还没有 Claude 订阅 账号');
+
+    // 首次读取失败：显示原因和重试，不显示空列表
+    await act(async () => {
+      firstList.reject(new Error('服务暂时不可用'));
+    });
+    await flush(8);
+    expect(bodyText()).toContain('服务暂时不可用');
+    expect(bodyText()).not.toContain('还没有 Claude 订阅 账号');
+
+    // 点重试恢复正常
+    await act(async () => {
+      findButton('重试')!.click();
+    });
+    await flush(8);
+    expect(bodyText()).toContain('demo-main@example.test');
+
+    // 切到代理节点页点更新订阅 -> 失败有提示且无未处理异常
+    const nodesTab = Array.from(document.querySelectorAll<HTMLElement>('[role="radio"], button'))
+      .find((el) => el.textContent?.trim() === '代理节点')!;
+    await act(async () => {
+      nodesTab.click();
+    });
+    await flush(6);
+    await act(async () => {
+      findButton('更新订阅')!.click();
+    });
+    await flush(8);
+    expect(bodyText()).toContain('订阅地址连接失败');
+
+    // 切到虚拟机页点关闭虚拟机 -> 确认 -> 失败有提示且无未处理异常
+    const vmTab = Array.from(document.querySelectorAll<HTMLElement>('[role="radio"], button'))
+      .find((el) => el.textContent?.trim() === '虚拟机')!;
+    await act(async () => {
+      vmTab.click();
+    });
+    await flush(6);
+    await act(async () => {
+      findButton('关闭虚拟机')!.click();
+    });
+    await flush(4);
+    const confirmStop = Array.from(document.querySelectorAll<HTMLButtonElement>('.ui-dialog button'))
+      .find((b) => b.textContent?.trim() === '关闭虚拟机')!;
+    await act(async () => {
+      confirmStop.click();
+    });
+    await flush(8);
+    expect(bodyText()).toContain('虚拟机启动被拒绝');
+  });
+
+  it('6a. 旧添加草稿的 start 晚到不得清掉用户新打开的添加草稿与已填内容', async () => {
+    const base = createMockManageClient('default');
+    const firstStart = deferred<LoginFlowView>();
+    const client: ManageClient = {
+      ...base,
+      startLogin: () => firstStart.promise,
+    };
+
+    await mountWithClient(client);
+    // 切到 API 打开第一个添加草稿 A
+    const apiTab = Array.from(document.querySelectorAll<HTMLButtonElement>('[role="tab"]'))
+      .find((el) => el.textContent?.includes('API'))!;
+    await act(async () => {
+      apiTab.click();
+    });
+    await flush(4);
+    await openMenu('新增账号');
+    await pickMenuItem('本机');
+
+    // 填完草稿 A 并提交（挂起），点「先关窗口」
+    const inputsA = Array.from(document.querySelectorAll<HTMLInputElement>('.cz-mg-login input'));
+    await setInputValue(inputsA[0]!, '草稿A');
+    await setInputValue(inputsA[1]!, 'https://a.example.test');
+    await setInputValue(inputsA[2]!, 'sk-a-000');
+    await clickButton('验证并添加');
+    await clickButton('先关窗口');
+
+    // 重新打开添加草稿 B 并填写新内容
+    await openMenu('新增账号');
+    await pickMenuItem('本机');
+    const inputsB = Array.from(document.querySelectorAll<HTMLInputElement>('.cz-mg-login input'));
+    await setInputValue(inputsB[0]!, '草稿B保留');
+
+    // 此时草稿 A 的 startLogin 晚到返回
+    await act(async () => {
+      firstStart.resolve({
+        flowId: 'flow-draft-a',
+        kind: 'api',
+        family: 'claude',
+        mode: 'add',
+        route: { place: 'host' },
+        targetAccountId: null,
+        accountId: 'acc-api-new',
+        status: 'done',
+        createdAt: 1,
+        updatedAt: 1,
+      });
+    });
+    await flush(8);
+
+    // 草稿 B 窗口与已填内容必须完整保留
+    const currentInput = document.querySelector<HTMLInputElement>('.cz-mg-login input');
+    expect(currentInput?.value).toBe('草稿B保留');
+  });
+
+  it('6b. 直接重登 start 未返回时用户点开另一条流程，旧 start 返回不得抢走窗口', async () => {
+    const base = createMockManageClient('resume');
+    const reloginStart = deferred<LoginFlowView>();
+    const client: ManageClient = {
+      ...base,
+      startLogin: () => reloginStart.promise,
+    };
+
+    await mountWithClient(client);
+    // 发起直接重登（挂起）
+    const expiredRow = document.querySelector<HTMLElement>('[data-row="acc-claude-relogin"]')!;
+    const reloginBtn = Array.from(expiredRow.querySelectorAll('button')).find((b) => b.textContent?.includes('重新登录'))!;
+    await act(async () => {
+      reloginBtn.click();
+    });
+    await flush(4);
+
+    // 在重登返回前，用户点开后台流程 flow-resume（waiting）
+    await clickButton('继续登录');
+    expect(bodyText()).toContain('等待浏览器完成授权');
+
+    // 旧重登 start 晚到返回
+    await act(async () => {
+      reloginStart.resolve({
+        flowId: 'flow-relogin-late',
+        kind: 'claude',
+        family: 'claude',
+        mode: 'relogin',
+        route: { place: 'host' },
+        targetAccountId: 'acc-claude-relogin',
+        accountId: null,
+        status: 'waiting',
+        waiting: { progress: '不应抢占窗口的旧重登' },
+        createdAt: 1,
+        updatedAt: 1,
+      });
+    });
+    await flush(8);
+
+    expect(bodyText()).toContain('等待浏览器完成授权');
+    expect(bodyText()).not.toContain('不应抢占窗口的旧重登');
+  });
+
+  it('6c. loadSnapshot 并发乱序返回时旧快照不得覆盖新快照', async () => {
+    const base = createMockManageClient('default');
+    const first = deferred<ManagedAccountView[]>();
+    const second = deferred<ManagedAccountView[]>();
+    let calls = 0;
+    let triggerState: (() => void) | null = null;
+
+    const client: ManageClient = {
+      ...base,
+      subscribeState: (fn) => {
+        triggerState = fn;
+        return () => { triggerState = null; };
+      },
+      listAccounts: () => {
+        calls += 1;
+        if (calls === 1) return first.promise;
+        if (calls === 2) return second.promise;
+        return base.listAccounts();
+      },
+    };
+
+    await mountWithClient(client);
+    // 触发第二次快照读取
+    await act(async () => {
+      triggerState?.();
+    });
+    await flush(4);
+
+    const realAccounts = await base.listAccounts();
+    const newerAccounts: ManagedAccountView[] = realAccounts.map((a) => (
+      a.id === 'default' ? { ...a, label: '新快照账号' } : a
+    ));
+    const olderAccounts: ManagedAccountView[] = realAccounts.map((a) => (
+      a.id === 'default' ? { ...a, label: '旧快照账号' } : a
+    ));
+    // 让 getAccountDisplayMeta 返回空，直接以 label 为标题
+    client.getAccountDisplayMeta = () => undefined;
+
+    // 新的先返回，旧的后返回
+    await act(async () => {
+      second.resolve(newerAccounts);
+    });
+    await flush(6);
+    expect(bodyText()).toContain('新快照账号');
+
+    await act(async () => {
+      first.resolve(olderAccounts);
+    });
+    await flush(6);
+    expect(bodyText()).toContain('新快照账号');
+    expect(bodyText()).not.toContain('旧快照账号');
+  });
+
+  it('7a. 重登隐藏 label 后不参与校验和提交；切换登录方式时清掉上一种方式的密钥', async () => {
+    const base = createMockManageClient('default');
+    const startedInputs: StartLoginInput[] = [];
+    const customCaps = (await base.getCapabilities()).map((c) => {
+      if (c.kind !== 'api') return c;
+      return {
+        ...c,
+        loginMethods: [
+          {
+            id: 'method-a',
+            label: '方式 A',
+            places: ['host' as const],
+            needsApiKey: true,
+            fields: [
+              { name: 'label', label: '名称', type: 'text' as const, required: true },
+              { name: 'apiKey', label: 'API 密钥', type: 'secret' as const, required: true },
+            ],
+          },
+          {
+            id: 'method-b',
+            label: '方式 B',
+            places: ['host' as const],
+            needsApiKey: true,
+            fields: [
+              { name: 'apiKey', label: '备用密钥', type: 'secret' as const, required: true },
+            ],
+          },
+        ],
+      };
+    });
+    const customAccounts = (await base.listAccounts()).map((a) => (
+      a.kind === 'api' ? { ...a, capabilities: customCaps.find((c) => c.kind === 'api')! } : a
+    ));
+
+    const client: ManageClient = {
+      ...base,
+      getCapabilities: async () => customCaps,
+      listAccounts: async () => customAccounts,
+      startLogin: async (input) => {
+        startedInputs.push(input);
+        return {
+          flowId: 'flow-api-relogin',
+          kind: input.kind,
+          family: 'claude',
+          mode: 'relogin',
+          route: input.route,
+          targetAccountId: input.accountId ?? null,
+          accountId: input.accountId ?? null,
+          status: 'done',
+          createdAt: 1,
+          updatedAt: 1,
+        };
+      },
+    };
+
+    await mountWithClient(client);
+    const apiTab = Array.from(document.querySelectorAll<HTMLButtonElement>('[role="tab"]'))
+      .find((el) => el.textContent?.includes('API'))!;
+    await act(async () => {
+      apiTab.click();
+    });
+    await flush(6);
+
+    // 打开 API 账号更多菜单点「重新登录」
+    const moreBtn = document.querySelector<HTMLButtonElement>('[data-row="acc-api-1"] [aria-haspopup="menu"], .cz-am-row [aria-haspopup="menu"]')!;
+    await act(async () => {
+      moreBtn.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
+    });
+    await flush(5);
+    await pickMenuItem('重新登录');
+
+    // 方式 A：label 已隐藏，只剩密钥输入；填密钥后切到方式 B 再切回方式 A -> 密钥必须已清空
+    const secretA = document.querySelector<HTMLInputElement>('.cz-mg-login input[type="password"]')!;
+    await act(async () => {
+      setInputValue(secretA, 'sk-secret-a');
+    });
+    expect(secretA.value).toBe('sk-secret-a');
+
+    const methodBBtn = Array.from(document.querySelectorAll<HTMLButtonElement>('[role="radio"]'))
+      .find((b) => b.textContent?.includes('方式 B'))!;
+    await act(async () => {
+      methodBBtn.click();
+    });
+    await flush(4);
+    const methodABtn = Array.from(document.querySelectorAll<HTMLButtonElement>('[role="radio"]'))
+      .find((b) => b.textContent?.includes('方式 A'))!;
+    await act(async () => {
+      methodABtn.click();
+    });
+    await flush(4);
+    const secretAAfter = document.querySelector<HTMLInputElement>('.cz-mg-login input[type="password"]')!;
+    expect(secretAAfter.value).toBe('');
+
+    // 重填密钥后直接提交：尽管 label 在 schema 里 required: true，但重登隐藏了它，提交按钮必须可用且 payload 不带 label
+    await act(async () => {
+      setInputValue(secretAAfter, 'sk-secret-final');
+    });
+    const submitBtn = findButton('验证并添加')!;
+    expect(submitBtn.disabled).toBe(false);
+    await act(async () => {
+      submitBtn.click();
+    });
+    await flush(6);
+
+    expect(startedInputs).toHaveLength(1);
+    expect(startedInputs[0]!.label).toBeUndefined();
+    expect(startedInputs[0]!.apiKey).toBe('sk-secret-final');
+  });
+
+  it('7b. 流程明确 needsAuthCode=false 或服务端正在问 code 类问题时，不多出额外授权码框', async () => {
+    const base = createMockManageClient('waiting');
+    let mode: 'false' | 'code-prompt' = 'false';
+
+    const client: ManageClient = {
+      ...base,
+      getLogin: async () => ({
+        flowId: 'flow-code-check',
+        kind: 'claude',
+        family: 'claude',
+        mode: 'add',
+        route: { place: 'host' },
+        targetAccountId: null,
+        accountId: null,
+        status: 'waiting',
+        waiting: mode === 'false'
+          ? { progress: '仅浏览器完成', url: 'https://auth.example.test/no-code', needsAuthCode: false }
+          : {
+            progress: '请输入回调授权码',
+            needsAuthCode: true,
+            prompt: { id: 'p-code', kind: 'code', message: '粘贴回调里的授权码' },
+          },
+        createdAt: 1,
+        updatedAt: 1,
+      }),
+    };
+
+    await mountWithClient(client, { initialFlowId: 'flow-code-check' });
+    // claude 能力的 needsAuthCode 为 true，但 waiting.needsAuthCode === false -> 不显示授权码框
+    expect(bodyText()).toContain('仅浏览器完成');
+    expect(bodyText()).not.toContain('授权码或回调网址');
+
+    // 切到 prompt.kind === 'code'：只出现 prompt 自己的输入框，不再多出一个「授权码或回调网址」框
+    mode = 'code-prompt';
+    await mountWithClient(client, { initialFlowId: 'flow-code-check' });
+    expect(bodyText()).toContain('粘贴回调里的授权码');
+    expect(bodyText()).not.toContain('授权码或回调网址');
   });
 });

@@ -16,6 +16,16 @@
   border-radius: var(--r-sm); background: color-mix(in srgb, var(--accent) 10%, transparent);
   color: var(--text); font-size: var(--fs-xs);
 }
+.cz-mg-notice.is-bad {
+  background: color-mix(in srgb, var(--danger) 14%, transparent);
+  color: var(--danger);
+}
+.cz-mg-state {
+  display: flex; flex-direction: column; align-items: center; justify-content: center;
+  gap: var(--sp-2); padding: var(--sp-6) var(--sp-4); text-align: center;
+  color: var(--text-2); font-size: var(--fs-sm);
+}
+.cz-mg-state.is-bad { color: var(--danger); }
 
 /* 账号行：网络标签（可点，展开线路图） */
 .cz-mg-net {
@@ -103,6 +113,9 @@
 .cz-mg-step { display: flex; flex-direction: column; gap: var(--sp-2); }
 .cz-mg-step__head { font-size: var(--fs-xs); font-weight: 500; color: var(--text-2); }
 .cz-mg-link__btns { display: flex; flex-wrap: wrap; gap: var(--sp-2); }
+.cz-mg-link__open,
+.cz-mg-link__open:hover,
+.cz-mg-link__open:focus-visible { text-decoration: none; }
 .cz-mg-link__url {
   padding: var(--sp-1) var(--sp-2); border-radius: var(--r-sm);
   background: color-mix(in srgb, var(--text) 5%, transparent);

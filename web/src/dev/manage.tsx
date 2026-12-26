@@ -84,16 +84,59 @@ function FakeLoginSurface({ flow, client }: { flow: LoginFlowView; client: MockM
   );
 }
 
+function detectTheme(): 'dark' | 'light' {
+  const param = readParam('theme');
+  if (param === 'light' || param === 'dark') return param;
+  const attr = document.documentElement.dataset.theme;
+  if (attr === 'light' || attr === 'dark') return attr;
+  if (typeof window.matchMedia === 'function' && window.matchMedia('(prefers-color-scheme: light)').matches) {
+    return 'light';
+  }
+  return 'dark';
+}
+
 export default function ManageDevPage() {
   const [scene, setScene] = useState<MockScene>(() => readScene());
   const [seed, setSeed] = useState(0);
-  const [theme, setTheme] = useState<'dark' | 'light'>(() => (readParam('theme') === 'light' ? 'light' : 'dark'));
+  const [theme, setTheme] = useState<'dark' | 'light'>(() => detectTheme());
   const initialTab = useMemo(() => readTab(), []);
   const hideBar = readParam('chrome') === '0';
 
   useEffect(() => {
-    document.documentElement.dataset.theme = theme;
-  }, [theme]);
+    const param = readParam('theme');
+    if (param === 'light' || param === 'dark') {
+      document.documentElement.dataset.theme = param;
+      setTheme(param);
+    }
+    const root = document.documentElement;
+    const syncFromDom = () => {
+      const next = root.dataset.theme === 'light' ? 'light' : 'dark';
+      setTheme(next);
+    };
+    const mo = new MutationObserver(syncFromDom);
+    mo.observe(root, { attributes: true, attributeFilter: ['data-theme'] });
+    const mq = typeof window.matchMedia === 'function'
+      ? window.matchMedia('(prefers-color-scheme: light)')
+      : null;
+    const onScheme = () => {
+      if (!readParam('theme')) {
+        const next = mq?.matches ? 'light' : 'dark';
+        root.dataset.theme = next;
+        setTheme(next);
+      }
+    };
+    mq?.addEventListener?.('change', onScheme);
+    return () => {
+      mo.disconnect();
+      mq?.removeEventListener?.('change', onScheme);
+    };
+  }, []);
+
+  const toggleTheme = () => {
+    const next = theme === 'dark' ? 'light' : 'dark';
+    document.documentElement.dataset.theme = next;
+    setTheme(next);
+  };
 
   const client = useMemo(() => createMockManageClient(scene), [scene, seed]);
 
@@ -130,7 +173,7 @@ export default function ManageDevPage() {
           <button
             type="button"
             className="cz-btn cz-btn-ghost cz-btn-sm"
-            onClick={() => setTheme((t) => (t === 'dark' ? 'light' : 'dark'))}
+            onClick={toggleTheme}
           >
             {theme === 'dark' ? '浅色' : '深色'}
           </button>

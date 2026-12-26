@@ -29,6 +29,7 @@ import type { ManageEnvironment, RenderLoginView } from './types';
 const COPIED_MS = 1500;
 
 export interface LoginDraft {
+  draftId: number;
   kind: AccountKind;
   route: Route;
   accountId?: string;
@@ -74,13 +75,13 @@ function MemoryLoginLink({ url }: { url: string }) {
     <div className="cz-mg-step">
       <div className="cz-mg-step__head">登录链接</div>
       <div className="cz-mg-link__btns">
-        <Button asChild size="sm" variant="primary">
-          <a href={url} target="_blank" rel="noreferrer noopener">
+        <Button asChild variant="primary">
+          <a className="cz-mg-link__open" href={url} target="_blank" rel="noreferrer noopener">
             <Icon name="open-external" size={14} />
             <span>打开登录页</span>
           </a>
         </Button>
-        <Button size="sm" onClick={() => void onCopy()}>
+        <Button onClick={() => void onCopy()}>
           <Icon name={copied ? 'check' : 'copy'} size={14} />
           <span>{copied ? '已复制' : '复制链接'}</span>
         </Button>
@@ -281,10 +282,11 @@ function DynamicField({
   );
 }
 
-/** 将动态表单值拼装为 StartLoginInput（敏感字段由调用方在提交后立刻清空） */
+/** 将动态表单值拼装为 StartLoginInput（只提交可见字段，敏感字段由调用方在提交后立刻清空） */
 function buildStartInput(
   draft: LoginDraft,
   method: AccountLoginMethodSpec,
+  visibleFields: readonly AccountLoginFieldSpec[],
   values: Record<string, string>,
 ): StartLoginInput {
   const input: StartLoginInput = {
@@ -294,7 +296,7 @@ function buildStartInput(
     ...(draft.accountId ? { accountId: draft.accountId } : {}),
   };
   const extra: Record<string, unknown> = {};
-  for (const field of method.fields) {
+  for (const field of visibleFields) {
     const raw = (values[field.name] ?? '').trim();
     if (!raw) continue;
     if (field.name === 'label') input.label = raw;
@@ -322,7 +324,7 @@ function DraftLoginDialog({
   env: ManageEnvironment;
   busy: boolean;
   error: string | null;
-  onStart: (input: StartLoginInput) => Promise<void>;
+  onStart: (draftId: number, input: StartLoginInput) => Promise<void>;
   onClose: () => void;
 }) {
   const methods = useMemo(
@@ -334,6 +336,10 @@ function DraftLoginDialog({
   const formId = `cz-mg-draft-${draft.kind}`;
 
   const currentMethod = methods.find((m) => m.id === methodId) ?? methods[0];
+  const visibleFields = useMemo(
+    () => (currentMethod?.fields ?? []).filter((f) => !(draft.accountId && f.name === 'label')),
+    [currentMethod, draft.accountId],
+  );
 
   // 切换方式时补全 select 默认值
   useEffect(() => {
@@ -342,7 +348,7 @@ function DraftLoginDialog({
     setValues((prev) => {
       const next = { ...prev };
       let changed = false;
-      for (const f of currentMethod.fields) {
+      for (const f of visibleFields) {
         if (f.type === 'select' && f.options?.length && !next[f.name]) {
           next[f.name] = f.options[0]!;
           changed = true;
@@ -350,31 +356,44 @@ function DraftLoginDialog({
       }
       return changed ? next : prev;
     });
-  }, [currentMethod, methodId]);
+  }, [currentMethod, methodId, visibleFields]);
 
-  const dirty = Object.entries(values).some(([k, v]) => {
-    const spec = currentMethod?.fields.find((f) => f.name === k);
-    if (spec?.type === 'select' && spec.options?.[0] === v) return false;
+  const switchMethod = (nextId: string) => {
+    if (nextId === currentMethod?.id) return;
+    // 切换登录方式时清掉上一种方式填的所有密钥字段，不残留在内存里
+    setValues((prev) => {
+      const next = { ...prev };
+      for (const f of currentMethod?.fields ?? []) {
+        if (f.type === 'secret') delete next[f.name];
+      }
+      return next;
+    });
+    setMethodId(nextId);
+  };
+
+  const dirty = visibleFields.some((spec) => {
+    const v = values[spec.name] ?? '';
+    if (spec.type === 'select' && spec.options?.[0] === v) return false;
     return v.trim() !== '';
   });
 
   const canSubmit = !busy
     && !!currentMethod
-    && currentMethod.fields.every((f) => !f.required || (values[f.name] ?? '').trim() !== '');
+    && visibleFields.every((f) => !f.required || (values[f.name] ?? '').trim() !== '');
 
   const handleSubmit = (e: FormEvent) => {
     e.preventDefault();
     if (!currentMethod || !canSubmit) return;
-    const payload = buildStartInput(draft, currentMethod, values);
+    const payload = buildStartInput(draft, currentMethod, visibleFields, values);
     // 提交后立即清空所有 secret 字段，避免密钥留在组件内存
     setValues((prev) => {
       const next = { ...prev };
-      for (const f of currentMethod.fields) {
+      for (const f of visibleFields) {
         if (f.type === 'secret') next[f.name] = '';
       }
       return next;
     });
-    void onStart(payload);
+    void onStart(draft.draftId, payload);
   };
 
   const title = draft.accountTitle
@@ -427,7 +446,7 @@ function DraftLoginDialog({
                       aria-checked={selected}
                       className={`cz-mg-method${selected ? ' is-on' : ''}`}
                       disabled={busy}
-                      onClick={() => setMethodId(m.id)}
+                      onClick={() => switchMethod(m.id)}
                     >
                       <span>{m.label}</span>
                     </button>
@@ -436,9 +455,7 @@ function DraftLoginDialog({
               </div>
             </div>
           )}
-          {currentMethod.fields
-            .filter((f) => !(draft.accountId && f.name === 'label'))
-            .map((spec, idx) => (
+          {visibleFields.map((spec, idx) => (
               <DynamicField
                 key={`${currentMethod.id}-${spec.name}`}
                 spec={spec}
@@ -458,6 +475,8 @@ function DraftLoginDialog({
 export interface LoginDialogProps {
   /** 进行中的流程视图（与 draft 二选一） */
   flow?: LoginFlowView | null;
+  /** 当前正在打开但尚未返回视图的 flowId */
+  openFlowId?: string | null;
   /** 正在读取目标流程（例如刚切换流程时），此时绝不展示旧流程内容 */
   loading?: boolean;
   /** 尚未开始的表单草稿 */
@@ -473,7 +492,9 @@ export interface LoginDialogProps {
   pollError?: string | null;
   /** 可选外部登录画面（如内置浏览器画面流） */
   loginView?: RenderLoginView;
-  onStart: (input: StartLoginInput) => Promise<void>;
+  onStart: (draftId: number, input: StartLoginInput) => Promise<void>;
+  /** 读取流程失败时重试读取 */
+  onReloadFlow?: (flowId: string) => Promise<void>;
   onConfirmInstallVm: (flowId: string) => Promise<void>;
   onSubmitCode: (flowId: string, code: string) => Promise<void>;
   onSubmitAnswer: (flowId: string, promptId: string, value: string) => Promise<void>;
@@ -491,6 +512,7 @@ export interface LoginDialogProps {
 export function LoginDialog(props: LoginDialogProps) {
   const {
     flow,
+    openFlowId,
     loading = false,
     draft,
     capabilities,
@@ -502,6 +524,7 @@ export function LoginDialog(props: LoginDialogProps) {
     pollError,
     loginView,
     onStart,
+    onReloadFlow,
     onConfirmInstallVm,
     onSubmitCode,
     onSubmitAnswer,
@@ -513,7 +536,34 @@ export function LoginDialog(props: LoginDialogProps) {
     onAddNode,
   } = props;
 
-  if (!flow && loading) {
+  if (!flow && openFlowId) {
+    if (!loading && error) {
+      return (
+        <Dialog
+          title="读取登录进度失败"
+          size="lg"
+          dismiss="form"
+          onClose={onHide}
+          className="cz-mg-login"
+          footer={(d: DialogHandle) => (
+            <>
+              <Button onClick={d.close}>关闭</Button>
+              {onReloadFlow && (
+                <Button
+                  variant="primary"
+                  data-autofocus
+                  onClick={() => void onReloadFlow(openFlowId)}
+                >
+                  重试
+                </Button>
+              )}
+            </>
+          )}
+        >
+          <DialogError>{error}</DialogError>
+        </Dialog>
+      );
+    }
     return (
       <Dialog
         title="正在读取登录进度"
@@ -687,7 +737,9 @@ export function LoginDialog(props: LoginDialogProps) {
     case 'waiting': {
       const w = flow.waiting;
       const customView = loginView ? loginView(flow) : null;
-      const needCode = Boolean(w?.needsAuthCode || capabilities?.needsAuthCode);
+      const hasCodePrompt = w?.prompt?.kind === 'code';
+      const needCode = !hasCodePrompt
+        && (w?.needsAuthCode !== undefined ? w.needsAuthCode : Boolean(capabilities?.needsAuthCode));
       body = (
         <div className="cz-mg-steps">
           <LoginLead>{w?.progress ?? '请按下方提示完成登录'}</LoginLead>

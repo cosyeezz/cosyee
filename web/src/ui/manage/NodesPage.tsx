@@ -18,7 +18,13 @@ import { DialogError } from '../sidebar/accountDialogParts';
 import type { ManageClient } from './client';
 import { usersOf } from './logic';
 import { NodeIcon } from './NodeIcon';
-import type { AccountDisplayMeta, ManageEnvironment } from './types';
+import type {
+  AccountDisplayMeta,
+  ManageEnvironment,
+  PageNotice,
+  RunManageTask,
+  SnapshotState,
+} from './types';
 
 /** 从新增账号、改连接方式或登录途中跳过来：选好节点要回去接着做 */
 export interface NodeReturn {
@@ -69,6 +75,12 @@ export function NodesPage({
   client,
   getMeta,
   back,
+  notice,
+  busyKeys,
+  runTask,
+  snapshotState = 'ready',
+  snapshotError,
+  onRetrySnapshot,
   onShowAccount,
 }: {
   accounts: readonly ManagedAccountView[];
@@ -76,6 +88,12 @@ export function NodesPage({
   client: ManageClient;
   getMeta?: (id: string) => AccountDisplayMeta | undefined;
   back: NodeReturn | null;
+  notice?: PageNotice | null;
+  busyKeys: ReadonlySet<string>;
+  runTask: RunManageTask;
+  snapshotState?: SnapshotState;
+  snapshotError?: string | null;
+  onRetrySnapshot?: () => void;
   onShowAccount: (a: ManagedAccountView) => void;
 }) {
   const [adding, setAdding] = useState(false);
@@ -121,7 +139,14 @@ export function NodesPage({
             </IconButton>
           </DropdownMenuTrigger>
           <DropdownMenuContent align="end" onEscapeKeyDown={(e) => e.stopImmediatePropagation()}>
-            <DropdownMenuItem disabled={!!noTest} onSelect={() => void client.testNodes([n.id])}>
+            <DropdownMenuItem
+              disabled={!!noTest || busyKeys.has(`node-test-${n.id}`)}
+              onSelect={() => void runTask(`node-test-${n.id}`, () => client.testNodes([n.id]), {
+                pending: `正在测试「${n.name}」…`,
+                success: `已完成「${n.name}」测速`,
+                refresh: true,
+              })}
+            >
               <Icon name="refresh" size={13} />
               <span className="ui-menu__label">测速</span>
             </DropdownMenuItem>
@@ -156,8 +181,13 @@ export function NodesPage({
             <Button
               size="sm"
               variant="ghost"
-              disabled={!!noTest}
-              onClick={() => void client.testNodes(nodes.map((n) => n.id))}
+              disabled={!!noTest || busyKeys.has('node-test-all')}
+              loading={busyKeys.has('node-test-all')}
+              onClick={() => void runTask('node-test-all', () => client.testNodes(nodes.map((n) => n.id)), {
+                pending: '正在测试全部节点…',
+                success: '已完成全部节点测速',
+                refresh: true,
+              })}
             >
               全部测速
             </Button>
@@ -168,7 +198,26 @@ export function NodesPage({
           </div>
         )}
       </div>
-      {nodes.length === 0 ? (
+      {notice && (
+        <div
+          className={`cz-mg-notice${notice.tone === 'danger' ? ' is-bad' : ''}`}
+          role={notice.tone === 'danger' ? 'alert' : 'status'}
+        >
+          {notice.text}
+        </div>
+      )}
+      {snapshotState === 'loading' ? (
+        <div className="cz-mg-state" role="status">正在读取代理节点…</div>
+      ) : snapshotState === 'error' ? (
+        <div className="cz-mg-state is-bad" role="alert">
+          <span>{snapshotError ?? '读取代理节点失败'}</span>
+          {onRetrySnapshot && (
+            <Button size="sm" variant="primary" onClick={onRetrySnapshot}>
+              重试
+            </Button>
+          )}
+        </div>
+      ) : nodes.length === 0 ? (
         <div className="cz-mg-first">
           <AddNodes onAdd={(c) => client.addNodes(c)} />
         </div>
@@ -177,13 +226,24 @@ export function NodesPage({
           {noTest && <p className="cz-mg-note">{noTest}</p>}
           {subscriptions.map((s) => {
             const own = nodes.filter((n) => n.subscriptionId === s.id);
+            const refreshKey = `sub-refresh-${s.id}`;
             return (
               <div key={s.id} className="cz-am-grp" role="group" aria-label={s.name}>
                 <div className="cz-am-grp__head">
                   <span className="cz-am-grp__name">{s.name}</span>
                   <span className="cz-am-grp__count">{own.length}</span>
                   <span className="cz-am-grp__fill" />
-                  <Button size="sm" variant="ghost" onClick={() => void client.refreshSubscription(s.id)}>
+                  <Button
+                    size="sm"
+                    variant="ghost"
+                    disabled={busyKeys.has(refreshKey)}
+                    loading={busyKeys.has(refreshKey)}
+                    onClick={() => void runTask(refreshKey, () => client.refreshSubscription(s.id), {
+                      pending: `正在更新订阅「${s.name}」…`,
+                      success: `已更新订阅「${s.name}」`,
+                      refresh: true,
+                    })}
+                  >
                     更新订阅
                   </Button>
                   <Button
@@ -237,10 +297,18 @@ export function NodesPage({
               <Button
                 variant="danger"
                 onClick={() => leave(() => {
-                  void (removing.kind === 'node'
-                    ? client.removeNode(removing.id)
-                    : client.removeSubscription(removing.id));
+                  const target = removing;
                   setRemoving(null);
+                  void runTask(
+                    `remove-${target.kind}-${target.id}`,
+                    () => (target.kind === 'node'
+                      ? client.removeNode(target.id)
+                      : client.removeSubscription(target.id)),
+                    {
+                      success: `已删除「${target.name}」`,
+                      refresh: true,
+                    },
+                  );
                 })}
               >
                 删除
