@@ -3,7 +3,8 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { isLockedTool, type DelegateTuningPolicy, type EngineUsage, type QuotaWindow, type ToolPolicy } from '@cosyee/shared';
 import { fault } from '../../contract.js';
-import { bridgeTool } from '../acp/policy.js';
+import { ADAPTER_DECLARATIONS } from '../declarations.js';
+import { bridgeTool, nativeDisabled, tunedExclusions } from '../../resources/tools.js';
 import type { Json } from '../acp/rpc.js';
 import { number } from '../acp/session.js';
 
@@ -21,21 +22,7 @@ export async function backgroundOutput(sid: string, taskId: string): Promise<str
   }
 }
 
-export const CODEBUDDY_DENIED_TOOLS = [
-  'Agent', 'Task', 'TeamCreate', 'TeamDelete', 'SendMessage',
-  'TaskCreate', 'TaskGet', 'TaskUpdate', 'TaskList', 'TaskStop', 'TaskOutput',
-  'CronCreate', 'CronDelete', 'CronList',
-  'Workflow', 'WorkflowDone',
-  'EnterPlanMode', 'ExitPlanMode', 'EnterWorktree', 'LeaveWorktree',
-  'PushNotification', 'AskUserQuestion', 'ReportFindings',
-  'ImageGen', 'VideoGen', 'Artifact', 'ArtifactControl', 'LibraryUpload',
-  'Skill',
-  'ListAgents', 'InterruptAgent',
-  'CreateColleague', 'ManageColleague', 'DeleteColleague', 'ListColleagues', 'MessageColleague',
-  'CreateChannel', 'ManageChannel', 'SpeakInChannel', 'ChannelTasks',
-  'A2AGetAgentCard', 'A2ASendMessage', 'A2AGetTask', 'A2ACancelTask',
-  'SkillManage', 'REPL',
-] as const;
+export const CODEBUDDY_DENIED_TOOLS = ADAPTER_DECLARATIONS.codebuddy.policy.excluded;
 
 /** tuningView 默认禁用里可放开的非底线项；原生子代理/团队/工作流、无人值守 ask/plan、锁定工具均不可放开 */
 const TUNABLE_DENIED = new Set([
@@ -51,10 +38,7 @@ export const CODEBUDDY_LOCKED_DENIED_TOOLS: readonly string[] = CODEBUDDY_DENIED
 );
 
 export function codeBuddyEffectiveDeniedTools(tuning?: DelegateTuningPolicy): string[] {
-  const allow = new Set((tuning?.allow ?? []).filter(id => TUNABLE_DENIED.has(id) && !isLockedTool(id, 'codebuddy')));
-  const base = CODEBUDDY_DENIED_TOOLS.filter(id => !allow.has(id));
-  const extra = (tuning?.deny ?? []).filter(id => !bridgeTool(id) && !isLockedTool(id, 'codebuddy'));
-  return [...new Set([...base, ...extra])];
+  return tunedExclusions('codebuddy', CODEBUDDY_DENIED_TOOLS, TUNABLE_DENIED, tuning);
 }
 
 /** 保守低于 Windows 命令行约 32767 字符上限，超长时退回用户消息前缀。 */
@@ -67,7 +51,7 @@ export async function codeBuddyArgs(dir: string, policy: ToolPolicy, systemPromp
     policy.disableCategories?.some(c => !['ask', 'plan', 'agent', 'task'].includes(c)) && !policy.only)
     throw fault('UNSUPPORTED', '无法验证 CodeBuddy 原生工具的白名单或类别过滤');
   const effectiveDenied = codeBuddyEffectiveDeniedTools(tuning);
-  const policyDisable = (policy.disable ?? []).filter(id => !bridgeTool(id) && !isLockedTool(id, 'codebuddy'));
+  const policyDisable = nativeDisabled('codebuddy', policy.disable);
   const deny = [...new Set([...effectiveDenied, ...policyDisable])];
   await writeFile(file, JSON.stringify({ permissions: { deny }, ...(hooks && { hooks }) }), { mode: 0o600 });
   return ['--acp', '--settings', file, '--strict-mcp-config', ...(policy.only ? ['--tools', ''] : []),

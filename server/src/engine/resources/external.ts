@@ -52,7 +52,7 @@ export function mergeServers(
   const servers = new Map<string, { source: Source; spec: McpServerSpec }>();
   const disabled = new Set<string>();
   // Codex 沿用自己的 CLI 配置，不把 Claude 的私有服务带到另一引擎。
-  if (!r.ephemeral && (source === 'legacy' || r.type === 'claude')) {
+  if (r.spec.persistence === 'durable' && (source === 'legacy' || r.type === 'claude')) {
     const key = pathKey(r.cwd);
     const project = object(Object.entries(object(json.projects)).find(([dir]) => pathKey(dir) === key)?.[1]);
     for (const list of [project.disabledMcpServers, project.disabledMcpjsonServers]) {
@@ -89,7 +89,7 @@ export async function externalServers(
   source: 'application' | 'legacy' = 'application',
 ) {
   let projectFile: Json = {};
-  if (!r.ephemeral && (source === 'legacy' || r.type === 'claude') && r.cwd) {
+  if (r.spec.persistence === 'durable' && (source === 'legacy' || r.type === 'claude') && r.cwd) {
     const file = path.join(r.cwd, '.mcp.json');
     watch.track(file, r.cwd);
     projectFile = await readJson(file);

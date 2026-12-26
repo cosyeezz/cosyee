@@ -86,7 +86,7 @@ describe('契约只增类型', () => {
     expect(configure).toEqual({ model: 'one' });
     expect(compaction.phase).toBe('running');
     expect(queued.messageId).toBe('m');
-    expect(request.kind).toBe('chat');
+    expect(request.spec.origin.source).toBe('user');
     expect(status.t).toBe('status');
     expect(error.t).toBe('error');
     expect(options).toEqual({});
