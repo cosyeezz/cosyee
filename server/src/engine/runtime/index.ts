@@ -75,7 +75,11 @@ export class RuntimeRegistry implements EngineRegistry, EngineSessionLookup {
     this.machine = options.machine;
     this.store = new Store(options.database);
     this.mailbox = options.createMailbox(this.store);
-    this.mailbox.onProjection = id => this.handles.get(id)?.refreshQueue();
+    this.mailbox.runtime = {
+      refresh: id => this.handles.get(id)?.refreshQueue(),
+      // 只让已登记的当前实例接管。恢复负责人在结清后决定是否继续，不能在这里启动驱动。
+      resolve: async (id, key, choice) => this.handles.get(id)?.resolveUnknown(key, choice, () => false) ?? false,
+    };
     const bound = bindGate(options.gate ?? new RuntimeGate(), (account) => this.placement.releaseAccount(account));
     this.gate = options.onProcessesIdle || options.acquireSessionUse ? this.watchProcesses(bound.gate) : bound.gate;
     this.resources = options.resources;

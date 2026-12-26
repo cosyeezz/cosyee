@@ -567,8 +567,7 @@ export class Session implements EngineSession {
             || group.some(({ item }, i) => this.unknown.get(item.messageId)?.item !== members[i]
               || active[index + i] !== members[i])
             || (action === 'resend' && !store.receipts.matchesBinding(sessionId, attempt, JSON.stringify([account, cwd])))) return false;
-        if (action === 'confirm') this.adoptDelivery(attempt, members);
-        const result = store.receipts.resolve(sessionId, attempt, action);
+        const result = this.registry.mailbox.settleAttempt(sessionId, attempt, action, () => this.adoptDelivery(attempt, members));
         if (!result) return false;
         if (result.length !== (action === 'resend' ? group.length : 0)
             || new Set(result.map(item => item.messageId)).size !== result.length
@@ -580,7 +579,8 @@ export class Session implements EngineSession {
       });
       if (!resolved) return false;
       const { epoch } = resolved;
-      const queue = this.refreshQueue();
+      this.registry.mailbox.publishSettlement(sessionId, members.map(item => item.messageId));
+      const queue = this.current.queue;
       return { epoch, queue, batch: this.activeQueue };
     });
     if (!resolved) return false;

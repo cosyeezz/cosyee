@@ -242,6 +242,16 @@ it('冷中断续接将已加载的两类暂扣和普通消息按原序合并一�
   queued();
 });
 
+it.each(['switch', 'handoff'] as const)('中断恢复不能把持久的 %s 当旧 restart 放行', async reason => {
+  const item = { ...restart('a'), meta: { holdReasons: [reason] } };
+  const { s, sent, store } = await setup([item], { interrupted: true });
+  await s.resumeInterrupted('old', '续接', () => true);
+  expect(sent()).toEqual([]);
+  expect(store.hasInflight('s', 'old')).toBe(true);
+  expect(store.pending('s')).toEqual([item]);
+  expect(store.receipts.hasPending('s')).toBe(false);
+});
+
 it('冷中断队列中间有 started 时整队不交付，保留原中断', async () => {
   const interrupted: EngineQueueItem[] = [compact, { ...pending('b'), state: 'started' }, restart('c')];
   const { s, queued, sent, store } = await setup(interrupted, { interrupted: true });

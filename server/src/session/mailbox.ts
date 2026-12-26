@@ -5,7 +5,7 @@ import type { EngineQueueItem, QueueItem, QueueMode } from '@cosyee/shared';
 import { DeliveryLane, type EnginePort } from '../engine/runtime/deliveryLane.js';
 import type { SendResult } from '@cosyee/shared';
 import { fault } from '../engine/contract.js';
-import type { DeliveryClaim } from '../engine/runtime/deliveryReceipts.js';
+import type { DeliveryChoice, DeliveryClaim } from '../engine/runtime/deliveryReceipts.js';
 import type { Store } from '../engine/runtime/store.js';
 import type { Accepted, HoldReason, IncomingMessage, Mailbox, Result } from './types.js';
 
@@ -255,7 +255,7 @@ export class SessionMailbox extends DeliveryLane implements Mailbox {
     this.logger = deps.logger ?? console;
     // 通知回调抛错只记日志：不得让已完成的投递报失败，也不得打断投递循环
     this.onQueueChange = this.guardCallback('队列变化', (id: string) => {
-      this.onProjection?.(id);
+      this.runtime?.refresh(id);
       deps.onQueueChange?.(id);
     });
     this.onQueueEmpty = this.guardCallback('队列清空', deps.onQueueEmpty);
@@ -433,6 +433,8 @@ export class SessionMailbox extends DeliveryLane implements Mailbox {
       behind = this.store.deliveryPrefix(id, 1).length > 0;
       const reasons = [...(this.sessionHolds.get(id) ?? [])].filter(r => !itemOnly(r));
       held = reasons.length > 0 || this.store.hasHeldThrough(id);
+      // 仅本轮有效的本机整理插话可以越过自己的压缩暂停，不能越过其他原因。
+      if (onlyTurn && item.source === 'system' && held && this.holdReasons(id).every(r => r === 'compact')) held = false;
       if (onlyTurn && held) throw fault('CONFLICT', '消息暂扣中');
       // 限本轮的插话只能和预留一起提交，不能留下可供下一轮拾取的普通输入。
       if (!onlyTurn) this.store.enqueue(id, reasons.length ? withHoldReasons(item, reasons) : item);
@@ -506,7 +508,8 @@ export class SessionMailbox extends DeliveryLane implements Mailbox {
   }): Promise<SendResult | undefined> {
     const { first, onlyTurn, retry, urgent, cold, permitted } = options;
     const available = () => this.engines.get(id) === port && !this.disposed && this.canPump(id) && !this.systemHeads.has(id) && !this.urgentCount.has(id)
-      && !this.liveEnvNeedsWait(id) && !this.sessionHolds.get(id)?.size
+      && !this.liveEnvNeedsWait(id) && (!this.sessionHolds.get(id)?.size
+        || (onlyTurn && item.source === 'system' && this.sessionHolds.get(id)?.size === 1 && this.sessionHolds.get(id)?.has('compact')))
       && (!permitted || this.credentials.get(id)?.batch === permitted);
     if (this.preparing.has(id) || !available()) return;
     const token = Symbol();
@@ -528,7 +531,7 @@ export class SessionMailbox extends DeliveryLane implements Mailbox {
         }
         if (onlyTurn) {
           if (this.store.seen(id, item.messageId) || this.store.receipts.stateOf(id, item.messageId)
-              || this.store.hasHeldThrough(id)) return false;
+              || (this.store.hasHeldThrough(id) && (item.source !== 'system' || this.holdReasons(id).some(r => r !== 'compact')))) return false;
           this.store.enqueue(id, item);
           return true;
         }
@@ -753,7 +756,7 @@ export class SessionMailbox extends DeliveryLane implements Mailbox {
   }
 
   hasPending(sessionId: string): boolean {
-    return this.store.pending(sessionId, true).length > 0 || this.store.receipts.hasPending(sessionId);
+    return this.store.pending(sessionId, true, 1).length > 0 || this.store.receipts.hasPending(sessionId);
   }
 
   /** 返回该会话当前第一条记录的错误原因（兼容上层汇总查询） */
@@ -1131,7 +1134,7 @@ export class SessionMailbox extends DeliveryLane implements Mailbox {
   }
 
   /** 同步写入暂扣（无 await），供 hold 与投递循环发现实时环境未就绪时原子登记 env 暂扣。 */
-  private applyHoldSync(sessionId: string, reason: HoldReason): void {
+  applyHoldSync(sessionId: string, reason: HoldReason): void {
     if (this.disposed) return;
     if (itemOnly(reason)) return;
     let changed = false;
@@ -1162,13 +1165,12 @@ export class SessionMailbox extends DeliveryLane implements Mailbox {
   }
 
   /** 打开会话时同步清理遗留压缩；无压缩时不能重入正在准备的队首。 */
-  finishCompact(id: string, restart: boolean) {
+  finishCompact(id: string) {
     if (this.disposed || (!this.sessionHolds.get(id)?.has('compact') && !this.recordedHoldReasons(id).includes('compact'))) return;
-    if (restart) this.applyHoldSync(id, 'restart');
     this.releaseSync(id, 'compact');
   }
 
-  private releaseSync(sessionId: string, reason: HoldReason): void {
+  releaseSync(sessionId: string, reason: HoldReason): void {
     if (this.disposed) return;
     this.clearHoldSync(sessionId, reason);
     // 落库后只安排异步投递，不等待耗时的引擎启动或投递完成
@@ -1181,7 +1183,7 @@ export class SessionMailbox extends DeliveryLane implements Mailbox {
   }
 
   /** 只清掉一种暂扣记录，不安排投递 */
-  private clearHoldSync(sessionId: string, reason: HoldReason): void {
+  clearHoldSync(sessionId: string, reason: HoldReason): void {
     const remainingSessionHolds = new Set(this.sessionHolds.get(sessionId));
     remainingSessionHolds.delete(reason);
     let changed = false;
@@ -1203,6 +1205,20 @@ export class SessionMailbox extends DeliveryLane implements Mailbox {
     this.removeSessionHold(sessionId, reason);
 
     if (changed) this.onQueueChange?.(sessionId);
+  }
+
+  /** 运行层持有串行权和外层写事务，按捕获的 attempt 处置。补记后失配必须回滚整个事务。 */
+  settleAttempt(id: string, attempt: string, action: DeliveryChoice, adopt: () => void) {
+    if (this.disposed || this.isDelivering(attempt)) return false;
+    if (action === 'confirm') adopt();
+    const result = this.store.receipts.resolve(id, attempt, action);
+    if (!result && action === 'confirm') throw fault('CONFLICT', '未决投递状态已变更');
+    return result;
+  }
+
+  publishSettlement(id: string, keys: readonly string[]) {
+    for (const key of keys) this.clearItemError(id, key);
+    this.onQueueChange?.(id);
   }
 
   /**
@@ -1231,13 +1247,15 @@ export class SessionMailbox extends DeliveryLane implements Mailbox {
       return { ok: false, code: 409, error: '正在投递，请稍后' };
     }
 
+    // 有运行层的宿主必须由 Session 核对实例、补记中断轮，不能仅修改回执。
+    if (this.runtime) return await this.runtime.resolve(sessionId, messageId, choice)
+      ? { ok: true } : { ok: false, code: 409, error: '会话或未决投递状态已变更' };
     const resolved = this.store.receipts.resolve(sessionId, hit.attempt, choice);
     if (resolved === false) {
       return { ok: false, code: 409, error: '未决投递状态已变更，无法处理' };
     }
 
-    this.clearItemError(sessionId, messageId);
-    this.onQueueChange?.(sessionId);
+    this.publishSettlement(sessionId, blocked.filter(row => row.attempt === hit.attempt).map(row => row.item.messageId));
 
     // 落库后只安排异步投递，不等待投递完成
     this.wakeHead(sessionId);

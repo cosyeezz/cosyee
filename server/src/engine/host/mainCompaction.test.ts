@@ -138,6 +138,30 @@ it.each([['other', true], ['s', false]] as const)('其他归属或非 Claude 不
   expect(h.main.compactContext() ?? '').not.toContain(id);
 });
 
+it('换号转重启先加后解，交接仍阻止投递，最后解扣才交付一次', async () => {
+  const h = await open();
+  await h.main.loadSession!();
+  const lane = h.f.registry.mailbox;
+  h.main.setDraining(true, 'account');
+  h.main.send('保留原件', config, 'pending', 'later');
+  await expect.poll(() => h.main.queueItems()).toMatchObject([{ id: 'pending', held: 'switch' }]);
+  const seen: string[][] = [];
+  const refresh = lane.runtime!.refresh;
+  vi.spyOn(lane.runtime!, 'refresh').mockImplementation(id => {
+    seen.push([...lane.holdReasons(id)].sort());
+    refresh(id);
+  });
+  h.main.setDraining(true, 'restart');
+  expect(seen).toEqual([['restart', 'switch'], ['restart']]);
+  await h.main.holdForHandoff();
+  h.main.setDraining(false);
+  expect(lane.holdReasons(h.sessionId)).toEqual(['handoff']);
+  expect(h.asked()).toEqual([]);
+  h.main.clearHeldForRestart();
+  await expect.poll(h.asked).toEqual(['保留原件']);
+  expect(h.main.queueItems()).toEqual([]);
+});
+
 it('交接排空与原生压缩同时开始，不中断压缩中的回合', async () => {
   const h = await open();
   h.f.script([{ kind: 'gate', id: 'active' }]);

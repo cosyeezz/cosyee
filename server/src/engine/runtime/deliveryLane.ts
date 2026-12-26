@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto';
-import type { EngineQueueItem, SendResult } from '@cosyee/shared';
-import type { DeliveryClaim, DeliveryOrigin } from './deliveryReceipts.js';
+import type { CosyeeUserEvent, EngineQueueItem, QueueItem, QueueMode, SendResult, SessionConfig } from '@cosyee/shared';
+import type { DeliveryChoice, DeliveryClaim, DeliveryOrigin } from './deliveryReceipts.js';
 import type { Store } from './store.js';
 import { fault } from '../contract.js';
 
@@ -33,18 +33,34 @@ export abstract class DeliveryLane {
   abstract wakeHead(sessionId: string, recovery?: {
     port: EnginePort; batch: readonly EngineQueueItem[]; epoch: string;
   }): void | Promise<void>;
+  abstract accept(message: { sessionId: string; messageId: string; text: string; mode: QueueMode;
+    config?: SessionConfig; origin?: CosyeeUserEvent['origin']; source?: CosyeeUserEvent['source']; auto?: true
+  }): Promise<{ duplicate: boolean }>;
   abstract submit(id: string, item: EngineQueueItem, port: EnginePort, onlyTurn: boolean, retry?: string): Promise<SendResult>;
   abstract sendQueued(id: string, messageId: string, port: EnginePort): Promise<SendResult>;
-  abstract cancel(id: string, messageId: string): Promise<{ ok: boolean }>;
+  abstract cancel(id: string, messageId: string): Promise<{ ok: boolean; text?: string }>;
+  abstract sendNow(id: string, messageId: string): Promise<{ ok: boolean; error?: string }>;
+  abstract queue(id: string): QueueItem[];
+  abstract hasPending(id: string): boolean;
+  abstract resolve(id: string, messageId: string, choice: DeliveryChoice): Promise<{ ok: boolean }>;
+  abstract settleAttempt(id: string, attempt: string, action: DeliveryChoice, adopt: () => void): EngineQueueItem[] | false;
+  abstract publishSettlement(id: string, keys: readonly string[]): void;
+  abstract applyHoldSync(id: string, reason: 'compact' | 'restart' | 'switch' | 'handoff'): void;
+  abstract releaseSync(id: string, reason: 'compact' | 'restart' | 'switch' | 'handoff'): void;
   abstract resumeQueue(id: string, port: EnginePort, cold: boolean): Promise<void>;
   abstract invalidateRecovery(id: string): void;
   abstract hold(id: string, reason: 'compact' | 'restart' | 'switch' | 'handoff'): Promise<void>;
   abstract release(id: string, reason: 'compact' | 'restart' | 'switch' | 'handoff'): Promise<void>;
-  abstract finishCompact(id: string, restart: boolean): void;
+  abstract clearHoldSync(id: string, reason: 'compact'): void;
+  abstract finishCompact(id: string): void;
   abstract carryRecovery(id: string): () => void;
   abstract recoveryPermit(id: string, instance: () => unknown): (() => boolean) | undefined;
   abstract detach(id: string): void;
-  onProjection?: (id: string) => void;
+  abstract holdReasons(id: string): readonly string[];
+  runtime?: {
+    refresh(id: string): void;
+    resolve(id: string, key: string, choice: DeliveryChoice): Promise<boolean>;
+  };
   /** 在回退事务内调用，提交后再公布结果。 */
   abstract discardInputs(sessionId: string): () => void;
   abstract projection(sessionId: string, options?: {
@@ -94,6 +110,8 @@ export abstract class DeliveryLane {
           || this.systemHeads.get(sessionId) !== token) return;
       claim = this.store.receipts.reserve(sessionId, randomUUID(), [item, ...batch], 'prompt', {
         origin: options.origin, binding: options.binding,
+        checkQueue: () => options.origin.kind !== 'interrupted'
+          || !this.holdReasons(sessionId).some(r => r !== 'compact' && r !== 'restart'),
       });
       if (!claim) return;
       this.activeDeliveries.add(claim.attempt);

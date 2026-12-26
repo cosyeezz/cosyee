@@ -332,6 +332,30 @@ it('预留已提交但未调用驱动，重启原位阻断，双击放弃只处�
   } finally { await h.dispose(); }
 });
 
+it('宿主核对已收到：处置失配回滚补记的轮次、输入帧，重试只补一次且不发队尾', async () => {
+  const file = database();
+  const first = queued('first');
+  const before = await open(file, [first, ...tail()]);
+  const attempt = randomUUID();
+  try { expect(before.store.receipts.reserve('s', attempt, [first])).toBeTruthy(); }
+  finally { await before.dispose(); }
+  const h = await open(file);
+  try {
+    const resolve = () => h.s.registry.mailbox.resolve('s', 'first', 'confirm');
+    const write = vi.spyOn(h.store.receipts, 'resolve').mockReturnValueOnce(false);
+    await expect(resolve()).rejects.toMatchObject({ code: 'CONFLICT' });
+    expectNoStart(h);
+    expect(h.store.receipts.blocked('s')).toMatchObject([{ attempt }]);
+    expect(await resolve()).toEqual({ ok: true });
+    expect(write).toHaveBeenCalledTimes(2);
+    expect(h.store.hasInflight('s', attempt)).toBe(true);
+    expect(h.store.pending('s')).toEqual(tail());
+    expect(h.s.state().queue).toEqual(tail());
+    await nextTurn();
+    expect(h.prompts).toEqual([]);
+  } finally { await h.dispose(); }
+});
+
 it.each(['confirm', 'discard'] as const)('未决处置 %s：确认接收交给中断续跑，放弃后仍须原批次资格', async action => {
   const file = database();
   const first = queued('first');
@@ -824,6 +848,14 @@ it.each(['回合结束', '进程退出'])('限本轮插话和预留同事务，�
       if (end === '回合结束') h.emit({ kind: 'turn.end', data: { outcome: 'ok' } });
       else h.emit({ kind: 'exit', data: { reason: 'crashed' } });
     });
+    const lane = h.s.registry.mailbox;
+    await lane.hold('s', 'compact');
+    await expect(h.s.sendSteer(msg('ordinary'))).rejects.toMatchObject({ code: 'CONFLICT' });
+    await lane.hold('s', 'switch');
+    await expect(h.s.sendSteer({ ...msg('tidy'), source: 'system' })).rejects.toMatchObject({ code: 'CONFLICT' });
+    expect(h.store.pending('s')).toEqual([]);
+    await lane.release('s', 'switch');
+    await lane.release('s', 'compact');
     expect(await h.s.sendSteer(msg('only'))).toMatchObject({ state: 'steered' });
     expect(observed).toBe(true);
     await nextTurn();
