@@ -25,7 +25,7 @@
   
   **codex 主会话（已确认）**
   - `engine/codex/index.ts`：`CodexEngine` 121；`start` 309-321；`createProc` 323-339（`new CodexProc` 331，`baseEnv` 337，`onServerRequest` 336）；`boot` 353-408（`waitProxyReady` 354、`registerBridge` 360、`thread/start|resume` 387-395、`onNativeId` 405）。
-  - 共享协议/进程：`delegate/codexAppServer.ts:363-522`、`delegate/codexProtocol.ts`、`delegate/codexEvents.ts`、`delegate/usage/codexUsage.ts`；主引擎在 `createProc` 复用 `CodexProc`，但 `skipDelegateArgs`，不走委派池生命周期（`engine/codex/index.ts:323-339`）。
+  - 共享协议/进程：`delegate/codexAppServer.ts:363-522`、`engine/adapters/codex/protocol.ts`、`delegate/codexEvents.ts`、`delegate/usage/codexUsage.ts`；主引擎在 `createProc` 复用 `CodexProc`，但 `skipDelegateArgs`，不走委派池生命周期（`engine/codex/index.ts:323-339`）。
   - 事件/历史：`receive` 631-653、`emit` 570-595（`store.append` 593）、`store.user` 518；`TranscriptStore` 创建 213；标题 677。
   - 中断：`cancelTurn` 655-672（`turn/interrupt` 660）。
   - 审批/提问入口：`CodexProc` 的 `delegateRequest` 在 `codexAppServer.ts:600-640`；主引擎具体如何呈现服务端请求本次未展开（**未知**）。

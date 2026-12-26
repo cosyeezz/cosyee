@@ -13,7 +13,7 @@ import type { AccountDedupeResult, AccountLastTest, AccountLogin, AccountTestRes
 import { killTree, spawnSpec, watchProxyChild } from '../cli/process.js';
 import { type CodexInfo, resolveCodexInfo } from '../delegate/codex.js';
 import { type CodexAccountRef, type CodexAccountSource } from '../delegate/parse/codex.js';
-import { type CodexAccountInfo, N } from '../delegate/codexProtocol.js';
+import { type CodexAccountInfo, N } from '../engine/adapters/codex/protocol.js';
 import { JsonRpcConnection } from '../delegate/jsonRpc.js';
 import { recordCodexRateLimits } from '../ledger/collect/codex.js';
 import { codexAccountsRoot, codexDefaultAccountHome, pathKey } from '../paths.js';

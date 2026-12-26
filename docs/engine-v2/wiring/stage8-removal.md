@@ -106,7 +106,7 @@
 | `delegate/piBackend.ts` | `parsePiModels`、`fitPiLevel`、`PiAccountRef`、`PiAccountSource` | `accounts/{pi,reset-probe}.ts`、`translate/piRunner.ts` |
 | `delegate/agyAcp.ts` | `agyAcpFlavor`、`agyQuotaError`、`agyUpstreamError` | `accounts/agy.ts`、`translate/acpRunner.ts` |
 | `delegate/codebuddyAcp.ts`、`delegate/dshAcp.ts`、`delegate/kirocliAcp.ts` | 各家 flavor、`parseCodeBuddyModels`、`setCodeBuddyQuotaSink`、`setKiroCliAuth`、`KIROCLI_AGENT_ID` | `accounts/{codebuddy,dsh,reset-probe}.ts`、`translate/acpRunner.ts`、`server.ts` |
-| `delegate/codexProtocol.ts`、`delegate/codexEvents.ts`、`delegate/pi{,Rpc,Events,Levels}.ts`、`delegate/migrate/`、`delegate/*Cli.ts` | 整个文件 | 新适配器、账号、组件管理 |
+| `engine/adapters/codex/protocol.ts`、`delegate/codexEvents.ts`、`delegate/pi{,Rpc,Events,Levels}.ts`、`delegate/migrate/`、`delegate/*Cli.ts` | 整个文件 | 新适配器、账号、组件管理 |
 | `engine/kit/{catalog,toolNames,transcript,delegateContext,mcpBridge}.ts` | 整个文件 | `engine/host/`、`engine/tools/hosted.ts`、`context.ts`、`http.ts` |
 | `claude/notices.ts`、`claude/promptStore.ts` | `PLAN_APPROVED_NOTE`、`sanitizeQuestions` | `engine/shared/planReply.ts`（Codex、Pi、Agy 等的计划与提问回复）、`engine/adapters/claude/session.ts` |
 | `ledger/store.ts` | `requestFromRow`、`snapshotFromRow`、`RETENTION_MS` | `usageService/{migration,reader}.ts`、`engine/host/usageLedgerIndex.ts` |

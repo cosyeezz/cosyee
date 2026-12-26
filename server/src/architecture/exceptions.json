@@ -115,18 +115,6 @@
       "reason": "适配器直接读取账号模块，改由位置解析与凭据接口注入后清除"
     },
     {
-      "from": "server/src/engine/adapters/codex/common/rpc.ts",
-      "to": "server/src/delegate/codexProtocol.ts",
-      "kind": "value",
-      "reason": "适配器复用旧委派协议/工具，下沉到 engine/shared 或适配器内部后清除"
-    },
-    {
-      "from": "server/src/engine/adapters/codex/driver.ts",
-      "to": "server/src/delegate/codexProtocol.ts",
-      "kind": "value",
-      "reason": "适配器复用旧委派协议/工具，下沉到 engine/shared 或适配器内部后清除"
-    },
-    {
       "from": "server/src/engine/adapters/codex/index.ts",
       "to": "server/src/delegate/migrate/codex.ts",
       "kind": "value",
@@ -137,12 +125,6 @@
       "to": "server/src/paths.ts",
       "kind": "value",
       "reason": "依赖路径工具，抽离纯路径函数或由外层注入后清除"
-    },
-    {
-      "from": "server/src/engine/adapters/codex/pool.ts",
-      "to": "server/src/delegate/codexProtocol.ts",
-      "kind": "value",
-      "reason": "适配器复用旧委派协议/工具，下沉到 engine/shared 或适配器内部后清除"
     },
     {
       "from": "server/src/engine/adapters/dsh/host.ts",

@@ -18,7 +18,7 @@ paths:
   - server/src/engine/adapters/claude/session.ts
   - server/src/engine/adapters/codex/driver.ts
   - server/src/engine/adapters/codex/pool.ts
-  - server/src/delegate/codexProtocol.ts
+  - server/src/engine/adapters/codex/protocol.ts
   - server/src/engine/adapters/pi/driver.ts
   - server/src/accounts/pi-env.ts
   - server/src/delegate/record.ts
