@@ -29,7 +29,7 @@ paths:
 - Pi 只由门面经适配器调用 `beginAccountLogin`。助手问题由句柄回答，取消时终止助手并等进程退出；自定义接口通过 `extra.models` 传模型，重登失败恢复凭据、模型和能力目录。
 - DeepSeek 只由门面经适配器调用 `beginAccountLogin`。管理器负责回调端口、授权作废和凭据换入；浏览器授权完成不代表已写库。总超时、查重与最终状态归登录流程，余额刷新仍独立核验身份。
 
-- Codex 的 `startLogin` 与 `beginAccountLogin` 共用 `launchLogin` / `finishLogin`，登录占位一直保留到进程关闭。旧入口自行查重并立即提交；门面新增在标记目录验凭据，同位置重复直接拒绝，另一位置重复等用户决定。换位置仍核对已有身份；Codex 重登只在 `swapCredentials` 内换入临时凭据，同步提交失败恢复旧文件，提交后再刷新缓存和通知。
+- Codex 只由门面经适配器调用 `beginAccountLogin`，登录占位保留到进程关闭，重登还要等换入或回滚。默认目录取自管理器的 `accountFor('default')`，不回退到宿主用户目录。门面新增在标记目录验凭据，同位置重复直接拒绝，另一位置重复等用户决定。换位置仍核对已有身份；Codex 重登只在 `swapCredentials` 内换入临时凭据，同步提交失败恢复旧文件，提交后再刷新缓存和通知。
 
 - 七类重登由管理器返回 `canCompareIdentity`，门面优先使用原账号行的身份，缺失时用管理器从旧凭据等取得的 `previousIdentityHash`。Claude、Agy、Codex 网页登录无法确认新身份视为未完成；其余可比的登录在原身份已知时读不到新身份也拒绝；Kiro 读不到邮箱、新旧任一侧为密钥或 Pi 自定义接口时允许更换凭据并保留编号。只要新身份可读，就在写绑定和写库前排除自己、跨位置查重，冲突时拒绝并保留原凭据。换位置仍核对两端可读的身份，不套用重登豁免。
 - `setRoute(id, route, 'kiro', { login })` 可显式传 `method`、`extra.startUrl`、`extra.region` 或重新填写 `apiKey`。省略方式时沿用原账号方式；企业地址、地区只保存在账号私有配置中，缺失时提示补齐。目标不支持原方式时须显式改选，不回退到 Builder ID。Kiro 登记目录随 Claude 账号族使用 `accountsRoot()`（本机）或 `isolatedAccountsRoot('kirocli')`（虚拟机），不是 CLI 会话目录。

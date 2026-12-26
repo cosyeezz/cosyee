@@ -129,6 +129,7 @@ export function createManagerAdapterDeps(sources: ManagerSources): DefaultAdapte
     },
     codex: {
       ...delegate('codex', () => codex.switchTo('default')), fetchRawQuota: quota('codex'),
+      defaultAccountDir: () => codex.accountFor('default')!.dir!,
       beginLogin: ctx => codex.beginAccountLogin(ctx),
       inspectDir: (dir, place) => codex.inspectAccountDir(dir, place),
       reloginProblem: id => codex.reloginProblem(id),
