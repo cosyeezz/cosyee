@@ -29,7 +29,7 @@
 //   因此 usage_update 之后、下一次 usage_update 之前到达的 tool_call 归属到最近一个点（同 id 重发更新 tools）；
 //   若极少数情况下 tool_call 先于首次 usage_update 到达，则暂存到下一条 usage_update 补挂。
 // - id 规则：`agy:${sessionId}:${turnId}:${seq}`，turnId 每次 promptOnce 唯一，跨 delegate_send 续跑与重启不冲突。
-import { type CachePoint, contextWindowOf } from '@cosyee/shared';
+import { type CachePoint, resolveContextWindow } from '@cosyee/shared';
 
 type Obj = Record<string, unknown>;
 const isObj = (v: unknown): v is Obj => typeof v === 'object' && v !== null && !Array.isArray(v);
@@ -165,8 +165,12 @@ export class AgyUsageAdapter {
     if (model && !model.startsWith('<')) this.model = model;
   }
 
+  measuredWindow(): number | null {
+    return this.ctxWindow;
+  }
+
   window(): number | null {
-    return this.ctxWindow ?? contextWindowOf(this.model ?? undefined);
+    return resolveContextWindow({ measured: this.ctxWindow, model: this.model }).tokens;
   }
 
   /** 指定用量点对应的推理 token 数（已含在 output 中，账本展示用） */

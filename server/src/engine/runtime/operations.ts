@@ -121,6 +121,7 @@ export async function configure(s: Session, patch: ConfigureSession): Promise<Co
   }
   // 超强模式由宿主保存，冷启动走启动参数；没有回执也不要求重启。
   if (r.account.type === 'claude' && patch.ultracode !== undefined) changes.ultracode = patch.ultracode;
+  const prevModel = r.model;
   const applied = s.live && Object.keys(changes).length ? await s.live.configure(changes) : {};
   if (applied.ultracode) fields.ultracode = applied.ultracode;
   const prevSnapshot = {
@@ -193,6 +194,11 @@ export async function configure(s: Session, patch: ConfigureSession): Promise<Co
       }
     }
     throw error;
+  }
+  // 仅在无存活驱动（冷会话或 configure 期间驱动退出）或本次配置要求重启驱动时，由运行层清旧窗口；
+  // 存活驱动自行切模型时会由驱动发 context 事件，不在此覆盖。模型没存成就不清。
+  if (fields.model && !fields.model.error && r.model !== prevModel && (!s.live || fields.model.effective === 'next-start')) {
+    s.clearModelContext();
   }
   if (s.live && changes.resources && (!fields.tools?.error || !fields.skills?.error || !fields.mcp?.error)) {
     s.activeResources = mergeActiveResources(s.activeResources, changes.resources, fields);

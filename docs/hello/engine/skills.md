@@ -1,6 +1,7 @@
 ---
 paths:
   - server/src/capabilities/skills.ts
+  - server/src/capabilities/skillMode.ts
   - server/src/capabilities/files.ts
   - server/src/capabilities/frontmatter.ts
   - server/src/capabilities/catalog.ts
@@ -24,6 +25,7 @@ Cosyee 只从当前执行环境的 `~/.agents/skills/` 和 `<项目>/.agents/ski
 - `capabilities/skills.ts` 的 loadShared 校验技能目录及主文档。nativeSources 和宿主配置提供识别到的原生候选目录。SkillLibrary.scan 只比较原生和共享副本，返回来源、范围、文件规模、同步状态及相对路径差异。扫描不会导入、建模、运行脚本或注册原生技能。CLI 原生自载独立标明，遇到名称冲突时暂扣共享项。旧的纯名称读取入口不能任意挑选重名项。
 - 用户从管理页选择一项或多项。原生全局只能进入共享全局，项目只能进入对应项目。服务端重新计算来源、目标、快照和选择版本，逐项核对。相同跳过，来源消失保留副本。目标有本地修改、来源冲突或同名时先显示差异，须选保留或覆盖。原件不写回，不联动删除。
 - 整树比较包括脚本、引用、资源、目录和权限位。拒绝越界、链接、硬链接文件、危险名字、大小写冲突和同一目录。限深度 24、项目数 4096、单件 32 MiB、合计 128 MiB，主文档限 512 KiB。暂存在同范围 `.agents/.cosyee-sync/<随机编号>/new`，校验后替换，已有内容留在 previous。捕获到失败时尝试还原，未确认时重新比较。主动移除仅把共享副本移到同范围 `.agents/.cosyee-removed/`。
+- 技能模式唯一规则：`server/src/capabilities/skillMode.ts`（`resolveSkillMode` / `configuredSkillMode` / `activeOverlapBases`）统一维护内置默认开启/手动、未知内置关闭、共享默认手动、`agent-browser` 默认关、同名重叠强制关与不可用云端/自带技能关闭；`Manager.skillModes`、`engine/resources/applicationSkills.ts` 与 `capabilities/catalog.ts` 均调用此纯函数。
 - 内置与旧全局开关保留。外部技能默认仅手动。全局关阻止本范围放行。全局开单凭名称不能激活同名文件，旧页明确选择时附带当前会话和文档版本，跨项目、换号、重开或内容变化后须重新核对选择。旧开关值保留。能力管理另设当前范围覆盖。常驻或按需的选择与本次安装关联，同来源正常更新可保留，换来源、替换或重装须重新选择。禁用与手写关键词保留。目录识别依赖可信宿主状态和文件系统，勿在多处同时替换同一目标。
 - 全局开关的确认记录由 GlobalSkillChoices 按名称摘要、范围标识和安装标识保存。切回手动或关会撤销同名的全局确认，包括暂时关闭的项目。不会替用户清除各范围另设的覆盖。记录损坏时拒绝激活并保留原件。进程退出后，已打开的订阅只恢复静态策略。换号、关停或排空期间不恢复旧选择。无本项目文档或原生观测的裸名不能仅凭全局设置出现在侧栏。
 - 经允许加载时，Skill 交付处理文档头后的正文、技能名与执行环境根目录，支持 `${SKILL_DIR}` 与 `${CLAUDE_SKILL_DIR}`。不递归改写 Markdown。由模型决定按正文分支用原 Read 读取相对引用、用 Shell 运行脚本，遵循现有沙箱与审批。缺少能力时明示限制。没有 Skill(path) 和 SkillRead。

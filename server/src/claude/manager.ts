@@ -7,6 +7,17 @@ import { isDeepStrictEqual } from 'node:util';
 import { ApplicationPriority } from '../engine/host/applicationPriority.js';
 import { configuredSources, localHome } from '../capabilities/local.js';
 import type { CapabilityService } from '../capabilities/service.js';
+import {
+  activeOverlapBases,
+  BUILTIN_MANUAL_SKILLS,
+  configuredSkillMode,
+  isForcedOffSkill,
+  isUnusableSkill,
+  OFFICIAL_BROWSER_SKILL,
+  resolveSkillMode,
+  UNUSABLE_BUNDLED_SKILLS,
+  UNUSABLE_CLOUD_SKILL_NAMES,
+} from '../capabilities/skillMode.js';
 import type { ConfigureResult, EngineSessionInfo, SharedSkillSelection, SkillPolicyView } from '@cosyee/shared';
 import { handoffPrefKey, isUnfinishedDelegate, setupIssueOf, type HandoffProgress, type SetupIssue } from '@cosyee/shared';
 import { readSkillEffectiveFiles } from '../evolve/skillOpt.js';
@@ -103,7 +114,7 @@ import { IDLE_COMPACT_DEFAULT, sanitizeIdleCompact, type IdleCompactSettings } f
 import { type Announced, PLAN_APPROVED_NOTE } from './notices.js';
 import { createDecisionHost, type DecisionHost } from '../engine/host/decisions.js';
 import type { ToolResults } from '../toolResults/index.js';
-import { notesPrompt, renderNotes, type NoteFile } from '../notes/index.js';
+import { renderNotes, type NoteFile } from '../notes/index.js';
 import { DecisionStore } from './decisionStore.js';
 import { type PersistedPrompt, PromptStore, sanitizeQuestions, toPendingPrompt } from './promptStore.js';
 import { TranslationStore } from '../translate/store.js';
@@ -120,18 +131,14 @@ import type { ForkIntent } from '../engine/runtime/operations.js';
 import type { RecordData } from '../engine/runtime/store.js';
 import {
   type DrainReason,
-  reportPrompt,
   type RunnerStopInfo,
   type RunnerTimings,
   type TurnEndInfo,
   type RunnerInit,
 } from './runnerTypes.js';
 import type { PromptSegment } from '@cosyee/shared';
-import { guidanceTemplate } from '../delegate/texts.js';
-import { bridgePromptParts } from '../systemPrompt/runtime.js';
-import { assembleMainPrompt, enabledDelegateCoreAgents } from '../systemPrompt/assemble.js';
+import { composeMainPrompt } from '../systemPrompt/runtime.js';
 import type { CavemanLevel } from '../toolkit/caveman.js';
-import { readGlobalInjection } from '../hello/global.js';
 
 interface QuotaCompactRuntime {
   snapshot: QuotaCompactSnapshot;
@@ -574,26 +581,6 @@ export interface SkillStore {
 }
 
 /** MCP 服务器还在连接（pending）时，隔多久再采一次上下文、最多几次 */
-/** 官方的 agent-browser skill：内置 cosyee:browser 关掉时仍默认关掉（用户在面板里设过就按用户的） */
-const OFFICIAL_BROWSER_SKILL = 'agent-browser';
-/** 内置 2FA skill：默认设为仅手动触发（用户可在技能面板里改） */
-const BUILTIN_TWOFA_SKILL = 'cosyee:2fa';
-/** 默认手动的内置 skill：模型看不到，只能 /名字 调用（用户在面板里改过就以改过的为准） */
-export const BUILTIN_MANUAL_SKILLS = [BUILTIN_TWOFA_SKILL, 'cosyee:delegate-probe', 'cosyee:builtin-skill-creator', 'cosyee:engine-onboarding'] as const;
-/** 内置 skill 已整合的外部 skill 短名：内置开着时（非 off）同名外部 skill 强制关掉且隐藏；内置关掉后恢复显示和可操作 */
-const BUILTIN_OVERLAP_SKILLS: Record<string, readonly string[]> = {
-  'cosyee:offices': ['docx', 'pdf', 'pptx', 'xlsx', 'markitdown', 'mineru'],
-  'cosyee:toolkit': ['find-docs', 'context7', 'tailscale-direct', 'android-mirror'],
-  'cosyee:browser': ['agent-browser'],
-  'cosyee:ui-design': ['interaction-motion', 'impeccable', 'frontend-design'],
-  'cosyee:evolve': ['skill-creator'],
-};
-const CLOUD_SYNC_PREFIX = 'anthropic-skills:';
-/** 云端同步、在本应用 CLI 会话里用不了的 skill 短名（依赖 Claude 桌面版 / claude.ai 专属工具与连接器，且本应用不以 --chrome 启动）：不论内置开关一律强制 off + 隐藏 */
-const UNUSABLE_CLOUD_SKILLS = new Set(['built-in-browser', 'chrome-browser', 'computer-use', 'import-memory', 'docs', 'google-workspace', 'morning', 'setup-writing-style', 'artifact-emulator']);
-const UNUSABLE_CLOUD_SKILL_NAMES = [...UNUSABLE_CLOUD_SKILLS].map((n) => `${CLOUD_SYNC_PREFIX}${n}`);
-/** CLI 自带、在本应用一定用不了的 skill 裸名（claude-approvals 需要 GitHub 团队/企业版的 Approvals App）：磁盘没有同名自建 skill 时一律强制 off + 隐藏 */
-const UNUSABLE_BUNDLED_SKILLS = new Set(['claude-approvals']);
 /** skill 映射的稳定签名（键排序后序列化），用于判断是否需要补发 */
 const legacySkillMode = (v: SkillPolicyView): SkillMode =>
   v.mode === 'resident' ? 'on' : v.mode === 'disabled' ? 'off' : 'user-invocable-only';
@@ -3972,32 +3959,26 @@ export class Manager {
     const profile = this.profileOf(id);
     const runner = this.runners.get(id);
     const engine = runner?.engine ?? this.engineIdOf(id);
-    const disabledTools = this.denyForSession(id, profile, engine);
-    const disabledAgents = profile.disabledAgents;
-    const note = this.decisionStore
-      ? (disabledTools.includes('mcp__cosyee__record_decision') ? '' : notesPrompt(path.dirname(this.decisionStore.filePath(id))))
-      : undefined;
-    const report = reportPrompt(this.evolve?.enabled ?? true);
-    if (engine !== 'claude') {
-      const cwd = runner?.cwd ?? this.cwdOf.get(id);
-      return bridgePromptParts({
-        engine, cwd, disabledTools, disabledAgents, notesPrompt: note,
-        permissionMode: runner?.promptPermissionMode ?? (runner?.config ?? this.configs?.get(id))?.permissionMode,
-        pluginDir: this.pluginDir?.() ?? undefined, skillOverrides: this.skillModes(id, cwd ?? null),
-        peer: this.peerPromptOf(id), caveman: this.cavemanLevel?.() ?? null, report,
-      });
-    }
-    return assembleMainPrompt({
-      planMode: !disabledTools.includes('EnterPlanMode'),
-      intentTools: true, notesPrompt: note,
-      delegate: disabledTools.includes(DELEGATE_TOOL_NAME)
-        ? null
-        : { enabled: enabledDelegateCoreAgents(disabledAgents), template: guidanceTemplate() },
-      global: readGlobalInjection('main'),
-      caveman: this.cavemanLevel?.() ?? null,
+    const disable = this.denyForSession(id, profile, engine)
+      .map(canonicalCosyeeToolName)
+      .filter((n) => !isLockedTool(n, engine));
+    const cwd = runner?.cwd ?? this.cwdOf.get(id);
+    // 预览只反映会话当前配置与技能设置，不模拟 unattended 与请求级 policy。
+    return composeMainPrompt({
+      engine,
+      permissionMode: runner?.promptPermissionMode ?? (runner?.config ?? this.configs?.get(id))?.permissionMode,
+      toolsPolicy: { disable },
+      notesDir: id && this.decisionStore ? () => this.decisionStore!.notesDir(id, cwd) : undefined,
+      disabledAgents: profile.disabledAgents,
       peer: this.peerPromptOf(id),
-      report,
-    });
+      caveman: this.cavemanLevel?.() ?? null,
+      evolveEnabled: this.evolve?.enabled ?? true,
+      cwd,
+      configDir: this.sessionAccount(id)?.dir ?? undefined,
+      pluginDir: this.pluginDir?.() ?? undefined,
+      skillOverrides: this.skillModes(id, cwd ?? null),
+      capabilities: this.capabilities?.get(id),
+    }).segments;
   }
 
   private peerPromptOf(id: string): string {
@@ -4540,7 +4521,7 @@ export class Manager {
           const stored = this.skills?.get() ?? {};
           if (stored[name] === 'off') return false;
           if (isCosyeeSkill(name)) return true;
-          return !this.activeOverlapBases(stored).has(skillBase(name)) && !UNUSABLE_CLOUD_SKILL_NAMES.includes(name);
+          return !isUnusableSkill(name, true);
         }
         const canonical = canonicalCosyeeToolName(name);
         return !isHostBlockedTool(canonical, engine) && (isLockedTool(canonical, engine) ||
@@ -4934,28 +4915,50 @@ export class Manager {
   private skillModes(sessionId: string, cwd: string | null,
                      policies = this.skillPoliciesFor(sessionId, cwd)): Record<string, SkillMode> {
     const stored = this.skills?.get() ?? {};
+    const policyOverrides = policies
+      ? Object.fromEntries([...policies].map(([name, value]) => [name, legacySkillMode(value)]))
+      : undefined;
+    const sources = { policyOverrides, userOverrides: stored };
     const out: Record<string, SkillMode> = { ...stored };
-    // 内置 skill 默认开启（盖过用户 settings.json 里的设置）；在面板里改过就以改过的为准
-    for (const n of BUILTIN_SKILLS) if (!(n in stored)) out[n] = 'on';
+    // 内置 skill 由统一规则决定默认开启/手动；用户在面板里改过就以改过的为准
+    for (const n of BUILTIN_SKILLS) {
+      out[n] = resolveSkillMode({ name: n, origin: 'builtin', ...sources });
+    }
     if (!this.skills) return out;
-    const disk = this.scanDiskSkills(sessionId, cwd) ?? [];
-    if (!(OFFICIAL_BROWSER_SKILL in stored)) {
-      // Preserve the default deny rule for names reported by the CLI without reading their directories.
-      for (const name of [...disk.map(d=>d.name), ...this.initSkillNames(sessionId, cwd)]) {
-        if (skillBase(name) === OFFICIAL_BROWSER_SKILL && !Object.hasOwn(stored,name)) out[name] = 'off';
+    if (this.pluginDir) {
+      for (const n of BUILTIN_MANUAL_SKILLS) {
+        out[n] = resolveSkillMode({ name: n, origin: 'builtin', ...sources });
       }
     }
-    if (this.pluginDir) {
-      for (const n of BUILTIN_MANUAL_SKILLS) if (!(n in stored)) out[n] = 'user-invocable-only';
-    }
+    const disk = this.scanDiskSkills(sessionId, cwd) ?? [];
+    const diskNames = new Set(disk.map((d) => d.name));
+    const initNames = this.initSkillNames(sessionId, cwd);
+    // 先把会话策略并入覆盖来源，再算一次重叠隐藏集合，后续逐项判定共用同一份结果。
+    const overlapHidden = activeOverlapBases(sources);
     // 未设置的共享技能始终仅手动，不能因已扫描过而自动提权。
     const unbound = !policies && !!this.capabilities;
     for (const { name } of disk) {
-      if (!Object.hasOwn(out, name) || (unbound && out[name] === 'on')) out[name] = 'user-invocable-only';
+      if (isCosyeeSkill(name)) continue;
+      const mode = resolveSkillMode({ name, origin: 'shared', ...sources, overlapHidden, onDisk: true });
+      out[name] = unbound && mode === 'on' ? 'user-invocable-only' : mode;
+    }
+    // 仅对 init 里未显式设置的官方 agent-browser 补写默认 off，不把短名设置复制到带命名空间的外部键。
+    if (!(OFFICIAL_BROWSER_SKILL in stored)) {
+      for (const name of initNames) {
+        if (skillBase(name) === OFFICIAL_BROWSER_SKILL && !Object.hasOwn(stored, name) && !Object.hasOwn(out, name)) {
+          out[name] = 'off';
+        }
+      }
     }
     for (const n of this.newSkillNames(sessionId, cwd, stored, disk)) if (!(n in out)) out[n] = 'user-invocable-only';
-    if (policies) for (const [name, value] of policies) out[name] = legacySkillMode(value);
-    for (const n of this.forcedOffSkills(sessionId, cwd, out, disk)) out[n] = 'off';
+    if (policyOverrides) {
+      for (const [name, mode] of Object.entries(policyOverrides)) out[name] = mode;
+    }
+    for (const n of UNUSABLE_CLOUD_SKILL_NAMES) out[n] = 'off';
+    const candidates = new Set<string>([...diskNames, ...Object.keys(out), ...initNames]);
+    for (const name of candidates) {
+      if (isForcedOffSkill({ name, overlapHidden, onDisk: diskNames.has(name) })) out[name] = 'off';
+    }
     return out;
   }
 
@@ -5033,8 +5036,9 @@ export class Manager {
       if (old.tokens == null) rows.delete(old.name);
       else rows.set(old.name, { ...old, onDisk:false, removable:false });
     }
+    const overlap = scope.overlapHidden();
     for (const item of disk) {
-      if (this.managedHiddenReason(item.name, id, cwd)) continue;
+      if (this.managedHiddenReason(item.name, id, cwd, overlap)) continue;
       const previous = prior.get(item.name);
       const desc = item.description;
       rows.set(item.name, {
@@ -5052,44 +5056,6 @@ export class Manager {
     this.emit(id, { t: 'context', sessionId: id, usage: next });
   }
 
-  /** 当前开着（非 off）的内置 skill 所整合的外部 skill 短名集合 */
-  private activeOverlapBases(modes: Record<string, SkillMode>): Set<string> {
-    const overlap = new Set<string>();
-    for (const [builtin, subs] of Object.entries(BUILTIN_OVERLAP_SKILLS)) {
-      if (modes[builtin] !== 'off') for (const s of subs) overlap.add(s);
-    }
-    return overlap;
-  }
-
-  /**
-   * 必须强制关掉的外部 skill：
-   * 1) 云端同步但在本应用一定用不了的（anthropic-skills:<名> 及无真实磁盘 skill 对应的同名裸名遗留键）；
-   * 2) 当前开启的内置 skill 已整合的同类外部 skill（磁盘 / 云端同步 / 遗留设置 / init），内置关掉后恢复原样。
-   */
-  private forcedOffSkills(sessionId: string, cwd: string | null, modes: Record<string, SkillMode>, disk: DiskSkill[]): string[] {
-    const out = new Set<string>(UNUSABLE_CLOUD_SKILL_NAMES);
-    const diskNames = new Set(disk.map((d) => d.name));
-    for (const u of UNUSABLE_CLOUD_SKILLS) {
-      if (u in modes && !diskNames.has(u)) out.add(u);
-    }
-    const init = this.initSkillNames(sessionId, cwd);
-    for (const u of UNUSABLE_BUNDLED_SKILLS) {
-      if ((u in modes || init.includes(u)) && !diskNames.has(u)) out.add(u);
-    }
-    const overlap = this.activeOverlapBases(modes);
-    if (overlap.size) {
-      const names = [
-        ...diskNames,
-        ...Object.keys(modes),
-        ...(this.initSkills.get(sessionId) ?? (cwd ? this.initSkillsByCwd.get(cwd) : null) ?? []),
-      ];
-      for (const n of names) {
-        if (!isCosyeeSkill(n) && overlap.has(skillBase(n))) out.add(n);
-      }
-    }
-    return [...out];
-  }
-
   private hasDiskSkill(name: string, sessionId?: string | null, cwd?: string | null): boolean {
     if (sessionId !== undefined || cwd !== undefined) {
       return (this.scanDiskSkills(sessionId ?? '', cwd ?? null) ?? []).some((d) => d.name === name);
@@ -5102,18 +5068,21 @@ export class Manager {
   }
 
   /** 若该 skill 当前被服务端托管隐藏（不可用云端 skill 或被内置 skill 整合），返回拒绝原因；否则返回 null */
-  private managedHiddenReason(name: string, sessionId?: string | null, cwd?: string | null): string | null {
+  private managedHiddenReason(
+    name: string,
+    sessionId?: string | null,
+    cwd?: string | null,
+    overlap?: ReadonlySet<string>,
+  ): string | null {
     if (isCosyeeSkill(name)) return null;
-    if (name.startsWith(CLOUD_SYNC_PREFIX) && UNUSABLE_CLOUD_SKILLS.has(name.slice(CLOUD_SYNC_PREFIX.length))) {
+    if (isUnusableSkill(name, !name.includes(':') && this.hasDiskSkill(name, sessionId, cwd))) {
       return `skill「${name}」在当前应用不可用，不能操作`;
     }
-    if (!name.includes(':') && (UNUSABLE_CLOUD_SKILLS.has(name) || UNUSABLE_BUNDLED_SKILLS.has(name)) && !this.hasDiskSkill(name, sessionId, cwd)) {
-      return `skill「${name}」在当前应用不可用，不能操作`;
-    }
-    const stored = this.skills?.get() ?? {};
-    const modes: Record<string, SkillMode> = { ...stored };
-    for (const n of BUILTIN_SKILLS) if (!(n in stored)) modes[n] = 'on';
-    if (this.activeOverlapBases(modes).has(skillBase(name))) {
+    const scope = sessionId ? this.capabilities?.get(sessionId) : undefined;
+    const hidden = overlap ?? (scope && (!cwd || !path.relative(scope.binding.project, cwd))
+      ? scope.overlapHidden()
+      : activeOverlapBases({ userOverrides: this.skills?.get() ?? {} }));
+    if (hidden.has(skillBase(name))) {
       return `skill「${name}」已由内置 skill 整合接管，不能直接操作`;
     }
     return null;
@@ -5272,7 +5241,7 @@ export class Manager {
       diskSkills: disk,
       syncedSkills: synced,
       hidden: [...this.hiddenSkills(disk, r.cwd), ...UNUSABLE_CLOUD_SKILL_NAMES, ...bundledHidden],
-      hiddenBases: modes ? [...this.activeOverlapBases(modes)] : null,
+      hiddenBases: modes ? [...activeOverlapBases({ userOverrides: modes })] : null,
       newSkills,
       mcpStatus: mcp,
       disabledTools,
@@ -5467,11 +5436,11 @@ export class Manager {
     }
     const usage = this.getContext(sid);
     const names = usage?.skills ?? [...entries.keys()].map(name => ({ name, mode: 'on' }));
-    const overlap = this.activeOverlapBases(modes);
+    const overlap = activeOverlapBases({ userOverrides: modes });
     const catalog = names.flatMap(s => {
       const entry = entries.get(s.name);
-      const mode = modes[s.name] ?? modes[skillBase(s.name)] ?? s.mode;
-      return entry && mode === 'on' && (isCosyeeSkill(s.name) || !overlap.has(skillBase(s.name))) ? [entry] : [];
+      const mode = configuredSkillMode(s.name, { userOverrides: modes }) ?? s.mode;
+      return entry && mode === 'on' && !isForcedOffSkill({ name: s.name, overlapHidden: overlap, onDisk: true }) ? [entry] : [];
     });
     return session ? { source: 'session', sessionId: sid, catalog } : { source: 'default', catalog };
   }
@@ -5591,7 +5560,7 @@ export class Manager {
       diskSkills: disk,
       syncedSkills: synced,
       hidden: [...this.hiddenSkills(disk, cwd), ...UNUSABLE_CLOUD_SKILL_NAMES, ...bundledHidden],
-      hiddenBases: modes ? [...this.activeOverlapBases(modes)] : null,
+      hiddenBases: modes ? [...activeOverlapBases({ userOverrides: modes })] : null,
       newSkills,
       disabledTools,
       disabledAgents: hasAgents ? [...cur.profile.disabledAgents] : null,
@@ -5706,7 +5675,8 @@ export class Manager {
     const entries = Object.entries(modes);
     if (entries.length === 0) return;
     for (const [name] of entries) {
-      const reason = this.managedHiddenReason(name);
+      const inTargets = !!(selection && Object.hasOwn(selection.targets, name));
+      const reason = this.managedHiddenReason(name, inTargets ? selection.session : null);
       if (reason) throw new HttpError(400, reason);
     }
     let confirm: (()=>void) | undefined;

@@ -1,4 +1,4 @@
-import { appendHandoff, classifyBackgroundTask, HANDOFF_BLOCK, type ConfigField, type ConfigFieldResult, type EngineBackgroundTask,
+import { appendHandoff, classifyBackgroundTask, HANDOFF_BLOCK, preferContextWindow, resolveContextWindow, type ConfigField, type ConfigFieldResult, type ContextWindowResult, type EngineBackgroundTask,
   type EngineContextUsage, type EngineModel, type EngineReply, type EngineTurnEnd, type EngineUsage, type ReplyResult } from '@cosyee/shared';
 import { fault, notSent, toEngineError, type DriverCompactOptions, type DriverContext, type DriverEvent, type DriverMessage, type DriverPatch,
   type DriverSession, type DriverStart, type NativeSessionRef } from '../../contract.js';
@@ -31,6 +31,9 @@ export class ClaudeSession implements DriverSession {
   private initTools?: string[];
   private turn?: { id: string; interrupted: boolean; text?: string; limit?: Json; compacted?: boolean };
   private lastContext: EngineContextUsage | null = null;
+  private lastWindow: ContextWindowResult | null = null;
+  /** 上一次 CLI get_settings 报告的实际模型；用于和下一次报告比对，避免别名与全名误判为切换模型 */
+  private lastReportedModel?: string;
   /** 主代理正在流式输出的那次请求 */
   private streamed?: EngineUsage;
   private readonly cards = new Map<string, Json>();
@@ -57,6 +60,8 @@ export class ClaudeSession implements DriverSession {
   private compacting?: { trigger: 'manual' | 'auto'; operationId?: string };
   private rotating?: Promise<void>;
   private settingsRead = 0;
+  private modelGeneration = 0;
+  private reportedOverride?: string;
   private lastSkillOverrides?: Json;
   private planMode = false;
   private handoffNoted = false;
@@ -98,6 +103,12 @@ export class ClaudeSession implements DriverSession {
         },
       });
       this.models = modelsFrom(init);
+      if (this.reportedOverride !== undefined) {
+        // 新进程按 spec.model 启动，上一进程自行切换的模型和它的窗口都作废；首次报告只作新基准。
+        this.reportedOverride = undefined;
+        this.lastReportedModel = undefined;
+        this.emitModelChangedContext();
+      }
       this.checkModel(this.spec.model, this.spec.effort);
       await this.restrictMcp();
       if (this.planMode) await this.plan(true);
@@ -157,15 +168,25 @@ export class ClaudeSession implements DriverSession {
 
   async context() {
     if (this.exited) return this.lastContext;
-    const raw = await this.cli.request('get_context_usage');
+    const cli = this.cli, gen = this.modelGeneration;
+    const raw = await cli.request('get_context_usage');
+    if (cli !== this.cli || gen !== this.modelGeneration || this.exited) return this.lastContext;
     this.lastContext = contextFrom(raw);
+    if (this.lastContext.windowTokens != null) {
+      this.lastWindow = preferContextWindow(this.lastWindow, { tokens: this.lastContext.windowTokens, source: 'measured' });
+    }
     return this.lastContext;
   }
 
   async rawContext(): Promise<Json | null> {
     if (this.exited) return null;
-    const raw = await this.cli.request('get_context_usage');
+    const cli = this.cli, gen = this.modelGeneration;
+    const raw = await cli.request('get_context_usage');
+    if (cli !== this.cli || gen !== this.modelGeneration || this.exited) return raw;
     this.lastContext = contextFrom(raw);
+    if (this.lastContext.windowTokens != null) {
+      this.lastWindow = preferContextWindow(this.lastWindow, { tokens: this.lastContext.windowTokens, source: 'measured' });
+    }
     return raw;
   }
 
@@ -303,7 +324,29 @@ export class ClaudeSession implements DriverSession {
     void this.cli.request('interrupt', {}, 5000).catch(() => {});
   }
 
-  private async refreshSettings() {
+  /** 查目录与推断时使用的模型名：CLI 自行切模型时优先用 CLI 报告的模型，避免回退到旧 spec.model 的目录，也不改写 spec.model。 */
+  private activeModel(fallback?: string) {
+    return this.reportedOverride ?? this.spec.model ?? fallback;
+  }
+
+  /** 确认实际模型变化时递增模型代际、清旧窗口，并按新模型目录/推断（无则未知）发一次 context 事件，不带旧 percent/compactAt */
+  private emitModelChangedContext() {
+    const prev = this.lastContext;
+    const model = this.activeModel();
+    this.modelGeneration++;
+    this.lastWindow = null;
+    const catalog = this.models.find(m => m.id === model)?.contextWindow;
+    const win = resolveContextWindow({ catalog, model });
+    this.lastWindow = win.tokens !== null ? win : null;
+    this.lastContext = contextFrom(
+      { totalTokens: prev?.usedTokens ?? null, maxTokens: win.tokens },
+      prev?.estimated ?? true,
+      win.source,
+    );
+    this.emit({ kind: 'context', data: this.lastContext });
+  }
+
+  private async refreshSettings(clearOnModelChange = true) {
     const cli = this.cli, read = ++this.settingsRead;
     const response = await cli.request('get_settings').catch(() => null);
     // 就绪时异步查询，不能让旧进程或较早请求覆盖切换后的状态。
@@ -313,6 +356,15 @@ export class ClaudeSession implements DriverSession {
     if (!a) {
       this.emit({ kind: 'notice', data: { level: 'warn', code: 'ULTRACODE', message: '无法确认超强模式的实际状态' } });
       return;
+    }
+    if (typeof a.model === 'string') {
+      // 首次收到只记录、不清；之后拿本次 CLI 报告与上次报告比，不同才清并发新模型 context（避免别名 vs 全名误清）。
+      // 不改写 this.spec.model，防止 CLI 报告不在 models 目录的模型名导致下一轮 prepare() 校验被拒。
+      if (clearOnModelChange && this.lastReportedModel !== undefined && a.model !== this.lastReportedModel) {
+        this.reportedOverride = a.model;
+        this.emitModelChangedContext();
+      }
+      this.lastReportedModel = a.model;
     }
     const data = {
       ...(typeof a.model === 'string' && { model: a.model }),
@@ -326,6 +378,8 @@ export class ClaudeSession implements DriverSession {
 
   async configure(patch: DriverPatch) {
     const fields: Partial<Record<ConfigField, ConfigFieldResult>> = {};
+    const prevModel = this.spec.model;
+    const prevReported = this.lastReportedModel;
     if (patch.resources) {
       const next = { ...this.spec, resources: patch.resources };
       const desired = policy(next);
@@ -375,8 +429,22 @@ export class ClaudeSession implements DriverSession {
       }
     }
     if (hasFlags || fields.model && !fields.model.error) {
-      const actual = await this.refreshSettings();
-      if (fields.model && !fields.model.error) fields.model.actual = this.spec.model = actual?.model ?? this.spec.model;
+      const actual = await this.refreshSettings(!(fields.model && !fields.model.error));
+      if (fields.model && !fields.model.error) {
+        const hadOverride = this.reportedOverride !== undefined;
+        this.reportedOverride = undefined;
+        const nextModel = actual?.model ?? this.spec.model;
+        fields.model.actual = this.spec.model = nextModel;
+        // 有过上次 CLI 报告且本次也拿到报告时，按两次实际报告比对（同一模型的别名/全名互换不清）；
+        // 首次改模型尚无上次报告时，按请求的模型与原 spec.model 比对；若之前被 CLI 自行改过则也视为变化。
+        const changed = prevReported !== undefined && actual?.model !== undefined
+          ? actual.model !== prevReported
+          : patch.model !== prevModel || hadOverride;
+        if (changed) {
+          if (actual?.model === undefined) this.lastReportedModel = undefined;
+          this.emitModelChangedContext();
+        }
+      }
       if ('effortLevel' in flags && !fields.effort) {
         this.spec.effort = actual?.effort ?? (rejected ? this.spec.effort : patch.effort);
         fields.effort = { effective: 'next-turn', actual: this.spec.effort ?? undefined };
@@ -797,9 +865,12 @@ export class ClaudeSession implements DriverSession {
     }
     if (msg.parent_tool_use_id || !this.turn) return;
     if (usage && usage.input != null) {
-      const window = this.models.find(m => m.id === (this.spec.model ?? usage.model))?.contextWindow;
+      const model = this.activeModel(usage.model);
+      const catalog = this.models.find(m => m.id === model)?.contextWindow;
+      const resolved = preferContextWindow(this.lastWindow, resolveContextWindow({ catalog, model }));
+      this.lastWindow = resolved;
       const totalTokens = usage.input + (usage.cacheRead ?? 0) + (usage.cacheWrite ?? 0) + (usage.output ?? 0);
-      this.lastContext = contextFrom({ totalTokens, maxTokens: window }, true);
+      this.lastContext = contextFrom({ totalTokens, maxTokens: resolved.tokens }, true, resolved.source);
       this.emit({ kind: 'context', data: this.lastContext });
     }
     const content = msg.message?.content;
@@ -857,7 +928,7 @@ export class ClaudeSession implements DriverSession {
       this.startCompaction('auto');
       if (this.turn) this.turn.compacted = true;
       const metadata = msg.compact_metadata ?? {};
-      this.lastContext = contextFrom({ totalTokens: metadata.post_tokens, maxTokens: this.lastContext?.windowTokens });
+      this.lastContext = contextFrom({ totalTokens: metadata.post_tokens, maxTokens: this.lastContext?.windowTokens }, false, this.lastWindow?.source);
       this.emit({ kind: 'context', data: this.lastContext });
       if (this.compacting?.trigger === 'auto') this.endCompaction();
       return;
@@ -903,10 +974,14 @@ export class ClaudeSession implements DriverSession {
       end.outcome = 'error';
       end.error = failure(msg, turn.limit);
     } else if (typeof msg.result === 'string' && !this.compacting) end.text = msg.result || turn.text;
-    const window = msg.modelUsage?.[this.spec.model ?? '']?.contextWindow;
-    if (window && this.lastContext) {
-      this.lastContext = contextFrom({ totalTokens: this.lastContext.usedTokens, maxTokens: window }, this.lastContext.estimated);
-      this.emit({ kind: 'context', data: this.lastContext });
+    const catalog = msg.modelUsage?.[this.activeModel() ?? '']?.contextWindow;
+    if (this.lastContext && typeof catalog === 'number' && Number.isFinite(catalog) && catalog > 0) {
+      const resolved = preferContextWindow(this.lastWindow, resolveContextWindow({ catalog }));
+      this.lastWindow = resolved;
+      if (resolved.tokens !== this.lastContext.windowTokens || resolved.source !== this.lastContext.windowSource) {
+        this.lastContext = contextFrom({ totalTokens: this.lastContext.usedTokens, maxTokens: resolved.tokens }, this.lastContext.estimated, resolved.source);
+        this.emit({ kind: 'context', data: this.lastContext });
+      }
     }
     // 等待型后台任务可能在 result 后继续输出，常驻任务允许后续自行开轮。
     const awaited = [...this.tasks.values()].some(t => t.awaited);

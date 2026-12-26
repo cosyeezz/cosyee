@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { noop, type MetricsSink } from '../../../shared/src/observability/v1/index.ts';
+import { noop, validId, type MetricsSink } from '../../../shared/src/observability/v1/index.ts';
 import type { Action } from './analysis.ts';
 import { isRange, type HistoryRequest } from './history.ts';
 
@@ -52,11 +52,22 @@ export async function openObservability(file?: string) {
 type SpanName = 'session.create' | 'session.switch' | 'delegate.queue' | 'delegate.execute' |
   'tool.execute' | 'skill.load' | 'context.compress' | 'usage.persist' | 'push.queue' | 'runtime.cancelAccepted';
 
-// 同一执行器的同一轮只认首次成功回执。失败不占名额，轮次不写入观测记录。
+// 观测记录只允许挂载无敏感信息的随机标识（不接受 sessionId，维持既有隐私边界）。
+export type SpanIds = { operationId?: string; turnId?: string };
+
+function pickIds(ids?: SpanIds): Record<string, string> | undefined {
+  if (!ids) return undefined;
+  const out: Record<string, string> = {};
+  if (ids.operationId !== undefined && validId(ids.operationId)) out.operationId = ids.operationId;
+  if (ids.turnId !== undefined && validId(ids.turnId)) out.turnId = ids.turnId;
+  return Object.keys(out).length ? out : undefined;
+}
+
+// 同一执行器的同一轮只认首次成功回执。失败不占名额；传入合法编号时随记录写入。
 let accepted: WeakMap<object, string | number> | undefined;
 export let cancelRequest: typeof beginCancel | undefined;
-function beginCancel() {
-  const end = beginSpan('runtime.cancelAccepted');
+function beginCancel(ids?: SpanIds) {
+  const end = beginSpan('runtime.cancelAccepted', ids);
   if (!end) return;
   return (owner: object, turn: string | number) => {
     if (accepted?.get(owner) === turn) return;
@@ -69,29 +80,33 @@ export function missingPrice() {
   if (observe !== noop) observe.tryRecord({ kind: 'event', name: 'usage.missingPrice', at: Date.now(), status: 'missing' });
 }
 
-export function beginSpan(name: SpanName) {
+export function beginSpan(name: SpanName, ids?: SpanIds) {
   if (observe === noop) return;
-  const sink = observe, start = performance.now();
+  const sink = observe, start = performance.now(), picked = pickIds(ids);
   return (status = 'ok') => {
-    sink.tryRecord({ kind: 'span', name, at: Date.now(), durationMs: performance.now() - start, status });
+    sink.tryRecord({ kind: 'span', name, at: Date.now(), durationMs: performance.now() - start, status, ...(picked && { ids: picked }) });
   };
 }
 
-// 每个 runner 只保留当前轮的时钟，不保留标识、消息或事件。
-export function turnObserver() {
+// 每个 runner 只在当前回合进行中持有时钟与回合编号，结束即清，不保留消息或事件。
+export function turnObserver(initialIds?: SpanIds) {
   if (observe === noop) return;
   const sink = observe;
   let start: number | undefined, output = false;
+  let currentIds: Record<string, string> | undefined;
+  let pendingIds = pickIds(initialIds);
   let native: ReturnType<typeof beginSpan>;
   return {
-    nativeStart() { native ??= beginSpan('context.compress'); },
+    nativeStart() { native ??= beginSpan('context.compress', currentIds); },
     nativeBoundary() { native?.(); native = undefined; },
     nativeReset() { native = undefined; },
-    start() {
+    start(ids?: SpanIds) {
       if (start !== undefined) return;
       start = performance.now();
       output = false;
-      sink.tryRecord({ kind: 'event', name: 'runtime.accept', at: Date.now(), status: 'accepted' });
+      currentIds = pickIds(ids) ?? pendingIds;
+      pendingIds = undefined;
+      sink.tryRecord({ kind: 'event', name: 'runtime.accept', at: Date.now(), status: 'accepted', ...(currentIds && { ids: currentIds }) });
     },
     event(event: unknown) {
       if (output || start === undefined) return;
@@ -99,14 +114,21 @@ export function turnObserver() {
       if (e?.parent_tool_use_id || !(e?.type === 'assistant' || (e?.type === 'stream_event' &&
         (e.event?.type === 'content_block_start' || e.event?.type === 'content_block_delta')))) return;
       output = true;
-      sink.tryRecord({ kind: 'metric', name: 'experience.firstOutput', at: Date.now(), value: performance.now() - start });
+      sink.tryRecord({ kind: 'metric', name: 'experience.firstOutput', at: Date.now(), value: performance.now() - start, ...(currentIds && { ids: currentIds }) });
     },
     end(info?: { ok: boolean; interrupted: boolean }) {
       native = undefined;
-      if (start === undefined) return;
+      if (start === undefined) {
+        currentIds = undefined;
+        pendingIds = undefined;
+        return;
+      }
       const status = info?.interrupted ? 'cancelled' : info?.ok ? 'ok' : 'error';
-      sink.tryRecord({ kind: 'event', name: 'runtime.terminated', at: Date.now(), status });
+      const ids = currentIds;
+      currentIds = undefined;
+      pendingIds = undefined;
       start = undefined;
+      sink.tryRecord({ kind: 'event', name: 'runtime.terminated', at: Date.now(), status, ...(ids && { ids }) });
     },
   };
 }

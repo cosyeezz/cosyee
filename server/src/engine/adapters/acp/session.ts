@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { mkdtemp, mkdir, rm } from 'node:fs/promises';
 import path from 'node:path';
 import type {
-  ConfigField, ConfigFieldResult, EngineContextUsage, EngineError, EngineModel, EngineReply, EngineUsage, QuotaWindow,
+  ConfigField, ConfigFieldResult, ContextWindowSource, EngineContextUsage, EngineError, EngineModel, EngineReply, EngineUsage, QuotaWindow,
 } from '@cosyee/shared';
 import {
   fault, type DriverAccount, type DriverContext, type DriverEvent, type DriverInventory, type DriverPatch,
@@ -55,7 +55,7 @@ export abstract class Session implements DriverSession {
   private removed = false;
   private returned = false;
   private exitSent = false;
-  private started = false;
+  protected started = false;
   private reported?: WeakSet<object>;
   readonly emit: Emit;
   private idle?: () => void;
@@ -201,9 +201,10 @@ export abstract class Session implements DriverSession {
       scope: this.compacting ? 'compaction' : 'main', at: Date.now(), model: this.model,
       input: null, output: null, cacheRead: null, cacheWrite: null, ...values } });
   }
-  protected contextUsage(used: number | null, window: number | null, estimated = false, percent?: number) {
+  protected contextUsage(used: number | null, window: number | null, estimated = false, percent?: number, windowSource?: ContextWindowSource) {
     this.usage = { usedTokens: used, windowTokens: window, estimated, asOf: Date.now(),
-      percent: percent ?? (window && used != null ? used * 100 / window : null) };
+      percent: percent ?? (window && used != null ? used * 100 / window : null),
+      ...(windowSource && windowSource !== 'unknown' && { windowSource }) };
     this.emit({ kind: 'context', data: this.usage });
   }
   async context() { return this.usage ?? null; }

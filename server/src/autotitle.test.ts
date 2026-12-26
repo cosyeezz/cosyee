@@ -203,6 +203,7 @@ describe('runAuxiliaryText 多候选标题生成', () => {
         systemPrompt: TITLE_SYSTEM_PROMPT,
         userMessage: '帮我把翻译和标题做成统一的辅助模型配置',
         validate: cleanSessionTitle,
+        onUsage: () => {},
       },
     );
     expect(out?.text).toBe('统一辅助模型重构');

@@ -113,7 +113,7 @@ describe.each(cases)('%s 文本工厂', (backend, label, oneShot, family, missin
     const ac = new AbortController();
     kit.plan(backend, 'target', () => { if (reason === '取消') queueMicrotask(() => ac.abort()); });
     await expect(runAuxiliaryText({ factory }, { route, userMessage: '问题', systemPrompt: '系统',
-      signal: ac.signal, timeoutMs: reason === '超时' ? 200 : 2000 })).rejects.toThrow('已取消');
+      signal: ac.signal, timeoutMs: reason === '超时' ? 200 : 2000, onUsage: () => {} })).rejects.toThrow('已取消');
     expect(ac.signal.aborted).toBe(reason === '取消');
     expect(kit.prompts.map(p => p.accountId)).toEqual(['target']);
   });

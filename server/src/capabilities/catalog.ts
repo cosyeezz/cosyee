@@ -1,7 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import {
-  BUILTIN_SKILLS, canonicalCosyeeToolName, isLockedTool, isMainEngineId,
+  canonicalCosyeeToolName, isLockedTool, isMainEngineId,
   type CapabilityDefinition, type CapabilityDriver, type CapabilityItem, type CapabilityLimit,
   type CapabilityMode, type CapabilityRoute, type EngineToolSnapshot, type SkillMode,
 } from '@cosyee/shared';
@@ -13,6 +13,7 @@ import { capabilityId, compatibilityMode, digest, type Binding, type AccessRule 
 import { loadShared, skillDocument, type SharedSkill, type SkillEnvironment } from './skills.js';
 import { requireSafe } from './files.js';
 import { modes } from './preferences.js';
+import { resolveSkillMode } from './skillMode.js';
 
 export interface Offered {
   name: string;
@@ -47,7 +48,6 @@ export type CatalogItem = { definition: Definition; rule: AccessRule; item: Capa
 const unsupported: CapabilityDriver = {
   enumerate: false, register: false, withdraw: false, activate: false, nativeLoading: false, visibility: false,
 };
-const builtinManual = new Set(['cosyee:2fa','cosyee:delegate-probe','cosyee:builtin-skill-creator','cosyee:engine-onboarding']);
 const categoryRules: Array<[RegExp, string]> = [
   [/^cosyee:hello$/i, '项目知识'], [/^cosyee:sketch$/i, '绘图'],
   [/邮件|信箱|mail/i, '邮件'], [/表格|excel|office|文档|pdf|合同|幻灯/i, '办公文档'],
@@ -127,17 +127,25 @@ function builtin(dir: string, name: string) {
   builtinCache.set(key, {mtimeNs: stat.mtimeNs, ctimeNs: stat.ctimeNs, size: stat.size, ino: stat.ino, value});
   return value;
 }
+const NO_OVERLAP: ReadonlySet<string> = new Set();
+
 function skill(scope: Binding, row: SharedSkill | {name: string; version: string; description: string; dir: string},
-               override?: SkillMode): Definition {
+               existing: Readonly<Record<string, SkillMode>>): Definition {
   const {name, description, version, dir} = row;
   const kind = 'skill';
   const range = 'range' in row ? row.range : 'builtin';
   const origin = range === 'builtin' ? 'builtin' : 'shared';
   const provider = origin === 'builtin' ? 'cosyee' : 'agents';
   const id = capabilityId(scope, {name, kind, range, origin, provider});
-  const fallback = origin === 'shared' && name === 'agent-browser' ? 'disabled'
-    : origin === 'shared' || builtinManual.has(name) ? 'manual'
-    : BUILTIN_SKILLS.includes(name) ? 'resident' : 'disabled';
+  // 目录层保留技能自身的全局/用户默认模式，不把内置重叠隐藏固化进 defaultMode；
+  // 重叠隐藏由 CapabilitySession 按本会话实际生效的内置技能动态计算。
+  const mode = resolveSkillMode({
+    name,
+    origin,
+    userOverrides: existing,
+    overlapHidden: NO_OVERLAP,
+    onDisk: true,
+  });
   const document = () => {
     if ('range' in row) return skillDocument(row, dir);
     const latest = builtin(dir, name);
@@ -146,7 +154,7 @@ function skill(scope: Binding, row: SharedSkill | {name: string; version: string
   };
   return {id, name, description, kind, range, origin, provider, version, permission: 'read',
     route: 'document', supported: scope.engine === 'claude' ? ['resident','manual','disabled'] : [...modes],
-    defaultMode: compatibilityMode(override, fallback),
+    defaultMode: compatibilityMode(mode),
     ...('range' in row && {installation:row.installation}),
     category: category(name, description), document};
 }
@@ -158,11 +166,11 @@ export function skills(scope: Binding, env: SkillEnvironment, plugin: string | u
       if (only && !only.has(row.name.normalize('NFC').toLowerCase())) continue;
       try {
         const {version, description} = builtin(row.dir, row.name);
-        result.push(skill(scope, {...row, version, description}, existing[row.name]));
+        result.push(skill(scope, {...row, version, description}, existing));
       } catch { /* missing generated asset */ }
     }
   }
-  for (const row of loadShared(env,only)) result.push(skill(scope, row, Object.hasOwn(existing,row.name) ? existing[row.name] : undefined));
+  for (const row of loadShared(env,only)) result.push(skill(scope, row, existing));
   const byName = new Map<string, Definition[]>();
   for (const d of result) {
     const key = d.name.normalize('NFC').toLowerCase();

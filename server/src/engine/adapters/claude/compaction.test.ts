@@ -4,7 +4,7 @@ import type { DriverEvent } from '../../contract.js';
 import { createClaudeDriver } from './driver.js';
 import { FakeClaude } from './fake.js';
 
-async function setup() {
+async function setup(model?: string) {
   const dir = await tempDir('cosyee-compact-claude-');
   const cli = new FakeClaude(dir.path);
   const events: DriverEvent[] = [];
@@ -19,7 +19,7 @@ async function setup() {
   });
   const sessionId = crypto.randomUUID();
   const session = await driver.start({
-    sessionId, native: { kind: 'claude', id: sessionId }, cwd: dir.path, kind: 'chat', ephemeral: false, unattended: false,
+    sessionId, native: { kind: 'claude', id: sessionId }, cwd: dir.path, model, kind: 'chat', ephemeral: false, unattended: false,
     account: { accountId: 'a', home: dir.path, env: {} }, systemPrompt: '',
     resources: { revision: '1', tools: {}, mcp: [], skills: [], cosyeeTools: [] },
   }, e => events.push(e));
@@ -89,4 +89,49 @@ it('Claude 已有边界后崩溃也只发一次带标记的失败，先收轮再
   await vi.waitFor(() => expect(events.at(-1)?.kind).toBe('exit'), { interval: 5 });
   expect(events.slice(-3).map(e => e.kind)).toEqual(['compaction', 'turn.end', 'exit']);
   expect(compactions().map(e => [e.operationId, e.data.phase])).toEqual([['crashed', 'running'], ['crashed', 'failed']]);
+});
+
+it('Claude 自行换过模型后轮换进程，新进程按启动模型取窗口，不沿用旧进程的模型', async () => {
+  const { session, cli, events, ended } = await setup('opus');
+  const contexts = () => events.flatMap(e => e.kind === 'context' ? [e.data] : []);
+  const live = session as unknown as { refreshSettings(): Promise<unknown> };
+  await live.refreshSettings();
+  cli.answers.get_settings = { applied: { model: 'sonnet' } };
+  await live.refreshSettings();
+  expect(contexts().at(-1)).toMatchObject({ windowTokens: 200_000, windowSource: 'catalog' });
+
+  // 新进程的设置回包一直不到，窗口仍要按启动参数里的模型取。
+  cli.silent.add('get_settings');
+  const before = contexts().length;
+  await session.compact!({ operationId: 'rotate' });
+  await ended(1);
+  expect(cli.processes).toHaveLength(3);
+  for (const proc of cli.processes.slice(1)) expect(proc.args[proc.args.indexOf('--model') + 1]).toBe('opus');
+  cli.scripts.push([{ kind: 'text', text: '好' }]);
+  await session.prompt({ turnId: 't', messages: [{ messageId: crypto.randomUUID(), source: 'user', content: [{ type: 'text', text: '继续' }] }] });
+  await ended(2);
+  const after = contexts().slice(before);
+  expect(after.length).toBeGreaterThan(1);
+  expect(after.every(c => c.windowTokens === 1_000_000)).toBe(true);
+  expect(after.at(-1)).toMatchObject({ usedTokens: 25, windowSource: 'catalog' });
+});
+
+it('轮换后新进程首次报告的模型全名只作基准，中途不发错误窗口', async () => {
+  const { session, cli, events, ended } = await setup('opus');
+  const contexts = () => events.flatMap(e => e.kind === 'context' ? [e.data] : []);
+  const live = session as unknown as { refreshSettings(): Promise<unknown> };
+  cli.answers.get_settings = { applied: { model: 'claude-opus-full' } };
+  await live.refreshSettings();
+  cli.answers.get_settings = { applied: { model: 'sonnet' } };
+  await live.refreshSettings();
+  expect(contexts().at(-1)).toMatchObject({ windowTokens: 200_000, windowSource: 'catalog' });
+
+  cli.answers.get_settings = { applied: { model: 'claude-opus-full' } };
+  const before = contexts().length;
+  await session.compact!({ operationId: 'rotate' });
+  await ended(1);
+  await live.refreshSettings();
+  const after = contexts().slice(before);
+  expect(after.length).toBeGreaterThan(0);
+  expect(after.map(c => c.windowTokens)).toEqual(after.map(() => 1_000_000));
 });

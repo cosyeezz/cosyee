@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import {
   applyEngineEvent, AUTO_CONTINUE_TEXT, canonicalCosyeeToolName, createEngineSessionState, type CompressionProgress, type ConfigureResult,
-  type ConfigureSession, type Effort, type EngineError, type EngineEvent, type EngineMessage, type EngineQueueItem,
+  type ConfigureSession, type ContextWindowSource, type Effort, type EngineContextUsage, type EngineError, type EngineEvent, type EngineMessage, type EngineQueueItem,
   type EngineSessionInfo, type PermissionMode, type PromptReply, type QueueItem,
   type MainEngineId, type RunStatus, type SessionConfig,
 } from '@cosyee/shared';
@@ -21,6 +21,29 @@ import type { DeliveryChoice } from '../runtime/deliveryReceipts.js';
 import { isAcpEngine, mainCaps, type MainEngine } from '../types.js';
 import { createSessionEvolveMonitor, type MainEvolveMonitor } from './evolveMonitor.js';
 import { CodexProjection } from './projection.js';
+
+/**
+ * 哪些窗口来源允许触发宿主提醒（onContext）与自动压缩：
+ * - 基线里 Agy 原本就会按模型名推断窗口并触发；
+ * - 基线里 Codex 只认自己上报的实测窗口，目录和推断窗口只用于展示，不触发；
+ * - Claude、Pi、CodeBuddy、dsh、Kiro 基线就允许实测与目录窗口触发，推断窗口只用于展示。
+ * 块 11 会把这份声明挪进各适配器。
+ */
+const TRIGGER_WINDOW_SOURCES: Record<MainEngineId, ReadonlySet<ContextWindowSource>> = {
+  agy: new Set<ContextWindowSource>(['measured', 'catalog', 'inferred']),
+  codex: new Set<ContextWindowSource>(['measured']),
+  claude: new Set<ContextWindowSource>(['measured', 'catalog']),
+  pi: new Set<ContextWindowSource>(['measured', 'catalog']),
+  codebuddy: new Set<ContextWindowSource>(['measured', 'catalog']),
+  dsh: new Set<ContextWindowSource>(['measured', 'catalog']),
+  kirocli: new Set<ContextWindowSource>(['measured', 'catalog']),
+};
+
+function triggersHostContext(engine: MainEngineId, context: EngineContextUsage): boolean {
+  if (context.usedTokens === null) return true;
+  if (!context.windowSource) return true;
+  return TRIGGER_WINDOW_SOURCES[engine].has(context.windowSource);
+}
 
 type Json = Record<string, unknown>;
 function signal() {
@@ -580,10 +603,12 @@ export function createV2MainEngine(options: V2MainOptions): V2MainEngine {
       if (!tasks.length && prior.background.length) hooks.onTasksEmpty?.();
     }
     if (state.context && state.context !== prior.context) {
-      options.onContext?.(state.context);
-      const { usedTokens, windowTokens } = state.context;
-      if (ran && usedTokens !== null && windowTokens) {
-        compaction.usage(usedTokens, windowTokens, state.context.compactAt);
+      if (triggersHostContext(engine, state.context)) {
+        options.onContext?.(state.context);
+        const { usedTokens, windowTokens } = state.context;
+        if (ran && usedTokens !== null && windowTokens) {
+          compaction.usage(usedTokens, windowTokens, state.context.compactAt);
+        }
       }
     }
     if (state.compaction && state.compaction !== prior.compaction) {

@@ -4,7 +4,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { describe, expect, it } from 'vitest';
 import { BUILTIN_SKILLS } from '@cosyee/shared';
-import { BUILTIN_MANUAL_SKILLS } from './claude/manager.js';
+import { BUILTIN_MANUAL_SKILLS } from './capabilities/skillMode.js';
 import { EVOLVE_SKILL_DIRS } from './evolve/skill.js';
 import { SKILL_DIR_BY_NAME } from './evolve/targets.js';
 import { ASSET_DIRS } from './evolve/userAssets.js';

@@ -152,7 +152,7 @@ import { setDelegatePluginDir } from './delegate/jobs.js';
 import { TAILSCALE_MODE, connectionAllowed, isLoopbackAddr, listenAddress, originAllowed, requestAuthorized } from './security.js';
 import { Sessions } from './sessions.js';
 import { createEngineTextFactory } from './translate/engineText.js';
-import { runAuxiliaryText } from './translate/auxiliaryText.js';
+import { createAuxiliaryUsageRecorder, runAuxiliaryText } from './translate/auxiliaryText.js';
 import { cleanSessionTitle, TITLE_SYSTEM_PROMPT } from './claude/autotitle.js';
 import { TranslateEngine } from './translate/engine.js';
 import { fallbackKind, TranslateService, type TranslateServiceOptions } from './translate/service.js';
@@ -1250,25 +1250,12 @@ async function assembleServer(
             images,
             timeoutMs,
             validate: cleanSessionTitle,
-            onUsage: ({ step, point, meta }) => {
-              try {
-                if (!point.id) return;
-                const account = meta.account || 'default';
-                const accountKind = meta.accountKind ?? textAccountKind(meta.backend, account) ?? fallbackKind(meta.backend);
-                emitLedgerRequest(cachePointToRequest(point, {
-                  backend: meta.backend,
-                  id: `title:${sessionId}:${point.id}`,
-                  at: point.at ?? Date.now(),
-                  account,
-                  accountKind,
-                  session: sessionId,
-                  layer: 'internal',
-                  agent: 'title',
-                  toolUseId: null,
-                  effort: step.effort ?? null,
-                }));
-              } catch { /* 用量只为记账 */ }
-            },
+            onUsage: createAuxiliaryUsageRecorder({
+              idPrefix: `title:${sessionId}`,
+              agent: 'title',
+              session: sessionId,
+              resolveAccountKind: (backend, account) => textAccountKind(backend, account) ?? fallbackKind(backend),
+            }),
           },
         );
         return out.text;
@@ -2554,7 +2541,18 @@ async function assembleServer(
       });
       const out = await runAuxiliaryText(
         { factory: titleTextFactory, quota: delegateQuota },
-        { route, systemPrompt, userMessage, timeoutMs: 20_000 },
+        {
+          route,
+          systemPrompt,
+          userMessage,
+          timeoutMs: 20_000,
+          onUsage: createAuxiliaryUsageRecorder({
+            idPrefix: `keep-login-rule:${ctx.siteId}`,
+            agent: 'keep-login-rule',
+            session: null,
+            resolveAccountKind: (backend, account) => textAccountKind(backend, account) ?? fallbackKind(backend),
+          }),
+        },
       );
       const raw = out.text.trim().replace(/^```(?:json)?\s*/i, '').replace(/\s*```$/, '');
       const parsed = JSON.parse(raw) as { summary?: unknown; rule?: unknown };

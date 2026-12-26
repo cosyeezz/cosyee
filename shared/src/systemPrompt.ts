@@ -84,7 +84,7 @@ export interface PreviewSegment extends PromptSegment {
 export interface PreviewTool {
   name: string;
   description: string;
-  target: string;
+  target?: string;
   condition?: string;
 }
 export interface MainPromptPreview {

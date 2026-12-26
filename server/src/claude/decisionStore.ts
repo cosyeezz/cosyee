@@ -81,6 +81,11 @@ export class DecisionStore {
     return this.notes.filePath(sessionId);
   }
 
+  /** 只读解析会话纪要目录（不创建任何目录或文件） */
+  notesDir(sessionId: string, cwd?: string): string {
+    return this.notes.resolveDir(sessionId, cwd);
+  }
+
   legacyJsonPath(sessionId: string): string {
     return this.notes.legacyPath(sessionId, 'json');
   }
