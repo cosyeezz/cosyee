@@ -1,5 +1,5 @@
 import path from 'node:path';
-import type { EngineModel, QuotaWindow } from '@cosyee/shared';
+import { preferContextWindow, resolveContextWindow, type ContextWindowResult, type EngineModel, type QuotaWindow } from '@cosyee/shared';
 import { fault, notSent, toEngineError, type DriverAccount, type DriverCompactOptions, type DriverContext, type DriverMessage,
   type DriverStart, type EngineDriver, type EngineProcessInfo } from '../../contract.js';
 import { locate, rpcError, Slots, type Cli, type Json, type Rpc } from '../codex/common/rpc.js';
@@ -30,7 +30,7 @@ export interface AgyOptions {
   autoCompactThreshold?: number | string;
 }
 
-class AgySession extends Session {
+export class AgySession extends Session {
   rpc?: Rpc;
   private live?: Rpc;
   private unregister?: () => Promise<void>;
@@ -47,6 +47,7 @@ class AgySession extends Session {
   private retries = 0;
   private retry?: NodeJS.Timeout;
   private completed = new Set<string>();
+  private lastWindow: ContextWindowResult | null = null;
   private meter!: AgyUsageAdapter;
   private usageTotals: Json = {};
   private usageStates = new Map<string, { turnId: string; meter: AgyUsageAdapter; totals: Json; scope: 'main' | 'compaction' }>();
@@ -348,7 +349,17 @@ class AgySession extends Session {
         this.emit({ kind: 'notice', data: { level: 'warn', message: '模型不可用，保留 CLI 当前模型' } });
       }
     }
-    this.model = split(this.current).base;
+    const nextModel = split(this.current).base;
+    const modelChanged = nextModel !== this.model;
+    this.model = nextModel;
+    if (modelChanged) {
+      this.lastWindow = null;
+      this.compactAt = undefined;
+      if (!force) {
+        const win = this.resolveWindow(null);
+        this.contextUpdate(this.contextValue?.usedTokens ?? null, win.tokens, win.source);
+      }
+    }
     this.effort = split(this.current).effort;
     if (level && !this.effort && this.model === base) {
       await this.call('set_config_option', { configId: 'thought_level', value: level });
@@ -586,6 +597,7 @@ class AgySession extends Session {
         this.failed = undefined;
         this.cancelled = false;
         this.answerText = '';
+        this.lastWindow = null;
         this.contextUpdate(null, null);
         this.finish(this.reason || 'end_turn');
         this.spontaneous = false;
@@ -697,7 +709,10 @@ class AgySession extends Session {
         const state = this.usageStates.get(this.lastUsageId);
         if (state) {
           this.points(u, state);
-          if (!this.drop) this.contextUpdate(u.used || this.contextValue?.usedTokens || null, u.size || state.meter.window());
+          if (!this.drop) {
+            const win = this.resolveWindow(u.size || state.meter.measuredWindow());
+            this.contextUpdate(u.used || this.contextValue?.usedTokens || null, win.tokens, win.source);
+          }
         }
       }
       return;
@@ -719,7 +734,10 @@ class AgySession extends Session {
         this.sideEffect = true;
         if (text) this.frame({ type: 'thinkingDelta', text });
         break;
-      case 'usage_update': if (!this.drop) this.contextUpdate(u.used || this.contextValue?.usedTokens || null, u.size || this.meter.window()); break;
+      case 'usage_update': if (!this.drop) {
+        const win = this.resolveWindow(u.size || this.meter.measuredWindow());
+        this.contextUpdate(u.used || this.contextValue?.usedTokens || null, win.tokens, win.source);
+      } break;
       case 'tool_call':
       case 'tool_call_update': {
         const id = u.toolCallId;
@@ -787,13 +805,20 @@ class AgySession extends Session {
     this.emit({ kind: 'compaction', data: { phase: 'done', trigger: 'auto', beforeTokens, afterTokens } });
   }
 
+  private resolveWindow(measured: number | null | undefined): ContextWindowResult {
+    const next = resolveContextWindow({ measured, model: this.model });
+    this.lastWindow = preferContextWindow(this.lastWindow, next);
+    return this.lastWindow;
+  }
+
   /** 回合结束时没有等到下一次请求：最后一次就是压缩后的请求 */
   private confirmDrop() {
     if (!this.drop) return;
     const { before, used, size } = this.drop;
     this.drop = undefined;
     this.compacted(before, used);
-    this.contextUpdate(used, size ?? this.contextValue?.windowTokens ?? null);
+    const win = this.resolveWindow(size);
+    this.contextUpdate(used, win.tokens, win.source);
   }
 
   /** ACP 没有后台回合结束通知：空闲时收到实质输出，按无用户帧的引擎自发回合收尾。 */

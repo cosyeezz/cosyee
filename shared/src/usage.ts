@@ -185,3 +185,56 @@ export function contextWindowOf(model: string | undefined, hint?: { m1?: boolean
 
   return null;
 }
+
+/** 上下文窗口来源：实测 > 目录/命令行 > 按模型名推断 > 未知 */
+export type ContextWindowSource = 'measured' | 'catalog' | 'inferred' | 'unknown';
+
+export interface ContextWindowResult {
+  tokens: number | null;
+  source: ContextWindowSource;
+}
+
+export interface ContextWindowInput {
+  /** 引擎实测窗口（如 get_context_usage.maxTokens、modelContextWindow、usage_update.size、Kiro 反推/已记住的实测值） */
+  measured?: number | null;
+  /** 模型目录或命令行给出的窗口（如 EngineModel.contextWindow、CLI modelUsage.contextWindow） */
+  catalog?: number | null;
+  /** 模型 id（用于 contextWindowOf 推断） */
+  model?: string | null;
+  /** contextWindowOf 提示（例如 1M 开关） */
+  hint?: { m1?: boolean };
+}
+
+function validContextWindow(v: unknown): number | null {
+  return typeof v === 'number' && Number.isFinite(v) && v > 0 ? v : null;
+}
+
+/**
+ * 统一上下文窗口解析，优先级：引擎实测 > 模型目录或命令行给出的值 > contextWindowOf(model)。
+ */
+export function resolveContextWindow(input: ContextWindowInput): ContextWindowResult {
+  const measured = validContextWindow(input.measured);
+  if (measured !== null) return { tokens: measured, source: 'measured' };
+  const catalog = validContextWindow(input.catalog);
+  if (catalog !== null) return { tokens: catalog, source: 'catalog' };
+  const inferred = contextWindowOf(input.model ?? undefined, input.hint);
+  if (inferred !== null) return { tokens: inferred, source: 'inferred' };
+  return { tokens: null, source: 'unknown' };
+}
+
+const WINDOW_SOURCE_RANK: Record<ContextWindowSource, number> = {
+  unknown: 0,
+  inferred: 1,
+  catalog: 2,
+  measured: 3,
+};
+
+/** 合并新旧上下文窗口：新结果优先级不低于已有结果时才覆盖，防止低优先级估算盖掉已有的实测/目录值 */
+export function preferContextWindow(
+  current: ContextWindowResult | null | undefined,
+  next: ContextWindowResult,
+): ContextWindowResult {
+  if (!current || current.tokens == null) return next;
+  if (next.tokens == null) return current;
+  return WINDOW_SOURCE_RANK[next.source] >= WINDOW_SOURCE_RANK[current.source] ? next : current;
+}

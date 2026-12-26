@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto';
-import type { AccountRef, ConfigField, ConfigureResult, ConfigureSession } from '@cosyee/shared';
-import { EngineFault, fault, type DriverPatch, type NativeSessionRef } from '../contract.js';
-import { accountKey, asFault, mergePolicy, resolveResources, supported } from './common.js';
+import type { AccountRef, ConfigField, ConfigureResult, ConfigureSession, DelegateTuningPolicy, ResourcePolicy } from '@cosyee/shared';
+import { EngineFault, fault, type DriverPatch, type NativeSessionRef, type ResolvedResources } from '../contract.js';
+import { accountKey, asFault, mergePolicy, normalizeTuning, resolveResources, supported, tuningEqual } from './common.js';
 import { migrateWithGate } from './gate.js';
 import type { Session } from './session.js';
 
@@ -18,6 +18,54 @@ async function switchAccount(s: Session, ref: AccountRef) {
       to: account.accountId, cwd: previous.cwd })) : undefined;
   await s.startSwitch(previous, { ...previous, account, native });
   s.egress(s.registry.placement.egress(account));
+}
+
+interface ResourceFlagPatch {
+  hasReadOnly: boolean;
+  readOnly: boolean | undefined;
+  hasTuning: boolean;
+  tuning: DelegateTuningPolicy | undefined;
+}
+
+function mergeActiveResources(
+  current: ResolvedResources | undefined,
+  next: ResolvedResources,
+  fields: ConfigureResult['fields'],
+): ResolvedResources {
+  if (!current) return next;
+  const toolsOk = !fields.tools?.error;
+  const skillsOk = !fields.skills?.error;
+  const mcpOk = !fields.mcp?.error;
+  return {
+    revision: toolsOk && skillsOk && mcpOk ? next.revision : current.revision,
+    tools: toolsOk ? next.tools : current.tools,
+    cosyeeTools: toolsOk ? next.cosyeeTools : current.cosyeeTools,
+    tuning: toolsOk ? next.tuning : current.tuning,
+    skills: skillsOk ? next.skills : current.skills,
+    disabledSkills: skillsOk ? next.disabledSkills : current.disabledSkills,
+    mcp: mcpOk ? next.mcp : current.mcp,
+  };
+}
+
+function applyResourceFlags(base: ResourcePolicy | undefined, flags: ResourceFlagPatch): ResourcePolicy {
+  const next: ResourcePolicy = { ...base };
+  if (flags.hasReadOnly) {
+    if (flags.readOnly === undefined) delete next.readOnly;
+    else next.readOnly = flags.readOnly;
+  }
+  if (flags.hasTuning) {
+    if (flags.tuning === undefined) delete next.tuning;
+    else next.tuning = structuredClone(flags.tuning);
+  }
+  return next;
+}
+
+async function revertLive(s: Session, patch: DriverPatch, what: string) {
+  if (!s.live) return;
+  const warn = (message: string) => s.registry.options?.log?.('warn', `配置保存失败后${what}失败: ${message}`);
+  try {
+    for (const field of Object.values(await s.live.configure(patch))) if (field?.error) warn(field.error.message);
+  } catch (e) { warn(asFault(e).message); }
 }
 
 export async function configure(s: Session, patch: ConfigureSession): Promise<ConfigureResult> {
@@ -59,16 +107,20 @@ export async function configure(s: Session, patch: ConfigureSession): Promise<Co
   }
   const keys = (['tools', 'skills', 'mcp'] as const).filter((key) => patch.resources?.[key] !== undefined);
   const hasReadOnly = !!patch.resources && 'readOnly' in patch.resources;
+  const hasTuning = !!patch.resources && 'tuning' in patch.resources;
   const prevReadOnly = r.resources?.readOnly;
+  const prevTuning = normalizeTuning(r.resources?.tuning);
   const resources = patch.resources ? mergePolicy(r.resources, patch.resources) : r.resources;
+  const readOnlyChanged = hasReadOnly && (!!prevReadOnly !== !!resources?.readOnly);
+  const tuningChanged = hasTuning && !tuningEqual(prevTuning, resources?.tuning);
   if (patch.resources || patch.systemPrompt !== undefined) {
     const request = s.engine.request({ ...r, resources, systemPrompt: patch.systemPrompt ?? r.systemPrompt });
     const result = await resolveResources(s.registry.resources, { ...request, paths: s.paths });
     if (s.live) await s.registry.placement.mount(r.account, result.mounts, r.cwd);
-    if (patch.resources && (keys.length || hasReadOnly)) {
+    if (patch.resources && (keys.length || readOnlyChanged || tuningChanged)) {
       changes.resources = result.resources;
       requested.push(...keys);
-      if (hasReadOnly && !keys.includes('tools')) requested.push('tools');
+      if ((readOnlyChanged || tuningChanged) && !keys.includes('tools')) requested.push('tools');
     }
     if (patch.systemPrompt !== undefined) {
       changes.systemPrompt = result.systemPrompt;
@@ -77,8 +129,19 @@ export async function configure(s: Session, patch: ConfigureSession): Promise<Co
   }
   // 超强模式由宿主保存，冷启动走启动参数；没有回执也不要求重启。
   if (r.account.type === 'claude' && patch.ultracode !== undefined) changes.ultracode = patch.ultracode;
+  const prevModel = r.model;
   const applied = s.live && Object.keys(changes).length ? await s.live.configure(changes) : {};
   if (applied.ultracode) fields.ultracode = applied.ultracode;
+  const prevSnapshot = {
+    model: r.model,
+    effort: r.effort,
+    systemPrompt: r.systemPrompt,
+    title: r.title,
+    resources: r.resources,
+    revision: r.revision,
+    tools: s.tools,
+    restart: s.restart,
+  };
   for (const key of requested) {
     const value = applied[key] ?? { effective: 'next-start' as const };
     fields[key] = value;
@@ -91,51 +154,81 @@ export async function configure(s: Session, patch: ConfigureSession): Promise<Co
     }
     if (value.effective === 'next-start' && !value.enforced && s.live) s.restart = true;
   }
-  if (hasReadOnly && !fields.tools?.error) {
-    const next = { ...r.resources };
-    if (patch.resources?.readOnly === undefined) delete next.readOnly;
-    else next.readOnly = patch.resources.readOnly;
-    r.resources = next;
+  // 委派设置影响驱动启动参数，enforced 仅表示工具准入已收紧，改动时必须重启。
+  if (tuningChanged && s.live && !fields.tools?.error) s.restart = true;
+  if ((hasReadOnly || hasTuning) && !fields.tools?.error) {
+    r.resources = applyResourceFlags(r.resources, {
+      hasReadOnly, readOnly: patch.resources?.readOnly,
+      hasTuning, tuning: resources?.tuning,
+    });
   }
   if (changes.resources && !fields.tools?.error) s.tools = new Set(changes.resources.cosyeeTools.map((t) => t.name));
   if (patch.title !== undefined) {
     r.title = patch.title;
     fields.title = { effective: 'now' };
   }
-  s.saveConfiguration(r, saved => {
-    if (fields.model && !fields.model.error) saved.model = r.model;
-    if (fields.effort && !fields.effort.error) saved.effort = r.effort;
-    if (fields.systemPrompt && !fields.systemPrompt.error) saved.systemPrompt = r.systemPrompt;
-    for (const key of keys) {
-      if (fields[key] && !fields[key].error) saved.resources = { ...saved.resources, [key]: r.resources?.[key] };
+  try {
+    s.saveConfiguration(r, saved => {
+      if (fields.model && !fields.model.error) saved.model = r.model;
+      if (fields.effort && !fields.effort.error) saved.effort = r.effort;
+      if (fields.systemPrompt && !fields.systemPrompt.error) saved.systemPrompt = r.systemPrompt;
+      for (const key of keys) {
+        if (fields[key] && !fields[key].error) saved.resources = { ...saved.resources, [key]: r.resources?.[key] };
+      }
+      if ((hasReadOnly || hasTuning) && !fields.tools?.error) {
+        saved.resources = applyResourceFlags(saved.resources, {
+          hasReadOnly, readOnly: r.resources?.readOnly,
+          hasTuning, tuning: r.resources?.tuning,
+        });
+      }
+      if (fields.title) saved.title = r.title;
+      r.revision = ++saved.revision;
+    });
+  } catch (error) {
+    // 落盘失败时还原内存记录；驱动已收到改动则当场收回资源权限并标记重启以回到已保存设置。
+    r.model = prevSnapshot.model;
+    r.effort = prevSnapshot.effort;
+    r.systemPrompt = prevSnapshot.systemPrompt;
+    r.title = prevSnapshot.title;
+    r.resources = prevSnapshot.resources;
+    r.revision = prevSnapshot.revision;
+    s.tools = prevSnapshot.tools;
+    s.restart = s.live && Object.keys(changes).length > 0 ? true : prevSnapshot.restart;
+    // 权限和模型分两次退，模型退不回去不能连累权限收回；模型退回后由驱动重发旧模型的窗口。
+    if (changes.resources && s.activeResources) await revertLive(s, { resources: s.activeResources }, '收回驱动权限');
+    if (changes.model !== undefined && !fields.model?.error && prevModel && prevModel !== changes.model) {
+      await revertLive(s, { model: prevModel }, '退回驱动模型');
     }
-    if (hasReadOnly && !fields.tools?.error) {
-      const next = { ...saved.resources };
-      if (r.resources?.readOnly === undefined) delete next.readOnly;
-      else next.readOnly = r.resources.readOnly;
-      saved.resources = next;
-    }
-    if (fields.title) saved.title = r.title;
-    r.revision = ++saved.revision;
-  });
+    throw error;
+  }
+  // 仅在无存活驱动（冷会话或 configure 期间驱动退出）或本次配置要求重启驱动时，由运行层清旧窗口；
+  // 存活驱动自行切模型时会由驱动发 context 事件，不在此覆盖。模型没存成就不清。
+  if (fields.model && !fields.model.error && r.model !== prevModel && (!s.live || fields.model.effective === 'next-start')) {
+    s.clearModelContext();
+  }
+  if (s.live && changes.resources && (!fields.tools?.error || !fields.skills?.error || !fields.mcp?.error)) {
+    s.activeResources = mergeActiveResources(s.activeResources, changes.resources, fields);
+  }
+  // 正在启动的驱动用的是改动前的设置，接管后要在下一轮开始前重建。
+  if (!s.live && Object.keys(changes).length) s.launchStale = true;
   const revision = r.revision;
   if (s.restart && !s.busy) {
     try {
-      await s.stop();
-      await s.start();
+      await s.reload(true);
     } catch (error) {
-      if (hasReadOnly && !fields.tools?.error) {
-        const next = { ...r.resources };
-        if (prevReadOnly === undefined) delete next.readOnly;
-        else next.readOnly = prevReadOnly;
-        r.resources = next;
-        s.saveConfiguration(r, saved => {
-          const savedNext = { ...saved.resources };
-          if (prevReadOnly === undefined) delete savedNext.readOnly;
-          else savedNext.readOnly = prevReadOnly;
-          saved.resources = savedNext;
-          r.revision = ++saved.revision;
-        });
+      if ((hasReadOnly || hasTuning) && !fields.tools?.error) {
+        const revert: ResourceFlagPatch = { hasReadOnly, readOnly: prevReadOnly, hasTuning, tuning: prevTuning };
+        try {
+          let nextRevision = r.revision;
+          s.saveConfiguration(r, saved => {
+            saved.resources = applyResourceFlags(saved.resources, revert);
+            nextRevision = ++saved.revision;
+          });
+          r.resources = applyResourceFlags(r.resources, revert);
+          r.revision = nextRevision;
+        } catch (revertError) {
+          s.registry.options?.log?.('warn', `配置重启失败后回滚保存失败: ${asFault(revertError).message}`);
+        }
       }
       throw error;
     }

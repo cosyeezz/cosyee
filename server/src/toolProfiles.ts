@@ -9,6 +9,7 @@ import {
   type ToolProfileApply,
   type ToolProfilePatch,
 } from '@cosyee/shared';
+import type { PersistedState } from './workspaces.js';
 
 // 与 delegate/mcp.ts 保持一致；不直接 import delegate/mcp.ts 以免形成 workspaces -> toolProfiles -> mcp -> agents -> skillsDisk -> workspaces 循环依赖
 const DELEGATE_TOOL_NAME = 'mcp__cosyee__delegate';
@@ -19,12 +20,10 @@ const DELEGATE_AUX_TOOL_NAMES: readonly string[] = [
   'mcp__cosyee__delegate_agents',
 ];
 
-export interface ToolProfileState {
-  toolProfiles: Record<string, ToolProfile>;
-  currentProfile: string;
-  legacyProfile: string | null;
-  sessionProfiles: Record<string, string>;
-}
+export type ToolProfileState = Pick<
+  PersistedState,
+  'toolProfiles' | 'currentProfile' | 'legacyProfile' | 'sessionProfiles'
+>;
 
 /** 按原顺序去重 */
 function dedupe(list: readonly string[]): string[] {

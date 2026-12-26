@@ -35,4 +35,4 @@ description: 仅在用户主动要求时触发。在本应用源码仓库接入�
 
 ## 新引擎引入时的连带登记
 
-新增内置 skill 或默认配置项时，除适配器外还要登记：server.ts 的渲染调用、evolve/skill.ts、evolve/targets.ts、evolve/userAssets.ts、manager.ts 的 BUILTIN_MANUAL_SKILLS、growth/<名>/spec.json。漏一处会导致 skill 不渲染或不进自我优化范围。知识库同步见 hello 的 engine 主题。
+新增内置 skill 或默认配置项时，除适配器外还要登记：server.ts 的渲染调用、evolve/skill.ts、evolve/targets.ts、evolve/userAssets.ts、capabilities/skillMode.ts 的 BUILTIN_MANUAL_SKILLS、growth/<名>/spec.json。漏一处会导致 skill 不渲染或不进自我优化范围。知识库同步见 hello 的 engine 主题。

@@ -7,6 +7,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { stubFixtureHome } from '../test-setup/fixture-home.js';
 import { TestStores } from '../test-setup/state-stores.js';
 import { Manager } from './claude/manager.js';
+import { SessionStore } from './session/store.js';
 import { Sessions } from './sessions.js';
 import { DotState } from './state.js';
 import { StateStore } from './workspaces.js';
@@ -30,7 +31,10 @@ describe('Manager.deliverSessionMessage', () => {
   beforeEach(() => {
     dir = fs.mkdtempSync(path.join(os.tmpdir(), 'cosyee-sessionsend-'));
     stubFixtureHome(dir);
-    const dots = new DotState(newStore('base'));
+    const baseStore = newStore('base');
+    const baseSessionStore = new SessionStore({ state: baseStore, enginesFile: path.join(dir, 'base', 'session-engines.json') });
+    vi.spyOn(baseSessionStore, 'setPeer').mockImplementation(peerSet);
+    const dots = new DotState(baseStore);
     const sessions = new Sessions(dots);
     vi.spyOn(sessions, 'findCwd').mockImplementation(async (id: string) => (id === TO ? dir : null));
     manager = new Manager({
@@ -38,7 +42,7 @@ describe('Manager.deliverSessionMessage', () => {
       dots,
       sessions,
       claudePath: 'node',
-      peers: { get: () => undefined, set: peerSet },
+      sessionStore: baseSessionStore,
       retryPollMs: 0,
     });
     sent = [];
@@ -93,13 +97,21 @@ describe('Manager.deliverSessionMessage', () => {
   it('createCwd 存在 → 按新会话发送，通知外层新会话', async () => {
     const created: Array<[string, string]> = [];
     const setSendOrigin = vi.fn();
-    const dots2 = new DotState(newStore('create'));
+    const createStore = newStore('create');
+    const createSessionStore = new SessionStore({ state: createStore, enginesFile: path.join(dir, 'create', 'session-engines.json') });
+    const origSetOrigin = createSessionStore.setOrigin.bind(createSessionStore);
+    vi.spyOn(createSessionStore, 'setOrigin').mockImplementation(((kind: any, id: string, val: any) => {
+      if (kind === 'send') setSendOrigin(id, val);
+      origSetOrigin(kind, id, val);
+    }) as any);
+    const dots2 = new DotState(createStore);
     manager = new Manager({
       dual: testDual(),
       dots: dots2,
       sessions: new Sessions(dots2),
       claudePath: 'node',
-      plans: { upsert: () => {}, get: () => undefined, setOrigin: () => {}, setSendOrigin, forget: () => {} },
+      sessionStore: createSessionStore,
+      plans: { upsert: () => {}, get: () => undefined, forget: () => {} },
       onSessionCreated: (id, cwd) => {
         expect(setSendOrigin).toHaveBeenCalledWith(id, TO);
         created.push([id, cwd]);
@@ -151,7 +163,8 @@ describe('Manager.deliverSessionMessage', () => {
       store: store2,
       sessions: new Sessions(dots2),
       claudePath: 'node',
-      plans: { upsert: () => {}, get: () => undefined, setOrigin: () => {}, setSendOrigin: () => {}, forget: () => {} },
+      plans: { upsert: () => {}, get: () => undefined, forget: () => {} },
+      sessionStore: new SessionStore({ state: store2, enginesFile: path.join(dir, 'stage-send', 'session-engines.json') }),
       evolve: { onStageSessionContinued } as any,
       onSessionCreated: (id, cwd) => {
         // 模拟 server.ts：已登记为阶段会话时跳过加入工作区

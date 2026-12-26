@@ -39,7 +39,7 @@
 
 ## 当前接入边界
 
-Runtime Store 持有 engine-v2.sqlite，投递预留使用独立根事务及更强的提交持久级别。Runtime 嵌套保存点与 Collab 根事务复用语义有别。CollabDb 管 collab.db，AccountDatabase 管 accounts.sqlite，LedgerStore 管 usage-ledger.sqlite。Runtime 随轮 usages 不能直接替代计费账本。切换须原写者共同核准连接关闭、业务边界、迁移和回退。
+Runtime Store 持有 engine-v2.sqlite，投递预留使用独立根事务及更强的提交持久级别。Runtime 嵌套保存点与 Collab 根事务复用语义有别。CollabDb 管 collab.db，AccountDatabase 管 accounts.sqlite，UsageService 管 usage-v2/（热库、按月冷库与独立汇总库；旧 usage-ledger.sqlite 仅后台只读导入，不再作为活跃写库）。Runtime 随轮 usages 不能直接替代计费账本。切换须原写者共同核准连接关闭、业务边界、迁移和回退。
 
 Storage v1 通过按实例及库角色的异步 DataStore 提供 read、write、transaction、lookup。Storage 维护 server/src/storage/v1 全部符号。第三阶段 FixtureStore 同步夹具保留作行为对照，不把 StatementSync 暴露为公共跨线程契约。
 

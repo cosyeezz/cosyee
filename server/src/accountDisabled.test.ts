@@ -21,6 +21,7 @@ import { CodexCli } from './delegate/codexCli.js';
 import { KiroCli } from './delegate/kirocliCli.js';
 import * as proxyRuntime from './proxy/runtime.js';
 import { ProxyService } from './proxy/service.js';
+import { SessionStore } from './session/store.js';
 import { startServer } from './server.js';
 import { TransferService } from './tailnet/transfer.js';
 import { NetworkService } from './tailnet/watch.js';
@@ -126,6 +127,7 @@ async function seedAccounts() {
 
 async function makeAccounts() {
   const store = await seedAccounts();
+  const sessionStore = new SessionStore({ state: store, enginesFile: path.join(tmp, 'session-engines.json') });
   const accounts = new Accounts({
     store,
     running: () => 0,
@@ -135,10 +137,13 @@ async function makeAccounts() {
     spawnLogin: () => {
       throw new Error('不应登录');
     },
+    boundAccount: (id) => sessionStore.boundClaudeAccount(id),
+    boundClaudeAccountIds: () => sessionStore.boundClaudeAccountIds(),
   });
+  sessionStore.setClaudeAccountChecker((id) => accounts.isAccountAvailable(id));
   instance = accounts;
   accounts.init();
-  return { store, accounts };
+  return { store, accounts, sessionStore };
 }
 
 describe('存储：disabledAccounts 清洗与读写', () => {
@@ -196,8 +201,8 @@ describe('存储：disabledAccounts 清洗与读写', () => {
 
 describe('Claude 账号：停用闸门', () => {
   it('list 带 disabled 且不当委派默认；validateTarget / setDefaultAccount / setSubagentClaude 拒绝；失效绑定拒绝执行，未绑定会话跟随 active；移除清停用记录', async () => {
-    const { store, accounts } = await makeAccounts();
-    accounts.bind('s-bound', 'work0001');
+    const { store, accounts, sessionStore } = await makeAccounts();
+    sessionStore.bind('s-bound', { engine: 'claude', accountId: 'work0001' });
     expect(accounts.resolve('s-bound').id).toBe('work0001');
     store.accountDb.write([
       { op: 'delegate', group: 'claude', id: 'work0001' },
@@ -218,11 +223,11 @@ describe('Claude 账号：停用闸门', () => {
     expect(() => accounts.setSubagentClaude('work0001')).toThrow('账号已停用');
 
     // 只有未绑定会话可跟随 active；停用不能悄悄把已有绑定切到其他身份。
-    expect(() => accounts.bind('s-bound', 'work0001')).toThrow('会话账号不可用，请重新选择账号');
+    expect(() => sessionStore.bind('s-bound', { engine: 'claude', accountId: 'work0001' })).toThrow('会话账号不可用，请重新选择账号');
     expect(() => accounts.resolve('s-bound')).toThrow('会话账号不可用，请重新选择账号');
     expect(accounts.sessionAccountState('s-bound')).toEqual({ id: 'work0001', missing: true });
     expect(accounts.resolve('s-free').id).toBe(DEFAULT_ID);
-    accounts.bind('s-ok', 'work0002');
+    sessionStore.bind('s-ok', { engine: 'claude', accountId: 'work0002' });
     expect(accounts.resolve('s-ok').id).toBe('work0002');
 
     await accounts.remove('work0001');

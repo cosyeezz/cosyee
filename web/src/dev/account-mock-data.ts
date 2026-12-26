@@ -1,11 +1,12 @@
 // account-mock 效果图用的假数据（不连后端）。
-import type { AgyQuota, CodexQuota, KiroBalance, UsageInfo, UsageSeverity } from '@cosyee/shared';
+import type { AgyQuota, CodexQuota, KiroBalance, UsageInfo } from '@cosyee/shared';
+import { quotaSeverity } from '@cosyee/shared';
 
 const H = 3_600_000;
 const D = 24 * H;
 export const NOW = Date.now();
 
-const sev = (p: number): UsageSeverity => (p >= 90 ? 'critical' : p >= 75 ? 'warning' : 'normal');
+const sev = quotaSeverity;
 const lim = (kind: 'session' | 'weekly' | 'scoped', percent: number, inMs: number, model?: string) => ({
   kind, percent, severity: sev(percent), resetsAt: NOW + inMs, ...(model ? { model } : {}),
 });

@@ -1,19 +1,12 @@
 // 账号额度接口（GET /api/accounts/quota）把 Kiro / CodeBuddy 的额度换算成订阅账号同款的 UsageInfo，
-// 前端换号弹框、账户菜单可以用同一套窗口渲染。纯函数，调用方负责取数据。
-import type { CodeBuddyAccountEntry, KiroBalance, UsageInfo, UsageLimit, UsageSeverity } from '@cosyee/shared';
-
-const severityOf = (percent: number): UsageSeverity => (percent >= 90 ? 'critical' : percent >= 75 ? 'warning' : 'normal');
-
-const clampPercent = (n: number): number => Math.max(0, Math.min(100, Math.round(n)));
+// 前端换号弹框、账户菜单可以用同一套窗口渲染。纯函数，委托给 accounts/quota.ts。
+import type { CodeBuddyAccountEntry, KiroBalance, UsageInfo } from '@cosyee/shared';
+import { clampQuotaPercent, dropExpiredQuotaWindows, quotaSeverity } from '@cosyee/shared';
+import { codebuddyQuotaToUnified, kiroQuotaToUnified, unifiedToUsageInfo } from './quota.js';
 
 /** Kiro 月额度：一个「本月」窗口；没有总额度（limit ≤ 0）无从换算，返回 null */
 export function kiroUsage(bal: KiroBalance | null | undefined, now: number): UsageInfo | null {
-  if (!bal || !(bal.limit > 0)) return null;
-  const percent = clampPercent((bal.used / bal.limit) * 100);
-  return {
-    limits: [{ kind: 'scoped', model: '本月', percent, severity: severityOf(percent), resetsAt: bal.resetsAt ?? null }],
-    at: now,
-  };
+  return unifiedToUsageInfo(kiroQuotaToUnified(bal, now), now);
 }
 
 /**
@@ -21,27 +14,20 @@ export function kiroUsage(bal: KiroBalance | null | undefined, now: number): Usa
  * + 未过期的按模型观测额度。两者都没有返回 null。
  */
 export function codebuddyUsage(entry: Pick<CodeBuddyAccountEntry, 'credits' | 'quota'> | null | undefined, now: number): UsageInfo | null {
-  if (!entry) return null;
-  const limits: UsageLimit[] = [];
-  const c = entry.credits;
-  const slice = (c?.groups ?? []).find((g) => g.kind.startsWith('slice') && g.total > 0);
-  if (slice) {
-    const percent = clampPercent((slice.used / slice.total) * 100);
-    limits.push({ kind: 'scoped', model: '今日', percent, severity: severityOf(percent), resetsAt: slice.resetsAt ?? null });
-  } else if (c && c.total && c.total > 0) {
-    const percent = clampPercent(((c.used ?? 0) / c.total) * 100);
-    limits.push({ kind: 'scoped', model: '积分', percent, severity: severityOf(percent), resetsAt: null });
-  }
-  for (const q of entry.quota ?? []) {
-    if (q.resetAt !== null && q.resetAt <= now) continue;
-    const percent = clampPercent(q.percent);
-    limits.push({ kind: 'scoped', model: q.model, percent, severity: severityOf(percent), resetsAt: q.resetAt });
-  }
-  return limits.length ? { limits, at: now } : null;
+  const snapshot = codebuddyQuotaToUnified(entry, now, { mode: 'brief' });
+  // 到点的模型观测不进额度看板；到点的今日切片仍由调用方用 dropExpiredWindows 去掉
+  const windows = snapshot.windows
+    .filter((w) => w.kind !== 'scoped' || w.unavailableReason !== 'expired')
+    .map((w) => {
+      // 看板接口一直给整数百分比
+      const usedPercent = clampQuotaPercent(w.usedPercent ?? 0);
+      return { ...w, usedPercent, severity: quotaSeverity(usedPercent) };
+    });
+  return unifiedToUsageInfo({ ...snapshot, windows }, now);
 }
 
 /** 去掉重置时间已过（≤ now）的窗口：已重置的额度旧百分比不再可信 */
 export function dropExpiredWindows(info: UsageInfo | null, now: number): UsageInfo | null {
   if (!info) return null;
-  return { ...info, limits: (info.limits ?? []).filter((l) => l.resetsAt === null || l.resetsAt === undefined || l.resetsAt > now) };
+  return { ...info, limits: dropExpiredQuotaWindows(info.limits ?? [], now) };
 }

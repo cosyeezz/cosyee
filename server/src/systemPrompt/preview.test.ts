@@ -22,7 +22,7 @@ import {
   mainPromptPreview,
   PromptPreviewError,
 } from './preview.js';
-import { testDual } from '../engine/testing/testDual.js';
+import { testDual, testSessionStore } from '../engine/testing/testDual.js';
 
 describe('mainPromptPreview', () => {
   const dirs: string[] = [];
@@ -55,13 +55,15 @@ describe('mainPromptPreview', () => {
     const subagents = { delegate: { default: { backend: 'claude', group: 'claude', model: null, effort: null } } };
     const disabledAgents = ['verify'];
     const delegateBackends = { claude: { id: 'claude', available: () => true } };
-    const config = { model: 'sonnet', effort: 'medium', permissionMode: o.permissionMode } as const;
+    const config = { ...(engine === 'claude' ? {} : { engine }), model: 'sonnet', effort: 'medium', permissionMode: o.permissionMode } as const;
     const decisionStore = new DecisionStore(root);
     const evolve = { enabled: o.evolve ?? false };
+    const sessionStore = testSessionStore();
+    if (engine !== 'claude') sessionStore.bind('test', { engine });
+    sessionStore.setConfig('test', config);
     const manager = new Manager({
-      dual: testDual(), decisions: decisionStore, evolve, delegateBackends, dots: {},
-      skills: { get: () => ({ ...skillOverrides }) }, configs: { get: () => config },
-      engines: { get: () => ({ engine }) },
+      dual: testDual(), sessionStore, decisions: decisionStore, evolve, delegateBackends, dots: {},
+      skills: { get: () => ({ ...skillOverrides }) },
       toolProfiles: { resolve: () => 'test', get: () => ({ disabledTools: o.disabledTools ?? [], disabledAgents, subagents }) },
     } as never);
     manager['cwdOf'].set('test', cwd);
@@ -131,15 +133,27 @@ describe('mainPromptPreview', () => {
     expect(systemPrompt).toBe(joinPromptSegments(preview()));
   });
 
-  it.each(['claude', 'codex', 'pi', 'agy'] as const)('%s：只有不会自己读 CLAUDE.md 的 Codex 和 Pi 由宿主附上用户与项目指令', async engine => {
+  it.each(['claude', 'codex', 'pi', 'agy'] as const)('%s：只有不会自己读 CLAUDE.md 的 Codex 和 Pi 由宿主附上用户与项目指令，且预览与实际一致', async engine => {
     const { root, cwd, resolve, preview } = fixture(engine);
     fs.mkdirSync(path.join(cwd, '.claude'), { recursive: true });
     fs.writeFileSync(path.join(root, 'CLAUDE.md'), '用户指令');
     fs.writeFileSync(path.join(cwd, 'CLAUDE.md'), '项目指令');
     fs.writeFileSync(path.join(cwd, '.claude', 'CLAUDE.md'), '项目补充');
     const { systemPrompt } = await resolve();
-    const files = engine === 'codex' || engine === 'pi' ? ['用户指令', '项目指令', '项目补充'] : [];
-    expect(systemPrompt).toBe([joinPromptSegments(preview()), ...files].join('\n\n'));
+    const segments = preview();
+    expect(systemPrompt).toBe(joinPromptSegments(segments));
+    const includesClaudeMd = engine === 'codex' || engine === 'pi';
+    for (const marker of ['用户指令', '项目指令', '项目补充']) {
+      expect(systemPrompt!.includes(marker)).toBe(includesClaudeMd);
+    }
+  });
+
+  it.each(['claude', 'codex'] as const)('%s 停用 confirm_intent 或 record_decision 时，预览与实际提示词同步关闭意图工具段', async engine => {
+    const { resolve, preview } = fixture(engine, { disabledTools: ['mcp__cosyee__confirm_intent'] });
+    const { systemPrompt } = await resolve();
+    const segments = preview();
+    expect(systemPrompt).toBe(joinPromptSegments(segments));
+    expect(systemPrompt!.includes('confirm_intent')).toBe(false);
   });
 
   it('segments 与 appPromptParts 逐段一致，并按段附 target', () => {
@@ -206,7 +220,11 @@ describe('mainPromptPreview', () => {
       'record_decision',
     ]);
     for (const tool of preview.tools) {
-      expect(tool.target).toBe(`tool:${tool.name}`);
+      if (['session_send', 'confirm_intent', 'record_decision'].includes(tool.name)) {
+        expect(tool.target).toBeUndefined();
+      } else {
+        expect(tool.target).toBe(`tool:${tool.name}`);
+      }
     }
     for (const name of ['delegate', 'delegate_send', 'delegate_stop', 'delegate_result', 'delegate_agents']) {
       expect(preview.tools.find((t) => t.name === name)?.condition).toBe('委派工具启用时');
@@ -217,6 +235,35 @@ describe('mainPromptPreview', () => {
     expect(preview.tools.find((t) => t.name === 'delegate')?.description).toBe('Custom delegate description for preview');
     expect(preview.tools.find((t) => t.name === 'request_compaction')?.description).toBe('Custom compaction description');
     expect(preview.tools.find((t) => t.name === 'confirm_intent')?.description).toContain('复述你对需求的理解');
+  });
+
+  it('项目纪要目录不可写时：预览与启动解析到同一回落目录，且预览不创建任何目录', async () => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'cosyee-preview-notes-'));
+    try {
+      const stateDir = path.join(tmp, 'state');
+      const projectDir = path.join(tmp, 'project');
+      fs.mkdirSync(stateDir, { recursive: true });
+      fs.mkdirSync(projectDir, { recursive: true });
+      // 用普通文件占住 .cosyee，使项目纪要目录不可建/不可写
+      fs.writeFileSync(path.join(projectDir, '.cosyee'), 'blocked');
+
+      const { DecisionStore } = await import('../claude/decisionStore.js');
+      const store = new DecisionStore(stateDir);
+      const sid = 'sess-unwritable-1';
+
+      // 预览只读解析：回落到 stateDir/notes/<sid>，且不创建目录
+      const previewDir = store.notesDir(sid, projectDir);
+      const expectedFallback = path.join(path.resolve(stateDir), 'notes', sid);
+      expect(previewDir).toBe(expectedFallback);
+      expect(fs.existsSync(expectedFallback)).toBe(false);
+
+      // 真实启动 prepare：同样回落到同一目录
+      const launchDir = store.notes.prepare(sid, projectDir).dir;
+      expect(launchDir).toBe(previewDir);
+      expect(fs.existsSync(launchDir)).toBe(true);
+    } finally {
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
   });
 });
 

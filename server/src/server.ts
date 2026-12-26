@@ -25,7 +25,7 @@ import type { AddressInfo } from 'node:net';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { sanitizeIdleCompact } from '@cosyee/shared';
-import { backendForGroup, DELEGATE_BACKEND_IDS, familyForBackend, isDelegateBackendId, KIROCLI_NOT_INSTALLED, type AccountRef, type ClientMsg, type DelegateAccountGroup, type DelegateBackendId, type DelegateEffort, type DelegateModelList, type PriceTable, type ServerMsg, type SubagentAccountOption, type UsageInfo } from '@cosyee/shared';
+import { backendForGroup, DELEGATE_BACKEND_IDS, familyForBackend, isDelegateBackendId, isMainEngineId, KIROCLI_NOT_INSTALLED, type AccountRef, type ClientMsg, type DelegateAccountGroup, type DelegateBackendId, type DelegateEffort, type DelegateModelList, type PriceTable, type ServerMsg, type SubagentAccountOption, type UsageInfo } from '@cosyee/shared';
 import { WebSocket, WebSocketServer } from 'ws';
 import { AccountProvider } from './account.js';
 import { AgyAccounts } from './accounts/agy.js';
@@ -52,7 +52,7 @@ import { GatewayKeyStore, keyEquals } from './codebuddy/keys.js';
 import { findClaude, setBeforeClaudeEnv, setClaudeApiResolver } from './claude/bin.js';
 import { Manager, RESUME_STAGGER_MS } from './claude/manager.js';
 import type { RunnerTimings } from './claude/runnerTypes.js';
-import { isEngineId, SessionEngines } from './engine/sessionEngines.js';
+import { SessionStore } from './session/store.js';
 import { isAcpEngine, type EngineId } from './engine/types.js';
 import { cachedMappedDelegateModels } from './delegate/parse/claude.js';
 import { CodeBuddyCli } from './delegate/codebuddyCli.js';
@@ -152,7 +152,7 @@ import { setDelegatePluginDir } from './delegate/jobs.js';
 import { TAILSCALE_MODE, connectionAllowed, isLoopbackAddr, listenAddress, originAllowed, requestAuthorized } from './security.js';
 import { Sessions } from './sessions.js';
 import { createEngineTextFactory } from './translate/engineText.js';
-import { runAuxiliaryText } from './translate/auxiliaryText.js';
+import { createAuxiliaryUsageRecorder, runAuxiliaryText } from './translate/auxiliaryText.js';
 import { cleanSessionTitle, TITLE_SYSTEM_PROMPT } from './claude/autotitle.js';
 import { TranslateEngine } from './translate/engine.js';
 import { fallbackKind, TranslateService, type TranslateServiceOptions } from './translate/service.js';
@@ -207,8 +207,6 @@ import { ensureHelloPlugin, helloWrapperPath } from './hello/skill.js';
 import { parsePerfLogConfig, startEventLoopMonitor } from './perfLog.js';
 import { TerminalManager } from './terminal/index.js';
 
-/** state.json 里最多保留多少个会话的配置记录（超出丢最久没用的） */
-const MAX_SESSION_CONFIGS = 2000;
 /** state.json 里计划记录的上限：每会话最多 20 条，总会话最多 2000 个（超出淘汰最旧） */
 const MAX_PLANS_PER_SESSION = 20;
 
@@ -408,22 +406,24 @@ async function assembleServer(
 
   store.inheritStageOrigins();
   setDelegateTuning(store.getDelegateTuning());
-  const setMessageOrigin = (origins: typeof store.state.sendOrigins, newId: string, fromId: string) => {
-    delete origins[newId];
-    origins[newId] = { sessionId: fromId };
-    for (const id of Object.keys(origins).slice(0, -MAX_PLAN_SESSIONS)) delete origins[id];
-    store.save();
-  };
   const workspaces = new Workspaces(store);
   const dots = new DotState(store);
-  const engines = new SessionEngines();
   const sessionHome = opts.stateFile ? path.dirname(opts.stateFile) : cosyeeHome();
   fs.mkdirSync(sessionHome, { recursive: true });
+  const sessionStore = new SessionStore({
+    state: store,
+    engineDbFile: path.join(sessionHome, 'engine-v2.sqlite'),
+  });
   const sessions = new Sessions(dots, null, path.join(sessionHome, 'session-scans.json'), {
     titleFile: path.join(sessionHome, 'session-titles.sqlite'),
   });
+  sessionStore.setClaudeTranscriptChecker((id, cwd) => {
+    const loc = sessions.locateSync(id, cwd);
+    if (!loc) return false;
+    return path.dirname(path.resolve(loc.dir)) !== path.resolve(cosyeeHome(), 'engine-projects');
+  });
   const delegateRecord = new DelegateRecorder(path.join(opts.stateFile ? path.dirname(opts.stateFile) : cosyeeHome(), 'delegates'), undefined, {
-    forkSrcOf: id => store.state.forks[id]?.src ?? null,
+    forkSrcOf: id => sessionStore.forkOf(id)?.src ?? null,
   });
   // Pins 的到期回调需要 manager，manager 又需要 pins：用闭包延后取
   let notifySidebar: () => void = () => {};
@@ -431,11 +431,11 @@ async function assembleServer(
   const pins = new Pins(store, {
     onExpire: () => notifySidebar(),
     hasStatus: (id) => dots.dot(id) !== null,
-    isPeer: (id) => !!store.getSessionPeer(id) || !!store.getSkillOptSession(id),
+    isPeer: (id) => !!sessionStore.peer(id) || !!store.getSkillOptSession(id),
   });
   const stops = new StopStore(store);
   const replies = new Replies(store);
-  const trash = new Trash(store, dots, pins, undefined, stops, ids => manager.preparePurge(ids));
+  const trash = new Trash(store, dots, pins, undefined, stops, ids => manager.preparePurge(ids), sessionStore);
   const toolStats = new ToolStatsStore(undefined, undefined, 5_000);
   const compactStats = new CompactStatsStore();
   // 多账号：manager / sessions 与 accounts 互相需要，同样用闭包延后取
@@ -611,27 +611,32 @@ async function assembleServer(
   // 选中翻译：译文按会话存 sidecar（~/.cosyee/translations/<id>.json）
   const translationStore = new TranslationStore(dots.stateDir);
   sessions.setFlags({
-    engineOf: (id) => engines.knownEngineId(id),
+    engineOf: (id) => sessionStore.knownEngineId(id),
     engineUsage: (id) => dual.mainUsage(id),
     translationsOf: (id) => translationStore.read(id),
     translateUsageOf: (id) => translationStore.readUsage(id),
     isDeleted: (id) => trash.isDeleted(id),
     isDraft: (id) => manager.isDraft(id),
     pinKind: (id) => pins.kind(id),
-    configOf: (id) => store.state.sessionConfigs[id] ?? null,
-    forkSrcOf: (id) => store.state.forks[id]?.src ?? null,
+    configOf: (id) => sessionStore.configOf(id),
+    forkSrcOf: (id) => sessionStore.forkOf(id)?.src ?? null,
     repliesOf: (id) => replies.get(id),
-    peerOf: (id) => store.getSessionPeer(id),
-    createdByOf: (id) => store.getSessionCreatedBy(id),
+    peerOf: (id) => sessionStore.peer(id),
+    createdByOf: (id) => sessionStore.createdBy(id),
     hasTalk: (id) => collabDb.hasLocalTurnForSession(id),
     hiddenOf: (id) => store.getSkillOptSession(id),
     peerMsgIdsOf: (id) => [...collabDb.listInTurnMsgIdsBySession(id), ...collabDb.listLocalTurnMsgIdsBySession(id)],
     delegateEntries: (id, toolUseId) => delegateRecord.read(id, toolUseId),
     delegateUsages: (id) => delegateRecord.listUsage(id),
-    // 会话实际账号 id（有绑定且账号已移除时保留原绑定 id 并标 accountMissing）
-    accountOf: (id) => engines.get(id).accountId ?? (accounts ? accounts.sessionAccountState(id).id : null),
+    // 会话实际账号 id（有绑定且账号已移除时保留原绑定 id 并标 accountMissing；未知引擎不落回 Claude 账号）
+    accountOf: (id) => {
+      const b = sessionStore.binding(id);
+      if (!isMainEngineId(b.engine)) return b.accountId ?? null;
+      return b.accountId ?? (accounts ? accounts.sessionAccountState(id).id : null);
+    },
     accountMissingOf: (id) => {
-      const b = engines.get(id);
+      const b = sessionStore.binding(id);
+      if (!isMainEngineId(b.engine)) return false;
       if (b.engine === 'agy') return !b.accountId || !agyAccounts?.accountFor(b.accountId);
       if (b.engine === 'codex') return !b.accountId || !codexAccounts?.accountFor(b.accountId);
       if (b.engine === 'pi') return !b.accountId || !piAccounts?.accountFor(b.accountId);
@@ -643,8 +648,8 @@ async function assembleServer(
     accountSwitchingOf: (id) => manager.pendingAccountSwitch(id),
     planOf: (id) => {
       const list = store.state.plans[id];
-      const origin = store.sessionOriginOf(id);
-      const planOrigin = store.state.planOrigins[id];
+      const origin = sessionStore.originOf(id);
+      const planOrigin = sessionStore.planOriginOf(id);
       if ((!list || list.length === 0) && !origin) return null;
       const last = list && list.length > 0 ? list[list.length - 1] : undefined;
       const plan = last
@@ -1187,7 +1192,7 @@ async function assembleServer(
   const capabilities = new CapabilityService({
     state: path.join(sessionHome, 'capabilities'),
     vault: () => vault,
-    generation: (engine, id) => isEngineId(engine) ? executionGeneration(engine, id) : undefined,
+    generation: (engine, id) => isMainEngineId(engine) ? executionGeneration(engine, id) : undefined,
     routes: scope => keywordRoutes.forScope(scope),
     succeeded: (scope, model) => keywordRoutes.succeeded(scope, model),
   });
@@ -1198,7 +1203,7 @@ async function assembleServer(
     useAccount,
     claudeGeneration,
     browserCardDir: dataHome(),
-    engines,
+    sessionStore,
     engineAccount: (engine, id) => {
       if (!accountsOpen()) return null;
       if (engine === 'kirocli') return (id === undefined ? kirocliAccounts.activeAccount() : kirocliAccounts.accountFor(id)) ?? null;
@@ -1250,25 +1255,12 @@ async function assembleServer(
             images,
             timeoutMs,
             validate: cleanSessionTitle,
-            onUsage: ({ step, point, meta }) => {
-              try {
-                if (!point.id) return;
-                const account = meta.account || 'default';
-                const accountKind = meta.accountKind ?? textAccountKind(meta.backend, account) ?? fallbackKind(meta.backend);
-                emitLedgerRequest(cachePointToRequest(point, {
-                  backend: meta.backend,
-                  id: `title:${sessionId}:${point.id}`,
-                  at: point.at ?? Date.now(),
-                  account,
-                  accountKind,
-                  session: sessionId,
-                  layer: 'internal',
-                  agent: 'title',
-                  toolUseId: null,
-                  effort: step.effort ?? null,
-                }));
-              } catch { /* 用量只为记账 */ }
-            },
+            onUsage: createAuxiliaryUsageRecorder({
+              idPrefix: `title:${sessionId}`,
+              agent: 'title',
+              session: sessionId,
+              resolveAccountKind: (backend, account) => textAccountKind(backend, account) ?? fallbackKind(backend),
+            }),
           },
         );
         return out.text;
@@ -1325,39 +1317,6 @@ async function assembleServer(
       remembered: (aid) => store.state.accountConfigs?.[aid] ?? null,
       defaults: () => store.state.defaults,
       cliModels: (aid) => modelsDisk.get(aid)?.models ?? null,
-    },
-    configs: {
-      get: (id) => store.state.sessionConfigs[id] ?? null,
-      delete: (id) => {
-        if (id in store.state.sessionConfigs) {
-          delete store.state.sessionConfigs[id];
-          store.save();
-        }
-      },
-      set: (id, c) => {
-        const engine = engines.knownEngineId(id);
-        if (!engine) return;
-        const cur = store.state.sessionConfigs[id];
-        if (cur && (cur.engine ?? 'claude') === engine && cur.model === c.model && cur.effort === c.effort && !!cur.ultracode === !!c.ultracode && (cur.permissionMode ?? 'auto') === (c.permissionMode ?? 'auto')) return;
-        delete store.state.sessionConfigs[id]; // 重新插入，保持「最近使用」在末尾
-        store.state.sessionConfigs[id] = {
-          ...(engine === 'claude' ? {} : { engine }),
-          model: c.model,
-          effort: c.effort,
-          ...(c.ultracode ? { ultracode: true } : {}),
-          ...(c.permissionMode === 'plan' ? { permissionMode: 'plan' as const } : {}), // auto 是缺省，不存
-        };
-        // 淘汰最旧的条目；带非默认权限模式的不淘汰，避免模式回落成 auto
-        const keys = Object.keys(store.state.sessionConfigs);
-        let excess = keys.length - MAX_SESSION_CONFIGS;
-        for (const k of keys) {
-          if (excess <= 0) break;
-          if (store.state.sessionConfigs[k]?.permissionMode) continue;
-          delete store.state.sessionConfigs[k];
-          excess--;
-        }
-        store.save();
-      },
     },
     tools: {
       get: () => store.state.disabledTools,
@@ -1436,25 +1395,13 @@ async function assembleServer(
       activeDir: () => accounts?.activeDir() ?? null,
       prepare: (id) => accounts?.prepare(id),
       syncFromSubagent: (id) => accounts?.syncSubagentBack(id, { silent: true }),
-      bind: (sid, id) => accounts?.bind(sid, id),
       boundAccount: (sid) => accounts?.boundAccount(sid) ?? null,
-      unbind: (sid) => accounts?.unbind(sid),
       isApi: (id) => accounts?.isApi(id) ?? false,
       isKiro: (id) => accounts?.isKiro(id) ?? false,
       validateTarget: (id) => accounts?.validateTarget(id) ?? { ok: false, code: 404, error: '账号不存在' },
       activeId: () => accounts?.activeId() ?? DEFAULT_ID,
       setDefaultAccount: (id) => accounts?.setDefaultAccount(id),
       onProcessesIdle: (id) => accounts?.onProcessesIdle(id),
-    },
-    forks: {
-      set: (sessionId, cwd, src) => {
-        store.state.forks[sessionId] = { cwd, src, at: Date.now() };
-        store.save();
-      },
-    },
-    peers: {
-      set: (sessionId, peer) => store.setSessionPeer(sessionId, peer),
-      get: (sessionId) => store.getSessionPeer(sessionId),
     },
     getPendingRemoteTask: (conversationId) => {
       const hit = collabDb.getPendingOutTask(conversationId);
@@ -1494,39 +1441,11 @@ async function assembleServer(
         store.save();
       },
       get: (sessionId, promptId) => store.state.plans[sessionId]?.find((r) => r.promptId === promptId),
-      setOrigin: (newId, origin) => {
-        delete store.state.planOrigins[newId];
-        store.state.planOrigins[newId] = {
-          sessionId: origin.sessionId,
-          ...(origin.toolUseId ? { toolUseId: origin.toolUseId } : {}),
-        };
-        const keys = Object.keys(store.state.planOrigins);
-        let excess = keys.length - MAX_PLAN_SESSIONS;
-        for (const k of keys) {
-          if (excess <= 0) break;
-          delete store.state.planOrigins[k];
-          excess--;
-        }
-        store.save();
-      },
-      setHandoffOrigin: (newId, fromId) => setMessageOrigin(store.state.handoffOrigins, newId, fromId),
-      setSendOrigin: (newId, fromId) => setMessageOrigin(store.state.sendOrigins, newId, fromId),
       forget: (sessionId) => {
-        let dirty = false;
-        for (const origins of [store.state.handoffOrigins, store.state.sendOrigins]) {
-          if (!origins[sessionId]) continue;
-          delete origins[sessionId];
-          dirty = true;
-        }
         if (store.state.plans[sessionId]) {
           delete store.state.plans[sessionId];
-          dirty = true;
+          store.save();
         }
-        if (store.state.planOrigins[sessionId]) {
-          delete store.state.planOrigins[sessionId];
-          dirty = true;
-        }
-        if (dirty) store.save();
       },
     },
     replies,
@@ -1576,7 +1495,7 @@ async function assembleServer(
     titleOf: (id) => sessions.cachedTitle(id),
     collabWorkspace: () => store.collabWorkspace(),
     onRemoteSessionCreated: (id, machine) => {
-      if (store.setSessionCreatedBy(id, machine)) notifySidebar();
+      if (sessionStore.setCreatedBy(id, machine)) notifySidebar();
     },
   });
   manager.setSessionSender((fromId, args) => sessionMessenger.send(fromId, args));
@@ -1710,8 +1629,8 @@ async function assembleServer(
   const usage = {
     get: (mode: boolean | 'normal' | 'refresh' | 'cached' | 'turn', session?: string | null, accountId?: string | null, engineHint?: EngineId | null) => {
       if (!accountsOpen()) return Promise.resolve(null);
-      const binding = session ? engines.get(session) : null;
-      if (binding && !isEngineId(binding.engine)) return Promise.resolve(null);
+      const binding = session ? sessionStore.binding(session) : null;
+      if (binding && !isMainEngineId(binding.engine)) return Promise.resolve(null);
       const effEngine = engineHint ?? binding?.engine;
       if (mode === 'cached' && (effEngine === 'codex' || effEngine === 'agy')) {
         // 不经 active()/accountKind()：缓存未命中也不补读登录文件。
@@ -1827,7 +1746,7 @@ async function assembleServer(
     let count = 0;
     for (const session of manager.listActiveSessions()) {
       if (!session.running) continue;
-      const engine = 'engine' in session ? session.engine : engines.knownEngineId(session.id);
+      const engine = 'engine' in session ? session.engine : sessionStore.knownEngineId(session.id);
       if (typeof engine !== 'string' || familyForBackend(engine) !== family || (id !== undefined && session.accountId !== id)) continue;
       count++;
     }
@@ -1877,6 +1796,8 @@ async function assembleServer(
   };
   accounts = new Accounts({
     store,
+    boundAccount: (sid) => sessionStore.boundClaudeAccount(sid),
+    boundClaudeAccountIds: () => sessionStore.boundClaudeAccountIds(),
     hostBlocked: id => accounts?.isKiro(id) ? kiroBlocked(id) : hostGate('claude', id),
     isolated: vmMode,
     vmLogin: vmMode ? {
@@ -1928,6 +1849,7 @@ async function assembleServer(
       if (e.notify === 'reload' || e.notify === 'refresh' || e.reset) notifySubagentAccounts();
     },
   });
+  sessionStore.setClaudeAccountChecker((accountId) => accounts?.isAccountAvailable(accountId) ?? false);
   // 装配未完成时不能调用完整 stop（后面的资源尚未初始化）。先接管账号引用，监听前再移交给 stop。
   let stopSnapshots: (() => void) | undefined;
   let unregisterHook: (() => void) | undefined;
@@ -2554,7 +2476,18 @@ async function assembleServer(
       });
       const out = await runAuxiliaryText(
         { factory: titleTextFactory, quota: delegateQuota },
-        { route, systemPrompt, userMessage, timeoutMs: 20_000 },
+        {
+          route,
+          systemPrompt,
+          userMessage,
+          timeoutMs: 20_000,
+          onUsage: createAuxiliaryUsageRecorder({
+            idPrefix: `keep-login-rule:${ctx.siteId}`,
+            agent: 'keep-login-rule',
+            session: null,
+            resolveAccountKind: (backend, account) => textAccountKind(backend, account) ?? fallbackKind(backend),
+          }),
+        },
       );
       const raw = out.text.trim().replace(/^```(?:json)?\s*/i, '').replace(/\s*```$/, '');
       const parsed = JSON.parse(raw) as { summary?: unknown; rule?: unknown };
@@ -2741,7 +2674,7 @@ async function assembleServer(
   const terminals = new TerminalManager({ workspaces, dataDir: dataHome });
   const sessionActivity = new SessionActivityService({
     sessions,
-    forkSrcOf: (id) => store.state.forks[id]?.src ?? null,
+    forkSrcOf: (id) => sessionStore.forkOf(id)?.src ?? null,
     delegateRecord,
     liveDelegateIndex: (id) => manager.liveDelegateIndex(id),
   });
@@ -2815,6 +2748,7 @@ async function assembleServer(
     webDist,
     workspaces,
     sessions,
+    sessionStore,
     manager,
     account,
     accounts,

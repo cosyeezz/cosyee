@@ -5,7 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { SessionConfig } from '@cosyee/shared';
-import { Manager, type SessionConfigStore } from '../../claude/manager.js';
+import { Manager } from '../../claude/manager.js';
 import * as bin from '../../cli/process.js';
 import type { RunnerTimings } from '../../claude/runnerTypes.js';
 import { QueueStore } from '../../claude/queueStore.js';
@@ -14,7 +14,7 @@ import { Sessions } from '../../sessions.js';
 import { DotState } from '../../state.js';
 import { StopStore } from '../../stops.js';
 import { StateStore } from '../../workspaces.js';
-import { SessionEngines } from '../sessionEngines.js';
+import { SessionStore } from '../../session/store.js';
 import { createPiAdapter } from '../adapters/pi/index.js';
 import { LocalEngine } from '../runtime/engine.js';
 import { RuntimeGate } from '../runtime/index.js';
@@ -522,6 +522,10 @@ function createSwitchHarness(engine: NativeEngine, opts: { timings?: Partial<Run
   fs.writeFileSync(behaviorFile, JSON.stringify({}));
 
   const win = process.platform === 'win32';
+  vi.stubEnv('COSYEE_HOME', home);
+  const stateDir = path.join(home, 'state');
+  fs.mkdirSync(stateDir, { recursive: true });
+  const state = new StateStore(path.join(stateDir, 'state.json'));
   const accountDir = (eng: NativeEngine, id: string) =>
     path.join(home, `${eng}-accounts`, id);
   for (const id of ['a', 'b']) {
@@ -599,18 +603,22 @@ function createSwitchHarness(engine: NativeEngine, opts: { timings?: Partial<Run
     database: path.join(home, 'engine.db'),
   }) as unknown as Omit<LocalDualOptions, 'createAppTools'>);
 
-  const state = new StateStore(path.join(home, 'state.json'));
   const dots = new DotState(state);
   const stops = new StopStore(state);
   const queues = new QueueStore(home);
   const sessions = new Sessions(dots);
-  const engines = new SessionEngines(path.join(home, 'bindings.json'));
-  engines.set(SID, { engine, accountId: 'a' });
+  const sessionStore = new SessionStore({ state, enginesFile: path.join(home, 'bindings.json') });
+  sessionStore.bind(SID, { engine, accountId: 'a' });
   const promptStore = new PromptStore(home);
-  const configsMap: Record<string, SessionConfig> = { [SID]: { ...DEFAULT_CONFIG[engine] } };
-  const configs: SessionConfigStore = {
-    get: id => configsMap[id] ?? { ...DEFAULT_CONFIG[engine] },
-    set(id, cfg) { configsMap[id] = { ...cfg }; },
+  sessionStore.setConfig(SID, { ...DEFAULT_CONFIG[engine] });
+  const configs = {
+    get: (id: string) => sessionStore.configOf(id) ?? { ...DEFAULT_CONFIG[engine] },
+    set: (id: string, cfg: SessionConfig) => sessionStore.setConfig(id, cfg),
+  };
+  const engines = {
+    get: (id: string) => sessionStore.binding(id),
+    set: (id: string, b: { engine: NativeEngine; accountId?: string; nativeId?: string }) => sessionStore.bind(id, b),
+    has: (id: string) => sessionStore.hasEngineBinding(id),
   };
   const engineAccount = (eng: string, id?: string) => {
     if (eng !== engine) return null;
@@ -629,8 +637,7 @@ function createSwitchHarness(engine: NativeEngine, opts: { timings?: Partial<Run
     retryPollMs: 0,
     deferRecover: true,
     accounts: claudeAccounts as never,
-    engines,
-    configs,
+    sessionStore,
     engineAccount,
     engineLoggedIn: (eng, id) => eng === engine && (id === 'a' || id === 'b'),
   });
@@ -680,6 +687,8 @@ function createSwitchHarness(engine: NativeEngine, opts: { timings?: Partial<Run
     disposed = true;
     await manager.shutdown();
     await dual.dispose();
+    await state.idle().catch(() => {});
+    state.closeAccounts();
     if (root.startsWith(os.tmpdir() + path.sep) && path.basename(root).startsWith('cosyee-')) {
       fs.rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
     }
@@ -864,7 +873,7 @@ describe.each<NativeEngine>(['codex', 'pi', 'agy'])('换号加载 - %s', engine 
   }, 30_000);
 
   it('S6: 目标进程加载卡死时按时限失败并回滚到原账号，且杀掉卡死子进程', async () => {
-    const h = createSwitchHarness(engine, { timings: { requestTimeoutMs: 350 } });
+    const h = createSwitchHarness(engine, { timings: { requestTimeoutMs: 1_500 } });
     await seedSession(h);
 
     h.setBehavior({ b: { mode: 'hangLoad' } });

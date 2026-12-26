@@ -3,10 +3,10 @@ import { randomUUID } from 'node:crypto';
 import {
   ALIAS_ORDER,
   claudeModelDisplayName,
-  contextWindowOf,
   EFFORTS,
   effortsFor,
   hasModelMapping,
+  resolveContextWindow,
   type ApiModelMap,
   type CachePoint,
   type CliModel,
@@ -102,7 +102,7 @@ export function extractCompactUsage(
       const total = input + create + read;
       if (total <= 0) continue;
       const winVal = posTok(u.contextWindow ?? u.context_window);
-      const win = winVal > 0 ? winVal : contextWindowOf(model);
+      const win = resolveContextWindow({ measured: winVal, model }).tokens;
       const id = entries.length > 1 ? `compact-${tag}-${model}` : `compact-${tag}`;
       out.push({
         point: { id, turn: 0, input, create, read, rate: (read / total) * 100, output, model, at },
@@ -134,7 +134,7 @@ export function extractCompactUsage(
           ...(model ? { model } : {}),
           at,
         },
-        window: contextWindowOf(model),
+        window: resolveContextWindow({ model }).tokens,
       });
     }
   }
@@ -407,7 +407,7 @@ export function claudeNativeCompactWindow(model: string | null | undefined, apiM
     const mapped = apiMap.alias[bare]?.id;
     if (mapped) effective = mapped;
   }
-  const win = contextWindowOf(effective ?? undefined);
+  const win = resolveContextWindow({ model: effective }).tokens;
   if (win === null) return null;
   const windowSetting = nativeCompactTokens(win) + CLAUDE_COMPACT_BUFFER;
   return windowSetting < win ? windowSetting : null;

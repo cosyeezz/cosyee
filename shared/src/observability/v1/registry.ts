@@ -62,7 +62,7 @@ const idKeys = new Set(['machineId', 'instanceId', 'sessionId', 'operationId', '
   'traceId', 'spanId', 'parentSpanId', 'workerId', 'chunkId', 'versionId', 'referenceId', 'generationId'])
 const statuses = new Set(['ok', 'error', 'cancelled', 'accepted', 'terminated', 'waiting', 'started', 'stopped', 'retry', 'conflict', 'denied', 'missing',
   'failed', 'failure', 'timeout', 'slow', 'warning', 'critical', 'severe', 'urgent', 'rejected'])
-const validId = (s: unknown): s is string => typeof s === 'string' && s.length <= 128 && /^[A-Za-z0-9_-]+$/.test(s)
+export const validId = (s: unknown): s is string => typeof s === 'string' && s.length <= 128 && /^[A-Za-z0-9_-]+$/.test(s)
 const positive = (v: unknown): v is number => typeof v === 'number' && Number.isFinite(v) && v >= 0
 function fields(map: unknown, domains?: Domains) {
   if (!map || typeof map !== 'object' || Array.isArray(map)) return

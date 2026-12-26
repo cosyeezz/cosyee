@@ -7,7 +7,7 @@ import type {
 } from '@cosyee/shared';
 import {
   EngineFault, fault, isNotSent, type DriverEvent, type DriverMessage, type DriverSession, type EngineSession, type PathMap, type PlacementTarget,
-  type SessionParent,
+  type ResolvedResources, type SessionParent,
 } from '../contract.js';
 import { formatCardReply } from '../shared/planReply.js';
 import { accountKey, asFault, resolveResources, supported, userFrame } from './common.js';
@@ -83,10 +83,13 @@ export class Session implements EngineSession {
   readonly registry;
   readonly stream: SessionEvents;
   live?: DriverSession;
+  activeResources?: ResolvedResources;
   tools = new Set<string>();
   paths?: PathMap;
   private target?: PlacementTarget;
   restart = false;
+  /** 启动读过设置之后设置又变了，接管后按 restart 处理 */
+  launchStale = false;
   private invalid = false;
   private chain = Promise.resolve();
   private generation = 0;
@@ -124,6 +127,8 @@ export class Session implements EngineSession {
   private temporaryCompaction: unknown;
   private queueHeld = false;
   private queueRecovery?: QueueRecovery;
+  /** 为应用新设置换进程时保管的续发资格，暂停会一并作废 */
+  private carriedRecovery?: QueueRecovery;
   private pendingDelivery?: Delivery;
   private get pending() { return this.pendingDelivery; }
   private set pending(next: Delivery | undefined) {
@@ -367,6 +372,22 @@ export class Session implements EngineSession {
       percent: usedTokens !== null && windowTokens ? usedTokens * 100 / windowTokens : null,
       ...(compactAt !== undefined && { compactAt }) });
     this.contextResetAt = asOf;
+  }
+
+  /** 冷会话（无运行中驱动）改模型后清掉旧模型的窗口、百分比与压缩线并落盘 */
+  clearModelContext() {
+    const old = this.current.context ?? this.record.lastContext;
+    if (!old || (old.windowTokens === null && old.percent === null && old.compactAt === undefined)) return;
+    const asOf = Date.now();
+    this.stream.publish('context', {
+      usedTokens: old.usedTokens,
+      windowTokens: null,
+      percent: null,
+      estimated: old.estimated,
+      asOf,
+    });
+    this.contextResetAt = asOf;
+    this.saveContext();
   }
 
   /** 压缩已完成：引擎报过新用量就保存，否则作废压缩前的值。before 为 undefined 表示没收到开始事件 */
@@ -685,6 +706,12 @@ export class Session implements EngineSession {
       && this.current.queue === recovery.queue;
   }
 
+  /** 两轮之间仍有效的续发资格 */
+  private get idleRecovery() {
+    const recovery = this.queueRecovery;
+    return recovery && !this.busy && this.currentRecovery(recovery) ? recovery : undefined;
+  }
+
   private indexHeld(items: readonly EngineQueueItem[]) {
     this.hasBlocked = items.some(item => !this.deliverable(item));
     this.hasRestartHeld = this.hasBlocked && items.some(item => item.heldReason === 'restart');
@@ -753,7 +780,7 @@ export class Session implements EngineSession {
     const active = this.selectQueue(items);
     if (refreshHeld) this.indexHeld(active);
     this.queueHeld = false;
-    // 仅开轮提交后的原队尾继承资格。发布可同步重入，其他改队一律清除。
+    // 仅开轮提交后的原队尾，以及两轮之间队首没变的增减继承资格。发布可同步重入，其他改队一律清除。
     this.queueRecovery = recovery && this.hasBlocked ? { ...recovery, queue: items } : undefined;
     this.stream.publish('queue', { items });
   }
@@ -1209,6 +1236,7 @@ export class Session implements EngineSession {
     }
     const wasAutoTurn = this.autoTurn;
     this.live = undefined;
+    this.activeResources = undefined;
     this.autoTurn = false;
     if (wasAutoTurn && this.current.settings.permissionMode !== 'plan') {
       const published = this.stream.publish('settings', { permissionMode: 'plan' });
@@ -1294,12 +1322,17 @@ export class Session implements EngineSession {
           return;
         }
         break;
-      case 'context':
+      case 'context': {
         this.contextResetAt = undefined;
+        const prevSaved = this.record.lastContext;
         this.stream.publish('context', event.data, ts);
-        // 回合内等结束时一起保存；空闲时报来的空值不代表用量变了。
-        if (!this.current.turn && event.data.usedTokens !== null) this.saveContext();
+        // 回合内等结束时一起保存；空闲时报来的空值若未改变窗口/压缩线，不覆盖已保存用量。
+        const windowChanged = !!prevSaved && (
+          event.data.windowTokens !== prevSaved.windowTokens || event.data.compactAt !== prevSaved.compactAt
+        );
+        if (!this.current.turn && (event.data.usedTokens !== null || windowChanged)) this.saveContext();
         return;
+      }
       case 'steer.consumed': {
         const pending = this.steering.get(event.data.messageId);
         if (pending && this.current.turn?.turnId === pending.turnId && this.current.queue.includes(pending.item)) {
@@ -1433,7 +1466,21 @@ export class Session implements EngineSession {
     }
   }
 
-  start() { return this.startFor('normal'); }
+  start(): Promise<DriverSession> {
+    return this.live && this.restart && !this.busy && !this.unknown.size ? this.reload() : this.startFor('normal');
+  }
+
+  /** 为应用新设置换进程。记录和队列都没变时，暂扣项的续发资格跟到新进程。 */
+  async reload(stopFirst = false): Promise<DriverSession> {
+    this.carriedRecovery = this.idleRecovery;
+    try {
+      if (stopFirst) await this.stop();
+      const live = await this.startFor('normal');
+      const next = this.carriedRecovery && { ...this.carriedRecovery, live, generation: this.generation };
+      if (next && this.currentRecovery(next)) this.queueRecovery = next;
+      return live;
+    } finally { this.carriedRecovery = undefined; }
+  }
 
   async startSwitch(previous: RecordData, next: RecordData) {
     const change = { previous, committed: false };
@@ -1481,8 +1528,13 @@ export class Session implements EngineSession {
     const r = this.record;
     const placement = this.registry.placement;
     if (this.live) {
-      placement.check(r.account, this.target);
-      return this.live;
+      if (this.restart && !this.busy && !this.unknown.size) {
+        await this.stop();
+        this.checkStart();
+      } else {
+        placement.check(r.account, this.target);
+        return this.live;
+      }
     }
     if (this.startup) throw fault('CONFLICT', '引擎正在启动');
     const guard = purpose === 'recovery' && this.persistent ? this.guardRecovery(r, retain) : undefined;
@@ -1552,6 +1604,7 @@ export class Session implements EngineSession {
         void released.catch(onCleanupError);
       };
       this.stream.publish('status', { status: 'starting' });
+      let startedResources: ResolvedResources | undefined;
       const live = await attempt.run(async (emit) => {
         await this.engine.account(r.account);
         check();
@@ -1559,6 +1612,7 @@ export class Session implements EngineSession {
         check();
         this.target = placement.check(r.account);
         this.paths = paths;
+        this.launchStale = false;
         const request = { ...this.engine.request(r), paths };
         check();
         const { resources, systemPrompt, mounts } = await resolveResources(this.registry.resources, request);
@@ -1568,6 +1622,7 @@ export class Session implements EngineSession {
         const cwd = paths?.toGuest(r.cwd) ?? r.cwd;
         r.paths = paths ? [{ guest: cwd, host: r.cwd }, ...mounts.map(({ host, guest }) => ({ host, guest }))] : undefined;
         this.tools = new Set(resources.cosyeeTools.map((t) => t.name));
+        startedResources = resources;
         placement.check(r.account, this.target);
         check();
         startup.startingRecovery = purpose === 'recovery';
@@ -1620,6 +1675,8 @@ export class Session implements EngineSession {
           }
           check();
           this.live = session;
+          this.activeResources = startedResources;
+          this.restart = this.launchStale;
         },
         onCleanupError,
       });
@@ -1869,11 +1926,18 @@ export class Session implements EngineSession {
   private async pump(allowRecovery = true, onUnconfirmed?: () => void) {
     if (this.suspended || this.failedStart || this.busy || this.unknown.size || !this.live) return;
     if (this.restart) {
-      await this.stop();
       await this.start();
+      // 换进程期间提交的撤回、换号和新消息排在本次之后，先让它们执行，再决定发哪一条。
+      this.schedule();
+      return;
     }
     const item = this.activeQueue[0];
     if (!item || this.queueHeld) return;
+    // 预热自己不续发暂扣项，也不能用掉已授权的资格，交给排在后面的泵送。
+    if (!allowRecovery && this.idleRecovery) {
+      this.schedule();
+      return;
+    }
     // 先取走资格，拒收或启动失败不能留给下一次 pump。普通队首也要传递到后续暂扣项。
     const recovery = this.queueRecovery;
     this.queueRecovery = undefined;
@@ -2033,7 +2097,7 @@ export class Session implements EngineSession {
     }
     const steerTurn = item.mode === 'steer' ? this.current.turn : undefined;
     if (this.persistent) this.enqueueBound(item);
-    this.queue([...this.current.queue, item], false);
+    this.queue([...this.current.queue, item], false, this.idleRecovery);
     // 暂扣后的消息不能借立即发送或插话越过。
     if (behindHeld) {
       this.schedule();
@@ -2154,7 +2218,7 @@ export class Session implements EngineSession {
       if (queue !== this.current.queue && !this.current.queue.includes(item)) return false;
       const resume = item === this.activeQueue[0] && !this.deliverable(item);
       if (this.persistent && !this.store.receipts.withdraw(this.sessionId, id)) return false;
-      this.queue(this.current.queue.filter(q => q !== item));
+      this.queue(this.current.queue.filter(q => q !== item), this.hasBlocked, item === this.activeQueue[0] ? undefined : this.idleRecovery);
       if (resume) this.schedule();
       return true;
     });
@@ -2227,6 +2291,8 @@ export class Session implements EngineSession {
   suspend(): Promise<boolean> {
     // 在发出中断前锁住旧回合；连续中断或驱动退出都不能解除暂停。
     this.suspended ??= this.current.turn?.turnId ?? this.prompting?.delivery.turnId;
+    // 两轮之间没有回合可锁，暂扣的消息不再自动续发。
+    this.queueRecovery = this.carriedRecovery = undefined;
     return this.interrupt();
   }
 
@@ -2237,7 +2303,9 @@ export class Session implements EngineSession {
     if (id && this.persistent && this.current.turn?.turnId !== id) this.store.finishInflight(this.sessionId, id);
   }
 
-  interrupt(o?: { turnId?: string }, accepted = cancelRequest?.()): Promise<boolean> {
+  interrupt(o?: { turnId?: string }, accepted?: ReturnType<NonNullable<typeof cancelRequest>>): Promise<boolean> {
+    const turnId = o?.turnId ?? this.prompting?.delivery.turnId ?? this.current.turn?.turnId ?? this.pending?.turnId;
+    const accept = accepted ?? cancelRequest?.(turnId ? { turnId } : undefined);
     const control = this.prompting;
     if (control) {
       const target = control.delivery.turnId;
@@ -2247,11 +2315,11 @@ export class Session implements EngineSession {
         this.check();
         this.checkWritable();
         if (this.live !== control.live || this.current.turn?.turnId !== target) return false;
-        if (control.settled) return this.interrupt({ turnId: target }, accepted);
+        if (control.settled) return this.interrupt({ turnId: target }, accept);
         if (this.prompting !== control) return false;
         this.interruptedTurn = target;
         try { await control.live.interrupt(); } catch (error) { throw asFault(error); }
-        accepted?.(this, target);
+        accept?.(this, target);
         return true;
       });
     }
@@ -2261,7 +2329,7 @@ export class Session implements EngineSession {
       if (!id || !this.live || id !== requested) return false;
       this.interruptedTurn = id;
       await this.live.interrupt();
-      accepted?.(this, id);
+      accept?.(this, id);
       return true;
     });
   }

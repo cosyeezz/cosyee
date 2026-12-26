@@ -12,10 +12,13 @@ import type { V2MainEngine } from './engine/host/mainEngine.js';
 import { BackendError, type BackendResult, type BackendRunOptions, type DelegateBackend } from './delegate/backend.js';
 import { ClaudeStreamTranslator } from './delegate/parse/claude.js';
 import { DelegateJobs } from './delegate/jobs.js';
-import { CosyeeMcp, DELEGATE_TOOL_NAME, DELEGATE_TOOL_NAMES, NATIVE_SUBAGENT_TOOLS } from './delegate/mcp.js';
+import { DELEGATE_TOOL_NAME, DELEGATE_TOOL_NAMES, NATIVE_SUBAGENT_TOOLS } from './delegate/mcp.js';
+import type { RunnerInit } from './claude/runnerTypes.js';
+import type { ResourceRequest } from './engine/contract.js';
+import { definitions } from './engine/host/appResources.js';
 import type { DelegateIdRecord, PersistedJobs } from './delegate/record.js';
 import { startServer } from './server.js';
-import { testDual } from './engine/testing/testDual.js';
+import { testDual, testSessionStore } from './engine/testing/testDual.js';
 
 const noGit = async () => {
   throw new Error('no git');
@@ -209,7 +212,7 @@ process.stdin.on('end', () => {
       models: async () => ({ models: [], current: null, at: 0 }),
       run: async () => ({ stopReason: 'end_turn', response: '', sessionId: 's', toolCalls: 0 }),
     });
-    const m = new Manager({
+    const m = new Manager({ sessionStore: testSessionStore(),
       dual: testDual(),
       dots: {} as never,
       sessions: {} as never,
@@ -279,7 +282,7 @@ process.stdin.on('end', () => {
       models: async () => ({ models: [], current: null, at: 0 }),
       run: async () => ({ stopReason: 'end_turn', response: '', sessionId: 's', toolCalls: 0 }),
     });
-    const m = new Manager({
+    const m = new Manager({ sessionStore: testSessionStore(),
       dual: testDual(),
       dots: {} as never,
       sessions: {} as never,
@@ -316,7 +319,7 @@ process.stdin.on('end', () => {
       models: async () => ({ models: [], current: null, at: 0 }),
       run: async () => ({ stopReason: 'end_turn', response: '', sessionId: 's', toolCalls: 0 }),
     });
-    const m = new Manager({
+    const m = new Manager({ sessionStore: testSessionStore(),
       dual: testDual(),
       dots: {} as never,
       sessions: {} as never,
@@ -786,33 +789,44 @@ setInterval(() => {}, 1000);
     expect(runs[3]!.tools).toBeUndefined();
   });
 
-  it('CosyeeMcp tools/list 动态按最新磁盘智能体与 disabledAgents 刷新 delegate 工具描述', async () => {
+  it('appResources.definitions 动态按最新磁盘智能体与 disabledAgents 刷新 delegate 工具描述', () => {
     const ws = fs.mkdtempSync(path.join(tmp, 'mcp-refresh-'));
     const agentsDir = path.join(ws, '.claude', 'agents');
     let disabled: string[] = [];
-    const stubBackend: DelegateBackend = {
-      id: 'claude',
-      label: 'Claude',
-      available: () => true,
-      models: async () => ({ models: [], current: null, at: 0 }),
-      run: async () => ({ stopReason: 'end_turn', response: 'ok', sessionId: 's', toolCalls: 0 }),
+    const req: ResourceRequest = {
+      type: 'claude',
+      accountId: 'a',
+      sessionId: 's',
+      cwd: ws,
+      kind: 'chat',
+      ephemeral: false,
+      unattended: false,
     };
-    const jobs = new DelegateJobs({ git: noGit });
-    const mcp = new CosyeeMcp({
-      jobs,
-      ctx: () => ({ cwd: ws, backend: stubBackend, agents: { configDir: '', cwd: ws, disabled } }),
-    });
-
-    const delegateAgentDesc = async () => {
-      const res = await mcp.handle({ jsonrpc: '2.0', id: 1, method: 'tools/list' });
-      const tool = (res.result.tools as { name: string; inputSchema: { properties: { agent: { description: string } } } }[]).find(
-        (t) => t.name === 'delegate',
-      )!;
-      return tool.inputSchema.properties.agent.description;
+    const delegateAgentDesc = () => {
+      const list = definitions(
+        {
+          engine: 'claude',
+          accountId: 'a',
+          onNativeId() {},
+          init: {
+            sessionId: 's',
+            cwd: ws,
+            isNew: true,
+            config: { model: 'sonnet', effort: 'medium' },
+            hooks: {},
+            delegateJobs: {},
+            account: { id: 'a', dir: '' },
+            disabledAgents: () => disabled,
+          } as unknown as RunnerInit,
+        },
+        req,
+      );
+      const tool = list.find((t) => t.name === 'delegate')!;
+      return (tool.inputSchema as { properties: { agent: { description: string } } }).properties.agent.description;
     };
 
     // 1. 初始列出四个核心类型
-    const d0 = await delegateAgentDesc();
+    const d0 = delegateAgentDesc();
     expect(d0).toContain('- research:');
     expect(d0).toContain('- verify:');
     expect(d0).toContain('- implement:');
@@ -823,11 +837,11 @@ setInterval(() => {}, 1000);
     fs.mkdirSync(agentsDir, { recursive: true });
     const mdPath = path.join(agentsDir, 'research.md');
     fs.writeFileSync(mdPath, ['---', 'name: research', 'description: Custom research override', '---', 'Body'].join('\n'));
-    expect(await delegateAgentDesc()).toContain('- research: Custom research override');
+    expect(delegateAgentDesc()).toContain('- research: Custom research override');
 
     // 3. 禁用 research -> 从 agent 参数说明消失
     disabled = ['research'];
-    const dOff = await delegateAgentDesc();
+    const dOff = delegateAgentDesc();
     expect(dOff).not.toContain('- research:');
     expect(dOff).toContain('- verify:');
     expect(dOff).toContain('- implement:');
@@ -835,13 +849,13 @@ setInterval(() => {}, 1000);
 
     // 4. 全部禁用四个核心类型 -> 降级为简短说明
     disabled = ['research', 'verify', 'implement', 'ui-review'];
-    expect(await delegateAgentDesc()).toBe(
+    expect(delegateAgentDesc()).toBe(
       'Which agent runs it, by name. Required for a new task (no default); omit when continuing with conversation_id to keep its agent. See delegate_agents for the available agents.',
     );
 
     // 5. 恢复并删除覆盖 -> 回到内置描述
     disabled = [];
     fs.unlinkSync(mdPath);
-    expect(await delegateAgentDesc()).toContain('- research: Read-only deep research:');
+    expect(delegateAgentDesc()).toContain('- research: Read-only deep research:');
   });
 });

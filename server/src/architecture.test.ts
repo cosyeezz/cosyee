@@ -1,0 +1,575 @@
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import ts from 'typescript';
+import { beforeAll, describe, expect, it } from 'vitest';
+import {
+  compareRuleR1,
+  compareRuleR2,
+  compareRuleR3,
+  compareRuleR4,
+  compareRuleR5,
+  compareRuleR6,
+  formatRuleDiff,
+  loadExceptions,
+  shrinkExceptions,
+  sortExceptions,
+  type ArchitectureExceptions,
+} from './architecture/exceptions.ts';
+import { isR3EntryFile, isR3ForbiddenTarget } from './architecture/rules.ts';
+import {
+  scanArchitecture,
+  scanR2InSourceFile,
+  scanR5InSourceFile,
+  scanR5ShadowInterfacesInSourceFile,
+  type ArchitectureScanResult,
+  type R2Hit,
+  type R5Hit,
+  type R5ShadowInterfaceHit,
+} from './architecture/scanner.ts';
+
+const here = path.dirname(fileURLToPath(import.meta.url));
+const repoRoot = path.resolve(here, '../..');
+const exceptionsPath = path.join(here, 'architecture/exceptions.json');
+
+/** 在内存中构建微型 TypeScript Program，避免向 server/src 写入任何探针文件 */
+function createInMemoryProgram(files: Record<string, string>): {
+  program: ts.Program;
+  checker: ts.TypeChecker;
+} {
+  const options: ts.CompilerOptions = {
+    target: ts.ScriptTarget.ESNext,
+    module: ts.ModuleKind.ESNext,
+    strict: true,
+    noLib: true,
+  };
+  const normFiles = new Map<string, string>();
+  // 极简内置类型声明，支撑 Array/Set/Record/Object.assign 的类型检查
+  const miniLib = `
+    interface Array<T> {
+      includes(searchElement: T): boolean;
+      push(...items: T[]): number;
+      splice(start: number, deleteCount?: number): T[];
+    }
+    interface ReadonlyArray<T> { includes(searchElement: T): boolean; }
+    interface Set<T> { has(value: T): boolean; add(value: T): this; delete(value: T): boolean; }
+    interface ReadonlySet<T> { has(value: T): boolean; }
+    interface Map<K, V> { set(key: K, value: V): this; delete(key: K): boolean; get(key: K): V | undefined; }
+    type Record<K extends keyof any, T> = { [P in K]: T };
+    type Pick<T, K extends keyof T> = { [P in K]: T[P] };
+    interface ObjectConstructor {
+      assign<T extends {}, U>(target: T, source: U): T & U;
+      keys(o: object): string[];
+    }
+    declare var Object: ObjectConstructor;
+  `;
+  normFiles.set('/__mini_lib__.d.ts', miniLib);
+  for (const [k, v] of Object.entries(files)) normFiles.set(k, v);
+
+  const host: ts.CompilerHost = {
+    getSourceFile: (fileName, languageVersion) => {
+      const content = normFiles.get(fileName);
+      if (content === undefined) return undefined;
+      return ts.createSourceFile(fileName, content, languageVersion, true);
+    },
+    writeFile: () => {},
+    getDefaultLibFileName: () => '/__mini_lib__.d.ts',
+    useCaseSensitiveFileNames: () => true,
+    getCanonicalFileName: f => f,
+    getCurrentDirectory: () => '/',
+    getNewLine: () => '\n',
+    fileExists: f => normFiles.has(f),
+    readFile: f => normFiles.get(f),
+    directoryExists: () => true,
+    getDirectories: () => [],
+  };
+  const program = ts.createProgram([...normFiles.keys()], options, host);
+  return { program, checker: program.getTypeChecker() };
+}
+
+describe('架构边界与依赖方向检查', () => {
+  let scan!: ArchitectureScanResult;
+  let exceptions!: ArchitectureExceptions;
+
+  beforeAll(() => {
+    scan = scanArchitecture(repoRoot, {
+      collectR5WithAllowedOwnersFor: ['server/src/toolProfiles.ts'],
+    });
+    exceptions = loadExceptions(exceptionsPath);
+    console.info(
+      `[architecture] scan timings: program=${scan.timingsMs.program}ms, scan=${scan.timingsMs.scan}ms, total=${scan.timingsMs.total}ms`,
+    );
+  }, 120_000);
+
+  it('R1: engine/adapters 与 engine/runtime 不得新增对 engine/ 以外 server/src 的引用', () => {
+    const diff = compareRuleR1(scan, exceptions);
+    expect(diff.added.length + diff.stale.length, formatRuleDiff(diff)).toBe(0);
+  });
+
+  it('R2: engine/adapters 与 engine/runtime 不得新增按 SessionKind 分支的判断', () => {
+    const diff = compareRuleR2(scan, exceptions);
+    expect(diff.added.length + diff.stale.length, formatRuleDiff(diff)).toBe(0);
+  });
+
+  it('R3: http/ws/路由入口不得直接引用 sessions.ts 或引擎存储', () => {
+    const diff = compareRuleR3(scan, exceptions);
+    expect(diff.added.length + diff.stale.length, formatRuleDiff(diff)).toBe(0);
+  });
+
+  it('R4: 按引擎名字面量判断的次数只许减少、不许增加', () => {
+    const diff = compareRuleR4(scan, exceptions);
+    expect(diff.added.length + diff.stale.length, formatRuleDiff(diff)).toBe(0);
+  });
+
+  it('R5: 同一事实的写入口只许收口、不许新增', () => {
+    const diff = compareRuleR5(scan, exceptions);
+    expect(diff.added.length + diff.stale.length, formatRuleDiff(diff)).toBe(0);
+    expect(
+      scan.r5ShadowInterfaces,
+      '不得另起独立接口声明 PersistedState 按会话字典字段，应使用 Pick<PersistedState, ...>',
+    ).toEqual([]);
+  });
+
+  it('R5: includeAllowedOwners 时可识别 toolProfiles.ts 对 sessionProfiles 的全部写入', () => {
+    const hits = (scan.r5WithAllowedOwners ?? []).filter(
+      h => h.file === 'server/src/toolProfiles.ts' && h.field === 'sessionProfiles',
+    );
+    expect(hits.length).toBeGreaterThanOrEqual(4);
+    const snippets = hits.map(h => h.snippet);
+    expect(snippets.some(s => s.includes('delete this.state.sessionProfiles['))).toBe(true);
+    expect(snippets.some(s => s.includes('map[sessionId] = profileId'))).toBe(true);
+    expect(snippets.some(s => s.includes('delete map['))).toBe(true);
+  });
+
+  it('R6: server/src 不得新增从真实生产入口不可达的文件', () => {
+    const diff = compareRuleR6(scan, exceptions);
+    expect(diff.added.length + diff.stale.length, formatRuleDiff(diff)).toBe(0);
+  });
+
+  it('exceptions.json 按规则与文件排序，且六条规则原因均非空', () => {
+    expect(exceptions).toEqual(sortExceptions(exceptions));
+    for (const e of exceptions.R1) expect(e.reason.trim().length, `R1 ${e.from} -> ${e.to}`).toBeGreaterThan(0);
+    for (const e of exceptions.R2) expect(e.reason.trim().length, `R2 ${e.file}`).toBeGreaterThan(0);
+    for (const e of exceptions.R3) expect(e.reason.trim().length, `R3 ${e.from} -> ${e.to}`).toBeGreaterThan(0);
+    for (const e of exceptions.R4) expect(e.reason.trim().length, `R4 ${e.file}`).toBeGreaterThan(0);
+    for (const e of exceptions.R5) expect(e.reason.trim().length, `R5 ${e.fact} ${e.file}`).toBeGreaterThan(0);
+    for (const e of exceptions.R6) expect(e.reason.trim().length, `R6 ${e.file}`).toBeGreaterThan(0);
+  });
+
+  it('shrinkExceptions 只许减少条目，遇到新增越界时拒绝更新', () => {
+    const extraScan: ArchitectureScanResult = {
+      ...scan,
+      r6: [...scan.r6, 'server/src/__synthetic_unreachable__.ts'].sort(),
+    };
+    const rejected = shrinkExceptions(extraScan, exceptions);
+    expect(rejected.ok).toBe(false);
+    if (!rejected.ok) {
+      expect(rejected.added[0]).toContain('__synthetic_unreachable__.ts');
+    }
+
+    const withStale: ArchitectureExceptions = sortExceptions({
+      ...exceptions,
+      R6: [...exceptions.R6, { file: 'server/src/__synthetic_stale__.ts', reason: 'test' }],
+    });
+    const shrunk = shrinkExceptions(scan, withStale);
+    expect(shrunk.ok).toBe(true);
+    if (shrunk.ok) {
+      expect(shrunk.changed).toBe(true);
+      expect(shrunk.next.R6.some(e => e.file === 'server/src/__synthetic_stale__.ts')).toBe(false);
+    }
+  });
+});
+
+describe('架构扫描器规则夹具自测（内存源码，正例与反例）', () => {
+  it('R2: 识别类型收窄后的 SessionKind、includes、Set.has、Record 下标查表，且不误报事件/消息 kind', () => {
+    const code = `
+      type SessionKind = 'chat' | 'delegate' | 'automation' | 'oneshot';
+      interface Spec { kind: SessionKind }
+      interface DriverEvent { kind: 'chat' | 'delegate' | 'assistant' | 'exit' }
+
+      export function positive(s: Spec, kind: SessionKind, kindSet: Set<SessionKind>, table: Record<SessionKind, number>) {
+        // 1. || 右侧类型已收窄
+        const a = s.kind === 'delegate' || s.kind === 'automation';
+        // 2. 分支收窄后的属性访问
+        if (s.kind === 'oneshot') return 1;
+        if (s.kind === 'delegate') return 2;
+        // 3. 分支收窄后的形参变量
+        if (kind === 'automation') return 3;
+        if (kind !== 'delegate') return 4;
+        // 4. 数组 includes
+        const b = ['delegate', 'automation'].includes(s.kind);
+        // 5. Set.has
+        const c = kindSet.has(kind);
+        // 6. 以 kind 为下标查表
+        const d = table[kind];
+        return a && b && c ? d : 0;
+      }
+
+      export function negative(ev: DriverEvent, evSet: Set<string>, map: Record<string, number>) {
+        // 事件/消息的 kind 不是 SessionKind，全部不应误报
+        const a = ev.kind === 'chat' || ev.kind === 'delegate';
+        const b = ['delegate', 'chat'].includes(ev.kind);
+        const c = evSet.has(ev.kind);
+        const d = map[ev.kind];
+        switch (ev.kind) {
+          case 'chat': return 1;
+          default: return a && b && c ? d : 0;
+        }
+      }
+    `;
+    const { program, checker } = createInMemoryProgram({ '/r2-fixture.ts': code });
+    const sf = program.getSourceFile('/r2-fixture.ts')!;
+    const hits: R2Hit[] = [];
+    scanR2InSourceFile(sf, 'server/src/engine/adapters/fake/fixture.ts', checker, hits);
+
+    // 正例应命中全部 9 处（第 8 行 2 处 + 10/11/13/14/16/18/20 各 1 处）
+    expect(hits.map(h => h.line)).toEqual([8, 8, 10, 11, 13, 14, 16, 18, 20]);
+    // 反例（24~33 行）零误报
+    expect(hits.filter(h => h.line >= 24)).toEqual([]);
+  });
+
+  it('R3: 显式存储文件清单命中全部目标，非存储与非入口文件不误报', () => {
+    for (const target of [
+      'server/src/sessions.ts',
+      'server/src/engine/runtime/store.ts',
+      'server/src/engine/runtime/storeV2.ts',
+      'server/src/engine/runtime/deliveryReceipts.ts',
+      'server/src/engine/runtime/operations.ts',
+      'server/src/engine/sessionEngines.ts',
+      'server/src/claude/queueStore.ts',
+    ]) {
+      expect(isR3ForbiddenTarget(target), target).toBe(true);
+    }
+    for (const ok of [
+      'server/src/session/store.ts',
+      'server/src/engine/contract.ts',
+      'server/src/accounts/route.ts',
+      'server/src/http.ts',
+    ]) {
+      expect(isR3ForbiddenTarget(ok), ok).toBe(false);
+    }
+    expect(isR3EntryFile('server/src/http.ts')).toBe(true);
+    expect(isR3EntryFile('server/src/fooRoutes.ts')).toBe(true);
+    expect(isR3EntryFile('server/src/accounts/route.ts')).toBe(false);
+  });
+
+  it('R5: 识别括号访问、??=、delete、Object.assign、别名解构、集合变更、SQL REPLACE/INSERT OR、QueueStore 类型与任意文件写 session-engines.json', () => {
+    const typesDef = `
+      export interface PersistedState {
+        sessionConfigs: Record<string, { model: string }>;
+        unknownSessionConfigs?: Record<string, { model: string }>;
+        forks: Record<string, { src: string }>;
+        planOrigins: Record<string, { sessionId: string }>;
+        handoffOrigins: Record<string, { sessionId: string }>;
+        sendOrigins: Record<string, { sessionId: string }>;
+        sessionPeers?: Record<string, { machine: string }>;
+        sessionCreatedBy?: Record<string, string>;
+        plans: Record<string, { id: string }[]>;
+        replies?: Record<string, Record<string, string[]>>;
+        inflight: Record<string, { at: number }>;
+        accounts: {
+          list: unknown[];
+          active: string | null;
+          sessions: Record<string, string>;
+        };
+        features?: { placement?: string; observability?: boolean };
+      }
+      export interface PlacementState {
+        saved: string;
+        active: string;
+        problem?: string;
+      }
+      export interface FeatureSettings {
+        placement: PlacementState;
+      }
+      export class QueueStore {
+        write(id: string, items: unknown[]): void {}
+        upsert(id: string, item: unknown): void {}
+        remove(id: string, msgId: string): void {}
+        delete(id: string): void {}
+      }
+    `;
+
+    const positiveCode = `
+      import type { PersistedState, FeatureSettings, QueueStore } from './types';
+      declare const fs: { writeFileSync(p: string, d: string): void };
+
+      export function positive(s: PersistedState, settings: FeatureSettings, myQ: QueueStore, key: 'handoffOrigins' | 'sendOrigins', id: string) {
+        // 1. 括号访问与联合字面量下标
+        s['sessionConfigs'][id] = { model: 'm' };
+        s[key][id] = { sessionId: 'a' };
+        // 2. ??= 与别名
+        (s.unknownSessionConfigs ??= {})[id] = { model: 'u' };
+        const peers = (s.sessionPeers ??= {});
+        peers[id] = { machine: 'm1' };
+        // 3. 解构别名 + delete
+        const { accounts } = s;
+        delete accounts.sessions[id];
+        // 4. Object.assign（直接与宿主对象）
+        Object.assign(s.forks, { [id]: { src: 'x' } });
+        Object.assign(s, { planOrigins: {} });
+        // 5. 数组变更（非属主写入 plans -> session-state 越界）
+        s.plans[id].push({ id: 'p1' });
+        // 6. features 整体写入、回滚与 settings.placement.saved
+        const before = s.features;
+        s.features = { ...before, observability: true };
+        settings.placement.saved = 'wsl2';
+        s.features = before;
+        // 7. QueueStore 不依赖变量名，按类型识别
+        myQ.upsert(id, {});
+        // 8. SQL REPLACE INTO 与 INSERT OR ...
+        const sql1 = 'REPLACE INTO inputs(s,id,item) VALUES(?,?,?)';
+        const sql2 = 'INSERT OR IGNORE INTO sessions(id) VALUES(?)';
+        // 9. 任意文件写入 session-engines.json
+        fs.writeFileSync('session-engines.json', '{}');
+        return [sql1, sql2];
+      }
+    `;
+
+    const negativeCode = `
+      import type { PersistedState, FeatureSettings } from './types';
+      declare const fs: { readFileSync(p: string): string };
+
+      interface Unrelated {
+        sessionConfigs: Record<string, number>;
+        features: { placement?: string };
+      }
+
+      export function negative(s: PersistedState, settings: FeatureSettings, other: Unrelated, id: string) {
+        // 1. 同名但非 PersistedState 的类型不应误报
+        other.sessionConfigs[id] = 1;
+        other.features = { placement: 'direct' };
+        // 1b. FeatureSettings.placement.problem 不是运行位置配置，不应误报
+        settings.placement.problem = 'wsl unavailable';
+        // 2. 纯读取 PersistedState 不应误报
+        const x = s.sessionConfigs[id];
+        const keys = Object.keys(s.plans);
+        // 3. 同名变量 queueStore 但类型是 Map，不是 QueueStore，不应误报
+        const queueStore = new Map<string, number>();
+        queueStore.set('a', 1);
+        queueStore.delete('a');
+        // 4. SQL SELECT 不应误报
+        const q1 = 'SELECT * FROM inputs WHERE s=?';
+        const q2 = 'SELECT * FROM sessions WHERE id=?';
+        // 5. 纯读取 session-engines.json（文件无写操作）不应误报
+        const raw = fs.readFileSync('session-engines.json');
+        return [x, keys, q1, q2, raw];
+      }
+    `;
+
+    const { program, checker } = createInMemoryProgram({
+      '/types.ts': typesDef,
+      '/r5-positive.ts': positiveCode,
+      '/r5-negative.ts': negativeCode,
+    });
+
+    const posHits: R5Hit[] = [];
+    scanR5InSourceFile(program.getSourceFile('/r5-positive.ts')!, 'server/src/other.ts', checker, posHits);
+    const posFields = new Set(posHits.map(h => `${h.fact}:${h.field}`));
+    for (const expected of [
+      'session-binding:sessionConfigs',
+      'session-binding:handoffOrigins',
+      'session-binding:sendOrigins',
+      'session-binding:unknownSessionConfigs',
+      'session-binding:sessionPeers',
+      'session-binding:accounts.sessions',
+      'session-binding:forks',
+      'session-binding:planOrigins',
+      'session-state:plans',
+      'account-placement:features',
+      'account-placement:FeatureSettings.placement.saved',
+      'message-queue:QueueStore.upsert',
+      'message-queue:sql:inputs',
+      'session-binding:sql:sessions',
+      'session-binding:file:session-engines.json',
+    ]) {
+      expect(posFields.has(expected), `应命中 ${expected}，实际命中：${[...posFields].join(', ')}`).toBe(true);
+    }
+
+    // 同一文件若作为 plans 的登记负责模块（server/src/server.ts），写 plans 不算越界
+    const ownerHits: R5Hit[] = [];
+    scanR5InSourceFile(program.getSourceFile('/r5-positive.ts')!, 'server/src/server.ts', checker, ownerHits);
+    expect(ownerHits.some(h => h.fact === 'session-state' && h.field === 'plans')).toBe(false);
+
+    // 反例文件零误报
+    const negHits: R5Hit[] = [];
+    scanR5InSourceFile(program.getSourceFile('/r5-negative.ts')!, 'server/src/other.ts', checker, negHits);
+    expect(negHits).toEqual([]);
+  });
+
+  it('R5: ToolProfileState（Pick 派生）、独立接口守卫、根状态整体替换与 Object.assign 展开、跨文件变更辅助函数', () => {
+    const typesDef = `
+      export interface PersistedState {
+        sessionConfigs: Record<string, { model: string }>;
+        forks: Record<string, { src: string }>;
+        sessionProfiles: Record<string, string>;
+        plans: Record<string, { id: string }[]>;
+        accounts: { list: unknown[]; active: string | null; sessions: Record<string, string> };
+      }
+      export type ToolProfileState = Pick<PersistedState, 'sessionProfiles'>;
+    `;
+    const crossHelperDef = `
+      export function mutateRecord(map: Record<string, { model: string }>, id: string) {
+        map[id] = { model: 'x' };
+      }
+      export function readRecord(map: Record<string, { model: string }>, id: string) {
+        return map[id];
+      }
+    `;
+    const caseCode = `
+      import type { PersistedState, ToolProfileState } from './types';
+      import { mutateRecord, readRecord } from './helper';
+
+      export class Holder {
+        data!: PersistedState;
+        replaceWhole() {
+          // 根状态整体替换：只应计显式写出的 sessionConfigs，不计展开带进来的其余字段
+          this.data = { ...this.data, sessionConfigs: {} };
+        }
+      }
+
+      export function cases(s: PersistedState, tp: ToolProfileState, id: string) {
+        // 1. ToolProfileState 参数写入（非属主文件应报 sessionProfiles）
+        tp.sessionProfiles[id] = 'p1';
+        // 1b. ToolProfileState（Pick 派生类型）整体写入：Object.assign / 解构写入 / 整体替换
+        Object.assign(tp, { sessionProfiles: {} });
+        const { sessionProfiles } = tp;
+        sessionProfiles[id] = 'x';
+        tp = { ...tp, sessionProfiles: {} };
+        // 2. Object.assign 传入展开构造的局部对象：只应计显式写出的 forks
+        const next = { ...s, forks: {} };
+        Object.assign(s, next);
+        // 3. 跨文件修改入参的辅助函数：应在调用处报 sessionConfigs
+        mutateRecord(s.sessionConfigs, id);
+        // 4. 反例：跨文件只读辅助函数，不应误报
+        return readRecord(s.sessionConfigs, id);
+      }
+    `;
+    const shadowCode = `
+      import type { PersistedState } from './types';
+      // 正例：另起独立接口声明受追踪的按会话字典字段
+      export interface ShadowProfileState {
+        sessionProfiles: Record<string, string>;
+      }
+      // 反例 1：通过 Pick 派生，合法
+      export type ValidProfileState = Pick<PersistedState, 'sessionProfiles'>;
+      // 反例 2：非字典类型（boolean），不误报
+      export interface TwoFaEntry {
+        pinned: boolean;
+      }
+    `;
+
+    const { program, checker } = createInMemoryProgram({
+      '/types.ts': typesDef,
+      '/helper.ts': crossHelperDef,
+      '/case.ts': caseCode,
+      '/shadow.ts': shadowCode,
+    });
+
+    const hits: R5Hit[] = [];
+    scanR5InSourceFile(program.getSourceFile('/case.ts')!, 'server/src/other.ts', checker, hits);
+    // 恰好 7 处：replaceWhole(sessionConfigs)、tp.sessionProfiles、Object.assign(tp)、解构 sessionProfiles、tp 整体替换、Object.assign(forks)、mutateRecord(sessionConfigs)
+    expect(hits.map(h => `${h.fact}:${h.field}`)).toEqual([
+      'session-binding:sessionConfigs',
+      'session-state:sessionProfiles',
+      'session-state:sessionProfiles',
+      'session-state:sessionProfiles',
+      'session-state:sessionProfiles',
+      'session-binding:forks',
+      'session-binding:sessionConfigs',
+    ]);
+
+    const shadowHits: R5ShadowInterfaceHit[] = [];
+    scanR5ShadowInterfacesInSourceFile(program.getSourceFile('/shadow.ts')!, 'server/src/shadow.ts', shadowHits);
+    expect(shadowHits).toHaveLength(1);
+    expect(shadowHits[0]).toMatchObject({
+      interfaceName: 'ShadowProfileState',
+      properties: ['sessionProfiles'],
+    });
+  });
+
+  it('R5: 仅导入 workspaces.ts 非 State 符号（如 sanitize）但写了 sessionConfigs 的文件仍须进入类型检查', () => {
+    const tmpBase = os.tmpdir();
+    const tmpDir = fs.mkdtempSync(path.join(tmpBase, 'cosyee-r5-prefilter-'));
+    try {
+      fs.mkdirSync(path.join(tmpDir, 'server/src'), { recursive: true });
+      fs.writeFileSync(
+        path.join(tmpDir, 'server/tsconfig.json'),
+        JSON.stringify({
+          compilerOptions: { target: 'ESNext', module: 'ESNext', moduleResolution: 'Bundler', strict: true, noEmit: true },
+          include: ['src'],
+        }),
+      );
+      fs.writeFileSync(
+        path.join(tmpDir, 'server/src/workspaces.ts'),
+        `export interface PersistedState { sessionConfigs: Record<string, { model: string }>; }\nexport function sanitize(raw: unknown): PersistedState { return raw as PersistedState; }\n`,
+      );
+      fs.writeFileSync(
+        path.join(tmpDir, 'server/src/sneaky.ts'),
+        `import { sanitize } from './workspaces.js';\nexport function mutate(raw: unknown, id: string) { const s = sanitize(raw); s.sessionConfigs[id] = { model: 'm' }; }\n`,
+      );
+      const res = scanArchitecture(tmpDir);
+      expect(
+        res.r5.some(h => h.file === 'server/src/sneaky.ts' && h.fact === 'session-binding' && h.field === 'sessionConfigs'),
+        `应命中 server/src/sneaky.ts 的 sessionConfigs 写入，实际：${JSON.stringify(res.r5)}`,
+      ).toBe(true);
+    } finally {
+      const rel = path.relative(tmpBase, tmpDir);
+      if (tmpDir.includes('cosyee-') && !rel.startsWith('..') && !path.isAbsolute(rel)) {
+        fs.rmSync(tmpDir, { recursive: true, force: true });
+      }
+    }
+  });
+
+  it('R5: 经 defaultSessionEnginesFile() 取路径在非属主文件计为写入风险，session/store.ts 自身归为属主不误报', () => {
+    const sessionStoreCode = `
+      declare const fs: { writeFileSync(p: string, d: string): void };
+      export function defaultSessionEnginesFile(): string {
+        return 'session-engines.json';
+      }
+      export function unavailableEngineReason(v: string): string { return v; }
+      export function saveOwn() {
+        fs.writeFileSync(defaultSessionEnginesFile(), '{}');
+      }
+    `;
+    const nonOwnerCode = `
+      import { defaultSessionEnginesFile, unavailableEngineReason } from './session/store';
+      export function usePath() {
+        return defaultSessionEnginesFile();
+      }
+      export function benign(x: string) {
+        return unavailableEngineReason(x);
+      }
+    `;
+    const unrelatedCode = `
+      function defaultSessionEnginesFile(): string { return 'other.json'; }
+      export function benignLocal() { return defaultSessionEnginesFile(); }
+    `;
+    const { program, checker } = createInMemoryProgram({
+      '/session/store.ts': sessionStoreCode,
+      '/non-owner.ts': nonOwnerCode,
+      '/unrelated.ts': unrelatedCode,
+    });
+
+    // 属主 session/store.ts 自身不报错
+    const ownerHits: R5Hit[] = [];
+    scanR5InSourceFile(
+      program.getSourceFile('/session/store.ts')!,
+      'server/src/session/store.ts',
+      checker,
+      ownerHits,
+    );
+    expect(ownerHits).toEqual([]);
+
+    // 非属主引用 defaultSessionEnginesFile() 应命中 session-binding
+    const nonOwnerHits: R5Hit[] = [];
+    scanR5InSourceFile(program.getSourceFile('/non-owner.ts')!, 'server/src/other.ts', checker, nonOwnerHits);
+    expect(nonOwnerHits.map(h => `${h.fact}:${h.field}`)).toEqual(['session-binding:file:session-engines.json']);
+
+    // 同名但非 session/store.ts 导出的本地函数不应误报
+    const unrelatedHits: R5Hit[] = [];
+    scanR5InSourceFile(program.getSourceFile('/unrelated.ts')!, 'server/src/other.ts', checker, unrelatedHits);
+    expect(unrelatedHits).toEqual([]);
+  });
+});

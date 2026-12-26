@@ -12,7 +12,7 @@
 //   5. result 帧：modelUsage[model].contextWindow 作为权威上下文窗口（此前按 contextWindowOf(model) 推算）。
 // - id 规则：直接使用 Anthropic API 的 message.id（跨轮与 --resume 全局唯一）；同 message.id 跨帧合并 tools、output 取较大值。
 // - tools 归属：同 message.id 的 tool_use.id（与 ClaudeStreamTranslator 产出的 toolCallId 一致，由 jobs.ts 换算成 agy_<parent>_<id>）。
-import { type CachePoint, cachePointOf, contextWindowOf, mergeTools } from '@cosyee/shared';
+import { type CachePoint, cachePointOf, mergeTools, resolveContextWindow } from '@cosyee/shared';
 import type { UsageAdapter } from './index.js';
 
 type Obj = Record<string, unknown>;
@@ -44,7 +44,7 @@ export class ClaudeUsageAdapter implements UsageAdapter {
   private lastPoint: CachePoint | null = null;
 
   window(): number | null {
-    return this.authoritativeWindow ?? contextWindowOf(this.currentModel || undefined);
+    return resolveContextWindow({ measured: this.authoritativeWindow, model: this.currentModel || undefined }).tokens;
   }
 
   push(raw: unknown): CachePoint[] {

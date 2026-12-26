@@ -3,24 +3,12 @@ import { beginSpan } from '../../observability/host.js';
 import { readdir } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
-import { BUILTIN_SKILLS, skillBase, type EngineSkillInfo, type SkillMode } from '@cosyee/shared';
+import { type EngineSkillInfo, type SkillMode } from '@cosyee/shared';
 import type { ResourceRequest } from '../contract.js';
 import { readText, type Json, type ResourceWatch } from './files.js';
 import { localShared } from '../../capabilities/skills.js';
 import { frontmatterDescription, splitFrontmatter } from '../../capabilities/frontmatter.js';
-
-const manual = new Set(['cosyee:2fa', 'cosyee:delegate-probe', 'cosyee:builtin-skill-creator', 'cosyee:engine-onboarding']);
-const overlap: Record<string, string[]> = {
-  'cosyee:offices': ['docx', 'pdf', 'pptx', 'xlsx', 'markitdown', 'mineru'],
-  'cosyee:toolkit': ['find-docs', 'context7', 'tailscale-direct', 'android-mirror'],
-  'cosyee:browser': ['agent-browser'],
-  'cosyee:ui-design': ['interaction-motion', 'impeccable', 'frontend-design'],
-  'cosyee:evolve': ['skill-creator'],
-};
-const unavailable = new Set([
-  'built-in-browser', 'chrome-browser', 'computer-use', 'import-memory', 'docs', 'google-workspace',
-  'morning', 'setup-writing-style', 'artifact-emulator',
-]);
+import { activeOverlapBases, configuredSkillMode, resolveSkillMode } from '../../capabilities/skillMode.js';
 
 const validName = /^[A-Za-z0-9._:@+/-]{1,200}$/;
 const maxBytes = 2 * 1024 * 1024;
@@ -88,42 +76,37 @@ export async function scanSkills(r: ResourceRequest, roots: SkillRoots, _json: J
   return [...found.values()].sort((a, b) => a.name < b.name ? -1 : a.name === b.name ? 0 : 1);
 }
 
-function override(settings: SkillSettings['overrides'], id: string) {
-  if (!settings) return;
-  if (Object.hasOwn(settings, id)) return settings[id];
-  const base = skillBase(id);
-  if (Object.hasOwn(settings, base)) return settings[base];
-}
-
 export function configuredMode(
   id: string, settings: SkillSettings, defaults: SkillSettings['overrides'], r: ResourceRequest,
 ) {
-  return override(r.policy?.skills, id)
-    ?? (r.ephemeral ? 'off' : override(defaults, id) ?? override(settings.overrides, id));
+  return configuredSkillMode(id, {
+    policyOverrides: r.policy?.skills,
+    defaultOverrides: defaults,
+    userOverrides: settings.overrides,
+    ephemeral: r.ephemeral,
+  });
 }
 
 export function resolveSkills(
   disk: DiskSkill[], settings: SkillSettings, defaults: SkillSettings['overrides'], r: ResourceRequest,
 ) {
-
-  const hidden = new Set<string>();
-  for (const [builtin, names] of Object.entries(overlap)) {
-    if (configuredMode(builtin, settings, defaults, r) !== 'off') for (const name of names) hidden.add(name);
-  }
+  const sources = {
+    policyOverrides: r.policy?.skills,
+    defaultOverrides: defaults,
+    userOverrides: settings.overrides,
+    ephemeral: r.ephemeral,
+  };
+  const overlapHidden = activeOverlapBases(sources);
 
   return disk.map(({ dir, digest, ...skill }) => {
     const id = skill.name;
-    const base = skillBase(id);
-    let mode = configuredMode(id, settings, defaults, r);
-    if (skill.source === 'cosyee') {
-      mode ??= manual.has(id) ? 'user-invocable-only' : BUILTIN_SKILLS.includes(id) ? 'on' : 'off';
-    } else if (hidden.has(base) || (id.startsWith('anthropic-skills:') && unavailable.has(base))) {
-      mode = 'off';
-    } else if (base === 'agent-browser') {
-      mode ??= 'off';
-    } else {
-      mode ??= 'user-invocable-only';
-    }
+    const mode = resolveSkillMode({
+      ...sources,
+      name: id,
+      origin: skill.source === 'cosyee' ? 'builtin' : 'shared',
+      overlapHidden,
+      onDisk: true,
+    });
     return { info: { id, ...skill, mode }, dir, digest };
   });
 }

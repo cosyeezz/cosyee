@@ -1,7 +1,7 @@
 // 无会话“引擎默认”只读清单的宿主侧组装。不取 registry，不启动或探测引擎，不写任何状态。
 import fs from 'node:fs';
 import path from 'node:path';
-import { filterDisabledToolsForEngine, type EngineApiResponses, type EngineType, type SkillMode } from '@cosyee/shared';
+import { filterDisabledToolsForEngine, isMainEngineId, type EngineApiResponses, type EngineType, type SkillMode } from '@cosyee/shared';
 import { DEFAULT_ID } from '../../accounts/index.js';
 import { searchTool } from '../../capabilities/bridge.js';
 import { checked } from '../../capabilities/files.js';
@@ -11,7 +11,6 @@ import { fault, type ResourceRequest } from '../contract.js';
 import { resolveDefaultInventory, type DefaultInventoryScope } from '../defaultInventory.js';
 import { defaultCosyeeTools } from '../resources/catalog.js';
 import { toolCategory } from '../resources/tools.js';
-import { isEngineId } from '../sessionEngines.js';
 import { nativeSubagentTools } from './appResources.js';
 
 type Kind = 'tools' | 'skills' | 'mcp';
@@ -63,7 +62,7 @@ function authorizedWorkspace(host: DefaultInventoryHost, cwd: string, kind: Kind
 export function createDefaultInventory(host: DefaultInventoryHost) {
   return async (kind: Kind, type: EngineType, cwd: string, machine?: string): Promise<EngineApiResponses[Kind]> => {
     if (machine !== undefined && machine !== 'local') throw fault('UNSUPPORTED', '默认清单仅支持本机');
-    if (!isEngineId(type)) throw fault('UNSUPPORTED', '该引擎没有主会话默认清单');
+    if (!isMainEngineId(type)) throw fault('UNSUPPORTED', '该引擎没有主会话默认清单');
     const dir = authorizedWorkspace(host, cwd, kind);
     const disable = [...filterDisabledToolsForEngine(host.disabledTools(), type), ...nativeSubagentTools(type)];
     // 共享技能在具体会话授权前只能手动使用，全局设为开启也不能在这里提前显示为自动。

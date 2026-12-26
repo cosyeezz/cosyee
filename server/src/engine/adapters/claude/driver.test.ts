@@ -810,3 +810,90 @@ it('主代理 message_delta 补发同一请求的终值，不受子代理帧干�
     { requestId: 'main', input: 20, output: 42, final: true },
   ]);
 });
+
+it('MCP initialize 返回 protocolVersion、tools 能力与 cosyee serverInfo', async () => {
+  const session = await start();
+  const proc = cli.processes[0];
+  proc.send({
+    type: 'control_request',
+    request_id: 'mcp-init-1',
+    request: {
+      subtype: 'mcp_message',
+      server_name: 'cosyee',
+      message: { jsonrpc: '2.0', id: 1, method: 'initialize', params: {} },
+    },
+  });
+  const reply = await vi.waitUntil(
+    () => proc.stdin.find(f => f.type === 'control_response' && f.response?.request_id === 'mcp-init-1'),
+    { interval: 5 },
+  );
+  expect(reply.response).toMatchObject({
+    subtype: 'success',
+    request_id: 'mcp-init-1',
+    response: {
+      mcp_response: {
+        jsonrpc: '2.0',
+        id: 1,
+        result: {
+          protocolVersion: expect.any(String),
+          capabilities: { tools: {} },
+          serverInfo: { name: 'cosyee', version: '1' },
+        },
+      },
+    },
+  });
+  await session.close();
+});
+
+it('MCP notifications/cancelled 按 requestId 中止在途工具调用并返回取消应答', async () => {
+  spec.resources.cosyeeTools.push({
+    name: 'delegate',
+    category: 'delegate',
+    description: '委派子代理',
+    inputSchema: { type: 'object', properties: {} },
+  });
+  let entered!: () => void;
+  const enteredPromise = new Promise<void>(resolve => { entered = resolve; });
+  let aborted = false;
+  ctx.host.callTool = vi.fn((_req, opts) => new Promise<never>((_resolve, reject) => {
+    entered();
+    opts?.signal?.addEventListener('abort', () => {
+      aborted = true;
+      reject(new Error('cancelled by mcp notification'));
+    }, { once: true });
+  }));
+  const session = await start();
+  const proc = cli.processes[0];
+  proc.send({
+    type: 'control_request',
+    request_id: 'mcp-call-1',
+    request: {
+      subtype: 'mcp_message',
+      server_name: 'cosyee',
+      message: { jsonrpc: '2.0', id: 42, method: 'tools/call', params: { name: 'delegate', arguments: {} } },
+    },
+  });
+  await enteredPromise;
+  proc.send({
+    type: 'control_request',
+    request_id: 'mcp-cancel-1',
+    request: {
+      subtype: 'mcp_message',
+      server_name: 'cosyee',
+      message: { jsonrpc: '2.0', method: 'notifications/cancelled', params: { requestId: 42 } },
+    },
+  });
+  const cancelReply = await vi.waitUntil(
+    () => proc.stdin.find(f => f.type === 'control_response' && f.response?.request_id === 'mcp-cancel-1'),
+    { interval: 5 },
+  );
+  await vi.waitFor(() => expect(aborted).toBe(true), { interval: 5 });
+  expect(cancelReply.response).toEqual({
+    subtype: 'success',
+    request_id: 'mcp-cancel-1',
+    response: {},
+  });
+  // 已取消的在途工具调用不再向 CLI 回发 mcp_response
+  expect(proc.stdin.find(f => f.type === 'control_response' && f.response?.request_id === 'mcp-call-1')).toBeUndefined();
+  await session.close();
+});

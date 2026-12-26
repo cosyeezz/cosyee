@@ -13,6 +13,7 @@ import { SESSION_SEND_TOOL } from '../collab/sessionMsg.js';
 import { agentPromptSegments, type DelegateAgent } from '../delegate/agents.js';
 import {
   AGENT_LIST_PLACEHOLDER,
+  applyToolOverride,
   CONFIRM_INTENT_TOOL,
   DELEGATE_AGENTS_TOOL,
   DELEGATE_RESULT_TOOL,
@@ -22,8 +23,9 @@ import {
   RECORD_DECISION_TOOL,
   REQUEST_COMPACTION_TOOL,
 } from '../delegate/mcp.js';
-import { applySchemaOverride, type ToolDef } from '../delegate/schemaOverride.js';
+import type { ToolDef } from '../delegate/schemaOverride.js';
 import { toolOverrides } from '../delegate/texts.js';
+import { PREVIEW_MAIN_HOST_TOOLS } from '../engine/tools/registry.js';
 import { currentEvolveWrapper } from '../evolve/skill.js';
 import { readGlobalInjection } from '../hello/global.js';
 import { delegateChannelNote } from './delegate.js';
@@ -60,26 +62,41 @@ interface MainToolSpec {
   def: ToolDef;
   condition?: string;
   placeholders?: string[];
+  overridable: boolean;
+  target?: string;
 }
 
-/** 主会话 cosyee MCP 工具清单，顺序与 runner.ts + CosyeeMcp tools/list 一致 */
-const MAIN_TOOL_SPECS: readonly MainToolSpec[] = [
-  { def: DELEGATE_TOOL_BASE as unknown as ToolDef, condition: '委派工具启用时', placeholders: [AGENT_LIST_PLACEHOLDER] },
-  { def: DELEGATE_SEND_TOOL as unknown as ToolDef, condition: '委派工具启用时' },
-  { def: DELEGATE_STOP_TOOL as unknown as ToolDef, condition: '委派工具启用时' },
-  { def: DELEGATE_RESULT_TOOL as unknown as ToolDef, condition: '委派工具启用时' },
-  { def: DELEGATE_AGENTS_TOOL as unknown as ToolDef, condition: '委派工具启用时' },
-  { def: REQUEST_COMPACTION_TOOL as unknown as ToolDef },
-  { def: SESSION_SEND_TOOL as unknown as ToolDef },
-  { def: CONFIRM_INTENT_TOOL as unknown as ToolDef },
-  { def: RECORD_DECISION_TOOL as unknown as ToolDef },
-];
+const PREVIEW_TOOL_DEFS: Readonly<Record<string, { def: ToolDef; placeholders?: string[] }>> = {
+  delegate: { def: DELEGATE_TOOL_BASE as unknown as ToolDef, placeholders: [AGENT_LIST_PLACEHOLDER] },
+  delegate_send: { def: DELEGATE_SEND_TOOL as unknown as ToolDef },
+  delegate_stop: { def: DELEGATE_STOP_TOOL as unknown as ToolDef },
+  delegate_result: { def: DELEGATE_RESULT_TOOL as unknown as ToolDef },
+  delegate_agents: { def: DELEGATE_AGENTS_TOOL as unknown as ToolDef },
+  request_compaction: { def: REQUEST_COMPACTION_TOOL as unknown as ToolDef },
+  session_send: { def: SESSION_SEND_TOOL as unknown as ToolDef },
+  confirm_intent: { def: CONFIRM_INTENT_TOOL as unknown as ToolDef },
+  record_decision: { def: RECORD_DECISION_TOOL as unknown as ToolDef },
+};
+
+/** 主会话 cosyee MCP 工具清单，顺序与实际工具定义一致，从统一宿主工具登记表派生 */
+const MAIN_TOOL_SPECS: readonly MainToolSpec[] = PREVIEW_MAIN_HOST_TOOLS.map((entry) => {
+  const meta = PREVIEW_TOOL_DEFS[entry.name]!;
+  return {
+    def: meta.def,
+    ...(meta.placeholders ? { placeholders: meta.placeholders } : {}),
+    ...(entry.previewCondition ? { condition: entry.previewCondition } : {}),
+    overridable: entry.overridable,
+    ...(entry.promptTarget ? { target: entry.promptTarget } : {}),
+  };
+});
 
 function effectiveToolDescription(spec: MainToolSpec, overrides: Record<string, unknown>): string {
-  const { def, placeholders } = spec;
-  if (!Object.hasOwn(overrides, def.name)) return def.description;
-  const res = applySchemaOverride(def, overrides[def.name], placeholders ? { placeholders } : {});
-  return res.ok ? res.tool.description : def.description;
+  const { def, placeholders, overridable } = spec;
+  if (!overridable) return def.description;
+  return applyToolOverride(def, overrides, {
+    ...(placeholders ? { placeholders } : {}),
+    report: false,
+  }).description;
 }
 
 /** 主会话系统提示词与 MCP 工具描述预览 */
@@ -95,7 +112,7 @@ export function mainPromptPreview(
   const tools: PreviewTool[] = MAIN_TOOL_SPECS.map((spec) => ({
     name: spec.def.name,
     description: effectiveToolDescription(spec, overrides),
-    target: `tool:${spec.def.name}`,
+    ...(spec.target ? { target: spec.target } : {}),
     ...(spec.condition ? { condition: spec.condition } : {}),
   }));
   return {

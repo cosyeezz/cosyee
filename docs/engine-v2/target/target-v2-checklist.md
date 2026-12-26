@@ -16,8 +16,8 @@
 | 编号 | 层 | 模块 | 目标 | 现状 | 位置 | 说明 |
 |---|---|---|---|---|---|---|
 | A1 | L1 | 触发入口 | UI/API、用户操作、模型工具、上下文阈值、缓存与闲置、发送前检查、定时、重启，都经同一个编排接口；受理后不再重复检查触发条件 | 部分实现 | claude/manager.ts:2552,4557；features.ts:11 | 旧主会话分支与开关已删除，但各类触发入口仍分散在 Manager、调度与 HTTP 路由，未收敛为单一编排接口。 |
-| A2 | L1 | UI/API 查询 | UI/API 只经 Session 读取汇总状态 | 部分实现 | session/index.ts:23；server.ts:425 | 已有 `Sessions` 汇总层；缺生产查询全面切换（列表与详情仍大量直读 Manager/旧查询）。 |
-| A3 | L2 | Session | 汇总各领域服务的状态，对外提供统一视图；Session 长期保留，与 CLI 不是一一对应 | 部分实现 | session/index.ts:23；server.ts:425 | 已有 `Sessions` 汇总层与独立会话标识；缺生产查询入口全部经其统一返回。 |
+| A2 | L1 | UI/API 查询 | UI/API 只经 Session 读取汇总状态 | 部分实现 | sessions.ts:477；session/store.ts:128；server.ts:413,417 | 生产使用旧 `sessions.ts` 与 `session/store.ts`（统一会话绑定/配置/来源存储），尚未建 `session/index.ts` 汇总门面；UI/API 列表与详情仍分散直读 Manager 与旧查询。 |
+| A3 | L2 | Session | 汇总各领域服务的状态，对外提供统一视图；Session 长期保留，与 CLI 不是一一对应 | 部分实现 | sessions.ts:477；session/store.ts:128；server.ts:413,417 | `session/index.ts` 尚未建立；生产由 `sessions.ts` 读转录、`session/store.ts` 管绑定/配置/来源，各领域状态尚未收敛为统一 Session 视图。 |
 | A4 | L2 | 会话协调器 Coordinator | 由 Manager 收敛而来，负责生命周期、安全点、压缩、交接、恢复 | 部分实现 | claude/manager.ts:820；engine/host/mainEngine.ts:124；engine/runtime/session.ts:80 | 已有 Manager、MainEngine、Runtime Session 分别承担生命周期、安全点、压缩与交接；缺单一独立协调器收口。 |
 | A5 | L2 | 信箱 Mailbox | 统一调度消息，安全点期间暂存，之后释放 | 部分实现 | engine/runtime/heldQueue.ts:52；engine/host/mainEngine.ts:280,339-340；collab/mailbox.ts:8 | 已有安全点暂存/释放（`HeldQueue`）和跨机信箱；缺全链路统一的本地+跨机信箱调度层。 |
 | A6 | L3 | 主子委派 | 主子会话结构相同，委派关系记在 SQLite，底层 Agent 不感知主子身份 | 部分实现 | delegate/phase3-jobs.ts:48；engine/adapters/agy/driver.ts:121；delegate/store.ts:100-144 | 已持久化，Phase3Jobs 未接生产；Claude、Agy 仍感知委派身份。 |

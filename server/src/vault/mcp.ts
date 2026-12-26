@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import type { CosyeeMcpExtraTool } from '../delegate/mcp.js';
+import type { HostExtraTool } from '../delegate/mcp.js';
 import type { Json } from '../transcript.js';
 import type { VaultCardStore } from './cards.js';
 import type { VaultItemPatch, VaultItemView } from './db.js';
@@ -108,10 +108,10 @@ function summary({ id, title, tags, types, note }: Item) {
   return { id, title, tags, types, excerpt: Array.from(note).slice(0, 160).join('') };
 }
 
-export function vaultTools(deps: Deps): CosyeeMcpExtraTool[] {
+export function vaultTools(deps: Deps): HostExtraTool[] {
   const { vault, cards, sessionId, currentTurnUserId, immediate } = deps;
   function tool(name: string, description: string, properties: Json, required: string[],
-    run: (args: Json) => Json | Promise<Json>): CosyeeMcpExtraTool {
+    run: (args: Json) => Json | Promise<Json>): HostExtraTool {
     return {
       def: {
         name, description: description + guidance,

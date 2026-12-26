@@ -1,0 +1,1035 @@
+{
+  "R1": [
+    {
+      "from": "server/src/engine/adapters/agy/host.ts",
+      "to": "server/src/accounts/agy.ts",
+      "kind": "type",
+      "reason": "适配器直接读取账号模块，改由位置解析与凭据接口注入后清除"
+    },
+    {
+      "from": "server/src/engine/adapters/agy/host.ts",
+      "to": "server/src/cli/process.ts",
+      "kind": "value",
+      "reason": "适配器引用旧 Claude 进程/提示/通知工具，迁入适配器内部或由会话层注入后清除"
+    },
+    {
+      "from": "server/src/engine/adapters/agy/host.ts",
+      "to": "server/src/delegate/agy.ts",
+      "kind": "value",
+      "reason": "适配器复用旧委派协议/工具，下沉到 engine/shared 或适配器内部后清除"
+    },
+    {
+      "from": "server/src/engine/adapters/agy/index.ts",
+      "to": "server/src/accounts/isolated.ts",
+      "kind": "value",
+      "reason": "适配器直接读取账号模块，改由位置解析与凭据接口注入后清除"
+    },
+    {
+      "from": "server/src/engine/adapters/agy/index.ts",
+      "to": "server/src/delegate/migrate/agy.ts",
+      "kind": "value",
+      "reason": "适配器复用旧委派协议/工具，下沉到 engine/shared 或适配器内部后清除"
+    },
+    {
+      "from": "server/src/engine/adapters/agy/index.ts",
+      "to": "server/src/paths.ts",
+      "kind": "value",
+      "reason": "依赖路径工具，抽离纯路径函数或由外层注入后清除"
+    },
+    {
+      "from": "server/src/engine/adapters/claude/accounts.ts",
+      "to": "server/src/accounts/api-config.ts",
+      "kind": "value",
+      "reason": "适配器直接读取账号模块，改由位置解析与凭据接口注入后清除"
+    },
+    {
+      "from": "server/src/engine/adapters/claude/accounts.ts",
+      "to": "server/src/accounts/isolated.ts",
+      "kind": "value",
+      "reason": "适配器直接读取账号模块，改由位置解析与凭据接口注入后清除"
+    },
+    {
+      "from": "server/src/engine/adapters/claude/accounts.ts",
+      "to": "server/src/paths.ts",
+      "kind": "value",
+      "reason": "依赖路径工具，抽离纯路径函数或由外层注入后清除"
+    },
+    {
+      "from": "server/src/engine/adapters/claude/cli.ts",
+      "to": "server/src/claude/control.ts",
+      "kind": "value",
+      "reason": "适配器引用旧 Claude 进程/提示/通知工具，迁入适配器内部或由会话层注入后清除"
+    },
+    {
+      "from": "server/src/engine/adapters/claude/history.ts",
+      "to": "server/src/paths.ts",
+      "kind": "value",
+      "reason": "依赖路径工具，抽离纯路径函数或由外层注入后清除"
+    },
+    {
+      "from": "server/src/engine/adapters/claude/history.ts",
+      "to": "server/src/transcript.ts",
+      "kind": "value",
+      "reason": "直接读取转录解析，改由会话层读取历史后清除"
+    },
+    {
+      "from": "server/src/engine/adapters/claude/session.ts",
+      "to": "server/src/claude/notices.ts",
+      "kind": "value",
+      "reason": "适配器引用旧 Claude 进程/提示/通知工具，迁入适配器内部或由会话层注入后清除"
+    },
+    {
+      "from": "server/src/engine/adapters/claude/session.ts",
+      "to": "server/src/claude/promptStore.ts",
+      "kind": "value",
+      "reason": "适配器引用旧 Claude 进程/提示/通知工具，迁入适配器内部或由会话层注入后清除"
+    },
+    {
+      "from": "server/src/engine/adapters/claude/session.ts",
+      "to": "server/src/scheduler/index.ts",
+      "kind": "type",
+      "reason": "仅引用定时任务类型，改用会话属性声明后清除"
+    },
+    {
+      "from": "server/src/engine/adapters/codebuddy/host.ts",
+      "to": "server/src/accounts/codebuddy.ts",
+      "kind": "type",
+      "reason": "适配器直接读取账号模块，改由位置解析与凭据接口注入后清除"
+    },
+    {
+      "from": "server/src/engine/adapters/codebuddy/host.ts",
+      "to": "server/src/delegate/codebuddy.ts",
+      "kind": "value",
+      "reason": "适配器复用旧委派协议/工具，下沉到 engine/shared 或适配器内部后清除"
+    },
+    {
+      "from": "server/src/engine/adapters/codebuddy/host.ts",
+      "to": "server/src/delegate/usage/codebuddyUsage.ts",
+      "kind": "type",
+      "reason": "适配器复用旧委派协议/工具，下沉到 engine/shared 或适配器内部后清除"
+    },
+    {
+      "from": "server/src/engine/adapters/codex/common/host.ts",
+      "to": "server/src/accounts/isolated.ts",
+      "kind": "value",
+      "reason": "适配器直接读取账号模块，改由位置解析与凭据接口注入后清除"
+    },
+    {
+      "from": "server/src/engine/adapters/codex/common/resources.ts",
+      "to": "server/src/browser/caller.ts",
+      "kind": "value",
+      "reason": "直接依赖浏览器调用器，改由宿主工具桥注入后清除"
+    },
+    {
+      "from": "server/src/engine/adapters/codex/common/rpc.ts",
+      "to": "server/src/delegate/codexProtocol.ts",
+      "kind": "value",
+      "reason": "适配器复用旧委派协议/工具，下沉到 engine/shared 或适配器内部后清除"
+    },
+    {
+      "from": "server/src/engine/adapters/codex/driver.ts",
+      "to": "server/src/delegate/codexProtocol.ts",
+      "kind": "value",
+      "reason": "适配器复用旧委派协议/工具，下沉到 engine/shared 或适配器内部后清除"
+    },
+    {
+      "from": "server/src/engine/adapters/codex/index.ts",
+      "to": "server/src/delegate/migrate/codex.ts",
+      "kind": "value",
+      "reason": "适配器复用旧委派协议/工具，下沉到 engine/shared 或适配器内部后清除"
+    },
+    {
+      "from": "server/src/engine/adapters/codex/index.ts",
+      "to": "server/src/paths.ts",
+      "kind": "value",
+      "reason": "依赖路径工具，抽离纯路径函数或由外层注入后清除"
+    },
+    {
+      "from": "server/src/engine/adapters/codex/pool.ts",
+      "to": "server/src/delegate/codexProtocol.ts",
+      "kind": "value",
+      "reason": "适配器复用旧委派协议/工具，下沉到 engine/shared 或适配器内部后清除"
+    },
+    {
+      "from": "server/src/engine/adapters/dsh/host.ts",
+      "to": "server/src/accounts/dsh.ts",
+      "kind": "type",
+      "reason": "适配器直接读取账号模块，改由位置解析与凭据接口注入后清除"
+    },
+    {
+      "from": "server/src/engine/adapters/dsh/host.ts",
+      "to": "server/src/delegate/dsh.ts",
+      "kind": "value",
+      "reason": "适配器复用旧委派协议/工具，下沉到 engine/shared 或适配器内部后清除"
+    },
+    {
+      "from": "server/src/engine/adapters/dsh/profile.ts",
+      "to": "server/src/codebuddy/native/codebuddy/models.ts",
+      "kind": "value",
+      "reason": "复用原生模型目录常量，下沉到共享模型定义后清除"
+    },
+    {
+      "from": "server/src/engine/adapters/dsh/profile.ts",
+      "to": "server/src/delegate/compact.ts",
+      "kind": "value",
+      "reason": "适配器复用旧委派协议/工具，下沉到 engine/shared 或适配器内部后清除"
+    },
+    {
+      "from": "server/src/engine/adapters/pi/driver.ts",
+      "to": "server/src/delegate/piLevels.ts",
+      "kind": "value",
+      "reason": "适配器复用旧委派协议/工具，下沉到 engine/shared 或适配器内部后清除"
+    }
+  ],
+  "R2": [
+    {
+      "file": "server/src/engine/adapters/acp/driver.ts",
+      "count": 4,
+      "reason": "ACP 适配器按会话身份决定启动与回收策略，改用会话属性后清除"
+    },
+    {
+      "file": "server/src/engine/adapters/agy/agents.ts",
+      "count": 1,
+      "reason": "Agy 适配器按会话身份控制协议与子代理行为，改用会话属性后清除"
+    },
+    {
+      "file": "server/src/engine/adapters/agy/driver.ts",
+      "count": 7,
+      "reason": "Agy 适配器按会话身份控制协议与子代理行为，改用会话属性后清除"
+    },
+    {
+      "file": "server/src/engine/adapters/agy/protocol.ts",
+      "count": 2,
+      "reason": "Agy 适配器按会话身份控制协议与子代理行为，改用会话属性后清除"
+    },
+    {
+      "file": "server/src/engine/adapters/claude/accounts.ts",
+      "count": 1,
+      "reason": "Claude 适配器按会话身份控制 CLI 参数/历史/资源，改用会话属性后清除"
+    },
+    {
+      "file": "server/src/engine/adapters/claude/cli.ts",
+      "count": 4,
+      "reason": "Claude 适配器按会话身份控制 CLI 参数/历史/资源，改用会话属性后清除"
+    },
+    {
+      "file": "server/src/engine/adapters/claude/history.ts",
+      "count": 1,
+      "reason": "Claude 适配器按会话身份控制 CLI 参数/历史/资源，改用会话属性后清除"
+    },
+    {
+      "file": "server/src/engine/adapters/claude/resources.ts",
+      "count": 1,
+      "reason": "Claude 适配器按会话身份控制 CLI 参数/历史/资源，改用会话属性后清除"
+    },
+    {
+      "file": "server/src/engine/adapters/claude/session.ts",
+      "count": 4,
+      "reason": "Claude 适配器按会话身份控制 CLI 参数/历史/资源，改用会话属性后清除"
+    },
+    {
+      "file": "server/src/engine/adapters/codex/common/host.ts",
+      "count": 1,
+      "reason": "Codex 适配器按会话身份控制进程复用与资源，改用会话属性后清除"
+    },
+    {
+      "file": "server/src/engine/adapters/codex/common/resources.ts",
+      "count": 2,
+      "reason": "Codex 适配器按会话身份控制进程复用与资源，改用会话属性后清除"
+    },
+    {
+      "file": "server/src/engine/adapters/codex/common/session.ts",
+      "count": 1,
+      "reason": "Codex 适配器按会话身份控制进程复用与资源，改用会话属性后清除"
+    },
+    {
+      "file": "server/src/engine/adapters/codex/driver.ts",
+      "count": 7,
+      "reason": "Codex 适配器按会话身份控制进程复用与资源，改用会话属性后清除"
+    },
+    {
+      "file": "server/src/engine/adapters/kirocli/protocol.ts",
+      "count": 2,
+      "reason": "Kiro CLI 适配器按会话身份拼装协议参数，改用会话属性后清除"
+    },
+    {
+      "file": "server/src/engine/adapters/pi/driver.ts",
+      "count": 4,
+      "reason": "Pi 适配器按会话身份控制生命周期与模式，改用会话属性后清除"
+    },
+    {
+      "file": "server/src/engine/runtime/engine.ts",
+      "count": 1,
+      "reason": "运行层按会话身份分支，改用会话属性后清除"
+    },
+    {
+      "file": "server/src/engine/runtime/index.ts",
+      "count": 1,
+      "reason": "运行层按会话身份分支，改用会话属性后清除"
+    }
+  ],
+  "R3": [
+    {
+      "from": "server/src/http.ts",
+      "to": "server/src/sessions.ts",
+      "kind": "type",
+      "reason": "HTTP 入口引用转录模块类型，改由会话查询服务导出类型后清除"
+    }
+  ],
+  "R4": [
+    {
+      "file": "server/src/accounts/account-migration.ts",
+      "count": 11,
+      "reason": "账号层按引擎名分派，统一到账号门面与提供方注册表后清除"
+    },
+    {
+      "file": "server/src/accounts/account-observation.ts",
+      "count": 12,
+      "reason": "账号层按引擎名分派，统一到账号门面与提供方注册表后清除"
+    },
+    {
+      "file": "server/src/accounts/account-purge.ts",
+      "count": 8,
+      "reason": "账号层按引擎名分派，统一到账号门面与提供方注册表后清除"
+    },
+    {
+      "file": "server/src/accounts/account-service.ts",
+      "count": 32,
+      "reason": "账号层按引擎名分派，统一到账号门面与提供方注册表后清除"
+    },
+    {
+      "file": "server/src/accounts/account-snapshot.ts",
+      "count": 25,
+      "reason": "账号层按引擎名分派，统一到账号门面与提供方注册表后清除"
+    },
+    {
+      "file": "server/src/accounts/account-state.ts",
+      "count": 3,
+      "reason": "账号层按引擎名分派，统一到账号门面与提供方注册表后清除"
+    },
+    {
+      "file": "server/src/accounts/database.ts",
+      "count": 12,
+      "reason": "账号层按引擎名分派，统一到账号门面与提供方注册表后清除"
+    },
+    {
+      "file": "server/src/accounts/index.ts",
+      "count": 9,
+      "reason": "账号层按引擎名分派，统一到账号门面与提供方注册表后清除"
+    },
+    {
+      "file": "server/src/accounts/reset-probe.ts",
+      "count": 4,
+      "reason": "账号层按引擎名分派，统一到账号门面与提供方注册表后清除"
+    },
+    {
+      "file": "server/src/accounts/subagent-accounts.ts",
+      "count": 16,
+      "reason": "账号层按引擎名分派，统一到账号门面与提供方注册表后清除"
+    },
+    {
+      "file": "server/src/capabilities/catalog.ts",
+      "count": 8,
+      "reason": "服务端模块按引擎名分支，改查引擎能力声明后清除"
+    },
+    {
+      "file": "server/src/capabilities/generator.ts",
+      "count": 4,
+      "reason": "服务端模块按引擎名分支，改查引擎能力声明后清除"
+    },
+    {
+      "file": "server/src/capabilities/local.ts",
+      "count": 3,
+      "reason": "服务端模块按引擎名分支，改查引擎能力声明后清除"
+    },
+    {
+      "file": "server/src/capabilities/session.ts",
+      "count": 10,
+      "reason": "服务端模块按引擎名分支，改查引擎能力声明后清除"
+    },
+    {
+      "file": "server/src/claude/manager.ts",
+      "count": 99,
+      "reason": "服务端模块按引擎名分支，改查引擎能力声明后清除"
+    },
+    {
+      "file": "server/src/components/updater.ts",
+      "count": 1,
+      "reason": "服务端模块按引擎名分支，改查引擎能力声明后清除"
+    },
+    {
+      "file": "server/src/context.ts",
+      "count": 2,
+      "reason": "服务端模块按引擎名分支，改查引擎能力声明后清除"
+    },
+    {
+      "file": "server/src/delegate/failure.ts",
+      "count": 2,
+      "reason": "委派层按引擎名分派，改查后端能力表后清除"
+    },
+    {
+      "file": "server/src/delegate/jobs.ts",
+      "count": 9,
+      "reason": "委派层按引擎名分派，改查后端能力表后清除"
+    },
+    {
+      "file": "server/src/delegate/mcpSync.ts",
+      "count": 5,
+      "reason": "委派层按引擎名分派，改查后端能力表后清除"
+    },
+    {
+      "file": "server/src/delegate/quota.ts",
+      "count": 11,
+      "reason": "委派层按引擎名分派，改查后端能力表后清除"
+    },
+    {
+      "file": "server/src/delegate/routes.ts",
+      "count": 4,
+      "reason": "委派层按引擎名分派，改查后端能力表后清除"
+    },
+    {
+      "file": "server/src/engine/adapters/acp/adapter.ts",
+      "count": 5,
+      "reason": "引擎层按引擎名分派，改查引擎能力声明与驱动注册表后清除"
+    },
+    {
+      "file": "server/src/engine/adapters/acp/driver.ts",
+      "count": 57,
+      "reason": "引擎层按引擎名分派，改查引擎能力声明与驱动注册表后清除"
+    },
+    {
+      "file": "server/src/engine/adapters/acp/migrate.ts",
+      "count": 8,
+      "reason": "引擎层按引擎名分派，改查引擎能力声明与驱动注册表后清除"
+    },
+    {
+      "file": "server/src/engine/adapters/acp/session.ts",
+      "count": 4,
+      "reason": "引擎层按引擎名分派，改查引擎能力声明与驱动注册表后清除"
+    },
+    {
+      "file": "server/src/engine/adapters/codex/common/host.ts",
+      "count": 1,
+      "reason": "引擎层按引擎名分派，改查引擎能力声明与驱动注册表后清除"
+    },
+    {
+      "file": "server/src/engine/adapters/codex/common/resources.ts",
+      "count": 5,
+      "reason": "引擎层按引擎名分派，改查引擎能力声明与驱动注册表后清除"
+    },
+    {
+      "file": "server/src/engine/defaultInventory.ts",
+      "count": 1,
+      "reason": "引擎层按引擎名分派，改查引擎能力声明与驱动注册表后清除"
+    },
+    {
+      "file": "server/src/engine/host/appResources.ts",
+      "count": 2,
+      "reason": "引擎层按引擎名分派，改查引擎能力声明与驱动注册表后清除"
+    },
+    {
+      "file": "server/src/engine/host/appTools.ts",
+      "count": 6,
+      "reason": "引擎层按引擎名分派，改查引擎能力声明与驱动注册表后清除"
+    },
+    {
+      "file": "server/src/engine/host/application.ts",
+      "count": 2,
+      "reason": "引擎层按引擎名分派，改查引擎能力声明与驱动注册表后清除"
+    },
+    {
+      "file": "server/src/engine/host/assemble.ts",
+      "count": 51,
+      "reason": "引擎层按引擎名分派，改查引擎能力声明与驱动注册表后清除"
+    },
+    {
+      "file": "server/src/engine/host/cliFiles.ts",
+      "count": 7,
+      "reason": "引擎层按引擎名分派，改查引擎能力声明与驱动注册表后清除"
+    },
+    {
+      "file": "server/src/engine/host/defaultInventory.ts",
+      "count": 1,
+      "reason": "引擎层按引擎名分派，改查引擎能力声明与驱动注册表后清除"
+    },
+    {
+      "file": "server/src/engine/host/delegateBackend.ts",
+      "count": 25,
+      "reason": "引擎层按引擎名分派，改查引擎能力声明与驱动注册表后清除"
+    },
+    {
+      "file": "server/src/engine/host/delegatePolicy.ts",
+      "count": 1,
+      "reason": "从 delegateBackend.ts 搬来，改查引擎能力声明与驱动注册表后清除"
+    },
+    {
+      "file": "server/src/engine/host/ledgerAccountKind.ts",
+      "count": 9,
+      "reason": "引擎层按引擎名分派，改查引擎能力声明与驱动注册表后清除"
+    },
+    {
+      "file": "server/src/engine/host/legacySession.ts",
+      "count": 3,
+      "reason": "引擎层按引擎名分派，改查引擎能力声明与驱动注册表后清除"
+    },
+    {
+      "file": "server/src/engine/host/localProcess.ts",
+      "count": 9,
+      "reason": "引擎层按引擎名分派，改查引擎能力声明与驱动注册表后清除"
+    },
+    {
+      "file": "server/src/engine/host/mainEngine.ts",
+      "count": 21,
+      "reason": "引擎层按引擎名分派，改查引擎能力声明与驱动注册表后清除"
+    },
+    {
+      "file": "server/src/engine/host/notifier.ts",
+      "count": 14,
+      "reason": "引擎层按引擎名分派，改查引擎能力声明与驱动注册表后清除"
+    },
+    {
+      "file": "server/src/engine/host/oneshotRunner.ts",
+      "count": 7,
+      "reason": "引擎层按引擎名分派，改查引擎能力声明与驱动注册表后清除"
+    },
+    {
+      "file": "server/src/engine/host/usageLedger.ts",
+      "count": 1,
+      "reason": "引擎层按引擎名分派，改查引擎能力声明与驱动注册表后清除"
+    },
+    {
+      "file": "server/src/engine/host/virtualPlacement.ts",
+      "count": 5,
+      "reason": "引擎层按引擎名分派，改查引擎能力声明与驱动注册表后清除"
+    },
+    {
+      "file": "server/src/engine/host/windowsCli.ts",
+      "count": 2,
+      "reason": "引擎层按引擎名分派，改查引擎能力声明与驱动注册表后清除"
+    },
+    {
+      "file": "server/src/engine/kit/catalog.ts",
+      "count": 10,
+      "reason": "引擎层按引擎名分派，改查引擎能力声明与驱动注册表后清除"
+    },
+    {
+      "file": "server/src/engine/resources/application.ts",
+      "count": 1,
+      "reason": "引擎层按引擎名分派，改查引擎能力声明与驱动注册表后清除"
+    },
+    {
+      "file": "server/src/engine/resources/catalog.ts",
+      "count": 3,
+      "reason": "引擎层按引擎名分派，改查引擎能力声明与驱动注册表后清除"
+    },
+    {
+      "file": "server/src/engine/resources/external.ts",
+      "count": 2,
+      "reason": "引擎层按引擎名分派，改查引擎能力声明与驱动注册表后清除"
+    },
+    {
+      "file": "server/src/engine/resources/tools.ts",
+      "count": 1,
+      "reason": "引擎层按引擎名分派，改查引擎能力声明与驱动注册表后清除"
+    },
+    {
+      "file": "server/src/engine/runtime/engine.ts",
+      "count": 1,
+      "reason": "引擎层按引擎名分派，改查引擎能力声明与驱动注册表后清除"
+    },
+    {
+      "file": "server/src/engine/runtime/nativeEvidence.ts",
+      "count": 4,
+      "reason": "引擎层按引擎名分派，改查引擎能力声明与驱动注册表后清除"
+    },
+    {
+      "file": "server/src/engine/runtime/operations.ts",
+      "count": 1,
+      "reason": "引擎层按引擎名分派，改查引擎能力声明与驱动注册表后清除"
+    },
+    {
+      "file": "server/src/engine/runtime/session.ts",
+      "count": 2,
+      "reason": "引擎层按引擎名分派，改查引擎能力声明与驱动注册表后清除"
+    },
+    {
+      "file": "server/src/engine/tools/session.ts",
+      "count": 1,
+      "reason": "引擎层按引擎名分派，改查引擎能力声明与驱动注册表后清除"
+    },
+    {
+      "file": "server/src/engine/validate.ts",
+      "count": 6,
+      "reason": "引擎层按引擎名分派，改查引擎能力声明与驱动注册表后清除"
+    },
+    {
+      "file": "server/src/http.ts",
+      "count": 25,
+      "reason": "路由与服务编排按引擎名分支，协调器与能力注册表接管后清除"
+    },
+    {
+      "file": "server/src/ledger/collect/codex.ts",
+      "count": 1,
+      "reason": "服务端模块按引擎名分支，改查引擎能力声明后清除"
+    },
+    {
+      "file": "server/src/ledger/collect/delegate.ts",
+      "count": 8,
+      "reason": "服务端模块按引擎名分支，改查引擎能力声明后清除"
+    },
+    {
+      "file": "server/src/ledger/windows.ts",
+      "count": 9,
+      "reason": "服务端模块按引擎名分支，改查引擎能力声明后清除"
+    },
+    {
+      "file": "server/src/mail/ai.ts",
+      "count": 2,
+      "reason": "服务端模块按引擎名分支，改查引擎能力声明后清除"
+    },
+    {
+      "file": "server/src/scheduler/executors/agent.ts",
+      "count": 2,
+      "reason": "服务端模块按引擎名分支，改查引擎能力声明后清除"
+    },
+    {
+      "file": "server/src/scheduler/legacySession.ts",
+      "count": 1,
+      "reason": "服务端模块按引擎名分支，改查引擎能力声明后清除"
+    },
+    {
+      "file": "server/src/scheduler/spec.ts",
+      "count": 2,
+      "reason": "服务端模块按引擎名分支，改查引擎能力声明后清除"
+    },
+    {
+      "file": "server/src/server.ts",
+      "count": 97,
+      "reason": "路由与服务编排按引擎名分支，协调器与能力注册表接管后清除"
+    },
+    {
+      "file": "server/src/stops.ts",
+      "count": 3,
+      "reason": "服务端模块按引擎名分支，改查引擎能力声明后清除"
+    },
+    {
+      "file": "server/src/systemPrompt/assemble.ts",
+      "count": 6,
+      "reason": "服务端模块按引擎名分支，改查引擎能力声明后清除"
+    },
+    {
+      "file": "server/src/systemPrompt/runtime.ts",
+      "count": 3,
+      "reason": "服务端模块按引擎名分支，改查引擎能力声明后清除"
+    },
+    {
+      "file": "server/src/tabs/ai.ts",
+      "count": 2,
+      "reason": "服务端模块按引擎名分支，改查引擎能力声明后清除"
+    },
+    {
+      "file": "server/src/translate/engineText.ts",
+      "count": 2,
+      "reason": "服务端模块按引擎名分支，改查引擎能力声明后清除"
+    },
+    {
+      "file": "server/src/translate/service.ts",
+      "count": 3,
+      "reason": "服务端模块按引擎名分支，改查引擎能力声明后清除"
+    },
+    {
+      "file": "server/src/usage.ts",
+      "count": 1,
+      "reason": "用量统计按引擎名归类，改由引擎用量提供方登记后清除"
+    },
+    {
+      "file": "server/src/usageService/event.ts",
+      "count": 3,
+      "reason": "用量统计按引擎名归类，改由引擎用量提供方登记后清除"
+    },
+    {
+      "file": "server/src/usageService/normalize.ts",
+      "count": 12,
+      "reason": "用量统计按引擎名归类，改由引擎用量提供方登记后清除"
+    },
+    {
+      "file": "server/src/usageService/pricing.ts",
+      "count": 2,
+      "reason": "用量统计按引擎名归类，改由引擎用量提供方登记后清除"
+    },
+    {
+      "file": "server/src/vault/ai.ts",
+      "count": 4,
+      "reason": "服务端模块按引擎名分支，改查引擎能力声明后清除"
+    },
+    {
+      "file": "server/src/workspaces.ts",
+      "count": 18,
+      "reason": "服务端模块按引擎名分支，改查引擎能力声明后清除"
+    },
+    {
+      "file": "shared/src/lockedTools.ts",
+      "count": 8,
+      "reason": "前后端共享常量与类型按引擎名映射，统一到引擎元数据表后清除"
+    },
+    {
+      "file": "shared/src/protocol.ts",
+      "count": 13,
+      "reason": "前后端共享常量与类型按引擎名映射，统一到引擎元数据表后清除"
+    },
+    {
+      "file": "web/src/app/MainApp.tsx",
+      "count": 24,
+      "reason": "前端界面按引擎名分支，改由后端下发的引擎能力声明驱动后清除"
+    },
+    {
+      "file": "web/src/app/useDraftModelMemory.ts",
+      "count": 12,
+      "reason": "前端界面按引擎名分支，改由后端下发的引擎能力声明驱动后清除"
+    },
+    {
+      "file": "web/src/app/useEngineData.ts",
+      "count": 8,
+      "reason": "前端界面按引擎名分支，改由后端下发的引擎能力声明驱动后清除"
+    },
+    {
+      "file": "web/src/app/useSessionAccount.tsx",
+      "count": 17,
+      "reason": "前端界面按引擎名分支，改由后端下发的引擎能力声明驱动后清除"
+    },
+    {
+      "file": "web/src/core/accountStore.ts",
+      "count": 1,
+      "reason": "前端界面按引擎名分支，改由后端下发的引擎能力声明驱动后清除"
+    },
+    {
+      "file": "web/src/core/accountView.ts",
+      "count": 6,
+      "reason": "前端界面按引擎名分支，改由后端下发的引擎能力声明驱动后清除"
+    },
+    {
+      "file": "web/src/core/api.ts",
+      "count": 1,
+      "reason": "前端界面按引擎名分支，改由后端下发的引擎能力声明驱动后清除"
+    },
+    {
+      "file": "web/src/core/effort.ts",
+      "count": 1,
+      "reason": "前端界面按引擎名分支，改由后端下发的引擎能力声明驱动后清除"
+    },
+    {
+      "file": "web/src/dev/account-mock.tsx",
+      "count": 3,
+      "reason": "前端界面按引擎名分支，改由后端下发的引擎能力声明驱动后清除"
+    },
+    {
+      "file": "web/src/dev/account.tsx",
+      "count": 6,
+      "reason": "前端界面按引擎名分支，改由后端下发的引擎能力声明驱动后清除"
+    },
+    {
+      "file": "web/src/dev/accountSnapshotMock.ts",
+      "count": 46,
+      "reason": "前端界面按引擎名分支，改由后端下发的引擎能力声明驱动后清除"
+    },
+    {
+      "file": "web/src/dev/ledger-summary-mock.ts",
+      "count": 1,
+      "reason": "前端界面按引擎名分支，改由后端下发的引擎能力声明驱动后清除"
+    },
+    {
+      "file": "web/src/dev/ledger.tsx",
+      "count": 2,
+      "reason": "前端界面按引擎名分支，改由后端下发的引擎能力声明驱动后清除"
+    },
+    {
+      "file": "web/src/dev/shell.tsx",
+      "count": 4,
+      "reason": "前端界面按引擎名分支，改由后端下发的引擎能力声明驱动后清除"
+    },
+    {
+      "file": "web/src/ui/context/ModelRoutePicker.tsx",
+      "count": 1,
+      "reason": "前端界面按引擎名分支，改由后端下发的引擎能力声明驱动后清除"
+    },
+    {
+      "file": "web/src/ui/context/cost.ts",
+      "count": 13,
+      "reason": "前端界面按引擎名分支，改由后端下发的引擎能力声明驱动后清除"
+    },
+    {
+      "file": "web/src/ui/context/routeControls.tsx",
+      "count": 9,
+      "reason": "前端界面按引擎名分支，改由后端下发的引擎能力声明驱动后清除"
+    },
+    {
+      "file": "web/src/ui/context/useRouteModelSources.ts",
+      "count": 7,
+      "reason": "前端界面按引擎名分支，改由后端下发的引擎能力声明驱动后清除"
+    },
+    {
+      "file": "web/src/ui/evolve/ProxyMonitorPanel.tsx",
+      "count": 2,
+      "reason": "前端界面按引擎名分支，改由后端下发的引擎能力声明驱动后清除"
+    },
+    {
+      "file": "web/src/ui/evolve/topology/art.tsx",
+      "count": 5,
+      "reason": "前端界面按引擎名分支，改由后端下发的引擎能力声明驱动后清除"
+    },
+    {
+      "file": "web/src/ui/evolve/topology/topology.ts",
+      "count": 2,
+      "reason": "前端界面按引擎名分支，改由后端下发的引擎能力声明驱动后清除"
+    },
+    {
+      "file": "web/src/ui/flow/SubagentStatsDock.tsx",
+      "count": 8,
+      "reason": "前端界面按引擎名分支，改由后端下发的引擎能力声明驱动后清除"
+    },
+    {
+      "file": "web/src/ui/header/HandoffDialog.tsx",
+      "count": 6,
+      "reason": "前端界面按引擎名分支，改由后端下发的引擎能力声明驱动后清除"
+    },
+    {
+      "file": "web/src/ui/header/SwitchAccountDialog.tsx",
+      "count": 8,
+      "reason": "前端界面按引擎名分支，改由后端下发的引擎能力声明驱动后清除"
+    },
+    {
+      "file": "web/src/ui/header/handoffDefaults.ts",
+      "count": 2,
+      "reason": "前端界面按引擎名分支，改由后端下发的引擎能力声明驱动后清除"
+    },
+    {
+      "file": "web/src/ui/header/modelPick.ts",
+      "count": 1,
+      "reason": "前端界面按引擎名分支，改由后端下发的引擎能力声明驱动后清除"
+    },
+    {
+      "file": "web/src/ui/icons/BrandIcon.tsx",
+      "count": 1,
+      "reason": "前端界面按引擎名分支，改由后端下发的引擎能力声明驱动后清除"
+    },
+    {
+      "file": "web/src/ui/ledger/BreakdownTable.tsx",
+      "count": 1,
+      "reason": "前端界面按引擎名分支，改由后端下发的引擎能力声明驱动后清除"
+    },
+    {
+      "file": "web/src/ui/ledger/LedgerPanel.tsx",
+      "count": 2,
+      "reason": "前端界面按引擎名分支，改由后端下发的引擎能力声明驱动后清除"
+    },
+    {
+      "file": "web/src/ui/ledger/WindowRow.tsx",
+      "count": 2,
+      "reason": "前端界面按引擎名分支，改由后端下发的引擎能力声明驱动后清除"
+    },
+    {
+      "file": "web/src/ui/ledger/overviewModel.ts",
+      "count": 4,
+      "reason": "前端界面按引擎名分支，改由后端下发的引擎能力声明驱动后清除"
+    },
+    {
+      "file": "web/src/ui/menus/ModelMenu.tsx",
+      "count": 2,
+      "reason": "前端界面按引擎名分支，改由后端下发的引擎能力声明驱动后清除"
+    },
+    {
+      "file": "web/src/ui/menus/modelMenuItems.ts",
+      "count": 10,
+      "reason": "前端界面按引擎名分支，改由后端下发的引擎能力声明驱动后清除"
+    },
+    {
+      "file": "web/src/ui/sidebar/AccountCard.tsx",
+      "count": 3,
+      "reason": "前端账号与额度界面按引擎名渲染，改由引擎元数据驱动后清除"
+    },
+    {
+      "file": "web/src/ui/sidebar/AccountManager.tsx",
+      "count": 54,
+      "reason": "前端账号与额度界面按引擎名渲染，改由引擎元数据驱动后清除"
+    },
+    {
+      "file": "web/src/ui/sidebar/AccountMenu.tsx",
+      "count": 19,
+      "reason": "前端账号与额度界面按引擎名渲染，改由引擎元数据驱动后清除"
+    },
+    {
+      "file": "web/src/ui/sidebar/AccountQuota.tsx",
+      "count": 1,
+      "reason": "前端账号与额度界面按引擎名渲染，改由引擎元数据驱动后清除"
+    },
+    {
+      "file": "web/src/ui/sidebar/SessionCard.tsx",
+      "count": 1,
+      "reason": "前端账号与额度界面按引擎名渲染，改由引擎元数据驱动后清除"
+    },
+    {
+      "file": "web/src/ui/sidebar/accountParts.tsx",
+      "count": 1,
+      "reason": "前端账号与额度界面按引擎名渲染，改由引擎元数据驱动后清除"
+    },
+    {
+      "file": "web/src/ui/sidebar/quotaBoardData.ts",
+      "count": 7,
+      "reason": "前端账号与额度界面按引擎名渲染，改由引擎元数据驱动后清除"
+    },
+    {
+      "file": "web/src/ui/tasks/AgentRoutePicker.tsx",
+      "count": 6,
+      "reason": "前端界面按引擎名分支，改由后端下发的引擎能力声明驱动后清除"
+    },
+    {
+      "file": "web/src/ui/tasks/TaskForm.tsx",
+      "count": 1,
+      "reason": "前端界面按引擎名分支，改由后端下发的引擎能力声明驱动后清除"
+    },
+    {
+      "file": "web/src/ui/usage/UsageMeter.tsx",
+      "count": 6,
+      "reason": "前端账号与额度界面按引擎名渲染，改由引擎元数据驱动后清除"
+    },
+    {
+      "file": "web/src/ui/vault/memo/VaultSettingsView.tsx",
+      "count": 1,
+      "reason": "前端界面按引擎名分支，改由后端下发的引擎能力声明驱动后清除"
+    }
+  ],
+  "R5": [
+    {
+      "fact": "account-placement",
+      "file": "server/src/features.ts",
+      "count": 4,
+      "reason": "特性开关接口直接读写 features 与 placement，账号门面接管运行位置配置后清除"
+    },
+    {
+      "fact": "account-placement",
+      "file": "server/src/workspaces.ts",
+      "count": 3,
+      "reason": "state.json 反序列化读写 features.placement，账号门面接管位置存储后清除"
+    },
+    {
+      "fact": "message-queue",
+      "file": "server/src/claude/manager.ts",
+      "count": 8,
+      "reason": "旧 Claude 管理器直接写 QueueStore，信箱模块接管后清除"
+    },
+    {
+      "fact": "message-queue",
+      "file": "server/src/claude/queueStore.ts",
+      "count": 6,
+      "reason": "旧文件队列落盘实现，信箱模块接管消息队列后清除"
+    },
+    {
+      "fact": "message-queue",
+      "file": "server/src/engine/runtime/deliveryReceipts.ts",
+      "count": 5,
+      "reason": "引擎回执直接读写 SQLite inputs 表，信箱模块接管后清除"
+    },
+    {
+      "fact": "message-queue",
+      "file": "server/src/engine/runtime/store.ts",
+      "count": 5,
+      "reason": "引擎存储直接读写 SQLite inputs 表，信箱模块接管后清除"
+    },
+    {
+      "fact": "session-binding",
+      "file": "server/src/delegate/store.ts",
+      "count": 1,
+      "reason": "委派存储直接写 sessions 表，会话存储模块接管后清除"
+    },
+    {
+      "fact": "session-binding",
+      "file": "server/src/engine/runtime/store.ts",
+      "count": 7,
+      "reason": "引擎存储直接写 SQLite sessions 表，会话存储模块接管后清除"
+    },
+    {
+      "fact": "session-binding",
+      "file": "server/src/workspaces.ts",
+      "count": 13,
+      "reason": "state.json 读写与清理直接操作会话绑定/配置/来源字段，会话存储模块接管后清除"
+    }
+  ],
+  "R6": [
+    {
+      "file": "server/src/egress/entry/entry.ts",
+      "reason": "未接入的虚拟机出站入口骨架，随出站代理接入或清理后清除"
+    },
+    {
+      "file": "server/src/egress/entry/index.ts",
+      "reason": "未接入的虚拟机出站入口骨架，随出站代理接入或清理后清除"
+    },
+    {
+      "file": "server/src/egress/entry/io.ts",
+      "reason": "未接入的虚拟机出站入口骨架，随出站代理接入或清理后清除"
+    },
+    {
+      "file": "server/src/egress/entry/tunnel.ts",
+      "reason": "未接入的虚拟机出站入口骨架，随出站代理接入或清理后清除"
+    },
+    {
+      "file": "server/src/engine/consumers/bridge.ts",
+      "reason": "未接入骨架，随协调器接管后清除或删除"
+    },
+    {
+      "file": "server/src/engine/consumers/recovery.ts",
+      "reason": "未接入骨架，随协调器接管后清除或删除"
+    },
+    {
+      "file": "server/src/engine/consumers/resetActions.ts",
+      "reason": "未接入骨架，随协调器接管后清除或删除"
+    },
+    {
+      "file": "server/src/engine/consumers/retryPoller.ts",
+      "reason": "未接入骨架，随协调器接管后清除或删除"
+    },
+    {
+      "file": "server/src/engine/host/engineAvailability.ts",
+      "reason": "未接入的旧引擎宿主辅助模块，随协调器接管后清除"
+    },
+    {
+      "file": "server/src/engine/host/mainRuntime.ts",
+      "reason": "未接入的旧引擎宿主辅助模块，随协调器接管后清除"
+    },
+    {
+      "file": "server/src/engine/host/recoveredQueue.ts",
+      "reason": "未接入的旧引擎宿主辅助模块，随协调器接管后清除"
+    },
+    {
+      "file": "server/src/engine/runtime/windowsCommand.ts",
+      "reason": "Windows 进程托管，去留待定"
+    },
+    {
+      "file": "server/src/engine/runtime/windowsJob.ts",
+      "reason": "Windows 进程托管，去留待定"
+    },
+    {
+      "file": "server/src/engine/runtime/windowsNative.ts",
+      "reason": "Windows 进程托管，去留待定"
+    },
+    {
+      "file": "server/src/engine/runtime/windowsProcess.ts",
+      "reason": "Windows 进程托管，去留待定"
+    },
+    {
+      "file": "server/src/engine/spec.ts",
+      "reason": "未接入骨架接口定义，随对应实现模块落地后清除"
+    },
+    {
+      "file": "server/src/picker/try.ts",
+      "reason": "独立命令行校验/基准脚本，非服务主入口加载，移出 src 或归档后清除"
+    },
+    {
+      "file": "server/src/session/types.ts",
+      "reason": "未接入骨架接口定义，随对应实现模块落地后清除"
+    },
+    {
+      "file": "server/src/vm/searchTiming.ts",
+      "reason": "独立命令行校验/基准脚本，非服务主入口加载，移出 src 或归档后清除"
+    }
+  ]
+}

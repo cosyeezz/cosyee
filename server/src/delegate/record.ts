@@ -1,6 +1,6 @@
 // 委派执行过程的落盘：会话记录里 delegate 只有最终结果，刷新 / 重启后想看过程只能靠这里。
 // 每个委派一个文件 <dir>/<会话 id>/<toolUseId>.jsonl，条目形状同 claude 的子代理记录，前端用同一套代码还原成子代理的会话流。
-import { DelegateStore, type DelegateCommit } from './store.js';
+import { DelegateStore, parseIndexEntry, parseJobsText, type DelegateCommit } from './store.js';
 import fs from 'node:fs';
 import path from 'node:path';
 import {
@@ -11,12 +11,10 @@ import {
   type DelegateAccountGroup,
   type DelegateJobState,
   type DelegateNotification,
-  type DelegateRunFallback,
   type DelegateRunRoute,
   delegateRouteOf,
   isCosyeeUsageEvent,
   isDelegateAccountGroup,
-  isDelegateBackendId,
   pushCachePoint,
   type SubagentRoute,
 } from '@cosyee/shared';
@@ -133,7 +131,7 @@ export interface PersistedJobs {
   unreadNotifications?: DelegateNotification[];
 }
 
-/** 会话级委派索引条目（落盘在 <dir>/<sid>/index.json，不随 MAX_JOBS 淘汰） */
+/** 会话级委派索引条目（落盘在 SQLite history 表，不随 MAX_JOBS 淘汰） */
 export interface DelegateIndexEntry {
   toolUseId: string;
   conversationId: string;
@@ -151,11 +149,11 @@ export interface DelegateIndexEntry {
 export type DelegateUsageSource = 'claude' | 'codex' | 'agy' | 'codebuddy' | 'dsh' | 'pi' | 'kirocli';
 
 export interface DelegateUsageRecord {
-  /** 委派任务 conversationId；没有 jobs.json 元信息时回退为 toolUseId */
+  /** 委派任务 conversationId；没有持久化任务元信息时回退为 toolUseId */
   agentId: string;
   /** 委派工具调用 id */
   toolUseId: string;
-  /** 子代理类型（来自 jobs.json 或 ids/<convId>.json）；没有时省略 */
+  /** 子代理类型（来自持久化任务或会话记录）；没有时省略 */
   agentType?: string;
   /** 委派后端来源；未知时省略 */
   source?: DelegateUsageSource;
@@ -192,7 +190,6 @@ export interface DelegateRecorderOptions {
 const FILE_MAX = 8 * 1024 * 1024;
 /** 全局结果与 id 映射保留 30 天 */
 const RETENTION_MS = 30 * 24 * 60 * 60 * 1000;
-const JOB_STATES = new Set<DelegateJobState>(['running', 'resuming', 'paused', 'done', 'error', 'stopped']);
 
 interface Rec {
   file: string;
@@ -207,85 +204,6 @@ interface Rec {
 }
 
 const EDIT_TOOL_NAMES = new Set(['Edit', 'MultiEdit', 'Write', 'NotebookEdit', 'edit', 'write', 'delete', 'move']);
-
-function parsePersistedRoute(v: unknown): SubagentRoute | null | undefined {
-  if (v === undefined) return undefined;
-  if (v === null) return null;
-  if (!v || typeof v !== 'object') return undefined;
-  const r = v as Partial<SubagentRoute>;
-  if (!isDelegateBackendId(r.backend) || !isDelegateAccountGroup(r.group)) return undefined;
-  return {
-    backend: r.backend,
-    group: r.group,
-    model: typeof r.model === 'string' ? r.model : null,
-    effort: typeof r.effort === 'string' ? r.effort : null,
-  };
-}
-
-function parseStoredFallback(v: unknown): DelegateRunFallback | undefined {
-  if (!v || typeof v !== 'object') return undefined;
-  const o = v as Record<string, unknown>;
-  const from = o.from && typeof o.from === 'object' ? (o.from as Record<string, unknown>) : null;
-  if (typeof o.reason !== 'string' || (o.to !== 'default' && o.to !== 'accountDefault' && o.to !== 'chain') || !from) return undefined;
-  if (!isDelegateBackendId(from.backend) || typeof from.accountId !== 'string' || !from.accountId) return undefined;
-  return {
-    reason: o.reason,
-    to: o.to,
-    ...(o.skipped === true ? { skipped: true } : {}),
-    from: {
-      backend: from.backend,
-      accountId: from.accountId,
-      ...(typeof from.model === 'string' && from.model ? { model: from.model } : {}),
-    },
-  };
-}
-
-function parseStoredRunRoute(v: unknown): DelegateRunRoute | undefined {
-  if (!v || typeof v !== 'object') return undefined;
-  const o = v as Record<string, unknown>;
-  if ((!isDelegateBackendId(o.backend) && o.backend !== 'remote') || typeof o.accountId !== 'string' || !o.accountId) return undefined;
-  const fallback = parseStoredFallback(o.fallback);
-  return {
-    backend: o.backend,
-    accountId: o.accountId,
-    ...(typeof o.model === 'string' && o.model ? { model: o.model } : {}),
-    ...(typeof o.effort === 'string' && o.effort ? { effort: o.effort } : {}),
-    ...(fallback ? { fallback } : {}),
-  };
-}
-
-function parseIndexEntry(v: unknown): DelegateIndexEntry | null {
-  if (!v || typeof v !== 'object') return null;
-  const j = v as Partial<DelegateIndexEntry>;
-  if (
-    typeof j.toolUseId !== 'string' ||
-    !j.toolUseId ||
-    typeof j.conversationId !== 'string' ||
-    typeof j.description !== 'string' ||
-    typeof j.agent !== 'string' ||
-    typeof j.background !== 'boolean' ||
-    !j.state ||
-    !JOB_STATES.has(j.state) ||
-    typeof j.startedAt !== 'number' ||
-    !Number.isFinite(j.startedAt)
-  ) {
-    return null;
-  }
-  const route = parseStoredRunRoute(j.route);
-  return {
-    toolUseId: j.toolUseId,
-    conversationId: j.conversationId,
-    description: j.description,
-    agent: j.agent,
-    background: j.background,
-    state: j.state,
-    startedAt: j.startedAt,
-    ...(typeof j.endedAt === 'number' && Number.isFinite(j.endedAt) ? { endedAt: j.endedAt } : {}),
-    ...(route ? { route } : {}),
-    ...(typeof j.error === 'string' && j.error ? { error: j.error } : {}),
-    ...(j.wasForeground === true ? { wasForeground: true } : {}),
-  };
-}
 
 async function readJsonlRouteMeta(file: string): Promise<{ route?: DelegateRunRoute; firstTs?: number; lastTs?: number }> {
   let raw: string;
@@ -691,7 +609,7 @@ export class DelegateRecorder {
       names = [];
     }
     const persisted = legacyOnly
-      ? await fs.promises.readFile(path.join(sessionDir, 'jobs.json'), 'utf8').then(text => this.parseJobsText(text), () => null)
+      ? await fs.promises.readFile(path.join(sessionDir, 'jobs.json'), 'utf8').then(text => parseJobsText(text), () => null)
       : await this.readJobsAsync(sessionId);
     const toolUseIds = names
       .filter((n) => n.endsWith('.jsonl'))
@@ -795,96 +713,6 @@ export class DelegateRecorder {
     return 0;
   }
 
-  private parseJobsText(text: string): PersistedJobs | null {
-    try {
-      const raw = JSON.parse(text) as Partial<PersistedJobs> | null;
-      if (!raw || !Array.isArray(raw.jobs)) return null;
-      const jobs: PersistedJob[] = [];
-      for (const j of raw.jobs) {
-        if (
-          !j ||
-          typeof j.conversationId !== 'string' ||
-          typeof j.toolUseId !== 'string' ||
-          typeof j.description !== 'string' ||
-          typeof j.agent !== 'string' ||
-          typeof j.background !== 'boolean' ||
-          !JOB_STATES.has(j.state) ||
-          typeof j.startedAt !== 'number'
-        ) {
-          continue;
-        }
-        const route = parsePersistedRoute((j as Partial<PersistedJob>).route);
-        const skills = Array.isArray((j as Partial<PersistedJob>).skills)
-          ? (j as Partial<PersistedJob>).skills!.filter((s): s is string => typeof s === 'string' && s.length > 0)
-          : undefined;
-        const rawToolCalls = (j as Partial<PersistedJob>).toolCalls;
-        const toolCalls =
-          typeof rawToolCalls === 'number' && Number.isFinite(rawToolCalls) && rawToolCalls >= 0
-            ? Math.floor(rawToolCalls)
-            : undefined;
-        const wasForeground = (j as Partial<PersistedJob>).wasForeground === true ? true : undefined;
-        jobs.push({
-          conversationId: j.conversationId,
-          toolUseId: j.toolUseId,
-          description: j.description,
-          agent: j.agent,
-          background: j.background,
-          state: j.state,
-          startedAt: j.startedAt,
-          ...(typeof j.endedAt === 'number' ? { endedAt: j.endedAt } : {}),
-          ...(typeof j.error === 'string' ? { error: j.error } : {}),
-          ...(typeof (j as Partial<PersistedJob>).prompt === 'string' ? { prompt: (j as Partial<PersistedJob>).prompt } : {}),
-          ...(typeof (j as Partial<PersistedJob>).cwd === 'string' ? { cwd: (j as Partial<PersistedJob>).cwd } : {}),
-          ...((j as Partial<PersistedJob>).cwdExplicit === true ? { cwdExplicit: true } : {}),
-          ...(route !== undefined ? { route } : {}),
-          ...(typeof j.requestedAccountId === 'string' && j.requestedAccountId ? { requestedAccountId: j.requestedAccountId } : {}),
-          ...(skills && skills.length ? { skills } : {}),
-          ...(toolCalls !== undefined ? { toolCalls } : {}),
-          ...(wasForeground ? { wasForeground } : {}),
-          ...(typeof (j as Partial<PersistedJob>).compactNote === 'string' && (j as Partial<PersistedJob>).compactNote
-            ? { compactNote: (j as Partial<PersistedJob>).compactNote }
-            : {}),
-        });
-      }
-      const parseNotifications = (list: unknown, requireResultId = false): DelegateNotification[] => {
-        const out: DelegateNotification[] = [];
-        if (!Array.isArray(list)) return out;
-        for (const n of list) {
-          if (
-            !n ||
-            typeof n.conversationId !== 'string' ||
-            typeof n.toolUseId !== 'string' ||
-            (n.status !== 'done' && n.status !== 'error' && n.status !== 'stopped') ||
-            typeof n.description !== 'string' ||
-            typeof n.result !== 'string' ||
-            (requireResultId && (typeof n.resultId !== 'string' || !n.resultId))
-          ) {
-            continue;
-          }
-          out.push({
-            conversationId: n.conversationId,
-            toolUseId: n.toolUseId,
-            status: n.status,
-            description: n.description,
-            ...(typeof n.resultId === 'string' ? { resultId: n.resultId } : {}),
-            result: n.result,
-            ...(typeof n.error === 'string' ? { error: n.error } : {}),
-          });
-        }
-        return out;
-      };
-      const pendingNotifications = parseNotifications(raw.pendingNotifications);
-      const unreadNotifications = parseNotifications(raw.unreadNotifications, true);
-      return {
-        jobs,
-        pendingNotifications,
-        ...(unreadNotifications.length ? { unreadNotifications } : {}),
-      };
-    } catch {
-      return null;
-    }
-  }
-
   /** 异步读取会话的委派任务快照（带 mtime+size 内存缓存，供请求路径使用） */
   private async readJobsAsync(sessionId: string): Promise<PersistedJobs | null> {
     if (!isSafeId(sessionId)) return null;
@@ -904,7 +732,7 @@ export class DelegateRecorder {
       return this.importJobs(sessionId, hit.data);
     }
     try {
-      const data = this.parseJobsText(await fs.promises.readFile(file, 'utf8'));
+      const data = parseJobsText(await fs.promises.readFile(file, 'utf8'));
       lruSet(jobsFileCache, file, { mtimeMs: st.mtimeMs, size: st.size, data }, JOBS_FILE_CACHE_MAX);
       return this.importJobs(sessionId, data);
     } catch {
@@ -925,7 +753,7 @@ export class DelegateRecorder {
     let text: string;
     try { text = fs.readFileSync(path.join(this.dir, sessionId, 'jobs.json'), 'utf8'); }
     catch { return null; }
-    return this.importJobs(sessionId, this.parseJobsText(text));
+    return this.importJobs(sessionId, parseJobsText(text));
   }
 
   listJobSessions(): string[] {
