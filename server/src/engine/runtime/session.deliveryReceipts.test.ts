@@ -593,6 +593,34 @@ async function startForSteer(h: Host) {
   return { live: h.s.live!, turn };
 }
 
+it.each([true, false])('信箱预留插话不再二次预留，同轮不反复投递（消费=%s）', async consumed => {
+  const h = await open(database(), []);
+  try {
+    const { live, turn } = await startForSteer(h);
+    const item = { ...queued('插话'), mode: 'steer' as const };
+    h.store.enqueue('s', queued('稍后'));
+    h.store.enqueue('s', item);
+    live.steer = vi.fn(async () => {
+      if (!consumed) throw notSent(fault('CONFLICT', '回合收尾'));
+      h.emit({ kind: 'steer.consumed', data: { messageId: item.messageId } });
+    });
+    const result = await h.s.prepareDelivery(item);
+    if (result.status !== 'ready' || result.reservation.kind !== 'steer') throw new Error('没有准备插话');
+    expect(result.reservation.steerTurnId).toBe(turn);
+    const reserve = vi.spyOn(h.store.receipts, 'reserve');
+    const claim = h.store.receipts.reserve('s', randomUUID(), [item], 'steer', result.reservation);
+    if (!claim) throw new Error('没有预留插话');
+    expect(await h.s.deliverReserved(item, claim)).toMatchObject({ status: consumed ? 'confirmed' : 'deferred' });
+    if (!consumed) {
+      expect(h.store.receipts.release(claim)).toBe(true);
+      expect(await h.s.prepareDelivery(item)).toEqual({ status: 'busy' });
+    }
+    expect(h.store.pending('s').map(q => q.messageId)).toEqual(consumed ? ['稍后'] : ['稍后', '插话']);
+    expect(reserve).toHaveBeenCalledOnce();
+    expect(live.steer).toHaveBeenCalledOnce();
+  } finally { await h.dispose(); }
+});
+
 it('插话同步消费，写帧及补存持续失败，重开只保留未确认原件不自动投递', async () => {
   const file = database();
   const h = await open(file, []);

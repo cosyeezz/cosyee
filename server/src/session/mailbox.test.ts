@@ -123,6 +123,22 @@ describe('SessionMailbox', () => {
     expect(off).toHaveBeenCalledTimes(1);
   });
 
+  it('驱动失联先于异步接收返回时，不把未决永久标为在途', async () => {
+    const store = openStore(path.join(createTempDir(), 'engine.db'));
+    const box = new SessionMailbox({ store, delivery: {
+      prepare: defaultPrepare(store),
+      async deliver(id, _, claim) {
+        box.beginAttempt(claim.attempt);
+        box.finishAttempt(id, claim.attempt);
+        return { status: 'awaiting' };
+      },
+    } });
+    await box.accept({ sessionId: 's', messageId: 'm', text: '原文', mode: 'next' });
+    await box.whenIdle('s');
+    expect(box.entries('s')).toMatchObject([{ state: 'unknown', id: 'm' }]);
+    expect(await box.resolve('s', 'm', 'discard')).toEqual({ ok: true });
+  });
+
   it.each(['confirmed', 'lost'] as const)('驱动已接收、开轮回执迟到：其他连接也不能提前处置（%s）', async result => {
     const file = path.join(createTempDir(), 'engine.db');
     const store = openStore(file);

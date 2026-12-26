@@ -667,9 +667,7 @@ export class SessionMailbox extends DeliveryLane implements Mailbox {
   /** 运行层提交开轮事务或失去驱动所有权后，才结束投递中的保护。 */
   override finishAttempt(sessionId: string, attempt: string): void {
     super.finishAttempt(sessionId, attempt);
-    if (!this.awaitingStart.delete(attempt)) return;
-    this.activeDeliveries.delete(attempt);
-    if (this.disposed) return;
+    if (!this.awaitingStart.delete(attempt) || this.disposed) return;
     this.onQueueChange?.(sessionId);
     this.wakeHead(sessionId);
   }
@@ -1203,9 +1201,16 @@ export class SessionMailbox extends DeliveryLane implements Mailbox {
 
     if (outcome.status === 'awaiting') {
       // 驱动接收不等于开轮。同一进程仍可能补报，期间不能显示成未决供用户重投。
-      if (this.store.receipts.hasPending(sessionId, claim.attempt)) this.awaitingStart.add(claim.attempt);
-      else this.activeDeliveries.delete(claim.attempt);
-      return 'confirmed';
+      this.activeDeliveries.delete(claim.attempt);
+      if (this.isDelivering(claim.attempt)) {
+        this.awaitingStart.add(claim.attempt);
+        return 'confirmed';
+      }
+      // 驱动退出可能早于异步返回，不能等待已经发生过的 finishAttempt。
+      this.onQueueChange?.(sessionId);
+      if (this.store.receipts.settledBy(sessionId, item.messageId, claim.attempt)) return 'confirmed';
+      this.onDeliveryUnknown?.(sessionId, item.messageId);
+      return 'unknown';
     }
     if (outcome.status === 'confirmed') {
       let persisted = false;
