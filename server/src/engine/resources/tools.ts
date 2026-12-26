@@ -6,7 +6,7 @@ import type { SessionSpec } from '../spec.js';
 
 const categories = new Map<string, ToolCategory>();
 for (const [category, names] of Object.entries({
-  ask: ['AskUserQuestion', 'ask_user_question', 'ask_question', 'ask_user', 'user-questions', 'request_user_input', 'confirm_intent', 'vault_request_secret'],
+  ask: ['AskUserQuestion', 'ask_question', 'ask_user', 'user-questions', 'request_user_input', 'confirm_intent', 'vault_request_secret'],
   plan: ['EnterPlanMode', 'ExitPlanMode', 'enter_plan_mode', 'exit_plan_mode', 'plan-mode', 'submit_plan', 'update_plan'],
   read: ['Read', 'Glob', 'Grep', 'read', 'grep', 'ls', 'find', 'read_file', 'view_file', 'view_image',
     'list_directory', 'list_resources', 'read_resource', 'grep_search', 'find_by_name', 'fs_read', 'tool-fs-search'],
@@ -24,7 +24,10 @@ for (const [category, names] of Object.entries({
 }
 
 export function toolCategory(id: string): ToolCategory {
-  const name = canonicalCosyeeToolName(id).replace(/^mcp__[^]+?__/, '');
+  const canonical = canonicalCosyeeToolName(id);
+  // Kiro 的原生提问；外部 MCP 的同名工具不是它，仍归其他。
+  if (canonical === 'ask_user_question') return 'ask';
+  const name = canonical.replace(/^mcp__[^]+?__/, '');
   return categories.get(name) ?? 'other';
 }
 

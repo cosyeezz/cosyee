@@ -26,6 +26,7 @@ import type { Session as RuntimeSession } from '../runtime/session.js';
 import { createHostTestRegistry, createTestResources } from '../runtime/testing.js';
 import { setDelegateTuning } from '../../delegate/tuning.js';
 import { createResourceResolver } from './application.js';
+import { configuredMode } from './applicationSkills.js';
 import { registerTestEngineProfile } from '../spec.js';
 
 registerTestEngineProfile('unknown');
@@ -66,6 +67,15 @@ describe('虚拟机里的主会话资源', () => {
   it('本机会话仍读账号自己的目录', async () => {
     const { resources } = await resolver().resolve(request({ paths: undefined }));
     expect(resources.mcp.map(m => m.name)).toContain('local');
+  });
+
+  it('临时会话不扫描技能，也不带入账号和项目的外部 MCP', async () => {
+    const { resources } = await resolver().resolve(request({ paths: undefined, ephemeral: true }));
+    expect(resources.skills).toEqual([]);
+    expect(resources.mcp).toEqual([]);
+    const mode = (ephemeral: boolean) => configuredMode('mine', { overrides: { mine: 'on' }, seen: [] }, undefined, request({ ephemeral }));
+    expect(mode(false)).toBe('on');
+    expect(mode(true)).toBe('off');
   });
 
   it.each(['agy', 'kirocli'])('%s 主会话同样能用内置 Skill，不带入本机 MCP', async type => {
