@@ -118,7 +118,7 @@ it('登录回调与重登使用同一协议；提交前无通知，失败不改�
   const s = setup();
   const { start, manager, db, changed, facade, wait } = s;
   const flow = await start();
-  expect(() => manager.startLogin(options)).toThrow(/已有一个登录/);
+  await expect(manager.beginAccountLogin(s.context())).rejects.toThrow(/已有一个登录/);
   await s.finish(); await vi.waitFor(() => expect(s.prepared()).toBeDefined());
   const dir = s.prepared()!.dir;
   expect(hasStagingMarker(dir)).toBe(true);
@@ -167,7 +167,7 @@ it.each(['failure', 'cancel', 'timeout', 'restart'])('新增 %s 清理目录和�
   expect(fs.existsSync(dir)).toBe(false);
   expect(s.db.snapshot()).toEqual(s.before);
   expect(s.changed).not.toHaveBeenCalled();
-  expect(s.manager.currentLogin()).toBeNull();
+  expect(s.facade.listLogins()).toEqual([]);
 });
 
 it('官方地址校验失败不写账号、观测、默认或通知', async () => {
@@ -180,21 +180,26 @@ it('官方地址校验失败不写账号、观测、默认或通知', async () =
   expect(fs.existsSync(s.context().dir)).toBe(false);
 });
 
-it('旧入口自定义地址不验证或查余额；重复待确认不占位；原账号优先且整批回滚', async () => {
+it('自定义地址不验证或查余额；重复待确认不占位；原账号优先且整批回滚', async () => {
   const s = setup();
-  const old = await s.manager.startLogin(options);
-  expect(old).toMatchObject({ status: 'done', method: 'apiKey', url: null, error: null });
+  s.release();
+  const first = s.facade.startLogin({ ...options, kind: family, route }).flowId;
+  await s.wait(first, 'done');
+  const old = s.facade.getLogin(first)!;
+  expect(old.error).toBeNull();
+  expect(old.waiting).toBeUndefined();
   expect(s.changed).toHaveBeenCalledTimes(1);
   const key = { family, id: old.accountId! } as const;
   expect(s.db.get(key)).toMatchObject({ label: 'A', observation: { authMode: 'apiKey' } });
   s.db.write([{ op: 'place', key, place: 'vm' }, { op: 'patch', key, patch: { maxRuns: 3 } }]);
   const flow = s.facade.startLogin({ ...options, kind: family, route }).flowId;
-  s.release(); await s.wait(flow, 'duplicate');
+  await s.wait(flow, 'duplicate');
+  expect(s.facade.getLogin(flow)?.duplicate).toMatchObject({ existingAccountId: key.id, existingPlace: 'vm' });
   expect(s.request).not.toHaveBeenCalled();
-  const legacy = await s.manager.startLogin({ method: 'account' });
+  const concurrent = await s.start();
   await expect(s.manager.beginAccountLogin(s.context())).rejects.toMatchObject({ error: { code: 'CONFLICT', retryable: true } });
-  s.manager.cancelLogin(legacy.loginId);
-  await vi.waitFor(() => expect(s.manager.getLogin(legacy.loginId).status).toBe('failed'));
+  await s.facade.cancelLogin(concurrent);
+  await s.wait(concurrent, 'failed');
   const result = s.prepared()!;
   expect(result.label).toBe('A');
   expect(readDshAccountMeta(result.dir)?.baseUrl).toBe(options.baseUrl);

@@ -9,6 +9,7 @@ paths:
   - server/src/accounts/types.ts
   - server/src/accounts/codex.ts
   - server/src/accounts/facade.ts
+  - server/src/accounts/dsh.ts
   - server/src/accounts/loginFlow.ts
   - server/src/accounts/loginTargets.ts
   - server/src/accounts/loginSandbox.ts
@@ -24,6 +25,8 @@ paths:
 - 原始绑定读结果原样传给写方法的 `expected`，不要复制。绑定在账号写库前经预览、占用门禁和版本核对落盘，取得独占的那一刻再查一次占用，有会话刚进入就报冲突、不停掉它（只有用户确认过影响的拓扑应用才会停会话），写库失败按旧分组补偿；并发变化则拒绝覆盖并报警。崩溃后仅有绑定而无账号行不能取得位置。在账号库迁移完成且账号清单可用后，复核缺失成员再解除，不能在登录提交中或清单降级时批量清理。
 
 ## 概要
+
+- DeepSeek 只由门面经适配器调用 `beginAccountLogin`。管理器负责回调端口、授权作废和凭据换入；浏览器授权完成不代表已写库。总超时、查重与最终状态归登录流程，余额刷新仍独立核验身份。
 
 - Codex 的 `startLogin` 与 `beginAccountLogin` 共用 `launchLogin` / `finishLogin`，登录占位一直保留到进程关闭。旧入口自行查重并立即提交；门面新增在标记目录验凭据，同位置重复直接拒绝，另一位置重复等用户决定。换位置仍核对已有身份；Codex 重登只在 `swapCredentials` 内换入临时凭据，同步提交失败恢复旧文件，提交后再刷新缓存和通知。
 
