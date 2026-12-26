@@ -20,6 +20,8 @@ import { KiroEngines } from '../sidebar/AccountManager';
 import { AccountRow, type RemovalCheck, type RowMenuItem, type RowSummary } from '../sidebar/AccountManagerRow';
 import { UsageOverview, type UsageOverviewTarget } from '../ledger/UsageOverview';
 import { AccountTools } from './AccountTools';
+import { AccountEdit } from './AccountEdit';
+import { AccountHistory, accountFacts, probeText } from './accountFacts';
 import { QuotaLines, tightestWindow, windowTone, remainingOf, type QuotaWindow } from '../sidebar/AccountQuota';
 import {
   effectiveRoute,
@@ -51,11 +53,17 @@ export function isVoidAccountAction(name: AccountActionName): name is VoidAccoun
     || name === 'service-stop';
 }
 
-function toRemovalCheck(check: AccountRemovalCheck | null): RemovalCheck | null {
-  if (!check) return null;
+function toRemovalCheck(check: AccountRemovalCheck | null, label: (id: string) => string): RemovalCheck | null {
+  const usage = check?.usage;
+  if (!check || !usage || typeof check.canRemove !== 'boolean' || !Array.isArray(check.reasons)
+    || !Number.isSafeInteger(usage.running) || usage.running < 0 || !Number.isSafeInteger(usage.boundSessions) || usage.boundSessions < 0
+    || typeof usage.isDefault !== 'boolean' || !Array.isArray(usage.delegateDefault)
+    || (usage.isDefault && usage.nextDefault !== null && !usage.nextDefault)) return null;
   const lines: string[] = [];
   if (check.usage.running > 0) lines.push(`${check.usage.running} 个会话正在使用这个账号`);
   if (check.usage.boundSessions > 0) lines.push(`${check.usage.boundSessions} 个历史会话绑定了这个账号`);
+  if (usage.isDefault) lines.push(`它是当前默认账号，移除后${usage.nextDefault ? `改用「${label(usage.nextDefault)}」` : '没有可用账号'}`);
+  if (usage.delegateDefault.length) lines.push(`它是 ${usage.delegateDefault.map(g => g === 'kirocli' ? 'Kiro CLI' : kindTitle(g)).join('、')} 的委派默认`);
   for (const r of check.reasons) {
     if (!lines.includes(r)) lines.push(r);
   }
@@ -201,6 +209,7 @@ export function AccountsPage({
   onRunAction,
   onAddNode,
 }: AccountsPageProps) {
+  const [editing, setEditing] = useState<{ id: string; tag: boolean; initial: string }>();
   const [closed, setClosed] = useState<ReadonlySet<string>>(new Set());
   const [usage, setUsage] = useState<UsageOverviewTarget | 'all' | null>(null);
   const [tools, setTools] = useState<ManagedAccountView | 'groups' | null>(null);
@@ -231,6 +240,14 @@ export function AccountsPage({
   const list = accounts.filter((a) => a.kind === kind && !a.movedTo);
   const kindCap = capabilitiesMap[kind];
   useEffect(() => {
+    if (editing && !list.some(a => a.id === editing.id)) setEditing(undefined);
+    if (removingId && !list.some(a => a.id === removingId)) {
+      ++removalSeqRef.current;
+      setRemovingId(null);
+      setRemovalCheck(null);
+    }
+  }, [accounts, kind, editing, removingId]);
+  useEffect(() => {
     if (!mapId || snapshotState !== 'ready') return;
     const route = document.getElementById(`cz-mg-route-${mapId}`);
     route?.closest('[data-row]')?.querySelector<HTMLElement>('.cz-mg-net')?.focus({ preventScroll: true });
@@ -247,7 +264,10 @@ export function AccountsPage({
       if (removalSeqRef.current === seq) setRemovalCheck(check);
     };
     void onPreviewRemove(accountId).then(
-      (check) => show(toRemovalCheck(check)),
+      (check) => show(toRemovalCheck(check, id => {
+        const next = accounts.find(a => a.family === familyOfKind(kind) && a.id === id);
+        return next ? accountTitle(next, getMeta?.(next)) : id;
+      })),
       (err: unknown) => show({
         loading: false,
         lines: [],
@@ -287,7 +307,16 @@ export function AccountsPage({
           ? { text: meta.problemText }
           : undefined;
 
-    const showQuota = account.capabilities.supportsQuota;
+    const row = meta?.row;
+    const { quota: showQuota, actions } = accountFacts(account, row);
+    const hasProbe = actions.some(a => a.name === 'reset-probe');
+    const probe = hasProbe && row && 'resetProbe' in row ? row.resetProbe : undefined;
+    const tag = row && 'apiTag' in row ? row.apiTag ?? '' : '';
+    const canTag = actions.some(a => a.name === 'api-tag');
+    const locked = flows.some(f => f.kind === kind && f.targetAccountId === account.id && isFlowActive(f.status));
+    const removeReason = row?.isDefault ? '本机默认账号不能移除' : locked ? '正在登录或换位置' : flowListError ? '无法确认登录状态' : undefined;
+    const edit = editing?.id === account.id ? editing : undefined;
+    const subscription = account.kind === 'claude';
     const quotaWindows: QuotaWindow[] = showQuota
       ? (meta?.quotaWindows ?? []).map((w) => ({
         key: w.key,
@@ -314,10 +343,8 @@ export function AccountsPage({
       : null;
 
     // 动作按声明的位置过滤；需要参数且本段没有参数界面的动作不显示，不再传 undefined as never
-    const visibleActions = account.capabilities.actions.filter((act) => (
-      isVoidAccountAction(act.name)
-      && (!act.places || act.places.includes(curRoute.place))
-    ));
+    const visibleActions = actions.filter(act => isVoidAccountAction(act.name)
+      && !(act.name === 'reset-probe' && account.capabilities.supportsTest));
 
     const delegates: DelegateAccountGroup[] = [];
     if (account.loggedIn && !account.disabled) {
@@ -360,12 +387,17 @@ export function AccountsPage({
         key: 'usage', label: '查看用量', title: `查看「${title}」用量`,
         onSelect: () => setUsage({ backend: account.family, account: account.id, accountName: title, plan: meta?.plan }),
       },
-      ...(account.capabilities.supportsTest
+      ...(subscription && account.capabilities.supportsRelogin && !reloginReason ? [{ key: 'renew', label: '续期', onSelect: () => onRelogin(account) }] : []),
+      { key: 'rename', label: '改名', disabled: !!row?.isDefault, opensInlineEditor: true,
+        onSelect: () => setEditing({ id: account.id, tag: false, initial: row?.label ?? account.label }) },
+      ...(canTag ? [{ key: 'tag', label: '类型', opensInlineEditor: true,
+        onSelect: () => setEditing({ id: account.id, tag: true, initial: tag }) }] : []),
+      ...(account.capabilities.supportsTest && !account.disabled && account.loggedIn
         ? [{
           key: 'test',
           label: '测试连接',
           icon: 'refresh' as const,
-          onSelect: () => onTestAccount(account),
+          onSelect: () => hasProbe ? onRunAction(account, 'reset-probe') : onTestAccount(account),
         }]
         : []),
       ...visibleActions.map((act) => ({
@@ -391,6 +423,8 @@ export function AccountsPage({
         label: '移除',
         icon: 'trash',
         danger: true,
+        disabled: !!removeReason,
+        hint: removeReason,
         onSelect: () => openRemove(account.id),
       },
     ];
@@ -444,16 +478,29 @@ export function AccountsPage({
             active: account.isDefault,
             disabled: account.disabled,
             badges: [
+              ...(probe?.enabled && probe.state === 'warn' ? [{ text: probeText(probe)?.startsWith('探测失败') ? '探测失败' : '探测告警', title: probeText(probe), tone: 'danger' as const }] : []),
               ...(account.displayGroup ? [{ text: account.displayGroup }] : []),
               ...account.delegateDefaults.map(group => ({ text: delegateLabels[group] ?? '委派默认', tone: 'delegate' as const })),
             ],
             summary,
-            hasQuota: account.capabilities.supportsQuota,
+            hasQuota: showQuota,
             shown: meta?.row?.showInQuota ?? account.shown,
             onToggleQuota: shown => onShown(account, shown),
-            sub: meta?.note,
-            tag: meta?.row && 'apiTag' in meta.row ? meta.row.apiTag ?? undefined : undefined,
-            detail: detailNode,
+            sub: [meta?.note, row && 'api' in row && row.api?.origin, row && 'providerName' in row && row.providerName,
+              !showQuota && row && (('api' in row && row.api) || ('authMode' in row && row.authMode === 'apiKey') || ('authType' in row && row.authType !== 'oauth')) && '按量计费',
+              account.maxRuns != null && `并发 ${account.maxRuns}`].filter(Boolean).join(' · ') || undefined,
+            tag: tag || undefined,
+            editing: edit && <AccountEdit key={`${kind}:${account.id}:${edit.tag}`} initial={edit.initial} close={() => setEditing(undefined)}
+              tags={edit.tag ? [...new Set(accounts.flatMap(a => {
+                const source = getMeta?.(a)?.row;
+                return source && 'apiTag' in source && source.apiTag ? [source.apiTag] : [];
+              }))] : undefined}
+              save={async value => {
+                if (edit.tag) await client.runAction(kind, account.id, 'api-tag', { tag: value || null });
+                else await client.setLabel(kind, account.id, value);
+                reload();
+              }} />,
+            detail: row?.login && row.quota ? <><AccountHistory row={row} quota={showQuota} probe={probe} />{detailNode}</> : detailNode,
             route: routeBar,
             below: showMap && <AccountRoute
               account={account}
@@ -482,8 +529,9 @@ export function AccountsPage({
             return next;
           })}
           removing={removingId === account.id}
-          removeUsage={removingId === account.id ? removalCheck : null}
+          removeUsage={removingId === account.id && !removeReason ? removalCheck : null}
           onCancelRemove={() => {
+            ++removalSeqRef.current;
             setRemovingId(null);
             setRemovalCheck(null);
           }}

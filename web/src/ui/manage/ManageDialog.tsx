@@ -359,6 +359,7 @@ export function ManageDialog({
     setDraft({
       draftId: windowGen,
       authType: row && 'api' in row ? row.api?.authType : undefined,
+      pi: row?.family === 'pi' ? { method: row.authType, provider: row.provider } : undefined,
       kind: account.kind,
       route,
       accountId: account.id,
