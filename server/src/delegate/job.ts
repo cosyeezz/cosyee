@@ -176,8 +176,8 @@ export class JobTable {
         if (j !== job && !isActiveState(j.state) && j.state !== 'paused' && (idx < 0 || (j.endedAt ?? 0) < (this.jobs[idx]!.endedAt ?? 0))) idx = i;
       }
       if (idx < 0) break;
-      const [evicted] = this.jobs.splice(idx, 1);
-      if (evicted) this.upsertEvictedIndex(evicted);
+      this.upsertEvictedIndex(this.jobs[idx]!);
+      this.jobs.splice(idx, 1);
     }
     return job;
   }

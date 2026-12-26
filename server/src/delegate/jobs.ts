@@ -1,7 +1,6 @@
 // 委派任务（delegate 系列工具）的状态机：每个 Claude 会话一个 DelegateJobs，由 Manager 持有，
 // 比 runner / CLI 进程活得久（CLI 重启后后台任务照常运行，结束时仍能通知）。
 // 任务按自有 conversationId（dlg_...，兼容旧会话 id）计；toolUseId 是界面上对应的那次 delegate 调用，所有进度事件都挂在它下面。
-import { beginSpan } from '../observability/host.js';
 import path from 'node:path';
 import {
   type CachePoint,
@@ -42,7 +41,6 @@ import { type DelegateIdRecord, type DelegateIndexEntry, extractTranscriptSummar
 import type { DelegateCommit } from './store.js';
 import { effectiveFailure, judgeResult, TurnRecovery } from './recovery.js';
 import { accountCandidates, groupLabel, modelForAccount } from './routes.js';
-import { scheduler } from '../scheduler/index.js';
 import { mcpServersFor, readMainMcpServers, type SyncedMcp } from './mcpSync.js';
 import { injectSkills } from './skillInject.js';
 import {
@@ -61,7 +59,6 @@ import {
   COMPACT_INSTRUCTIONS,
   contextTokensOf,
   continuationPrompt,
-  DLG_RE,
   errMsg,
   extractTotalTokens,
   FG_RESTART_PAUSE_TEXT,
@@ -91,7 +88,8 @@ import {
   type Gen, isActiveState, type Job, type Outcome, type StopBy, type WaitResult,
 } from './jobTypes.js';
 import { DelegateRouting, parentAccountId, runDefaults, type RoutingOptions } from './routing.js';
-import { JobTable, addUsage, appendFallbackNote, clearRun, collectPartialOutput, fullPartial, newGen, nextItem, resetRun, statsOf } from './job.js';
+import { JobTable, addUsage, appendFallbackNote, clearRun, collectPartialOutput, fullPartial, nextItem, statsOf } from './job.js';
+import { DelegateExecution } from './execute.js';
 import { DelegateTools } from './tools.js';
 
 type AccountUseLease = import('../accounts/account-purge.js').AccountUseLease;
@@ -261,7 +259,7 @@ export class DelegateJobs {
   /** 已以 silent abort 方式收尾过的 gen，避免重复调用 stopJob */
   private readonly silentAborted = new WeakSet<Gen>();
   private readonly now: () => number;
-  private readonly maxJobMs: number;
+  private readonly execution: DelegateExecution;
   private readonly warnTokens: number;
   private readonly warnAfterMs: number;
   private readonly longContextTokens: number;
@@ -281,7 +279,6 @@ export class DelegateJobs {
     this.now = o.now ?? Date.now;
     const cfg = evolveConfig();
     const limits = cfg.delegate;
-    this.maxJobMs = o.maxJobMs ?? limits.maxJobMs;
     this.warnTokens = o.warnTokens ?? limits.warnTokens;
     this.warnAfterMs = o.warnAfterMs ?? limits.warnAfterMs;
     this.longContextTokens = o.longContextTokens ?? cfg.monitor.longContextTokens;
@@ -314,6 +311,27 @@ export class DelegateJobs {
       disposed: () => this.disposed,
       buildMigrationFallbackPrompt: (...args) => this.buildMigrationFallbackPrompt(...args),
     });
+    this.execution = new DelegateExecution(this.persistence, this.routing, {
+      now: this.now,
+      disposed: () => this.disposed,
+      onEvents: o.onEvents,
+      prevRunWaitMs: this.prevRunWaitMs,
+      maxJobMs: o.maxJobMs ?? limits.maxJobMs,
+      warnAfterMs: this.warnAfterMs,
+      longJobMs: this.longJobMs,
+      silentJobMs: this.silentJobMs,
+    }, {
+      live: (job, gen) => this.live(job, gen),
+      closing: () => this.closing,
+      draining: () => this.draining,
+      waitDrainRelease: (job, gen) => this.waitDrainRelease(job, gen),
+      loop: (job, gen) => this.loop(job, gen),
+      stopJob: (job, by, silent) => this.stopJob(job, by, silent),
+      endGen: (job, gen, result) => this.endGen(job, gen, result),
+      changed: () => this.changed(),
+      warn: (job, kind) => this.warn(job, kind),
+      reportLongRun: (job, gen, kind) => this.reportLongRun(job, gen, kind),
+    });
     this.tools = new DelegateTools({
       draining: () => this.draining,
       wrapping: () => this.wrapping,
@@ -328,7 +346,7 @@ export class DelegateJobs {
       create: (...args) => this.table.create(...args, this.now, (id, model) => this.mkProgress(id, model)),
       mkProgress: (id, model) => this.mkProgress(id, model),
       addAlias: (job, id) => this.table.addAlias(job, id),
-      start: (...args) => this.start(...args),
+      start: (...args) => this.execution.start(...args),
       noteStart: (job, gen, prompt) => this.o.monitor?.noteDelegateStart(this.o.sessionId ?? '', gen.jobId, prompt, job.agent.name, job.conversationId),
       changed: () => this.changed(),
       stopJob: (job, by) => this.stopJob(job, by),
@@ -595,6 +613,10 @@ export class DelegateJobs {
   }
 
   private waitDrainRelease(job: Job, gen: Gen): Promise<boolean> {
+    if (this.drainState?.watched.has(job)) {
+      this.drainState.watched.delete(job);
+      this.checkDrainDone();
+    }
     if (!this.draining) return Promise.resolve(this.live(job, gen));
     if (!this.live(job, gen)) return Promise.resolve(false);
     const ac = new AbortController();
@@ -734,7 +756,7 @@ export class DelegateJobs {
       job.skillNames = pj.skills ?? [];
       job.progress = this.mkProgress(job.toolUseId, '');
       const wasForeground = !pj.background || pj.wasForeground === true;
-      this.start(job, pj.prompt ?? '', ctx, {
+      this.execution.start(job, pj.prompt ?? '', ctx, {
         background: true,
         fromRestart: true,
         wasForeground,
@@ -794,7 +816,7 @@ export class DelegateJobs {
       }
       routed = { ...choice, accountId: pj.requestedAccountId };
     }
-    this.start(job, promptToSend, ctx, {
+    this.execution.start(job, promptToSend, ctx, {
       background: true,
       requestedAccountId: pj.requestedAccountId,
       routed,
@@ -866,217 +888,6 @@ export class DelegateJobs {
 
   private mkProgress(toolUseId: string, model: string): AcpProgress | null {
     return toolUseId && this.o.onEvents ? new AcpProgress(toolUseId, model) : null;
-  }
-
-  /** 开始新的一次运行（新建 / 续跑）；返回这一代 */
-  private start(
-    job: Job,
-    prompt: string,
-    ctx: DelegateCtx,
-    o: {
-      background: boolean;
-      fromRestart?: boolean;
-      wasForeground?: boolean;
-      originalPrompt?: string;
-      initialState?: 'running' | 'resuming';
-      attach?: boolean;
-      routed?: DelegateRouteChoice | null;
-      requestedAccountId?: string;
-      /** 续接消息（delegate_send）：首条也作为用户消息显示 */
-      userVisible?: boolean;
-    },
-  ): Gen {
-    const jobId = job.toolUseId || job.conversationId;
-    const rec = this.persistence.getId(job.conversationId);
-    const isNewSession = !o.attach && !rec?.sessionId;
-    const initialRouted: DelegateRouteChoice | null = isNewSession
-      ? (o.routed !== undefined ? o.routed : (ctx.route?.(job.agent.name) ?? null))
-      : null;
-    const initialBackend = o.attach
-      ? 'remote'
-      : isNewSession
-        ? (initialRouted?.backend.id ?? ctx.backend.id)
-        : (rec?.backend ?? ctx.backend.id);
-    const gen = newGen(jobId, initialBackend, prompt);
-    gen.requestedAccountId = o.requestedAccountId;
-    if (o.attach) gen.attach = true;
-    if (isNewSession) {
-      gen.initialRouted = initialRouted;
-      gen.hasInitialRouted = true;
-      if (initialRouted?.route) job.persistedRoute = initialRouted.route;
-    }
-    resetRun(job, gen, ctx, this.now, o);
-    // 新会话在接到委派时即固定路线并立即上报（排队等名额前），之后设置改动不影响已派出的委派
-    if (isNewSession && job.toolUseId && !this.disposed) {
-      const baseBackend = initialRouted?.backend ?? ctx.backend;
-      const defaults = initialRouted ? initialRouted.defaults : ctx.defaults;
-      const ctxAccount = parentAccountId(baseBackend.id, ctx);
-      const accountId = rec?.accountId ?? initialRouted?.accountId ?? ctxAccount ?? 'default';
-      const { resolvedDefaults, fallbackEffort } = runDefaults(job.agent, baseBackend.id, defaults, initialRouted?.accountDefault === true);
-      const skipped = initialRouted?.skipped
-        ? { reason: initialRouted.skipped.reason, from: initialRouted.skipped.from, to: 'default' as const, skipped: true }
-        : null;
-      const ev = delegateRouteEvent(job.toolUseId, {
-        backend: baseBackend.id,
-        accountId,
-        model: resolvedDefaults?.model ?? null,
-        effort: resolvedDefaults?.effort ?? fallbackEffort ?? null,
-        ...(skipped ? { fallback: skipped } : {}),
-      });
-      gen.lastRouteKey = JSON.stringify(ev);
-      const rr = delegateRouteOf(ev);
-      if (rr) job.runRoute = rr;
-      this.o.onEvents?.([ev]);
-    }
-    job.loopP = this.runGen(job, gen, job.loopP).catch(() => {});
-    this.persistence.schedulePersist(true);
-    this.changed();
-    return gen;
-  }
-
-  /**
-   * 一次运行的外壳：等上一代收尾（有上限）→ 等工作区名额 → 计时 → 跑 loop；loop 意外抛错时按出错结束，名额总会归还
-   */
-  private async runGen(job: Job, gen: Gen, prev: Promise<void>): Promise<void> {
-    const queued = beginSpan('delegate.queue', DLG_RE.test(job.conversationId) ? { operationId: job.conversationId } : undefined);
-    // 上一代的 prompt 可能还在收尾（被停止后等后端返回）：等它退出再发新 prompt，免得会话还在忙；
-    // 后端一直不理会取消时不能把续跑也卡死
-    let waitTimer: ReturnType<typeof setTimeout> | null = null;
-    await Promise.race([
-      prev,
-      new Promise<void>((r) => {
-        waitTimer = setTimeout(r, this.prevRunWaitMs);
-        waitTimer.unref?.();
-      }),
-    ]);
-    if (waitTimer) clearTimeout(waitTimer);
-    // 后端退场可以超时跳过，已开始的浏览器清理须先结束。
-    await job.browserRelease;
-    if (!this.live(job, gen)) {
-      if (this.closing) this.stopJob(job, 'abort', true);
-      return;
-    }
-    const rec0 = this.persistence.getId(job.conversationId) ?? (await this.persistence.resolveIdRecord(job.conversationId));
-    if (!this.live(job, gen)) {
-      if (this.closing) this.stopJob(job, 'abort', true);
-      return;
-    }
-    const remoteMachine =
-      job.agent.remote?.machine ??
-      (rec0?.backend === 'remote' && rec0.accountId ? rec0.accountId : undefined);
-    let request: ReturnType<DelegateRouting['requestSlot']>;
-    let acquired: typeof request.acquired;
-    for (;;) {
-      if (this.draining) {
-        job.queuedForSlot = true;
-        if (this.drainState?.watched.has(job)) {
-          this.drainState.watched.delete(job);
-          this.checkDrainDone();
-        }
-        const ok = await this.waitDrainRelease(job, gen);
-        if (!ok) {
-          if (this.closing) this.stopJob(job, 'abort', true);
-          return;
-        }
-        continue;
-      }
-      request = this.routing.requestSlot(job, gen, rec0, remoteMachine);
-      acquired = request.acquired;
-      if (!acquired) {
-        job.queuedForSlot = true;
-        const ac = new AbortController();
-        job.slotAbort = ac;
-        const note = request.queuedNote();
-        job.queuedNote = note;
-        job.tail = note;
-        this.changed();
-        // 排队也有上限：名额一直被占着时按超时结束，不无限等
-        const queueTimer = setTimeout(() => {
-          if (this.live(job, gen)) this.stopJob(job, 'timeout');
-        }, this.maxJobMs);
-        queueTimer.unref?.();
-        try {
-          acquired = await request.wait(ac.signal);
-        } finally {
-          clearTimeout(queueTimer);
-        }
-        if (job.slotAbort === ac) job.slotAbort = null;
-        if (!acquired) {
-          if (this.closing) this.stopJob(job, 'abort', true);
-          return;
-        }
-        if (!this.live(job, gen)) {
-          acquired.release();
-          if (this.closing) this.stopJob(job, 'abort', true);
-          return;
-        }
-        if (this.draining) {
-          acquired.release();
-          continue;
-        }
-      }
-      break;
-    }
-    job.queuedForSlot = false;
-    queued?.();
-    const release = this.routing.hold(job, acquired);
-    let executed: ReturnType<typeof beginSpan>;
-    try {
-      request.activate?.(acquired);
-      if (job.queuedNote && job.tail === job.queuedNote) {
-        job.tail = '';
-        this.changed();
-      }
-      job.queuedNote = null;
-      // 排队或自动恢复期间账号可能被移除、登出或耗尽额度。仍按派发时的路线检查。
-      if (gen.requestedAccountId && job.ctx) {
-        const choice = gen.initialRouted ?? job.ctx.route?.(job.agent.name) ?? null;
-        const checked = this.routing.selectAccount(job.ctx, job.agent, choice, gen.requestedAccountId);
-        if ('error' in checked) throw new Error(`account_id=${gen.requestedAccountId}：${checked.error}`);
-        if (gen.hasInitialRouted) gen.initialRouted = checked;
-      }
-      if (!remoteMachine) {
-        job.maxTimer = setTimeout(() => this.stopJob(job, 'timeout'), this.maxJobMs);
-        job.maxTimer.unref?.();
-      }
-      job.watchdogObservation = `delegate.job.watchdog:${job.toolUseId}`;
-      scheduler.observe({
-        id: job.watchdogObservation,
-        owner: `delegate:${job.conversationId || job.toolUseId}`,
-        title: '委派任务运行与收尾看门狗',
-        group: 'delegate',
-        note: '运行时限、无输出告警和收尾倒计时在停服排空期间继续生效',
-      });
-      job.runningSince = this.now();
-      job.warnTimer = setTimeout(() => {
-        job.warnTimer = null;
-        if (this.live(job, gen)) this.warn(job, 'time');
-      }, this.warnAfterMs);
-      job.warnTimer.unref?.();
-      job.longJobTimer = setTimeout(() => {
-        job.longJobTimer = null;
-        if (this.live(job, gen)) this.reportLongRun(job, gen, 'long_job');
-      }, this.longJobMs);
-      job.longJobTimer.unref?.();
-      job.silentTimer = setTimeout(() => {
-        job.silentTimer = null;
-        // 一直没有工具调用、没有输出 token、也没有文字：多半卡在后端或启动阶段
-        const silent = job.toolCalls === 0 && !(job.usageSum?.output ?? 0) && !job.turnText.trim() && !job.responses.some((r) => r.trim());
-        if (silent && this.live(job, gen)) this.reportLongRun(job, gen, 'silent');
-      }, this.silentJobMs);
-      job.silentTimer.unref?.();
-      executed = beginSpan('delegate.execute', DLG_RE.test(job.conversationId) ? { operationId: job.conversationId } : undefined);
-      await this.loop(job, gen);
-    } catch (e) {
-      if (this.closing) {
-        this.stopJob(job, 'abort', true);
-      } else {
-        this.endGen(job, gen, { state: 'error', response: '', error: errMsg(e), conv: job.conversationId || null });
-      }
-    } finally {
-      executed?.(job.state === 'error' ? 'error' : job.state === 'stopped' ? 'cancelled' : 'ok');
-      release();
-    }
   }
 
   private live(job: Job, gen: Gen): boolean {

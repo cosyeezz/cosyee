@@ -55,8 +55,10 @@ it('换代重置输出、统计和队列，结束清空打断与排空标记', (
 });
 
 it('淘汰最早结束者并写索引，不淘汰运行、暂停或刚新增的任务', () => {
-  const index = vi.fn();
-  const table = new JobTable(index);
+  const index = vi.fn((job: Job): void => {
+    expect(table.find(job.conversationId)).toBe(job);
+  });
+  const table: JobTable = new JobTable(index);
   const all = table.all;
   create(table, 'running').state = 'running';
   create(table, 'paused').state = 'paused';
