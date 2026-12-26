@@ -2769,6 +2769,95 @@ describe('SessionMailbox', () => {
     store.close();
   });
 
+  it.each(['读记录', '清除时读队列', '清除时写队列'] as const)(
+    '[返工7] 已记环境暂扣，就绪通知里%s抛一次错，队首仍自动发出且不留暂扣记录',
+    async (mode) => {
+      const store = openStore(path.join(createTempDir(), 'engine.db'));
+      const sid = 's-r7';
+      saveSessionRecord(store, sid);
+      const sent: string[] = [];
+      let wait = true;
+      let armed = false;
+      let reads = 0;
+      let ready!: (sessionId?: string) => void;
+      const mb = new SessionMailbox({
+        store,
+        logger: { warn: () => {} },
+        env: {
+          onReady: (cb) => {
+            ready = cb;
+            return () => {};
+          },
+          needsWait: () => wait,
+        },
+        delivery: {
+          prepare: async () => ({ status: 'ready', reservation: { kind: 'prompt' } }),
+          deliver: async (_id, item) => {
+            sent.push(item.messageId);
+            return { status: 'confirmed' };
+          },
+        },
+      });
+      await mb.accept({ sessionId: sid, messageId: 'a', text: 'a', mode: 'later' });
+      await mb.whenIdle(sid);
+      expect(mb.entries(sid)[0]?.heldReasons).toEqual(['env']);
+
+      const fail = () => {
+        armed = false;
+        throw new Error('fault');
+      };
+      const pending = store.pending.bind(store);
+      const update = store.updatePending.bind(store);
+      const failingRead = { 读记录: 1, 清除时读队列: 2, 清除时写队列: 0 }[mode];
+      vi.spyOn(store, 'pending').mockImplementation(((...args: Parameters<typeof pending>) => {
+        if (armed && ++reads === failingRead) fail();
+        return pending(...args);
+      }) as typeof store.pending);
+      vi.spyOn(store, 'updatePending').mockImplementation(((...args: Parameters<typeof update>) => {
+        if (armed && mode === '清除时写队列') fail();
+        return update(...args);
+      }) as typeof store.updatePending);
+      wait = false;
+      armed = true;
+      ready(sid);
+      await vi.waitFor(() => expect(sent).toEqual(['a']));
+      await mb.whenIdle(sid);
+      expect(armed).toBe(false);
+      expect(mb.holdReasons(sid)).toEqual([]);
+      expect(mb.entries(sid)).toEqual([]);
+      mb.dispose();
+      store.close();
+    },
+  );
+
+  it('[返工7] 环境已就绪但暂扣记录没清成时，立即发送照样发出', async () => {
+    const store = openStore(path.join(createTempDir(), 'engine.db'));
+    const sid = 's-r7-now';
+    saveSessionRecord(store, sid);
+    const sent: string[] = [];
+    let wait = true;
+    const mb = new SessionMailbox({
+      store,
+      logger: { warn: () => {} },
+      env: { needsWait: () => wait },
+      delivery: {
+        prepare: async () => ({ status: 'ready', reservation: { kind: 'prompt' } }),
+        deliver: async (_id, item) => {
+          sent.push(item.messageId);
+          return { status: 'confirmed' };
+        },
+      },
+    });
+    for (const id of ['a', 'b']) await mb.accept({ sessionId: sid, messageId: id, text: id, mode: 'later' });
+    await mb.whenIdle(sid);
+    expect(await mb.sendNow(sid, 'b')).toMatchObject({ ok: false, code: 409 });
+    wait = false;
+    expect(await mb.sendNow(sid, 'b')).toEqual({ ok: true });
+    await vi.waitFor(() => expect(sent).toEqual(['b', 'a']));
+    mb.dispose();
+    store.close();
+  });
+
   it('[返工5] 投递循环以没有内容的异常中断时，队首仍有可见原因', async () => {
     const store = openStore(path.join(createTempDir(), 'engine.db'));
     saveSessionRecord(store, 's-r5-empty');

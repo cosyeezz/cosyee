@@ -355,6 +355,14 @@ export class SessionMailbox implements Mailbox {
     return this.env?.needsWait(sessionId) ?? false;
   }
 
+  /**
+   * 除环境外真正拦住投递的暂扣。env 记录只用于展示和唤醒，是否拦住一律看实时环境：
+   * 通知那一刻没清成功的过期记录，由投递循环补清，不会一直挡着。
+   */
+  private hasBlockingHold(sessionId: string): boolean {
+    return this.recordedHoldReasons(sessionId).some((r) => r !== 'env');
+  }
+
   private effectiveHoldReasons(sessionId: string): HoldReason[] {
     const reasons = new Set<HoldReason>(this.recordedHoldReasons(sessionId));
     if (this.liveEnvNeedsWait(sessionId)) reasons.add('env');
@@ -547,20 +555,23 @@ export class SessionMailbox implements Mailbox {
       if (this.store.receipts.hasPending(sessionId)) {
         return { ok: false, code: 409, error: '上一条消息投递结果未确认，暂时不能立即发送' };
       }
-      const items = this.store.pending(sessionId, true);
-      const target = items.find((entry) => entry.messageId === messageId);
-      if (!target) {
+      const queued = (): EngineQueueItem | undefined =>
+        this.store.pending(sessionId, true).find((entry) => entry.messageId === messageId);
+      if (!queued()) {
         return { ok: false, code: 404, error: '消息不在排队中' };
       }
-      if (
-        this.recordedHoldReasons(sessionId).length > 0 ||
-        items.some((entry) => readItemHoldReasons(entry).length > 0)
-      ) {
+      if (this.hasBlockingHold(sessionId)) {
         return { ok: false, code: 409, error: '队列中有暂扣消息，暂时不能立即发送' };
       }
       if (this.liveEnvNeedsWait(sessionId)) {
         this.recordEnvHoldSync(sessionId);
         return { ok: false, code: 409, error: '队列中有暂扣消息，暂时不能立即发送' };
+      }
+      this.clearStaleEnvHold(sessionId);
+      // 补清会改写消息上的暂扣记录，重新取一次再投
+      const target = queued();
+      if (!target) {
+        return { ok: false, code: 404, error: '消息不在排队中' };
       }
 
       this.urgentCount.set(sessionId, (this.urgentCount.get(sessionId) ?? 0) + 1);
@@ -634,7 +645,7 @@ export class SessionMailbox implements Mailbox {
       if (
         !head ||
         this.store.receipts.hasPending(sessionId) ||
-        this.recordedHoldReasons(sessionId).length > 0 ||
+        this.hasBlockingHold(sessionId) ||
         this.liveEnvNeedsWait(sessionId)
       ) {
         return;
@@ -683,6 +694,18 @@ export class SessionMailbox implements Mailbox {
 
   private releaseSync(sessionId: string, reason: HoldReason): void {
     if (this.disposed) return;
+    this.clearHoldSync(sessionId, reason);
+    // 落库后只安排异步投递，不等待耗时的引擎启动或投递完成
+    this.wakeHead(sessionId);
+  }
+
+  /** 实时环境已就绪而 env 记录还在（就绪通知里没清成功）时补清；调用前必须已确认环境就绪。 */
+  private clearStaleEnvHold(sessionId: string): void {
+    if (this.recordedHoldReasons(sessionId).includes('env')) this.clearHoldSync(sessionId, 'env');
+  }
+
+  /** 只清掉一种暂扣记录，不安排投递 */
+  private clearHoldSync(sessionId: string, reason: HoldReason): void {
     this.removeSessionHold(sessionId, reason);
 
     const remainingSessionHolds = this.sessionHolds.get(sessionId) ?? new Set<HoldReason>();
@@ -702,9 +725,6 @@ export class SessionMailbox implements Mailbox {
     });
 
     if (changed) this.onQueueChange?.(sessionId);
-
-    // 落库后只安排异步投递，不等待耗时的引擎启动或投递完成
-    this.wakeHead(sessionId);
   }
 
   /**
@@ -948,12 +968,13 @@ export class SessionMailbox implements Mailbox {
       if (this.disposed) return;
       if ((this.urgentCount.get(sessionId) ?? 0) > 0) return;
       if (this.store.receipts.hasPending(sessionId)) return;
-      if (this.recordedHoldReasons(sessionId).length > 0) return;
+      if (this.hasBlockingHold(sessionId)) return;
       if (this.liveEnvNeedsWait(sessionId)) {
         // 同步记下 env 暂扣（无 await），保证后续环境就绪通知一定能找到并唤醒本会话
         this.recordEnvHoldSync(sessionId);
         return;
       }
+      this.clearStaleEnvHold(sessionId);
 
       const items = this.store.pending(sessionId, true);
       const head = items[0];
@@ -1082,11 +1103,12 @@ export class SessionMailbox implements Mailbox {
     if (this.disposed) return 'disposed';
     if (!urgent && (this.urgentCount.get(sessionId) ?? 0) > 0) return 'yield_urgent';
     if (this.store.receipts.hasPending(sessionId)) return 'blocked';
-    if (this.recordedHoldReasons(sessionId).length > 0) return 'held';
+    if (this.hasBlockingHold(sessionId)) return 'held';
     if (this.liveEnvNeedsWait(sessionId)) {
       this.recordEnvHoldSync(sessionId);
       return 'held';
     }
+    this.clearStaleEnvHold(sessionId);
 
     const currentItems = this.store.pending(sessionId, true);
     if (urgent && currentItems.some((entry) => readItemHoldReasons(entry).length > 0)) {
