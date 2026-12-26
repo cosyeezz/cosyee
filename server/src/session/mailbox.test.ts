@@ -469,6 +469,32 @@ describe('SessionMailbox', () => {
     }
   });
 
+  it('sendNow：后面的单项暂扣不拦前面的消息，自己或前面暂扣时连中断准备也不做', async () => {
+    const store = openStore(path.join(createTempDir(), 'engine.db'));
+    const prepared: string[] = [], delivered: string[] = [];
+    const mb = new SessionMailbox({ store, delivery: {
+      prepare: async (sid, item) => {
+        prepared.push(item.messageId);
+        return defaultPrepare(store)(sid, item);
+      },
+      deliver: async (_, item) => {
+        delivered.push(item.messageId);
+        return { status: 'confirmed' };
+      },
+    } });
+    for (const messageId of ['before', 'held', 'after']) {
+      store.enqueue('s', { messageId, content: [{ type: 'text', text: messageId }], at: 1, mode: 'queue',
+        ...(messageId === 'held' && { state: 'held' as const, heldReason: 'restart' as const }) });
+    }
+    for (const id of ['held', 'after']) expect(await mb.sendNow('s', id)).toMatchObject({ ok: false, code: 409 });
+    expect(prepared).toEqual([]);
+    expect(await mb.sendNow('s', 'before')).toEqual({ ok: true });
+    await mb.whenIdle('s');
+    expect(prepared).toEqual(['before']);
+    expect(delivered).toEqual(['before']);
+    expect(mb.queue('s').map(q => q.id)).toEqual(['held', 'after']);
+  });
+
   it('sendNow：不能越过暂扣项和未决投递，正常排队时可立即发送', async () => {
     const dir = createTempDir();
     const store = openStore(path.join(dir, 'engine.db'));

@@ -359,8 +359,16 @@ export class SessionMailbox implements Mailbox {
    * 除环境外真正拦住投递的暂扣。env 记录只用于展示和唤醒，是否拦住一律看实时环境：
    * 通知那一刻没清成功的过期记录，由投递循环补清，不会一直挡着。
    */
-  private hasBlockingHold(sessionId: string): boolean {
-    return this.recordedHoldReasons(sessionId).some((r) => r !== 'env');
+  private hasBlockingHold(sessionId: string, throughMessageId?: string): boolean {
+    for (const reason of this.sessionHolds.get(sessionId) ?? []) {
+      if (reason !== 'env') return true;
+    }
+    // 立即发送只看目标和它前面的条目。准备可能中断当前回合，前后两次检查范围必须一致。
+    for (const item of this.store.pending(sessionId, true)) {
+      if (readItemHoldReasons(item).some(r => r !== 'env')) return true;
+      if (item.messageId === throughMessageId) break;
+    }
+    return false;
   }
 
   private effectiveHoldReasons(sessionId: string): HoldReason[] {
@@ -560,7 +568,7 @@ export class SessionMailbox implements Mailbox {
       if (!queued()) {
         return { ok: false, code: 404, error: '消息不在排队中' };
       }
-      if (this.hasBlockingHold(sessionId)) {
+      if (this.hasBlockingHold(sessionId, messageId)) {
         return { ok: false, code: 409, error: '队列中有暂扣消息，暂时不能立即发送' };
       }
       if (this.liveEnvNeedsWait(sessionId)) {
@@ -1103,7 +1111,7 @@ export class SessionMailbox implements Mailbox {
     if (this.disposed) return 'disposed';
     if (!urgent && (this.urgentCount.get(sessionId) ?? 0) > 0) return 'yield_urgent';
     if (this.store.receipts.hasPending(sessionId)) return 'blocked';
-    if (this.hasBlockingHold(sessionId)) return 'held';
+    if (this.hasBlockingHold(sessionId, urgent ? item.messageId : undefined)) return 'held';
     if (this.liveEnvNeedsWait(sessionId)) {
       this.recordEnvHoldSync(sessionId);
       return 'held';
@@ -1111,9 +1119,6 @@ export class SessionMailbox implements Mailbox {
     this.clearStaleEnvHold(sessionId);
 
     const currentItems = this.store.pending(sessionId, true);
-    if (urgent && currentItems.some((entry) => readItemHoldReasons(entry).length > 0)) {
-      return 'held';
-    }
     const currentIndex = currentItems.findIndex((entry) => entry.messageId === item.messageId);
     const current = currentIndex >= 0 ? currentItems[currentIndex] : undefined;
     if (!current || !sameItem(current, item)) {
