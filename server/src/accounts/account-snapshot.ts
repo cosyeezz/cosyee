@@ -2,7 +2,7 @@ import { isDeepStrictEqual } from 'node:util';
 import {
   ACCOUNT_FAMILIES, DEFAULT_DELEGATE_MAX_RUNS, DELEGATE_MAX_RUNS_LIMIT, DELEGATE_ACCOUNT_GROUPS, MODEL_ALIASES, familyForGroup,
   type AccountDelta, type AccountDisplayGroup, type AccountFamily, type AccountFamilyStates,
-  type AccountKey, type AccountQuota, type AccountRow as SharedRow, type AccountSnapshot, type AccountUsage, type ApiModelMap, type ApiModelTarget,
+  type AccountKey, type AccountQuota, type AccountRow, type AccountSnapshot, type AccountUsage, type ApiModelMap, type ApiModelTarget,
   type DelegateAccountGroup, type RemovedAccount, type SubagentAccountOption,
 } from '../../../shared/src/protocol.js';
 import type { AccountApi, AccountChange, AccountCommit, AccountRecord, AccountSnapshot as StoredSnapshot, DisplayGroup } from './database.js';
@@ -11,8 +11,6 @@ import { mergeObservation, observationView, type AccountObservation } from './ac
 import { kiroProjection, subagentLabel, subagentOption, type KiroProjection, type KiroRuntime } from './subagent-accounts.js';
 
 import { agyQuotaToUnified, buddyQuota, codexQuotaToUnified, dshQuotaToUnified, piQuotaToUnified, subscriptionQuota } from './quota.js';
-
-type AccountRow = SharedRow & Required<Pick<SharedRow, 'unifiedQuota'>>;
 
 interface Options {
   now?: () => number;

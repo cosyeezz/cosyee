@@ -10,6 +10,7 @@ import { CardQuota } from './AccountQuota';
 import { AgyCardBody, ClaudeCardBody, CodeBuddyCardBody, CodexCardBody, DshCardBody, PiCardBody } from './AccountCard';
 import { createAccountSnapshotMock } from '../../dev/accountSnapshotMock';
 import { accountLists } from '../../core/accountView';
+import { useEngineAccountLists } from '../../app/useEngineData';
 import type { AccountSnapshot } from '@cosyee/shared';
 import { buildBoard, snapshotDisplay } from './quotaBoardData';
 import { displayWindows, meterInfo } from './AccountQuota';
@@ -79,6 +80,11 @@ it.each(['claude', 'kiro', 'agy', 'codex', 'codebuddy', 'dsh', 'pi'] as const)('
     : family === 'dsh' ? <DshCardBody a={lists.dsh.list[0]} now={now} />
     : family === 'pi' ? <PiCardBody a={lists.pi.list[0]} />
     : <ClaudeCardBody a={lists.claude.list[0]} quota={display.quotas[row.id]} balance={display.kiroBalances[row.id]} now={now} />;
+  function SwitchRow() {
+    const engines = useEngineAccountLists(snapshot);
+    const quota = engines[family === 'kiro' ? 'kirocli' : family]?.quotas?.[row.id];
+    return <AccountAvailRow label="测试" avail={accountAvail({ quota }, now)} />;
+  }
   const host = document.createElement('div');
   const root = createRoot(host);
   try {
@@ -86,7 +92,7 @@ it.each(['claude', 'kiro', 'agy', 'codex', 'codebuddy', 'dsh', 'pi'] as const)('
       <UsageMeter usageSnapshot={snapshotUsageForMeter(row, now)} running={false} load={async () => null} />
       <QuotaBoard groups={groups} loading={false} updatedAt={now} now={now} card={() => ({})} onRefresh={() => {}} empty={null} footer={null} />
       <CardQuota.Provider value={q}>{detail}</CardQuota.Provider>
-      <AccountAvailRow label="测试" avail={accountAvail({ quota: displayWindows(q) }, now)} />
+      <SwitchRow />
     </>));
     if (family === 'pi' || family === 'dsh') {
       expect(host.querySelector('.cz-usage__btn,.cz-avail__win,.cz-acctq__line,[role=progressbar]')).toBeNull();
@@ -102,6 +108,7 @@ it.each(['claude', 'kiro', 'agy', 'codex', 'codebuddy', 'dsh', 'pi'] as const)('
     expect(host.querySelector(`.cz-acctq__line.is-${severity} [role=progressbar]`)?.getAttribute('aria-valuenow')).toBe('58');
     const win = host.querySelector('.cz-avail__win');
     expect(win?.textContent).toContain('58%');
+    expect(host.querySelector('.cz-avail')?.classList.contains('is-out')).toBe(severity === 'critical');
     expect(win?.classList.contains('is-out')).toBe(severity === 'critical');
     expect(win?.classList.contains('is-low')).toBe(severity === 'warning');
   } finally { act(() => root.unmount()); }
