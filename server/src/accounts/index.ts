@@ -1976,7 +1976,7 @@ export class Accounts {
         return a.id;
         };
         return {
-          dir: a.dir, identityHash: null, canCompareIdentity: false, commitAccount,
+          dir: a.dir, identityHash: null, canCompareIdentity: false, sameIdentity: () => false, commitAccount,
           afterCommit: () => {
             if (credentialsChanged) this.clearStatus(a.id);
             this.names = null;
@@ -2011,7 +2011,7 @@ export class Accounts {
         throw new HttpError(500, '无法添加 API 账号');
       }
       return {
-        dir, identityHash: null, canCompareIdentity: false,
+        dir, identityHash: null, canCompareIdentity: false, sameIdentity: () => false,
         commitAccount: (commit?: LoginCommit) => {
           ctx?.signal.throwIfAborted();
           const current = this.db.revision;
@@ -2467,6 +2467,12 @@ export class Accounts {
           };
         }
         outcome = { dir: job.dir, identityHash: hash, canCompareIdentity: true, previousIdentityHash,
+          sameIdentity: candidate => {
+            const other = this.record(candidate);
+            if (!other || other.api || (candidate !== DEFAULT_ID && !other.dir)) return false;
+            const current = localInfo(candidate === DEFAULT_ID ? null : other.dir!);
+            return (candidate !== DEFAULT_ID || this.isDefaultVisible(current)) && sameClaudeIdentity(current, info);
+          },
           label: job.label, commitAccount, swapCredentials,
           afterCommit: () => this.afterClaudeLogin(job, id, true) };
       }

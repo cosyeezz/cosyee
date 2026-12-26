@@ -61,6 +61,11 @@ export class KiroAttempt {
     this.prepared = true;
     release();
     this.resolve({ dir, label, emailHint, identityHash, previousIdentityHash, canCompareIdentity,
+      sameIdentity: id => {
+        const other = this.db.get({ family: 'claude', id });
+        const config = other?.dir && readApiConfig(other.dir)?.kiro;
+        return !!identityHash && !!config && hashEmail(kiroEmail(config)) === identityHash;
+      },
       swapCredentials: !this.previous ? undefined : async commit => {
         this.write = commit;
         this.resume!();

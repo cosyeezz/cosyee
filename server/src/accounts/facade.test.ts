@@ -154,14 +154,14 @@ function createFakeVmHost(initialState: VmStatus['state'] = 'stopped'): FakeVmCo
 
 interface DeferredLogin {
   ctx: AdapterLoginContext;
-  resolve(outcome: Omit<AdapterLoginOutcome, 'canCompareIdentity'>): void;
+  resolve(outcome: Omit<AdapterLoginOutcome, 'canCompareIdentity' | 'sameIdentity'>): void;
   reject(err: unknown): void;
   submittedCodes: string[];
   cancelled: boolean;
   cleanedUp: boolean;
 }
 
-function createDeferredDriver(opts?: { hangCancel?: boolean; hangCleanup?: boolean }) {
+function createDeferredDriver(db: AccountDatabase, opts?: { hangCancel?: boolean; hangCleanup?: boolean }) {
   const logins: DeferredLogin[] = [];
   const beginLogin = async (ctx: AdapterLoginContext): Promise<AdapterLoginHandle> => {
     let res!: (v: AdapterLoginOutcome) => void;
@@ -172,7 +172,10 @@ function createDeferredDriver(opts?: { hangCancel?: boolean; hangCleanup?: boole
     });
     const entry: DeferredLogin = {
       ctx,
-      resolve: outcome => res(Object.assign(outcome, { canCompareIdentity: ctx.kind !== 'api' })),
+      resolve: outcome => res(Object.assign(outcome, {
+        canCompareIdentity: ctx.kind !== 'api',
+        sameIdentity: (id: string) => !!outcome.identityHash && db.get({ family: ACCOUNT_KIND_FAMILY[ctx.kind], id })?.identityHash === outcome.identityHash,
+      })),
       reject: rej,
       submittedCodes: [],
       cancelled: false,
@@ -637,7 +640,7 @@ it('管理 HTTP：文件库、回执、权限、所有路由的参数边界及�
   fs.mkdirSync(dir);
   db.setNodeBindingCheck(() => 'unreadable');
   db.write([{ op: 'add', family: 'claude', account: { id: key.id, dir, label: 'test', createdAt: 1 } }]);
-  const driver = createDeferredDriver(), updateLimit = vi.fn(), notify = vi.fn(), purge = vi.fn();
+  const driver = createDeferredDriver(db), updateLimit = vi.fn(), notify = vi.fn(), purge = vi.fn();
   const seen: string[] = [];
   let busy = false, unknown = false;
   const facade = createAccountFacade({
@@ -1073,7 +1076,7 @@ describe('AccountFacade 七类+API 五种结局与并发/脱敏（B2/B3）', () 
       openDbs.push(db);
       const vmCtrl = createFakeVmHost('stopped');
       const vmLifecycle = createTrackedVmLifecycle(vmCtrl.host);
-      const driver = createDeferredDriver();
+      const driver = createDeferredDriver(db);
       const family = ACCOUNT_KIND_FAMILY[kind];
       const hostRoot = path.join(root, kind, 'host');
 
@@ -1178,8 +1181,8 @@ describe('AccountFacade 七类+API 五种结局与并发/脱敏（B2/B3）', () 
 
     const logs: string[] = [];
     const events: LoginFlowEvent[] = [];
-    const claudeDriver = createDeferredDriver();
-    const agyDriver = createDeferredDriver();
+    const claudeDriver = createDeferredDriver(db);
+    const agyDriver = createDeferredDriver(db);
 
     const facade = createAccountFacade({
       ...createBaseFacadeDeps(db, {
@@ -1252,7 +1255,7 @@ describe('AccountFacade 返工重点场景（A4/A5/A6/A7/A8/A9/A10）', () => {
 
     const vmCtrl = createFakeVmHost('stopped');
     const vmLifecycle = createTrackedVmLifecycle(vmCtrl.host);
-    const driver = createDeferredDriver();
+    const driver = createDeferredDriver(db);
     const sameHash = sha('local-default-identity');
 
     // 给 claude 本机默认账号补上 identityHash 与 displayGroup
@@ -1342,7 +1345,7 @@ describe('AccountFacade 返工重点场景（A4/A5/A6/A7/A8/A9/A10）', () => {
 
     const vmCtrl = createFakeVmHost('stopped');
     const vmLifecycle = createTrackedVmLifecycle(vmCtrl.host);
-    const driver = createDeferredDriver();
+    const driver = createDeferredDriver(db);
     let nodeOnline = false;
 
     const facade = createAccountFacade({
@@ -1392,7 +1395,7 @@ describe('AccountFacade 返工重点场景（A4/A5/A6/A7/A8/A9/A10）', () => {
 
     const vmCtrl = createFakeVmHost('stopped');
     const vmLifecycle = createTrackedVmLifecycle(vmCtrl.host);
-    const driver = createDeferredDriver();
+    const driver = createDeferredDriver(db);
     const order: string[] = [];
     let failBinding = true;
 
@@ -1463,7 +1466,7 @@ describe('AccountFacade 返工重点场景（A4/A5/A6/A7/A8/A9/A10）', () => {
 
     const vmCtrl = createFakeVmHost('stopped');
     const vmLifecycle = createTrackedVmLifecycle(vmCtrl.host);
-    const driver = createDeferredDriver();
+    const driver = createDeferredDriver(db);
     const events: LoginFlowEvent[] = [];
     let releaseBinding!: () => void;
     let bindingCalls = 0;
@@ -1537,7 +1540,7 @@ describe('AccountFacade 返工重点场景（A4/A5/A6/A7/A8/A9/A10）', () => {
 
     const vmCtrl = createFakeVmHost('stopped');
     const vmLifecycle = createTrackedVmLifecycle(vmCtrl.host);
-    const hangDriver = createDeferredDriver({ hangCancel: true });
+    const hangDriver = createDeferredDriver(db, { hangCancel: true });
 
     const facade = createAccountFacade({
       ...createBaseFacadeDeps(db, {
@@ -1578,7 +1581,7 @@ describe('AccountFacade 返工重点场景（A4/A5/A6/A7/A8/A9/A10）', () => {
     const vmCtrl = createFakeVmHost('missing');
     vmCtrl.setInstallFail(true);
     const vmLifecycle = createTrackedVmLifecycle(vmCtrl.host, { kind: 'wsl2', state: 'missing', needs: 'wsl' });
-    const driver = createDeferredDriver();
+    const driver = createDeferredDriver(db);
     let nodeOnline = false;
 
     const facade = createAccountFacade({
@@ -1720,7 +1723,7 @@ describe('AccountFacade 返工2（第 1–15 项）', () => {
 
     const stagedDir = [...facade.activeStagingDirs()][0]!;
     doneGate.resolve({
-      canCompareIdentity: true,
+      canCompareIdentity: true, sameIdentity: () => false,
       dir: stagedDir,
       identityHash: sha('item1'),
       commitAccount: makeCommitAccount(db, 'claude', { onBeforeWrite: () => { commitCount += 1; } }),
@@ -1750,7 +1753,7 @@ describe('AccountFacade 返工2（第 1–15 项）', () => {
     const sameHash = sha('item2-dup');
     db.write([{ op: 'add', family: 'claude', place: 'host', account: { id: 'dup2orig', dir: hostDir, label: 'Orig', createdAt: 1, identityHash: sameHash } }]);
 
-    const driver = createDeferredDriver();
+    const driver = createDeferredDriver(db);
     let commitCount = 0;
     const facade = createAccountFacade({
       ...createBaseFacadeDeps(db),
@@ -1814,7 +1817,7 @@ describe('AccountFacade 返工2（第 1–15 项）', () => {
     const flow = facade.startLogin({ kind: 'claude', route: { place: 'host' }, label: 'Item3' });
     await waitFor(() => facade.getLogin(flow.flowId)?.status === 'waiting');
     doneGate.resolve({
-      canCompareIdentity: true,
+      canCompareIdentity: true, sameIdentity: () => false,
       dir: capturedDir,
       identityHash: sha('item3'),
       commitAccount: makeCommitAccount(db, 'claude'),
@@ -1907,7 +1910,7 @@ describe('AccountFacade 返工2（第 1–15 项）', () => {
     tempRoots.push(root);
 
     // 5a：并发两次 updateLoginRoute
-    const driver = createDeferredDriver();
+    const driver = createDeferredDriver(db);
     const facadeA = createAccountFacade({
       ...createBaseFacadeDeps(db, {
         checkRoute: route =>
@@ -1973,7 +1976,7 @@ describe('AccountFacade 返工2（第 1–15 项）', () => {
     const root = createTempDir();
     tempRoots.push(root);
 
-    const driver = createDeferredDriver();
+    const driver = createDeferredDriver(db);
     const facade = createAccountFacade({
       ...createBaseFacadeDeps(db),
       adapterDeps: createFullAdapterDeps(root, db, {
@@ -2020,7 +2023,7 @@ describe('AccountFacade 返工2（第 1–15 项）', () => {
     tempRoots.push(root);
 
     const logs: string[] = [];
-    const driver = createDeferredDriver();
+    const driver = createDeferredDriver(db);
     const bindingEntered = createManualDeferred<void>();
 
     const facade = createAccountFacade({
@@ -2055,7 +2058,7 @@ describe('AccountFacade 返工2（第 1–15 项）', () => {
     const root = createTempDir();
     tempRoots.push(root);
 
-    const driver = createDeferredDriver();
+    const driver = createDeferredDriver(db);
     const facade = createAccountFacade({
       ...createBaseFacadeDeps(db),
       adapterDeps: createFullAdapterDeps(root, db, {
@@ -2180,7 +2183,7 @@ describe('AccountFacade 返工2（第 1–15 项）', () => {
     const root = createTempDir();
     tempRoots.push(root);
 
-    const driver = createDeferredDriver();
+    const driver = createDeferredDriver(db);
     const facade = createAccountFacade({
       ...createBaseFacadeDeps(db),
       adapterDeps: createFullAdapterDeps(root, db, {
@@ -2226,7 +2229,7 @@ describe('AccountFacade 返工2（第 1–15 项）', () => {
     const root = createTempDir();
     tempRoots.push(root);
 
-    const driver = createDeferredDriver();
+    const driver = createDeferredDriver(db);
     const vmCtrl = createFakeVmHost('stopped');
     const vmLifecycle = createTrackedVmLifecycle(vmCtrl.host);
     const facade = createAccountFacade({
@@ -2278,7 +2281,7 @@ describe('AccountFacade 返工2（第 1–15 项）', () => {
     const defaultHome = path.join(root, 'claude-real-default');
     fs.mkdirSync(defaultHome, { recursive: true });
     const inspectedDirs: string[] = [];
-    const driver = createDeferredDriver();
+    const driver = createDeferredDriver(db);
 
     const facade = createAccountFacade({
       ...createBaseFacadeDeps(db),
@@ -2344,7 +2347,7 @@ describe('AccountFacade 返工2（第 1–15 项）', () => {
 
     const bindings = new Map<string, Route>();
     const cleared: AccountRef[] = [];
-    const driver = createDeferredDriver();
+    const driver = createDeferredDriver(db);
     const routeResolver = createDefaultRouteResolver(db, bindings);
 
     const facade = createAccountFacade({
@@ -2404,7 +2407,7 @@ describe('AccountFacade 返工3（第 1–3 项）', () => {
 
     const bindings = new Map<string, Route>();
     const runningMap = new Map<string, number>();
-    const driver = createDeferredDriver();
+    const driver = createDeferredDriver(db);
 
     const facade = createAccountFacade({
       ...createBaseFacadeDeps(db, {
@@ -2584,7 +2587,7 @@ describe('AccountFacade 返工3（第 1–3 项）', () => {
 
     const bindings = new Map<string, Route>();
     const runningMap = new Map<string, number>();
-    const driver = createDeferredDriver();
+    const driver = createDeferredDriver(db);
 
     let inspectGate: { promise: Promise<void>; release: () => void } | null = null;
     let inspectEntered = 0;
@@ -2741,7 +2744,7 @@ describe('AccountFacade 返工3（第 1–3 项）', () => {
     openDbs.push(db);
 
     const bindings = new Map<string, Route>();
-    const driver = createDeferredDriver();
+    const driver = createDeferredDriver(db);
     let routeOk = false;
 
     const facade = createAccountFacade({
@@ -2903,7 +2906,7 @@ describe('AccountFacade 返工4（第 1–10 项与 2048 种子随机交错）',
     openDbs.push(db);
 
     const bindings = new Map<string, Route>();
-    const driver = createDeferredDriver();
+    const driver = createDeferredDriver(db);
 
     const facade = createAccountFacade({
       ...createBaseFacadeDeps(db, {
@@ -3052,6 +3055,7 @@ describe('AccountFacade 返工4（第 1–10 项与 2048 种子随机交错）',
             queueMicrotask(() => {
               res({
                 canCompareIdentity: true,
+                sameIdentity: id => db.get({ family: 'claude', id })?.identityHash === sha('id-5'),
                 dir: ctx.dir,
                 identityHash: sha('id-5'),
                 commitAccount: makeCommitAccount(db, 'claude'),
@@ -3110,7 +3114,7 @@ describe('AccountFacade 返工4（第 1–10 项与 2048 种子随机交错）',
     const vmCtrl = createFakeVmHost('stopped');
     const vmLifecycle = createTrackedVmLifecycle(vmCtrl.host);
     const bindings = new Map<string, Route>();
-    const driver = createDeferredDriver();
+    const driver = createDeferredDriver(db);
     let releaseBinding!: () => void;
     let bindingEntered = false;
     const bindingGate = new Promise<void>(r => { releaseBinding = r; });
@@ -3256,7 +3260,7 @@ describe('AccountFacade 返工4（第 1–10 项与 2048 种子随机交错）',
 
     const bindings = new Map<string, Route>();
     const runningMap = new Map<string, number>();
-    const driver = createDeferredDriver();
+    const driver = createDeferredDriver(db);
     let bindGate: { promise: Promise<void>; release: () => void } | null = null;
     let bindEntered = 0;
 
@@ -3327,7 +3331,7 @@ describe('AccountFacade 返工4（第 1–10 项与 2048 种子随机交错）',
     openDbs.push(db);
     const bindings = new Map<string, Route>();
     const running = new Map<string, number>();
-    const driver = createDeferredDriver();
+    const driver = createDeferredDriver(db);
     const gate = { read: null as Promise<void> | null, write: null as Promise<void> | null, reads: 0, writes: 0 };
     const facade = createAccountFacade({
       ...createBaseFacadeDeps(db, {
@@ -3494,7 +3498,7 @@ describe('AccountFacade 返工4（第 1–10 项与 2048 种子随机交错）',
     openDbs.push(db);
 
     const seenApiBaseUrls: Array<string | undefined> = [];
-    const claudeDriver = createDeferredDriver();
+    const claudeDriver = createDeferredDriver(db);
 
     const facade = createAccountFacade({
       ...createBaseFacadeDeps(db),
@@ -3507,7 +3511,7 @@ describe('AccountFacade 返工4（第 1–10 项与 2048 种子随机交错）',
               done: Promise.resolve({
                 dir: ctx.dir,
                 identityHash: null,
-                canCompareIdentity: false,
+                canCompareIdentity: false, sameIdentity: () => false,
                 commitAccount: makeCommitAccount(db, 'api'),
               }),
               cancel() {},
@@ -3609,7 +3613,7 @@ describe('AccountFacade 返工4（第 1–10 项与 2048 种子随机交错）',
       const disposeMidway = rng() < 0.2;
       const candValid = rng() < 0.5;
 
-      const driver = createDeferredDriver({ hangCleanup });
+      const driver = createDeferredDriver(db, { hangCleanup });
       const facade = createAccountFacade({
         ...createBaseFacadeDeps(db, {
           vmLifecycle,
@@ -3747,7 +3751,7 @@ describe('返工 5：独立复核必修项与补测', () => {
     openDbs.push(db);
     const bindings = new Map<string, Route>();
     const events: LoginFlowEvent[] = [];
-    const driver = createDeferredDriver();
+    const driver = createDeferredDriver(db);
     const ctrl: {
       busy: string;
       expired: boolean;
@@ -4476,7 +4480,7 @@ describe('返工 5：独立复核必修项与补测', () => {
       const events: LoginFlowEvent[] = [];
       const vmCtrl = createFakeVmHost('running');
       const vmLifecycle = createTrackedVmLifecycle(vmCtrl.host, { kind: 'wsl2', state: 'running' });
-      const driver = createDeferredDriver();
+      const driver = createDeferredDriver(db);
       const hash = sha(`r5-seed-${seed}`);
 
       let disposedDone = false;

@@ -103,6 +103,19 @@ it.each(['失败', '取消', '超时', '重启'])('agy 新增%s不改默认账�
   expect(h.facade.activeStagingDirs().size).toBe(0);
 });
 
+it('agy 登记身份缺失时仍按当前令牌拒绝重复添加', async () => {
+  const h = setup();
+  const first = h.start();
+  await h.wait(first.flowId, 'waiting'); h.finish();
+  const id = await h.wait(first.flowId, 'done');
+  h.db.write([{ op: 'patch', key: { family: 'agy', id }, patch: { identityHash: null } }]);
+  const next = h.start();
+  await h.wait(next.flowId, 'waiting'); h.finish();
+  await h.wait(next.flowId, 'failed');
+  expect(h.facade.getLogin(next.flowId)?.error).toContain('已经添加');
+  expect(fs.existsSync(h.dir)).toBe(false);
+});
+
 it('agy 只在提交后设为默认，重登换入失败恢复文件', async () => {
   const h = setup();
   const first = h.start();

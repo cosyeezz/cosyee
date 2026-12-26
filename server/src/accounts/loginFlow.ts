@@ -223,6 +223,7 @@ function toReplaceError(err: unknown): EngineFault {
 }
 
 export interface DuplicateMatch {
+  registeredIdentity: string | null;
   existingAccountId: string;
   existingFamily: AccountKey['family'];
   existingPlace: AccountPlace;
@@ -286,6 +287,7 @@ export class AccountLockPool {
 }
 
 export interface ReplaceCheckTarget {
+  sameIdentity?: AdapterLoginOutcome['sameIdentity'];
   key: AccountKey;
   expectedPlace: AccountPlace;
   expectedIdentity?: string | null;
@@ -302,15 +304,7 @@ export interface LoginFlowManagerDeps extends NetworkBindingOps {
   hostOnlyEngines: ReadonlySet<string>;
   vmLifecycle: Pick<VmLifecycle, 'acquire' | 'start' | 'status'>;
   checkRoute: (route: Route, signal: AbortSignal) => Promise<NetworkRouteCheckResult> | NetworkRouteCheckResult;
-  /** 查重回调：检查另一处是否已有同类型同身份的活跃账号 */
-  findDuplicate: (kind: AccountKind, place: AccountPlace, identityHash: string) => DuplicateMatch | null;
-  /** 换位置登录成功后查目标处是否已并发出现同类型同身份的活跃账号 */
-  findDuplicateAtTarget: (
-    kind: AccountKind,
-    place: AccountPlace,
-    identityHash: string,
-    excludeAccountId?: string,
-  ) => DuplicateMatch | null;
+  findDuplicate: (kind: AccountKind, outcome: AdapterLoginOutcome, place: AccountPlace, exclude?: readonly string[]) => DuplicateMatch | null;
   /** 统一核对待替换账号（存在/位置/身份/占用），区分 busy 与 changed */
   checkReplace: (target: ReplaceCheckTarget) => ReplaceCheckResult;
   /** 统一的账号绑定/迁移占用助手 */
@@ -324,6 +318,7 @@ export interface LoginFlowManagerDeps extends NetworkBindingOps {
     label: string;
     outcome: AdapterLoginOutcome;
     replaces: AccountKey[];
+    duplicateId?: string;
   }) => string | void;
   onEvent?: (event: LoginFlowEvent) => void;
   machineId: string;
@@ -1017,11 +1012,11 @@ export class LoginFlowManager {
 
       // 7. 查重与提交
       if (flow.mode === 'add' && outcome.identityHash) {
-        if (this.deps.findDuplicateAtTarget(flow.kind, flow.route.place, outcome.identityHash)) {
+        const dup = this.deps.findDuplicate(flow.kind, outcome, flow.route.place);
+        if (dup?.existingPlace === flow.route.place) {
           await this.failFlow(flow, '这个账号已经添加过了');
           return;
         }
-        const dup = this.deps.findDuplicate(flow.kind, flow.route.place, outcome.identityHash);
         if (dup) {
           flow.pendingOutcome = outcome;
           flow.duplicateMatch = dup;
@@ -1042,13 +1037,8 @@ export class LoginFlowManager {
       }
 
       if (flow.mode === 'relocate' && outcome.identityHash) {
-        const targetDup = this.deps.findDuplicateAtTarget(
-          flow.kind,
-          flow.route.place,
-          outcome.identityHash,
-          flow.targetAccountId ?? undefined,
-        );
-        if (targetDup) {
+        const targetDup = this.deps.findDuplicate(flow.kind, outcome, flow.route.place, [flow.targetAccountId!]);
+        if (targetDup?.existingPlace === flow.route.place) {
           flow.pendingOutcome = outcome;
           flow.duplicateMatch = targetDup;
           this.releaseVmLease(flow);
@@ -1117,8 +1107,8 @@ export class LoginFlowManager {
         targets.push({
           key: dupKey,
           expectedPlace: dupMatch.existingPlace,
-          expectedIdentity: outcome.identityHash ?? null,
-          allowUnsetIdentity: false,
+          expectedIdentity: dupMatch.registeredIdentity,
+          sameIdentity: id => outcome.sameIdentity(id),
           expectedKind: flow.kind,
         });
       }
@@ -1132,6 +1122,7 @@ export class LoginFlowManager {
         excludeLockOwner ? { ...target, excludeLockOwner } : target,
       );
       if (res.status !== 'ok') return res;
+      if (target.sameIdentity && !target.sameIdentity(target.key.id)) return { status: 'changed', reason: '账号身份已变更' };
     }
     return { status: 'ok' };
   }
@@ -1177,13 +1168,10 @@ export class LoginFlowManager {
           if (this.disposed || flow.disposed || flow.commitTimedOutOnDispose) {
             throw fault('CONFLICT', '服务正在关闭，已取消写入账号库');
           }
-          if (flow.mode === 'relogin' && outcome.identityHash) {
-            const matches = this.deps.db.byIdentity(flow.adapter.family, outcome.identityHash);
-            if (matches.some(key => {
-              if (key.id === requestedId) return false;
-              const row = this.deps.db.get(key);
-              return row && !row.hiddenIdentity && flow.adapter.ownsRecord(row);
-            })) throw fault('CONFLICT', '这个账号已经添加过了');
+          const excluded = [requestedId, ...targets.map(t => t.key.id)];
+          const conflict = this.deps.findDuplicate(flow.kind, outcome, flow.route.place, excluded);
+          if (conflict && (flow.mode !== 'relocate' || conflict.existingPlace === flow.route.place)) {
+            throw fault('CONFLICT', '这个账号已经添加过了');
           }
           const check = this.checkReplaceTargets(targets, lockOwnerId);
           if (check.status === 'busy') {
@@ -1219,6 +1207,7 @@ export class LoginFlowManager {
                 label,
                 outcome,
                 replaces: targets.map(t => t.key),
+                duplicateId: flow.duplicateMatch?.existingAccountId,
               });
               committed.id = typeof returnedId === 'string' && returnedId.trim() ? returnedId.trim() : requestedId;
             };

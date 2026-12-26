@@ -337,6 +337,11 @@ for (const place of ['host', 'vm'] as const) {
     const original = read();
     for (const mode of ['失败', '取消', '占用', '异号', '写库', '成功']) {
       const release = mode === '占用' ? occupyIdentity(h.db, { family: 'claude', id }) : undefined;
+      if (release) {
+        const dir = h.row('occupied1')!.dir!;
+        fs.mkdirSync(dir, { recursive: true });
+        fs.copyFileSync(path.join(h.row(id)!.dir!, API_FILE), path.join(dir, API_FILE));
+      }
       if (mode === '异号') h.db.write([{ op: 'patch', key: { family: 'claude', id }, patch: { identityHash: null } }]);
       const { flowId } = h.start(place, id);
       await h.wait(flowId, 'waiting');
@@ -367,6 +372,10 @@ for (const place of ['host', 'vm'] as const) {
     expect((await h.service.inspectAccountDir(h.row(id)!.dir!, place)).loggedIn).toBe(true);
     const params = to === 'vm' ? h.cli.mock.calls.flatMap(call => call[2]).join(' ') : JSON.stringify(h.request.mock.calls);
     expect(params.includes('us-west-2') && params.includes('example.awsapps.com')).toBe(true);
+    if (mode !== '空') {
+      fs.mkdirSync(h.ctx.dir + 'other', { recursive: true });
+      fs.copyFileSync(path.join(h.row(id)!.dir!, API_FILE), path.join(h.ctx.dir + 'other', API_FILE));
+    }
     if (mode !== '空') h.db.write([{ op: 'add', place: to, family: 'claude', api: h.row(id)!.api!, account: { id: 'duplicate1', dir: h.ctx.dir + 'other',
       label: 'other', createdAt: 1, identityHash: h.row(id)!.identityHash } }]);
     const before = h.db.snapshot();
