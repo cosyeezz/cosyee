@@ -288,7 +288,7 @@ export function codebuddyQuotaToUnified(
   for (const q of entry.quota ?? []) {
     if (typeof q.percent !== 'number' || !Number.isFinite(q.percent)) continue;
     if (Number.isFinite(q.at) && (maxObservedAt === null || q.at > maxObservedAt)) maxObservedAt = q.at;
-    const usedPercent = clampQuotaPercent(q.percent);
+    const usedPercent = limitPercent(q.percent);
     modelWins.push({
       key: `cb:${q.model}`,
       kind: 'scoped',

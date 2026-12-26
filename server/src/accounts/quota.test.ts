@@ -214,6 +214,7 @@ describe('七类原始额度 → 统一额度窗口对照与边界', () => {
       quota: [
         { model: 'glm-5', percent: 75, resetAt: NOW + H, at: NOW },
         { model: 'expired-m', percent: 100, resetAt: NOW - 1, at: NOW - 5000 },
+        { model: 'frac', percent: 74.5, resetAt: null, at: NOW },
       ],
     };
 
@@ -223,14 +224,16 @@ describe('七类原始额度 → 统一额度窗口对照与边界', () => {
       ['credit', '套餐', 74, 'normal'],
       ['scoped', 'glm-5', 75, 'warning'],
       ['scoped', 'expired-m', 100, 'critical'],
+      ['scoped', 'frac', 74.5, 'normal'],
     ]);
-    expect(detail.windows.map((w) => w.unavailableReason)).toEqual([null, null, null, 'expired']);
+    expect(detail.windows.map((w) => w.unavailableReason)).toEqual([null, null, null, 'expired', null]);
     expect(codebuddyUsage({ quota: [entry.quota![1]!] }, NOW)).toBeNull();
 
     const briefUsage = codebuddyUsage(entry, NOW);
     expect(briefUsage?.limits.map((l) => [l.model, l.percent, l.severity])).toEqual([
       ['今日', 90, 'critical'],
       ['glm-5', 75, 'warning'],
+      ['frac', 75, 'warning'],
     ]);
   });
 
