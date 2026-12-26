@@ -4,6 +4,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { DELEGATE_BG_MARKER, DELEGATE_NOTIFICATION_TAG, type EvolveConfig } from '@cosyee/shared';
+import { hostToolEntry, OVERRIDABLE_HOST_TOOL_NAMES } from '../engine/tools/registry.js';
 import { assetDir } from '../skillAssets.js';
 
 // ───────────── 内置默认 ─────────────
@@ -285,17 +286,8 @@ const AGENT_DEFAULTS = {
 
 export type BuiltinAgentName = keyof typeof AGENT_DEFAULTS;
 
-/** tools.json 里认得的工具名 */
-const OVERRIDABLE_TOOLS = new Set([
-  'delegate',
-  'delegate_send',
-  'delegate_stop',
-  'delegate_result',
-  'delegate_agents',
-  'request_compaction',
-  'confirm_intent',
-  'record_decision',
-]);
+/** tools.json 里认得的工具名（从统一宿主工具登记表派生） */
+const OVERRIDABLE_TOOLS: ReadonlySet<string> = new Set(OVERRIDABLE_HOST_TOOL_NAMES);
 
 /** 出厂文件（相对 delegate 资源目录）应有的内容，不含末尾换行 */
 export const FACTORY_TEXTS: Readonly<Record<string, string>> = {
@@ -686,24 +678,37 @@ function parseToolOverrides(raw: string): Parsed<Record<string, unknown>> {
   const value: Record<string, unknown> = {};
   const problems: string[] = [];
   for (const [name, entry] of Object.entries(parseJsonObject(raw))) {
-    if (!OVERRIDABLE_TOOLS.has(name)) problems.push(`未知工具: ${name}`);
-    else value[name] = entry;
+    if (OVERRIDABLE_TOOLS.has(name)) value[name] = entry;
+    else if (hostToolEntry(name)) problems.push(`这个工具的说明不支持修改: ${name}`);
+    else problems.push(`未知工具: ${name}`);
   }
   return { value, problems };
 }
 
+export type ToolOverridesSource = Source;
+
+export interface ToolOverridesSnapshot {
+  overrides: Record<string, unknown>;
+  source: ToolOverridesSource;
+}
+
 let toolsSource: Source = { file: 'tools.json', stamp: 'missing' };
+
+/** 读取 tools.json 及来源标记，供会话冻结保存，避免后续文件变更导致旧会话重复上报 */
+export function readToolOverrides(): ToolOverridesSnapshot {
+  const r = load('tools.json', 'tool:delegate', parseToolOverrides, {});
+  toolsSource = r.source;
+  return { overrides: structuredClone(r.value), source: r.source };
+}
 
 /** tools.json：工具名 → 覆盖内容。各条目是否合法由 applySchemaOverride 判断，不合法时调 reportInvalidToolOverride */
 export function toolOverrides(): Record<string, unknown> {
-  const r = load('tools.json', 'tool:delegate', parseToolOverrides, {});
-  toolsSource = r.source;
-  return structuredClone(r.value);
+  return readToolOverrides().overrides;
 }
 
-/** 刚用 toolOverrides() 读到的某个工具条目没通过校验 */
-export function reportInvalidToolOverride(tool: string, errors: string[]): void {
-  report(toolsSource, `tool:${tool}`, `tools.json (${tool})`, errors.join('；'));
+/** 刚用 toolOverrides()/readToolOverrides() 读到的某个工具条目没通过校验；传冻结的 source 可避免旧会话重复上报 */
+export function reportInvalidToolOverride(tool: string, errors: string[], source: Source = toolsSource): void {
+  report(source, `tool:${tool}`, `tools.json (${tool})`, errors.join('；'));
 }
 
 function parseConfig(raw: string): Parsed<EvolveConfig> {

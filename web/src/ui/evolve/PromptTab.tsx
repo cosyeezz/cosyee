@@ -137,7 +137,7 @@ function PromptDoc({ section, sessionId, rev, kick, focusTarget, focusNonce = 0,
     if (view.view === 'main') {
       return [
         ...segs,
-        ...view.tools.map((t): Item => ({ key: `tool:${t.name}`, group: 'tool', title: t.name, text: t.description, editable: 'evolve', sourceKind: 'factory', sourceRef: 'delegate/tools.json', condition: t.condition, target: t.target })),
+        ...view.tools.map((t): Item => ({ key: `tool:${t.name}`, group: 'tool', title: t.name, text: t.description, editable: t.target ? 'evolve' : 'code', sourceKind: t.target ? 'factory' : 'code', ...(t.target ? { sourceRef: 'delegate/tools.json', target: t.target } : {}), condition: t.condition })),
         ...PROMPT_MAIN_EXTRA_TARGETS.map((t): Item => ({ key: t, group: 'extra', title: promptTargetName(t), note: promptTargetDesc(t), target: t, editable: 'evolve' })),
       ];
     }

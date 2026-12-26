@@ -1,4 +1,6 @@
-export const agentNames = ['AgentList', 'AgentStart', 'AgentAppend', 'AgentCancel', 'AgentResult'] as const;
+import { AGENT_HOST_TOOL_NAMES } from '../engine/tools/registry.js';
+
+export const agentNames = AGENT_HOST_TOOL_NAMES;
 export type AgentName = typeof agentNames[number];
 export type AgentMode = 'delegate' | 'independent';
 

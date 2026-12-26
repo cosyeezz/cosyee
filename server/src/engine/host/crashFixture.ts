@@ -4,7 +4,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { vi } from 'vitest';
-import type { SessionConfig, StopInfo } from '@cosyee/shared';
+import type { AccountRef, EgressInfo, SessionConfig, StopInfo } from '@cosyee/shared';
 import type { CavemanLevel } from '../../toolkit/caveman.js';
 import { Manager, type SessionConfigStore } from '../../claude/manager.js';
 import { CollabDb } from '../../collab/db.js';
@@ -18,9 +18,15 @@ import { Sessions } from '../../sessions.js';
 import { DotState } from '../../state.js';
 import { StopStore } from '../../stops.js';
 import { StateStore } from '../../workspaces.js';
+import { createClaudeDriver } from '../adapters/claude/driver.js';
+import { EngineFault, fault, type EgressBindings, type EngineDriver, type Link, type PathMap, type SandboxHandle, type VmHost, type VmStatus } from '../contract.js';
+import { RuntimeGate } from '../runtime/gate.js';
+import { spawnHost } from '../runtime/process.js';
 import { SessionEngines } from '../sessionEngines.js';
+import { memoryLink } from '../../vm/testkit.js';
 import { DualApplication } from './application.js';
 import type { LocalDualOptions } from './assemble.js';
+import { CLAUDE_GUEST_INSTALL } from './virtualPlacement.js';
 
 export const SID = '22222222-2222-4222-8222-222222222222';
 export const CONFIG = { model: 'sonnet', effort: 'low' } as SessionConfig;
@@ -212,14 +218,44 @@ export interface Trace { flags?: { effortLevel?: string; ultracode?: boolean }; 
   account?: string; model?: string; sandbox?: string; interrupt?: string; answer?: string; mode?: string; setMode?: string; rename?: string;
   appendPrompt?: string; disallowedTools?: string; settingsDeny?: string[]; ultracode?: boolean; effort?: string; settings?: string; compactProc?: boolean;
   path?: string; rtkQuiet?: string; policy?: string | null; updatedInput?: Record<string, unknown>; carried?: string | null; reminded?: string | null }
+export interface PlacementAccountConfig {
+  id: string;
+  label?: string;
+  placement: 'host' | 'vm';
+  /** placement='vm' 时的命名空间编号；空串可用来模拟未配置网络 */
+  namespaceId?: string;
+  egress?: EgressInfo;
+}
+export interface CrashFixtureOptions {
+  /** 配置本机与虚拟机混合账号；省略时保持原有默认本机账号 a/b */
+  accounts?: PlacementAccountConfig[];
+}
+export interface FakeVmGate {
+  resolve(): void;
+  reject(err?: Error): void;
+  readonly waiting: boolean;
+}
+export interface FakeVmController {
+  readonly startCount: number;
+  readonly openCount: number;
+  readonly state: VmStatus['state'];
+  block(): FakeVmGate;
+  failNext(err?: Error): void;
+  stop(): Promise<void>;
+  readonly vm: VmHost;
+}
 export interface Host {
   manager: Manager; dual: DualApplication; stops: StopStore; queues: QueueStore; dots: DotState;
   engines: SessionEngines; state: StateStore; mail: CollabDb; mailbox: Mailbox; promptStore: PromptStore;
   home: string; cwd: string; errors: string[];
   readonly store: DualApplication['local']['store'];
   readonly stop: StopInfo | null;
+  stopOf(sessionId: string): StopInfo | null;
+  errorsOf(sessionId: string): string[];
+  bindAccount(sessionId: string, accountId: string): void;
   history(id?: string): string;
   send(text: string, id?: string, isNew?: boolean): string;
+  sendTo(sessionId: string, text: string, id?: string, isNew?: boolean): string;
   /** 与服务启动同序：信箱先开始投递，再做启动恢复 */
   recover(): void;
   /** 模型调用 session_send */
@@ -228,7 +264,11 @@ export interface Host {
   raw(): Trace[];
 }
 
-export function crashFixture(engine: 'claude' | 'codex' = 'claude', ultraTest?: 'normal' | 'reject' | 'ignore' | 'unreadable' | 'broken') {
+export function crashFixture(
+  engine: 'claude' | 'codex' = 'claude',
+  ultraTest?: 'normal' | 'reject' | 'ignore' | 'unreadable' | 'broken',
+  fixtureOpts?: CrashFixtureOptions,
+) {
   const root = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'cosyee-crash-')));
   const cwd = path.join(root, 'work');
   const trace = path.join(root, 'trace.jsonl');
@@ -251,10 +291,148 @@ export function crashFixture(engine: 'claude' | 'codex' = 'claude', ultraTest?: 
   const hosts: Host[] = [];
   const historyOf = (home: string, id = SID) => path.join(home,
     ...(engine === 'claude' ? ['claude', 'projects'] : ['state', 'engine-projects']), encodeCwd(cwd), id + '.jsonl');
-  // 账号 b 的历史目录是共享链接，复制时跳过，打开时重建。
-  const copyable = (file: string) => !file.endsWith('-shm') && !/claude-b[\\/]projects$/.test(file);
+  // 其他账号的历史目录是共享链接，复制时跳过，打开时重建。
+  const copyable = (file: string) => !file.endsWith('-shm') && !/claude-[^\\/]+[\\/]projects$/.test(file);
   let generation = 0;
   let current = '';
+
+  // 假虚拟机与放置状态（仅传入 fixtureOpts.accounts 时启用 routing，默认参数完全不变）
+  const configuredAccounts = fixtureOpts?.accounts;
+  const toGuest = (p: string) => {
+    const rel = path.relative(root, p).replaceAll('\\', '/');
+    if (!rel.startsWith('..') && !path.isAbsolute(rel)) return '/vm/' + (rel || '.');
+    return '/vm-abs/' + encodeURIComponent(p);
+  };
+  const toHost = (p: string) => {
+    if (p.startsWith('/vm-abs/')) return decodeURIComponent(p.slice('/vm-abs/'.length));
+    if (p.startsWith('/vm/')) {
+      const rel = p.slice(4);
+      return rel === '.' ? root : path.join(root, rel);
+    }
+    return null;
+  };
+  const vmPaths: PathMap = { toGuest, toHost };
+  let vmStartCount = 0;
+  let vmOpenCount = 0;
+  let vmSpawnCount = 0;
+  let vmState: VmStatus['state'] = 'stopped';
+  let vmReason: string | undefined;
+  const vmListeners = new Set<(s: VmStatus) => void>();
+  const activeLinks = new Set<Link>();
+  const activeDisposes = new Set<() => Promise<void>>();
+  let pendingGate: { promise: Promise<void>; resolve(): void; reject(err: Error): void; waiting: boolean } | null = null;
+  let pendingEnsure: Promise<void> | undefined;
+  let nextError: Error | null = null;
+  const setVmState = (state: VmStatus['state'], reason?: string) => {
+    vmState = state;
+    vmReason = reason;
+    const snapshot: VmStatus = { kind: 'wsl2', state, version: '1', ...(reason ? { reason } : {}) };
+    for (const cb of [...vmListeners]) cb(snapshot);
+  };
+  const toVmFault = (cause: unknown, aborted?: boolean) =>
+    aborted ? fault('CANCELLED', '虚拟机操作已取消')
+      : cause instanceof EngineFault ? cause
+      : fault('ENGINE_UNAVAILABLE', '无法准备专用虚拟机，请检查磁盘空间、目录权限和安装包后重试');
+  const startVm = async (signal?: AbortSignal) => {
+    if (vmState === 'running') return;
+    vmStartCount++;
+    try {
+      if (nextError) {
+        const err = nextError;
+        nextError = null;
+        throw err;
+      }
+      if (pendingGate) {
+        const gate = pendingGate;
+        gate.waiting = true;
+        setVmState('starting');
+        try {
+          if (signal) {
+            await new Promise<void>((resolve, reject) => {
+              if (signal.aborted) { reject(fault('CANCELLED', '虚拟机操作已取消')); return; }
+              const onAbort = () => reject(fault('CANCELLED', '虚拟机操作已取消'));
+              signal.addEventListener('abort', onAbort, { once: true });
+              gate.promise.then(() => { signal.removeEventListener('abort', onAbort); resolve(); },
+                err => { signal.removeEventListener('abort', onAbort); reject(err); });
+            });
+          } else {
+            await gate.promise;
+          }
+        } finally {
+          if (pendingGate === gate) pendingGate = null;
+        }
+      }
+      setVmState('running');
+    } catch (cause) {
+      const err = toVmFault(cause, signal?.aborted);
+      setVmState('fault', err.message);
+      throw err;
+    }
+  };
+  const vmHost: VmHost = {
+    status: async () => ({ kind: 'wsl2', state: vmState, version: '1', ...(vmReason ? { reason: vmReason } : {}) }),
+    async ensure(o = {}) {
+      if (o.onProgress) vmListeners.add(o.onProgress);
+      try {
+        pendingEnsure ??= startVm(o.signal).finally(() => { pendingEnsure = undefined; });
+        await pendingEnsure;
+      } finally {
+        if (o.onProgress) vmListeners.delete(o.onProgress);
+      }
+    },
+    exec: async () => ({ code: 0, stdout: '', stderr: '' }),
+    spawn: () => { throw fault('UNSUPPORTED', '假虚拟机不支持直接 spawn'); },
+    async stop() {
+      await pendingEnsure?.catch(() => {});
+      const disposes = [...activeDisposes];
+      activeDisposes.clear();
+      for (const link of [...activeLinks]) link.close();
+      activeLinks.clear();
+      await Promise.allSettled(disposes.map(fn => fn()));
+      setVmState('stopped');
+    },
+    paths: vmPaths,
+    onState(cb) {
+      vmListeners.add(cb);
+      return () => { vmListeners.delete(cb); };
+    },
+  };
+  const fakeVm: FakeVmController = {
+    get startCount() { return vmStartCount; },
+    get openCount() { return vmOpenCount; },
+    get state() { return vmState; },
+    block() {
+      let resolve!: () => void;
+      let reject!: (err: Error) => void;
+      const promise = new Promise<void>((res, rej) => { resolve = res; reject = rej; });
+      promise.catch(() => {});
+      const gate = { promise, resolve, reject: (err: Error = fault('ENGINE_UNAVAILABLE', '虚拟机启动失败')) => reject(err), waiting: false };
+      pendingGate = gate;
+      return {
+        resolve: () => gate.resolve(),
+        reject: (err?: Error) => gate.reject(err),
+        get waiting() { return gate.waiting; },
+      };
+    },
+    failNext(err: Error = fault('ENGINE_UNAVAILABLE', '虚拟机启动失败')) { nextError = err; },
+    stop: () => vmHost.stop(),
+    vm: vmHost,
+  };
+  const egressMap = new Map<string, { namespaceId: string | null; info: EgressInfo }>();
+  const egressListeners = new Set<(refs: AccountRef[]) => void>();
+  if (configuredAccounts) {
+    for (const acc of configuredAccounts) {
+      if (acc.placement === 'host') {
+        egressMap.set(acc.id, { namespaceId: null, info: acc.egress ?? { mode: 'direct', state: 'ok' } });
+      } else {
+        const ns = acc.namespaceId ?? 'ns-vm';
+        egressMap.set(acc.id, {
+          namespaceId: ns,
+          info: acc.egress ?? (ns ? { mode: 'proxy', label: ns, state: 'ok' } : { mode: 'proxy', state: 'blocked', reason: '请先为账号选择网络' }),
+        });
+      }
+    }
+  }
 
   /** 每次都用独立目录。from 省略时是全新环境 */
   function boot(from?: string, opts?: { cavemanLevel?: () => CavemanLevel | null; rtkBin?: () => string | null }): Host {
@@ -265,34 +443,152 @@ export function crashFixture(engine: 'claude' | 'codex' = 'claude', ultraTest?: 
     fs.mkdirSync(path.join(base, 'projects', encodeCwd(cwd)), { recursive: true });
     const codexHome = path.join(home, 'codex');
     fs.mkdirSync(dir, { recursive: true });
-    const second = path.join(home, 'claude-b');
-    fs.mkdirSync(second, { recursive: true });
-    fs.symlinkSync(path.join(base, 'projects'), path.join(second, 'projects'), 'junction');
-    const saved = path.join(dir, 'fixture.json');
-    const kept: { bound: Record<string, string>; configs: Record<string, SessionConfig> } =
-      fs.existsSync(saved) ? JSON.parse(fs.readFileSync(saved, 'utf8')) : { bound: {}, configs: {} };
-    const keep = () => fs.writeFileSync(saved, JSON.stringify(kept));
-    const dirOf = (id: string) => id === 'a' ? base : id === 'b' ? second : undefined;
-    const boundTo = (id: string) => kept.bound[id] ?? 'a';
     fs.mkdirSync(codexHome, { recursive: true });
     vi.stubEnv('COSYEE_HOME', dir);
     vi.stubEnv('CLAUDE_CONFIG_DIR', base);
     current = home;
+    // 先初始化 StateStore（发布 state.json 与 accounts.sqlite），再建 engine-isolated 目录，
+    // 避免触发新装遗留检查导致 loadFailed。
     const state = new StateStore(path.join(dir, 'state.json'));
+    const accountDirs = new Map<string, string>();
+    const vmMirrorDirs = new Map<string, string>();
+    let defaultAccountId = 'a';
+    let accountIds: { id: string; label: string }[];
+    if (configuredAccounts) {
+      let hostAssigned = false;
+      defaultAccountId = configuredAccounts[0]?.id ?? 'a';
+      accountIds = configuredAccounts.map(acc => ({ id: acc.id, label: acc.label ?? acc.id.toUpperCase() }));
+      for (const acc of configuredAccounts) {
+        if (acc.placement === 'host') {
+          if (!hostAssigned) {
+            hostAssigned = true;
+            accountDirs.set(acc.id, base);
+          } else {
+            const extra = path.join(home, 'claude-' + acc.id);
+            fs.mkdirSync(extra, { recursive: true });
+            const link = path.join(extra, 'projects');
+            if (!fs.existsSync(link)) fs.symlinkSync(path.join(base, 'projects'), link, 'junction');
+            accountDirs.set(acc.id, extra);
+          }
+        } else {
+          // 虚拟机独立账号放在 engine-isolated/accounts/claude/<id> 下，满足 isIsolatedDir 约束
+          const isolated = path.join(dir, 'engine-isolated', 'accounts', 'claude', acc.id);
+          fs.mkdirSync(isolated, { recursive: true });
+          accountDirs.set(acc.id, isolated);
+          const mirror = path.join(home, 'claude-vm-' + acc.id);
+          fs.mkdirSync(mirror, { recursive: true });
+          const link = path.join(mirror, 'projects');
+          if (!fs.existsSync(link)) fs.symlinkSync(path.join(base, 'projects'), link, 'junction');
+          vmMirrorDirs.set(acc.id, mirror);
+        }
+      }
+    } else {
+      const second = path.join(home, 'claude-b');
+      fs.mkdirSync(second, { recursive: true });
+      fs.symlinkSync(path.join(base, 'projects'), path.join(second, 'projects'), 'junction');
+      accountDirs.set('a', base);
+      accountDirs.set('b', second);
+      accountIds = [{ id: 'a', label: 'A' }, { id: 'b', label: 'B' }];
+    }
+    const saved = path.join(dir, 'fixture.json');
+    const kept: { bound: Record<string, string>; configs: Record<string, SessionConfig> } =
+      fs.existsSync(saved) ? JSON.parse(fs.readFileSync(saved, 'utf8')) : { bound: {}, configs: {} };
+    const keep = () => fs.writeFileSync(saved, JSON.stringify(kept));
+    const dirOf = (id: string) => accountDirs.get(id);
+    const boundTo = (id: string) => kept.bound[id] ?? defaultAccountId;
     const dots = new DotState(state);
     const stops = new StopStore(state);
     const queues = new QueueStore(dir);
     const sessions = new Sessions(dots);
     const accounts = {
-      listAsync: async () => ({ list: ['a', 'b'].map(id => ({ id, label: id.toUpperCase(), loggedIn: true, active: id === 'a' })) }),
-      dirFor: dirOf, activeId: () => 'a', subagentClaudeId: () => 'a',
+      listAsync: async () => ({ list: accountIds.map(({ id, label }) => ({ id, label, loggedIn: true, active: id === defaultAccountId })) }),
+      dirFor: dirOf, activeId: () => defaultAccountId, subagentClaudeId: () => defaultAccountId,
       sessionAccountState: (id: string) => ({ id: boundTo(id), missing: false }),
       resolveApi: () => null, resolve: (id: string) => ({ id: boundTo(id), dir: dirOf(boundTo(id))! }), prepare() {},
       boundAccount: (id: string) => kept.bound[id] ?? null,
       bind(id: string, account: string) { kept.bound[id] = account; keep(); },
       validateTarget: (id: string) => dirOf(id) ? { ok: true, dir: dirOf(id)! } : { ok: false, code: 404, error: '账号不存在' },
     };
+    const routing = configuredAccounts ? (() => {
+      const gate = new RuntimeGate();
+      const bindings: EgressBindings = {
+        namespaceOf: ref => {
+          const entry = egressMap.get(ref.accountId);
+          return entry ? entry.namespaceId : '';
+        },
+        info: ref => egressMap.get(ref.accountId)?.info ?? { mode: 'proxy', state: 'blocked', reason: '请先为账号选择网络' },
+        onChange(cb) { egressListeners.add(cb); return () => { egressListeners.delete(cb); }; },
+      };
+      return {
+        machine: 'local',
+        gate,
+        bindings,
+        sandbox: {
+          paths: vmPaths,
+          host: {
+            async open(): Promise<SandboxHandle> {
+              vmOpenCount++;
+              await vmHost.ensure();
+              const { a: link } = memoryLink();
+              activeLinks.add(link);
+              return {
+                link,
+                mount: async () => {},
+                close: async () => {
+                  activeLinks.delete(link);
+                  link.close();
+                },
+              };
+            },
+          },
+          connect: async (link: Link, hostServices: Parameters<typeof createClaudeDriver>[0]['host'], ref: AccountRef) => {
+            const vmConfigDir = vmMirrorDirs.get(ref.accountId) ?? base;
+            const vmWorkDir = path.join(home, 'vm-work-' + ref.accountId);
+            fs.mkdirSync(vmWorkDir, { recursive: true });
+            const rawDriver = createClaudeDriver({
+              platform: process.platform,
+              machine: ref.machine,
+              workDir: vmWorkDir,
+              cli: { command: process.execPath, args: [js] },
+              host: hostServices,
+              spawn: (command, args, spawnOpts) => {
+                vmSpawnCount++;
+                const mappedCwd = spawnOpts?.cwd ? (toHost(spawnOpts.cwd) ?? spawnOpts.cwd) : vmWorkDir;
+                return spawnHost(command, args, { ...spawnOpts, cwd: mappedCwd });
+              },
+              fetch: async () => { throw fault('UNSUPPORTED', '假虚拟机未开放网络'); },
+              log: () => {},
+            });
+            // 与真实 connectSandbox 一致：虚拟机停止关断链路时，终止沙箱内所有驱动会话进程。
+            const disposeDriver = () => rawDriver.dispose().catch(() => {});
+            activeDisposes.add(disposeDriver);
+            const offLink = link.onState(status => {
+              if (status === 'closed') void disposeDriver();
+            });
+            const driver: EngineDriver = {
+              ...rawDriver,
+              start: (spec, emit) => rawDriver.start({
+                ...spec,
+                cwd: toHost(spec.cwd) ?? spec.cwd,
+                account: {
+                  ...spec.account,
+                  home: vmConfigDir,
+                  env: { ...spec.account.env, CLAUDE_CONFIG_DIR: vmConfigDir },
+                },
+              }, emit),
+              dispose: async () => {
+                offLink();
+                activeDisposes.delete(disposeDriver);
+                await rawDriver.dispose();
+              },
+            };
+            return { driver };
+          },
+        },
+      };
+    })() : undefined;
     const dual = new DualApplication(() => ({ accounts, database: path.join(dir, 'engine.db'),
+      ...(routing ? { routing, claudeGuest: CLAUDE_GUEST_INSTALL } : {}),
       codexAccounts: engine === 'claude' ? { list: () => ({ list: [] }), accountFor: () => null } : {
         list: () => ({ list: [{ id: 'a', label: 'A', loggedIn: true, active: true }] }),
         accountFor: (id: string) => id === 'a' ? { id, dir: codexHome } : null } }) as unknown as Omit<LocalDualOptions, 'createAppTools'>);
@@ -312,21 +608,51 @@ export function crashFixture(engine: 'claude' | 'codex' = 'claude', ultraTest?: 
     const messenger = new SessionMessenger({ db: mail, mailbox, peers, manager, titleOf: () => '', collabWorkspace: () => cwd });
     manager.setSessionSender((id, args) => messenger.send(id, args));
     manager.setHandoffMail(id => messenger.mailState(id));
-    const errors: string[] = [];
-    manager['subs'].set(SID, new Set([{ send: (m: { t: string; message?: string }) => { if (m.t === 'error') errors.push(m.message!); } }]) as never);
+    const errorsBySession = new Map<string, string[]>();
+    const ensureSub = (sessionId: string) => {
+      let list = errorsBySession.get(sessionId);
+      if (list) return list;
+      list = [];
+      errorsBySession.set(sessionId, list);
+      const subs = manager['subs'].get(sessionId) ?? new Set();
+      subs.add({ send: (m: { t: string; message?: string }) => { if (m.t === 'error' && m.message) list!.push(m.message); } } as never);
+      manager['subs'].set(sessionId, subs);
+      return list;
+    };
+    const errors = ensureSub(SID);
     let closed: Promise<void> | undefined;
     const host: Host = { manager, dual, stops, queues, dots, engines, state, mail, mailbox, promptStore, home, cwd, errors,
       get store() { return dual.local.store; },
       get stop(): StopInfo | null { return stops.get(SID); },
+      stopOf: (sessionId: string) => stops.get(sessionId),
+      errorsOf: (sessionId: string) => ensureSub(sessionId),
+      bindAccount(sessionId: string, accountId: string) {
+        accounts.bind(sessionId, accountId);
+        manager['cwdOf'].set(sessionId, cwd);
+        ensureSub(sessionId);
+      },
       history: (id = SID) => historyOf(home, id),
       send(text: string, id: string = crypto.randomUUID(), isNew = false) {
-        manager['sendInternal'](SID, cwd, text, CONFIG, { msgId: id, mode: 'later', isNew });
+        return host.sendTo(SID, text, id, isNew);
+      },
+      sendTo(sessionId: string, text: string, id: string = crypto.randomUUID(), isNew = false) {
+        manager['cwdOf'].set(sessionId, cwd);
+        ensureSub(sessionId);
+        manager['sendInternal'](sessionId, cwd, text, CONFIG, { msgId: id, mode: 'later', isNew });
         return id;
       },
       raw: () => read(),
       recover() { mailbox.start(); manager.startRecovery(); },
       sessionSend: (message, from = SID) => manager['sessionSender']!(from, { message }),
-      close: () => closed ??= (async () => { mailbox.stop(); await manager.shutdown(); await dual.dispose(); messenger.dispose(); mail.close(); })(),
+      close: () => closed ??= (async () => {
+        mailbox.stop();
+        await manager.shutdown();
+        await dual.dispose();
+        messenger.dispose();
+        mail.close();
+        await state.idle().catch(() => {});
+        state.closeAccounts();
+      })(),
     };
     hosts.push(host);
     return host;
@@ -355,6 +681,8 @@ export function crashFixture(engine: 'claude' | 'codex' = 'claude', ultraTest?: 
     ? fs.readFileSync(trace, 'utf8').trim().split('\n').filter(Boolean).map(line => JSON.parse(line) as Trace) : [];
   return {
     root, cwd, boot, crash, crashAt,
+    vm: fakeVm,
+    vmSpawns: () => vmSpawnCount,
     /** 副本里的历史文件 */
     historyOf,
     databaseOf: (home: string) => path.join(home, 'state', 'engine.db'),
@@ -406,6 +734,12 @@ export function crashFixture(engine: 'claude' | 'codex' = 'claude', ultraTest?: 
     async dispose() {
       await Promise.allSettled(hosts.map(host => host.close()));
       vi.unstubAllEnvs();
+      const tmpRoot = fs.realpathSync.native(os.tmpdir());
+      const rel = path.relative(tmpRoot, root);
+      if (!rel || rel.startsWith('..') || path.isAbsolute(rel) || !path.basename(root).includes('cosyee-')) {
+        throw new Error(`拒绝清理非预期临时目录: ${root}`);
+      }
+      await fs.promises.rm(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
     },
   };
 }

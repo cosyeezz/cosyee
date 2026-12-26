@@ -15,7 +15,7 @@ import {
   REPLY_PROMPT,
   WORK_PROMPT,
 } from './assemble.js';
-import { bridgePromptParts } from './runtime.js';
+import { composeMainPrompt } from './runtime.js';
 
 describe('assembleMainPrompt', () => {
   const tpl = FACTORY_TEXTS['prompts/guidance.md']!;
@@ -286,15 +286,25 @@ it('Codex 计划工具使用单层 MCP 前缀', () => {
       .toMatchInlineSnapshot('"用 mcp__cosyee__EnterPlanMode 进入计划模式，用 mcp__cosyee__ExitPlanMode 提交完整方案，用 mcp__cosyee__AskUserQuestion 提问。"');
 });
 
-describe('bridgePromptParts', () => {
-  const render = (opts: Partial<Parameters<typeof bridgePromptParts>[0]> & { engine: Parameters<typeof bridgePromptParts>[0]['engine'] }) =>
-    joinPromptSegments(bridgePromptParts({
-      disabledTools: [],
-      disabledAgents: [],
+describe('composeMainPrompt 桥接引擎场景', () => {
+  const render = (opts: {
+    engine: 'codex' | 'agy' | 'pi' | 'codebuddy' | 'dsh' | 'kirocli';
+    disabledTools?: string[];
+    disabledAgents?: string[];
+    permissionMode?: string;
+  }) => {
+    const disabled = new Set((opts.disabledTools ?? []).map((n) => n.replace(/^mcp__cosyee__/, '')));
+    return composeMainPrompt({
+      engine: opts.engine,
+      permissionMode: opts.permissionMode,
+      toolsPolicy: { disable: [...disabled] },
+      toolAllowed: (name) => !disabled.has(name),
+      disabledAgents: opts.disabledAgents ?? [],
       caveman: null,
       peer: '',
-      ...opts,
-    }));
+      evolveEnabled: false,
+    }).text;
+  };
 
   it('禁用 mcp__cosyee__delegate 时不出现委派规则，启用时按可用 Agent 注入分工', () => {
     const off = render({ engine: 'codex', disabledTools: ['mcp__cosyee__delegate'] });

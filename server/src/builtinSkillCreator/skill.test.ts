@@ -3,7 +3,7 @@ import os from 'node:os';
 import { execFileSync } from 'node:child_process';
 import path from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
-import { BUILTIN_MANUAL_SKILLS } from '../claude/manager.js';
+import { BUILTIN_MANUAL_SKILLS } from '../capabilities/skillMode.js';
 import { assetDir, collectFiles } from '../skillAssets.js';
 import {
   BUILTIN_SKILL_CREATOR_FULL_SKILL,
@@ -95,6 +95,15 @@ describe('内置 cosyee:builtin-skill-creator', () => {
     fs.writeFileSync(path.join(base, 'skill.ts'), 'mine');
     expect(run('demo-thing', 'demoThing', '--manual')).toContain('已存在、未覆盖');
     expect(fs.readFileSync(path.join(base, 'skill.ts'), 'utf8')).toBe('mine');
+
+    // --manual 脚手架指向 capabilities/skillMode.ts，不再指向 claude/manager.ts
+    const manualOut = run('manual-thing', 'manualThing', '--manual');
+    expect(manualOut).toContain('server/src/capabilities/skillMode.ts BUILTIN_MANUAL_SKILLS');
+    expect(manualOut).toContain('server/src/capabilities/skillMode.ts BUILTIN_OVERLAP_SKILLS');
+    expect(manualOut).not.toContain('claude/manager.ts');
+    const manualTest = fs.readFileSync(path.join(src, 'manualThing', 'skill.test.ts'), 'utf8');
+    expect(manualTest).toContain("import { BUILTIN_MANUAL_SKILLS } from '../capabilities/skillMode.js';");
+    expect(manualTest).not.toContain('claude/manager.js');
   });
 
   it('scaffold 拒绝非法名字与仓库外目录', () => {

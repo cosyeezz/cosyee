@@ -4,6 +4,7 @@ import { SESSION_SEND_TOOL } from './collab/sessionMsg.js';
 import { CONFIRM_INTENT_TOOL, DELEGATE_AUX_TOOL_NAMES, DELEGATE_TOOL_NAME, DELEGATE_TOOLS, MCP_SERVER, RECORD_DECISION_TOOL, REQUEST_COMPACTION_TOOL } from './delegate/mcp.js';
 import type { DiskSkill } from './skillsDisk.js';
 import { engineToolLoad, type EngineExposure } from './engine/kit/catalog.js';
+import { PREVIEW_MAIN_HOST_TOOLS, selectByRegistry } from './engine/tools/registry.js';
 import type { EngineId } from './engine/types.js';
 import { allocateLargestRemainder, classifyTools, STATIC_DEFERRED_TOOLS, type TranscriptToolState, weightOfTool } from './toolLoad.js';
 import { compareSkills, correctAgentTokens, isCosyeeSkill, resolveContextWindow, skillBase, type ContextMcpServer, type ContextSkill, type ContextUsage, type SkillMode, type ToolLoadEntry, type ToolLoadSource, type ToolTokenEntry } from '@cosyee/shared';
@@ -206,11 +207,22 @@ function buildMcpServers(mcpTools: { name: string; server: string; tokens: numbe
     });
 }
 
-/** Cosyee 自带 MCP 工具的定义原文（描述 + 参数 schema）：就是注册给 CLI 的那份，mcp_status 不带描述时用它 */
-const COSYEE_DEFS = new Map(
-  [...DELEGATE_TOOLS, REQUEST_COMPACTION_TOOL, SESSION_SEND_TOOL, CONFIRM_INTENT_TOOL, RECORD_DECISION_TOOL].map((t) => [t.name, `${t.description}
+const COSYEE_TOOL_DEF_MAP = new Map<string, { name: string; description: string; inputSchema: unknown }>(
+  [...DELEGATE_TOOLS, REQUEST_COMPACTION_TOOL, SESSION_SEND_TOOL, CONFIRM_INTENT_TOOL, RECORD_DECISION_TOOL].map((t) => [t.name, t]),
+);
 
-input_schema: ${JSON.stringify(t.inputSchema, null, 2)}`]),
+/** Cosyee 自带 MCP 工具的定义原文（描述 + 参数 schema）：名单与顺序从宿主工具登记表派生，mcp_status 不带描述时用它 */
+export const COSYEE_DEFS = new Map(
+  selectByRegistry(
+    PREVIEW_MAIN_HOST_TOOLS.map((t) => t.name),
+    COSYEE_TOOL_DEF_MAP,
+    'context.COSYEE_DEFS',
+  ).map((t) => [
+    t.name,
+    `${t.description}
+
+input_schema: ${JSON.stringify(t.inputSchema, null, 2)}`,
+  ]),
 );
 
 function withCosyeeDefs(servers: ContextMcpServer[]): ContextMcpServer[] {

@@ -2,7 +2,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
-import { BUILTIN_MANUAL_SKILLS } from '../claude/manager.js';
+import { BUILTIN_MANUAL_SKILLS } from '../capabilities/skillMode.js';
 import { assetDir, collectFiles } from '../skillAssets.js';
 import {
   ENGINE_ONBOARDING_FULL_SKILL,
