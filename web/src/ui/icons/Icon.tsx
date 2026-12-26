@@ -60,6 +60,8 @@ export type IconName =
   | 'swap-h' | 'md-split' | 'md-preview'
   // 侧栏「跨机协作」组：显示器里一对反向箭头
   | 'collab-pc'
+  // 账号线路：本机、虚拟机（电脑里套一台小电脑）、直连（网口）、没测出地区的节点（服务器）、添加代理节点（服务器加号）
+  | 'host-pc' | 'vm' | 'direct' | 'node-server' | 'node-add'
   // 图片查看器：缩小、左箭头
   | 'minus' | 'chevron-left'
   // 委派任务暂停
@@ -589,6 +591,42 @@ const SIMPLE: Record<string, JSX.Element> = {
     </>
   ),
   // 跨机协作：带底座的显示器，屏内上下两支反向水平箭头
+  // 线路图标：和国旗并排，画成 3:2 横向并带浅填充；按 21px 使用，线宽按比例减细后与其他图标一致
+  'host-pc': (
+    <g strokeWidth="1.05">
+      <rect x="1.2" y="2.9" width="13.6" height="8" rx="1.3" fill="currentColor" fillOpacity=".18" />
+      <path d="M8 10.9v2.2M5.6 13.1h4.8" />
+    </g>
+  ),
+  vm: (
+    <g strokeWidth="1.05">
+      <rect x=".9" y="2.9" width="14.2" height="10.2" rx="1.5" />
+      <rect x="4.6" y="5.1" width="6.8" height="3.9" rx=".7" fill="currentColor" fillOpacity=".18" />
+      <path d="M8 9v1.8M6.3 10.8h3.4" />
+    </g>
+  ),
+  // 网口，参考 Lucide ethernet-port（ISC）
+  direct: (
+    <g strokeWidth="1.05">
+      <path d="M2.3 2.9h11.4a1.4 1.4 0 0 1 1.4 1.4v5a1.2 1.2 0 0 1-1.2 1.2h-1.2v1.3a1.3 1.3 0 0 1-1.3 1.3H4.6a1.3 1.3 0 0 1-1.3-1.3v-1.3H2.1A1.2 1.2 0 0 1 .9 9.3v-5a1.4 1.4 0 0 1 1.4-1.4z" fill="currentColor" fillOpacity=".18" />
+      <path d="M4.7 5.3v1.8M6.9 5.3v1.8M9.1 5.3v1.8M11.3 5.3v1.8" />
+    </g>
+  ),
+  // 服务器、服务器加号，参考 Lucide server / server-plus（ISC）
+  'node-server': (
+    <g strokeWidth="1.05">
+      <rect x=".9" y="2.9" width="14.2" height="4.4" rx="1.2" fill="currentColor" fillOpacity=".18" />
+      <rect x=".9" y="8.7" width="14.2" height="4.4" rx="1.2" fill="currentColor" fillOpacity=".18" />
+      <path d="M3.3 5.1h.01M3.3 10.9h.01M9.6 5.1h3M9.6 10.9h3" />
+    </g>
+  ),
+  'node-add': (
+    <g strokeWidth="1.05">
+      <rect x=".9" y="2.9" width="14.2" height="4.1" rx="1.2" fill="currentColor" fillOpacity=".18" />
+      <path d="M8.8 13.1H2.1a1.2 1.2 0 0 1-1.2-1.2v-1.7A1.2 1.2 0 0 1 2.1 9h6.7" fill="currentColor" fillOpacity=".18" />
+      <path d="M3.3 4.95h.01M3.3 11.05h.01M12.9 9v4.1M10.85 11.05h4.1" />
+    </g>
+  ),
   'collab-pc': (
     <>
       <rect x="1.8" y="2" width="12.4" height="9" rx="1.8" />

@@ -1,0 +1,803 @@
+// 统一登录外框：环境步骤只写一份，方式表单与等待交互全部按 AccountCapabilities 和 LoginFlowView 动态渲染。
+// 登录地址、授权码、密钥只放组件内存，绝不写日志、本地存储或地址栏；提交后立即清空密钥/授权码输入。
+import { useEffect, useMemo, useRef, useState, type CSSProperties, type FormEvent, type ReactNode } from 'react';
+import type {
+  AccountCapabilities,
+  AccountKind,
+  AccountLoginFieldSpec,
+  AccountLoginMethodSpec,
+  AccountLoginPrompt,
+  LoginFlowView,
+  Route,
+  StartLoginInput,
+} from '@cosyee/shared';
+import { copyText } from '../../core/browser';
+import { Icon } from '../icons/Icon';
+import { Button, Dialog, SegmentedControl, Select, TextField, type DialogHandle } from '../kit';
+import { DeviceCodeBlock, DialogError, KEEP_FORM, LoginLead } from '../sidebar/accountDialogParts';
+import { RouteMenu } from './RouteMenu';
+import {
+  isFlowActive,
+  kindTitle,
+  methodsForPlace,
+  parseProgressRatio,
+  placeLabel,
+  routeLabel,
+} from './logic';
+import type { ManageEnvironment, RenderLoginView } from './types';
+
+const COPIED_MS = 1500;
+
+export interface LoginDraft {
+  kind: AccountKind;
+  route: Route;
+  accountId?: string;
+  accountTitle?: string;
+}
+
+function Progress({ value, label }: { value?: number; label: string }) {
+  const pct = value == null ? null : Math.round(Math.max(0, Math.min(1, value)) * 100);
+  return (
+    <div className="cz-mg-progress">
+      <div
+        className={`ui-progress${pct == null ? ' ui-progress--indeterminate' : ''}`}
+        role="progressbar"
+        aria-label={label}
+        aria-valuemin={0}
+        aria-valuemax={100}
+        aria-valuenow={pct ?? undefined}
+      >
+        <div
+          className="ui-progress__bar"
+          style={pct == null ? undefined : ({ '--ui-progress-val': `${pct}%` } as CSSProperties)}
+        />
+      </div>
+      {pct != null && <span>{pct}%</span>}
+    </div>
+  );
+}
+
+/** 登录链接操作块（纯内存持有 url，不外泄到日志或本地存储） */
+function MemoryLoginLink({ url }: { url: string }) {
+  const [copied, setCopied] = useState(false);
+  const timerRef = useRef<number | undefined>(undefined);
+  useEffect(() => () => window.clearTimeout(timerRef.current), []);
+
+  const onCopy = async () => {
+    if (!(await copyText(url))) return;
+    setCopied(true);
+    window.clearTimeout(timerRef.current);
+    timerRef.current = window.setTimeout(() => setCopied(false), COPIED_MS);
+  };
+
+  return (
+    <div className="cz-mg-step">
+      <div className="cz-mg-step__head">登录链接</div>
+      <div className="cz-mg-link__btns">
+        <Button asChild size="sm" variant="primary">
+          <a href={url} target="_blank" rel="noreferrer noopener">
+            <Icon name="open-external" size={14} />
+            <span>打开登录页</span>
+          </a>
+        </Button>
+        <Button size="sm" onClick={() => void onCopy()}>
+          <Icon name={copied ? 'check' : 'copy'} size={14} />
+          <span>{copied ? '已复制' : '复制链接'}</span>
+        </Button>
+      </div>
+      <div className="cz-mg-link__url" title="登录地址仅保存在本次窗口内存中">
+        {url}
+      </div>
+    </div>
+  );
+}
+
+/** 授权码输入块 */
+function AuthCodeForm({
+  busy,
+  error,
+  onSubmit,
+}: {
+  busy: boolean;
+  error: string | null;
+  onSubmit: (code: string) => Promise<void>;
+}) {
+  const [code, setCode] = useState('');
+  const inputRef = useRef<HTMLInputElement>(null);
+
+  useEffect(() => {
+    if (error && !busy) inputRef.current?.select();
+  }, [error, busy]);
+
+  const handleSubmit = (e: FormEvent) => {
+    e.preventDefault();
+    const trimmed = code.trim();
+    if (!trimmed || busy) return;
+    setCode('');
+    void onSubmit(trimmed);
+  };
+
+  return (
+    <form className="cz-mg-form" onSubmit={handleSubmit}>
+      <label className={`ui-field${error ? ' is-invalid' : ''}`}>
+        <span className="ui-field__label">授权码或回调网址</span>
+        <span className="cz-adlg__row">
+          <TextField
+            ref={inputRef}
+            data-autofocus
+            value={code}
+            onChange={(e) => setCode(e.target.value)}
+            invalid={!!error}
+            disabled={busy}
+            placeholder="粘贴登录页给出的授权码"
+            autoComplete="off"
+            spellCheck={false}
+          />
+          <Button type="submit" variant="primary" loading={busy} disabled={busy || !code.trim()}>
+            提交
+          </Button>
+        </span>
+      </label>
+    </form>
+  );
+}
+
+/** 服务端下发的待答问题（选项按钮组 / 文本 / 密钥 / 授权码） */
+function PromptBlock({
+  prompt,
+  busy,
+  onAnswer,
+}: {
+  prompt: AccountLoginPrompt;
+  busy: boolean;
+  onAnswer: (promptId: string, value: string) => Promise<void>;
+}) {
+  const [value, setValue] = useState('');
+  const inputRef = useRef<HTMLInputElement>(null);
+
+  useEffect(() => {
+    setValue('');
+    if (prompt.kind !== 'select') inputRef.current?.focus();
+  }, [prompt.id, prompt.kind]);
+
+  if (prompt.kind === 'select') {
+    return (
+      <div className="cz-mg-step">
+        <div className="cz-mg-step__head">{prompt.message}</div>
+        <div className="cz-adlg__choices" role="group" aria-label={prompt.message}>
+          {(prompt.options ?? []).map((opt) => (
+            <button
+              key={opt.id}
+              type="button"
+              className="cz-adlg__choice"
+              disabled={busy}
+              onClick={() => void onAnswer(prompt.id, opt.id)}
+            >
+              <span className="cz-adlg__choice-label">{opt.label}</span>
+              {opt.description && <span className="cz-adlg__choice-desc">{opt.description}</span>}
+            </button>
+          ))}
+        </div>
+      </div>
+    );
+  }
+
+  const handleSubmit = (e: FormEvent) => {
+    e.preventDefault();
+    if (busy) return;
+    if (prompt.kind === 'code' && !value.trim()) return;
+    const answer = value;
+    setValue('');
+    void onAnswer(prompt.id, answer);
+  };
+
+  return (
+    <form className="cz-mg-step cz-mg-form" onSubmit={handleSubmit}>
+      <label className="ui-field">
+        <span className="ui-field__label">{prompt.message}</span>
+        <span className="cz-adlg__row">
+          <TextField
+            ref={inputRef}
+            type={prompt.kind === 'secret' ? 'password' : 'text'}
+            value={value}
+            disabled={busy}
+            placeholder={prompt.placeholder ?? (prompt.kind === 'code' ? '粘贴授权码或回调网址' : '')}
+            autoComplete="off"
+            spellCheck={false}
+            onChange={(e) => setValue(e.target.value)}
+          />
+          <Button
+            type="submit"
+            variant="primary"
+            loading={busy}
+            disabled={busy || (prompt.kind === 'code' && !value.trim())}
+          >
+            提交
+          </Button>
+        </span>
+      </label>
+    </form>
+  );
+}
+
+/** 单个动态字段控件（全部由 AccountLoginFieldSpec 驱动） */
+function DynamicField({
+  spec,
+  value,
+  busy,
+  autoFocus,
+  onChange,
+}: {
+  spec: AccountLoginFieldSpec;
+  value: string;
+  busy: boolean;
+  autoFocus: boolean;
+  onChange: (next: string) => void;
+}) {
+  const label = spec.required ? spec.label : `${spec.label}（可选）`;
+
+  if (spec.type === 'select' && spec.options && spec.options.length > 0) {
+    const items = spec.options.map((opt) => ({ value: opt, label: opt }));
+    const current = value || spec.options[0]!;
+    return (
+      <div className="ui-field">
+        <span className="ui-field__label">{label}</span>
+        {items.length <= 3 ? (
+          <SegmentedControl
+            aria-label={spec.label}
+            size="sm"
+            items={items}
+            value={current}
+            onChange={onChange}
+          />
+        ) : (
+          <Select
+            aria-label={spec.label}
+            size="sm"
+            value={current}
+            options={items}
+            onValueChange={onChange}
+          />
+        )}
+      </div>
+    );
+  }
+
+  return (
+    <label className="ui-field">
+      <span className="ui-field__label">{label}</span>
+      <TextField
+        data-autofocus={autoFocus || undefined}
+        type={spec.type === 'secret' ? 'password' : spec.type === 'url' ? 'url' : 'text'}
+        required={spec.required}
+        disabled={busy}
+        value={value}
+        placeholder={spec.placeholder ?? (spec.type === 'url' ? 'https://' : '')}
+        autoComplete="off"
+        spellCheck={false}
+        onChange={(e) => onChange(e.target.value)}
+      />
+    </label>
+  );
+}
+
+/** 将动态表单值拼装为 StartLoginInput（敏感字段由调用方在提交后立刻清空） */
+function buildStartInput(
+  draft: LoginDraft,
+  method: AccountLoginMethodSpec,
+  values: Record<string, string>,
+): StartLoginInput {
+  const input: StartLoginInput = {
+    kind: draft.kind,
+    route: draft.route,
+    method: method.id,
+    ...(draft.accountId ? { accountId: draft.accountId } : {}),
+  };
+  const extra: Record<string, unknown> = {};
+  for (const field of method.fields) {
+    const raw = (values[field.name] ?? '').trim();
+    if (!raw) continue;
+    if (field.name === 'label') input.label = raw;
+    else if (field.name === 'apiKey') input.apiKey = raw;
+    else if (field.name === 'baseUrl') input.baseUrl = raw;
+    else if (field.name === 'provider') input.provider = raw;
+    else extra[field.name] = raw;
+  }
+  if (Object.keys(extra).length > 0) input.extra = extra;
+  return input;
+}
+
+/** 启动前配置弹窗：选择登录方式 + 填写服务端声明的 fields */
+function DraftLoginDialog({
+  draft,
+  capabilities,
+  env,
+  busy,
+  error,
+  onStart,
+  onClose,
+}: {
+  draft: LoginDraft;
+  capabilities?: AccountCapabilities;
+  env: ManageEnvironment;
+  busy: boolean;
+  error: string | null;
+  onStart: (input: StartLoginInput) => Promise<void>;
+  onClose: () => void;
+}) {
+  const methods = useMemo(
+    () => methodsForPlace(capabilities, draft.route.place),
+    [capabilities, draft.route.place],
+  );
+  const [methodId, setMethodId] = useState<string>(() => methods[0]?.id ?? '');
+  const [values, setValues] = useState<Record<string, string>>({});
+  const formId = `cz-mg-draft-${draft.kind}`;
+
+  const currentMethod = methods.find((m) => m.id === methodId) ?? methods[0];
+
+  // 切换方式时补全 select 默认值
+  useEffect(() => {
+    if (!currentMethod) return;
+    if (currentMethod.id !== methodId) setMethodId(currentMethod.id);
+    setValues((prev) => {
+      const next = { ...prev };
+      let changed = false;
+      for (const f of currentMethod.fields) {
+        if (f.type === 'select' && f.options?.length && !next[f.name]) {
+          next[f.name] = f.options[0]!;
+          changed = true;
+        }
+      }
+      return changed ? next : prev;
+    });
+  }, [currentMethod, methodId]);
+
+  const dirty = Object.entries(values).some(([k, v]) => {
+    const spec = currentMethod?.fields.find((f) => f.name === k);
+    if (spec?.type === 'select' && spec.options?.[0] === v) return false;
+    return v.trim() !== '';
+  });
+
+  const canSubmit = !busy
+    && !!currentMethod
+    && currentMethod.fields.every((f) => !f.required || (values[f.name] ?? '').trim() !== '');
+
+  const handleSubmit = (e: FormEvent) => {
+    e.preventDefault();
+    if (!currentMethod || !canSubmit) return;
+    const payload = buildStartInput(draft, currentMethod, values);
+    // 提交后立即清空所有 secret 字段，避免密钥留在组件内存
+    setValues((prev) => {
+      const next = { ...prev };
+      for (const f of currentMethod.fields) {
+        if (f.type === 'secret') next[f.name] = '';
+      }
+      return next;
+    });
+    void onStart(payload);
+  };
+
+  const title = draft.accountTitle
+    ? `重新登录 ${draft.accountTitle}`
+    : `添加 ${kindTitle(draft.kind)} 账号`;
+
+  return (
+    <Dialog
+      title={title}
+      size="lg"
+      dismiss="form"
+      guard={dirty ? KEEP_FORM : null}
+      busy={busy}
+      onClose={onClose}
+      className="cz-mg-login"
+      footer={(d: DialogHandle) => (
+        <>
+          <Button disabled={busy} onClick={d.close}>取消</Button>
+          <Button
+            type="submit"
+            form={formId}
+            variant="primary"
+            loading={busy}
+            disabled={!canSubmit}
+          >
+            {currentMethod?.needsApiKey ? '验证并添加' : '开始登录'}
+          </Button>
+        </>
+      )}
+    >
+      <p className="cz-mg-login__route">{routeLabel(draft.route, env.nodes)}</p>
+      {!currentMethod ? (
+        <DialogError>
+          {capabilities?.places.includes(draft.route.place)
+            ? '当前运行位置没有可用的登录方式。'
+            : (capabilities?.vmUnavailableReason ?? '此类账号暂时不支持在该位置登录。')}
+        </DialogError>
+      ) : (
+        <form id={formId} className="cz-mg-form" onSubmit={handleSubmit}>
+          {methods.length > 1 && (
+            <div className="ui-field">
+              <span className="ui-field__label">登录方式</span>
+              <div className="cz-mg-methods" role="radiogroup" aria-label="登录方式">
+                {methods.map((m) => {
+                  const selected = m.id === currentMethod.id;
+                  return (
+                    <button
+                      key={m.id}
+                      type="button"
+                      role="radio"
+                      aria-checked={selected}
+                      className={`cz-mg-method${selected ? ' is-on' : ''}`}
+                      disabled={busy}
+                      onClick={() => setMethodId(m.id)}
+                    >
+                      <span>{m.label}</span>
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+          )}
+          {currentMethod.fields
+            .filter((f) => !(draft.accountId && f.name === 'label'))
+            .map((spec, idx) => (
+              <DynamicField
+                key={`${currentMethod.id}-${spec.name}`}
+                spec={spec}
+                value={values[spec.name] ?? ''}
+                busy={busy}
+                autoFocus={idx === 0}
+                onChange={(next) => setValues((prev) => ({ ...prev, [spec.name]: next }))}
+              />
+            ))}
+          {error && <DialogError>{error}</DialogError>}
+        </form>
+      )}
+    </Dialog>
+  );
+}
+
+export interface LoginDialogProps {
+  /** 进行中的流程视图（与 draft 二选一） */
+  flow?: LoginFlowView | null;
+  /** 尚未开始的表单草稿 */
+  draft?: LoginDraft | null;
+  capabilities?: AccountCapabilities;
+  env: ManageEnvironment;
+  /** 原账号标题（重登或换位置时用于标题显示） */
+  accountTitle?: string;
+  busy: boolean;
+  error: string | null;
+  pollError?: string | null;
+  /** 可选外部登录画面（如内置浏览器画面流） */
+  loginView?: RenderLoginView;
+  onStart: (input: StartLoginInput) => Promise<void>;
+  onConfirmInstallVm: (flowId: string) => Promise<void>;
+  onSubmitCode: (flowId: string, code: string) => Promise<void>;
+  onSubmitAnswer: (flowId: string, promptId: string, value: string) => Promise<void>;
+  onRetry: (flowId: string) => Promise<void>;
+  onUpdateRoute: (flowId: string, route: Route) => Promise<void>;
+  onResolveDuplicate: (flowId: string, decision: 'use-new' | 'discard') => Promise<void>;
+  /** 关窗不结束进行中流程 */
+  onHide: () => void;
+  /** 主动取消/放弃流程 */
+  onCancel: (flowId: string) => Promise<void>;
+  /** 节点不通时去代理节点页添加，回来继续这次登录 */
+  onAddNode: () => void;
+}
+
+export function LoginDialog(props: LoginDialogProps) {
+  const {
+    flow,
+    draft,
+    capabilities,
+    env,
+    accountTitle,
+    busy,
+    error,
+    pollError,
+    loginView,
+    onStart,
+    onConfirmInstallVm,
+    onSubmitCode,
+    onSubmitAnswer,
+    onRetry,
+    onUpdateRoute,
+    onResolveDuplicate,
+    onHide,
+    onCancel,
+    onAddNode,
+  } = props;
+
+  if (!flow && draft) {
+    return (
+      <DraftLoginDialog
+        draft={draft}
+        capabilities={capabilities}
+        env={env}
+        busy={busy}
+        error={error}
+        onStart={onStart}
+        onClose={onHide}
+      />
+    );
+  }
+
+  if (!flow) return null;
+
+  const host = env.hostName || '运行 Cosyee 的电脑';
+  const progressRatio = parseProgressRatio(flow.waiting?.progress);
+  const active = isFlowActive(flow.status);
+
+  const title = flow.mode === 'relogin'
+    ? `重新登录 ${accountTitle ?? kindTitle(flow.kind)}`
+    : flow.mode === 'relocate'
+      ? `迁移 ${accountTitle ?? kindTitle(flow.kind)}`
+      : `登录 ${kindTitle(flow.kind)}`;
+
+  let body: ReactNode;
+  let foot: ((d: DialogHandle) => ReactNode) | undefined;
+
+  switch (flow.status) {
+    case 'need-vm':
+      body = (
+        <p className="cz-adlg__text">
+          第一次在虚拟机里登录，要先装一个专用的 Linux 虚拟机。
+          {env.vm.needs === 'wsl' ? `${host} 上会弹出管理员确认，请点“是”；装完可能需要重启电脑。` : ''}
+        </p>
+      );
+      foot = () => (
+        <>
+          <Button disabled={busy} onClick={() => void onCancel(flow.flowId)}>取消</Button>
+          <Button
+            variant="primary"
+            data-autofocus
+            loading={busy}
+            onClick={() => void onConfirmInstallVm(flow.flowId)}
+          >
+            安装并继续登录
+          </Button>
+        </>
+      );
+      break;
+
+    case 'installing':
+      body = (
+        <>
+          <LoginLead>{flow.waiting?.progress ?? '正在安装虚拟机'}</LoginLead>
+          <Progress value={progressRatio} label="安装进度" />
+          <p className="cz-adlg__note">装好后回到这里继续登录，关掉窗口不影响安装。</p>
+        </>
+      );
+      foot = (d) => (
+        <>
+          <Button variant="ghost" disabled={busy} onClick={() => void onCancel(flow.flowId)}>取消登录</Button>
+          <Button data-autofocus onClick={d.close}>在后台继续</Button>
+        </>
+      );
+      break;
+
+    case 'install-failed':
+      body = <DialogError>{flow.error ?? '虚拟机没有装好'}</DialogError>;
+      foot = (d) => (
+        <>
+          <Button variant="ghost" disabled={busy} onClick={() => void onCancel(flow.flowId)}>放弃</Button>
+          <Button onClick={d.close}>稍后再试</Button>
+          <Button variant="primary" data-autofocus loading={busy} onClick={() => void onRetry(flow.flowId)}>
+            重新安装
+          </Button>
+        </>
+      );
+      break;
+
+    case 'restart':
+      body = (
+        <p className="cz-adlg__text">
+          请重启 {host}（选“重启”，不要选“关机”），Cosyee 不会自动重启电脑。重启后在账号页点「继续登录」。
+        </p>
+      );
+      foot = (d) => (
+        <>
+          <Button variant="ghost" disabled={busy} onClick={() => void onCancel(flow.flowId)}>放弃</Button>
+          <Button onClick={d.close}>稍后重启</Button>
+          <Button variant="primary" data-autofocus loading={busy} onClick={() => void onRetry(flow.flowId)}>
+            我已重启
+          </Button>
+        </>
+      );
+      break;
+
+    case 'preparing':
+      body = (
+        <>
+          <LoginLead>{flow.waiting?.progress ?? '正在准备登录环境'}</LoginLead>
+          <Progress value={progressRatio} label="准备进度" />
+          <p className="cz-adlg__note">关掉窗口不会中断准备，随时可以在账号页点「继续登录」。</p>
+        </>
+      );
+      foot = (d) => (
+        <>
+          <Button variant="ghost" disabled={busy} onClick={() => void onCancel(flow.flowId)}>取消登录</Button>
+          <Button onClick={d.close}>在后台继续</Button>
+        </>
+      );
+      break;
+
+    case 'node-down':
+      body = (
+        <>
+          <DialogError>{flow.error ?? '节点连不上'}</DialogError>
+          <p className="cz-adlg__note">你可以重试当前节点、换一个节点，或改用直连（出口与本机相同，绝不会自动切换）。</p>
+        </>
+      );
+      foot = () => (
+        <>
+          <Button
+            disabled={busy}
+            onClick={() => void onUpdateRoute(flow.flowId, { place: 'vm', via: 'direct' })}
+          >
+            改用直连
+          </Button>
+          <RouteMenu
+            capabilities={capabilities}
+            nodes={env.nodes}
+            label="换节点"
+            current={flow.route}
+            nodesOnly
+            onPick={(r) => void onUpdateRoute(flow.flowId, r)}
+            onAddNode={onAddNode}
+          >
+            <Button disabled={busy}>
+              换节点
+              <Icon name="chevron-down" size={12} />
+            </Button>
+          </RouteMenu>
+          <Button
+            variant="primary"
+            data-autofocus
+            loading={busy}
+            onClick={() => void onRetry(flow.flowId)}
+          >
+            重试
+          </Button>
+        </>
+      );
+      break;
+
+    case 'waiting': {
+      const w = flow.waiting;
+      const customView = loginView ? loginView(flow) : null;
+      const needCode = Boolean(w?.needsAuthCode || capabilities?.needsAuthCode);
+      body = (
+        <div className="cz-mg-steps">
+          <LoginLead>{w?.progress ?? '请按下方提示完成登录'}</LoginLead>
+          {customView && <div className="cz-mg-login__view">{customView}</div>}
+          {w?.userCode && <DeviceCodeBlock code={w.userCode} />}
+          {w?.url && <MemoryLoginLink url={w.url} />}
+          {w?.prompt && (
+            <PromptBlock
+              prompt={w.prompt}
+              busy={busy}
+              onAnswer={(pid, val) => onSubmitAnswer(flow.flowId, pid, val)}
+            />
+          )}
+          {needCode && (
+            <AuthCodeForm
+              busy={busy}
+              error={error}
+              onSubmit={(code) => onSubmitCode(flow.flowId, code)}
+            />
+          )}
+          <p className="cz-adlg__note">关闭此窗口不会中断登录，可在账号页随时接回。</p>
+        </div>
+      );
+      foot = (d) => (
+        <>
+          <Button variant="ghost" disabled={busy} onClick={() => void onCancel(flow.flowId)}>
+            取消登录
+          </Button>
+          <Button onClick={d.close}>在后台继续</Button>
+        </>
+      );
+      break;
+    }
+
+    case 'duplicate': {
+      const dup = flow.duplicate;
+      body = (
+        <div className="cz-mg-dup" role="status">
+          <p className="cz-adlg__text">
+            {dup?.message ?? '另一处已经有同一个账号了。'}
+          </p>
+          {dup?.emailHint && (
+            <p className="cz-mg-dup__hint">
+              已存在账号：{dup.emailHint}（{placeLabel(dup.existingPlace)}）
+            </p>
+          )}
+          <p className="cz-adlg__note">
+            选「改用这一处」会把默认账号、分组、标签和停用状态一并转过来，原来的登录文件保留不动。
+          </p>
+        </div>
+      );
+      foot = () => (
+        <>
+          <Button
+            disabled={busy}
+            onClick={() => void onResolveDuplicate(flow.flowId, 'discard')}
+          >
+            放弃这次登录
+          </Button>
+          <Button
+            variant="primary"
+            data-autofocus
+            loading={busy}
+            onClick={() => void onResolveDuplicate(flow.flowId, 'use-new')}
+          >
+            改用这一处
+          </Button>
+        </>
+      );
+      break;
+    }
+
+    case 'done':
+      body = (
+        <div className="cz-mg-done" role="status">
+          <Icon name="check" size={20} />
+          <b>{accountTitle ?? kindTitle(flow.kind)}</b>
+          <span>
+            {flow.mode === 'relogin'
+              ? '已重新登录'
+              : flow.mode === 'relocate'
+                ? '已迁移到新位置'
+                : '已添加到账号列表'}
+          </span>
+          {flow.warning && (
+            <div className="cz-mg-warning" role="note">
+              <Icon name="alert" size={14} />
+              <span>{flow.warning}</span>
+            </div>
+          )}
+        </div>
+      );
+      foot = (d) => (
+        <Button variant="primary" data-autofocus onClick={d.close}>
+          完成
+        </Button>
+      );
+      break;
+
+    case 'failed':
+      body = <DialogError>{flow.error ?? '登录失败，请稍后重试'}</DialogError>;
+      foot = (d) => (
+        <>
+          <Button onClick={d.close}>关闭</Button>
+          <Button
+            variant="primary"
+            data-autofocus
+            loading={busy}
+            onClick={() => void onRetry(flow.flowId)}
+          >
+            重试
+          </Button>
+        </>
+      );
+      break;
+  }
+
+  return (
+    <Dialog
+      title={title}
+      size="lg"
+      dismiss={active ? 'form' : 'outside'}
+      busy={busy}
+      onClose={onHide}
+      footer={foot}
+      className="cz-mg-login"
+    >
+      <p className="cz-mg-login__route">{routeLabel(flow.route, env.nodes)}</p>
+      {body}
+      {error && <DialogError>{error}</DialogError>}
+      {pollError && <DialogError role="status">读取登录进度失败，正在重试：{pollError}</DialogError>}
+    </Dialog>
+  );
+}
