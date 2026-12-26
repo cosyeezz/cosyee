@@ -376,7 +376,7 @@ export function settingsFixture(engine: EngineName, initialCfg: SessionConfig) {
       Object.defineProperty(createAgy(o), 'cli', { value: { command: process.execPath, args: [agy.js] } }));
   }
   if (engine === 'pi' || engine === 'agy') {
-    vi.spyOn(assemble, 'createLocalDualRuntime').mockImplementation(o => {
+    vi.spyOn(assemble, 'createLocalDualRuntime').mockImplementation((o, main) => {
       const accDir = o.codexAccounts.accountFor('a')!.dir!;
       return createDual({
         ...o,
@@ -389,7 +389,7 @@ export function settingsFixture(engine: EngineName, initialCfg: SessionConfig) {
             install: async () => ({ kind: 'npm', package: 'fake', version: '0.55.0', bin: 'fake' }),
           }),
         } : { agy: { accounts: o.codexAccounts as never } }),
-      });
+      }, main);
     });
   }
 

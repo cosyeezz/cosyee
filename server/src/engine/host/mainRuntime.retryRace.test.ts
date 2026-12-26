@@ -450,7 +450,10 @@ it('串行入口前驱动已接收普通投递但未开轮，重试不能进入�
   await h.poll();
   expect(h.session.busy).toBe(true);
   expect(prompt).toHaveBeenCalledOnce();
-  expect(h.session.state().queue).toEqual([]);
+  const queue = h.session.state().queue;
+  expect(queue.map(item => item.messageId)).toEqual(['user']);
+  expect(queue[0]!.source).not.toBe('system');
+  expect(h.registry.mailbox.queue('s')).toEqual([]);
   expect(h.registry.store.pending('s').map(item => item.messageId)).toEqual(['user']);
   expect(h.stops.get('s')).toEqual(waiting);
 });
