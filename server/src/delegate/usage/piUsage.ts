@@ -8,7 +8,7 @@
 // - model 取消息里的 model（不带提供方前缀，价格表按它匹配）；窗口取 get_state 报的 contextWindow，没有时按 contextWindowOf(model) 推算。
 // - tools 归属：这条助手消息里发起的工具调用（content 里的 toolCall.id，与 tool_execution_* 的 toolCallId 一致）。
 // - id 规则：`pi:${sessionId}:${responseId || runKey:seq}`，同一会话跨续聊唯一。
-import { type CachePoint, contextWindowOf } from '@cosyee/shared';
+import { type CachePoint, resolveContextWindow } from '@cosyee/shared';
 import type { UsageAdapter } from './index.js';
 
 type Obj = Record<string, unknown>;
@@ -45,7 +45,7 @@ export class PiUsageAdapter implements UsageAdapter {
   }
 
   window(): number | null {
-    return this.ctxWindow ?? contextWindowOf(this.model ?? undefined);
+    return resolveContextWindow({ measured: this.ctxWindow, model: this.model }).tokens;
   }
 
   /** 指定用量点的推理 token（已含在 output 中） */

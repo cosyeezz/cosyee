@@ -369,6 +369,22 @@ export class Session implements EngineSession {
     this.contextResetAt = asOf;
   }
 
+  /** 冷会话（无运行中驱动）改模型后清掉旧模型的窗口、百分比与压缩线并落盘 */
+  clearModelContext() {
+    const old = this.current.context ?? this.record.lastContext;
+    if (!old || (old.windowTokens === null && old.percent === null && old.compactAt === undefined)) return;
+    const asOf = Date.now();
+    this.stream.publish('context', {
+      usedTokens: old.usedTokens,
+      windowTokens: null,
+      percent: null,
+      estimated: old.estimated,
+      asOf,
+    });
+    this.contextResetAt = asOf;
+    this.saveContext();
+  }
+
   /** 压缩已完成：引擎报过新用量就保存，否则作废压缩前的值。before 为 undefined 表示没收到开始事件 */
   private settleCompaction(before: number | null | undefined, after: number | null | undefined) {
     const used = this.current.context?.usedTokens;
@@ -1294,12 +1310,17 @@ export class Session implements EngineSession {
           return;
         }
         break;
-      case 'context':
+      case 'context': {
         this.contextResetAt = undefined;
+        const prevSaved = this.record.lastContext;
         this.stream.publish('context', event.data, ts);
-        // 回合内等结束时一起保存；空闲时报来的空值不代表用量变了。
-        if (!this.current.turn && event.data.usedTokens !== null) this.saveContext();
+        // 回合内等结束时一起保存；空闲时报来的空值若未改变窗口/压缩线，不覆盖已保存用量。
+        const windowChanged = !!prevSaved && (
+          event.data.windowTokens !== prevSaved.windowTokens || event.data.compactAt !== prevSaved.compactAt
+        );
+        if (!this.current.turn && (event.data.usedTokens !== null || windowChanged)) this.saveContext();
         return;
+      }
       case 'steer.consumed': {
         const pending = this.steering.get(event.data.messageId);
         if (pending && this.current.turn?.turnId === pending.turnId && this.current.queue.includes(pending.item)) {
@@ -2237,7 +2258,9 @@ export class Session implements EngineSession {
     if (id && this.persistent && this.current.turn?.turnId !== id) this.store.finishInflight(this.sessionId, id);
   }
 
-  interrupt(o?: { turnId?: string }, accepted = cancelRequest?.()): Promise<boolean> {
+  interrupt(o?: { turnId?: string }, accepted?: ReturnType<NonNullable<typeof cancelRequest>>): Promise<boolean> {
+    const turnId = o?.turnId ?? this.prompting?.delivery.turnId ?? this.current.turn?.turnId ?? this.pending?.turnId;
+    const accept = accepted ?? cancelRequest?.(turnId ? { turnId } : undefined);
     const control = this.prompting;
     if (control) {
       const target = control.delivery.turnId;
@@ -2247,11 +2270,11 @@ export class Session implements EngineSession {
         this.check();
         this.checkWritable();
         if (this.live !== control.live || this.current.turn?.turnId !== target) return false;
-        if (control.settled) return this.interrupt({ turnId: target }, accepted);
+        if (control.settled) return this.interrupt({ turnId: target }, accept);
         if (this.prompting !== control) return false;
         this.interruptedTurn = target;
         try { await control.live.interrupt(); } catch (error) { throw asFault(error); }
-        accepted?.(this, target);
+        accept?.(this, target);
         return true;
       });
     }
@@ -2261,7 +2284,7 @@ export class Session implements EngineSession {
       if (!id || !this.live || id !== requested) return false;
       this.interruptedTurn = id;
       await this.live.interrupt();
-      accepted?.(this, id);
+      accept?.(this, id);
       return true;
     });
   }

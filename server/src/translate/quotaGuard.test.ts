@@ -25,7 +25,7 @@ async function invoke(caller: Caller, factory: TranslateRunnerFactory, quota?: T
       } finally { engine.dispose(); }
     }
     case '辅助文本':
-      return (await runAuxiliaryText(deps, { route, systemPrompt: 'test', userMessage: 'hi' })).text;
+      return (await runAuxiliaryText(deps, { route, systemPrompt: 'test', userMessage: 'hi', onUsage: () => {} })).text;
     case '邮件': {
       const cache = new MailCache(':memory:');
       try { return await new MailAi({ ...deps, cache }).runText('test', 'hi', route); }

@@ -9,7 +9,7 @@
 // - model 取当前 turn 的模型；窗口优先用 modelContextWindow，未收到前按 contextWindowOf(model) 推算。
 // - tools 归属：上一个用量点之后到本次用量点之间发出的工具调用 id（ACP tool_call 的 toolCallId，由 jobs.ts 换算成前端 id）。
 // - id 规则：`codex:${threadId}:${turnId || runKey}:${seq}`，同一次任务内跨 turn / delegate_send 续跑全局唯一。
-import { type CachePoint, contextWindowOf } from '@cosyee/shared';
+import { type CachePoint, resolveContextWindow } from '@cosyee/shared';
 import { N, parseTokenUsage, parseTurn, threadIdOf, turnIdOf } from '../codexProtocol.js';
 import type { UsageAdapter } from './index.js';
 
@@ -56,7 +56,7 @@ export class CodexUsageAdapter implements UsageAdapter {
   }
 
   window(): number | null {
-    return this.ctxWindow ?? contextWindowOf(this.model ?? undefined);
+    return resolveContextWindow({ measured: this.ctxWindow, model: this.model }).tokens;
   }
 
   /** 指定用量点对应的推理 token 数（已含在 output 中，账本展示用） */

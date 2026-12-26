@@ -7,6 +7,7 @@
  * - 数值缺失写 null，不写 0；估算值要标明。
  */
 import type { AskQuestion, ContextUsage, PermissionMode, RunStatus, SkillMode } from '../protocol.ts';
+import type { ContextWindowSource } from '../usage.ts';
 import type { SetupNeed } from './setup.ts';
 
 export const ENGINE_CONTRACT_VERSION = 1;
@@ -475,6 +476,8 @@ export interface EngineContextUsage {
   compactAt?: number | null;
   /** 引擎能给出明细时附上现有上下文面板的数据 */
   detail?: ContextUsage;
+  /** 窗口大小来源；仅按模型名推断时不触发宿主自动压缩和提醒 */
+  windowSource?: ContextWindowSource;
 }
 
 /** 实际生效值 */

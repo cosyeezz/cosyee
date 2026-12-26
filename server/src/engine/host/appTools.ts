@@ -400,7 +400,7 @@ export function createAppTools(options: AppToolOptions = {}) {
     if (entry.engine === 'claude') {
       if (!entry.tools || !entry.enabled?.has(call.name)) throw fault('UNSUPPORTED', '工具未启用');
       return entry.tools.invoke<CosyeeToolResult>({
-        id: canonicalCosyeeToolName(call.name), toolUseId: call.toolUseId, signal: o?.signal, subagent: call.subagent,
+        id: canonicalCosyeeToolName(call.name), toolUseId: call.toolUseId, turnId: call.turnId, signal: o?.signal, subagent: call.subagent,
       }, signal => execute(entry, call, signal));
     }
     const signal = o?.signal ? AbortSignal.any([entry.stop.signal, o.signal]) : entry.stop.signal;
