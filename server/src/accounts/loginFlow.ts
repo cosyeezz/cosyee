@@ -225,6 +225,57 @@ export type ReplaceCheckResult =
   | { status: 'busy'; reason: string }
   | { status: 'changed'; reason: string };
 
+/**
+ * 统一的账号绑定/迁移占用助手（setRoute、使用已有账号、恢复旧登录、resolveDuplicate、finalizeCommit 共用）：
+ * 一次原子获取全部涉及账号的占用，取不全则一个不占并立即可重试拒绝，不排队、不死锁。
+ */
+export class AccountLockPool {
+  private readonly held = new Map<string, string>();
+
+  private static keyOf(key: AccountKey): string {
+    return `${key.family}:${key.id}`;
+  }
+
+  isLocked(key: AccountKey, excludeOwnerId?: string): boolean {
+    const owner = this.held.get(AccountLockPool.keyOf(key));
+    return owner !== undefined && owner !== excludeOwnerId;
+  }
+
+  tryAcquire(ownerId: string, keys: readonly AccountKey[]): boolean {
+    const unique = new Set<string>();
+    for (const key of keys) {
+      const k = AccountLockPool.keyOf(key);
+      const owner = this.held.get(k);
+      if (owner !== undefined && owner !== ownerId) {
+        return false;
+      }
+      unique.add(k);
+    }
+    for (const k of unique) {
+      this.held.set(k, ownerId);
+    }
+    return true;
+  }
+
+  acquireOrThrow(ownerId: string, keys: readonly AccountKey[], message?: string): void {
+    if (!this.tryAcquire(ownerId, keys)) {
+      throw fault('CONFLICT', message ?? '相关账号正在换位置或切换网络出口，请稍后重试', { retryable: true });
+    }
+  }
+
+  release(ownerId: string): void {
+    for (const [k, owner] of this.held) {
+      if (owner === ownerId) {
+        this.held.delete(k);
+      }
+    }
+  }
+
+  activeCount(): number {
+    return this.held.size;
+  }
+}
+
 export interface ReplaceCheckTarget {
   key: AccountKey;
   expectedPlace: AccountPlace;
@@ -232,6 +283,7 @@ export interface ReplaceCheckTarget {
   allowUnsetIdentity?: boolean;
   expectedKind: AccountKind;
   excludeFlowId?: string;
+  excludeLockOwner?: string;
 }
 
 export interface LoginFlowManagerDeps {
@@ -254,6 +306,8 @@ export interface LoginFlowManagerDeps {
   ) => DuplicateMatch | null;
   /** 统一核对待替换账号（存在/位置/身份/占用），区分 busy 与 changed */
   checkReplace: (target: ReplaceCheckTarget) => ReplaceCheckResult;
+  /** 统一的账号绑定/迁移占用助手 */
+  accountLocks: AccountLockPool;
   /** 提交新账号（可选在同一事务替换多个旧账号）；原账号排第一，可返回实际写入的账号 ID */
   commitOutcome: (params: {
     kind: AccountKind;
@@ -1036,9 +1090,11 @@ export class LoginFlowManager {
     return targets;
   }
 
-  private checkReplaceTargets(targets: readonly ReplaceCheckTarget[]): ReplaceCheckResult {
+  private checkReplaceTargets(targets: readonly ReplaceCheckTarget[], excludeLockOwner?: string): ReplaceCheckResult {
     for (const target of targets) {
-      const res = this.deps.checkReplace(target);
+      const res = this.deps.checkReplace(
+        excludeLockOwner ? { ...target, excludeLockOwner } : target,
+      );
       if (res.status !== 'ok') return res;
     }
     return { status: 'ok' };
@@ -1054,11 +1110,20 @@ export class LoginFlowManager {
       return Promise.reject(fault('CONFLICT', '登录流程已取消或结束，拒绝提交'));
     }
 
+    const requestedId = flow.mode === 'relogin' ? flow.targetAccountId! : flow.stagedAccountId!;
+    const lockOwnerId = `commit:${flow.flowId}`;
+    const lockKeys: AccountKey[] = [
+      { family: flow.adapter.family, id: requestedId },
+      ...targets.map(t => t.key),
+    ];
+    if (!this.deps.accountLocks.tryAcquire(lockOwnerId, lockKeys)) {
+      return Promise.reject(new ReplaceBusyError('相关账号正在换位置或切换网络出口，请稍后重试'));
+    }
+
     flow.committing = true;
     this.clearTimeoutTimer(flow);
 
     const task = (async () => {
-      const requestedId = flow.mode === 'relogin' ? flow.targetAccountId! : flow.stagedAccountId!;
       const dir = outcome.dir;
       const label = (flow.input.label?.trim() || outcome.label?.trim() || requestedId).slice(0, 64);
       const vmRef: AccountRef | null = flow.route.place === 'vm'
@@ -1074,7 +1139,7 @@ export class LoginFlowManager {
         if (this.disposed || flow.disposed || flow.commitTimedOutOnDispose) {
           throw fault('CONFLICT', '服务正在关闭，已取消写入账号库');
         }
-        const check = this.checkReplaceTargets(targets);
+        const check = this.checkReplaceTargets(targets, lockOwnerId);
         if (check.status === 'busy') {
           throw new ReplaceBusyError(check.reason);
         }
@@ -1145,6 +1210,8 @@ export class LoginFlowManager {
         flow.committing = false;
         flow.commitPromise = null;
         throw err;
+      } finally {
+        this.deps.accountLocks.release(lockOwnerId);
       }
     })();
 
