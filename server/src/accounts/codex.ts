@@ -1202,13 +1202,13 @@ export class CodexAccounts implements CodexAccountSource {
   }
 
   private launchLogin(opts: LoginOptions, adapter?: LoginJob['adapter']): LoginJob {
+    const info = this.resolveFn();
+    if (!info) throw new HttpError(503, '没有安装 Codex CLI');
+    if (this.disposed) throw new HttpError(409, '服务已关闭');
     if (this.busy() || (this.login && !this.login.ended)) {
       if (adapter) throw new AccountBusyFault('已有一个登录正在进行，请完成或取消后再试');
       throw new HttpError(409, '已有一个登录正在进行');
     }
-    const info = this.resolveFn();
-    if (!info) throw new HttpError(503, '没有安装 Codex CLI');
-    if (this.disposed) throw new HttpError(409, '服务已关闭');
 
     const method = opts.method;
     if (typeof method !== 'string' || !(LOGIN_METHODS as readonly string[]).includes(method)) {

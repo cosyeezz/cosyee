@@ -3,6 +3,7 @@ import { apiProjection } from '../accounts/account-migration.js';
 import { kiroEmail, readApiConfig, type KiroMeta } from '../accounts/api-config.js';
 import type { AccountChange, AccountDatabase } from '../accounts/database.js';
 import { hashEmail } from '../accounts/fs.js';
+import { cleanLabel } from '../accounts/label.js';
 import { commitStagedAccount, type LoginCommit } from '../accounts/loginStaging.js';
 import type { AdapterLoginContext, AdapterLoginHandle, AdapterLoginOutcome } from '../accounts/types.js';
 
@@ -103,7 +104,7 @@ export class KiroAttempt {
     const observation: AccountChange = { op: 'observe', key, generation: (previous?.generation ?? 0) + 1, value: {
       at, name: 'Kiro', plan: 'Kiro', login: { status: 'loggedIn', lastLoginAt: at },
     } };
-    const label = this.ctx.label?.replace(/[\r\n\t]+/g, ' ').trim().slice(0, 40);
+    const label = this.ctx.label === undefined ? undefined : cleanLabel(this.ctx.label);
     if (!previous) {
       commitStagedAccount(this.db, { op: 'add', family: key.family, api, account: {
         id, dir, label: label ?? '', createdAt: at, ...(identityHash && { identityHash }),

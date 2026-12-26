@@ -128,7 +128,7 @@ function setup(timeout = 5000) {
     expect([leases, pages, running]).toEqual([0, 0, 0]);
     if (path.dirname(tmp) === os.tmpdir() && path.basename(tmp).startsWith('cosyee-')) fs.rmSync(tmp, { recursive: true, force: true });
   };
-  const start = (place: AccountPlace, accountId?: string, method = 'builderId') => facade.startLogin({ kind: 'kiro', method, label: 'note', accountId,
+  const start = (place: AccountPlace, accountId?: string, method = 'builderId') => facade.startLogin({ kind: 'kiro', method, label: '\tnote\n', accountId,
     route: place === 'host' ? { place } : { place, via: 'direct' }, apiKey: method === 'apiKey' ? 'ksk_fake' : undefined,
     extra: { region: 'us-west-2', startUrl: 'https://example.awsapps.com/start' } });
   const wait = async (flowId: string, status: string) => {
