@@ -1911,28 +1911,17 @@ async function assembleServer(
       placeOf: id => store.accountDb.placeOf({ family: 'claude', id }),
       hostBlocked: kiroBlocked,
       listKiroAccounts: () => accounts!.listKiroAccounts(),
-      allocateNewDir: () => accounts!.allocateKiroDir(),
       existingKiroDir: (id) => accounts!.existingKiroDir(id),
       generation: (id) => {
         const row = accountDb.get({ family: 'claude', id });
         return row?.api?.kind === 'kiro' && row.removedAt === null && !row.disabled ? row.generation : undefined;
       },
-      kiroEmailTaken: (email, except) => accounts!.kiroEmailTaken(email, except),
       running: claudeRunning,
       stopAccountProcesses: async (id) => {
         kiroTokens.forget(id);
         dual.opened?.stop('kirocli', id);
         await accounts!.stopAccountProcesses(id);
       },
-      commitNew: (id, dir, label, models) => accounts!.commitNewKiro(id, dir, label, models),
-      commitRelogin: (id, label, models, generation) => {
-        accounts!.commitReloginKiro(id, label, models, generation);
-        // 重新登录后：Kiro CLI 进程里还是旧凭据，忙的排空、空闲的直接换掉
-        kiroTokens.forget(id);
-        dual.opened?.reset('kirocli', id);
-        dual.opened?.reset('claude', id);
-      },
-      discardDir: (dir) => accounts!.discardKiroDir(dir),
       applyAutoModelMap: (id, models, generation) => {
         if (generation === undefined) return false;
         const before = accountDb.revision;

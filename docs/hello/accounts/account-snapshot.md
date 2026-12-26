@@ -22,6 +22,7 @@ paths:
 
 ## 概要
 
+- Kiro 重登在同一条 `api` 变更中提交配置和 `identityHash`，两者同时变化也只增加一代；两者都未变时显式 `invalidate`。同批 `observe` 写入原代次加一，旧代结果不再有效。仅 Kiro 配置接受这个可选字段，`null` 清空，省略保留原值。
 - 账号以 `(family,id)` 定位。`claude / agy / codex / codebuddy / dsh / pi` 六族可重名，`default` 也要带族。订阅、普通 API、Kiro、CodeBuddy 主代理都在 Claude 族。`accounts.sqlite` 管登记、顺序、目录、指针、停用、隐藏、并发、看板、分组、映射、代次与观测。`StateStore` 按提交更新内存兼容字段，不再把这些字段写回 `state.json`。后者保留 `migrationId`、`accounts.sessions` 和其它业务状态。[离线回退](../../account-sqlite-rollback.md)要先停写、排空并干净关闭，再用同次封存的最新精简状态和已核验的库副本调用 `db.prepareRollback(current)`。首次备份即使与当前导出同为 v1、迁移 ID 相同，也不能代替当前库，否则可能带回已彻底清理的账号。
 - `AccountService` 启动从库建索引，`GET /api/accounts/snapshot` 只从内存生成展示快照，不查库、不读账号文件、不探测登录或额度。[订阅目录的配置冲突](api-accounts.md)由后台采集到该账号时异步核实，不在快照读取时扫描。提交后按变更键和受影响的关联项更新，包括重复胜者、组映射跟随者、生效默认和移除记录。运行态信号合并后只提交有变化的投影，不伪造登录或额度采样。七个委派后端的安装信息和版本用装配、组件变更及预热成功回调维护，投影不逐个调 `status()`。这不等于启动、[后台采集](quota.md)或实际执行不读文件、不起进程。
 - 六族登录摘要从门面进行中的流程取，不再查旧登录任务。CodeBuddy 本机导入状态在初始化、账号变更及显式查询时由 `localImportStatus()` 采样，快照读取最近结果；Kiro 导入可用性由管理入口调用 `importAvailability()`。

@@ -1,7 +1,7 @@
 // Kiro 服务总入口：组合 KiroEngine、KiroProxyManager（内置 kiro.rs 单实例）、KiroAccountAdmin、KiroLogin，对接 HTTP 路由与 server.ts 生命周期。
 // kiro.rs 装好且没被手动停止时随 cosyee 启动，退出时一起停。
 import path from 'node:path';
-import type { AccountKiroInfo, AccountLogin, ApiModelListing, ApiModelMap, ComponentService, KiroBalance, KiroCredentialState, KiroServiceStatus } from '@cosyee/shared';
+import type { AccountKiroInfo, ApiModelListing, ApiModelMap, ComponentService, KiroBalance, KiroCredentialState, KiroServiceStatus } from '@cosyee/shared';
 import { fault } from '../engine/contract.js';
 import type { AccountDatabase } from '../accounts/database.js';
 import type { AdapterInspection, AdapterLoginContext, AdapterLoginHandle } from '../accounts/types.js';
@@ -14,7 +14,7 @@ import { RunningError } from '../accounts/index.js';
 import { cosyeeHome } from '../paths.js';
 import { HttpError } from '../workspaces.js';
 import { KiroEngine, type KiroEngineOptions } from './engine.js';
-import { KiroLogin, type KiroAccountHooks, type KiroLoginOptions, type StartKiroLoginOpts } from './login.js';
+import { KiroLogin, type KiroAccountHooks, type KiroLoginOptions } from './login.js';
 import { KIRO_PROXY_FAILED, KiroProxyManager, type KiroProxyOptions } from './proxy.js';
 import { KIRO_ENGINE_MISSING } from './sanitize.js';
 import { KiroAccountAdmin, type KiroAccountAdminOptions } from './service-admin.js';
@@ -69,7 +69,7 @@ export class KiroService {
   readonly engine: KiroEngine;
   readonly proxy: KiroProxyManager;
   readonly admin: KiroAccountAdmin;
-  readonly login: KiroLogin;
+  private readonly login: KiroLogin;
   private readonly vmLogin?: KiroVmLogin;
   private readonly attempts = new Set<KiroAttempt>();
   /** tailnet 内其它设备访问用的客户端 Key */
@@ -528,33 +528,12 @@ export class KiroService {
         }
       }
     }
-    const handle = driver.begin(attempt, { method, label: ctx.label, accountId: relogin ? ctx.accountId : undefined,
+    const handle = driver.begin(attempt, { method, label: ctx.label,
       apiKey: ctx.apiKey, region, startUrl });
     this.attempts.add(attempt);
     const release = () => this.attempts.delete(attempt);
     void attempt.ended.then(release, release);
     return handle;
-  }
-
-  startLogin(opts: StartKiroLoginOpts & { place?: unknown }): AccountLogin {
-    if (this.login.busy() || this.vmLogin?.active()) throw new HttpError(409, '已有一个登录正在进行');
-    const place = typeof opts.accountId === 'string'
-      ? this.placeFor(opts.accountId, this.accounts.existingKiroDir(opts.accountId))
-      : opts.place;
-    if (place === 'vm') throw new HttpError(409, '请通过账号管理发起虚拟机登录');
-    return this.login.startLogin(opts);
-  }
-
-  getLogin(loginId: string): AccountLogin {
-    return this.login.getLogin(loginId);
-  }
-
-  submitLoginCallback(loginId: string, url: unknown): void {
-    this.login.submitCallback(loginId, url);
-  }
-
-  cancelLogin(loginId: string): void {
-    this.login.cancelLogin(loginId);
   }
 
   private balanceGeneration(id: string): number | undefined | null {

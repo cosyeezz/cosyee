@@ -1345,17 +1345,6 @@ export class Accounts {
     return { kept: kept.map((r) => r.entry), hiddenIds, byKind, groups };
   }
 
-  /** 已有的 Kiro 账号里有没有这个登录邮箱（except 是自己，重新登录时排除） */
-  kiroEmailTaken(email: string, except?: string): boolean {
-    const want = email.trim().toLowerCase();
-    if (!want) return false;
-    return this.db.byClaudeKind('kiro').some(({ id }) => {
-      if (id === except) return false;
-      const k = readApiConfig(this.record(id)?.dir)?.kiro;
-      return !!k && isVmKiro(k) === (!!except && this.isVmKiroAccount(except)) && kiroEmail(k)?.trim().toLowerCase() === want;
-    });
-  }
-
   private formatList({ kept, hiddenIds, byKind, groups }: ReturnType<Accounts['partition']>): AccountList {
     for (const e of kept) if (this.deps.store.isAccountDisabled('claude', e.id)) e.disabled = true;
     for (const e of kept) e.showInQuota = this.deps.store.isShownInQuota('claude', e.id);
@@ -1682,33 +1671,6 @@ export class Accounts {
     this.notifyChange({ notify: 'refresh' });
   }
 
-  /** Kiro 重新登录成功后更新备注并重置缓存 */
-  commitReloginKiro(id: string, label?: string, models?: ApiModelMap, generation?: number): void {
-    const row = this.record(id);
-    if (!row?.dir || row.api?.kind !== 'kiro') throw new HttpError(404, 'Kiro 账号不存在');
-    if (generation !== undefined && row.generation !== generation) throw new HttpError(409, '账号状态已变化');
-    const cfg = readApiConfig(row.dir);
-    if (!cfg?.kiro) throw new HttpError(400, 'Kiro 账号配置不完整');
-    const key = claudeKey(id);
-    const api = projectApi({ ...cfg, tag: row.api.tag, modelsCustom: row.api.modelsCustom,
-      models: row.api.modelsCustom ? row.api.models : models ?? row.api.models });
-    const changes: AccountChange[] = [{ op: 'api', key, config: api }];
-    if (api.kiroMethod === row.api.kiroMethod && api.kiroEmail === row.api.kiroEmail &&
-      api.origin === row.api.origin && api.authType === row.api.authType) changes.push({ op: 'invalidate', key });
-    if (label !== undefined) changes.push({ op: 'patch', key, patch: { label: cleanLabel(label) } });
-    if (isVmKiro(cfg.kiro)) {
-      const at = this.now();
-      const loggedIn = this.kiroLoggedIn(row.dir, cfg.kiro);
-      changes.push({ op: 'observe', key, generation: row.generation + 1, value: {
-        at, name: 'Kiro', plan: 'Kiro', login: { status: loggedIn ? 'loggedIn' : 'loggedOut', ...(loggedIn && { lastLoginAt: at }) },
-      } });
-    }
-    this.db.write(changes);
-    this.clearStatus(id);
-    this.names = null;
-    this.notifyChange({ reset: id, notify: 'refresh' });
-  }
-
   /** Kiro 模型映射重新拉取后变了：作废该账号的模型缓存并通知前端刷新 */
   kiroModelsChanged(id: string, models?: ApiModelMap, generation?: number): void {
     const row = this.record(id);
@@ -1817,13 +1779,6 @@ export class Accounts {
       if (!this.db.write([change])) return;
     }
     this.notifyChange({ notify: 'refresh' });
-  }
-
-  /** Kiro 登录失败时清理未登记的新目录 */
-  discardKiroDir(dir: string): void {
-    this.pendingSync.delete(dir);
-    const root = isIsolatedDir(dir, 'kirocli') ? isolatedAccountsRoot('kirocli') : accountsRoot();
-    discardStagingDirSync({ dir, root, family: 'claude', db: () => this.db, isProtected: accId => this.isDirProtected(accId) });
   }
 
   /** origin 仅限定候选。完整路径与凭据在原目录比较，空地址不等同于显式官方域名。 */

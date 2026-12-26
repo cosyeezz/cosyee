@@ -39,7 +39,7 @@ function setup(timeout = 5000) {
   fs.writeFileSync(path.join(tmp, 'cli'), '');
   const accounts = { accountDb: db, loginCommitted: changed, generation: (id: string) => row(id)?.generation,
     existingKiroDir: (id: string) => row(id)!.dir!, running: () => 0, stopAccountProcesses: async () => {},
-    listKiroAccounts: () => [], discardDir: vi.fn() } as unknown as KiroServiceAccounts;
+    listKiroAccounts: () => [] } as unknown as KiroServiceAccounts;
   const request = vi.fn(async (url: string, opts: RequestInit) => {
     if (url.endsWith('/oauth/token')) return Response.json({ accessToken: 'fake', refreshToken: 'synthetic', expiresIn: 3600 });
     if (url.endsWith('/register')) return Response.json({ clientId: 'a', clientSecret: 'b' });
@@ -162,7 +162,7 @@ it.each(['失败', '取消', '超时', '重启'])('Kiro 新增%s不登记', asyn
   await h.wait(flowId, 'waiting');
   expect(hasStagingMarker(h.ctx.dir)).toBe(true);
   expect(h.db.snapshot()).toEqual(before);
-  expect(() => h.service.startLogin({ method: 'google' })).toThrow(/已有/);
+  await expect(h.service.beginAccountLogin({ ...h.ctx, method: 'google' })).rejects.toThrow(/已有/);
   if (mode === '失败') await h.finish(1);
   if (mode === '重启') {
     const cleaned = cleanupStagingDirs({ roots: [h.rootDir('host')], family: 'claude', db: h.db });

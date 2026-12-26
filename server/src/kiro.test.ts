@@ -16,6 +16,18 @@ import { createAccountPurge } from './accounts/account-purge.js';
 import { OBSERVATION_TTL_MS } from './accounts/account-observation.js';
 import { readApiConfig, writeApiConfig } from './accounts/api-config.js';
 import { Accounts } from './accounts/index.js';
+import { loginDeps } from './accounts/managerLoginTestHelper.js';
+import { createKiroAdapter as createLoginAdapter } from './accounts/adapters/kiro.js';
+import { createAccountFacade } from './accounts/facade.js';
+import { LoginTargets } from './accounts/loginTargets.js';
+import { createRouteResolver } from './accounts/route.js';
+import type { AccountAdapter } from './accounts/types.js';
+import type { AccountKind, StartLoginInput, LoginFlowStatus } from '@cosyee/shared';
+import { AccountService } from './accounts/account-service.js';
+import { kiroLoginCommitted } from './accountManagement.js';
+import { Scheduler } from './scheduler/engine.js';
+import { KiroTokenSource } from './kiro/accessToken.js';
+import { hashEmail } from './accounts/fs.js';
 import { KirocliAccountSource } from './accounts/kirocli-env.js';
 import { claudeEnv, setBeforeClaudeEnv } from './claude/bin.js';
 import { createKiroAdapter } from './components/kiro.js';
@@ -88,7 +100,10 @@ beforeEach(() => {
   setBeforeClaudeEnv(null);
 });
 
-afterEach(() => {
+const facades = new Set<ReturnType<typeof createAccountFacade>>();
+afterEach(async () => {
+  for (const facade of facades) await facade.dispose();
+  facades.clear();
   for (const store of stores.splice(0)) store.closeAccounts();
   setBeforeClaudeEnv(null);
   setActiveConfigDir(null);
@@ -287,6 +302,7 @@ function makeHarness(opts: {
   /** 非 127.0.0.1 的请求（OIDC 等）走这里 */
   fetch?: typeof globalThis.fetch;
   runningMap?: Map<string, number>;
+  processes?: (id: string) => number;
   loginTimeoutMs?: number;
   withoutGeneration?: boolean;
   hostBlocked?: (id: string) => string | undefined;
@@ -314,7 +330,7 @@ function makeHarness(opts: {
   const accounts = new Accounts({
     store,
     running: (id) => (id ? (runningMap.get(id) ?? 0) : [...runningMap.values()].reduce((a, b) => a + b, 0)),
-    processes: () => 0,
+    processes: opts.processes ?? (() => 0),
     stop: async () => {},
     kiroState: (id, dir) => kiroRef?.accountState(id, dir) ?? { proxy: 'stopped', error: null, credential: 'unknown' },
     noteKiroConfig: (id, dir, generation, legacy) => kiroRef?.noteAccountConfig(id, dir, generation, legacy),
@@ -331,11 +347,12 @@ function makeHarness(opts: {
   };
 
   let nextPort = 29100;
+  const reset = vi.fn();
   const kiro = new KiroService({
     accounts: {
-      accountDb: store.accountDb, loginCommitted: vi.fn(),
+      accountDb: store.accountDb, loginCommitted: kiroLoginCommitted({ project: vi.fn(), invalidate: vi.fn(),
+        resetProviders: vi.fn(), reset, notifyAccount: vi.fn(), notifySubagentAccounts: vi.fn() }),
       listKiroAccounts: () => accounts.listKiroAccounts(),
-      allocateNewDir: () => accounts.allocateKiroDir(),
       existingKiroDir: (id) => accounts.existingKiroDir(id),
       hostBlocked: opts.hostBlocked,
       running: (id) => runningMap.get(id) ?? 0,
@@ -344,16 +361,12 @@ function makeHarness(opts: {
         const row = store.accountDb.get({ family: 'claude', id });
         return row?.api?.kind === 'kiro' && row.removedAt === null && !row.disabled ? row.generation : undefined;
       },
-      commitNew: (id, dir, label, models) => accounts.commitNewKiro(id, dir, label, models),
-      commitRelogin: (id, label, models, generation) => accounts.commitReloginKiro(id, label, models, generation),
       applyAutoModelMap: (id, models, generation) => {
         if (generation === undefined) return false;
         const before = store.accountDb.revision;
         accounts.kiroModelsChanged(id, models, generation);
         return store.accountDb.revision !== before;
       },
-      discardDir: (dir) => accounts.discardKiroDir(dir),
-      kiroEmailTaken: (email, except) => accounts.kiroEmailTaken(email, except),
       modelsChanged: (id) => modelsChanged.push(id),
       infoChanged: (id, generation) => accounts.kiroInfoChanged(id, generation),
       runtimeChanged,
@@ -381,7 +394,6 @@ function makeHarness(opts: {
     admin: { fetch: server.fetch, log: (m) => logs.push(m) },
     login: {
       fetch: loginFetch,
-      loginTimeoutMs: opts.loginTimeoutMs,
       kiroIdeTokenPath: () => ideFile,
       kiroCliDbPath: () => cliFile,
       pollDelayMs: () => 5,
@@ -399,10 +411,34 @@ function makeHarness(opts: {
     },
   });
   kiroRef = kiro;
-  return { store, accounts, kiro, spawned, runningMap, server, logs, modelsChanged, changes, runtimeChanged };
+  const db = store.accountDb;
+  const adapter = createLoginAdapter({ ...loginDeps('kiro', kiro, db), isDirProtected: id => accounts.isDirProtected(id) });
+  const facade = createAccountFacade({ db, loginTargets: new LoginTargets(() => {}), adapters: { kiro: adapter } as Record<AccountKind, AccountAdapter>,
+    routeResolver: createRouteResolver({ placeOf: ref => db.placeOf({ family: 'claude', id: ref.accountId }) }),
+    loginTimeoutMs: opts.loginTimeoutMs, cleanupTimeoutMs: 60_000, vmLifecycle: {} as never,
+    checkUsage: () => ({ running: 0, boundSessions: 0, isDefault: false, delegateDefault: [] }),
+    management: {} as never, updateLimit: vi.fn(), onDelegateDefaultChanged: vi.fn(), purgeAccount: vi.fn(), checkRoute: () => ({ ok: true }),
+    readNetworkBinding: () => ({ status: 'none' }), setNetworkBinding: vi.fn(), clearNetworkBinding: vi.fn() });
+  facades.add(facade);
+  const start = (input: Partial<StartLoginInput>) => facade.startLogin({ kind: 'kiro', route: { place: 'host' }, ...input }).flowId;
+  const wait = async (flowId: string, status: LoginFlowStatus) => {
+    await vi.waitFor(() => expect(facade.getLogin(flowId)?.status, facade.getLogin(flowId)?.error ?? status).toBe(status), { interval: 5, timeout: 3000 });
+    return facade.getLogin(flowId)!;
+  };
+  const close = async () => { await facade.dispose(); await kiro.dispose(); };
+  const begin = (accountId?: string) => kiro.beginAccountLogin({ flowId: 'concurrent', kind: 'kiro', method: 'builderId',
+    mode: accountId ? 'relogin' : 'add', accountId: accountId ?? 'other001', dir: accountId ? accounts.dirFor(accountId)! : root,
+    route: { place: 'host' }, signal: new AbortController().signal, onWaiting: () => {} });
+  return { facade, start, wait, close, begin, reset, store, accounts, kiro, spawned, runningMap, server, logs, modelsChanged, changes, runtimeChanged };
 }
 
 type Harness = ReturnType<typeof makeHarness>;
+
+function stopReason(reason: string) {
+  if (reason === '已取消') return '用户已取消登录';
+  if (reason === '登录超时') return '登录超时，已自动取消';
+  return '服务正在关闭，登录已中止';
+}
 
 function storedApi(h: Harness, id: string) {
   return h.store.accountDb.get({ family: 'claude', id })!.api!;
@@ -410,9 +446,9 @@ function storedApi(h: Harness, id: string) {
 
 /** 用 apiKey 方式登录一个新账号并等完成，返回账号 id 与目录 */
 async function loginApiKey(h: Harness, apiKey: string, label?: string): Promise<{ id: string; dir: string }> {
-  const job = h.kiro.startLogin({ method: 'apiKey', apiKey, ...(label ? { label } : {}) });
-  await h.kiro.login.waitForLogin();
-  const st = h.kiro.getLogin(job.loginId);
+  const job = h.start({ method: 'apiKey', apiKey, ...(label ? { label } : {}) });
+  await h.wait(job, 'done');
+  const st = h.facade.getLogin(job)!;
   if (st.status !== 'done') throw new Error(`login failed: ${st.error}`);
   const id = st.accountId!;
   return { id, dir: h.accounts.dirFor(id)! };
@@ -894,7 +930,7 @@ describe('账号与内置服务的映射（添加、回滚、重新登录、移�
 
     // saveApi 不允许修改 Kiro 账号
     await expect(h.accounts.saveApi({ id, baseUrl: 'https://x.test', apiKey: 'sk-1' })).rejects.toThrow('Kiro');
-    await h.kiro.dispose();
+    await h.close();
   });
 
   it('代理故障只发布固定提示，旧账号和组件不透传诊断，CLI 保留未知语义', async () => {
@@ -916,7 +952,7 @@ describe('账号与内置服务的映射（添加、回滚、重新登录、移�
       expect(h.accounts.list().list.find(a => a.id === id)?.kiro).toMatchObject({ proxy: 'failed', error });
       expect(h.kiro.componentService()).toMatchObject({ state: 'failed', error });
       expect(cli.check(id)).toEqual({ usable: null, reason: null });
-      expect(JSON.stringify([h.kiro.serviceStatus(), h.kiro.login.currentLogin(), h.kiro.componentService(), h.logs])).not.toContain(marker);
+      expect(JSON.stringify([h.kiro.serviceStatus(), h.facade.listLogins(), h.kiro.componentService(), h.logs])).not.toContain(marker);
       state.mockReturnValue({ proxy: 'ready', error: marker });
       expect(h.kiro.accountState(id, dir).error).toBeNull();
       expect(h.kiro.componentService().error).toBeNull();
@@ -927,7 +963,7 @@ describe('账号与内置服务的映射（添加、回滚、重新登录、移�
       fs.rmSync(kiroConfigPath(serviceDir()));
       await expect(h.kiro.proxy.start({ force: true })).rejects.toMatchObject({ status: 502, message: error });
     } finally {
-      await h.kiro.dispose();
+      await h.close();
     }
   });
 
@@ -939,16 +975,17 @@ describe('账号与内置服务的映射（添加、回滚、重新登录、移�
         failure.stack = 'synthetic-stack';
         throw failure;
       };
-      const job = h.kiro.startLogin({ method: 'apiKey', apiKey: 'ksk_fake_transport_001' });
-      await h.kiro.login.waitForLogin();
-      expect(h.kiro.getLogin(job.loginId)).toMatchObject({
-        status: 'failed', error: '请求 kiro.rs 服务失败', url: null, userCode: null,
+      const job = h.start({ method: 'apiKey', apiKey: 'ksk_fake_transport_001' });
+      await h.wait(job, 'failed');
+      expect(h.facade.getLogin(job)!).toMatchObject({
+        status: 'failed', error: '请求 kiro.rs 服务失败',
       });
-      expect(JSON.stringify([h.kiro.serviceStatus(), h.kiro.login.currentLogin(), h.kiro.componentService(), h.logs]))
+      expect(h.facade.getLogin(job)?.waiting).toBeUndefined();
+      expect(JSON.stringify([h.kiro.serviceStatus(), h.facade.listLogins(), h.kiro.componentService(), h.logs]))
         .not.toMatch(/synthetic-|fake\/private|fixture\.invalid/);
       expect(h.server.groups.size).toBe(0);
     } finally {
-      await h.kiro.dispose();
+      await h.close();
     }
   });
 
@@ -958,12 +995,13 @@ describe('账号与内置服务的映射（添加、回滚、重新登录、移�
     try {
       await expect(h.kiro.startService()).rejects.toMatchObject({ status: 502, message: 'kiro.rs 服务运行失败' });
       await expect(h.kiro.proxy.start()).rejects.toMatchObject({ status: 502, message: 'kiro.rs 服务运行失败' });
-      const job = h.kiro.startLogin({ method: 'apiKey', apiKey: 'ksk_fake_spawn_001' });
-      await h.kiro.login.waitForLogin();
-      expect(h.kiro.getLogin(job.loginId)).toMatchObject({ status: 'failed', url: null, userCode: null });
-      expect(JSON.stringify([h.kiro.serviceStatus(), h.kiro.login.currentLogin(), h.kiro.componentService(), h.logs])).not.toContain(marker);
+      const job = h.start({ method: 'apiKey', apiKey: 'ksk_fake_spawn_001' });
+      await h.wait(job, 'failed');
+      expect(h.facade.getLogin(job)!).toMatchObject({ status: 'failed' });
+      expect(h.facade.getLogin(job)?.waiting).toBeUndefined();
+      expect(JSON.stringify([h.kiro.serviceStatus(), h.facade.listLogins(), h.kiro.componentService(), h.logs])).not.toContain(marker);
     } finally {
-      await h.kiro.dispose();
+      await h.close();
     }
   });
 
@@ -976,7 +1014,7 @@ describe('账号与内置服务的映射（添加、回滚、重新登录、移�
     expect(readApiConfig(a.dir)!.apiKey).not.toBe(readApiConfig(b.dir)!.apiKey);
     expect(readApiConfig(a.dir)!.kiro).not.toEqual(readApiConfig(b.dir)!.kiro);
     expect(readApiConfig(a.dir)!.baseUrl).toBe(readApiConfig(b.dir)!.baseUrl);
-    await h.kiro.dispose();
+    await h.close();
   });
 
   it('builderId 设备码流程（authorization_pending → slow_down → 成功），凭据按 idc 写入服务，不泄露令牌', async () => {
@@ -1013,21 +1051,23 @@ describe('账号与内置服务的映射（添加、回滚、重新登录、移�
       },
     });
 
-    const job = h.kiro.startLogin({ method: 'builderId', label: '我的 Kiro' });
+    const job = h.start({ method: 'builderId', label: '我的 Kiro' });
     await entered.promise;
     try {
-      const waiting = h.kiro.getLogin(job.loginId);
-      expect(waiting).toMatchObject({ status: 'waiting', userCode: 'ABCD-EFGH',
+      const waiting = h.facade.getLogin(job)!;
+      expect(waiting.status).toBe('waiting');
+      expect(waiting.waiting).toMatchObject({ userCode: 'ABCD-EFGH',
         url: 'https://device.sso.us-east-1.amazonaws.com/?user_code=ABCD-EFGH' });
-      expect(h.kiro.login.currentLogin()).toEqual(waiting);
+      expect(h.facade.listLogins()).toMatchObject([{ flowId: job, hasWaitingPrompt: true }]);
     } finally {
       gate.resolve();
-      await h.kiro.login.waitForLogin();
+      await h.wait(job, 'done');
     }
-    const final = h.kiro.getLogin(job.loginId);
+    const final = h.facade.getLogin(job)!;
     expect(tokenCalls).toBe(3);
-    expect(final).toMatchObject({ status: 'done', url: null, userCode: null });
-    expect(h.kiro.login.currentLogin()).toEqual(final);
+    expect(final).toMatchObject({ status: 'done' });
+    expect(h.facade.getLogin(job)?.waiting).toBeUndefined();
+    expect(h.facade.listLogins()).toEqual([]);
     expect(JSON.stringify([final, h.changes, h.runtimeChanged.mock.calls])).not.toMatch(/ABCD-EFGH|user_code|device\.sso/);
 
     const listJson = JSON.stringify(h.accounts.list());
@@ -1040,7 +1080,7 @@ describe('账号与内置服务的映射（添加、回滚、重新登录、移�
     expect(cred.body).toMatchObject({ authMethod: 'idc', refreshToken: 'rt_secret_val', clientId: 'cid_1', clientSecret: 'csec_super_secret' });
     expect(cred.groups).toEqual([final.accountId]);
     expect(readApiConfig(h.accounts.dirFor(final.accountId!)!)!.kiro).toMatchObject({ method: 'builderId', credentialId: cred.id });
-    await h.kiro.dispose();
+    await h.close();
   });
 
   describe('Google / GitHub 登录（Kiro 官方登录页）', () => {
@@ -1054,8 +1094,8 @@ describe('账号与内置服务的映射（添加、回滚、重新登录、移�
     });
     /** 等到登录页就绪，按页面里的 state 拼出回调链接 */
     async function waiting(h: Harness, loginId: string, query: Record<string, string> = {}) {
-      await vi.waitFor(() => expect(h.kiro.getLogin(loginId).status).toBe('waiting'));
-      const login = h.kiro.getLogin(loginId);
+      await vi.waitFor(() => expect(h.facade.getLogin(loginId)?.waiting?.input).toBe('callback'));
+      const login = h.facade.getLogin(loginId)!.waiting!;
       const page = new URL(login.url!);
       const cb = new URL('/oauth/callback', page.searchParams.get('redirect_uri')!);
       cb.search = String(new URLSearchParams({ code: 'code_secret', state: page.searchParams.get('state')!, ...query }));
@@ -1066,14 +1106,16 @@ describe('账号与内置服务的映射（添加、回滚、重新登录、移�
       const fetchFn = grantFetch();
       const h = makeHarness({ fetch: fetchFn });
       try {
-        const job = h.kiro.startLogin({ method: 'google', label: '个人' });
-        const { login, callback } = await waiting(h, job.loginId, { login_option: 'github' });
-        expect(login).toMatchObject({ acceptsCallback: true, userCode: null });
+        const job = h.start({ method: 'google', label: '个人' });
+        const { login, callback } = await waiting(h, job, { login_option: 'github' });
+        expect(login.input).toBe('callback');
+        expect(login.userCode).toBeUndefined();
         expect((await fetch(callback)).status).toBe(200);
-        await h.kiro.login.waitForLogin();
+        await h.wait(job, 'done');
 
-        const done = h.kiro.getLogin(job.loginId);
-        expect(done).toMatchObject({ status: 'done', url: null, error: null });
+        const done = h.facade.getLogin(job)!;
+        expect(done).toMatchObject({ status: 'done', error: null });
+        expect(h.facade.getLogin(job)?.waiting).toBeUndefined();
         expect(done).not.toHaveProperty('acceptsCallback');
         const cred = [...h.server.creds.values()][0]!;
         expect(cred.body).toMatchObject({
@@ -1085,7 +1127,7 @@ describe('账号与内置服务的映射（添加、回滚、重新登录、移�
         expect(JSON.stringify([done, h.accounts.list(), h.logs, h.changes])).not.toMatch(/_secret/);
         await expect(fetch(callback)).rejects.toThrow(); // 端口已释放
       } finally {
-        await h.kiro.dispose();
+        await h.close();
       }
     });
 
@@ -1094,22 +1136,22 @@ describe('账号与内置服务的映射（添加、回滚、重新登录、移�
       try {
         const { id, dir } = await loginApiKey(h, 'ksk_before_google_01');
         const before = readApiConfig(dir)!;
-        const job = h.kiro.startLogin({ method: 'google', accountId: id });
-        const { callback } = await waiting(h, job.loginId, { login_option: 'google' });
-        expect(() => h.kiro.submitLoginCallback('other', callback)).toThrow('登录已结束或不存在');
-        expect(() => h.kiro.submitLoginCallback(job.loginId, 'https://evil.test/')).toThrow('回调链接不合法');
-        expect(h.kiro.getLogin(job.loginId).status).toBe('waiting');
-        h.kiro.submitLoginCallback(job.loginId, callback);
-        await h.kiro.login.waitForLogin();
-        expect(h.kiro.getLogin(job.loginId)).toMatchObject({ status: 'done', accountId: id });
+        const job = h.start({ method: 'google', accountId: id });
+        const { callback } = await waiting(h, job, { login_option: 'google' });
+        await expect(h.facade.submitLoginCode('other', callback)).rejects.toThrow('登录流程不存在');
+        await expect(h.facade.submitLoginCode(job, 'https://evil.test/')).rejects.toThrow('回调链接不合法');
+        expect(h.facade.getLogin(job)!.status).toBe('waiting');
+        await h.facade.submitLoginCode(job, callback);
+        await h.wait(job, 'done');
+        expect(h.facade.getLogin(job)!).toMatchObject({ status: 'done', accountId: id });
         const after = readApiConfig(dir)!;
         expect(after.apiKey).toBe(before.apiKey);
         expect(after.kiro).toMatchObject({ method: 'google' });
         expect(storedApi(h, id).kiroMethod).toBe('google');
         expect([...h.server.creds.values()].map(c => c.body.authMethod)).toEqual(['social']);
-        expect(() => h.kiro.submitLoginCallback(job.loginId, callback)).toThrow('登录已结束或不存在');
+        await expect(h.facade.submitLoginCode(job, callback)).rejects.toThrow('当前登录流程不在等待授权码状态');
       } finally {
-        await h.kiro.dispose();
+        await h.close();
       }
     });
 
@@ -1122,16 +1164,17 @@ describe('账号与内置服务的映射（添加、回滚、重新登录、移�
         const { id, dir } = await loginApiKey(h, 'ksk_keep_old_0001');
         const before = fs.readFileSync(path.join(dir, 'cosyee-api.json'), 'utf8');
         const creds = [...h.server.creds.keys()];
-        const job = h.kiro.startLogin({ method: 'google', accountId: id });
-        const { callback } = await waiting(h, job.loginId, query);
-        h.kiro.submitLoginCallback(job.loginId, callback);
-        await h.kiro.login.waitForLogin();
-        expect(h.kiro.getLogin(job.loginId)).toMatchObject({ status: 'failed', error, url: null });
-        expect(JSON.stringify([h.kiro.serviceStatus(), h.kiro.login.currentLogin(), h.logs])).not.toMatch(/_secret/);
+        const job = h.start({ method: 'google', accountId: id });
+        const { callback } = await waiting(h, job, query);
+        await h.facade.submitLoginCode(job, callback);
+        await h.wait(job, 'failed');
+        expect(h.facade.getLogin(job)!).toMatchObject({ status: 'failed', error });
+        expect(h.facade.getLogin(job)?.waiting).toBeUndefined();
+        expect(JSON.stringify([h.kiro.serviceStatus(), h.facade.listLogins(), h.logs])).not.toMatch(/_secret/);
         expect(fs.readFileSync(path.join(dir, 'cosyee-api.json'), 'utf8')).toBe(before);
         expect([...h.server.creds.keys()]).toEqual(creds);
       } finally {
-        await h.kiro.dispose();
+        await h.close();
       }
     });
 
@@ -1139,30 +1182,34 @@ describe('账号与内置服务的映射（添加、回滚、重新登录、移�
       const fetchFn = grantFetch();
       const h = makeHarness({ fetch: fetchFn, loginTimeoutMs: reason === '登录超时' ? 300 : undefined });
       try {
-        const job = h.kiro.startLogin({ method: 'google' });
-        const { callback } = await waiting(h, job.loginId);
-        if (reason === '已取消') h.kiro.cancelLogin(job.loginId);
-        if (reason === '服务已关闭') await h.kiro.dispose();
-        await h.kiro.login.waitForLogin();
-        const failed = h.kiro.login.currentLogin()!;
-        expect(failed).toMatchObject({ status: 'failed', error: reason, url: null });
+        const job = h.start({ method: 'google' });
+        const { callback } = await waiting(h, job);
+        if (reason === '已取消') void h.facade.cancelLogin(job);
+        if (reason === '服务已关闭') await h.close();
+        await h.wait(job, 'failed');
+        const failed = h.facade.getLogin(job)!;
+        expect(failed).toMatchObject({ status: 'failed', error: stopReason(reason) });
+        expect(h.facade.getLogin(job)?.waiting).toBeUndefined();
         expect(failed).not.toHaveProperty('acceptsCallback');
         await expect(fetch(callback)).rejects.toThrow();
         expect(fetchFn).not.toHaveBeenCalled();
         expect(h.server.creds.size).toBe(0);
         expect(h.accounts.list().list.filter(a => a.kiro)).toEqual([]);
       } finally {
-        await h.kiro.dispose();
+        await h.close();
       }
     });
 
     it('等待设备码的登录不接受回调链接', async () => {
-      const h = makeHarness({ fetch: () => new Promise(() => {}) });
+      const h = makeHarness({ fetch: (_, init) => new Promise((_, reject) => {
+        init?.signal?.addEventListener('abort', () => reject(new Error('已取消')), { once: true });
+      }) });
       try {
-        const job = h.kiro.startLogin({ method: 'builderId' });
-        expect(() => h.kiro.submitLoginCallback(job.loginId, 'http://127.0.0.1:3128/oauth/callback')).toThrow('当前登录不需要回调链接');
+        const job = h.start({ method: 'builderId' });
+        await h.wait(job, 'waiting');
+        await expect(h.facade.submitLoginCode(job, 'http://127.0.0.1:3128/oauth/callback')).rejects.toThrow('当前登录不需要回调链接');
       } finally {
-        h.kiro.login.dispose();
+        await h.close();
       }
     });
   });
@@ -1185,20 +1232,20 @@ describe('账号与内置服务的映射（添加、回滚、重新登录、移�
 
     const h = makeHarness({ ideTokenFile: tokFile });
     expect(h.kiro.importAvailability().kiroIde).toBe(true);
-    const job = h.kiro.startLogin({ method: 'kiroIde' });
-    await h.kiro.login.waitForLogin();
-    expect(h.kiro.getLogin(job.loginId).status).toBe('done');
+    const job = h.start({ method: 'kiroIde' });
+    await h.wait(job, 'done');
+    expect(h.facade.getLogin(job)!.status).toBe('done');
     expect(fs.readFileSync(tokFile, 'utf8')).toBe(origTok);
     expect([...h.server.creds.values()][0]!.body).toMatchObject({ authMethod: 'idc', clientId: 'ide_cid', refreshToken: 'ide_rt_1' });
 
     fs.writeFileSync(tokFile, JSON.stringify({ refreshToken: 'ide_rt_2', authMethod: 'IdC', clientIdHash: '../evil' }));
     const beforeDirs = fs.readdirSync(root);
-    const job2 = h.kiro.startLogin({ method: 'kiroIde' });
-    await h.kiro.login.waitForLogin();
-    expect(h.kiro.getLogin(job2.loginId).status).toBe('failed');
+    const job2 = h.start({ method: 'kiroIde' });
+    await h.wait(job2, 'failed');
+    expect(h.facade.getLogin(job2)!.status).toBe('failed');
     expect(fs.readdirSync(root)).toEqual(beforeDirs);
     expect(h.server.creds.size).toBe(1);
-    await h.kiro.dispose();
+    await h.close();
   });
 
   it('kiroCli 只读导入临时 SQLite（social），不修改数据库', async () => {
@@ -1220,32 +1267,32 @@ describe('账号与内置服务的映射（添加、回滚、重新登录、移�
 
     const h = makeHarness({ cliDbFile: dbFile });
     expect(h.kiro.importAvailability().kiroCli).toBe(true);
-    const job = h.kiro.startLogin({ method: 'kiroCli' });
-    await h.kiro.login.waitForLogin();
-    expect(h.kiro.getLogin(job.loginId).status).toBe('done');
+    const job = h.start({ method: 'kiroCli' });
+    await h.wait(job, 'done');
+    expect(h.facade.getLogin(job)!.status).toBe('done');
     expect([...h.server.creds.values()][0]!.body).toMatchObject({
       authMethod: 'social',
       refreshToken: 'cli_rt_1',
       profileArn: 'arn:aws:codewhisperer:us-east-1:123:profile/abc',
     });
-    await h.kiro.dispose();
+    await h.close();
   });
 
-  it('未安装引擎或总开关关闭时直接返回 409', () => {
+  it('未安装引擎或总开关关闭时流程失败', async () => {
     const hNoEngine = makeHarness({ binPath: null });
-    expect(() => hNoEngine.kiro.startLogin({ method: 'apiKey', apiKey: 'ksk_12345678' })).toThrow(KIRO_ENGINE_MISSING);
+    expect((await hNoEngine.wait(hNoEngine.start({ method: 'apiKey', apiKey: 'ksk_12345678' }), 'failed')).error).toContain(KIRO_ENGINE_MISSING);
     const hOff = makeHarness();
     hOff.kiro.engine.setEnabled(false);
-    expect(() => hOff.kiro.startLogin({ method: 'apiKey', apiKey: 'ksk_12345678' })).toThrow(KIRO_SERVICE_STOPPED);
+    expect((await hOff.wait(hOff.start({ method: 'apiKey', apiKey: 'ksk_12345678' }), 'failed')).error).toContain(KIRO_SERVICE_STOPPED);
   });
 
   it('回滚：apiKey 余额验证失败 → 服务里的凭据与分组被删，不留目录，错误脱敏', async () => {
     const h = makeHarness();
     h.server.balanceFail = () => true;
     const before = fs.readdirSync(root);
-    const job = h.kiro.startLogin({ method: 'apiKey', apiKey: 'ksk_leaked_secret_xyz' });
-    await h.kiro.login.waitForLogin();
-    const st = h.kiro.getLogin(job.loginId);
+    const job = h.start({ method: 'apiKey', apiKey: 'ksk_leaked_secret_xyz' });
+    await h.wait(job, 'failed');
+    const st = h.facade.getLogin(job)!;
     expect(st.status).toBe('failed');
     expect(st.error).not.toContain('ksk_leaked_secret_xyz');
     expect(h.server.creds.size).toBe(0);
@@ -1253,68 +1300,137 @@ describe('账号与内置服务的映射（添加、回滚、重新登录、移�
     expect(h.server.groups.size).toBe(0);
     expect(fs.readdirSync(root)).toEqual(before);
     expect(h.accounts.listKiroAccounts()).toEqual([]);
-    await h.kiro.dispose();
+    await h.close();
   });
 
   it('回滚：服务拒绝凭据（刷新失败）→ 分组被删，错误不含令牌', async () => {
     const h = makeHarness();
     h.server.addFail = () => 'refresh failed for refreshToken=secret_tok_123';
-    const job = h.kiro.startLogin({ method: 'apiKey', apiKey: 'ksk_whatever_001' });
-    await h.kiro.login.waitForLogin();
-    const st = h.kiro.getLogin(job.loginId);
+    const job = h.start({ method: 'apiKey', apiKey: 'ksk_whatever_001' });
+    await h.wait(job, 'failed');
+    const st = h.facade.getLogin(job)!;
     expect(st.status).toBe('failed');
     expect(st.error).not.toContain('secret_tok_123');
     expect(h.server.groups.size).toBe(0);
     expect(h.server.creds.size).toBe(0);
-    await h.kiro.dispose();
+    await h.close();
   });
 
   it('回滚：创建客户端 Key 失败 → 凭据与分组被删', async () => {
     const h = makeHarness();
     h.server.keyFail = true;
-    const job = h.kiro.startLogin({ method: 'apiKey', apiKey: 'ksk_key_step_001' });
-    await h.kiro.login.waitForLogin();
-    expect(h.kiro.getLogin(job.loginId).status).toBe('failed');
+    const job = h.start({ method: 'apiKey', apiKey: 'ksk_key_step_001' });
+    await h.wait(job, 'failed');
+    expect(h.facade.getLogin(job)!.status).toBe('failed');
     expect(h.server.creds.size).toBe(0);
     expect(h.server.groups.size).toBe(0);
     expect(h.accounts.listKiroAccounts()).toEqual([]);
-    await h.kiro.dispose();
+    await h.close();
   });
 
   it('同一份凭据已属于另一个账号：新账号失败，不动原账号的凭据，只回滚自己新建的分组', async () => {
     const h = makeHarness();
     const a = await loginApiKey(h, 'ksk_shared_key_01');
-    const job = h.kiro.startLogin({ method: 'apiKey', apiKey: 'ksk_shared_key_01' });
-    await h.kiro.login.waitForLogin();
-    const st = h.kiro.getLogin(job.loginId);
+    const job = h.start({ method: 'apiKey', apiKey: 'ksk_shared_key_01' });
+    await h.wait(job, 'failed');
+    const st = h.facade.getLogin(job)!;
     expect(st.status).toBe('failed');
     expect(st.error).toContain('这个 Kiro 账号已经添加过了');
     expect(h.server.creds.size).toBe(1);
     expect(h.server.keys.size).toBe(1);
     expect([...h.server.groups]).toEqual([a.id]);
-    await h.kiro.dispose();
+    await h.close();
+  });
+
+  it.each([false, true])('重登只换一代，作废令牌并重置两个引擎：身份变化 %s', async changed => {
+    const h = makeHarness();
+    const db = h.store.accountDb;
+    const scheduler = new Scheduler();
+    const tokens = new KiroTokenSource({ request: vi.fn(), dataDir: () => root, accountDir: id => h.accounts.dirFor(id) ?? null });
+    const forget = vi.spyOn(tokens, 'forget');
+    const state = { installed: false, duplicates: 0, login: null };
+    const source = { supportsSnapshotRefresh: () => false, refreshSnapshot: async () => false, isLoggingIn: () => false };
+    const onGenerationChange = vi.fn((key: { id: string }, _changed: boolean, kiro: boolean) => {
+      if (kiro) tokens.forget(key.id);
+    });
+    const service = new AccountService({ db, scheduler, onGenerationChange, broadcast: vi.fn(), running: () => 0, occupied: () => false,
+      families: () => ({ claude: state, agy: state, codex: state, dsh: state, pi: state,
+        codebuddy: { ...state, localImport: { available: false, added: false, nickname: null } } }),
+      sources: { claude: { isLoggingIn: () => false, observeStatus: async () => false }, agy: source, codex: source, dsh: source, pi: source, codebuddy: source },
+      usage: async () => null, balance: async () => null, record: vi.fn(), cleanupKiro: async () => 'retry' });
+    try {
+      const original = 'first@example.test';
+      const next = changed ? 'next@example.test' : original;
+      h.server.emailOf = () => original;
+      const { id } = await loginApiKey(h, 'ksk_first_key_001');
+      const key = { family: 'claude', id } as const;
+      const before = db.get(key)!;
+      expect(before.identityHash).toBe(hashEmail(original));
+      h.server.emailOf = () => next;
+      await h.wait(h.start({ accountId: id, method: 'apiKey', apiKey: 'ksk_second_key_002' }), 'done');
+      expect(db.get(key)).toMatchObject({ generation: before.generation + 1, identityHash: hashEmail(next),
+        api: { kiroEmail: next }, observation: { login: { status: 'loggedIn' } } });
+      expect(onGenerationChange.mock.calls).toEqual([[key, true, true]]);
+      expect(forget.mock.calls).toEqual([[id]]);
+      expect(h.reset.mock.calls).toEqual([['kirocli', id], ['claude', id]]);
+    } finally {
+      service.stop();
+      await scheduler.shutdown();
+      await h.close();
+    }
+  });
+
+  it.each(['会话', '进程'])('取消新增时保留仍被%s占用的 Kiro 目录，但回收服务资源', async mode => {
+    let occupied = '';
+    const h = makeHarness({ processes: id => Number(mode === '进程' && id === occupied) });
+    const gate = deferred();
+    const entered = deferred();
+    h.server.beforeModels = () => { entered.resolve(); return gate.promise; };
+    const job = h.start({ method: 'apiKey', apiKey: 'ksk_cancel_me_01' });
+    try {
+      await entered.promise;
+      const dirs = [...h.facade.activeStagingDirs()];
+      expect(dirs).toHaveLength(1);
+      const dir = dirs[0]!;
+      occupied = path.basename(dir);
+      if (mode === '会话') h.runningMap.set(occupied, 1);
+      const file = path.join(dir, 'occupied');
+      fs.writeFileSync(file, 'keep');
+      const cancelled = h.facade.cancelLogin(job);
+      gate.resolve();
+      await cancelled;
+      expect(fs.readFileSync(file, 'utf8')).toBe('keep');
+      expect(h.server.creds.size).toBe(0);
+      expect(h.server.groups.size).toBe(0);
+      expect(h.accounts.listKiroAccounts()).toEqual([]);
+    } finally {
+      gate.resolve();
+      await h.close();
+    }
   });
 
   it('登录被取消：服务里不留数据', async () => {
     const h = makeHarness();
-    h.server.balanceFail = () => true;
+    const gate = deferred();
+    h.server.beforeModels = () => gate.promise;
     const before = fs.readdirSync(root);
-    const discard = h.accounts.discardKiroDir.bind(h.accounts);
-    const cleanup = vi.spyOn(h.accounts, 'discardKiroDir').mockImplementationOnce(dir => {
-      expect(() => h.kiro.startLogin({ method: 'builderId' })).toThrow('正在进行');
-      discard(dir);
-    });
-    const job = h.kiro.startLogin({ method: 'apiKey', apiKey: 'ksk_cancel_me_01' });
-    h.kiro.cancelLogin(job.loginId);
-    expect(h.kiro.getLogin(job.loginId)).toMatchObject({ status: 'failed', error: '已取消', url: null, userCode: null });
-    await h.kiro.login.waitForLogin();
+    const cleanup = vi.spyOn(h.accounts, 'isDirProtected');
+    const job = h.start({ method: 'apiKey', apiKey: 'ksk_cancel_me_01' });
+    await h.wait(job, 'waiting');
+    await expect(h.begin()).rejects.toThrow('正在进行');
+    const cancelled = h.facade.cancelLogin(job);
+    gate.resolve();
+    await cancelled;
+    expect(h.facade.getLogin(job)!).toMatchObject({ status: 'failed', error: stopReason('已取消') });
+    expect(h.facade.getLogin(job)?.waiting).toBeUndefined();
+    await h.wait(job, 'failed');
     expect(cleanup).toHaveBeenCalledOnce();
     expect(fs.readdirSync(root)).toEqual(before);
-    expect(h.kiro.getLogin(job.loginId).status).not.toBe('done');
+    expect(h.facade.getLogin(job)!.status).not.toBe('done');
     expect(h.server.creds.size).toBe(0);
     expect(h.server.groups.size).toBe(0);
     expect(h.accounts.listKiroAccounts()).toEqual([]);
-    await h.kiro.dispose();
+    await h.close();
   });
 
   it('管理门面：只 stat 两个导入路径，不读文件、不查账号或探测引擎和服务', async () => {
@@ -1342,7 +1458,7 @@ describe('账号与内置服务的映射（添加、回滚、重新登录、移�
       expect(h.server.calls).toEqual([]);
     } finally {
       for (const spy of [read, stat, status, ...unused]) spy.mockRestore();
-      await h.kiro.dispose();
+      await h.close();
     }
   });
 
@@ -1377,47 +1493,50 @@ describe('账号与内置服务的映射（添加、回滚、重新登录、移�
     const opts = { method: 'builderId', accountId: id };
     vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
     let closing: Promise<void> | undefined;
+    const job = h.start(opts);
     try {
-      const job = h.kiro.startLogin(opts);
       await vi.advanceTimersByTimeAsync(5);
       await entered.promise;
-      const waiting = h.kiro.getLogin(job.loginId);
-      expect(waiting).toMatchObject({ status: 'waiting', url: 'https://example.test/device', userCode: 'mock' });
-      expect(h.kiro.login.currentLogin()).toEqual(waiting);
-      if (reason === '已取消') h.kiro.cancelLogin(job.loginId);
+      const waiting = h.facade.getLogin(job)!;
+      expect(waiting.status).toBe('waiting');
+      expect(waiting.waiting).toMatchObject({ url: 'https://example.test/device', userCode: 'mock' });
+      expect(h.facade.listLogins()).toMatchObject([{ flowId: job, hasWaitingPrompt: true }]);
+      if (reason === '已取消') void h.facade.cancelLogin(job);
       if (reason === '登录超时') await vi.advanceTimersByTimeAsync(995);
-      if (reason === '服务已关闭') closing = h.kiro.dispose();
-      const failed = { ...waiting, status: 'failed', url: null, userCode: null, error: reason };
-      expect(h.kiro.login.currentLogin()).toEqual(failed);
-      expect(h.kiro.getLogin(job.loginId)).toEqual(failed);
-      h.kiro.cancelLogin(job.loginId);
+      if (reason === '服务已关闭') closing = h.close();
+      const failed = h.facade.getLogin(job)!;
+      expect(failed).toMatchObject({ status: 'waiting', stopping: true });
+      expect(h.facade.getLogin(job)?.waiting).toBeUndefined();
+      expect(h.facade.listLogins()).toMatchObject([{ flowId: job, stopping: true, hasWaitingPrompt: false }]);
+      expect(h.facade.getLogin(job)!).toEqual(failed);
+      void h.facade.cancelLogin(job);
       await vi.advanceTimersByTimeAsync(30_000);
-      expect(h.kiro.getLogin(job.loginId)).toEqual(failed);
+      expect(h.facade.getLogin(job)!).toEqual(failed);
       expect(h.kiro.isLoggingIn(id)).toBe(true);
-      expect(peer.kiro.login.currentLogin()).toBeNull();
+      expect(peer.facade.listLogins()).toEqual([]);
       expect(peer.accounts.isLoggingIn(id)).toBe(true);
       for (const client of [h, peer]) {
-        expect(() => client.kiro.startLogin(opts)).toThrow('正在进行');
-        expect(() => client.kiro.startLogin({ method: 'builderId' })).toThrow('正在进行');
+        await expect(client.begin(id)).rejects.toThrow('正在进行');
+        await expect(client.begin()).rejects.toThrow('正在进行');
         await expect(client.accounts.remove(id)).rejects.toThrow('正在登录');
       }
       gate.resolve();
-      await h.kiro.login.waitForLogin();
-      expect(h.kiro.getLogin(job.loginId)).toEqual(failed);
+      await vi.advanceTimersByTimeAsync(1);
+      expect(await h.wait(job, 'failed')).toMatchObject({ error: stopReason(reason), stopping: false });
       expect(h.kiro.isLoggingIn(id)).toBe(false);
       expect(peer.accounts.isLoggingIn(id)).toBe(false);
       expect(tokens).toBe(1);
       expect(h.server.calls).toHaveLength(calls);
       expect(h.store.accountDb.revision).toBe(revision);
       expect(fs.readFileSync(path.join(dir, 'cosyee-api.json')).equals(before)).toBe(true);
-      if (closing) expect(() => h.kiro.startLogin(opts)).toThrow('服务已关闭');
+      if (closing) expect(() => h.start(opts)).toThrow('正在关闭');
       await peer.accounts.remove(id);
     } finally {
       vi.useRealTimers();
       gate.resolve();
-      await h.kiro.login.waitForLogin();
-      await (closing ?? h.kiro.dispose());
-      await peer.kiro.dispose();
+      await h.wait(job, 'failed');
+      await (closing ?? h.close());
+      await peer.close();
     }
   });
 
@@ -1436,19 +1555,21 @@ describe('账号与内置服务的映射（添加、回滚、重新登录、移�
       return Response.json({ deviceCode: 'test', verificationUri: 'https://example.test/device', userCode: 'mock' });
     } });
     const { id } = await loginApiKey(h, 'ksk_first_key_001');
-    const job = h.kiro.startLogin({ method: 'builderId', accountId: id });
+    const job = h.start({ method: 'builderId', accountId: id });
     try {
       await entered.promise;
-      h.kiro.cancelLogin(job.loginId);
+      void h.facade.cancelLogin(job);
       expect(h.kiro.isLoggingIn(id)).toBe(true);
-      expect(h.kiro.getLogin(job.loginId)).toMatchObject({ status: 'failed', error: '已取消', url: null, userCode: null });
+      expect(h.facade.getLogin(job)!).toMatchObject({ status: 'waiting', stopping: true });
+      expect(h.facade.getLogin(job)?.waiting).toBeUndefined();
     } finally {
       gate.resolve();
-      await h.kiro.login.waitForLogin();
-      await h.kiro.dispose();
+      await h.wait(job, 'failed');
+      await h.close();
     }
     expect(calls.at(-1)).toBe(stage);
-    expect(h.kiro.login.currentLogin()).toMatchObject({ status: 'failed', error: '已取消', url: null, userCode: null });
+    expect(h.facade.getLogin(job)).toMatchObject({ status: 'failed', error: stopReason('已取消') });
+    expect(h.facade.getLogin(job)?.waiting).toBeUndefined();
     expect(h.kiro.isLoggingIn(id)).toBe(false);
   });
 
@@ -1474,13 +1595,14 @@ describe('账号与内置服务的映射（添加、回滚、重新登录、移�
     const entered = deferred();
     const gate = deferred();
     h.server.beforeCredentialDelete = () => { entered.resolve(); return gate.promise; };
-    h.server.beforeModels = async () => h.kiro.cancelLogin(job.loginId);
-    const job = h.kiro.startLogin(opts);
+    h.server.beforeModels = async () => void h.facade.cancelLogin(job);
+    const job = h.start(opts);
     try {
       await entered.promise;
-      expect(h.kiro.getLogin(job.loginId)).toMatchObject({ status: 'failed', error: '已取消', url: null, userCode: null });
+      expect(h.facade.getLogin(job)!).toMatchObject({ status: 'waiting', stopping: true });
+      expect(h.facade.getLogin(job)?.waiting).toBeUndefined();
       expect(peer.kiro.isLoggingIn(id)).toBe(true);
-      expect(() => peer.kiro.startLogin(opts)).toThrow('正在进行');
+      await expect(peer.begin(id)).rejects.toThrow('正在进行');
       await expect(peer.accounts.remove(id)).rejects.toThrow('正在登录');
       // 模拟另一路旧写入留下墓碑，清理协调器仍须看到原任务占用。
       db.write([{ op: 'remove', key, at: Date.now() }]);
@@ -1489,7 +1611,7 @@ describe('账号与内置服务的映射（添加、回滚、重新登录、移�
       expect(h.server.creds.size).toBe(2);
       expect(fs.readFileSync(path.join(dir, 'cosyee-api.json')).equals(original)).toBe(true);
       gate.resolve();
-      await h.kiro.login.waitForLogin();
+      expect((await h.wait(job, 'failed')).error).toBe(stopReason('已取消'));
       expect([...h.server.creds.keys()]).toEqual([1]);
       expect(peer.accounts.isLoggingIn(id)).toBe(false);
       await purge({ ...key, confirm: 'purge' });
@@ -1500,9 +1622,9 @@ describe('账号与内置服务的映射（添加、回滚、重新登录、移�
       if (priorCodexHome === undefined) delete process.env.CODEX_HOME;
       else process.env.CODEX_HOME = priorCodexHome;
       gate.resolve();
-      await h.kiro.login.waitForLogin();
-      await peer.kiro.dispose();
-      await h.kiro.dispose();
+      await h.wait(job, 'failed');
+      await peer.close();
+      await h.close();
     }
   });
 
@@ -1515,7 +1637,7 @@ describe('账号与内置服务的映射（添加、回滚、重新登录、移�
     const before = fs.readFileSync(path.join(dir, 'cosyee-api.json'));
     const entered = deferred();
     const gate = deferred();
-    const commit = vi.spyOn(h.accounts, 'commitReloginKiro');
+    const commit = vi.spyOn(h.store.accountDb, 'write');
     let rejected = false;
     vi.spyOn(h.kiro.admin, 'relogin').mockImplementationOnce(async params => {
       entered.resolve();
@@ -1525,41 +1647,46 @@ describe('账号与内置服务的映射（添加、回滚、重新登录、移�
       return { method: 'apiKey', credentialId: 1, keyId: 1 };
     });
     const opts = { method: 'apiKey', accountId: id, apiKey: 'ksk_second_key_002' };
-    const job = h.kiro.startLogin(opts);
+    const job = h.start(opts);
     try {
       await entered.promise;
-      await h.kiro.dispose();
-      h.kiro.disposeSync();
-      expect(h.kiro.getLogin(job.loginId)).toMatchObject({ status: 'failed', error: '服务已关闭', url: null, userCode: null });
+      const closing = h.close();
+      expect(h.facade.getLogin(job)!).toMatchObject({ stopping: true });
+      expect(h.facade.getLogin(job)?.waiting).toBeUndefined();
       expect(peer.accounts.isLoggingIn(id)).toBe(true);
-      expect(() => peer.kiro.startLogin(opts)).toThrow('正在进行');
+      await expect(peer.begin(id)).rejects.toThrow('正在进行');
       gate.resolve();
-      await h.kiro.login.waitForLogin();
+      await h.wait(job, 'failed');
+      await closing;
+      h.kiro.disposeSync();
+      expect(h.facade.getLogin(job)?.error).toBe(stopReason('服务已关闭'));
       expect(rejected).toBe(true);
       expect(commit).not.toHaveBeenCalled();
-      expect(h.kiro.getLogin(job.loginId).status).toBe('failed');
+      expect(h.facade.getLogin(job)!.status).toBe('failed');
       expect(peer.store.accountDb.get(key)!.generation).toBe(generation);
       expect(fs.readFileSync(path.join(dir, 'cosyee-api.json')).equals(before)).toBe(true);
-      const next = peer.kiro.startLogin(opts);
-      await peer.kiro.login.waitForLogin();
-      expect(peer.kiro.getLogin(next.loginId).status).toBe('done');
+      const next = peer.start(opts);
+      await peer.wait(next, 'done');
+      expect(peer.facade.getLogin(next)!.status).toBe('done');
       expect(peer.store.accountDb.get(key)!.generation).toBe(generation + 1);
     } finally {
       gate.resolve();
-      await h.kiro.login.waitForLogin();
-      await peer.kiro.dispose();
-      await h.kiro.dispose();
+      await h.wait(job, 'failed');
+      await peer.close();
+      await h.close();
     }
   });
 
-  it('无进程的同步导入失败直接释放，失败态仍可按 loginId 查询', async () => {
+  it('无进程的导入失败直接释放，失败态仍可按 flowId 查询', async () => {
     const h = makeHarness();
     const { id } = await loginApiKey(h, 'ksk_first_key_001');
-    const job = h.kiro.startLogin({ method: 'kiroIde', accountId: id });
-    expect(h.kiro.getLogin(job.loginId)).toMatchObject({ status: 'failed', url: null, userCode: null });
+    const job = h.start({ method: 'kiroIde', accountId: id });
+    await h.wait(job, 'failed');
+    expect(h.facade.getLogin(job)!).toMatchObject({ status: 'failed' });
+    expect(h.facade.getLogin(job)?.waiting).toBeUndefined();
     expect(h.kiro.isLoggingIn(id)).toBe(false);
     await h.accounts.remove(id);
-    await h.kiro.dispose();
+    await h.close();
   });
 
   it('重新登录：新凭据加入同一分组，旧凭据删除，客户端 Key 不变，其他字段保持', async () => {
@@ -1571,9 +1698,9 @@ describe('账号与内置服务的映射（添加、回滚、重新登录、移�
     const key = { family: 'claude' as const, id };
     const generation = h.store.accountDb.get(key)!.generation;
 
-    const job = h.kiro.startLogin({ method: 'apiKey', accountId: id, apiKey: 'ksk_second_key_002' });
-    await h.kiro.login.waitForLogin();
-    expect(h.kiro.getLogin(job.loginId).status).toBe('done');
+    const job = h.start({ method: 'apiKey', accountId: id, apiKey: 'ksk_second_key_002' });
+    await h.wait(job, 'done');
+    expect(h.facade.getLogin(job)!.status).toBe('done');
     expect(h.store.accountDb.get(key)!.generation).toBe(generation + 1);
     expect(h.kiro.isLoggingIn(id)).toBe(false);
 
@@ -1590,7 +1717,7 @@ describe('账号与内置服务的映射（添加、回滚、重新登录、移�
     expect(h.server.creds.get(newId)!.body.kiroApiKey).toBe('ksk_second_key_002');
     expect(h.server.keys.size).toBe(1);
     expect(h.server.groups.size).toBe(1);
-    await h.kiro.dispose();
+    await h.close();
   });
 
   it.each(['取消', '代次变化', '停用', '移除', 'SQL 失败'])('重登等待模型时%s：不提前换文件；失败保留旧凭据且仅回滚新增项', async reason => {
@@ -1604,14 +1731,14 @@ describe('账号与内置服务的映射（添加、回滚、重新登录、移�
     const gate = deferred();
     const entered = deferred();
     h.server.beforeModels = () => { entered.resolve(); return gate.promise; };
-    const job = h.kiro.startLogin({ method: 'apiKey', accountId: id, apiKey: 'ksk_second_key_002' });
+    const job = h.start({ method: 'apiKey', accountId: id, apiKey: 'ksk_second_key_002' });
     await entered.promise;
     const write = vi.spyOn(db, 'write');
     try {
       expect(h.kiro.isLoggingIn(id)).toBe(true);
       expect(h.server.creds.size).toBe(2);
       expect(fs.readFileSync(path.join(dir, 'cosyee-api.json')).equals(original)).toBe(true);
-      if (reason === '取消') h.kiro.cancelLogin(job.loginId);
+      if (reason === '取消') void h.facade.cancelLogin(job);
       if (reason === '代次变化') db.write([{ op: 'invalidate', key }]);
       if (reason === '停用') db.write([{ op: 'patch', key, patch: { disabled: true } }]);
       if (reason === '移除') {
@@ -1621,51 +1748,53 @@ describe('账号与内置服务的映射（添加、回滚、重新登录、移�
       if (reason === 'SQL 失败') write.mockImplementationOnce(() => { throw new Error('synthetic SQL private error'); });
     } finally {
       gate.resolve();
-      await h.kiro.login.waitForLogin();
+      await h.wait(job, 'failed');
       write.mockRestore();
     }
-    expect(h.kiro.getLogin(job.loginId).status).toBe('failed');
-    expect(h.kiro.getLogin(job.loginId).error).not.toContain('synthetic SQL private error');
+    expect(h.facade.getLogin(job)!.status).toBe('failed');
+    expect(h.facade.getLogin(job)!.error).not.toContain('synthetic SQL private error');
     expect(h.kiro.isLoggingIn(id)).toBe(false);
     expect(fs.readFileSync(path.join(dir, 'cosyee-api.json')).equals(original)).toBe(true);
     expect([...h.server.creds.keys()]).toEqual(originalIds);
     expect(h.server.keys.size).toBe(1);
     expect(db.get(key)?.api).toEqual(old.api);
-    await h.kiro.dispose();
+    await h.close();
   });
 
   it('重登成功后旧凭据才可回收；提交后新增共享时保留旧凭据并报告', async () => {
     const h = makeHarness();
     const { id } = await loginApiKey(h, 'ksk_first_key_001');
     const old = [...h.server.creds.values()][0]!;
-    const commit = h.accounts.commitReloginKiro.bind(h.accounts);
-    vi.spyOn(h.accounts, 'commitReloginKiro').mockImplementationOnce((...args) => {
+    const commit = h.store.accountDb.write.bind(h.store.accountDb);
+    vi.spyOn(h.store.accountDb, 'write').mockImplementationOnce((...args) => {
       expect(h.server.creds.has(old.id)).toBe(true);
-      commit(...args);
+      const result = commit(...args);
       old.groups.push('shared');
+      return result;
     });
-    const job = h.kiro.startLogin({ method: 'apiKey', accountId: id, apiKey: 'ksk_second_key_002' });
-    await h.kiro.login.waitForLogin();
-    expect(h.kiro.getLogin(job.loginId).status).toBe('done');
+    const job = h.start({ method: 'apiKey', accountId: id, apiKey: 'ksk_second_key_002' });
+    await h.wait(job, 'done');
+    expect(h.facade.getLogin(job)!.status).toBe('done');
     expect(h.server.creds.size).toBe(2);
     expect(h.server.callsOf('DELETE')).toEqual([]);
     expect(h.logs).toContain('未能确认旧凭据回收，需人工核对');
-    await h.kiro.dispose();
+    await h.close();
   });
 
   it('新建登记失败且分组被额外 Key 使用时不回滚共享组，不解绑其他 Key', async () => {
     const h = makeHarness();
-    vi.spyOn(h.accounts, 'commitNewKiro').mockImplementationOnce(id => {
+    vi.spyOn(h.store.accountDb, 'write').mockImplementationOnce(changes => {
+      const id = changes.find(c => c.op === 'add')!.account.id;
       h.server.keys.set(88, { id: 88, key: 'synthetic', group: id, name: 'other' });
       throw new Error('synthetic SQL failure');
     });
-    const job = h.kiro.startLogin({ method: 'apiKey', apiKey: 'ksk_first_key_001' });
-    await h.kiro.login.waitForLogin();
-    expect(h.kiro.getLogin(job.loginId).status).toBe('failed');
+    const job = h.start({ method: 'apiKey', apiKey: 'ksk_first_key_001' });
+    await h.wait(job, 'failed');
+    expect(h.facade.getLogin(job)!.status).toBe('failed');
     expect(h.server.callsOf('DELETE')).toEqual([]);
     expect(h.server.groups.has(h.server.keys.get(88)!.group)).toBe(true);
     expect(h.logs).toContain('未能确认新建资源回滚，需人工核对');
-    await h.kiro.dispose();
+    await h.close();
   });
 
   it('重新登录失败：新凭据被删，旧凭据与配置原样保留；有执行中会话时 409', async () => {
@@ -1675,19 +1804,19 @@ describe('账号与内置服务的映射（添加、回滚、重新登录、移�
     const origCreds = [...h.server.creds.keys()];
 
     h.runningMap.set(id, 1);
-    expect(() => h.kiro.startLogin({ method: 'apiKey', accountId: id, apiKey: 'ksk_valid_key_002' })).toThrow('正在执行');
+    expect((await h.wait(h.start({ method: 'apiKey', accountId: id, apiKey: 'ksk_valid_key_002' }), 'failed')).error).toContain('正在执行');
     h.runningMap.set(id, 0);
 
     h.server.balanceFail = (c) => c.body.kiroApiKey === 'ksk_bad_relogin_999';
-    const job = h.kiro.startLogin({ method: 'apiKey', accountId: id, apiKey: 'ksk_bad_relogin_999' });
-    await h.kiro.login.waitForLogin();
-    const st = h.kiro.getLogin(job.loginId);
+    const job = h.start({ method: 'apiKey', accountId: id, apiKey: 'ksk_bad_relogin_999' });
+    await h.wait(job, 'failed');
+    const st = h.facade.getLogin(job)!;
     expect(st.status).toBe('failed');
     expect(st.error).not.toContain('ksk_leaked_secret_xyz');
     expect([...h.server.creds.keys()]).toEqual(origCreds);
     expect(fs.readFileSync(path.join(dir, 'cosyee-api.json'), 'utf8')).toBe(origCfg);
     expect(h.accounts.listKiroAccounts().map((a) => a.id)).toEqual([id]);
-    await h.kiro.dispose();
+    await h.close();
   });
 
   it('重新登录用服务里已存在的同一份凭据：视为成功，凭据与 Key 都不变', async () => {
@@ -1695,12 +1824,12 @@ describe('账号与内置服务的映射（添加、回滚、重新登录、移�
     h.server.identifyDuplicate = true;
     const { id, dir } = await loginApiKey(h, 'ksk_same_key_0001');
     const before = fs.readFileSync(path.join(dir, 'cosyee-api.json'), 'utf8');
-    const job = h.kiro.startLogin({ method: 'apiKey', accountId: id, apiKey: 'ksk_same_key_0001' });
-    await h.kiro.login.waitForLogin();
-    expect(h.kiro.getLogin(job.loginId).status).toBe('done');
+    const job = h.start({ method: 'apiKey', accountId: id, apiKey: 'ksk_same_key_0001' });
+    await h.wait(job, 'done');
+    expect(h.facade.getLogin(job)!.status).toBe('done');
     expect(fs.readFileSync(path.join(dir, 'cosyee-api.json'), 'utf8')).toBe(before);
     expect(h.server.creds.size).toBe(1);
-    await h.kiro.dispose();
+    await h.close();
   });
 
   it.each(['重复但没有来源 ID', '明确属于另一账号'])('重登凭据%s：不能报告成功，原配置与两方绑定不变', async kind => {
@@ -1711,16 +1840,16 @@ describe('账号与内置服务的映射（添加、回滚、重新登录、移�
     const snapshot = () => [a, b].map(({ dir }) => fs.readFileSync(path.join(dir, 'cosyee-api.json')));
     const before = snapshot();
     const revision = h.store.accountDb.revision;
-    const job = h.kiro.startLogin({ method: 'apiKey', accountId: a.id,
+    const job = h.start({ method: 'apiKey', accountId: a.id,
       apiKey: h.server.identifyDuplicate ? 'ksk_other_key_0002' : 'ksk_same_key_0001' });
-    await h.kiro.login.waitForLogin();
-    expect(h.kiro.getLogin(job.loginId)).toMatchObject({ status: 'failed', error: expect.stringContaining('无法确认') });
+    await h.wait(job, 'failed');
+    expect(h.facade.getLogin(job)!).toMatchObject({ status: 'failed', error: expect.stringContaining('无法确认') });
     expect(snapshot().every((raw, i) => raw.equals(before[i]!))).toBe(true);
     expect(h.store.accountDb.revision).toBe(revision);
     expect(h.server.callsOf('DELETE')).toEqual([]);
     expect(h.server.creds.size).toBe(2);
     expect(h.server.keys.size).toBe(2);
-    await h.kiro.dispose();
+    await h.close();
   });
 
   it('同一个登录邮箱不能添加两次；重新登录成别的已添加账号时拒绝，原凭据不动', async () => {
@@ -1731,9 +1860,9 @@ describe('账号与内置服务的映射（添加、回滚、重新登录、移�
     const credsBefore = [...h.server.creds.keys()];
 
     // 同邮箱（大小写不同）的另一份凭据：失败，服务里新建的分组 / 凭据 / Key 全部回滚，不留目录
-    const job = h.kiro.startLogin({ method: 'apiKey', apiKey: 'ksk_acc_a_0002' });
-    await h.kiro.login.waitForLogin();
-    expect(h.kiro.getLogin(job.loginId)).toMatchObject({ status: 'failed', error: '这个 Kiro 账号已经添加过了' });
+    const job = h.start({ method: 'apiKey', apiKey: 'ksk_acc_a_0002' });
+    await h.wait(job, 'failed');
+    expect(h.facade.getLogin(job)!).toMatchObject({ status: 'failed', error: '这个账号已经添加过了' });
     expect([...h.server.creds.keys()]).toEqual(credsBefore);
     expect(h.server.groups.size).toBe(2);
     expect(h.server.keys.size).toBe(2);
@@ -1741,21 +1870,21 @@ describe('账号与内置服务的映射（添加、回滚、重新登录、移�
 
     // 账号 b 重新登录成了 a 的邮箱：拒绝，b 的旧凭据和配置不变
     const cfgB = fs.readFileSync(path.join(b.dir, 'cosyee-api.json'), 'utf8');
-    const job2 = h.kiro.startLogin({ method: 'apiKey', accountId: b.id, apiKey: 'ksk_acc_a_0003' });
-    await h.kiro.login.waitForLogin();
-    expect(h.kiro.getLogin(job2.loginId).status).toBe('failed');
-    expect(h.kiro.getLogin(job2.loginId).error).toContain('已经添加过了');
+    const job2 = h.start({ method: 'apiKey', accountId: b.id, apiKey: 'ksk_acc_a_0003' });
+    await h.wait(job2, 'failed');
+    expect(h.facade.getLogin(job2)!.status).toBe('failed');
+    expect(h.facade.getLogin(job2)!.error).toContain('已经添加过了');
     expect([...h.server.creds.keys()]).toEqual(credsBefore);
     expect(fs.readFileSync(path.join(b.dir, 'cosyee-api.json'), 'utf8')).toBe(cfgB);
 
     // 自己用同一个邮箱重新登录可以
-    const job3 = h.kiro.startLogin({ method: 'apiKey', accountId: a.id, apiKey: 'ksk_acc_a_0004' });
-    await h.kiro.login.waitForLogin();
-    expect(h.kiro.getLogin(job3.loginId).status).toBe('done');
-    await h.kiro.dispose();
+    const job3 = h.start({ method: 'apiKey', accountId: a.id, apiKey: 'ksk_acc_a_0004' });
+    await h.wait(job3, 'done');
+    expect(h.facade.getLogin(job3)!.status).toBe('done');
+    await h.close();
   });
 
-  it.each(['缺省', 'null', '空字符串'])('目标邮箱%s：可新建，重登和额度同步保留已有邮箱', async kind => {
+  it.each(['缺省', 'null', '空字符串'])('目标邮箱%s：可新建，重登换凭据不沿用旧邮箱，额度同步也不复用旧身份', async kind => {
     const h = makeHarness();
     const noEmail = (rows: Record<string, unknown>[]) => {
       const target = rows.at(-1);
@@ -1772,14 +1901,16 @@ describe('账号与内置服务的映射（添加、回滚、重新登录、移�
     await h.kiro.balance(id);
     expect(storedApi(h, id).kiroEmail).toBe(email);
     h.server.credentialList = noEmail;
-    const job = h.kiro.startLogin({ method: 'apiKey', accountId: id, apiKey: 'ksk_second_key_002' });
-    await h.kiro.login.waitForLogin();
-    expect(h.kiro.getLogin(job.loginId).status).toBe('done');
+    const job = h.start({ method: 'apiKey', accountId: id, apiKey: 'ksk_second_key_002' });
+    await h.wait(job, 'done');
+    expect(h.facade.getLogin(job)!.status).toBe('done');
     expect([...h.server.creds.keys()]).toEqual([2]);
     await h.kiro.balance(id);
-    expect(readApiConfig(dir)?.kiro).toMatchObject({ email, credentialId: 2 });
-    expect(storedApi(h, id).kiroEmail).toBe(email);
-    await h.kiro.dispose();
+    expect(readApiConfig(dir)?.kiro).toMatchObject({ credentialId: 2 });
+    expect(readApiConfig(dir)?.kiro).not.toHaveProperty('email');
+    expect(storedApi(h, id).kiroEmail).toBeUndefined();
+    expect(h.store.accountDb.get({ family: 'claude', id })?.identityHash).toBeUndefined();
+    await h.close();
   });
 
   it.each(['读取失败', '缺行', '邮箱错形', '邮箱不合法', '分组不符'])('凭据列表%s：新建与重登拒绝登记，复核恢复后只回滚新增项，余额不清空邮箱', async kind => {
@@ -1802,9 +1933,9 @@ describe('账号与内置服务的映射（添加、回滚、重新登录、移�
     };
     for (const accountId of [undefined, id]) {
       failOnce(h.server.nextCred);
-      const job = h.kiro.startLogin({ method: 'apiKey', accountId, apiKey: 'ksk_second_key_002' });
-      await h.kiro.login.waitForLogin();
-      expect(h.kiro.getLogin(job.loginId)).toMatchObject({ status: 'failed', error: '无法核实 Kiro 凭据邮箱' });
+      const job = h.start({ method: 'apiKey', accountId, apiKey: 'ksk_second_key_002' });
+      await h.wait(job, 'failed');
+      expect(h.facade.getLogin(job)!).toMatchObject({ status: 'failed', error: '无法核实 Kiro 凭据邮箱' });
       expect(h.store.accountDb.revision).toBe(revision);
       expect([...h.server.creds.keys()]).toEqual([1]);
       expect([...h.server.keys.keys()]).toEqual([1]);
@@ -1815,7 +1946,7 @@ describe('账号与内置服务的映射（添加、回滚、重新登录、移�
     expect(fs.readFileSync(path.join(dir, 'cosyee-api.json')).equals(before)).toBe(true);
     expect(storedApi(h, id).kiroEmail).toBe('old@example.test');
     expect(h.logs.join(' ')).not.toContain('synthetic private response');
-    await h.kiro.dispose();
+    await h.close();
   });
 
   it.each(['新建', '重登'])('%s查重和回滚时均无法获取凭据列表，不猜测归属，不发 DELETE', async kind => {
@@ -1824,16 +1955,16 @@ describe('账号与内置服务的映射（添加、回滚、重新登录、移�
     const before = fs.readFileSync(path.join(dir, 'cosyee-api.json'));
     const revision = h.store.accountDb.revision;
     h.server.credentialList = rows => rows.length > 1 ? 503 : undefined;
-    const job = h.kiro.startLogin({ method: 'apiKey', accountId: kind === '重登' ? id : undefined, apiKey: 'ksk_second_key_002' });
-    await h.kiro.login.waitForLogin();
-    expect(h.kiro.getLogin(job.loginId)).toMatchObject({ status: 'failed', error: '无法核实 Kiro 凭据邮箱' });
+    const job = h.start({ method: 'apiKey', accountId: kind === '重登' ? id : undefined, apiKey: 'ksk_second_key_002' });
+    await h.wait(job, 'failed');
+    expect(h.facade.getLogin(job)!).toMatchObject({ status: 'failed', error: '无法核实 Kiro 凭据邮箱' });
     expect(h.store.accountDb.revision).toBe(revision);
     expect(fs.readFileSync(path.join(dir, 'cosyee-api.json')).equals(before)).toBe(true);
     expect(h.server.callsOf('DELETE')).toEqual([]);
     expect(h.server.creds.size).toBe(2);
     expect(h.server.keys.has(1)).toBe(true);
     expect(h.logs.some(msg => msg.includes('需人工核对'))).toBe(true);
-    await h.kiro.dispose();
+    await h.close();
   });
 
   it('历史重复的 Kiro 账号（同一邮箱）：列表隐藏后来的，按类型计数，dedupe 仅软移除', async () => {
@@ -1851,8 +1982,11 @@ describe('账号与内置服务的映射（添加、回滚、重新登录、移�
     expect(l.list.filter((x) => x.kiro).map((x) => x.id)).toEqual([a.id, c.id]);
     expect(l.duplicates).toBe(1);
     expect(l.duplicateKinds).toEqual({ kiro: 1 });
-    expect(h.accounts.kiroEmailTaken('dup@EXAMPLE.com')).toBe(true);
-    expect(h.accounts.kiroEmailTaken('c@example.com', c.id)).toBe(false);
+    h.server.emailOf = () => 'dup@EXAMPLE.com';
+    const duplicate = h.start({ method: 'apiKey', apiKey: 'ksk_acc_d_0001' });
+    expect((await h.wait(duplicate, 'failed')).error).toContain('已经添加过了');
+    h.server.emailOf = () => 'c@example.com';
+    await h.wait(h.start({ method: 'apiKey', accountId: c.id, apiKey: 'ksk_acc_c_0002' }), 'done');
 
     const bCred = (readApiConfig(b.dir)!.kiro as { credentialId: number }).credentialId;
     expect(await h.accounts.dedupe()).toEqual({ removed: 1, skipped: 0 });
@@ -1861,7 +1995,7 @@ describe('账号与内置服务的映射（添加、回滚、重新登录、移�
     expect(fs.existsSync(b.dir)).toBe(true);
     expect(h.store.accountDb.get({ family: 'claude', id: b.id })!.removedAt).not.toBeNull();
     expect(h.accounts.list().duplicates).toBeUndefined();
-    await h.kiro.dispose();
+    await h.close();
   });
 
   it('软移除保留目录和外部资源；单独清理只删目标凭据、Key 和分组，不强删', async () => {
@@ -1886,7 +2020,7 @@ describe('账号与内置服务的映射（添加、回滚、重新登录、移�
     await h.accounts.remove(b.id);
     expect(await h.kiro.cleanupRemoved(b.id, b.dir, () => {})).toBe('clean');
     expect(h.server.groups.size + h.server.creds.size + h.server.keys.size).toBe(0);
-    await h.kiro.dispose();
+    await h.close();
   });
 
   it('移除账号时服务已关闭：保留墓碑，清理返回 retry 且不启动', async () => {
@@ -1899,7 +2033,7 @@ describe('账号与内置服务的映射（添加、回滚、重新登录、移�
     expect(await h.kiro.cleanupRemoved(id, dir, () => {})).toBe('retry');
     expect(h.spawned).toHaveLength(1);
     expect(h.server.creds.size).toBe(1);
-    await h.kiro.dispose();
+    await h.close();
   });
 
   it('额度：从服务读取并换算重置时间；写入 cachedBalance 缓存并在移除账号时清理；凭据不在服务里时给出重新登录提示', async () => {
@@ -1918,7 +2052,7 @@ describe('账号与内置服务的映射（添加、回滚、重新登录、移�
     expect(h.kiro.cachedBalance(id)).toEqual(expected);
     await h.kiro.removeAccount(id, dir);
     expect(h.kiro.cachedBalance(id)).toBeNull();
-    await h.kiro.dispose();
+    await h.close();
   });
 
   it('当前额度：成功应答时采样，读取不续期、不补查，回拨、重置及十五分钟边界拒绝历史', async () => {
@@ -1960,7 +2094,7 @@ describe('账号与内置服务的映射（添加、回滚、重新登录、移�
       expect(h.kiro.currentBalance(id)).toBeNull();
       expect(h.kiro.cachedBalance(id)).toEqual(second);
     } finally {
-      await h.kiro.dispose();
+      await h.close();
     }
   });
 
@@ -2006,7 +2140,7 @@ describe('账号与内置服务的映射（添加、回滚、重新登录、移�
       expect(h.kiro.currentBalance(id)).toBeNull();
       expect(h.kiro.cachedBalance(id)).toEqual(first);
     } finally {
-      await h.kiro.dispose();
+      await h.close();
     }
   });
 
@@ -2039,7 +2173,7 @@ describe('账号与内置服务的映射（添加、回滚、重新登录、移�
       expect(h.kiro.currentBalance(id)).toEqual(result === '成功' ? { value: next, fetchedAt } : null);
       expect(h.kiro.cachedBalance(id)).toEqual(result === '成功' ? next : first);
     } finally {
-      await h.kiro.dispose();
+      await h.close();
     }
   });
 
@@ -2056,7 +2190,7 @@ describe('账号与内置服务的映射（添加、回滚、重新登录、移�
       expect(h.kiro.currentBalance(id)).toBeNull();
       expect(h.kiro.cachedBalance(id)).toEqual(first);
     } finally {
-      await h.kiro.dispose();
+      await h.close();
     }
   });
 
@@ -2074,11 +2208,15 @@ describe('账号与内置服务的映射（添加、回滚、重新登录、移�
     });
     const pending = h.kiro.balance(id);
     try {
-      const job = h.kiro.startLogin({ accountId: id, method: 'apiKey', apiKey: 'ksk_balance_second_001' });
+      const loginGate = deferred();
+      h.server.beforeModels = () => loginGate.promise;
+      const job = h.start({ accountId: id, method: 'apiKey', apiKey: 'ksk_balance_second_001' });
+      await h.wait(job, 'waiting');
       expect(h.kiro.cachedBalance(id)).toBeNull();
       await expect(h.kiro.balance(id)).rejects.toMatchObject({ status: 409, message: '账号状态已变化' });
-      await h.kiro.login.waitForLogin();
-      expect(h.kiro.getLogin(job.loginId).status).toBe('done');
+      loginGate.resolve();
+      await h.wait(job, 'done');
+      expect(h.facade.getLogin(job)!.status).toBe('done');
       expect(h.store.accountDb.get(key)!.generation).toBe(generation + 1);
       expect(h.kiro.cachedBalance(id)).toBeNull();
       query.mockResolvedValueOnce(next);
@@ -2092,7 +2230,7 @@ describe('账号与内置服务的映射（添加、回滚、重新登录、移�
     await expect(h.kiro.balance(id)).rejects.toThrow('模拟查询失败');
     expect(h.kiro.cachedBalance(id)).toEqual(next);
     expect(query).toHaveBeenCalledTimes(3);
-    await h.kiro.dispose();
+    await h.close();
   });
 
   it('额度：未注入代次仍兼容旧调用，失败保留缓存，移除清空', async () => {
@@ -2108,7 +2246,7 @@ describe('账号与内置服务的映射（添加、回滚、重新登录、移�
     expect(h.kiro.cachedBalance(id)).toEqual(first);
     await h.kiro.removeAccount(id, dir);
     expect(h.kiro.cachedBalance(id)).toBeNull();
-    await h.kiro.dispose();
+    await h.close();
   });
 
   it('额度：登录期间隐藏，取消后恢复同代缓存', async () => {
@@ -2118,16 +2256,20 @@ describe('账号与内置服务的映射（添加、回滚、重新登录、移�
     const first = await h.kiro.balance(id);
     expect(h.kiro.cachedBalance(id)).toEqual(first);
     expect(h.kiro.currentBalance(id)?.value).toEqual(first);
-    const job = h.kiro.startLogin({ accountId: id, method: 'apiKey', apiKey: 'ksk_balance_old_002' });
+    const loginGate = deferred();
+    h.server.beforeModels = () => loginGate.promise;
+    const job = h.start({ accountId: id, method: 'apiKey', apiKey: 'ksk_balance_old_002' });
+    await h.wait(job, 'waiting');
     expect(h.kiro.cachedBalance(id)).toBeNull();
     expect(h.kiro.currentBalance(id)).toBeNull();
-    h.kiro.cancelLogin(job.loginId);
-    await h.kiro.login.waitForLogin();
-    expect(h.kiro.getLogin(job.loginId).status).toBe('failed');
+    void h.facade.cancelLogin(job);
+    loginGate.resolve();
+    await h.wait(job, 'failed');
+    expect(h.facade.getLogin(job)!.status).toBe('failed');
     expect(h.kiro.cachedBalance(id)).toEqual(first);
     await h.kiro.removeAccount(id, dir);
     expect(h.kiro.cachedBalance(id)).toBeNull();
-    await h.kiro.dispose();
+    await h.close();
   });
 
   it.each(['手动增代', '停用', '移除', '关闭'])('额度：%s 后拒绝在途旧值，读取不发起新请求', async reason => {
@@ -2145,7 +2287,7 @@ describe('账号与内置服务的映射（添加、回滚、重新登录、移�
     if (reason === '手动增代') h.store.accountDb.write([{ op: 'invalidate', key }]);
     if (reason === '停用') h.store.accountDb.write([{ op: 'patch', key, patch: { disabled: true } }]);
     if (reason === '移除') await h.kiro.removeAccount(id, dir);
-    if (reason === '关闭') await h.kiro.dispose();
+    if (reason === '关闭') await h.close();
     expect(h.kiro.cachedBalance(id)).toBeNull();
     expect(h.kiro.currentBalance(id)).toBeNull();
     gate.resolve();
@@ -2155,7 +2297,7 @@ describe('账号与内置服务的映射（添加、回滚、重新登录、移�
     }
     expect(h.kiro.cachedBalance(id)).toBeNull();
     expect(query).toHaveBeenCalledOnce();
-    await h.kiro.dispose();
+    await h.close();
   });
 
   it('邮箱：查额度时从服务同步进账号，列表显示为标题并刷新；读不到时保留旧值', async () => {
@@ -2180,7 +2322,7 @@ describe('账号与内置服务的映射（添加、回滚、重新登录、移�
     await h.kiro.balance(id);
     expect(h.changes.length).toBe(before + 1);
     expect((readApiConfig(dir)!.kiro as { email?: string }).email).toBe('kiro.user@example.com');
-    await h.kiro.dispose();
+    await h.close();
   });
 
   it('额度查询失败返回脱敏的 502', async () => {
@@ -2191,7 +2333,7 @@ describe('账号与内置服务的映射（添加、回滚、重新登录、移�
     expect(err).toBeInstanceOf(Error);
     expect((err as { status?: number }).status).toBe(502);
     expect((err as Error).message).not.toContain('ksk_leaked_secret_xyz');
-    await h.kiro.dispose();
+    await h.close();
   });
 
   it('刷新模型：有变化时写回映射并通知；无变化不通知；拉取失败保留旧映射', async () => {
@@ -2218,7 +2360,7 @@ describe('账号与内置服务的映射（添加、回滚、重新登录、移�
     expect(second).not.toEqual(first);
     expect(h.logs.some((l) => l.includes('刷新 Kiro 模型列表失败'))).toBe(true);
     expect(h.modelsChanged).toEqual([id]);
-    await h.kiro.dispose();
+    await h.close();
   });
 
   it.each(['手工映射', '移除', '停用', '代次变化'])('后台模型请求晚于%s返回时拒绝覆盖且不通知', async reason => {
@@ -2244,7 +2386,7 @@ describe('账号与内置服务的映射（添加、回滚、重新登录、移�
     expect(await request).toBe(false);
     expect(h.modelsChanged).toEqual([]);
     expect(storedApi(h, id).models).toEqual(reason === '手工映射' ? custom : old);
-    await h.kiro.dispose();
+    await h.close();
   });
 
   it('映射候选取消传到 Kiro 模型请求', async () => {
@@ -2266,7 +2408,7 @@ describe('账号与内置服务的映射（添加、回滚、重新登录、移�
       controller.abort();
       expect(network?.aborted).toBe(true);
       expect(await request).toBeNull();
-    } finally { gate.resolve(); await h.kiro.dispose(); }
+    } finally { gate.resolve(); await h.close(); }
   });
 
   it('自定义映射：保存后标记自定义、刷新不覆盖、列表带出；空映射 400、忙会话 409；恢复自动后重新拉取', async () => {
@@ -2302,7 +2444,7 @@ describe('账号与内置服务的映射（添加、回滚、重新登录、移�
       alias: { opus: { id: 'claude-opus-5-5' }, sonnet: { id: 'claude-sonnet-5-5' } },
       extra: [{ id: 'glm-5' }],
     });
-    await h.kiro.dispose();
+    await h.close();
   });
 });
 
@@ -2318,13 +2460,13 @@ describe('随 cosyee 启动与账号凭据状态', () => {
       await expect(h.kiro.balance(id)).rejects.toMatchObject(denied);
       await expect(h.kiro.modelList(id)).rejects.toMatchObject(denied);
       await expect(Promise.resolve().then(() => h.kiro.refreshModels(id))).rejects.toMatchObject(denied);
-      expect(() => h.kiro.startLogin({ method: 'apiKey', apiKey: 'ksk_gate_two_1234567890', accountId: id })).toThrow(blocked);
+      expect((await h.wait(h.start({ method: 'apiKey', apiKey: 'ksk_gate_two_1234567890', accountId: id }), 'failed')).error).toContain(blocked);
       expect(fetch).not.toHaveBeenCalled();
       expect((await loginApiKey(h, 'ksk_gate_new_1234567890')).id).not.toBe(id);
       blocked = undefined;
       expect((await h.kiro.modelList(id)).models.length).toBeGreaterThan(0);
     } finally {
-      await h.kiro.dispose();
+      await h.close();
     }
   });
 
@@ -2338,7 +2480,7 @@ describe('随 cosyee 启动与账号凭据状态', () => {
     expect(h.spawned.length).toBe(1);
     expect(h.kiro.componentService()).toMatchObject({ state: 'ready', enabled: true, accounts: { total: 1 } });
     await h.kiro.stopService(false);
-    await h.kiro.dispose();
+    await h.close();
 
     const h2 = makeHarness();
     h2.kiro.init();
@@ -2388,7 +2530,7 @@ describe('随 cosyee 启动与账号凭据状态', () => {
       expect(h.kiro.peekAccountState(id, generation)).toEqual(initial);
     } finally {
       vi.useRealTimers();
-      await h.kiro.dispose();
+      await h.close();
     }
   });
 
@@ -2444,7 +2586,7 @@ describe('随 cosyee 启动与账号凭据状态', () => {
         for (const spy of spies) spy.mockRestore();
       }
     } finally {
-      await h.kiro.dispose();
+      await h.close();
       vi.useRealTimers();
     }
   });
@@ -2490,7 +2632,7 @@ describe('随 cosyee 启动与账号凭据状态', () => {
       await vi.advanceTimersByTimeAsync(OBSERVATION_TTL_MS);
       expect(h.runtimeChanged).not.toHaveBeenCalled();
     } finally {
-      await h.kiro.dispose();
+      await h.close();
       vi.useRealTimers();
     }
   });
@@ -2526,7 +2668,7 @@ describe('随 cosyee 启动与账号凭据状态', () => {
       expect(peek()).toEqual({ proxy: 'ready', legacy: false, credential: 'unknown' });
       await h.kiro.loadCredentials();
       expect(peek()).toEqual({ proxy: 'ready', legacy: false, credential: 'ok' });
-      await h.kiro.dispose();
+      await h.close();
       expect(peek()).toEqual({ proxy: 'stopped', credential: 'unknown' });
       expect(vi.getTimerCount()).toBe(timers);
       h.runtimeChanged.mockClear();
@@ -2534,7 +2676,7 @@ describe('随 cosyee 启动与账号凭据状态', () => {
       expect(h.runtimeChanged).not.toHaveBeenCalled();
     } finally {
       vi.useRealTimers();
-      await h.kiro.dispose();
+      await h.close();
     }
   });
 
@@ -2560,17 +2702,19 @@ describe('随 cosyee 启动与账号凭据状态', () => {
     expect(list).not.toHaveBeenCalled();
     expect(scan).not.toHaveBeenCalled();
     h.server.beforeCredentialDelete = () => { entered.resolve(); return gate.promise; };
-    const job = h.kiro.startLogin({ method: 'builderId', accountId: id });
+    const job = h.start({ method: 'builderId', accountId: id });
     try {
       await entered.promise;
-      const done = h.kiro.getLogin(job.loginId);
-      expect(done).toMatchObject({ status: 'done', url: null, userCode: null });
-      expect(h.kiro.login.currentLogin()).toEqual(done);
+      expect(h.store.accountDb.get(key)?.generation).toBe(generation + 1);
+      expect(h.facade.getLogin(job)).toMatchObject({ status: 'waiting', stopping: false });
+      expect(h.facade.getLogin(job)?.waiting).toBeUndefined();
+      expect(h.facade.listLogins()).toMatchObject([{ flowId: job, hasWaitingPrompt: false }]);
+      await expect(h.begin(id)).rejects.toThrow('正在进行');
       expect(h.kiro.isLoggingIn(id)).toBe(true);
       expect(h.kiro.peekAccountState(id, generation + 1)).toEqual({ proxy: 'ready', credential: 'unknown' });
     } finally {
       gate.resolve();
-      await h.kiro.login.waitForLogin();
+      await h.wait(job, 'done');
     }
     const next = h.store.accountDb.get(key)!.generation;
     expect(next).toBe(generation + 1);
@@ -2587,7 +2731,7 @@ describe('随 cosyee 启动与账号凭据状态', () => {
     expect(list).toHaveBeenCalledTimes(2);
     expect(scan).toHaveBeenCalledOnce();
     expect(h.kiro.peekAccountState(id, next)).toEqual({ proxy: 'ready', credential: 'ok', legacy: false });
-    await h.kiro.dispose();
+    await h.close();
   });
 
   it('单目标观察旧端口、文件缺失和恢复只更新原址，不查 Admin、不扫目录', async () => {
@@ -2612,7 +2756,7 @@ describe('随 cosyee 启动与账号凭据状态', () => {
     expect(h.runtimeChanged.mock.calls).toEqual(Array(3).fill([[{ id, generation }]]));
     expect(scan).not.toHaveBeenCalled();
     expect(h.server.calls).toHaveLength(0);
-    await h.kiro.dispose();
+    await h.close();
   });
 
   it('Admin 暂不可用或错误形状不沿用成功状态，不把失败当作 missing', async () => {
@@ -2633,7 +2777,7 @@ describe('随 cosyee 启动与账号凭据状态', () => {
     await h.kiro.loadCredentials();
     expect(h.kiro.peekAccountState(id, generation).credential).toBe('unknown');
     expect(h.runtimeChanged.mock.calls).toEqual([[[{ id, generation }]]]);
-    await h.kiro.dispose();
+    await h.close();
   });
 
   it('换代旧观察不能覆盖新原址，旧版和失效后不能复活同代旧凭据', async () => {
@@ -2660,7 +2804,7 @@ describe('随 cosyee 启动与账号凭据状态', () => {
     expect(h.kiro.peekAccountState(id, next)).toEqual({ proxy: 'ready', credential: 'unknown' });
     h.kiro.noteAccountConfig(id, dir, next, false);
     expect(h.kiro.peekAccountState(id, next).credential).toBe('unknown');
-    await h.kiro.dispose();
+    await h.close();
   });
 
   it.each(['换代', '停用', '原址失效', '目录变化', '移除', '停机', '重启', '关闭', '超时', '正在重登'])(
@@ -2677,11 +2821,17 @@ describe('随 cosyee 启动与账号凭据状态', () => {
       });
       const pending = h.kiro.loadCredentials();
       expect(h.kiro.loadCredentials()).toBe(pending);
+      let runtimeFlow: string | undefined;
       const loginGate = deferred();
       try {
         if (reason === '正在重登') {
-          h.server.beforeModels = () => loginGate.promise;
-          h.kiro.startLogin({ accountId: id, method: 'apiKey', apiKey: 'ksk_runtime_relogin_001' });
+          const relogin = h.kiro.admin.relogin.bind(h.kiro.admin);
+          vi.spyOn(h.kiro.admin, 'relogin').mockImplementationOnce(async params => {
+            await loginGate.promise;
+            return relogin(params);
+          });
+          runtimeFlow = h.start({ accountId: id, method: 'apiKey', apiKey: 'ksk_runtime_relogin_001' });
+          await h.wait(runtimeFlow, 'waiting');
           expect(h.kiro.isLoggingIn(id)).toBe(true);
         }
         if (reason === '换代') h.store.accountDb.write([{ op: 'invalidate', key }]);
@@ -2694,7 +2844,7 @@ describe('随 cosyee 启动与账号凭据状态', () => {
         if (reason === '移除') await h.kiro.removeAccount(id, dir);
         if (reason === '停机') await h.kiro.proxy.stop();
         if (reason === '重启') await h.kiro.restartService(true);
-        if (reason === '关闭') await h.kiro.dispose();
+        if (reason === '关闭') await h.close();
         if (reason === '超时') vi.useFakeTimers({ toFake: ['Date'] }).setSystemTime(Date.now() + 31_000);
         h.runtimeChanged.mockClear();
         gate.resolve();
@@ -2713,9 +2863,9 @@ describe('随 cosyee 启动与账号凭据状态', () => {
         gate.resolve();
         await pending;
         loginGate.resolve();
-        await h.kiro.login.waitForLogin();
+        if (runtimeFlow) await h.wait(runtimeFlow, 'done');
         vi.useRealTimers();
-        await h.kiro.dispose();
+        await h.close();
       }
     },
   );
@@ -2771,7 +2921,7 @@ describe('随 cosyee 启动与账号凭据状态', () => {
     expect(h.runtimeChanged.mock.calls).toEqual([[]]);
     expect(h.kiro.peekAccountState(a.id, targets[0]!.generation)).toEqual({ proxy: 'stopped', credential: 'unknown', legacy: false });
     expect(h.kiro.accountState(a.id, a.dir)).toMatchObject({ proxy: 'stopped', credential: 'unknown' });
-    await h.kiro.dispose();
+    await h.close();
   });
 });
 
@@ -2783,15 +2933,15 @@ describe('旧格式（每账号一个进程）账号', () => {
     const dir = makeLegacyAccount(h, 'legacy2', idcCred, 'apiKey');
     await expect(h.kiro.balance('legacy2')).rejects.toThrow('请重新登录');
 
-    const job = h.kiro.startLogin({ method: 'apiKey', accountId: 'legacy2', apiKey: 'ksk_relogin_legacy' });
-    await h.kiro.login.waitForLogin();
-    expect(h.kiro.getLogin(job.loginId).status).toBe('done');
+    const job = h.start({ method: 'apiKey', accountId: 'legacy2', apiKey: 'ksk_relogin_legacy' });
+    await h.wait(job, 'done');
+    expect(h.facade.getLogin(job)!.status).toBe('done');
     const api = readApiConfig(dir)!;
     expect('credentialId' in api.kiro!).toBe(true);
     expect(fs.existsSync(path.join(dir, 'kiro'))).toBe(false);
     expect(fs.existsSync(path.join(dir, 'kiro.migrated'))).toBe(true);
     expect([...h.server.creds.values()][0]!.body.kiroApiKey).toBe('ksk_relogin_legacy');
-    await h.kiro.dispose();
+    await h.close();
   });
 
   it('移除尚未迁移的旧格式账号不碰服务', async () => {
@@ -2801,7 +2951,7 @@ describe('旧格式（每账号一个进程）账号', () => {
     expect(fs.existsSync(dir)).toBe(true);
     expect(h.store.accountDb.get({ family: 'claude', id: 'legacy3' })!.removedAt).not.toBeNull();
     expect(h.server.calls).toEqual([]);
-    await h.kiro.dispose();
+    await h.close();
   });
 });
 
@@ -2944,7 +3094,7 @@ describe('HTTP Kiro 桌面管理与 /api/components/kiro 路由（含 HTTP/1.0 �
 
     } finally {
       await new Promise<void>((r) => srv.close(() => r()));
-      await h.kiro.dispose();
+      await h.close();
     }
   });
 });

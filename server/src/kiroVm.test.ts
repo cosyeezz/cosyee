@@ -82,16 +82,11 @@ async function harness(o: Opts = {}) {
     accounts: {
       accountDb: store.accountDb, loginCommitted: vi.fn(),
       listKiroAccounts: () => accounts.listKiroAccounts(),
-      allocateNewDir: () => accounts.allocateKiroDir(),
       existingKiroDir: id => accounts.existingKiroDir(id),
       generation: id => row(id)?.generation,
-      kiroEmailTaken: (email, except) => accounts.kiroEmailTaken(email, except),
       running: () => o.running ?? 0,
       placeOf: o.placeOf,
       stopAccountProcesses: async () => {},
-      commitNew: (id, dir, label, models) => accounts.commitNewKiro(id, dir, label, models),
-      commitRelogin: (id, label, models, generation) => accounts.commitReloginKiro(id, label, models, generation),
-      discardDir: dir => accounts.discardKiroDir(dir),
     },
     engine: { fetch: request as never, rootDir: () => path.join(tmp, 'kiro-rs') } as never,
     proxy: { fetch: request as never },
@@ -112,7 +107,11 @@ async function harness(o: Opts = {}) {
       fs.writeFileSync(path.join(dir, KIRO_DB_FILE), login);
       fs.writeFileSync(path.join(dir, KIRO_DB_FILE + '-wal'), login + '-wal');
       writeApiConfig(dir, { ...readApiConfig(dir)!, kiro: { method: 'google', cli: true, loggedIn: true, email: login + '@x.io' } });
-      accounts.commitReloginKiro(id);
+      const key = { family: 'claude', id } as const;
+      store.accountDb.write([
+        { op: 'api', key, config: { ...row(id)!.api!, kiroEmail: login + '@x.io' } },
+        { op: 'observe', key, generation: 2, value: { at: Date.now(), login: { status: 'loggedIn' } } },
+      ]);
     }
     return { id, dir };
   };
@@ -177,6 +176,30 @@ describe('虚拟机里的登录', () => {
     const { id, dir } = h.add('a', 'old');
     await expect(h.begin(id)).rejects.toThrow('2 个会话正在执行');
     keepsOld(dir);
+  });
+
+  it('取消必须等进程退出，恢复原凭据前仍独占账号', async () => {
+    const h = await harness();
+    const { id, dir } = h.add('工作', 'old');
+    const { handle, proc } = await h.open(id);
+    proc.stop.mockImplementationOnce(async () => {});
+    fs.writeFileSync(path.join(dir, KIRO_DB_FILE), 'partial');
+    let ended = false;
+    const pending = Promise.resolve(handle.cancel()).then(() => { ended = true; });
+    try {
+      await new Promise(resolve => setImmediate(resolve));
+      expect(proc.stop).toHaveBeenCalledOnce();
+      expect(ended).toBe(false);
+      expect(h.service.isLoggingIn(id)).toBe(true);
+      expect(fs.readFileSync(path.join(dir, KIRO_DB_FILE), 'utf8')).toBe('partial');
+      await expect(h.begin(id)).rejects.toMatchObject({ code: 'CONFLICT' });
+    } finally {
+      proc.finish(null);
+      await pending;
+    }
+    await expect(handle.done).rejects.toThrow('已取消');
+    keepsOld(dir);
+    expect(h.service.isLoggingIn(id)).toBe(false);
   });
 
   it('登录成功：参数正确，真实地址只给虚拟机浏览器，登录页使用门面流程编号', async () => {

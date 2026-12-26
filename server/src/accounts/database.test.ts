@@ -876,6 +876,28 @@ describe('AccountDatabase keyed transactions', () => {
     expect(invalidated).not.toHaveProperty('projectionKeys');
     expect(db.get(other)?.observation).toBeUndefined();
   });
+  it.each(['只变邮箱', '只变身份', '两者都变', '都没变', '清成 null', '非 Kiro', '未传', '非法哈希'])('Kiro 配置与身份原子换代：%s', mode => {
+    const db = open({ file, legacy: sample() });
+    const old = 'a'.repeat(64);
+    db.write([{ op: 'patch', key, patch: { identityHash: old } }]);
+    const before = db.get(key)!;
+    const email = ['只变邮箱', '两者都变', '未传'].includes(mode) ? 'new@example.test' : undefined;
+    const next = mode === '清成 null' ? null : mode === '非法哈希' ? 'bad' : ['只变身份', '两者都变'].includes(mode) ? 'b'.repeat(64) : old;
+    const api = { op: 'api', key, config: mode === '非 Kiro' ? { kind: 'api' as const } : { ...before.api!, kiroEmail: email },
+      ...(mode !== '未传' && { identityHash: next }) } as const;
+    if (mode === '非 Kiro' || mode === '非法哈希') {
+      expect(() => db.write([api])).toThrow();
+      expect(db.get(key)).toEqual(before);
+      return;
+    }
+    const generation = before.generation + (mode === '都没变' ? 0 : 1);
+    db.write([api, { op: 'observe', key, generation, value: { at: 90, login: { status: 'loggedIn' } } }]);
+    const after = db.get(key)!;
+    expect(after.generation).toBe(generation);
+    expect(after.identityHash).toBe(next ?? undefined);
+    expect(after.api?.kiroEmail).toBe(email);
+    expect(after.observation?.login).toMatchObject({ checkedAt: 90, status: 'loggedIn' });
+  });
   it('fills and corrects only the bound Kiro display email without changing observation clocks or generation', () => {
     const db = open({ file, legacy: sample() });
     const sql = inspect();

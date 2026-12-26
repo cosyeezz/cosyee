@@ -7,6 +7,9 @@ import { PassThrough } from 'node:stream';
 import type { ChildProcess } from 'node:child_process';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { loginFacade } from './accounts/managerLoginTestHelper.js';
+import { KiroAttempt } from './kiro/loginAttempt.js';
+import { discardStagingDirSync } from './accounts/loginStaging.js';
+import type { ApiModelMap } from '@cosyee/shared';
 import { Accounts, DEFAULT_ID, findLoginUrl, stripAnsi, type AccountsDeps } from './accounts/index.js';
 import { readApiConfig, writeApiConfig } from './accounts/api-config.js';
 import { accountUseCount, acquireAccountUse, purgeAccount } from './accounts/account-purge.js';
@@ -304,6 +307,20 @@ it('首个请求断开，复用测试的第二个请求仍取得成功结果', a
   expect(await one).toBeNull();
   expect(fetchCliModels).toHaveBeenCalledOnce();
 });
+
+// 用真实执行句柄控制提交时机，服务侧写入和回滚另由 kiro.test 覆盖。
+async function kiroAttempt(store: StateStore, id: string, dir: string, label?: string, models?: ApiModelMap, changed = () => {}) {
+  const attempt = new KiroAttempt({ kind: 'kiro', mode: 'relogin', flowId: 'test', accountId: id, dir, label,
+    route: { place: 'host' }, signal: new AbortController().signal, onWaiting: () => {} }, store.accountDb, changed);
+  const end = attempt.prepare(readApiConfig(dir)!.kiro!, () => {}).then(() => attempt.commit(models)).catch(() => {});
+  const handle = attempt.handle(end, () => {}, () => null);
+  const outcome = await handle.done;
+  return { handle, outcome, commit: async () => {
+    await outcome.swapCredentials!(() => outcome.commitAccount({ id, dir, label: label ?? '', place: 'host',
+      identityHash: outcome.identityHash ?? null, replaces: [] }));
+    await outcome.afterCommit?.();
+  } };
+}
 
 function seedBuddy(store: StateStore, id = 'buddy001') {
   store.accountDb.write([{ op: 'add', family: 'codebuddy', account: {
@@ -1488,7 +1505,7 @@ describe('Accounts', () => {
     expect(list).not.toHaveBeenCalled();
   });
 
-  it('Kiro 未确认邮箱和失效回调不能修改账号，旧式路径及真实重登仍按身份规则换代', () => {
+  it('Kiro 未确认邮箱和失效回调不能修改账号，旧式路径及真实重登仍按身份规则换代', async () => {
     let loggingIn = false;
     const onChanged = vi.fn();
     const { accounts, store } = makeAccounts({ extraDeps: { onChanged, kiroLoggingIn: () => loggingIn } });
@@ -1527,7 +1544,7 @@ describe('Accounts', () => {
     for (const email of ['updated@example.test', 'other@example.test']) {
       const prior = row().generation;
       write(email, prior + 1);
-      accounts.commitReloginKiro(id, undefined, undefined, prior);
+      await (await kiroAttempt(store, id, dir)).commit();
       expect(row().generation).toBe(prior + 1);
       expect(row().api?.kiroEmail).toBe(email);
       const committed = db.revision;
@@ -1621,10 +1638,15 @@ describe('Accounts', () => {
     const reads = vi.spyOn(fs, 'readFileSync');
     const apiDirs = () => reads.mock.calls.map(([file]) => String(file))
       .filter(file => path.basename(file) === 'cosyee-api.json').map(file => path.dirname(file));
-    expect(accounts.kiroEmailTaken('  äbc@X.TEST ')).toBe(true);
-    expect(accounts.kiroEmailTaken('äbc@x.test', kiro.id)).toBe(false);
+    const attempt = await kiroAttempt(store, kiro.id, kiro.dir);
+    const cfg = readApiConfig(kiro.dir)!;
+    writeApiConfig(kiro.dir, { ...cfg, kiro: { ...cfg.kiro!, email: '  äbc@X.TEST ' } });
+    reads.mockClear();
+    expect(attempt.outcome.sameIdentity(kiro.id)).toBe(true);
+    expect(attempt.outcome.sameIdentity(buddy)).toBe(false);
+    await attempt.handle.cancel();
     expect(accounts.listKiroAccounts().map(k => k.id)).toEqual([kiro.id]);
-    expect(byKind.mock.calls).toEqual([['kiro'], ['kiro'], ['kiro']]);
+    expect(byKind.mock.calls).toEqual([['kiro']]);
     expect(apiDirs().map(d => d === kiro.dir)).toEqual([true, true]);
     reads.mockClear();
     expect(await accounts.addCodeBuddyMain(source, '', 'unused', DEFAULT_CODEBUDDY_MODEL_MAP)).toBe(buddy);
@@ -1642,7 +1664,7 @@ describe('Accounts', () => {
   });
 
   it('通知失败不回滚已提交的 Kiro 新增、重登和普通 API 更新，登记失败仍拒绝', async () => {
-    const onChanged = vi.fn(() => { throw new Error('private-notification'); });
+    const onChanged = vi.fn((_event: unknown) => { throw new Error('private-notification'); });
     const { accounts, store } = makeAccounts({ extraDeps: { onChanged } });
     const db = store.accountDb;
     const { id, dir } = accounts.allocateKiroDir();
@@ -1657,7 +1679,8 @@ describe('Accounts', () => {
     expect(readApiConfig(dir)).toEqual(cfg);
     const next = { ...cfg, apiKey: 'second-key', kiro: { ...cfg.kiro, credentialId: 3, keyId: 4 } };
     writeApiConfig(dir, next);
-    accounts.commitReloginKiro(id, 'Second', { fallback: 'second' }, 1);
+    const notify = () => onChanged({ reset: id, notify: 'refresh' });
+    await expect((await kiroAttempt(store, id, dir, 'Second', { fallback: 'second' }, notify)).commit()).rejects.toThrow('private-notification');
     expect(db.get(key)).toMatchObject({ generation: 2, label: 'Second', api: { models: { fallback: 'second' } } });
     expect(readApiConfig(dir)).toEqual(next);
     expect(onChanged).toHaveBeenCalledWith({ reset: id, notify: 'refresh' });
@@ -1669,7 +1692,7 @@ describe('Accounts', () => {
     const before = db.get(key);
     onChanged.mockClear();
     vi.spyOn(db, 'write').mockImplementationOnce(() => { throw new Error('synthetic SQL failure'); });
-    expect(() => accounts.commitReloginKiro(id, 'Rejected', undefined, 2)).toThrow();
+    await expect((await kiroAttempt(store, id, dir, 'Rejected', undefined, notify)).commit()).rejects.toThrow('Kiro 账号登记失败');
     expect(db.get(key)).toEqual(before);
     expect(onChanged).not.toHaveBeenCalled();
   });
@@ -1741,11 +1764,12 @@ describe('Accounts', () => {
     expect(accounts.apiTagOf(id)).toBe('kiro');
     accounts.setApiTag(id, '');
     writeApiConfig(dir, { ...cfg, baseUrl: 'http://127.0.0.1:3011/new' });
-    accounts.commitReloginKiro(id, '新备注', { fallback: 'new' }, generation);
+    await (await kiroAttempt(store, id, dir, '新备注', { fallback: 'new' })).commit();
     accounts.kiroModelsChanged(id, { fallback: 'late' }, generation);
     expect(accounts.resolveApi(id, dir)).toMatchObject({ tag: '', models: { fallback: 'new' }, baseUrl: 'http://127.0.0.1:3011/new' });
     await accounts.remove(id, { force: true });
-    accounts.discardKiroDir(dir);
+    expect(discardStagingDirSync({ dir, root: path.dirname(dir), family: 'claude', db: () => store.accountDb,
+      isProtected: accountId => accounts.isDirProtected(accountId) })).toBe(false);
     accounts.init();
     expect(cleanup).toBe(0);
     expect(store.accountDb.hasReservedId(key)).toBe(true);
