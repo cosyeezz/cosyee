@@ -4,6 +4,7 @@ import path from 'node:path';
 import { createInterface } from 'node:readline';
 import { ControlTracker } from '../../../claude/control.js';
 import { EngineFault, fault, type DriverAccount, type DriverContext, type DriverProcess, type DriverStart } from '../../contract.js';
+import { resolveDriverSpec } from '../../spec.js';
 import { resolveNodeBin } from '../../runtime/nodeBin.js';
 import { delegateLaunch } from './delegate.js';
 import { policy, promptText, type Json } from './resources.js';
@@ -129,13 +130,15 @@ export function watchProcess(ctx: DriverContext, proc: DriverProcess, onExit: ()
 
 export async function launch(ctx: DriverContext, spec: DriverStart, compact: boolean,
   onFrame: (msg: Json) => void, onExit: (cli: ClaudeCli) => void, onLost: (cli: ClaudeCli) => void) {
+  const sessionSpec = resolveDriverSpec('claude', spec);
+  const ephemeral = sessionSpec.persistence === 'ephemeral';
   const current = policy(spec);
   const args = ['-p', '--input-format', 'stream-json', '--output-format', 'stream-json', '--verbose',
     '--include-partial-messages', '--forward-subagent-text', '--replay-user-messages',
     '--allow-dangerously-skip-permissions', '--permission-mode', 'bypassPermissions',
     '--permission-prompt-tool', 'stdio', ...current.args];
   if (!compact) args.push('--disable-slash-commands');
-  if (spec.ephemeral) args.push('--no-session-persistence');
+  if (ephemeral) args.push('--no-session-persistence');
   else args.push(spec.native ? '--resume' : '--session-id', spec.native?.id ?? spec.sessionId);
   if (spec.model) args.push('--model', spec.model);
   if (spec.effort) args.push('--effort', spec.effort);
@@ -143,9 +146,9 @@ export async function launch(ctx: DriverContext, spec: DriverStart, compact: boo
   if (prompt) args.push('--append-system-prompt', prompt);
   // API 账号不用用户/项目 settings 中的 env 覆盖登录和上游，凭据只随环境传递。
   const api = spec.account.env.ANTHROPIC_API_KEY || spec.account.env.ANTHROPIC_AUTH_TOKEN;
-  // 模型目录探测也使用临时会话，但不是无人值守的一次性任务。
-  const once = spec.kind === 'oneshot' && spec.ephemeral && spec.unattended;
-  if (api || once || spec.kind === 'delegate') args.push('--setting-sources', api ? '' : once ? 'local' : 'project,local');
+  const once = Boolean(sessionSpec.launch.textOnly);
+  const sources = sessionSpec.launch.settingSources;
+  if (api || sources) args.push('--setting-sources', api ? '' : sources!.join(','));
   const skillOverrides: Record<string, string> = Object.fromEntries(
     spec.resources.skills.map(s => [s.name, s.mode]));
   for (const skill of spec.resources.disabledSkills ?? []) skillOverrides[skill.name] = 'off';
@@ -162,7 +165,7 @@ export async function launch(ctx: DriverContext, spec: DriverStart, compact: boo
     try { await fs.unlink(file); } catch { warn(ctx, 'Claude MCP 临时配置清理失败'); }
   };
   try {
-    if (!once && spec.kind !== 'delegate') await bootstrap(spec.account);
+    if (!once && (!sources || sources.includes('user'))) await bootstrap(spec.account);
     if (Object.keys(current.servers).length) {
       const target = path.join(ctx.workDir, crypto.randomUUID() + '.json');
       const handle = await fs.open(target, 'wx', 0o600);
@@ -172,7 +175,7 @@ export async function launch(ctx: DriverContext, spec: DriverStart, compact: boo
       args.push('--mcp-config', file);
     }
     const env = { ...spec.account.env };
-    if (spec.resources.skills.length && !spec.ephemeral) {
+    if (spec.resources.skills.length && !ephemeral) {
       try {
         const access = await ctx.host.api(spec.sessionId);
         env.COSYEE_API_URL = access.url;
@@ -182,8 +185,8 @@ export async function launch(ctx: DriverContext, spec: DriverStart, compact: boo
       }
     }
     if (spec.resources.cosyeeTools.length && !process.env.MCP_TOOL_TIMEOUT) env.MCP_TOOL_TIMEOUT = '3600000';
-    const proc = execute(ctx, args, spec.cwd, { ...spec.account, env }, spec.ephemeral ? undefined : spec.sessionId);
-    const launch = spec.kind === 'delegate' ? delegateLaunch.getStore() : undefined;
+    const proc = execute(ctx, args, spec.cwd, { ...spec.account, env }, ephemeral ? undefined : spec.sessionId);
+    const launch = sessionSpec.launch.pool === 'task' ? delegateLaunch.getStore() : undefined;
     const observe = launch?.started?.(proc, spec);
     return new ClaudeCli(ctx, proc, msg => {
       observe?.(msg);

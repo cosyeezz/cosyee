@@ -48,7 +48,7 @@ export function createClaudeAdapter(o: ClaudeOptions): EngineAdapter & Pick<Acco
   return {
     type: 'claude', label: 'Claude', icon: 'claude', capabilities, history: 'native',
     accounts: () => sites.list(),
-    defaultAccount: ({ kind }) => sites.defaultAccount(kind),
+    defaultAccount: ({ preferDelegate, kind }) => sites.defaultAccount(preferDelegate ?? kind === 'delegate'),
     watchAccounts: o.watchAccounts,
     site: (id, where) => sites.site(id, where),
     projectMounts: async (id, p) => sites.projectMounts(id, p),
