@@ -312,6 +312,11 @@ export class SessionMailbox implements Mailbox {
       if (this.disposed) return;
       try {
         if (this.liveEnvNeedsWait(sid)) continue;
+      } catch (e) {
+        // 通知本身已说明环境就绪，读不出就按就绪处理，由投递循环重新判断。
+        this.logger.warn(`[mailbox] 环境就绪时读取状态失败，改由投递循环重新判断 (${sid}):`, errorText(e));
+      }
+      try {
         if (this.recordedHoldReasons(sid).includes('env')) {
           this.releaseSync(sid, 'env');
         } else {
@@ -320,6 +325,7 @@ export class SessionMailbox implements Mailbox {
         }
       } catch (e) {
         this.logger.warn(`[mailbox] 环境就绪释放失败 (${sid}):`, errorText(e));
+        this.wakeHead(sid);
       }
     }
   }

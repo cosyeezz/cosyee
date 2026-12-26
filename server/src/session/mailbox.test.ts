@@ -2705,6 +2705,70 @@ describe('SessionMailbox', () => {
     },
   );
 
+  it.each([
+    ['没记过环境暂扣', false, 'env'],
+    ['已记环境暂扣', true, 'env'],
+    ['没记过环境暂扣', false, 'store'],
+  ] as const)('[返工6] 环境就绪通知里第一次读状态抛错（%s、held=%s、%s），队首仍自动发出', async (_name, held, source) => {
+    const store = openStore(path.join(createTempDir(), 'engine.db'));
+    const sid = 's-r6';
+    saveSessionRecord(store, sid);
+    const sent: string[] = [];
+    let wait = held;
+    let armed = false;
+    let ready!: (sessionId?: string) => void;
+    const mb = new SessionMailbox({
+      store,
+      logger: { warn: () => {} },
+      env: {
+        onReady: (cb) => {
+          ready = cb;
+          return () => {};
+        },
+        needsWait: () => {
+          if (armed && source === 'env') {
+            armed = false;
+            throw new Error('read');
+          }
+          return wait;
+        },
+      },
+      delivery: {
+        prepare: async () => ({ status: 'ready', reservation: { kind: 'prompt' } }),
+        deliver: async (_id, item, _claim, opts) => {
+          sent.push(item.messageId);
+          if (opts?.urgent) wait = true;
+          return { status: 'confirmed' };
+        },
+      },
+    });
+    const accepted = [mb.accept({ sessionId: sid, messageId: 'a', text: 'a', mode: 'later' })];
+    if (!held) {
+      accepted.push(mb.accept({ sessionId: sid, messageId: 'b', text: 'b', mode: 'later' }));
+      expect(await mb.sendNow(sid, 'b')).toEqual({ ok: true });
+    }
+    await Promise.all(accepted);
+    await mb.whenIdle(sid);
+    expect(sent).toEqual(held ? [] : ['b']);
+    wait = false;
+    armed = true;
+    const pending = store.pending.bind(store);
+    const spy = vi.spyOn(store, 'pending').mockImplementation(((...args: Parameters<typeof pending>) => {
+      if (armed && source === 'store') {
+        armed = false;
+        throw new Error('read');
+      }
+      return pending(...args);
+    }) as typeof store.pending);
+    ready(sid);
+    await mb.whenIdle(sid);
+    await vi.waitFor(() => expect(sent).toEqual(held ? ['a'] : ['b', 'a']));
+    expect(armed).toBe(false);
+    spy.mockRestore();
+    mb.dispose();
+    store.close();
+  });
+
   it('[返工5] 投递循环以没有内容的异常中断时，队首仍有可见原因', async () => {
     const store = openStore(path.join(createTempDir(), 'engine.db'));
     saveSessionRecord(store, 's-r5-empty');
