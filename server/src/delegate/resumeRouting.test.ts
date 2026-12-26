@@ -57,6 +57,20 @@ it.each([true, false])('同类型候选全失效，有备选链才按中途失�
   expect(s.routing.switchAccount).not.toHaveBeenCalled();
 });
 
+it.each([true, false])('原账号复核不可用但仍排候选首位，不迁回自己，有其他账号=%s', other => {
+  const s = setup();
+  s.routing.checkResumeAccount.mockReturnValue({ ok: false, reason: '暂不可用' });
+  s.deps.accountsForGroup = () => other ? ['a', 'c'] : ['a'];
+  const plan = s.plan();
+  if (other) {
+    expect(plan.kind).toBe('switch');
+    expect(s.routing.switchAccount).toHaveBeenCalledWith(expect.objectContaining({ fromAccountId: 'a', toAccountId: 'c' }));
+  } else {
+    expect(plan).toMatchObject({ kind: 'continue', rec: s.input.rec });
+    expect(s.routing.switchAccount).not.toHaveBeenCalled();
+  }
+});
+
 it('未列出时保留原规则，不因候选也被标记额度用完而过滤', () => {
   const s = setup();
   s.deps.accountsForGroup = () => ['c'];

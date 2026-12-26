@@ -9,7 +9,8 @@ import { RunUpdates, type ItemUpdates } from './updates.js';
 
 function setup() {
   const runner = { id: 'fake', compact: vi.fn() } as unknown as DelegateBackend;
-  const job = new JobTable(vi.fn()).create({ cwd: 'dir', backend: runner } as DelegateCtx, 'tu', '任务', 'dlg_a', {
+  const table = new JobTable(vi.fn());
+  const job = table.create({ cwd: 'dir', backend: runner } as DelegateCtx, 'tu', '任务', 'dlg_a', {
     name: 'agent', description: '', prompt: 'prompt', source: 'builtin', omitClaudeMd: false, omitGitStatus: false,
   }, () => 1, () => null);
   const gen = job.gen;
@@ -29,8 +30,19 @@ function setup() {
   const session = vi.fn();
   const route = () => updates.route(item, tried, undefined);
   const cb = updates.callbacks(item, tried, route, session);
-  return { job, tried, host, updates, item, route, cb, session };
+  return { job, tried, host, updates, item, route, cb, session, table };
 }
+
+it.each([false, true])('控制器已清空时停止确认只为本代推送证据，已换代=%s', replaced => {
+  const { job, tried, cb, host, table } = setup();
+  tried.ctl.abort();
+  job.cur = null;
+  if (replaced) job.gen = newGen();
+  job.state = 'stopped';
+  cb.onStopEvidence!('interrupted');
+  expect(host.changed).toHaveBeenCalledTimes(replaced ? 0 : 1);
+  expect(table.list()[0]?.stopEvidence).toBe(replaced ? undefined : 'interrupted');
+});
 
 it('流式文字同步截取上限和尾巴，每段只触发一次尾部变化', () => {
   const { job, cb, host, tried } = setup();

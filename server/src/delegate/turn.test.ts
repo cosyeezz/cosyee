@@ -1,11 +1,129 @@
 import { expect, it, vi } from 'vitest';
 import { BackendError, type BackendResult, type BackendRunOptions, type DelegateBackend } from './backend.js';
+import { isDelegateCompactEvent } from '@cosyee/shared';
 import { JobTable, newGen } from './job.js';
+import { DelegateJobs } from './jobs.js';
+import { WorkspaceLimiter } from './limiter.js';
+import { RESTART_RESUME_PROMPT } from './format.js';
 import type { DelegateCtx } from './jobTypes.js';
 import { QuotaMemory } from './quota.js';
 import type { DelegateIdRecord } from './record.js';
 import { runPolicy } from './routing.js';
 import { runTurns } from './turn.js';
+
+function realTurns(script: (opts: BackendRunOptions, n: number) => Promise<BackendResult>) {
+  const calls: BackendRunOptions[] = [];
+  const phases: string[] = [];
+  const backend: DelegateBackend = {
+    id: 'agy', label: 'fake', available: () => true, models: async () => ({ models: [], current: null, at: 0 }),
+    run: opts => {
+      calls.push(opts);
+      opts.onSession?.('saved', 'a');
+      return script(opts, calls.length);
+    },
+  };
+  const ctx: DelegateCtx = { cwd: '/work', agents: { configDir: '', cwd: '', disabled: [] }, backend };
+  const jobs = new DelegateJobs({ git: async () => '', limiter: new WorkspaceLimiter(), quota: new QuotaMemory(),
+    retryDelaysMs: [0, 0, 0], onEvents: events => {
+      for (const e of events) if (isDelegateCompactEvent(e)) phases.push(e.phase);
+    },
+  });
+  const start = () => jobs.callTool('delegate', { agent: 'general-purpose', prompt: '完整任务：核对两个版本', run_in_background: false },
+    ctx, 'first', new AbortController().signal);
+  const send = () => jobs.callTool('delegate_send', { conversation_id: jobs.list()[0]!.conversationId, message: '追加核对', mode: 'queue' },
+    ctx, 'extra', new AbortController().signal);
+  return { jobs, ctx, backend, calls, phases, start, send };
+}
+
+const completed = { stopReason: 'end_turn', sessionId: 'saved', response: '已核对', toolCalls: 0 };
+
+async function queuedTurn(mode: string) {
+  let drain: ReturnType<DelegateJobs['drain']> | undefined;
+  const s = realTurns(async (opts, n) => {
+    if (n === 1) {
+      if (mode === '取消') {
+        opts.onUpdate!({ sessionUpdate: 'tool_call', toolCallId: 't', status: 'in_progress' });
+        drain = s.jobs.drain({ timeoutMs: 1000 });
+        opts.onUpdate!({ sessionUpdate: 'tool_call_update', toolCallId: 't', status: 'completed' });
+        await Promise.resolve();
+      } else {
+        await s.send();
+        if (mode === '排空') drain = s.jobs.drain({ timeoutMs: 1000 });
+      }
+    }
+    return { ...completed, usage: { totalTokens: n === 1 ? 37 : 21 } };
+  });
+  try {
+    const out = await s.start();
+    const report = await drain;
+    const before = s.calls.length;
+    const cid = s.jobs.list()[0]!.conversationId;
+    if (mode === '排空') {
+      s.jobs.cancelDrain();
+      await vi.waitFor(() => expect(s.jobs.list()[0]?.state).toBe('done'));
+    }
+    return { report, cid, before, calls: s.calls, text: out.content[0].text };
+  } finally { s.jobs.abortAll(); }
+}
+
+it('排空已取消工具轮但后端正常结束：保留回答并归入 finished', async () => {
+  const { report, cid, calls, text } = await queuedTurn('取消');
+  expect(calls[0]!.signal.aborted).toBe(true);
+  expect(report).toEqual({ finished: [cid], paused: [], forced: [] });
+  expect(text).toContain('已核对');
+});
+
+it('同任务追加一轮，前台结果报告两轮令牌之和', async () => {
+  const { calls, text } = await queuedTurn('追加');
+  expect(calls).toHaveLength(2);
+  expect(calls[1]!.prompt).toBe('追加核对');
+  expect(text).toContain('total_tokens: 58\n');
+});
+
+it('排空时首轮正常结束但仍有追加：暂停，取消排空后按原会话恢复', async () => {
+  const { report, cid, before, calls } = await queuedTurn('排空');
+  expect(report).toEqual({ finished: [], paused: [cid], forced: [] });
+  expect(before).toBe(1);
+  expect(calls).toHaveLength(2);
+  expect(calls[1]).toMatchObject({ sessionId: 'saved', prompt: RESTART_RESUME_PROMPT });
+});
+
+it('同账号续接重试后跨类型回退，新会话收到完整首轮提示', async () => {
+  const s = realTurns(async () => { throw new BackendError('ECONNRESET', 'saved', 'a'); });
+  const fallback = vi.fn(async (_opts: BackendRunOptions) => ({ ...completed, sessionId: 'new', accountId: 'b' }));
+  s.ctx.route = () => ({ backend: s.backend, accountId: 'a', defaults: { model: 'x', effort: null } });
+  s.ctx.fallbackRoute = () => ({ backend: { ...s.backend, id: 'claude', run: fallback }, accountId: 'b', defaults: { model: 'y', effort: null } });
+  try {
+    expect((await s.start()).isError).toBeUndefined();
+    const first = s.calls[0]!.prompt;
+    expect(first).toContain('完整任务：核对两个版本');
+    expect(s.calls[1]!.sessionId).toBe('saved');
+    expect(s.calls[1]!.prompt).not.toBe(first);
+    expect(fallback).toHaveBeenCalledOnce();
+    expect(fallback.mock.calls[0]![0].sessionId).toBeUndefined();
+    expect(fallback.mock.calls[0]![0].prompt).toBe(first);
+  } finally { s.jobs.abortAll(); }
+});
+
+it('交接失败后同任务续发，用量回落再越阈值也不再次压缩', async () => {
+  const s = realTurns(async (opts, n) => {
+    const usage = (input: number) => opts.onUsage!({ id: `${n}-${input}`, turn: n, input, read: 0, create: 0, rate: 0 }, 200000);
+    if (n === 2) throw new BackendError('handoff failed', 'saved', 'a');
+    if (n === 3) usage(100);
+    if (n === 1 || n === 3) usage(200000);
+    return opts.signal.aborted ? { ...completed, stopReason: 'cancelled' } : completed;
+  });
+  s.backend.compact = async () => ({ ok: true });
+  try {
+    expect((await s.start()).isError).toBe(true);
+    expect(s.phases).toEqual(['triggered', 'failed']);
+    await s.send();
+    await vi.waitFor(() => expect(s.jobs.list()[0]?.state).toBe('done'));
+    expect(s.calls[2]).toMatchObject({ sessionId: 'saved', prompt: '追加核对' });
+    expect(s.phases).toEqual(['triggered', 'failed']);
+    expect(s.calls).toHaveLength(3);
+  } finally { s.jobs.abortAll(); }
+});
 
 function setup() {
   const result: BackendResult = { stopReason: 'end_turn', sessionId: 'saved', response: 'ok', toolCalls: 0 };
