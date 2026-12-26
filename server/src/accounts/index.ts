@@ -2375,38 +2375,36 @@ export class Accounts {
           throw new Error('账号登记失败');
         }
       };
-      {
-        let swapCredentials: AdapterLoginOutcome['swapCredentials'];
-        let previousIdentityHash = row?.identityHash ?? null;
-        if (job.backup) {
-          const before = job.backup;
-          previousIdentityHash ??= localHash(oauthIdentity(before[1].data.oauthAccount));
-          // 门面在协议结束后还要核对占用和网络；此窗口先恢复原登录，提交时再同步换入。
-          const next = captureLoginBackup(dir, this.deps.subagentSpace ?? {});
-          if (!restoreLoginBackup(before)) return fail('恢复原登录状态失败');
-          swapCredentials = async commit => {
-            if (this.record(id)?.generation !== job.generation || this.isLoggingIn(id)) throw new Error('账号状态已变化');
-            try {
-              if (!restoreLoginBackup(next)) throw new Error('更新登录凭据失败');
-              commit();
-            } catch (e) {
-              if (!restoreLoginBackup(before)) throw new Error('恢复原登录状态失败');
-              throw e;
-            }
-          };
-        }
-        // 首次查重不借用列表缓存；提交复核只复用本次流程内文件未变的身份。
-        const identities = new Map<string, LocalInfoCacheEntry>();
-        outcome = { dir: job.dir, identityHash: hash, canCompareIdentity: true, previousIdentityHash,
-          sameIdentity: candidate => {
-            const other = this.record(candidate);
-            if (!other || other.api || (candidate !== DEFAULT_ID && !other.dir)) return false;
-            const current = cachedLocalInfo(candidate === DEFAULT_ID ? null : other.dir!, identities);
-            return (candidate !== DEFAULT_ID || this.isDefaultVisible(current)) && sameClaudeIdentity(current, info);
-          },
-          label: job.label, commitAccount, swapCredentials,
-          afterCommit: () => this.afterClaudeLogin(job, id) };
+      let swapCredentials: AdapterLoginOutcome['swapCredentials'];
+      let previousIdentityHash = row?.identityHash ?? null;
+      if (job.backup) {
+        const before = job.backup;
+        previousIdentityHash ??= localHash(oauthIdentity(before[1].data.oauthAccount));
+        // 门面在协议结束后还要核对占用和网络；此窗口先恢复原登录，提交时再同步换入。
+        const next = captureLoginBackup(dir, this.deps.subagentSpace ?? {});
+        if (!restoreLoginBackup(before)) return fail('恢复原登录状态失败');
+        swapCredentials = async commit => {
+          if (this.record(id)?.generation !== job.generation || this.isLoggingIn(id)) throw new Error('账号状态已变化');
+          try {
+            if (!restoreLoginBackup(next)) throw new Error('更新登录凭据失败');
+            commit();
+          } catch (e) {
+            if (!restoreLoginBackup(before)) throw new Error('恢复原登录状态失败');
+            throw e;
+          }
+        };
       }
+      // 首次查重不借用列表缓存；提交复核只复用本次流程内文件未变的身份。
+      const identities = new Map<string, LocalInfoCacheEntry>();
+      outcome = { dir: job.dir, identityHash: hash, canCompareIdentity: true, previousIdentityHash,
+        sameIdentity: candidate => {
+          const other = this.record(candidate);
+          if (!other || other.api || (candidate !== DEFAULT_ID && !other.dir)) return false;
+          const current = cachedLocalInfo(candidate === DEFAULT_ID ? null : other.dir!, identities);
+          return (candidate !== DEFAULT_ID || this.isDefaultVisible(current)) && sameClaudeIdentity(current, info);
+        },
+        label: job.label, commitAccount, swapCredentials,
+        afterCommit: () => this.afterClaudeLogin(job, id) };
     } catch {
       return fail('账号登记失败');
     } finally {
