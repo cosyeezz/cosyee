@@ -382,4 +382,211 @@ describe('skillMode 唯一规则与三方对照', () => {
       else process.env.COSYEE_HOME = saved;
     }
   });
+
+  it('内置技能文件缺失或插件目录不存在时，sessionOverlapHidden 不拼假 ID，管理页与七引擎一致保持 docx 隐藏', () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'cosyee-missing-builtin-'));
+    dirs.push(root);
+    const home = path.join(root, 'home');
+    const project = path.join(root, 'proj');
+    const plugin = path.join(home, '.cosyee', 'claude-plugin');
+    const addSkill = (base: string, name: string) => {
+      const dir = path.join(base, 'skills', name);
+      fs.mkdirSync(dir, { recursive: true });
+      fs.writeFileSync(path.join(dir, 'SKILL.md'), `---\ndescription: ${name}\n---\n正文\n`);
+      return dir;
+    };
+    const officesDir = addSkill(plugin, 'offices');
+    addSkill(path.join(project, '.agents'), 'docx');
+
+    const saved = process.env.COSYEE_HOME;
+    process.env.COSYEE_HOME = path.join(home, '.cosyee');
+    try {
+      // 场景 A：先在会话策略里把 cosyee:offices 设为 disabled，随后 offices/SKILL.md 被删除/不可读
+      const stateDirA = path.join(root, 'state-a');
+      const capabilitiesA = new CapabilityService({ state: stateDirA });
+      const mA = new Manager({
+        dual: testDual(),
+        skills: { get: () => ({ docx: 'on' }), set: () => ({ docx: 'on' }) },
+        capabilities: capabilitiesA,
+        pluginDir: () => plugin,
+      } as never);
+      const rawA = mA as unknown as {
+        openCapabilities: (id: string, cwd: string, account?: { id: string }) => NonNullable<ReturnType<CapabilityService['get']>>;
+        skillModes: (id: string, cwd: string | null, policies?: Map<string, SkillPolicyView>) => Record<string, SkillMode>;
+      };
+      const sA = rawA.openCapabilities('s', project, { id: 'a' });
+      const polInit = sA.skillPolicies();
+      sA.prepareGlobalSelection({ docx: 'on' }, { docx: polInit.get('docx')!.selection! })();
+      const viewInit = sA.view();
+      const officesItem = viewInit.items.find((i) => i.name === 'cosyee:offices')!;
+      sA.edit({ id: officesItem.id, mode: 'disabled', revision: viewInit.revision });
+
+      // 删除 offices/SKILL.md 并刷新技能快照
+      fs.unlinkSync(path.join(officesDir, 'SKILL.md'));
+      capabilitiesA.refreshSkills(new Set(['cosyee:offices']), null);
+
+      const viewMissingFile = sA.view();
+      expect(viewMissingFile.items.find((i) => i.name === 'docx')?.mode).toBe('disabled');
+      const polMissingFile = sA.skillPolicies();
+      expect(polMissingFile.get('docx')?.mode).toBe('disabled');
+      expect(sA.effectiveSkills(rawA.skillModes('s', project, polMissingFile)).docx).toBe('off');
+      expect(() => sA.load('docx')).toThrow();
+      const docxDir = path.join(project, '.agents', 'skills', 'docx');
+      const resolvedA = resolveSkills(
+        [{ name: 'docx', dir: docxDir, source: 'project', digest: 'd' }],
+        { overrides: { docx: 'on' } },
+        undefined,
+        makeRequest('codex', sA.effectiveSkills(rawA.skillModes('s', project, polMissingFile))),
+      );
+      expect(resolvedA.find((r) => r.info.id === 'docx')?.info.mode).toBe('off');
+      sA.close();
+
+      // 场景 B：插件目录不存在，但持久化的会话偏好里仍有 cosyee:offices = disabled
+      const missingPlugin = path.join(root, 'no-such-plugin');
+      const capabilitiesB = new CapabilityService({ state: stateDirA });
+      const mB = new Manager({
+        dual: testDual(),
+        skills: { get: () => ({ docx: 'on' }), set: () => ({ docx: 'on' }) },
+        capabilities: capabilitiesB,
+        pluginDir: () => missingPlugin,
+      } as never);
+      const rawB = mB as unknown as {
+        openCapabilities: (id: string, cwd: string, account?: { id: string }) => NonNullable<ReturnType<CapabilityService['get']>>;
+        skillModes: (id: string, cwd: string | null, policies?: Map<string, SkillPolicyView>) => Record<string, SkillMode>;
+      };
+      const sB = rawB.openCapabilities('s', project, { id: 'a' });
+      expect(sB.view().items.find((i) => i.name === 'docx')?.mode).toBe('disabled');
+      const polB = sB.skillPolicies();
+      expect(polB.get('docx')?.mode).toBe('disabled');
+      expect(sB.effectiveSkills(rawB.skillModes('s', project, polB)).docx).toBe('off');
+      expect(() => sB.load('docx')).toThrow();
+      const resolvedB = resolveSkills(
+        [{ name: 'docx', dir: docxDir, source: 'project', digest: 'd' }],
+        { overrides: { docx: 'on' } },
+        undefined,
+        makeRequest('codex', sB.effectiveSkills(rawB.skillModes('s', project, polB))),
+      );
+      expect(resolvedB.find((r) => r.info.id === 'docx')?.info.mode).toBe('off');
+      sB.close();
+    } finally {
+      if (saved === undefined) delete process.env.COSYEE_HOME;
+      else process.env.COSYEE_HOME = saved;
+    }
+  });
+
+  it('带会话的 managedHiddenReason、updateSkillContext、setSkillModes 按本会话策略判定，全局修改仍拒绝', async () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'cosyee-session-hidden-'));
+    dirs.push(root);
+    const home = path.join(root, 'home');
+    const project = path.join(root, 'proj');
+    const plugin = path.join(home, '.cosyee', 'claude-plugin');
+    const addSkill = (base: string, name: string) => {
+      const dir = path.join(base, 'skills', name);
+      fs.mkdirSync(dir, { recursive: true });
+      fs.writeFileSync(path.join(dir, 'SKILL.md'), `---\ndescription: ${name}\n---\n正文\n`);
+    };
+    addSkill(plugin, 'offices');
+    addSkill(path.join(project, '.agents'), 'docx');
+    const saved = process.env.COSYEE_HOME;
+    process.env.COSYEE_HOME = path.join(home, '.cosyee');
+    try {
+      const stored: Record<string, SkillMode> = {};
+      const capabilities = new CapabilityService({ state: path.join(root, 'state') });
+      const m = new Manager({
+        dual: testDual(),
+        skills: {
+          get: () => ({ ...stored }),
+          set: (k: string, v: SkillMode) => { stored[k] = v; return { ...stored }; },
+          setMany: (next: Record<string, SkillMode>) => { Object.assign(stored, next); return { ...stored }; },
+        },
+        capabilities,
+        pluginDir: () => plugin,
+      } as never);
+      const raw = m as unknown as {
+        openCapabilities: (id: string, cwd: string, account?: { id: string }) => NonNullable<ReturnType<CapabilityService['get']>>;
+        managedHiddenReason: (name: string, sessionId?: string | null, cwd?: string | null) => string | null;
+        updateSkillContext: (id: string) => void;
+        contextCache: Map<string, { skills: Array<{ name: string; source?: string; onDisk?: boolean; skillPolicy?: SkillPolicyView }> }>;
+      };
+      const session = raw.openCapabilities('s', project, { id: 'a' });
+      expect(raw.managedHiddenReason('docx', 's', project)).toContain('已由内置 skill 整合接管');
+
+      // 会话策略关掉 cosyee:offices
+      const view1 = session.view();
+      const offices = view1.items.find((i) => i.name === 'cosyee:offices')!;
+      session.edit({ id: offices.id, mode: 'disabled', revision: view1.revision });
+      const selection = session.skillPolicies().get('docx')!.selection!;
+
+      // 1. managedHiddenReason 带 sessionId 时返回 null
+      expect(raw.managedHiddenReason('docx', 's', project)).toBeNull();
+      // 2. updateSkillContext 将 docx 纳入会话技能列表
+      raw.contextCache.set('s', { skills: [] });
+      raw.updateSkillContext('s');
+      expect(raw.contextCache.get('s')?.skills.some((s) => s.name === 'docx')).toBe(true);
+      // 3. setSkillModes 带 selection.session 允许修改并确认 docx = on
+      await expect(
+        m.setSkillModes({ docx: 'on' }, { session: 's', targets: { docx: selection } }),
+      ).resolves.toBeUndefined();
+      expect(stored.docx).toBe('on');
+      // 4. 不带 selection 的全局修改仍按原错误文案拒绝
+      await expect(m.setSkillModes({ docx: 'on' })).rejects.toThrow('已由内置 skill 整合接管，不能直接操作');
+
+      // 5. 会话策略重新打开 cosyee:offices 后，再次拒绝
+      const view2 = session.view();
+      session.edit({ id: offices.id, mode: 'resident', revision: view2.revision });
+      expect(raw.managedHiddenReason('docx', 's', project)).toContain('已由内置 skill 整合接管');
+      await expect(
+        m.setSkillModes({ docx: 'on' }, { session: 's', targets: { docx: selection } }),
+      ).rejects.toThrow('已由内置 skill 整合接管，不能直接操作');
+      session.close();
+    } finally {
+      if (saved === undefined) delete process.env.COSYEE_HOME;
+      else process.env.COSYEE_HOME = saved;
+    }
+  });
+
+  it.each([6, 18])('expand() 在 %d 个共享技能下只调用一次 sessionOverlapHidden', (count) => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), `cosyee-expand-once-${count}-`));
+    dirs.push(root);
+    const home = path.join(root, 'home');
+    const project = path.join(root, 'proj');
+    const plugin = path.join(home, '.cosyee', 'claude-plugin');
+    const addSkill = (base: string, name: string) => {
+      const dir = path.join(base, 'skills', name);
+      fs.mkdirSync(dir, { recursive: true });
+      fs.writeFileSync(path.join(dir, 'SKILL.md'), `---\ndescription: ${name}\n---\n正文 ${name}\n`);
+    };
+    addSkill(plugin, 'offices');
+    for (let i = 1; i <= count; i++) addSkill(path.join(project, '.agents'), `s${i}`);
+
+    const saved = process.env.COSYEE_HOME;
+    process.env.COSYEE_HOME = path.join(home, '.cosyee');
+    try {
+      const capabilities = new CapabilityService({ state: path.join(root, 'state') });
+      const m = new Manager({
+        dual: testDual(),
+        skills: { get: () => ({}), set: () => ({}) },
+        capabilities,
+        pluginDir: () => plugin,
+      } as never);
+      const raw = m as unknown as {
+        openCapabilities: (id: string, cwd: string, account?: { id: string }) => NonNullable<ReturnType<CapabilityService['get']>>;
+      };
+      const session = raw.openCapabilities('s', project, { id: 'a' });
+      const spy = vi.spyOn(
+        session as unknown as { sessionOverlapHidden: (...args: unknown[]) => unknown },
+        'sessionOverlapHidden',
+      );
+      const msg = '/s1 /s2 帮我处理';
+      capabilities.accept('s', 'msg-1', msg);
+      const out = capabilities.ingress.send('s', 'msg-1', false, () => session.expand(msg));
+      expect(out).toContain('正文 s1');
+      expect(out).toContain('正文 s2');
+      expect(spy).toHaveBeenCalledTimes(1);
+      session.close();
+    } finally {
+      if (saved === undefined) delete process.env.COSYEE_HOME;
+      else process.env.COSYEE_HOME = saved;
+    }
+  });
 });

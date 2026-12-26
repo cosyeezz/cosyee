@@ -9,6 +9,7 @@ import {
   RECORD_DECISION_TOOL_NAME,
   REQUEST_COMPACTION_TOOL_NAME,
 } from '../../delegate/mcp.js';
+import { agentNames } from '../../delegate/toolSpecs.contract.js';
 import { OWN_TOOL_NAMES } from '../../evolve/targets.js';
 import { mainPromptPreview } from '../../systemPrompt/preview.js';
 import type { RunnerInit } from '../../claude/runnerTypes.js';
@@ -17,6 +18,7 @@ import { definitions } from '../host/appResources.js';
 import { buildToolCatalog, eagerBridgeTool, hostBridgeTools } from '../kit/catalog.js';
 import { hostedName, hostedPermission } from './hosted.js';
 import {
+  AGENT_HOST_TOOL_NAMES,
   DELEGATE_HOST_TOOL_CANONICAL_NAMES,
   DELEGATE_HOST_TOOL_NAMES,
   HOST_DEFINITION_TOOL_NAMES,
@@ -218,6 +220,32 @@ describe('宿主工具唯一登记表（registry.ts）与派生一致性', () =>
       true,
     );
     expect(allDefs.map((d) => d.name)).toEqual([...HOSTED_KIT_TOOL_NAMES, ...HOST_DEFINITION_TOOL_NAMES]);
+    // 独立硬编码期望顺序（不从登记表派生），任意交换两项工具顺序必红
+    expect(allDefs.map((d) => d.name)).toEqual([
+      'Skill',
+      'EnterPlanMode',
+      'ExitPlanMode',
+      'AskUserQuestion',
+      'CapabilitySearch',
+      'delegate',
+      'delegate_send',
+      'delegate_stop',
+      'delegate_result',
+      'delegate_agents',
+      'session_send',
+      'record_decision',
+      'request_compaction',
+      'tool_result_search',
+      'confirm_intent',
+      'vault_save',
+      'vault_search',
+      'vault_get',
+      'vault_request_secret',
+    ]);
+
+    // 4b. delegate/toolSpecs.contract.ts 的 agentNames 直接引用登记表同一常量（只留一处字面量）
+    expect(agentNames).toBe(AGENT_HOST_TOOL_NAMES);
+    expect(agentNames).toEqual(['AgentList', 'AgentStart', 'AgentAppend', 'AgentCancel', 'AgentResult']);
 
     // 5. 登记表与定义表对不上（缺少定义或存在未登记的孤立定义）时必须抛出异常
     const defsMap = new Map([

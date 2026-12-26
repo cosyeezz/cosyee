@@ -43,6 +43,9 @@ export interface HostToolEntry {
   readonly previewCondition?: string;
 }
 
+/** 新代理套件工具的裸名清单（唯一字面量来源，供 delegate/toolSpecs.contract.ts 直接复用） */
+export const AGENT_HOST_TOOL_NAMES = ['AgentList', 'AgentStart', 'AgentAppend', 'AgentCancel', 'AgentResult'] as const;
+
 export const HOST_TOOLS: readonly HostToolEntry[] = [
   {
     name: 'CapabilitySearch',
@@ -307,46 +310,16 @@ export const HOST_TOOLS: readonly HostToolEntry[] = [
     bridgeOrder: 18,
     bridgeOption: 'vaultEnabled',
   },
-  {
-    name: 'AgentList',
-    canonicalName: 'mcp__cosyee__AgentList',
-    permission: 'read',
-    mainOnly: true,
-    eager: true,
-    overridable: false,
-  },
-  {
-    name: 'AgentStart',
-    canonicalName: 'mcp__cosyee__AgentStart',
-    permission: 'write',
-    mainOnly: true,
-    eager: true,
-    overridable: false,
-  },
-  {
-    name: 'AgentAppend',
-    canonicalName: 'mcp__cosyee__AgentAppend',
-    permission: 'write',
-    mainOnly: true,
-    eager: true,
-    overridable: false,
-  },
-  {
-    name: 'AgentCancel',
-    canonicalName: 'mcp__cosyee__AgentCancel',
-    permission: 'write',
-    mainOnly: true,
-    eager: true,
-    overridable: false,
-  },
-  {
-    name: 'AgentResult',
-    canonicalName: 'mcp__cosyee__AgentResult',
-    permission: 'read',
-    mainOnly: true,
-    eager: true,
-    overridable: false,
-  },
+  ...AGENT_HOST_TOOL_NAMES.map(
+    (name): HostToolEntry => ({
+      name,
+      canonicalName: `mcp__cosyee__${name}`,
+      permission: name === 'AgentList' || name === 'AgentResult' ? 'read' : 'write',
+      mainOnly: true,
+      eager: true,
+      overridable: false,
+    }),
+  ),
 ] as const;
 
 const BY_NAME = new Map<string, HostToolEntry>(HOST_TOOLS.map((t) => [t.name, t]));
