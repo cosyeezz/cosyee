@@ -8,7 +8,7 @@ afterEach(() => f.dispose());
 async function say(h: Host, text: string, permissionMode: 'plan' | 'auto', isNew = false) {
   const config: SessionConfig = { ...CONFIG, permissionMode };
   const mark = h.raw().length, msgId = crypto.randomUUID();
-  h.manager['configs']!.set(SID, config);
+  h.sessionStore.setConfig(SID, config);
   h.manager['sendInternal'](SID, h.cwd, text, config, { msgId, mode: 'later', isNew });
   const users = () => h.raw().slice(mark).filter(t => t.user !== undefined);
   await untilTurn(h, 'idle', msgId, text);

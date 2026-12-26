@@ -1209,7 +1209,7 @@ export class CodeBuddyAccounts {
           if (e instanceof HttpError && e.status === 409) throw e;
           throw new HttpError(500, e instanceof AuthFileRollbackError ? e.message : '复制本机登录失败');
         } finally {
-          await discardStagingDir({ dir: tmp, root: codebuddyAccountsRoot(), family: 'codebuddy', db: this.db });
+          await discardStagingDir({ dir: tmp, root: codebuddyAccountsRoot(), family: 'codebuddy', db: () => this.db });
         }
         this.deps.onChanged?.();
         this.login = { state, method: 'importLocal', proc: null, loginDir: '', target, label, timer: null, finishing: false, cancelled: false };
@@ -1226,14 +1226,14 @@ export class CodeBuddyAccounts {
         } catch { /* Windows 忽略 */ }
         ensureCodeBuddySettings(dir);
       } catch {
-        await discardStagingDir({ dir, root: codebuddyAccountsRoot(), family: 'codebuddy', db: this.db });
+        await discardStagingDir({ dir, root: codebuddyAccountsRoot(), family: 'codebuddy', db: () => this.db });
         throw new HttpError(500, '复制本机登录失败');
       }
       const id = path.basename(dir);
       try {
         this.commitLogin(dir, label, 'importLocal', info, null);
       } catch {
-        await discardStagingDir({ dir, root: codebuddyAccountsRoot(), family: 'codebuddy', db: this.db });
+        await discardStagingDir({ dir, root: codebuddyAccountsRoot(), family: 'codebuddy', db: () => this.db });
         throw new HttpError(500, '保存账号信息失败');
       }
       state.accountId = id;
@@ -1254,7 +1254,7 @@ export class CodeBuddyAccounts {
     try {
       proc = (this.deps.spawnAcp ?? defaultSpawnAcp)(bin, codebuddyAccountEnv(loginDir), os.tmpdir());
     } catch {
-      void discardStagingDir({ dir: loginDir, root: codebuddyAccountsRoot(), family: 'codebuddy', db: this.db });
+      void discardStagingDir({ dir: loginDir, root: codebuddyAccountsRoot(), family: 'codebuddy', db: () => this.db });
       throw new HttpError(500, '无法启动 CodeBuddy');
     }
     job.proc = proc;
@@ -1322,7 +1322,7 @@ export class CodeBuddyAccounts {
       stop();
       st.status = 'failed';
       st.error = msg;
-      await discardStagingDir({ dir: job.loginDir, root: codebuddyAccountsRoot(), family: 'codebuddy', db: this.db });
+      await discardStagingDir({ dir: job.loginDir, root: codebuddyAccountsRoot(), family: 'codebuddy', db: () => this.db });
       this.deps.onChanged?.();
     };
     if (job.cancelled) return fail('已取消');
@@ -1346,7 +1346,7 @@ export class CodeBuddyAccounts {
         }
         return fail('更新登录凭据失败');
       }
-      await discardStagingDir({ dir: job.loginDir, root: codebuddyAccountsRoot(), family: 'codebuddy', db: this.db });
+      await discardStagingDir({ dir: job.loginDir, root: codebuddyAccountsRoot(), family: 'codebuddy', db: () => this.db });
       st.status = 'done';
       st.error = null;
       this.deps.onChanged?.();

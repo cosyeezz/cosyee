@@ -1229,7 +1229,7 @@ export class CodexAccounts implements CodexAccountSource {
       }
     } catch (e) {
       job.use?.release();
-      void discardStagingDir({ dir: loginDir, root: this.accountsRootFn(), family: 'codex', db: this.deps.store.accountDb });
+      void discardStagingDir({ dir: loginDir, root: this.accountsRootFn(), family: 'codex', db: () => this.deps.store.accountDb });
       if (e instanceof HttpError) throw e;
       throw new HttpError(500, '无法启动 Codex 登录进程');
     }
@@ -1433,10 +1433,10 @@ export class CodexAccounts implements CodexAccountSource {
             clearTimeout(job.cancelTimer);
             job.cancelTimer = null;
           }
-          void discardStagingDir({ dir: job.loginDir, root: this.accountsRootFn(), family: 'codex', db: this.deps.store.accountDb });
+          void discardStagingDir({ dir: job.loginDir, root: this.accountsRootFn(), family: 'codex', db: () => this.deps.store.accountDb });
         });
       } else {
-        void discardStagingDir({ dir: job.loginDir, root: this.accountsRootFn(), family: 'codex', db: this.deps.store.accountDb });
+        void discardStagingDir({ dir: job.loginDir, root: this.accountsRootFn(), family: 'codex', db: () => this.deps.store.accountDb });
       }
     };
 
@@ -1523,7 +1523,7 @@ export class CodexAccounts implements CodexAccountSource {
       }
       this.cache.delete(id);
       this.lastTests.delete(id);
-      void discardStagingDir({ dir: job.loginDir, root: this.accountsRootFn(), family: 'codex', db: this.deps.store.accountDb });
+      void discardStagingDir({ dir: job.loginDir, root: this.accountsRootFn(), family: 'codex', db: () => this.deps.store.accountDb });
       job.use?.release();
       st.status = 'done';
       st.error = null;

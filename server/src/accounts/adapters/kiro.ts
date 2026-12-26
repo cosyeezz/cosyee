@@ -10,6 +10,7 @@ import {
   type CliModel,
   type RawQuotaResult,
 } from '@cosyee/shared';
+import { fault } from '../../engine/contract.js';
 import { kirocliHomeRoot } from '../../paths.js';
 import { isolatedAccountsRoot } from '../isolated.js';
 import {
@@ -73,6 +74,7 @@ export function createKiroAdapter(deps: KiroAdapterDeps): AccountAdapter {
             label: 'AWS Builder ID',
             places,
             fields: [
+              { name: 'region', label: '区域', type: 'text', required: false },
               { name: 'label', label: '备注名', type: 'text', required: false },
             ],
           },
@@ -82,7 +84,7 @@ export function createKiroAdapter(deps: KiroAdapterDeps): AccountAdapter {
             places,
             fields: [
               { name: 'startUrl', label: 'Start URL', type: 'url', required: true },
-              { name: 'region', label: '区域', type: 'text', required: true },
+              { name: 'region', label: '区域', type: 'text', required: false },
               { name: 'label', label: '备注名', type: 'text', required: false },
             ],
           },
@@ -105,7 +107,7 @@ export function createKiroAdapter(deps: KiroAdapterDeps): AccountAdapter {
           {
             id: 'apiKey',
             label: 'API Key',
-            places,
+            places: ['host'],
             needsApiKey: true,
             fields: [
               { name: 'apiKey', label: 'API Key', type: 'secret', required: true },
@@ -128,6 +130,9 @@ export function createKiroAdapter(deps: KiroAdapterDeps): AccountAdapter {
     rootDir(place) {
       if (deps.rootDir) return deps.rootDir(place);
       return place === 'vm' ? isolatedAccountsRoot(isolatedType) : kirocliHomeRoot();
+    },
+    defaultAccountDir() {
+      throw fault('UNSUPPORTED', 'Kiro 账号不支持本机默认账号目录');
     },
     ownsRecord(record) {
       return record.family === family && record.api?.kind === 'kiro';

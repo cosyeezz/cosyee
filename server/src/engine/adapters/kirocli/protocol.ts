@@ -50,11 +50,12 @@ export async function kiroMeta(s: DriverStart) {
   if (p.only?.some(id => !bridgeTool(id)) ||
     p.disableCategories?.some(c => !['agent', 'ask', 'plan'].includes(c)) && !p.only)
     throw fault('UNSUPPORTED', '无法验证 Kiro CLI 原生工具的白名单或类别过滤');
-  const tuning = s.kind === 'delegate' && !s.ephemeral ? s.resources.tuning : undefined;
+  const sessionSpec = s.spec;
+  const tuning = sessionSpec.launch.tuning ? s.resources.tuning : undefined;
   const effectiveExcluded = kiroEffectiveExcludedTools(tuning);
   const policyDisable = (p.disable ?? []).filter(n => !bridgeTool(n) && !isLockedTool(n, 'kirocli'));
-  // 主会话不列技能：CLI 是否另外加载自带技能还没有定论。
-  const own = s.kind === 'chat' ? { ...s, resources: { ...s.resources, skills: [] } } : s;
+  // 按属性决定是否在系统提示里列技能。
+  const own = !sessionSpec.launch.promptSkills ? { ...s, resources: { ...s.resources, skills: [] } } : s;
   return { kiro: {
     modeId: AGENT,
     customAgents: [{ id: AGENT, description: 'Cosyee', prompt: systemText(own), model: 'auto',

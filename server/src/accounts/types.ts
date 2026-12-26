@@ -69,10 +69,8 @@ export interface AdapterLoginOutcome {
     place: AccountPlace;
     label: string;
     identityHash: string | null;
-    /** 若是替换另一处重复账号，门面会在同一事务里把旧行软移除/隐藏并迁属性 */
-    replaceFrom?: AccountKey;
-    /** 当 replaceFrom 为本机默认账号时传入的隐藏身份标识 */
-    hideIdentity?: string;
+    /** 需在同一事务中软移除/隐藏并迁到新账号的旧账号列表（无则空数组；换位置遇重复账号时原账号排第一） */
+    replaces: Array<{ key: AccountKey; hideIdentity?: string }>;
   }) => string | void;
 }
 
@@ -98,6 +96,8 @@ export interface AccountAdapter {
   capabilities(hostOnlyEngines?: ReadonlySet<string>): AccountCapabilities;
   /** 返回该类型在指定位置下的账号根目录 */
   rootDir(place: AccountPlace): string;
+  /** 返回本机默认账号（id='default'）的真实目录；不支持本机默认账号的类型必须抛错 */
+  defaultAccountDir(): string;
   /** 判断现有账号记录是否属于本适配器（用于区分 claude / api / kiro） */
   ownsRecord(record: { family: AccountFamily; api?: { kind: string } }): boolean;
   /** 读取目录登录有效性与身份（不写库、不弹窗口） */

@@ -6,6 +6,7 @@ import { frontmatterDescription, splitFrontmatter } from '../capabilities/frontm
 import { sharedRoot } from '../capabilities/skills.js';
 import type { EngineMcpInfo, EngineSkillInfo, EngineToolInfo, EngineType, ResourcePolicy } from '@cosyee/shared';
 import { fault, type CosyeeToolSpec, type ResourceRequest } from './contract.js';
+import { buildSessionSpec } from './spec.js';
 import { resolveSkills } from './resources/applicationSkills.js';
 import { toolCatalog } from './resources/catalog.js';
 import { mcpInventory, mergeServers } from './resources/external.js';
@@ -85,7 +86,17 @@ export async function resolveDefaultInventory(kind: keyof Inventory, scope: Defa
   }
   // No account fallback: neither a missing id nor a missing path means the current CLI user.
   const accountId = defaultAccount?.id.trim() || '';
-  const request: ResourceRequest = { type, cwd, accountId, policy, kind: 'chat', ephemeral: false, unattended: false };
+  const spec = buildSessionSpec({
+    engine: type,
+    mode: 'chat',
+    cwd,
+    account: { type, machine: 'local', accountId },
+    ephemeral: false,
+    unattended: false,
+    toolPolicy: policy.tools,
+    tuning: policy.tuning,
+  });
+  const request: ResourceRequest = { type, cwd, accountId, policy, kind: 'chat', spec, ephemeral: false, unattended: false };
   if (kind === 'skills') return scopedSkills(request, pluginDir);
   const file = defaultAccount?.claudeJsonPath;
   if (kind !== 'mcp' || type !== 'claude' || !accountId || !file || !path.isAbsolute(file)) return [];

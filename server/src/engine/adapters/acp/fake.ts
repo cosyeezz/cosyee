@@ -8,6 +8,7 @@ import { createInterface } from 'node:readline';
 import { PassThrough } from 'node:stream';
 import type { EngineMessage } from '@cosyee/shared';
 import type { DriverContext, DriverEvent, DriverProcess, DriverSpawnOptions, DriverStart } from '../../contract.js';
+import { testDriverStart, type LegacyDriverStartInput } from '../../testing/specFixture.js';
 import type { ModelRequest, ScriptStep } from '../../conformance/fixture.js';
 import { createCodeBuddyAdapter } from '../codebuddy/index.js';
 import { createDshAdapter } from '../dsh/index.js';
@@ -478,10 +479,13 @@ export class FakeCli {
     if (!this.gates.has(id)) this.gates.set(id, barrier());
     return this.gates.get(id)!;
   }
-  async spec(): Promise<DriverStart> {
-    return { sessionId: 'session', account: { accountId: 'a', ...await this.adapter.site('a', 'host') },
+  async spec(overrides: Partial<LegacyDriverStartInput> = {}): Promise<DriverStart> {
+    return testDriverStart(this.type, {
+      sessionId: 'session', account: { accountId: 'a', ...await this.adapter.site('a', 'host') },
       cwd: this.root, kind: 'chat', unattended: false, ephemeral: false, systemPrompt: 'instructions',
-      resources: { revision: '1', tools: {}, skills: [], mcp: [], cosyeeTools: [] } };
+      resources: { revision: '1', tools: {}, skills: [], mcp: [], cosyeeTools: [] },
+      ...overrides,
+    });
   }
   cleanup() {
     for (const gate of this.gates.values()) gate.release();

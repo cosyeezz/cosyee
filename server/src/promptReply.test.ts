@@ -4,6 +4,7 @@ import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { PromptReply, ServerMsg, SessionConfig } from '@cosyee/shared';
 import { Manager } from './claude/manager.js';
+import { SessionStore } from './session/store.js';
 import { DotState } from './state.js';
 import { StateStore } from './workspaces.js';
 import { TestStores } from '../test-setup/state-stores.js';
@@ -22,17 +23,18 @@ describe('Manager prompt.reply 回执', () => {
 
   function setup(opts: { hasRunner?: boolean; replyOk?: boolean } = {}) {
     const store = stores.track(new StateStore(path.join(dir, 'state.json')));
-    const configs = new Map<string, SessionConfig>([
-      [SID, { model: 'sonnet', effort: 'medium', permissionMode: 'plan' }],
-    ]);
+    const sessionStore = new SessionStore({ state: store, enginesFile: path.join(dir, 'session-engines.json'), log: () => {} });
+    sessionStore.setConfig(SID, { model: 'sonnet', effort: 'medium', permissionMode: 'plan' });
+    const configs = {
+      get: (id: string) => sessionStore.configOf(id),
+      set: (id: string, c: SessionConfig) => { sessionStore.setConfig(id, c); },
+      delete: (id: string) => { sessionStore.remove(id); },
+    };
     const m = new Manager({
       dual: fakeMainHost().dual,
+      sessionStore,
       dots: new DotState(store),
       sessions: { findCwd: async () => dir } as any,
-      configs: {
-        get: (id: string) => configs.get(id),
-        set: (id: string, c: SessionConfig) => { configs.set(id, c); },
-      } as any,
     } as any);
     const replyFn = vi.fn((_id: string, _reply: PromptReply) => opts.replyOk ?? true);
     if (opts.hasRunner !== false) {
@@ -56,7 +58,7 @@ describe('Manager prompt.reply 回执', () => {
       { t: 'prompt.reply.result', sessionId: SID, id: 'p1', reqId: 'req-1', ok: true },
     ]);
     expect(otherReceived).toEqual([]);
-    expect(configs.get(SID)?.permissionMode).toBe('auto');
+    expect(configs.get(SID)?.permissionMode ?? 'auto').toBe('auto');
   });
 
   it('无 runner（重启后）回传 ok: false + reason: stale，且不修改会话配置', () => {

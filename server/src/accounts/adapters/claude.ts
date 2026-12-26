@@ -9,7 +9,8 @@ import {
   type CliModel,
   type RawQuotaResult,
 } from '@cosyee/shared';
-import { accountsRoot } from '../../paths.js';
+import { fault } from '../../engine/contract.js';
+import { accountsRoot, baseClaudeHome } from '../../paths.js';
 import { isolatedAccountsRoot } from '../isolated.js';
 import {
   resolveSupportedPlaces,
@@ -21,6 +22,7 @@ import {
 
 export interface ClaudeAdapterDeps {
   rootDir?: (place: AccountPlace) => string;
+  defaultAccountDir?: () => string;
   inspectDir: (dir: string, place: AccountPlace, accountId?: string) => Promise<AdapterInspection>;
   beginLogin: (ctx: AdapterLoginContext) => Promise<AdapterLoginHandle>;
   remove: (accountId: string) => Promise<void> | void;
@@ -83,6 +85,9 @@ export function createClaudeAdapter(deps: ClaudeAdapterDeps): AccountAdapter {
       if (deps.rootDir) return deps.rootDir(place);
       return place === 'vm' ? isolatedAccountsRoot(family) : accountsRoot();
     },
+    defaultAccountDir() {
+      return deps.defaultAccountDir ? deps.defaultAccountDir() : baseClaudeHome();
+    },
     ownsRecord(record) {
       return record.family === family && !record.api;
     },
@@ -127,7 +132,7 @@ export function createApiAdapter(deps: ApiAdapterDeps): AccountAdapter {
             fields: [
               { name: 'apiKey', label: 'API Key', type: 'secret', required: true },
               { name: 'baseUrl', label: '接口地址', type: 'url', required: false },
-              { name: 'authType', label: '认证头类型', type: 'select', required: false, options: ['x-api-key', 'bearer'] },
+              { name: 'authType', label: '认证头类型', type: 'select', required: false, options: ['apiKey', 'authToken'] },
               { name: 'label', label: '备注名', type: 'text', required: false },
               { name: 'tag', label: '分组标签', type: 'text', required: false },
               { name: 'models', label: '模型映射', type: 'json', required: false },
@@ -148,11 +153,17 @@ export function createApiAdapter(deps: ApiAdapterDeps): AccountAdapter {
       if (deps.rootDir) return deps.rootDir(place);
       return place === 'vm' ? isolatedAccountsRoot(family) : accountsRoot();
     },
+    defaultAccountDir() {
+      throw fault('UNSUPPORTED', 'API 账号不支持本机默认账号目录');
+    },
     ownsRecord(record) {
       return record.family === family && record.api?.kind === 'api';
     },
     inspectDir: deps.inspectDir,
-    beginLogin: deps.beginLogin,
+    beginLogin(ctx) {
+      const normalized = ctx.baseUrl === undefined ? { ...ctx, baseUrl: '' } : ctx;
+      return deps.beginLogin(normalized);
+    },
     remove: deps.remove,
     setActive: deps.setActive,
     setLabel: deps.setLabel,

@@ -1,7 +1,7 @@
 import type { ServerMsg } from '@cosyee/shared';
 import { describe, expect, it, vi } from 'vitest';
 import { Manager, type Client } from './claude/manager.js';
-import { testDual } from './engine/testing/testDual.js';
+import { testDual, testSessionStore } from './engine/testing/testDual.js';
 
 const SID = '11111111-1111-4111-8111-111111111111';
 const image = { type: 'image', source: { type: 'base64', media_type: 'image/png', data: 'QUJD' } };
@@ -24,6 +24,7 @@ const omitted = { type: 'image', omitted: true };
 function setup(initialEvents: unknown[] = []) {
   const m = new Manager({
     dual: testDual(),
+    sessionStore: testSessionStore(),
     dots: { viewed: () => false },
     sessions: { findCwd: async () => '/tmp' },
     deferRecover: true,

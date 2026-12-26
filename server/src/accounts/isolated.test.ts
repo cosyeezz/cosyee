@@ -517,8 +517,8 @@ describe('独立账号目录（isolated）', () => {
       expect(accounts.activeId()).toBe('');
       expect(accounts.subagentClaudeId()).toBe('');
       const sites = new AccountSites({ machine: 'local', accounts });
-      expect(await sites.defaultAccount('main')).toBeNull();
-      expect(await sites.defaultAccount('delegate')).toBeNull();
+      expect(await sites.defaultAccount(false)).toBeNull();
+      expect(await sites.defaultAccount(true)).toBeNull();
 
       // 第 7 条：隔离模式下禁止创建 Kiro / CodeBuddy 桥接账号（409）
       expect(() => accounts.allocateKiroDir()).toThrow('桥接账号不能在虚拟机里使用');

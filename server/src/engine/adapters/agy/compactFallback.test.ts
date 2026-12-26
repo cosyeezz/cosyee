@@ -5,6 +5,7 @@ import path from 'node:path';
 import { PassThrough } from 'node:stream';
 import { expect, it, onTestFinished, vi } from 'vitest';
 import type { DriverContext, DriverEvent, DriverStart } from '../../contract.js';
+import { testDriverStart } from '../../testing/specFixture.js';
 import { Bridge } from '../codex/common/resources.js';
 import { Rpc, type Json } from '../codex/common/rpc.js';
 import * as agents from './agents.js';
@@ -37,12 +38,12 @@ vi.mock('node:fs/promises', () => ({
 vi.mock('./hooks.js', () => ({ async prepare() {}, async register() {} }));
 
 const fallback = 'Agent "test" not found, falling back to default\n';
-const spec: DriverStart = {
+const spec: DriverStart = testDriverStart('agy', {
   sessionId: 'host', cwd: tmpdir(), account: { accountId: 'fake', home: path.join(tmpdir(), 'cosyee-memory', 'fake'), env: {} },
   systemPrompt: 'work only', kind: 'chat', unattended: false, ephemeral: false,
   native: { kind: 'session', id: 'old' },
   resources: { revision: '1', tools: {}, skills: [], cosyeeTools: [], mcp: [] },
-};
+});
 
 const replay = ['replay/spawn', 'replay/initialize', 'replay/session/load', 'replay/session/close', 'replay/stop'];
 const route = [

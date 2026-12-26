@@ -8,10 +8,12 @@ import {
   type EngineModel,
   type EngineSessionInfo,
   type EngineSessionState,
+  type EngineType,
   type EngineUsage,
   type MainEngineId,
 } from '@cosyee/shared';
 import type { DriverContext, DriverEvent, DriverStart } from '../contract.js';
+import { testDriverStart } from '../testing/specFixture.js';
 import { ClaudeSession } from '../adapters/claude/session.js';
 import { CodexSession } from '../adapters/codex/driver.js';
 import { AgySession } from '../adapters/agy/driver.js';
@@ -37,15 +39,16 @@ function fakeCtx(): DriverContext {
   } as unknown as DriverContext;
 }
 
-function fakeSpec(model: string): DriverStart {
-  return {
+function fakeSpec(engine: EngineType, model: string): DriverStart {
+  return testDriverStart(engine, {
     sessionId: `sess-7e-${randomUUID()}`,
     kind: 'chat',
     cwd: os.tmpdir(),
     model,
     account: { accountId: 'acc-1', home: os.tmpdir(), env: {} },
-    resources: { tools: { disable: [], disableCategories: [] }, cosyeeTools: [], mcp: [], skills: [] },
-  } as unknown as DriverStart;
+    resources: { revision: '1', tools: { disable: [], disableCategories: [] }, cosyeeTools: [], mcp: [], skills: [] },
+    systemPrompt: '',
+  });
 }
 
 const cleanups: Array<() => Promise<void>> = [];
@@ -157,7 +160,7 @@ describe('七引擎上下文窗口与压缩触发真实链路对照（项5：真
     // 1. 首次实测 200k（基线 12f2d5aa6：window=200000, 触发线=180000）
     // 2. 实测后 assistant 不带窗口（基线退回目录 400k 触发线 360000；现在保持实测 200k，触发线 180000：179999 不触发，180000 触发）
     const h1 = await mountThroughMainEngine('claude', MODEL);
-    const s1 = new ClaudeSession(fakeCtx(), fakeSpec(MODEL), h1.emit);
+    const s1 = new ClaudeSession(fakeCtx(), fakeSpec('claude', MODEL), h1.emit);
     const p1 = s1 as unknown as {
       cli: { request(op: string): Promise<Record<string, unknown>> };
       models: EngineModel[];
@@ -199,7 +202,7 @@ describe('七引擎上下文窗口与压缩触发真实链路对照（项5：真
 
     // 3. 只有目录 400k（基线 12f2d5aa6：window=400000, 触发线=360000；359999 不触发，360000 触发）
     const hCat = await mountThroughMainEngine('claude', MODEL);
-    const sCat = new ClaudeSession(fakeCtx(), fakeSpec(MODEL), hCat.emit);
+    const sCat = new ClaudeSession(fakeCtx(), fakeSpec('claude', MODEL), hCat.emit);
     const pCat = sCat as unknown as typeof p1;
     pCat.models = CATALOG_400K(MODEL);
     pCat.turn = { id: 't1', interrupted: false };
@@ -217,7 +220,7 @@ describe('七引擎上下文窗口与压缩触发真实链路对照（项5：真
     // 1 & 2. 首次实测 200k（基线：window=200000, compactAt=945000, 触发线=180000）；
     // 实测后缺 modelContextWindow（基线为 null 不触发；现在保持实测 200k，触发线=180000）
     const h1 = await mountThroughMainEngine('codex', CODEX_MODEL);
-    const s1 = new CodexSession(fakeCtx(), fakeSpec(CODEX_MODEL), h1.emit, {} as never, CATALOG_400K(CODEX_MODEL), undefined, () => {});
+    const s1 = new CodexSession(fakeCtx(), fakeSpec('codex', CODEX_MODEL), h1.emit, {} as never, CATALOG_400K(CODEX_MODEL), undefined, () => {});
     const p1 = s1 as unknown as {
       native: { kind: string; id: string };
       tokens(u: Record<string, unknown>): void;
@@ -254,7 +257,7 @@ describe('七引擎上下文窗口与压缩触发真实链路对照（项5：真
 
     // 3. 只有目录 400k（基线：window=null 不触发；现在展示 400k catalog，但 mainEngine 不触发 onContext 与自动压缩）
     const hCat = await mountThroughMainEngine('codex', CODEX_MODEL);
-    const sCat = new CodexSession(fakeCtx(), fakeSpec(CODEX_MODEL), hCat.emit, {} as never, CATALOG_400K(CODEX_MODEL), undefined, () => {});
+    const sCat = new CodexSession(fakeCtx(), fakeSpec('codex', CODEX_MODEL), hCat.emit, {} as never, CATALOG_400K(CODEX_MODEL), undefined, () => {});
     const pCat = sCat as unknown as typeof p1;
     pCat.native = { kind: 'thread', id: 'thr-2' };
     pCat.tokens({ last: { totalTokens: 390_000, inputTokens: 390_000, outputTokens: 0 }, total: { totalTokens: 390_000, inputTokens: 390_000, outputTokens: 0 } });
@@ -267,7 +270,7 @@ describe('七引擎上下文窗口与压缩触发真实链路对照（项5：真
   it('Pi：首次实测 / 实测后不带窗口 / 只有目录 / 换模型后', async () => {
     // 1 & 2. 首次实测 200k -> 实测后 record 不带窗口保持 200k（基线退回目录 400k 触发线 360000；现在保持 200k 触发线 180000）
     const h1 = await mountThroughMainEngine('pi', MODEL);
-    const s1 = new PiSession(fakeCtx(), { command: 'pi' }, fakeSpec(MODEL), h1.emit, os.tmpdir());
+    const s1 = new PiSession(fakeCtx(), { command: 'pi' }, fakeSpec('pi', MODEL), h1.emit, os.tmpdir());
     const p1 = s1 as unknown as {
       models: EngineModel[];
       rpc: { request(op: string, params?: unknown): Promise<Record<string, unknown>> };
@@ -306,7 +309,7 @@ describe('七引擎上下文窗口与压缩触发真实链路对照（项5：真
 
     // 3. 只有目录 400k（基线：window=400000, 触发线=360000）
     const hCat = await mountThroughMainEngine('pi', MODEL);
-    const sCat = new PiSession(fakeCtx(), { command: 'pi' }, fakeSpec(MODEL), hCat.emit, os.tmpdir());
+    const sCat = new PiSession(fakeCtx(), { command: 'pi' }, fakeSpec('pi', MODEL), hCat.emit, os.tmpdir());
     const pCat = sCat as unknown as typeof p1;
     pCat.models = CATALOG_400K(MODEL);
     pCat.record({ input: 359_999, output: 0, cacheRead: 0, cacheWrite: 0 }, 'c1');
@@ -322,7 +325,7 @@ describe('七引擎上下文窗口与压缩触发真实链路对照（项5：真
   it('Agy：首次实测 / 实测后不带窗口 / 无实测走推断（基线即触发）/ 换模型后', async () => {
     // 1 & 2. 首次实测 200k（基线：window=200000, 触发线=180000）；实测后缺 size 仍保持 200k
     const h1 = await mountThroughMainEngine('agy', MODEL);
-    const s1 = new AgySession(fakeCtx(), fakeSpec(MODEL), h1.emit, { cli: { command: 'agy' } }, () => {});
+    const s1 = new AgySession(fakeCtx(), fakeSpec('agy', MODEL), h1.emit, { cli: { command: 'agy' } }, () => {});
     const p1 = s1 as unknown as {
       native: { kind: string; id: string };
       turn: { turnId: string; messages: unknown[] };
@@ -365,7 +368,7 @@ describe('七引擎上下文窗口与压缩触发真实链路对照（项5：真
 
     // 3. Agy 无实测且无目录，按模型名推断 1_000_000（gemini-4-hydrogen 基线：window=1000000, 触发线=900000）
     const hInf = await mountThroughMainEngine('agy', 'gemini-4-hydrogen');
-    const sInf = new AgySession(fakeCtx(), fakeSpec('gemini-4-hydrogen'), hInf.emit, { cli: { command: 'agy' } }, () => {});
+    const sInf = new AgySession(fakeCtx(), fakeSpec('agy', 'gemini-4-hydrogen'), hInf.emit, { cli: { command: 'agy' } }, () => {});
     const pInf = sInf as unknown as typeof p1;
     pInf.native = { kind: 'session', id: 's2' };
     pInf.turn = { turnId: 't2', messages: [] };
@@ -385,7 +388,7 @@ describe('七引擎上下文窗口与压缩触发真实链路对照（项5：真
     it(`ACP (${type})：首次实测 / 实测后不带窗口 / 只有目录 / 换模型后`, async () => {
       // 1 & 2. 首次实测 200k -> 后续不带 size 保持 200k（基线退回目录 400k 触发线 360000；现在保持 200k 触发线 180000）
       const h1 = await mountThroughMainEngine(type, MODEL);
-      const s1 = new AcpSession(type, fakeCtx(), { command: type }, fakeSpec(MODEL), h1.emit, os.tmpdir());
+      const s1 = new AcpSession(type, fakeCtx(), { command: type }, fakeSpec(type, MODEL), h1.emit, os.tmpdir());
       const p1 = s1 as unknown as {
         turn?: { turnId: string; messages: unknown[] };
         models: EngineModel[];
@@ -423,7 +426,7 @@ describe('七引擎上下文窗口与压缩触发真实链路对照（项5：真
 
       // 3. 只有目录 400k（基线：window=400000, 触发线=360000）
       const hCat = await mountThroughMainEngine(type, MODEL);
-      const sCat = new AcpSession(type, fakeCtx(), { command: type }, fakeSpec(MODEL), hCat.emit, os.tmpdir());
+      const sCat = new AcpSession(type, fakeCtx(), { command: type }, fakeSpec(type, MODEL), hCat.emit, os.tmpdir());
       const pCat = sCat as unknown as typeof p1;
       pCat.turn = { turnId: 't1', messages: [] };
       pCat.models = CATALOG_400K(MODEL);
@@ -442,7 +445,7 @@ describe('七引擎上下文窗口与压缩触发真实链路对照（项5：真
   it('ACP (kirocli)：首次实测 / 实测后不带 breakdown / 无缓存无 breakdown（未知）/ 换模型后', async () => {
     // 1 & 2. 首次实测 200k（breakdown 反推 200k，compactAt=160000，基线与现在触发线均为 152000 = 160000 * 0.95）
     const h1 = await mountThroughMainEngine('kirocli', MODEL);
-    const s1 = new AcpSession('kirocli', fakeCtx(), { command: 'kirocli' }, fakeSpec(MODEL), h1.emit, os.tmpdir());
+    const s1 = new AcpSession('kirocli', fakeCtx(), { command: 'kirocli' }, fakeSpec('kirocli', MODEL), h1.emit, os.tmpdir());
     const p1 = s1 as unknown as {
       turn?: { turnId: string; messages: unknown[] };
       models: EngineModel[];
@@ -489,7 +492,7 @@ describe('七引擎上下文窗口与压缩触发真实链路对照（项5：真
 
     // 3. 无 breakdown 且无缓存（即使目录有 400k，Kiro 基线与现在均不走目录推断，返回 null 且不触发压缩）
     const hEmpty = await mountThroughMainEngine('kirocli', MODEL);
-    const sEmpty = new AcpSession('kirocli', fakeCtx(), { command: 'kirocli' }, fakeSpec(MODEL), hEmpty.emit, os.tmpdir());
+    const sEmpty = new AcpSession('kirocli', fakeCtx(), { command: 'kirocli' }, fakeSpec('kirocli', MODEL), hEmpty.emit, os.tmpdir());
     const pEmpty = sEmpty as unknown as typeof p1;
     pEmpty.turn = { turnId: 't1', messages: [] };
     pEmpty.models = CATALOG_400K(MODEL);

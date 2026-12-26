@@ -6,6 +6,7 @@ import { expect, it } from 'vitest';
 import type { EngineSession } from '../contract.js';
 import { SessionEvents } from './events.js';
 import { fixture } from './fake-adapter.js';
+import { testSessionSpec } from '../testing/specFixture.js';
 
 it('按游标补发一万条 1 KiB 增量', async () => {
   const stream = new SessionEvents('test', {}, {});
@@ -59,8 +60,9 @@ it('同一个模拟驱动直接 prompt 与宿主运行时 send 的额外首字�
     const { driver, account } = await f.registry.placement.driver((await s.info()).account);
     const { resources } = await f.registry.resources.resolve(engine.request(s.record));
     let received = 0;
-    const direct = await driver.start({ sessionId: 'direct', account, kind: 'chat', cwd: dir,
-      unattended: false, ephemeral: false, resources, model: 'one', systemPrompt: '' }, (e) => {
+    const direct = await driver.start({ sessionId: 'direct', account, cwd: dir,
+      spec: testSessionSpec('claude', 'chat', { sessionId: 'direct' }),
+      resources, model: 'one', systemPrompt: '' }, (e) => {
       if (e.kind === 'message' && (e.data as { type: string }).type === 'assistant') received = performance.now();
     });
     const baseline: number[] = [], runtime: number[] = [], cold: number[] = [];

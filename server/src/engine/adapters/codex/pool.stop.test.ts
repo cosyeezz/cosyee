@@ -3,6 +3,7 @@ import { PassThrough } from 'node:stream';
 import { setImmediate as tick } from 'node:timers/promises';
 import { afterEach, expect, it, vi } from 'vitest';
 import { fault, type DriverContext, type DriverProcess, type DriverStart, type EngineLog } from '../../contract.js';
+import { testDriverStart } from '../../testing/specFixture.js';
 import { createCodexDriver } from './driver.js';
 import { CodexPool } from './pool.js';
 import { Rpc, type Json } from './common/rpc.js';
@@ -875,10 +876,10 @@ const timedOut = '引擎会话关闭失败（取消超时）';
 const unconfirmed = 'Codex 进程退出未确认';
 type Harness = ReturnType<typeof fixture>;
 function spec(f: Harness, sessionId: string, kind: 'chat' | 'delegate' = 'delegate'): DriverStart {
-  return {
+  return testDriverStart('codex', {
     cwd: f.cwd, sessionId, account: f.account, systemPrompt: '', kind, unattended: false, ephemeral: false,
     resources: { revision: '1', skills: [], mcp: [], tools: {}, cosyeeTools: [] },
-  };
+  });
 }
 
 function liveFixture() {

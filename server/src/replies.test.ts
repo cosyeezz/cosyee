@@ -22,7 +22,7 @@ import { DotState } from './state.js';
 import { Trash } from './trash.js';
 import { StateStore } from './workspaces.js';
 import { TestStores } from '../test-setup/state-stores.js';
-import { testDual } from './engine/testing/testDual.js';
+import { testDual, testSessionStore } from './engine/testing/testDual.js';
 
 const SID_A = '356bef19-b6ff-4428-a37c-12134e4e2bfd';
 const SID_B = '11111111-2222-4333-8444-555555555555';
@@ -159,7 +159,7 @@ describe('replies 清洗与持久化', () => {
     const pins = new Pins(store);
     const replies = new Replies(store);
     const recordSpy = vi.spyOn(replies, 'record');
-    const manager = new Manager({ dual: testDual(), dots, sessions, pins, replies });
+    const manager = new Manager({ sessionStore: testSessionStore(), dual: testDual(), dots, sessions, pins, replies });
     const sendInternal = vi.spyOn(manager as unknown as { sendInternal: (...args: unknown[]) => void }, 'sendInternal').mockImplementation(() => {});
     const client = { send: vi.fn() };
     const baseMsg = {

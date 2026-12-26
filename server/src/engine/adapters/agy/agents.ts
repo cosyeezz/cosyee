@@ -65,14 +65,15 @@ export function agyDelegateEffectiveTools(tuning?: DelegateTuningPolicy): string
   return [...new Set([...AGY_DELEGATE_TOOLS, ...added])].filter((id) => !denied.has(id));
 }
 
-export function agyAgentTools(spec: Pick<DriverStart, 'kind' | 'resources' | 'unattended'> & { ephemeral?: boolean }): string[] {
+export function agyAgentTools(spec: Pick<DriverStart, 'resources' | 'spec'>): string[] {
+  const sessionSpec = spec.spec;
   let base: string[];
-  if (spec.kind === 'delegate') {
-    base = agyDelegateEffectiveTools(!spec.ephemeral ? spec.resources.tuning : undefined);
+  if (sessionSpec.launch.nativeToolSet === 'task') {
+    base = agyDelegateEffectiveTools(sessionSpec.launch.tuning ? spec.resources.tuning : undefined);
   } else {
     base = [...AGY_INTERACTIVE_TOOLS];
   }
-  const policy = effectivePolicy(spec.resources.tools, spec.unattended);
+  const policy = effectivePolicy(spec.resources.tools, !sessionSpec.policy.interactive);
   return base.filter((id) =>
     !isHostBlockedTool(id, 'agy') &&
     toolAllowed(policy, id, toolCategoryFor(id), isLockedTool(id, 'agy')),
@@ -112,7 +113,7 @@ export function agyAgentForTools(tools: readonly string[], kind: 'policy' | 'sum
   return { name, tools: sorted, content: agentContent(name, sorted, kind === 'summary' ? SUMMARY_BODY : AGENT_BODY) };
 }
 
-export function agyAgentForSpec(spec: Pick<DriverStart, 'kind' | 'resources' | 'unattended'> & { ephemeral?: boolean }): AgyAgent {
+export function agyAgentForSpec(spec: Pick<DriverStart, 'resources' | 'spec'>): AgyAgent {
   return agyAgentForTools(agyAgentTools(spec));
 }
 

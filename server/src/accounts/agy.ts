@@ -1926,7 +1926,7 @@ export class AgyAccounts {
   private async cleanupLoginDir(dir: string): Promise<void> {
     emailCache.delete(pathKey(path.join(dir, TOKEN_FILE)));
     await this.waitDirCleanups(dir);
-    await discardStagingDir({ dir, root: this.root(), family: 'agy', db: this.deps.store.accountDb });
+    await discardStagingDir({ dir, root: this.root(), family: 'agy', db: () => this.deps.store.accountDb });
   }
 
   /** 服务关闭时：结束进行中的登录与探测进程，停止重置探测调度，并触发探测残留清理 */

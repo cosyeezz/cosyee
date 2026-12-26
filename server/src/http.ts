@@ -4,7 +4,7 @@ import { validAction, validHistory, type ObservabilityHost } from './observabili
 import { proxyPending, waitProxyReady } from './proxy/runtime.js';
 import type { EngineId } from './engine/types.js';
 import type { ProxyService } from './proxy/service.js';
-import { TOPOLOGY_ROUTES } from '@cosyee/shared';
+import { isMainEngineId, TOPOLOGY_ROUTES } from '@cosyee/shared';
 import { handleProxyFetch } from './proxy/fetchProxy.js';
 import { defaultMainEffort, handoffPrefKey } from '@cosyee/shared';
 import { randomUUID } from 'node:crypto';
@@ -37,7 +37,7 @@ import { newGatewayKey, type GatewayKeyStore } from './codebuddy/keys.js';
 import { buildAccountUsageSegments } from './ledger/service.js';
 import type { UsageBooks } from './autoUsageBooks.js';
 import { browseDir, statFolder, statPicked } from './browse.js';
-import { isEngineId } from './engine/sessionEngines.js';
+import type { SessionStore } from './session/store.js';
 import { isCompactTarget } from './stops.js';
 import { validateEngineConfig } from './engine/validate.js';
 import type { Manager } from './claude/manager.js';
@@ -162,6 +162,7 @@ export interface HttpDeps {
   webDist: string | null;
   workspaces: Workspaces;
   sessions: Sessions;
+  sessionStore?: SessionStore;
   /** 会话级活动汇总服务（不传则自动用 sessions + manager 兜底构建） */
   sessionActivity?: SessionActivityService;
   /** 委派首轮存档的系统提示事件（过程记录）；不传则委派的系统提示接口返回 none */
@@ -508,7 +509,7 @@ export function fromLocal(req: IncomingMessage): boolean {
 function parseHandoffChoice(v: unknown, name: 'organize' | 'target', engine: import('./engine/types.js').EngineId): HandoffChoice {
   const o = v && typeof v === 'object' && !Array.isArray(v) ? (v as Record<string, unknown>) : null;
   if (!o) throw new HttpError(400, `${name} 不合法`);
-  if (o.engine !== undefined && (!isEngineId(o.engine) || (name === 'organize' && o.engine !== engine))) {
+  if (o.engine !== undefined && (!isMainEngineId(o.engine) || (name === 'organize' && o.engine !== engine))) {
     throw new HttpError(400, `${name}.engine 不合法`);
   }
   if (typeof o.account !== 'string' || !o.account) throw new HttpError(400, `${name}.account 不合法`);
@@ -3722,13 +3723,14 @@ export function createHandler(deps: HttpDeps) {
       if (deps.trash.isDeleted(id)) return false;
       if (deps.manager.hasLiveRunner?.(id)) return false;
       if (deps.manager.isDraft?.(id)) return false;
-      if (!deps.store.hasSessionState(id)) return false;
+      if (!deps.store.hasSessionState(id) && !deps.sessionStore?.has(id)) return false;
       return !(await deps.sessions.locate(id, cwd));
     };
     const clearGhostSession = (id: string, notify: boolean): void => {
       if (deps.manager.forgetSession) {
         deps.manager.forgetSession(id, { notify, ghost: true });
       } else {
+        deps.sessionStore?.remove(id);
         deps.store.clearSessionState(id);
         deps.pins.clear(id);
         if (notify) deps.manager.notifySidebar();
@@ -3833,7 +3835,7 @@ export function createHandler(deps: HttpDeps) {
       const engines = q.getAll('engine');
       if (refresh && (!engines.length || engines.includes('pi'))) requirePiModelSession(req);
       if (!engines.length) return sendJson(res, 200, await deps.manager.engineList(account, refresh));
-      if (engines.length !== 1 || !isEngineId(engines[0])) throw new HttpError(400, 'engine 不合法');
+      if (engines.length !== 1 || !isMainEngineId(engines[0])) throw new HttpError(400, 'engine 不合法');
       return sendJson(res, 200, await deps.manager.engineList(account, refresh, engines[0]));
     }
     if (method === 'POST' && p === '/api/sessions') {
@@ -4028,7 +4030,7 @@ export function createHandler(deps: HttpDeps) {
       const account = decodeURIComponent(m[1]!);
       const body = await readJson(req);
       const engine = body.engine ?? 'claude';
-      if (!isEngineId(engine)) throw new HttpError(400, 'engine 不合法');
+      if (!isMainEngineId(engine)) throw new HttpError(400, 'engine 不合法');
       const organize = parseHandoffChoice(body.organize, 'organize', engine);
       const target = parseHandoffChoice(body.target, 'target', engine);
       const known = (aid: string, e: typeof engine) => {
@@ -4209,7 +4211,7 @@ export function createHandler(deps: HttpDeps) {
     if (method === 'GET' && p === '/api/usage') {
       const mode = q.get('cached') === '1' ? 'cached' : q.get('turn') === '1' ? 'turn' : q.get('refresh') === '1' ? 'refresh' : 'normal';
       const rawEngine = q.get('engine');
-      const engine: EngineId | undefined = isEngineId(rawEngine) ? rawEngine : undefined;
+      const engine: EngineId | undefined = isMainEngineId(rawEngine) ? rawEngine : undefined;
       return sendJson(res, 200, await deps.usage.get(mode, q.get('session'), q.get('account'), engine));
     }
     if (method === 'GET' && p === '/api/models') {
@@ -4315,11 +4317,11 @@ export function createHandler(deps: HttpDeps) {
       const hasEngine = body.lastDraftEngine !== undefined;
       const hasAccount = body.account !== undefined;
       if (!hasEngine && !hasAccount) throw new HttpError(400, '缺少参数');
-      if (hasEngine && !isEngineId(body.lastDraftEngine)) throw new HttpError(400, 'lastDraftEngine 不合法');
+      if (hasEngine && !isMainEngineId(body.lastDraftEngine)) throw new HttpError(400, 'lastDraftEngine 不合法');
       let acctPatch: { engine: EngineId; id: string | null } | null = null;
       if (hasAccount) {
         const a = body.account as Record<string, unknown> | null;
-        if (!a || typeof a !== 'object' || Array.isArray(a) || !isEngineId(a.engine)) {
+        if (!a || typeof a !== 'object' || Array.isArray(a) || !isMainEngineId(a.engine)) {
           throw new HttpError(400, 'account 不合法');
         }
         const id = a.id === null ? null : typeof a.id === 'string' && (a.id === 'default' || ACCOUNT_ID_RE.test(a.id)) ? a.id : undefined;
@@ -4340,7 +4342,7 @@ export function createHandler(deps: HttpDeps) {
       const c = { model: body.model, effort: body.effort };
       const engine = body.engine ?? 'claude';
       try {
-        if (!isEngineId(engine)) throw new Error('engine 不合法');
+        if (!isMainEngineId(engine)) throw new Error('engine 不合法');
         validateEngineConfig(engine, c);
         if (engine !== 'claude') await deps.manager.validateEngineModels(engine, [{ account: body.account, model: c.model, effort: c.effort as Effort }]);
       } catch (e) {

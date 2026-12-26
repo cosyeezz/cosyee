@@ -9,6 +9,7 @@ import {
   type CliModel,
   type RawQuotaResult,
 } from '@cosyee/shared';
+import { fault } from '../../engine/contract.js';
 import { agyAccountsRoot } from '../../paths.js';
 import { isolatedAccountsRoot } from '../isolated.js';
 import {
@@ -71,6 +72,9 @@ export function createAgyAdapter(deps: AgyAdapterDeps): AccountAdapter {
     rootDir(place) {
       if (deps.rootDir) return deps.rootDir(place);
       return place === 'vm' ? isolatedAccountsRoot(family) : agyAccountsRoot();
+    },
+    defaultAccountDir() {
+      throw fault('UNSUPPORTED', 'Antigravity 账号不支持本机默认账号目录');
     },
     ownsRecord(record) {
       return record.family === family;

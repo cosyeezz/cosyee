@@ -90,7 +90,7 @@ export class ToolBridge {
 
   constructor(private ctx: DriverContext, private s: DriverStart, private emit: Emit, dir: string, private engine: string) {
     this.current = s.resources;
-    this.policy = effectivePolicy(s.resources.tools, s.unattended);
+    this.policy = effectivePolicy(s.resources.tools, !s.spec.policy.interactive);
     this.tools = s.resources.cosyeeTools.filter(t => this.permitted(t.name));
     this.pipe = privatePipe(ctx, dir);
     this.service = createCosyeeMcp({ callTool: (call, o) => this.invoke(call, o!.signal!) }, s.sessionId, this.tools);
@@ -104,7 +104,7 @@ export class ToolBridge {
 
   update(resources: ResolvedResources) {
     this.current = resources;
-    this.policy = effectivePolicy(resources.tools, this.s.unattended);
+    this.policy = effectivePolicy(resources.tools, !this.s.spec.policy.interactive);
     this.tools = resources.cosyeeTools.filter(t => this.permitted(t.name));
     this.service.update(this.tools);
   }
@@ -236,7 +236,7 @@ export class ToolBridge {
     if (this.planning && this.tools.some(t => t.name === name && ['edit', 'shell'].includes(t.category))) return answer('计划模式禁止执行', true);
     if (name === 'EnterPlanMode') { this.plan(true); return answer('已进入计划模式'); }
     if (name === 'AskUserQuestion' || name === 'ExitPlanMode') {
-      if (this.s.unattended) return answer('无人值守', true);
+      if (!this.s.spec.policy.interactive) return answer('无人值守', true);
       const requestId = randomUUID();
       const kind = name === 'AskUserQuestion' ? 'question' : 'plan';
       const questions = kind === 'question' ? cleanQuestions(args.questions) : [];

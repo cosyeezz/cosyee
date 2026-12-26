@@ -900,11 +900,11 @@ export class DshAccounts {
         fs.writeFileSync(path.join(tmp, DSH_CRED_FILE), renderApiKeyCredentials(apiKey), { mode: 0o600 });
         writeDshAccountMeta(tmp, { method: 'apiKey', baseUrl });
       } catch {
-        await discardStagingDir({ dir: tmp, root: dshAccountsRoot(), family: 'dsh', db: this.db });
+        await discardStagingDir({ dir: tmp, root: dshAccountsRoot(), family: 'dsh', db: () => this.db });
         throw new HttpError(500, '保存 API Key 失败');
       }
       const id = await this.commitLogin(tmp, target, label, hash, 'apiKey', null, quota).catch(async (e: unknown) => {
-        await discardStagingDir({ dir: tmp, root: dshAccountsRoot(), family: 'dsh', db: this.db });
+        await discardStagingDir({ dir: tmp, root: dshAccountsRoot(), family: 'dsh', db: () => this.db });
         throw e instanceof HttpError ? e : new HttpError(500, e instanceof AuthFileRollbackError ? e.message : '保存 API Key 失败');
       });
       state.accountId = id;
@@ -957,7 +957,7 @@ export class DshAccounts {
           { op: 'observe', key, generation, value },
         ]);
       });
-      await discardStagingDir({ dir: tmp, root: dshAccountsRoot(), family: 'dsh', db: this.db });
+      await discardStagingDir({ dir: tmp, root: dshAccountsRoot(), family: 'dsh', db: () => this.db });
       this.probing.delete(id);
       this.lastTests.delete(id);
       this.lastRunRefresh.delete(id);
@@ -1170,7 +1170,7 @@ export class DshAccounts {
       this.closeServer(job);
       st.status = 'failed';
       st.error = msg;
-      await discardStagingDir({ dir: job.loginDir, root: dshAccountsRoot(), family: 'dsh', db: this.db });
+      await discardStagingDir({ dir: job.loginDir, root: dshAccountsRoot(), family: 'dsh', db: () => this.db });
       this.deps.onChanged?.();
     };
     if (job.cancelled) return fail('已取消');

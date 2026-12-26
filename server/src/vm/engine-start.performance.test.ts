@@ -5,6 +5,7 @@ import { bindDriver } from '../../../engine-host/host.ts';
 import type { DriverContext, DriverProcess, DriverStart, EngineDriver, Link } from '../engine/contract.ts';
 import { connectSandbox } from '../engine/runtime/sandbox.ts';
 import { currentStartSignal } from '../engine/runtime/startAttempt.ts';
+import { testSessionSpec } from '../engine/testing/specFixture.ts';
 import { transportPair } from './testkit.ts';
 
 const noop = () => {};
@@ -17,7 +18,7 @@ const install = { kind: 'npm', package: 'test', version: '1', bin: 'test' } as c
 function payload(kib: 8 | 47, shared = false): DriverStart {
   const spec: DriverStart = {
     sessionId: 's0000', account: { accountId: 'account', home: '/fake', env: {} }, cwd: '/test',
-    kind: 'chat', ephemeral: false, unattended: false, systemPrompt: '',
+    spec: testSessionSpec('claude', 'chat', { sessionId: 's0000' }), systemPrompt: '',
     resources: { revision: '1', tools: {}, skills: [], mcp: [], cosyeeTools: [] },
   };
   spec.systemPrompt = 'p'.repeat(8192 - Buffer.byteLength(JSON.stringify(spec)));

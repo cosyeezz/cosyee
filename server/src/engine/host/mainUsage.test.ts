@@ -1,3 +1,4 @@
+import { testSessionStore } from '../testing/testDual.js';
 import { mkdtempSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -56,7 +57,7 @@ it.each(['codex', 'pi'] as const)('%s direct 主会话按请求入账，重放�
     const dots = new DotState(new StateStore(join(dir, 'state.json')));
     const sessions = new Sessions(dots);
     sessions.setFlags({ isDeleted: () => false, pinKind: () => null, engineUsage: id => dual.mainUsage(id) });
-    const manager = new Manager({ dual, dots, sessions, deferRecover: true, retryPollMs: 0,
+    const manager = new Manager({ sessionStore: testSessionStore(), dual, dots, sessions, deferRecover: true, retryPollMs: 0,
       codexAccountKind: () => 'subscription', piAccountKind: () => 'api' });
     const end = vi.fn(), status = vi.fn();
     const init = { sessionId, account, cwd, isNew, config, hooks: { onStatus: status, onEvent() {}, onExit() {},
