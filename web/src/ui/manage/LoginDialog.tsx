@@ -356,13 +356,15 @@ function DraftLoginDialog({
 
   const currentMethod = methods.find((m) => m.id === methodId) ?? methods[0];
   const [imports, setImports] = useState<Awaited<ReturnType<ManageClient['localImports']>>>([]);
-  const [preview, setPreview] = useState('');
+  const [importError, setImportError] = useState('');
+  // 记下预览用的那份表单值，改了任何一项旧结果就不再显示。
+  const [preview, setPreview] = useState<{ values: typeof values; text: string }>();
   const [fetching, setFetching] = useState(false);
   useEffect(() => {
     let active = true;
     if (draft.route.place === 'host') void client?.localImports(draft.kind).then(list => {
       if (active) setImports(list);
-    }, () => { if (active) setPreview('无法检查本机可导入的账号'); });
+    }, () => { if (active) setImportError('无法检查本机可导入的账号'); });
     return () => { active = false; };
   }, [client, draft.kind, draft.route.place]);
   const local = imports.find(item => item.method === currentMethod?.id);
@@ -536,7 +538,8 @@ function DraftLoginDialog({
           )}
           {currentMethod.description && <p>{currentMethod.description}</p>}
           {disabledReason && <DialogError>{disabledReason}</DialogError>}
-          {client && canPreview && (
+          {canPreview && draft.route.place === 'vm' && <p className="cz-mg-note">虚拟机账号不支持预览模型</p>}
+          {client && canPreview && draft.route.place === 'host' && (
             <Button type="button" disabled={busy || fetching || needsNewKey || (!editingApi && !values.apiKey?.trim())} onClick={async () => {
               setFetching(true);
               try {
@@ -549,12 +552,13 @@ function DraftLoginDialog({
                   ...(baseUrl !== undefined && { baseUrl }),
                   ...((authType === 'apiKey' || authType === 'authToken') && { authType }),
                 });
-                setPreview(result.models.slice(0, 100).join('、') || '未找到模型');
-              } catch { setPreview('无法获取模型列表，请检查接口和密钥'); }
+                setPreview({ values, text: result.models.slice(0, 100).join('、') || '未找到模型' });
+              } catch { setPreview({ values, text: '无法获取模型列表，请检查接口和密钥' }); }
               finally { setFetching(false); }
             }}>预览模型</Button>
           )}
-          {preview && <p className="cz-mg-note" role="status">{preview}</p>}
+          {importError && <p className="cz-mg-note" role="status">{importError}</p>}
+          {preview?.values === values && <p className="cz-mg-note" role="status">{preview.text}</p>}
           {visibleFields.filter((f) => !f.advanced).map(renderField)}
           {visibleFields.some((f) => f.advanced) && (
             <details key={currentMethod.id}>

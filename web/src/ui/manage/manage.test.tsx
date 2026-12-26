@@ -776,6 +776,29 @@ describe('接口账号编辑', () => {
     await clickButton('验证并保存');
     expect(startLogin.mock.calls).toStrictEqual([[{ ...unchanged, baseUrl: '', apiKey: 'demo' }]]);
   });
+  it('改了表单后不再显示旧的预览结果，迟到的结果也不显示', async () => {
+    const { previewApiModels, address, secret } = await editApi();
+    previewApiModels.mockResolvedValueOnce({ models: ['old-model'] } as never);
+    await clickButton('预览模型');
+    expect(bodyText()).toContain('old-model');
+    await setInputValue(secret, 'demo');
+    expect(bodyText()).not.toContain('old-model');
+    let done!: (value: never) => void;
+    previewApiModels.mockReturnValueOnce(new Promise<never>(resolve => { done = resolve; }));
+    await clickButton('预览模型');
+    await setInputValue(address, 'https://new.example.test');
+    await act(async () => { done({ models: ['late-model'] } as never); });
+    await flush(5);
+    expect(bodyText()).not.toContain('late-model');
+    expect(findButton('预览模型').disabled).toBe(false);
+  });
+  it('虚拟机账号不提供模型预览', async () => {
+    await mountWithClient(createMockManageClient('default'), { initialKind: 'api' });
+    await openMenu('新增账号');
+    await pickMenuItem('直连');
+    expect(bodyText()).toContain('虚拟机账号不支持预览模型');
+    expect([...document.querySelectorAll('button')].some(b => b.textContent?.includes('预览模型'))).toBe(false);
+  });
   it('提交新地址、密钥和选定的认证方式', async () => {
     const { startLogin, address, secret } = await editApi();
     await setInputValue(address, 'https://new.example.test');
