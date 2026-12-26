@@ -1927,18 +1927,10 @@ export class Session implements EngineSession {
       // 普通直发先登记输入。受信批次头只在收据中预留，开轮后才登记。
       const direct = !queued && batch === undefined;
       const binding = JSON.stringify([accountKey(this.record.account), this.record.cwd]);
-      const continuation = recovery?.continuation;
-      let recoveryHead: EngineQueueItem | undefined;
-      if (continuation) {
-        if (!queued || batch !== undefined || origin !== undefined || !this.currentRecovery(continuation)
-            || this.activeQueue[0] !== item) throw fault('CONFLICT', '队列已变更');
-        if (this.recoverableHeld(item)) recoveryHead = item;
-        else if (!this.deliverable(item)) throw fault('CONFLICT', '消息暂扣中');
-      }
       if (direct) this.enqueueBound(item);
       let claim: DeliveryClaim | false = false;
       try {
-        claim = this.registry.mailbox.reservePrepared(sessionId, turnId, item, 'prompt', { origin, binding, recoveryHead });
+        claim = this.registry.mailbox.reservePrepared(sessionId, turnId, item, 'prompt', { origin, binding });
       } catch (cause) {
         throw reservationError(cause, item.messageId);
       } finally {
@@ -2028,8 +2020,7 @@ export class Session implements EngineSession {
       this.schedule();
       return;
     }
-    const item = this.activeQueue[0];
-    if (!item || this.queueHeld) return;
+    if (!this.activeQueue.length || this.queueHeld) return;
     // 预热自己不续发暂扣项，也不能用掉已授权的资格，交给排在后面的泵送。
     if (!allowRecovery && this.idleRecovery) {
       this.schedule();
@@ -2038,12 +2029,50 @@ export class Session implements EngineSession {
     // 先取走资格，拒收或启动失败不能留给下一次 pump。普通队首也要传递到后续暂扣项。
     const recovery = this.queueRecovery;
     this.queueRecovery = undefined;
-    if (allowRecovery && recovery && this.currentRecovery(recovery)) {
-      const live = await this.start();
-      if (live !== recovery.live || !this.currentRecovery(recovery) || this.busy || this.queueHeld
-          || this.activeQueue[0] !== item || (!this.deliverable(item) && !this.recoverableHeld(item))) return;
-      await this.prompt(item, true, { live, continuation: recovery }, undefined, onUnconfirmed);
-    } else if (this.deliverable(item)) await this.prompt(item, true, undefined, undefined, onUnconfirmed);
+    const continuation = allowRecovery && recovery && this.currentRecovery(recovery) ? recovery : undefined;
+    await this.pumpQueued({ continuation, onUnconfirmed });
+  }
+
+  private async pumpQueued(options: { cold?: (live?: DriverSession) => boolean; continuation?: QueueRecovery; onUnconfirmed?: () => void }) {
+    const { cold, onUnconfirmed } = options;
+    let { continuation } = options;
+    await this.registry.mailbox.pumpHead<DriverSession>(this.sessionId, {
+      items: () => this.activeQueue,
+      persistent: this.persistent,
+      binding: JSON.stringify([accountKey(this.record.account), this.record.cwd]),
+      allowed: (item, live) => {
+        if (cold) {
+          if (!cold(live)) return false;
+          if (live) {
+            if (this.recoveryCheck && !this.verifyRecovery(this.recoveryCheck)) return false;
+            this.recoveryCheck = undefined;
+            const { record, generation } = this;
+            continuation = { queue: this.current.queue, live, generation, record,
+              account: accountKey(record.account), cwd: record.cwd };
+          }
+          return true;
+        }
+        return !this.busy && !this.suspended && !this.queueHeld && !this.blockedDelivery()
+          && (!continuation || this.currentRecovery(continuation))
+          && (this.deliverable(item) || (!!continuation && this.recoverableHeld(item)));
+      },
+      prepare: async item => {
+        if (cold) {
+          this.queueHeld = true;
+          this.queueRecovery = undefined;
+        }
+        const live = cold ? await this.startFor('recovery', true) : await this.start();
+        if (!live) return;
+        this.checkDelivery();
+        this.checkWritable();
+        const switching = this.alignPlan(live, item);
+        if (switching) await switching;
+        this.checkDelivery();
+        this.checkWritable();
+        if (this.live === live) return live;
+      },
+      deliver: (item, live, claim) => this.deliver(live, item, true, { live, continuation }, undefined, onUnconfirmed, claim),
+    });
   }
 
   // 第二个参数仅供本机到期重试使用，不进入 EngineSession 或 Link。
@@ -2144,21 +2173,11 @@ export class Session implements EngineSession {
 
   /** 本机订阅恢复冷队列。只尝试调用时的队首，仍由匹配的 turn.start 确认出队。 */
   resumeQueue(allowed: () => boolean): Promise<void> {
-    const item = this.activeQueue[0];
-    if (!item) return Promise.resolve();
-    const ready = this.recoveryGuard(allowed);
+    if (!this.activeQueue.length) return Promise.resolve();
+    const cold = this.recoveryGuard(allowed);
     return this.serial(async () => {
-      if (!ready()) return;
-      // 启动中的自主回合结束也会安排 pump。队列未改变前，只能由有效订阅或显式 warm 放行。
-      this.queueHeld = true;
-      this.queueRecovery = undefined;
-      return this.recover(ready, async live => {
-        if (this.activeQueue[0] !== item) return;
-        const { record, generation } = this;
-        const continuation = { queue: this.current.queue, live, generation, record,
-          account: accountKey(record.account), cwd: record.cwd };
-        await this.prompt(item, true, { live, continuation });
-      });
+      try { await this.pumpQueued({ cold }); }
+      finally { await this.finishRecovery(); }
     });
   }
 

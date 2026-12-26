@@ -2,6 +2,7 @@ import { randomUUID } from 'node:crypto';
 import type { EngineQueueItem } from '@cosyee/shared';
 import type { DeliveryClaim, DeliveryOrigin } from './deliveryReceipts.js';
 import type { Store } from './store.js';
+import { fault } from '../contract.js';
 
 /** 裸引擎和宿主信箱共用同一个预留通道。运行层不依赖宿主的消息协议。 */
 export class DeliveryLane {
@@ -18,6 +19,41 @@ export class DeliveryLane {
   protected liveEnvNeedsWait(id: string) { return this.wait?.(id) ?? false; }
 
   protected readonly afterSystem = new Map<string, () => void>();
+
+  /** 冷恢复和换代后的续发资格只授权调用时的队首，不授权后来补进的消息。 */
+  async pumpHead<T>(id: string, port: {
+    items: () => readonly EngineQueueItem[];
+    persistent: boolean;
+    binding: string;
+    allowed: (item: EngineQueueItem, prepared?: T) => boolean;
+    prepare: (item: EngineQueueItem) => Promise<T | undefined>;
+    deliver: (item: EngineQueueItem, prepared: T, claim?: DeliveryClaim) => Promise<unknown>;
+  }) {
+    const item = port.items()[0];
+    const available = () => !this.disposed && !this.systemHeads.has(id) && !this.urgentCount.has(id)
+      && !this.liveEnvNeedsWait(id) && port.items()[0] === item;
+    if (!item || this.preparing.has(id) || !available() || !port.allowed(item)) return;
+    this.preparing.add(id);
+    try {
+      const prepared = await port.prepare(item);
+      if (prepared === undefined || !available() || !port.allowed(item, prepared) || !available()) return;
+      if (!port.persistent) { await port.deliver(item, prepared); return; }
+      let claim: DeliveryClaim | false;
+      try {
+        claim = this.reservePrepared(id, randomUUID(), item, 'prompt', {
+          binding: port.binding, recoveryHead: item.heldReason ? item : undefined,
+        });
+      } catch (cause) {
+        throw fault('INTERNAL', '消息投递预留失败，本次未发送，请从队列重试。', {
+          cause, retryable: true, detail: { phase: 'delivery-reservation', sent: false, messageId: item.messageId },
+        });
+      }
+      if (!claim) throw fault('CONFLICT', '消息已变更或正在投递');
+      this.activeDeliveries.add(claim.attempt);
+      try { await port.deliver(item, prepared, claim); }
+      finally { this.activeDeliveries.delete(claim.attempt); }
+    } finally { this.preparing.delete(id); }
+  }
 
   /** 只接受本机控制流程的显式授权。来源字段本身不代表授权。 */
   async deliverSystemHead<T, R>(sessionId: string, item: EngineQueueItem, options: {
