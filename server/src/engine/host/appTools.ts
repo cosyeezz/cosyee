@@ -124,7 +124,7 @@ function decision(init: RunnerInit, args: CosyeeToolCall['args']) {
 export function createAppTools(options: AppToolOptions = {}) {
   const gate = options.gate ?? new RuntimeGate();
   type Entry = { agentAccess?: () => boolean; legacy?: LegacyPermit; agents?: ReturnType<typeof createAgentTools>; capability?: AppToolContext['init']['capabilities']; context: AppToolContext; stop: AbortController; request?: ResourceRequest; checklist: boolean;
-    enabled?: Set<string>; tools?: EngineTools; resolving?: ResourceRequest;
+    enabled?: Set<string>; only?: string[]; tools?: EngineTools; resolving?: ResourceRequest;
     /** 进程/会话内冻结的 tools.json 覆盖与来源标记：首次解析读一次，会话中途改文件不破坏提示词缓存也不重复上报 */
     toolOverrides?: ToolOverridesSnapshot;
     accountId: string; engine: AppToolContext['engine']; cwd: string; dir?: string | null };
@@ -227,9 +227,9 @@ export function createAppTools(options: AppToolOptions = {}) {
       scope: bound, driver: claudeSdk,
       current: () => {
         if (owner(bound.sessionId) !== entry) return;
-        const { context: c, request, enabled } = entry;
-        if (!request || !enabled) return;
-        return { ...bound, policy: { only: [...enabled], disable: liveDeny(c) },
+        const { context: c, request, only } = entry;
+        if (!request || !only) return;
+        return { ...bound, policy: { only, disable: liveDeny(c) },
           permissionMode: mode(entry) };
       },
       activity: e => options.activity?.(bound.sessionId, e),
@@ -265,9 +265,10 @@ export function createAppTools(options: AppToolOptions = {}) {
         const result = await resolver.resolve(request);
         if (owner(request.sessionId) !== entry) throw fault('SESSION_CLOSED', '会话已更换');
         if (entry.resolving !== request) throw fault('CONFLICT', '已有更新的工具配置');
-        const previous = { request: entry.request, enabled: entry.enabled };
+        const previous = { request: entry.request, enabled: entry.enabled, only: entry.only };
         entry.request = request;
         entry.enabled = new Set(result.resources.cosyeeTools.map(tool => tool.name));
+        entry.only = [...entry.enabled];
         try {
           if (defs) {
             if (entry.tools) entry.tools.replaceDefinitions(defs);

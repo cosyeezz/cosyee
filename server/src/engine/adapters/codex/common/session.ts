@@ -4,7 +4,8 @@ import { EngineFault, fault, toEngineError, type DriverCompactOptions, type Driv
   type DriverSession, type DriverStart, type NativeSessionRef } from '../../../contract.js';
 import type { SessionSpec } from '../../../spec.js';
 import { CcShaper, type EngineEvent } from './frames.js';
-import { Bridge, codexNativeHidden, effectivePolicy, nativeTools, validate, type Emit, type Family } from './resources.js';
+import { effectivePolicy } from '../../../resources/tools.js';
+import { Bridge, codexNativeHidden, nativeTools, validate, type Emit, type Family } from './resources.js';
 import type { Json, Listener } from './rpc.js';
 
 export type Settings = Partial<Record<ConfigField, ConfigFieldResult>>;

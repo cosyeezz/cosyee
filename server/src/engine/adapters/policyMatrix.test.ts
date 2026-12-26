@@ -11,6 +11,8 @@
 import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
+import { ADAPTER_DECLARATIONS } from './declarations.js';
+import { toolDenial } from '../resources/tools.js';
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
 import {
   HOST_BLOCKED_TOOLS_BY_ENGINE,
@@ -747,6 +749,21 @@ afterAll(async () => {
 });
 
 describe('七引擎权限对照矩阵', () => {
+  it('声明差异与独立矩阵逐引擎一一对应且有原因', () => {
+    for (const engine of ENGINES) {
+      const entries = Object.entries(ADAPTER_DECLARATIONS[engine].policy.differences);
+      expect(entries.map(([key]) => `${engine}:${key}`).sort()).toEqual(
+        ENGINE_POLICY_DIFFS.filter(d => d.engine === engine).map(d => d.id).sort());
+      for (const [, reason] of entries) expect(reason.trim()).not.toBe('');
+    }
+  });
+
+  it('限定优先于停用和锁定，交互限制优先于锁定', () => {
+    expect(toolDenial({ only: [], disable: ['Read'] }, 'Read', 'read', true)).toBe('outside-only');
+    expect(toolDenial({ only: ['Read'], disable: ['Read'] }, 'Read', 'read', true)).toBeUndefined();
+    expect(toolDenial({ unattended: true }, 'ask_user_question', undefined, true)).toBe('unattended');
+  });
+
   it.each(ENGINES)('%s：独立委派停用、主会话不继承调优、会话停用', async engine => {
     const deny = { claude: 'NotebookEdit', codex: 'custom_feat', agy: 'run_command', pi: 'ls',
       codebuddy: 'WebFetch', dsh: 'tool-web', kirocli: 'fs_write' }[engine];

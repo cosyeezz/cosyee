@@ -1,6 +1,6 @@
 import { isLockedTool, type AccountRef, type DelegateTuningPolicy, type EngineContent, type EngineQueueItem, type ResourcePolicy, type ToolCategory } from '@cosyee/shared';
 import { EngineFault, fault, type EngineSession, type ResourceRequest, type ResourceResolver } from '../contract.js';
-import { blockEditForReadOnly, toolAllowed, type EffectiveToolPolicy } from '../resources/tools.js';
+import { blockEditForReadOnly, normalizeTuning, sessionToolPolicy, toolAllowed, type EffectiveToolPolicy } from '../resources/tools.js';
 export { blockEditForReadOnly };
 
 export function asFault(e: unknown) {
@@ -17,14 +17,6 @@ export function supported(ok: unknown): asserts ok {
 
 export function allowed(p: EffectiveToolPolicy, id: string, category: ToolCategory, engineType: string) {
   return toolAllowed(p, id, category, isLockedTool(id, engineType));
-}
-
-export function normalizeTuning(tuning?: DelegateTuningPolicy): DelegateTuningPolicy | undefined {
-  if (!tuning) return undefined;
-  const deny = tuning.deny?.length ? [...tuning.deny] : undefined;
-  const allow = tuning.allow?.length ? [...tuning.allow] : undefined;
-  if (!deny && !allow) return undefined;
-  return { ...(deny ? { deny } : {}), ...(allow ? { allow } : {}) };
 }
 
 export function tuningEqual(a?: DelegateTuningPolicy, b?: DelegateTuningPolicy): boolean {
@@ -62,14 +54,7 @@ export async function resolveResources(resolver: ResourceResolver, request: Reso
   const { spec } = request;
   const result = await resolver.resolve(request);
   const r = result.resources;
-  let tools: EffectiveToolPolicy = { ...r.tools };
-  if (!spec.policy.interactive) {
-    tools = {
-      ...tools, unattended: true,
-      disableCategories: [...new Set([...(tools.disableCategories ?? []), 'ask', 'plan'])],
-    };
-  }
-  if (spec.persistence === 'ephemeral') tools = { ...tools, only: tools.only ?? [] };
+  const tools = sessionToolPolicy(r.tools, spec);
   const readOnlyBlocked = blockEditForReadOnly(request.policy?.readOnly, spec);
   return { ...result, resources: {
     ...r, tools,

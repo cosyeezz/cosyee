@@ -1,7 +1,8 @@
 import { randomUUID } from 'node:crypto';
 import type { AccountRef, ConfigField, ConfigureResult, ConfigureSession, DelegateTuningPolicy, ResourcePolicy } from '@cosyee/shared';
 import { EngineFault, fault, type DriverPatch, type NativeSessionRef, type ResolvedResources } from '../contract.js';
-import { accountKey, asFault, mergePolicy, normalizeTuning, resolveResources, supported, tuningEqual } from './common.js';
+import { normalizeTuning } from '../resources/tools.js';
+import { accountKey, asFault, mergePolicy, resolveResources, supported, tuningEqual } from './common.js';
 import { migrateWithGate } from './gate.js';
 import type { Session } from './session.js';
 
