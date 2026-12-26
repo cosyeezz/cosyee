@@ -9,7 +9,9 @@ import {
   type DelegateSendMode,
   type OrphanProcess,
 } from '@cosyee/shared';
-import { collectDescendants, listProcesses, type ProcessInfo } from '../cli/process.js';
+import { DelegateDrain } from './drain.js';
+import { OrphanChecks } from './orphans.js';
+import type { ProcessInfo } from '../cli/process.js';
 import type { Monitor } from '../evolve/monitor.js';
 import { RunUpdates } from './updates.js';
 import { runTurns } from './turn.js';
@@ -196,19 +198,8 @@ export class DelegateJobs {
   private disposed = false;
   /** 服务正在关闭：此后任何 gen 以错误 / 退出 / 取消收尾都按 silent abort 处理，保留内存与磁盘上的 running 状态 */
   private closing = false;
-  /** 服务即将重启，正在排空委派任务 */
-  private draining = false;
-  /** 当前进行中的排空状态 */
-  private drainState: {
-    report: DrainDelegatesReport;
-    watched: Set<Job>;
-    promise: Promise<DrainDelegatesReport>;
-    resolve: (r: DrainDelegatesReport) => void;
-    timer: ReturnType<typeof setTimeout> | null;
-    settled: boolean;
-  } | null = null;
-  /** 排空期间挂起等待工作区名额的唤醒回调 */
-  private readonly drainHoldWaiters = new Set<() => void>();
+  private readonly drainControl: DelegateDrain;
+  private readonly orphans: OrphanChecks;
   /** 已以 silent abort 方式收尾过的 gen，避免重复调用 stopJob */
   private readonly silentAborted = new WeakSet<Gen>();
   private readonly now: () => number;
@@ -221,10 +212,7 @@ export class DelegateJobs {
   private readonly tailThrottleMs: number;
   private readonly updates: RunUpdates;
   private readonly prevRunWaitMs: number;
-  private readonly orphanCheckDelayMs: number;
   private readonly routing: DelegateRouting;
-  /** 等待二次快照的孤儿检测定时器（abortAll / forget 时清理） */
-  private readonly orphanTimers = new Set<ReturnType<typeof setTimeout>>();
 
   constructor(private readonly o: DelegateJobsOptions = {}) {
     this.now = o.now ?? Date.now;
@@ -237,7 +225,15 @@ export class DelegateJobs {
     this.silentJobMs = o.silentJobMs ?? cfg.monitor.silentJobMs;
     this.tailThrottleMs = o.tailThrottleMs ?? 1000;
     this.prevRunWaitMs = o.prevRunWaitMs ?? 30_000;
-    this.orphanCheckDelayMs = o.orphanCheckDelayMs ?? 10_000;
+    this.orphans = new OrphanChecks(o, {
+      now: this.now, disposed: () => this.disposed, closing: () => this.closing,
+    });
+    this.drainControl = new DelegateDrain({
+      jobs: () => this.table.all, closed: () => this.disposed || this.closing,
+      live: (job, gen) => this.live(job, gen),
+      pause: (job, gen, bucket) => this.pauseJob(job, gen, bucket),
+      resumePaused: () => this.resumePaused(), flushPersist: () => this.persistence.flushPersist(),
+    });
     const retryDelaysMs = o.retryDelaysMs ?? TRANSIENT_RETRY_DELAYS_MS;
     const rateLimitMaxWaitMs = o.rateLimitMaxWaitMs ?? RATE_LIMIT_MAX_WAIT_MS;
     this.persistence = new DelegatePersistence({
@@ -273,12 +269,12 @@ export class DelegateJobs {
     }, {
       live: (job, gen) => this.live(job, gen),
       closing: () => this.closing,
-      draining: () => this.draining,
-      waitDrainRelease: (job, gen) => this.waitDrainRelease(job, gen),
+      draining: () => this.drainControl.active,
+      waitDrainRelease: (job, gen) => this.drainControl.waitRelease(job, gen),
       loop: (job, gen) => runTurns({
         options: o, persistence: this.persistence, routing: this.routing, updates: this.updates,
         now: this.now, retryDelaysMs, rateLimitMaxWaitMs,
-        disposed: () => this.disposed, closing: () => this.closing, draining: () => this.draining,
+        disposed: () => this.disposed, closing: () => this.closing, draining: () => this.drainControl.active,
         live: (j, g) => this.live(j, g), changed: () => this.changed(),
         markRunning: (j, g) => this.markRunning(j, g), pause: (j, g) => this.pauseJob(j, g, 'paused'),
         stopSilently: j => this.stopJob(j, 'abort', true), endGen: (j, g, result) => this.endGen(j, g, result),
@@ -294,15 +290,15 @@ export class DelegateJobs {
     this.updates = new RunUpdates({
       persistence: this.persistence, monitor: o.monitor, steerWaitMs: o.steerWaitMs ?? 30_000,
       longContextTokens: this.longContextTokens, warnTokens: this.warnTokens, normFilePath,
-      draining: () => this.draining,
+      draining: () => this.drainControl.active,
       changed: () => this.changed(),
       tailChanged: job => this.tailChanged(job),
-      scheduleDrainCancel: (job, gen, ctl) => this.scheduleDrainCancel(job, gen, ctl),
+      scheduleDrainCancel: (job, gen, ctl) => this.drainControl.scheduleCancel(job, gen, ctl),
       reportLongContext: (job, gen, tokens) => this.reportLongRun(job, gen, 'long_context', tokens),
       warnTokensExceeded: job => this.warn(job, 'tokens'),
     });
     this.tools = new DelegateTools({
-      draining: () => this.draining,
+      draining: () => this.drainControl.active,
       wrapping: () => this.wrapping,
       closing: () => this.closing,
       now: this.now,
@@ -420,191 +416,12 @@ export class DelegateJobs {
     this.closing = true;
   }
 
-  /**
-   * 计划重启前的排空：
-   * - 立即进入 draining，新委派一律不启动；已排队未开始的任务保持排队并落盘；
-   * - 纯文本回复中的任务等本轮自然返回（自然完成归 finished）；
-   * - 工具进行中的任务等所有进行中工具终态到达后随即协议级取消并置 paused（归 paused）；
-   * - 超过 timeoutMs 仍未停下的直接走 abort 强制停并置 paused（归 forced）；
-   * - 全部任务处于 paused / 终态 / 排队后 resolve。
-   */
   drain(opts: { timeoutMs: number }): Promise<DrainDelegatesReport> {
-    if (this.drainState) return this.drainState.promise;
-    if (this.disposed || this.closing) {
-      return Promise.resolve({ paused: [], finished: [], forced: [] });
-    }
-    this.draining = true;
-    const report: DrainDelegatesReport = { paused: [], finished: [], forced: [] };
-    const watched = new Set<Job>();
-    let resolve!: (r: DrainDelegatesReport) => void;
-    const promise = new Promise<DrainDelegatesReport>((r) => {
-      resolve = r;
-    });
-    const state = {
-      report,
-      watched,
-      promise,
-      resolve,
-      timer: null as ReturnType<typeof setTimeout> | null,
-      settled: false,
-    };
-    this.drainState = state;
-
-    const toPauseImmediately: Job[] = [];
-    for (const job of this.table.all) {
-      if (!isActiveState(job.state)) continue;
-      if (job.queuedForSlot) continue;
-      watched.add(job);
-      if (job.compactTimer) {
-        clearTimeout(job.compactTimer);
-        job.compactTimer = null;
-      }
-      job.pendingCompact = false;
-      if (job.retryAbort) {
-        toPauseImmediately.push(job);
-      } else if (job.compactRunning && job.cur && !job.cur.signal.aborted) {
-        job.drainAborted.add(job.cur);
-        job.cur.abort('drain');
-      } else if (job.inProgressTools.size > 0) {
-        job.drainPendingCancel = true;
-      }
-    }
-
-    for (const job of toPauseImmediately) {
-      this.pauseJob(job, job.gen, 'paused');
-    }
-
-    if (watched.size === 0) {
-      this.finishDrain(state);
-    } else if (!state.settled) {
-      state.timer = setTimeout(() => this.forceDrainRemaining(), Math.max(0, opts.timeoutMs));
-      state.timer.unref?.();
-    }
-
-    return promise;
+    return this.drainControl.begin(opts);
   }
 
-  /** 排空被放弃时恢复正常：新委派放行，排队任务继续获取名额，paused 任务立即续跑 */
   cancelDrain(): void {
-    const hasPaused = this.table.all.some((j) => j.state === 'paused');
-    if (!this.draining && !this.drainState && !hasPaused) return;
-    this.draining = false;
-    const st = this.drainState;
-    this.drainState = null;
-    if (st) {
-      if (st.timer) {
-        clearTimeout(st.timer);
-        st.timer = null;
-      }
-      st.watched.clear();
-      if (!st.settled) {
-        st.settled = true;
-        st.resolve(st.report);
-      }
-    }
-    for (const job of this.table.all) {
-      job.drainPendingCancel = false;
-      job.drainCancelScheduled = false;
-    }
-    const waiters = [...this.drainHoldWaiters];
-    this.drainHoldWaiters.clear();
-    for (const wake of waiters) wake();
-
-    const toResume: Array<{ job: Job; pj: PersistedJob }> = [];
-    for (const job of this.table.all) {
-      if (job.state !== 'paused') continue;
-      const pj = toPersistedJob(job);
-      job.state = 'resuming';
-      toResume.push({ job, pj });
-    }
-    if (toResume.length > 0) {
-      this.persistence.schedulePersist(true);
-      this.changed();
-      for (const item of toResume) {
-        void this.resumeInterruptedJob(item.job, item.pj);
-      }
-    }
-  }
-
-  private finishDrain(state: NonNullable<DelegateJobs['drainState']>): void {
-    if (state.settled) return;
-    state.settled = true;
-    if (state.timer) {
-      clearTimeout(state.timer);
-      state.timer = null;
-    }
-    // 确保 paused / 排队状态已落盘完成后再 resolve
-    void this.flushPersist().finally(() => {
-      state.resolve(state.report);
-    });
-  }
-
-  private checkDrainDone(): void {
-    const st = this.drainState;
-    if (!st || st.settled) return;
-    if (st.watched.size === 0) this.finishDrain(st);
-  }
-
-  private onDrainJobSettled(job: Job, bucket: 'paused' | 'finished' | 'forced'): void {
-    const st = this.drainState;
-    if (!st || !st.watched.has(job)) return;
-    st.watched.delete(job);
-    st.report[bucket].push(job.conversationId);
-    this.checkDrainDone();
-  }
-
-  private forceDrainRemaining(): void {
-    const st = this.drainState;
-    if (!st || st.settled) return;
-    st.timer = null;
-    for (const job of [...st.watched]) {
-      if (isActiveState(job.state)) {
-        this.pauseJob(job, job.gen, 'forced');
-      } else {
-        st.watched.delete(job);
-      }
-    }
-    this.checkDrainDone();
-  }
-
-  private scheduleDrainCancel(job: Job, gen: Gen, ctl: AbortController): void {
-    if (job.drainCancelScheduled) return;
-    job.drainCancelScheduled = true;
-    queueMicrotask(() => {
-      job.drainCancelScheduled = false;
-      if (!this.draining || !this.live(job, gen) || !job.drainPendingCancel) return;
-      if (job.inProgressTools.size > 0) return;
-      if (job.cur !== ctl || ctl.signal.aborted) return;
-      job.drainPendingCancel = false;
-      job.drainAborted.add(ctl);
-      ctl.abort('drain');
-    });
-  }
-
-  private waitDrainRelease(job: Job, gen: Gen): Promise<boolean> {
-    if (this.drainState?.watched.has(job)) {
-      this.drainState.watched.delete(job);
-      this.checkDrainDone();
-    }
-    if (!this.draining) return Promise.resolve(this.live(job, gen));
-    if (!this.live(job, gen)) return Promise.resolve(false);
-    const ac = new AbortController();
-    job.slotAbort = ac;
-    return new Promise<boolean>((resolve) => {
-      let done = false;
-      const finish = (ok: boolean) => {
-        if (done) return;
-        done = true;
-        this.drainHoldWaiters.delete(onWake);
-        ac.signal.removeEventListener('abort', onAbort);
-        if (job.slotAbort === ac) job.slotAbort = null;
-        resolve(ok && this.live(job, gen));
-      };
-      const onWake = () => finish(true);
-      const onAbort = () => finish(false);
-      this.drainHoldWaiters.add(onWake);
-      ac.signal.addEventListener('abort', onAbort, { once: true });
-    });
+    this.drainControl.cancel();
   }
 
   /** 将排空停下的任务置为 paused：立即落盘，不发错误/完成通知，不进失败分类与换号逻辑 */
@@ -631,29 +448,14 @@ export class DelegateJobs {
     gen.resolve({ state: 'paused', response: '', conv, stats, files });
     this.persistence.schedulePersist(true);
     this.changed();
-    this.onDrainJobSettled(job, bucket);
+    this.drainControl.settled(job, bucket);
   }
 
   /** 全部停掉，不发通知，也不覆写内存与磁盘上的 running 状态（服务端关闭：下次启动据此续跑或报告中断） */
   abortAll(): void {
     this.beginClosing();
-    if (this.drainState) {
-      const st = this.drainState;
-      this.drainState = null;
-      if (st.timer) {
-        clearTimeout(st.timer);
-        st.timer = null;
-      }
-      if (!st.settled) {
-        st.settled = true;
-        st.resolve(st.report);
-      }
-    }
-    const waiters = [...this.drainHoldWaiters];
-    this.drainHoldWaiters.clear();
-    for (const wake of waiters) wake();
-    for (const t of this.orphanTimers) clearTimeout(t);
-    this.orphanTimers.clear();
+    this.drainControl.cancel('closing');
+    this.orphans.cancelAll();
     for (const j of this.table.all) this.stopJob(j, 'abort', true);
   }
 
@@ -667,6 +469,23 @@ export class DelegateJobs {
 
   // ───────────── 持久化与重启恢复 ─────────────
 
+  private resumePaused(): void {
+    const toResume: Array<{ job: Job; pj: PersistedJob }> = [];
+    for (const job of this.table.all) {
+      if (job.state !== 'paused') continue;
+      const pj = toPersistedJob(job);
+      job.state = 'resuming';
+      toResume.push({ job, pj });
+    }
+    if (toResume.length > 0) {
+      this.persistence.schedulePersist(true);
+      this.changed();
+      for (const item of toResume) {
+        void this.resumeInterruptedJob(item.job, item.pj);
+      }
+    }
+  }
+
   private markRestartInterrupted(job: Job, pj: PersistedJob, reason?: string): void {
     job.state = 'error';
     job.endedAt = this.now();
@@ -678,11 +497,11 @@ export class DelegateJobs {
     if (this.disposed || this.closing || job.state !== 'resuming') return;
     const rec = await this.persistence.resolveIdRecord(pj.conversationId);
     if (this.disposed || this.closing || job.state !== 'resuming') return;
-    if (this.draining) {
+    if (this.drainControl.active) {
       job.state = 'paused';
       this.persistence.schedulePersist(true);
       this.changed();
-      this.onDrainJobSettled(job, 'paused');
+      this.drainControl.settled(job, 'paused');
       return;
     }
     const pendingRemote = this.o.getPendingRemoteTask?.(pj.conversationId) ?? null;
@@ -701,11 +520,11 @@ export class DelegateJobs {
       ctx = fallbackCtx;
     }
     if (this.disposed || this.closing || job.state !== 'resuming') return;
-    if (this.draining) {
+    if (this.drainControl.active) {
       job.state = 'paused';
       this.persistence.schedulePersist(true);
       this.changed();
-      this.onDrainJobSettled(job, 'paused');
+      this.drainControl.settled(job, 'paused');
       return;
     }
     if (pendingRemote) {
@@ -1021,87 +840,6 @@ export class DelegateJobs {
     } catch { /* 上报异常不影响委派 */ }
   }
 
-  /** 取本任务独占的后端进程；池化后端有其他活跃会话或拿不到 pid 时返回 null */
-  private exclusiveProcessOf(gen: Gen): { pid: number; sole?(): boolean } | null {
-    const runner = gen.activeRunner;
-    if (runner?.processFor) {
-      if (!gen.activeBackendSessionId) return null;
-      const info = runner.processFor(gen.activeBackendSessionId, gen.activeAccountId || undefined);
-      if (!info) return null;
-      const isExclusive = info.exclusive !== undefined ? info.exclusive : info.activeSessions <= 1;
-      return isExclusive && info.pid > 0 ? { pid: info.pid, sole: info.sole } : null;
-    }
-    return gen.activePid && gen.activePid > 0 ? { pid: gen.activePid } : null;
-  }
-
-  /**
-   * 孤儿进程检测：结束时先对独占进程取一次子孙快照，10 秒后再取快照；
-   * 第一次工具调用之后才启动、pid 与 cmd 均相同且仍存活的（排除后端进程本身）上报给 onOrphans，不自动杀进程。
-   * 后端进程仍存活时，还挂在它进程树下的不报（池化 CLI 的常驻子进程，回收时随进程树一起杀）。
-   * 共享进程给过其他任务时分不清子进程是谁的，两次快照后各核对一次，不再独有就放弃，宁漏勿误。
-   */
-  private scheduleOrphanCheck(job: Job, gen: Gen, { pid, sole }: { pid: number; sole?(): boolean }): void {
-    if (!this.o.onOrphans || this.disposed || this.closing) return;
-    const sessionId = this.o.sessionId ?? '';
-    const jobId = gen.jobId;
-    const conversationId = job.conversationId;
-    const agent = job.agent.name;
-    const listProcs = this.o.listProcesses ?? listProcesses;
-    const listDesc = this.o.listDescendants;
-    const delayMs = this.orphanCheckDelayMs;
-    void (async () => {
-      let before: ProcessInfo[];
-      let rootCmd: string | undefined;
-      try {
-        if (listDesc) before = await listDesc(pid);
-        else {
-          const all = await listProcs();
-          rootCmd = all.find((p) => p.pid === pid)?.cmd;
-          before = collectDescendants(pid, all);
-        }
-      } catch {
-        return;
-      }
-      if (sole?.() === false) return;
-      // 只看第一次工具调用之后启动的进程（留 2 秒误差）；取不到启动时间的不报，宁漏勿误
-      const since = gen.firstToolAt;
-      if (since === undefined) return;
-      before = before.filter((p) => p.pid !== pid && p.startedAt !== undefined && p.startedAt >= since - 2000);
-      if (!before.length || this.disposed) return;
-      const timer = setTimeout(() => {
-        this.orphanTimers.delete(timer);
-        if (this.disposed) return;
-        void (async () => {
-          let after: ProcessInfo[];
-          try {
-            after = listDesc ? await listDesc(pid) : await listProcs();
-          } catch {
-            return;
-          }
-          if (this.disposed || sole?.() === false) return;
-          const afterByPid = new Map(after.map((p) => [p.pid, p]));
-          // 后端进程还活着（池化复用的 CLI）时，仍挂在它进程树下的是它自己的常驻辅助进程或在跑的工具
-          // （如 CodeBuddy 的 sandbox-center.exe、工具 bash），随 CLI 回收一起杀，不算孤儿；只报已脱离进程树的
-          const rootNow = rootCmd === undefined ? undefined : afterByPid.get(pid);
-          const attached =
-            !listDesc && rootNow !== undefined && rootNow.cmd === rootCmd
-              ? new Set(collectDescendants(pid, after).map((p) => p.pid))
-              : null;
-          const survived = before.filter((b) => {
-            const cur = afterByPid.get(b.pid);
-            return cur !== undefined && cur.cmd === b.cmd && !attached?.has(b.pid);
-          });
-          if (!survived.length) return;
-          try {
-            this.o.onOrphans?.({ jobId, ...(conversationId ? { conversationId } : {}), sessionId, at: this.now(), procs: survived.map(({ pid, ppid, cmd }) => ({ pid, ppid, cmd })) }, agent);
-          } catch { /* 孤儿上报异常不影响主流程 */ }
-        })();
-      }, delayMs);
-      timer.unref?.();
-      this.orphanTimers.add(timer);
-    })();
-  }
-
   /** 循环自然结束（队列清空 / 出错）：落定状态，后台任务发完成通知 */
   private endGen(job: Job, gen: Gen, raw: Omit<Outcome, 'stats' | 'files' | 'state'> & { state: 'done' | 'error' | 'stopped' }): void {
     if (!this.live(job, gen)) return;
@@ -1111,7 +849,7 @@ export class DelegateJobs {
     const o: Outcome = { ...raw, response, stats: statsOf(job, endedAt), files };
     // 账号中途失效：结果正文写全（失效类型、各账号报错、部分输出、已改文件、下一个可用类型、指引）；error 字段只放摘要
     const staleText = o.stale && o.error ? staleBody(o.stale, o.error.replace(/。详情见 result_id$/, ''), response, files) : null;
-    const proc = this.exclusiveProcessOf(gen);
+    const checkOrphans = this.orphans.prepare(job, gen);
     const hadOpen = this.finishMonitor(job, gen, {
       state: raw.state,
       endedAt,
@@ -1122,12 +860,12 @@ export class DelegateJobs {
     if (o.state === 'error') job.error = o.error;
     clearRun(job);
     gen.resolve(o);
-    if (proc && (o.state === 'error' || hadOpen || gen.hadCancelledOrBackgrounded)) {
-      this.scheduleOrphanCheck(job, gen, proc);
+    if (checkOrphans && (o.state === 'error' || hadOpen || gen.hadCancelledOrBackgrounded)) {
+      checkOrphans();
     }
     this.persistence.schedulePersist(true);
     this.changed();
-    this.onDrainJobSettled(job, 'finished');
+    this.drainControl.settled(job, 'finished');
     this.emitJobResult(job, gen, { state: raw.state, ...(raw.state === 'error' && o.error ? { error: o.error } : {}), files, response, at: endedAt });
     if (job.background) {
       if (o.state === 'done') {
@@ -1158,14 +896,14 @@ export class DelegateJobs {
     const full = collectPartialOutput(job);
     const files = [...job.filesChanged];
     const nextState: 'error' | 'stopped' = timeout ? 'error' : 'stopped';
-    const proc = !isSilent && by !== 'abort' ? this.exclusiveProcessOf(gen) : null;
+    const checkOrphans = !isSilent && by !== 'abort' ? this.orphans.prepare(job, gen) : null;
     this.finishMonitor(job, gen, {
       state: nextState,
       stopBy: by,
       endedAt,
       ...(timeout ? { error: '超时' } : {}),
     });
-    if (proc) this.scheduleOrphanCheck(job, gen, proc);
+    checkOrphans?.();
     if (!isSilent) {
       job.state = nextState;
       if (timeout) job.error = '超时';
@@ -1185,7 +923,7 @@ export class DelegateJobs {
     if (isSilent) return true;
     this.persistence.schedulePersist(true);
     this.changed();
-    this.onDrainJobSettled(job, 'finished');
+    this.drainControl.settled(job, 'finished');
     if (by !== 'user') {
       this.emitJobResult(job, gen, { state: nextState, stopBy: by, ...(timeout ? { error: '超时' } : {}), files, response: full, at: endedAt });
     }
