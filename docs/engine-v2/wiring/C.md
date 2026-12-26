@@ -97,7 +97,7 @@
 ## 目录外依赖与测试资产
 
 - `@cosyee/shared`：契约类型、渲染/工具/用量常量、锁定表；`server/src/engine/contract.ts`：分层契约与 `fault`/类型。
-- `server/src/delegate/codexProtocol.ts`：Codex 驱动/池仍用于协议常量、分页解析；第 2 步删除旧 delegate 前再迁入。
+- `server/src/engine/adapters/codex/protocol.ts`：Codex 驱动/池仍用于协议常量、分页解析；第 2 步删除旧 delegate 前再迁入。
 - `server/src/paths.ts`、`server/src/delegate/migrate/{codex,agy}.ts`：`host.ts`、`agy/index.ts` 用于账号根与旧原生会话迁移，保留到旧数据兼容验证结束。
 - `server/src/engine/resources/tools.ts`：仅共享纯策略函数 `toolAllowed`/`EffectiveToolPolicy`，避免 C/E 两套语义漂移。
 - Codex 的 `driver.ts` 和 `pool.ts` 使用 `server/src/engine/shared/startScope.ts` 读取本地启动信号、隔离共享进程。该模块仅运行时依赖 `node:async_hooks`，第 2 步保留。只有 `pool.test.ts` 直接引用 `runtime/startAttempt.ts` 来验证取消和交接，详见 [Codex 池取消隔离](step2-codex-pool.md)。

@@ -68,7 +68,7 @@
 
 主会话、子代理和用户偏好已有共同的 [组装](F:/Cosyee/server/src/systemPrompt/assemble.ts:94)、[子代理组装](F:/Cosyee/server/src/systemPrompt/assemble.ts:211)、[预览](F:/Cosyee/server/src/systemPrompt/preview.ts:86) 与自我优化 Prompt 页。G [主会话资源](G:/cosyee-tmp-dual-bridge-38c9a39d/integration/cosyee-snapshot-BN4We2/repo/server/src/engine/host/appResources.ts:86) 复用组装。子代理模板在 server/src/delegate/assets/prompts/，加载校验与出厂回退见 [texts.ts](F:/Cosyee/server/src/delegate/texts.ts:574)。[PromptStore](F:/Cosyee/server/src/claude/promptStore.ts:1) 是待回应卡片与附送提示的状态存储，不能误作模板库。
 
-分散的指令包括 [压缩清单](F:/Cosyee/server/src/claude/compactChecklist.ts:6)、[闲置判断](F:/Cosyee/server/src/claude/idleCompact.ts:14)、[委派总结续接](F:/Cosyee/server/src/delegate/compact.ts:25)、[会话交接](F:/Cosyee/server/src/claude/handoff.ts:24)、[Pi 总结](F:/Cosyee/server/src/claude/manager.ts:4624)、[自动标题](F:/Cosyee/server/src/claude/autotitle.ts:15)。
+分散的指令包括 [压缩清单](F:/Cosyee/server/src/claude/compactChecklist.ts:6)、[闲置判断](F:/Cosyee/server/src/claude/idleCompact.ts:14)、[委派总结续接](F:/Cosyee/server/src/engine/shared/compact.ts:25)、[会话交接](F:/Cosyee/server/src/claude/handoff.ts:24)、[Pi 总结](F:/Cosyee/server/src/claude/manager.ts:4624)、[自动标题](F:/Cosyee/server/src/claude/autotitle.ts:15)。
 
 建议扩展已有 systemPrompt。主/子代理、压缩、交接、能力发现、决策问题、辅助功能、公共片段统一分类。业务提供事实，模板引用变量，Prompt Service 组装渲染，Driver 投递。支持默认模板、用户覆盖、恢复出厂、版本、渲染预览与实际用量追踪。协议、权限和审批由代码强制执行。CLI 自带不可控模板标识来源。项目/引擎/模型覆盖优先级、修改生效时间、历史版本绑定、可编辑范围待定。
 

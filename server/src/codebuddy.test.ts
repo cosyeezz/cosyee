@@ -21,7 +21,7 @@ import { Manager } from './claude/manager.js';
 import { CodeBuddyCli } from './delegate/codebuddyCli.js';
 import { codebuddySpawnSpec, isNodeScript, parseCodeBuddyVersion, resolveCodeBuddyInfo } from './delegate/codebuddy.js';
 import { parseCodeBuddyModels } from './delegate/parse/codebuddy.js';
-import { CodeBuddyUsageAdapter, parseCodeBuddyQuota } from './delegate/usage/codebuddyUsage.js';
+import { CodeBuddyUsageAdapter, parseCodeBuddyQuota } from './engine/adapters/codebuddy/requestUsage.js';
 import { createHandler } from './http.js';
 import { Pins } from './pins.js';
 import { Previews } from './preview.js';

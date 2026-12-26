@@ -4,7 +4,7 @@ import path from 'node:path';
 import { BUILTIN_PRICES, COSYEE_USAGE_SUBTYPE, type CachePoint, type DelegateNotification, ZERO_COST, addCost, cosyeeUsageEvent, isCosyeeUsageEvent, parseDelegateNotification, pushCachePoint, requestCost, uncachedCost } from '@cosyee/shared';
 import { afterEach, beforeEach, describe, expect, it, onTestFinished } from 'vitest';
 import type { BackendRunOptions, DelegateBackend } from './delegate/backend.js';
-import { N, parseTokenUsage } from './delegate/codexProtocol.js';
+import { N, parseTokenUsage } from './engine/adapters/codex/protocol.js';
 import { DelegateJobs, type DelegateProgressNotice } from './delegate/jobs.js';
 import { delegateToolId } from './delegate/progress.js';
 import { DelegateRecorder } from './delegate/recordFixture.js';

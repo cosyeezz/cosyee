@@ -8,7 +8,7 @@ export function authDirectory(home: string, platform = process.platform) {
 }
 
 export function createCodeBuddyAdapter(o: AdapterOptions) {
-  return adapter('codebuddy', 'CodeBuddy', ['compact', 'ask', 'plan', 'effort', 'login', 'background'], o, (a, sandbox) => {
+  return adapter('codebuddy', o, (a, sandbox) => {
     const home = sandbox ? '/home/engine' : a.home;
     const config = sandbox ? home + '/.codebuddy' : path.join(home, '.codebuddy');
     return {

@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { parseModelPage } from './codexProtocol.js';
+import { parseModelPage } from '../engine/adapters/codex/protocol.js';
 
 describe('parseModelPage', () => {
   it('解析常规模型字段、去重 efforts 并保留分页游标', () => {

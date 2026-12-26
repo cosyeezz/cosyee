@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { ControlTracker } from './claude/control.js';
+import { ControlTracker } from './engine/adapters/claude/control.js';
 
 type Json = Record<string, any>;
 

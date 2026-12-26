@@ -71,6 +71,6 @@
 
 | 范围 | 模块 | 第 2 步 |
 | --- | --- | --- |
-| 驱动 | `@cosyee/shared`、`../../contract.js`、`../../../claude/control.js`、`node:fs/promises`、`node:os`、`node:path`、`node:readline` | 全部保留。仅引用控制协议跟踪器，不打包旧 Runner。 |
+| 驱动 | `@cosyee/shared`、`../../contract.js`、`../../../engine/adapters/claude/control.js`、`node:fs/promises`、`node:os`、`node:path`、`node:readline` | 全部保留。仅引用控制协议跟踪器，不打包旧 Runner。 |
 | 宿主 | `@cosyee/shared`、`../../contract.js`、`../../../accounts/api-config.js`、`../../../paths.js`、`../../../transcript.js`、`node:fs`、`node:fs/promises`、`node:path`、`node:readline` | 全部保留。旧委派记录导入完毕后可单独去掉 `subagentAccountDir` 符号。 |
 | 假 CLI 与测试 | `vitest`、`@cosyee/shared`、`../../contract.js`、`../../conformance/fixture.js`、`../../conformance/suite.js`、`../../runtime/testing.js`、`../../../paths.js`、`node:events`、`node:stream`、`node:fs`、`node:fs/promises`、`node:os`、`node:path` | 全部保留在测试内，不进入生产包。 |

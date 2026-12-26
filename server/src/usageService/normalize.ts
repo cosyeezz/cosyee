@@ -1,6 +1,6 @@
 import { fields, type Execution, type Field, type Timing, type UsageEvent, type Value } from './v1.ts'
 
-export type Origin = 'claude'|'claude-difference'|'codex'|'pi'|'agy'|'agy-allocation'|'codebuddy'|'dsh'|'kirocli'|'decision'|'auxiliary'|'legacy-delegate'|'bm25'|'tool'
+export type Origin = import('@cosyee/shared').MainEngineId|'claude-difference'|'agy-allocation'|'decision'|'auxiliary'|'legacy-delegate'|'bm25'|'tool'
 /** Trusted request metadata, never spread a wire frame into this object. */
 export type Attribution = Pick<UsageEvent,'eventId'|'requestId'|'logicalId'|'attempt'|'revision'|'occurredAt'|'status'|'provider'|'execution'|'actual'|'errorCode'|'timings'> & {
   source: Origin; verifiedSession?: string; originalTurn?: string; late?: boolean
