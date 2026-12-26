@@ -172,7 +172,7 @@ describe('Manager 的委派任务表', () => {
       result: 'done',
     };
     // 模拟通知入队并触发 notifyDelegate
-    (jobs as any).pending.push({ n, fromRestart: false });
+    jobs['notifications'].enqueue(n, false);
     await m.notifyDelegate(SID, n);
     expect(injected).toEqual([]);
     expect(jobs.pendingNotifications()).toHaveLength(1);
@@ -198,7 +198,7 @@ describe('Manager 的委派任务表', () => {
     const jobs = m.jobsFor(SID) as DelegateJobs;
     const add = (c: string) => {
       const n = { conversationId: `dlg_${c.repeat(24)}`, toolUseId: `toolu_${c}`, status: 'done' as const, description: 'task', resultId: `res_${c.repeat(32)}`, result: 'ok' };
-      (jobs as any).pending.push({ n, fromRestart: false });
+      jobs['notifications'].enqueue(n, false);
       return n;
     };
 
@@ -243,7 +243,7 @@ describe('Manager 的委派任务表', () => {
       resultId: `res_${'b'.repeat(32)}`,
       result: 'ok',
     };
-    (jobs as any).pending.push({ n, fromRestart: false });
+    jobs['notifications'].enqueue(n, false);
 
     // findCwd 返回 null：保留在 pending
     await m.notifyDelegate(SID, n);
@@ -326,7 +326,7 @@ describe('Manager 的委派任务表', () => {
       resultId: `res_${'f'.repeat(32)}`,
       result: 'resumed ok',
     };
-    (jobs as any).pending.push({ n, fromRestart: true });
+    jobs['notifications'].enqueue(n, true);
 
     await m.notifyDelegate(SID, n, { fromRestart: true });
     await jobs.flushPersist();

@@ -16,7 +16,6 @@ import {
   type DelegateCompactPhase,
   type DelegateJobInfo,
   type DelegateJobState,
-  isUnfinishedDelegate,
   type DelegateNotification,
   type DelegateRunRoute,
   type DelegateSendMode,
@@ -97,7 +96,6 @@ import {
   FILE_CHANGE_KINDS,
   formatHandback,
   formatProgressText,
-  HANDBACK_HEADER,
   handbackFooter,
   isValidConvId,
   MAX_JOBS,
@@ -106,7 +104,6 @@ import {
   QUEUED_NOTE_ACCOUNT,
   QUEUED_NOTE_REMOTE,
   RESTART_ERROR,
-  RESTART_NOTIFY_TEXT,
   RESTART_RESUME_PROMPT,
   RESTART_SKILL_ERROR,
   RESULT_CHUNK,
@@ -128,6 +125,7 @@ import {
   WRAPPING_REJECT_TEXT,
 } from './format.js';
 import { isRunInBackgroundInput, toolErrorFromUpdate, toolNameFromUpdate, toolSummaryFromUpdate } from './toolSummary.js';
+import { DelegateNotifications } from './notifications.js';
 import { DelegatePersistence, toPersistedJob } from './persistence.js';
 
 /** 一次委派选用的后端 / 账号 / 默认值 */
@@ -713,13 +711,7 @@ function placeholderAgent(name: string): DelegateAgent {
 
 export class DelegateJobs {
   private readonly jobs: Job[] = [];
-  private wrapTargets?: Set<Job>;
-  /** 只补本次交接期间签收、整理时仍未读的通知。 */
-  private readonly wrapAcknowledged = new Set<string>();
-  /** 尚未成功注入主会话的完成通知（随任务快照持久化） */
-  private pending: PendingNotification[] = [];
-  /** 已送达但模型还没用 delegate_result 读过的通知（随任务快照持久化，供压缩后提醒） */
-  private readonly unread = new Map<string, DelegateNotification>();
+  private readonly notifications: DelegateNotifications;
   private readonly persistence: DelegatePersistence;
   /** forget() 之后：晚到的后端回调不再发事件 / 写磁盘（免得把删掉的会话目录又建出来） */
   private disposed = false;
@@ -782,10 +774,16 @@ export class DelegateJobs {
       storage: { results: o.results, ids: o.ids, persist: o.persist },
       persistDebounceMs: o.persistDebounceMs ?? 200,
       getJobs: () => this.jobs,
-      getPending: () => this.pending,
-      getUnread: () => this.unread.values(),
+      getPending: () => this.notifications.pendingView(),
+      getUnread: () => this.notifications.unreadView(),
       getProtectedConvIds: () =>
         new Set(this.jobs.filter((j) => isActiveState(j.state) || j.state === 'paused').map((j) => j.conversationId)),
+    });
+    this.notifications = new DelegateNotifications(this.persistence, {
+      sessionId: o.sessionId,
+      onFinish: o.onFinish,
+      isClosed: () => this.disposed || this.closing,
+      isActiveState,
     });
     this.restore();
   }
@@ -864,86 +862,35 @@ export class DelegateJobs {
   }
 
   get wrapping(): boolean {
-    return !!this.wrapTargets;
+    return this.notifications.wrapping;
   }
 
   /** 交接只冻结新增、续跑和追加。保留已有任务及队列，等它们自然结束。 */
   beginWrapUp(): void {
-    this.wrapTargets ??= new Set(this.jobs.filter(j => isUnfinishedDelegate(j.state)));
+    this.notifications.beginWrapUp(this.jobs);
   }
 
   endWrapUp(): void {
-    this.wrapTargets = undefined;
-    this.wrapAcknowledged.clear();
+    this.notifications.endWrapUp();
   }
 
   /** 汇总待投通知与本次等待的前台委派结果，全文仍由 delegate_result 读取。 */
   handoffDigest(): { text: string; notifications: DelegateNotification[] } | null {
-    const notifications = this.pending.slice(-MAX_JOBS).map(p => p.n);
-    const entries = new Map<string, DelegateNotification>();
-    const acknowledged = [...this.unread.values()].filter(n => n.resultId && this.wrapAcknowledged.has(n.resultId));
-    for (const n of [...notifications, ...acknowledged]) {
-      const key = n.resultId || n.conversationId;
-      if (!entries.has(key) && entries.size < MAX_JOBS) entries.set(key, n);
-    }
-    // 前台委派由工具直接返回，没有后台通知。
-    for (const job of this.wrapTargets ?? []) {
-      if (job.background || isUnfinishedDelegate(job.state)) continue;
-      entries.set(job.conversationId, {
-        conversationId: job.conversationId, toolUseId: job.toolUseId, description: job.description,
-        status: job.state === 'done' ? 'done' : job.state === 'stopped' ? 'stopped' : 'error',
-        result: [job.lastResponse || job.tail, handbackFooter(job.conversationId, undefined, [...job.filesChanged])].join('\n'),
-        error: job.error,
-      });
-    }
-    if (!entries.size) return null;
-    const limit = Math.min(4000, Math.floor(40_000 / entries.size));
-    const sections: string[] = [];
-    for (const n of entries.values()) {
-      const result = (n.resultId && this.persistence.getCachedResult(n.resultId)) || n.result;
-      const footer = result.lastIndexOf(`\nconversation_id: ${n.conversationId} `);
-      const files = footer < 0 ? undefined : /^files_changed: (.+)$/m.exec(result.slice(footer))?.[1];
-      const unsent = footer < 0 ? undefined : /^unsent_messages: (.+)$/m.exec(result.slice(footer))?.[1];
-      const body = footer < 0 ? result : result.slice(0, footer);
-      const output = body.startsWith(HANDBACK_HEADER) ? body.slice(HANDBACK_HEADER.length + 1) : body;
-      sections.push([
-        `任务：${n.description.slice(0, 200)}（${n.status}）`,
-        ...(n.resultId ? [`result_id: ${n.resultId}`] : []),
-        ...(files ? [`改动文件：${files.slice(0, 500)}`] : []),
-        ...(unsent ? [`未送达的追加消息：${unsent.slice(0, 1000)}`] : []),
-        ...(n.error ? [`错误：${n.error.slice(0, 300)}`] : []),
-        (output || '（请用 delegate_result 读取全文）').slice(-limit),
-      ].join('\n').replace(/^/gm, '  '));
-    }
-    return { text: sections.join('\n\n'), notifications };
+    return this.notifications.handoffDigest();
   }
 
   /** 尚未成功送达主会话的通知列表快照 */
   pendingNotifications(): PendingNotification[] {
-    return this.pending.slice();
+    return this.notifications.pendingNotifications();
   }
 
   hasPendingNotification(n: DelegateNotification): boolean {
-    return this.pending.some(p => p.n === n);
+    return this.notifications.hasPendingNotification(n);
   }
 
   /** 通知成功 r.inject() 后调用：移出待送达队列并立即落盘。交接时带上目标会话，让它也能读这些结果 */
   ackNotification(notification: DelegateNotification | readonly DelegateNotification[], target?: string): void {
-    const list: readonly DelegateNotification[] = Array.isArray(notification) ? notification : [notification];
-    if (target && list.length) this.persistence.setHandoff(target, list);
-    let changed = false;
-    for (const n of list) {
-      const idx = this.pending.findIndex((p) => p.n === n || (n.resultId && p.n.resultId === n.resultId));
-      if (idx < 0) continue;
-      this.pending.splice(idx, 1);
-      changed = true;
-      if (n.resultId) {
-        if (this.wrapping) this.wrapAcknowledged.add(n.resultId);
-        this.unread.set(n.resultId, n);
-        while (this.unread.size > MAX_JOBS) this.unread.delete(this.unread.keys().next().value!);
-      }
-    }
-    if (changed || this.persistence.hasPendingHandoff()) this.persistence.schedulePersist(true);
+    this.notifications.ackNotification(notification, target);
   }
 
   /**
@@ -951,24 +898,12 @@ export class DelegateJobs {
    * 压缩摘要可能丢掉这些 id，没有它们模型就没法续接或取结果。都没有时返回 null
    */
   compactNote(): string | null {
-    const running = this.jobs.filter((j) => isActiveState(j.state));
-    if (running.length === 0 && this.unread.size === 0) return null;
-    const lines = ['Delegate status after context compaction (host state, not a user message):'];
-    for (const j of running) {
-      lines.push(`- ${j.state}: conversation_id ${j.conversationId}, agent ${j.agent.name}${j.description ? `, "${j.description}"` : ''}`);
-    }
-    for (const n of this.unread.values()) {
-      lines.push(`- finished, result not read yet: result_id ${n.resultId}, status ${n.status}${n.description ? `, "${n.description}"` : ''}, conversation_id ${n.conversationId}`);
-    }
-    if (running.length) lines.push('Running delegates notify you when they finish; do not poll.');
-    if (this.unread.size) lines.push('Read unread results with delegate_result before relying on them.');
-    return lines.join('\n');
+    return this.notifications.compactNote(this.jobs);
   }
 
   /** 仅供所属主会话压缩后恢复取结果入口，不重发通知、不改变已读状态。 */
   unreadResultIds(sessionId: string): string[] {
-    if (sessionId !== this.o.sessionId) return [];
-    return Array.from(this.unread.keys()).filter(id => RESULT_RE.test(id));
+    return this.notifications.unreadResultIds(sessionId);
   }
 
   /** 等待所有已调度的持久化落盘完成（测试用） */
@@ -1233,8 +1168,7 @@ export class DelegateJobs {
 
   /** 会话永久删除：静默停掉任务、清空待送达通知并取消落盘定时器 */
   forget(): void {
-    this.pending = [];
-    this.unread.clear();
+    this.notifications.clear();
     this.abortAll();
     this.disposed = true;
     this.persistence.dispose();
@@ -1246,29 +1180,7 @@ export class DelegateJobs {
     job.state = 'error';
     job.endedAt = this.now();
     job.error = reason ?? RESTART_ERROR;
-    const notice = reason ?? RESTART_NOTIFY_TEXT;
-    const wasFg = job.wasForeground || !pj.background || pj.wasForeground === true;
-    const foot = handbackFooter(pj.conversationId);
-    const baseText = foot ? `${notice}\n${foot}` : notice;
-    const resultText = wasFg
-      ? `[原前台委派中断] 对应调用：${pj.description || '(无描述)'} (tool_use_id: ${pj.toolUseId})\n\n${baseText}`
-      : baseText;
-    const description = wasFg
-      ? `${pj.description ? `${pj.description} ` : ''}(原前台委派，因服务重启中断，tool_use_id: ${pj.toolUseId})`
-      : pj.description;
-    const resultId = this.persistence.storeResult(resultText, pj.conversationId);
-    this.pending.push({
-      fromRestart: true,
-      n: {
-        conversationId: pj.conversationId,
-        toolUseId: pj.toolUseId,
-        status: 'error',
-        description,
-        resultId,
-        result: resultText,
-        error: notice,
-      },
-    });
+    this.notifications.restartInterrupted(pj, job.wasForeground, reason);
   }
 
   private async resumeInterruptedJob(job: Job, pj: PersistedJob): Promise<void> {
@@ -1396,16 +1308,7 @@ export class DelegateJobs {
   private restore(): void {
     const saved = this.persistence.load();
     if (!saved) return;
-    for (const n of saved.pendingNotifications) {
-      this.pending.push({ n, fromRestart: true });
-    }
-    if (saved.unreadNotifications) {
-      for (const n of saved.unreadNotifications) {
-        if (!n.resultId) continue;
-        this.unread.set(n.resultId, n);
-        while (this.unread.size > MAX_JOBS) this.unread.delete(this.unread.keys().next().value!);
-      }
-    }
+    this.notifications.restore(saved);
     let dirty = false;
     const toResume: Array<{ job: Job; pj: PersistedJob }> = [];
     for (const pj of saved.jobs) {
@@ -1801,7 +1704,7 @@ export class DelegateJobs {
     // 这样即使随后取消交接，原会话也收得到结果。
     const onAbort = () => {
       if (job.gen !== gen || !isActiveState(job.state)) return;
-      if (!this.closing && this.wrapTargets?.has(job)) {
+      if (!this.closing && this.notifications.isWrapTarget(job)) {
         job.background = true;
         this.persistence.schedulePersist(true);
         this.changed();
@@ -1910,7 +1813,7 @@ export class DelegateJobs {
       return toolText(`offset ${from} is past the end of this result (${full.length} characters); read it with offset 0`);
     }
     // 读到结尾才算读过（压缩后的提醒里还要列出没读完的）
-    if (end >= full.length && this.unread.delete(a.result_id)) this.persistence.schedulePersist(true);
+    if (end >= full.length) this.notifications.markRead(a.result_id);
     const more =
       end < full.length ? `\n\n[characters ${from}-${end} of ${full.length}; continue with offset: ${end}]` : helloMismatchNote(full);
     return toolText(full.slice(from, end) + more || '(empty)');
@@ -4277,12 +4180,12 @@ export class DelegateJobs {
           o.stopReason && TRUNCATED.has(o.stopReason)
             ? `${o.response}\n\n（委派任务提前结束：${o.stopReason}）`
             : o.response;
-        this.notify(job, 'done', formatHandback(body, o.conv, o.stats, o.files));
+        this.notifications.notify(job, 'done', formatHandback(body, o.conv, o.stats, o.files));
       } else {
         const errText = o.error ?? '未知错误';
         const body = staleText ?? (o.response ? `${errText}\n\n已有输出：\n${o.response}` : errText);
         const foot = handbackFooter(o.conv, o.stats, o.files);
-        this.notify(job, 'error', `${body}${foot ? `\n${foot}` : ''}`, errText);
+        this.notifications.notify(job, 'error', `${body}${foot ? `\n${foot}` : ''}`, errText);
       }
     }
   }
@@ -4348,7 +4251,7 @@ export class DelegateJobs {
     if (job.background && (by === 'user' || timeout)) {
       const foot = handbackFooter(conv, stats, files);
       const base = timeout ? (full ? `超时\n\n已有输出：\n${full}` : '超时') : full || '(no output)';
-      this.notify(job, by === 'user' ? 'stopped' : 'error', `${base}${foot ? `\n${foot}` : ''}`, timeout ? '超时' : undefined);
+      this.notifications.notify(job, by === 'user' ? 'stopped' : 'error', `${base}${foot ? `\n${foot}` : ''}`, timeout ? '超时' : undefined);
     }
     return true;
   }
@@ -4381,31 +4284,6 @@ export class DelegateJobs {
   }
 
   // ───────────── 等待 / 通知辅助 ─────────────
-
-  /** 发完成通知。result_id 这时才生成：任务没结束就没有可查的东西，模型无从轮询 */
-  private notify(job: Job, status: DelegateNotification['status'], result: string, error?: string): void {
-    if (!this.o.onFinish || this.disposed || this.closing) return;
-    const fullResult = job.wasForeground
-      ? `[原前台委派续跑结果] 对应调用：${job.description || '(无描述)'} (tool_use_id: ${job.toolUseId})\n\n${result}`
-      : result;
-    const description = job.wasForeground
-      ? `${job.description ? `${job.description} ` : ''}(原前台委派，因服务重启转为后台续跑，tool_use_id: ${job.toolUseId})`
-      : job.description;
-    const resultId = this.persistence.storeResult(fullResult, job.conversationId);
-    const n: DelegateNotification = {
-      conversationId: job.conversationId,
-      toolUseId: job.toolUseId,
-      status,
-      description,
-      resultId,
-      result: fullResult,
-      ...(error ? { error } : {}),
-    };
-    const fromRestart = job.fromRestart;
-    this.pending.push({ n, fromRestart });
-    this.persistence.schedulePersist(true);
-    this.o.onFinish(n, fromRestart ? { fromRestart: true } : undefined);
-  }
 
   private async waitGen(gen: Gen, signal: AbortSignal): Promise<WaitResult> {
     let off = () => {};

@@ -49,8 +49,8 @@ interface DelegatePersistenceOptions {
   storage: PersistenceStorage;
   persistDebounceMs: number;
   getJobs: () => readonly PersistableJob[];
-  getPending: () => readonly { n: DelegateNotification }[];
-  getUnread: () => Iterable<DelegateNotification>;
+  getPending: () => readonly { readonly n: Readonly<DelegateNotification> }[];
+  getUnread: () => Iterable<Readonly<DelegateNotification>>;
   getProtectedConvIds: () => Set<string>;
   warn?: (msg: string, err: unknown) => void;
 }
