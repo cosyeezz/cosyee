@@ -719,6 +719,14 @@ export class DshAccounts {
 
   // ───────────── 增删改 ─────────────
 
+  clearActive(): Promise<void> {
+    return this.serial(async () => {
+      if (this.s.active === null) return;
+      this.db.write([{ op: 'active', family: 'dsh', id: null }]);
+      this.deps.onChanged?.();
+    });
+  }
+
   switchTo(id: string): Promise<void> {
     return this.serial(async () => {
       if (this.deps.store.isAccountDisabled('dsh', id)) throw new HttpError(400, '该账号已停用，先启用再切换');
@@ -995,7 +1003,6 @@ export class DshAccounts {
     tmp: string, target: LoginTarget | null, label: string, hash: string | null, method: DshLoginMethod,
     contact: string | null, quota: DshQuota | null, ctx?: AdapterLoginContext, job?: LoginJob,
   ): AdapterLoginOutcome {
-    if (ctx && target?.identityHash && target.identityHash !== hash) throw new HttpError(409, '登录的不是同一个账号');
     const family = 'dsh' as const;
     const id = target?.id ?? path.basename(tmp);
     const key = { family, id };
@@ -1008,6 +1015,8 @@ export class DshAccounts {
     const dir = target?.dir ?? tmp;
     const generation = target ? target.generation + 1 : 1;
     const result = {
+      canCompareIdentity: method === 'account' && (!target || (readDshCredentials(target.dir)?.authMode
+        ?? this.db.get({ family: 'dsh', id: target.id })?.observation?.authMode) !== 'apiKey'),
       dir, identityHash: hash, emailHint: contact?.includes('@') ? contact : null, label,
       afterCommit: () => {
         if (target) {

@@ -56,6 +56,7 @@ function setup(timeout = 5000) {
   let release!: () => void;
   const gate = new Promise<void>(resolve => { release = resolve; });
   const adapter = createDshAdapter({ rootDir: () => root, inspectDir: manager.inspectAccountDir.bind(manager),
+    reloginProblem: id => manager.reloginProblem(id),
     async beginLogin(ctx) {
       context = ctx;
       const h = await manager.beginAccountLogin(ctx);
@@ -87,6 +88,28 @@ function setup(timeout = 5000) {
   const wait = (id: string, status: string) => vi.waitFor(() => expect(facade.getLogin(id)?.status).toBe(status), { interval: 5 });
   return { tmp, root, before, deps, manager, db, changed, facade, start, wait, finish, request, release, prepared: () => prepared, context: () => context };
 }
+
+it('更换密钥更新身份但保留账号编号，清空默认通知一次', async () => {
+  const s = setup(); s.release();
+  const login = { ...options, kind: family, route } as const;
+  const first = s.facade.startLogin(login).flowId;
+  await s.wait(first, 'done');
+  const id = s.facade.getLogin(first)!.accountId!;
+  const key = { family, id } as const;
+  const old = s.db.get(key)!;
+  const retry = s.facade.startLogin({ ...login, accountId: id, apiKey: 'synthetic-next' }).flowId;
+  await s.wait(retry, 'done');
+  expect(s.facade.getLogin(retry)?.accountId).toBe(id);
+  const hash = s.db.get(key)!.identityHash;
+  expect(hash).toBeTruthy();
+  expect(hash).not.toBe(old.identityHash);
+  expect((await s.manager.inspectAccountDir(old.dir!, 'host')).identityHash).toBe(hash);
+  s.db.write([{ op: 'active', family, id }]);
+  s.changed.mockClear();
+  await s.manager.clearActive(); await s.manager.clearActive();
+  expect(s.db.snapshot().active.dsh).toBeNull();
+  expect(s.changed).toHaveBeenCalledTimes(1);
+});
 
 it('登录回调与重登使用同一协议；提交前无通知，失败不改变原凭据', async () => {
   const s = setup();

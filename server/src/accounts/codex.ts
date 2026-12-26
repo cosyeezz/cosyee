@@ -1577,6 +1577,8 @@ export class CodexAccounts implements CodexAccountSource {
       if (job.target) cleanupTemp();
     };
     const outcome: AdapterLoginOutcome = {
+      canCompareIdentity: meta.authMode !== 'apiKey' && (!job.target || (readAuthJsonMeta(dir)?.authMode
+        ?? this.deps.store.accountDb.get({ family: 'codex', id: job.target })?.observation?.authMode) !== 'apiKey'),
       dir, identityHash: hash, emailHint: meta.email, label: job.label,
       swapCredentials: job.target ? async commit => {
         swapping = true;

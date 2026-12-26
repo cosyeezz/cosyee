@@ -110,10 +110,10 @@ function setup(timeout = 5000) {
     fs.rmSync(root, { recursive: true, force: true });
     expect(acquire).not.toHaveBeenCalled();
   });
-  const start = async (method = 'deviceAuth', accountId?: string) => {
+  const start = async (method = 'deviceAuth', accountId?: string, apiKey = 'synthetic-input') => {
     const index = jobs.length;
     const { flowId } = facade.startLogin({ kind: family, route: { place: 'host' }, method, label: '测试', accountId,
-      ...(method === 'apiKey' ? { apiKey: 'synthetic-input' } : {}) });
+      ...(method === 'apiKey' ? { apiKey } : {}) });
     await vi.waitFor(() => expect(jobs[index]).toBeDefined(), { interval: 5 });
     const job = jobs[index];
     const view = () => facade.getLogin(flowId)!;
@@ -174,6 +174,37 @@ describe('Codex 管理器与门面', () => {
     expect(r.db.snapshot()).toEqual(before);
     expect(fs.existsSync(job.dir)).toBe(false);
     expect(r.onChanged).not.toHaveBeenCalled();
+  });
+
+  it.each([['apiKey', 'apiKey'], ['apiKey', 'deviceAuth'], ['deviceAuth', 'apiKey']])('%s 换成 %s 更新身份但保留账号编号', async (from, to) => {
+    const r = setup(); r.resume();
+    const first = await r.start(from); first.complete();
+    const id = (await first.wait('done')).accountId!;
+    const key = { family, id };
+    const old = r.db.get(key)!.identityHash;
+    const retry = await r.start(to, id, 'synthetic-next'); retry.complete();
+    expect((await retry.wait('done')).accountId).toBe(id);
+    const hash = r.db.get(key)!.identityHash;
+    expect(hash).toBeTruthy();
+    expect(hash).not.toBe(old);
+    expect((await r.manager.inspectAccountDir(first.dir, 'host')).identityHash).toBe(hash);
+  });
+
+  it.each(['host', 'vm'] as const)('重登拒绝 %s 已占用的密钥与网页身份，旧文件逐字节不变', async place => {
+    const r = setup(); r.resume();
+    const first = await r.start('apiKey'); first.complete();
+    const id = (await first.wait('done')).accountId!;
+    const old = fs.readFileSync(first.auth);
+    for (const method of ['apiKey', 'deviceAuth']) {
+      const other = await r.start(method, undefined, 'synthetic-other'); other.complete();
+      const otherId = (await other.wait('done')).accountId!;
+      if (place === 'vm') r.db.write([{ op: 'place', key: { family, id: otherId }, place }]);
+      const before = r.db.snapshot();
+      const retry = await r.start(method, id, 'synthetic-other'); retry.complete();
+      expect((await retry.wait('failed')).error).toContain('已经添加');
+      expect(old.equals(fs.readFileSync(first.auth))).toBe(true);
+      expect(r.db.snapshot()).toEqual(before);
+    }
   });
 
   it.each(['成功', '失败', '取消', '不同身份', '写库失败'])('重登%s：凭据、占用、观测和通知', async reason => {

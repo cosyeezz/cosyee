@@ -965,6 +965,14 @@ export class CodeBuddyAccounts {
     });
   }
 
+  clearActive(): Promise<void> {
+    return this.serial(async () => {
+      if (this.s.active === null) return;
+      this.db.write([{ op: 'active', family: 'codebuddy', id: null }]);
+      this.deps.onChanged?.();
+    });
+  }
+
   switchTo(id: string): Promise<void> {
     return this.serial(async () => {
       if (this.deps.store.isAccountDisabled('codebuddy', id)) throw new HttpError(400, '该账号已停用，先启用再切换');
@@ -1203,7 +1211,7 @@ export class CodeBuddyAccounts {
       at, login: { status: 'loggedIn' as const, lastLoginAt: at },
       nickname: info.nickname, plan: planName(info.type, null),
     };
-    const result = { dir, label, identityHash: info.uidHash };
+    const result = { dir, label, identityHash: info.uidHash, canCompareIdentity: true };
     if (!target) return {
       ...result,
       commitAccount: commit => {
@@ -1217,7 +1225,6 @@ export class CodeBuddyAccounts {
       afterCommit: () => this.deps.onChanged?.(),
     };
     const a = target;
-    if (ctx && a.originalUidHash && a.originalUidHash !== info.uidHash) throw new HttpError(409, '登录的不是同一个账号');
     const check = () => {
       ctx?.signal.throwIfAborted();
       this.loginTarget(a.id, a, ctx ? undefined : job);

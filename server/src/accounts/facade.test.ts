@@ -147,7 +147,7 @@ function createFakeVmHost(initialState: VmStatus['state'] = 'stopped'): FakeVmCo
 
 interface DeferredLogin {
   ctx: AdapterLoginContext;
-  resolve(outcome: AdapterLoginOutcome): void;
+  resolve(outcome: Omit<AdapterLoginOutcome, 'canCompareIdentity'>): void;
   reject(err: unknown): void;
   submittedCodes: string[];
   cancelled: boolean;
@@ -165,7 +165,7 @@ function createDeferredDriver(opts?: { hangCancel?: boolean; hangCleanup?: boole
     });
     const entry: DeferredLogin = {
       ctx,
-      resolve: res,
+      resolve: outcome => res(Object.assign(outcome, { canCompareIdentity: ctx.kind !== 'api' })),
       reject: rej,
       submittedCodes: [],
       cancelled: false,
@@ -1428,6 +1428,7 @@ describe('AccountFacade 返工2（第 1–15 项）', () => {
 
     const stagedDir = [...facade.activeStagingDirs()][0]!;
     doneGate.resolve({
+      canCompareIdentity: true,
       dir: stagedDir,
       identityHash: sha('item1'),
       commitAccount: makeCommitAccount(db, 'claude', { onBeforeWrite: () => { commitCount += 1; } }),
@@ -1521,6 +1522,7 @@ describe('AccountFacade 返工2（第 1–15 项）', () => {
     const flow = facade.startLogin({ kind: 'claude', route: { place: 'host' }, label: 'Item3' });
     await waitFor(() => facade.getLogin(flow.flowId)?.status === 'waiting');
     doneGate.resolve({
+      canCompareIdentity: true,
       dir: capturedDir,
       identityHash: sha('item3'),
       commitAccount: makeCommitAccount(db, 'claude'),
@@ -2754,6 +2756,7 @@ describe('AccountFacade 返工4（第 1–10 项与 2048 种子随机交错）',
             ctx.onWaiting({ url: SYNTH_URL, authCode: 'optional' });
             queueMicrotask(() => {
               res({
+                canCompareIdentity: true,
                 dir: ctx.dir,
                 identityHash: sha('id-5'),
                 commitAccount: makeCommitAccount(db, 'claude'),
@@ -3209,6 +3212,7 @@ describe('AccountFacade 返工4（第 1–10 项与 2048 种子随机交错）',
               done: Promise.resolve({
                 dir: ctx.dir,
                 identityHash: null,
+                canCompareIdentity: false,
                 commitAccount: makeCommitAccount(db, 'api'),
               }),
               cancel() {},

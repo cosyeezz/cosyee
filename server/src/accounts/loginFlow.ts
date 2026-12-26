@@ -994,9 +994,9 @@ export class LoginFlowManager {
           : '登录已完成，但清理登录进程出现异常';
       }
 
-      // 6. 重登和换位置都不能把原账号换成另一个身份。
+      // 6. 密钥轮换会改变哈希，只有重登时允许这种变化。
       if (
-        flow.mode !== 'add'
+        (flow.mode === 'relocate' || (flow.mode === 'relogin' && outcome.canCompareIdentity))
         && flow.expectedIdentityHash
         && outcome.identityHash
         && flow.expectedIdentityHash !== outcome.identityHash
@@ -1167,6 +1167,14 @@ export class LoginFlowManager {
         const assertCommitAllowed = (): void => {
           if (this.disposed || flow.disposed || flow.commitTimedOutOnDispose) {
             throw fault('CONFLICT', '服务正在关闭，已取消写入账号库');
+          }
+          if (flow.mode === 'relogin' && outcome.identityHash) {
+            const matches = this.deps.db.byIdentity(flow.adapter.family, outcome.identityHash);
+            if (matches.some(key => {
+              if (key.id === requestedId) return false;
+              const row = this.deps.db.get(key);
+              return row && !row.hiddenIdentity && flow.adapter.ownsRecord(row);
+            })) throw fault('CONFLICT', '这个账号已经添加过了');
           }
           const check = this.checkReplaceTargets(targets, lockOwnerId);
           if (check.status === 'busy') {

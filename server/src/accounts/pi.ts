@@ -118,6 +118,7 @@ interface LoginTarget {
   dir: string;
   generation: number;
   identityHash?: string;
+  authType?: PiLoginMethod;
   provider: string;
 }
 
@@ -597,6 +598,14 @@ export class PiAccounts implements PiAccountSource {
     };
   }
 
+  clearActive(): Promise<void> {
+    return this.serial(async () => {
+      if (this.s.active === null) return;
+      this.db.write([{ op: 'active', family: 'pi', id: null }]);
+      this.notify();
+    });
+  }
+
   switchTo(id: string): Promise<void> {
     return this.serial(async () => {
       if (this.deps.store.isAccountDisabled('pi', id)) throw new HttpError(400, '该账号已停用，先启用再切换');
@@ -739,7 +748,7 @@ export class PiAccounts implements PiAccountSource {
         (job && ((!job.adapter && this.login !== job) || job.cancelled || job.target !== expected))) {
       throw new HttpError(409, '账号状态已变化，请重新登录');
     }
-    return { id, dir: row.dir, generation: row.generation, identityHash: row.identityHash, provider: row.provider };
+    return { id, dir: row.dir, generation: row.generation, identityHash: row.identityHash, authType: row.authType, provider: row.provider };
   }
 
   /**
@@ -1177,7 +1186,6 @@ export class PiAccounts implements PiAccountSource {
     if (!cred) return fail('登录没有完成（没有拿到凭据）');
     const { identity, email } = piIdentity(job.provider, cred);
     if (!job.adapter && identity && this.db.byIdentity('pi', identity).some((a) => a.id !== job.target?.id)) return fail('这个账号已经添加过了');
-    if (job.adapter && job.target?.identityHash && job.target.identityHash !== identity) return fail('登录的不是同一个账号');
     const outcome = this.prepareLogin(job, identity, email);
     if (job.adapter) {
       st.status = 'done';
@@ -1217,6 +1225,7 @@ export class PiAccounts implements PiAccountSource {
       const signal = job.adapter?.ctx.signal;
       signal?.addEventListener('abort', discard, { once: true });
       return {
+        canCompareIdentity: authType === 'oauth' && stored.authType !== 'apiKey' && stored.authType !== 'custom',
         dir: stored.dir, identityHash: identity, emailHint: email, label: job.label,
         swapCredentials: async commit => {
           signal?.removeEventListener('abort', discard);
@@ -1256,6 +1265,7 @@ export class PiAccounts implements PiAccountSource {
       ...(identity ? { identityHash: identity } : {}),
     };
     return {
+      canCompareIdentity: authType === 'oauth',
       dir, identityHash: identity, emailHint: email, label,
       commitAccount: commit => {
         job.adapter?.ctx.signal.throwIfAborted();

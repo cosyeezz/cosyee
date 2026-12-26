@@ -56,6 +56,7 @@ function setup(timeout = 5000) {
   let release!: () => void;
   const gate = new Promise<void>(resolve => { release = resolve; });
   const adapter = createPiAdapter({ rootDir: () => root, inspectDir: manager.inspectAccountDir.bind(manager),
+    reloginProblem: id => manager.reloginProblem(id),
     async beginLogin(ctx) {
       context = ctx;
       const h = await manager.beginAccountLogin(ctx);
@@ -173,6 +174,28 @@ it('旧入口返回终态、通知两次；重复待确认不占登录位；迁�
   s.db.write([{ op: 'add', family, account: { id: 'other001', label: 'C', dir: path.join(s.tmp, 'other001'), createdAt: 1, provider: 'anthropic', authType: 'apiKey' } }]);
   commit('other001');
   expect(s.db.get({ family, id })?.maxRuns).toBe(3);
+});
+
+it.each(['apiKey', 'custom'])('%s 更换密钥更新身份但保留账号编号，清空默认通知一次', async method => {
+  const s = setup(); s.release();
+  const login = { ...options, kind: family, route, method, ...(method === 'custom' ? { baseUrl: 'https://example.invalid/v1' } : {}) } as const;
+  const first = s.facade.startLogin(login).flowId;
+  await s.wait(first, 'done');
+  const id = s.facade.getLogin(first)!.accountId!;
+  const key = { family, id } as const;
+  const old = s.db.get(key)!;
+  const retry = s.facade.startLogin({ ...login, accountId: id, apiKey: 'synthetic-next' }).flowId;
+  await s.wait(retry, 'done');
+  expect(s.facade.getLogin(retry)?.accountId).toBe(id);
+  const hash = s.db.get(key)!.identityHash;
+  expect(hash).toBeTruthy();
+  expect(hash).not.toBe(old.identityHash);
+  expect((await s.manager.inspectAccountDir(old.dir!, 'host')).identityHash).toBe(hash);
+  s.db.write([{ op: 'active', family, id }]);
+  s.changed.mockClear();
+  await s.manager.clearActive(); await s.manager.clearActive();
+  expect(s.db.snapshot().active.pi).toBeNull();
+  expect(s.changed).toHaveBeenCalledTimes(1);
 });
 
 it('自定义接口收到地址、模型范围和密钥，留空自动读取或保留指定范围', async () => {

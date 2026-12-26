@@ -63,6 +63,8 @@ export interface AdapterLoginOutcome {
   dir: string;
   /** 用于跨位置查重的身份哈希；部分自定义接口取不到时返回 null */
   identityHash: string | null;
+  /** 重登的新旧身份是否可比；任一侧为密钥凭据时为 false。 */
+  canCompareIdentity: boolean;
   /** 仅用于 duplicate 提示的邮箱（可选，绝不写日志） */
   emailHint?: string | null;
   /**

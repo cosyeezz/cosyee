@@ -21,7 +21,7 @@ interface ManagerSources {
   pi: PiAccounts;
   codebuddy: CodeBuddyAccounts;
   dsh: DshAccounts;
-  accountDb: Pick<AccountDatabase, 'get' | 'write'>;
+  accountDb: Pick<AccountDatabase, 'get'>;
   accountSnapshots: Pick<AccountService, 'refresh'>;
   cliModels: { get(refresh: boolean, session: null, accountId: string): Promise<CliModelList | null> };
   engineModels(type: string, accountId: string, refresh?: boolean): Promise<readonly ({ id: string; name: string } & Omit<CliModel, 'value' | 'displayName'>)[]>;
@@ -50,14 +50,13 @@ export function createManagerAdapterDeps(sources: ManagerSources): DefaultAdapte
       return list.models;
     },
   };
-  function delegate(kind: 'agy' | 'codex' | 'pi' | 'codebuddy' | 'dsh', localDefault: string | null) {
+  function delegate(kind: 'agy' | 'codex' | 'pi' | 'codebuddy' | 'dsh') {
     const manager = sources[kind];
     return {
       remove: (id: string) => manager.remove(id),
       setActive: (id: string | null) => {
-        const selected = id ?? localDefault;
-        if (selected !== null) return manager.switchTo(selected);
-        accountDb.write([{ op: 'active', family: kind, id: null }]);
+        if (id !== null) return manager.switchTo(id);
+        return kind === 'codex' ? codex.switchTo('default') : sources[kind].clearActive();
       },
       setLabel: (id: string, label: string) => manager.setLabel(id, label),
       test: (id: string) => manager.testAccount(id),
@@ -91,35 +90,35 @@ export function createManagerAdapterDeps(sources: ManagerSources): DefaultAdapte
       serviceStop: () => kiro.stopService(false),
     },
     agy: {
-      ...delegate('agy', null), fetchRawQuota: quota('agy'),
+      ...delegate('agy'), fetchRawQuota: quota('agy'),
       beginLogin: ctx => agy.beginAccountLogin(ctx),
       inspectDir: (dir, place) => agy.inspectAccountDir(dir, place),
       reloginProblem: id => agy.reloginProblem(id),
       resetProbe: id => agy.runResetProbe(id),
     },
     codex: {
-      ...delegate('codex', 'default'), fetchRawQuota: quota('codex'),
+      ...delegate('codex'), fetchRawQuota: quota('codex'),
       beginLogin: ctx => codex.beginAccountLogin(ctx),
       inspectDir: (dir, place) => codex.inspectAccountDir(dir, place),
       reloginProblem: id => codex.reloginProblem(id),
       resetProbe: id => codex.runResetProbe(id),
     },
     pi: {
-      ...delegate('pi', null),
+      ...delegate('pi'),
       beginLogin: ctx => pi.beginAccountLogin(ctx),
       inspectDir: (dir, place) => pi.inspectAccountDir(dir, place),
       reloginProblem: id => pi.reloginProblem(id),
       manageModels: (id, { models }) => pi.manageModels(id, { action: 'save', range: 'specified', models }),
     },
     codebuddy: {
-      ...delegate('codebuddy', null), fetchRawQuota: quota('codebuddy'),
+      ...delegate('codebuddy'), fetchRawQuota: quota('codebuddy'),
       beginLogin: ctx => codebuddy.beginAccountLogin(ctx),
       inspectDir: (dir, place) => codebuddy.inspectAccountDir(dir, place),
       reloginProblem: id => codebuddy.reloginProblem(id),
       createMain: (id, payload) => accounts.addCodeBuddyMain(id, payload.label ?? '', newGatewayKey(), DEFAULT_CODEBUDDY_MODEL_MAP),
     },
     dsh: {
-      ...delegate('dsh', null), fetchRawQuota: quota('dsh'),
+      ...delegate('dsh'), fetchRawQuota: quota('dsh'),
       beginLogin: ctx => dsh.beginAccountLogin(ctx),
       inspectDir: (dir, place) => dsh.inspectAccountDir(dir, place),
       reloginProblem: id => dsh.reloginProblem(id),

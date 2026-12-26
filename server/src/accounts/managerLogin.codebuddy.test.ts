@@ -70,6 +70,7 @@ function setup(timeout = 5000) {
   let release!: () => void;
   const gate = new Promise<void>(resolve => { release = resolve; });
   const adapter = createCodebuddyAdapter({ rootDir: () => root, inspectDir: manager.inspectAccountDir.bind(manager),
+    reloginProblem: id => manager.reloginProblem(id),
     async beginLogin(ctx) {
       context = ctx;
       const h = await manager.beginAccountLogin(ctx);
@@ -137,6 +138,11 @@ it('网页协议关闭进程后才交付；重登失败不改变原文件和账�
     expect(db.get(key)?.generation).toBe(mode === 'success' ? 2 : 1);
     expect(changed).toHaveBeenCalledTimes(mode === 'success' ? 2 : 1);
   }
+  db.write([{ op: 'active', family, id }]);
+  changed.mockClear();
+  await manager.clearActive(); await manager.clearActive();
+  expect(db.snapshot().active.codebuddy).toBeNull();
+  expect(changed).toHaveBeenCalledTimes(1);
 });
 
 it.each(['failure', 'cancel', 'timeout', 'restart'])('新增 %s 清理目录和进程', async mode => {
