@@ -16,6 +16,7 @@ import {
   listField, localFamilies, modelMap, natural, panelKey, prepareLegacy, projectFields, rollbackBindings, runs, stored, text,
   type AccountApi, type AccountFields, type AccountLegacy, type AccountRollback, type LocalFamily,
 } from './account-migration.js';
+import type { AccountPlace } from './route.js';
 export type { AccountApi, AccountFields, AccountLegacy, AccountRollback } from './account-migration.js';
 
 export interface AccountDatabaseOptions {
@@ -45,6 +46,7 @@ export interface AccountRecord extends AccountKey {
   maxRuns?: number;
   shown: boolean;
   displayGroup?: string;
+  place?: AccountPlace;
   api?: AccountApi;
   observation?: AccountObservation;
 }
@@ -69,6 +71,7 @@ export interface AccountPatch {
   disabled?: boolean;
   maxRuns?: number | null;
   displayGroup?: string | null;
+  place?: AccountPlace;
 }
 export type AccountChange =
   | { op: 'add'; family: AccountFamily; account: StoredAccount | PiStoredAccount; api?: AccountApi }
@@ -91,10 +94,14 @@ export type AccountChange =
   /** 仅在运行态投影确有变化时提交，不代表新观测或身份失效。 */
   | { op: 'invalidateProjection'; key: AccountKey; generation: number; families?: never }
   | { op: 'invalidateProjection'; families: readonly AccountFamily[]; key?: never; generation?: never }
-  | { op: 'observe'; key: AccountKey; generation: number; value: ObservationSample };
+  | { op: 'observe'; key: AccountKey; generation: number; value: ObservationSample }
+  | { op: 'place'; key: AccountKey; place: AccountPlace }
+  /** 只填补 place 为 NULL 的未移除账号，已设值保持不变（幂等）。 */
+  | { op: 'seedPlaces'; entries: ReadonlyArray<{ key: AccountKey; place: AccountPlace }> };
 export interface AccountCommit {
   revision: number;
   keys: AccountKey[];
+  places?: AccountKey[];
   projectionKeys?: AccountKey[];
   projectionFamilies?: AccountFamily[];
   active: AccountFamily[];
@@ -126,7 +133,7 @@ const SCHEMA = `
     family TEXT NOT NULL, id TEXT NOT NULL, dir TEXT, dir_key TEXT, label TEXT NOT NULL, created INTEGER NOT NULL,
     position INTEGER NOT NULL, generation INTEGER NOT NULL DEFAULT 1, removed INTEGER, identity_hash TEXT,
     source TEXT, provider TEXT, auth_type TEXT, origin TEXT, hidden TEXT, disabled INTEGER NOT NULL DEFAULT 0,
-    max_runs INTEGER, display_group TEXT,
+    max_runs INTEGER, display_group TEXT, place TEXT CHECK(place IS NULL OR place IN ('host','vm')),
     kind TEXT, tag TEXT, models TEXT CHECK(models IS NULL OR json_valid(models)), custom INTEGER,
     api_auth TEXT, api_origin TEXT, kiro_method TEXT, kiro_email TEXT, codebuddy_id TEXT,
     effective_tag TEXT GENERATED ALWAYS AS (COALESCE(tag, CASE kind WHEN 'kiro' THEN 'kiro' WHEN 'codebuddy' THEN 'wb' END)) VIRTUAL,
@@ -155,6 +162,7 @@ const SELECT_ACCOUNT = `SELECT a.*, o.value AS observation,
 type Row = Record<string, string | number | null>;
 class Affected {
   keys = new Map<string, AccountKey>();
+  places?: Map<string, AccountKey>;
   projectionKeys?: Map<string, AccountKey>;
   projectionFamilies?: Set<AccountFamily>;
   active = new Set<AccountFamily>();
@@ -164,11 +172,13 @@ class Affected {
   group(family: AccountFamily, id: string) { this.displayGroups.set(`${family}:${id}`, { family, id }); }
   panelInitialized = false;
   touch(key: AccountKey) { this.keys.set(keyOf(key), { family: key.family, id: key.id }); }
+  touchPlace(key: AccountKey) { (this.places ??= new Map()).set(keyOf(key), { family: key.family, id: key.id }); }
   event(revision: number): AccountCommit | null {
-    if (!(this.keys.size || this.projectionKeys?.size || this.projectionFamilies?.size || this.active.size ||
+    if (!(this.keys.size || this.places?.size || this.projectionKeys?.size || this.projectionFamilies?.size || this.active.size ||
       this.delegates.size || this.tags.size || this.displayGroups.size || this.panelInitialized)) return null;
     const event: AccountCommit = { revision, keys: [...this.keys.values()], active: [...this.active], delegates: [...this.delegates],
       tags: [...this.tags], displayGroups: [...this.displayGroups.values()], panelInitialized: this.panelInitialized };
+    if (this.places?.size) event.places = [...this.places.values()];
     if (this.projectionKeys?.size) event.projectionKeys = [...this.projectionKeys.values()];
     if (this.projectionFamilies?.size) event.projectionFamilies = [...this.projectionFamilies];
     return event;
@@ -181,6 +191,7 @@ function validKey(key: AccountKey): AccountKey {
   return { family: key.family, id: accountId(key.id) };
 }
 function bool(value: unknown) { check(typeof value === 'boolean'); return Number(value); }
+function placeValue(value: unknown): AccountPlace { check(value === 'host' || value === 'vm'); return value; }
 function groupId(id: string) { check(/^[a-zA-Z0-9_-]+$/.test(text(id, 64))); return id; }
 function decodeMap(value: string | number | null) { return modelMap(JSON.parse(value as string)); }
 function rowAccount(r: Row): AccountRecord {
@@ -197,6 +208,7 @@ function rowAccount(r: Row): AccountRecord {
   if (r.max_runs !== null) a.maxRuns = Number(r.max_runs);
   if (r.hidden !== null) a.hiddenIdentity = r.hidden as string;
   if (r.display_group !== null) a.displayGroup = r.display_group as string;
+  if (r.place === 'host' || r.place === 'vm') a.place = r.place;
   if (r.kind !== null) {
     a.api = { kind: r.kind as AccountApi['kind'] };
     if (r.api_auth !== null) a.api.authType = r.api_auth as AccountApi['authType'];
@@ -232,8 +244,15 @@ export function accountFields(snapshot: AccountSnapshot): AccountFields {
 }
 function rollbackOf(snapshot: AccountSnapshot): AccountRollback {
   const api: AccountRollback['api'] = [];
-  for (const a of snapshot.accounts) if (a.api && a.removedAt === null) api.push({ id: a.id, config: a.api });
-  return { version: 1, fields: accountFields(snapshot), api, groups: snapshot.groups };
+  const places: Record<string, AccountPlace> = {};
+  for (const a of snapshot.accounts) {
+    if (a.removedAt !== null) continue;
+    if (a.api) api.push({ id: a.id, config: a.api });
+    if (a.place) places[keyOf(a)] = a.place;
+  }
+  return Object.keys(places).length
+    ? { version: 1, fields: accountFields(snapshot), api, groups: snapshot.groups, places }
+    : { version: 1, fields: accountFields(snapshot), api, groups: snapshot.groups };
 }
 
 // 同一实例两次提交之间的导出共享标志，不持有连接，也不追踪其他实例或进程的写入。
@@ -254,7 +273,7 @@ function sameRollbackJson(value: unknown, expected: unknown): boolean {
   });
 }
 
-/** 低层仅兼容未改动的原始内存导出。离线回退须在停写后使用 prepareRollback。 */
+/** 低层仅兼容未改动的原始内存导出。离线回退须在停写后使用 prepareRollback；返回的 state 不带 places，位置数据保留在 rollback.places 里。 */
 export function mergeAccountRollback<T extends object>(current: T, rollback: AccountRollback): T & AccountFields {
   try {
     const original = rollbackExports.get(rollback);
@@ -352,6 +371,11 @@ export class AccountDatabase {
             check(expectedMigrationId === this.migrationId);
             this.db.exec(index.sql);
           }
+          const columns = new Set(this.all('PRAGMA table_info(accounts)').map(r => r.name));
+          if (!columns.has('place')) {
+            check(expectedMigrationId === this.migrationId);
+            this.db.exec("ALTER TABLE accounts ADD COLUMN place TEXT CHECK(place IS NULL OR place IN ('host','vm'))");
+          }
         });
       }
     } catch {
@@ -417,6 +441,11 @@ export class AccountDatabase {
     }
     for (const a of seed.api) this.setApi(a.id, a.config);
     for (const [tag, v] of Object.entries(seed.groups)) this.run('INSERT INTO group_models VALUES(?,?)', tag, JSON.stringify(v.models));
+    for (const [key, value] of Object.entries(seed.places ?? {})) {
+      const [family, id] = key.split(':');
+      check(family && id && this.run('UPDATE accounts SET place=? WHERE family=? AND id=? AND removed IS NULL',
+        placeValue(value), family, id));
+    }
     check(!this.one('PRAGMA foreign_key_check') && isDeepStrictEqual(rollbackOf(this.readSnapshot()), seed));
     this.run('UPDATE metadata SET migration=? WHERE singleton=1', this.migrationId);
     this.db.exec('PRAGMA user_version=1');
@@ -442,6 +471,20 @@ export class AccountDatabase {
   /** 按键读取包含墓碑。列表默认只包含未移除行（隐藏的本机 default 保留 hiddenIdentity）。 */
   get(key: AccountKey): AccountRecord | undefined {
     return this.transaction(false, () => this.readAccounts(validKey(key))[0]);
+  }
+  /** 账号不存在或已移除返回 undefined；存在但未设位置返回 null；已设位置返回 'host' | 'vm'，不隐式兜底。 */
+  placeOf(key: AccountKey): AccountPlace | null | undefined {
+    const { family, id } = validKey(key);
+    const row = this.one('SELECT place FROM accounts WHERE family=? AND id=? AND removed IS NULL', family, id);
+    if (!row) return undefined;
+    return row.place === 'host' || row.place === 'vm' ? row.place : null;
+  }
+  setPlace(key: AccountKey, place: AccountPlace): AccountCommit | null {
+    return this.write([{ op: 'place', key, place }]);
+  }
+  /** 首次补齐历史账号的运行位置；只填补 NULL，已设值保持不变。 */
+  seedPlaces(entries: ReadonlyArray<{ key: AccountKey; place: AccountPlace }>): AccountCommit | null {
+    return this.write([{ op: 'seedPlaces', entries }]);
   }
   hasReservedId(key: AccountKey): boolean {
     const { family, id } = validKey(key);
@@ -729,6 +772,19 @@ export class AccountDatabase {
         affected.touch(key);
         return;
       }
+      case 'seedPlaces': {
+        check(Array.isArray(change.entries));
+        for (const entry of change.entries) {
+          const key = validKey(entry.key);
+          const place = placeValue(entry.place);
+          if (this.run('UPDATE accounts SET place=? WHERE family=? AND id=? AND removed IS NULL AND place IS NULL',
+            place, key.family, key.id)) {
+            affected.touch(key);
+            affected.touchPlace(key);
+          }
+        }
+        return;
+      }
     }
     if (change.op === 'kiroEmail') {
       if (change.key?.family !== 'claude' || change.key.id === 'default' ||
@@ -777,6 +833,13 @@ export class AccountDatabase {
         break;
       }
       case 'invalidate': this.invalidate(key); break;
+      case 'place': {
+        const place = placeValue(change.place);
+        if (row.place === place) return;
+        this.run('UPDATE accounts SET place=? WHERE family=? AND id=?', place, ...args);
+        affected.touchPlace(key);
+        break;
+      }
       case 'patch': {
         const p = change.patch;
         const fields: string[] = [];
@@ -808,6 +871,7 @@ export class AccountDatabase {
           }
         }
         if (p.displayGroup !== undefined) set('display_group', p.displayGroup === null ? null : groupId(p.displayGroup));
+        if (p.place !== undefined) set('place', placeValue(p.place));
         if (p.disabled !== undefined) set('disabled', bool(p.disabled));
         if (!fields.length) return;
         if (p.disabled && !row.disabled) {
@@ -818,6 +882,7 @@ export class AccountDatabase {
           if (row.display_group) affected.group(key.family, String(row.display_group));
           if (p.displayGroup) affected.group(key.family, p.displayGroup);
         }
+        if (p.place !== undefined && p.place !== row.place) affected.touchPlace(key);
         this.run(`UPDATE accounts SET ${fields.join(',')} WHERE family=? AND id=?`, ...values, ...args);
         if (p.identityHash !== undefined && p.identityHash !== row.identity_hash) this.invalidate(key);
         else if (p.disabled !== undefined && Number(p.disabled) !== row.disabled) {

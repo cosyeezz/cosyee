@@ -1351,4 +1351,132 @@ describe('AccountDatabase keyed transactions', () => {
     expect(db.get(key)?.shown).toBe(false);
     expect(open({ file: ':memory:' }).get(key)).toBeUndefined();
   });
+
+  it('reads, writes, seeds, and validates account place without overwriting existing values', () => {
+    const db = open({ file: ':memory:' });
+    const other = { family: 'claude' as const, id: 'other' };
+    const def = { family: 'claude' as const, id: 'default' };
+    db.write([
+      { op: 'add', family: 'claude', account: account(key.id) },
+      { op: 'add', family: 'claude', account: account(other.id) },
+    ]);
+    expect(db.placeOf(key)).toBeNull();
+    expect(db.placeOf(def)).toBeNull();
+    expect(db.get(key)?.place).toBeUndefined();
+
+    const events: AccountCommit[] = [];
+    db.subscribe(e => events.push(e));
+
+    const c1 = db.setPlace(key, 'vm');
+    expect(c1?.places).toEqual([key]);
+    expect(db.placeOf(key)).toBe('vm');
+    expect(db.get(key)?.place).toBe('vm');
+    expect(events).toHaveLength(1);
+    expect(events[0].places).toEqual([key]);
+
+    // 写相同值不产生新版本和通知
+    expect(db.setPlace(key, 'vm')).toBeNull();
+    expect(events).toHaveLength(1);
+
+    // seedPlaces 只补 NULL，不覆盖已有值，再次执行幂等
+    const c2 = db.seedPlaces([
+      { key, place: 'host' },
+      { key: other, place: 'host' },
+      { key: def, place: 'host' },
+    ]);
+    expect(c2?.places).toEqual([other, def]);
+    expect(db.placeOf(key)).toBe('vm');
+    expect(db.placeOf(other)).toBe('host');
+    expect(db.placeOf(def)).toBe('host');
+    expect(db.seedPlaces([{ key: other, place: 'vm' }, { key: def, place: 'vm' }])).toBeNull();
+
+    // 非法值被拒绝
+    expect(() => db.setPlace(key, 'cloud' as never)).toThrow();
+    expect(() => db.seedPlaces([{ key: other, place: '' as never }])).toThrow();
+
+    // patch.place 也能改位并触发 places 通知
+    const c3 = db.write([{ op: 'patch', key: other, patch: { place: 'vm' } }]);
+    expect(c3?.places).toEqual([other]);
+    expect(db.placeOf(other)).toBe('vm');
+
+    // 不存在或移除后 placeOf 返回 undefined（与存在但未填位置的 null 区分）
+    expect(db.placeOf({ family: 'claude', id: 'nonexistent' })).toBeUndefined();
+    db.write([{ op: 'remove', key: other, at: 99 }]);
+    expect(db.placeOf(other)).toBeUndefined();
+  });
+
+  it('keeps v1 schema compatible with old open-check and repairs missing place column once', () => {
+    const legacy = sample();
+    const db = open({ file, legacy });
+    db.setPlace(key, 'vm');
+    db.setPlace({ family: 'claude', id: 'default' }, 'host');
+    const expectedMigrationId = db.migrationId;
+    db.close();
+
+    // 模拟旧版只读启动校验 + 旧版按名 SELECT 与显式列 INSERT
+    const sql = inspect();
+    expect(sql.prepare('PRAGMA user_version').get()?.user_version).toBe(1);
+    expect(sql.prepare('PRAGMA quick_check(1)').get()?.quick_check).toBe('ok');
+    expect(sql.prepare('PRAGMA foreign_key_check').get()).toBeUndefined();
+    for (const tbl of ['accounts', 'reserved_ids', 'active', 'delegates', 'display_groups', 'panel', 'group_models', 'observations']) {
+      sql.prepare(`SELECT 1 FROM ${tbl} LIMIT 1`).get();
+    }
+    expect(sql.prepare("SELECT count(*) AS n FROM accounts WHERE id='default' AND removed IS NULL").get()?.n).toBe(3);
+    const oldRow = sql.prepare('SELECT a.* FROM accounts a WHERE a.family=? AND a.id=?').get('claude', key.id) as Record<string, unknown>;
+    expect(oldRow.label).toBe('测试');
+    expect(oldRow.place).toBe('vm');
+    // 旧版显式列 INSERT 不写 place，应能写入且 place 为 NULL
+    sql.prepare(`INSERT INTO accounts(family,id,dir,dir_key,label,created,position) VALUES('claude','oldins',?,?,'old',1,99)`)
+      .run(path.join(root, 'oldins'), path.join(root, 'oldins').toLowerCase());
+    expect(sql.prepare("SELECT place FROM accounts WHERE family='claude' AND id='oldins'").get()?.place).toBeNull();
+    sql.prepare("DELETE FROM accounts WHERE family='claude' AND id='oldins'").run();
+
+    // 模拟旧版尚未加列的 v1 库（删除 place 列）
+    sql.exec('ALTER TABLE accounts DROP COLUMN place');
+    const hasPlace = () => (sql.prepare('PRAGMA table_info(accounts)').all() as Array<{ name: string }>).some(c => c.name === 'place');
+    expect(hasPlace()).toBe(false);
+    // 无 expectedMigrationId 时拒绝升级写库
+    expect(() => open({ file })).toThrow();
+    expect(hasPlace()).toBe(false);
+    // 带 expectedMigrationId 重开后自动补齐 place 列
+    const repaired = open({ file, requireMigrated: true, expectedMigrationId });
+    expect(hasPlace()).toBe(true);
+    expect(repaired.placeOf(key)).toBeNull();
+    repaired.setPlace(key, 'vm');
+    expect(repaired.placeOf(key)).toBe('vm');
+    repaired.close();
+    // 再次重开不再改动 schema_version
+    const beforeSchema = Number(sql.prepare('PRAGMA schema_version').get()?.schema_version);
+    const again = open({ file, requireMigrated: true, expectedMigrationId });
+    expect(Number(sql.prepare('PRAGMA schema_version').get()?.schema_version)).toBe(beforeSchema);
+    expect(again.placeOf(key)).toBe('vm');
+  });
+
+  it('includes places in backup/restore only when present and leaves old backups unset', () => {
+    // 旧备份不含 places：导入后 place 均为 null，且 exportRollback 不带 places
+    const legacy = sample();
+    const db1 = open({ file, legacy });
+    expect(db1.placeOf(key)).toBeNull();
+    expect(db1.exportRollback().places).toBeUndefined();
+
+    // 写入 place 后 exportRollback 携带 places，并可作为备份恢复到新库
+    db1.setPlace(key, 'vm');
+    db1.setPlace({ family: 'claude', id: 'default' }, 'host');
+    const exported = db1.exportRollback();
+    expect(exported.places).toEqual({ 'claude:default': 'host', 'claude:same': 'vm' });
+    db1.close();
+
+    const file2 = path.join(root, 'restored.sqlite');
+    const db2 = open({
+      file: file2,
+      legacy: {
+        ...legacy,
+        places: exported.places,
+      },
+    });
+    expect(db2.placeOf(key)).toBe('vm');
+    expect(db2.placeOf({ family: 'claude', id: 'default' })).toBe('host');
+    expect(db2.placeOf({ family: 'claude', id: 'norm' })).toBeNull();
+    expect(db2.exportRollback().places).toEqual({ 'claude:default': 'host', 'claude:same': 'vm' });
+  });
 });

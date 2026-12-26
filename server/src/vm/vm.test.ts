@@ -1,4 +1,12 @@
-import { describe, expect, it } from 'vitest';
+import type { ChildProcess } from 'node:child_process';
+import { EventEmitter } from 'node:events';
+import { mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
+import { PassThrough } from 'node:stream';
+import { afterEach, describe, expect, it } from 'vitest';
+import type { VmStatus } from '../engine/contract.ts';
+import { createVmLifecycle } from './lifecycle.ts';
 import { createVmHost, wslConf } from './vm.ts';
 
 const base = {
@@ -8,7 +16,288 @@ const base = {
   node: 'D:/vm/node.tar.xz',
 };
 
+interface FakeChild extends EventEmitter {
+  stdin: PassThrough;
+  stdout: PassThrough;
+  stderr: PassThrough;
+  killed: boolean;
+  kill: () => boolean;
+  unref: () => FakeChild;
+  finish: (code: number, stdout?: string, stderr?: string) => void;
+}
+
+function makeFakeChild(): FakeChild {
+  const ee = new EventEmitter() as FakeChild;
+  ee.stdin = new PassThrough();
+  ee.stdout = new PassThrough();
+  ee.stderr = new PassThrough();
+  ee.killed = false;
+  ee.kill = () => {
+    ee.killed = true;
+    ee.emit('close', 1, null);
+    return true;
+  };
+  ee.unref = () => ee;
+  ee.finish = (code: number, stdout = '', stderr = '') => {
+    queueMicrotask(() => {
+      if (stdout) ee.stdout.emit('data', Buffer.from(stdout));
+      if (stderr) ee.stderr.emit('data', Buffer.from(stderr));
+      ee.emit('close', code, null);
+    });
+  };
+  return ee;
+}
+
+interface SpawnCall {
+  file: string;
+  args: readonly string[];
+}
+
+function createFakeHostEnv(disk: string, name: string) {
+  let registered = true;
+  let registryBasePath = disk;
+  let running = false;
+  let inspectFailCount = 0;
+  let terminateFailCount = 0;
+  let commandDelayMs = 0;
+  let pauseFirstInspect: (() => void) | null = null;
+  let inspectGate: Promise<void> | null = null;
+  const calls: SpawnCall[] = [];
+  const holders: FakeChild[] = [];
+  let activeHolders = 0;
+  let maxActiveHolders = 0;
+  const timers = new Map<number, { fn: () => void; ms: number }>();
+  let nextTimerId = 1;
+  const pauseHooks: Array<{
+    predicate: (file: string, args: readonly string[]) => boolean;
+    gate: Promise<void>;
+    onHit: () => void;
+    onAfterFinish?: () => void;
+  }> = [];
+
+  const runWithHooks = (file: string, args: readonly string[], respond: () => void) => {
+    const idx = pauseHooks.findIndex(h => h.predicate(file, args));
+    if (idx >= 0) {
+      const hook = pauseHooks.splice(idx, 1)[0]!;
+      hook.onHit();
+      void hook.gate.then(() => {
+        respond();
+        hook.onAfterFinish?.();
+      });
+      return;
+    }
+    if (commandDelayMs > 0) {
+      globalThis.setTimeout(respond, commandDelayMs);
+      return;
+    }
+    respond();
+  };
+
+  const fakeSpawn = ((file: string, args: readonly string[] = []) => {
+    calls.push({ file, args: [...args] });
+    const child = makeFakeChild();
+
+    // 1. PowerShell 注册表核实发行版位置
+    if (/powershell\.exe$/i.test(file)) {
+      const cmd = args[args.length - 1] ?? '';
+      if (cmd.includes('CurrentVersion\\Lxss')) {
+        const respond = () => {
+          if (child.killed) return;
+          if (inspectFailCount > 0) {
+            inspectFailCount -= 1;
+            child.finish(1, '', 'registry temporary error');
+          } else {
+            child.finish(0, registered ? `${registryBasePath}\n` : '');
+          }
+        };
+        if (inspectGate) {
+          const gate = inspectGate;
+          inspectGate = null;
+          void gate.then(respond);
+        } else {
+          runWithHooks(file, args, respond);
+        }
+      } else {
+        // 不应触发管理员安装命令
+        child.finish(1, '', 'unexpected powershell invocation');
+      }
+      return child as unknown as ChildProcess;
+    }
+
+    // 2. wsl --list --running --quiet
+    if (args[0] === '--list' && args.includes('--running')) {
+      runWithHooks(file, args, () => {
+        if (child.killed) return;
+        child.finish(0, running ? `${name}\n` : '');
+      });
+      return child as unknown as ChildProcess;
+    }
+
+    // 3. wsl --status
+    if (args[0] === '--status') {
+      runWithHooks(file, args, () => {
+        if (child.killed) return;
+        child.finish(0, 'Default Version: 2\n');
+      });
+      return child as unknown as ChildProcess;
+    }
+
+    // 4. wsl --terminate <name>
+    if (args[0] === '--terminate') {
+      runWithHooks(file, args, () => {
+        if (child.killed) return;
+        if (terminateFailCount > 0) {
+          terminateFailCount -= 1;
+          child.finish(1, '', 'terminate failed');
+          return;
+        }
+        running = false;
+        child.finish(0);
+      });
+      return child as unknown as ChildProcess;
+    }
+
+    // 5. wsl --exec ...
+    const execIdx = args.indexOf('--exec');
+    if (execIdx >= 0) {
+      const cmd = args.slice(execIdx + 1);
+      if (cmd[0] === 'cat' && cmd.length === 1) {
+        // 保活进程：保持打开，等测试手动关闭或 stdin.end()
+        holders.push(child);
+        activeHolders += 1;
+        if (activeHolders > maxActiveHolders) maxActiveHolders = activeHolders;
+        let closed = false;
+        child.once('close', () => {
+          if (closed) return;
+          closed = true;
+          activeHolders -= 1;
+        });
+        child.stdin.once('finish', () => {
+          if (!closed) child.emit('close', 0, null);
+        });
+        return child as unknown as ChildProcess;
+      }
+      if (cmd[0] === 'cat' && cmd[1] === '/etc/wsl.conf') {
+        running = true;
+        runWithHooks(file, args, () => {
+          if (child.killed) return;
+          child.finish(0, wslConf);
+        });
+        return child as unknown as ChildProcess;
+      }
+      if (cmd[0] === 'cat' && cmd[1] === '/opt/engine/version') {
+        runWithHooks(file, args, () => {
+          if (child.killed) return;
+          child.finish(0, '1-node24.24.0\n');
+        });
+        return child as unknown as ChildProcess;
+      }
+      if (cmd[0] === '/bin/bash' && cmd[1] === '-ec' && cmd[2]?.includes('mihomo -v')) {
+        runWithHooks(file, args, () => {
+          if (child.killed) return;
+          child.finish(0, 'Mihomo Meta v1.19.35 \n');
+        });
+        return child as unknown as ChildProcess;
+      }
+      if (cmd[0] === 'install' && cmd.includes('/run/engine')) {
+        runWithHooks(file, args, () => {
+          if (child.killed) return;
+          child.finish(0);
+        });
+        return child as unknown as ChildProcess;
+      }
+      if (cmd[0] === 'true') {
+        runWithHooks(file, args, () => {
+          if (child.killed) return;
+          child.finish(0, 'ok');
+        });
+        return child as unknown as ChildProcess;
+      }
+    }
+
+    child.finish(1, '', `unexpected command: ${file} ${args.join(' ')}`);
+    return child as unknown as ChildProcess;
+  }) as unknown as typeof import('node:child_process').spawn;
+
+  const fakeSetTimeout = ((fn: () => void, ms?: number) => {
+    const id = nextTimerId++;
+    timers.set(id, { fn, ms: ms ?? 0 });
+    return id as unknown as ReturnType<typeof setTimeout>;
+  }) as unknown as typeof setTimeout;
+
+  const fakeClearTimeout = ((id: ReturnType<typeof setTimeout>) => {
+    timers.delete(id as unknown as number);
+  }) as unknown as typeof clearTimeout;
+
+  return {
+    spawn: fakeSpawn,
+    setTimeout: fakeSetTimeout,
+    clearTimeout: fakeClearTimeout,
+    calls,
+    holders,
+    timers,
+    isRunning: () => running,
+    activeHolders: () => activeHolders,
+    maxActiveHolders: () => maxActiveHolders,
+    setRegistered: (v: boolean) => { registered = v; },
+    setRegistryBasePath: (v: string) => { registryBasePath = v; },
+    setRunning: (v: boolean) => { running = v; },
+    setInspectFailCount: (n: number) => { inspectFailCount = n; },
+    setTerminateFailCount: (n: number) => { terminateFailCount = n; },
+    setCommandDelayMs: (ms: number) => { commandDelayMs = ms; },
+    pauseOn(predicate: (file: string, args: readonly string[]) => boolean, onAfterFinish?: () => void) {
+      let releaseFn!: () => void;
+      let hitFn!: () => void;
+      const gate = new Promise<void>(resolve => { releaseFn = resolve; });
+      const hit = new Promise<void>(resolve => { hitFn = resolve; });
+      pauseHooks.push({ predicate, gate, onHit: hitFn, onAfterFinish });
+      return { hit, release: () => releaseFn() };
+    },
+    blockNextInspect() {
+      inspectGate = new Promise<void>(resolve => {
+        pauseFirstInspect = resolve;
+      });
+      return () => {
+        const fn = pauseFirstInspect;
+        pauseFirstInspect = null;
+        fn?.();
+      };
+    },
+    hasHoldRetryTimer() {
+      for (const entry of timers.values()) {
+        if (entry.ms < 30_000) return true;
+      }
+      return false;
+    },
+    runNextHoldTimer() {
+      for (const [id, entry] of timers) {
+        if (entry.ms < 30_000) {
+          timers.delete(id);
+          entry.fn();
+          return entry.ms;
+        }
+      }
+      return null;
+    },
+  };
+}
+
+async function waitFor(predicate: () => boolean, timeoutMs = 2000) {
+  const deadline = Date.now() + timeoutMs;
+  while (!predicate()) {
+    if (Date.now() > deadline) throw new Error('waitFor timeout');
+    await new Promise(r => setTimeout(r, 5));
+  }
+}
+
 describe('专用虚拟机宿主安全边界', () => {
+  const dirs: string[] = [];
+  afterEach(async () => {
+    for (const d of dirs.splice(0)) {
+      await rm(d, { recursive: true, force: true });
+    }
+  });
+
   it('只接受专用发行版名称', () => {
     for (const bad of ['Ubuntu-22.04', 'Ubuntu', 'cosyee-engine-test-', 'cosyee-engine-test-AbC',
       'cosyee-engine-test-' + 'a'.repeat(49), 'cosyee-engine-test-a/b', 'cosyee-engine-v1',
@@ -50,5 +339,558 @@ describe('专用虚拟机宿主安全边界', () => {
     expect(status).toMatchObject({ kind: 'wsl2', state: 'missing' });
     expect(status.diskBytes).toBeUndefined();
     await expect(vm.stop()).resolves.toBeUndefined();
+  });
+
+  it('评审修复 2：createVmHost.stop({ adopted: true }) 可停掉认领到的发行版并发布 stopped，归属核对保留，不传时保持原行为', async () => {
+    const disk = await mkdtemp(path.join(tmpdir(), 'cosyee-vm-adopt-'));
+    dirs.push(disk);
+    const name = 'cosyee-engine-test-adopt';
+    await writeFile(path.join(disk, 'engine-owner'), name);
+    await writeFile(path.join(disk, 'engine-ready'), '1-node24.24.0');
+
+    const env = createFakeHostEnv(disk, name);
+    env.setRunning(true);
+    const vm = createVmHost({ name, disk, spawn: env.spawn, setTimeout: env.setTimeout, clearTimeout: env.clearTimeout }, 'win32');
+    const seen: VmStatus[] = [];
+    vm.onState(s => seen.push(s));
+
+    // 不传 adopted 且未 owned 时静默跳过
+    await vm.stop();
+    expect(env.calls.some(c => c.args.includes('--terminate'))).toBe(false);
+    expect(seen).toHaveLength(0);
+
+    // 传 { adopted: true } 且归属核对通过 -> 执行 terminate 并发布 stopped
+    await vm.stop({ adopted: true });
+    expect(env.calls.some(c => c.args[0] === '--terminate' && c.args[1] === name)).toBe(true);
+    expect(seen.at(-1)).toMatchObject({ kind: 'wsl2', state: 'stopped' });
+
+    // 归属核对失败（磁盘路径不匹配）时即使传 adopted: true 也必须拒绝，不得 terminate
+    env.setRunning(true);
+    env.setRegistryBasePath(path.join(disk, 'other-distro'));
+    const callsBefore = env.calls.length;
+    await expect(vm.stop({ adopted: true })).rejects.toMatchObject({ code: 'ENGINE_UNAVAILABLE' });
+    expect(env.calls.slice(callsBefore).some(c => c.args.includes('--terminate'))).toBe(false);
+  });
+
+  it('评审修复 3：createVmHost.ensure({ install: false }) 遇到 missing 或缺 engine-ready 直接拒绝且不标 fault，不触发导入/管理员权限', async () => {
+    const disk = await mkdtemp(path.join(tmpdir(), 'cosyee-vm-noinstall-'));
+    dirs.push(disk);
+    const name = 'cosyee-engine-test-noinstall';
+    const env = createFakeHostEnv(disk, name);
+    const vm = createVmHost({ name, disk, spawn: env.spawn, setTimeout: env.setTimeout, clearTimeout: env.clearTimeout }, 'win32');
+    const seen: VmStatus[] = [];
+    vm.onState(s => seen.push(s));
+
+    // 3a. 发行版不存在 (missing)
+    env.setRegistered(false);
+    await expect(vm.ensure({ install: false })).rejects.toMatchObject({ code: 'ENGINE_UNAVAILABLE' });
+    expect(seen.some(s => s.state === 'fault' || s.state === 'installing')).toBe(false);
+    expect(env.calls.some(c => c.args.includes('--import'))).toBe(false);
+    expect((await vm.status()).state).toBe('missing');
+
+    // 3b. 发行版存在但缺 engine-ready（装到一半）
+    await writeFile(path.join(disk, 'engine-owner'), name);
+    env.setRegistered(true);
+    await expect(vm.ensure({ install: false })).rejects.toMatchObject({ code: 'ENGINE_UNAVAILABLE' });
+    expect(seen.some(s => s.state === 'fault' || s.state === 'installing')).toBe(false);
+    expect((await vm.status()).state).toBe('stopped');
+
+    // 3c. 手动安装失败导致 status() 缓存 fault 后，ensure({ install: false }) 仍必须拒绝且不触发导入
+    env.setRegistered(false);
+    env.setInspectFailCount(1);
+    await expect(vm.ensure({ install: true })).rejects.toMatchObject({ code: 'ENGINE_UNAVAILABLE' });
+    expect((await vm.status()).state).toBe('fault');
+    const callsBeforeFaultCheck = env.calls.length;
+    await expect(vm.ensure({ install: false })).rejects.toMatchObject({ code: 'ENGINE_UNAVAILABLE' });
+    expect(env.calls.slice(callsBeforeFaultCheck).some(c => c.args.includes('--import'))).toBe(false);
+
+    // 3d. 补齐 engine-ready 后 ensure({ install: false }) 正常启动，exec 可用
+    env.setRegistered(true);
+    await writeFile(path.join(disk, 'engine-ready'), '1-node24.24.0');
+    await vm.ensure({ install: false });
+    expect(seen.at(-1)).toMatchObject({ kind: 'wsl2', state: 'running' });
+    await expect(vm.exec(['true'])).resolves.toMatchObject({ code: 0, stdout: 'ok' });
+    await vm.stop();
+  });
+
+  it('评审修复 7：保活进程非主动退出时核实状态；已退出则清 owned 并发布 stopped 且可重启；仍在运行则退避重新保活', async () => {
+    const disk = await mkdtemp(path.join(tmpdir(), 'cosyee-vm-hold-'));
+    dirs.push(disk);
+    const name = 'cosyee-engine-test-hold';
+    await writeFile(path.join(disk, 'engine-owner'), name);
+    await writeFile(path.join(disk, 'engine-ready'), '1-node24.24.0');
+
+    const env = createFakeHostEnv(disk, name);
+    const vm = createVmHost({ name, disk, spawn: env.spawn, setTimeout: env.setTimeout, clearTimeout: env.clearTimeout }, 'win32');
+    const seen: VmStatus[] = [];
+    vm.onState(s => seen.push(s));
+
+    await vm.ensure({ install: false });
+    expect(env.holders).toHaveLength(1);
+    await expect(vm.exec(['true'])).resolves.toMatchObject({ code: 0 });
+
+    // 7a. 保活进程意外退出但虚拟机仍在运行 -> 不发 stopped，按退避定时器先 inspect 核实后再重新保活（非紧密循环）
+    env.holders[0]!.emit('close', 1, null);
+    await waitFor(() => env.hasHoldRetryTimer());
+    expect(seen.at(-1)?.state).toBe('running');
+    expect(env.holders).toHaveLength(1); // 还没立即重建，在等退避定时器
+    const delay1 = env.runNextHoldTimer();
+    expect(delay1).toBeGreaterThanOrEqual(500);
+    await waitFor(() => env.holders.length === 2);
+
+    // 再次快速退出 -> 退避时间递增
+    env.holders[1]!.emit('close', 1, null);
+    await waitFor(() => env.hasHoldRetryTimer());
+    const delay2 = env.runNextHoldTimer();
+    expect(delay2).toBeGreaterThan(delay1!);
+    await waitFor(() => env.holders.length === 3);
+
+    // 7b. 虚拟机自己退出了 -> inspect 返回 stopped -> 清 owned 并发布 stopped，exec 抛错，之后 ensure 可重启
+    env.setRunning(false);
+    env.holders[2]!.emit('close', 1, null);
+    await waitFor(() => seen.at(-1)?.state === 'stopped');
+    expect(seen.at(-1)).toMatchObject({ kind: 'wsl2', state: 'stopped' });
+    await expect(vm.exec(['true'])).rejects.toMatchObject({ code: 'ENGINE_UNAVAILABLE' });
+
+    await vm.ensure({ install: false });
+    expect(seen.at(-1)).toMatchObject({ kind: 'wsl2', state: 'running' });
+    await expect(vm.exec(['true'])).resolves.toMatchObject({ code: 0 });
+
+    // 7c. 主动 stop 期间保活进程退出不得触发额外 inspect 或重建
+    const holdersBeforeStop = env.holders.length;
+    await vm.stop();
+    await new Promise(r => setTimeout(r, 20));
+    expect(env.holders).toHaveLength(holdersBeforeStop);
+    expect(env.timers.size).toBe(0);
+  });
+
+  it('复核返工 1：verifyAfterHoldExit 遇到 inspect 抛错保留 running/owned 并退避重查；退避到期前虚拟机已停不得盲目拉起 hold；期间 stop 可正常终止', async () => {
+    const disk = await mkdtemp(path.join(tmpdir(), 'cosyee-vm-hold-err-'));
+    dirs.push(disk);
+    const name = 'cosyee-engine-test-holderr';
+    await writeFile(path.join(disk, 'engine-owner'), name);
+    await writeFile(path.join(disk, 'engine-ready'), '1-node24.24.0');
+
+    const env = createFakeHostEnv(disk, name);
+    const vm = createVmHost({ name, disk, spawn: env.spawn, setTimeout: env.setTimeout, clearTimeout: env.clearTimeout }, 'win32');
+    const seen: VmStatus[] = [];
+    vm.onState(s => seen.push(s));
+
+    await vm.ensure({ install: false });
+    expect(env.holders).toHaveLength(1);
+
+    // 1a. 保活进程退出但 inspect 抛错 -> 不得清 owned、不得发 stopped，挂退避重试
+    env.setInspectFailCount(1);
+    env.holders[0]!.emit('close', 1, null);
+    await waitFor(() => env.hasHoldRetryTimer());
+    expect(seen.at(-1)?.state).toBe('running');
+    expect(env.holders).toHaveLength(1);
+    await expect(vm.exec(['true'])).resolves.toMatchObject({ code: 0 });
+
+    // 退避到期再次查 inspect，此时恢复正常且仍在运行 -> 重建保活进程
+    const d1 = env.runNextHoldTimer();
+    expect(d1).toBeGreaterThanOrEqual(500);
+    await waitFor(() => env.holders.length === 2);
+
+    // 1b. 保活进程退出、inspect 说仍在运行 -> 挂退避，但在退避到期前虚拟机停了 -> 到点先查 inspect 发现已停，不得盲目拉起 hold，发布 stopped
+    env.holders[1]!.emit('close', 1, null);
+    await waitFor(() => env.hasHoldRetryTimer());
+    env.setRunning(false);
+    env.runNextHoldTimer();
+    await waitFor(() => seen.at(-1)?.state === 'stopped');
+    expect(env.holders).toHaveLength(2); // 没有盲目拉起第 3 个 cat
+
+    // 1c. 重启后再次遇到 inspect 抛错挂退避，期间调用 stop() 必须能取消重试并真正终止虚拟机
+    await vm.ensure({ install: false });
+    expect(env.holders).toHaveLength(3);
+    env.setInspectFailCount(1);
+    env.holders[2]!.emit('close', 1, null);
+    await waitFor(() => env.hasHoldRetryTimer());
+    const callsBeforeStop = env.calls.length;
+    await vm.stop();
+    expect(env.timers.size).toBe(0);
+    expect(env.calls.slice(callsBeforeStop).some(c => c.args[0] === '--terminate' && c.args[1] === name)).toBe(true);
+    expect(seen.at(-1)).toMatchObject({ kind: 'wsl2', state: 'stopped' });
+  });
+
+  it('复核返工 5 & 7：publish 隔离监听者异常；ensure 后到的 install:true 遇先到 install:false 失败会重试，先到者取消不取消后到者', async () => {
+    const disk = await mkdtemp(path.join(tmpdir(), 'cosyee-vm-pending-'));
+    dirs.push(disk);
+    const name = 'cosyee-engine-test-pending';
+    await writeFile(path.join(disk, 'engine-owner'), name);
+    await writeFile(path.join(disk, 'engine-ready'), '1-node24.24.0');
+
+    const env = createFakeHostEnv(disk, name);
+    const vm = createVmHost({ name, disk, spawn: env.spawn, setTimeout: env.setTimeout, clearTimeout: env.clearTimeout }, 'win32');
+
+    // 5. 监听者抛错不影响后续监听者
+    const received: VmStatus[] = [];
+    vm.onState(() => { throw new Error('listener boom'); });
+    vm.onState(s => received.push(s));
+
+    // 7a. 先到者 signal 取消不得取消后到者
+    const releaseInspect = env.blockNextInspect();
+    const ac1 = new AbortController();
+    const p1 = vm.ensure({ install: false, signal: ac1.signal });
+    const p2 = vm.ensure({ install: false });
+    await new Promise(r => setTimeout(r, 15));
+    ac1.abort();
+    await expect(p1).rejects.toMatchObject({ code: 'CANCELLED' });
+    releaseInspect();
+    await expect(p2).resolves.toBeUndefined();
+    expect(received.at(-1)?.state).toBe('running');
+    await vm.stop();
+
+    // 7b. 先到 install:false 因缺 engine-ready 失败，后到 install:true 必须等先到结束并自己再发起一次
+    await rm(path.join(disk, 'engine-ready'), { force: true });
+    const releaseInspect2 = env.blockNextInspect();
+    const firstNoInstall = vm.ensure({ install: false });
+    const secondAllowInstall = vm.ensure({ install: true });
+    await new Promise(r => setTimeout(r, 15));
+    releaseInspect2();
+    await expect(firstNoInstall).rejects.toMatchObject({ code: 'ENGINE_UNAVAILABLE' });
+    await expect(secondAllowInstall).resolves.toBeUndefined();
+    expect(received.at(-1)?.state).toBe('running');
+    await vm.stop();
+  });
+});
+
+describe('启动、停止、取消交错不变量（真实 createVmHost + 真实 createVmLifecycle）', () => {
+  const dirs: string[] = [];
+  afterEach(async () => {
+    for (const d of dirs.splice(0)) {
+      await rm(d, { recursive: true, force: true });
+    }
+  });
+
+  async function makeReadyDisk(prefix: string, name: string) {
+    const disk = await mkdtemp(path.join(tmpdir(), prefix));
+    dirs.push(disk);
+    await writeFile(path.join(disk, 'engine-owner'), name);
+    await writeFile(path.join(disk, 'engine-ready'), '1-node24.24.0');
+    return disk;
+  }
+
+  it('问题 A1：inspect 阻塞时两个并发 ensure({ install: false }) 遇到 stop()，全部以 CANCELLED 结束且停机后不再拉起', async () => {
+    const name = 'cosyee-engine-test-a1';
+    const disk = await makeReadyDisk('cosyee-vm-a1-', name);
+    const env = createFakeHostEnv(disk, name);
+    const vm = createVmHost({ name, disk, spawn: env.spawn, setTimeout: env.setTimeout, clearTimeout: env.clearTimeout }, 'win32');
+
+    const inspectPause = env.pauseOn((file, args) => /powershell\.exe$/i.test(file) && args.at(-1)?.includes('CurrentVersion\\Lxss') === true);
+    const p1 = vm.ensure({ install: false });
+    const p2 = vm.ensure({ install: false });
+    await inspectPause.hit;
+
+    const stopP = vm.stop();
+    inspectPause.release();
+
+    await expect(p1).rejects.toMatchObject({ code: 'CANCELLED' });
+    await expect(p2).rejects.toMatchObject({ code: 'CANCELLED' });
+    await stopP;
+
+    const callsAfterStop = env.calls.length;
+    await new Promise(r => setTimeout(r, 25));
+    expect(env.calls.length).toBe(callsAfterStop);
+    expect(env.isRunning()).toBe(false);
+    expect(env.activeHolders()).toBe(0);
+    expect((await vm.status()).state).toBe('stopped');
+  });
+
+  it('问题 A2：stop() 进行中到来的 ensure() 等停机完成后再启动，并发两次 stop() 合并，最终仅 1 个保活', async () => {
+    const name = 'cosyee-engine-test-a2';
+    const disk = await makeReadyDisk('cosyee-vm-a2-', name);
+    const env = createFakeHostEnv(disk, name);
+    const vm = createVmHost({ name, disk, spawn: env.spawn, setTimeout: env.setTimeout, clearTimeout: env.clearTimeout }, 'win32');
+
+    await vm.ensure({ install: false });
+    expect(env.activeHolders()).toBe(1);
+
+    const termPause = env.pauseOn((_file, args) => args[0] === '--terminate');
+    const stop1 = vm.stop();
+    const stop2 = vm.stop();
+    await termPause.hit;
+
+    const restartP = vm.ensure({ install: false });
+    let restartDone = false;
+    void restartP.then(() => { restartDone = true; });
+    await new Promise(r => setTimeout(r, 15));
+    expect(restartDone).toBe(false);
+
+    termPause.release();
+    await Promise.all([stop1, stop2]);
+    await restartP;
+
+    const terminates = env.calls.filter(c => c.args[0] === '--terminate');
+    expect(terminates).toHaveLength(1);
+    expect(env.isRunning()).toBe(true);
+    expect(env.activeHolders()).toBe(1);
+    expect(env.maxActiveHolders()).toBe(1);
+    await vm.stop();
+    expect(env.activeHolders()).toBe(0);
+  });
+
+  it('问题 B：真实 lifecycle 接真实 vm，inspect 阻塞时 shutdown() 返回后未运行、0 保活、两层均为 stopped 且不再发命令', async () => {
+    const name = 'cosyee-engine-test-b';
+    const disk = await makeReadyDisk('cosyee-vm-b-', name);
+    const env = createFakeHostEnv(disk, name);
+    const vm = createVmHost({ name, disk, spawn: env.spawn, setTimeout: env.setTimeout, clearTimeout: env.clearTimeout }, 'win32');
+    const lifecycle = createVmLifecycle({
+      vm,
+      initialPolicy: { idleMinutes: 5, resident: false },
+    });
+
+    const inspectPause = env.pauseOn((file, args) => /powershell\.exe$/i.test(file) && args.at(-1)?.includes('CurrentVersion\\Lxss') === true);
+    const acq = lifecycle.acquire({ kind: 'session', id: 'test-b' }, { start: true });
+    await inspectPause.hit;
+
+    const shutP = lifecycle.shutdown();
+    inspectPause.release();
+
+    await expect(acq).rejects.toMatchObject({ code: 'CANCELLED' });
+    await shutP;
+
+    const callsAfterShutdown = env.calls.length;
+    await new Promise(r => setTimeout(r, 25));
+    expect(env.calls.length).toBe(callsAfterShutdown);
+    expect(env.isRunning()).toBe(false);
+    expect(env.activeHolders()).toBe(0);
+    expect(lifecycle.status().state).toBe('stopped');
+    expect((await vm.status()).state).toBe('stopped');
+  });
+
+  it.each([
+    ['inspect', (file: string, args: readonly string[]) => /powershell\.exe$/i.test(file) && args.at(-1)?.includes('CurrentVersion\\Lxss') === true, false],
+    ['读取隔离配置(/etc/wsl.conf)', (_file: string, args: readonly string[]) => args.includes('/etc/wsl.conf'), false],
+    ['检查/安装 mihomo', (_file: string, args: readonly string[]) => args.some(a => a.includes('mihomo -v')), false],
+    ['写就绪标记(engine-ready)之后', (_file: string, args: readonly string[]) => args.includes('/run/engine'), true],
+  ] as const)('在 %s 处取消：收尾后未运行、0 保活、状态非 fault、不再发出命令', async (_label, predicate, abortAfterStep) => {
+    const name = 'cosyee-engine-test-cancel-pt';
+    const disk = await makeReadyDisk('cosyee-vm-cancel-pt-', name);
+    const env = createFakeHostEnv(disk, name);
+    const vm = createVmHost({ name, disk, spawn: env.spawn, setTimeout: env.setTimeout, clearTimeout: env.clearTimeout }, 'win32');
+    const states: VmStatus[] = [];
+    vm.onState(s => states.push(s));
+
+    const ac = new AbortController();
+    const pause = env.pauseOn(
+      predicate,
+      abortAfterStep ? () => { queueMicrotask(() => ac.abort()); } : undefined,
+    );
+
+    const p = vm.ensure({ install: false, signal: ac.signal });
+    await pause.hit;
+    if (!abortAfterStep) {
+      ac.abort();
+    }
+    pause.release();
+
+    await expect(p).rejects.toMatchObject({ code: 'CANCELLED' });
+
+    const callsAfterCancel = env.calls.length;
+    await new Promise(r => setTimeout(r, 25));
+    expect(env.calls.length).toBe(callsAfterCancel);
+    expect(env.isRunning()).toBe(false);
+    expect(env.activeHolders()).toBe(0);
+    expect(states.some(s => s.state === 'fault')).toBe(false);
+    expect((await vm.status()).state).toBe('stopped');
+  });
+
+  it('启动前虚拟机就在运行时取消：不得将其关掉，恢复 running 状态且不发 --terminate', async () => {
+    const name = 'cosyee-engine-test-already-run';
+    const disk = await makeReadyDisk('cosyee-vm-already-run-', name);
+    const env = createFakeHostEnv(disk, name);
+    env.setRunning(true);
+    const vm = createVmHost({ name, disk, spawn: env.spawn, setTimeout: env.setTimeout, clearTimeout: env.clearTimeout }, 'win32');
+
+    const wslConfPause = env.pauseOn((_file, args) => args.includes('/etc/wsl.conf'));
+    const ac = new AbortController();
+    const p = vm.ensure({ install: false, signal: ac.signal });
+    await wslConfPause.hit;
+    ac.abort();
+    wslConfPause.release();
+
+    await expect(p).rejects.toMatchObject({ code: 'CANCELLED' });
+    expect(env.isRunning()).toBe(true);
+    expect(env.calls.some(c => c.args[0] === '--terminate')).toBe(false);
+    expect((await vm.status()).state).toBe('running');
+  });
+
+  it('取消后 status() 不是 fault，且立刻再 ensure() 能成功并只启动一次', async () => {
+    const name = 'cosyee-engine-test-retry-after-cancel';
+    const disk = await makeReadyDisk('cosyee-vm-retry-cancel-', name);
+    const env = createFakeHostEnv(disk, name);
+    const vm = createVmHost({ name, disk, spawn: env.spawn, setTimeout: env.setTimeout, clearTimeout: env.clearTimeout }, 'win32');
+
+    const wslConfPause = env.pauseOn((_file, args) => args.includes('/etc/wsl.conf'));
+    const ac = new AbortController();
+    const p1 = vm.ensure({ install: false, signal: ac.signal });
+    await wslConfPause.hit;
+    ac.abort();
+    wslConfPause.release();
+    await expect(p1).rejects.toMatchObject({ code: 'CANCELLED' });
+
+    const stAfterCancel = await vm.status();
+    expect(stAfterCancel.state).toBe('stopped');
+
+    const callsBeforeRetry = env.calls.length;
+    await vm.ensure({ install: false });
+    const wslConfCalls = env.calls.slice(callsBeforeRetry).filter(c => c.args.includes('/etc/wsl.conf'));
+    expect(wslConfCalls).toHaveLength(1);
+    expect(env.isRunning()).toBe(true);
+    expect(env.activeHolders()).toBe(1);
+    await vm.stop();
+  });
+
+  it('真实 lifecycle + 真实 vm：手动停止之前在等的 acquire 全部取消，之后新 acquire 能重新启动且只有 1 个保活', async () => {
+    const name = 'cosyee-engine-test-lc-manual-stop';
+    const disk = await makeReadyDisk('cosyee-vm-lc-manual-', name);
+    const env = createFakeHostEnv(disk, name);
+    const vm = createVmHost({ name, disk, spawn: env.spawn, setTimeout: env.setTimeout, clearTimeout: env.clearTimeout }, 'win32');
+    const lifecycle = createVmLifecycle({
+      vm,
+      initialPolicy: { idleMinutes: 5, resident: false },
+    });
+
+    const wslConfPause = env.pauseOn((_file, args) => args.includes('/etc/wsl.conf'));
+    const a1 = lifecycle.acquire({ kind: 'session', id: 'pre-1' }, { start: true });
+    const a2 = lifecycle.acquire({ kind: 'session', id: 'pre-2' }, { start: true });
+    await wslConfPause.hit;
+
+    const stopP = lifecycle.stop();
+    const a3 = lifecycle.acquire({ kind: 'session', id: 'post-1' }, { start: true });
+    wslConfPause.release();
+
+    await expect(a1).rejects.toMatchObject({ code: 'CANCELLED' });
+    await expect(a2).rejects.toMatchObject({ code: 'CANCELLED' });
+    await stopP;
+
+    const lease = await a3;
+    expect(env.isRunning()).toBe(true);
+    expect(env.activeHolders()).toBe(1);
+    expect(env.maxActiveHolders()).toBe(1);
+    lease.release();
+    await lifecycle.shutdown();
+    expect(env.isRunning()).toBe(false);
+    expect(env.activeHolders()).toBe(0);
+  });
+
+  it('失败路径：取消收尾关闭失败发布 fault 且保留 owned 以便之后可停；lifecycle.stop() 中 vm.stop 抛错不改 stopped 且重试后收敛', async () => {
+    const name = 'cosyee-engine-test-fail-paths';
+    const disk = await makeReadyDisk('cosyee-vm-fail-paths-', name);
+    const env = createFakeHostEnv(disk, name);
+    const vm = createVmHost({ name, disk, spawn: env.spawn, setTimeout: env.setTimeout, clearTimeout: env.clearTimeout }, 'win32');
+    const lifecycle = createVmLifecycle({
+      vm,
+      initialPolicy: { idleMinutes: 5, resident: false },
+    });
+
+    // 1. 取消收尾时 --terminate 失败 -> 发布 fault 且保留 owned -> 之后 stop() 仍能真正停掉
+    const wslConfPause = env.pauseOn((_file, args) => args.includes('/etc/wsl.conf'));
+    env.setTerminateFailCount(1);
+    const ac = new AbortController();
+    const p = vm.ensure({ install: false, signal: ac.signal });
+    await wslConfPause.hit;
+    ac.abort();
+    wslConfPause.release();
+    await expect(p).rejects.toMatchObject({ code: 'CANCELLED' });
+    expect((await vm.status()).state).toBe('fault');
+    expect(env.isRunning()).toBe(true);
+
+    // 2. lifecycle.stop() 时 vm.stop 抛错 -> 状态不改成 stopped，错误照常抛出
+    env.setTerminateFailCount(1);
+    await expect(lifecycle.stop()).rejects.toThrow();
+    expect(lifecycle.status().state).not.toBe('stopped');
+    expect(env.isRunning()).toBe(true);
+
+    // 3. 再次 stop() 成功 -> 从 fault 收敛为 stopped
+    await lifecycle.stop();
+    expect(lifecycle.status().state).toBe('stopped');
+    expect((await vm.status()).state).toBe('stopped');
+    expect(env.isRunning()).toBe(false);
+    expect(env.activeHolders()).toBe(0);
+
+    // 已正常停过，shutdown() 不重复发 --terminate
+    const termCount = env.calls.filter(c => c.args[0] === '--terminate').length;
+    await lifecycle.shutdown();
+    expect(env.calls.filter(c => c.args[0] === '--terminate')).toHaveLength(termCount);
+  });
+
+  it('小型随机交错测试（固定种子）：任意时刻最多 1 个保活、shutdown 后不运行、无未处理拒绝', async () => {
+    const name = 'cosyee-engine-test-fuzz';
+    const disk = await makeReadyDisk('cosyee-vm-fuzz-', name);
+    const env = createFakeHostEnv(disk, name);
+    env.setCommandDelayMs(1);
+    const vm = createVmHost({ name, disk, spawn: env.spawn, setTimeout: env.setTimeout, clearTimeout: env.clearTimeout }, 'win32');
+    const lifecycle = createVmLifecycle({
+      vm,
+      initialPolicy: { idleMinutes: 5, resident: false },
+    });
+
+    const unhandled: unknown[] = [];
+    const onUnhandled = (err: unknown) => { unhandled.push(err); };
+    process.on('unhandledRejection', onUnhandled);
+
+    // 固定种子 LCG
+    let seed = 0x517cc1b7;
+    const nextRand = () => {
+      seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0;
+      return seed / 0x100000000;
+    };
+
+    const inflight: Promise<unknown>[] = [];
+    const leases: Array<{ release: () => void }> = [];
+    const controllers: AbortController[] = [];
+
+    try {
+      for (let i = 0; i < 40; i++) {
+        const r = nextRand();
+        if (r < 0.28) {
+          const ac = new AbortController();
+          controllers.push(ac);
+          inflight.push(vm.ensure({ install: false, signal: ac.signal }).catch(() => {}));
+        } else if (r < 0.56) {
+          const ac = new AbortController();
+          controllers.push(ac);
+          inflight.push(
+            lifecycle.acquire({ kind: 'session', id: `fuzz-${i}` }, { start: true, signal: ac.signal })
+              .then(l => { leases.push(l); })
+              .catch(() => {}),
+          );
+        } else if (r < 0.72) {
+          if (controllers.length > 0) {
+            const idx = Math.floor(nextRand() * controllers.length);
+            controllers.splice(idx, 1)[0]!.abort();
+          }
+        } else if (r < 0.86) {
+          if (leases.length > 0) {
+            const idx = Math.floor(nextRand() * leases.length);
+            leases.splice(idx, 1)[0]!.release();
+          }
+        } else {
+          inflight.push(lifecycle.stop().catch(() => {}));
+        }
+        expect(env.activeHolders()).toBeLessThanOrEqual(1);
+        if (i % 4 === 0) {
+          await new Promise(res => setTimeout(res, 2));
+        }
+      }
+
+      for (const l of leases.splice(0)) l.release();
+      await Promise.allSettled(inflight);
+      await lifecycle.shutdown();
+
+      const callsAfterShutdown = env.calls.length;
+      await new Promise(res => setTimeout(res, 20));
+      expect(env.calls.length).toBe(callsAfterShutdown);
+      expect(env.maxActiveHolders()).toBeLessThanOrEqual(1);
+      expect(env.activeHolders()).toBe(0);
+      expect(env.isRunning()).toBe(false);
+      expect(lifecycle.status().state).toBe('stopped');
+      expect((await vm.status()).state).toBe('stopped');
+      expect(unhandled).toEqual([]);
+    } finally {
+      process.off('unhandledRejection', onUnhandled);
+    }
   });
 });

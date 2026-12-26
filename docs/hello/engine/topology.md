@@ -1,6 +1,8 @@
 ---
 paths:
   - server/src/egress/
+  - server/src/vm/vm.ts
+  - server/src/vm/lifecycle.ts
   - shared/src/engine/topology.ts
   - web/src/ui/evolve/topology/
   - web/src/ui/network/
@@ -32,11 +34,18 @@ paths:
 - 没有 WSL 组件时 `needs` 为 `wsl`，点安装会以管理员身份运行 `wsl --install --no-distribution`，确认窗口弹在运行 Cosyee 的电脑上。各版本 Windows 的退出码不一致，以装完后 `wsl --status` 是否成功为准。
 - 要重启时 `needs` 为 `restart`，时间记在虚拟机目录的 `wsl-restart`，和开机时间比较就知道有没有重启过。程序不会自动重启电脑。
 - 完整装好才写 `engine-ready`。发行版在而它不在，页面显示“安装未完成”，可以继续安装。
+- `VmHost.ensure({ install: false })` 用于按需启动：发现 `missing` 或缺少 `engine-ready` 时直接抛 `InstallRequired`（`detail.installRequired = true`）且不把状态标为 `fault`（不下载、不导入、不弹管理员确认）；按需启动不首次安装，但已装好且版本旧的仍会照常升级，升级期间状态为 `installing` 以便界面提示。并发 `ensure` 时，后到的 `install: true` 遇先到的 `install: false` 会等其结束，仅在因需要安装或同批等待者取消（`cancelReason === 'waiters'`）失败时再自行发起；先到者 `signal` 取消不影响后到者，最后一个等待者取消时会等底层 `boot()` 真正收尾后再拒绝。
+- `VmHost` 启停严格串行：`stop()` 递增停机代次、合并并发停机并给在途启动打 `cancelReason = 'stop'`，停机之前就在等的 `ensure()` 一律以 `CANCELLED` 结束不重试，停机期间到来的 `ensure()` 等停机完成后再启动。`boot()` 在 `inspect(signal)` 及每个会改变虚拟机的步骤前后复查取消；取消不是故障——若本次启动把未运行虚拟机拉起则由收尾自行 `--terminate` 并发布 `stopped`（仅收尾停机失败才发布 `fault` 并保留 `owned`），若启动前已在运行则恢复原状态与 `owned` 且不停机。
+- `VmHost.stop({ adopted: true })` 允许停止认领到的遗留运行中发行版（仍会经 `inspect()` 核实归属）并发布 `stopped`；不传时只停本进程 `owned` 的实例。
+- `hold()` 保活进程在非主动关闭时退出会触发 `inspect()`：仅当明确返回非 `running` 才清 `owned` 并发布 `stopped`（按异常退出处理）；`inspect()` 抛错或仍在运行时保留 `owned`/`running` 并按指数退避（上限 30 秒）再次 `inspect()` 核实，确认仍在运行后才重建保活，避免在状态不明或已停机时盲目拉起保活进程。`publish` / `publishStatus` 隔离单个监听者异常。
+- `VmLifecycle` 区分“在运行”与“本进程已 `ensure()` 准备好”：认领到的虚拟机未 `ensure()` 前 `acquire(start: false)` 抛 `vm_not_running`、`acquire(start: true)` 先走 `ensure({ install: false })`；空闲或手动停机失败后若仍在运行且无占用会重新计时；已中止的启动不接新等待者；手动 `stop()` 会取消此前等待中的 `acquire`，之后新来的请求等关完再重启；`runStop()` 成功后状态一律收敛为 `stopped`（含此前 `fault`），`vm.stop()` 抛错则不改状态并原样抛出；`shutdown()` 在存在在途启动、`prepared`、`adopted`、先前停机失败或非 `stopped` 活跃状态时走一次停机并使两层收敛为 `stopped`（已正常停过不重复停），任一回调抛错仍执行 `unsubVm` 并将错误抛给调用方；`start()` 仅在按需启动因 `InstallRequired` 失败时用 `install: true` 重试。
+- `TopologyStore` 对 `engine-vm.json` 的读改写按规范路径在模块级串行化，保留已有未知字段，文件损坏回落默认值不抛错，单次失败不阻塞后续写入。
 - 本机模式装完或测完速就停掉虚拟机，由 `borrow()` 计数，最后一个用完才停。
 
 ## 出口规则
 
 - 没绑定的成员：本机模式走本机网络，虚拟机模式不能联网。绑定后没有节点、网关故障或配置读不出来时一律断网，不回落直连。
+- 主动停止虚拟机时（`TopologyService` 主动停机或 `beginIntentionalStop()`），`NamespaceNetworks.reset('idle')` 作废旧 netns、网关和浏览器租约并让出口回到 `idle`，下次 `prepare`/`ensure` 重新建立并核验，核验失败照旧阻断；`missing` 和未经过主动停机的异常 `stopped` 仍标 `fault`。
 - 每个 Namespace 是独立的 Linux netns，只有 lo 和 TUN，由专属的 mihomo v1.19.35 接管（gVisor 栈，MTU 1500，不让它自动改路由）。网关退出即断网。
 - 节点自己的域名用虚拟机的系统 DNS 解析，业务域名一律经节点解析。REALITY 节点在 `gatewayConfig()` 里补 `support-x25519mlkem768`，新版 Xray 没有它就拒绝握手。
 - 共用一份登录态的成员必须绑同一出口，改一个会连带其余的。
@@ -74,8 +83,9 @@ paths:
 |---|---|
 | 预览、应用、接口、本机模式白名单 | `topology.ts` |
 | 虚拟机安装与状态 | `../vm/vm.ts` |
+| 虚拟机启停、占用与空闲策略（尚未接线） | `../vm/lifecycle.ts` |
 | 各种变更怎么合成新配置 | `changes.ts` |
-| 配置读写与锁 | `store.ts`、`lock.ts` |
+| 配置读写与锁、虚拟机策略持久化 | `store.ts`、`lock.ts` |
 | 节点、订阅解析和脱敏 | `nodes.ts`、`subscription.ts` |
 | netns、网关、浏览器出口 | `network.ts`、`gateway.ts` |
 | Kiro 实例与凭据 | `kiro.ts` |
