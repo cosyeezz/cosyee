@@ -259,7 +259,7 @@ export function load(rpc: Rpc, cwd: string, spec?: DriverStart, url?: string) {
       { name: s.name, type: s.transport, url: s.url, headers: pairs(s.headers) });
   }
   const sessionSpec = spec ? resolveDriverSpec('agy', spec) : undefined;
-  const append = spec && [sessionSpec?.launch.pool === 'task' && 'Execute the assigned task directly using the available tools.',
+  const append = spec && [sessionSpec?.launch.taskDirective && 'Execute the assigned task directly using the available tools.',
     instructions(spec)].filter(Boolean).join('\n\n');
   return rpc.call(spec?.native ? 'session/load' : 'session/new', {
     sessionId: spec?.native?.id, cwd, mcpServers, ...(spec && { _meta: { antigravity: { systemPrompt: { append } } } }),

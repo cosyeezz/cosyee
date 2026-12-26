@@ -121,11 +121,15 @@ describe('SessionSpec mapping (7 engines × 4 modes)', () => {
     expect(makeSpec('codex', 'automation').launch.restartOnNewTools).toBe(true);
     expect(makeSpec('codex', 'oneshot').launch.restartOnNewTools).toBeUndefined();
 
-    // Pi bootNativeTools
-    expect(makeSpec('pi', 'chat').launch.bootNativeTools).toBe('main');
-    expect(makeSpec('pi', 'delegate').launch.bootNativeTools).toBe('full');
-    expect(makeSpec('pi', 'automation').launch.bootNativeTools).toBe('main');
-    expect(makeSpec('pi', 'oneshot').launch.bootNativeTools).toBe('none');
+    // Pi & Agy nativeToolSet
+    expect(makeSpec('pi', 'chat').launch.nativeToolSet).toBe('main');
+    expect(makeSpec('pi', 'delegate').launch.nativeToolSet).toBe('task');
+    expect(makeSpec('pi', 'automation').launch.nativeToolSet).toBe('main');
+    expect(makeSpec('pi', 'oneshot').launch.nativeToolSet).toBe('none');
+    expect(makeSpec('agy', 'chat').launch.nativeToolSet).toBe('main');
+    expect(makeSpec('agy', 'delegate').launch.nativeToolSet).toBe('task');
+    expect(makeSpec('agy', 'automation').launch.nativeToolSet).toBe('main');
+    expect(makeSpec('agy', 'oneshot').launch.nativeToolSet).toBe('none');
 
     // Non-Claude engines always use strict modelCheck and no settingSources
     for (const engine of ENGINES.filter(e => e !== 'claude')) {
@@ -137,11 +141,41 @@ describe('SessionSpec mapping (7 engines × 4 modes)', () => {
           expect(launch.skipPermissions).toBeUndefined();
           expect(launch.idleTimeoutMs).toBeUndefined();
           expect(launch.retryReopen).toBeUndefined();
+          expect(launch.taskDirective).toBeUndefined();
         }
-        if (engine !== 'pi') {
-          expect(launch.bootNativeTools).toBeUndefined();
+        if (engine !== 'pi' && engine !== 'agy') {
+          expect(launch.nativeToolSet).toBeUndefined();
         }
       }
+    }
+
+    // 细粒度行为属性：不再用 pool/visibility 代替身份判断
+    expect(makeSpec('agy', 'delegate').launch.taskDirective).toBe(true);
+    expect(makeSpec('codex', 'delegate').launch.inlineImages).toBe(true);
+    expect(makeSpec('codex', 'chat').launch.inlineImages).toBeUndefined();
+    expect(makeSpec('codex', 'delegate').launch.fastCancel).toBe(true);
+    expect(makeSpec('pi', 'delegate').launch.fastCancel).toBe(true);
+    expect(makeSpec('codex', 'delegate').policy.approveLegacyPatch).toBe(true);
+    expect(makeSpec('kirocli', 'chat').launch.promptSkills).toBe(false);
+    expect(makeSpec('kirocli', 'delegate').launch.promptSkills).toBe(true);
+    expect(makeSpec('claude', 'delegate').policy.lockCoreTools).toBe(false);
+    expect(makeSpec('claude', 'chat').policy.lockCoreTools).toBe(true);
+    expect(makeSpec('claude', 'delegate').policy.hostReadOnlyGuard).toBe(false);
+    expect(makeSpec('codex', 'delegate').policy.hostReadOnlyGuard).toBe(true);
+    expect(makeSpec('codebuddy', 'chat').policy.sandboxResources).toBe(false);
+    expect(makeSpec('dsh', 'chat').policy.sandboxResources).toBe(false);
+    expect(makeSpec('codex', 'chat').policy.sandboxResources).toBe(true);
+    expect(makeSpec('codebuddy', 'delegate').policy.sandboxResources).toBe(true);
+    for (const engine of ENGINES) {
+      expect(makeSpec(engine, 'chat').policy.hostReminders).toBe(true);
+      expect(makeSpec(engine, 'delegate').policy.hostReminders).toBe(false);
+      expect(makeSpec(engine, 'delegate').policy.hostTools).toBe(false);
+      expect(makeSpec(engine, 'chat').policy.hostTools).toBe(true);
+      expect(makeSpec(engine, 'delegate').launch.defaultAccount).toBe('delegate');
+      expect(makeSpec(engine, 'chat').launch.defaultAccount).toBe('main');
+      expect(makeSpec(engine, 'delegate').launch.tuning).toBeDefined();
+      expect(makeSpec(engine, 'delegate', { ephemeral: true }).launch.tuning).toBeUndefined();
+      expect(makeSpec(engine, 'chat').launch.tuning).toBeUndefined();
     }
   });
 

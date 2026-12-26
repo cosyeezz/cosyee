@@ -37,6 +37,18 @@ export interface SessionSpec {
     interactive: boolean;
     /** 会话启动时允许自动发现哪些外部资源 */
     discovery: SessionDiscoveryPolicy;
+    /** 是否在用户消息前注入宿主提醒 */
+    hostReminders: boolean;
+    /** 锁定工具是否不受停用影响 */
+    lockCoreTools: boolean;
+    /** 默认是否带宿主自带工具 */
+    hostTools: boolean;
+    /** 只读时宿主是否拦编辑类工具（Claude 委派为 false） */
+    hostReadOnlyGuard: boolean;
+    /** 是否支持在虚拟机里解析资源 */
+    sandboxResources: boolean;
+    /** 旧版补丁和命令审批是否直接同意 */
+    approveLegacyPatch?: boolean;
   };
   launch: {
     settingSources?: string[];
@@ -45,8 +57,20 @@ export interface SessionSpec {
     retryReopen?: boolean;
     textOnly?: boolean;
     modelCheck: 'strict' | 'alias' | 'skip';
-    bootNativeTools?: 'main' | 'full' | 'none';
+    /** 启动时用哪一组自带工具（清单在适配器里） */
+    nativeToolSet?: 'main' | 'task' | 'none';
+    /** 系统提示前加“直接执行任务”指令 */
+    taskDirective?: boolean;
+    /** 本地图片转成内容再传，不传路径 */
+    inlineImages?: boolean;
+    /** 取消时走急停宽限 */
+    fastCancel?: boolean;
+    /** 系统提示里是否列技能 */
+    promptSkills: boolean;
+    /** 没指定账号时按哪一份默认选 */
+    defaultAccount: 'main' | 'delegate';
     restartOnNewTools?: boolean;
+    /** 仅在适用时（委派且非临时）填充；适配器、资源层只看有没有 */
     tuning?: DelegateTuningPolicy;
     /** 进程池隔离：不同用途不共用常驻进程 */
     pool: 'main' | 'task' | 'text';
@@ -72,13 +96,25 @@ export interface EngineModeProfile {
   interactive: boolean;
   nativeAgents: boolean;
   discovery: SessionDiscoveryPolicy;
+  hostReminders: boolean;
+  lockCoreTools: boolean;
+  hostTools: boolean;
+  hostReadOnlyGuard: boolean;
+  sandboxResources: boolean;
+  approveLegacyPatch?: boolean;
   settingSources?: readonly string[];
   skipPermissions?: boolean;
   idleTimeoutMs?: number;
   retryReopen?: boolean;
   textOnly?: boolean;
   modelCheck: SessionSpec['launch']['modelCheck'];
-  bootNativeTools?: SessionSpec['launch']['bootNativeTools'];
+  nativeToolSet?: SessionSpec['launch']['nativeToolSet'];
+  taskDirective?: boolean;
+  inlineImages?: boolean;
+  fastCancel?: boolean;
+  promptSkills: boolean;
+  defaultAccount: SessionSpec['launch']['defaultAccount'];
+  allowTuning?: boolean;
   restartOnNewTools?: boolean;
   pool: SessionSpec['launch']['pool'];
   source: SessionSpec['origin']['source'];
@@ -93,8 +129,15 @@ const BASE_MODE_PROFILES: Record<SessionKind, EngineModeProfile> = {
     interactive: true,
     nativeAgents: true,
     discovery: { externalMcp: true, accountConfig: true, skills: true },
+    hostReminders: true,
+    lockCoreTools: true,
+    hostTools: true,
+    hostReadOnlyGuard: true,
+    sandboxResources: false,
     textOnly: false,
     modelCheck: 'strict',
+    promptSkills: true,
+    defaultAccount: 'main',
     restartOnNewTools: false,
     pool: 'main',
     source: 'user',
@@ -107,8 +150,16 @@ const BASE_MODE_PROFILES: Record<SessionKind, EngineModeProfile> = {
     interactive: false,
     nativeAgents: false,
     discovery: { externalMcp: true, accountConfig: false, skills: false },
+    hostReminders: false,
+    lockCoreTools: true,
+    hostTools: false,
+    hostReadOnlyGuard: true,
+    sandboxResources: false,
     textOnly: false,
     modelCheck: 'strict',
+    promptSkills: true,
+    defaultAccount: 'delegate',
+    allowTuning: true,
     restartOnNewTools: false,
     pool: 'task',
     source: 'peer',
@@ -121,8 +172,15 @@ const BASE_MODE_PROFILES: Record<SessionKind, EngineModeProfile> = {
     interactive: false,
     nativeAgents: false,
     discovery: { externalMcp: false, accountConfig: false, skills: false },
+    hostReminders: false,
+    lockCoreTools: true,
+    hostTools: true,
+    hostReadOnlyGuard: true,
+    sandboxResources: false,
     textOnly: false,
     modelCheck: 'strict',
+    promptSkills: true,
+    defaultAccount: 'main',
     restartOnNewTools: false,
     pool: 'main',
     source: 'host',
@@ -135,8 +193,15 @@ const BASE_MODE_PROFILES: Record<SessionKind, EngineModeProfile> = {
     interactive: false,
     nativeAgents: false,
     discovery: { externalMcp: false, accountConfig: false, skills: false },
+    hostReminders: false,
+    lockCoreTools: true,
+    hostTools: true,
+    hostReadOnlyGuard: true,
+    sandboxResources: false,
     textOnly: true,
     modelCheck: 'strict',
+    promptSkills: true,
+    defaultAccount: 'main',
     restartOnNewTools: false,
     pool: 'text',
     source: 'host',
@@ -171,64 +236,79 @@ function makeProfile(overrides: Partial<Record<SessionKind, Partial<EngineModePr
  */
 export const ENGINE_SPEC_PROFILES: Record<EngineType, Record<SessionKind, EngineModeProfile>> = {
   claude: makeProfile({
-    chat: { identityMode: 'none' },
+    chat: { identityMode: 'none', sandboxResources: true },
     delegate: {
       discovery: { externalMcp: false, accountConfig: false, skills: false },
+      lockCoreTools: false,
+      hostReadOnlyGuard: false,
+      sandboxResources: true,
       settingSources: ['project', 'local'],
       modelCheck: 'skip',
       identityMode: 'none',
     },
     automation: {
       accounting: 'main',
+      sandboxResources: true,
       identityMode: 'none',
     },
     oneshot: {
       settingSources: ['local'],
       modelCheck: 'alias',
+      sandboxResources: true,
       identityMode: 'none',
     },
   }),
   codex: makeProfile({
-    chat: { identityMode: 'session' },
-    delegate: { identityMode: 'delegate', restartOnNewTools: true },
-    automation: { identityMode: 'automation', restartOnNewTools: true },
-    oneshot: { identityMode: 'session' },
-  }),
-  agy: makeProfile({
-    chat: { identityMode: 'session' },
+    chat: { identityMode: 'session', sandboxResources: true },
     delegate: {
       identityMode: 'delegate',
+      sandboxResources: true,
+      restartOnNewTools: true,
+      inlineImages: true,
+      fastCancel: true,
+      approveLegacyPatch: true,
+    },
+    automation: { identityMode: 'automation', sandboxResources: true, restartOnNewTools: true },
+    oneshot: { identityMode: 'session', sandboxResources: true },
+  }),
+  agy: makeProfile({
+    chat: { identityMode: 'session', sandboxResources: true, nativeToolSet: 'main' },
+    delegate: {
+      identityMode: 'delegate',
+      sandboxResources: true,
       skipPermissions: true,
       idleTimeoutMs: 300_000,
       retryReopen: true,
       restartOnNewTools: true,
+      nativeToolSet: 'task',
+      taskDirective: true,
     },
-    automation: { identityMode: 'automation', restartOnNewTools: true },
-    oneshot: { identityMode: 'session' },
+    automation: { identityMode: 'automation', sandboxResources: true, restartOnNewTools: true, nativeToolSet: 'main' },
+    oneshot: { identityMode: 'session', sandboxResources: true, nativeToolSet: 'none' },
   }),
   pi: makeProfile({
-    chat: { identityMode: 'session', bootNativeTools: 'main' },
-    delegate: { identityMode: 'delegate', bootNativeTools: 'full' },
-    automation: { identityMode: 'automation', bootNativeTools: 'main' },
-    oneshot: { identityMode: 'session', bootNativeTools: 'none' },
+    chat: { identityMode: 'session', sandboxResources: true, nativeToolSet: 'main' },
+    delegate: { identityMode: 'delegate', sandboxResources: true, nativeToolSet: 'task', fastCancel: true },
+    automation: { identityMode: 'automation', sandboxResources: true, nativeToolSet: 'main' },
+    oneshot: { identityMode: 'session', sandboxResources: true, nativeToolSet: 'none' },
   }),
   codebuddy: makeProfile({
-    chat: { identityMode: 'none' },
-    delegate: { identityMode: 'delegate' },
-    automation: { identityMode: 'automation' },
-    oneshot: { identityMode: 'none' },
+    chat: { identityMode: 'none', sandboxResources: false },
+    delegate: { identityMode: 'delegate', sandboxResources: true },
+    automation: { identityMode: 'automation', sandboxResources: true },
+    oneshot: { identityMode: 'none', sandboxResources: true },
   }),
   dsh: makeProfile({
-    chat: { identityMode: 'none' },
-    delegate: { identityMode: 'delegate' },
-    automation: { identityMode: 'automation' },
-    oneshot: { identityMode: 'none' },
+    chat: { identityMode: 'none', sandboxResources: false },
+    delegate: { identityMode: 'delegate', sandboxResources: true },
+    automation: { identityMode: 'automation', sandboxResources: true },
+    oneshot: { identityMode: 'none', sandboxResources: true },
   }),
   kirocli: makeProfile({
-    chat: { identityMode: 'none' },
-    delegate: { identityMode: 'delegate' },
-    automation: { identityMode: 'automation' },
-    oneshot: { identityMode: 'none' },
+    chat: { identityMode: 'none', sandboxResources: true, promptSkills: false },
+    delegate: { identityMode: 'delegate', sandboxResources: true },
+    automation: { identityMode: 'automation', sandboxResources: true },
+    oneshot: { identityMode: 'none', sandboxResources: true },
   }),
 };
 
@@ -312,6 +392,15 @@ export function buildSessionSpec(input: SessionSpecInput): SessionSpec {
   const modelCheck = profile.textOnly && !textOnly ? 'strict' : profile.modelCheck;
   const identity = computeSessionIdentity(profile.identityMode, input.sessionId, input.parent);
 
+  const tuning: DelegateTuningPolicy | undefined = profile.allowTuning && persistence !== 'ephemeral'
+    ? (input.tuning
+      ? {
+          ...(input.tuning.deny?.length ? { deny: [...input.tuning.deny] } : {}),
+          ...(input.tuning.allow?.length ? { allow: [...input.tuning.allow] } : {}),
+        }
+      : {})
+    : undefined;
+
   return {
     ...(input.sessionId !== undefined ? { sessionId: input.sessionId } : {}),
     cwd: input.cwd,
@@ -326,6 +415,12 @@ export function buildSessionSpec(input: SessionSpecInput): SessionSpec {
       ...(input.extraTools !== undefined ? { extraTools: input.extraTools } : {}),
       interactive,
       discovery: { ...profile.discovery },
+      hostReminders: profile.hostReminders,
+      lockCoreTools: profile.lockCoreTools,
+      hostTools: profile.hostTools,
+      hostReadOnlyGuard: profile.hostReadOnlyGuard,
+      sandboxResources: profile.sandboxResources,
+      ...(profile.approveLegacyPatch ? { approveLegacyPatch: true } : {}),
     },
     launch: {
       ...(settingSources !== undefined ? { settingSources } : {}),
@@ -334,9 +429,14 @@ export function buildSessionSpec(input: SessionSpecInput): SessionSpec {
       ...(profile.retryReopen ? { retryReopen: true } : {}),
       ...(textOnly ? { textOnly: true } : {}),
       modelCheck,
-      ...(profile.bootNativeTools !== undefined ? { bootNativeTools: profile.bootNativeTools } : {}),
+      ...(profile.nativeToolSet !== undefined ? { nativeToolSet: profile.nativeToolSet } : {}),
+      ...(profile.taskDirective ? { taskDirective: true } : {}),
+      ...(profile.inlineImages ? { inlineImages: true } : {}),
+      ...(profile.fastCancel ? { fastCancel: true } : {}),
+      promptSkills: profile.promptSkills,
+      defaultAccount: profile.defaultAccount,
       ...(profile.restartOnNewTools ? { restartOnNewTools: true } : {}),
-      ...(input.tuning !== undefined ? { tuning: input.tuning } : {}),
+      ...(tuning !== undefined ? { tuning } : {}),
       pool: profile.pool,
     },
     origin: {

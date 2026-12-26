@@ -238,7 +238,7 @@ export class LocalEngine implements Engine {
       this.check();
       if (!o?.cwd?.trim() || o.sessionId === '') throw fault('INVALID_ARGUMENT', '缺少工作目录或会话 ID');
       const initialSpec = this.specFor(o);
-      const account = await this.account(o.account, { cwd: o.cwd, preferDelegate: initialSpec.launch.pool === 'task' });
+      const account = await this.account(o.account, { cwd: o.cwd, preferDelegate: initialSpec.launch.defaultAccount === 'delegate' });
       return withAccount(this.registry.gate, account, '登记会话', async () => {
         const { driver, account: site, paths } = await this.launch(account, () => this.registry.placement.driver(account));
         const probe = await driver.probe();

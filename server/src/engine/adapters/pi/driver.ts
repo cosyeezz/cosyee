@@ -153,8 +153,8 @@ export class PiSession extends Session {
     }
     const exclude = Object.keys(native).filter(n => !this.permitted(n));
     if (exclude.length) args.push('--exclude-tools', exclude.join(','));
-    const bootNative = this.sessionSpec.launch.bootNativeTools ?? 'main';
-    const active = (bootNative === 'full' ? ['read', 'grep', 'find', 'ls', 'bash', 'edit', 'write', 'powershell'] :
+    const bootNative = this.sessionSpec.launch.nativeToolSet ?? 'main';
+    const active = (bootNative === 'task' ? ['read', 'grep', 'find', 'ls', 'bash', 'edit', 'write', 'powershell'] :
       bootNative === 'none' ? [] : ['read', 'bash', 'edit', 'write']).filter(n => this.permitted(n));
     if (s.resources.tools.only) for (const n of s.resources.tools.only) {
       if (Object.hasOwn(native, n) && this.permitted(n) && !active.includes(n)) active.push(n);
@@ -478,7 +478,7 @@ export class PiSession extends Session {
     this.stopReason = 'stop';
     const compact = /^\/compact(?:\s+([\s\S]*))?$/.exec(params.message.trim());
     let reminders: string[] = [];
-    if (!compact && this.sessionSpec.persistence === 'durable' && this.sessionSpec.visibility === 'sidebar') {
+    if (!compact && this.sessionSpec.persistence === 'durable' && this.sessionSpec.policy.hostReminders) {
       reminders = await this.reminders();
       if (reminders.length) params.message = [...reminders, params.message].join('\n\n');
       try {
@@ -522,7 +522,7 @@ export class PiSession extends Session {
     this.interrupted = true;
     this.bridge.cancel();
     this.watch(10_000, () => this.crash(fault('TIMEOUT', '中断 Pi 超时').error));
-    const closing = this.sessionSpec.launch.pool === 'task' && piCancelClose.getStore() === this.spec.sessionId;
+    const closing = Boolean(this.sessionSpec.launch.fastCancel) && piCancelClose.getStore() === this.spec.sessionId;
     try {
       await this.rpc.request('abort', {}, closing ? 500 : 5000);
     } catch (e) {

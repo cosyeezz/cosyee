@@ -1,7 +1,7 @@
 // 本机宿主：策略来自 Manager，不另建一份可被会话覆盖的全局设置。
 import { createHash } from 'node:crypto';
 import path from 'node:path';
-import { isDelegateBackendId, type ResourcePolicy } from '@cosyee/shared';
+import type { ResourcePolicy } from '@cosyee/shared';
 import { baseClaudeHome, claudeJsonPath, cosyeeHome } from '../../paths.js';
 import { fault, type CosyeeToolSpec, type DriverInventory, type ResourceRequest, type ResourceResolver,
   type ResolvedResources, type SandboxMount } from '../contract.js';
@@ -28,8 +28,7 @@ export function createResourceResolver(bind: (r: ResourceRequest) => LocalResour
   function context(r: ResourceRequest) {
     const spec = resolveResourceSpec(r);
     const discovery = spec.policy.discovery;
-    const worker = spec.visibility !== 'sidebar' && isDelegateBackendId(r.type);
-    if (r.paths && !worker && !(spec.visibility === 'sidebar' && ['codex', 'pi', 'claude', 'agy', 'kirocli'].includes(r.type))) throw fault('UNSUPPORTED', '不支持跨机资源');
+    if (r.paths && !spec.policy.sandboxResources) throw fault('UNSUPPORTED', '不支持跨机资源');
     const local = bind(r);
     const tools = local.policy.tools ?? {};
     const removed = new Set(local.policy.mcp?.remove);
@@ -109,7 +108,7 @@ export function createResourceResolver(bind: (r: ResourceRequest) => LocalResour
       }
       const disabledSkills = Array.from(disabled, name => ({ id: name, name }));
       const systemPrompt = [c.local.prompt(), r.systemPrompt].filter(Boolean).join('\n\n');
-      const rawTuning = c.spec.launch.pool === 'task' && c.spec.persistence !== 'ephemeral' ? c.local.policy.tuning : undefined;
+      const rawTuning = c.spec.launch.tuning ? c.local.policy.tuning : undefined;
       const deny = rawTuning?.deny?.length ? [...rawTuning.deny] : undefined;
       const allow = rawTuning?.allow?.length ? [...rawTuning.allow] : undefined;
       const tuning = deny || allow ? { ...(deny ? { deny } : {}), ...(allow ? { allow } : {}) } : undefined;

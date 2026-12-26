@@ -34,8 +34,8 @@ export function policy(spec: DriverStart) {
   const external = mcp.map(m => toolId(m.name, ''));
   const category = (id: string): ToolCategory => sdk.get(id)?.category ?? builtin.get(id) ??
     builtin.get(id.replace(/^mcp__.+?__/, '')) ?? 'other';
-  // 锁定只防用户误关主会话的核心工具；任务池委派按智能体声明停用。
-  const locked = (id: string) => sessionSpec.launch.pool !== 'task' && isLockedTool(id, 'claude');
+  // 锁定只防用户误关核心工具；按属性决定是否生效。
+  const locked = (id: string) => sessionSpec.policy.lockCoreTools && isLockedTool(id, 'claude');
   const allows = (id: string) => {
     if (typeof id !== 'string') return false;
     if (only && !only.has(id)) return false;

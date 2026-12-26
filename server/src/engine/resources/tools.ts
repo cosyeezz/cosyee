@@ -43,10 +43,10 @@ export function toolAllowed(
     || !policy.disable?.some(n => canonicalCosyeeToolName(n) === 'mcp__cosyee__delegate');
 }
 
-/** 只读任务在宿主侧按 edit 类别拦截工具；Claude 任务池沿用原约定不额外拦截。 */
+/** 只读任务在宿主侧按 edit 类别拦截工具；是否拦截由会话属性决定。 */
 export function blockEditForReadOnly(
   readOnly: boolean | undefined,
-  spec: Pick<SessionSpec, 'account' | 'launch'>,
+  spec: Pick<SessionSpec, 'policy'>,
 ): boolean {
-  return readOnly === true && !(spec.account.type === 'claude' && spec.launch.pool === 'task');
+  return readOnly === true && spec.policy.hostReadOnlyGuard;
 }

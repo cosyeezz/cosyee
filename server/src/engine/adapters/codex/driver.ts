@@ -153,7 +153,7 @@ async function input(spec: DriverStart, messages: DriverMessage[]) {
         for (const match of text.matchAll(/@"([^"]+\.(?:png|jpe?g|gif|webp))"/gi)) {
           items.push({ type: 'localImage', path: path.resolve(spec.cwd, match[1]) });
         }
-      } else if (block.path && sessionSpec.launch.pool !== 'task') {
+      } else if (block.path && !sessionSpec.launch.inlineImages) {
         items.push({ type: 'localImage', path: path.resolve(spec.cwd, block.path) });
       } else {
         const b = await imageBlock(block, spec.cwd);
@@ -208,7 +208,7 @@ export class CodexSession extends Session {
     const resume = spec.native?.id;
     await this.bridge.listen();
     this.lease = await this.pool.acquire(spec.account, spec.cwd, purpose, signal,
-      purpose === 'delegate' ? spec.resources.tuning : undefined);
+      this.sessionSpec.launch.tuning ? spec.resources.tuning : undefined);
     const hooks = await this.hooks(signal);
     checkCancelled(signal);
     const params = {
@@ -361,7 +361,7 @@ export class CodexSession extends Session {
     const textOnly = this.sessionSpec.persistence === 'ephemeral' || Boolean(this.sessionSpec.launch.textOnly);
     const requested = this.spec.effort;
     const effort = requested && (!entry || entry.efforts.includes(requested)) ? requested : entry?.defaultEffort ?? entry?.efforts[0];
-    if (!textOnly && normal.length && this.sessionSpec.visibility === 'sidebar') {
+    if (!textOnly && normal.length && this.sessionSpec.policy.hostReminders) {
       const reminders = await this.reminders();
       if (reminders.length) hidden.unshift({ messageId: 'cosyee-hidden:' + t.turnId, source: 'system',
         content: reminders.map(text => ({ type: 'text', text })) });
@@ -469,7 +469,7 @@ export class CodexSession extends Session {
 
   /** 仅委派会话取消急停：无回合号时等 500ms 宽限期，到期独占结束进程、共享退役并中止本次 turn/start。 */
   cancelDelegate() {
-    if (this.sessionSpec.launch.pool !== 'task' || !this.turn) return;
+    if (!this.sessionSpec.launch.fastCancel || !this.turn) return;
     if (this.turnId) {
       void this.interrupt();
       return;
@@ -555,7 +555,7 @@ export class CodexSession extends Session {
       case SR.fileApproval: return { decision: yes && this.files.has(p.itemId) ? 'accept' : 'decline' };
       case SR.permissionsApproval: return { permissions: yes ? p.permissions ?? {} : {}, scope: 'turn' };
       case SR.legacyExecApproval:
-      case SR.legacyPatchApproval: return { decision: yes && this.sessionSpec.launch.pool === 'task' ? 'approved' : 'denied' };
+      case SR.legacyPatchApproval: return { decision: yes && this.sessionSpec.policy.approveLegacyPatch ? 'approved' : 'denied' };
       case SR.userInput: {
         const questions: Json[] = p.questions ?? [];
         if (!allow || questions.some(q => q.isSecret)) return { answers: {} };

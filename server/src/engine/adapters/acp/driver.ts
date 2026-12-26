@@ -116,7 +116,7 @@ export class AcpSession extends Session {
       await this.bridge.listen();
       this.bridge.shape = (params, signal) => this.shape(params, signal, shaping);
     }
-    const tuning = this.sessionSpec.launch.pool === 'task' && this.sessionSpec.persistence !== 'ephemeral' ? s.resources.tuning : undefined;
+    const tuning = this.sessionSpec.launch.tuning ? s.resources.tuning : undefined;
     if (this.type === 'codebuddy') {
       args = await codeBuddyArgs(this.dir, s.resources.tools, text, shaping ? await resultHook(this.dir, this.bridge.pipe) : undefined, tuning);
       const g = await this.ctx.host.call('accountGeneration', {}, { sessionId: s.sessionId }).catch(() => null);

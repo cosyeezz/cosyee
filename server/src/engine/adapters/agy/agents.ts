@@ -78,8 +78,8 @@ export function agyAgentTools(spec: Pick<DriverStart, 'kind' | 'resources' | 'un
     tuning: spec.resources.tuning,
   });
   let base: string[];
-  if (sessionSpec.launch.pool === 'task') {
-    base = agyDelegateEffectiveTools(sessionSpec.persistence !== 'ephemeral' ? spec.resources.tuning : undefined);
+  if (sessionSpec.launch.nativeToolSet === 'task') {
+    base = agyDelegateEffectiveTools(sessionSpec.launch.tuning ? spec.resources.tuning : undefined);
   } else {
     base = [...AGY_INTERACTIVE_TOOLS];
   }

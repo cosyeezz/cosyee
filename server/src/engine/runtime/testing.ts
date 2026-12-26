@@ -55,7 +55,7 @@ export function createTestResources(o: HostTestOptions = {}): ResourceResolver {
       const resources = {
         tools: toolsPolicy(r), skills: resolved, disabledSkills,
         mcp: [...mcp.values()], cosyeeTools,
-        ...(spec.persistence !== 'ephemeral' && spec.launch.pool === 'task' && p.tuning ? { tuning: structuredClone(p.tuning) } : {}),
+        ...(spec.launch.tuning && p.tuning ? { tuning: structuredClone(p.tuning) } : {}),
       };
       const revision = createHash('sha256').update(JSON.stringify([resources, !!p.readOnly, r.unattended, r.ephemeral])).digest('hex');
       return { systemPrompt: r.systemPrompt ?? '', mounts: [], resources: { ...resources, revision } };

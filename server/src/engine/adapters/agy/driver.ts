@@ -79,7 +79,7 @@ export class AgySession extends Session {
       const args = p.toolCall?.args ?? p.toolInput ?? p.tool_input ?? {};
       switch (p.hookEventName) {
         case 'PreInvocation':
-          if (!this.turn || this.cancelled || this.sessionSpec.visibility !== 'sidebar') return {};
+          if (!this.turn || this.cancelled || !this.sessionSpec.policy.hostReminders) return {};
           return this.reminders().then(queue => ({
             injectSteps: queue.map(systemMessage => ({ systemMessage: { systemMessage } })),
           }));
@@ -120,7 +120,7 @@ export class AgySession extends Session {
   private async allow(name: string, args: Json) {
     const active = () => !this.cancelled && !!this.turn;
     if (!active() || this.sessionSpec.persistence === 'ephemeral' || this.sessionSpec.launch.textOnly) return false;
-    const isTask = this.sessionSpec.launch.pool === 'task';
+    const isTask = this.sessionSpec.launch.nativeToolSet === 'task';
     const allow = this.opts.delegateAllow ?? (isTask ? this.agent?.tools : undefined);
     const verdict = permit(this.bridge, isTask, name, args, allow);
     if (verdict !== PLAN_MCP_DENIED) return verdict;
