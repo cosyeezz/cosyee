@@ -143,17 +143,22 @@ function makeAccounts(opts: Pick<AccountsDeps, 'subagentSpace' | 'codebuddyInfo'
   return { store, accounts, events, proc: () => proc!, env: () => env! };
 }
 
-function addClaudeAccount(
+async function addClaudeAccount(
   a: ReturnType<typeof makeAccounts>,
   uuid: string,
   name: string,
   opts: { label?: string; expiresAt?: number; refreshToken?: string } = {},
 ) {
-  const login = a.accounts.startLogin({ label: opts.label ?? '' });
+  const { loginFacade } = await import('./accounts/managerLoginTestHelper.js');
+  const h = loginFacade('claude', a.accounts, a.store.accountDb);
+  const login = h.start({ label: opts.label ?? '' });
+  await vi.waitFor(() => expect(a.env()).toBeTruthy());
   const dir = a.env().CLAUDE_CONFIG_DIR!;
   writeLoginFiles(dir, uuid, name, { expiresAt: opts.expiresAt, refreshToken: opts.refreshToken });
   a.proc().exit(0);
-  return { id: a.accounts.getLogin(login.loginId).accountId!, dir };
+  const id = (await h.wait(login, 'done')).accountId!;
+  await h.facade.dispose();
+  return { id, dir };
 }
 
 describe('StateStore 迁移与 sanitize（accounts.subagent）', () => {
@@ -369,13 +374,16 @@ describe('双向较新者胜凭据同步（三个时机 + 主空间登录中保�
     expect(isNewerCred(sOld, sNew)).toBe(false);
   });
 
-  it('主代理空间正在重新登录时禁止子→主回写', () => {
+  it('主代理空间正在重新登录时禁止子→主回写', async () => {
     writeLoginFiles(base, 'u-def', 'Main', { expiresAt: 1000, refreshToken: 'r1' });
     const a = makeAccounts({ subagentSpace: { platform: 'linux' } });
     const prepDir = prepareSubagentSpace(DEFAULT_ID, null, { platform: 'linux' });
 
     // 开始给默认账号重新登录
-    const login = a.accounts.startLogin({ accountId: DEFAULT_ID });
+    const { loginFacade } = await import('./accounts/managerLoginTestHelper.js');
+    const h = loginFacade('claude', a.accounts, a.store.accountDb);
+    const login = h.start({ accountId: DEFAULT_ID });
+    await vi.waitFor(() => expect(a.env()).toBeTruthy());
     expect(a.accounts.isLoggingIn(DEFAULT_ID)).toBe(true);
 
     // 此时子空间即便有更新的 token，也不得写回主空间
@@ -384,7 +392,8 @@ describe('双向较新者胜凭据同步（三个时机 + 主空间登录中保�
     expect(readJson(path.join(base, '.credentials.json')).claudeAiOauth.refreshToken).toBe('r1');
 
     // 取消登录后恢复允许回写
-    a.accounts.cancelLogin(login.loginId);
+    await h.facade.cancelLogin(login);
+    await h.facade.dispose();
     expect(a.accounts.syncSubagentBack(DEFAULT_ID)).toBe(true);
     expect(readJson(path.join(base, '.credentials.json')).claudeAiOauth.refreshToken).toBe('r-sub-new');
   });
@@ -407,7 +416,7 @@ describe('账号移除清理与主代理模式隔离', () => {
     fs.writeFileSync(path.join(base, 'settings.json'), '{"keep":true}');
     writeLoginFiles(base, 'u-def', 'Default', { expiresAt: 1000 });
     const a = makeAccounts({ subagentSpace: { platform: 'linux' } });
-    const work = addClaudeAccount(a, 'u-work', 'Work', { label: '工作', expiresAt: 2000 });
+    const work = await addClaudeAccount(a, 'u-work', 'Work', { label: '工作', expiresAt: 2000 });
 
     a.accounts.setSubagentClaude(work.id);
     const prepDir = prepareSubagentSpace(work.id, work.dir, { platform: 'linux' });
@@ -431,7 +440,7 @@ describe('账号移除清理与主代理模式隔离', () => {
   it('setDefaultAccount 切换默认账号不改变子代理账号', async () => {
     writeLoginFiles(base, 'u-def', 'Default', { expiresAt: 1000 });
     const a = makeAccounts({ subagentSpace: { platform: 'linux' } });
-    const work = addClaudeAccount(a, 'u-work', 'Work', { expiresAt: 2000 });
+    const work = await addClaudeAccount(a, 'u-work', 'Work', { expiresAt: 2000 });
 
     a.accounts.setSubagentClaude(work.id);
     expect(a.accounts.subagentClaudeId()).toBe(work.id);

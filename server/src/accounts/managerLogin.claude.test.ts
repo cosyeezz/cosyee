@@ -148,7 +148,7 @@ it.each(['失败', '取消', '超时', '重启'])('Claude 新增%s不留账号�
   await h.wait(flowId, 'waiting');
   expect(hasStagingMarker(h.dir)).toBe(true);
   expect(h.db.snapshot()).toEqual(before);
-  expect(() => h.manager.startLogin({})).toThrow(/已有/);
+  await expect(h.manager.beginClaudeLogin(h.ctx)).rejects.toMatchObject({ code: 'CONFLICT', error: { retryable: true } });
   if (mode === '失败') h.finish(1);
   if (mode === '取消') await h.facade.cancelLogin(flowId);
   if (mode === '重启') {
@@ -224,19 +224,19 @@ it('Claude 虚拟机重登取消和写库失败都恢复原件', async () => {
   }
 });
 
-it('Claude 旧入口对照并阻止新入口', async () => {
+it('Claude 取消后可再登录，执行中阻止并发句柄' , async () => {
   const h = setup();
   const first = h.start();
   await h.wait(first.flowId, 'waiting');
   await h.facade.cancelLogin(first.flowId);
-  const old = h.manager.startLogin({ label: 'note' });
-  expect(old.status).toBe('starting');
+  const next = h.start();
+  await h.wait(next.flowId, 'waiting');
   await expect(h.manager.beginClaudeLogin({ ...h.ctx, signal: new AbortController().signal })).rejects.toMatchObject({ code: 'CONFLICT', error: { retryable: true } });
   h.finish();
   const id = path.basename(h.dir);
-  expect(h.manager.getLogin(old.loginId)).toMatchObject({ status: 'done', accountId: id });
+  expect(await h.wait(next.flowId, 'done')).toBe(id);
   expect(h.db.get({ family: 'claude', id })).toMatchObject({ label: 'note', dir: h.dir });
-  expect(h.onChanged).not.toHaveBeenCalled();
+  expect(h.onChanged).toHaveBeenCalledWith({ notify: 'refresh' });
 });
 
 for (const place of ['host', 'vm'] as const) it.each(['空', '重复', '回滚'])('Claude 从 ' + place + ' 换位置：%s', async mode => {
@@ -262,8 +262,9 @@ for (const place of ['host', 'vm'] as const) it.each(['空', '重复', '回滚']
   h.finish();
   if (mode !== '空') {
     await h.wait(flowId, 'duplicate');
-    const other = h.manager.startLogin({});
-    h.manager.cancelLogin(other.loginId);
+    const other = h.start();
+    await h.wait(other.flowId, 'waiting');
+    await h.facade.cancelLogin(other.flowId);
     if (mode === '回滚') {
       const write = h.db.write.bind(h.db);
       vi.spyOn(h.db, 'write').mockImplementationOnce(changes => write([...changes, { op: 'invalidate', key: { ...key, id: 'missing1' } }]));

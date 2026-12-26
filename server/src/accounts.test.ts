@@ -6,6 +6,7 @@ import path from 'node:path';
 import { PassThrough } from 'node:stream';
 import type { ChildProcess } from 'node:child_process';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { loginFacade } from './accounts/managerLoginTestHelper.js';
 import { Accounts, DEFAULT_ID, findLoginUrl, stripAnsi, type AccountsDeps } from './accounts/index.js';
 import { readApiConfig, writeApiConfig } from './accounts/api-config.js';
 import { accountUseCount, acquireAccountUse, purgeAccount } from './accounts/account-purge.js';
@@ -52,8 +53,11 @@ beforeEach(() => {
   setActiveConfigDir(null);
 });
 
+const logins: ReturnType<typeof loginFacade<'claude'>>[] = [];
+
 afterEach(async () => {
   vi.useRealTimers();
+  for (const h of logins.splice(0)) await h.facade.dispose();
   vi.unstubAllGlobals();
   vi.restoreAllMocks();
   setClaudeApiResolver(null);
@@ -233,7 +237,17 @@ function makeAccounts(opts: { running?: number | Record<string, number>; extraDe
   instances.push(accounts);
   setClaudeApiResolver((id, dir) => accounts.resolveApi(id, dir));
   accounts.init();
-  return { store, sessionStore, accounts, events, proc: () => proc!, env: () => env!, stopMatch: () => stopMatch };
+  const h = loginFacade('claude', accounts, store.accountDb);
+  logins.push(h);
+  const launch = async (accountId?: string, label?: string) => {
+    const previous = proc;
+    const flow = h.start({ method: 'oauth', accountId, label });
+    await vi.waitFor(() => {
+      expect(proc, h.facade.getLogin(flow)?.error ?? '等待启动').not.toBe(previous);
+    }, { interval: 5 });
+    return flow;
+  };
+  return { store, sessionStore, accounts, events, h, launch, proc: () => proc!, env: () => env!, stopMatch: () => stopMatch };
 }
 
 it.each(['fetchCliModels', 'fetchUsage'] as const)('连通性测试取消传到 %s，最后一个等待者离开才停止', async stage => {
@@ -241,7 +255,7 @@ it.each(['fetchCliModels', 'fetchUsage'] as const)('连通性测试取消传到 
     signal?.addEventListener('abort', () => resolve(null), { once: true });
   }));
   const a = makeAccounts({ extraDeps: { [stage]: pending, runTest: async () => ({ ok: true, ms: 1, model: 'm' }) } });
-  const { id } = addAccount(a, 'test-user', 'Test');
+  const { id } = await addAccount(a, 'test-user', 'Test');
   const first = new AbortController(), second = new AbortController();
   const one = a.accounts.testAccount(id, first.signal);
   const two = a.accounts.testAccount(id, second.signal);
@@ -260,7 +274,7 @@ it('最后一个等待者离开、旧诊断还没收尾时，新请求等它结�
   const fetchCliModels = vi.fn((_dir?: string | null, _signal?: AbortSignal) => Promise.resolve(null))
     .mockImplementationOnce(() => new Promise<null>(r => { settle = () => r(null); }));
   const a = makeAccounts({ extraDeps: { fetchCliModels, runTest: async () => ({ ok: true, ms: 1, model: 'm' }) } });
-  const { id } = addAccount(a, 'test-user', 'Test');
+  const { id } = await addAccount(a, 'test-user', 'Test');
   const first = new AbortController(), quit = new AbortController();
   const one = a.accounts.testAccount(id, first.signal).catch(e => e);
   await vi.waitFor(() => expect(fetchCliModels).toHaveBeenCalledOnce());
@@ -280,7 +294,7 @@ it('首个请求断开，复用测试的第二个请求仍取得成功结果', a
   let finish!: () => void;
   const fetchCliModels = vi.fn(() => new Promise<null>(r => { finish = () => r(null); }));
   const a = makeAccounts({ extraDeps: { fetchCliModels, runTest: async () => ({ ok: true, ms: 1, model: 'm' }) } });
-  const { id } = addAccount(a, 'test-user', 'Test');
+  const { id } = await addAccount(a, 'test-user', 'Test');
   const first = new AbortController();
   const one = a.accounts.testAccount(id, first.signal).catch(() => null);
   const two = a.accounts.testAccount(id);
@@ -299,32 +313,33 @@ function seedBuddy(store: StateStore, id = 'buddy001') {
 }
 
 /** 添加一个已登录的账号，返回 id 和目录 */
-function addAccount(a: ReturnType<typeof makeAccounts>, uuid: string, name: string, label = ''): { id: string; dir: string } {
-  const login = a.accounts.startLogin({ label });
+async function addAccount(a: ReturnType<typeof makeAccounts>, uuid: string, name: string, label = '') {
+  const login = await a.launch(undefined, label);
   const dir = a.env().CLAUDE_CONFIG_DIR!;
   loginFiles(dir, uuid, name);
   a.proc().exit(0);
-  return { id: a.accounts.getLogin(login.loginId).accountId!, dir };
+  return { id: (await a.h.wait(login, 'done')).accountId!, dir };
 }
 
 describe('Accounts', () => {
   it('续接只返回进行中的独立登录状态，写入回执按需读取旧列表', async () => {
     const a = makeAccounts();
     const { accounts, store } = a;
-    const snapshot = vi.spyOn(store.accountDb, 'snapshot');
     const list = vi.spyOn(accounts, 'list');
-    expect(accounts.currentLogin()).toBeNull();
-    const login = accounts.startLogin({});
-    expect(accounts.currentLogin()).toEqual(login);
+    const { facade } = a.h;
+    expect(facade.listLogins()).toEqual([]);
+    const login = await a.launch();
+    expect(facade.listLogins()).toMatchObject([{ flowId: login }]);
     a.proc().stdout.write('https://login.test/oauth/authorize?state=mock\n');
-    const waiting = accounts.currentLogin()!;
-    expect(waiting).toMatchObject({ loginId: login.loginId, status: 'waiting', url: 'https://login.test/oauth/authorize?state=mock' });
+    const waiting = await a.h.wait(login, 'waiting');
+    expect(waiting.waiting?.url).toBe('https://login.test/oauth/authorize?state=mock');
     waiting.status = 'done';
-    expect(accounts.currentLogin()?.status).toBe('waiting');
-    accounts.cancelLogin(login.loginId);
-    expect(accounts.currentLogin()).toBeNull();
-    const { id } = addAccount(a, 'test', 'Test');
-    expect(accounts.currentLogin()).toBeNull();
+    expect(facade.getLogin(login)?.status).toBe('waiting');
+    await facade.cancelLogin(login);
+    expect(facade.listLogins()).toEqual([]);
+    const { id } = await addAccount(a, 'test', 'Test');
+    expect(facade.listLogins()).toEqual([]);
+    const snapshot = vi.spyOn(store.accountDb, 'snapshot');
     const receipt = accounts.setSubagentClaude(id);
     accounts.setResetProbe(id, false);
     expect(await accounts.dedupe()).toEqual({ removed: 0, skipped: 0 });
@@ -343,8 +358,8 @@ describe('Accounts', () => {
       now: () => now, runTest, onChanged: () => { throw new Error('private-listener'); },
     } });
     const { accounts, store } = a;
-    const { id, dir } = addAccount(a, 'first', 'First');
-    const other = addAccount(a, 'other', 'Other');
+    const { id, dir } = await addAccount(a, 'first', 'First');
+    const other = await addAccount(a, 'other', 'Other');
     const db = store.accountDb;
     const key = { family: 'claude' as const, id };
     const observation = () => db.get(key)!.observation!;
@@ -402,7 +417,7 @@ describe('Accounts', () => {
     const fetchUsage = vi.fn(async () => null);
     const a = makeAccounts({ extraDeps: { fetchUsage } });
     const { accounts, store } = a;
-    const { id, dir } = addAccount(a, 'probe', 'Probe');
+    const { id, dir } = await addAccount(a, 'probe', 'Probe');
     const file = path.join(dir, 'cosyee-reset-probe.json');
     fs.mkdirSync(file);
     const revision = store.accountDb.revision;
@@ -430,7 +445,7 @@ describe('Accounts', () => {
     const fetchUsage = vi.fn(() => new Promise<null>(resolve => { finish = () => resolve(null); }));
     const runTest = vi.fn(async () => { throw new Error('意外启动'); });
     const a = makeAccounts({ extraDeps: { fetchUsage, runTest } });
-    const { id } = addAccount(a, 'probe', 'Probe');
+    const { id } = await addAccount(a, 'probe', 'Probe');
     a.accounts.setResetProbe(id, true);
     expect(fetchUsage).toHaveBeenCalledTimes(1);
     a.store.setAccountDisabled('claude', id, true);
@@ -450,7 +465,7 @@ describe('Accounts', () => {
     let now = 1000;
     const fetchUsage = vi.fn(async () => null);
     const a = makeAccounts({ extraDeps: { now: () => ++now, fetchUsage } });
-    const { id, dir } = addAccount(a, 'probe', 'Probe');
+    const { id, dir } = await addAccount(a, 'probe', 'Probe');
     const key = { family: 'claude' as const, id };
     const db = a.store.accountDb;
     const file = path.join(dir, 'cosyee-reset-probe.json');
@@ -649,7 +664,7 @@ describe('Accounts', () => {
     const dir = path.join(tmp, 'other');
     writeApiConfig(dir, { baseUrl: 'https://other.test', apiKey: 'other-key', authType: 'apiKey' });
     store.accountDb.write([{ op: 'add', family: 'codex', account: { id: 'other01', dir, label: '', createdAt: 1 } }]);
-    const sub = addAccount(a, 'u-sub', 'Sub');
+    const sub = await addAccount(a, 'u-sub', 'Sub');
     const kiro = accounts.allocateKiroDir();
     writeApiConfig(kiro.dir, {
       baseUrl: 'http://127.0.0.1:3010/path', apiKey: 'internal-key', authType: 'apiKey',
@@ -698,7 +713,7 @@ describe('Accounts', () => {
     loginFiles(base, 'local', 'Local');
     const a = makeAccounts();
     const { accounts, store } = a;
-    const { id, dir } = addAccount(a, 'stored', 'Stored');
+    const { id, dir } = await addAccount(a, 'stored', 'Stored');
     const bound = await accounts.saveApi({ baseUrl: 'https://bound.test', apiKey: 'mock-bound' });
     expect(store.accountDb.get({ family: 'claude', id })?.api).toBeUndefined();
     a.sessionStore.bind('session', { engine: 'claude', accountId: id });
@@ -765,7 +780,7 @@ describe('Accounts', () => {
     let now = 1_000;
     const a = makeAccounts({ extraDeps: { now: () => ++now } });
     const { accounts, store } = a;
-    const { id, dir } = addAccount(a, 'u-one', 'One');
+    const { id, dir } = await addAccount(a, 'u-one', 'One');
     const key = { family: 'claude' as const, id };
     const row = () => store.accountDb.get(key)!;
     const generation = row().generation;
@@ -792,13 +807,13 @@ describe('Accounts', () => {
     expect(store.accountDb.revision).toBe(revision);
     const signal = new AbortController().signal;
     const prior = accounts.observeStatus(id, generation, signal);
-    const job = accounts.startLogin({ accountId: id });
+    const job = await a.launch(id);
     expect(accounts.isLoggingIn(id)).toBe(true);
     expect(await accounts.observeStatus(id, generation, signal)).toBe(false);
     await expect(accounts.remove(id, { force: true })).rejects.toMatchObject({ status: 409 });
-    loginFiles(dir, 'u-two', 'Two');
+    loginFiles(dir, 'u-one', 'Two');
     a.proc().exit(0);
-    expect(accounts.getLogin(job.loginId).status).toBe('done');
+    expect((await a.h.wait(job, 'done')).accountId).toBe(id);
     expect(accounts.isLoggingIn(id)).toBe(false);
     expect(await prior).toBe(false);
     expect(row()).toMatchObject({ generation: generation + 1, observation: { name: 'Two' } });
@@ -814,7 +829,7 @@ describe('Accounts', () => {
     const fetchUsage = vi.fn(async () => null);
     const a = makeAccounts({ extraDeps: { now: () => ++at, fetchUsage } });
     const { accounts, store } = a;
-    const { id, dir } = addAccount(a, 'before-conflict', 'Stored');
+    const { id, dir } = await addAccount(a, 'before-conflict', 'Stored');
     const db = store.accountDb;
     const key = { family: 'claude' as const, id };
     const row = () => db.get(key)!;
@@ -892,7 +907,7 @@ describe('Accounts', () => {
   it('订阅采集遇到 API 文件检查失败、链接、目录和读取异常时保留观测，不读订阅凭据', async () => {
     let at = 1000;
     const a = makeAccounts({ extraDeps: { now: () => ++at } });
-    const { id, dir } = addAccount(a, 'unconfirmed', 'Stored');
+    const { id, dir } = await addAccount(a, 'unconfirmed', 'Stored');
     const file = path.join(dir, 'cosyee-api.json');
     const db = a.store.accountDb;
     const row = () => db.get({ family: 'claude', id })!;
@@ -927,7 +942,7 @@ describe('Accounts', () => {
     loginFiles(base, 'local', 'Local');
     const a = makeAccounts({ extraDeps: { now: () => ++at } });
     const { accounts, store } = a;
-    const { id, dir } = addAccount(a, 'delayed', 'Stored');
+    const { id, dir } = await addAccount(a, 'delayed', 'Stored');
     const api = await accounts.saveApi({ baseUrl: '', apiKey: 'mock-bound' });
     const db = store.accountDb;
     const row = (target: string) => db.get({ family: 'claude', id: target })!;
@@ -968,7 +983,7 @@ describe('Accounts', () => {
     let blocked: string | undefined;
     const runTest = vi.fn(async () => ({ ok: true, model: 'claude-haiku-4-5', ms: 10, reply: 'ok' }));
     const a = makeAccounts({ extraDeps: { runTest, hostBlocked: () => blocked } });
-    const { id } = addAccount(a, 'gate-1', 'Gate');
+    const { id } = await addAccount(a, 'gate-1', 'Gate');
     const api = await a.accounts.saveApi({ baseUrl: 'https://proxy.test', apiKey: 'mock-key' });
     const request = vi.fn(async () => Response.json({ data: [{ id: 'm1' }] }));
     vi.stubGlobal('fetch', request);
@@ -980,11 +995,11 @@ describe('Accounts', () => {
     expect(() => a.accounts.runResetProbe(id)).toThrow(blocked);
     expect(() => a.accounts.setResetProbe(id, true)).toThrow(blocked);
     a.accounts.setResetProbe(id, false);
-    expect(() => a.accounts.startLogin({ accountId: id })).toThrow(blocked);
+    expect((await a.h.wait(a.h.start({ accountId: id }), 'failed')).error).toBe(blocked);
     expect(a.proc()).toBe(login);
     expect(runTest).not.toHaveBeenCalled();
     expect(request).not.toHaveBeenCalled();
-    addAccount(a, 'gate-2', 'Other');
+    await addAccount(a, 'gate-2', 'Other');
     expect(await a.accounts.modelList({ baseUrl: 'https://proxy.test', apiKey: 'mock-key' })).toMatchObject({ models: ['m1'] });
     blocked = undefined;
     expect((await a.accounts.testAccount(id)).ok).toBe(true);
@@ -999,7 +1014,7 @@ describe('Accounts', () => {
       fetchCliModels: async () => null, fetchUsage: async () => null,
       runTest: async () => ({ ok: true, model: 'claude-haiku-4-5', ms: 10, reply: 'private-reply' }),
     } });
-    const { id, dir } = addAccount(a, 'verified', 'Verified');
+    const { id, dir } = await addAccount(a, 'verified', 'Verified');
     const row = () => a.store.accountDb.get({ family: 'claude', id })!;
     expect((await a.accounts.testAccount(id)).ok).toBe(true);
     fs.rmSync(path.join(dir, '.credentials.json'));
@@ -1008,42 +1023,43 @@ describe('Accounts', () => {
     expect(JSON.stringify(row())).not.toContain('private-reply');
   });
 
-  it('重登途中停用时恢复旧凭据，不能把迟到登录提交给新代次', () => {
+  it('重登途中停用时恢复旧凭据，不能把迟到登录提交给新代次', async () => {
     const a = makeAccounts();
-    const { id, dir } = addAccount(a, 'original', 'Original');
-    const job = a.accounts.startLogin({ accountId: id });
+    const { id, dir } = await addAccount(a, 'original', 'Original');
+    const job = await a.launch(id);
     loginFiles(dir, 'replacement', 'Replacement');
     a.store.setAccountDisabled('claude', id, true);
     const revision = a.store.accountDb.revision;
     a.proc().exit(0);
-    expect(a.accounts.getLogin(job.loginId).status).toBe('failed');
+    await a.h.wait(job, 'failed');
     expect(a.store.accountDb.revision).toBe(revision);
     expect(readJson(path.join(dir, '.claude.json')).oauthAccount.displayName).toBe('Original');
   });
 
   it.each(['非零退出', '子进程错误', '取消', '超时', '关闭', '未登录', '登记失败', '写入截断'])(
-    '重登部分写入后%s，恢复原登录并保留并发配置', reason => {
+    '重登部分写入后%s，恢复原登录并保留并发配置', async reason => {
       if (reason === '超时') vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
       const a = makeAccounts();
-      const { id, dir } = addAccount(a, 'before', 'Before');
+      const { id, dir } = await addAccount(a, 'before', 'Before');
       const key = { family: 'claude' as const, id };
       const db = a.store.accountDb;
       const before = db.get(key);
       const cred = path.join(dir, '.credentials.json');
       const meta = path.join(dir, '.claude.json');
-      const job = a.accounts.startLogin({ accountId: id });
+      const job = await a.launch(id);
       writeJson(cred, { keep: 2, ...(reason === '未登录' ? {} : { claudeAiOauth: { accessToken: 'replacement' } }) });
-      writeJson(meta, { keep: 3, oauthAccount: { accountUuid: 'replacement' } });
+      writeJson(meta, { keep: 3, oauthAccount: { accountUuid: reason === '登记失败' ? 'before' : 'replacement' } });
       if (reason === '写入截断') fs.writeFileSync(cred, '{');
       if (reason === '登记失败') vi.spyOn(db, 'write').mockImplementationOnce(() => { throw new Error('private-error'); });
       if (reason === '关闭') a.accounts.dispose();
-      else if (reason === '取消') a.accounts.cancelLogin(job.loginId);
+      else if (reason === '取消') await a.h.facade.cancelLogin(job);
       else if (reason === '超时') vi.advanceTimersByTime(600_001);
       else if (reason === '子进程错误') a.proc().emit('error', new Error('private-error'));
       else a.proc().exit(reason === '非零退出' ? 1 : 0);
-      const result = a.accounts.getLogin(job.loginId);
+      const result = await a.h.wait(job, 'failed');
       expect(result.status).toBe('failed');
       expect(result.error).not.toMatch(/private-error|replacement/);
+      if (reason === '登记失败') expect(result.error).toBe('账号登记失败');
       expect(readJson(cred).claudeAiOauth.accessToken).toBe('a');
       if (reason !== '写入截断') expect(readJson(cred).keep).toBe(2);
       expect(readJson(meta)).toMatchObject({ keep: 3, oauthAccount: { displayName: 'Before' } });
@@ -1052,43 +1068,43 @@ describe('Accounts', () => {
     },
   );
 
-  it('备份无法读取时不启动，恢复失败明确脱敏且独立恢复另一份文件', () => {
+  it('备份无法读取时不启动，恢复失败明确脱敏且独立恢复另一份文件', async () => {
     const a = makeAccounts();
-    const { id, dir } = addAccount(a, 'first', 'First');
+    const { id, dir } = await addAccount(a, 'first', 'First');
     const first = a.proc();
     const meta = path.join(dir, '.claude.json');
     const cred = path.join(dir, '.credentials.json');
     fs.writeFileSync(meta, '{');
-    expect(() => a.accounts.startLogin({ accountId: id })).toThrow('无法备份原登录状态');
+    expect((await a.h.wait(a.h.start({ accountId: id }), 'failed')).error).toBe('无法备份原登录状态');
     expect(a.proc()).toBe(first);
     loginFiles(dir, 'first', 'First');
-    const job = a.accounts.startLogin({ accountId: id });
+    const job = await a.launch(id);
     fs.rmSync(cred);
     fs.mkdirSync(cred);
     writeJson(meta, { oauthAccount: { accountUuid: 'replacement' } });
     a.proc().exit(1);
-    expect(a.accounts.getLogin(job.loginId).error).toBe('登录失败，恢复原登录状态失败');
+    expect((await a.h.wait(job, 'failed')).error).toBe('登录失败，恢复原登录状态失败');
     expect(readJson(meta).oauthAccount.displayName).toBe('First');
   });
 
   it('关闭后数据库先释放，进程随后关闭仍恢复登录并释放跨经理占用', async () => {
     const a = makeAccounts();
-    const { id, dir } = addAccount(a, 'old', 'Old');
+    const { id, dir } = await addAccount(a, 'old', 'Old');
     const b = makeAccounts();
-    const job = a.accounts.startLogin({ accountId: id });
+    const job = await a.launch(id);
     a.proc().kill = () => true;
     a.accounts.dispose();
     await a.store.idle();
     a.store.closeAccounts();
     loginFiles(dir, 'late', 'Late');
     a.proc().exit(0);
-    expect(a.accounts.getLogin(job.loginId).status).toBe('failed');
+    await a.h.wait(job, 'failed');
     expect(readJson(path.join(dir, '.claude.json')).oauthAccount.displayName).toBe('Old');
     expect(b.accounts.isLoggingIn(id)).toBe(false);
     expect(accountUseCount(b.store.accountDb, { family: 'claude', id })).toBe(0);
   });
 
-  it('启动抛错和模拟钥匙串失败都不覆盖旧登录，钥匙串非登录字段保留', () => {
+  it('启动抛错和模拟钥匙串失败都不覆盖旧登录，钥匙串非登录字段保留', async () => {
     loginFiles(base, 'old', 'Old');
     let data = JSON.stringify({ claudeAiOauth: { accessToken: 'original' }, other: 1 });
     const read = vi.fn(() => data);
@@ -1097,15 +1113,15 @@ describe('Accounts', () => {
       loginFiles(base, 'new', 'New');
       throw new Error('private-error');
     });
-    const { accounts, store } = makeAccounts({ extraDeps: {
+    const { h, store } = makeAccounts({ extraDeps: {
       spawnLogin, subagentSpace: { platform: 'darwin', keychain: { read, write: (_service, value) => { data = value; } } },
     } });
     expect(read).not.toHaveBeenCalled();
-    expect(() => accounts.startLogin({ accountId: DEFAULT_ID })).toThrow(/^无法启动 Claude 登录$/);
+    expect((await h.wait(h.start({ accountId: DEFAULT_ID }), 'failed')).error).toBe('无法启动 Claude 登录');
     expect(JSON.parse(data)).toEqual({ claudeAiOauth: { accessToken: 'original' }, other: 2 });
     expect(readJson(path.join(base, '.claude.json')).oauthAccount.displayName).toBe('Old');
     read.mockImplementationOnce(() => { throw new Error('private-error'); });
-    expect(() => accounts.startLogin({ accountId: DEFAULT_ID })).toThrow(/^无法备份原登录状态$/);
+    expect((await h.wait(h.start({ accountId: DEFAULT_ID }), 'failed')).error).toBe('无法备份原登录状态');
     expect(spawnLogin).toHaveBeenCalledTimes(1);
     expect(accountUseCount(store.accountDb, { family: 'claude', id: DEFAULT_ID })).toBe(0);
   });
@@ -1115,10 +1131,8 @@ describe('Accounts', () => {
     let processId: string | undefined;
     const processes = (id?: string | null) => Number(!!id && id === processId);
     const a = makeAccounts({ running, extraDeps: { processes } });
-    const { loginFacade } = await import('./accounts/managerLoginTestHelper.js');
-    const h = loginFacade('claude', a.accounts, a.store.accountDb);
-    const flow = h.start({ method: 'oauth' });
-    await vi.waitFor(() => expect(a.proc()).toBeTruthy());
+    const { h } = a;
+    const flow = await a.launch();
     const dir = a.env().CLAUDE_CONFIG_DIR!;
     const id = path.basename(dir);
     if (mode === '历史绑定') a.store.state.accounts.sessions.history = id;
@@ -1154,51 +1168,56 @@ describe('Accounts', () => {
     }
   });
 
-  it('原登录字段和文件缺失时，撤销新字段并保留新增非登录设置', () => {
+  it('原登录字段和文件缺失时，撤销新字段并保留新增非登录设置', async () => {
     const a = makeAccounts();
-    const { id, dir } = addAccount(a, 'first', 'First');
+    const { id, dir } = await addAccount(a, 'first', 'First');
     const meta = path.join(dir, '.claude.json');
     const cred = path.join(dir, '.credentials.json');
     fs.rmSync(cred);
     writeJson(meta, { setting: 1 });
-    const job = a.accounts.startLogin({ accountId: id });
+    const job = await a.launch(id);
     loginFiles(dir, 'other', 'Other');
     writeJson(meta, { ...readJson(meta), setting: 2 });
-    a.accounts.cancelLogin(job.loginId);
+    await a.h.facade.cancelLogin(job);
     expect(fs.existsSync(cred)).toBe(false);
     expect(readJson(meta)).toEqual({ setting: 2 });
   });
 
   it.each(['已取消', '登录超时'])('%s 立即停止续接，延迟关闭期间仍独占并恢复原登录', async reason => {
     const a = makeAccounts();
-    const { id, dir } = addAccount(a, 'original', 'Original');
+    const { id, dir } = await addAccount(a, 'original', 'Original');
     const key = { family: 'claude' as const, id };
     const db = a.store.accountDb;
     const before = db.get(key);
     if (reason === '登录超时') vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
-    const { loginId } = a.accounts.startLogin({ accountId: id });
+    const flow = await a.launch(id);
     const p = a.proc();
     p.kill = () => true;
     p.stdout.write('https://login.test/oauth/authorize?state=waiting\n');
-    expect(a.accounts.currentLogin()?.status).toBe('waiting');
-    if (reason === '已取消') a.accounts.cancelLogin(loginId);
-    else vi.advanceTimersByTime(600_001);
-    const failed = { status: 'failed', error: reason, url: null, accountId: id, loginId };
-    expect(a.accounts.getLogin(loginId)).toEqual(failed);
-    expect(a.accounts.currentLogin()).toBeNull();
-    expect(() => a.accounts.submitCode(loginId, 'late')).toThrow();
-    expect(() => a.accounts.startLogin({})).toThrow();
-    expect(() => a.accounts.startLogin({ accountId: id })).toThrow();
+    await a.h.wait(flow, 'waiting');
+    const cancel = reason === '已取消' ? a.h.facade.cancelLogin(flow) : undefined;
+    if (!cancel) vi.advanceTimersByTime(600_001);
+    const canResume = a.h.facade.getLogin(flow)?.waiting !== undefined;
+    const showsPrompt = a.h.facade.listLogins().some(item => item.flowId === flow && item.hasWaitingPrompt);
+    await expect(a.h.facade.submitLoginCode(flow, 'late')).rejects.toThrow();
+    await expect(a.accounts.beginClaudeLogin({ kind: 'claude', route: { place: 'host' }, mode: 'add', flowId: 'late',
+      accountId: 'late', dir, signal: new AbortController().signal, onWaiting() {} })).rejects.toMatchObject({ code: 'CONFLICT' });
+    expect(() => a.h.start({ accountId: id })).toThrow();
     expect(a.accounts.isLoggingIn(id)).toBe(true);
     expect(accountUseCount(db, key, 'operation')).toBe(1);
     await expect(a.accounts.remove(id, { force: true })).rejects.toMatchObject({ status: 409 });
     p.stderr.write('https://login.test/oauth/authorize?state=late\n');
     p.emit('error', new Error('private-error'));
-    expect(a.accounts.currentLogin()).toBeNull();
-    expect(a.accounts.list().login).toEqual(failed);
+    expect(a.h.facade.getLogin(flow)?.waiting?.url?.includes('state=late') ?? false).toBe(false);
     loginFiles(dir, 'late', 'Late');
     p.exit(0);
-    expect(a.accounts.getLogin(loginId)).toEqual(failed);
+    await cancel;
+    const failed = await a.h.wait(flow, 'failed');
+    expect({ canResume, showsPrompt }).toEqual({ canResume: false, showsPrompt: false });
+    expect(failed.error).toContain(reason);
+    expect(failed.targetAccountId).toBe(id);
+    expect(failed.waiting).toBeUndefined();
+    expect(a.h.facade.listLogins()).toEqual([]);
     expect(a.accounts.isLoggingIn(id)).toBe(false);
     expect(accountUseCount(db, key, 'operation')).toBe(0);
     expect(db.get(key)).toEqual(before);
@@ -1207,22 +1226,24 @@ describe('Accounts', () => {
 
   it('取消后等实际关闭再恢复，跨经理阻止重登，旧回调不污染成功的新代次', async () => {
     const a = makeAccounts();
-    const { id, dir } = addAccount(a, 'first', 'First');
+    const { id, dir } = await addAccount(a, 'first', 'First');
     const other = makeAccounts();
-    const job = a.accounts.startLogin({ accountId: id });
+    const job = await a.launch(id);
     const p = a.proc();
     p.kill = () => true;
-    a.accounts.cancelLogin(job.loginId);
+    const cancel = a.h.facade.cancelLogin(job);
     expect(other.accounts.isLoggingIn(id)).toBe(true);
-    expect(() => other.accounts.startLogin({ accountId: id })).toThrow();
+    await expect(other.accounts.beginClaudeLogin({ kind: 'claude', route: { place: 'host' }, mode: 'relogin', flowId: 'other',
+      accountId: id, dir, signal: new AbortController().signal, onWaiting() {} })).rejects.toThrow();
     await expect(other.accounts.remove(id)).rejects.toMatchObject({ status: 409 });
     loginFiles(dir, 'late', 'Late');
     p.exit(0);
     expect(readJson(path.join(dir, '.claude.json')).oauthAccount.displayName).toBe('First');
-    const next = other.accounts.startLogin({ accountId: id });
-    loginFiles(dir, 'second', 'Second');
+    await cancel;
+    const next = await other.launch(id);
+    loginFiles(dir, 'first', 'Second');
     other.proc().exit(0);
-    expect(other.accounts.getLogin(next.loginId).status).toBe('done');
+    expect((await other.h.wait(next, 'done')).accountId).toBe(id);
     p.exit(1);
     expect(readJson(path.join(dir, '.claude.json')).oauthAccount.displayName).toBe('Second');
     expect(a.store.accountDb.get({ family: 'claude', id })?.generation).toBe(2);
@@ -1236,7 +1257,7 @@ describe('Accounts', () => {
     let finish!: () => void;
     const fetchUsage = vi.fn(() => new Promise<null>(resolve => { finish = () => resolve(null); }));
     const a = makeAccounts({ extraDeps: { runTest, fetchUsage } });
-    const { id } = addAccount(a, 'diag', 'Diag');
+    const { id } = await addAccount(a, 'diag', 'Diag');
     const key = { family: 'claude' as const, id };
     a.store.setAccountDisabled('claude', id, true);
     const b = makeAccounts();
@@ -1267,7 +1288,7 @@ describe('Accounts', () => {
     let rejectTest!: (e: Error) => void;
     const runTest = vi.fn(() => new Promise<never>((_r, reject) => { rejectTest = reject; }));
     const a = makeAccounts({ extraDeps: { runTest } });
-    const { id, dir } = addAccount(a, 'diag', 'Diag');
+    const { id, dir } = await addAccount(a, 'diag', 'Diag');
     const key = { family: 'claude' as const, id };
     const db = a.store.accountDb;
     fs.rmSync(path.join(dir, '.credentials.json'));
@@ -1583,7 +1604,7 @@ describe('Accounts', () => {
     const { accounts, store } = a;
     const db = store.accountDb;
     const source = seedBuddy(store);
-    addAccount(a, 'sub', 'Sub');
+    await addAccount(a, 'sub', 'Sub');
     const api = await accounts.saveApi({ baseUrl: gateway, apiKey: 'test' });
     const apiDir = accounts.dirFor(api)!;
     const buddy = await accounts.addCodeBuddyMain(source, 'Buddy', 'mock', DEFAULT_CODEBUDDY_MODEL_MAP);
@@ -1656,13 +1677,15 @@ describe('Accounts', () => {
   it('重登提交后异步监听器拒绝也不改变成功结果', async () => {
     const onChanged = vi.fn(async () => { throw new Error('private-notification'); });
     const a = makeAccounts({ extraDeps: { onChanged } });
-    const { id, dir } = addAccount(a, 'before', 'First');
-    const job = a.accounts.startLogin({ accountId: id });
-    loginFiles(dir, 'after', 'Second');
+    const { id, dir } = await addAccount(a, 'before', 'First');
+    const job = await a.launch(id);
+    loginFiles(dir, 'before', 'Second');
     a.proc().exit(0);
-    await Promise.resolve();
+    const done = await a.h.wait(job, 'done');
     expect(onChanged).toHaveBeenCalledWith({ reset: id });
-    expect(a.accounts.getLogin(job.loginId)).toMatchObject({ status: 'done', error: null, url: null });
+    expect(done.accountId).toBe(id);
+    expect(done.error).toBeNull();
+    expect(done.waiting).toBeUndefined();
     expect(a.store.accountDb.get({ family: 'claude', id })).toMatchObject({ generation: 2, observation: { name: 'Second' } });
     expect(readJson(path.join(dir, '.claude.json')).oauthAccount.displayName).toBe('Second');
   });
@@ -1732,21 +1755,22 @@ describe('Accounts', () => {
 
   it('登录添加账号、列表不含邮箱、设为默认账号后子进程带 CLAUDE_CONFIG_DIR，会话目录仍是基础目录', async () => {
     loginFiles(base, 'u-default', 'Main');
-    const { accounts, events, proc, env, store } = makeAccounts();
-    const login = accounts.startLogin({ label: '工作' });
-    expect(login.status).toBe('starting');
+    const { accounts, events, proc, env, store, h } = makeAccounts();
+    const login = h.start({ label: '工作' });
+    expect(h.facade.getLogin(login)?.status).toBe('preparing');
+    await vi.waitFor(() => expect(proc()).toBeTruthy());
     const dir = env().CLAUDE_CONFIG_DIR!;
     expect(path.dirname(dir)).toBe(root);
     proc().stdout.write('Opening browser...\n\x1b]8;;https://claude.com/cai/oauth/authorize?code=true&state=s\x07here\x1b]8;;\x07\n');
     await new Promise((r) => setImmediate(r));
-    const st = accounts.getLogin(login.loginId);
+    const st = await h.wait(login, 'waiting');
     expect(st.status).toBe('waiting');
-    expect(st.url).toBe('https://claude.com/cai/oauth/authorize?code=true&state=s');
-    accounts.submitCode(login.loginId, 'abc#def');
+    expect(st.waiting?.url).toBe('https://claude.com/cai/oauth/authorize?code=true&state=s');
+    await h.facade.submitLoginCode(login, 'abc#def');
     expect(proc().written).toBe('abc#def\n');
     loginFiles(dir, 'u-work', 'Work', 'max');
     proc().exit(0);
-    const done = accounts.getLogin(login.loginId);
+    const done = await h.wait(login, 'done');
     expect(done.status).toBe('done');
     const id = done.accountId!;
 
@@ -1759,6 +1783,7 @@ describe('Accounts', () => {
     ]);
     expect(list.list[1]!.label).toBe('工作');
 
+    expect(events.splice(0)).toEqual(['refresh']); // 门面提交后通知一次
     accounts.setDefaultAccount(id);
     expect(events).toEqual(['refresh']); // 不整页刷新
     expect(activeConfigDir()).toBe(dir);
@@ -1781,7 +1806,7 @@ describe('Accounts', () => {
     loginFiles(base, 'u-default', 'Main');
     const a = makeAccounts({ running: { [DEFAULT_ID]: 2 } });
     const { accounts, events, store } = a;
-    const work = addAccount(a, 'u-work', 'Work', '工作');
+    const work = await addAccount(a, 'u-work', 'Work', '工作');
     events.length = 0;
 
     accounts.setDefaultAccount(work.id);
@@ -1812,8 +1837,9 @@ describe('Accounts', () => {
     loginFiles(base, 'u-default', 'Main');
     const a = makeAccounts({ running: { [DEFAULT_ID]: 1 } });
     const { accounts, sessionStore, events, store } = a;
-    const work = addAccount(a, 'u-work', 'Work', '工作');
+    const work = await addAccount(a, 'u-work', 'Work', '工作');
 
+    expect(events.splice(0)).toEqual(['refresh']); // 门面提交后通知一次
     sessionStore.bind('s-old', { engine: 'claude', accountId: DEFAULT_ID });
     accounts.setDefaultAccount(work.id); // 默认账号有会话在跑也不拦
     expect(events).toEqual(['refresh']);
@@ -1837,8 +1863,8 @@ describe('Accounts', () => {
     loginFiles(base, 'u-default', 'Main');
     const a = makeAccounts();
     const { accounts, sessionStore, store } = a;
-    const w1 = addAccount(a, 'u-w1', 'W1');
-    const w2 = addAccount(a, 'u-w2', 'W2');
+    const w1 = await addAccount(a, 'u-w1', 'W1');
+    const w2 = await addAccount(a, 'u-w2', 'W2');
     accounts.setDefaultAccount(w2.id);
     sessionStore.bind('s1', { engine: 'claude', accountId: w1.id });
     expect(accounts.resolve('s1')).toEqual({ id: w1.id, dir: w1.dir });
@@ -1866,8 +1892,8 @@ describe('Accounts', () => {
 
   it('重复选择失效绑定明确失败，保留原绑定直到成功显式改选', async () => {
     const a = makeAccounts();
-    const first = addAccount(a, 'old', 'Old');
-    const second = addAccount(a, 'next', 'Next');
+    const first = await addAccount(a, 'old', 'Old');
+    const second = await addAccount(a, 'next', 'Next');
     a.sessionStore.bind('s', { engine: 'claude', accountId: first.id });
     a.store.setAccountDisabled('claude', first.id, true);
     expect(() => a.sessionStore.bind('s', { engine: 'claude', accountId: first.id })).toThrow(/重新选择/);
@@ -1885,7 +1911,7 @@ describe('Accounts', () => {
     const running: Record<string, number> = {};
     const a = makeAccounts({ running });
     const { accounts, sessionStore, events, store } = a;
-    const two = addAccount(a, 'u-2', 'Two');
+    const two = await addAccount(a, 'u-2', 'Two');
     sessionStore.bind('s1', { engine: 'claude', accountId: two.id });
     expect(accounts.resolve('s1').id).toBe(two.id);
     running[two.id] = 1;
@@ -1913,7 +1939,7 @@ describe('Accounts', () => {
     loginFiles(legacy.dir, 'legacy', 'Shared');
     db.write([{ op: 'add', family: 'claude', account: legacy }]);
     expect(db.get({ family: 'claude', id: legacy.id })?.identityHash).toBeUndefined();
-    const stale = addAccount(a, 'formerly', 'Shared');
+    const stale = await addAccount(a, 'formerly', 'Shared');
     const priorHash = db.get({ family: 'claude', id: stale.id })?.identityHash;
     expect(priorHash).toMatch(/^[0-9a-f]{64}$/);
     loginFiles(stale.dir, 'current', 'Shared');
@@ -1924,41 +1950,38 @@ describe('Accounts', () => {
       kiro: { method: 'builderId', credentialId: 1, keyId: 2 } });
     accounts.commitNewKiro(kiro.id, kiro.dir, 'Kiro');
     const forbidden = [accounts.dirFor(api), accounts.dirFor(buddy), kiro.dir];
-    const byKind = vi.spyOn(db, 'byClaudeKind');
-    const snapshot = vi.spyOn(db, 'snapshot');
+    // 门面从数据库筛选同类行，不能调用管理器列表或打开其他类型的凭据。
     const list = vi.spyOn(accounts, 'list');
     const reads = vi.spyOn(fs, 'readFileSync');
-    const fresh = addAccount(a, 'formerly', 'Shared');
+    const fresh = await addAccount(a, 'formerly', 'Shared');
     expect(db.get({ family: 'claude', id: fresh.id })?.identityHash).toBe(priorHash);
     expect(reads.mock.calls.filter(([file]) => file === path.join(base, '.credentials.json'))).toHaveLength(1);
     for (const uuid of ['legacy', 'current', 'main']) {
-      const job = accounts.startLogin({});
+      const job = await a.launch();
       loginFiles(a.env().CLAUDE_CONFIG_DIR!, uuid, 'Other');
       a.proc().exit(0);
-      expect(accounts.getLogin(job.loginId)).toMatchObject({ status: 'failed', error: '该账号已经添加过了' });
+      expect((await a.h.wait(job, 'failed')).error).toBe('这个账号已经添加过了');
     }
-    expect(byKind.mock.calls).toEqual(Array(4).fill([null]));
     expect(reads.mock.calls.some(([file]) => forbidden.includes(path.dirname(String(file))))).toBe(false);
-    expect(snapshot).not.toHaveBeenCalled();
     expect(list).not.toHaveBeenCalled();
   });
 
   it('重复添加同一账号失败并清理目录；取消登录也清理目录', async () => {
     loginFiles(base, 'u-default', 'Main');
-    const { accounts, proc, env } = makeAccounts();
-    const l1 = accounts.startLogin({});
+    const { accounts, proc, env, h, launch } = makeAccounts();
+    const l1 = await launch();
     const d1 = env().CLAUDE_CONFIG_DIR!;
     loginFiles(d1, 'u-default', 'Main');
     proc().exit(0);
-    expect(accounts.getLogin(l1.loginId)).toMatchObject({ status: 'failed', error: '该账号已经添加过了' });
+    expect((await h.wait(l1, 'failed')).error).toBe('这个账号已经添加过了');
     expect(fs.existsSync(d1)).toBe(false);
     expect(fs.existsSync(path.join(base, 'projects'))).toBe(true);
 
-    const l2 = accounts.startLogin({});
+    const l2 = await launch();
     const d2 = env().CLAUDE_CONFIG_DIR!;
-    expect(() => accounts.startLogin({})).toThrow(/已有一个登录/);
-    accounts.cancelLogin(l2.loginId);
-    expect(accounts.getLogin(l2.loginId).status).toBe('failed');
+    expect((await h.wait(h.start(), 'failed')).error).toMatch(/已有一个登录/);
+    await h.facade.cancelLogin(l2);
+    await h.wait(l2, 'failed');
     expect(fs.existsSync(d2)).toBe(false);
     expect(accounts.list().list).toHaveLength(1);
   });
@@ -1985,7 +2008,8 @@ describe('Accounts', () => {
       const e = list.list.find((a) => a.id === id)!;
       expect(e).toMatchObject({ name: '代理', plan: 'API', loggedIn: true, api: { baseUrl: 'https://proxy.test', authType: 'authToken', keyHint: '3456' } });
       expect(accounts.displayName(id)).toBe('代理');
-      expect(() => accounts.startLogin({ accountId: id })).toThrow(/不需要登录/);
+      await expect(accounts.beginClaudeLogin({ kind: 'claude', mode: 'relogin', accountId: id, dir: accounts.dirFor(id)!,
+        route: { place: 'host' }, flowId: 'api', signal: new AbortController().signal, onWaiting() {} })).rejects.toThrow(/不需要登录/);
 
       accounts.setDefaultAccount(id);
       let env = claudeEnv();
@@ -2027,31 +2051,31 @@ describe('Accounts', () => {
     await expect(accounts.saveApi({ id, apiKey: 'sk-2' })).rejects.toThrow(/正在执行/);
   });
 
-  it('uuid 缺失时用邮箱哈希兜底判重，且不泄露邮箱', () => {
+  it('uuid 缺失时用邮箱哈希兜底判重，且不泄露邮箱', async () => {
     // 默认账号只有 emailAddress，没有 accountUuid
     writeJson(path.join(base, '.credentials.json'), { claudeAiOauth: { accessToken: 'a', refreshToken: 'r', subscriptionType: 'pro' } });
     writeJson(path.join(base, '.claude.json'), { oauthAccount: { displayName: 'Main', emailAddress: 'Alice@Example.COM' } });
 
-    const { accounts, proc, env } = makeAccounts();
+    const { accounts, proc, env, launch, h } = makeAccounts();
     // 新登录的账号带 accountUuid 且邮箱大小写/空格不同，仍应命中邮箱兜底判重
-    const l1 = accounts.startLogin({});
+    const l1 = await launch();
     const d1 = env().CLAUDE_CONFIG_DIR!;
     writeJson(path.join(d1, '.credentials.json'), { claudeAiOauth: { accessToken: 'b', refreshToken: 'r2', subscriptionType: 'pro' } });
     writeJson(path.join(d1, '.claude.json'), { oauthAccount: { accountUuid: 'u-alice', displayName: 'Alice', emailAddress: ' alice@example.com ' } });
     proc().exit(0);
 
-    const st1 = accounts.getLogin(l1.loginId);
-    expect(st1).toMatchObject({ status: 'failed', error: '该账号已经添加过了' });
+    const st1 = await h.wait(l1, 'failed');
+    expect(st1).toMatchObject({ status: 'failed', error: '这个账号已经添加过了' });
     expect(JSON.stringify(st1)).not.toContain('alice');
     expect(fs.existsSync(d1)).toBe(false);
     expect(accounts.list().list).toHaveLength(1);
   });
 
-  it('重新登录成另一个已存在账号时拒绝并回滚恢复原凭据，不产生重复条目', () => {
+  it('重新登录成另一个已存在账号时拒绝并回滚恢复原凭据，不产生重复条目', async () => {
     loginFiles(base, 'u-default', 'Main');
     const a = makeAccounts();
     const { accounts, proc, env, events } = a;
-    const work = addAccount(a, 'u-work', 'Work', '工作');
+    const work = await addAccount(a, 'u-work', 'Work', '工作');
     // 在工作账号的 .claude.json 里放入自定义字段，验证回滚不破坏其它配置
     const workJsonPath = path.join(work.dir, '.claude.json');
     const workJson = readJson(workJsonPath);
@@ -2060,16 +2084,15 @@ describe('Accounts', () => {
 
     // 1) 非默认账号重新登录成了默认账号 -> 失败并恢复原凭据
     events.length = 0;
-    const relogin = accounts.startLogin({ accountId: work.id });
+    const relogin = await a.launch(work.id);
     expect(env().CLAUDE_CONFIG_DIR).toBe(work.dir);
     // 模拟 CLI 覆盖了目录里的凭据与 oauthAccount
     writeJson(path.join(work.dir, '.credentials.json'), { claudeAiOauth: { accessToken: 'new-dup', refreshToken: 'r-dup', subscriptionType: 'max' } });
     writeJson(workJsonPath, { ...readJson(workJsonPath), oauthAccount: { accountUuid: 'u-default', displayName: 'Main', emailAddress: 'Main@x.test' } });
     proc().exit(0);
 
-    const st = accounts.getLogin(relogin.loginId);
-    expect(st.status).toBe('failed');
-    expect(st.error).toContain('已经添加过');
+    const st = await a.h.wait(relogin, 'failed');
+    expect(st.error).toBe('登录的不是同一个账号');
     // 原凭据与 oauthAccount 均已恢复，customKeep 保留
     expect(readJson(path.join(work.dir, '.credentials.json')).claudeAiOauth.accessToken).toBe('a');
     expect(readJson(workJsonPath).oauthAccount.accountUuid).toBe('u-work');
@@ -2078,12 +2101,12 @@ describe('Accounts', () => {
     expect(accounts.list().list).toHaveLength(2);
 
     // 2) 默认账号重新登录成了工作账号 -> 同样失败并恢复默认账号原凭据
-    const defRelogin = accounts.startLogin({ accountId: DEFAULT_ID });
+    const defRelogin = await a.launch(DEFAULT_ID);
     writeJson(path.join(base, '.credentials.json'), { claudeAiOauth: { accessToken: 'hijack', refreshToken: 'r', subscriptionType: 'max' } });
     writeJson(path.join(base, '.claude.json'), { oauthAccount: { accountUuid: 'u-work', displayName: 'Work', emailAddress: 'Work@x.test' } });
     proc().exit(0);
 
-    expect(accounts.getLogin(defRelogin.loginId).status).toBe('failed');
+    expect((await a.h.wait(defRelogin, 'failed')).error).toBe('登录的不是同一个账号');
     expect(readJson(path.join(base, '.credentials.json')).claudeAiOauth.accessToken).toBe('a');
     expect(readJson(path.join(base, '.claude.json')).oauthAccount.accountUuid).toBe('u-default');
     expect(accounts.list().list).toHaveLength(2);
@@ -2225,7 +2248,7 @@ describe('Accounts', () => {
     accounts.setDefaultAccount('dupdef01');
     a.sessionStore.bind('s-bound', { engine: 'claude', accountId: 'rm000001' });
     running['busy0001'] = 1;
-    const loginJob = accounts.startLogin({ accountId: 'login001' });
+    const loginJob = await a.launch('login001');
 
     // 隐藏项：default、rm000001、busy0001、login001 共 4 个
     const before = accounts.list();
@@ -2250,7 +2273,7 @@ describe('Accounts', () => {
 
     // 解除执行中与登录中，再切回默认账号后，剩余 3 个重复项（dupdef01 / busy0001 / login001）均可清掉
     running['busy0001'] = 0;
-    accounts.cancelLogin(loginJob.loginId);
+    await a.h.facade.cancelLogin(loginJob);
     accounts.setDefaultAccount(DEFAULT_ID);
     expect(accounts.list().duplicates).toBe(3);
 
@@ -2313,7 +2336,7 @@ describe('Accounts', () => {
     const running: Record<string, number> = { [DEFAULT_ID]: 1 };
     const a = makeAccounts({ running });
     const { accounts } = a;
-    const w = addAccount(a, 'u-w', 'W'); // \u6dfb\u52a0\u65f6\u9ed8\u8ba4\u8d26\u53f7\u6709\u8fdb\u7a0b\uff1a\u540c\u6b65\u88ab\u63a8\u8fdf
+    const w = await addAccount(a, 'u-w', 'W'); // \u6dfb\u52a0\u65f6\u9ed8\u8ba4\u8d26\u53f7\u6709\u8fdb\u7a0b\uff1a\u540c\u6b65\u88ab\u63a8\u8fdf
     expect(readJson(path.join(w.dir, '.claude.json')).mcpServers).toBeUndefined();
 
     // \u9ed8\u8ba4\u8d26\u53f7\u8fd8\u6709\u8fdb\u7a0b\uff1a\u4ecd\u7136\u4e0d\u540c\u6b65
@@ -2365,7 +2388,7 @@ describe('Accounts', () => {
     loginFiles(base, 'u-default', 'Main');
     const a = makeAccounts({ extraDeps: { codebuddyBaseUrl: () => 'http://127.0.0.1:1/codebuddy' } });
     const { accounts, store } = a;
-    const plain = addAccount(a, 'u-plain', 'Plain');
+    const plain = await addAccount(a, 'u-plain', 'Plain');
     const cbId = await accounts.addCodeBuddyMain(seedBuddy(store), '', 'cbk_test', DEFAULT_CODEBUDDY_MODEL_MAP);
     const cbDir = store.state.accounts.list.find((x) => x.id === cbId)!.dir;
     let listed: string[] = ['glm-5.2', 'kimi-k2'];
@@ -2523,7 +2546,7 @@ describe('Accounts', () => {
     expect(accounts.activeId()).toBe(DEFAULT_ID);
 
     // 添加一个已登录账号后，active / resolve / subagent 自动回落到它
-    const w1 = addAccount(a, 'u-w1', 'Work1');
+    const w1 = await addAccount(a, 'u-w1', 'Work1');
     expect(accounts.list().list.map((x) => [x.id, x.active])).toEqual([[w1.id, true]]);
     expect(accounts.activeId()).toBe(w1.id);
     expect(accounts.resolve('s-new')).toEqual({ id: w1.id, dir: w1.dir });
@@ -2537,7 +2560,7 @@ describe('Accounts', () => {
     if (kind === '本机') loginFiles(base, 'acct-one', 'Shared');
     const a = makeAccounts({ extraDeps: { now: () => ++at, resolveClaude, fetchUsage } });
     const { accounts, store } = a;
-    const { id, dir } = kind === '本机' ? { id: DEFAULT_ID, dir: base } : addAccount(a, 'acct-one', 'Shared');
+    const { id, dir } = kind === '本机' ? { id: DEFAULT_ID, dir: base } : await addAccount(a, 'acct-one', 'Shared');
     const db = store.accountDb;
     const key = { family: 'claude' as const, id };
     const row = () => db.get(key)!;
@@ -2605,15 +2628,15 @@ describe('Accounts', () => {
   it('额度代次拒绝未登记、登录中、清理锁、停用、移除和已关闭的账号', async () => {
     const a = makeAccounts();
     const { accounts, store } = a;
-    const { id } = addAccount(a, 'tracked', 'Tracked');
+    const { id } = await addAccount(a, 'tracked', 'Tracked');
     const current = () => accounts.currentUsageGeneration(id);
     const db = store.accountDb;
     const generation = current();
     expect(generation).toBe(1);
     expect(accounts.currentUsageGeneration('missing')).toBeUndefined();
-    const login = accounts.startLogin({ accountId: id });
+    const login = await a.launch(id);
     expect(current()).toBeUndefined();
-    accounts.cancelLogin(login.loginId);
+    await a.h.facade.cancelLogin(login);
     expect(current()).toBe(generation);
     // 只在持有互斥时检查，拒绝取得清理租约，不执行任何清理。
     const blocked = vi.fn(() => { expect(current()).toBeUndefined(); return null; });
@@ -2629,7 +2652,7 @@ describe('Accounts', () => {
     expect(current()).toBe(3);
     await accounts.remove(id);
     expect(current()).toBeUndefined();
-    const other = addAccount(a, 'other', 'Other');
+    const other = await addAccount(a, 'other', 'Other');
     expect(accounts.currentUsageGeneration(other.id)).toBe(1);
     accounts.dispose();
     expect(accounts.currentUsageGeneration(other.id)).toBeUndefined();
@@ -2701,7 +2724,7 @@ describe('Accounts', () => {
     let at = 1000;
     const a = makeAccounts({ extraDeps: { now: () => ++at } });
     const { accounts, store } = a;
-    const { id, dir } = addAccount(a, 'initial-uuid', 'Shared');
+    const { id, dir } = await addAccount(a, 'initial-uuid', 'Shared');
     const key = { family: 'claude' as const, id };
     const db = store.accountDb;
     const row = () => db.get(key)!;
@@ -2744,15 +2767,22 @@ describe('Accounts', () => {
     expect(row()).toEqual(changed);
     for (const uuid of ['external-uuid', 'initial-uuid']) {
       const before = row();
-      const login = accounts.startLogin({ accountId: id });
+      const login = await a.launch(id);
       loginFiles(dir, uuid, 'Shared');
       const revision = db.revision;
       a.proc().exit(0);
-      expect(accounts.getLogin(login.loginId).status).toBe('done');
+      if (uuid === 'initial-uuid') {
+        expect((await a.h.wait(login, 'failed')).error).toBe('登录的不是同一个账号');
+        expect(db.revision).toBe(revision);
+        expect(row()).toEqual(before);
+        expect(readJson(path.join(dir, '.claude.json')).oauthAccount.accountUuid).toBe('external-uuid');
+        loginFiles(dir, uuid, 'Shared');
+        expect(await observe(before.generation)).toBe(true);
+      } else await a.h.wait(login, 'done');
       expect(db.revision).toBe(revision + 1);
       expect(row().generation).toBe(before.generation + 1);
       expect(row().identityHash).toBe(uuid === 'external-uuid' ? changed.identityHash : initial.identityHash);
-      expect(row().observation?.login.lastLoginAt).toBe(at);
+      expect(row().observation?.login.lastLoginAt).toBe(uuid === 'external-uuid' ? at : null);
       expect(JSON.stringify(row())).not.toMatch(/-uuid|@x\.test/);
     }
   });
@@ -2843,7 +2873,7 @@ describe('Accounts', () => {
     const metaPath = path.join(base, '.claude.json');
     const a = makeAccounts();
     const { accounts, store } = a;
-    const w1 = addAccount(a, 'u-w1', 'Work1');
+    const w1 = await addAccount(a, 'u-w1', 'Work1');
     a.sessionStore.bind('s-def', { engine: 'claude', accountId: DEFAULT_ID });
 
     expect(accounts.list().list.map((x) => x.id)).toEqual([DEFAULT_ID, w1.id]);
