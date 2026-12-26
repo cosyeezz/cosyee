@@ -47,15 +47,25 @@ export function testDriverStart(engine: EngineType, input: LegacyDriverStartInpu
 }
 
 export type LegacyResourceRequestInput = Omit<ResourceRequest, 'spec'> & {
+  kind?: SessionKind;
+  unattended?: boolean;
+  ephemeral?: boolean;
   spec?: SessionSpec;
 };
+
+/** 展开已有请求时没有会话种类，按它原来的属性还原，避免委派或自动任务被当成主会话。 */
+function kindOf(spec?: SessionSpec): SessionKind {
+  if (spec?.origin.source === 'peer') return 'delegate';
+  if (spec?.origin.source !== 'host') return 'chat';
+  return spec.persistence === 'ephemeral' ? 'oneshot' : 'automation';
+}
 
 /** 测试专用：按请求字段生成 SessionSpec；总是重算，展开已有请求再改字段时不会带着旧属性。 */
 export function testResourceRequest(input: LegacyResourceRequestInput): ResourceRequest {
   const engine = input.type as EngineType;
   const spec = buildSessionSpec({
     engine,
-    mode: input.kind ?? 'chat',
+    mode: input.kind ?? kindOf(input.spec),
     sessionId: input.sessionId,
     cwd: input.cwd,
     account: { type: engine, machine: 'local', accountId: input.accountId },
@@ -65,6 +75,6 @@ export function testResourceRequest(input: LegacyResourceRequestInput): Resource
     readOnly: input.policy?.readOnly,
     tuning: input.policy?.tuning,
   });
-  const { kind, unattended, ephemeral, ...request } = input;
+  const { kind: _kind, unattended: _unattended, ephemeral: _ephemeral, ...request } = input;
   return { ...request, spec };
 }

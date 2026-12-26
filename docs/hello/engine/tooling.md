@@ -15,7 +15,7 @@ paths:
 
 `resources/tools.ts` 统一准入和拒绝原因：先限定名单，再排除无人值守提问与计划，再保护锁定项，最后看类别、单项和委派从属停用。纯文本默认空名单；计划下外部 MCP 必须明确声明只读。启动清单不能代替执行和审批时的复核。`adapters/declarations.ts` 各家 `policy` 记录差异与原因，`adapters/policyMatrix.test.ts` 独立比对。Claude 委派沿用角色限制；Agy 委派默认五项，Pi 主会话仍只激活 read/bash/edit/write；CodeBuddy、Kiro 用排除表，DSH 按插件，Codex 按功能。
 
-资源请求只按 `SessionSpec` 的来源、交互性、持久性决定是否装配主会话工具和允许交互，旧的请求顶层值不参与判断。
+资源请求只按 `SessionSpec` 的来源、交互性、持久性决定是否装配主会话工具和允许交互，请求本身不再带会话种类、无人值守、临时会话三个字段。
 
 Claude 驱动使用公共准入，旧桥裸名和完整 Cosyee 编号同样停用，不影响外部服务器的同名工具。SDK 仍按实际登记和服务来源二次核对。
 

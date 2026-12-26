@@ -62,8 +62,6 @@ const invalid = () => fault('INVALID_ARGUMENT', '工具定义无效');
 const denied = () => fault('UNSUPPORTED', '工具未启用');
 const cancelled = () => fault('CANCELLED', '工具调用已取消');
 
-export { permittedInMode };
-
 export function definitionId(d: Pick<ToolDefinition, 'source' | 'server' | 'name'>): string {
   if (!validName(d.name)) throw invalid();
   if (d.source === 'mcp') {
