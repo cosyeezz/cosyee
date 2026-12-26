@@ -4,6 +4,7 @@ import { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { createMockManageClient } from '../../dev/manage/mock';
 import { BROWSER_OPEN_EVENT, type BrowserOpenDetail } from '../browser/links';
+import { socket } from '../../core/api';
 import { ManageHost } from './ManageHost.testUtils';
 import { rowAct } from './managerTestUtils';
 import { openManage } from '../manage/open';
@@ -13,6 +14,9 @@ import {
   AUTH_PROFILES_STORAGE_KEY,
   DEFAULT_ACCOUNT_AUTH_KIND,
   authProfileFamily,
+  markProfileOpened,
+  finishProfileBinding,
+  clearPendingProfiles,
   clearAccountAuthProfile,
   getAccountAuthProfile,
   listenAccountAuthChannel,
@@ -104,6 +108,7 @@ beforeEach(() => {
 
 afterEach(() => {
   act(() => root?.unmount());
+  clearPendingProfiles();
   host?.remove();
   root = host = null;
   document.body.innerHTML = '';
@@ -220,6 +225,8 @@ describe('统一管理授权身份上下文接线', () => {
   }
   beforeEach(() => {
     client = createMockManageClient('default');
+    vi.spyOn(socket, 'on');
+    vi.spyOn(socket, 'onReconnect');
     opened.length = 0;
     window.addEventListener(BROWSER_OPEN_EVENT, receive);
     vi.stubGlobal('fetch', vi.fn(async (path: string) => Response.json(path === '/api/browser' ? { profiles: PROFILES } : {})));
@@ -248,8 +255,13 @@ describe('统一管理授权身份上下文接线', () => {
     const start = vi.spyOn(client, 'startLogin');
     await begin('login');
     expect(title()).toBe('添加 Claude 订阅 账号');
-    const type = document.querySelector<HTMLSelectElement>('.cz-mg-login select')!;
-    act(() => { type.value = 'codex'; type.dispatchEvent(new Event('change', { bubbles: true })); });
+    Element.prototype.scrollIntoView = vi.fn();
+    Element.prototype.hasPointerCapture = vi.fn(() => false);
+    const type = document.querySelector<HTMLElement>('.cz-mg-login [role="combobox"][aria-label="账号类型"]')!;
+    act(() => { type.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowDown', bubbles: true })); });
+    await flush();
+    const option = document.querySelector<HTMLElement>('[role="option"][data-value="codex"]')!;
+    act(() => { option.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true })); });
     await flush();
     expect(title()).toBe('添加 Codex 账号');
     await press('开始登录');
@@ -269,12 +281,62 @@ describe('统一管理授权身份上下文接线', () => {
     expect(vi.mocked(fetch).mock.calls.map(([url]) => url)).toEqual(['/api/browser', '/api/browser']);
   });
 
+  it.each(['广播', '重连'])('关窗后通过%s补齐成功绑定', async source => {
+    await begin('codex');
+    await press('开始登录');
+    await press('一键授权');
+    const flow = client.getSnapshot().flows.at(-1)!;
+    await act(async () => { root!.render(<ManageHost hidden />); });
+    expect(document.querySelector('.cz-am')).toBeNull();
+    const done = client.simulateAuthorize(flow.flowId)!;
+    expect(getAccountAuthProfile('codex', done.accountId!)).toBeNull();
+    if (source === '广播') {
+      vi.mocked(socket.on).mock.calls[0][0]({ t: 'accounts.login', event: { ...done, hasWaitingPrompt: false, hasDuplicate: false } });
+    } else {
+      const read = vi.spyOn(client, 'getLogin');
+      vi.mocked(socket.onReconnect).mock.calls[0][0]();
+      await vi.waitFor(() => expect(read).toHaveBeenCalledWith(flow.flowId));
+    }
+    expect(getAccountAuthProfile('codex', done.accountId!)).toBe('work');
+  });
+
+  it.each([true, false])('移除成功才清除账号绑定：成功=%s', async success => {
+    const id = 'acc-claude-relogin';
+    saveAccountAuthProfile('claude', id, 'work');
+    const remove = vi.spyOn(client, 'removeAccount');
+    if (!success) remove.mockRejectedValueOnce(new Error('移除失败'));
+    await act(async () => { openManage({ initialKind: 'claude' }); });
+    await flush();
+    await rowAct(document.querySelector(`[data-row="${id}"]`)!, '移除');
+    await press('移除账号');
+    expect(remove).toHaveBeenCalledWith('claude', id);
+    expect(getAccountAuthProfile('claude', id)).toBe(success ? null : 'work');
+  });
+
+  it.each(['失败', '虚拟机成功'])('%s 不绑定本机，迟到的成功不能复活', flowId => {
+    const done = { flowId, family: 'codex', accountId: flowId, status: 'done', route: { place: 'host' } } as const;
+    markProfileOpened(flowId, 'work');
+    finishProfileBinding(flowId === '失败' ? { ...done, status: 'failed' } : { ...done, route: { place: 'vm', via: 'direct' } });
+    finishProfileBinding(done);
+    expect(getAccountAuthProfile('codex', flowId)).toBeNull();
+  });
+
+  it('第 65 条暂存只淘汰最早的一条', () => {
+    for (let i = 0; i <= 64; i++) markProfileOpened(String(i), 'work');
+    for (const flowId of ['0', '1', '64']) {
+      finishProfileBinding({ flowId, family: 'codex', accountId: flowId, status: 'done', route: { place: 'host' } });
+      expect(getAccountAuthProfile('codex', flowId)).toBe(flowId === '0' ? null : 'work');
+    }
+  });
+
   it('取消授权不记忆新绑定，也不覆盖原有绑定', async () => {
     saveAccountAuthProfile('claude', 'acc-1', 'work');
     await begin('codex');
     await press('开始登录');
     await press('一键授权');
+    const flow = client.getSnapshot().flows.at(-1)!;
     await press('取消登录');
+    finishProfileBinding({ ...flow, status: 'done', accountId: 'late' });
     expect(JSON.parse(localStorage.getItem(AUTH_PROFILES_STORAGE_KEY)!)).toEqual({ 'claude:acc-1': 'work' });
   });
 

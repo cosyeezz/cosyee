@@ -44,7 +44,7 @@ import type {
 import { useLoginFlow } from './useLoginFlow';
 import { VmPage } from './VmPage';
 import '../sidebar/Sidebar.css';
-import '../sidebar/AccountManager.css';
+import '../sidebar/AccountRows.css';
 import '../sidebar/accountDialogParts.css';
 import '../evolve/topology/config-page.css';
 import './manage.css';

@@ -150,15 +150,15 @@ describe('AccountMenu & AccountManager · Codex 分组', () => {
       duplicates: 1,
     };
     routes = {
-      'GET /api/accounts': () => ({ body: accounts }),
-      'GET /api/agy-accounts': () => ({ body: agy }),
-      'GET /api/codex-accounts': () => ({ body: codex }),
-      'GET /api/usage?account=default': () => ({ body: null }),
-      'POST /api/codex-accounts/switch': body => {
-        for (const a of codex.list) a.active = a.id === (body as { id: string }).id;
+      'seed:claude': () => ({ body: accounts }),
+      'seed:agy': () => ({ body: agy }),
+      'seed:codex': () => ({ body: codex }),
+      'seed:quota:default': () => ({ body: null }),
+      'POST /api/manage/active': body => {
+        for (const a of codex.list) a.active = a.id === (body as { accountId: string }).accountId;
         return { body: { ok: true } };
       },
-      'POST /api/codex-accounts/dedupe': () => ({ body: { removed: 1, skipped: 0 } }),
+      'POST /api/manage/dedupe': () => ({ body: { removed: 1, skipped: 0 } }),
     };
     vi.stubGlobal('fetch', vi.fn(menuFetch(() => routes, calls)));
   });

@@ -24,10 +24,10 @@ import {
   methodsForPlace,
   parseProgressRatio,
   placeLabel,
-  KINDS, routeLabel,
+  KINDS,
+  routeLabel,
 } from './logic';
 import type { ManageEnvironment, RenderLoginView } from './types';
-
 
 // 分段控件把空字符串视为取消选中，不会触发切回原设置的回调。
 const KEEP_AUTH = 'keep-original';
@@ -467,9 +467,11 @@ function DraftLoginDialog({
         </>
       )}
     >
-      {switchKind && <label>账号类型<select value={draft.kind} disabled={busy} onChange={e => switchKind(e.target.value as AccountKind)}>
-        {KINDS.map(k => <option key={k.kind} value={k.kind}>{k.title}</option>)}
-      </select></label>}
+      {switchKind && <label className="ui-field">
+        <span>账号类型</span>
+        <Select aria-label="账号类型" value={draft.kind} disabled={busy} onValueChange={switchKind}
+          options={KINDS.map(k => ({ value: k.kind, label: k.title }))} />
+      </label>}
       <p className="cz-mg-login__route">{routeLabel(draft.route, env.nodes)}</p>
       {!currentMethod ? (
         <DialogError>

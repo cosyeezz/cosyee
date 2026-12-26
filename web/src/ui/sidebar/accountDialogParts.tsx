@@ -2,8 +2,7 @@
 import { useEffect, useRef, useState, type ReactNode } from 'react';
 import { copyText } from '../../core/browser';
 import { Icon } from '../icons/Icon';
-import { Button, type DialogGuard, type DialogHandle } from '../kit';
-import { openNetworkPanel } from '../network/open';
+import { Button, type DialogGuard } from '../kit';
 import './accountDialogParts.css';
 
 export const KEEP_FORM: DialogGuard = { text: '已填的内容还没保存', keep: '继续编辑', discard: '放弃' };
@@ -26,29 +25,6 @@ export function DialogError({ children, role = 'alert' }: { children: ReactNode;
       <Icon name="alert" size={14} />
       <span>{children}</span>
     </p>
-  );
-}
-
-/** 虚拟机账号还没选网络，登录要等选好再开始 */
-export function NeedNetworkText({ added }: { added: boolean }) {
-  return (
-    <p className="cz-adlg__text" role="status">
-      {added ? '账号已添加，还没有登录。' : '这个账号还没有选择网络。'}先给它选一个节点或直连，再回来登录。
-    </p>
-  );
-}
-
-export function NeedNetworkFooter({ account, busy, leave, onRetry }: {
-  account: { type: 'claude' | 'agy' | 'kirocli'; accountId: string };
-  busy: boolean;
-  leave: DialogHandle['leave'];
-  onRetry: () => void;
-}) {
-  return (
-    <>
-      <Button disabled={busy} onClick={onRetry}>重新登录</Button>
-      <Button variant="primary" data-autofocus onClick={() => leave(() => openNetworkPanel(account))}>去选择网络</Button>
-    </>
   );
 }
 

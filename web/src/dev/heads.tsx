@@ -12,7 +12,7 @@ import '../ui/ledger/LedgerPanel.css';
 import '../ui/ledger/UsageOverview.css';
 import '../ui/evolve/EvolvePanel.css';
 import '../ui/sidebar/Sidebar.css';
-import '../ui/sidebar/AccountManager.css';
+import '../ui/sidebar/AccountRows.css';
 import '../ui/speech/SpeechUsagePanel.css';
 import '../ui/flow/flow.css';
 import '../ui/flow/systemPrompt/systemPrompt.css';

@@ -2,14 +2,17 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { act, createElement, StrictMode } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
-import { TOPOLOGY_ROUTES, ACCOUNT_FAMILIES, type AccountDeltaMessage, type AccountSnapshot, type ComponentList, type KiroLoginStatus } from '@cosyee/shared';
+import { TOPOLOGY_ROUTES, ACCOUNT_FAMILIES, type AccountDeltaMessage, type AccountSnapshot, type ComponentList } from '@cosyee/shared';
+import { createManageClient } from '../core/manageClient';
 import { api, socket } from '../core/api';
 import { BROWSER_OPEN_EVENT, openExternal, openInPanel } from '../ui/browser/links';
-import { accountStore, changeDisplayGroup, purgeAccount, refreshAccount } from '../core/accounts';
+import { accountStore, refreshAccount } from '../core/accounts';
 import { accountLists } from '../core/accountView';
 import * as mocks from './accountSnapshotMock';
 import { createAccountSnapshotMock, installAccountSnapshotMock } from './accountSnapshotMock';
 
+const manage = createManageClient();
+const startCodex = () => manage.startLogin({ kind: 'codex', route: { place: 'host' }, method: 'deviceAuth' });
 const key = { family: 'codex', id: 'codex-pro' } as const;
 const current = () => accountStore.getSnapshot()!;
 const pro = (s: AccountSnapshot) => s.rows.find(r => r.family === 'codex' && r.id === key.id)!;
@@ -62,25 +65,25 @@ describe('独立账号模拟协议', () => {
   it.each(ACCOUNT_FAMILIES)('%s 的未完成登录只按需读取副本，不推进轮询', async family => {
     const { frames } = setup(`pending=${family}`);
     const before = await api.accountSnapshot();
-    const detail = await api.currentAccountLogin(family);
+    const detail = await manage.getLogin(`${family}-L1`);
     expect(detail?.status).toBe('waiting');
-    expect(detail?.url).toBe(`about:blank#mock-${family}`);
+    expect(detail?.waiting?.url).toBe(`about:blank#mock-${family}`);
     expect(before.families[family].login).not.toHaveProperty('loginId');
     expect(JSON.stringify(before)).not.toContain('about:blank');
     detail!.status = 'done';
-    expect((await api.currentAccountLogin(family))?.status).toBe('waiting');
+    expect((await manage.getLogin(`${family}-L1`))?.status).toBe('waiting');
     expect(await api.accountSnapshot()).toEqual(before);
     expect(frames).toHaveLength(0);
   });
 
-  it('取消、失败、完成均不返回详情；未知账号请求拒绝且不外发', async () => {
+  it('取消后不返回详情，失败和完成不返回授权信息；未知账号请求拒绝且不外发', async () => {
     setup('dlg=codex&state=failed');
-    expect(await api.currentAccountLogin('codex')).toBeNull();
+    expect((await manage.getLogin('codex-L1'))?.waiting).toBeUndefined();
     setup();
-    const login = await api.startCodexLogin({ method: 'deviceAuth' });
-    await api.cancelCodexLogin(login.loginId);
-    expect(await api.currentAccountLogin('codex')).toBeNull();
-    for (const path of ['/api/accounts/current-login?family=kiro', '/api/accounts', '/api/codex-accounts?refresh=1', '/api/accounts/unknown']) {
+    const login = await startCodex();
+    await manage.cancelLogin(login.flowId);
+    expect(await manage.getLogin('codex-L1')).toBeNull();
+    for (const path of ['/api/manage/logins?kind=unknown', '/api/manage/unknown', '/api/manage/logins/missing', '/api/manage/accounts/unknown']) {
       expect((await fetch(new Request(`https://mock.invalid${path}`))).ok).toBe(false);
     }
   });
@@ -88,33 +91,33 @@ describe('独立账号模拟协议', () => {
   it('延迟查询期间可取消，错误不回退到登录列表', async () => {
     vi.useFakeTimers();
     const { fetch } = setup('pending=codex&loginDelay=250&loginError=1');
-    const failed = expect(api.currentAccountLogin('codex')).rejects.toThrow();
+    const failed = expect(manage.getLogin('codex-L1')).rejects.toThrow();
     await vi.advanceTimersByTimeAsync(250);
     await failed;
     expect(fetch).toHaveBeenCalledTimes(1);
     setup('loginDelay=250');
-    const login = await api.startCodexLogin({ method: 'deviceAuth' });
-    const pending = api.currentAccountLogin('codex');
-    await api.cancelCodexLogin(login.loginId);
+    const login = await startCodex();
+    const pending = manage.getLogin('codex-L1');
+    await manage.cancelLogin(login.flowId);
     await vi.advanceTimersByTimeAsync(250);
     expect(await pending).toBeNull();
   });
 
-  it('旧写 HTTP 拆包 + 后台 WS 原子替换，重复帧不重取', async () => {
+  it('管理登录 HTTP 拆包 + 后台 WS 原子替换，重复帧不重取', async () => {
     const { frames, fetch } = setup();
     const before = await accountStore.ensure();
-    const login = await api.startCodexLogin({ method: 'deviceAuth' });
-    expect(fetch.mock.calls[1][0]).toBe('/api/codex-accounts/login?accountDelta=1');
+    const login = await startCodex();
+    expect(fetch.mock.calls[1][0]).toBe('/api/manage/logins');
     expect(current().revision).toBe(before.revision + 1);
     expect(current().families.codex.login?.status).toBe('waiting');
-    const result = await api.codexLogin(login.loginId);
-    expect(result.status).toBe('done');
-    expect(await api.currentAccountLogin('codex')).toBeNull();
+    const result = await manage.getLogin(login.flowId);
+    expect(result?.status).toBe('done');
+    expect((await manage.getLogin(login.flowId))?.waiting).toBeUndefined();
     expect(frames).toMatchObject([{ t: 'accounts.delta', delta: { baseRevision: before.revision + 1, revision: before.revision + 2 } }]);
     const after = current();
     accountStore.apply(frames[0].delta);
     expect(current()).toBe(after);
-    expect(after.rows.some(r => r.id === result.accountId)).toBe(true);
+    expect(after.rows.some(r => r.id === result?.accountId)).toBe(true);
     expect(fetch.mock.calls.filter(([url]) => url === '/api/accounts/snapshot')).toHaveLength(1);
     expect(after).toEqual(await api.accountSnapshot());
   });
@@ -143,21 +146,21 @@ describe('独立账号模拟协议', () => {
     await refreshAccount(key);
     expect(pro(current()).quota.status).toBe('ok');
     const target = { ...key, id: 'codex-api' };
-    await changeDisplayGroup({ op: 'create', family: 'codex', name: '备选' });
+    await manage.changeGroup({ op: 'create', family: 'codex', name: '备选' });
     const groupId = current().displayGroups[0].groupId;
-    await changeDisplayGroup({ op: 'set', ...target, groupId });
-    await api.setAccountDisabled(target.family, target.id, true);
+    await manage.setDisplayGroup(target.family, target.id, groupId);
+    await manage.setDisabled(target.family, target.id, true);
     expect(current().rows.find(r => r.id === target.id)).toMatchObject({ disabled: true, displayGroupId: groupId });
-    await changeDisplayGroup({ op: 'delete', family: 'codex', groupId });
+    await manage.changeGroup({ op: 'delete', family: 'codex', groupId });
     expect(current().rows.find(r => r.id === target.id)?.displayGroupId).toBeNull();
-    await expect(purgeAccount(target)).rejects.toThrow();
-    await expect(api.removeCodexAccount('default')).rejects.toThrow();
-    await expect(api.removeCodexAccount(key.id)).rejects.toThrow();
-    await api.removeCodexAccount(target.id);
+    await expect(manage.purge(target.family, target.id)).rejects.toThrow();
+    await expect(manage.removeAccount('codex', 'default')).rejects.toThrow();
+    await expect(manage.removeAccount('codex', key.id)).rejects.toThrow();
+    await manage.removeAccount('codex', target.id);
     expect(current().removed.some(r => r.id === target.id)).toBe(true);
     expect(current().rows.some(r => r.id === target.id)).toBe(false);
-    for (const body of [target, { ...target, force: false, confirm: 'purge' }]) expect((await post('/api/accounts/purge', body)).ok).toBe(false);
-    await purgeAccount(target);
+    for (const body of [target, { ...target, force: false, confirm: 'purge' }]) expect((await post('/api/manage/accounts/codex/codex-api/purge', body)).ok).toBe(false);
+    await manage.purge(target.family, target.id);
     expect(current().removed).toEqual(before.removed);
     expect(current()).toEqual(await api.accountSnapshot());
   });
@@ -167,49 +170,51 @@ describe('独立账号模拟协议', () => {
     const before = await accountStore.ensure();
     const old = before.rows.find(r => r.family === 'claude' && r.id === 'a2')!;
     const edit = { id: 'a2', authType: 'authToken' as const };
-    expect((await api.apiModelList(edit)).models.length).toBeGreaterThan(0);
-    await api.saveApiAccount({ ...edit, label: '编辑后' });
+    expect((await manage.previewApiModels(edit)).models.length).toBeGreaterThan(0);
+    const input = { kind: 'api', route: { place: 'host' }, accountId: edit.id, extra: { authType: edit.authType } } as const;
+    await manage.startLogin({ ...input, label: '编辑后' });
     expect(current().rows.find(r => r.id === edit.id)).toEqual({ ...old, label: '编辑后' });
-    await expect(api.saveApiAccount({ ...edit, baseUrl: 'https://new.invalid' })).rejects.toThrow();
-    const added = await api.saveApiAccount({ baseUrl: 'https://new.invalid/fixture-path', apiKey: 'fixture-input', authType: 'apiKey' });
-    expect(current().rows.some(r => r.id === added.id)).toBe(true);
+    await expect(manage.startLogin({ ...input, baseUrl: 'https://new.invalid' })).rejects.toThrow();
+    const added = await manage.startLogin({ kind: 'api', route: { place: 'host' }, baseUrl: 'https://new.invalid/fixture-path', apiKey: 'fixture-input', extra: { authType: 'apiKey' } });
+    expect(current().rows.some(r => r.id === added.accountId)).toBe(true);
     expect(JSON.stringify(current())).not.toMatch(/fixture-path|fixture-input/);
     expect(current()).toEqual(await api.accountSnapshot());
   });
 });
 
 describe('Kiro 显式登录与主动查看组件', () => {
-  const loginPath = '/api/kiro?loginOnly=1';
+  const loginPath = '/api/manage/logins/kiro-L1';
   const scopePath = '/api/components?scope=kiro';
-  const form = { login: null, enabled: true, imports: { kiroIde: true, kiroCli: false }, installed: true, job: null };
-  const readLogin = async (): Promise<KiroLoginStatus> => (await fetch(loginPath)).json();
+  const readLogin = () => manage.getLogin('kiro-L1');
   const readComponents = async (): Promise<ComponentList> => (await fetch(scopePath)).json();
 
   it('待授权只返回白名单副本，不轮询、不读取组件、不投递增量；取消后才显示安装状态', async () => {
     const { fetch, frames } = setup('dlg=kiro&state=waiting&kiroInstall=failed');
-    const status = await readLogin();
-    expect(status).toEqual({ login: { loginId: expect.any(String), accountId: null, status: 'waiting',
-      url: 'https://example.invalid/mock-kiro', userCode: 'ABCD-1234', error: null } });
-    const id = status.login!.loginId;
-    status.login!.status = 'done';
-    expect((await readLogin()).login?.status).toBe('waiting');
+    const status = (await readLogin())!;
+    expect(status).toMatchObject({ flowId: 'kiro-L1', accountId: null, status: 'waiting' });
+    expect(status.waiting).toEqual({ url: 'https://example.invalid/mock-kiro', userCode: 'ABCD-1234', input: 'none', openIn: null, authCode: 'none', prompt: null });
+    status.status = 'done';
+    expect((await readLogin())?.status).toBe('waiting');
     expect(fetch.mock.calls.map(([url]) => url)).toEqual([loginPath, loginPath]);
     expect(frames).toHaveLength(0);
-    expect(JSON.stringify(await api.accountSnapshot())).not.toMatch(/ABCD-1234|about:blank|kiro-L|example\.invalid\/mock-kiro/);
-    expect((await api.kiroStatus()).login).toEqual({ ...status.login, status: 'waiting' });
-    await api.kiroLoginCancel(id);
-    expect(await readLogin()).toEqual({ ...form, installed: false, job: 'failed' });
+    for (const data of [await api.accountSnapshot(), await manage.listLogins()]) {
+      expect(JSON.stringify(data)).not.toMatch(/ABCD-1234|about:blank|example\.invalid\/mock-kiro/);
+    }
+    expect(JSON.stringify(await api.accountSnapshot())).not.toContain('kiro-L');
+    expect(await readLogin()).toEqual({ ...status, status: 'waiting' });
+    await manage.cancelLogin(status.flowId);
+    expect(await readLogin()).toBeNull();
+    expect((await readComponents()).list[0]).toMatchObject({ installed: false, job: { state: 'failed' } });
   });
 
-  it.each(['form', 'failed'])('%s 不返回授权信息；旧无参查询仍返回完整原结构', async state => {
+  it.each(['form', 'failed'])('%s 不返回授权信息；管理摘要和组件资料分离', async state => {
     setup(`dlg=kiro&state=${state}`);
-    expect(await readLogin()).toEqual(form);
-    const legacy = await api.kiroStatus();
-    expect(legacy.service).toMatchObject({ enabled: true, accounts: 4, usable: 1 });
-    expect(legacy.imports).toEqual(form.imports);
-    expect(legacy.login).toEqual(state === 'failed' ? expect.objectContaining({ status: 'failed' }) : null);
+    expect((await readLogin())?.waiting).toBeUndefined();
+    expect(await manage.listLogins()).toEqual([]);
+    expect((await readLogin())?.status).toBe(state === 'failed' ? 'failed' : undefined);
     const scoped = await readComponents();
     expect(scoped.list.map(item => item.id)).toEqual(['kiro', 'kirocli']);
+    expect(scoped.list[0].service).toMatchObject({ enabled: true, accounts: { total: 4, usable: 1 } });
     expect(scoped).toEqual(await api.components());
     expect(await (await fetch('/api/components?group=runtime')).json()).toEqual(scoped);
   });
@@ -217,7 +222,7 @@ describe('Kiro 显式登录与主动查看组件', () => {
   it.each(['running', 'failed', 'missing'])('kiroInstall=%s 仅覆盖新查询的引擎，不污染 CLI 和旧资料', async install => {
     setup(`dlg=kiro&state=form&kiroInstall=${install}`);
     const job = install === 'missing' ? null : install;
-    expect(await readLogin()).toEqual({ ...form, installed: false, job });
+    expect(await readLogin()).toBeNull();
     const scoped = await readComponents();
     const legacy = await api.components();
     expect(legacy.list[0]).toMatchObject({ installed: true, version: '0.9.9', job: null });
@@ -231,7 +236,7 @@ describe('Kiro 显式登录与主动查看组件', () => {
   it('错值、重复、混用、附加参数或错误方法都拒绝，不回落旧响应或原始传输', async () => {
     installAccountSnapshotMock(new URLSearchParams('dlg=kiro&state=waiting'));
     for (const path of [
-      '/api/kiro?loginOnly=0', '/api/kiro?scope=kiro', `${loginPath}&loginOnly=1`, `${loginPath}&extra=1`,
+      `${loginPath}?kind=bad`, `${loginPath}?scope=kiro`, `${loginPath}?kind=a&kind=b`, `${loginPath}?extra=1`,
       '/api/components?scope=all', '/api/components?loginOnly=1', `${scopePath}&scope=kiro`, `${scopePath}&group=runtime`,
     ]) {
       const response = await fetch(new Request(`https://mock.invalid${path}`));
@@ -315,12 +320,12 @@ describe('模拟页安装边界', () => {
     const protectedAtClear: boolean[] = [];
     vi.spyOn(accountStore, 'clear').mockImplementation(() => {
       protectedAtClear.push(window.localStorage !== original && window.fetch !== blocked
-        && !window.__cosyeeLocalRemote && navigator.sendBeacon('/api/accounts') === false);
+        && !window.__cosyeeLocalRemote && navigator.sendBeacon('/api/manage/accounts') === false);
       clear();
     });
     const mock = installAccountSnapshotMock(new URLSearchParams());
     expect(protectedAtClear).toEqual([true]);
-    for (const path of ['/api/accounts', '/api/unknown', '/ws', 'https://external.invalid/assets/a.js']) {
+    for (const path of ['/api/manage/accounts', '/api/unknown', '/ws', 'https://external.invalid/assets/a.js']) {
       expect((await fetch(path)).ok).toBe(false);
       expect(() => new XMLHttpRequest().open('GET', path)).toThrow('禁止真实连接');
       expect(() => new EventSource(path)).toThrow('禁止真实连接');
@@ -403,6 +408,9 @@ it('账本管理入口也只取一份快照，账号时钟不受账本固定时�
   expect(document.querySelector('[role="dialog"][aria-label="管理账号、代理节点和虚拟机"]')).not.toBeNull();
   const rows = current().rows.filter(r => r.family === 'codex');
   expect(rows).toHaveLength(100);
+  await click([...document.querySelectorAll('.cz-am-nav__item')].find(el => el.textContent?.includes('Codex')));
+  expect([...document.querySelectorAll('[data-row]')].map(el => el.getAttribute('data-row')).sort()).toEqual(rows.map(r => r.id).sort());
+  expect(reads).toHaveBeenCalledTimes(1);
   expect(rows[0].quota.status).toBe('ok');
   expect(rows.map(r => r.quota.status)).toEqual(expect.arrayContaining(['failed', 'expired', 'resetPending']));
   expect(current().removed).toHaveLength(1);

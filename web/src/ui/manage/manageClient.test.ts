@@ -6,9 +6,10 @@ import { accountStore } from '../../core/accounts';
 import { socket } from '../../core/api';
 import type { ManageClient } from './client';
 
-vi.mock('../../core/accounts', () => ({
+vi.mock('../../core/accounts', async importOriginal => ({
+  ...await importOriginal<typeof import('../../core/accounts')>(),
   refreshAccount: vi.fn(),
-  accountStore: { getSnapshot: vi.fn(() => ({ revision: 1, rows: [], removed: [] })), ensure: vi.fn(),
+  accountStore: { getGeneration: () => 0, getSnapshot: vi.fn(() => ({ revision: 1, rows: [], removed: [] })), ensure: vi.fn(),
     subscribe: () => () => {}, apply: vi.fn(), reconnect: vi.fn() },
 }));
 vi.mock('../../core/api', () => ({ socket: { on: vi.fn(() => () => {}), onReconnect: () => () => {} },

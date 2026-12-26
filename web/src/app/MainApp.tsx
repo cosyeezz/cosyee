@@ -157,7 +157,7 @@ import { TransferNotice } from '../ui/transfer/TransferNotice';
 import { MailNotice } from '../ui/mail/MailNotice';
 import { usePanelWindowChannel } from '../ui/popout/usePanelWindowChannel';
 import { VaultHost } from '../ui/vault/VaultHost';
-import { ACCOUNT_AUTH_EVENT, finishProfileBinding, listenAccountAuthChannel, startAccountAuth } from '../ui/sidebar/authProfile';
+import { ACCOUNT_AUTH_EVENT, listenAccountAuthChannel, startAccountAuth } from '../ui/sidebar/authProfile';
 import { useEvolveFeed } from '../ui/evolve/useEvolveFeed';
 import { BootSkeleton, ContextSkeleton } from './BootSkeleton';
 import { draftDir, runStartInNewSession } from './startInNewSession';
@@ -816,7 +816,6 @@ export function MainApp() {
   vaultOpenRef.current = vaultOpen;
   useEffect(() => socket.on(m => {
     if (m.t === 'vault.lock' && m.state === 'locked') clearVaultUnlock();
-    if (m.t === 'accounts.login') finishProfileBinding(m.event);
   }), []);
 
   const openHub = useCallback(async (request: HubRequest) => {
@@ -1767,7 +1766,7 @@ export function MainApp() {
   const openEvolve = useCallback((target: string | null = null, tab?: import('../ui/evolve/model').EvolveTab) => {
     setEvolveOpen((prev) => ({ target, tab, nonce: (prev?.nonce ?? 0) + 1 }));
   }, []);
-  const [manage, closeManage] = useManageRequest();
+  const [manage, closeManage] = useManageRequest(accountIdentity);
   const openNetwork = useCallback(() => openManage({ initialTab: 'vm' }), []);
   // 引擎打不开时的「查看运行位置」：露出右侧栏，再由「运行设置」小节自己展开并滚到位
   const [placementLocate, setPlacementLocate] = useState(false);

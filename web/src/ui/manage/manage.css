@@ -1,4 +1,4 @@
-/* 统一配置页：外框和账号行沿用 AccountManager.css，这里只放新增的部分。 */
+/* 统一配置页：外框和账号行沿用 AccountRows.css，这里只放新增的部分。 */
 .cz-mg.cz-am { outline: none; }
 .cz-mg > .cz-acct-mgr__head { justify-content: flex-start; gap: var(--sp-3); flex-wrap: wrap; }
 .cz-mg > .cz-acct-mgr__head > .cz-acct-mgr__x { margin-left: auto; flex: none; }

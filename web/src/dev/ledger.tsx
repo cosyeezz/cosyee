@@ -4,7 +4,7 @@
 //   range=1d|7d|30d（总用量场景的初始范围）
 //   theme=dark|light
 //   expand=1（自动展开首个窗口）；scene=manager&count=4|100
-import { useEffect, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import type {
   LedgerBackend,
   LedgerSummaryRange,
@@ -610,8 +610,8 @@ installAccountSnapshotMock(new URLSearchParams(location.search), Date.now(), imp
 
 function LedgerManager({ onClose }: { onClose: () => void }) {
   const snapshot = useAccountSnapshot();
-  const [client] = useState(createMockManageClient);
-  return snapshot ? <ManageDialog client={client} onClose={onClose} /> : null;
+  const client = useMemo(() => snapshot && createMockManageClient('default', { snapshot }), [snapshot]);
+  return client ? <ManageDialog client={client} onClose={onClose} /> : null;
 }
 
 // 替换 api 方法（不连后端）

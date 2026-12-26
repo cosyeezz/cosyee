@@ -1,17 +1,17 @@
 // @vitest-environment jsdom
 import { MenuWithHost } from './ManageHost.testUtils';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { act, useState } from 'react';
+import { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
-import type { AccountEntry, AccountList, AccountLogin, ComponentList, ComponentStatus, KiroBalance, KiroLoginStatus } from '@cosyee/shared';
+import type { AccountEntry, AccountList, ComponentList, ComponentStatus, KiroBalance } from '@cosyee/shared';
 import { accountPage } from './AccountMenu';
-import { managerRowOf, managerSection, menuLabelsOf, rowAct } from './managerTestUtils';
+import { managerSection } from './managerTestUtils';
 vi.mock('../../core/manageClient', async () => ({ createManageClient: (await import('../../dev/manage/mock')).createMockManageClient }));
 
 
 /** 路由表不区分 refresh=1 / cached=1 / turn=1：找不到精确匹配时去掉这几个参数再找 */
 const routeKey = (key: string) => {
-  if (key.startsWith('GET /api/kiro?') || key.startsWith('GET /api/components?')) return key;
+  if (key.startsWith('GET /api/components?')) return key;
   const [path, qs] = key.split('?');
   if (!qs) return key;
   const p = new URLSearchParams(qs);
@@ -34,30 +34,13 @@ const flush = async () => {
   for (let i = 0; i < 6; i++) await act(async () => { await Promise.resolve(); });
 };
 const click = (el: Element) => act(() => { el.dispatchEvent(new MouseEvent('click', { bubbles: true })); });
-const press = (el: EventTarget, key: string) => act(() => {
-  el.dispatchEvent(new KeyboardEvent('keydown', { key, bubbles: true }));
-});
-const type = (el: HTMLInputElement, v: string) => act(() => {
-  Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(el, v);
-  el.dispatchEvent(new Event('input', { bubbles: true }));
-});
-const dlgBtn = (text: string) =>
-  [...document.querySelectorAll<HTMLButtonElement>('[role="dialog"] button')].find((b) => b.textContent?.trim() === text);
-const radioByText = (text: string) =>
-  [...document.querySelectorAll<HTMLButtonElement>('[role="radio"]')].find((b) => b.textContent?.includes(text));
-
 interface Call { method: string; url: string; body: unknown }
 let calls: Call[];
 let routes: Record<string, (body: unknown) => { status?: number; body: unknown }>;
 
-const loginOnly = 'GET /api/kiro?loginOnly=1';
 const scopeKiro = 'GET /api/components?scope=kiro';
 const install = 'POST /api/components/kiro/update';
 const requests = () => calls.map(c => `${c.method} ${c.url}`);
-const kiroForm = (over?: Partial<Extract<KiroLoginStatus, { login: null }>>): KiroLoginStatus => ({
-  enabled: true, installed: true, job: null, imports: { kiroIde: true, kiroCli: true }, login: null, ...over,
-});
-
 /** /api/components 里的 kiro.rs 一项；默认已安装、服务在跑 */
 const kiroComp = (over?: Partial<ComponentStatus>): ComponentStatus => ({
   id: 'kiro', name: 'kiro.rs', installed: true, custom: false, version: '0.9.8', latest: '0.9.8', updateAvailable: false,
@@ -84,10 +67,9 @@ beforeEach(() => {
     const body = init?.body ? JSON.parse(String(init.body)) : undefined;
     calls.push({ method, url, body });
     const fallback = { status: 404, body: { error: 'not found' } };
-    const wrapped = method === 'POST' && url.endsWith('?accountDelta=1');
-    const key = `${method} ${wrapped ? url.split('?')[0] : url}`;
+    const key = `${method} ${url}`;
     const r = (routes[key] ?? routes[routeKey(key)])?.(body) ?? fallback;
-    const result = wrapped && (r.status ?? 200) < 400 ? { value: r.body, revision: 1, delta: null } : r.body;
+    const result = r.body;
     return new Response(JSON.stringify(result), { status: r.status ?? 200 });
   }));
 });
@@ -123,16 +105,8 @@ describe('AccountMenu Kiro 集成', () => {
   /** 弹层额度看板里的一行 */
   const pickOf = (name: string) => [...document.querySelectorAll<HTMLElement>('.cz-acct-menu .cz-qb-row')]
     .find((b) => b.querySelector('.cz-qb-name')?.textContent === name);
-  const manager = () => document.querySelector<HTMLElement>('[role="dialog"][aria-label="管理账号"]');
-  /** Kiro 账号在管理面板的「API」服务商里 */
-  const cardOf = (name: string) => managerRowOf('Kiro', name);
   const btnIn = (el: Element | null | undefined, text: string) =>
     [...(el?.querySelectorAll<HTMLButtonElement>('button') ?? [])].find((b) => b.textContent === text);
-  /** 叠在管理面板上的登录对话框 */
-  const topDlg = () => [...document.querySelectorAll<HTMLElement>('[role="dialog"]')]
-    .filter((d) => d.getAttribute('aria-label') !== '管理账号' && !d.classList.contains('cz-sidebar__confirm'))
-    .at(-1) ?? null;
-
   it('弹层 Kiro 行只显示月度额度；管理面板卡片显示额度、凭据状态、重新登录，面板里一行 kiro.rs 状态', async () => {
     vi.useFakeTimers();
     const base = new Date(2026, 10, 24, 10, 0).getTime();
@@ -147,13 +121,12 @@ describe('AccountMenu Kiro 集成', () => {
       kiro: { method: 'apiKey', proxy: 'ready', error: null, credential: 'quota', credentialReason: 'QuotaExceeded' },
     });
     routes = {
-      'GET /api/accounts': () => ({ body: { list: [acctEntry({}), kiroOk, kiroFail], login: null } satisfies AccountList }),
-      'GET /api/usage?account=default': () => ({ body: { at: base, limits: [] } }),
-      'GET /api/kiro/balance?account=k1': () => ({
+      'seed:claude': () => ({ body: { list: [acctEntry({}), kiroOk, kiroFail], login: null } satisfies AccountList }),
+      'seed:quota:default': () => ({ body: { at: base, limits: [] } }),
+      'seed:quota:k1': () => ({
         body: { subscription: 'Kiro Pro', used: 120, limit: 500, resetsAt: base + 2 * 3_600_000 } satisfies KiroBalance,
       }),
-      'GET /api/kiro/balance?account=k2': () => ({ status: 500, body: { error: 'boom' } }),
-      [loginOnly]: () => ({ body: kiroForm() }),
+      'seed:quota:k2': () => ({ status: 500, body: { error: 'boom' } }),
       [scopeKiro]: () => compsOf(kiroComp({
         version: '0.9.9',
         service: { state: 'ready', error: null, enabled: true, outdated: false, port: 21395, accounts: { total: 2, usable: 1 } },
@@ -189,10 +162,9 @@ describe('AccountMenu Kiro 集成', () => {
       service: { state: 'stopped', error: null, enabled: false, outdated: true, port: null, accounts: { total: 1, usable: 0 } },
     });
     routes = {
-      'GET /api/accounts': () => ({ body: { list: [acctEntry({}), kiroAcc], login: null } satisfies AccountList }),
-      'GET /api/usage?account=default': () => ({ body: { at: 1, limits: [] } }),
-      'GET /api/kiro/balance?account=k1': () => ({ status: 500, body: { error: 'stopped' } }),
-      [loginOnly]: () => ({ body: kiroForm({ enabled: false }) }),
+      'seed:claude': () => ({ body: { list: [acctEntry({}), kiroAcc], login: null } satisfies AccountList }),
+      'seed:quota:default': () => ({ body: { at: 1, limits: [] } }),
+      'seed:quota:k1': () => ({ status: 500, body: { error: 'stopped' } }),
       [scopeKiro]: () => compsOf(comp),
     };
     await openManager();
@@ -208,7 +180,7 @@ describe('AccountMenu Kiro 集成', () => {
 
   it('管理面板：检查拿到全组件列表时拒绝展示和安装，仅点击重试后重新读取限定范围', async () => {
     routes = {
-      'GET /api/accounts': () => ({ body: { list: [acctEntry({})], login: null } }),
+      'seed:claude': () => ({ body: { list: [acctEntry({})], login: null } }),
       [scopeKiro]: () => ({ body: { list: [notInstalled(), kiroComp({ id: 'server' })] } }),
     };
     await openManager();
@@ -233,9 +205,9 @@ describe('AccountMenu Kiro 集成', () => {
       kiro: { method: 'builderId', proxy: 'stopped', error: null, credential: 'unknown' },
     });
     routes = {
-      'GET /api/accounts': () => ({ body: { list: [acctEntry({}), kiroAcc], login: null } satisfies AccountList }),
-      'GET /api/usage?account=default': () => ({ body: { at: 1, limits: [] } }),
-      'GET /api/kiro/balance?account=k1': () => ({ status: 500, body: { error: 'stopped' } }),
+      'seed:claude': () => ({ body: { list: [acctEntry({}), kiroAcc], login: null } satisfies AccountList }),
+      'seed:quota:default': () => ({ body: { at: 1, limits: [] } }),
+      'seed:quota:k1': () => ({ status: 500, body: { error: 'stopped' } }),
       [scopeKiro]: () => compsOf(notInstalled()),
       [install]: () => ({ body: notInstalled({ kind: 'install', state: 'running', error: null }) }),
     };

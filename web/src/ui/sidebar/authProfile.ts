@@ -3,7 +3,7 @@
 // - AuthProfileProvider / useAuthProfile()：由统一管理页包住当前登录流程，供 LoginLinkActions 读取/切换/记录实际打开内置浏览器授权的身份。
 // - 绑定记忆（localStorage 键 cz-account-auth-profiles）：仅在点击内置浏览器授权（opened）且官方登录成功（onDone）后按 `${family}:${accountId}` 记住，取消或失败不记忆；重新登录时按该绑定预选。
 import { createContext, useCallback, useContext, useState } from 'react';
-import type { AccountFamily, LoginFlowEvent } from '@cosyee/shared';
+import type { AccountFamily, LoginFlowEvent, LoginFlowView } from '@cosyee/shared';
 
 export const ACCOUNT_AUTH_EVENT = 'cosyee:account-auth';
 export const ACCOUNT_AUTH_CHANNEL = 'cosyee-account-auth';
@@ -148,10 +148,30 @@ export function saveAccountAuthProfile(family: AccountFamily, accountId: string,
 }
 
 // 登录可在关窗后完成；只暂存实际打开过的流程，不把地址、身份候选或未完成绑定写入存储。
-const openedProfiles = new Map<string, string>();
+const openedProfiles = new Map<string, { profile: string }>();
 export function markProfileOpened(flowId: string, profile: string) {
-  openedProfiles.set(flowId, profile);
+  openedProfiles.set(flowId, { profile });
   if (openedProfiles.size > 64) openedProfiles.delete(openedProfiles.keys().next().value!);
+}
+
+// 列表不含终态。仅对曾打开过浏览器的流程补读详情，分批限制重连并发。
+export async function recoverProfileBindings(getLogin: (id: string) => Promise<LoginFlowView | null>) {
+  const ids = [...openedProfiles];
+  for (let i = 0; i < ids.length; i += 4) {
+    await Promise.all(ids.slice(i, i + 4).map(async ([id, pending]) => {
+      if (openedProfiles.get(id) !== pending) return;
+      try {
+        const flow = await getLogin(id);
+        if (openedProfiles.get(id) !== pending) return;
+        if (!flow) discardProfileBinding(id);
+        else if (flow.flowId === id) finishProfileBinding(flow);
+      } catch { /* 暂时不可达时保留，等待广播或下次重连。 */ }
+    }));
+  }
+}
+
+export function clearPendingProfiles() {
+  openedProfiles.clear();
 }
 
 export function discardProfileBinding(flowId: string) {
@@ -159,7 +179,7 @@ export function discardProfileBinding(flowId: string) {
 }
 
 export function finishProfileBinding(flow: Pick<LoginFlowEvent, 'flowId' | 'status' | 'family' | 'accountId' | 'route'>) {
-  const profile = openedProfiles.get(flow.flowId);
+  const profile = openedProfiles.get(flow.flowId)?.profile;
   if (!profile || (flow.status !== 'done' && flow.status !== 'failed')) return;
   openedProfiles.delete(flow.flowId);
   if (flow.status === 'done' && flow.accountId && flow.route.place === 'host') {

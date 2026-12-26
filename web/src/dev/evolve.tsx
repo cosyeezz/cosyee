@@ -6,7 +6,6 @@
 // 接口还没就绪（404）时面板显示空态，不会崩。
 import { useEffect, useState } from 'react';
 import type {
-  AccountList,
   CliModelList,
   ContextSkill,
   EvolveChange,
@@ -38,15 +37,6 @@ import { EVOLVE_COMMAND, STATUS_TAB, targetLabel, type EvolveTab } from '../ui/e
 import { useEvolveFeed } from '../ui/evolve/useEvolveFeed';
 
 const MOCK = new URLSearchParams(location.search).get('mock');
-const MOCK_ACCOUNTS: AccountList = {
-  login: null,
-  list: [
-    { id: 'default', label: '主力订阅', name: '主力订阅', plan: 'Max', active: true, isDefault: true, loggedIn: true },
-    { id: 'api01', label: '公司 API', name: '公司 API', plan: null, active: false, isDefault: false, loggedIn: true, api: { baseUrl: 'https://api.anthropic.com', authType: 'apiKey', keyHint: '1234' } },
-    { id: 'kiro01', label: 'Kiro 测试', name: 'Kiro 测试', plan: null, active: false, isDefault: false, loggedIn: true, kiro: { method: 'idc', proxy: 'ready', error: null, credential: 'unknown' } },
-    { id: 'off01', label: '未登录号', name: '未登录号', plan: null, active: false, isDefault: false, loggedIn: false },
-  ],
-};
 const MOCK_MODELS: CliModelList = {
   models: [
     { value: 'sonnet', displayName: 'Sonnet 4.6', description: '均衡速度与能力', efforts: ['low', 'medium', 'high', 'max'] },
@@ -707,8 +697,6 @@ function installMock(src: boolean, withBugs: boolean) {
       const session = new URL(url, location.href).searchParams.get('session') ?? '';
       return json({ sessionId: session, cwd: mockStageCwd, summary: null });
     }
-    if (url.includes('/api/accounts/quota')) return json({});
-    if (url.includes('/api/accounts')) return json(MOCK_ACCOUNTS);
     if (url.includes('/api/models')) return json(MOCK_MODELS);
     if (url.includes('/api/evolve/skill-opt')) {
       const target = new URL(url, location.href).searchParams.get('target') ?? '';
