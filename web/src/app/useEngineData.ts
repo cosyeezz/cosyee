@@ -1,6 +1,6 @@
 import { useCallback, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { normalizeEffortId, normalizeEffortList, type AccountList, type AccountSnapshot, type Effort, type ModelListItem } from '@cosyee/shared';
-import { agyWindows, codebuddyWindows, codexWindows, creditBriefWindow, kiroWindows, type QuotaWindow } from '../ui/sidebar/AccountQuota';
+import { displayWindows, meterInfo, type QuotaWindow } from '../ui/sidebar/AccountQuota';
 import type { AvailQuota } from '../ui/header/accountAvail';
 import { claudeUsable } from '../ui/sidebar/accountParts';
 import { usePiModelVersions } from '../core/piModelVersions';
@@ -84,10 +84,11 @@ type NativeEngine = Exclude<EngineId, 'claude' | 'kirocli'>;
 
 const orNull = (windows: QuotaWindow[]) => (windows.length ? windows : null);
 
-/** CodeBuddy 的积分和观测到的限额合成一组窗口 */
-function codebuddyQuota(row?: Lists['codebuddy']['list'][number]) {
-  const brief = creditBriefWindow(row?.credits);
-  return orNull([...(brief ? [brief] : []), ...codebuddyWindows(row?.quota ?? [])]);
+function selectable(q: NonNullable<AccountSnapshot['rows'][number]['unifiedQuota']>) {
+  const ws = displayWindows(q);
+  if (!q.windows.some(w => w.kind === 'credit')) return orNull(ws);
+  const brief = ws.find(w => w.key.startsWith('cr:') && w.label === '今日') ?? ws.find(w => w.key === 'cr:total');
+  return orNull([...(brief ? [brief] : []), ...ws.filter(w => w.key.startsWith('cb:'))]);
 }
 
 /** 只有从未指定账号时才取 active。失效的绑定必须由用户显式改绑。 */
@@ -97,24 +98,23 @@ export function selectedAccount(data: EngineAccountList | null, id?: string | nu
   return entry && !entry.disabled && !data?.unknownLogin?.has(entry.id) && claudeUsable(entry, Date.now()) ? entry : undefined;
 }
 
-/** quotaOf 省略 = 没有按窗口计算的额度（Pi、只有钱包余额的 DeepSeek Harness） */
 function engineList<K extends NativeEngine>(
   engine: K, snapshot: AccountSnapshot | null, data: Lists[K] | undefined,
-  quotaOf?: (row: Lists[K]['list'][number]) => AvailQuota | null, versions?: ReadonlyMap<string, number>,
+  versions?: ReadonlyMap<string, number>,
 ): EngineAccountList | null {
   if (!data || !snapshot) return null;
   const list: readonly Lists[K]['list'][number][] = data.list;
   const modelKeys = new Map<string, string>();
   const unknownLogin = new Set<string>();
+  const quotas: NonNullable<EngineAccountList['quotas']> = Object.create(null);
   for (const row of snapshot.rows) {
     if (row.family !== engine) continue;
+    quotas[row.id] = row.unifiedQuota ? selectable(row.unifiedQuota) : null;
     if (row.login.status === 'unknown') unknownLogin.add(row.id);
     if (!row.disabled && row.login.status === 'loggedIn') {
       modelKeys.set(row.id, JSON.stringify([row.login.lastLoginAt, row.family === 'pi' ? [row.provider, versions?.get(row.id)] : null]));
     }
   }
-  const quotas: NonNullable<EngineAccountList['quotas']> = Object.create(null);
-  for (const a of list) quotas[a.id] = quotaOf?.(a) ?? null;
   return {
     list: list.map((a) => ({
       id: a.id, label: a.label, name: a.label || ('email' in a ? a.email : null) || ('nickname' in a ? a.nickname : null) || ('providerName' in a ? a.providerName : a.id),
@@ -128,18 +128,18 @@ function engineList<K extends NativeEngine>(
 
 function claudeList(snapshot: AccountSnapshot, lists: Lists): EngineAccountList {
   const quotas: NonNullable<EngineAccountList['quotas']> = Object.create(null);
-  const linked = new Map(lists.codebuddy.list.map(a => [a.id, a]));
+  const unified = new Map(snapshot.rows.flatMap(r => 'credits' in r && r.unifiedQuota ? [[r.id, r.unifiedQuota] as const] : []));
   const unknownLogin = new Set<string>();
   for (const row of snapshot.rows) {
     if (row.family !== 'claude') continue;
     if (row.login.status === 'unknown') unknownLogin.add(row.id);
     if (row.login.status !== 'loggedIn') continue;
     if (row.codebuddy) {
-      quotas[row.id] = codebuddyQuota(linked.get(row.codebuddy.accountId));
-    } else if (row.quota.status === 'ok') {
-      const value = row.quota.value;
-      if (value.kind === 'claude') quotas[row.id] = value.info;
-      else quotas[row.id] = orNull(kiroWindows(value.info));
+      const q = unified.get(row.codebuddy.accountId);
+      quotas[row.id] = q ? selectable(q) : null;
+    } else if (row.unifiedQuota && row.quota.status === 'ok') {
+      quotas[row.id] = row.unifiedQuota.family === row.family && !row.unifiedQuota.windows.length
+        ? meterInfo(row.unifiedQuota) : selectable(row.unifiedQuota);
     }
   }
   // 虚拟机里登录的 Kiro 账号只能用官方命令行，不能给 Claude 会话用
@@ -158,7 +158,7 @@ function kiroList(snapshot: AccountSnapshot): EngineAccountList {
   const list = rows.map(({ row, kiro }) => {
     if (kiro.kirocli === undefined) unknownLogin.add(row.id);
     if (!row.disabled && kiro.kirocli) modelKeys.set(row.id, JSON.stringify([row.login.lastLoginAt]));
-    quotas[row.id] = row.quota.status === 'ok' && row.quota.value.kind === 'kiro' ? orNull(kiroWindows(row.quota.value.info)) : null;
+    quotas[row.id] = row.quota.status === 'ok' && row.unifiedQuota ? selectable(row.unifiedQuota) : null;
     return {
       id: row.id, label: row.label, name: row.label || kiro.email || row.name || row.id, plan: row.plan,
       active: row === active?.row, disabled: row.disabled, loggedIn: kiro.kirocli === true, isDefault: false,
@@ -175,11 +175,11 @@ export function useEngineAccountLists(snapshot: AccountSnapshot | null): EngineA
   const claude = useMemo(() => snapshot && lists ? claudeList(snapshot, lists) : null,
     // eslint-disable-next-line react-hooks/exhaustive-deps
     [lists?.claude, lists?.codebuddy]);
-  const agy = useMemo(() => engineList('agy', snapshot, lists?.agy, a => a.quota ? agyWindows(a.quota) : null), [lists?.agy]);
-  const codex = useMemo(() => engineList('codex', snapshot, lists?.codex, a => a.quota ? codexWindows(a.quota) : null), [lists?.codex]);
+  const agy = useMemo(() => engineList('agy', snapshot, lists?.agy), [lists?.agy]);
+  const codex = useMemo(() => engineList('codex', snapshot, lists?.codex), [lists?.codex]);
   const versions = usePiModelVersions();
-  const pi = useMemo(() => engineList('pi', snapshot, lists?.pi, undefined, versions), [lists?.pi, versions]);
-  const codebuddy = useMemo(() => engineList('codebuddy', snapshot, lists?.codebuddy, codebuddyQuota), [lists?.codebuddy]);
+  const pi = useMemo(() => engineList('pi', snapshot, lists?.pi, versions), [lists?.pi, versions]);
+  const codebuddy = useMemo(() => engineList('codebuddy', snapshot, lists?.codebuddy), [lists?.codebuddy]);
   const dsh = useMemo(() => engineList('dsh', snapshot, lists?.dsh), [lists?.dsh]);
   // Kiro 行在 Claude 族里，跟着 Claude 列表一起更新
   const kirocli = useMemo(() => snapshot && kiroList(snapshot), [lists?.claude]);

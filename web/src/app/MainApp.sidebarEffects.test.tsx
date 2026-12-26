@@ -6,6 +6,7 @@ import type { AccountRow, AccountSnapshot, ServerMsg, SessionActivity, SessionSu
 import { api, socket } from '../core/api';
 import { accountStore } from '../core/accounts';
 import { hasOpenLayer } from '../ui/sidebar/useDismiss';
+import { mockQuota } from '../dev/accountSnapshotMock';
 import * as meter from '../ui/usage/UsageMeter';
 import { clearActivitySummary, peekActivitySummary } from '../core/activitySummary';
 import { MainApp, useSessionActivitySync, useSessionCostsAndUsage } from './MainApp';
@@ -92,7 +93,7 @@ describe('主会话轮末额度', () => {
   const ring = () => host.querySelector<HTMLButtonElement>('.cz-usage__btn');
   const update = (row: AccountRow) => {
     const baseRevision = accountStore.getSnapshot()!.revision;
-    return emit({ t: 'accounts.delta', delta: { baseRevision, revision: baseRevision + 1, upserts: [row], removals: [] } });
+    return emit({ t: 'accounts.delta', delta: { baseRevision, revision: baseRevision + 1, upserts: [{ ...row, unifiedQuota: mockQuota(row) }], removals: [] } });
   };
   async function mount(rows: AccountRow[], overrides: Partial<SessionSummary> | null = {}) {
     vi.setSystemTime(now);
@@ -105,7 +106,7 @@ describe('主会话轮末额度', () => {
     vi.spyOn(socket, 'on').mockImplementation(fn => { listeners.add(fn); return () => { listeners.delete(fn); }; });
     const state = { installed: true, duplicates: 0, login: null };
     const snapshot: AccountSnapshot = {
-      revision: 1, rows, removed: [], apiGroups: {}, displayGroups: [], delegateDefaults: {},
+      revision: 1, rows: rows.map(row => ({ ...row, unifiedQuota: mockQuota(row) })), removed: [], apiGroups: {}, displayGroups: [], delegateDefaults: {},
       families: { claude: state, agy: state, codex: state, dsh: state, pi: state,
         codebuddy: { ...state, localImport: { available: false, nickname: null, added: false } } },
     };
@@ -164,7 +165,7 @@ describe('主会话轮末额度', () => {
     expect(usage.mock.calls).toEqual([[false, 's1', 'default', 'turn', 'claude']]);
     expect(ring()?.title).toContain('43%');
     await update(claude(51));
-    await emit({ t: 'accounts.delta', delta: { baseRevision: 1, revision: 2, upserts: [claude(97)], removals: [] } });
+    await emit({ t: 'accounts.delta', delta: { baseRevision: 1, revision: 2, upserts: [{ ...claude(97), unifiedQuota: mockQuota(claude(97)) }], removals: [] } });
     expect(ring()?.title).toContain('51%');
     await act(async () => finish({ ...info(99), at: now - 16 * 60_000 }));
     expect(ring()?.title).toContain('51%');

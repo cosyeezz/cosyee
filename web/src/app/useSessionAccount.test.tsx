@@ -50,7 +50,10 @@ const common = (id: string, label = id) => ({
   login: { status: 'loggedIn' as const, checkedAt: null, expiresAt: null, lastLoginAt: null },
 });
 const unavailable = { status: 'unavailable', checkedAt: null, fetchedAt: null, value: null } as const;
+import { mockQuota } from '../dev/accountSnapshotMock';
+
 function snapshot(rows: AccountRow[]): AccountSnapshot {
+  rows = rows.map(row => ({ ...row, unifiedQuota: mockQuota(row) }));
   const state = { installed: true, duplicates: 0, login: null };
   return {
     revision: 1, rows, removed: [], apiGroups: {}, displayGroups: [], delegateDefaults: {},

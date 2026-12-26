@@ -4,7 +4,29 @@
 // 名称统一：Claude 的会话窗口和 Antigravity 的 5 小时窗口都叫「5h」，周额度叫「本周」，Kiro 的月度额度叫「本月」。
 // 颜色阈值沿用输入框里的额度面板（severity：normal / warning / critical → 主题色 / 警告色 / 危险色）。
 // 进度条第一次出现时从 0 长到目标值（transform: scaleX + @starting-style），数据刷新时从当前值平滑过渡，减少动态效果时不动。
-import type { CSSProperties, ReactNode } from 'react';
+import { createContext, useContext, type CSSProperties, type ReactNode } from 'react';
+import type { UnifiedQuotaSnapshot } from '@cosyee/shared';
+
+/** 旧管理弹窗仍按分族传参；菜单卡片由源行提供同一份统一快照。 */
+export const CardQuota = createContext<UnifiedQuotaSnapshot | undefined>(undefined);
+
+export function displayWindows(q: UnifiedQuotaSnapshot): QuotaWindow[] {
+  return q.windows.flatMap(w => w.usedPercent == null ? [] : [{ ...w, percent: w.usedPercent }]);
+}
+
+const meterTitles: Partial<Record<UnifiedQuotaSnapshot['family'], 'standard' | 'model'>> = {
+  claude: 'standard', codex: 'model', agy: 'model',
+};
+
+export function meterInfo(q: UnifiedQuotaSnapshot): UsageInfo {
+  return { at: q.sampledAt ?? 0, limits: q.windows.flatMap(w => {
+    if (w.usedPercent == null) return [];
+    const kind = meterTitles[q.family] === 'standard' && (w.kind === 'session' || w.kind === 'weekly') ? w.kind : 'scoped';
+    return [{ kind, percent: w.usedPercent, severity: w.severity, resetsAt: w.resetsAt,
+      ...(kind === 'scoped' ? { model: w.group ? `${w.group} · ${w.label}` : w.label } : {}),
+      ...(w.allowance !== undefined ? { allowance: w.allowance } : {}), ...(w.shares ? { shares: w.shares } : {}) }];
+  }) };
+}
 import type { AgyQuota, CodeBuddyCredits, CodeBuddyQuotaObserved, CodexQuota, DshAccountEntry, DshQuota, DshWallet, KiroBalance, QuotaRemainTone, UsageInfo, UsageSeverity } from '@cosyee/shared';
 import { clampQuotaPercent, classifyAgyWindow, CODEBUDDY_CNY_PER_CREDIT, codexWindowLabel, quotaRemainTone, quotaSeverity } from '@cosyee/shared';
 import { formatCredits, formatCreditsDelta } from '../checkin/credits';
@@ -93,22 +115,29 @@ export function creditWindows(c: CodeBuddyCredits | undefined, now = Date.now())
     .map((g) => {
       const percent = clampQuotaPercent((g.used / g.total) * 100);
       const slice = isSliceGroup(g);
-      const expiry = g.expiresAt && g.expiresAt > now ? expiryText(g.expiresAt, now) : null;
-      const farReset = g.resetsAt && g.resetsAt - now > 2 * DAY ? `${shortDate(g.resetsAt)}重置` : undefined;
       return {
         key: `cr:${g.kind || g.name}`,
         label: slice ? '今日' : creditGroupLabel(g.name, g.kind),
         percent,
         severity: quotaSeverity(percent),
         resetsAt: g.resetsAt ?? null,
-        resetText: expiry ?? farReset,
-        tip: `${slice ? '今日切片额度' : g.name}：已用 ${formatCredits(g.used)} / ${formatCredits(g.total)} ≈ ${cny(g.used)}，剩余 ${formatCredits(g.remain)} ≈ ${cny(g.remain)}（${PRICE_NOTE}）${
-          g.resetsAt ? `；${formatAbsoluteTime(g.resetsAt)} 重置` : ''
-        }${g.expiresAt && g.expiresAt > now ? `；最早 ${formatAbsoluteTime(g.expiresAt)} 过期，届时作废 ${formatCredits(g.expiringCredits ?? 0)} 积分` : ''}`,
+        ...creditText(g, now),
       };
     });
   // 今日切片放最前
   return [...ws.filter((w) => w.label === '今日'), ...ws.filter((w) => w.label !== '今日')];
+}
+
+function creditText(g: NonNullable<CodeBuddyCredits['groups']>[number], now: number) {
+  const slice = isSliceGroup(g);
+  const expiry = g.expiresAt && g.expiresAt > now ? expiryText(g.expiresAt, now) : null;
+  const farReset = g.resetsAt && g.resetsAt - now > 2 * DAY ? `${shortDate(g.resetsAt)}重置` : undefined;
+  return {
+        resetText: expiry ?? farReset,
+        tip: `${slice ? '今日切片额度' : g.name}：已用 ${formatCredits(g.used)} / ${formatCredits(g.total)} ≈ ${cny(g.used)}，剩余 ${formatCredits(g.remain)} ≈ ${cny(g.remain)}（${PRICE_NOTE}）${
+          g.resetsAt ? `；${formatAbsoluteTime(g.resetsAt)} 重置` : ''
+        }${g.expiresAt && g.expiresAt > now ? `；最早 ${formatAbsoluteTime(g.expiresAt)} 过期，届时作废 ${formatCredits(g.expiringCredits ?? 0)} 积分` : ''}`,
+  };
 }
 
 const DAY = 86_400_000;
@@ -312,27 +341,30 @@ function LinesSkeleton() {
 
 /** Claude 订阅账号的全部额度（管理面板） */
 export function AccountQuota({ state, now }: { state: QuotaState; now?: number }) {
+  const unified = useContext(CardQuota);
   if (state.status === 'loading') return <LinesSkeleton />;
   if (state.status !== 'ok') {
     return <span className="cz-acctq__hint">{state.status === 'fail' ? '额度读取失败' : '暂无额度信息'}</span>;
   }
-  return <QuotaLines windows={claudeWindows(state.info)} now={now} />;
+  return <QuotaLines windows={unified ? displayWindows(unified) : claudeWindows(state.info)} now={now} />;
 }
 
 /** Antigravity 账号的全部额度（管理面板 / 悬浮卡）；showUpdated 为真时在底部显示「x 分钟前更新」 */
 export function AgyQuotaView({ quota, now, showUpdated }: { quota: AgyQuota; now?: number; showUpdated?: boolean }) {
+  const unified = useContext(CardQuota);
   const updated = showUpdated && quota.at > 0 ? formatRelativeTime(quota.at, now) : null;
   const footer = updated ? (
     <span className="cz-acctq__updated" title={`更新于 ${formatAbsoluteTime(quota.at)}`}>
       {updated === '刚刚' ? '刚刚更新' : `${updated}更新`}
     </span>
   ) : null;
-  return <QuotaLines windows={agyWindows(quota)} now={now} footer={footer} />;
+  return <QuotaLines windows={unified ? displayWindows(unified) : agyWindows(quota)} now={now} footer={footer} />;
 }
 
 /** Codex 账号的全部额度（管理面板 / 悬浮卡） */
 export function CodexQuotaView({ quota, now }: { quota: CodexQuota; now?: number }) {
-  const ws = codexWindows(quota);
+  const unified = useContext(CardQuota);
+  const ws = unified ? displayWindows(unified) : codexWindows(quota);
   if (!ws.length) return <span className="cz-acctq__hint">暂无额度信息</span>;
   return <QuotaLines windows={ws} now={now} />;
 }
@@ -344,9 +376,15 @@ export function CodexQuotaView({ quota, now }: { quota: CodexQuota; now?: number
  * - 底部一行「剩余 x 积分 ≈ ¥y · x 分钟前更新」；两者都没有时显示「暂无积分信息」。
  */
 export function CodeBuddyQuotaView({ quota, credits, now }: { quota: readonly CodeBuddyQuotaObserved[] | undefined; credits?: CodeBuddyCredits; now?: number }) {
-  const ws = [...creditWindows(credits, now), ...codebuddyWindows(quota ?? [], -Infinity)];
+  const unified = useContext(CardQuota);
+  if (unified) credits = unified.detail && 'credits' in unified.detail ? unified.detail.credits : undefined;
+  const ws = unified ? displayWindows(unified).filter(w => w.key !== 'cr:total' || !credits?.groups?.length)
+    .map(w => {
+      const group = credits?.groups?.find(g => `cr:${g.kind || g.name}` === w.key);
+      return group ? { ...w, ...creditText(group, now ?? Date.now()) } : w;
+    }) : [...creditWindows(credits, now), ...codebuddyWindows(quota ?? [], -Infinity)];
   if (!ws.length && !credits) return <span className="cz-acctq__hint">暂无积分信息</span>;
-  const observedAt = Math.max(0, ...(quota ?? []).map((x) => x.at));
+  const observedAt = Math.max(0, ...(unified ? unified.windows.filter(w => w.key.startsWith('cb:')).map(w => w.sampledAt ?? 0) : (quota ?? []).map(x => x.at)));
   const at = credits?.at || observedAt;
   const ago = at > 0 ? formatRelativeTime(at, now) : null;
   const agoText = ago ? (ago === '刚刚' ? '刚刚更新' : `${ago}更新`) : '';
@@ -393,7 +431,8 @@ const walletDetail = (w: DshWallet): string =>
  * 底部注明更新时间；DeepSeek 按量计费，没有百分比额度。自定义 Base URL 的 API Key 不查余额。
  */
 export function DshQuotaView({ a, now }: { a: DshAccountEntry; now?: number }) {
-  const q = a.quota;
+  const unified = useContext(CardQuota);
+  const q = unified ? unified.detail && 'balance' in unified.detail && 'wallets' in unified.detail.balance ? unified.detail.balance : null : a.quota;
   if (a.baseUrl) {
     return <span className="cz-acctq__hint" title={`请求发往 ${a.baseUrl}，不是 DeepSeek 官方地址，不查询余额`}>自定义地址 · 不查询余额</span>;
   }
@@ -401,7 +440,7 @@ export function DshQuotaView({ a, now }: { a: DshAccountEntry; now?: number }) {
     return a.loggedIn === null ? <LinesSkeleton /> : <span className="cz-acctq__hint">暂无余额信息 · 按量计费</span>;
   }
   if (!q.wallets.length) return <span className="cz-acctq__hint">账户没有余额 · 按量计费</span>;
-  const low = dshBalanceLow(q);
+  const low = unified ? unified.windows.some(w => w.severity === 'critical') : dshBalanceLow(q);
   const ago = formatRelativeTime(q.fetchedAt, now);
   return (
     <span className="cz-acctq-lines">
@@ -424,8 +463,9 @@ export function DshQuotaView({ a, now }: { a: DshAccountEntry; now?: number }) {
 
 /** Kiro 账号的额度（管理面板）；失败时显示「额度读取失败」 */
 export function KiroQuotaView({ state, now }: { state: KiroBalanceState; now?: number }) {
+  const unified = useContext(CardQuota);
   if (state.status === 'loading') return <LinesSkeleton />;
   if (state.status !== 'ok') return <span className="cz-acctq__hint">额度读取失败</span>;
-  const windows = kiroWindows(state.info);
+  const windows = unified ? displayWindows(unified) : kiroWindows(state.info);
   return windows.length ? <QuotaLines windows={windows} now={now} /> : <span className="cz-acctq__hint">暂无额度信息</span>;
 }

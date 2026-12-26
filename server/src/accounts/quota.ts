@@ -97,7 +97,7 @@ export function kiroQuotaToUnified(
     return { family: 'kiro', windows: [], sampledAt: null, unavailableReason: 'no_data' };
   }
   if (!Number.isFinite(bal.used) || bal.used < 0 || !Number.isFinite(bal.limit) || bal.limit <= 0) {
-    return { family: 'kiro', windows: [], sampledAt, unavailableReason: 'invalid_limit' };
+    return { family: 'kiro', windows: [], sampledAt, detail: { kind: 'kiro', balance: bal }, unavailableReason: 'invalid_limit' };
   }
   const resetsAt = typeof bal.resetsAt === 'number' && Number.isFinite(bal.resetsAt) ? bal.resetsAt : null;
   const expired = expiredReason(resetsAt, now);
@@ -130,7 +130,7 @@ export function agyQuotaToUnified(quota: AgyQuota | null | undefined, now = Date
   const windows: UnifiedQuotaWindow[] = [];
   for (const g of quota.groups) {
     for (const b of g.buckets ?? []) {
-      if (typeof b.percent !== 'number' || !Number.isFinite(b.percent)) continue;
+      if (!Number.isFinite(b.percent) || b.percent < 0 || b.percent > 100) continue;
       const resetsAt = typeof b.resetsAt === 'number' && Number.isFinite(b.resetsAt) ? b.resetsAt : null;
       const cls = classifyAgyWindow(b.window);
       const usedPercent = limitPercent(b.percent);
@@ -182,7 +182,7 @@ export function codexQuotaToUnified(quota: CodexQuota | null | undefined, now = 
       ['secondary', g.secondary],
     ];
     for (const [slot, w] of slots) {
-      if (!w || typeof w.usedPercent !== 'number' || !Number.isFinite(w.usedPercent)) continue;
+      if (!w || !Number.isFinite(w.usedPercent) || w.usedPercent < 0 || w.usedPercent > 100) continue;
       const resetsAt = typeof w.resetsAt === 'number' && Number.isFinite(w.resetsAt) ? w.resetsAt : null;
       const cls = classifyCodexWindow(w.windowMins, slot);
       const usedPercent = clampQuotaPercent(w.usedPercent);

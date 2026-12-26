@@ -2640,8 +2640,8 @@ export function MainApp() {
       // 旧接口只有采集时间，不能区分失败保留值。只通知采集，结果由账号快照下发。
       void api.usage(false, turnSession, usageId, 'turn', usageKind).catch(() => {});
     }
-    return snapshotUsageForMeter(usageRow, Date.now());
-  }, [usageId, usageKind, usageTarget, turnSession, usageRow]);
+    return usageSnapshot;
+  }, [usageId, usageKind, usageTarget, turnSession, usageRow, usageSnapshot]);
   /** 任一账号生效的模型映射（会话悬浮卡片用）；订阅账号 / 没配映射 = null */
   const accountModelMapOf = useCallback((id: string) => {
     const a = accounts?.list.find((x) => x.id === id);

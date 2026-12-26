@@ -2,8 +2,12 @@
 import { act } from 'react';
 import { createRoot } from 'react-dom/client';
 import { describe, expect, it } from 'vitest';
-import type { CodeBuddyCredits } from '@cosyee/shared';
-import { CodeBuddyQuotaView, creditBriefWindow, creditWindows, KiroQuotaView, kiroWindows, remainTone, remainingOf, tightestWindow, type QuotaWindow } from './AccountQuota';
+import { accountAvail } from '../header/accountAvail';
+import { snapshotUsageForMeter } from '../usage/UsageMeter';
+import { buildBoard, snapshotDisplay } from './quotaBoardData';
+import { displayWindows, meterInfo } from './AccountQuota';
+import type { AccountEntry, AccountRow, UnifiedQuotaSnapshot, CodeBuddyCredits } from '@cosyee/shared';
+import { AccountQuota, CodeBuddyQuotaView, creditBriefWindow, creditWindows, KiroQuotaView, kiroWindows, remainTone, remainingOf, tightestWindow, type QuotaWindow } from './AccountQuota';
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -15,6 +19,37 @@ function renderText(el: React.ReactElement): string {
   act(() => root.unmount());
   return text;
 }
+
+it('显示对照：订阅显示剩余，月额度显示已用和上限', () => {
+  const info = { at: 1, limits: [{ kind: 'session' as const, percent: 42, severity: 'critical' as const, resetsAt: null }] };
+  expect(renderText(<AccountQuota state={{ status: 'ok', info }} />)).toContain('剩余58%');
+  expect(renderText(<KiroQuotaView state={{ status: 'ok', info: { used: 42, limit: 100, subscription: 'Pro', resetsAt: null } }} />)).toContain('已用42 / 100');
+});
+
+it.each(['claude', 'kiro', 'agy', 'codex', 'codebuddy', 'dsh', 'pi'] as const)('统一展示数据：%s', family => {
+  const q: UnifiedQuotaSnapshot = { family, sampledAt: 10, unavailableReason: null, windows: [{
+    kind: 'session', key: 'session', label: '5h', resetsAt: null, sampledAt: 10, severity: 'critical',
+    unavailableReason: null, usedPercent: 42,
+  }] };
+  if (family === 'pi') q.windows = [];
+  if (family === 'dsh') q.windows[0] = { ...q.windows[0], kind: 'balance', usedPercent: null, amount: 0 };
+  const ws = displayWindows(q);
+  const avail = accountAvail({ quota: ws }, 11);
+  if (family === 'pi' || family === 'dsh') {
+    expect(avail.windows).toEqual([]); expect(meterInfo(q).limits).toEqual([]); return;
+  }
+  expect(ws[0]).toMatchObject({ percent: 42, severity: 'critical' });
+  expect(avail.windows[0]).toMatchObject({ remain: 58, severity: 'critical' });
+  if (family !== 'claude') return;
+  const row: AccountRow = { id: 'a', family, name: null, label: '', plan: null, active: true, disabled: false,
+    isDefault: true, maxRuns: 1, delegateDefault: false, displayGroupId: null, showInQuota: true,
+    login: { status: 'loggedIn', checkedAt: 10, expiresAt: null, lastLoginAt: null }, unifiedQuota: q,
+    quota: { status: 'ok', checkedAt: 10, fetchedAt: 10, value: { kind: 'claude', info: { at: 10, limits: [] } } } };
+  expect(snapshotUsageForMeter(row, 11)?.limits[0]).toMatchObject({ percent: 42, severity: 'critical' });
+  const board = buildBoard({ ...snapshotDisplay([row]), now: 11, claude: [{ id: 'a', loggedIn: true } as AccountEntry],
+    agy: null, codex: null, codebuddy: null, dsh: null });
+  expect(board[0].rows[0].lines?.[0]).toMatchObject({ left: 58, severity: 'critical' });
+});
 
 const credits: CodeBuddyCredits = {
   credits: 5226.09,

@@ -25,6 +25,7 @@ import { AccountManager, type AddDialogKind } from './AccountManager';
 import { agyTitle, codebuddyTitle, codexTitle, dshTitle, entryTitle, piTitle, loginPending } from './accountParts';
 import type { AccountsFocus } from '../setup/open';
 import { AccountFace } from './AccountFace';
+import { CardQuota } from './AccountQuota';
 import { QuotaBoard, QuotaBoardFoot, VaultBoardFoot } from './QuotaBoard';
 import { openVaultDialog, useVaultStatus } from '../../core/vault/store';
 import { vaultTone } from '../vault/vaultTone';
@@ -606,7 +607,7 @@ export function AccountMenu({ account, remote = false, initialOpen = false, auth
       )}
 
       <AccountCardLayer ctrl={card}>{current && cardBody && <>
-        {cardBody}
+        <CardQuota.Provider value={current.unifiedQuota}>{cardBody}</CardQuota.Provider>
         {cardNote(current.family === 'codebuddy' ? '观测' : '额度', current.quota)}
         {current.family === 'codebuddy' && cardNote('积分', current.credits)}
       </>}</AccountCardLayer>

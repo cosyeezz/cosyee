@@ -1,10 +1,10 @@
 // 输入框右下角的订阅额度：一个小圆环（颜色随最紧张的那条限制变化），点开看当前会话 / 本周 / 模型专属额度。
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
-import type { AccountRow, CodexQuotaWindow, UsageInfo, UsageLimit } from '@cosyee/shared';
+import type { AccountRow, UsageInfo, UsageLimit } from '@cosyee/shared';
 import { quotaSeverity } from '@cosyee/shared';
 import { scheduleIdle } from '../../core/idle';
 import { leavingProps, usePresence } from '../motion/usePresence';
-import { agyWindows, codexWindows } from '../sidebar/AccountQuota';
+import { meterInfo } from '../sidebar/AccountQuota';
 import { useDismiss } from '../sidebar/useDismiss';
 import { limitTitle, resetText, worstLimit } from './format';
 import './UsageMeter.css';
@@ -56,27 +56,9 @@ export function usageForMeter(info: UsageInfo, now?: number): UsageInfo {
   return { ...info, limits };
 }
 
-// codexWindows 会将百分比夹到 0–100，先剔除原始值异常的窗口，保留同组的有效窗口。
-const codexWindow = (w: CodexQuotaWindow | null) => w && validPercent(w.usedPercent) ? w : null;
-
 export function snapshotUsageForMeter(row: AccountRow, now: number): UsageInfo | null {
-  if (row.quota.status !== 'ok') return null;
-  if (row.family === 'claude') {
-    const value = row.quota.value;
-    return value.kind === 'claude' ? usageForMeter(value.info, now) : null;
-  }
-  if (row.family !== 'agy' && row.family !== 'codex') return null;
-  const windows = row.family === 'agy' ? agyWindows(row.quota.value) : codexWindows({
-    ...row.quota.value,
-    groups: row.quota.value.groups.map(g => ({ ...g, primary: codexWindow(g.primary), secondary: codexWindow(g.secondary) })),
-  });
-  return usageForMeter({
-    at: row.family === 'agy' ? row.quota.value.at : row.quota.value.fetchedAt,
-    limits: windows.map(w => ({
-      kind: 'scoped', model: w.group ? `${w.group} · ${w.label}` : w.label,
-      percent: w.percent, severity: w.severity, resetsAt: w.resetsAt,
-    })),
-  }, now);
+  if (row.quota.status !== 'ok' || !row.unifiedQuota) return null;
+  return usageForMeter(meterInfo(row.unifiedQuota), now);
 }
 
 export function UsageMeter({ load, running, usageTarget = load, usageSnapshot }: UsageMeterProps) {

@@ -7,13 +7,14 @@ import { pickSessionAndWeekWindows, selectAgyBoardWindows, selectCodexBoardWindo
 import type { BrandKind } from '../icons/BrandIcon';
 import { fmtCountdown } from '../usage/format';
 import {
-  agyWindows, claudeWindows, codebuddyWindows, codexWindows, creditBriefWindow, dshBalanceLow, formatMoney, kiroWindows, remainingOf, tightestWindow,
+  displayWindows, meterInfo, formatMoney, remainingOf, tightestWindow,
   type KiroBalanceState, type QuotaState, type QuotaWindow,
 } from './AccountQuota';
 import { agyTitle, claudeKind, claudeUsable, codebuddyTitle, codexPlan, codexTitle, dshTitle, entryTitle, kiroIssue, planChip } from './accountParts';
 
 /** 看板行里的一条窗口 */
 export interface BoardLine {
+  severity: QuotaWindow['severity'];
   key: string;
   /** 短名：5h / 7d / 本月 / 积分 / 今日 */
   label: string;
@@ -61,13 +62,10 @@ export interface BoardGroup {
 /** 窗口名统一成短写：5 小时 → 5h，本周 / 每周 → 7d */
 export const shortWin = shortQuotaWindowLabel;
 
-/** DeepSeek 余额低于这个数（元 / 美元）标红 */
-export const DSH_LOW_AMOUNT = 5;
-
 /** 窗口 → 行的额度部分；没有窗口算读取失败 */
 function fromWindows(ws: QuotaWindow[], now: number): Pick<BoardRow, 'left' | 'fail' | 'lines'> {
   if (!ws.length) return { left: null, fail: true };
-  const lines = ws.map((w): BoardLine => ({ key: w.key, label: shortWin(w.label), left: remainingOf(w), reset: windowReset(w, now) }));
+  const lines = ws.map((w): BoardLine => ({ key: w.key, severity: w.severity, label: shortWin(w.label), left: remainingOf(w), reset: windowReset(w, now) }));
   return { left: Math.min(...lines.map((l) => l.left)), lines };
 }
 
@@ -115,13 +113,15 @@ export function snapshotDisplay(rows?: readonly AccountRow[]) {
   for (const row of rows ?? []) {
     sources.set(`${row.family}:${row.id}`, row);
     if (row.family !== 'claude') continue;
-    const value = row.quota.value;
-    if (value?.kind === 'kiro') kiroBalances[row.id] = { status: 'ok', info: value.info };
-    else if (row.kiro) {
-      if (row.quota.status === 'failed') kiroBalances[row.id] = { status: 'fail' };
+    const q = row.unifiedQuota;
+    if (q) {
+      if (q.detail?.kind === 'kiro') kiroBalances[row.id] = { status: 'ok', info: q.detail.balance };
+      else if (row.kiro) {
+        if (row.quota.status === 'failed') kiroBalances[row.id] = { status: 'fail' };
+      } else quotas[row.id] = q.sampledAt != null ? { status: 'ok', info: meterInfo(q) }
+        : { status: row.quota.status === 'failed' ? 'fail' : 'none' };
+      continue;
     }
-    else quotas[row.id] = value?.kind === 'claude' ? { status: 'ok', info: value.info }
-      : { status: row.quota.status === 'failed' ? 'fail' : 'none' };
   }
   return { sources, quotas, kiroBalances };
 }
@@ -150,6 +150,7 @@ export function hasQuotaData(kind: 'claude' | 'api' | 'kiro' | 'agy' | 'codex' |
 export function buildBoard(i: BoardInput): BoardGroup[] {
   const { now } = i;
   const groups: BoardGroup[] = [];
+  const snapshot = (family: string, id: string) => i.sources?.get(`${family}:${id}`)?.unifiedQuota;
   const byLeft = (a: BoardRow, b: BoardRow) => (a.left ?? 101) - (b.left ?? 101);
 
   const claudeRows = i.claude
@@ -161,7 +162,8 @@ export function buildBoard(i: BoardInput): BoardGroup[] {
       if (!usable) return { ...base, left: null, fail: true, issue: a.loggedIn ? '登录过期' : '需要登录' };
       if (!q || q.status === 'loading') return { ...base, left: null };
       if (q.status !== 'ok') return { ...base, left: null, fail: true };
-      return { ...base, ...fromWindows(sessionAndWeek(claudeWindows(q.info)), now) };
+      const u = snapshot('claude', a.id);
+      return { ...base, ...fromWindows(sessionAndWeek(u ? displayWindows(u) : []), now) };
     });
   if (claudeRows.length) groups.push({ kind: 'claude', title: 'Claude 订阅', unit: '剩余', rows: claudeRows.sort(byLeft) });
 
@@ -174,7 +176,8 @@ export function buildBoard(i: BoardInput): BoardGroup[] {
       if (!a.loggedIn) return { ...base, left: null, fail: true, issue: '需要登录' };
       if (!b || b.status === 'loading') return { ...base, left: null };
       if (b.status !== 'ok') return { ...base, left: null, fail: true };
-      const windows = kiroWindows(b.info);
+      const u = snapshot('claude', a.id);
+      const windows = u ? displayWindows(u) : [];
       return windows.length ? { ...base, ...fromWindows(windows, now) } : { ...base, left: null, noWindow: true };
     });
   if (kiroRows.length) groups.push({ kind: 'kiro', title: 'Kiro', unit: '剩余', rows: kiroRows.sort(byLeft) });
@@ -182,26 +185,33 @@ export function buildBoard(i: BoardInput): BoardGroup[] {
   const agyRows = (i.agy ?? []).filter(shown).map((a): BoardRow => {
     const base = { key: `g:${a.id}`, name: agyTitle(a), plan: a.plan };
     if (a.loggedIn === false) return { ...base, left: null, fail: true, issue: '需要登录' };
-    if (!a.quota) return { ...base, left: null };
-    return { ...base, ...fromWindows(agyBoardWindows(agyWindows(a.quota)), now) };
+    const u = snapshot('agy', a.id);
+    if (u?.sampledAt == null) return { ...base, left: null };
+    return { ...base, ...fromWindows(agyBoardWindows(displayWindows(u)), now) };
   });
   if (agyRows.length) groups.push({ kind: 'agy', title: 'Antigravity', unit: '剩余', rows: agyRows.sort(byLeft) });
 
   const codexRows = (i.codex ?? []).filter((a) => shown(a) && hasQuotaData('codex', a)).map((a): BoardRow => {
     const base = { key: `x:${a.id}`, name: codexTitle(a), plan: codexPlan(a) };
     if (a.loggedIn === false) return { ...base, left: null, fail: true, issue: '需要登录' };
-    if (!a.quota) return { ...base, left: null };
-    return { ...base, ...fromWindows(codexBoardWindows(codexWindows(a.quota)), now) };
+    const u = snapshot('codex', a.id);
+    if (u?.sampledAt == null) return { ...base, left: null };
+    return { ...base, ...fromWindows(codexBoardWindows(displayWindows(u)), now) };
   });
   if (codexRows.length) groups.push({ kind: 'codex', title: 'Codex', unit: '剩余', rows: codexRows.sort(byLeft) });
 
   const cbRows = (i.codebuddy ?? []).filter(shown).map((a): BoardRow => {
     const base = { key: `b:${a.id}`, name: codebuddyTitle(a), plan: a.plan };
     if (a.loggedIn === false) return { ...base, left: null, fail: true, issue: '需要登录' };
-    const w = creditBriefWindow(a.credits) ?? tightestWindow(codebuddyWindows(a.quota ?? [], -Infinity));
-    if (!w) return a.credits || a.quota ? { ...base, left: null, fail: true } : { ...base, left: null };
+    const u = snapshot('codebuddy', a.id);
+    if (!u) return { ...base, left: null };
+    const credits = u.detail?.kind === 'codebuddy' ? u.detail.credits : undefined;
+    const ws = displayWindows(u);
+    const w = ws.find(w => w.key.startsWith('cr:') && w.label === '今日') ?? ws.find(w => w.key === 'cr:total')
+      ?? tightestWindow(ws.filter(w => w.key.startsWith('cb:')));
+    if (!w) return u.sampledAt != null ? { ...base, left: null, fail: true } : { ...base, left: null };
     // 积分总进度没有重置时间：取各积分类别里最早的重置时间
-    const resets = w.key === 'cr:total' ? (a.credits?.groups ?? []).map(g => g.resetsAt).filter((t): t is number => t != null) : [];
+    const resets = w.key === 'cr:total' ? (credits?.groups ?? []).map(g => g.resetsAt).filter((t): t is number => t != null) : [];
     const withReset = resets.length ? { ...w, resetsAt: Math.min(...resets) } : w;
     return { ...base, ...fromWindows([withReset], now) };
   });
@@ -210,12 +220,12 @@ export function buildBoard(i: BoardInput): BoardGroup[] {
   const dshRows = (i.dsh ?? []).filter((a) => shown(a) && hasQuotaData('dsh', a)).map((a): BoardRow => {
     const base = { key: `d:${a.id}`, name: dshTitle(a), plan: a.authMode === 'apiKey' ? 'API' : null };
     if (a.loggedIn === false) return { ...base, left: null, fail: true, issue: '需要登录' };
-    const q = a.quota;
-    if (!q) return { ...base, left: null };
-    if (!q.wallets.length) return { ...base, left: null, fail: true };
-    const w = q.wallets[0];
-    const low = dshBalanceLow(q) || q.wallets.every((x) => x.total < DSH_LOW_AMOUNT);
-    return { ...base, left: 100, money: formatMoney(w.total, w.currency), low, ...(low ? { issue: '余额不足' } : {}) };
+    const u = snapshot('dsh', a.id);
+    if (u?.sampledAt == null) return { ...base, left: null };
+    const w = u.windows[0];
+    if (!w?.currency || w.amount == null) return { ...base, left: null, fail: true };
+    const low = u.windows.some(w => w.severity === 'critical');
+    return { ...base, left: 100, money: formatMoney(w.amount, w.currency), low, ...(low ? { issue: '余额不足' } : {}) };
   });
   if (dshRows.length) groups.push({ kind: 'dsh', title: 'DeepSeek', unit: '余额', rows: dshRows });
 

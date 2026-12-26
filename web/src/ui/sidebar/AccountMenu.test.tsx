@@ -8,6 +8,7 @@ import { AccountMenu, accountPage, agySubtitle, agyTitle, apiMapNote, entrySubti
 import { SessionRow } from './SessionRow';
 import * as motion from '../motion/reduced';
 
+import { withMockQuota } from '../../dev/accountSnapshotMock';
 import { accountStore, useAppAccountSnapshot } from '../../core/accounts';
 import { fixtureDelta, menuFetch } from './accountMenuFixture';
 import { formatAbsoluteTime } from './formatTime';
@@ -2125,7 +2126,7 @@ describe('账号悬浮详情卡', () => {
     calls.length = 0;
     act(() => accountStore.apply({ baseRevision: snap.revision, revision: snap.revision + 1, removals: [],
       families: { codebuddy: { ...snap.families.codebuddy, installed: true } },
-      upserts: [cb, { ...main, codebuddy: { accountId: 'cb', loggedIn: true } }] }));
+      upserts: [withMockQuota(cb), { ...main, codebuddy: { accountId: 'cb', loggedIn: true } }] }));
     const pick = rowOf('观测账号')!;
     expect(pick.textContent).toContain('77%');
     expect(pick.querySelector('.cz-qb-reset')?.textContent).toBe('');
@@ -2233,11 +2234,11 @@ describe('账号悬浮详情卡', () => {
     if (source.family !== 'claude') throw new Error('缺少测试账号');
     const at = Date.now() - 120_000;
     calls.length = 0;
-    act(() => accountStore.apply({ baseRevision: snap.revision, revision: snap.revision + 1, removals: [], upserts: [{
+    act(() => accountStore.apply({ baseRevision: snap.revision, revision: snap.revision + 1, removals: [], upserts: [withMockQuota({
       ...source, name: '无月度窗口', kiro: { method: 'builderId', proxy: 'ready', credential: 'unknown' },
       quota: { status: 'ok', checkedAt: at, fetchedAt: at, value: { kind: 'kiro',
         info: { subscription: 'Pro', used: 0, limit: 0, resetsAt: null } } },
-    }] }));
+    })] }));
     const check = (el: Element) => {
       expect(el.textContent).toContain('暂无额度信息');
       expect(el.textContent).not.toMatch(/%|查询失败|读取失败|读取中|已用0/);
@@ -2267,11 +2268,11 @@ describe('账号悬浮详情卡', () => {
       const now = Date.now();
       const at = now - (status === 'expired' ? 3600_000 : 120_000);
       calls.length = 0;
-      act(() => accountStore.apply({ baseRevision: snap.revision, revision: snap.revision + 1, removals: [], upserts: [{
+      act(() => accountStore.apply({ baseRevision: snap.revision, revision: snap.revision + 1, removals: [], upserts: [withMockQuota({
         ...source, name: '历史月度窗口', kiro: { method: 'builderId', proxy: 'ready', credential: 'unknown' },
         quota: { status, checkedAt: now, fetchedAt: at, value: { kind: 'kiro',
           info: { subscription: 'Pro', used: 12, limit: 50, resetsAt: status === 'resetPending' ? now - 1 : null } } },
-      }] }));
+      })] }));
       const pick = pickOf('历史月度窗口')!;
       expect(pctOf(pick)).toBe('76%');
       expect(pick.textContent).toContain(issue);
