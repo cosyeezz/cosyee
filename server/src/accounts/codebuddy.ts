@@ -31,7 +31,7 @@ import { killTree, watchProxyChild } from '../cli/process.js';
 import { isTesting } from '../engine/runtime/diagnostic.js';
 import { withGatewayDomainEnv } from '../proxy/env.js';
 import { codebuddySpawnSpec, resolveCodeBuddy } from '../delegate/codebuddy.js';
-import type { CodeBuddyQuota } from '../delegate/usage/codebuddyUsage.js';
+import type { CodeBuddyQuota } from '../engine/adapters/codebuddy/requestUsage.js';
 import { codebuddyAccountsRoot, pathKey } from '../paths.js';
 import { type Json, LineSplitter } from '../transcript.js';
 import { ACCOUNT_ID_RE, HttpError, effectiveDefaultAccount, type StateStore, type StoredAccount } from '../workspaces.js';

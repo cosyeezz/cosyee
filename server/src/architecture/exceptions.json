@@ -103,12 +103,6 @@
       "reason": "适配器复用旧委派协议/工具，下沉到 engine/shared 或适配器内部后清除"
     },
     {
-      "from": "server/src/engine/adapters/codebuddy/host.ts",
-      "to": "server/src/delegate/usage/codebuddyUsage.ts",
-      "kind": "type",
-      "reason": "适配器复用旧委派协议/工具，下沉到 engine/shared 或适配器内部后清除"
-    },
-    {
       "from": "server/src/engine/adapters/codex/common/host.ts",
       "to": "server/src/accounts/isolated.ts",
       "kind": "value",

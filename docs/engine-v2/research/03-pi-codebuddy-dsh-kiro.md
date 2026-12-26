@@ -104,8 +104,8 @@
   | 账号与登录目录 | 独立假 home、平台凭据目录、`.codebuddy` 配置，登录用 ACP `authenticate`。`server/src/paths.ts:94-97`、`server/src/accounts/codebuddy-env.ts:41-54,112-135`、`server/src/accounts/codebuddy.ts:700-716,974-978` | 有 CLI 登录 | 跨 OS 映射同一份目录，隔离每会话运行配置 |
   | 额度查询 | 账户 credits/checkin 查询，另有 transcript 观测的额度状态。`server/src/server.ts:1548-1580`、`server/src/checkin/service.ts:475-515` | 宿主 Web API 与本地观测 | 带实际账号和出口查询，标注采集来源和时间 |
   | 会话换账号 | A9，迁移原生 transcript 与旁档。`server/src/delegate/migrate/codebuddy.ts:46-112` | 宿主迁移 | 等旧进程停写，验证目标能 load 后更新绑定 |
-  | 每轮用量 | 按调用解析输入、输出、缓存、reasoning、credits，合并仅含 cost 的后续帧。`server/src/delegate/usage/codebuddyUsage.ts:97-169,185-212` | 有，`usage_update` | 保留 hydrate race 的防护，按调用去重、逐轮汇总 |
-  | 上下文占用 | `usage_update.used/size`。`server/src/delegate/acpPool.ts:674-726`、`server/src/delegate/usage/codebuddyUsage.ts:97-169` | 有，随已上报使用量 | 无值报未知，区分模型窗口与实际占用 |
+  | 每轮用量 | 按调用解析输入、输出、缓存、reasoning、credits，合并仅含 cost 的后续帧。`server/src/engine/adapters/codebuddy/requestUsage.ts:97-169,185-212` | 有，`usage_update` | 保留 hydrate race 的防护，按调用去重、逐轮汇总 |
+  | 上下文占用 | `usage_update.used/size`。`server/src/delegate/acpPool.ts:674-726`、`server/src/engine/adapters/codebuddy/requestUsage.ts:97-169` | 有，随已上报使用量 | 无值报未知，区分模型窗口与实际占用 |
   | 标题 | A9，无原生改名接线 | 未知 | 宿主统一标题 |
   | 后台任务 | A9，委派隐藏任务和定时工具。`server/src/accounts/codebuddy-env.ts:59-69` | 帮助有后台相关参数，ACP 生命周期未知 | 先报告宿主任务，验证 CLI 任务后再声明 |
   
