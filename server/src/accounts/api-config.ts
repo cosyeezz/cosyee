@@ -4,6 +4,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import type { AccountApi } from './database.js';
 import { type AccountApiInfo, type ApiAuthType, type ApiModelMap, type ApiModelTarget, type KiroLoginMethod, MODEL_ALIASES, type ModelAlias } from '@cosyee/shared';
+import { cleanLabel } from './label.js';
 
 export const API_FILE = 'cosyee-api.json';
 export const OFFICIAL_HOST = 'api.anthropic.com';
@@ -295,7 +296,6 @@ export function apiInfo(cfg: ApiConfig): AccountApiInfo {
 
 /** 模型 id：可见 ASCII，不含空白与引号（第三方的 provider/model、model:tag 都要放过） */
 const MODEL_ID_RE = /^[A-Za-z0-9._:/@+[\]-]{1,120}$/;
-const LABEL_MAX = 40;
 const EXTRA_MAX = 30;
 
 function cleanModelId(v: unknown): string | null {
@@ -313,7 +313,7 @@ function cleanTarget(v: unknown): ApiModelTarget | null {
   const o = v as Record<string, unknown>;
   const id = cleanModelId(o.id);
   if (!id) return null;
-  const label = typeof o.label === 'string' ? o.label.replace(/[\r\n\t]+/g, ' ').trim().slice(0, LABEL_MAX) : '';
+  const label = cleanLabel(o.label);
   return { id, ...(label ? { label } : {}), ...(o.m1 === true ? { m1: true } : {}) };
 }
 

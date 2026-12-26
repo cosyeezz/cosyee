@@ -34,6 +34,7 @@ import type {
 } from './types.js';
 import type { NetworkRouteCheckResult } from './facade.js';
 import { AccountBusyFault } from './types.js';
+import { cleanLabel } from './label.js';
 
 export const DEFAULT_LOGIN_TIMEOUT_MS = 10 * 60_000;
 export const DEFAULT_CLEANUP_TIMEOUT_MS = 5_000;
@@ -1149,13 +1150,11 @@ export class LoginFlowManager {
     flow.committing = true;
     this.clearTimeoutTimer(flow);
 
-    const textOf = (value: unknown): string => (typeof value === 'string' ? value.trim() : '');
-
     // 占用已取得：之后的每一步（包括读取登录结果）都在 try 里，任何抛错都会归还占用
     const task = (async () => {
       try {
         const dir = outcome.dir;
-        const label = (textOf(flow.input.label) || textOf(outcome.label) || requestedId).slice(0, 64);
+        const label = cleanLabel(flow.input.label) || cleanLabel(outcome.label) || requestedId;
         const vmRef: AccountRef | null = flow.route.place === 'vm'
           ? {
             machine: this.deps.machineId,

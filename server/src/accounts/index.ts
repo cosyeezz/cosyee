@@ -50,6 +50,7 @@ import {
   writeFileAtomic,
   type SubagentSpaceOptions,
 } from './subagent-space.js';
+import { cleanLabel } from './label.js';
 
 export const DEFAULT_ID = 'default';
 const claudeKey = (id: string) => ({ family: 'claude' as const, id });
@@ -94,7 +95,6 @@ function projectApi(cfg: ApiConfig): AccountApi {
   }
 }
 
-const LABEL_MAX = 40;
 const LOGIN_TIMEOUT_MS = 10 * 60_000;
 /** 虚拟机里首次登录可能要先装好 Claude */
 const VM_START_TIMEOUT_MS = 15 * 60_000;
@@ -501,10 +501,6 @@ export function findLoginUrl(raw: string): string | null {
 
 function newId(): string {
   return crypto.randomBytes(5).toString('hex');
-}
-
-function cleanLabel(v: unknown): string {
-  return typeof v === 'string' ? v.replace(/[\r\n\t]+/g, ' ').trim().slice(0, LABEL_MAX) : '';
 }
 
 /** 限制一次列表刷新同时打开的文件或向服务商发出的请求，保留输入顺序。 */

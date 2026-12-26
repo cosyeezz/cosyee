@@ -513,13 +513,12 @@ export class KiroService {
     if (this.login.busy() || this.vmLogin?.active()) throw fault('CONFLICT', '已有一个登录正在进行，请完成或取消后再试', { retryable: true });
     const db = this.accounts.accountDb;
     if (!db) throw new Error('Kiro 登录未接入账号库');
+    const committed = this.accounts.loginCommitted;
+    if (!committed) throw new Error('Kiro 登录未接入提交通知');
     const driver = ctx.route.place === 'vm' ? this.vmLogin : this.login;
     if (!driver) throw new HttpError(409, '虚拟机不可用');
     const relogin = ctx.mode === 'relogin';
-    const attempt = new KiroAttempt(ctx, db, () => {
-      if (this.accounts.loginCommitted) this.accounts.loginCommitted(ctx.accountId, relogin);
-      else this.accounts.runtimeChanged?.();
-    });
+    const attempt = new KiroAttempt(ctx, db, () => committed.call(this.accounts, ctx.accountId, relogin));
     let method = ctx.method;
     let region = ctx.extra?.region;
     let startUrl = ctx.extra?.startUrl;

@@ -51,8 +51,8 @@ import {
   cleanupDshSessionFile,
   toLastTest,
 } from './reset-probe.js';
+import { cleanLabel } from './label.js';
 
-const LABEL_MAX = 40;
 /** 平台授权链接 10 分钟有效，这里取同样的上限 */
 const LOGIN_TIMEOUT_MS = 10 * 60_000;
 const REQUEST_TIMEOUT_MS = 15_000;
@@ -149,10 +149,6 @@ export interface DshAccountsDeps {
 
 function newId(): string {
   return crypto.randomBytes(5).toString('hex');
-}
-
-function cleanLabel(v: unknown): string {
-  return typeof v === 'string' ? v.replace(/[\r\n\t]+/g, ' ').trim().slice(0, LABEL_MAX) : '';
 }
 
 function cleanText(v: string | null, max: number): string | null {

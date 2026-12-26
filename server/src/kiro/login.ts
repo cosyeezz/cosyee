@@ -33,12 +33,12 @@ import {
   sanitizeKiroError,
 } from './sanitize.js';
 import { type SocialAuth, type SocialProvider, startSocialAuth } from './social.js';
+import { cleanLabel } from '../accounts/label.js';
 
 const BUILDER_ID_START_URL = 'https://view.awsapps.com/start';
 const DEFAULT_REGION = 'us-east-1';
 const LOGIN_TIMEOUT_MS = 10 * 60_000;
 const OIDC_REQ_TIMEOUT_MS = 15_000;
-const LABEL_MAX = 40;
 
 const OIDC_SCOPES = [
   'codewhisperer:completions',
@@ -134,10 +134,6 @@ export function defaultKiroCliDbPath(platform: NodeJS.Platform = process.platfor
     return path.join(os.homedir(), 'Library', 'Application Support', 'kiro-cli', 'data.sqlite3');
   }
   return path.join(os.homedir(), '.local', 'share', 'kiro-cli', 'data.sqlite3');
-}
-
-function cleanLabel(v: unknown): string {
-  return typeof v === 'string' ? v.replace(/[\r\n\t]+/g, ' ').trim().slice(0, LABEL_MAX) : '';
 }
 
 function newLoginId(): string {

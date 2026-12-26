@@ -257,7 +257,7 @@ describe('Codex 管理器与门面', () => {
     expect(r.onChanged).toHaveBeenCalledTimes(1);
     r.resume();
     const same = await r.start();
-    expect(old).toThrow(expect.objectContaining({ error: expect.objectContaining({ code: 'CONFLICT', retryable: true }) }));
+    expect(old).toThrow(expect.objectContaining({ status: 409, message: '已有一个登录正在进行' }));
     same.complete();
     expect((await same.wait('failed')).error).toContain('已经添加');
     r.db.write([{ op: 'place', key, place: 'vm' }]);

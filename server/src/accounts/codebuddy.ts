@@ -57,8 +57,8 @@ import {
   cleanupCodeBuddySessionFile,
   toLastTest,
 } from './reset-probe.js';
+import { cleanLabel } from './label.js';
 
-const LABEL_MAX = 40;
 /** CLI 自己的网页登录超时约 5 分钟，这里多留一点 */
 const LOGIN_TIMEOUT_MS = 6 * 60_000;
 const PROBE_TIMEOUT_MS = 20_000;
@@ -210,10 +210,6 @@ export interface CodeBuddyAccountsDeps {
 
 function newId(): string {
   return crypto.randomBytes(5).toString('hex');
-}
-
-function cleanLabel(v: unknown): string {
-  return typeof v === 'string' ? v.replace(/[\r\n\t]+/g, ' ').trim().slice(0, LABEL_MAX) : '';
 }
 
 function killProc(proc: ChildProcess): void {

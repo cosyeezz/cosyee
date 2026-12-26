@@ -70,8 +70,8 @@ import {
   TEST_TIMEOUT_MS,
   toLastTest,
 } from './reset-probe.js';
+import { cleanLabel } from './label.js';
 
-const LABEL_MAX = 40;
 const LOGIN_TIMEOUT_MS = 10 * 60_000;
 const ORPHAN_MAX_AGE_MS = 60 * 60_000;
 const CANCEL_KILL_GRACE_MS = 1500;
@@ -150,10 +150,6 @@ interface LoginJob {
 
 function newId(): string {
   return crypto.randomBytes(5).toString('hex');
-}
-
-function cleanLabel(v: unknown): string {
-  return typeof v === 'string' ? v.replace(/[\r\n\t]+/g, ' ').trim().slice(0, LABEL_MAX) : '';
 }
 
 function killProc(proc: ChildProcess): void {

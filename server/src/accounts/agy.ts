@@ -33,8 +33,8 @@ import { EngineFault, fault } from '../engine/contract.js';
 import { removeLink } from './links.js';
 import { recordAgyQuotaSnapshot } from '../ledger/collect/agy.js';
 import { delegateQuota } from '../delegate/quota.js';
+import { cleanLabel } from './label.js';
 
-const LABEL_MAX = 40;
 const LOGIN_TIMEOUT_MS = 10 * 60_000;
 /** 虚拟机里首次登录可能要先装好 Antigravity */
 const VM_START_TIMEOUT_MS = 15 * 60_000;
@@ -298,10 +298,6 @@ export function readTokenEmail(dir: string): string | null {
 
 function newId(): string {
   return crypto.randomBytes(5).toString('hex');
-}
-
-function cleanLabel(v: unknown): string {
-  return typeof v === 'string' ? v.replace(/[\r\n\t]+/g, ' ').trim().slice(0, LABEL_MAX) : '';
 }
 
 function killProc(proc: ChildProcess): void {

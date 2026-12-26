@@ -807,7 +807,7 @@ describe('AccountFacade 七类+API 五种结局与并发/脱敏（B2/B3）', () 
       const initialCount = db.snapshot().accounts.length;
 
       // 1. 成功
-      const fOk = facade.startLogin({ kind, route: { place: 'host' }, label: `${kind}-ok` });
+      const fOk = facade.startLogin({ kind, route: { place: 'host' }, label: ` ${kind}\n${'长'.repeat(60)}` });
       const dOk = await waitFor(() => driver.logins[0]);
       expect(hasStagingMarker(dOk.ctx.dir)).toBe(true);
       expect(db.snapshot().accounts.length).toBe(initialCount);
@@ -823,6 +823,7 @@ describe('AccountFacade 七类+API 五种结局与并发/脱敏（B2/B3）', () 
       });
       expect(okDone.accountId).toBe(dOk.ctx.accountId);
       expect(db.snapshot().accounts.length).toBe(initialCount + 1);
+      expect(db.snapshot().accounts.find(a => a.id === okDone.accountId)?.label).toBe(`${kind} ${'长'.repeat(60)}`.slice(0, 40));
       expect(fs.existsSync(dOk.ctx.dir)).toBe(true);
       expect(hasStagingMarker(dOk.ctx.dir)).toBe(false);
       expect(vmLifecycle.activeLeases()).toBe(0);

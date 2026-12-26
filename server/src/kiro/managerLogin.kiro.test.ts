@@ -137,7 +137,7 @@ function setup(timeout = 5000) {
     return facade.getLogin(flowId)!.accountId!;
   };
   const resources = () => [groups.length, keys.length, creds.length];
-  return { store, adapter, pending, start, wait, ready: () => !!finish, row, db, facade, service, changed, cli, request, calls, creds, resources, rootDir, get ctx() { return ctx; },
+  return { accounts, store, adapter, pending, start, wait, ready: () => !!finish, row, db, facade, service, changed, cli, request, calls, creds, resources, rootDir, get ctx() { return ctx; },
     async finish(code = 0, who = 'one') { identity = who; await vi.waitFor(() => expect(finish).toBeTypeOf('function'), { interval: 5 });
       finish(code); finish = undefined as never; } };
 }
@@ -237,6 +237,20 @@ it('Kiro 从虚拟机换到密钥登录必须重新填写密钥', async () => {
   if (move.status !== 'login-started') throw new Error('需要登录');
   await h.wait(move.flow.flowId, 'failed');
   expect(h.facade.getLogin(move.flow.flowId)?.error).toContain('重新填写');
+});
+
+it.each([
+  ['accountDb', 'Kiro 登录未接入账号库'],
+  ['loginCommitted', 'Kiro 登录未接入提交通知'],
+] as const)('Kiro 门面登录缺少 %s 时直接报错，不退回旧通知', async (hook, message) => {
+  const h = setup();
+  const runtimeChanged = vi.fn();
+  Object.assign(h.accounts, { [hook]: undefined, runtimeChanged });
+  const ctx = { mode: 'add', accountId: 'missing1', route: { place: 'host' }, method: 'apiKey', apiKey: 'ksk_fake',
+    dir: '', signal: new AbortController().signal } as unknown as AdapterLoginContext;
+  await expect(h.service.beginAccountLogin(ctx)).rejects.toThrow(message);
+  expect(runtimeChanged).not.toHaveBeenCalled();
+  expect(h.changed).not.toHaveBeenCalled();
 });
 
 it('Kiro 密钥重登允许变更身份', async () => {

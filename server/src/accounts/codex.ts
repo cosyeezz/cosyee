@@ -45,8 +45,8 @@ import {
   toLastTest,
   writeResetProbeEnabled,
 } from './reset-probe.js';
+import { cleanLabel } from './label.js';
 
-const LABEL_MAX = 40;
 const LOGIN_TIMEOUT_MS = 10 * 60_000;
 const ORPHAN_MAX_AGE_MS = 60 * 60_000;
 const CANCEL_KILL_GRACE_MS = 500;
@@ -206,10 +206,6 @@ function changedLocalIdentity(hidden: string, meta: CodexAuthMeta | null): boole
 
 function newId(): string {
   return crypto.randomBytes(5).toString('hex');
-}
-
-function cleanLabel(v: unknown): string {
-  return typeof v === 'string' ? v.replace(/[\r\n\t]+/g, ' ').trim().slice(0, LABEL_MAX) : '';
 }
 
 function killProc(proc: ChildProcess): void {
@@ -1207,7 +1203,8 @@ export class CodexAccounts implements CodexAccountSource {
 
   private launchLogin(opts: LoginOptions, adapter?: LoginJob['adapter']): LoginJob {
     if (this.busy() || (this.login && !this.login.ended)) {
-      throw new AccountBusyFault('已有一个登录正在进行，请完成或取消后再试');
+      if (adapter) throw new AccountBusyFault('已有一个登录正在进行，请完成或取消后再试');
+      throw new HttpError(409, '已有一个登录正在进行');
     }
     const info = this.resolveFn();
     if (!info) throw new HttpError(503, '没有安装 Codex CLI');
