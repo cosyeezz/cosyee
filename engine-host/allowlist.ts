@@ -44,7 +44,6 @@ export const HOST_BUNDLE_ALLOWED_SERVER_FILES = [
   'server/src/capabilities/files.ts',
   'server/src/capabilities/frontmatter.ts',
   'server/src/capabilities/skills.ts',
-  'server/src/claude/control.ts',
   'server/src/claude/notices.ts',
   'server/src/claude/promptStore.ts',
   'server/src/codebuddy/native/codebuddy/models.ts',

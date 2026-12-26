@@ -55,12 +55,6 @@
       "reason": "依赖路径工具，抽离纯路径函数或由外层注入后清除"
     },
     {
-      "from": "server/src/engine/adapters/claude/cli.ts",
-      "to": "server/src/claude/control.ts",
-      "kind": "value",
-      "reason": "适配器引用旧 Claude 进程/提示/通知工具，迁入适配器内部或由会话层注入后清除"
-    },
-    {
       "from": "server/src/engine/adapters/claude/history.ts",
       "to": "server/src/paths.ts",
       "kind": "value",
