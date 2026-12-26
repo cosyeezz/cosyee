@@ -1,9 +1,10 @@
 // 取消查询时，包装脚本（.cmd / sh）和它拉起的实际进程都要退出，查询在退出之后才返回。
 import { spawn, type ChildProcess } from 'node:child_process';
-import { once } from 'node:events';
+import { EventEmitter, once } from 'node:events';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { PassThrough } from 'node:stream';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { stubFixtureHome } from '../../test-setup/fixture-home.js';
 import { fetchCliModels } from '../cliModels.js';
@@ -74,6 +75,18 @@ child.unref();`);
       if (alive(pid)) process.kill(pid);
     }
   });
+
+it('终止后包装进程退出而后代还占着管道时，关闭本端管道', () => {
+  const pipe = new PassThrough();
+  const proc = Object.assign(new EventEmitter(), {
+    exitCode: null, signalCode: null, stdio: [null, pipe, null], kill: vi.fn(() => true),
+  });
+  killChild(proc as unknown as ChildProcess);
+  expect(proc.kill).toHaveBeenCalledOnce();
+  expect(pipe.destroyed).toBe(false);
+  proc.emit('exit', null, 'SIGKILL');
+  expect(pipe.destroyed).toBe(true);
+});
 
 const alive = (pid: number) => { try { process.kill(pid, 0); return true; } catch { return false; } };
 
