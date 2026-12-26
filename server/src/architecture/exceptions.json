@@ -546,7 +546,7 @@
     },
     {
       "file": "web/src/app/useEngineData.ts",
-      "count": 8,
+      "count": 7,
       "reason": "前端界面按引擎名分支，改由后端下发的引擎能力声明驱动后清除"
     },
     {
@@ -745,11 +745,6 @@
       "reason": "前端界面按引擎名分支，改由后端下发的引擎能力声明驱动后清除"
     },
     {
-      "file": "web/src/ui/usage/UsageMeter.tsx",
-      "count": 6,
-      "reason": "前端账号与额度界面按引擎名渲染，改由引擎元数据驱动后清除"
-    },
-    {
       "file": "web/src/ui/vault/memo/VaultSettingsView.tsx",
       "count": 1,
       "reason": "前端界面按引擎名分支，改由后端下发的引擎能力声明驱动后清除"
@@ -855,6 +850,10 @@
     {
       "file": "server/src/accounts/loginFlow.ts",
       "reason": "等块 8a 第二段装配"
+    },
+    {
+      "file": "server/src/accounts/quotaService.ts",
+      "reason": "等块 8c 第二段（二）接入服务端额度路由"
     },
     {
       "file": "server/src/engine/consumers/bridge.ts",

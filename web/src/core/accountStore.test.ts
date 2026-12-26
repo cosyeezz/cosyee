@@ -8,6 +8,7 @@ const unknown = { status: 'unknown', value: null, checkedAt: null, fetchedAt: nu
 function common(id: string) {
   return {
     id, label: id, plan: null, active: false, isDefault: false, delegateDefault: false,
+    unifiedQuota: { family: 'claude' as const, windows: [], sampledAt: null, unavailableReason: 'no_data' as const },
     disabled: false, showInQuota: true, maxRuns: 12, displayGroupId: null,
     login: { status: 'unknown' as const, lastLoginAt: null, checkedAt: null, expiresAt: null },
   };

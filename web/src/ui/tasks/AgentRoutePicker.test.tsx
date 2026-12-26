@@ -267,6 +267,7 @@ it('未知后端不能借用同名账号或把后端显示成 Claude', async () 
 
 const rows: AccountRow[] = ['c1', 'c2'].map(id => ({
   family: 'codex', id, label: id, active: true, plan: null, disabled: false, isDefault: false, delegateDefault: id === 'c1',
+  unifiedQuota: { family: 'codex', windows: [], sampledAt: null, unavailableReason: 'no_data' },
   showInQuota: true, maxRuns: 12, displayGroupId: null,
   login: { status: 'loggedIn', lastLoginAt: 1, checkedAt: null, expiresAt: null },
   quota: { status: 'unavailable', value: null, fetchedAt: null, checkedAt: null },

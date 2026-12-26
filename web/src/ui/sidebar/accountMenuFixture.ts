@@ -3,6 +3,7 @@ import type {
   AccountDelta, AccountEntry, AccountFamily, AccountList, AccountLogin, AccountQuota, AccountRow, AccountSnapshot,
   AgyAccountList, CodexAccountList, DshAccountList, KiroBalance, PiAccountList, UsageInfo,
 } from '@cosyee/shared';
+import { mockQuota } from '../../dev/accountSnapshotMock';
 import { accountStore } from '../../core/accounts';
 
 type Reply = { status?: number; body: unknown };
@@ -29,6 +30,7 @@ function seed(routes: Routes, revision: number): AccountSnapshot {
   }) {
     const status: AccountRow['login']['status'] = a.loggedIn === null ? 'unknown' : a.loggedIn ? 'loggedIn' : 'loggedOut';
     return { id: a.id, place: a.place, label: a.label, plan: a.plan, active: a.active, isDefault: !!a.isDefault, running: a.running ?? 0,
+      unifiedQuota: { family: 'claude' as const, windows: [], sampledAt: null, unavailableReason: 'no_data' as const },
       disabled: !!a.disabled, delegateDefault: !!a.delegateDefault, showInQuota: a.showInQuota !== false, maxRuns: a.maxRuns ?? 12,
       displayGroupId: null, login: { status, lastLoginAt: null, checkedAt: null, expiresAt: a.loginExpiresAt ?? null } };
   }
@@ -51,6 +53,7 @@ function seed(routes: Routes, revision: number): AccountSnapshot {
   for (const a of dsh?.list ?? []) rows.push({ family: 'dsh', ...common(a), email: a.email, authMode: a.authMode,
     origin: a.baseUrl ? new URL(a.baseUrl).origin : null, quota: sample(a.quota, a.quota?.fetchedAt) });
   for (const a of pi?.list ?? []) rows.push({ family: 'pi', ...common(a), email: a.email, provider: a.provider, providerName: a.providerName, authType: a.authType, quota: empty });
+  for (const row of rows) row.unifiedQuota = mockQuota(row);
   return { revision, rows, removed: [], displayGroups: [], delegateDefaults: {}, apiGroups: claude?.apiGroups ?? {}, families: {
     claude: { ...family(claude), duplicateKinds: claude?.duplicateKinds }, agy: family(agy), codex: family(codex), pi: family(pi), dsh: family(dsh),
     codebuddy: { ...family(), localImport: { available: false, nickname: null, added: false } },

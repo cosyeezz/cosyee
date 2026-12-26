@@ -7,7 +7,7 @@ import { BrandIcon } from '../icons/BrandIcon';
 import { Icon } from '../icons/Icon';
 import { IconButton } from '../kit/IconButton';
 import { StatusDot, type StatusDotTone } from '../kit/StatusDot';
-import { remainTone } from './AccountQuota';
+const tones = { normal: 'ok', warning: 'warn', critical: 'danger' } as const;
 import { formatAbsoluteTime, formatRelativeTime } from './formatTime';
 import { ActiveMark, planChip } from './accountParts';
 import type { BoardGroup, BoardLine, BoardRow } from './quotaBoardData';
@@ -25,7 +25,7 @@ function Bar({ row }: { row: BoardRow }) {
   if (row.money) return <span className="cz-qb-bar" data-tone={row.low ? 'danger' : 'ok'} data-money=""><span className="cz-qb-bar__fill" style={{ '--qb-w': '100%' } as CSSProperties} /></span>;
   if (row.left === null) return <span className={`cz-qb-bar${row.fail ? '' : ' is-loading'}`} data-testid={row.fail ? undefined : 'quota-skeleton'} />;
   return (
-    <span className="cz-qb-bar" data-tone={remainTone(row.left)} role="progressbar" aria-label={`${row.name} 剩余`} aria-valuenow={row.left} aria-valuemin={0} aria-valuemax={100}>
+    <span className="cz-qb-bar" data-tone={tones[row.severity ?? 'normal']} role="progressbar" aria-label={`${row.name} 剩余`} aria-valuenow={row.left} aria-valuemin={0} aria-valuemax={100}>
       <span className="cz-qb-bar__fill" style={{ '--qb-w': `${row.left}%` } as CSSProperties} />
     </span>
   );
@@ -36,7 +36,7 @@ function Big({ row }: { row: BoardRow }) {
   if (row.fail) return <span className="cz-qb-pct is-fail" title={row.issue ?? '额度读取失败'}>—</span>;
   if (row.left === null) return <span className="cz-qb-pct is-loading"><span className="cz-qb-skel" /></span>;
   return (
-    <span className="cz-qb-pct" data-tone={remainTone(row.left)} title={`剩余 ${row.left}%`}>
+    <span className="cz-qb-pct" data-tone={tones[row.severity ?? 'normal']} title={`剩余 ${row.left}%`}>
       {row.left}<small>%</small>
     </span>
   );
@@ -44,7 +44,7 @@ function Big({ row }: { row: BoardRow }) {
 
 /** 一个窗口一条：短名 · 细条 · 倒计时 · 剩余百分比 */
 function Line({ row, line }: { row: BoardRow; line: BoardLine }) {
-  const tone = remainTone(line.left);
+  const tone = tones[line.severity];
   return (
     <div className="cz-qb-line" data-win={line.label}>
       <span className="cz-qb-line__win">{line.label}</span>
@@ -63,7 +63,7 @@ const Row = memo(function Row({ row, binding }: { row: BoardRow; binding: Return
   const issue = row.issue ?? (row.fail && row.left === null ? '查询失败' : null);
   const lines = row.lines?.length ? row.lines : null;
   return (
-    <div className={`cz-qb-row${row.active ? ' is-active' : ''}${lines ? ' has-lines' : ''}`} tabIndex={0} onPointerMove={spot} data-account={row.key} title={row.fetchedAt != null ? `采样于 ${formatAbsoluteTime(row.fetchedAt)}` : undefined} {...binding}>
+    <div className={`cz-qb-row${row.active ? ' is-active' : ''}${lines ? ' has-lines' : ''}`} tabIndex={0} onPointerMove={spot} data-account={row.key} data-tone={row.severity && tones[row.severity]} title={row.fetchedAt != null ? `采样于 ${formatAbsoluteTime(row.fetchedAt)}` : undefined} {...binding}>
       <div className="cz-qb-row__main">
         <div className="cz-qb-row__top">
           <span className="cz-qb-name" title={row.name}>{row.name}</span>

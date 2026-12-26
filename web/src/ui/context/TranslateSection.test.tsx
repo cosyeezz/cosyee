@@ -256,6 +256,7 @@ describe('TranslateSection（辅助模型统一配置）', () => {
     const auth = { current: false };
     const row = {
       id: 'agy-1', label: 'A', active: true, plan: null, disabled: false, isDefault: false, delegateDefault: true,
+      unifiedQuota: { family: 'agy' as const, windows: Array.of<never>(), sampledAt: null, unavailableReason: 'no_data' as const },
       showInQuota: true, maxRuns: 12, displayGroupId: null,
       login: { status: 'loggedIn', lastLoginAt: 1, checkedAt: null, expiresAt: null },
       quota: { status: 'unavailable', value: null, fetchedAt: null, checkedAt: null },
@@ -395,6 +396,7 @@ describe('TranslateSection（辅助模型统一配置）', () => {
   it('独立选择器只观察已有快照，改名复用、换源拒绝旧响应、清空授权后不退回旧选项', async () => {
     const row: AccountRow = {
       family: 'agy', id: 'agy-1', email: null, label: 'A', active: true, plan: null, disabled: false,
+      unifiedQuota: { family: 'agy', windows: [], sampledAt: null, unavailableReason: 'no_data' },
       isDefault: false, delegateDefault: true, showInQuota: true, maxRuns: 12, displayGroupId: null,
       login: { status: 'loggedIn', lastLoginAt: 1, checkedAt: null, expiresAt: null },
       quota: { status: 'unavailable', value: null, fetchedAt: null, checkedAt: null },
