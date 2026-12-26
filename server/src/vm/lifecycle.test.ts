@@ -4,7 +4,7 @@ import path from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import { EngineFault, fault, type VmHost, type VmStatus } from '../engine/contract.js';
 import { TopologyStore } from '../egress/store.js';
-import { createVmLifecycle, type VmClock } from './lifecycle.js';
+import { createVmLifecycle, type VmClock, type VmPolicy } from './lifecycle.js';
 
 interface Deferred<T = void> {
   promise: Promise<T>;
@@ -920,5 +920,77 @@ describe('createVmLifecycle', () => {
     await expect(pAcquire).rejects.toMatchObject({ message: '磁盘空间不足' });
     await expect(pStart).rejects.toMatchObject({ message: '磁盘空间不足' });
     expect(fake.ensureCalls).toBe(callsBefore + 1); // 没有用 install:true 重试第二次
+  });
+
+  it('返工3-3：setPolicy 等初始策略读完再合并；并发局部修改按序不丢项；写盘失败保持内存原值且不阻塞后续修改', async () => {
+    // 3a. policyStore.read() 被阻塞时调用 setPolicy({ idleMinutes: 15 })，放行 read({ resident: true, idleMinutes: 30 }) 后保留 resident: true
+    const fake1 = createFakeVm();
+    const readGate = deferred<VmPolicy>();
+    const written1: VmPolicy[] = [];
+    const lc1 = createVmLifecycle({
+      vm: fake1.vm,
+      policyStore: {
+        read: () => readGate.promise,
+        write: async p => { written1.push({ ...p }); },
+      },
+    });
+    const pSet = lc1.setPolicy({ idleMinutes: 15 });
+    await flushMicrotasks();
+    expect(written1).toHaveLength(0);
+    readGate.resolve({ resident: true, idleMinutes: 30 });
+    await pSet;
+    expect(lc1.policy()).toEqual({ resident: true, idleMinutes: 15 });
+    expect(written1).toEqual([{ resident: true, idleMinutes: 15 }]);
+    await lc1.shutdown();
+
+    // 3b. 两次并发 setPolicy 各改一项，按顺序合并，不丢任何一项
+    const fake2 = createFakeVm();
+    const firstWriteGate = deferred<void>();
+    const written2: VmPolicy[] = [];
+    const lc2 = createVmLifecycle({
+      vm: fake2.vm,
+      policyStore: {
+        read: async () => ({ resident: false, idleMinutes: 10 }),
+        write: async p => {
+          written2.push({ ...p });
+          if (written2.length === 1) await firstWriteGate.promise;
+        },
+      },
+    });
+    await flushMicrotasks();
+    const c1 = lc2.setPolicy({ idleMinutes: 25 });
+    const c2 = lc2.setPolicy({ resident: true });
+    await flushMicrotasks();
+    expect(written2).toEqual([{ resident: false, idleMinutes: 25 }]);
+    firstWriteGate.resolve();
+    await Promise.all([c1, c2]);
+    expect(lc2.policy()).toEqual({ resident: true, idleMinutes: 25 });
+    expect(written2).toEqual([
+      { resident: false, idleMinutes: 25 },
+      { resident: true, idleMinutes: 25 },
+    ]);
+    await lc2.shutdown();
+
+    // 3c. 写盘失败时内存策略保持原值并抛错，后续修改仍可用
+    const fake3 = createFakeVm();
+    let failNext = true;
+    const lc3 = createVmLifecycle({
+      vm: fake3.vm,
+      policyStore: {
+        read: async () => ({ resident: false, idleMinutes: 10 }),
+        write: async () => {
+          if (failNext) {
+            failNext = false;
+            throw new Error('disk full');
+          }
+        },
+      },
+    });
+    await flushMicrotasks();
+    await expect(lc3.setPolicy({ resident: true })).rejects.toThrow('disk full');
+    expect(lc3.policy()).toEqual({ resident: false, idleMinutes: 10 });
+    await expect(lc3.setPolicy({ idleMinutes: 18 })).resolves.toBeUndefined();
+    expect(lc3.policy()).toEqual({ resident: false, idleMinutes: 18 });
+    await lc3.shutdown();
   });
 });

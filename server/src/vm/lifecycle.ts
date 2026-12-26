@@ -119,7 +119,6 @@ export function createVmLifecycle(deps: VmLifecycleDeps): VmLifecycle {
 
   let currentStatus: VmStatus = deps.initialStatus ? { ...deps.initialStatus } : { kind: 'wsl2', state: 'stopped' };
   let currentPolicy: VmPolicy = normalizeVmPolicy(deps.initialPolicy ?? DEFAULT_VM_POLICY);
-  let policyWritten = false;
   let statusEpoch = 0;
 
   const statusListeners = new Set<(s: VmStatus) => void>();
@@ -241,16 +240,21 @@ export function createVmLifecycle(deps: VmLifecycleDeps): VmLifecycle {
     }
   });
 
+  // 先异步加载已存策略，供后续 setPolicy 串行合并，避免覆盖尚未读完的项。
+  const policyLoad: Promise<void> = policyStore
+    ? policyStore.read().then(loaded => {
+        currentPolicy = normalizeVmPolicy(loaded);
+      }).catch(() => {})
+    : Promise.resolve();
+  let policyQueue: Promise<void> = policyLoad;
+
   // 启动时异步加载策略并探测是否有上次异常退出留下的运行中虚拟机；绝不触发启动。
   const bootSync: Promise<void> = (async () => {
     const startEpoch = statusEpoch;
-    const [loadedPolicy, probedStatus] = await Promise.all([
-      policyStore ? policyStore.read().then(normalizeVmPolicy).catch(() => null) : Promise.resolve(null),
+    const [, probedStatus] = await Promise.all([
+      policyLoad,
       vm.status().catch(() => null),
     ]);
-    if (loadedPolicy && !policyWritten) {
-      currentPolicy = loadedPolicy;
-    }
     if (probedStatus && statusEpoch === startEpoch) {
       publishStatus(probedStatus);
     } else if (probedStatus?.state === 'running') {
@@ -481,26 +485,38 @@ export function createVmLifecycle(deps: VmLifecycleDeps): VmLifecycle {
       return { ...currentPolicy };
     },
 
-    async setPolicy(patch) {
-      const next: VmPolicy = {
-        idleMinutes: patch.idleMinutes !== undefined ? patch.idleMinutes : currentPolicy.idleMinutes,
-        resident: patch.resident !== undefined ? patch.resident : currentPolicy.resident,
-      };
-      if (!isValidIdleMinutes(next.idleMinutes)) {
-        throw fault('INVALID_ARGUMENT', `空闲关闭时间需为 ${VM_IDLE_MINUTES_MIN} 到 ${VM_IDLE_MINUTES_MAX} 之间的整数分钟`);
+    setPolicy(patch) {
+      if (patch.idleMinutes !== undefined && !isValidIdleMinutes(patch.idleMinutes)) {
+        return Promise.reject(
+          fault('INVALID_ARGUMENT', `空闲关闭时间需为 ${VM_IDLE_MINUTES_MIN} 到 ${VM_IDLE_MINUTES_MAX} 之间的整数分钟`),
+        );
       }
-      if (typeof next.resident !== 'boolean') {
-        throw fault('INVALID_ARGUMENT', '常驻开关必须为布尔值');
+      if (patch.resident !== undefined && typeof patch.resident !== 'boolean') {
+        return Promise.reject(fault('INVALID_ARGUMENT', '常驻开关必须为布尔值'));
       }
-      policyWritten = true;
-      await policyStore?.write(next);
-      const turnedOffResident = currentPolicy.resident && !next.resident;
-      currentPolicy = next;
-      if (currentStatus.state === 'running' && leases.size === 0 && !startOp && !stopOp && !shuttingDown) {
-        scheduleIdleTimer(turnedOffResident);
-      } else if (next.resident) {
-        clearIdleTimer();
-      }
+      const run = policyQueue.then(async () => {
+        const next: VmPolicy = {
+          idleMinutes: patch.idleMinutes !== undefined ? patch.idleMinutes : currentPolicy.idleMinutes,
+          resident: patch.resident !== undefined ? patch.resident : currentPolicy.resident,
+        };
+        if (!isValidIdleMinutes(next.idleMinutes)) {
+          throw fault('INVALID_ARGUMENT', `空闲关闭时间需为 ${VM_IDLE_MINUTES_MIN} 到 ${VM_IDLE_MINUTES_MAX} 之间的整数分钟`);
+        }
+        if (typeof next.resident !== 'boolean') {
+          throw fault('INVALID_ARGUMENT', '常驻开关必须为布尔值');
+        }
+        await policyStore?.write(next);
+        const turnedOffResident = currentPolicy.resident && !next.resident;
+        currentPolicy = next;
+        if (currentStatus.state === 'running' && leases.size === 0 && !startOp && !stopOp && !shuttingDown) {
+          scheduleIdleTimer(turnedOffResident);
+        } else if (next.resident) {
+          clearIdleTimer();
+        }
+      });
+      // 前一次写盘失败不阻塞后续修改
+      policyQueue = run.catch(() => {});
+      return run;
     },
 
     async start() {
@@ -582,9 +598,11 @@ export function createVmLifecycle(deps: VmLifecycleDeps): VmLifecycle {
             await drainingStart.catch(() => {});
           }
           let priorStopFailed = false;
+          let coveredByPriorStop = false;
           if (stopOp) {
             try {
               await stopOp;
+              coveredByPriorStop = true;
             } catch {
               priorStopFailed = true;
             }
@@ -600,7 +618,12 @@ export function createVmLifecycle(deps: VmLifecycleDeps): VmLifecycle {
             currentStatus.state !== 'stopped'
             && currentStatus.state !== 'missing'
             && currentStatus.state !== 'unsupported';
-          const stillNeedsStop = hadInflightStart || prepared || adopted || priorStopFailed || isActiveState;
+          const stillNeedsStop =
+            priorStopFailed
+            || prepared
+            || adopted
+            || isActiveState
+            || (hadInflightStart && !coveredByPriorStop);
           if (stillNeedsStop) {
             try {
               await runStop(true);

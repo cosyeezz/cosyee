@@ -122,6 +122,10 @@ export function createVmHost(options: WslOptions, platform = process.platform): 
   let holdRetries = 0;
   let holdStartedAt = 0;
   let checkingHolder = false;
+  let holdCheckGen = 0;
+  let holdCheckController: AbortController | undefined;
+  let holdCheckOp: Promise<void> | undefined;
+  let statusGen = 0;
 
   // WSL 的 list/terminate 输出是 UTF-16，--exec 原样透传字节。
   async function run(file: string, args: readonly string[], o: Options = {}) {
@@ -171,6 +175,7 @@ export function createVmHost(options: WslOptions, platform = process.platform): 
   }
 
   const publish = (s: VmStatus) => {
+    statusGen += 1;
     current = s;
     for (const cb of [...listeners]) {
       try {
@@ -195,45 +200,59 @@ export function createVmHost(options: WslOptions, platform = process.platform): 
     }
     holdRetries += 1;
     const delayMs = Math.min(30_000, 500 * (2 ** Math.min(holdRetries - 1, 6)));
+    const myGen = holdCheckGen;
     cancelHoldRetry();
     holdRetryTimer = setTimer(() => {
       holdRetryTimer = undefined;
-      if (!stopping && owned && current.state === 'running' && !holder) {
+      if (myGen === holdCheckGen && !stopping && owned && current.state === 'running' && !holder) {
         void verifyAfterHoldExit(true);
       }
     }, delayMs);
   }
 
-  async function verifyAfterHoldExit(reattachIfRunning: boolean) {
-    if (checkingHolder || stopping || !owned || current.state !== 'running') return;
+  function verifyAfterHoldExit(reattachIfRunning: boolean): Promise<void> {
+    if (checkingHolder || stopping || !owned || current.state !== 'running') return Promise.resolve();
     checkingHolder = true;
-    try {
-      let state: 'missing' | 'running' | 'stopped';
+    const myGen = holdCheckGen;
+    const ac = new AbortController();
+    holdCheckController = ac;
+    let op!: Promise<void>;
+    op = (async () => {
       try {
-        state = await inspect();
-      } catch {
-        // inspect 失败只代表当前状态未知：保留 owned 和 running，退避后再查，绝不盲目清 owned 或拉起保活进程。
-        if (!stopping && owned && current.state === 'running' && !holder) {
-          scheduleHoldCheck();
+        let state: 'missing' | 'running' | 'stopped';
+        try {
+          state = await inspect(ac.signal);
+        } catch {
+          // 主动停机或已切到新一次运行，直接结束不重排
+          if (ac.signal.aborted || myGen !== holdCheckGen || stopping) return;
+          // inspect 失败只代表当前状态未知：保留 owned 和 running，退避后再查，绝不盲目清 owned 或拉起保活进程。
+          if (owned && current.state === 'running' && !holder) {
+            scheduleHoldCheck();
+          }
+          return;
         }
-        return;
+        if (ac.signal.aborted || myGen !== holdCheckGen || stopping || !owned || current.state !== 'running') return;
+        if (state !== 'running') {
+          owned = false;
+          holdRetries = 0;
+          publish({ kind: 'wsl2', state: 'stopped', version: current.version ?? version });
+          return;
+        }
+        if (reattachIfRunning) {
+          hold();
+          return;
+        }
+        // 虚拟机仍在运行但保活进程退出：先退避，到点再 inspect 核实仍在运行后才重新保活，避免紧密循环或误拉起已停虚拟机。
+        scheduleHoldCheck();
+      } finally {
+        checkingHolder = false;
       }
-      if (stopping || !owned || current.state !== 'running') return;
-      if (state !== 'running') {
-        owned = false;
-        holdRetries = 0;
-        publish({ kind: 'wsl2', state: 'stopped', version: current.version ?? version });
-        return;
-      }
-      if (reattachIfRunning) {
-        hold();
-        return;
-      }
-      // 虚拟机仍在运行但保活进程退出：先退避，到点再 inspect 核实仍在运行后才重新保活，避免紧密循环或误拉起已停虚拟机。
-      scheduleHoldCheck();
-    } finally {
-      checkingHolder = false;
-    }
+    })().finally(() => {
+      if (holdCheckController === ac) holdCheckController = undefined;
+      if (holdCheckOp === op) holdCheckOp = undefined;
+    });
+    holdCheckOp = op;
+    return op;
   }
 
   /**
@@ -300,8 +319,11 @@ export function createVmHost(options: WslOptions, platform = process.platform): 
 
   async function boot(signal?: AbortSignal, install = true) {
     if (current.state === 'unsupported') throw fault('UNSUPPORTED', current.reason!);
-    const step = (state: 'installing' | 'starting', progress: number, reason: string) =>
-      publish({ kind: 'wsl2', state, progress, reason });
+    let publishedInBoot = false;
+    const step = (state: 'installing' | 'starting', progress: number, reason: string) => {
+      publishedInBoot = true;
+      return publish({ kind: 'wsl2', state, progress, reason });
+    };
     // 下载占总进度中从 start 起的 span 一段。
     function download(spec: typeof assets.node, start: number, span: number, override?: string) {
       const show = (ratio: number) => step('installing', start + span * ratio, `${spec.label} 下载中`);
@@ -437,6 +459,8 @@ echo ${version} > /opt/engine/version`], '虚拟机 Node 安装失败', { input:
       await writeFile(readyFile, version);
       checkCancelled();
       holdRetries = 0;
+      holdCheckGen += 1;
+      holdCheckController?.abort();
       hold();
       publish({ kind: 'wsl2', state: 'running', version, progress: 1 });
     } catch (cause) {
@@ -477,7 +501,7 @@ echo ${version} > /opt/engine/version`], '虚拟机 Node 安装失败', { input:
           } else if (before === 'stopped') {
             const readyVer = prevStatus.version ?? ((await readFile(readyFile, 'utf8').catch(() => '')) || version);
             publish({ kind: 'wsl2', state: 'stopped', version: readyVer });
-          } else {
+          } else if (publishedInBoot) {
             publish(prevStatus);
           }
         }
@@ -499,13 +523,21 @@ echo ${version} > /opt/engine/version`], '虚拟机 Node 安装失败', { input:
     paths: drvfs,
     async status() {
       if (platform !== 'win32' || pending || current.state === 'fault') return { ...current };
+      const gen = statusGen;
       try {
         const state = await inspect();
-        if (state === 'missing') return await missing();
-        const diskBytes = (await stat(join(disk, 'ext4.vhdx')).catch(() => null))?.size;
-        const ready = await readFile(readyFile, 'utf8').catch(() => '');
-        return { kind: 'wsl2', state, diskBytes, version: current.version ?? (ready || undefined),
-          ...(!ready && state === 'stopped' ? { reason: '上次安装没有完成' } : {}) };
+        const result: VmStatus = state === 'missing'
+          ? await missing()
+          : await (async () => {
+              const diskBytes = (await stat(join(disk, 'ext4.vhdx')).catch(() => null))?.size;
+              const ready = await readFile(readyFile, 'utf8').catch(() => '');
+              return { kind: 'wsl2', state, diskBytes, version: current.version ?? (ready || undefined),
+                ...(!ready && state === 'stopped' ? { reason: '上次安装没有完成' } : {}) };
+            })();
+        if (gen === statusGen && !pending && !stopping && (current as VmStatus).state !== 'fault') {
+          current = result;
+        }
+        return { ...result };
       } catch (cause) {
         return { kind: 'wsl2', state: 'fault', reason: cause instanceof EngineFault ? cause.message : '无法核实专用 WSL2 发行版状态' };
       }
@@ -693,8 +725,13 @@ rm -f -- "$1"`, 'stop', id, String(seconds)], { timeoutMs: 35_000 });
       if (stoppingOp) return stoppingOp;
       const op = (async () => {
         stopping = true;
+        holdCheckGen += 1;
         cancelHoldRetry();
+        holdCheckController?.abort();
         try {
+          if (holdCheckOp) {
+            await holdCheckOp.catch(() => {});
+          }
           if (pending) {
             pending.cancelReason = 'stop';
             pending.controller.abort();
