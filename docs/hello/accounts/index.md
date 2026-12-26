@@ -11,4 +11,4 @@
 - 积分、用量账本切换 → ledger.md
 - 重置 → agy-reset-probe.md
 - SQLite/快照 → account-snapshot.md
-- 账号门面/登录流程/Codex 协议与重登/API 延迟提交/授权码/暂存清理/换位置/moved_to → facade-login.md
+- 账号门面/管理器装配/登录流程/Codex 协议与重登/API 延迟提交/授权码/暂存清理/换位置/moved_to → facade-login.md
