@@ -282,6 +282,8 @@ export type RouteChangeResult =
 
 export interface RouteChangeOptions {
   onDuplicate?: 'use-existing';
+  /** 仅在需要重新登录时使用，密钥必须由用户重新输入。 */
+  login?: Pick<StartLoginInput, 'method' | 'apiKey' | 'extra' | 'provider' | 'baseUrl'>;
 }
 
 /** 同一账号已有登录流程时的拒绝内容，界面据此直接接回那个流程 */

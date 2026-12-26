@@ -8,6 +8,7 @@ import { afterEach, expect, it, vi } from 'vitest';
 import type { AccountKind } from '@cosyee/shared';
 import { StateStore } from '../workspaces.js';
 import { accountUseCount } from './account-purge.js';
+import { loginDeps, occupyIdentity } from './managerLoginTestHelper.js';
 import { createCodebuddyAdapter } from './adapters/codebuddy.js';
 import { CodeBuddyAccounts } from './codebuddy.js';
 import { credFileIn } from './codebuddy-env.js';
@@ -69,13 +70,13 @@ function setup(timeout = 5000) {
   let context!: AdapterLoginContext;
   let release!: () => void;
   const gate = new Promise<void>(resolve => { release = resolve; });
-  const adapter = createCodebuddyAdapter({ rootDir: () => root, inspectDir: manager.inspectAccountDir.bind(manager),
-    reloginProblem: id => manager.reloginProblem(id),
+  const mapped = loginDeps(family, manager, db);
+  const adapter = createCodebuddyAdapter({ ...mapped, rootDir: () => root,
     async beginLogin(ctx) {
       context = ctx;
-      const h = await manager.beginAccountLogin(ctx);
+      const h = await mapped.beginLogin(ctx);
       return { ...h, done: h.done.then(async result => { prepared = result; await gate; return result; }) };
-    }, remove: vi.fn(), setActive: vi.fn(), setLabel: vi.fn(), test: vi.fn(), models: vi.fn(), createMain: vi.fn(), fetchRawQuota: vi.fn() });
+    } });
   const acquire = vi.fn();
   const facade = createAccountFacade({ db, adapters: { codebuddy: adapter } as Record<AccountKind, typeof adapter>,
     routeResolver: createRouteResolver({ placeOf: () => 'host', nodeIdOfNamespace: () => null }),
@@ -121,7 +122,8 @@ it('网页协议关闭进程后才交付；重登失败不改变原文件和账�
   expect(hasStagingMarker(c.dir)).toBe(false);
   const file = credFileIn(c.dir);
   const old = fs.readFileSync(file);
-  for (const mode of ['failure', 'cancel', 'identity', 'write', 'success']) {
+  for (const mode of ['failure', 'cancel', 'identity', 'occupied', 'write', 'success']) {
+    const release = mode === 'occupied' ? occupyIdentity(db, key) : undefined;
     const retry = await start(id);
     const child = children.at(-1)!;
     expect(old.equals(fs.readFileSync(file))).toBe(true);
@@ -132,6 +134,7 @@ it('网页协议关闭进程后才交付；重登失败不改变原文件和账�
     else child.finish(mode === 'identity' ? 'other' : 'one');
     await wait(retry, mode === 'success' ? 'done' : 'failed');
     spy.mockRestore();
+    release?.();
     expect(old.equals(fs.readFileSync(file))).toBe(mode !== 'success');
     expect(accountUseCount(db, key)).toBe(0);
     expect(fs.existsSync(child.dir)).toBe(false);
@@ -140,7 +143,8 @@ it('网页协议关闭进程后才交付；重登失败不改变原文件和账�
   }
   db.write([{ op: 'active', family, id }]);
   changed.mockClear();
-  await manager.clearActive(); await manager.clearActive();
+  const mapped = loginDeps(family, manager, db);
+  await mapped.setActive(null); await mapped.setActive(null);
   expect(db.snapshot().active.codebuddy).toBeNull();
   expect(changed).toHaveBeenCalledTimes(1);
 });

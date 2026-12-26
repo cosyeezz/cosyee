@@ -1225,6 +1225,7 @@ export class PiAccounts implements PiAccountSource {
       const signal = job.adapter?.ctx.signal;
       signal?.addEventListener('abort', discard, { once: true });
       return {
+        previousIdentityHash: stored.identityHash ?? piIdentity(stored.provider, readPiCredential(stored.dir, stored.provider)).identity,
         canCompareIdentity: authType === 'oauth' && stored.authType !== 'apiKey' && stored.authType !== 'custom',
         dir: stored.dir, identityHash: identity, emailHint: email, label: job.label,
         swapCredentials: async commit => {

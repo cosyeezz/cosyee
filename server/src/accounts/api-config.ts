@@ -10,8 +10,13 @@ export const OFFICIAL_HOST = 'api.anthropic.com';
 
 const KIRO_METHODS = new Set<string>(['google', 'github', 'builderId', 'idc', 'kiroIde', 'kiroCli', 'apiKey']);
 
+interface KiroEnterpriseLogin {
+  startUrl?: string;
+  region?: string;
+}
+
 /** Kiro 账号元数据（新格式）：账号在内置 kiro.rs 服务里对应的凭据与客户端 Key（Key 绑定以账号 id 命名的分组） */
-export interface KiroAccountMeta {
+export interface KiroAccountMeta extends KiroEnterpriseLogin {
   method: KiroLoginMethod;
   credentialId: number;
   keyId: number;
@@ -26,7 +31,7 @@ export interface KiroLegacyMeta {
 }
 
 /** 虚拟机模式：账号由虚拟机里的官方 Kiro CLI 自己登录，令牌只在账号目录里，不经 kiro.rs */
-export interface KiroVmMeta {
+export interface KiroVmMeta extends KiroEnterpriseLogin {
   method: KiroLoginMethod;
   cli: true;
   /** 登录流程核实过身份后才写；还要目录里有登录库才算已登录，见 vmKiroLoggedIn */
@@ -131,14 +136,18 @@ function parseKiroMeta(v: unknown): KiroMeta | null {
   const o = v as Record<string, unknown>;
   if (typeof o.method !== 'string' || !KIRO_METHODS.has(o.method)) return null;
   const method = o.method as KiroLoginMethod;
+  const enterprise = method === 'idc' ? {
+    ...(typeof o.startUrl === 'string' && { startUrl: o.startUrl }),
+    ...(typeof o.region === 'string' && { region: o.region }),
+  } : {};
   if (o.cli === true) {
     const email = cleanKiroEmail(o.email);
-    return { method, cli: true, ...(o.loggedIn === true && { loggedIn: true }), ...(email && { email }) };
+    return { method, ...enterprise, cli: true, ...(o.loggedIn === true && { loggedIn: true }), ...(email && { email }) };
   }
   const isId = (n: unknown): n is number => typeof n === 'number' && Number.isSafeInteger(n) && n >= 0;
   if (isId(o.credentialId) && isId(o.keyId)) {
     const email = cleanKiroEmail(o.email);
-    return { method, credentialId: o.credentialId, keyId: o.keyId, ...(email ? { email } : {}) };
+    return { method, ...enterprise, credentialId: o.credentialId, keyId: o.keyId, ...(email ? { email } : {}) };
   }
   if (typeof o.port === 'number' && Number.isInteger(o.port) && o.port >= 1 && o.port <= 65535) {
     return { method, legacyPort: o.port };

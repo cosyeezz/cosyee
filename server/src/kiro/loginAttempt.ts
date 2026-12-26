@@ -54,12 +54,12 @@ export class KiroAttempt {
     this.models = models;
     const emailHint = kiroEmail(meta);
     const identityHash = hashEmail(emailHint);
-    const expected = this.previous?.identityHash ?? hashEmail(this.previous?.api?.kiroEmail);
-    if (expected && expected !== identityHash) throw new Error('登录的不是同一个账号');
+    const previousIdentityHash = this.previous?.identityHash ?? hashEmail(this.previous?.api?.kiroEmail);
+    const canCompareIdentity = !!identityHash && meta.method !== 'apiKey' && this.previous?.api?.kiroMethod !== 'apiKey';
     const wait = new Promise<void>(resolve => { this.resume = resolve; });
     this.prepared = true;
     release();
-    this.resolve({ dir, label, emailHint, identityHash,
+    this.resolve({ dir, label, emailHint, identityHash, previousIdentityHash, canCompareIdentity,
       swapCredentials: !this.previous ? undefined : async commit => {
         this.write = commit;
         this.resume!();

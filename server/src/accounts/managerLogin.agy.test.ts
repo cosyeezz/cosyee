@@ -9,7 +9,8 @@ import { afterEach, expect, it, vi } from 'vitest';
 import { StateStore } from '../workspaces.js';
 import { AccountDatabase } from './database.js';
 import { AgyAccounts } from './agy.js';
-import { createAgyAdapter, type AgyAdapterDeps } from './adapters/index.js';
+import { loginDeps, occupyIdentity } from './managerLoginTestHelper.js';
+import { createAgyAdapter } from './adapters/index.js';
 import { createAccountFacade } from './facade.js';
 import { createRouteResolver } from './route.js';
 import { isolatedAccountsRoot } from './isolated.js';
@@ -51,12 +52,13 @@ function setup(timeout = 5000) {
       return { child, stop: async () => { child.kill(); }, exited: new Promise(resolve => child.once('close', code => resolve({ code, signal: null }))) } as never;
     }, page: () => { pages++; return { url: 'synthetic', end: async () => { pages--; } }; } } });
   const rootDir = (place: AccountPlace) => place === 'host' ? host : isolatedAccountsRoot('agy');
-  const adapter = createAgyAdapter({ rootDir, inspectDir: manager.inspectAccountDir.bind(manager),
-    beginLogin: (value: AdapterLoginContext) => { ctx = value; return manager.beginAccountLogin(value); } } as AgyAdapterDeps);
+  const mapped = loginDeps('agy', manager, db);
+  const adapter = createAgyAdapter({ ...mapped, rootDir,
+    beginLogin: value => { ctx = value; return mapped.beginLogin(value); } });
   const facade = createAccountFacade({ db, loginTimeoutMs: timeout, adapters: { agy: adapter } as Record<AccountKind, AccountAdapter>,
     routeResolver: createRouteResolver({ placeOf: ref => db.placeOf({ family: 'agy', id: ref.accountId }) }),
     vmLifecycle: { acquire: async () => { leases++; return { release: () => { leases--; } }; } } as never,
-    checkUsage: () => ({ running: 0, boundSessions: 0, isDefault: false, delegateDefault: [] }),
+    checkUsage: () => ({ running: 0, boundSessions: 1, isDefault: false, delegateDefault: [] }),
     onDelegateDefaultChanged: vi.fn(), purgeAccount: vi.fn(), checkRoute: () => ({ ok: true }),
     readNetworkBinding: () => ({ status: 'none' }), setNetworkBinding: vi.fn(), clearNetworkBinding: vi.fn() });
   close = async () => {
@@ -66,7 +68,7 @@ function setup(timeout = 5000) {
   };
   const start = (accountId?: string, route: Route = { place: 'host' }) => facade.startLogin({ kind: 'agy', method: 'oauth', label: 'note', accountId, route });
   const finish = (code = 0, identity = 'one') => {
-    fs.writeFileSync(path.join(dir, token), JSON.stringify({ id_token_email: identity + '@example.invalid', token: { refresh_token: `fake${++seq}` } }));
+    fs.writeFileSync(path.join(dir, token), JSON.stringify({ id_token_email: identity && identity + '@example.invalid', token: { refresh_token: `fake${++seq}` } }));
     proc.emit('close', code);
   };
   const wait = async (flowId: string, status: string) => {
@@ -119,18 +121,27 @@ it('agy 只在提交后设为默认，重登换入失败恢复文件', async () 
   expect(hasStagingMarker(h.dir)).toBe(false);
   const file = path.join(h.dir, token);
   const original = fs.readFileSync(file);
-  for (const mode of ['失败', '取消', '异号', '写库', '成功']) {
+  const key = { family: 'agy', id } as const;
+  for (const mode of ['失败', '取消', '占用', '身份不可读', '异号', '写库', '成功']) {
+    const release = mode === '占用' ? occupyIdentity(h.db, key) : undefined;
+    if (mode === '异号') h.db.write([{ op: 'patch', key, patch: { identityHash: null } }]);
     const { flowId } = h.start(id);
     await h.wait(flowId, 'waiting');
     expect(fs.readFileSync(file).equals(original)).toBe(true);
     if (mode === '写库') vi.spyOn(h.db, 'write').mockImplementationOnce(() => { throw new Error('拒绝'); });
     if (mode === '取消') await h.facade.cancelLogin(flowId);
-    else h.finish(mode === '失败' ? 1 : 0, mode === '异号' ? 'other' : 'one');
+    else h.finish(mode === '失败' ? 1 : 0, mode === '异号' ? 'other' : mode === '身份不可读' ? '' : 'one');
     await h.wait(flowId, mode === '成功' ? 'done' : 'failed');
     expect(fs.readFileSync(file).equals(original)).toBe(mode !== '成功');
+    release?.();
     expect(h.changed).toHaveBeenCalledTimes(mode === '成功' ? 2 : 1);
     expect(fs.existsSync(h.dir)).toBe(false);
   }
+  const mapped = loginDeps('agy', h.manager, h.db);
+  h.changed.mockClear();
+  await mapped.setActive(null); await mapped.setActive(null);
+  expect(h.db.snapshot().active.agy).toBeNull();
+  expect(h.changed).toHaveBeenCalledTimes(1);
 });
 
 it('agy 虚拟机重登取消和写库失败都恢复原件', async () => {
@@ -196,10 +207,12 @@ for (const place of ['host', 'vm'] as const) it.each(['空', '重复', '回滚']
   const id = await h.wait(first.flowId, 'done');
   const key = { family: 'agy', id } as const;
   h.db.write([{ op: 'patch', key, patch: { maxRuns: 3 } }]);
+  expect(h.facade.previewRemove(id, 'agy').usage.boundSessions).toBe(1);
   const result = await h.facade.setRoute(id, to === 'vm' ? { place: to, via: 'direct' } : { place: to }, 'agy');
   if (result.status !== 'login-started') throw new Error('需要登录');
   const { flowId } = result.flow;
   await h.wait(flowId, 'waiting');
+  expect((await h.manager.inspectAccountDir(h.db.get(key)!.dir!, place)).loggedIn).toBe(true);
   if (mode !== '空') h.db.write([{ op: 'add', place: to, family: 'agy', account: { id: 'duplicate1', dir: h.dir + 'other',
     label: 'other', createdAt: 1, identityHash: h.db.get(key)!.identityHash } }]);
   const before = h.db.snapshot();
@@ -216,9 +229,13 @@ for (const place of ['host', 'vm'] as const) it.each(['空', '重复', '回滚']
     await h.facade.resolveDuplicate(flowId, 'use-new').catch(() => {});
   }
   const next = await h.wait(flowId, mode === '回滚' ? 'failed' : 'done');
-  if (mode === '回滚') expect(h.db.snapshot()).toEqual(before);
-  else {
+  if (mode === '回滚') {
+    expect(h.db.snapshot()).toEqual(before);
+    expect(h.db.resolveMovedTo(key).id).toBe(id);
+  } else {
     expect(h.db.get(key)?.movedTo).toBe(next);
+    expect(h.db.resolveMovedTo(key).id).toBe(next);
+    expect(h.facade.list('agy').filter(row => row.id !== 'default').map(row => row.id)).toEqual([next]);
     expect(h.db.get({ ...key, id: next })?.maxRuns).toBe(3);
     if (mode === '重复') expect(h.db.get({ ...key, id: 'duplicate1' })?.movedTo).toBe(next);
   }

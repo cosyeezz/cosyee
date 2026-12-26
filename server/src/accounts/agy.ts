@@ -1430,6 +1430,14 @@ export class AgyAccounts {
   }
 
   /** 切换当前账号：只影响新的委派任务，不停任何进程 */
+  clearActive(): Promise<void> {
+    return this.serial(async () => {
+      if (this.s.active === null) return;
+      this.deps.store.accountDb.write([{ op: 'active', family: 'agy', id: null }]);
+      this.deps.onChanged?.();
+    });
+  }
+
   switchTo(id: string): Promise<void> {
     return this.serial(async () => {
       const a = this.find(id);
@@ -2010,9 +2018,11 @@ export class AgyAccounts {
       if (!failure) {
         if (localLoginSample(job.loginDir, this.now())?.login?.status !== 'loggedIn') throw new Error('登录没有完成');
         const { email, hash } = this.loginIdentity(job);
-        const expected = job.target && (this.reloginTarget(job.target, job).identityHash ?? hashEmail(readTokenEmail(job.original!.dir)));
-        if (expected && expected !== hash) failure = '登录的不是同一个账号';
-        else outcome = this.prepareLogin(job, hash, email);
+        if (!hash) failure = '登录没有完成（无法确认账号身份）';
+        else {
+          const previousIdentityHash = job.target ? this.reloginTarget(job.target, job).identityHash ?? hashEmail(readTokenEmail(job.original!.dir)) : null;
+          outcome = { ...this.prepareLogin(job, hash, email), previousIdentityHash };
+        }
       }
     } catch { failure = '更新登录凭据失败'; }
     try { job.use?.release(); } catch { /* 关停时账号库可能已关闭 */ }
@@ -2064,7 +2074,7 @@ export class AgyAccounts {
         await replaceAuthFiles(job.loginDir, dir, names, names, commit, hasState ? [] : [AUTH_STATE_FILE]);
       } finally { if (ctx) await discard(); }
     } : undefined;
-    return { dir, label: job.label, identityHash: hash, emailHint: email, commitAccount, swapCredentials,
+    return { dir, label: job.label, identityHash: hash, canCompareIdentity: true, emailHint: email, commitAccount, swapCredentials,
       afterCommit: () => {
         this.cache.delete(id);
         emailCache.delete(pathKey(path.join(dir, TOKEN_FILE)));

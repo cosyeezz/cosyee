@@ -6,6 +6,7 @@ import { PassThrough } from 'node:stream';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { StateStore } from '../workspaces.js';
 import { accountUseCount } from './account-purge.js';
+import { loginDeps } from './managerLoginTestHelper.js';
 import { createCodexAdapter } from './adapters/codex.js';
 import { CodexAccounts } from './codex.js';
 import { AccountDatabase, accountFields } from './database.js';
@@ -77,18 +78,17 @@ function setup(timeout = 5000) {
   let prepared: AdapterLoginOutcome | undefined;
   let resume!: () => void;
   const gate = new Promise<void>(resolve => { resume = resolve; });
+  const mapped = loginDeps(family, manager, db);
   const adapter = createCodexAdapter({
-    rootDir: () => root, inspectDir: (dir, place) => manager.inspectAccountDir(dir, place),
-    reloginProblem: id => manager.reloginProblem(id),
+    ...mapped, rootDir: () => root,
     beginLogin: async ctx => {
-      const handle = await manager.beginAccountLogin(ctx);
+      const handle = await mapped.beginLogin(ctx);
       return { ...handle, done: handle.done.then(async outcome => {
         prepared = outcome;
         await gate;
         return outcome;
       }) };
     },
-    test: unused, fetchRawQuota: unused, models: unused, remove: unused, setActive: unused, setLabel: unused, resetProbe: unused,
   });
   const acquire = vi.fn(unused);
   const facade: AccountFacade = createAccountFacade({
@@ -207,7 +207,7 @@ describe('Codex 管理器与门面', () => {
     }
   });
 
-  it.each(['成功', '失败', '取消', '不同身份', '写库失败'])('重登%s：凭据、占用、观测和通知', async reason => {
+  it.each(['成功', '失败', '取消', '不同身份', '旧行缺身份', '新身份不可读', '写库失败'])('重登%s：凭据、占用、观测和通知', async reason => {
     const r = setup();
     const id = 'original';
     const dir = path.join(r.root, id);
@@ -217,15 +217,16 @@ describe('Codex 管理器与门面', () => {
     fs.writeFileSync(file, old);
     const key = { family, id };
     const identityHash = (await r.manager.inspectAccountDir(dir, 'host')).identityHash!;
-    r.db.write([{ op: 'add', family, place: 'host', account: { id, dir, label: '原名', createdAt: 1, identityHash } }]);
+    r.db.write([{ op: 'add', family, place: 'host', account: { id, dir, label: '原名', createdAt: 1, identityHash: reason === '旧行缺身份' ? undefined : identityHash } }]);
     const before = r.db.snapshot();
     const job = await r.start('deviceAuth', id);
     expect(job.dir).not.toBe(dir);
     expect(accountUseCount(r.db, key)).toBe(1);
     if (reason === '取消') await r.facade.cancelLogin(job.flowId);
     else if (reason === '失败') job.close(1);
+    else if (reason === '新身份不可读') job.complete('', 2);
     else {
-      job.complete(reason === '不同身份' ? 'two' : 'one', 2);
+      job.complete(reason === '不同身份' || reason === '旧行缺身份' ? 'two' : 'one', 2);
       await vi.waitFor(() => expect(!!r.prepared()).toBe(true));
       expect(old.equals(fs.readFileSync(file))).toBe(true);
       expect(r.onChanged).not.toHaveBeenCalled();

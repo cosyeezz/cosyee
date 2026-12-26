@@ -7,6 +7,7 @@ import { PassThrough } from 'node:stream';
 import { afterEach, expect, it, vi } from 'vitest';
 import { StateStore } from '../workspaces.js';
 import { accountUseCount } from './account-purge.js';
+import { loginDeps, occupyIdentity } from './managerLoginTestHelper.js';
 import { createPiAdapter } from './adapters/pi.js';
 import { AccountDatabase } from './database.js';
 import { createAccountFacade, type AccountFacadeDeps } from './facade.js';
@@ -30,7 +31,11 @@ function setup(timeout = 5000) {
   fs.writeFileSync(path.join(providers, 'anthropic.js'), '');
   const db = new AccountDatabase({ file: ':memory:' });
   const initial = db.snapshot().accounts.length;
-  const store = Object.create(StateStore.prototype, { accountDb: { value: db }, state: { get: () => db.legacyFields() } }) as StateStore;
+  const store = Object.create(StateStore.prototype, {
+    accountDb: { value: db }, state: { get: () => db.legacyFields() },
+    isAccountDisabled: { value: () => false }, isShownInQuota: { value: () => true },
+    getAccountMaxRunsOverride: { value: () => undefined },
+  }) as StateStore;
   const changed = vi.fn();
   const children: ReturnType<typeof child>[] = [];
   function child(file: string) {
@@ -55,13 +60,13 @@ function setup(timeout = 5000) {
   let context!: AdapterLoginContext;
   let release!: () => void;
   const gate = new Promise<void>(resolve => { release = resolve; });
-  const adapter = createPiAdapter({ rootDir: () => root, inspectDir: manager.inspectAccountDir.bind(manager),
-    reloginProblem: id => manager.reloginProblem(id),
+  const mapped = loginDeps(family, manager, db);
+  const adapter = createPiAdapter({ ...mapped, rootDir: () => root,
     async beginLogin(ctx) {
       context = ctx;
-      const h = await manager.beginAccountLogin(ctx);
+      const h = await mapped.beginLogin(ctx);
       return { ...h, done: h.done.then(async result => { prepared = result; await gate; return result; }) };
-    }, remove: vi.fn(), setActive: vi.fn(), setLabel: vi.fn(), test: vi.fn(), models: vi.fn(), manageModels: vi.fn() });
+    } });
   const acquire = vi.fn();
   const facade = createAccountFacade({ db, adapters: { pi: adapter } as Record<import('@cosyee/shared').AccountKind, typeof adapter>,
     routeResolver: createRouteResolver({ placeOf: () => 'host', nodeIdOfNamespace: () => null }),
@@ -97,6 +102,7 @@ it('OAuth 提问、双向占位、提交前无副作用，重登失败原样恢�
   expect(db.snapshot().active.pi).toBeNull();
   expect(changed).not.toHaveBeenCalled();
   s.release(); await wait(flow, 'done');
+  expect(manager.list().login === null).toBe(true);
   const id = facade.getLogin(flow)!.accountId!;
   const key = { family, id } as const;
   expect(manager.reloginProblem(id)).toBeNull();
@@ -105,7 +111,9 @@ it('OAuth 提问、双向占位、提交前无副作用，重登失败原样恢�
   expect(hasStagingMarker(c.dir)).toBe(false);
   const file = path.join(c.dir, 'auth.json');
   const old = fs.readFileSync(file);
-  for (const mode of ['failure', 'cancel', 'identity', 'write', 'success']) {
+  for (const mode of ['failure', 'cancel', 'occupied', 'identity', 'write', 'success']) {
+    const release = mode === 'occupied' ? occupyIdentity(db, key) : undefined;
+    if (mode === 'identity') db.write([{ op: 'patch', key, patch: { identityHash: null } }]);
     const retry = start(id); await wait(retry, 'waiting');
     const child = children.at(-1)!;
     expect(old.equals(fs.readFileSync(file))).toBe(true);
@@ -115,7 +123,9 @@ it('OAuth 提问、双向占位、提交前无副作用，重登失败原样恢�
     else if (mode === 'failure') child.close(1);
     else child.finish(mode === 'identity' ? 'other' : 'one');
     await wait(retry, mode === 'success' ? 'done' : 'failed');
+    expect(manager.list().login === null).toBe(true);
     spy.mockRestore();
+    release?.();
     expect(old.equals(fs.readFileSync(file))).toBe(mode !== 'success');
     expect(accountUseCount(db, key)).toBe(0);
     expect(fs.existsSync(child.dir)).toBe(false);
@@ -193,7 +203,8 @@ it.each(['apiKey', 'custom'])('%s 更换密钥更新身份但保留账号编号�
   expect((await s.manager.inspectAccountDir(old.dir!, 'host')).identityHash).toBe(hash);
   s.db.write([{ op: 'active', family, id }]);
   s.changed.mockClear();
-  await s.manager.clearActive(); await s.manager.clearActive();
+  const mapped = loginDeps(family, s.manager, s.db);
+  await mapped.setActive(null); await mapped.setActive(null);
   expect(s.db.snapshot().active.pi).toBeNull();
   expect(s.changed).toHaveBeenCalledTimes(1);
 });

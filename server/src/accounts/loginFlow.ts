@@ -929,6 +929,7 @@ export class LoginFlowManager {
         kind: flow.kind,
         route: { ...flow.route },
         mode: flow.mode,
+        originAccountId: flow.mode === 'relocate' ? flow.targetAccountId ?? undefined : undefined,
         dir,
         accountId,
         label: flow.input.label,
@@ -995,11 +996,12 @@ export class LoginFlowManager {
       }
 
       // 6. 密钥轮换会改变哈希，只有重登时允许这种变化。
+      const previous = flow.expectedIdentityHash ?? outcome.previousIdentityHash;
       if (
         (flow.mode === 'relocate' || (flow.mode === 'relogin' && outcome.canCompareIdentity))
-        && flow.expectedIdentityHash
+        && previous
         && outcome.identityHash
-        && flow.expectedIdentityHash !== outcome.identityHash
+        && previous !== outcome.identityHash
       ) {
         await this.failFlow(flow, '登录的不是同一个账号');
         return;

@@ -11,7 +11,7 @@ import {
   type RawQuotaResult,
 } from '@cosyee/shared';
 import { fault } from '../../engine/contract.js';
-import { kirocliHomeRoot } from '../../paths.js';
+import { accountsRoot } from '../../paths.js';
 import { isolatedAccountsRoot } from '../isolated.js';
 import {
   resolveSupportedPlaces,
@@ -138,7 +138,7 @@ export function createKiroAdapter(deps: KiroAdapterDeps): AccountAdapter {
     },
     rootDir(place) {
       if (deps.rootDir) return deps.rootDir(place);
-      return place === 'vm' ? isolatedAccountsRoot(isolatedType) : kirocliHomeRoot();
+      return place === 'vm' ? isolatedAccountsRoot(isolatedType) : accountsRoot();
     },
     defaultAccountDir() {
       throw fault('UNSUPPORTED', 'Kiro 账号不支持本机默认账号目录');

@@ -1576,8 +1576,10 @@ export class CodexAccounts implements CodexAccountSource {
       job.use?.release();
       if (job.target) cleanupTemp();
     };
+    const previous = job.target ? readAuthJsonMeta(dir) : null;
     const outcome: AdapterLoginOutcome = {
-      canCompareIdentity: meta.authMode !== 'apiKey' && (!job.target || (readAuthJsonMeta(dir)?.authMode
+      previousIdentityHash: previous ? computeCodexIdentityHash(previous) : null,
+      canCompareIdentity: meta.authMode !== 'apiKey' && (!job.target || (previous?.authMode
         ?? this.deps.store.accountDb.get({ family: 'codex', id: job.target })?.observation?.authMode) !== 'apiKey'),
       dir, identityHash: hash, emailHint: meta.email, label: job.label,
       swapCredentials: job.target ? async commit => {

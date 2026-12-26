@@ -2007,7 +2007,7 @@ export class Accounts {
         return a.id;
         };
         return {
-          dir: a.dir, identityHash: null, commitAccount,
+          dir: a.dir, identityHash: null, canCompareIdentity: false, commitAccount,
           afterCommit: () => {
             if (credentialsChanged) this.clearStatus(a.id);
             this.names = null;
@@ -2041,7 +2041,7 @@ export class Accounts {
         throw new HttpError(500, '无法添加 API 账号');
       }
       return {
-        dir, identityHash: null,
+        dir, identityHash: null, canCompareIdentity: false,
         commitAccount: (commit?: LoginCommit) => {
           ctx?.signal.throwIfAborted();
           const current = this.db.revision;
@@ -2497,6 +2497,7 @@ export class Accounts {
       const key = claudeKey(id);
       const at = this.now();
       const hash = localHash(info);
+      if (ctx && !hash) return fail('登录没有完成（无法确认账号身份）');
       const observation: AccountChange = { op: 'observe', key, generation: (job.generation ?? 0) + 1, value: {
         at, login: { status: 'loggedIn', lastLoginAt: at, expiresAt: info.loginExpiresAt }, name: info.name, plan: info.plan,
       } };
@@ -2516,10 +2517,10 @@ export class Accounts {
       if (!ctx) commitAccount();
       else {
         let swapCredentials: AdapterLoginOutcome['swapCredentials'];
+        let previousIdentityHash = row?.identityHash ?? null;
         if (job.backup) {
           const before = job.backup;
-          const expected = row?.identityHash ?? localHash(oauthIdentity(before[1].data.oauthAccount));
-          if (expected && hash !== expected) return fail('登录的不是同一个账号');
+          previousIdentityHash ??= localHash(oauthIdentity(before[1].data.oauthAccount));
           // 门面在协议结束后还要核对占用和网络；此窗口先恢复原登录，提交时再同步换入。
           const next = captureLoginBackup(dir, this.deps.subagentSpace ?? {});
           if (!restoreLoginBackup(before)) return fail('恢复原登录状态失败');
@@ -2534,7 +2535,8 @@ export class Accounts {
             }
           };
         }
-        outcome = { dir: job.dir, identityHash: hash, label: job.label, commitAccount, swapCredentials,
+        outcome = { dir: job.dir, identityHash: hash, canCompareIdentity: true, previousIdentityHash,
+          label: job.label, commitAccount, swapCredentials,
           afterCommit: () => this.afterClaudeLogin(job, id, true) };
       }
     } catch {

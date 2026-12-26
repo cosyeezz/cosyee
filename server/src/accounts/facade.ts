@@ -1033,6 +1033,8 @@ export function createAccountFacade(deps: AccountFacadeDeps): AccountFacade {
           kind: resolvedKind,
           route: { ...targetRoute },
           label: latestOriginRow.label,
+          method: opts?.login?.method, apiKey: opts?.login?.apiKey, extra: opts?.login?.extra,
+          provider: opts?.login?.provider, baseUrl: opts?.login?.baseUrl,
         },
         {
           mode: 'relocate',

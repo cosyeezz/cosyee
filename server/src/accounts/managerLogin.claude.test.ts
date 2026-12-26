@@ -7,7 +7,8 @@ import type { ChildProcess } from 'node:child_process';
 import { afterEach, expect, it, vi } from 'vitest';
 import type { AccountKind, AccountPlace, Route } from '@cosyee/shared';
 import { StateStore } from '../workspaces.js';
-import { createClaudeAdapter, type ClaudeAdapterDeps } from './adapters/index.js';
+import { loginDeps, occupyIdentity } from './managerLoginTestHelper.js';
+import { createClaudeAdapter } from './adapters/index.js';
 import { createAccountFacade } from './facade.js';
 import { createRouteResolver } from './route.js';
 import { AccountDatabase } from './database.js';
@@ -54,12 +55,13 @@ function setup(timeout = 5000) {
       page: () => { pages++; return { url: 'synthetic', end: async () => { pages--; } }; },
     } });
   const rootDir = (place: AccountPlace) => place === 'host' ? host : isolatedAccountsRoot();
-  const adapter = createClaudeAdapter({ rootDir, inspectDir: manager.inspectClaudeDir.bind(manager),
-    beginLogin: (value: AdapterLoginContext) => { ctx = value; return manager.beginClaudeLogin(value); } } as ClaudeAdapterDeps);
+  const mapped = loginDeps('claude', manager, db);
+  const adapter = createClaudeAdapter({ ...mapped, rootDir,
+    beginLogin: value => { ctx = value; return mapped.beginLogin(value); } });
   const facade = createAccountFacade({ db, loginTimeoutMs: timeout, adapters: { claude: adapter } as Record<AccountKind, AccountAdapter>,
     routeResolver: createRouteResolver({ placeOf: ref => db.placeOf({ family: 'claude', id: ref.accountId }) }),
     vmLifecycle: { acquire: async () => { leases++; return { release: () => { leases--; } }; } } as never,
-    checkUsage: () => ({ running: 0, boundSessions: 0, isDefault: false, delegateDefault: [] }),
+    checkUsage: () => ({ running: 0, boundSessions: 1, isDefault: false, delegateDefault: [] }),
     onDelegateDefaultChanged: vi.fn(), purgeAccount: vi.fn(), checkRoute: () => ({ ok: true }),
     readNetworkBinding: () => ({ status: 'none' }), setNetworkBinding: vi.fn(), clearNetworkBinding: vi.fn() });
   close = async () => {
@@ -124,16 +126,20 @@ it('Claude 重登退出后才恢复；写库失败、身份变化与取消不覆
   const original = fs.readFileSync(file);
   const info = path.join(h.dir, '.claude.json');
   const before = fs.readFileSync(info);
-  for (const mode of ['失败', '取消', '异号', '写库', '成功']) {
+  const key = { family: 'claude', id } as const;
+  for (const mode of ['失败', '取消', '占用', '身份不可读', '异号', '写库', '成功']) {
+    const release = mode === '占用' ? occupyIdentity(h.db, key) : undefined;
+    if (mode === '异号') h.db.write([{ op: 'patch', key, patch: { identityHash: null } }]);
     const { flowId } = h.start(id);
     await h.wait(flowId, 'waiting');
     if (mode === '写库') vi.spyOn(h.db, 'write').mockImplementationOnce(() => { throw new Error('拒绝'); });
     if (mode === '取消') {
       fs.writeFileSync(file, '{');
       await h.facade.cancelLogin(flowId);
-    } else h.finish(mode === '失败' ? 1 : 0, mode === '异号' ? 'other' : 'one');
+    } else h.finish(mode === '失败' ? 1 : 0, mode === '异号' ? 'other' : mode === '身份不可读' ? '' : 'one');
     await h.wait(flowId, mode === '成功' ? 'done' : 'failed');
     expect(fs.readFileSync(file).equals(original)).toBe(mode !== '成功');
+    release?.();
     if (mode !== '成功') expect(fs.readFileSync(info).equals(before)).toBe(true);
     expect(h.onChanged).toHaveBeenCalledTimes(mode === '成功' ? 2 : 1);
   }
@@ -181,10 +187,12 @@ for (const place of ['host', 'vm'] as const) it.each(['空', '重复', '回滚']
   const id = await h.wait(first.flowId, 'done');
   const key = { family: 'claude', id } as const;
   h.db.write([{ op: 'patch', key, patch: { maxRuns: 3 } }]);
+  expect(h.facade.previewRemove(id, 'claude').usage.boundSessions).toBe(1);
   const result = await h.facade.setRoute(id, to === 'vm' ? { place: to, via: 'direct' } : { place: to }, 'claude');
   if (result.status !== 'login-started') throw new Error('需要登录');
   const { flowId } = result.flow;
   await h.wait(flowId, 'waiting');
+  expect((await h.manager.inspectClaudeDir(h.db.get(key)!.dir!, place)).loggedIn).toBe(true);
   if (mode !== '空') h.db.write([{ op: 'add', place: to, family: 'claude', account: { id: 'duplicate1', dir: h.dir + 'other',
     label: 'other', createdAt: 1, identityHash: h.db.get(key)!.identityHash } }]);
   const before = h.db.snapshot();
@@ -200,9 +208,13 @@ for (const place of ['host', 'vm'] as const) it.each(['空', '重复', '回滚']
     await h.facade.resolveDuplicate(flowId, 'use-new').catch(() => {});
   }
   const next = await h.wait(flowId, mode === '回滚' ? 'failed' : 'done');
-  if (mode === '回滚') expect(h.db.snapshot()).toEqual(before);
-  else {
+  if (mode === '回滚') {
+    expect(h.db.snapshot()).toEqual(before);
+    expect(h.db.resolveMovedTo(key).id).toBe(id);
+  } else {
     expect(h.db.get(key)?.movedTo).toBe(next);
+    expect(h.db.resolveMovedTo(key).id).toBe(next);
+    expect(h.facade.list('claude').filter(row => row.id !== 'default').map(row => row.id)).toEqual([next]);
     expect(h.db.get({ ...key, id: next })?.maxRuns).toBe(3);
     if (mode === '重复') expect(h.db.get({ ...key, id: 'duplicate1' })?.movedTo).toBe(next);
   }

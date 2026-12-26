@@ -64,6 +64,7 @@ interface Job {
   id: string;
   dir: string;
   method: KiroLoginMethod;
+  enterprise?: { startUrl: string; region: string };
   args: string[];
   label?: string;
   generation: number | undefined;
@@ -131,7 +132,7 @@ export function parseDevicePrompt(output: string): { url: string | null; code: s
   return { url, code: /\bCode:\s*([A-Za-z0-9-]{4,32})\s/.exec(text)?.[1] ?? null };
 }
 
-function loginArgs(raw: StartKiroLoginOpts): { method: KiroLoginMethod; args: string[] } {
+function loginArgs(raw: StartKiroLoginOpts): Pick<Job, 'method' | 'args' | 'enterprise'> {
   switch (raw.method) {
     case 'google': case 'github':
       return { method: raw.method, args: ['login', '--social', raw.method, '--use-device-flow'] };
@@ -142,7 +143,7 @@ function loginArgs(raw: StartKiroLoginOpts): { method: KiroLoginMethod; args: st
       if (!isValidRegion(region)) throw new HttpError(400, 'region 格式不合法（如 us-east-1）');
       const url = normalizeStartUrl(raw.startUrl);
       if (!url) throw new HttpError(400, 'Start URL 不合法，必须是 https://*.awsapps.com 或 https://*.app.aws');
-      return { method: raw.method, args: ['login', '--license', 'pro', '--identity-provider', url, '--region', region, '--use-device-flow'] };
+      return { method: raw.method, enterprise: { startUrl: url, region }, args: ['login', '--license', 'pro', '--identity-provider', url, '--region', region, '--use-device-flow'] };
     }
     case 'kiroIde': case 'kiroCli':
       throw new HttpError(400, '虚拟机模式不读取本机登录，请选择网页登录方式');
@@ -204,7 +205,7 @@ export class KiroVmLogin {
   private launch(raw: StartKiroLoginOpts, attempt?: KiroAttempt): AccountLogin {
     if (this.disposed) throw new HttpError(409, '服务已关闭');
     if (this.active()) throw new HttpError(409, '已有一个 Kiro 登录正在进行');
-    const { method, args } = loginArgs(raw);
+    const { method, args, enterprise } = loginArgs(raw);
     const loginId = crypto.randomUUID().replaceAll('-', '');
     if (raw.accountId === undefined || raw.accountId === null) {
       // 登录必须走账号自己的网络，新账号还没有选，所以先登记
@@ -226,7 +227,7 @@ export class KiroVmLogin {
     if (!adding && this.o.accounts.generation && generation === undefined) throw new HttpError(409, '该账号暂不可用');
     const job: Job = {
       state: { loginId, status: 'starting', url: null, accountId: id, error: null },
-      attempt, id, dir, method, args, generation, abort: new AbortController(), reason: null, done: Promise.resolve(),
+      attempt, id, dir, method, args, enterprise, generation, abort: new AbortController(), reason: null, done: Promise.resolve(),
       ...(typeof raw.label === 'string' && raw.label.trim() && { label: raw.label }),
     };
     this.job = job;
@@ -334,7 +335,7 @@ export class KiroVmLogin {
       const account = who.code === 0 ? parseWhoami(who.output) : null;
       if (!account || !exists(path.join(dir, KIRO_DB_FILE))) throw new HttpError(502, 'Kiro 登录没有完成，请重新登录');
       if (!job.attempt && account.email && this.o.accounts.kiroEmailTaken?.(account.email, id)) throw new HttpError(409, '这个账号已经添加过了');
-      const kiro = { method: job.method, cli: true, loggedIn: true, ...(account.email && { email: account.email }) } as const;
+      const kiro = { method: job.method, ...job.enterprise, cli: true, loggedIn: true, ...(account.email && { email: account.email }) } as const;
       if (job.attempt) {
         await endPage?.();
         endPage = undefined;

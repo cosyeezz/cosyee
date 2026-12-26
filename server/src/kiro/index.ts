@@ -520,10 +520,30 @@ export class KiroService {
       if (this.accounts.loginCommitted) this.accounts.loginCommitted(ctx.accountId, relogin);
       else this.accounts.runtimeChanged?.();
     });
-    // setRoute 暂不传登录方式。使用两端都支持、无需额外参数的设备授权，身份仍由门面核对。
-    const method = ctx.method ?? (ctx.mode === 'relocate' ? 'builderId' : undefined);
+    let method = ctx.method;
+    let region = ctx.extra?.region;
+    let startUrl = ctx.extra?.startUrl;
+    if (ctx.mode === 'relocate') {
+      const origin = ctx.originAccountId && db.get({ family: 'claude', id: ctx.originAccountId });
+      if (!origin || origin.api?.kind !== 'kiro') throw new HttpError(409, '原账号已变化');
+      const meta = origin.dir ? readApiConfig(origin.dir)?.kiro : undefined;
+      method ??= origin.api.kiroMethod ?? meta?.method;
+      if (!method || (ctx.route.place === 'vm' && !['google', 'github', 'builderId', 'idc'].includes(method))) {
+        throw new HttpError(400, '请选择目标位置支持的登录方式：Google、GitHub、Builder ID 或企业登录');
+      }
+      if (method === 'apiKey' && !ctx.apiKey?.trim()) throw new HttpError(400, '请选择密钥登录并重新填写密钥');
+      if (method === 'idc') {
+        if (meta?.method === 'idc' && !('legacyPort' in meta)) {
+          region ??= meta.region;
+          startUrl ??= meta.startUrl;
+        }
+        if (typeof region !== 'string' || !region.trim() || typeof startUrl !== 'string' || !startUrl.trim()) {
+          throw new HttpError(400, '请选择企业登录并填写企业地址和地区');
+        }
+      }
+    }
     const handle = driver.begin(attempt, { method, label: ctx.label, accountId: relogin ? ctx.accountId : undefined,
-      apiKey: ctx.apiKey, region: ctx.extra?.region, startUrl: ctx.extra?.startUrl });
+      apiKey: ctx.apiKey, region, startUrl });
     this.attempts.add(attempt);
     const release = () => this.attempts.delete(attempt);
     void attempt.ended.then(release, release);

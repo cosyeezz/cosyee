@@ -383,6 +383,7 @@ export class KiroLogin {
 
       // 2. 映射到内置服务：重新登录换凭据（Key 不变），新账号分配目录后新建分组 / 凭据 / Key
       const { admin, accounts } = this.opts;
+      const enterprise = method === 'idc' ? { startUrl: params.startUrl, region: params.region } : undefined;
       const attempt = job.attempt;
       const release = () => {
         if (activeLogins.get(this.root) === job) activeLogins.delete(this.root);
@@ -401,7 +402,7 @@ export class KiroLogin {
         await accounts.stopAccountProcesses(target);
         ac.signal.throwIfAborted();
         await admin.relogin({
-          accountId: target, dir: existingDir, method, cred, signal: ac.signal, recheck,
+          accountId: target, dir: existingDir, method, enterprise, cred, signal: ac.signal, recheck,
           beforeCommit: attempt ? meta => attempt.prepare(meta, release) : undefined,
           emailTaken: attempt ? undefined : (email) => !!accounts.kiroEmailTaken?.(email, target),
           commit: models => {
@@ -425,7 +426,7 @@ export class KiroLogin {
         await admin.addAccount({
           accountId: id,
           dir,
-          method,
+          method, enterprise,
           cred,
           signal: ac.signal,
           staged: attempt ? (meta, models) => attempt.prepare(meta, release, models) : undefined,

@@ -1211,7 +1211,7 @@ export class CodeBuddyAccounts {
       at, login: { status: 'loggedIn' as const, lastLoginAt: at },
       nickname: info.nickname, plan: planName(info.type, null),
     };
-    const result = { dir, label, identityHash: info.uidHash, canCompareIdentity: true };
+    const result = { dir, label, identityHash: info.uidHash, canCompareIdentity: true, previousIdentityHash: target?.originalUidHash };
     if (!target) return {
       ...result,
       commitAccount: commit => {

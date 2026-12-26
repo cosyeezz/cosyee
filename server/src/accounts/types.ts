@@ -43,6 +43,8 @@ export interface AdapterLoginContext {
   kind: AccountKind;
   route: Route;
   mode: 'add' | 'relogin' | 'relocate';
+  /** 换位置时的原账号，accountId 是新暂存编号。 */
+  originAccountId?: string;
   /** 新账号或换位置时，门面已分配好带暂存标记的最终目录 */
   dir: string;
   /** 新账号时门面分配的账号 ID；重登时为原账号 ID */
@@ -65,6 +67,8 @@ export interface AdapterLoginOutcome {
   identityHash: string | null;
   /** 重登的新旧身份是否可比；任一侧为密钥凭据时为 false。 */
   canCompareIdentity: boolean;
+  /** 老账号未登记身份时，从换入前的凭据读取。 */
+  previousIdentityHash?: string | null;
   /** 仅用于 duplicate 提示的邮箱（可选，绝不写日志） */
   emailHint?: string | null;
   /**

@@ -6,6 +6,7 @@ import { afterEach, expect, it, vi } from 'vitest';
 import type { AccountKind } from '@cosyee/shared';
 import { StateStore } from '../workspaces.js';
 import { accountUseCount } from './account-purge.js';
+import { loginDeps, occupyIdentity } from './managerLoginTestHelper.js';
 import { createDshAdapter } from './adapters/dsh.js';
 import { AccountDatabase } from './database.js';
 import { DshAccounts } from './dsh.js';
@@ -55,13 +56,13 @@ function setup(timeout = 5000) {
   let context!: AdapterLoginContext;
   let release!: () => void;
   const gate = new Promise<void>(resolve => { release = resolve; });
-  const adapter = createDshAdapter({ rootDir: () => root, inspectDir: manager.inspectAccountDir.bind(manager),
-    reloginProblem: id => manager.reloginProblem(id),
+  const mapped = loginDeps(family, manager, db);
+  const adapter = createDshAdapter({ ...mapped, rootDir: () => root,
     async beginLogin(ctx) {
       context = ctx;
-      const h = await manager.beginAccountLogin(ctx);
+      const h = await mapped.beginLogin(ctx);
       return { ...h, done: h.done.then(async result => { prepared = result; await gate; return result; }) };
-    }, remove: vi.fn(), setActive: vi.fn(), setLabel: vi.fn(), test: vi.fn(), models: vi.fn(), fetchRawQuota: vi.fn() });
+    } });
   const acquire = vi.fn();
   const facade = createAccountFacade({ db, adapters: { dsh: adapter } as Record<AccountKind, typeof adapter>,
     routeResolver: createRouteResolver({ placeOf: () => 'host', nodeIdOfNamespace: () => null }),
@@ -106,7 +107,8 @@ it('更换密钥更新身份但保留账号编号，清空默认通知一次', a
   expect((await s.manager.inspectAccountDir(old.dir!, 'host')).identityHash).toBe(hash);
   s.db.write([{ op: 'active', family, id }]);
   s.changed.mockClear();
-  await s.manager.clearActive(); await s.manager.clearActive();
+  const mapped = loginDeps(family, s.manager, s.db);
+  await mapped.setActive(null); await mapped.setActive(null);
   expect(s.db.snapshot().active.dsh).toBeNull();
   expect(s.changed).toHaveBeenCalledTimes(1);
 });
@@ -130,7 +132,8 @@ it('登录回调与重登使用同一协议；提交前无通知，失败不改�
   expect(hasStagingMarker(dir)).toBe(false);
   const file = path.join(dir, DSH_CRED_FILE);
   const old = fs.readFileSync(file);
-  for (const mode of ['failure', 'cancel', 'identity', 'write', 'success']) {
+  for (const mode of ['failure', 'cancel', 'identity', 'occupied', 'write', 'success']) {
+    const release = mode === 'occupied' ? occupyIdentity(db, key) : undefined;
     const retry = await start(id);
     expect(old.equals(fs.readFileSync(file))).toBe(true);
     const spy = vi.spyOn(db, 'write');
@@ -139,6 +142,7 @@ it('登录回调与重登使用同一协议；提交前无通知，失败不改�
     else await s.finish(mode);
     await wait(retry, mode === 'success' ? 'done' : 'failed');
     spy.mockRestore();
+    release?.();
     expect(old.equals(fs.readFileSync(file))).toBe(mode !== 'success');
     expect(accountUseCount(db, key)).toBe(0);
     expect(fs.readdirSync(s.root)).toEqual([id]);

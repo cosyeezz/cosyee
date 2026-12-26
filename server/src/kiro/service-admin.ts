@@ -32,6 +32,7 @@ export interface AddAccountParams {
   accountId: string;
   dir: string;
   method: KiroLoginMethod;
+  enterprise?: { startUrl: string; region: string };
   cred: KiroCredentialEntry;
   signal?: AbortSignal;
   emailTaken?: (email: string) => boolean;
@@ -305,7 +306,7 @@ export class KiroAccountAdmin {
       const email = await this.credentialEmail(credentialId, id);
       check();
       if (email && p.emailTaken?.(email)) throw new Error(KIRO_DUP_MESSAGE);
-      const meta: KiroAccountMeta = { method: p.method, credentialId, keyId: kj.id, ...(email ? { email } : {}) };
+      const meta: KiroAccountMeta = { method: p.method, ...p.enterprise, credentialId, keyId: kj.id, ...(email ? { email } : {}) };
       const models = await this.fetchMap(kj.key);
       check();
       if (p.beforeCommit) { await p.beforeCommit(meta); check(); }
@@ -359,7 +360,7 @@ export class KiroAccountAdmin {
         check();
         const email = await this.credentialEmail(added, id) ?? (p.beforeCommit ? undefined : old.email);
         if (email && p.emailTaken?.(email)) throw new Error(`${KIRO_DUP_MESSAGE}，原登录状态未改变`);
-        meta = { method: p.method, credentialId: added, keyId: old.keyId, ...(email ? { email } : {}) };
+        meta = { method: p.method, ...p.enterprise, credentialId: added, keyId: old.keyId, ...(email ? { email } : {}) };
       }
       check();
       const models = await this.fetchMap(api.apiKey);
