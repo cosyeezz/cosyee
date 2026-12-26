@@ -899,6 +899,10 @@
       "reason": "独立命令行校验/基准脚本，非服务主入口加载，移出 src 或归档后清除"
     },
     {
+      "file": "server/src/session/coordinator/handoffStore.ts",
+      "reason": "等块 4 交接搬迁接入"
+    },
+    {
       "file": "server/src/session/types.ts",
       "reason": "未接入骨架接口定义，随对应实现模块落地后清除"
     },
