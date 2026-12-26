@@ -19,7 +19,10 @@ export type DeliveryPrepared =
   | { status: 'ready'; reservation: DeliveryReservation }
   /** 会话正忙（非错误）：不记录错误、不触发 onDeliveryDeferred，等回合结束由上层调用 pump */
   | { status: 'busy' }
-  /** 准备失败（如启动失败、缺绑定等），消息留在队列并记录原因 */
+  /**
+   * 准备失败（如启动失败、缺绑定等），消息留在队列并记录原因。
+   * holdReason 为 env 时，返回那一刻 MailboxEnvPort.needsWait 必须仍为 true；否则就绪通知已经过去，不会再解除暂扣。
+   */
   | { status: 'deferred'; error?: string; holdReason?: HoldReason };
 
 export type DeliveryOutcome =
@@ -227,8 +230,8 @@ export class SessionMailbox implements Mailbox {
   private readonly activeDeliveries = new Set<string>();
   /** 正在进行 sendNow 的会话计数，期间自动投递不得越过或并发争抢 */
   private readonly urgentCount = new Map<string, number>();
-  /** sendNow 期间若外部显式调用了 pump，记下以便 sendNow 结束后补唤醒，不丢弃外部泵送 */
-  private readonly urgentExplicitPump = new Set<string>();
+  /** 因 sendNow 而让路或跳过的唤醒；最后一个 sendNow 结束后不论成败都要补上，否则队首无人再投 */
+  private readonly skippedForUrgent = new Set<string>();
   private readonly unsubEnv?: () => void;
   private disposed = false;
 
@@ -255,7 +258,7 @@ export class SessionMailbox implements Mailbox {
   dispose(): void {
     this.disposed = true;
     this.pumpAgain.clear();
-    this.urgentExplicitPump.clear();
+    this.skippedForUrgent.clear();
     this.unsubEnv?.();
   }
 
@@ -538,14 +541,14 @@ export class SessionMailbox implements Mailbox {
 
       this.urgentCount.set(sessionId, (this.urgentCount.get(sessionId) ?? 0) + 1);
       let outcome: DeliverResult;
-      let wakeExplicit = false;
+      let wakeSkipped = false;
       try {
         outcome = await this.deliverItem(sessionId, target, true);
       } finally {
         const left = (this.urgentCount.get(sessionId) ?? 1) - 1;
         if (left <= 0) {
           this.urgentCount.delete(sessionId);
-          wakeExplicit = this.urgentExplicitPump.delete(sessionId);
+          wakeSkipped = this.skippedForUrgent.delete(sessionId);
         } else {
           this.urgentCount.set(sessionId, left);
         }
@@ -555,7 +558,7 @@ export class SessionMailbox implements Mailbox {
         this.wakeAfterUrgent(sessionId);
         return { ok: true };
       }
-      if (wakeExplicit) {
+      if (wakeSkipped) {
         this.wakeAfterUrgent(sessionId);
       }
       if (outcome === 'disposed') {
@@ -596,7 +599,11 @@ export class SessionMailbox implements Mailbox {
   }
 
   private wakeAfterUrgent(sessionId: string): void {
-    if (this.disposed || (this.urgentCount.get(sessionId) ?? 0) > 0) return;
+    if (this.disposed) return;
+    if ((this.urgentCount.get(sessionId) ?? 0) > 0) {
+      this.skippedForUrgent.add(sessionId);
+      return;
+    }
     try {
       if (
         !this.store.receipts.hasPending(sessionId) &&
@@ -865,7 +872,7 @@ export class SessionMailbox implements Mailbox {
   /** 主动触发一次按顺序投递（如回合结束、启动恢复、人工重试）。 */
   async pump(sessionId: string): Promise<void> {
     if (!this.disposed && (this.urgentCount.get(sessionId) ?? 0) > 0) {
-      this.urgentExplicitPump.add(sessionId);
+      this.skippedForUrgent.add(sessionId);
     }
     await this.ensurePump(sessionId, false);
   }
@@ -906,7 +913,10 @@ export class SessionMailbox implements Mailbox {
   private async pumpLoop(sessionId: string): Promise<void> {
     while (true) {
       if (this.disposed) return;
-      if ((this.urgentCount.get(sessionId) ?? 0) > 0) return;
+      if ((this.urgentCount.get(sessionId) ?? 0) > 0) {
+        this.skippedForUrgent.add(sessionId);
+        return;
+      }
       if (this.store.receipts.hasPending(sessionId)) return;
       if (this.recordedHoldReasons(sessionId).length > 0) return;
       if (this.liveEnvNeedsWait(sessionId)) {
@@ -1019,7 +1029,10 @@ export class SessionMailbox implements Mailbox {
 
     // 2. 同步重查（到 reserve 之间严禁出现 await）
     if (this.disposed) return 'disposed';
-    if (!urgent && (this.urgentCount.get(sessionId) ?? 0) > 0) return 'yield_urgent';
+    if (!urgent && (this.urgentCount.get(sessionId) ?? 0) > 0) {
+      this.skippedForUrgent.add(sessionId);
+      return 'yield_urgent';
+    }
     if (this.store.receipts.hasPending(sessionId)) return 'blocked';
     if (this.recordedHoldReasons(sessionId).length > 0) return 'held';
     if (this.liveEnvNeedsWait(sessionId)) {

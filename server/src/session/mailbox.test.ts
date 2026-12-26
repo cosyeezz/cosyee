@@ -1772,6 +1772,77 @@ describe('SessionMailbox', () => {
     expect(deliveredRace).toEqual(['x1']);
   });
 
+  it('[返工2-4f] 自动投递为 sendNow 让路后，sendNow 被延迟或多个 sendNow 先后结束，队首仍会被补唤醒', async () => {
+    const dir = createTempDir();
+    const store = openStore(path.join(dir, 'engine.db'));
+
+    // A. 队首准备期间立即发送后一条，后者被延迟
+    const autoGate = deferred<void>();
+    const urgentGate = deferred<void>();
+    let autoStarted = 0;
+    const deliveredA: string[] = [];
+    const mbA = new SessionMailbox({
+      store,
+      delivery: {
+        prepare: async (sid, _item, opts) => {
+          if (!store.get(sid)) saveSessionRecord(store, sid);
+          if (opts?.urgent) {
+            await urgentGate.promise;
+            return { status: 'deferred', error: '暂时不能立即发送' };
+          }
+          if (++autoStarted === 1) await autoGate.promise;
+          return { status: 'ready', reservation: { kind: 'prompt' } };
+        },
+        deliver: async (_sid, item) => {
+          deliveredA.push(item.messageId);
+          return { status: 'confirmed' };
+        },
+      },
+    });
+    await mbA.accept({ sessionId: 's-yield', messageId: 'a1', text: '队首', mode: 'later' });
+    await mbA.accept({ sessionId: 's-yield', messageId: 'a2', text: '目标', mode: 'later' });
+    await vi.waitFor(() => expect(autoStarted).toBe(1));
+    const nowA = mbA.sendNow('s-yield', 'a2');
+    autoGate.resolve();
+    await mbA.whenIdle('s-yield');
+    expect(deliveredA).toEqual([]);
+    urgentGate.resolve();
+    expect(await nowA).toMatchObject({ ok: false, error: '暂时不能立即发送' });
+    await vi.waitFor(() => expect(deliveredA).toEqual(['a1', 'a2']));
+
+    // B. 两个 sendNow 重叠：先结束的已送达，后结束的被延迟
+    const gates: Record<string, ReturnType<typeof deferred<DeliveryPrepared>>> = { b2: deferred(), b3: deferred() };
+    let busy = true;
+    const deliveredB: string[] = [];
+    const mbB = new SessionMailbox({
+      store,
+      delivery: {
+        prepare: async (sid, item, opts) => {
+          if (!store.get(sid)) saveSessionRecord(store, sid);
+          if (opts?.urgent) return gates[item.messageId]!.promise;
+          return busy ? { status: 'busy' } : { status: 'ready', reservation: { kind: 'prompt' } };
+        },
+        deliver: async (_sid, item) => {
+          deliveredB.push(item.messageId);
+          return { status: 'confirmed' };
+        },
+      },
+    });
+    for (const id of ['b1', 'b2', 'b3']) {
+      await mbB.accept({ sessionId: 's-two-now', messageId: id, text: id, mode: 'later' });
+    }
+    await mbB.whenIdle('s-two-now');
+    const nowB2 = mbB.sendNow('s-two-now', 'b2');
+    const nowB3 = mbB.sendNow('s-two-now', 'b3');
+    busy = false;
+    gates.b2!.resolve({ status: 'ready', reservation: { kind: 'prompt' } });
+    expect(await nowB2).toEqual({ ok: true });
+    expect(deliveredB).toEqual(['b2']);
+    gates.b3!.resolve({ status: 'deferred', error: '稍后' });
+    expect(await nowB3).toMatchObject({ ok: false });
+    await vi.waitFor(() => expect(deliveredB).toEqual(['b2', 'b1', 'b3']));
+  });
+
   it('[返工2-5] dispose 后禁止写库操作并返回正在关闭；已在途投递遇关库与显式 pump/sendNow 遇关库均不产生未处理拒绝', async () => {
     const dir = createTempDir();
     const store = openStore(path.join(dir, 'engine.db'));
@@ -2043,10 +2114,11 @@ describe('SessionMailbox', () => {
           if (
             !p.closed &&
             !p.unknown &&
-            !p.deferred &&
             !p.wait &&
             !p.hold &&
             entries.length > 0 &&
+            // 只有队首自己带着失败原因才允许停住；别的消息被延迟不能成为队首没人投的理由
+            !entries[0]!.error &&
             entries.every((e) => e.state === 'pending')
           ) {
             fail(p, 'noWake');
