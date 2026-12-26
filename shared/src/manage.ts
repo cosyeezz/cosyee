@@ -7,6 +7,8 @@ import type {
   DelegateAccountGroup,
 } from './protocol.ts';
 
+export type ManageReceipt<T> = Pick<import('./accountSnapshot.ts').AccountMutationResult, 'revision' | 'delta' | 'deltas'> & { value: T };
+
 export type AccountPlace = 'host' | 'vm';
 
 /** 账号现在的运行位置和出口。unset 表示还没选网络，不能当成直连 */
@@ -109,11 +111,14 @@ export interface AccountLoginMethodSpec {
 /** 类型特有动作参数契约（按动作名强类型约束） */
 export type AccountActionPayloadMap = {
   'reset-probe': void;
+  'reset-probe-enabled': { enabled: boolean };
+  'api-tag': { tag: string | null };
   'model-map': { models: ApiModelMap | null; tag?: string | null };
   'service-status': void;
   'service-start': void;
   'service-stop': void;
-  'manage-models': { models: string[] };
+  'manage-models': { mode: 'auto'; models?: never } | { mode: 'list'; models: string[] };
+  'models-view': { preview?: boolean };
   'create-main': { label?: string };
 };
 
@@ -153,6 +158,8 @@ export type LoginFlowStatus =
   | 'failed';
 
 export interface LoginWaitingPayload {
+  input?: 'none' | 'code' | 'callback';
+  openIn?: { profile: string } | null;
   /** 登录地址：只返回给发起登录的界面连接，绝不进日志、列表或全局广播 */
   url?: string | null;
   userCode?: string | null;
@@ -194,6 +201,7 @@ export interface LoginFlowView {
 
 /** 脱敏流程摘要（供列表查询使用，不含 url、userCode、prompt、emailHint） */
 export interface LoginFlowSummary {
+  mine?: boolean;
   flowId: string;
   kind: AccountKind;
   family: AccountFamily;
