@@ -8,7 +8,7 @@ import type { CodexAccounts } from '../../accounts/codex.js';
 import type { CodexAccountInfo } from '../adapters/codex/protocol.js';
 import type { RunnerInit } from '../../claude/runnerTypes.js';
 import type { ToolResults } from '../../toolResults/index.js';
-import type { AccountGate, DriverProcess, EngineSession, EngineAdapter, GuestInstall } from '../contract.js';
+import type { AccountGate, DriverProcess, EngineSession, EngineAdapter, GuestInstall, VmHost } from '../contract.js';
 import type { RuntimeRegistry, RegistryOptions } from '../runtime/index.js';
 import type { RecordData, Store } from '../runtime/store.js';
 import type { Evidence } from '../runtime/nativeEvidence.js';
@@ -52,6 +52,8 @@ export interface LocalDualOptions {
   piLaunch?(accountId: string): { command: string; args?: readonly string[]; dir: string; provider?: string } | undefined;
   codexGuest?: GuestInstall;
   claudeGuest?: GuestInstall;
+  /** 只订阅已有虚拟机，不获得启动权限。包含尚未建会话行的绑定。 */
+  mailboxVm?: { host: Pick<VmHost, 'status' | 'onState'>; usesVm(sessionId: string): boolean };
   routing?: Pick<RegistryOptions, 'machine' | 'bindings' | 'sandbox'> & { gate: AccountGate };
   /** 引擎事件的旁路，用来记账。不影响事件交付 */
   onEvent?: RegistryOptions['onEvent'];

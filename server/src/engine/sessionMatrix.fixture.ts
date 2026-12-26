@@ -20,7 +20,7 @@ import { createKiroCliAdapter } from './adapters/kirocli/index.js';
 import { openSession } from './consumers/session.js';
 import { runTurn } from './consumers/turn.js';
 import { piPlacement } from './host/piPlacement.js';
-import { createLocalMailbox } from './host/assemble.js';
+import { createLocalMailbox, mailboxVmEnv } from './host/assemble.js';
 import { createUsageLedger } from './host/usageLedger.js';
 import { UsageLedgerIndex } from './host/usageLedgerIndex.js';
 import { createResourceResolver } from './resources/application.js';
@@ -515,10 +515,13 @@ export async function createMatrixHarness(waitForEnv = false) {
   let ready: (() => void) | undefined;
   let mailbox!: ReturnType<typeof createLocalMailbox>;
   registry = new RuntimeRegistry({
-    createMailbox: waitForEnv ? store => mailbox = createLocalMailbox(store, () => registry, {
-      needsWait: () => waitForEnv,
-      onReady(cb) { ready = cb; return () => { ready = undefined; }; },
-    }) : undefined,
+    createMailbox: waitForEnv ? store => mailbox = createLocalMailbox(store, () => registry, mailboxVmEnv({
+      usesVm: () => true,
+      host: {
+        status: async () => ({ kind: 'wsl2', state: 'starting' }),
+        onState(cb) { ready = () => cb({ kind: 'wsl2', state: 'running' }); return () => { ready = undefined; }; },
+      },
+    })) : undefined,
     machine: 'local',
     database: ':memory:',
     workRoot: workDir,
@@ -1177,7 +1180,6 @@ export async function createMatrixHarness(waitForEnv = false) {
       const before = received();
       queueReply(engine);
       queueReply(engine);
-      waitForEnv = false;
       ready!();
       await waitUntil(() => ends === 2, 4000);
       await mailbox.whenIdle(sessionId);

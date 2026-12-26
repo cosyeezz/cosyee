@@ -99,6 +99,27 @@ function localAdapter(adapter: EngineAdapter, o: LocalDualOptions): EngineAdapte
 
 type Owner = { context: LocalDualContext; session: Session; unregister(): void; reported?: string };
 
+// 仅在宿主已经开始准备环境时暂扣。停止、故障和缺安装仍走原启动/报错路径。
+export function mailboxVmEnv({ host, usesVm }: NonNullable<LocalDualOptions['mailboxVm']>): MailboxEnvPort {
+  let waiting = false;
+  return {
+    needsWait: id => waiting && usesVm(id),
+    onReady(notify) {
+      let observed = false;
+      const update = ({ state }: Awaited<ReturnType<typeof host.status>>) => {
+        const next = state === 'starting' || state === 'installing';
+        if (waiting === next) return;
+        waiting = next;
+        if (!waiting) notify();
+      };
+      const off = host.onState(status => { observed = true; update(status); });
+      // 探测可能晚于状态推送，不能用过期的 starting 覆盖 running。
+      void host.status().then(status => { if (!observed) update(status); }, () => {});
+      return () => { observed = true; off(); };
+    },
+  };
+}
+
 export function createLocalMailbox(store: RuntimeRegistry['store'], registry: () => RuntimeRegistry, env?: MailboxEnvPort) {
   return new SessionMailbox({ store, env, delivery: {
     prepare: async (id, item, opts) => registry().peekLocal(id)?.prepareDelivery(item, opts?.urgent)
@@ -130,7 +151,7 @@ export function createLocalDualRuntime(o: LocalDualOptions): LocalDualRuntime {
   let codexDirect = isBackendDirect('codex');
   let disposed: Promise<void> | undefined;
   const registry: RuntimeRegistry = new RuntimeRegistry({ machine, database, gate: tools.gate, resources: tools.resources,
-    createMailbox: store => createLocalMailbox(store, () => registry),
+    createMailbox: store => createLocalMailbox(store, () => registry, o.mailboxVm && mailboxVmEnv(o.mailboxVm)),
     // 委派会话不登记宿主工具，只有回查可用；归属和启用清单已由运行时核对。
     callTool: (call, options) => withoutDirectScope(() =>
       o.toolResults && call.name === SEARCH_TOOL && registry.peekLocal(call.sessionId)?.record.kind === 'delegate'
