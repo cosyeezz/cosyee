@@ -71,9 +71,9 @@ function setup(timeout = 5000) {
     if (path.dirname(tmp) === os.tmpdir() && path.basename(tmp).startsWith('cosyee-')) fs.rmSync(tmp, { recursive: true, force: true });
   };
   const start = (accountId?: string, route: Route = { place: 'host' }) => facade.startLogin({ kind: 'claude', method: 'oauth', label: 'note', accountId, route });
-  const finish = (code = 0, accountUuid = 'one') => {
+  const finish = (code = 0, accountUuid = 'one', emailAddress?: string) => {
     fs.writeFileSync(path.join(dir, '.credentials.json'), JSON.stringify({ claudeAiOauth: { refreshToken: `fake${++count}` } }));
-    fs.writeFileSync(path.join(dir, '.claude.json'), JSON.stringify({ oauthAccount: { accountUuid } }));
+    fs.writeFileSync(path.join(dir, '.claude.json'), JSON.stringify({ oauthAccount: { accountUuid, emailAddress } }));
     proc.emit('close', code);
   };
   const wait = async (flowId: string, status: string) => {
@@ -82,6 +82,64 @@ function setup(timeout = 5000) {
   };
   return { start, finish, wait, db, facade, manager, onChanged, host, get ctx() { return ctx; }, get dir() { return dir; }, get proc() { return proc; } };
 }
+
+function subscription(dir: string, accountUuid?: string, emailAddress?: string) {
+  fs.mkdirSync(dir, { recursive: true });
+  fs.writeFileSync(path.join(dir, '.credentials.json'), JSON.stringify({ claudeAiOauth: { refreshToken: 'synthetic' } }));
+  fs.writeFileSync(path.join(dir, '.claude.json'), JSON.stringify({ oauthAccount: { accountUuid, emailAddress } }));
+}
+
+it.each(['缺失', '过期', '缺编号'])('Claude 登记身份%s时复核当前凭据', async mode => {
+  const h = setup();
+  const list = vi.spyOn(h.manager, 'list');
+  const first = h.start();
+  await h.wait(first.flowId, 'waiting'); h.finish();
+  const id = await h.wait(first.flowId, 'done');
+  const dir = h.dir;
+  const email = 'synthetic' + '@example.invalid';
+  if (mode === '过期') {
+    subscription(dir, 'two');
+    const add = h.start();
+    await h.wait(add.flowId, 'waiting'); h.finish();
+    await h.wait(add.flowId, 'done');
+  } else {
+    h.db.write([{ op: 'patch', key: { family: 'claude', id }, patch: { identityHash: null } }]);
+    if (mode === '缺编号') subscription(dir, undefined, email);
+  }
+  const next = h.start();
+  await h.wait(next.flowId, 'waiting'); h.finish(0, mode === '过期' ? 'two' : 'one', email.toUpperCase());
+  await h.wait(next.flowId, 'failed');
+  expect(h.facade.getLogin(next.flowId)?.error).toContain('已经添加');
+  expect(JSON.stringify(h.facade.getLogin(next.flowId)).toLowerCase()).not.toContain(email);
+  expect(fs.existsSync(h.dir)).toBe(false);
+  expect(list).not.toHaveBeenCalled();
+});
+
+it.each(['缺失', '过期', '确认前登记变化', '确认前凭据变化'])('Claude 跨位置替换本机默认账号：%s', async mode => {
+  const h = setup();
+  const key = { family: 'claude', id: 'default' } as const;
+  const base = process.env.CLAUDE_CONFIG_DIR!;
+  subscription(base, 'one');
+  h.db.seedPlaces([{ key, place: 'host' }]);
+  if (mode === '过期') h.db.write([{ op: 'patch', key, patch: { identityHash: 'a'.repeat(64) } }]);
+  const { flowId } = h.start(undefined, { place: 'vm', via: 'direct' });
+  await h.wait(flowId, 'waiting'); h.finish();
+  await h.wait(flowId, 'duplicate');
+  if (mode === '确认前登记变化') h.db.write([{ op: 'patch', key, patch: { identityHash: 'b'.repeat(64) } }]);
+  if (mode === '确认前凭据变化') subscription(base, 'two');
+  if (mode.startsWith('确认前')) {
+    await expect(h.facade.resolveDuplicate(flowId, 'use-new')).rejects.toThrow(/身份已变更/);
+    await h.wait(flowId, 'failed');
+    expect(h.db.get(key)?.hiddenIdentity).toBeUndefined();
+    expect(fs.existsSync(h.dir)).toBe(false);
+    return;
+  }
+  await h.facade.resolveDuplicate(flowId, 'use-new');
+  const id = await h.wait(flowId, 'done');
+  expect(h.db.get(key)?.hiddenIdentity).toBe(h.db.get({ ...key, id })!.identityHash);
+  expect(h.manager.isDefaultVisible()).toBe(false);
+  expect(h.facade.list('claude').some(row => row.id === 'default')).toBe(false);
+});
 
 it.each(['失败', '取消', '超时', '重启'])('Claude 新增%s不留账号和占用', async mode => {
   const h = setup(mode === '超时' ? 120 : 5000);
@@ -130,6 +188,7 @@ it('Claude 重登退出后才恢复；写库失败、身份变化与取消不覆
   const key = { family: 'claude', id } as const;
   for (const mode of ['失败', '取消', '占用', '身份不可读', '异号', '写库', '成功']) {
     const release = mode === '占用' ? occupyIdentity(h.db, key) : undefined;
+    if (release) subscription(h.db.get({ ...key, id: 'occupied1' })!.dir!, 'one');
     if (mode === '异号') h.db.write([{ op: 'patch', key, patch: { identityHash: null } }]);
     const { flowId } = h.start(id);
     await h.wait(flowId, 'waiting');
@@ -194,8 +253,11 @@ for (const place of ['host', 'vm'] as const) it.each(['空', '重复', '回滚']
   const { flowId } = result.flow;
   await h.wait(flowId, 'waiting');
   expect((await h.manager.inspectClaudeDir(h.db.get(key)!.dir!, place)).loggedIn).toBe(true);
-  if (mode !== '空') h.db.write([{ op: 'add', place: to, family: 'claude', account: { id: 'duplicate1', dir: h.dir + 'other',
-    label: 'other', createdAt: 1, identityHash: h.db.get(key)!.identityHash } }]);
+  if (mode !== '空') {
+    subscription(h.dir + 'other', 'one');
+    h.db.write([{ op: 'add', place: to, family: 'claude', account: { id: 'duplicate1', dir: h.dir + 'other',
+      label: 'other', createdAt: 1, identityHash: 'a'.repeat(64) } }]);
+  }
   const before = h.db.snapshot();
   h.finish();
   if (mode !== '空') {

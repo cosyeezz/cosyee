@@ -61,6 +61,8 @@ export interface AdapterLoginContext {
 }
 
 export interface AdapterLoginOutcome {
+  /** 只读同类候选自己的登记值或凭据，不联网、不读快照、不写库。 */
+  sameIdentity(accountId: string): boolean;
   /** 登录成功后的最终目录（新账号通常与 ctx.dir 相同） */
   dir: string;
   /** 用于跨位置查重的身份哈希；部分自定义接口取不到时返回 null */

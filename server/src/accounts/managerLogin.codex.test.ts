@@ -132,6 +132,19 @@ function setup(timeout = 5000) {
 }
 
 describe('Codex 管理器与门面', () => {
+  it('登记身份缺失时仍按当前凭据拒绝重复添加', async () => {
+    const r = setup();
+    r.resume();
+    const first = await r.start();
+    first.complete();
+    const id = (await first.wait('done')).accountId!;
+    r.db.write([{ op: 'patch', key: { family, id }, patch: { identityHash: null } }]);
+    const next = await r.start();
+    next.complete();
+    expect((await next.wait('failed')).error).toContain('已经添加');
+    expect(fs.existsSync(next.dir)).toBe(false);
+  });
+
   it.each(['deviceAuth', 'chatgpt', 'apiKey'])('%s 的等待信息、凭据与提交边界', async method => {
     const r = setup();
     const before = r.db.snapshot();

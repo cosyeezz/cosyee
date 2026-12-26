@@ -1018,6 +1018,7 @@ export class DshAccounts {
       canCompareIdentity: method === 'account' && (!target || (readDshCredentials(target.dir)?.authMode
         ?? this.db.get({ family: 'dsh', id: target.id })?.observation?.authMode) !== 'apiKey'),
       dir, identityHash: hash, emailHint: contact?.includes('@') ? contact : null, label,
+      sameIdentity: (id: string) => !!hash && this.db.get({ family: 'dsh', id })?.identityHash === hash,
       afterCommit: () => {
         if (target) {
           this.probing.delete(id);

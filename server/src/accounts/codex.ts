@@ -1590,6 +1590,15 @@ export class CodexAccounts implements CodexAccountSource {
       canCompareIdentity: meta.authMode !== 'apiKey' && (!job.target || (previous?.authMode
         ?? this.deps.store.accountDb.get({ family: 'codex', id: job.target })?.observation?.authMode) !== 'apiKey'),
       dir, identityHash: hash, emailHint: meta.email, label: job.label,
+      sameIdentity: id => {
+        if (!hash || (id === DEFAULT_ID && !this.isDefaultVisible())) return false;
+        const row = this.deps.store.accountDb.get({ family: 'codex', id });
+        if (row?.identityHash) return row.identityHash === hash;
+        if (id === DEFAULT_ID) return this.identityHashOf(id) === hash;
+        // 非默认账号按单行目录读，避免 identityHashOf 缺省查找枚举账号列表。
+        const local = row?.dir && readAuthJsonMeta(row.dir);
+        return !!local && computeCodexIdentityHash(local) === hash;
+      },
       swapCredentials: job.target ? async commit => {
         swapping = true;
         try {

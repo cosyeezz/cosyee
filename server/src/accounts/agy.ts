@@ -566,7 +566,7 @@ export class AgyAccounts {
   }
 
   /** 账号的身份哈希：已存哈希优先，其次令牌文件里的邮箱，最后探测缓存里的邮箱 */
-  private identityHashOf(a: StoredAccount): string | null {
+  private identityHashOf(a: Pick<StoredAccount, 'id' | 'dir' | 'identityHash'>): string | null {
     return a.identityHash ?? (isIsolatedDir(a.dir, 'agy') ? null : hashEmail(readTokenEmail(a.dir))) ?? hashEmail(this.cache.get(a.id)?.email);
   }
 
@@ -2009,6 +2009,10 @@ export class AgyAccounts {
       } finally { if (ctx) await discard(); }
     } : undefined;
     return { dir, label: job.label, identityHash: hash, canCompareIdentity: true, emailHint: email, commitAccount, swapCredentials,
+      sameIdentity: (id: string) => {
+        const row = db.get({ family: 'agy', id });
+        return !!hash && !!row?.dir && this.identityHashOf({ id, dir: row.dir, identityHash: row.identityHash }) === hash;
+      },
       afterCommit: () => {
         this.cache.delete(id);
         emailCache.delete(pathKey(path.join(dir, TOKEN_FILE)));

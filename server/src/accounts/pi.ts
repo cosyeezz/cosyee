@@ -1218,6 +1218,7 @@ export class PiAccounts implements PiAccountSource {
       at, login: { status: 'loggedIn' as const, lastLoginAt: at }, email,
       name: providerName(job.provider, baseUrl), plan: planOf(job.provider, authType), origin: baseUrl,
     };
+    const sameIdentity = (id: string) => !!identity && this.db.get({ family, id })?.identityHash === identity;
     const stored = job.target;
     if (stored) {
       const key = { family, id: stored.id } as const;
@@ -1228,7 +1229,7 @@ export class PiAccounts implements PiAccountSource {
       return {
         previousIdentityHash: stored.identityHash ?? piIdentity(stored.provider, readPiCredential(stored.dir, stored.provider)).identity,
         canCompareIdentity: authType === 'oauth' && stored.authType !== 'apiKey' && stored.authType !== 'custom',
-        dir: stored.dir, identityHash: identity, emailHint: email, label: job.label,
+        dir: stored.dir, identityHash: identity, sameIdentity, emailHint: email, label: job.label,
         swapCredentials: async commit => {
           signal?.removeEventListener('abort', discard);
           try {
@@ -1268,7 +1269,7 @@ export class PiAccounts implements PiAccountSource {
     };
     return {
       canCompareIdentity: authType === 'oauth',
-      dir, identityHash: identity, emailHint: email, label,
+      dir, identityHash: identity, sameIdentity, emailHint: email, label,
       commitAccount: commit => {
         job.adapter?.ctx.signal.throwIfAborted();
         commitStagedAccount(this.db, { op: 'add', family, account: { ...account, label: commit.label } }, [

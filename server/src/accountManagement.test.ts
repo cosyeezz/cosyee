@@ -47,7 +47,7 @@ function setup(online = true) {
     ctx.onWaiting({ authCode: 'optional', url: 'synthetic', userCode: 'synthetic' });
     return { cancel, cleanup, done: new Promise(done => { resolve = done; }) };
   });
-  const finish = () => resolve({ dir: ctx.dir, identityHash: null, canCompareIdentity: false,
+  const finish = () => resolve({ dir: ctx.dir, identityHash: null, sameIdentity: () => false, canCompareIdentity: false,
     commitAccount: commit => commitStagedAccount(db, { op: 'add', family: key.family, account: {
       id: commit.id, dir: commit.dir, label: '', createdAt: Date.now(),
     } }, [], commit),

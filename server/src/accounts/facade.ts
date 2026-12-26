@@ -60,7 +60,7 @@ import {
   type VmBoundRoute,
 } from './loginFlow.js';
 import { ROUTE_HOST_ONLY_ENGINES, type RouteResolver } from './route.js';
-import type { AccountAdapter } from './types.js';
+import type { AccountAdapter, AdapterLoginOutcome } from './types.js';
 
 export { AccountBusyFault, getLoginInProgressInfo, LoginInProgressFault, withNetworkBindingRollback };
 export type { NetworkBindingOps, RawNetworkBinding, VmBoundRoute };
@@ -627,50 +627,23 @@ export function createAccountFacade(deps: AccountFacadeDeps): AccountFacade {
     return res;
   }
 
-  function findDuplicateInOtherPlace(kind: AccountKind, place: AccountPlace, identityHash: string): DuplicateMatch | null {
-    const adapter = adapterOfKind(kind);
-    const snap = deps.db.snapshot();
-    for (const row of snap.accounts) {
-      if (!isVisibleActiveRow(row)) continue;
-      if (!adapter.ownsRecord(row)) continue;
-      if (row.identityHash !== identityHash) continue;
-      const existingPlace: AccountPlace = row.place ?? 'host';
-      if (existingPlace !== place) {
-        return {
-          existingAccountId: row.id,
-          existingFamily: row.family,
-          existingPlace,
-          emailHint: null,
-        };
-      }
-    }
-    return null;
-  }
-
-  function findDuplicateAtTargetPlace(
-    kind: AccountKind,
-    place: AccountPlace,
-    identityHash: string,
-    excludeAccountId?: string,
+  function findDuplicate(
+    kind: AccountKind, outcome: AdapterLoginOutcome, place: AccountPlace, exclude: readonly string[] = [],
   ): DuplicateMatch | null {
+    if (!outcome.identityHash) return null;
     const adapter = adapterOfKind(kind);
-    const snap = deps.db.snapshot();
-    for (const row of snap.accounts) {
-      if (!isVisibleActiveRow(row)) continue;
-      if (excludeAccountId && row.id === excludeAccountId) continue;
-      if (!adapter.ownsRecord(row)) continue;
-      if (row.identityHash !== identityHash) continue;
-      const existingPlace: AccountPlace = row.place ?? 'host';
-      if (existingPlace === place) {
-        return {
-          existingAccountId: row.id,
-          existingFamily: row.family,
-          existingPlace,
-          emailHint: null,
-        };
-      }
+    let other: DuplicateMatch | null = null;
+    for (const row of deps.db.snapshot().accounts) {
+      if (!isVisibleActiveRow(row) || !adapter.ownsRecord(row) || exclude.includes(row.id)) continue;
+      const existingPlace = row.place ?? 'host';
+      if (other && existingPlace !== place) continue;
+      if (!outcome.sameIdentity(row.id)) continue;
+      const match = { existingAccountId: row.id, existingFamily: row.family, existingPlace, registeredIdentity: row.identityHash ?? null };
+      // 同位置冲突优先，不能因先遇到另一位置的账号而允许新增。
+      if (existingPlace === place) return match;
+      other = match;
     }
-    return null;
+    return other;
   }
 
   const loginManager = new LoginFlowManager({
@@ -683,17 +656,16 @@ export function createAccountFacade(deps: AccountFacadeDeps): AccountFacade {
     readNetworkBinding: deps.readNetworkBinding,
     setNetworkBinding: deps.setNetworkBinding,
     clearNetworkBinding: deps.clearNetworkBinding,
-    findDuplicate: findDuplicateInOtherPlace,
-    findDuplicateAtTarget: findDuplicateAtTargetPlace,
+    findDuplicate,
     checkReplace: checkReplaceTarget,
     accountLocks,
-    commitOutcome: ({ accountId, dir, place, label, outcome, replaces }) => {
+    commitOutcome: ({ accountId, dir, place, label, outcome, replaces, duplicateId }) => {
       assertNotDisposed();
       const snap = deps.db.snapshot();
       const replaceEntries = replaces.map(key => {
         if (key.id !== 'default') return { key };
         const oldRow = snap.accounts.find(a => a.family === key.family && a.id === 'default');
-        const hideIdentity = oldRow?.identityHash ?? outcome.identityHash ?? undefined;
+        const hideIdentity = (key.id === duplicateId ? outcome.identityHash : oldRow?.identityHash ?? outcome.identityHash) ?? undefined;
         return hideIdentity ? { key, hideIdentity } : { key };
       });
       return outcome.commitAccount({

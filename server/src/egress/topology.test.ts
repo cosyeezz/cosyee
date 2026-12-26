@@ -294,7 +294,7 @@ describe('TopologyService', () => {
       if (!host) expect(s.browserEgress.namespaceOf(profile)).toBe(active.namespaceId);
       if (mode === '关停') await facade.dispose();
       else if (mode === '成功') {
-        finish({ dir: ctx.dir, identityHash: null, canCompareIdentity: true, commitAccount({ id, dir, label, place }) {
+        finish({ dir: ctx.dir, identityHash: null, sameIdentity: () => false, canCompareIdentity: true, commitAccount({ id, dir, label, place }) {
           if (!s.bindings.namespaceOf(key) || s.loginTargets.lookup(key)) throw new Error('转正顺序错误');
           db.write([{ op: 'add', family: 'claude', place, account: { id, dir, label, createdAt: 1 } }]);
         } });
