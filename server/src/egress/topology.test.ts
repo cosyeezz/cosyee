@@ -7,10 +7,12 @@ import {
   type TopologyView,
 } from '@cosyee/shared';
 import {
-  EngineFault, type AccountGate, type BrowserProfileLookup, type EngineSessionLookup, type NamespaceNetwork,
-  type VmHost,
+  EngineFault, type AccountGate, type BrowserProfileLookup, type EngineAdapter, type EngineSessionLookup,
+  type HostServices, type NamespaceNetwork, type VmHost,
 } from '../engine/contract.js';
 import { RuntimeGate } from '../engine/runtime/gate.js';
+import { RuntimePlacement } from '../engine/runtime/placement.js';
+import type { SandboxOptions } from '../engine/runtime/sandbox.js';
 import type { Gateway, GatewayDriver, Outbound } from './gateway.js';
 import { KiroPool, kiroDirectory, type KiroDriver, type KiroLaunch } from './kiro.js';
 import type { TopologyOptions } from './topology.js';
@@ -139,6 +141,7 @@ function makeVm(initial: EngineVmStatus = { kind: 'wsl2', state: 'running', vers
     spawn: vi.fn(() => { throw new Error('未使用'); }),
     paths: { toGuest: p => p, toHost: p => p },
     stop,
+    async drain() {},
     onState(cb) { listeners.add(cb); return () => { listeners.delete(cb); }; },
   };
   return {
@@ -1347,5 +1350,74 @@ describe('TopologyService', () => {
       expect(app.status).toBe(200);
       expect((await new TopologyStore(home).read()).bindings).toEqual([]);
     }
+  });
+
+  it('主动关闭虚拟机后出口回到 idle，RuntimePlacement.prepare 会重建并重新核验；核验失败仍阻断，missing 与异常退出仍是 fault', async () => {
+    const env = await setup({
+      accounts: [account('claude', 'a1')],
+      profiles: [{ profileId: 'p1', label: '浏览器', tabs: 1 }],
+    });
+    const { service, vmFake, gatewayFake } = env;
+    await applyChanges(service, 0, baselineV0);
+    await applyChanges(service, 1, [
+      { op: 'bind', member: { kind: 'account', type: 'claude', accountId: 'a1' }, namespaceId: 'ns1' },
+      { op: 'bind', member: { kind: 'browser', profileId: 'p1' }, namespaceId: 'ns1' },
+    ]);
+
+    const ref = refOf('claude', 'a1');
+    const placement = new RuntimePlacement(
+      {
+        machine: 'local',
+        bindings: service.bindings,
+        sandbox: { network: service.network } as unknown as SandboxOptions,
+      },
+      () => ({} as EngineAdapter),
+      () => ({} as HostServices),
+    );
+
+    // 首次 prepare 启动网关并核验通过
+    expect(await placement.prepare(ref)).toEqual({ mode: 'vm', namespaceId: 'ns1' });
+    expect(service.bindings.info(ref)).toMatchObject({ mode: 'proxy', label: '出口一', state: 'ok' });
+    const firstNetns = gatewayFake.starts[0].netns;
+
+    // 主动关闭虚拟机：出口回到 idle（不是 fault），文案按现有定义无 reason
+    const stopped = await service.handle('POST', TOPOLOGY_ROUTES.vm, { action: 'stop' });
+    expect(stopped.status).toBe(200);
+    expect(service.bindings.info(ref)).toEqual({ mode: 'proxy', label: '出口一', state: 'idle', reason: undefined });
+    expect(service.browserEgress.info('p1')).toEqual({ mode: 'proxy', label: '出口一', state: 'idle', reason: undefined });
+
+    // 再次 prepare：从 idle 触发 network.ensure 重建新 netns 并重新核验
+    expect(await placement.prepare(ref)).toEqual({ mode: 'vm', namespaceId: 'ns1' });
+    expect(gatewayFake.starts).toHaveLength(2);
+    expect(gatewayFake.starts[1].netns).not.toBe(firstNetns);
+    expect(service.bindings.info(ref)).toMatchObject({ mode: 'proxy', state: 'ok' });
+
+    // 主动关闭后若下次核验失败，仍阻断并标记 fault
+    const done = service.beginIntentionalStop();
+    try { await vmFake.vm.stop(); } finally { done(); }
+    expect(service.bindings.info(ref).state).toBe('idle');
+    gatewayFake.setFailure('verify');
+    await expect(placement.prepare(ref)).rejects.toMatchObject({ code: 'EGRESS_BLOCKED' });
+    expect(service.bindings.info(ref)).toMatchObject({ mode: 'proxy', state: 'fault' });
+
+    // 恢复核验后，异常退出（未经过主动停机）和 missing 仍标为 fault，prepare 不会重连
+    gatewayFake.setFailure(null);
+    const done2 = service.beginIntentionalStop();
+    try { await vmFake.vm.stop(); } finally { done2(); }
+    expect(await placement.prepare(ref)).toEqual({ mode: 'vm', namespaceId: 'ns1' });
+
+    vmFake.setStatus({ kind: 'wsl2', state: 'stopped', version: '1' });
+    expect(service.bindings.info(ref)).toMatchObject({ mode: 'proxy', state: 'fault' });
+    const startsBeforeCrash = gatewayFake.starts.length;
+    await expect(placement.prepare(ref)).rejects.toMatchObject({ code: 'EGRESS_BLOCKED' });
+    expect(gatewayFake.starts).toHaveLength(startsBeforeCrash);
+
+    vmFake.setStatus({ kind: 'wsl2', state: 'running', version: '1' });
+    expect(await placement.prepare(ref)).toEqual({ mode: 'vm', namespaceId: 'ns1' });
+    vmFake.setStatus({ kind: 'wsl2', state: 'missing' });
+    expect(service.bindings.info(ref)).toMatchObject({ mode: 'proxy', state: 'fault' });
+    const startsBeforeMissing = gatewayFake.starts.length;
+    await expect(placement.prepare(ref)).rejects.toMatchObject({ code: 'EGRESS_BLOCKED' });
+    expect(gatewayFake.starts).toHaveLength(startsBeforeMissing);
   });
 });
