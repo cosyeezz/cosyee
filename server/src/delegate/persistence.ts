@@ -1,7 +1,7 @@
 // 委派任务快照、编号表、结果缓存与防抖落盘管理。
 // 自身拥有写盘定时器、编号表、结果表、已存结果标记与保存失败标记；DelegateJobs 经由窄接口交互。
 import { randomUUID } from 'node:crypto';
-import type { DelegateJobState, DelegateNotification, DelegateRunRoute, SubagentRoute } from '@cosyee/shared';
+import { isUnfinishedDelegate, type DelegateJobState, type DelegateNotification, type DelegateRunRoute, type SubagentRoute } from '@cosyee/shared';
 import {
   isValidConvId,
   LEGACY_CONV_RE,
@@ -10,6 +10,7 @@ import {
   PERSIST_RESULT_MAX,
   PERSIST_TRUNC_MARK,
 } from './format.js';
+import { isFollowUp, type QItem } from './jobTypes.js';
 import type { DelegateIdRecord, DelegateIndexEntry, PersistedJob, PersistedJobs } from './record.js';
 import type { DelegateCommit } from './store.js';
 
@@ -33,6 +34,7 @@ export interface PersistableJob {
   toolCalls: number;
   wasForeground: boolean;
   compactNote?: string;
+  queue: readonly QItem[];
 }
 
 export interface PersistenceStorage {
@@ -72,7 +74,16 @@ function toIndexEntry(j: PersistableJob): DelegateIndexEntry {
 }
 
 export function toPersistedJob(j: PersistableJob): PersistedJob {
+  const followUps: NonNullable<PersistedJob['followUps']> = [];
+  if (isUnfinishedDelegate(j.state)) {
+    for (const item of j.queue) {
+      if (!isFollowUp(item)) continue;
+      const { text, steer, visible } = item;
+      followUps.push({ text, steer, ...(visible !== undefined ? { visible } : {}) });
+    }
+  }
   return {
+    ...(followUps.length ? { followUps } : {}),
     conversationId: j.conversationId,
     toolUseId: j.toolUseId,
     description: j.description,

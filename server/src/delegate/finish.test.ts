@@ -36,7 +36,7 @@ function setup() {
   } as unknown as Monitor;
   const host = {
     now: () => 40, prevRunWaitMs: 17, disposed: () => false, changed: note('change'),
-    persistence: { schedulePersist: vi.fn(note('save')), beginClosing: vi.fn() },
+    persistence: { schedulePersist: vi.fn(note('save')), beginClosing: vi.fn(), getId: vi.fn() },
     routing: { releaseAfterGrace: vi.fn(note('grace')) },
     drainControl: { settled: vi.fn(note('settled')) },
     notifications: { notify: vi.fn(note('notify')) },
@@ -95,7 +95,7 @@ it.each(['paused', 'forced'] as const)('%s 保留前台标识，不通知，只�
   expect(job.wasForeground).toBe(true);
   expect(host.drainControl.settled).toHaveBeenCalledWith(job, bucket);
   expect(events).toEqual([...(bucket === 'forced' ? ['cur:paused', 'slotAbort:paused'] : []), 'retryAbort:paused',
-    ...(bucket === 'forced' ? ['grace'] : []), 'resolve:paused:paused:0', 'save', 'change', 'settled']);
+    ...(bucket === 'forced' ? ['grace'] : []), 'resolve:paused:paused:1', 'save', 'change', 'settled']);
   expect(vi.getTimerCount()).toBe(0);
 });
 

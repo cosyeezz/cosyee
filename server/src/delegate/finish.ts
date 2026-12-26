@@ -14,7 +14,7 @@ interface FinishHost {
   disposed(): boolean;
   changed(): void;
   prevRunWaitMs: number;
-  persistence: Pick<DelegatePersistence, 'beginClosing' | 'schedulePersist'>;
+  persistence: Pick<DelegatePersistence, 'beginClosing' | 'schedulePersist' | 'getId'>;
   notifications: Pick<DelegateNotifications, 'notify'>;
   routing: Pick<DelegateRouting, 'releaseAfterGrace'>;
   drainControl: Pick<DelegateDrain, 'settled'>;
@@ -155,7 +155,9 @@ export class DelegateFinish {
     if (isSilent) this.silentAborted.add(gen);
     const timeout = by === 'timeout';
     const endedAt = this.h.now();
-    const stats = statsOf(job, endedAt);
+    const stats = statsOf(job, endedAt, isSilent);
+    // 原前台调用已因暂停返回，恢复启动前被停止也只能由通知交还待发消息。
+    const stoppedDuringResume = job.state === 'resuming' && !!stats.dropped?.length;
     const full = collectPartialOutput(job);
     const files = [...job.filesChanged];
     const nextState: 'error' | 'stopped' = timeout ? 'error' : 'stopped';
@@ -188,7 +190,7 @@ export class DelegateFinish {
     if (by !== 'user') {
       this.emitJobResult(job, gen, { state: nextState, stopBy: by, ...(timeout ? { error: '超时' } : {}), files, response: full, at: endedAt });
     }
-    if (job.background && (by === 'user' || timeout)) {
+    if ((job.background || stoppedDuringResume) && (by === 'user' || timeout)) {
       const foot = handbackFooter(conv, stats, files);
       const base = timeout ? (full ? `超时\n\n已有输出：\n${full}` : '超时') : full || '(no output)';
       this.h.notifications.notify(job, by === 'user' ? 'stopped' : 'error', `${base}${foot ? `\n${foot}` : ''}`, timeout ? '超时' : undefined);
@@ -202,6 +204,10 @@ export class DelegateFinish {
     const forced = bucket === 'forced';
     job.state = 'paused';
     if (!job.background) job.wasForeground = true;
+    // 换号或回退可能清掉原会话；此时恢复会重跑原任务，追加仍须按合并前的原项发送。
+    if (gen.sending && !this.h.persistence.getId(job.conversationId)?.sessionId) {
+      job.queue = gen.sending.concat(job.queue);
+    }
     clearRun(job);
     if (forced) {
       if (job.cur && !job.cur.signal.aborted) {

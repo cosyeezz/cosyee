@@ -56,7 +56,9 @@ export class DelegateResume {
     job.state = 'error';
     job.endedAt = this.h.now();
     job.error = reason ?? RESTART_ERROR;
-    this.h.notifications.restartInterrupted(pj, job.wasForeground, reason);
+    const current = { ...pj, followUps: job.queue.length ? job.queue : undefined };
+    this.h.notifications.restartInterrupted(current, job.wasForeground, reason);
+    job.queue = [];
   }
 
   private interrupt(job: Job, pj: PersistedJob, reason?: string): void {

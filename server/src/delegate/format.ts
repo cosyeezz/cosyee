@@ -187,15 +187,17 @@ function formatFilesChanged(files: readonly string[]): string {
   return `${files.slice(0, MAX_FILES_CHANGED).join(', ')} (+${files.length - MAX_FILES_CHANGED} more)`;
 }
 
+export function unsentMessages(dropped: readonly string[]): string {
+  const items = dropped.map((t) => JSON.stringify(t.length > DROPPED_PREVIEW ? `${t.slice(0, DROPPED_PREVIEW)}…` : t));
+  return `unsent_messages: ${dropped.length} message(s) sent with delegate_send were NOT delivered (the run ended first); resend if still needed: ${items.join(' | ')}`;
+}
+
 export function handbackFooter(conv: string | null, stats?: RunStats, files?: readonly string[]): string {
   const lines: string[] = [];
   if (conv) lines.push(`conversation_id: ${conv} (use delegate_send to continue this conversation)`);
   if (files && files.length > 0) lines.push(`files_changed: ${formatFilesChanged(files)}`);
   if (stats?.fallback) lines.push(`fallback: ${stats.fallback}`);
-  if (stats?.dropped?.length) {
-    const items = stats.dropped.map((t) => JSON.stringify(t.length > DROPPED_PREVIEW ? `${t.slice(0, DROPPED_PREVIEW)}…` : t));
-    lines.push(`unsent_messages: ${stats.dropped.length} message(s) sent with delegate_send were NOT delivered (the run ended first); resend if still needed: ${items.join(' | ')}`);
-  }
+  if (stats?.dropped?.length) lines.push(unsentMessages(stats.dropped));
   if (stats) {
     const u: string[] = [];
     if (stats.input !== undefined) u.push(`input_tokens: ${stats.input}`);

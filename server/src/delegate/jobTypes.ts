@@ -147,6 +147,8 @@ export interface Gen {
   peakContextTokens?: number;
   /** 本代次已上报过的长上下文 / 长耗时问题类型（每代每类最多报一次） */
   longRunReported: Set<DelegateLongRunInfo['kind']>;
+  /** 仅引用本轮 nextItem 取出的追加原项，未建会话就暂停时放回。 */
+  sending?: QItem[];
   /** 跨机重启恢复模式：只等待信箱结果，不重新发信 */
   attach?: boolean;
   /** 新会话在 start() 时已固定好的委派路线；loop() 优先使用，不再重读配置 */
@@ -168,6 +170,10 @@ export interface QItem {
   compact?: 'handoff' | 'resume';
   /** delegate_send 追加的消息：真正下发时给前端/记录发一条 user 事件（原文） */
   visible?: boolean;
+}
+
+export function isFollowUp(item: QItem): boolean {
+  return !item.initial && !item.compact;
 }
 
 export interface Job {

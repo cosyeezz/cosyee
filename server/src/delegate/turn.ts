@@ -12,7 +12,7 @@ import { classifyFailure } from './failure.js';
 import { continuationPrompt, errMsg, extractTotalTokens, routeText, TAIL_MAX } from './format.js';
 import { appendFallbackNote, nextItem } from './job.js';
 import type { DelegateJobsOptions } from './jobs.js';
-import type { DelegateCtx, DelegateRouteChoice, Gen, Job, Outcome } from './jobTypes.js';
+import { isFollowUp, type DelegateCtx, type DelegateRouteChoice, type Gen, type Job, type Outcome } from './jobTypes.js';
 import { mcpServersFor, readMainMcpServers, type SyncedMcp } from './mcpSync.js';
 import type { DelegatePersistence } from './persistence.js';
 import { delegateQuota, routePool, type QuotaMemory } from './quota.js';
@@ -348,6 +348,10 @@ export async function runTurns(h: TurnHost, job: Job, gen: Gen): Promise<void> {
     if (!first && h.draining() && job.queue.length) { h.pause(job, gen); return; }
     const item = nextItem(job);
     if (!item) break;
+    if (isFollowUp(item.parts[0]!)) {
+      gen.sending = item.parts;
+      persistence.schedulePersist(true);
+    }
     const ctx = job.ctx!;
     const cwd = job.cwd || ctx.cwd;
     const rec = await persistence.resolveIdRecord(job.conversationId);
@@ -398,12 +402,13 @@ export async function runTurns(h: TurnHost, job: Job, gen: Gen): Promise<void> {
         const r = await (o.run ? o.run(opts) : tried.runner.run(opts));
         const result = accept(h, t, tried, r, emitRoute, captured);
         if (result === 'stop') return;
+        delete gen.sending;
         if (result === 'next') continue turn;
         break;
       } catch (e) {
         const action = failureAction(h, t, tried, e);
         if (action === 'stop') return;
-        if (action === 'next') continue turn;
+        if (action === 'next') { delete gen.sending; continue turn; }
         if (action.kind === 'retry') {
           gen.retries++;
           note(h, job, action.note);

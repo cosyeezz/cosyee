@@ -84,8 +84,9 @@ it('排空时首轮正常结束但仍有追加：暂停，取消排空后按原�
   const { report, cid, before, calls } = await queuedTurn('排空');
   expect(report).toEqual({ finished: [], paused: [cid], forced: [] });
   expect(before).toBe(1);
-  expect(calls).toHaveLength(2);
+  expect(calls).toHaveLength(3);
   expect(calls[1]).toMatchObject({ sessionId: 'saved', prompt: RESTART_RESUME_PROMPT });
+  expect(calls[2]).toMatchObject({ sessionId: 'saved', prompt: '追加核对' });
 });
 
 it('同账号续接重试后跨类型回退，新会话收到完整首轮提示', async () => {
