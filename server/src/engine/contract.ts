@@ -266,6 +266,9 @@ export interface AdoptedSession {
   effort?: string;
   title?: string;
   createdAt?: number;
+  unattended?: boolean;
+  ephemeral?: boolean;
+  resources?: ResourcePolicy;
 }
 
 /** history 为 native 的引擎实现：只读宿主机文件，不启动 CLI */
