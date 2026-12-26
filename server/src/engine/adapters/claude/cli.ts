@@ -185,7 +185,9 @@ export async function launch(ctx: DriverContext, spec: DriverStart, compact: boo
     }
     if (spec.resources.cosyeeTools.length && !process.env.MCP_TOOL_TIMEOUT) env.MCP_TOOL_TIMEOUT = '3600000';
     const proc = execute(ctx, args, spec.cwd, { ...spec.account, env }, ephemeral ? undefined : spec.sessionId);
-    const launch = sessionSpec.launch.pool === 'task' ? delegateLaunch.getStore() : undefined;
+    const scoped = delegateLaunch.getStore();
+    const launch = scoped && scoped.accountId === spec.account.accountId && (!scoped.sessionId || scoped.sessionId === spec.sessionId)
+      ? scoped : undefined;
     const observe = launch?.started?.(proc, spec);
     return new ClaudeCli(ctx, proc, msg => {
       observe?.(msg);

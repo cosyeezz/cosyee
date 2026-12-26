@@ -116,7 +116,7 @@ export abstract class Session implements DriverSession {
 
   abstract boot(compact?: EngineContextUsage): Promise<void>;
   abstract prompt(turn: Turn): Promise<void>;
-  abstract interrupt(): Promise<void>;
+  abstract interrupt(o?: { fastCancel?: boolean }): Promise<void>;
   abstract inventory(): Promise<DriverInventory>;
   abstract apply(patch: DriverPatch): Promise<void>;
   protected async shutdown() { await this.rpc?.stop(); }
@@ -268,9 +268,11 @@ export abstract class Session implements DriverSession {
   }
   reply(id: string, value: EngineReply) { return this.bridge.reply(id, value); }
 
-  close(o?: { drain?: boolean }): Promise<void> { return this.closeWith('closed', undefined, o?.drain); }
+  close(o?: { drain?: boolean; fastCancel?: boolean }): Promise<void> {
+    return this.closeWith('closed', undefined, o?.drain, o?.fastCancel);
+  }
 
-  private closeWith(reason: 'closed' | 'crashed', error?: EngineError, drain = false) {
+  private closeWith(reason: 'closed' | 'crashed', error?: EngineError, drain = false, fastCancel = false) {
     if (this.closing) return this.closing;
     this.closed = true;
     this.terminal ??= { reason, error };
@@ -289,7 +291,7 @@ export abstract class Session implements DriverSession {
     }
     this.draining?.resume();
     // 先登记再调用 interrupt/stop。同步回调也可能重入 release。
-    return this.closing = Promise.resolve().then(() => this.closeOnce()).finally(() => { this.closing = undefined; });
+    return this.closing = Promise.resolve().then(() => this.closeOnce(fastCancel)).finally(() => { this.closing = undefined; });
   }
 
   // 只订阅一次原承诺。声明失败或超时不能当作退出，迟到的确认也不能重发 stop。
@@ -306,7 +308,7 @@ export abstract class Session implements DriverSession {
     throw error;
   }
 
-  private async closeOnce() {
+  private async closeOnce(fastCancel = false) {
     if (this.waiting) throw this.waiting.error;
     let failure: { error: unknown } | undefined;
     if (!this.stopped) {
@@ -316,7 +318,7 @@ export abstract class Session implements DriverSession {
         try { await bounded(ready); } catch (e) { this.defer(ready, e); }
       }
       if (this.turn) {
-        await this.interrupt().catch(() => {});
+        await this.interrupt(fastCancel ? { fastCancel: true } : undefined).catch(() => {});
         this.interrupted = true;
         this.finish('cancelled');
       }

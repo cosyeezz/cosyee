@@ -4,8 +4,6 @@ import {
   EngineFault, fault, type DriverContext, type DriverEvent, type DriverSession, type EngineDriver, type EngineToolOutput,
   type GuestInstall, type HostServices, type Link, type NamespaceNetwork, type PathMap, type SandboxHost,
 } from '../contract.js';
-import { launchParent } from '../delegateSource.js';
-import { computeSessionIdentity } from '../spec.js';
 import { currentStartSignal, StartAttempt } from './startAttempt.js';
 
 // SandboxHandle 只公开 Link。H 组可注入自己的方法映射，避免把传输层或驱动包引入运行时。
@@ -100,24 +98,6 @@ export async function connectSandbox(link: Link, host: HostServices, ref: Accoun
     async start(spec, emit) {
       if (disposed) throw fault('SESSION_CLOSED', '沙箱驱动已释放');
       if (link.state !== 'open') throw fault('TRANSPORT_LOST', '沙箱连接中断');
-      // 异步上下文不跨 Link，只给本次 RPC 的启动副本带上来源。
-      const parent = launchParent(spec);
-      if (parent !== spec.parent) {
-        const identity = computeSessionIdentity(
-          spec.spec.origin.identity ? 'delegate' : 'none',
-          spec.sessionId,
-          parent,
-        );
-        const nextSpec = {
-          ...spec.spec,
-          origin: {
-            ...spec.spec.origin,
-            ...(parent?.sessionId ? { parent: parent.sessionId } : {}),
-            ...(identity ? { identity } : {}),
-          },
-        };
-        spec = { ...spec, parent, spec: nextSpec };
-      }
       checkStartData(spec);
       const id = randomUUID();
       const attempt = new StartAttempt();
@@ -142,7 +122,7 @@ export async function connectSandbox(link: Link, host: HostServices, ref: Accoun
           });
           return {
             native, prompt: (turn) => send('prompt', turn), steer: (message) => send('steer', message),
-            retract: (messageId) => send('retract', messageId), interrupt: () => send('interrupt'),
+            retract: (messageId) => send('retract', messageId), interrupt: (o) => send('interrupt', o),
             configure: (patch) => send('configure', patch), reply: (requestId, reply) => send('reply', requestId, reply),
             inventory: () => send('inventory'), context: () => send('context'), rewind: (to) => send('rewind', to),
             fork: (at) => send('fork', at), compact: (o) => send('compact', o), plan: (on) => send('plan', on),

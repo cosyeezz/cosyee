@@ -9,7 +9,6 @@ import type { SessionSpec } from '../../spec.js';
 import { safeName } from '../acp/migrate.js';
 import { effectivePolicy, policyAllowed } from '../acp/policy.js';
 import { systemText, textContent } from '../acp/resources.js';
-import { piCancelClose } from './cancelClose.js';
 import { bounded, cliError, spawnRpc, type Cli, type Json } from '../acp/rpc.js';
 import { createDriver, environment, freshModelProbes, number, Session, type Emit, type Turn } from '../acp/session.js';
 import {
@@ -517,12 +516,12 @@ export class PiSession extends Session {
     this.emit({ kind: 'steer.consumed', data: { messageId: m.messageId } });
   }
 
-  async interrupt() {
+  async interrupt(o?: { fastCancel?: boolean }) {
     if (!this.turn || this.interrupted) return;
     this.interrupted = true;
     this.bridge.cancel();
     this.watch(10_000, () => this.crash(fault('TIMEOUT', '中断 Pi 超时').error));
-    const closing = Boolean(this.sessionSpec.launch.fastCancel) && piCancelClose.getStore() === this.spec.sessionId;
+    const closing = Boolean(this.sessionSpec.launch.fastCancel) && Boolean(o?.fastCancel);
     try {
       await this.rpc.request('abort', {}, closing ? 500 : 5000);
     } catch (e) {

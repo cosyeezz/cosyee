@@ -186,8 +186,8 @@ export interface EngineSession {
   unqueue(messageId: string): Promise<boolean>;
   /** 把已排队的一条提前：中断当前回合后立刻执行 */
   sendNow(messageId: string): Promise<SendResult>;
-  /** 指定 turnId 时只中断那一回合，已结束返回 false */
-  interrupt(o?: { turnId?: string }): Promise<boolean>;
+  /** 指定 turnId 时只中断那一回合，已结束返回 false；fastCancel 仅对支持急停的引擎生效 */
+  interrupt(o?: { turnId?: string; fastCancel?: boolean }): Promise<boolean>;
   configure(patch: ConfigureSession): Promise<ConfigureResult>;
   reply(requestId: string, reply: EngineReply): Promise<ReplyResult>;
   /** 读历史不启动进程 */
@@ -198,6 +198,8 @@ export interface EngineSession {
   processInfo?(): EngineProcessInfo | null;
   /** 仅用于无父会话号的会话在定时任务续用时更新任务号；持久化失败时可用 fallback 兜底本次启动。 */
   syncParent?(parent: SessionParent, fallback?: SessionParent): Promise<boolean>;
+  /** 分支续接时显式覆写本次启动的父会话来源，不改持久归属；返回释放函数。 */
+  overrideLaunchParent?(parentSessionId: string): () => void;
   /** 可选能力；未声明抛 UNSUPPORTED */
   invoke<C extends keyof CapabilityOps, O extends keyof CapabilityOps[C]>(
     cap: C,
@@ -205,7 +207,7 @@ export interface EngineSession {
     payload: CapabilityOps[C][O] extends { in: infer I } ? I : never,
   ): Promise<CapabilityOps[C][O] extends { out: infer R } ? R : never>;
   /** 结束进程，会话仍可接着聊；drain 等当前回合做完 */
-  close(o?: { drain?: boolean }): Promise<void>;
+  close(o?: { drain?: boolean; fastCancel?: boolean }): Promise<void>;
   /** 关闭并删除会话记录和引擎的原生历史 */
   remove(): Promise<void>;
 }
@@ -471,7 +473,7 @@ export interface DriverSession {
   steer?(message: DriverMessage): Promise<void>;
   /** 撤回已插话但还没被读到的消息 */
   retract?(messageId: string): Promise<boolean>;
-  interrupt(): Promise<void>;
+  interrupt(o?: { fastCancel?: boolean }): Promise<void>;
   configure(patch: DriverPatch): Promise<Partial<Record<ConfigField, ConfigFieldResult>>>;
   reply(requestId: string, reply: EngineReply): Promise<ReplyResult>;
   inventory(): Promise<DriverInventory>;
@@ -487,7 +489,7 @@ export interface DriverSession {
   plan?(on: boolean): Promise<void>;
   stopBackground?(taskId: string): Promise<boolean>;
   /** 等进程真正退出才 resolve：同一原生会话同一时刻只能有一个写入者 */
-  close(o?: { drain?: boolean }): Promise<void>;
+  close(o?: { drain?: boolean; fastCancel?: boolean }): Promise<void>;
 }
 
 export interface EngineDriver {

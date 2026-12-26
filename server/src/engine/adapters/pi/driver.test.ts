@@ -12,7 +12,6 @@ import { cosyeeTools, FakeCli, turn } from '../acp/fake.js';
 import { createPiAdapter } from './index.js';
 import { createPiDriver } from './driver.js';
 import { extension } from './extension.js';
-import { piCancelClose } from './cancelClose.js';
 
 let f: FakeCli;
 let driver: EngineDriver;
@@ -100,7 +99,7 @@ it('委派关闭前 abort 在 500ms 内应答，不提前结束进程', async ()
   const child = children.at(-1)!;
   await session.prompt(turn('hold'));
   const start = Date.now();
-  await piCancelClose.run(spec.sessionId, () => session.interrupt());
+  await session.interrupt({ fastCancel: true });
   expect(Date.now() - start).toBeLessThan(500);
   expect(child.exitCode).toBeNull();
   expect(child.stdin?.writableEnded).toBe(false);

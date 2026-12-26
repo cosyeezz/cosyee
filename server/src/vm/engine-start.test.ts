@@ -10,7 +10,6 @@ import {
   fault, type DriverContext, type DriverEvent, type DriverProcess, type DriverSession, type DriverStart, type EngineDriver,
   type HostServices, type Link,
 } from '../engine/contract.ts';
-import { withDelegateSource } from '../engine/delegateSource.js';
 import { connectSandbox } from '../engine/runtime/sandbox.ts';
 import { START_TIMEOUT_MS, StartAttempt } from '../engine/runtime/startAttempt.ts';
 import { testSessionSpec } from '../engine/testing/specFixture.ts';
@@ -151,21 +150,21 @@ describe('虚拟机启动的双向 Link', () => {
     } finally { await driver.dispose(); }
   });
 
-  it('分支续接：跨 Link 只替换目标委派本次启动的来源', async () => {
+  it('分支续接：跨 Link 原样透传显式来源，并透传 interrupt({ fastCancel })', async () => {
     const seen: DriverStart[] = [];
-    const f = await pair(async s => { seen.push(s); return handle().session; });
+    const h = handle();
+    const f = await pair(async s => { seen.push(s); return h.session; });
     const data: DriverStart = {
-      ...spec('task-session'), parent: { sessionId: 'A', taskId: 'task' },
-      spec: testSessionSpec('claude', 'delegate', { sessionId: 'task-session', parent: { sessionId: 'A', taskId: 'task' } }),
+      ...spec('task-session'), parent: { sessionId: 'B', taskId: 'task' },
+      spec: testSessionSpec('claude', 'delegate', { sessionId: 'task-session', parent: { sessionId: 'B', taskId: 'task' } }),
     };
-    const launch = async (s: DriverStart) => (await f.driver.start(s, vi.fn())).close();
-    await withDelegateSource({ sessionId: data.sessionId, parentSessionId: 'B' }, async () => {
-      await launch(data);
-      await launch({ ...data, sessionId: 'other' });
-    });
-    await launch(data);
-    expect(data.parent).toEqual({ sessionId: 'A', taskId: 'task' });
-    expect(seen.map(s => s.parent)).toEqual(['B', 'A', 'A'].map(sessionId => ({ sessionId, taskId: 'task' })));
+    const live = await f.driver.start(data, vi.fn());
+    await live.interrupt({ fastCancel: true });
+    await live.close();
+    expect(seen).toHaveLength(1);
+    expect(seen[0]!.parent).toEqual({ sessionId: 'B', taskId: 'task' });
+    expect(seen[0]!.spec.origin.parent).toBe('B');
+    expect(h.interrupt).toHaveBeenCalledWith({ fastCancel: true });
   });
 
   it('同账号两次启动只取消一条，信号走第三参，两端监听都回收', async () => {
