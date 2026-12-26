@@ -88,7 +88,11 @@ export interface AccountLoginFieldSpec {
   type: 'text' | 'secret' | 'url' | 'select' | 'json';
   required: boolean;
   placeholder?: string;
-  options?: readonly string[];
+  options?: readonly { value: string; label: string }[];
+  places?: readonly AccountPlace[];
+  defaultValue?: string;
+  hint?: string;
+  advanced?: boolean;
 }
 
 export interface AccountLoginMethodSpec {
@@ -96,7 +100,9 @@ export interface AccountLoginMethodSpec {
   label: string;
   places: readonly AccountPlace[];
   fields: readonly AccountLoginFieldSpec[];
-  needsAuthCode?: boolean;
+  authCode: 'none' | 'optional' | 'required';
+  description?: string;
+  disabledReason?: Partial<Record<'add' | 'relogin' | 'relocate', string>>;
   needsApiKey?: boolean;
 }
 
@@ -127,7 +133,6 @@ export interface AccountCapabilities {
   /** 本机默认账号（id='default'）是否支持换位置隐藏与迁回恢复 */
   canMoveLocalDefault: boolean;
   loginMethods: readonly AccountLoginMethodSpec[];
-  needsAuthCode: boolean;
   supportsQuota: boolean;
   supportsRelogin: boolean;
   supportsTest: boolean;
@@ -151,7 +156,7 @@ export interface LoginWaitingPayload {
   /** 登录地址：只返回给发起登录的界面连接，绝不进日志、列表或全局广播 */
   url?: string | null;
   userCode?: string | null;
-  needsAuthCode?: boolean;
+  authCode: AccountLoginMethodSpec['authCode'];
   prompt?: AccountLoginPrompt | null;
   progress?: string | null;
   method?: string | null;
@@ -177,6 +182,7 @@ export interface LoginFlowView {
   /** 成功后写入的账号 ID */
   accountId: string | null;
   status: LoginFlowStatus;
+  install?: { percent: number | null; text?: string };
   waiting?: LoginWaitingPayload;
   duplicate?: LoginDuplicateInfo;
   error?: string | null;
@@ -250,6 +256,7 @@ export interface ManagedAccountView {
   shown: boolean;
   movedTo: string | null;
   capabilities: AccountCapabilities;
+  reloginProblem: string | null;
 }
 
 export interface AccountRemovalCheck {
@@ -275,6 +282,8 @@ export type RouteChangeResult =
 
 export interface RouteChangeOptions {
   onDuplicate?: 'use-existing';
+  /** 仅在需要重新登录时使用，密钥必须由用户重新输入。 */
+  login?: Pick<StartLoginInput, 'method' | 'apiKey' | 'extra' | 'provider' | 'baseUrl'>;
 }
 
 /** 同一账号已有登录流程时的拒绝内容，界面据此直接接回那个流程 */

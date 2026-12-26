@@ -13,7 +13,15 @@ import { FakeClaude } from './fake.js';
 import { createClaudeAdapter } from './index.js';
 import type { ClaudeIdleOptions } from './session.js';
 import { failure, quotaFrom, usageFrom } from './protocol.js';
-import type { Json } from './resources.js';
+import { policy, type Json } from './resources.js';
+
+it('桥工具裸名与规范名停用一致，不能误伤外部同名工具', () => {
+  const tools = policy({ ...spec, resources: { ...spec.resources, tools: { disable: ['vault_save'] },
+    mcp: [{ name: 'ext', transport: 'stdio', command: 'test' }],
+    cosyeeTools: [{ name: 'vault_save', category: 'edit', description: '', inputSchema: { type: 'object' } }] } });
+  expect(tools.allows('mcp__cosyee__vault_save')).toBe(false);
+  expect(tools.allows('mcp__ext__vault_save')).toBe(true);
+});
 
 let root: string;
 let cli: FakeClaude;

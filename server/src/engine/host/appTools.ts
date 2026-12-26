@@ -15,7 +15,8 @@ import { toolAllowed } from '../resources/tools.js';
 import { RuntimeGate } from '../runtime/gate.js';
 import { claudeSdk, hostedDefinition, hostedPermission, hostRegistrations } from '../tools/hosted.js';
 import { LEGACY_AGENT_HOST_TOOL_NAMES, SUBAGENT_GUARDED_MAIN_TOOLS } from '../tools/registry.js';
-import { EngineTools, permittedInMode, type ToolDefinition, type ToolScope } from '../tools/session.js';
+import { permittedInMode } from '../resources/tools.js';
+import { EngineTools, type ToolDefinition, type ToolScope } from '../tools/session.js';
 import { appResources, liveDeny } from './appResources.js';
 import { appDelegateContext } from './appToolsDelegate.js';
 import { readToolOverrides, type ToolOverridesSnapshot } from '../../delegate/texts.js';
@@ -124,7 +125,7 @@ function decision(init: RunnerInit, args: CosyeeToolCall['args']) {
 export function createAppTools(options: AppToolOptions = {}) {
   const gate = options.gate ?? new RuntimeGate();
   type Entry = { agentAccess?: () => boolean; legacy?: LegacyPermit; agents?: ReturnType<typeof createAgentTools>; capability?: AppToolContext['init']['capabilities']; context: AppToolContext; stop: AbortController; request?: ResourceRequest; checklist: boolean;
-    enabled?: Set<string>; tools?: EngineTools; resolving?: ResourceRequest;
+    enabled?: Set<string>; only?: string[]; tools?: EngineTools; resolving?: ResourceRequest;
     /** 进程/会话内冻结的 tools.json 覆盖与来源标记：首次解析读一次，会话中途改文件不破坏提示词缓存也不重复上报 */
     toolOverrides?: ToolOverridesSnapshot;
     accountId: string; engine: AppToolContext['engine']; cwd: string; dir?: string | null };
@@ -185,28 +186,29 @@ export function createAppTools(options: AppToolOptions = {}) {
   });
   // 只在生成启动资源时固定 SDK 清单。只读目录查询不应覆盖在途会话的许可。
   const staged = new WeakMap<ResourceRequest, ToolDefinition[]>();
-  const worker = (r: ResourceRequest) => isDelegateBackendId(r.type) &&
-    (r.kind === 'delegate' || r.kind === 'automation' || r.kind === 'oneshot');
+  const worker = (r: ResourceRequest) => isDelegateBackendId(r.type) && r.spec.origin.source !== 'user';
+  const interactiveOwner = (r: ResourceRequest) => r.spec.origin.source === 'user' &&
+    r.spec.persistence === 'durable' && r.spec.policy.interactive && !r.policy?.tools?.unattended;
   const resolver = createResourceResolver(r => {
     if (worker(r)) {
       // Engine.open resolves the policy before allocating a session id. No parent tools are available here.
-      if (!r.unattended || !r.accountId || r.policy?.mcp?.add?.length || Object.values(r.policy?.skills ?? {}).some(m => m !== 'off')) {
+      if (r.spec.policy.interactive || !r.accountId || r.policy?.mcp?.add?.length || Object.values(r.policy?.skills ?? {}).some(m => m !== 'off')) {
         throw fault('UNSUPPORTED', '委派资源缺少可信授权');
       }
-      if (r.kind !== 'delegate' && r.ephemeral !== (r.kind === 'oneshot')) throw fault('UNSUPPORTED', '会话用途与存储方式不符');
-      return { configDir: null, definitions: r.kind === 'delegate' && options.recall ? [SEARCH_TOOL_SPEC] : [],
+      const peer = r.spec.origin.source === 'peer';
+      if (!peer && (r.spec.persistence === 'ephemeral') !== (r.spec.launch.pool === 'text')) throw fault('UNSUPPORTED', '会话用途与存储方式不符');
+      return { configDir: null, definitions: peer && options.recall ? [SEARCH_TOOL_SPEC] : [],
         policy: { ...r.policy, tools: { ...r.policy?.tools, unattended: true } }, prompt: () => '' };
     }
     const entry = owner(r.sessionId);
-    const overrides = r.ephemeral || r.kind !== 'chat' ? undefined : (entry.toolOverrides ??= readToolOverrides());
+    const overrides = r.spec.persistence === 'ephemeral' || r.spec.origin.source !== 'user' ? undefined : (entry.toolOverrides ??= readToolOverrides());
     const local = appResources(entry.context, r, !!options.recall, overrides);
     const defs = staged.get(r);
     const caps = entry.context.init.capabilities;
-    if (entry.agents && caps && caps === entry.capability && r.kind === 'chat' && !r.ephemeral && !r.unattended &&
-        !r.policy?.tools?.unattended && entry.agentAccess?.()) {
+    if (entry.agents && caps && caps === entry.capability && interactiveOwner(r) && entry.agentAccess?.()) {
       local.definitions.push(...entry.agents.definitions());
     }
-    if (caps && entry.resolving === r && !r.ephemeral) {
+    if (caps && entry.resolving === r && r.spec.persistence === 'durable') {
       caps.offer(local.definitions, local.pluginDir ?? undefined);
       local.definitions = local.definitions.filter(d => caps.toolMode(d.name) !== 'disabled');
     }
@@ -226,9 +228,9 @@ export function createAppTools(options: AppToolOptions = {}) {
       scope: bound, driver: claudeSdk,
       current: () => {
         if (owner(bound.sessionId) !== entry) return;
-        const { context: c, request, enabled } = entry;
-        if (!request || !enabled) return;
-        return { ...bound, policy: { only: [...enabled], disable: liveDeny(c) },
+        const { context: c, request, only } = entry;
+        if (!request || !only) return;
+        return { ...bound, policy: { only, disable: liveDeny(c) },
           permissionMode: mode(entry) };
       },
       activity: e => options.activity?.(bound.sessionId, e),
@@ -264,15 +266,16 @@ export function createAppTools(options: AppToolOptions = {}) {
         const result = await resolver.resolve(request);
         if (owner(request.sessionId) !== entry) throw fault('SESSION_CLOSED', '会话已更换');
         if (entry.resolving !== request) throw fault('CONFLICT', '已有更新的工具配置');
-        const previous = { request: entry.request, enabled: entry.enabled };
+        const previous = { request: entry.request, enabled: entry.enabled, only: entry.only };
         entry.request = request;
         entry.enabled = new Set(result.resources.cosyeeTools.map(tool => tool.name));
+        entry.only = [...entry.enabled];
         try {
           if (defs) {
             if (entry.tools) entry.tools.replaceDefinitions(defs);
             else entry.tools = sessionTools(entry, defs);
           }
-          if (!request.ephemeral) entry.context.init.capabilities?.boot(
+          if (request.spec.persistence === 'durable') entry.context.init.capabilities?.boot(
             [...entry.enabled], result.resources.skills.map(skill => skill.name));
         } catch (error) {
           Object.assign(entry, previous);
@@ -287,7 +290,7 @@ export function createAppTools(options: AppToolOptions = {}) {
   };
   const api: HostServices['api'] = async id => {
     const entry = owner(id);
-    if (!entry.request || entry.request.ephemeral) throw fault('UNSUPPORTED', '会话未启用技能接口');
+    if (!entry.request || entry.request.spec.persistence === 'ephemeral') throw fault('UNSUPPORTED', '会话未启用技能接口');
     const env = entry.context.init.extraEnv?.();
     if (env?.COSYEE_SESSION_ID !== undefined && env.COSYEE_SESSION_ID !== id) throw fault('SESSION_CLOSED', '接口归属不符');
     if (!env?.COSYEE_API_URL || !env.COSYEE_AGENT_TOKEN) throw fault('UNSUPPORTED', '未配置技能接口');
@@ -307,7 +310,7 @@ export function createAppTools(options: AppToolOptions = {}) {
     }
     if (signal.aborted) throw cancelled();
     if (entry.agents && (LEGACY_AGENT_HOST_TOOL_NAMES.has(name) || agentNames.some(n => n === name)) &&
-        (request.kind !== 'chat' || request.ephemeral || request.unattended || request.policy?.tools?.unattended ||
+        (!interactiveOwner(request) ||
          entry.agentAccess?.() !== true)) throw fault('UNSUPPORTED', 'Agent authority revoked');
     if (entry.agents && LEGACY_AGENT_HOST_TOOL_NAMES.has(name) &&
         (call.subagent || !init.capabilities || init.capabilities !== entry.capability ||
@@ -316,7 +319,7 @@ export function createAppTools(options: AppToolOptions = {}) {
     if (entry.agents && agentNames.some(n => n === name)) {
       const def = entry.agents.definitions().find(d => d.name === name);
       if (!def || !init.capabilities || entry.capability !== init.capabilities || owner(sessionId) !== entry ||
-          call.subagent || !toolUseId?.trim() || request.ephemeral || request.unattended || request.kind !== 'chat' ||
+          call.subagent || !toolUseId?.trim() || !interactiveOwner(request) ||
           !permittedInMode(mode(entry),def.permission))
         throw fault('UNSUPPORTED','Agent access denied');
       const result = await entry.agents.callTool(name,args,{toolUseId,signal});

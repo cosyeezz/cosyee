@@ -4,7 +4,8 @@ import { EngineFault, fault, toEngineError, type DriverCompactOptions, type Driv
   type DriverSession, type DriverStart, type NativeSessionRef } from '../../../contract.js';
 import type { SessionSpec } from '../../../spec.js';
 import { CcShaper, type EngineEvent } from './frames.js';
-import { Bridge, codexNativeHidden, effectivePolicy, nativeTools, validate, type Emit, type Family } from './resources.js';
+import { effectivePolicy } from '../../../resources/tools.js';
+import { Bridge, codexNativeHidden, nativeTools, validate, type Emit, type Family } from './resources.js';
 import type { Json, Listener } from './rpc.js';
 
 export type Settings = Partial<Record<ConfigField, ConfigFieldResult>>;
@@ -72,7 +73,7 @@ export abstract class Session implements DriverSession, Listener {
     const native = nativeTools(this.type, this.model).map(t => {
       if (this.type !== 'codex') return t;
       // apply_patch 没有启动隐藏开关，只有按配置确认隐藏的工具才能标 visible:false。
-      return { ...t, visible: t.id === 'apply_patch' ? true : !codexNativeHidden(policy, t.id) };
+      return { ...t, visible: t.category !== 'agent' && !codexNativeHidden(policy, t.id) };
     });
     return { tools: [...native, ...tools], mcp };
   }

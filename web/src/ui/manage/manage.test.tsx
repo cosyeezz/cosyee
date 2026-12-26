@@ -156,7 +156,8 @@ describe('全部 10 种登录流程状态', () => {
 
   it('installing：展示安装进度，可放后台关闭窗口', async () => {
     const client = await mountDialog('installing');
-    expect(bodyText()).toContain('正在安装虚拟机环境 48%');
+    expect(bodyText()).toContain('正在安装虚拟机环境');
+    expect(document.querySelector('[aria-label="安装进度"]')?.getAttribute('aria-valuenow')).toBe('48');
     await clickButton('在后台继续');
     expect(client.getSnapshot().flows.length).toBe(1);
     expect(bodyText()).toContain('查看进度');
@@ -604,7 +605,7 @@ describe('返工 1：并发竞态、节点优先与额度色阶', () => {
     await act(async () => {
       const flow = await client.pushFlowUpdate('flow-1', {
         status: 'waiting',
-        waiting: { url: 'https://auth.example.test/bg', progress: '后台等待授权' },
+        waiting: { authCode: 'none', url: 'https://auth.example.test/bg', progress: '后台等待授权' },
       });
       pendingStart.resolve(flow ?? {
         flowId: 'flow-bg',
@@ -615,7 +616,7 @@ describe('返工 1：并发竞态、节点优先与额度色阶', () => {
         targetAccountId: null,
         accountId: null,
         status: 'waiting',
-        waiting: { url: 'https://auth.example.test/bg', progress: '后台等待授权' },
+        waiting: { authCode: 'none', url: 'https://auth.example.test/bg', progress: '后台等待授权' },
         createdAt: Date.now(),
         updatedAt: Date.now(),
       });
@@ -1051,7 +1052,7 @@ describe('返工 2：失败恢复、并发保护与字段边界', () => {
         targetAccountId: 'acc-claude-relogin',
         accountId: null,
         status: 'waiting',
-        waiting: { progress: '不应抢占窗口的旧重登' },
+        waiting: { authCode: 'none', progress: '不应抢占窗口的旧重登' },
         createdAt: 1,
         updatedAt: 1,
       });
@@ -1125,6 +1126,8 @@ describe('返工 2：失败恢复、并发保护与字段边界', () => {
         loginMethods: [
           {
             id: 'method-a',
+            authCode: 'none' as const,
+            description: '测试登录说明',
             label: '方式 A',
             places: ['host' as const],
             needsApiKey: true,
@@ -1135,10 +1138,12 @@ describe('返工 2：失败恢复、并发保护与字段边界', () => {
           },
           {
             id: 'method-b',
+            authCode: 'none' as const,
             label: '方式 B',
             places: ['host' as const],
             needsApiKey: true,
             fields: [
+              { name: 'region', label: '区域', type: 'text' as const, required: false, advanced: true, hint: '测试区域提示' },
               { name: 'apiKey', label: '备用密钥', type: 'secret' as const, required: true },
             ],
           },
@@ -1186,6 +1191,7 @@ describe('返工 2：失败恢复、并发保护与字段边界', () => {
     await flush(5);
     await pickMenuItem('重新登录');
 
+    expect(bodyText()).toContain('测试登录说明');
     // 方式 A：label 已隐藏，只剩密钥输入；填密钥后切到方式 B 再切回方式 A -> 密钥必须已清空
     const secretA = document.querySelector<HTMLInputElement>('.cz-mg-login input[type="password"]')!;
     await act(async () => {
@@ -1199,6 +1205,12 @@ describe('返工 2：失败恢复、并发保护与字段边界', () => {
       methodBBtn.click();
     });
     await flush(4);
+    const advanced = document.querySelector<HTMLDetailsElement>('.cz-mg-login details')!;
+    expect(advanced.open).toBe(false);
+    expect(advanced.querySelector('summary')?.textContent).toBe('更多选项');
+    advanced.querySelector('summary')!.click();
+    expect(advanced.open).toBe(true);
+    expect(advanced.textContent).toContain('测试区域提示');
     const methodABtn = Array.from(document.querySelectorAll<HTMLButtonElement>('[role="radio"]'))
       .find((b) => b.textContent?.includes('方式 A'))!;
     await act(async () => {
@@ -1224,7 +1236,7 @@ describe('返工 2：失败恢复、并发保护与字段边界', () => {
     expect(startedInputs[0]!.apiKey).toBe('sk-secret-final');
   });
 
-  it('7b. 流程明确 needsAuthCode=false 或服务端正在问 code 类问题时，不多出额外授权码框', async () => {
+  it('7b. 流程明确 authCode=none 或服务端正在问 code 类问题时，不多出额外授权码框', async () => {
     const base = createMockManageClient('waiting');
     let mode: 'false' | 'code-prompt' = 'false';
 
@@ -1240,10 +1252,10 @@ describe('返工 2：失败恢复、并发保护与字段边界', () => {
         accountId: null,
         status: 'waiting',
         waiting: mode === 'false'
-          ? { progress: '仅浏览器完成', url: 'https://auth.example.test/no-code', needsAuthCode: false }
+          ? { progress: '仅浏览器完成', url: 'https://auth.example.test/no-code', authCode: 'none' }
           : {
             progress: '请输入回调授权码',
-            needsAuthCode: true,
+            authCode: 'required',
             prompt: { id: 'p-code', kind: 'code', message: '粘贴回调里的授权码' },
           },
         createdAt: 1,
@@ -1252,7 +1264,7 @@ describe('返工 2：失败恢复、并发保护与字段边界', () => {
     };
 
     await mountWithClient(client, { initialFlowId: 'flow-code-check' });
-    // claude 能力的 needsAuthCode 为 true，但 waiting.needsAuthCode === false -> 不显示授权码框
+    // 以本次等待状态为准，不从类型推测。
     expect(bodyText()).toContain('仅浏览器完成');
     expect(bodyText()).not.toContain('授权码或回调网址');
 
@@ -1348,7 +1360,7 @@ describe('慢请求与刷新穿插', () => {
     const cur = (await base.getLogin(base.initialFlowId!))!;
     const ask = (prompt: NonNullable<NonNullable<LoginFlowView['waiting']>['prompt']>): LoginFlowView => ({
       ...cur, status: 'waiting', error: null, warning: null,
-      waiting: { url: `https://example.test/?s=${secret}`, userCode: secret, needsAuthCode: false, prompt },
+      waiting: { url: `https://example.test/?s=${secret}`, userCode: secret, authCode: 'none', prompt },
     });
     const select = ask({
       id: 'q1', kind: 'select', message: `请选择 ${secret}`,
@@ -1467,7 +1479,7 @@ describe('返工 3：窗口与流程归属、脱敏、能力约束、列表失�
       targetAccountId: 'acc-claude-relogin',
       accountId: null,
       status: 'waiting',
-      waiting: { progress: 'LATE_RELOGIN_PROGRESS', url: 'https://auth.example.test/late' },
+      waiting: { authCode: 'none', progress: 'LATE_RELOGIN_PROGRESS', url: 'https://auth.example.test/late' },
       createdAt: 1,
       updatedAt: 1,
     };
@@ -1546,7 +1558,7 @@ describe('返工 3：窗口与流程归属、脱敏、能力约束、列表失�
     const pOk = deferred<LoginFlowView>();
     const latestServerView: LoginFlowView = {
       ...(await codeClient2.getLogin(codeFlowId2))!,
-      waiting: { progress: 'SERVER_LATEST_PROGRESS', needsAuthCode: true },
+      waiting: { progress: 'SERVER_LATEST_PROGRESS', authCode: 'required' },
     };
     let reads = 0;
     codeClient2.getLogin = async () => {
@@ -1567,7 +1579,7 @@ describe('返工 3：窗口与流程归属、脱敏、能力约束、列表失�
     await act(async () => {
       pOk.resolve({
         ...latestServerView,
-        waiting: { progress: 'STALE_OP_RESULT', needsAuthCode: true },
+        waiting: { progress: 'STALE_OP_RESULT', authCode: 'required' },
       });
     });
     await flush(6);
@@ -1611,7 +1623,7 @@ describe('返工 3：窗口与流程归属、脱敏、能力约束、列表失�
           targetAccountId: fromDraft ? null : 'acc-claude-relogin',
           accountId: null,
           status: 'waiting',
-          waiting: { progress: '等待中' },
+          waiting: { authCode: 'none', progress: '等待中' },
           createdAt: 1,
           updatedAt: 1,
         });

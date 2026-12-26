@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
-import { toolAllowed } from './tools.js';
+import { testSessionSpec } from '../testing/specFixture.js';
+import { hostToolPolicy, toolAllowed, toolCategory } from './tools.js';
 
 describe('toolAllowed', () => {
   it('无人值守优先级高于锁定：锁定项属于 ask/plan 类别时仍被拒绝', () => {
@@ -34,4 +35,24 @@ describe('toolAllowed', () => {
     expect(toolAllowed({ disable: ['delegate'] }, 'mcp__cosyee__delegate_send', 'agent', false)).toBe(false);
     expect(toolAllowed({ disable: ['delegate'] }, 'mcp__cosyee__delegate_stop', 'agent', false)).toBe(false);
   });
+
+  it('桥接工具按裸名停用同样生效，锁定项除外', () => {
+    expect(toolAllowed({ disable: ['custom_tool'] }, 'mcp__cosyee__custom_tool', 'agent', false, 'custom_tool')).toBe(false);
+    expect(toolAllowed({ disable: ['custom_tool'] }, 'mcp__cosyee__custom_tool', 'agent', true, 'custom_tool')).toBe(true);
+    expect(toolAllowed({ disable: ['custom_tool'] }, 'mcp__cosyee__other_tool', 'agent', false, 'other_tool')).toBe(true);
+  });
+});
+
+it('Kiro 原生提问归提问类，外部服务的同名工具仍归其他', () => {
+  expect(toolCategory('ask_user_question')).toBe('ask');
+  expect(toolCategory('mcp__ext__ask_user_question')).toBe('other');
+  expect(toolAllowed({ unattended: true }, 'mcp__ext__ask_user_question')).toBe(true);
+  expect(toolAllowed({ disableCategories: ['other'] }, 'mcp__ext__ask_user_question')).toBe(false);
+});
+
+it('宿主工具策略：临时会话一律清空限定名单，持久会话保留调用方的限定', () => {
+  const only = (ephemeral: boolean) =>
+    hostToolPolicy(testSessionSpec('codex', 'chat', { ephemeral }), { only: ['Read'] }, [], []).only;
+  expect(only(true)).toEqual([]);
+  expect(only(false)).toEqual(['Read']);
 });

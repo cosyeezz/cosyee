@@ -2,6 +2,9 @@
 paths:
   - shared/src/engine/tooling.ts
   - server/src/engine/tools/
+  - server/src/engine/resources/tools.ts
+  - server/src/engine/adapters/declarations.ts
+  - server/src/engine/host/appResources.ts
   - server/src/engine/host/application.ts
   - server/src/engine/host/appTools.ts
   - server/src/engine/adapters/pi/
@@ -9,6 +12,16 @@ paths:
 ---
 
 ## 概要
+
+`resources/tools.ts` 统一准入和拒绝原因：先限定名单，再排除无人值守提问与计划，再保护锁定项，最后看类别、单项和委派从属停用。纯文本默认空名单；计划下外部 MCP 必须明确声明只读。启动清单不能代替执行和审批时的复核。`adapters/declarations.ts` 各家 `policy` 记录差异与原因，`adapters/policyMatrix.test.ts` 独立比对。Claude 委派沿用角色限制；Agy 委派默认五项，Pi 主会话仍只激活 read/bash/edit/write；CodeBuddy、Kiro 用排除表，DSH 按插件，Codex 按功能。
+
+资源请求只按 `SessionSpec` 的来源、交互性、持久性决定是否装配主会话工具和允许交互，请求本身不再带会话种类、无人值守、临时会话三个字段。
+
+Claude 驱动使用公共准入，旧桥裸名和完整 Cosyee 编号同样停用，不影响外部服务器的同名工具。SDK 仍按实际登记和服务来源二次核对。
+
+Codex 进程池始终关闭整组原生子代理，会话目录按组报告不可见，不支持逐项开关。`apply_patch` 无隐藏开关，纯文本下仍可见，由沙箱和审批拒绝写入。
+
+Kiro 的 `ask_user_question` 属于公共 ask 类，无人值守先拒绝；CLI 排除表仍保留该项，委派调优不能放开。
 
 Codex 的 MCP delegate 未提供有效 toolUseId 时，宿主为每次委派生成独立的 host-delegate- UUID，供 delegates 列表按会话停止作业。原生编号存在时沿用。该本地编号不能证明原生工具卡关联或原生回执。
 

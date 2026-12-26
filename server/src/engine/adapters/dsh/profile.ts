@@ -6,7 +6,7 @@ import { isLockedTool, type DelegateTuningPolicy, type EngineContextUsage, type 
 import { codeBuddyBuiltinModels } from '../../../codebuddy/native/codebuddy/models.js';
 import { DELEGATE_NATIVE_COMPACT_RATIO, nativeCompactTokens } from '../../shared/compact.js';
 import { fault, type DriverContext } from '../../contract.js';
-import { bridgeTool } from '../acp/policy.js';
+import { bridgeTool, nativeDisabled, tunedExclusions } from '../../resources/tools.js';
 import type { Cli } from '../acp/rpc.js';
 import { pluginEntries, type PluginOptions } from './plugin.js';
 
@@ -168,10 +168,7 @@ export const DSH_LOCKED_DISABLED_PLUGINS: readonly string[] = DSH_DISABLED_PLUGI
 );
 
 export function dshEffectiveDisabledPlugins(tuning?: DelegateTuningPolicy): string[] {
-  const allow = new Set((tuning?.allow ?? []).filter(id => TUNABLE_PLUGINS.has(id) && !isLockedTool(id, 'dsh')));
-  const base = DSH_DISABLED_PLUGINS.filter(id => !allow.has(id));
-  const extra = (tuning?.deny ?? []).filter(id => !bridgeTool(id) && !isLockedTool(id, 'dsh'));
-  return [...new Set([...base, ...extra])];
+  return tunedExclusions('dsh', DSH_DISABLED_PLUGINS, TUNABLE_PLUGINS, tuning);
 }
 
 export function disabledPlugins(policy: ToolPolicy, tuning?: DelegateTuningPolicy) {
@@ -187,8 +184,8 @@ export function disabledPlugins(policy: ToolPolicy, tuning?: DelegateTuningPolic
     if (!Object.hasOwn(groups, key)) unsupported();
     for (const p of groups[key]) if (!isLockedTool(p, 'dsh')) result.add(p);
   }
-  for (const id of policy.disable ?? []) {
-    if (bridgeTool(id) || result.has(id) || isLockedTool(id, 'dsh')) continue;
+  for (const id of nativeDisabled('dsh', policy.disable)) {
+    if (result.has(id)) continue;
     if (policy.only) continue;
     if (!Object.values(groups).flat().includes(id)) unsupported();
     result.add(id);

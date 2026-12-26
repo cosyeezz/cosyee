@@ -11,6 +11,8 @@
 import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
+import { ADAPTER_DECLARATIONS } from './declarations.js';
+import { toolDenial } from '../resources/tools.js';
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
 import {
   HOST_BLOCKED_TOOLS_BY_ENGINE,
@@ -43,7 +45,7 @@ import {
   nativeTools,
   validate as codexValidate,
 } from './codex/common/resources.js';
-import { textConfig } from './codex/pool.js';
+import { codexDisabledFeatures, textConfig } from './codex/pool.js';
 import {
   disabledPlugins as dshDisabledPlugins,
   patchArgs as dshPatchArgs,
@@ -424,39 +426,20 @@ export const ENGINE_POLICY_DIFFS: readonly BaselineDiffRule[] = [
       {
         condition: 'unattended',
         sessions: ['chat', 'delegate'],
-        remove: ['enter_plan_mode', 'exit_plan_mode'],
-        reason: 'unattended 下公共规则已禁 plan 2 项；ask_user_question 不在公共 ask 分类中故保留为差异',
+        remove: ['enter_plan_mode', 'exit_plan_mode', 'ask_user_question'],
+        reason: '无人值守已禁提问与计划',
       },
-      {
-        condition: 'default',
-        sessions: ['delegate'],
-        remove: ['enter_plan_mode', 'exit_plan_mode'],
-        reason: '生产委派默认 unattended=true，公共规则已禁 plan 2 项；ask_user_question 不在公共 ask 分类中故保留为差异',
-      },
-      {
-        condition: 'readOnly',
-        sessions: ['delegate'],
-        remove: ['enter_plan_mode', 'exit_plan_mode'],
-        reason: '生产委派默认 unattended=true，公共规则已禁 plan 2 项；ask_user_question 不在公共 ask 分类中故保留为差异',
-      },
-      {
-        condition: 'locked',
-        sessions: ['delegate'],
-        remove: ['enter_plan_mode', 'exit_plan_mode'],
-        reason: '生产委派默认 unattended=true，公共规则已禁 plan 2 项；ask_user_question 不在公共 ask 分类中故保留为差异',
-      },
-      {
-        condition: 'disable',
-        sessions: ['delegate'],
-        remove: ['enter_plan_mode', 'exit_plan_mode'],
-        reason: '生产委派默认 unattended=true，公共规则已禁 plan 2 项；ask_user_question 不在公共 ask 分类中故保留为差异',
-      },
+      ...(['default', 'readOnly', 'locked', 'disable'] as const).map(condition => ({
+        condition, sessions: ['delegate' as const],
+        remove: ['enter_plan_mode', 'exit_plan_mode', 'ask_user_question'],
+        reason: '生产委派默认无人值守，已禁提问与计划',
+      })),
       {
         condition: 'delegateAllow',
         sessions: ['delegate'],
-        remove: ['enter_plan_mode', 'exit_plan_mode', 'update_session_information'],
+        remove: ['enter_plan_mode', 'exit_plan_mode', 'ask_user_question', 'update_session_information'],
         add: ['fs_write'],
-        reason: '生产委派默认 unattended=true（移除 plan 2 项）；tuning.allow 仅放开 update_session_information，tuning.deny 追加排除 fs_write',
+        reason: '生产委派默认无人值守（移除提问与计划）；tuning.allow 仅放开 update_session_information，tuning.deny 追加排除 fs_write',
       },
     ],
   },
@@ -766,6 +749,53 @@ afterAll(async () => {
 });
 
 describe('七引擎权限对照矩阵', () => {
+  it('声明差异与独立矩阵逐引擎一一对应且有原因', () => {
+    for (const engine of ENGINES) {
+      const entries = Object.entries(ADAPTER_DECLARATIONS[engine].policy.differences);
+      expect(entries.map(([key]) => `${engine}:${key}`).sort()).toEqual(
+        ENGINE_POLICY_DIFFS.filter(d => d.engine === engine).map(d => d.id).sort());
+      for (const [, reason] of entries) expect(reason.trim()).not.toBe('');
+    }
+  });
+
+  it('限定优先于停用和锁定，交互限制优先于锁定', () => {
+    expect(toolDenial({ only: [], disable: ['Read'] }, 'Read', 'read', true)).toBe('outside-only');
+    expect(toolDenial({ only: ['Read'], disable: ['Read'] }, 'Read', 'read', true)).toBeUndefined();
+    expect(toolDenial({ unattended: true }, 'ask_user_question', undefined, true)).toBe('unattended');
+  });
+
+  it.each(ENGINES)('%s：独立委派停用、主会话不继承调优、会话停用', async engine => {
+    const deny = { claude: 'NotebookEdit', codex: 'custom_feat', agy: 'run_command', pi: 'ls',
+      codebuddy: 'WebFetch', dsh: 'tool-web', kirocli: 'fs_write' }[engine];
+    const tuning = { deny: [deny] };
+    const chat = await resolveWithHost(workRoot, engine, 'chat', { tuning, deny: ['vault_save'] });
+    expect(chat.resources.tuning).toBeUndefined();
+    expect(chat.resources.cosyeeTools.map(t => t.name)).not.toContain('vault_save');
+    expect(chat.resources.cosyeeTools.map(t => t.name)).toContain('vault_search');
+    const { resources } = await resolveWithHost(workRoot, engine, 'delegate', { tuning });
+    const start = makeSpec(workRoot, 'delegate', { engine, resources, unattended: true });
+    switch (engine) {
+      case 'claude': expect(claudePolicy(start).allows(deny)).toBe(false); break;
+      case 'codex': expect(codexDisabledFeatures(resources.tuning)).toContain(deny); break;
+      case 'agy': expect(agyAgentForSpec(start).tools).toContain(deny); break; // 全部候选锁定
+      case 'pi': {
+        expect(resources.tuning).toBeUndefined();
+        const pi = await resolveWithHost(workRoot, engine, 'delegate', { tuning: { allow: ['ls'] }, tools: { disable: ['ls'] } });
+        expect(pi.resources.tuning).toBeUndefined();
+        expect(pi.resources.tools.disable).toContain('ls');
+        break;
+      }
+      case 'codebuddy': {
+        const dir = await mkdtemp(path.join(workRoot, 'deny-'));
+        await codeBuddyArgs(dir, resources.tools, '', undefined, resources.tuning);
+        expect(JSON.parse(await readFile(path.join(dir, 'settings.json'), 'utf8')).permissions.deny).toContain(deny);
+        break;
+      }
+      case 'dsh': expect(dshDisabledPlugins(resources.tools, resources.tuning)).toContain(deny); break;
+      case 'kirocli': expect((await kiroMeta(start)).kiro.customAgents[0].excludedTools).toContain(deny); break;
+    }
+  });
+
   describe('1. Claude', () => {
     it('默认 / 只读 / 无人值守 / 纯文本 / 锁定 / only / disable（主会话与委派，走生产装配）', async () => {
       for (const session of SESSIONS) {

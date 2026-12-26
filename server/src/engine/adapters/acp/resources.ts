@@ -11,7 +11,8 @@ import { createCosyeeMcp } from '../../resources/mcp.js';
 import type { EffectiveToolPolicy } from '../../resources/tools.js';
 import { resolveNodeBin } from '../../runtime/nodeBin.js';
 import { cleanQuestions, formatCardReply } from '../../shared/planReply.js';
-import { effectivePolicy, policyAllowed } from './policy.js';
+import { effectivePolicy, planBridgeBlocked } from '../../resources/tools.js';
+import { policyAllowed } from './policy.js';
 import { PrivateListener } from './privateListener.js';
 import { privatePipe, StdioRelay } from './stdio.js';
 import { bounded, type Json } from './rpc.js';
@@ -233,7 +234,7 @@ export class ToolBridge {
   private async invoke(call: CosyeeToolCall, cancel: AbortSignal): Promise<CosyeeToolResult> {
     const { name, args, toolUseId } = call;
     if (this.closed || !this.turnId || !this.permitted(name)) return answer('工具当前不可用', true);
-    if (this.planning && this.tools.some(t => t.name === name && ['edit', 'shell'].includes(t.category))) return answer('计划模式禁止执行', true);
+    if (this.tools.some(t => t.name === name && planBridgeBlocked(this.planning, t.category))) return answer('计划模式禁止执行', true);
     if (name === 'EnterPlanMode') { this.plan(true); return answer('已进入计划模式'); }
     if (name === 'AskUserQuestion' || name === 'ExitPlanMode') {
       if (!this.s.spec.policy.interactive) return answer('无人值守', true);

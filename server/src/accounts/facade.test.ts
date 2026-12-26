@@ -27,8 +27,12 @@ import {
   type RawNetworkBinding,
 } from './facade.js';
 import { AccountDatabase, type AccountChange } from './database.js';
+import { Accounts } from './index.js';
+import { StateStore } from '../workspaces.js';
+import { API_FILE } from './api-config.js';
+import { replaceAuthFiles } from './fs.js';
 import { sanitizeLoginMessage } from './loginFlow.js';
-import { cleanupStagingDirs, hasStagingMarker, LOGIN_STAGING_MARKER } from './loginStaging.js';
+import { cleanupStagingDirs, commitStagedAccount, hasStagingMarker, LOGIN_STAGING_MARKER } from './loginStaging.js';
 import { createRouteResolver, ROUTE_HOST_ONLY_ENGINES } from './route.js';
 import type {
   AdapterLoginContext,
@@ -143,7 +147,7 @@ function createFakeVmHost(initialState: VmStatus['state'] = 'stopped'): FakeVmCo
 
 interface DeferredLogin {
   ctx: AdapterLoginContext;
-  resolve(outcome: AdapterLoginOutcome): void;
+  resolve(outcome: Omit<AdapterLoginOutcome, 'canCompareIdentity'>): void;
   reject(err: unknown): void;
   submittedCodes: string[];
   cancelled: boolean;
@@ -161,7 +165,7 @@ function createDeferredDriver(opts?: { hangCancel?: boolean; hangCleanup?: boole
     });
     const entry: DeferredLogin = {
       ctx,
-      resolve: res,
+      resolve: outcome => res(Object.assign(outcome, { canCompareIdentity: ctx.kind !== 'api' })),
       reject: rej,
       submittedCodes: [],
       cancelled: false,
@@ -171,7 +175,7 @@ function createDeferredDriver(opts?: { hangCancel?: boolean; hangCleanup?: boole
     ctx.onWaiting({
       url: SYNTH_URL,
       userCode: 'USER-1234',
-      needsAuthCode: ctx.kind === 'agy',
+      authCode: ctx.kind === 'agy' ? 'required' : ctx.kind === 'claude' ? 'optional' : 'none',
     });
     return {
       done,
@@ -376,6 +380,7 @@ function createFullAdapterDeps(
     const family = ACCOUNT_KIND_FAMILY[kind];
     return {
       rootDir: (place: AccountPlace) => path.join(root, kind, place),
+      reloginProblem: () => null,
       inspectDir: async () => ({ loggedIn: false, identityHash: null }),
       beginLogin: async () => {
         throw new Error(`unexpected beginLogin for ${kind}`);
@@ -482,6 +487,115 @@ afterEach(async () => {
   }
 });
 
+describe('真实管理器延迟提交', () => {
+  it('API 在提交前不登记，重登在提交前不覆盖旧文件，失败时回滚', async () => {
+    const root = createTempDir();
+    tempRoots.push(root);
+    const db = createMemoryDb();
+    const store = Object.create(StateStore.prototype, { accountDb: { value: db } }) as StateStore;
+    const onChanged = vi.fn();
+    let processes = 0;
+    const manager = new Accounts({ store, isolated: true, running: () => 0, processes: () => processes, stop: async () => {}, onChanged });
+    let prepared: AdapterLoginOutcome | undefined;
+    let gate = createManualDeferred();
+    const facade = createAccountFacade({
+      ...createBaseFacadeDeps(db),
+      adapterDeps: createFullAdapterDeps(root, db, {
+        api: {
+          reloginProblem: id => db.get({ family: 'claude', id })?.disabled ? '该账号已停用' : null,
+          inspectDir: dir => manager.inspectApiDir(dir),
+          beginLogin: async ctx => {
+            const handle = await manager.beginApiLogin(ctx);
+            return { ...handle, done: handle.done.then(async result => {
+              prepared = result;
+              await gate.promise;
+              return result;
+            }) };
+          },
+        },
+      }),
+    });
+    try {
+      const start = (accountId?: string) => facade.startLogin({
+        kind: 'api', route: { place: 'host' }, method: 'apiKey', accountId,
+        apiKey: accountId ? 'synthetic-next' : 'synthetic-first', extra: { authType: 'authToken', tag: 'group' },
+      });
+      const before = db.snapshot().accounts.length;
+      const add = start();
+      const staged = await waitFor(() => prepared);
+      expect(db.snapshot().accounts).toHaveLength(before);
+      expect(hasStagingMarker(staged.dir)).toBe(true);
+      expect(onChanged).not.toHaveBeenCalled();
+      gate.resolve();
+      const id = await waitFor(() => facade.getLogin(add.flowId)?.accountId);
+      expect(db.get({ family: 'claude', id })?.api).toMatchObject({ authType: 'authToken', tag: 'group' });
+      expect(hasStagingMarker(staged.dir)).toBe(false);
+      expect(onChanged).toHaveBeenCalledTimes(1);
+      expect(facade.list('api')[0]?.reloginProblem).toBeNull();
+      const key = { family: 'claude' as const, id };
+      db.write([{ op: 'patch', key, patch: { disabled: true } }]);
+      expect(facade.list('api')[0]?.reloginProblem).toBe('该账号已停用');
+      db.write([{ op: 'patch', key, patch: { disabled: false } }]);
+      const file = path.join(staged.dir, API_FILE);
+      const original = fs.readFileSync(file);
+      prepared = undefined;
+      gate = createManualDeferred();
+      const retry = start(id);
+      await waitFor(() => prepared);
+      expect(original.equals(fs.readFileSync(file))).toBe(true);
+      const fail = vi.spyOn(db, 'write').mockImplementationOnce(() => { throw new Error('写入失败'); });
+      gate.resolve();
+      await waitFor(() => facade.getLogin(retry.flowId)?.status === 'failed');
+      fail.mockRestore();
+      expect(original.equals(fs.readFileSync(file))).toBe(true);
+      expect(onChanged).toHaveBeenCalledTimes(1);
+      prepared = undefined;
+      gate = createManualDeferred();
+      const restarted = start(id);
+      await waitFor(() => prepared);
+      processes = 1;
+      gate.resolve();
+      await waitFor(() => facade.getLogin(restarted.flowId)?.status === 'failed');
+      expect(original.equals(fs.readFileSync(file))).toBe(true);
+      expect(onChanged).toHaveBeenCalledTimes(1);
+      processes = 0;
+      const success = start(id);
+      await waitFor(() => facade.getLogin(success.flowId)?.status === 'done');
+      expect(original.equals(fs.readFileSync(file))).toBe(false);
+      expect(onChanged).toHaveBeenCalledTimes(2);
+    } finally {
+      gate.resolve();
+      await facade.dispose();
+      manager.dispose();
+      db.close();
+    }
+  });
+
+  it('第二次迁移失败整批回滚，再提交以第一项属性为准', () => {
+    const db = createMemoryDb();
+    openDbs.push(db);
+    const root = createTempDir();
+    tempRoots.push(root);
+    const family = 'claude' as const;
+    const add = (id: string) => ({ op: 'add' as const, family,
+      account: { id, label: id, dir: path.join(root, id), createdAt: 1 } });
+    db.write([add('source01'), add('target01'),
+      { op: 'patch', key: { family, id: 'source01' }, patch: { maxRuns: 3 } },
+      { op: 'patch', key: { family, id: 'target01' }, patch: { maxRuns: 5 } }]);
+    const fresh = add('fresh001');
+    const commit = (second: string) => commitStagedAccount(db, fresh, [], {
+      ...fresh.account, place: 'vm', identityHash: null,
+      replaces: ['source01', second].map(id => ({ key: { family, id } })),
+    });
+    const before = db.snapshot();
+    expect(() => commit('missing1')).toThrow();
+    expect(db.snapshot()).toEqual(before);
+    commit('target01');
+    expect(db.get({ family, id: 'fresh001' })?.maxRuns).toBe(3);
+    for (const id of ['source01', 'target01']) expect(db.get({ family, id })?.movedTo).toBe('fresh001');
+  });
+});
+
 describe('AccountFacade 能力契约、必填依赖与委托语义（A2/A3/A11/B1/B5）', () => {
   it('B1/B5：capabilities 完整暴露各类型登录方式与字段、canMoveLocalDefault、ROUTE_HOST_ONLY_ENGINES 与强类型 runAction', async () => {
     const db = createMemoryDb();
@@ -530,7 +644,7 @@ describe('AccountFacade 能力契约、必填依赖与委托语义（A2/A3/A11/B
     ]);
     expect(caps.kiro.loginMethods.find(m => m.id === 'kiroIde')!.places).toEqual(['host']);
     expect(caps.agy.loginMethods.map(m => m.id)).toEqual(['oauth']);
-    expect(caps.agy.needsAuthCode).toBe(true);
+    expect(caps.agy.loginMethods[0]?.authCode).toBe('required');
     expect(caps.codex.loginMethods.map(m => m.id)).toEqual(['chatgpt', 'deviceAuth', 'apiKey']);
     expect(caps.pi.loginMethods.map(m => m.id)).toEqual(['oauth', 'apiKey', 'custom']);
     expect(caps.codebuddy.loginMethods.map(m => m.id)).toEqual(['browser', 'importLocal']);
@@ -693,7 +807,7 @@ describe('AccountFacade 七类+API 五种结局与并发/脱敏（B2/B3）', () 
       const initialCount = db.snapshot().accounts.length;
 
       // 1. 成功
-      const fOk = facade.startLogin({ kind, route: { place: 'host' }, label: `${kind}-ok` });
+      const fOk = facade.startLogin({ kind, route: { place: 'host' }, label: ` ${kind}\n${'长'.repeat(60)}` });
       const dOk = await waitFor(() => driver.logins[0]);
       expect(hasStagingMarker(dOk.ctx.dir)).toBe(true);
       expect(db.snapshot().accounts.length).toBe(initialCount);
@@ -709,6 +823,7 @@ describe('AccountFacade 七类+API 五种结局与并发/脱敏（B2/B3）', () 
       });
       expect(okDone.accountId).toBe(dOk.ctx.accountId);
       expect(db.snapshot().accounts.length).toBe(initialCount + 1);
+      expect(db.snapshot().accounts.find(a => a.id === okDone.accountId)?.label).toBe(`${kind} ${'长'.repeat(60)}`.slice(0, 40));
       expect(fs.existsSync(dOk.ctx.dir)).toBe(true);
       expect(hasStagingMarker(dOk.ctx.dir)).toBe(false);
       expect(vmLifecycle.activeLeases()).toBe(0);
@@ -1293,7 +1408,7 @@ describe('AccountFacade 返工2（第 1–15 项）', () => {
       adapterDeps: createFullAdapterDeps(root, db, {
         claude: {
           beginLogin: async ctx => {
-            ctx.onWaiting({ url: SYNTH_URL });
+            ctx.onWaiting({ url: SYNTH_URL, authCode: 'optional' });
             return {
               done: doneGate.promise,
               cancel: async () => {},
@@ -1314,6 +1429,7 @@ describe('AccountFacade 返工2（第 1–15 项）', () => {
 
     const stagedDir = [...facade.activeStagingDirs()][0]!;
     doneGate.resolve({
+      canCompareIdentity: true,
       dir: stagedDir,
       identityHash: sha('item1'),
       commitAccount: makeCommitAccount(db, 'claude', { onBeforeWrite: () => { commitCount += 1; } }),
@@ -1392,7 +1508,7 @@ describe('AccountFacade 返工2（第 1–15 项）', () => {
         claude: {
           beginLogin: async ctx => {
             capturedDir = ctx.dir;
-            ctx.onWaiting({ url: SYNTH_URL });
+            ctx.onWaiting({ url: SYNTH_URL, authCode: 'optional' });
             return {
               done: doneGate.promise,
               cancel: async () => {},
@@ -1407,6 +1523,7 @@ describe('AccountFacade 返工2（第 1–15 项）', () => {
     const flow = facade.startLogin({ kind: 'claude', route: { place: 'host' }, label: 'Item3' });
     await waitFor(() => facade.getLogin(flow.flowId)?.status === 'waiting');
     doneGate.resolve({
+      canCompareIdentity: true,
       dir: capturedDir,
       identityHash: sha('item3'),
       commitAccount: makeCommitAccount(db, 'claude'),
@@ -1439,7 +1556,7 @@ describe('AccountFacade 返工2（第 1–15 项）', () => {
         claude: {
           beginLogin: async ctx => {
             dirA = ctx.dir;
-            ctx.onWaiting({ url: SYNTH_URL });
+            ctx.onWaiting({ url: SYNTH_URL, authCode: 'optional' });
             return {
               done: new Promise<AdapterLoginOutcome>(() => {}),
               cancel: async () => { throw new Error('kill failed'); },
@@ -1469,7 +1586,7 @@ describe('AccountFacade 返工2（第 1–15 项）', () => {
         claude: {
           beginLogin: async ctx => {
             dirB = ctx.dir;
-            ctx.onWaiting({ url: SYNTH_URL });
+            ctx.onWaiting({ url: SYNTH_URL, authCode: 'optional' });
             return {
               done: new Promise<AdapterLoginOutcome>(() => {}),
               cancel: () => new Promise<void>(() => {}),
@@ -2637,9 +2754,10 @@ describe('AccountFacade 返工4（第 1–10 项与 2048 种子随机交错）',
           beginLogin: async ctx => {
             let res!: (v: AdapterLoginOutcome) => void;
             const done = new Promise<AdapterLoginOutcome>(r => { res = r; });
-            ctx.onWaiting({ url: SYNTH_URL });
+            ctx.onWaiting({ url: SYNTH_URL, authCode: 'optional' });
             queueMicrotask(() => {
               res({
+                canCompareIdentity: true,
                 dir: ctx.dir,
                 identityHash: sha('id-5'),
                 commitAccount: makeCommitAccount(db, 'claude'),
@@ -2804,6 +2922,7 @@ describe('AccountFacade 返工4（第 1–10 项与 2048 种子随机交错）',
           beginLogin: async ctx => {
             ctx.onWaiting({
               url: SYNTH_URL,
+              authCode: 'optional',
               userCode: 'CODE-88',
               progress: '正在读取 C:\\Users\\dane\\secret\\token.json (Bearer tok_999999)',
               prompt: {
@@ -3094,6 +3213,7 @@ describe('AccountFacade 返工4（第 1–10 项与 2048 种子随机交错）',
               done: Promise.resolve({
                 dir: ctx.dir,
                 identityHash: null,
+                canCompareIdentity: false,
                 commitAccount: makeCommitAccount(db, 'api'),
               }),
               cancel() {},
@@ -3108,7 +3228,7 @@ describe('AccountFacade 返工4（第 1–10 项与 2048 种子随机交错）',
     // api：authType 选项与 claude/accounts/index.ts saveApi 一致为 ['apiKey', 'authToken']
     const apiMethod = caps.api.loginMethods.find(m => m.id === 'apiKey')!;
     const authTypeField = apiMethod.fields.find(f => f.name === 'authType')!;
-    expect(authTypeField.options).toEqual(['apiKey', 'authToken']);
+    expect(authTypeField.options?.map(o => o.value)).toEqual(['apiKey', 'authToken']);
 
     // api：省略 baseUrl 时适配器入口自动补齐为 ''（对应 saveApi(baseUrl='')）
     const apiFlow = facade.startLogin({ kind: 'api', route: { place: 'host' }, apiKey: 'sk-test-12345678' });
@@ -3123,8 +3243,7 @@ describe('AccountFacade 返工4（第 1–10 项与 2048 种子随机交错）',
     const kiroBuilder = caps.kiro.loginMethods.find(m => m.id === 'builderId')!;
     expect(kiroBuilder.fields.find(f => f.name === 'region')).toMatchObject({ name: 'region', required: false });
 
-    // claude：虽 needsAuthCode=false（非必选），但 handle 提供 submitCode 时 submitLoginCode 可正常提交
-    expect(caps.claude.needsAuthCode).toBe(false);
+    expect(caps.claude.loginMethods[0]?.authCode).toBe('optional');
     const cFlow = facade.startLogin({ kind: 'claude', route: { place: 'host' } });
     const cLogin = await waitFor(() => claudeDriver.logins[0]);
     await facade.submitLoginCode(cFlow.flowId, 'OPTIONAL_CLAUDE_CODE');
@@ -3586,6 +3705,77 @@ describe('返工 5：独立复核必修项与补测', () => {
     }
   });
 
+  it('重登换凭据：换入途中同步写库，写库失败、没写库都恢复旧凭据，写库后收尾出错仍算成功', async () => {
+    for (const step of ['成功', '写库失败', '没有写库', '收尾失败', '重复写库'] as const) {
+      const r = createReviewRig();
+      r.add('orig', 'vm');
+      const target = createTempDir();
+      const fresh = createTempDir();
+      tempRoots.push(target, fresh);
+      fs.writeFileSync(path.join(target, 'auth.json'), 'old');
+      fs.writeFileSync(path.join(fresh, 'auth.json'), 'new');
+      const read = () => fs.readFileSync(path.join(target, 'auth.json'), 'utf8');
+      const { flowId } = r.facade.startLogin({ kind: 'claude', route: { place: 'vm', via: 'direct' }, accountId: 'orig' });
+      await waitFor(() => r.driver.logins[0]);
+      const d = r.driver.logins[0]!;
+      let commits = 0;
+      let seen = '';
+      d.resolve({
+        dir: d.ctx.dir,
+        identityHash: r.hash,
+        commitAccount: params => {
+          commits += 1;
+          seen = read();
+          if (step === '写库失败') throw new Error('sqlite busy');
+          return reloginCommit(r.db)(params);
+        },
+        swapCredentials: async commit => {
+          await replaceAuthFiles(fresh, target, ['auth.json'], 'auth.json', () => {
+            if (step === '没有写库') throw new Error('未写库');
+            commit();
+            if (step === '重复写库') expect(commit).toThrow('不能重复');
+          });
+          if (step === '收尾失败') throw new Error('cleanup failed');
+        },
+      });
+      await waitFor(() => ['done', 'failed'].includes(r.facade.getLogin(flowId)?.status ?? ''));
+      const ok = step !== '写库失败' && step !== '没有写库';
+      expect(r.facade.getLogin(flowId)?.status, step).toBe(ok ? 'done' : 'failed');
+      expect(read(), step).toBe(ok ? 'new' : 'old');
+      expect(commits, step).toBe(step === '没有写库' ? 0 : 1);
+      if (commits) expect(seen, step).toBe('new');
+      expect(r.facade.getLogin(flowId)?.warning ?? null, step).toBe(step === '收尾失败' ? '账号已保存，但登录凭据的收尾清理失败' : null);
+      expect(r.vmLifecycle.activeLeases(), step).toBe(0);
+    }
+  });
+
+  it('重登换凭据期间服务关闭超时：不写库并恢复旧凭据', async () => {
+    const r = createReviewRig({ cleanupTimeoutMs: 60 });
+    r.add('orig', 'vm');
+    const { flowId } = r.facade.startLogin({ kind: 'claude', route: { place: 'vm', via: 'direct' }, accountId: 'orig' });
+    await waitFor(() => r.driver.logins[0]);
+    const d = r.driver.logins[0]!;
+    const gate = makeGate();
+    let file = 'old';
+    let commits = 0;
+    d.resolve({
+      dir: d.ctx.dir,
+      identityHash: r.hash,
+      commitAccount: () => { commits += 1; },
+      swapCredentials: async commit => {
+        file = 'new';
+        await gate.wait;
+        try { commit(); } catch (err) { file = 'old'; throw err; }
+      },
+    });
+    await waitFor(() => file === 'new');
+    await r.facade.dispose();
+    gate.release();
+    await waitFor(() => file === 'old');
+    expect(commits).toBe(0);
+    expect(r.facade.getLogin(flowId)?.status).toBe('failed');
+  });
+
   it('返工 6：账号被占用时改出口、移除、重登、换位置一律可稍后重试，登录占用带流程编号', async () => {
     const r = createReviewRig();
     r.add('other', 'vm');
@@ -3723,7 +3913,6 @@ describe('返工 5：独立复核必修项与补测', () => {
     type ExpectedMethod = {
       id: string;
       places: readonly AccountPlace[];
-      needsAuthCode?: boolean;
       needsApiKey?: boolean;
       fields: readonly ExpectedField[];
     };
@@ -3731,7 +3920,6 @@ describe('返工 5：独立复核必修项与补测', () => {
       family: AccountFamily;
       places: readonly AccountPlace[];
       canMoveLocalDefault: boolean;
-      needsAuthCode: boolean;
       supportsQuota: boolean;
       supportsRelogin: boolean;
       supportsTest: boolean;
@@ -3745,7 +3933,6 @@ describe('返工 5：独立复核必修项与补测', () => {
         family: 'claude',
         places: ['host', 'vm'],
         canMoveLocalDefault: true,
-        needsAuthCode: false,
         supportsQuota: true,
         supportsRelogin: true,
         supportsTest: true,
@@ -3759,7 +3946,6 @@ describe('返工 5：独立复核必修项与补测', () => {
         family: 'claude',
         places: ['host', 'vm'],
         canMoveLocalDefault: false,
-        needsAuthCode: false,
         supportsQuota: false,
         supportsRelogin: true,
         supportsTest: true,
@@ -3785,7 +3971,6 @@ describe('返工 5：独立复核必修项与补测', () => {
         family: 'claude',
         places: ['host', 'vm'],
         canMoveLocalDefault: false,
-        needsAuthCode: false,
         supportsQuota: true,
         supportsRelogin: true,
         supportsTest: true,
@@ -3828,7 +4013,6 @@ describe('返工 5：独立复核必修项与补测', () => {
         family: 'agy',
         places: ['host', 'vm'],
         canMoveLocalDefault: false,
-        needsAuthCode: true,
         supportsQuota: true,
         supportsRelogin: true,
         supportsTest: true,
@@ -3838,7 +4022,6 @@ describe('返工 5：独立复核必修项与补测', () => {
           {
             id: 'oauth',
             places: ['host', 'vm'],
-            needsAuthCode: true,
             fields: [{ name: 'label', type: 'text', required: false }],
           },
         ],
@@ -3847,7 +4030,6 @@ describe('返工 5：独立复核必修项与补测', () => {
         family: 'codex',
         places: ['host'],
         canMoveLocalDefault: true,
-        needsAuthCode: false,
         supportsQuota: true,
         supportsRelogin: true,
         supportsTest: true,
@@ -3871,7 +4053,6 @@ describe('返工 5：独立复核必修项与补测', () => {
         family: 'pi',
         places: ['host'],
         canMoveLocalDefault: false,
-        needsAuthCode: false,
         supportsQuota: false,
         supportsRelogin: true,
         supportsTest: true,
@@ -3913,7 +4094,6 @@ describe('返工 5：独立复核必修项与补测', () => {
         family: 'codebuddy',
         places: ['host'],
         canMoveLocalDefault: false,
-        needsAuthCode: false,
         supportsQuota: true,
         supportsRelogin: true,
         supportsTest: true,
@@ -3928,7 +4108,6 @@ describe('返工 5：独立复核必修项与补测', () => {
         family: 'dsh',
         places: ['host'],
         canMoveLocalDefault: false,
-        needsAuthCode: false,
         supportsQuota: true,
         supportsRelogin: true,
         supportsTest: true,
@@ -3953,11 +4132,13 @@ describe('返工 5：独立复核必修项与补测', () => {
     expect(Object.keys(caps).sort()).toEqual([...ACCOUNT_KINDS].sort());
     for (const kind of ACCOUNT_KINDS) {
       const actual = caps[kind];
+      for (const method of actual.loginMethods) {
+        expect(method.authCode).toBe(kind === 'claude' ? 'optional' : kind === 'agy' ? 'required' : 'none');
+      }
       const projected: ExpectedCap = {
         family: actual.family,
         places: actual.places,
         canMoveLocalDefault: actual.canMoveLocalDefault,
-        needsAuthCode: actual.needsAuthCode,
         supportsQuota: actual.supportsQuota,
         supportsRelogin: actual.supportsRelogin,
         supportsTest: actual.supportsTest,
@@ -3966,13 +4147,12 @@ describe('返工 5：独立复核必修项与补测', () => {
         loginMethods: actual.loginMethods.map(m => ({
           id: m.id,
           places: m.places,
-          ...(m.needsAuthCode !== undefined ? { needsAuthCode: m.needsAuthCode } : {}),
           ...(m.needsApiKey !== undefined ? { needsApiKey: m.needsApiKey } : {}),
           fields: m.fields.map(f => ({
             name: f.name,
             type: f.type,
             required: f.required,
-            ...(f.options !== undefined ? { options: f.options } : {}),
+            ...(f.options !== undefined ? { options: f.options.map(o => o.value) } : {}),
           })),
         })),
       };

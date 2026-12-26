@@ -11,7 +11,7 @@ import {
   type RawQuotaResult,
 } from '@cosyee/shared';
 import { fault } from '../../engine/contract.js';
-import { kirocliHomeRoot } from '../../paths.js';
+import { accountsRoot } from '../../paths.js';
 import { isolatedAccountsRoot } from '../isolated.js';
 import {
   resolveSupportedPlaces,
@@ -24,6 +24,7 @@ import {
 export interface KiroAdapterDeps {
   rootDir?: (place: AccountPlace) => string;
   inspectDir: (dir: string, place: AccountPlace, accountId?: string) => Promise<AdapterInspection>;
+  reloginProblem: AccountAdapter['reloginProblem'];
   beginLogin: (ctx: AdapterLoginContext) => Promise<AdapterLoginHandle>;
   remove: (accountId: string) => Promise<void> | void;
   setActive: (accountId: string | null) => Promise<void> | void;
@@ -55,6 +56,8 @@ export function createKiroAdapter(deps: KiroAdapterDeps): AccountAdapter {
         loginMethods: [
           {
             id: 'google',
+            authCode: 'none',
+            description: '不同登录方式的身份与套餐不共享。',
             label: 'Google 登录',
             places,
             fields: [
@@ -63,6 +66,8 @@ export function createKiroAdapter(deps: KiroAdapterDeps): AccountAdapter {
           },
           {
             id: 'github',
+            authCode: 'none',
+            description: '不同登录方式的身份与套餐不共享。',
             label: 'GitHub 登录',
             places,
             fields: [
@@ -71,25 +76,28 @@ export function createKiroAdapter(deps: KiroAdapterDeps): AccountAdapter {
           },
           {
             id: 'builderId',
+            authCode: 'none',
             label: 'AWS Builder ID',
             places,
             fields: [
-              { name: 'region', label: '区域', type: 'text', required: false },
+              { name: 'region', label: '区域', type: 'text', required: false, defaultValue: 'us-east-1', places: ['host'] },
               { name: 'label', label: '备注名', type: 'text', required: false },
             ],
           },
           {
             id: 'idc',
+            authCode: 'none',
             label: 'AWS IAM Identity Center',
             places,
             fields: [
               { name: 'startUrl', label: 'Start URL', type: 'url', required: true },
-              { name: 'region', label: '区域', type: 'text', required: false },
+              { name: 'region', label: '区域', type: 'text', required: false, defaultValue: 'us-east-1' },
               { name: 'label', label: '备注名', type: 'text', required: false },
             ],
           },
           {
             id: 'kiroIde',
+            authCode: 'none',
             label: '导入 Kiro IDE 本机登录',
             places: ['host'],
             fields: [
@@ -98,6 +106,7 @@ export function createKiroAdapter(deps: KiroAdapterDeps): AccountAdapter {
           },
           {
             id: 'kiroCli',
+            authCode: 'none',
             label: '导入 Kiro CLI 本机登录',
             places: ['host'],
             fields: [
@@ -106,6 +115,7 @@ export function createKiroAdapter(deps: KiroAdapterDeps): AccountAdapter {
           },
           {
             id: 'apiKey',
+            authCode: 'none',
             label: 'API Key',
             places: ['host'],
             needsApiKey: true,
@@ -115,7 +125,6 @@ export function createKiroAdapter(deps: KiroAdapterDeps): AccountAdapter {
             ],
           },
         ],
-        needsAuthCode: false,
         supportsQuota: true,
         supportsRelogin: true,
         supportsTest: true,
@@ -129,7 +138,7 @@ export function createKiroAdapter(deps: KiroAdapterDeps): AccountAdapter {
     },
     rootDir(place) {
       if (deps.rootDir) return deps.rootDir(place);
-      return place === 'vm' ? isolatedAccountsRoot(isolatedType) : kirocliHomeRoot();
+      return place === 'vm' ? isolatedAccountsRoot(isolatedType) : accountsRoot();
     },
     defaultAccountDir() {
       throw fault('UNSUPPORTED', 'Kiro 账号不支持本机默认账号目录');
@@ -138,6 +147,7 @@ export function createKiroAdapter(deps: KiroAdapterDeps): AccountAdapter {
       return record.family === family && record.api?.kind === 'kiro';
     },
     inspectDir: deps.inspectDir,
+    reloginProblem: deps.reloginProblem,
     beginLogin: deps.beginLogin,
     remove: deps.remove,
     setActive: deps.setActive,

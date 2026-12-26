@@ -126,6 +126,15 @@ it('only 白名单按 id 裁剪模型工具，原生锁定工具经配置隐藏�
   await s.close();
 });
 
+it('原生子代理由进程池整组关闭，单项停用无需 only，不能误报同组其余项可见', async () => {
+  const f = await fixture('codex');
+  const s = await f.start({ resources: { ...f.spec.resources, tools: { disable: ['spawn_agent'] } } });
+  const agents = (await s.inventory()).tools.filter(t => t.category === 'agent' && t.source === 'builtin');
+  expect(agents).toHaveLength(5);
+  expect(agents.every(t => t.visible === false)).toBe(true);
+  await s.close();
+});
+
 it('only 无法隐藏 apply_patch 时如实报告可见与原因', async () => {
   const f = await fixture('codex');
   const s = await f.start({ resources: { ...f.spec.resources, tools: { only: ['exec_command', 'mcp__cosyee__Read'] } } });

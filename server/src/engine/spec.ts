@@ -1,5 +1,6 @@
 import type { AccountRef, DelegateTuningPolicy, EngineType, SessionKind, ToolPolicy } from '@cosyee/shared';
 import { browserCallerOf, sessionCallerOf } from '../browser/caller.js';
+import { ADAPTER_DECLARATIONS } from './adapters/declarations.js';
 import { fault } from './contract.js';
 import type { ToolDefinition } from './tools/session.js';
 
@@ -239,8 +240,7 @@ export const ENGINE_SPEC_PROFILES: Record<EngineType, Record<SessionKind, Engine
     chat: { identityMode: 'none', sandboxResources: true },
     delegate: {
       discovery: { externalMcp: false, accountConfig: false, skills: false },
-      lockCoreTools: false,
-      hostReadOnlyGuard: false,
+      ...ADAPTER_DECLARATIONS.claude.policy.delegate,
       sandboxResources: true,
       settingSources: ['project', 'local'],
       modelCheck: 'skip',

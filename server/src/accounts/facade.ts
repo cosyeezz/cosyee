@@ -29,6 +29,7 @@ import {
   type StartLoginInput,
 } from '@cosyee/shared';
 import { EngineFault, fault } from '../engine/contract.js';
+import { AccountBusyFault } from './types.js';
 import type { VmLease, VmLifecycle } from '../vm/lifecycle.js';
 import { isInstallRequiredError } from '../vm/vm.js';
 import { createDefaultAdapters, type DefaultAdaptersDeps } from './adapters/index.js';
@@ -38,7 +39,7 @@ import {
   DEFAULT_CLEANUP_TIMEOUT_MS,
   getLoginInProgressInfo,
   LoginFlowManager,
-  AccountBusyFault,
+  sanitizeLoginMessage,
   LoginInProgressFault,
   sanitizeErrorForThrow,
   waitWithTimeout,
@@ -305,6 +306,7 @@ export function createAccountFacade(deps: AccountFacadeDeps): AccountFacade {
     const caps = adapter.capabilities(hostOnly);
     const { route, problem } = resolveRouteForRow(row, kind);
     const delegateDefaults = delegateGroupsOf(snap, row);
+    const reloginProblem = adapter.reloginProblem(row.id);
     const activeId = snap.active[row.family];
     const isDefault = activeId === row.id || (activeId === null && row.id === 'default');
     return {
@@ -324,6 +326,7 @@ export function createAccountFacade(deps: AccountFacadeDeps): AccountFacade {
       shown: row.shown,
       movedTo: row.movedTo ?? null,
       capabilities: caps,
+      reloginProblem: reloginProblem === null ? null : sanitizeLoginMessage(reloginProblem, '暂时无法重新登录'),
     };
   }
 
@@ -689,6 +692,7 @@ export function createAccountFacade(deps: AccountFacadeDeps): AccountFacade {
       const existingDir = resolveAccountDir(adapterOfKind(input.kind), row);
       return loginManager.start(input, {
         mode: 'relogin',
+        expectedIdentityHash: row.identityHash ?? null,
         targetAccountId: row.id,
         existingDir,
       });
@@ -1029,6 +1033,8 @@ export function createAccountFacade(deps: AccountFacadeDeps): AccountFacade {
           kind: resolvedKind,
           route: { ...targetRoute },
           label: latestOriginRow.label,
+          method: opts?.login?.method, apiKey: opts?.login?.apiKey, extra: opts?.login?.extra,
+          provider: opts?.login?.provider, baseUrl: opts?.login?.baseUrl,
         },
         {
           mode: 'relocate',

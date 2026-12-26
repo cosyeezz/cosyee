@@ -10,7 +10,6 @@ import {
   needsRelogin,
   parseProgressRatio,
   relocateContinuityText,
-  reloginUnavailableReason,
   routeLabel,
   sameRoute,
   type MapAccountItem,
@@ -88,10 +87,9 @@ describe('能力与换位置说明', () => {
     places: ['host', 'vm'],
     canMoveLocalDefault: false,
     loginMethods: [
-      { id: 'oauth', label: '浏览器登录', places: ['host', 'vm'], fields: [] },
-      { id: 'importLocal', label: '本机导入', places: ['host'], fields: [] },
+      { id: 'oauth', authCode: 'optional', label: '浏览器登录', places: ['host', 'vm'], fields: [] },
+      { id: 'importLocal', authCode: 'none', label: '本机导入', places: ['host'], fields: [] },
     ],
-    needsAuthCode: false,
     supportsQuota: true,
     supportsRelogin: false,
     supportsTest: true,
@@ -105,11 +103,10 @@ describe('能力与换位置说明', () => {
     expect(methodsForPlace(undefined, 'host')).toEqual([]);
   });
 
-  it('moveLocalDefaultBlockReason 与 reloginUnavailableReason 按能力返回明确说明', () => {
+  it('moveLocalDefaultBlockReason 按能力返回明确说明', () => {
     expect(moveLocalDefaultBlockReason({ id: 'default', place: 'host', capabilities: sampleCap }, 'vm')).toBeTruthy();
     expect(moveLocalDefaultBlockReason({ id: 'other', place: 'host', capabilities: sampleCap }, 'vm')).toBeNull();
-    expect(reloginUnavailableReason(sampleCap)).toBeTruthy();
-    expect(reloginUnavailableReason({ ...sampleCap, supportsRelogin: true })).toBeNull();
+
   });
 
   it('relocateContinuityText 依据 ACCOUNT_KIND_CONTINUITY 区分 native 与 notes', () => {

@@ -6,7 +6,8 @@ import path from 'node:path';
 import { canonicalCosyeeToolName, isLockedTool, type EngineContent, type EngineReply,
   type EngineRequest, type ReplyResult, type ToolCategory, type ToolPolicy } from '@cosyee/shared';
 import { fault, type DriverStart, type DriverEvent, type DriverContext, type DriverInventory, type ResolvedResources } from '../../../contract.js';
-import { toolAllowed, type EffectiveToolPolicy } from '../../../resources/tools.js';
+import { ADAPTER_DECLARATIONS } from '../../declarations.js';
+import { effectivePolicy, planBridgeBlocked, toolAllowed } from '../../../resources/tools.js';
 import type { SessionSpec } from '../../../spec.js';
 import { cleanQuestions, formatCardReply } from '../../../shared/planReply.js';
 import type { Json } from './rpc.js';
@@ -33,7 +34,7 @@ export function identityEnv(spec: SessionSpec | Pick<DriverStart, 'spec'>): Reco
 export const natives: Record<Family, Record<string, string[]>> = {
   codex: {
     shell: ['exec_command', 'write_stdin'], edit: ['apply_patch'], web: ['web_search'], read: ['view_image'],
-    agent: ['spawn_agent', 'send_input', 'wait_agent', 'close_agent', 'resume_agent'],
+    agent: ADAPTER_DECLARATIONS.codex.policy.agentGroup,
   },
   agy: {
     read: ['read_file'],
@@ -59,12 +60,6 @@ export function nativeTools(type: Family, model?: string): DriverInventory['tool
     }));
 }
 
-/** ResolvedResources 已是最终策略；只在 DriverStart.unattended 为真、上游未带标记时补 unattended。 */
-export function effectivePolicy(policy: ToolPolicy, unattended?: boolean): EffectiveToolPolicy {
-  const current = policy as EffectiveToolPolicy;
-  return current.unattended || !unattended ? current : { ...current, unattended: true };
-}
-
 export function isUnattended(spec: Pick<DriverStart, 'resources' | 'spec'>) {
   return !!effectivePolicy(spec.resources.tools, !spec.spec.policy.interactive).unattended;
 }
@@ -73,7 +68,7 @@ export function allowed(policy: ToolPolicy, id: string, category: ToolCategory, 
   return toolAllowed(effectivePolicy(policy, unattended), id, category, isLockedTool(id, type));
 }
 
-const codexAgentTools = ['spawn_agent', 'send_input', 'wait_agent', 'close_agent', 'resume_agent'];
+const codexAgentTools = ADAPTER_DECLARATIONS.codex.policy.agentGroup;
 
 /** Codex 启动配置实际能隐藏的原生工具；apply_patch 没有独立开关，不能谎报为不可见。 */
 export function codexNativeHidden(policy: ToolPolicy, id: string): boolean {
@@ -92,12 +87,9 @@ function bridgeTools(type: Family, resources: ResolvedResources, unattended?: bo
   return resources.cosyeeTools.filter(t => {
     const id = 'mcp__cosyee__' + t.name;
     const locked = isLockedTool(id, type);
-    // 工具目录与随机调用使用 MCP id，旧裸名禁用也按 canonical 匹配；锁定工具不受 disable 影响。
-    const bareDisabled = !locked && policy.disable?.some(n =>
-      canonicalCosyeeToolName(n) === canonicalCosyeeToolName(t.name));
     return !(type === 'agy' && t.name === 'AskUserQuestion') &&
       /^[a-zA-Z0-9_-]+$/.test(t.name) && id.length <= 128 &&
-      toolAllowed(policy, id, t.category, locked) && !bareDisabled;
+      toolAllowed(policy, id, t.category, locked, t.name);
   });
 }
 
@@ -269,6 +261,7 @@ export class Bridge {
   private seen = false;
   private resources: ResolvedResources;
   private boot;
+  private current;
   url = '';
   hookUrl = '';
   turnId?: string;
@@ -280,7 +273,7 @@ export class Bridge {
 
   constructor(private type: Family, private ctx: DriverContext, private spec: DriverStart, private emit: Emit) {
     this.resources = spec.resources;
-    this.boot = this.tools();
+    this.boot = this.current = this.tools();
   }
 
   private tools() {
@@ -306,17 +299,20 @@ export class Bridge {
     return bridgeInventory(this.boot, this.seen);
   }
 
-  update(resources: ResolvedResources) { this.resources = resources; }
+  update(resources: ResolvedResources) {
+    this.resources = resources;
+    this.current = this.tools();
+  }
   hasNewBootTools() {
-    return this.tools().some(t => !this.boot.some(b => b.name === t.name));
+    return this.current.some(t => !this.boot.some(b => b.name === t.name));
   }
   permitsExternal(id: string, server: string) {
     return allowed(this.resources.tools, id, 'other', this.type, !this.spec.spec.policy.interactive) &&
       (!this.spec.resources.mcp.some(m => m.name === server) || this.resources.mcp.some(m => m.name === server));
   }
   permits(name: string) {
-    const t = this.tools().find(t => t.name === name);
-    return !!t && this.boot.some(b => b.name === name) && !(this.readOnly && ['edit', 'shell'].includes(t.category));
+    const t = this.current.find(t => t.name === name);
+    return !!t && this.boot.some(b => b.name === name) && !planBridgeBlocked(this.readOnly, t.category);
   }
 
   ask(card: Card, toolUseId?: string): Promise<EngineReply> {

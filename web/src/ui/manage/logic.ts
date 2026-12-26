@@ -94,13 +94,6 @@ export function moveLocalDefaultBlockReason(
   return null;
 }
 
-/** 账号不支持重新登录时的明确说明 */
-export function reloginUnavailableReason(capabilities: AccountCapabilities | undefined): string | null {
-  if (!capabilities) return '正在读取账号能力，暂时无法重新登录';
-  if (!capabilities.supportsRelogin) return '此类账号不支持重新登录，请移除后重新添加';
-  return null;
-}
-
 /** 流程是否仍在进行中（非终态） */
 export function isFlowActive(status: LoginFlowStatus): boolean {
   return status !== 'done' && status !== 'failed';

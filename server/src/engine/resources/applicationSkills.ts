@@ -83,7 +83,7 @@ export function configuredMode(
     policyOverrides: r.policy?.skills,
     defaultOverrides: defaults,
     userOverrides: settings.overrides,
-    ephemeral: r.ephemeral,
+    ephemeral: r.spec.persistence === 'ephemeral',
   });
 }
 
@@ -94,7 +94,7 @@ export function resolveSkills(
     policyOverrides: r.policy?.skills,
     defaultOverrides: defaults,
     userOverrides: settings.overrides,
-    ephemeral: r.ephemeral,
+    ephemeral: r.spec.persistence === 'ephemeral',
   };
   const overlapHidden = activeOverlapBases(sources);
 

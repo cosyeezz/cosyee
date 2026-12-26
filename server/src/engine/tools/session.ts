@@ -3,10 +3,10 @@ import { beginSpan } from '../../observability/host.js';
 import {
   canonicalCosyeeToolName, isHostBlockedTool, isLockedTool,
   type EngineToolActivity, type EngineToolMode, type EngineToolPermission,
-  type EngineToolStatus, type PermissionMode, type ToolDriverCapabilities, type ToolPolicy,
+  type EngineToolStatus, type PermissionMode, type ToolDriverCapabilities,
 } from '@cosyee/shared';
 import { fault, type CosyeeToolResult, type CosyeeToolSpec } from '../contract.js';
-import { toolAllowed } from '../resources/tools.js';
+import { permittedInMode, toolAllowed, type PolicyView } from '../resources/tools.js';
 
 export interface ToolScope {
   engine: 'claude' | 'pi';
@@ -25,7 +25,7 @@ export interface ToolDefinition extends CosyeeToolSpec {
 }
 
 export interface ToolAccess extends ToolScope {
-  policy: ToolPolicy;
+  policy: PolicyView;
   subagent?: boolean;
   removedServers?: readonly string[];
   permissionMode?: PermissionMode;
@@ -61,10 +61,6 @@ const validName = (name: string) => typeof name === 'string' && /^[A-Za-z0-9_.-]
 const invalid = () => fault('INVALID_ARGUMENT', '工具定义无效');
 const denied = () => fault('UNSUPPORTED', '工具未启用');
 const cancelled = () => fault('CANCELLED', '工具调用已取消');
-
-export function permittedInMode(mode: PermissionMode | undefined, permission: EngineToolPermission) {
-  return !(mode === 'plan' && permission === 'write');
-}
 
 export function definitionId(d: Pick<ToolDefinition, 'source' | 'server' | 'name'>): string {
   if (!validName(d.name)) throw invalid();

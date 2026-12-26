@@ -80,6 +80,7 @@ export interface StartLoginOptions {
 }
 
 export interface UseLoginFlowResult {
+  cleanText: (text: string) => string;
   /** 全部进行中流程的脱敏摘要 */
   flows: LoginFlowSummary[];
   /** 登录列表读取失败原因（首次失败或刷新失败时在账号页展示，保留旧列表） */
@@ -514,6 +515,7 @@ export function useLoginFlow(client: ManageClient): UseLoginFlowResult {
   ), [client, runFlowOp]);
 
   return {
+    cleanText,
     flows,
     listError,
     openFlowId,

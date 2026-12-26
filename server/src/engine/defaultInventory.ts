@@ -96,7 +96,7 @@ export async function resolveDefaultInventory(kind: keyof Inventory, scope: Defa
     toolPolicy: policy.tools,
     tuning: policy.tuning,
   });
-  const request: ResourceRequest = { type, cwd, accountId, policy, kind: 'chat', spec, ephemeral: false, unattended: false };
+  const request: ResourceRequest = { type, cwd, accountId, policy, spec };
   if (kind === 'skills') return scopedSkills(request, pluginDir);
   const file = defaultAccount?.claudeJsonPath;
   if (kind !== 'mcp' || type !== 'claude' || !accountId || !file || !path.isAbsolute(file)) return [];

@@ -32,9 +32,12 @@ export interface AddAccountParams {
   accountId: string;
   dir: string;
   method: KiroLoginMethod;
+  enterprise?: { startUrl: string; region: string };
   cred: KiroCredentialEntry;
   signal?: AbortSignal;
   emailTaken?: (email: string) => boolean;
+  beforeCommit?(meta: KiroAccountMeta): Promise<void>;
+  staged?(meta: KiroAccountMeta, models?: ApiModelMap): Promise<void>;
   commit: (models?: ApiModelMap) => void;
 }
 
@@ -303,10 +306,16 @@ export class KiroAccountAdmin {
       const email = await this.credentialEmail(credentialId, id);
       check();
       if (email && p.emailTaken?.(email)) throw new Error(KIRO_DUP_MESSAGE);
-      const meta: KiroAccountMeta = { method: p.method, credentialId, keyId: kj.id, ...(email ? { email } : {}) };
+      const meta: KiroAccountMeta = { method: p.method, ...p.enterprise, credentialId, keyId: kj.id, ...(email ? { email } : {}) };
       const models = await this.fetchMap(kj.key);
       check();
-      this.commit(p, { baseUrl: this.proxy.baseUrl(), apiKey: kj.key, authType: 'apiKey', kiro: meta }, models, legacy);
+      if (p.beforeCommit) { await p.beforeCommit(meta); check(); }
+      const next = { baseUrl: this.proxy.baseUrl(), apiKey: kj.key, authType: 'apiKey' as const, kiro: meta };
+      if (p.staged && !legacy) {
+        requireOwnership(!fs.lstatSync(path.join(p.dir, API_FILE), { throwIfNoEntry: false }));
+        writeApiConfig(p.dir, next);
+        await p.staged(meta, models);
+      } else this.commit(p, next, models, legacy);
       return meta;
     } catch (e) {
       if (created.group && await this.reclaim(id, created, () => {
@@ -349,15 +358,16 @@ export class KiroAccountAdmin {
         check();
         await this.verifyBalance(added, p.method);
         check();
-        const email = await this.credentialEmail(added, id) ?? old.email;
+        const email = await this.credentialEmail(added, id) ?? (p.beforeCommit ? undefined : old.email);
         if (email && p.emailTaken?.(email)) throw new Error(`${KIRO_DUP_MESSAGE}，原登录状态未改变`);
-        meta = { method: p.method, credentialId: added, keyId: old.keyId, ...(email ? { email } : {}) };
+        meta = { method: p.method, ...p.enterprise, credentialId: added, keyId: old.keyId, ...(email ? { email } : {}) };
       }
       check();
       const models = await this.fetchMap(api.apiKey);
       const state = await this.inspect(id, { ...owned, keepCredential: added ?? undefined }, check);
       requireOwnership(state.key && state.credential && (added === null || state.kept));
       check();
+      if (p.beforeCommit) { await p.beforeCommit(meta); check(); }
       if (added === null) {
         // 复用原凭据时无需替换私有文件，保留原始字节和登录方式。
         try { p.commit(models); } catch { throw new Error('Kiro 账号登记失败'); }

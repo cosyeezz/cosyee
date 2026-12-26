@@ -11,6 +11,7 @@ import type { HostServices, ResourceRequest } from '../contract.js';
 import { testDriverStart, testResourceRequest } from '../testing/specFixture.js';
 import { inventory, policy, sdkRequest } from '../adapters/claude/resources.js';
 import { WORK_PROMPT } from '../../systemPrompt/assemble.js';
+import { definitions } from './appResources.js';
 import { createAppTools, type AppToolContext, type AppToolOptions } from './appTools.js';
 import { createLocalDualRuntime } from './assemble.js';
 import { CapabilityService } from '../../capabilities/service.js';
@@ -109,6 +110,13 @@ it.each(['claude', 'codex', 'pi', 'agy'] as const)('removes interactive definiti
   await expect(call('confirm_intent', { understanding: '不可弹窗' })).rejects.toMatchObject({ code: 'UNSUPPORTED' });
   expect(c.intent).not.toHaveBeenCalled();
   expect(await names(false)).toContain('confirm_intent');
+  off();
+});
+
+it('临时会话的宿主工具清单为空', () => {
+  const { c, r, off } = fixture();
+  expect(definitions(c, r).map(t => t.name)).toContain('session_send');
+  expect(definitions(c, testResourceRequest({ ...r, ephemeral: true }))).toEqual([]);
   off();
 });
 
@@ -596,6 +604,11 @@ it.each(['codex', 'pi'] as const)('binds five agent tools through %s host with l
     const r = await tools.resources.resolve(testResourceRequest({ sessionId, cwd, accountId, type: engine, kind: 'chat', ephemeral: false, unattended: false }));
     expect(r.resources.cosyeeTools.map(t => t.name)).toEqual(expect.arrayContaining([...agentNames, 'session_send']));
     const input = { description: 'test', message: 'task' };
+    const main = { sessionId, cwd, accountId, type: engine, kind: 'chat', ephemeral: false } as const;
+    const quiet = await tools.resources.resolve(testResourceRequest({ ...main, unattended: true }));
+    expect(quiet.resources.cosyeeTools.filter(t => agentNames.some(name => name === t.name))).toEqual([]);
+    await expect(call('AgentList')).rejects.toThrow('工具未获授权');
+    await tools.resources.resolve(testResourceRequest({ ...main, unattended: false }));
     for (const [name, args] of [['AgentList', {}], ['AgentStart', input], ['AgentAppend', { sessionId: 'D', message: 'more' }],
       ['AgentCancel', { sessionId: 'D' }], ['AgentResult', { resultId: 'R' }]] as const)
       expect((await call(name, args)).isError, name).not.toBe(true);

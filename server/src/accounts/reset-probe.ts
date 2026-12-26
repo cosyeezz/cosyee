@@ -904,22 +904,6 @@ function walkAndMatch(
   return hits;
 }
 
-/** 清理 Codex 本次测试产生的 rollout-*<threadId>*.jsonl */
-export function cleanupCodexSessionFile(accountDir: string, threadId: string): number {
-  if (!accountDir || !threadId || !SAFE_ID_RE.test(threadId)) return 0;
-  const sessionsDir = path.join(accountDir, 'sessions');
-  const hits = walkAndMatch(
-    sessionsDir,
-    accountDir,
-    (name, _full, isDir) => !isDir && name.startsWith('rollout-') && name.includes(threadId) && name.endsWith('.jsonl'),
-  );
-  let removed = 0;
-  for (const f of hits) {
-    if (safeDeleteInAccountDir(f, accountDir)) removed++;
-  }
-  return removed;
-}
-
 /** 清理 CodeBuddy 本次测试产生的 .codebuddy/projects/<proj>/<sid>.jsonl */
 export function cleanupCodeBuddySessionFile(accountDir: string, sessionId: string): number {
   if (!accountDir || !sessionId || !SAFE_ID_RE.test(sessionId)) return 0;

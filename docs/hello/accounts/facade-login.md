@@ -2,6 +2,7 @@
 paths:
   - shared/src/manage.ts
   - server/src/accounts/types.ts
+  - server/src/accounts/codex.ts
   - server/src/accounts/facade.ts
   - server/src/accounts/loginFlow.ts
   - server/src/accounts/loginStaging.ts
@@ -13,7 +14,19 @@ paths:
 
 ## 概要
 
-- **共用与服务端类型**：对外类型与无环境依赖常量统一位于 `shared/src/manage.ts`（经 `shared/src/index.ts` 导出），包含 8 种 `AccountKind`、`ACCOUNT_KIND_FAMILY`、`ACCOUNT_KIND_ENGINE`、`ACCOUNT_KIND_CONTINUITY`、`AccountPlace`、`Route`、`AccountCapabilities`、`AccountActionPayloadMap`、`LoginFlowStatus/View/Summary/Event`、`LoginInProgressInfo`、`RouteChangeResult`（含 `duplicate` 分支）、`RouteChangeOptions` 等；`server/src/accounts/types.ts` 仅保留服务端适配器契约（含 `defaultAccountDir()`）与 `resolveSupportedPlaces`（唯一读取 7b `ROUTE_HOST_ONLY_ENGINES`），无转出、无两份定义。
+- Codex 的 `startLogin` 与 `beginAccountLogin` 共用 `launchLogin` / `finishLogin`，登录占位一直保留到进程关闭。旧入口自行查重并立即提交；门面新增在标记目录验凭据，同位置重复直接拒绝，另一位置重复等用户决定。换位置仍核对已有身份；Codex 重登只在 `swapCredentials` 内换入临时凭据，同步提交失败恢复旧文件，提交后再刷新缓存和通知。
+
+- 七类重登由管理器返回 `canCompareIdentity`，门面优先使用原账号行的身份，缺失时用管理器从旧凭据等取得的 `previousIdentityHash`。Claude、Agy、Codex 网页登录无法确认新身份视为未完成；其余可比的登录在原身份已知时读不到新身份也拒绝；Kiro 读不到邮箱、新旧任一侧为密钥或 Pi 自定义接口时允许更换凭据并保留编号。只要新身份可读，就在写绑定和写库前排除自己、跨位置查重，冲突时拒绝并保留原凭据。换位置仍核对两端可读的身份，不套用重登豁免。
+- `setRoute(id, route, 'kiro', { login })` 可显式传 `method`、`extra.startUrl`、`extra.region` 或重新填写 `apiKey`。省略方式时沿用原账号方式；企业地址、地区只保存在账号私有配置中，缺失时提示补齐。目标不支持原方式时须显式改选，不回退到 Builder ID。Kiro 登记目录随 Claude 账号族使用 `accountsRoot()`（本机）或 `isolatedAccountsRoot('kirocli')`（虚拟机），不是 CLI 会话目录。
+- 无本机默认账号的管理器通过 `clearActive()` 串行清空显式默认并通知变化，不改变自动选择规则。
+- 普通 API 的 `Accounts.beginApiLogin` 与旧 `saveApi` 共用 `prepareApi`。新增只写指定目录，重登在同步提交前复核执行中任务及重新启动的空闲进程，只有仍空闲且进程已停才换入凭据，写库失败时恢复原文件。旧入口在串行区内立即提交，门面提交成功后才调 `afterCommit`，刷新失败只附警告。
+- `loginStaging.commitStagedAccount` 将新行、附加变更与按顺序的迁移合为一次写入。第一项迁入原账号属性，其余只接管默认指向。
+
+- 登录方式逐项声明 `authCode`，Claude 可选、Agy 必填，其他方式无独立授权码框。设备码给用户查看，不是让用户填回。等待时以 `waiting.authCode` 为准。字段可限制位置、下发默认值、提示及折叠选项；是否允许重登看账号行 `reloginProblem`，由适配器按账号提供长期原因，门面脱敏后下发，不按类型推断，也不把临时占用当成长久限制。安装进度只读 `install.percent`，没有实测值时为 `null`。
+
+- **共用与服务端类型**：对外类型与无环境依赖常量统一位于 `shared/src/manage.ts`（经 `shared/src/index.ts` 导出），包含 8 种 `AccountKind`、`ACCOUNT_KIND_FAMILY`、`ACCOUNT_KIND_ENGINE`、`ACCOUNT_KIND_CONTINUITY`、`AccountPlace`、`Route`、`AccountCapabilities`、`AccountActionPayloadMap`、`LoginFlowStatus/View/Summary/Event`、`LoginInProgressInfo`、`RouteChangeResult`（含 `duplicate` 分支）、`RouteChangeOptions` 等；`server/src/accounts/types.ts` 定义服务端适配器契约（含 `defaultAccountDir()`）、`AccountBusyFault` 与 `resolveSupportedPlaces`（唯一读取 7b `ROUTE_HOST_ONLY_ENGINES`），无转出、无两份定义。
+- **备注清洗**：`accounts/label.ts` 的 `cleanLabel` 是唯一规则（压成一行、去首尾空白、最多 40 字），各管理器和门面提交都用它，与账号库校验上限一致。
+- **管理器装配**：`adapters/managers.ts` 的 `createManagerAdapterDeps` 连接现有管理器、`cliModels`、`engineModels` 和账号观测。额度按需调用 `AccountService.refresh` 后读取已有观测及采样时间，不自行采集。清空显式默认走管理器串行写入及通知，Codex 切回本机默认。尚未接入生产入口；装配时须把 Kiro 的 `accounts.accountDb`、`accounts.loginCommitted(id, relogin)` 改为必填（目前任一缺失时门面登录直接报错，不退回旧通知），复用账号刷新及重登进程缓存失效通知。混合位置下的旧服务级 `isolated` 判断仍待 7b 按账号位置替换。
 - **适配器**：`server/src/accounts/adapters/` 为七类账号（含 `api` 子适配器）提供薄封装，统一要求必填依赖（`inspectDir`、`beginLogin`、`remove`、`setActive`、`setLabel`、`test`、`models`、动作回调及有额度类型的 `fetchRawQuota`），并实现 `defaultAccountDir()`（`claude` / `codex` 返回真实默认目录，其余类型明确报错），不保留「尚未装配」默认值。
 - **统一门面**：`server/src/accounts/facade.ts` 提供 `createAccountFacade`（`db`、`routeResolver`、`vmLifecycle`、`checkUsage`、`onDelegateDefaultChanged`、`purgeAccount`、`checkRoute`、`readNetworkBinding`、`setNetworkBinding`、`clearNetworkBinding` 及全量适配器全部必填）：
   - `remove` / `setActive` / `setLabel` 委托适配器调用原管理器方法，不绕过直接写库；
@@ -42,7 +55,7 @@ paths:
 ## 踩坑
 
 - 架构规则 R4 扫描 `===`/`!==`/`case` 与引擎名字面量的比较，适配器 `ownsRecord` 与 `database.ts` 必须通过 `familyOfKind(kind)` 或 `localFamilies.includes(...)` 比较而非硬编码字面量。
-- 架构规则 R6 禁止通过已有生产文件转出来掩盖未接入的新文件，本段未接入生产的 12 个文件（`accounts/route.ts`、`accounts/types.ts`、`accounts/facade.ts`、`accounts/loginFlow.ts` 及 `accounts/adapters/*`）如实登记在 `server/src/architecture/exceptions.json`（原因 `"等块 8a 第二段装配"`）。
+- 架构规则 R6 禁止通过已有生产文件转出来掩盖未接入的新文件，本段未接入生产的 11 个文件（`accounts/facade.ts`、`accounts/loginFlow.ts` 及 `accounts/adapters/*`）如实登记在 `server/src/architecture/exceptions.json`，待生产装配后收缩。
 - `AccountDatabase.transaction(false, ...)` 捕获异常后会统一包装成通用提示，`resolveMovedTo` 需在事务内返回判别结果并在事务外抛出具体的成环/缺失错误。
 
 ## 关键变更

@@ -2,8 +2,9 @@ import { mkdir, readFile, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { isLockedTool, type DelegateTuningPolicy, type EngineUsage } from '@cosyee/shared';
 import { fault, type DriverStart } from '../../contract.js';
+import { ADAPTER_DECLARATIONS } from '../declarations.js';
 import { safeName } from '../acp/migrate.js';
-import { bridgeTool } from '../acp/policy.js';
+import { bridgeTool, nativeDisabled, tunedExclusions } from '../../resources/tools.js';
 import { systemText } from '../acp/resources.js';
 import type { Json } from '../acp/rpc.js';
 import { number } from '../acp/session.js';
@@ -11,10 +12,7 @@ import { number } from '../acp/session.js';
 export const AGENT = 'cosyee-delegate';
 const COMPACT_PERCENT = 80;
 /** 委派会话默认禁用的工具：Kiro 自带的子代理 / 工作流 / 会话信息更新 / 交互与技能 */
-export const KIROCLI_EXCLUDED_TOOLS = [
-  'invoke_sub_agent', 'delegate', 'run_workflow', 'subagent_*', 'update_session_information',
-  'ask_user_question', 'enter_plan_mode', 'exit_plan_mode', 'skill',
-] as const;
+export const KIROCLI_EXCLUDED_TOOLS = ADAPTER_DECLARATIONS.kirocli.policy.excluded;
 /** 仅允许放开 tuningView 中非原生子代理项；原生子代理与无人值守 ask/plan/skill 不可放开 */
 const TUNABLE_EXCLUDED = new Set(['update_session_information']);
 export const KIROCLI_LOCKED_EXCLUDED_TOOLS: readonly string[] = KIROCLI_EXCLUDED_TOOLS.filter(
@@ -22,10 +20,7 @@ export const KIROCLI_LOCKED_EXCLUDED_TOOLS: readonly string[] = KIROCLI_EXCLUDED
 );
 
 export function kiroEffectiveExcludedTools(tuning?: DelegateTuningPolicy): string[] {
-  const allow = new Set((tuning?.allow ?? []).filter(n => TUNABLE_EXCLUDED.has(n) && !isLockedTool(n, 'kirocli')));
-  const base = KIROCLI_EXCLUDED_TOOLS.filter(n => !allow.has(n));
-  const extra = (tuning?.deny ?? []).filter(n => !bridgeTool(n) && !isLockedTool(n, 'kirocli'));
-  return [...new Set([...base, ...extra])];
+  return tunedExclusions('kirocli', KIROCLI_EXCLUDED_TOOLS, TUNABLE_EXCLUDED, tuning);
 }
 
 function promptFile(home: string, sid: string) {
@@ -53,7 +48,7 @@ export async function kiroMeta(s: DriverStart) {
   const sessionSpec = s.spec;
   const tuning = sessionSpec.launch.tuning ? s.resources.tuning : undefined;
   const effectiveExcluded = kiroEffectiveExcludedTools(tuning);
-  const policyDisable = (p.disable ?? []).filter(n => !bridgeTool(n) && !isLockedTool(n, 'kirocli'));
+  const policyDisable = nativeDisabled('kirocli', p.disable);
   // 按属性决定是否在系统提示里列技能。
   const own = !sessionSpec.launch.promptSkills ? { ...s, resources: { ...s.resources, skills: [] } } : s;
   return { kiro: {

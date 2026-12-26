@@ -3,8 +3,31 @@ import fs from 'node:fs';
 import path from 'node:path';
 import type { AccountFamily } from '@cosyee/shared';
 import { pathKey } from '../paths.js';
-import type { AccountDatabase } from './database.js';
+import type { AccountChange, AccountDatabase } from './database.js';
+import type { AdapterLoginOutcome } from './types.js';
 import { lstat, mkdirPrivate, safeRemoveTreeSync } from './fs.js';
+
+export type LoginCommit = Parameters<AdapterLoginOutcome['commitAccount']>[0];
+
+/** 新行、配置和迁移共用一批写入；原账号排第一，后续只接管默认指向。 */
+export function commitStagedAccount(
+  db: AccountDatabase,
+  add: Extract<AccountChange, { op: 'add' }>,
+  changes: readonly AccountChange[],
+  commit?: LoginCommit,
+  revision?: number,
+): void {
+  const to = { family: add.family, id: add.account.id };
+  if (commit && (commit.id !== to.id || commit.dir !== add.account.dir)) throw new Error('登录目录已变化');
+  db.write([
+    commit ? { ...add, place: commit.place } : add,
+    ...changes,
+    ...(commit?.replaces ?? []).map(({ key, hideIdentity }, index) => ({
+      op: 'replaceMoved' as const, from: key, to, at: add.account.createdAt,
+      hideIdentity, preserveTargetAttributes: index > 0,
+    })),
+  ], revision);
+}
 
 /** 新账号登录暂存目录的标记文件名；登录成功写入账号行后再删除 */
 export const LOGIN_STAGING_MARKER = '.cosyee-login-staging';

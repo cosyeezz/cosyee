@@ -7,8 +7,8 @@ import path from 'node:path';
 import { HOST_BLOCKED_TOOLS_BY_ENGINE, isHostBlockedTool, isLockedTool, type DelegateTuningPolicy } from '@cosyee/shared';
 import { fault, type DriverStart, type ResolvedResources } from '../../contract.js';
 import { declaredReadOnly } from '../../resources/planMcp.js';
-import { toolAllowed } from '../../resources/tools.js';
-import { effectivePolicy } from '../codex/common/resources.js';
+import { ADAPTER_DECLARATIONS } from '../declarations.js';
+import { effectivePolicy, toolAllowed, toolCategory, tunedWhitelist } from '../../resources/tools.js';
 
 /** agy 1.6.0 基线中宿主允许在交互会话白名单中显式声明的原生工具。 */
 export const AGY_INTERACTIVE_TOOLS = [
@@ -31,13 +31,7 @@ export const AGY_KNOWN_TOOLS = new Set([
 ]);
 
 /** 旧 hooks.ts 的委派默认放行白名单；manage_task 由 agy 自动补上，不写入 agent files。 */
-export const AGY_DELEGATE_TOOLS = [
-  'read_file',
-  'write_file',
-  'edit_file',
-  'run_command',
-  'search_web',
-] as const;
+export const AGY_DELEGATE_TOOLS = ADAPTER_DECLARATIONS.agy.policy.taskActive;
 
 /** 不能写入 agent tools 的 MCP 元工具，挂 MCP 时由 agy 自动加入。 */
 export const AGY_MCP_META_TOOLS = ['call_mcp_tool', 'list_resources', 'read_resource'] as const;
@@ -58,11 +52,7 @@ export const AGY_LOCKED_BLOCKED_TOOLS: readonly string[] = [
 ];
 
 export function agyDelegateEffectiveTools(tuning?: DelegateTuningPolicy): string[] {
-  const denied = new Set((tuning?.deny ?? []).filter((id) => !isLockedTool(id, 'agy')));
-  const added = (tuning?.allow ?? []).filter(
-    (id) => AGY_KNOWN_TOOLS.has(id) && !isHostBlockedTool(id, 'agy') && toolCategoryFor(id) !== 'ask',
-  );
-  return [...new Set([...AGY_DELEGATE_TOOLS, ...added])].filter((id) => !denied.has(id));
+  return tunedWhitelist('agy', AGY_DELEGATE_TOOLS, AGY_KNOWN_TOOLS, tuning);
 }
 
 export function agyAgentTools(spec: Pick<DriverStart, 'resources' | 'spec'>): string[] {
@@ -76,18 +66,8 @@ export function agyAgentTools(spec: Pick<DriverStart, 'resources' | 'spec'>): st
   const policy = effectivePolicy(spec.resources.tools, !sessionSpec.policy.interactive);
   return base.filter((id) =>
     !isHostBlockedTool(id, 'agy') &&
-    toolAllowed(policy, id, toolCategoryFor(id), isLockedTool(id, 'agy')),
+    toolAllowed(policy, id, toolCategory(id), isLockedTool(id, 'agy')),
   );
-}
-
-function toolCategoryFor(id: string): 'ask' | 'edit' | 'read' | 'shell' | 'task' | 'web' | 'other' {
-  if (id === 'ask_question') return 'ask';
-  if (id === 'write_file' || id === 'edit_file') return 'edit';
-  if (id === 'read_file') return 'read';
-  if (id === 'run_command') return 'shell';
-  if (id === 'search_web') return 'web';
-  if (id === 'manage_task' || id === 'update_steps' || id === 'schedule') return 'task';
-  return 'other';
 }
 
 function agentContent(name: string, tools: readonly string[], body = AGENT_BODY): string {

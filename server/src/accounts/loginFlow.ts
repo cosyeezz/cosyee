@@ -33,6 +33,8 @@ import type {
   AdapterLoginOutcome,
 } from './types.js';
 import type { NetworkRouteCheckResult } from './facade.js';
+import { AccountBusyFault } from './types.js';
+import { cleanLabel } from './label.js';
 
 export const DEFAULT_LOGIN_TIMEOUT_MS = 10 * 60_000;
 export const DEFAULT_CLEANUP_TIMEOUT_MS = 5_000;
@@ -198,13 +200,6 @@ export async function withNetworkBindingRollback<T>(
   } catch (workErr) {
     await rollback();
     throw workErr;
-  }
-}
-
-/** 账号正被占用（运行、登录、换位置、切换出口）的唯一错误，一律可稍后重试 */
-export class AccountBusyFault extends EngineFault {
-  constructor(message: string) {
-    super({ code: 'CONFLICT', message, retryable: true });
   }
 }
 
@@ -935,6 +930,7 @@ export class LoginFlowManager {
         kind: flow.kind,
         route: { ...flow.route },
         mode: flow.mode,
+        originAccountId: flow.mode === 'relocate' ? flow.targetAccountId ?? undefined : undefined,
         dir,
         accountId,
         label: flow.input.label,
@@ -1000,19 +996,23 @@ export class LoginFlowManager {
           : '登录已完成，但清理登录进程出现异常';
       }
 
-      // 6. 换位置身份核对（原账号与新登录都有身份且不同，拒绝替换并清理本次目录）
+      // 6. 换位置只核对两端都读得到的身份；重登时密钥轮换允许哈希变化，可比的登录读不到新身份也不能换入。
+      const previous = flow.expectedIdentityHash ?? outcome.previousIdentityHash;
       if (
-        flow.mode === 'relocate'
-        && flow.expectedIdentityHash
-        && outcome.identityHash
-        && flow.expectedIdentityHash !== outcome.identityHash
+        previous
+        && previous !== outcome.identityHash
+        && (flow.mode === 'relocate' ? outcome.identityHash : flow.mode === 'relogin' && outcome.canCompareIdentity)
       ) {
-        await this.failFlow(flow, '登录的不是同一个账号');
+        await this.failFlow(flow, outcome.identityHash ? '登录的不是同一个账号' : '无法确认登录的是不是同一个账号，请重试');
         return;
       }
 
       // 7. 查重与提交
       if (flow.mode === 'add' && outcome.identityHash) {
+        if (this.deps.findDuplicateAtTarget(flow.kind, flow.route.place, outcome.identityHash)) {
+          await this.failFlow(flow, '这个账号已经添加过了');
+          return;
+        }
         const dup = this.deps.findDuplicate(flow.kind, flow.route.place, outcome.identityHash);
         if (dup) {
           flow.pendingOutcome = outcome;
@@ -1150,13 +1150,11 @@ export class LoginFlowManager {
     flow.committing = true;
     this.clearTimeoutTimer(flow);
 
-    const textOf = (value: unknown): string => (typeof value === 'string' ? value.trim() : '');
-
     // 占用已取得：之后的每一步（包括读取登录结果）都在 try 里，任何抛错都会归还占用
     const task = (async () => {
       try {
         const dir = outcome.dir;
-        const label = (textOf(flow.input.label) || textOf(outcome.label) || requestedId).slice(0, 64);
+        const label = cleanLabel(flow.input.label) || cleanLabel(outcome.label) || requestedId;
         const vmRef: AccountRef | null = flow.route.place === 'vm'
           ? {
             machine: this.deps.machineId,
@@ -1170,6 +1168,14 @@ export class LoginFlowManager {
           if (this.disposed || flow.disposed || flow.commitTimedOutOnDispose) {
             throw fault('CONFLICT', '服务正在关闭，已取消写入账号库');
           }
+          if (flow.mode === 'relogin' && outcome.identityHash) {
+            const matches = this.deps.db.byIdentity(flow.adapter.family, outcome.identityHash);
+            if (matches.some(key => {
+              if (key.id === requestedId) return false;
+              const row = this.deps.db.get(key);
+              return row && !row.hiddenIdentity && flow.adapter.ownsRecord(row);
+            })) throw fault('CONFLICT', '这个账号已经添加过了');
+          }
           const check = this.checkReplaceTargets(targets, lockOwnerId);
           if (check.status === 'busy') {
             throw new AccountBusyFault(check.reason);
@@ -1179,6 +1185,7 @@ export class LoginFlowManager {
           }
         };
 
+        const warnings: string[] = [];
         const finalAccountId = await withNetworkBindingRollback(
           {
             readNetworkBinding: this.deps.readNetworkBinding,
@@ -1189,24 +1196,42 @@ export class LoginFlowManager {
           vmRef,
           flow.route,
           assertCommitAllowed,
-          () => {
-            // 核对与写库之间不得有 await
-            assertCommitAllowed();
-            const returnedId = this.deps.commitOutcome({
-              kind: flow.kind,
-              accountId: requestedId,
-              dir,
-              place: flow.route.place,
-              label,
-              outcome,
-              replaces: targets.map(t => t.key),
-            });
-            return typeof returnedId === 'string' && returnedId.trim() ? returnedId.trim() : requestedId;
+          async () => {
+            const committed: { id: string | null } = { id: null };
+            const commit = (): void => {
+              if (committed.id !== null) throw fault('INTERNAL', '同一次登录不能重复写入账号库');
+              // 核对与写库之间不得有 await
+              assertCommitAllowed();
+              const returnedId = this.deps.commitOutcome({
+                kind: flow.kind,
+                accountId: requestedId,
+                dir,
+                place: flow.route.place,
+                label,
+                outcome,
+                replaces: targets.map(t => t.key),
+              });
+              committed.id = typeof returnedId === 'string' && returnedId.trim() ? returnedId.trim() : requestedId;
+            };
+            if (outcome.swapCredentials) {
+              try {
+                await outcome.swapCredentials(commit);
+              } catch (err) {
+                // 已写库就以成功为准，换凭据的收尾失败只提示
+                if (committed.id === null) throw err;
+                warnings.push('账号已保存，但登录凭据的收尾清理失败');
+              }
+            } else {
+              commit();
+            }
+            if (committed.id === null) throw fault('INTERNAL', '登录凭据已换入但没有写入账号库');
+            return committed.id;
           },
         );
 
         // 写库成功后再清除暂存标记；若删标记失败绝不回退为 failed，仅记 warning 并进入 done
-        const warnings: string[] = [];
+        try { outcome.afterCommit?.(); }
+        catch { warnings.push('账号已保存，但刷新账号状态失败'); }
         if (flow.pendingWarning) {
           warnings.push(flow.pendingWarning);
           flow.pendingWarning = null;
@@ -1511,6 +1536,7 @@ export class LoginFlowManager {
       targetAccountId: flow.targetAccountId,
       accountId: flow.accountId,
       status: flow.status,
+      ...(flow.status === 'installing' ? { install: { percent: null } } : {}),
       ...(flow.waiting ? { waiting: { ...flow.waiting } } : {}),
       ...(flow.duplicate ? { duplicate: { ...flow.duplicate } } : {}),
       error: flow.error,

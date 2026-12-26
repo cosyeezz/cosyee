@@ -33,7 +33,6 @@ import {
   claudeUsageToSnapshot,
   cleanupCodeBuddySessionFile,
   cleanupCodeBuddyProjectDir,
-  cleanupCodexSessionFile,
   cleanupDshSessionFile,
   codexQuotaToSnapshot,
   isPathInsideDir,
@@ -446,20 +445,8 @@ describe('会话文件安全清理与路径校验', () => {
     expect(fs.existsSync(outside)).toBe(true);
   });
 
-  it('cleanupCodexSessionFile / cleanupCodeBuddySessionFile / cleanupDshSessionFile 只删本次会话文件', () => {
+  it('cleanupCodeBuddySessionFile / cleanupDshSessionFile 只删本次会话文件', () => {
     const accDir = path.join(tmp, 'acc');
-    // Codex
-    const codexSub = path.join(accDir, 'sessions', '2026', '12', '06');
-    fs.mkdirSync(codexSub, { recursive: true });
-    const targetCodex = path.join(codexSub, 'rollout-2026-12-06-thread-abc.jsonl');
-    const otherCodex = path.join(codexSub, 'rollout-2026-12-06-thread-other.jsonl');
-    fs.writeFileSync(targetCodex, '{}');
-    fs.writeFileSync(otherCodex, '{}');
-    expect(cleanupCodexSessionFile(accDir, '../evil')).toBe(0);
-    expect(cleanupCodexSessionFile(accDir, 'thread-abc')).toBe(1);
-    expect(fs.existsSync(targetCodex)).toBe(false);
-    expect(fs.existsSync(otherCodex)).toBe(true);
-
     // CodeBuddy
     const cbProj = path.join(accDir, '.codebuddy', 'projects', 'tmp-proj');
     fs.mkdirSync(cbProj, { recursive: true });
@@ -651,12 +638,7 @@ describe('多账号 testAccount / resetProbe 与 HTTP 路由', () => {
       accountsRoot: () => codexRoot,
       resolveCodex: () => ({ execPath: '/fake/codex', rawPath: '/fake/codex', installKind: 'npm', version: '1.0.0' }),
       readRateLimits: async () => ({ rateLimits: { primary: { usedPercent: 1, windowDurationMins: 300, resetsAt: Math.floor((Date.now() + 3600_000) / 1000) } } }),
-      runTest: async ({ account }) => {
-        const sdir = path.join(account.dir!, 'sessions');
-        fs.mkdirSync(sdir, { recursive: true });
-        fs.writeFileSync(path.join(sdir, 'rollout-tid1.jsonl'), '{}');
-        return { ok: true, model: 'gpt-5.4-mini', ms: 300, reply: 'OK', threadId: 'tid1' };
-      },
+      runTest: async () => ({ ok: true, model: 'gpt-5.4-mini', ms: 300, reply: 'OK' }),
     });
     const codebuddy = new CodeBuddyAccounts({
       store,
@@ -739,7 +721,6 @@ describe('多账号 testAccount / resetProbe 与 HTTP 路由', () => {
       const rCodex = await req(server, 'POST', '/api/codex-accounts/test', { id: 'default' });
       expect(rCodex.status).toBe(200);
       expect(rCodex.body.ok).toBe(true);
-      expect(fs.existsSync(path.join(codexSubDir, 'sessions', 'rollout-tid1.jsonl'))).toBe(false);
       const rCodexProbe = await req(server, 'POST', '/api/codex-accounts/reset-probe', { id: 'default', enabled: true });
       expect(rCodexProbe.status).toBe(200);
       const rCodexApiProbe = await req(server, 'POST', '/api/codex-accounts/reset-probe', { id: 'xapi', enabled: true });
