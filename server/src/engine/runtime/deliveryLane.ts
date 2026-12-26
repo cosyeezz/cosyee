@@ -79,8 +79,9 @@ export abstract class DeliveryLane {
 
   /** 只接受本机控制流程的显式授权。来源字段本身不代表授权。 */
   async deliverSystemHead<T, R>(sessionId: string, item: EngineQueueItem, options: {
-    origin: DeliveryOrigin; batch?: EngineQueueItem[]; ready: (prepared?: T) => boolean;
-    prepare: () => Promise<T | undefined>; deliverReserved: (prepared: T, claim: DeliveryClaim) => Promise<R>;
+    origin: DeliveryOrigin; ready: (prepared?: T) => boolean;
+    prepare: () => Promise<T | undefined>;
+    deliverReserved: (prepared: T, claim: DeliveryClaim, batch: EngineQueueItem[]) => Promise<R>;
     binding: string;
   }): Promise<R | undefined> {
     if (!this.canStartSystem()) throw fault('CONFLICT', '正在恢复，请稍后');
@@ -92,14 +93,16 @@ export abstract class DeliveryLane {
     let claim: DeliveryClaim | false = false;
     try {
       if (!options.ready() || !available()) return;
+      // 只授权准备开始时的完整批次；预留写锁内再核对顺序及原文。
+      const batch = options.origin.kind === 'interrupted' ? this.store.pending(sessionId, true) : [];
       const prepared = await options.prepare();
       if (this.systemHeads.get(sessionId) !== token || prepared === undefined || !available() || !options.ready(prepared) || !available()) return;
-      claim = this.store.receipts.reserve(sessionId, randomUUID(), [item, ...(options.batch ?? [])], 'prompt', {
+      claim = this.store.receipts.reserve(sessionId, randomUUID(), [item, ...batch], 'prompt', {
         origin: options.origin, binding: options.binding,
       });
       if (!claim) return;
       this.activeDeliveries.add(claim.attempt);
-      return await options.deliverReserved(prepared, claim);
+      return await options.deliverReserved(prepared, claim, batch);
     } finally {
       if (claim) this.activeDeliveries.delete(claim.attempt);
       if (this.systemHeads.get(sessionId) === token) {

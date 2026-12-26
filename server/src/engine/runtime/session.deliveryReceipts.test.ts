@@ -386,6 +386,27 @@ function interruptBatch(h: Host) {
   expect(h.s.state().queue).toEqual(tail());
 }
 
+it.each(['追加', '重排'])('中断准备期间另一连接%s队列，整批放弃，不占用原件或系统头', async change => {
+  const owner = await open(database(), tail());
+  try {
+    interruptBatch(owner);
+    const reserve = owner.store.receipts.reserve.bind(owner.store.receipts);
+    const spy = vi.spyOn(owner.store.receipts, 'reserve').mockImplementationOnce((...args) => {
+      const item = change === '追加' ? { ...tail()[0]!, messageId: 'outside' } : tail()[0]!;
+      if (change === '重排') owner.db.prepare('DELETE FROM inputs WHERE s=? AND id=?').run('s', item.messageId);
+      owner.db.prepare('INSERT INTO inputs(s,id,item) VALUES(?,?,?)').run('s', item.messageId, JSON.stringify(item));
+      return reserve(...args);
+    });
+    await owner.s.resumeInterrupted('old', '续接', () => true);
+    expect(spy).toHaveBeenCalledOnce();
+    expect(owner.prompts).toEqual([]);
+    expect(reserved(owner)).toEqual([]);
+    expect(owner.store.hasInflight('s', 'old')).toBe(true);
+    expect(owner.store.pending('s').map(item => item.messageId)).toEqual(change === '追加'
+      ? ['second', 'third', 'outside'] : ['third', 'second']);
+  } finally { await owner.dispose(); }
+});
+
 it('中断整批受理未开轮，同库活跃占用拒绝重发，冷开冻结系统头和同文两项且保留批外队尾', async () => {
   const file = database(), snapshot = database();
   const owner = await open(file, tail());

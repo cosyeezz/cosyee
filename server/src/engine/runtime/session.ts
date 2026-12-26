@@ -555,14 +555,15 @@ export class Session implements EngineSession {
   private holdDelivery(delivery: Delivery) {
     const { item, claim, batch } = delivery;
     if (!claim || this.unknown.has(item.messageId)) return;
-    const positions = new Map(this.current.queue.map((q, i) => [q, i] as const));
+    // 信箱从库中读取整批原件，投影视图与原件不共享对象身份。
+    const positions = new Map(this.current.queue.map((q, i) => [q.messageId, i] as const));
     const queue = this.current.queue.slice();
     for (const member of batch ?? []) {
-      const index = positions.get(member);
+      const index = positions.get(member.messageId);
       if (index !== undefined) queue[index] = this.projectUnknown(claim.attempt, member);
     }
     const projected = this.projectUnknown(claim.attempt, item);
-    const index = positions.get(item);
+    const index = positions.get(item.messageId);
     if (index === undefined) queue.unshift(projected);
     else queue[index] = projected;
     this.queue(queue, true);
@@ -2205,11 +2206,10 @@ export class Session implements EngineSession {
     return this.serial(async () => {
       const item: EngineQueueItem = { messageId: randomUUID(), source: 'system', mode: 'queue', at: Date.now(),
         content: [{ type: 'text', text }] };
-      const batch = this.activeQueue;
       const origin: DeliveryOrigin = { kind: 'interrupted', turnId };
       try {
         await this.registry.mailbox.deliverSystemHead<DriverSession, SendResult>(this.sessionId, item, {
-          binding: JSON.stringify([accountKey(this.record.account), this.record.cwd]), origin, batch,
+          binding: JSON.stringify([accountKey(this.record.account), this.record.cwd]), origin,
           ready: live => {
             const allowed = ready(live);
             if (live && this.recoveryCheck && !this.verifyRecovery(this.recoveryCheck)) return false;
@@ -2217,7 +2217,7 @@ export class Session implements EngineSession {
             return allowed;
           },
           prepare: () => { this.queueHeld = true; return this.prepareSystem(item, 'recovery'); },
-          deliverReserved: (live, claim) => this.deliver(live, item, false, { live, batch, origin }, undefined, undefined, claim),
+          deliverReserved: (live, claim, batch) => this.deliver(live, item, false, { live, batch, origin }, undefined, undefined, claim),
         });
       } finally {
         await this.finishRecovery();

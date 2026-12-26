@@ -260,6 +260,13 @@ export class DeliveryReceipts {
         }
       } else {
         if (origin) this.checkOrigin(sessionId, origin);
+        if (origin?.kind === 'interrupted') {
+          // 单项 INSERT 已核对原文，但不能发现另一连接在准备期间追加或重排了队尾。
+          const rows = this.sql(`SELECT id FROM inputs WHERE s=? AND item IS NOT NULL AND NOT EXISTS (
+            SELECT 1 FROM delivery_receipts r WHERE r.s=inputs.s AND r.id=inputs.id AND r.state='confirmed'
+          ) ORDER BY inputs.rowid`).all(sessionId);
+          if (rows.length !== ids.length - 1 || rows.some((row, i) => row.id !== ids[i + 1])) throw stale;
+        }
         // 写锁内也要拦住另一连接的直发，不能绕过未决队首另领后项。
         changed(this.sql(`INSERT INTO delivery_attempts(s,attempt) SELECT ?,?
           WHERE NOT EXISTS (SELECT 1 FROM delivery_receipts INDEXED BY delivery_reserved WHERE s=? AND state='reserved')
