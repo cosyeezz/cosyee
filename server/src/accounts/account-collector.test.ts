@@ -150,6 +150,40 @@ describe('AccountCollector', () => {
     expect(refresh).toHaveBeenCalledTimes(3);
   });
 
+  it.each(['排队出队', '手动追加'])('%s后才开始独立计算 30 秒超时', async mode => {
+    const timeout = vi.spyOn(AbortSignal, 'timeout').mockImplementation(ms => {
+      const timer = new AbortController();
+      setTimeout(() => timer.abort(), ms);
+      return timer.signal;
+    });
+    const first = deferred();
+    const last = deferred();
+    try {
+      const queued = mode === '排队出队';
+      const busy = [collector.immediate(a, 1, false, () => first.promise)];
+      if (queued) busy.push(collector.immediate(b, 1, false, () => first.promise));
+      const run = vi.fn((_: AbortSignal) => last.promise);
+      const done = vi.fn();
+      const manual = collector.immediate(queued ? c : a, 1, true, run).then(done);
+      await vi.advanceTimersByTimeAsync(20_000);
+      expect(run).not.toHaveBeenCalled();
+      first.resolve(true);
+      await Promise.all(busy);
+      await vi.advanceTimersByTimeAsync(29_999);
+      expect(run).toHaveBeenCalledOnce();
+      expect(run.mock.calls[0][0].aborted).toBe(false);
+      expect(done).not.toHaveBeenCalled();
+      await vi.advanceTimersByTimeAsync(1);
+      expect(run.mock.calls[0][0].aborted).toBe(true);
+      expect(done).toHaveBeenCalledWith(false);
+      await manual;
+    } finally {
+      first.resolve(true);
+      last.resolve(true);
+      timeout.mockRestore();
+    }
+  });
+
   it('超时先按失败应答，底层退出前仍占用名额', async () => {
     const limits: AbortController[] = [];
     const timeout = vi.spyOn(AbortSignal, 'timeout').mockImplementation(() => {
