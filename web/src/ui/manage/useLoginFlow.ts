@@ -187,6 +187,7 @@ export function useLoginFlow(client: ManageClient): UseLoginFlowResult {
     setCancellingIds(new Set(cancellingFlowsRef.current));
   }, []);
 
+  const displayedFlow = useRef<Pick<LoginFlowView, 'flowId' | 'targetAccountId' | 'kind'> | null>(null);
   const adoptFlowView = useCallback((
     flowId: string,
     seq: number,
@@ -200,6 +201,13 @@ export function useLoginFlow(client: ManageClient): UseLoginFlowResult {
     if (seq < lastApplied) return false;
     appliedFlowSeqRef.current.set(flowId, seq);
 
+    const previous = displayedFlow.current;
+    if (view && (view.flowId !== flowId || (previous?.flowId === flowId
+      && (view.mode !== 'relogin' || previous.targetAccountId !== view.targetAccountId || previous.kind !== view.kind)))) {
+      setLoadingFlow(false);
+      setError('登录进度与当前账号不符，请刷新后重试');
+      return false;
+    }
     if (reopenWindow) {
       openFlowIdRef.current = flowId;
       setOpenFlowId(flowId);
@@ -207,6 +215,8 @@ export function useLoginFlow(client: ManageClient): UseLoginFlowResult {
 
     if (openFlowIdRef.current === flowId) {
       setLoadingFlow(false);
+      displayedFlow.current = view?.mode === 'relogin'
+        ? { flowId, kind: view.kind, targetAccountId: view.targetAccountId } : null;
       setActiveFlow(view);
       if (!view) {
         openFlowIdRef.current = null;
@@ -247,12 +257,21 @@ export function useLoginFlow(client: ManageClient): UseLoginFlowResult {
     flowId: string,
     isPoll = false,
     expectedGen = windowGenRef.current,
+    expectedAccount?: StartLoginInput,
   ): Promise<LoginFlowView | null> => {
     const seq = ++nextReqSeqRef.current;
     try {
       const view = cleanView(await client.getLogin(flowId));
       if (!mountedRef.current) return null;
       if (windowGenRef.current !== expectedGen) return null;
+      if (seq < (appliedFlowSeqRef.current.get(flowId) ?? 0)) return null;
+      if (expectedAccount?.accountId && view && (view.mode !== 'relogin' || view.targetAccountId !== expectedAccount.accountId || view.kind !== expectedAccount.kind || view.flowId !== flowId)) {
+        openFlowIdRef.current = null;
+        setOpenFlowId(null);
+        setActiveFlow(null);
+        setError('登录进度与当前账号不符，请刷新后重试');
+        return null;
+      }
       const adopted = adoptFlowView(flowId, seq, view, expectedGen);
       if (adopted && isPoll) setPollError(null);
       return view;
@@ -441,6 +460,10 @@ export function useLoginFlow(client: ManageClient): UseLoginFlowResult {
     try {
       const view = cleanView(await client.startLogin(input))!;
       if (!mountedRef.current) return null;
+      if (input.accountId && (view.mode !== 'relogin' || view.kind !== input.kind || view.targetAccountId !== input.accountId)) {
+        if (windowGenRef.current === gen) setError('登录进度与当前账号不符，请刷新后重试');
+        return null;
+      }
       // 仅当窗口编号仍属于本次启动时才弹出并展示，否则只刷新列表让用户在后台看到
       adoptFlowView(view.flowId, seq, view, gen, true);
       void refreshList();
@@ -452,6 +475,8 @@ export function useLoginFlow(client: ManageClient): UseLoginFlowResult {
           void refreshList();
           return null;
         }
+        // 接回请求返回前广播也可能触发读取，先登记预期目标，避免旁路接管。
+        if (input.accountId) displayedFlow.current = { flowId: inProgress.flowId, kind: input.kind, targetAccountId: input.accountId };
         setActiveFlow((prev) => (prev?.flowId === inProgress.flowId ? prev : null));
         setLoadingFlow(true);
         openFlowIdRef.current = inProgress.flowId;
@@ -459,7 +484,7 @@ export function useLoginFlow(client: ManageClient): UseLoginFlowResult {
           setOpenFlowId(inProgress.flowId);
           setError(null);
         }
-        const existing = await fetchFlow(inProgress.flowId, false, gen);
+        const existing = await fetchFlow(inProgress.flowId, false, gen, input);
         if (mountedRef.current && windowGenRef.current === gen) {
           setLoadingFlow(false);
         }

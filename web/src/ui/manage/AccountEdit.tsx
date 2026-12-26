@@ -21,8 +21,9 @@ export function AccountEdit({ initial, tags, save, close }: {
   const finish = () => {
     const el = box.current;
     if (!el?.isConnected) return;
-    if (el.contains(document.activeElement) && !el.closest('[inert]')) {
-      el.closest('[data-row]')?.querySelector<HTMLButtonElement>('.cz-am-more:not(:disabled)')?.focus({ preventScroll: true });
+    if (el.contains(document.activeElement)) {
+      const more = el.closest('[data-row]')?.querySelector<HTMLButtonElement>('.cz-am-more:not(:disabled)');
+      if (more && more.tabIndex >= 0 && !more.closest('[inert]')) more.focus({ preventScroll: true });
     }
     close();
   };

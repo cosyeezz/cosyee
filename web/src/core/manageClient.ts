@@ -8,6 +8,15 @@ import { LoginInProgressError, type ManageClient } from '../ui/manage/client';
 import { requiresReview, TopologyModel } from '../ui/evolve/topology/topology';
 
 const encode = encodeURIComponent;
+// 未识别的字段一律走管理视图重读，避免误用旧的认证、路由或操作资格。
+const displayFields = new Set(['label', 'running', 'quota', 'unifiedQuota', 'lastTest', 'resetProbe']);
+function displayChange(before: AccountRow, row: AccountRow) {
+  if (before === row) return true;
+  const keys = Object.keys(row) as (keyof AccountRow)[];
+  return keys.every(key => displayFields.has(key) || before[key] === row[key]
+    || (key === 'login' && JSON.stringify(before.login) === JSON.stringify(row.login)))
+    && Object.keys(before).every(key => displayFields.has(key) || key in row);
+}
 const account = (kind: AccountKind, id: string) => `accounts/${kind}/${encode(id)}`;
 const login = (id: string) => `logins/${encode(id)}`;
 
@@ -228,8 +237,20 @@ export function createManageClient(): ManageClient {
       void initialView.then(() => { if (!signal.aborted) initialView = undefined; });
       const disconnect = topology.connect();
       let timer: ReturnType<typeof setTimeout> | undefined;
+      let previous = accountStore.getSnapshot();
       const unsubscribe = accountStore.subscribe(() => {
-        timer ??= setTimeout(() => { timer = undefined; listener(); }, 100);
+        timer ??= setTimeout(() => {
+          timer = undefined;
+          const next = accountStore.getSnapshot();
+          const old = previous;
+          previous = next;
+          // 采样、运行数和备注的增量已在展示快照中。涉及路由、认证或成员变化仍重读管理视图。
+          const displayOnly = !!old && !!next && old.rows !== next.rows && old.rows.length === next.rows.length
+            && old.removed === next.removed && old.families === next.families && old.displayGroups === next.displayGroups
+            && old.apiGroups === next.apiGroups && old.delegateDefaults === next.delegateDefaults
+            && next.rows.every((row, i) => displayChange(old.rows[i]!, row));
+          listener(undefined, displayOnly);
+        }, 100);
       });
       return () => {
         clearTimeout(timer); lifecycle.abort(); initialView = undefined; unsubscribe(); off(); disconnect(); index.clear(); rows = undefined;

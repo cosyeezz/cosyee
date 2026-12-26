@@ -912,6 +912,24 @@ describe('统一管理的旧行为', () => {
     expect(item('移除')?.getAttribute('aria-disabled')).toBe('true');
   });
 
+  it.each([{ running: 1 }, { active: true }, { isDefault: true }, { delegateDefault: true }])('无关行更新与整份重拉保留确认，本行变化 %j 阻止移除', async change => {
+    const { client, id, patch } = removable();
+    const check = vi.spyOn(client, 'previewRemove');
+    const remove = vi.spyOn(client, 'removeAccount');
+    await mountWithClient(client);
+    await menu('移除', id);
+    const accounts = await client.listAccounts();
+    client.listAccounts = async () => accounts.map(a => a.id === id ? { ...a } : { ...a, label: '其他行更新' });
+    await patch({ label: '备注变化' });
+    expect(bodyText()).not.toContain('账号状态已变化');
+    expect(findButton('移除账号').disabled).toBe(false);
+    expect(check).toHaveBeenCalledTimes(1);
+    await patch(change);
+    expect(findButton('移除账号').disabled).toBe(true);
+    await clickButton('移除账号');
+    expect(remove).not.toHaveBeenCalled();
+  });
+
   it('缓存运行可复核，当前空闲仍需确认；新运行状态使旧确认失效', async () => {
     const { client, id, patch } = removable();
     const check = vi.spyOn(client, 'previewRemove');
@@ -1197,8 +1215,32 @@ describe('统一管理的旧行为', () => {
     expect(start).not.toHaveBeenCalled();
   });
 
+  it('普通接口在行菜单和账号设置均可改名，本机默认均不可改名', async () => {
+    const client = createMockManageClient();
+    const id = 'acc-api-1';
+    client.getAccountDisplayMeta = (_, target) => ({ row: {
+      id: target, family: 'claude', isDefault: target === 'default', api: target === id ? {} : undefined,
+    } as AccountRow });
+    const save = vi.spyOn(client, 'setLabel').mockResolvedValue();
+    await mountWithClient(client, { initialKind: 'api' });
+    await menu('改名', id);
+    await setInputValue(input('修改备注名'), '新名');
+    await clickButton('保存备注名');
+    expect(save.mock.calls).toEqual([['api', id, '新名']]);
+    await menu('账号设置', id);
+    await setInputValue(input('备注'), '另一个名字');
+    await clickButton('保存备注');
+    expect(save.mock.calls[1]).toEqual(['api', id, '另一个名字']);
+    await act(async () => tab('Claude').click());
+    await rowMenu('default');
+    expect(item('改名')).toBeUndefined();
+    await pickMenuItem('账号设置');
+    expect(input('备注')).toBeNull();
+    expect(bodyText()).not.toContain('保存备注');
+  });
+
   it('Pi 重登只可使用原服务商和认证方式，不提交备注', async () => {
-    const client = piClient({ provider: 'anthropic', authType: 'oauth' });
+    const client = piClient({ provider: 'openai-codex', authType: 'oauth' });
     const start = vi.spyOn(client, 'startLogin');
     await mountWithClient(client, { initialKind: 'pi' });
     await menu('重新登录', 'pi-row');
@@ -1207,7 +1249,7 @@ describe('统一管理的旧行为', () => {
     expect(document.querySelector('.cz-mg-form')!.textContent).not.toContain('备注名');
     await clickButton('开始登录');
     const sent = start.mock.calls[0]?.[0];
-    expect(sent).toMatchObject({ method: 'oauth', provider: 'anthropic', accountId: 'pi-row' });
+    expect(sent).toMatchObject({ method: 'oauth', provider: 'openai-codex', accountId: 'pi-row' });
     expect(sent?.label).toBeUndefined();
   });
 

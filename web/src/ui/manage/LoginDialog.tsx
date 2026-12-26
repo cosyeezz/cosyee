@@ -617,6 +617,17 @@ export interface LoginDialogProps {
   onAddNode: () => void;
 }
 
+function KiroResult({ client, id }: { client?: ManageClient; id: string }) {
+  const row = client?.getAccountDisplayMeta?.('kiro', id)?.row;
+  if (row?.family !== 'claude' || !row.kiro || !row.quota) return null;
+  const balance = row.quota.value?.kind === 'kiro' ? row.quota.value.info : null;
+  return <>
+    <span>{balance?.subscription ?? row.plan}</span>
+    {balance && balance.limit > 0 && <span>已用 {balance.used} / {balance.limit}</span>}
+    {row.quota.status === 'failed' && <span>额度读取失败</span>}
+  </>;
+}
+
 export function LoginDialog(props: LoginDialogProps) {
   const {
     flow,
@@ -935,6 +946,7 @@ export function LoginDialog(props: LoginDialogProps) {
                 ? '已迁移到新位置'
                 : '已添加到账号列表'}
           </span>
+          {flow.kind === 'kiro' && flow.accountId && <KiroResult client={props.client} id={flow.accountId} />}
           {flow.warning && (
             <div className="cz-mg-warning" role="note">
               <Icon name="alert" size={14} />

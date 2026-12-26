@@ -3,7 +3,8 @@
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { act, useRef, useState } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
-import { AccountRow, RenameField, type RemoveUsageState, type RowModel } from './AccountManagerRow';
+import { AccountEdit } from '../manage/AccountEdit';
+import { AccountRow, type RemoveUsageState, type RowModel } from './AccountManagerRow';
 import { useDismiss } from './useDismiss';
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
@@ -60,7 +61,9 @@ function RowHost() {
         model={{ ...makeModel(vi.fn()), key: id, menu: [
           { key: 'groups', label: '展示分组', sub: [{ key: 'g', label: '测试分组' }] },
           { key: 'rename', label: '改名', opensInlineEditor: true, onSelect: () => setEditing(id) },
-        ], editing: editing === id ? <RenameField initial={id} onCancel={() => setEditing(undefined)} onSave={v => actions.onRenameCodex({ id }, v)} /> : null }} />)}
+        ], editing: editing === id ? <AccountEdit initial={id} close={() => setEditing(undefined)} save={async v => {
+          if (!await actions.onRenameCodex({ id }, v)) throw new Error('保存失败');
+        }} /> : null }} />)}
     </section>
   </div>;
 }
@@ -249,25 +252,29 @@ it('行内编辑：点击取消还焦，外点退出不还焦，触发器不可�
   expect(fetch).not.toHaveBeenCalled();
 });
 
-it.each([true, false])('行内编辑：busy 禁用后失焦，保存结果 %s 只恢复本行焦点', async ok => {
+it.each([true, false])('行内编辑：busy 可继续编辑，保存结果 %s 只恢复本行焦点', async ok => {
   draw();
   const row = managerRows('Codex')[1];
   const more = row.querySelector('.cz-am-more');
   const input = await openRename(row);
   let complete!: (ok: boolean) => void;
   actions.onRenameCodex.mockImplementationOnce(() => new Promise(resolve => {
-    // jsdom 禁用后连 blur 也不生效；在提交 disabled 前模拟浏览器失焦，不补焦。
-    input.blur();
     complete = resolve;
   }));
   editKey(input, 'Enter');
-  expect(input.disabled).toBe(true);
-  expect(document.activeElement).toBe(document.body);
+  expect(input.disabled).toBe(false);
+  expect(document.activeElement).toBe(input);
+  expect(row.querySelector('[aria-label="保存备注名"]')?.getAttribute('aria-disabled')).toBe('true');
+  editKey(input, 'Enter');
   await act(async () => complete(ok));
   await afterMenuClose();
   expect(document.activeElement).toBe(ok ? more : input);
   expect(row.querySelector('input')).toBe(ok ? null : input);
-  if (!ok) expect(input.disabled).toBe(false);
+  if (!ok) {
+    expect(input.disabled).toBe(false);
+    expect(input.value).toBe('id1');
+    expect(row.querySelector('[role="alert"]')?.textContent).toContain('保存失败');
+  }
   expect(actions.onRenameCodex).toHaveBeenCalledTimes(1);
   expect(fetch).not.toHaveBeenCalled();
 });
@@ -282,7 +289,8 @@ it.each([true, false])('行内编辑：提交前或等待时主动转焦，保�
     const input = await openRename(row);
     if (before) click(origin);
     click(row.querySelector('[aria-label="保存备注名"]')!);
-    expect(input.disabled).toBe(true);
+    expect(input.disabled).toBe(false);
+    expect(row.querySelector('[aria-label="保存备注名"]')?.getAttribute('aria-disabled')).toBe('true');
     if (!before) click(origin);
     expect(document.activeElement).toBe(origin);
     await act(async () => complete(ok));
@@ -306,7 +314,8 @@ it.each([0, 1])('行内编辑：外点后重开第 %i 行，旧保存成功不�
   actions.onRenameCodex.mockImplementationOnce(() => new Promise(resolve => { complete = resolve; }));
   const input = await openRename(rows[0]);
   editKey(input, 'Enter');
-  expect(input.disabled).toBe(true);
+  expect(input.disabled).toBe(false);
+  expect(rows[0].querySelector('[aria-label="保存备注名"]')?.getAttribute('aria-disabled')).toBe('true');
   expect(actions.onRenameCodex).toHaveBeenCalledTimes(1);
   act(() => { rows[1].dispatchEvent(new MouseEvent('mousedown', { bubbles: true })); });
   expect(input.isConnected).toBe(false);

@@ -220,7 +220,13 @@ export function AccountsPage({
   const [removingId, setRemovingId] = useState<string | null>(null);
   const [removalCheck, setRemovalCheck] = useState<RemovalCheck | null>(null);
   const removalSeqRef = useRef(0);
-  const removalSource = useRef<AccountDisplayMeta['row']>(undefined);
+  // 全量重拉会替换所有行，额度采样也会产生新对象。只比较决定移除资格和回落提示的状态。
+  const removalSource = useRef('');
+  const removalKey = (account: ManagedAccountView, row: AccountDisplayMeta['row']) => JSON.stringify([
+    account.kind, account.id, account.isDefault, account.delegateDefaults, account.place,
+    row?.family, row?.id, row?.isDefault, row?.active, row?.delegateDefault, row?.running,
+    row?.login?.status, row?.disabled, row?.place,
+  ]);
   const prevRemovingIdRef = useRef<string | null>(null);
 
   // 移除确认卡关闭（取消/Esc/确认移除）后，把焦点归还到该行「⋯」按钮或账号页内合理位置
@@ -260,8 +266,9 @@ export function AccountsPage({
   }, [mapId, kind, snapshotState]);
   const pendingFlows = flows.filter((f) => f.kind === kind && f.flowId !== openFlowId && isFlowActive(f.status));
 
-  const openRemove = (accountId: string, source: AccountDisplayMeta['row']) => {
-    removalSource.current = source;
+  const openRemove = (account: ManagedAccountView, source: AccountDisplayMeta['row']) => {
+    const accountId = account.id;
+    removalSource.current = removalKey(account, source);
     setRemovingId(accountId);
     setRemovalCheck({ loading: true, lines: [], hasRunning: false });
     // 关掉后又点开另一个账号时，前一个账号的检查结果晚到不得显示
@@ -344,7 +351,10 @@ export function AccountsPage({
         ? { kind: 'pct', left: remainingOf(tight), tone: windowTone(tight), reset: meta?.summary?.kind === 'pct' ? meta.summary.reset : undefined }
         : meta?.summary ?? { kind: 'none' };
     const summaryTone = summary.kind === 'pct' ? summary.tone : 'ok';
+    const credential = kind === 'kiro' && curRoute.place !== 'vm' && row?.family === 'claude' ? row.kiro?.credential : undefined;
+    const issue = credential === 'quota' ? '额度用完' : credential === 'disabled' ? '凭据已停用' : credential === 'missing' ? '凭据缺失' : null;
     const flag = meta?.flag
+      ?? (issue ? { text: issue, tone: 'danger' as const } : undefined)
       ?? (worstReportedCritical
         ? { text: '上游已拒绝请求', tone: 'danger' as const }
         : undefined);
@@ -436,7 +446,7 @@ export function AccountsPage({
         danger: true,
         disabled: !!removeReason,
         hint: removeReason,
-        onSelect: () => openRemove(account.id, row),
+        onSelect: () => openRemove(account, row),
       },
     ];
 
@@ -542,7 +552,7 @@ export function AccountsPage({
             return next;
           })}
           removing={removingId === account.id}
-          removeUsage={removingId !== account.id ? null : removeReason || removalSource.current !== row
+          removeUsage={removingId !== account.id ? null : removeReason || removalSource.current !== removalKey(account, row)
             ? { loading: false, lines: [], hasRunning: false, blocked: removeReason ?? '账号状态已变化，请取消后重新检查占用。' }
             : removalCheck}
           onCancelRemove={() => {
@@ -570,7 +580,11 @@ export function AccountsPage({
               aria-selected={k.kind === kind}
               aria-controls="cz-mg-accounts"
               disabled={!!removingId}
-              onClick={() => { if (k.kind !== kind) onMap(null); onKind(k.kind); }}
+              onClick={e => {
+                if (e.currentTarget.closest('.cz-am-body')?.querySelector('.cz-am-more[aria-expanded="true"]')) return;
+                if (k.kind !== kind) onMap(null);
+                onKind(k.kind);
+              }}
             >
               <BrandIcon kind={k.kind} size={14} />
               <span className="cz-am-nav__name">{k.title}</span>

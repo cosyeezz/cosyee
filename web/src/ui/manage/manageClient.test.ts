@@ -9,7 +9,7 @@ import type { ManageClient } from './client';
 vi.mock('../../core/accounts', () => ({
   refreshAccount: vi.fn(),
   accountStore: { getSnapshot: vi.fn(() => ({ revision: 1, rows: [], removed: [] })), ensure: vi.fn(),
-    subscribe: () => () => {}, apply: vi.fn(), reconnect: vi.fn() },
+    subscribe: vi.fn(() => () => {}), apply: vi.fn(), reconnect: vi.fn() },
 }));
 vi.mock('../../core/api', () => ({ socket: { on: vi.fn(() => () => {}), onReconnect: () => () => {} },
   api: { vmPolicy: vi.fn(), saveVmPolicy: vi.fn() },
@@ -61,6 +61,29 @@ it.each(requests)('%s 请求及结构化错误', async (path, call, body, identi
   await expect(call(createManageClient())).rejects.toMatchObject({ status: 400, code: 'bad-request', message: expect.not.stringContaining('demo-private') });
   expect(new Headers(fetcher.mock.calls[1]![1]?.headers).get('x-cosyee-ui-client')).toBe(id);
   expect(JSON.stringify(localStorage)).not.toContain('demo-private');
+});
+it('真实订阅合并展示增量；认证变化与全量替换仍通知管理视图重读', async () => {
+  const c = createManageClient();
+  const listener = vi.fn();
+  const row = { family: 'codex', id: 'one', label: '旧', login: { status: 'loggedIn' } };
+  let snapshot = { rows: [row], families: {}, removed: [], displayGroups: [] };
+  const read = vi.spyOn(accountStore, 'getSnapshot').mockImplementation(() => snapshot as never);
+  vi.spyOn(c.topology!, 'connect').mockReturnValue(() => {});
+  vi.useFakeTimers();
+  const off = c.subscribeState(listener);
+  try {
+    const update = vi.mocked(accountStore.subscribe).mock.calls.at(-1)![0];
+    snapshot = { ...snapshot, rows: [{ ...row, login: { ...row.login }, label: '新' }] };
+    update(); update();
+    await vi.advanceTimersByTimeAsync(100);
+    expect(listener.mock.calls).toEqual([[undefined, true]]);
+    snapshot = { ...snapshot, rows: [{ ...row, login: { status: 'loggedOut' } }] };
+    update(); await vi.advanceTimersByTimeAsync(100);
+    expect(listener).toHaveBeenLastCalledWith(undefined, false);
+    snapshot = { ...snapshot, families: {}, rows: [...snapshot.rows] };
+    update(); await vi.advanceTimersByTimeAsync(100);
+    expect(listener.mock.calls[2]).toEqual([undefined, false]);
+  } finally { off(); read.mockRestore(); vi.useRealTimers(); }
 });
 it('登录不存在返回 null，非发起者取消只返回状态', async () => {
   const c = createManageClient();

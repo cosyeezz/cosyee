@@ -208,8 +208,12 @@ export function ManageDialog({
 
   useEffect(() => {
     mountedRef.current = true;
-    const unsub = client.subscribeState((view) => {
+    const unsub = client.subscribeState((view, displayOnly) => {
       if (view) setEnv(view);
+      else if (displayOnly) setAccounts(current => current.map(a => {
+        const row = client.getAccountDisplayMeta?.(a.kind, a.id)?.row;
+        return row && row.label !== a.label ? { ...a, label: row.label } : a;
+      }));
       else void loadSnapshot();
     });
     void loadSnapshot();

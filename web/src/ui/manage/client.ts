@@ -125,5 +125,5 @@ export interface ManageClient {
   saveVmPolicy(policy: VmPolicy): Promise<VmPolicyView>;
   topology?: import('../evolve/topology/topology').TopologyModel;
   /** 订阅账号/节点/虚拟机状态变更，触发页面刷新 */
-  subscribeState(listener: (env?: ManageEnvironment) => void): () => void;
+  subscribeState(listener: (env?: ManageEnvironment, displayOnly?: boolean) => void): () => void;
 }
