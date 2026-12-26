@@ -15,6 +15,7 @@ import {
   type Route,
 } from '@cosyee/shared';
 import { fault, type VmHost, type VmStatus } from '../engine/contract.js';
+import { sanitize } from '../workspaces.js';
 import { createVmLifecycle, type VmLease, type VmLifecycle } from '../vm/lifecycle.js';
 import type { DefaultAdaptersDeps } from './adapters/index.js';
 import {
@@ -48,6 +49,14 @@ function createTempDir(): string {
 
 function createMemoryDb(): AccountDatabase {
   return new AccountDatabase({ file: ':memory:' });
+}
+
+function createFileDb(file: string): AccountDatabase {
+  const sanitized = sanitize({});
+  return new AccountDatabase({
+    file,
+    legacy: { raw: {}, sanitized, groupsFile: path.join(path.dirname(file), 'cosyee-api-groups.json') },
+  });
 }
 
 interface FakeVmController {
@@ -211,8 +220,7 @@ function makeCommitAccount(
     place: AccountPlace;
     label: string;
     identityHash: string | null;
-    replaceFrom?: { family: typeof family; id: string };
-    hideIdentity?: string;
+    replaces: Array<{ key: { family: typeof family; id: string }; hideIdentity?: string }>;
   }) => {
     opts?.onBeforeWrite?.({ id: params.id, dir: params.dir });
     const now = Date.now();
@@ -237,13 +245,15 @@ function makeCommitAccount(
         },
       },
     ];
-    if (params.replaceFrom) {
+    for (let i = 0; i < params.replaces.length; i += 1) {
+      const entry = params.replaces[i]!;
       changes.push({
         op: 'replaceMoved',
-        from: params.replaceFrom,
+        from: entry.key,
         to: { family, id: params.id },
         at: now,
-        ...(params.hideIdentity ? { hideIdentity: params.hideIdentity } : {}),
+        ...(entry.hideIdentity ? { hideIdentity: entry.hideIdentity } : {}),
+        ...(i > 0 ? { preserveTargetAttributes: true } : {}),
       });
     }
     db.write(changes);
@@ -1959,5 +1969,402 @@ describe('AccountFacade 返工2（第 1–15 项）', () => {
     });
     await waitFor(() => facade.getLogin(fRelogin.flowId)?.status === 'failed');
     expect(bindings.get('claude:vm15acc')).toEqual({ place: 'vm', via: 'node', nodeId: 'n1' });
+  });
+});
+
+describe('AccountFacade 返工3（第 1–3 项）', () => {
+  it('第 1 项：换位置遇目标处重复账号，选改用本次新登录时单事务替换两个旧账号，属性以原账号为准且默认与委派默认不丢', async () => {
+    const root = createTempDir();
+    tempRoots.push(root);
+    const db = createFileDb(path.join(root, 'r3-item1.sqlite'));
+    openDbs.push(db);
+
+    const bindings = new Map<string, Route>();
+    const runningMap = new Map<string, number>();
+    const driver = createDeferredDriver();
+
+    const facade = createAccountFacade({
+      ...createBaseFacadeDeps(db, {
+        routeResolver: createDefaultRouteResolver(db, bindings),
+        checkUsage: key => ({ ...makeDefaultUsage(), running: runningMap.get(key.id) ?? 0 }),
+        setNetworkBinding: (ref, route) => { bindings.set(`${ref.type}:${ref.accountId}`, { ...route }); },
+        clearNetworkBinding: ref => { bindings.delete(`${ref.type}:${ref.accountId}`); },
+      }),
+      adapterDeps: createFullAdapterDeps(root, db, {
+        claude: { beginLogin: driver.beginLogin },
+      }),
+    });
+    activeFacades.push(facade);
+
+    // 1a：原账号是默认+委派默认（分组 grpA、maxRuns=4、shown=true），目标处重复账号已停用（分组 grpB、maxRuns=9）
+    const origDir = path.join(root, 'claude', 'host', 'orig1a');
+    const dupDir = path.join(root, 'claude', 'vm', 'dup1a');
+    fs.mkdirSync(origDir, { recursive: true });
+    fs.mkdirSync(dupDir, { recursive: true });
+    db.write([
+      { op: 'displayGroup', value: { family: 'claude', id: 'grpA', name: '组A', position: 1 } },
+      { op: 'displayGroup', value: { family: 'claude', id: 'grpB', name: '组B', position: 2 } },
+      {
+        op: 'add',
+        family: 'claude',
+        place: 'host',
+        account: { id: 'orig1a', dir: origDir, label: 'Orig1A', createdAt: 1, identityHash: sha('r3-1a') },
+      },
+      { op: 'patch', key: { family: 'claude', id: 'orig1a' }, patch: { displayGroup: 'grpA', maxRuns: 4 } },
+      { op: 'active', family: 'claude', id: 'orig1a' },
+      { op: 'delegate', group: 'claude', id: 'orig1a' },
+      { op: 'shown', key: { family: 'claude', id: 'orig1a' }, shown: true },
+    ]);
+
+    const res1a = await facade.setRoute('orig1a', { place: 'vm', via: 'node', nodeId: 'n1' }, 'claude');
+    expect(res1a.status).toBe('login-started');
+    if (res1a.status !== 'login-started') return;
+    const d1a = await waitFor(() => driver.logins[0]);
+
+    // 登录期间目标处出现同身份已停用账号 dup1a
+    db.write([
+      {
+        op: 'add',
+        family: 'claude',
+        place: 'vm',
+        account: { id: 'dup1a', dir: dupDir, label: 'Dup1A', createdAt: 2, identityHash: sha('r3-1a') },
+      },
+      { op: 'patch', key: { family: 'claude', id: 'dup1a' }, patch: { displayGroup: 'grpB', maxRuns: 9, disabled: true } },
+    ]);
+    d1a.resolve({
+      dir: d1a.ctx.dir,
+      identityHash: sha('r3-1a'),
+      commitAccount: makeCommitAccount(db, 'claude'),
+    });
+    await waitFor(() => facade.getLogin(res1a.flow.flowId)?.status === 'duplicate');
+
+    // 任一待替换账号在用时拒绝且保持 duplicate 状态
+    runningMap.set('dup1a', 1);
+    await expect(facade.resolveDuplicate(res1a.flow.flowId, 'use-new')).rejects.toThrow(/无法替换/);
+    expect(facade.getLogin(res1a.flow.flowId)?.status).toBe('duplicate');
+    runningMap.delete('dup1a');
+
+    runningMap.set('orig1a', 1);
+    await expect(facade.resolveDuplicate(res1a.flow.flowId, 'use-new')).rejects.toThrow(/无法替换/);
+    expect(facade.getLogin(res1a.flow.flowId)?.status).toBe('duplicate');
+    runningMap.delete('orig1a');
+
+    // 均空闲后提交：同一事务替换 orig1a 和 dup1a
+    const done1a = await facade.resolveDuplicate(res1a.flow.flowId, 'use-new');
+    expect(done1a.status).toBe('done');
+    const newId1a = done1a.accountId!;
+    const snap1a = db.snapshot(true);
+    const rowOrig = snap1a.accounts.find(a => a.id === 'orig1a');
+    const rowDup = snap1a.accounts.find(a => a.id === 'dup1a');
+    const rowNew = snap1a.accounts.find(a => a.id === newId1a);
+    expect(rowOrig?.removedAt).not.toBeNull();
+    expect(rowOrig?.movedTo).toBe(newId1a);
+    expect(rowDup?.removedAt).not.toBeNull();
+    expect(rowDup?.movedTo).toBe(newId1a);
+    expect(db.resolveMovedTo({ family: 'claude', id: 'orig1a' }).id).toBe(newId1a);
+    expect(db.resolveMovedTo({ family: 'claude', id: 'dup1a' }).id).toBe(newId1a);
+    expect(rowNew?.removedAt).toBeNull();
+    expect(rowNew?.place).toBe('vm');
+    expect(rowNew?.displayGroup).toBe('grpA');
+    expect(rowNew?.maxRuns).toBe(4);
+    expect(rowNew?.disabled).toBe(false);
+    expect(rowNew?.shown).toBe(true);
+    expect(snap1a.active.claude).toBe(newId1a);
+    expect(snap1a.delegateDefaults.claude).toBe(newId1a);
+    expect(bindings.get(`claude:${newId1a}`)).toEqual({ place: 'vm', via: 'node', nodeId: 'n1' });
+
+    // 1b：原账号已停用、目标处重复账号是默认+委派默认 → 不整单失败且新账号不变成停用的默认账号
+    const origDirB = path.join(root, 'claude', 'host', 'orig1b');
+    const dupDirB = path.join(root, 'claude', 'vm', 'dup1b');
+    fs.mkdirSync(origDirB, { recursive: true });
+    fs.mkdirSync(dupDirB, { recursive: true });
+    db.write([
+      {
+        op: 'add',
+        family: 'claude',
+        place: 'host',
+        account: { id: 'orig1b', dir: origDirB, label: 'Orig1B', createdAt: 3, identityHash: sha('r3-1b') },
+      },
+      { op: 'patch', key: { family: 'claude', id: 'orig1b' }, patch: { displayGroup: 'grpA', maxRuns: 2, disabled: true } },
+    ]);
+    const res1b = await facade.setRoute('orig1b', { place: 'vm', via: 'direct' }, 'claude');
+    expect(res1b.status).toBe('login-started');
+    if (res1b.status !== 'login-started') return;
+    const d1b = await waitFor(() => driver.logins[1]);
+
+    db.write([
+      {
+        op: 'add',
+        family: 'claude',
+        place: 'vm',
+        account: { id: 'dup1b', dir: dupDirB, label: 'Dup1B', createdAt: 4, identityHash: sha('r3-1b') },
+      },
+      { op: 'patch', key: { family: 'claude', id: 'dup1b' }, patch: { displayGroup: 'grpB', maxRuns: 7 } },
+      { op: 'active', family: 'claude', id: 'dup1b' },
+      { op: 'delegate', group: 'claude', id: 'dup1b' },
+    ]);
+    d1b.resolve({
+      dir: d1b.ctx.dir,
+      identityHash: sha('r3-1b'),
+      commitAccount: makeCommitAccount(db, 'claude'),
+    });
+    await waitFor(() => facade.getLogin(res1b.flow.flowId)?.status === 'duplicate');
+
+    const done1b = await facade.resolveDuplicate(res1b.flow.flowId, 'use-new');
+    expect(done1b.status).toBe('done');
+    const newId1b = done1b.accountId!;
+    const snap1b = db.snapshot(true);
+    const rowNew1b = snap1b.accounts.find(a => a.id === newId1b);
+    expect(rowNew1b?.disabled).toBe(false);
+    expect(rowNew1b?.displayGroup).toBe('grpA');
+    expect(rowNew1b?.maxRuns).toBe(2);
+    expect(snap1b.active.claude).toBe(newId1b);
+    expect(snap1b.delegateDefaults.claude).toBe(newId1b);
+    expect(snap1b.accounts.find(a => a.id === 'orig1b')?.movedTo).toBe(newId1b);
+    expect(snap1b.accounts.find(a => a.id === 'dup1b')?.movedTo).toBe(newId1b);
+
+    // 1c：选放弃 → 原账号与目标处重复账号均保持不变，新建暂存目录被清理
+    const origDirC = path.join(root, 'claude', 'host', 'orig1c');
+    const dupDirC = path.join(root, 'claude', 'vm', 'dup1c');
+    fs.mkdirSync(origDirC, { recursive: true });
+    fs.mkdirSync(dupDirC, { recursive: true });
+    db.write([
+      { op: 'add', family: 'claude', place: 'host', account: { id: 'orig1c', dir: origDirC, label: 'Orig1C', createdAt: 5, identityHash: sha('r3-1c') } },
+    ]);
+    const res1c = await facade.setRoute('orig1c', { place: 'vm', via: 'direct' }, 'claude');
+    expect(res1c.status).toBe('login-started');
+    if (res1c.status !== 'login-started') return;
+    const d1c = await waitFor(() => driver.logins[2]);
+    db.write([
+      { op: 'add', family: 'claude', place: 'vm', account: { id: 'dup1c', dir: dupDirC, label: 'Dup1C', createdAt: 6, identityHash: sha('r3-1c') } },
+    ]);
+    d1c.resolve({
+      dir: d1c.ctx.dir,
+      identityHash: sha('r3-1c'),
+      commitAccount: makeCommitAccount(db, 'claude'),
+    });
+    await waitFor(() => facade.getLogin(res1c.flow.flowId)?.status === 'duplicate');
+
+    const disc = await facade.resolveDuplicate(res1c.flow.flowId, 'discard');
+    expect(disc.status).toBe('failed');
+    expect(fs.existsSync(d1c.ctx.dir)).toBe(false);
+    const snap1c = db.snapshot();
+    expect(snap1c.accounts.find(a => a.id === 'orig1c')?.removedAt).toBeNull();
+    expect(snap1c.accounts.find(a => a.id === 'dup1c')?.removedAt).toBeNull();
+  });
+
+  it('第 2 项：setRoute 恢复旧登录等异步后与 setNetworkBinding 后均重查，并发 setRoute 只成功一次，finalizeCommit 写绑定后重查失败撤回绑定', async () => {
+    const root = createTempDir();
+    tempRoots.push(root);
+    const db = createFileDb(path.join(root, 'r3-item2.sqlite'));
+    openDbs.push(db);
+
+    const bindings = new Map<string, Route>();
+    const runningMap = new Map<string, number>();
+    const driver = createDeferredDriver();
+
+    let inspectGate: { promise: Promise<void>; release: () => void } | null = null;
+    let inspectEntered = 0;
+    let bindingGate: { promise: Promise<void>; release: () => void } | null = null;
+    let bindingEntered = 0;
+
+    const facade = createAccountFacade({
+      ...createBaseFacadeDeps(db, {
+        routeResolver: createDefaultRouteResolver(db, bindings),
+        checkUsage: key => ({ ...makeDefaultUsage(), running: runningMap.get(key.id) ?? 0 }),
+        setNetworkBinding: async (ref, route) => {
+          bindings.set(`${ref.type}:${ref.accountId}`, { ...route });
+          if (bindingGate) {
+            bindingEntered += 1;
+            await bindingGate.promise;
+          }
+        },
+        clearNetworkBinding: ref => {
+          bindings.delete(`${ref.type}:${ref.accountId}`);
+        },
+      }),
+      adapterDeps: createFullAdapterDeps(root, db, {
+        claude: {
+          beginLogin: driver.beginLogin,
+          inspectDir: async () => {
+            if (inspectGate) {
+              inspectEntered += 1;
+              await inspectGate.promise;
+            }
+            return { loggedIn: true, identityHash: null };
+          },
+        },
+      }),
+    });
+    activeFacades.push(facade);
+
+    // 2a：同一账号两次并发 setRoute（恢复旧登录路径），inspectDir 挂起后放行，只能有一次成功且不破坏网络绑定
+    const hostDirA = path.join(root, 'claude', 'host', 'host2a');
+    const vmOldDirA = path.join(root, 'claude', 'vm', 'vmold2a');
+    fs.mkdirSync(hostDirA, { recursive: true });
+    fs.mkdirSync(vmOldDirA, { recursive: true });
+    db.write([
+      { op: 'add', family: 'claude', place: 'host', account: { id: 'host2a', dir: hostDirA, label: 'H2A', createdAt: 1, identityHash: sha('r3-2a') } },
+      { op: 'add', family: 'claude', place: 'vm', account: { id: 'vmold2a', dir: vmOldDirA, label: 'VO2A', createdAt: 2, identityHash: sha('r3-2a') } },
+      { op: 'remove', key: { family: 'claude', id: 'vmold2a' }, at: 10 },
+    ]);
+
+    let releaseInspect!: () => void;
+    inspectGate = { promise: new Promise<void>(r => { releaseInspect = r; }), release: () => releaseInspect() };
+    const settledP = Promise.allSettled([
+      facade.setRoute('host2a', { place: 'vm', via: 'direct' }, 'claude'),
+      facade.setRoute('host2a', { place: 'vm', via: 'direct' }, 'claude'),
+    ]);
+    await waitFor(() => inspectEntered === 1);
+    inspectGate.release();
+    inspectGate = null;
+
+    const settled = await settledP;
+    const okCount = settled.filter(s => s.status === 'fulfilled').length;
+    const errCount = settled.filter(s => s.status === 'rejected').length;
+    expect(okCount).toBe(1);
+    expect(errCount).toBe(1);
+    expect(db.resolveMovedTo({ family: 'claude', id: 'host2a' }).id).toBe('vmold2a');
+    expect(bindings.get('claude:vmold2a')).toEqual({ place: 'vm', via: 'direct' });
+
+    // 2a-2：inspectDir 等待期间原账号开始运行 → 写网络绑定前重查即拒绝，不改绑定也不写库
+    const hostDirD = path.join(root, 'claude', 'host', 'host2d');
+    const vmOldDirD = path.join(root, 'claude', 'vm', 'vmold2d');
+    fs.mkdirSync(hostDirD, { recursive: true });
+    fs.mkdirSync(vmOldDirD, { recursive: true });
+    db.write([
+      { op: 'add', family: 'claude', place: 'host', account: { id: 'host2d', dir: hostDirD, label: 'H2D', createdAt: 7, identityHash: sha('r3-2d') } },
+      { op: 'add', family: 'claude', place: 'vm', account: { id: 'vmold2d', dir: vmOldDirD, label: 'VO2D', createdAt: 8, identityHash: sha('r3-2d') } },
+      { op: 'remove', key: { family: 'claude', id: 'vmold2d' }, at: 30 },
+    ]);
+    let releaseInspectD!: () => void;
+    inspectEntered = 0;
+    inspectGate = { promise: new Promise<void>(r => { releaseInspectD = r; }), release: () => releaseInspectD() };
+    const pD = facade.setRoute('host2d', { place: 'vm', via: 'direct' }, 'claude');
+    await waitFor(() => inspectEntered === 1);
+    runningMap.set('host2d', 1);
+    inspectGate.release();
+    inspectGate = null;
+    await expect(pD).rejects.toThrow(/无法换位置|正在执行/);
+    runningMap.delete('host2d');
+    expect(bindings.has('claude:vmold2d')).toBe(false);
+    expect(db.snapshot(true).accounts.find(a => a.id === 'host2d')?.removedAt).toBeNull();
+
+    // 2b：setRoute 恢复旧登录在 setNetworkBinding 等待期间原账号开始运行 → 写库前重查拒绝，不写库且撤回网络绑定
+    const hostDirB = path.join(root, 'claude', 'host', 'host2b');
+    const vmOldDirB = path.join(root, 'claude', 'vm', 'vmold2b');
+    fs.mkdirSync(hostDirB, { recursive: true });
+    fs.mkdirSync(vmOldDirB, { recursive: true });
+    db.write([
+      { op: 'add', family: 'claude', place: 'host', account: { id: 'host2b', dir: hostDirB, label: 'H2B', createdAt: 3, identityHash: sha('r3-2b') } },
+      { op: 'add', family: 'claude', place: 'vm', account: { id: 'vmold2b', dir: vmOldDirB, label: 'VO2B', createdAt: 4, identityHash: sha('r3-2b') } },
+      { op: 'remove', key: { family: 'claude', id: 'vmold2b' }, at: 20 },
+    ]);
+
+    let releaseBindB!: () => void;
+    bindingEntered = 0;
+    bindingGate = { promise: new Promise<void>(r => { releaseBindB = r; }), release: () => releaseBindB() };
+    const pB = facade.setRoute('host2b', { place: 'vm', via: 'node', nodeId: 'n1' }, 'claude');
+    await waitFor(() => bindingEntered === 1);
+    expect(bindings.get('claude:vmold2b')).toEqual({ place: 'vm', via: 'node', nodeId: 'n1' });
+    runningMap.set('host2b', 1);
+    bindingGate.release();
+    bindingGate = null;
+
+    await expect(pB).rejects.toThrow(/无法换位置|正在执行/);
+    runningMap.delete('host2b');
+    expect(bindings.has('claude:vmold2b')).toBe(false);
+    const snap2b = db.snapshot(true);
+    expect(snap2b.accounts.find(a => a.id === 'host2b')?.removedAt).toBeNull();
+    expect(snap2b.accounts.find(a => a.id === 'vmold2b')?.removedAt).not.toBeNull();
+
+    // 2c：finalizeCommit 里 setNetworkBinding 等待期间待替换原账号开始运行 → 重查失败，不写库且撤回绑定
+    const hostDirC = path.join(root, 'claude', 'host', 'host2c');
+    fs.mkdirSync(hostDirC, { recursive: true });
+    db.write([
+      { op: 'add', family: 'claude', place: 'host', account: { id: 'host2c', dir: hostDirC, label: 'H2C', createdAt: 5, identityHash: sha('r3-2c') } },
+    ]);
+    const res2c = await facade.setRoute('host2c', { place: 'vm', via: 'node', nodeId: 'n2' }, 'claude');
+    expect(res2c.status).toBe('login-started');
+    if (res2c.status !== 'login-started') return;
+    const d2c = await waitFor(() => driver.logins[0]);
+
+    let releaseBindC!: () => void;
+    bindingEntered = 0;
+    bindingGate = { promise: new Promise<void>(r => { releaseBindC = r; }), release: () => releaseBindC() };
+    d2c.resolve({
+      dir: d2c.ctx.dir,
+      identityHash: sha('r3-2c'),
+      commitAccount: makeCommitAccount(db, 'claude'),
+    });
+    await waitFor(() => bindingEntered === 1);
+    expect(bindings.has(`claude:${d2c.ctx.accountId}`)).toBe(true);
+    runningMap.set('host2c', 1);
+    bindingGate.release();
+    bindingGate = null;
+
+    await waitFor(() => facade.getLogin(res2c.flow.flowId)?.status === 'failed');
+    runningMap.delete('host2c');
+    expect(bindings.has(`claude:${d2c.ctx.accountId}`)).toBe(false);
+    const snap2c = db.snapshot();
+    expect(snap2c.accounts.find(a => a.id === 'host2c')?.removedAt).toBeNull();
+    expect(snap2c.accounts.find(a => a.id === d2c.ctx.accountId)).toBeUndefined();
+  });
+
+  it('第 3 项：换位置流程 updateRoute 拒绝改回原账号所在位置（以数据库为准），仍允许同目标位置切换出口', async () => {
+    const root = createTempDir();
+    tempRoots.push(root);
+    const db = createFileDb(path.join(root, 'r3-item3.sqlite'));
+    openDbs.push(db);
+
+    const bindings = new Map<string, Route>();
+    const driver = createDeferredDriver();
+    let routeOk = false;
+
+    const facade = createAccountFacade({
+      ...createBaseFacadeDeps(db, {
+        routeResolver: createDefaultRouteResolver(db, bindings),
+        checkRoute: route =>
+          route.place === 'vm' && route.via === 'node' && !routeOk
+            ? { ok: false, reason: '节点暂不可用', code: 'node-down' }
+            : { ok: true },
+        setNetworkBinding: (ref, route) => { bindings.set(`${ref.type}:${ref.accountId}`, { ...route }); },
+        clearNetworkBinding: ref => { bindings.delete(`${ref.type}:${ref.accountId}`); },
+      }),
+      adapterDeps: createFullAdapterDeps(root, db, {
+        claude: { beginLogin: driver.beginLogin },
+      }),
+    });
+    activeFacades.push(facade);
+
+    const hostDir = path.join(root, 'claude', 'host', 'host3');
+    fs.mkdirSync(hostDir, { recursive: true });
+    db.write([
+      { op: 'add', family: 'claude', place: 'host', account: { id: 'host3', dir: hostDir, label: 'H3', createdAt: 1, identityHash: sha('r3-3') } },
+    ]);
+
+    const res = await facade.setRoute('host3', { place: 'vm', via: 'node', nodeId: 'bad-node' }, 'claude');
+    expect(res.status).toBe('login-started');
+    if (res.status !== 'login-started') return;
+    await waitFor(() => facade.getLogin(res.flow.flowId)?.status === 'node-down');
+
+    // 尝试改回原账号所在的 host：必须拒绝并提示取消换位置
+    await expect(facade.updateLoginRoute(res.flow.flowId, { place: 'host' })).rejects.toThrow(/取消换位置/);
+    expect(facade.getLogin(res.flow.flowId)?.status).toBe('node-down');
+    expect(driver.logins.length).toBe(0);
+
+    // 仍在目标位置 vm 改直连出口：允许并顺利完成换位置
+    routeOk = true;
+    await facade.updateLoginRoute(res.flow.flowId, { place: 'vm', via: 'direct' });
+    const d3 = await waitFor(() => driver.logins[0]);
+    d3.resolve({
+      dir: d3.ctx.dir,
+      identityHash: sha('r3-3'),
+      commitAccount: makeCommitAccount(db, 'claude'),
+    });
+    await waitFor(() => facade.getLogin(res.flow.flowId)?.status === 'done');
+    const done = facade.getLogin(res.flow.flowId)!;
+    expect(db.resolveMovedTo({ family: 'claude', id: 'host3' }).id).toBe(done.accountId);
+    expect(bindings.get(`claude:${done.accountId}`)).toEqual({ place: 'vm', via: 'direct' });
   });
 });

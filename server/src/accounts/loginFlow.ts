@@ -96,7 +96,7 @@ export interface LoginFlowManagerDeps {
   ) => DuplicateMatch | null;
   /** 替换重复账号或换位置提交前的占用检查；若在用必须抛出带原因的错误 */
   assertCanReplace?: (key: AccountKey, opts?: { excludeFlowId?: string }) => void;
-  /** 提交新账号（可选替换旧账号）；实现者在单事务中完成写库，可返回实际写入的账号 ID */
+  /** 提交新账号（可选在同一事务替换多个旧账号）；原账号排第一，可返回实际写入的账号 ID */
   commitOutcome: (params: {
     kind: AccountKind;
     accountId: string;
@@ -104,7 +104,7 @@ export interface LoginFlowManagerDeps {
     place: AccountPlace;
     label: string;
     outcome: AdapterLoginOutcome;
-    replaceFrom?: AccountKey;
+    replaces: AccountKey[];
   }) => string | void;
   onEvent?: (event: LoginFlowEvent) => void;
   machineId: string;
@@ -360,6 +360,16 @@ export class LoginFlowManager {
     if (flow.mode === 'relogin' && nextRoute.place !== flow.route.place) {
       throw fault('CONFLICT', '重登只能在同一位置切换网络出口，跨位置请使用换位置接口');
     }
+    if (flow.mode === 'relocate' && flow.targetAccountId) {
+      const originPlaceRaw = this.deps.db.placeOf({ family: flow.adapter.family, id: flow.targetAccountId });
+      if (originPlaceRaw === undefined) {
+        throw fault('CONFLICT', '原账号已不存在或已被移除，无法继续换位置');
+      }
+      const originPlace: AccountPlace = originPlaceRaw ?? 'host';
+      if (nextRoute.place === originPlace) {
+        throw fault('CONFLICT', '换位置不能改回原账号所在位置，如需留在原位置请直接取消换位置');
+      }
+    }
     const caps = flow.adapter.capabilities(this.deps.hostOnlyEngines);
     if (!caps.places.includes(nextRoute.place)) {
       throw fault('UNSUPPORTED', caps.vmUnavailableReason ?? `不支持切换到位置 ${nextRoute.place}`);
@@ -406,10 +416,21 @@ export class LoginFlowManager {
 
     const match = flow.duplicateMatch;
     const outcome = flow.pendingOutcome;
-    const replaceKey: AccountKey = { family: match.existingFamily, id: match.existingAccountId };
+    const dupKey: AccountKey = { family: match.existingFamily, id: match.existingAccountId };
+    // 换位置遇目标处重复账号时，原账号排第一、目标处重复账号排第二，同一事务全部迁到新账号
+    const replaces: AccountKey[] = [];
+    if (flow.mode === 'relocate' && flow.targetAccountId) {
+      const originKey: AccountKey = { family: flow.adapter.family, id: flow.targetAccountId };
+      replaces.push(originKey);
+      if (originKey.family !== dupKey.family || originKey.id !== dupKey.id) {
+        replaces.push(dupKey);
+      }
+    } else {
+      replaces.push(dupKey);
+    }
 
-    // 先做移除同款占用检查；在用时拒绝且保持 duplicate 状态，用户可稍后重试或放弃
-    this.deps.assertCanReplace?.(replaceKey, { excludeFlowId: flow.flowId });
+    // 先对所有待替换账号做移除同款占用检查（原账号排除本流程编号）；任一不通过则保持 duplicate 状态
+    this.assertCanReplaceAll(flow, replaces);
 
     if (flow.failPromise) {
       await flow.failPromise;
@@ -420,7 +441,7 @@ export class LoginFlowManager {
     }
 
     try {
-      await this.finalizeCommit(flow, outcome, replaceKey);
+      await this.finalizeCommit(flow, outcome, replaces);
       return this.toView(flow);
     } catch (err) {
       const msg = sanitizeLoginMessage(err, '替换已有账号失败');
@@ -710,20 +731,20 @@ export class LoginFlowManager {
         }
       }
 
-      const replaceFrom: AccountKey | undefined =
+      const replaces: AccountKey[] =
         flow.mode === 'relocate' && flow.targetAccountId
-          ? { family: flow.adapter.family, id: flow.targetAccountId }
-          : undefined;
+          ? [{ family: flow.adapter.family, id: flow.targetAccountId }]
+          : [];
 
-      if (replaceFrom) {
-        this.deps.assertCanReplace?.(replaceFrom, { excludeFlowId: flow.flowId });
+      if (replaces.length > 0) {
+        this.assertCanReplaceAll(flow, replaces);
       }
 
       if (this.isAttemptAborted(flow, token, abort)) {
         return;
       }
 
-      await this.finalizeCommit(flow, outcome, replaceFrom);
+      await this.finalizeCommit(flow, outcome, replaces);
     } catch (err) {
       if (this.isAttemptAborted(flow, token, abort)) return;
       const msg = err instanceof EngineFault
@@ -733,10 +754,21 @@ export class LoginFlowManager {
     }
   }
 
+  private assertCanReplaceAll(flow: InternalFlow, replaces: readonly AccountKey[]): void {
+    for (const key of replaces) {
+      const isOrigin =
+        flow.mode === 'relocate'
+        && flow.targetAccountId !== null
+        && key.family === flow.adapter.family
+        && key.id === flow.targetAccountId;
+      this.deps.assertCanReplace?.(key, isOrigin ? { excludeFlowId: flow.flowId } : undefined);
+    }
+  }
+
   private finalizeCommit(
     flow: InternalFlow,
     outcome: AdapterLoginOutcome,
-    replaceFrom?: AccountKey,
+    replaces: AccountKey[],
   ): Promise<void> {
     if (flow.commitPromise) return flow.commitPromise;
     if (flow.disposed || flow.failPromise !== null || isTerminal(flow.status)) {
@@ -774,7 +806,12 @@ export class LoginFlowManager {
           bindingWritten = true;
         }
 
-        // 2. 写入账号表（若是替换/换位置，在同一事务中完成旧行软移除/隐藏与属性迁移）
+        // 1.5 异步等待网络绑定之后、写库之前，再重查一次所有待替换账号（不通过时自动回滚绑定）
+        if (replaces.length > 0) {
+          this.assertCanReplaceAll(flow, replaces);
+        }
+
+        // 2. 写入账号表（若是替换/换位置，在同一事务中完成所有旧行软移除/隐藏与属性迁移）
         const returnedId = this.deps.commitOutcome({
           kind: flow.kind,
           accountId: requestedId,
@@ -782,7 +819,7 @@ export class LoginFlowManager {
           place: flow.route.place,
           label,
           outcome,
-          replaceFrom,
+          replaces,
         });
         const finalAccountId =
           typeof returnedId === 'string' && returnedId.trim() ? returnedId.trim() : requestedId;

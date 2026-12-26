@@ -79,8 +79,16 @@ export type AccountChange =
   | { op: 'remove'; key: AccountKey; at: number }
   /** 恢复已软移除的账号行，或解除隐藏的本机默认账号行（用于换位置复用目标处尚有效的旧登录目录）。 */
   | { op: 'restore'; key: AccountKey; place?: AccountPlace; label?: string; identityHash?: string | null }
-  /** 单事务将 from 软移除（或对支持隐藏的本机默认账号设为隐藏）并指向 to，同时迁移 active/delegates/displayGroup/maxRuns/disabled/shown。 */
-  | { op: 'replaceMoved'; from: AccountKey; to: AccountKey; at: number; hideIdentity?: string }
+  /** 单事务将 from 软移除（或对支持隐藏的本机默认账号设为隐藏）并指向 to，同时迁移默认、委派默认与（可选）属性。 */
+  | {
+    op: 'replaceMoved';
+    from: AccountKey;
+    to: AccountKey;
+    at: number;
+    hideIdentity?: string;
+    /** 为 true 时保留 to 既有属性（分组/并发上限/停用/显示名单），仅迁移 from 的默认与委派默认 */
+    preserveTargetAttributes?: boolean;
+  }
   /** 仅供外部目录清理成功后调用。 */
   | { op: 'purge'; key: AccountKey; generation: number }
   /** identityHash 仅在解除隐藏时登记；已可见的本机换号用 patch。 */
@@ -799,24 +807,40 @@ export class AccountDatabase {
           const next = this.one('SELECT moved_to FROM accounts WHERE family=? AND id=?', to.family, cursor);
           cursor = next?.moved_to ? String(next.moved_to) : null;
         }
-        // 迁移属性：display_group, max_runs, disabled
-        const targetDisplayGroup = fromRow.display_group ?? toRow.display_group ?? null;
-        const targetMaxRuns = fromRow.max_runs ?? toRow.max_runs ?? null;
-        const targetDisabled = Number(fromRow.disabled) ? 1 : 0;
-        this.run(
-          'UPDATE accounts SET display_group=?, max_runs=?, disabled=?, moved_to=NULL WHERE family=? AND id=?',
-          targetDisplayGroup,
-          targetMaxRuns,
-          targetDisabled,
-          to.family,
-          to.id,
-        );
-        if (fromRow.display_group) affected.group(from.family, String(fromRow.display_group));
-        // 迁移 active（本机 default 在 active 表中以缺省空记录表示）
+        // 先核对默认与委派默认状态：合并两个旧账号时，任一方是默认/委派默认则新账号不得停用
         const act = this.one('SELECT id FROM active WHERE family=?', from.family);
         const fromWasActive = act?.id === from.id || (!act && fromIsDefault);
+        const toWasActive = act?.id === to.id || (!act && to.id === 'default');
+        const dRows = this.all('SELECT name FROM delegates WHERE family=? AND id=?', from.family, from.id);
+        const toHasDelegates = Boolean(this.one('SELECT 1 FROM delegates WHERE family=? AND id=?', to.family, to.id));
+        const willBeDefault = fromWasActive || toWasActive || dRows.length > 0 || toHasDelegates;
+
+        if (change.preserveTargetAttributes) {
+          // 保留目标账号既有分组/并发上限/停用/显示名单，但若将承接默认或委派默认，强制解除停用
+          const nextDisabled = willBeDefault ? 0 : (Number(toRow.disabled) ? 1 : 0);
+          this.run(
+            'UPDATE accounts SET disabled=?, moved_to=NULL WHERE family=? AND id=?',
+            nextDisabled,
+            to.family,
+            to.id,
+          );
+        } else {
+          // 迁移属性：display_group, max_runs, disabled（若将承接默认/委派默认，不因停用导致整单失败或把默认账号停用）
+          const targetDisplayGroup = fromRow.display_group ?? toRow.display_group ?? null;
+          const targetMaxRuns = fromRow.max_runs ?? toRow.max_runs ?? null;
+          const targetDisabled = willBeDefault ? 0 : (Number(fromRow.disabled) ? 1 : 0);
+          this.run(
+            'UPDATE accounts SET display_group=?, max_runs=?, disabled=?, moved_to=NULL WHERE family=? AND id=?',
+            targetDisplayGroup,
+            targetMaxRuns,
+            targetDisabled,
+            to.family,
+            to.id,
+          );
+          if (fromRow.display_group) affected.group(from.family, String(fromRow.display_group));
+        }
+        // 迁移 active（本机 default 在 active 表中以缺省空记录表示）
         if (fromWasActive) {
-          check(!targetDisabled);
           if (to.id === 'default') {
             this.run('DELETE FROM active WHERE family=?', from.family);
           } else {
@@ -825,18 +849,18 @@ export class AccountDatabase {
           affected.active.add(from.family);
         }
         // 迁移 delegates
-        const dRows = this.all('SELECT name FROM delegates WHERE family=? AND id=?', from.family, from.id);
         if (dRows.length > 0) {
-          check(!targetDisabled);
           this.run('UPDATE delegates SET id=? WHERE family=? AND id=?', to.id, from.family, from.id);
           for (const d of dRows) affected.delegates.add(d.name as DelegateAccountGroup);
         }
-        // 迁移 panel (shown)
+        // 迁移 panel (shown)：保留目标属性时仅清理 from，不覆写 to 的显示状态
         const fromKeyStr = keyOf(from);
         const toKeyStr = keyOf(to);
         if (this.one('SELECT 1 FROM panel WHERE key=?', fromKeyStr)) {
           this.run('DELETE FROM panel WHERE key=?', fromKeyStr);
-          this.run('INSERT OR IGNORE INTO panel VALUES(?)', toKeyStr);
+          if (!change.preserveTargetAttributes) {
+            this.run('INSERT OR IGNORE INTO panel VALUES(?)', toKeyStr);
+          }
         }
         // 结束 from：本机默认账号设为隐藏并记 moved_to；其余账号软移除并记 moved_to（目录不动）
         if (fromRow.effective_tag) affected.tags.add(String(fromRow.effective_tag));

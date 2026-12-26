@@ -69,10 +69,8 @@ export interface AdapterLoginOutcome {
     place: AccountPlace;
     label: string;
     identityHash: string | null;
-    /** 若是替换另一处重复账号，门面会在同一事务里把旧行软移除/隐藏并迁属性 */
-    replaceFrom?: AccountKey;
-    /** 当 replaceFrom 为本机默认账号时传入的隐藏身份标识 */
-    hideIdentity?: string;
+    /** 需在同一事务中软移除/隐藏并迁到新账号的旧账号列表（无则空数组；换位置遇重复账号时原账号排第一） */
+    replaces: Array<{ key: AccountKey; hideIdentity?: string }>;
   }) => string | void;
 }
 
