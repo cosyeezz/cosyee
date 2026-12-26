@@ -80,7 +80,7 @@ describe('各后端默认不变、覆盖生效', () => {
     expect(got).toContain(NATIVE_SUBAGENT_TOOLS[0]);
   });
 
-  it('agy：子代理工具表按覆盖增减', () => {
+  it('agy：子代理工具表按覆盖放行，锁定工具不能被 deny 移除', () => {
     expect(agyAgentTools({
       kind: 'delegate',
       unattended: true,
@@ -93,9 +93,9 @@ describe('各后端默认不变、覆盖生效', () => {
       ephemeral: false,
       resources: emptyResources({
         tools: { unattended: true },
-        tuning: { deny: ['search_web'], allow: ['schedule'] },
+        tuning: { deny: ['search_web', 'run_command'], allow: ['schedule'] },
       }),
-    })).toEqual(['read_file', 'write_file', 'edit_file', 'run_command', 'schedule']);
+    })).toEqual(['read_file', 'write_file', 'edit_file', 'run_command', 'search_web', 'schedule']);
   });
 
   it('dsh：插件按覆盖增减（底线项不可放开）', () => {
@@ -103,6 +103,47 @@ describe('各后端默认不变、覆盖生效', () => {
     expect(out).toContain('tool-extra');
     expect(out).not.toContain('tool-todo');
     expect(out).toContain(DSH_DISABLED_PLUGINS[0]!);
+  });
+
+  it('codex：deny 忽略锁定工具对应的功能开关（shell_tool / view_image），设置页视图一致', () => {
+    const features = codexDisabledFeatures({ deny: ['shell_tool', 'view_image', 'custom_feat'], allow: ['goals', 'multi_agent'] });
+    expect(features).not.toContain('shell_tool');
+    expect(features).not.toContain('view_image');
+    expect(features).not.toContain('goals');
+    expect(features).toContain('multi_agent');
+    expect(features).toContain('custom_feat');
+    const view = delegateTuningView({ extraDenied: { codex: ['shell_tool', 'view_image', 'custom_feat'] }, allowed: { codex: ['goals'] } });
+    expect(view.backends.codex.effective).not.toContain('shell_tool');
+    expect(view.backends.codex.effective).not.toContain('view_image');
+    expect(view.backends.codex.effective).not.toContain('goals');
+    expect(view.backends.codex.effective).toContain('custom_feat');
+  });
+
+  it('codex：deny 传入原型继承属性名（constructor / toString / __proto__）不抛错，视图与驱动启动均正常', async () => {
+    const names = ['constructor', 'toString', '__proto__'] as const;
+    const t = sanitizeDelegateTuning({ extraDenied: { codex: [...names, 'shell_tool'] }, allowed: {} });
+    expect(() => codexDisabledFeatures({ deny: [...names, 'shell_tool'] })).not.toThrow();
+    const view = delegateTuningView(t);
+    expect(view.backends.codex.effective).not.toContain('shell_tool');
+    for (const n of names) {
+      expect(view.backends.codex.effective).toContain(n);
+    }
+    const { createFakeCodexDriver, makeSpec, resolveWithHost } = await import('./engine/adapters/policyMatrix.fixture.js');
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'cosyee-codex-proto-'));
+    const fake = createFakeCodexDriver(dir);
+    try {
+      const { resources } = await resolveWithHost(dir, 'codex', 'delegate', { delegateTuning: t });
+      const sess = await fake.driver.start(makeSpec(dir, 'delegate', { model: 'gpt-5.5', resources, unattended: true }), () => {});
+      await sess.close();
+      const args = fake.spawnArgs.at(-1) ?? [];
+      expect(args).not.toContain('features.shell_tool=false');
+      for (const n of names) {
+        expect(args).toContain(`features.${n}=false`);
+      }
+    } finally {
+      await fake.driver.dispose();
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
   });
 
   it('codebuddy：settings.json 补上追加的、去掉可放开的、守住底线项，保留用户自己的', () => {
