@@ -58,7 +58,7 @@ export const AGY_LOCKED_BLOCKED_TOOLS: readonly string[] = [
 ];
 
 export function agyDelegateEffectiveTools(tuning?: DelegateTuningPolicy): string[] {
-  const denied = new Set(tuning?.deny ?? []);
+  const denied = new Set((tuning?.deny ?? []).filter((id) => !isLockedTool(id, 'agy')));
   const added = (tuning?.allow ?? []).filter(
     (id) => AGY_KNOWN_TOOLS.has(id) && !isHostBlockedTool(id, 'agy') && toolCategoryFor(id) !== 'ask',
   );

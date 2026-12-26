@@ -80,7 +80,7 @@ describe('各后端默认不变、覆盖生效', () => {
     expect(got).toContain(NATIVE_SUBAGENT_TOOLS[0]);
   });
 
-  it('agy：子代理工具表按覆盖增减', () => {
+  it('agy：子代理工具表按覆盖放行，锁定工具不能被 deny 移除', () => {
     expect(agyAgentTools({
       kind: 'delegate',
       unattended: true,
@@ -93,9 +93,9 @@ describe('各后端默认不变、覆盖生效', () => {
       ephemeral: false,
       resources: emptyResources({
         tools: { unattended: true },
-        tuning: { deny: ['search_web'], allow: ['schedule'] },
+        tuning: { deny: ['search_web', 'run_command'], allow: ['schedule'] },
       }),
-    })).toEqual(['read_file', 'write_file', 'edit_file', 'run_command', 'schedule']);
+    })).toEqual(['read_file', 'write_file', 'edit_file', 'run_command', 'search_web', 'schedule']);
   });
 
   it('dsh：插件按覆盖增减（底线项不可放开）', () => {

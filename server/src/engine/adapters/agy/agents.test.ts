@@ -169,7 +169,7 @@ describe('Agy 自定义 Agent 白名单', () => {
       resources: {
         ...resources({ unattended: true }),
         tuning: {
-          deny: ['search_web'],
+          deny: ['search_web', 'run_command'],
           allow: [
             'schedule',
             'invoke_subagent', 'define_subagent', 'manage_subagents', 'swarm', 'run_workflow', 'send_message',
@@ -179,7 +179,9 @@ describe('Agy 自定义 Agent 白名单', () => {
       },
     });
     expect(tuned).toContain('schedule');
-    expect(tuned).not.toContain('search_web');
+    // 锁定工具不能被 tuning.deny 移除
+    expect(tuned).toContain('search_web');
+    expect(tuned).toContain('run_command');
     // 安全底线：原生子代理、宿主封禁、无人值守 ask/plan、未知工具绝不进入白名单
     for (const bad of ['invoke_subagent', 'define_subagent', 'manage_subagents', 'swarm', 'run_workflow', 'send_message', 'ask_question', 'enter_plan_mode', 'exit_plan_mode', 'unknown_tool']) {
       expect(tuned, `agy 底线 ${bad}`).not.toContain(bad);
