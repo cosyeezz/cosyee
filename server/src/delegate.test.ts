@@ -1348,6 +1348,29 @@ describe('DelegateJobs', () => {
     expect(s.finished[0]!.result).toContain('改完了');
   });
 
+  it('steer 后按 cancelled 收尾、文字只在返回值里：这段文字也保留在结果中', async () => {
+    const calls: BackendRunOptions[] = [];
+    const run = vi.fn(
+      (o: BackendRunOptions) =>
+        new Promise<BackendResult>((resolve) => {
+          calls.push(o);
+          o.onSession?.('sess-r');
+          if (calls.length === 1) {
+            o.signal.addEventListener('abort', () => resolve({ stopReason: 'cancelled', response: '返回值里的前半段', sessionId: 'sess-r', toolCalls: 0 }));
+          } else {
+            resolve({ stopReason: 'end_turn', response: '改完了', sessionId: 'sess-r', toolCalls: 1 });
+          }
+        }),
+    );
+    const s = setup({ run });
+    await s.bg();
+    await until(() => calls.length === 1);
+    await s.tool('delegate_send', { conversation_id: s.jobs.list()[0]!.conversationId, message: '换方向' }, 'toolu_2');
+    await until(() => s.finished.length === 1);
+    expect(s.finished[0]!.status).toBe('done');
+    expect(s.finished[0]!.result).toMatch(/返回值里的前半段\s+\(interrupted by a new message\)/);
+  });
+
   it('回答其实是额度 / 鉴权报错：按出错结束，不标完成', async () => {
     const run = vi.fn(async () => ({ stopReason: 'end_turn', response: "You've hit your usage limit. Resets at 3pm", sessionId: 'sess-q', toolCalls: 0 }));
     const s = setup({ run });
