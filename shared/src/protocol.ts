@@ -53,9 +53,20 @@ export function isDelegateEffort(v: unknown): v is DelegateEffort {
   return typeof v === 'string' && (DELEGATE_EFFORTS as readonly string[]).includes(v);
 }
 
-/** 能当主代理的类型，只在这里定义一次。顺序就是界面上的顺序 */
-export const MAIN_ENGINE_IDS = ['claude', 'agy', 'codex', 'pi', 'codebuddy', 'dsh', 'kirocli'] as const;
-export type MainEngineId = (typeof MAIN_ENGINE_IDS)[number];
+/** 键顺序是主会话界面顺序；委派和费用各自保留原顺序。acp 指共用 ACP 适配器的三家。 */
+export const MAIN_ENGINES = {
+  claude:    { label: 'Claude',           family: 'claude',    acp: false, tunable: true,  delegate: 1, usage: 1 },
+  agy:       { label: 'Antigravity',      family: 'agy',       acp: false, tunable: true,  delegate: 2, usage: 3 },
+  codex:     { label: 'Codex',            family: 'codex',     acp: false, tunable: true,  delegate: 3, usage: 2 },
+  pi:        { label: 'Pi',               family: 'pi',        acp: false, tunable: false, delegate: 6, usage: 6 },
+  codebuddy: { label: 'CodeBuddy',        family: 'codebuddy', acp: true,  tunable: true,  delegate: 4, usage: 4 },
+  dsh:       { label: 'DeepSeek Harness', family: 'dsh',       acp: true,  tunable: true,  delegate: 5, usage: 5 },
+  kirocli:   { label: 'Kiro CLI',         family: 'claude',    acp: true,  tunable: true,  delegate: 7, usage: 7 },
+} as const;
+export type MainEngineId = keyof typeof MAIN_ENGINES;
+export const MAIN_ENGINE_IDS: readonly MainEngineId[] = Object.keys(MAIN_ENGINES) as MainEngineId[];
+export const USAGE_ENGINE_IDS: readonly MainEngineId[] = [...MAIN_ENGINE_IDS].sort((a, b) => MAIN_ENGINES[a].usage - MAIN_ENGINES[b].usage);
+export const ENGINE_LABELS = Object.fromEntries(MAIN_ENGINE_IDS.map(id => [id, MAIN_ENGINES[id].label])) as Record<MainEngineId, string>;
 
 export function isMainEngineId(v: unknown): v is MainEngineId {
   return typeof v === 'string' && (MAIN_ENGINE_IDS as readonly string[]).includes(v);
@@ -424,36 +435,23 @@ export interface CliModelList {
 }
 
 /** 委派后端：claude = Claude CLI（无头 claude -p）；agy = Antigravity（agy acp）；codex = OpenAI Codex（codex app-server）；codebuddy = 腾讯 CodeBuddy Code（codebuddy --acp）；dsh = DeepSeek Harness（dsh --profile acp）；pi = Pi Agent（pi --mode rpc）；kirocli = Kiro CLI（kiro-cli acp，v3 引擎，登录态与 kiro.rs 里的 Kiro 账号共用） */
-export type DelegateBackendId = 'claude' | 'agy' | 'codex' | 'codebuddy' | 'dsh' | 'pi' | 'kirocli';
-export const DELEGATE_BACKEND_IDS: readonly DelegateBackendId[] = ['claude', 'agy', 'codex', 'codebuddy', 'dsh', 'pi', 'kirocli'];
+export type DelegateBackendId = MainEngineId;
+export const DELEGATE_BACKEND_IDS: readonly DelegateBackendId[] = [...MAIN_ENGINE_IDS].sort((a, b) => MAIN_ENGINES[a].delegate - MAIN_ENGINES[b].delegate);
+export const DELEGATE_LABELS = {
+  ...Object.fromEntries(DELEGATE_BACKEND_IDS.map(id => [id, ENGINE_LABELS[id]])), dsh: 'DeepSeek',
+} as Readonly<Record<DelegateBackendId, string>>;
 export function isDelegateBackendId(v: unknown): v is DelegateBackendId {
   return typeof v === 'string' && (DELEGATE_BACKEND_IDS as readonly string[]).includes(v);
 }
 
 /** 委派账号类型（group 唯一决定 backend） */
-export type DelegateAccountGroup = 'claude' | 'api' | 'kiro' | 'agy' | 'codex' | 'codebuddy' | 'dsh' | 'pi' | 'kirocli';
-export const DELEGATE_ACCOUNT_GROUPS: readonly DelegateAccountGroup[] = [
-  'claude',
-  'api',
-  'kiro',
-  'agy',
-  'codex',
-  'codebuddy',
-  'dsh',
-  'pi',
-  'kirocli',
-];
-export const DELEGATE_GROUP_BACKEND: Readonly<Record<DelegateAccountGroup, DelegateBackendId>> = {
-  claude: 'claude',
-  api: 'claude',
-  kiro: 'claude',
-  agy: 'agy',
-  codex: 'codex',
-  codebuddy: 'codebuddy',
-  dsh: 'dsh',
-  pi: 'pi',
-  kirocli: 'kirocli',
-};
+export type DelegateAccountGroup = DelegateBackendId | 'api' | 'kiro';
+export const DELEGATE_ACCOUNT_GROUPS: readonly DelegateAccountGroup[] = DELEGATE_BACKEND_IDS.flatMap<DelegateAccountGroup>(
+  id => id === 'claude' ? [id, 'api', 'kiro'] : [id],
+);
+export const DELEGATE_GROUP_BACKEND = Object.fromEntries(DELEGATE_ACCOUNT_GROUPS.map(group =>
+  [group, group === 'api' || group === 'kiro' ? 'claude' : group],
+)) as Readonly<Record<DelegateAccountGroup, DelegateBackendId>>;
 export function isDelegateAccountGroup(v: unknown): v is DelegateAccountGroup {
   return typeof v === 'string' && (DELEGATE_ACCOUNT_GROUPS as readonly string[]).includes(v);
 }
@@ -462,18 +460,16 @@ export function backendForGroup(group: DelegateAccountGroup): DelegateBackendId 
 }
 
 /** 账号停用的存储族：claude 族覆盖 Claude 订阅 / API / Kiro（同在 AccountManager 一个存储里） */
-export type AccountFamily = 'claude' | 'agy' | 'codex' | 'codebuddy' | 'dsh' | 'pi';
-export const ACCOUNT_FAMILIES: readonly AccountFamily[] = ['claude', 'agy', 'codex', 'codebuddy', 'dsh', 'pi'];
+export type AccountFamily = (typeof MAIN_ENGINES)[MainEngineId]['family'];
+export const ACCOUNT_FAMILIES: readonly AccountFamily[] = [...new Set(DELEGATE_BACKEND_IDS.map(id => MAIN_ENGINES[id].family))];
 export function isAccountFamily(v: unknown): v is AccountFamily {
   return typeof v === 'string' && (ACCOUNT_FAMILIES as readonly string[]).includes(v);
 }
 export function familyForGroup(group: DelegateAccountGroup): AccountFamily {
-  if (group === 'claude' || group === 'api' || group === 'kiro' || group === 'kirocli') return 'claude';
-  return group;
+  return isDelegateAccountGroup(group) ? MAIN_ENGINES[backendForGroup(group)].family : group;
 }
 export function familyForBackend(backendId: string): AccountFamily | null {
-  if (backendId === 'claude' || backendId === 'kirocli') return 'claude';
-  return isAccountFamily(backendId) ? backendId : null;
+  return isMainEngineId(backendId) ? MAIN_ENGINES[backendId].family : null;
 }
 
 /** GET /api/account-usage 返回：账号当前占用情况（移除确认提示用） */
@@ -2094,7 +2090,7 @@ export interface SubagentCost {
   /** meta 里的 agentType，如 general-purpose / web-fetch；压缩等内部任务可能没有 */
   agentType?: string;
   /** 来源后端：native = 原生 Claude 子代理；translate = 选中翻译；其余为委派后端 */
-  source?: 'native' | 'claude' | 'codex' | 'agy' | 'codebuddy' | 'dsh' | 'pi' | 'kirocli' | 'translate';
+  source?: 'native' | MainEngineId | 'translate';
   /** 有 usage 的请求数 */
   requests: number;
   /** 能定价的请求的花费 */

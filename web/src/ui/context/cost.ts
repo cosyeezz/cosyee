@@ -2,6 +2,7 @@
 // 子代理优先取服务端算好的 SubagentCost，运行中或尚未落盘的用 run.cache 实时补齐（按 toolUseId 去重）。
 // 纯函数，面板与测试共用。金额单位：美元。
 import {
+  DELEGATE_LABELS, USAGE_ENGINE_IDS, type MainEngineId,
   ZERO_COST, addCost, costTotal, findPrice, requestCost, uncachedCost,
   type AccountEntry, type CachePoint, type DelegateRunRoute, type CostParts, type PriceTable,
   type SubagentAccountOption, type SubagentConfig, type SubagentCost, type SubagentRun, type Turn, type UsageBilling,
@@ -9,7 +10,7 @@ import {
 
 import type { BrandKind } from '../icons/BrandIcon';
 
-export type CostSource = 'main' | 'native' | 'claude' | 'codex' | 'agy' | 'codebuddy' | 'dsh' | 'pi' | 'kirocli' | 'translate';
+export type CostSource = 'main' | 'native' | MainEngineId | 'translate';
 export type SubagentCostSource = Exclude<CostSource, 'main'>;
 /** 子代理运行（SubagentRun）的来源：不含选中翻译（翻译只来自服务端汇总，没有对应的运行） */
 export type RunCostSource = Exclude<SubagentCostSource, 'translate'>;
@@ -147,12 +148,13 @@ const usageOf = (p: CachePoint, fallbackModel?: string) => ({
 
 const emptyTurn = (turn: number): TurnCost => ({ turn, main: ZERO_COST, sub: ZERO_COST, requests: 0, subRuns: 0 });
 
-const emptyBySource = (): Record<CostSource, number> => ({ main: 0, native: 0, claude: 0, codex: 0, agy: 0, codebuddy: 0, dsh: 0, pi: 0, kirocli: 0, translate: 0 });
-
-const emptyBySourceParts = (): Record<CostSource, CostParts> => ({
-  main: ZERO_COST, native: ZERO_COST, claude: ZERO_COST, codex: ZERO_COST, agy: ZERO_COST,
-  codebuddy: ZERO_COST, dsh: ZERO_COST, pi: ZERO_COST, kirocli: ZERO_COST, translate: ZERO_COST,
-});
+const SUB_SOURCES = ['native', ...USAGE_ENGINE_IDS, 'translate'] as const;
+const SOURCE_KEYS = ['main', ...SUB_SOURCES] as const;
+const sourceDefaults = <T>(value: T) => Object.fromEntries(SOURCE_KEYS.map(key => [key, value])) as Record<CostSource, T>;
+const zeroAmounts = sourceDefaults(0);
+const zeroParts = sourceDefaults(ZERO_COST);
+const emptyBySource = () => ({ ...zeroAmounts });
+const emptyBySourceParts = () => ({ ...zeroParts });
 
 /** 按 credits 计量的点（Kiro CLI）：没有 token，不按价格表定价 */
 const creditsOf = (p: CachePoint): number => (typeof p.credits === 'number' && p.credits > 0 ? p.credits : 0);
@@ -469,7 +471,7 @@ export function sessionCost(inp: CostInput): SessionCost {
         hasNonSubBilling = true;
       }
     }
-    for (const src of ['native', 'claude', 'codex', 'agy', 'codebuddy', 'dsh', 'pi', 'kirocli', 'translate'] as const) {
+    for (const src of SUB_SOURCES) {
       if (bySource[src] <= 0) continue;
       const flag = subBillBySource[src];
       if (flag?.sub) {
@@ -532,16 +534,14 @@ export const COST_KINDS: { key: keyof CostParts; label: string; hint: string }[]
   { key: 'input', label: '未缓存输入', hint: '没命中也没写入缓存的输入' },
 ];
 
+const SOURCE_COLORS: Record<MainEngineId, string> = {
+  claude: 'sys-prompt', codex: 'skills', agy: 'agents', codebuddy: 'mcp-tools', dsh: 'dsh', pi: 'mcp-instr', kirocli: 'kirocli',
+};
+
 /** 花费的来源（分段条与图例共用；颜色复用 ContextPanel.css 变量） */
 export const COST_SOURCES: { key: CostSource; label: string; color: string }[] = [
   { key: 'main', label: '主线程', color: 'var(--cz-ctx-messages)' },
   { key: 'native', label: '子代理', color: 'var(--cz-ctx-sys-tools)' },
-  { key: 'claude', label: 'Claude', color: 'var(--cz-ctx-sys-prompt)' },
-  { key: 'codex', label: 'Codex', color: 'var(--cz-ctx-skills)' },
-  { key: 'agy', label: 'Antigravity', color: 'var(--cz-ctx-agents)' },
-  { key: 'codebuddy', label: 'CodeBuddy', color: 'var(--cz-ctx-mcp-tools)' },
-  { key: 'dsh', label: 'DeepSeek', color: 'var(--cz-ctx-dsh)' },
-  { key: 'pi', label: 'Pi', color: 'var(--cz-ctx-mcp-instr)' },
-  { key: 'kirocli', label: 'Kiro CLI', color: 'var(--cz-ctx-kirocli)' },
+  ...USAGE_ENGINE_IDS.map(key => ({ key, label: DELEGATE_LABELS[key], color: 'var(--cz-ctx-' + SOURCE_COLORS[key] + ')' })),
   { key: 'translate', label: '翻译', color: 'var(--cz-ctx-translate)' },
 ];

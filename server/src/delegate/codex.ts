@@ -8,7 +8,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { promisify } from 'node:util';
 import { cachedBinLookup, isFile, spawnSpec } from '../cli/process.js';
-import { parseCodexVersion } from './codexProtocol.js';
+import { parseCodexVersion } from '../engine/adapters/codex/protocol.js';
 
 /** 未登录 Codex 时给用户 / 模型看的提示 */
 export const CODEX_NOT_LOGGED_IN = 'Codex 尚未登录：请先在设置里登录 Codex 账号，再重试。';

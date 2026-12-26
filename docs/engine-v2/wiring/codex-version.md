@@ -23,7 +23,7 @@
 
 | 路径 | 入口 |
 |---|---|
-| 判定与文案 | `server/src/delegate/codexProtocol.ts`：`codexHandshakeVersion`、`CODEX_VERSION_UNKNOWN`、`codexVersionTooOldMessage` |
+| 判定与文案 | `server/src/engine/adapters/codex/protocol.ts`：`codexHandshakeVersion`、`CODEX_VERSION_UNKNOWN`、`codexVersionTooOldMessage` |
 | 新引擎 | `server/src/engine/adapters/codex/pool.ts`：`nativeSubagentConfig`、`CodexPool.open` |
 | 旧委派池与旧主会话 | `server/src/delegate/codexAppServer.ts`：`codexNativeSubagentArgs`、`CodexProc`。`server/src/engine/codex/index.ts` 只传 `version` |
 
