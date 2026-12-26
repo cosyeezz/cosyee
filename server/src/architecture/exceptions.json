@@ -969,10 +969,6 @@
   ],
   "R6": [
     {
-      "file": "server/src/accounts/route.ts",
-      "reason": "未接入骨架接口定义，随对应实现模块落地后清除"
-    },
-    {
       "file": "server/src/egress/entry/entry.ts",
       "reason": "未接入的虚拟机出站入口骨架，随出站代理接入或清理后清除"
     },
@@ -1042,10 +1038,6 @@
     },
     {
       "file": "server/src/session/types.ts",
-      "reason": "未接入骨架接口定义，随对应实现模块落地后清除"
-    },
-    {
-      "file": "server/src/vm/lifecycle.ts",
       "reason": "未接入骨架接口定义，随对应实现模块落地后清除"
     },
     {

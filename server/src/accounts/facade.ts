@@ -1,0 +1,448 @@
+import type {
+  AccountFamily,
+  AccountKey,
+  AccountPurgeRequest,
+  AccountRef,
+  AccountTestResult,
+  AccountUsage,
+  CliModel,
+  DelegateAccountGroup,
+} from '@cosyee/shared';
+import { EngineFault, fault } from '../engine/contract.js';
+import type { VmLifecycle } from '../vm/lifecycle.js';
+import { createDefaultAdapters, type DefaultAdaptersDeps } from './adapters/index.js';
+import type { AccountDatabase, AccountRecord, DisplayGroup } from './database.js';
+import { ROUTE_HOST_ONLY_ENGINES, type AccountPlace, type Route, type RouteResolver } from './route.js';
+import {
+  ACCOUNT_KINDS,
+  ACCOUNT_KIND_ENGINE,
+  familyOfKind,
+  type AccountAdapter,
+  type AccountCapabilities,
+  type AccountKind,
+  type AccountRemovalCheck,
+  type LoginFlowEvent,
+  type LoginFlowView,
+  type ManagedAccountView,
+  type RawQuotaResult,
+  type RouteChangeResult,
+  type StartLoginInput,
+} from './types.js';
+
+export type NetworkRouteCheckResult =
+  | { ok: true }
+  | { ok: false; reason: string; code?: 'node-down' | 'unset' | 'config-broken' };
+
+export interface AccountFacadeDeps {
+  db: AccountDatabase;
+  adapters?: Partial<Record<AccountKind, AccountAdapter>>;
+  adapterDeps?: DefaultAdaptersDeps;
+  /** 7b 的唯一位置解析入口；未传时仅从数据库 place 推导 */
+  routeResolver?: RouteResolver;
+  /** 虚拟机生命周期（用于登录、换位置时检查目标目录） */
+  vmLifecycle?: VmLifecycle;
+  /** 只能本机运行的引擎名单，默认取 7b 的 ROUTE_HOST_ONLY_ENGINES */
+  hostOnlyEngines?: ReadonlySet<string>;
+  /** 检查账号当前占用情况（用于移除前检查、重复替换与换位置前检查） */
+  checkUsage?: (key: AccountKey, record: AccountRecord) => AccountUsage;
+  /** 彻底清理账号目录（通常对接 AccountService.purge） */
+  purgeAccount?: (req: AccountPurgeRequest) => Promise<void>;
+  /** 校验虚拟机出口是否就绪（节点在线与否）；未传时默认仅拦截 via === 'unset' */
+  checkRoute?: (route: Route, signal: AbortSignal) => Promise<NetworkRouteCheckResult> | NetworkRouteCheckResult;
+  /** 持久化账号在虚拟机里的出口绑定（direct / node） */
+  setNetworkBinding?: (ref: AccountRef, route: Route) => Promise<void> | void;
+  /** 推送给所有客户端的登录流程变化（已脱敏，不含 url/授权码/密钥/邮箱） */
+  onLoginEvent?: (event: LoginFlowEvent) => void;
+  /** 本机标识，用于构造 AccountRef，默认 'local' */
+  machineId?: string;
+  /** 登录超时毫秒数，默认 10 分钟 */
+  loginTimeoutMs?: number;
+  /** 日志回调（禁止写入邮箱、授权码、密钥、登录地址） */
+  log?: (message: string) => void;
+}
+
+export interface AccountFacade {
+  /** 查询某类型或全部类型的账号能力 */
+  capabilities(): Record<AccountKind, AccountCapabilities>;
+  capabilities(kind: AccountKind): AccountCapabilities;
+  /** 列出未移除的账号，可按类型过滤 */
+  list(kind?: AccountKind): ManagedAccountView[];
+  /** 按账号 ID（或 family + id）查询单个未移除账号 */
+  get(accountId: string, kind?: AccountKind): ManagedAccountView | null;
+  /** 停用或启用账号 */
+  setDisabled(accountId: string, disabled: boolean, kind?: AccountKind): ManagedAccountView;
+  /** 移除前占用检查（返回是否可移除及占用详情） */
+  previewRemove(accountId: string, kind?: AccountKind): AccountRemovalCheck;
+  /** 软移除账号（先做占用检查，在用时拒绝） */
+  remove(accountId: string, kind?: AccountKind): void;
+  /** 彻底清理已移除账号的目录 */
+  purge(req: AccountPurgeRequest): Promise<void>;
+  /** 连通性测试 */
+  test(accountId: string, opts?: { kind?: AccountKind; signal?: AbortSignal }): Promise<AccountTestResult>;
+  /** 留给 8c 的原始额度入口，不定义颜色和窗口分类 */
+  fetchRawQuota(accountId: string, opts?: { kind?: AccountKind; refresh?: boolean; signal?: AbortSignal }): Promise<RawQuotaResult>;
+  /** 列出模型 */
+  models(accountId: string, opts?: { kind?: AccountKind; fresh?: boolean }): Promise<CliModel[]>;
+  /** 修改标签 */
+  setLabel(accountId: string, label: string, kind?: AccountKind): ManagedAccountView;
+  /** 管理显示分组 */
+  displayGroups(): DisplayGroup[];
+  setDisplayGroup(accountId: string, displayGroup: string | null, kind?: AccountKind): ManagedAccountView;
+  /** 切换默认账号 */
+  setActive(kind: AccountKind, accountId: string | null): void;
+  /** 切换委派组默认账号 */
+  setDelegateDefault(group: DelegateAccountGroup, accountId: string | null): void;
+  /** 执行适配器声明的类型特有动作（拒绝未声明的动作名） */
+  runAction(accountId: string, action: string, opts?: { kind?: AccountKind; payload?: unknown }): Promise<unknown>;
+  /** 登录流程管理（提交 3 实现） */
+  startLogin(input: StartLoginInput): LoginFlowView;
+  listLogins(): LoginFlowView[];
+  getLogin(flowId: string): LoginFlowView | null;
+  submitLoginCode(flowId: string, code: string): Promise<LoginFlowView>;
+  submitLoginAnswer(flowId: string, value: unknown): Promise<LoginFlowView>;
+  confirmInstallVm(flowId: string): Promise<LoginFlowView>;
+  retryLogin(flowId: string): Promise<LoginFlowView>;
+  updateLoginRoute(flowId: string, route: Route): Promise<LoginFlowView>;
+  resolveDuplicate(flowId: string, choice: 'use-new' | 'discard'): Promise<LoginFlowView>;
+  cancelLogin(flowId: string, reason?: string): Promise<LoginFlowView>;
+  /** 换位置与改出口（提交 4 实现） */
+  setRoute(accountId: string, targetRoute: Route, kind?: AccountKind): Promise<RouteChangeResult>;
+  /** 停止门面并清理所有进行中的登录流程 */
+  dispose(): Promise<void>;
+}
+
+const DEFAULT_MACHINE = 'local';
+
+function emptyUsage(isDefault: boolean, delegateDefault: DelegateAccountGroup[]): AccountUsage {
+  return {
+    running: 0,
+    boundSessions: 0,
+    isDefault,
+    delegateDefault,
+  };
+}
+
+function defaultLoggedIn(row: AccountRecord): boolean {
+  if (row.api?.kind === 'api') return true;
+  return row.observation?.login.status === 'loggedIn';
+}
+
+export function createAccountFacade(deps: AccountFacadeDeps): AccountFacade {
+  const hostOnly = deps.hostOnlyEngines ?? ROUTE_HOST_ONLY_ENGINES;
+  const machineId = deps.machineId ?? DEFAULT_MACHINE;
+  const baseAdapters = createDefaultAdapters(deps.adapterDeps);
+  const adapters: Record<AccountKind, AccountAdapter> = {
+    ...baseAdapters,
+    ...(deps.adapters ?? {}),
+  };
+
+  function adapterOfKind(kind: AccountKind): AccountAdapter {
+    const adapter = adapters[kind];
+    if (!adapter) {
+      throw fault('UNSUPPORTED', `不支持的账号类型: ${String(kind)}`);
+    }
+    return adapter;
+  }
+
+  function resolveKind(row: AccountRecord): AccountKind {
+    for (const kind of ACCOUNT_KINDS) {
+      if (adapters[kind].ownsRecord(row)) return kind;
+    }
+    throw fault('INTERNAL', `无法识别账号类型: ${row.family}/${row.id}`);
+  }
+
+  function findActiveRecord(accountId: string, kind?: AccountKind): { row: AccountRecord; kind: AccountKind } {
+    const snap = deps.db.snapshot();
+    if (kind) {
+      const family = familyOfKind(kind);
+      const row = snap.accounts.find(a => a.removedAt === null && a.family === family && a.id === accountId);
+      if (!row || !adapterOfKind(kind).ownsRecord(row)) {
+        throw fault('ACCOUNT_NOT_FOUND', `账号不存在: ${accountId}`);
+      }
+      return { row, kind };
+    }
+    const matches = snap.accounts.filter(a => a.removedAt === null && a.id === accountId);
+    if (matches.length === 0) {
+      throw fault('ACCOUNT_NOT_FOUND', `账号不存在: ${accountId}`);
+    }
+    if (matches.length > 1) {
+      throw fault('CONFLICT', `存在多个同名账号 ${accountId}，请指定账号类型`);
+    }
+    const row = matches[0]!;
+    return { row, kind: resolveKind(row) };
+  }
+
+  function accountRefOf(kind: AccountKind, accountId: string): AccountRef {
+    return {
+      machine: machineId,
+      type: ACCOUNT_KIND_ENGINE[kind] as AccountRef['type'],
+      accountId,
+    };
+  }
+
+  function resolveRouteForRow(row: AccountRecord, kind: AccountKind): { route: Route | null; problem: string | null } {
+    if (deps.routeResolver) {
+      try {
+        return { route: deps.routeResolver.routeOf(accountRefOf(kind, row.id)), problem: null };
+      } catch (err) {
+        const message = err instanceof EngineFault ? err.message : '无法解析运行位置';
+        return { route: null, problem: message };
+      }
+    }
+    if (row.place === 'host') return { route: { place: 'host' }, problem: null };
+    if (row.place === 'vm') return { route: { place: 'vm', via: 'unset' }, problem: null };
+    return { route: null, problem: '账号尚未设置运行位置' };
+  }
+
+  function delegateGroupsOf(snap: ReturnType<AccountDatabase['snapshot']>, row: AccountRecord): DelegateAccountGroup[] {
+    const groups: DelegateAccountGroup[] = [];
+    for (const [group, id] of Object.entries(snap.delegateDefaults ?? {})) {
+      if (id === row.id) {
+        groups.push(group as DelegateAccountGroup);
+      }
+    }
+    return groups;
+  }
+
+  function toView(snap: ReturnType<AccountDatabase['snapshot']>, row: AccountRecord, kind: AccountKind): ManagedAccountView {
+    const adapter = adapterOfKind(kind);
+    const caps = adapter.capabilities(hostOnly);
+    const { route, problem } = resolveRouteForRow(row, kind);
+    const delegateDefaults = delegateGroupsOf(snap, row);
+    const isDefault = snap.active[row.family] === row.id;
+    return {
+      id: row.id,
+      family: row.family,
+      kind,
+      label: row.label,
+      place: row.place ?? null,
+      route,
+      routeProblem: problem,
+      disabled: row.disabled,
+      loggedIn: defaultLoggedIn(row),
+      isDefault,
+      delegateDefaults,
+      displayGroup: row.displayGroup ?? null,
+      maxRuns: row.maxRuns ?? null,
+      shown: row.shown,
+      movedTo: null,
+      capabilities: caps,
+    };
+  }
+
+  function computeUsage(row: AccountRecord): AccountUsage {
+    if (deps.checkUsage) {
+      return deps.checkUsage({ family: row.family, id: row.id }, row);
+    }
+    const snap = deps.db.snapshot();
+    return emptyUsage(snap.active[row.family] === row.id, delegateGroupsOf(snap, row));
+  }
+
+  function checkRemoval(row: AccountRecord): AccountRemovalCheck {
+    const usage = computeUsage(row);
+    const reasons: string[] = [];
+    if (usage.running > 0) {
+      reasons.push(`有 ${usage.running} 个正在执行的会话或任务`);
+    }
+    if (usage.boundSessions > 0) {
+      reasons.push(`有 ${usage.boundSessions} 个会话绑定了该账号`);
+    }
+    return {
+      canRemove: reasons.length === 0,
+      reasons,
+      usage,
+    };
+  }
+
+  function capabilities(): Record<AccountKind, AccountCapabilities>;
+  function capabilities(kind: AccountKind): AccountCapabilities;
+  function capabilities(kind?: AccountKind): Record<AccountKind, AccountCapabilities> | AccountCapabilities {
+    if (kind !== undefined) {
+      return adapterOfKind(kind).capabilities(hostOnly);
+    }
+    const all = {} as Record<AccountKind, AccountCapabilities>;
+    for (const k of ACCOUNT_KINDS) {
+      all[k] = adapters[k].capabilities(hostOnly);
+    }
+    return all;
+  }
+
+  function list(kind?: AccountKind): ManagedAccountView[] {
+    const snap = deps.db.snapshot();
+    const out: ManagedAccountView[] = [];
+    for (const row of snap.accounts) {
+      if (row.removedAt !== null) continue;
+      if (kind !== undefined) {
+        if (adapterOfKind(kind).ownsRecord(row)) {
+          out.push(toView(snap, row, kind));
+        }
+      } else {
+        out.push(toView(snap, row, resolveKind(row)));
+      }
+    }
+    return out;
+  }
+
+  function get(accountId: string, kind?: AccountKind): ManagedAccountView | null {
+    try {
+      const { row, kind: resolvedKind } = findActiveRecord(accountId, kind);
+      return toView(deps.db.snapshot(), row, resolvedKind);
+    } catch (err) {
+      if (err instanceof EngineFault && err.code === 'ACCOUNT_NOT_FOUND') return null;
+      throw err;
+    }
+  }
+
+  function setDisabled(accountId: string, disabled: boolean, kind?: AccountKind): ManagedAccountView {
+    const { row, kind: resolvedKind } = findActiveRecord(accountId, kind);
+    deps.db.write([{ op: 'patch', key: { family: row.family, id: row.id }, patch: { disabled } }]);
+    const updated = findActiveRecord(accountId, resolvedKind);
+    return toView(deps.db.snapshot(), updated.row, resolvedKind);
+  }
+
+  function previewRemove(accountId: string, kind?: AccountKind): AccountRemovalCheck {
+    const { row } = findActiveRecord(accountId, kind);
+    return checkRemoval(row);
+  }
+
+  function remove(accountId: string, kind?: AccountKind): void {
+    const { row } = findActiveRecord(accountId, kind);
+    const check = checkRemoval(row);
+    if (!check.canRemove) {
+      throw fault('CONFLICT', `账号正在使用，无法移除：${check.reasons.join('；')}`);
+    }
+    deps.db.write([{ op: 'remove', key: { family: row.family, id: row.id }, at: Date.now() }]);
+  }
+
+  async function purge(req: AccountPurgeRequest): Promise<void> {
+    if (!deps.purgeAccount) {
+      throw fault('UNSUPPORTED', '彻底清理能力尚未装配');
+    }
+    return deps.purgeAccount(req);
+  }
+
+  async function test(accountId: string, opts?: { kind?: AccountKind; signal?: AbortSignal }): Promise<AccountTestResult> {
+    const { row, kind } = findActiveRecord(accountId, opts?.kind);
+    const adapter = adapterOfKind(kind);
+    if (!adapter.test) {
+      throw fault('UNSUPPORTED', `该账号类型暂不支持连通性测试`);
+    }
+    return adapter.test(row.id, opts?.signal ? { signal: opts.signal } : undefined);
+  }
+
+  async function fetchRawQuota(
+    accountId: string,
+    opts?: { kind?: AccountKind; refresh?: boolean; signal?: AbortSignal },
+  ): Promise<RawQuotaResult> {
+    const { row, kind } = findActiveRecord(accountId, opts?.kind);
+    const adapter = adapterOfKind(kind);
+    if (!adapter.fetchRawQuota) {
+      throw fault('UNSUPPORTED', `该账号类型不支持额度查询`);
+    }
+    return adapter.fetchRawQuota(row.id, { refresh: opts?.refresh, signal: opts?.signal });
+  }
+
+  async function models(accountId: string, opts?: { kind?: AccountKind; fresh?: boolean }): Promise<CliModel[]> {
+    const { row, kind } = findActiveRecord(accountId, opts?.kind);
+    const adapter = adapterOfKind(kind);
+    if (!adapter.models) {
+      throw fault('UNSUPPORTED', `该账号类型不支持模型列表查询`);
+    }
+    return adapter.models(row.id, opts?.fresh !== undefined ? { fresh: opts.fresh } : undefined);
+  }
+
+  function setLabel(accountId: string, label: string, kind?: AccountKind): ManagedAccountView {
+    const { row, kind: resolvedKind } = findActiveRecord(accountId, kind);
+    deps.db.write([{ op: 'patch', key: { family: row.family, id: row.id }, patch: { label } }]);
+    const updated = findActiveRecord(accountId, resolvedKind);
+    return toView(deps.db.snapshot(), updated.row, resolvedKind);
+  }
+
+  function displayGroups(): DisplayGroup[] {
+    return deps.db.snapshot().displayGroups;
+  }
+
+  function setDisplayGroup(accountId: string, displayGroup: string | null, kind?: AccountKind): ManagedAccountView {
+    const { row, kind: resolvedKind } = findActiveRecord(accountId, kind);
+    deps.db.write([{ op: 'patch', key: { family: row.family, id: row.id }, patch: { displayGroup } }]);
+    const updated = findActiveRecord(accountId, resolvedKind);
+    return toView(deps.db.snapshot(), updated.row, resolvedKind);
+  }
+
+  function setActive(kind: AccountKind, accountId: string | null): void {
+    const family: AccountFamily = familyOfKind(kind);
+    if (accountId !== null) {
+      findActiveRecord(accountId, kind);
+    }
+    deps.db.write([{ op: 'active', family, id: accountId }]);
+  }
+
+  function setDelegateDefault(group: DelegateAccountGroup, accountId: string | null): void {
+    deps.db.write([{ op: 'delegate', group, id: accountId }]);
+  }
+
+  async function runAction(
+    accountId: string,
+    action: string,
+    opts?: { kind?: AccountKind; payload?: unknown },
+  ): Promise<unknown> {
+    const { row, kind } = findActiveRecord(accountId, opts?.kind);
+    const adapter = adapterOfKind(kind);
+    const caps = adapter.capabilities(hostOnly);
+    const declared = caps.actions.some(spec => spec.name === action);
+    if (!declared || !adapter.runAction) {
+      throw fault('UNSUPPORTED', `账号类型 ${kind} 未声明动作 ${action}`);
+    }
+    return adapter.runAction(row.id, action, opts?.payload);
+  }
+
+  function notImplementedYet(name: string): never {
+    throw fault('UNSUPPORTED', `${name} 尚未接入`);
+  }
+
+  return {
+    capabilities,
+    list,
+    get,
+    setDisabled,
+    previewRemove,
+    remove,
+    purge,
+    test,
+    fetchRawQuota,
+    models,
+    setLabel,
+    displayGroups,
+    setDisplayGroup,
+    setActive,
+    setDelegateDefault,
+    runAction,
+    startLogin: () => notImplementedYet('startLogin'),
+    listLogins: () => [],
+    getLogin: () => null,
+    submitLoginCode: async () => notImplementedYet('submitLoginCode'),
+    submitLoginAnswer: async () => notImplementedYet('submitLoginAnswer'),
+    confirmInstallVm: async () => notImplementedYet('confirmInstallVm'),
+    retryLogin: async () => notImplementedYet('retryLogin'),
+    updateLoginRoute: async () => notImplementedYet('updateLoginRoute'),
+    resolveDuplicate: async () => notImplementedYet('resolveDuplicate'),
+    cancelLogin: async () => notImplementedYet('cancelLogin'),
+    setRoute: async () => notImplementedYet('setRoute'),
+    dispose: async () => {},
+  };
+}
+
+export type {
+  AccountAdapter,
+  AccountCapabilities,
+  AccountKind,
+  AccountRemovalCheck,
+  LoginFlowEvent,
+  LoginFlowView,
+  ManagedAccountView,
+  RawQuotaResult,
+  RouteChangeResult,
+  StartLoginInput,
+} from './types.js';
+export type { AccountPlace, Route, RouteResolver } from './route.js';
+export type { VmLifecycle } from '../vm/lifecycle.js';
