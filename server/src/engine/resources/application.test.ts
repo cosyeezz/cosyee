@@ -6,6 +6,7 @@ import path from 'node:path';
 import { PassThrough } from 'node:stream';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { fault, type DriverContext, type DriverEvent, type DriverSession, type DriverStart, type EngineAdapter, type ResourceRequest } from '../contract.js';
+import { testDriverStart, testSessionSpec } from '../testing/specFixture.js';
 import { agyAgentForSpec } from '../adapters/agy/agents.js';
 import { codeBuddyArgs } from '../adapters/codebuddy/protocol.js';
 import { CodexPool } from '../adapters/codex/pool.js';
@@ -235,8 +236,8 @@ describe('生产解析器传递 delegateTuning 与五家真实驱动生效', () 
       type: 'agy', kind: 'delegate', unattended: true, ephemeral: false, paths: undefined,
       policy: { tuning: { allow: ['schedule'], deny: ['run_command', 'search_web'] } },
     }));
-    const agyBase = agyAgentForSpec({ kind: 'delegate', unattended: true, ephemeral: false, resources: agyBaseRes.resources });
-    const agyTuned = agyAgentForSpec({ kind: 'delegate', unattended: true, ephemeral: false, resources: agyTunedRes.resources });
+    const agyBase = agyAgentForSpec({ spec: testSessionSpec('agy', 'delegate', { unattended: true, ephemeral: false }), resources: agyBaseRes.resources });
+    const agyTuned = agyAgentForSpec({ spec: testSessionSpec('agy', 'delegate', { unattended: true, ephemeral: false, tuning: agyTunedRes.resources.tuning }), resources: agyTunedRes.resources });
     expect(agyBase.tools).not.toContain('schedule');
     expect(agyTuned.tools).toContain('schedule');
     expect(agyTuned.tools).toContain('run_command');
@@ -294,14 +295,14 @@ describe('生产解析器传递 delegateTuning 与五家真实驱动生效', () 
       type: 'kirocli', kind: 'delegate', unattended: true, ephemeral: false, paths: undefined,
       policy: { tuning: { allow: ['update_session_information', 'invoke_sub_agent'], deny: ['web_fetch'] } },
     }));
-    const kiroBaseMeta = await kiroMeta({
+    const kiroBaseMeta = await kiroMeta(testDriverStart('kirocli', {
       sessionId: 's1', kind: 'delegate', cwd, systemPrompt: '', unattended: true, ephemeral: false,
       account: { accountId: 'a', home: accountDir, env: {} }, resources: kiroBaseRes.resources,
-    });
-    const kiroTunedMeta = await kiroMeta({
+    }));
+    const kiroTunedMeta = await kiroMeta(testDriverStart('kirocli', {
       sessionId: 's2', kind: 'delegate', cwd, systemPrompt: '', unattended: true, ephemeral: false,
       account: { accountId: 'a', home: accountDir, env: {} }, resources: kiroTunedRes.resources,
-    });
+    }));
     expect(kiroBaseMeta.kiro.customAgents[0]!.excludedTools).toContain('update_session_information');
     expect(kiroTunedMeta.kiro.customAgents[0]!.excludedTools).not.toContain('update_session_information');
     expect(kiroTunedMeta.kiro.customAgents[0]!.excludedTools).toContain('web_fetch');

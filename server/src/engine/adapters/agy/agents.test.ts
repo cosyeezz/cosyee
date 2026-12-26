@@ -2,8 +2,9 @@ import { lstat, mkdtemp, readFile, readdir, rm, stat, writeFile } from 'node:fs/
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { onTestFinished, describe, expect, it } from 'vitest';
-import type { McpServerSpec, ToolPolicy } from '@cosyee/shared';
+import type { McpServerSpec, SessionKind, ToolPolicy } from '@cosyee/shared';
 import type { DriverStart, ResolvedResources } from '../../contract.js';
+import { testSessionSpec } from '../../testing/specFixture.js';
 import {
   AGY_DELEGATE_TOOLS, AGY_INTERACTIVE_TOOLS, AGY_MCP_META_TOOLS, agyAgentFile, agyAgentForSpec,
   agyAgentForTools, agyAgentTools, agyMcpServers, agySummaryAgent, ensureAgentFile,
@@ -17,8 +18,17 @@ function resources(tools: ToolPolicy = {}, mcp: McpServerSpec[] = []): ResolvedR
   return { revision: '1', tools, skills: [], mcp, cosyeeTools: [] };
 }
 
-function spec(over: Partial<Pick<DriverStart, 'kind' | 'resources' | 'unattended'>> = {}) {
-  return { kind: 'chat' as const, unattended: false, resources: resources(), ...over };
+function spec(over: { kind?: SessionKind; resources?: ResolvedResources; unattended?: boolean; ephemeral?: boolean } = {}): Pick<DriverStart, 'spec' | 'resources'> {
+  const res = over.resources ?? resources();
+  return {
+    spec: testSessionSpec('agy', over.kind ?? 'chat', {
+      unattended: over.unattended ?? false,
+      ephemeral: over.ephemeral ?? false,
+      toolPolicy: res.tools,
+      tuning: res.tuning,
+    }),
+    resources: res,
+  };
 }
 
 async function tempHome() {
@@ -53,27 +63,27 @@ describe('Agy 自定义 Agent 白名单', () => {
   });
 
   it('ToolPolicy 顺序 only → unattended → locked → disable/disableCategories 映射进白名单', () => {
-    expect([...agyAgentTools({
+    expect([...agyAgentTools(spec({
       kind: 'chat', unattended: false, resources: resources({ only: ['read_file', 'search_web', 'ask_question'] }),
-    })].sort()).toEqual(['ask_question', 'read_file', 'search_web']);
-    expect(agyAgentTools({
+    }))].sort()).toEqual(['ask_question', 'read_file', 'search_web']);
+    expect(agyAgentTools(spec({
       kind: 'chat', unattended: false,
       resources: resources({ only: ['read_file', 'search_web', 'ask_question'], unattended: true }),
-    })).toEqual(['read_file', 'search_web']);
-    expect(agyAgentTools({
+    }))).toEqual(['read_file', 'search_web']);
+    expect(agyAgentTools(spec({
       kind: 'chat', unattended: false,
       resources: resources({ only: ['mcp__cosyee__Read'] }),
-    })).toEqual([]);
+    }))).toEqual([]);
     // F/E 原生工具都是锁定或固定内置：disable 与 disableCategories 不移除锁定工具。
-    expect([...agyAgentTools({
+    expect([...agyAgentTools(spec({
       kind: 'chat', unattended: false,
       resources: resources({ disable: ['read_file', 'ask_question'], disableCategories: ['edit', 'ask'] }),
-    })].sort()).toEqual(INTERACTIVE);
-    expect([...agyAgentTools({
+    }))].sort()).toEqual(INTERACTIVE);
+    expect([...agyAgentTools(spec({
       kind: 'chat', unattended: false,
       resources: resources({ only: ['read_file'], disable: ['read_file'] }),
-    })]).toEqual(['read_file']);
-    expect([...agyAgentTools({ kind: 'delegate', unattended: false, resources: resources() })].sort()).toEqual(DELEGATE);
+    }))]).toEqual(['read_file']);
+    expect([...agyAgentTools(spec({ kind: 'delegate', unattended: false, resources: resources() }))].sort()).toEqual(DELEGATE);
     expect(agySummaryAgent().tools).toEqual([]);
   });
 
@@ -162,7 +172,7 @@ describe('Agy 自定义 Agent 白名单', () => {
   });
 
   it('delegateTuning 影响 Agy 委派工具白名单，主会话/纯文本不受影响，安全底线不可放开', () => {
-    const tuned = agyAgentTools({
+    const tuned = agyAgentTools(spec({
       kind: 'delegate',
       unattended: true,
       ephemeral: false,
@@ -177,7 +187,7 @@ describe('Agy 自定义 Agent 白名单', () => {
           ],
         },
       },
-    });
+    }));
     expect(tuned).toContain('schedule');
     // 锁定工具不能被 tuning.deny 移除
     expect(tuned).toContain('search_web');
@@ -188,30 +198,30 @@ describe('Agy 自定义 Agent 白名单', () => {
     }
 
     // 主会话（chat）不受 tuning 影响
-    const chat = agyAgentTools({
+    const chat = agyAgentTools(spec({
       kind: 'chat',
       unattended: false,
       ephemeral: false,
       resources: { ...resources(), tuning: { deny: ['search_web'], allow: ['schedule'] } },
-    });
+    }));
     expect(chat).toContain('search_web');
 
     // 纯文本（ephemeral / only: []）不受 tuning 影响
-    const eph = agyAgentTools({
+    const eph = agyAgentTools(spec({
       kind: 'delegate',
       unattended: true,
       ephemeral: true,
       resources: { ...resources({ only: [], unattended: true }), tuning: { allow: ['read_file', 'schedule'] } },
-    });
+    }));
     expect(eph).toEqual([]);
 
     // 只读/受限白名单（only: ['read_file']）不能被 tuning.allow 突破
-    const onlyRead = agyAgentTools({
+    const onlyRead = agyAgentTools(spec({
       kind: 'delegate',
       unattended: true,
       ephemeral: false,
       resources: { ...resources({ only: ['read_file'], unattended: true }), tuning: { allow: ['write_file', 'schedule'] } },
-    });
+    }));
     expect(onlyRead).toEqual(['read_file']);
   });
 });

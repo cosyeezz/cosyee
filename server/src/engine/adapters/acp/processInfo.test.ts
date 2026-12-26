@@ -2,6 +2,7 @@ import { existsSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { expect, it, onTestFinished } from 'vitest';
 import type { DriverEvent, DriverProcess, DriverSession, DriverStart } from '../../contract.js';
+import { testDriverStart } from '../../testing/specFixture.js';
 import { FakeCli } from './fake.js';
 import type { Family } from './rpc.js';
 import type { Session } from './session.js';
@@ -68,7 +69,7 @@ async function assertNullWhenInvalid(type: Family) {
 
 async function delegateEnv(type: Family) {
   const { driver, spec, emit, envs } = await setup(type);
-  const session = await driver.start({ ...spec, kind: 'delegate', parent: { sessionId: 'parent', taskId: 'dlg_1' } }, emit);
+  const session = await driver.start(testDriverStart(type, { ...spec, spec: undefined, kind: 'delegate', parent: { sessionId: 'parent', taskId: 'dlg_1' } }), emit);
   await session.close();
   return envs.at(-1);
 }

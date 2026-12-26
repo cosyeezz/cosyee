@@ -4,7 +4,6 @@ import path from 'node:path';
 import { createInterface } from 'node:readline';
 import { ControlTracker } from '../../../claude/control.js';
 import { EngineFault, fault, type DriverAccount, type DriverContext, type DriverProcess, type DriverStart } from '../../contract.js';
-import { resolveDriverSpec } from '../../spec.js';
 import { resolveNodeBin } from '../../runtime/nodeBin.js';
 import { delegateLaunch } from './delegate.js';
 import { policy, promptText, type Json } from './resources.js';
@@ -130,7 +129,7 @@ export function watchProcess(ctx: DriverContext, proc: DriverProcess, onExit: ()
 
 export async function launch(ctx: DriverContext, spec: DriverStart, compact: boolean,
   onFrame: (msg: Json) => void, onExit: (cli: ClaudeCli) => void, onLost: (cli: ClaudeCli) => void) {
-  const sessionSpec = resolveDriverSpec('claude', spec);
+  const sessionSpec = spec.spec;
   const ephemeral = sessionSpec.persistence === 'ephemeral';
   const current = policy(spec);
   const args = ['-p', '--input-format', 'stream-json', '--output-format', 'stream-json', '--verbose',

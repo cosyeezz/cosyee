@@ -8,6 +8,7 @@ import { DecisionStore } from '../../claude/decisionStore.js';
 import { VaultCardStore } from '../../vault/cards.js';
 import { resolveSecretRequest } from '../../vault/mcp.js';
 import type { HostServices, ResourceRequest } from '../contract.js';
+import { testDriverStart } from '../testing/specFixture.js';
 import { inventory, policy, sdkRequest } from '../adapters/claude/resources.js';
 import { WORK_PROMPT } from '../../systemPrompt/assemble.js';
 import { createAppTools, type AppToolContext, type AppToolOptions } from './appTools.js';
@@ -295,8 +296,8 @@ async function sdk(f: ReturnType<typeof fixture>) {
   const host: HostServices = { callTool: f.callTool, api: f.api, call: vi.fn() };
   const { resources, systemPrompt } = await f.resources.resolve(r);
   const sessionId = c.init.sessionId;
-  const current = policy({ sessionId, cwd: r.cwd, kind: 'chat', ephemeral: false, unattended: false,
-    account: { accountId: 'a', home: dir, env: {} }, resources, systemPrompt });
+  const current = policy(testDriverStart('claude', { sessionId, cwd: r.cwd, kind: 'chat', ephemeral: false, unattended: false,
+    account: { accountId: 'a', home: dir, env: {} }, resources, systemPrompt }));
   const run = (name: string, args: Record<string, unknown>, toolUseId?: string, subagent?: boolean, signal?: AbortSignal) =>
     sdkRequest(host, { id: 'rpc', method: 'tools/call', params: { name, arguments: args } }, current,
       { sessionId, toolUseId, subagent }, signal ?? new AbortController().signal);

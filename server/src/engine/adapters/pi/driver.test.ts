@@ -7,6 +7,7 @@ import { createInterface } from 'node:readline';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { fault, type DriverEvent, type DriverProcess, type EngineDriver } from '../../contract.js';
+import { testDriverStart } from '../../testing/specFixture.js';
 import { cosyeeTools, FakeCli, turn } from '../acp/fake.js';
 import { createPiAdapter } from './index.js';
 import { createPiDriver } from './driver.js';
@@ -94,8 +95,7 @@ it('主会话普通停止允许 abort 迟于 500ms 应答，原进程仍可继�
 });
 
 it('委派关闭前 abort 在 500ms 内应答，不提前结束进程', async () => {
-  const spec = await f.spec();
-  spec.kind = 'delegate';
+  const spec = await f.spec({ kind: 'delegate' });
   const session = await driver.start(spec, emit);
   const child = children.at(-1)!;
   await session.prompt(turn('hold'));
@@ -285,7 +285,7 @@ it('压缩回合与 ephemeral 回合不取提醒，提醒留给下一个普通�
     return out;
   });
   const spec = await f.spec();
-  const eph = await driver.start({ ...spec, sessionId: 'ephemeral-session', ephemeral: true }, emit);
+  const eph = await driver.start(testDriverStart('pi', { ...spec, spec: undefined, sessionId: 'ephemeral-session', ephemeral: true }), emit);
   await eph.prompt(turn('ephemeral turn'));
   await ended();
   await eph.close();
@@ -615,10 +615,7 @@ it.each(['成功', '失败'])('启动进程前先请宿主补全模型能力，�
 
 it('停用的自带工具在启动参数里排除，默认启用清单按会话类型去掉它们', async () => {
   const launch = async (kind: 'chat' | 'delegate') => {
-    const spec = await f.spec();
-    spec.kind = kind;
-    spec.sessionId = kind;
-    spec.resources.tools = { disable: ['ls'] };
+    const spec = await f.spec({ kind, sessionId: kind, resources: { revision: '1', tools: { disable: ['ls'] }, skills: [], mcp: [], cosyeeTools: [] } });
     const s = await driver.start(spec, emit);
     const { args, env } = spawned.at(-1)!;
     await s.close();

@@ -1,6 +1,6 @@
 import { fault, type DriverAccount, type DriverContext, type DriverEvent, type DriverStart,
   type EngineDriver, type ResolvedResources } from '../../contract.js';
-import { buildSessionSpec, resolveDriverSpec } from '../../spec.js';
+import { buildSessionSpec } from '../../spec.js';
 import { execute, resolveCli, warn, watchProcess } from './cli.js';
 import { ClaudeSession, type ClaudeIdleOptions } from './session.js';
 
@@ -21,7 +21,7 @@ export function createClaudeDriver(ctx: DriverContext, idle?: ClaudeIdleOptions)
   let disposed = false;
   async function start(spec: DriverStart, emit: (event: DriverEvent) => void) {
     if (disposed) throw fault('ENGINE_UNAVAILABLE', 'Claude 驱动已释放');
-    const sessionSpec = resolveDriverSpec('claude', spec);
+    const sessionSpec = spec.spec;
     const key = sessionSpec.persistence === 'ephemeral' ? undefined : JSON.stringify([ctx.machine, spec.native?.id ?? spec.sessionId]);
     if (key && writers.has(key)) throw fault('CONFLICT', 'Claude 原生会话仍有写入者');
     let opened = false, reported = false;
@@ -82,8 +82,8 @@ export function createClaudeDriver(ctx: DriverContext, idle?: ClaudeIdleOptions)
       unattended: false,
       toolPolicy: resources.tools,
     });
-    const session = await start({ account, cwd, resources, systemPrompt: '', kind: 'oneshot',
-      sessionId, ephemeral: true, unattended: false, spec }, () => {});
+    const session = await start({ account, cwd, resources, systemPrompt: '',
+      sessionId, spec }, () => {});
     let result: T;
     try { result = await fn(session); }
     catch (error) {

@@ -4,7 +4,7 @@ import path from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { preferContextWindow, resolveContextWindow, type ContextWindowInput, type ContextWindowResult, type ContextWindowSource, type EngineBackgroundTask, type EngineContextUsage, type EngineModel, type EngineUsage } from '@cosyee/shared';
 import { fault, type DriverCompactOptions, type DriverContext, type DriverInventory, type DriverPatch, type DriverStart } from '../../contract.js';
-import { resolveDriverSpec, type SessionSpec } from '../../spec.js';
+import type { SessionSpec } from '../../spec.js';
 import { shorten } from '../../shared/toolOutput.js';
 import { resultHook } from '../codebuddy/hook.js';
 import { identityEnv } from '../codex/common/resources.js';
@@ -100,7 +100,7 @@ export class AcpSession extends Session {
 
   constructor(readonly type: Acp, ctx: DriverContext, cli: Cli, s: DriverStart, emit: Emit, dir: string) {
     super(ctx, cli, s, emit, dir, type);
-    this.sessionSpec = resolveDriverSpec(type, s);
+    this.sessionSpec = s.spec;
   }
 
   async boot(compact?: EngineContextUsage) {
@@ -181,7 +181,7 @@ export class AcpSession extends Session {
     await this.apply({ model: want, effort: this.effort });
     if (this.type === 'kirocli') {
       await this.set('contentCollection', 'disabled');
-      if (!s.ephemeral) await remember(s, this.sid);
+      if (this.sessionSpec.persistence !== 'ephemeral') await remember(s, this.sid);
     }
     this.compactBlocked = false;
     // load 产生的旧消息和旧用量不混入当前回合。cosyee/turn/* 由引擎宿主/假 CLI 模拟自发回合（后台任务后续轮）。

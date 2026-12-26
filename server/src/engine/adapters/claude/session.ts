@@ -2,7 +2,7 @@ import { appendHandoff, classifyBackgroundTask, HANDOFF_BLOCK, preferContextWind
   type EngineContextUsage, type EngineModel, type EngineReply, type EngineTurnEnd, type EngineUsage, type ReplyResult } from '@cosyee/shared';
 import { fault, notSent, toEngineError, type DriverCompactOptions, type DriverContext, type DriverEvent, type DriverMessage, type DriverPatch,
   type DriverSession, type DriverStart, type NativeSessionRef } from '../../contract.js';
-import { resolveDriverSpec, type SessionSpec } from '../../spec.js';
+import type { SessionSpec } from '../../spec.js';
 import { PLAN_APPROVED_NOTE } from '../../../claude/notices.js';
 import { sanitizeQuestions } from '../../../claude/promptStore.js';
 import type { Scheduler } from '../../../scheduler/index.js';
@@ -75,7 +75,7 @@ export class ClaudeSession implements DriverSession {
   constructor(private ctx: DriverContext, readonly spec: DriverStart, private emit: Emit,
     private readonly idleOptions: ClaudeIdleOptions = {}) {
     this.native = spec.native ?? null;
-    this.sessionSpec = resolveDriverSpec('claude', spec);
+    this.sessionSpec = spec.spec;
     this.current = policy(spec);
   }
 
@@ -284,7 +284,7 @@ export class ClaudeSession implements DriverSession {
       this.armIdle();
       throw error;
     }
-    if (!this.native && !this.spec.ephemeral) {
+    if (!this.native && this.spec.spec.persistence !== 'ephemeral') {
       this.native = { kind: 'claude', id: this.spec.sessionId };
       this.emit({ kind: 'native', data: this.native });
     }
@@ -462,7 +462,7 @@ export class ClaudeSession implements DriverSession {
   }
 
   async plan(on: boolean) {
-    if (this.spec.unattended) throw fault('UNSUPPORTED', '无人答复会话不能使用计划审批');
+    if (!this.spec.spec.policy.interactive) throw fault('UNSUPPORTED', '无人答复会话不能使用计划审批');
     this.modeRequests++;
     try {
       await this.cli.request('set_permission_mode', { mode: on ? 'plan' : 'bypassPermissions' });

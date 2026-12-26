@@ -1646,16 +1646,14 @@ export class Session implements EngineSession {
         check();
         startup.startingRecovery = purpose === 'recovery';
         const effectiveParent = launchParent({
-          kind: r.kind,
           sessionId: this.sessionId,
           parent: this.launchParent !== undefined ? this.launchParent : r.parent,
-          spec: request.spec,
+          spec: this.spec,
         });
         const startSpec = this.refreshSpec({ cwd, parent: effectiveParent });
         return this.engine.launch(r.account, () => driver.start({
           sessionId: this.sessionId, account, cwd, model: r.model || undefined, effort: r.effort,
-          kind: r.kind, parent: effectiveParent, resources, systemPrompt, native: r.native,
-          unattended: !startSpec.policy.interactive, ephemeral: startSpec.persistence === 'ephemeral',
+          parent: effectiveParent, resources, systemPrompt, native: r.native,
           spec: startSpec,
         }, emit));
       }, guard ? event => this.receiveRecovery(event) : event => {

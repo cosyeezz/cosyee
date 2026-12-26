@@ -6,6 +6,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { expect, it, onTestFinished, vi } from 'vitest';
 import type { DriverContext, DriverProcess, DriverStart } from '../contract.js';
+import { testDriverStart } from '../testing/specFixture.js';
 import { declaredReadOnly, PLAN_MCP_DENIED } from '../resources/planMcp.js';
 import { cosyeeTools, FakeCli } from './acp/fake.js';
 import { createClaudeDriver } from './claude/driver.js';
@@ -167,9 +168,9 @@ it('Claude：计划模式现查只读声明，命令行报告的模式优先，�
     cli: { command: 'fake' }, spawn: cli.spawn, log: vi.fn(), fetch: vi.fn(),
     host: { api: vi.fn(), call: vi.fn(), callTool: vi.fn(async () => ({ content: [] })) } });
   onTestFinished(async () => { await driver.dispose(); await fs.rm(root, { recursive: true, force: true }); });
-  const session = await driver.start({ cwd: root, sessionId: crypto.randomUUID(), kind: 'chat', ephemeral: false,
+  const session = await driver.start(testDriverStart('claude', { cwd: root, sessionId: crypto.randomUUID(), kind: 'chat', ephemeral: false,
     unattended: false, account: { accountId: 'one', home: root, env: {} }, systemPrompt: '',
-    resources: { revision: '1', tools: {}, mcp: [demo], skills: [], cosyeeTools: [] } }, () => {});
+    resources: { revision: '1', tools: {}, mcp: [demo], skills: [], cosyeeTools: [] } }), () => {});
   const inner = (session as unknown as { cli: { request(method: string, ...rest: unknown[]): Promise<Json> } }).cli;
   const request = inner.request.bind(inner);
   let status: () => Promise<Json> = async () => ({ mcpServers: [{ name: 'demo', tools: [
@@ -270,9 +271,9 @@ it('Claude：两个服务有同名工具时不串用只读声明，且伪造完�
     cli: { command: 'fake' }, spawn: cli.spawn, log: vi.fn(), fetch: vi.fn(),
     host: { api: vi.fn(), call: vi.fn(), callTool: vi.fn(async () => ({ content: [] })) } });
   onTestFinished(async () => { await driver.dispose(); await fs.rm(root, { recursive: true, force: true }); });
-  const session = await driver.start({ cwd: root, sessionId: crypto.randomUUID(), kind: 'chat', ephemeral: false,
+  const session = await driver.start(testDriverStart('claude', { cwd: root, sessionId: crypto.randomUUID(), kind: 'chat', ephemeral: false,
     unattended: false, account: { accountId: 'one', home: root, env: {} }, systemPrompt: '',
-    resources: { revision: '1', tools: {}, mcp: [demo, writer, evil], skills: [], cosyeeTools: [] } }, () => {});
+    resources: { revision: '1', tools: {}, mcp: [demo, writer, evil], skills: [], cosyeeTools: [] } }), () => {});
   const inner = (session as unknown as { cli: { request(method: string, ...rest: unknown[]): Promise<Json> } }).cli;
   const request = inner.request.bind(inner);
   vi.spyOn(inner, 'request').mockImplementation((method, ...rest) => method === 'mcp_status' ? Promise.resolve({

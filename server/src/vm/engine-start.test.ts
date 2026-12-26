@@ -13,6 +13,7 @@ import {
 import { withDelegateSource } from '../engine/delegateSource.js';
 import { connectSandbox } from '../engine/runtime/sandbox.ts';
 import { START_TIMEOUT_MS, StartAttempt } from '../engine/runtime/startAttempt.ts';
+import { testSessionSpec } from '../engine/testing/specFixture.ts';
 import { Decoder } from '../engine/transport/wire.ts';
 import { memoryLink, transportPair } from './testkit.ts';
 
@@ -24,8 +25,9 @@ const exited: DriverEvent = { kind: 'exit', data: { reason: 'closed' } };
 const event: DriverEvent = { kind: 'steer.consumed', data: { messageId: 'm' } };
 function spec(sessionId: string): DriverStart {
   return {
-    sessionId, account: { accountId: ref.accountId, home: '/fake', env: {} }, cwd: '/test', kind: 'chat',
-    systemPrompt: '', ephemeral: false, unattended: false,
+    sessionId, account: { accountId: ref.accountId, home: '/fake', env: {} }, cwd: '/test',
+    spec: testSessionSpec('claude', 'chat', { sessionId }),
+    systemPrompt: '',
     resources: { revision: '', tools: {}, skills: [], mcp: [], cosyeeTools: [] },
   };
 }
@@ -137,7 +139,10 @@ describe('虚拟机启动的双向 Link', () => {
     try {
       const data = await fake.spec();
       for (const sessionId of ['A', 'B', 'A']) {
-        const live = await driver.start({ ...data, kind: 'delegate', parent: { sessionId, taskId: 'task' } }, vi.fn());
+        const live = await driver.start({
+          ...data, parent: { sessionId, taskId: 'task' },
+          spec: testSessionSpec('pi', 'delegate', { sessionId: data.sessionId, parent: { sessionId, taskId: 'task' } }),
+        }, vi.fn());
         try {
           expect(fake.child.env).toMatchObject({ COSYEE_SESSION_ID: sessionId, COSYEE_TASK_ID: 'task' });
           expect(fake.child.env).not.toHaveProperty('COSYEE_PI_PARENT_SESSION');
@@ -149,7 +154,10 @@ describe('虚拟机启动的双向 Link', () => {
   it('分支续接：跨 Link 只替换目标委派本次启动的来源', async () => {
     const seen: DriverStart[] = [];
     const f = await pair(async s => { seen.push(s); return handle().session; });
-    const data: DriverStart = { ...spec('task-session'), kind: 'delegate', parent: { sessionId: 'A', taskId: 'task' } };
+    const data: DriverStart = {
+      ...spec('task-session'), parent: { sessionId: 'A', taskId: 'task' },
+      spec: testSessionSpec('claude', 'delegate', { sessionId: 'task-session', parent: { sessionId: 'A', taskId: 'task' } }),
+    };
     const launch = async (s: DriverStart) => (await f.driver.start(s, vi.fn())).close();
     await withDelegateSource({ sessionId: data.sessionId, parentSessionId: 'B' }, async () => {
       await launch(data);

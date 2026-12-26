@@ -10,6 +10,7 @@ import { codexDisabledFeatures } from './engine/adapters/codex/pool.js';
 import { DSH_DISABLED_PLUGINS, disabledPlugins } from './engine/adapters/dsh/profile.js';
 import { KIROCLI_EXCLUDED_TOOLS, kiroMeta } from './engine/adapters/kirocli/protocol.js';
 import type { ResolvedResources } from './engine/contract.js';
+import { testDriverStart, testSessionSpec } from './engine/testing/specFixture.js';
 import { createDelegateBackend } from './engine/host/delegateBackend.js';
 import { CLAUDE_DELEGATE_DISALLOWED_TOOLS } from './delegate/parse/claude.js';
 import { NATIVE_SUBAGENT_TOOLS } from './delegate/mcp.js';
@@ -82,15 +83,11 @@ describe('各后端默认不变、覆盖生效', () => {
 
   it('agy：子代理工具表按覆盖放行，锁定工具不能被 deny 移除', () => {
     expect(agyAgentTools({
-      kind: 'delegate',
-      unattended: true,
-      ephemeral: false,
+      spec: testSessionSpec('agy', 'delegate', { unattended: true, ephemeral: false }),
       resources: emptyResources({ tools: { unattended: true } }),
     })).toEqual([...AGY_DELEGATE_TOOLS]);
     expect(agyAgentTools({
-      kind: 'delegate',
-      unattended: true,
-      ephemeral: false,
+      spec: testSessionSpec('agy', 'delegate', { unattended: true, ephemeral: false }),
       resources: emptyResources({
         tools: { unattended: true },
         tuning: { deny: ['search_web', 'run_command'], allow: ['schedule'] },
@@ -213,7 +210,7 @@ describe('持久化与视图', () => {
     expect(sorted(view.backends.codex.effective)).toEqual(sorted(codexActual));
 
     // 2. Kiro CLI
-    const kiroActual = (await kiroMeta({
+    const kiroActual = (await kiroMeta(testDriverStart('kirocli', {
       sessionId: 's1',
       kind: 'delegate',
       cwd: process.cwd(),
@@ -222,7 +219,7 @@ describe('持久化与视图', () => {
       ephemeral: false,
       account: { accountId: 'a1', home: os.tmpdir(), env: {} },
       resources: emptyResources({ tuning: { allow: allAllowed.allowed.kirocli } }),
-    })).kiro.customAgents[0]!.excludedTools;
+    }))).kiro.customAgents[0]!.excludedTools;
     expect(sorted(view.backends.kirocli.effective)).toEqual(sorted(kiroActual));
 
     // 3. CodeBuddy
@@ -241,9 +238,7 @@ describe('持久化与视图', () => {
 
     // 5. Agy（allow 白名单：放进 HOST_BLOCKED_TOOLS / ask_question 也不得误报为生效）
     const agyActual = agyAgentTools({
-      kind: 'delegate',
-      unattended: true,
-      ephemeral: false,
+      spec: testSessionSpec('agy', 'delegate', { unattended: true, ephemeral: false }),
       resources: emptyResources({ tools: { unattended: true }, tuning: { allow: allAllowed.allowed.agy } }),
     });
     expect(sorted(view.backends.agy.effective)).toEqual(sorted(agyActual));

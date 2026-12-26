@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto';
 import type { AccountRef, DelegateTuningPolicy, EngineType, SessionKind, ToolPolicy } from '@cosyee/shared';
-import type { DriverStart, ResourceRequest } from './contract.js';
+import { fault } from './contract.js';
 import type { ToolDefinition } from './tools/session.js';
 
 export interface SessionDiscoveryPolicy {
@@ -376,7 +376,10 @@ const UNKNOWN_MODE_PROFILE: EngineModeProfile = {
  * 宿主入口、重启恢复与兼容兜底均通过此函数构造属性，不在运行层和适配器散落 kind 判断。
  */
 export function buildSessionSpec(input: SessionSpecInput): SessionSpec {
-  const table = ENGINE_SPEC_PROFILES[input.engine] ?? BASE_MODE_PROFILES;
+  if (!Object.hasOwn(ENGINE_SPEC_PROFILES, input.engine)) {
+    throw fault('UNSUPPORTED', `未知引擎类型: ${input.engine}`);
+  }
+  const table = ENGINE_SPEC_PROFILES[input.engine];
   const profile = table[input.mode] ?? UNKNOWN_MODE_PROFILE;
   const interactive = input.unattended === undefined ? profile.interactive : !input.unattended;
   const persistence: SessionSpec['persistence'] = input.ephemeral === true
@@ -449,38 +452,4 @@ export function buildSessionSpec(input: SessionSpecInput): SessionSpec {
     },
     visibility: profile.visibility,
   };
-}
-
-/** 驱动层读取会话属性的统一入口；调用方（如直接单测驱动的旧测试）未传 spec 时按兼容字段构造。 */
-export function resolveDriverSpec(engine: EngineType, start: DriverStart): SessionSpec {
-  if (start.spec) return start.spec;
-  return buildSessionSpec({
-    engine,
-    mode: start.kind,
-    sessionId: start.sessionId,
-    cwd: start.cwd,
-    account: { type: engine, machine: 'local', accountId: start.account.accountId },
-    model: start.model,
-    effort: start.effort,
-    unattended: start.unattended,
-    ephemeral: start.ephemeral,
-    parent: start.parent,
-    toolPolicy: start.resources.tools,
-    tuning: start.resources.tuning,
-  });
-}
-
-/** 资源层读取会话属性的统一入口；调用方未传 spec 时按兼容字段构造。 */
-export function resolveResourceSpec(r: ResourceRequest): SessionSpec {
-  if (r.spec) return r.spec;
-  return buildSessionSpec({
-    engine: r.type,
-    mode: r.kind,
-    sessionId: r.sessionId,
-    cwd: r.cwd,
-    account: { type: r.type, machine: 'local', accountId: r.accountId },
-    unattended: r.unattended,
-    ephemeral: r.ephemeral,
-    toolPolicy: r.policy?.tools,
-  });
 }

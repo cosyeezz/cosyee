@@ -11,6 +11,7 @@ import type {
   CosyeeToolSpec, DriverContext, DriverEvent, DriverMessage, DriverStart, HostServices,
 } from '../contract.js';
 import { createDecisionHost } from '../host/decisions.js';
+import { testSessionSpec } from '../testing/specFixture.js';
 import { createCosyeeMcp } from './mcp.js';
 
 const emptyResources: DriverStart['resources'] = {
@@ -58,9 +59,7 @@ describe('非 Claude MCP 转发层不透传伪造的 subagent 标记', () => {
       sessionId: 'bridge-session',
       account: { accountId: 'a1', home: '/tmp', env: {} },
       cwd: '/tmp',
-      kind: 'chat',
-      unattended: false,
-      ephemeral: false,
+      spec: testSessionSpec(type, 'chat', { sessionId: 'bridge-session' }),
       systemPrompt: '',
       resources: {
         ...emptyResources,
@@ -123,7 +122,8 @@ describe('Claude 适配器的真实子代理标记仍能拒绝主会话专用工
     };
     const driver = createClaudeDriver(ctx);
     const spec: DriverStart = {
-      cwd: root, sessionId, kind: 'chat', ephemeral: false, unattended: false,
+      cwd: root, sessionId,
+      spec: testSessionSpec('claude', 'chat', { sessionId }),
       account: { accountId: 'one', home: root, env: {} }, systemPrompt: '规则',
       resources: resolved.resources,
     };

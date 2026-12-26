@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import type { EngineType, SessionKind } from '@cosyee/shared';
 import { browserCallerOf, sessionCallerOf } from '../browser/caller.js';
-import { buildSessionSpec, ENGINE_SPEC_PROFILES, resolveDriverSpec, resolveResourceSpec } from './spec.js';
+import { buildSessionSpec, ENGINE_SPEC_PROFILES } from './spec.js';
 
 const ENGINES: readonly EngineType[] = ['claude', 'codex', 'agy', 'pi', 'codebuddy', 'dsh', 'kirocli'];
 const MODES: readonly SessionKind[] = ['chat', 'delegate', 'automation', 'oneshot'];
@@ -228,44 +228,12 @@ describe('SessionSpec mapping (7 engines × 4 modes)', () => {
     });
   });
 
-  it('resolves DriverStart and ResourceRequest specs with and without explicit spec', () => {
-    const explicit = makeSpec('agy', 'delegate');
-    const fromDriver = resolveDriverSpec('agy', {
-      sessionId: 's1',
-      account: { accountId: 'acc-1', home: '/h', env: {} },
-      cwd: '/w',
-      systemPrompt: '',
-      resources: { revision: '1', tools: {}, skills: [], mcp: [], cosyeeTools: [] },
-      kind: 'delegate',
-      unattended: true,
-      ephemeral: false,
-      parent: { sessionId: 'p1', taskId: 't1' },
-    });
-    expect(fromDriver.launch.skipPermissions).toBe(true);
-    expect(fromDriver.launch.idleTimeoutMs).toBe(300_000);
-    expect(fromDriver.origin.identity).toEqual({ sessionId: 'p1', browserCaller: browserCallerOf('t1') });
-
-    expect(resolveDriverSpec('agy', {
-      sessionId: 's1',
-      account: { accountId: 'acc-1', home: '/h', env: {} },
-      cwd: '/w',
-      systemPrompt: '',
-      resources: { revision: '1', tools: {}, skills: [], mcp: [], cosyeeTools: [] },
-      kind: 'chat',
-      unattended: false,
-      ephemeral: false,
-      spec: explicit,
-    })).toBe(explicit);
-
-    const fromResource = resolveResourceSpec({
-      type: 'claude',
-      accountId: 'acc-1',
-      cwd: '/w',
-      kind: 'delegate',
-      unattended: true,
-      ephemeral: false,
-    });
-    expect(fromResource.policy.discovery.externalMcp).toBe(false);
-    expect(fromResource.launch.pool).toBe('task');
+  it('throws on unknown engine type instead of falling back', () => {
+    expect(() => buildSessionSpec({
+      engine: 'unknown-engine' as EngineType,
+      mode: 'chat',
+      cwd: '/tmp/ws',
+      account: { type: 'unknown-engine' as EngineType, machine: 'local', accountId: 'a1' },
+    })).toThrow(/未知引擎类型/);
   });
 });

@@ -1,14 +1,13 @@
-import { launchParent } from '../../../delegateSource.js';
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import { createServer } from 'node:http';
 import { once } from 'node:events';
 import { readFile, stat } from 'node:fs/promises';
 import path from 'node:path';
 import { canonicalCosyeeToolName, isLockedTool, type EngineContent, type EngineReply,
-  type EngineRequest, type EngineType, type ReplyResult, type ToolCategory, type ToolPolicy } from '@cosyee/shared';
+  type EngineRequest, type ReplyResult, type ToolCategory, type ToolPolicy } from '@cosyee/shared';
 import { fault, type DriverStart, type DriverEvent, type DriverContext, type DriverInventory, type ResolvedResources } from '../../../contract.js';
 import { toolAllowed, type EffectiveToolPolicy } from '../../../resources/tools.js';
-import { buildSessionSpec, sessionBrowserCaller, type SessionSpec } from '../../../spec.js';
+import { sessionBrowserCaller, type SessionSpec } from '../../../spec.js';
 import { cleanQuestions, formatCardReply } from '../../../shared/planReply.js';
 import type { Json } from './rpc.js';
 
@@ -27,22 +26,9 @@ export function identityEnvFromSpec(spec: SessionSpec): Record<string, string> {
   };
 }
 
-/** 子进程身份：优先读取宿主构造好的 SessionSpec.origin.identity，旧单测未传 spec 时按兼容字段构造。 */
-export function identityEnv(
-  spec: SessionSpec | Pick<DriverStart, 'sessionId' | 'kind' | 'parent' | 'spec'>,
-  engine: EngineType = 'codex',
-): Record<string, string> {
-  if ('origin' in spec) return identityEnvFromSpec(spec);
-  if (spec.spec) return identityEnvFromSpec(spec.spec);
-  const parent = launchParent(spec);
-  return identityEnvFromSpec(buildSessionSpec({
-    engine,
-    mode: spec.kind,
-    sessionId: spec.sessionId,
-    cwd: '',
-    account: { type: engine, machine: 'local', accountId: '' },
-    parent,
-  }));
+/** 子进程身份：直接读取宿主构造好的 SessionSpec.origin.identity。 */
+export function identityEnv(spec: SessionSpec | Pick<DriverStart, 'spec'>): Record<string, string> {
+  return identityEnvFromSpec('origin' in spec ? spec : spec.spec);
 }
 
 export const natives: Record<Family, Record<string, string[]>> = {
@@ -80,8 +66,8 @@ export function effectivePolicy(policy: ToolPolicy, unattended?: boolean): Effec
   return current.unattended || !unattended ? current : { ...current, unattended: true };
 }
 
-export function isUnattended(spec: Pick<DriverStart, 'unattended' | 'resources' | 'spec'>) {
-  return !!effectivePolicy(spec.resources.tools, spec.spec ? !spec.spec.policy.interactive : spec.unattended).unattended;
+export function isUnattended(spec: Pick<DriverStart, 'resources' | 'spec'>) {
+  return !!effectivePolicy(spec.resources.tools, !spec.spec.policy.interactive).unattended;
 }
 
 export function allowed(policy: ToolPolicy, id: string, category: ToolCategory, type?: Family, unattended?: boolean) {
@@ -299,7 +285,7 @@ export class Bridge {
   }
 
   private tools() {
-    return bridgeTools(this.type, this.resources, this.spec.spec ? !this.spec.spec.policy.interactive : this.spec.unattended);
+    return bridgeTools(this.type, this.resources, !this.spec.spec.policy.interactive);
   }
 
   get unattended() {
@@ -326,7 +312,7 @@ export class Bridge {
     return this.tools().some(t => !this.boot.some(b => b.name === t.name));
   }
   permitsExternal(id: string, server: string) {
-    return allowed(this.resources.tools, id, 'other', this.type, this.spec.unattended) &&
+    return allowed(this.resources.tools, id, 'other', this.type, !this.spec.spec.policy.interactive) &&
       (!this.spec.resources.mcp.some(m => m.name === server) || this.resources.mcp.some(m => m.name === server));
   }
   permits(name: string) {

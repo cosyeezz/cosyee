@@ -4,7 +4,6 @@ import { closeSync, lstatSync, openSync, readSync } from 'node:fs';
 import { mkdir, open, opendir, unlink } from 'node:fs/promises';
 import type { EngineModel, QuotaWindow } from '@cosyee/shared';
 import { fault, type DriverAccount, type DriverContext, type DriverMessage, type DriverStart } from '../../contract.js';
-import { resolveDriverSpec } from '../../spec.js';
 import { childEnv, locate, Rpc, type Cli, type Json } from '../codex/common/rpc.js';
 import { expand, identityEnv, imageBlock, instructions, isUnattended, type Bridge } from '../codex/common/resources.js';
 
@@ -67,7 +66,7 @@ export function agyAutoCompactOverride(value?: number | string): string | undefi
 
 export async function spawnAgy(ctx: DriverContext, cli: Cli | undefined, a: DriverAccount, spec?: DriverStart, hook?: string,
   agent?: string, autoCompactThreshold?: number | string) {
-  const sessionSpec = spec ? resolveDriverSpec('agy', spec) : undefined;
+  const sessionSpec = spec?.spec;
   const skipPermissions = Boolean(sessionSpec?.launch.skipPermissions);
   const override = agyAutoCompactOverride(autoCompactThreshold);
   // 每个进程都传 --log-file，落在 Cosyee 管理账号目录的 log 下；agy 的 fallback / unknown component 只写日志。
@@ -258,7 +257,7 @@ export function load(rpc: Rpc, cwd: string, spec?: DriverStart, url?: string) {
     mcpServers.push(s.transport === 'stdio' ? { name: s.name, command: s.command, args: s.args ?? [], env: pairs(s.env) } :
       { name: s.name, type: s.transport, url: s.url, headers: pairs(s.headers) });
   }
-  const sessionSpec = spec ? resolveDriverSpec('agy', spec) : undefined;
+  const sessionSpec = spec?.spec;
   const append = spec && [sessionSpec?.launch.taskDirective && 'Execute the assigned task directly using the available tools.',
     instructions(spec)].filter(Boolean).join('\n\n');
   return rpc.call(spec?.native ? 'session/load' : 'session/new', {

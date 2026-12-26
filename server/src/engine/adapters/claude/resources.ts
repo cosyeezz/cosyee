@@ -2,7 +2,6 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 import { isLockedTool, type EngineMcpInfo, type ToolCategory } from '@cosyee/shared';
 import { fault, type DriverInventory, type DriverMessage, type DriverStart, type HostServices } from '../../contract.js';
-import { resolveDriverSpec } from '../../spec.js';
 
 export type Json = Record<string, any>;
 
@@ -20,7 +19,7 @@ const builtin = new Map(Object.entries(categories).flatMap(([category, names]) =
 export const toolId = (server: string, name: string) => 'mcp__' + server.replace(/[^a-zA-Z0-9_-]/g, '_') + '__' + name;
 
 export function policy(spec: DriverStart) {
-  const sessionSpec = resolveDriverSpec('claude', spec);
+  const sessionSpec = spec.spec;
   const unattended = !sessionSpec.policy.interactive;
   const { tools, cosyeeTools, mcp } = spec.resources;
   const only = tools.only && new Set(tools.only);

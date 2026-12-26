@@ -2,7 +2,6 @@ import { mkdir, readFile, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { isLockedTool, type DelegateTuningPolicy, type EngineUsage } from '@cosyee/shared';
 import { fault, type DriverStart } from '../../contract.js';
-import { resolveDriverSpec } from '../../spec.js';
 import { safeName } from '../acp/migrate.js';
 import { bridgeTool } from '../acp/policy.js';
 import { systemText } from '../acp/resources.js';
@@ -51,7 +50,7 @@ export async function kiroMeta(s: DriverStart) {
   if (p.only?.some(id => !bridgeTool(id)) ||
     p.disableCategories?.some(c => !['agent', 'ask', 'plan'].includes(c)) && !p.only)
     throw fault('UNSUPPORTED', '无法验证 Kiro CLI 原生工具的白名单或类别过滤');
-  const sessionSpec = resolveDriverSpec('kirocli', s);
+  const sessionSpec = s.spec;
   const tuning = sessionSpec.launch.tuning ? s.resources.tuning : undefined;
   const effectiveExcluded = kiroEffectiveExcludedTools(tuning);
   const policyDisable = (p.disable ?? []).filter(n => !bridgeTool(n) && !isLockedTool(n, 'kirocli'));

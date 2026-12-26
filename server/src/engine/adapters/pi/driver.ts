@@ -5,7 +5,7 @@ import path from 'node:path';
 import { preferContextWindow, resolveContextWindow, type ContextWindowResult, type EngineCompaction, type EngineError, type EngineModel } from '@cosyee/shared';
 import { fault, notSent, type DriverCompactOptions, type DriverContext, type DriverInventory, type DriverMessage,
   type DriverPatch, type DriverStart, type NativeSessionRef } from '../../contract.js';
-import { resolveDriverSpec, type SessionSpec } from '../../spec.js';
+import type { SessionSpec } from '../../spec.js';
 import { safeName } from '../acp/migrate.js';
 import { effectivePolicy, policyAllowed } from '../acp/policy.js';
 import { systemText, textContent } from '../acp/resources.js';
@@ -90,7 +90,7 @@ export class PiSession extends Session {
 
   constructor(ctx: DriverContext, cli: Cli, spec: DriverStart, emit: Emit, dir: string) {
     super(ctx, cli, spec, emit, dir, 'pi');
-    this.sessionSpec = resolveDriverSpec('pi', spec);
+    this.sessionSpec = spec.spec;
   }
 
   protected override finish(rawReason: string, error?: EngineError) {
@@ -124,7 +124,7 @@ export class PiSession extends Session {
     const s = this.spec;
     const env = environment(s.account);
     this.provider = env.COSYEE_PI_PROVIDER;
-    const sessions = s.ephemeral ? this.dir : path.join(s.account.home, 'sessions');
+    const sessions = s.spec.persistence === 'ephemeral' ? this.dir : path.join(s.account.home, 'sessions');
     await mkdir(sessions, { recursive: true, mode: 0o700 });
     const uuid = this.native?.kind === 'uuid' ? safeName(this.native.id) : undefined;
     if (uuid && !s.systemPrompt) s.systemPrompt = await readFile(path.join(s.account.home, 'prompts', uuid + '.md'), 'utf8')
@@ -266,7 +266,7 @@ export class PiSession extends Session {
   }
 
   private fileRef(file: string): NativeSessionRef {
-    const root = this.spec.ephemeral ? this.dir : path.join(this.spec.account.home, 'sessions');
+    const root = this.spec.spec.persistence === 'ephemeral' ? this.dir : path.join(this.spec.account.home, 'sessions');
     if (path.dirname(file) !== root) throw fault('INVALID_ARGUMENT', 'Pi 会话超出账号历史目录');
     return { kind: 'file', id: safeName(path.basename(file)) };
   }

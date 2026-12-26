@@ -4,6 +4,7 @@ import { join } from 'node:path';
 import { describe, expect, it, vi } from 'vitest';
 import type { CapabilityMode, SkillMode } from '@cosyee/shared';
 import { fault, type ResourceRequest } from '../engine/contract.js';
+import { testDriverStart } from '../engine/testing/specFixture.js';
 import { policy, sdkRequest } from '../engine/adapters/claude/resources.js';
 import { createAppTools, type AppToolContext } from '../engine/host/appTools.js';
 import { CapabilityService } from './service.js';
@@ -78,8 +79,8 @@ describe('host boundary with existing CLI contracts and no CLI processes',()=>{
   it('passes discovery through the original Claude SDK server with a fixed boot list and no invented visibility',async()=>{
     const f=await fixture('claude','on');
     const {sessionId,tools,boot}=f;
-    const state=policy({sessionId,cwd:f.request.cwd,kind:'chat',ephemeral:false,unattended:false,
-      account:{accountId:'fake',home:f.context.init.account!.dir!,env:{}},resources:boot.resources,systemPrompt:boot.systemPrompt});
+    const state=policy(testDriverStart('claude',{sessionId,cwd:f.request.cwd,kind:'chat',ephemeral:false,unattended:false,
+      account:{accountId:'fake',home:f.context.init.account!.dir!,env:{}},resources:boot.resources,systemPrompt:boot.systemPrompt}));
     const run=(name:string,args:Record<string,unknown>,toolUseId:string,subagent=false)=>
       sdkRequest({callTool:tools.callTool,api:tools.api,call:vi.fn()},{id:'f',method:'tools/call',params:{name,arguments:args}},
         state,{sessionId,toolUseId,subagent},new AbortController().signal);

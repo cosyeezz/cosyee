@@ -10,6 +10,7 @@ import { createLocalDualRuntime, type LocalDualOptions, type LocalDualRuntime } 
 import { bindLocalDelegates } from './bindLocalDelegates.js';
 import { createAppTools } from './appTools.js';
 import { abortCodexDelegate, createCodexDriver } from '../adapters/codex/driver.js';
+import { testDriverStart } from '../testing/specFixture.js';
 import { createPiAdapter } from '../adapters/pi/index.js';
 import { spawnHost } from '../runtime/process.js';
 import { type DelegateCtx, DelegateJobs } from '../../delegate/jobs.js';
@@ -702,7 +703,7 @@ it('Codex 主会话不走委派急停分支', async () => {
       } as any,
       log: () => {},
     });
-    const chat = await driver.start({
+    const chat = await driver.start(testDriverStart('codex', {
       sessionId: 'chat-' + randomUUID(),
       kind: 'chat',
       cwd: h.work,
@@ -711,7 +712,7 @@ it('Codex 主会话不走委派急停分支', async () => {
       ephemeral: false,
       systemPrompt: '',
       resources: { revision: '1', tools: { only: undefined, disable: [] }, mcp: [], skills: [], cosyeeTools: [] },
-    }, () => {});
+    }), () => {});
     try {
       let promptErr: unknown;
       const sending = chat.prompt({ turnId: 't1', messages: [{ messageId: 'm1', source: 'user', content: [{ type: 'text', text: PROMPT }] }] }).catch(e => { promptErr = e; });

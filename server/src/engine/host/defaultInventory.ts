@@ -8,6 +8,7 @@ import { checked } from '../../capabilities/files.js';
 import { claudeJsonPath, normalizeDir, pathKey } from '../../paths.js';
 import { SEARCH_TOOL } from '../../toolResults/recall.js';
 import { fault, type ResourceRequest } from '../contract.js';
+import { buildSessionSpec } from '../spec.js';
 import { resolveDefaultInventory, type DefaultInventoryScope } from '../defaultInventory.js';
 import { defaultCosyeeTools } from '../resources/catalog.js';
 import { toolCategory } from '../resources/tools.js';
@@ -70,7 +71,16 @@ export function createDefaultInventory(host: DefaultInventoryHost) {
     const skills = Object.fromEntries(Object.entries(host.skillOverrides()).map(([name, mode]) =>
       [name, mode === 'on' && !name.startsWith('cosyee:') ? 'user-invocable-only' : mode] as const));
     const request: ResourceRequest = {
-      type, cwd: dir, accountId: '', policy: {}, kind: 'chat', ephemeral: false, unattended: false,
+      type, cwd: dir, accountId: '', policy: {}, kind: 'chat',
+      spec: buildSessionSpec({
+        engine: type,
+        mode: 'chat',
+        cwd: dir,
+        account: { type, machine: 'local', accountId: '' },
+        ephemeral: false,
+        unattended: false,
+      }),
+      ephemeral: false, unattended: false,
     };
     // 仅静态说明，不含隐私库工具：它们取决于隐私库状态和用户授权，默认范围无法判断。
     const definitions = kind !== 'tools' ? [] : [

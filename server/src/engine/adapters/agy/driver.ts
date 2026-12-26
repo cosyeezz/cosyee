@@ -2,7 +2,6 @@ import path from 'node:path';
 import { preferContextWindow, resolveContextWindow, type ContextWindowResult, type EngineModel, type QuotaWindow } from '@cosyee/shared';
 import { fault, notSent, toEngineError, type DriverAccount, type DriverCompactOptions, type DriverContext, type DriverMessage,
   type DriverStart, type EngineDriver, type EngineProcessInfo } from '../../contract.js';
-import { resolveDriverSpec } from '../../spec.js';
 import { locate, rpcError, Slots, type Cli, type Json, type Rpc } from '../codex/common/rpc.js';
 import { inventory, nativeTools, validate, type Emit } from '../codex/common/resources.js';
 import { Session, type Limits, type Prompt } from '../codex/common/session.js';
@@ -963,7 +962,7 @@ export function createAgyDriver(ctx: DriverContext, opts: AgyOptions = {}): Engi
       return inventory(ctx, 'agy', resources);
     },
     async start(spec, emit) {
-      const sessionSpec = resolveDriverSpec('agy', spec);
+      const sessionSpec = spec.spec;
       validate('agy', spec.resources, sessionSpec.persistence === 'ephemeral');
       const accountId = spec.account.accountId;
       const key = JSON.stringify([accountId, path.resolve(spec.cwd)]);

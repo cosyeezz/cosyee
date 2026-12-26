@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto';
 import type { ConfigField, ConfigFieldResult, ContextWindowSource, EngineContextUsage, EngineError, EngineReply, EngineUsage } from '@cosyee/shared';
 import { EngineFault, fault, toEngineError, type DriverCompactOptions, type DriverContext, type DriverInventory, type DriverMessage, type DriverPatch,
   type DriverSession, type DriverStart, type NativeSessionRef } from '../../../contract.js';
-import { resolveDriverSpec, type SessionSpec } from '../../../spec.js';
+import type { SessionSpec } from '../../../spec.js';
 import { CcShaper, type EngineEvent } from './frames.js';
 import { Bridge, codexNativeHidden, effectivePolicy, nativeTools, validate, type Emit, type Family } from './resources.js';
 import type { Json, Listener } from './rpc.js';
@@ -37,7 +37,7 @@ export abstract class Session implements DriverSession, Listener {
 
   constructor(protected type: Family, protected ctx: DriverContext, protected spec: DriverStart,
     protected emit: Emit, protected limits: Limits = {}) {
-    this.sessionSpec = resolveDriverSpec(type, spec);
+    this.sessionSpec = spec.spec;
     this.model = spec.model ?? '';
     this.effort = spec.effort;
     this.bridge = new Bridge(type, ctx, spec, emit);

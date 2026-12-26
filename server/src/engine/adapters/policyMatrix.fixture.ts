@@ -23,6 +23,7 @@ import type {
   ResolvedResources,
 } from '../contract.js';
 import { toolAllowed } from '../resources/tools.js';
+import { testDriverStart, type LegacyDriverStartInput } from '../testing/specFixture.js';
 import { createResourceResolver } from '../resources/application.js';
 import { appResources } from '../host/appResources.js';
 import { createAppTools, type AppToolContext } from '../host/appTools.js';
@@ -151,12 +152,24 @@ export function makeResources(overrides: Partial<ResolvedResources> = {}): Resol
   };
 }
 
+function inferMatrixEngine(sessionId?: string): MatrixEngine {
+  if (!sessionId) return 'claude';
+  if (sessionId.startsWith('pi-')) return 'pi';
+  if (sessionId.startsWith('agy-')) return 'agy';
+  if (sessionId.startsWith('codex-')) return 'codex';
+  if (sessionId.startsWith('codebuddy-')) return 'codebuddy';
+  if (sessionId.startsWith('dsh-')) return 'dsh';
+  if (sessionId.startsWith('kiro-')) return 'kirocli';
+  return 'claude';
+}
+
 export function makeSpec(
   workRoot: string,
   kind: SessionKind,
-  overrides: Partial<DriverStart> = {},
+  overrides: Partial<LegacyDriverStartInput> & { engine?: MatrixEngine } = {},
 ): DriverStart {
-  return {
+  const { engine = inferMatrixEngine(overrides.sessionId), ...rest } = overrides;
+  return testDriverStart(engine, {
     sessionId: 'policy-matrix-session',
     account: { accountId: 'acc-1', home: path.join(workRoot, 'home'), env: {} },
     cwd: workRoot,
@@ -165,8 +178,8 @@ export function makeSpec(
     unattended: false,
     systemPrompt: '',
     resources: makeResources(),
-    ...overrides,
-  };
+    ...rest,
+  });
 }
 
 export type WorkerSessionKind = SessionKind | 'automation' | 'oneshot';

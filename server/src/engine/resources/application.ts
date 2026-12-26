@@ -5,7 +5,7 @@ import type { ResourcePolicy } from '@cosyee/shared';
 import { baseClaudeHome, claudeJsonPath, cosyeeHome } from '../../paths.js';
 import { fault, type CosyeeToolSpec, type DriverInventory, type ResourceRequest, type ResourceResolver,
   type ResolvedResources, type SandboxMount } from '../contract.js';
-import { resolveResourceSpec } from '../spec.js';
+import { buildSessionSpec } from '../spec.js';
 import { bridgeId, toolCatalog } from './catalog.js';
 import { externalServers, mcpInventory } from './external.js';
 import { readJson, ResourceWatch } from './files.js';
@@ -26,7 +26,18 @@ export interface LocalResources {
 export function createResourceResolver(bind: (r: ResourceRequest) => LocalResources): ResourceResolver {
   const changes = new ResourceWatch();
   function context(r: ResourceRequest) {
-    const spec = resolveResourceSpec(r);
+    // 兼容三个未解锁禁区测试文件（delegate/texts.test.ts、systemPrompt/*.test.ts）未传 r.spec
+    const spec = r.spec ?? buildSessionSpec({
+      engine: r.type,
+      mode: r.kind,
+      sessionId: r.sessionId ?? '',
+      cwd: r.cwd,
+      account: { type: r.type, machine: 'local', accountId: r.accountId },
+      ephemeral: r.ephemeral,
+      unattended: r.unattended,
+      toolPolicy: r.policy?.tools,
+      tuning: r.policy?.tuning,
+    });
     const discovery = spec.policy.discovery;
     if (r.paths && !spec.policy.sandboxResources) throw fault('UNSUPPORTED', '不支持跨机资源');
     const local = bind(r);

@@ -443,11 +443,6 @@
       "reason": "引擎层按引擎名分派，改查引擎能力声明与驱动注册表后清除"
     },
     {
-      "file": "server/src/engine/resources/tools.ts",
-      "count": 1,
-      "reason": "引擎层按引擎名分派，改查引擎能力声明与驱动注册表后清除"
-    },
-    {
       "file": "server/src/engine/runtime/nativeEvidence.ts",
       "count": 4,
       "reason": "引擎层按引擎名分派，改查引擎能力声明与驱动注册表后清除"

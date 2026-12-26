@@ -263,7 +263,7 @@ export abstract class Session implements DriverSession {
 
   protected hasGate() { return false; }
   async plan(on: boolean) {
-    if (this.spec.unattended || !this.bridge.tools.some(t => t.category === 'plan')) throw fault('UNSUPPORTED', '计划工具不可用');
+    if (!this.spec.spec.policy.interactive || !this.bridge.tools.some(t => t.category === 'plan')) throw fault('UNSUPPORTED', '计划工具不可用');
     this.bridge.plan(on);
   }
   reply(id: string, value: EngineReply) { return this.bridge.reply(id, value); }
@@ -406,7 +406,7 @@ export function createDriver(type: Family, ctx: DriverContext, cli: Cli | undefi
     s.onClose = () => sessions.delete(s);
     try {
       await s.open();
-      if (s.native && !spec.ephemeral) s.emit({ kind: 'native', data: s.native });
+      if (s.native && spec.spec.persistence !== 'ephemeral') s.emit({ kind: 'native', data: s.native });
       return s;
     } catch (e) {
       await s.close().catch(error => s.report(error));
@@ -421,8 +421,8 @@ export function createDriver(type: Family, ctx: DriverContext, cli: Cli | undefi
       const current = probes.get(a.accountId);
       if (current && (!fresh || current.fresh)) return current.promise;
       const sessionId = randomUUID();
-      const spec: DriverStart = { sessionId, account: a, cwd: ctx.workDir, kind: 'oneshot', ephemeral: true,
-        unattended: true, systemPrompt: '', resources: { revision: '', tools: { only: [] }, skills: [], mcp: [], cosyeeTools: [] },
+      const spec: DriverStart = { sessionId, account: a, cwd: ctx.workDir,
+        systemPrompt: '', resources: { revision: '', tools: { only: [] }, skills: [], mcp: [], cosyeeTools: [] },
         spec: buildSessionSpec({
           engine: type,
           mode: 'oneshot',
@@ -449,8 +449,8 @@ export function createDriver(type: Family, ctx: DriverContext, cli: Cli | undefi
       // 只握手，不发 prompt。清单取扩展或 MCP 的实际返回值。
       const sessionId = randomUUID();
       const resolvedCwd = cwd || ctx.workDir;
-      const s = await start({ sessionId, account, cwd: resolvedCwd, kind: 'chat', ephemeral: true,
-        unattended: false, systemPrompt: '', resources,
+      const s = await start({ sessionId, account, cwd: resolvedCwd,
+        systemPrompt: '', resources,
         spec: buildSessionSpec({
           engine: type,
           mode: 'chat',

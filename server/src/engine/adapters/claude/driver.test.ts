@@ -6,6 +6,7 @@ import { HANDOFF_BLOCK } from '@cosyee/shared';
 import { Scheduler } from '../../../scheduler/index.js';
 import { MainSessions } from '../../consumers/main.js';
 import type { DriverContext, DriverEvent, DriverMessage, DriverStart } from '../../contract.js';
+import { testDriverStart } from '../../testing/specFixture.js';
 import { createHostTestRegistry } from '../../runtime/testing.js';
 import { createClaudeDriver } from './driver.js';
 import { FakeClaude } from './fake.js';
@@ -38,9 +39,9 @@ beforeEach(async () => {
     cli: { command: 'fake' }, spawn: cli.spawn, log: vi.fn(), fetch: vi.fn(),
     host: { api: vi.fn(), call: vi.fn(), callTool: vi.fn(async () => ({ content: [] })) } };
   driver = createClaudeDriver(ctx);
-  spec = { cwd: root, sessionId: crypto.randomUUID(), kind: 'chat', ephemeral: false, unattended: false,
+  spec = testDriverStart('claude', { cwd: root, sessionId: crypto.randomUUID(), kind: 'chat', ephemeral: false, unattended: false,
     account: { accountId: 'one', home: root, env: {} }, systemPrompt: '规则',
-    resources: { revision: '1', tools: {}, mcp: [], skills: [], cosyeeTools: [] } };
+    resources: { revision: '1', tools: {}, mcp: [], skills: [], cosyeeTools: [] } });
 });
 afterEach(async () => {
   await driver.dispose();
@@ -683,8 +684,8 @@ it('模型或思考强度不支持时拒绝启动并清理进程', async () => {
 
 it('锁定工具不受按名和按类别禁用，only 仍可排除，无人值守仍移除问答与计划', async () => {
   const modelTools = async (tools: DriverStart['resources']['tools'], unattended = false) => {
-    const session = await driver.start({ ...spec, sessionId: crypto.randomUUID(), unattended,
-      resources: { ...spec.resources, tools } }, () => {});
+    const session = await driver.start(testDriverStart('claude', { ...spec, spec: undefined, sessionId: crypto.randomUUID(), unattended,
+      resources: { ...spec.resources, tools } }), () => {});
     const count = cli.requests.length;
     await session.prompt(prompt());
     await vi.waitFor(() => expect(cli.requests.length).toBeGreaterThan(count), { interval: 5 });

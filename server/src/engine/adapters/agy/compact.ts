@@ -23,9 +23,6 @@ export function summaryPrompt(focus?: string, transcript?: string, previous?: st
 function minimalSpec(spec: DriverStart, overrides: Partial<DriverStart> = {}): DriverStart {
   const next: DriverStart = {
     ...spec,
-    kind: 'oneshot',
-    unattended: true,
-    ephemeral: true,
     systemPrompt: '',
     native: undefined,
     resources: {

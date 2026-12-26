@@ -3,7 +3,6 @@ import { preferContextWindow, resolveContextWindow, type ContextWindowResult, ty
 import { N, parseAccount, SR } from '../../../delegate/codexProtocol.js';
 import { fault, notSent, type DriverAccount, type DriverCompactOptions, type DriverContext, type DriverInventory, type DriverMessage,
   type DriverPatch, type DriverStart, type EngineDriver, type EngineProcessInfo } from '../../contract.js';
-import { resolveDriverSpec } from '../../spec.js';
 import { currentStartSignal } from '../../shared/startScope.js';
 import { codexNativeHidden, expand, identityEnv, imageBlock, instructions, inventory, validate, type Emit } from './common/resources.js';
 import { cancelled, checkCancelled, locate, rpcError, waitFor, type Cli, type Json, type Waiter } from './common/rpc.js';
@@ -106,7 +105,7 @@ export function codexAutoCompactLimit(model: string | null | undefined): number 
 }
 
 export function configFor(spec: DriverStart, url: string) {
-  const sessionSpec = resolveDriverSpec('codex', spec);
+  const sessionSpec = spec.spec;
   const config: Json = {};
   for (const [key, value] of Object.entries(identityEnv(sessionSpec))) config['shell_environment_policy.set.' + key] = value;
   const limit = codexAutoCompactLimit(spec.model);
@@ -143,7 +142,7 @@ export function configFor(spec: DriverStart, url: string) {
 }
 
 async function input(spec: DriverStart, messages: DriverMessage[]) {
-  const sessionSpec = resolveDriverSpec('codex', spec);
+  const sessionSpec = spec.spec;
   const items: Json[] = [];
   for (const m of messages) {
     for (const block of await expand(spec, m.content)) {
@@ -521,7 +520,7 @@ export class CodexSession extends Session {
   }
 
   async compact({ focus, operationId }: DriverCompactOptions) {
-    if (this.spec.ephemeral) throw fault('UNSUPPORTED', '文本会话不支持压缩');
+    if (this.spec.spec.persistence === 'ephemeral') throw fault('UNSUPPORTED', '文本会话不支持压缩');
     this.checkIdle();
     this.operation = operationId === undefined ? {} : { operationId };
     this.reset();
@@ -548,7 +547,7 @@ export class CodexSession extends Session {
   }
 
   async request(method: string, p: Json) {
-    const allow = !this.spec.ephemeral && !!this.turn && !this.cancelled && (!p.turnId || p.turnId === this.turnId);
+    const allow = this.sessionSpec.persistence !== 'ephemeral' && !!this.turn && !this.cancelled && (!p.turnId || p.turnId === this.turnId);
     const yes = allow && !this.bridge.readOnly;
     switch (method) {
       case SR.commandApproval: return { decision: yes && p.command ? 'accept' : 'decline' };
@@ -1026,7 +1025,7 @@ export function createCodexDriver(ctx: DriverContext, opts: CodexOptions = {}): 
       return inventory(ctx, 'codex', resources);
     },
     async start(spec, emit) {
-      validate('codex', spec.resources, spec.ephemeral);
+      validate('codex', spec.resources, spec.spec.persistence === 'ephemeral');
       const account = spec.account.accountId;
       if (releasing.has(undefined) || releasing.has(account)) throw cancelled();
       const attempt = currentStartSignal();

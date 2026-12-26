@@ -7,6 +7,7 @@ import { zstdCompressSync } from 'node:zlib';
 import { afterEach, expect, it, onTestFinished, vi } from 'vitest';
 import type { EngineUsage } from '@cosyee/shared';
 import type { DriverEvent, DriverStart, EngineDriver } from '../../contract.js';
+import { testDriverStart } from '../../testing/specFixture.js';
 import { createAcpDriver } from './driver.js';
 import { barrier, cosyeeTools, FakeCli, turn, type FakeProcess } from './fake.js';
 import { cliError, type Family, type Json } from './rpc.js';
@@ -292,7 +293,7 @@ it.each(['pi', 'codebuddy', 'dsh', 'kirocli'] as const)('%s 锁定工具不被 d
   spec.resources = { ...spec.resources, cosyeeTools };
   const run = async (tools: DriverStart['resources']['tools'], unattended = false) => {
     const ends = events('turn.end').length;
-    const s = await driver.start({ ...spec, unattended, resources: { ...spec.resources, tools } }, emit);
+    const s = await driver.start(testDriverStart(type, { ...spec, spec: undefined, unattended, resources: { ...spec.resources, tools } }), emit);
     await s.prompt(turn());
     await vi.waitFor(() => expect(events('turn.end')).toHaveLength(ends + 1), { interval: 5 });
     const names = f.requests.at(-1)!.tools;
@@ -1021,8 +1022,9 @@ it('cliError 识别 Kiro / dsh / CodeBuddy 认证错误，普通错误不误判'
 it('delegateTuning 影响 Kiro / CodeBuddy / dsh 委派配置，主会话/纯文本不受影响，安全底线不可放开', async () => {
   // 1. Kiro
   const kiroSpec = await setup('kirocli');
-  const kiroTuned = await driver.start({
+  const kiroTuned = await driver.start(testDriverStart('kirocli', {
     ...kiroSpec,
+    spec: undefined,
     kind: 'delegate',
     unattended: true,
     resources: {
@@ -1036,7 +1038,7 @@ it('delegateTuning 影响 Kiro / CodeBuddy / dsh 委派配置，主会话/纯文
         ],
       },
     },
-  }, emit);
+  }), emit);
   const kiroNew = f.child.input.find(m => m.method === 'session/new');
   const kiroExcluded = kiroNew?.params?._meta?.kiro?.customAgents?.[0]?.excludedTools as string[];
   expect(kiroExcluded).toContain('fs_write');
@@ -1049,24 +1051,26 @@ it('delegateTuning 影响 Kiro / CodeBuddy / dsh 委派配置，主会话/纯文
   await kiroTuned.close();
 
   // Kiro 主会话与纯文本忽略 tuning
-  const kiroChat = await driver.start({
+  const kiroChat = await driver.start(testDriverStart('kirocli', {
     ...kiroSpec,
+    spec: undefined,
     sessionId: 'kiro-chat',
     kind: 'chat',
     resources: { ...kiroSpec.resources, tuning: { deny: ['fs_write'], allow: ['update_session_information'] } },
-  }, emit);
+  }), emit);
   const kiroChatExcl = f.child.input.find(m => m.method === 'session/new')?.params?._meta?.kiro?.customAgents?.[0]?.excludedTools as string[];
   expect(kiroChatExcl).toContain('update_session_information');
   expect(kiroChatExcl).not.toContain('fs_write');
   await kiroChat.close();
 
-  const kiroEph = await driver.start({
+  const kiroEph = await driver.start(testDriverStart('kirocli', {
     ...kiroSpec,
+    spec: undefined,
     sessionId: 'kiro-eph',
     kind: 'delegate',
     ephemeral: true,
     resources: { ...kiroSpec.resources, tools: { only: [] }, tuning: { deny: ['fs_write'], allow: ['update_session_information'] } },
-  }, emit);
+  }), emit);
   const kiroEphAgent = f.child.input.find(m => m.method === 'session/new')?.params?._meta?.kiro?.customAgents?.[0];
   expect(kiroEphAgent?.tools).toEqual([]);
   expect(kiroEphAgent?.excludedTools).toContain('update_session_information');
@@ -1074,8 +1078,9 @@ it('delegateTuning 影响 Kiro / CodeBuddy / dsh 委派配置，主会话/纯文
 
   // 2. CodeBuddy
   const cbSpec = await setup('codebuddy');
-  const cbTuned = await driver.start({
+  const cbTuned = await driver.start(testDriverStart('codebuddy', {
     ...cbSpec,
+    spec: undefined,
     kind: 'delegate',
     unattended: true,
     resources: {
@@ -1090,7 +1095,7 @@ it('delegateTuning 影响 Kiro / CodeBuddy / dsh 委派配置，主会话/纯文
         ],
       },
     },
-  }, emit);
+  }), emit);
   const cbSettingsPath = f.child.args[f.child.args.indexOf('--settings') + 1];
   const cbSettings = JSON.parse(readFileSync(cbSettingsPath, 'utf8')) as { permissions: { deny: string[] } };
   expect(cbSettings.permissions.deny).toContain('WebFetch');
@@ -1101,12 +1106,13 @@ it('delegateTuning 影响 Kiro / CodeBuddy / dsh 委派配置，主会话/纯文
   await cbTuned.close();
 
   // CodeBuddy 主会话忽略 tuning
-  const cbChat = await driver.start({
+  const cbChat = await driver.start(testDriverStart('codebuddy', {
     ...cbSpec,
+    spec: undefined,
     sessionId: 'cb-chat',
     kind: 'chat',
     resources: { ...cbSpec.resources, tuning: { deny: ['WebFetch'], allow: ['ImageGen'] } },
-  }, emit);
+  }), emit);
   const cbChatPath = f.child.args[f.child.args.indexOf('--settings') + 1];
   const cbChatSettings = JSON.parse(readFileSync(cbChatPath, 'utf8')) as { permissions: { deny: string[] } };
   expect(cbChatSettings.permissions.deny).toContain('ImageGen');
@@ -1115,8 +1121,9 @@ it('delegateTuning 影响 Kiro / CodeBuddy / dsh 委派配置，主会话/纯文
 
   // 3. DSH
   const dshSpec = await setup('dsh');
-  const dshTuned = await driver.start({
+  const dshTuned = await driver.start(testDriverStart('dsh', {
     ...dshSpec,
+    spec: undefined,
     kind: 'delegate',
     unattended: true,
     resources: {
@@ -1131,7 +1138,7 @@ it('delegateTuning 影响 Kiro / CodeBuddy / dsh 委派配置，主会话/纯文
         ],
       },
     },
-  }, emit);
+  }), emit);
   const dshPatchPath = f.child.args[f.child.args.indexOf('--patch') + 1];
   const dshPatch = JSON.parse(readFileSync(dshPatchPath, 'utf8')) as Array<{ id?: string; disabled?: boolean }>;
   const dshDisabled = dshPatch.filter(p => p.disabled).map(p => p.id);
@@ -1143,12 +1150,13 @@ it('delegateTuning 影响 Kiro / CodeBuddy / dsh 委派配置，主会话/纯文
   await dshTuned.close();
 
   // DSH 主会话忽略 tuning
-  const dshChat = await driver.start({
+  const dshChat = await driver.start(testDriverStart('dsh', {
     ...dshSpec,
+    spec: undefined,
     sessionId: 'dsh-chat',
     kind: 'chat',
     resources: { ...dshSpec.resources, tuning: { deny: ['tool-web'], allow: ['tool-todo'] } },
-  }, emit);
+  }), emit);
   const dshChatPatch = JSON.parse(readFileSync(f.child.args[f.child.args.indexOf('--patch') + 1], 'utf8')) as Array<{ id?: string; disabled?: boolean }>;
   const dshChatDisabled = dshChatPatch.filter(p => p.disabled).map(p => p.id);
   expect(dshChatDisabled).toContain('tool-todo');

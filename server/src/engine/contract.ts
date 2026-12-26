@@ -411,13 +411,10 @@ export interface DriverStart {
   /** 最终文本，已按位置渲染；新开、续接、重启都要重新传给引擎 */
   systemPrompt: string;
   resources: ResolvedResources;
-  kind: SessionKind;
-  /** 会话属性；运行时始终填充，驱动和适配器只读它。 */
-  spec?: SessionSpec;
+  /** 会话属性；必填，驱动和适配器只读它。 */
+  spec: SessionSpec;
   /** 委派的发起会话与任务，供子进程身份使用 */
   parent?: { sessionId?: string; taskId?: string };
-  unattended: boolean;
-  ephemeral: boolean;
   /** 有值为续接 */
   native?: NativeSessionRef;
 }
@@ -565,7 +562,7 @@ export interface ResourceRequest {
   policy?: ResourcePolicy;
   systemPrompt?: string;
   kind: SessionKind;
-  /** 会话属性；运行时始终填充，资源层只读它。 */
+  /** 会话属性；非禁区调用方均应显式传入，暂留可选以兼容 delegate/texts.test.ts 和 systemPrompt/*.test.ts 三个禁区测试文件。 */
   spec?: SessionSpec;
   /** 权限模式：资源层按它（例如 plan）裁剪工具 */
   permissionMode?: PermissionMode;
