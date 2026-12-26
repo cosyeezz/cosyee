@@ -66,6 +66,18 @@ export const ACCOUNT_KIND_ENGINE: Readonly<Record<AccountKind, string>> = {
   dsh: 'dsh',
 };
 
+/** 换运行位置后旧会话怎么接着聊：native 接原生历史，notes 用整理好的说明接着聊（细节会少） */
+export const ACCOUNT_KIND_CONTINUITY: Readonly<Record<AccountKind, 'native' | 'notes'>> = {
+  claude: 'native',
+  api: 'native',
+  kiro: 'notes',
+  agy: 'notes',
+  codex: 'notes',
+  pi: 'notes',
+  codebuddy: 'notes',
+  dsh: 'notes',
+};
+
 export function familyOfKind(kind: AccountKind): AccountFamily {
   return ACCOUNT_KIND_FAMILY[kind];
 }
@@ -257,4 +269,17 @@ export interface RawQuotaResult {
 export type RouteChangeResult =
   | { status: 'updated'; accountId: string; route: Route }
   | { status: 'restored'; accountId: string; previousAccountId: string; route: Route }
-  | { status: 'login-started'; flow: LoginFlowView };
+  | { status: 'login-started'; flow: LoginFlowView }
+  /** 目标处已有同一账号：什么都还没改，等用户选“改用那一个”（带 onDuplicate 再调一次）或取消 */
+  | { status: 'duplicate'; existingAccountId: string; existingPlace: AccountPlace };
+
+export interface RouteChangeOptions {
+  onDuplicate?: 'use-existing';
+}
+
+/** 同一账号已有登录流程时的拒绝内容，界面据此直接接回那个流程 */
+export interface LoginInProgressInfo {
+  code: 'login-in-progress';
+  flowId: string;
+  message: string;
+}
