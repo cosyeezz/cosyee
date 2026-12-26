@@ -72,7 +72,7 @@ export abstract class Session implements DriverSession, Listener {
     const native = nativeTools(this.type, this.model).map(t => {
       if (this.type !== 'codex') return t;
       // apply_patch 没有启动隐藏开关，只有按配置确认隐藏的工具才能标 visible:false。
-      return { ...t, visible: t.id === 'apply_patch' ? true : !codexNativeHidden(policy, t.id) };
+      return { ...t, visible: t.category !== 'agent' && !codexNativeHidden(policy, t.id) };
     });
     return { tools: [...native, ...tools], mcp };
   }
