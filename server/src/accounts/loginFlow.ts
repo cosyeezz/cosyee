@@ -657,12 +657,7 @@ export class LoginFlowManager {
       }
       return this.toView(flow);
     }
-    // 若流程已在失败收尾或已释放，等待收尾完成并返回最终状态，绝不进入提交
-    if (flow.failPromise) {
-      await flow.failPromise;
-      return this.toView(flow);
-    }
-    if (flow.disposed || isTerminal(flow.status)) {
+    if (flow.failPromise || flow.disposed || isTerminal(flow.status)) {
       throw fault('CONFLICT', '登录流程已取消或结束');
     }
     if (flow.status !== 'duplicate' || !flow.pendingOutcome || !flow.duplicateMatch) {
@@ -1281,7 +1276,10 @@ export class LoginFlowManager {
     if (flow.failPromise) return flow.failPromise;
 
     const safeReason = sanitizeLoginMessage(reason, '登录失败');
-    const task = (async () => {
+    // 撤提示事件可同步触发再次取消，先登记同一份收尾任务。
+    let finish!: (task: Promise<void>) => void;
+    flow.failPromise = new Promise<void>(resolve => { finish = resolve; });
+    finish((async () => {
       if (flow.committing && flow.commitPromise) {
         await flow.commitPromise.catch(() => {});
         if (isTerminal(flow.status)) return;
@@ -1290,15 +1288,16 @@ export class LoginFlowManager {
       flow.disposed = true;
       flow.runToken += 1;
       this.clearTimeoutTimer(flow);
+      // 立即撤掉交互提示，直到进程和凭据收尾完成才发布终态、释放账号。
+      let handleToClean = flow.handle;
+      flow.handle = null;
+      this.transition(flow, flow.status, { waiting: undefined, duplicate: undefined });
 
       const abort = flow.attemptAbort;
       flow.attemptAbort = null;
       if (abort && !abort.signal.aborted) {
         abort.abort();
       }
-
-      let handleToClean = flow.handle;
-      flow.handle = null;
 
       // 若 beginLogin 尚未返回，等待其有上限地落定再决定是否清理目录
       const pendingBegin = flow.beginPromise;
@@ -1334,10 +1333,8 @@ export class LoginFlowManager {
         });
         this.recordFinished(flow);
       }
-    })();
-
-    flow.failPromise = task;
-    return task;
+    })());
+    return flow.failPromise;
   }
 
   /**

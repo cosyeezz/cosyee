@@ -1533,6 +1533,79 @@ describe('AccountFacade 返工重点场景（A4/A5/A6/A7/A8/A9/A10）', () => {
     await vmLifecycle.shutdown();
   });
 
+  it.each(['取消', '超时', '放弃重复'])('结束阶段立即撤掉提示但保留账号锁：%s', async mode => {
+    const db = createMemoryDb();
+    openDbs.push(db);
+    const root = createTempDir();
+    tempRoots.push(root);
+    const events: LoginFlowEvent[] = [];
+    const driver = createDeferredDriver(db);
+    let release!: () => void;
+    const cleanup = new Promise<void>(resolve => { release = resolve; });
+    const duplicate = mode === '放弃重复';
+    const facade = createAccountFacade({
+      ...createBaseFacadeDeps(db, {
+        loginTimeoutMs: mode === '超时' ? 200 : 5000,
+        cleanupTimeoutMs: duplicate ? 300 : 2000,
+        onLoginEvent: event => events.push(event),
+      }),
+      adapterDeps: createFullAdapterDeps(root, db, {
+        claude: { beginLogin: async ctx => ({ ...await driver.beginLogin(ctx), cleanup: () => cleanup }) },
+      }),
+    });
+    activeFacades.push(facade);
+    const id = 'pending1';
+    const identityHash = sha(id);
+    const seed = (accountId: string, place: 'host' | 'vm') => {
+      const dir = path.join(root, 'claude', place, accountId);
+      fs.mkdirSync(dir, { recursive: true });
+      db.write([{ op: 'add', family: 'claude', place, account: { id: accountId, dir, label: '', createdAt: 1, identityHash } }]);
+    };
+    seed(id, 'host');
+    const relogin = () => facade.startLogin({ kind: 'claude', accountId: id, route: { place: 'host' } });
+    const start = duplicate ? await facade.setRoute(id, { place: 'vm', via: 'direct' }, 'claude') : null;
+    if (start && start.status !== 'login-started') throw new Error('应启动换位置登录');
+    const { flowId } = start ? start.flow : relogin();
+    const d = await waitFor(() => driver.logins[0]);
+    if (duplicate) {
+      seed('pending2', 'vm');
+      d.resolve({ dir: d.ctx.dir, identityHash, commitAccount: makeCommitAccount(db, 'claude') });
+    }
+    const status = duplicate ? 'duplicate' : 'waiting';
+    await waitFor(() => facade.getLogin(flowId)?.status === status);
+    expect(events.at(-1)).toMatchObject({ status, hasWaitingPrompt: !duplicate, hasDuplicate: duplicate });
+    const before = events.length;
+    const finish = duplicate ? facade.resolveDuplicate(flowId, 'discard')
+      : mode === '取消' ? facade.cancelLogin(flowId) : undefined;
+    try {
+      if (!finish) await waitFor(() => events.length > before);
+      d.ctx.onWaiting({ authCode: 'optional', url: SYNTH_URL });
+      const view = facade.getLogin(flowId)!;
+      expect(view.status).toBe(status);
+      expect(view.waiting).toBeUndefined();
+      expect(view.duplicate).toBeUndefined();
+      expect(view.error ?? null).toBeNull();
+      const cleared = { status, hasWaitingPrompt: false, hasDuplicate: false, updatedAt: view.updatedAt };
+      expect(facade.listLogins()).toMatchObject([cleared]);
+      expect(events.slice(before)).toMatchObject([{ ...cleared, error: null }]);
+      expect(relogin).toThrow();
+      await expect(facade.submitLoginCode(flowId, 'late')).rejects.toMatchObject({ code: 'CONFLICT' });
+      await expect(facade.submitLoginAnswer(flowId, 'late')).rejects.toMatchObject({ code: 'CONFLICT' });
+      await expect(facade.resolveDuplicate(flowId, 'use-new')).rejects.toMatchObject({ code: 'CONFLICT' });
+    } finally {
+      release();
+      await finish;
+    }
+    await waitFor(() => facade.getLogin(flowId)?.status === 'failed');
+    const error = duplicate ? '已放弃本次新登录，保留原有账号' : mode === '取消' ? '用户已取消登录' : '登录超时，已自动取消';
+    expect(events.slice(before)).toMatchObject([
+      { status, hasWaitingPrompt: false, hasDuplicate: false, error: null },
+      { status: 'failed', hasWaitingPrompt: false, hasDuplicate: false, error },
+    ]);
+    expect(facade.getLogin(flowId)?.error).toBe(error);
+    expect(facade.listLogins()).toEqual([]);
+  });
+
   it('A9：cancel/cleanup 超时不卡死，释放 VM 占用并保留带标记暂存目录留待启动清理', async () => {
     const db = createMemoryDb();
     openDbs.push(db);
@@ -1776,10 +1849,9 @@ describe('AccountFacade 返工2（第 1–15 项）', () => {
     // 同 tick 发起 cancel 与 resolveDuplicate('use-new')
     const pCancel = facade.cancelLogin(flow.flowId, '同时取消');
     const pConfirm = facade.resolveDuplicate(flow.flowId, 'use-new');
-    const [rCancel, rConfirm] = await Promise.all([pCancel, pConfirm]);
-
-    expect(rCancel.status).toBe('failed');
-    expect(rConfirm.status).toBe('failed');
+    await expect(pConfirm).rejects.toMatchObject({ code: 'CONFLICT' });
+    expect((await pCancel).status).toBe('failed');
+    expect(facade.getLogin(flow.flowId)?.status).toBe('failed');
     expect(commitCount).toBe(0);
     expect(db.get({ family: 'claude', id: 'dup2orig' })?.removedAt).toBeNull();
   });
