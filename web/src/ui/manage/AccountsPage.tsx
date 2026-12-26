@@ -1,17 +1,20 @@
 // 账号页：账号类型导航、进行中登录接回条、账号行、线路展开、能力驱动操作菜单。
 import { useState } from 'react';
-import type {
-  AccountCapabilities,
-  AccountKind,
-  AccountRemovalCheck,
-  LoginFlowSummary,
-  ManagedAccountView,
-  Route,
+import {
+  quotaRemainTone,
+  quotaSeverity,
+  type AccountCapabilities,
+  type AccountKind,
+  type AccountRemovalCheck,
+  type LoginFlowSummary,
+  type ManagedAccountView,
+  type Route,
 } from '@cosyee/shared';
 import { BrandIcon } from '../icons/BrandIcon';
 import { Icon } from '../icons/Icon';
 import { Button } from '../kit';
-import { AccountRow, type RemovalCheck, type RowMenuItem } from '../sidebar/AccountManagerRow';
+import { AccountRow, type RemovalCheck, type RowMenuItem, type RowSummary } from '../sidebar/AccountManagerRow';
+import { QuotaLines, type QuotaWindow } from '../sidebar/AccountQuota';
 import {
   effectiveRoute,
   FLOW_STATUS_TEXT,
@@ -122,6 +125,7 @@ export interface AccountsPageProps {
   statusNotice?: string | null;
   onStartAdd: (kind: AccountKind, route: Route) => void;
   onRelogin: (account: ManagedAccountView) => void;
+  onRetryRoute: (account: ManagedAccountView) => void;
   onResumeFlow: (flowId: string) => void;
   onCancelFlow: (flowId: string) => void;
   onChangeRoute: (account: ManagedAccountView, route: Route) => void;
@@ -149,6 +153,7 @@ export function AccountsPage({
   statusNotice,
   onStartAdd,
   onRelogin,
+  onRetryRoute,
   onResumeFlow,
   onCancelFlow,
   onChangeRoute,
@@ -192,9 +197,42 @@ export function AccountsPage({
       && (curRoute.via === 'unset' || (curRoute.via === 'node' && (!node || node.state === 'failed')));
     const reloginReason = reloginUnavailableReason(account.capabilities);
 
-    const problemText = meta?.problemText
-      ?? account.routeProblem
-      ?? (!account.loggedIn ? '需要重新登录' : null);
+    const hasRouteProblem = Boolean(account.routeProblem || routeLost);
+    const hasLoginProblem = !account.loggedIn;
+
+    // 节点不通优先于重新登录：先重试/换节点，纯登录失效才给重新登录
+    const problem = hasRouteProblem
+      ? {
+        text: account.routeProblem ?? '代理节点暂时连不上',
+        action: { label: '重试', onClick: () => onRetryRoute(account) },
+      }
+      : hasLoginProblem
+        ? {
+          text: reloginReason ? `需要重新登录（${reloginReason}）` : '需要重新登录',
+          action: reloginReason ? undefined : { label: '重新登录', onClick: () => onRelogin(account) },
+        }
+        : meta?.problemText
+          ? { text: meta.problemText }
+          : undefined;
+
+    const quotaWindows: QuotaWindow[] = (meta?.quotaWindows ?? []).map((w) => ({
+      key: w.key,
+      label: w.label,
+      percent: w.usedPercent,
+      severity: quotaSeverity(w.usedPercent, w.reported),
+      resetsAt: w.resetsAt ?? null,
+    }));
+    const worstReportedCritical = (meta?.quotaWindows ?? []).some((w) => w.reported === 'critical');
+    const summary: RowSummary = meta?.summary
+      ?? (quotaWindows.length > 0
+        ? { kind: 'pct', left: Math.max(0, Math.min(100, Math.round(100 - quotaWindows[0]!.percent))) }
+        : { kind: 'none' });
+    const summaryTone = summary.kind === 'pct' ? quotaRemainTone(summary.left) : 'ok';
+    const flag = meta?.flag
+      ?? (worstReportedCritical
+        ? { text: '上游已拒绝请求', tone: 'danger' as const }
+        : undefined);
+    const detailNode = meta?.detail ?? (quotaWindows.length > 0 ? <QuotaLines windows={quotaWindows} /> : null);
 
     const menu: RowMenuItem[] = [
       {
@@ -266,6 +304,22 @@ export function AccountsPage({
           <span>{routeLabel(curRoute, env.nodes)}</span>
           <Icon name="chevron-down" size={11} />
         </button>
+        {hasRouteProblem && (
+          <RouteMenu
+            capabilities={account.capabilities}
+            nodes={env.nodes}
+            label="换节点"
+            current={curRoute}
+            nodesOnly
+            onPick={(r) => onChangeRoute(account, r)}
+            onAddNode={() => onAddNode(account)}
+          >
+            <Button size="sm">
+              换节点
+              <Icon name="chevron-down" size={12} />
+            </Button>
+          </RouteMenu>
+        )}
         {!account.capabilities.supportsRelogin && (
           <span className="cz-mg-reason" title={reloginReason ?? undefined}>
             {reloginReason}
@@ -275,27 +329,23 @@ export function AccountsPage({
     );
 
     return (
-      <div key={account.id} className="cz-mg-row-wrap">
+      <div key={account.id} className="cz-mg-row-wrap" data-quota-tone={summaryTone}>
         <AccountRow
           model={{
             key: account.id,
             title,
             plan: meta?.plan,
             note: meta?.note ?? (!account.capabilities.supportsQuota ? '此类型不支持额度查询' : undefined),
+            flag,
             active: account.isDefault,
             disabled: account.disabled,
             badges: account.displayGroup ? [{ text: account.displayGroup }] : [],
-            summary: meta?.summary ?? { kind: 'none' },
+            summary,
             hasQuota: account.capabilities.supportsQuota,
             shown: account.shown,
-            detail: meta?.detail ?? null,
+            detail: detailNode,
             menu,
-            problem: problemText
-              ? {
-                text: reloginReason ? `${problemText}（${reloginReason}）` : problemText,
-                action: reloginReason ? undefined : { label: '重新登录', onClick: () => onRelogin(account) },
-              }
-              : undefined,
+            problem,
             remove: {
               confirmText: `移除「${title}」？`,
               note: '只从列表移除，凭据和历史记录保留。',

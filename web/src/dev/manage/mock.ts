@@ -33,6 +33,9 @@ export type MockScene =
   | 'default'
   | 'empty'
   | 'resume'
+  | 'quota-75'
+  | 'quota-90'
+  | 'quota-rejected'
   | 'need-vm'
   | 'installing'
   | 'install-failed'
@@ -320,10 +323,27 @@ function makeInitialAccounts(
       id: 'acc-claude-err',
       family: 'claude',
       kind: 'claude',
-      label: '测试失效号',
+      label: '节点超时号',
       place: 'vm',
       route: { place: 'vm', via: 'node', nodeId: 'node-sg' },
       routeProblem: '节点「新加坡节点」连接超时',
+      disabled: false,
+      loggedIn: false,
+      isDefault: false,
+      delegateDefaults: [],
+      displayGroup: null,
+      maxRuns: null,
+      shown: true,
+      movedTo: null,
+      capabilities: getCapFor('claude'),
+    },
+    {
+      id: 'acc-claude-relogin',
+      family: 'claude',
+      kind: 'claude',
+      label: '过期需重登',
+      place: 'host',
+      route: { place: 'host' },
       disabled: false,
       loggedIn: false,
       isDefault: false,
@@ -403,13 +423,41 @@ function makeInitialAccounts(
       capabilities: getCapFor('dsh'),
     },
   ];
+  const now = Date.now();
   const meta: Record<string, AccountDisplayMeta> = {
-    default: { title: 'demo-main@example.test', plan: 'Max', summary: { kind: 'pct', left: 74, reset: '3h 后重置' } },
-    'acc-claude-vm': { title: 'demo-work@example.test', plan: 'Pro', summary: { kind: 'pct', left: 91, reset: '4h 后重置' } },
-    'acc-claude-err': { title: 'demo-expired@example.test', plan: 'Pro', summary: { kind: 'fail' } },
+    default: {
+      title: 'demo-main@example.test',
+      plan: 'Max',
+      summary: { kind: 'pct', left: 74, reset: '3h 后重置' },
+      quotaWindows: [
+        { key: '5h', label: '5h', usedPercent: 26, resetsAt: now + 3 * 3600_000 },
+        { key: '7d', label: '本周', usedPercent: 18, resetsAt: now + 4 * 86400_000 },
+      ],
+    },
+    'acc-claude-vm': {
+      title: 'demo-work@example.test',
+      plan: 'Pro',
+      summary: { kind: 'pct', left: 91, reset: '4h 后重置' },
+      quotaWindows: [
+        { key: '5h', label: '5h', usedPercent: 9, resetsAt: now + 4 * 3600_000 },
+        { key: '7d', label: '本周', usedPercent: 35, resetsAt: now + 5 * 86400_000 },
+      ],
+    },
+    'acc-claude-err': { title: 'demo-node-down@example.test', plan: 'Pro', summary: { kind: 'fail' } },
+    'acc-claude-relogin': { title: 'demo-expired@example.test', plan: 'Pro', summary: { kind: 'fail' } },
     'acc-api-1': { title: 'api.example.test', plan: 'API', summary: { kind: 'none' } },
-    'acc-kiro-1': { title: 'demo-kiro@example.test', plan: 'Free', summary: { kind: 'pct', left: 84 } },
-    'acc-codex-1': { title: 'demo-codex@example.test', plan: 'Plus', summary: { kind: 'pct', left: 66 } },
+    'acc-kiro-1': {
+      title: 'demo-kiro@example.test',
+      plan: 'Free',
+      summary: { kind: 'pct', left: 84 },
+      quotaWindows: [{ key: 'month', label: '本月', usedPercent: 16, resetsAt: now + 12 * 86400_000 }],
+    },
+    'acc-codex-1': {
+      title: 'demo-codex@example.test',
+      plan: 'Plus',
+      summary: { kind: 'pct', left: 66 },
+      quotaWindows: [{ key: '5h', label: '5h', usedPercent: 34, resetsAt: now + 2 * 3600_000 }],
+    },
     'acc-dsh-1': { title: 'demo-dsh@example.test', plan: 'Standard', summary: { kind: 'money', text: '¥42.50' } },
   };
   return { accounts, meta };
@@ -610,6 +658,39 @@ export function createMockManageClient(
     route: a.route ? { ...a.route } : null,
   }));
   const metaMap: Record<string, AccountDisplayMeta> = { ...init.meta };
+  const nowTs = Date.now();
+  if (scene === 'quota-75') {
+    metaMap.default = {
+      title: 'demo-warn75@example.test',
+      plan: 'Pro',
+      summary: { kind: 'pct', left: 25, reset: '2h 后重置' },
+      quotaWindows: [
+        { key: '5h', label: '5h', usedPercent: 75, resetsAt: nowTs + 2 * 3600_000 },
+        { key: '7d', label: '本周', usedPercent: 40, resetsAt: nowTs + 4 * 86400_000 },
+      ],
+    };
+  } else if (scene === 'quota-90') {
+    metaMap.default = {
+      title: 'demo-crit90@example.test',
+      plan: 'Pro',
+      summary: { kind: 'pct', left: 10, reset: '1h 后重置' },
+      quotaWindows: [
+        { key: '5h', label: '5h', usedPercent: 90, resetsAt: nowTs + 3600_000 },
+        { key: '7d', label: '本周', usedPercent: 78, resetsAt: nowTs + 3 * 86400_000 },
+      ],
+    };
+  } else if (scene === 'quota-rejected') {
+    metaMap.default = {
+      title: 'demo-rejected@example.test',
+      plan: 'Max',
+      summary: { kind: 'pct', left: 80, reset: '3h 后重置' },
+      flag: { text: '上游已拒绝请求', tone: 'danger' },
+      quotaWindows: [
+        { key: '5h', label: '5h', usedPercent: 20, reported: 'critical', resetsAt: nowTs + 3 * 3600_000 },
+        { key: '7d', label: '本周', usedPercent: 30, resetsAt: nowTs + 4 * 86400_000 },
+      ],
+    };
+  }
   let nodes: TopologyNode[] = isEmpty ? [] : makeInitialNodes();
   let subscriptions: TopologySubscription[] = isEmpty ? [] : makeInitialSubs();
   let vm: EngineVmStatus = (isEmpty || options.vmMissing || scene === 'need-vm' || scene === 'install-failed')

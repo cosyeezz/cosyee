@@ -348,6 +348,26 @@ export function ManageDialog({
                 statusNotice={statusNotice}
                 onStartAdd={startAdd}
                 onRelogin={startRelogin}
+                onRetryRoute={(a) => {
+                  const r = effectiveRoute(a);
+                  setStatusNotice(`正在重试「${titleOf(a)}」的节点连接…`);
+                  void (async () => {
+                    try {
+                      if (r.place === 'vm' && r.via === 'node') {
+                        await client.testNodes([r.nodeId]);
+                      }
+                      const res = await client.testAccount(a.id);
+                      await loadSnapshot();
+                      setStatusNotice(
+                        res.ok
+                          ? `「${titleOf(a)}」节点连接已恢复（${res.ms}ms）`
+                          : `「${titleOf(a)}」节点仍连不上：${res.error ?? '请换一个节点'}`,
+                      );
+                    } catch (e) {
+                      setStatusNotice(e instanceof Error ? e.message : '重试失败');
+                    }
+                  })();
+                }}
                 onResumeFlow={(id) => void loginFlow.open(id)}
                 onCancelFlow={(id) => void loginFlow.cancel(id)}
                 onChangeRoute={handleChangeRoute}
@@ -419,15 +439,17 @@ export function ManageDialog({
         document.body,
       )}
 
-      {(activeFlow || draft) && (
+      {(activeFlow || loginFlow.openFlowId || draft) && (
         <LoginDialog
-          key={activeFlow ? activeFlow.flowId : `draft-${draft?.kind}-${draft?.accountId ?? 'new'}`}
+          key={activeFlow ? activeFlow.flowId : loginFlow.openFlowId ? `loading-${loginFlow.openFlowId}` : `draft-${draft?.kind}-${draft?.accountId ?? 'new'}`}
           flow={activeFlow}
-          draft={draft}
-          capabilities={capabilitiesMap[activeFlow?.kind ?? draft!.kind]}
+          loading={!!loginFlow.openFlowId && !activeFlow}
+          draft={loginFlow.openFlowId ? null : draft}
+          capabilities={capabilitiesMap[activeFlow?.kind ?? draft?.kind ?? kind]}
           env={env}
           accountTitle={activeAccount ? titleOf(activeAccount) : draft?.accountTitle}
           busy={loginFlow.busy}
+          cancelling={loginFlow.cancelling}
           error={loginFlow.error}
           pollError={loginFlow.pollError}
           loginView={loginView}

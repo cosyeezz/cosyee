@@ -386,13 +386,12 @@ function DraftLoginDialog({
       title={title}
       size="lg"
       dismiss="form"
-      guard={dirty ? KEEP_FORM : null}
-      busy={busy}
+      guard={dirty && !busy ? KEEP_FORM : null}
       onClose={onClose}
       className="cz-mg-login"
       footer={(d: DialogHandle) => (
         <>
-          <Button disabled={busy} onClick={d.close}>取消</Button>
+          <Button onClick={d.close}>{busy ? '先关窗口' : '取消'}</Button>
           <Button
             type="submit"
             form={formId}
@@ -459,6 +458,8 @@ function DraftLoginDialog({
 export interface LoginDialogProps {
   /** 进行中的流程视图（与 draft 二选一） */
   flow?: LoginFlowView | null;
+  /** 正在读取目标流程（例如刚切换流程时），此时绝不展示旧流程内容 */
+  loading?: boolean;
   /** 尚未开始的表单草稿 */
   draft?: LoginDraft | null;
   capabilities?: AccountCapabilities;
@@ -466,6 +467,8 @@ export interface LoginDialogProps {
   /** 原账号标题（重登或换位置时用于标题显示） */
   accountTitle?: string;
   busy: boolean;
+  /** 正在执行取消请求（仅防重复点取消，不与 busy 互斥） */
+  cancelling?: boolean;
   error: string | null;
   pollError?: string | null;
   /** 可选外部登录画面（如内置浏览器画面流） */
@@ -488,11 +491,13 @@ export interface LoginDialogProps {
 export function LoginDialog(props: LoginDialogProps) {
   const {
     flow,
+    loading = false,
     draft,
     capabilities,
     env,
     accountTitle,
     busy,
+    cancelling = false,
     error,
     pollError,
     loginView,
@@ -507,6 +512,22 @@ export function LoginDialog(props: LoginDialogProps) {
     onCancel,
     onAddNode,
   } = props;
+
+  if (!flow && loading) {
+    return (
+      <Dialog
+        title="正在读取登录进度"
+        size="lg"
+        dismiss="form"
+        onClose={onHide}
+        className="cz-mg-login"
+        footer={(d: DialogHandle) => <Button onClick={d.close}>关闭</Button>}
+      >
+        <LoginLead>正在读取登录进度…</LoginLead>
+        <Progress label="读取进度" />
+      </Dialog>
+    );
+  }
 
   if (!flow && draft) {
     return (
@@ -547,7 +568,7 @@ export function LoginDialog(props: LoginDialogProps) {
       );
       foot = () => (
         <>
-          <Button disabled={busy} onClick={() => void onCancel(flow.flowId)}>取消</Button>
+          <Button disabled={cancelling} loading={cancelling} onClick={() => void onCancel(flow.flowId)}>取消</Button>
           <Button
             variant="primary"
             data-autofocus
@@ -570,7 +591,7 @@ export function LoginDialog(props: LoginDialogProps) {
       );
       foot = (d) => (
         <>
-          <Button variant="ghost" disabled={busy} onClick={() => void onCancel(flow.flowId)}>取消登录</Button>
+          <Button variant="ghost" disabled={cancelling} loading={cancelling} onClick={() => void onCancel(flow.flowId)}>取消登录</Button>
           <Button data-autofocus onClick={d.close}>在后台继续</Button>
         </>
       );
@@ -580,7 +601,7 @@ export function LoginDialog(props: LoginDialogProps) {
       body = <DialogError>{flow.error ?? '虚拟机没有装好'}</DialogError>;
       foot = (d) => (
         <>
-          <Button variant="ghost" disabled={busy} onClick={() => void onCancel(flow.flowId)}>放弃</Button>
+          <Button variant="ghost" disabled={cancelling} loading={cancelling} onClick={() => void onCancel(flow.flowId)}>放弃</Button>
           <Button onClick={d.close}>稍后再试</Button>
           <Button variant="primary" data-autofocus loading={busy} onClick={() => void onRetry(flow.flowId)}>
             重新安装
@@ -597,7 +618,7 @@ export function LoginDialog(props: LoginDialogProps) {
       );
       foot = (d) => (
         <>
-          <Button variant="ghost" disabled={busy} onClick={() => void onCancel(flow.flowId)}>放弃</Button>
+          <Button variant="ghost" disabled={cancelling} loading={cancelling} onClick={() => void onCancel(flow.flowId)}>放弃</Button>
           <Button onClick={d.close}>稍后重启</Button>
           <Button variant="primary" data-autofocus loading={busy} onClick={() => void onRetry(flow.flowId)}>
             我已重启
@@ -616,7 +637,7 @@ export function LoginDialog(props: LoginDialogProps) {
       );
       foot = (d) => (
         <>
-          <Button variant="ghost" disabled={busy} onClick={() => void onCancel(flow.flowId)}>取消登录</Button>
+          <Button variant="ghost" disabled={cancelling} loading={cancelling} onClick={() => void onCancel(flow.flowId)}>取消登录</Button>
           <Button onClick={d.close}>在后台继续</Button>
         </>
       );
@@ -692,7 +713,7 @@ export function LoginDialog(props: LoginDialogProps) {
       );
       foot = (d) => (
         <>
-          <Button variant="ghost" disabled={busy} onClick={() => void onCancel(flow.flowId)}>
+          <Button variant="ghost" disabled={cancelling} loading={cancelling} onClick={() => void onCancel(flow.flowId)}>
             取消登录
           </Button>
           <Button onClick={d.close}>在后台继续</Button>
@@ -789,7 +810,6 @@ export function LoginDialog(props: LoginDialogProps) {
       title={title}
       size="lg"
       dismiss={active ? 'form' : 'outside'}
-      busy={busy}
       onClose={onHide}
       footer={foot}
       className="cz-mg-login"

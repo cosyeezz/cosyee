@@ -5,17 +5,31 @@ import type {
   LoginFlowView,
   TopologyNode,
   TopologySubscription,
+  UsageSeverity,
 } from '@cosyee/shared';
 import type { RowSummary } from '../sidebar/AccountManagerRow';
 
 export type ManageTab = 'accounts' | 'nodes' | 'vm';
+
+/** 单条额度窗口输入（统一用 @cosyee/shared 的 quotaSeverity 计算严重度） */
+export interface AccountQuotaItem {
+  key: string;
+  label: string;
+  /** 已用百分比 0–100 */
+  usedPercent: number;
+  /** 上游明确上报的严重度（如 'critical' 表示上游拒绝请求），只会加重颜色 */
+  reported?: UsageSeverity;
+  resetsAt?: number | null;
+}
 
 /** 账号在列表行里的可选展示补充（额度/套餐等由 8c 额度服务提供） */
 export interface AccountDisplayMeta {
   title?: string;
   plan?: string | null;
   note?: string;
+  flag?: { text: string; tone: 'warn' | 'danger' };
   summary?: RowSummary;
+  quotaWindows?: readonly AccountQuotaItem[];
   detail?: ReactNode;
   problemText?: string | null;
 }
