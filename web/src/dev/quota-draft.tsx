@@ -5,6 +5,7 @@
 // A「细条清单」：第二行细条 + 剩余百分比
 // B「大数字」：右侧剩余百分比放大、跨两行，第二行只有细条
 import { useEffect, useLayoutEffect, type CSSProperties, type PointerEvent } from 'react';
+import { quotaRemainTone } from '@cosyee/shared';
 import { BrandIcon, type BrandKind } from '../ui/icons/BrandIcon';
 import { Icon } from '../ui/icons/Icon';
 import './quota-draft.css';
@@ -63,8 +64,7 @@ const GROUPS: Group[] = [
   },
 ];
 
-type Tone = 'ok' | 'warn' | 'danger';
-const toneOf = (left: number): Tone => (left <= 0 ? 'danger' : left <= 20 ? 'warn' : 'ok');
+const toneOf = quotaRemainTone;
 
 function useTheme() {
   useLayoutEffect(() => {

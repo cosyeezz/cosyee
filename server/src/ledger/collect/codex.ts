@@ -1,21 +1,8 @@
 // Codex 额度快照采集：将 account/rateLimits/updated（及探测结果）解析出的 CodexQuota 写入账本。
-import type { CodexQuota, CodexQuotaWindow, LedgerAccountKind, LedgerWindowKind } from '@cosyee/shared';
-import { FIVE_HOURS_MS, WEEK_MS, ledger } from '../sink.js';
+import type { CodexQuota, CodexQuotaWindow, LedgerAccountKind } from '@cosyee/shared';
+import { classifyCodexWindow } from '@cosyee/shared';
+import { ledger } from '../sink.js';
 import { clampPercent } from './common.js';
-
-function classifyCodexWindow(
-  w: CodexQuotaWindow,
-  slot: 'primary' | 'secondary',
-): { kind: LedgerWindowKind; windowMs: number } {
-  const mins = w.windowMins;
-  if (typeof mins === 'number' && Number.isFinite(mins) && mins > 0) {
-    const kind: LedgerWindowKind = mins <= 300 ? 'session' : mins >= 10080 ? 'weekly' : slot === 'primary' ? 'session' : 'weekly';
-    return { kind, windowMs: Math.round(mins * 60_000) };
-  }
-  return slot === 'primary'
-    ? { kind: 'session', windowMs: FIVE_HOURS_MS }
-    : { kind: 'weekly', windowMs: WEEK_MS };
-}
 
 /**
  * 将 Codex 限额快照写入账本。API Key 账号无订阅额度窗口，直接跳过。
@@ -39,7 +26,7 @@ export function recordCodexRateLimits(
       ];
       for (const [slot, w] of slots) {
         if (!w) continue;
-        const { kind, windowMs } = classifyCodexWindow(w, slot);
+        const { kind, windowMs } = classifyCodexWindow(w.windowMins, slot);
         ledger.snapshot({
           backend: 'codex',
           account: accountId,

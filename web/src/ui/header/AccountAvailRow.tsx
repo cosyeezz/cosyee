@@ -1,5 +1,6 @@
 // 账号行内容：名字 +「当前」「推荐」标记 + 右侧可用性结论，下面一行是各额度窗口的剩余（统一显示剩余 %）。
 // 切换框的单选行和交接框的账号下拉共用；compact 时只有一行（下拉按钮里用）。
+import { quotaRemainTone } from '@cosyee/shared';
 import { resetShort } from '../usage/format';
 import { Badge } from '../kit';
 import { availText, type AccountAvail } from './accountAvail';
@@ -16,7 +17,10 @@ export interface AccountAvailRowProps {
   now?: number;
 }
 
-const winTone = (remain: number) => (remain <= 0 ? ' is-out' : remain < 20 ? ' is-low' : '');
+const winTone = (remain: number) => {
+  const tone = quotaRemainTone(remain);
+  return tone === 'danger' ? ' is-out' : tone === 'warn' ? ' is-low' : '';
+};
 
 export function AccountAvailRow({ label, avail, note, current, recommended, compact, now = Date.now() }: AccountAvailRowProps) {
   const text = availText(avail, note, now);
