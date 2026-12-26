@@ -127,6 +127,8 @@ export class Session implements EngineSession {
   private temporaryCompaction: unknown;
   private queueHeld = false;
   private queueRecovery?: QueueRecovery;
+  /** 为应用新设置换进程时保管的续发资格，暂停会一并作废 */
+  private carriedRecovery?: QueueRecovery;
   private pendingDelivery?: Delivery;
   private get pending() { return this.pendingDelivery; }
   private set pending(next: Delivery | undefined) {
@@ -1905,11 +1907,16 @@ export class Session implements EngineSession {
     if (this.suspended || this.failedStart || this.busy || this.unknown.size || !this.live) return;
     if (this.restart) {
       const held = this.queueRecovery;
-      const carry = held && this.currentRecovery(held) ? held : undefined;
-      const live = await this.start();
-      // 只为应用新设置换进程，记录和队列都没变时，暂扣项的续发资格跟到新进程。
-      const next = carry && { ...carry, live, generation: this.generation };
-      if (next && this.currentRecovery(next)) this.queueRecovery = next;
+      this.carriedRecovery = held && this.currentRecovery(held) ? held : undefined;
+      try {
+        const live = await this.start();
+        // 只为应用新设置换进程，记录和队列都没变时，暂扣项的续发资格跟到新进程。
+        const next = this.carriedRecovery && { ...this.carriedRecovery, live, generation: this.generation };
+        if (next && this.currentRecovery(next)) this.queueRecovery = next;
+      } finally { this.carriedRecovery = undefined; }
+      // 换进程期间提交的撤回、换号和新消息排在本次之后，先让它们执行，再决定发哪一条。
+      this.schedule();
+      return;
     }
     const item = this.activeQueue[0];
     if (!item || this.queueHeld) return;
@@ -2266,6 +2273,8 @@ export class Session implements EngineSession {
   suspend(): Promise<boolean> {
     // 在发出中断前锁住旧回合；连续中断或驱动退出都不能解除暂停。
     this.suspended ??= this.current.turn?.turnId ?? this.prompting?.delivery.turnId;
+    // 两轮之间没有回合可锁，暂扣的消息不再自动续发。
+    this.queueRecovery = this.carriedRecovery = undefined;
     return this.interrupt();
   }
 

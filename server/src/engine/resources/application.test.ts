@@ -1179,4 +1179,101 @@ describe('生产解析器传递 delegateTuning 与五家真实驱动生效', () 
       await fake.driver.dispose();
     }
   });
+
+  it.each(['新发', '撤回', '暂停', '换号'] as const)('返工8：换进程期间提交的%s先执行，再决定是否续发暂扣的下一条', async action => {
+    const fake = createFakeCodexDriver(root);
+    let startCount = 0;
+    let open!: () => void;
+    const gate = new Promise<void>(resolve => { open = resolve; });
+    const adapter = makeTestAdapter('codex', async (spec, emit) => {
+      if (++startCount === 2) await gate;
+      return fake.driver.start({ ...spec, account: { accountId: 'a', home: accountDir, env: {} }, model: 'gpt-5.5' }, emit);
+    });
+    const accounts = adapter.accounts;
+    adapter.accounts = async () => [...await accounts(),
+      { ref: { type: 'codex' as const, machine: 'local', accountId: 'b' }, label: 'b', state: 'ready' as const, isDefault: false }];
+    adapter.migrate = async ({ native }) => native;
+    const registry = createHostTestRegistry([adapter], { resources: createTestResources({ mcp: [], skills: [], cosyeeTools: [] }) });
+    const sid = randomUUID();
+    const account = { machine: 'local', type: 'codex' as const, accountId: 'a' };
+    const texts = () => fake.rpcCalls.filter(c => c.method === 'turn/start').map(c => /first|second|third/.exec(JSON.stringify(c.params))?.[0]);
+    const settle = () => new Promise(resolve => setTimeout(resolve, 60));
+    try {
+      registry.store.save({ sessionId: sid, kind: 'chat', account, cwd, model: 'gpt-5.5', resources: {}, revision: 0, createdAt: 1, lastActiveAt: 1 });
+      const item = (text: string) => ({ messageId: text, mode: 'queue' as const, at: 1, content: [{ type: 'text' as const, text }] });
+      registry.store.enqueue(sid, item('first'));
+      registry.store.enqueue(sid, { ...item('second'), state: 'held', heldReason: 'restart' });
+      const s = (await registry.session(sid)) as unknown as RuntimeSession;
+      await s.resumeQueue(() => true);
+      await s.configure({ resources: { tuning: { allow: ['goals'] } } });
+      fake.releaseTurns();
+      await vi.waitFor(() => expect(startCount).toBe(2), { interval: 5 });
+      const before = texts();
+      const done: Promise<unknown> = action === '新发' ? s.send(item('third')) : action === '撤回' ? s.unqueue('second')
+        : action === '暂停' ? s.suspend() : s.configure({ account: { ...account, accountId: 'b' } });
+      open();
+      const result = await done;
+      await settle();
+      expect(before).toEqual(['first']);
+      if (action === '新发') {
+        // 用户新发消息会放行因重启暂扣的消息，按原顺序各发一次。
+        await vi.waitFor(() => expect(texts()).toEqual(['first', 'second']), { interval: 5 });
+        fake.releaseTurns();
+        await vi.waitFor(() => expect(texts()).toEqual(['first', 'second', 'third']), { interval: 5 });
+        return;
+      }
+      expect(texts()).toEqual(['first']);
+      expect(s.state().queue.map(q => q.messageId)).toEqual(action === '撤回' ? [] : ['second']);
+      if (action === '撤回') expect(result).toBe(true);
+      if (action === '换号') expect(registry.store.get(sid)?.account.accountId).toBe('b');
+    } finally {
+      open();
+      fake.releaseTurns();
+      await registry.dispose();
+      await fake.driver.dispose();
+    }
+  });
+
+  it('返工8：部分资源失败保留旧版本号；模型没变不退回；换模型没存成不清窗口', async () => {
+    const fake = createFakeCodexDriver(root);
+    const adapter = makeTestAdapter('codex', async (spec, emit) =>
+      fake.driver.start({ ...spec, account: { accountId: 'a', home: accountDir, env: {} }, model: 'gpt-5.5' }, emit));
+    const models = async () => ['gpt-5.5', 'other'].map(id => ({ id, label: id, efforts: [] }));
+    const create = adapter.createDriver;
+    adapter.createDriver = async (...a) => ({ ...await create(...a), models });
+    const registry = createHostTestRegistry([adapter], { resources: createTestResources({ mcp: [], skills: [], cosyeeTools: [] }) });
+    try {
+      const eng = await registry.get('codex');
+      const s = (await eng.open({ cwd, kind: 'chat', unattended: false, model: 'gpt-5.5', resources: {} })) as unknown as RuntimeSession;
+      await s.start();
+      const patches: string[][] = [];
+      let reply: Awaited<ReturnType<DriverSession['configure']>> = {};
+      s.live!.configure = async p => { patches.push(Object.keys(p)); return reply; };
+      const failSave = () => {
+        const save = registry.store.save.bind(registry.store);
+        registry.store.save = () => { registry.store.save = save; throw fault('INTERNAL', 'store-save-failed'); };
+      };
+
+      const { revision } = s.activeResources!;
+      reply = { tools: { effective: 'now', error: { code: 'INTERNAL', message: 'refused', retryable: false } }, mcp: { effective: 'now' } };
+      await s.configure({ resources: { tools: { disable: ['x'] }, mcp: { add: [{ name: 'ok', transport: 'stdio', command: 'fake-mcp' }] } } });
+      expect(s.activeResources!.mcp.map(m => m.name)).toEqual(['ok']);
+      expect(s.activeResources!.revision).toBe(revision);
+
+      patches.length = 0;
+      reply = { model: { effective: 'now' }, tools: { effective: 'now' } };
+      failSave();
+      await expect(s.configure({ model: 'gpt-5.5', resources: { readOnly: true } })).rejects.toThrow('store-save-failed');
+      expect(patches.slice(1)).toEqual([['resources']]);
+
+      s.stream.publish('context', { usedTokens: 1000, windowTokens: 400_000, percent: 0.25, estimated: false, asOf: Date.now() });
+      reply = { model: { effective: 'next-start' } };
+      failSave();
+      await expect(s.configure({ model: 'other' })).rejects.toThrow('store-save-failed');
+      expect(s.state().context?.windowTokens).toBe(400_000);
+    } finally {
+      await registry.dispose();
+      await fake.driver.dispose();
+    }
+  });
 });
