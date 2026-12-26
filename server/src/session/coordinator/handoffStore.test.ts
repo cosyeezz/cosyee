@@ -143,6 +143,15 @@ it('损坏 JSON 和未知状态分别报告编号，不影响其他来源恢复'
   expect(warn).toHaveBeenCalledTimes(2);
 });
 
+it('扫描后被别处推进的损坏记录不改回已中断', () => {
+  const { db, store } = open();
+  const { id, version } = store.begin('s', 'r');
+  db.exec(`UPDATE handoffs SET data='{' WHERE s='s'`);
+  vi.spyOn(console, 'warn').mockImplementation(() => { db.exec(`UPDATE handoffs SET state='cancelled', version=version+1`); });
+  expect(store.unfinished()).toEqual([]);
+  expect(db.prepare('SELECT state, version FROM handoffs WHERE id=?').get(id)).toEqual({ state: 'cancelled', version: version + 1 });
+});
+
 it('两个连接并发推进同一版本，只有一个成功', async () => {
   const path = file();
   const { store } = open(path);

@@ -214,6 +214,64 @@ it('同行正文已有的编号不重复，仍带回其他未读编号', async (
   expect(text).toContain(`result_id ${ids[1]}`);
 });
 
+it('正文已写了唯一的未读编号时，这条送达后压缩就收尾，下一条不再补', async () => {
+  const id = 'res_' + 'a'.repeat(32);
+  const sessionId = randomUUID();
+  const jobs = new DelegateJobs({ sessionId, persist: { load: () => ({ jobs: [], pendingNotifications: [],
+    unreadNotifications: [{ resultId: id, conversationId: 'finished', status: 'done', result: '' }] }) } as never });
+  const h = await open({ sessionId, engine: 'pi', jobs, notes: '' });
+  h.main.send('/compact', config);
+  await expect.poll(() => h.progress.at(-1)?.phase, { timeout: 3000 }).toBe('done');
+  expect(await sendAndWait(h, `读取 ${id}`)).toBe(`读取 ${id}`);
+  expect(h.record()).toBeUndefined();
+  expect(await sendAndWait(h, '下一条')).toBe('下一条');
+});
+
+it.each(['f', '_x'])('正文里的编号后面多了 %s 就不算写过，仍补回真正的编号', async tail => {
+  const id = 'res_' + 'a'.repeat(32);
+  const sessionId = randomUUID();
+  const jobs = new DelegateJobs({ sessionId, persist: { load: () => ({ jobs: [], pendingNotifications: [],
+    unreadNotifications: [{ resultId: id, conversationId: 'finished', status: 'done', result: '' }] }) } as never });
+  const h = await open({ sessionId, engine: 'pi', jobs });
+  await finishCompact(h);
+  expect(await sendAndWait(h, `读取 ${id}${tail}`)).toContain(`result_id ${id}\n`);
+});
+
+it.each(['', '【纪要】选甲'])('恢复中断回合时原文已有的编号不重复，开轮后压缩收尾（纪要：%s）', async notes => {
+  const sessionId = randomUUID();
+  const id = 'res_' + 'a'.repeat(32);
+  const jobs = new DelegateJobs({ sessionId, persist: { load: () => ({ jobs: [], pendingNotifications: [],
+    unreadNotifications: [{ resultId: id, conversationId: 'finished', status: 'done', result: '' }] }) } as never });
+  const h = await open({ sessionId, claude: true, jobs, notes });
+  h.main.send('/compact', config);
+  await expect.poll(() => h.progress.at(-1)?.phase, { timeout: 3000 }).toBe('done');
+  expect(h.record()).toMatchObject({ stage: 'inject' });
+  const session = await h.f.registry.session(sessionId);
+  const busy = vi.spyOn(session, 'busy', 'get').mockReturnValue(true);
+  const resume = vi.spyOn(session, 'resumeInterrupted').mockResolvedValue(undefined);
+  try {
+    await h.main.resumeInterrupted('old', `原文 ${id}`, () => true);
+    expect(resume.mock.calls.map(([, text]) => text)).toEqual([notes ? `${notes}\n\n原文 ${id}` : `原文 ${id}`]);
+    expect(h.record()).toBeUndefined();
+  } finally { resume.mockRestore(); busy.mockRestore(); }
+});
+
+it('压缩后自动续接发送失败时，下一条消息仍带回纪要', async () => {
+  const h = await open();
+  h.f.script([{ kind: 'gate', id: 'turn' }]);
+  h.main.send('工作', config);
+  await expect.poll(() => h.f.requests.length, { interval: 10 }).toBe(1);
+  const session = await h.f.registry.session(h.sessionId);
+  const send = vi.spyOn(session, 'send').mockRejectedValueOnce(new Error('发送失败'));
+  try {
+    h.main.requestCompaction('重点');
+    h.f.release('turn');
+    await expect.poll(() => send.mock.calls.length === 1 && h.main.status === 'idle', { interval: 10 }).toBe(true);
+    expect(send.mock.calls[0]![0].meta?.compactInject).toBeTruthy();
+  } finally { send.mockRestore(); }
+  expect(await sendAndWait(h, '继续')).toContain('【纪要】选甲');
+});
+
 it.each(['send', 'sendSteer'] as const)('压缩后 %s 返回 duplicate 时下一条消息仍带回纪要', async method => {
   const h = await open();
   h.f.script([{ kind: 'gate', id: 'turn' }]);
