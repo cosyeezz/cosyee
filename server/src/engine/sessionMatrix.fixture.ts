@@ -7,6 +7,7 @@ import { createInterface } from 'node:readline';
 import { PassThrough } from 'node:stream';
 import type { EngineType } from '@cosyee/shared';
 import { vi } from 'vitest';
+import type { PiAccounts } from '../accounts/pi.js';
 import type { DriverContext, DriverProcess, DriverSpawnOptions } from './contract.js';
 import { FakeCli } from './adapters/acp/fake.js';
 import { createAgyAdapter } from './adapters/agy/index.js';
@@ -16,9 +17,9 @@ import { createCodeBuddyAdapter } from './adapters/codebuddy/index.js';
 import { createCodexAdapter } from './adapters/codex/index.js';
 import { createDshAdapter } from './adapters/dsh/index.js';
 import { createKiroCliAdapter } from './adapters/kirocli/index.js';
-import { createPiAdapter } from './adapters/pi/index.js';
 import { openSession } from './consumers/session.js';
 import { runTurn } from './consumers/turn.js';
+import { piPlacement } from './host/piPlacement.js';
 import { createUsageLedger } from './host/usageLedger.js';
 import { UsageLedgerIndex } from './host/usageLedgerIndex.js';
 import { createResourceResolver } from './resources/application.js';
@@ -36,6 +37,7 @@ export interface SpawnRecord {
   pid: number;
   command: string;
   args: string[];
+  cwd?: string;
   envKeys: string[];
   env: Record<string, string | undefined>;
 }
@@ -47,6 +49,13 @@ export interface LedgerRecord {
   model: string | null;
 }
 
+export interface RetryObservation {
+  spawns: number;
+  closed: boolean;
+  reloaded: boolean;
+  resent: boolean;
+}
+
 export interface CellObservation {
   engine: MatrixEngine;
   mode: MatrixMode;
@@ -55,8 +64,10 @@ export interface CellObservation {
   envKeys: string[];
   markers: Record<string, unknown>;
   pooled: boolean;
+  preTurnIdleDelayMs: number | null;
+  preTurnIdleStopped: boolean;
   idleDelaysMs: number[];
-  retryReopen: boolean;
+  idleEvictionStopped: boolean;
   ledgerCount: number;
   ledgerLayer: string | null;
 }
@@ -80,6 +91,16 @@ function escapeRegExp(text: string): string {
   return text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 }
 
+async function waitUntil(pred: () => boolean, timeoutMs = 500): Promise<boolean> {
+  if (pred()) return true;
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    await new Promise<void>(r => setImmediate(r));
+    if (pred()) return true;
+  }
+  return pred();
+}
+
 export function normalizeArgs(rawArgs: readonly string[], root: string, engine: MatrixEngine): string[] {
   const rootFwd = root.replaceAll('\\', '/');
   const rootBwd = root.replaceAll('/', '\\');
@@ -95,7 +116,6 @@ export function normalizeArgs(rawArgs: readonly string[], root: string, engine: 
     out = out.replace(/http:\/\/127\.0\.0\.1:\d+\/[^\s"']*/g, 'http://127.0.0.1:<PORT>/<TOKEN>');
     out = out.replace(/cosyee-[a-z]+-[^/\\]+/gi, m =>
       m.startsWith('cosyee-acp-') || m === 'cosyee-<HASH>' ? m : 'cosyee-<TMP>');
-    // 归一化系统临时目录路径（如 Pi oneshot 的 os.tmpdir()/cosyee-pi-oneshot-... 或 settings/patch 文件）
     const tmpFwd = tmpdir().replaceAll('\\', '/');
     out = out.replace(new RegExp(escapeRegExp(tmpFwd), 'gi'), '<TMP>');
     out = out.replace(/<TMP>\/[^/]+/g, '<TMP>/<DIR>');
@@ -106,7 +126,6 @@ export function normalizeArgs(rawArgs: readonly string[], root: string, engine: 
     const item = rawArgs[i];
     const prev = i > 0 ? rawArgs[i - 1] : '';
     if (engine === 'claude' && prev === '--settings') {
-      // 保留 --settings 的结构化内容在 markers 里单独断言，args 中仅归一为 <SETTINGS_JSON>
       result.push('<SETTINGS_JSON>');
       continue;
     }
@@ -142,7 +161,7 @@ export function normalizeArgs(rawArgs: readonly string[], root: string, engine: 
   return result;
 }
 
-/** 内存级 Codex app-server 假进程：完整支持 chat / delegate / automation / oneshot 的 JSON-RPC 往返。 */
+/** 内存级 Codex app-server 假进程：完整支持正常轮次与可重试错误注入（turn/completed status=failed）。 */
 class FakeCodexHub {
   nextPid = 5000;
   private threadSeq = 0;
@@ -227,9 +246,24 @@ class FakeCodexHub {
         case 'turn/start': {
           const threadId = p.threadId;
           const turnId = `codex-turn-${++this.threadSeq}`;
+          const text = String(p.input?.[0]?.text ?? '');
           send({ id: msg.id, result: { turn: { id: turnId } } });
           queueMicrotask(() => {
             send({ method: 'turn/started', params: { threadId, turn: { id: turnId } } });
+            if (text === 'trigger-retry-error') {
+              send({
+                method: 'turn/completed',
+                params: {
+                  threadId,
+                  turn: {
+                    id: turnId,
+                    status: 'failed',
+                    error: { message: 'rate limit exceeded', codexErrorInfo: 'UsageLimitExceeded' },
+                  },
+                },
+              });
+              return;
+            }
             send({
               method: 'thread/tokenUsage/updated',
               params: {
@@ -259,7 +293,7 @@ class FakeCodexHub {
   };
 }
 
-/** 内存级 Agy ACP 假进程：支持正常轮次与 model-retry（验证 delegate 是否触发 close+load 重载）。 */
+/** 内存级 Agy ACP 假进程：支持正常轮次与 MODEL_PLACEHOLDER 模型未就绪重试。 */
 class FakeAgyHub {
   nextPid = 6000;
   readonly procs: {
@@ -331,7 +365,7 @@ class FakeAgyHub {
           return;
         case 'session/prompt': {
           const text = String(p.prompt?.[0]?.text ?? '');
-          if (text === 'trigger-model-retry' && retryAttempts++ === 0) {
+          if (text === 'trigger-retry-error' && retryAttempts++ === 0) {
             send({
               method: 'session/update',
               params: {
@@ -380,14 +414,15 @@ export async function createMatrixHarness() {
     return dir;
   };
 
-  const dirs: Record<MatrixEngine, { main: string; delegate: string }> = {
-    claude: { main: await accountDir('claude', 'acc-main'), delegate: await accountDir('claude', 'acc-delegate') },
-    codex: { main: await accountDir('codex', 'acc-main'), delegate: await accountDir('codex', 'acc-delegate') },
-    agy: { main: await accountDir('agy', 'acc-main'), delegate: await accountDir('agy', 'acc-delegate') },
-    pi: { main: await accountDir('pi', 'acc-main'), delegate: await accountDir('pi', 'acc-delegate') },
-    codebuddy: { main: await accountDir('codebuddy', 'acc-main'), delegate: await accountDir('codebuddy', 'acc-delegate') },
-    dsh: { main: await accountDir('dsh', 'acc-main'), delegate: await accountDir('dsh', 'acc-delegate') },
-    kirocli: { main: await accountDir('kirocli', 'acc-main'), delegate: await accountDir('kirocli', 'acc-delegate') },
+  // 所有引擎均构造三个账号：acc-first 放第一位且可用但非默认，acc-main 放第二位为默认，acc-delegate 为委派默认
+  const dirs: Record<MatrixEngine, { first: string; main: string; delegate: string }> = {
+    claude: { first: await accountDir('claude', 'acc-first'), main: await accountDir('claude', 'acc-main'), delegate: await accountDir('claude', 'acc-delegate') },
+    codex: { first: await accountDir('codex', 'acc-first'), main: await accountDir('codex', 'acc-main'), delegate: await accountDir('codex', 'acc-delegate') },
+    agy: { first: await accountDir('agy', 'acc-first'), main: await accountDir('agy', 'acc-main'), delegate: await accountDir('agy', 'acc-delegate') },
+    pi: { first: await accountDir('pi', 'acc-first'), main: await accountDir('pi', 'acc-main'), delegate: await accountDir('pi', 'acc-delegate') },
+    codebuddy: { first: await accountDir('codebuddy', 'acc-first'), main: await accountDir('codebuddy', 'acc-main'), delegate: await accountDir('codebuddy', 'acc-delegate') },
+    dsh: { first: await accountDir('dsh', 'acc-first'), main: await accountDir('dsh', 'acc-main'), delegate: await accountDir('dsh', 'acc-delegate') },
+    kirocli: { first: await accountDir('kirocli', 'acc-first'), main: await accountDir('kirocli', 'acc-main'), delegate: await accountDir('kirocli', 'acc-delegate') },
   };
 
   const fakeClaude = new FakeClaude(claudeBase);
@@ -411,6 +446,7 @@ export async function createMatrixHarness() {
         pid,
         command,
         args: [...args],
+        cwd: options?.cwd,
         envKeys: extractEnvKeys(options?.env),
         env: { ...(options?.env ?? {}) },
       });
@@ -420,10 +456,13 @@ export async function createMatrixHarness() {
 
   const emptyPluginDir = path.join(root, 'empty-plugin');
   await mkdir(emptyPluginDir, { recursive: true });
-  const resources = createResourceResolver(() => ({
+  // 仅为 Codex 挂载一个外部 HTTP MCP，以观察 thread/start 中 default_tools_approval_mode 在四种模式下的差异
+  const resources = createResourceResolver(r => ({
     configDir: claudeBase,
     pluginDir: emptyPluginDir,
-    policy: {},
+    policy: r.type === 'codex'
+      ? { mcp: { add: [{ name: 'ext', transport: 'http', url: 'http://127.0.0.1:9/mcp' }] } }
+      : {},
     definitions: COSYEE_TOOLS,
     prompt: () => '',
   }));
@@ -458,6 +497,8 @@ export async function createMatrixHarness() {
     kirocli: wrapSpawn('kirocli', fakeKiro.ctx.spawn),
   };
 
+  let turnEndHook: ((sessionId: string, ev: { kind: string }) => void) | undefined;
+
   registry = new RuntimeRegistry({
     machine: 'local',
     database: ':memory:',
@@ -468,12 +509,15 @@ export async function createMatrixHarness() {
       info: () => ({ mode: 'direct', state: 'ok' }),
       onChange: () => () => {},
     },
-    onEvent: ledger.onEvent,
+    onEvent: (sessionId, ev) => {
+      ledger.onEvent(sessionId, ev);
+      turnEndHook?.(sessionId, ev);
+    },
     spawnFor: ref => spawnByEngine[ref.type as MatrixEngine],
     callTool: async ({ name }) => ({ content: [{ type: 'text', text: `tool:${name}` }] }),
   });
 
-  // 1. Claude
+  // 1. Claude（acc-first 首位可用非默认，acc-main 第二位为默认，acc-delegate 为委派默认）
   registry.register(createClaudeAdapter({
     machine: 'local',
     baseHome: claudeBase,
@@ -481,29 +525,32 @@ export async function createMatrixHarness() {
     accounts: {
       listAsync: async () => ({
         list: [
+          { id: 'acc-first', label: 'First', name: null, plan: null, active: false, loggedIn: true, isDefault: false, disabled: false },
           { id: 'acc-main', label: 'Main', name: null, plan: null, active: true, loggedIn: true, isDefault: false, disabled: false },
           { id: 'acc-delegate', label: 'Delegate', name: null, plan: null, active: false, loggedIn: true, isDefault: false, disabled: false },
         ],
       }),
       activeId: () => 'acc-main',
       subagentClaudeId: () => 'acc-delegate',
-      dirFor: id => (id === 'acc-main' ? dirs.claude.main : id === 'acc-delegate' ? dirs.claude.delegate : undefined),
+      dirFor: id => (id === 'acc-first' ? dirs.claude.first : id === 'acc-main' ? dirs.claude.main : id === 'acc-delegate' ? dirs.claude.delegate : undefined),
       sessionAccountState: () => ({ id: 'acc-main', missing: false }),
     },
   }));
 
-  // 2. Codex
+  // 2. Codex（acc-first 首位可用非默认，acc-main 第二位为默认，acc-delegate 为委派默认）
   registry.register(createCodexAdapter({
     machine: 'local',
     cli: { command: 'fake-codex', version: '0.180.0' },
     accounts: {
       list: () => ({
         list: [
+          { id: 'acc-first', label: 'First', loggedIn: true, active: false },
           { id: 'acc-main', label: 'Main', loggedIn: true, active: true },
           { id: 'acc-delegate', label: 'Delegate', loggedIn: true, active: false, delegateDefault: true },
         ],
       }),
       accountFor: id => {
+        if (id === 'acc-first') return { dir: dirs.codex.first, generation: 1 };
         if (id === 'acc-main') return { dir: dirs.codex.main, generation: 1 };
         if (id === 'acc-delegate') return { dir: dirs.codex.delegate, generation: 1 };
         return null;
@@ -511,7 +558,7 @@ export async function createMatrixHarness() {
     },
   }));
 
-  // 3. Agy
+  // 3. Agy（acc-first 首位可用非默认，acc-main 第二位为默认，acc-delegate 为委派默认）
   registry.register(createAgyAdapter({
     machine: 'local',
     cli: { command: 'fake-agy' },
@@ -519,11 +566,13 @@ export async function createMatrixHarness() {
     accounts: {
       list: () => ({
         list: [
+          { id: 'acc-first', label: 'First', loggedIn: true, active: false },
           { id: 'acc-main', label: 'Main', loggedIn: true, active: true },
           { id: 'acc-delegate', label: 'Delegate', loggedIn: true, active: false, delegateDefault: true },
         ],
       }),
       accountFor: id => {
+        if (id === 'acc-first') return { dir: dirs.agy.first };
         if (id === 'acc-main') return { dir: dirs.agy.main };
         if (id === 'acc-delegate') return { dir: dirs.agy.delegate };
         return null;
@@ -531,45 +580,70 @@ export async function createMatrixHarness() {
     },
   }));
 
-  // 4. Pi
-  registry.register(createPiAdapter({
-    machine: 'local',
-    locate: async () => ({ command: 'fake-pi' }),
-    install: async () => ({ kind: 'npm', package: '@mariozechner/pi-coding-agent', version: '1.0.0', bin: 'pi' }),
-    accounts: async () => [
-      { id: 'acc-main', label: 'Main', home: dirs.pi.main, state: 'ready', isDefault: true },
-      { id: 'acc-delegate', label: 'Delegate', home: dirs.pi.delegate, state: 'ready', isDefault: false },
-    ],
-  }));
+  // 4. Pi（经过真实 engine/host/piPlacement.ts 把 delegateDefault 转为 isDefault；acc-first 首位可用非默认，acc-main 第二位为默认）
+  const piAccountsStub = {
+    list: () => ({
+      installed: true,
+      login: null,
+      list: [
+        { id: 'acc-first', label: 'First', loggedIn: true, disabled: false, delegateDefault: false },
+        { id: 'acc-main', label: 'Main', loggedIn: true, disabled: false, delegateDefault: true },
+        { id: 'acc-delegate', label: 'Delegate', loggedIn: true, disabled: false, delegateDefault: false },
+      ],
+    }),
+    loggedIn: (id: string) => ['acc-first', 'acc-main', 'acc-delegate'].includes(id),
+    accountFor: (id: string) => {
+      if (id === 'acc-first') return { id, dir: dirs.pi.first };
+      if (id === 'acc-main') return { id, dir: dirs.pi.main };
+      if (id === 'acc-delegate') return { id, dir: dirs.pi.delegate };
+      return null;
+    },
+    noteAuthOk: () => {},
+    noteAuthError: () => {},
+  } as unknown as PiAccounts;
+  const { piAdapter } = piPlacement(
+    'local',
+    () => piAccountsStub,
+    async () => ({ kind: 'npm', package: '@mariozechner/pi-coding-agent', version: '1.0.0', bin: 'pi' }),
+    // blocked=true 跳过 ensurePiCustomCapabilities 对宿主 ~/.cosyee 根目录的访问，只测真实的 accounts()/delegateDefault 转换
+    () => true,
+  );
+  registry.register({
+    ...piAdapter,
+    createDriver: ctx => piAdapter.createDriver({ ...ctx, cli: { command: 'fake-pi' } }),
+  });
 
-  // 5. CodeBuddy
+  // 5. CodeBuddy（acc-first 首位可用非默认，acc-main 第二位为默认）
   registry.register(createCodeBuddyAdapter({
     machine: 'local',
     locate: async () => ({ command: 'fake-codebuddy' }),
     install: async () => ({ kind: 'npm', package: '@tencent-ai/codebuddy-code', version: '1.0.0', bin: 'codebuddy' }),
     accounts: async () => [
+      { id: 'acc-first', label: 'First', home: dirs.codebuddy.first, state: 'ready', isDefault: false },
       { id: 'acc-main', label: 'Main', home: dirs.codebuddy.main, state: 'ready', isDefault: true },
       { id: 'acc-delegate', label: 'Delegate', home: dirs.codebuddy.delegate, state: 'ready', isDefault: false },
     ],
   }));
 
-  // 6. DSH
+  // 6. DSH（acc-first 首位可用非默认，acc-main 第二位为默认）
   registry.register(createDshAdapter({
     machine: 'local',
     locate: async () => ({ command: 'fake-dsh' }),
     install: async () => ({ kind: 'npm', package: 'dsh', version: '1.0.0', bin: 'dsh' }),
     accounts: async () => [
+      { id: 'acc-first', label: 'First', home: dirs.dsh.first, state: 'ready', isDefault: false },
       { id: 'acc-main', label: 'Main', home: dirs.dsh.main, state: 'ready', isDefault: true },
       { id: 'acc-delegate', label: 'Delegate', home: dirs.dsh.delegate, state: 'ready', isDefault: false },
     ],
   }));
 
-  // 7. Kiro CLI
+  // 7. Kiro CLI（acc-first 首位可用非默认，acc-main 第二位为默认）
   registry.register(createKiroCliAdapter({
     machine: 'local',
     locate: async () => ({ command: 'fake-kirocli' }),
     install: async () => ({ kind: 'npm', package: 'kiro', version: '1.0.0', bin: 'kiro' }),
     accounts: async () => [
+      { id: 'acc-first', label: 'First', home: dirs.kirocli.first, state: 'ready', isDefault: false },
       { id: 'acc-main', label: 'Main', home: dirs.kirocli.main, state: 'ready', isDefault: true },
       { id: 'acc-delegate', label: 'Delegate', home: dirs.kirocli.delegate, state: 'ready', isDefault: false },
     ],
@@ -605,18 +679,18 @@ export async function createMatrixHarness() {
     return undefined;
   }
 
-  /** 对单个 (engine, mode) 单元格跑通完整生命周期并收集全部可观察行为。 */
+  /** 对单个 (engine, mode) 单元格跑通正常生命周期并收集全部可观察行为（不含重试）。 */
   async function runCell(engine: MatrixEngine, mode: MatrixMode): Promise<CellObservation> {
-    const activeUnrefTimers = new Map<unknown, number>();
+    const activeUnrefTimers = new Map<unknown, { delay: number; fn: () => void }>();
     const origSetTimeout = globalThis.setTimeout;
     const origClearTimeout = globalThis.clearTimeout;
     const timeoutSpy = vi.spyOn(globalThis, 'setTimeout').mockImplementation(((fn: any, delay?: number, ...rest: any[]) => {
       const handle = origSetTimeout(fn, delay, ...rest);
-      // 追踪存活中的 .unref() 空闲回收定时器；启动超时（如 START_TIMEOUT_MS）会在启动结束时被 clearTimeout 清掉
-      if (typeof delay === 'number' && delay >= 30_000 && handle && typeof handle.unref === 'function') {
+      // 追踪存活中的 .unref() 空闲回收定时器（阈值 5s，确保 12.345s 变异等缩短时长也能被捕获）
+      if (typeof delay === 'number' && delay >= 5_000 && handle && typeof handle.unref === 'function') {
         const origUnref = handle.unref.bind(handle);
         handle.unref = () => {
-          activeUnrefTimers.set(handle, delay);
+          activeUnrefTimers.set(handle, { delay, fn: () => fn(...rest) });
           return origUnref();
         };
       }
@@ -629,6 +703,7 @@ export async function createMatrixHarness() {
 
     const spawnStart = spawns.length;
     const ledgerStart = ledgerRecords.length;
+    const claudeProcStart = fakeClaude.processes.length;
     const codexProcStart = fakeCodex.procs.length;
     const agyProcStart = fakeAgy.procs.length;
     const acpChildStart = acpHub(engine)?.children.length ?? 0;
@@ -641,7 +716,12 @@ export async function createMatrixHarness() {
         ...(parent ? { parent } : {}),
       }, mode);
       const defaultAccountId = binding1.info.account.accountId;
-      // 清除 openSession 阶段可能产生的 models() 探测池定时器，只观察会话本身的空闲回收
+
+      // 首轮之前快照预热空闲回收定时器（仅 Claude 登记 60_000ms probeIdleMs；通过 warm() 提前启动进程不调用模型）
+      const claudeSessionProcIdx = fakeClaude.processes.length;
+      if (engine === 'claude') await binding1.session.warm();
+      const preTurnTimers = engine === 'claude' ? [...activeUnrefTimers.values()] : [];
+      const preTurnIdleDelayMs = preTurnTimers[0]?.delay ?? null;
       activeUnrefTimers.clear();
 
       queueReply(engine);
@@ -652,12 +732,12 @@ export async function createMatrixHarness() {
       });
 
       // 第一轮结束立刻快照运行层账本记录与存活期空闲回收定时器（Claude 1800000 / Agy delegate 300000）
-      const liveIdleDelays = [...activeUnrefTimers.values()];
+      const liveIdleTimers = [...activeUnrefTimers.values()];
       const firstTurnLedger = ledgerRecords.slice(ledgerStart);
       const ledgerCount = firstTurnLedger.length;
       const ledgerLayer = firstTurnLedger[0]?.layer ?? null;
 
-      // 取实际承载会话的进程（排除前置的 --version 或 models() 探测进程）
+      // 取实际承载会话的当前进程（排除前置的 --version 或 models() 探测进程）
       const sessionSpawns = spawns.slice(spawnStart).filter(s => s.engine === engine && s.args[0] !== '--version');
       const firstSpawn = sessionSpawns.at(-1)!;
       const markers: Record<string, unknown> = {};
@@ -676,6 +756,7 @@ export async function createMatrixHarness() {
         const proc = fakeCodex.procs.slice(codexProcStart).find(p => p.messages.some(m => m.method === 'thread/start'))
           ?? fakeCodex.procs.at(-1)!;
         const threadStart = proc.messages.find(m => m.method === 'thread/start')?.params ?? {};
+        const threadConfig = (threadStart.config ?? {}) as Json;
         const turnStart = proc.messages.find(m => m.method === 'turn/start')?.params ?? {};
         markers.approvalPolicy = turnStart.approvalPolicy ?? null;
         markers.ephemeral = threadStart.ephemeral ?? false;
@@ -683,6 +764,11 @@ export async function createMatrixHarness() {
         markers.environments = threadStart.environments ?? null;
         markers.shellToolDisabled = firstSpawn.args.includes('features.shell_tool=false');
         markers.webSearchDisabled = firstSpawn.args.includes('web_search="disabled"');
+        markers.threadEnvKeys = Object.keys(threadConfig)
+          .filter(k => k.startsWith('shell_environment_policy.set.'))
+          .map(k => k.slice('shell_environment_policy.set.'.length))
+          .sort();
+        markers.externalMcpApprovalMode = threadConfig['mcp_servers.ext']?.default_tools_approval_mode ?? null;
       } else if (engine === 'agy') {
         markers.dangerouslySkipPermissions = firstSpawn.args.includes('--dangerously-skip-permissions');
       } else if (engine === 'pi') {
@@ -693,8 +779,9 @@ export async function createMatrixHarness() {
           ? JSON.parse(firstSpawn.env.COSYEE_PI_BOOT_ACTIVE_NATIVE)
           : null;
       } else if (engine === 'codebuddy' || engine === 'dsh' || engine === 'kirocli') {
+        // 权限探针始终取当前存活的最新会话进程
         const child = acpHub(engine)!.children.slice(acpChildStart)
-          .filter(c => c.input.some(m => m.method === 'session/new'))
+          .filter(c => !c.ended && c.input.some(m => m.method === 'session/new'))
           .at(-1) ?? acpHub(engine)!.children.at(-1)!;
         if (engine === 'codebuddy') {
           const toolsIdx = firstSpawn.args.indexOf('--tools');
@@ -709,15 +796,18 @@ export async function createMatrixHarness() {
         const permId = 'perm-check-1';
         const prevLen = child.input.length;
         const permReply = new Promise<Json>(resolve => {
-          const timer = origSetTimeout(() => resolve({}), 500);
           const poll = setInterval(() => {
             const found = child.input.slice(prevLen).find(m => m.id === permId);
             if (found) {
               clearInterval(poll);
-              clearTimeout(timer);
+              origClearTimeout(timer);
               resolve(found.result ?? found.error ?? {});
             }
           }, 5);
+          const timer = origSetTimeout(() => {
+            clearInterval(poll);
+            resolve({});
+          }, 500);
         });
         child.send({
           jsonrpc: '2.0',
@@ -732,49 +822,61 @@ export async function createMatrixHarness() {
         markers.permissionOutcome = reply?.outcome?.outcome ?? null;
       }
 
-      // 异常重试是否重载会话（Agy 触发 model-retry；其他引擎无重载机制）
-      let retryReopen = false;
-      if (engine === 'agy') {
-        const agyProc = fakeAgy.procs.slice(agyProcStart)
-          .filter(p => p.messages.some(m => m.method === 'session/prompt'))
-          .at(-1) ?? fakeAgy.procs.at(-1)!;
-        const closeBefore = agyProc.messages.filter(m => m.method === 'session/close').length;
-        const loadBefore = agyProc.messages.filter(m => m.method === 'session/load').length;
-        try {
-          await runTurn(binding1, {
-            messageId: randomUUID(),
-            source: 'user',
-            content: [{ type: 'text', text: 'trigger-model-retry' }],
-          });
-        } catch {
-          // 非 delegate 模式在 MODEL_PLACEHOLDER 时可能直接报错
-        }
-        const closeAfter = agyProc.messages.filter(m => m.method === 'session/close').length;
-        const loadAfter = agyProc.messages.filter(m => m.method === 'session/load').length;
-        retryReopen = closeAfter > closeBefore && loadAfter > loadBefore;
-      }
-
-      // 同组进程池复用检测：再开一个同 (engine, mode) 会话
+      // 同组进程池复用检测：再开一个同 (engine, mode) 会话并实际启动进程（openSession 为延迟启动）
+      activeUnrefTimers.clear();
       const spawnBeforeSecond = spawns.filter(s => s.engine === engine && s.args[0] !== '--version').length;
       const binding2 = await openSession(registry, {
         type: engine as EngineType,
         cwd: workDir,
         ...(parent ? { parent } : {}),
       }, mode);
-      queueReply(engine);
-      await runTurn(binding2, {
-        messageId: randomUUID(),
-        source: 'user',
-        content: [{ type: 'text', text: 'hello-2' }],
-      });
+
+      // 执行首轮前空闲回收回调（仅 Claude）：通过 warm() 启动 binding2 后触发其 60s probeIdleMs 回调，断言进程真的停掉
+      let preTurnIdleStopped = false;
+      if (engine === 'claude') {
+        await binding2.session.warm();
+      } else {
+        queueReply(engine);
+        await runTurn(binding2, {
+          messageId: randomUUID(),
+          source: 'user',
+          content: [{ type: 'text', text: 'hello-2' }],
+        });
+      }
       const spawnAfterSecond = spawns.filter(s => s.engine === engine && s.args[0] !== '--version').length;
       const pooled = spawnAfterSecond === spawnBeforeSecond;
+
+      if (engine === 'claude') {
+        const probeTimer = [...activeUnrefTimers.values()][0];
+        const proc2 = fakeClaude.processes.at(-1)!;
+        if (probeTimer) {
+          probeTimer.fn();
+          preTurnIdleStopped = await waitUntil(() => proc2.stopped);
+        }
+      }
+
+      // 执行存活期空闲回收回调（Claude 1800000ms / Agy delegate 300000ms），断言底层进程真的停止
+      let idleEvictionStopped = false;
+      if (liveIdleTimers.length > 0) {
+        const proc1 = engine === 'claude'
+          ? fakeClaude.processes[claudeSessionProcIdx]
+          : engine === 'agy'
+            ? fakeAgy.procs.slice(agyProcStart).find(p => p.messages.some(m => m.method === 'session/prompt'))
+            : undefined;
+        liveIdleTimers[0].fn();
+        if (proc1) idleEvictionStopped = await waitUntil(() => proc1.stopped);
+      }
 
       activeUnrefTimers.clear();
       await binding1.session.close();
       await binding2.session.close();
-      // close() 后快照进程池归还时的空闲回收定时器（Codex delegate/oneshot 600000）
-      const poolIdleDelays = [...activeUnrefTimers.values()];
+      // close() 后快照进程池归还时的空闲回收定时器（Codex delegate/oneshot 600000ms）并执行回调断言进程停止
+      const poolIdleTimers = [...activeUnrefTimers.values()];
+      if (engine === 'codex' && poolIdleTimers.length > 0) {
+        const codexProc = fakeCodex.procs.slice(codexProcStart).find(p => p.messages.some(m => m.method === 'thread/start'));
+        poolIdleTimers[0].fn();
+        if (codexProc) idleEvictionStopped = await waitUntil(() => codexProc.stopped);
+      }
 
       return {
         engine,
@@ -784,8 +886,10 @@ export async function createMatrixHarness() {
         envKeys: firstSpawn.envKeys,
         markers,
         pooled,
-        idleDelaysMs: [...new Set([...liveIdleDelays, ...poolIdleDelays])].sort((a, b) => a - b),
-        retryReopen,
+        preTurnIdleDelayMs,
+        preTurnIdleStopped,
+        idleDelaysMs: [...new Set([...liveIdleTimers.map(t => t.delay), ...poolIdleTimers.map(t => t.delay)])].sort((a, b) => a - b),
+        idleEvictionStopped,
         ledgerCount,
         ledgerLayer,
       };
@@ -795,8 +899,148 @@ export async function createMatrixHarness() {
     }
   }
 
-  /** 检查 Codex 不同用途（delegate vs oneshot）是否分池（互不复用进程）。 */
-  async function checkCodexPoolIsolation(): Promise<{ samePoolDelegate: boolean; crossPoolDelegateVsOneshot: boolean }> {
+  /**
+   * 独立重试用例：与正常轮次分开，为每个引擎注入一次该引擎真实存在的可重试错误，观察：
+   * - extraSpawns：重试期间额外启动的进程数
+   * - closed：旧会话/旧进程是否被关闭
+   * - reloaded：是否触发重新载入会话（session/load、thread/resume、switch_session 等）
+   * - resent：同一条用户消息是否被自动重发
+   *
+   * 各引擎注入的真实可重试错误与选择原因：
+   * - claude：FakeClaude 内置 fail(QUOTA_EXCEEDED)（rate_limit_event + result is_error），验证无自动重开重发。
+   * - codex：turn/completed status='failed' + UsageLimitExceeded，验证驱动不重开线程、不重发 turn/start。
+   * - agy：首次 session/prompt 返回 MODEL_PLACEHOLDER_M437 模型未就绪警告，触发 agy/driver.ts 的重试路径（delegate 走 close+load，其他模式同会话重发）。
+   * - pi：prompt 返回 message_end stopReason='error'（overloaded_error），验证驱动不切会话、不重发 prompt。
+   * - codebuddy：首次 session/prompt 空输出返回 stopReason='cancelled'，命中 acp/driver.ts:618-629（retire 关闭旧进程 → open 重启并 session/load → 重发 session/prompt）。
+   * - dsh / kirocli：与 codebuddy 共用 acp/driver.ts，注入完全相同的空输出 stopReason='cancelled'，验证非 codebuddy 不会触发重开与重发。
+   */
+  async function runRetry(engine: MatrixEngine, mode: MatrixMode): Promise<RetryObservation> {
+    const parent = mode === 'delegate' ? { sessionId: 'parent-retry-1', taskId: 'task-retry-1' } : undefined;
+    const binding = await openSession(registry, {
+      type: engine as EngineType,
+      cwd: workDir,
+      ...(parent ? { parent } : {}),
+    }, mode);
+
+    // 在 openSession 完成后再记录起始位置，排除前置 models() / --version 探测进程
+    const claudeStart = fakeClaude.processes.length;
+    const codexStart = fakeCodex.procs.length;
+    const agyStart = fakeAgy.procs.length;
+    const acpStart = acpHub(engine)?.children.length ?? 0;
+
+    const hub = acpHub(engine);
+    const prevIntercept = hub?.intercept;
+    let acpInjected = false;
+    if (engine === 'claude') {
+      fakeClaude.scripts.push([{ kind: 'fail', code: 'QUOTA_EXCEEDED' }]);
+    } else if (engine === 'pi' && hub) {
+      hub.intercept = (m, proc) => {
+        if (m.type === 'prompt' && m.message === 'trigger-retry-error' && !acpInjected) {
+          acpInjected = true;
+          proc.reject(m, { message: 'overloaded_error' });
+          return true;
+        }
+        return false;
+      };
+    } else if ((engine === 'codebuddy' || engine === 'dsh' || engine === 'kirocli') && hub) {
+      hub.intercept = (m, proc) => {
+        const text = String(m.params?.prompt?.[0]?.text ?? '');
+        if (m.method === 'session/prompt' && text === 'trigger-retry-error' && !acpInjected) {
+          acpInjected = true;
+          proc.reply(m, { stopReason: 'cancelled' });
+          return true;
+        }
+        return false;
+      };
+      // CodeBuddy 重开后会重发同一条 prompt，预先排入一次正常回复
+      if (engine === 'codebuddy') queueReply('codebuddy');
+    }
+
+    // 在 turn.end 瞬间快照旧进程/旧会话是否已关闭，避免把 oneshot 轮次结束后的自动关闭误判为重试关闭
+    let closedAtTurnEnd = false;
+    turnEndHook = (sessionId, ev) => {
+      if (ev.kind !== 'turn.end' || sessionId !== binding.session.sessionId) return;
+      if (engine === 'claude') {
+        closedAtTurnEnd = fakeClaude.processes[claudeStart]?.stopped ?? false;
+      } else if (engine === 'codex') {
+        const first = fakeCodex.procs.slice(codexStart).find(p => p.messages.some(m => m.method === 'turn/start'));
+        closedAtTurnEnd = first?.stopped ?? false;
+      } else if (engine === 'agy') {
+        const procs = fakeAgy.procs.slice(agyStart).filter(p => p.messages.some(m => m.method === 'session/prompt'));
+        closedAtTurnEnd = (procs[0]?.stopped ?? false) || procs.some(p => p.messages.some(m => m.method === 'session/close'));
+      } else if (engine === 'pi') {
+        closedAtTurnEnd = fakePi.children[acpStart]?.ended ?? false;
+      } else if (hub) {
+        const first = hub.children.slice(acpStart).find(c => c.args[0] !== '--version');
+        closedAtTurnEnd = first?.ended ?? false;
+      }
+    };
+
+    try {
+      await runTurn(binding, {
+        messageId: randomUUID(),
+        source: 'user',
+        content: [{ type: 'text', text: 'trigger-retry-error' }],
+      });
+    } catch {
+      // 不重开的引擎收到可重试错误后本轮以错误结束，属预期行为
+    } finally {
+      turnEndHook = undefined;
+      if (hub) hub.intercept = prevIntercept;
+    }
+
+    let processSpawns = 0;
+    let reloaded = false;
+    let resent = false;
+
+    if (engine === 'claude') {
+      const procs = fakeClaude.processes.slice(claudeStart);
+      processSpawns = procs.length;
+      reloaded = procs.slice(1).some(p => p.args.includes('--resume'));
+      const userMsgs = procs.reduce((n, p) => n + p.stdin.filter(m => m.type === 'user').length, 0);
+      resent = userMsgs > 1;
+    } else if (engine === 'codex') {
+      const procs = fakeCodex.procs.slice(codexStart).filter(p => p.messages.some(m => m.method === 'thread/start' || m.method === 'thread/resume'));
+      processSpawns = procs.length;
+      reloaded = procs.some(p => p.messages.some(m => m.method === 'thread/resume'));
+      const turnStarts = procs.reduce((n, p) => n + p.messages.filter(m => m.method === 'turn/start').length, 0);
+      resent = turnStarts > 1;
+    } else if (engine === 'agy') {
+      const procs = fakeAgy.procs.slice(agyStart).filter(p => p.messages.some(m => m.method === 'session/prompt'));
+      processSpawns = procs.length;
+      reloaded = procs.some(p => p.messages.some(m => m.method === 'session/load'));
+      const prompts = procs.reduce((n, p) => n + p.messages.filter(m => m.method === 'session/prompt').length, 0);
+      resent = prompts > 1;
+    } else if (engine === 'pi') {
+      const children = fakePi.children.slice(acpStart);
+      processSpawns = children.length;
+      reloaded = children.some(c => c.input.some(m => m.type === 'switch_session'));
+      const prompts = children.reduce((n, c) => n + c.input.filter(m => m.type === 'prompt').length, 0);
+      resent = prompts > 1;
+    } else if (engine === 'codebuddy' || engine === 'dsh' || engine === 'kirocli') {
+      const children = acpHub(engine)!.children.slice(acpStart).filter(c => c.args[0] !== '--version');
+      processSpawns = children.length;
+      reloaded = children.some(c => c.input.some(m => m.method === 'session/load'));
+      const prompts = children.reduce((n, c) => n + c.input.filter(m => m.method === 'session/prompt').length, 0);
+      resent = prompts > 1;
+    }
+
+    await binding.session.close();
+    return { spawns: processSpawns, closed: closedAtTurnEnd, reloaded, resent };
+  }
+
+  /**
+   * 检查 Codex 进程池按用途分组：
+   * 1. 同用途 delegate 复用同一进程；
+   * 2. delegate vs oneshot(text) 分池不复用；
+   * 3. 账号、目录、direct、featureKey 完全相同，仅用途不同（probe vs text/oneshot）也不复用，
+   *    直接守卫 codex/pool.ts 池键里的 purpose 字段。
+   */
+  async function checkCodexPoolIsolation(): Promise<{
+    samePoolDelegate: boolean;
+    crossPoolDelegateVsOneshot: boolean;
+    crossPoolProbeVsOneshot: boolean;
+  }> {
     const countCodex = () => spawns.filter(s => s.engine === 'codex').length;
     const before = countCodex();
     const d1 = await openSession(registry, { type: 'codex', cwd: workDir, parent: { sessionId: 'p1', taskId: 't1' } }, 'delegate');
@@ -811,9 +1055,22 @@ export async function createMatrixHarness() {
     await d1.session.close();
     await d2.session.close();
     await o1.session.close();
+
+    // 同一账号 acc-first（避免复用上面 acc-main 的 text 进程）、同一目录（复用 probe 的实际工作目录）、同一 featureKey('')、同一 direct(false)，仅 purpose 不同：probe vs text
+    const codexEngine = await registry.get('codex');
+    const beforeProbe = countCodex();
+    await codexEngine.models({ account: { machine: 'local', type: 'codex', accountId: 'acc-first' }, fresh: true });
+    const afterProbe = countCodex();
+    const probeCwd = spawns.filter(s => s.engine === 'codex').at(-1)?.cwd ?? workDir;
+    const o2 = await openSession(registry, { type: 'codex', accountId: 'acc-first', cwd: probeCwd }, 'oneshot');
+    await runTurn(o2, { messageId: randomUUID(), source: 'user', content: [{ type: 'text', text: 'o2' }] });
+    const afterO2 = countCodex();
+    await o2.session.close();
+
     return {
       samePoolDelegate: afterD1 > before && afterD2 === afterD1,
       crossPoolDelegateVsOneshot: afterO1 === afterD2,
+      crossPoolProbeVsOneshot: afterProbe > beforeProbe && afterO2 === afterProbe,
     };
   }
 
@@ -827,5 +1084,5 @@ export async function createMatrixHarness() {
     await rm(root, { recursive: true, force: true, maxRetries: 3 });
   }
 
-  return { runCell, checkCodexPoolIsolation, dispose };
+  return { runCell, runRetry, checkCodexPoolIsolation, dispose };
 }
