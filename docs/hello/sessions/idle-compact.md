@@ -1,6 +1,5 @@
 ---
 paths:
-  - server/src/claude/compactChecklist.ts
   - server/src/claude/manager.ts
   - server/src/claude/compactAdvisor.ts
   - server/src/claude/compressionHost.ts
@@ -33,13 +32,13 @@ paths:
 - 模型请求被同轮自动压缩满足后，最后一次边界之后主线程用过工具就不再补发「继续」；只有文字或纪要操作仍续接。整理轮抢先完成则不补发；之后的新请求另算。抢先压缩的摘要不含尚未发出的 focus，纪要不受影响。
 - WS queue 快照附 compression，含触发来源、阶段、可用的用量或错误。会话重连随队列恢复，已有历史压缩分隔线时省略重复的完成提示。调试页 `?dev=compression`。
 
-- **统一压缩前清单（`compactChecklist.ts` / `engine/host/decisions.ts` / `manager.ts`）**：
+- **统一压缩前清单（`engine/host/decisions.ts` / `manager.ts`）**：
   - `DecisionHost` 使用 `PRECOMPACT_PROMPT`，首次 `request_compaction` 让压缩端口登记清单，再次调用才提交 focus。宿主手动清单同步登记状态，`compactContext(after)` 从 `notes.md` 取原文。
   - `MainEngine.compactTasks()` 列出在跑的委派，Claude 另列 CLI 后台任务。任务编号、用途和结束后动作只写入 focus，不进纪要。`SessionStart(compact)` 追加仍在跑和压缩期间刚结束的命令、已知输出路径。`task_updated` 可能早于带输出路径的 `task_notification`，按 task_id 合并。
   - 压缩状态进入 `compact` 后由宿主看门狗（`engine/runtime/compactionWatchdog.ts`）保护 5 分钟；超时只中断当前回合，保留流水线到统一收尾，暂存消息按失败路径继续投递，避免永久停在「压缩中」。
   - 手动 `/compact [focus]`：空闲时走 `CompactFlow` 两段（`stage: 'check' → 'compact'`，`origin: 'manual'`），清单轮结束后把用户 focus 拼在模型 focus 后；运行中先入 `pendingManualCompacts`，等模型停下和已投递队列处理完，不等后台委派。等待期间若主线程已自动压缩，无 focus 的请求直接出队，有 focus 的保留等待，轮末仍走两段。清单轮失败或被中断时不卡住，释放并投递暂存的 `held` 消息。
   - 额度压缩（见 [额度压缩](../accounts/quota.md)）经 `startDirectCompact` 从 `stage: 'compact'` 开始，跳过清单轮并由 `quotaCompacts` 单独收尾，跳过普通压缩的自动续接和队列投递。
-  - 压缩后注入纪要把 `DecisionStore.archivePath(sessionId)` 传给 `renderDecisions`，归档文件存在时末尾附只读归档路径提示；旧归档只读，不再写入，见 [plan/intent-and-decisions](../plan/intent-and-decisions.md)。
+  - `cleanCompactFocus` 在 `decisions.ts` 折叠空白。压缩后仅用 `renderNotes` 给非空纪要原文加上【纪要】标题，不追加旧归档路径；旧归档只读，见 [plan/intent-and-decisions](../plan/intent-and-decisions.md)。
 - **配置变更重建不补发（`manager.maybeResetRunner`）**：压缩后带回内容由旧进程的 `SessionStart(compact)` hook 送达，CLI 把它作为 `hook_additional_context` 写进会话 jsonl，`--resume` 重建后仍在上下文里（实测 2026-12）；重建时再补发会让【纪要】出现两份，所以不补发。
 - **前端状态行与历史回放（`reducer/core.ts` / `live.ts` / `history.ts` / `format.ts` / `ConversationView.tsx`）**：`origin: 'compact-check'`（历史按 `COMPACT_CHECK_PREFIX` 识别）记 `note = 'compact-check'`，渲染成分隔线而不进用户消息气泡；进行中状态行显示「压缩 1/2：整理纪要」，随后的 `/compact` 显示「压缩 2/2：生成摘要」，未经清单的直接压缩仍显示「正在压缩上下文…」。历史里的旧 `idle-check` 轮仍按 `IDLE_CHECK_PREFIX` 渲染为分隔线。清单轮收到主线程边界后标记 `compacted`，即使压缩进度还在，也恢复展示步骤和普通状态行；历史带服务端元数据时也要标记。
 

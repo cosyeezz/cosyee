@@ -1,8 +1,11 @@
 import type { Decision } from '@cosyee/shared';
-import { cleanCompactFocus, precompactChecklist } from '../../claude/compactChecklist.js';
-import { renderDecisions, type DecisionStore } from '../../claude/decisionStore.js';
+import type { DecisionStore } from '../../claude/decisionStore.js';
 import { editFileHint, PRECOMPACT_PROMPT, RECORDED_REPLY, renderNotes, tidyReminder } from '../../notes/index.js';
 import type { CosyeeToolCall, CosyeeToolResult } from '../contract.js';
+
+export function cleanCompactFocus(focus: string): string {
+  return focus.replace(/\s+/g, ' ').trim();
+}
 
 type DecisionToolHandler = (call: CosyeeToolCall) => CosyeeToolResult;
 
@@ -10,8 +13,6 @@ export interface DecisionHostOptions {
   store: DecisionStore;
   now?: () => number;
   onChange?: (sessionId: string, items: Decision[], archived: number) => void;
-  /** 压缩前后改用纪要定稿提示：压缩前一句话提醒，压缩后带回 notes.md 原文。统一压缩流程接入时打开 */
-  notesPrompts?: boolean;
 }
 
 export interface DecisionHost {
@@ -34,15 +35,12 @@ const text = (value: string, isError = false): CosyeeToolResult => ({
 
 /** 纪要工具与压缩上下文的宿主处理器（只依赖 DecisionStore，不访问生产状态）。 */
 export function createDecisionHost(options: DecisionHostOptions): DecisionHost {
-  const { store, now = Date.now, onChange, notesPrompts = false } = options;
+  const { store, now = Date.now, onChange } = options;
   const compactRequests = new Map<string, string>();
   const checklistIssued = new Set<string>();
   const pendingReminders = new Set<string>();
 
-  const beforeText = (sessionId: string) => (notesPrompts ? PRECOMPACT_PROMPT : precompactChecklist(store.list(sessionId)));
-  const afterText = (sessionId: string) => (notesPrompts
-    ? renderNotes(store.notes.raw(sessionId))
-    : renderDecisions(store.list(sessionId), store.archivePath(sessionId)));
+  const afterText = (sessionId: string) => renderNotes(store.notes.raw(sessionId));
 
   const record_decision: DecisionToolHandler = (call) => {
     if (call.subagent) {
@@ -70,7 +68,7 @@ export function createDecisionHost(options: DecisionHostOptions): DecisionHost {
       return text('Compaction scheduled. End your turn now with a one-line status.');
     }
     checklistIssued.add(call.sessionId);
-    return text(`${beforeText(call.sessionId)}\n\n完成后以一行状态结束本轮。`);
+    return text(`${PRECOMPACT_PROMPT}\n\n完成后以一行状态结束本轮。`);
   };
 
   return {
@@ -86,8 +84,7 @@ export function createDecisionHost(options: DecisionHostOptions): DecisionHost {
     compactContext({ sessionId, phase }) {
       if (phase === 'before') {
         checklistIssued.add(sessionId);
-        const text = beforeText(sessionId);
-        return notesPrompts ? text : `${text}\n\n上下文已到压缩线，先执行清单，然后立刻调用 request_compaction 并结束本轮。`;
+        return PRECOMPACT_PROMPT;
       }
       return afterText(sessionId) || null;
     },

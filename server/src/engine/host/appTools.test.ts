@@ -170,7 +170,7 @@ it('主会话使用实际纪要目录、只追加，首次请求就登记压缩�
   const { c, r, resources, call } = fixture();
   const store = c.init.decisionStore!;
   const onChange = vi.fn(), request = vi.fn();
-  c.init.decisions = createDecisionHost({ store, notesPrompts: true, onChange });
+  c.init.decisions = createDecisionHost({ store, onChange });
   c.requestCompaction = request;
   const resolved = await resources.resolve(r);
   const dir = join(r.cwd, '.cosyee', 'notes', 'synthetic');
@@ -194,7 +194,7 @@ it('主会话使用实际纪要目录、只追加，首次请求就登记压缩�
 it('keeps decisions and compaction on the main thread and delegates read-only in plan mode', async () => {
   const { c, r, resources, call, callTool } = fixture();
   const request = vi.fn();
-  c.init.decisions = createDecisionHost({ store: c.init.decisionStore!, notesPrompts: true, onChange: () => c.init.hooks.onDecisions?.([]) });
+  c.init.decisions = createDecisionHost({ store: c.init.decisionStore!, onChange: () => c.init.hooks.onDecisions?.([]) });
   c.requestCompaction = request;
   const job = vi.fn(async () => ({ content: [] }));
   c.init.delegateJobs = { callTool: job } as unknown as typeof c.init.delegateJobs;
