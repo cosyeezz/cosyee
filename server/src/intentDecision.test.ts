@@ -3,8 +3,8 @@ import os from 'node:os';
 import path from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { WebSocket } from 'ws';
-import { DEFAULT_PROMPT_COUNTDOWN, type Decision } from '@cosyee/shared';
-import { DecisionStore, parseDecisionsMarkdown, renderDecisions } from './claude/decisionStore.js';
+import { DEFAULT_PROMPT_COUNTDOWN } from '@cosyee/shared';
+import { DecisionStore, parseDecisionsMarkdown } from './claude/decisionStore.js';
 import { startServer } from './server.js';
 import { sanitizePromptCountdown, StateStore } from './workspaces.js';
 import { TestStores } from '../test-setup/state-stores.js';
@@ -21,7 +21,7 @@ afterEach(() => {
   vi.useRealTimers();
 });
 
-describe('DecisionStore 与 renderDecisions', () => {
+describe('DecisionStore', () => {
   it('追加、换行折空格、整份替换与原子落盘，允许清空', () => {
     const dir = makeTempDir();
     try {
@@ -99,10 +99,6 @@ describe('DecisionStore 与 renderDecisions', () => {
         { version: 1, at: '1970-01-01T00:00:02.000Z', from: 3, to: 2, items: ['甲', '乙', '丙'] },
       ]);
       expect(store.archivedCount(SID)).toBe(2);
-      expect(renderDecisions(store.list(SID), archiveFile)).toContain(
-        `整理前的完整纪要已归档在 ${archiveFile}，确认缺信息时可读取。`,
-      );
-      expect(renderDecisions(store.list(SID))).not.toContain('整理前的完整纪要已归档');
 
       expect(store.replaceAll(SID, '- 己', 4000).ok).toBe(true);
       expect(fs.readFileSync(archiveFile, 'utf8')).toBe(old);
@@ -219,21 +215,6 @@ describe('DecisionStore 与 renderDecisions', () => {
     } finally {
       fs.rmSync(dir, { recursive: true, force: true });
     }
-  });
-
-  it('renderDecisions：自然语言列表格式精确', () => {
-    expect(renderDecisions([])).toBe('');
-    const items: Decision[] = [
-      { text: '保留结论', at: 1 },
-      { text: '新结论', at: 2 },
-    ];
-    expect(renderDecisions(items)).toBe(
-      [
-        '【纪要】（压缩前记录的信息；后面的与前面冲突时以后面为准）',
-        '- 保留结论',
-        '- 新结论',
-      ].join('\n'),
-    );
   });
 });
 

@@ -42,11 +42,126 @@ function fixture(vm = false) {
   const record = vi.fn();
   const accounts = new AccountService({ db, scheduler, running: () => 0, occupied: () => false, broadcast: () => {},
     families: () => new AccountSnapshotIndex(db.snapshot()).snapshot().families,
+    kiroRuntime: () => ({ proxy: 'stopped', credential: 'unknown', kirocliInstalled: false, vm: { loggedIn: true } }),
     sources: { claude, agy: source, codex: source, pi: source, codebuddy: source, dsh: source },
     usage, record, balance: async () => null, cleanupKiro: async () => 'retry' });
   cleanup.push(async () => { accounts.stop(); await scheduler.shutdown(); db.close(); });
   return { db, scheduler, source, accounts, service: new QuotaService(accounts), usage, record, claude, at };
 }
+
+it.each([-1, 0, 1])('普通读取按完整采样后 60 秒刷新，偏移 %i 毫秒', async offset => {
+  vi.useFakeTimers();
+  const { service, accounts, at } = fixture();
+  const collect = vi.spyOn(accounts, 'collectQuota').mockResolvedValue(true);
+  vi.setSystemTime(at + 60_000 + offset);
+  expect(await service.get(key)).toMatchObject({ sampledAt: at, stale: offset >= 0 });
+  expect(collect).toHaveBeenCalledTimes(offset < 0 ? 0 : 1);
+});
+
+it.each([-1, 0, 1])('轮末按完整查询后 180 秒补采，后来的事件不顺延，偏移 %i 毫秒', async offset => {
+  vi.useFakeTimers();
+  const { service, at, usage } = fixture();
+  vi.setSystemTime(at + 180_000 + offset);
+  service.noteClaudeEvent(key.id, event, Date.now() - 1, 1);
+  expect(service.peek(key).sampledAt).toBe(Date.now() - 1);
+  await service.get(key, { turn: true });
+  expect(usage).toHaveBeenCalledTimes(offset < 0 ? 0 : 1);
+});
+
+it.each([-1, 0, 1])('轮末失败从完成时退避 30 秒，偏移 %i 毫秒', async offset => {
+  vi.useFakeTimers();
+  const { service, accounts, at } = fixture();
+  const pending = deferred<boolean>();
+  const collect = vi.spyOn(accounts, 'collectQuota').mockResolvedValue(false).mockReturnValueOnce(pending.promise);
+  const first = service.get(key, { turn: true });
+  vi.setSystemTime(Date.now() + 5000);
+  pending.resolve(false);
+  expect(await first).toMatchObject({ stale: true, sampledAt: at });
+  vi.setSystemTime(Date.now() + 30_000 + offset);
+  await service.get(key, { turn: true });
+  expect(collect).toHaveBeenCalledTimes(offset < 0 ? 1 : 2);
+});
+
+it('首次普通读取没有旧值时等待采集', async () => {
+  vi.useFakeTimers();
+  const { service, db, usage } = fixture();
+  const fresh = { ...key, id: 'fresh' };
+  db.write([{ op: 'add', family: fresh.family, account: { id: fresh.id, label: '', dir: path.join(os.tmpdir(), fresh.id), createdAt: 1 } },
+    { op: 'observe', key: fresh, generation: 1, value: { at: Date.now() - 1, login: { status: 'loggedIn' } } }]);
+  const result = deferred<UsageInfo>();
+  usage.mockReturnValue(result.promise);
+  const first = service.get(fresh);
+  await vi.advanceTimersByTimeAsync(1);
+  expect(usage).toHaveBeenCalledOnce();
+  const at = Date.now();
+  result.resolve(sample(at));
+  expect(await first).toMatchObject({ sampledAt: at, stale: false });
+});
+
+it.each([0, 60_000])('旧请求失败时返回新代样本，不污染新代退避，样本年龄 %i 毫秒', async age => {
+  vi.useFakeTimers();
+  const { service, accounts, db } = fixture();
+  const result = deferred<boolean>();
+  const collect = vi.spyOn(accounts, 'collectQuota').mockReturnValueOnce(result.promise);
+  const old = service.get(key, { refresh: true });
+  const at = Date.now();
+  db.write([{ op: 'invalidate', key }, { op: 'observe', key, generation: 2,
+    value: { at, login: { status: 'loggedIn' }, quota: { kind: 'claude', info: sample(at) } } }]);
+  vi.setSystemTime(at + age);
+  result.resolve(false);
+  expect(await old).toMatchObject({ sampledAt: at, stale: age > 0 });
+  await service.get(key);
+  expect(collect).toHaveBeenCalledTimes(age ? 2 : 1);
+  if (age) expect(collect).toHaveBeenLastCalledWith(key, 2, false);
+});
+
+it('旧样本只读和传入已取消的手动请求都不起采集', async () => {
+  const { service, accounts, at } = fixture();
+  const collect = vi.spyOn(accounts, 'collectQuota');
+  const old = service.peek(key);
+  expect(old).toMatchObject({ sampledAt: at, stale: true });
+  expect(await service.get(key, { refresh: true, signal: AbortSignal.abort() })).toEqual(old);
+  expect(collect).not.toHaveBeenCalled();
+});
+
+it('停用、Pi 和虚拟机 Kiro 即使手动刷新也不起采集', async () => {
+  const { service, accounts, db } = fixture();
+  const pi = { family: 'pi', id: 'mockpi' } as const;
+  const kiro = { ...key, id: 'kiro' };
+  db.write([{ op: 'patch', key, patch: { disabled: true } },
+    { op: 'add', family: pi.family, account: { id: pi.id, provider: 'mock', authType: 'apiKey', label: '', dir: path.join(os.tmpdir(), pi.id), createdAt: 1 } },
+    { op: 'add', family: kiro.family, api: { kind: 'kiro' },
+      account: { id: kiro.id, label: '', dir: path.join(isolatedAccountsRoot('kirocli'), kiro.id), createdAt: 1 } }]);
+  const collect = vi.spyOn(accounts, 'collectQuota');
+  expect((await service.get(key, { refresh: true })).sampledAt).not.toBeNull();
+  expect((await service.get(pi, { refresh: true })).unavailableReason).toBe('unsupported');
+  expect((await service.get(kiro, { refresh: true })).unavailableReason).toBe('vm_unsupported');
+  expect(collect).not.toHaveBeenCalled();
+});
+
+it('本地观察为未登录时不发额度查询', async () => {
+  const { service, db, usage, claude } = fixture();
+  const observe = vi.spyOn(claude, 'observeStatus').mockImplementation(async () => {
+    db.write([{ op: 'observe', key, generation: 1, value: { at: Date.now(), login: { status: 'loggedOut' } } }]);
+    return true;
+  });
+  await service.get(key, { refresh: true });
+  expect(observe).toHaveBeenCalledOnce();
+  expect(usage).not.toHaveBeenCalled();
+});
+
+it('接口账号、停用账号和旧代事件不提交观测', () => {
+  const { service, accounts, db } = fixture();
+  const api = { ...key, id: 'api1' };
+  db.write([{ op: 'add', family: api.family, api: { kind: 'api' },
+    account: { id: api.id, label: '', dir: path.join(os.tmpdir(), api.id), createdAt: 1 } }, { op: 'invalidate', key }]);
+  const write = vi.spyOn(accounts, 'noteUsage');
+  service.noteClaudeEvent(api.id, event, Date.now(), 1);
+  service.noteClaudeEvent(key.id, event, Date.now(), 1);
+  db.write([{ op: 'patch', key, patch: { disabled: true } }]);
+  service.noteClaudeEvent(key.id, event, Date.now(), accounts.quotaSource(key)!.generation);
+  expect(write).not.toHaveBeenCalled();
+});
 
 it('最新拒绝事件不能延长普通读取的完整查询时效', async () => {
   const { service, usage } = fixture();
@@ -128,7 +243,9 @@ it.each([null, 'https://example.invalid'])('DSH Key 仅官方接口采集钱包�
       wallets: [{ currency: 'CNY', total: 10, granted: 0, toppedUp: 10 }] } } }]);
     return true;
   });
+  const collect = vi.spyOn(accounts, 'collectQuota');
   const result = await service.get(dsh, { refresh: true });
+  expect(collect).toHaveBeenCalledTimes(origin ? 0 : 1);
   expect(refresh).toHaveBeenCalledTimes(origin ? 0 : 1);
   if (!origin) expect(result).toMatchObject({ stale: false, windows: [{ amount: 10 }] });
   // 直接进采集层时不经过额度服务入口的自定义接口判断，采集层自己也要挡住。

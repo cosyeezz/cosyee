@@ -454,14 +454,14 @@ describe('config.json', () => {
     expect(new DelegateJobs()).toMatchObject({
       warnAfterMs: 120_000,
       warnTokens: 60_000,
-      maxJobMs: 900_000,
+      execution: { o: { maxJobMs: 900_000 } },
       longContextTokens: 180_000,
       longJobMs: 300_000,
     });
     expect(new DelegateJobs({ warnTokens: 10, maxJobMs: 300, longContextTokens: 80_000 })).toMatchObject({
       warnAfterMs: 120_000,
       warnTokens: 10,
-      maxJobMs: 300,
+      execution: { o: { maxJobMs: 300 } },
       longContextTokens: 80_000,
       longJobMs: 300_000,
     });

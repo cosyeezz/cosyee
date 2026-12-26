@@ -186,7 +186,7 @@ function wrapHarness() {
       expect(runs).toHaveLength(1);
       expect(runs[0]!.o.signal.aborted).toBe(false);
       runs[0]!.finish(response);
-      await jobs['jobs'].find(j => j.toolUseId === name)!.loopP;
+      await jobs['table'].all.find(j => j.toolUseId === name)!.loopP;
     };
     return { runs, complete };
   };

@@ -855,7 +855,7 @@ it.each(['重登', '停用', '移除', '替换', '读取异常'])('主会话%s�
 it('jobsFor 传递相同的占用接口，同名 default 按族隔离', () => {
   fixture();
   const jobs = manager['jobsFor']('session');
-  const lease = jobs['acquireUse'](key('default', 'codex'));
+  const lease = jobs['routing']['acquireUse'](key('default', 'codex'));
   try {
     expect(count('default', 'codex')).toBe(1);
     expect(count('default')).toBe(0);

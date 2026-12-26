@@ -270,6 +270,37 @@ describe('委派回退', () => {
     expect(claude.runs).toHaveLength(0);
   });
 
+  it('续接重试用尽后才回退 → 按新会话用回退路线的模型；之后续聊也沿用回退路线', async () => {
+    const agy = fake('agy', async (o) => {
+      o.onSession?.('agy-accA-sid', 'accA');
+      throw new BackendError('ECONNRESET', 'agy-accA-sid', 'accA');
+    });
+    const claude = fake('claude', ok('claude'));
+    const { call, jobs, ctx } = setup(
+      () => ({
+        backend: agy.backend, accountId: 'accA', defaults: { model: 'gemini-x', effort: null },
+        route: { backend: 'agy', group: 'agy', model: 'gemini-x', effort: null },
+      }),
+      () => ({
+        backend: claude.backend, accountId: 'accB', defaults: { model: 'opus', effort: 'high' },
+        route: { backend: 'claude', group: 'claude', model: 'opus', effort: 'high' },
+      }),
+      agy.backend,
+    );
+    const r1 = await call('Explore', 'tu-late');
+    expect(r1.isError).toBeUndefined();
+    expect(agy.runs.map((o) => o.sessionId)).toEqual([undefined, 'agy-accA-sid', 'agy-accA-sid', 'agy-accA-sid']);
+    expect(claude.runs).toHaveLength(1);
+    expect(claude.runs[0]!.sessionId).toBeUndefined();
+    expect(claude.runs[0]!.defaults).toMatchObject({ model: 'opus', effort: 'high' });
+
+    const r2 = await jobs.callTool('delegate_send', { conversation_id: cidOf(r1), message: 'again' }, { ...ctx(), backendFor: () => claude.backend }, 'tu-late-2', new AbortController().signal);
+    expect(r2.isError).toBeUndefined();
+    await expect.poll(() => claude.runs.length).toBe(2);
+    expect(claude.runs[1]!.sessionId).toBe('claude-accB-sid');
+    expect(claude.runs[1]!.resume).toEqual({ model: 'opus', effort: 'high' });
+  });
+
   it('用户取消 → 不回退', async () => {
     const agy = fake('agy', (o) =>
       new Promise((_, reject) => {

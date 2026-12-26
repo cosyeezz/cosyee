@@ -440,6 +440,29 @@ describe('DelegateJobs 宿主自动压缩编排', () => {
     expect(compactEvs[1]!.detail).toContain('交接轮失败');
   });
 
+  it('压缩打断后文字只在返回值里：这段文字也保留在最终结果中', async () => {
+    const finished: DelegateNotification[] = [];
+    let n = 0;
+    const backend = makeBackend({
+      run: async (o) => {
+        o.onSession?.('sess-ret', 'acc-1');
+        if (++n === 1) {
+          o.onUsage?.(usagePoint(195_000), 200_000);
+          await waitUntil(() => o.signal.aborted);
+          return { stopReason: 'cancelled', response: '返回值里的前半段', sessionId: 'sess-ret', accountId: 'acc-1', toolCalls: 0 };
+        }
+        return { stopReason: 'end_turn', response: n === 2 ? '交接笔记' : '后半段', sessionId: 'sess-ret', accountId: 'acc-1', toolCalls: 0 };
+      },
+      compact: async () => ({ ok: true }),
+    });
+    const jobs = new DelegateJobs({ git: noGit, limiter: new WorkspaceLimiter(), onFinish: (note) => finished.push(note) });
+    await jobs.callTool('delegate', { agent: 'general-purpose', prompt: 'p', run_in_background: true }, makeCtx(backend), 'tu-ret', new AbortController().signal);
+    await waitUntil(() => finished.length === 1);
+    expect(finished[0]!.status).toBe('done');
+    expect(finished[0]!.result).toMatch(/返回值里的前半段\s+\(interrupted for context compaction\)/);
+    expect(finished[0]!.result).toContain('后半段');
+  });
+
   it('无 compact 方法的后端不触发宿主压缩', async () => {
     const events: Json[] = [];
     const finished: DelegateNotification[] = [];

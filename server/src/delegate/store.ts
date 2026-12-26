@@ -116,6 +116,14 @@ export function parseJobsText(text: string): PersistedJobs | null {
       const skills = Array.isArray((j as Partial<PersistedJob>).skills)
         ? (j as Partial<PersistedJob>).skills!.filter((s): s is string => typeof s === 'string' && s.length > 0)
         : undefined;
+      const followUps: NonNullable<PersistedJob['followUps']> = [];
+      if (Array.isArray(j.followUps)) {
+        for (const item of j.followUps) {
+          if (!item || typeof item.text !== 'string' || typeof item.steer !== 'boolean' ||
+              (item.visible !== undefined && typeof item.visible !== 'boolean')) continue;
+          followUps.push({ text: item.text, steer: item.steer, ...(item.visible !== undefined ? { visible: item.visible } : {}) });
+        }
+      }
       const rawToolCalls = (j as Partial<PersistedJob>).toolCalls;
       const toolCalls =
         typeof rawToolCalls === 'number' && Number.isFinite(rawToolCalls) && rawToolCalls >= 0
@@ -123,6 +131,7 @@ export function parseJobsText(text: string): PersistedJobs | null {
           : undefined;
       const wasForeground = (j as Partial<PersistedJob>).wasForeground === true ? true : undefined;
       jobs.push({
+        ...(followUps.length ? { followUps } : {}),
         conversationId: j.conversationId,
         toolUseId: j.toolUseId,
         description: j.description,

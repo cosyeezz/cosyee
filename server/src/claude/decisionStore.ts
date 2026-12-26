@@ -43,24 +43,6 @@ function parseDecisionArchive(raw: string): DecisionArchiveVersion[] {
   return versions;
 }
 
-/**
- * 将纪要渲染为压缩后重注入的上下文段落。
- * 没有条目时返回空串。
- */
-export function renderDecisions(items: readonly Decision[], archivePath?: string): string {
-  if (items.length === 0) return '';
-  const header = '【纪要】（压缩前记录的信息；后面的与前面冲突时以后面为准）';
-  const lines = items.map((item) => `- ${item.text}`);
-  if (archivePath) {
-    try {
-      if (fs.existsSync(archivePath)) {
-        lines.push(`整理前的完整纪要已归档在 ${archivePath}，确认缺信息时可读取。`);
-      }
-    } catch { /* ignore */ }
-  }
-  return [header, ...lines].join('\n');
-}
-
 export type AppendDecisionResult =
   | { ok: true; added: Decision[]; count: number; items: Decision[] }
   | { ok: false; error: string };
