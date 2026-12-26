@@ -383,7 +383,7 @@ describe('executeAgent：默认强度与未知引擎', () => {
       registry: claude.registry, toolkitCommand: 'tool',
     });
     expect(claudeResult).toMatchObject({ status: 'ok', output: '回声:探测', accountId: 'one' });
-    expect(claude.starts[0]).toMatchObject({ kind: 'automation', unattended: true, ephemeral: false });
+    expect(claude.starts[0]).toMatchObject({ spec: { persistence: 'durable', policy: { interactive: false }, origin: { source: 'host' } } });
     expect(claude.starts[0].effort).toBe('low');
 
     const codex = createProbeFixture('codex', ['none', 'high']);
@@ -414,7 +414,7 @@ describe('executeAgent：默认强度与未知引擎', () => {
       registry: unseen.registry, toolkitCommand: 'tool',
     });
     expect(result).toMatchObject({ status: 'ok', output: '回声:探测', accountId: 'one' });
-    expect(unseen.starts[0]).toMatchObject({ kind: 'automation', unattended: true, ephemeral: false });
+    expect(unseen.starts[0]).toMatchObject({ spec: { persistence: 'durable', policy: { interactive: false }, origin: { source: 'host' } } });
     expect(unseen.starts[0].effort).toBeUndefined();
     expect((await unseen.registry.session(result.sessionId!)).sessionId).toBe(result.sessionId);
 

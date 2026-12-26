@@ -153,7 +153,7 @@ it('Codex：外部服务每次都问宿主，计划模式按声明决定', async
   await session.close();
 });
 
-it.each([{ kind: 'delegate' as const }, { unattended: true }])('Codex：%o 不改外部服务的询问方式', async extra => {
+it.each([{ kind: 'delegate' as const, unattended: true }, { unattended: true }])('Codex：%o 不改外部服务的询问方式', async extra => {
   const f = await fixture('codex');
   const session = await f.start({ ...extra, resources: { ...f.spec.resources, mcp: [demo] } });
   const config = (await f.wire()).find(l => l.method === 'thread/start')!.params.config;

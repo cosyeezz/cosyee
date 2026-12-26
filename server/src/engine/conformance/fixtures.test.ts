@@ -2,7 +2,10 @@ import { describe, expect, it } from 'vitest';
 import type { ResourceRequest, ResourceResolver } from '../contract.js';
 import { resolveResources } from '../runtime/common.js';
 import { createTestResources } from '../runtime/testing.js';
+import { registerTestEngineProfile } from '../spec.js';
 import { testResourceRequest } from '../testing/specFixture.js';
+
+registerTestEngineProfile('scripted');
 
 function request(overrides: Partial<ResourceRequest> = {}): ResourceRequest {
   return testResourceRequest({

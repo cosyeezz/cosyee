@@ -26,6 +26,9 @@ import type { Session as RuntimeSession } from '../runtime/session.js';
 import { createHostTestRegistry, createTestResources } from '../runtime/testing.js';
 import { setDelegateTuning } from '../../delegate/tuning.js';
 import { createResourceResolver } from './application.js';
+import { registerTestEngineProfile } from '../spec.js';
+
+registerTestEngineProfile('unknown');
 
 let root: string, accountDir: string, pluginDir: string, cwd: string;
 
@@ -353,14 +356,14 @@ describe('生产解析器传递 delegateTuning 与五家真实驱动生效', () 
           configure: async () => { liveConfigures++; return { tools: { effective: 'next-start' as const, enforced: true } }; },
         } : undefined,
         engine: {
-          request: (rec: Record<string, unknown>) => ({
+          request: (rec: Record<string, unknown>) => testResourceRequest({
             type,
             accountId: 'a',
             cwd,
             kind: 'delegate' as const,
             unattended: true,
             ephemeral: false,
-            policy: rec.resources,
+            policy: rec.resources as ResourceRequest['policy'],
           }),
         },
         saveConfiguration(_r: unknown, apply: (s: Record<string, unknown>) => void) {

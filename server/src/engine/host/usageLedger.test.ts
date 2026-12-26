@@ -189,7 +189,7 @@ describe('主会话与自动化的账本入口', () => {
 
   it.each([
     ['delegate', false], ['oneshot', false], ['oneshot', true], ['chat', true],
-    ['automation', true], ['future', false],
+    ['automation', true],
   ] as const)('%s ephemeral=%s 不抢其他来源的账', async (kind, ephemeral) => {
     const accountKind = vi.fn(() => 'api' as const);
     const f = setup(['claude'], { accountKind });
