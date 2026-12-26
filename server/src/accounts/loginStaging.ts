@@ -43,7 +43,8 @@ export interface DiscardStagingDirOptions {
   dir: string;
   root: string;
   family: AccountFamily;
-  db: Pick<AccountDatabase, 'hasReservedId' | 'hasReservedDir'>;
+  /** 延迟清理传函数：服务关闭后取账号库会抛错，由统一校验按“无法核对”保留目录 */
+  db: Pick<AccountDatabase, 'hasReservedId' | 'hasReservedDir'> | (() => Pick<AccountDatabase, 'hasReservedId' | 'hasReservedDir'>);
   /** 当前仍在进行中的登录目录集合（路径按 pathKey 比较） */
   activeDirs?: ReadonlySet<string>;
   /** 额外保护回调：返回 true 表示不可删除 */
@@ -288,7 +289,7 @@ function verifyStagingForRemoval(opts: {
   dir: string;
   root: string;
   family: AccountFamily;
-  db: Pick<AccountDatabase, 'hasReservedId' | 'hasReservedDir'>;
+  db: DiscardStagingDirOptions['db'];
   activeKeys: ReadonlySet<string> | null;
   isProtected?: (id: string, dir: string) => boolean;
   requireMarker: boolean;
@@ -326,7 +327,8 @@ function verifyStagingForRemoval(opts: {
 
   let reserved: boolean;
   try {
-    reserved = opts.db.hasReservedId({ family: opts.family, id }) || opts.db.hasReservedDir(absDir);
+    const db = typeof opts.db === 'function' ? opts.db() : opts.db;
+    reserved = db.hasReservedId({ family: opts.family, id }) || db.hasReservedDir(absDir);
   } catch {
     return { ok: false, reason: 'db-check-failed' };
   }

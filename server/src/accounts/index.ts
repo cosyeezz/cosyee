@@ -1582,7 +1582,7 @@ export class Accounts {
     }
     if (ensureLinks(baseClaudeHome(), dir).includes('projects')) {
       this.pendingSync.delete(dir);
-      discardStagingDirSync({ dir, root: accountsRoot(), family: 'claude', db: this.db, isProtected: accId => this.isDirProtected(accId) });
+      discardStagingDirSync({ dir, root: accountsRoot(), family: 'claude', db: () => this.db, isProtected: accId => this.isDirProtected(accId) });
       throw new HttpError(500, '无法在账号目录里创建共享链接');
     }
     this.sync(dir);
@@ -1602,7 +1602,7 @@ export class Accounts {
       this.commitNewKiro(id, dir, typeof label === 'string' ? label : '');
     } catch (e) {
       this.pendingSync.delete(dir);
-      discardStagingDirSync({ dir, root, family: 'claude', db: this.db, isProtected: accId => this.isDirProtected(accId) });
+      discardStagingDirSync({ dir, root, family: 'claude', db: () => this.db, isProtected: accId => this.isDirProtected(accId) });
       if (e instanceof HttpError) throw e;
       throw new HttpError(500, '无法创建待登录账号');
     }
@@ -1642,7 +1642,7 @@ export class Accounts {
         this.commitNewKiro(id, dir, label || this.deps.codebuddyInfo?.(codebuddyAccountId)?.name || '', models, source);
       } catch {
         this.pendingSync.delete(dir);
-        discardStagingDirSync({ dir, root: accountsRoot(), family: 'claude', db: this.db, isProtected: accId => this.isDirProtected(accId) });
+        discardStagingDirSync({ dir, root: accountsRoot(), family: 'claude', db: () => this.db, isProtected: accId => this.isDirProtected(accId) });
         throw new HttpError(500, '无法登记 CodeBuddy 账号');
       }
       return id;
@@ -1845,7 +1845,7 @@ export class Accounts {
   discardKiroDir(dir: string): void {
     this.pendingSync.delete(dir);
     const root = isIsolatedDir(dir, 'kirocli') ? isolatedAccountsRoot('kirocli') : accountsRoot();
-    discardStagingDirSync({ dir, root, family: 'claude', db: this.db, isProtected: accId => this.isDirProtected(accId) });
+    discardStagingDirSync({ dir, root, family: 'claude', db: () => this.db, isProtected: accId => this.isDirProtected(accId) });
   }
 
   /** origin 仅限定候选。完整路径与凭据在原目录比较，空地址不等同于显式官方域名。 */
@@ -1989,7 +1989,7 @@ export class Accounts {
       } catch {
         this.pendingSync.delete(dir);
         const root = isolated ? isolatedAccountsRoot('claude') : accountsRoot();
-        discardStagingDirSync({ dir, root, family: 'claude', db: this.db, isProtected: accId => this.isDirProtected(accId) });
+        discardStagingDirSync({ dir, root, family: 'claude', db: () => this.db, isProtected: accId => this.isDirProtected(accId) });
         throw new HttpError(500, '无法添加 API 账号');
       }
       if (!isolated) this.sync(dir);
@@ -2087,7 +2087,7 @@ export class Accounts {
       if (!committed) throw new Error('账号库版本已变化');
     } catch (e) {
       this.pendingSync.delete(dir);
-      discardStagingDirSync({ dir, root, family: 'claude', db: this.db, isProtected: accId => this.isDirProtected(accId) });
+      discardStagingDirSync({ dir, root, family: 'claude', db: () => this.db, isProtected: accId => this.isDirProtected(accId) });
       if (e instanceof HttpError) throw e;
       throw new HttpError(500, '无法创建待登录账号');
     }
@@ -2375,7 +2375,7 @@ export class Accounts {
       if (st.error && !job.target) {
         this.pendingSync.delete(job.dir);
         const root = isIsolatedDir(job.dir, 'claude') ? isolatedAccountsRoot('claude') : accountsRoot();
-        discardStagingDirSync({ dir: job.dir, root, family: 'claude', db: this.db, isProtected: accId => this.isDirProtected(accId) });
+        discardStagingDirSync({ dir: job.dir, root, family: 'claude', db: () => this.db, isProtected: accId => this.isDirProtected(accId) });
       }
     }
     st.accountId = id;

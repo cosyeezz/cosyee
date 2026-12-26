@@ -73,6 +73,21 @@ describe('loginStaging 登录暂存与启动清理', () => {
     expect(fs.existsSync(b.dir)).toBe(true);
   });
 
+  it('延迟清理时账号库已关闭：不抛错、不删目录，下次启动再清理', async () => {
+    const { dir } = allocateStagingDir({ root, family: 'agy', db, mark: false });
+    const reasons: string[] = [];
+    const opts = {
+      dir, root, family: 'agy' as const, onSkip: (reason: string) => { reasons.push(reason); },
+      db: (): AccountDatabase => { throw new Error('账号库未成功加载或已关闭'); },
+    };
+    expect(await discardStagingDir(opts)).toBe(false);
+    expect(discardStagingDirSync(opts)).toBe(false);
+    expect(reasons).toEqual(['db-check-failed', 'db-check-failed']);
+    expect(fs.existsSync(dir)).toBe(true);
+    expect(await discardStagingDir({ ...opts, db: () => db })).toBe(true);
+    expect(fs.existsSync(dir)).toBe(false);
+  });
+
   it('cleanupStagingDirs：同时满足在根内、有标记、账号表含墓碑无登记才删', () => {
     // 1. 合格的崩溃暂存目录（含半成品文件）-> 应删除
     const crash = allocateStagingDir({ root, family: 'codex', db, flowId: 'crashed' });

@@ -803,7 +803,7 @@ export class PiAccounts implements PiAccountSource {
     if (target) {
       const use = acquireAccountUse(this.db, { family: 'pi', id: target.id });
       if (!use) {
-        void discardStagingDir({ dir: loginDir, root: this.rootFn(), family: 'pi', db: this.db });
+        void discardStagingDir({ dir: loginDir, root: this.rootFn(), family: 'pi', db: () => this.db });
         throw new HttpError(409, '该账号暂不可用');
       }
       target.use = use;
@@ -816,7 +816,7 @@ export class PiAccounts implements PiAccountSource {
       } catch {
         this.login = null;
         target?.use?.release();
-        void discardStagingDir({ dir: loginDir, root: this.rootFn(), family: 'pi', db: this.db });
+        void discardStagingDir({ dir: loginDir, root: this.rootFn(), family: 'pi', db: () => this.db });
         throw new HttpError(500, '无法启动登录');
       }
       job.timer = setTimeout(() => {
@@ -1081,8 +1081,8 @@ export class PiAccounts implements PiAccountSource {
       st.prompt = null;
       st.progress = null;
       const p = job.proc;
-      if (p && p.exitCode === null && p.signalCode === null) p.once('close', () => void discardStagingDir({ dir: job.loginDir, root: this.rootFn(), family: 'pi', db: this.db }));
-      else void discardStagingDir({ dir: job.loginDir, root: this.rootFn(), family: 'pi', db: this.db });
+      if (p && p.exitCode === null && p.signalCode === null) p.once('close', () => void discardStagingDir({ dir: job.loginDir, root: this.rootFn(), family: 'pi', db: () => this.db }));
+      else void discardStagingDir({ dir: job.loginDir, root: this.rootFn(), family: 'pi', db: () => this.db });
       this.notify();
     };
     if (job.cancelled) return fail('已取消');
@@ -1124,7 +1124,7 @@ export class PiAccounts implements PiAccountSource {
       } catch (e) {
         return fail(e instanceof AuthFileRollbackError ? e.message : '更新登录凭据失败');
       }
-      await discardStagingDir({ dir: job.loginDir, root: this.rootFn(), family: 'pi', db: this.db });
+      await discardStagingDir({ dir: job.loginDir, root: this.rootFn(), family: 'pi', db: () => this.db });
       this.authErrors.delete(stored.id);
       this.authErrorAt.delete(stored.id);
       this.lastTests.delete(stored.id);
