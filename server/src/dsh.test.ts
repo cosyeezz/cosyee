@@ -22,6 +22,7 @@ import {
   unwrapPlatform,
 } from './accounts/dsh-status.js';
 import { DshAccounts, platformBrowserUrl } from './accounts/dsh.js';
+import { loginFacade } from './accounts/managerLoginTestHelper.js';
 import { compareDshVersion, DshCli, isDshVersion } from './delegate/dshCli.js';
 import { dshNodeError, dshNodeProbeStats, nodeVersionOk, parseNodeVersion, readDshVersion, resetDshNodeCache, resolveDshInfo, resolveDshNode, resolveDshNodeDetailed } from './delegate/dsh.js';
 import { DELEGATE_AUTO_COMPACT_TOKENS, DELEGATE_NATIVE_COMPACT_RATIO } from './engine/shared/compact.js';
@@ -47,7 +48,7 @@ import { testDual } from './engine/testing/testDual.js';
 let tmp: string;
 /** 本用例里建的 StateStore：删临时目录前先等它们落盘完，免得删完又写出 state.json */
 const stores: StateStore[] = [];
-const instances: DshAccounts[] = [];
+const instances: { dispose(): unknown }[] = [];
 const trackServers = () => vi.spyOn(http, 'createServer');
 let servers: ReturnType<typeof trackServers> | undefined;
 beforeEach(() => {
@@ -64,7 +65,8 @@ beforeEach(() => {
   vi.stubEnv('COSYEE_DSH_ACCOUNTS_DIR', path.join(tmp, 'accs'));
 });
 afterEach(async () => {
-  for (const acc of instances.splice(0)) acc.dispose();
+  // 先关门面等登录清理完，再关管理器。
+  for (const item of instances.splice(0).reverse()) await item.dispose();
   // OAuth 回调在响应发完后才延迟关停；不等定时器，直接关闭本测试尚在监听的回环服务。
   if (servers) {
     const opened = servers.mock.results;
@@ -747,7 +749,9 @@ async function setup(over: Partial<ConstructorParameters<typeof DshAccounts>[0]>
     ...over,
   });
   instances.push(acc);
-  return { store, acc, plat, changed, setRunning: (n: number) => { running = n; } };
+  const login = loginFacade('dsh', acc, store.accountDb);
+  instances.push(login.facade);
+  return { store, acc, login, plat, changed, setRunning: (n: number) => { running = n; } };
 }
 
 const until = async (fn: () => boolean, ms = 3000) => {
@@ -840,9 +844,8 @@ describe('DshAccounts', () => {
   });
 
   it('自定义 Base URL：不查余额，列表显示 host，覆盖层带地址', async () => {
-    const { acc, store, plat } = await setup();
-    const l = await acc.startLogin({ method: 'apiKey', apiKey: 'sk-relay', baseUrl: 'https://relay.example.com/v1/' });
-    expect(l.status).toBe('done');
+    const { acc, login, store, plat } = await setup();
+    await login.add({ method: 'apiKey', apiKey: 'sk-relay', baseUrl: 'https://relay.example.com/v1/' });
     expect(plat.calls.filter((c) => c.url.includes('/user/balance'))).toHaveLength(0);
     const a = store.state.dshAccounts.list[0]!;
     expect(readDshAccountMeta(a.dir)).toEqual({ method: 'apiKey', baseUrl: 'https://relay.example.com/v1' });
@@ -852,8 +855,8 @@ describe('DshAccounts', () => {
     fs.mkdirSync(sess);
     expect(fs.readFileSync((await patchArgs(a.dir, sess, {}, ''))[3]!, 'utf8')).toContain('https://relay.example.com/v1');
     // 同一个 key 换个地址算不同账号
-    const l2 = await acc.startLogin({ method: 'apiKey', apiKey: 'sk-relay', baseUrl: 'https://relay2.example.com' });
-    expect(l2.status).toBe('done');
+    await login.add({ method: 'apiKey', apiKey: 'sk-relay', baseUrl: 'https://relay2.example.com' });
+    expect(store.state.dshAccounts.list).toHaveLength(2);
   });
 
   it('开放平台账号：auth_init → 浏览器回调（校验 state）→ auth_exchange → 302 到已授权页；身份只存哈希', async () => {
