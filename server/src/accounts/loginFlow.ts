@@ -995,15 +995,14 @@ export class LoginFlowManager {
           : '登录已完成，但清理登录进程出现异常';
       }
 
-      // 6. 密钥轮换会改变哈希，只有重登时允许这种变化。
+      // 6. 换位置只核对两端都读得到的身份；重登时密钥轮换允许哈希变化，可比的登录读不到新身份也不能换入。
       const previous = flow.expectedIdentityHash ?? outcome.previousIdentityHash;
       if (
-        (flow.mode === 'relocate' || (flow.mode === 'relogin' && outcome.canCompareIdentity))
-        && previous
-        && outcome.identityHash
+        previous
         && previous !== outcome.identityHash
+        && (flow.mode === 'relocate' ? outcome.identityHash : flow.mode === 'relogin' && outcome.canCompareIdentity)
       ) {
-        await this.failFlow(flow, '登录的不是同一个账号');
+        await this.failFlow(flow, outcome.identityHash ? '登录的不是同一个账号' : '无法确认登录的是不是同一个账号，请重试');
         return;
       }
 

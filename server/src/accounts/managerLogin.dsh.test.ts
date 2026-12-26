@@ -46,7 +46,7 @@ function setup(timeout = 5000) {
       return ok({ authorize_url: `${platformOrigin}/dsh/authorize`, authorize_id: 'fake' });
     }
     if (pathname.endsWith('/auth_exchange')) return ok(mode === 'failure' ? {} : { token: `synthetic-${++n}` });
-    if (pathname.endsWith('/current')) return ok({ id: mode === 'identity' ? 'other' : 'one' });
+    if (pathname.endsWith('/current')) return ok(mode === 'unreadable' ? {} : { id: mode === 'identity' ? 'other' : 'one' });
     if (pathname.endsWith('/auth_cancel')) return ok({});
     return new Response(null, { status: 401 });
   });
@@ -132,7 +132,7 @@ it('登录回调与重登使用同一协议；提交前无通知，失败不改�
   expect(hasStagingMarker(dir)).toBe(false);
   const file = path.join(dir, DSH_CRED_FILE);
   const old = fs.readFileSync(file);
-  for (const mode of ['failure', 'cancel', 'identity', 'occupied', 'write', 'success']) {
+  for (const mode of ['failure', 'cancel', 'identity', 'unreadable', 'occupied', 'write', 'success']) {
     const release = mode === 'occupied' ? occupyIdentity(db, key) : undefined;
     const retry = await start(id);
     expect(old.equals(fs.readFileSync(file))).toBe(true);

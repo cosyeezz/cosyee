@@ -1429,7 +1429,6 @@ export class AgyAccounts {
     return this.resetProbe.runNow(id);
   }
 
-  /** 切换当前账号：只影响新的委派任务，不停任何进程 */
   clearActive(): Promise<void> {
     return this.serial(async () => {
       if (this.s.active === null) return;
@@ -1438,6 +1437,7 @@ export class AgyAccounts {
     });
   }
 
+  /** 切换当前账号：只影响新的委派任务，不停任何进程 */
   switchTo(id: string): Promise<void> {
     return this.serial(async () => {
       const a = this.find(id);
