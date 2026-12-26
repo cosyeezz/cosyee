@@ -2,6 +2,7 @@ import { mkdir, readFile, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { isLockedTool, type DelegateTuningPolicy, type EngineUsage } from '@cosyee/shared';
 import { fault, type DriverStart } from '../../contract.js';
+import { resolveDriverSpec } from '../../spec.js';
 import { safeName } from '../acp/migrate.js';
 import { bridgeTool } from '../acp/policy.js';
 import { systemText } from '../acp/resources.js';
@@ -50,11 +51,12 @@ export async function kiroMeta(s: DriverStart) {
   if (p.only?.some(id => !bridgeTool(id)) ||
     p.disableCategories?.some(c => !['agent', 'ask', 'plan'].includes(c)) && !p.only)
     throw fault('UNSUPPORTED', '无法验证 Kiro CLI 原生工具的白名单或类别过滤');
-  const tuning = s.kind === 'delegate' && !s.ephemeral ? s.resources.tuning : undefined;
+  const sessionSpec = resolveDriverSpec('kirocli', s);
+  const tuning = sessionSpec.launch.pool === 'task' && sessionSpec.persistence !== 'ephemeral' ? s.resources.tuning : undefined;
   const effectiveExcluded = kiroEffectiveExcludedTools(tuning);
   const policyDisable = (p.disable ?? []).filter(n => !bridgeTool(n) && !isLockedTool(n, 'kirocli'));
-  // 主会话不列技能：CLI 是否另外加载自带技能还没有定论。
-  const own = s.kind === 'chat' ? { ...s, resources: { ...s.resources, skills: [] } } : s;
+  // 侧边栏主会话不列技能：CLI 是否另外加载自带技能还没有定论。
+  const own = sessionSpec.visibility === 'sidebar' ? { ...s, resources: { ...s.resources, skills: [] } } : s;
   return { kiro: {
     modeId: AGENT,
     customAgents: [{ id: AGENT, description: 'Cosyee', prompt: systemText(own), model: 'auto',

@@ -8,6 +8,7 @@ import {
   fault, type DriverAccount, type DriverContext, type DriverEvent, type DriverInventory, type DriverPatch,
   type DriverSession, type DriverStart, type EngineDriver, type EngineProcessInfo, type NativeSessionRef, type ResolvedResources,
 } from '../../contract.js';
+import { buildSessionSpec } from '../../spec.js';
 import { ToolBridge } from './resources.js';
 import { bounded, cliError, type Cli, type Family, type Json, type Rpc } from './rpc.js';
 
@@ -419,8 +420,19 @@ export function createDriver(type: Family, ctx: DriverContext, cli: Cli | undefi
       const fresh = o?.fresh === true;
       const current = probes.get(a.accountId);
       if (current && (!fresh || current.fresh)) return current.promise;
-      const spec: DriverStart = { sessionId: randomUUID(), account: a, cwd: ctx.workDir, kind: 'oneshot', ephemeral: true,
-        unattended: true, systemPrompt: '', resources: { revision: '', tools: { only: [] }, skills: [], mcp: [], cosyeeTools: [] } };
+      const sessionId = randomUUID();
+      const spec: DriverStart = { sessionId, account: a, cwd: ctx.workDir, kind: 'oneshot', ephemeral: true,
+        unattended: true, systemPrompt: '', resources: { revision: '', tools: { only: [] }, skills: [], mcp: [], cosyeeTools: [] },
+        spec: buildSessionSpec({
+          engine: type,
+          mode: 'oneshot',
+          sessionId,
+          cwd: ctx.workDir,
+          account: { type, machine: ctx.machine, accountId: a.accountId },
+          ephemeral: true,
+          unattended: true,
+          toolPolicy: { only: [] },
+        }) };
       if (fresh) freshModelProbes.add(spec);
       const entry = { fresh, promise: (async () => {
         const s = await start(spec, () => {});
@@ -435,8 +447,20 @@ export function createDriver(type: Family, ctx: DriverContext, cli: Cli | undefi
     },
     async inventory(account, { cwd, resources }) {
       // 只握手，不发 prompt。清单取扩展或 MCP 的实际返回值。
-      const s = await start({ sessionId: randomUUID(), account, cwd: cwd || ctx.workDir, kind: 'chat', ephemeral: true,
-        unattended: false, systemPrompt: '', resources }, () => {});
+      const sessionId = randomUUID();
+      const resolvedCwd = cwd || ctx.workDir;
+      const s = await start({ sessionId, account, cwd: resolvedCwd, kind: 'chat', ephemeral: true,
+        unattended: false, systemPrompt: '', resources,
+        spec: buildSessionSpec({
+          engine: type,
+          mode: 'chat',
+          sessionId,
+          cwd: resolvedCwd,
+          account: { type, machine: ctx.machine, accountId: account.accountId },
+          ephemeral: true,
+          unattended: false,
+          toolPolicy: resources.tools,
+        }) }, () => {});
       let inventory: DriverInventory;
       try { inventory = await s.inventory(); }
       catch (e) {
