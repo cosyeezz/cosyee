@@ -15,6 +15,7 @@ export type DeliveryChoice = 'resend' | 'discard' | 'confirm';
 export type DeliveryOrigin = { kind: 'interrupted'; turnId: string } | { kind: 'retry'; token: string } | { kind: 'system' };
 
 type ReservationOptions = { origin?: DeliveryOrigin; steerOwner?: string; steerTurnId?: string; binding?: string;
+  bindingConsent?: EngineQueueItem;
   recoveryHead?: EngineQueueItem; registerSteer?: (id: string, item: EngineQueueItem) => void };
 
 // 只跟随宿主写后绑定的原对象；复制消息、客户端字段和 meta 都不能携带操作身份。
@@ -69,9 +70,16 @@ function pending(item: EngineQueueItem) {
   return item && valid(item.messageId) && !item.heldReason && (item.state === undefined || item.state === 'pending');
 }
 
+function bindingOnly(item: EngineQueueItem) {
+  const reasons = item.meta?.holdReasons;
+  return item.state === 'held' && item.heldReason === 'restart' && Array.isArray(reasons)
+    && reasons.length === 1 && reasons[0] === 'binding';
+}
+
 // 只有宿主重核过的中断整批可以带入原队列里的暂扣成员。
 function recoveryMember(item: EngineQueueItem) {
-  return item && valid(item.messageId) && (item.heldReason === 'compact' || item.heldReason === 'restart')
+  return item && valid(item.messageId) && !(Array.isArray(item.meta?.holdReasons)
+    && item.meta.holdReasons.some(r => r === 'binding' || r === 'imported')) && (item.heldReason === 'compact' || item.heldReason === 'restart')
     && (item.state === undefined || item.state === 'pending' || item.state === 'held');
 }
 
@@ -221,8 +229,10 @@ export class DeliveryReceipts {
       kind: DeliveryClaim['kind'] = 'prompt', options: ReservationOptions = {}): DeliveryClaim | false {
     const { origin, steerOwner, steerTurnId, binding } = options;
     const head = items[0];
-    const recoveringHead = head && options.recoveryHead === head && kind === 'prompt' && items.length === 1
-      && origin === undefined && steerOwner === undefined && steerTurnId === undefined && recoveryMember(head);
+    const recoveringHead = head && kind === 'prompt' && items.length === 1
+      && origin === undefined && steerOwner === undefined && steerTurnId === undefined
+      && ((options.recoveryHead === head && recoveryMember(head))
+        || (options.bindingConsent === head && !!binding && bindingOnly(head)));
     if (!valid(sessionId) || !valid(attempt) || (kind !== 'prompt' && kind !== 'steer')
         || !head || (!pending(head) && !recoveringHead)) return false;
     if (kind === 'steer') {
@@ -408,7 +418,8 @@ export class DeliveryReceipts {
       : this.sql(`${query} AND r.attempt=? ORDER BY r.position`).all(sessionId, attempt);
     return rows.map(row => {
       const item: EngineQueueItem = JSON.parse(String(row.item));
-      const held = row.origin === 'interrupted' && row.position !== 0 && recoveryMember(item);
+      const held = (row.origin === 'interrupted' && row.position !== 0 && recoveryMember(item))
+        || (row.origin == null && row.total === 1 && bindingOnly(item));
       if (typeof row.attempt !== 'string' || row.total !== row.members || (!pending(item) && !held)
           || item.messageId !== row.id) throw new Error('未决投递记录不完整');
       return { attempt: row.attempt, item };
@@ -472,7 +483,8 @@ export class DeliveryReceipts {
         }
         // 原位换键保留 rowid；旧号另留空行，让旧版 seen 也能去重。
         const next = { ...item, messageId: replacement };
-        if (recoveryMember(item)) {
+        if (recoveryMember(item) || bindingOnly(item)) {
+          if (bindingOnly(item)) delete next.meta!.holdReasons;
           delete next.heldReason;
           next.state = 'pending';
         }

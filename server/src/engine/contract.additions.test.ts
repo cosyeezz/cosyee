@@ -26,8 +26,8 @@ type _Checks = [
   Expect<Equal<EngineCompaction['stage'], Exclude<CompressionProgress['phase'], 'done' | 'failed'> | undefined>>,
   Expect<Equal<EngineCompaction['phase'], 'running' | 'done' | 'failed'>>,
   // 快照展示真实原因，旧版可读的 heldReason 只存 compact / restart。
-  Expect<Equal<NonNullable<QueueItem['held']>, 'compact' | 'restart' | 'handoff' | 'env' | 'switch'>>,
-  Expect<Equal<EngineQueueItem['heldReason'], Exclude<QueueItem['held'], 'handoff' | 'env' | 'switch'>>>,
+  Expect<Equal<NonNullable<QueueItem['held']>, 'compact' | 'restart' | 'handoff' | 'env' | 'switch' | 'binding'>>,
+  Expect<Equal<EngineQueueItem['heldReason'], Exclude<QueueItem['held'], 'handoff' | 'env' | 'switch' | 'binding'>>>,
   Expect<Equal<NonNullable<EngineQueueItem['heldReason']>, QueuedMessageHeldReason>>,
   Expect<Equal<EngineQueueItem['state'], QueuedMessageState | undefined>>,
   Expect<Equal<NonNullable<EngineQueueItem['state']>, QueuedMessageState>>,
@@ -106,7 +106,7 @@ describe('契约只增类型', () => {
     expectTypeOf<EngineCompaction['stage']>()
       .toEqualTypeOf<'waiting' | 'check' | 'compact' | 'restore' | 'inject' | undefined>();
     expectTypeOf<EngineCompaction['phase']>().toEqualTypeOf<'running' | 'done' | 'failed'>();
-    expectTypeOf<EngineQueueItem['heldReason']>().toEqualTypeOf<Exclude<QueueItem['held'], 'handoff' | 'env' | 'switch'>>();
+    expectTypeOf<EngineQueueItem['heldReason']>().toEqualTypeOf<Exclude<QueueItem['held'], 'handoff' | 'env' | 'switch' | 'binding'>>();
     expectTypeOf<NonNullable<EngineQueueItem['state']>>().toEqualTypeOf<QueuedMessageState>();
     expectTypeOf<ResourceRequest['permissionMode']>().toEqualTypeOf<EngineSettings['permissionMode']>();
     expectTypeOf<RegistryOptions['onEvent']>()

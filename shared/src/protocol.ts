@@ -3175,7 +3175,7 @@ export interface QueueItem {
   /** 入队时间，毫秒时间戳 */
   at: number;
   /** 暂存消息均可撤回。交接后发到原会话，环境就绪或换号完成后按顺序继续。 */
-  held?: 'compact' | 'restart' | 'handoff' | 'env' | 'switch';
+  held?: 'compact' | 'restart' | 'handoff' | 'env' | 'switch' | 'binding';
 }
 
 // ───────────── 委派任务（cosyee MCP 的 delegate 系列工具） ─────────────

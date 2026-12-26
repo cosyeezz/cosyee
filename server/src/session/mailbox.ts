@@ -8,7 +8,8 @@ import type { Store } from '../engine/runtime/store.js';
 import { isSafeId } from '../paths.js';
 import type { Accepted, HoldReason, IncomingMessage, Mailbox, Result } from './types.js';
 
-const HOLD_ORDER: readonly HoldReason[] = ['compact', 'handoff', 'switch', 'env', 'restart'];
+const HOLD_ORDER: readonly HoldReason[] = ['compact', 'handoff', 'switch', 'env', 'restart', 'imported', 'binding'];
+const itemOnly = (reason: HoldReason) => reason === 'binding' || reason === 'imported';
 const HOLD_SET = new Set<string>(HOLD_ORDER);
 const VALID_MODES = new Set<QueueMode>(['next', 'later']);
 
@@ -155,12 +156,12 @@ function toLegacyHeldReason(reasons: readonly HoldReason[]): 'compact' | 'restar
 }
 
 function toProtocolHeld(reasons: readonly HoldReason[]): QueueItem['held'] {
-  if (reasons.length === 0) return undefined;
+  if (reasons.includes('binding')) return 'binding';
   if (reasons.includes('handoff')) return 'handoff';
   if (reasons.includes('compact')) return 'compact';
   if (reasons.includes('switch')) return 'switch';
   if (reasons.includes('env')) return 'env';
-  return 'restart';
+  return reasons.includes('restart') ? 'restart' : undefined;
 }
 
 function extractText(item: EngineQueueItem): string {
@@ -221,7 +222,7 @@ function pickImportedTarget(filePath: string): string {
 
 /**
  * 统一会话信箱：以引擎库 `inputs` + `delivery_receipts` 为唯一持久载体，
- * 负责先落库受理、同编号去重、五类暂扣叠加与释放、准备-重查-预留-投递、撤回与投递互斥、未决处置及旧队列导入。
+ * 负责先落库受理、同编号去重、多种暂扣叠加与释放、准备-重查-预留-投递、撤回与投递互斥、未决处置及旧队列导入。
  */
 export class SessionMailbox extends DeliveryLane implements Mailbox {
   private readonly delivery: MailboxDeliveryPort;
@@ -364,7 +365,8 @@ export class SessionMailbox extends DeliveryLane implements Mailbox {
     }
     // 立即发送只看目标和它前面的条目。准备可能中断当前回合，前后两次检查范围必须一致。
     for (const item of this.store.pending(sessionId, true)) {
-      if (readItemHoldReasons(item).some(r => r !== 'env')) return true;
+      if (readItemHoldReasons(item).some(r => r !== 'env' && !(r === 'binding' && throughMessageId === item.messageId))) return true;
+      if (!throughMessageId) break;
       if (item.messageId === throughMessageId) break;
     }
     return false;
@@ -399,12 +401,9 @@ export class SessionMailbox extends DeliveryLane implements Mailbox {
     if (typeof m.text !== 'string') throw new Error('消息正文必须是字符串');
     const mode: QueueMode = VALID_MODES.has(m.mode) ? m.mode : 'later';
 
-    const recorded = this.recordedHoldReasons(m.sessionId);
     const envWait = this.liveEnvNeedsWait(m.sessionId);
-    const holds = envWait ? normalizeReasons([...recorded, 'env']) : recorded;
-    if (envWait && !this.disposed) {
-      this.addSessionHold(m.sessionId, 'env');
-    }
+    const user = !m.source && !m.auto && !m.machine;
+    let holds: HoldReason[] = [];
 
     const meta: Record<string, unknown> = {};
     if (m.config !== undefined) meta.config = m.config;
@@ -420,13 +419,15 @@ export class SessionMailbox extends DeliveryLane implements Mailbox {
       ...(m.source !== undefined ? { source: m.source } : {}),
       ...(Object.keys(meta).length > 0 ? { meta } : {}),
     };
-    const item = holds.length > 0 ? withHoldReasons(baseItem, holds) : baseItem;
 
     const inserted = this.store.transaction(() => {
       if (this.store.seen(m.sessionId, m.messageId) || this.store.receipts.stateOf(m.sessionId, m.messageId) !== undefined) {
         return false;
       }
-      this.store.enqueue(m.sessionId, item);
+      if (user) this.releaseLegacy(m.sessionId);
+      const inherited = this.recordedHoldReasons(m.sessionId).filter(r => !itemOnly(r));
+      holds = envWait ? normalizeReasons([...inherited, 'env']) : inherited;
+      this.store.enqueue(m.sessionId, holds.length ? withHoldReasons(baseItem, holds) : baseItem);
       return true;
     });
 
@@ -434,6 +435,7 @@ export class SessionMailbox extends DeliveryLane implements Mailbox {
       return { messageId: m.messageId, duplicate: true };
     }
 
+    if (envWait && !this.disposed) this.addSessionHold(m.sessionId, 'env');
     this.onQueueChange?.(m.sessionId);
 
     if (!this.disposed && holds.length === 0 && !this.store.receipts.hasPending(m.sessionId)) {
@@ -443,6 +445,25 @@ export class SessionMailbox extends DeliveryLane implements Mailbox {
     return holds.length > 0
       ? { messageId: m.messageId, duplicate: false, held: holds }
       : { messageId: m.messageId, duplicate: false };
+  }
+
+  private releaseLegacy(id: string, restartOnly = false): boolean {
+    let changed = false;
+    const draining = this.sessionHolds.get(id)?.has('restart');
+    for (const item of this.store.pending(id, true)) {
+      const reasons = readItemHoldReasons(item);
+      const keep = reasons.filter(r => !(r === 'restart' && !draining) && !(r === 'imported' && !restartOnly));
+      if (keep.length === reasons.length || this.store.receipts.protectedId(id, item.messageId)) continue;
+      if (!this.store.updatePending(id, item, withHoldReasons(item, keep))) throw new Error('队列已变更');
+      changed = true;
+    }
+    return changed;
+  }
+
+  continueSession(id: string): void {
+    if (this.disposed) return;
+    if (this.store.transaction(() => this.releaseLegacy(id))) this.onQueueChange?.(id);
+    this.wakeHead(id);
   }
 
   /** 返回发往前端的队列快照（不含正在投递中的 delivering 项，保留 unknown 与暂扣/排队项）。 */
@@ -681,8 +702,7 @@ export class SessionMailbox extends DeliveryLane implements Mailbox {
   /** 同步写入暂扣（无 await），供 hold 与投递循环发现实时环境未就绪时原子登记 env 暂扣。 */
   private applyHoldSync(sessionId: string, reason: HoldReason): void {
     if (this.disposed) return;
-    this.addSessionHold(sessionId, reason);
-
+    if (itemOnly(reason)) return;
     let changed = false;
     this.store.transaction(() => {
       for (const item of this.store.pending(sessionId, true)) {
@@ -690,11 +710,12 @@ export class SessionMailbox extends DeliveryLane implements Mailbox {
         const reasons = normalizeReasons([...readItemHoldReasons(item), reason]);
         const next = withHoldReasons(item, reasons);
         if (!sameItem(item, next)) {
-          if (this.store.updatePending(sessionId, item, next)) changed = true;
+          if (!this.store.updatePending(sessionId, item, next)) throw new Error('队列已变更');
+          changed = true;
         }
       }
     });
-
+    this.addSessionHold(sessionId, reason);
     if (changed) this.onQueueChange?.(sessionId);
   }
 
@@ -705,7 +726,7 @@ export class SessionMailbox extends DeliveryLane implements Mailbox {
   /** 解除一种暂扣原因；只有当全部暂扣原因都解除且无未决投递时，才按原顺序异步投递。 */
   async release(sessionId: string, reason: HoldReason): Promise<void> {
     if (this.disposed || !isNonEmptyString(sessionId) || !HOLD_SET.has(reason)) return;
-    this.releaseSync(sessionId, reason);
+    if (!itemOnly(reason)) this.releaseSync(sessionId, reason);
   }
 
   private releaseSync(sessionId: string, reason: HoldReason): void {
@@ -722,9 +743,8 @@ export class SessionMailbox extends DeliveryLane implements Mailbox {
 
   /** 只清掉一种暂扣记录，不安排投递 */
   private clearHoldSync(sessionId: string, reason: HoldReason): void {
-    this.removeSessionHold(sessionId, reason);
-
-    const remainingSessionHolds = this.sessionHolds.get(sessionId) ?? new Set<HoldReason>();
+    const remainingSessionHolds = new Set(this.sessionHolds.get(sessionId));
+    remainingSessionHolds.delete(reason);
     let changed = false;
 
     this.store.transaction(() => {
@@ -735,10 +755,12 @@ export class SessionMailbox extends DeliveryLane implements Mailbox {
         for (const r of remainingSessionHolds) nextReasons.add(r);
         const next = withHoldReasons(item, nextReasons);
         if (!sameItem(item, next)) {
-          if (this.store.updatePending(sessionId, item, next)) changed = true;
+          if (!this.store.updatePending(sessionId, item, next)) throw new Error('队列已变更');
+          changed = true;
         }
       }
     });
+    this.removeSessionHold(sessionId, reason);
 
     if (changed) this.onQueueChange?.(sessionId);
   }
@@ -859,7 +881,7 @@ export class SessionMailbox extends DeliveryLane implements Mailbox {
           const reason: HoldReason = r.heldReason === 'compact' ? 'compact' : 'restart';
           validItems.push(withHoldReasons(base, [reason]));
         } else {
-          validItems.push(base);
+          validItems.push(withHoldReasons(base, ['imported']));
         }
       }
 
@@ -1140,7 +1162,7 @@ export class SessionMailbox extends DeliveryLane implements Mailbox {
     if (!current || !sameItem(current, item)) {
       return 'changed';
     }
-    if (readItemHoldReasons(current).length > 0) {
+    if (readItemHoldReasons(current).some(r => !urgent || r !== 'binding')) {
       return 'held';
     }
     if (!urgent) {
@@ -1176,7 +1198,8 @@ export class SessionMailbox extends DeliveryLane implements Mailbox {
               steerTurnId: res.steerTurnId,
               binding,
             })
-          : this.store.receipts.reserve(sessionId, attempt, [item], 'prompt', { binding });
+          : this.store.receipts.reserve(sessionId, attempt, [item], 'prompt', { binding,
+              bindingConsent: urgent && readItemHoldReasons(item).includes('binding') ? item : undefined });
     } catch (e) {
       const msg = errorText(e);
       this.logger.warn(`[mailbox] 投递预留落盘失败 (${sessionId}/${item.messageId}):`, msg);

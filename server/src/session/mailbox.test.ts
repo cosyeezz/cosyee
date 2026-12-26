@@ -82,6 +82,100 @@ afterEach(() => {
 });
 
 describe('SessionMailbox', () => {
+  it.each(['用户', '主动继续'])('混合导入连续重启两次，系统、同号和自动不放行，%s才按序放行', async action => {
+    const dir = createTempDir();
+    const db = path.join(dir, 'engine.db');
+    fs.writeFileSync(path.join(dir, 's.json'), JSON.stringify([
+      { id: 'old', text: '原文', state: 'pending', source: 'peer', auto: true },
+      { id: 'restart', text: '后', state: 'held', heldReason: 'restart', source: 'system' },
+    ]));
+    const sent: string[] = [];
+    const boot = () => {
+      const store = openStore(db);
+      const box = new SessionMailbox({ store, delivery: { prepare: defaultPrepare(store),
+        async deliver(_, item) { sent.push(item.messageId); return { status: 'confirmed' }; } } });
+      return { store, box };
+    };
+    let { store, box } = boot();
+    saveSessionRecord(store, 's');
+    expect(box.importLegacyQueues(dir).importedMessages).toBe(2);
+    for (let i = 0; i < 2; i++) {
+      box.dispose(); store.close();
+      ({ store, box } = boot());
+      await box.pump('s');
+      expect(box.queue('s').map(q => q.held)).toEqual([undefined, 'restart']);
+      expect(box.entries('s').map(q => q.heldReasons)).toEqual([['imported'], ['restart']]);
+      expect(store.pending('s')).toMatchObject([{ source: 'peer', meta: { auto: true } }, { source: 'system' }]);
+    }
+    const msg = { sessionId: 's', text: '新', mode: 'later' as const };
+    await box.accept({ ...msg, messageId: 'old' });
+    for (const source of ['system', 'peer'] as const) await box.accept({ ...msg, source, messageId: source });
+    await box.accept({ ...msg, auto: true, messageId: 'auto' });
+    expect(box.entries('s')[0]?.heldReasons).toEqual(['imported']);
+    expect(box.entries('s').slice(2).every(e => !e.heldReasons.includes('imported'))).toBe(true);
+    expect(sent).toEqual([]);
+    if (action === '用户') await box.accept({ ...msg, messageId: 'user' });
+    else box.continueSession('s');
+    await box.whenIdle('s');
+    expect(sent).toEqual(['old', 'restart', 'system', 'peer', 'auto', ...(action === '用户' ? ['user'] : [])]);
+  });
+
+  it('排空与压缩叠加，新输入失败整批回滚，重试一次发布且不越过排空', async () => {
+    const store = openStore(path.join(createTempDir(), 'engine.db'));
+    saveSessionRecord(store, 's');
+    const notify = vi.fn();
+    const sent: string[] = [];
+    const box = new SessionMailbox({ store, onQueueChange: notify, delivery: { prepare: defaultPrepare(store),
+      async deliver(_, item) { sent.push(item.messageId); return { status: 'confirmed' }; } } });
+    const msg = { sessionId: 's', text: '新', mode: 'later' as const };
+    await box.hold('s', 'compact');
+    await box.accept({ ...msg, messageId: 'a' });
+    await box.hold('s', 'restart');
+    await box.accept({ ...msg, messageId: 'b' });
+    notify.mockClear();
+    const update = store.updatePending.bind(store);
+    const spy = vi.spyOn(store, 'updatePending').mockImplementationOnce(update).mockReturnValueOnce(false);
+    await expect(box.release('s', 'compact')).rejects.toThrow('队列已变更');
+    spy.mockRestore();
+    expect(notify).not.toHaveBeenCalled();
+    expect(store.pending('s').map(q => q.meta?.holdReasons)).toEqual([['compact', 'restart'], ['compact', 'restart']]);
+    await box.release('s', 'compact');
+    expect(notify).toHaveBeenCalledOnce();
+    expect(sent).toEqual([]);
+    expect(box.queue('s').map(q => q.held)).toEqual(['restart', 'restart']);
+    await box.release('s', 'restart');
+    await box.whenIdle('s');
+    expect(sent).toEqual(['a', 'b']);
+  });
+
+  it('绑定暂扣只允许本人立即发送，忙与明确拒收后原件仍挡住后项', async () => {
+    const store = openStore(path.join(createTempDir(), 'engine.db'));
+    saveSessionRecord(store, 's');
+    store.enqueue('s', { messageId: 'old', content: [{ type: 'text', text: '旧' }], mode: 'queue', at: 1,
+      state: 'held', heldReason: 'restart', meta: { holdReasons: ['binding'] } });
+    let busy = true, refuse = true;
+    const sent: string[] = [];
+    const box = new SessionMailbox({ store, delivery: {
+      async prepare() { return busy ? { status: 'busy' } : { status: 'ready', reservation: { kind: 'prompt' } }; },
+      async deliver(_, item) {
+        if (refuse) return { status: 'deferred', error: '明确未发送' };
+        sent.push(item.messageId); return { status: 'confirmed' };
+      },
+    } });
+    await box.accept({ sessionId: 's', messageId: 'new', mode: 'later', text: '新' });
+    await box.release('s', 'binding');
+    box.continueSession('s');
+    expect((await box.sendNow('s', 'new')).ok).toBe(false);
+    expect((await box.sendNow('s', 'old')).ok).toBe(false);
+    busy = false;
+    expect((await box.sendNow('s', 'old')).ok).toBe(false);
+    expect(box.queue('s').map(q => q.held)).toEqual(['binding', undefined]);
+    expect(sent).toEqual([]);
+    refuse = false;
+    expect(await box.sendNow('s', 'old')).toEqual({ ok: true });
+    await box.whenIdle('s');
+    expect(sent).toEqual(['old', 'new']);
+  });
   it('停机时 prepare 触发按需启动，starting 推送等待且可撤回，running 只发剩余原件一次', async () => {
     const store = openStore(path.join(createTempDir(), 'engine.db'));
     saveSessionRecord(store, 'vm');
