@@ -1,4 +1,5 @@
-import { isLockedTool, type DelegateTuningPolicy, type EngineModel, type QuotaWindow } from '@cosyee/shared';
+import { tunedFeatures } from '../../resources/tools.js';
+import type { DelegateTuningPolicy, EngineModel, QuotaWindow } from '@cosyee/shared';
 import { CODEX_VERSION_UNKNOWN, codexHandshakeVersion, codexVersionTooOldMessage, MIN_CODEX_VERSION, parseModelPage,
   versionLess } from './protocol.js';
 import { fault, type DriverAccount, type DriverContext, type EngineProcessInfo } from '../../contract.js';
@@ -10,7 +11,6 @@ export const CODEX_DELEGATE_DISABLED_FEATURES = [
   'computer_use', 'multi_agent', 'goals', 'sleep_tool', 'plugins', 'apps', 'tool_suggest',
   'image_generation', 'browser_use',
 ] as const;
-const FEATURE_RE = /^[A-Za-z0-9_]+(\.[A-Za-z0-9_]+)*$/;
 /** 原生子代理与 hooks 由固定安全基线控制，不允许被 delegateTuning 放开或改写 */
 const LOCKED_DISABLED_FEATURES = new Set(['multi_agent', 'hooks', 'multi_agent_v2']);
 export const CODEX_LOCKED_DISABLED_FEATURES: readonly string[] = CODEX_DELEGATE_DISABLED_FEATURES.filter(
@@ -23,24 +23,8 @@ const CODEX_FEATURE_TOOLS = new Map<string, readonly string[]>([
   ['view_image', ['view_image']],
 ]);
 
-function isLockedCodexFeature(feature: string): boolean {
-  const tools = CODEX_FEATURE_TOOLS.get(feature);
-  return !!tools?.some(t => isLockedTool(t, 'codex'));
-}
-
 export function codexDisabledFeatures(tuning?: DelegateTuningPolicy): string[] {
-  const allow = new Set((tuning?.allow ?? []).filter(
-    f => (CODEX_DELEGATE_DISABLED_FEATURES as readonly string[]).includes(f) && !LOCKED_DISABLED_FEATURES.has(f),
-  ));
-  const out: string[] = [];
-  for (const f of [...CODEX_DELEGATE_DISABLED_FEATURES, ...(tuning?.deny ?? [])]) {
-    if (!FEATURE_RE.test(f)) continue;
-    if (f === 'hooks' || f === 'multi_agent_v2' || f.startsWith('multi_agent_v2.')) continue;
-    if (isLockedCodexFeature(f)) continue;
-    if (allow.has(f)) continue;
-    if (!out.includes(f)) out.push(f);
-  }
-  return out;
+  return tunedFeatures(CODEX_DELEGATE_DISABLED_FEATURES, LOCKED_DISABLED_FEATURES, CODEX_FEATURE_TOOLS, tuning);
 }
 export const textConfig = {
   'features.shell_tool': false, 'features.view_image': false, web_search: 'disabled',

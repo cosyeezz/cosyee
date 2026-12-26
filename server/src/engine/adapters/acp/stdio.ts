@@ -7,7 +7,8 @@ import type { McpServerSpec } from '@cosyee/shared';
 import type { DriverContext, DriverInventory, DriverProcess, DriverStart } from '../../contract.js';
 import { resolveNodeBin } from '../../runtime/nodeBin.js';
 import { toolCategory, type EffectiveToolPolicy } from '../../resources/tools.js';
-import { effectivePolicy, policyAllowed } from './policy.js';
+import { effectivePolicy } from '../../resources/tools.js';
+import { policyAllowed } from './policy.js';
 import type { Json } from './rpc.js';
 
 export function privatePipe(ctx: DriverContext, dir: string) {

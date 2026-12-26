@@ -101,7 +101,7 @@ type Owner = { context: LocalDualContext; session: Session; unregister(): void; 
 export function createLocalDualRuntime(o: LocalDualOptions): LocalDualRuntime {
   if (o.piAdapter && o.piAdapter.type !== 'pi') throw fault('INVALID_ARGUMENT', 'Pi 适配器类型不符');
   const routing = o.routing;
-  if (routing && (routing.machine !== machine || !routing.gate || !routing.bindings ||
+  if (routing && (routing.machine !== machine || !routing.gate || !routing.bindings || !routing.route ||
       (o.gate && routing.gate !== o.gate))) {
     throw fault('INVALID_ARGUMENT', '账号门控与执行环境不一致');
   }
@@ -130,7 +130,7 @@ export function createLocalDualRuntime(o: LocalDualOptions): LocalDualRuntime {
       if (ref) renew(ref);
       o.onProcessesIdle?.(account);
     },
-    sandbox: routing?.sandbox, route: routing?.route ?? hostOnlyRouteResolver(), onEvent: o.onEvent, acquireSessionUse: o.acquireSessionUse, installed: o.installed, onProbe: o.onProbe,
+    sandbox: routing?.sandbox, route: routing ? routing.route : hostOnlyRouteResolver(), onEvent: o.onEvent, acquireSessionUse: o.acquireSessionUse, installed: o.installed, onProbe: o.onProbe,
     bindings: routing?.bindings ?? { namespaceOf: () => null, info: () => ({ mode: 'direct', state: 'ok' }), onChange: () => () => {} },
     async fetch() { throw fault('UNSUPPORTED', '本机宿主未开放任意网络请求'); },
   });

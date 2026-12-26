@@ -568,13 +568,10 @@ export interface ResourceRequest {
   sessionId?: string;
   policy?: ResourcePolicy;
   systemPrompt?: string;
-  kind: SessionKind;
   /** 会话属性；必填，资源层只读它。 */
   spec: SessionSpec;
   /** 权限模式：资源层按它（例如 plan）裁剪工具 */
   permissionMode?: PermissionMode;
-  unattended: boolean;
-  ephemeral: boolean;
   /** 沙箱里的路径映射；宿主机为空 */
   paths?: PathMap;
 }

@@ -239,8 +239,8 @@ function DynamicField({
   const label = spec.required ? spec.label : `${spec.label}（可选）`;
 
   if (spec.type === 'select' && spec.options && spec.options.length > 0) {
-    const items = spec.options.map((opt) => ({ value: opt, label: opt }));
-    const current = value || spec.options[0]!;
+    const items = [...spec.options];
+    const current = value || spec.defaultValue || spec.options[0]!.value;
     return (
       <div className="ui-field">
         <span className="ui-field__label">{label}</span>
@@ -337,9 +337,11 @@ function DraftLoginDialog({
   const formId = `cz-mg-draft-${draft.kind}`;
 
   const currentMethod = methods.find((m) => m.id === methodId) ?? methods[0];
+  const disabledReason = currentMethod?.disabledReason?.[draft.accountId ? 'relogin' : 'add'];
   const visibleFields = useMemo(
-    () => (currentMethod?.fields ?? []).filter((f) => !(draft.accountId && f.name === 'label')),
-    [currentMethod, draft.accountId],
+    () => (currentMethod?.fields ?? []).filter((f) => !(draft.accountId && f.name === 'label')
+      && (!f.places || f.places.includes(draft.route.place))),
+    [currentMethod, draft.accountId, draft.route.place],
   );
 
   // 切换方式时补全 select 默认值
@@ -350,8 +352,9 @@ function DraftLoginDialog({
       const next = { ...prev };
       let changed = false;
       for (const f of visibleFields) {
-        if (f.type === 'select' && f.options?.length && !next[f.name]) {
-          next[f.name] = f.options[0]!;
+        const initial = f.defaultValue ?? f.options?.[0]?.value;
+        if (initial !== undefined && next[f.name] === undefined) {
+          next[f.name] = initial;
           changed = true;
         }
       }
@@ -374,12 +377,12 @@ function DraftLoginDialog({
 
   const dirty = visibleFields.some((spec) => {
     const v = values[spec.name] ?? '';
-    if (spec.type === 'select' && spec.options?.[0] === v) return false;
+    if ((spec.defaultValue ?? spec.options?.[0]?.value) === v) return false;
     return v.trim() !== '';
   });
 
   const canSubmit = !busy
-    && !!currentMethod
+    && !!currentMethod && !disabledReason
     && visibleFields.every((f) => !f.required || (values[f.name] ?? '').trim() !== '');
 
   const handleSubmit = (e: FormEvent) => {
@@ -404,6 +407,19 @@ function DraftLoginDialog({
     });
     void onStart(draft.draftId, payload, secrets);
   };
+
+  const renderField = (spec: AccountLoginFieldSpec, idx: number) => (
+    <div key={`${currentMethod?.id}-${spec.name}`}>
+      <DynamicField
+        spec={spec}
+        value={values[spec.name] ?? ''}
+        busy={busy}
+        autoFocus={!spec.advanced && idx === 0}
+        onChange={(next) => setValues((prev) => ({ ...prev, [spec.name]: next }))}
+      />
+      {spec.hint && <small>{spec.hint}</small>}
+    </div>
+  );
 
   const title = draft.accountTitle
     ? `重新登录 ${draft.accountTitle}`
@@ -464,16 +480,15 @@ function DraftLoginDialog({
               </div>
             </div>
           )}
-          {visibleFields.map((spec, idx) => (
-              <DynamicField
-                key={`${currentMethod.id}-${spec.name}`}
-                spec={spec}
-                value={values[spec.name] ?? ''}
-                busy={busy}
-                autoFocus={idx === 0}
-                onChange={(next) => setValues((prev) => ({ ...prev, [spec.name]: next }))}
-              />
-            ))}
+          {currentMethod.description && <p>{currentMethod.description}</p>}
+          {disabledReason && <DialogError>{disabledReason}</DialogError>}
+          {visibleFields.filter((f) => !f.advanced).map(renderField)}
+          {visibleFields.some((f) => f.advanced) && (
+            <details key={currentMethod.id}>
+              <summary>更多选项</summary>
+              {visibleFields.filter((f) => f.advanced).map(renderField)}
+            </details>
+          )}
           {error && <DialogError>{error}</DialogError>}
         </form>
       )}
@@ -643,8 +658,8 @@ export function LoginDialog(props: LoginDialogProps) {
     case 'installing':
       body = (
         <>
-          <LoginLead>{flow.waiting?.progress ?? '正在安装虚拟机'}</LoginLead>
-          <Progress value={progressRatio} label="安装进度" />
+          <LoginLead>{flow.install?.text ?? '正在安装虚拟机'}</LoginLead>
+          <Progress value={flow.install?.percent == null ? undefined : flow.install.percent / 100} label="安装进度" />
           <p className="cz-adlg__note">装好后回到这里继续登录，关掉窗口不影响安装。</p>
         </>
       );
@@ -748,7 +763,7 @@ export function LoginDialog(props: LoginDialogProps) {
       const customView = loginView ? loginView(flow) : null;
       const hasCodePrompt = w?.prompt?.kind === 'code';
       const needCode = !hasCodePrompt
-        && (w?.needsAuthCode !== undefined ? w.needsAuthCode : Boolean(capabilities?.needsAuthCode));
+        && (w?.authCode === 'required' || w?.authCode === 'optional');
       body = (
         <div className="cz-mg-steps">
           <LoginLead>{w?.progress ?? '请按下方提示完成登录'}</LoginLead>

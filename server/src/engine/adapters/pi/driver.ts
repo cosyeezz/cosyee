@@ -7,7 +7,9 @@ import { fault, notSent, type DriverCompactOptions, type DriverContext, type Dri
   type DriverPatch, type DriverStart, type NativeSessionRef } from '../../contract.js';
 import type { SessionSpec } from '../../spec.js';
 import { safeName } from '../acp/migrate.js';
-import { effectivePolicy, policyAllowed } from '../acp/policy.js';
+import { effectivePolicy, externalReadOnly, planBridgeBlocked } from '../../resources/tools.js';
+import { ADAPTER_DECLARATIONS } from '../declarations.js';
+import { policyAllowed } from '../acp/policy.js';
 import { systemText, textContent } from '../acp/resources.js';
 import { bounded, cliError, spawnRpc, type Cli, type Json } from '../acp/rpc.js';
 import { createDriver, environment, freshModelProbes, number, Session, type Emit, type Turn } from '../acp/session.js';
@@ -155,7 +157,7 @@ export class PiSession extends Session {
     const bootNative = this.sessionSpec.launch.nativeToolSet;
     if (!bootNative) throw fault('INTERNAL', 'Pi 会话属性缺少自带工具组');
     const active = (bootNative === 'task' ? ['read', 'grep', 'find', 'ls', 'bash', 'edit', 'write', 'powershell'] :
-      bootNative === 'none' ? [] : ['read', 'bash', 'edit', 'write']).filter(n => this.permitted(n));
+      bootNative === 'none' ? [] : ADAPTER_DECLARATIONS.pi.policy.mainActive).filter(n => this.permitted(n));
     if (s.resources.tools.only) for (const n of s.resources.tools.only) {
       if (Object.hasOwn(native, n) && this.permitted(n) && !active.includes(n)) active.push(n);
     }
@@ -167,10 +169,10 @@ export class PiSession extends Session {
     this.bridge.gate = (name, input, readOnly) => {
       if (!this.permitted(name)) return false;
       if (!this.bridge.planning) return true;
-      if (name.startsWith('mcp__')) return readOnly === true || PLAN_MCP_DENIED;
+      if (name.startsWith('mcp__')) return externalReadOnly(readOnly) || PLAN_MCP_DENIED;
       if (native[name] === 'edit') return false;
       if (native[name] === 'shell') return /^(ls|pwd|git status|git diff)(\s+[\w./-]+)*$/.test(input?.command);
-      return !this.resources.cosyeeTools.some(t => t.name === name && ['edit', 'shell'].includes(t.category));
+      return !this.resources.cosyeeTools.some(t => t.name === name && planBridgeBlocked(true, t.category));
     };
     this.bridge.shape = async ({ toolName, toolCallId, isError, text }, signal) => {
       if (!this.bridge.permitted('tool_result_search') || typeof text !== 'string') return null;

@@ -16,6 +16,7 @@ import type { AccountLogin, ApiModelMap, KiroLoginMethod } from '@cosyee/shared'
 import { isFile } from '../cli/process.js';
 import { accountsRoot, pathKey } from '../paths.js';
 import { HttpError } from '../workspaces.js';
+import type { KiroAttempt } from './loginAttempt.js';
 import type { KiroEngine } from './engine.js';
 import type { KiroAccountAdmin } from './service-admin.js';
 import {
@@ -32,12 +33,12 @@ import {
   sanitizeKiroError,
 } from './sanitize.js';
 import { type SocialAuth, type SocialProvider, startSocialAuth } from './social.js';
+import { cleanLabel } from '../accounts/label.js';
 
 const BUILDER_ID_START_URL = 'https://view.awsapps.com/start';
 const DEFAULT_REGION = 'us-east-1';
 const LOGIN_TIMEOUT_MS = 10 * 60_000;
 const OIDC_REQ_TIMEOUT_MS = 15_000;
-const LABEL_MAX = 40;
 
 const OIDC_SCOPES = [
   'codewhisperer:completions',
@@ -111,6 +112,7 @@ export interface StartKiroLoginOpts {
 }
 
 interface LoginJob {
+  attempt?: KiroAttempt;
   state: AccountLogin;
   ac: AbortController;
   timer: ReturnType<typeof setTimeout> | null;
@@ -132,10 +134,6 @@ export function defaultKiroCliDbPath(platform: NodeJS.Platform = process.platfor
     return path.join(os.homedir(), 'Library', 'Application Support', 'kiro-cli', 'data.sqlite3');
   }
   return path.join(os.homedir(), '.local', 'share', 'kiro-cli', 'data.sqlite3');
-}
-
-function cleanLabel(v: unknown): string {
-  return typeof v === 'string' ? v.replace(/[\r\n\t]+/g, ' ').trim().slice(0, LABEL_MAX) : '';
 }
 
 function newLoginId(): string {
@@ -221,7 +219,20 @@ export class KiroLogin {
     return this.job?.done ?? Promise.resolve();
   }
 
+  busy(): boolean { return activeLogins.has(this.root); }
+
+  begin(attempt: KiroAttempt, raw: StartKiroLoginOpts) {
+    this.launch(raw, attempt);
+    const job = this.job!;
+    return attempt.handle(job.done, () => this.stopLogin(job, '已取消'), () => job.state.error,
+      code => this.submitCallback(job.state.loginId, code));
+  }
+
   startLogin(raw: StartKiroLoginOpts): AccountLogin {
+    return this.launch(raw);
+  }
+
+  private launch(raw: StartKiroLoginOpts, attempt?: KiroAttempt): AccountLogin {
     if (activeLogins.has(this.root)) throw new HttpError(409, '已有一个 Kiro 登录正在进行');
     if (this.disposed) throw new HttpError(409, '服务已关闭');
     if (!this.opts.engine.isEnabled()) throw new HttpError(409, KIRO_SERVICE_STOPPED);
@@ -281,14 +292,16 @@ export class KiroLogin {
     };
 
     const job: LoginJob = {
-      state,
+      attempt, state,
       ac,
       timer: null,
       done: Promise.resolve(),
     };
     const timeoutMs = this.opts.loginTimeoutMs ?? LOGIN_TIMEOUT_MS;
-    job.timer = setTimeout(() => this.stopLogin(job, '登录超时'), timeoutMs);
-    job.timer.unref?.();
+    if (!attempt) {
+      job.timer = setTimeout(() => this.stopLogin(job, '登录超时'), timeoutMs);
+      job.timer.unref?.();
+    }
 
     this.job = job;
     activeLogins.set(this.root, job);
@@ -366,6 +379,12 @@ export class KiroLogin {
 
       // 2. 映射到内置服务：重新登录换凭据（Key 不变），新账号分配目录后新建分组 / 凭据 / Key
       const { admin, accounts } = this.opts;
+      const enterprise = method === 'idc' ? { startUrl: params.startUrl, region: params.region } : undefined;
+      const attempt = job.attempt;
+      const release = () => {
+        if (activeLogins.get(this.root) === job) activeLogins.delete(this.root);
+        state.url = state.userCode = null;
+      };
       if (params.target && params.existingDir) {
         const { target, existingDir, generation } = params;
         const recheck = () => {
@@ -379,11 +398,13 @@ export class KiroLogin {
         await accounts.stopAccountProcesses(target);
         ac.signal.throwIfAborted();
         await admin.relogin({
-          accountId: target, dir: existingDir, method, cred, signal: ac.signal, recheck,
-          emailTaken: (email) => !!accounts.kiroEmailTaken?.(email, target),
+          accountId: target, dir: existingDir, method, enterprise, cred, signal: ac.signal, recheck,
+          beforeCommit: attempt ? meta => attempt.prepare(meta, release) : undefined,
+          emailTaken: attempt ? undefined : (email) => !!accounts.kiroEmailTaken?.(email, target),
           commit: models => {
             ac.signal.throwIfAborted();
-            accounts.commitRelogin(target, params.label, models, generation);
+            if (attempt) attempt.commit(models);
+            else accounts.commitRelogin(target, params.label, models, generation);
             // SQL 已提交，后续旧凭据回收期间不再接受取消；内部占用仍保留。
             state.url = state.userCode = null;
             state.status = 'done';
@@ -391,23 +412,28 @@ export class KiroLogin {
           },
         });
       } else {
-        const { id, dir } = allocated = accounts.allocateNewDir();
+        const { id, dir } = attempt ? { id: attempt.ctx.accountId, dir: attempt.ctx.dir } : (allocated = accounts.allocateNewDir());
+        const complete = () => {
+          registered = true;
+          state.accountId = id;
+          state.url = state.userCode = null;
+          state.status = 'done';
+        };
         await admin.addAccount({
           accountId: id,
           dir,
-          method,
+          method, enterprise,
           cred,
           signal: ac.signal,
-          emailTaken: (email) => !!accounts.kiroEmailTaken?.(email),
+          staged: attempt ? (meta, models) => attempt.prepare(meta, release, models) : undefined,
+          emailTaken: attempt ? undefined : (email) => !!accounts.kiroEmailTaken?.(email),
           commit: models => {
             ac.signal.throwIfAborted();
             accounts.commitNew(id, dir, params.label ?? '', models);
-            registered = true;
-            state.accountId = id;
-            state.url = state.userCode = null;
-            state.status = 'done';
+            complete();
           },
         });
+        if (attempt) complete();
       }
       if (state.status !== 'done') throw new Error('Kiro 账号未登记');
     } catch (e) {
@@ -421,6 +447,7 @@ export class KiroLogin {
     } finally {
       if (job.timer) clearTimeout(job.timer);
       job.timer = null;
+      job.attempt = undefined;
       if (activeLogins.get(this.root) === job) activeLogins.delete(this.root);
     }
   }
@@ -440,6 +467,7 @@ export class KiroLogin {
       job.state.url = auth.url;
       job.state.acceptsCallback = true;
       job.state.status = 'waiting';
+      job.attempt?.ctx.onWaiting({ url: auth.url, authCode: 'none' });
       const grant = await auth.callback;
       signal.throwIfAborted();
       // 回调已收到：登录页与粘贴入口都不再有用。
@@ -525,6 +553,7 @@ export class KiroLogin {
     job.state.url = verifyUrl;
     job.state.userCode = userCode;
     job.state.status = 'waiting';
+    job.attempt?.ctx.onWaiting({ url: verifyUrl, userCode, authCode: 'none' });
 
     let intervalSec = typeof dev?.interval === 'number' && Number.isFinite(dev.interval) && dev.interval > 0 ? dev.interval : 5;
     const expiresInSec = typeof dev?.expiresIn === 'number' && Number.isFinite(dev.expiresIn) && dev.expiresIn > 0 ? dev.expiresIn : 600;

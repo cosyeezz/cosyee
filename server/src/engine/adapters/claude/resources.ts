@@ -1,6 +1,7 @@
 import fs from 'node:fs/promises';
 import path from 'node:path';
-import { isLockedTool, type EngineMcpInfo, type ToolCategory } from '@cosyee/shared';
+import { effectivePolicy, toolAllowed } from '../../resources/tools.js';
+import { canonicalCosyeeToolName, isLockedTool, type EngineMcpInfo, type ToolCategory } from '@cosyee/shared';
 import { fault, type DriverInventory, type DriverMessage, type DriverStart, type HostServices } from '../../contract.js';
 
 export type Json = Record<string, any>;
@@ -23,7 +24,8 @@ export function policy(spec: DriverStart) {
   const unattended = !sessionSpec.policy.interactive;
   const { tools, cosyeeTools, mcp } = spec.resources;
   const only = tools.only && new Set(tools.only);
-  const disabled = new Set(tools.disable);
+  const current = effectivePolicy(tools, unattended);
+  const disabled = new Set(tools.disable?.map(canonicalCosyeeToolName));
   const blocked = new Set(tools.disableCategories);
   if (unattended) {
     blocked.add('ask');
@@ -37,10 +39,7 @@ export function policy(spec: DriverStart) {
   const locked = (id: string) => sessionSpec.policy.lockCoreTools && isLockedTool(id, 'claude');
   const allows = (id: string) => {
     if (typeof id !== 'string') return false;
-    if (only && !only.has(id)) return false;
-    const cat = category(id);
-    if (unattended && (cat === 'ask' || cat === 'plan')) return false;
-    if (!locked(id) && (disabled.has(id) || blocked.has(cat))) return false;
+    if (!toolAllowed(current, id, category(id), locked(id))) return false;
     if (id.startsWith('mcp__cosyee__')) return sdk.has(id);
     return !id.startsWith('mcp__') || external.some(prefix => id.startsWith(prefix));
   };

@@ -442,7 +442,7 @@ it('assemble directory 按账号位置解析站点：虚拟机/未选网 Agy、�
     { id: 'kiro-vm-1', dir: kiroVmDir, label: 'Kiro VM' },
     { id: 'kiro-host-1', dir: kiroHostDir, label: 'Kiro Host' },
   ];
-  // 模拟每账号各自决定本机还是虚拟机（不传 routing.sandbox，也不依赖全局 vmMode）：
+  // 模拟每账号各自决定本机还是虚拟机（不传 routing.sandbox，也不依赖全局位置）：
   // agy-vm-1 绑了命名空间 ns-1；agy-nonet-1 没选网络（返回 '' -> mode:'vm'）；agy-host-1 在本机（返回 null -> mode:'host'）。
   const nsMap: Record<string, string | null> = {
     'agy:agy-host-1': null,
@@ -485,6 +485,14 @@ it('assemble directory 按账号位置解析站点：虚拟机/未选网 Agy、�
           : nsMap[`${ref.type}:${ref.accountId}`] === null
             ? { mode: 'direct', placement: 'host', state: 'ok' }
             : { mode: 'proxy', placement: 'vm', state: 'ok' },
+        onChange: () => () => {},
+      },
+      route: {
+        routeOf: (ref: { type: string; accountId: string }) => {
+          const ns = nsMap[`${ref.type}:${ref.accountId}`];
+          if (ns == null) return { place: 'host' };
+          return ns ? { place: 'vm', via: 'node', nodeId: ns } : { place: 'vm', via: 'unset' };
+        },
         onChange: () => () => {},
       },
     },
