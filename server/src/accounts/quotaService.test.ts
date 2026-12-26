@@ -10,6 +10,12 @@ import { AccountDatabase } from './database.js';
 import { isolatedAccountsRoot } from './isolated.js';
 import { QuotaService } from './quotaService.js';
 
+function deferred<T>() {
+  let resolve!: (value: T) => void;
+  let reject!: (reason: Error) => void;
+  const promise = new Promise<T>((ok, fail) => { resolve = ok; reject = fail; });
+  return { promise, resolve, reject };
+}
 const key = { family: 'claude', id: 'sub1' } as const;
 const sample = (at: number): UsageInfo => ({ at, limits: [
   { kind: 'weekly', percent: 12, severity: 'normal', resetsAt: null, shares: [{ model: 'M', percent: 5 }] },
@@ -55,8 +61,8 @@ it('十次刷新共享一次采集与记账，peek 只读内存', async () => {
 
 it.each(['invalidate', 'remove', 'login'] as const)('%s 后的旧结果不能写入', async op => {
   const { service, db, usage, record, claude, at } = fixture();
-  const started = Promise.withResolvers<void>();
-  const result = Promise.withResolvers<UsageInfo>();
+  const started = deferred<void>();
+  const result = deferred<UsageInfo>();
   usage.mockImplementation(() => { started.resolve(); return result.promise; });
   const work = service.get(key, { refresh: true });
   await started.promise;
@@ -107,8 +113,8 @@ it.each([{}, { refresh: true }, { turn: true }])('未运行的虚拟机不启动
 it.each(['status', 'abort', 'late'] as const)('桥接总超时、取消与迟到拒绝：%s', async phase => {
   vi.useFakeTimers();
   const controller = new AbortController();
-  const running = Promise.withResolvers<boolean>();
-  const late = Promise.withResolvers<null>();
+  const running = deferred<boolean>();
+  const late = deferred<null>();
   const quota = vi.fn((_ref: unknown, _signal: AbortSignal) => late.promise);
   const bridge: VmQuotaBridge = { namespaceOf: () => 'ns', egressInfo: () => ({ mode: 'proxy', state: 'ok' }),
     vmRunning: () => running.promise, quota };

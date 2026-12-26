@@ -354,38 +354,26 @@ export function piQuotaToUnified(): UnifiedQuotaSnapshot {
   return { family: 'pi', windows: [], sampledAt: null, unavailableReason: 'unsupported' };
 }
 
-type Projection = AccountRow extends infer R ? R extends AccountRow ? Omit<R, 'unifiedQuota'> : never : never;
+export function subscriptionQuota(row: Pick<Extract<AccountRow, { family: 'claude' }>, 'family' | 'quota' | 'kiro' | 'api'>, now: number) {
+  const value = row.quota.value;
+  if (row.kiro) return kiroQuotaToUnified(value?.kind === 'kiro' ? value.info : null, now,
+    { vm: row.kiro.vm, sampledAt: row.quota.fetchedAt });
+  if (!row.api) return claudeQuotaToUnified(value?.kind === row.family ? value.info : null, now);
+  return { family: row.family, windows: [], sampledAt: null, unavailableReason: 'unsupported' } as UnifiedQuotaSnapshot;
+}
 
-export function rowQuota(row: Projection, now: number): UnifiedQuotaSnapshot {
-  switch (row.family) {
-    case 'claude': {
-      const value = row.quota.value;
-      if (row.kiro) return kiroQuotaToUnified(value?.kind === 'kiro' ? value.info : null, now,
-        { vm: row.kiro.vm, sampledAt: row.quota.fetchedAt });
-      if (!row.api) return claudeQuotaToUnified(value?.kind === 'claude' ? value.info : null, now);
-      break;
+export function buddyQuota(entry: Pick<CodeBuddyAccountEntry, 'credits' | 'quota'>, now: number) {
+  const result = codebuddyQuotaToUnified(entry, now);
+  // 有分组无今日切片时，看板还需要总进度，详情仍只列分组。
+  const credits = entry.credits;
+  if (credits?.total && !result.windows.some(w => w.kind === 'credit' && (w.key === 'cr:total' || w.label === '今日'))) {
+    const total = codebuddyQuotaToUnified({ credits }, now, { mode: 'brief' }).windows[0];
+    if (total) {
+      result.windows.push(total);
+      result.unavailableReason = null;
     }
-    case 'agy': return agyQuotaToUnified(row.quota.value, now);
-    case 'codex':
-      if (row.authMode !== 'apiKey') return codexQuotaToUnified(row.quota.value, now);
-      break;
-    case 'codebuddy': {
-      const credits = row.credits.value ?? undefined;
-      const result = codebuddyQuotaToUnified({ quota: row.quota.value ?? undefined, credits }, now);
-      // 有分组无今日切片时，看板还需要总进度，详情仍只列分组。
-      if (credits?.total && !result.windows.some(w => w.key === 'cr:total' || w.label === '今日')) {
-        const total = codebuddyQuotaToUnified({ credits }, now, { mode: 'brief' }).windows[0];
-        if (total) {
-          result.windows.push(total);
-          result.unavailableReason = null;
-        }
-      }
-      return result;
-    }
-    case 'dsh': return dshQuotaToUnified({ quota: row.quota.value, baseUrl: row.origin });
-    case 'pi': return piQuotaToUnified();
   }
-  return { family: row.family, windows: [], sampledAt: null, unavailableReason: 'unsupported' };
+  return result;
 }
 
 /** 将统一快照转为 UsageInfo（供 /api/accounts/quota 使用）；到点的窗口由调用方用 dropExpiredWindows 去掉 */

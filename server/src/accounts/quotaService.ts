@@ -1,7 +1,6 @@
 import type { AccountKey, UnifiedQuotaSnapshot } from '@cosyee/shared';
 import { mergeClaudeEvent } from '../usage.js';
 import type { AccountService } from './account-service.js';
-import { rowQuota } from './quota.js';
 
 type Result = UnifiedQuotaSnapshot & { stale: boolean };
 type Source = NonNullable<ReturnType<AccountService['quotaSource']>>;
@@ -21,7 +20,7 @@ export class QuotaService {
     if (!source) return { family: key.family, windows: [], sampledAt: null, unavailableReason: 'no_data', stale: true };
     const { row, epoch } = source;
     const now = this.now();
-    const snapshot = rowQuota(row, now);
+    const snapshot = row.unifiedQuota;
     const at = snapshot.sampledAt;
     const sample = 'credits' in row && row.credits.fetchedAt === at ? row.credits : row.quota;
     const stale = at === null || sample.status === 'failed' || now - at >= TTL || (this.failed.get(epoch) ?? -1) >= at;
