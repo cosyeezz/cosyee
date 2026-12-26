@@ -1002,10 +1002,8 @@ export function createV2MainEngine(options: V2MainOptions): V2MainEngine {
           target.compactHeld.hold({ messageId: randomUUID(), source: 'system', content: [{ type: 'text', text }] });
           return;
         }
-        const record = compaction.injecting;
-        const extra = record && !carried(record) && contextText(record);
-        await target.resumeInterrupted(turnId, extra ? `${extra}\n\n${text}` : text, ready);
-        if (extra && target.busy) compaction.delivered(record.id);
+        // 恢复头和整批排队消息也由 renderInput 加工，不能在授权、预留之前拼入纪要。
+        await target.resumeInterrupted(turnId, text, ready);
         if (!suspended() && allowed()) target.compactHeld.releaseRestart();
       });
     },
