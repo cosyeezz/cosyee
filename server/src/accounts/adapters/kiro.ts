@@ -10,6 +10,7 @@ import {
   type CliModel,
   type RawQuotaResult,
 } from '@cosyee/shared';
+import { fault } from '../../engine/contract.js';
 import { kirocliHomeRoot } from '../../paths.js';
 import { isolatedAccountsRoot } from '../isolated.js';
 import {
@@ -128,6 +129,9 @@ export function createKiroAdapter(deps: KiroAdapterDeps): AccountAdapter {
     rootDir(place) {
       if (deps.rootDir) return deps.rootDir(place);
       return place === 'vm' ? isolatedAccountsRoot(isolatedType) : kirocliHomeRoot();
+    },
+    defaultAccountDir() {
+      throw fault('UNSUPPORTED', 'Kiro 账号不支持本机默认账号目录');
     },
     ownsRecord(record) {
       return record.family === family && record.api?.kind === 'kiro';

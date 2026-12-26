@@ -98,6 +98,8 @@ export interface AccountAdapter {
   capabilities(hostOnlyEngines?: ReadonlySet<string>): AccountCapabilities;
   /** 返回该类型在指定位置下的账号根目录 */
   rootDir(place: AccountPlace): string;
+  /** 返回本机默认账号（id='default'）的真实目录；不支持本机默认账号的类型必须抛错 */
+  defaultAccountDir(): string;
   /** 判断现有账号记录是否属于本适配器（用于区分 claude / api / kiro） */
   ownsRecord(record: { family: AccountFamily; api?: { kind: string } }): boolean;
   /** 读取目录登录有效性与身份（不写库、不弹窗口） */

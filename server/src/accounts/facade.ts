@@ -24,6 +24,7 @@ import {
   type ManagedAccountView,
   type RawQuotaResult,
   type Route,
+  type RouteChangeOptions,
   type RouteChangeResult,
   type StartLoginInput,
 } from '@cosyee/shared';
@@ -32,9 +33,16 @@ import type { VmLease, VmLifecycle } from '../vm/lifecycle.js';
 import { isInstallRequiredError } from '../vm/vm.js';
 import { createDefaultAdapters, type DefaultAdaptersDeps } from './adapters/index.js';
 import type { AccountChange, AccountDatabase, AccountRecord, DisplayGroup } from './database.js';
-import { LoginFlowManager, type DuplicateMatch } from './loginFlow.js';
+import {
+  getLoginInProgressInfo,
+  LoginFlowManager,
+  LoginInProgressFault,
+  type DuplicateMatch,
+} from './loginFlow.js';
 import { ROUTE_HOST_ONLY_ENGINES, type RouteResolver } from './route.js';
 import type { AccountAdapter } from './types.js';
+
+export { getLoginInProgressInfo, LoginInProgressFault };
 
 export type NetworkRouteCheckResult =
   | { ok: true }
@@ -42,22 +50,24 @@ export type NetworkRouteCheckResult =
 
 export interface AccountFacadeBaseDeps {
   db: AccountDatabase;
-  /** 7b 的唯一位置解析入口；未传时仅从数据库 place 推导 */
-  routeResolver?: RouteResolver;
-  /** 虚拟机生命周期（用于登录、换位置时检查目标目录） */
-  vmLifecycle?: VmLifecycle;
+  /** 7b 的唯一位置解析入口（必填） */
+  routeResolver: RouteResolver;
+  /** 虚拟机生命周期（必填，用于登录、换位置时检查目标目录） */
+  vmLifecycle: VmLifecycle;
   /** 只能本机运行的引擎名单，默认取 7b 的 ROUTE_HOST_ONLY_ENGINES */
   hostOnlyEngines?: ReadonlySet<string>;
   /** 检查账号当前占用情况（必填，用于停用、移除、重复替换与换位置前检查） */
   checkUsage: (key: AccountKey, record: AccountRecord) => AccountUsage;
   /** 停用/启用引起委派默认变更后的通知回调（必填，对应 http.ts 旧逻辑） */
   onDelegateDefaultChanged: (family: AccountFamily) => void;
-  /** 彻底清理账号目录（通常对接 AccountService.purge） */
-  purgeAccount?: (req: AccountPurgeRequest) => Promise<void>;
-  /** 校验虚拟机出口是否就绪（节点在线与否）；未传时默认仅拦截 via === 'unset' */
-  checkRoute?: (route: Route, signal: AbortSignal) => Promise<NetworkRouteCheckResult> | NetworkRouteCheckResult;
-  /** 持久化账号在虚拟机里的出口绑定（direct / node） */
-  setNetworkBinding?: (ref: AccountRef, route: Route) => Promise<void> | void;
+  /** 彻底清理账号目录（必填，对接 AccountService.purge） */
+  purgeAccount: (req: AccountPurgeRequest) => Promise<void>;
+  /** 校验虚拟机出口是否就绪（必填，节点在线与否） */
+  checkRoute: (route: Route, signal: AbortSignal) => Promise<NetworkRouteCheckResult> | NetworkRouteCheckResult;
+  /** 持久化账号在虚拟机里的出口绑定（必填，direct / node） */
+  setNetworkBinding: (ref: AccountRef, route: Route) => Promise<void> | void;
+  /** 清除账号在虚拟机里的出口绑定（必填，用于写库失败时回滚） */
+  clearNetworkBinding: (ref: AccountRef) => Promise<void> | void;
   /** 推送给所有客户端的登录流程变化（已脱敏，不含 url/授权码/密钥/邮箱） */
   onLoginEvent?: (event: LoginFlowEvent) => void;
   /** 本机标识，用于构造 AccountRef，默认 'local' */
@@ -128,7 +138,12 @@ export interface AccountFacade {
   resolveDuplicate(flowId: string, choice: 'use-new' | 'discard'): Promise<LoginFlowView>;
   cancelLogin(flowId: string, reason?: string): Promise<LoginFlowView>;
   /** 换位置与改出口 */
-  setRoute(accountId: string, targetRoute: Route, kind?: AccountKind): Promise<RouteChangeResult>;
+  setRoute(
+    accountId: string,
+    targetRoute: Route,
+    kind?: AccountKind,
+    opts?: RouteChangeOptions,
+  ): Promise<RouteChangeResult>;
   /** 当前正在登录中的暂存目录集合 */
   activeStagingDirs(): Set<string>;
   /** 停止门面并清理所有进行中的登录流程 */
@@ -198,17 +213,27 @@ export function createAccountFacade(deps: AccountFacadeDeps): AccountFacade {
   }
 
   function resolveRouteForRow(row: AccountRecord, kind: AccountKind): { route: Route | null; problem: string | null } {
-    if (deps.routeResolver) {
-      try {
-        return { route: deps.routeResolver.routeOf(accountRefOf(kind, row.id)), problem: null };
-      } catch (err) {
-        const message = err instanceof EngineFault ? err.message : '无法解析运行位置';
-        return { route: null, problem: message };
-      }
+    try {
+      return { route: deps.routeResolver.routeOf(accountRefOf(kind, row.id)), problem: null };
+    } catch (err) {
+      const message = err instanceof EngineFault ? err.message : '无法解析运行位置';
+      return { route: null, problem: message };
     }
-    if (row.place === 'host') return { route: { place: 'host' }, problem: null };
-    if (row.place === 'vm') return { route: { place: 'vm', via: 'unset' }, problem: null };
-    return { route: null, problem: '账号尚未设置运行位置' };
+  }
+
+  function resolveAccountDir(adapter: AccountAdapter, row: AccountRecord): string {
+    if (row.id === 'default') {
+      return adapter.defaultAccountDir();
+    }
+    if (!row.dir) {
+      throw fault('INTERNAL', `账号 ${row.id} 缺少目录路径，无法操作`);
+    }
+    return row.dir;
+  }
+
+  function isDefaultRow(snap: ReturnType<AccountDatabase['snapshot']>, row: AccountRecord): boolean {
+    const activeId = snap.active[row.family];
+    return activeId === row.id || (activeId === null && row.id === 'default');
   }
 
   function delegateGroupsOf(snap: ReturnType<AccountDatabase['snapshot']>, row: AccountRecord): DelegateAccountGroup[] {
@@ -252,12 +277,16 @@ export function createAccountFacade(deps: AccountFacadeDeps): AccountFacade {
     return deps.checkUsage({ family: row.family, id: row.id }, row);
   }
 
-  function checkRemoval(row: AccountRecord): AccountRemovalCheck {
+  function checkRemoval(row: AccountRecord, opts?: { excludeFlowId?: string }): AccountRemovalCheck {
     const usage = computeUsage(row);
     const reasons: string[] = [];
-    // 只有真正运行中的会话/任务阻止移除与换位置；boundSessions 仅在 usage 中返回给界面确认，不阻止
+    // 只有真正运行中的会话/任务和进行中的登录/换位置流程阻止移除与换位置；boundSessions 仅在 usage 中返回给界面确认，不阻止
     if (usage.running > 0) {
       reasons.push(`有 ${usage.running} 个正在执行的会话或任务`);
+    }
+    const activeFlowId = loginManager.activeFlowIdForAccount(row.family, row.id, opts?.excludeFlowId);
+    if (activeFlowId) {
+      reasons.push(`正在进行登录或换位置流程（${activeFlowId}）`);
     }
     return {
       canRemove: reasons.length === 0,
@@ -338,9 +367,6 @@ export function createAccountFacade(deps: AccountFacadeDeps): AccountFacade {
   }
 
   async function purge(req: AccountPurgeRequest): Promise<void> {
-    if (!deps.purgeAccount) {
-      throw fault('UNSUPPORTED', '彻底清理能力尚未装配');
-    }
     return deps.purgeAccount(req);
   }
 
@@ -413,7 +439,7 @@ export function createAccountFacade(deps: AccountFacadeDeps): AccountFacade {
     return adapter.runAction(row.id, action, opts?.payload as AccountActionPayloadMap[A]);
   }
 
-  function assertCanReplaceAccount(key: AccountKey): void {
+  function assertCanReplaceAccount(key: AccountKey, opts?: { excludeFlowId?: string }): void {
     const snap = deps.db.snapshot();
     const row = snap.accounts.find(a => isVisibleActiveRow(a) && a.family === key.family && a.id === key.id);
     if (!row) return;
@@ -424,7 +450,7 @@ export function createAccountFacade(deps: AccountFacadeDeps): AccountFacade {
         throw fault('UNSUPPORTED', '该类型的本机默认账号不支持替换或换位置');
       }
     }
-    const check = checkRemoval(row);
+    const check = checkRemoval(row, opts);
     if (!check.canRemove) {
       throw fault('CONFLICT', `原账号正在使用，无法替换：${check.reasons.join('；')}`);
     }
@@ -450,14 +476,43 @@ export function createAccountFacade(deps: AccountFacadeDeps): AccountFacade {
     return null;
   }
 
+  function findDuplicateAtTargetPlace(
+    kind: AccountKind,
+    place: AccountPlace,
+    identityHash: string,
+    excludeAccountId?: string,
+  ): DuplicateMatch | null {
+    const adapter = adapterOfKind(kind);
+    const snap = deps.db.snapshot();
+    for (const row of snap.accounts) {
+      if (!isVisibleActiveRow(row)) continue;
+      if (excludeAccountId && row.id === excludeAccountId) continue;
+      if (!adapter.ownsRecord(row)) continue;
+      if (row.identityHash !== identityHash) continue;
+      const existingPlace: AccountPlace = row.place ?? 'host';
+      if (existingPlace === place) {
+        return {
+          existingAccountId: row.id,
+          existingFamily: row.family,
+          existingPlace,
+          emailHint: null,
+        };
+      }
+    }
+    return null;
+  }
+
   const loginManager = new LoginFlowManager({
     db: deps.db,
     getAdapter: adapterOfKind,
     hostOnlyEngines: hostOnly,
+    routeResolver: deps.routeResolver,
     vmLifecycle: deps.vmLifecycle,
     checkRoute: deps.checkRoute,
     setNetworkBinding: deps.setNetworkBinding,
+    clearNetworkBinding: deps.clearNetworkBinding,
     findDuplicate: findDuplicateInOtherPlace,
+    findDuplicateAtTarget: findDuplicateAtTargetPlace,
     assertCanReplace: assertCanReplaceAccount,
     commitOutcome: ({ accountId, dir, place, label, outcome, replaceFrom }) => {
       let hideIdentity: string | undefined;
@@ -490,19 +545,55 @@ export function createAccountFacade(deps: AccountFacadeDeps): AccountFacade {
       if (existingPlace !== input.route.place) {
         throw fault('CONFLICT', '重登必须保持在原位置，跨位置请使用换位置接口');
       }
+      const existingDir = resolveAccountDir(adapterOfKind(input.kind), row);
       return loginManager.start(input, {
         mode: 'relogin',
         targetAccountId: row.id,
-        existingDir: row.dir ?? adapterOfKind(input.kind).rootDir(existingPlace),
+        existingDir,
       });
     }
     return loginManager.start(input, { mode: 'add' });
+  }
+
+  async function writeWithNetworkRollback(
+    ref: AccountRef | null,
+    targetRoute: Route,
+    changes: AccountChange[],
+  ): Promise<void> {
+    let prevRoute: Route | null = null;
+    let bindingWritten = false;
+    if (ref && targetRoute.place === 'vm') {
+      try {
+        prevRoute = deps.routeResolver.routeOf(ref);
+      } catch {
+        prevRoute = null;
+      }
+      await deps.setNetworkBinding(ref, targetRoute);
+      bindingWritten = true;
+    }
+    try {
+      deps.db.write(changes);
+    } catch (err) {
+      if (bindingWritten && ref) {
+        try {
+          if (prevRoute && prevRoute.place === 'vm' && prevRoute.via !== 'unset') {
+            await deps.setNetworkBinding(ref, prevRoute);
+          } else {
+            await deps.clearNetworkBinding(ref);
+          }
+        } catch {
+          deps.log?.(`[account-facade] rollback-network-binding-failed account=${ref.accountId}`);
+        }
+      }
+      throw err;
+    }
   }
 
   async function setRoute(
     accountId: string,
     targetRoute: Route,
     kind?: AccountKind,
+    opts?: RouteChangeOptions,
   ): Promise<RouteChangeResult> {
     const { row, kind: resolvedKind } = findActiveRecord(accountId, kind);
     const adapter = adapterOfKind(resolvedKind);
@@ -518,9 +609,11 @@ export function createAccountFacade(deps: AccountFacadeDeps): AccountFacade {
       if (targetRoute.via === 'unset') {
         throw fault('CONFLICT', '必须明确选择节点或直连出口');
       }
-      if (deps.setNetworkBinding) {
-        await deps.setNetworkBinding(accountRefOf(resolvedKind, row.id), targetRoute);
+      const check = checkRemoval(row);
+      if (!check.canRemove && loginManager.activeFlowIdForAccount(row.family, row.id)) {
+        throw fault('CONFLICT', `账号正在使用，无法改出口：${check.reasons.join('；')}`);
       }
+      await deps.setNetworkBinding(accountRefOf(resolvedKind, row.id), targetRoute);
       return { status: 'updated', accountId: row.id, route: { ...targetRoute } };
     }
 
@@ -537,13 +630,63 @@ export function createAccountFacade(deps: AccountFacadeDeps): AccountFacade {
       throw fault('UNSUPPORTED', '该类型的本机默认账号不支持移除或换位置');
     }
 
-    // 2. 跨位置（本机 ↔ 虚拟机）：先走移除同款占用检查
+    // 2. 跨位置（本机 ↔ 虚拟机）：先走移除同款占用检查（含进行中登录检查）
     const check = checkRemoval(row);
     if (!check.canRemove) {
       throw fault('CONFLICT', `账号正在使用，无法换位置：${check.reasons.join('；')}`);
     }
 
-    // 3. 查目标处是否已有同类型同身份的已软移除账号或已隐藏本机默认账号且目录仍在
+    // 3. 先查目标处是否已有同类型同身份的可见活跃账号（未移除、未隐藏）
+    if (row.identityHash) {
+      const snap = deps.db.snapshot();
+      const existingAtTarget = snap.accounts.find(
+        c =>
+          isVisibleActiveRow(c)
+          && c.id !== row.id
+          && adapter.ownsRecord(c)
+          && c.identityHash === row.identityHash
+          && (c.place ?? 'host') === targetRoute.place,
+      );
+      if (existingAtTarget) {
+        if (opts?.onDuplicate !== 'use-existing') {
+          return {
+            status: 'duplicate',
+            existingAccountId: existingAtTarget.id,
+            existingPlace: targetRoute.place,
+          };
+        }
+        if (existingAtTarget.disabled && (isDefaultRow(snap, row) || delegateGroupsOf(snap, row).length > 0)) {
+          throw fault(
+            'CONFLICT',
+            '目标位置的已有账号已停用，当前默认账号不能直接切换到已停用账号，请先启用目标账号或先切换默认账号',
+          );
+        }
+        const now = Date.now();
+        const changes: AccountChange[] = [
+          {
+            op: 'replaceMoved',
+            from: { family: row.family, id: row.id },
+            to: { family: existingAtTarget.family, id: existingAtTarget.id },
+            at: now,
+            ...(row.id === 'default' && row.identityHash ? { hideIdentity: row.identityHash } : {}),
+          },
+        ];
+        await writeWithNetworkRollback(
+          targetRoute.place === 'vm' ? accountRefOf(resolvedKind, existingAtTarget.id) : null,
+          targetRoute,
+          changes,
+        );
+        deps.log?.(`[account-facade] relocate-use-existing kind=${resolvedKind} from=${row.id} to=${existingAtTarget.id} place=${targetRoute.place}`);
+        return {
+          status: 'restored',
+          accountId: existingAtTarget.id,
+          previousAccountId: row.id,
+          route: { ...targetRoute },
+        };
+      }
+    }
+
+    // 4. 查目标处是否已有同类型同身份的已软移除账号或已隐藏本机默认账号且目录仍在
     if (row.identityHash) {
       const candidates = deps.db
         .byIdentityAll(row.family, row.identityHash)
@@ -561,9 +704,6 @@ export function createAccountFacade(deps: AccountFacadeDeps): AccountFacade {
         let lease: VmLease | null = null;
         let skipRestoreForVmInstall = false;
         if (targetRoute.place === 'vm') {
-          if (!deps.vmLifecycle) {
-            throw fault('ENGINE_UNAVAILABLE', '虚拟机服务未配置，无法换到虚拟机');
-          }
           try {
             lease = await deps.vmLifecycle.acquire(
               { kind: 'login', id: `relocate_inspect_${randomUUID().slice(0, 8)}` },
@@ -582,14 +722,10 @@ export function createAccountFacade(deps: AccountFacadeDeps): AccountFacade {
         if (!skipRestoreForVmInstall) {
           try {
             for (const candidate of candidates) {
-              const inspectPath = candidate.dir ?? adapter.rootDir(targetRoute.place);
+              const inspectPath = resolveAccountDir(adapter, candidate);
               const info = await adapter.inspectDir(inspectPath, targetRoute.place, candidate.id);
               const identityMatches = !info.identityHash || info.identityHash === row.identityHash;
               if (info.loggedIn && identityMatches) {
-                // 先持久化虚拟机网络出口绑定，再写账号库
-                if (targetRoute.place === 'vm' && deps.setNetworkBinding) {
-                  await deps.setNetworkBinding(accountRefOf(resolvedKind, candidate.id), targetRoute);
-                }
                 const now = Date.now();
                 const changes: AccountChange[] = [
                   {
@@ -606,7 +742,11 @@ export function createAccountFacade(deps: AccountFacadeDeps): AccountFacade {
                     ...(row.id === 'default' && row.identityHash ? { hideIdentity: row.identityHash } : {}),
                   },
                 ];
-                deps.db.write(changes);
+                await writeWithNetworkRollback(
+                  targetRoute.place === 'vm' ? accountRefOf(resolvedKind, candidate.id) : null,
+                  targetRoute,
+                  changes,
+                );
                 deps.log?.(`[account-facade] relocate-restored kind=${resolvedKind} from=${row.id} to=${candidate.id} place=${targetRoute.place}`);
                 return {
                   status: 'restored',
@@ -623,7 +763,7 @@ export function createAccountFacade(deps: AccountFacadeDeps): AccountFacade {
       }
     }
 
-    // 4. 目标处无可用旧目录或旧登录已失效：走登录流程
+    // 5. 目标处无可用旧目录或旧登录已失效：走登录流程
     const flow = loginManager.start(
       {
         kind: resolvedKind,
@@ -633,6 +773,7 @@ export function createAccountFacade(deps: AccountFacadeDeps): AccountFacade {
       {
         mode: 'relocate',
         targetAccountId: row.id,
+        expectedIdentityHash: row.identityHash ?? null,
       },
     );
     return { status: 'login-started', flow };

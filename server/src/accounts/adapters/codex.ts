@@ -9,7 +9,7 @@ import {
   type CliModel,
   type RawQuotaResult,
 } from '@cosyee/shared';
-import { codexAccountsRoot } from '../../paths.js';
+import { baseCodexHome, codexAccountsRoot } from '../../paths.js';
 import { isolatedAccountsRoot } from '../isolated.js';
 import {
   resolveSupportedPlaces,
@@ -21,6 +21,7 @@ import {
 
 export interface CodexAdapterDeps {
   rootDir?: (place: AccountPlace) => string;
+  defaultAccountDir?: () => string;
   inspectDir: (dir: string, place: AccountPlace, accountId?: string) => Promise<AdapterInspection>;
   beginLogin: (ctx: AdapterLoginContext) => Promise<AdapterLoginHandle>;
   remove: (accountId: string) => Promise<void> | void;
@@ -88,6 +89,9 @@ export function createCodexAdapter(deps: CodexAdapterDeps): AccountAdapter {
     rootDir(place) {
       if (deps.rootDir) return deps.rootDir(place);
       return place === 'vm' ? isolatedAccountsRoot(family) : codexAccountsRoot();
+    },
+    defaultAccountDir() {
+      return deps.defaultAccountDir ? deps.defaultAccountDir() : baseCodexHome();
     },
     ownsRecord(record) {
       return record.family === family;

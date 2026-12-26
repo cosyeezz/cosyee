@@ -9,7 +9,8 @@ import {
   type CliModel,
   type RawQuotaResult,
 } from '@cosyee/shared';
-import { accountsRoot } from '../../paths.js';
+import { fault } from '../../engine/contract.js';
+import { accountsRoot, baseClaudeHome } from '../../paths.js';
 import { isolatedAccountsRoot } from '../isolated.js';
 import {
   resolveSupportedPlaces,
@@ -21,6 +22,7 @@ import {
 
 export interface ClaudeAdapterDeps {
   rootDir?: (place: AccountPlace) => string;
+  defaultAccountDir?: () => string;
   inspectDir: (dir: string, place: AccountPlace, accountId?: string) => Promise<AdapterInspection>;
   beginLogin: (ctx: AdapterLoginContext) => Promise<AdapterLoginHandle>;
   remove: (accountId: string) => Promise<void> | void;
@@ -82,6 +84,9 @@ export function createClaudeAdapter(deps: ClaudeAdapterDeps): AccountAdapter {
     rootDir(place) {
       if (deps.rootDir) return deps.rootDir(place);
       return place === 'vm' ? isolatedAccountsRoot(family) : accountsRoot();
+    },
+    defaultAccountDir() {
+      return deps.defaultAccountDir ? deps.defaultAccountDir() : baseClaudeHome();
     },
     ownsRecord(record) {
       return record.family === family && !record.api;
@@ -147,6 +152,9 @@ export function createApiAdapter(deps: ApiAdapterDeps): AccountAdapter {
     rootDir(place) {
       if (deps.rootDir) return deps.rootDir(place);
       return place === 'vm' ? isolatedAccountsRoot(family) : accountsRoot();
+    },
+    defaultAccountDir() {
+      throw fault('UNSUPPORTED', 'API 账号不支持本机默认账号目录');
     },
     ownsRecord(record) {
       return record.family === family && record.api?.kind === 'api';

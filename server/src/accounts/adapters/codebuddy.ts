@@ -9,6 +9,7 @@ import {
   type CliModel,
   type RawQuotaResult,
 } from '@cosyee/shared';
+import { fault } from '../../engine/contract.js';
 import { codebuddyAccountsRoot } from '../../paths.js';
 import { isolatedAccountsRoot } from '../isolated.js';
 import {
@@ -78,6 +79,9 @@ export function createCodebuddyAdapter(deps: CodebuddyAdapterDeps): AccountAdapt
     rootDir(place) {
       if (deps.rootDir) return deps.rootDir(place);
       return place === 'vm' ? isolatedAccountsRoot(family) : codebuddyAccountsRoot();
+    },
+    defaultAccountDir() {
+      throw fault('UNSUPPORTED', 'CodeBuddy 账号不支持本机默认账号目录');
     },
     ownsRecord(record) {
       return record.family === family;

@@ -17,7 +17,13 @@ import {
 import { fault, type VmHost, type VmStatus } from '../engine/contract.js';
 import { createVmLifecycle, type VmLease, type VmLifecycle } from '../vm/lifecycle.js';
 import type { DefaultAdaptersDeps } from './adapters/index.js';
-import { createAccountFacade, type AccountFacade } from './facade.js';
+import {
+  createAccountFacade,
+  getLoginInProgressInfo,
+  LoginInProgressFault,
+  type AccountFacade,
+  type AccountFacadeBaseDeps,
+} from './facade.js';
 import { AccountDatabase, type AccountChange } from './database.js';
 import { cleanupStagingDirs, hasStagingMarker } from './loginStaging.js';
 import { createRouteResolver, ROUTE_HOST_ONLY_ENGINES } from './route.js';
@@ -293,6 +299,51 @@ function mergeDefined<T extends object>(base: T, patch?: Partial<T>): T {
   return out;
 }
 
+function createDefaultRouteResolver(db: AccountDatabase, bindingsMap?: Map<string, Route>) {
+  return createRouteResolver({
+    placeOf: ref => {
+      const fam = (ref.type === 'kirocli' ? 'claude' : ref.type) as AccountFamily;
+      return db.placeOf({ family: fam, id: ref.accountId });
+    },
+    bindings: bindingsMap
+      ? {
+          namespaceOf: ref => {
+            const r = bindingsMap.get(`${ref.type}:${ref.accountId}`);
+            if (!r || r.place !== 'vm' || r.via === 'unset') return null;
+            return r.via === 'direct' ? 'direct' : `ns:${r.nodeId}`;
+          },
+          onChange: () => () => {},
+        }
+      : undefined,
+    nodeIdOfNamespace: nsId => (nsId.startsWith('ns:') ? nsId.slice(3) : null),
+  });
+}
+
+function createBaseFacadeDeps(
+  db: AccountDatabase,
+  overrides: Partial<AccountFacadeBaseDeps> = {},
+): AccountFacadeBaseDeps {
+  const vmCtrl = createFakeVmHost('stopped');
+  const defaultVm = createTrackedVmLifecycle(vmCtrl.host);
+  return {
+    db,
+    routeResolver: overrides.routeResolver ?? createDefaultRouteResolver(db),
+    vmLifecycle: overrides.vmLifecycle ?? defaultVm,
+    checkUsage: overrides.checkUsage ?? makeDefaultUsage,
+    onDelegateDefaultChanged: overrides.onDelegateDefaultChanged ?? (() => {}),
+    purgeAccount: overrides.purgeAccount ?? (async () => {}),
+    checkRoute: overrides.checkRoute ?? (route => {
+      if (route.place === 'vm' && route.via === 'unset') {
+        return { ok: false, code: 'unset', reason: '尚未选择虚拟机网络出口' };
+      }
+      return { ok: true };
+    }),
+    setNetworkBinding: overrides.setNetworkBinding ?? (() => {}),
+    clearNetworkBinding: overrides.clearNetworkBinding ?? (() => {}),
+    ...overrides,
+  };
+}
+
 function createFullAdapterDeps(
   root: string,
   db: AccountDatabase,
@@ -326,6 +377,7 @@ function createFullAdapterDeps(
     claude: mergeDefined(
       {
         ...baseFor('claude'),
+        defaultAccountDir: () => path.join(root, 'claude', 'default-home'),
         fetchRawQuota: async accountId => ({ kind: 'claude', accountId, sampledAt: Date.now(), raw: {} }),
         resetProbe: () => ({ ok: true }),
       },
@@ -359,6 +411,7 @@ function createFullAdapterDeps(
     codex: mergeDefined(
       {
         ...baseFor('codex'),
+        defaultAccountDir: () => path.join(root, 'codex', 'default-home'),
         fetchRawQuota: async accountId => ({ kind: 'codex', accountId, sampledAt: Date.now(), raw: {} }),
         resetProbe: () => ({ ok: true }),
       },
@@ -425,9 +478,7 @@ describe('AccountFacade 能力契约、必填依赖与委托语义（A2/A3/A11/B
     });
 
     const facade = createAccountFacade({
-      db,
-      checkUsage: makeDefaultUsage,
-      onDelegateDefaultChanged: () => {},
+      ...createBaseFacadeDeps(db),
       adapterDeps: createFullAdapterDeps(root, db, {
         claude: { resetProbe: resetSpy, fetchRawQuota: rawQuotaSpy },
         api: { updateModelMap: modelMapSpy },
@@ -507,9 +558,9 @@ describe('AccountFacade 能力契约、必填依赖与委托语义（A2/A3/A11/B
     });
 
     const facade = createAccountFacade({
-      db,
-      checkUsage: () => ({ running, boundSessions, isDefault: false, delegateDefault: [] }),
-      onDelegateDefaultChanged: () => {},
+      ...createBaseFacadeDeps(db, {
+        checkUsage: () => ({ running, boundSessions, isDefault: false, delegateDefault: [] }),
+      }),
       adapterDeps: createFullAdapterDeps(root, db, {
         claude: { remove: removeSpy },
       }),
@@ -554,9 +605,10 @@ describe('AccountFacade 能力契约、必填依赖与委托语义（A2/A3/A11/B
     let isDefaultAcc = true;
 
     const facade = createAccountFacade({
-      db,
-      checkUsage: () => ({ running: 0, boundSessions: 0, isDefault: isDefaultAcc, delegateDefault: [] }),
-      onDelegateDefaultChanged: family => delegateChanged.push(family),
+      ...createBaseFacadeDeps(db, {
+        checkUsage: () => ({ running: 0, boundSessions: 0, isDefault: isDefaultAcc, delegateDefault: [] }),
+        onDelegateDefaultChanged: family => delegateChanged.push(family),
+      }),
       adapterDeps: createFullAdapterDeps(root, db, {
         claude: { remove: removeSpy, setActive: setActiveSpy, setLabel: setLabelSpy },
       }),
@@ -607,11 +659,10 @@ describe('AccountFacade 七类+API 五种结局与并发/脱敏（B2/B3）', () 
       const hostRoot = path.join(root, kind, 'host');
 
       const facade = createAccountFacade({
-        db,
-        vmLifecycle,
-        loginTimeoutMs: 120,
-        checkUsage: makeDefaultUsage,
-        onDelegateDefaultChanged: () => {},
+        ...createBaseFacadeDeps(db, {
+          vmLifecycle,
+          loginTimeoutMs: 120,
+        }),
         adapterDeps: createFullAdapterDeps(root, db, {
           [kind]: { beginLogin: driver.beginLogin },
         }),
@@ -706,11 +757,10 @@ describe('AccountFacade 七类+API 五种结局与并发/脱敏（B2/B3）', () 
     const agyDriver = createDeferredDriver();
 
     const facade = createAccountFacade({
-      db,
-      checkUsage: makeDefaultUsage,
-      onDelegateDefaultChanged: () => {},
-      log: msg => logs.push(msg),
-      onLoginEvent: ev => events.push(ev),
+      ...createBaseFacadeDeps(db, {
+        log: msg => logs.push(msg),
+        onLoginEvent: ev => events.push(ev),
+      }),
       adapterDeps: createFullAdapterDeps(root, db, {
         claude: { beginLogin: claudeDriver.beginLogin },
         agy: { beginLogin: agyDriver.beginLogin },
@@ -788,10 +838,7 @@ describe('AccountFacade 返工重点场景（A4/A5/A6/A7/A8/A9/A10）', () => {
     ]);
 
     const facade = createAccountFacade({
-      db,
-      vmLifecycle,
-      checkUsage: makeDefaultUsage,
-      onDelegateDefaultChanged: () => {},
+      ...createBaseFacadeDeps(db, { vmLifecycle }),
       adapterDeps: createFullAdapterDeps(root, db, {
         claude: {
           beginLogin: driver.beginLogin,
@@ -845,9 +892,7 @@ describe('AccountFacade 返工重点场景（A4/A5/A6/A7/A8/A9/A10）', () => {
     tempRoots.push(root);
 
     const facade = createAccountFacade({
-      db,
-      checkUsage: makeDefaultUsage,
-      onDelegateDefaultChanged: () => {},
+      ...createBaseFacadeDeps(db),
       adapterDeps: createFullAdapterDeps(root, db),
     });
     activeFacades.push(facade);
@@ -874,16 +919,15 @@ describe('AccountFacade 返工重点场景（A4/A5/A6/A7/A8/A9/A10）', () => {
     let nodeOnline = false;
 
     const facade = createAccountFacade({
-      db,
-      vmLifecycle,
-      checkUsage: makeDefaultUsage,
-      onDelegateDefaultChanged: () => {},
-      checkRoute: route => {
-        if (route.place === 'vm' && route.via === 'node' && !nodeOnline) {
-          return { ok: false, code: 'node-down', reason: '节点离线' };
-        }
-        return { ok: true };
-      },
+      ...createBaseFacadeDeps(db, {
+        vmLifecycle,
+        checkRoute: route => {
+          if (route.place === 'vm' && route.via === 'node' && !nodeOnline) {
+            return { ok: false, code: 'node-down', reason: '节点离线' };
+          }
+          return { ok: true };
+        },
+      }),
       adapterDeps: createFullAdapterDeps(root, db, {
         claude: { beginLogin: driver.beginLogin },
       }),
@@ -926,14 +970,13 @@ describe('AccountFacade 返工重点场景（A4/A5/A6/A7/A8/A9/A10）', () => {
     let failBinding = true;
 
     const facade = createAccountFacade({
-      db,
-      vmLifecycle,
-      checkUsage: makeDefaultUsage,
-      onDelegateDefaultChanged: () => {},
-      setNetworkBinding: async () => {
-        order.push('binding');
-        if (failBinding) throw new Error('网络绑定写入失败');
-      },
+      ...createBaseFacadeDeps(db, {
+        vmLifecycle,
+        setNetworkBinding: async () => {
+          order.push('binding');
+          if (failBinding) throw new Error('网络绑定写入失败');
+        },
+      }),
       adapterDeps: createFullAdapterDeps(root, db, {
         claude: { beginLogin: driver.beginLogin },
       }),
@@ -999,18 +1042,17 @@ describe('AccountFacade 返工重点场景（A4/A5/A6/A7/A8/A9/A10）', () => {
     let bindingCalls = 0;
 
     const facade = createAccountFacade({
-      db,
-      vmLifecycle,
-      loginTimeoutMs: 120,
-      checkUsage: makeDefaultUsage,
-      onDelegateDefaultChanged: () => {},
-      onLoginEvent: ev => events.push(ev),
-      setNetworkBinding: () => {
-        bindingCalls += 1;
-        return new Promise<void>(resolve => {
-          releaseBinding = resolve;
-        });
-      },
+      ...createBaseFacadeDeps(db, {
+        vmLifecycle,
+        loginTimeoutMs: 120,
+        onLoginEvent: ev => events.push(ev),
+        setNetworkBinding: () => {
+          bindingCalls += 1;
+          return new Promise<void>(resolve => {
+            releaseBinding = resolve;
+          });
+        },
+      }),
       adapterDeps: createFullAdapterDeps(root, db, {
         claude: { beginLogin: driver.beginLogin },
       }),
@@ -1071,11 +1113,10 @@ describe('AccountFacade 返工重点场景（A4/A5/A6/A7/A8/A9/A10）', () => {
     const hangDriver = createDeferredDriver({ hangCancel: true });
 
     const facade = createAccountFacade({
-      db,
-      vmLifecycle,
-      cleanupTimeoutMs: 60,
-      checkUsage: makeDefaultUsage,
-      onDelegateDefaultChanged: () => {},
+      ...createBaseFacadeDeps(db, {
+        vmLifecycle,
+        cleanupTimeoutMs: 60,
+      }),
       adapterDeps: createFullAdapterDeps(root, db, {
         claude: { beginLogin: hangDriver.beginLogin },
       }),
@@ -1114,16 +1155,15 @@ describe('AccountFacade 返工重点场景（A4/A5/A6/A7/A8/A9/A10）', () => {
     let nodeOnline = false;
 
     const facade = createAccountFacade({
-      db,
-      vmLifecycle,
-      checkUsage: makeDefaultUsage,
-      onDelegateDefaultChanged: () => {},
-      checkRoute: route => {
-        if (route.place === 'vm' && route.via === 'node' && !nodeOnline) {
-          return { ok: false, code: 'node-down', reason: '节点离线' };
-        }
-        return { ok: true };
-      },
+      ...createBaseFacadeDeps(db, {
+        vmLifecycle,
+        checkRoute: route => {
+          if (route.place === 'vm' && route.via === 'node' && !nodeOnline) {
+            return { ok: false, code: 'node-down', reason: '节点离线' };
+          }
+          return { ok: true };
+        },
+      }),
       adapterDeps: createFullAdapterDeps(root, db, {
         claude: { beginLogin: driver.beginLogin },
       }),

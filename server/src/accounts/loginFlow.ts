@@ -2,6 +2,7 @@ import path from 'node:path';
 import { randomUUID } from 'node:crypto';
 import {
   ACCOUNT_KIND_ENGINE,
+  type AccountFamily,
   type AccountKey,
   type AccountKind,
   type AccountPlace,
@@ -11,6 +12,7 @@ import {
   type LoginFlowStatus,
   type LoginFlowSummary,
   type LoginFlowView,
+  type LoginInProgressInfo,
   type LoginWaitingPayload,
   type Route,
   type StartLoginInput,
@@ -25,6 +27,7 @@ import {
   clearStagingMarker,
   discardStagingDir,
 } from './loginStaging.js';
+import type { RouteResolver } from './route.js';
 import type {
   AccountAdapter,
   AdapterLoginHandle,
@@ -52,6 +55,20 @@ export function sanitizeLoginMessage(raw: unknown, fallback = '登录失败'): s
   return cleaned.slice(0, 240);
 }
 
+/** 同一账号已有进行中的登录/换位置流程时抛出的结构化冲突错误 */
+export class LoginInProgressFault extends EngineFault {
+  readonly loginInProgress: LoginInProgressInfo;
+  constructor(flowId: string, message: string) {
+    super({ code: 'CONFLICT', message, retryable: false });
+    this.loginInProgress = { code: 'login-in-progress', flowId, message };
+  }
+}
+
+export function getLoginInProgressInfo(err: unknown): LoginInProgressInfo | null {
+  if (err instanceof LoginInProgressFault) return err.loginInProgress;
+  return null;
+}
+
 export interface DuplicateMatch {
   existingAccountId: string;
   existingFamily: AccountKey['family'];
@@ -63,13 +80,22 @@ export interface LoginFlowManagerDeps {
   db: AccountDatabase;
   getAdapter: (kind: AccountKind) => AccountAdapter;
   hostOnlyEngines: ReadonlySet<string>;
-  vmLifecycle?: VmLifecycle;
-  checkRoute?: (route: Route, signal: AbortSignal) => Promise<NetworkRouteCheckResult> | NetworkRouteCheckResult;
-  setNetworkBinding?: (ref: AccountRef, route: Route) => Promise<void> | void;
+  routeResolver: RouteResolver;
+  vmLifecycle: VmLifecycle;
+  checkRoute: (route: Route, signal: AbortSignal) => Promise<NetworkRouteCheckResult> | NetworkRouteCheckResult;
+  setNetworkBinding: (ref: AccountRef, route: Route) => Promise<void> | void;
+  clearNetworkBinding: (ref: AccountRef) => Promise<void> | void;
   /** 查重回调：检查另一处是否已有同类型同身份的活跃账号 */
   findDuplicate?: (kind: AccountKind, place: AccountPlace, identityHash: string) => DuplicateMatch | null;
+  /** 换位置登录成功后查目标处是否已并发出现同类型同身份的活跃账号 */
+  findDuplicateAtTarget?: (
+    kind: AccountKind,
+    place: AccountPlace,
+    identityHash: string,
+    excludeAccountId?: string,
+  ) => DuplicateMatch | null;
   /** 替换重复账号或换位置提交前的占用检查；若在用必须抛出带原因的错误 */
-  assertCanReplace?: (key: AccountKey) => void;
+  assertCanReplace?: (key: AccountKey, opts?: { excludeFlowId?: string }) => void;
   /** 提交新账号（可选替换旧账号）；实现者在单事务中完成写库，可返回实际写入的账号 ID */
   commitOutcome: (params: {
     kind: AccountKind;
@@ -97,6 +123,8 @@ interface InternalFlow {
   targetAccountId: string | null;
   /** 重登时原账号目录，跨重试与换出口全程保留 */
   existingDir: string | null;
+  /** 换位置时原账号的身份哈希，用于校验新登录是否同一账号 */
+  expectedIdentityHash: string | null;
   accountId: string | null;
   status: LoginFlowStatus;
   waiting?: LoginWaitingPayload;
@@ -134,14 +162,6 @@ function isTerminal(status: LoginFlowStatus): boolean {
   return status === 'done' || status === 'failed';
 }
 
-function defaultCheckRoute(route: Route): NetworkRouteCheckResult {
-  if (route.place === 'host') return { ok: true };
-  if (route.via === 'unset') {
-    return { ok: false, code: 'unset', reason: '尚未选择虚拟机网络出口，请选择节点或显式改用直连' };
-  }
-  return { ok: true };
-}
-
 async function waitWithTimeout<T>(
   promise: Promise<T>,
   timeoutMs: number,
@@ -177,6 +197,7 @@ export class LoginFlowManager {
       mode?: 'add' | 'relogin' | 'relocate';
       targetAccountId?: string | null;
       existingDir?: string | null;
+      expectedIdentityHash?: string | null;
     },
   ): LoginFlowView {
     const adapter = this.deps.getAdapter(input.kind);
@@ -187,6 +208,15 @@ export class LoginFlowManager {
 
     const mode = opts?.mode ?? (input.accountId ? 'relogin' : 'add');
     const targetAccountId = opts?.targetAccountId ?? input.accountId ?? null;
+    if ((mode === 'relogin' || mode === 'relocate') && targetAccountId) {
+      const existing = this.activeFlowForAccount(adapter.family, targetAccountId);
+      if (existing) {
+        throw new LoginInProgressFault(
+          existing.flowId,
+          `该账号已有进行中的登录流程（${existing.flowId}），请先接回或取消原流程`,
+        );
+      }
+    }
     const now = Date.now();
     const flowId = `login_${randomUUID().replace(/-/g, '').slice(0, 12)}`;
 
@@ -199,6 +229,7 @@ export class LoginFlowManager {
       input: { ...input },
       targetAccountId,
       existingDir: opts?.existingDir ?? null,
+      expectedIdentityHash: opts?.expectedIdentityHash ?? null,
       accountId: null,
       status: 'preparing',
       error: null,
@@ -244,6 +275,27 @@ export class LoginFlowManager {
   get(flowId: string): LoginFlowView | null {
     const flow = this.flows.get(flowId);
     return flow ? this.toView(flow) : null;
+  }
+
+  /** 查询某账号当前是否有进行中的重登或换位置流程 */
+  activeFlowIdForAccount(family: AccountFamily, accountId: string, excludeFlowId?: string): string | null {
+    return this.activeFlowForAccount(family, accountId, excludeFlowId)?.flowId ?? null;
+  }
+
+  private activeFlowForAccount(
+    family: AccountFamily,
+    accountId: string,
+    excludeFlowId?: string,
+  ): InternalFlow | null {
+    for (const flow of this.flows.values()) {
+      if (isTerminal(flow.status)) continue;
+      if (flow.flowId === excludeFlowId) continue;
+      if (flow.mode !== 'relogin' && flow.mode !== 'relocate') continue;
+      if (flow.adapter.family === family && flow.targetAccountId === accountId) {
+        return flow;
+      }
+    }
+    return null;
   }
 
   /** 返回当前处于活跃登录中的暂存目录集合（按 pathKey 规范化，供启动清理避让） */
@@ -357,7 +409,7 @@ export class LoginFlowManager {
     const replaceKey: AccountKey = { family: match.existingFamily, id: match.existingAccountId };
 
     // 先做移除同款占用检查；在用时拒绝且保持 duplicate 状态，用户可稍后重试或放弃
-    this.deps.assertCanReplace?.(replaceKey);
+    this.deps.assertCanReplace?.(replaceKey, { excludeFlowId: flow.flowId });
 
     if (flow.failPromise) {
       await flow.failPromise;
@@ -491,9 +543,7 @@ export class LoginFlowManager {
         }
 
         // 2. 校验虚拟机网络出口（节点不通停在 node-down，释放占用，绝不自动改直连）
-        const check = this.deps.checkRoute
-          ? await this.deps.checkRoute(flow.route, abort.signal)
-          : defaultCheckRoute(flow.route);
+        const check = await this.deps.checkRoute(flow.route, abort.signal);
         if (this.isAttemptAborted(flow, token, abort)) return;
         if (!check.ok) {
           this.releaseVmLease(flow);
@@ -602,7 +652,18 @@ export class LoginFlowManager {
           : '登录已完成，但清理登录进程出现异常';
       }
 
-      // 6. 查重与提交
+      // 6. 换位置身份核对（原账号与新登录都有身份且不同，拒绝替换并清理本次目录）
+      if (
+        flow.mode === 'relocate'
+        && flow.expectedIdentityHash
+        && outcome.identityHash
+        && flow.expectedIdentityHash !== outcome.identityHash
+      ) {
+        await this.failFlow(flow, '登录的不是同一个账号');
+        return;
+      }
+
+      // 7. 查重与提交
       if (flow.mode === 'add' && outcome.identityHash && this.deps.findDuplicate) {
         const dup = this.deps.findDuplicate(flow.kind, flow.route.place, outcome.identityHash);
         if (dup) {
@@ -624,13 +685,38 @@ export class LoginFlowManager {
         }
       }
 
+      if (flow.mode === 'relocate' && outcome.identityHash && this.deps.findDuplicateAtTarget) {
+        const targetDup = this.deps.findDuplicateAtTarget(
+          flow.kind,
+          flow.route.place,
+          outcome.identityHash,
+          flow.targetAccountId ?? undefined,
+        );
+        if (targetDup) {
+          flow.pendingOutcome = outcome;
+          flow.duplicateMatch = targetDup;
+          this.releaseVmLease(flow);
+          this.transition(flow, 'duplicate', {
+            waiting: undefined,
+            error: null,
+            duplicate: {
+              existingAccountId: targetDup.existingAccountId,
+              existingPlace: targetDup.existingPlace,
+              emailHint: outcome.emailHint ?? targetDup.emailHint ?? null,
+              message: `目标位置已存在同一账号，是否改用本次新登录？`,
+            },
+          });
+          return;
+        }
+      }
+
       const replaceFrom: AccountKey | undefined =
         flow.mode === 'relocate' && flow.targetAccountId
           ? { family: flow.adapter.family, id: flow.targetAccountId }
           : undefined;
 
       if (replaceFrom) {
-        this.deps.assertCanReplace?.(replaceFrom);
+        this.deps.assertCanReplace?.(replaceFrom, { excludeFlowId: flow.flowId });
       }
 
       if (this.isAttemptAborted(flow, token, abort)) {
@@ -665,15 +751,27 @@ export class LoginFlowManager {
       const dir = outcome.dir;
       const label = (flow.input.label?.trim() || outcome.label?.trim() || requestedId).slice(0, 64);
 
+      let vmRef: AccountRef | null = null;
+      let prevVmRoute: Route | null = null;
+      let bindingWritten = false;
+
       try {
-        // 1. 如为虚拟机账号，先持久化网络出口绑定，再写账号库；失败时账号库未写入
-        if (flow.route.place === 'vm' && this.deps.setNetworkBinding) {
-          const ref: AccountRef = {
+        // 1. 如为虚拟机账号，先持久化网络出口绑定，再写账号库；写库失败时回滚本次网络绑定
+        if (flow.route.place === 'vm') {
+          vmRef = {
             machine: this.deps.machineId,
             type: ACCOUNT_KIND_ENGINE[flow.kind] as AccountRef['type'],
             accountId: requestedId,
           };
-          await this.deps.setNetworkBinding(ref, flow.route);
+          if (flow.mode === 'relogin') {
+            try {
+              prevVmRoute = this.deps.routeResolver.routeOf(vmRef);
+            } catch {
+              prevVmRoute = null;
+            }
+          }
+          await this.deps.setNetworkBinding(vmRef, flow.route);
+          bindingWritten = true;
         }
 
         // 2. 写入账号表（若是替换/换位置，在同一事务中完成旧行软移除/隐藏与属性迁移）
@@ -721,6 +819,17 @@ export class LoginFlowManager {
         });
         this.recordFinished(flow);
       } catch (err) {
+        if (bindingWritten && vmRef) {
+          try {
+            if (flow.mode === 'relogin' && prevVmRoute && prevVmRoute.place === 'vm' && prevVmRoute.via !== 'unset') {
+              await this.deps.setNetworkBinding(vmRef, prevVmRoute);
+            } else {
+              await this.deps.clearNetworkBinding(vmRef);
+            }
+          } catch {
+            this.deps.log?.(`[login-flow] rollback-network-binding-failed flow=${flow.flowId}`);
+          }
+        }
         flow.committing = false;
         flow.commitPromise = null;
         throw err;
