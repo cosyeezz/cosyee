@@ -5,6 +5,7 @@ import {
   DELEGATE_NOTIFICATION_NOTE,
   DELEGATE_NOTIFICATION_TAG,
 } from '@cosyee/shared';
+import type { Outcome } from './jobTypes.js';
 import type { Json } from '../transcript.js';
 import { type AgentScope, allowedInPlanMode, listAgents } from './agents.js';
 import { progressTemplate, renderProgress } from './texts.js';
@@ -186,15 +187,17 @@ function formatFilesChanged(files: readonly string[]): string {
   return `${files.slice(0, MAX_FILES_CHANGED).join(', ')} (+${files.length - MAX_FILES_CHANGED} more)`;
 }
 
+export function unsentMessages(dropped: readonly string[]): string {
+  const items = dropped.map((t) => JSON.stringify(t.length > DROPPED_PREVIEW ? `${t.slice(0, DROPPED_PREVIEW)}…` : t));
+  return `unsent_messages: ${dropped.length} message(s) sent with delegate_send were NOT delivered (the run ended first); resend if still needed: ${items.join(' | ')}`;
+}
+
 export function handbackFooter(conv: string | null, stats?: RunStats, files?: readonly string[]): string {
   const lines: string[] = [];
   if (conv) lines.push(`conversation_id: ${conv} (use delegate_send to continue this conversation)`);
   if (files && files.length > 0) lines.push(`files_changed: ${formatFilesChanged(files)}`);
   if (stats?.fallback) lines.push(`fallback: ${stats.fallback}`);
-  if (stats?.dropped?.length) {
-    const items = stats.dropped.map((t) => JSON.stringify(t.length > DROPPED_PREVIEW ? `${t.slice(0, DROPPED_PREVIEW)}…` : t));
-    lines.push(`unsent_messages: ${stats.dropped.length} message(s) sent with delegate_send were NOT delivered (the run ended first); resend if still needed: ${items.join(' | ')}`);
-  }
+  if (stats?.dropped?.length) lines.push(unsentMessages(stats.dropped));
   if (stats) {
     const u: string[] = [];
     if (stats.input !== undefined) u.push(`input_tokens: ${stats.input}`);
@@ -245,4 +248,30 @@ export function staleBody(st: StaleInfo, summary: string, partial: string, files
 /** 路线的简短写法（给主代理看）：后端/账号[/模型] */
 export function routeText(r: { backend: string; accountId: string; model: string | null }): string {
   return `${r.backend}/${r.accountId}${r.model ? `/${r.model}` : ''}`;
+}
+
+/** 前台调用的最终工具结果 */
+export function formatOutcome(o: Outcome, helloMismatchNote: (text: string) => string): Json {
+  const foot = handbackFooter(o.conv, o.stats, o.files);
+  const withFoot = (s: string) => (foot ? `${s}\n${foot}` : s);
+  switch (o.state) {
+    case 'done': {
+      const body =
+        o.stopReason && TRUNCATED.has(o.stopReason)
+          ? `${o.response}\n\n（委派任务提前结束：${o.stopReason}）`
+          : o.response;
+      return toolText(formatHandback(body, o.conv, o.stats, o.files) + helloMismatchNote(body));
+    }
+    case 'paused':
+      return toolText(FG_RESTART_PAUSE_TEXT);
+    case 'stopped':
+      if (o.by === 'user') return toolError(withFoot(o.response ? `用户已停止\n\n已有输出：\n${o.response}` : '用户已停止'));
+      if (o.by === 'model') return toolError(withFoot(`已被 delegate_stop 停止${o.response ? `\n部分输出：\n${o.response}` : ''}`));
+      return toolError('已取消');
+    default: {
+      const errText = o.error ?? '未知错误';
+      if (o.stale) return toolError(withFoot(staleBody(o.stale, errText.replace(/。详情见 result_id$/, ''), o.response, o.files)));
+      return toolError(withFoot(o.response ? `${errText}\n\n已有输出：\n${o.response}` : errText));
+    }
+  }
 }

@@ -7,14 +7,15 @@ import type { Json } from '../transcript.js';
 import { resolveAccountKind } from './usage.js';
 import type { DelegateAgent } from './agents.js';
 import type { BackendDefaults, BackendRunOptions, DelegateBackend } from './backend.js';
-import { continuationPrompt, QUEUED_NOTE_ACCOUNT, QUEUED_NOTE_REMOTE } from './format.js';
+import { fullPartial } from './job.js';
+import { continuationPrompt, RESTART_RESUME_PROMPT, QUEUED_NOTE_ACCOUNT, QUEUED_NOTE_REMOTE } from './format.js';
 import type { DelegateCtx, DelegateRouteChoice, Gen, Job } from './jobTypes.js';
 import { accountLimiterKey, delegateLimiter, remoteLimiterKey, type AcquiredSlot, type WorkspaceLimiter } from './limiter.js';
 import { delegateRouteEvent } from './mcp.js';
 import { type MigrateOptions, type MigrateResult, migrateSession } from './migrate/index.js';
 import type { DelegatePersistence } from './persistence.js';
 import { delegateQuota, type QuotaMemory, routePool } from './quota.js';
-import type { DelegateIdRecord } from './record.js';
+import { type DelegateIdRecord, extractTranscriptSummary } from './record.js';
 import { accountCandidates, groupLabel, modelForAccount, type RouteDeps } from './routes.js';
 
 type AccountKey = import('../accounts/database.js').AccountKey;
@@ -26,6 +27,8 @@ interface HeldSlot extends AcquiredSlot {
 }
 
 export interface RoutingOptions {
+  /** 读某委派的过程记录（jsonl），迁移失败兜底时提取已完成工作摘要 */
+  readRecord?: (toolUseId: string) => Promise<Json[] | null>;
   useAccount?: (key: AccountKey) => AccountUseLease | null;
   /** 路线依赖（账号列表、默认账号等）；优先级低于 ctx.routeDeps，高于进程默认 */
   routeDeps?: RouteDeps;
@@ -48,7 +51,6 @@ interface RoutingHost {
   persistence: Pick<DelegatePersistence, 'getId' | 'saveIdRecord'>;
   live(job: Job, gen: Gen): boolean;
   disposed(): boolean;
-  buildMigrationFallbackPrompt(job: Job, originalPrompt: string, currentPrompt: string): Promise<string>;
 }
 
 interface SlotRequest {
@@ -279,6 +281,35 @@ export class DelegateRouting {
     };
   }
 
+  recordBackendSession(
+    job: Job,
+    backendSessionId: string,
+    accountId?: string,
+    backendId?: string,
+    group?: DelegateAccountGroup,
+  ): void {
+    if (!backendSessionId) return;
+    const effBackend = backendId ?? job.ctx?.backend.id ?? 'agy';
+    const cur: DelegateIdRecord = this.host.persistence.getId(job.conversationId) ?? {
+      backend: effBackend,
+      agent: job.agent.name,
+      cwd: job.ctx?.cwd ?? '',
+      createdAt: job.startedAt,
+      ...(job.toolUseId ? { toolUseId: job.toolUseId } : {}),
+    };
+    const nextAcc = accountId && cur.accountId !== accountId ? accountId : undefined;
+    const nextBackend = !cur.sessionId && backendId && cur.backend !== backendId ? backendId : undefined;
+    const effGroup = group ?? cur.group ?? this.inferGroup(nextBackend ?? cur.backend, nextAcc ?? cur.accountId);
+    const nextGroup = cur.group !== effGroup ? effGroup : undefined;
+    if (cur.sessionId !== backendSessionId || nextAcc || nextBackend || nextGroup) {
+      cur.sessionId = backendSessionId;
+      if (nextAcc) cur.accountId = nextAcc;
+      if (nextBackend) cur.backend = nextBackend;
+      if (nextGroup) cur.group = nextGroup;
+      this.host.persistence.saveIdRecord(job.conversationId, cur);
+    }
+  }
+
   // 先登记并交给调用方 finally，再激活可能抛错的账号占用。
   hold(job: Job, held: HeldSlot): () => void {
     this.heldSlots.set(job, held);
@@ -497,7 +528,7 @@ export class DelegateRouting {
         };
       }
       // 迁移失败兜底：在新账号新开会话，附前一会话已完成工作摘要
-      const fallbackPrompt = await this.host.buildMigrationFallbackPrompt(job, originalPrompt, currentPrompt);
+      const fallbackPrompt = await buildMigrationFallbackPrompt(this.o, job, originalPrompt, currentPrompt);
       checkBinding();
       const resetRec = this.resetBackendSession(job, backendId, group, toAccountId);
       this.transferSlot(job, backendId, toAccountId, group, ctx);
@@ -549,4 +580,30 @@ export class DelegateRouting {
       : { ...routed.defaults, model: nextModel };
     return { ...routed, accountId: nextAcc, defaults: nextDefaults };
   }
+}
+
+async function buildMigrationFallbackPrompt(o: RoutingOptions, job: Job, originalPrompt: string, currentPrompt: string): Promise<string> {
+  let entries: Json[] | null = null;
+  try {
+    entries = (await o.readRecord?.(job.toolUseId)) ?? null;
+  } catch {
+    entries = null;
+  }
+  const summary = extractTranscriptSummary(entries, {
+    extraFiles: [...job.filesChanged],
+    extraText: fullPartial(job),
+  });
+  const baseTask = originalPrompt.trim() || currentPrompt.trim();
+  const extraFollowUp =
+    currentPrompt.trim() && currentPrompt.trim() !== baseTask && currentPrompt.trim() !== RESTART_RESUME_PROMPT
+      ? `\n\n当前指令：\n${currentPrompt.trim()}`
+      : '';
+  if (!summary) {
+    return `${baseTask}${extraFollowUp}\n\n（注：原账号会话迁移失败，已在新账号兜底新开会话；请先检查当前工作区进度再继续完成原任务。）`;
+  }
+  return (
+    `${baseTask}${extraFollowUp}\n\n` +
+    `[前一会话已完成工作的摘要（会话迁移失败兜底，已在新账号新开会话）]\n${summary}\n\n` +
+    `请先检查当前工作区进度，避免重复已完成步骤，从中断处继续完成上述任务。`
+  );
 }

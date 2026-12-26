@@ -118,6 +118,8 @@ export interface Outcome {
 
 /** 一次运行（一代）：start 到 endGen / stopJob 之间。续跑会开新的一代，旧的一代的残余回调靠它识别并忽略 */
 export interface Gen {
+  /** 暂停即失效，即使恢复还在等待上下文、尚未换代。 */
+  retired?: boolean;
   stopEvidence?: DelegateJobInfo['stopEvidence'];
   /** 本次新委派指定的账号。自动恢复时保留，主动续聊分配新 Gen 时清除。 */
   requestedAccountId?: string;
@@ -147,6 +149,8 @@ export interface Gen {
   peakContextTokens?: number;
   /** 本代次已上报过的长上下文 / 长耗时问题类型（每代每类最多报一次） */
   longRunReported: Set<DelegateLongRunInfo['kind']>;
+  /** 取出后仍可能等待迁移；首次调用后端才算交付。 */
+  sending?: { parts: QItem[]; handedOff: boolean };
   /** 跨机重启恢复模式：只等待信箱结果，不重新发信 */
   attach?: boolean;
   /** 新会话在 start() 时已固定好的委派路线；loop() 优先使用，不再重读配置 */
@@ -168,6 +172,16 @@ export interface QItem {
   compact?: 'handoff' | 'resume';
   /** delegate_send 追加的消息：真正下发时给前端/记录发一条 user 事件（原文） */
   visible?: boolean;
+}
+
+export function isFollowUp(item: QItem): boolean {
+  return !item.initial && !item.compact;
+}
+
+export function pendingFollowUps(job: { gen: Pick<Gen, 'sending'>; queue: readonly QItem[] }): QItem[] {
+  const sending = job.gen.sending;
+  const queued = job.queue.filter(isFollowUp);
+  return sending && !sending.handedOff ? sending.parts.concat(queued) : queued;
 }
 
 export interface Job {

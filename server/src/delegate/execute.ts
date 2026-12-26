@@ -227,6 +227,28 @@ export class DelegateExecution {
     return false;
   }
 
+  async sleepAbortable(job: Job, gen: Gen, ms: number): Promise<boolean> {
+    if (ms <= 0) return this.host.live(job, gen);
+    if (!this.host.live(job, gen)) return false;
+    const ac = new AbortController();
+    job.retryAbort = ac;
+    return new Promise<boolean>((resolve) => {
+      let done = false;
+      const finish = (ok: boolean) => {
+        if (done) return;
+        done = true;
+        clearTimeout(timer);
+        ac.signal.removeEventListener('abort', onAbort);
+        if (job.retryAbort === ac) job.retryAbort = null;
+        resolve(ok && this.host.live(job, gen));
+      };
+      const onAbort = () => finish(false);
+      const timer = setTimeout(() => finish(true), ms);
+      timer.unref?.();
+      ac.signal.addEventListener('abort', onAbort, { once: true });
+    });
+  }
+
   private installTimers(job: Job, gen: Gen, remote: boolean): void {
     if (!remote) {
       job.maxTimer = setTimeout(() => {

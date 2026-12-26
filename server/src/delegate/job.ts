@@ -3,7 +3,7 @@ import { scheduler } from '../scheduler/index.js';
 import { placeholderAgent } from './agentResolution.js';
 import type { DelegateAgent } from './agents.js';
 import { MAX_JOBS, RESTART_ERROR, splitSum, STEER_PREFIX, type RunStats, type UsagePoint } from './format.js';
-import { isActiveState, type DelegateCtx, type Gen, type Job, type Outcome, type QItem } from './jobTypes.js';
+import { isActiveState, isFollowUp, pendingFollowUps, type DelegateCtx, type Gen, type Job, type Outcome, type QItem } from './jobTypes.js';
 import type { PersistedJob } from './record.js';
 
 export function newGen(jobId = '', backendId = '', prompt = ''): Gen {
@@ -152,6 +152,7 @@ export class JobTable {
     job.cwdExplicit = pj.cwdExplicit === true;
     job.persistedRoute = pj.route ?? null;
     job.skillNames = pj.skills ?? [];
+    if (wasActive && pj.followUps) job.queue = pj.followUps.slice();
     job.fromRestart = canTryResume;
     job.wasForeground = (wasActive && !pj.background) || pj.wasForeground === true;
     if (pj.compactNote) job.compactNote = pj.compactNote;
@@ -234,12 +235,15 @@ export function resetRun(job: Job, gen: Gen, ctx: DelegateCtx, now: () => number
   job.queuedForSlot = false;
   job.drainPendingCancel = false;
   job.drainCancelScheduled = false;
-  job.queue = [{ text: prompt, steer: false, initial: true, ...(o.userVisible ? { visible: true } : {}) }];
+  // 等待恢复上下文时仍可追加，不能用先前的落盘快照覆盖。
+  job.queue = job.fromRestart ? job.queue.filter(isFollowUp) : [];
+  job.queue.unshift({ text: prompt, steer: false, initial: true, ...(o.userVisible ? { visible: true } : {}) });
   clearTimers(job);
 }
 
 export function clearRun(job: Job): void {
-  job.queue = [];
+  job.queue = job.state === 'paused' ? job.queue.filter(isFollowUp) : [];
+  delete job.gen.sending;
   job.inProgressTools.clear();
   job.pendingSteer = false;
   job.pendingCompact = false;
@@ -271,7 +275,8 @@ export function clearTimers(job: Job): void {
   job.compactTimer = null;
 }
 
-export function statsOf(job: Job, endedAt: number): RunStats {
+export function statsOf(job: Job, endedAt: number, silent = false): RunStats {
+  const dropped = !silent && job.state !== 'paused' ? pendingFollowUps(job) : [];
   let outputPending = false;
   if (job.usageSum && job.usageSum.output === 0) {
     for (const p of job.usagePoints.values()) {
@@ -290,7 +295,7 @@ export function statsOf(job: Job, endedAt: number): RunStats {
         ? { totalTokens: job.totalTokens }
         : {}),
     ...(job.fallbackNote ? { fallback: job.fallbackNote } : {}),
-    ...(job.queue.some((q) => !q.initial) ? { dropped: job.queue.filter((q) => !q.initial).map((q) => q.text) } : {}),
+    ...(dropped.length ? { dropped: dropped.map(q => q.text) } : {}),
   };
 }
 

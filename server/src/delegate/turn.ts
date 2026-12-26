@@ -12,7 +12,7 @@ import { classifyFailure } from './failure.js';
 import { continuationPrompt, errMsg, extractTotalTokens, routeText, TAIL_MAX } from './format.js';
 import { appendFallbackNote, nextItem } from './job.js';
 import type { DelegateJobsOptions } from './jobs.js';
-import type { DelegateCtx, DelegateRouteChoice, Gen, Job, Outcome } from './jobTypes.js';
+import { isFollowUp, type DelegateCtx, type DelegateRouteChoice, type Gen, type Job, type Outcome } from './jobTypes.js';
 import { mcpServersFor, readMainMcpServers, type SyncedMcp } from './mcpSync.js';
 import type { DelegatePersistence } from './persistence.js';
 import { delegateQuota, routePool, type QuotaMemory } from './quota.js';
@@ -69,13 +69,6 @@ interface Turn extends ItemUpdates {
 function prepare(h: TurnHost, item: Item, data: Pick<Turn,
   'job' | 'gen' | 'ctx' | 'cwd' | 'rec' | 'attach' | 'initialIsNewSession' | 'recordedCtx' | 'prompt'>): Turn {
   const { job, gen, ctx, initialIsNewSession, prompt } = data;
-  if (job.toolUseId && !h.disposed()) {
-    const events = item.parts.filter(p => p.visible).map(p => ({
-      type: 'user', parent_tool_use_id: job.toolUseId, steer: p.steer,
-      message: { role: 'user', content: [{ type: 'text', text: p.text }] },
-    }));
-    if (events.length) h.options.onEvents?.(events);
-  }
   job.turnText = '';
   job.tail = '';
   job.inProgressTools.clear();
@@ -244,7 +237,7 @@ function accept(h: TurnHost, t: Turn, tried: RunAttempt, r: BackendResult, emitR
     return 'stop';
   }
   if (r.accountId) tried.accountId = r.accountId;
-  if (job.gen === gen) {
+  if (t.live()) {
     if (r.sessionId) gen.activeBackendSessionId = r.sessionId;
     if (r.accountId) gen.activeAccountId = r.accountId;
   }
@@ -348,6 +341,8 @@ export async function runTurns(h: TurnHost, job: Job, gen: Gen): Promise<void> {
     if (!first && h.draining() && job.queue.length) { h.pause(job, gen); return; }
     const item = nextItem(job);
     if (!item) break;
+    if (isFollowUp(item.parts[0]!)) gen.sending = { parts: item.parts, handedOff: false };
+    let firstAttempt = true;
     const ctx = job.ctx!;
     const cwd = job.cwd || ctx.cwd;
     const rec = await persistence.resolveIdRecord(job.conversationId);
@@ -381,6 +376,7 @@ export async function runTurns(h: TurnHost, job: Job, gen: Gen): Promise<void> {
       if (ready.note !== null) note(h, job, ready.note);
     }
     for (;;) {
+      if (!t.live()) return;
       const { routed, rec } = t;
       const base = routed?.backend ?? ctx.backend;
       const defaults = routed ? routed.defaults : ctx.defaults;
@@ -395,15 +391,35 @@ export async function runTurns(h: TurnHost, job: Job, gen: Gen): Promise<void> {
         const { opts, emitRoute } = optionsFor(h, t, tried, caller, defaults);
         const captured = beforeSend(h, t, tried, opts);
         if (captured === undefined) return;
+        if (firstAttempt) {
+          firstAttempt = false;
+          if (job.toolUseId && !h.disposed() && o.onEvents) {
+            const events = item.parts.filter(p => p.visible).map(p => ({
+              type: 'user', parent_tool_use_id: job.toolUseId, steer: p.steer,
+              message: { role: 'user', content: [{ type: 'text', text: p.text }] },
+            }));
+            if (events.length) {
+              // 无会话暂停后可能重发，已显示的原项不再发用户事件。
+              if (gen.sending) gen.sending.parts = item.parts.map(p => p.visible ? { ...p, visible: false } : p);
+              o.onEvents(events);
+              if (!t.live()) return;
+            }
+          }
+          if (gen.sending) {
+            gen.sending.handedOff = true;
+            persistence.schedulePersist(true);
+          }
+        }
         const r = await (o.run ? o.run(opts) : tried.runner.run(opts));
         const result = accept(h, t, tried, r, emitRoute, captured);
         if (result === 'stop') return;
+        delete gen.sending;
         if (result === 'next') continue turn;
         break;
       } catch (e) {
         const action = failureAction(h, t, tried, e);
         if (action === 'stop') return;
-        if (action === 'next') continue turn;
+        if (action === 'next') { delete gen.sending; continue turn; }
         if (action.kind === 'retry') {
           gen.retries++;
           note(h, job, action.note);
@@ -450,6 +466,7 @@ export async function runTurns(h: TurnHost, job: Job, gen: Gen): Promise<void> {
         h.updates.finish(t);
       }
     }
+    if (!t.live()) return;
     if (t.handoff) {
       const plan = beginCompact(t, t.handoff, {
         ctx, cwd, persistence, routing, closing: h.closing, draining: h.draining, changed: h.changed,

@@ -33,6 +33,7 @@ function fakeJob(overrides: Partial<PersistableJob> = {}): PersistableJob {
     toolCalls: overrides.toolCalls ?? 0,
     wasForeground: overrides.wasForeground ?? false,
     compactNote: overrides.compactNote,
+    queue: overrides.queue ?? [],
   };
 }
 
