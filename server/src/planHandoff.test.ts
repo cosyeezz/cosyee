@@ -5,6 +5,7 @@ import { afterEach, beforeEach, describe, expect, it, onTestFinished } from 'vit
 import { appendHandoff, HANDOFF_BLOCK, planHandoffMessage, stripHandoff, type PendingPrompt, type ServerMsg } from '@cosyee/shared';
 import { Manager, type PlanStore } from './claude/manager.js';
 import { Pins } from './pins.js';
+import { SessionStore } from './session/store.js';
 import { Sessions } from './sessions.js';
 import { stripAdded } from './transcript.js';
 import { DotState } from './state.js';
@@ -50,12 +51,19 @@ describe('Manager.planHandoff', () => {
 
   function setup(prompts: PendingPrompt[], locate: () => Promise<{ file: string } | null> = async () => ({ file: path.join(dir, 's.jsonl') })) {
     const store = stores.track(new StateStore(path.join(dir, 'state.json')));
+    const sessionStore = new SessionStore({ state: store, enginesFile: path.join(dir, 'session-engines.json') });
     const bound: [string, string][] = [];
+    const origBind = sessionStore.bind.bind(sessionStore);
+    sessionStore.bind = (id, input) => {
+      if (input.engine === 'claude' && input.accountId) bound.push([id, input.accountId]);
+      return origBind(id, input);
+    };
     const m = new Manager({
       dual: testDual(),
       dots: new DotState(store),
+      sessionStore,
       sessions: { findCwd: async () => dir, locate } as any,
-      accounts: { bind: (id: string, acc: string) => bound.push([id, acc]) } as any,
+      accounts: {} as any,
     } as any);
     const anyM = m as any;
     const fake = {
@@ -106,15 +114,21 @@ describe('Manager.planHandoff', () => {
 
   function setupWithAccount(validate: (acc: string) => any) {
     const store = stores.track(new StateStore(path.join(dir, 'state.json')));
+    const sessionStore = new SessionStore({ state: store, enginesFile: path.join(dir, 'session-engines-acc.json') });
     const bound: [string, string][] = [];
+    const origBind = sessionStore.bind.bind(sessionStore);
+    sessionStore.bind = (id, input) => {
+      if (input.engine === 'claude' && input.accountId) bound.push([id, input.accountId]);
+      return origBind(id, input);
+    };
     const planMem = createPlanStore();
     const m = new Manager({
       dual: testDual(),
       dots: new DotState(store),
       plans: planMem.store,
+      sessionStore,
       sessions: { findCwd: async () => dir, locate: async () => ({ file: path.join(dir, 's.jsonl') }) } as any,
       accounts: {
-        bind: (id: string, acc: string) => bound.push([id, acc]),
         validateTarget: validate,
       } as any,
     } as any);
@@ -151,9 +165,11 @@ describe('Manager.planHandoff', () => {
 
   it('未启用多账号时指定账号报 400', async () => {
     const store = stores.track(new StateStore(path.join(dir, 'state.json')));
+    const sessionStore = new SessionStore({ state: store, enginesFile: path.join(dir, 'session-engines.json') });
     const m = new Manager({
       dual: testDual(),
       dots: new DotState(store),
+      sessionStore,
       sessions: { findCwd: async () => dir, locate: async () => null } as any,
     } as any);
     const fake = {
@@ -181,9 +197,6 @@ function createPlanStore(): { store: PlanStore; plans: Map<string, PlanRecord[]>
     get(sessionId, promptId) {
       return plans.get(sessionId)?.find((r) => r.promptId === promptId);
     },
-    setOrigin(newId, origin) {
-      origins.set(newId, { ...origin });
-    },
     forget(sessionId) {
       plans.delete(sessionId);
       origins.delete(sessionId);
@@ -206,9 +219,15 @@ describe('Manager 计划记录与 planHandoff 状态/置顶联动', () => {
 
   function setupFull(initialPrompts: PendingPrompt[] = []) {
     const stateStore = stores.track(new StateStore(path.join(dir, 'state.json')));
+    const sessionStore = new SessionStore({ state: stateStore, enginesFile: path.join(dir, 'session-engines.json') });
     const dots = new DotState(stateStore);
     const pins = new Pins(stateStore, { now: () => now, hasStatus: (id) => dots.dot(id) !== null });
     const planMem = createPlanStore();
+    const origSetOrigin = sessionStore.setOrigin.bind(sessionStore);
+    sessionStore.setOrigin = ((kind: any, newId: string, val: any) => {
+      if (kind === 'plan') planMem.origins.set(newId, { ...val });
+      origSetOrigin(kind, newId, val);
+    }) as any;
     const broadcasts: ServerMsg[] = [];
     const client = { send: (msg: ServerMsg) => broadcasts.push(msg) };
     const m = new Manager({
@@ -216,6 +235,7 @@ describe('Manager 计划记录与 planHandoff 状态/置顶联动', () => {
       dots,
       pins,
       plans: planMem.store,
+      sessionStore,
       now: () => now,
       sessions: { findCwd: async () => dir, locate: async () => ({ file: path.join(dir, 's.jsonl') }) } as any,
     } as any);
@@ -367,6 +387,7 @@ describe('Manager 计划记录与 planHandoff 状态/置顶联动', () => {
       dual: testDual(),
       dots,
       store: stateStore,
+      sessionStore: new SessionStore({ state: stateStore, enginesFile: path.join(dir, 'session-engines.json') }),
       pins,
       plans: planMem.store,
       evolve: {

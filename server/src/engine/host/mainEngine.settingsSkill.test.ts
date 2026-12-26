@@ -147,7 +147,7 @@ describe('新引擎项3：Skill 开关（开启、手动、关闭、移除）', 
     // 重启后验证四类设置全部保持
     await h.close();
     h = f.boot();
-    const saved = h.manager['configs']!.get(SID)!;
+    const saved = h.sessionStore.configOf(SID)!;
     expect(saved.effort).toBe('high');
     expect(saved.ultracode).toBe(true);
     h.manager['sendInternal'](SID, h.cwd, '重启后', saved, { msgId: crypto.randomUUID(), mode: 'later' });

@@ -17,6 +17,7 @@ import { delegateQuota } from '../../delegate/quota.js';
 import type { RouteDeps } from '../../delegate/routes.js';
 import { createAgyDriver } from '../adapters/agy/driver.js';
 import { createCodexDriver } from '../adapters/codex/driver.js';
+import { testSessionSpec } from '../testing/specFixture.js';
 import type { Json } from '../adapters/codex/common/rpc.js';
 import type { DriverAccount, DriverContext, DriverEvent, DriverProcess, DriverSession, DriverStart, EngineAdapter, EngineSession } from '../contract.js';
 import { fakeAdapter } from '../runtime/fake-adapter.js';
@@ -808,9 +809,7 @@ describe('委派租约复核与父会话/任务身份透传', () => {
       cwd,
       systemPrompt: '',
       resources,
-      kind: 'chat',
-      unattended: false,
-      ephemeral: false,
+      spec: testSessionSpec('codex', 'chat', { sessionId: 'main-chat-codex' }),
     }, () => {});
     cleanups.push(async () => { await codexSession.close(); await codexDriver.dispose?.(); });
 
@@ -826,9 +825,7 @@ describe('委派租约复核与父会话/任务身份透传', () => {
       cwd,
       systemPrompt: '',
       resources,
-      kind: 'chat',
-      unattended: false,
-      ephemeral: false,
+      spec: testSessionSpec('agy', 'chat', { sessionId: 'main-chat-agy' }),
     }, () => {});
     cleanups.push(async () => { await agySession.close(); await agyDriver.dispose?.(); });
 

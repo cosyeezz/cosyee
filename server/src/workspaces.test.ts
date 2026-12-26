@@ -7,6 +7,7 @@ import { StateStore, parseSubagents, sanitizeAccountMaxRuns, sanitizeCollabSetti
 import { DotState } from './state.js';
 import { defaultCollabWorkspace } from './paths.js';
 import { Pins } from './pins.js';
+import { SessionStore } from './session/store.js';
 import { Trash } from './trash.js';
 
 const stores: StateStore[] = [];
@@ -263,11 +264,12 @@ describe('video 设置校验与持久化', () => {
     expect(sanitizeCollabSettings({ workspace: `  ${wsDir}  ` })).toEqual({ workspace: wsDir });
 
     // 内容不变不写盘；title 变化才写盘
+    const sessionStore = new SessionStore({ state: store, enginesFile: path.join(tmp, 'engines-peer.json') });
     const saveSpy = vi.spyOn(store, 'save');
-    expect(store.setSessionPeer(sidOk, { machine: 'mac-mini', sessionId: 'src-1', title: '源会话' })).toBe(false);
+    expect(sessionStore.setPeer(sidOk, { machine: 'mac-mini', sessionId: 'src-1', title: '源会话' })).toBe(false);
     expect(saveSpy).not.toHaveBeenCalled();
 
-    expect(store.setSessionPeer(sidOk, { machine: 'mac-mini', sessionId: 'src-1', title: '新标题' })).toBe(true);
+    expect(sessionStore.setPeer(sidOk, { machine: 'mac-mini', sessionId: 'src-1', title: '新标题' })).toBe(true);
     expect(saveSpy).toHaveBeenCalledTimes(1);
     expect(store.getSessionPeer(sidOk)).toEqual({ machine: 'mac-mini', sessionId: 'src-1', title: '新标题' });
 
@@ -280,13 +282,14 @@ describe('video 设置校验与持久化', () => {
     await store.idle();
 
     const reloaded = openStore(file);
+    const reloadedSessions = new SessionStore({ state: reloaded, enginesFile: path.join(tmp, 'engines-peer.json') });
     expect(reloaded.getSessionPeer(sidOk)).toEqual({ machine: 'mac-mini', sessionId: 'src-1', title: '新标题' });
     expect(reloaded.getCollabSettings()).toEqual({ workspace: wsDir });
 
     // 软删除保留 peer（可恢复），永久删除（purge）时清理 sessionPeers
     const dots = new DotState(reloaded);
     const pins = new Pins(reloaded);
-    const trash = new Trash(reloaded, dots, pins);
+    const trash = new Trash(reloaded, dots, pins, Date.now, undefined, undefined, reloadedSessions);
     trash.softDelete(sidOk, wsDir, '新标题');
     expect(reloaded.getSessionPeer(sidOk)).toEqual({ machine: 'mac-mini', sessionId: 'src-1', title: '新标题' });
     await trash.purge(sidOk, async () => null);
@@ -315,19 +318,21 @@ describe('video 设置校验与持久化', () => {
     expect(store.getSessionCreatedBy(sidEmpty)).toBeUndefined();
     expect(store.state.sessionCreatedBy?.['../bad']).toBeUndefined();
 
+    const sessionStore = new SessionStore({ state: store, enginesFile: path.join(tmp, 'engines-created.json') });
     const saveSpy = vi.spyOn(store, 'save');
-    expect(store.setSessionCreatedBy(sidOk, 'mac-mini')).toBe(false);
+    expect(sessionStore.setCreatedBy(sidOk, 'mac-mini')).toBe(false);
     expect(saveSpy).not.toHaveBeenCalled();
-    expect(store.setSessionCreatedBy(sidOk, 'linux-box')).toBe(true);
+    expect(sessionStore.setCreatedBy(sidOk, 'linux-box')).toBe(true);
     expect(saveSpy).toHaveBeenCalledTimes(1);
     await store.idle();
 
     const reloaded = openStore(file);
+    const reloadedSessions = new SessionStore({ state: reloaded, enginesFile: path.join(tmp, 'engines-created.json') });
     expect(reloaded.getSessionCreatedBy(sidOk)).toBe('linux-box');
 
     const dots = new DotState(reloaded);
     const pins = new Pins(reloaded);
-    const trash = new Trash(reloaded, dots, pins);
+    const trash = new Trash(reloaded, dots, pins, Date.now, undefined, undefined, reloadedSessions);
     trash.softDelete(sidOk, tmp, '跨机新建');
     expect(reloaded.getSessionCreatedBy(sidOk)).toBe('linux-box');
     await trash.purge(sidOk, async () => null);
@@ -538,14 +543,15 @@ describe('StateStore persistence', () => {
     expect(store.boundSessionCount(key.id)).toBe(2);
 
     const pins = new Pins(store);
-    const trash = new Trash(store, new DotState(store), pins);
+    const sessionStore = new SessionStore({ state: store, enginesFile: path.join(store.dir, 'engines-bound-count.json') });
+    const trash = new Trash(store, new DotState(store), pins, Date.now, undefined, undefined, sessionStore);
     try {
       trash.softDelete('first', store.dir, '会话一');
       expect(store.state.accounts.sessions.first).toBe(key.id);
       expect(store.boundSessionCount(key.id)).toBe(1);
       trash.restore('first');
       expect(store.boundSessionCount(key.id)).toBe(2);
-      expect(store.clearSessionState('second')).toBe(true);
+      expect(sessionStore.remove('second')).toBe(true);
       expect(store.boundSessionCount(key.id)).toBe(1);
     } finally {
       pins.dispose();

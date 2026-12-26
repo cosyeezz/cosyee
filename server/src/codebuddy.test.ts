@@ -29,7 +29,7 @@ import { Sessions } from './sessions.js';
 import { DotState } from './state.js';
 import { Trash } from './trash.js';
 import { StateStore, Workspaces } from './workspaces.js';
-import { testDual } from './engine/testing/testDual.js';
+import { testDual, testSessionStore } from './engine/testing/testDual.js';
 
 let tmp: string;
 const cleanups: (() => void)[] = [];
@@ -1271,7 +1271,7 @@ describe('HTTP /api/codebuddy-accounts*', () => {
     const sessions = new Sessions(dots);
     const pins = new Pins(store);
     const trash = new Trash(store, dots, pins);
-    const manager = new Manager({
+    const manager = new Manager({ sessionStore: testSessionStore(),
       dual: testDual(),
       dots,
       sessions,

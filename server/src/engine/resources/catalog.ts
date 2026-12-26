@@ -52,8 +52,8 @@ function legacyEngine(type: string) {
 }
 
 export function defaultCosyeeTools(r: ResourceRequest): CosyeeToolSpec[] {
-  // 普通委派只带外部 MCP。Claude 已有原生 Skill、提问和计划工具，Agy 自带提问。
-  if (r.kind === 'delegate') return [];
+  // 按属性决定是否带宿主自带工具。Claude 已有原生 Skill、提问和计划工具，Agy 自带提问。
+  if (!r.spec.policy.hostTools) return [];
   const engine = legacyEngine(r.type) ?? 'pi';
   const tools = hostBridgeTools(engine, { vaultEnabled: false })
     .filter(id => r.type !== 'claude' || id.startsWith('mcp__'));

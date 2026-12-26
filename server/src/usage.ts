@@ -8,7 +8,8 @@ import { resolveAgy } from './delegate/agy.js';
 // 只下发 limits 里的百分比 / 重置时间 / 模型名，不含账号、花费、使用习惯等其它字段。
 import { execFile, spawn } from 'node:child_process';
 import os from 'node:os';
-import type { AccountRef, AgyQuota, EgressInfo, QuotaInfo, UsageInfo, UsageLimit, UsageSeverity } from '@cosyee/shared';
+import type { AccountRef, AgyQuota, EgressInfo, QuotaInfo, UsageInfo, UsageLimit } from '@cosyee/shared';
+import { classifyAgyWindow, quotaSeverity } from '@cosyee/shared';
 import { isIsolatedDir } from './accounts/isolated.js';
 import { vmEgress } from './engine/contract.js';
 import { activeConfigDir } from './paths.js';
@@ -35,8 +36,6 @@ const time = (v: unknown): number | null => {
   }
   return null;
 };
-const severity = (v: unknown, p: number): UsageSeverity =>
-  v === 'critical' || v === 'warning' || v === 'normal' ? v : p >= 100 ? 'critical' : p >= 80 ? 'warning' : 'normal';
 
 /** get_usage 的 response → UsageInfo；没有额度信息返回 null。 */
 export function parseUsage(r: Json | null | undefined, at = Date.now()): UsageInfo | null {
@@ -52,7 +51,7 @@ export function parseUsage(r: Json | null | undefined, at = Date.now()): UsageIn
     };
     raw.forEach((l, i) => {
       const p = pct(l?.percent);
-      const base = { percent: p, severity: severity(l?.severity, p), resetsAt: time(l?.resets_at) };
+      const base = { percent: p, severity: quotaSeverity(p, l?.severity), resetsAt: time(l?.resets_at) };
       if (l?.kind === 'session') limits.push({ kind: 'session', ...base });
       else if (l?.kind === 'weekly_all') {
         const segs = shares
@@ -72,7 +71,7 @@ export function parseUsage(r: Json | null | undefined, at = Date.now()): UsageIn
       const o = rl[k];
       if (!o || typeof o !== 'object') return;
       const p = pct(o.utilization);
-      limits.push({ kind, percent: p, severity: severity(null, p), resetsAt: time(o.resets_at) });
+      limits.push({ kind, percent: p, severity: quotaSeverity(p), resetsAt: time(o.resets_at) });
     };
     w('five_hour', 'session');
     w('seven_day', 'weekly');
@@ -88,7 +87,7 @@ export function quotaInfoToUsage(quota: QuotaInfo | null | undefined): UsageInfo
     if (typeof w.usedPercent !== 'number' || !Number.isFinite(w.usedPercent)) continue;
     const p = pct(w.usedPercent);
     const resetsAt = typeof w.resetsAt === 'number' && Number.isFinite(w.resetsAt) ? w.resetsAt : null;
-    const base = { percent: p, severity: severity(null, p), resetsAt };
+    const base = { percent: p, severity: quotaSeverity(p), resetsAt };
     if (w.id === 'session' || w.id === 'five_hour') {
       limits.push({ kind: 'session', ...base });
     } else if (w.id === 'weekly_all' || w.id === 'seven_day') {
@@ -110,7 +109,7 @@ export function quotaInfoToAgy(quota: QuotaInfo | null): AgyQuota | null {
     const name = w.id.slice(0, cut);
     const percent = pct(w.usedPercent);
     const group = groups.get(name) ?? { name, buckets: [] };
-    group.buckets.push({ window: w.id.slice(cut + 1), percent, severity: severity(null, percent), resetsAt: w.resetsAt ?? null });
+    group.buckets.push({ window: w.id.slice(cut + 1), percent, severity: quotaSeverity(percent), resetsAt: w.resetsAt ?? null });
     groups.set(name, group);
   }
   return quota && groups.size ? { groups: [...groups.values()], at: quota.asOf } : null;
@@ -286,9 +285,8 @@ export class UsageProvider {
       const percent = utilizationToPercent(raw.utilization);
       if (percent === null) return null;
       const status = raw.status;
-      const sev: UsageSeverity =
-        status === 'rejected' ? 'critical' : status === 'allowed_warning' ? 'warning' : severity(null, percent);
-      return { kind, percent, severity: sev, resetsAt: toEpochMs(raw.resetsAt ?? raw.resets_at) };
+      const reported = status === 'rejected' ? 'critical' : status === 'allowed_warning' ? 'warning' : null;
+      return { kind, percent, severity: quotaSeverity(percent, reported), resetsAt: toEpochMs(raw.resetsAt ?? raw.resets_at) };
     };
 
     const incoming: UsageLimit[] = [];
@@ -423,8 +421,8 @@ export function parseAgyUsage(raw: Json, at = Date.now()): UsageInfo | null {
 
 export function agyQuotaToUsage(quota: AgyQuota): UsageInfo {
   return { at: quota.at, limits: quota.groups.flatMap(group => group.buckets.map(b => ({
-    kind: /week|7d/i.test(b.window) ? 'weekly' as const : 'session' as const,
-    model: group.name, percent: b.percent, resetsAt: b.resetsAt, severity: b.severity,
+    kind: classifyAgyWindow(b.window).kind === 'weekly' ? 'weekly' as const : 'session' as const,
+    model: group.name, percent: b.percent, resetsAt: b.resetsAt, severity: quotaSeverity(b.percent, b.severity),
   }))) };
 }
 
@@ -478,7 +476,7 @@ export function parseCodexUsage(raw: unknown, at = Date.now()): UsageInfo | null
       const percent = window.usedPercent;
       limits.push({ kind: scoped ? 'scoped' : window === group.primary ? 'session' : 'weekly',
         ...(scoped ? { model: group.limitName || group.limitId } : {}),
-        percent, severity: severity(null, percent), resetsAt: window.resetsAt });
+        percent, severity: quotaSeverity(percent), resetsAt: window.resetsAt });
     }
   }
   return limits.length ? { limits, at } : null;

@@ -1,4 +1,4 @@
-import { isLockedTool, type AccountRef, type EngineContent, type EngineQueueItem, type ResourcePolicy, type ToolCategory } from '@cosyee/shared';
+import { isLockedTool, type AccountRef, type DelegateTuningPolicy, type EngineContent, type EngineQueueItem, type ResourcePolicy, type ToolCategory } from '@cosyee/shared';
 import { EngineFault, fault, type EngineSession, type ResourceRequest, type ResourceResolver } from '../contract.js';
 import { blockEditForReadOnly, toolAllowed, type EffectiveToolPolicy } from '../resources/tools.js';
 export { blockEditForReadOnly };
@@ -19,6 +19,24 @@ export function allowed(p: EffectiveToolPolicy, id: string, category: ToolCatego
   return toolAllowed(p, id, category, isLockedTool(id, engineType));
 }
 
+export function normalizeTuning(tuning?: DelegateTuningPolicy): DelegateTuningPolicy | undefined {
+  if (!tuning) return undefined;
+  const deny = tuning.deny?.length ? [...tuning.deny] : undefined;
+  const allow = tuning.allow?.length ? [...tuning.allow] : undefined;
+  if (!deny && !allow) return undefined;
+  return { ...(deny ? { deny } : {}), ...(allow ? { allow } : {}) };
+}
+
+export function tuningEqual(a?: DelegateTuningPolicy, b?: DelegateTuningPolicy): boolean {
+  const na = normalizeTuning(a);
+  const nb = normalizeTuning(b);
+  if (!na && !nb) return true;
+  if (!na || !nb) return false;
+  const eq = (x?: readonly string[], y?: readonly string[]) =>
+    (x?.length ?? 0) === (y?.length ?? 0) && (x ?? []).every((v, i) => v === y?.[i]);
+  return eq(na.deny, nb.deny) && eq(na.allow, nb.allow);
+}
+
 export function mergePolicy(base?: ResourcePolicy, patch?: ResourcePolicy): ResourcePolicy {
   const next: ResourcePolicy = {
     tools: base?.tools || patch?.tools ? { ...base?.tools, ...patch?.tools } : undefined,
@@ -31,29 +49,37 @@ export function mergePolicy(base?: ResourcePolicy, patch?: ResourcePolicy): Reso
     next.readOnly = base.readOnly;
   }
   if (patch && 'tuning' in patch) {
-    if (patch.tuning !== undefined) next.tuning = structuredClone(patch.tuning);
+    const normalized = normalizeTuning(patch.tuning);
+    if (normalized) next.tuning = normalized;
   } else if (base?.tuning !== undefined) {
-    next.tuning = structuredClone(base.tuning);
+    const normalized = normalizeTuning(base.tuning);
+    if (normalized) next.tuning = normalized;
   }
   return next;
 }
 
 export async function resolveResources(resolver: ResourceResolver, request: ResourceRequest) {
-  const result = await resolver.resolve(request);
+  const { spec } = request;
+  const effective: ResourceRequest = {
+    ...request,
+    unattended: !spec.policy.interactive,
+    ephemeral: spec.persistence === 'ephemeral',
+  };
+  const result = await resolver.resolve(effective);
   const r = result.resources;
   let tools: EffectiveToolPolicy = { ...r.tools };
-  if (request.unattended) {
+  if (!spec.policy.interactive) {
     tools = {
       ...tools, unattended: true,
       disableCategories: [...new Set([...(tools.disableCategories ?? []), 'ask', 'plan'])],
     };
   }
-  if (request.ephemeral) tools = { ...tools, only: tools.only ?? [] };
-  const readOnlyBlocked = blockEditForReadOnly(request.policy?.readOnly, request.type, request.kind);
+  if (spec.persistence === 'ephemeral') tools = { ...tools, only: tools.only ?? [] };
+  const readOnlyBlocked = blockEditForReadOnly(request.policy?.readOnly, spec);
   return { ...result, resources: {
     ...r, tools,
-    skills: request.ephemeral && !Object.keys(request.policy?.skills ?? {}).length ? [] : r.skills,
-    mcp: request.ephemeral && !request.policy?.mcp?.add?.length ? [] : r.mcp,
+    skills: spec.persistence === 'ephemeral' && !Object.keys(request.policy?.skills ?? {}).length ? [] : r.skills,
+    mcp: spec.persistence === 'ephemeral' && !request.policy?.mcp?.add?.length ? [] : r.mcp,
     cosyeeTools: r.cosyeeTools.filter((t) => {
       if (readOnlyBlocked && t.category === 'edit') return false;
       // 工具目录以 MCP id 下策略，反向调用使用裸名。两种形式的禁用都应生效。

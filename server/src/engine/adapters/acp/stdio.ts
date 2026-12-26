@@ -51,7 +51,7 @@ export class StdioRelay {
   constructor(private ctx: DriverContext, dir: string, private s: DriverStart, private engine: string,
     private spec: Extract<McpServerSpec, { transport: 'stdio' }>, private current: () => EffectiveToolPolicy) {
     this.pipe = privatePipe(ctx, dir);
-    this.bootPolicy = effectivePolicy(s.resources.tools, s.unattended);
+    this.bootPolicy = effectivePolicy(s.resources.tools, !s.spec.policy.interactive);
   }
 
   async listen(file: string): Promise<McpServerSpec> {

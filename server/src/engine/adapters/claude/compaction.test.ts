@@ -1,6 +1,7 @@
 import { expect, it, onTestFinished, vi } from 'vitest';
 import { tempDir } from '../../../vm/testkit.js';
 import type { DriverEvent } from '../../contract.js';
+import { testDriverStart } from '../../testing/specFixture.js';
 import { createClaudeDriver } from './driver.js';
 import { FakeClaude } from './fake.js';
 
@@ -18,11 +19,11 @@ async function setup(model?: string) {
     await dir.remove();
   });
   const sessionId = crypto.randomUUID();
-  const session = await driver.start({
+  const session = await driver.start(testDriverStart('claude', {
     sessionId, native: { kind: 'claude', id: sessionId }, cwd: dir.path, model, kind: 'chat', ephemeral: false, unattended: false,
     account: { accountId: 'a', home: dir.path, env: {} }, systemPrompt: '',
     resources: { revision: '1', tools: {}, mcp: [], skills: [], cosyeeTools: [] },
-  }, e => events.push(e));
+  }), e => events.push(e));
   const compactions = () => events.filter(e => e.kind === 'compaction');
   const ended = (n: number) => vi.waitFor(() => expect(events.filter(e => e.kind === 'turn.end')).toHaveLength(n), { interval: 5 });
   return { session, cli, events, compactions, ended };

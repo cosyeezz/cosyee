@@ -29,7 +29,7 @@ function codex(write: boolean) {
     { id: 'a1', type: 'agentMessage', text: '旧回答' }] }]);
   const dir = path.join(h.home, 'codex'), file = path.join(dir, `thread-${THREAD}.json`);
   if (write) fs.writeFileSync(file, old);
-  h.engines.set(SID, { engine: 'codex', accountId: 'a', nativeId: THREAD });
+  h.sessionStore.bind(SID, { engine: 'codex', accountId: 'a', nativeId: THREAD });
   return { h, old, file, native: THREAD, dir };
 }
 const engines = { claude, codex };

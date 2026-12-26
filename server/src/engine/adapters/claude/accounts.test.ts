@@ -45,7 +45,7 @@ afterEach(async () => {
 it('主会话和委派分别按原默认规则选，默认账号继承配置，额外账号隔离认证', async () => {
   const sites = new AccountSites(options);
   expect(await sites.defaultAccount()).toBe('extra');
-  expect(await sites.defaultAccount('delegate')).toBe('default');
+  expect(await sites.defaultAccount(true)).toBe('default');
   expect((await sites.site('default', 'host')).env.CLAUDE_CONFIG_DIR).toBeUndefined();
   const site = await sites.site('extra', 'host');
   expect(site.env.CLAUDE_CONFIG_DIR).toBe(dir);
@@ -63,14 +63,14 @@ it('选中的独立账号没登录时只换另一个独立账号，不改用本�
   expect(await sites.defaultAccount()).toBe('iso1');
   isoRow.loggedIn = false;
   expect(await sites.defaultAccount()).toBeNull();
-  expect(await sites.defaultAccount('delegate')).toBeNull();
+  expect(await sites.defaultAccount(true)).toBeNull();
   const iso2 = path.join(isolatedAccountsRoot('claude'), 'iso2');
   await fs.mkdir(iso2);
   const { listAsync, dirFor } = options.accounts;
   options.accounts.listAsync = async () => ({ list: [...(await listAsync()).list, { ...isoRow, id: 'iso2', loggedIn: true }] });
   options.accounts.dirFor = id => id === 'iso2' ? iso2 : dirFor(id);
   expect(await sites.defaultAccount()).toBe('iso2');
-  expect(await sites.defaultAccount('delegate')).toBe('iso2');
+  expect(await sites.defaultAccount(true)).toBe('iso2');
 });
 
 it('S2 只绑定整个独立账号目录，项目历史落在共享根，不产生凭据副本', async () => {

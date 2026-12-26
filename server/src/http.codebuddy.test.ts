@@ -17,7 +17,7 @@ import { DotState } from './state.js';
 import { Trash } from './trash.js';
 import { StateStore, Workspaces } from './workspaces.js';
 import { TestStores } from '../test-setup/state-stores.js';
-import { testDual } from './engine/testing/testDual.js';
+import { testDual, testSessionStore } from './engine/testing/testDual.js';
 
 const MAIN_KEY = 'main-key-for-a';
 const stores = new TestStores();
@@ -50,7 +50,7 @@ async function start(opts: Opts = {}) {
   const sessions = new Sessions(dots);
   const pins = new Pins(store);
   const trash = new Trash(store, dots, pins);
-  const manager = new Manager({ dual: testDual(), dots, sessions, pins, subagents: { get: () => store.state.subagents, set: () => {} } });
+  const manager = new Manager({ sessionStore: testSessionStore(), dual: testDual(), dots, sessions, pins, subagents: { get: () => store.state.subagents, set: () => {} } });
   const keys = new GatewayKeyStore(() => path.join(tmp, 'gw'));
   const gateway = new CodeBuddyGateway({
     listAccounts: () => [{ id: 'a', dir: 'da' }],

@@ -1,5 +1,6 @@
 // Agy 宿主侧压缩：自定义 Agent 会话不支持 agy 原生 /compact，由宿主生成摘要并接续到新的受控会话。
 import { fault, type DriverAccount, type DriverContext, type DriverStart } from '../../contract.js';
+import { buildSessionSpec } from '../../spec.js';
 import type { Cli, Json, Rpc } from '../codex/common/rpc.js';
 import { agySummaryAgent, ensureAgentFile } from './agents.js';
 import {
@@ -20,11 +21,8 @@ export function summaryPrompt(focus?: string, transcript?: string, previous?: st
 }
 
 function minimalSpec(spec: DriverStart, overrides: Partial<DriverStart> = {}): DriverStart {
-  return {
+  const next: DriverStart = {
     ...spec,
-    kind: 'oneshot',
-    unattended: true,
-    ephemeral: true,
     systemPrompt: '',
     native: undefined,
     resources: {
@@ -36,6 +34,16 @@ function minimalSpec(spec: DriverStart, overrides: Partial<DriverStart> = {}): D
     },
     ...overrides,
   };
+  next.spec = buildSessionSpec({
+    engine: 'agy',
+    mode: 'oneshot',
+    sessionId: next.sessionId,
+    cwd: next.cwd,
+    account: spec.spec.account,
+    unattended: true,
+    ephemeral: true,
+  });
+  return next;
 }
 
 function fallbackGuard(rpc: Rpc) {

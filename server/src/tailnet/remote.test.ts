@@ -29,7 +29,7 @@ import {
   type RemoteSystem,
   type RunOutput,
 } from './remote.js';
-import { testDual } from '../engine/testing/testDual.js';
+import { testDual, testSessionStore } from '../engine/testing/testDual.js';
 
 function node(p: Partial<TailnetNode> & { id: string; os: string }): TailnetNode {
   return {
@@ -681,7 +681,7 @@ describe('HTTP 路由', () => {
     let port = 0;
     const handler = createHandler({
       port: () => port, version: 'test', webDist: null, workspaces: new Workspaces(store), sessions,
-      manager: new Manager({ dual: testDual(), dots, sessions, pins }), account: { get: async () => null }, usage: { get: async () => null },
+      manager: new Manager({ sessionStore: testSessionStore(), dual: testDual(), dots, sessions, pins }), account: { get: async () => null }, usage: { get: async () => null },
       pricing: { table: () => ({ fetchedAt: 0, source: 'builtin', models: [] }) }, store, previews: new Previews(), pins,
       trash: new Trash(store, dots, pins), remoteDesktop: make(sys, [target]),
     });

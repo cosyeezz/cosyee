@@ -41,7 +41,8 @@ export function planApprovalFixture(engine: 'codex' | 'pi' | 'agy') {
               async plan(on) { switches.push(on); planning = on; report(); },
               async prompt(turn) {
                 // 在驱动上报 settings 之前取样，防止回写配置掩盖未切换就发消息的回归。
-                turns.push({ planning, saved: host.manager['configs']!.get(SID)?.permissionMode,
+                const savedCfg = host.sessionStore.configOf(SID);
+                turns.push({ planning, saved: savedCfg ? (savedCfg.permissionMode ?? 'auto') : undefined,
                   running: host.manager['runners'].get(SID)?.config.permissionMode,
                   text: turn.messages.flatMap(m => m.content.map(c => c.type === 'text' ? c.text : '')).join('') });
                 report();
@@ -63,7 +64,7 @@ export function planApprovalFixture(engine: 'codex' | 'pi' | 'agy') {
   return { ...f, starts, turns, switches, script: fake.script,
     boot(from?: string) {
       const h = host = f.boot(from);
-      if (!from) h.engines.set(SID, { engine, accountId: 'a' });
+      if (!from) h.sessionStore.bind(SID, { engine, accountId: 'a' });
       return h;
     },
     async dispose() { try { await f.dispose(); } finally { vi.restoreAllMocks(); } },

@@ -9,6 +9,7 @@ import type { BridgeClient } from '../consumers/bridge.js';
 import { assistantText } from '../consumers/turn.js';
 import { databaseFile, deliveryFixture, delta, percentiles, workload } from './deliveryPerformanceFixture.js';
 import { fakeAdapter } from './fake-adapter.js';
+import { testSessionSpec } from '../testing/specFixture.js';
 import { Store, type RecordData } from './store.js';
 
 type Emit = (event: DriverEvent) => void;
@@ -80,8 +81,9 @@ async function latencyArm(direct: boolean, restart: boolean) {
   const { resources, systemPrompt } = await f.registry.resources.resolve(engine.request(session.record));
   let live: DriverSession | undefined;
   function launch() {
-    return driver.start({ sessionId: session.sessionId, account, resources, systemPrompt, kind: 'chat', model: 'one',
-      cwd: f.cwd, ephemeral: false, unattended: false, native: live?.native ?? undefined }, (event) => {
+    return driver.start({ sessionId: session.sessionId, account, resources, systemPrompt, model: 'one',
+      cwd: f.cwd, spec: testSessionSpec('claude', 'chat', { sessionId: session.sessionId }),
+      native: live?.native ?? undefined }, (event) => {
       if (event.kind === 'message') probe.receive(event.data);
     });
   }

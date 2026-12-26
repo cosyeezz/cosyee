@@ -326,10 +326,21 @@ export class RuntimeRegistry implements EngineRegistry, EngineSessionLookup {
           ref.machine === this.machine && ref.type === e.type && ref.accountId === accountId);
         const missing = accountReady({ type: e.type, accountId }, bound);
         if (missing) throw missing;
-        // 与新开会话一致：不是聊天的会话没有人答复。
-        const unattended = (o.kind ?? 'chat') !== 'chat';
-        return this.localSession(id) ?? this.add(e, { ...o, sessionId: id, account, model: model ?? '', unattended },
-          { native, createdAt: createdAt ?? Date.now() });
+        // 与新开会话一致：由会话属性决定是否无人值守与临时，透传已保存的 ephemeral、unattended、resources。
+        const spec = e.specFor({
+          ...o,
+          sessionId: id,
+          account,
+          model: model ?? '',
+          ephemeral: o.ephemeral,
+          unattended: o.unattended,
+          resources: o.resources,
+        });
+        return this.localSession(id) ?? this.add(e, {
+          ...o, sessionId: id, account, model: model ?? '',
+          unattended: !spec.policy.interactive,
+          ephemeral: spec.persistence === 'ephemeral',
+        }, { native, createdAt: createdAt ?? Date.now() });
       }
     }
     throw fault('SESSION_NOT_FOUND', '会话不存在');

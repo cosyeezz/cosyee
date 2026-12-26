@@ -5,7 +5,7 @@ import { afterEach, expect, it, vi } from 'vitest';
 import { Manager } from './manager.js';
 import type { RunnerInit } from './runnerTypes.js';
 import { CapabilityService } from '../capabilities/service.js';
-import { SessionEngines } from '../engine/sessionEngines.js';
+import { SessionStore } from '../session/store.js';
 import type { V2MainEngine } from '../engine/host/mainEngine.js';
 import { Sessions } from '../sessions.js';
 import { DotState } from '../state.js';
@@ -21,18 +21,18 @@ afterEach(() => vi.unstubAllEnvs());
 function fixture(hasGeneration = true) {
   const dir = mkdtempSync(join(tmpdir(), 'cosyee-pi-scope-'));
   vi.stubEnv('COSYEE_HOME', dir);
-  const engines = new SessionEngines(join(dir, 'bindings.json'));
   const state = new StateStore(join(dir, 'state.json'));
+  const sessionStore = new SessionStore({ state, enginesFile: join(dir, 'bindings.json') });
   const dots = new DotState(state);
   const account = { id: 'a', dir };
   const live = { ...account, generation: 1, enabled: true };
   const capabilities = new CapabilityService({ state: dir, generation: hasGeneration ? () => live.generation : undefined });
   const manager = new Manager({
     dual: testDual(),
-    capabilities, engines, dots, sessions: new Sessions(dots), queues: new QueueStore(dir),
+    capabilities, sessionStore, dots, sessions: new Sessions(dots), queues: new QueueStore(dir),
     stops: new StopStore(state), engineAccount: () => live, engineLoggedIn: () => live.enabled, deferRecover: true, retryPollMs: 0,
   });
-  engines.set(id, { engine: 'pi', accountId: account.id });
+  sessionStore.bind(id, { engine: 'pi', accountId: account.id });
   const build = (fail = false) => {
     const runner = { sessionId: id, engine: 'pi', accountId: account.id, cwd: dir, alive: true, config };
     let seen!: RunnerInit;
@@ -46,7 +46,7 @@ function fixture(hasGeneration = true) {
     manager['runners'].set(id, result);
     return { runner, seen, exit };
   };
-  return { build, engines, live, capabilities, manager, dir, account };
+  return { build, sessionStore, live, capabilities, manager, dir, account };
 }
 
 it('keeps the replacement bound when the previous Pi process exits', () => {
@@ -65,14 +65,14 @@ it('keeps the replacement bound when the previous Pi process exits', () => {
 
 it.each(['project', 'generation', 'account', 'directory', 'engine', 'exited'])(
   'refuses stale Pi capabilities after changing %s', reason => {
-    const { build, engines, live } = fixture();
+    const { build, sessionStore, live } = fixture();
     const { runner, seen } = build();
     seen.capabilities!.assertCurrent();
     if (reason === 'project') runner.cwd += '-other';
     if (reason === 'generation') live.generation++;
-    if (reason === 'account') engines.set(id, { engine: 'pi', accountId: 'b' });
+    if (reason === 'account') sessionStore.bind(id, { engine: 'pi', accountId: 'b' });
     if (reason === 'directory') live.dir += '-other';
-    if (reason === 'engine') engines.set(id, { engine: 'codex', accountId: 'a' });
+    if (reason === 'engine') sessionStore.bind(id, { engine: 'codex', accountId: 'a' });
     if (reason === 'exited') runner.alive = false;
     expect(() => seen.capabilities!.assertCurrent()).toThrow();
   });
@@ -105,7 +105,7 @@ it('allows only the newly bound target in the switching stage', () => {
 });
 
 it('passes a session bound to the current engine through the actual Manager runner builder', () => {
-  const { manager, engines, account, dir } = fixture();
+  const { manager, sessionStore, account, dir } = fixture();
   let seen: RunnerInit | undefined;
   const create = (init: RunnerInit) => {
     seen = init;
@@ -114,7 +114,7 @@ it('passes a session bound to the current engine through the actual Manager runn
   const runner = manager['buildRunner'](id, dir, true, config, false, create, account);
   manager['runners'].set(id, runner);
   seen!.capabilities!.assertCurrent();
-  engines.set(id, { engine: 'codex', accountId: 'a' });
+  sessionStore.bind(id, { engine: 'codex', accountId: 'a' });
   const previous = seen!.capabilities!;
   expect(previous.binding.engine).toBe('pi');
   expect(() => previous.assertCurrent()).toThrow();

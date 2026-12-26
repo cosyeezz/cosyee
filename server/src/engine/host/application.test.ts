@@ -10,7 +10,7 @@ import { StopStore } from '../../stops.js';
 import { Trash } from '../../trash.js';
 import { StateStore } from '../../workspaces.js';
 import { fault } from '../contract.js';
-import { SessionEngines } from '../sessionEngines.js';
+import { SessionStore } from '../../session/store.js';
 import { Store } from '../runtime/store.js';
 import { ApplicationQueue } from './applicationQueue.js';
 import { DualApplication } from './application.js';
@@ -23,8 +23,15 @@ function fixture(withConfig = false) {
   const dir = mkdtempSync(join(tmpdir(), 'cosyee-host-'));
   vi.stubEnv('COSYEE_HOME', dir);
   vi.stubEnv('CLAUDE_CONFIG_DIR', join(dir, 'claude'));
-  const engines = new SessionEngines(join(dir, 'bindings.json'));
   const store = new StateStore(join(dir, 'state.json'));
+  const sessionStore = new SessionStore({ state: store, enginesFile: join(dir, 'bindings.json') });
+  if (withConfig) sessionStore.setConfig(id, { ...config });
+  const engines = {
+    get: (s: string) => sessionStore.binding(s),
+    set: (s: string, b: { engine: any; accountId?: string; nativeId?: string }) => sessionStore.bind(s, b),
+    has: (s: string) => sessionStore.hasEngineBinding(s),
+    delete: (s: string) => sessionStore.unbind(s, 'engine'),
+  };
   const dots = new DotState(store);
   const stops = new StopStore(store);
   const queueStore = new QueueStore(dir);
@@ -32,12 +39,11 @@ function fixture(withConfig = false) {
   const database = join(dir, 'saved.sqlite');
   const dual = new DualApplication(options, undefined, database);
   const manager = new Manager({
-    dual, engines, dots, stops, queues: queueStore, sessions: new Sessions(dots),
-    ...(withConfig ? { configs: { get: () => config, set: vi.fn() } } : {}),
+    dual, sessionStore, dots, stops, queues: queueStore, sessions: new Sessions(dots),
     engineAccount: (_, account = 'dev') => ({ id: account, dir }),
     deferRecover: true, retryPollMs: 0,
   });
-  return { manager, dir, dual, database, engines, options, stops, queueStore, dots, state: store };
+  return { manager, dir, dual, database, engines, sessionStore, options, stops, queueStore, dots, state: store };
 }
 afterEach(() => { vi.restoreAllMocks(); vi.unstubAllEnvs(); vi.useRealTimers(); });
 
@@ -87,14 +93,14 @@ it('hands restart messages to the runtime during an active compact, and refuses 
 
 it('recovers only an idle restart queue on boot and cancels a forgotten session before its timer fires', async () => {
   vi.useFakeTimers();
-  const { manager, dir, dual, queueStore } = fixture(true);
+  const { manager, dir, dual, queueStore, sessionStore } = fixture(true);
   const store = new Store(join(dir, 'engine.sqlite'));
   vi.spyOn(dual, 'queue', 'get').mockReturnValue(new ApplicationQueue(store));
   const resume = vi.spyOn(manager, 'resumeSession').mockResolvedValue(undefined);
   const ids = [id, ...['3', '4', '5', '6'].map(c => c + id.slice(1))];
   const msg = { id: 'held', text: 'text', createdAt: 42, mode: 'later', state: 'held', heldReason: 'restart' } as const;
   try {
-    for (const sid of ids) queueStore.upsert(sid, msg);
+    for (const sid of ids) { queueStore.upsert(sid, msg); sessionStore.setConfig(sid, { ...config }); }
     const reserved = ids[2]!;
     const item = { messageId: msg.id, content: [{ type: 'text' as const, text: msg.text }], mode: 'queue' as const, at: 42 };
     store.enqueue(reserved, item);
@@ -186,7 +192,7 @@ it('does not resume a runtime queue while handing off or move an outstanding rec
 });
 
 it('preserves the Claude source model and mode on a local history fork before the first context request', async () => {
-  const { manager, dual, dir, options } = fixture(true);
+  const { manager, dual, dir, options, sessionStore } = fixture(true);
   const branch = '01900000-0000-7000-8000-000000000001';
   const selected = { model: 'haiku', effort: 'low', permissionMode: 'plan' };
   const runner = { sessionId: id, engine: 'claude', accountId: 'dev', alive: true, config: selected, cwd: dir, whenClosed: vi.fn() };
@@ -194,7 +200,7 @@ it('preserves the Claude source model and mode on a local history fork before th
   try {
     manager['runners'].set(id, runner as never);
     await manager.fork(id, dir);
-    expect(manager['configs']!.set).toHaveBeenCalledWith(branch, selected);
+    expect(sessionStore.configOf(branch)).toEqual(selected);
     expect(options).not.toHaveBeenCalled();
   } finally {
     manager['runners'].delete(id);
@@ -284,10 +290,11 @@ it('protects a pending receipt from ghost cleanup even without a transcript or l
 
 it.each(['idle', 'replaced', 'running', 'queued', 'other-work'] as const)(
   'releases only its own unused temporary source after native fork fails: %s', async mode => {
-    const { manager, dir, dual, engines } = fixture(true);
+    const { manager, dir, dual, engines, sessionStore } = fixture(true);
     const store = new Store(join(dir, 'engine.sqlite'));
     vi.spyOn(dual, 'queue', 'get').mockReturnValue(new ApplicationQueue(store));
     engines.set(id, { engine: 'codex', accountId: 'dev', nativeId: 'test-source' });
+    sessionStore.setConfig(id, { engine: 'codex', ...config });
     vi.spyOn(manager['sessions'], 'locate').mockResolvedValue({ dir } as never);
     const exit = vi.spyOn(manager, 'awaitRunnerExit').mockResolvedValue(undefined);
     const source = {

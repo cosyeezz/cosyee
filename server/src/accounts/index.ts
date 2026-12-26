@@ -113,6 +113,10 @@ export interface VmLogin {
 
 export interface AccountsDeps {
   store: StateStore;
+  /** 只读查询会话绑定的 Claude 账号（由 SessionStore 注入） */
+  boundAccount?: (sessionId: string) => string | null;
+  /** 只读查询已被会话占用的 Claude 账号 ID 集合（由 SessionStore 注入） */
+  boundClaudeAccountIds?: () => ReadonlySet<string>;
   /** 不能从本机替这个账号联网的原因；没给就不限制 */
   hostBlocked?: (accountId: string) => string | undefined;
   /** 正在执行的会话数；传 account 时只数该账号的 */
@@ -668,8 +672,12 @@ export class Accounts {
     return this.isolated ? isolatedAccountsRoot('claude') : accountsRoot();
   }
 
+  private boundClaudeIds(): ReadonlySet<string> {
+    return this.deps.boundClaudeAccountIds?.() ?? new Set(Object.values(this.s.sessions));
+  }
+
   private newAccountId(root: string = this.accountRoot()): string {
-    const history = new Set(Object.values(this.s.sessions));
+    const history = this.boundClaudeIds();
     for (let attempt = 0; attempt < 32; attempt++) {
       const id = newId();
       const dir = path.join(root, id);
@@ -970,9 +978,14 @@ export class Accounts {
     return { id, dir };
   }
 
+  /** 检查指定 Claude 账号当前是否可绑定（供 SessionStore 注入校验） */
+  isAccountAvailable(id: string): boolean {
+    return Boolean(this.availableTarget(id));
+  }
+
   /** 仅未绑定的会话跟随 active；失效绑定必须由用户显式重选。 */
   resolve(sessionId: string): { id: string; dir: string | null } {
-    const bound = this.s.sessions[sessionId];
+    const bound = this.boundAccount(sessionId);
     const id = bound || this.activeId();
     const target = this.availableTarget(id);
     if (!target) throw new HttpError(409, '会话账号不可用，请重新选择账号');
@@ -999,12 +1012,12 @@ export class Accounts {
 
   /** 保留历史绑定，调用方可用 sessionAccountState 判断是否需要重选。 */
   boundAccount(sessionId: string): string | null {
-    return this.s.sessions[sessionId] ?? null;
+    return this.deps.boundAccount ? this.deps.boundAccount(sessionId) : (this.s.sessions[sessionId] ?? null);
   }
 
   /** 会话摘要展示用：会话有绑定且绑定的账号已不存在（含被隐藏的 default）时 missing=true 且保留原绑定 id */
   sessionAccountState(sessionId: string): { id: string; missing: boolean } {
-    const bound = this.s.sessions[sessionId];
+    const bound = this.boundAccount(sessionId);
     if (!bound) return { id: this.activeId(), missing: false };
     const row = this.record(bound);
     if (!row || row.hiddenIdentity || row.disabled || this.isLoggingIn(bound)) return { id: bound, missing: true };
@@ -1012,21 +1025,6 @@ export class Accounts {
     const dir = bound === DEFAULT_ID ? null : row.dir;
     return { id: bound, missing: (!dir && bound !== DEFAULT_ID) || !this.fileUsable(bound, dir)
       || (!!row.api?.codebuddyAccountId && !this.codeBuddySource(row.api.codebuddyAccountId)) };
-  }
-
-  /** 显式改绑先校验目标，包括重复选择原绑定的情况。 */
-  bind(sessionId: string, accountId: string): void {
-    if (!this.availableTarget(accountId)) throw new HttpError(409, '会话账号不可用，请重新选择账号');
-    if (this.s.sessions[sessionId] === accountId) return;
-    this.s.sessions[sessionId] = accountId;
-    this.deps.store.save();
-  }
-
-  /** 去掉会话绑定（草稿清掉账号选择时用）：之后会话跟随新会话默认账号 */
-  unbind(sessionId: string): void {
-    if (!(sessionId in this.s.sessions)) return;
-    delete this.s.sessions[sessionId];
-    this.deps.store.save();
   }
 
   private names: { at: number; map: Map<string, string> } | null = null;
@@ -1689,7 +1687,7 @@ export class Accounts {
     }
     const inDefaultRoot = pathKey(dir) === pathKey(path.join(accountsRoot(), id));
     const inIsolatedRoot = isIsolatedDir(dir, cfg.kiro && isVmKiro(cfg.kiro) ? 'kirocli' : 'claude') && pathKey(path.basename(dir)) === pathKey(id);
-    if (!ACCOUNT_ID_RE.test(id) || Object.values(this.s.sessions).includes(id)
+    if (!ACCOUNT_ID_RE.test(id) || this.boundClaudeIds().has(id)
       || (!inDefaultRoot && !inIsolatedRoot) || this.db.hasReservedDir(dir)
       || this.db.hasReservedId(claudeKey(id))) throw new HttpError(409, '账号目录或标识已占用');
     const api = projectApi({ ...cfg, models });
@@ -2341,7 +2339,7 @@ export class Accounts {
         if (!row || row.disabled || row.hiddenIdentity || row.generation !== job.generation
           || this.deps.running(id) || this.deps.processes?.(id)) return fail('账号状态已变化');
       } else if (this.db.hasReservedId(claudeKey(id)) || this.db.hasReservedDir(job.dir)
-        || Object.values(this.s.sessions).includes(id) || this.deps.running(id) || this.deps.processes?.(id)
+        || this.boundClaudeIds().has(id) || this.deps.running(id) || this.deps.processes?.(id)
         || !fs.lstatSync(job.dir, { throwIfNoEntry: false })?.isDirectory()) {
         return fail('账号目录或标识已占用');
       }
@@ -2411,7 +2409,7 @@ export class Accounts {
     try {
       const id = path.basename(dir);
       if (!ACCOUNT_ID_RE.test(id) || this.db.hasReservedId(claudeKey(id)) || this.db.hasReservedDir(dir)
-        || Object.values(this.s.sessions).includes(id) || this.isLoggingIn(id) || this.deps.running(id)
+        || this.boundClaudeIds().has(id) || this.isLoggingIn(id) || this.deps.running(id)
         || this.deps.processes?.(id)) return;
       this.removeDir(dir);
     } catch { /* 留着也无害 */ }

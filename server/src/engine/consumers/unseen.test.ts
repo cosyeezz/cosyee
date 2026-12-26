@@ -46,7 +46,7 @@ it('陌生引擎端到端：主会话、自动化与一问一答均不修改消�
   const mainInfo = await (await registry.session('unseen-main')).info();
   expect(mainInfo).toMatchObject({ kind: 'chat', account: { type: seen.type, accountId: 'one' } });
   const mainStart = seen.starts.find((s) => s.sessionId === 'unseen-main')!;
-  expect(mainStart).toMatchObject({ kind: 'chat', unattended: false, ephemeral: false });
+  expect(mainStart).toMatchObject({ spec: { persistence: 'durable', policy: { interactive: true }, origin: { source: 'user' } } });
 
   // 自动化：新建任务会话并返回摘要
   const automated: [string, string | undefined][] = [];
@@ -59,7 +59,7 @@ it('陌生引擎端到端：主会话、自动化与一问一答均不修改消�
   expect(auto).toMatchObject({ status: 'ok', output: expect.stringContaining('回声:日报'), accountId: 'one' });
   expect(automated).toHaveLength(1);
   const automationStart = seen.starts.find((s) => s.sessionId === auto.sessionId)!;
-  expect(automationStart).toMatchObject({ kind: 'automation', unattended: true, ephemeral: false });
+  expect(automationStart).toMatchObject({ spec: { persistence: 'durable', policy: { interactive: false }, origin: { source: 'host' } } });
 
   // 一问一答：临时会话、增量去重、结束后删除
   const deltas: string[] = [];
@@ -71,6 +71,6 @@ it('陌生引擎端到端：主会话、自动化与一问一答均不修改消�
   expect(one.text).toBe('你好');
   expect(deltas).toEqual(['你', '好']);
   const oneStart = seen.starts.find((s) => s.sessionId === one.info.sessionId)!;
-  expect(oneStart).toMatchObject({ kind: 'oneshot', unattended: true, ephemeral: true });
+  expect(oneStart).toMatchObject({ spec: { persistence: 'ephemeral', policy: { interactive: false }, launch: { textOnly: true } } });
   await expect(registry.session(one.info.sessionId)).rejects.toMatchObject({ code: 'SESSION_NOT_FOUND' });
 });

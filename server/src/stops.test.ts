@@ -1,3 +1,4 @@
+import { testSessionStore } from './engine/testing/testDual.js';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -387,7 +388,7 @@ describe('Manager 错误停止与自动重试', () => {
     const dots = new DotState(store);
     const stops = new StopStore(store, { now: opts.now });
     const sessions = { findCwd: async (id: string) => (id === SID ? dir : null) } as any;
-    const m = new Manager({
+    const m = new Manager({ sessionStore: testSessionStore(),
       dual: fakeMainHost().dual,
       dots,
       sessions,
@@ -642,7 +643,7 @@ describe('Manager 错误停止与自动重试', () => {
     const dots1 = new DotState(store1);
     const stops1 = new StopStore(store1);
     const sessions = { findCwd: async () => null } as any;
-    const m1 = new Manager({ dual: fakeMainHost().dual, dots: dots1, sessions, stops: stops1, retryPollMs: 60_000 });
+    const m1 = new Manager({ sessionStore: testSessionStore(), dual: fakeMainHost().dual, dots: dots1, sessions, stops: stops1, retryPollMs: 60_000 });
     const runner1 = (m1 as any).createRunner(SID, dir, false, cfg, true);
     (m1 as any).runners.set(SID, runner1);
 
@@ -659,7 +660,7 @@ describe('Manager 错误停止与自动重试', () => {
     const store2 = stores.track(new StateStore(file));
     const dots2 = new DotState(store2);
     const stops2 = new StopStore(store2, { now: () => T_BOOT });
-    const m2 = new Manager({ dual: fakeMainHost().dual, dots: dots2, sessions, stops: stops2, retryPollMs: 60_000, now: () => T_BOOT });
+    const m2 = new Manager({ sessionStore: testSessionStore(), dual: fakeMainHost().dual, dots: dots2, sessions, stops: stops2, retryPollMs: 60_000, now: () => T_BOOT });
 
     expect(stops2.get(SID)).toEqual({
       kind: 'interrupted',
@@ -690,7 +691,7 @@ describe('Manager 错误停止与自动重试', () => {
     const store2 = stores.track(new StateStore(file));
     const dots2 = new DotState(store2);
     const stops2 = new StopStore(store2, { now: () => T_BOOT });
-    const m2 = new Manager({ dual: fakeMainHost().dual, dots: dots2, sessions: { findCwd: async () => null } as any, stops: stops2, retryPollMs: 60_000, now: () => T_BOOT });
+    const m2 = new Manager({ sessionStore: testSessionStore(), dual: fakeMainHost().dual, dots: dots2, sessions: { findCwd: async () => null } as any, stops: stops2, retryPollMs: 60_000, now: () => T_BOOT });
 
     expect(stops2.get(SID)).toEqual({
       kind: 'transient',
@@ -714,7 +715,7 @@ describe('Manager 错误停止与自动重试', () => {
     const dots1 = new DotState(store1);
     const stops1 = new StopStore(store1);
     const sessions = { findCwd: async () => null } as any;
-    const m1 = new Manager({ dual: fakeMainHost().dual, dots: dots1, sessions, stops: stops1, retryPollMs: 60_000 });
+    const m1 = new Manager({ sessionStore: testSessionStore(), dual: fakeMainHost().dual, dots: dots1, sessions, stops: stops1, retryPollMs: 60_000 });
     const runner1 = (m1 as any).createRunner(SID, dir, false, cfg, true);
     (m1 as any).runners.set(SID, runner1);
 
@@ -729,7 +730,7 @@ describe('Manager 错误停止与自动重试', () => {
     const store2 = stores.track(new StateStore(file));
     const dots2 = new DotState(store2);
     const stops2 = new StopStore(store2);
-    const m2 = new Manager({ dual: fakeMainHost().dual, dots: dots2, sessions, stops: stops2, retryPollMs: 60_000 });
+    const m2 = new Manager({ sessionStore: testSessionStore(), dual: fakeMainHost().dual, dots: dots2, sessions, stops: stops2, retryPollMs: 60_000 });
 
     expect(stops2.get(SID)).toBeNull();
     expect(dots2.dot(SID)).toBeNull();
@@ -741,7 +742,7 @@ describe('Manager 错误停止与自动重试', () => {
     const store = stores.track(new StateStore(file));
     const dots = new DotState(store);
     const stops = new StopStore(store);
-    const m = new Manager({ dual: fakeMainHost().dual, dots, sessions: { findCwd: async () => null } as any, stops, retryPollMs: 60_000 });
+    const m = new Manager({ sessionStore: testSessionStore(), dual: fakeMainHost().dual, dots, sessions: { findCwd: async () => null } as any, stops, retryPollMs: 60_000 });
     const anyM = m as any;
     const oldRunner = anyM.createRunner(SID, dir, false, cfg, true);
     const newRunner = anyM.createRunner(SID, dir, false, cfg, true);
@@ -772,7 +773,7 @@ describe('Manager 错误停止与自动重试', () => {
     const dots = new DotState(store);
     const stops = new StopStore(store, { now: () => now });
     const sessions = { findCwd: async () => null } as any;
-    const m = new Manager({ dual: fakeMainHost().dual, dots, sessions, stops, retryPollMs: 60_000, now: () => now });
+    const m = new Manager({ sessionStore: testSessionStore(), dual: fakeMainHost().dual, dots, sessions, stops, retryPollMs: 60_000, now: () => now });
     const anyM = m as any;
 
     const clientMsgs: ServerMsg[] = [];

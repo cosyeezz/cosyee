@@ -92,11 +92,6 @@ interface Owner {
   retry?: boolean;
 }
 
-const automationLayer: Record<LedgerBackend, 'main' | 'delegate'> = {
-  claude: 'main', codex: 'delegate', agy: 'delegate', pi: 'delegate',
-  dsh: 'delegate', codebuddy: 'delegate', kirocli: 'delegate',
-};
-
 function validId(value: unknown): value is string {
   return typeof value === 'string' && value.length <= 1024 && !!value.trim() && !value.includes('\0');
 }
@@ -203,11 +198,10 @@ export function createUsageLedger(options: UsageLedgerOptions) {
   }
 
   function usage(event: Extract<EngineEvent, { kind: 'usage' }>, cursor: Cursor,
-      backend: LedgerBackend, automation: boolean) {
+      backend: LedgerBackend, layer: 'main' | 'delegate') {
     const u = event.data;
     if (!validId(u.requestId)) return issue(event, 'invalid-usage');
     if (u.model === '<synthetic>') return;
-    const layer = automation ? automationLayer[backend] : 'main';
     const pointId = layer === 'delegate' ? resolveDelegateRequestId(backend, u.requestId, event.sessionId) : u.requestId;
     const key = backend + ':' + pointId;
     // 重入保护与可淘汰的热缓存分开，持有到同步投递完成为止。
@@ -390,8 +384,10 @@ export function createUsageLedger(options: UsageLedgerOptions) {
       if (!session || session.registry !== registry || sessionId !== event.sessionId || event.v !== 1
           || session.stream.epoch !== event.epoch || !Number.isSafeInteger(event.seq)
           || event.seq < 1 || event.seq > session.stream.seq) return issue(event, 'invalid-session');
-      const { kind, ephemeral, account } = session.record;
-      if (ephemeral || (kind !== 'chat' && kind !== 'automation') || options.skip?.({ type: account.type, kind })) return;
+      const { kind, account } = session.record;
+      const spec = session.spec;
+      if (spec.persistence === 'ephemeral' || spec.origin.accounting === 'skip') return;
+      if ((kind === 'chat' || kind === 'automation') && options.skip?.({ type: account.type, kind })) return;
       let cursor = cursors.get(session);
       if (!cursor) cursors.set(session, cursor = { seq: 0, closed: 0 });
       if (event.seq <= cursor.seq) return;
@@ -425,7 +421,7 @@ export function createUsageLedger(options: UsageLedgerOptions) {
         else if (!event.turnId) cursor.compact ??= capture(session, event);
       } else {
         if (failed) return issue(event, 'index-error');
-        try { usage(event, cursor, account.type, kind === 'automation'); }
+        try { usage(event, cursor, account.type, spec.origin.accounting); }
         catch {
           // 索引与 record 同库同事务时，失败必已整体撤销，后面的请求照常处理。
           if (options.atomic) {

@@ -472,7 +472,7 @@ describe('AccountMenu 弹层', () => {
     expect(bar5h.querySelector('.cz-qb-bar__fill')).not.toBeNull();
     expect(qbLines[1].querySelector('.cz-qb-line__win')?.textContent).toBe('7d');
     expect(qbLines[1].querySelector('.cz-qb-pct.is-line')?.textContent).toBe('9%');
-    expect(qbLines[1].querySelector('.cz-qb-pct.is-line')?.getAttribute('data-tone')).toBe('warn');
+    expect(qbLines[1].querySelector('.cz-qb-pct.is-line')?.getAttribute('data-tone')).toBe('danger');
     expect(qbLines[1].querySelector('.cz-qb-reset')?.textContent).toBe('');
     const bar7d = barOf(qbLines[1])!;
     expect(bar7d.getAttribute('aria-label')).toBe('cosyeey 7d剩余');
@@ -632,7 +632,7 @@ describe('管理账号面板', () => {
     expect(lines.map((l) => l.querySelector('.cz-acctq__name')?.textContent)).toEqual(['5h', '本周']);
     expect(lines[0].textContent).toContain('剩余68%');
     expect(lines[0].querySelector('.cz-acctq__reset')?.textContent).toContain('2小时14分后重置');
-    expect(lines[1].classList.contains('is-warning')).toBe(true);
+    expect(lines[1].classList.contains('is-critical')).toBe(true);
     expect(lines[1].textContent).toContain('剩余9%');
     // 点行头收起后显示汇总剩余，再点重新展开
     click(c0.querySelector('.cz-am-row__head')!);

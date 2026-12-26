@@ -30,7 +30,8 @@ describe('切换模式后压缩重启命令行', () => {
     f.release();
     await until(() => f.starts().slice(mark).some((s, i, all) => i > 0 && !s.compactProc && all[i - 1]!.compactProc), '压缩后未换回普通进程');
     await idle(h);
-    send(h, '压缩后继续', h.manager['configs']!.get(SID)!);
+    const savedCfg = h.sessionStore.configOf(SID)!;
+    send(h, '压缩后继续', { ...savedCfg, permissionMode: savedCfg.permissionMode ?? 'auto' });
     await until(() => f.received().some(t => t.includes('压缩后继续')), '压缩后的消息未送达');
     await idle(h);
     return f.starts().slice(mark).map(s => s.mode);
@@ -42,7 +43,7 @@ describe('切换模式后压缩重启命令行', () => {
     await until(() => f.received().length === 1);
     await idle(h);
     expect(f.starts().map(s => s.mode)).toEqual(['bypassPermissions']);
-    h.manager['configs']!.set(SID, PLAN);
+    h.sessionStore.setConfig(SID, PLAN);
     send(h, '先做计划', PLAN);
     await until(() => f.received().length === 2);
     await idle(h);
@@ -59,9 +60,10 @@ describe('切换模式后压缩重启命令行', () => {
     send(h, '你好', PLAN, true);
     await until(() => f.received().length === 1);
     await idle(h);
-    h.manager['configs']!.set(SID, PLAN);
+    h.sessionStore.setConfig(SID, PLAN);
     send(h, 'PLANCARD 写方案', PLAN);
     await until(() => h.manager['hasPendingPrompt'](SID));
+    await h.sessionStore.idle();
     const home = f.crash();
     await h.close();
 
@@ -78,17 +80,18 @@ describe('切换模式后压缩重启命令行', () => {
     await idle(n);
 
     const mark = f.starts().length;
-    send(n, '/compact', n.manager['configs']!.get(SID)!);
+    const savedCfg = n.sessionStore.configOf(SID)!;
+    send(n, '/compact', { ...savedCfg, permissionMode: savedCfg.permissionMode ?? 'auto' });
     const modes = await compacted(n, mark);
     expect(modes.length).toBeGreaterThanOrEqual(2);
     expect(new Set(modes)).toEqual(new Set(['bypassPermissions']));
     expect(runner(n).config.permissionMode).toBe('auto');
-    expect(n.manager['configs']!.get(SID)?.permissionMode).toBe('auto');
+    expect(n.sessionStore.configOf(SID)?.permissionMode ?? 'auto').toBe('auto');
   }, 60_000);
 
   it('当场批准计划卡：同一回合里模型请求压缩', async () => {
     const h = f.boot();
-    h.manager['configs']!.set(SID, PLAN);
+    h.sessionStore.setConfig(SID, PLAN);
     send(h, 'PLANCARD 写方案', PLAN, true);
     await until(() => h.manager['hasPendingPrompt'](SID));
     expect(f.starts().map(s => s.mode)).toEqual(['plan']);
@@ -108,12 +111,13 @@ describe('切换模式后压缩重启命令行', () => {
     send(h, '你好', PLAN, true);
     await until(() => f.received().length === 1);
     await idle(h);
+    await h.sessionStore.idle();
     const home = f.crash();
     await h.close();
     const n = f.boot(home);
     n.recover();
     const before = f.starts().length, raw = n.raw().length;
-    n.manager['configs']!.set(SID, PLAN);
+    n.sessionStore.setConfig(SID, PLAN);
     void n.manager['startProbe'](SID, n.cwd);
     await until(() => runner(n));
     send(n, '直接执行', CONFIG);

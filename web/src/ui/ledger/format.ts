@@ -5,7 +5,7 @@ import type {
   LedgerWindowKind,
   LedgerWindowSummary,
 } from '@cosyee/shared';
-import { CODEBUDDY_CNY_PER_CREDIT } from '@cosyee/shared';
+import { CODEBUDDY_CNY_PER_CREDIT, quotaSeverity } from '@cosyee/shared';
 import { formatUsd } from '../context/cost';
 import { formatTokens } from '../context/formatTokens';
 import { prettyModel } from '../flow/format';
@@ -233,10 +233,7 @@ export function barRatios(win: LedgerWindowSummary): { start: number; end: numbe
   return { start, end };
 }
 
-/** 百分比严重度（沿用 AccountQuota 阈值） */
+/** 百分比严重度（统一使用共享阈值：75% 黄、90% 红） */
 export function percentTone(pct: number | null): 'normal' | 'warning' | 'critical' {
-  if (pct == null) return 'normal';
-  if (pct >= 90) return 'critical';
-  if (pct >= 75) return 'warning';
-  return 'normal';
+  return quotaSeverity(pct);
 }

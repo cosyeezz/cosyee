@@ -1,3 +1,4 @@
+import { testSessionStore } from './engine/testing/testDual.js';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -35,7 +36,7 @@ describe('runner 退出 -> accounts.onProcessesIdle', () => {
 
   function setup(onProcessesIdle: (id: string) => void, accountId = 'acc7') {
     const dots = new DotState(store);
-    const m = new Manager({ dual: fakeMainHost().dual, dots, delegateBackends: {}, accounts: { onProcessesIdle, resolve: () => ({ id: accountId, dir: null }), prepare: () => {} } } as never) as any;
+    const m = new Manager({ sessionStore: testSessionStore(), dual: fakeMainHost().dual, dots, delegateBackends: {}, accounts: { onProcessesIdle, resolve: () => ({ id: accountId, dir: null }), prepare: () => {} } } as never) as any;
     m.cwdOf.set(SID, dir);
     const runner = m.createRunner(SID, dir, false, { model: 'sonnet', effort: 'medium' }, false);
     m.runners.set(SID, runner);

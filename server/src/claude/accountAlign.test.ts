@@ -6,6 +6,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { ApiModelMap, CliModel, SessionConfig } from '@cosyee/shared';
 import { writeApiConfig } from '../accounts/api-config.js';
 import { DotState } from '../state.js';
+import { SessionStore } from '../session/store.js';
 import { StateStore } from '../workspaces.js';
 import { alignSessionConfig, firstAvailableModel, modelAvailable } from './accountAlign.js';
 import { Manager, type SessionAccounts } from './manager.js';
@@ -122,26 +123,31 @@ describe('Manager.alignConfigToAccount', () => {
       resolveApi: (id, dir) => id === 'api1' && dir === apiDir
         ? { ...credentials, models: MAPPED, modelsCustom: true } : null,
       prepare: () => {},
-      bind: (sid, id) => { if (Object.hasOwn(dirs, id)) bindings.set(sid, id); },
       validateTarget: id => Object.hasOwn(dirs, id) ? { ok: true, dir: dirs[id]! } : { ok: false, code: 404, error: '账号不存在' },
     };
-    const file = path.join(fs.mkdtempSync(path.join(tmp, 'state-')), 'state.json');
+    const stateDir = fs.mkdtempSync(path.join(tmp, 'state-'));
+    const file = path.join(stateDir, 'state.json');
     fs.writeFileSync(file, '{}');
     const store = new StateStore(file, { groupsFile: null });
-    const cfgMap = new Map<string, SessionConfig>();
+    const sessionStore = new SessionStore({ state: store, enginesFile: path.join(stateDir, 'session-engines.json') });
+    const cfgMap = {
+      get: (id: string) => sessionStore.configOf(id),
+      set: (id: string, c: SessionConfig) => sessionStore.setConfig(id, c),
+    };
+    const bindAccount = (sid: string, id: string) => { if (Object.hasOwn(dirs, id)) { bindings.set(sid, id); sessionStore.bind(sid, { engine: 'claude', accountId: id }); } };
     const manager = new Manager({
       dual: testDual(),
       deferRecover: extra.deferRecover,
       dots: new DotState(store),
       sessions: { findCwd: async () => tmp, locate: async () => null, scan: async () => null } as any,
-      configs: { get: (id) => cfgMap.get(id) ?? null, set: (id, c) => void cfgMap.set(id, { ...c }) },
+      sessionStore,
       accounts,
       accountModels: { remembered: (a) => extra.remembered?.[a] ?? null, defaults: () => extra.defaults ?? null },
     });
     const msgs: any[] = [];
     manager.addClient({ send: (m: any) => msgs.push(m) } as any);
     store.closeAccounts();
-    return { manager, cfgMap, msgs, accounts };
+    return { manager, cfgMap, msgs, accounts, bindAccount };
   }
 
   it('deferRecover 延后恢复且只启动一次', () => {
@@ -167,19 +173,19 @@ describe('Manager.alignConfigToAccount', () => {
   });
 
   it('订阅账号型号切到映射账号：记忆优先', () => {
-    const { manager, cfgMap, accounts } = setup({ remembered: { api1: { model: 'deepseek-v4', effort: 'low' } }, defaults: { model: 'haiku', effort: 'medium' } });
-    accounts.bind('s1', 'api1');
+    const { manager, cfgMap, bindAccount } = setup({ remembered: { api1: { model: 'deepseek-v4', effort: 'low' } }, defaults: { model: 'haiku', effort: 'medium' } });
+    bindAccount('s1', 'api1');
     cfgMap.set('s1', { model: 'opus', effort: 'high' });
     expect(manager.alignConfigToAccount('s1', 'api1')).toEqual({ model: 'deepseek-v4', effort: 'low' });
   });
 
   it('没有记忆时回落到全局默认，再回落到第一个可用模型', () => {
     const a = setup({ defaults: { model: 'haiku', effort: 'medium' } });
-    a.accounts.bind('s1', 'api1');
+    a.bindAccount('s1', 'api1');
     a.cfgMap.set('s1', { model: 'opus', effort: 'high' });
     expect(a.manager.alignConfigToAccount('s1', 'api1')).toEqual({ model: 'haiku', effort: 'medium' });
     const b = setup();
-    b.accounts.bind('s1', 'api1');
+    b.bindAccount('s1', 'api1');
     b.cfgMap.set('s1', { model: 'opus', effort: 'high' });
     expect(b.manager.alignConfigToAccount('s1', 'api1')).toEqual({ model: 'sonnet', effort: 'high' });
   });

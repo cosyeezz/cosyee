@@ -9,6 +9,7 @@ import { DelegateJobs } from '../../delegate/jobs.js';
 import type { BackendRunOptions, DelegateBackend } from '../../delegate/backend.js';
 import { once } from 'node:events';
 import { createAppTools, type AppToolContext } from './appTools.js';
+import { testResourceRequest } from '../testing/specFixture.js';
 
 const engines = ['codex', 'pi'] as const;
 type Driver = typeof engines[number];
@@ -40,7 +41,7 @@ async function setup(parent: Driver, child: Driver) {
   const toolUseId = 'dispatch-' + sessionId;
   const host = createAppTools();
   const off = host.register({ engine: parent, init, accountId: 'parent', onNativeId: vi.fn() });
-  await host.resources.resolve({ type: parent, accountId: 'parent', sessionId, cwd, kind: 'chat', ephemeral: false, unattended: false });
+  await host.resources.resolve(testResourceRequest({ type: parent, accountId: 'parent', sessionId, cwd, kind: 'chat', ephemeral: false, unattended: false }));
   return { run, init, off, cancel: () => controller.abort(),
     send: () => host.callTool({ name: 'delegate', args, sessionId, toolUseId }, { signal: controller.signal }) };
 }

@@ -6,6 +6,7 @@ import path from 'node:path';
 import { PassThrough } from 'node:stream';
 import { expect, onTestFinished, vi } from 'vitest';
 import type { DriverContext, DriverEvent, DriverProcess, DriverStart } from '../../contract.js';
+import { testDriverStart, type LegacyDriverStartInput } from '../../testing/specFixture.js';
 import { Bridge } from '../codex/common/resources.js';
 import type { Json } from '../codex/common/rpc.js';
 import { createAgyDriver } from './driver.js';
@@ -111,11 +112,12 @@ export function fixture(script?: Script, fetch?: DriverContext['fetch']) {
       return peer.process();
     },
   };
-  const spec: DriverStart = {
+  const base: LegacyDriverStartInput = {
     sessionId: 'host', cwd, account: { accountId: 'memory', home: path.join(cwd, 'app'), env: {} },
     kind: 'chat', unattended: false, ephemeral: false, systemPrompt: '当前系统提示',
     resources: { revision: '1', tools: {}, skills: [], mcp: [], cosyeeTools: [] },
   };
+  const spec: DriverStart = testDriverStart('agy', base);
   const driver = createAgyDriver(ctx);
   onTestFinished(async () => {
     try {
@@ -129,7 +131,8 @@ export function fixture(script?: Script, fetch?: DriverContext['fetch']) {
       for (const p of peers) { p.stdin.destroy(); p.stdout.destroy(); p.stderr.destroy(); }
     }
   });
-  const start = (overrides: Partial<DriverStart> = {}) => driver.start({ ...spec, ...overrides }, e => events.push(e));
+  const start = (overrides: Partial<LegacyDriverStartInput> = {}) =>
+    driver.start(testDriverStart('agy', { ...base, ...overrides }), e => events.push(e));
   const data = <K extends DriverEvent['kind']>(kind: K) => events.filter(
     (e): e is Extract<DriverEvent, { kind: K }> => e.kind === kind,
   ).map(e => e.data);

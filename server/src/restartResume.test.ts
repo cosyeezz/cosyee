@@ -5,7 +5,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { SessionConfig } from '@cosyee/shared';
 import { Manager, RESUME_STAGGER_MS, resumePromptText } from './claude/manager.js';
 import { encodeCwd } from './paths.js';
-import { SessionEngines } from './engine/sessionEngines.js';
+import { SessionStore } from './session/store.js';
 import { QueueStore } from './claude/queueStore.js';
 import { Pins } from './pins.js';
 import { Sessions } from './sessions.js';
@@ -190,16 +190,18 @@ describe('Manager.recoverInterrupted 主会话自动续接', () => {
     const resolve = vi.fn();
     const engineAccount = vi.fn();
     const build = vi.spyOn(Manager.prototype as any, 'buildRunner');
+    const sessionStore = new SessionStore({ state: store, enginesFile: file });
+    store.state.sessionConfigs[SID1] = CFG;
     const m = new Manager({
       dual: fakeMainHost().dual,
-      store, dots, stops, queues, engines: new SessionEngines(file), sessions: new Sessions(dots),
-      configs: { get: () => CFG, set: vi.fn() }, accounts: { resolve } as never, engineAccount, retryPollMs: 0,
+      store, dots, stops, queues, sessionStore, sessions: new Sessions(dots),
+      accounts: { resolve } as never, engineAccount, retryPollMs: 0,
     });
     await vi.advanceTimersByTimeAsync(RESUME_STAGGER_MS);
     expect(stops.get(SID1)).toMatchObject({ state: 'stopped', reason: '会话引擎不可用：retired' });
     await m.resumeSession(SID1, 'deliver-only', 'restart', { cwd: dir });
     expect(queues.read(SID1).map(q => q.text)).toEqual(['继续']);
-    expect(new SessionEngines(file).get(SID1)).toEqual(binding);
+    expect(new SessionStore({ state: store, enginesFile: file }).binding(SID1)).toEqual(binding);
     expect(build).not.toHaveBeenCalled();
     expect(resolve).not.toHaveBeenCalled();
     expect(engineAccount).not.toHaveBeenCalled();
@@ -240,10 +242,7 @@ describe('Manager.recoverInterrupted 主会话自动续接', () => {
       dots: dots2,
       sessions: { findCwd: async () => null } as any,
       stops: stops2,
-      configs: {
-        get: (id) => store2.state.sessionConfigs[id] ?? null,
-        set: (id, c) => { store2.state.sessionConfigs[id] = c; },
-      },
+      sessionStore: new SessionStore({ state: store2, enginesFile: path.join(dir, 'session-engines.json') }),
       retryPollMs: 0,
     });
 
@@ -311,10 +310,7 @@ describe('Manager.recoverInterrupted 主会话自动续接', () => {
       dual: fakeMainHost().dual,
       dots: new DotState(store2),
       sessions: { findCwd: async () => null } as any,
-      configs: {
-        get: (id) => store2.state.sessionConfigs[id] ?? null,
-        set: () => {},
-      },
+      sessionStore: new SessionStore({ state: store2, enginesFile: path.join(dir, 'session-engines.json') }),
       resumeExtras: (id) => (id === SID1 ? ['编译重启成功（abc123）'] : []),
       retryPollMs: 0,
     });
@@ -363,10 +359,7 @@ describe('Manager.recoverInterrupted 主会话自动续接', () => {
       dots: dots2,
       sessions: { findCwd: async () => null } as any,
       stops: stops2,
-      configs: {
-        get: (id) => store2.state.sessionConfigs[id] ?? null,
-        set: () => {},
-      },
+      sessionStore: new SessionStore({ state: store2, enginesFile: path.join(dir, 'session-engines.json') }),
       retryPollMs: 0,
       now: () => T_BOOT,
     });
@@ -413,10 +406,7 @@ describe('Manager.recoverInterrupted 主会话自动续接', () => {
       dual: fakeMainHost().dual,
       dots: new DotState(store2),
       sessions: { findCwd: async () => null } as any,
-      configs: {
-        get: (id) => store2.state.sessionConfigs[id] ?? null,
-        set: () => {},
-      },
+      sessionStore: new SessionStore({ state: store2, enginesFile: path.join(dir, 'session-engines.json') }),
       retryPollMs: 0,
     });
 
@@ -500,11 +490,7 @@ describe('幽灵会话：启动对账与发消息回退 --session-id', () => {
       stops,
       pins,
       store,
-      configs: {
-        get: (id) => store.state.sessionConfigs[id] ?? null,
-        set: (id, c) => { store.state.sessionConfigs[id] = c; },
-        delete: (id) => { delete store.state.sessionConfigs[id]; },
-      },
+      sessionStore: new SessionStore({ state: store, enginesFile: path.join(dir, 'session-engines.json') }),
       retryPollMs: 0,
     });
 
@@ -550,13 +536,9 @@ describe('幽灵会话：启动对账与发消息回退 --session-id', () => {
       accounts: {
         resolve: (id: string) => (id === SID2 ? { id: 'alt', dir: altAccountDir } : { id: 'default', dir: null }),
         prepare: () => {},
-        bind: () => {},
         isKiro: () => false,
       } as any,
-      configs: {
-        get: () => CFG,
-        set: () => {},
-      },
+      sessionStore: new SessionStore({ state: store, enginesFile: path.join(dir, 'session-engines.json') }),
       retryPollMs: 0,
     });
 

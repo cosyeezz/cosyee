@@ -100,12 +100,22 @@ describe('Kiro 月度窗口', () => {
 
 describe('剩余口径', () => {
   const w = (key: string, percent: number, resetsAt: number | null): QuotaWindow => ({ key, label: key, percent, severity: 'normal', resetsAt });
-  it('remainingOf / remainTone：剩余 = 100 - 已用，≤20 warn，0 danger', () => {
+  it('remainingOf / remainTone：剩余 = 100 - 已用，统一 75/90 阈值（剩余 ≤25 warn，≤10 danger）', () => {
     expect(remainingOf(w('a', 6, null))).toBe(94);
     expect(remainingOf(w('a', 120, null))).toBe(0);
     expect(remainTone(94)).toBe('ok');
-    expect(remainTone(20)).toBe('warn');
+    expect(remainTone(26)).toBe('ok');
+    expect(remainTone(25)).toBe('warn');
+    expect(remainTone(11)).toBe('warn');
+    expect(remainTone(10)).toBe('danger');
     expect(remainTone(0)).toBe('danger');
+  });
+  it('kiroWindows 使用统一 75/90 阈值而非旧 80/100', () => {
+    expect(kiroWindows({ subscription: 'Pro', used: 74, limit: 100, resetsAt: null })[0]?.severity).toBe('normal');
+    expect(kiroWindows({ subscription: 'Pro', used: 75, limit: 100, resetsAt: null })[0]?.severity).toBe('warning');
+    expect(kiroWindows({ subscription: 'Pro', used: 89, limit: 100, resetsAt: null })[0]?.severity).toBe('warning');
+    expect(kiroWindows({ subscription: 'Pro', used: 90, limit: 100, resetsAt: null })[0]?.severity).toBe('critical');
+    expect(kiroWindows({ subscription: 'Pro', used: 100, limit: 100, resetsAt: null })[0]?.severity).toBe('critical');
   });
   it('tightestWindow 取剩余最少的窗口，剩余相同取先重置的', () => {
     expect(tightestWindow([])).toBeNull();

@@ -8,6 +8,7 @@ import { DecisionStore } from '../../claude/decisionStore.js';
 import { VaultCardStore } from '../../vault/cards.js';
 import { resolveSecretRequest } from '../../vault/mcp.js';
 import type { HostServices, ResourceRequest } from '../contract.js';
+import { testDriverStart, testResourceRequest } from '../testing/specFixture.js';
 import { inventory, policy, sdkRequest } from '../adapters/claude/resources.js';
 import { WORK_PROMPT } from '../../systemPrompt/assemble.js';
 import { createAppTools, type AppToolContext, type AppToolOptions } from './appTools.js';
@@ -26,7 +27,7 @@ function fixture(engine: AppToolContext['engine'] = 'codex', options?: AppToolOp
     decisionStore: new DecisionStore(cwd), peerPrompt: () => 'synthetic-peer',
     sessionSend: vi.fn(async () => ({ ok: false as const, error: 'offline' })),
   } };
-  const r: ResourceRequest = { type: engine, accountId: 'a', sessionId, cwd, kind: 'chat', ephemeral: false, unattended: false };
+  const r: ResourceRequest = testResourceRequest({ type: engine, accountId: 'a', sessionId, cwd, kind: 'chat', ephemeral: false, unattended: false });
   const tools = createAppTools(options);
   const off = tools.register(c);
   const call = (name: string, args = {}, signal?: AbortSignal) => tools.callTool({ name, args, sessionId }, { signal });
@@ -37,7 +38,7 @@ it('does not rebind stale releases, cross accounts, or return another session AP
   const { c, r, off, register, resources, api } = fixture();
   expect(() => register(c)).toThrow();
   for (const patch of [{ type: 'claude' as const }, { accountId: 'b' }, { cwd: 'other' }, { sessionId: 'other' }]) {
-    await expect(resources.resolve({ ...r, ...patch })).rejects.toMatchObject({ code: 'SESSION_CLOSED' });
+    await expect(resources.resolve(testResourceRequest({ ...r, ...patch }))).rejects.toMatchObject({ code: 'SESSION_CLOSED' });
   }
   off();
   const release = register(c);
@@ -86,7 +87,7 @@ it.each(['claude', 'codex', 'pi', 'agy'] as const)('%s 系统提示里的计划�
     c.config = () => ({ model: 'test', effort: 'medium', ...(mode && { permissionMode: mode }) }) as never;
     c.deny = () => deny;
     c.onPromptMode = vi.fn();
-    const { systemPrompt } = await resources.resolve({ ...r, ...patch });
+    const { systemPrompt } = await resources.resolve(testResourceRequest({ ...r, ...patch }));
     expect(c.onPromptMode).toHaveBeenLastCalledWith(mode);
     return systemPrompt!.includes(WORK_PROMPT.planFormat);
   };
@@ -101,7 +102,7 @@ it.each(['claude', 'codex', 'pi', 'agy'] as const)('%s 系统提示里的计划�
 it.each(['claude', 'codex', 'pi', 'agy'] as const)('removes interactive definitions and rejects direct %s calls when unattended', async engine => {
   const { c, r, resources, call, off } = fixture(engine);
   c.intent = vi.fn(async () => ({ outcome: 'confirmed' as const }));
-  const names = async (unattended: boolean) => (await resources.resolve({ ...r, unattended })).resources.cosyeeTools.map(t => t.name);
+  const names = async (unattended: boolean) => (await resources.resolve(testResourceRequest({ ...r, unattended }))).resources.cosyeeTools.map(t => t.name);
   expect(await names(false)).toContain('confirm_intent');
   const hidden = await names(true);
   for (const name of ['EnterPlanMode', 'ExitPlanMode', 'AskUserQuestion', 'confirm_intent']) expect(hidden).not.toContain(name);
@@ -121,11 +122,11 @@ it.each(['oneshot', 'automation'] as const)('resolves %s without a main owner, M
   for (const type of ['claude', 'codex', 'pi', 'agy', 'codebuddy', 'dsh', 'kirocli'] as const) {
     const req = { type, kind, cwd, accountId: 'test', ephemeral: kind === 'oneshot', unattended: true,
       policy: { tools: { disableCategories: ['edit' as const] } }, systemPrompt: 'trusted' };
-    expect(await resources.resolve(req)).toMatchObject({ systemPrompt: 'trusted', mounts: [], resources: {
+    expect(await resources.resolve(testResourceRequest(req))).toMatchObject({ systemPrompt: 'trusted', mounts: [], resources: {
       tools: { unattended: true, disableCategories: ['edit'] }, skills: [], mcp: [], cosyeeTools: [] } });
     for (const patch of [{ unattended: false }, { accountId: '' }, { ephemeral: !req.ephemeral },
       { policy: { skills: { private: 'on' as const } } }]) {
-      await expect(resources.resolve({ ...req, ...patch })).rejects.toMatchObject({ code: 'UNSUPPORTED' });
+      await expect(resources.resolve(testResourceRequest({ ...req, ...patch }))).rejects.toMatchObject({ code: 'UNSUPPORTED' });
     }
   }
 });
@@ -136,7 +137,7 @@ it('loads only trusted MCP servers; session cannot add one', async () => {
   writeFileSync(join(dir, '.claude.json'), JSON.stringify({ mcpServers: { local: spec } }));
   writeFileSync(join(r.cwd, '.mcp.json'), JSON.stringify({ mcpServers: { untrusted: spec } }));
   expect((await resources.resolve(r)).resources.mcp.map(s => s.name)).toEqual(['local']);
-  await expect(resources.resolve({ ...r, policy: { mcp: { add: [{ name: 'bad', transport: 'http', url: spec.url }] } } }))
+  await expect(resources.resolve(testResourceRequest({ ...r, policy: { mcp: { add: [{ name: 'bad', transport: 'http', url: spec.url }] } } })))
     .rejects.toMatchObject({ code: 'UNSUPPORTED' });
 });
 
@@ -179,7 +180,7 @@ it('主会话使用实际纪要目录、只追加，首次请求就登记压缩�
   request.mockReturnValueOnce('请先结束后台命令');
   expect(await call('request_compaction')).toMatchObject({ isError: true, content: [{ text: '请先结束后台命令' }] });
   expect(await call('request_compaction')).toMatchObject({ content: [{ text: expect.stringContaining(PRECOMPACT_PROMPT) }] });
-  expect((await resources.resolve({ ...r, ephemeral: true })).systemPrompt).not.toContain('notes.md');
+  expect((await resources.resolve(testResourceRequest({ ...r, ephemeral: true }))).systemPrompt).not.toContain('notes.md');
 });
 
 it('keeps decisions and compaction on the main thread and delegates read-only in plan mode', async () => {
@@ -295,8 +296,8 @@ async function sdk(f: ReturnType<typeof fixture>) {
   const host: HostServices = { callTool: f.callTool, api: f.api, call: vi.fn() };
   const { resources, systemPrompt } = await f.resources.resolve(r);
   const sessionId = c.init.sessionId;
-  const current = policy({ sessionId, cwd: r.cwd, kind: 'chat', ephemeral: false, unattended: false,
-    account: { accountId: 'a', home: dir, env: {} }, resources, systemPrompt });
+  const current = policy(testDriverStart('claude', { sessionId, cwd: r.cwd, kind: 'chat', ephemeral: false, unattended: false,
+    account: { accountId: 'a', home: dir, env: {} }, resources, systemPrompt }));
   const run = (name: string, args: Record<string, unknown>, toolUseId?: string, subagent?: boolean, signal?: AbortSignal) =>
     sdkRequest(host, { id: 'rpc', method: 'tools/call', params: { name, arguments: args } }, current,
       { sessionId, toolUseId, subagent }, signal ?? new AbortController().signal);
@@ -387,7 +388,7 @@ it('does not re-authorize a cancelled SDK operation on profile restore or duplic
   expect(f.inspect(sessionId)?.running).toMatchObject([{ toolUseId: 'pending', toolId: 'mcp__cosyee__session_send' }]);
   await f.resources.resolve(f.r);
   expect(await run('session_send', {}, 'pending')).toHaveProperty('error');
-  await f.resources.resolve({ ...f.r, policy: { tools: { disable: ['session_send'] } } });
+  await f.resources.resolve(testResourceRequest({ ...f.r, policy: { tools: { disable: ['session_send'] } } }));
   await f.resources.resolve(f.r);
   finish();
   const res = await pending;
@@ -411,7 +412,7 @@ it('re-resolves the SDK policy without mutating it on a read and keeps other ses
   await f.resources.tools({ ...f.r, policy: { mcp: { remove: ['cosyee'] } } }, null);
   expect(await run('record_decision', { text: 'a' })).toHaveProperty('result');
   for (const p of [{ tools: { only: ['session_send'] } }, { mcp: { remove: ['cosyee'] } }]) {
-    const res = await f.resources.resolve({ ...f.r, policy: p });
+    const res = await f.resources.resolve(testResourceRequest({ ...f.r, policy: p }));
     expect(res.resources.cosyeeTools.some(t => t.name === 'record_decision')).toBe(false);
     expect(await run('record_decision', { text: 'b' })).toHaveProperty('error');
     expect(f.inspect('other')!.tools.find(t => t.id === id)?.enabled).toBe(true);
@@ -437,7 +438,7 @@ it.each(['codex', 'claude'] as const)('blocks both hosted writes in %s plan mode
   await f.resources.resolve(f.r);
   await rejectBoth();
   f.c.config = () => ({ ...f.c.init.config, permissionMode: 'auto' });
-  await f.resources.resolve({ ...f.r, permissionMode: 'plan' });
+  await f.resources.resolve(testResourceRequest({ ...f.r, permissionMode: 'plan' }));
   await rejectBoth();
   await f.resources.resolve(f.r);
   await f.call('vault_save', { title: 'synthetic' });
@@ -456,7 +457,7 @@ it('does not replace an active policy after a failed or superseded resource refr
   const outcome = await Promise.allSettled([earlier, latest]);
   expect(outcome[0]).toMatchObject({ status: 'rejected', reason: { code: 'CONFLICT' } });
   expect(outcome[1].status).toBe('fulfilled');
-  await expect(f.resources.resolve({ ...f.r, accountId: 'wrong' })).rejects.toMatchObject({ code: 'SESSION_CLOSED' });
+  await expect(f.resources.resolve(testResourceRequest({ ...f.r, accountId: 'wrong' }))).rejects.toMatchObject({ code: 'SESSION_CLOSED' });
   expect(await run('record_decision', { text: 'not accepted' })).toHaveProperty('error');
   await f.resources.resolve(f.r);
   expect(await run('record_decision', { text: 'accepted' })).toHaveProperty('result');
@@ -516,7 +517,7 @@ it.each([true,false])('maps resident skill roots into a Codex VM, in project %s'
   const paths = { toGuest:(p:string) => '/mnt/x/' + p.replaceAll('\\','/').slice(3), toHost:()=>null };
   const req = {...r, paths};
   try {
-    const result = await resources.resolve(req);
+    const result = await resources.resolve(testResourceRequest(req));
     expect(result.resources.skills).toContainEqual(expect.objectContaining({dir:paths.toGuest(skill)}));
     expect(result.mounts).toEqual(inProject ? [] : [{host:skill,guest:paths.toGuest(skill),mode:'ro'}]);
   } finally { off(); }
@@ -580,7 +581,7 @@ it.each(['codex', 'pi'] as const)('binds five agent tools through %s host with l
   currentHost = defaults;
   const off = defaults.register(ctx);
   try {
-    const idle = await defaults.resources.resolve({ sessionId, cwd, accountId, type: engine, kind: 'chat', ephemeral: false, unattended: false });
+    const idle = await defaults.resources.resolve(testResourceRequest({ sessionId, cwd, accountId, type: engine, kind: 'chat', ephemeral: false, unattended: false }));
     expect(idle.resources.cosyeeTools.some(t => agentNames.some(name => name === t.name))).toBe(false);
     await expect(defaults.callTool({ sessionId, name: 'AgentStart', args: {}, toolUseId: 'no-binding' })).rejects.toBeDefined();
   } finally { off(); currentHost = tools; }
@@ -592,7 +593,7 @@ it.each(['codex', 'pi'] as const)('binds five agent tools through %s host with l
   const call = (name: string, args: Record<string, unknown> = {}, subagent = false) =>
     tools.callTool({ sessionId, name, args, subagent, toolUseId: 'use-' + name });
   try {
-    const r = await tools.resources.resolve({ sessionId, cwd, accountId, type: engine, kind: 'chat', ephemeral: false, unattended: false });
+    const r = await tools.resources.resolve(testResourceRequest({ sessionId, cwd, accountId, type: engine, kind: 'chat', ephemeral: false, unattended: false }));
     expect(r.resources.cosyeeTools.map(t => t.name)).toEqual(expect.arrayContaining([...agentNames, 'session_send']));
     const input = { description: 'test', message: 'task' };
     for (const [name, args] of [['AgentList', {}], ['AgentStart', input], ['AgentAppend', { sessionId: 'D', message: 'more' }],

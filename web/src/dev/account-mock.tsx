@@ -2,6 +2,7 @@
 // view=all|switcher|manager；w = 侧栏宽度（默认 260）；mw = 管理面板宽度（默认 760）；theme=light|dark
 import { useState, type CSSProperties } from 'react';
 import type { UsageSeverity } from '@cosyee/shared';
+import { quotaSeverity } from '@cosyee/shared';
 import '../styles/tokens.css';
 import '../styles/motion.css';
 import '../ui/layout/AppShell.css';
@@ -56,7 +57,7 @@ function nearest(a: MockAccount): Nearest | null {
   }
   if (a.kiro) {
     const p = a.kiro.limit > 0 ? Math.min(100, Math.round((a.kiro.used / a.kiro.limit) * 100)) : 0;
-    return { label: '本月', percent: p, severity: p >= 100 ? 'critical' : p >= 80 ? 'warning' : 'normal', tip: `${a.kiro.used} / ${a.kiro.limit} · ${resetShort(a.kiro.resetsAt, NOW)}` };
+    return { label: '本月', percent: p, severity: quotaSeverity(p), tip: `${a.kiro.used} / ${a.kiro.limit} · ${resetShort(a.kiro.resetsAt, NOW)}` };
   }
   return null;
 }
@@ -159,7 +160,7 @@ function FullQuota({ a }: { a: MockAccount }) {
     const p = a.kiro.limit > 0 ? Math.round((a.kiro.used / a.kiro.limit) * 100) : 0;
     return (
       <div className="mk-q">
-        <QLine kiro label="本月" percent={p} severity={p >= 100 ? 'critical' : p >= 80 ? 'warning' : 'normal'} value={`${a.kiro.used} / ${a.kiro.limit}`} reset={resetShort(a.kiro.resetsAt, NOW)} />
+        <QLine kiro label="本月" percent={p} severity={quotaSeverity(p)} value={`${a.kiro.used} / ${a.kiro.limit}`} reset={resetShort(a.kiro.resetsAt, NOW)} />
       </div>
     );
   }

@@ -522,24 +522,24 @@ describe('架构扫描器规则夹具自测（内存源码，正例与反例）'
     }
   });
 
-  it('R5: 经 defaultSessionEnginesFile() 取路径在非属主文件计为写入风险，sessionEngines.ts 自身归为属主不误报', () => {
-    const sessionEnginesCode = `
+  it('R5: 经 defaultSessionEnginesFile() 取路径在非属主文件计为写入风险，session/store.ts 自身归为属主不误报', () => {
+    const sessionStoreCode = `
       declare const fs: { writeFileSync(p: string, d: string): void };
       export function defaultSessionEnginesFile(): string {
         return 'session-engines.json';
       }
-      export function isEngineId(v: string): boolean { return v === 'claude'; }
+      export function unavailableEngineReason(v: string): string { return v; }
       export function saveOwn() {
         fs.writeFileSync(defaultSessionEnginesFile(), '{}');
       }
     `;
     const nonOwnerCode = `
-      import { defaultSessionEnginesFile, isEngineId } from './engine/sessionEngines';
+      import { defaultSessionEnginesFile, unavailableEngineReason } from './session/store';
       export function usePath() {
         return defaultSessionEnginesFile();
       }
       export function benign(x: string) {
-        return isEngineId(x);
+        return unavailableEngineReason(x);
       }
     `;
     const unrelatedCode = `
@@ -547,16 +547,16 @@ describe('架构扫描器规则夹具自测（内存源码，正例与反例）'
       export function benignLocal() { return defaultSessionEnginesFile(); }
     `;
     const { program, checker } = createInMemoryProgram({
-      '/engine/sessionEngines.ts': sessionEnginesCode,
+      '/session/store.ts': sessionStoreCode,
       '/non-owner.ts': nonOwnerCode,
       '/unrelated.ts': unrelatedCode,
     });
 
-    // 属主 sessionEngines.ts 自身不报错
+    // 属主 session/store.ts 自身不报错
     const ownerHits: R5Hit[] = [];
     scanR5InSourceFile(
-      program.getSourceFile('/engine/sessionEngines.ts')!,
-      'server/src/engine/sessionEngines.ts',
+      program.getSourceFile('/session/store.ts')!,
+      'server/src/session/store.ts',
       checker,
       ownerHits,
     );
@@ -567,7 +567,7 @@ describe('架构扫描器规则夹具自测（内存源码，正例与反例）'
     scanR5InSourceFile(program.getSourceFile('/non-owner.ts')!, 'server/src/other.ts', checker, nonOwnerHits);
     expect(nonOwnerHits.map(h => `${h.fact}:${h.field}`)).toEqual(['session-binding:file:session-engines.json']);
 
-    // 同名但非 sessionEngines.ts 导出的本地函数不应误报
+    // 同名但非 session/store.ts 导出的本地函数不应误报
     const unrelatedHits: R5Hit[] = [];
     scanR5InSourceFile(program.getSourceFile('/unrelated.ts')!, 'server/src/other.ts', checker, unrelatedHits);
     expect(unrelatedHits).toEqual([]);

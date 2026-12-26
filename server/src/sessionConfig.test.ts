@@ -88,9 +88,8 @@ describe('会话配置持久化与下发', () => {
     const row = (await list()).find(r => r.id === retired);
     expect(row).toMatchObject({ account: 'old', config: original });
     expect(row).not.toHaveProperty('engine');
-    const configs = srv.manager['configs']!;
-    configs.set(retired, { model: 'opus', effort: 'high' });
-    configs.set(pi, original);
+    srv.manager['sessionStore']!.setConfig(retired, { model: 'opus', effort: 'high' });
+    srv.manager['sessionStore']!.setConfig(pi, original);
     await srv.store.idle();
     const saved = JSON.parse(fs.readFileSync(stateFile, 'utf8')).sessionConfigs;
     expect(saved[retired]).toEqual(original);

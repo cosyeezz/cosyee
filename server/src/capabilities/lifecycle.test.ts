@@ -6,7 +6,7 @@ import { expect, it, vi } from 'vitest';
 import { Manager } from '../claude/manager.js';
 import { CapabilityService } from './service.js';
 import { explicitMentions } from './access.js';
-import { testDual } from '../engine/testing/testDual.js';
+import { testDual, testSessionStore } from '../engine/testing/testDual.js';
 
 const message='使用 /contracts';
 function setup(){
@@ -23,14 +23,14 @@ function setup(){
   const current=()=>({environment:'local',engine:'pi',account:'one',session,project});
   const open=()=>service.open({current,home,native:()=>[],active:()=>true,modes:()=>({'cosyee:browser':'off'}),
     plan:()=>false,allowed:()=>true});
-  const manager=new Manager({dual:testDual(),capabilities:service} as never) as any;
+  const manager=new Manager({ sessionStore: testSessionStore(),dual:testDual(),capabilities:service} as never) as any;
   const account={id:'one',dir:home};
   return {service,project,session,manager,account,open,set:(value?:number)=>{generation=value}};
 }
 /** 补齐 Pi 能力目录要求的账号目录、登录状态与会话绑定。 */
 function bindPi(f:ReturnType<typeof setup>){
   const m=f.manager;
-  m.engines={get:()=>({engine:'pi',accountId:'one'}),has:()=>true};
+  m.sessionStore.bind(f.session,{engine:'pi',accountId:'one'});
   m.engineIdOf=()=> 'pi';
   m.engineAccount=()=>f.account;
   m.engineLoggedIn=()=>true;
@@ -285,6 +285,7 @@ it('refreshes imported rows in cached, inactive sessions without exposing projec
     const second=randomUUID(),other=join(f.project,'another');
     mkdirSync(other);
     f.m.cwdOf.set(second,other);
+    f.m.sessionStore.bind(second,{engine:'pi',accountId:'one'});
     const a=await f.m.capabilitySession(f.session),b=await f.m.capabilitySession(second);
     const refresh=vi.spyOn(b,'refreshSkills');
     const put=(base:string,name:string,desc:string)=>{
@@ -336,6 +337,7 @@ it('keeps a legacy global on for its old document without silently promoting a n
     mkdirSync(origin,{recursive:true});
     writeFileSync(join(origin,'SKILL.md'),'---\ndescription: 第二份\n---\nbody-B');
     f.m.cwdOf.set(second,project);
+    f.m.sessionStore.bind(second,{engine:'pi',accountId:'one'});
     const b=await f.m.capabilitySession(second);
     expect(a.skillPolicies().get('contracts').mode).toBe('resident');
     const rows=f.service.native(b).filter(r=>r.name==='contracts');
@@ -447,6 +449,7 @@ it('accepts only the exact displayed shared target when confirming the global sw
       writeFileSync(join(dir,'SKILL.md'),doc);
     }
     f.m.cwdOf.set(next,other);
+    f.m.sessionStore.bind(next,{engine:'pi',accountId:'one'});
     const a=await f.m.capabilitySession(f.session),b=await f.m.capabilitySession(next);
     const aPolicy=()=>a.skillPolicies().get('contracts'),bPolicy=()=>b.skillPolicies().get('contracts');
     const select=(session:string,selection:string)=>({session,targets:{contracts:selection}});
@@ -511,6 +514,7 @@ it('does not publish a project-only row to an unrelated subscribed idle project'
     const second=randomUUID(),other=join(f.project,'another');
     mkdirSync(other);
     f.m.cwdOf.set(second,other);
+    f.m.sessionStore.bind(second,{engine:'pi',accountId:'one'});
     f.m.hasSubscribers=()=>true;
     f.m.emit=vi.fn();
     const a=await f.m.capabilitySession(f.session);
@@ -580,6 +584,7 @@ it('rebuilds an idle context from local documents and observed CLI names only, n
     const second=randomUUID(),other=join(f.project,'blank');
     mkdirSync(other);
     f.m.cwdOf.set(second,other);
+    f.m.sessionStore.bind(second,{engine:'pi',accountId:'one'});
     f.m.profiles={current:()=>({id:'test',profile:{disabledTools:[],disabledAgents:[]}})};
     f.m.profileIdOf=()=> 'test';
     f.m.emit=vi.fn();

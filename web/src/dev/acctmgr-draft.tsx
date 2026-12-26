@@ -4,13 +4,13 @@
 // 行尾「眼睛」= 在额度面板显示，「⋯」收纳全部操作；异常时行内只出一个主操作；点行展开详情。
 // 外观：顶栏工具箱右侧一个图标按钮，图标随当前主题（月亮 / 太阳 / 半圆），点开三选一。
 import { useEffect, useLayoutEffect, useState, type CSSProperties, type PointerEvent, type ReactNode } from 'react';
+import { quotaRemainTone, type QuotaRemainTone as Tone } from '@cosyee/shared';
 import { BrandIcon, type BrandKind } from '../ui/icons/BrandIcon';
 import { Icon } from '../ui/icons/Icon';
 import './quota-draft.css';
 import './acctmgr-draft.css';
 
-type Tone = 'ok' | 'warn' | 'danger';
-const toneOf = (left: number): Tone => (left <= 0 ? 'danger' : left <= 20 ? 'warn' : 'ok');
+const toneOf = quotaRemainTone;
 
 interface Win { label: string; left: number; reset: string }
 interface Acct {

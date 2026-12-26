@@ -2,6 +2,7 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { DriverContext, ResolvedResources } from '../../contract.js';
+import { testDriverStart } from '../../testing/specFixture.js';
 import { Bridge } from '../codex/common/resources.js';
 import * as agents from './agents.js';
 import * as compact from './compact.js';
@@ -237,11 +238,11 @@ describe('Agy HTTP MCP 启动门禁', () => {
       });
       const events: string[] = [];
       try {
-        await expect(driver.start({
+        await expect(driver.start(testDriverStart('agy', {
           sessionId: 'test', account: { accountId: 'test', home: path.join(root, 'account'), env: {} },
           cwd: root, systemPrompt: '', kind: 'chat', unattended: false, ephemeral: false, native,
           resources: resources('read', 'write'),
-        }, event => events.push(event.kind))).rejects.toMatchObject({ code: 'UNSUPPORTED' });
+        }), event => events.push(event.kind))).rejects.toMatchObject({ code: 'UNSUPPORTED' });
         ctx.check(...cursors);
         expect(peer).not.toHaveBeenCalled();
         expect(replay).not.toHaveBeenCalled();

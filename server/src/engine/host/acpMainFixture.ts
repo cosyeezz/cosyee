@@ -73,7 +73,7 @@ export function acpMainFixture(engine: AcpEngineId) {
         acpModels: models,
         useAccount: (use: { family: string; id: string }) => { leases.push(use); return { release() {} }; },
       });
-      if (!from) h.engines.set(SID, { engine, accountId });
+      if (!from) h.sessionStore.bind(SID, { engine, accountId });
       return h;
     },
     async dispose() { try { await f.dispose(); } finally { vi.restoreAllMocks(); } },

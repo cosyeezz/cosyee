@@ -1,8 +1,9 @@
 import { PassThrough } from 'node:stream';
 import { setImmediate as tick } from 'node:timers/promises';
 import { expect, it, onTestFinished, vi } from 'vitest';
-import type { EngineEvent } from '@cosyee/shared';
+import type { EngineEvent, SessionKind } from '@cosyee/shared';
 import type { DriverContext, DriverEvent, DriverProcess, DriverStart } from '../../contract.js';
+import { testDriverStart } from '../../testing/specFixture.js';
 import { createHostTestRegistry } from '../../runtime/testing.js';
 import type { Json } from './common/rpc.js';
 import type { Limits } from './common/session.js';
@@ -78,12 +79,12 @@ function fixture(limits?: Limits) {
     async fetch() { throw Error('unexpected fetch'); },
   };
   const driver = createCodexDriver(ctx, { limits });
-  const open = async (sessionId = 'a', kind: DriverStart['kind'] = 'delegate', native?: DriverStart['native']) => {
+  const open = async (sessionId = 'a', kind: SessionKind = 'delegate', native?: DriverStart['native']) => {
     const events: DriverEvent[] = [];
-    const s = await driver.start({
+    const s = await driver.start(testDriverStart('codex', {
       cwd, sessionId, kind, native, account: { accountId: 'a', home: cwd, env: {} }, systemPrompt: '',
       unattended: false, ephemeral: false, resources: { revision: '1', skills: [], mcp: [], tools: {}, cosyeeTools: [] },
-    }, e => events.push(e));
+    }), e => events.push(e));
     const phases = () => events.filter(e => e.kind === 'compaction');
     const ends = () => events.filter(e => e.kind === 'turn.end');
     return { s, events, phases, ends, ...thread(workers.at(-1)!, s.native!.id) };

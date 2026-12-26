@@ -25,7 +25,7 @@ async function complete(h: Host, child: string) {
   await until(() => !h.store.intents('fork').length, '分支没有补完');
   expect(children(h)).toEqual([child]);
   expect(f.forks()).toHaveLength(1);
-  expect(h.engines.get(child)).toMatchObject({ engine: 'codex', accountId: 'a', nativeId: f.forks()[0] });
+  expect(h.sessionStore.binding(child)).toMatchObject({ engine: 'codex', accountId: 'a', nativeId: f.forks()[0] });
   expect(h.state.state.forks[child]).toMatchObject({ src: SID });
   expect(texts(h, child)).toContain('第2');
   expect(texts(h, child)).not.toContain('第3');
@@ -58,7 +58,7 @@ it.each([
   const next = f.boot(home);
   expect(next.store.intents('fork').map(i => i.session)).toEqual([sessionId]);
   next.manager.startRecovery();
-  expect(next.engines.get(sessionId).engine).toBe('codex');
+  expect(next.sessionStore.binding(sessionId).engine).toBe('codex');
   await complete(next, sessionId);
 });
 
@@ -88,7 +88,7 @@ it('来源历史已经没有：撤掉子会话登记和绑定，来源标未读'
   next.manager.startRecovery();
   await until(() => !next.store.intents('fork').length);
   expect(children(next)).toEqual([]);
-  expect(next.engines.has(sessionId)).toBe(false);
+  expect(next.sessionStore.hasEngineBinding(sessionId)).toBe(false);
   await until(() => unread.mock.calls.some(([id]) => id === SID));
 });
 

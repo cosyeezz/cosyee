@@ -8,6 +8,7 @@ import {
   fault, type DriverAccount, type DriverContext, type DriverEvent, type DriverInventory, type DriverPatch,
   type DriverSession, type DriverStart, type EngineDriver, type EngineProcessInfo, type NativeSessionRef, type ResolvedResources,
 } from '../../contract.js';
+import { buildSessionSpec } from '../../spec.js';
 import { ToolBridge } from './resources.js';
 import { bounded, cliError, type Cli, type Family, type Json, type Rpc } from './rpc.js';
 
@@ -115,7 +116,7 @@ export abstract class Session implements DriverSession {
 
   abstract boot(compact?: EngineContextUsage): Promise<void>;
   abstract prompt(turn: Turn): Promise<void>;
-  abstract interrupt(): Promise<void>;
+  abstract interrupt(o?: { fastCancel?: boolean }): Promise<void>;
   abstract inventory(): Promise<DriverInventory>;
   abstract apply(patch: DriverPatch): Promise<void>;
   protected async shutdown() { await this.rpc?.stop(); }
@@ -262,14 +263,16 @@ export abstract class Session implements DriverSession {
 
   protected hasGate() { return false; }
   async plan(on: boolean) {
-    if (this.spec.unattended || !this.bridge.tools.some(t => t.category === 'plan')) throw fault('UNSUPPORTED', '计划工具不可用');
+    if (!this.spec.spec.policy.interactive || !this.bridge.tools.some(t => t.category === 'plan')) throw fault('UNSUPPORTED', '计划工具不可用');
     this.bridge.plan(on);
   }
   reply(id: string, value: EngineReply) { return this.bridge.reply(id, value); }
 
-  close(o?: { drain?: boolean }): Promise<void> { return this.closeWith('closed', undefined, o?.drain); }
+  close(o?: { drain?: boolean; fastCancel?: boolean }): Promise<void> {
+    return this.closeWith('closed', undefined, o?.drain, o?.fastCancel);
+  }
 
-  private closeWith(reason: 'closed' | 'crashed', error?: EngineError, drain = false) {
+  private closeWith(reason: 'closed' | 'crashed', error?: EngineError, drain = false, fastCancel = false) {
     if (this.closing) return this.closing;
     this.closed = true;
     this.terminal ??= { reason, error };
@@ -288,7 +291,7 @@ export abstract class Session implements DriverSession {
     }
     this.draining?.resume();
     // 先登记再调用 interrupt/stop。同步回调也可能重入 release。
-    return this.closing = Promise.resolve().then(() => this.closeOnce()).finally(() => { this.closing = undefined; });
+    return this.closing = Promise.resolve().then(() => this.closeOnce(fastCancel)).finally(() => { this.closing = undefined; });
   }
 
   // 只订阅一次原承诺。声明失败或超时不能当作退出，迟到的确认也不能重发 stop。
@@ -305,7 +308,7 @@ export abstract class Session implements DriverSession {
     throw error;
   }
 
-  private async closeOnce() {
+  private async closeOnce(fastCancel = false) {
     if (this.waiting) throw this.waiting.error;
     let failure: { error: unknown } | undefined;
     if (!this.stopped) {
@@ -315,7 +318,7 @@ export abstract class Session implements DriverSession {
         try { await bounded(ready); } catch (e) { this.defer(ready, e); }
       }
       if (this.turn) {
-        await this.interrupt().catch(() => {});
+        await this.interrupt(fastCancel ? { fastCancel: true } : undefined).catch(() => {});
         this.interrupted = true;
         this.finish('cancelled');
       }
@@ -405,7 +408,7 @@ export function createDriver(type: Family, ctx: DriverContext, cli: Cli | undefi
     s.onClose = () => sessions.delete(s);
     try {
       await s.open();
-      if (s.native && !spec.ephemeral) s.emit({ kind: 'native', data: s.native });
+      if (s.native && spec.spec.persistence !== 'ephemeral') s.emit({ kind: 'native', data: s.native });
       return s;
     } catch (e) {
       await s.close().catch(error => s.report(error));
@@ -419,8 +422,19 @@ export function createDriver(type: Family, ctx: DriverContext, cli: Cli | undefi
       const fresh = o?.fresh === true;
       const current = probes.get(a.accountId);
       if (current && (!fresh || current.fresh)) return current.promise;
-      const spec: DriverStart = { sessionId: randomUUID(), account: a, cwd: ctx.workDir, kind: 'oneshot', ephemeral: true,
-        unattended: true, systemPrompt: '', resources: { revision: '', tools: { only: [] }, skills: [], mcp: [], cosyeeTools: [] } };
+      const sessionId = randomUUID();
+      const spec: DriverStart = { sessionId, account: a, cwd: ctx.workDir,
+        systemPrompt: '', resources: { revision: '', tools: { only: [] }, skills: [], mcp: [], cosyeeTools: [] },
+        spec: buildSessionSpec({
+          engine: type,
+          mode: 'oneshot',
+          sessionId,
+          cwd: ctx.workDir,
+          account: { type, machine: ctx.machine, accountId: a.accountId },
+          ephemeral: true,
+          unattended: true,
+          toolPolicy: { only: [] },
+        }) };
       if (fresh) freshModelProbes.add(spec);
       const entry = { fresh, promise: (async () => {
         const s = await start(spec, () => {});
@@ -435,8 +449,20 @@ export function createDriver(type: Family, ctx: DriverContext, cli: Cli | undefi
     },
     async inventory(account, { cwd, resources }) {
       // 只握手，不发 prompt。清单取扩展或 MCP 的实际返回值。
-      const s = await start({ sessionId: randomUUID(), account, cwd: cwd || ctx.workDir, kind: 'chat', ephemeral: true,
-        unattended: false, systemPrompt: '', resources }, () => {});
+      const sessionId = randomUUID();
+      const resolvedCwd = cwd || ctx.workDir;
+      const s = await start({ sessionId, account, cwd: resolvedCwd,
+        systemPrompt: '', resources,
+        spec: buildSessionSpec({
+          engine: type,
+          mode: 'chat',
+          sessionId,
+          cwd: resolvedCwd,
+          account: { type, machine: ctx.machine, accountId: account.accountId },
+          ephemeral: true,
+          unattended: false,
+          toolPolicy: resources.tools,
+        }) }, () => {});
       let inventory: DriverInventory;
       try { inventory = await s.inventory(); }
       catch (e) {

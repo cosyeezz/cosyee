@@ -119,7 +119,7 @@ export function createLegacySessionPort(deps: LegacySessionDeps): LegacySessionP
       }
       if (sent.state === 'unavailable') {
         store.finishIntent(s, MARK, r.runId);
-        return { state: 'unavailable', cause: sent.cause };
+        return { state: 'unavailable', cause: sent.cause, ...(sent.reason ? { reason: sent.reason } : {}) };
       }
       accountId = sent.accountId;
       release = sent.release;

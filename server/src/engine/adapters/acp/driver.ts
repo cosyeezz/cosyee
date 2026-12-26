@@ -4,6 +4,7 @@ import path from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { preferContextWindow, resolveContextWindow, type ContextWindowInput, type ContextWindowResult, type ContextWindowSource, type EngineBackgroundTask, type EngineContextUsage, type EngineModel, type EngineUsage } from '@cosyee/shared';
 import { fault, type DriverCompactOptions, type DriverContext, type DriverInventory, type DriverPatch, type DriverStart } from '../../contract.js';
+import type { SessionSpec } from '../../spec.js';
 import { shorten } from '../../shared/toolOutput.js';
 import { resultHook } from '../codebuddy/hook.js';
 import { identityEnv } from '../codex/common/resources.js';
@@ -57,6 +58,7 @@ function permission(params: Json, reject = false) {
 }
 
 export class AcpSession extends Session {
+  private readonly sessionSpec: SessionSpec;
   private sid = '';
   private cancelUntil = 0;
   private settling?: AbortController;
@@ -98,12 +100,13 @@ export class AcpSession extends Session {
 
   constructor(readonly type: Acp, ctx: DriverContext, cli: Cli, s: DriverStart, emit: Emit, dir: string) {
     super(ctx, cli, s, emit, dir, type);
+    this.sessionSpec = s.spec;
   }
 
   async boot(compact?: EngineContextUsage) {
     const s = this.spec;
     const env = environment(s.account);
-    if (s.kind === 'delegate' || s.kind === 'automation') Object.assign(env, identityEnv(s));
+    Object.assign(env, identityEnv(this.sessionSpec));
     const extra: Json = {};
     const text = this.type === 'kirocli' ? '' : systemText(s);
     let args: string[];
@@ -113,7 +116,7 @@ export class AcpSession extends Session {
       await this.bridge.listen();
       this.bridge.shape = (params, signal) => this.shape(params, signal, shaping);
     }
-    const tuning = s.kind === 'delegate' && !s.ephemeral ? s.resources.tuning : undefined;
+    const tuning = this.sessionSpec.launch.tuning ? s.resources.tuning : undefined;
     if (this.type === 'codebuddy') {
       args = await codeBuddyArgs(this.dir, s.resources.tools, text, shaping ? await resultHook(this.dir, this.bridge.pipe) : undefined, tuning);
       const g = await this.ctx.host.call('accountGeneration', {}, { sessionId: s.sessionId }).catch(() => null);
@@ -139,7 +142,7 @@ export class AcpSession extends Session {
     this.closingRpc = undefined;
     const rpc = this.rpc = spawnRpc(this.ctx, this.cli, args, s.cwd, env);
     rpc.reverse = async (method, params) => {
-      if (method === 'session/request_permission') return permission(params, s.ephemeral || s.kind === 'oneshot');
+      if (method === 'session/request_permission') return permission(params, this.sessionSpec.persistence === 'ephemeral' || Boolean(this.sessionSpec.launch.textOnly));
       if (this.type === 'kirocli' && s.account.auth !== 'cli' && method === '_kiro/auth/getAccessToken')
         return this.ctx.host.call('kiro.accessToken', {});
     };
@@ -178,7 +181,7 @@ export class AcpSession extends Session {
     await this.apply({ model: want, effort: this.effort });
     if (this.type === 'kirocli') {
       await this.set('contentCollection', 'disabled');
-      if (!s.ephemeral) await remember(s, this.sid);
+      if (this.sessionSpec.persistence !== 'ephemeral') await remember(s, this.sid);
     }
     this.compactBlocked = false;
     // load 产生的旧消息和旧用量不混入当前回合。cosyee/turn/* 由引擎宿主/假 CLI 模拟自发回合（后台任务后续轮）。

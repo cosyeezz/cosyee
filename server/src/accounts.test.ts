@@ -17,6 +17,7 @@ import { syncMcp } from './accounts/mcp-sync.js';
 import { claudeEnv, setClaudeApiResolver } from './claude/bin.js';
 import { createHandler } from './http.js';
 import { activeConfigDir, projectsDir, setActiveConfigDir } from './paths.js';
+import { SessionStore } from './session/store.js';
 import { StateStore, Workspaces } from './workspaces.js';
 
 vi.mock('node:child_process', async importOriginal => {
@@ -195,6 +196,7 @@ class FakeProc extends EventEmitter {
 
 function makeAccounts(opts: { running?: number | Record<string, number>; extraDeps?: Partial<AccountsDeps> } = {}) {
   const store = openStore(path.join(tmp, 'state.json'));
+  const sessionStore = new SessionStore({ state: store, enginesFile: path.join(tmp, 'session-engines.json') });
   const events: string[] = [];
   /** 最近一次部分停止的匹配函数 */
   let stopMatch: ((id: string | null) => boolean) | null = null;
@@ -226,12 +228,15 @@ function makeAccounts(opts: { running?: number | Record<string, number>; extraDe
       proc = new FakeProc();
       return proc as unknown as ChildProcess;
     },
+    boundAccount: (id) => sessionStore.boundClaudeAccount(id),
+    boundClaudeAccountIds: () => sessionStore.boundClaudeAccountIds(),
     ...opts.extraDeps,
   });
+  sessionStore.setClaudeAccountChecker((id) => accounts.isAccountAvailable(id));
   instances.push(accounts);
   setClaudeApiResolver((id, dir) => accounts.resolveApi(id, dir));
   accounts.init();
-  return { store, accounts, events, proc: () => proc!, env: () => env!, stopMatch: () => stopMatch };
+  return { store, sessionStore, accounts, events, proc: () => proc!, env: () => env!, stopMatch: () => stopMatch };
 }
 
 function seedBuddy(store: StateStore, id = 'buddy001') {
@@ -609,7 +614,7 @@ describe('Accounts', () => {
 
   it('普通 API 文件暂不可读时保留观测，地址漂移或缺失时拒绝回退到残留订阅', async () => {
     let now = 100;
-    const { accounts, store } = makeAccounts({ extraDeps: { now: () => ++now } });
+    const { accounts, sessionStore, store } = makeAccounts({ extraDeps: { now: () => ++now } });
     const id = await accounts.saveApi({ baseUrl: 'https://example.test/private', apiKey: 'fake-value' });
     const key = { family: 'claude' as const, id };
     const row = () => store.accountDb.get(key)!;
@@ -617,7 +622,7 @@ describe('Accounts', () => {
     const file = path.join(dir, 'cosyee-api.json');
     const observe = () => accounts.observeStatus(id, row().generation, new AbortController().signal);
     loginFiles(dir, 'stale', 'Stale');
-    accounts.bind('s', id);
+    sessionStore.bind('s', { engine: 'claude', accountId: id });
     await observe();
     const original = row();
     expect(original.observation?.login.status).toBe('loggedIn');
@@ -644,7 +649,7 @@ describe('Accounts', () => {
     const { id, dir } = addAccount(a, 'stored', 'Stored');
     const bound = await accounts.saveApi({ baseUrl: 'https://bound.test', apiKey: 'mock-bound' });
     expect(store.accountDb.get({ family: 'claude', id })?.api).toBeUndefined();
-    accounts.bind('session', id);
+    a.sessionStore.bind('session', { engine: 'claude', accountId: id });
     const list = async () => (mode === '同步' ? accounts.list() : await accounts.listAsync()).list;
     const file = path.join(dir, 'cosyee-api.json');
     const boundFile = path.join(accounts.dirFor(bound)!, 'cosyee-api.json');
@@ -1723,10 +1728,10 @@ describe('Accounts', () => {
   it('会话绑定账号：绑定的会话不随默认账号变；没绑定的跟默认账号', async () => {
     loginFiles(base, 'u-default', 'Main');
     const a = makeAccounts({ running: { [DEFAULT_ID]: 1 } });
-    const { accounts, events, store } = a;
+    const { accounts, sessionStore, events, store } = a;
     const work = addAccount(a, 'u-work', 'Work', '工作');
 
-    accounts.bind('s-old', DEFAULT_ID);
+    sessionStore.bind('s-old', { engine: 'claude', accountId: DEFAULT_ID });
     accounts.setDefaultAccount(work.id); // 默认账号有会话在跑也不拦
     expect(events).toEqual(['refresh']);
     expect(activeConfigDir()).toBe(work.dir);
@@ -1740,7 +1745,7 @@ describe('Accounts', () => {
     expect(accounts.boundAccount('s-new')).toBeNull();
 
     // 去掉绑定后跟默认账号
-    accounts.unbind('s-old');
+    sessionStore.unbind('s-old');
     expect(accounts.resolve('s-old')).toEqual({ id: work.id, dir: work.dir });
     expect(store.state.accounts.sessions['s-old']).toBeUndefined();
   });
@@ -1748,11 +1753,11 @@ describe('Accounts', () => {
   it('resolve：绑定账号停用 / 未登录 / 目录没了都拒绝运行，不改绑定', async () => {
     loginFiles(base, 'u-default', 'Main');
     const a = makeAccounts();
-    const { accounts, store } = a;
+    const { accounts, sessionStore, store } = a;
     const w1 = addAccount(a, 'u-w1', 'W1');
     const w2 = addAccount(a, 'u-w2', 'W2');
     accounts.setDefaultAccount(w2.id);
-    accounts.bind('s1', w1.id);
+    sessionStore.bind('s1', { engine: 'claude', accountId: w1.id });
     expect(accounts.resolve('s1')).toEqual({ id: w1.id, dir: w1.dir });
 
     store.setAccountDisabled('claude', w1.id, true);
@@ -1780,15 +1785,15 @@ describe('Accounts', () => {
     const a = makeAccounts();
     const first = addAccount(a, 'old', 'Old');
     const second = addAccount(a, 'next', 'Next');
-    a.accounts.bind('s', first.id);
+    a.sessionStore.bind('s', { engine: 'claude', accountId: first.id });
     a.store.setAccountDisabled('claude', first.id, true);
-    expect(() => a.accounts.bind('s', first.id)).toThrow(/重新选择/);
-    expect(() => a.accounts.bind('s', 'missing')).toThrow(/重新选择/);
+    expect(() => a.sessionStore.bind('s', { engine: 'claude', accountId: first.id })).toThrow(/重新选择/);
+    expect(() => a.sessionStore.bind('s', { engine: 'claude', accountId: 'missing' })).toThrow(/重新选择/);
     expect(a.accounts.sessionAccountState('s')).toEqual({ id: first.id, missing: true });
     await a.accounts.remove(first.id);
-    expect(() => a.accounts.bind('s', first.id)).toThrow();
+    expect(() => a.sessionStore.bind('s', { engine: 'claude', accountId: first.id })).toThrow();
     expect(a.accounts.boundAccount('s')).toBe(first.id);
-    a.accounts.bind('s', second.id);
+    a.sessionStore.bind('s', { engine: 'claude', accountId: second.id });
     expect(a.accounts.resolve('s')).toEqual(second);
   });
 
@@ -1796,9 +1801,9 @@ describe('Accounts', () => {
     loginFiles(base, 'u-default', 'Main');
     const running: Record<string, number> = {};
     const a = makeAccounts({ running });
-    const { accounts, events, store } = a;
+    const { accounts, sessionStore, events, store } = a;
     const two = addAccount(a, 'u-2', 'Two');
-    accounts.bind('s1', two.id);
+    sessionStore.bind('s1', { engine: 'claude', accountId: two.id });
     expect(accounts.resolve('s1').id).toBe(two.id);
     running[two.id] = 1;
     await expect(accounts.remove(two.id)).rejects.toThrow(/正在执行/);
@@ -2135,7 +2140,7 @@ describe('Accounts', () => {
     const dirLogin = mkHist('login001', 500, '登录中重复', 'u-same');
 
     accounts.setDefaultAccount('dupdef01');
-    accounts.bind('s-bound', 'rm000001');
+    a.sessionStore.bind('s-bound', { engine: 'claude', accountId: 'rm000001' });
     running['busy0001'] = 1;
     const loginJob = accounts.startLogin({ accountId: 'login001' });
 
@@ -2850,7 +2855,7 @@ describe('Accounts', () => {
     const a = makeAccounts();
     const { accounts, store } = a;
     const w1 = addAccount(a, 'u-w1', 'Work1');
-    accounts.bind('s-def', DEFAULT_ID);
+    a.sessionStore.bind('s-def', { engine: 'claude', accountId: DEFAULT_ID });
 
     expect(accounts.list().list.map((x) => x.id)).toEqual([DEFAULT_ID, w1.id]);
     await accounts.remove(DEFAULT_ID);

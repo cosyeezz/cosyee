@@ -24,7 +24,7 @@ describe('Claude 超强模式', () => {
       if (m.t === 'settings') settings.push(m.applied);
     } } as never);
     async function turn(text: string, config: SessionConfig) {
-      h.manager['configs']!.set(SID, config);
+      h.sessionStore.setConfig(SID, config);
       send(h, text, config, !f.received().length);
       await until(() => h.errors.length || f.received().some(t => t.includes(text)), text);
       expect(h.errors).toEqual([]);
@@ -38,7 +38,7 @@ describe('Claude 超强模式', () => {
     f.release();
     await until(() => f.starts().slice(mark).some((s, i, all) => i > 0 && !s.compactProc && all[i - 1]!.compactProc), '压缩后未换回普通进程');
     await idle(h);
-    send(h, '压缩后继续', h.manager['configs']!.get(SID)!);
+    send(h, '压缩后继续', h.sessionStore.configOf(SID)!);
     await until(() => f.received().some(t => t.includes('压缩后继续')), '压缩后的消息未送达');
     await idle(h);
   }
@@ -49,7 +49,7 @@ describe('Claude 超强模式', () => {
     const initial = { ...CONFIG, ultracode: !ultracode };
     const next = { ...CONFIG, ultracode };
     async function turn(text: string, config: SessionConfig, isNew = false) {
-      h.manager['configs']!.set(SID, config);
+      h.sessionStore.setConfig(SID, config);
       send(h, text, config, isNew);
       await until(() => h.errors.length || f.received().some(t => t.includes(text)), text);
       expect(h.errors).toEqual([]);
@@ -97,7 +97,7 @@ describe('Claude 超强模式', () => {
     await h.close();
     const next = f.boot(home);
     next.recover();
-    const saved = next.manager['configs']!.get(SID)!;
+    const saved = next.sessionStore.configOf(SID)!;
     expect(saved.ultracode).toBe(true);
     send(next, '重启续聊', saved);
     await until(() => f.received().some(t => t.includes('重启续聊')));

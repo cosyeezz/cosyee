@@ -21,6 +21,7 @@ import { identityEnv } from '../adapters/codex/common/resources.js';
 import { executeAgent } from '../consumers/automation.js';
 import { fault, type DriverEvent, type DriverProcess, type DriverSession, type DriverSpawnOptions, type DriverStart, type EngineAdapter } from '../contract.js';
 import { createHostTestRegistry } from '../runtime/testing.js';
+import { testSessionSpec } from '../testing/specFixture.js';
 import { createDelegateBackends, legacyDelegate } from './delegateBackend.js';
 import { createLegacySessionPort, type LegacySessionDeps } from './legacySession.js';
 import { piEnvironment } from './piLaunch.js';
@@ -283,7 +284,7 @@ describe('B1：无父会话子进程身份与浏览器权限隔离', () => {
     if (r1.state !== 'done') throw new Error(`${engine} legacy r1 failed: ${JSON.stringify(r1)}`);
     expect(starts).toHaveLength(2);
     const first = starts[1]!;
-    expect(first.spec.kind).toBe('delegate');
+    expect(first.spec.spec.origin.source).toBe('peer');
     expect(first.spec.parent).toEqual({ taskId: 'run_1' });
     expect(first.env.COSYEE_SESSION_ID).toBeUndefined();
     expect(first.env.COSYEE_TASK_ID).toBe('run_1');
@@ -500,10 +501,18 @@ rl.on('line', line => {
   });
 
   it('checkTabPermission：旧定时接管、缺任务号委派与 automation 均不得接管用户页签；主会话仍可接管', () => {
-    const legacyCaller = identityEnv({ sessionId: 'sess-legacy-1', kind: 'delegate', parent: { taskId: 'run_perm_1' } }).COSYEE_BROWSER_CALLER!;
-    const fallbackCaller = identityEnv({ sessionId: 'sess-no-task', kind: 'delegate' }).COSYEE_BROWSER_CALLER!;
-    const autoCaller = identityEnv({ sessionId: 'sess-auto-1', kind: 'automation' }).COSYEE_BROWSER_CALLER!;
-    const chatCaller = identityEnv({ sessionId: 'sess-main-1', kind: 'chat' }).COSYEE_BROWSER_CALLER!;
+    const legacyCaller = identityEnv(
+      testSessionSpec('codex', 'delegate', { sessionId: 'sess-legacy-1', parent: { taskId: 'run_perm_1' } }),
+    ).COSYEE_BROWSER_CALLER!;
+    const fallbackCaller = identityEnv(
+      testSessionSpec('codex', 'delegate', { sessionId: 'sess-no-task' }),
+    ).COSYEE_BROWSER_CALLER!;
+    const autoCaller = identityEnv(
+      testSessionSpec('codex', 'automation', { sessionId: 'sess-auto-1' }),
+    ).COSYEE_BROWSER_CALLER!;
+    const chatCaller = identityEnv(
+      testSessionSpec('codex', 'chat', { sessionId: 'sess-main-1' }),
+    ).COSYEE_BROWSER_CALLER!;
 
     for (const c of [legacyCaller, fallbackCaller, autoCaller]) {
       expect(isSessionCaller(c)).toBe(false);
@@ -545,7 +554,7 @@ rl.on('line', line => {
       expect(createdSid).toBeTruthy();
 
       const startNew = starts.at(-1)!;
-      expect(startNew.spec.kind).toBe('automation');
+      expect(startNew.spec.spec.origin.source).toBe('host');
       expect(startNew.env.COSYEE_SESSION_ID).toBe(createdSid);
       expect(startNew.env.COSYEE_TASK_ID).toBeUndefined();
       expect(startNew.env.COSYEE_BROWSER_CALLER).toBe(browserCallerOf(createdSid));
@@ -570,7 +579,7 @@ rl.on('line', line => {
       expect(rReuse.status).toBe('ok');
 
       const startReuse = starts.at(-1)!;
-      expect(startReuse.spec.kind).toBe('automation');
+      expect(startReuse.spec.spec.origin.source).toBe('host');
       expect(startReuse.env.COSYEE_SESSION_ID).toBe(createdSid);
       expect(startReuse.env.COSYEE_TASK_ID).toBeUndefined();
       expect(startReuse.env.COSYEE_BROWSER_CALLER).toBe(browserCallerOf(createdSid));

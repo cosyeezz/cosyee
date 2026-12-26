@@ -8,6 +8,7 @@ import { createResourceResolver } from '../engine/resources/application.js';
 import type { ResourceRequest } from '../engine/contract.js';
 import { renderSkillBlock } from '../skillMention.js';
 import { readSkillDetail } from '../skillDetail.js';
+import { testResourceRequest } from '../engine/testing/specFixture.js';
 
 function setup(){
   const folder=fs.mkdtempSync(path.join(os.tmpdir(),'cosyee-entry-'));
@@ -29,7 +30,7 @@ function setup(){
   const overrides:Record<string,'on'|'off'|'user-invocable-only'>={};
   const scope={configDir,cwd,pluginDir,skillOverrides:overrides};
   const resolver=createResourceResolver(()=>({configDir,pluginDir,definitions:[],policy:{skills:overrides},prompt:()=>''}));
-  const request:ResourceRequest={type:'codex',cwd,accountId:'demo',kind:'main',unattended:false,ephemeral:false};
+  const request:ResourceRequest=testResourceRequest({type:'codex',cwd,accountId:'demo',kind:'chat',unattended:false,ephemeral:false});
   return {home,cwd,configDir,native,project,global,overrides,scope,resolver,request,add,dir};
 }
 afterEach(()=>vi.restoreAllMocks());

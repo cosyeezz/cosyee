@@ -2,9 +2,11 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { afterEach, beforeEach, expect, it } from 'vitest';
+import type { SessionKind } from '@cosyee/shared';
 import { sessionCallerOf } from '../../browser/caller.js';
 import { createCodexDriver } from '../adapters/codex/driver.js';
 import type { DriverContext, DriverStart } from '../contract.js';
+import { testSessionSpec } from '../testing/specFixture.js';
 import { localSpawn } from './localProcess.js';
 
 const KEYS = ['COSYEE_SESSION_ID', 'COSYEE_TASK_ID', 'COSYEE_BROWSER_CALLER'];
@@ -45,7 +47,7 @@ afterEach(async () => {
 });
 
 /** 经真实驱动和真实 localSpawn 启动假 Codex 子进程，返回子进程自己看到的环境与线程配置 */
-async function start(spec: Pick<DriverStart, 'sessionId' | 'kind' | 'parent'>) {
+async function start(o: { sessionId: string; kind: SessionKind; parent?: DriverStart['parent'] }) {
   const win = process.platform === 'win32';
   const script = path.join(root, 'codex.cjs'), command = path.join(root, win ? 'codex.cmd' : 'codex');
   fs.writeFileSync(script, source);
@@ -65,7 +67,10 @@ async function start(spec: Pick<DriverStart, 'sessionId' | 'kind' | 'parent'>) {
   const session = await driver.start({
     account: { accountId: 'a', home, env: {} }, cwd: root, systemPrompt: '',
     resources: { revision: '1', skills: [], mcp: [], tools: {}, cosyeeTools: [] },
-    unattended: spec.kind !== 'chat', ephemeral: false, ...spec,
+    sessionId: o.sessionId, parent: o.parent,
+    spec: testSessionSpec('codex', o.kind, {
+      sessionId: o.sessionId, parent: o.parent, unattended: o.kind !== 'chat',
+    }),
   }, () => {});
   closing.push(() => session.close());
   const seen = JSON.parse(fs.readFileSync(process.env.TEST_CODEX_SEEN!, 'utf8')) as {

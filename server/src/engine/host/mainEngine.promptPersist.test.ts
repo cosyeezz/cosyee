@@ -22,7 +22,7 @@ describe('M8：关闭/排空关闭/换号保留未答复卡片，答复/撤回/�
     await until(() => h.manager['runners'].get(SID)?.status === 'idle');
 
     const cfg = kind === 'PLANCARD' ? { ...CONFIG, permissionMode: 'plan' as const } : CONFIG;
-    h.manager['configs']!.set(SID, cfg);
+    h.sessionStore.setConfig(SID, cfg);
     const secondId = crypto.randomUUID();
     h.manager['sendInternal'](SID, h.cwd, `${kind} 进行中`, cfg, {
       msgId: secondId,

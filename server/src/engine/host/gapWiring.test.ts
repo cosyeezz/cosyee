@@ -8,6 +8,7 @@ import { fault } from '../contract.js';
 import { REQUIRED_CAPS, type EngineModel } from '@cosyee/shared';
 import { createCodexDriver } from '../adapters/codex/driver.js';
 import { createAgyDriver } from '../adapters/agy/driver.js';
+import { testSessionSpec } from '../testing/specFixture.js';
 import { createHostTestRegistry } from '../runtime/testing.js';
 import { GenericDelegateBackend } from './delegateBackend.js';
 import { DualApplication } from './application.js';
@@ -252,9 +253,7 @@ describe('块 8 补缺口：模型强刷、完整字段与旧响应防覆盖', (
       account: acc,
       cwd,
       systemPrompt: '',
-      kind: 'delegate',
-      unattended: false,
-      ephemeral: false,
+      spec: testSessionSpec('agy', 'delegate', { sessionId: 'agy-sess-1', unattended: false }),
       resources: { revision: 'r1', tools: {}, skills: [], mcp: [], cosyeeTools: [] },
     }, () => {});
     expect(hostCalls).toContainEqual({ op: 'procReady', payload: { pid: 503 } });
@@ -360,8 +359,9 @@ describe('块 8 补缺口：Codex 额度回写、账号探测、换代隔离与�
     // 4. 可选方法 thread/compact/start 返回 -32601 时压缩失败但不标记整个池协议不兼容
     const compactEvents: Array<{ kind: string; data?: any }> = [];
     const sess = await driver.start({
-      cwd, sessionId: 'gap-compact', kind: 'delegate', account: acc, systemPrompt: '',
-      unattended: false, ephemeral: false, resources: { revision: '1', skills: [], mcp: [], tools: {}, cosyeeTools: [] },
+      cwd, sessionId: 'gap-compact', account: acc, systemPrompt: '',
+      spec: testSessionSpec('codex', 'delegate', { sessionId: 'gap-compact', unattended: false }),
+      resources: { revision: '1', skills: [], mcp: [], tools: {}, cosyeeTools: [] },
     }, e => compactEvents.push(e));
     await sess.compact!({});
     await new Promise(r => setTimeout(r, 20));

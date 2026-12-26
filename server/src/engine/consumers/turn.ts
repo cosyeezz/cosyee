@@ -9,24 +9,26 @@ export interface TurnOptions {
   onEvent?: (event: EngineEvent) => void;
   /** session.send 即将执行或已完成时的通知，用于区分发送前失败、发送抛错与已投递。 */
   onSendState?: (state: 'sending' | 'sent') => void;
+  /** 中断时是否走急停宽限（仅对支持该属性的引擎生效）。 */
+  fastCancel?: boolean | (() => boolean);
 }
 
 export type TurnResult = EngineTurnEnd & { turnId: string };
 
 /** 不能用无条件 interrupt，出队和中断之间可能已经轮到下一条。 */
-async function requestStop(session: EngineSession, id: string) {
+async function requestStop(session: EngineSession, id: string, fastCancel?: boolean) {
   if (await session.unqueue(id)) return 'withdrawn';
   const { turn } = session.state();
   if (!turn?.messageIds.includes(id)) return false;
-  return session.interrupt({ turnId: turn.turnId });
+  return session.interrupt({ turnId: turn.turnId, ...(fastCancel ? { fastCancel: true } : {}) });
 }
 
 export async function cancelMessage(session: EngineSession, messageId: string) {
   return Boolean(await requestStop(session, messageId));
 }
 
-async function stopTracked(session: EngineSession, id: string, track: boolean): Promise<StopEvidence> {
-  const action = await requestStop(session, id);
+async function stopTracked(session: EngineSession, id: string, track: boolean, fastCancel?: boolean): Promise<StopEvidence> {
+  const action = await requestStop(session, id, fastCancel);
   if (action === 'withdrawn') return action;
   const result = stoppedOutcome(session, id);
   if (!track || !action || result !== 'unknown') return result;
@@ -68,14 +70,15 @@ function matches(turn: EngineTurn | null, id: string) {
 
 /** 先记发送前的水位，短回合可能在 send 返回前已经结束。只认消息所属回合的 turn.end。 */
 export async function runTurn(
-  { session, info }: Binding, message: EngineMessage, { signal, onEvent, onStopEvidence, onSendState }: TurnOptions = {},
+  { session, info }: Binding, message: EngineMessage, { signal, onEvent, onStopEvidence, onSendState, fastCancel }: TurnOptions = {},
 ): Promise<TurnResult> {
   signal?.throwIfAborted();
   const id = message.messageId;
   let pending: Promise<StopEvidence> | undefined;
   const abort = () => {
     if (pending) return;
-    pending = stopTracked(session, id, !!onStopEvidence).catch(() => 'unknown' as const);
+    const fast = typeof fastCancel === 'function' ? fastCancel() : Boolean(fastCancel);
+    pending = stopTracked(session, id, !!onStopEvidence, fast).catch(() => 'unknown' as const);
     onStopEvidence?.('pending');
   };
   signal?.addEventListener('abort', abort, { once: true });

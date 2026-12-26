@@ -28,7 +28,7 @@ it.each([
   expect(runner(h).queueItems().map(q => q.text)).toEqual(['插话']);
   f.release();
   await until(() => f.received().length === 2 && runner(h).status === 'idle');
-  runner(h).inject('通知', h.manager['configs']!.get(SID)!);
+  runner(h).inject('通知', h.sessionStore.configOf(SID)!);
   await until(() => f.received().length === 3 && runner(h).status === 'idle');
   expect(f.received()).toEqual(sent);
 }, 30_000);

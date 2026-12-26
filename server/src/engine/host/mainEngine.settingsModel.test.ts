@@ -46,14 +46,14 @@ describe('新引擎项1：模型与思考强度', () => {
     const r = h.manager['runners'].get(SID)!;
     r.shutdown();
     await until(() => r.exited && !h.manager['runners'].has(SID), `${engine} 空闲回收`);
-    h.manager['sendInternal'](SID, h.cwd, '回收后', h.manager['configs']!.get(SID)!, { msgId: crypto.randomUUID(), mode: 'later' });
+    h.manager['sendInternal'](SID, h.cwd, '回收后', h.sessionStore.configOf(SID)!, { msgId: crypto.randomUUID(), mode: 'later' });
     await until(() => f.readTrace().some(t => t.user === '回收后') && idle(), `${engine} 回收后`);
     expect(f.readTrace().find(t => t.user === '回收后')).toMatchObject({ model: nextCfg.model, effort: nextCfg.effort });
 
     // 3. 重启后续聊：子进程应收到新模型与新强度
     await h.close();
     h = f.boot();
-    h.manager['sendInternal'](SID, h.cwd, '重启后', h.manager['configs']!.get(SID)!, { msgId: crypto.randomUUID(), mode: 'later' });
+    h.manager['sendInternal'](SID, h.cwd, '重启后', h.sessionStore.configOf(SID)!, { msgId: crypto.randomUUID(), mode: 'later' });
     await until(() => f.readTrace().some(t => t.user === '重启后') && h.manager['runners'].get(SID)?.status === 'idle', `${engine} 重启后`);
     expect(f.readTrace().find(t => t.user === '重启后')).toMatchObject({ model: nextCfg.model, effort: nextCfg.effort });
   }, 45_000);
@@ -75,14 +75,14 @@ describe('新引擎项1：模型与思考强度', () => {
     const firstRunner = h.manager['runners'].get(SID)!;
     await h.manager.applyToolProfile({ tools: { NotebookEdit: false } }, 'live');
     expect(firstRunner.resetPending).toBe(true);
-    h.manager['sendInternal'](SID, h.cwd, '/compact', h.manager['configs']!.get(SID)!, { msgId: crypto.randomUUID(), mode: 'later' });
+    h.manager['sendInternal'](SID, h.cwd, '/compact', h.sessionStore.configOf(SID)!, { msgId: crypto.randomUUID(), mode: 'later' });
     await until(() => f.readTrace().some(t => t.user === '/compact'), 'claude compact');
     await until(() => {
       const cur = h.manager['runners'].get(SID);
       return cur !== undefined && cur !== firstRunner && cur.status === 'idle';
     }, 'claude 压缩重建');
 
-    h.manager['sendInternal'](SID, h.cwd, '压缩后', h.manager['configs']!.get(SID)!, { msgId: crypto.randomUUID(), mode: 'later' });
+    h.manager['sendInternal'](SID, h.cwd, '压缩后', h.sessionStore.configOf(SID)!, { msgId: crypto.randomUUID(), mode: 'later' });
     // 停用工具后的第一条消息带一句变更说明，正文在最后
     const after = () => f.readTrace().find(t => t.user?.endsWith('压缩后'));
     await until(() => after() && idle(), 'claude 压缩后');
@@ -105,7 +105,7 @@ describe('新引擎项1：模型与思考强度', () => {
     h.manager.handle(client, { t: 'config', sessionId: SID, config: nextCfg });
     expect(f.readConfigs()[SID]).toMatchObject({ model: nextCfg.model, effort: nextCfg.effort });
 
-    h.manager['sendInternal'](SID, h.cwd, '第2轮', h.manager['configs']!.get(SID)!, { msgId: crypto.randomUUID(), mode: 'later' });
+    h.manager['sendInternal'](SID, h.cwd, '第2轮', h.sessionStore.configOf(SID)!, { msgId: crypto.randomUUID(), mode: 'later' });
     await until(() => f.readTrace().some(t => t.user === '第2轮') && idle(), `${engine} 第2轮`);
     expect(f.readTrace().find(t => t.user === '第2轮')).toMatchObject({ model: nextCfg.model, effort: nextCfg.effort });
 
@@ -113,14 +113,14 @@ describe('新引擎项1：模型与思考强度', () => {
     const r = h.manager['runners'].get(SID)!;
     r.shutdown();
     await until(() => r.exited && !h.manager['runners'].has(SID), `${engine} 空闲回收`);
-    h.manager['sendInternal'](SID, h.cwd, '回收后', h.manager['configs']!.get(SID)!, { msgId: crypto.randomUUID(), mode: 'later' });
+    h.manager['sendInternal'](SID, h.cwd, '回收后', h.sessionStore.configOf(SID)!, { msgId: crypto.randomUUID(), mode: 'later' });
     await until(() => f.readTrace().some(t => t.user === '回收后') && idle(), `${engine} 回收后`);
     expect(f.readTrace().find(t => t.user === '回收后')).toMatchObject({ model: nextCfg.model, effort: nextCfg.effort });
 
     // 重启后
     await h.close();
     h = f.boot();
-    h.manager['sendInternal'](SID, h.cwd, '重启后', h.manager['configs']!.get(SID)!, { msgId: crypto.randomUUID(), mode: 'later' });
+    h.manager['sendInternal'](SID, h.cwd, '重启后', h.sessionStore.configOf(SID)!, { msgId: crypto.randomUUID(), mode: 'later' });
     await until(() => f.readTrace().some(t => t.user === '重启后') && h.manager['runners'].get(SID)?.status === 'idle', `${engine} 重启后`);
     expect(f.readTrace().find(t => t.user === '重启后')).toMatchObject({ model: nextCfg.model, effort: nextCfg.effort });
   }, 45_000);
@@ -170,7 +170,7 @@ describe('新引擎项1：模型与思考强度', () => {
     expect(cfgBroadcasts.at(-1)?.config).toMatchObject({ model: nextCfg.model, effort: nextCfg.effort });
 
     // 发送下一轮消息，子进程不应收到第二次 setModel 或重复 effortLevel
-    h.manager['sendInternal'](SID, h.cwd, '第2轮', h.manager['configs']!.get(SID)!, { msgId: crypto.randomUUID(), mode: 'later' });
+    h.manager['sendInternal'](SID, h.cwd, '第2轮', h.sessionStore.configOf(SID)!, { msgId: crypto.randomUUID(), mode: 'later' });
     await until(() => f.readTrace().some(t => t.user === '第2轮') && idle(), 'claude 第2轮');
     const traces = f.readTrace();
     expect(traces.filter(t => t.setModel === nextCfg.model)).toHaveLength(1);
@@ -226,7 +226,7 @@ describe('新引擎项1：模型与思考强度', () => {
     expect(patchRes.status).toBe(200);
 
     // 再发一轮确认引擎内部队列排空，且配置与引擎一致
-    h.manager['sendInternal'](SID, h.cwd, '第2轮', h.manager['configs']!.get(SID)!, { msgId: crypto.randomUUID(), mode: 'later' });
+    h.manager['sendInternal'](SID, h.cwd, '第2轮', h.sessionStore.configOf(SID)!, { msgId: crypto.randomUUID(), mode: 'later' });
     await until(() => f.readTrace().some(t => t.user === '第2轮') && idle(), 'claude 第2轮');
     const info = (await h.getSession()).body.info;
     expect(f.readConfigs()[SID]).toMatchObject({ model: info.model, effort: info.effort });
@@ -235,7 +235,7 @@ describe('新引擎项1：模型与思考强度', () => {
     // 重启后保持最终生效的值
     await h.close();
     h = f.boot();
-    h.manager['sendInternal'](SID, h.cwd, '重启后', h.manager['configs']!.get(SID)!, { msgId: crypto.randomUUID(), mode: 'later' });
+    h.manager['sendInternal'](SID, h.cwd, '重启后', h.sessionStore.configOf(SID)!, { msgId: crypto.randomUUID(), mode: 'later' });
     await until(() => f.readTrace().some(t => t.user === '重启后') && h.manager['runners'].get(SID)?.status === 'idle', 'claude 重启后');
     expect(f.readTrace().find(t => t.user === '重启后')).toMatchObject({ model: info.model, effort: info.effort });
   }, 45_000);
@@ -284,7 +284,7 @@ describe('新引擎项1：模型与思考强度', () => {
     // 先发起慢的改 A（PATCH），不等 A 回执立刻改 B，再等 A 回执到达时检查 runner.config 不被改回 A，并发消息
     const patchA = h.patchSession({ model: cfgA.model, effort: cfgA.effort });
     h.manager.handle({ send: () => {} } as never, { t: 'config', sessionId: SID, config: cfgB });
-    h.manager['sendInternal'](SID, h.cwd, '在途', h.manager['configs']!.get(SID)!, { msgId: crypto.randomUUID(), mode: 'later' });
+    h.manager['sendInternal'](SID, h.cwd, '在途', h.sessionStore.configOf(SID)!, { msgId: crypto.randomUUID(), mode: 'later' });
     expect((await patchA).status).toBe(200);
     // A 的回执到达后，runner.config 仍须是 B（不能被 A 改回）
     expect(runner.config).toMatchObject(cfgB);
@@ -299,7 +299,7 @@ describe('新引擎项1：模型与思考强度', () => {
 
     await h.close();
     h = f.boot();
-    h.manager['sendInternal'](SID, h.cwd, '重启后', h.manager['configs']!.get(SID)!, { msgId: crypto.randomUUID(), mode: 'later' });
+    h.manager['sendInternal'](SID, h.cwd, '重启后', h.sessionStore.configOf(SID)!, { msgId: crypto.randomUUID(), mode: 'later' });
     await until(() => f.readTrace().some(t => t.user === '重启后') && h.manager['runners'].get(SID)?.status === 'idle', '重启后');
     expect(f.readTrace().find(t => t.user === '重启后')).toMatchObject(cfgB);
   }, 45_000);

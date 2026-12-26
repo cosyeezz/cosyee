@@ -4,7 +4,8 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { agentSystemPrompt, BUILTIN_AGENTS, resolveAgent } from './agents.js';
-import { DelegateJobs, formatProgressText } from './jobs.js';
+import { DelegateJobs } from './jobs.js';
+import { formatProgressText } from './format.js';
 import { DELEGATE_SEND_TOOL, DELEGATE_TOOLS, delegateTool, REQUEST_COMPACTION_TOOL } from './mcp.js';
 import type { RunnerInit } from '../claude/runnerTypes.js';
 import type { ResourceRequest } from '../engine/contract.js';
@@ -28,6 +29,7 @@ import {
   systemNotesText,
   toolOverrides,
 } from './texts.js';
+import { testResourceRequest } from '../engine/testing/specFixture.js';
 
 const assets = vi.hoisted(() => ({ dir: null as string | null }));
 vi.mock('../skillAssets.js', async (importOriginal) => ({
@@ -527,7 +529,7 @@ describe('生产工具定义覆盖与会话内冻结', () => {
         account: { id: 'acc-1', dir: path.join(tmp, 'empty-config') },
       } as unknown as RunnerInit,
     });
-    const req: ResourceRequest = {
+    const req: ResourceRequest = testResourceRequest({
       type: engine,
       accountId: 'acc-1',
       sessionId,
@@ -535,12 +537,12 @@ describe('生产工具定义覆盖与会话内冻结', () => {
       kind: 'chat',
       ephemeral: false,
       unattended: false,
-    };
+    });
     return {
       tools,
       req,
       unregister,
-      resolve: (patch: Partial<ResourceRequest> = {}) => tools.resources.resolve({ ...req, ...patch }),
+      resolve: (patch: Partial<ResourceRequest> = {}) => tools.resources.resolve(testResourceRequest({ ...req, ...patch })),
     };
   }
 
@@ -724,7 +726,7 @@ describe('生产工具定义覆盖与会话内冻结', () => {
         account: { id: 'acc-1', dir: path.join(tmp, 'empty-config') },
       } as unknown as RunnerInit,
     };
-    const req: ResourceRequest = {
+    const req: ResourceRequest = testResourceRequest({
       type: 'claude',
       accountId: 'acc-1',
       sessionId: 'sess-guidance',
@@ -732,7 +734,7 @@ describe('生产工具定义覆盖与会话内冻结', () => {
       kind: 'chat',
       ephemeral: false,
       unattended: false,
-    };
+    });
     const beforeInputs = startInputs(ctx);
     const beforePrompt = appResources(ctx, req).prompt();
     expect(beforePrompt).toContain('不重做；不合格用 delegate_send 在原会话纠正。');

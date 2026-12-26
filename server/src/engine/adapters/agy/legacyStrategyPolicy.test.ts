@@ -6,6 +6,7 @@ import { expect, it, vi } from 'vitest';
 import type { OpenSession } from '@cosyee/shared';
 import type { EngineRegistry } from '../../contract.js';
 import { openSession } from '../../consumers/session.js';
+import { testSessionSpec } from '../../testing/specFixture.js';
 import { agyAgentFile, agyAgentForSpec, agyAgentForTools, ensureAgentFile } from './agents.js';
 import { fixture, legacy, prompt } from './legacyStrategyFixture.js';
 
@@ -24,10 +25,12 @@ it.each(modes)('消费者 %s 的无人值守标记与实际 Agent、ACP 提问�
   const registry = { get: async () => ({ machine: 'local', open }) } as unknown as EngineRegistry;
   await openSession(registry, { type: 'agy', cwd: f.spec.cwd }, kind);
   const spec = open.mock.calls[0][0];
-  expect(spec).toMatchObject({ kind, unattended, ephemeral: kind === 'oneshot' });
+  const { policy, persistence } = testSessionSpec('agy', spec.kind, { unattended: spec.unattended, ephemeral: spec.ephemeral });
+  const ephemeral = persistence === 'ephemeral';
+  expect([spec.kind, policy.interactive, ephemeral]).toEqual([kind, !unattended, kind === 'oneshot']);
   const s = await f.start({
     kind: spec.kind, unattended: spec.unattended, ephemeral: spec.ephemeral,
-    resources: { ...f.spec.resources, tools: spec.ephemeral ? { only: [] } : {} },
+    resources: { ...f.spec.resources, tools: ephemeral ? { only: [] } : {} },
   });
   const [peer] = f.peers;
   expect(peer.agent(f.spec.cwd, tools)).toBe(s.native?.extra?.agent);

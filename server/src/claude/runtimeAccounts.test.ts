@@ -34,15 +34,26 @@ afterEach(async () => {
 
 function session(options: Partial<SessionAccounts>, extra: Partial<ManagerOptions> = {}) {
   const accounts: SessionAccounts = {
-    resolve: vi.fn(() => ({ id: 'other', dir: null })), prepare: vi.fn(), bind: vi.fn(),
+    resolve: vi.fn(() => ({ id: 'other', dir: null })), prepare: vi.fn(),
     ...options,
+  };
+  const sessionStore = {
+    bind: vi.fn(),
+    unbind: vi.fn(),
+    binding: vi.fn(() => ({ engine: 'claude' as const })),
+    resolveExistingBinding: vi.fn(() => ({ engine: 'claude' as const })),
+    knownEngineId: vi.fn(() => 'claude' as const),
+    hasEngineBinding: vi.fn(() => false),
+    isRebuilt: vi.fn(() => false),
+    configOf: vi.fn(() => null),
+    setConfig: vi.fn(),
   };
   manager = new Manager({
     dual: testDual(),
     dots: { markUnread: vi.fn(), setBackground: vi.fn(), isRunning: () => false, getInflight: () => undefined } as unknown as ManagerOptions['dots'],
-    sessions: {} as ManagerOptions['sessions'], deferRecover: true, accounts, ...extra,
+    sessions: {} as ManagerOptions['sessions'], deferRecover: true, accounts, sessionStore: sessionStore as never, ...extra,
   });
-  return { manager, accounts };
+  return { manager, accounts, sessionStore };
 }
 
 it.each([
@@ -208,7 +219,7 @@ it('失效绑定拦截启动、队列和委派恢复，不改绑或清理历史'
   expect(locateSync).not.toHaveBeenCalled();
   expect(accounts.resolve).not.toHaveBeenCalled();
   expect(accounts.prepare).not.toHaveBeenCalled();
-  expect(accounts.bind).not.toHaveBeenCalled();
+  expect(manager['sessionStore']!.bind).not.toHaveBeenCalled();
 });
 
 it('旧解析器回落到其他账号时，准备目录和对齐之前拒绝执行', () => {
@@ -221,7 +232,7 @@ it('旧解析器回落到其他账号时，准备目录和对齐之前拒绝执�
 });
 
 it('已发送的会话不能通过新建标记或草稿入口换绑，迟到的旧实例也不能覆盖绑定', async () => {
-  const { manager, accounts } = session({ boundAccount: () => 'original' }, {
+  const { manager, sessionStore } = session({ boundAccount: () => 'original' }, {
     sessions: { locate: vi.fn(async () => null) } as unknown as ManagerOptions['sessions'],
   });
   manager['profiles'].bind('old', manager['profiles'].current().id);
@@ -229,7 +240,7 @@ it('已发送的会话不能通过新建标记或草稿入口换绑，迟到的�
   expect(() => manager['newSessionConfig']('old', { account: 'next', config })).toThrow('会话已开始');
   await expect(manager.setDraftAccount('old', dir, 'next')).rejects.toThrow('会话已开始');
   manager['bindRunnerAccount']('old', { accountId: 'late' } as Parameters<Manager['bindRunnerAccount']>[1]);
-  expect(accounts.bind).not.toHaveBeenCalled();
+  expect(sessionStore.bind).not.toHaveBeenCalled();
 });
 
 it('委派恢复按账号族读取宿主的实时停用状态', () => {

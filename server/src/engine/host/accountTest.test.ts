@@ -8,6 +8,7 @@ import { StateStore } from '../../workspaces.js';
 import { AccountSites } from '../adapters/claude/accounts.js';
 import { ClaudeSession } from '../adapters/claude/session.js';
 import type { DriverContext, DriverEvent, DriverStart, EngineAdapter, EngineDriver } from '../contract.js';
+import { testDriverStart } from '../testing/specFixture.js';
 import { accountReady } from '../runtime/ready.js';
 import { isTesting, testingAccount } from '../runtime/diagnostic.js';
 import { createHostTestRegistry } from '../runtime/testing.js';
@@ -305,7 +306,7 @@ describe('ClaudeSession api_retry 处理（仅限 oneshot）', () => {
   function makeSession(kind: 'oneshot' | 'chat') {
     const events: DriverEvent[] = [];
     const stop = vi.fn(async () => {});
-    const spec: DriverStart = {
+    const spec: DriverStart = testDriverStart('claude', {
       sessionId: 's1',
       account: { accountId: 'sub-1', home: process.cwd(), env: {} },
       cwd: process.cwd(),
@@ -321,7 +322,7 @@ describe('ClaudeSession api_retry 处理（仅限 oneshot）', () => {
         cosyeeTools: [],
         revision: 'r1',
       },
-    };
+    });
     const session = new ClaudeSession({} as DriverContext, spec, (e) => events.push(e));
     // 注入最小活跃 turn 与 stub cli，直接验证 system(api_retry) 分支
     const internal = session as unknown as {

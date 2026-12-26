@@ -5,6 +5,7 @@ import type { StopInfo } from '@cosyee/shared';
 import type { InternalJob, JobCtx } from '../../scheduler/index.js';
 import { fault } from '../contract.js';
 import { fakeAdapter, fixture } from '../runtime/fake-adapter.js';
+import { registerTestEngineProfile } from '../spec.js';
 import type { EngineDirectory, MainRetryActions } from './engineAvailability.js';
 import { MainRuntime, type MainRuntimeOptions } from './mainRuntime.js';
 
@@ -84,6 +85,7 @@ function setup(overrides: Partial<MainRuntimeOptions> = {}, database = ':memory:
   }
   function register(type: string) {
     const other = fakeAdapter(registry.machine, false);
+    registerTestEngineProfile(type);
     registry.register({ ...other.adapter, type, accounts: async () => (await other.adapter.accounts())
       .map(account => ({ ...account, ref: { ...account.ref, type } })) });
     engines.set(type, 'registered');

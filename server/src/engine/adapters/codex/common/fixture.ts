@@ -6,6 +6,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { expect, onTestFinished } from 'vitest';
 import type { DriverContext, DriverEvent, DriverMessage, DriverStart, EngineDriver } from '../../../contract.js';
+import { testDriverStart, type LegacyDriverStartInput } from '../../../testing/specFixture.js';
 import { createCodexDriver } from '../driver.js';
 import { createAgyDriver, type AgyOptions } from '../../agy/driver.js';
 import type { Family } from './resources.js';
@@ -44,11 +45,12 @@ export async function fixture(type: Family, limits: Limits = {}, agyOptions: Pic
       return { child, pid, exited, async stop() { child.stdin.end(); await exited; } };
     },
   };
-  const spec: DriverStart = {
+  const base: LegacyDriverStartInput = {
     cwd, sessionId: 'session', systemPrompt: 'appended', account: { accountId: 'a', env: {}, home },
     kind: 'chat', model: type === 'codex' ? 'gpt-5.5' : 'gemini-4-hydrogen', effort: 'low',
     unattended: false, ephemeral: false, resources: { revision: '1', skills: [], mcp: [], tools: {}, cosyeeTools: tools },
   };
+  const spec: DriverStart = testDriverStart(type, base);
   const driver: EngineDriver = type === 'codex'
     ? createCodexDriver(ctx, { limits })
     : createAgyDriver(ctx, { limits, retryMs: [5, 5], ...agyOptions });
@@ -57,7 +59,8 @@ export async function fixture(type: Family, limits: Limits = {}, agyOptions: Pic
     expect(processes.size).toBe(0);
     await rm(cwd, { recursive: true, force: true, maxRetries: 3 });
   });
-  const start = (overrides?: Partial<DriverStart>) => driver.start({ ...spec, ...overrides }, e => events.push(e));
+  const start = (overrides?: Partial<LegacyDriverStartInput>) =>
+    driver.start(testDriverStart(type, { ...base, ...overrides }), e => events.push(e));
   const wire = async (): Promise<Json[]> => (await readFile(path.join(cwd, type === 'codex' ? 'rpc.jsonl' : 'wire'), 'utf8'))
     .trim().split('\n').map(line => JSON.parse(line));
   type EventData = { [K in DriverEvent['kind']]: Extract<DriverEvent, { kind: K }>['data'] };
