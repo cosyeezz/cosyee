@@ -4,12 +4,9 @@
 import path from 'node:path';
 import {
   type DelegateAccountGroup,
-  delegateCompactEvent,
-  type DelegateCompactPhase,
   type DelegateJobInfo,
   type DelegateNotification,
   type DelegateSendMode,
-  delegateRouteOf,
   type OrphanProcess,
 } from '@cosyee/shared';
 import { collectDescendants, listProcesses, type ProcessInfo } from '../cli/process.js';
@@ -17,7 +14,9 @@ import type { Monitor } from '../evolve/monitor.js';
 import { currentEvolveWrapper } from '../evolve/skill.js';
 import { RunAttempt } from './attempt.js';
 import { AttemptBrowserCaller } from './browserCaller.js';
-import { handleUsage, resolveAccountKind, type UsageHost } from './usage.js';
+import { resolveAccountKind } from './usage.js';
+import { emitCompact, emitWarn, type ItemUpdates, RunUpdates } from './updates.js';
+import { compactAfterHandoff, type Handoff } from './compact.js';
 import { runOptions } from './runOptions.js';
 import type { Json } from '../transcript.js';
 import {
@@ -25,15 +24,15 @@ import {
   allowedInPlanMode,
   isReadOnlyAgent,
 } from './agents.js';
-import { type BackendCompactResult, BackendError, type BackendResult, type BackendRunOptions, type DelegateBackend } from './backend.js';
-import { COMPACT_HANDOFF_PROMPT, compactResumePrompt, delegateCompactTokens } from '../engine/shared/compact.js';
+import { BackendError, type BackendResult, type BackendRunOptions } from './backend.js';
+import { COMPACT_HANDOFF_PROMPT } from '../engine/shared/compact.js';
 import { type GitRunner, taskContext } from './context.js';
 import {
   classifyFailure,
   RATE_LIMIT_MAX_WAIT_MS,
   TRANSIENT_RETRY_DELAYS_MS,
 } from './failure.js';
-import { agentParamsEvent, delegateRouteEvent, delegateWarnEvent, type RunFn } from './mcp.js';
+import type { RunFn } from './mcp.js';
 import { AcpProgress } from './progress.js';
 import { delegateQuota, routePool } from './quota.js';
 import { type DelegateIdRecord, type DelegateIndexEntry, extractTranscriptSummary, type PersistedJob, type PersistedJobs } from './record.js';
@@ -42,16 +41,12 @@ import { effectiveFailure, judgeResult, TurnRecovery } from './recovery.js';
 import { accountCandidates, groupLabel, modelForAccount } from './routes.js';
 import { mcpServersFor, readMainMcpServers, type SyncedMcp } from './mcpSync.js';
 import { injectSkills } from './skillInject.js';
-import { readGlobalInjection } from '../hello/global.js';
-import { delegatePromptEvent } from '../systemPrompt/delegate.js';
-import { evolveConfig, execIssueText, systemNotesText } from './texts.js';
+import { evolveConfig } from './texts.js';
 import {
-  COMPACT_INSTRUCTIONS,
   continuationPrompt,
   errMsg,
   extractTotalTokens,
   FG_RESTART_PAUSE_TEXT,
-  FILE_CHANGE_KINDS,
   formatHandback,
   formatProgressText,
   handbackFooter,
@@ -66,9 +61,7 @@ import {
   toolError,
   toolText,
   TRUNCATED,
-  TURN_TEXT_MAX,
 } from './format.js';
-import { isRunInBackgroundInput, toolErrorFromUpdate, toolNameFromUpdate, toolSummaryFromUpdate } from './toolSummary.js';
 import { DelegateNotifications } from './notifications.js';
 import { DelegatePersistence, toPersistedJob } from './persistence.js';
 import { resolveRecordedAgent, resolveSkills, type SkillOptions } from './agentResolution.js';
@@ -253,7 +246,7 @@ export class DelegateJobs {
   private readonly longJobMs: number;
   private readonly silentJobMs: number;
   private readonly tailThrottleMs: number;
-  private readonly steerWaitMs: number;
+  private readonly updates: RunUpdates;
   private readonly prevRunWaitMs: number;
   private readonly orphanCheckDelayMs: number;
   private readonly routing: DelegateRouting;
@@ -272,7 +265,6 @@ export class DelegateJobs {
     this.longJobMs = o.longJobMs ?? cfg.monitor.longJobMs;
     this.silentJobMs = o.silentJobMs ?? cfg.monitor.silentJobMs;
     this.tailThrottleMs = o.tailThrottleMs ?? 1000;
-    this.steerWaitMs = o.steerWaitMs ?? 30_000;
     this.prevRunWaitMs = o.prevRunWaitMs ?? 30_000;
     this.orphanCheckDelayMs = o.orphanCheckDelayMs ?? 10_000;
     this.retryDelaysMs = o.retryDelaysMs ?? TRANSIENT_RETRY_DELAYS_MS;
@@ -319,6 +311,16 @@ export class DelegateJobs {
       warn: (job, kind) => this.warn(job, kind),
       reportLongRun: (job, gen, kind) => this.reportLongRun(job, gen, kind),
     });
+    this.updates = new RunUpdates({
+      persistence: this.persistence, monitor: o.monitor, steerWaitMs: o.steerWaitMs ?? 30_000,
+      longContextTokens: this.longContextTokens, warnTokens: this.warnTokens, normFilePath,
+      draining: () => this.draining,
+      changed: () => this.changed(),
+      tailChanged: job => this.tailChanged(job),
+      scheduleDrainCancel: (job, gen, ctl) => this.scheduleDrainCancel(job, gen, ctl),
+      reportLongContext: (job, gen, tokens) => this.reportLongRun(job, gen, 'long_context', tokens),
+      warnTokensExceeded: job => this.warn(job, 'tokens'),
+    });
     this.tools = new DelegateTools({
       draining: () => this.draining,
       wrapping: () => this.wrapping,
@@ -339,7 +341,7 @@ export class DelegateJobs {
       stopJob: (job, by) => this.stopJob(job, by),
       waitGen: (gen, signal) => this.waitGen(gen, signal),
       format: result => this.format(result),
-      append: (job, text, mode) => this.append(job, text, mode),
+      append: (job, text, mode) => this.updates.append(job, text, mode),
       fullPartial,
       statsOf,
       helloMismatchNote,
@@ -364,7 +366,7 @@ export class DelegateJobs {
     if (this.wrapping || !toolUseId || !text.trim()) return false;
     const job = this.table.runningByToolUse(toolUseId);
     if (!job) return false;
-    this.append(job, text, mode);
+    this.updates.append(job, text, mode);
     return true;
   }
 
@@ -937,51 +939,6 @@ export class DelegateJobs {
     } catch { /* 上报失败不影响委派 */ }
   }
 
-  private fireSteer(job: Job): void {
-    if (job.steerTimer) {
-      clearTimeout(job.steerTimer);
-      job.steerTimer = null;
-    }
-    job.pendingSteer = false;
-    // 用户 steer 与宿主压缩同时待发时，先走压缩流程（用户消息保留在队列里，排在续接项之后）
-    if (job.pendingCompact) {
-      this.fireCompactInterrupt(job);
-      return;
-    }
-    if (isActiveState(job.state) && job.cur && !job.cur.signal.aborted) {
-      job.steered.add(job.cur);
-      job.cur.abort();
-    }
-  }
-
-  private scheduleCompactInterrupt(job: Job): void {
-    if (job.inProgressTools.size === 0) {
-      this.fireCompactInterrupt(job);
-    } else if (!job.pendingCompact) {
-      job.pendingCompact = true;
-      job.compactTimer = setTimeout(() => this.fireCompactInterrupt(job), this.steerWaitMs);
-      job.compactTimer.unref?.();
-    }
-  }
-
-  private fireCompactInterrupt(job: Job): void {
-    if (job.compactTimer) {
-      clearTimeout(job.compactTimer);
-      job.compactTimer = null;
-    }
-    job.pendingCompact = false;
-    if (this.draining) return;
-    if (isActiveState(job.state) && job.cur && !job.cur.signal.aborted) {
-      if (job.steerTimer) {
-        clearTimeout(job.steerTimer);
-        job.steerTimer = null;
-      }
-      job.pendingSteer = false;
-      job.compactAborted.add(job.cur);
-      job.cur.abort();
-    }
-  }
-
   private async sleepAbortable(job: Job, gen: Gen, ms: number): Promise<boolean> {
     if (ms <= 0) return this.live(job, gen);
     if (!this.live(job, gen)) return false;
@@ -1041,8 +998,6 @@ export class DelegateJobs {
       if (!item) break;
       const prompt = item.text;
       const compactPhase = item.compact;
-      /** 本条已因宿主压缩触发过：本轮被中断后后端回放的分步用量不再复位 / 重复触发 */
-      let compactFiredThisItem = false;
       const ctx = job.ctx!;
       // 新任务指定了目录：任务目录就是它（主会话的 ctx 只作默认）
       const jobCwd = job.cwd || ctx.cwd;
@@ -1102,13 +1057,10 @@ export class DelegateJobs {
       const emit = (evs: Json[]) => {
         if (evs.length && !this.disposed) this.o.onEvents?.(evs);
       };
-      const usage: UsageHost = {
+      const updates: ItemUpdates = {
         options: this.o, job, gen, toolUseId, progress, now: this.now, emit,
+        ctxCwd: ctx.cwd, compactPhase, compactFiredThisItem: false,
         markRunning: () => this.markRunning(job, gen), live: () => this.live(job, gen),
-      };
-      const emitCompact = (info: { phase: DelegateCompactPhase; tokens?: number; before?: number; after?: number; detail?: string; note?: string }) => {
-        if (!toolUseId || !this.live(job, gen)) return;
-        emit([delegateCompactEvent(toolUseId, { ...info, at: this.now() })]);
       };
       // 只读智能体不禁用任何工具（只读只靠提示词）；只传智能体 frontmatter 自己写的 disallowedTools
       const agentDisallowed: string[] = [];
@@ -1203,13 +1155,7 @@ export class DelegateJobs {
       }
 
       let attemptPrompt = backendPrompt;
-      let handoffDone: {
-        runner: DelegateBackend;
-        backendId: string;
-        accountId: string;
-        sessionId: string;
-        effort: string | null;
-      } | null = null;
+      let handoffDone: Handoff | null = null;
       attempt: for (;;) {
         const baseBackend = routed?.backend ?? ctx.backend;
         const defaults = routed ? routed.defaults : ctx.defaults;
@@ -1238,11 +1184,7 @@ export class DelegateJobs {
           }
           tried.group = this.routing.inferGroup(tried.runner.id, tried.accountId, routed?.group ?? rec?.group);
           tried.activate(gen);
-          const { runner, backendId: activeBackendId, group: activeGroup, monStartedTools, monBgTools, seenTools: turnSeenTools } = tried;
-          const emitWarn = (message: string) => {
-            if (!toolUseId || !this.live(job, gen)) return;
-            emit([delegateWarnEvent(toolUseId, message, this.now())]);
-          };
+          const { runner, backendId: activeBackendId, group: activeGroup } = tried;
           const { resolvedDefaults, fallbackEffort } = isNewSession
             ? runDefaults(job.agent, activeBackendId, defaults, routed?.accountDefault === true)
             : { resolvedDefaults: undefined, fallbackEffort: undefined };
@@ -1263,45 +1205,11 @@ export class DelegateJobs {
             job.fallbackNote = `${routeText(fallback.from)} 暂不可用（${fallback.reason}），已改用默认路线 ${target}`;
           }
           tried.effort = resolvedDefaults?.effort ?? fallbackEffort ?? resume?.effort ?? null;
-          // 告诉前端（并写进过程记录）这次委派实际用的后端 / 账号 / 模型：设置以后再改，已派出的委派仍按这里显示
-          const emitRoute = () => {
-            if (!toolUseId || !this.live(job, gen)) return;
-            const ev = delegateRouteEvent(toolUseId, {
-              backend: activeBackendId,
-              accountId: tried.accountId,
-              model: tried.routeModel,
-              effort: tried.effort,
-              ...(fallback ? { fallback } : {}),
-            });
-            const key = JSON.stringify(ev);
-            if (key === gen.lastRouteKey) return;
-            gen.lastRouteKey = key;
-            const rr = delegateRouteOf(ev);
-            if (rr) {
-              job.runRoute = rr;
-              this.persistence.schedulePersist(false);
-            }
-            emit([ev]);
-          };
+          const emitRoute = () => this.updates.route(updates, tried, fallback);
           emitRoute();
           const evolveCli = this.o.evolveEnabled?.() ? currentEvolveWrapper() : null;
-          // 新会话首轮：把系统提示各段存进过程记录（续接轮不再写；回退重试同一轮只写一次）
-          if (isNewSession && !isAttach && toolUseId && !job.promptRecorded && this.live(job, gen)) {
-            job.promptRecorded = true;
-            try {
-              emit([
-                delegatePromptEvent(toolUseId, {
-                  backend: activeBackendId,
-                  agentName: job.agent.name,
-                  agentPrompt: job.agent.prompt,
-                  notes: systemNotesText(),
-                  global: readGlobalInjection('sub').trim(),
-                  ...(evolveCli ? { report: execIssueText('sub', evolveCli) } : {}),
-                  context: recordedCtx,
-                  skills: job.skills.map((sk) => ({ name: sk.name, body: this.o.authorizeSkill ? '' : sk.body })),
-                }),
-              ]);
-            } catch { /* 存档失败不影响委派 */ }
+          if (isNewSession && !isAttach) {
+            this.updates.recordPrompt(updates, activeBackendId, recordedCtx, evolveCli, !!this.o.authorizeSkill);
           }
           // 主代理配置的 MCP 按后端能接收的类型带上（Claude 走配置空间同步，这里为空）；读失败不影响委派
           let syncedMcp: SyncedMcp[] = [];
@@ -1319,162 +1227,12 @@ export class DelegateJobs {
                 title: this.o.sessionId ? (this.o.titleOf?.(this.o.sessionId) ?? '') : '',
               } : undefined,
             }),
-            onStopEvidence: value => {
-              // 取消后这一轮会先返回（cur 已清空），引擎的停止确认随后才到
-              if (job.gen !== gen || (job.cur && job.cur !== ctl) || !ctl.signal.aborted || job.state !== 'stopped') return;
-              if (gen.stopEvidence && gen.stopEvidence !== 'pending') return;
-              gen.stopEvidence = value;
-              this.changed();
-            },
-            onPid: (pid) => {
-              if (job.gen === gen && Number.isInteger(pid) && pid > 0) {
-                gen.activePid = pid;
-                this.markRunning(job, gen);
-              }
-            },
-            onSession: (backendSessionId, accountId) => {
-              tried.sessionId = backendSessionId;
-              if (accountId) tried.accountId = accountId;
-              if (job.gen !== gen) return;
-              gen.activeBackendSessionId = backendSessionId;
-              if (accountId) gen.activeAccountId = accountId;
+            ...this.updates.callbacks(updates, tried, emitRoute, accountId => {
               caller.onSession(tried, activeBackendId === 'codex');
               this.markRunning(job, gen);
               emitRoute();
-              this.recordBackendSession(job, backendSessionId, accountId ?? gen.requestedAccountId, activeBackendId, activeGroup);
-            },
-            onUpdate: (u: Json) => {
-              if (!this.live(job, gen)) return;
-              this.markRunning(job, gen);
-              if (progress) emit(progress.push(u));
-              const su = u?.sessionUpdate;
-              // 有思考 / 工具调用 / 回答文字就算已经开始（只有用量事件不算）；回答文字是不是其实就是报错，出错时再看 replyIsError
-              if (su === 'tool_call' || su === 'tool_call_update' || su === 'agent_thought_chunk') tried.started = true;
-              else if (su === 'agent_message_chunk' && typeof u?.content?.text === 'string' && u.content.text.trim()) tried.sawText = true;
-              if (su === 'tool_call' || su === 'tool_call_update') {
-                const callId = u.toolCallId != null ? String(u.toolCallId) : '';
-                if (callId && typeof u.kind === 'string') job.toolKinds.set(callId, u.kind);
-                const kind = typeof u.kind === 'string' ? u.kind : (callId ? job.toolKinds.get(callId) : undefined);
-                // 仅收集工具结构化上报的文件变更（kind 为 edit/delete/move 的 locations[].path）；shell 命令改的文件无法覆盖
-                if (kind && FILE_CHANGE_KINDS.has(kind) && Array.isArray(u.locations)) {
-                  for (const loc of u.locations) {
-                    const rawPath = typeof loc?.path === 'string' ? loc.path.trim() : '';
-                    if (!rawPath) continue;
-                    job.filesChanged.add(normFilePath(rawPath, ctx.cwd));
-                  }
-                }
-                if (callId) {
-                  if (isRunInBackgroundInput(u)) monBgTools.add(callId);
-                  const isTerminal =
-                    u.status === 'completed' ||
-                    u.status === 'failed' ||
-                    u.status === 'backgrounded' ||
-                    u.status === 'cancelled' ||
-                    u.status === 'canceled';
-                  if (isTerminal) {
-                    job.inProgressTools.delete(callId);
-                    if (this.draining && job.drainPendingCancel && job.inProgressTools.size === 0) {
-                      this.scheduleDrainCancel(job, gen, ctl);
-                    } else if (job.pendingCompact && job.inProgressTools.size === 0) {
-                      this.fireCompactInterrupt(job);
-                    } else if (job.pendingSteer && job.inProgressTools.size === 0) {
-                      this.fireSteer(job);
-                    }
-                  } else {
-                    job.inProgressTools.add(callId);
-                    if (this.draining) job.drainPendingCancel = true;
-                  }
-                  if (su === 'tool_call') {
-                    if (gen.firstToolAt === undefined) gen.firstToolAt = Date.now();
-                    if (!turnSeenTools.has(callId)) {
-                      turnSeenTools.add(callId);
-                      job.toolCalls += 1;
-                      this.persistence.schedulePersist(false);
-                    }
-                  }
-                  const isBgEnd = u.status === 'backgrounded' || (u.status === 'completed' && monBgTools.has(callId));
-                  const isCancelledEnd = u.status === 'cancelled' || u.status === 'canceled';
-                  if (isBgEnd || isCancelledEnd) gen.hadCancelledOrBackgrounded = true;
-                  const mon = this.o.monitor;
-                  if (mon) {
-                    const monId = `${gen.jobId}:${callId}`;
-                    const summary = toolSummaryFromUpdate(u);
-                    if (su === 'tool_call') {
-                      if (!monStartedTools.has(callId)) {
-                        monStartedTools.add(callId);
-                        mon.start({
-                          id: monId,
-                          sessionId: this.o.sessionId ?? '',
-                          scope: 'delegate',
-                          jobId: gen.jobId,
-                          conversationId: job.conversationId,
-                          backend: activeBackendId,
-                          agent: job.agent.name,
-                          tool: toolNameFromUpdate(u),
-                          summary,
-                        });
-                      } else if (summary) {
-                        mon.update(monId, { summary });
-                      }
-                    } else if (summary) {
-                      mon.update(monId, { summary });
-                    }
-                    if (isBgEnd) mon.end(monId, 'backgrounded');
-                    else if (isCancelledEnd) mon.end(monId, 'cancelled');
-                    else if (u.status === 'completed') mon.end(monId, 'ok');
-                    else if (u.status === 'failed') mon.end(monId, 'error', toolErrorFromUpdate(u));
-                  }
-                }
-              }
-              const t = u?.content?.type === 'text' && typeof u.content.text === 'string' ? u.content.text : '';
-              if (su === 'agent_message_chunk' && t) {
-                job.turnText += t;
-                if (job.turnText.length > TURN_TEXT_MAX) job.turnText = job.turnText.slice(-TURN_TEXT_MAX);
-                job.tail = job.turnText.slice(-TAIL_MAX);
-                this.tailChanged(job);
-              }
-            },
-            onModel: (m: { model: string; effort?: string | null }) => {
-              if (m.effort !== undefined) tried.effort = m.effort ?? null;
-              if (m.model) tried.actualModel = m.model;
-              this.markRunning(job, gen);
-              emitRoute();
-              if (!progress || !this.live(job, gen)) return;
-              progress.model = m.model;
-              emit([agentParamsEvent(toolUseId, m.model, m.effort)]);
-            },
-            onUsage: (point, win, extra) => {
-              tried.usagePoints++;
-              handleUsage(usage, tried, point, win, (ctxTokens) => {
-                if (ctxTokens !== undefined) {
-                  if (this.live(job, gen) && ctxTokens > this.longContextTokens) {
-                    this.reportLongRun(job, gen, 'long_context', ctxTokens);
-                  }
-                  const compactThreshold = delegateCompactTokens();
-                  if (ctxTokens < compactThreshold) {
-                    if (compactPhase !== 'handoff' && !compactFiredThisItem && job.compactAwaitDrop) job.compactAwaitDrop = false;
-                  } else if (
-                    this.live(job, gen) &&
-                    !this.draining &&
-                    compactPhase !== 'handoff' &&
-                    typeof runner.compact === 'function' &&
-                    !job.compactDisabled &&
-                    !job.compactAwaitDrop &&
-                    !job.pendingCompact &&
-                    !compactFiredThisItem
-                  ) {
-                    compactFiredThisItem = true;
-                    job.compactAwaitDrop = true;
-                    emitCompact({ phase: 'triggered', tokens: ctxTokens });
-                    this.scheduleCompactInterrupt(job);
-                  }
-                }
-                if (this.live(job, gen) && job.lastContextTokens !== undefined && job.lastContextTokens > this.warnTokens) this.warn(job, 'tokens');
-              }, extra);
-            },
-            onWarn: (message: string) => {
-              emitWarn(message);
-            },
+              this.recordBackendSession(job, tried.sessionId, accountId ?? gen.requestedAccountId, activeBackendId, activeGroup);
+            }),
           };
           if (!this.live(job, gen)) return;
           if (this.o.useAccount && runner.id !== 'remote') {
@@ -1540,8 +1298,7 @@ export class DelegateJobs {
             this.pauseJob(job, gen, 'paused');
             return;
           }
-          const extraTools = Math.max(0, r.toolCalls - turnSeenTools.size);
-          if (extraTools > 0) job.toolCalls += extraTools;
+          this.updates.reconcileTools(job, tried, r.toolCalls);
           const tok = extractTotalTokens(r.usage);
           if (tok !== undefined) job.totalTokens = (job.totalTokens ?? 0) + tok;
           // 排队的追加会接着跑新的 prompt：前面的回答也要留在最终结果里
@@ -1554,7 +1311,7 @@ export class DelegateJobs {
           const warnIfZeroUsage = () => {
             if (tried.usagePoints > 0) return;
             if (!tried.started && !tried.sawText && r.toolCalls === 0 && !reply.trim()) return;
-            emitWarn(
+            emitWarn(updates,
               `本轮有模型输出或工具调用但零用量点（backend=${activeBackendId}, account=${tried.accountId}, model=${tried.routeModel ?? 'unknown'}, session=${r.sessionId || tried.sessionId || 'unknown'}）`,
             );
           };
@@ -1593,7 +1350,7 @@ export class DelegateJobs {
             // 交接轮回答不并入 job.responses（不进最终结果），保存为 job.compactNote 随任务持久化
             job.compactNote = reply.trim();
             this.persistence.schedulePersist(true);
-            emitCompact({ phase: 'handoff', note: job.compactNote });
+            emitCompact(updates, { phase: 'handoff', note: job.compactNote });
             handoffDone = {
               runner,
               backendId: activeBackendId,
@@ -1758,7 +1515,7 @@ export class DelegateJobs {
           if (compactPhase === 'handoff') {
             job.compactDisabled = true;
             job.turnText = '';
-            emitCompact({ phase: 'failed', detail: `交接轮失败：${action.detail}` });
+            emitCompact(updates, { phase: 'failed', detail: `交接轮失败：${action.detail}` });
           }
           this.endGen(job, gen, { state: 'error', response: '', error, conv, ...(stale ? { stale } : {}) });
           return;
@@ -1769,130 +1526,23 @@ export class DelegateJobs {
             if (job.browserRelease === cleanup) delete job.browserRelease;
           }
           tried.clear(job);
-          // 旧一代的进度块由还活着的那一代收尾：这里关掉会把新一代正在跑的工具标成中断
-          if (this.live(job, gen)) {
-            if (this.o.monitor?.runningFor(gen.jobId)) {
-              gen.hadCancelledOrBackgrounded = true;
-              this.o.monitor.cancelOpen({ jobId: gen.jobId });
-            }
-            if (progress) emit(progress.finish());
-          }
+          this.updates.finish(updates);
         }
         break;
       }
 
       // 交接轮正常结束 → 调后端按需压缩 → 插续接轮到队首
       if (handoffDone) {
-        if (!this.live(job, gen)) {
-          if (this.closing) this.stopJob(job, 'abort', true);
-          return;
-        }
-        if (this.draining) {
-          this.pauseJob(job, gen, 'paused');
-          return;
-        }
-        const compactCtl = new AbortController();
-        job.cur = compactCtl;
-        job.compacting = true;
-        job.compactRunning = true;
-        job.tail = '正在压缩上下文…';
-        this.changed();
-        emitCompact({ phase: 'compacting' });
-        let compactResult: BackendCompactResult;
-        try {
-          if (!handoffDone.runner.compact || !handoffDone.sessionId) {
-            compactResult = {
-              ok: false,
-              detail: !handoffDone.sessionId ? 'missing sessionId' : 'backend does not support compact',
-            };
-          } else {
-            const { runner, backendId, accountId, sessionId } = handoffDone;
-            const bound = this.persistence.getId(job.conversationId);
-            try {
-              if (!this.live(job, gen)) return;
-              const current = ctx.backendFor ? ctx.backendFor(backendId)
-                : ctx.backend.id === backendId ? ctx.backend : ctx.routeDeps?.backendFor(backendId);
-              if (gen.activeRunner !== runner || runner.id !== backendId ||
-                  bound?.backend !== backendId || (bound.accountId ?? 'default') !== accountId || bound.sessionId !== sessionId ||
-                  current !== runner) {
-                throw new Error('委派交接会话已变化');
-              }
-              this.routing.checkUse(job, backendId, accountId);
-              const status = this.routing.checkResumeAccount(runner, accountId) ?? runner.availability?.();
-              if (!(status?.ok ?? runner.available())) throw new Error('委派账号不可用');
-            } catch {
-              this.endGen(job, gen, { state: 'error', response: '', error: '委派交接会话或账号不可用', conv: job.conversationId });
-              return;
-            }
-            compactResult = await handoffDone.runner.compact({
-              taskId: job.conversationId, parentSessionId: this.o.sessionId,
-              cwd: jobCwd,
-              sessionId: handoffDone.sessionId,
-              accountId: handoffDone.accountId,
-              instructions: COMPACT_INSTRUCTIONS,
-              signal: compactCtl.signal,
-              onUpdate: (u: Json) => {
-                if (!this.live(job, gen)) return;
-                this.markRunning(job, gen);
-                if (progress) emit(progress.push(u));
-              },
-              onUsage: (point, win) => handleUsage(usage, handoffDone!, point, win),
-              onWarn: (message: string) => {
-                if (!toolUseId || !this.live(job, gen)) return;
-                emit([delegateWarnEvent(toolUseId, message, this.now())]);
-              },
-            });
-          }
-        } catch (e) {
-          if (!this.live(job, gen)) {
-            if (this.closing) this.stopJob(job, 'abort', true);
-            return;
-          }
-          if (job.drainAborted.has(compactCtl) || this.draining) {
-            this.pauseJob(job, gen, 'paused');
-            return;
-          }
-          if (compactCtl.signal.aborted) {
-            return;
-          }
-          compactResult = { ok: false, detail: errMsg(e) };
-        } finally {
-          job.compactRunning = false;
-          job.compacting = false;
-          if (job.cur === compactCtl) job.cur = null;
-          if (this.live(job, gen) && progress) emit(progress.finish());
-        }
-        if (!this.live(job, gen)) {
-          if (this.closing) this.stopJob(job, 'abort', true);
-          return;
-        }
-        if (job.drainAborted.has(compactCtl) || this.draining) {
-          this.pauseJob(job, gen, 'paused');
-          return;
-        }
-        const note = job.compactNote ?? '';
-        if (compactResult.ok) {
-          emitCompact({
-            phase: 'compacted',
-            ...(compactResult.before !== undefined ? { before: compactResult.before } : {}),
-            ...(compactResult.after !== undefined ? { after: compactResult.after } : {}),
-            ...(compactResult.detail ? { detail: compactResult.detail } : {}),
-          });
-        } else {
-          job.compactDisabled = true;
-          emitCompact({
-            phase: 'failed',
-            ...(compactResult.before !== undefined ? { before: compactResult.before } : {}),
-            ...(compactResult.after !== undefined ? { after: compactResult.after } : {}),
-            ...(compactResult.detail ? { detail: compactResult.detail } : {}),
-          });
-        }
-        job.queue.unshift({ text: compactResumePrompt(note, compactResult.ok), steer: false, compact: 'resume' });
-        emitCompact({
-          phase: 'resumed',
-          detail: compactResult.ok ? '已压缩并续接' : '压缩未完成，带交接笔记续接',
+        const resume = await compactAfterHandoff(updates, handoffDone, {
+          ctx, cwd: jobCwd, persistence: this.persistence, routing: this.routing,
+          closing: () => this.closing, draining: () => this.draining, changed: () => this.changed(),
+          stopSilently: () => this.stopJob(job, 'abort', true),
+          pause: () => this.pauseJob(job, gen, 'paused'),
+          unavailable: () => this.endGen(job, gen, {
+            state: 'error', response: '', error: '委派交接会话或账号不可用', conv: job.conversationId,
+          }),
         });
-        this.persistence.schedulePersist(false);
+        if (!resume) return;
         continue turn;
       } else {
         job.compacting = false;
@@ -2133,33 +1783,6 @@ export class DelegateJobs {
       this.notifications.notify(job, by === 'user' ? 'stopped' : 'error', `${base}${foot ? `\n${foot}` : ''}`, timeout ? '超时' : undefined);
     }
     return true;
-  }
-
-  /** 追加消息：steer 打断当前 prompt（若有进行中工具则等它结束或超时）并改发这条，queue 排在后面。返回实际生效的方式 */
-  private append(job: Job, text: string, mode: DelegateSendMode): DelegateSendMode {
-    // 后端会话还没建立 / 当前没有在飞的 prompt 时没法打断，退化成排队
-    // 控制器已被停止（旧一代还没退出、新一代还没开始）：没有能打断的一轮，只能排队
-    const canSteer = mode === 'steer' && !job.compacting && !!job.cur && !job.cur.signal.aborted && !!this.persistence.getId(job.conversationId)?.sessionId;
-    if (!canSteer) {
-      job.queue.push({ text, steer: false, visible: true });
-      this.persistence.schedulePersist(false);
-      this.changed();
-      return 'queue';
-    }
-    // 还没发出去的首条 prompt 始终排第一
-    let i = job.queue[0]?.initial ? 1 : 0;
-    while (job.queue[i]?.steer) i++;
-    job.queue.splice(i, 0, { text, steer: true, visible: true });
-    if (job.inProgressTools.size === 0) {
-      this.fireSteer(job);
-    } else if (!job.pendingSteer) {
-      job.pendingSteer = true;
-      job.steerTimer = setTimeout(() => this.fireSteer(job), this.steerWaitMs);
-      job.steerTimer.unref?.();
-    }
-    this.persistence.schedulePersist(false);
-    this.changed();
-    return 'steer';
   }
 
   // ───────────── 等待 / 通知辅助 ─────────────

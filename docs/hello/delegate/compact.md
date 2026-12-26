@@ -2,6 +2,9 @@
 paths:
   - server/src/engine/shared/compact.ts
   - server/src/delegate/jobs.ts
+  - server/src/delegate/compact.ts
+  - server/src/delegate/updates.ts
+  - server/src/delegate/usage.ts
   - server/src/delegate/backend.ts
   - server/src/engine/host/delegateBackend.ts
   - server/src/engine/adapters/acp/driver.ts
@@ -33,9 +36,9 @@ paths:
 
 - **阈值与提示词**（`server/src/engine/shared/compact.ts:4-34`）：`delegateCompactTokens()` 默认 `DELEGATE_AUTO_COMPACT_TOKENS = 190_000`，可用环境变量 `COSYEE_DELEGATE_COMPACT_TOKENS`（≥1000 整数，测试/验证用）覆盖；`nativeCompactTokens(window)` 返回 `max(190000, floor(window * 0.9))`；`COMPACT_HANDOFF_PROMPT` 与 `compactResumePrompt(note, compacted)` 定义交接与续接提示。
 - **宿主编排**（`server/src/delegate/jobs.ts`）：
-  - **触发与去重**（`jobs.ts:3957-3968`）。上下文达到阈值且后端支持压缩时，`compactFiredThisItem` 保证一个队列项只触发一次。交接轮不触发，也不清除 `compactAwaitDrop`，避免 agy 回放用量导致重复中断。
+  - **触发与去重**（`updates.ts` 的 `RunUpdates.request`）。上下文达到阈值且后端支持压缩时，`compactFiredThisItem` 保证一个队列项只触发一次。交接轮不触发，也不清除 `compactAwaitDrop`，避免 agy 回放用量导致重复中断。
   - **中断与交接**。`scheduleCompactInterrupt` 等工具结束或 `steerWaitMs` 超时，`fireCompactInterrupt` 中断本轮并标记 `compactAborted`。交接回复存入 `job.compactNote`，不进入最终结果。交接和压缩期间 `compacting` 屏蔽 steer，排空可取消正在压缩的请求。
-  - **失败处理**（`jobs.ts:4476`）。交接轮失败会结束当前任务并报错。交接成功后调用 `runner.compact()`，即使压缩失败也用 `compactNote` 续接，并停用该任务后续宿主压缩。
+  - **失败处理**（`jobs.ts`、`compact.ts`）。交接轮失败会结束当前任务并报错。交接成功后 `compactAfterHandoff` 复核绑定、账号占用、后端实例和可用性，不符则报错。通过后调用 `runner.compact()`，即使压缩失败也用 `compactNote` 续接，并停用该任务后续宿主压缩。
   - **过程事件与前端**：`DELEGATE_COMPACT_SUBTYPE = 'cosyee_delegate_compact'`（`shared/src/protocol.ts`，phase：`triggered`/`handoff`/`compacting`/`compacted`/`failed`/`resumed`，`formatDelegateCompactStep` 格式化）；`record.ts` 落盘，`web/src/core/reducer/live.ts` 与 `history.ts` 渲染为步骤文本。
 - **后端接口与引擎适配**：`DelegateBackend.compact?`（`backend.ts:161`）返回 `{ ok, before?, after?, detail? }`，失败返回 `ok:false` 不抛错（取消可抛）。七种委派统一由 `GenericDelegateBackend.compact`（`engine/host/delegateBackend.ts:1158`）转调新引擎对应驱动的 `compact()`。
 - **各后端压缩与原生兜底**：
