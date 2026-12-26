@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { basename, join } from 'node:path';
 import { afterEach, expect, it, vi } from 'vitest';
-import { AUTO_CONTINUE_TEXT, MAIN_ENGINE_IDS, type MainEngineId, type CompressionProgress, type EngineCompaction } from '@cosyee/shared';
+import { AUTO_CONTINUE_TEXT, formatDelegateNotification, MAIN_ENGINE_IDS, type MainEngineId, type CompressionProgress, type EngineCompaction } from '@cosyee/shared';
 import type { RunnerInit, TurnEndInfo } from '../../claude/runnerTypes.js';
 import { DelegateJobs } from '../../delegate/jobs.js';
 import { PromptStore } from '../../claude/promptStore.js';
@@ -20,11 +20,11 @@ const done: Compact = emit => { emit(event('running')); emit(event('done')); };
 const failed: Compact = emit => { emit(event('running')); emit(event('failed')); };
 
 /** 真运行时加模拟驱动。同一个 database 再开一次就是重启 */
-async function open(o: { engine?: MainEngineId; claude?: boolean; jobs?: DelegateJobs; database?: string; compact?: Compact; compacted?: boolean; notes?: string; agy?: boolean; promptStore?: PromptStore; inputs?: () => StartInputs } = {}) {
+async function open(o: { sessionId?: string; engine?: MainEngineId; claude?: boolean; jobs?: DelegateJobs; database?: string; compact?: Compact; compacted?: boolean; notes?: string; agy?: boolean; promptStore?: PromptStore; inputs?: () => StartInputs } = {}) {
   const database = o.database ?? join(process.env.COSYEE_HOME!, randomUUID() + '.sqlite');
   const f = fixture(true, { database });
   const { store } = f.registry;
-  const sessionId = o.agy ? basename(database, '.sqlite') : 's';
+  const sessionId = o.sessionId ?? (o.agy ? basename(database, '.sqlite') : 's');
   const type = o.engine ?? (o.claude ? 'claude' : o.agy ? 'agy' : f.type);
   if (!o.database) store.save({ sessionId, kind: 'chat', account: { type, machine: f.registry.machine, accountId: 'a' },
     cwd: '/work', model: 'one', revision: 0, createdAt: 1, lastActiveAt: 1,
@@ -99,18 +99,36 @@ it.each(['question', 'plan'] as const)('重启恢复旧 %s 卡，双击只续跑
   expect(again.asked()).toEqual([]);
 });
 
+type Harness = Awaited<ReturnType<typeof open>>;
+async function sendAndWait(h: Harness, text: string) {
+  const count = h.f.requests.length;
+  h.main.send(text, config);
+  await expect.poll(() => h.f.requests.length > count && h.main.status === 'idle', { interval: 10 }).toBe(true);
+  return h.asked().at(-1)!;
+}
+
+async function finishCompact(h: Harness) {
+  const doneCount = () => h.progress.filter(p => p.phase === 'done').length;
+  const count = doneCount();
+  h.main.send('/compact 保留重点', config);
+  await expect.poll(doneCount, { interval: 10, timeout: 3000 }).toBe(count + 1);
+}
+
 it.each(MAIN_ENGINE_IDS)('%s 摘要无编号时只补回本会话未读引用，不重发通知或注入结果正文', async engine => {
   const id = 'res_' + 'a'.repeat(32);
   const readId = 'res_' + 'b'.repeat(32);
-  const jobs = new DelegateJobs({ sessionId: 's', results: { readResult: async key => `正文-${key}` },
+  const sessionId = randomUUID();
+  const jobs = new DelegateJobs({ sessionId, results: { readResult: async key => `正文-${key}` },
     persist: { load: () => ({ jobs: [], pendingNotifications: [], unreadNotifications: [id, readId].map(resultId => ({
       resultId, result: '', conversationId: 'finished', status: 'done', description: '已结束',
     })) }), save: async () => {} } as never });
   vi.spyOn(jobs, 'list').mockReturnValue(['running', 'resuming'].map(state => ({ state, conversationId: `job-${state}`, description: state })) as never);
   const read = (result_id: string) => jobs.callTool('delegate_result', { result_id }, {} as never, 'tool', new AbortController().signal);
   await read(readId);
-  const h = await open({ engine, jobs, notes: '没有编号的摘要' });
-  const text = h.main.compactContext()!;
+  const h = await open({ sessionId, engine, jobs, notes: '没有编号的摘要' });
+  await sendAndWait(h, '开始');
+  await finishCompact(h);
+  const text = await sendAndWait(h, '继续');
   expect(text).toContain('没有编号的摘要');
   expect(text).toContain('job-running');
   expect(text).toContain('job-resuming');
@@ -118,6 +136,7 @@ it.each(MAIN_ENGINE_IDS)('%s 摘要无编号时只补回本会话未读引用，
   expect(text).not.toContain(readId);
   expect(text).toContain(`【未读委派结果】用 delegate_result 读取：\nresult_id ${id}`);
   expect(text.split(id)).toHaveLength(2);
+  expect(await sendAndWait(h, '再继续')).not.toContain(id);
   expect(jobs.compactNote()).toContain(id);
   expect(jobs.pendingNotifications()).toEqual([]);
   expect(JSON.stringify(await read(text.match(/res_[a-f0-9]{32}/)![0]))).toContain('正文-' + id);
@@ -130,9 +149,102 @@ it.each(MAIN_ENGINE_IDS)('%s 不回注其他会话的结果', async engine => {
   const id = 'res_' + 'c'.repeat(32);
   const jobs = new DelegateJobs({ sessionId: 'other', persist: { load: () => ({ jobs: [], pendingNotifications: [],
     unreadNotifications: [{ resultId: id, conversationId: 'other', status: 'done', result: '' }] }) } as never });
-  const h = await open({ jobs, engine });
+  const h = await open({ sessionId: randomUUID(), jobs, engine });
   expect(jobs.compactNote()).toContain(id);
+  await finishCompact(h);
+  expect(await sendAndWait(h, '继续')).not.toContain(id);
   expect(h.main.compactContext() ?? '').not.toContain(id);
+});
+
+it.each(MAIN_ENGINE_IDS)('%s 压缩暂扣的完成通知只带一次编号，重复投递不占下一条载体', async engine => {
+  const sessionId = randomUUID();
+  const id = 'res_' + 'e'.repeat(32);
+  const notification = { resultId: id, conversationId: 'job', toolUseId: 'tool', description: '任务', status: 'done', result: '隐藏的正文' } as const;
+  const body = formatDelegateNotification(notification);
+  const jobs = new DelegateJobs({ sessionId, persist: { load: () => ({ jobs: [], pendingNotifications: [notification] }),
+    save: async () => {} } as never });
+  const h = await open({ sessionId, engine, jobs });
+  h.f.script([{ kind: 'gate', id: 'tidy' }]);
+  h.main.send('/compact', config);
+  await expect.poll(() => h.f.requests.length, { interval: 10 }).toBe(1);
+  await h.main.inject(body, config, id);
+  jobs.ackNotification(notification);
+  h.f.release('tidy');
+  await expect.poll(() => h.f.requests.length === 2 && h.main.status === 'idle', { interval: 10 }).toBe(true);
+  const released = h.asked()[1]!;
+  expect(released).toContain(body);
+  expect(released).not.toContain('隐藏的正文');
+  expect.soft(released.split(id)).toHaveLength(2);
+  expect.soft(released).not.toContain('【未读委派结果】');
+  expect(await sendAndWait(h, '下一轮')).not.toContain(id);
+  await finishCompact(h);
+  await h.main.inject(body, config, id);
+  const follow = await sendAndWait(h, '正常消息');
+  expect(follow).toContain('【纪要】选甲');
+  expect(follow).toContain('保留重点');
+  expect(follow.split(id)).toHaveLength(2);
+  expect(await sendAndWait(h, '再下一轮')).not.toContain(id);
+  await jobs.flushPersist();
+});
+
+it('编号在后面的暂扣消息中时，首条载体不再列出', async () => {
+  const id = 'res_' + 'f'.repeat(32);
+  const jobs = new DelegateJobs({ sessionId: 's', persist: { load: () => ({ jobs: [], pendingNotifications: [],
+    unreadNotifications: [{ resultId: id, conversationId: 'finished', status: 'done', result: '' }] }) } as never });
+  const h = await open({ claude: true, jobs });
+  h.f.script([{ kind: 'gate', id: 'tidy' }]);
+  h.main.send('/compact', config);
+  await expect.poll(() => h.f.requests.length, { interval: 10 }).toBe(1);
+  await h.main.inject('先到的消息', config, 'first');
+  await h.main.inject(`result_id: ${id}`, config, 'later');
+  h.f.release('tidy');
+  await expect.poll(() => h.asked().join('').includes(`result_id: ${id}`), { interval: 10 }).toBe(true);
+  expect(h.asked().join('')).toContain('【纪要】选甲');
+  expect(h.asked().join('').split(id)).toHaveLength(2);
+});
+
+it('同行正文已有的编号不重复，仍带回其他未读编号', async () => {
+  const ids = ['a', 'b'].map(c => 'res_' + c.repeat(32));
+  const jobs = new DelegateJobs({ sessionId: 's', persist: { load: () => ({ jobs: [], pendingNotifications: [],
+    unreadNotifications: ids.map(resultId => ({ resultId, conversationId: 'finished', status: 'done', result: '' })) }) } as never });
+  const h = await open({ claude: true, jobs });
+  await finishCompact(h);
+  const text = await sendAndWait(h, `读取 ${ids[0]}`);
+  for (const id of ids) expect(text.split(id)).toHaveLength(2);
+  expect(text).toContain(`result_id ${ids[1]}`);
+});
+
+it.each(['send', 'sendSteer'] as const)('压缩后 %s 返回 duplicate 时下一条消息仍带回纪要', async method => {
+  const h = await open();
+  h.f.script([{ kind: 'gate', id: 'turn' }]);
+  h.main.send('工作', config);
+  await expect.poll(() => h.f.requests.length, { interval: 10 }).toBe(1);
+  const session = await h.f.registry.session(h.sessionId);
+  const send = vi.spyOn(session, method).mockResolvedValueOnce({ state: 'duplicate' });
+  try {
+    if (method === 'sendSteer') {
+      h.emit({ kind: 'compaction', data: { trigger: 'auto', phase: 'done' } });
+      await expect.poll(() => send.mock.calls.length, { interval: 10 }).toBe(1);
+    } else h.main.requestCompaction('重点');
+    h.f.release('turn');
+    await expect.poll(() => send.mock.calls.length === 1 && h.main.status === 'idle', { interval: 10 }).toBe(true);
+    expect(send.mock.calls[0]![0].meta?.compactInject).toBeTruthy();
+  } finally { send.mockRestore(); }
+  expect(await sendAndWait(h, '继续')).toContain('【纪要】选甲');
+});
+
+it('同号重投不得释放先前已受理但尚无消费事件的载体', async () => {
+  const h = await open({ claude: true });
+  await finishCompact(h);
+  const session = await h.f.registry.session(h.sessionId);
+  const send = vi.spyOn(session, 'send').mockResolvedValueOnce({ state: 'queued' })
+    .mockResolvedValueOnce({ state: 'duplicate' }).mockResolvedValueOnce({ state: 'queued' });
+  try {
+    await h.main.inject('先投', config, 'first');
+    await h.main.inject('重投', config, 'first');
+    await h.main.inject('随后', config, 'second');
+    expect(send.mock.calls.map(([m]) => !!m.meta?.compactInject)).toEqual([true, false, false]);
+  } finally { send.mockRestore(); }
 });
 
 it('Claude 流程压缩时 SessionStart(compact) 不与消息载体重复注入未读编号', async () => {
