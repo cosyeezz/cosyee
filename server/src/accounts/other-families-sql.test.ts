@@ -14,6 +14,7 @@ import { CodeBuddyAccounts, hashUid } from './codebuddy.js';
 import { credFileIn } from './codebuddy-env.js';
 import { DSH_ACCOUNT_META_FILE, DSH_CRED_FILE, renderAccountCredentials, renderApiKeyCredentials } from './dsh-status.js';
 import { replaceAuthFiles } from './fs.js';
+import { loginFacade } from './managerLoginTestHelper.js';
 import { PiAccounts } from './pi.js';
 import { parseCredential, piIdentity, readCustomModels } from './pi-status.js';
 
@@ -25,7 +26,14 @@ vi.mock('node:child_process', async (original) => ({
 let tmp: string;
 let store: StateStore;
 let now: number;
-const dispose: (() => void)[] = [];
+const dispose: (() => void | Promise<void>)[] = [];
+
+function flows(acc: DshAccounts | PiAccounts | CodeBuddyAccounts) {
+  const kind = acc instanceof DshAccounts ? 'dsh' : acc instanceof PiAccounts ? 'pi' : 'codebuddy';
+  const login = loginFacade(kind, acc, store.accountDb);
+  dispose.push(() => login.facade.dispose());
+  return login;
+}
 
 beforeEach(async () => {
   tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'other-accounts-'));
@@ -36,8 +44,8 @@ beforeEach(async () => {
   now = Date.now();
 });
 
-afterEach(() => {
-  for (const close of dispose.splice(0)) close();
+afterEach(async () => {
+  for (const close of dispose.splice(0).reverse()) await close();
   store.closeAccounts();
   vi.unstubAllEnvs();
   fs.rmSync(tmp, { recursive: true, force: true });
@@ -111,8 +119,10 @@ describe('重登代次保护', () => {
     const createServer = vi.spyOn(http, 'createServer');
     const rename = vi.spyOn(fs.promises, 'rename');
     try {
-      const job = await acc.startLogin(retry);
-      if (family === 'dsh') await vi.waitFor(() => expect(acc.currentLogin()?.status).toBe('waiting'));
+      const login = flows(acc);
+      const job = login.start(retry);
+      if (family === 'dsh') await vi.waitFor(() => expect(login.facade.getLogin(job)?.waiting?.url).toBeTruthy());
+      else await vi.waitFor(() => expect(finish).toBeDefined());
       expect(acc.isLoggingIn(id)).toBe(true);
       expect(db.get(key)?.generation).toBe(1);
       db.write([{ op: 'patch', key, patch: { disabled: true } }]);
@@ -120,14 +130,14 @@ describe('重登代次保护', () => {
       db.write([{ op: 'patch', key, patch: { disabled: false } }]);
       const revision = db.revision;
       await finish();
-      await vi.waitFor(() => expect(acc.getLogin(job.loginId).status).toBe('failed'));
-      expect(acc.currentLogin()).toBeNull();
+      await login.wait(job, 'failed');
+      expect(login.facade.listLogins()).toEqual([]);
       expect(rename.mock.calls.some(([, to]) => to === file)).toBe(false);
       expect(db.revision).toBe(revision);
       expect(db.get(key)?.generation).toBe(3);
       expect(fs.readFileSync(file)).toEqual(original);
       db.write([{ op: 'patch', key, patch: { disabled: true } }]);
-      expect(() => acc.startLogin(retry)).toThrow(/状态已变化/);
+      expect((await login.wait(login.start(retry), 'failed')).error).toMatch(/状态已变化/);
       expect(fs.readFileSync(file)).toEqual(original);
     } finally {
       const server = createServer.mock.results[0]?.value as http.Server | undefined;
@@ -149,12 +159,8 @@ describe('重登代次保护', () => {
     }) : dshAccounts(vi.fn<DshFetch>(), () => running);
     if (acc instanceof PiAccounts) dispose.push(() => acc.dispose());
     const login = { method, provider: 'anthropic', baseUrl: 'https://mock.invalid/first', apiKey: 'first' };
-    const start = async (options: typeof login & { accountId?: string }) => {
-      const job = await acc.startLogin(options);
-      await vi.waitFor(() => expect(acc.currentLogin()).toBeNull());
-      return acc.getLogin(job.loginId);
-    };
-    const id = (await start(login)).accountId!;
+    const { start, wait, add } = flows(acc);
+    const id = await add(login);
     const key = { family, id };
     const dir = db.get(key)!.dir!;
     const files = family === 'dsh' ? [DSH_CRED_FILE, DSH_ACCOUNT_META_FILE]
@@ -176,8 +182,7 @@ describe('重登代次保护', () => {
       revision = db.revision;
     });
     try {
-      if (family === 'dsh') await expect(start(retry)).rejects.toMatchObject({ status: 409 });
-      else expect((await start(retry)).status).toBe('failed');
+      await wait(start(retry), 'failed');
     } finally {
       rename.mockRestore();
     }
@@ -187,10 +192,10 @@ describe('重登代次保护', () => {
     expect(fs.readdirSync(dir).some((name) => name.startsWith('.login-'))).toBe(false);
     running = 1;
     const release = acc instanceof PiAccounts ? acc.track(id) : undefined;
-    expect(() => acc.startLogin(retry)).toThrow(/任务/);
+    expect((await wait(start(retry), 'failed')).error).toMatch(/任务/);
     release?.();
     running = 0;
-    expect(await start(retry)).toMatchObject({ status: 'done', accountId: id });
+    expect(await add(retry)).toBe(id);
     expect(db.get(key)?.generation).toBe(4);
     expect(bytes()[0]).not.toEqual(original[0]);
   });
@@ -252,16 +257,17 @@ describe('Dsh 单账号 SQL 观测和移除', () => {
     const acc = dshAccounts(fetch);
     const createServer = vi.spyOn(http, 'createServer');
     try {
-      expect(acc.currentLogin()).toBeNull();
-      const job = await acc.startLogin({ method: 'account' });
-      await vi.waitFor(() => expect(acc.currentLogin()?.url).toBe(url));
-      const copy = acc.currentLogin()!;
-      copy.url = null;
-      expect(acc.currentLogin()).toMatchObject({ loginId: job.loginId, status: 'waiting', url });
+      const { facade, start } = flows(acc);
+      expect(facade.listLogins()).toEqual([]);
+      const flowId = start({ method: 'account' });
+      await vi.waitFor(() => expect(facade.getLogin(flowId)?.waiting?.url).toBe(url));
+      const copy = facade.getLogin(flowId)!.waiting!;
+      copy.url = 'changed';
+      expect(facade.getLogin(flowId)).toMatchObject({ flowId, status: 'waiting', waiting: { url } });
       expect(fetch).toHaveBeenCalledTimes(1);
       expect(createServer).toHaveBeenCalledTimes(1);
-      acc.cancelLogin(job.loginId);
-      expect(acc.currentLogin()).toBeNull();
+      await facade.cancelLogin(flowId);
+      expect(facade.listLogins()).toEqual([]);
     } finally {
       const server = createServer.mock.results[0]?.value as http.Server | undefined;
       createServer.mockRestore();
@@ -272,7 +278,8 @@ describe('Dsh 单账号 SQL 观测和移除', () => {
   it('重登 SQL 失败恢复旧 Key、元信息和原先缺失的文件状态，短暂占用后可以重试', async () => {
     const acc = dshAccounts(vi.fn<DshFetch>());
     const login = { method: 'apiKey', apiKey: 'first', baseUrl: 'https://mock.invalid/v1' };
-    const id = (await acc.startLogin(login)).accountId!;
+    const { start, wait, add } = flows(acc);
+    const id = await add(login);
     const key = { family: 'dsh' as const, id };
     const previous = store.accountDb.get(key)!;
     const dir = previous.dir!;
@@ -290,7 +297,7 @@ describe('Dsh 单账号 SQL 观测和移除', () => {
         throw new Error('mock-secret');
       });
       try {
-        await expect(acc.startLogin(retry)).rejects.toMatchObject({ status: 500 });
+        expect((await wait(start(retry), 'failed')).error).not.toContain('mock-secret');
       } finally {
         write.mockRestore();
       }
@@ -302,7 +309,7 @@ describe('Dsh 单账号 SQL 观测和移除', () => {
     }
     const rename = vi.spyOn(fs.promises, 'rename').mockRejectedValueOnce(Object.assign(new Error(), { code: 'EBUSY' }));
     try {
-      expect((await acc.startLogin(retry)).status).toBe('done');
+      expect(await add(retry)).toBe(id);
       expect(rename.mock.calls.length).toBeGreaterThan(2);
     } finally {
       rename.mockRestore();
@@ -314,7 +321,8 @@ describe('Dsh 单账号 SQL 观测和移除', () => {
   it('第二个文件换入失败时撤回第一个文件，不提交 SQL 或清理其他暂存目录', async () => {
     const acc = dshAccounts(vi.fn<DshFetch>());
     const login = { method: 'apiKey', apiKey: 'first', baseUrl: 'https://mock.invalid/v1' };
-    const id = (await acc.startLogin(login)).accountId!;
+    const { start, wait, add } = flows(acc);
+    const id = await add(login);
     const key = { family: 'dsh' as const, id };
     const before = store.accountDb.get(key)!;
     const dir = before.dir!;
@@ -327,7 +335,7 @@ describe('Dsh 单账号 SQL 观测和移除', () => {
       return realRename(from, to);
     });
     try {
-      await expect(acc.startLogin({ ...login, apiKey: 'second', accountId: id })).rejects.toMatchObject({ status: 500 });
+      await wait(start({ ...login, apiKey: 'second', accountId: id }), 'failed');
       expect(rename).toHaveBeenCalledTimes(3);
     } finally {
       rename.mockRestore();
@@ -340,7 +348,8 @@ describe('Dsh 单账号 SQL 观测和移除', () => {
   it('反向恢复也失败时保留旧凭据备份并明确提示，不泄露凭据或路径', async () => {
     const acc = dshAccounts(vi.fn<DshFetch>());
     const login = { method: 'apiKey', apiKey: 'first', baseUrl: 'https://mock.invalid/v1' };
-    const id = (await acc.startLogin(login)).accountId!;
+    const { start, wait, add } = flows(acc);
+    const id = await add(login);
     const key = { family: 'dsh' as const, id };
     const previous = store.accountDb.get(key)!;
     const dir = previous.dir!;
@@ -355,8 +364,8 @@ describe('Dsh 单账号 SQL 观测和移除', () => {
     });
     const write = vi.spyOn(store.accountDb, 'write').mockImplementationOnce(() => { throw new Error('mock-private'); });
     try {
-      await expect(acc.startLogin({ ...login, apiKey: 'second', accountId: id, baseUrl: 'https://second.invalid' }))
-        .rejects.toMatchObject({ status: 500, message: '更新登录失败，无法确认原凭据已完整恢复，请检查账号目录' });
+      const flow = start({ ...login, apiKey: 'second', accountId: id, baseUrl: 'https://second.invalid' });
+      expect((await wait(flow, 'failed')).error).toBe('更新登录失败，无法确认原凭据已完整恢复，请检查账号目录');
     } finally {
       write.mockRestore();
       rename.mockRestore();
@@ -376,9 +385,10 @@ describe('Dsh 单账号 SQL 观测和移除', () => {
       .mockResolvedValueOnce(balance(6));
     const acc = dshAccounts(fetch);
     const login = { method: 'apiKey', apiKey: 'mock-key' };
-    await expect(acc.startLogin(login)).rejects.toMatchObject({ status: 400 });
+    const { start, wait, add } = flows(acc);
+    expect((await wait(start(login), 'failed')).error).toMatch(/无效/);
     expect(store.state.dshAccounts.list).toEqual([]);
-    const id = (await acc.startLogin(login)).accountId!;
+    const id = await add(login);
     const key = { family: 'dsh' as const, id };
     const read = () => store.accountDb.get(key)!.observation!;
     expect(read().quota.value).toMatchObject({ wallets: [{ total: 8 }] });
@@ -449,7 +459,7 @@ describe('Dsh 单账号 SQL 观测和移除', () => {
     const fetch = vi.fn<DshFetch>().mockResolvedValueOnce(balance(3))
       .mockImplementationOnce(() => new Promise(resolve => { finish = resolve; }));
     const acc = dshAccounts(fetch);
-    const id = (await acc.startLogin({ method: 'apiKey', apiKey: 'mock-one' })).accountId!;
+    const id = await flows(acc).add({ method: 'apiKey', apiKey: 'mock-one' });
     const db = store.accountDb;
     const key = { family: 'dsh' as const, id };
     const file = path.join(db.get(key)!.dir!, DSH_CRED_FILE);
@@ -486,22 +496,26 @@ describe('Dsh 单账号 SQL 观测和移除', () => {
     const fetch = vi.fn<DshFetch>()
       .mockResolvedValueOnce(balance(1))
       .mockImplementationOnce(() => new Promise((resolve) => { finish = resolve; }))
-      .mockResolvedValueOnce(balance(2))
+      .mockImplementationOnce(() => new Promise((resolve) => { authorize = resolve; }))
       .mockImplementationOnce(() => new Promise((resolve) => { finish = resolve; }));
+    let authorize!: (res: Response) => void;
     const acc = dshAccounts(fetch);
     const login = { method: 'apiKey', apiKey: 'mock-key' };
-    const id = (await acc.startLogin(login)).accountId!;
+    const { add } = flows(acc);
+    const id = await add(login);
     const key = { family: 'dsh' as const, id };
     const ctrl = new AbortController();
     now++;
     const pending = acc.refreshSnapshot(id, 1, ctrl.signal);
     expect(accountUseCount(store.accountDb, key, 'collection')).toBe(1);
     now++;
-    const relogin = acc.startLogin({ ...login, accountId: id });
+    const relogin = add({ ...login, accountId: id });
+    await vi.waitFor(() => expect(authorize).toBeDefined());
     expect(accountUseCount(store.accountDb, key, 'operation')).toBe(1);
     expect(acc.isLoggingIn(id)).toBe(true);
     await expect(acc.remove(id)).rejects.toMatchObject({ status: 409 });
-    await relogin;
+    authorize(balance(2));
+    expect(await relogin).toBe(id);
     expect(store.accountDb.get(key)?.generation).toBe(2);
     expect(accountUseCount(store.accountDb, key, 'operation')).toBe(0);
     finish(balance(9));
@@ -520,9 +534,8 @@ describe('Dsh 单账号 SQL 观测和移除', () => {
   it('切换和移除只变动目标与必要指针，回落跳过已停用账号', async () => {
     const fetch = vi.fn<DshFetch>();
     const acc = dshAccounts(fetch);
-    const login = async (apiKey: string) => (await acc.startLogin({
-      method: 'apiKey', apiKey, baseUrl: 'https://mock.invalid/private',
-    })).accountId!;
+    const { add } = flows(acc);
+    const login = (apiKey: string) => add({ method: 'apiKey', apiKey, baseUrl: 'https://mock.invalid/private' });
     const first = await login('first');
     const second = await login('second');
     const third = await login('third');
@@ -766,12 +779,16 @@ describe.each(['codebuddy', 'dsh', 'pi'] as const)('%s 同库跨经理占用', (
       return acc;
     };
     const first = manager(), second = manager();
-    const login = () => second.startLogin({ accountId: id, method: family === 'codebuddy' ? 'browser' : 'apiKey' });
+    const { start, wait } = flows(second);
+    const blocked = async () => {
+      const flow = start({ accountId: id, method: family === 'codebuddy' ? 'browser' : 'apiKey' });
+      expect((await wait(flow, 'failed')).error).toMatch(/任务/);
+    };
     await expect(second.remove(id)).rejects.toMatchObject({ status: 409 });
-    expect(login).toThrow(/任务/);
+    await blocked();
     occupied = false;
     const operation = acquireAccountUse(db, key)!;
-    expect(login).toThrow(/任务/);
+    await blocked();
     await expect(second.remove(id)).rejects.toMatchObject({ status: 409 });
     operation.release();
     if (disabled) {
@@ -785,7 +802,7 @@ describe.each(['codebuddy', 'dsh', 'pi'] as const)('%s 同库跨经理占用', (
     expect(accountUseCount(db, other)).toBe(0);
     const independent = acquireAccountUse(db, other)!;
     expect(independent).not.toBeNull();
-    expect(login).toThrow(/任务/);
+    await blocked();
     await expect(second.remove(id)).rejects.toMatchObject({ status: 409 });
     await expect(createAccountPurge(db, { inspect: () => { throw new Error('不应开始清理'); } })(
       { ...key, confirm: 'purge' })).rejects.toThrow(/占用/);
@@ -988,8 +1005,7 @@ describe('Pi 私有地址和被动观测', () => {
     });
     dispose.push(() => acc.dispose());
     const revision = store.accountDb.revision;
-    const job = acc.startLogin({ method: 'apiKey', accountId: key.id, apiKey: 'mock-private-value' });
-    await vi.waitFor(() => expect(acc.getLogin(job.loginId).status).toBe('done'));
+    await flows(acc).add({ method: 'apiKey', accountId: key.id, apiKey: 'mock-private-value' });
     expect(store.accountDb.revision).toBe(revision + 1);
     expect(store.accountDb.get(key)).toMatchObject({
       generation: 2, authType: 'apiKey', observation: { login: { status: 'loggedIn' } },
@@ -1005,12 +1021,12 @@ describe('Pi 私有地址和被动观测', () => {
       resolvePi: () => ({ rawPath: path.join(tmp, 'mock'), cliJs: null, pkgRoot: null, installKind: 'custom' }),
     });
     dispose.push(() => acc.dispose());
-    const job = acc.startLogin({ method: 'custom', apiKey: 'first', baseUrl: 'https://mock.invalid/original' });
-    expect(acc.currentLogin()?.loginId).toBe(job.loginId);
+    const { start, wait, facade, add } = flows(acc);
+    const job = start({ method: 'custom', apiKey: 'first', baseUrl: 'https://mock.invalid/original' });
+    expect(facade.getLogin(job)).toMatchObject({ flowId: job, status: 'waiting' });
+    const id = (await wait(job, 'done')).accountId!;
     expect(fetchModels).toHaveBeenCalledTimes(1);
-    await vi.waitFor(() => expect(acc.getLogin(job.loginId).status).toBe('done'));
-    expect(acc.currentLogin()).toBeNull();
-    const id = acc.getLogin(job.loginId).accountId!;
+    expect(facade.listLogins()).toHaveLength(0);
     const key = { family: 'pi' as const, id };
     const previous = store.accountDb.get(key)!;
     const dir = previous.dir!;
@@ -1024,10 +1040,8 @@ describe('Pi 私有地址和被动观测', () => {
       throw new Error('mock-secret');
     });
     try {
-      const failed = acc.startLogin(retry);
-      await vi.waitFor(() => expect(acc.getLogin(failed.loginId).status).toBe('failed'));
-      expect(acc.getLogin(failed.loginId).error).not.toContain('mock-secret');
-      expect(acc.currentLogin()).toBeNull();
+      expect((await wait(start(retry), 'failed')).error).not.toContain('mock-secret');
+      expect(facade.listLogins()).toHaveLength(0);
     } finally {
       write.mockRestore();
     }
@@ -1035,8 +1049,7 @@ describe('Pi 私有地址和被动观测', () => {
     expect(files()).toEqual(original);
     expect(fs.readdirSync(dir)).toEqual(entries);
     expect(store.accountDb.get(key)).toEqual(previous);
-    const done = acc.startLogin(retry);
-    await vi.waitFor(() => expect(acc.getLogin(done.loginId).status).toBe('done'));
+    expect(await add(retry)).toBe(id);
     expect(store.accountDb.get(key)).toMatchObject({ generation: 2, baseUrl: 'https://second.invalid' });
     expect(readCustomModels(dir)?.baseUrl).toBe(retry.baseUrl);
     expect(JSON.stringify(store.accountDb.get(key))).not.toContain('/private');
@@ -1052,9 +1065,8 @@ describe('Pi 私有地址和被动观测', () => {
     });
     dispose.push(() => acc.dispose());
     const login = { method: 'custom', apiKey: 'mock-key', baseUrl };
-    const job = acc.startLogin(login);
-    await vi.waitFor(() => expect(acc.getLogin(job.loginId).status).toBe('done'));
-    const id = acc.getLogin(job.loginId).accountId!;
+    const { start, wait, add } = flows(acc);
+    const id = await add(login);
     const key = { family: 'pi' as const, id };
     const row = () => store.accountDb.get(key)!;
     expect(row().baseUrl).toBe('https://mock.invalid');
@@ -1072,7 +1084,7 @@ describe('Pi 私有地址和被动观测', () => {
     expect(acc.loggedIn(id)).toBe(true);
     const releaseOld = acc.track(id);
     const retry = { method: 'custom', accountId: id, apiKey: 'mock-key-2' };
-    expect(() => acc.startLogin(retry)).toThrow(/任务/);
+    expect((await wait(start(retry), 'failed')).error).toMatch(/任务/);
     expect(fetchModels).toHaveBeenCalledTimes(1);
     store.accountDb.write([
       { op: 'invalidate', key },
@@ -1083,10 +1095,14 @@ describe('Pi 私有地址和被动观测', () => {
     expect(acc.loggedIn(id)).toBe(true);
     expect(row().observation?.login.status).toBe('loggedIn');
     releaseOld();
-    const again = acc.startLogin(retry);
+    let release!: () => void;
+    fetchModels.mockImplementationOnce(() => new Promise(resolve => { release = () => resolve(['sample']); }));
+    const again = start(retry);
+    await wait(again, 'waiting');
     expect(acc.isLoggingIn(id)).toBe(true);
     await expect(acc.remove(id)).rejects.toMatchObject({ status: 409 });
-    await vi.waitFor(() => expect(acc.getLogin(again.loginId).status).toBe('done'));
+    release();
+    await wait(again, 'done');
     expect(fetchModels).toHaveBeenLastCalledWith(baseUrl, 'mock-key-2');
     expect(row().generation).toBe(3);
     expect(acc.loggedIn(id)).toBe(true);

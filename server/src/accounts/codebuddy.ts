@@ -20,7 +20,6 @@ import path from 'node:path';
 import type {
   AccountDedupeResult,
   AccountLastTest,
-  AccountLogin,
   AccountTestResult,
   CodeBuddyAccountEntry,
   CodeBuddyCredits,
@@ -49,7 +48,7 @@ import { currentModelQuota, loadQuotaFile, saveQuotaFile, scanTranscriptQuota } 
 import type { AccountRecord } from './database.js';
 import { accountUseCount, acquireAccountDiagnosticUse, acquireAccountUse, assertAccountAvailable, type AccountUseLease } from './account-purge.js';
 import { AuthFileRollbackError, lstat, mkdirPrivate, replaceAuthFiles, cleanupEmptyAccountDirs } from './fs.js';
-import { fault } from '../engine/contract.js';
+import { EngineFault, fault } from '../engine/contract.js';
 import type { AccountPlace } from '@cosyee/shared';
 import type { AdapterInspection, AdapterLoginContext, AdapterLoginHandle, AdapterLoginOutcome } from './types.js';
 import { commitStagedAccount, allocateStagingDir, cleanupStagingDirs, discardStagingDir, hasStagingMarker } from './loginStaging.js';
@@ -60,8 +59,6 @@ import {
 } from './reset-probe.js';
 import { cleanLabel } from './label.js';
 
-/** CLI 自己的网页登录超时约 5 分钟，这里多留一点 */
-const LOGIN_TIMEOUT_MS = 6 * 60_000;
 const PROBE_TIMEOUT_MS = 20_000;
 const PROBE_OK_TTL_MS = 30 * 60_000;
 const PROBE_FAIL_TTL_MS = 60_000;
@@ -155,7 +152,6 @@ export type CodeBuddyProbeResult =
   | { kind: 'error' };
 
 interface LoginTarget {
-  adapter?: boolean;
   use?: AccountUseLease;
   originalUidHash?: string | null;
   id: string;
@@ -166,14 +162,11 @@ interface LoginTarget {
 
 interface LoginJob {
   closed?: Promise<void>;
-  adapter?: { ctx: AdapterLoginContext; resolve(result: AdapterLoginOutcome): void; reject(error: Error): void };
-  state: AccountLogin;
-  method: CodeBuddyLoginMethod;
+  adapter: { ctx: AdapterLoginContext; resolve(result: AdapterLoginOutcome): void; reject(error: Error): void };
   proc: ChildProcess | null;
   loginDir: string;
   target: LoginTarget | null;
   label: string;
-  timer: ReturnType<typeof setTimeout> | null;
   finishing: boolean;
   cancelled: boolean;
 }
@@ -203,15 +196,10 @@ export interface CodeBuddyAccountsDeps {
   /** 额度观测持久化文件（只存 accountId→[{model, percent, resetAt, at}]）；不给就不落盘 */
   quotaFile?: string;
   now?: () => number;
-  loginTimeoutMs?: number;
   probeTimeoutMs?: number;
   /** 测试替换：执行一次性连通性测试 */
   runTest?: (o: { binPath: string; account: CodeBuddyAccountRef; signal: AbortSignal }) => Promise<AccountTestResult & { sessionId?: string }>;
   testTimeoutMs?: number;
-}
-
-function newId(): string {
-  return crypto.randomBytes(5).toString('hex');
 }
 
 function killProc(proc: ChildProcess): void {
@@ -350,7 +338,6 @@ export class CodeBuddyAccounts {
   private readonly now: () => number;
   private readonly resolveFn: () => string | null;
   private readonly localFile: () => string;
-  private readonly loginTimeoutMs: number;
   private readonly probeTimeoutMs: number;
   private readonly testTimeoutMs: number;
 
@@ -358,7 +345,6 @@ export class CodeBuddyAccounts {
     this.now = deps.now ?? Date.now;
     this.resolveFn = deps.resolveCodeBuddy ?? resolveCodeBuddy;
     this.localFile = deps.localCredFile ?? localCredFile;
-    this.loginTimeoutMs = deps.loginTimeoutMs ?? LOGIN_TIMEOUT_MS;
     this.probeTimeoutMs = deps.probeTimeoutMs ?? PROBE_TIMEOUT_MS;
     this.testTimeoutMs = deps.testTimeoutMs ?? TEST_TIMEOUT_MS;
     if (deps.quotaFile) this.quota = loadQuotaFile(deps.quotaFile, this.now());
@@ -369,7 +355,7 @@ export class CodeBuddyAccounts {
   }
 
   isLoggingIn(id: string): boolean {
-    return this.pendingLogin?.id === id || (this.login?.target?.id === id && this.busy());
+    return this.pendingLogin?.id === id;
   }
 
   private get s() {
@@ -818,7 +804,7 @@ export class CodeBuddyAccounts {
     return {
       installed: true,
       list: kept,
-      login: this.login ? { ...this.login.state } : null,
+      login: null,
       localImport,
       ...(hiddenIds.length > 0 ? { duplicates: hiddenIds.length } : {}),
     };
@@ -1076,21 +1062,9 @@ export class CodeBuddyAccounts {
 
   // ───────────── 登录 ─────────────
 
-  private busy(): boolean {
-    const st = this.login?.state.status;
-    return st === 'starting' || st === 'waiting';
-  }
-
-  currentLogin(): AccountLogin | null {
-    return this.login && this.busy() ? structuredClone(this.login.state) : null;
-  }
-
-  getLogin(loginId: string): AccountLogin {
-    if (!this.login || this.login.state.loginId !== loginId) throw new HttpError(404, '登录已结束或不存在');
-    return { ...this.login.state };
-  }
-
   reloginProblem(id: string): string | null {
+    const blocked = this.deps.loginBlocked?.(id);
+    if (blocked) return blocked;
     const row = this.db.get({ family: 'codebuddy', id });
     if (id === 'default' || !row || row.removedAt !== null || row.hiddenIdentity) return '这个账号不支持重新登录';
     if (row.place === 'vm') return 'CodeBuddy 账号只能在本机登录';
@@ -1104,7 +1078,7 @@ export class CodeBuddyAccounts {
     return { loggedIn: info.loggedIn, identityHash: info.uidHash };
   }
 
-  private loginTarget(id: string, expected?: LoginTarget, job?: LoginJob): LoginTarget {
+  private loginTarget(id: string, expected?: LoginTarget): LoginTarget {
     if (id === 'default' || !ACCOUNT_ID_RE.test(id)) throw new HttpError(404, '账号不存在');
     const key = { family: 'codebuddy' as const, id };
     try { assertAccountAvailable(this.db, key); }
@@ -1113,9 +1087,7 @@ export class CodeBuddyAccounts {
     const row = this.db.get(key);
     if (!row?.dir || row.removedAt !== null || row.hiddenIdentity) throw new HttpError(404, '账号不存在');
     if (this.disposed || row.disabled || row.family !== key.family || row.id !== id ||
-        (expected && (expected.id !== id || expected.generation !== row.generation || expected.dir !== row.dir)) ||
-        (job && (this.login !== job || job.cancelled || job.target !== expected)) ||
-        (expected && !expected.adapter && !job && this.pendingLogin !== expected)) {
+        (expected && (expected.id !== id || expected.generation !== row.generation || expected.dir !== row.dir))) {
       throw new HttpError(409, '账号状态已变化，请重新登录');
     }
     if (expected) return expected;
@@ -1138,14 +1110,13 @@ export class CodeBuddyAccounts {
 
   async beginAccountLogin(ctx: AdapterLoginContext): Promise<AdapterLoginHandle> {
     ctx.signal.throwIfAborted();
-    if (this.pendingLogin !== undefined || this.busy()) throw fault('CONFLICT', '已有一个登录正在进行，请完成或取消后再试', { retryable: true });
+    if (this.pendingLogin !== undefined) throw fault('CONFLICT', '已有一个登录正在进行，请完成或取消后再试', { retryable: true });
     if (ctx.method !== 'browser' && ctx.method !== 'importLocal') throw new HttpError(400, 'method 只能是 browser 或 importLocal');
     const bin = this.resolveFn();
     if (!bin) throw new HttpError(503, '没有安装 CodeBuddy Code（npm i -g @tencent-ai/codebuddy-code）');
     const problem = ctx.mode === 'relogin' && this.reloginProblem(ctx.accountId);
     if (problem) throw new HttpError(409, problem);
     const target = this.parseTarget(ctx.mode === 'relogin' ? ctx.accountId : undefined);
-    if (target) target.adapter = true;
     const label = cleanLabel(ctx.label);
     this.pendingLogin = target;
     const abort = new AbortController();
@@ -1178,46 +1149,7 @@ export class CodeBuddyAccounts {
     return { done, cancel, cleanup: async () => { cancel(); await done.catch(() => {}); } };
   }
 
-  /** 添加账号（不传 accountId）或给已有账号重新登录 */
-  startLogin(opts: { method?: unknown; label?: unknown; accountId?: unknown }): AccountLogin | Promise<AccountLogin> {
-    const method: CodeBuddyLoginMethod = opts.method === 'importLocal' ? 'importLocal' : 'browser';
-    if (opts.method !== undefined && opts.method !== 'browser' && opts.method !== 'importLocal') {
-      throw new HttpError(400, 'method 只能是 browser 或 importLocal');
-    }
-    const bin = this.resolveFn();
-    if (!bin) throw new HttpError(503, '没有安装 CodeBuddy Code（npm i -g @tencent-ai/codebuddy-code）');
-    if (this.pendingLogin !== undefined || this.busy()) throw new HttpError(409, '已有一个登录正在进行');
-    const label = cleanLabel(opts.label);
-    const blocked = typeof opts.accountId === 'string' ? this.deps.loginBlocked?.(opts.accountId) : undefined;
-    if (blocked) throw new HttpError(409, blocked);
-    const target = this.parseTarget(opts.accountId);
-    if (method === 'importLocal') {
-      this.pendingLogin = target;
-      return this.importLocal(target, label).finally(() => {
-        this.pendingLogin = undefined;
-        target?.use?.release();
-      });
-    }
-    if (proxyPending()) {
-      this.pendingLogin = target;
-      return waitProxyReady().then(() => {
-        if (this.disposed) throw new HttpError(503, '服务已关闭');
-        if (target) this.loginTarget(target.id, target);
-        return { ...this.startBrowserLogin(bin, target, label).state };
-      }).catch((e) => {
-        target?.use?.release();
-        throw e;
-      }).finally(() => { this.pendingLogin = undefined; });
-    }
-    try {
-      return { ...this.startBrowserLogin(bin, target, label).state };
-    } catch (e) {
-      target?.use?.release();
-      throw e;
-    }
-  }
-
-  private prepareLogin(tmp: string, label: string, source: CodeBuddyLoginMethod, info: CodeBuddyCredInfo, target: LoginTarget | null, ctx?: AdapterLoginContext, job?: LoginJob): AdapterLoginOutcome {
+  private prepareLogin(tmp: string, label: string, source: CodeBuddyLoginMethod, info: CodeBuddyCredInfo, target: LoginTarget | null, ctx: AdapterLoginContext): AdapterLoginOutcome {
     const dir = target?.dir ?? tmp;
     const family = 'codebuddy' as const;
     const id = target?.id ?? path.basename(dir);
@@ -1232,38 +1164,59 @@ export class CodeBuddyAccounts {
     if (!target) return {
       ...result,
       commitAccount: commit => {
-        ctx?.signal.throwIfAborted();
-        const account = { id, label: commit.label, dir, source, createdAt: at, ...(info.uidHash && { identityHash: info.uidHash }) };
-        commitStagedAccount(this.db, { op: 'add', family, account }, [
-          { op: 'observe', key, generation: 1, value },
-          ...(!this.s.active ? [{ op: 'active' as const, family, id }] : []),
-        ], ctx ? commit : undefined);
+        ctx.signal.throwIfAborted();
+        const account = { id, label, dir, source, createdAt: at, ...(info.uidHash && { identityHash: info.uidHash }) };
+        try {
+          commitStagedAccount(this.db, { op: 'add', family, account }, [
+            { op: 'observe', key, generation: 1, value },
+            ...(!this.s.active ? [{ op: 'active' as const, family, id }] : []),
+          ], commit);
+        } catch (e) {
+          if (e instanceof HttpError || e instanceof EngineFault) throw e;
+          throw new HttpError(500, '保存账号信息失败');
+        }
       },
       afterCommit: () => this.deps.onChanged?.(),
     };
     const a = target;
-    const check = () => {
-      ctx?.signal.throwIfAborted();
-      this.loginTarget(a.id, a, ctx ? undefined : job);
-      if (this.db.hasCodeBuddyReference(a.id) && (!a.originalUidHash || a.originalUidHash !== info.uidHash)) {
+    const checkReference = () => {
+      if ((!a.originalUidHash || a.originalUidHash !== info.uidHash) && this.db.hasCodeBuddyReference(a.id)) {
         throw new HttpError(409, REFERENCED_IDENTITY_ERROR);
       }
-      if (!ctx && info.uidHash && this.db.byIdentity('codebuddy', info.uidHash).some((other) => other.id !== a.id)) {
-        throw new HttpError(409, '这个账号已经添加过了');
-      }
+    };
+    // 先给出引用源专属原因；换入时还要防止并发新增引用。
+    checkReference();
+    const check = () => {
+      ctx.signal.throwIfAborted();
+      this.loginTarget(a.id, a);
+      checkReference();
     };
     const discard = () => { void this.discardLogin(tmp); };
-    ctx?.signal.addEventListener('abort', discard, { once: true });
+    ctx.signal.addEventListener('abort', discard, { once: true });
     return {
       ...result,
       swapCredentials: async commit => {
-        ctx?.signal.removeEventListener('abort', discard);
+        ctx.signal.removeEventListener('abort', discard);
         try {
+          // 句柄交付时已释放登录占用，异步换入期间重新保护目标。
+          if (this.pendingLogin !== undefined) throw new HttpError(409, '已有一个登录正在进行');
+          const use = acquireAccountUse(this.db, key);
+          if (!use) throw new HttpError(409, '该账号暂不可用');
+          a.use = use;
+          this.pendingLogin = a;
           check();
           this.deps.resetAccount?.(id);
           check();
           await replaceAuthFiles(path.join(tmp, credDirRel()), path.join(dir, credDirRel()), [CODEBUDDY_CRED_FILE], CODEBUDDY_CRED_FILE, commit, CODEBUDDY_LOGGED_OUT_MARKERS);
-        } finally { await this.discardLogin(tmp); }
+        } catch (e) {
+          if (e instanceof HttpError || e instanceof EngineFault || e instanceof AuthFileRollbackError) throw e;
+          throw new HttpError(500, source === 'importLocal' ? '复制本机登录失败' : '更新登录凭据失败');
+        } finally {
+          if (this.pendingLogin === a) this.pendingLogin = undefined;
+          a.use?.release();
+          delete a.use;
+          await this.discardLogin(tmp);
+        }
       },
       commitAccount: () => {
         this.deps.resetAccount?.(id);
@@ -1291,42 +1244,13 @@ export class CodeBuddyAccounts {
     return discardStagingDir({ dir, root: codebuddyAccountsRoot(), family: 'codebuddy', db: () => this.db });
   }
 
-  private async commitLegacy(outcome: AdapterLoginOutcome): Promise<string> {
-    const id = path.basename(outcome.dir);
-    const commit = () => { outcome.commitAccount({ id, dir: outcome.dir, place: 'host', label: outcome.label ?? '', identityHash: outcome.identityHash, replaces: [] }); };
-    if (outcome.swapCredentials) await outcome.swapCredentials(commit);
-    else commit();
-    return id;
-  }
-
-  /** 复制本机登录：立即完成（成功 / 失败都直接返回终态） */
-  private importLocal(target: LoginTarget | null, label: string): Promise<AccountLogin> {
-    return this.serial(async () => {
-      if (target) this.loginTarget(target.id, target);
-      const outcome = this.prepareImport(target, label);
-      const state: AccountLogin = { loginId: newId(), status: 'done', url: null, accountId: target?.id ?? null, error: null };
-      try {
-        state.accountId = target?.id ?? path.basename(outcome.dir);
-        await this.commitLegacy(outcome);
-      } catch (e) {
-        if (!target) await this.discardLogin(outcome.dir);
-        if (e instanceof HttpError && e.status === 409) throw e;
-        throw new HttpError(500, e instanceof AuthFileRollbackError ? e.message : target ? '复制本机登录失败' : '保存账号信息失败');
-      }
-      this.login = { state, method: 'importLocal', proc: null, loginDir: target ? '' : outcome.dir, target, label, timer: null, finishing: false, cancelled: false };
-      outcome.afterCommit?.();
-      return { ...state };
-    });
-  }
-
-  private prepareImport(target: LoginTarget | null, label: string, ctx?: AdapterLoginContext): AdapterLoginOutcome {
+  private prepareImport(target: LoginTarget | null, label: string, ctx: AdapterLoginContext): AdapterLoginOutcome {
     const src = this.localFile();
     const info = readCredFile(src, this.now());
     if (!info.loggedIn) throw new HttpError(400, '本机 CodeBuddy 没有登录，或者登录已失效');
-    if (!ctx && info.uidHash && this.db.byIdentity('codebuddy', info.uidHash).some(a => a.id !== target?.id)) throw new HttpError(409, '这个账号已经添加过了');
     const st = lstat(src);
     if (!st || st.isSymbolicLink() || !st.isFile()) throw new HttpError(400, '本机 CodeBuddy 的凭据文件不可读');
-    const dir = ctx && !target ? ctx.dir : allocateStagingDir({ root: codebuddyAccountsRoot(), family: 'codebuddy', db: this.db, mark: !!ctx }).dir;
+    const dir = !target ? ctx.dir : allocateStagingDir({ root: codebuddyAccountsRoot(), family: 'codebuddy', db: this.db, mark: true }).dir;
     try {
       const credDir = path.join(dir, credDirRel());
       mkdirPrivate(credDir);
@@ -1338,44 +1262,38 @@ export class CodeBuddyAccounts {
       if (!copied.loggedIn || copied.uidHash !== info.uidHash) throw new HttpError(409, '登录凭据已变化，请重新登录');
       return this.prepareLogin(dir, label, 'importLocal', copied, target, ctx);
     } catch (e) {
-      if (!ctx || target) void this.discardLogin(dir);
+      if (target) void this.discardLogin(dir);
       throw e instanceof HttpError ? e : new HttpError(500, '复制本机登录失败');
     }
   }
 
   /** 网页登录：在全新的空目录里起 codebuddy --acp 调 authenticate，拿到登录链接后等用户在浏览器里完成 */
-  private startBrowserLogin(bin: string, target: LoginTarget | null, label: string, adapter?: LoginJob['adapter']): LoginJob {
+  private startBrowserLogin(bin: string, target: LoginTarget | null, label: string, adapter: LoginJob['adapter']): LoginJob {
     // 重新登录也先登录到新的空目录（authenticate 对已登录的目录会先登出），成功后只替换凭据文件
-    const loginDir = adapter && !target ? adapter.ctx.dir : allocateStagingDir({ root: codebuddyAccountsRoot(), family: 'codebuddy', db: this.db, mark: !!adapter }).dir;
-    const state: AccountLogin = { loginId: newId(), status: 'starting', url: null, accountId: target?.id ?? null, error: null };
-    const job: LoginJob = { adapter, state, method: 'browser', proc: null, loginDir, target, label, timer: null, finishing: false, cancelled: false };
+    const loginDir = !target ? adapter.ctx.dir : allocateStagingDir({ root: codebuddyAccountsRoot(), family: 'codebuddy', db: this.db, mark: true }).dir;
+    const job: LoginJob = { adapter, proc: null, loginDir, target, label, finishing: false, cancelled: false };
     let proc: ChildProcess;
     try {
       ensureCodeBuddySettings(loginDir);
       proc = (this.deps.spawnAcp ?? defaultSpawnAcp)(bin, codebuddyAccountEnv(loginDir), os.tmpdir());
     } catch {
-      if (!adapter || target) void this.discardLogin(loginDir);
+      if (target) void this.discardLogin(loginDir);
       throw new HttpError(500, '无法启动 CodeBuddy');
     }
     job.proc = proc;
     job.closed = new Promise(resolve => proc.once('close', () => resolve()));
     this.login = job;
     const rpc = new MiniRpc(proc);
+    let notified = false;
     rpc.onNotify = (method, params) => {
-      if (method !== '_codebuddy.ai/authUrl' || state.url) return;
+      if (method !== '_codebuddy.ai/authUrl' || notified || job.finishing) return;
       const url = cleanAuthUrl(params?.authUrl);
       if (url) {
-        state.url = url;
-        if (state.status === 'starting') state.status = 'waiting';
-        if (adapter) adapter.ctx.onWaiting({ authCode: 'none', url, method: job.method });
-        else this.deps.onChanged?.();
+        notified = true;
+        adapter.ctx.onWaiting({ authCode: 'none', url, method: 'browser' });
       }
     };
     proc.on('close', () => void this.finishLogin(job, rpc, '登录进程意外退出'));
-    if (!adapter) {
-      job.timer = setTimeout(() => void this.finishLogin(job, rpc, '登录超时'), this.loginTimeoutMs);
-      job.timer.unref?.();
-    }
 
     void (async () => {
       try {
@@ -1393,67 +1311,26 @@ export class CodeBuddyAccounts {
     return job;
   }
 
-  cancelLogin(loginId: string): void {
-    const job = this.login;
-    if (!job || job.state.loginId !== loginId || !this.busy()) return;
-    job.cancelled = true;
-    void this.finishLogin(job, null, '已取消');
-  }
-
   private async finishLogin(job: LoginJob, rpc: MiniRpc | null, error: string | null): Promise<void> {
-    const st = job.state;
-    const terminal = () => st.status === 'done' || st.status === 'failed';
-    if (terminal() || job.finishing) return;
+    if (job.finishing) return;
     job.finishing = true;
-    try {
-      await this.completeLogin(job, rpc, error);
-    } finally {
-      if (!job.adapter) job.target?.use?.release();
-    }
-  }
-
-  private async completeLogin(job: LoginJob, rpc: MiniRpc | null, error: string | null): Promise<void> {
-    const st = job.state;
-    if (job.timer) {
-      clearTimeout(job.timer);
-      job.timer = null;
-    }
     rpc?.close(new Error('done'));
     if (job.proc) killProc(job.proc);
     await job.closed;
     const fail = async (msg: string) => {
-      st.status = 'failed';
-      st.error = msg;
-      if (!job.adapter || job.target) await this.discardLogin(job.loginDir);
-      if (job.adapter) job.adapter.reject(new Error(msg));
-      else this.deps.onChanged?.();
+      if (job.target) await this.discardLogin(job.loginDir);
+      job.adapter.reject(new Error(msg));
     };
     if (job.cancelled) return fail('已取消');
     if (error !== null) return fail(error);
     if (this.disposed) return fail('服务已关闭');
     const info = readAccountCred(job.loginDir, this.now());
     if (!info.loggedIn) return fail('登录没有完成');
-    const hash = info.uidHash;
-    if (!job.adapter && hash && this.db.byIdentity('codebuddy', hash).some((a) => a.id !== job.target?.id)) {
-      return fail('这个账号已经添加过了');
-    }
-    let outcome: AdapterLoginOutcome;
     try {
-      outcome = this.prepareLogin(job.loginDir, job.label, 'browser', info, job.target, job.adapter?.ctx, job);
-      if (job.adapter) {
-        st.status = 'done';
-        job.adapter.resolve(outcome);
-        return;
-      }
-      const id = await this.commitLegacy(outcome);
-      st.accountId = job.target?.id ?? id;
+      job.adapter.resolve(this.prepareLogin(job.loginDir, job.label, 'browser', info, job.target, job.adapter.ctx));
     } catch (e) {
-      if (e instanceof AuthFileRollbackError || (e instanceof HttpError && (job.adapter || e.message === REFERENCED_IDENTITY_ERROR))) return fail(e.message);
-      return fail(job.target ? '更新登录凭据失败' : '保存账号信息失败');
+      return fail(e instanceof HttpError ? e.message : job.target ? '更新登录凭据失败' : '保存账号信息失败');
     }
-    st.status = 'done';
-    st.error = null;
-    outcome.afterCommit?.();
   }
 
   /** 一次性连通性测试（disabled 允许，同账号并发去重；保留 usage.quota → noteQuota 副作用；测完删本次会话文件） */
@@ -1540,7 +1417,7 @@ export class CodeBuddyAccounts {
 
   dispose(): void {
     this.disposed = true;
-    if (this.login && this.busy()) {
+    if (this.login) {
       this.login.cancelled = true;
       void this.finishLogin(this.login, null, '服务已关闭');
       if (this.login.proc) killProc(this.login.proc);

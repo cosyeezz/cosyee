@@ -6,6 +6,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { loginFacade } from './accounts/managerLoginTestHelper.js';
 import { CodeBuddyAccounts } from './accounts/codebuddy.js';
 import { CodexAccounts } from './accounts/codex.js';
 import { Accounts } from './accounts/index.js';
@@ -40,8 +41,9 @@ describe.skipIf(!live)('CodeBuddy 真机冒烟（COSYEE_CODEBUDDY_LIVE=1）', ()
     codexAccounts = new CodexAccounts({ store, resolveCodex: () => null });
     codexAccounts.init();
     acc = new CodeBuddyAccounts({ store });
-    const l = await acc.startLogin({ method: 'importLocal' });
-    accountId = l.accountId!;
+    const login = loginFacade('codebuddy', acc, store.accountDb);
+    try { accountId = await login.add({ method: 'importLocal' }); }
+    finally { await login.facade.dispose(); }
     const origNoteQuota = acc.noteQuota.bind(acc);
     acc.noteQuota = (id, q, generation) => {
       quotas.push(q);

@@ -122,7 +122,7 @@ function setup(timeout = 5000) {
     const wait = async (status: string) => {
       await vi.waitFor(() => expect(view().status).toBe(status), { timeout: 3000, interval: 10 });
       expect(job.proc.exitCode).not.toBeNull();
-      expect(manager.currentLogin()).toBeNull();
+      if (accountId) expect(manager.isLoggingIn(accountId)).toBe(false);
       if (status !== 'duplicate') expect(facade.activeStagingDirs().size).toBe(0);
       return view();
     };
@@ -256,32 +256,32 @@ describe('Codex 管理器与门面', () => {
     await vi.waitFor(() => expect(fs.existsSync(job.dir)).toBe(false));
   });
 
-  it('新旧入口互斥，旧入口立即提交一次，同位置重复拒绝，另一位置待确认不占位', async () => {
-    const r = setup();
-    const old = () => r.manager.startLogin({ method: 'deviceAuth', label: '测试' });
-    const first = old();
-    expect(first.status).toBe('starting');
+  it('同族登录互斥，门面提交一次，同位置重复拒绝，另一位置待确认不占位', async () => {
+    const r = setup(); r.resume();
+    const first = await r.start();
+    expect(first.view().status).toBe('waiting');
     const blocked = r.facade.startLogin({ kind: family, route: { place: 'host' }, method: 'deviceAuth' });
     await vi.waitFor(() => expect(r.facade.getLogin(blocked.flowId)?.status).toBe('failed'));
     expect(r.jobs).toHaveLength(1);
     r.jobs[0].complete();
-    const result = r.manager.getLogin(first.loginId);
+    const result = await first.wait('done');
     expect(result.status).toBe('done');
     const key = { family, id: result.accountId! };
     expect(r.db.get(key)).toMatchObject({ label: '测试', dir: r.jobs[0].dir, generation: 1 });
     expect(r.onChanged).toHaveBeenCalledTimes(1);
-    r.resume();
     const same = await r.start();
-    expect(old).toThrow(expect.objectContaining({ status: 409, message: '已有一个登录正在进行' }));
+    expect(r.facade.getLogin(blocked.flowId)?.error).toContain('已有一个登录正在进行');
     same.complete();
     expect((await same.wait('failed')).error).toContain('已经添加');
     r.db.write([{ op: 'place', key, place: 'vm' }]);
     const dup = await r.start();
     dup.complete();
     await dup.wait('duplicate');
-    expect(old().status).toBe('starting');
-    r.jobs.at(-1)!.close(1);
+    const next = await r.start();
+    expect(next.view().status).toBe('waiting');
     await r.facade.resolveDuplicate(dup.flowId, 'discard');
+    next.close(1);
+    await next.wait('failed');
     expect(fs.existsSync(dup.dir)).toBe(false);
     expect(r.onChanged).toHaveBeenCalledTimes(1);
   });
