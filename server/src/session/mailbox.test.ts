@@ -496,6 +496,64 @@ describe('SessionMailbox', () => {
     expect(mb.queue('s').map(q => q.id)).toEqual(['held', 'after']);
   });
 
+  it('sendNow：中断准备期间只有前项变成暂扣，目标未变也不能越过', async () => {
+    const store = openStore(path.join(createTempDir(), 'engine.db'));
+    saveSessionRecord(store, 's');
+    const sent: string[] = [];
+    const mb = new SessionMailbox({ store, delivery: {
+      prepare: async () => {
+        const head = store.pending('s', true)[0]!;
+        expect(store.updatePending('s', head, { ...head, state: 'held', heldReason: 'restart' })).toBe(true);
+        return { status: 'ready', reservation: { kind: 'prompt' } };
+      },
+      deliver: async (_, item) => { sent.push(item.messageId); return { status: 'confirmed' }; },
+    } });
+    for (const messageId of ['head', 'target']) {
+      store.enqueue('s', { messageId, content: [{ type: 'text', text: messageId }], at: 1, mode: 'queue' });
+    }
+    expect(await mb.sendNow('s', 'target')).toMatchObject({ ok: false, code: 409 });
+    expect(sent).toEqual([]);
+    expect(store.receipts.stateOf('s', 'target')).toBeUndefined();
+  });
+
+  it('本机系统头：来源不能代替授权，准备后授权失效不占号，授权有效才越过交接暂扣', async () => {
+    const store = openStore(path.join(createTempDir(), 'engine.db'));
+    saveSessionRecord(store, 's');
+    const sent: string[] = [];
+    const mb = new SessionMailbox({ store, delivery: {
+      prepare: defaultPrepare(store),
+      deliver: async (_, item) => { sent.push(item.messageId); return { status: 'confirmed' }; },
+    } });
+    mb.hold('s', 'handoff');
+    await mb.accept({ sessionId: 's', messageId: 'ordinary', text: '普通', source: 'system', mode: 'later' });
+    const cold = new SessionMailbox({ store, delivery: {
+      prepare: defaultPrepare(store), deliver: async () => { throw new Error('冷读不得投递'); },
+    } });
+    expect(cold.queue('s')).toMatchObject([{ id: 'ordinary', held: 'handoff' }]);
+    cold.dispose();
+    await mb.pump('s');
+    await mb.whenIdle('s');
+    expect(sent).toEqual([]);
+    const item = { messageId: 'head', content: [{ type: 'text' as const, text: '整理' }], at: 1,
+      source: 'system' as const, mode: 'queue' as const };
+    const attempt = (valid: boolean) => mb.deliverSystemHead('s', item, {
+      binding: JSON.stringify([JSON.stringify(['local', 'claude', 'acc-1']), '/work/demo']),
+      origin: { kind: 'system' }, ready: prepared => !prepared || valid,
+      prepare: async () => true,
+      deliverReserved: async (_, claim) => {
+        sent.push(claim.ids[0]!);
+        expect(store.seen('s', 'head')).toBe(false);
+        expect(store.receipts.release(claim)).toBe(true);
+        return true;
+      },
+    });
+    expect(await attempt(false)).toBeUndefined();
+    expect(sent).toEqual([]);
+    expect(await attempt(true)).toBe(true);
+    expect(sent).toEqual(['head']);
+    expect(mb.queue('s').map(q => q.id)).toEqual(['ordinary']);
+  });
+
   it('sendNow：不能越过暂扣项和未决投递，正常排队时可立即发送', async () => {
     const dir = createTempDir();
     const store = openStore(path.join(dir, 'engine.db'));

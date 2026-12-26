@@ -150,7 +150,7 @@ export class Session implements EngineSession {
   // 仅跟踪故障实例留下的原卡对象。下一代复用编号时，不能在受理前覆盖它。
   private replacements?: Map<EngineEventMap['request'], { request: EngineEventMap['request']; turnId?: string } | undefined>;
   private failedStart?: {
-    turnId: string; active: boolean; unconfirmed: Set<string>; system?: EngineQueueItem; claim?: DeliveryClaim;
+    turnId: string; active: boolean; unconfirmed: Set<string>; claim?: DeliveryClaim;
     settled?: boolean;
     closed: Map<string, { reason: string; ts?: number }>;
     reused: Set<string>; cancelled: Set<string>;
@@ -911,8 +911,6 @@ export class Session implements EngineSession {
               throw fault('INTERNAL', REQUEST_SAVE_ERROR);
             }
             if (delivery) {
-              // 续接提示在开轮提交时才登记，崩溃或拒收不会给原队列留下第二份提示。
-              if (delivery.batch) this.store.enqueue(this.sessionId, delivery.item);
               if (delivery.claim) this.confirmClaim(delivery.claim);
               this.saveDelivery(next ?? this.record, turn.turnId, delivery.item,
                 delivery.queued ? 'later' : 'start', delivery.claim);
@@ -955,7 +953,7 @@ export class Session implements EngineSession {
   private confirmFailedStart() {
     const failed = this.failedStart;
     if (!failed) return;
-    const { system, unconfirmed, claim } = failed;
+    const { unconfirmed, claim } = failed;
     if (!claim || !unconfirmed.size) return;
     const { store, sessionId } = this;
     if (failed.settled) {
@@ -971,7 +969,6 @@ export class Session implements EngineSession {
     const remaining = new Set<string>();
     try {
       store.transaction(() => {
-        if (system) store.enqueue(sessionId, system);
         if (claim.ids.length === 1) return this.confirmClaim(claim);
         // 只有整批已受理后的补偿允许隔离单项 ack 故障。正常开轮仍须全部成功。
         if (!store.receipts.confirm(claim, id => {
@@ -995,7 +992,7 @@ export class Session implements EngineSession {
     const unconfirmed = new Set([item.messageId, ...(batch ?? []).map(q => q.messageId)]);
     const tail = this.current.queue.filter(q => !unconfirmed.has(q.messageId));
     const failed = {
-      turnId, active: true, unconfirmed, system: batch ? item : undefined, claim: delivery.claim,
+      turnId, active: true, unconfirmed, claim: delivery.claim,
       closed: new Map<string, { reason: string; ts?: number }>(),
       reused: new Set<string>(), cancelled: new Set<string>(),
     };
@@ -1825,6 +1822,43 @@ export class Session implements EngineSession {
     await live.plan(on);
   }
 
+  private prepared?: { live: DriverSession; item: EngineQueueItem };
+
+  prepareDelivery(item: EngineQueueItem, urgent = false) {
+    return this.serial<{ status: 'busy' } | { status: 'ready'; reservation: { kind: 'prompt' } }>(async () => {
+      if (this.suspended || this.failedStart || this.blockedDelivery()) return { status: 'busy' };
+      if (this.busy) {
+        if (!urgent) return { status: 'busy' };
+        await this.live!.interrupt();
+        if (this.busy) await this.stop();
+      }
+      const live = await this.start();
+      const switching = this.alignPlan(live, item);
+      if (switching) await switching;
+      this.checkDelivery();
+      if (this.live !== live || this.busy) return { status: 'busy' };
+      this.prepared = { live, item };
+      return { status: 'ready', reservation: { kind: 'prompt' } };
+    });
+  }
+
+  async deliverReserved(item: EngineQueueItem, claim: DeliveryClaim): Promise<
+    { status: 'confirmed' } | { status: 'awaiting' } | { status: 'deferred'; error: string } | { status: 'unknown'; error: string }> {
+    const prepared = this.prepared;
+    if (!prepared || prepared.item !== item || this.live !== prepared.live || this.busy || this.invalid) {
+      return { status: 'deferred', error: '会话已变更' };
+    }
+    this.prepared = undefined;
+    const queued = this.current.queue.find(q => q.messageId === item.messageId);
+    if (queued && !isDeepStrictEqual(queued, item)) return { status: 'deferred', error: '队列已变更' };
+    try {
+      await this.deliver(prepared.live, queued ?? item, !!queued, undefined, undefined, undefined, claim);
+      return this.store.receipts.settledBy(this.sessionId, item.messageId, claim.attempt) ? { status: 'confirmed' } : { status: 'awaiting' };
+    } catch (error) {
+      return { status: 'unknown', error: asFault(error).message };
+    }
+  }
+
   private async prompt(item: EngineQueueItem, queued: boolean,
       recovery?: { live: DriverSession; batch?: EngineQueueItem[]; continuation?: QueueRecovery; origin?: DeliveryOrigin },
       replyTo?: string, onUnconfirmed?: () => void): Promise<SendResult> {
@@ -1848,16 +1882,19 @@ export class Session implements EngineSession {
 
   private async deliver(live: DriverSession, item: EngineQueueItem, queued: boolean,
       recovery?: { live: DriverSession; batch?: EngineQueueItem[]; continuation?: QueueRecovery; origin?: DeliveryOrigin },
-      replyTo?: string, onUnconfirmed?: () => void): Promise<SendResult> {
+      replyTo?: string, onUnconfirmed?: () => void, reserved?: DeliveryClaim): Promise<SendResult> {
     const batch = recovery?.batch;
-    const turnId = randomUUID();
+    const turnId = reserved?.attempt ?? randomUUID();
     const origin = recovery?.origin;
     const delivery: Delivery = { turnId, item, queued, accepted: false, batch, replyTo, recovery: recovery?.continuation,
       interrupted: origin?.kind === 'interrupted' ? origin.turnId : undefined };
     const messages = [this.message(item)];
     if (batch) for (const q of batch) messages.push(this.message(q));
-    if (this.persistent) {
-      const { store, sessionId } = this;
+    if (reserved) {
+      delivery.claim = reserved;
+      activeAttempts.add(reserved.attempt);
+    } else if (this.persistent) {
+      const { sessionId } = this;
       if (this.live !== live) throw fault('TRANSPORT_LOST', '引擎已退出');
       if (queued && !this.current.queue.includes(item)) throw fault('CONFLICT', '队列已变更');
       if (this.blockedDelivery()) throw fault('CONFLICT', '消息暂扣中');
@@ -1875,7 +1912,7 @@ export class Session implements EngineSession {
       if (direct) this.enqueueBound(item);
       let claim: DeliveryClaim | false = false;
       try {
-        claim = store.receipts.reserve(sessionId, turnId, batch ? [item, ...batch] : [item], 'prompt', { origin, binding, recoveryHead });
+        claim = this.registry.mailbox.reservePrepared(sessionId, turnId, item, 'prompt', { origin, binding, recoveryHead });
       } catch (cause) {
         throw reservationError(cause, item.messageId);
       } finally {
@@ -1996,13 +2033,34 @@ export class Session implements EngineSession {
       && this.record === record && accountKey(record.account) === account && record.cwd === cwd
       && record.requests === requests && this.current.queue === queue && this.current.lastTurn === lastTurn;
     return this.serial(async () => {
-      if (this.unsent?.has(input.messageId) || !valid() || !ready() || !valid() || this.blockedDelivery()) return;
-      const live = await this.startFor('retry');
-      if (!live || !valid(live) || !ready() || !valid(live) || this.blockedDelivery()) return;
-      // 本机 ready 授权系统头，空批次不吸收普通队列。身份只取原对象的私有绑定。
+      const item: EngineQueueItem = { ...input, source: 'system', mode: 'queue', at: Date.now() };
       const origin: DeliveryOrigin = token === undefined ? { kind: 'system' } : { kind: 'retry', token };
-      return this.prompt({ ...input, source: 'system', mode: 'queue', at: Date.now() }, false, { live, batch: [], origin });
+      const authorized = (live?: DriverSession) => !this.unsent?.has(input.messageId) && valid(live)
+        && ready() && valid(live) && !this.blockedDelivery();
+      if (!this.persistent) {
+        if (!authorized()) return;
+        const live = await this.startFor('retry');
+        if (live && authorized(live)) return this.prompt(item, false, { live, batch: [], origin });
+        return;
+      }
+      return this.registry.mailbox.deliverSystemHead(this.sessionId, item, {
+        ready: authorized, binding: JSON.stringify([account, cwd]), origin,
+        prepare: () => this.prepareSystem(item, 'retry'),
+        deliverReserved: (live, claim) => this.deliver(live, item, false, { live, batch: [], origin }, undefined, undefined, claim),
+      });
     });
+  }
+
+  private async prepareSystem(item: EngineQueueItem, kind: 'retry' | 'recovery') {
+    const live = await this.startFor(kind);
+    if (!live) return;
+    this.checkDelivery();
+    this.checkWritable();
+    const switching = this.alignPlan(live, item);
+    if (switching) await switching;
+    this.checkDelivery();
+    this.checkWritable();
+    if (this.live === live) return live;
   }
 
   /** 只在当前回合内有意义的插话，没发出就拒收，不留到下一轮 */
@@ -2037,13 +2095,17 @@ export class Session implements EngineSession {
       this.recoveryCheck = undefined;
       if (allowed) await deliver(live);
     } finally {
-      this.recoveryCheck = undefined;
-      if (this.staleRecovery) {
-        try {
-          this.stream.publish('notice', { level: 'warn', message: this.staleRecovery });
-        } finally {
-          if (this.live) await this.stop();
-        }
+      await this.finishRecovery();
+    }
+  }
+
+  private async finishRecovery() {
+    this.recoveryCheck = undefined;
+    if (this.staleRecovery) {
+      try {
+        this.stream.publish('notice', { level: 'warn', message: this.staleRecovery });
+      } finally {
+        if (this.live) await this.stop();
       }
     }
   }
@@ -2072,12 +2134,25 @@ export class Session implements EngineSession {
   resumeInterrupted(turnId: string, text: string, allowed: () => boolean) {
     const ready = this.recoveryGuard(allowed, turnId);
     return this.serial(async () => {
-      if (!ready()) return;
-      this.queueHeld = true;
-      return this.recover(ready, async live => {
-        await this.prompt({ messageId: randomUUID(), source: 'system', mode: 'queue', at: Date.now(),
-          content: [{ type: 'text', text }] }, false, { live, batch: this.activeQueue, origin: { kind: 'interrupted', turnId } });
-      });
+      const item: EngineQueueItem = { messageId: randomUUID(), source: 'system', mode: 'queue', at: Date.now(),
+        content: [{ type: 'text', text }] };
+      const batch = this.activeQueue;
+      const origin: DeliveryOrigin = { kind: 'interrupted', turnId };
+      try {
+        await this.registry.mailbox.deliverSystemHead<DriverSession, SendResult>(this.sessionId, item, {
+          binding: JSON.stringify([accountKey(this.record.account), this.record.cwd]), origin, batch,
+          ready: live => {
+            const allowed = ready(live);
+            if (live && this.recoveryCheck && !this.verifyRecovery(this.recoveryCheck)) return false;
+            this.recoveryCheck = undefined;
+            return allowed;
+          },
+          prepare: () => { this.queueHeld = true; return this.prepareSystem(item, 'recovery'); },
+          deliverReserved: (live, claim) => this.deliver(live, item, false, { live, batch, origin }, undefined, undefined, claim),
+        });
+      } finally {
+        await this.finishRecovery();
+      }
     });
   }
 
@@ -2151,7 +2226,7 @@ export class Session implements EngineSession {
         const binding = JSON.stringify([accountKey(this.record.account), this.record.cwd]);
         let reserved: DeliveryClaim | false;
         try {
-          reserved = this.store.receipts.reserve(this.sessionId, randomUUID(), [item], 'steer', {
+          reserved = this.registry.mailbox.reservePrepared(this.sessionId, randomUUID(), item, 'steer', {
             steerOwner: this.steerOwner.token, steerTurnId: turnId, binding,
           });
         } catch (cause) {

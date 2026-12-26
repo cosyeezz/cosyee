@@ -289,23 +289,25 @@ export class DeliveryReceipts {
         ON a.s=o.s AND a.turn_id=o.turn_id WHERE o.s=? AND o.attempt=? AND o.origin='steer' AND a.connection=?`)
         .get(sessionId, attempt, this.connection)) throw stale;
       const write = confirm ? "UPDATE delivery_receipts SET state='confirmed'" : 'DELETE FROM delivery_receipts';
-      // 首项 CAS 同时读旁表，普通组不多发 SQL。只有开轮事务登记了原系统头才能交给 ack。
+      // 系统头只在旁表中，确认后清正文、留回执去重；旧库已登记的头仍须核对原文并出队。
       const cas = this.sql(`${write} WHERE s=? AND id=? AND attempt=? AND kind=?
         AND position=? AND total=? AND state='reserved'
         RETURNING CASE WHEN position=0 THEN (SELECT CASE WHEN o.payload IS NULL THEN 0
-          WHEN o.payload=i.item THEN 1 ELSE -1 END FROM delivery_origins o LEFT JOIN inputs i
+          WHEN i.id IS NULL THEN 2 WHEN o.payload=i.item THEN 1 ELSE -1 END FROM delivery_origins o LEFT JOIN inputs i
           ON i.s=o.s AND i.id=o.head WHERE o.s=? AND o.attempt=?) END AS header`);
       let origin = false;
-      let payload = false;
+      let payload = false, detached = false;
       for (const [position, id] of ids.entries()) {
         const row = cas.get(sessionId, id, attempt, kind, position, ids.length, sessionId, attempt);
         if (!row || (confirm && row.header === -1)) throw stale;
         if (position === 0) {
           origin = row.header !== null;
-          payload = row.header === 1;
+          detached = row.header === 2;
+          payload = detached || row.header === 1;
         }
       }
       if (confirm && payload) {
+        if (detached) this.sql("DELETE FROM operations WHERE s=? AND kind='send' AND id=?").run(sessionId, ids[0]!);
         changed(this.sql('UPDATE delivery_origins SET payload=NULL WHERE s=? AND attempt=?').run(sessionId, attempt));
       } else if (!confirm && origin) {
         changed(this.sql('DELETE FROM delivery_origins WHERE s=? AND attempt=?').run(sessionId, attempt));
@@ -313,6 +315,7 @@ export class DeliveryReceipts {
       // 全组身份命中后才按原顺序确认输入，Session 的真实 ack 与独立清空二选一。
       if (confirm) {
         for (const id of ids) {
+          if (detached && id === ids[0]) continue;
           if (acknowledge) acknowledge(id);
           else this.clear(sessionId, id);
         }

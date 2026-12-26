@@ -2,6 +2,7 @@ import { randomUUID } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import type { EngineQueueItem, QueueItem, QueueMode } from '@cosyee/shared';
+import { DeliveryLane } from '../engine/runtime/deliveryLane.js';
 import type { DeliveryClaim } from '../engine/runtime/deliveryReceipts.js';
 import type { Store } from '../engine/runtime/store.js';
 import { isSafeId } from '../paths.js';
@@ -31,6 +32,8 @@ export type DeliveryPrepared =
 
 export type DeliveryOutcome =
   | { status: 'confirmed' }
+  /** 驱动已接收，尚待 turn.start 事务确认，不能提前出队。 */
+  | { status: 'awaiting' }
   /** 明确未投递给底层引擎（如启动失败、会话正忙），必须带 error 或 holdReason 之一；释放预留并留在队列中 */
   | ({ status: 'deferred' } & DeferredReason)
   /** 投递结果不明，保留 reserved 回执并阻塞后续自动投递，等用户 resolve */
@@ -220,8 +223,7 @@ function pickImportedTarget(filePath: string): string {
  * 统一会话信箱：以引擎库 `inputs` + `delivery_receipts` 为唯一持久载体，
  * 负责先落库受理、同编号去重、五类暂扣叠加与释放、准备-重查-预留-投递、撤回与投递互斥、未决处置及旧队列导入。
  */
-export class SessionMailbox implements Mailbox {
-  private readonly store: Store;
+export class SessionMailbox extends DeliveryLane implements Mailbox {
   private readonly delivery: MailboxDeliveryPort;
   private readonly env?: MailboxEnvPort;
   private readonly now: () => number;
@@ -238,15 +240,10 @@ export class SessionMailbox implements Mailbox {
   /** 每会话串行泵送，防止并发投递破坏顺序 */
   private readonly pumping = new Map<string, Promise<void>>();
   private readonly pumpAgain = new Set<string>();
-  /** 本实例正在投递（已预留、未返回）的 attempt，用于区分 delivering 与 unknown */
-  private readonly activeDeliveries = new Set<string>();
-  /** 正在进行 sendNow 的会话计数，期间自动投递不得越过或并发争抢 */
-  private readonly urgentCount = new Map<string, number>();
   private readonly unsubEnv?: () => void;
-  private disposed = false;
 
   constructor(deps: MailboxDeps) {
-    this.store = deps.store;
+    super(deps.store, deps.env && (id => deps.env!.needsWait(id)));
     this.delivery = deps.delivery;
     this.env = deps.env;
     this.now = deps.now ?? (() => Date.now());
@@ -280,8 +277,8 @@ export class SessionMailbox implements Mailbox {
     };
   }
 
-  dispose(): void {
-    this.disposed = true;
+  override dispose(): void {
+    super.dispose();
     this.pumpAgain.clear();
     this.unsubEnv?.();
   }
@@ -349,11 +346,6 @@ export class SessionMailbox implements Mailbox {
       for (const r of readItemHoldReasons(item)) reasons.add(r);
     }
     return normalizeReasons(reasons);
-  }
-
-  /** 只读查询实时环境是否需要等待 */
-  private liveEnvNeedsWait(sessionId: string): boolean {
-    return this.env?.needsWait(sessionId) ?? false;
   }
 
   /**
@@ -559,6 +551,7 @@ export class SessionMailbox implements Mailbox {
     if (this.disposed) {
       return { ok: false, code: 409, error: '正在关闭' };
     }
+    if (this.systemHeads.has(sessionId)) return { ok: false, code: 409, error: '正在投递' };
 
     try {
       if (this.store.receipts.hasPending(sessionId)) {
@@ -928,6 +921,10 @@ export class SessionMailbox implements Mailbox {
   /** 统一泵送启动入口：任何提前返回或异常都在 try/finally 内清理 pumping，避免 whenIdle 死循环。 */
   private ensurePump(sessionId: string, deferStart: boolean): Promise<void> {
     if (this.disposed) return this.pumping.get(sessionId) ?? Promise.resolve();
+    if (this.systemHeads.has(sessionId)) {
+      this.afterSystem.set(sessionId, () => this.wakeHead(sessionId));
+      return Promise.resolve();
+    }
     const existing = this.pumping.get(sessionId);
     if (existing) {
       this.pumpAgain.add(sessionId);
@@ -1093,11 +1090,15 @@ export class SessionMailbox implements Mailbox {
 
     // 1. 准备会话与引擎（不发送、不占用消息）
     let prepared: DeliveryPrepared;
+    if (this.systemHeads.has(sessionId)) return 'blocked';
+    this.preparing.add(sessionId);
     try {
       prepared = await this.delivery.prepare(sessionId, item, urgent ? { urgent: true } : undefined);
     } catch (e) {
       const msg = errorText(e);
       prepared = { status: 'deferred', error: msg };
+    } finally {
+      this.preparing.delete(sessionId);
     }
 
     if (prepared.status === 'busy') {
@@ -1184,6 +1185,10 @@ export class SessionMailbox implements Mailbox {
       outcome = { status: 'unknown', error: msg };
     }
 
+    if (outcome.status === 'awaiting') {
+      this.activeDeliveries.delete(claim.attempt);
+      return 'confirmed';
+    }
     if (outcome.status === 'confirmed') {
       let persisted = false;
       try {

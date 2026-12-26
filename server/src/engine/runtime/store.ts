@@ -508,7 +508,10 @@ export class Store {
     this.sql('UPDATE inflight SET tool=? WHERE s=? AND t=?').run(Number(running), s, t);
   }
 
-  seen(s: string, id: string) { return !!this.sql('SELECT 1 FROM inputs WHERE s=? AND id=?').get(s, id); }
+  seen(s: string, id: string) {
+    return !!this.sql(`SELECT 1 FROM inputs WHERE s=? AND id=? UNION ALL
+      SELECT 1 FROM delivery_receipts WHERE s=? AND id=? AND state='confirmed' LIMIT 1`).get(s, id, s, id);
+  }
   pending(s: string, forDelivery?: boolean): EngineQueueItem[] {
     const query = forDelivery
       ? `SELECT item FROM inputs WHERE s=? AND item IS NOT NULL AND NOT EXISTS (

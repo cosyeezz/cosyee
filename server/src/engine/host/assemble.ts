@@ -29,6 +29,7 @@ import { fault, type EngineAdapter, type EngineSession } from '../contract.js';
 import { accountKey } from '../runtime/common.js';
 import { isAcpEngine } from '../types.js';
 import { migrateWithGate, withAccount } from '../runtime/gate.js';
+import { SessionMailbox } from '../../session/mailbox.js';
 import { RuntimeRegistry } from '../runtime/index.js';
 import type { Session } from '../runtime/session.js';
 import type { RecordData } from '../runtime/store.js';
@@ -120,6 +121,12 @@ export function createLocalDualRuntime(o: LocalDualOptions): LocalDualRuntime {
   let codexDirect = isBackendDirect('codex');
   let disposed: Promise<void> | undefined;
   const registry: RuntimeRegistry = new RuntimeRegistry({ machine, database, gate: tools.gate, resources: tools.resources,
+    createMailbox: store => new SessionMailbox({ store, delivery: {
+      prepare: async (id, item, opts) => registry.peekLocal(id)?.prepareDelivery(item, opts?.urgent)
+        ?? { status: 'deferred', error: '会话未打开' },
+      deliver: async (id, item, claim) => registry.peekLocal(id)?.deliverReserved(item, claim)
+        ?? { status: 'deferred', error: '会话已关闭' },
+    } }),
     // 委派会话不登记宿主工具，只有回查可用；归属和启用清单已由运行时核对。
     callTool: (call, options) => withoutDirectScope(() =>
       o.toolResults && call.name === SEARCH_TOOL && registry.peekLocal(call.sessionId)?.record.kind === 'delegate'
