@@ -161,7 +161,7 @@ describe('createV2MainEngine：推断窗口守卫（项7a）', () => {
     expect(hMeasured.contexts).toHaveLength(1);
     expect(hMeasured.getCompactCalls()).toBe(1);
 
-    const hCatalog = await bootMain('codex');
+    const hCatalog = await bootMain('claude');
     cleanups.push(async () => { hCatalog.fake.close(); hCatalog.main.shutdown(); });
     await hCatalog.pushContext({
       usedTokens: 250_000,
@@ -173,6 +173,33 @@ describe('createV2MainEngine：推断窗口守卫（项7a）', () => {
     });
     expect(hCatalog.contexts).toHaveLength(1);
     expect(hCatalog.getCompactCalls()).toBe(1);
+  });
+
+  it('项4：Codex 引擎收到 catalog 窗口时仅用于展示，不触发 onContext 也不触发自动压缩；measured 正常触发', async () => {
+    const h = await bootMain('codex');
+    cleanups.push(async () => { h.fake.close(); h.main.shutdown(); });
+
+    await h.pushContext({
+      usedTokens: 390_000,
+      windowTokens: 400_000,
+      percent: 97.5,
+      estimated: false,
+      compactAt: 945_000,
+      windowSource: 'catalog',
+    });
+    expect(h.contexts).toHaveLength(0);
+    expect(h.getCompactCalls()).toBe(0);
+
+    await h.pushContext({
+      usedTokens: 190_000,
+      windowTokens: 200_000,
+      percent: 95,
+      estimated: false,
+      compactAt: 945_000,
+      windowSource: 'measured',
+    });
+    expect(h.contexts).toHaveLength(1);
+    expect(h.getCompactCalls()).toBe(1);
   });
 
   it('非 Agy 引擎收到 usedTokens 为 null（清空上下文）时：仍调用 onContext 清除旧值', async () => {

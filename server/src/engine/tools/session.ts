@@ -39,6 +39,7 @@ export interface ToolReceipt {
 export interface ToolInvocation {
   id: string;
   toolUseId?: string;
+  turnId?: string;
   subagent?: boolean;
   signal?: AbortSignal;
 }
@@ -270,7 +271,7 @@ export class EngineTools {
     const display: EngineToolActivity = { callId, toolUseId, toolId: id, name: d.name, source: d.source,
       server: d.server, started: true, phase: 'running' };
     this.active.set(callId, { display, revoked, subagent });
-    const executed = beginSpan('tool.execute', { operationId: callId });
+    const executed = beginSpan('tool.execute', { operationId: callId, turnId: call.turnId });
     let phase: EngineToolActivity['phase'] = 'error';
     try {
       if (signal.aborted) throw cancelled();

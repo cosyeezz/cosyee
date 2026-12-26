@@ -369,6 +369,26 @@ export class Session implements EngineSession {
     this.contextResetAt = asOf;
   }
 
+  /** 模型切换后同步上下文窗口：驱动已发新事件则落盘，未发则清掉旧模型的窗口、百分比与压缩线 */
+  syncModelContext(before: EngineContextUsage | null | undefined) {
+    if (this.current.context !== before) {
+      if (!this.current.turn) this.saveContext();
+      return;
+    }
+    const old = this.current.context ?? this.record.lastContext;
+    if (!old || (old.windowTokens === null && old.percent === null && old.compactAt === undefined)) return;
+    const asOf = Date.now();
+    this.stream.publish('context', {
+      usedTokens: old.usedTokens,
+      windowTokens: null,
+      percent: null,
+      estimated: old.estimated,
+      asOf,
+    });
+    this.contextResetAt = asOf;
+    this.saveContext();
+  }
+
   /** 压缩已完成：引擎报过新用量就保存，否则作废压缩前的值。before 为 undefined 表示没收到开始事件 */
   private settleCompaction(before: number | null | undefined, after: number | null | undefined) {
     const used = this.current.context?.usedTokens;

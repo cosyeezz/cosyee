@@ -66,7 +66,7 @@ describe('runAuxiliaryText 必填记账', () => {
     setLedgerSink(null);
   });
 
-  it('规则建议调用一次，账本恰好多一条；标题与关键词各调用一次也各只记一条', async () => {
+  it('规则建议与标题各调用一次，账本各恰好多一条', async () => {
     setLedgerSink({
       record(r) { recorded.push(r); },
       snapshot() {},

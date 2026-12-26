@@ -53,3 +53,4 @@ paths:
 
 - 废弃独立的 `TranslateConfig` / `TranslateRoute` 与 `/api/translate/config`，统一收敛至 `AuxiliaryModelsConfig` 与 `/api/auxiliary/config`。
 - 会话标题统一由宿主辅助模型生成并以 `custom-title` 协议落盘，使 Claude、Antigravity、Codex、Pi 全部主会话引擎共享同一套自动标题与候选容灾能力。
+- `runAuxiliaryText`（`server/src/translate/auxiliaryText.ts`）将 `onUsage` 设为必填，并抽出 `createAuxiliaryUsageRecorder` 供 `server.ts` 中的自动标题（`agent: 'title'`）与登录态保活规则建议（`agent: 'keep-login-rule'`）共用，防止辅助模型调用漏记账。

@@ -32,6 +32,8 @@ export class ClaudeSession implements DriverSession {
   private turn?: { id: string; interrupted: boolean; text?: string; limit?: Json; compacted?: boolean };
   private lastContext: EngineContextUsage | null = null;
   private lastWindow: ContextWindowResult | null = null;
+  /** 上一次 CLI get_settings 报告的实际模型；用于和下一次报告比对，避免别名与全名误判为切换模型 */
+  private lastReportedModel?: string;
   /** 主代理正在流式输出的那次请求 */
   private streamed?: EngineUsage;
   private readonly cards = new Map<string, Json>();
@@ -321,9 +323,13 @@ export class ClaudeSession implements DriverSession {
       this.emit({ kind: 'notice', data: { level: 'warn', code: 'ULTRACODE', message: '无法确认超强模式的实际状态' } });
       return;
     }
-    if (clearOnModelChange && typeof a.model === 'string' && this.spec.model && a.model !== this.spec.model) {
-      this.lastWindow = null;
-      this.lastContext = null;
+    if (typeof a.model === 'string') {
+      // 首次收到只记录、不清；之后拿本次 CLI 报告与上次报告比，不同才清（避免别名 vs 全名误清）。
+      if (clearOnModelChange && this.lastReportedModel !== undefined && a.model !== this.lastReportedModel) {
+        this.lastWindow = null;
+        this.lastContext = null;
+      }
+      this.lastReportedModel = a.model;
     }
     const data = {
       ...(typeof a.model === 'string' && { model: a.model }),
@@ -338,6 +344,7 @@ export class ClaudeSession implements DriverSession {
   async configure(patch: DriverPatch) {
     const fields: Partial<Record<ConfigField, ConfigFieldResult>> = {};
     const prevModel = this.spec.model;
+    const prevReported = this.lastReportedModel;
     if (patch.resources) {
       const next = { ...this.spec, resources: patch.resources };
       const desired = policy(next);
@@ -391,9 +398,15 @@ export class ClaudeSession implements DriverSession {
       if (fields.model && !fields.model.error) {
         const nextModel = actual?.model ?? this.spec.model;
         fields.model.actual = this.spec.model = nextModel;
-        if (nextModel !== prevModel) {
+        // 有过上次 CLI 报告且本次也拿到报告时，按两次实际报告比对（同一模型的别名/全名互换不清）；
+        // 首次改模型尚无上次报告时，按请求的模型与原 spec.model 比对。
+        const changed = prevReported !== undefined && actual?.model !== undefined
+          ? actual.model !== prevReported
+          : patch.model !== prevModel;
+        if (changed) {
           this.lastWindow = null;
           this.lastContext = null;
+          if (actual?.model === undefined) this.lastReportedModel = undefined;
         }
       }
       if ('effortLevel' in flags && !fields.effort) {
@@ -925,12 +938,14 @@ export class ClaudeSession implements DriverSession {
       end.outcome = 'error';
       end.error = failure(msg, turn.limit);
     } else if (typeof msg.result === 'string' && !this.compacting) end.text = msg.result || turn.text;
-    const measured = msg.modelUsage?.[this.spec.model ?? '']?.contextWindow;
-    if (this.lastContext && typeof measured === 'number' && Number.isFinite(measured) && measured > 0) {
-      const upgraded = preferContextWindow(this.lastWindow, resolveContextWindow({ measured }));
-      this.lastWindow = upgraded;
-      this.lastContext = contextFrom({ totalTokens: this.lastContext.usedTokens, maxTokens: upgraded.tokens }, this.lastContext.estimated, upgraded.source);
-      this.emit({ kind: 'context', data: this.lastContext });
+    const catalog = msg.modelUsage?.[this.spec.model ?? '']?.contextWindow;
+    if (this.lastContext && typeof catalog === 'number' && Number.isFinite(catalog) && catalog > 0) {
+      const resolved = preferContextWindow(this.lastWindow, resolveContextWindow({ catalog }));
+      this.lastWindow = resolved;
+      if (resolved.tokens !== this.lastContext.windowTokens || resolved.source !== this.lastContext.windowSource) {
+        this.lastContext = contextFrom({ totalTokens: this.lastContext.usedTokens, maxTokens: resolved.tokens }, this.lastContext.estimated, resolved.source);
+        this.emit({ kind: 'context', data: this.lastContext });
+      }
     }
     // 等待型后台任务可能在 result 后继续输出，常驻任务允许后续自行开轮。
     const awaited = [...this.tasks.values()].some(t => t.awaited);

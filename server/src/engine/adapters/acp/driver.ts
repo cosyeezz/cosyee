@@ -220,8 +220,19 @@ export class AcpSession extends Session {
         // load 后即使相同也要设，否则历史回放会吞掉本轮 usage_update。
         await this.rpc.request('session/set_model', { sessionId: this.sid, modelId: model });
       } else await this.set('model', model);
-      if (model !== this.model) this.lastWindow = null;
+      const changed = model !== this.model;
       this.model = model;
+      if (changed) {
+        this.lastWindow = null;
+        this.compactAt = undefined;
+        if (this.usage) {
+          // 切换模型后不再残留旧模型的窗口、百分比与压缩线；新窗口未报前按新模型目录或推断给，无则未知。
+          const win = this.type === 'kirocli'
+            ? this.resolveWindow({ measured: this.windows?.get(this.model) })
+            : this.resolveWindow({ catalog: this.modelWindow(), model: this.model });
+          this.contextUsage(this.usage.usedTokens, win.tokens, this.usage.estimated, undefined, win.source);
+        }
+      }
     }
     if (patch.effort !== undefined) {
       const m = this.models.find(m => m.id === this.model);

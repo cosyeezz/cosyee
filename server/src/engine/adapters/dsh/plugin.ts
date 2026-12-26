@@ -218,7 +218,11 @@ export function apply(ctx) {
     const window = info?.context?.contextWindow;
     if (!(window > 0)) return;
     const compactAt = Math.floor(Math.min(window * thresholdRatio, window - (config.maxTokens ?? info.defaultMaxTokens ?? 0) - headroomTokens));
-    if (compactAt > 0 && compactAt !== sent) report('limit', { compactAt: sent = compactAt });
+    const key = config.provider + '\\0' + config.model + '\\0' + compactAt;
+    if (compactAt > 0 && key !== sent) {
+      sent = key;
+      report('limit', { compactAt });
+    }
   }
   ctx.on('session/event', (session, event) => {
     if (event?.type === 'assistant/message') measure(session).catch(() => {});

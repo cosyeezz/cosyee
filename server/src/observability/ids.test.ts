@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, it } from 'vitest';
 import type { Observation } from '../../../shared/src/observability/v1/index.ts';
+import { EngineTools, type ToolDefinition } from '../engine/tools/session.ts';
 import { beginSpan, cancelRequest, openObservability, turnObserver, type ObservabilityHost } from './host.ts';
 import { seriesKey } from './aggregate.ts';
 
@@ -118,5 +119,31 @@ describe('observability host 编号挂载与隐私边界', () => {
     expect(acceptEv?.ids).toBeUndefined();
     expect(termEv).toBeDefined();
     expect(termEv?.ids).toBeUndefined();
+  });
+
+  it('项7：EngineTools.invoke 在传入 turnId 时，tool.execute span 同时携带 operationId 与 turnId', async () => {
+    host = await openObservability();
+    const { accepted } = captureSink(host);
+    const scope = { engine: 'claude' as const, sessionId: 'sess-tool-1', accountId: 'acc-1', cwd: '/tmp' };
+    const defs: ToolDefinition[] = [{
+      name: 'AgentList',
+      category: 'agent',
+      description: 'list',
+      inputSchema: { type: 'object', properties: {} },
+      source: 'cosyee',
+      mode: 'resident',
+      permission: 'read',
+    }];
+    const tools = new EngineTools({ scope, current: () => ({ ...scope, policy: {} }) }, defs);
+    try {
+      await tools.invoke(
+        { id: 'mcp__cosyee__AgentList', toolUseId: 'toolu_turn_1', turnId: 'turn_tool_obs_1' } as never,
+        async () => ({ content: [{ type: 'text', text: 'ok' }], isError: false }),
+      );
+    } finally {
+      tools.close();
+    }
+    const toolEv = accepted.find(r => r.name === 'tool.execute');
+    expect(toolEv?.ids).toEqual({ operationId: 'toolu_turn_1', turnId: 'turn_tool_obs_1' });
   });
 });
