@@ -1,6 +1,6 @@
 import path from 'node:path';
 import { preferContextWindow, resolveContextWindow, type ContextWindowResult, type EngineError, type EngineModel } from '@cosyee/shared';
-import { N, parseAccount, SR } from '../../../delegate/codexProtocol.js';
+import { N, parseAccount, SR } from './protocol.js';
 import { fault, notSent, type DriverAccount, type DriverCompactOptions, type DriverContext, type DriverInventory, type DriverMessage,
   type DriverPatch, type DriverStart, type EngineDriver, type EngineProcessInfo } from '../../contract.js';
 import { currentStartSignal } from '../../shared/startScope.js';
