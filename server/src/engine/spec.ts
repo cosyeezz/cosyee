@@ -360,7 +360,7 @@ const UNKNOWN_MODE_PROFILE: EngineModeProfile = {
   accounting: 'skip',
 };
 
-const testEngineProfiles = new Map<string, EngineProfileTable>();
+const testEngineProfiles = new Map<string, typeof BASE_MODE_PROFILES>();
 
 /** 仅供测试夹具为假引擎（如 scripted）登记基础映射表；生产代码禁止调用。 */
 export function registerTestEngineProfile(engine: string): void {
