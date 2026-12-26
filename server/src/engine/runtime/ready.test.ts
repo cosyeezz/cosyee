@@ -47,6 +47,7 @@ function setup() {
   f.adapter.accounts = async () => (await accounts()).map(a => loggedIn ? a : { ...a, state: 'auth-required' as const });
   const registry = createEngineRegistry({
     machine: 'local', database: ':memory:', resources: createTestResources(),
+    route: { routeOf: r => (r.accountId === 'a' && vm ? { place: 'vm', via: 'unset' } : { place: 'host' }), onChange: () => () => {} },
     bindings: { namespaceOf: ref => ref.accountId === 'a' && vm ? '' : null,
       info: ref => ref.accountId === 'a' && vm ? info : { mode: 'direct', state: 'ok' }, onChange: () => () => {} },
     spawn: () => { throw new Error('测试不启动进程'); }, fetch: async () => { throw new Error('测试不联网'); },
@@ -90,7 +91,7 @@ describe('发送时检查', () => {
     const main = await engine.open({ account: ref('b'), cwd: tmpdir() });
     const failed = await engine.open({ account: ref('a'), cwd: tmpdir(), kind: 'delegate', unattended: true }).catch(e => e);
     expect(setupIssueOf(failed)).toEqual({ need: 'network', type: 'scripted', accountId: 'a' });
-    expect(failed.message).toBe('请先选择网络');
+    expect(failed.message).toBe('请先为账号选择网络');
     await main.send(text('main'));
     expect(f.lastRequest()?.messages[0]).toMatchObject({ messageId: 'main' });
   });

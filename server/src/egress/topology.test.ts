@@ -1309,6 +1309,7 @@ describe('TopologyService', () => {
       {
         machine: 'local',
         bindings: service.bindings,
+        route: { routeOf: () => ({ place: 'vm', via: 'node', nodeId: 'n1' }), onChange: service.bindings.onChange },
         sandbox: { network: service.network } as unknown as SandboxOptions,
       },
       () => ({} as EngineAdapter),

@@ -234,7 +234,16 @@ describe('生产装配：混合位置与等待虚拟机', () => {
       network: { ensure: vi.fn(async () => {}) },
     } as unknown as TopologyService;
     const gate = new RuntimeGate();
-    const placed = virtualPlacement(f.vm.vm, fakeTopology, gate, { codex: '0.177.1', pi: '0.1.0' });
+    const route = {
+      routeOf: (ref: AccountRef) => {
+        const ns = nsByAccount.get(ref.accountId);
+        if (!ns) return { place: 'vm' as const, via: 'unset' as const };
+        if (ns === DIRECT_NAMESPACE_ID) return { place: 'vm' as const, via: 'direct' as const };
+        return { place: 'vm' as const, via: 'node' as const, nodeId: ns };
+      },
+      onChange: () => () => {},
+    };
+    const placed = virtualPlacement(f.vm.vm, fakeTopology, gate, { codex: '0.177.1', pi: '0.1.0' }, f.vm.lifecycle, route);
     const hostSpawn = vi.fn();
     const createDriver = vi.fn();
     const adapter = {
@@ -554,7 +563,9 @@ describe('目标行为（尚未实现，后续块实现后去掉 .fails）', () 
     tempDirs.push(dir);
     fakeBootVm.current = f.vm.vm;
 
-    const opened = await openProcessPlacement(dir, VM_SETTING);
+    const opened = await openProcessPlacement(dir, VM_SETTING, {
+      places: { placeOf: ref => (ref.accountId === 'vm-a' ? 'vm' : 'host') },
+    });
     try {
       // 等一个确定会发生的完成点：拓扑视图查询 + 一次完整本机发送回合结束
       await opened.topology.view();

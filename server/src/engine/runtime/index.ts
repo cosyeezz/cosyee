@@ -6,7 +6,7 @@ import {
 } from '../contract.js';
 import { accountKey, asFault, supported } from './common.js';
 import { bindGate, RuntimeGate } from './gate.js';
-import { RuntimePlacement, type PlacementOptions } from './placement.js';
+import { hostOnlyRouteResolver, RuntimePlacement, type PlacementOptions } from './placement.js';
 import { LocalEngine } from './engine.js';
 import { accountReady } from './ready.js';
 import { RemoteRegistry } from './remote.js';
@@ -14,7 +14,7 @@ import { Session } from './session.js';
 import { Store, type RecordData } from './store.js';
 import type { ReplayOptions } from './events.js';
 
-export { RuntimeGate, RuntimePlacement };
+export { hostOnlyRouteResolver, RuntimeGate, RuntimePlacement };
 export { exposeRegistry } from './remote.js';
 export { spawnHost } from './process.js';
 export { exposeHost, connectSandbox, type SandboxClient, type SandboxOptions } from './sandbox.js';

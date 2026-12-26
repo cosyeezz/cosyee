@@ -16,10 +16,18 @@ import { forwardFetch, forwardSpawn } from './forward.js';
 import { RuntimeGate } from './gate.js';
 import { trackStartSpawn } from './startAttempt.js';
 
+/** 供仅在本机运行的宿主（如无拓扑/无虚拟机的独立引擎装配）使用的固定位置解析器（唯一定义）。 */
+export function hostOnlyRouteResolver(): RouteResolver {
+  return {
+    routeOf: () => ({ place: 'host' }),
+    onChange: () => () => {},
+  };
+}
+
 export interface PlacementOptions {
   bindings: EgressBindings;
-  /** 接入后 resolve/egress/onChange 均直接由 RouteResolver 决定，不再从 namespaceOf 猜本机 */
-  route?: RouteResolver;
+  /** resolve/egress/onChange 一律由 RouteResolver 决定，不再从 namespaceOf 猜本机 */
+  route: RouteResolver;
   sandbox?: SandboxOptions;
   machine?: string;
   workRoot?: string;
@@ -81,30 +89,23 @@ export class RuntimePlacement implements Placement {
   }
 
   resolve(ref: AccountRef): PlacementTarget {
-    if (this.options.route) {
-      const route = this.options.route.routeOf(ref);
-      if (route.place === 'host') return { mode: 'host' };
-      if (route.via === 'unset') return { mode: 'vm', namespaceId: '' };
-      if (route.via === 'direct') return { mode: 'vm', namespaceId: DIRECT_NAMESPACE_ID };
-      return { mode: 'vm', namespaceId: this.options.bindings.namespaceOf(ref) ?? '' };
-    }
-    const namespaceId = this.options.bindings.namespaceOf(ref);
-    return namespaceId === null ? { mode: 'host' as const } : { mode: 'vm' as const, namespaceId };
+    const route = this.options.route.routeOf(ref);
+    if (route.place === 'host') return { mode: 'host' };
+    if (route.via === 'unset') return { mode: 'vm', namespaceId: '' };
+    if (route.via === 'direct') return { mode: 'vm', namespaceId: DIRECT_NAMESPACE_ID };
+    return { mode: 'vm', namespaceId: this.options.bindings.namespaceOf(ref) ?? '' };
   }
 
   egress(ref: AccountRef): EgressInfo {
-    if (this.options.route) {
-      try {
-        const route = this.options.route.routeOf(ref);
-        if (route.place === 'host') return { mode: 'direct', placement: 'host', label: '直连', state: 'ok' };
-        if (route.via === 'unset') return { mode: 'proxy', state: 'blocked', reason: '请先为账号选择网络', need: 'network' };
-        return this.options.bindings.info(ref);
-      } catch (e) {
-        const err = asFault(e);
-        return { mode: 'proxy', state: 'blocked', reason: err.message };
-      }
+    try {
+      const route = this.options.route.routeOf(ref);
+      if (route.place === 'host') return { mode: 'direct', placement: 'host', label: '直连', state: 'ok' };
+      if (route.via === 'unset') return { mode: 'proxy', state: 'blocked', reason: '请先为账号选择网络', need: 'network' };
+      return this.options.bindings.info(ref);
+    } catch (e) {
+      const err = asFault(e);
+      return { mode: 'proxy', state: 'blocked', reason: err.message };
     }
-    return this.options.bindings.info(ref);
   }
 
   check(ref: AccountRef, expected?: PlacementTarget) {
@@ -142,7 +143,7 @@ export class RuntimePlacement implements Placement {
         cb({ account, target, egress: this.egress(account) });
       }
     };
-    return this.options.route ? this.options.route.onChange(notify) : this.options.bindings.onChange(notify);
+    return this.options.route.onChange(notify);
   }
 
   private async create(ref: AccountRef, target: PlacementTarget): Promise<Site> {

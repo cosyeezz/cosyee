@@ -18,8 +18,8 @@ export interface SandboxOptions {
   host: SandboxHost;
   paths: PathMap;
   network?: Pick<NamespaceNetwork, 'ensure'>;
-  vmUse?: VmUseTracker;
-  connect?: (link: Link, host: HostServices, ref: AccountRef, install: GuestInstall, vmUse?: VmUseTracker) => Promise<SandboxClient>;
+  vmUse: VmUseTracker;
+  connect?: (link: Link, host: HostServices, ref: AccountRef, install: GuestInstall, vmUse: VmUseTracker) => Promise<SandboxClient>;
 }
 
 /** 在独占的账号 Link 上安装反向调用。驱动只能访问已绑定账号的服务。 */
@@ -57,7 +57,7 @@ export async function connectSandbox(
   host: HostServices,
   ref: AccountRef,
   install: GuestInstall,
-  vmUse?: VmUseTracker,
+  vmUse: VmUseTracker,
 ): Promise<SandboxClient> {
   const unexpose = exposeHost(link, host);
   try {
@@ -122,14 +122,6 @@ export async function connectSandbox(
       checkStartData(spec);
       const id = randomUUID();
       const useKind: VmUseKind = spec.parent ? 'delegate' : 'session';
-      const lease = vmUse
-        ? await vmUse.acquire({ kind: useKind, id: `${useKind}:${id}` }, { start: true, signal: currentStartSignal() })
-        : undefined;
-      if (lease) leases.set(id, lease);
-      if (disposed || link.state !== 'open') {
-        releaseLease(id);
-        throw disposed ? fault('SESSION_CLOSED', '沙箱驱动已释放') : fault('TRANSPORT_LOST', '沙箱连接中断');
-      }
       const attempt = new StartAttempt();
       pending.set(id, attempt);
       const send = <T>(method: string, ...args: unknown[]) => link.call<T>('session.' + method, { id, args });
@@ -143,6 +135,12 @@ export async function connectSandbox(
       };
       try {
         return await attempt.run(async (forward): Promise<DriverSession> => {
+          const lease = await vmUse.acquire({ kind: useKind, id: `${useKind}:${id}` }, { start: true, signal: attempt.signal });
+          leases.set(id, lease);
+          if (disposed || link.state !== 'open') {
+            releaseLease(id);
+            throw disposed ? fault('CANCELLED', '沙箱驱动已释放') : fault('TRANSPORT_LOST', '沙箱连接中断');
+          }
           sessions.set(id, forward);
           const { native } = await link.call<Pick<DriverSession, 'native'>>('driver.start', { id, spec }, {
             signal: attempt.signal,

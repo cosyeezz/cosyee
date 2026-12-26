@@ -42,6 +42,7 @@ async function host() {
     bindings: {
       namespaceOf: () => null, info: () => ({ mode: 'direct', state: 'ok' }), onChange: () => () => {},
     },
+    route: { routeOf: () => ({ place: 'host' }), onChange: () => () => {} },
     spawn: (_command, _args, options) => {
       const proc = worker(workers.length + 1, options?.signal);
       workers.push(proc);

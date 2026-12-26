@@ -9,7 +9,7 @@ import {
   type Link, type VmUseLease, type VmUseTracker,
 } from '../engine/contract.ts';
 
-type ConnectDriver = (link: Link, host: HostServices, ref: AccountRef, install: GuestInstall) =>
+type ConnectDriver = (link: Link, host: HostServices, ref: AccountRef, install: GuestInstall, vmUse: VmUseTracker) =>
   Promise<{ driver: EngineDriver }>;
 const lost = () => fault('TRANSPORT_LOST', '沙箱字节流已断开');
 const missing = (message: string, cause: unknown) =>
@@ -88,15 +88,13 @@ export function sandboxFetch(link: Link): typeof globalThis.fetch {
 
 type Exit = Awaited<DriverProcess['exited']>;
 
-export function sandboxSpawn(link: Link, vmUse?: VmUseTracker) {
+export function sandboxSpawn(link: Link, vmUse: VmUseTracker) {
   return async (command: string, args: readonly string[], options: Parameters<DriverContext['spawn']>[2] = {})
     : Promise<DriverProcess> => {
     const { signal, ...params } = options;
     const id = randomUUID();
-    const vmLease: VmUseLease | undefined = vmUse
-      ? await vmUse.acquire({ kind: 'login', id: 'spawn:' + id }, { start: true, signal })
-      : undefined;
-    const releaseVmLease = () => { vmLease?.release(); };
+    const vmLease: VmUseLease = await vmUse.acquire({ kind: 'login', id: 'spawn:' + id }, { start: true, signal });
+    const releaseVmLease = () => { vmLease.release(); };
     const io = channels(link, id, ['stdin', 'stdout', 'stderr']);
     const child = new EventEmitter() as ChildProcess;
     let resolve!: (result: Exit) => void;
@@ -165,10 +163,10 @@ export function sandboxSpawn(link: Link, vmUse?: VmUseTracker) {
 }
 
 /** Supply A1's connectSandbox to share its driver protocol and host authorization. */
-export function withSandboxIO(connectDriver: ConnectDriver, vmUse?: VmUseTracker) {
-  return async (link: Link, host: HostServices, ref: AccountRef, install: GuestInstall) => ({
-    ...await connectDriver(link, host, ref, install),
+export function withSandboxIO(connectDriver: ConnectDriver, vmUse: VmUseTracker) {
+  return async (link: Link, host: HostServices, ref: AccountRef, install: GuestInstall, tracker: VmUseTracker = vmUse) => ({
+    ...await connectDriver(link, host, ref, install, tracker),
     fetch: sandboxFetch(link),
-    spawn: sandboxSpawn(link, vmUse),
+    spawn: sandboxSpawn(link, tracker),
   });
 }

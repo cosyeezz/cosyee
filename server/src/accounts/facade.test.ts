@@ -921,7 +921,9 @@ describe('AccountFacade 返工重点场景（A4/A5/A6/A7/A8/A9/A10）', () => {
 
     const accDir = path.join(root, 'claude', 'host', 'legacy1');
     fs.mkdirSync(accDir, { recursive: true });
+    db.setNodeBindingCheck(() => true);
     db.write([{ op: 'add', family: 'claude', account: { id: 'legacy1', dir: accDir, label: 'Legacy', createdAt: 1 } }]);
+    db.setNodeBindingCheck(undefined);
     expect(db.placeOf({ family: 'claude', id: 'legacy1' })).toBeNull();
 
     const res = await facade.setRoute('legacy1', { place: 'host' }, 'claude');

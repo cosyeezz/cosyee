@@ -38,7 +38,6 @@ export interface TopologyOptions {
   browsers: BrowserProfileLookup;
   gate: AccountGate;
   vm: VmHost;
-  lifecycle?: VmLifecycle;
   subscriptionFetch: typeof fetch;
   legacy?: LegacySource;
   gateways?: GatewayDriver;
@@ -140,7 +139,7 @@ export class TopologyService {
 
   private constructor(private o: TopologyOptions, private store: TopologyStore, private config: Configuration) {
     this.index();
-    this.lifecycle = o.lifecycle ?? createVmLifecycle({
+    this.lifecycle = createVmLifecycle({
       vm: o.vm,
       policyStore: {
         read: () => store.readVmPolicy(),

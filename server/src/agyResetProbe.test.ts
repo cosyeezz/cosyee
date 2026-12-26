@@ -735,7 +735,7 @@ function fakeEngine(run: (request: TranslateRun) => Promise<{ text: string }>) {
   const create = vi.fn(() => ({ oneShot: true, ready: Promise.resolve(), exited: new Promise<string>(() => {}), run, dispose }));
   const runTest = vi.fn((id: string, timeoutMs: number) => runAccountTest({
     namespaceOf: () => null,
-    vmRunning: async () => false,
+    vmUse: { acquire: async () => ({ release() {} }) },
     factory: () => ({ create }),
     models: async () => ['gemini-4-neon-high', 'gemini-4-hydrogen-high', 'gemini-4-hydrogen-low']
       .map(id => ({ id, label: id, efforts: [] })),

@@ -67,8 +67,19 @@ function setup(pair: readonly Link[] = memoryPair()) {
   const starts: DriverStart[] = [];
   const release = vi.fn<EngineDriver['release']>(async () => {});
   const registry = createEngineRegistry({ machine, bindings, database: ':memory:', resources,
+    route: {
+      routeOf: () => namespaceId === null
+        ? { place: 'host' }
+        : namespaceId === 'direct'
+          ? { place: 'vm', via: 'direct' }
+          : namespaceId
+            ? { place: 'vm', via: 'node', nodeId: namespaceId }
+            : { place: 'vm', via: 'unset' },
+      onChange: bindings.onChange,
+    },
     spawn: hostSpawn, fetch: hostFetch, sandbox: {
-      host: { open }, paths, network: { async ensure() { change('ok'); return { netns: 'test' }; } },
+      host: { open }, paths, vmUse: { acquire: async () => ({ release() {} }) },
+      network: { async ensure() { change('ok'); return { netns: 'test' }; } },
       async connect(_link, host) {
         const driver = await create({ host, workDir: '/work', log() {}, platform: 'linux', machine,
           spawn: hostSpawn, fetch: vmFetch });
@@ -205,7 +216,7 @@ describe('账号放置', () => {
     expect((await s.info()).paths).toBeUndefined();
   });
 
-  it('虚拟机直连进沙箱；本机目标遇到标为虚拟机的直连一律阻断', async () => {
+  it('虚拟机直连进沙箱；本机目标不受残留虚拟机出口信息影响，未选网络阻断', async () => {
     const f = setup();
     const direct = { mode: 'direct', placement: 'vm', state: 'ok' } as const;
     const info = vi.spyOn(f.p.options.bindings, 'info').mockReturnValue(direct);
@@ -216,11 +227,12 @@ describe('账号放置', () => {
     // 没有标记的直连只能在本机，不能配虚拟机目标。
     info.mockReturnValue({ mode: 'direct', state: 'ok' });
     expect(() => f.p.check(ref)).toThrowError(expect.objectContaining({ code: 'EGRESS_BLOCKED' }));
-    const namespace = vi.spyOn(f.p.options.bindings, 'namespaceOf').mockReturnValue(null);
+    const routeOf = vi.spyOn(f.p.options.route, 'routeOf').mockReturnValue({ place: 'host' });
     expect(f.p.check(ref)).toEqual({ mode: 'host' });
+    // 本机目标由 RouteResolver 直接放行，无视残留的虚拟机出口信息。
     info.mockReturnValue(direct);
-    expect(() => f.p.check(ref)).toThrowError(expect.objectContaining({ code: 'EGRESS_BLOCKED' }));
-    namespace.mockReturnValue('');
+    expect(f.p.check(ref)).toEqual({ mode: 'host' });
+    routeOf.mockReturnValue({ place: 'vm', via: 'unset' });
     expect(() => f.p.check(ref)).toThrowError(expect.objectContaining({ code: 'EGRESS_BLOCKED' }));
   });
 

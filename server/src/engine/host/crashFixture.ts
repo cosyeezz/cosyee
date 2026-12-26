@@ -529,10 +529,21 @@ export function crashFixture(
         info: ref => egressMap.get(ref.accountId)?.info ?? { mode: 'proxy', state: 'blocked', reason: '请先为账号选择网络' },
         onChange(cb) { egressListeners.add(cb); return () => { egressListeners.delete(cb); }; },
       };
+      const route = {
+        routeOf(ref: AccountRef) {
+          const entry = egressMap.get(ref.accountId);
+          if (!entry) return { place: 'vm' as const, via: 'unset' as const };
+          if (entry.namespaceId === null) return { place: 'host' as const };
+          if (!entry.namespaceId) return { place: 'vm' as const, via: 'unset' as const };
+          return { place: 'vm' as const, via: 'node' as const, nodeId: entry.namespaceId };
+        },
+        onChange: bindings.onChange,
+      };
       return {
         machine: 'local',
         gate,
         bindings,
+        route,
         sandbox: {
           paths: vmPaths,
           vmUse: vmLifecycle,

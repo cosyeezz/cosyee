@@ -1,6 +1,5 @@
 import path from 'node:path';
 import { DIRECT_NAMESPACE_ID, type AccountRef, type EgressInfo } from '@cosyee/shared';
-import { ROUTE_HOST_ONLY_ENGINES } from '../../accounts/route.js';
 import type { TopologyService } from '../../egress/topology.js';
 import { checkInstall } from '../../vm/install.js';
 import type { VmLifecycle } from '../../vm/lifecycle.js';
@@ -79,30 +78,13 @@ export const KIRO_GUEST_INSTALL: GuestInstall = {
 };
 
 export function virtualPlacement(vm: VmHost, topology: TopologyService, gate: AccountGate,
-  versions: { codex: string; pi: string }, vmLifecycle: VmLifecycle = topology.lifecycle, route?: RouteResolver) {
+  versions: { codex: string; pi: string }, vmLifecycle: VmLifecycle, route: RouteResolver) {
   const codexGuest: GuestInstall = { kind: 'npm', package: '@openai/codex', bin: 'codex', version: versions.codex };
   const pi: GuestInstall = { kind: 'npm', package: '@earendil-works/pi-coding-agent', bin: 'pi', version: versions.pi };
   const guests = { claudeGuest: CLAUDE_GUEST_INSTALL, codexGuest, agyGuest: AGY_GUEST_INSTALL, kiroGuest: KIRO_GUEST_INSTALL };
   for (const spec of [pi, ...Object.values(guests)]) checkInstall(spec);
-  let bindings: EgressBindings;
-  if (route) {
-    bindings = routeBindings(route, topology);
-  } else {
-    // 未提供 RouteResolver 时的兜底（仅测试/旧调用方）；生产一律经 RouteResolver。
-    const namespaceOf = (ref: AccountRef) => {
-      const id = topology.bindings.namespaceOf(ref);
-      if (!ROUTE_HOST_ONLY_ENGINES.has(ref.type)) return id ?? '';
-      return id === DIRECT_NAMESPACE_ID ? null : '';
-    };
-    const info = (ref: AccountRef): EgressInfo => {
-      const id = namespaceOf(ref);
-      if (id === null) return { mode: 'direct', placement: 'host', label: '直连', state: 'ok' };
-      if (id) return topology.bindings.info(ref);
-      return { mode: 'proxy', state: 'blocked', reason: ROUTE_HOST_ONLY_ENGINES.has(ref.type) ? '请先到「虚拟机与网络」给这个账号选择直连' : '请先为账号选择网络' };
-    };
-    bindings = { namespaceOf, info, onChange: topology.bindings.onChange };
-  }
-  const routing = vmRuntimeBridge({ machine: 'local', gate, bindings, ...(route ? { route } : {}), network: topology.network }, vm, {
+  const bindings = routeBindings(route, topology);
+  const routing = vmRuntimeBridge({ machine: 'local', gate, bindings, route, network: topology.network }, vm, {
     vmUse: vmLifecycle,
     async guestInstall(type) {
       if (type === 'codex') return codexGuest;

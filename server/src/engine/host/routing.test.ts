@@ -19,10 +19,14 @@ import { testResourceRequest } from '../testing/specFixture.js';
 function fixture() {
   const dir = mkdtempSync(join(tmpdir(),'cosyee-placement-'));
   const gate = new RuntimeGate();
+  const onChange = vi.fn(() => vi.fn());
   const routing = { machine:'local', gate, bindings: {
     namespaceOf: () => 'private',
     info: () => ({mode:'proxy',state:'fault'} as const),
-    onChange: vi.fn(() => vi.fn()),
+    onChange,
+  }, route: {
+    routeOf: () => ({ place: 'vm' as const, via: 'node' as const, nodeId: 'private' }),
+    onChange,
   } };
   const options = { accounts:{}, codexAccounts:{}, gate, createAppTools,
     database:join(dir,'test.db'), routing } as unknown as LocalDualOptions;

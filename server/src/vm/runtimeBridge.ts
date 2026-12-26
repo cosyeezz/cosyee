@@ -7,7 +7,7 @@ import { withSandboxIO } from './client.js';
 interface Routing {
   machine: string;
   bindings: EgressBindings;
-  route?: RouteResolver;
+  route: RouteResolver;
   network: NamespaceNetwork;
   gate: AccountGate;
 }
@@ -20,7 +20,7 @@ export function vmRuntimeBridge(routing: Routing, vm: VmHost, options: {
   report(message: string): void;
 }) {
   const { machine, bindings, route, network, gate } = routing;
-  if (!machine.trim() || !bindings || !network || !gate || !options.vmUse || (options.bundle !== undefined && !options.bundle.trim())) {
+  if (!machine.trim() || !bindings || !route || !network || !gate || !options.vmUse || (options.bundle !== undefined && !options.bundle.trim())) {
     throw new Error('Missing VM placement dependencies');
   }
   const host = createSandboxHost({
@@ -34,5 +34,5 @@ export function vmRuntimeBridge(routing: Routing, vm: VmHost, options: {
     host, network, paths: vm.paths, vmUse: options.vmUse,
     connect: withSandboxIO(connectSandbox, options.vmUse),
   };
-  return { machine, bindings, ...(route ? { route } : {}), gate, sandbox };
+  return { machine, bindings, route, gate, sandbox };
 }

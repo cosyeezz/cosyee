@@ -14,7 +14,8 @@ it('Link 重连重放手动压缩的私有标记，命令只执行一次且两�
   try {
     await pair.open();
     const { driver } = await connectSandbox(pair.client, f.ctx.host,
-      { machine: 'local', type: 'pi', accountId: 'a' }, { kind: 'npm', package: 'fake', bin: 'fake', version: '1' });
+      { machine: 'local', type: 'pi', accountId: 'a' }, { kind: 'npm', package: 'fake', bin: 'fake', version: '1' },
+      { acquire: async () => ({ release() {} }) });
     const spec = await f.spec();
     const one = await driver.start(spec, e => f.events.push(e));
     const child = f.child;

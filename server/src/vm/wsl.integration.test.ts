@@ -325,7 +325,7 @@ describe.runIf(enabled)('真实 WSL2 专用发行版集成（H 组）', () => {
     expect(reports).toContain(FALLBACK_MESSAGE);
     expect(handle.link.state).toBe('open');
     await waitFor(() => carriers.length >= 1, 5000, '首次桥接');
-    const client = await withSandboxIO(connectSandbox)(handle.link, svc.value, ref, installSpec);
+    const client = await withSandboxIO(connectSandbox, { acquire: async () => ({ release() {} }) })(handle.link, svc.value, ref, installSpec);
     try {
       const probe = await client.driver.probe();
       expect(probe.available).toBe(true);
@@ -470,9 +470,9 @@ describe.runIf(enabled)('真实 WSL2 专用发行版集成（H 组）', () => {
     const b = await host.open({ key: 'iso-b', namespaceId: 'ns-it', type: 'fake', site: siteB });
     handles.push(b);
     try {
-      const ca = await withSandboxIO(connectSandbox)(a.link, services().value,
+      const ca = await withSandboxIO(connectSandbox, { acquire: async () => ({ release() {} }) })(a.link, services().value,
         { machine: 'local', type: 'fake', accountId: 'iso-a' }, installSpec);
-      const cb = await withSandboxIO(connectSandbox)(b.link, services().value,
+      const cb = await withSandboxIO(connectSandbox, { acquire: async () => ({ release() {} }) })(b.link, services().value,
         { machine: 'local', type: 'fake', accountId: 'iso-b' }, installSpec);
       const catA = await runGuest(ca.spawn!, '/bin/cat', ['/storage/marker.txt']);
       const catB = await runGuest(cb.spawn!, '/bin/cat', ['/storage/marker.txt']);
@@ -518,7 +518,7 @@ describe.runIf(enabled)('真实 WSL2 专用发行版集成（H 组）', () => {
     handles.push(handle);
     try {
       expect(reports.slice(before)).toContain(FALLBACK_MESSAGE);
-      const client = await withSandboxIO(connectSandbox)(handle.link, services().value,
+      const client = await withSandboxIO(connectSandbox, { acquire: async () => ({ release() {} }) })(handle.link, services().value,
         { machine: 'local', type: 'fake', accountId: 'fallback' }, installSpec);
       const output = await runGuest(client.spawn!, '/bin/sh', ['-c',
         'echo PATH=$PATH; echo RGREP=$USE_BUILTIN_RIPGREP; '
@@ -600,7 +600,7 @@ describe.runIf(enabled)('真实 WSL2 专用发行版集成（H 组）', () => {
     });
     try {
       expect(localReports).toHaveLength(0);
-      const client = await withSandboxIO(connectSandbox)(handle.link, services().value,
+      const client = await withSandboxIO(connectSandbox, { acquire: async () => ({ release() {} }) })(handle.link, services().value,
         { machine: 'local', type: 'fake', accountId: 'accelerated' }, installSpec);
       expect(grants).toBe(0);
       await handle.mount([{ host: project, guest: projectGuest, mode: 'ro' }]);
@@ -645,7 +645,7 @@ describe.runIf(enabled)('真实 WSL2 专用发行版集成（H 组）', () => {
       },
     });
     handles.push(handle);
-    const client = await withSandboxIO(connectSandbox)(handle.link, services().value,
+    const client = await withSandboxIO(connectSandbox, { acquire: async () => ({ release() {} }) })(handle.link, services().value,
       { machine: 'local', type: 'fake', accountId: 'mount-link' }, installSpec);
     try {
       for (const guest of ['/lib', '/lib/x', '/lib64', '/lib64/x']) {
@@ -707,7 +707,7 @@ describe.runIf(enabled)('真实 WSL2 专用发行版集成（H 组）', () => {
       },
     });
     handles.push(handle);
-    const client = await withSandboxIO(connectSandbox)(handle.link, services().value,
+    const client = await withSandboxIO(connectSandbox, { acquire: async () => ({ release() {} }) })(handle.link, services().value,
       { machine: 'local', type: 'fake', accountId: 'clone-flags' }, installSpec);
     try {
       const script = `
@@ -777,9 +777,9 @@ print('FLAGS_JSON ' + json.dumps(out), flush=True)
     try {
       b = await openDual('dual-b', accountB);
       handles.push(b);
-      ca = await withSandboxIO(connectSandbox)(a.link, services().value,
+      ca = await withSandboxIO(connectSandbox, { acquire: async () => ({ release() {} }) })(a.link, services().value,
         { machine: 'local', type: 'fake', accountId: 'dual-a' }, installSpec);
-      cb = await withSandboxIO(connectSandbox)(b.link, services().value,
+      cb = await withSandboxIO(connectSandbox, { acquire: async () => ({ release() {} }) })(b.link, services().value,
         { machine: 'local', type: 'fake', accountId: 'dual-b' }, installSpec);
       const [ua, ub] = await Promise.all([
         runGuest(ca.spawn!, '/usr/bin/id', ['-u']),
@@ -906,7 +906,7 @@ else:
       site: { home: '/home/self', env: {}, mounts: [{ host: perfs, guest: guestPerf, mode: 'rw' }] },
     });
     handles.push(perfHandle);
-    const client = await withSandboxIO(connectSandbox)(perfHandle.link, services().value,
+    const client = await withSandboxIO(connectSandbox, { acquire: async () => ({ release() {} }) })(perfHandle.link, services().value,
       { machine: 'local', type: 'fake', accountId: 'perf' }, installSpec);
     try {
       const gitArgs = ['status', '--porcelain=v1'];

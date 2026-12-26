@@ -201,6 +201,7 @@ describe('VmLifecycle 7 类占用与防漏放', () => {
     const placement = new RuntimePlacement(
       {
         machine: 'local',
+        route: { routeOf: () => ({ place: 'vm', via: 'node', nodeId: 'n1' }), onChange: () => () => {} },
         bindings: {
           namespaceOf: () => 'ns-1',
           info: () => ({ mode: 'proxy', label: 'ns-1', state: 'ok' }),
@@ -307,7 +308,6 @@ describe('VmLifecycle 7 类占用与防漏放', () => {
     // 1. 虚拟机未运行时：start: false，启动次数为 0
     const stoppedRes = await runAccountTest({
       namespaceOf: () => 'ns-1',
-      vmRunning: async () => lc.status().state === 'running',
       vmUse: lc,
       factory: () => ({ create: () => { throw new Error('不应执行'); } }),
     }, { type: 'claude', id: 'vm-a', prompt: 'hi', timeoutMs: 5000 });
@@ -321,7 +321,6 @@ describe('VmLifecycle 7 类占用与防漏放', () => {
     let seenUses = 0;
     const runningRes = await runAccountTest({
       namespaceOf: () => 'ns-1',
-      vmRunning: async () => lc.status().state === 'running',
       vmUse: lc,
       factory: () => ({
         create: () => ({

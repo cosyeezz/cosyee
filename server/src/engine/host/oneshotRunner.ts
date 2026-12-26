@@ -694,8 +694,7 @@ export const ACCOUNT_TEST_REPLY_MAX = 200;
 export interface AccountTestDeps {
   namespaceOf(ref: AccountRef): string | null | undefined;
   blockedReason?(ref: AccountRef): string | undefined;
-  vmRunning(): Promise<boolean>;
-  vmUse?: VmUseTracker;
+  vmUse: VmUseTracker;
   factory(accountId: string, opts?: { vm: boolean }): TranslateRunnerFactory;
   models?(type: DelegateBackendId, accountId: string, signal?: AbortSignal): Promise<EngineModel[]>;
   now?: () => number;
@@ -774,27 +773,23 @@ export async function runAccountTest(
   }
   let vmLease: VmUseLease | undefined;
   if (isVm) {
-    if (deps.vmUse) {
-      try {
-        vmLease = await deps.vmUse.acquire(
-          { kind: 'account-test', id: `account-test:${opts.type}:${opts.id}:${randomUUID()}` },
-          { start: false, signal: opts.signal },
-        );
-      } catch (e) {
-        if (opts.signal?.aborted) {
-          return { ok: false, model: initialModel, ms: Math.max(0, now() - startMs), error: opts.cancelError ?? '测试已取消' };
-        }
-        return {
-          ok: false,
-          model: initialModel,
-          ms: Math.max(0, now() - startMs),
-          error: e instanceof EngineFault && e.code === 'vm_not_running'
-            ? '虚拟机未运行，无法测试该账号'
-            : formatAccountTestError(e, { isVm: true, timedOut: false, canceled: false, timeoutError: opts.timeoutError, cancelError: opts.cancelError }),
-        };
+    try {
+      vmLease = await deps.vmUse.acquire(
+        { kind: 'account-test', id: `account-test:${opts.type}:${opts.id}:${randomUUID()}` },
+        { start: false, signal: opts.signal },
+      );
+    } catch (e) {
+      if (opts.signal?.aborted) {
+        return { ok: false, model: initialModel, ms: Math.max(0, now() - startMs), error: opts.cancelError ?? '测试已取消' };
       }
-    } else if (!(await deps.vmRunning())) {
-      return { ok: false, model: initialModel, ms: Math.max(0, now() - startMs), error: '虚拟机未运行，无法测试该账号' };
+      return {
+        ok: false,
+        model: initialModel,
+        ms: Math.max(0, now() - startMs),
+        error: e instanceof EngineFault && e.code === 'vm_not_running'
+          ? '虚拟机未运行，无法测试该账号'
+          : formatAccountTestError(e, { isVm: true, timedOut: false, canceled: false, timeoutError: opts.timeoutError, cancelError: opts.cancelError }),
+      };
     }
   }
   const exec = async (): Promise<AccountTestResult> => {

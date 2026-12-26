@@ -25,6 +25,11 @@ function openDb(): AccountDatabase {
   return db;
 }
 
+/** 模拟历史旧库中 place 为 NULL 的未填充行 */
+function clearPlacesForBackfill(db: AccountDatabase): void {
+  (db as unknown as { db: { exec(sql: string): void } }).db.exec('UPDATE accounts SET place = NULL');
+}
+
 afterEach(() => {
   for (const db of dbs.splice(0)) db.close();
   vi.unstubAllEnvs();
@@ -93,6 +98,7 @@ describe('backfillAccountPlaces 首次填充（4 来源 × 7 类 × 3 旧全局�
       setBinding(fam, `${fam}direct`, DIRECT_NAMESPACE_ID);
       setBinding(fam, `${fam}node`, 'ns-proxy');
     }
+    clearPlacesForBackfill(db);
 
     const logs: string[] = [];
     const bindings = { namespaceOf: (ref: AccountRef) => bindingsMap.get(`${ref.type}:${ref.accountId}`) ?? null };
@@ -152,6 +158,7 @@ describe('backfillAccountPlaces 首次填充（4 来源 × 7 类 × 3 旧全局�
     db.write([
       { op: 'add', family: 'claude', account: { id: 'acc1', dir: normalDir, label: 'acc1', createdAt: 1 } },
     ]);
+    clearPlacesForBackfill(db);
 
     const bindings = { namespaceOf: () => null };
     const first = backfillAccountPlaces({ db, bindings, oldPlacement: 'direct', log: () => {} });
@@ -181,9 +188,104 @@ describe('backfillAccountPlaces 首次填充（4 来源 × 7 类 × 3 旧全局�
       { op: 'add', family: 'claude', account: { id: 'iso1', dir: isoDir, label: 'iso', createdAt: 1 } },
       { op: 'add', family: 'claude', account: { id: 'norm1', dir: normalDir, label: 'normal', createdAt: 2 } },
     ]);
+    clearPlacesForBackfill(db);
 
     backfillAccountPlaces({ db, bindings: undefined, oldPlacement: 'direct', log: () => {} });
     expect(db.placeOf({ family: 'claude', id: 'iso1' })).toBe('vm');
     expect(db.placeOf({ family: 'claude', id: 'norm1' })).toBeNull();
+  });
+});
+
+describe('返工项 3 & 5：新插入账号默认 place、不绕过已有节点绑定、读库异常不吞成不存在/本机、订阅迟挂', () => {
+  it('七类账号经 op=add 新增后不重启即可解析位置；已有节点绑定则留空；restore/replaceMoved 不改已有 place', () => {
+    const home = makeTempHome();
+    const db = openDb();
+    const boundNodes = new Set<string>(['claude:clbound', 'codex:cxbound']);
+    db.setNodeBindingCheck((family, id) => boundNodes.has(`${family}:${id}`));
+
+    const nonIso = (sub: string) => {
+      const p = path.join(home, 'live-accounts', sub);
+      fs.mkdirSync(p, { recursive: true });
+      return p;
+    };
+    const iso = (type: string, id: string) => {
+      const p = path.join(isolatedAccountsRoot(type), id);
+      fs.mkdirSync(p, { recursive: true });
+      return p;
+    };
+
+    // 新增七类账号（不传 place），无需重启或再次 backfill
+    db.write([
+      { op: 'add', family: 'claude', account: { id: 'clvm', dir: iso('claude', 'clvm'), label: 'clvm', createdAt: 1 } },
+      { op: 'add', family: 'claude', account: { id: 'clhost', dir: nonIso('clhost'), label: 'clhost', createdAt: 2 } },
+      { op: 'add', family: 'claude', account: { id: 'clbound', dir: nonIso('clbound'), label: 'clbound', createdAt: 3 } },
+      { op: 'add', family: 'claude', account: { id: 'krvm', dir: iso('kirocli', 'krvm'), label: 'krvm', createdAt: 4 }, api: { kind: 'kiro' } },
+      { op: 'add', family: 'agy', account: { id: 'agvm', dir: iso('agy', 'agvm'), label: 'agvm', createdAt: 5 } },
+      { op: 'add', family: 'agy', account: { id: 'aghost', dir: nonIso('aghost'), label: 'aghost', createdAt: 6 } },
+      { op: 'add', family: 'codex', account: { id: 'cxhost', dir: nonIso('cxhost'), label: 'cxhost', createdAt: 7 } },
+      { op: 'add', family: 'codex', account: { id: 'cxbound', dir: nonIso('cxbound'), label: 'cxbound', createdAt: 8 } },
+      { op: 'add', family: 'pi', account: { id: 'pihost', dir: nonIso('pihost'), label: 'pihost', createdAt: 9, provider: 'openai', authType: 'apiKey' } },
+      { op: 'add', family: 'dsh', account: { id: 'dshhost', dir: nonIso('dshhost'), label: 'dshhost', createdAt: 10 } },
+      { op: 'add', family: 'codebuddy', account: { id: 'cbhost', dir: nonIso('cbhost'), label: 'cbhost', createdAt: 11 } },
+    ]);
+
+    const places = accountPlacesSource(() => db);
+    const resolver = createRouteResolver({
+      placeOf: places.placeOf,
+      onPlaceChange: places.onPlaceChange,
+      bindings: { namespaceOf: () => DIRECT_NAMESPACE_ID, onChange: () => () => {} },
+    });
+
+    // 隔离目录（Claude / Kiro / Agy）→ vm
+    expect(resolver.routeOf({ machine: 'local', type: 'claude', accountId: 'clvm' })).toEqual({ place: 'vm', via: 'direct' });
+    expect(resolver.routeOf({ machine: 'local', type: 'kirocli', accountId: 'krvm' })).toEqual({ place: 'vm', via: 'direct' });
+    expect(resolver.routeOf({ machine: 'local', type: 'agy', accountId: 'agvm' })).toEqual({ place: 'vm', via: 'direct' });
+    // 非隔离目录（无节点绑定）→ host
+    for (const [type, id] of [
+      ['claude', 'clhost'], ['agy', 'aghost'], ['codex', 'cxhost'], ['pi', 'pihost'], ['dsh', 'dshhost'], ['codebuddy', 'cbhost'],
+    ] as const) {
+      expect(resolver.routeOf({ machine: 'local', type, accountId: id })).toEqual({ place: 'host' });
+    }
+    // 同编号已有节点绑定 → 留空，绝不悄悄绕过节点
+    expect(db.placeOf({ family: 'claude', id: 'clbound' })).toBeNull();
+    expect(db.placeOf({ family: 'codex', id: 'cxbound' })).toBeNull();
+    expect(() => resolver.routeOf({ machine: 'local', type: 'claude', accountId: 'clbound' })).toThrow(/请先选择运行位置/);
+    expect(() => resolver.routeOf({ machine: 'local', type: 'codex', accountId: 'cxbound' })).toThrow(/请先选择运行位置/);
+
+    // 软移除再 restore 不改已有 place
+    db.write([{ op: 'remove', key: { family: 'claude', id: 'clvm' }, at: 100 }]);
+    db.write([{ op: 'restore', key: { family: 'claude', id: 'clvm' } }]);
+    expect(db.placeOf({ family: 'claude', id: 'clvm' })).toBe('vm');
+  });
+
+  it('accountPlacesSource：账号库未打开或读库抛错显式报“账号位置暂时读不出”（连默认 Claude 也不落本机）；开库前订阅经 attach() 补挂生效', async () => {
+    makeTempHome();
+    let currentDb: AccountDatabase | null = null;
+    const places = accountPlacesSource(() => currentDb);
+    const resolver = createRouteResolver({ placeOf: places.placeOf, onPlaceChange: places.onPlaceChange });
+
+    // 1. 库未打开时：包括 default Claude 在内一律报“账号位置暂时读不出”，不得当成不存在或本机
+    let err: unknown;
+    try { resolver.routeOf({ machine: 'local', type: 'claude', accountId: 'default' }); } catch (e) { err = e; }
+    expect(err).toBeInstanceOf(EngineFault);
+    expect((err as EngineFault).code).toBe('ACCOUNT_UNAVAILABLE');
+    expect((err as EngineFault).message).toBe('账号位置暂时读不出');
+
+    // 2. 在库打开之前注册 onPlaceChange，打开并 attach() 后变更通知不得丢失
+    const received: AccountRef[][] = [];
+    const off = places.onPlaceChange(refs => received.push(refs));
+    currentDb = openDb();
+    places.attach();
+    currentDb.setPlace({ family: 'claude', id: 'default' }, 'host');
+    expect(received.flat()).toContainEqual({ machine: 'local', type: 'claude', accountId: 'default' });
+    off();
+
+    // 3. 读库抛错（例如库已关闭）时同样报“账号位置暂时读不出”，不得吞成 undefined
+    currentDb.close();
+    let closedErr: unknown;
+    try { resolver.routeOf({ machine: 'local', type: 'claude', accountId: 'default' }); } catch (e) { closedErr = e; }
+    expect(closedErr).toBeInstanceOf(EngineFault);
+    expect((closedErr as EngineFault).code).toBe('ACCOUNT_UNAVAILABLE');
+    expect((closedErr as EngineFault).message).toBe('账号位置暂时读不出');
   });
 });

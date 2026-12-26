@@ -269,9 +269,10 @@ describe('RouteResolver 接入放置层与降级行为', () => {
       quota: async () => {
         activeUsesDuringQuota = lc.activeUses();
         if (failQuota) throw new Error('quota boom');
-        return [{ label: '5h', usedPercent: quotaVal }];
+        return [{ id: 'session', label: '5h', usedPercent: quotaVal }];
       },
       start: async () => { throw new Error('unused'); },
+      inventory: async () => ({ tools: [], skills: [], mcp: [] }),
       release: async () => {},
       dispose: async () => {},
     };
@@ -281,8 +282,13 @@ describe('RouteResolver 接入放置层与降级行为', () => {
       database: ':memory:',
       route,
       resources: {
+        policy: async () => ({}),
+        setPolicy: async () => {},
+        skills: async () => [],
+        tools: async () => [],
+        mcp: async () => [],
         resolve: async () => ({
-          resources: { revision: '1', tools: { only: [] }, skills: [], mcp: [], cosyeeTools: [] },
+          resources: { revision: '1', tools: { only: [] }, skills: [], disabledSkills: [], mcp: [], cosyeeTools: [] },
           mounts: [],
           systemPrompt: '',
         }),
@@ -328,7 +334,7 @@ describe('RouteResolver 接入放置层与降级行为', () => {
       capabilities: [{ id: 'quota' }, { id: 'effort' }],
       accounts: async () => [{ ref, label: 'vm-a', status: 'ready' }],
       defaultAccount: async () => 'vm-a',
-      watchAccounts: cb => { watchCb = cb; return () => { watchCb = undefined; }; },
+      watchAccounts: (cb: () => void) => { watchCb = cb; return () => { watchCb = undefined; }; },
       site: async () => ({ home: '/h', env: {} }),
       guestInstall: async () => ({ kind: 'npm', package: '@test/pkg', version: '1.0.0', bin: 'claude' }),
       createDriver: async () => driver,

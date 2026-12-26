@@ -1,6 +1,7 @@
 // 组装并启动服务：HTTP + WebSocket。index.ts 与 smoke 脚本都通过 startServer 使用它。
 import { getProxyReadiness, waitProxyReady, onProxyRuntimeChange } from './proxy/runtime.js';
 import { engineCliPool } from './engine/host/cliPool.js';
+import { fault } from './engine/contract.js';
 import type { LocalDualRuntime } from './engine/host/localTypes.js';
 import { bindLocalDelegates, holdLocalDelegates } from './engine/host/bindLocalDelegates.js';
 import { piPlacement } from './engine/host/piPlacement.js';
@@ -25,7 +26,7 @@ import type { AddressInfo } from 'node:net';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { sanitizeIdleCompact } from '@cosyee/shared';
-import { backendForGroup, DELEGATE_BACKEND_IDS, familyForBackend, isDelegateBackendId, isMainEngineId, KIROCLI_NOT_INSTALLED, type AccountRef, type ClientMsg, type DelegateAccountGroup, type DelegateBackendId, type DelegateEffort, type DelegateModelList, type PriceTable, type ServerMsg, type SubagentAccountOption, type UsageInfo } from '@cosyee/shared';
+import { backendForGroup, DELEGATE_BACKEND_IDS, DIRECT_NAMESPACE_ID, familyForBackend, isDelegateBackendId, isMainEngineId, KIROCLI_NOT_INSTALLED, type AccountRef, type ClientMsg, type DelegateAccountGroup, type DelegateBackendId, type DelegateEffort, type DelegateModelList, type PriceTable, type ServerMsg, type SubagentAccountOption, type UsageInfo } from '@cosyee/shared';
 import { WebSocket, WebSocketServer } from 'ws';
 import { AccountProvider } from './account.js';
 import { AgyAccounts } from './accounts/agy.js';
@@ -367,6 +368,20 @@ export async function startServer(opts: StartOptions = {}): Promise<RunningServe
       });
     }
     await store.load();
+    places.attach();
+    store.accountDb.setNodeBindingCheck((family, id, apiKind) => {
+      if (!topology) return false;
+      const types = apiKind === 'kiro' ? [family, 'kirocli'] : [family];
+      for (const type of types) {
+        try {
+          const ns = topology.bindings.namespaceOf({ machine: 'local', type, accountId: id });
+          if (ns && ns !== DIRECT_NAMESPACE_ID) return true;
+        } catch {
+          return true;
+        }
+      }
+      return false;
+    });
     backfillAccountPlaces({
       db: store.accountDb,
       bindings: topology?.bindings,
@@ -1789,8 +1804,7 @@ async function assembleServer(
     !!placement.routing.bindings.namespaceOf({ machine: 'local', type, accountId: id });
   const accountTestDeps: AccountTestDeps = {
     namespaceOf: ref => placement.routing.bindings.namespaceOf(ref),
-    vmRunning,
-    vmUse: owned?.vmLifecycle,
+    vmUse: owned?.vmLifecycle ?? placement.routing.sandbox?.vmUse ?? { acquire: async () => { throw fault('vm_not_running', '虚拟机未运行'); } },
     models: async (type, id) => (await dual.local.registry.get(type)).models({
       account: { machine: 'local', type, accountId: id },
     }),

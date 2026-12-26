@@ -29,7 +29,7 @@ import { EngineFault, fault, type EngineAdapter, type EngineSession } from '../c
 import { accountKey } from '../runtime/common.js';
 import { isAcpEngine } from '../types.js';
 import { migrateWithGate, withAccount } from '../runtime/gate.js';
-import { RuntimeRegistry } from '../runtime/index.js';
+import { hostOnlyRouteResolver, RuntimeRegistry } from '../runtime/index.js';
 import type { Session } from '../runtime/session.js';
 import type { RecordData } from '../runtime/store.js';
 import { nativeEvidence, nativeFile } from '../runtime/nativeEvidence.js';
@@ -130,7 +130,7 @@ export function createLocalDualRuntime(o: LocalDualOptions): LocalDualRuntime {
       if (ref) renew(ref);
       o.onProcessesIdle?.(account);
     },
-    sandbox: routing?.sandbox, route: routing?.route, onEvent: o.onEvent, acquireSessionUse: o.acquireSessionUse, installed: o.installed, onProbe: o.onProbe,
+    sandbox: routing?.sandbox, route: routing?.route ?? hostOnlyRouteResolver(), onEvent: o.onEvent, acquireSessionUse: o.acquireSessionUse, installed: o.installed, onProbe: o.onProbe,
     bindings: routing?.bindings ?? { namespaceOf: () => null, info: () => ({ mode: 'direct', state: 'ok' }), onChange: () => () => {} },
     async fetch() { throw fault('UNSUPPORTED', '本机宿主未开放任意网络请求'); },
   });

@@ -1,7 +1,7 @@
 import {
   DIRECT_NAMESPACE_ID, isAccountFamily, type AccountFamily, type AccountRef,
 } from '@cosyee/shared';
-import type { EgressBindings } from '../engine/contract.js';
+import { fault, type EgressBindings } from '../engine/contract.js';
 import type { AccountDatabase, AccountKey, AccountRecord } from './database.js';
 import { isIsolatedDir } from './isolated.js';
 import { ROUTE_HOST_ONLY_ENGINES, type AccountPlace } from './route.js';
@@ -154,41 +154,84 @@ export function accountFamilyOfRefType(type: string): AccountFamily | null {
   return isAccountFamily(type) ? type : null;
 }
 
-/** 构造传给 RouteResolver 的账号位置数据源（懒读 AccountDatabase，订阅 places 变更）。 */
+/**
+ * 构造传给 RouteResolver 的账号位置数据源（懒读 AccountDatabase，订阅 places 变更）。
+ * - 账号库未打开或读取抛错时，显式抛出“账号位置暂时读不出”，绝不吞成 undefined（避免默认 Claude 落到本机或误报账号不存在）。
+ * - 账号库打开前注册的 onPlaceChange 会暂存，待库打开后调用 attach()（或后续订阅触发时）自动补挂。
+ */
 export function accountPlacesSource(
   getDb: () => AccountDatabase | null | undefined,
   machine = 'local',
 ): {
   placeOf(ref: AccountRef): AccountPlace | null | undefined;
   onPlaceChange(cb: (refs: AccountRef[]) => void): () => void;
+  attach(): void;
 } {
+  const listeners = new Set<(refs: AccountRef[]) => void>();
+  let attachedDb: AccountDatabase | null = null;
+  let unsubDb: (() => void) | null = null;
+
+  function tryGetDb(): AccountDatabase | null {
+    try {
+      return getDb() ?? null;
+    } catch {
+      return null;
+    }
+  }
+
+  function attach(): void {
+    if (!listeners.size) return;
+    const db = tryGetDb();
+    if (!db || db === attachedDb) return;
+    unsubDb?.();
+    attachedDb = db;
+    unsubDb = db.subscribe(commit => {
+      if (!commit.places?.length) return;
+      const refs: AccountRef[] = [];
+      for (const key of commit.places) {
+        refs.push({ machine, type: key.family, accountId: key.id });
+        for (const extraType of FAMILY_EXTRA_REF_TYPES[key.family] ?? []) {
+          refs.push({ machine, type: extraType, accountId: key.id });
+        }
+      }
+      for (const cb of [...listeners]) {
+        try { cb(refs); } catch { /* 单个监听者异常不影响其他监听者 */ }
+      }
+    });
+  }
+
   return {
     placeOf(ref) {
       if (ref.machine !== machine) return undefined;
       const family = accountFamilyOfRefType(ref.type);
       if (!family) return undefined;
-      const db = getDb();
-      if (!db) return undefined;
+      let db: AccountDatabase | null | undefined;
+      try {
+        db = getDb();
+      } catch (err) {
+        throw fault('ACCOUNT_UNAVAILABLE', '账号位置暂时读不出', { cause: err });
+      }
+      if (!db) {
+        throw fault('ACCOUNT_UNAVAILABLE', '账号位置暂时读不出');
+      }
       try {
         return db.placeOf({ family, id: ref.accountId });
-      } catch {
-        return undefined;
+      } catch (err) {
+        throw fault('ACCOUNT_UNAVAILABLE', '账号位置暂时读不出', { cause: err });
       }
     },
     onPlaceChange(cb) {
-      const db = getDb();
-      if (!db) return () => {};
-      return db.subscribe(commit => {
-        if (!commit.places?.length) return;
-        const refs: AccountRef[] = [];
-        for (const key of commit.places) {
-          refs.push({ machine, type: key.family, accountId: key.id });
-          for (const extraType of FAMILY_EXTRA_REF_TYPES[key.family] ?? []) {
-            refs.push({ machine, type: extraType, accountId: key.id });
-          }
+      listeners.add(cb);
+      attach();
+      return () => {
+        listeners.delete(cb);
+        if (!listeners.size) {
+          unsubDb?.();
+          unsubDb = null;
+          attachedDb = null;
         }
-        cb(refs);
-      });
+      };
     },
+    attach,
   };
 }

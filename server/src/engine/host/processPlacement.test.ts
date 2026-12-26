@@ -2,10 +2,12 @@ import { mkdtemp, readFile, rm, rmdir, unlink, writeFile } from 'node:fs/promise
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { expect, it, vi } from 'vitest';
-import { fault, type EgressBindings, type EngineAdapter, type HostServices } from '../contract.js';
+import { createRouteResolver } from '../../accounts/route.js';
+import { fault, type EgressBindings, type EngineAdapter, type HostServices, type RouteResolver } from '../contract.js';
 import { RuntimePlacement } from '../runtime/placement.js';
 import { TopologyStore, type Configuration } from '../../egress/store.js';
-import { hostBindings, openPlacementOrBlocked, openProcessPlacement, parsePlacement, shutdownVmWithTimeout } from './processPlacement.js';
+import { openPlacementOrBlocked, openProcessPlacement, parsePlacement, shutdownVmWithTimeout, type AccountPlacesSource } from './processPlacement.js';
+import { routeBindings } from './virtualPlacement.js';
 
 // 绝不碰这台电脑上真实的发行版：本文件一律使用假虚拟机。
 const fakeVm = vi.hoisted(() => ({ current: undefined as unknown }));
@@ -15,10 +17,14 @@ vi.mock('./virtualPlacement.js', async original => {
 });
 
 const account = { machine: 'local', type: 'codex', accountId: 'a' };
+const vmAccount = { machine: 'local', type: 'claude', accountId: 'a' };
+const defaultPlaces: AccountPlacesSource = {
+  placeOf: ref => (ref.type === 'codex' ? 'host' : 'vm'),
+};
 function topology(): Configuration {
   return { version: 1, nodes: [], subscriptions: [],
     namespaces: [{ id: 'n', nodeId: 'node', name: 'first' }],
-    bindings: [{ kind: 'account', type: 'codex', accountId: 'a', namespaceId: 'n' }] };
+    bindings: [{ kind: 'account', type: 'claude', accountId: 'a', namespaceId: 'n' }] };
 }
 
 it('accepts only explicit process modes and pinned versions', () => {
@@ -31,18 +37,17 @@ it('accepts only explicit process modes and pinned versions', () => {
 it('holds the topology lock until close and releases it on read failure', async () => {
   const root = await mkdtemp(join(tmpdir(), 'cosyee-process-placement-'));
   const topologyFile = join(root, 'network-topology.json');
-  const first = await openProcessPlacement(root, 'direct');
+  const first = await openProcessPlacement(root, 'direct', { places: defaultPlaces });
   try {
     expect(first.routing.bindings.namespaceOf(account)).toBeNull();
-    await expect(first.piGuest()).rejects.toBeDefined();
-    await expect(openProcessPlacement(root, 'direct')).rejects.toMatchObject({ reason: 'held' });
+    await expect(openProcessPlacement(root, 'direct', { places: defaultPlaces })).rejects.toMatchObject({ reason: 'held' });
   } finally {
     await Promise.all([first.close(), first.close()]);
   }
   await writeFile(topologyFile, '{', { flag: 'wx' });
-  await expect(openProcessPlacement(root, 'direct')).rejects.toMatchObject({ code: 'EGRESS_BLOCKED' });
+  await expect(openProcessPlacement(root, 'direct', { places: defaultPlaces })).rejects.toMatchObject({ code: 'EGRESS_BLOCKED' });
   await unlink(topologyFile);
-  const next = await openProcessPlacement(root, 'direct');
+  const next = await openProcessPlacement(root, 'direct', { places: defaultPlaces });
   await next.close();
   await rmdir(root);
 });
@@ -71,7 +76,7 @@ it('虚拟机模式与本机模式启动时不自动打开虚拟机，退出经�
     },
   };
   try {
-    const first = await openProcessPlacement(root, setting);
+    const first = await openProcessPlacement(root, setting, { places: defaultPlaces });
     await new Promise(r => setTimeout(r, 30));
     expect(ensure).not.toHaveBeenCalled();
     expect(first.vmLifecycle.activeUses()).toBe(0);
@@ -86,7 +91,7 @@ it('虚拟机模式与本机模式启动时不自动打开虚拟机，退出经�
     expect(first.vmLifecycle.activeUses()).toBe(0);
     expect(state).toBe('stopped');
 
-    const direct = await openProcessPlacement(root, 'direct');
+    const direct = await openProcessPlacement(root, 'direct', { places: defaultPlaces });
     await new Promise(r => setTimeout(r, 30));
     await direct.close();
     expect(ensure).toHaveBeenCalledTimes(1);
@@ -119,67 +124,73 @@ const bound = (): Configuration => ({ ...topology(),
   nodes: [{ id: 'node', name: '节点一', source: 'manual', proxy: nodeProxy }],
   bindings: [...topology().bindings, { kind: 'browser', profileId: 'p1', namespaceId: 'n' }] });
 
-it('本机模式只拒绝选了节点的账号，直连和没设的照常在本机运行', () => {
-  const at = new Map<string, string>([['a', 'n'], ['b', 'direct']]);
-  const live = { namespaceOf: ref => at.get(ref.accountId) ?? null, info: () => ({ mode: 'proxy', state: 'ok' }), onChange: () => () => {} } as EgressBindings;
-  const bindings = hostBindings(live);
+it('RouteResolver 决定运行位置：未选位置留空阻断，选 host 放行，选 vm 走网络绑定', () => {
+  const places = new Map<string, 'host' | 'vm' | null>([['a', null], ['b', 'host'], ['c', 'host']]);
+  const live = { namespaceOf: () => null, info: () => ({ mode: 'proxy', state: 'ok' }), onChange: () => () => {} } as EgressBindings;
+  const route = createRouteResolver({ placeOf: ref => places.get(ref.accountId), bindings: live });
+  const bindings = routeBindings(route, { bindings: live });
   const ref = (accountId: string) => ({ ...account, accountId });
   expect(bindings.namespaceOf(ref('a'))).toBe('');
-  expect(bindings.info(ref('a'))).toMatchObject({ state: 'blocked', reason: expect.stringContaining('虚拟机与网络') });
+  expect(bindings.info(ref('a'))).toMatchObject({ state: 'blocked', reason: expect.stringContaining('请先选择运行位置') });
   for (const id of ['b', 'c']) {
     expect(bindings.namespaceOf(ref(id))).toBeNull();
-    expect(bindings.info(ref(id))).toEqual({ mode: 'direct', state: 'ok' });
+    expect(bindings.info(ref(id))).toMatchObject({ mode: 'direct', placement: 'host', state: 'ok' });
   }
-  at.delete('a');
+  places.set('a', 'host');
   expect(bindings.namespaceOf(ref('a'))).toBeNull();
-  expect(() => bindings.namespaceOf({ ...account, machine: 'peer' })).toThrow();
 });
 
 /** 用真的放置层发一次请求和启动一次进程，数本机实际收到几次 */
-async function tryHost(bindings: EgressBindings, ref = account) {
+async function tryHost(bindings: EgressBindings, route: RouteResolver, ref = vmAccount) {
   const fetch = vi.fn(async () => new Response('ok'));
   const spawn = vi.fn(() => { throw fault('UNSUPPORTED', '到了本机启动器'); });
-  const placement = new RuntimePlacement({ machine: 'local', bindings, fetch, spawn }, () => ({}) as EngineAdapter, () => ({}) as HostServices);
+  const placement = new RuntimePlacement({ machine: 'local', bindings, route, fetch, spawn }, () => ({}) as EngineAdapter, () => ({}) as HostServices);
   const errors = await Promise.all([placement.fetch(ref, 'https://example.com/'), placement.spawn(ref, 'x', [])]
     .map(p => p.then(() => undefined, e => e as Error & { code: string })));
   return { errors, calls: fetch.mock.calls.length + spawn.mock.calls.length };
 }
 
-it('本机模式留着节点绑定也能启动，解绑后立刻恢复，不用重启', async () => {
+it('未选位置的账号在选为本机后立刻恢复，不用重启', async () => {
   const root = await mkdtemp(join(tmpdir(), 'cosyee-pp-bound-'));
   try {
     await new TopologyStore(root).write(bound());
-    const opened = await openPlacementOrBlocked(root, 'direct');
+    const places = new Map<string, 'host' | 'vm' | null>([['a', null], ['other', 'host']]);
+    let notifyPlace: ((refs: (typeof account)[]) => void) | undefined;
+    const opened = await openPlacementOrBlocked(root, 'direct', {
+      places: {
+        placeOf: ref => (places.has(ref.accountId) ? places.get(ref.accountId)! : 'host'),
+        onPlaceChange: cb => { notifyPlace = cb; return () => { notifyPlace = undefined; }; },
+      },
+    });
     try {
       expect(opened.problem).toBeUndefined();
-      const { topology: service, routing: { bindings } } = opened.placement;
-      const before = await tryHost(bindings);
+      const { routing: { bindings, route } } = opened.placement;
+      const before = await tryHost(bindings, route, account);
       expect(before.calls).toBe(0);
-      for (const e of before.errors) expect(e).toMatchObject({ code: 'EGRESS_BLOCKED' });
-      expect((await tryHost(bindings, { ...account, accountId: 'other' })).calls).toBe(2);
+      for (const e of before.errors) expect(e).toMatchObject({ code: 'ACCOUNT_UNAVAILABLE', message: '请先选择运行位置' });
+      expect((await tryHost(bindings, route, { ...account, accountId: 'other' })).calls).toBe(2);
 
       const changed = vi.fn();
       bindings.onChange(changed);
-      const version = (await service!.view()).version;
-      const changes = [{ op: 'bind' as const, member: { kind: 'account' as const, type: 'codex', accountId: 'a' }, namespaceId: null }];
-      const { token } = await service!.preview({ version, changes });
-      await service!.apply({ version, changes, token });
+      places.set('a', 'host');
+      notifyPlace?.([account]);
+      await Promise.resolve();
       expect(changed).toHaveBeenCalledWith([account]);
-      expect((await tryHost(bindings)).calls).toBe(2);
+      expect((await tryHost(bindings, route, account)).calls).toBe(2);
     } finally { await opened.placement.close(); }
   } finally { await rm(root, { recursive: true, force: true }); }
 });
 
-it.each(['direct', 'wsl2'] as const)('%s：被另一个进程占用时照常返回，只能查看，不碰本机也不碰虚拟机', async mode => {
+it.each(['direct', 'wsl2'] as const)('%s：被另一个进程占用时照常返回，只能查看，不碰虚拟机，本机账号照常', async mode => {
   const root = await mkdtemp(join(tmpdir(), 'cosyee-pp-held-'));
   const store = new TopologyStore(root);
   await store.write(bound());
   const release = await store.hold();
   try {
-    const { problem, placement, mode: at } = await openPlacementOrBlocked(root, mode);
+    const { problem, placement, mode: at } = await openPlacementOrBlocked(root, mode, { places: defaultPlaces });
     expect(at).toBe(mode);
     expect(problem).toContain('另一个 Cosyee');
-    const { errors, calls } = await tryHost(placement.routing.bindings);
+    const { errors, calls } = await tryHost(placement.routing.bindings, placement.route, vmAccount);
     expect(calls).toBe(0);
     for (const e of errors) expect(e).toMatchObject({ code: 'EGRESS_BLOCKED', message: problem });
     expect((await placement.topology!.view()).members.length).toBe(2);
@@ -200,16 +211,16 @@ it.each(['direct', 'wsl2'] as const)('%s：网络配置损坏时照常返回，�
   const raw = Buffer.from('{bad-json-SECRET', 'utf8');
   try {
     await writeFile(file, raw);
-    const { problem, placement } = await openPlacementOrBlocked(root, mode);
+    const { problem, placement } = await openPlacementOrBlocked(root, mode, { places: defaultPlaces });
     expect(problem).toContain(file);
     expect(problem).not.toContain('SECRET');
     expect(placement.topology).toBeUndefined();
-    expect((await tryHost(placement.routing.bindings)).calls).toBe(0);
+    expect((await tryHost(placement.routing.bindings, placement.route, vmAccount)).calls).toBe(0);
     await placement.close();
     expect(await readFile(file)).toEqual(raw);
     // 放开了占用，修好后可以正常打开
     await unlink(file);
-    const next = await openPlacementOrBlocked(root, 'direct');
+    const next = await openPlacementOrBlocked(root, 'direct', { places: defaultPlaces });
     expect(next.problem).toBeUndefined();
     await next.placement.close();
   } finally { await rm(root, { recursive: true, force: true }); }
@@ -219,11 +230,11 @@ it('虚拟机名写错时照常返回，网络配置仍可查看', async () => {
   const root = await mkdtemp(join(tmpdir(), 'cosyee-pp-name-'));
   vi.stubEnv('COSYEE_ENGINE_VM_NAME', 'bad name;echo');
   try {
-    const { problem, placement } = await openPlacementOrBlocked(root, 'wsl2');
+    const { problem, placement } = await openPlacementOrBlocked(root, 'wsl2', { places: defaultPlaces });
     expect(problem).toMatch(/^虚拟机打不开/);
     // 页面靠 blocked 区分“不能运行”和“本机模式”
     expect(await placement.topology!.view()).toMatchObject({ readOnly: true, blocked: problem, vm: { state: 'unsupported', reason: problem } });
-    expect((await tryHost(placement.routing.bindings)).calls).toBe(0);
+    expect((await tryHost(placement.routing.bindings, placement.route, vmAccount)).calls).toBe(0);
     await placement.close();
   } finally {
     vi.unstubAllEnvs();
