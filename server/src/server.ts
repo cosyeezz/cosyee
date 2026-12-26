@@ -46,7 +46,7 @@ import { isIsolatedDir } from './accounts/isolated.js';
 import { claudeCliInstalledForSubagents, filterSubagentAccountsForMode, subagentUnavailableReason } from './accounts/subagent-accounts.js';
 import { hasKiroCredential, isLegacyKiro, isVmKiro } from './accounts/api-config.js';
 import { AccountService } from './accounts/account-service.js';
-import { accountPlacesSource, backfillAccountPlaces } from './accounts/place-backfill.js';
+import { accountFamilyOfRefType, accountPlacesSource, backfillAccountPlaces } from './accounts/place-backfill.js';
 import { acquireAccountUse, assertAccountAvailable } from './accounts/account-purge.js';
 import { DEFAULT_CODEBUDDY_MODEL_MAP } from './codebuddy/anthropic.js';
 import { CodeBuddyGateway } from './codebuddy/gateway.js';
@@ -1013,12 +1013,40 @@ async function assembleServer(
   const accountKind: UsageLedgerOptions['accountKind'] = ({ type, accountId: id }) => ledgerAccountKind(type, id, {
     claude: accounts, codex: codexAccounts, pi: piAccounts, known: (engine, account) => !!executionTarget(engine, account),
   });
+  // 虚拟机账号不做预热待命，避免启动服务或翻译完后拉起/长期占用虚拟机；本机账号照常预热。
+  const canTranslateStandby = (step: import('./translate/engine.js').TextRouteStep): boolean => {
+    const type = backendForGroup(step.group);
+    const ids = translateCandidates(step);
+    const firstId = ids.find(id => executionGeneration(type, id) !== undefined) ?? ids[0];
+    if (!firstId) return true;
+    try {
+      return placement.routing.route.routeOf({ machine: 'local', type, accountId: firstId }).place !== 'vm';
+    } catch {
+      return false;
+    }
+  };
   const translateEngine = new TranslateEngine({
     factory: textFactory(),
     onState: (state) => broadcastGlobal({ t: 'translate.state', state }),
     // 翻译失败认出额度用尽：记进委派共用的额度记忆（选号排到最后），换下一个账号重试
     quota: delegateQuota,
     accountLabel: (backend, id) => subagentStateAccounts().accounts.find(a => a.backend === backend && a.id === id)?.label,
+    canStandby: canTranslateStandby,
+  });
+  const offTranslatePlace = placement.routing.route.onChange(refs => {
+    for (const ref of refs) {
+      let drop = false;
+      try {
+        drop = placement.routing.route.routeOf(ref).place === 'vm';
+      } catch {
+        drop = true;
+      }
+      if (!drop) continue;
+      const family = accountFamilyOfRefType(ref.type);
+      translateEngine.dropStandby(r =>
+        r.accountId === ref.accountId && (!family || !r.accountFamily || r.accountFamily === family),
+      );
+    }
   });
   const translate = new TranslateService({
     engine: translateEngine,
@@ -3223,6 +3251,7 @@ async function assembleServer(
       await terminals.dispose();
       process.off('exit', onExitKiro);
       await kiro?.dispose();
+      offTranslatePlace();
       translate.dispose();
       let closeTimer: NodeJS.Timeout | undefined;
       try {
