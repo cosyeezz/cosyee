@@ -1,7 +1,9 @@
 // 统一登录流程 Hook：以“窗口编号 + 流程编号”统一管理所有操作归属。
 // 规则：每次打开/切换/关闭窗口（含新增草稿、接回流程、直接重登、关窗）都推进窗口编号；
 // 每个在途操作记住自己的 (窗口编号, 流程编号)，返回时两者都匹配才改当前窗口，否则只刷新列表或触发新窗口重读。
-// 敏感信息（登录地址、授权码、设备码、密钥、邮箱提示）仅存在单次请求或组件内存，绝不写入日志、本地存储或错误回显。
+// 敏感信息（登录地址、授权码、设备码、密钥、邮箱提示）仅存在组件内存，绝不写入日志、本地存储或错误回显。
+// 脱敏规则：本页打开期间提交过的敏感值都登记在 secretsRef（只在内存，卸载即清）；
+// 服务端返回的任何文字（流程视图、列表摘要、各类错误）进入状态或返回给调用方之前，一律经 cleanText / cleanView / cleanSummary。
 import { useCallback, useEffect, useRef, useState } from 'react';
 import type {
   LoginFlowSummary,
@@ -20,52 +22,45 @@ function errorMessage(error: unknown): string {
   return '操作失败，请重试';
 }
 
-/**
- * 统一错误出口脱敏：把本次提交的密钥、授权码等敏感值（含首尾空白差异与 URL 编码形式）替换为「［已隐藏］」。
- * 少于 4 个字符的值不替换，避免把正常中文/英文错误句打碎。
- */
-export function sanitizeErrorText(message: string, secrets?: readonly string[]): string {
-  if (!message || !secrets || secrets.length === 0) return message;
-  const candidates = new Set<string>();
-  for (const raw of secrets) {
-    if (!raw) continue;
-    const trimmed = raw.trim();
-    for (const variant of [raw, trimmed]) {
-      if (variant.length >= MIN_REDACT_LEN) {
-        candidates.add(variant);
-        try {
-          const encoded = encodeURIComponent(variant);
-          if (encoded.length >= MIN_REDACT_LEN) candidates.add(encoded);
-        } catch {
-          // 忽略无法编码的孤立代理项
-        }
-      }
+/** 同一个敏感值在错误文字里可能出现的写法：原文、网址编码、表单编码、JSON 转义 */
+function secretVariants(value: string): string[] {
+  const out = [value, JSON.stringify(value).slice(1, -1)];
+  try {
+    const component = encodeURIComponent(value);
+    const form = new URLSearchParams([['v', value]]).toString().slice(2);
+    for (const encoded of [component, encodeURI(value), form, form.replace(/\+/g, '%20')]) {
+      out.push(encoded, encoded.replace(/%[0-9A-F]{2}/g, (hex) => hex.toLowerCase()));
     }
-  }
-  if (candidates.size === 0) return message;
-  const ordered = [...candidates].sort((a, b) => b.length - a.length);
-  let out = message;
-  for (const token of ordered) {
-    if (out.includes(token)) {
-      out = out.split(token).join(REDACTED_MARK);
-    }
+  } catch {
+    // 忽略无法编码的孤立代理项
   }
   return out;
 }
 
-function sanitizeFlowView(
-  view: LoginFlowView | null,
-  secrets?: readonly string[],
-): LoginFlowView | null {
-  if (!view || !view.error || !secrets || secrets.length === 0) return view;
-  const nextErr = sanitizeErrorText(view.error, secrets);
-  return nextErr === view.error ? view : { ...view, error: nextErr };
+/**
+ * 把提交过的密钥、授权码等敏感值（含首尾空白差异与各种编码写法）替换为「［已隐藏］」。
+ * 少于 4 个字符的值不替换，避免把正常中文/英文错误句打碎。
+ */
+export function sanitizeErrorText(message: string, secrets?: Iterable<string>): string {
+  if (!message || !secrets) return message;
+  const candidates = new Set<string>();
+  for (const raw of secrets) {
+    for (const value of [raw, raw.trim()]) {
+      if (value.trim().length < MIN_REDACT_LEN) continue;
+      for (const variant of secretVariants(value)) candidates.add(variant);
+    }
+  }
+  let out = message;
+  for (const token of [...candidates].sort((x, y) => y.length - x.length)) {
+    out = out.split(token).join(REDACTED_MARK);
+  }
+  return out;
 }
 
 export interface StartLoginOptions {
   /** 来自草稿弹窗时传入其占有的窗口编号；未传时（如直接重登）自动推进新窗口编号 */
   windowGen?: number;
-  /** 本次提交的敏感字段值（仅存单次请求内存，用于错误回显脱敏） */
+  /** 本次提交的敏感字段值（仅存组件内存，用于回显脱敏） */
   secrets?: readonly string[];
 }
 
@@ -155,6 +150,32 @@ export function useLoginFlow(client: ManageClient): UseLoginFlowResult {
   /** 每个流程最近一次取消时的请求序号：取消前发出的操作晚到后不再改界面 */
   const cancelSeqRef = useRef<Map<string, number>>(new Map());
 
+  /** 本页打开期间提交过的敏感值，只用于脱敏 */
+  const secretsRef = useRef<Set<string>>(new Set());
+
+  const cleanText = useCallback((text: string) => sanitizeErrorText(text, secretsRef.current), []);
+
+  const cleanSummary = useCallback(<T extends { error?: string | null; warning?: string | null }>(item: T): T => ({
+    ...item,
+    ...(item.error ? { error: cleanText(item.error) } : {}),
+    ...(item.warning ? { warning: cleanText(item.warning) } : {}),
+  }), [cleanText]);
+
+  const cleanView = useCallback((view: LoginFlowView | null): LoginFlowView | null => {
+    if (!view) return view;
+    const next = cleanSummary(view);
+    if (next.waiting) {
+      const { prompt, progress } = next.waiting;
+      next.waiting = {
+        ...next.waiting,
+        ...(progress ? { progress: cleanText(progress) } : {}),
+        ...(prompt ? { prompt: { ...prompt, message: cleanText(prompt.message) } } : {}),
+      };
+    }
+    if (next.duplicate) next.duplicate = { ...next.duplicate, message: cleanText(next.duplicate.message) };
+    return next;
+  }, [cleanSummary, cleanText]);
+
   const syncCancellingIds = useCallback(() => {
     if (!mountedRef.current) return;
     setCancellingIds(new Set(cancellingFlowsRef.current));
@@ -197,16 +218,16 @@ export function useLoginFlow(client: ManageClient): UseLoginFlowResult {
       if (!mountedRef.current) return;
       if (seq < appliedListSeqRef.current) return;
       appliedListSeqRef.current = seq;
-      setFlows(list);
+      setFlows(list.map(cleanSummary));
       setListError(null);
     } catch (e) {
       if (!mountedRef.current) return;
       if (seq < appliedListSeqRef.current) return;
       appliedListSeqRef.current = seq;
       // 首次读取失败展示原因与重试；后续刷新失败保留旧列表并提示，不清空
-      setListError(errorMessage(e));
+      setListError(cleanText(errorMessage(e)));
     }
-  }, [client]);
+  }, [client, cleanSummary, cleanText]);
 
   const fetchFlow = useCallback(async (
     flowId: string,
@@ -215,7 +236,7 @@ export function useLoginFlow(client: ManageClient): UseLoginFlowResult {
   ): Promise<LoginFlowView | null> => {
     const seq = ++nextReqSeqRef.current;
     try {
-      const view = await client.getLogin(flowId);
+      const view = cleanView(await client.getLogin(flowId));
       if (!mountedRef.current) return null;
       if (windowGenRef.current !== expectedGen) return null;
       const adopted = adoptFlowView(flowId, seq, view, expectedGen);
@@ -228,12 +249,13 @@ export function useLoginFlow(client: ManageClient): UseLoginFlowResult {
       if (seq < lastApplied) return null;
       if (openFlowIdRef.current === flowId) {
         if (!isPoll) setLoadingFlow(false);
-        if (isPoll) setPollError(errorMessage(e));
-        else setError(errorMessage(e));
+        const message = cleanText(errorMessage(e));
+        if (isPoll) setPollError(message);
+        else setError(message);
       }
       return null;
     }
-  }, [client, adoptFlowView]);
+  }, [client, adoptFlowView, cleanText, cleanView]);
 
   useEffect(() => {
     mountedRef.current = true;
@@ -277,6 +299,8 @@ export function useLoginFlow(client: ManageClient): UseLoginFlowResult {
     opts?: { closeOnSuccess?: boolean; secrets?: readonly string[] },
   ): Promise<LoginFlowView | null> => {
     if (busyRef.current) return null;
+    // 先登记再发请求：等待期间事件或轮询读回的内容也要脱敏
+    for (const secret of opts?.secrets ?? []) secretsRef.current.add(secret);
     busyRef.current = true;
     setBusy(true);
     setError(null);
@@ -288,8 +312,7 @@ export function useLoginFlow(client: ManageClient): UseLoginFlowResult {
       && openFlowIdRef.current === flowId
       && notCancelled();
     try {
-      const rawView = await call();
-      const view = sanitizeFlowView(rawView, opts?.secrets)!;
+      const view = cleanView(await call())!;
       if (opts?.closeOnSuccess) {
         if (belongsToWindow()) {
           appliedFlowSeqRef.current.set(flowId, ++nextReqSeqRef.current);
@@ -312,14 +335,14 @@ export function useLoginFlow(client: ManageClient): UseLoginFlowResult {
       return view;
     } catch (e) {
       if (belongsToWindow()) {
-        setError(sanitizeErrorText(errorMessage(e), opts?.secrets));
+        setError(cleanText(errorMessage(e)));
       }
       return null;
     } finally {
       busyRef.current = false;
       if (mountedRef.current) setBusy(false);
     }
-  }, [adoptFlowView, fetchFlow, refreshList]);
+  }, [adoptFlowView, cleanText, cleanView, fetchFlow, refreshList]);
 
   const claimWindow = useCallback((): number => {
     const gen = ++windowGenRef.current;
@@ -378,14 +401,12 @@ export function useLoginFlow(client: ManageClient): UseLoginFlowResult {
       setLoadingFlow(false);
     }
     const seq = ++nextReqSeqRef.current;
-    const secrets = [
-      ...(options?.secrets ?? []),
-      ...(input.apiKey ? [input.apiKey] : []),
-    ];
+    for (const secret of [...(options?.secrets ?? []), input.apiKey]) {
+      if (secret) secretsRef.current.add(secret);
+    }
     try {
-      const rawView = await client.startLogin(input);
+      const view = cleanView(await client.startLogin(input))!;
       if (!mountedRef.current) return null;
-      const view = sanitizeFlowView(rawView, secrets)!;
       // 仅当窗口编号仍属于本次启动时才弹出并展示，否则只刷新列表让用户在后台看到
       adoptFlowView(view.flowId, seq, view, gen, true);
       void refreshList();
@@ -412,14 +433,14 @@ export function useLoginFlow(client: ManageClient): UseLoginFlowResult {
         return existing;
       }
       if (mountedRef.current && windowGenRef.current === gen) {
-        setError(sanitizeErrorText(errorMessage(e), secrets));
+        setError(cleanText(errorMessage(e)));
       }
       return null;
     } finally {
       busyRef.current = false;
       if (mountedRef.current) setBusy(false);
     }
-  }, [client, adoptFlowView, fetchFlow, refreshList]);
+  }, [client, adoptFlowView, cleanText, cleanView, fetchFlow, refreshList]);
 
   const hide = useCallback(() => {
     windowGenRef.current += 1;
@@ -455,13 +476,13 @@ export function useLoginFlow(client: ManageClient): UseLoginFlowResult {
     try {
       await client.cancelLogin(flowId);
     } catch (e) {
-      if (mountedRef.current) setCancelError(errorMessage(e));
+      if (mountedRef.current) setCancelError(cleanText(errorMessage(e)));
     } finally {
       cancellingFlowsRef.current.delete(flowId);
       syncCancellingIds();
       await refreshList();
     }
-  }, [client, refreshList, syncCancellingIds]);
+  }, [client, cleanText, refreshList, syncCancellingIds]);
 
   const submitCode = useCallback((flowId: string, code: string) => (
     runFlowOp(flowId, () => client.submitLoginCode(flowId, code), { secrets: [code] })

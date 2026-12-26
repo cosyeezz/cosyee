@@ -18,6 +18,7 @@ import {
   type MockManageOptions,
   type MockScene,
 } from '../../dev/manage/mock';
+import { sanitizeErrorText } from './useLoginFlow';
 import { kindTitle } from './logic';
 import { ManageDialog } from './ManageDialog';
 import type { ManageTab } from './types';
@@ -1309,6 +1310,45 @@ describe('慢请求与刷新穿插', () => {
     await act(async () => { submit.reject(new Error('授权码已过期')); });
     await flush(6);
     expect(bodyText()).toContain('授权码已过期');
+  });
+
+  it('提交过的授权码出现在成功提醒、等待期间读回的错误或列表里，都要隐藏', async () => {
+    const secret = 'AUTH-SLOW-2';
+    const { base, client, submit, push, state } = slowSubmitClient();
+    const listLogins = client.listLogins;
+    let listError: string | null = null;
+    client.listLogins = async () => (await listLogins()).map((f) => ({ ...f, error: listError }));
+    await mountWithClient(client, { initialFlowId: base.initialFlowId });
+    await submitCode();
+    const cur = (await base.getLogin(base.initialFlowId!))!;
+    // 提交还没返回，事件先触发读取和列表刷新
+    state.view = { ...cur, status: 'failed', waiting: undefined, error: `上游拒绝 ${secret}` };
+    listError = `列表里也有 ${secret}`;
+    await push();
+    expect(bodyText()).toContain('上游拒绝 ［已隐藏］');
+    expect(document.body.innerHTML).not.toContain(secret);
+    // 成功视图的提醒
+    const done: LoginFlowView = {
+      ...cur, status: 'done', waiting: undefined, accountId: 'acc-new', error: null, warning: `清理失败 ${secret}`,
+    };
+    state.view = done;
+    await act(async () => { submit.resolve(done); });
+    await flush(6);
+    expect(bodyText()).toContain('清理失败 ［已隐藏］');
+    expect(document.body.innerHTML).not.toContain(secret);
+  });
+
+  it('敏感值的各种编码写法都会隐藏', () => {
+    const secret = ' a+b/c d"e(f)中 ';
+    const value = secret.trim();
+    const form = new URLSearchParams([['v', value]]).toString().slice(2);
+    for (const text of [
+      secret, value, encodeURIComponent(value), encodeURIComponent(value).toLowerCase(),
+      encodeURI(value), form, form.replace(/\+/g, '%20'), JSON.stringify(value).slice(1, -1),
+    ]) {
+      expect(sanitizeErrorText(`失败：${text}。`, [secret])).toBe('失败：［已隐藏］。');
+    }
+    expect(sanitizeErrorText('验证失败：abc 无效', [' abc '])).toBe('验证失败：abc 无效');
   });
 
   it('提交成功的结果被更晚发出的旧读取挡下时，再读一次最新状态', async () => {
