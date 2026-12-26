@@ -60,12 +60,7 @@ export function mergePolicy(base?: ResourcePolicy, patch?: ResourcePolicy): Reso
 
 export async function resolveResources(resolver: ResourceResolver, request: ResourceRequest) {
   const { spec } = request;
-  const effective: ResourceRequest = {
-    ...request,
-    unattended: !spec.policy.interactive,
-    ephemeral: spec.persistence === 'ephemeral',
-  };
-  const result = await resolver.resolve(effective);
+  const result = await resolver.resolve(request);
   const r = result.resources;
   let tools: EffectiveToolPolicy = { ...r.tools };
   if (!spec.policy.interactive) {

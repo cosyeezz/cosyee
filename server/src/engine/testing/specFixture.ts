@@ -55,7 +55,7 @@ export function testResourceRequest(input: LegacyResourceRequestInput): Resource
   const engine = input.type as EngineType;
   const spec = buildSessionSpec({
     engine,
-    mode: input.kind,
+    mode: input.kind ?? 'chat',
     sessionId: input.sessionId,
     cwd: input.cwd,
     account: { type: engine, machine: 'local', accountId: input.accountId },
@@ -65,5 +65,6 @@ export function testResourceRequest(input: LegacyResourceRequestInput): Resource
     readOnly: input.policy?.readOnly,
     tuning: input.policy?.tuning,
   });
-  return { ...input, spec };
+  const { kind, unattended, ephemeral, ...request } = input;
+  return { ...request, spec };
 }

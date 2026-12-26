@@ -87,7 +87,7 @@ export function definitions(
   overrides?: ToolOverridesSnapshot,
 ): CosyeeToolSpec[] {
   const { init } = c;
-  if (r.ephemeral || r.kind !== 'chat') return [];
+  if (r.spec.persistence === 'ephemeral' || r.spec.origin.source !== 'user') return [];
   const snap = overrides ?? readToolOverrides();
   const ov = snap.overrides;
   type RawDef = { name: string; description: string; inputSchema: Record<string, unknown> };
@@ -136,7 +136,7 @@ export function appResources(
   overrides?: ToolOverridesSnapshot,
 ): LocalResources {
   const { init, engine } = c;
-  if (r.accountId !== c.accountId || r.type !== engine || r.cwd !== init.cwd || r.kind !== 'chat') {
+  if (r.accountId !== c.accountId || r.type !== engine || r.cwd !== init.cwd || r.spec.origin.source !== 'user') {
     throw fault('SESSION_CLOSED', '会话资源归属不符');
   }
   // 不接受通过恢复记录新增的命令、服务或开启项。
@@ -150,8 +150,9 @@ export function appResources(
   const policy = r.policy?.tools;
   const disable = [...new Set([...deny, ...(policy?.disable ?? []).map(canonicalCosyeeToolName),
     ...nativeSubagentTools(engine)])];
-  const tools: ToolPolicy = { ...policy, disable, only: r.ephemeral ? [] : policy?.only?.map(canonicalCosyeeToolName),
-    unattended: r.unattended || policy?.unattended };
+  const ephemeral = r.spec.persistence === 'ephemeral';
+  const tools: ToolPolicy = { ...policy, disable, only: ephemeral ? [] : policy?.only?.map(canonicalCosyeeToolName),
+    unattended: !r.spec.policy.interactive || policy?.unattended };
   const defs = definitions(c, r, recall, overrides);
   const pluginDir = init.pluginDir?.();
   const allowed = (name: string) => !r.policy?.mcp?.remove?.includes('cosyee') &&
@@ -161,12 +162,12 @@ export function appResources(
     controlledMentions: !!init.capabilities,
     policy: { tools, skills, mcp: r.policy?.mcp },
     prompt: () => {
-      if (r.ephemeral) return '';
+      if (ephemeral) return '';
       const mode = r.permissionMode ?? (c.config?.() ?? init.config).permissionMode;
       c.onPromptMode?.(mode);
       return composeMainPrompt({
         engine,
-        ephemeral: r.ephemeral,
+        ephemeral,
         permissionMode: mode,
         toolsPolicy: tools,
         toolAllowed: allowed,

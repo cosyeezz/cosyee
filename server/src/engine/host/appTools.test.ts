@@ -104,6 +104,10 @@ it.each(['claude', 'codex', 'pi', 'agy'] as const)('removes interactive definiti
   c.intent = vi.fn(async () => ({ outcome: 'confirmed' as const }));
   const names = async (unattended: boolean) => (await resources.resolve(testResourceRequest({ ...r, unattended }))).resources.cosyeeTools.map(t => t.name);
   expect(await names(false)).toContain('confirm_intent');
+  const unattendedRequest = testResourceRequest({ ...r, unattended: true });
+  const stale = await resources.resolve({ ...unattendedRequest, kind: 'delegate', ephemeral: true, unattended: false });
+  expect(stale.resources.cosyeeTools.map(t => t.name)).not.toContain('confirm_intent');
+  expect(stale.resources.cosyeeTools.length).toBeGreaterThan(0);
   const hidden = await names(true);
   for (const name of ['EnterPlanMode', 'ExitPlanMode', 'AskUserQuestion', 'confirm_intent']) expect(hidden).not.toContain(name);
   await expect(call('confirm_intent', { understanding: '不可弹窗' })).rejects.toMatchObject({ code: 'UNSUPPORTED' });

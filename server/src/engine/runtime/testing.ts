@@ -22,16 +22,16 @@ export function createTestResources(o: HostTestOptions = {}): ResourceResolver {
     { id: 'demo', name: 'demo', source: 'project', mode: 'on', dir: tmpdir() },
   ];
   const servers: McpServerSpec[] = o.mcp ?? [{ name: 'demo', transport: 'stdio', command: 'fake-mcp' }];
-  const policy = (r: ResourceRequest) => mergePolicy(r.ephemeral ? {} : policies.get(r.type), r.policy);
+  const policy = (r: ResourceRequest) => mergePolicy(r.spec.persistence === 'ephemeral' ? {} : policies.get(r.type), r.policy);
   const toolsPolicy = (r: ResourceRequest): ToolPolicy => {
     const p: ToolPolicy = { ...policy(r).tools };
-    if (r.unattended) p.unattended = true;
-    if (r.ephemeral) p.only ??= [];
+    if (!r.spec.policy.interactive) p.unattended = true;
+    if (r.spec.persistence === 'ephemeral') p.only ??= [];
     return p;
   };
   const list = (r: ResourceRequest): EngineSkillInfo[] => {
     const modes = policy(r).skills;
-    return skills.map(({ dir: _, ...s }) => ({ ...s, mode: modes?.[s.id] ?? (r.ephemeral ? 'off' : s.mode) }));
+    return skills.map(({ dir: _, ...s }) => ({ ...s, mode: modes?.[s.id] ?? (r.spec.persistence === 'ephemeral' ? 'off' : s.mode) }));
   };
   return {
     async policy(type) { return structuredClone(policies.get(type) ?? {}); },
@@ -43,7 +43,7 @@ export function createTestResources(o: HostTestOptions = {}): ResourceResolver {
     async skills(r) { return list(r); },
     async resolve(r) {
       const p = policy(r);
-      const mcp = new Map((r.ephemeral ? [] : servers).map((m) => [m.name, m]));
+      const mcp = new Map((r.spec.persistence === 'ephemeral' ? [] : servers).map((m) => [m.name, m]));
       for (const m of p.mcp?.add ?? []) mcp.set(m.name, m);
       for (const id of p.mcp?.remove ?? []) mcp.delete(id);
       const listed = list(r);
@@ -57,7 +57,7 @@ export function createTestResources(o: HostTestOptions = {}): ResourceResolver {
         mcp: [...mcp.values()], cosyeeTools,
         ...(spec.launch.tuning && p.tuning ? { tuning: structuredClone(p.tuning) } : {}),
       };
-      const revision = createHash('sha256').update(JSON.stringify([resources, !!p.readOnly, r.unattended, r.ephemeral])).digest('hex');
+      const revision = createHash('sha256').update(JSON.stringify([resources, !!p.readOnly, !spec.policy.interactive, spec.persistence === 'ephemeral'])).digest('hex');
       return { systemPrompt: r.systemPrompt ?? '', mounts: [], resources: { ...resources, revision } };
     },
     async tools(r, seen) {
@@ -66,7 +66,7 @@ export function createTestResources(o: HostTestOptions = {}): ResourceResolver {
     },
     async mcp(r, seen = null): Promise<EngineMcpInfo[]> {
       const p = policy(r);
-      const names = new Set((r.ephemeral ? [] : servers).map((m) => m.name));
+      const names = new Set((r.spec.persistence === 'ephemeral' ? [] : servers).map((m) => m.name));
       for (const m of p.mcp?.add ?? []) names.add(m.name);
       for (const id of p.mcp?.remove ?? []) names.delete(id);
       const list: EngineMcpInfo[] = [...(seen?.mcp ?? [])];
