@@ -19,6 +19,10 @@ async function switchAccount(s: Session, ref: AccountRef) {
       to: account.accountId, cwd: previous.cwd })) : undefined;
   await s.startSwitch(previous, { ...previous, account, native });
   s.egress(s.registry.placement.egress(account));
+  if (!previous.ephemeral) {
+    s.registry.mailbox.detach(s.sessionId);
+    s.registry.mailbox.wakeHead(s.sessionId);
+  }
 }
 
 interface ResourceFlagPatch {
