@@ -57,6 +57,8 @@ export interface AdapterLoginOutcome {
   identityHash: string | null;
   /** 仅用于 duplicate 提示的邮箱（可选，绝不写日志） */
   emailHint?: string | null;
+  /** 同步提交之后刷新缓存和通知；失败不得回滚已提交的凭据或账号行。 */
+  afterCommit?(): void;
   /** 建议显示名 */
   label?: string;
   /**

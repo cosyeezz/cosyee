@@ -28,7 +28,8 @@ import { EngineFault, type DriverProcess } from '../engine/contract.js';
 import { isIsolatedDir, isolatedAccountsRoot } from './isolated.js';
 import { ensureLinks } from './links.js';
 import { lstat } from './fs.js';
-import { cleanupStagingDirs, discardStagingDirSync } from './loginStaging.js';
+import { cleanupStagingDirs, commitStagedAccount, discardStagingDirSync, type LoginCommit } from './loginStaging.js';
+import type { AdapterLoginContext, AdapterLoginHandle } from './types.js';
 import { fetchModelList } from './model-list.js';
 import type { ModelMapSource } from './model-map-source.js';
 import { SNAPSHOT_FILE, syncMcp } from './mcp-sync.js';
@@ -52,6 +53,8 @@ import {
 
 export const DEFAULT_ID = 'default';
 const claudeKey = (id: string) => ({ family: 'claude' as const, id });
+
+type SaveApiInput = ApiTargetInput & { id?: unknown; label?: unknown; models?: unknown; tag?: unknown };
 
 interface ApiTargetInput {
   baseUrl?: unknown;
@@ -1905,8 +1908,37 @@ export class Accounts {
    * 添加（不传 id）或修改 API 账号。只在地址不变时允许留空密钥。
    * 修改时该账号有执行中的会话就拒绝；空闲的进程先停掉（它们的环境变量还是旧配置），下次启动用新配置。
    */
-  saveApi(opts: ApiTargetInput & { id?: unknown; label?: unknown; models?: unknown; tag?: unknown }): Promise<string> {
+  saveApi(opts: SaveApiInput): Promise<string> {
     return this.serial(async () => {
+      const prepared = await this.prepareApi(opts);
+      const id = prepared.commitAccount();
+      prepared.afterCommit();
+      return id;
+    });
+  }
+
+  async inspectApiDir(dir: string) {
+    const cfg = readApiConfig(dir);
+    return { loggedIn: !!cfg?.apiKey && !cfg.kiro && !cfg.codebuddy, identityHash: null };
+  }
+
+  async beginApiLogin(ctx: AdapterLoginContext): Promise<AdapterLoginHandle> {
+    if (ctx.method && ctx.method !== 'apiKey') throw new HttpError(400, '不支持的登录方式');
+    let models = ctx.extra?.models;
+    if (typeof models === 'string') {
+      try { models = JSON.parse(models); }
+      catch { throw new HttpError(400, '模型映射格式不正确'); }
+    }
+    const done = this.serial(() => this.prepareApi({
+      id: ctx.mode === 'relogin' ? ctx.accountId : undefined,
+      apiKey: ctx.apiKey, baseUrl: ctx.baseUrl, label: ctx.label,
+      authType: ctx.extra?.authType, tag: ctx.extra?.tag, models,
+    }, ctx));
+    return { done, cancel: () => done.then(() => {}, () => {}) };
+  }
+
+  private async prepareApi(opts: SaveApiInput, ctx?: AdapterLoginContext) {
+      ctx?.signal.throwIfAborted();
       // 没传 models = 沿用原来的（改 Key 时前端可以不带映射）；传了就整体替换
       const models = opts.models === undefined ? undefined : normalizeModelMap(opts.models);
       // 没传 tag = 沿用；传了（含空 = 清空）就按传的
@@ -1937,6 +1969,8 @@ export class Accounts {
         if (addressChanged) this.assertApiUnique(next, api, a.id);
         try { await this.stopAccountProcesses(a.id); }
         catch { throw new HttpError(500, '无法停止账号进程'); }
+        const commitAccount = () => {
+        ctx?.signal.throwIfAborted();
         const revision = this.db.revision;
         const latest = this.record(a.id);
         const file = path.join(a.dir, API_FILE);
@@ -1964,19 +1998,31 @@ export class Accounts {
           }
           throw new HttpError(500, '账号保存失败');
         }
-        if (credentialsChanged) this.clearStatus(a.id);
-        this.names = null;
-        this.notifyChange({ reset: a.id, notify: 'refresh' });
         return a.id;
+        };
+        return {
+          dir: a.dir, identityHash: null, commitAccount,
+          afterCommit: () => {
+            if (credentialsChanged) this.clearStatus(a.id);
+            this.names = null;
+            this.notifyChange({ reset: a.id, notify: 'refresh' });
+          },
+        };
       }
 
       const cfg = apiTarget(opts);
       const api = projectApi({ ...cfg, ...(models ? { models, modelsCustom: true } : {}), tag: tag ?? undefined });
       const revision = this.db.revision;
       this.assertApiUnique(cfg, api);
-      const id = this.newAccountId();
-      const dir = path.join(this.accountRoot(), id);
-      const isolated = this.isolated || isIsolatedDir(dir, 'claude');
+      const id = ctx?.accountId ?? this.newAccountId();
+      const dir = ctx?.dir ?? path.join(this.accountRoot(), id);
+      const isolated = ctx?.route.place === 'vm' || this.isolated || isIsolatedDir(dir, 'claude');
+      const discard = () => {
+        if (ctx) return;
+        this.pendingSync.delete(dir);
+        const root = isolated ? isolatedAccountsRoot('claude') : accountsRoot();
+        discardStagingDirSync({ dir, root, family: 'claude', db: () => this.db, isProtected: accId => this.isDirProtected(accId) });
+      };
       try {
         if (isolated) {
           fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
@@ -1984,18 +2030,31 @@ export class Accounts {
           throw new Error('无法在账号目录里创建共享链接');
         }
         writeApiConfig(dir, cfg);
-        this.db.write([{ op: 'add', family: 'claude', api,
-          account: { id, label: cleanLabel(opts.label), dir, createdAt: this.now() } }], revision);
       } catch {
-        this.pendingSync.delete(dir);
-        const root = isolated ? isolatedAccountsRoot('claude') : accountsRoot();
-        discardStagingDirSync({ dir, root, family: 'claude', db: () => this.db, isProtected: accId => this.isDirProtected(accId) });
+        discard();
         throw new HttpError(500, '无法添加 API 账号');
       }
-      if (!isolated) this.sync(dir);
-      this.names = null;
-      return id;
-    });
+      return {
+        dir, identityHash: null,
+        commitAccount: (commit?: LoginCommit) => {
+          ctx?.signal.throwIfAborted();
+          const current = this.db.revision;
+          if (ctx && revision !== current) this.assertApiUnique(cfg, api);
+          try {
+            commitStagedAccount(this.db, { op: 'add', family: 'claude', api,
+              account: { id, label: cleanLabel(opts.label), dir, createdAt: this.now() } }, [], commit, ctx ? current : revision);
+          } catch {
+            discard();
+            throw new HttpError(500, '无法添加 API 账号');
+          }
+          return id;
+        },
+        afterCommit: () => {
+          if (!isolated) this.sync(dir);
+          this.names = null;
+          if (ctx) this.notifyChange({ notify: 'refresh' });
+        },
+      };
   }
 
   private clearStatus(id: string): void {

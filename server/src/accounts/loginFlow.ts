@@ -1207,6 +1207,8 @@ export class LoginFlowManager {
 
         // 写库成功后再清除暂存标记；若删标记失败绝不回退为 failed，仅记 warning 并进入 done
         const warnings: string[] = [];
+        try { outcome.afterCommit?.(); }
+        catch { warnings.push('账号已保存，但刷新账号状态失败'); }
         if (flow.pendingWarning) {
           warnings.push(flow.pendingWarning);
           flow.pendingWarning = null;

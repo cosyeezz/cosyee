@@ -27,8 +27,11 @@ import {
   type RawNetworkBinding,
 } from './facade.js';
 import { AccountDatabase, type AccountChange } from './database.js';
+import { Accounts } from './index.js';
+import { StateStore } from '../workspaces.js';
+import { API_FILE } from './api-config.js';
 import { sanitizeLoginMessage } from './loginFlow.js';
-import { cleanupStagingDirs, hasStagingMarker, LOGIN_STAGING_MARKER } from './loginStaging.js';
+import { cleanupStagingDirs, commitStagedAccount, hasStagingMarker, LOGIN_STAGING_MARKER } from './loginStaging.js';
 import { createRouteResolver, ROUTE_HOST_ONLY_ENGINES } from './route.js';
 import type {
   AdapterLoginContext,
@@ -480,6 +483,98 @@ afterEach(async () => {
       fs.rmSync(dir, { recursive: true, force: true });
     }
   }
+});
+
+describe('真实管理器延迟提交', () => {
+  it('API 在提交前不登记，重登在提交前不覆盖旧文件，失败时回滚', async () => {
+    const root = createTempDir();
+    tempRoots.push(root);
+    const db = createMemoryDb();
+    const store = Object.create(StateStore.prototype, { accountDb: { value: db } }) as StateStore;
+    const onChanged = vi.fn();
+    const manager = new Accounts({ store, isolated: true, running: () => 0, stop: async () => {}, onChanged });
+    let prepared: AdapterLoginOutcome | undefined;
+    let gate = createManualDeferred();
+    const facade = createAccountFacade({
+      ...createBaseFacadeDeps(db),
+      adapterDeps: createFullAdapterDeps(root, db, {
+        api: {
+          inspectDir: dir => manager.inspectApiDir(dir),
+          beginLogin: async ctx => {
+            const handle = await manager.beginApiLogin(ctx);
+            return { ...handle, done: handle.done.then(async result => {
+              prepared = result;
+              await gate.promise;
+              return result;
+            }) };
+          },
+        },
+      }),
+    });
+    try {
+      const start = (accountId?: string) => facade.startLogin({
+        kind: 'api', route: { place: 'host' }, method: 'apiKey', accountId,
+        apiKey: accountId ? 'synthetic-next' : 'synthetic-first', extra: { authType: 'authToken', tag: 'group' },
+      });
+      const before = db.snapshot().accounts.length;
+      const add = start();
+      const staged = await waitFor(() => prepared);
+      expect(db.snapshot().accounts).toHaveLength(before);
+      expect(hasStagingMarker(staged.dir)).toBe(true);
+      expect(onChanged).not.toHaveBeenCalled();
+      gate.resolve();
+      const id = await waitFor(() => facade.getLogin(add.flowId)?.accountId);
+      expect(db.get({ family: 'claude', id })?.api).toMatchObject({ authType: 'authToken', tag: 'group' });
+      expect(hasStagingMarker(staged.dir)).toBe(false);
+      expect(onChanged).toHaveBeenCalledTimes(1);
+      const file = path.join(staged.dir, API_FILE);
+      const original = fs.readFileSync(file);
+      prepared = undefined;
+      gate = createManualDeferred();
+      const retry = start(id);
+      await waitFor(() => prepared);
+      expect(original.equals(fs.readFileSync(file))).toBe(true);
+      const fail = vi.spyOn(db, 'write').mockImplementationOnce(() => { throw new Error('写入失败'); });
+      gate.resolve();
+      await waitFor(() => facade.getLogin(retry.flowId)?.status === 'failed');
+      fail.mockRestore();
+      expect(original.equals(fs.readFileSync(file))).toBe(true);
+      expect(onChanged).toHaveBeenCalledTimes(1);
+      const success = start(id);
+      await waitFor(() => facade.getLogin(success.flowId)?.status === 'done');
+      expect(original.equals(fs.readFileSync(file))).toBe(false);
+      expect(onChanged).toHaveBeenCalledTimes(2);
+    } finally {
+      gate.resolve();
+      await facade.dispose();
+      manager.dispose();
+      db.close();
+    }
+  });
+
+  it('第二次迁移失败整批回滚，再提交以第一项属性为准', () => {
+    const db = createMemoryDb();
+    openDbs.push(db);
+    const root = createTempDir();
+    tempRoots.push(root);
+    const family = 'claude' as const;
+    const add = (id: string) => ({ op: 'add' as const, family,
+      account: { id, label: id, dir: path.join(root, id), createdAt: 1 } });
+    db.write([add('source01'), add('target01'),
+      { op: 'patch', key: { family, id: 'source01' }, patch: { maxRuns: 3 } },
+      { op: 'patch', key: { family, id: 'target01' }, patch: { maxRuns: 5 } }]);
+    const fresh = add('fresh001');
+    const commit = (second: string) => commitStagedAccount(db, fresh, [], {
+      ...fresh.account, place: 'vm', identityHash: null,
+      replaces: ['source01', second].map(id => ({ key: { family, id } })),
+    });
+    const before = db.snapshot();
+    expect(() => commit('missing1')).toThrow();
+    expect(db.snapshot()).toEqual(before);
+    commit('target01');
+    expect(db.get({ family, id: 'fresh001' })?.maxRuns).toBe(3);
+    for (const id of ['source01', 'target01']) expect(db.get({ family, id })?.movedTo).toBe('fresh001');
+  });
 });
 
 describe('AccountFacade 能力契约、必填依赖与委托语义（A2/A3/A11/B1/B5）', () => {

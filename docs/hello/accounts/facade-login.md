@@ -13,6 +13,9 @@ paths:
 
 ## 概要
 
+- 普通 API 的 `Accounts.beginApiLogin` 与旧 `saveApi` 共用 `prepareApi`。新增只写指定目录，重登把凭据换入推迟到同步提交并在写库失败时恢复原文件。旧入口在串行区内立即提交，门面提交成功后才调 `afterCommit`，刷新失败只附警告。
+- `loginStaging.commitStagedAccount` 将新行、附加变更与按顺序的迁移合为一次写入。第一项迁入原账号属性，其余只接管默认指向。
+
 - 登录方式逐项声明 `authCode`，Claude 可选、Agy 必填，其他方式无独立授权码框。设备码给用户查看，不是让用户填回。等待时以 `waiting.authCode` 为准。字段可限制位置、下发默认值、提示及折叠选项；是否允许重登看账号行 `reloginProblem`。安装进度只读 `install.percent`，没有实测值时为 `null`。
 
 - **共用与服务端类型**：对外类型与无环境依赖常量统一位于 `shared/src/manage.ts`（经 `shared/src/index.ts` 导出），包含 8 种 `AccountKind`、`ACCOUNT_KIND_FAMILY`、`ACCOUNT_KIND_ENGINE`、`ACCOUNT_KIND_CONTINUITY`、`AccountPlace`、`Route`、`AccountCapabilities`、`AccountActionPayloadMap`、`LoginFlowStatus/View/Summary/Event`、`LoginInProgressInfo`、`RouteChangeResult`（含 `duplicate` 分支）、`RouteChangeOptions` 等；`server/src/accounts/types.ts` 仅保留服务端适配器契约（含 `defaultAccountDir()`）与 `resolveSupportedPlaces`（唯一读取 7b `ROUTE_HOST_ONLY_ENGINES`），无转出、无两份定义。
