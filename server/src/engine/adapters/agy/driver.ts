@@ -350,8 +350,16 @@ export class AgySession extends Session {
       }
     }
     const nextModel = split(this.current).base;
-    if (nextModel !== this.model) this.lastWindow = null;
+    const modelChanged = nextModel !== this.model;
     this.model = nextModel;
+    if (modelChanged) {
+      this.lastWindow = null;
+      this.compactAt = undefined;
+      if (!force) {
+        const win = this.resolveWindow(null);
+        this.contextUpdate(this.contextValue?.usedTokens ?? null, win.tokens, win.source);
+      }
+    }
     this.effort = split(this.current).effort;
     if (level && !this.effort && this.model === base) {
       await this.call('set_config_option', { configId: 'thought_level', value: level });

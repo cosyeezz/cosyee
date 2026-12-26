@@ -225,12 +225,12 @@ export class AcpSession extends Session {
       if (changed) {
         this.lastWindow = null;
         this.compactAt = undefined;
-        if (this.usage) {
+        if (this.started || this.usage) {
           // 切换模型后不再残留旧模型的窗口、百分比与压缩线；新窗口未报前按新模型目录或推断给，无则未知。
           const win = this.type === 'kirocli'
             ? this.resolveWindow({ measured: this.windows?.get(this.model) })
             : this.resolveWindow({ catalog: this.modelWindow(), model: this.model });
-          this.contextUsage(this.usage.usedTokens, win.tokens, this.usage.estimated, undefined, win.source);
+          this.contextUsage(this.usage?.usedTokens ?? null, win.tokens, this.usage?.estimated ?? false, undefined, win.source);
         }
       }
     }

@@ -55,7 +55,7 @@ export abstract class Session implements DriverSession {
   private removed = false;
   private returned = false;
   private exitSent = false;
-  private started = false;
+  protected started = false;
   private reported?: WeakSet<object>;
   readonly emit: Emit;
   private idle?: () => void;

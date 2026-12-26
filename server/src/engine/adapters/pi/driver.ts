@@ -405,8 +405,16 @@ export class PiSession extends Session {
       ? state.model.provider + '/' + state.model.id : this.model;
     if (syncModel && actualModel !== selected) throw fault('MODEL_UNAVAILABLE', 'Pi 没有采用指定模型');
     if (actualModel) {
-      if (actualModel !== this.model) this.lastWindow = null;
+      const changed = actualModel !== this.model;
       this.model = actualModel;
+      if (changed) {
+        this.lastWindow = null;
+        if (this.started) {
+          const win = resolveContextWindow({ catalog: this.window(), model: this.model });
+          this.lastWindow = win.tokens !== null ? win : null;
+          this.contextUsage(this.usage?.usedTokens ?? null, win.tokens, this.usage?.estimated ?? false, undefined, win.source);
+        }
+      }
     }
     const actualLevel = typeof state.thinkingLevel === 'string' ? normalizePiLevel(state.thinkingLevel) : null;
     if (targetLevel !== null && actualLevel !== targetLevel) throw fault('UNSUPPORTED', 'Pi 没有采用指定思考档位');

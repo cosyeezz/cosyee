@@ -171,20 +171,23 @@ describe('ClaudeSession：实测窗口不被 result/assistant 的目录或推断
     expect(priv.lastWindow?.tokens).toBe(200_000);
     expect(priv.lastContext?.windowTokens).toBe(200_000);
 
-    // 3. 正常切到不同模型：清空 lastWindow 和 lastContext
+    // 3. 正常切到不同模型：清掉旧 200k 实测窗口，并按新模型目录（1M）发一次 context 事件
     failSetModel = false;
+    events.length = 0;
     const switched = await s.configure({ model: 'claude-sonnet-4-6' });
     expect(switched.model?.error).toBeUndefined();
     expect(switched.model?.actual).toBe('claude-sonnet-4-6');
-    expect(priv.lastWindow).toBeNull();
-    expect(priv.lastContext).toBeNull();
+    expect(priv.lastWindow).toEqual({ tokens: 1_000_000, source: 'catalog' });
+    expect(priv.lastContext?.windowTokens).toBe(1_000_000);
+    expect(priv.lastContext?.windowSource).toBe('catalog');
+    expect(events.some(e => e.kind === 'context' && (e.data as EngineContextUsage).windowTokens === 1_000_000)).toBe(true);
 
     // 4. 新一轮上报前收到 compact_boundary：不得把旧模型的 200k 写回
     events.length = 0;
     priv.system({ subtype: 'compact_boundary', compact_metadata: { post_tokens: 12_000 } });
     const ctxEv = events.find(e => e.kind === 'context')?.data as EngineContextUsage | undefined;
-    expect(ctxEv?.windowTokens).toBeNull();
-    expect(priv.lastWindow).toBeNull();
+    expect(ctxEv?.windowTokens).toBe(1_000_000);
+    expect(priv.lastWindow).toEqual({ tokens: 1_000_000, source: 'catalog' });
   });
 });
 
@@ -452,10 +455,10 @@ describe('AgySession / PiSession / AcpSession：低优先级不覆盖已有实�
       expect(priv.lastContext?.windowTokens).toBe(200_000);
       expect(priv.lastWindow?.tokens).toBe(200_000);
 
-      // 主动切换到不同模型，必须清空
+      // 主动切换到不同模型，必须清掉旧实测并按新模型目录/推断重发 context
       await s.configure({ model: 'claude-haiku-4-5' });
-      expect(priv.lastContext).toBeNull();
-      expect(priv.lastWindow).toBeNull();
+      expect(priv.lastWindow).toEqual({ tokens: 200_000, source: 'catalog' });
+      expect(priv.lastContext?.windowSource).toBe('catalog');
     }
 
     // 首次改模型时还没有收到过 CLI 报告（lastReportedModel === undefined）：请求的模型与原 spec.model 不同就清，相同不清
@@ -480,6 +483,7 @@ describe('AgySession / PiSession / AcpSession：低优先级不覆盖已有实�
     await sFirst.context();
     await sFirst.configure({ model: 'sonnet' });
     expect(pFirst.lastWindow?.tokens).toBe(200_000);
+    expect(pFirst.lastWindow?.source).toBe('measured');
 
     const sFirstDiff = new ClaudeSession(fakeCtx(), fakeSpec('sonnet'), () => {});
     const pFirstDiff = sFirstDiff as unknown as typeof pFirst;
@@ -493,8 +497,8 @@ describe('AgySession / PiSession / AcpSession：低优先级不覆盖已有实�
     };
     await sFirstDiff.context();
     await sFirstDiff.configure({ model: 'opus' });
-    expect(pFirstDiff.lastWindow).toBeNull();
-    expect(pFirstDiff.lastContext).toBeNull();
+    expect(pFirstDiff.lastWindow?.source).toBe('inferred');
+    expect(pFirstDiff.lastContext?.windowSource).toBe('inferred');
   });
 
   it('项3：ACP 切换模型后不再读到旧窗口、百分比与 compactAt；CodeBuddy 续接重设同一模型不清', async () => {
@@ -610,75 +614,5 @@ describe('AgySession / PiSession / AcpSession：低优先级不覆盖已有实�
       const { rm } = await import('node:fs/promises');
       await rm(dir, { recursive: true, force: true });
     }
-  });
-
-  it('项3（运行层 lastContext 与 resetContext）：模型切换后不再沿用旧 windowTokens 与 compactAt', async () => {
-    const { configure } = await import('../runtime/operations.js');
-    const published: Array<{ kind: string; data: unknown }> = [];
-    let savedLastContext: EngineContextUsage | undefined = {
-      usedTokens: 50_000,
-      windowTokens: 200_000,
-      percent: 25,
-      estimated: true,
-      compactAt: 150_000,
-      asOf: 1000,
-    };
-    const fakeSession = {
-      record: {
-        revision: 1,
-        model: 'old-model',
-        account: { accountId: 'acc-1', type: 'dsh' },
-        cwd: os.tmpdir(),
-        lastContext: savedLastContext as EngineContextUsage | undefined,
-      },
-      current: { context: savedLastContext as EngineContextUsage | undefined, turn: undefined },
-      live: {
-        configure: async () => ({ model: { effective: 'now', actual: 'new-model' } }),
-      },
-      busy: false,
-      restart: false,
-      engine: {
-        has: () => false,
-        models: async () => [{ id: 'old-model', efforts: [] }, { id: 'new-model', efforts: [] }],
-      },
-      registry: {
-        placement: {
-          driver: async () => ({
-            account: { accountId: 'acc-1' },
-            driver: { models: async () => [{ id: 'old-model', efforts: [] }, { id: 'new-model', efforts: [] }] },
-          }),
-        },
-      },
-      stream: {
-        publish: (kind: string, data: unknown) => {
-          published.push({ kind, data });
-          if (kind === 'context') fakeSession.current.context = data as EngineContextUsage;
-        },
-      },
-      saveConfiguration: (_r: unknown, fn: (saved: { revision: number; model?: string }) => void) => {
-        fn(fakeSession.record);
-      },
-      changed: () => {},
-      // 复用真实 Session.prototype.syncModelContext / resetContext
-      saveContext() {
-        savedLastContext = fakeSession.current.context;
-        fakeSession.record.lastContext = savedLastContext;
-      },
-    };
-    const { Session } = await import('../runtime/session.js');
-    (fakeSession as Record<string, unknown>).syncModelContext = Session.prototype.syncModelContext;
-    (fakeSession as Record<string, unknown>).resetContext = Session.prototype.resetContext;
-
-    await configure(fakeSession as never, { model: 'new-model' });
-    expect(fakeSession.current.context?.windowTokens).toBeNull();
-    expect(fakeSession.current.context?.percent).toBeNull();
-    expect(fakeSession.current.context?.compactAt).toBeUndefined();
-    expect(fakeSession.record.lastContext?.windowTokens).toBeNull();
-    expect(fakeSession.record.lastContext?.compactAt).toBeUndefined();
-
-    // 随后 resetContext() 也不得复活旧 windowTokens 或旧 compactAt
-    (fakeSession as unknown as { resetContext(n?: number | null): void }).resetContext(10_000);
-    expect(fakeSession.current.context?.windowTokens).toBeNull();
-    expect(fakeSession.current.context?.compactAt).toBeUndefined();
   });
 });

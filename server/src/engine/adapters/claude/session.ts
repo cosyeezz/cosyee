@@ -312,6 +312,21 @@ export class ClaudeSession implements DriverSession {
     void this.cli.request('interrupt', {}, 5000).catch(() => {});
   }
 
+  /** 确认实际模型变化时清旧窗口，并按新模型目录/推断（无则未知）发一次 context 事件，不带旧 percent/compactAt */
+  private emitModelChangedContext(model?: string) {
+    const prev = this.lastContext;
+    this.lastWindow = null;
+    const catalog = this.models.find(m => m.id === model)?.contextWindow;
+    const win = resolveContextWindow({ catalog, model });
+    this.lastWindow = win.tokens !== null ? win : null;
+    this.lastContext = contextFrom(
+      { totalTokens: prev?.usedTokens ?? null, maxTokens: win.tokens },
+      prev?.estimated ?? true,
+      win.source,
+    );
+    this.emit({ kind: 'context', data: this.lastContext });
+  }
+
   private async refreshSettings(clearOnModelChange = true) {
     const cli = this.cli, read = ++this.settingsRead;
     const response = await cli.request('get_settings').catch(() => null);
@@ -324,10 +339,10 @@ export class ClaudeSession implements DriverSession {
       return;
     }
     if (typeof a.model === 'string') {
-      // 首次收到只记录、不清；之后拿本次 CLI 报告与上次报告比，不同才清（避免别名 vs 全名误清）。
+      // 首次收到只记录、不清；之后拿本次 CLI 报告与上次报告比，不同才清并发新模型 context（避免别名 vs 全名误清）。
       if (clearOnModelChange && this.lastReportedModel !== undefined && a.model !== this.lastReportedModel) {
-        this.lastWindow = null;
-        this.lastContext = null;
+        this.spec.model = a.model;
+        this.emitModelChangedContext(a.model);
       }
       this.lastReportedModel = a.model;
     }
@@ -404,9 +419,8 @@ export class ClaudeSession implements DriverSession {
           ? actual.model !== prevReported
           : patch.model !== prevModel;
         if (changed) {
-          this.lastWindow = null;
-          this.lastContext = null;
           if (actual?.model === undefined) this.lastReportedModel = undefined;
+          this.emitModelChangedContext(nextModel);
         }
       }
       if ('effortLevel' in flags && !fields.effort) {

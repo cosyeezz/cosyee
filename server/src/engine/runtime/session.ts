@@ -369,12 +369,8 @@ export class Session implements EngineSession {
     this.contextResetAt = asOf;
   }
 
-  /** 模型切换后同步上下文窗口：驱动已发新事件则落盘，未发则清掉旧模型的窗口、百分比与压缩线 */
-  syncModelContext(before: EngineContextUsage | null | undefined) {
-    if (this.current.context !== before) {
-      if (!this.current.turn) this.saveContext();
-      return;
-    }
+  /** 冷会话（无运行中驱动）改模型后清掉旧模型的窗口、百分比与压缩线并落盘 */
+  clearModelContext() {
     const old = this.current.context ?? this.record.lastContext;
     if (!old || (old.windowTokens === null && old.percent === null && old.compactAt === undefined)) return;
     const asOf = Date.now();
@@ -1314,12 +1310,17 @@ export class Session implements EngineSession {
           return;
         }
         break;
-      case 'context':
+      case 'context': {
         this.contextResetAt = undefined;
+        const prevSaved = this.record.lastContext;
         this.stream.publish('context', event.data, ts);
-        // 回合内等结束时一起保存；空闲时报来的空值不代表用量变了。
-        if (!this.current.turn && event.data.usedTokens !== null) this.saveContext();
+        // 回合内等结束时一起保存；空闲时报来的空值若未改变窗口/压缩线，不覆盖已保存用量。
+        const windowChanged = !!prevSaved && (
+          event.data.windowTokens !== prevSaved.windowTokens || event.data.compactAt !== prevSaved.compactAt
+        );
+        if (!this.current.turn && (event.data.usedTokens !== null || windowChanged)) this.saveContext();
         return;
+      }
       case 'steer.consumed': {
         const pending = this.steering.get(event.data.messageId);
         if (pending && this.current.turn?.turnId === pending.turnId && this.current.queue.includes(pending.item)) {

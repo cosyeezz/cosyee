@@ -364,9 +364,15 @@ export class CodexSession extends Session {
     }
     this.checkIdle();
     this.reset(t);
-    if (model !== this.model) this.lastWindow = null;
+    const modelChanged = model !== this.model;
     this.model = model;
     this.effort = effort;
+    if (modelChanged) {
+      this.lastWindow = null;
+      this.compactAt = undefined;
+      const win = this.resolveWindow(null);
+      this.contextUpdate(this.contextValue?.usedTokens ?? null, win.tokens, win.source);
+    }
     this.emit({ kind: 'settings', data: { model, effort } });
     try {
       if (hidden.length && normal.length) {

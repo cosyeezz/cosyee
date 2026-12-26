@@ -192,10 +192,10 @@ describe('七引擎上下文窗口与压缩触发真实链路对照（项5：真
     expect(h1.rawContexts.at(-1)).toMatchObject({ windowTokens: 200_000, windowSource: 'measured', percent: 90 });
     expect(h1.getCompactCalls()).toBe(1);
 
-    // 4. 换模型后：旧窗口清零
+    // 4. 换模型后：清旧实测，按新模型目录（500k）发一次 context（保留已知用量 180k）
     await s1.configure({ model: 'new-model-500k' });
-    expect(p1.lastWindow).toBeNull();
-    expect(p1.lastContext).toBeNull();
+    expect(p1.lastWindow).toEqual({ tokens: 500_000, source: 'catalog' });
+    expect(p1.lastContext).toMatchObject({ usedTokens: 180_000, windowTokens: 500_000, windowSource: 'catalog' });
 
     // 3. 只有目录 400k（基线 12f2d5aa6：window=400000, 触发线=360000；359999 不触发，360000 触发）
     const hCat = await mountThroughMainEngine('claude', MODEL);
@@ -250,7 +250,7 @@ describe('七引擎上下文窗口与压缩触发真实链路对照（项5：真
     (p1 as unknown as { history: { turn(id: string): void } }).history = { turn: () => {} };
     (p1 as unknown as { reminders(): Promise<string[]> }).reminders = async () => [];
     await s1.prompt({ turnId: 't2', messages: [{ messageId: 'm2', source: 'user', content: [{ type: 'text', text: 'hi' }] }] });
-    expect(p1.lastWindow).toBeNull();
+    expect(p1.lastWindow).toEqual({ tokens: 500_000, source: 'catalog' });
 
     // 3. 只有目录 400k（基线：window=null 不触发；现在展示 400k catalog，但 mainEngine 不触发 onContext 与自动压缩）
     const hCat = await mountThroughMainEngine('codex', CODEX_MODEL);
@@ -361,7 +361,7 @@ describe('七引擎上下文窗口与压缩触发真实链路对照（项5：真
       sync(force?: boolean): Promise<void>;
     }).rpc = { call: async () => ({}) };
     await (p1 as unknown as { sync(force?: boolean): Promise<void> }).sync();
-    expect(p1.lastWindow).toBeNull();
+    expect(p1.lastWindow).toEqual({ tokens: 1_000_000, source: 'inferred' });
 
     // 3. Agy 无实测且无目录，按模型名推断 1_000_000（gemini-4-hydrogen 基线：window=1000000, 触发线=900000）
     const hInf = await mountThroughMainEngine('agy', 'gemini-4-hydrogen');
