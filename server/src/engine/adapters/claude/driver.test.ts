@@ -657,7 +657,7 @@ it('多条输入含 Skill 点名时仅用户原文展开，保留脚本目录', 
 });
 
 it('仅临时无人值守的一次性调用接受菜单外别名并隔离记忆和思考设置', async () => {
-  Object.assign(spec, { kind: 'oneshot', ephemeral: true, unattended: true, model: 'custom-alias' });
+  spec = testDriverStart('claude', { ...spec, spec: undefined, kind: 'oneshot', ephemeral: true, unattended: true, model: 'custom-alias' });
   const session = await start();
   const args = cli.processes[0].args;
   expect(args).toContain('--no-session-persistence');
@@ -666,7 +666,7 @@ it('仅临时无人值守的一次性调用接受菜单外别名并隔离记忆�
   expect(JSON.parse(args[args.indexOf('--settings') + 1]!)).toMatchObject({ alwaysThinkingEnabled: false,
     env: { CLAUDE_CODE_DISABLE_CLAUDE_MDS: '1', CLAUDE_CODE_DISABLE_AUTO_MEMORY: '1', MAX_THINKING_TOKENS: '0' } });
   await session.close();
-  Object.assign(spec, { kind: 'automation', ephemeral: false });
+  spec = testDriverStart('claude', { ...spec, spec: undefined, kind: 'automation', ephemeral: false, unattended: true, model: 'custom-alias' });
   await expect(start()).rejects.toMatchObject({ code: 'MODEL_UNAVAILABLE' });
   const next = cli.processes[1].args;
   expect(JSON.parse(next[next.indexOf('--settings') + 1]!)).not.toHaveProperty('alwaysThinkingEnabled');

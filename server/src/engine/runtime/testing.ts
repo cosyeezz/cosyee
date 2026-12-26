@@ -6,7 +6,7 @@ import type {
 import type {
   CosyeeToolSpec, EngineAdapter, ResolvedSkill, ResourceRequest, ResourceResolver,
 } from '../contract.js';
-import { buildSessionSpec } from '../spec.js';
+import { buildSessionSpec, registerTestEngineProfile } from '../spec.js';
 import { allowed, blockEditForReadOnly, mergePolicy } from './common.js';
 import { RuntimeRegistry, type RegistryOptions } from './index.js';
 
@@ -95,6 +95,7 @@ export function createTestResources(o: HostTestOptions = {}): ResourceResolver {
 
 /** 只用直连定位。测试可临时阻断某账号或所有账号，不访问真实拓扑。 */
 export function createHostTestRegistry(adapters: readonly EngineAdapter[], o: HostTestOptions = {}) {
+  for (const a of adapters) registerTestEngineProfile(a.type);
   let state: EgressInfo['state'] = 'ok';
   const listeners = new Set<(accounts: AccountRef[]) => void>();
   const registry = new RuntimeRegistry({

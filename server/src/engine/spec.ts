@@ -360,15 +360,26 @@ const UNKNOWN_MODE_PROFILE: EngineModeProfile = {
   accounting: 'skip',
 };
 
+const testEngineProfiles = new Map<string, EngineProfileTable>();
+
+/** 仅供测试夹具为假引擎（如 scripted）登记基础映射表；生产代码禁止调用。 */
+export function registerTestEngineProfile(engine: string): void {
+  if (!Object.hasOwn(ENGINE_SPEC_PROFILES, engine)) {
+    testEngineProfiles.set(engine, BASE_MODE_PROFILES);
+  }
+}
+
 /**
  * 唯一的「会话模式 → SessionSpec」纯映射函数。
  * 宿主入口、重启恢复与兼容兜底均通过此函数构造属性，不在运行层和适配器散落 kind 判断。
  */
 export function buildSessionSpec(input: SessionSpecInput): SessionSpec {
-  if (!Object.hasOwn(ENGINE_SPEC_PROFILES, input.engine)) {
+  const table = Object.hasOwn(ENGINE_SPEC_PROFILES, input.engine)
+    ? ENGINE_SPEC_PROFILES[input.engine]
+    : testEngineProfiles.get(input.engine);
+  if (!table) {
     throw fault('UNSUPPORTED', `未知引擎类型: ${input.engine}`);
   }
-  const table = ENGINE_SPEC_PROFILES[input.engine];
   const profile = table[input.mode] ?? UNKNOWN_MODE_PROFILE;
   const interactive = input.unattended === undefined ? profile.interactive : !input.unattended;
   const persistence: SessionSpec['persistence'] = input.ephemeral === true
