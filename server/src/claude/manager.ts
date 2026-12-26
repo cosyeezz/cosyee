@@ -5036,8 +5036,9 @@ export class Manager {
       if (old.tokens == null) rows.delete(old.name);
       else rows.set(old.name, { ...old, onDisk:false, removable:false });
     }
+    const overlap = scope.overlapHidden();
     for (const item of disk) {
-      if (this.managedHiddenReason(item.name, id, cwd)) continue;
+      if (this.managedHiddenReason(item.name, id, cwd, overlap)) continue;
       const previous = prior.get(item.name);
       const desc = item.description;
       rows.set(item.name, {
@@ -5071,15 +5072,16 @@ export class Manager {
     name: string,
     sessionId?: string | null,
     cwd?: string | null,
+    overlap?: ReadonlySet<string>,
   ): string | null {
     if (isCosyeeSkill(name)) return null;
     if (isUnusableSkill(name, !name.includes(':') && this.hasDiskSkill(name, sessionId, cwd))) {
       return `skill「${name}」在当前应用不可用，不能操作`;
     }
     const scope = sessionId ? this.capabilities?.get(sessionId) : undefined;
-    const hidden = scope && (!cwd || !path.relative(scope.binding.project, cwd))
+    const hidden = overlap ?? (scope && (!cwd || !path.relative(scope.binding.project, cwd))
       ? scope.overlapHidden()
-      : activeOverlapBases({ userOverrides: this.skills?.get() ?? {} });
+      : activeOverlapBases({ userOverrides: this.skills?.get() ?? {} }));
     if (hidden.has(skillBase(name))) {
       return `skill「${name}」已由内置 skill 整合接管，不能直接操作`;
     }
