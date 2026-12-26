@@ -1977,7 +1977,7 @@ export class Accounts {
         const current = readApiConfig(a.dir);
         if (!latest || latest.generation !== a.generation || JSON.stringify(latest.api) !== JSON.stringify(a.api)
           || !current || current.apiKey !== old.apiKey || current.baseUrl !== old.baseUrl || current.kiro || current.codebuddy
-          || this.deps.running(a.id) || this.testing.has(a.id) || accountUseCount(this.db, key, 'operation') > 0) {
+          || this.deps.running(a.id) || (ctx && this.deps.processes?.(a.id)) || this.testing.has(a.id) || accountUseCount(this.db, key, 'operation') > 0) {
           throw new HttpError(409, '账号状态已变化');
         }
         assertAccountAvailable(this.db, key);

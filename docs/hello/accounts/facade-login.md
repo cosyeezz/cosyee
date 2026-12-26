@@ -13,7 +13,7 @@ paths:
 
 ## 概要
 
-- 普通 API 的 `Accounts.beginApiLogin` 与旧 `saveApi` 共用 `prepareApi`。新增只写指定目录，重登把凭据换入推迟到同步提交并在写库失败时恢复原文件。旧入口在串行区内立即提交，门面提交成功后才调 `afterCommit`，刷新失败只附警告。
+- 普通 API 的 `Accounts.beginApiLogin` 与旧 `saveApi` 共用 `prepareApi`。新增只写指定目录，重登在同步提交前复核执行中任务及重新启动的空闲进程，只有仍空闲且进程已停才换入凭据，写库失败时恢复原文件。旧入口在串行区内立即提交，门面提交成功后才调 `afterCommit`，刷新失败只附警告。
 - `loginStaging.commitStagedAccount` 将新行、附加变更与按顺序的迁移合为一次写入。第一项迁入原账号属性，其余只接管默认指向。
 
 - 登录方式逐项声明 `authCode`，Claude 可选、Agy 必填，其他方式无独立授权码框。设备码给用户查看，不是让用户填回。等待时以 `waiting.authCode` 为准。字段可限制位置、下发默认值、提示及折叠选项；是否允许重登看账号行 `reloginProblem`。安装进度只读 `install.percent`，没有实测值时为 `null`。

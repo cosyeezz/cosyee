@@ -493,7 +493,8 @@ describe('真实管理器延迟提交', () => {
     const db = createMemoryDb();
     const store = Object.create(StateStore.prototype, { accountDb: { value: db } }) as StateStore;
     const onChanged = vi.fn();
-    const manager = new Accounts({ store, isolated: true, running: () => 0, stop: async () => {}, onChanged });
+    let processes = 0;
+    const manager = new Accounts({ store, isolated: true, running: () => 0, processes: () => processes, stop: async () => {}, onChanged });
     let prepared: AdapterLoginOutcome | undefined;
     let gate = createManualDeferred();
     const facade = createAccountFacade({
@@ -541,6 +542,16 @@ describe('真实管理器延迟提交', () => {
       fail.mockRestore();
       expect(original.equals(fs.readFileSync(file))).toBe(true);
       expect(onChanged).toHaveBeenCalledTimes(1);
+      prepared = undefined;
+      gate = createManualDeferred();
+      const restarted = start(id);
+      await waitFor(() => prepared);
+      processes = 1;
+      gate.resolve();
+      await waitFor(() => facade.getLogin(restarted.flowId)?.status === 'failed');
+      expect(original.equals(fs.readFileSync(file))).toBe(true);
+      expect(onChanged).toHaveBeenCalledTimes(1);
+      processes = 0;
       const success = start(id);
       await waitFor(() => facade.getLogin(success.flowId)?.status === 'done');
       expect(original.equals(fs.readFileSync(file))).toBe(false);
