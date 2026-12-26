@@ -44,7 +44,7 @@ it.each([
   expect(DELEGATE_UI[kind]).toEqual({ title: kindTitle(kind) });
   const extras = {
     kiro: { hostOnlyDelegate: true, cliDelegate: 'kirocli', showHostCredential: true, showLoginBalance: true },
-    codex: { remote: ['deviceAuth', 'chatgpt'], note: 'deviceAuth' },
+    codex: { remote: ['deviceAuth', 'chatgpt'] },
     dsh: { remote: ['apiKey', 'account'] },
     pi: { providers: PI_PROVIDERS },
     claude: {}, api: {}, agy: {}, codebuddy: {},
@@ -52,7 +52,7 @@ it.each([
   expect({
     hostOnlyDelegate: ui.hostOnlyDelegate, cliDelegate: ui.cliDelegate,
     showHostCredential: ui.showHostCredential, showLoginBalance: ui.showLoginBalance,
-    providers: ui.reloginProviders, note: ui.methodNote?.method,
+    providers: ui.reloginProviders,
     remote: ui.remoteLogin && [ui.remoteLogin.preferred, ui.remoteLogin.warnOn],
   }).toEqual(extras[kind]);
 });

@@ -27,7 +27,7 @@ import {
   type TopologyNode,
   type TopologySubscription,
 } from '@cosyee/shared';
-import { LoginInProgressError, type ManageClient } from '../../ui/manage/client';
+import { accountDisplayName, LoginInProgressError, type ManageClient } from '../../ui/manage/client';
 import { effectiveRoute, kindTitle } from '../../ui/manage/logic';
 import type { AccountDisplayMeta, ManageEnvironment } from '../../ui/manage/types';
 
@@ -848,7 +848,7 @@ export function createMockManageClient(
         disabled: row.disabled, loggedIn: row.login.status === 'loggedIn', isDefault: row.active,
         delegateDefaults: row.delegateDefault ? [kind] : [], displayGroup: row.displayGroupId,
         maxRuns: row.maxRuns, shown: row.showInQuota, movedTo: null, capabilities: getCapFor(kind), reloginProblem: null });
-      metaMap[`${row.family}:${row.id}`] = { row, title: row.label || row.id, plan: row.plan };
+      metaMap[`${row.family}:${row.id}`] = { row, ...accountDisplayName(row), plan: row.plan };
     }
   }
   const nowTs = Date.now();
@@ -1530,8 +1530,17 @@ export function createMockManageClient(
       emitState();
     },
 
-    async setLabel(_kind: AccountKind, accountId: string, label: string): Promise<void> {
-      accounts = accounts.map((a) => (a.id === accountId ? { ...a, label } : a));
+    async setLabel(kind: AccountKind, accountId: string, label: string): Promise<void> {
+      accounts = accounts.map(a => a.kind === kind && a.id === accountId ? { ...a, label } : a);
+      const key = `${ACCOUNT_KIND_FAMILY[kind]}:${accountId}`;
+      const meta = metaMap[key] ?? metaMap[accountId];
+      if (meta?.row) {
+        const row = { ...meta.row, label };
+        metaMap[key] = { ...meta, row, ...accountDisplayName(row) };
+      } else if (meta?.title) {
+        // 无快照的演示场景用固定标题模拟登录身份。
+        metaMap[accountId] = { ...meta, ...accountDisplayName({ id: accountId, name: meta.title, label }) };
+      }
       emitState();
     },
 

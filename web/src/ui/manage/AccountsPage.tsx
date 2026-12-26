@@ -30,6 +30,7 @@ import {
   isFlowActive,
   KINDS,
   kindTitle,
+  nextChoiceIndex,
   moveLocalDefaultBlockReason,
   nodeOf,
   routeLabel,
@@ -251,6 +252,16 @@ export function AccountsPage({
   const list = accounts.filter((a) => a.kind === kind && !a.movedTo);
   const kindCap = capabilitiesMap[kind];
   const ui = KIND_UI[kind];
+  const navRef = useRef<HTMLElement>(null);
+  useEffect(() => {
+    const nav = navRef.current;
+    if (!nav || typeof ResizeObserver === 'undefined') return;
+    const observer = new ResizeObserver(() => {
+      nav.setAttribute('aria-orientation', getComputedStyle(nav).flexDirection === 'row' ? 'horizontal' : 'vertical');
+    });
+    observer.observe(nav);
+    return () => observer.disconnect();
+  }, []);
   useEffect(() => {
     if (editing && (editing.kind !== kind || !list.some(a => a.id === editing.id))) setEditing(undefined);
     if (removingId && !list.some(a => a.id === removingId)) {
@@ -565,10 +576,18 @@ export function AccountsPage({
     );
   };
 
+  function selectKind(button: HTMLButtonElement, next: AccountKind) {
+    if (removingId || button.closest('.cz-am-body')?.querySelector('.cz-am-more[aria-expanded="true"]')) return;
+    if (next !== kind) onMap(null);
+    onKind(next);
+    button.focus({ preventScroll: true });
+    button.scrollIntoView?.({ block: 'nearest', inline: 'nearest' });
+  }
+
   return (
     <div className="cz-am-body">
-      <nav className="cz-am-nav" role="tablist" aria-label="账号类型" aria-orientation="vertical">
-        {KINDS.map((k) => {
+      <nav ref={navRef} className="cz-am-nav" role="tablist" aria-label="账号类型" aria-orientation="vertical">
+        {KINDS.map((k, index) => {
           const own = accounts.filter((a) => a.kind === k.kind && !a.movedTo);
           const bad = own.filter((a) => !a.loggedIn || a.routeProblem || getMeta?.(a)?.problemText).length;
           return (
@@ -580,10 +599,14 @@ export function AccountsPage({
               aria-selected={k.kind === kind}
               aria-controls="cz-mg-accounts"
               disabled={!!removingId}
-              onClick={e => {
-                if (e.currentTarget.closest('.cz-am-body')?.querySelector('.cz-am-more[aria-expanded="true"]')) return;
-                if (k.kind !== kind) onMap(null);
-                onKind(k.kind);
+              tabIndex={k.kind === kind ? 0 : -1}
+              onClick={e => selectKind(e.currentTarget, k.kind)}
+              onKeyDown={e => {
+                const next = nextChoiceIndex(e.key, index, KINDS.length);
+                if (next === undefined) return;
+                e.preventDefault();
+                const button = e.currentTarget.parentElement?.querySelectorAll('button')[next];
+                if (button) selectKind(button, KINDS[next]!.kind);
               }}
             >
               <BrandIcon kind={k.kind} size={14} />

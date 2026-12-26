@@ -4,7 +4,7 @@ import {
 } from '@cosyee/shared';
 import { accountStore, mergeAccountReceipt, refreshAccount } from './accounts';
 import { api, socket } from './api';
-import { LoginInProgressError, type ManageClient } from '../ui/manage/client';
+import { accountDisplayName, LoginInProgressError, type ManageClient } from '../ui/manage/client';
 import { requiresReview, TopologyModel } from '../ui/evolve/topology/topology';
 
 const encode = encodeURIComponent;
@@ -127,8 +127,7 @@ export function createManageClient(): ManageClient {
       }
       const row = index.get(`${familyOfKind(kind)}:${id}`);
       if (!row) return;
-      const title = ('name' in row && row.name) || ('nickname' in row && row.nickname) || ('email' in row && row.email) || row.label || id;
-      return { row, title, plan: row.plan, note: row.label !== title ? row.label : undefined,
+      return { row, ...accountDisplayName(row), plan: row.plan,
         quotaWindows: row.unifiedQuota.windows.flatMap(w => w.usedPercent == null || w.unavailableReason ? [] : [
           { key: w.key, label: w.label, usedPercent: w.usedPercent, reported: w.severity, rejected: w.rejected, resetsAt: w.resetsAt },
         ]) };

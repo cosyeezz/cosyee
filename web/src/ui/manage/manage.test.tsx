@@ -787,6 +787,27 @@ describe('统一管理的旧行为', () => {
     await act(async () => { el.dispatchEvent(new KeyboardEvent('keydown', { key, isComposing, bubbles: true })); });
   };
 
+  it.each([true, false])('快照预览改名同步标题、备注和再次编辑的行值，有邮箱：%s', async hasEmail => {
+    const row = { family: 'codex', id: 'one', label: '旧备注', email: hasEmail ? '登录身份' : null, login: { status: 'loggedIn' } };
+    const client = createMockManageClient('default', { snapshot: { rows: [row] } as never });
+    await client.setLabel('codex', row.id, '新备注');
+    expect(client.getAccountDisplayMeta!('codex', row.id)).toMatchObject({
+      row: { label: '新备注' }, title: row.email ?? '新备注', note: hasEmail ? '新备注' : undefined,
+    });
+    expect(row.label).toBe('旧备注');
+  });
+
+  it('预览改名后保留账号标题并立即更新备注', async () => {
+    await mountDialog();
+    const row = () => document.querySelector('[data-row="acc-claude-vm"]')!;
+    const title = row().querySelector('.cz-am-name')!.textContent;
+    await menu('改名', 'acc-claude-vm');
+    await setInputValue(input('修改备注名'), '更新后的备注');
+    await key(input('修改备注名'), 'Enter');
+    expect(row().querySelector('.cz-am-name')!.textContent === title).toBe(true);
+    expect(row().querySelector('.cz-am-sub')?.textContent?.includes('更新后的备注')).toBe(true);
+  });
+
   it('菜单改名全选，组合输入不提交，Esc 只退出编辑并还焦', async () => {
     const client = await mountDialog();
     const save = vi.spyOn(client, 'setLabel');
@@ -878,6 +899,46 @@ describe('统一管理的旧行为', () => {
   const tab = (name: string) => queryAll('[aria-label="账号类型"] [role="tab"]').find(el => el.textContent?.startsWith(name)) as HTMLButtonElement;
   const rowMenu = async (id: string) => openMenu(document.querySelector(`[data-row="${id}"] button[title="更多操作"]`)!.getAttribute('aria-label')!);
   const item = (label: string) => queryAll('[role="menuitem"]').find(el => el.textContent?.startsWith(label));
+
+  it('账号类型单一 Tab 停靠点，方向键循环、首尾跳转并同步焦点与面板', async () => {
+    await mountDialog();
+    const tabs = Array.from(document.querySelectorAll<HTMLButtonElement>('.cz-am-nav [role="tab"]'));
+    const stop = () => tabs.filter(t => t.tabIndex === 0).map(t => tabs.indexOf(t));
+    expect(stop()).toEqual([0]);
+    tabs[0]!.focus();
+    for (const [arrow, index] of [['ArrowUp', 7], ['ArrowRight', 0], ['ArrowDown', 1], ['End', 7], ['Home', 0], ['ArrowLeft', 7]] as const) {
+      await key(document.activeElement!, arrow);
+      expect(stop()).toEqual([index]);
+      expect(document.activeElement === tabs[index]).toBe(true);
+      expect(tabs[index]!.getAttribute('aria-selected')).toBe('true');
+      expect(document.querySelector('#cz-mg-accounts')?.getAttribute('aria-label')).toBe(tabs[index]!.querySelector('.cz-am-nav__name')?.textContent);
+    }
+  });
+
+  it('行菜单打开时方向键不能切换账号类型', async () => {
+    await mountDialog();
+    await rowMenu('default');
+    await key(tab('Claude'), 'End');
+    expect(tab('Claude').getAttribute('aria-selected')).toBe('true');
+  });
+
+  it('管理弹窗 Tab 和 Shift+Tab 仅在可停靠的控件之间循环', async () => {
+    await mountDialog();
+    const panel = document.querySelector('.cz-mg')!;
+    const stops = Array.from(panel.querySelectorAll<HTMLElement>('button, a[href], input, select, textarea, [tabindex]'))
+      .filter(el => el.tabIndex >= 0 && !el.matches(':disabled'));
+    const rects = vi.spyOn(HTMLElement.prototype, 'getClientRects').mockReturnValue([{}] as unknown as DOMRectList);
+    try {
+      const first = stops[0]!;
+      const last = stops.at(-1)!;
+      last.focus();
+      await key(last, 'Tab');
+      // 顶部 Radix 分段控件会把入口焦点交给当前选项。
+      expect(first.contains(document.activeElement)).toBe(true);
+      await act(async () => { document.activeElement!.dispatchEvent(new KeyboardEvent('keydown', { key: 'Tab', shiftKey: true, bubbles: true })); });
+      expect(document.activeElement === last).toBe(true);
+    } finally { rects.mockRestore(); }
+  });
 
   it.each([{}, { running: 0, boundSessions: 0, isDefault: true, nextDefault: ' ', delegateDefault: [] },
     { running: 0, boundSessions: 0, isDefault: false, delegateDefault: ['unknown'] }])('占用字段不完整时结束检查，说明原因且禁止确认 %j', async usage => {
@@ -981,6 +1042,8 @@ describe('统一管理的旧行为', () => {
     await mountWithClient(client);
     await menu('移除', id);
     expect(tab('Codex').disabled).toBe(true);
+    await key(tab('Claude'), 'End');
+    expect(tab('Claude').getAttribute('aria-selected')).toBe('true');
     const accounts = await client.listAccounts();
     client.listAccounts = async () => accounts.filter(a => a.id !== id);
     await act(async () => update());
@@ -1345,7 +1408,9 @@ describe('统一管理的旧行为', () => {
     await clickButton('ChatGPT 浏览器登录');
     expect(bodyText().includes('远程访问时浏览器回调')).toBe(remote);
     await clickButton('设备码登录');
-    expect(bodyText()).toContain('安全设置');
+    const hints = queryAll('.cz-mg-login p').filter(p => p.textContent?.includes('设备码登录'));
+    expect(hints).toHaveLength(1);
+    expect(hints[0]?.textContent).toBe('若未开启设备码登录，请在 ChatGPT 设置 → 安全 中开启。');
     await clickButton('开始登录');
     expect(start.mock.calls[0]?.[0].method).toBe('deviceAuth');
     expect(bodyText().includes('DEMO-')).toBe(true);

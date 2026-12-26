@@ -24,6 +24,7 @@ import { RouteMenu } from './RouteMenu';
 import {
   isFlowActive,
   kindTitle,
+  nextChoiceIndex,
   methodsForPlace,
   parseProgressRatio,
   placeLabel,
@@ -315,7 +316,7 @@ function DraftLoginDialog({
   onStart: (draftId: number, input: StartLoginInput, secrets: readonly string[]) => Promise<void>;
   onClose: () => void;
 }) {
-  const { reloginProviders, remoteLogin, methodNote } = KIND_UI[draft.kind];
+  const { reloginProviders, remoteLogin } = KIND_UI[draft.kind];
   const missingProvider = !!reloginProviders && !!draft.accountId && !draft.pi;
   const methods = useMemo(
     () => missingProvider ? [] : methodsForPlace(capabilities, draft.route.place).filter(m => !draft.pi || m.id === draft.pi.method),
@@ -521,10 +522,10 @@ function DraftLoginDialog({
                       disabled={busy}
                       tabIndex={selected ? 0 : -1}
                       onKeyDown={e => {
-                        const step = ['ArrowRight', 'ArrowDown'].includes(e.key) ? 1 : ['ArrowLeft', 'ArrowUp'].includes(e.key) ? -1 : 0;
-                        if (!step) return;
+                        if (!e.key.startsWith('Arrow')) return;
+                        const next = nextChoiceIndex(e.key, methods.indexOf(m), methods.length);
+                        if (next === undefined) return;
                         e.preventDefault();
-                        const next = (methods.indexOf(m) + step + methods.length) % methods.length;
                         switchMethod(methods[next]!.id);
                         e.currentTarget.parentElement?.querySelectorAll('button')[next]?.focus();
                       }}
@@ -539,7 +540,6 @@ function DraftLoginDialog({
           )}
           {draft.pi && <p>登录方式：{currentMethod.label}（重新登录时不可更改）</p>}
           {remote && currentMethod.id === remote.warnOn && <p>{remote.warning}</p>}
-          {methodNote && currentMethod.id === methodNote.method && <p>{methodNote.text}</p>}
           {local && <p>仅导入本机登录信息，不会自动同步后续变更。</p>}
           {currentMethod.description && <p>{currentMethod.description}</p>}
           {disabledReason && <DialogError>{disabledReason}</DialogError>}

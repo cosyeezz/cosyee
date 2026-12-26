@@ -15,7 +15,6 @@ interface KindUi {
   showLoginBalance?: boolean;
   reloginProviders?: typeof PI_PROVIDERS;
   remoteLogin?: { preferred: string; warnOn: string; warning: string };
-  methodNote?: { method: string; text: string };
 }
 
 // 只补充能力声明之外的展示规则，不授予登录方式或动作。
@@ -33,7 +32,6 @@ export const KIND_UI: Record<AccountKind, KindUi> = {
   codex: {
     renameDefault: false, install: CLI_OF.codex, resetProbe: 'chatgpt',
     remoteLogin: { preferred: 'deviceAuth', warnOn: 'chatgpt', warning: '远程访问时浏览器回调可能无法到达本机，建议使用设备码登录。' },
-    methodNote: { method: 'deviceAuth', text: '请先在 ChatGPT 安全设置中开启设备码登录。' },
   },
   pi: { renameDefault: true, install: CLI_OF.pi, reloginProviders: PI_PROVIDERS },
   codebuddy: { renameDefault: true, install: CLI_OF.codebuddy },

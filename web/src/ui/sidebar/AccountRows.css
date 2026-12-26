@@ -55,7 +55,7 @@
 .cz-am-empty { padding: 6px 10px; color: var(--text-3); font-size: var(--fs-xs); }
 /* 没装对应 CLI：一行说明 + 安装按钮 */
 .cz-am-install { flex: none; display: flex; flex-wrap: wrap; align-items: center; gap: 6px 10px; padding: 6px 10px; color: var(--text-2); font-size: var(--fs-xs); }
-.cz-am-install__err { flex-basis: 100%; color: var(--danger); overflow-wrap: anywhere; }
+.cz-am-install__err { flex-basis: 100%; color: color-mix(in srgb, var(--danger) 60%, var(--text)); overflow-wrap: anywhere; }
 .cz-am-main > .cz-acct-mgr__note { flex: none; margin: 6px 6px 0 10px; }
 .cz-am-list { flex: 1 1 auto; min-height: 0; overflow-y: auto; overscroll-behavior: contain; display: flex; flex-direction: column; gap: 2px; padding-bottom: 8px; }
 
@@ -109,7 +109,7 @@
 .cz-am-row__line2 > .cz-am-bar + .cz-am-sub { flex: 0 1 45%; }
 .cz-am-flag { flex: none; font-weight: 500; }
 .cz-am-flag.is-warn { color: var(--warn); }
-.cz-am-flag.is-danger { color: var(--danger); }
+.cz-am-flag.is-danger { color: color-mix(in srgb, var(--danger) 60%, var(--text)); }
 .cz-am-bar { position: relative; flex: 1 1 auto; min-width: 40px; height: 3px; border-radius: var(--r-pill); background: var(--qb-track); overflow: hidden; }
 .cz-am-bar__fill {
   position: absolute;
@@ -125,7 +125,7 @@
 .cz-am-bar.is-loading { background: linear-gradient(90deg, var(--qb-track) 0 30%, var(--qb-spot) 50%, var(--qb-track) 70%) 0 0 / 300% 100%; animation: cz-qb-shine 1.4s linear infinite; }
 
 /* 异常：第二行只有问题文字 + 一个主按钮 */
-.cz-am-problem { display: flex; align-items: center; gap: 8px; min-height: 22px; color: var(--danger); font-size: var(--fs-2xs); }
+.cz-am-problem { display: flex; align-items: center; gap: 8px; min-height: 22px; color: color-mix(in srgb, var(--danger) 60%, var(--text)); font-size: var(--fs-2xs); }
 .cz-am-problem > span { display: inline-flex; align-items: center; gap: 5px; }
 .cz-am-problem i { width: 5px; height: 5px; border-radius: 50%; background: currentColor; }
 .cz-am-fix { flex: none; }
@@ -162,7 +162,7 @@
   .cz-am-nav { width: auto; flex-direction: row; gap: 4px; padding: 0 2px 2px; overflow-x: auto; overflow-y: hidden; scrollbar-width: none; }
   .cz-am-nav::-webkit-scrollbar { display: none; }
   /* 标签横向放不下时右端渐隐，提示还能往右滑 */
-  .cz-am-nav { padding-right: 28px; mask-image: linear-gradient(90deg, var(--text) calc(100% - 28px), transparent); }
+  .cz-am-nav { padding-right: 28px; scroll-padding-right: 28px; mask-image: linear-gradient(90deg, var(--text) calc(100% - 28px), transparent); }
   .cz-am-nav__item { height: var(--ctl-md); padding: 0 9px; gap: 6px; }
   .cz-am-nav__name { flex: none; overflow: visible; }
   .cz-am-main { flex: 1; min-height: 0; padding: 0; border-left: 0; border-top: 1px solid var(--border); }

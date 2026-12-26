@@ -63,6 +63,18 @@ it.each(requests)('%s 请求及结构化错误', async (path, call, body, identi
   expect(new Headers(fetcher.mock.calls[1]![1]?.headers).get('x-cosyee-ui-client')).toBe(id);
   expect(JSON.stringify(localStorage)).not.toContain('demo-private');
 });
+it.each([true, false])('快照改名后重新计算标题与备注，有邮箱：%s', hasEmail => {
+  const client = createManageClient();
+  const row = { family: 'codex', id: 'one', email: hasEmail ? '登录身份' : null, label: '旧备注', unifiedQuota: { windows: [] } };
+  const read = vi.spyOn(accountStore, 'getSnapshot').mockReturnValue({ rows: [row] } as never);
+  try {
+    const meta = () => client.getAccountDisplayMeta!('codex', row.id);
+    expect(meta()).toMatchObject({ title: row.email ?? '旧备注', note: hasEmail ? '旧备注' : undefined });
+    read.mockReturnValue({ rows: [{ ...row, label: '新备注' }] } as never);
+    expect(meta()).toMatchObject({ title: row.email ?? '新备注', note: hasEmail ? '新备注' : undefined });
+  } finally { read.mockRestore(); }
+});
+
 it('真实订阅合并展示增量；认证变化与全量替换仍通知管理视图重读', async () => {
   const c = createManageClient();
   const listener = vi.fn();

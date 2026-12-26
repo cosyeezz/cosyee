@@ -31,6 +31,15 @@ export const KINDS: readonly { kind: AccountKind; title: string }[] = ACCOUNT_KI
 
 export const kindTitle = (kind: AccountKind): string => KIND_TITLE_MAP[kind];
 
+export function nextChoiceIndex(key: string, index: number, count: number): number | undefined {
+  switch (key) {
+    case 'ArrowRight': case 'ArrowDown': return (index + 1) % count;
+    case 'ArrowLeft': case 'ArrowUp': return (index + count - 1) % count;
+    case 'Home': return 0;
+    case 'End': return count - 1;
+  }
+}
+
 export const HOST_ROUTE: Route = { place: 'host' };
 export const VM_DIRECT_ROUTE: Route = { place: 'vm', via: 'direct' };
 

@@ -22,6 +22,13 @@ import type {
 } from '@cosyee/shared';
 import type { AccountDisplayMeta, ManageEnvironment } from './types';
 
+export function accountDisplayName(row: {
+  id: string; label: string; name?: string | null; nickname?: string | null; email?: string | null;
+}) {
+  const title = row.name || row.nickname || row.email || row.label || row.id;
+  return { title, note: row.label !== title ? row.label : undefined };
+}
+
 /** 同一账号已有登录流程时抛出的结构化错误，供界面直接接回原流程 */
 export class LoginInProgressError extends Error {
   readonly code = 'login-in-progress';
