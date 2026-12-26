@@ -1,0 +1,621 @@
+import { afterEach, describe, expect, it } from 'vitest';
+import {
+  createMatrixHarness,
+  ENGINES,
+  MODES,
+  type CellObservation,
+  type MatrixEngine,
+  type MatrixMode,
+} from './sessionMatrix.fixture.js';
+
+type ExpectedCell = Omit<CellObservation, 'engine' | 'mode'>;
+
+const HOME_KEY = process.platform === 'win32' ? 'USERPROFILE' : 'HOME';
+
+const CLAUDE_PREFIX = [
+  '-p',
+  '--input-format', 'stream-json',
+  '--output-format', 'stream-json',
+  '--verbose',
+  '--include-partial-messages',
+  '--forward-subagent-text',
+  '--replay-user-messages',
+  '--allow-dangerously-skip-permissions',
+  '--permission-mode', 'bypassPermissions',
+  '--permission-prompt-tool', 'stdio',
+  '--strict-mcp-config',
+];
+
+const CLAUDE_ONESHOT_DISALLOWED =
+  'Read,Glob,Grep,LS,LSP,NotebookRead,Edit,Write,NotebookEdit,MultiEdit,ApplyPatch,Bash,PowerShell,BashOutput,KillShell,AskUserQuestion,EnterPlanMode,ExitPlanMode,Agent,Task,SendMessage,TeamCreate,TeamDelete,WebSearch,WebFetch,TodoWrite,TaskCreate,TaskGet,TaskList,TaskUpdate,TaskStop,TaskOutput,Monitor';
+
+const CODEX_DISABLED_FEATURES = [
+  '-c', 'features.computer_use=false',
+  '-c', 'features.multi_agent=false',
+  '-c', 'features.goals=false',
+  '-c', 'features.sleep_tool=false',
+  '-c', 'features.plugins=false',
+  '-c', 'features.apps=false',
+  '-c', 'features.tool_suggest=false',
+  '-c', 'features.image_generation=false',
+  '-c', 'features.browser_use=false',
+  '-c', 'features.multi_agent_v2=false',
+  '-c', 'features.multi_agent_v2.max_concurrent_threads_per_session=1',
+  '-c', 'agents.enabled=false',
+  '-c', 'features.multi_agent_v2.disable_native_tools=true',
+  '-c', 'skills.include_instructions=false',
+  '-c', 'skills.bundled.enabled=false',
+  '-c', 'tools.experimental_request_user_input.enabled=false',
+];
+
+const CODEX_BASE_ARGS = [
+  '-c', 'cli_auth_credentials_store="file"',
+  '-c', 'features.hooks=true',
+  ...CODEX_DISABLED_FEATURES,
+  '-c', 'hooks.PostToolUse=<HOOKS>',
+  'app-server',
+  '--listen', 'stdio://',
+];
+
+const CODEX_ONESHOT_ARGS = [
+  '-c', 'cli_auth_credentials_store="file"',
+  '-c', 'features.hooks=false',
+  ...CODEX_DISABLED_FEATURES,
+  '-c', 'features.shell_tool=false',
+  '-c', 'features.view_image=false',
+  '-c', 'web_search="disabled"',
+  'app-server',
+  '--listen', 'stdio://',
+];
+
+const AGY_CHAT_ARGS = [
+  'acp',
+  '--agent', 'policy-<HASH>',
+  '--gemini-dir', '<ROOT>/accounts/agy',
+  '--app-data-dir', 'acc-main',
+  '--log-file', '<ROOT>/accounts/agy/acc-main/log/cosyee-acp-<UUID>.log',
+];
+
+const AGY_DELEGATE_ARGS = [
+  'acp',
+  '--dangerously-skip-permissions',
+  '--agent', 'policy-<HASH>',
+  '--gemini-dir', '<ROOT>/accounts/agy',
+  '--app-data-dir', 'acc-delegate',
+  '--log-file', '<ROOT>/accounts/agy/acc-delegate/log/cosyee-acp-<UUID>.log',
+];
+
+const PI_STANDARD_ARGS = [
+  '--mode', 'rpc',
+  '--session-dir', '<ACCOUNT_SESSIONS_DIR>',
+  '--session', '<SESSION_FILE>',
+  '--no-extensions',
+  '--no-skills',
+  '--no-themes',
+  '--no-prompt-templates',
+  '--no-approve',
+  '-e', '<EXT:cosyee-pi.mjs>',
+  '-e', '<EXT:cosyee-reload-models.mjs>',
+  '--append-system-prompt', '<PROMPT_FILE>',
+  '--no-mcp',
+];
+
+const PI_ONESHOT_ARGS = [
+  ...PI_STANDARD_ARGS,
+  '--exclude-tools', 'read,grep,find,ls,bash,powershell,edit,write,tool_search',
+];
+
+const PI_BASE_ENV = [
+  'COSYEE_BROWSER_CALLER',
+  'COSYEE_PI_BOOT_ACTIVE_NATIVE',
+  'COSYEE_PI_CANONICAL_TOOLS',
+  'COSYEE_PI_PARENT_SESSION',
+  'COSYEE_PI_PIPE',
+  'COSYEE_PI_RELOAD_MARKER',
+  'COSYEE_SESSION_ID',
+  'PI_CODING_AGENT_DIR',
+  'PI_SKIP_VERSION_CHECK',
+  'PI_TELEMETRY',
+];
+
+const CODEBUDDY_STANDARD_ARGS = ['--acp', '--settings', '<CONFIG_FILE>', '--strict-mcp-config'];
+const CODEBUDDY_ONESHOT_ARGS = ['--acp', '--settings', '<CONFIG_FILE>', '--strict-mcp-config', '--tools', ''];
+const DSH_ARGS = ['--profile', 'acp', '--patch', '<CONFIG_FILE>'];
+const KIRO_ARGS = ['acp', '--agent-engine', 'v3', '--auth-method', 'client'];
+
+/**
+ * 7 引擎 × 4 会话模式（28 格）的固定字面量预期表。
+ * 所有预期均写死为字面量，不通过被测函数计算。
+ */
+const EXPECTED: Record<MatrixEngine, Record<MatrixMode, ExpectedCell>> = {
+  claude: {
+    chat: {
+      defaultAccountId: 'acc-main',
+      args: [
+        ...CLAUDE_PREFIX,
+        '--disable-slash-commands',
+        '--session-id', '<UUID>',
+        '--model', 'sonnet',
+        '--settings', '<SETTINGS_JSON>',
+        '--mcp-config', '<MCP_CONFIG>',
+      ],
+      envKeys: ['CLAUDE_CODE_DISABLE_TERMINAL_TITLE', 'CLAUDE_CONFIG_DIR', 'MCP_TOOL_TIMEOUT'],
+      markers: {
+        permissionMode: 'bypassPermissions',
+        allowDangerouslySkip: true,
+        noSessionPersistence: false,
+        settingSources: null,
+        alwaysThinkingEnabled: null,
+        settingsEnvKeys: [],
+      },
+      pooled: false,
+      idleDelaysMs: [1_800_000],
+      retryReopen: false,
+      ledgerCount: 0,
+      ledgerLayer: null,
+    },
+    delegate: {
+      defaultAccountId: 'acc-delegate',
+      args: [
+        ...CLAUDE_PREFIX,
+        '--disallowedTools', 'AskUserQuestion,EnterPlanMode,ExitPlanMode',
+        '--disable-slash-commands',
+        '--session-id', '<UUID>',
+        '--model', 'sonnet',
+        '--setting-sources', 'project,local',
+        '--settings', '<SETTINGS_JSON>',
+        '--mcp-config', '<MCP_CONFIG>',
+      ],
+      envKeys: ['CLAUDE_CODE_DISABLE_TERMINAL_TITLE', 'CLAUDE_CONFIG_DIR', 'MCP_TOOL_TIMEOUT'],
+      markers: {
+        permissionMode: 'bypassPermissions',
+        allowDangerouslySkip: true,
+        noSessionPersistence: false,
+        settingSources: 'project,local',
+        alwaysThinkingEnabled: null,
+        settingsEnvKeys: [],
+      },
+      pooled: false,
+      idleDelaysMs: [1_800_000],
+      retryReopen: false,
+      ledgerCount: 0,
+      ledgerLayer: null,
+    },
+    automation: {
+      defaultAccountId: 'acc-main',
+      args: [
+        ...CLAUDE_PREFIX,
+        '--disallowedTools', 'AskUserQuestion,EnterPlanMode,ExitPlanMode',
+        '--disable-slash-commands',
+        '--session-id', '<UUID>',
+        '--model', 'sonnet',
+        '--settings', '<SETTINGS_JSON>',
+        '--mcp-config', '<MCP_CONFIG>',
+      ],
+      envKeys: ['CLAUDE_CODE_DISABLE_TERMINAL_TITLE', 'CLAUDE_CONFIG_DIR', 'MCP_TOOL_TIMEOUT'],
+      markers: {
+        permissionMode: 'bypassPermissions',
+        allowDangerouslySkip: true,
+        noSessionPersistence: false,
+        settingSources: null,
+        alwaysThinkingEnabled: null,
+        settingsEnvKeys: [],
+      },
+      pooled: false,
+      idleDelaysMs: [1_800_000],
+      retryReopen: false,
+      ledgerCount: 1,
+      ledgerLayer: 'main',
+    },
+    oneshot: {
+      defaultAccountId: 'acc-main',
+      args: [
+        ...CLAUDE_PREFIX,
+        '--tools', '',
+        '--disallowedTools', CLAUDE_ONESHOT_DISALLOWED,
+        '--disable-slash-commands',
+        '--no-session-persistence',
+        '--model', 'sonnet',
+        '--setting-sources', 'local',
+        '--settings', '<SETTINGS_JSON>',
+      ],
+      envKeys: ['CLAUDE_CODE_DISABLE_TERMINAL_TITLE', 'CLAUDE_CONFIG_DIR'],
+      markers: {
+        permissionMode: 'bypassPermissions',
+        allowDangerouslySkip: true,
+        noSessionPersistence: true,
+        settingSources: 'local',
+        alwaysThinkingEnabled: false,
+        settingsEnvKeys: [
+          'CLAUDE_CODE_DISABLE_AUTO_MEMORY',
+          'CLAUDE_CODE_DISABLE_CLAUDE_MDS',
+          'MAX_THINKING_TOKENS',
+        ],
+      },
+      pooled: false,
+      idleDelaysMs: [1_800_000],
+      retryReopen: false,
+      ledgerCount: 0,
+      ledgerLayer: null,
+    },
+  },
+  codex: {
+    chat: {
+      defaultAccountId: 'acc-main',
+      args: CODEX_BASE_ARGS,
+      envKeys: ['CODEX_HOME'],
+      markers: {
+        approvalPolicy: 'untrusted',
+        ephemeral: false,
+        sandbox: null,
+        environments: null,
+        shellToolDisabled: false,
+        webSearchDisabled: false,
+      },
+      pooled: false,
+      idleDelaysMs: [],
+      retryReopen: false,
+      ledgerCount: 1,
+      ledgerLayer: 'main',
+    },
+    delegate: {
+      defaultAccountId: 'acc-delegate',
+      args: CODEX_BASE_ARGS,
+      envKeys: ['CODEX_HOME'],
+      markers: {
+        approvalPolicy: 'never',
+        ephemeral: false,
+        sandbox: null,
+        environments: null,
+        shellToolDisabled: false,
+        webSearchDisabled: false,
+      },
+      pooled: true,
+      idleDelaysMs: [600_000],
+      retryReopen: false,
+      ledgerCount: 0,
+      ledgerLayer: null,
+    },
+    automation: {
+      defaultAccountId: 'acc-main',
+      args: CODEX_BASE_ARGS,
+      envKeys: ['CODEX_HOME'],
+      markers: {
+        approvalPolicy: 'never',
+        ephemeral: false,
+        sandbox: null,
+        environments: null,
+        shellToolDisabled: false,
+        webSearchDisabled: false,
+      },
+      pooled: false,
+      idleDelaysMs: [],
+      retryReopen: false,
+      ledgerCount: 1,
+      ledgerLayer: 'delegate',
+    },
+    oneshot: {
+      defaultAccountId: 'acc-main',
+      args: CODEX_ONESHOT_ARGS,
+      envKeys: ['CODEX_HOME'],
+      markers: {
+        approvalPolicy: 'never',
+        ephemeral: true,
+        sandbox: 'read-only',
+        environments: [],
+        shellToolDisabled: true,
+        webSearchDisabled: true,
+      },
+      pooled: true,
+      idleDelaysMs: [600_000],
+      retryReopen: false,
+      ledgerCount: 0,
+      ledgerLayer: null,
+    },
+  },
+  agy: {
+    chat: {
+      defaultAccountId: 'acc-main',
+      args: AGY_CHAT_ARGS,
+      envKeys: ['AGY_CLI_FORCE_FILE_TOKEN_STORAGE', 'COSYEE_AGY_MAIN_HOOK', 'COSYEE_BROWSER_CALLER', 'COSYEE_SESSION_ID'],
+      markers: { dangerouslySkipPermissions: false },
+      pooled: false,
+      idleDelaysMs: [],
+      retryReopen: false,
+      ledgerCount: 1,
+      ledgerLayer: 'main',
+    },
+    delegate: {
+      defaultAccountId: 'acc-delegate',
+      args: AGY_DELEGATE_ARGS,
+      envKeys: ['AGY_CLI_FORCE_FILE_TOKEN_STORAGE', 'COSYEE_AGY_MAIN_HOOK', 'COSYEE_BROWSER_CALLER', 'COSYEE_SESSION_ID', 'COSYEE_TASK_ID'],
+      markers: { dangerouslySkipPermissions: true },
+      pooled: false,
+      idleDelaysMs: [300_000],
+      retryReopen: true,
+      ledgerCount: 0,
+      ledgerLayer: null,
+    },
+    automation: {
+      defaultAccountId: 'acc-main',
+      args: AGY_CHAT_ARGS,
+      envKeys: ['AGY_CLI_FORCE_FILE_TOKEN_STORAGE', 'COSYEE_AGY_MAIN_HOOK', 'COSYEE_BROWSER_CALLER', 'COSYEE_SESSION_ID'],
+      markers: { dangerouslySkipPermissions: false },
+      pooled: false,
+      idleDelaysMs: [],
+      retryReopen: false,
+      ledgerCount: 1,
+      ledgerLayer: 'delegate',
+    },
+    oneshot: {
+      defaultAccountId: 'acc-main',
+      args: AGY_CHAT_ARGS,
+      envKeys: ['AGY_CLI_FORCE_FILE_TOKEN_STORAGE', 'COSYEE_AGY_MAIN_HOOK', 'COSYEE_BROWSER_CALLER', 'COSYEE_SESSION_ID'],
+      markers: { dangerouslySkipPermissions: false },
+      pooled: false,
+      idleDelaysMs: [],
+      retryReopen: false,
+      ledgerCount: 0,
+      ledgerLayer: null,
+    },
+  },
+  pi: {
+    chat: {
+      defaultAccountId: 'acc-main',
+      args: PI_STANDARD_ARGS,
+      envKeys: PI_BASE_ENV,
+      markers: {
+        noApprove: true,
+        excludeTools: null,
+        bootActiveNative: ['read', 'bash', 'edit', 'write'],
+      },
+      pooled: false,
+      idleDelaysMs: [],
+      retryReopen: false,
+      ledgerCount: 1,
+      ledgerLayer: 'main',
+    },
+    delegate: {
+      defaultAccountId: 'acc-main',
+      args: PI_STANDARD_ARGS,
+      envKeys: [...PI_BASE_ENV, 'COSYEE_TASK_ID'].sort(),
+      markers: {
+        noApprove: true,
+        excludeTools: null,
+        bootActiveNative: ['read', 'grep', 'find', 'ls', 'bash', 'edit', 'write', 'powershell'],
+      },
+      pooled: false,
+      idleDelaysMs: [],
+      retryReopen: false,
+      ledgerCount: 0,
+      ledgerLayer: null,
+    },
+    automation: {
+      defaultAccountId: 'acc-main',
+      args: PI_STANDARD_ARGS,
+      envKeys: PI_BASE_ENV,
+      markers: {
+        noApprove: true,
+        excludeTools: null,
+        bootActiveNative: ['read', 'bash', 'edit', 'write'],
+      },
+      pooled: false,
+      idleDelaysMs: [],
+      retryReopen: false,
+      ledgerCount: 1,
+      ledgerLayer: 'delegate',
+    },
+    oneshot: {
+      defaultAccountId: 'acc-main',
+      args: PI_ONESHOT_ARGS,
+      envKeys: PI_BASE_ENV,
+      markers: {
+        noApprove: true,
+        excludeTools: 'read,grep,find,ls,bash,powershell,edit,write,tool_search',
+        bootActiveNative: [],
+      },
+      pooled: false,
+      idleDelaysMs: [],
+      retryReopen: false,
+      ledgerCount: 0,
+      ledgerLayer: null,
+    },
+  },
+  codebuddy: {
+    chat: {
+      defaultAccountId: 'acc-main',
+      args: CODEBUDDY_STANDARD_ARGS,
+      envKeys: ['CODEBUDDY_CONFIG_DIR', HOME_KEY].sort(),
+      markers: { toolsFlag: null, setMode: 'fullAccess', permissionOutcome: 'selected' },
+      pooled: false,
+      idleDelaysMs: [],
+      retryReopen: false,
+      ledgerCount: 1,
+      ledgerLayer: 'main',
+    },
+    delegate: {
+      defaultAccountId: 'acc-main',
+      args: CODEBUDDY_STANDARD_ARGS,
+      envKeys: ['CODEBUDDY_CONFIG_DIR', 'COSYEE_BROWSER_CALLER', 'COSYEE_SESSION_ID', 'COSYEE_TASK_ID', HOME_KEY].sort(),
+      markers: { toolsFlag: null, setMode: 'fullAccess', permissionOutcome: 'selected' },
+      pooled: false,
+      idleDelaysMs: [],
+      retryReopen: false,
+      ledgerCount: 0,
+      ledgerLayer: null,
+    },
+    automation: {
+      defaultAccountId: 'acc-main',
+      args: CODEBUDDY_STANDARD_ARGS,
+      envKeys: ['CODEBUDDY_CONFIG_DIR', 'COSYEE_BROWSER_CALLER', 'COSYEE_SESSION_ID', HOME_KEY].sort(),
+      markers: { toolsFlag: null, setMode: 'fullAccess', permissionOutcome: 'selected' },
+      pooled: false,
+      idleDelaysMs: [],
+      retryReopen: false,
+      ledgerCount: 1,
+      ledgerLayer: 'delegate',
+    },
+    oneshot: {
+      defaultAccountId: 'acc-main',
+      args: CODEBUDDY_ONESHOT_ARGS,
+      envKeys: ['CODEBUDDY_CONFIG_DIR', HOME_KEY].sort(),
+      markers: { toolsFlag: '', setMode: 'fullAccess', permissionOutcome: 'cancelled' },
+      pooled: false,
+      idleDelaysMs: [],
+      retryReopen: false,
+      ledgerCount: 0,
+      ledgerLayer: null,
+    },
+  },
+  dsh: {
+    chat: {
+      defaultAccountId: 'acc-main',
+      args: DSH_ARGS,
+      envKeys: ['DSH_AGENTS_HOME', 'DSH_HOME', 'DSH_PERMISSION_MODE', 'DSH_TELEMETRY_DISABLED'],
+      markers: { permissionModeEnv: 'danger-full-access', permissionOutcome: 'selected' },
+      pooled: false,
+      idleDelaysMs: [],
+      retryReopen: false,
+      ledgerCount: 2,
+      ledgerLayer: 'main',
+    },
+    delegate: {
+      defaultAccountId: 'acc-main',
+      args: DSH_ARGS,
+      envKeys: [
+        'COSYEE_BROWSER_CALLER', 'COSYEE_SESSION_ID', 'COSYEE_TASK_ID',
+        'DSH_AGENTS_HOME', 'DSH_HOME', 'DSH_PERMISSION_MODE', 'DSH_TELEMETRY_DISABLED',
+      ],
+      markers: { permissionModeEnv: 'danger-full-access', permissionOutcome: 'selected' },
+      pooled: false,
+      idleDelaysMs: [],
+      retryReopen: false,
+      ledgerCount: 0,
+      ledgerLayer: null,
+    },
+    automation: {
+      defaultAccountId: 'acc-main',
+      args: DSH_ARGS,
+      envKeys: [
+        'COSYEE_BROWSER_CALLER', 'COSYEE_SESSION_ID',
+        'DSH_AGENTS_HOME', 'DSH_HOME', 'DSH_PERMISSION_MODE', 'DSH_TELEMETRY_DISABLED',
+      ],
+      markers: { permissionModeEnv: 'danger-full-access', permissionOutcome: 'selected' },
+      pooled: false,
+      idleDelaysMs: [],
+      retryReopen: false,
+      ledgerCount: 2,
+      ledgerLayer: 'delegate',
+    },
+    oneshot: {
+      defaultAccountId: 'acc-main',
+      args: DSH_ARGS,
+      envKeys: ['DSH_AGENTS_HOME', 'DSH_HOME', 'DSH_PERMISSION_MODE', 'DSH_TELEMETRY_DISABLED'],
+      markers: { permissionModeEnv: 'danger-full-access', permissionOutcome: 'cancelled' },
+      pooled: false,
+      idleDelaysMs: [],
+      retryReopen: false,
+      ledgerCount: 0,
+      ledgerLayer: null,
+    },
+  },
+  kirocli: {
+    chat: {
+      defaultAccountId: 'acc-main',
+      args: KIRO_ARGS,
+      envKeys: [
+        'KIRO_API_KEY', 'KIRO_DISABLE_SESSION_TITLE_LLM',
+        'KIRO_FEATURE_UNIVERSAL_BACKGROUND_TOOL_ENABLED', 'KIRO_HOME', 'KIRO_TEST_DB_PATH',
+      ],
+      markers: { kiroAgentTools: '*', permissionOutcome: 'selected' },
+      pooled: false,
+      idleDelaysMs: [],
+      retryReopen: false,
+      ledgerCount: 1,
+      ledgerLayer: 'main',
+    },
+    delegate: {
+      defaultAccountId: 'acc-main',
+      args: KIRO_ARGS,
+      envKeys: [
+        'COSYEE_BROWSER_CALLER', 'COSYEE_SESSION_ID', 'COSYEE_TASK_ID',
+        'KIRO_API_KEY', 'KIRO_DISABLE_SESSION_TITLE_LLM',
+        'KIRO_FEATURE_UNIVERSAL_BACKGROUND_TOOL_ENABLED', 'KIRO_HOME', 'KIRO_TEST_DB_PATH',
+      ],
+      markers: { kiroAgentTools: '*', permissionOutcome: 'selected' },
+      pooled: false,
+      idleDelaysMs: [],
+      retryReopen: false,
+      ledgerCount: 0,
+      ledgerLayer: null,
+    },
+    automation: {
+      defaultAccountId: 'acc-main',
+      args: KIRO_ARGS,
+      envKeys: [
+        'COSYEE_BROWSER_CALLER', 'COSYEE_SESSION_ID',
+        'KIRO_API_KEY', 'KIRO_DISABLE_SESSION_TITLE_LLM',
+        'KIRO_FEATURE_UNIVERSAL_BACKGROUND_TOOL_ENABLED', 'KIRO_HOME', 'KIRO_TEST_DB_PATH',
+      ],
+      markers: { kiroAgentTools: '*', permissionOutcome: 'selected' },
+      pooled: false,
+      idleDelaysMs: [],
+      retryReopen: false,
+      ledgerCount: 1,
+      ledgerLayer: 'delegate',
+    },
+    oneshot: {
+      defaultAccountId: 'acc-main',
+      args: KIRO_ARGS,
+      envKeys: [
+        'KIRO_API_KEY', 'KIRO_DISABLE_SESSION_TITLE_LLM',
+        'KIRO_FEATURE_UNIVERSAL_BACKGROUND_TOOL_ENABLED', 'KIRO_HOME', 'KIRO_TEST_DB_PATH',
+      ],
+      markers: { kiroAgentTools: [], permissionOutcome: 'cancelled' },
+      pooled: false,
+      idleDelaysMs: [],
+      retryReopen: false,
+      ledgerCount: 0,
+      ledgerLayer: null,
+    },
+  },
+};
+
+describe('7 引擎 × 4 会话模式现状矩阵（11a 固定现状）', () => {
+  const cleanups: (() => Promise<void>)[] = [];
+
+  afterEach(async () => {
+    while (cleanups.length) await cleanups.pop()!();
+  });
+
+  const cases = ENGINES.flatMap(engine => MODES.map(mode => [engine, mode] as const));
+
+  it.each(cases)('%s × %s：启动参数、环境变量名、权限/模式标记、进程池/空闲回收/重试重载、默认账号与记账归属', async (engine, mode) => {
+    const harness = await createMatrixHarness();
+    cleanups.push(() => harness.dispose());
+
+    const observed = await harness.runCell(engine, mode);
+    const expected = EXPECTED[engine][mode];
+
+    expect(observed.defaultAccountId).toBe(expected.defaultAccountId);
+    expect(observed.args).toEqual(expected.args);
+    expect(observed.envKeys).toEqual(expected.envKeys);
+    expect(observed.markers).toEqual(expected.markers);
+    expect(observed.pooled).toBe(expected.pooled);
+    expect(observed.idleDelaysMs).toEqual(expected.idleDelaysMs);
+    expect(observed.retryReopen).toBe(expected.retryReopen);
+    expect(observed.ledgerCount).toBe(expected.ledgerCount);
+    expect(observed.ledgerLayer).toBe(expected.ledgerLayer);
+  });
+
+  it('codex：delegate 同组复用进程池，与 oneshot 按用途分池隔离', async () => {
+    const harness = await createMatrixHarness();
+    cleanups.push(() => harness.dispose());
+
+    const poolCheck = await harness.checkCodexPoolIsolation();
+    expect(poolCheck).toEqual({
+      samePoolDelegate: true,
+      crossPoolDelegateVsOneshot: false,
+    });
+  });
+});
