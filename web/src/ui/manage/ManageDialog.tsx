@@ -339,7 +339,7 @@ export function ManageDialog({
     const singleVisible = single
       ? single.fields.filter((f) => f.name !== 'label')
       : [];
-    if (single && !single.disabledReason?.relogin && singleVisible.every((f) => !f.required && f.defaultValue === undefined)) {
+    if (account.kind !== 'pi' && single && !single.disabledReason?.relogin && singleVisible.every((f) => !f.required && f.defaultValue === undefined)) {
       if (loginFlow.busy) {
         setLoginBusyNotice(true);
         return;
@@ -359,7 +359,7 @@ export function ManageDialog({
     setDraft({
       draftId: windowGen,
       authType: row && 'api' in row ? row.api?.authType : undefined,
-      pi: row?.family === 'pi' ? { method: row.authType, provider: row.provider } : undefined,
+      pi: row?.family === 'pi' && row.provider?.trim() && row.authType ? { method: row.authType, provider: row.provider } : undefined,
       kind: account.kind,
       route,
       accountId: account.id,
@@ -610,6 +610,7 @@ export function ManageDialog({
                 statusNotice={accountNotice}
                 cancellingFlowIds={loginFlow.cancellingIds}
                 flowListError={loginFlow.listError}
+                flowListReady={loginFlow.listReady}
                 onRetryFlowList={() => void loginFlow.retryList()}
                 snapshotState={snapshotState}
                 snapshotError={snapshotError}

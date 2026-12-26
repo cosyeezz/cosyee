@@ -85,6 +85,7 @@ export interface UseLoginFlowResult {
   flows: LoginFlowSummary[];
   /** 登录列表读取失败原因（首次失败或刷新失败时在账号页展示，保留旧列表） */
   listError: string | null;
+  listReady: boolean;
   /** 当前弹窗展示的 flowId；null 表示窗口关闭 */
   openFlowId: string | null;
   /** 当前弹窗展示的完整流程视图（仅存组件内存） */
@@ -133,6 +134,7 @@ export interface UseLoginFlowResult {
 
 export function useLoginFlow(client: ManageClient): UseLoginFlowResult {
   const [flows, setFlows] = useState<LoginFlowSummary[]>([]);
+  const [listReady, setListReady] = useState(false);
   const [listError, setListError] = useState<string | null>(null);
   const [openFlowId, setOpenFlowId] = useState<string | null>(null);
   const [activeFlow, setActiveFlow] = useState<LoginFlowView | null>(null);
@@ -229,6 +231,7 @@ export function useLoginFlow(client: ManageClient): UseLoginFlowResult {
         setNotice('请在发起登录的界面继续');
       }
       setFlows(list.map(cleanSummary));
+      setListReady(true);
       setListError(null);
     } catch (e) {
       if (!mountedRef.current) return;
@@ -546,6 +549,7 @@ export function useLoginFlow(client: ManageClient): UseLoginFlowResult {
     cleanText,
     flows,
     listError,
+    listReady,
     openFlowId,
     activeFlow,
     loadingFlow,

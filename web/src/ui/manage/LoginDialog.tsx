@@ -349,29 +349,35 @@ function DraftLoginDialog({
   onStart: (draftId: number, input: StartLoginInput, secrets: readonly string[]) => Promise<void>;
   onClose: () => void;
 }) {
+  const missingPi = draft.kind === 'pi' && !!draft.accountId && !draft.pi;
   const methods = useMemo(
-    () => methodsForPlace(capabilities, draft.route.place).filter(m => !draft.pi || m.id === draft.pi.method),
-    [capabilities, draft.route.place, draft.pi],
+    () => missingPi ? [] : methodsForPlace(capabilities, draft.route.place).filter(m => !draft.pi || m.id === draft.pi.method),
+    [capabilities, draft.route.place, draft.pi, missingPi],
   );
   const remoteCodex = draft.kind === 'codex' && isRemoteHost();
+  const remoteDsh = draft.kind === 'dsh' && isRemoteHost();
   const [methodId, setMethodId] = useState<string>(() =>
-    (remoteCodex ? methods.find(m => m.id === 'deviceAuth') : undefined)?.id ?? methods[0]?.id ?? '');
+    (remoteCodex || remoteDsh ? methods.find(m => m.id === (remoteCodex ? 'deviceAuth' : 'apiKey')) : undefined)?.id ?? methods[0]?.id ?? '');
   const [values, setValues] = useState<Record<string, string>>({});
   const formId = `cz-mg-draft-${draft.kind}`;
 
   const currentMethod = methods.find((m) => m.id === methodId) ?? methods[0];
   const [imports, setImports] = useState<Awaited<ReturnType<ManageClient['localImports']>>>([]);
   const [importError, setImportError] = useState('');
+  const [importAttempt, setImportAttempt] = useState(0);
   // 记下预览用的那份表单值，改了任何一项旧结果就不再显示。
   const [preview, setPreview] = useState<{ values: typeof values; text: string }>();
   const [fetching, setFetching] = useState(false);
   useEffect(() => {
     let active = true;
     if (draft.route.place === 'host' && (draft.kind === 'kiro' || draft.kind === 'codebuddy')) void client?.localImports(draft.kind).then(list => {
-      if (active) setImports(list);
+      if (!active) return;
+      if (!Array.isArray(list) || list.some(item => !item || typeof item.method !== 'string' || typeof item.available !== 'boolean' || typeof item.added !== 'boolean')) {
+        setImportError('无法检查本机可导入的账号');
+      } else setImports(list);
     }, () => { if (active) setImportError('无法检查本机可导入的账号'); });
     return () => { active = false; };
-  }, [client, draft.kind, draft.route.place]);
+  }, [client, draft.kind, draft.route.place, importAttempt]);
   const local = imports.find(item => item.method === currentMethod?.id);
   const disabledReason = currentMethod?.disabledReason?.[draft.accountId ? 'relogin' : 'add']
     ?? (local && (!local.available || (local.added && !draft.accountId)) ? local.reason || (local.added ? '已经导入此账号' : '本机没有可导入的账号') : undefined)
@@ -521,7 +527,7 @@ function DraftLoginDialog({
       <p className="cz-mg-login__route">{routeLabel(draft.route, env.nodes)}</p>
       {!currentMethod ? (
         <DialogError>
-          {capabilities?.places.includes(draft.route.place)
+          {missingPi ? '无法确认原登录方式，请刷新后重试' : capabilities?.places.includes(draft.route.place)
             ? '当前运行位置没有可用的登录方式。'
             : (capabilities?.vmUnavailableReason ?? '此类账号暂时不支持在该位置登录。')}
         </DialogError>
@@ -560,11 +566,16 @@ function DraftLoginDialog({
             </div>
           )}
           {draft.pi && <p>登录方式：{currentMethod.label}（重新登录时不可更改）</p>}
+          {remoteDsh && currentMethod.id === 'account' && <p>远程访问时浏览器回调可能无法到达本机，建议使用 API Key。</p>}
           {remoteCodex && currentMethod.id === 'chatgpt' && <p>远程访问时浏览器回调可能无法到达本机，建议使用设备码登录。</p>}
           {draft.kind === 'codex' && currentMethod.id === 'deviceAuth' && <p>请先在 ChatGPT 安全设置中开启设备码登录。</p>}
           {local && <p>仅导入本机登录信息，不会自动同步后续变更。</p>}
           {currentMethod.description && <p>{currentMethod.description}</p>}
           {disabledReason && <DialogError>{disabledReason}</DialogError>}
+          {importError && disabledReason === importError && <Button type="button" onClick={() => {
+            setImportError('');
+            setImportAttempt(n => n + 1);
+          }}>重新检查本机导入</Button>}
           {canPreview && draft.route.place === 'vm' && <p className="cz-mg-note">虚拟机账号不支持预览模型</p>}
           {client && canPreview && draft.route.place === 'host' && (
             <Button type="button" disabled={busy || fetching || needsNewKey || (!editingApi && !values.apiKey?.trim())} onClick={async () => {

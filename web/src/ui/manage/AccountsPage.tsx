@@ -58,7 +58,9 @@ function toRemovalCheck(check: AccountRemovalCheck | null, label: (id: string) =
   if (!check || !usage || typeof check.canRemove !== 'boolean' || !Array.isArray(check.reasons)
     || !Number.isSafeInteger(usage.running) || usage.running < 0 || !Number.isSafeInteger(usage.boundSessions) || usage.boundSessions < 0
     || typeof usage.isDefault !== 'boolean' || !Array.isArray(usage.delegateDefault)
-    || (usage.isDefault && usage.nextDefault !== null && !usage.nextDefault)) return null;
+    || !usage.delegateDefault.every(g => g === 'kirocli' || KINDS.some(k => k.kind === g))
+    || !check.reasons.every(r => typeof r === 'string' && r.trim())
+    || (usage.isDefault && usage.nextDefault !== null && (typeof usage.nextDefault !== 'string' || !usage.nextDefault.trim()))) return null;
   const lines: string[] = [];
   if (check.usage.running > 0) lines.push(`${check.usage.running} 个会话正在使用这个账号`);
   if (check.usage.boundSessions > 0) lines.push(`${check.usage.boundSessions} 个历史会话绑定了这个账号`);
@@ -154,6 +156,7 @@ export interface AccountsPageProps {
   cancellingFlowIds?: ReadonlySet<string>;
   /** 登录列表读取失败原因与重试 */
   flowListError?: string | null;
+  flowListReady: boolean;
   onRetryFlowList?: () => void;
   /** 首次读取状态 */
   snapshotState?: SnapshotState;
@@ -191,6 +194,7 @@ export function AccountsPage({
   statusNotice,
   cancellingFlowIds,
   flowListError,
+  flowListReady,
   onRetryFlowList,
   snapshotState = 'ready',
   snapshotError,
@@ -209,13 +213,14 @@ export function AccountsPage({
   onRunAction,
   onAddNode,
 }: AccountsPageProps) {
-  const [editing, setEditing] = useState<{ id: string; tag: boolean; initial: string }>();
+  const [editing, setEditing] = useState<{ kind: AccountKind; id: string; tag: boolean; initial: string }>();
   const [closed, setClosed] = useState<ReadonlySet<string>>(new Set());
   const [usage, setUsage] = useState<UsageOverviewTarget | 'all' | null>(null);
   const [tools, setTools] = useState<ManagedAccountView | 'groups' | null>(null);
   const [removingId, setRemovingId] = useState<string | null>(null);
   const [removalCheck, setRemovalCheck] = useState<RemovalCheck | null>(null);
   const removalSeqRef = useRef(0);
+  const removalSource = useRef<AccountDisplayMeta['row']>(undefined);
   const prevRemovingIdRef = useRef<string | null>(null);
 
   // 移除确认卡关闭（取消/Esc/确认移除）后，把焦点归还到该行「⋯」按钮或账号页内合理位置
@@ -240,7 +245,7 @@ export function AccountsPage({
   const list = accounts.filter((a) => a.kind === kind && !a.movedTo);
   const kindCap = capabilitiesMap[kind];
   useEffect(() => {
-    if (editing && !list.some(a => a.id === editing.id)) setEditing(undefined);
+    if (editing && (editing.kind !== kind || !list.some(a => a.id === editing.id))) setEditing(undefined);
     if (removingId && !list.some(a => a.id === removingId)) {
       ++removalSeqRef.current;
       setRemovingId(null);
@@ -255,7 +260,8 @@ export function AccountsPage({
   }, [mapId, kind, snapshotState]);
   const pendingFlows = flows.filter((f) => f.kind === kind && f.flowId !== openFlowId && isFlowActive(f.status));
 
-  const openRemove = (accountId: string) => {
+  const openRemove = (accountId: string, source: AccountDisplayMeta['row']) => {
+    removalSource.current = source;
     setRemovingId(accountId);
     setRemovalCheck({ loading: true, lines: [], hasRunning: false });
     // 关掉后又点开另一个账号时，前一个账号的检查结果晚到不得显示
@@ -308,14 +314,18 @@ export function AccountsPage({
           : undefined;
 
     const row = meta?.row;
-    const { quota: showQuota, actions } = accountFacts(account, row);
+    const { quota: showQuota, actions, canRename, canTest } = accountFacts(account, row);
     const hasProbe = actions.some(a => a.name === 'reset-probe');
     const probe = hasProbe && row && 'resetProbe' in row ? row.resetProbe : undefined;
     const tag = row && 'apiTag' in row ? row.apiTag ?? '' : '';
     const canTag = actions.some(a => a.name === 'api-tag');
-    const locked = flows.some(f => f.kind === kind && f.targetAccountId === account.id && isFlowActive(f.status));
-    const removeReason = row?.isDefault ? '本机默认账号不能移除' : locked ? '正在登录或换位置' : flowListError ? '无法确认登录状态' : undefined;
-    const edit = editing?.id === account.id ? editing : undefined;
+    const locked = flows.some(f => f.family === account.family && isFlowActive(f.status)
+      && (!(f.targetAccountId || f.accountId)?.trim() || f.targetAccountId === account.id || f.accountId === account.id));
+    const removeReason = row?.isDefault || account.id === 'default' ? '本机默认账号不能移除'
+      : !row || !account.id.trim() || row.family !== account.family || row.id !== account.id || typeof row.isDefault !== 'boolean' || !['loggedIn', 'loggedOut', 'invalid'].includes(row.login?.status)
+        || (row.running !== undefined && (!Number.isSafeInteger(row.running) || row.running < 0)) ? '无法确认账号状态'
+      : locked ? '正在登录或换位置' : flowListError || !flowListReady ? '无法确认登录状态' : undefined;
+    const edit = editing?.kind === kind && editing.id === account.id ? editing : undefined;
     const subscription = account.kind === 'claude';
     const quotaWindows: QuotaWindow[] = showQuota
       ? (meta?.quotaWindows ?? []).map((w) => ({
@@ -388,14 +398,15 @@ export function AccountsPage({
         onSelect: () => setUsage({ backend: account.family, account: account.id, accountName: title, plan: meta?.plan }),
       },
       ...(subscription && account.capabilities.supportsRelogin && !reloginReason ? [{ key: 'renew', label: '续期', onSelect: () => onRelogin(account) }] : []),
-      { key: 'rename', label: '改名', disabled: !!row?.isDefault, opensInlineEditor: true,
-        onSelect: () => setEditing({ id: account.id, tag: false, initial: row?.label ?? account.label }) },
+      ...(canRename ? [{ key: 'rename', label: '改名', opensInlineEditor: true,
+        onSelect: () => setEditing({ kind, id: account.id, tag: false, initial: row?.label ?? account.label }) }] : []),
       ...(canTag ? [{ key: 'tag', label: '类型', opensInlineEditor: true,
-        onSelect: () => setEditing({ id: account.id, tag: true, initial: tag }) }] : []),
-      ...(account.capabilities.supportsTest && !account.disabled && account.loggedIn
+        onSelect: () => setEditing({ kind, id: account.id, tag: true, initial: tag }) }] : []),
+      ...(account.capabilities.supportsTest && canTest
         ? [{
           key: 'test',
-          label: '测试连接',
+          label: probe?.state === 'sending' || probe?.state === 'checking' ? '测试中…' : '测试连接',
+          disabled: probe?.state === 'sending' || probe?.state === 'checking',
           icon: 'refresh' as const,
           onSelect: () => hasProbe ? onRunAction(account, 'reset-probe') : onTestAccount(account),
         }]
@@ -420,12 +431,12 @@ export function AccountsPage({
       'sep',
       {
         key: 'remove',
-        label: '移除',
+        label: !removeReason && row?.running ? '重新检查占用' : '移除',
         icon: 'trash',
         danger: true,
         disabled: !!removeReason,
         hint: removeReason,
-        onSelect: () => openRemove(account.id),
+        onSelect: () => openRemove(account.id, row),
       },
     ];
 
@@ -514,7 +525,9 @@ export function AccountsPage({
             problem,
             remove: {
               confirmText: `移除「${title}」？`,
-              note: '只从列表移除，凭据和历史记录保留。',
+              note: row && 'codebuddy' in row && row.codebuddy
+                ? '只删除主代理账号，不影响关联的 CodeBuddy 账号、设置和会话历史。'
+                : '仅从账号列表移除，保留目录、凭据和历史记录。彻底清理需在「分组与清理」中单独确认。',
               onConfirm: () => {
                 setRemovingId(null);
                 setRemovalCheck(null);
@@ -529,7 +542,9 @@ export function AccountsPage({
             return next;
           })}
           removing={removingId === account.id}
-          removeUsage={removingId === account.id && !removeReason ? removalCheck : null}
+          removeUsage={removingId !== account.id ? null : removeReason || removalSource.current !== row
+            ? { loading: false, lines: [], hasRunning: false, blocked: removeReason ?? '账号状态已变化，请取消后重新检查占用。' }
+            : removalCheck}
           onCancelRemove={() => {
             ++removalSeqRef.current;
             setRemovingId(null);
@@ -554,6 +569,7 @@ export function AccountsPage({
               className={`cz-am-nav__item${k.kind === kind ? ' is-on' : ''}`}
               aria-selected={k.kind === kind}
               aria-controls="cz-mg-accounts"
+              disabled={!!removingId}
               onClick={() => { if (k.kind !== kind) onMap(null); onKind(k.kind); }}
             >
               <BrandIcon kind={k.kind} size={14} />

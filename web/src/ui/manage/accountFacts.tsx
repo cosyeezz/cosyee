@@ -5,6 +5,9 @@ import { loginExpiry, subscriptionEstimate } from '../usage/format';
 
 export function accountFacts(a: ManagedAccountView, row?: AccountRow) {
   const guest = a.place === 'vm';
+  const canRename = a.family === 'claude' ? !row?.isDefault && (a.kind !== 'api' || !!(row && 'codebuddy' in row && row.codebuddy))
+    : a.kind !== 'codex' || !row?.isDefault;
+  const canTest = a.loggedIn && !(a.kind === 'claude' && row?.login?.expiresAt != null && row.login.expiresAt <= Date.now());
   const quota = a.capabilities.supportsQuota && hasQuotaData(a.kind, {
     authMode: row && 'authMode' in row ? row.authMode : undefined,
     baseUrl: row && 'origin' in row ? row.origin : null,
@@ -14,7 +17,8 @@ export function accountFacts(a: ManagedAccountView, row?: AccountRow) {
     if (action.places && (!a.place || !action.places.includes(a.place))) return false;
     switch (action.name) {
       case 'reset-probe': case 'reset-probe-enabled':
-        return !guest && (a.kind === 'claude' || a.kind === 'agy' || quota) && a.loggedIn && !a.disabled;
+        return canTest && (a.kind === 'claude' || (a.kind === 'agy' && !guest)
+          || (a.kind === 'codex' && row?.family === 'codex' && row.authMode === 'chatgpt'));
       case 'manage-models': case 'models-view':
         return row && 'authType' in row && row.authType === 'custom' && !a.disabled;
       case 'model-map': return !(guest && a.kind === 'kiro');
@@ -23,7 +27,7 @@ export function accountFacts(a: ManagedAccountView, row?: AccountRow) {
       default: return true;
     }
   });
-  return { quota, actions };
+  return { quota, actions, canRename, canTest };
 }
 
 export function probeText(probe?: ResetProbeStatus) {

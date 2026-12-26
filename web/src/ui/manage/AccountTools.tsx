@@ -84,8 +84,10 @@ export function AccountTools({ client, kind, family, account, close, reload }: P
   return <Dialog title={title} dismiss="form" onClose={close}>
     <fieldset className="cz-mg-tools" disabled={busy || !!review}>
       {account ? <>
-        <TextField aria-label="备注" placeholder="备注" value={label} onChange={e => setLabel(e.target.value)} />
-        <Button onClick={() => run(() => client.setLabel(kind, id, label.trim()))}>保存备注</Button>
+        {facts?.canRename && <>
+          <TextField aria-label="备注" placeholder="备注" value={label} onChange={e => setLabel(e.target.value)} />
+          <Button onClick={() => run(() => client.setLabel(kind, id, label.trim()))}>保存备注</Button>
+        </>}
         <Button onClick={() => run(() => client.refresh(kind, id))}>刷新账号</Button>
         {!account.place && account.capabilities.places.map(place => <Button key={place} onClick={() => run(() => client.confirmInitialPlace(kind, id, place))}>
           位置设为{place === 'vm' ? '虚拟机' : '本机'}</Button>)}
