@@ -64,6 +64,7 @@ export function createClaudeAdapter(deps: ClaudeAdapterDeps): AccountAdapter {
         loginMethods: [
           {
             id: 'oauth',
+            authCode: 'optional',
             label: '浏览器登录',
             places,
             fields: [
@@ -71,7 +72,6 @@ export function createClaudeAdapter(deps: ClaudeAdapterDeps): AccountAdapter {
             ],
           },
         ],
-        needsAuthCode: false,
         supportsQuota: true,
         supportsRelogin: true,
         supportsTest: true,
@@ -126,20 +126,23 @@ export function createApiAdapter(deps: ApiAdapterDeps): AccountAdapter {
         loginMethods: [
           {
             id: 'apiKey',
+            authCode: 'none',
             label: '接口密钥',
             places,
             needsApiKey: true,
             fields: [
               { name: 'apiKey', label: 'API Key', type: 'secret', required: true },
               { name: 'baseUrl', label: '接口地址', type: 'url', required: false },
-              { name: 'authType', label: '认证头类型', type: 'select', required: false, options: ['apiKey', 'authToken'] },
+              { name: 'authType', label: '认证头类型', type: 'select', required: false, defaultValue: 'apiKey', options: [
+                { value: 'apiKey', label: 'x-api-key（官方接口）' },
+                { value: 'authToken', label: 'Bearer（多数兼容服务）' },
+              ] },
               { name: 'label', label: '备注名', type: 'text', required: false },
               { name: 'tag', label: '分组标签', type: 'text', required: false },
               { name: 'models', label: '模型映射', type: 'json', required: false },
             ],
           },
         ],
-        needsAuthCode: false,
         supportsQuota: false,
         supportsRelogin: true,
         supportsTest: true,

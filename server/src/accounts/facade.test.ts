@@ -171,7 +171,7 @@ function createDeferredDriver(opts?: { hangCancel?: boolean; hangCleanup?: boole
     ctx.onWaiting({
       url: SYNTH_URL,
       userCode: 'USER-1234',
-      needsAuthCode: ctx.kind === 'agy',
+      authCode: ctx.kind === 'agy' ? 'required' : ctx.kind === 'claude' ? 'optional' : 'none',
     });
     return {
       done,
@@ -530,7 +530,7 @@ describe('AccountFacade 能力契约、必填依赖与委托语义（A2/A3/A11/B
     ]);
     expect(caps.kiro.loginMethods.find(m => m.id === 'kiroIde')!.places).toEqual(['host']);
     expect(caps.agy.loginMethods.map(m => m.id)).toEqual(['oauth']);
-    expect(caps.agy.needsAuthCode).toBe(true);
+    expect(caps.agy.loginMethods[0]?.authCode).toBe('required');
     expect(caps.codex.loginMethods.map(m => m.id)).toEqual(['chatgpt', 'deviceAuth', 'apiKey']);
     expect(caps.pi.loginMethods.map(m => m.id)).toEqual(['oauth', 'apiKey', 'custom']);
     expect(caps.codebuddy.loginMethods.map(m => m.id)).toEqual(['browser', 'importLocal']);
@@ -1293,7 +1293,7 @@ describe('AccountFacade 返工2（第 1–15 项）', () => {
       adapterDeps: createFullAdapterDeps(root, db, {
         claude: {
           beginLogin: async ctx => {
-            ctx.onWaiting({ url: SYNTH_URL });
+            ctx.onWaiting({ url: SYNTH_URL, authCode: 'optional' });
             return {
               done: doneGate.promise,
               cancel: async () => {},
@@ -1392,7 +1392,7 @@ describe('AccountFacade 返工2（第 1–15 项）', () => {
         claude: {
           beginLogin: async ctx => {
             capturedDir = ctx.dir;
-            ctx.onWaiting({ url: SYNTH_URL });
+            ctx.onWaiting({ url: SYNTH_URL, authCode: 'optional' });
             return {
               done: doneGate.promise,
               cancel: async () => {},
@@ -1439,7 +1439,7 @@ describe('AccountFacade 返工2（第 1–15 项）', () => {
         claude: {
           beginLogin: async ctx => {
             dirA = ctx.dir;
-            ctx.onWaiting({ url: SYNTH_URL });
+            ctx.onWaiting({ url: SYNTH_URL, authCode: 'optional' });
             return {
               done: new Promise<AdapterLoginOutcome>(() => {}),
               cancel: async () => { throw new Error('kill failed'); },
@@ -1469,7 +1469,7 @@ describe('AccountFacade 返工2（第 1–15 项）', () => {
         claude: {
           beginLogin: async ctx => {
             dirB = ctx.dir;
-            ctx.onWaiting({ url: SYNTH_URL });
+            ctx.onWaiting({ url: SYNTH_URL, authCode: 'optional' });
             return {
               done: new Promise<AdapterLoginOutcome>(() => {}),
               cancel: () => new Promise<void>(() => {}),
@@ -2637,7 +2637,7 @@ describe('AccountFacade 返工4（第 1–10 项与 2048 种子随机交错）',
           beginLogin: async ctx => {
             let res!: (v: AdapterLoginOutcome) => void;
             const done = new Promise<AdapterLoginOutcome>(r => { res = r; });
-            ctx.onWaiting({ url: SYNTH_URL });
+            ctx.onWaiting({ url: SYNTH_URL, authCode: 'optional' });
             queueMicrotask(() => {
               res({
                 dir: ctx.dir,
@@ -2804,6 +2804,7 @@ describe('AccountFacade 返工4（第 1–10 项与 2048 种子随机交错）',
           beginLogin: async ctx => {
             ctx.onWaiting({
               url: SYNTH_URL,
+              authCode: 'optional',
               userCode: 'CODE-88',
               progress: '正在读取 C:\\Users\\dane\\secret\\token.json (Bearer tok_999999)',
               prompt: {
@@ -3108,7 +3109,7 @@ describe('AccountFacade 返工4（第 1–10 项与 2048 种子随机交错）',
     // api：authType 选项与 claude/accounts/index.ts saveApi 一致为 ['apiKey', 'authToken']
     const apiMethod = caps.api.loginMethods.find(m => m.id === 'apiKey')!;
     const authTypeField = apiMethod.fields.find(f => f.name === 'authType')!;
-    expect(authTypeField.options).toEqual(['apiKey', 'authToken']);
+    expect(authTypeField.options?.map(o => o.value)).toEqual(['apiKey', 'authToken']);
 
     // api：省略 baseUrl 时适配器入口自动补齐为 ''（对应 saveApi(baseUrl='')）
     const apiFlow = facade.startLogin({ kind: 'api', route: { place: 'host' }, apiKey: 'sk-test-12345678' });
@@ -3123,8 +3124,7 @@ describe('AccountFacade 返工4（第 1–10 项与 2048 种子随机交错）',
     const kiroBuilder = caps.kiro.loginMethods.find(m => m.id === 'builderId')!;
     expect(kiroBuilder.fields.find(f => f.name === 'region')).toMatchObject({ name: 'region', required: false });
 
-    // claude：虽 needsAuthCode=false（非必选），但 handle 提供 submitCode 时 submitLoginCode 可正常提交
-    expect(caps.claude.needsAuthCode).toBe(false);
+    expect(caps.claude.loginMethods[0]?.authCode).toBe('optional');
     const cFlow = facade.startLogin({ kind: 'claude', route: { place: 'host' } });
     const cLogin = await waitFor(() => claudeDriver.logins[0]);
     await facade.submitLoginCode(cFlow.flowId, 'OPTIONAL_CLAUDE_CODE');
@@ -3723,7 +3723,6 @@ describe('返工 5：独立复核必修项与补测', () => {
     type ExpectedMethod = {
       id: string;
       places: readonly AccountPlace[];
-      needsAuthCode?: boolean;
       needsApiKey?: boolean;
       fields: readonly ExpectedField[];
     };
@@ -3731,7 +3730,6 @@ describe('返工 5：独立复核必修项与补测', () => {
       family: AccountFamily;
       places: readonly AccountPlace[];
       canMoveLocalDefault: boolean;
-      needsAuthCode: boolean;
       supportsQuota: boolean;
       supportsRelogin: boolean;
       supportsTest: boolean;
@@ -3745,7 +3743,6 @@ describe('返工 5：独立复核必修项与补测', () => {
         family: 'claude',
         places: ['host', 'vm'],
         canMoveLocalDefault: true,
-        needsAuthCode: false,
         supportsQuota: true,
         supportsRelogin: true,
         supportsTest: true,
@@ -3759,7 +3756,6 @@ describe('返工 5：独立复核必修项与补测', () => {
         family: 'claude',
         places: ['host', 'vm'],
         canMoveLocalDefault: false,
-        needsAuthCode: false,
         supportsQuota: false,
         supportsRelogin: true,
         supportsTest: true,
@@ -3785,7 +3781,6 @@ describe('返工 5：独立复核必修项与补测', () => {
         family: 'claude',
         places: ['host', 'vm'],
         canMoveLocalDefault: false,
-        needsAuthCode: false,
         supportsQuota: true,
         supportsRelogin: true,
         supportsTest: true,
@@ -3828,7 +3823,6 @@ describe('返工 5：独立复核必修项与补测', () => {
         family: 'agy',
         places: ['host', 'vm'],
         canMoveLocalDefault: false,
-        needsAuthCode: true,
         supportsQuota: true,
         supportsRelogin: true,
         supportsTest: true,
@@ -3838,7 +3832,6 @@ describe('返工 5：独立复核必修项与补测', () => {
           {
             id: 'oauth',
             places: ['host', 'vm'],
-            needsAuthCode: true,
             fields: [{ name: 'label', type: 'text', required: false }],
           },
         ],
@@ -3847,7 +3840,6 @@ describe('返工 5：独立复核必修项与补测', () => {
         family: 'codex',
         places: ['host'],
         canMoveLocalDefault: true,
-        needsAuthCode: false,
         supportsQuota: true,
         supportsRelogin: true,
         supportsTest: true,
@@ -3871,7 +3863,6 @@ describe('返工 5：独立复核必修项与补测', () => {
         family: 'pi',
         places: ['host'],
         canMoveLocalDefault: false,
-        needsAuthCode: false,
         supportsQuota: false,
         supportsRelogin: true,
         supportsTest: true,
@@ -3913,7 +3904,6 @@ describe('返工 5：独立复核必修项与补测', () => {
         family: 'codebuddy',
         places: ['host'],
         canMoveLocalDefault: false,
-        needsAuthCode: false,
         supportsQuota: true,
         supportsRelogin: true,
         supportsTest: true,
@@ -3928,7 +3918,6 @@ describe('返工 5：独立复核必修项与补测', () => {
         family: 'dsh',
         places: ['host'],
         canMoveLocalDefault: false,
-        needsAuthCode: false,
         supportsQuota: true,
         supportsRelogin: true,
         supportsTest: true,
@@ -3953,11 +3942,13 @@ describe('返工 5：独立复核必修项与补测', () => {
     expect(Object.keys(caps).sort()).toEqual([...ACCOUNT_KINDS].sort());
     for (const kind of ACCOUNT_KINDS) {
       const actual = caps[kind];
+      for (const method of actual.loginMethods) {
+        expect(method.authCode).toBe(kind === 'claude' ? 'optional' : kind === 'agy' ? 'required' : 'none');
+      }
       const projected: ExpectedCap = {
         family: actual.family,
         places: actual.places,
         canMoveLocalDefault: actual.canMoveLocalDefault,
-        needsAuthCode: actual.needsAuthCode,
         supportsQuota: actual.supportsQuota,
         supportsRelogin: actual.supportsRelogin,
         supportsTest: actual.supportsTest,
@@ -3966,13 +3957,12 @@ describe('返工 5：独立复核必修项与补测', () => {
         loginMethods: actual.loginMethods.map(m => ({
           id: m.id,
           places: m.places,
-          ...(m.needsAuthCode !== undefined ? { needsAuthCode: m.needsAuthCode } : {}),
           ...(m.needsApiKey !== undefined ? { needsApiKey: m.needsApiKey } : {}),
           fields: m.fields.map(f => ({
             name: f.name,
             type: f.type,
             required: f.required,
-            ...(f.options !== undefined ? { options: f.options } : {}),
+            ...(f.options !== undefined ? { options: f.options.map(o => o.value) } : {}),
           })),
         })),
       };

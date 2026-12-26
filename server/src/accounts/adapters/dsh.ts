@@ -50,6 +50,7 @@ export function createDshAdapter(deps: DshAdapterDeps): AccountAdapter {
         loginMethods: [
           {
             id: 'account',
+            authCode: 'none',
             label: '浏览器登录',
             places,
             fields: [
@@ -58,17 +59,17 @@ export function createDshAdapter(deps: DshAdapterDeps): AccountAdapter {
           },
           {
             id: 'apiKey',
+            authCode: 'none',
             label: 'API Key',
             places,
             needsApiKey: true,
             fields: [
               { name: 'apiKey', label: 'API Key', type: 'secret', required: true },
-              { name: 'baseUrl', label: '接口地址', type: 'url', required: false },
+              { name: 'baseUrl', label: '接口地址', type: 'url', required: false, advanced: true, hint: '自定义地址不校验密钥，也不查询余额。' },
               { name: 'label', label: '备注名', type: 'text', required: false },
             ],
           },
         ],
-        needsAuthCode: false,
         supportsQuota: true,
         supportsRelogin: true,
         supportsTest: true,

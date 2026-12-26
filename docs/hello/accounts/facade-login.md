@@ -13,6 +13,8 @@ paths:
 
 ## 概要
 
+- 登录方式逐项声明 `authCode`，Claude 可选、Agy 必填，其他方式无独立授权码框。设备码给用户查看，不是让用户填回。等待时以 `waiting.authCode` 为准。字段可限制位置、下发默认值、提示及折叠选项；是否允许重登看账号行 `reloginProblem`。安装进度只读 `install.percent`，没有实测值时为 `null`。
+
 - **共用与服务端类型**：对外类型与无环境依赖常量统一位于 `shared/src/manage.ts`（经 `shared/src/index.ts` 导出），包含 8 种 `AccountKind`、`ACCOUNT_KIND_FAMILY`、`ACCOUNT_KIND_ENGINE`、`ACCOUNT_KIND_CONTINUITY`、`AccountPlace`、`Route`、`AccountCapabilities`、`AccountActionPayloadMap`、`LoginFlowStatus/View/Summary/Event`、`LoginInProgressInfo`、`RouteChangeResult`（含 `duplicate` 分支）、`RouteChangeOptions` 等；`server/src/accounts/types.ts` 仅保留服务端适配器契约（含 `defaultAccountDir()`）与 `resolveSupportedPlaces`（唯一读取 7b `ROUTE_HOST_ONLY_ENGINES`），无转出、无两份定义。
 - **适配器**：`server/src/accounts/adapters/` 为七类账号（含 `api` 子适配器）提供薄封装，统一要求必填依赖（`inspectDir`、`beginLogin`、`remove`、`setActive`、`setLabel`、`test`、`models`、动作回调及有额度类型的 `fetchRawQuota`），并实现 `defaultAccountDir()`（`claude` / `codex` 返回真实默认目录，其余类型明确报错），不保留「尚未装配」默认值。
 - **统一门面**：`server/src/accounts/facade.ts` 提供 `createAccountFacade`（`db`、`routeResolver`、`vmLifecycle`、`checkUsage`、`onDelegateDefaultChanged`、`purgeAccount`、`checkRoute`、`readNetworkBinding`、`setNetworkBinding`、`clearNetworkBinding` 及全量适配器全部必填）：

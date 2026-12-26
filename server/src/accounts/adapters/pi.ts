@@ -49,6 +49,7 @@ export function createPiAdapter(deps: PiAdapterDeps): AccountAdapter {
         loginMethods: [
           {
             id: 'oauth',
+            authCode: 'none',
             label: 'OAuth 登录',
             places,
             fields: [
@@ -58,6 +59,7 @@ export function createPiAdapter(deps: PiAdapterDeps): AccountAdapter {
           },
           {
             id: 'apiKey',
+            authCode: 'none',
             label: '接口密钥',
             places,
             needsApiKey: true,
@@ -69,6 +71,8 @@ export function createPiAdapter(deps: PiAdapterDeps): AccountAdapter {
           },
           {
             id: 'custom',
+            authCode: 'none',
+            description: '模型留空时，新增会自动读取模型列表，重登会沿用原范围。',
             label: '自定义兼容接口',
             places,
             needsApiKey: true,
@@ -80,7 +84,6 @@ export function createPiAdapter(deps: PiAdapterDeps): AccountAdapter {
             ],
           },
         ],
-        needsAuthCode: false,
         supportsQuota: false,
         supportsRelogin: true,
         supportsTest: true,

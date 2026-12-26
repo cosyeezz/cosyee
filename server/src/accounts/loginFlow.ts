@@ -1511,6 +1511,7 @@ export class LoginFlowManager {
       targetAccountId: flow.targetAccountId,
       accountId: flow.accountId,
       status: flow.status,
+      ...(flow.status === 'installing' ? { install: { percent: null } } : {}),
       ...(flow.waiting ? { waiting: { ...flow.waiting } } : {}),
       ...(flow.duplicate ? { duplicate: { ...flow.duplicate } } : {}),
       error: flow.error,

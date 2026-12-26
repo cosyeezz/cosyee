@@ -324,6 +324,7 @@ export function createAccountFacade(deps: AccountFacadeDeps): AccountFacade {
       shown: row.shown,
       movedTo: row.movedTo ?? null,
       capabilities: caps,
+      reloginProblem: caps.supportsRelogin ? null : '此类账号不支持重新登录，请移除后重新添加',
     };
   }
 

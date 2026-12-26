@@ -51,6 +51,7 @@ export function createCodebuddyAdapter(deps: CodebuddyAdapterDeps): AccountAdapt
         loginMethods: [
           {
             id: 'browser',
+            authCode: 'none',
             label: '浏览器登录',
             places,
             fields: [
@@ -59,6 +60,8 @@ export function createCodebuddyAdapter(deps: CodebuddyAdapterDeps): AccountAdapt
           },
           {
             id: 'importLocal',
+            authCode: 'none',
+            description: '复制本机登录状态，重新登录成功后会覆盖原凭据。',
             label: '导入本机登录',
             places: ['host'],
             fields: [
@@ -66,7 +69,6 @@ export function createCodebuddyAdapter(deps: CodebuddyAdapterDeps): AccountAdapt
             ],
           },
         ],
-        needsAuthCode: false,
         supportsQuota: true,
         supportsRelogin: true,
         supportsTest: true,

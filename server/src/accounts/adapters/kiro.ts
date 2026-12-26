@@ -55,6 +55,8 @@ export function createKiroAdapter(deps: KiroAdapterDeps): AccountAdapter {
         loginMethods: [
           {
             id: 'google',
+            authCode: 'none',
+            description: '不同登录方式的身份与套餐不共享。',
             label: 'Google 登录',
             places,
             fields: [
@@ -63,6 +65,8 @@ export function createKiroAdapter(deps: KiroAdapterDeps): AccountAdapter {
           },
           {
             id: 'github',
+            authCode: 'none',
+            description: '不同登录方式的身份与套餐不共享。',
             label: 'GitHub 登录',
             places,
             fields: [
@@ -71,25 +75,28 @@ export function createKiroAdapter(deps: KiroAdapterDeps): AccountAdapter {
           },
           {
             id: 'builderId',
+            authCode: 'none',
             label: 'AWS Builder ID',
             places,
             fields: [
-              { name: 'region', label: '区域', type: 'text', required: false },
+              { name: 'region', label: '区域', type: 'text', required: false, defaultValue: 'us-east-1', places: ['host'] },
               { name: 'label', label: '备注名', type: 'text', required: false },
             ],
           },
           {
             id: 'idc',
+            authCode: 'none',
             label: 'AWS IAM Identity Center',
             places,
             fields: [
               { name: 'startUrl', label: 'Start URL', type: 'url', required: true },
-              { name: 'region', label: '区域', type: 'text', required: false },
+              { name: 'region', label: '区域', type: 'text', required: false, defaultValue: 'us-east-1' },
               { name: 'label', label: '备注名', type: 'text', required: false },
             ],
           },
           {
             id: 'kiroIde',
+            authCode: 'none',
             label: '导入 Kiro IDE 本机登录',
             places: ['host'],
             fields: [
@@ -98,6 +105,7 @@ export function createKiroAdapter(deps: KiroAdapterDeps): AccountAdapter {
           },
           {
             id: 'kiroCli',
+            authCode: 'none',
             label: '导入 Kiro CLI 本机登录',
             places: ['host'],
             fields: [
@@ -106,6 +114,7 @@ export function createKiroAdapter(deps: KiroAdapterDeps): AccountAdapter {
           },
           {
             id: 'apiKey',
+            authCode: 'none',
             label: 'API Key',
             places: ['host'],
             needsApiKey: true,
@@ -115,7 +124,6 @@ export function createKiroAdapter(deps: KiroAdapterDeps): AccountAdapter {
             ],
           },
         ],
-        needsAuthCode: false,
         supportsQuota: true,
         supportsRelogin: true,
         supportsTest: true,
