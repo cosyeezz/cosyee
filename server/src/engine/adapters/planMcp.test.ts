@@ -161,6 +161,14 @@ it.each([{ kind: 'delegate' as const, unattended: true }, { unattended: true }])
   await session.close();
 });
 
+it('Codex：显式可交互的委派按“有人能回答”处理，外部服务每次都问宿主', async () => {
+  const f = await fixture('codex');
+  const session = await f.start({ kind: 'delegate', unattended: false, resources: { ...f.spec.resources, mcp: [demo] } });
+  const config = (await f.wire()).find(l => l.method === 'thread/start')!.params.config;
+  expect(config['mcp_servers.demo'].default_tools_approval_mode).toBe('prompt');
+  await session.close();
+});
+
 it('Claude：计划模式现查只读声明，命令行报告的模式优先，查不到就拒绝', async () => {
   const root = await fs.mkdtemp(path.join(os.tmpdir(), 'claude-plan-'));
   const cli = new FakeClaude(root);
