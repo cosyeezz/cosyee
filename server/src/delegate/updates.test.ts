@@ -30,7 +30,7 @@ function setup() {
   const session = vi.fn();
   const route = () => updates.route(item, tried, undefined);
   const cb = updates.callbacks(item, tried, route, session);
-  return { job, tried, host, updates, item, route, cb, session, table };
+  return { job, gen, tried, host, updates, item, route, cb, session, table };
 }
 
 it.each([false, true])('控制器已清空时停止确认只为本代推送证据，已换代=%s', replaced => {
@@ -42,6 +42,16 @@ it.each([false, true])('控制器已清空时停止确认只为本代推送证�
   cb.onStopEvidence!('interrupted');
   expect(host.changed).toHaveBeenCalledTimes(replaced ? 0 : 1);
   expect(table.list()[0]?.stopEvidence).toBe(replaced ? undefined : 'interrupted');
+});
+
+it.each([['停止', 1], ['暂停作废', 0], ['换代', 0]] as const)('%s后才到的会话登记 %i 次', (mode, times) => {
+  const { job, gen, cb, session } = setup();
+  job.state = mode === '停止' ? 'stopped' : 'resuming';
+  if (mode === '暂停作废') gen.retired = true;
+  if (mode === '换代') job.gen = newGen();
+  cb.onSession!('late', 'b');
+  expect(session).toHaveBeenCalledTimes(times);
+  expect(gen.activeBackendSessionId === 'late').toBe(times === 1);
 });
 
 it('流式文字同步截取上限和尾巴，每段只触发一次尾部变化', () => {

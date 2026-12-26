@@ -179,7 +179,8 @@ export class RunUpdates {
       onSession: (backendSessionId, accountId) => {
         tried.sessionId = backendSessionId;
         if (accountId) tried.accountId = accountId;
-        if (!item.live()) return;
+        // 停止后才到的会话仍要登记，之后才能续接；换代或暂停作废的不登记。
+        if (job.gen !== gen || gen.retired) return;
         gen.activeBackendSessionId = backendSessionId;
         if (accountId) gen.activeAccountId = accountId;
         session(accountId);
