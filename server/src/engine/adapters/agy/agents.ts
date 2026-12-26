@@ -6,6 +6,7 @@ import { lstat, mkdir, readFile, rename, unlink, writeFile } from 'node:fs/promi
 import path from 'node:path';
 import { HOST_BLOCKED_TOOLS_BY_ENGINE, isHostBlockedTool, isLockedTool, type DelegateTuningPolicy } from '@cosyee/shared';
 import { fault, type DriverStart, type ResolvedResources } from '../../contract.js';
+import { buildSessionSpec } from '../../spec.js';
 import { declaredReadOnly } from '../../resources/planMcp.js';
 import { toolAllowed } from '../../resources/tools.js';
 import { effectivePolicy } from '../codex/common/resources.js';
@@ -65,14 +66,24 @@ export function agyDelegateEffectiveTools(tuning?: DelegateTuningPolicy): string
   return [...new Set([...AGY_DELEGATE_TOOLS, ...added])].filter((id) => !denied.has(id));
 }
 
-export function agyAgentTools(spec: Pick<DriverStart, 'kind' | 'resources' | 'unattended'> & { ephemeral?: boolean }): string[] {
+export function agyAgentTools(spec: Pick<DriverStart, 'kind' | 'resources' | 'unattended' | 'spec'> & { ephemeral?: boolean }): string[] {
+  const sessionSpec = spec.spec ?? buildSessionSpec({
+    engine: 'agy',
+    mode: spec.kind,
+    cwd: '',
+    account: { type: 'agy', machine: 'local', accountId: '' },
+    unattended: spec.unattended,
+    ephemeral: spec.ephemeral,
+    toolPolicy: spec.resources.tools,
+    tuning: spec.resources.tuning,
+  });
   let base: string[];
-  if (spec.kind === 'delegate') {
-    base = agyDelegateEffectiveTools(!spec.ephemeral ? spec.resources.tuning : undefined);
+  if (sessionSpec.launch.pool === 'task') {
+    base = agyDelegateEffectiveTools(sessionSpec.persistence !== 'ephemeral' ? spec.resources.tuning : undefined);
   } else {
     base = [...AGY_INTERACTIVE_TOOLS];
   }
-  const policy = effectivePolicy(spec.resources.tools, spec.unattended);
+  const policy = effectivePolicy(spec.resources.tools, !sessionSpec.policy.interactive);
   return base.filter((id) =>
     !isHostBlockedTool(id, 'agy') &&
     toolAllowed(policy, id, toolCategoryFor(id), isLockedTool(id, 'agy')),
@@ -112,7 +123,7 @@ export function agyAgentForTools(tools: readonly string[], kind: 'policy' | 'sum
   return { name, tools: sorted, content: agentContent(name, sorted, kind === 'summary' ? SUMMARY_BODY : AGENT_BODY) };
 }
 
-export function agyAgentForSpec(spec: Pick<DriverStart, 'kind' | 'resources' | 'unattended'> & { ephemeral?: boolean }): AgyAgent {
+export function agyAgentForSpec(spec: Pick<DriverStart, 'kind' | 'resources' | 'unattended' | 'spec'> & { ephemeral?: boolean }): AgyAgent {
   return agyAgentForTools(agyAgentTools(spec));
 }
 

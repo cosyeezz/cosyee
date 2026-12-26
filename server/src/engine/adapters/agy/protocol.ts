@@ -4,6 +4,7 @@ import { closeSync, lstatSync, openSync, readSync } from 'node:fs';
 import { mkdir, open, opendir, unlink } from 'node:fs/promises';
 import type { EngineModel, QuotaWindow } from '@cosyee/shared';
 import { fault, type DriverAccount, type DriverContext, type DriverMessage, type DriverStart } from '../../contract.js';
+import { resolveDriverSpec } from '../../spec.js';
 import { childEnv, locate, Rpc, type Cli, type Json } from '../codex/common/rpc.js';
 import { expand, identityEnv, imageBlock, instructions, isUnattended, type Bridge } from '../codex/common/resources.js';
 
@@ -66,17 +67,18 @@ export function agyAutoCompactOverride(value?: number | string): string | undefi
 
 export async function spawnAgy(ctx: DriverContext, cli: Cli | undefined, a: DriverAccount, spec?: DriverStart, hook?: string,
   agent?: string, autoCompactThreshold?: number | string) {
-  const delegate = spec?.kind === 'delegate';
+  const sessionSpec = spec ? resolveDriverSpec('agy', spec) : undefined;
+  const skipPermissions = Boolean(sessionSpec?.launch.skipPermissions);
   const override = agyAutoCompactOverride(autoCompactThreshold);
   // 每个进程都传 --log-file，落在 Cosyee 管理账号目录的 log 下；agy 的 fallback / unknown component 只写日志。
   const logFile = path.join(a.home, 'log', 'cosyee-acp-' + randomUUID() + '.log');
   await mkdir(path.dirname(logFile), { recursive: true });
-  const args = ['acp', ...(delegate ? ['--dangerously-skip-permissions'] : []), ...(agent ? ['--agent', agent] : []),
+  const args = ['acp', ...(skipPermissions ? ['--dangerously-skip-permissions'] : []), ...(agent ? ['--agent', agent] : []),
     '--gemini-dir', path.dirname(a.home), '--app-data-dir', path.basename(a.home), '--log-file', logFile];
   const rpc = new Rpc(ctx, await locate(ctx, 'agy', cli), args, spec?.cwd ?? ctx.workDir, {
     ...childEnv(a), AGY_CLI_FORCE_FILE_TOKEN_STORAGE: '1',
     AGY_CLI_AUTO_COMPACT_OVERRIDE: override,
-    ...(spec && { ...identityEnv(spec), COSYEE_AGY_MAIN_HOOK: hook }),
+    ...(sessionSpec && { ...identityEnv(sessionSpec), COSYEE_AGY_MAIN_HOOK: hook }),
   }, true);
   logStates.set(rpc, { file: logFile, offset: 0, carry: '', listeners: new Set() });
   return rpc;
@@ -256,7 +258,8 @@ export function load(rpc: Rpc, cwd: string, spec?: DriverStart, url?: string) {
     mcpServers.push(s.transport === 'stdio' ? { name: s.name, command: s.command, args: s.args ?? [], env: pairs(s.env) } :
       { name: s.name, type: s.transport, url: s.url, headers: pairs(s.headers) });
   }
-  const append = spec && [spec.kind === 'delegate' && 'Execute the assigned task directly using the available tools.',
+  const sessionSpec = spec ? resolveDriverSpec('agy', spec) : undefined;
+  const append = spec && [sessionSpec?.launch.pool === 'task' && 'Execute the assigned task directly using the available tools.',
     instructions(spec)].filter(Boolean).join('\n\n');
   return rpc.call(spec?.native ? 'session/load' : 'session/new', {
     sessionId: spec?.native?.id, cwd, mcpServers, ...(spec && { _meta: { antigravity: { systemPrompt: { append } } } }),
