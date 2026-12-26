@@ -4,133 +4,133 @@
       "from": "server/src/engine/adapters/agy/host.ts",
       "to": "server/src/accounts/agy.ts",
       "kind": "type",
-      "reason": "适配器直接读取账号模块，改由位置解析与凭据接口注入后清除"
+      "reason": "宿主投影仅引用账号服务类型，等 8a 账号门面"
     },
     {
       "from": "server/src/engine/adapters/agy/host.ts",
       "to": "server/src/cli/process.ts",
       "kind": "value",
-      "reason": "适配器引用旧 Claude 进程/提示/通知工具，迁入适配器内部或由会话层注入后清除"
+      "reason": "Agy 定位需 isFile；等 7b 收口进程工具"
     },
     {
       "from": "server/src/engine/adapters/agy/host.ts",
       "to": "server/src/delegate/agy.ts",
       "kind": "value",
-      "reason": "适配器复用旧委派协议/工具，下沉到 engine/shared 或适配器内部后清除"
+      "reason": "Agy 定位依赖 cli/process 的查找缓存与文件检测，等 7b"
     },
     {
       "from": "server/src/engine/adapters/agy/index.ts",
       "to": "server/src/accounts/isolated.ts",
       "kind": "value",
-      "reason": "适配器直接读取账号模块，改由位置解析与凭据接口注入后清除"
+      "reason": "识别隔离账号目录，等 8a 账号门面与 7b 位置解析"
     },
     {
       "from": "server/src/engine/adapters/agy/index.ts",
       "to": "server/src/delegate/migrate/agy.ts",
       "kind": "value",
-      "reason": "适配器复用旧委派协议/工具，下沉到 engine/shared 或适配器内部后清除"
+      "reason": "迁移依赖 paths 的 Agy 账号根目录，等 8a/7b"
     },
     {
       "from": "server/src/engine/adapters/agy/index.ts",
       "to": "server/src/paths.ts",
       "kind": "value",
-      "reason": "依赖路径工具，抽离纯路径函数或由外层注入后清除"
+      "reason": "账号根目录、路径编码或标识校验，等 8a/7b 收口"
     },
     {
       "from": "server/src/engine/adapters/claude/accounts.ts",
       "to": "server/src/accounts/api-config.ts",
       "kind": "value",
-      "reason": "适配器直接读取账号模块，改由位置解析与凭据接口注入后清除"
+      "reason": "Claude 启动需要读取 API 设置与模型映射，等 8a 账号门面"
     },
     {
       "from": "server/src/engine/adapters/claude/accounts.ts",
       "to": "server/src/accounts/isolated.ts",
       "kind": "value",
-      "reason": "适配器直接读取账号模块，改由位置解析与凭据接口注入后清除"
+      "reason": "识别隔离账号目录，等 8a 账号门面与 7b 位置解析"
     },
     {
       "from": "server/src/engine/adapters/claude/accounts.ts",
       "to": "server/src/paths.ts",
       "kind": "value",
-      "reason": "依赖路径工具，抽离纯路径函数或由外层注入后清除"
+      "reason": "账号根目录、路径编码或标识校验，等 8a/7b 收口"
     },
     {
       "from": "server/src/engine/adapters/claude/history.ts",
       "to": "server/src/paths.ts",
       "kind": "value",
-      "reason": "依赖路径工具，抽离纯路径函数或由外层注入后清除"
+      "reason": "账号根目录、路径编码或标识校验，等 8a/7b 收口"
     },
     {
       "from": "server/src/engine/adapters/claude/history.ts",
       "to": "server/src/transcript.ts",
       "kind": "value",
-      "reason": "直接读取转录解析，改由会话层读取历史后清除"
+      "reason": "历史分页与转录解析仍由会话层提供，等 2b"
     },
     {
       "from": "server/src/engine/adapters/claude/session.ts",
       "to": "server/src/claude/notices.ts",
       "kind": "value",
-      "reason": "适配器引用旧 Claude 进程/提示/通知工具，迁入适配器内部或由会话层注入后清除"
+      "reason": "计划批准通知文本仍由 Claude 会话层提供，等 2b"
     },
     {
       "from": "server/src/engine/adapters/claude/session.ts",
       "to": "server/src/claude/promptStore.ts",
       "kind": "value",
-      "reason": "适配器引用旧 Claude 进程/提示/通知工具，迁入适配器内部或由会话层注入后清除"
+      "reason": "交互提问需 sanitizeQuestions，等 2b 会话层收口"
     },
     {
       "from": "server/src/engine/adapters/claude/session.ts",
       "to": "server/src/scheduler/index.ts",
       "kind": "type",
-      "reason": "仅引用定时任务类型，改用会话属性声明后清除"
+      "reason": "空闲回收只用 Scheduler 的 upsertKeyed 和 unregister 类型，直引 scheduler/engine 仍越界"
     },
     {
       "from": "server/src/engine/adapters/codebuddy/host.ts",
       "to": "server/src/accounts/codebuddy.ts",
       "kind": "type",
-      "reason": "适配器直接读取账号模块，改由位置解析与凭据接口注入后清除"
+      "reason": "宿主投影仅引用账号服务类型，等 8a 账号门面"
     },
     {
       "from": "server/src/engine/adapters/codebuddy/host.ts",
       "to": "server/src/delegate/codebuddy.ts",
       "kind": "value",
-      "reason": "适配器复用旧委派协议/工具，下沉到 engine/shared 或适配器内部后清除"
+      "reason": "CodeBuddy 定位依赖 cli/process 与代理环境，等 7b"
     },
     {
       "from": "server/src/engine/adapters/codex/common/host.ts",
       "to": "server/src/accounts/isolated.ts",
       "kind": "value",
-      "reason": "适配器直接读取账号模块，改由位置解析与凭据接口注入后清除"
+      "reason": "识别隔离账号目录，等 8a 账号门面与 7b 位置解析"
     },
     {
       "from": "server/src/engine/adapters/codex/index.ts",
       "to": "server/src/delegate/migrate/codex.ts",
       "kind": "value",
-      "reason": "适配器复用旧委派协议/工具，下沉到 engine/shared 或适配器内部后清除"
+      "reason": "迁移依赖 paths 的 Codex 账号根目录与标识校验，等 8a/7b"
     },
     {
       "from": "server/src/engine/adapters/codex/index.ts",
       "to": "server/src/paths.ts",
       "kind": "value",
-      "reason": "依赖路径工具，抽离纯路径函数或由外层注入后清除"
+      "reason": "账号根目录、路径编码或标识校验，等 8a/7b 收口"
     },
     {
       "from": "server/src/engine/adapters/dsh/host.ts",
       "to": "server/src/accounts/dsh.ts",
       "kind": "type",
-      "reason": "适配器直接读取账号模块，改由位置解析与凭据接口注入后清除"
+      "reason": "宿主投影仅引用账号服务类型，等 8a 账号门面"
     },
     {
       "from": "server/src/engine/adapters/dsh/host.ts",
       "to": "server/src/delegate/dsh.ts",
       "kind": "value",
-      "reason": "适配器复用旧委派协议/工具，下沉到 engine/shared 或适配器内部后清除"
+      "reason": "dsh 定位及 Node 探测依赖 cli/process 与 paths，等 7b"
     },
     {
       "from": "server/src/engine/adapters/dsh/profile.ts",
       "to": "server/src/codebuddy/native/codebuddy/models.ts",
       "kind": "value",
-      "reason": "复用原生模型目录常量，下沉到共享模型定义后清除"
+      "reason": "dsh 网关复用带思考档位和输入能力转换的原生模型目录函数，非纯常量"
     }
   ],
   "R2": [
@@ -431,12 +431,12 @@
     },
     {
       "file": "server/src/ledger/collect/delegate.ts",
-      "count": 8,
+      "count": 1,
       "reason": "服务端模块按引擎名分支，改查引擎能力声明后清除"
     },
     {
       "file": "server/src/ledger/windows.ts",
-      "count": 9,
+      "count": 2,
       "reason": "服务端模块按引擎名分支，改查引擎能力声明后清除"
     },
     {
@@ -531,7 +531,7 @@
     },
     {
       "file": "shared/src/protocol.ts",
-      "count": 13,
+      "count": 10,
       "reason": "前后端共享常量与类型按引擎名映射，统一到引擎元数据表后清除"
     },
     {

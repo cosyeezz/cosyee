@@ -1,11 +1,11 @@
 // 会话头像：立绘按「引擎 / 状态」取图，外侧叠共用的状态角标。SVG 含渐变与裁剪 id 和小尺寸规则，必须用 <img>，不能内联。
 import type { CSSProperties } from 'react'
-import type { DelegateBackendId, SessionSummary } from '@cosyee/shared'
+import { ENGINE_LABELS, type DelegateBackendId, type SessionSummary } from '@cosyee/shared'
 import './SessionAvatar.css'
 
 const art = import.meta.glob<string>('./portraits/**/*.svg', { eager: true, query: '?url', import: 'default' })
 export const ENGINE_LABEL: Record<DelegateBackendId, string> = {
-  claude: 'Claude', agy: 'Agy', pi: 'Pi', codex: 'Codex', kirocli: 'Kiro', codebuddy: 'CodeBuddy', dsh: 'DSH',
+  ...ENGINE_LABELS, agy: 'Agy', kirocli: 'Kiro', dsh: 'DSH',
 }
 const labels = {
   idle: '空闲', running: '执行中', waiting: '等待后台', attention: '需要你处理',

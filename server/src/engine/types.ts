@@ -1,4 +1,5 @@
 // 主会话引擎的公开面，由 engine/host/mainEngine.ts 实现，Manager 只通过它操作会话。
+import { MAIN_ENGINES, MAIN_ENGINE_IDS } from '@cosyee/shared';
 import type {
   PendingPrompt,
   PromptReply,
@@ -75,8 +76,8 @@ export const acpCaps: EngineCaps = {
   models: async () => [],
 };
 
-export const ACP_ENGINES = ['codebuddy', 'dsh', 'kirocli'] as const;
-export type AcpEngineId = (typeof ACP_ENGINES)[number];
+export type AcpEngineId = { [K in EngineId]: (typeof MAIN_ENGINES)[K]['acp'] extends true ? K : never }[EngineId];
+export const ACP_ENGINES: readonly AcpEngineId[] = MAIN_ENGINE_IDS.filter((id): id is AcpEngineId => MAIN_ENGINES[id].acp);
 /** 经 ACP 接入、只能由新引擎运行的三家 */
 export const isAcpEngine = (engine: string): engine is AcpEngineId => (ACP_ENGINES as readonly string[]).includes(engine);
 

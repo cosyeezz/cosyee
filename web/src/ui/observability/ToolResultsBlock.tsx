@@ -1,4 +1,5 @@
 // 健康页的“大结果截短”：近 30 天省了多少、模型回查得多不多。服务端没有这个接口时不显示。
+import { ENGINE_LABELS } from '@cosyee/shared';
 import { useEffect, useState } from 'react';
 
 type Group = {
@@ -8,7 +9,7 @@ type Group = {
 type Stats = { days: number; total: Group; engines: Group[] };
 
 const engineNames: Record<string, string> = {
-  claude: 'Claude', codex: 'Codex', pi: 'Pi', agy: 'Antigravity', codebuddy: 'CodeBuddy', dsh: 'DSH', kirocli: 'Kiro CLI', unknown: '未知引擎',
+  ...ENGINE_LABELS, dsh: 'DSH', unknown: '未知引擎',
 };
 const tokens = (n: number) => n >= 1e6 ? `${(n / 1e6).toFixed(1)}M` : n >= 1e3 ? `${(n / 1e3).toFixed(1)}k` : String(n);
 const percent = (part: number, whole: number) => `${Math.round(part / whole * 100)}%`;
