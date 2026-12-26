@@ -591,7 +591,42 @@ describe('createVmLifecycle', () => {
     expect(fake.stopCalls).toBe(0);
     broken = false;
     await lc.refreshPolicy!();
-    await advance(60_000);
+    await advance(59_999);
+    expect(fake.stopCalls).toBe(0);
+    await advance(1);
+    expect(fake.stopCalls).toBe(1);
+    await lc.shutdown();
+  });
+
+  it.each(['读取恢复', '刷新关闭常驻', '保存关闭常驻'])('%s时有后台占用，释放后仍重新计满空闲时间', async kind => {
+    const fake = createFakeVm();
+    const { clock, advance } = createFakeClock();
+    let broken = false;
+    let policy = { idleMinutes: 1, resident: kind !== '读取恢复' };
+    const lc = createVmLifecycle({ vm: fake.vm, clock, policyStore: {
+      async read() {
+        if (broken) throw new Error('EACCES');
+        return policy;
+      },
+      async write(next) { policy = next; },
+    } });
+    await lc.start();
+    if (kind === '读取恢复') {
+      broken = true;
+      await expect(lc.refreshPolicy!()).rejects.toThrow('无法读取');
+    }
+    await advance(15 * 60_000);
+    const lease = await lc.acquire({ kind: 'account-test', id: 'q1' }, { start: false });
+    broken = false;
+    if (kind === '保存关闭常驻') await lc.setPolicy({ resident: false });
+    else {
+      policy = { idleMinutes: 1, resident: false };
+      await lc.refreshPolicy!();
+    }
+    lease.release();
+    await advance(59_999);
+    expect(fake.stopCalls).toBe(0);
+    await advance(1);
     expect(fake.stopCalls).toBe(1);
     await lc.shutdown();
   });
