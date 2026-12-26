@@ -6,8 +6,9 @@ import { delegatePromptEvent } from '../systemPrompt/delegate.js';
 import type { Json } from '../transcript.js';
 import type { RunAttempt } from './attempt.js';
 import type { BackendRunOptions } from './backend.js';
-import { FILE_CHANGE_KINDS, TAIL_MAX, TURN_TEXT_MAX } from './format.js';
-import { isActiveState, type Gen, type Job, type QItem } from './jobTypes.js';
+import type { DelegateJobsOptions, DelegateProgressNotice } from './jobs.js';
+import { formatProgressText, FILE_CHANGE_KINDS, TAIL_MAX, TURN_TEXT_MAX } from './format.js';
+import { type DelegateLongRunInfo, type DelegateWarnKind, isActiveState, type Gen, type Job, type QItem } from './jobTypes.js';
 import { agentParamsEvent, delegateRouteEvent, delegateWarnEvent } from './mcp.js';
 import type { DelegatePersistence } from './persistence.js';
 import type { TurnRecovery } from './recovery.js';
@@ -302,5 +303,65 @@ export class RunUpdates {
       this.host.monitor.cancelOpen({ jobId: gen.jobId });
     }
     if (progress) item.emit(progress.finish());
+  }
+}
+
+export class RunNotices {
+  constructor(private readonly o: Pick<DelegateJobsOptions, 'onProgress' | 'monitor' | 'onLongRun' | 'sessionId'>, private readonly h: {
+    now(): number;
+    closed(): boolean;
+    warnTokens: number;
+    warnAfterMs: number;
+    longContextTokens: number;
+    longJobMs: number;
+    silentJobMs: number;
+  }) {}
+
+  /** 超过阈值：后台任务给主代理推一次进度提醒。前台调用期间主代理在等工具结果，提醒送到了也没法处理，不发 */
+  warn(job: Job, kind: DelegateWarnKind): void {
+    if (!this.o.onProgress || this.h.closed() || !job.background || job.warned.has(kind)) return;
+    job.warned.add(kind);
+    const now = this.h.now();
+    const contextTokens = job.lastContextTokens;
+    const n: Omit<DelegateProgressNotice, 'text'> = {
+      conversationId: job.conversationId,
+      toolUseId: job.toolUseId,
+      description: job.description,
+      kind,
+      ...(contextTokens !== undefined ? { contextTokens } : {}),
+      elapsedMs: Math.max(0, now - job.runningSince),
+    };
+    const running = this.o.monitor?.runningFor(job.gen.jobId);
+    const current = running
+      ? { summary: running.summary || running.tool, runningMs: Math.max(0, now - running.startedAt) }
+      : undefined;
+    try {
+      this.o.onProgress({ ...n, text: formatProgressText(n, kind === 'tokens' ? this.h.warnTokens : this.h.warnAfterMs, current) });
+    } catch { /* 提醒失败不影响委派 */ }
+  }
+
+  /** 当前上下文占用超长或单次运行过久：每代每类最多上报一次，供自我优化分析 */
+  reportLongRun(job: Job, gen: Gen, kind: DelegateLongRunInfo['kind'], contextTokens?: number): void {
+    if (!this.o.onLongRun || this.h.closed() || gen.longRunReported.has(kind)) return;
+    gen.longRunReported.add(kind);
+    const now = this.h.now();
+    try {
+      this.o.onLongRun(
+        {
+          kind,
+          sessionId: this.o.sessionId ?? '',
+          jobId: gen.jobId,
+          ...(job.conversationId ? { conversationId: job.conversationId } : {}),
+          backend: gen.backendId || job.ctx?.backend.id || 'unknown',
+          ...(contextTokens !== undefined ? { contextTokens } : {}),
+          elapsedMs: Math.max(0, now - job.runningSince),
+          threshold: kind === 'long_context' ? this.h.longContextTokens : kind === 'silent' ? this.h.silentJobMs : this.h.longJobMs,
+          description: job.description,
+          prompt: gen.prompt || job.originalPrompt,
+          at: now,
+        },
+        job.agent.name,
+      );
+    } catch { /* 上报失败不影响委派 */ }
   }
 }
