@@ -42,7 +42,10 @@ import {
 } from './dsh-status.js';
 import { accountUseCount, acquireAccountDiagnosticUse, acquireAccountUse, assertAccountAvailable, type AccountUseLease } from './account-purge.js';
 import { AuthFileRollbackError, lstat, replaceAuthFiles, cleanupEmptyAccountDirs } from './fs.js';
-import { allocateStagingDir, cleanupStagingDirs, discardStagingDir, hasStagingMarker } from './loginStaging.js';
+import { fault } from '../engine/contract.js';
+import type { AccountPlace } from '@cosyee/shared';
+import type { AdapterInspection, AdapterLoginContext, AdapterLoginHandle, AdapterLoginOutcome } from './types.js';
+import { commitStagedAccount, allocateStagingDir, cleanupStagingDirs, discardStagingDir, hasStagingMarker } from './loginStaging.js';
 import {
   TEST_TIMEOUT_MS,
   cleanupDshSessionFile,
@@ -96,6 +99,7 @@ export type DshProbeResult =
   | { kind: 'error' };
 
 interface LoginTarget {
+  adapter?: boolean;
   use?: AccountUseLease;
   id: string;
   dir: string;
@@ -104,6 +108,7 @@ interface LoginTarget {
 }
 
 interface LoginJob {
+  adapter?: { ctx: AdapterLoginContext; resolve(result: AdapterLoginOutcome): void; reject(error: Error): void };
   state: AccountLogin;
   method: DshLoginMethod;
   loginDir: string;
@@ -812,6 +817,22 @@ export class DshAccounts {
     return { ...this.login.state };
   }
 
+  reloginProblem(id: string): string | null {
+    const row = this.db.get({ family: 'dsh', id });
+    if (id === 'default' || !row || row.removedAt !== null || row.hiddenIdentity) return '这个账号不支持重新登录';
+    if (row.place === 'vm') return 'DeepSeek 账号只能在本机登录';
+    if (!row.dir || !fs.statSync(row.dir, { throwIfNoEntry: false })?.isDirectory()) return '账号目录不存在，请重新添加';
+    return null;
+  }
+
+  async inspectAccountDir(dir: string, place: AccountPlace): Promise<AdapterInspection> {
+    const creds = place === 'host' ? readDshCredentials(dir) : null;
+    if (!creds?.authMode) return { loggedIn: false, identityHash: null };
+    if (creds.authMode === 'account') return { loggedIn: true, identityHash: null };
+    const base = readDshAccountMeta(dir)?.baseUrl;
+    return { loggedIn: !!creds.apiKey, identityHash: creds.apiKey ? hashDshApiKey(base ? `${creds.apiKey}@${base}` : creds.apiKey) : null };
+  }
+
   private loginTarget(id: string, expected?: LoginTarget, job?: LoginJob): LoginTarget {
     if (id === 'default' || !ACCOUNT_ID_RE.test(id)) throw new HttpError(404, '账号不存在');
     const key = { family: 'dsh' as const, id };
@@ -823,7 +844,7 @@ export class DshAccounts {
     if (this.disposed || row.disabled || row.family !== key.family || row.id !== id ||
         (expected && (expected.id !== id || expected.generation !== row.generation || expected.dir !== row.dir)) ||
         (job && (this.login !== job || job.cancelled || job.target !== expected)) ||
-        (expected && !job && this.pendingLogin !== expected)) {
+        (expected && !expected.adapter && !job && this.pendingLogin !== expected)) {
       throw new HttpError(409, '账号状态已变化，请重新登录');
     }
     return { id, dir: row.dir, generation: row.generation, identityHash: row.identityHash };
@@ -837,6 +858,43 @@ export class DshAccounts {
     if (!use) throw new HttpError(409, '该账号暂不可用');
     target.use = use;
     return target;
+  }
+
+  async beginAccountLogin(ctx: AdapterLoginContext): Promise<AdapterLoginHandle> {
+    ctx.signal.throwIfAborted();
+    if (this.pendingLogin !== undefined || this.busy()) throw fault('CONFLICT', '已有一个登录正在进行，请完成或取消后再试', { retryable: true });
+    if (ctx.method !== 'account' && ctx.method !== 'apiKey') throw new HttpError(400, 'method 只能是 account 或 apiKey');
+    if (!this.resolveFn()) throw new HttpError(503, '没有安装 DeepSeek Harness（npm i -g @deepseek-ai/dsh）');
+    const problem = ctx.mode === 'relogin' && this.reloginProblem(ctx.accountId);
+    if (problem) throw new HttpError(409, problem);
+    const target = this.parseTarget(ctx.mode === 'relogin' ? ctx.accountId : undefined);
+    if (target) target.adapter = true;
+    const label = cleanLabel(ctx.label);
+    const abort = new AbortController();
+    let job: LoginJob | undefined;
+    this.pendingLogin = target;
+    const cancel = () => {
+      if (abort.signal.aborted) return;
+      abort.abort();
+      if (job && !job.finishing) {
+        job.cancelled = true;
+        void this.finishLogin(job, '已取消');
+      }
+    };
+    ctx.signal.addEventListener('abort', cancel, { once: true });
+    const done = (async () => {
+      if (ctx.method === 'apiKey') return this.apiKeyLogin(target, label, ctx.apiKey, ctx.baseUrl, ctx, abort.signal);
+      return new Promise<AdapterLoginOutcome>((resolve, reject) => {
+        job = this.startAccountLogin(target, label, { ctx, resolve, reject });
+      });
+    })().finally(() => {
+      ctx.signal.removeEventListener('abort', cancel);
+      this.pendingLogin = undefined;
+      if (job && this.login === job) this.login = null;
+      target?.use?.release();
+      if (target) delete target.use;
+    });
+    return { done, cancel, cleanup: async () => { cancel(); await done.catch(() => {}); } };
   }
 
   /** 添加账号（不传 accountId）或给已有账号重新登录 */
@@ -860,7 +918,7 @@ export class DshAccounts {
           target?.use?.release();
         });
       }
-      return this.startAccountLogin(target, label);
+      return { ...this.startAccountLogin(target, label).state };
     } catch (e) {
       target?.use?.release();
       throw e;
@@ -873,7 +931,9 @@ export class DshAccounts {
   }
 
   /** API Key 登录：立即完成（成功返回终态，失败抛错） */
-  private apiKeyLogin(target: LoginTarget | null, label: string, rawKey: unknown, rawBase: unknown): Promise<AccountLogin> {
+  private apiKeyLogin(target: LoginTarget | null, label: string, rawKey: unknown, rawBase: unknown): Promise<AccountLogin>;
+  private apiKeyLogin(target: LoginTarget | null, label: string, rawKey: unknown, rawBase: unknown, ctx: AdapterLoginContext, signal: AbortSignal): Promise<AdapterLoginOutcome>;
+  private apiKeyLogin(target: LoginTarget | null, label: string, rawKey: unknown, rawBase: unknown, ctx?: AdapterLoginContext, signal?: AbortSignal): Promise<AccountLogin | AdapterLoginOutcome> {
     if (typeof rawKey !== 'string' || !rawKey.trim()) throw new HttpError(400, '缺少 API Key');
     const apiKey = rawKey.trim();
     if (apiKey.length > API_KEY_MAX || /[\s\x00-\x1f\x7f]/.test(apiKey)) throw new HttpError(400, 'API Key 格式不对');
@@ -883,33 +943,34 @@ export class DshAccounts {
     const hash = hashDshApiKey(baseUrl ? `${apiKey}@${baseUrl}` : apiKey);
     return this.serial(async () => {
       if (target) this.loginTarget(target.id, target);
-      if (this.duplicateOf(hash, target?.id ?? null)) throw new HttpError(409, '这个 API Key 已经添加过了');
+      signal?.throwIfAborted();
+      if (!ctx && this.duplicateOf(hash, target?.id ?? null)) throw new HttpError(409, '这个 API Key 已经添加过了');
       let quota: DshQuota | null = null;
       if (!baseUrl) {
         try {
-          quota = await this.apiBalance(apiKey);
+          quota = await this.apiBalance(apiKey, signal);
         } catch (e) {
           if (e instanceof DshPlatformError && e.kind === 'unauthorized') throw new HttpError(400, 'API Key 无效或已被删除');
           throw new HttpError(502, '无法连接 DeepSeek 验证 API Key，请检查网络后重试');
         }
       }
       if (this.disposed) throw new HttpError(503, '服务已关闭');
-      const state: AccountLogin = { loginId: newId(), status: 'done', url: null, accountId: target?.id ?? null, error: null, method: 'apiKey' };
-      const tmp = allocateStagingDir({ root: dshAccountsRoot(), family: 'dsh', db: this.db, mark: false, prepare: ensureDshHome }).dir;
+      signal?.throwIfAborted();
+      const tmp = ctx && !target ? ctx.dir : allocateStagingDir({ root: dshAccountsRoot(), family: 'dsh', db: this.db, mark: !!ctx, prepare: ensureDshHome }).dir;
       try {
+        if (ctx && !target) ensureDshHome(tmp);
         fs.writeFileSync(path.join(tmp, DSH_CRED_FILE), renderApiKeyCredentials(apiKey), { mode: 0o600 });
         writeDshAccountMeta(tmp, { method: 'apiKey', baseUrl });
-      } catch {
-        await discardStagingDir({ dir: tmp, root: dshAccountsRoot(), family: 'dsh', db: () => this.db });
-        throw new HttpError(500, '保存 API Key 失败');
-      }
-      const id = await this.commitLogin(tmp, target, label, hash, 'apiKey', null, quota).catch(async (e: unknown) => {
-        await discardStagingDir({ dir: tmp, root: dshAccountsRoot(), family: 'dsh', db: () => this.db });
+        const outcome = this.prepareLogin(tmp, target, label, hash, 'apiKey', null, quota, ctx);
+        if (ctx) return outcome;
+        const id = await this.commitLegacy(outcome, target);
+        const state: AccountLogin = { loginId: newId(), status: 'done', url: null, accountId: id, error: null, method: 'apiKey' };
+        this.login = this.idleJob(state, 'apiKey', target, label);
+        return { ...state };
+      } catch (e) {
+        if (!ctx || target) await this.discardLogin(tmp);
         throw e instanceof HttpError ? e : new HttpError(500, e instanceof AuthFileRollbackError ? e.message : '保存 API Key 失败');
-      });
-      state.accountId = id;
-      this.login = this.idleJob(state, 'apiKey', target, label);
-      return { ...state };
+      }
     });
   }
 
@@ -917,16 +978,24 @@ export class DshAccounts {
     return { state, method, loginDir: '', target, label, timer: null, server: null, authorizeId: null, verifier: '', abort: new AbortController(), finishing: false, cancelled: false };
   }
 
-  /**
-   * 把临时目录里登录好的凭据落到账号上：
-   * - 重新登录：只替换凭据文件和元信息（会话历史保留），临时目录删掉；
-   * - 新账号：临时目录直接成为账号目录。
-   * 返回账号 id。
-   */
-  private async commitLogin(
+  private discardLogin(dir: string) {
+    return discardStagingDir({ dir, root: dshAccountsRoot(), family: 'dsh', db: () => this.db });
+  }
+
+  private async commitLegacy(outcome: AdapterLoginOutcome, target: LoginTarget | null): Promise<string> {
+    const id = target?.id ?? path.basename(outcome.dir);
+    const commit = () => { outcome.commitAccount({ id, dir: outcome.dir, place: 'host', label: outcome.label ?? '', identityHash: outcome.identityHash, replaces: [] }); };
+    if (outcome.swapCredentials) await outcome.swapCredentials(commit);
+    else commit();
+    outcome.afterCommit?.();
+    return id;
+  }
+
+  private prepareLogin(
     tmp: string, target: LoginTarget | null, label: string, hash: string | null, method: DshLoginMethod,
-    contact: string | null, quota: DshQuota | null, job?: LoginJob,
-  ): Promise<string> {
+    contact: string | null, quota: DshQuota | null, ctx?: AdapterLoginContext, job?: LoginJob,
+  ): AdapterLoginOutcome {
+    if (ctx && target?.identityHash && target.identityHash !== hash) throw new HttpError(409, '登录的不是同一个账号');
     const family = 'dsh' as const;
     const id = target?.id ?? path.basename(tmp);
     const key = { family, id };
@@ -936,51 +1005,72 @@ export class DshAccounts {
       at, login: { status: 'loggedIn' as const, lastLoginAt: at }, authMode: method, email: contact,
       origin: baseUrl ? new URL(baseUrl).origin : null, ...(quota && { quota }),
     };
-    let dir = tmp;
-    if (target) {
-      this.loginTarget(id, target, job);
-      dir = target.dir;
-      if (this.deps.resetAccount) {
-        this.deps.resetAccount(id);
-        this.loginTarget(id, target, job);
-      }
-      ensureDshHome(dir);
-      const names = [DSH_CRED_FILE, DSH_ACCOUNT_META_FILE];
-      await replaceAuthFiles(tmp, dir, names, names, () => {
+    const dir = target?.dir ?? tmp;
+    const generation = target ? target.generation + 1 : 1;
+    const result = {
+      dir, identityHash: hash, emailHint: contact?.includes('@') ? contact : null, label,
+      afterCommit: () => {
+        if (target) {
+          this.probing.delete(id);
+          this.lastTests.delete(id);
+          this.lastRunRefresh.delete(id);
+        }
+        this.cache.set(id, { generation, valid: true, contact, quota, at: quota ? at : 0, ok: true, credKey: this.credKey(dir) });
+        this.deps.onChanged?.();
+      },
+    };
+    if (!target) return {
+      ...result,
+      commitAccount: commit => {
+        ctx?.signal.throwIfAborted();
+        const account = { id, label: commit.label, dir, createdAt: at, ...(hash && { identityHash: hash }) };
+        commitStagedAccount(this.db, { op: 'add', family, account }, [
+          { op: 'observe', key, generation, value },
+          ...(!this.s.active ? [{ op: 'active' as const, family, id }] : []),
+        ], ctx ? commit : undefined);
+      },
+    };
+    const discard = () => { void this.discardLogin(tmp); };
+    ctx?.signal.addEventListener('abort', discard, { once: true });
+    const check = () => {
+      ctx?.signal.throwIfAborted();
+      this.loginTarget(id, target, ctx ? undefined : job);
+    };
+    return {
+      ...result,
+      swapCredentials: async commit => {
+        ctx?.signal.removeEventListener('abort', discard);
+        try {
+          check();
+          this.deps.resetAccount?.(id);
+          check();
+          ensureDshHome(dir);
+          const names = [DSH_CRED_FILE, DSH_ACCOUNT_META_FILE];
+          await replaceAuthFiles(tmp, dir, names, names, commit);
+        } finally { await this.discardLogin(tmp); }
+      },
+      commitAccount: () => {
         this.deps.resetAccount?.(id);
-        this.loginTarget(id, target, job);
-        const generation = target.generation + 1;
+        check();
         this.db.write([
           (target.identityHash ?? null) === hash
             ? { op: 'invalidate', key }
             : { op: 'patch', key, patch: { identityHash: hash } },
           { op: 'observe', key, generation, value },
         ]);
-      });
-      await discardStagingDir({ dir: tmp, root: dshAccountsRoot(), family: 'dsh', db: () => this.db });
-      this.probing.delete(id);
-      this.lastTests.delete(id);
-      this.lastRunRefresh.delete(id);
-    } else {
-      this.db.write([
-        { op: 'add', family, account: { id, label, dir, createdAt: at, ...(hash && { identityHash: hash }) } },
-        { op: 'observe', key, generation: 1, value },
-        ...(!this.s.active ? [{ op: 'active' as const, family, id }] : []),
-      ]);
-    }
-    this.cache.set(id, { generation: target ? target.generation + 1 : 1, valid: true, contact, quota, at: quota ? at : 0, ok: true, credKey: this.credKey(dir) });
-    this.deps.onChanged?.();
-    return id;
+      },
+    };
   }
 
-  private startAccountLogin(target: LoginTarget | null, label: string): AccountLogin {
-    const loginDir = allocateStagingDir({ root: dshAccountsRoot(), family: 'dsh', db: this.db, mark: false, prepare: ensureDshHome }).dir;
+  private startAccountLogin(target: LoginTarget | null, label: string, adapter?: LoginJob['adapter']): LoginJob {
+    const loginDir = adapter && !target ? adapter.ctx.dir : allocateStagingDir({ root: dshAccountsRoot(), family: 'dsh', db: this.db, mark: !!adapter, prepare: ensureDshHome }).dir;
+    if (adapter && !target) ensureDshHome(loginDir);
     const verifier = b64url(crypto.randomBytes(32));
     const challenge = b64url(crypto.createHash('sha256').update(verifier).digest());
     const oauthState = b64url(crypto.randomBytes(24));
     const state: AccountLogin = { loginId: newId(), status: 'starting', url: null, accountId: target?.id ?? null, error: null, method: 'account' };
     const job: LoginJob = {
-      state,
+      adapter, state,
       method: 'account',
       loginDir,
       target,
@@ -994,8 +1084,10 @@ export class DshAccounts {
       cancelled: false,
     };
     this.login = job;
-    job.timer = setTimeout(() => void this.finishLogin(job, '登录超时'), this.loginTimeoutMs);
-    job.timer.unref?.();
+    if (!adapter) {
+      job.timer = setTimeout(() => void this.finishLogin(job, '登录超时'), this.loginTimeoutMs);
+      job.timer.unref?.();
+    }
 
     let redirectUri = '';
     let callbackTaken = false;
@@ -1032,7 +1124,7 @@ export class DshAccounts {
       try {
         await new Promise<void>((resolve, reject) => {
           server.once('error', reject);
-          server.listen(0, '127.0.0.1', () => resolve());
+          server.listen({ port: 0, host: '127.0.0.1', signal: job.abort.signal }, () => resolve());
         });
         const port = (server.address() as AddressInfo).port;
         redirectUri = `http://127.0.0.1:${port}/oauth/callback`;
@@ -1059,13 +1151,14 @@ export class DshAccounts {
         }
         state.url = authUrl;
         state.status = 'waiting';
-        this.deps.onChanged?.();
+        if (adapter) adapter.ctx.onWaiting({ authCode: 'none', url: authUrl, method: job.method });
+        else this.deps.onChanged?.();
       } catch (e) {
         if (this.isTerminal(job)) return;
         await this.finishLogin(job, e instanceof DshPlatformError && e.kind !== 'network' ? '登录失败' : '无法连接 DeepSeek 开放平台，请检查网络后重试');
       }
     })();
-    return { ...state };
+    return job;
   }
 
   private isTerminal(job: LoginJob): boolean {
@@ -1108,7 +1201,7 @@ export class DshAccounts {
       let contact: string | null = null;
       let hash: string | null = null;
       try {
-        const profile = parseAccountProfile(await this.platformCall('/auth-api/v0/users/current', { method: 'GET', token }));
+        const profile = parseAccountProfile(await this.platformCall('/auth-api/v0/users/current', { method: 'GET', token }, job.abort.signal));
         if (profile) {
           contact = cleanText(profile.contact, CONTACT_MAX);
           hash = computeDshIdentityHash({ authMode: 'account', userId: profile.userId, contact: profile.contact });
@@ -1140,9 +1233,9 @@ export class DshAccounts {
     const server = job.server;
     if (!server) return;
     job.server = null;
-    // 回调响应可能还挂着（302 跳转）：给它一点时间发完再关
+    // 先停止接收新连接，给本次回调响应一点时间发完。
+    server.close();
     setTimeout(() => {
-      server.close();
       server.closeAllConnections?.();
     }, 1500).unref?.();
   }
@@ -1154,7 +1247,7 @@ export class DshAccounts {
     try {
       await this.completeLogin(job, error, got);
     } finally {
-      job.target?.use?.release();
+      if (!job.adapter) job.target?.use?.release();
     }
   }
 
@@ -1170,8 +1263,9 @@ export class DshAccounts {
       this.closeServer(job);
       st.status = 'failed';
       st.error = msg;
-      await discardStagingDir({ dir: job.loginDir, root: dshAccountsRoot(), family: 'dsh', db: () => this.db });
-      this.deps.onChanged?.();
+      if (!job.adapter || job.target) await this.discardLogin(job.loginDir);
+      if (job.adapter) job.adapter.reject(new Error(msg));
+      else this.deps.onChanged?.();
     };
     if (job.cancelled) return fail('已取消');
     if (error !== null) return fail(error);
@@ -1180,10 +1274,16 @@ export class DshAccounts {
     const creds = readDshCredentials(job.loginDir);
     if (creds?.authMode !== 'account') return fail('登录没有完成');
     const hash = got?.hash ?? null;
-    if (this.duplicateOf(hash, job.target?.id ?? null)) return fail('这个账号已经添加过了');
+    if (!job.adapter && this.duplicateOf(hash, job.target?.id ?? null)) return fail('这个账号已经添加过了');
     let id: string;
     try {
-      id = await this.commitLogin(job.loginDir, job.target, job.label, hash, 'account', got?.contact ?? null, null, job);
+      const outcome = this.prepareLogin(job.loginDir, job.target, job.label, hash, 'account', got?.contact ?? null, null, job.adapter?.ctx, job);
+      if (job.adapter) {
+        st.status = 'done';
+        job.adapter.resolve(outcome);
+        return;
+      }
+      id = await this.commitLegacy(outcome, job.target);
     } catch (e) {
       return fail(e instanceof HttpError || e instanceof AuthFileRollbackError ? e.message : '更新登录凭据失败');
     }
