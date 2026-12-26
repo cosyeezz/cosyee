@@ -1,5 +1,5 @@
 // 统一额度窗口类型、唯一严重度阈值与窗口分类/筛选纯函数（前后端共用）。
-import type { AccountFamily, UsageSeverity } from './protocol.ts';
+import type { AccountFamily, CodeBuddyCredits, DshQuota, KiroBalance, UsageSeverity } from './protocol.ts';
 
 /** 唯一额度严重度阈值：已用达到 75% 黄（warning），达到 90% 红（critical） */
 export const QUOTA_WARNING_PERCENT = 75;
@@ -11,8 +11,8 @@ export const QUOTA_CRITICAL_PERCENT = 90;
  */
 export function quotaSeverity(usedPercent: number | null | undefined, reported?: unknown): UsageSeverity {
   const used = typeof usedPercent === 'number' && Number.isFinite(usedPercent) ? usedPercent : 0;
-  if (reported === 'critical' || used >= QUOTA_CRITICAL_PERCENT) return 'critical';
-  if (reported === 'warning' || used >= QUOTA_WARNING_PERCENT) return 'warning';
+  if (reported === 'critical' || reported === 'rejected' || used >= QUOTA_CRITICAL_PERCENT) return 'critical';
+  if (reported === 'warning' || reported === 'allowed_warning' || used >= QUOTA_WARNING_PERCENT) return 'warning';
   return 'normal';
 }
 
@@ -73,7 +73,13 @@ export interface UnifiedQuotaWindow {
 
 export type UnifiedQuotaFamily = AccountFamily | 'kiro';
 
+export type QuotaDetail =
+  | { kind: 'kiro'; balance: KiroBalance }
+  | { kind: 'codebuddy'; credits: CodeBuddyCredits }
+  | { kind: 'dsh'; balance: DshQuota };
+
 export interface UnifiedQuotaSnapshot {
+  detail?: QuotaDetail;
   family: UnifiedQuotaFamily;
   windows: UnifiedQuotaWindow[];
   /** 采样时间（Unix 毫秒）；无有效样本为 null */
