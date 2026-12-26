@@ -3,6 +3,7 @@ import type { AccountRef } from '@cosyee/shared';
 import {
   EngineFault, fault, type DriverContext, type DriverEvent, type DriverSession, type EngineDriver, type EngineToolOutput,
   type GuestInstall, type HostServices, type Link, type NamespaceNetwork, type PathMap, type SandboxHost,
+  type VmUseKind, type VmUseLease, type VmUseTracker,
 } from '../contract.js';
 import { launchParent } from '../delegateSource.js';
 import { currentStartSignal, StartAttempt } from './startAttempt.js';
@@ -18,7 +19,8 @@ export interface SandboxOptions {
   host: SandboxHost;
   paths: PathMap;
   network?: Pick<NamespaceNetwork, 'ensure'>;
-  connect?: (link: Link, host: HostServices, ref: AccountRef, install: GuestInstall) => Promise<SandboxClient>;
+  vmUse?: VmUseTracker;
+  connect?: (link: Link, host: HostServices, ref: AccountRef, install: GuestInstall, vmUse?: VmUseTracker) => Promise<SandboxClient>;
 }
 
 /** 在独占的账号 Link 上安装反向调用。驱动只能访问已绑定账号的服务。 */
@@ -51,7 +53,13 @@ function checkStartData(value: unknown, seen = new Set<object>()) {
   for (const key in value) checkStartData((value as Record<string, unknown>)[key], seen);
 }
 
-export async function connectSandbox(link: Link, host: HostServices, ref: AccountRef, install: GuestInstall): Promise<SandboxClient> {
+export async function connectSandbox(
+  link: Link,
+  host: HostServices,
+  ref: AccountRef,
+  install: GuestInstall,
+  vmUse?: VmUseTracker,
+): Promise<SandboxClient> {
   const unexpose = exposeHost(link, host);
   try {
     await link.call('driver.init', { ref, install });
@@ -62,6 +70,17 @@ export async function connectSandbox(link: Link, host: HostServices, ref: Accoun
   const call = <T>(method: string, ...args: unknown[]) => link.call<T>('driver.' + method, { args });
   const sessions = new Map<string, (event: DriverEvent) => void>();
   const pending = new Map<string, StartAttempt>();
+  const leases = new Map<string, VmUseLease>();
+  const releaseLease = (id: string) => {
+    const lease = leases.get(id);
+    if (!lease) return;
+    leases.delete(id);
+    lease.release();
+  };
+  const releaseAllLeases = () => {
+    for (const lease of leases.values()) lease.release();
+    leases.clear();
+  };
   let disposed = false;
   const events = link.on('driver.event', (input) => {
     const { id, event } = input as { id: string; event: DriverEvent };
@@ -70,6 +89,7 @@ export async function connectSandbox(link: Link, host: HostServices, ref: Accoun
     finally {
       if (event.kind === 'exit') {
         sessions.delete(id);
+        releaseLease(id);
         pending.get(id)?.cancel(event.data.error ? new EngineFault(event.data.error) : fault('ENGINE_UNAVAILABLE', '引擎启动时退出'));
       }
     }
@@ -78,6 +98,7 @@ export async function connectSandbox(link: Link, host: HostServices, ref: Accoun
     if (status === 'open') return;
     for (const attempt of pending.values()) attempt.cancel(fault('TRANSPORT_LOST', '启动时沙箱连接中断'));
     if (status !== 'closed') return;
+    releaseAllLeases();
     for (const emit of sessions.values()) {
       emit({ kind: 'exit', data: { reason: 'crashed', error: fault('TRANSPORT_LOST', '沙箱连接中断').error } });
     }
@@ -94,7 +115,7 @@ export async function connectSandbox(link: Link, host: HostServices, ref: Accoun
       disposed = true;
       for (const attempt of pending.values()) attempt.cancel();
       try { if (link.state !== 'closed') await call('dispose'); }
-      finally { unexpose(); events(); state(); sessions.clear(); }
+      finally { unexpose(); events(); state(); sessions.clear(); releaseAllLeases(); }
     },
     async start(spec, emit) {
       if (disposed) throw fault('SESSION_CLOSED', '沙箱驱动已释放');
@@ -104,6 +125,15 @@ export async function connectSandbox(link: Link, host: HostServices, ref: Accoun
       if (parent !== spec.parent) spec = { ...spec, parent };
       checkStartData(spec);
       const id = randomUUID();
+      const useKind: VmUseKind = parent ? 'delegate' : 'session';
+      const lease = vmUse
+        ? await vmUse.acquire({ kind: useKind, id: `${useKind}:${id}` }, { start: true, signal: currentStartSignal() })
+        : undefined;
+      if (lease) leases.set(id, lease);
+      if (disposed || link.state !== 'open') {
+        releaseLease(id);
+        throw disposed ? fault('SESSION_CLOSED', '沙箱驱动已释放') : fault('TRANSPORT_LOST', '沙箱连接中断');
+      }
       const attempt = new StartAttempt();
       pending.set(id, attempt);
       const send = <T>(method: string, ...args: unknown[]) => link.call<T>('session.' + method, { id, args });
@@ -132,14 +162,22 @@ export async function connectSandbox(link: Link, host: HostServices, ref: Accoun
             fork: (at) => send('fork', at), compact: (o) => send('compact', o), plan: (on) => send('plan', on),
             stopBackground: (taskId) => send('stopBackground', taskId),
             async close(o) {
-              if (attempt.signal.aborted) return discard();
-              await send('close', o);
-              sessions.delete(id);
+              if (attempt.signal.aborted) {
+                releaseLease(id);
+                return discard();
+              }
+              try {
+                await send('close', o);
+              } finally {
+                sessions.delete(id);
+                releaseLease(id);
+              }
             },
           };
         }, emit, { signal: currentStartSignal(), commit() { pending.delete(id); } });
       } catch (e) {
         pending.delete(id);
+        releaseLease(id);
         if (sessions.delete(id)) {
           try { discard(); } catch { /* Link 发送失败并关闭时由客端统一收尾 */ }
         }

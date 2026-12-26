@@ -23,6 +23,7 @@ import { EngineFault, fault, type EgressBindings, type EngineDriver, type Link, 
 import { RuntimeGate } from '../runtime/gate.js';
 import { spawnHost } from '../runtime/process.js';
 import { SessionStore } from '../../session/store.js';
+import { createVmLifecycle, type VmLifecycle } from '../../vm/lifecycle.js';
 import { memoryLink } from '../../vm/testkit.js';
 import { DualApplication } from './application.js';
 import type { LocalDualOptions } from './assemble.js';
@@ -239,9 +240,12 @@ export interface FakeVmController {
   readonly startCount: number;
   readonly openCount: number;
   readonly state: VmStatus['state'];
+  readonly lifecycle: VmLifecycle;
   block(): FakeVmGate;
   failNext(err?: Error): void;
   stop(): Promise<void>;
+  /** 模拟虚拟机外部异常退出（不经由 lifecycle.stop()） */
+  crashVm(): Promise<void>;
   readonly vm: VmHost;
 }
 export interface Host {
@@ -398,10 +402,13 @@ export function crashFixture(
       return () => { vmListeners.delete(cb); };
     },
   };
+  const vmLifecycle = createVmLifecycle({ vm: vmHost });
+  let fakeUseSeq = 0;
   const fakeVm: FakeVmController = {
     get startCount() { return vmStartCount; },
     get openCount() { return vmOpenCount; },
     get state() { return vmState; },
+    lifecycle: vmLifecycle,
     block() {
       let resolve!: () => void;
       let reject!: (err: Error) => void;
@@ -416,7 +423,8 @@ export function crashFixture(
       };
     },
     failNext(err: Error = fault('ENGINE_UNAVAILABLE', '虚拟机启动失败')) { nextError = err; },
-    stop: () => vmHost.stop(),
+    stop: () => vmLifecycle.stop(),
+    crashVm: () => vmHost.stop(),
     vm: vmHost,
   };
   const egressMap = new Map<string, { namespaceId: string | null; info: EgressInfo }>();
@@ -527,20 +535,25 @@ export function crashFixture(
         bindings,
         sandbox: {
           paths: vmPaths,
+          vmUse: vmLifecycle,
           host: {
             async open(): Promise<SandboxHandle> {
               vmOpenCount++;
-              await vmHost.ensure();
-              const { a: link } = memoryLink();
-              activeLinks.add(link);
-              return {
-                link,
-                mount: async () => {},
-                close: async () => {
-                  activeLinks.delete(link);
-                  link.close();
-                },
-              };
+              const bootLease = await vmLifecycle.acquire({ kind: 'session', id: 'fake-open:' + ++fakeUseSeq }, { start: true });
+              try {
+                const { a: link } = memoryLink();
+                activeLinks.add(link);
+                return {
+                  link,
+                  mount: async () => {},
+                  close: async () => {
+                    activeLinks.delete(link);
+                    link.close();
+                  },
+                };
+              } finally {
+                bootLease.release();
+              }
             },
           },
           connect: async (link: Link, hostServices: Parameters<typeof createClaudeDriver>[0]['host'], ref: AccountRef) => {
@@ -561,26 +574,60 @@ export function crashFixture(
               fetch: async () => { throw fault('UNSUPPORTED', '假虚拟机未开放网络'); },
               log: () => {},
             });
-            // 与真实 connectSandbox 一致：虚拟机停止关断链路时，终止沙箱内所有驱动会话进程。
-            const disposeDriver = () => rawDriver.dispose().catch(() => {});
+            // 与真实 connectSandbox 一致：虚拟机停止关断链路时，终止沙箱内所有驱动会话进程，并归还 VM 占用。
+            const activeLeases = new Set<() => void>();
+            const releaseAllLeases = () => {
+              for (const fn of [...activeLeases]) fn();
+              activeLeases.clear();
+            };
+            const disposeDriver = () => {
+              releaseAllLeases();
+              return rawDriver.dispose().catch(() => {});
+            };
             activeDisposes.add(disposeDriver);
             const offLink = link.onState(status => {
               if (status === 'closed') void disposeDriver();
             });
             const driver: EngineDriver = {
               ...rawDriver,
-              start: (spec, emit) => rawDriver.start({
-                ...spec,
-                cwd: toHost(spec.cwd) ?? spec.cwd,
-                account: {
-                  ...spec.account,
-                  home: vmConfigDir,
-                  env: { ...spec.account.env, CLAUDE_CONFIG_DIR: vmConfigDir },
-                },
-              }, emit),
+              start: async (spec, emit) => {
+                const kind = spec.kind === 'delegate' ? 'delegate' : 'session';
+                const lease = await vmLifecycle.acquire({ kind, id: `fake-driver:${ref.accountId}:${++fakeUseSeq}` }, { start: true });
+                let released = false;
+                const releaseLease = () => {
+                  if (released) return;
+                  released = true;
+                  activeLeases.delete(releaseLease);
+                  lease.release();
+                };
+                activeLeases.add(releaseLease);
+                try {
+                  const handle = await rawDriver.start({
+                    ...spec,
+                    cwd: toHost(spec.cwd) ?? spec.cwd,
+                    account: {
+                      ...spec.account,
+                      home: vmConfigDir,
+                      env: { ...spec.account.env, CLAUDE_CONFIG_DIR: vmConfigDir },
+                    },
+                  }, event => {
+                    if (event.kind === 'exit') releaseLease();
+                    emit(event);
+                  });
+                  const origClose = handle.close.bind(handle);
+                  handle.close = async () => {
+                    try { await origClose(); } finally { releaseLease(); }
+                  };
+                  return handle;
+                } catch (err) {
+                  releaseLease();
+                  throw err;
+                }
+              },
               dispose: async () => {
                 offLink();
                 activeDisposes.delete(disposeDriver);
+                releaseAllLeases();
                 await rawDriver.dispose();
               },
             };

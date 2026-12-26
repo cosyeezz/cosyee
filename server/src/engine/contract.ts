@@ -763,6 +763,19 @@ export interface SandboxHandle {
   close(): Promise<void>;
 }
 
+/** 占用虚拟机的事。有任何一项在用就不算空闲 */
+export type VmUseKind = 'session' | 'delegate' | 'background' | 'login' | 'browser' | 'node-test' | 'account-test';
+
+export interface VmUseLease {
+  /** 可重复调用，只生效一次 */
+  release(): void;
+}
+
+/** L4/运行时向虚拟机启停层登记占用的最小接口，避免反向引用 L3 */
+export interface VmUseTracker {
+  acquire(use: { kind: VmUseKind; id: string }, o: { start: boolean; signal?: AbortSignal }): Promise<VmUseLease>;
+}
+
 // ───────────────────────── 第三层：链路 ─────────────────────────
 
 /**

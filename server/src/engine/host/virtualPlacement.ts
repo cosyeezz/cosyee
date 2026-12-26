@@ -2,6 +2,7 @@ import path from 'node:path';
 import { DIRECT_NAMESPACE_ID, type AccountRef, type EgressInfo } from '@cosyee/shared';
 import type { TopologyService } from '../../egress/topology.js';
 import { checkInstall } from '../../vm/install.js';
+import type { VmLifecycle } from '../../vm/lifecycle.js';
 import { vmRuntimeBridge } from '../../vm/runtimeBridge.js';
 import { createVmHost } from '../../vm/vm.js';
 import { fault, type AccountGate, type EgressBindings, type GuestInstall, type VmHost } from '../contract.js';
@@ -43,7 +44,7 @@ export const KIRO_GUEST_INSTALL: GuestInstall = {
 };
 
 export function virtualPlacement(vm: VmHost, topology: TopologyService, gate: AccountGate,
-  versions: { codex: string; pi: string }) {
+  versions: { codex: string; pi: string }, vmLifecycle: VmLifecycle = topology.lifecycle) {
   const codexGuest: GuestInstall = { kind: 'npm', package: '@openai/codex', bin: 'codex', version: versions.codex };
   const pi: GuestInstall = { kind: 'npm', package: '@earendil-works/pi-coding-agent', bin: 'pi', version: versions.pi };
   const guests = { claudeGuest: CLAUDE_GUEST_INSTALL, codexGuest, agyGuest: AGY_GUEST_INSTALL, kiroGuest: KIRO_GUEST_INSTALL };
@@ -65,6 +66,7 @@ export function virtualPlacement(vm: VmHost, topology: TopologyService, gate: Ac
     onChange: topology.bindings.onChange,
   };
   const routing = vmRuntimeBridge({ machine: 'local', gate, bindings, network: topology.network }, vm, {
+    vmUse: vmLifecycle,
     async guestInstall(type) {
       if (type === 'codex') return codexGuest;
       if (type === 'pi') return pi;

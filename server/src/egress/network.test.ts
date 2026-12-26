@@ -554,8 +554,9 @@ describe('NamespaceNetworks.attachBrowser', () => {
       return proc;
     });
     const vm = { ensure: vi.fn(async () => {}), exec, spawn } as unknown as VmHost;
+    const vmUse = { async acquire(_u: unknown, o: { start: boolean }) { if (o.start) await vm.ensure(); return { release() {} }; } };
     const cfg = config([{ id: 'ns1', nodeId: 'n1' }]);
-    const network = new NamespaceNetworks(vmGateways(vm), () => cfg);
+    const network = new NamespaceNetworks(vmGateways(vm, vmUse), () => cfg);
     const parent = await network.ensure('ns1');
     const lease = await network.attachBrowser({
       key, namespaceId: 'ns1', netns: netnsFor(), parentNetns: parent.netns, allowDirect: false,
@@ -683,7 +684,8 @@ describe('网关停止', () => {
       exec: vi.fn(async () => ({ code: 0, stdout: '', stderr: '' })),
       spawn: vi.fn(() => ({ child, pid: 123, exited, stop: procStop })),
     } as unknown as VmHost;
-    const driver = vmGateways(vm);
+    const vmUse = { async acquire(_u: unknown, o: { start: boolean }) { if (o.start) await vm.ensure(); return { release() {} }; } };
+    const driver = vmGateways(vm, vmUse);
     const gateway = await driver.start('/run/netns/ce-000000000000000000000000', {
       type: 'socks5', server: '203.0.113.1', port: 1080,
     });

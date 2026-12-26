@@ -5,15 +5,46 @@ import { TopologyService, type TopologyOptions } from '../../egress/topology.js'
 import { LockUnavailable } from '../../egress/lock.js';
 import { placementVm, virtualPlacement } from './virtualPlacement.js';
 import { TopologyStore } from '../../egress/store.js';
+import { createVmLifecycle, type VmLifecycle } from '../../vm/lifecycle.js';
 import { EngineFault, fault, type AccountGate, type EgressBindings, type GuestInstall, type VmHost } from '../contract.js';
 import { RuntimeGate } from '../runtime/gate.js';
 import type { RegistryOptions } from '../runtime/index.js';
 
 type Routing = Pick<RegistryOptions, 'machine' | 'bindings' | 'sandbox'> & { gate: AccountGate };
+export const VM_SHUTDOWN_TIMEOUT_MS = 20_000;
+
+/** 退出服务时收尾虚拟机：加总时限，shutdown() 抛错或超时只记日志不中断退出。 */
+export async function shutdownVmWithTimeout(
+  lifecycle: Pick<VmLifecycle, 'shutdown'>,
+  timeoutMs = VM_SHUTDOWN_TIMEOUT_MS,
+  log: (msg: string, err?: unknown) => void = (msg, err) => console.warn(msg, err ?? ''),
+): Promise<void> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  let timedOut = false;
+  const timeout = new Promise<void>(resolve => {
+    timer = setTimeout(() => {
+      timedOut = true;
+      log(`[vm] 退出停机超过 ${timeoutMs}ms，继续退出服务`);
+      resolve();
+    }, Math.max(0, timeoutMs));
+    timer.unref?.();
+  });
+  const run = Promise.resolve().then(() => lifecycle.shutdown()).catch(err => {
+    log('[vm] 退出停机失败，继续退出服务', err);
+  });
+  try {
+    await Promise.race([run, timeout]);
+  } finally {
+    if (timer) clearTimeout(timer);
+    if (!timedOut) await run;
+  }
+}
+
 export interface ProcessPlacement {
   /** 网络配置读不出时没有，界面不能查看 */
   topology?: TopologyService;
   vm: VmHost;
+  vmLifecycle: VmLifecycle;
   /** 仅虚拟机模式提供，与引擎共用虚拟机、网络和沙箱宿主 */
   browser?: VmBrowserServices;
   routing: Routing;
@@ -114,17 +145,17 @@ export async function openProcessPlacement(homeDir: string, setting: string, sou
   }
   try {
     const { topology, gate, vm } = await openProcessTopology(homeDir, sources, choice.mode === 'wsl2', store);
+    const vmLifecycle = topology.lifecycle;
     shutdown = async () => {
-      try { await topology.close(); } finally { if (choice.mode === 'wsl2') await vm.stop(); }
+      try { await topology.close(); } finally { await shutdownVmWithTimeout(vmLifecycle); }
     };
     if (choice.mode === 'direct') {
-      return { topology, vm, routing: { machine: 'local', gate, bindings: hostBindings(topology.bindings) },
+      return { topology, vm, vmLifecycle, routing: { machine: 'local', gate, bindings: hostBindings(topology.bindings) },
         piGuest: async () => denied(), close };
     }
-    const placement = virtualPlacement(vm, topology, gate, choice);
-    const browser = { vm, network: topology.network, sandbox: placement.routing.sandbox.host, browserEgress: topology.browserEgress };
-    void topology.autoStart();
-    return { topology, vm, browser, ...placement, close };
+    const placement = virtualPlacement(vm, topology, gate, choice, vmLifecycle);
+    const browser = { vm, vmUse: vmLifecycle, network: topology.network, sandbox: placement.routing.sandbox.host, browserEgress: topology.browserEgress };
+    return { topology, vm, vmLifecycle, browser, ...placement, close };
   } catch (error) {
     await close();
     throw error;
@@ -152,11 +183,15 @@ export async function openPlacementOrBlocked(home: string, mode: PlacementMode, 
     const { problem, need } = problemOf(error, home, mode);
     // 只供查看，配置读不出就没有。
     const topology = await openProcessTopology(home, sources, false, undefined, problem).then(x => x.topology, () => undefined);
+    const vm = blockedVm(problem);
+    const vmLifecycle = topology?.lifecycle ?? createVmLifecycle({ vm });
     return { mode, problem, placement: {
-      topology, vm: blockedVm(problem),
+      topology, vm, vmLifecycle,
       routing: { machine: 'local', gate: new RuntimeGate(), bindings: blockedBindings(problem, need) },
       piGuest: async () => denied(problem),
-      close: async () => { await topology?.close(); },
+      close: async () => {
+        try { await topology?.close(); } finally { await shutdownVmWithTimeout(vmLifecycle); }
+      },
     } };
   }
 }

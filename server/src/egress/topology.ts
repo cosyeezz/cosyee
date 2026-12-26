@@ -18,6 +18,8 @@ import { legacySource, publicNode, publicSubscription, validId, type LegacySourc
 import { loginProfileAccount, loginProfileId, loginProfileType } from './loginProfile.js';
 import { check, TopologyStore, type Configuration } from './store.js';
 import type { KiroMove, KiroPool } from './kiro.js';
+import { createVmLifecycle, type VmLifecycle } from '../vm/lifecycle.js';
+import { isInstallRequiredError } from '../vm/vm.js';
 
 export interface TopologyAccount extends EngineAccountInfo {
   groupLabel: string;
@@ -36,6 +38,7 @@ export interface TopologyOptions {
   browsers: BrowserProfileLookup;
   gate: AccountGate;
   vm: VmHost;
+  lifecycle?: VmLifecycle;
   subscriptionFetch: typeof fetch;
   legacy?: LegacySource;
   gateways?: GatewayDriver;
@@ -112,6 +115,7 @@ function digest(value: unknown) {
 }
 
 export class TopologyService {
+  readonly lifecycle: VmLifecycle;
   readonly network: NamespaceNetworks;
   readonly bindings: EgressBindings;
   readonly browserEgress: BrowserEgress;
@@ -127,14 +131,8 @@ export class TopologyService {
   private closed = false;
   private applying = false;
   private testing = 0;
-  /** 本机模式下正在借用虚拟机的安装和测速数 */
-  private borrowed = 0;
-  private returning: Promise<void> = Promise.resolve();
   /** 正在执行的主动停机次数，用于区分主动停机和异常退出 */
   private stopping = 0;
-  /** 用户已经手动开关过，启动时的自动打开不再插手 */
-  private manual = false;
-  private readonly auto = new AbortController();
 
   static async open(options: TopologyOptions, store = new TopologyStore(options.home)) {
     return new TopologyService(options, store, await store.read());
@@ -142,7 +140,15 @@ export class TopologyService {
 
   private constructor(private o: TopologyOptions, private store: TopologyStore, private config: Configuration) {
     this.index();
-    this.network = new NamespaceNetworks(o.gateways ?? vmGateways(o.vm), () => this.config);
+    this.lifecycle = o.lifecycle ?? createVmLifecycle({
+      vm: o.vm,
+      policyStore: {
+        read: () => store.readVmPolicy(),
+        write: p => store.writeVmPolicy(p),
+      },
+      beforeStop: () => this.beginIntentionalStop(),
+    });
+    this.network = new NamespaceNetworks(o.gateways ?? vmGateways(o.vm, this.lifecycle), () => this.config);
     const lookup = (m: TopologyMember) => this.bindingsByKey.get(key(m)) ?? null;
     const info = (id: string | null): EgressInfo => {
       if (id === null) return { mode: 'direct', state: 'ok' };
@@ -168,6 +174,7 @@ export class TopologyService {
     };
     this.release.push(
       this.network.onState(id => this.notify(this.config.bindings.filter(b => b.namespaceId === id))),
+      this.lifecycle.onStatus(() => this.changed()),
       o.vm.onState(s => {
         // 本机模式没有业务流量走虚拟机，测速后的停机不算出口故障。
         if (o.readOnly) return this.changed();
@@ -445,22 +452,6 @@ export class TopologyService {
     return this.view();
   }
 
-  /** 本机模式不常驻虚拟机：安装或测速时启动，最后一个用完就停。 */
-  private async borrow<T>(use: () => Promise<T>): Promise<T> {
-    if (!this.o.readOnly) return use();
-    this.borrowed++;
-    try {
-      await this.returning;
-      return await use();
-    } finally {
-      // 失败时保留故障原因，不用停机状态覆盖；没有进程的发行版会由 WSL 自己关掉。
-      if (--this.borrowed === 0 && (await this.o.vm.status()).state !== 'fault') {
-        if (this.borrowed === 0) this.returning = this.stopVm().catch(() => {});
-        await this.returning;
-      }
-    }
-  }
-
   /** 标记即将主动停止虚拟机，使期间收到的 stopped 回到 idle；返回的释放函数幂等。 */
   beginIntentionalStop(): () => void {
     let active = true;
@@ -470,41 +461,6 @@ export class TopologyService {
       active = false;
       this.stopping--;
     };
-  }
-
-  private async stopVm() {
-    const done = this.beginIntentionalStop();
-    try { await this.o.vm.stop(); } finally { done(); }
-  }
-
-  private async rememberVm(on: boolean) {
-    this.manual = true;
-    try { await this.store.writeVmOn(on); } catch { throw new Shown('开关状态保存失败'); }
-  }
-
-  /** 服务启动后在后台调用：上次开着就打开。绝不抛错，也绝不安装；失败原因留在虚拟机状态里。 */
-  async autoStart(): Promise<void> {
-    if (this.o.readOnly) return;
-    try {
-      if (!await this.store.readVmOn()) return;
-      const { state, version } = await this.o.vm.status();
-      // 没有版本就是没装过或没装完。running 也要认领：上次异常退出留下的虚拟机，不认领就关不掉。
-      if (!version || (state !== 'stopped' && state !== 'running')) return;
-      // 与 ensure 之间不能有 await，否则刚点的关闭可能被这里重新打开。
-      if (this.closed || this.manual) return;
-      await this.o.vm.ensure({ onProgress: () => this.changed(), signal: this.auto.signal });
-    } catch { /* 页面显示原因和“重试” */ }
-    this.changed();
-  }
-
-  private async startForTest() {
-    const { state, version, reason } = await this.o.vm.status();
-    if (state === 'missing' || (state === 'stopped' && !version)) throw new Shown('请先安装虚拟机');
-    try {
-      await this.o.vm.ensure({ onProgress: () => this.changed() });
-    } catch {
-      throw new Shown((await this.o.vm.status()).reason || reason || '虚拟机启动失败');
-    }
   }
 
   async test(nodeId: string) {
@@ -518,10 +474,19 @@ export class TopologyService {
     this.tests.set(nodeId, result);
     this.changed();
     try {
-      Object.assign(result, await this.borrow(async () => {
-        if (this.o.readOnly) await this.startForTest();
-        return this.network.test(node.proxy);
-      }));
+      let lease: Awaited<ReturnType<VmLifecycle['acquire']>>;
+      try {
+        lease = await this.lifecycle.acquire({ kind: 'node-test', id: `node-test:${nodeId}` }, { start: true });
+      } catch (err) {
+        if (isInstallRequiredError(err)) throw new Shown('请先安装虚拟机');
+        const reason = this.lifecycle.status().reason;
+        throw new Shown(reason || (err instanceof EngineFault ? err.message : '虚拟机启动失败'));
+      }
+      try {
+        Object.assign(result, await this.network.test(node.proxy));
+      } finally {
+        lease.release();
+      }
       result.state = 'ok';
     } catch (cause) {
       // 没测成是虚拟机的问题，不能记成节点故障。
@@ -559,15 +524,13 @@ export class TopologyService {
       check(path === routes.vm);
       const { action } = body as { action: string };
       check(action === 'stop' || action === 'install' || action === 'start');
-      // 先记下再操作：操作失败或中途退出，下次启动仍按用户的选择。
-      if (!this.o.readOnly) await this.rememberVm(action !== 'stop');
-      if (action === 'stop') await this.stopVm();
+      if (action === 'stop') await this.lifecycle.stop();
       else {
         try {
-          await this.borrow(() => this.o.vm.ensure({ onProgress: () => this.changed() }));
+          await this.lifecycle.start();
         } catch (cause) {
           // 要重启不是失败，页面按状态显示下一步；其余原因由虚拟机宿主写定，可以直接给用户看。
-          const { needs, reason } = await this.o.vm.status();
+          const { needs, reason } = await this.o.vm.status().catch(() => this.lifecycle.status());
           if (needs !== 'restart') throw reason ? new Shown(reason) : cause;
         }
       }
@@ -589,7 +552,6 @@ export class TopologyService {
 
   async close() {
     this.closed = true;
-    this.auto.abort();
     for (const fn of this.release) fn();
     this.previews.clear();
     await this.o.kiro?.close();

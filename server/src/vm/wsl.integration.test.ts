@@ -246,6 +246,7 @@ describe.runIf(enabled)('真实 WSL2 专用发行版集成（H 组）', () => {
       projectGuest = drvfs.toGuest(project);
       host = createSandboxHost({
         vm,
+        vmUse: { async acquire(_u, o) { if (o.start) await vm.ensure({ signal: o.signal }); return { release() {} }; } },
         network: {
           async ensure() { return { netns: '/run/netns/' + nsName }; },
           state() { return 'ok'; },
@@ -577,6 +578,7 @@ describe.runIf(enabled)('真实 WSL2 专用发行版集成（H 组）', () => {
     const localReports: string[] = [];
     const localHost = createSandboxHost({
       vm,
+      vmUse: { async acquire(_u, o) { if (o.start) await vm.ensure({ signal: o.signal }); return { release() {} }; } },
       network: {
         async ensure() { return { netns: '/run/netns/' + nsName }; },
         state() { return 'ok'; },

@@ -127,7 +127,7 @@ export class RuntimePlacement implements Placement {
       try {
         handle = await sandbox.host.open({ key, namespaceId: target.namespaceId, type: ref.type, site });
         this.check(ref, target);
-        const client = await (sandbox.connect ?? connectSandbox)(handle.link, this.services(ref), ref, install);
+        const client = await (sandbox.connect ?? connectSandbox)(handle.link, this.services(ref), ref, install, sandbox.vmUse);
         const { driver } = client;
         return { account, driver, handle, client, paths: sandbox.paths, dispose: async () => {
           try {
@@ -171,7 +171,7 @@ export class RuntimePlacement implements Placement {
     }
   }
 
-  private async site(ref: AccountRef, target: PlacementTarget) {
+  private async site(ref: AccountRef, target: PlacementTarget, retryClosed = true): Promise<Site> {
     this.check(ref, target);
     const key = accountKey(ref);
     let item = this.sites.get(key);
@@ -186,6 +186,10 @@ export class RuntimePlacement implements Placement {
     if (item.closing) throw blocked();
     if (result.handle?.link.state === 'closed') {
       await this.releaseAccount(ref);
+      if (retryClosed) {
+        const refreshed = await this.prepare(ref);
+        return this.site(ref, refreshed, false);
+      }
       throw blocked();
     }
     return result;
@@ -271,11 +275,27 @@ export class RuntimePlacement implements Placement {
     }
     const target = await this.prepare(ref);
     if (target.mode === 'host') return async () => {};
-    const { handle } = await this.site(ref, target);
-    if (!handle) throw blocked();
+    const loginLease = await this.options.sandbox?.vmUse?.acquire(
+      { kind: 'login', id: `forward-login:${accountKey(ref)}:${port}` },
+      { start: true },
+    );
+    let handle: SandboxHandle | undefined;
+    try {
+      handle = (await this.site(ref, target)).handle;
+    } catch (e) {
+      loginLease?.release();
+      throw e;
+    }
+    if (!handle) {
+      loginLease?.release();
+      throw blocked();
+    }
     const link = handle.link;
     const linkClosed = () => link.state === 'closed';
-    if (linkClosed()) throw blocked();
+    if (linkClosed()) {
+      loginLease?.release();
+      throw blocked();
+    }
 
     const sockets = new Set<Socket>();
     const streams = new Set<Duplex>();
@@ -306,6 +326,7 @@ export class RuntimePlacement implements Placement {
     });
     const closeAll = async () => {
       stopping = true;
+      loginLease?.release();
       const closed = server.listening
         ? new Promise<void>((resolve) => server.close(() => resolve())) : undefined;
       for (const stream of [...streams]) stream.destroy();

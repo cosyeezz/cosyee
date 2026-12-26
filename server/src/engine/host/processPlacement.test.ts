@@ -5,7 +5,7 @@ import { expect, it, vi } from 'vitest';
 import { fault, type EgressBindings, type EngineAdapter, type HostServices } from '../contract.js';
 import { RuntimePlacement } from '../runtime/placement.js';
 import { TopologyStore, type Configuration } from '../../egress/store.js';
-import { hostBindings, openPlacementOrBlocked, openProcessPlacement, parsePlacement } from './processPlacement.js';
+import { hostBindings, openPlacementOrBlocked, openProcessPlacement, parsePlacement, shutdownVmWithTimeout } from './processPlacement.js';
 
 // 绝不碰这台电脑上真实的发行版：本文件一律使用假虚拟机。
 const fakeVm = vi.hoisted(() => ({ current: undefined as unknown }));
@@ -47,42 +47,71 @@ it('holds the topology lock until close and releases it on read failure', async 
   await rmdir(root);
 });
 
-it('虚拟机模式启动后按上次的开关在后台打开，不等它也不受它失败影响，退出不改选择', async () => {
+it('虚拟机模式与本机模式启动时不自动打开虚拟机，退出经由 VmLifecycle 关闭运行中的虚拟机', async () => {
   const root = await mkdtemp(join(tmpdir(), 'cosyee-pp-auto-'));
   const setting = 'wsl2:1.2.3:4.5.6';
-  let release!: (error: Error) => void;
-  const ensure = vi.fn(() => new Promise<void>((_, reject) => { release = reject; }));
-  const stop = vi.fn(async () => {});
+  let state: 'stopped' | 'running' = 'stopped';
+  const listeners = new Set<(s: { kind: 'wsl2'; state: 'stopped' | 'running'; version: string }) => void>();
+  const ensure = vi.fn(async () => {
+    state = 'running';
+    for (const cb of listeners) cb({ kind: 'wsl2', state, version: '1' });
+  });
+  const stop = vi.fn(async () => {
+    state = 'stopped';
+    for (const cb of listeners) cb({ kind: 'wsl2', state, version: '1' });
+  });
   fakeVm.current = {
-    status: async () => ({ kind: 'wsl2', state: 'stopped', version: '1' }), ensure, stop,
+    status: async () => ({ kind: 'wsl2', state, version: '1' }), ensure, stop,
+    drain: async () => {},
     exec: async () => ({ code: 0, stdout: '', stderr: '' }), spawn: () => { throw new Error('未使用'); },
-    paths: { toGuest: (p: string) => p, toHost: (p: string) => p }, onState: () => () => {},
+    paths: { toGuest: (p: string) => p, toHost: (p: string) => p },
+    onState: (cb: (s: { kind: 'wsl2'; state: 'stopped' | 'running'; version: string }) => void) => {
+      listeners.add(cb);
+      return () => { listeners.delete(cb); };
+    },
   };
   try {
-    const store = new TopologyStore(root);
     const first = await openProcessPlacement(root, setting);
-    await vi.waitFor(() => expect(ensure).toHaveBeenCalledTimes(1));
-    release(new Error('boom'));
+    await new Promise(r => setTimeout(r, 30));
+    expect(ensure).not.toHaveBeenCalled();
+    expect(first.vmLifecycle.activeUses()).toBe(0);
+
+    // 按需启动一次后，关闭服务会通过 VmLifecycle 停机并归零占用
+    const lease = await first.vmLifecycle.acquire({ kind: 'session', id: 's1' }, { start: true });
+    expect(ensure).toHaveBeenCalledTimes(1);
+    expect(first.vmLifecycle.activeUses()).toBe(1);
+    lease.release();
     await first.close();
     expect(stop).toHaveBeenCalledTimes(1);
-    expect(await store.readVmOn()).toBe(true);
+    expect(first.vmLifecycle.activeUses()).toBe(0);
+    expect(state).toBe('stopped');
 
-    await store.writeVmOn(false);
-    const second = await openProcessPlacement(root, setting);
-    await new Promise(r => setTimeout(r, 50));
-    await second.close();
-    expect(ensure).toHaveBeenCalledTimes(1);
-    expect(await store.readVmOn()).toBe(false);
-
-    await store.writeVmOn(true);
     const direct = await openProcessPlacement(root, 'direct');
-    await new Promise(r => setTimeout(r, 50));
+    await new Promise(r => setTimeout(r, 30));
     await direct.close();
     expect(ensure).toHaveBeenCalledTimes(1);
   } finally {
     fakeVm.current = undefined;
     await rm(root, { recursive: true, force: true });
   }
+});
+
+it('shutdownVmWithTimeout 在超时或 shutdown 抛错时只记日志不中断退出', async () => {
+  const logs: string[] = [];
+  await expect(shutdownVmWithTimeout(
+    { shutdown: async () => { throw new Error('shutdown boom'); } },
+    50,
+    msg => logs.push(msg),
+  )).resolves.toBeUndefined();
+  expect(logs.some(m => m.includes('失败'))).toBe(true);
+
+  logs.length = 0;
+  await expect(shutdownVmWithTimeout(
+    { shutdown: () => new Promise<void>(() => {}) },
+    20,
+    msg => logs.push(msg),
+  )).resolves.toBeUndefined();
+  expect(logs.some(m => m.includes('超过'))).toBe(true);
 });
 
 const nodeProxy = { type: 'socks5' as const, server: '203.0.113.9', port: 1080, username: 'u', password: 'SECRET_PASSWORD_99' };

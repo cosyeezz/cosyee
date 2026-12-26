@@ -1583,7 +1583,7 @@ async function assembleServer(
     if (!p) map.set(id, (p = make(dir)));
     return p;
   };
-  const vmRunning = async () => (await owned?.vm.status().catch(() => null))?.state === 'running';
+  const vmRunning = async () => owned?.vmLifecycle.status().state === 'running';
   const vmBridge: (VmQuotaBridge & VmModelsBridge) | undefined = vmMode ? {
     namespaceOf: ref => placement.routing.bindings.namespaceOf(ref),
     egressInfo: ref => placement.routing.bindings.info(ref),
@@ -1779,6 +1779,7 @@ async function assembleServer(
   const accountTestDeps: AccountTestDeps = {
     namespaceOf: ref => placement.routing.bindings.namespaceOf(ref),
     vmRunning,
+    vmUse: owned?.vmLifecycle,
     models: async (type, id) => (await dual.local.registry.get(type)).models({
       account: { machine: 'local', type, accountId: id },
     }),

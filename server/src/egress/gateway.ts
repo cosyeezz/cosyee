@@ -2,7 +2,7 @@ import { randomBytes } from 'node:crypto';
 import { isIPv4 } from 'node:net';
 import { once } from 'node:events';
 import type { TopologyExit } from '@cosyee/shared';
-import { fault, type VmHost } from '../engine/contract.js';
+import { fault, type VmHost, type VmUseTracker } from '../engine/contract.js';
 import { proxySpec, type ProxySpec } from './nodes.js';
 import { withReality } from './subscription.js';
 
@@ -175,7 +175,7 @@ test "$route_dev" = "$tun"
 readlink /proc/self/ns/net
 `;
 
-export function vmGateways(vm: VmHost): GatewayDriver {
+export function vmGateways(vm: VmHost, lifecycle: VmUseTracker): GatewayDriver {
   async function command(argv: string[]) {
     const r = await vm.exec(argv, { timeoutMs: 15_000 });
     if (r.code !== 0) throw blocked();
@@ -183,10 +183,14 @@ export function vmGateways(vm: VmHost): GatewayDriver {
   }
   return {
     async create() {
-      await vm.ensure();
       const name = 'ce-' + randomBytes(12).toString('hex');
-      await command(['ip', 'netns', 'add', name]);
-      return prefix + name;
+      const lease = await lifecycle.acquire({ kind: 'node-test', id: 'gateway:' + name }, { start: true });
+      try {
+        await command(['ip', 'netns', 'add', name]);
+        return prefix + name;
+      } finally {
+        lease.release();
+      }
     },
     async remove(netns) {
       if (!/^\/run\/netns\/ce-[0-9a-f]{24}$/.test(netns)) throw blocked();

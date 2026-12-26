@@ -1,4 +1,4 @@
-import { fault, type VmHost, type VmStatus } from '../engine/contract.js';
+import { fault, type VmHost, type VmStatus, type VmUseKind, type VmUseLease } from '../engine/contract.js';
 import {
   DEFAULT_VM_POLICY,
   isValidIdleMinutes,
@@ -8,13 +8,9 @@ import {
 } from '../egress/store.js';
 import { isInstallRequiredError } from './vm.js';
 
-/** 占用虚拟机的事。有任何一项在用就不算空闲 */
-export type VmUseKind = 'session' | 'delegate' | 'background' | 'login' | 'browser' | 'node-test' | 'account-test';
+export type { VmUseKind };
 
-export interface VmLease {
-  /** 可重复调用，只生效一次 */
-  release(): void;
-}
+export type VmLease = VmUseLease;
 
 export interface VmPolicy {
   /** 空闲多久自动关闭，默认 10 */
@@ -30,6 +26,8 @@ export interface VmLifecycle {
    * start 为 false 时不启动：没在运行就抛 vm_not_running，后台读取额度、模型列表都用它。
    */
   acquire(use: { kind: VmUseKind; id: string }, o: { start: boolean; signal?: AbortSignal }): Promise<VmLease>;
+  /** 当前活跃占用数 */
+  activeUses(): number;
   status(): VmStatus;
   onStatus(cb: (s: VmStatus) => void): () => void;
   policy(): VmPolicy;
@@ -59,8 +57,8 @@ export interface VmLifecycleDeps {
   /** 首次同步前的初始状态；默认 { kind: 'wsl2', state: 'stopped' } */
   initialStatus?: VmStatus;
   clock?: VmClock;
-  /** 关闭虚拟机前要先清理的外部资源（如沙箱、浏览器、网关） */
-  beforeStop?: () => Promise<void> | void;
+  /** 关闭虚拟机前要先清理的外部资源（如沙箱、浏览器、网关）；可返回停机完成后的释放回调 */
+  beforeStop?: () => Promise<(() => void) | void> | (() => void) | void;
   /** 退出服务时在关闭虚拟机前调用的回调 */
   beforeShutdown?: () => Promise<void> | void;
   /** 空闲自动关闭失败时的日志回调，默认输出到 console.error */
@@ -154,6 +152,13 @@ export function createVmLifecycle(deps: VmLifecycleDeps): VmLifecycle {
       prepared = false;
       clearIdleTimer();
       idleSince = null;
+      if (
+        !startOp &&
+        (next.state === 'stopped' || next.state === 'missing' || next.state === 'fault' || next.state === 'unsupported')
+      ) {
+        for (const rec of leases) rec.released = true;
+        leases.clear();
+      }
     }
     if (changed) {
       for (const cb of [...statusListeners]) {
@@ -382,21 +387,32 @@ export function createVmLifecycle(deps: VmLifecycleDeps): VmLifecycle {
       }
       let beforeErr: unknown;
       let hasBeforeErr = false;
+      let releaseBeforeStop: (() => void) | void = undefined;
       try {
-        await beforeStop?.();
+        releaseBeforeStop = await beforeStop?.();
       } catch (err) {
         beforeErr = err;
         hasBeforeErr = true;
       }
-      await vm.stop();
-      needsStop = false;
-      prepared = false;
-      if (currentStatus.state !== 'stopped' && currentStatus.state !== 'missing' && currentStatus.state !== 'unsupported') {
-        publishStatus({
-          kind: currentStatus.kind,
-          state: 'stopped',
-          ...(currentStatus.version ? { version: currentStatus.version } : {}),
-        });
+      try {
+        await vm.stop();
+        needsStop = false;
+        prepared = false;
+        if (currentStatus.state !== 'stopped' && currentStatus.state !== 'missing' && currentStatus.state !== 'unsupported') {
+          publishStatus({
+            kind: currentStatus.kind,
+            state: 'stopped',
+            ...(currentStatus.version ? { version: currentStatus.version } : {}),
+          });
+        }
+      } finally {
+        if (typeof releaseBeforeStop === 'function') {
+          try {
+            releaseBeforeStop();
+          } catch {
+            /* 释放回调异常不覆盖停机结果 */
+          }
+        }
       }
       if (hasBeforeErr) throw beforeErr;
     })().finally(() => {
@@ -487,6 +503,10 @@ export function createVmLifecycle(deps: VmLifecycleDeps): VmLifecycle {
           return createLease(use);
         }
       }
+    },
+
+    activeUses() {
+      return leases.size;
     },
 
     status() {

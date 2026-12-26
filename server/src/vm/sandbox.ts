@@ -5,7 +5,7 @@ import { resolve, win32 } from 'node:path';
 import { Duplex } from 'node:stream';
 import {
   EngineFault, fault, type GuestInstall, type Link, type NamespaceNetwork, type SandboxHandle,
-  type SandboxHost, type SandboxMount, type VmHost,
+  type SandboxHost, type SandboxMount, type VmHost, type VmUseTracker,
 } from '../engine/contract.ts';
 import { ensureBrowserRuntime } from './browserRuntime.ts';
 import { locateEngineHost } from './engineHost.ts';
@@ -18,6 +18,7 @@ type Open = Parameters<SandboxHost['open']>[0];
 type BrowserOpen = Parameters<NonNullable<SandboxHost['openBrowser']>>[0];
 export interface SandboxOptions {
   vm: VmHost;
+  vmUse: VmUseTracker;
   network: NamespaceNetwork;
   machine: string;
   /** Directory produced by bundleHost; defaults to locateEngineHost(). */
@@ -208,11 +209,13 @@ export function loopback(link: Link, ports: number[]) {
 }
 
 async function openSandbox(o: SandboxOptions, spec: Open, forget: () => void): Promise<SandboxHandle> {
-  const { vm, network } = o;
+  const { vm, vmUse, network } = o;
   const ports = [...new Set(spec.site.loopback ?? [])];
   if (spec.site.mounts.length > 256 || ports.length > 64) throw invalid();
   if (ports.some(p => !Number.isInteger(p) || p <= 0 || p > 65535)) throw fault('INVALID_ARGUMENT', '回环端口无效');
-  await vm.ensure();
+  const id = randomUUID();
+  const bootLease = await vmUse.acquire({ kind: 'session', id: 'sandbox-open:' + id }, { start: true });
+  try {
   const { netns } = await network.ensure(spec.namespaceId);
   if (!netns || network.state(spec.namespaceId) !== 'ok') throw blocked();
   const net = netns.includes('/') ? netns : '/run/netns/' + netns;
@@ -221,7 +224,6 @@ async function openSandbox(o: SandboxOptions, spec: Open, forget: () => void): P
   const key = await netnsIdentity(vm, net);
   const cli = await installCli(vm, await o.guestInstall(spec.type), net);
   const host = await deployHost(vm, o.bundle ?? locateEngineHost());
-  const id = randomUUID();
   const launch = ['unshare', '--mount', '--propagation', 'private', '--', 'python3', '-I', host + '/sandbox.py'];
   let slot = 0;
   let createdInitial: string[] = [];
@@ -370,11 +372,14 @@ async function openSandbox(o: SandboxOptions, spec: Open, forget: () => void): P
     await removeCreatedDirs(createdInitial);
     throw err;
   }
+  } finally {
+    bootLease.release();
+  }
 }
 
 async function openBrowserSandbox(o: SandboxOptions, spec: BrowserOpen, forget: () => void): Promise<SandboxHandle> {
   validateBrowserSpec(spec);
-  const { vm } = o;
+  const { vm, vmUse } = o;
   const report = (message: string) => { o.report(message); spec.onProgress?.(message); };
   let createdDataDir = false;
   const removeDataDir = async () => {
@@ -382,8 +387,8 @@ async function openBrowserSandbox(o: SandboxOptions, spec: BrowserOpen, forget: 
     createdDataDir = false;
     try { await vm.exec(['rm', '-rf', '--', spec.dataDir]); } catch { /* Best effort. */ }
   };
+  const bootLease = await vmUse.acquire({ kind: 'browser', id: 'browser-open:' + spec.key }, { start: true });
   try {
-    await vm.ensure();
     report('正在检查虚拟机浏览器，首次安装需要下载运行环境，可能需要几分钟。');
     await ensureBrowserRuntime(vm);
     report('虚拟机浏览器检查通过，正在启动隔离环境。');
@@ -459,6 +464,8 @@ async function openBrowserSandbox(o: SandboxOptions, spec: BrowserOpen, forget: 
   } catch (err) {
     await removeDataDir();
     throw err;
+  } finally {
+    bootLease.release();
   }
 }
 
