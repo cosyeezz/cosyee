@@ -2,6 +2,7 @@ import { appendHandoff, classifyBackgroundTask, HANDOFF_BLOCK, preferContextWind
   type EngineContextUsage, type EngineModel, type EngineReply, type EngineTurnEnd, type EngineUsage, type ReplyResult } from '@cosyee/shared';
 import { fault, notSent, toEngineError, type DriverCompactOptions, type DriverContext, type DriverEvent, type DriverMessage, type DriverPatch,
   type DriverSession, type DriverStart, type NativeSessionRef } from '../../contract.js';
+import type { SessionSpec } from '../../spec.js';
 import { PLAN_APPROVED_NOTE } from '../../../claude/notices.js';
 import { sanitizeQuestions } from '../../../claude/promptStore.js';
 import type { Scheduler } from '../../../scheduler/index.js';
@@ -26,6 +27,7 @@ export class ClaudeSession implements DriverSession {
   native: NativeSessionRef | null;
   models: EngineModel[] = [];
   private cli!: ClaudeCli;
+  private readonly sessionSpec: SessionSpec;
   private current: Policy;
   private boot!: Policy['defs'];
   private initTools?: string[];
@@ -73,6 +75,7 @@ export class ClaudeSession implements DriverSession {
   constructor(private ctx: DriverContext, readonly spec: DriverStart, private emit: Emit,
     private readonly idleOptions: ClaudeIdleOptions = {}) {
     this.native = spec.native ?? null;
+    this.sessionSpec = spec.spec;
     this.current = policy(spec);
   }
 
@@ -113,7 +116,7 @@ export class ClaudeSession implements DriverSession {
       await this.restrictMcp();
       if (this.planMode) await this.plan(true);
       void cli.request('set_max_thinking_tokens', { thinking_display: 'summarized' }).catch(() => {});
-      if (this.spec.kind === 'chat') void this.refreshSettings();
+      if (this.sessionSpec.visibility === 'sidebar') void this.refreshSettings();
       if (!compact) this.armIdle();
     } catch (error) {
       await cli.stop().catch(() => cli.report('Claude 启动清理失败'));
@@ -125,9 +128,9 @@ export class ClaudeSession implements DriverSession {
   private checkModel(id?: string, effort?: string | null) {
     const model = this.models.find(m => id ? m.id === id : m.isDefault);
     // 委派沿用主会话的模型写法，可能不在菜单里，由命令行校验。
-    if (this.spec.kind === 'delegate') return model;
+    if (this.sessionSpec.launch.modelCheck === 'skip') return model;
     // 一次性调用允许 CLI 解析菜单外别名；已知模型仍校验强度。
-    if (!model && this.spec.kind === 'oneshot' && this.spec.ephemeral && this.spec.unattended) return;
+    if (!model && this.sessionSpec.launch.modelCheck === 'alias') return;
     if (id && this.models.length && !model) throw fault('MODEL_UNAVAILABLE', '当前账号不支持所选模型');
     if (effort && model && !model.efforts.includes(effort)) throw fault('UNSUPPORTED', '当前模型不支持该思考强度');
     return model;
@@ -137,7 +140,7 @@ export class ClaudeSession implements DriverSession {
   // 写入 deny 并回读实际上下文。无法确认时禁止发送首条消息。
   private async restrictMcp() {
     const { only, disableCategories } = this.spec.resources.tools;
-    if (!only && !this.spec.unattended && !disableCategories?.length) return;
+    if (!only && this.sessionSpec.policy.interactive && !disableCategories?.length) return;
     const servers = Object.keys(this.current.servers).filter(name => name !== 'cosyee');
     if (!servers.length) return;
     const status = await this.cli.request('mcp_status');
@@ -281,7 +284,7 @@ export class ClaudeSession implements DriverSession {
       this.armIdle();
       throw error;
     }
-    if (!this.native && !this.spec.ephemeral) {
+    if (!this.native && this.spec.spec.persistence !== 'ephemeral') {
       this.native = { kind: 'claude', id: this.spec.sessionId };
       this.emit({ kind: 'native', data: this.native });
     }
@@ -459,7 +462,7 @@ export class ClaudeSession implements DriverSession {
   }
 
   async plan(on: boolean) {
-    if (this.spec.unattended) throw fault('UNSUPPORTED', '无人答复会话不能使用计划审批');
+    if (!this.spec.spec.policy.interactive) throw fault('UNSUPPORTED', '无人答复会话不能使用计划审批');
     this.modeRequests++;
     try {
       await this.cli.request('set_permission_mode', { mode: on ? 'plan' : 'bypassPermissions' });
@@ -896,7 +899,7 @@ export class ClaudeSession implements DriverSession {
 
   private system(msg: Json) {
     if (msg.parent_tool_use_id) return;
-    if (msg.subtype === 'api_retry' && this.spec.kind === 'oneshot' && this.turn && !this.turn.interrupted) {
+    if (msg.subtype === 'api_retry' && this.sessionSpec.launch.textOnly && this.turn && !this.turn.interrupted) {
       const status = msg.error_status;
       if (typeof status !== 'number' || !Number.isInteger(status) || status < 400 || status > 599) {
         return;

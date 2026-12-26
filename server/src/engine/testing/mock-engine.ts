@@ -13,6 +13,7 @@ import {
 } from '../contract.js';
 import type { ConformanceFixture, ModelRequest, ScriptStep } from '../conformance/fixture.js';
 import { blockEditForReadOnly, toolAllowed, type EffectiveToolPolicy } from '../resources/tools.js';
+import { buildSessionSpec, registerTestEngineProfile } from '../spec.js';
 
 type MockCap = 'steer' | 'ask' | 'plan' | 'background' | 'quota' | 'effort' | 'images';
 const defaults: MockCap[] = ['steer', 'ask', 'plan', 'background', 'quota', 'effort', 'images'];
@@ -56,6 +57,7 @@ class MockEngine implements Engine {
     private readonly onUnregister: () => void,
   ) {
     this.type = adapter.type;
+    registerTestEngineProfile(this.type);
     this.accountList = ['first', 'second', unavailableAccount.accountId].map((id, i) => ({
       ref: { machine, type: this.type, accountId: id }, label: id, isDefault: i === 0,
       state: id === unavailableAccount.accountId ? 'disabled' : 'ready',
@@ -140,7 +142,18 @@ class MockEngine implements Engine {
     const toolPolicy: EffectiveToolPolicy = { ...policy.tools };
     if (unattended) toolPolicy.unattended = true;
     if (ephemeral) toolPolicy.only ??= [];
-    const readOnlyBlocked = blockEditForReadOnly(policy.readOnly, this.type, s?.options.kind);
+    const spec = buildSessionSpec({
+      engine: this.type,
+      mode: s?.options.kind ?? 'chat',
+      cwd: s?.options.cwd ?? scope.cwd ?? '',
+      account: { type: this.type, machine: this.machine, accountId: '' },
+      unattended,
+      ephemeral,
+      toolPolicy: policy.tools,
+      readOnly: policy.readOnly,
+      tuning: policy.tuning,
+    });
+    const readOnlyBlocked = blockEditForReadOnly(policy.readOnly, spec);
     const tools: EngineToolInfo[] = [];
     const add = (name: string, category: ToolCategory, server?: string) => {
       const enabled = !(readOnlyBlocked && category === 'edit')
@@ -185,8 +198,26 @@ class MockEngine implements Engine {
     if (o.effort !== undefined && !model.efforts.includes(o.effort)) {
       throw fault(model.efforts.length ? 'INVALID_ARGUMENT' : 'UNSUPPORTED', '不支持该思考强度');
     }
+    const account = this.resolve(o.account);
+    const spec = buildSessionSpec({
+      engine: this.type,
+      mode: o.kind ?? 'chat',
+      sessionId: id,
+      cwd: o.cwd,
+      account,
+      unattended: o.unattended,
+      ephemeral: o.ephemeral,
+      toolPolicy: o.resources?.tools,
+      readOnly: o.resources?.readOnly,
+      tuning: o.resources?.tuning,
+    });
     const session = new MockSession(this, id, {
-      ...structuredClone(o), account: this.resolve(o.account), model: model.id, effort: o.effort ?? model.defaultEffort,
+      ...structuredClone(o),
+      account,
+      model: model.id,
+      effort: o.effort ?? model.defaultEffort,
+      unattended: !spec.policy.interactive,
+      ephemeral: spec.persistence === 'ephemeral',
     });
     this.sessions.set(id, session);
     session.changed();

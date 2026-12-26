@@ -9,6 +9,7 @@ import {
   EngineFault, fault, isNotSent, type DriverEvent, type DriverMessage, type DriverSession, type EngineSession, type PathMap, type PlacementTarget,
   type ResolvedResources, type SessionParent,
 } from '../contract.js';
+import type { SessionSpec } from '../spec.js';
 import { formatCardReply } from '../shared/planReply.js';
 import { accountKey, asFault, resolveResources, supported, userFrame } from './common.js';
 import { CompactionWatchdog } from './compactionWatchdog.js';
@@ -186,12 +187,17 @@ export class Session implements EngineSession {
   private dispatching = false;
   /** 父身份持久化失败时的单次启动兜底，驱动退出或停止时清除。 */
   private launchParent?: SessionParent;
+  /** 分支续接显式覆写的本次启动父会话来源，仅影响本次启动，不改持久归属。 */
+  private launchSourceOverride?: string;
+  /** 会话属性快照；在构造、配置变更、父身份变更与启动/换进程时更新，事件热路径直接读取。 */
+  spec: SessionSpec;
 
   constructor(readonly engine: LocalEngine, public record: RecordData,
       private readonly recoveryHint = '当前需重新打开服务才能继续。') {
     this.registry = engine.registry;
     this.sessionId = record.sessionId;
     this.machine = engine.machine;
+    this.spec = engine.specFor(record);
     this.stream = new SessionEvents(this.sessionId, {
       egress: this.registry.placement.egress(record.account),
       settings: { model: record.model, effort: record.effort, revision: record.revision },
@@ -221,6 +227,22 @@ export class Session implements EngineSession {
   get store() { return this.registry.store; }
   get current() { return this.stream.state; }
   get busy() { return !!this.current.turn || !!this.pending; }
+  refreshSpec(overrides?: { cwd?: string; parent?: SessionParent }): SessionSpec {
+    return this.spec = this.engine.specFor({
+      ...this.record,
+      cwd: overrides?.cwd ?? this.record.cwd,
+      parent: overrides && 'parent' in overrides
+        ? overrides.parent
+        : this.launchParent !== undefined ? this.launchParent : this.record.parent,
+    });
+  }
+  overrideLaunchParent(parentSessionId: string): () => void {
+    const prev = this.launchSourceOverride;
+    this.launchSourceOverride = parentSessionId;
+    return () => {
+      if (this.launchSourceOverride === parentSessionId) this.launchSourceOverride = prev;
+    };
+  }
   owns(ref: AccountRef) { return !!this.leave && accountKey(ref) === accountKey(this.record.account); }
   private get persistent() { return !this.record.ephemeral; }
   private knownTurn(turnId: string) {
@@ -1224,6 +1246,7 @@ export class Session implements EngineSession {
 
   private releaseDriver() {
     this.launchParent = undefined;
+    this.refreshSpec();
     this.queueRecovery = undefined;
     this.generation++;
     const startup = this.live ? undefined : this.startup;
@@ -1485,11 +1508,15 @@ export class Session implements EngineSession {
   async startSwitch(previous: RecordData, next: RecordData) {
     const change = { previous, committed: false };
     this.record = next;
+    this.refreshSpec();
     try {
       await this.startFor('normal', true, change);
     } catch (error) {
       // 提交前只改过内存；提交后新驱动可能仍在运行，不能把旧账号写回。
-      if (!change.committed && this.record === next) this.record = previous;
+      if (!change.committed && this.record === next) {
+        this.record = previous;
+        this.refreshSpec();
+      }
       throw error;
     }
   }
@@ -1626,10 +1653,15 @@ export class Session implements EngineSession {
         placement.check(r.account, this.target);
         check();
         startup.startingRecovery = purpose === 'recovery';
+        const baseParent = this.launchParent !== undefined ? this.launchParent : r.parent;
+        const effectiveParent = this.launchSourceOverride && this.launchSourceOverride !== baseParent?.sessionId
+          ? { ...baseParent, sessionId: this.launchSourceOverride }
+          : baseParent;
+        const startSpec = this.refreshSpec({ cwd, parent: effectiveParent });
         return this.engine.launch(r.account, () => driver.start({
           sessionId: this.sessionId, account, cwd, model: r.model || undefined, effort: r.effort,
-          kind: r.kind, parent: this.launchParent !== undefined ? this.launchParent : r.parent, resources, systemPrompt, native: r.native,
-          unattended: !!r.unattended, ephemeral: !!r.ephemeral,
+          parent: effectiveParent, resources, systemPrompt, native: r.native,
+          spec: startSpec,
         }, emit));
       }, guard ? event => this.receiveRecovery(event) : event => {
         if (!buffered) return this.receive(event);
@@ -2303,9 +2335,10 @@ export class Session implements EngineSession {
     if (id && this.persistent && this.current.turn?.turnId !== id) this.store.finishInflight(this.sessionId, id);
   }
 
-  interrupt(o?: { turnId?: string }, accepted?: ReturnType<NonNullable<typeof cancelRequest>>): Promise<boolean> {
+  interrupt(o?: { turnId?: string; fastCancel?: boolean }, accepted?: ReturnType<NonNullable<typeof cancelRequest>>): Promise<boolean> {
     const turnId = o?.turnId ?? this.prompting?.delivery.turnId ?? this.current.turn?.turnId ?? this.pending?.turnId;
     const accept = accepted ?? cancelRequest?.(turnId ? { turnId } : undefined);
+    const driverOpts = o?.fastCancel ? { fastCancel: true } : undefined;
     const control = this.prompting;
     if (control) {
       const target = control.delivery.turnId;
@@ -2315,10 +2348,10 @@ export class Session implements EngineSession {
         this.check();
         this.checkWritable();
         if (this.live !== control.live || this.current.turn?.turnId !== target) return false;
-        if (control.settled) return this.interrupt({ turnId: target }, accept);
+        if (control.settled) return this.interrupt({ turnId: target, ...driverOpts }, accept);
         if (this.prompting !== control) return false;
         this.interruptedTurn = target;
-        try { await control.live.interrupt(); } catch (error) { throw asFault(error); }
+        try { await control.live.interrupt(driverOpts); } catch (error) { throw asFault(error); }
         accept?.(this, target);
         return true;
       });
@@ -2328,7 +2361,7 @@ export class Session implements EngineSession {
       const id = this.current.turn?.turnId ?? this.pending?.turnId;
       if (!id || !this.live || id !== requested) return false;
       this.interruptedTurn = id;
-      await this.live.interrupt();
+      await this.live.interrupt(driverOpts);
       accept?.(this, id);
       return true;
     });
@@ -2459,10 +2492,12 @@ export class Session implements EngineSession {
         this.saveConfiguration(this.record, saved => { saved.parent = target; });
         this.record.parent = target;
         this.launchParent = undefined;
+        this.refreshSpec();
         this.changed();
         return true;
       } catch {
         this.launchParent = fallback !== undefined ? structuredClone(fallback) : undefined;
+        this.refreshSpec();
         this.registry.options.log?.('warn', '会话父身份保存失败');
         return false;
       }
@@ -2484,8 +2519,9 @@ export class Session implements EngineSession {
   invoke = ((cap: string, op: string, payload: unknown) =>
     this.serial(() => invoke(this, cap, op, payload))) as EngineSession['invoke'];
 
-  async stop(o?: { drain?: boolean }, hostClosing = false) {
+  async stop(o?: { drain?: boolean; fastCancel?: boolean }, hostClosing = false) {
     this.launchParent = undefined;
+    this.refreshSpec();
     this.compaction.reset();
     this.compactBase = undefined;
     this.stopping = true;
@@ -2511,7 +2547,7 @@ export class Session implements EngineSession {
   }
 
   shutdown() { return this.serialStop(() => this.stop(undefined, true), 'shutdown'); }
-  close(o?: { drain?: boolean }) {
+  close(o?: { drain?: boolean; fastCancel?: boolean }) {
     this.registry.noteSessionClose(this);
     return this.serialStop(async () => {
       await this.stop(o, true);

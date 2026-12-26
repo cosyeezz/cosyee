@@ -2,7 +2,9 @@ import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { expect, it, onTestFinished } from 'vitest';
+import type { SessionKind } from '@cosyee/shared';
 import type { DriverContext, DriverEvent, DriverStart } from '../../contract.js';
+import { testDriverStart } from '../../testing/specFixture.js';
 import { localSpawn } from '../../host/localProcess.js';
 import type { LocalDualOptions } from '../../host/localTypes.js';
 import { createCodexDriver } from './driver.js';
@@ -85,12 +87,12 @@ async function setup() {
     for (const pid of pids) await gone(pid);
     await rm(cwd, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
   });
-  async function open(kind: DriverStart['kind'], sessionId: string, native?: DriverStart['native']) {
+  async function open(kind: SessionKind, sessionId: string, native?: DriverStart['native']) {
     const events: DriverEvent[] = [];
-    const session = await driver.start({
+    const session = await driver.start(testDriverStart('codex', {
       cwd, sessionId, systemPrompt: '规则', account: { accountId: 'a', env: {}, home }, kind, model: 'gpt-5.5', native,
       unattended: false, ephemeral: false, resources: { revision: '1', skills: [], mcp: [], tools: {}, cosyeeTools: [] },
-    }, e => events.push(e));
+    }), e => events.push(e));
     const wait = async (kind: DriverEvent['kind'], n = 1): Promise<Json> => {
       const found = () => events.filter(e => e.kind === kind);
       await expect.poll(() => found().length, { timeout: 8000, interval: 10 }).toBeGreaterThanOrEqual(n);

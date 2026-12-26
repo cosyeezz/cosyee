@@ -19,6 +19,7 @@ import { createCodexAdapter } from '../adapters/codex/index.js';
 import { createDshHost } from '../adapters/dsh/host.js';
 import { createDshAdapter } from '../adapters/dsh/index.js';
 import { fault, type DriverContext, type DriverEvent, type DriverStart } from '../contract.js';
+import { testDriverStart } from '../testing/specFixture.js';
 import { testingAccount } from '../runtime/diagnostic.js';
 import { accountReady } from '../runtime/ready.js';
 import { createEngineRunnerFactory, runAccountTest } from './oneshotRunner.js';
@@ -47,7 +48,7 @@ function makeTempStore(prefix: string) {
 function makeClaudeOneshotSession() {
   const events: DriverEvent[] = [];
   const stop = vi.fn(async () => {});
-  const spec: DriverStart = {
+  const spec: DriverStart = testDriverStart('claude', {
     sessionId: 's1',
     account: { accountId: 'sub-1', home: process.cwd(), env: {} },
     cwd: process.cwd(),
@@ -63,7 +64,7 @@ function makeClaudeOneshotSession() {
       cosyeeTools: [],
       revision: 'r1',
     },
-  };
+  });
   const session = new ClaudeSession({} as DriverContext, spec, (e) => events.push(e));
   const internal = session as unknown as {
     cli: { stop: () => Promise<void> };

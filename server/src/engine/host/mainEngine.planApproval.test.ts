@@ -22,7 +22,7 @@ describe('M9：重启后批准旧计划卡切 auto 并只注入一次 PLAN_APPRO
     await until(() => h.manager['runners'].get(SID)?.status === 'idle');
 
     const planCfg = { ...CONFIG, permissionMode: 'plan' as const };
-    h.manager['configs']!.set(SID, planCfg);
+    h.sessionStore.setConfig(SID, planCfg);
     h.manager['sendInternal'](SID, h.cwd, 'PLANCARD 写方案', planCfg, {
       msgId: crypto.randomUUID(),
       mode: 'later',
@@ -77,8 +77,8 @@ describe('M9：重启后批准旧计划卡切 auto 并只注入一次 PLAN_APPRO
     await until(() => f.received().length > recvMark, 'CLI 应收到批准消息');
     await until(() => n.manager['runners'].get(SID)?.status === 'idle');
 
-    // 三处配置一致为 auto
-    expect(n.manager['configs']!.get(SID)?.permissionMode).toBe('auto');
+    // 三处配置一致为 auto（auto 为缺省值，落盘时省略）
+    expect(n.sessionStore.configOf(SID)?.permissionMode ?? 'auto').toBe('auto');
     expect(n.manager['runners'].get(SID)?.config?.permissionMode).toBe('auto');
 
     const newStarts = f.starts().slice(mark);
@@ -106,7 +106,7 @@ describe('M9：重启后批准旧计划卡切 auto 并只注入一次 PLAN_APPRO
 
     // 再发一条普通消息，不再包含 PLAN_APPROVED_NOTE
     const recvBeforeNext = f.received().length;
-    n.manager['sendInternal'](SID, n.cwd, '继续执行', n.manager['configs']!.get(SID)!, {
+    n.manager['sendInternal'](SID, n.cwd, '继续执行', n.sessionStore.configOf(SID)!, {
       msgId: crypto.randomUUID(),
       mode: 'later',
       isNew: false,

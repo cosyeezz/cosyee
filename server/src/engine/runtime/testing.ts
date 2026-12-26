@@ -6,6 +6,7 @@ import type {
 import type {
   CosyeeToolSpec, EngineAdapter, ResolvedSkill, ResourceRequest, ResourceResolver,
 } from '../contract.js';
+import { registerTestEngineProfile } from '../spec.js';
 import { allowed, blockEditForReadOnly, mergePolicy } from './common.js';
 import { RuntimeRegistry, type RegistryOptions } from './index.js';
 
@@ -48,12 +49,13 @@ export function createTestResources(o: HostTestOptions = {}): ResourceResolver {
       const listed = list(r);
       const resolved = listed.flatMap((s, i) => s.mode === 'off' ? [] : [{ ...skills[i], mode: s.mode }]);
       const disabledSkills = listed.flatMap((s) => s.mode === 'off' ? [{ id: s.id, name: s.name }] : []);
-      const readOnlyBlocked = blockEditForReadOnly(p.readOnly, r.type, r.kind);
+      const { spec } = r;
+      const readOnlyBlocked = blockEditForReadOnly(p.readOnly, spec);
       const cosyeeTools = (o.cosyeeTools ?? []).filter((t) => !readOnlyBlocked || t.category !== 'edit');
       const resources = {
         tools: toolsPolicy(r), skills: resolved, disabledSkills,
         mcp: [...mcp.values()], cosyeeTools,
-        ...(!r.ephemeral && r.kind === 'delegate' && p.tuning ? { tuning: structuredClone(p.tuning) } : {}),
+        ...(spec.launch.tuning && p.tuning ? { tuning: structuredClone(p.tuning) } : {}),
       };
       const revision = createHash('sha256').update(JSON.stringify([resources, !!p.readOnly, r.unattended, r.ephemeral])).digest('hex');
       return { systemPrompt: r.systemPrompt ?? '', mounts: [], resources: { ...resources, revision } };
@@ -83,6 +85,7 @@ export function createTestResources(o: HostTestOptions = {}): ResourceResolver {
 
 /** 只用直连定位。测试可临时阻断某账号或所有账号，不访问真实拓扑。 */
 export function createHostTestRegistry(adapters: readonly EngineAdapter[], o: HostTestOptions = {}) {
+  for (const a of adapters) registerTestEngineProfile(a.type);
   let state: EgressInfo['state'] = 'ok';
   const listeners = new Set<(accounts: AccountRef[]) => void>();
   const registry = new RuntimeRegistry({

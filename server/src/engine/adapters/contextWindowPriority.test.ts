@@ -2,8 +2,9 @@ import { mkdtemp, readFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { describe, expect, it } from 'vitest';
-import { preferContextWindow, resolveContextWindow, type EngineContextUsage, type EngineModel, type EngineUsage } from '@cosyee/shared';
+import { preferContextWindow, resolveContextWindow, type EngineContextUsage, type EngineModel, type EngineType, type EngineUsage } from '@cosyee/shared';
 import type { DriverContext, DriverEvent, DriverStart } from '../contract.js';
+import { testDriverStart } from '../testing/specFixture.js';
 import { ClaudeSession } from './claude/session.js';
 import { CodexSession, codexAutoCompactLimit, configFor } from './codex/driver.js';
 import { AgySession } from './agy/driver.js';
@@ -19,15 +20,16 @@ function fakeCtx(): DriverContext {
   } as unknown as DriverContext;
 }
 
-function fakeSpec(model: string): DriverStart {
-  return {
+function fakeSpec(engine: EngineType, model: string): DriverStart {
+  return testDriverStart(engine, {
     sessionId: 'sess-1',
     kind: 'chat',
     cwd: '/tmp',
     model,
     account: { accountId: 'acc-1', home: '/tmp', env: {} },
-    resources: { tools: { disable: [], disableCategories: [] }, cosyeeTools: [], mcp: [], skills: [] },
-  } as unknown as DriverStart;
+    resources: { revision: '1', tools: { disable: [], disableCategories: [] }, cosyeeTools: [], mcp: [], skills: [] },
+    systemPrompt: '',
+  });
 }
 
 describe('preferContextWindow 优先级守卫', () => {
@@ -53,7 +55,7 @@ describe('ClaudeSession：实测窗口不被 result/assistant 的目录或推断
         : {},
       stop: async () => {},
     };
-    const spec = fakeSpec('claude-opus-4-6'); // contextWindowOf -> 1_000_000
+    const spec = fakeSpec('claude', 'claude-opus-4-6'); // contextWindowOf -> 1_000_000
     const s = new ClaudeSession(fakeCtx(), spec, e => events.push(e));
     const priv = s as unknown as {
       cli: typeof cli;
@@ -98,7 +100,7 @@ describe('ClaudeSession：实测窗口不被 result/assistant 的目录或推断
 
   it('项2：result() 缺实测窗口时即使 lastContext.windowTokens 为空也不以目录/推断值补发 context 事件', () => {
     const events: DriverEvent[] = [];
-    const spec = fakeSpec('claude-opus-4-6');
+    const spec = fakeSpec('claude', 'claude-opus-4-6');
     const s = new ClaudeSession(fakeCtx(), spec, e => events.push(e));
     const priv = s as unknown as {
       turn: { id: string; interrupted: boolean; text?: string };
@@ -139,7 +141,7 @@ describe('ClaudeSession：实测窗口不被 result/assistant 的目录或推断
       },
       stop: async () => {},
     };
-    const spec = fakeSpec('claude-opus-4-6');
+    const spec = fakeSpec('claude', 'claude-opus-4-6');
     const s = new ClaudeSession(fakeCtx(), spec, e => events.push(e));
     const priv = s as unknown as {
       cli: typeof cli;
@@ -193,7 +195,7 @@ describe('ClaudeSession：实测窗口不被 result/assistant 的目录或推断
 
 describe('CodexSession：compactAt 与命令行参数一致且实测窗口不被后续缺失覆盖', () => {
   it('目录窗口与模型推断不同时，命令行 model_auto_compact_token_limit 等于上报的 compactAt', () => {
-    const spec = fakeSpec('gpt-5.4'); // contextWindowOf('gpt-5.4') = 272_000
+    const spec = fakeSpec('codex', 'gpt-5.4'); // contextWindowOf('gpt-5.4') = 272_000
     const catalog: EngineModel[] = [{ id: 'gpt-5.4', label: 'GPT-5.4', efforts: [], contextWindow: 400_000 }];
     const cfg = configFor(spec, '');
     const events: DriverEvent[] = [];
@@ -215,7 +217,7 @@ describe('CodexSession：compactAt 与命令行参数一致且实测窗口不被
   });
 
   it('tokens() 先收到实测 modelContextWindow，后续缺失时保持实测不被目录/推断覆盖', () => {
-    const spec = fakeSpec('gpt-5.4');
+    const spec = fakeSpec('codex', 'gpt-5.4');
     const catalog: EngineModel[] = [{ id: 'gpt-5.4', label: 'GPT-5.4', efforts: [], contextWindow: 400_000 }];
     const events: DriverEvent[] = [];
     const s = new CodexSession(fakeCtx(), spec, e => events.push(e), {} as never, catalog, undefined, () => {});
@@ -239,7 +241,7 @@ describe('CodexSession：compactAt 与命令行参数一致且实测窗口不被
   });
 
   it('项3：rewind() 清空上下文时同步清空 lastWindow，后续缺实测时不残留回退前的实测窗口', async () => {
-    const spec = fakeSpec('gpt-5.4');
+    const spec = fakeSpec('codex', 'gpt-5.4');
     const catalog: EngineModel[] = [{ id: 'gpt-5.4', label: 'GPT-5.4', efforts: [], contextWindow: 400_000 }];
     const events: DriverEvent[] = [];
     const s = new CodexSession(fakeCtx(), spec, e => events.push(e), {} as never, catalog, undefined, () => {});
@@ -273,7 +275,7 @@ describe('CodexSession：compactAt 与命令行参数一致且实测窗口不被
 
 describe('AgySession / PiSession / AcpSession：低优先级不覆盖已有实测窗口', () => {
   it('AgySession：usage_update 先带实测 size，后续缺 size 时不回退覆盖为模型推断值', () => {
-    const spec = fakeSpec('claude-opus-4-6'); // inferred = 1_000_000
+    const spec = fakeSpec('agy', 'claude-opus-4-6'); // inferred = 1_000_000
     const events: DriverEvent[] = [];
     const s = new AgySession(fakeCtx(), spec, e => events.push(e), { cli: { command: 'agy' } }, () => {});
     const priv = s as unknown as {
@@ -302,7 +304,7 @@ describe('AgySession / PiSession / AcpSession：低优先级不覆盖已有实�
   });
 
   it('PiSession：context() 拿到实测窗口后，record() 不以目录/推断窗口覆盖', async () => {
-    const spec = fakeSpec('claude-opus-4-6');
+    const spec = fakeSpec('pi', 'claude-opus-4-6');
     const events: DriverEvent[] = [];
     const s = new PiSession(fakeCtx(), { command: 'pi' }, spec, e => events.push(e), '/tmp');
     const priv = s as unknown as {
@@ -327,7 +329,7 @@ describe('AgySession / PiSession / AcpSession：低优先级不覆盖已有实�
   });
 
   it('AcpSession：usage_update 先带实测 size，后续缺 size 时保持实测窗口不被目录/推断覆盖', () => {
-    const spec = fakeSpec('claude-opus-4-6');
+    const spec = fakeSpec('codebuddy', 'claude-opus-4-6');
     const events: DriverEvent[] = [];
     const s = new AcpSession('codebuddy', fakeCtx(), { command: 'codebuddy' }, spec, e => events.push(e), '/tmp');
     const priv = s as unknown as {
@@ -352,7 +354,7 @@ describe('AgySession / PiSession / AcpSession：低优先级不覆盖已有实�
 
   it('项2：result() 中的 modelUsage.contextWindow 按 catalog 处理，不覆盖已有的实测 200k；无实测时按目录更新为 1M', async () => {
     // 场景 A：已有实测 200k 时，result() 给出 modelUsage 1M 不得覆盖实测 200k
-    const spec1 = fakeSpec('claude-opus-4-6');
+    const spec1 = fakeSpec('claude', 'claude-opus-4-6');
     const events1: DriverEvent[] = [];
     const s1 = new ClaudeSession(fakeCtx(), spec1, e => events1.push(e));
     const priv1 = s1 as unknown as {
@@ -377,7 +379,7 @@ describe('AgySession / PiSession / AcpSession：低优先级不覆盖已有实�
     expect(last1.windowSource).toBe('measured');
 
     // 场景 B：未收到实测窗口时，result() 给出 modelUsage 1M 按目录更新（与基线 12f2d5aa6 一致）
-    const spec2 = fakeSpec('claude-opus-4-6');
+    const spec2 = fakeSpec('claude', 'claude-opus-4-6');
     const events2: DriverEvent[] = [];
     const s2 = new ClaudeSession(fakeCtx(), spec2, e => events2.push(e));
     const priv2 = s2 as unknown as {
@@ -404,7 +406,7 @@ describe('AgySession / PiSession / AcpSession：低优先级不覆盖已有实�
       ['opus', 'claude-opus-4-6'],
       ['opus[1m]', 'claude-opus-4-6[1m]'],
     ] as const) {
-      const spec = fakeSpec(alias);
+      const spec = fakeSpec('claude', alias);
       const events: DriverEvent[] = [];
       const s = new ClaudeSession(fakeCtx(), spec, e => events.push(e));
       const priv = s as unknown as {
@@ -462,7 +464,7 @@ describe('AgySession / PiSession / AcpSession：低优先级不覆盖已有实�
     }
 
     // 首次改模型时还没有收到过 CLI 报告（lastReportedModel === undefined）：请求的模型与原 spec.model 不同就清，相同不清
-    const sFirst = new ClaudeSession(fakeCtx(), fakeSpec('sonnet'), () => {});
+    const sFirst = new ClaudeSession(fakeCtx(), fakeSpec('claude', 'sonnet'), () => {});
     const pFirst = sFirst as unknown as {
       cli: { request(op: string): Promise<Record<string, unknown>> };
       models: EngineModel[];
@@ -485,7 +487,7 @@ describe('AgySession / PiSession / AcpSession：低优先级不覆盖已有实�
     expect(pFirst.lastWindow?.tokens).toBe(200_000);
     expect(pFirst.lastWindow?.source).toBe('measured');
 
-    const sFirstDiff = new ClaudeSession(fakeCtx(), fakeSpec('sonnet'), () => {});
+    const sFirstDiff = new ClaudeSession(fakeCtx(), fakeSpec('claude', 'sonnet'), () => {});
     const pFirstDiff = sFirstDiff as unknown as typeof pFirst;
     pFirstDiff.models = pFirst.models;
     pFirstDiff.cli = {
@@ -503,7 +505,7 @@ describe('AgySession / PiSession / AcpSession：低优先级不覆盖已有实�
 
   it('项3：ACP 切换模型后不再读到旧窗口、百分比与 compactAt；CodeBuddy 续接重设同一模型不清', async () => {
     for (const type of ['dsh', 'codebuddy', 'kirocli'] as const) {
-      const spec = fakeSpec('claude-opus-4-6');
+      const spec = fakeSpec(type, 'claude-opus-4-6');
       const events: DriverEvent[] = [];
       const s = new AcpSession(type, fakeCtx(), { command: type }, spec, e => events.push(e), '/tmp');
       const priv = s as unknown as {

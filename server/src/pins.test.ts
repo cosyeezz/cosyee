@@ -3,6 +3,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import { Pins } from './pins.js';
+import { SessionStore } from './session/store.js';
 import { StateStore } from './workspaces.js';
 import { TestStores } from '../test-setup/state-stores.js';
 
@@ -25,7 +26,8 @@ afterEach(async () => {
 describe('Pins peer session skipping', () => {
   it('skips auto-pinning for peer sessions in onStatus, autoPin, and kind, while keeping manual pins', () => {
     const store = makeStore();
-    store.setSessionPeer('peer-sess-1', { machine: 'mac-mini', sessionId: 'src-1', title: '远端任务' });
+    const sessionStore = new SessionStore({ state: store, enginesFile: path.join(tmpDirs[tmpDirs.length - 1]!, 'session-engines.json') });
+    sessionStore.setPeer('peer-sess-1', { machine: 'mac-mini', sessionId: 'src-1', title: '远端任务' });
     // Simulate historical autoPinned entry already persisted before upgrade
     store.state.autoPinned['peer-sess-1'] = { cwd: '/collab', at: Date.now() };
     store.save();

@@ -15,7 +15,7 @@ import { QuotaMemory } from './delegate/quota.js';
 import { DelegateRecorder, type DelegateIdRecord } from './delegate/recordFixture.js';
 import type { RouteDeps } from './delegate/routes.js';
 import { Manager } from './claude/manager.js';
-import { testDual } from './engine/testing/testDual.js';
+import { testDual, testSessionStore } from './engine/testing/testDual.js';
 
 const temps: string[] = [];
 function mkTmp(prefix = 'cosyee-resilience-'): string {
@@ -520,7 +520,7 @@ describe('重启扫描恢复 running 任务与用户取消不续接', () => {
 
     let spawnedRunner = 0;
     const injected: string[] = [];
-    const manager = new Manager({
+    const manager = new Manager({ sessionStore: testSessionStore(),
       dual: testDual(),
       dots: { setBackground: () => false, isRunning: () => false, turnFinished: () => false } as any,
       sessions: { findCwd: async () => cwd } as any,

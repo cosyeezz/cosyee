@@ -10,7 +10,8 @@ import { migrateSession } from '../delegate/migrate/codex.js';
 import { Manager, type ManagerOptions } from './manager.js';
 import { executeAgent, type AgentDeps } from '../scheduler/executors/agent.js';
 import type { DelegateBackend } from '../delegate/backend.js';
-import { SessionEngines } from '../engine/sessionEngines.js';
+import { SessionStore } from '../session/store.js';
+import { StateStore } from '../workspaces.js';
 import { delegateQuota } from '../delegate/quota.js';
 import { setClaudeRateLimitListener } from '../ledger/collect/claudeSnapshots.js';
 import { setLedgerSink } from '../ledger/sink.js';
@@ -82,32 +83,41 @@ function fixture(family: 'claude' | 'codex' = 'claude', extra: Partial<ManagerOp
   let bound = 'original';
   const bind = vi.fn((_: string, id: string) => { bound = id; });
   const engineAccount = vi.fn((_: string, id = 'original') => ({ id, dir: path.join(dir, family, id) }));
+  const state = new StateStore(path.join(dir, `state-${Math.random().toString(36).slice(2)}.json`), { groupsFile: null });
+  const sessionStore = extra.sessionStore ?? new SessionStore({ state, enginesFile: path.join(dir, `engines-${Math.random().toString(36).slice(2)}.json`) });
+  if (!extra.sessionStore) {
+    if (family === 'codex') {
+      sessionStore.bind('session', { engine: family, accountId: bound, nativeId: 'saved' });
+      sessionStore.setConfig('session', { model: 'model', effort: 'medium' });
+    } else {
+      sessionStore.bind('session', { engine: 'claude', accountId: bound });
+    }
+    const origBind = sessionStore.bind.bind(sessionStore);
+    vi.spyOn(sessionStore, 'bind').mockImplementation((sid, input) => {
+      if (input.accountId) bind(sid, input.accountId);
+      origBind(sid, input);
+    });
+  }
   manager = new Manager({
     dual: host.dual,
     deferRecover: true, useAccount, engineAccount,
+    sessionStore,
     dots: {
       getInflight: () => null, setBackground: vi.fn(), markInflight: vi.fn(), clearInflight: vi.fn(),
       setRunning: vi.fn(), setWaiting: vi.fn(), isRunning: () => false, turnFinished: vi.fn(),
     } as unknown as ManagerOptions['dots'],
     sessions: { findCwd: async () => dir, locate: async () => ({}), locateSync: () => ({}) } as unknown as ManagerOptions['sessions'],
     accounts: {
-      resolve: () => { throw new Error('不应重新选择来源'); }, prepare: vi.fn(), bind,
+      resolve: () => { throw new Error('不应重新选择来源'); }, prepare: vi.fn(),
       boundAccount: () => bound, validateTarget: () => ({ ok: true, dir: null }),
     },
-    ...(family === 'codex' && {
-      engines: {
-        get: () => ({ engine: family, accountId: bound, nativeId: 'saved' }),
-        set: (sid: string, value: { accountId: string }) => bind(sid, value.accountId),
-      } as unknown as ManagerOptions['engines'],
-      configs: { get: () => ({ model: 'model', effort: 'medium' }), set: vi.fn() } as unknown as ManagerOptions['configs'],
-    }),
     ...extra,
   });
   vi.spyOn(manager, 'resumeSession').mockResolvedValue();
   vi.spyOn(manager, 'drainSession').mockResolvedValue('idle');
   vi.spyOn(manager, 'awaitRunnerExit').mockResolvedValue();
   vi.spyOn(manager, 'hasPendingPrompt').mockReturnValue(false);
-  return { bind, engineAccount, start: () => manager.switchSessionAccount('session', 'next') };
+  return { bind, engineAccount, sessionStore, start: () => manager.switchSessionAccount('session', 'next') };
 }
 
 async function assertBusy(id: string) {
@@ -219,10 +229,16 @@ function scheduled(bound: string | null, existing: boolean) {
   const bind = vi.fn((_: string, id: string) => { bound = id; });
   const h = mainSession({ accounts: {
     resolve: () => ({ id: bound ?? 'original', dir: null }),
-    boundAccount: () => bound, bind, prepare: vi.fn(),
+    boundAccount: () => bound, prepare: vi.fn(),
     sessionAccountState: () => ({ id: bound ?? 'original', missing: false }),
     validateTarget: () => ({ ok: true, dir: null }),
   } });
+  const sessionStore = manager['sessionStore']!;
+  const origBind = sessionStore.bind.bind(sessionStore);
+  vi.spyOn(sessionStore, 'bind').mockImplementation((sid, input) => {
+    if (input.accountId) bind(sid, input.accountId);
+    origBind(sid, input);
+  });
   const find = vi.spyOn(manager['sessions'], 'findCwd').mockResolvedValue(existing ? dir : null);
   const defaults = vi.spyOn(manager, 'defaultConfigForAccount');
   const deliver = vi.spyOn(manager, 'deliverSessionMessage');
@@ -586,16 +602,17 @@ it('探测转正复用同一占用，停止事件不释放，换代后禁止复�
 
 const nativeFamilies = ['agy', 'codex', 'pi'] as const;
 function nativeSession(engine: typeof nativeFamilies[number]) {
-  const engines = new SessionEngines(path.join(dir, 'engines.json'));
-  engines.set('session', { engine, accountId: 'original', nativeId: path.join(dir, 'saved') });
+  const state = new StateStore(path.join(dir, 'native-state.json'), { groupsFile: null });
+  const sessionStore = new SessionStore({ state, enginesFile: path.join(dir, 'engines.json') });
+  sessionStore.bind('session', { engine, accountId: 'original', nativeId: path.join(dir, 'saved') });
   const engineAccount = vi.fn((family: string, id = 'original') => ({ id, dir: path.join(dir, family, id) }));
-  fixture('claude', { engines, engineAccount, accounts: undefined });
+  fixture('claude', { sessionStore, engineAccount, accounts: undefined });
   const probe = async () => {
     const r = await manager['startProbe']('session', dir);
     if (r !== host.last('session') || r.engine !== engine) throw new Error('未创建原生引擎');
     return r as FakeMain;
   };
-  return { engines, engineAccount, probe };
+  return { sessionStore, engineAccount, probe };
 }
 
 it.each(nativeFamilies)('%s 复用与延迟退出按实例持有，跨连接和同名账号隔离', async engine => {
@@ -630,7 +647,7 @@ it.each(nativeFamilies)('%s 复用与延迟退出按实例持有，跨连接和�
 it.each(nativeFamilies)('%s 空闲替换时旧实例脱离映射仍持有，退出后才用新账号发送', async engine => {
   const h = nativeSession(engine);
   const old = await h.probe();
-  h.engines.set('session', { engine, accountId: 'next', nativeId: path.join(dir, 'target') });
+  h.sessionStore.bind('session', { engine, accountId: 'next', nativeId: path.join(dir, 'target') });
   manager['sendToRunner']('session', dir, 'hello', { ...config, model: 'provider/model' });
   expect(manager.runnerCount).toBe(0);
   expect(ids.map(id => count(id, engine))).toEqual([1, 0]);
@@ -657,7 +674,7 @@ it.each(nativeFamilies)('%s 代次变化禁止复用，失效绑定禁止新启�
   other.write([{ op: 'patch', key: key('original', engine), patch: { disabled: true } }]);
   await expect(h.probe()).rejects.toThrow('会话账号不可用');
   expect(spawn).toHaveBeenCalledTimes(1);
-  expect(h.engines.get('session').accountId).toBe('original');
+  expect(h.sessionStore.binding('session').accountId).toBe('original');
   expect(await manager.switchSessionAccount('session', 'next')).toEqual({ ok: true });
   const next = await h.probe();
   expect(next.accountId).toBe('next');
@@ -672,7 +689,7 @@ it.each(nativeFamilies)('%s 解析结果不得替代原绑定，未绑定按实�
   await expect(h.probe()).rejects.toThrow('引擎账号不可用');
   expect(host.runners).toEqual([]);
   expect(ids.map(id => count(id, engine))).toEqual([0, 0]);
-  h.engines.set('session', { engine, nativeId: path.join(dir, 'saved') });
+  h.sessionStore.bind('session', { engine, nativeId: path.join(dir, 'saved') });
   if (engine === 'pi') {
     await expect(h.probe()).rejects.toThrow('Pi 会话缺少账号绑定');
     expect(ids.map(id => count(id, engine))).toEqual([0, 0]);
@@ -702,7 +719,7 @@ it('Codex 显式切换等待旧实例退出，完成后只留下新实例的占�
   try {
     await vi.waitFor(() => expect(old.calls).toContain('shutdown'));
     expect(ids.map(id => count(id, 'codex'))).toEqual([2, 1]);
-    expect(h.engines.get('session').accountId).toBe('original');
+    expect(h.sessionStore.binding('session').accountId).toBe('original');
     old.exit();
     await vi.waitFor(() => expect(load).toHaveBeenCalledTimes(1));
     expect(ids.map(id => count(id, 'codex'))).toEqual([1, 2]);
@@ -743,13 +760,14 @@ it.each(nativeFamilies)('%s 构造、启动失败及重启暂存不遗留未启�
 });
 
 it.each(nativeFamilies)('同名 %s 进程不阻止首个 Claude 进程准备账号', engine => {
-  const engines = new SessionEngines(path.join(dir, 'engines.json'));
-  fixture('claude', { engines, claudePath: 'mock-claude' });
+  const state = new StateStore(path.join(dir, 'same-state.json'), { groupsFile: null });
+  const sessionStore = new SessionStore({ state, enginesFile: path.join(dir, 'engines.json') });
+  fixture('claude', { sessionStore, claudePath: 'mock-claude' });
   const accounts = manager['accounts']!;
   vi.spyOn(accounts, 'resolve').mockReturnValue({ id: 'original', dir: null });
   accounts.syncFromSubagent = vi.fn();
   const config = { model: 'sonnet', effort: 'medium' } as const;
-  engines.set('other', { engine, accountId: 'original', nativeId: 'saved' });
+  sessionStore.bind('other', { engine, accountId: 'original', nativeId: 'saved' });
   try {
     manager['runners'].set('other', manager['createEngine']('other', dir, false, config, true));
     expect(count('original', engine)).toBe(1);

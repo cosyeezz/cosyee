@@ -78,7 +78,7 @@ export class AgySession extends Session {
       const args = p.toolCall?.args ?? p.toolInput ?? p.tool_input ?? {};
       switch (p.hookEventName) {
         case 'PreInvocation':
-          if (!this.turn || this.cancelled || this.spec.kind !== 'chat') return {};
+          if (!this.turn || this.cancelled || !this.sessionSpec.policy.hostReminders) return {};
           return this.reminders().then(queue => ({
             injectSteps: queue.map(systemMessage => ({ systemMessage: { systemMessage } })),
           }));
@@ -118,9 +118,10 @@ export class AgySession extends Session {
 
   private async allow(name: string, args: Json) {
     const active = () => !this.cancelled && !!this.turn;
-    if (!active() || this.spec.ephemeral || this.spec.kind === 'oneshot') return false;
-    const allow = this.opts.delegateAllow ?? (this.spec.kind === 'delegate' ? this.agent?.tools : undefined);
-    const verdict = permit(this.bridge, this.spec.kind === 'delegate', name, args, allow);
+    if (!active() || this.sessionSpec.persistence === 'ephemeral' || this.sessionSpec.launch.textOnly) return false;
+    const isTask = this.sessionSpec.launch.nativeToolSet === 'task';
+    const allow = this.opts.delegateAllow ?? (isTask ? this.agent?.tools : undefined);
+    const verdict = permit(this.bridge, isTask, name, args, allow);
     if (verdict !== PLAN_MCP_DENIED) return verdict;
     const readOnly = await this.declaredReadOnly(externalTool(name, args)!);
     return active() && (readOnly || !this.bridge.readOnly || verdict);
@@ -310,12 +311,13 @@ export class AgySession extends Session {
   }
 
   private recycle() {
-    if (this.spec.kind !== 'delegate' || this.closing) return;
+    const idleMs = this.sessionSpec.launch.idleTimeoutMs;
+    if (idleMs === undefined || this.closing) return;
     clearTimeout(this.idle);
     this.idle = setTimeout(async () => {
       if (await this.tasks?.running()) return this.recycle();
       if (!this.turn) void this.close();
-    }, this.opts.idleMs ?? 300000);
+    }, this.opts.idleMs ?? idleMs);
     this.idle.unref();
   }
 
@@ -560,7 +562,7 @@ export class AgySession extends Session {
 
   private async replay() {
     const turn = this.turn;
-    if (this.spec.kind === 'delegate' && this.retries === 1) {
+    if (this.sessionSpec.launch.retryReopen && this.retries === 1) {
       await this.call('close');
       this.rpc!.listeners.delete(this.id);
       try {
@@ -960,7 +962,8 @@ export function createAgyDriver(ctx: DriverContext, opts: AgyOptions = {}): Engi
       return inventory(ctx, 'agy', resources);
     },
     async start(spec, emit) {
-      validate('agy', spec.resources, spec.ephemeral);
+      const sessionSpec = spec.spec;
+      validate('agy', spec.resources, sessionSpec.persistence === 'ephemeral');
       const accountId = spec.account.accountId;
       const key = JSON.stringify([accountId, path.resolve(spec.cwd)]);
       const writer = (id: string) => accountId + ':' + id;
@@ -968,7 +971,7 @@ export function createAgyDriver(ctx: DriverContext, opts: AgyOptions = {}): Engi
       if (spec.native) writers.add(writer(spec.native.id));
       const group = pools.get(key) ?? { accountId, slots: new Slots(12) };
       let give: (() => void) | undefined;
-      if (spec.kind === 'delegate') {
+      if (sessionSpec.launch.pool === 'task') {
         pools.set(key, group);
         try { give = await group.slots.take(); }
         catch (e) { if (spec.native) writers.delete(writer(spec.native.id)); throw e; }

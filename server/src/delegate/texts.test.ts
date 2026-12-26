@@ -29,6 +29,7 @@ import {
   systemNotesText,
   toolOverrides,
 } from './texts.js';
+import { testResourceRequest } from '../engine/testing/specFixture.js';
 
 const assets = vi.hoisted(() => ({ dir: null as string | null }));
 vi.mock('../skillAssets.js', async (importOriginal) => ({
@@ -528,7 +529,7 @@ describe('生产工具定义覆盖与会话内冻结', () => {
         account: { id: 'acc-1', dir: path.join(tmp, 'empty-config') },
       } as unknown as RunnerInit,
     });
-    const req: ResourceRequest = {
+    const req: ResourceRequest = testResourceRequest({
       type: engine,
       accountId: 'acc-1',
       sessionId,
@@ -536,12 +537,12 @@ describe('生产工具定义覆盖与会话内冻结', () => {
       kind: 'chat',
       ephemeral: false,
       unattended: false,
-    };
+    });
     return {
       tools,
       req,
       unregister,
-      resolve: (patch: Partial<ResourceRequest> = {}) => tools.resources.resolve({ ...req, ...patch }),
+      resolve: (patch: Partial<ResourceRequest> = {}) => tools.resources.resolve(testResourceRequest({ ...req, ...patch })),
     };
   }
 
@@ -725,7 +726,7 @@ describe('生产工具定义覆盖与会话内冻结', () => {
         account: { id: 'acc-1', dir: path.join(tmp, 'empty-config') },
       } as unknown as RunnerInit,
     };
-    const req: ResourceRequest = {
+    const req: ResourceRequest = testResourceRequest({
       type: 'claude',
       accountId: 'acc-1',
       sessionId: 'sess-guidance',
@@ -733,7 +734,7 @@ describe('生产工具定义覆盖与会话内冻结', () => {
       kind: 'chat',
       ephemeral: false,
       unattended: false,
-    };
+    });
     const beforeInputs = startInputs(ctx);
     const beforePrompt = appResources(ctx, req).prompt();
     expect(beforePrompt).toContain('不重做；不合格用 delegate_send 在原会话纠正。');

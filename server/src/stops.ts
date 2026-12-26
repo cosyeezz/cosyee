@@ -1,7 +1,6 @@
 // 会话因错误停止的记录与错误分类。
 // 数据存在 state.json 的 stops 里，按 sessionId 索引；服务重启时把 retrying 状态的记录改回 waiting。
-import { isMainEffort, parseSetupIssue, type CompactTarget, type QuotaCompactSnapshot, type StopInfo, type StopKind, type StopState } from '@cosyee/shared';
-import { isEngineId } from './engine/sessionEngines.js';
+import { isMainEffort, isMainEngineId, parseSetupIssue, type CompactTarget, type QuotaCompactSnapshot, type StopInfo, type StopKind, type StopState } from '@cosyee/shared';
 import type { StateStore } from './workspaces.js';
 
 /** 额度用尽时在 resetsAt 之后额外等待的缓冲时间（毫秒） */
@@ -109,7 +108,7 @@ function cloneQuotaCompact(value: QuotaCompactSnapshot): QuotaCompactSnapshot | 
   if (phase !== 'switching-out' && phase !== 'compacting' && phase !== 'switching-back') return;
   if (!isCompactTarget(target) || !nonempty(originalAccount) || originalAccount === target.account) return;
   const effortEngine = c?.engine ?? (b?.kind === 'engine' && b.binding ? b.binding.engine : undefined);
-  const effortOk = isMainEffort(isEngineId(effortEngine) ? effortEngine : 'claude', c?.effort);
+  const effortOk = isMainEffort(isMainEngineId(effortEngine) ? effortEngine : 'claude', c?.effort);
   if (!nonempty(c?.model) || !effortOk) return;
   let originalBinding: QuotaCompactSnapshot['originalBinding'];
   if (b?.kind === 'claude' && (b.boundAccount === null || nonempty(b.boundAccount))) {
@@ -117,7 +116,7 @@ function cloneQuotaCompact(value: QuotaCompactSnapshot): QuotaCompactSnapshot | 
     originalBinding = { kind: 'claude', boundAccount: b.boundAccount };
   } else if (b?.kind === 'engine' && b.binding) {
     const { engine, accountId, nativeId } = b.binding;
-    if (!isEngineId(engine) || engine === 'claude' || (c.engine !== undefined && c.engine !== engine)) return;
+    if (!isMainEngineId(engine) || engine === 'claude' || (c.engine !== undefined && c.engine !== engine)) return;
     if (accountId !== undefined && accountId !== originalAccount) return;
     if (nativeId !== undefined && !nonempty(nativeId)) return;
     originalBinding = { kind: 'engine', binding: { engine, ...(accountId && { accountId }), ...(nativeId && { nativeId }) } };

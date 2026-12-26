@@ -9,6 +9,7 @@ import { DRAIN_STOP_REASONS } from './claude/runnerTypes.js';
 import { QueueStore } from './claude/queueStore.js';
 import { DrainController, type DrainDelegates, type DrainState } from './drain.js';
 import { DotState } from './state.js';
+import { SessionStore } from './session/store.js';
 import { StopStore } from './stops.js';
 import { StateStore } from './workspaces.js';
 import { TestStores } from '../test-setup/state-stores.js';
@@ -55,11 +56,20 @@ function makeFakeHarness(
   const dots = new DotState(store);
   const queues = new QueueStore(dir);
   const stops = opts?.withStops ? new StopStore(store, opts.now ? { now: opts.now } : undefined) : undefined;
-  const cfgMap = new Map<string, SessionConfig>();
-  const configs = {
-    get: (id: string) => cfgMap.get(id) ?? null,
-    set: (id: string, c: SessionConfig) => { cfgMap.set(id, { ...c }); },
-  };
+  const sessionStore = new SessionStore({ state: store, enginesFile: path.join(dir, 'session-engines.json') });
+  if (opts?.accounts && 'bindings' in opts.accounts) {
+    const bMap = (opts.accounts as { bindings: Map<string, string> }).bindings;
+    const origBind = sessionStore.bind.bind(sessionStore);
+    vi.spyOn(sessionStore, 'bind').mockImplementation((sid, input) => {
+      if (input.accountId) bMap.set(sid, input.accountId);
+      origBind(sid, input);
+    });
+    const origUnbind = sessionStore.unbind.bind(sessionStore);
+    vi.spyOn(sessionStore, 'unbind').mockImplementation((sid, scope) => {
+      if (scope !== 'engine') bMap.delete(sid);
+      origUnbind(sid, scope);
+    });
+  }
   const sessions = {
     findCwd: opts?.findCwd ?? (async () => dir),
     locate: async () => null,
@@ -72,7 +82,7 @@ function makeFakeHarness(
     dual: host.dual,
     dots,
     sessions,
-    configs,
+    sessionStore,
     queues,
     ...(opts?.accounts ? { accounts: opts.accounts } : {}),
     ...(opts?.onAccountSwitch ? { onAccountSwitch: opts.onAccountSwitch } : {}),
@@ -89,8 +99,12 @@ function makeFakeHarness(
     return { r: host.last(sid) };
   };
 
+  const configs = {
+    get: (id: string) => sessionStore.configOf(id),
+    set: (id: string, c: SessionConfig) => sessionStore.setConfig(id, c),
+  };
   const started = (sid: string) => host.runners.some((r) => r.sessionId === sid);
-  return { store, dots, queues, stops, configs, manager, client, last: host.last, started, startSession };
+  return { store, dots, queues, stops, configs, sessionStore, manager, client, last: host.last, started, startSession };
 }
 
 describe('DrainController 与主会话排空', () => {
@@ -800,12 +814,6 @@ describe('单会话切换账号与 resetAll 暂存保留', () => {
         return { id: active, dir: null };
       },
       prepare: () => {},
-      bind: (sid, account) => {
-        bindings.set(sid, account);
-      },
-      unbind: (sid) => {
-        bindings.delete(sid);
-      },
       boundAccount: (sid) => {
         const b = bindings.get(sid);
         return b && valid.has(b) ? b : null;
@@ -1148,7 +1156,7 @@ describe('单会话切换账号与 resetAll 暂存保留', () => {
     const h = makeFakeHarness(dir, { accounts: acc });
 
     const { r: r1 } = h.startSession(SID1, 's1');
-    acc.bind(SID2, 'acc-b');
+    acc.bindings.set(SID2, 'acc-b');
     const { r: r2 } = h.startSession(SID2, 's2');
     // 在 queueStore 写入压缩暂存消息，两个会话都在压缩中
     h.queues.write(SID1, [{ id: MSG1, text: '压缩暂存1', mode: 'next', state: 'held', heldReason: 'compact', createdAt: 1 }]);

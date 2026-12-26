@@ -11,6 +11,7 @@ import { BUILTIN_TYPES } from '../../vault/types.js';
 import { fault, type CosyeeToolResult, type ResourceRequest } from '../contract.js';
 import { createAppTools, type AppToolContext, type AppToolOptions } from './appTools.js';
 import { createDecisionHost } from './decisions.js';
+import { testResourceRequest } from '../testing/specFixture.js';
 
 const SID = 'synthetic';
 type Init = AppToolContext['init'];
@@ -27,7 +28,7 @@ function fixture(engine: AppToolContext['engine'] = 'codex', init: Partial<Init>
     hooks: { onEvent: vi.fn(), onSettings: vi.fn(), onStatus: vi.fn(), onTurnEnd: vi.fn(), onExit: vi.fn(), onDecisions: vi.fn() },
     decisionStore: new DecisionStore(root), peerPrompt: () => '', ...init,
   } as Init };
-  const r: ResourceRequest = { type: engine, accountId: 'a', sessionId: SID, cwd, kind: 'chat', ephemeral: false, unattended: false };
+  const r: ResourceRequest = testResourceRequest({ type: engine, accountId: 'a', sessionId: SID, cwd, kind: 'chat', ephemeral: false, unattended: false });
   const tools = createAppTools(options);
   const off = tools.register(c);
   onTestFinished(() => { off(); rmSync(root, { recursive: true, force: true, maxRetries: 3 }); });

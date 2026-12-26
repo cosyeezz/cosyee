@@ -10,7 +10,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { vi } from 'vitest';
 import type { SessionConfig, SkillMode } from '@cosyee/shared';
-import { Manager, type SessionConfigStore } from '../../claude/manager.js';
+import { Manager } from '../../claude/manager.js';
 import { PromptStore } from '../../claude/promptStore.js';
 import { QueueStore } from '../../claude/queueStore.js';
 import { encodeCwd } from '../../paths.js';
@@ -21,7 +21,7 @@ import { StateStore } from '../../workspaces.js';
 import * as agyHost from '../adapters/agy/host.js';
 import { createPiAdapter } from '../adapters/pi/index.js';
 import { engineRoute } from '../consumers/routes.js';
-import { SessionEngines } from '../sessionEngines.js';
+import { SessionStore } from '../../session/store.js';
 import { DualApplication } from './application.js';
 import * as assemble from './assemble.js';
 import type { LocalDualOptions } from './assemble.js';
@@ -329,6 +329,7 @@ export type EngineName = 'claude' | 'codex' | 'pi' | 'agy';
 export interface SettingsHost {
   manager: Manager;
   dual: DualApplication;
+  sessionStore: SessionStore;
   cwd: string;
   home: string;
   claudeDir: string;
@@ -400,13 +401,16 @@ export function settingsFixture(engine: EngineName, initialCfg: SessionConfig) {
   fs.mkdirSync(accDir, { recursive: true });
   fs.mkdirSync(stateDir, { recursive: true });
 
-  const cfgFile = path.join(stateDir, 'configs.json');
-  const readConfigs = (): Record<string, SessionConfig> =>
-    fs.existsSync(cfgFile) ? JSON.parse(fs.readFileSync(cfgFile, 'utf8')) : {};
-  const writeConfig = (id: string, c: SessionConfig) => {
-    const all = readConfigs(); all[id] = c; fs.writeFileSync(cfgFile, JSON.stringify(all));
+  let latestState: StateStore | null = null;
+  const readConfigs = (): Record<string, SessionConfig> => {
+    if (latestState) return { ...latestState.state.sessionConfigs };
+    const stateFile = path.join(stateDir, 'state.json');
+    if (!fs.existsSync(stateFile)) return {};
+    try {
+      const parsed = JSON.parse(fs.readFileSync(stateFile, 'utf8')) as { sessionConfigs?: Record<string, SessionConfig> };
+      return parsed.sessionConfigs ?? {};
+    } catch { return {}; }
   };
-  writeConfig(SID, initialCfg);
 
   const skillModes: Record<string, SkillMode> = {};
   let compactWin: number | null = null;
@@ -421,6 +425,12 @@ export function settingsFixture(engine: EngineName, initialCfg: SessionConfig) {
     vi.stubEnv('CODEX_HOME', accDir);
 
     const state = new StateStore(path.join(stateDir, 'state.json'));
+    latestState = state;
+    const sessionStore = new SessionStore({
+      state,
+      enginesFile: path.join(stateDir, 'bindings.json'),
+      engineDbFile: path.join(stateDir, 'engine.db'),
+    });
     const dots = new DotState(state);
     const stops = new StopStore(state);
     const queues = new QueueStore(stateDir);
@@ -436,7 +446,6 @@ export function settingsFixture(engine: EngineName, initialCfg: SessionConfig) {
       resolve: () => ({ id: 'a', dir: claudeDir }),
       prepare() {},
       boundAccount: () => 'a',
-      bind() {},
       validateTarget: (id: string) => id === 'a' ? { ok: true, dir: claudeDir } : { ok: false, code: 404, error: '账号不存在' },
     };
     const codexAccounts = {
@@ -448,20 +457,15 @@ export function settingsFixture(engine: EngineName, initialCfg: SessionConfig) {
       database: path.join(stateDir, 'engine.db'),
       codexAccounts,
     }) as unknown as Omit<LocalDualOptions, 'createAppTools'>);
-    const engines = new SessionEngines(path.join(stateDir, 'bindings.json'));
-    if (engine !== 'claude' && engines.get(SID).engine !== engine) engines.set(SID, { engine, accountId: 'a' });
+    if (engine !== 'claude' && sessionStore.binding(SID).engine !== engine) sessionStore.bind(SID, { engine, accountId: 'a' });
+    if (!sessionStore.configOf(SID)) sessionStore.setConfig(SID, initialCfg);
 
-    const configs: SessionConfigStore = {
-      get: id => readConfigs()[id] ?? initialCfg,
-      set: (id, c) => writeConfig(id, c),
-    };
     const manager = new Manager({
       dual,
       ...(engine !== 'claude' && { engineAccount: () => ({ id: 'a', dir: accDir }) }),
       dots, stops, queues, sessions, prompts, store: state, retryPollMs: 0, deferRecover: true,
       accounts: accounts as never,
-      engines,
-      configs,
+      sessionStore,
       skills: {
         get: () => ({ ...skillModes }),
         setMany: (patch: Record<string, SkillMode>) => { Object.assign(skillModes, patch); },
@@ -507,11 +511,11 @@ export function settingsFixture(engine: EngineName, initialCfg: SessionConfig) {
 
     let closed: Promise<void> | undefined;
     const host: SettingsHost = {
-      manager, dual, cwd, home, claudeDir, errors, broadcasts,
+      manager, dual, sessionStore, cwd, home, claudeDir, errors, broadcasts,
       patchSession: bodyObj => callRoute('PATCH', `/api/engine/sessions/${SID}`, bodyObj),
       getSession: () => callRoute('GET', `/api/engine/sessions/${SID}`),
       getSessionContext: () => callRoute('GET', `/api/engine/sessions/${SID}/context`),
-      close: () => closed ??= (async () => { await manager.shutdown(); await dual.dispose(); })(),
+      close: () => closed ??= (async () => { await manager.shutdown(); await dual.dispose(); await state.idle().catch(() => {}); })(),
     };
     hosts.push(host);
     return host;

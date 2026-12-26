@@ -19,11 +19,13 @@ const builtin = new Map(Object.entries(categories).flatMap(([category, names]) =
 export const toolId = (server: string, name: string) => 'mcp__' + server.replace(/[^a-zA-Z0-9_-]/g, '_') + '__' + name;
 
 export function policy(spec: DriverStart) {
+  const sessionSpec = spec.spec;
+  const unattended = !sessionSpec.policy.interactive;
   const { tools, cosyeeTools, mcp } = spec.resources;
   const only = tools.only && new Set(tools.only);
   const disabled = new Set(tools.disable);
   const blocked = new Set(tools.disableCategories);
-  if (spec.unattended) {
+  if (unattended) {
     blocked.add('ask');
     blocked.add('plan');
   }
@@ -31,13 +33,13 @@ export function policy(spec: DriverStart) {
   const external = mcp.map(m => toolId(m.name, ''));
   const category = (id: string): ToolCategory => sdk.get(id)?.category ?? builtin.get(id) ??
     builtin.get(id.replace(/^mcp__.+?__/, '')) ?? 'other';
-  // 锁定只防用户误关主会话的核心工具；委派按智能体声明停用。
-  const locked = (id: string) => spec.kind !== 'delegate' && isLockedTool(id, 'claude');
+  // 锁定只防用户误关核心工具；按属性决定是否生效。
+  const locked = (id: string) => sessionSpec.policy.lockCoreTools && isLockedTool(id, 'claude');
   const allows = (id: string) => {
     if (typeof id !== 'string') return false;
     if (only && !only.has(id)) return false;
     const cat = category(id);
-    if (spec.unattended && (cat === 'ask' || cat === 'plan')) return false;
+    if (unattended && (cat === 'ask' || cat === 'plan')) return false;
     if (!locked(id) && (disabled.has(id) || blocked.has(cat))) return false;
     if (id.startsWith('mcp__cosyee__')) return sdk.has(id);
     return !id.startsWith('mcp__') || external.some(prefix => id.startsWith(prefix));

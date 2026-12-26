@@ -204,10 +204,9 @@ export const R5_FACTS: readonly R5FactSpec[] = [
   { id: 'account-placement', allowedWriters: ['server/src/accounts/facade.ts', 'server/src/accounts/database.ts'] },
 ];
 
-/** `session-engines.json` 路径与落盘的属主模块（`sessionEngines.ts` 自身归为属主，不占例外） */
+/** `session-engines.json` 路径与落盘的唯一属主模块 */
 export const R5_SESSION_ENGINES_OWNERS: readonly string[] = [
   'server/src/session/store.ts',
-  'server/src/engine/sessionEngines.ts',
 ];
 
 /** R6 生产可达性分析的真实入口文件（相对仓库根，正斜杠） */
