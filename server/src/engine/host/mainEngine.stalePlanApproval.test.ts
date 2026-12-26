@@ -23,6 +23,7 @@ describe.each(['codex', 'pi', 'agy'] as const)('%s：重启后批准旧计划卡
       expect(f.switches).toEqual([true]);
       expect(h.dual.local.registry.peekLocal(SID)?.state().settings.permissionMode).toBe('plan');
       h.promptStore.addNote(SID, PLAN_APPROVED_NOTE);
+      await h.sessionStore.idle();
       const copy = f.crash();
       await h.close();
 

@@ -41,6 +41,7 @@ function session(options: Partial<SessionAccounts>, extra: Partial<ManagerOption
     bind: vi.fn(),
     unbind: vi.fn(),
     binding: vi.fn(() => ({ engine: 'claude' as const })),
+    resolveExistingBinding: vi.fn(() => ({ engine: 'claude' as const })),
     knownEngineId: vi.fn(() => 'claude' as const),
     hasEngineBinding: vi.fn(() => false),
     isRebuilt: vi.fn(() => false),

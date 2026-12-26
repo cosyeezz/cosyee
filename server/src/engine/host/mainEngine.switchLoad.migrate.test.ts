@@ -473,6 +473,9 @@ function createHarness(engine: NativeEngine, opts: { timings?: Partial<RunnerTim
   fs.mkdirSync(cwd, { recursive: true });
   fs.mkdirSync(home, { recursive: true });
   fs.writeFileSync(behaviorFile, JSON.stringify({}));
+  vi.stubEnv('COSYEE_HOME', home);
+  // 先在空的 cosyee-home 初始化 StateStore，再建账号子目录，避免触发新装遗留检查
+  const state = new StateStore(path.join(home, 'state.json'));
 
   const win = process.platform === 'win32';
   const accountDir = (eng: NativeEngine, id: string) => path.join(home, `${eng}-accounts`, id);
@@ -499,7 +502,6 @@ function createHarness(engine: NativeEngine, opts: { timings?: Partial<RunnerTim
       p === agyMjs ? origSpec(process.execPath, [agyMjs, ...args]) : origSpec(p, args));
   }
 
-  vi.stubEnv('COSYEE_HOME', home);
   vi.stubEnv('SWITCHLOAD_TRACE', traceFile);
   vi.stubEnv('SWITCHLOAD_BEHAVIOR', behaviorFile);
   if (engine === 'codex') vi.stubEnv('COSYEE_CODEX', codexBin);
@@ -548,7 +550,6 @@ function createHarness(engine: NativeEngine, opts: { timings?: Partial<RunnerTim
     database: path.join(home, 'engine.db'),
   }) as unknown as Omit<LocalDualOptions, 'createAppTools'>);
 
-  const state = new StateStore(path.join(home, 'state.json'));
   const dots = new DotState(state);
   const stops = new StopStore(state);
   const queues = new QueueStore(home);
@@ -625,6 +626,8 @@ function createHarness(engine: NativeEngine, opts: { timings?: Partial<RunnerTim
     disposed = true;
     await manager.shutdown();
     await dual.dispose();
+    await state.idle().catch(() => {});
+    state.closeAccounts();
     if (root.startsWith(os.tmpdir() + path.sep) && path.basename(root).startsWith('cosyee-')) {
       fs.rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
     }

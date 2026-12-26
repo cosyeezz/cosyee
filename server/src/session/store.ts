@@ -207,6 +207,7 @@ export class SessionStore {
   private rebuiltMeta: RebuiltMeta | null = null;
   private enginesFileState: 'ok' | 'unreadable' | 'backup_pending' = 'ok';
   private pendingBackupBytes: Buffer | null = null;
+  private pendingEnginesPersist = false;
   private seq = 0;
 
   constructor(opts: SessionStoreOptions) {
@@ -255,6 +256,7 @@ export class SessionStore {
       this.enginesFileState = 'ok';
       this.rebuiltMeta = null;
       this.pendingBackupBytes = null;
+      this.pendingEnginesPersist = false;
       return; // 文件不存在：空表，不落盘
     }
     if (read.status === 'unreadable') {
@@ -268,6 +270,7 @@ export class SessionStore {
   private enterUnreadableState(): void {
     this.enginesFileState = 'unreadable';
     this.pendingBackupBytes = null;
+    this.pendingEnginesPersist = false;
     this.table.clear();
     this.engineDbClaudeIds.clear();
     const dbRes = readEngineDbRowsResult(this.engineDbFile);
@@ -296,6 +299,7 @@ export class SessionStore {
     this.engineDbClaudeIds.clear();
     this.rebuiltMeta = null;
     this.pendingBackupBytes = null;
+    this.pendingEnginesPersist = false;
     if (read.status === 'missing') {
       this.enginesFileState = 'ok';
       return true;
@@ -357,6 +361,7 @@ export class SessionStore {
 
     this.enginesFileState = 'ok';
     this.pendingBackupBytes = null;
+    this.pendingEnginesPersist = false;
     this.rebuiltMeta = existingRebuiltMeta;
     this.table.clear();
     for (const [sid, binding] of goodEntries) {
@@ -418,7 +423,13 @@ export class SessionStore {
     if (!this.backupCorruptFile(currentBytes)) return false;
     this.enginesFileState = 'ok';
     this.pendingBackupBytes = null;
-    this.saveEngines();
+    try {
+      this.writeEnginesTable(this.table, this.rebuiltMeta);
+      this.pendingEnginesPersist = false;
+    } catch (err) {
+      this.pendingEnginesPersist = true;
+      throw err;
+    }
     return true;
   }
 
@@ -470,24 +481,45 @@ export class SessionStore {
     }
   }
 
-  private saveEngines(): void {
+  private writeEnginesTable(table: ReadonlyMap<string, StoredBinding>, meta: RebuiltMeta | null): void {
     const out: Record<string, unknown> = {};
-    if (this.rebuiltMeta) {
-      out[REBUILT_META_KEY] = this.rebuiltMeta.dbIncomplete
-        ? { at: this.rebuiltMeta.at, dbIncomplete: true }
-        : { at: this.rebuiltMeta.at };
+    if (meta) {
+      out[REBUILT_META_KEY] = meta.dbIncomplete
+        ? { at: meta.at, dbIncomplete: true }
+        : { at: meta.at };
     }
-    for (const [sid, binding] of this.table) {
+    for (const [sid, binding] of table) {
       out[sid] = binding;
     }
     this.fsOps.writeJsonAtomicSync(this.enginesFile, out, String(++this.seq));
   }
 
-  /** 加载时补写：写不进只记日志，Cosyee 照常启动，内容留在内存，下次写入时一并落盘 */
+  /**
+   * 绑定表统一落盘入口：先算新表并写盘，写盘成功后再替换内存；
+   * 写盘失败时抛错且内存保持原状，便于同内容重试再次写盘。
+   * 若启动加载时有未落盘的重建/补齐结果（pendingEnginesPersist），即使本次内容相同也会先落盘。
+   */
+  private commitEnginesChange(mutate: (next: Map<string, StoredBinding>) => boolean): boolean {
+    this.ensureEnginesWritable();
+    const next = new Map(this.table);
+    const changed = mutate(next);
+    if (!changed && !this.pendingEnginesPersist) return false;
+    this.writeEnginesTable(next, this.rebuiltMeta);
+    this.pendingEnginesPersist = false;
+    if (changed) {
+      this.table.clear();
+      for (const [k, v] of next) this.table.set(k, v);
+    }
+    return changed;
+  }
+
+  /** 加载时补写：写不进只记日志，Cosyee 照常启动，内容留在内存并置待落盘标记，下次写入时一并落盘 */
   private saveEnginesOnLoad(): void {
     try {
-      this.saveEngines();
+      this.writeEnginesTable(this.table, this.rebuiltMeta);
+      this.pendingEnginesPersist = false;
     } catch (err) {
+      this.pendingEnginesPersist = true;
       this.log(`[session-store] 重建后的绑定暂时写不进文件（${(err as NodeJS.ErrnoException).code ?? '未知错误'}），已留在内存，下次写入时落盘`);
     }
   }
@@ -504,6 +536,11 @@ export class SessionStore {
         throw new Error(BACKUP_FAILED_ERROR);
       }
     }
+  }
+
+  /** 永久删除等不可逆操作前的预检：确认绑定文件可读可写（暂不可读先重读，待留副本先留副本），失败则抛错 */
+  assertEnginesWritable(): void {
+    this.ensureEnginesWritable();
   }
 
   private isDegraded(): boolean {
@@ -590,11 +627,18 @@ export class SessionStore {
           return acc ? { engine: DEFAULT_ENGINE, accountId: acc } : { engine: DEFAULT_ENGINE };
         }
         // 查到的非 Claude 绑定写回绑定表，确保后续 binding()/knownEngineId()/setConfig() 一致
-        this.table.set(id, ext.binding);
         if (this.enginesFileState === 'ok') {
-          this.saveEngines();
+          this.commitEnginesChange((next) => {
+            next.set(id, ext.binding);
+            return true;
+          });
         } else if (this.enginesFileState === 'backup_pending') {
-          this.tryFlushPendingBackup();
+          this.table.set(id, ext.binding);
+          try {
+            this.tryFlushPendingBackup();
+          } catch {
+            // 留副本成功但写盘失败时已置 pendingEnginesPersist，暂不阻断只读解析
+          }
         }
         return { ...ext.binding };
       }
@@ -621,10 +665,8 @@ export class SessionStore {
           throw new Error(UNREADABLE_BINDING_ERROR);
         }
       }
-      if (this.table.has(id)) {
-        this.ensureEnginesWritable();
-        this.table.delete(id);
-        this.saveEngines();
+      if (this.table.has(id) || this.pendingEnginesPersist) {
+        this.commitEnginesChange((next) => next.delete(id));
       }
       if (this.isDegraded()) {
         this.confirmedClaudeIds.add(id);
@@ -637,17 +679,19 @@ export class SessionStore {
       return;
     }
 
-    this.ensureEnginesWritable();
-    const next: SessionEngineBinding = {
+    const nextEntry: SessionEngineBinding = {
       engine: input.engine,
       ...(input.accountId ? { accountId: input.accountId } : {}),
       ...(input.nativeId ? { nativeId: input.nativeId } : {}),
     };
-    const old = this.table.get(id);
-    if (!old || old.engine !== next.engine || old.nativeId !== next.nativeId || old.accountId !== next.accountId) {
-      this.table.set(id, next);
-      this.saveEngines();
-    }
+    this.commitEnginesChange((next) => {
+      const old = next.get(id);
+      if (old && old.engine === nextEntry.engine && old.nativeId === nextEntry.nativeId && old.accountId === nextEntry.accountId) {
+        return false;
+      }
+      next.set(id, nextEntry);
+      return true;
+    });
     this.confirmedClaudeIds.delete(id);
     if (id in this.state.state.accounts.sessions) {
       delete this.state.state.accounts.sessions[id];
@@ -664,10 +708,8 @@ export class SessionStore {
           throw new Error(UNREADABLE_BINDING_ERROR);
         }
       }
-      if (this.table.has(id)) {
-        this.ensureEnginesWritable();
-        this.table.delete(id);
-        this.saveEngines();
+      if (this.table.has(id) || this.pendingEnginesPersist) {
+        this.commitEnginesChange((next) => next.delete(id));
       }
     }
     if (scope === 'all' || scope === 'account') {
@@ -681,7 +723,13 @@ export class SessionStore {
   // ── 会话配置 ──
 
   configOf(id: string): SessionConfig | null {
-    return this.state.state.sessionConfigs[id] ?? null;
+    const cfg = this.state.state.sessionConfigs[id];
+    if (!cfg) return null;
+    const boundEngine = this.knownEngineId(id);
+    if (boundEngine && (cfg.engine ?? DEFAULT_ENGINE) !== boundEngine) {
+      return null;
+    }
+    return { ...cfg };
   }
 
   setConfig(id: string, c: SessionConfig): void {
@@ -890,11 +938,8 @@ export class SessionStore {
       }
     }
     let enginesDirty = false;
-    if (this.table.has(id)) {
-      this.ensureEnginesWritable();
-      this.table.delete(id);
-      enginesDirty = true;
-      this.saveEngines();
+    if (this.table.has(id) || this.pendingEnginesPersist) {
+      enginesDirty = this.commitEnginesChange((next) => next.delete(id));
     }
     this.confirmedClaudeIds.delete(id);
     this.engineDbClaudeIds.delete(id);

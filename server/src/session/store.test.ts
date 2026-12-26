@@ -766,4 +766,290 @@ describe('SessionStore', () => {
     expect(() => manager.createDraft(draftId, cwd, { model: 'sonnet', effort: 'medium' })).not.toThrow();
     expect(sessionStore.knownEngineId(draftId)).toBe('claude');
   });
+
+  it('Item 2: write failure leaves memory unchanged so same-content retry writes again, and startup pending persist flushes on same-content write', () => {
+    const dir = makeTempDir();
+    const state = openState(path.join(dir, 'state.json'));
+    const enginesFile = path.join(dir, 'session-engines.json');
+    let failWrites = true;
+    let writeCalls = 0;
+    const store = new SessionStore({
+      state,
+      enginesFile,
+      log: () => {},
+      fsOps: {
+        writeJsonAtomicSync: (file, data) => {
+          writeCalls++;
+          if (failWrites) throw Object.assign(new Error('disk full'), { code: 'ENOSPC' });
+          fs.writeFileSync(file, JSON.stringify(data));
+        },
+      },
+    });
+
+    // 1. bind write failure does not mutate memory; retrying with identical content writes again
+    expect(() => store.bind('s1', { engine: 'codex', accountId: 'cx-1', nativeId: 'thr-1' })).toThrow('disk full');
+    expect(store.hasEngineBinding('s1')).toBe(false);
+    expect(store.binding('s1')).toEqual({ engine: 'claude' });
+    expect(writeCalls).toBe(1);
+
+    failWrites = false;
+    store.bind('s1', { engine: 'codex', accountId: 'cx-1', nativeId: 'thr-1' });
+    expect(writeCalls).toBe(2);
+    expect(store.binding('s1')).toEqual({ engine: 'codex', accountId: 'cx-1', nativeId: 'thr-1' });
+    expect(JSON.parse(fs.readFileSync(enginesFile, 'utf8'))).toEqual({
+      s1: { engine: 'codex', accountId: 'cx-1', nativeId: 'thr-1' },
+    });
+
+    // 2. unbind / remove write failure does not mutate memory; retrying deletes on disk
+    failWrites = true;
+    expect(() => store.unbind('s1')).toThrow('disk full');
+    expect(store.hasEngineBinding('s1')).toBe(true);
+    expect(() => store.remove('s1')).toThrow('disk full');
+    expect(store.hasEngineBinding('s1')).toBe(true);
+
+    failWrites = false;
+    store.unbind('s1');
+    expect(store.hasEngineBinding('s1')).toBe(false);
+    expect(JSON.parse(fs.readFileSync(enginesFile, 'utf8'))).toEqual({});
+
+    // 3. startup rebuild write failure sets pendingEnginesPersist -> same-content bind flushes to disk
+    const enginesFile2 = path.join(dir, 'session-engines-2.json');
+    const engineDbFile2 = path.join(dir, 'engine-v2-2.sqlite');
+    fs.writeFileSync(enginesFile2, '{ broken', 'utf8');
+    createEngineDb(engineDbFile2, [{
+      id: 'rebuilt-cx',
+      data: { sessionId: 'rebuilt-cx', kind: 'chat', account: { machine: 'local', type: 'codex', accountId: 'cx-1' }, native: { kind: 'codex', id: 'thr-r' } },
+    }]);
+    let startupBlocked = true;
+    const store2 = new SessionStore({
+      state,
+      enginesFile: enginesFile2,
+      engineDbFile: engineDbFile2,
+      now: () => 1700000005000,
+      log: () => {},
+      fsOps: {
+        writeJsonAtomicSync: (file, data) => {
+          if (startupBlocked) throw Object.assign(new Error('busy'), { code: 'EBUSY' });
+          fs.writeFileSync(file, JSON.stringify(data));
+        },
+      },
+    });
+    expect(store2.binding('rebuilt-cx')).toEqual({ engine: 'codex', accountId: 'cx-1', nativeId: 'thr-r' });
+    expect(fs.readFileSync(enginesFile2, 'utf8')).toBe('{ broken');
+
+    startupBlocked = false;
+    // Same content as already in memory must still flush pending startup rebuild
+    store2.bind('rebuilt-cx', { engine: 'codex', accountId: 'cx-1', nativeId: 'thr-r' });
+    expect(JSON.parse(fs.readFileSync(enginesFile2, 'utf8'))).toEqual({
+      [REBUILT_META_KEY]: { at: 1700000005000 },
+      'rebuilt-cx': { engine: 'codex', accountId: 'cx-1', nativeId: 'thr-r' },
+    });
+  });
+
+  it('Item 3: configOf returns null on engine mismatch without deleting stored record, keeps unknown bindings, and defaultFallbackConfig avoids sonnet for non-Claude', async () => {
+    const dir = makeTempDir();
+    const stateFile = path.join(dir, 'state.json');
+    const enginesFile = path.join(dir, 'session-engines.json');
+    const state = openState(stateFile);
+    const store = new SessionStore({ state, enginesFile, log: () => {} });
+
+    // Claude -> Codex draft switch mid-crash: binding updated to codex, config still Claude (no engine field)
+    store.setConfig('c2x', { model: 'sonnet', effort: 'high' });
+    store.bind('c2x', { engine: 'codex', accountId: 'cx-1' });
+    await store.idle();
+
+    // Codex -> Claude draft switch mid-crash: binding cleared to claude, config still codex
+    store.bind('x2c', { engine: 'codex', accountId: 'cx-1' });
+    store.setConfig('x2c', { model: 'gpt-5', effort: 'low' });
+    store.bind('x2c', { engine: 'claude' });
+    await store.idle();
+
+    // Reopen after crash
+    const state2 = openState(stateFile);
+    const store2 = new SessionStore({ state: state2, enginesFile, log: () => {} });
+    expect(store2.configOf('c2x')).toBeNull();
+    expect(store2.configOf('x2c')).toBeNull();
+    // Underlying records are NOT deleted
+    expect(state2.state.sessionConfigs['c2x']).toEqual({ model: 'sonnet', effort: 'high' });
+    expect(state2.state.sessionConfigs['x2c']).toEqual({ engine: 'codex', model: 'gpt-5', effort: 'low' });
+
+    // Manager.defaultFallbackConfig gives non-Claude empty/engine default instead of 'sonnet'
+    const dots = new DotState(state2);
+    const manager = new Manager({
+      dual: testDual(),
+      dots,
+      sessions: new Sessions(dots),
+      store: state2,
+      sessionStore: store2,
+      deferRecover: true,
+    });
+    const fallbackCodex = manager['defaultFallbackConfig']('c2x');
+    expect(fallbackCodex.engine).toBe('codex');
+    expect(fallbackCodex.model).not.toBe('sonnet');
+    const fallbackClaude = manager['defaultFallbackConfig']('x2c');
+    expect(fallbackClaude.model).toBe('sonnet');
+
+    // Unknown/corrupt binding returns stored config as-is
+    fs.writeFileSync(enginesFile, '{ broken', 'utf8');
+    const store3 = new SessionStore({ state: state2, enginesFile, log: () => {}, hasClaudeTranscript: () => false });
+    expect(store3.knownEngineId('x2c')).toBeUndefined();
+    expect(store3.configOf('x2c')).toEqual({ engine: 'codex', model: 'gpt-5', effort: 'low' });
+    await manager.shutdown();
+  });
+
+  it('Item 5: recoverOperations isolates per-intent failure when session-engines.json is unreadable and completes fork on next boot', async () => {
+    const dir = makeTempDir();
+    const stateFile = path.join(dir, 'state.json');
+    const enginesFile = path.join(dir, 'session-engines.json');
+    const dbFile = path.join(dir, 'engine.db');
+    fs.writeFileSync(enginesFile, '{}', 'utf8');
+
+    const childId = '33333333-3333-4333-8333-333333333333';
+    const parentId = '44444444-4444-4444-8444-444444444444';
+    const handoffId = '55555555-5555-4555-8555-555555555555';
+
+    // Seed engine DB with a non-Claude fork intent + a normal handoff intent
+    const seedDual = testDual({ database: dbFile });
+    const seedStore = seedDual.queue.store;
+    seedStore.save({
+      sessionId: childId,
+      kind: 'chat',
+      cwd: dir,
+      model: 'gpt-5',
+      account: { machine: 'local', type: 'codex', accountId: 'cx-1' },
+      native: { kind: 'thread', id: 'thr-child' },
+      createdAt: 1,
+      lastActiveAt: 1,
+      revision: 1,
+    });
+    seedStore.intent(childId, 'fork', 'copied', { from: parentId, cwd: dir, nativeId: 'thr-child' });
+    seedStore.intent(handoffId, 'handoff', 'writing', { cwd: dir });
+    await seedDual.dispose();
+
+    // Boot 1: session-engines.json unreadable -> fork intent throws, caught per-intent; handoff intent still recovers
+    let blocked = true;
+    const state1 = openState(stateFile);
+    const sessionStore1 = new SessionStore({
+      state: state1,
+      enginesFile,
+      engineDbFile: dbFile,
+      readRetries: 0,
+      log: () => {},
+      fsOps: {
+        readFileSync: (f) => {
+          if (blocked && f === enginesFile) throw Object.assign(new Error('locked'), { code: 'EBUSY' });
+          return fs.readFileSync(f);
+        },
+      },
+    });
+    const dots1 = new DotState(state1);
+    const dual1 = testDual({ database: dbFile });
+    const manager1 = new Manager({
+      dual: dual1,
+      dots: dots1,
+      sessions: new Sessions(dots1),
+      store: state1,
+      sessionStore: sessionStore1,
+      deferRecover: true,
+    });
+    expect(() => manager1['recoverOperations']()).not.toThrow();
+    // Fork intent preserved and marked unread
+    expect(dual1.queue.store.intents('fork', childId)).toHaveLength(1);
+    expect(state1.state.unread[childId]).toBe(true);
+    // Handoff intent still recovered (moved to lost + marked unread)
+    expect(dual1.queue.store.intents('handoff', handoffId)[0]?.step).toBe('lost');
+    await manager1.shutdown();
+    await dual1.dispose();
+
+    // Boot 2: session-engines.json readable -> fork intent completes and persists binding
+    blocked = false;
+    const state2 = openState(stateFile);
+    const sessionStore2 = new SessionStore({ state: state2, enginesFile, engineDbFile: dbFile, log: () => {} });
+    const dots2 = new DotState(state2);
+    const dual2 = testDual({ database: dbFile });
+    const manager2 = new Manager({
+      dual: dual2,
+      dots: dots2,
+      sessions: new Sessions(dots2),
+      store: state2,
+      sessionStore: sessionStore2,
+      deferRecover: true,
+    });
+    manager2['recoverOperations']();
+    expect(sessionStore2.binding(childId)).toEqual({ engine: 'codex', accountId: 'cx-1', nativeId: 'thr-child' });
+    expect(JSON.parse(fs.readFileSync(enginesFile, 'utf8'))[childId]).toEqual({
+      engine: 'codex',
+      accountId: 'cx-1',
+      nativeId: 'thr-child',
+    });
+    await new Promise(r => setTimeout(r, 50));
+    await manager2.shutdown();
+    await dual2.dispose();
+  });
+
+  it('Item 7: configOf returns defensive copy, setConfig refreshes LRU order, and legacy sessionEngines semantics hold across restart', () => {
+    const dir = makeTempDir();
+    const stateFile = path.join(dir, 'state.json');
+    const enginesFile = path.join(dir, 'session-engines.json');
+    const state = openState(stateFile);
+    const store = new SessionStore({ state, enginesFile, log: () => {} });
+
+    // Non-existent session defaults to claude, has=false, file not created
+    expect(store.binding('missing')).toEqual({ engine: 'claude' });
+    expect(store.hasEngineBinding('missing')).toBe(false);
+    expect(fs.existsSync(enginesFile)).toBe(false);
+
+    // configOf returns defensive copy
+    store.setConfig('copy-s', { model: 'sonnet', effort: 'medium' });
+    const cfg = store.configOf('copy-s')!;
+    cfg.model = 'mutated';
+    cfg.permissionMode = 'plan';
+    expect(store.configOf('copy-s')).toEqual({ model: 'sonnet', effort: 'medium' });
+
+    // LRU reorder: refreshing first key moves it to end so second key is evicted first
+    const lruDir = makeTempDir();
+    const lruStore = new SessionStore({
+      state: openState(path.join(lruDir, 'state.json')),
+      enginesFile: path.join(lruDir, 'session-engines.json'),
+      log: () => {},
+    });
+    lruStore.setConfig('lru-first', { model: 'sonnet', effort: 'low' });
+    lruStore.setConfig('lru-second', { model: 'sonnet', effort: 'low' });
+    // Refresh lru-first with a new value so it moves to the end
+    lruStore.setConfig('lru-first', { model: 'opus', effort: 'high' });
+    for (let i = 0; i < MAX_SESSION_CONFIGS - 1; i++) {
+      lruStore.setConfig(`lru-fill-${i}`, { model: 'sonnet', effort: 'low' });
+    }
+    expect(lruStore.configOf('lru-second')).toBeNull();
+    expect(lruStore.configOf('lru-first')).toEqual({ model: 'opus', effort: 'high' });
+
+    // Agy/Pi without accountId survive restart; unbind restores claude and removes disk record
+    store.bind('s-agy', { engine: 'agy', nativeId: 'n-1' });
+    store.bind('s-pi', { engine: 'pi' });
+    const reloaded1 = new SessionStore({ state, enginesFile, log: () => {} });
+    expect(reloaded1.binding('s-agy')).toEqual({ engine: 'agy', nativeId: 'n-1' });
+    expect(reloaded1.binding('s-pi')).toEqual({ engine: 'pi' });
+    reloaded1.unbind('s-agy');
+    reloaded1.unbind('nope');
+    expect(reloaded1.binding('s-agy')).toEqual({ engine: 'claude' });
+    const reloaded2 = new SessionStore({ state, enginesFile, log: () => {} });
+    expect(reloaded2.hasEngineBinding('s-agy')).toBe(false);
+    expect(reloaded2.binding('s-agy')).toEqual({ engine: 'claude' });
+
+    // Unknown engine disk object preserved verbatim across other sessions' bind/unbind and restart
+    for (const unk of ['gpt', 'toString']) {
+      const uDir = makeTempDir();
+      const uFile = path.join(uDir, 'session-engines.json');
+      const uState = openState(path.join(uDir, 'state.json'));
+      const old = { engine: unk, accountId: 'old-account', nativeId: 'old-native' };
+      fs.writeFileSync(uFile, JSON.stringify({ a: old }), 'utf8');
+      const uStore = new SessionStore({ state: uState, enginesFile: uFile, log: () => {} });
+      expect(uStore.hasEngineBinding('a')).toBe(true);
+      expect(uStore.binding('a')).toEqual(old);
+      uStore.bind('b', { engine: 'pi' });
+      uStore.unbind('b');
+      expect(JSON.parse(fs.readFileSync(uFile, 'utf8'))).toEqual({ a: old });
+      expect(new SessionStore({ state: uState, enginesFile: uFile, log: () => {} }).binding('a')).toEqual(old);
+    }
+  });
 });

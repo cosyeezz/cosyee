@@ -25,7 +25,7 @@ export class Trash {
     private readonly now: () => number = Date.now,
     private readonly stops?: StopStore,
     private readonly preparePurge?: (ids: string[]) => Promise<PurgeGuard>,
-    private readonly sessionStore?: Pick<SessionStore, 'originOf' | 'remove'>,
+    private readonly sessionStore?: Pick<SessionStore, 'originOf' | 'remove' | 'assertEnginesWritable'>,
   ) {}
 
   private originOf(id: string) {
@@ -185,6 +185,8 @@ export class Trash {
       const paths = [];
       for (const sid of ids) paths.push(await this.purgePaths(sid, locate));
       ensureIdle();
+      // 删除任何文件前先确认绑定文件可读可写，避免文件已删而绑定清不掉
+      this.sessionStore?.assertEnginesWritable();
       // Protect the entire group before removing the first file. The guard
       // remains held until sidecars, bindings and in-memory state are gone.
       if (this.preparePurge) guard = await this.preparePurge([...ids]);

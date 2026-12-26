@@ -178,6 +178,7 @@ it('WS 新建时保存引擎与账号，拒绝更换引擎', () => {
 it.each(['agy', 'pi'] as const)('%s 排空停机后换号，以原生会话启动', async engine => {
   const nativeId = engine === 'agy' ? 'native' : path.join(root, 'pi.jsonl');
   engines.set(id, { engine, accountId: 'a', nativeId });
+  sessionStore.setConfig(id, { engine, ...config });
   const dir = path.join(root, 'a', 'conversations');
   fs.mkdirSync(dir, { recursive: true });
   for (const suffix of ['', '-wal', '-shm']) fs.writeFileSync(path.join(dir, 'native.db' + suffix), 'data' + suffix);
@@ -501,6 +502,7 @@ it.each(['agy', 'pi'] as const)('%s 分支复制同根历史并绑定新原生�
 
 it('agy 复制失败时回到原账号并请求交接', async () => {
   engines.set(id, { engine: 'agy', accountId: 'a', nativeId: 'missing' });
+  sessionStore.setConfig(id, { engine: 'agy', ...config });
   manager['cwdOf'].set(id, root);
   vi.spyOn(manager, 'drainSession').mockResolvedValue('idle');
   const handoff = vi.spyOn(manager, 'handoffSession').mockResolvedValue({ ok: true });
@@ -768,6 +770,7 @@ it('Codex 模型能力刷新立即生效且不串账号', async () => {
 
 it('Codex 缺失 rollout 时保留原绑定并报错', async () => {
   engines.set(id, { engine: 'codex', accountId: 'a', nativeId: 'missing' });
+  sessionStore.setConfig(id, { engine: 'codex', ...config });
   manager['cwdOf'].set(id, root);
   vi.spyOn(manager, 'drainSession').mockResolvedValue('idle');
   const events = vi.spyOn(manager, 'emitAccountSwitch');

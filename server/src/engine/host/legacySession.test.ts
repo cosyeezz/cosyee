@@ -1,6 +1,8 @@
 import { testSessionStore } from '../testing/testDual.js';
 import { randomUUID } from 'node:crypto';
-import { join } from 'node:path';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join, resolve } from 'node:path';
 import { afterEach, expect, it, vi } from 'vitest';
 import type { EngineQueueItem, EngineTurn } from '@cosyee/shared';
 import { emptyFields } from '../../accounts/account-migration.js';
@@ -8,6 +10,7 @@ import { accountUseCount, acquireAccountUse } from '../../accounts/account-purge
 import { AccountDatabase } from '../../accounts/database.js';
 import { Manager } from '../../claude/manager.js';
 import { Sessions } from '../../sessions.js';
+import { SessionStore, CORRUPT_BINDING_ERROR, UNREADABLE_BINDING_ERROR } from '../../session/store.js';
 import { DotState } from '../../state.js';
 import { StateStore } from '../../workspaces.js';
 import { DualApplication } from './application.js';
@@ -22,7 +25,15 @@ import { createLegacySessionPort, type LegacySessionDeps } from './legacySession
 
 // test-setup 为每个测试文件分配并清理独立的 COSYEE_HOME。
 const stores: Store[] = [];
-afterEach(() => { for (const s of stores.splice(0)) s.close(); });
+const dirs: string[] = [];
+afterEach(() => {
+  for (const s of stores.splice(0)) s.close();
+  const root = resolve(tmpdir());
+  for (const d of dirs.splice(0)) {
+    const abs = resolve(d);
+    if (abs.startsWith(root) && abs.includes('cosyee-')) rmSync(abs, { recursive: true, force: true });
+  }
+});
 
 function setup(cancelTimeoutMs?: number) {
   const store = new Store(join(process.env.COSYEE_HOME!, `cosyee-legacy-${randomUUID()}.sqlite`));
@@ -346,6 +357,106 @@ it.each(['claude', 'codex'])('%s：只清掉本会话其他运行超过 30 天�
   expect(t.store.intents('schedule', 's2').map(r => r.id)).toEqual(['run-other']);
   expect(t.manager.deliverScheduledTurn).not.toHaveBeenCalled();
   expect(t.backend.run).not.toHaveBeenCalled();
+});
+
+it('Claude：投递前绑定文件不可读或损坏无法确认引擎时返回 unavailable，不报无法确认是否送达；投递后异常仍按不明处理', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'cosyee-legacy-corrupt-'));
+  dirs.push(dir);
+  const sessionId = randomUUID();
+  const enginesFile = join(dir, 'session-engines.json');
+  writeFileSync(enginesFile, '{ broken-json', 'utf8');
+  const state = new StateStore(join(dir, 'state.json'));
+  const sessionStore = new SessionStore({
+    state,
+    enginesFile,
+    readRetries: 0,
+    log: () => {},
+    hasClaudeTranscript: () => false,
+  });
+  const dots = new DotState(state);
+  const dual = new DualApplication(() => { throw new Error('不应启动 CLI'); });
+  const { store } = setup();
+  vi.spyOn(dual, 'local', 'get').mockReturnValue({ store } as unknown as DualApplication['local']);
+  const manager = new Manager({
+    sessionStore,
+    dual,
+    dots,
+    sessions: new Sessions(dots),
+    deferRecover: true,
+    retryPollMs: 0,
+    accounts: { resolve: () => ({ id: 'acc', dir }), prepare: vi.fn(), boundAccount: () => 'acc' },
+  });
+  manager['cwdOf'].set(sessionId, dir);
+  const port = createLegacySessionPort({
+    store,
+    manager,
+    backendFor: () => null,
+    peek: () => undefined,
+  });
+  const runAgent = createLegacyAgent(port, { toolkitCommand: 'cosyee-toolkit' });
+  try {
+    // 1. 损坏且无 Claude 转录：投递前直接拒绝，按 fail 计，不报「无法确认任务消息是否已送达」
+    const res1 = await runAgent(
+      { kind: 'agent', prompt: '检查', cwd: dir, backend: 'claude', session: 'reuse', sessionId },
+      { id: randomUUID(), taskName: 't1', number: 1, signal: new AbortController().signal, onSession: vi.fn() },
+    );
+    expect(res1.status).toBe('fail');
+    expect(res1.summary).toContain(CORRUPT_BINDING_ERROR);
+    expect(res1.summary).not.toContain('无法确认任务消息是否已送达');
+    expect(store.intents('schedule', sessionId)).toEqual([]);
+
+    // 2. 绑定文件暂不可读：同样在投递前返回 unavailable -> fail
+    let blocked = true;
+    const enginesFile2 = join(dir, 'session-engines-locked.json');
+    writeFileSync(enginesFile2, '{}', 'utf8');
+    const sessionStore2 = new SessionStore({
+      state,
+      enginesFile: enginesFile2,
+      readRetries: 0,
+      log: () => {},
+      fsOps: {
+        readFileSync: (f) => {
+          if (blocked && f === enginesFile2) throw Object.assign(new Error('locked'), { code: 'EBUSY' });
+          return readFileSync(f);
+        },
+      },
+    });
+    const manager2 = new Manager({
+      sessionStore: sessionStore2,
+      dual,
+      dots,
+      sessions: new Sessions(dots),
+      deferRecover: true,
+      retryPollMs: 0,
+      accounts: { resolve: () => ({ id: 'acc', dir }), prepare: vi.fn(), boundAccount: () => 'acc' },
+    });
+    manager2['cwdOf'].set(sessionId, dir);
+    const port2 = createLegacySessionPort({ store, manager: manager2, backendFor: () => null, peek: () => undefined });
+    const runAgent2 = createLegacyAgent(port2, { toolkitCommand: 'cosyee-toolkit' });
+    const res2 = await runAgent2(
+      { kind: 'agent', prompt: '检查', cwd: dir, backend: 'claude', session: 'reuse', sessionId },
+      { id: randomUUID(), taskName: 't2', number: 1, signal: new AbortController().signal, onSession: vi.fn() },
+    );
+    expect(res2.status).toBe('fail');
+    expect(res2.summary).toContain(UNREADABLE_BINDING_ERROR);
+    expect(res2.summary).not.toContain('无法确认任务消息是否已送达');
+
+    // 3. 绑定确认后，投递阶段抛错仍按不明（attention）处理
+    blocked = false;
+    vi.spyOn(manager2 as never, 'sendInternal' as never).mockImplementationOnce(() => { throw new Error('boom-after-check'); });
+    const res3 = await runAgent2(
+      { kind: 'agent', prompt: '检查', cwd: dir, backend: 'claude', session: 'reuse', sessionId },
+      { id: randomUUID(), taskName: 't3', number: 1, signal: new AbortController().signal, onSession: vi.fn() },
+    );
+    expect(res3.status).toBe('attention');
+    expect(res3.summary).toContain('无法确认任务消息是否已送达');
+    expect(res3.summary).toContain('boom-after-check');
+    await manager2.shutdown();
+  } finally {
+    await manager.shutdown();
+    await dual.dispose();
+    state.closeAccounts();
+  }
 });
 
 it('Claude：会话拒收时删掉标记，之后可以重新投递', async () => {

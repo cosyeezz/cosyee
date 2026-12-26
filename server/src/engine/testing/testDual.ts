@@ -13,7 +13,7 @@ type Options = Omit<LocalDualOptions, 'createAppTools'>;
 export function testSessionStore(): SessionStore {
   const dir = path.join(os.tmpdir(), 'cosyee-test-session', randomUUID());
   fs.mkdirSync(dir, { recursive: true });
-  return new SessionStore({ state: new StateStore(dir), enginesFile: path.join(dir, 'session-engines.json') });
+  return new SessionStore({ state: new StateStore(path.join(dir, 'state.json')), enginesFile: path.join(dir, 'session-engines.json') });
 }
 
 /** 直接构造 Manager 的测试用的引擎宿主：没有账号，用到时才在临时目录建库，不会启动 CLI。 */

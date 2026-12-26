@@ -30,7 +30,11 @@ function setup(){
 /** 补齐 Pi 能力目录要求的账号目录、登录状态与会话绑定。 */
 function bindPi(f:ReturnType<typeof setup>){
   const m=f.manager;
-  m.engines={get:()=>({engine:'pi',accountId:'one'}),has:()=>true};
+  m.sessionStore.bind(f.session,{engine:'pi',accountId:'one'});
+  vi.spyOn(m.sessionStore,'binding').mockReturnValue({engine:'pi',accountId:'one'});
+  vi.spyOn(m.sessionStore,'resolveExistingBinding').mockReturnValue({engine:'pi',accountId:'one'});
+  vi.spyOn(m.sessionStore,'hasEngineBinding').mockReturnValue(true);
+  vi.spyOn(m.sessionStore,'knownEngineId').mockReturnValue('pi');
   m.engineIdOf=()=> 'pi';
   m.engineAccount=()=>f.account;
   m.engineLoggedIn=()=>true;

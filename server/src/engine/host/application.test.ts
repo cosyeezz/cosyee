@@ -290,10 +290,11 @@ it('protects a pending receipt from ghost cleanup even without a transcript or l
 
 it.each(['idle', 'replaced', 'running', 'queued', 'other-work'] as const)(
   'releases only its own unused temporary source after native fork fails: %s', async mode => {
-    const { manager, dir, dual, engines } = fixture(true);
+    const { manager, dir, dual, engines, sessionStore } = fixture(true);
     const store = new Store(join(dir, 'engine.sqlite'));
     vi.spyOn(dual, 'queue', 'get').mockReturnValue(new ApplicationQueue(store));
     engines.set(id, { engine: 'codex', accountId: 'dev', nativeId: 'test-source' });
+    sessionStore.setConfig(id, { engine: 'codex', ...config });
     vi.spyOn(manager['sessions'], 'locate').mockResolvedValue({ dir } as never);
     const exit = vi.spyOn(manager, 'awaitRunnerExit').mockResolvedValue(undefined);
     const source = {
