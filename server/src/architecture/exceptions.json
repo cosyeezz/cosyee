@@ -454,8 +454,13 @@
     },
     {
       "file": "server/src/engine/host/delegateBackend.ts",
-      "count": 26,
+      "count": 25,
       "reason": "引擎层按引擎名分派，改查引擎能力声明与驱动注册表后清除"
+    },
+    {
+      "file": "server/src/engine/host/delegatePolicy.ts",
+      "count": 1,
+      "reason": "从 delegateBackend.ts 搬来，改查引擎能力声明与驱动注册表后清除"
     },
     {
       "file": "server/src/engine/host/ledgerAccountKind.ts",

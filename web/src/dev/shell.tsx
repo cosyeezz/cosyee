@@ -2,7 +2,7 @@ import { sessionOriginOf } from '@cosyee/shared';
 import { originChains, sessionIsRunning } from '../ui/sidebar/sidebarUtil';
 // 外壳调试页：http://127.0.0.1:5173/?dev=shell
 import { useMemo, useState } from 'react';
-import { BUILTIN_PRICES, DEFAULT_SUBAGENTS } from '@cosyee/shared';
+import { BUILTIN_PRICES, DEFAULT_SUBAGENTS, quotaSeverity } from '@cosyee/shared';
 import type { CachePoint, CompactMark, ContextUsage, DelegateJobInfo, DelegateModelList, DeletedSession, SessionSummary, SkillMode, SubagentConfig, SubagentCost, SubagentRun, SubagentState, SubagentTypeInfo, Turn, UsageInfo, Workspace } from '@cosyee/shared';
 import { AppShell } from '../ui/layout/AppShell';
 import { NARROW_QUERY, useMediaQuery } from '../ui/layout/useMediaQuery';
@@ -668,8 +668,8 @@ export default function ShellDev() {
   const devQuota = (used5h: number, usedWeek: number): UsageInfo => ({
     at: Date.now(),
     limits: [
-      { kind: 'session', percent: used5h, severity: used5h >= 90 ? 'critical' : used5h >= 70 ? 'warning' : 'normal', resetsAt: Date.now() + 2.2 * 3600_000 },
-      { kind: 'weekly', percent: usedWeek, severity: usedWeek >= 90 ? 'critical' : usedWeek >= 70 ? 'warning' : 'normal', resetsAt: Date.now() + 3.5 * 86400_000 },
+      { kind: 'session', percent: used5h, severity: quotaSeverity(used5h), resetsAt: Date.now() + 2.2 * 3600_000 },
+      { kind: 'weekly', percent: usedWeek, severity: quotaSeverity(usedWeek), resetsAt: Date.now() + 3.5 * 86400_000 },
     ],
   });
   const rename = (title: string) => {

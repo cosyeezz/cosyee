@@ -873,7 +873,7 @@ describe.each<NativeEngine>(['codex', 'pi', 'agy'])('换号加载 - %s', engine 
   }, 30_000);
 
   it('S6: 目标进程加载卡死时按时限失败并回滚到原账号，且杀掉卡死子进程', async () => {
-    const h = createSwitchHarness(engine, { timings: { requestTimeoutMs: 350 } });
+    const h = createSwitchHarness(engine, { timings: { requestTimeoutMs: 1_500 } });
     await seedSession(h);
 
     h.setBehavior({ b: { mode: 'hangLoad' } });

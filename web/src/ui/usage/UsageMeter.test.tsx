@@ -74,6 +74,14 @@ describe('UsageMeter', () => {
     expect(valid.limits[0].resetsAt).toBe(resetsAt);
   });
 
+  it.each([['critical', 42], ['warning', 42], ['critical', 80]] as const)('上游给出 %s 时，已用 %i%% 的圆环和明细都按它显示', async (severity, percent) => {
+    await render(async () => ({ at, limits: [{ kind: 'session', percent, severity, resetsAt: null }] }));
+    await tick(1500);
+    expect(ring()?.className).toContain(`is-${severity}`);
+    await act(async () => ring()!.click());
+    expect(host.querySelector('.cz-usage__row')?.className).toContain(`is-${severity}`);
+  });
+
   it.each<[string, UsageInfo | null]>([
     ['旧响应缺 limits', missing], ['非数组', malformed], ['数组元素异常', broken],
     ['空数组', { at, limits: [] }], ['取空', null],

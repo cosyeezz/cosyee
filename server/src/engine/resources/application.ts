@@ -107,7 +107,11 @@ export function createResourceResolver(bind: (r: ResourceRequest) => LocalResour
       }
       const disabledSkills = Array.from(disabled, name => ({ id: name, name }));
       const systemPrompt = [c.local.prompt(), r.systemPrompt].filter(Boolean).join('\n\n');
-      const body = { tools: c.tools, skills, disabledSkills, mcp: external.specs, cosyeeTools: c.cosyeeTools };
+      const rawTuning = r.kind === 'delegate' && !r.ephemeral ? c.local.policy.tuning : undefined;
+      const deny = rawTuning?.deny?.length ? [...rawTuning.deny] : undefined;
+      const allow = rawTuning?.allow?.length ? [...rawTuning.allow] : undefined;
+      const tuning = deny || allow ? { ...(deny ? { deny } : {}), ...(allow ? { allow } : {}) } : undefined;
+      const body = { tools: c.tools, skills, disabledSkills, mcp: external.specs, cosyeeTools: c.cosyeeTools, ...(tuning ? { tuning } : {}) };
       const revision = createHash('sha256').update(JSON.stringify([body, !!c.local.policy.readOnly, systemPrompt, disk.map(s => s.digest)])).digest('hex');
       return { resources: { ...body, revision }, systemPrompt, mounts };
     },
