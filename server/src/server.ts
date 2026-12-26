@@ -46,7 +46,7 @@ import { isIsolatedDir } from './accounts/isolated.js';
 import { claudeCliInstalledForSubagents, filterSubagentAccountsForMode, subagentUnavailableReason } from './accounts/subagent-accounts.js';
 import { hasKiroCredential, isLegacyKiro, isVmKiro } from './accounts/api-config.js';
 import { AccountService } from './accounts/account-service.js';
-import { accountFamilyOfRefType, accountPlacesSource, backfillAccountPlaces } from './accounts/place-backfill.js';
+import { accountFamilyOfRefType, accountPlacesSource, backfillAccountPlaces, createNodeBindingChecker } from './accounts/place-backfill.js';
 import { acquireAccountUse, assertAccountAvailable } from './accounts/account-purge.js';
 import { DEFAULT_CODEBUDDY_MODEL_MAP } from './codebuddy/anthropic.js';
 import { CodeBuddyGateway } from './codebuddy/gateway.js';
@@ -369,19 +369,7 @@ export async function startServer(opts: StartOptions = {}): Promise<RunningServe
     }
     await store.load();
     places.attach();
-    store.accountDb.setNodeBindingCheck((family, id, apiKind) => {
-      if (!topology) return false;
-      const types = apiKind === 'kiro' ? [family, 'kirocli'] : [family];
-      for (const type of types) {
-        try {
-          const ns = topology.bindings.namespaceOf({ machine: 'local', type, accountId: id });
-          if (ns && ns !== DIRECT_NAMESPACE_ID) return true;
-        } catch {
-          return true;
-        }
-      }
-      return false;
-    });
+    store.accountDb.setNodeBindingCheck(createNodeBindingChecker(topology?.bindings));
     backfillAccountPlaces({
       db: store.accountDb,
       bindings: topology?.bindings,

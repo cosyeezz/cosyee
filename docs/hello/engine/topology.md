@@ -12,12 +12,12 @@ paths:
 
 # 网络出口与拓扑
 
-把账号或浏览器身份绑定到一个 Namespace，它的流量就只走这个 Namespace 选定的节点。只在虚拟机执行环境里生效；本机模式下（`view.readOnly`）只能安装虚拟机、管理节点和订阅、测速、解除绑定；绑定到 Namespace、改 Namespace、给账号选节点、启停虚拟机返回 403，白名单在 `allowedInReadOnly()`。本机模式下仍绑着节点的账号只有它自己不能用，不影响服务启动和其他账号；切回本机不再要求先解绑全部账号。已删除账号或浏览器的残留绑定会在视图中标记 `missing` 与 `unbindOnly`，仅允许解除绑定、禁止绑入 Namespace；虚拟机打不开或被另一个 Cosyee 占用时，视图另带 `blocked`（原因），此时一切修改返回 403，页面写真实原因和“不能联网”，不当成本机模式；任何解除绑定预览都会在 `impact.warnings` 给出提示并强制触发用户确认：只读模式写“走本机网络”，虚拟机模式写“将无法联网，切回本机模式后走本机网络”。
+把账号或浏览器身份绑定到一个 Namespace，它的流量就只走这个 Namespace 选定的节点。账号是否走虚拟机已按账号级 `place` 由 `RouteResolver`（`accounts/route.ts`）决定：本机账号（`place = 'host'`）直接走本机网络，忽略残留节点绑定，也不受网络配置损坏或占锁影响；虚拟机账号（`place = 'vm'`）走对应 Namespace 出口；未选位置（`place = null`）报“请先选择运行位置”。本机模式下（`view.readOnly`）只能安装虚拟机、管理节点和订阅、测速、解除绑定；绑定到 Namespace、改 Namespace、给账号选节点、启停虚拟机返回 403，白名单在 `allowedInReadOnly()`。已删除账号或浏览器的残留绑定会在视图中标记 `missing` 与 `unbindOnly`，仅允许解除绑定、禁止绑入 Namespace；虚拟机打不开或被另一个 Cosyee 占用时，视图另带 `blocked`（原因），此时一切修改返回 403，页面写真实原因和“不能联网”，不当成本机模式；任何解除绑定预览都会在 `impact.warnings` 给出提示并强制触发用户确认：只读模式写“走本机网络”，虚拟机模式写“将无法联网，切回本机模式后走本机网络”。
 
 ## 页面
 
 - 入口在右侧栏最下方的「虚拟机与网络」（`web/src/ui/network/NetworkSection.tsx`），能直接开关虚拟机，点「打开」进独立窗口（`NetworkPanel.tsx`）。首次读取返回 404 时整个模块不显示，其他错误照常显示，不能当成不支持。
-- 虚拟机开关由服务端记住（`topology.ts` 的 `rememberVm`），重启后恢复原状态，没装过不会自动安装。前端不存。
+- 虚拟机按需启动，打开服务不会自动拉起（旧 `rememberVm` 与 `autoStart` 已移除）；启停与空闲关闭策略（`resident` / `idleMinutes`）由 `VmLifecycle` 统一管理并持久化在 `engine-vm.json`（前端不存），没装过不会自动安装。未装过虚拟机时（`vm.installedLocally()` 为假），服务启动和 `TopologyService.changed()` 推送均不跑任何外部命令（推送复用上次主动 `view()` 探测状态，未探测过则按 `missing` 处理）；用户打开网络页主动 `view()` 仍可探测并缓存。
 - 窗口默认是拓扑图（`NetworkTopology.tsx`），点齿轮进配置页（`ConfigPage.tsx`），配置页按 Esc 先回拓扑图。两页共用一个 `TopologyModel` 和同一套弹窗，都能管理分组。
 - 选择类（选节点、换分组）用 `NodePicker` / `AnchorPanel`，锚在触发元素旁，窄于 600px 变底部抽屉；填表和确认类用居中的原生 `<dialog>`。不用系统下拉框。`NodePicker` 放在原生 `<dialog>` 里时要传 `container`，否则弹层会被盖住。
 - 账号只能在代理的分组之间拖。本机和代理之间不能拖，因为虚拟机里的账号要单独登录；点账号打开的面板仍可跨过去。锁定的账号拖不动，会提示原因。
@@ -41,7 +41,7 @@ paths:
 - `hold(run)` 保活进程在非主动关闭时退出会触发 `inspect(signal)`：仅当明确返回非 `running` 且 `publishVersion` 未变时才结束该运行并发布 `stopped`（按异常退出处理）；`inspect()` 抛错或仍在运行时保留该运行与 `running` 状态并按指数退避（上限 30 秒）再次 `inspect()` 核实，确认仍在运行后才重建保活，避免在状态不明或已停机时盲目拉起保活进程。`publish` / `publishStatus` 隔离单个监听者异常。
 - `VmLifecycle` 区分“在运行”与“本进程已 `ensure()` 准备好”：认领到的虚拟机未 `ensure()` 前 `acquire(start: false)` 抛 `vm_not_running`、`acquire(start: true)` 先走 `ensure({ install: false })`；空闲或手动停机失败后若仍在运行且无占用会重新计时；已中止的启动不接新等待者；手动 `stop()` 会取消此前等待中的 `acquire`，之后新来的请求等关完再重启；策略读盘（`policyLoad`）与虚拟机探测（`vmProbe`）分离，`policyLoaded` 完成前不启动空闲关闭计时器（仅记录 `idleSince`），`shutdown()` 不等待 `policyLoad`；`setPolicy()` 先等初始 `policyLoad` 读完再按序串行合并写盘，写盘失败保持内存原值并抛错且不阻塞后续修改；用单一 `needsStop` 标记未覆盖的启动/运行（`vmProbe` 发现 `running` 立即置真，仅在 `vm.stop()` 成功后置假），`runStop()` 成功后活跃/故障状态收敛为 `stopped`（保留 `missing`/`unsupported`），`vm.stop()` 抛错则不改状态并原样抛出；`shutdown()` 在 `needsStop` 或活跃状态时走一次停机并调用 `vm.drain()`（`start()`/`stop()`/`shutdown()` 交错时 `beforeStop` 只执行一次），任一回调抛错仍执行 `unsubVm` 并将错误抛给调用方；`start()` 仅在按需启动因 `InstallRequired` 失败时用 `install: true` 重试。
 - `TopologyStore` 对 `engine-vm.json` 的读改写按规范路径在模块级串行化，保留已有未知字段，文件损坏回落默认值不抛错，单次失败不阻塞后续写入。
-- 本机模式装完或测完速就停掉虚拟机，由 `borrow()` 计数，最后一个用完才停。
+- 虚拟机的启动、关闭与 7 类占用（`session`/`delegate`/`background`/`login`/`browser`/`node-test`/`account-test`）全部经 `VmLifecycle` 统一接线（旧 `borrow()` 已移除），业务代码不再直接调用 `vm.ensure()` 或 `vm.stop()`：`start: true` 占用按需启动并刷新空闲计时起点；`start: false` 后台读取（如额度、模型列表）全程经 `Placement.withDriver({ startVm: false })` → `NamespaceNetworks.ensure` → `vmGateways.create` → `openSandbox` 透传，不启动虚拟机也不重置空闲起点（读取建沙箱期间若有真实发送加入则补一次活动占用，以发送释放时刻重置空闲）；`publishStatus` 遇到 `fault`（如探测失败）保留活跃占用不清空，仅 `stopped`/`missing`/`unsupported` 清空；服务退出由 `processPlacement.ts` 的 `closePlacement()` 以单份 20 秒总时限统一收尾拓扑与虚拟机，收尾伊始调用 `VmLifecycle.beginShutdown()` 取消在途按需启动，超时或出错只记日志并照常释放锁。
 
 ## 出口规则
 
@@ -84,7 +84,7 @@ paths:
 |---|---|
 | 预览、应用、接口、本机模式白名单 | `topology.ts` |
 | 虚拟机安装与状态 | `../vm/vm.ts` |
-| 虚拟机启停、占用与空闲策略（尚未接线） | `../vm/lifecycle.ts` |
+| 虚拟机启停、占用与空闲策略 | `../vm/lifecycle.ts` |
 | 各种变更怎么合成新配置 | `changes.ts` |
 | 配置读写与锁、虚拟机策略持久化 | `store.ts`、`lock.ts` |
 | 节点、订阅解析和脱敏 | `nodes.ts`、`subscription.ts` |

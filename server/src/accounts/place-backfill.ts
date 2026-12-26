@@ -2,7 +2,7 @@ import {
   DIRECT_NAMESPACE_ID, isAccountFamily, type AccountFamily, type AccountRef,
 } from '@cosyee/shared';
 import { fault, type EgressBindings } from '../engine/contract.js';
-import type { AccountDatabase, AccountKey, AccountRecord } from './database.js';
+import type { AccountDatabase, AccountKey, AccountRecord, NodeBindingStatus } from './database.js';
 import { isIsolatedDir } from './isolated.js';
 import { ROUTE_HOST_ONLY_ENGINES, type AccountPlace } from './route.js';
 
@@ -12,6 +12,7 @@ export interface BackfillCounts {
   host: number;
   vm: number;
   unset: number;
+  unreadable: number;
   skipped: number;
 }
 
@@ -58,11 +59,13 @@ function isIsolatedForCategory(row: AccountRecord, category: BackfillCategory): 
 }
 
 type BindingState = 'none' | 'direct' | 'node' | 'unreadable';
+type PlaceDecision = AccountPlace | 'unset' | 'unreadable';
 
 function bindingStateOf(
   row: AccountRecord,
   category: BackfillCategory,
   bindings: Pick<EgressBindings, 'namespaceOf'> | undefined,
+  log: (line: string) => void,
 ): BindingState {
   if (!bindings) return 'unreadable';
   const types = BINDING_TYPES_BY_CATEGORY[category] ?? [row.family];
@@ -72,6 +75,7 @@ function bindingStateOf(
     try {
       ns = bindings.namespaceOf({ machine: 'local', type, accountId: row.id });
     } catch {
+      log(`[accounts] 首次填充读取网络绑定失败，暂留空: type=${type} id=${row.id}`);
       return 'unreadable';
     }
     if (ns && ns !== DIRECT_NAMESPACE_ID) return 'node';
@@ -85,31 +89,58 @@ function decidePlace(
   category: BackfillCategory,
   bindings: Pick<EgressBindings, 'namespaceOf'> | undefined,
   oldPlacement: 'direct' | 'wsl2' | undefined,
-): AccountPlace | null {
+  log: (line: string) => void,
+): PlaceDecision {
   // 1. 隔离目录（仅 Claude / Agy / Kiro）→ vm；登录态就在那里。
   if (!ROUTE_HOST_ONLY_ENGINES.has(category) && isIsolatedForCategory(row, category)) {
     return 'vm';
   }
-  // 2. 其余目录（以及只能本机的四类引擎）绝不填 vm；检查是否绑了节点避免暴露本机网络。
-  const binding = bindingStateOf(row, category, bindings);
-  if (binding === 'unreadable' || binding === 'node') return null;
+  // 2. 其余目录（以及只能本机的四类引擎）绝不填 vm；检查是否绑了节点或读不出，避免暴露本机网络。
+  const binding = bindingStateOf(row, category, bindings, log);
+  if (binding === 'unreadable') return 'unreadable';
+  if (binding === 'node') return 'unset';
   if (binding === 'direct') return 'host';
   // 3. 无绑定：默认 Claude 账号按本机处理；原来 wsl2 模式下未选网络的账号本来就不能运行，留空。
   if (row.id === 'default' && DEFAULT_HOST_FAMILIES.has(row.family)) return 'host';
-  if (oldPlacement === 'wsl2') return null;
+  if (oldPlacement === 'wsl2') return 'unset';
   return 'host';
+}
+
+/**
+ * 构造新增非隔离账号的三态节点绑定检查器（没绑节点 / 绑了节点 / 读不出）：
+ * - bindings 缺失（网络配置损坏或未加载）返回 'unreadable'，与首次填充一致留空待恢复后补填；
+ * - 单个账号查询抛错时记一条可区分日志（仅含类型与账号编号），返回 'unreadable'。
+ */
+export function createNodeBindingChecker(
+  bindings: Pick<EgressBindings, 'namespaceOf'> | undefined,
+  log: (line: string) => void = line => console.warn(line),
+): (family: AccountFamily, id: string, apiKind?: string) => NodeBindingStatus {
+  return (family, id, apiKind) => {
+    if (!bindings) return 'unreadable';
+    const types = apiKind === 'kiro' ? [family, 'kirocli'] : [family];
+    for (const type of types) {
+      try {
+        const ns = bindings.namespaceOf({ machine: 'local', type, accountId: id });
+        if (ns && ns !== DIRECT_NAMESPACE_ID) return 'node';
+      } catch {
+        log(`[accounts] 新增账号读取网络绑定失败，暂留空: type=${type} id=${id}`);
+        return 'unreadable';
+      }
+    }
+    return 'none';
+  };
 }
 
 /**
  * 首次填充历史账号的运行位置（place）。
  * - 账号库打开后、任何 resolve 之前调用；
  * - 仅填补 place 为空的未移除账号，经 AccountDatabase.seedPlaces 保证幂等、不改用户已选值；
- * - 仅按类型和数量输出一行摘要日志，不写账号编号。
+ * - 汇总日志仅按类型和数量统计（把读不出与未设置分开计数），单个账号读绑定抛错时单记一条仅含类型与编号的日志。
  */
 export function backfillAccountPlaces(options: BackfillPlacesOptions): BackfillSummary {
   const { db, bindings, oldPlacement, log = line => console.info(line) } = options;
   const byCategory = Object.fromEntries(
-    CATEGORIES.map(c => [c, { host: 0, vm: 0, unset: 0, skipped: 0 }]),
+    CATEGORIES.map(c => [c, { host: 0, vm: 0, unset: 0, unreadable: 0, skipped: 0 }]),
   ) as Record<BackfillCategory, BackfillCounts>;
 
   const entries: { key: AccountKey; place: AccountPlace }[] = [];
@@ -121,8 +152,12 @@ export function backfillAccountPlaces(options: BackfillPlacesOptions): BackfillS
       counts.skipped += 1;
       continue;
     }
-    const decided = decidePlace(row, category, bindings, oldPlacement);
-    if (decided === null) {
+    const decided = decidePlace(row, category, bindings, oldPlacement, log);
+    if (decided === 'unreadable') {
+      counts.unreadable += 1;
+      continue;
+    }
+    if (decided === 'unset') {
       counts.unset += 1;
       continue;
     }
@@ -137,8 +172,8 @@ export function backfillAccountPlaces(options: BackfillPlacesOptions): BackfillS
   const parts: string[] = [];
   for (const category of CATEGORIES) {
     const c = byCategory[category];
-    if (c.host || c.vm || c.unset) {
-      parts.push(`${category}(host=${c.host},vm=${c.vm},unset=${c.unset})`);
+    if (c.host || c.vm || c.unset || c.unreadable) {
+      parts.push(`${category}(host=${c.host},vm=${c.vm},unset=${c.unset},unreadable=${c.unreadable})`);
     }
   }
   if (parts.length) {
