@@ -176,8 +176,12 @@ export class JobTable {
         if (j !== job && !isActiveState(j.state) && j.state !== 'paused' && (idx < 0 || (j.endedAt ?? 0) < (this.jobs[idx]!.endedAt ?? 0))) idx = i;
       }
       if (idx < 0) break;
-      this.upsertEvictedIndex(this.jobs[idx]!);
-      this.jobs.splice(idx, 1);
+      // 登记抛错时照样移除，否则每次新建都会让任务表继续变长
+      try {
+        this.upsertEvictedIndex(this.jobs[idx]!);
+      } finally {
+        this.jobs.splice(idx, 1);
+      }
     }
     return job;
   }

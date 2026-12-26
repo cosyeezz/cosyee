@@ -100,7 +100,9 @@ export class DelegateExecution {
       if (rr) job.runRoute = rr;
       this.o.onEvents?.([ev]);
     }
-    job.loopP = this.runGen(job, gen, job.loopP).catch(() => {});
+    job.loopP = this.runGen(job, gen, job.loopP)
+      .catch((e) => this.fail(job, gen, e))
+      .catch(() => {});
     this.persistence.schedulePersist(true);
     this.host.changed();
     return gen;
@@ -202,15 +204,20 @@ export class DelegateExecution {
       executed = beginSpan('delegate.execute', DLG_RE.test(job.conversationId) ? { operationId: job.conversationId } : undefined);
       await this.host.loop(job, gen);
     } catch (e) {
-      if (job.gen !== gen) return;
-      if (this.host.closing()) {
-        this.host.stopJob(job, 'abort', true);
-      } else {
-        this.host.endGen(job, gen, { state: 'error', response: '', error: errMsg(e), conv: job.conversationId || null });
-      }
+      this.fail(job, gen, e);
     } finally {
       executed?.(job.state === 'error' ? 'error' : job.state === 'stopped' ? 'cancelled' : 'ok');
       release();
+    }
+  }
+
+  /** 意外抛错的统一收尾（含读会话记录、取名额这些还没进循环的步骤），不让任务一直停在运行中 */
+  private fail(job: Job, gen: Gen, e: unknown): void {
+    if (job.gen !== gen) return;
+    if (this.host.closing()) {
+      this.host.stopJob(job, 'abort', true);
+    } else {
+      this.host.endGen(job, gen, { state: 'error', response: '', error: errMsg(e), conv: job.conversationId || null });
     }
   }
 

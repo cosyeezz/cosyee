@@ -160,6 +160,22 @@ it('指定账号按派发路线复查，失败按出错结束并归还一次', a
   expect(s.slot.release).toHaveBeenCalledTimes(1);
 });
 
+it.each(['正常', '关闭', '旧代'])('读会话记录抛错：%s时只处理当前代，不停在运行中', async mode => {
+  const s = setup();
+  s.persistence.resolveIdRecord.mockImplementation(async () => {
+    s.state.closing = mode === '关闭';
+    if (mode === '旧代') s.job.gen = newGen();
+    throw new Error('SQLITE_BUSY');
+  });
+  const gen = s.start();
+  await s.job.loopP;
+  if (mode === '正常') expect(s.host.endGen).toHaveBeenCalledWith(s.job, gen, expect.objectContaining({ state: 'error', error: 'SQLITE_BUSY' }));
+  else expect(s.host.endGen).not.toHaveBeenCalled();
+  expect(s.host.stopJob).toHaveBeenCalledTimes(mode === '关闭' ? 1 : 0);
+  expect(s.routing.requestSlot).not.toHaveBeenCalled();
+  expect(s.host.loop).not.toHaveBeenCalled();
+});
+
 it.each(['正常', '关闭', '旧代'])('循环抛错：%s时只处理当前代并归还一次', async mode => {
   const s = setup();
   s.host.loop.mockImplementation(async () => {

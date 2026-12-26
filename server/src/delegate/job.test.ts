@@ -89,6 +89,15 @@ it('淘汰最早结束者并写索引，不淘汰运行、暂停或刚新增的�
   expect(table.find('dlg_old')).toBeUndefined();
 });
 
+it('淘汰时登记索引抛错：错误照常抛出，任务表不会越来越长', () => {
+  const table = new JobTable(() => { throw new Error('SQLITE_BUSY'); });
+  for (let i = 0; i < MAX_JOBS; i++) create(table, String(i)).endedAt = i + 1;
+  for (let i = 0; i < 3; i++) {
+    expect(() => create(table, `new${i}`)).toThrow('SQLITE_BUSY');
+    expect(table.all).toHaveLength(MAX_JOBS);
+  }
+});
+
 it('主编号优先于别名，只保留最近 20 个不同别名', () => {
   const table = new JobTable(vi.fn());
   const a = create(table), b = create(table, '20');
