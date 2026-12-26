@@ -1187,11 +1187,10 @@ export class SessionMailbox implements Mailbox {
     if (outcome.status === 'confirmed') {
       let persisted = false;
       try {
-        const ok = this.store.receipts.confirm(claim, (id) => this.store.acknowledge(sessionId, id));
-        // 运行层开轮时可能已经结清同一份回执：回执已确认且消息已出队就算成功
-        if (ok || this.settledElsewhere(sessionId, item.messageId, claim.attempt)) {
-          persisted = true;
-        } else {
+        // 开轮事务已结清时不再写；若其他连接在检查和写入之间抢先结清，再核对一次。
+        const settled = () => this.store.receipts.settledBy(sessionId, item.messageId, claim.attempt);
+        persisted = settled() || this.store.receipts.confirm(claim, id => this.store.acknowledge(sessionId, id)) || settled();
+        if (!persisted) {
           this.logger.warn(`[mailbox] 确认投递回执失败 (${sessionId}/${item.messageId})`);
         }
       } catch (e) {
@@ -1227,12 +1226,6 @@ export class SessionMailbox implements Mailbox {
     this.onQueueChange?.(sessionId);
     this.onDeliveryUnknown?.(sessionId, item.messageId, outcome.error);
     return 'unknown';
-  }
-
-  /** 必须是本次投递自己的回执已确认，且原始队列里已经没有这条消息（不能用会排除已确认消息的投递视图） */
-  private settledElsewhere(sessionId: string, messageId: string, attempt: string): boolean {
-    return this.store.receipts.confirmedBy(sessionId, messageId, attempt)
-      && !this.store.pending(sessionId).some((entry) => entry.messageId === messageId);
   }
 
   private isStillPending(sessionId: string, messageId: string): boolean {

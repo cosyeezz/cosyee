@@ -332,9 +332,10 @@ export class DeliveryReceipts {
     return { state: String(row.state), ...(typeof row.replacement === 'string' && { replacement: row.replacement }) };
   }
 
-  /** 这条消息是否由指定的那次投递确认；换过一次投递的不算 */
-  confirmedBy(sessionId: string, messageId: string, attempt: string): boolean {
-    return !!this.sql("SELECT 1 FROM delivery_receipts WHERE s=? AND id=? AND attempt=? AND state='confirmed'")
+  /** 同一快照核对本次回执和原始队列，不能用会过滤已确认消息的投递视图。 */
+  settledBy(sessionId: string, messageId: string, attempt: string): boolean {
+    return !!this.sql(`SELECT 1 FROM delivery_receipts r WHERE r.s=? AND r.id=? AND r.attempt=? AND r.state='confirmed'
+      AND NOT EXISTS (SELECT 1 FROM inputs i WHERE i.s=r.s AND i.id=r.id AND i.item IS NOT NULL)`)
       .get(sessionId, messageId, attempt);
   }
 

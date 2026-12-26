@@ -2588,6 +2588,7 @@ describe('SessionMailbox', () => {
       const sent: string[] = [];
       let throwNotify = false;
       let throwEnv = false;
+      const confirmations = vi.spyOn(store.receipts, 'confirm');
       const mb: SessionMailbox = new SessionMailbox({
         store,
         logger: { warn: () => {} },
@@ -2636,6 +2637,7 @@ describe('SessionMailbox', () => {
 
       expect([...sent].sort()).toEqual(['a', 'b']);
       expect(mb.entries(sid)).toEqual([]);
+      expect(confirmations).toHaveBeenCalledTimes(2);
       mb.dispose();
       store.close();
     },
