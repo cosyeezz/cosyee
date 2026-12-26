@@ -54,7 +54,7 @@ export function AccountTools({ client, kind, family, account, close, reload }: P
       setMap({ tag: group, value: result.models ?? {}, members: result.members, options: result.options });
     } else {
       const result = await client.modelMap(kind, id);
-      const own = row?.family === 'claude' && !row.modelMap?.followsGroup && !row.api?.followsGroup
+      const own = row && ('api' in row || 'kiro' in row) && !row.modelMap?.followsGroup && !row.api?.followsGroup
         ? row.api?.models ?? row.kiro?.models : undefined;
       setMap({ value: own ?? {}, options: result.models });
     }
@@ -75,9 +75,9 @@ export function AccountTools({ client, kind, family, account, close, reload }: P
       return { range: body.range ?? 'auto', models: body.models ?? [] };
     }
     const data = await client.runAction(kind, id, 'models-view', { preview: body.action === 'preview' }) as {
-      range?: 'auto' | 'specified'; mode?: 'auto' | 'list'; models: string[];
+      range: 'auto' | 'specified'; models: string[];
     };
-    return { range: data.range ?? (data.mode === 'list' ? 'specified' : 'auto'), models: data.models };
+    return { range: data.range, models: data.models };
   }} />;
   return <Dialog title={title} dismiss="form" onClose={close}>
     <fieldset className="cz-mg-tools" disabled={busy || !!review}>

@@ -422,7 +422,7 @@ export function AccountsPage({
             shown: meta?.row?.showInQuota ?? account.shown,
             onToggleQuota: shown => onShown(account, shown),
             sub: meta?.note,
-            tag: meta?.row?.family === 'claude' ? meta.row.apiTag ?? undefined : undefined,
+            tag: meta?.row && 'apiTag' in meta.row ? meta.row.apiTag ?? undefined : undefined,
             detail: detailNode,
             menu,
             problem,

@@ -78,7 +78,7 @@ export interface ManageClient {
   changeGroup(change: Exclude<AccountDisplayGroupRequest, { op: 'set' }>): Promise<void>;
   models(kind: AccountKind, id: string, refresh: boolean): Promise<CliModel[]>;
   modelMap(kind: AccountKind, id: string): Promise<ModelMapOptions>;
-  groupModelMap(tag: string): Promise<{ models: ApiModelMap | null; members: number; options: string[] }>;
+  groupModelMap(tag: string): Promise<{ tag: string; models: ApiModelMap | null; members: number; options: string[] }>;
   saveGroupModelMap(tag: string, models: ApiModelMap | null): Promise<void>;
   previewApiModels(input: { id?: string; baseUrl?: string; apiKey?: string; authType?: ApiAuthType; place?: AccountPlace }): Promise<ApiModelListing>;
 
@@ -92,7 +92,7 @@ export interface ManageClient {
   retryLogin(flowId: string): Promise<LoginFlowView>;
   updateLoginRoute(flowId: string, route: Route): Promise<LoginFlowView>;
   resolveDuplicate(flowId: string, decision: 'use-new' | 'discard'): Promise<LoginFlowView>;
-  cancelLogin(flowId: string): Promise<LoginFlowView | null>;
+  cancelLogin(flowId: string): Promise<LoginFlowView | Pick<LoginFlowView, 'status'>>;
   subscribeLoginEvents(listener: (event: LoginFlowEvent) => void): () => void;
 
   /** 换位置与账号维护 */

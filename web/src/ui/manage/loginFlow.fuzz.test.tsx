@@ -178,14 +178,14 @@ describe('useLoginFlow 随机交错不变量（1200 种子）', () => {
           } else {
             failedCancelIds.add(flowId);
           }
-          return new Promise<LoginFlowView | null>((resolve, reject) => {
+          return new Promise<Pick<LoginFlowView, 'status'>>((resolve, reject) => {
             queue.push({
               kind: 'cancel',
               flowId,
               finish: () => {
                 inFlightCancel.set(flowId, Math.max(0, (inFlightCancel.get(flowId) ?? 1) - 1));
                 if (willFail) reject(new Error(`cancel-${flowId}-failed`));
-                else resolve(null);
+                else resolve({ status: 'failed' });
               },
             });
           });

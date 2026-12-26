@@ -62,6 +62,12 @@ it.each(requests)('%s 请求及结构化错误', async (path, call, body, identi
   expect(new Headers(fetcher.mock.calls[1]![1]?.headers).get('x-cosyee-ui-client')).toBe(id);
   expect(JSON.stringify(localStorage)).not.toContain('demo-private');
 });
+it('登录不存在返回 null，非发起者取消只返回状态', async () => {
+  const c = createManageClient();
+  fetcher.mockResolvedValueOnce(reply({}, 404)).mockResolvedValueOnce(reply({ status: 'failed' }));
+  await expect(c.getLogin('l')).resolves.toBeNull();
+  await expect(c.cancelLogin('l')).resolves.toStrictEqual({ status: 'failed' });
+});
 it('登录接回、其他界面拒绝及广播', async () => {
   const c = createManageClient();
   fetcher.mockResolvedValueOnce(reply({ code: 'login-in-progress', flowId: 'l' }, 409))

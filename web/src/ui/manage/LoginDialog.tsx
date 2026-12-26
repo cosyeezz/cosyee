@@ -7,6 +7,7 @@ import type {
   AccountLoginFieldSpec,
   AccountLoginMethodSpec,
   AccountLoginPrompt,
+  ApiAuthType,
   LoginFlowView,
   Route,
   StartLoginInput,
@@ -29,6 +30,8 @@ import {
 import type { ManageEnvironment, RenderLoginView } from './types';
 
 const COPIED_MS = 1500;
+// 分段控件把空字符串视为取消选中，不会触发切回原设置的回调。
+const KEEP_AUTH = 'keep-original';
 
 export interface LoginDraft {
   draftId: number;
@@ -36,6 +39,7 @@ export interface LoginDraft {
   route: Route;
   accountId?: string;
   accountTitle?: string;
+  authType?: ApiAuthType;
 }
 
 function Progress({ value, label }: { value?: number; label: string }) {
@@ -288,6 +292,10 @@ function DynamicField({
   );
 }
 
+function supportsApiPreview(fields: readonly AccountLoginFieldSpec[]) {
+  return fields.some(f => f.name === 'authType') && fields.some(f => f.name === 'apiKey');
+}
+
 /** 将动态表单值拼装为 StartLoginInput（只提交可见字段，敏感字段由调用方在提交后立刻清空） */
 function buildStartInput(
   draft: LoginDraft,
@@ -304,7 +312,11 @@ function buildStartInput(
   const extra: Record<string, unknown> = {};
   for (const field of visibleFields) {
     const raw = (values[field.name] ?? '').trim();
-    if (!raw) continue;
+    if (!raw) {
+      if (field.name === 'baseUrl' && values.baseUrl !== undefined && draft.accountId && supportsApiPreview(visibleFields)) input.baseUrl = '';
+      continue;
+    }
+    if (field.name === 'authType' && (raw === KEEP_AUTH || raw === draft.authType)) continue;
     if (field.name === 'label') input.label = raw;
     else if (field.name === 'apiKey') input.apiKey = raw;
     else if (field.name === 'baseUrl') input.baseUrl = raw;
@@ -356,11 +368,23 @@ function DraftLoginDialog({
   const local = imports.find(item => item.method === currentMethod?.id);
   const disabledReason = currentMethod?.disabledReason?.[draft.accountId ? 'relogin' : 'add']
     ?? (local && (!local.available || (local.added && !draft.accountId)) ? local.reason || (local.added ? '已经导入此账号' : '本机没有可导入的账号') : undefined);
-  const visibleFields = useMemo(
+  const fields = useMemo(
     () => (currentMethod?.fields ?? []).filter((f) => !(draft.accountId && f.name === 'label')
       && (!f.places || f.places.includes(draft.route.place))),
     [currentMethod, draft.accountId, draft.route.place],
   );
+  // 只有声明接口认证方式的表单支持复用原密钥，其他密钥登录仍按原声明校验。
+  const canPreview = supportsApiPreview(fields);
+  const editingApi = !!draft.accountId && canPreview;
+  const visibleFields = useMemo(() => !editingApi ? fields : fields.map(f => {
+    if (f.name === 'apiKey') return { ...f, required: false, placeholder: '留空则沿用原密钥' };
+    if (f.name === 'baseUrl') return { ...f, placeholder: '沿用原地址' };
+    if (f.name === 'authType') return draft.authType ? { ...f, defaultValue: draft.authType } : {
+      ...f, defaultValue: KEEP_AUTH, options: [{ value: KEEP_AUTH, label: '沿用原设置' }, ...(f.options ?? [])],
+    };
+    return f;
+  }), [editingApi, fields, draft.authType]);
+  const needsNewKey = editingApi && values.baseUrl !== undefined && !values.apiKey?.trim();
 
   // 切换方式时补全 select 默认值
   useEffect(() => {
@@ -395,11 +419,12 @@ function DraftLoginDialog({
 
   const dirty = visibleFields.some((spec) => {
     const v = values[spec.name] ?? '';
+    if (editingApi && spec.name === 'baseUrl') return values.baseUrl !== undefined;
     if ((spec.defaultValue ?? spec.options?.[0]?.value) === v) return false;
     return v.trim() !== '';
   });
 
-  const canSubmit = !busy
+  const canSubmit = !busy && !needsNewKey
     && !!currentMethod && !disabledReason
     && visibleFields.every((f) => !f.required || (values[f.name] ?? '').trim() !== '');
 
@@ -429,12 +454,23 @@ function DraftLoginDialog({
   const renderField = (spec: AccountLoginFieldSpec, idx: number) => (
     <div key={`${currentMethod?.id}-${spec.name}`}>
       <DynamicField
-        spec={spec}
+        spec={editingApi && spec.name === 'baseUrl' && values.baseUrl === '' ? { ...spec, placeholder: '官方地址' } : spec}
         value={values[spec.name] ?? ''}
         busy={busy}
         autoFocus={!spec.advanced && idx === 0}
         onChange={(next) => setValues((prev) => ({ ...prev, [spec.name]: next }))}
       />
+      {editingApi && spec.name === 'baseUrl' && (
+        <>
+          {values.baseUrl !== '' && <Button type="button" disabled={busy} onClick={() => setValues(prev => ({ ...prev, baseUrl: '' }))}>改用官方地址</Button>}
+          {values.baseUrl !== undefined && <Button type="button" disabled={busy} onClick={() => setValues(prev => {
+            const next = { ...prev };
+            delete next.baseUrl;
+            return next;
+          })}>沿用原地址</Button>}
+          {needsNewKey && <DialogError>更改接口地址后，请重新填写密钥</DialogError>}
+        </>
+      )}
       {spec.hint && <small>{spec.hint}</small>}
     </div>
   );
@@ -461,7 +497,7 @@ function DraftLoginDialog({
             loading={busy}
             disabled={!canSubmit}
           >
-            {currentMethod?.needsApiKey ? '验证并添加' : '开始登录'}
+            {currentMethod?.needsApiKey ? (draft.accountId ? '验证并保存' : '验证并添加') : '开始登录'}
           </Button>
         </>
       )}
@@ -500,12 +536,19 @@ function DraftLoginDialog({
           )}
           {currentMethod.description && <p>{currentMethod.description}</p>}
           {disabledReason && <DialogError>{disabledReason}</DialogError>}
-          {client && visibleFields.some(f => f.name === 'authType') && visibleFields.some(f => f.name === 'apiKey') && (
-            <Button type="button" disabled={busy || fetching || !values.apiKey} onClick={async () => {
+          {client && canPreview && (
+            <Button type="button" disabled={busy || fetching || needsNewKey || (!editingApi && !values.apiKey?.trim())} onClick={async () => {
               setFetching(true);
               try {
-                const result = await client.previewApiModels({ apiKey: values.apiKey, baseUrl: values.baseUrl,
-                  authType: values.authType === 'authToken' ? 'authToken' : 'apiKey', place: draft.route.place });
+                const { accountId, apiKey, baseUrl, extra } = buildStartInput(draft, currentMethod, visibleFields, values);
+                const authType = extra?.authType;
+                const result = await client.previewApiModels({
+                  place: draft.route.place,
+                  ...(accountId && { id: accountId }),
+                  ...(apiKey && { apiKey }),
+                  ...(baseUrl !== undefined && { baseUrl }),
+                  ...((authType === 'apiKey' || authType === 'authToken') && { authType }),
+                });
                 setPreview(result.models.slice(0, 100).join('、') || '未找到模型');
               } catch { setPreview('无法获取模型列表，请检查接口和密钥'); }
               finally { setFetching(false); }
@@ -801,7 +844,7 @@ export function LoginDialog(props: LoginDialogProps) {
           <LoginLead>{w?.progress ?? '请按下方提示完成登录'}</LoginLead>
           {customView && <div className="cz-mg-login__view">{customView}</div>}
           {w?.userCode && <DeviceCodeBlock code={w.userCode} />}
-          {w?.url && /^https?:\/\//i.test(w.url) && <MemoryLoginLink url={w.url} profile={w.openIn?.profile} />}
+          {w?.url && /^https?:\/\//i.test(w.url) && <MemoryLoginLink url={w.url} profile={w.openIn === null ? undefined : w.openIn.profile} />}
           {w?.prompt && (
             <PromptBlock
               prompt={w.prompt}

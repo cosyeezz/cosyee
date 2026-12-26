@@ -1,5 +1,5 @@
 import {
-  familyOfKind, isAccountDeltaChain, type AccountKind, type AccountRow, type LoginFlowEvent,
+  familyOfKind, isAccountDeltaChain, type AccountKind, type AccountRow, type LoginFlowEvent, type LoginFlowView,
   type ManageReceipt, type TopologyChange, type TopologyView,
 } from '@cosyee/shared';
 import { accountStore, refreshAccount } from './accounts';
@@ -143,7 +143,13 @@ export function createManageClient(): ManageClient {
     localImports: kind => request(`imports?kind=${kind}`),
     startLogin: input => request('logins', input),
     listLogins: () => request('logins'),
-    getLogin: id => request(login(id)),
+    getLogin: async id => {
+      try { return await request<LoginFlowView>(login(id)); }
+      catch (error) {
+        if (error instanceof ManageError && error.status === 404) return null;
+        throw error;
+      }
+    },
     submitLoginCode: (id, code) => request(`${login(id)}/code`, { code }),
     submitLoginAnswer: (id, promptId, value) => request(`${login(id)}/answer`, { promptId, value }),
     confirmInstallVm: id => request(`${login(id)}/install`, {}),

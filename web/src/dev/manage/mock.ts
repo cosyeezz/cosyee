@@ -1022,7 +1022,7 @@ export function createMockManageClient(
     async changeGroup() {},
     async models() { return []; },
     async modelMap() { return { source: { label: '示例', autoUpdates: false }, models: [] }; },
-    async groupModelMap() { return { models: null, members: 0, options: [] }; },
+    async groupModelMap(tag) { return { tag, models: null, members: 0, options: [] }; },
     async saveGroupModelMap() {},
     async previewApiModels() { return { url: '', models: ['demo-model'] }; },
     async vmPolicy() { return { resident: false, idleMinutes: 10, activeUses: 0 }; },
@@ -1185,9 +1185,7 @@ export function createMockManageClient(
 
     async getLogin(flowId: string): Promise<LoginFlowView | null> {
       const f = flows.get(flowId);
-      return f ? { ...f, route: { ...f.route }, waiting: f.waiting && {
-        ...f.waiting, input: f.waiting.input ?? (f.waiting.authCode === 'none' ? 'none' : 'code'),
-      } } : null;
+      return f ? { ...f, route: { ...f.route }, waiting: f.waiting && { ...f.waiting } } : null;
     },
 
     async submitLoginCode(flowId: string, code: string): Promise<LoginFlowView> {
@@ -1330,9 +1328,9 @@ export function createMockManageClient(
       })!;
     },
 
-    async cancelLogin(flowId: string): Promise<LoginFlowView | null> {
+    async cancelLogin(flowId: string): Promise<LoginFlowView> {
       const cur = flows.get(flowId);
-      if (!cur) return null;
+      if (!cur) throw new Error('登录流程已结束');
       const cancelled: LoginFlowView = {
         ...cur,
         status: 'failed',

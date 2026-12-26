@@ -6,6 +6,7 @@ import {
   ACCOUNT_KIND_CONTINUITY,
   ACCOUNT_KINDS,
   type AccountKind,
+  type AccountRow,
   type LoginFlowView,
   type ManagedAccountView,
   type StartLoginInput,
@@ -716,16 +717,88 @@ const mountWithClient = async (
   );
 };
 
+describe('接口账号编辑', () => {
+  const unchanged = { kind: 'api', accountId: 'acc-api-1', method: 'apiKey', route: { place: 'host' } };
+  async function editApi(knownAuth = false) {
+    const base = createMockManageClient('default');
+    if (knownAuth) base.getAccountDisplayMeta = () => ({ row: { api: { authType: 'authToken' } } as AccountRow });
+    const startLogin = vi.fn(base.startLogin);
+    const previewApiModels = vi.fn(base.previewApiModels);
+    await mountWithClient({ ...base, startLogin, previewApiModels }, { initialKind: 'api' });
+    const more = document.querySelector<HTMLButtonElement>('[data-row="acc-api-1"] [aria-haspopup="menu"]')!;
+    await act(async () => { more.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true })); });
+    await flush(5);
+    await pickMenuItem('重新登录');
+    const field = (type: string) => document.querySelector<HTMLInputElement>(`.cz-mg-login input[type="${type}"]`)!;
+    return { startLogin, previewApiModels, address: field('url'), secret: field('password') };
+  }
+  it('沿用原设置时预览带编号，提交省略密钥、地址和认证方式', async () => {
+    const { startLogin, previewApiModels, secret } = await editApi();
+    expect(secret.placeholder).toBe('留空则沿用原密钥');
+    expect(bodyText()).toContain('沿用原设置');
+    await clickButton('Bearer（多数兼容服务）');
+    await clickButton('沿用原设置');
+    await clickButton('改用官方地址');
+    await clickButton('沿用原地址');
+    await clickButton('预览模型');
+    expect(previewApiModels.mock.calls).toStrictEqual([[{ id: unchanged.accountId, place: 'host' }]]);
+    await clickButton('验证并保存');
+    expect(startLogin.mock.calls).toStrictEqual([[unchanged]]);
+  });
+  it('已有认证方式按快照选中，只改密钥时不提交认证方式', async () => {
+    const { startLogin, secret } = await editApi(true);
+    expect(findButton('Bearer（多数兼容服务）').getAttribute('aria-checked')).toBe('true');
+    await setInputValue(secret, 'demo');
+    await clickButton('验证并保存');
+    expect(startLogin.mock.calls).toStrictEqual([[{ ...unchanged, apiKey: 'demo' }]]);
+  });
+  it('新建仍要求密钥并提交声明的默认认证方式', async () => {
+    const base = createMockManageClient('default');
+    const startLogin = vi.fn(base.startLogin);
+    await mountWithClient({ ...base, startLogin }, { initialKind: 'api' });
+    await openMenu('新增账号');
+    await pickMenuItem('本机');
+    expect(findButton('验证并添加').disabled).toBe(true);
+    await setInputValue(document.querySelector<HTMLInputElement>('.cz-mg-login input[type="password"]')!, 'demo');
+    await clickButton('验证并添加');
+    expect(startLogin.mock.calls).toStrictEqual([[{ kind: 'api', route: { place: 'host' }, method: 'apiKey', apiKey: 'demo', extra: { authType: 'apiKey' } }]]);
+  });
+  it('换地址未填密钥时提示并阻止预览和提交，清空后传空字符串', async () => {
+    const { startLogin, previewApiModels, address, secret } = await editApi();
+    await setInputValue(address, 'https://new.example.test');
+    expect(bodyText()).toContain('更改接口地址后，请重新填写密钥');
+    expect(findButton('预览模型').disabled).toBe(true);
+    expect(findButton('验证并保存').disabled).toBe(true);
+    await setInputValue(address, '');
+    await setInputValue(secret, 'demo');
+    await clickButton('预览模型');
+    expect(previewApiModels.mock.calls).toStrictEqual([[{ id: unchanged.accountId, place: 'host', baseUrl: '', apiKey: 'demo' }]]);
+    await clickButton('验证并保存');
+    expect(startLogin.mock.calls).toStrictEqual([[{ ...unchanged, baseUrl: '', apiKey: 'demo' }]]);
+  });
+  it('提交新地址、密钥和选定的认证方式', async () => {
+    const { startLogin, address, secret } = await editApi();
+    await setInputValue(address, 'https://new.example.test');
+    await setInputValue(secret, 'demo');
+    await clickButton('Bearer（多数兼容服务）');
+    await clickButton('验证并保存');
+    expect(startLogin.mock.calls).toStrictEqual([[{ ...unchanged, baseUrl: 'https://new.example.test', apiKey: 'demo', extra: { authType: 'authToken' } }]]);
+  });
+});
+
 describe('登录归属与输入契约', () => {
   it('其他界面只能查看摘要或放弃，不能拉取详情', async () => {
     const base = createMockManageClient('resume');
     const getLogin = vi.fn(base.getLogin);
-    await mountWithClient({ ...base, getLogin, listLogins: async () => (await base.listLogins()).map(f => ({ ...f, mine: false })) });
+    const cancelLogin = vi.fn(async (id: string) => ({ status: (await base.cancelLogin(id)).status }));
+    await mountWithClient({ ...base, getLogin, cancelLogin, listLogins: async () => (await base.listLogins()).map(f => ({ ...f, mine: false })) });
     expect(bodyText()).toContain('在其他界面登录');
     expect(bodyText()).not.toContain('继续登录');
     expect(getLogin).not.toHaveBeenCalled();
     await clickButton('放弃');
+    expect(cancelLogin).toHaveBeenCalledOnce();
     expect(await base.listLogins()).toEqual([]);
+    expect(bodyText()).not.toContain('在其他界面登录');
   });
   it('刷新后按 input 显示回调地址，不看 authCode；指定身份不能跳外部链接', async () => {
     const base = createMockManageClient('resume');
@@ -746,7 +819,7 @@ describe('登录归属与输入契约', () => {
 describe('返工 2：失败恢复、并发保护与字段边界', () => {
   it('1. 取消失败后撤销取消中标记、账号页提示原因、取消期间禁止继续登录，失败后可重新打开且旧请求不覆写', async () => {
     const base = createMockManageClient('resume');
-    const pendingCancel = deferred<LoginFlowView | null>();
+    const pendingCancel = deferred<LoginFlowView>();
     const staleGet = deferred<LoginFlowView | null>();
     let getCount = 0;
 
@@ -1251,7 +1324,7 @@ describe('返工 2：失败恢复、并发保护与字段边界', () => {
     await act(async () => {
       setInputValue(secretAAfter, 'sk-secret-final');
     });
-    const submitBtn = findButton('验证并添加')!;
+    const submitBtn = findButton('验证并保存')!;
     expect(submitBtn.disabled).toBe(false);
     await act(async () => {
       submitBtn.click();
@@ -1477,7 +1550,7 @@ describe('慢请求与刷新穿插', () => {
   });
 
   it('取消失败的原因不混进当时打开的新增窗口，关窗后在账号页显示', async () => {
-    const pendingCancel = deferred<LoginFlowView | null>();
+    const pendingCancel = deferred<LoginFlowView>();
     const client: ManageClient = { ...createMockManageClient('resume'), cancelLogin: () => pendingCancel.promise };
     await mountWithClient(client);
     await clickButton('放弃');
@@ -1663,7 +1736,7 @@ describe('返工 3：窗口与流程归属、脱敏、能力约束、列表失�
 
   it('r3-5. 取消流程 A 时，流程 B 的取消按钮不受影响保持可用', async () => {
     const client = await mountDialog('default');
-    const pendingCancelA = deferred<LoginFlowView | null>();
+    const pendingCancelA = deferred<Pick<LoginFlowView, 'status'>>();
     let flowA!: LoginFlowView;
     await act(async () => {
       flowA = await client.startLogin({ kind: 'claude', route: { place: 'host' } });
@@ -1689,7 +1762,7 @@ describe('返工 3：窗口与流程归属、脱敏、能力约束、列表失�
     const cancelBtnB = findButton('取消登录');
     expect(cancelBtnB.disabled).toBe(false);
 
-    await act(async () => { pendingCancelA.resolve(null); });
+    await act(async () => { pendingCancelA.resolve({ status: 'failed' }); });
     await flush(4);
   });
 

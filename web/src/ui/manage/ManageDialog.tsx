@@ -349,14 +349,16 @@ export function ManageDialog({
     }
     setLoginBusyNotice(false);
     const windowGen = loginFlow.claimWindow();
+    const row = getMeta(account)?.row;
     setDraft({
       draftId: windowGen,
+      authType: row && 'api' in row ? row.api?.authType : undefined,
       kind: account.kind,
       route,
       accountId: account.id,
       accountTitle: titleOf(account),
     });
-  }, [loginFlow, titleOf]);
+  }, [getMeta, loginFlow, titleOf]);
 
   const executeRouteChange = useCallback(async (
     account: ManagedAccountView,
