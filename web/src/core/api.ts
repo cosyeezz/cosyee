@@ -145,13 +145,13 @@ const accountFeatureRequest = (url: string) =>
   /^\/api\/(?:account(?:[/?]|$)|account-usage\?|handoff-prefs(?:[/?]|$)|delegate\/models(?:\?|$)|kiro\/login(?:\/|$)|(?:models|engines)(?:\?|$)|(?:(?:agy|codex|codebuddy|dsh|pi)-)?accounts(?:[/?]|$))/.test(url);
 
 // 编辑可省略地址，由服务端复用原值；显式空串表示官方地址，不能用快照的 origin 补全。
-type ApiEndpoint = { authType: ApiAuthType; apiKey?: string } & (
+type ApiEndpoint = { place?: 'host' | 'vm'; authType: ApiAuthType; apiKey?: string } & (
   | { id: string | undefined; baseUrl?: string }
   | { id?: string; baseUrl: string }
 );
 
 // 只给旧管理写路由加参数；新协议、登录进度 GET、模型发现和会话运行接口保持原样。
-const legacyAccountWrite = /^\/api\/(?:accounts\/(?!api\/models$|refresh$|display-group$|purge$).+|(?:agy|codex|codebuddy|dsh)-accounts\/.+|pi-accounts\/(?!models$).+|kiro\/login(?:\/[^/]+\/cancel)?|account-disabled|quota-panel-account|account-max-runs|delegate-default-account)$/;
+const legacyAccountWrite = /^\/api\/(?:accounts\/(?!api\/models$|refresh$|display-group$|purge$).+|(?:agy|codex|codebuddy|dsh)-accounts\/.+|pi-accounts\/(?!models$).+|kiro\/login(?:\/[^/]+\/cancel)?|account-place|account-disabled|quota-panel-account|account-max-runs|delegate-default-account)$/;
 
 async function req<T>(
   method: 'GET' | 'POST' | 'PUT' | 'PATCH' | 'DELETE',
@@ -711,7 +711,7 @@ export const api = {
   /** 仅用户主动继续登录时读取，不缓存授权详情。 */
   currentAccountLogin: (family: AccountFamily) =>
     req<AccountLogin | null>('GET', `/api/accounts/current-login?family=${encodeURIComponent(family)}`),
-  startAccountLogin: (o: { label?: string; accountId?: string }) => req<AccountLogin>('POST', '/api/accounts/login', o),
+  startAccountLogin: (o: { place?: 'host' | 'vm'; label?: string; accountId?: string }) => req<AccountLogin>('POST', '/api/accounts/login', o),
   accountLogin: (loginId: string) => req<AccountLogin>('GET', `/api/accounts/login/${encodeURIComponent(loginId)}`),
   submitAccountCode: (loginId: string, code: string) =>
     req<{ ok: true }>('POST', `/api/accounts/login/${encodeURIComponent(loginId)}/code`, { code }),
@@ -732,6 +732,8 @@ export const api = {
   accountUsage: (family: AccountFamily, id: string) =>
     req<AccountUsage>('GET', `/api/account-usage?family=${encodeURIComponent(family)}&id=${encodeURIComponent(id)}`),
   /** 停用 / 启用账号：停用后保持登录与刷新，但不出现在可选列表、不能切换、不参与委派 */
+  setAccountPlace: (family: AccountFamily, id: string, place: 'host' | 'vm') =>
+    req<{ ok: true }>('POST', '/api/account-place', { family, id, place }),
   setAccountDisabled: (family: AccountFamily, id: string, disabled: boolean) =>
     req<{ ok: true }>('POST', '/api/account-disabled', { family, id, disabled }),
   /** 设置账号是否在额度面板显示 */
@@ -751,15 +753,15 @@ export const api = {
     req<ApiModelListing>('POST', '/api/accounts/api/models', o),
   /** Kiro 账号（本机 kiro.rs 代理）：引擎状态 / 检查更新 / 编译安装 / 登录 / 额度 */
   kiroStatus: () => req<KiroStatus>('GET', '/api/kiro'),
-  kiroLogin: (o: { method: KiroLoginMethod; label?: string; accountId?: string; startUrl?: string; region?: string; apiKey?: string }) =>
+  kiroLogin: (o: { place?: 'host' | 'vm'; method: KiroLoginMethod; label?: string; accountId?: string; startUrl?: string; region?: string; apiKey?: string }) =>
     reqDetailed<AccountLogin>('POST', '/api/kiro/login', o),
   /** 无参只读弹窗所需状态；已有登录仍按原 id 查询进度。 */
-  kiroLoginStatus: async <T extends [] | [loginId: string]>(...args: T) => {
-    const url = args.length === 0 ? '/api/kiro?loginOnly=1' : `/api/kiro/login/${encodeURIComponent(args[0])}`;
+  kiroLoginStatus: async <T extends [] | [loginId: string] | [options: { place: 'vm' }]>(...args: T) => {
+    const url = typeof args[0] === 'string' ? `/api/kiro/login/${encodeURIComponent(args[0])}` : `/api/kiro?loginOnly=1${args.length ? '&place=vm' : ''}`;
     const reply = accountReply;
     if (authBlocked) throw new ApiError('授权已失效，请重新授权', 403, {});
     try {
-      const result = await reqDetailed<T extends [] ? KiroLoginStatus : AccountLogin>('GET', url);
+      const result = await reqDetailed<T extends [string] ? AccountLogin : KiroLoginStatus>('GET', url);
       if (reply !== accountReply) throw new Error('账号缓存已清空');
       return result;
     } catch (e) {
@@ -788,7 +790,7 @@ export const api = {
   /** Antigravity（agy）多账号：列表、切换、登录、授权码、取消、移除、改备注名 */
   agyAccounts: (refresh = false) => req<AgyAccountList>('GET', '/api/agy-accounts' + (refresh ? '?refresh=1' : '')),
   switchAgyAccount: (id: string) => req<{ ok: true }>('POST', '/api/agy-accounts/switch', { id }),
-  startAgyLogin: (o: { label?: string; accountId?: string }) => reqDetailed<AccountLogin>('POST', '/api/agy-accounts/login', o),
+  startAgyLogin: (o: { place?: 'host' | 'vm'; label?: string; accountId?: string }) => reqDetailed<AccountLogin>('POST', '/api/agy-accounts/login', o),
   agyLogin: (loginId: string) => reqDetailed<AccountLogin>('GET', `/api/agy-accounts/login/${encodeURIComponent(loginId)}`),
   submitAgyCode: (loginId: string, code: string) =>
     req<{ ok: true }>('POST', `/api/agy-accounts/login/${encodeURIComponent(loginId)}/code`, { code }),

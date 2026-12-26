@@ -536,7 +536,7 @@ export function NetworkTopology({ active, focusMember }: {
     const id = wire ? source.dataset.nsId : source.dataset.memberKey;
     if (!id) return;
     const info = wire ? undefined : current.members.find(item => topologyMemberKey(item.member) === id);
-    const blocked = current.blocked ? '这次不能运行，不能换分组' : current.readOnly ? '本机模式下不能换分组'
+    const blocked = current.blocked ? '这次不能运行，不能换分组' : current.readOnly ? '网络配置只读，不能换分组'
       : info?.locked ? `${info.label}不能移动：${plainText(info.locked)}` : undefined;
     dragRef.current = { source, pointer: e.pointerId, kind: wire ? 'wire' : 'account', id, blocked, x: e.clientX, y: e.clientY, started: false, dirty: false };
   };
@@ -616,7 +616,7 @@ export function NetworkTopology({ active, focusMember }: {
     const unbindOnly = !!info.unbindOnly && info.namespaceId !== null;
     const unit = isBrowser(info) ? '页签' : '会话';
     const status = info.active > 0 ? '运行中' : '空闲';
-    // 本机模式不用虚拟机，锁定和“虚拟机里还不能运行”都与当前无关，不逐个写
+    // 网络配置只读，锁定和“虚拟机里还不能运行”都与当前无关，不逐个写
     const why = readOnly && !info.missing ? undefined : info.unsupported ?? locked;
     const sub = why ? plainText(why) : !direct ? '' : readOnly ? groupLabelOf(info)
       : `${isDirect(info) ? '直连' : '还没选网络'} · ${groupLabelOf(info)}`;
@@ -662,7 +662,7 @@ export function NetworkTopology({ active, focusMember }: {
     const directBad = view.namespaces.find(ns => ns.kind === 'direct' && (ns.state === 'blocked' || ns.state === 'fault'));
     const note = view.blocked ? '这次不能运行，不能联网' : native ? (readOnly ? '直接走本机网络' : directBad ? plainText(directBad.reason ?? '直连已断网')
       : waiting ? `${waiting} 个还没选网络` : '')
-      : readOnly ? '本机模式下不生效'
+      : readOnly ? '网络配置只读'
         : view.vm.state !== 'running' ? '虚拟机没有运行，暂时不能联网' : '';
     const side = native ? 'native' : 'proxy';
     const pct = (view.vm.state === 'installing' || view.vm.state === 'starting') && view.vm.progress != null
@@ -732,7 +732,7 @@ export function NetworkTopology({ active, focusMember }: {
     const { ns } = z;
     const present = new Set(z.types.map(type => type.key));
     const more = engines.filter(item => !present.has(item.key));
-    // 虚拟机没运行或本机模式时，框标题已经写明不能用，这里不再写“正常”
+    // 虚拟机没运行或配置只读时，框标题已经写明不能用，这里不再写“正常”
     const state = readOnly || view.vm.state !== 'running' ? '' : ns.nodeId ? plainText(namespaceStateText(ns)) : '没有节点';
     return [
       <section
@@ -967,7 +967,7 @@ export function NetworkTopology({ active, focusMember }: {
                 {layout.groups.map(renderGroup)}
                 {!layout.groups.length && (
                   <div className="blank nt-slot is-text nt-first" style={boxStyle(layout.ax, layout.proxyY + layout.head, layout.fw - 2 * layout.ax, 96)}>
-                    <span>{view.blocked ? plainText(view.blocked) : readOnly ? '切换到虚拟机模式后，可以在这里给账号分组、选节点。' : '还没有分组。新建一个并选好节点，放进去的账号就从这个节点联网。'}</span>
+                    <span>{view.blocked ? plainText(view.blocked) : readOnly ? '网络配置当前只读。' : '还没有分组。新建一个并选好节点，放进去的账号就从这个节点联网。'}</span>
                     {!readOnly && <Button id="create" onClick={e => openEditor({ kind: 'namespace.create' }, e.currentTarget)}><Icon name="plus" size={14} />新建分组</Button>}
                   </div>
                 )}

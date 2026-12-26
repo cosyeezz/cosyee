@@ -77,11 +77,11 @@ function events<T>() {
   };
 }
 
-/** 只改节点和订阅本身，不产生账号或浏览器与节点的对应关系，本机模式也能做。 */
+/** 只改节点和订阅本身，不产生账号或浏览器与节点的对应关系，只读降级时也能做。 */
 const nodeOps = new Set<unknown>(['node.add', 'node.rename', 'node.remove',
   'subscription.add', 'subscription.refresh', 'subscription.remove', 'legacy.import']);
 
-/** 本机模式下选了节点的账号不能用，所以按白名单放行，不让新增绑定。 */
+/** 降级时不能安全地绑定网络，所以按白名单放行，不让新增绑定。 */
 function allowedInReadOnly(path: string, body: unknown): boolean {
   if (!body || typeof body !== 'object') return false;
   if (path === TOPOLOGY_ROUTES.test) return true;
@@ -175,7 +175,7 @@ export class TopologyService {
       this.network.onState(id => this.notify(this.config.bindings.filter(b => b.namespaceId === id))),
       this.lifecycle.onStatus(() => this.changed()),
       o.vm.onState(s => {
-        // 本机模式没有业务流量走虚拟机，测速后的停机不算出口故障。
+        // 只读降级时没有业务流量走虚拟机，测速后的停机不算出口故障。
         if (o.readOnly) return this.changed();
         // VmHost.onState 本身不区分主动停机和异常退出，靠 stopping 计数判断。
         if (s.state === 'stopped') this.network.reset(this.stopping > 0 ? 'idle' : 'fault');
@@ -389,9 +389,9 @@ export class TopologyService {
           (spaces.has(n.id) || moves.some(m => m.to === n.id) || !this.config.namespaces.some(prev => prev.id === n.id)))
           .map(n => n.name + ' 没有节点，成员将无法联网'),
         ...(moves.some(m => m.from !== null && m.to === null && m.member.kind === 'account')
-          ? [this.o.readOnly ? '解除后该账号走本机网络' : '解除后该账号将无法联网，切回本机模式后走本机网络'] : []),
+          ? [this.o.readOnly ? '解除后该账号走本机网络' : '解除后虚拟机账号将无法联网'] : []),
         ...(moves.some(m => m.from !== null && m.to === null && m.member.kind === 'browser')
-          ? [this.o.readOnly ? '解除后该浏览器走本机网络' : '解除后该浏览器将无法联网，切回本机模式后走本机网络'] : []),
+          ? ['解除后该浏览器走本机网络'] : []),
       ],
     };
     const stop = affected.filter(m => effects.get(key(m)) === 'stop').sort((a, b) => key(a).localeCompare(key(b)));
@@ -519,7 +519,7 @@ export class TopologyService {
       if (this.o.blocked !== undefined) return { status: 403, body: { error: fault('UNSUPPORTED', this.o.blocked).error } };
       if (this.o.readOnly) {
         if (method !== 'POST' || !allowedInReadOnly(path, body)) {
-          return { status: 403, body: { error: fault('UNSUPPORTED', '当前是本机模式，切换到虚拟机模式后才能操作').error } };
+          return { status: 403, body: { error: fault('UNSUPPORTED', '网络配置当前只读，暂时不能操作').error } };
         }
       }
       check(method === 'POST' && body && typeof body === 'object');

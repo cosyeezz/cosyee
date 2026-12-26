@@ -198,7 +198,7 @@ function createInitialView(mode: string): TopologyView {
   }
 
   // 虚拟机模式下的状态（无 readOnly）
-  const vmModeCases: Record<string, EngineVmStatus> = {
+  const statusCases: Record<string, EngineVmStatus> = {
     'vm-running': { kind: 'wsl2', state: 'running', version: '1.0.0', diskBytes: 2.1e9, memoryBytes: 6.4e8 },
     'vm-stopped': { kind: 'wsl2', state: 'stopped', version: '1.0.0', diskBytes: 2.1e9 },
     'vm-starting': { kind: 'wsl2', state: 'starting', progress: 0.6 },
@@ -206,8 +206,8 @@ function createInitialView(mode: string): TopologyView {
     'vm-fault': { kind: 'wsl2', state: 'fault', reason: 'WSL2 启动超时，请重试' },
     'vm-missing': { kind: 'wsl2', state: 'missing' },
   };
-  if (vmModeCases[mode]) {
-    view.vm = vmModeCases[mode]!;
+  if (statusCases[mode]) {
+    view.vm = statusCases[mode]!;
   }
 
   return view;
@@ -215,6 +215,7 @@ function createInitialView(mode: string): TopologyView {
 
 let stateView: TopologyView = createInitialView(topologyCase);
 let tokenSeq = 1;
+let policy = { idleMinutes: 10, resident: false };
 let vmTimer: ReturnType<typeof setTimeout> | undefined;
 
 function memberWithLinked(view: TopologyView, member: TopologyMemberInfo): TopologyMemberInfo[] {
@@ -414,6 +415,10 @@ function applyChanges(view: TopologyView, changes: TopologyChange[]): TopologyVi
 }
 
 export function topologyFetch(url: string, init?: RequestInit): Promise<Response> | undefined {
+  if (url === '/api/vm-policy') {
+    if (init?.method === 'PUT') policy = JSON.parse(String(init.body));
+    return Promise.resolve(Response.json({ ...policy, activeUses: 0 }));
+  }
   if (!url.includes('/api/engine/topology') && !url.includes('/api/engine/vm')) return undefined;
   return handleTopologyFetch(url, init);
 }

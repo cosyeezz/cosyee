@@ -8,11 +8,11 @@ import { Button, Dialog, TextField, type DialogHandle } from '../kit';
 import { DialogError, KEEP_FORM, KEEP_LOGIN, LoginLead, NeedNetworkFooter, NeedNetworkText } from './accountDialogParts';
 import { AddKindSeg, type AddKind } from './ApiAccountDialog';
 import { Field } from './Field';
-import { useVmMode } from '../../core/features';
 import { needsNetwork } from '../network/open';
 import { LoginLinkActions, vmLoginProfile } from './LoginLinkActions';
 
 export interface AccountDialogProps {
+  place?: 'host' | 'vm';
   /** 重新登录的账号；不传 = 添加新账号 */
   relogin?: { id: string; title: string; active: boolean };
   /** 打开时已有进行中的登录（之前关掉过对话框）：接着显示它 */
@@ -36,13 +36,13 @@ const POLL_MS = 1000;
 const msg = (e: unknown) => (e instanceof Error ? e.message : String(e));
 const pending = (l: AccountLogin | null) => !!l && (l.status === 'starting' || l.status === 'waiting');
 
-export function AccountDialog({ relogin, resume, onClose, onDone, onSwitch, onChangeKind, onUseApi, targetSeg, enter }: AccountDialogProps) {
+export function AccountDialog({ place, relogin, resume, onClose, onDone, onSwitch, onChangeKind, onUseApi, targetSeg, enter }: AccountDialogProps) {
   const changeKind = onChangeKind ?? (onUseApi ? (k: AddKind) => { if (k === 'api') onUseApi(); } : undefined);
   const [label, setLabel] = useState('');
   /** 虚拟机模式先登记账号、选好网络再登录：刚登记的账号重试时不能再建一个 */
   const [addedId, setAddedId] = useState<string | null>(null);
   const reloginId = relogin?.id ?? addedId;
-  const vmMode = useVmMode();
+  const guest = place === 'vm';
   const [login, setLogin] = useState<AccountLogin | null>(resume ?? null);
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
@@ -58,7 +58,7 @@ export function AccountDialog({ relogin, resume, onClose, onDone, onSwitch, onCh
     setCode('');
     doneFired.current = false;
     try {
-      const l = await api.startAccountLogin(reloginId ? { accountId: reloginId } : { label: label.trim() });
+      const l = await api.startAccountLogin(reloginId ? { accountId: reloginId } : { label: label.trim(), place });
       if (!reloginId && l.status === 'failed' && l.accountId) {
         setAddedId(l.accountId);
         onDone(l.accountId);
@@ -135,7 +135,7 @@ export function AccountDialog({ relogin, resume, onClose, onDone, onSwitch, onCh
         <div className={`cz-adlg__pane${enter === false ? ' cz-adlg__swap' : ''}`}>
           {changeKind && <AddKindSeg kind="login" onChange={changeKind} />}
           <p className="cz-adlg__text">
-            {vmMode ? '添加后先给账号选择网络，再打开浏览器登录' : '会打开浏览器完成登录'}；skill、MCP、设置、CLAUDE.md 和会话历史所有账号通用。
+            {guest ? '添加后先给账号选择网络，再打开浏览器登录' : '会打开浏览器完成登录'}；skill、MCP、设置、CLAUDE.md 和会话历史所有账号通用。
           </p>
           <div className="cz-adlg__fields">
             <Field label="备注名（可选）">
@@ -158,7 +158,7 @@ export function AccountDialog({ relogin, resume, onClose, onDone, onSwitch, onCh
       <>
         <Button disabled={busy} onClick={close}>取消</Button>
         <Button variant="primary" disabled={busy} onClick={() => void start()}>
-          {busy ? '正在启动…' : reloginId ? '重试' : vmMode ? '添加账号' : '打开浏览器登录'}
+          {busy ? '正在启动…' : reloginId ? '重试' : guest ? '添加账号' : '打开浏览器登录'}
         </Button>
       </>
     );

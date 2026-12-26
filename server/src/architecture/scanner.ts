@@ -850,7 +850,7 @@ export function scanR5InSourceFile(
         if (viaObj) return [viaObj];
       }
 
-      // 嵌套访问（例如 s.features.placement）：向上追溯接收者；
+      // 嵌套访问（例如 s.features.observability）：向上追溯接收者；
       // FeatureSettings.placement 的子属性仅显式追踪 PlacementState.saved / active，不把 problem 算作位置写入
       return resolveTrackedFields(expr.expression, inWriteContext).filter(
         f => f.path !== 'FeatureSettings.placement',

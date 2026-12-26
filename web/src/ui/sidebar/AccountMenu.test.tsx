@@ -13,8 +13,6 @@ import { fixtureDelta, menuFetch } from './accountMenuFixture';
 import { formatAbsoluteTime } from './formatTime';
 
 /** 虚拟机模式：账号页只用它决定显示什么，单独模拟，不混进请求核对 */
-const vmMode = vi.hoisted(() => ({ on: false }));
-vi.mock('../../core/features', () => ({ useVmMode: () => vmMode.on }));
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -846,8 +844,7 @@ describe('管理账号面板', () => {
   });
 
   it('虚拟机模式：Kiro 账号不提 kiro.rs、不显示额度和模型映射；Agy 只测连通性，不做重置探测', async () => {
-    vmMode.on = true;
-    try {
+    {
       const vm = { method: 'builderId', proxy: 'stopped', error: null, credential: 'unknown', vm: true } as const;
       routes = {
         'GET /api/accounts': () => ({
@@ -860,7 +857,7 @@ describe('管理账号面板', () => {
         }),
         'GET /api/agy-accounts': () => ({
           body: { installed: true, login: null,
-            list: [{ id: 'g1', label: 'AgyUser', email: 'agy@example.com', plan: 'Pro', loggedIn: true, active: true, running: 0, quota: null }] },
+            list: [{ id: 'g1', place: 'vm', label: 'AgyUser', email: 'agy@example.com', plan: 'Pro', loggedIn: true, active: true, running: 0, quota: null }] },
         }),
       };
       await openManager();
@@ -879,7 +876,7 @@ describe('管理账号面板', () => {
       await rowAct(cardOf('Antigravity', 'AgyUser')!, '测试连通性');
       expect(calls.map((c) => c.url).filter((u) => u.includes('probe'))).toEqual([]);
       expect(calls.map((c) => c.url).some((u) => u.includes('/api/agy-accounts/test'))).toBe(true);
-    } finally { vmMode.on = false; }
+    }
   });
 
   it('从停止提示跳来：直接打开管理面板，定位到账号所在分组和那一行；手动再开时不再定位', async () => {
@@ -1010,7 +1007,7 @@ describe('管理账号面板', () => {
     click(dlgBtn('添加账号'));
     await flush();
     expect(calls.find((c) => c.url === '/api/accounts/api')?.body).toEqual({
-      label: '', baseUrl: 'https://gw.example.com/', apiKey: 'sk-test-123456789', authType: 'authToken', models: null, tag: '',
+      place: 'host', label: '', baseUrl: 'https://gw.example.com/', apiKey: 'sk-test-123456789', authType: 'authToken', models: null, tag: '',
     });
     expect(dlg()!.textContent).toContain('已添加');
     expect(dlgBtn('切换到该账号')).toBeUndefined();
@@ -1716,7 +1713,7 @@ describe('Antigravity 多账号', () => {
       type(dlgInput(), '副号');
       click(dlgBtn('获取登录链接'));
       await flush();
-      expect(calls.find((c) => c.url === '/api/agy-accounts/login')?.body).toEqual({ label: '副号' });
+      expect(calls.find((c) => c.url === '/api/agy-accounts/login')?.body).toEqual({ label: '副号', place: 'host' });
       expect(dlg()!.querySelector('a')?.getAttribute('href')).toBe('https://accounts.google.com/mock?s=1');
 
       // 第一次提交授权码 → failed
@@ -1731,7 +1728,7 @@ describe('Antigravity 多账号', () => {
       // 「重新获取登录链接」保留之前填的备注名
       click(dlgBtn('重新获取登录链接'));
       await flush();
-      expect(calls.filter((c) => c.url === '/api/agy-accounts/login').map((c) => c.body)).toEqual([{ label: '副号' }, { label: '副号' }]);
+      expect(calls.filter((c) => c.url === '/api/agy-accounts/login').map((c) => c.body)).toEqual([{ label: '副号', place: 'host' }, { label: '副号', place: 'host' }]);
 
       // 第二次提交 → done → 用于新的委派任务
       type(dlgInput(), 'good-code');

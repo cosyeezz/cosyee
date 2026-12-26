@@ -1285,7 +1285,7 @@ describe('TopologyService', () => {
       // 虚拟机模式下没有绑定的成员会被阻断，不会走本机网络
       expect(impact.warnings).toEqual(readOnly
         ? ['解除后该账号走本机网络', '解除后该浏览器走本机网络']
-        : ['解除后该账号将无法联网，切回本机模式后走本机网络', '解除后该浏览器将无法联网，切回本机模式后走本机网络']);
+        : ['解除后虚拟机账号将无法联网', '解除后该浏览器走本机网络']);
       const app = await service.handle('POST', TOPOLOGY_ROUTES.apply, { version: 1, changes: unbind, token: impact.token });
       expect(app.status).toBe(200);
       expect((await new TopologyStore(home).read()).bindings).toEqual([]);

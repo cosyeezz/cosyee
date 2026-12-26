@@ -53,6 +53,7 @@ export interface AccountMenuProps {
 }
 
 interface DialogState {
+  place?: 'host' | 'vm';
   kind: AddDialogKind;
   relogin?: { id: string; title: string; active: boolean; provider?: string; authType?: PiLoginMethod };
   resume: AccountLogin | null;
@@ -266,8 +267,8 @@ export function AccountMenu({ account, remote = false, initialOpen = false, auth
       if (profile && !dialogRef.current) setMenuState('open');
     }
   }, [openDialog]);
-  const add = useCallback((kind: AddDialogKind, opts?: { enter?: boolean; authProfile?: string }) => {
-    void beginLogin({ kind, enter: opts?.enter }, opts?.authProfile);
+  const add = useCallback((kind: AddDialogKind, opts?: { enter?: boolean; authProfile?: string; place?: 'host' | 'vm' }) => {
+    void beginLogin({ kind, enter: opts?.enter, place: opts?.place }, opts?.authProfile);
   }, [beginLogin]);
 
   const startAuthFromVault = useCallback((profile: string, kind?: AccountAuthKind) => {
@@ -300,9 +301,9 @@ export function AccountMenu({ account, remote = false, initialOpen = false, auth
   const targetOf = (kind: AddDialogKind): AddTarget =>
     kind === 'login' || kind === 'api' || kind === 'kiro' ? 'claude' : kind;
   const switchTarget = (target: AddTarget) =>
-    add(target === 'claude' ? 'login' : target, { enter: false, authProfile: authProfileRef.current });
+    add(target === 'claude' ? 'login' : target, { place: dialog?.place, enter: false, authProfile: authProfileRef.current });
   const switchClaudeKind = (kind: AddKind) =>
-    add(kind, { enter: false, authProfile: authProfileRef.current });
+    add(kind, { place: dialog?.place, enter: false, authProfile: authProfileRef.current });
 
   const editApi = useCallback((a: AccountEntry) => {
     if (!a.api) return;
@@ -355,7 +356,7 @@ export function AccountMenu({ account, remote = false, initialOpen = false, auth
       (a: T) => void beginLogin({ kind, relogin: { id: a.id, title: title(a), active: a.active } });
     return {
       onToggleQuota: (family: AccountFamily, id: string, shown: boolean) => void perform(() => api.setShownInQuota(family, id, shown)),
-      onAdd: add,
+      onAdd: (kind: AddDialogKind, place?: 'host' | 'vm') => add(kind, { place }),
       onRelogin: (a: AccountEntry) => relogin(a.kiro ? 'kiro' : 'login', entryTitle)(a),
       onEditApi: editApi,
       onEditGroupModelMap: (tag: string, models: ApiModelMap | undefined) => {
@@ -668,14 +669,16 @@ export function AccountMenu({ account, remote = false, initialOpen = false, auth
           />
         ) : undefined;
         const onChangeKind = canSwitch ? switchClaudeKind : undefined;
-        const common = { relogin: dialog.relogin, resume: dialog.resume, targetSeg, enter: dialog.enter, onClose: closeDialog, onDone: onDialogDone };
+        const existing = dialog.relogin ?? dialog.editApi;
+        const place = existing ? display.sources.get(`${authProfileFamily(dialog.kind)}:${existing.id}`)?.place ?? undefined : dialog.place;
+        const common = { place, relogin: dialog.relogin, resume: dialog.resume, targetSeg, enter: dialog.enter, onClose: closeDialog, onDone: onDialogDone };
         const content = (() => {
           switch (dialog.kind) {
           case 'login': return <AccountDialog {...common} onChangeKind={onChangeKind} />;
           case 'api': return (
             <ApiAccountDialog
               tagOptions={[...new Set(['wb', 'kiro', ...(lists?.claude.list ?? []).map((x) => x.apiTag).filter((t): t is string => !!t)])]}
-              edit={dialog.editApi}
+              place={place} edit={dialog.editApi}
               targetSeg={targetSeg}
               onChangeKind={onChangeKind}
               enter={dialog.enter}

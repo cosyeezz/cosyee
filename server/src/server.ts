@@ -353,13 +353,12 @@ export async function startServer(opts: StartOptions = {}): Promise<RunningServe
       try { return store.accountDb; } catch { return null; }
     });
     if (!opts.enginePlacement) {
-      opened = await openPlacementOrBlocked(home, settings.placement.active, {
+      opened = await openPlacementOrBlocked(home, 'direct', {
         accounts, browsers, push: msg => sources.push?.(msg), places,
       });
       topology = opened.placement.topology;
       if (opened.problem) {
-        settings.placement.problem = opened.problem;
-        console.warn(`[engine-v2] 这次不能运行，界面照常打开：${opened.problem}`);
+        console.warn(`[engine-v2] 虚拟机账号不可用：${opened.problem}`);
       }
     } else {
       // 测试注入了自己的执行环境，这里只供查看。
@@ -386,7 +385,7 @@ export async function startServer(opts: StartOptions = {}): Promise<RunningServe
     backfillAccountPlaces({
       db: store.accountDb,
       bindings: topology?.bindings,
-      oldPlacement: store.state.features?.placement,
+      oldPlacement: store.previousPlacement,
     });
     return await assembleServer(opts, bindHost, store, settings, cleanup => { rollback = cleanup; }, topology, sources, opened);
   } catch (error) {
@@ -2696,6 +2695,7 @@ async function assembleServer(
   // 不在共享 HttpDeps 上切换状态。请求头只用于选择入口；两个入口仍各自校验实际身份的绑定。
   const browserRequest = new AsyncLocalStorage<boolean>();
   const handler = createHandler({
+    vmPolicy: opened?.problem ? undefined : owned?.vmLifecycle,
     features: featureApi(store, settings),
     engineApi: {
       get registry() { return dual.local.registry; },

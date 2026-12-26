@@ -153,6 +153,7 @@ function kiroLoginCall<T>(operation: () => T, fixedError?: string): T {
 }
 
 export interface HttpDeps {
+  vmPolicy?: Pick<import('./vm/lifecycle.js').VmLifecycle, 'policy' | 'setPolicy' | 'activeUses'>;
   features?: ReturnType<typeof import('./features.js').featureApi>;
   engineApi?: Parameters<typeof import('./engine/consumers/routes.js').engineRoute>[0];
   observability?: ObservabilityHost;
@@ -3341,6 +3342,19 @@ export function createHandler(deps: HttpDeps) {
     const q = url.searchParams;
     let m: RegExpExecArray | null;
 
+    if (p === '/api/vm-policy') {
+      if ((req as AuthedRequest).authKind !== 'session' || req.headers['x-cosyee-agent-token'] !== undefined) throw new HttpError(403, '虚拟机策略仅限界面会话');
+      const vm = deps.vmPolicy;
+      if (!vm) throw new HttpError(503, '虚拟机策略不可用');
+      if (method === 'PUT') {
+        const { idleMinutes, resident, ...rest } = await readJson(req, 4096, true);
+        if (Object.keys(rest).length || typeof resident !== 'boolean' || typeof idleMinutes !== 'number' || !Number.isInteger(idleMinutes) || idleMinutes < 1 || idleMinutes > 1440) {
+          throw new HttpError(400, '请指定常驻策略和 1 至 1440 的整数分钟数');
+        }
+        await vm.setPolicy({ idleMinutes, resident });
+      } else if (method !== 'GET') throw new HttpError(405, '请求方法不支持');
+      return sendJson(res, 200, { ...vm.policy(), activeUses: vm.activeUses() });
+    }
     if (p === '/api/features') {
       if ((req as AuthedRequest).authKind !== 'session' || req.headers['x-cosyee-agent-token'] !== undefined) {
         throw new HttpError(403, '功能开关仅限界面会话');

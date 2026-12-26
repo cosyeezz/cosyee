@@ -12,7 +12,7 @@ paths:
 
 # 网络出口与拓扑
 
-把账号或浏览器身份绑定到一个 Namespace，它的流量就只走这个 Namespace 选定的节点。只在虚拟机执行环境里生效；本机模式下（`view.readOnly`）只能安装虚拟机、管理节点和订阅、测速、解除绑定；绑定到 Namespace、改 Namespace、给账号选节点、启停虚拟机返回 403，白名单在 `allowedInReadOnly()`。本机模式下仍绑着节点的账号只有它自己不能用，不影响服务启动和其他账号；切回本机不再要求先解绑全部账号。已删除账号或浏览器的残留绑定会在视图中标记 `missing` 与 `unbindOnly`，仅允许解除绑定、禁止绑入 Namespace；虚拟机打不开或被另一个 Cosyee 占用时，视图另带 `blocked`（原因），此时一切修改返回 403，页面写真实原因和“不能联网”，不当成本机模式；任何解除绑定预览都会在 `impact.warnings` 给出提示并强制触发用户确认：只读模式写“走本机网络”，虚拟机模式写“将无法联网，切回本机模式后走本机网络”。
+账号位置由账号表决定，虚拟机账号的网络由 Namespace 决定。普通浏览器身份绑定分组后走虚拟机，解绑走本机。`view.readOnly` 表示降级，`blocked` 给出原因，不改变本机账号。残留绑定标记 `missing` 与 `unbindOnly`。解绑预览经 `impact.warnings` 确认。
 
 ## 页面
 
@@ -30,7 +30,7 @@ paths:
 
 ## 安装虚拟机
 
-- 状态从 `vm.status()` 取，本机模式没有推送，前端在安装和启动期间每 1.5 秒查一次。
+- 虚拟机卡片通过 `/api/vm-policy` 读取占用、修改空闲分钟数和后台常驻，策略由 `VmLifecycle` 持久化。
 - 没有 WSL 组件时 `needs` 为 `wsl`，点安装会以管理员身份运行 `wsl --install --no-distribution`，确认窗口弹在运行 Cosyee 的电脑上。各版本 Windows 的退出码不一致，以装完后 `wsl --status` 是否成功为准。
 - 要重启时 `needs` 为 `restart`，时间记在虚拟机目录的 `wsl-restart`，和开机时间比较就知道有没有重启过。程序不会自动重启电脑。
 - 完整装好才写 `engine-ready`。发行版在而它不在，页面显示“安装未完成”，可以继续安装。
@@ -41,11 +41,11 @@ paths:
 - `hold(run)` 保活进程在非主动关闭时退出会触发 `inspect(signal)`：仅当明确返回非 `running` 且 `publishVersion` 未变时才结束该运行并发布 `stopped`（按异常退出处理）；`inspect()` 抛错或仍在运行时保留该运行与 `running` 状态并按指数退避（上限 30 秒）再次 `inspect()` 核实，确认仍在运行后才重建保活，避免在状态不明或已停机时盲目拉起保活进程。`publish` / `publishStatus` 隔离单个监听者异常。
 - `VmLifecycle` 区分“在运行”与“本进程已 `ensure()` 准备好”：认领到的虚拟机未 `ensure()` 前 `acquire(start: false)` 抛 `vm_not_running`、`acquire(start: true)` 先走 `ensure({ install: false })`；空闲或手动停机失败后若仍在运行且无占用会重新计时；已中止的启动不接新等待者；手动 `stop()` 会取消此前等待中的 `acquire`，之后新来的请求等关完再重启；策略读盘（`policyLoad`）与虚拟机探测（`vmProbe`）分离，`policyLoaded` 完成前不启动空闲关闭计时器（仅记录 `idleSince`），`shutdown()` 不等待 `policyLoad`；`setPolicy()` 先等初始 `policyLoad` 读完再按序串行合并写盘，写盘失败保持内存原值并抛错且不阻塞后续修改；用单一 `needsStop` 标记未覆盖的启动/运行（`vmProbe` 发现 `running` 立即置真，仅在 `vm.stop()` 成功后置假），`runStop()` 成功后活跃/故障状态收敛为 `stopped`（保留 `missing`/`unsupported`），`vm.stop()` 抛错则不改状态并原样抛出；`shutdown()` 在 `needsStop` 或活跃状态时走一次停机并调用 `vm.drain()`（`start()`/`stop()`/`shutdown()` 交错时 `beforeStop` 只执行一次），任一回调抛错仍执行 `unsubVm` 并将错误抛给调用方；`start()` 仅在按需启动因 `InstallRequired` 失败时用 `install: true` 重试。
 - `TopologyStore` 对 `engine-vm.json` 的读改写按规范路径在模块级串行化，保留已有未知字段，文件损坏回落默认值不抛错，单次失败不阻塞后续写入。
-- 本机模式装完或测完速就停掉虚拟机，由 `borrow()` 计数，最后一个用完才停。
+- 测速经 `acquire` 登记占用，最后一个释放后由生命周期按空闲策略停止。
 
 ## 出口规则
 
-- 没绑定的成员：本机模式走本机网络，虚拟机模式不能联网。绑定后没有节点、网关故障或配置读不出来时一律断网，不回落直连。
+- 本机账号走本机网络，虚拟机账号没有绑定时不能联网。绑定后没有节点、网关故障或配置读不出来时一律断网，不回落直连。
 - 主动停止虚拟机时（`TopologyService` 主动停机或 `beginIntentionalStop()`），`NamespaceNetworks.reset('idle')` 作废旧 netns、网关和浏览器租约并让出口回到 `idle`，下次 `prepare`/`ensure` 重新建立并核验，核验失败照旧阻断；`missing` 和未经过主动停机的异常 `stopped` 仍标 `fault`。
 - 每个 Namespace 是独立的 Linux netns，只有 lo 和 TUN，由专属的 mihomo v1.19.35 接管（gVisor 栈，MTU 1500，不让它自动改路由）。网关退出即断网。
 - 节点自己的域名用虚拟机的系统 DNS 解析，业务域名一律经节点解析。REALITY 节点在 `gatewayConfig()` 里补 `support-x25519mlkem768`，新版 Xray 没有它就拒绝握手。
@@ -82,7 +82,7 @@ paths:
 
 | 要改的 | 文件（`server/src/egress/`） |
 |---|---|
-| 预览、应用、接口、本机模式白名单 | `topology.ts` |
+| 预览、应用、接口、降级白名单 | `topology.ts` |
 | 虚拟机安装与状态 | `../vm/vm.ts` |
 | 虚拟机启停、占用与空闲策略（尚未接线） | `../vm/lifecycle.ts` |
 | 各种变更怎么合成新配置 | `changes.ts` |

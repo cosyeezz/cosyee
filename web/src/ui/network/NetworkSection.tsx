@@ -36,7 +36,7 @@ function statusInfo(
   if (vm.state === 'missing' && vm.needs === 'restart') return { text: '需要重启电脑', tone: 'warn' };
   if (vm.state === 'installing') return { text: `安装中${progressPct(vm.progress)}`, tone: 'warn' };
   if (vm.state === 'stopped' && !vm.version) return { text: '安装未完成', tone: 'warn' };
-  if (view.readOnly) return { text: '本机模式', tone: 'off' };
+  if (view.readOnly) return { text: '网络只读', tone: 'off' };
   if (pendingTarget === 'stop' && busy === 'vm') return { text: '正在关闭', tone: 'warn' };
   if (vm.state === 'running') return { text: '运行中', tone: 'on' };
   if (vm.state === 'starting' || (pendingTarget === 'start' && busy === 'vm')) return { text: '启动中', tone: 'warn' };
@@ -164,7 +164,7 @@ export function NetworkSection({ onOpen }: NetworkSectionProps) {
     if (view.vm.state === 'stopped' && !view.vm.version) {
       return view.vm.reason || '上次虚拟机安装未完成，可打开继续安装。';
     }
-    return '当前为本机模式，账号直接使用本机网络。';
+    return '网络配置当前只读。';
   };
 
   return (

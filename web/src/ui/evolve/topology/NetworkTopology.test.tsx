@@ -845,7 +845,7 @@ describe('拖动换分组', () => {
     await mount(true, makeView({ readOnly: true }));
     await drag(card('account:codex:a1'), 'ns-2');
     expect(ghost()).toBe('');
-    expect(toast()).toBe('本机模式下不能换分组');
+    expect(toast()).toBe('网络配置只读，不能换分组');
   });
 
   it('按 Esc 只取消拖动，外层窗口不关', async () => {
@@ -1214,7 +1214,7 @@ describe('配置页', () => {
     const { pre, applied, handler } = recorder(() => ({ warnings: ['解除后该账号走本机网络'] }));
     await mountConfig(true, view, handler);
     const text = q('.ntc-body').textContent!;
-    expect(text).toContain('当前是本机模式，账号走本机网络。切换到虚拟机模式后才能给账号选网络。');
+    expect(text).toContain('网络配置当前只读，暂时不能给账号选网络。');
     expect(qa<HTMLButtonElement>('.ntc-select').every(b => b.disabled)).toBe(true);
     expect(row('account:codex:a1').textContent).toContain('网络设置未生效');
     expect(row('account:claude:a2').textContent).toContain('走本机网络');

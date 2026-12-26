@@ -213,7 +213,7 @@ function newAccount(kind: Kind, flow: LoginFlow, id: string, at: number): Accoun
 /** GET 登录轮询完成没有写回执；只对这类后台变化模拟一次 WS 投递。 */
 export function createAccountSnapshotMock(params: URLSearchParams, now = Date.now(), push?: (message: import('@cosyee/shared').AccountDeltaMessage) => void) {
   const fixture = new URLSearchParams(params);
-  const vmMode = params.get('vm') === '1';
+  const guestLogin = params.get('vm') === '1';
   const origin = typeof location === 'undefined' ? 'http://127.0.0.1' : location.origin;
   if (!fixture.has('dup')) fixture.set('dup', '2');
   if (!fixture.has('quota')) fixture.set('quota', 'failed');
@@ -350,7 +350,7 @@ export function createAccountSnapshotMock(params: URLSearchParams, now = Date.no
       if (resume) login.prompt = codePrompt;
       else Object.assign(login, { status: 'starting', url: null, progress: '正在启动 Pi 登录…' });
     }
-    if (vmMode && (kind === 'claude' || kind === 'agy' || kind === 'kiro')) {
+    if (guestLogin && (kind === 'claude' || kind === 'agy' || kind === 'kiro')) {
       // 先登记账号，选好网络再登录；network=ready 表示已经选好
       if (!accountId && !resume) {
         const id = `${kind}-new-${++seq}`;
@@ -385,7 +385,7 @@ export function createAccountSnapshotMock(params: URLSearchParams, now = Date.no
     }
     const engine = kiroComponent(fixture.get('kiroInstall'));
     return { login: null, enabled: engine.service?.enabled === true, imports: kiroImports,
-      installed: engine.installed, job: engine.job?.state ?? null, ...(vmMode && { vm: true as const }) };
+      installed: engine.installed, job: engine.job?.state ?? null, ...(guestLogin && { vm: true as const }) };
   }
   function currentLogin(family: string | null) {
     if (!isAccountFamily(family)) throw new Error('未知服务商');
@@ -420,8 +420,7 @@ export function createAccountSnapshotMock(params: URLSearchParams, now = Date.no
         case '/api/vault/status': return null;
         case '/api/features': {
           const off = { saved: false, active: false, locked: false };
-          const at = vmMode ? 'wsl2' : 'direct';
-          return { features: { observability: off }, placement: { saved: at, active: at } };
+          return { features: { observability: off } };
         }
         case '/api/browser': return { profiles: [{ id: 'default', name: '模拟身份', running: false, display: 'closed', owner: 'ai', url: null, title: null, viewers: 0 }] };
         case '/api/components':

@@ -54,7 +54,6 @@ export type AddDialogKind = 'login' | 'api' | 'kiro' | 'agy' | 'codex' | 'codebu
 import { memo, useMemo } from 'react';
 import type { AccountDisplayGroup, AccountDisplayGroupRequest, AccountKey, AccountRow as SourceRow, AccountSnapshot, RemovedAccount } from '@cosyee/shared';
 import { changeDisplayGroup, purgeAccount } from '../../core/accounts';
-import { useVmMode } from '../../core/features';
 import { Dialog } from '../kit/Dialog';
 import { TextField } from '../kit/TextField';
 import { QuotaLines } from './AccountQuota';
@@ -98,7 +97,7 @@ interface ManagerActions {
   /** 切换确认、错误提示等（放在标题下面） */
   notice?: ReactNode;
   onClose: () => void;
-  onAdd: (kind: AddDialogKind) => void;
+  onAdd: (kind: AddDialogKind, place?: 'host' | 'vm') => void;
   onRelogin: (a: AccountEntry) => void;
   onEditApi: (a: AccountEntry) => void;
   /** 编辑账号的模型映射（账号带 modelMap 才显示按钮） */
@@ -171,10 +170,10 @@ interface ManagerActions {
   onSetDelegateDefault?: (group: DelegateAccountGroup, accountId: string | null) => void;
 }
 
-const SECTIONS: { kind: ClaudeKind | 'agy' | 'codex' | 'codebuddy' | 'dsh' | 'pi'; title: string; tip: string; add: string; dialog: AddDialogKind; empty: string }[] = [
+const SECTIONS: { kind: ClaudeKind | 'agy' | 'codex' | 'codebuddy' | 'dsh' | 'pi'; title: string; tip: string; add: string; dialog: AddDialogKind; supportsVm?: boolean; empty: string }[] = [
   { kind: 'claude', title: 'Claude 订阅', tip: 'claude.ai 订阅账号', add: '用 claude.ai 登录', dialog: 'login', empty: '还没有 Claude 订阅账号' },
   { kind: 'api', title: 'API', tip: 'API 接入账号：API Key、CodeBuddy 主账号；类型标签用于账号分组和共享模型映射', add: '添加 API 账号', dialog: 'api', empty: '还没有 API 账号' },
-  { kind: 'agy', title: 'Antigravity', tip: '委派任务用的账号：新的委派使用选中的账号，已有的委派继续用原来的账号', add: '登录 Antigravity', dialog: 'agy', empty: '还没有 Antigravity 账号' },
+  { kind: 'agy', title: 'Antigravity', tip: '委派任务用的账号：新的委派使用选中的账号，已有的委派继续用原来的账号', add: '登录 Antigravity', dialog: 'agy', supportsVm: true, empty: '还没有 Antigravity 账号' },
   { kind: 'codex', title: 'Codex', tip: '委派任务用的 OpenAI Codex 账号：新的委派使用选中的账号，已有的委派继续用原来的账号', add: '登录 Codex', dialog: 'codex', empty: '还没有 Codex 账号' },
   { kind: 'codebuddy', title: 'CodeBuddy', tip: '委派任务用的腾讯 CodeBuddy Code 账号：新的委派使用选中的账号，已有的委派继续用原来的账号', add: '添加 CodeBuddy', dialog: 'codebuddy', empty: '还没有 CodeBuddy 账号' },
   { kind: 'kiro', title: 'Kiro', tip: 'Kiro 账号：经本机 kiro.rs 代理用作主代理账号，也可用作 Kiro CLI 子代理；类型标签用于账号分组和共享模型映射', add: '登录 Kiro', dialog: 'kiro', empty: '还没有 Kiro 账号' },
@@ -183,7 +182,7 @@ const SECTIONS: { kind: ClaudeKind | 'agy' | 'codex' | 'codebuddy' | 'dsh' | 'pi
 ];
 
 /** 虚拟机模式不经 kiro.rs，只有在虚拟机里登录的账号能用 */
-const VM_KIRO_TIP = 'Kiro 账号：在虚拟机里登录，用作 Kiro CLI 主代理和子代理；以前在本机登录的账号要重新添加';
+const VM_KIRO_TIP = 'Kiro 账号：在虚拟机里登录，用作 Kiro CLI 主代理和子代理';
 
 const SOFT_REMOVE = '仅从账号列表移除，保留目录、凭据和历史记录。彻底清理需在「已移除」中单独确认。';
 const REMOVE_NOTE = {
@@ -731,7 +730,8 @@ function sectionOf({ type, accountId }: AccountsFocus, claude: readonly AccountE
 }
 
 export function AccountManager(p: AccountManagerProps) {
-  const vmMode = useVmMode();
+  const [newPlace, setNewPlace] = useState<'host' | 'vm'>('host');
+  const [placeError, setPlaceError] = useState('');
   const { data, agyData, codexData = null, quotas, kiroBalances, now, agySwitching, codexSwitching = null, codebuddyData = null, codebuddySwitching = null, dshData = null, dshSwitching = null, piData = null, piSwitching = null, covered } = p;
   const scrimRef = useRef<HTMLDivElement>(null);
   const panelRef = useRef<HTMLDivElement>(null);
@@ -1226,8 +1226,9 @@ export function AccountManager(p: AccountManagerProps) {
     const isTesting = !!(p.agyTesting?.[a.id] || p.accountTesting?.[`agy:${a.id}`]);
     const localRes = p.agyTestResults?.[a.id] ?? p.accountTestResults?.[`agy:${a.id}`];
     // 虚拟机里的账号不支持重置探测，测试连通性只发一次请求
-    const onRunProbe = vmMode ? undefined : p.onRunAgyResetProbe ? () => p.onRunAgyResetProbe?.(a) : p.onRunResetProbe ? () => p.onRunResetProbe?.('agy', a.id) : undefined;
-    const onToggleProbe = vmMode ? undefined : p.onToggleAgyResetProbe ? (next: boolean) => p.onToggleAgyResetProbe?.(a, next) : p.onToggleResetProbe ? (next: boolean) => p.onToggleResetProbe?.('agy', a.id, next) : undefined;
+    const guest = sources?.get(`agy:${a.id}`)?.place === 'vm';
+    const onRunProbe = guest ? undefined : p.onRunAgyResetProbe ? () => p.onRunAgyResetProbe?.(a) : p.onRunResetProbe ? () => p.onRunResetProbe?.('agy', a.id) : undefined;
+    const onToggleProbe = guest ? undefined : p.onToggleAgyResetProbe ? (next: boolean) => p.onToggleAgyResetProbe?.(a, next) : p.onToggleResetProbe ? (next: boolean) => p.onToggleResetProbe?.('agy', a.id, next) : undefined;
     // 测试连通性走探测：发一次请求后再每分钟检测额度窗口是否固定；没有探测回调时退回单纯测试
     const onTest = onRunProbe ?? (p.onTestAgy ? () => p.onTestAgy?.(a) : p.onTestAccount ? () => p.onTestAccount?.('agy', a.id) : undefined);
     const badges: RowBadge[] = [];
@@ -1584,7 +1585,7 @@ export function AccountManager(p: AccountManagerProps) {
       clean?: () => Promise<AccountDedupeResult>,
     ) => {
       const state = snapshot?.families[family];
-      const installed = family === 'claude' || (state?.installed ?? !!entries.length);
+      const installed = family === 'claude' || !!entries.length || !!state?.installed || !!SECTIONS.find(s => s.kind === kind)?.supportsVm;
       const rows = entries.map(entry => {
         const source = sources?.get(`${family}:${entry.id}`);
         const problem = source && loginIssue(source, now);
@@ -1693,6 +1694,13 @@ export function AccountManager(p: AccountManagerProps) {
       return <AccountRow key={key} model={model} open={!closedRows.has(key)} onToggle={toggle} removing={false} onCancelRemove={cancelRemove} />;
     }
     const id = source.id;
+    if (source.place === null) return <div className="cz-am-tool" key={key}>
+      {source.label || id} · 请先选择运行位置
+      <Button size="sm" onClick={() => {
+        setPlaceError('');
+        void api.setAccountPlace(source.family, id, 'host').catch(e => setPlaceError(e.message));
+      }}>本机</Button>
+    </div>;
     const token = `${source.family}:${id}`;
     const checking = removing?.key === key;
     const blocked = removalBlock(snapshot, source);
@@ -1710,7 +1718,9 @@ export function AccountManager(p: AccountManagerProps) {
   });
 
   const renderMain = ({ s, v }: { s: (typeof SECTIONS)[number]; v: ReturnType<typeof viewOf> }) => {
-    const tip = s.kind === 'kiro' && vmMode ? VM_KIRO_TIP : s.tip;
+    const guestKiro = s.kind === 'kiro' && v.rows.length > 0 && v.rows.every(r => r.source && 'kiro' in r.source && r.source.kiro?.vm);
+    const tip = guestKiro ? VM_KIRO_TIP : s.tip;
+    const selectable = ['login', 'api', 'kiro', 'agy'].includes(s.dialog);
     // 停用的账号看板不显示，不计入「在额度面板」
     const onBoard = v.rows.filter((r) => r.hasQuota && r.shown && !r.disabled).length;
     // API 与 Kiro 账号都有类型标签：按标签分小组，组头可编辑组模型映射
@@ -1735,16 +1745,20 @@ export function AccountManager(p: AccountManagerProps) {
           {v.installed && (
             <div className="cz-am-head-acts">
               {snapshot && <Button size="sm" variant="ghost" onClick={() => { p.onLeaveSection?.(); setTools(family); }}>展示分组</Button>}
-              <Button size="sm" onClick={() => p.onAdd(s.dialog)}>
+              {selectable && <select aria-label="新增账号运行位置" value={newPlace} onChange={e => setNewPlace(e.target.value === 'vm' ? 'vm' : 'host')}>
+                <option value="host">本机</option><option value="vm">虚拟机</option>
+              </select>}
+              {(!s.supportsVm || agyData?.installed || newPlace === 'vm') && <Button size="sm" onClick={() => p.onAdd(s.dialog, selectable ? newPlace : undefined)}>
                 <Icon name="plus" size={13} />{s.add}
-              </Button>
+              </Button>}
             </div>
           )}
         </div>
-        {s.kind !== 'kiro' && (!v.installed || (p.focus?.install && sectionOf(p.focus, list) === s.kind)) && (
-          vmMode ? !v.installed && <div className="cz-am-empty">没有安装 {CLI_OF[s.kind].label}</div> : <CliInstall {...CLI_OF[s.kind]} />
+        {placeError && <div role="alert">{placeError}</div>}
+        {s.kind !== 'kiro' && (!v.installed || (s.supportsVm && !agyData?.installed && newPlace === 'host') || (p.focus?.install && sectionOf(p.focus, list) === s.kind)) && (
+          <CliInstall {...CLI_OF[s.kind]} />
         )}
-        {s.kind === 'kiro' && !vmMode && (
+        {s.kind === 'kiro' && !guestKiro && (
           <div className="cz-am-engines">
             <KiroEngines inspectNow={!!p.focus?.install} />
           </div>

@@ -759,14 +759,14 @@
     {
       "fact": "account-placement",
       "file": "server/src/features.ts",
-      "count": 4,
-      "reason": "特性开关接口直接读写 features 与 placement，账号门面接管运行位置配置后清除"
+      "count": 2,
+      "reason": "特性开关接口写入 features 容器，已不保存账号位置"
     },
     {
       "fact": "account-placement",
       "file": "server/src/workspaces.ts",
-      "count": 3,
-      "reason": "state.json 反序列化读写 features.placement，账号门面接管位置存储后清除"
+      "count": 2,
+      "reason": "state.json 反序列化写入功能开关容器，已不保存账号位置"
     },
     {
       "fact": "message-queue",

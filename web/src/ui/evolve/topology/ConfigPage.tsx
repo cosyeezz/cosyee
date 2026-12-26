@@ -196,7 +196,7 @@ export function ConfigPage(props: ConfigPageProps) {
               nodes={view.nodes} subscriptions={view.subscriptions} value={node?.id} usage={usage} label={`“${info.label}”的网络`}
               placeholder={info.directOnly ? '选择直连' : '选择节点或直连'} noneLabel="清除网络设置"
               direct={{ active: info.namespaceId === DIRECT_NAMESPACE_ID, only: info.directOnly, onPick: () => pickDirect(info) }}
-              disabled={disabled} disabledReason={view.blocked ? '现在不能选网络' : view.readOnly ? '本机模式不用选网络' : info.locked && plainText(info.locked)}
+              disabled={disabled} disabledReason={view.blocked ? '现在不能选网络' : view.readOnly ? '网络配置只读' : info.locked && plainText(info.locked)}
               allowNone={canClear} linkedHint={linked.length ? `与“${linked.join('”“')}”共用登录，会一起切换` : undefined}
               onPick={id => pick(info, id)} onAdd={() => setAdding(total)}
             />
@@ -222,7 +222,7 @@ export function ConfigPage(props: ConfigPageProps) {
   const groupRow = (ns: TopologyNamespace) => {
     const node = view.nodes.find(n => n.id === ns.nodeId);
     const inside = view.members.filter(m => m.namespaceId === ns.id).map(m => m.label);
-    const state: RowState = view.blocked ? { tone: 'danger', text: '不能联网', sub: '原因见上方' } : view.readOnly ? { tone: 'muted', text: '不生效', sub: '本机模式不使用分组' } : lineOf(view, ns, node, inside.length > 0);
+    const state: RowState = view.blocked ? { tone: 'danger', text: '不能联网', sub: '原因见上方' } : view.readOnly ? { tone: 'muted', text: '不生效', sub: '网络配置只读' } : lineOf(view, ns, node, inside.length > 0);
     return (
       <li key={ns.id} className="ntc-row" data-group={ns.id}>
         <span className="ntc-mark"><ProtoIcon name="cube" /></span>
@@ -233,7 +233,7 @@ export function ConfigPage(props: ConfigPageProps) {
         <div className="ntc-row__node">
           <NodePicker
             nodes={view.nodes} subscriptions={view.subscriptions} value={node?.id} usage={usage} label={`分组“${ns.name}”的节点`}
-            disabled={!!busy || !!view.readOnly} disabledReason={view.blocked ? '现在不能选节点' : view.readOnly ? '本机模式不能选节点' : undefined} allowNone={!!node}
+            disabled={!!busy || !!view.readOnly} disabledReason={view.blocked ? '现在不能选节点' : view.readOnly ? '网络配置只读' : undefined} allowNone={!!node}
             onPick={id => {
               if (id === ns.nodeId) return;
               const next = view.nodes.find(n => n.id === id);
@@ -268,7 +268,7 @@ export function ConfigPage(props: ConfigPageProps) {
       {view.blocked && <div className="ntc-note is-bad" role="status"><p>这次不能运行：{plainText(view.blocked)}。处理好并重启后才能联网、改网络设置。</p></div>}
       {view.readOnly && !view.blocked && (
         <div className="ntc-note">
-          <p>当前是本机模式，账号走本机网络。切换到虚拟机模式后才能给账号选网络。</p>
+          <p>网络配置当前只读，暂时不能给账号选网络。</p>
           {needsVm && <Button onClick={e => onOpenVm(e.currentTarget)}>安装虚拟机</Button>}
         </div>
       )}

@@ -25,10 +25,10 @@ function seed(routes: Routes, revision: number): AccountSnapshot {
       login: l ? { status: l.status, accountId: l.accountId, method: l.method, provider: l.provider } : null };
   }
   function common(a: Pick<AccountEntry, 'id' | 'label' | 'active' | 'plan' | 'disabled' | 'maxRuns' | 'delegateDefault' | 'showInQuota'> & {
-    loggedIn: boolean | null; isDefault?: boolean; running?: number; loginExpiresAt?: number | null;
+    place?: AccountRow['place']; loggedIn: boolean | null; isDefault?: boolean; running?: number; loginExpiresAt?: number | null;
   }) {
     const status: AccountRow['login']['status'] = a.loggedIn === null ? 'unknown' : a.loggedIn ? 'loggedIn' : 'loggedOut';
-    return { id: a.id, label: a.label, plan: a.plan, active: a.active, isDefault: !!a.isDefault, running: a.running ?? 0,
+    return { id: a.id, place: a.place, label: a.label, plan: a.plan, active: a.active, isDefault: !!a.isDefault, running: a.running ?? 0,
       disabled: !!a.disabled, delegateDefault: !!a.delegateDefault, showInQuota: a.showInQuota !== false, maxRuns: a.maxRuns ?? 12,
       displayGroupId: null, login: { status, lastLoginAt: null, checkedAt: null, expiresAt: a.loginExpiresAt ?? null } };
   }

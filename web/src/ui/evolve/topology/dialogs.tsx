@@ -1,4 +1,4 @@
-import { useRef, useState, type ChangeEvent, type ClipboardEvent, type FormEvent, type KeyboardEvent as ReactKeyboardEvent, type ReactNode, type RefObject } from 'react';
+import { useEffect, useRef, useState, type ChangeEvent, type ClipboardEvent, type FormEvent, type KeyboardEvent as ReactKeyboardEvent, type ReactNode, type RefObject } from 'react';
 import {
   DIRECT_NAMESPACE_ID, topologyMemberKey,
   type EngineVmStatus, type TopologyChange, type TopologyImpact, type TopologyMemberInfo,
@@ -341,10 +341,44 @@ export interface VmProps {
   onClose: () => void;
 }
 
+type Policy = { idleMinutes: number; resident: boolean; activeUses: number };
+function VmPolicyForm() {
+  const [policy, setPolicy] = useState<Policy>();
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState('');
+  useEffect(() => {
+    const controller = new AbortController();
+    fetch('/api/vm-policy', { signal: controller.signal, cache: 'no-store' }).then(async r => {
+      if (!r.ok) throw new Error();
+      const data: Policy = await r.json();
+      if (!Number.isInteger(data.activeUses)) throw new Error();
+      if (!controller.signal.aborted) setPolicy(data);
+    }).catch(() => { if (!controller.signal.aborted) setError('无法读取虚拟机策略'); });
+    return () => controller.abort();
+  }, []);
+  const save = async (e: FormEvent<HTMLFormElement>) => {
+    e.preventDefault();
+    if (busy) return;
+    const form = new FormData(e.currentTarget);
+    setBusy(true); setError('');
+    try {
+      const r = await fetch('/api/vm-policy', { method: 'PUT', headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ idleMinutes: Number(form.get('minutes')), resident: form.has('resident') }) });
+      if (!r.ok) throw new Error();
+      setPolicy(await r.json());
+    } catch { setError('保存失败，请重试'); } finally { setBusy(false); }
+  };
+  return <>{policy && <form className="setting" onSubmit={save}>
+    <span>占用数：{policy.activeUses}</span>
+    <label>空闲关闭（分钟）<input name="minutes" type="number" required min={1} max={1440} defaultValue={policy.idleMinutes} /></label>
+    <label><input name="resident" type="checkbox" defaultChecked={policy.resident} />后台常驻</label>
+    <button type="submit" disabled={busy}>保存</button>
+  </form>}{error && <span role="alert">{error}</span>}</>;
+}
+
 export function VmContent({ vm, sessions = 0, hostName, readOnly, busy, error, onAction, onClose }: VmProps) {
   const unavailable = vmUnavailable(vm);
   const reason = vmUnavailableReason(vm);
-  // 本机模式不常驻虚拟机：只能安装和重试，不能启停。
   let action: { run: VmAction; label: string } | undefined;
   if (!unavailable) {
     if (vm.state === 'missing') action = vm.needs === 'restart' ? undefined : { run: 'install', label: '安装' };
@@ -360,7 +394,7 @@ export function VmContent({ vm, sessions = 0, hostName, readOnly, busy, error, o
       vm.needs === 'wsl' ? `Windows 会在 ${host} 上弹出管理员确认，请到那台电脑上点“是”；装完可能需要重启电脑。` : ''}`
     : vm.state === 'installing' ? '可以关掉这个窗口，安装会继续。'
     : action?.run === 'stop' && sessions ? `关闭后，${sessions} 个正在用的会话会断开。`
-    : readOnly && vm.state === 'stopped' ? '已经装好。本机模式只在测速时临时启动它。' : '';
+    : readOnly && vm.state === 'stopped' ? '已经装好。网络配置当前只读。' : '';
   const kindLabel = vm.kind === 'wsl2' ? 'WSL2' : vm.kind === 'macos' ? 'macOS 虚拟机' : '当前平台';
   const progress = vm.progress != null ? Math.round(Math.max(0, Math.min(1, vm.progress)) * 100) : null;
   return (
@@ -374,6 +408,7 @@ export function VmContent({ vm, sessions = 0, hostName, readOnly, busy, error, o
             </span>
           </span>
         </div>
+        {!readOnly && <VmPolicyForm />}
         {vm.version ? (
           <div className="setting">
             <span><b>版本</b><span className="details">{vm.version}</span></span>

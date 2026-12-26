@@ -36,7 +36,7 @@ paths:
 
 以下路径相对 web/src。
 
-- `core/features.ts` 读写 `/api/features` 的 `observability` 与运行位置 `placement`（`saved`、`active`，值为 `direct` 或 `wsl2`）。已无「新引擎」「新用量」开关。原「新功能」在上下文面板「全局设置」改名为「运行设置」（`ui/features/FeatureSection.tsx`），只剩运行位置（本机 / 虚拟机），改后提示手动重启；切回本机不再要求先解绑全部账号。选虚拟机不弹确认，限制直接列在选项下方。
+- `core/features.ts` 和 `ui/features/FeatureSection.tsx` 只读写 `/api/features` 的 `observability`。账号管理中新建 Claude、API、Kiro、Agy 可选本机或虚拟机；重登沿用账号位置。未选位置的普通目录通过 `/api/account-place` 确认本机。
 - 引擎始终启用，正常请求 `/api/engines*`、`/api/engine/sessions*`。
 - `engine/queries.ts` 的 `useEngineCatalog` 给两个草稿选择器、交接框和账号 hook 提供可用性与原因。请求须带 `v=2`，不带时服务端返回旧格式；旧服务端不认这个参数，也会返回旧格式，按没有目录处理。目录外的引擎保持可选，当前选中不可用时只说明原因，不改选。
 - `EngineResources` 默认清单只传所选引擎和 `defaultCwd`，不沿用会话或活跃账号；无工作空间不请求。默认只读，不查策略；仅已支持策略写入的宿主传 `defaultPolicyWritable` 保留原保存入口。服务端校验工作空间并解析明确配置的默认账号，清单能读不代表策略能写。

@@ -14,6 +14,7 @@ import { LoginLinkActions, vmLoginProfile } from './LoginLinkActions';
 import { MethodList, type MethodItem } from './MethodList';
 
 export interface KiroAccountDialogProps {
+  place?: 'host' | 'vm';
   /** 重新登录的账号；不传 = 添加新账号 */
   relogin?: { id: string; title: string; active: boolean };
   /** 指定续接目标；以打开时读到的登录进度为准。 */
@@ -128,7 +129,7 @@ export function KiroAccountDialog(props: KiroAccountDialogProps) {
 }
 
 function KiroLoginDialog({
-  relogin, resume, onClose, onDone, onSwitch, onChangeKind, targetSeg, enter,
+  place, relogin, resume, onClose, onDone, onSwitch, onChangeKind, targetSeg, enter,
 }: KiroAccountDialogProps) {
   const resumeId = pending(resume) ? resume?.loginId : undefined;
   const [reloginId, setReloginId] = useState(relogin?.id ?? (resumeId ? resume?.accountId : null) ?? null);
@@ -172,7 +173,7 @@ function KiroLoginDialog({
       if (!alive || stopped.current) return;
       let next: KiroLoginStatus | null = null;
       try {
-        next = await api.kiroLoginStatus();
+        next = place === 'vm' ? await api.kiroLoginStatus({ place }) : await api.kiroLoginStatus();
       } catch (e) {
         if (!alive || stopped.current) return;
         if (status && !(e instanceof ApiError && e.status === 403)) {
@@ -300,7 +301,7 @@ function KiroLoginDialog({
     try {
       const payload: Parameters<typeof api.kiroLogin>[0] = {
         method,
-        ...(reloginId ? { accountId: reloginId } : { label: label.trim() }),
+        ...(reloginId ? { accountId: reloginId } : { label: label.trim(), place }),
       };
       if (method === 'idc') {
         payload.startUrl = startUrl.trim();
@@ -361,7 +362,7 @@ function KiroLoginDialog({
   let body: ReactNode;
   let renderFooter: (d: DialogHandle) => ReactNode;
 
-  const vm = status?.vm === true || (!!login?.url && !!vmLoginProfile(login.url));
+  const vm = place === 'vm' || status?.vm === true || (!!login?.url && !!vmLoginProfile(login.url));
   const networkFor = needsNetwork(login?.status === 'failed' ? login.error : error) ? reloginId : null;
 
   if (networkFor) {
