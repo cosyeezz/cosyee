@@ -11,7 +11,7 @@ export interface ModelMapSource {
   autoUpdates: boolean;
   match(cfg: ApiConfig): boolean;
   /** 可选模型 id；拉不到抛 HttpError */
-  list(accountId: string): Promise<string[]>;
+  list(accountId: string, signal?: AbortSignal): Promise<string[]>;
   /** 恢复自动 / 默认映射（调用前自定义标记已清掉） */
   restore(accountId: string): Promise<void>;
 }

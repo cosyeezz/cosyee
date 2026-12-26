@@ -1700,11 +1700,11 @@ export class CodexAccounts implements CodexAccountSource {
   }
 
   /** 一次性连通性测试（支持订阅与 API Key，disabled 允许，同账号并发去重） */
-  testAccount(id: string): Promise<AccountTestResult> {
-    return this.runTestAccount(id, true).then(({ quota: _q, ...res }) => res);
+  testAccount(id: string, signal?: AbortSignal): Promise<AccountTestResult> {
+    return this.runTestAccount(id, true, signal).then(({ quota: _q, ...res }) => res);
   }
 
-  private runTestAccount(id: string, manual: boolean): Promise<AccountTestResult & { quota?: CodexQuota | null }> {
+  private runTestAccount(id: string, manual: boolean, signal?: AbortSignal): Promise<AccountTestResult & { quota?: CodexQuota | null }> {
     if (this.isLoggingIn(id)) return Promise.reject(new HttpError(409, '该账号正在登录'));
     const key = { family: 'codex', id } as const;
     const db = this.deps.store.accountDb;
@@ -1722,14 +1722,15 @@ export class CodexAccounts implements CodexAccountSource {
     const existing = this.testing.get(id);
     if (existing) return existing;
 
-    const current = this.captureTask(id, manual);
+    const valid = this.captureTask(id, manual);
+    const current = () => !signal?.aborted && valid();
     if (!current()) return Promise.reject(new HttpError(409, '该账号暂不可用'));
     const isSub = this.taskAuth(acc.dir)?.authMode === 'chatgpt';
     const generation = row.generation;
     const diagnostic = manual && row.disabled;
     const use = diagnostic ? acquireAccountDiagnosticUse(db, key) : acquireAccountUse(db, key);
     if (!use) return Promise.reject(new HttpError(409, '该账号暂不可用'));
-    const p = this.execTestAccount(info?.execPath ?? '', acc, isSub, generation, current, manual)
+    const p = this.execTestAccount(info?.execPath ?? '', acc, isSub, generation, current, manual, signal)
       .then((res) => {
         if (!current()) return { ok: false, model: '', ms: res.ms, error: '测试已失效' };
         if (db.get(key)?.generation === generation) {
@@ -1759,6 +1760,7 @@ export class CodexAccounts implements CodexAccountSource {
     generation: number,
     current: () => boolean,
     manual: boolean,
+    signal?: AbortSignal,
   ): Promise<AccountTestResult & { quota?: CodexQuota | null }> {
     const startMs = this.now();
     if (!current()) throw new HttpError(409, '测试已失效');
@@ -1775,7 +1777,7 @@ export class CodexAccounts implements CodexAccountSource {
     const timer = setTimeout(() => ac.abort(), this.testTimeoutMs);
     timer.unref?.();
     try {
-      const res = await this.deps.runTest({ execPath, account: acc, isSubscription: isSub, signal: ac.signal });
+      const res = await this.deps.runTest({ execPath, account: acc, isSubscription: isSub, signal: signal ? AbortSignal.any([signal, ac.signal]) : ac.signal });
       if (!current() || ac.signal.aborted) throw new HttpError(409, '测试已失效');
       let freshQuota: CodexQuota | null = res.quota ?? null;
       if (res.quota) {
@@ -1793,7 +1795,7 @@ export class CodexAccounts implements CodexAccountSource {
         }
       } else if (manual && res.ok && isSub && this.deps.readRateLimits && current()) {
         try {
-          const rawRl = await this.deps.readRateLimits({ execPath, cwd: os.tmpdir(), account: acc, signal: ac.signal });
+          const rawRl = await this.deps.readRateLimits({ execPath, cwd: os.tmpdir(), account: acc, signal: signal ? AbortSignal.any([signal, ac.signal]) : ac.signal });
           if (current() && !ac.signal.aborted) {
             freshQuota = parseCodexRateLimits(rawRl, this.now());
             if (freshQuota) this.noteRateLimits(acc.id, rawRl, generation, startMs);

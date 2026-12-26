@@ -852,6 +852,10 @@
       "reason": "等块 8a 第二段装配"
     },
     {
+      "file": "server/src/accounts/manageRoutes.ts",
+      "reason": "等块 8a 第三段第 3 轮接入 HTTP"
+    },
+    {
       "file": "server/src/accounts/quotaService.ts",
       "reason": "等块 8c 第二段（二）接入服务端额度路由"
     },

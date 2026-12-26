@@ -121,7 +121,7 @@ function setup(timeout = 5000) {
     routeResolver: createRouteResolver({ placeOf: ref => db.placeOf({ family: 'claude', id: ref.accountId }) }),
     vmLifecycle: { acquire: async () => { leases++; return { release: () => { leases--; } }; } } as never,
     checkUsage: () => ({ running: 0, boundSessions: 1, isDefault: false, delegateDefault: [] }),
-    onDelegateDefaultChanged: vi.fn(), purgeAccount: vi.fn(), checkRoute: () => ({ ok: true }),
+    management: {} as never, updateLimit: vi.fn(), onDelegateDefaultChanged: vi.fn(), purgeAccount: vi.fn(), checkRoute: () => ({ ok: true }),
     readNetworkBinding: () => ({ status: 'none' }), setNetworkBinding: vi.fn(), clearNetworkBinding: vi.fn() });
   close = async () => {
     await facade.dispose(); await service.dispose(); vi.restoreAllMocks(); legacy.dispose(); db.close();
@@ -187,6 +187,18 @@ it.each(['kiroCli', 'kiroIde', 'apiKey', 'google', 'github'])('Kiro 方法 %s �
   const id = await h.wait(flowId, 'done');
   expect(h.row(id)).toMatchObject({ label: 'note', api: { kiroMethod: method } });
   if (method === 'apiKey') expect(h.calls.mock.calls.some(call => JSON.stringify(call[2] ?? {}).includes('ksk_fake'))).toBe(true);
+});
+
+it.each(['google', 'github'])('Kiro 本机 %s 通过门面提交回调地址', async method => {
+  const h = setup();
+  const { flowId } = h.start('host', undefined, method);
+  await vi.waitFor(() => expect(h.facade.getLogin(flowId)?.waiting?.input).toBe('callback'));
+  const page = new URL(h.facade.getLogin(flowId)!.waiting!.url!);
+  const callback = new URL('/oauth/callback', page.searchParams.get('redirect_uri')!);
+  callback.search = new URLSearchParams({ code: 'synthetic', state: page.searchParams.get('state')!, login_option: method }).toString();
+  await h.facade.submitLoginCode(flowId, callback.href);
+  const id = await h.wait(flowId, 'done');
+  expect(h.row(id)?.api?.kiroMethod).toBe(method);
 });
 
 it.each(['google', 'github'])('Kiro 本机 %s 授权完成后关闭回调端口', async method => {

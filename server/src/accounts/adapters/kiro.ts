@@ -32,6 +32,7 @@ export interface KiroAdapterDeps {
   test: (accountId: string, opts?: { signal?: AbortSignal }) => Promise<AccountTestResult>;
   fetchRawQuota: (accountId: string, opts: { refresh?: boolean; signal?: AbortSignal }) => Promise<RawQuotaResult>;
   models: (accountId: string, opts?: { fresh?: boolean }) => Promise<CliModel[]>;
+  updateModelMap: (id: string, payload: AccountActionPayloadMap['model-map']) => Promise<void>;
   serviceStatus: (accountId: string) => Promise<unknown> | unknown;
   serviceStart: (accountId: string) => Promise<unknown> | unknown;
   serviceStop: (accountId: string) => Promise<unknown> | unknown;
@@ -130,6 +131,7 @@ export function createKiroAdapter(deps: KiroAdapterDeps): AccountAdapter {
         supportsTest: true,
         supportsModels: true,
         actions: [
+          { name: 'model-map', label: '模型映射配置' },
           { name: 'service-status', label: '查看代理服务状态' },
           { name: 'service-start', label: '启动代理服务' },
           { name: 'service-stop', label: '停止代理服务' },
@@ -156,6 +158,7 @@ export function createKiroAdapter(deps: KiroAdapterDeps): AccountAdapter {
     fetchRawQuota: deps.fetchRawQuota,
     models: deps.models,
     async runAction<A extends AccountActionName>(accountId: string, action: A, _payload: AccountActionPayloadMap[A]) {
+      if (action === 'model-map') return deps.updateModelMap(accountId, _payload as AccountActionPayloadMap['model-map']);
       if (action === 'service-status') {
         return deps.serviceStatus(accountId);
       }

@@ -1276,7 +1276,7 @@ export class PiAccounts implements PiAccountSource {
   }
 
   /** 一次性连通性测试（disabled 允许，同账号并发去重；--no-session 不留会话文件） */
-  testAccount(id: string): Promise<AccountTestResult> {
+  testAccount(id: string, signal?: AbortSignal): Promise<AccountTestResult> {
     const a = this.find(id);
     if (!a) return Promise.reject(new HttpError(404, '账号不存在'));
     const vm = !!this.deps.isVmAccount?.(id);
@@ -1301,10 +1301,10 @@ export class PiAccounts implements PiAccountSource {
     const p = (async () => {
       if (!readPiCredential(a.dir, a.provider)) throw new HttpError(400, '该账号还没有登录');
       const ref: PiAccountRef = { id: a.id, dir: a.dir, provider: a.provider, label: a.label || providerName(a.provider, a.baseUrl) };
-      return this.execTestAccount(info, ref);
+      return this.execTestAccount(info, ref, signal);
     })()
       .then((res) => {
-        if (!this.disposed && this.db.get(key)?.generation === generation) {
+        if (!signal?.aborted && !this.disposed && this.db.get(key)?.generation === generation) {
           const lastTest = toLastTest(res, this.now());
           this.db.write([{ op: 'observe', key, generation, value: { at: lastTest.at, lastTest } }]);
           this.lastTests.set(id, lastTest);
@@ -1321,7 +1321,7 @@ export class PiAccounts implements PiAccountSource {
     return p;
   }
 
-  private async execTestAccount(info: PiInfo | null, ref: PiAccountRef): Promise<AccountTestResult> {
+  private async execTestAccount(info: PiInfo | null, ref: PiAccountRef, signal?: AbortSignal): Promise<AccountTestResult> {
     const startMs = this.now();
     if (!this.deps.runTest) {
       return { ok: false, model: '', ms: Math.max(0, this.now() - startMs), error: '账号连通性测试不可用' };
@@ -1330,7 +1330,7 @@ export class PiAccounts implements PiAccountSource {
     const timer = setTimeout(() => ac.abort(), this.testTimeoutMs);
     timer.unref?.();
     try {
-      const res = await this.deps.runTest({ info, account: ref, signal: ac.signal });
+      const res = await this.deps.runTest({ info, account: ref, signal: signal ? AbortSignal.any([ac.signal, signal]) : ac.signal });
       if (ac.signal.aborted) {
         return {
           ok: false,

@@ -32,6 +32,7 @@ export interface ClaudeAdapterDeps {
   test: (accountId: string, opts?: { signal?: AbortSignal }) => Promise<AccountTestResult>;
   fetchRawQuota: (accountId: string, opts: { refresh?: boolean; signal?: AbortSignal }) => Promise<RawQuotaResult>;
   models: (accountId: string, opts?: { fresh?: boolean }) => Promise<CliModel[]>;
+  setResetProbe: (id: string, enabled: boolean) => void;
   resetProbe: (accountId: string) => Promise<unknown> | unknown;
 }
 
@@ -45,6 +46,7 @@ export interface ApiAdapterDeps {
   setLabel: (accountId: string, label: string) => Promise<void> | void;
   test: (accountId: string, opts?: { signal?: AbortSignal }) => Promise<AccountTestResult>;
   models: (accountId: string, opts?: { fresh?: boolean }) => Promise<CliModel[]>;
+  setApiTag: (id: string, tag: string | null) => void;
   updateModelMap: (accountId: string, payload: AccountActionPayloadMap['model-map']) => Promise<unknown> | unknown;
 }
 
@@ -79,7 +81,8 @@ export function createClaudeAdapter(deps: ClaudeAdapterDeps): AccountAdapter {
         supportsTest: true,
         supportsModels: true,
         actions: [
-          { name: 'reset-probe', label: '重置探测缓存' },
+          { name: 'reset-probe', label: '立即探测' },
+          { name: 'reset-probe-enabled', label: '开关探测' },
         ],
       };
     },
@@ -103,6 +106,7 @@ export function createClaudeAdapter(deps: ClaudeAdapterDeps): AccountAdapter {
     fetchRawQuota: deps.fetchRawQuota,
     models: deps.models,
     async runAction<A extends AccountActionName>(accountId: string, action: A, _payload: AccountActionPayloadMap[A]) {
+      if (action === 'reset-probe-enabled') return deps.setResetProbe(accountId, (_payload as AccountActionPayloadMap['reset-probe-enabled']).enabled);
       if (action === 'reset-probe') {
         return deps.resetProbe(accountId);
       }
@@ -152,6 +156,7 @@ export function createApiAdapter(deps: ApiAdapterDeps): AccountAdapter {
         supportsModels: true,
         actions: [
           { name: 'model-map', label: '模型映射配置' },
+          { name: 'api-tag', label: '设置类型' },
         ],
       };
     },
@@ -168,7 +173,7 @@ export function createApiAdapter(deps: ApiAdapterDeps): AccountAdapter {
     inspectDir: deps.inspectDir,
     reloginProblem: deps.reloginProblem,
     beginLogin(ctx) {
-      const normalized = ctx.baseUrl === undefined ? { ...ctx, baseUrl: '' } : ctx;
+      const normalized = ctx.mode !== 'relogin' && ctx.baseUrl === undefined ? { ...ctx, baseUrl: '' } : ctx;
       return deps.beginLogin(normalized);
     },
     remove: deps.remove,
@@ -177,6 +182,7 @@ export function createApiAdapter(deps: ApiAdapterDeps): AccountAdapter {
     test: deps.test,
     models: deps.models,
     async runAction<A extends AccountActionName>(accountId: string, action: A, payload: AccountActionPayloadMap[A]) {
+      if (action === 'api-tag') return deps.setApiTag(accountId, (payload as AccountActionPayloadMap['api-tag']).tag);
       if (action === 'model-map') {
         return deps.updateModelMap(accountId, payload as AccountActionPayloadMap['model-map']);
       }

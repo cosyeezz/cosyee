@@ -435,6 +435,10 @@ export class KiroService {
   }
 
   /** 只供登录弹窗：续接不读盘；其余情况不经服务统计或组件探测。 */
+  importAvailability() {
+    return this.login.importsStatus();
+  }
+
   loginStatus(place: 'host' | 'vm' = 'host'): KiroLoginStatus {
     try {
       const login = this.currentLogin();

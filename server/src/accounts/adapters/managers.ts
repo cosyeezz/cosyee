@@ -11,6 +11,8 @@ import type { AccountDatabase } from '../database.js';
 import type { DshAccounts } from '../dsh.js';
 import type { Accounts } from '../index.js';
 import type { PiAccounts } from '../pi.js';
+import type { ManagementSources } from '../facade.js';
+import { probeOutput } from '../../accountProbeOutput.js';
 import type { DefaultAdaptersDeps } from './index.js';
 
 interface ManagerSources {
@@ -21,10 +23,36 @@ interface ManagerSources {
   pi: PiAccounts;
   codebuddy: CodeBuddyAccounts;
   dsh: DshAccounts;
-  accountDb: Pick<AccountDatabase, 'get'>;
+  accountDb: Pick<AccountDatabase, 'get' | 'snapshot'>;
   accountSnapshots: Pick<AccountService, 'refresh'>;
-  cliModels: { get(refresh: boolean, session: null, accountId: string): Promise<CliModelList | null> };
-  engineModels(type: string, accountId: string, refresh?: boolean): Promise<readonly ({ id: string; name: string } & Omit<CliModel, 'value' | 'displayName'>)[]>;
+  cliModels: { get(refresh: boolean, session: null, accountId: string, signal?: AbortSignal): Promise<CliModelList | null> };
+  engineModels(type: string, accountId: string, refresh?: boolean, signal?: AbortSignal): Promise<readonly ({ id: string; name: string } & Omit<CliModel, 'value' | 'displayName'>)[]>;
+}
+
+export function createManagementSources(sources: ManagerSources): ManagementSources {
+  const { accounts, kiro, accountDb, codebuddy } = sources;
+  const managers = { ...sources, claude: accounts };
+  const imports: Partial<Record<AccountKind, () => ReturnType<ManagementSources['localImports']>>> = {
+    codebuddy() {
+      const { available, added } = codebuddy.localImportStatus();
+      return [{ method: 'importLocal', available, added }];
+    },
+    kiro() {
+      const availability = kiro.importAvailability();
+      // 本机源只探测文件，不解析凭据；已添加按账号库记录的导入方式判断。
+      const rows = accountDb.snapshot().accounts;
+      return Object.entries(availability).map(([method, available]) => ({
+        method, available, added: rows.some(row => row.removedAt === null && !row.hiddenIdentity && row.api?.kiroMethod === method),
+      }));
+    },
+  };
+  return {
+    dedupe: family => managers[family].dedupe(),
+    previewApiModels: (input, signal) => accounts.modelList(input, signal),
+    modelMapOptions: (query, signal) => 'tag' in query ? accounts.apiGroupModelMap(query.tag, signal) : accounts.modelMapOptions(query.id, signal),
+    saveGroupModelMap: (tag, models) => accounts.saveApiGroupModelMap(tag, models),
+    localImports: kind => imports[kind]?.() ?? [],
+  };
 }
 
 /** 只连接现有管理器和查询入口，不在适配器里重做登录、额度采集或模型探测。 */
@@ -43,9 +71,9 @@ export function createManagerAdapterDeps(sources: ManagerSources): DefaultAdapte
     remove: (id: string) => accounts.remove(id),
     setActive: (id: string | null) => accounts.setDefaultAccount(id ?? 'default'),
     setLabel: (id: string, label: string) => accounts.setLabel(id, label),
-    test: (id: string) => accounts.testAccount(id),
-    models: async (id: string, opts?: { fresh?: boolean }) => {
-      const list = await cliModels.get(!!opts?.fresh, null, id);
+    test: (id: string, opts?: { signal?: AbortSignal }) => accounts.testAccount(id, opts?.signal),
+    models: async (id: string, opts?: { fresh?: boolean; signal?: AbortSignal }) => {
+      const list = await cliModels.get(!!opts?.fresh, null, id, opts?.signal);
       if (!list) throw fault('UNSUPPORTED', '当前无法读取这个账号的模型');
       return list.models;
     },
@@ -56,9 +84,9 @@ export function createManagerAdapterDeps(sources: ManagerSources): DefaultAdapte
       remove: (id: string) => manager.remove(id),
       setActive: (id: string | null) => id === null ? clear() : manager.switchTo(id),
       setLabel: (id: string, label: string) => manager.setLabel(id, label),
-      test: (id: string) => manager.testAccount(id),
-      models: async (id: string, opts?: { fresh?: boolean }) =>
-        (await engineModels(kind, id, opts?.fresh)).map(({ id: value, name: displayName, ...meta }) => ({ value, displayName, ...meta })),
+      test: (id: string, opts?: { signal?: AbortSignal }) => manager.testAccount(id, opts?.signal),
+      models: async (id: string, opts?: { fresh?: boolean; signal?: AbortSignal }) =>
+        (await engineModels(kind, id, opts?.fresh, opts?.signal)).map(({ id: value, name: displayName, ...meta }) => ({ value, displayName, ...meta })),
     };
   }
   return {
@@ -67,13 +95,15 @@ export function createManagerAdapterDeps(sources: ManagerSources): DefaultAdapte
       beginLogin: ctx => accounts.beginClaudeLogin(ctx),
       inspectDir: (dir, place) => accounts.inspectClaudeDir(dir, place),
       reloginProblem: id => accounts.reloginProblem(id),
-      resetProbe: id => accounts.runResetProbe(id),
+      resetProbe: async id => probeOutput(await accounts.runResetProbe(id)),
+      setResetProbe: (id, enabled) => { accounts.setResetProbe(id, enabled); },
     },
     api: {
       ...main,
       beginLogin: ctx => accounts.beginApiLogin(ctx),
       inspectDir: dir => accounts.inspectApiDir(dir),
       reloginProblem: id => accounts.reloginProblem(id),
+      setApiTag: (id, tag) => accounts.setApiTag(id, tag),
       updateModelMap: (id, { tag, models }) => tag == null
         ? accounts.saveModelMap(id, models) : accounts.saveApiGroupModelMap(tag, models),
     },
@@ -82,6 +112,7 @@ export function createManagerAdapterDeps(sources: ManagerSources): DefaultAdapte
       beginLogin: ctx => kiro.beginAccountLogin(ctx),
       inspectDir: (dir, place) => kiro.inspectAccountDir(dir, place),
       reloginProblem: id => kiro.reloginProblem(id),
+      updateModelMap: (id, { models }) => accounts.saveModelMap(id, models),
       serviceStatus: () => kiro.serviceStatus(),
       serviceStart: () => kiro.startService(),
       serviceStop: () => kiro.stopService(false),
@@ -91,20 +122,23 @@ export function createManagerAdapterDeps(sources: ManagerSources): DefaultAdapte
       beginLogin: ctx => agy.beginAccountLogin(ctx),
       inspectDir: (dir, place) => agy.inspectAccountDir(dir, place),
       reloginProblem: id => agy.reloginProblem(id),
-      resetProbe: id => agy.runResetProbe(id),
+      resetProbe: async id => probeOutput(await agy.runResetProbe(id)),
+      setResetProbe: (id, enabled) => { agy.setResetProbe(id, enabled); },
     },
     codex: {
       ...delegate('codex', () => codex.switchTo('default')), fetchRawQuota: quota('codex'),
       beginLogin: ctx => codex.beginAccountLogin(ctx),
       inspectDir: (dir, place) => codex.inspectAccountDir(dir, place),
       reloginProblem: id => codex.reloginProblem(id),
-      resetProbe: id => codex.runResetProbe(id),
+      resetProbe: async id => probeOutput(await codex.runResetProbe(id)),
+      setResetProbe: (id, enabled) => { codex.setResetProbe(id, enabled); },
     },
     pi: {
       ...delegate('pi', () => pi.clearActive()),
       beginLogin: ctx => pi.beginAccountLogin(ctx),
       inspectDir: (dir, place) => pi.inspectAccountDir(dir, place),
       reloginProblem: id => pi.reloginProblem(id),
+      modelsView: (id, preview, signal) => pi.manageModels(id, { action: preview ? 'preview' : 'read', signal }),
       manageModels: (id, input) => pi.manageModels(id, input.mode === 'auto'
         ? { action: 'save', range: 'auto' } : { action: 'save', range: 'specified', models: input.models }),
     },
