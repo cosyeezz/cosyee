@@ -300,7 +300,7 @@ export interface LoginFlowManagerDeps extends NetworkBindingOps {
   db: AccountDatabase;
   getAdapter: (kind: AccountKind) => AccountAdapter;
   hostOnlyEngines: ReadonlySet<string>;
-  vmLifecycle: VmLifecycle;
+  vmLifecycle: Pick<VmLifecycle, 'acquire' | 'start' | 'status'>;
   checkRoute: (route: Route, signal: AbortSignal) => Promise<NetworkRouteCheckResult> | NetworkRouteCheckResult;
   /** 查重回调：检查另一处是否已有同类型同身份的活跃账号 */
   findDuplicate: (kind: AccountKind, place: AccountPlace, identityHash: string) => DuplicateMatch | null;

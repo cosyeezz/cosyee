@@ -84,7 +84,7 @@ export interface AccountFacadeBaseDeps extends NetworkBindingOps {
   /** 7b 的唯一位置解析入口（必填） */
   routeResolver: RouteResolver;
   /** 虚拟机生命周期（必填，用于登录、换位置时检查目标目录） */
-  vmLifecycle: VmLifecycle;
+  vmLifecycle: VmLifecycle | Pick<VmLifecycle, 'acquire' | 'start' | 'status'>;
   /** 只能本机运行的引擎名单，默认取 7b 的 ROUTE_HOST_ONLY_ENGINES */
   hostOnlyEngines?: ReadonlySet<string>;
   /** 检查账号当前占用情况（必填，用于停用、移除、重复替换与换位置前检查） */

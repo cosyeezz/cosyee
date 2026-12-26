@@ -966,6 +966,15 @@ describe('兼容旧账号写接口', () => {
     const imports = { kiroIde: true, kiroCli: false };
     const form = { login: null, enabled: true, installed: false, imports, job: null };
 
+    it('同时指定 loginOnly 和 place 时续接虚拟机登录', async () => {
+      const { request, deps } = await serve();
+      const loginStatus = vi.fn(() => form);
+      Object.assign(deps, { kiro: { loginStatus } });
+      expect((await request(`${url}&place=vm`)).status).toBe(200);
+      expect(loginStatus).toHaveBeenCalledWith('vm');
+      expect((await request(`${url}&place=vm&place=host`)).status).toBe(400);
+    });
+
     it.each(['starting', 'waiting'] as const)('续接 %s 只投影当前任务，不看表单、组件、统计或账号', async status => {
       const { request, deps, service, list, fullRead } = await serve();
       const forbidden = vi.fn(() => { throw new Error('不应读取'); });

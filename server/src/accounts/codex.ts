@@ -62,6 +62,7 @@ const LOGIN_METHODS: readonly CodexLoginMethod[] = ['chatgpt', 'deviceAuth', 'ap
 
 export interface CodexAccountsDeps {
   store: StateStore;
+  activeStagingDirs?(): ReadonlySet<string>;
   /** 不能从本机替这个账号联网的原因；没给就不限制 */
   hostBlocked?: (accountId: string) => string | undefined;
   /** 该账号运行在虚拟机里（走新引擎，不受 hostBlocked 与本机 CLI 缺失阻断） */
@@ -408,7 +409,8 @@ export class CodexAccounts implements CodexAccountSource {
     let active = current && fs.existsSync(current.dir) ? current.id : null;
     if (!active && !this.isDefaultVisible()) active = this.firstUsableAccount();
     if (active !== this.s.active) this.deps.store.accountDb.write([{ op: 'active', family: 'codex', id: active }]);
-    const activeLoginDirs = this.login ? new Set([pathKey(this.login.loginDir)]) : undefined;
+    const activeLoginDirs = new Set(this.deps.activeStagingDirs?.());
+    if (this.login) activeLoginDirs.add(pathKey(this.login.loginDir));
     cleanupStagingDirs({
       roots: [this.accountsRootFn()],
       family: 'codex',

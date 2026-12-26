@@ -180,6 +180,7 @@ interface LoginJob {
 
 export interface CodeBuddyAccountsDeps {
   store: StateStore;
+  activeStagingDirs?(): ReadonlySet<string>;
   /** 不能从本机替这个账号联网的原因；没给就不限制 */
   hostBlocked?: (accountId: string) => string | undefined;
   /** 不能在本机重新登录的原因；添加新账号不检查 */
@@ -573,7 +574,8 @@ export class CodeBuddyAccounts {
   init(): void {
     const id = this.activeId();
     if (id !== this.s.active) this.db.write([{ op: 'active', family: 'codebuddy', id }]);
-    const activeLoginDirs = this.login ? new Set([pathKey(this.login.loginDir)]) : undefined;
+    const activeLoginDirs = new Set(this.deps.activeStagingDirs?.());
+    if (this.login) activeLoginDirs.add(pathKey(this.login.loginDir));
     cleanupStagingDirs({
       roots: [codebuddyAccountsRoot()],
       family: 'codebuddy',
@@ -762,9 +764,16 @@ export class CodeBuddyAccounts {
     return { kept: kept.map((r) => r.entry), hiddenIds };
   }
 
+  private lastImport?: CodeBuddyAccountList['localImport'];
+
+  /** 初始化和账号变化时采样；快照读取不能扫描凭据文件。 */
+  cachedImportStatus() {
+    return this.lastImport ?? this.localImportStatus();
+  }
+
   localImportStatus() {
     const local = this.localInfo();
-    return {
+    return this.lastImport = {
       available: local.loggedIn,
       nickname: local.loggedIn ? local.nickname : null,
       added: !!local.uidHash && this.s.list.some((a) => this.identityHashOf(a) === local.uidHash),

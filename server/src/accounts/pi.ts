@@ -85,6 +85,7 @@ const METHODS: readonly PiLoginMethod[] = ['oauth', 'apiKey', 'custom'];
 
 export interface PiAccountsDeps {
   store: StateStore;
+  activeStagingDirs?(): ReadonlySet<string>;
   /** 不能从本机替这个账号联网的原因；没给就不限制 */
   hostBlocked?: (accountId: string) => string | undefined;
   /** 该账号运行在虚拟机里（走新引擎，不受 hostBlocked 与本机 CLI 缺失阻断） */
@@ -492,7 +493,8 @@ export class PiAccounts implements PiAccountSource {
     if (this.s.active && !this.find(this.s.active)) {
       this.db.write([{ op: 'active', family: 'pi', id: null }]);
     }
-    const activeLoginDirs = this.login ? new Set([pathKey(this.login.loginDir)]) : undefined;
+    const activeLoginDirs = new Set(this.deps.activeStagingDirs?.());
+    if (this.login) activeLoginDirs.add(pathKey(this.login.loginDir));
     cleanupStagingDirs({
       roots: [this.rootFn()],
       family: 'pi',

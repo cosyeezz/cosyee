@@ -82,6 +82,7 @@ async function harness(o: Opts = {}) {
   const row = (id: string) => store.accountDb.get({ family: 'claude', id });
   const service = new KiroService({
     accounts: {
+      accountDb: store.accountDb, loginCommitted: vi.fn(),
       listKiroAccounts: () => accounts.listKiroAccounts(),
       allocateNewDir: () => accounts.allocateKiroDir(),
       existingKiroDir: id => accounts.existingKiroDir(id),

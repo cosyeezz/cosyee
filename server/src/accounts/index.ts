@@ -115,11 +115,12 @@ export interface VmLogin {
   /** 登录后的账号展示信息（oauthAccount），取不到为 null */
   profile(accountId: string): Promise<Record<string, unknown> | null>;
   /** 登记登录页。真实地址只经 page 读取，返回给界面的是 url */
-  page(login: { accountId: string; label: string; loginId: string; page(): string | null }): { url: string; end(): Promise<void> };
+  page(login: { accountId: string; label: string; loginId: string; flowId?: string; page(): string | null }): { url: string; end(): Promise<void> };
 }
 
 export interface AccountsDeps {
   store: StateStore;
+  activeStagingDirs?(): ReadonlySet<string>;
   /** 只读查询会话绑定的 Claude 账号（由 SessionStore 注入） */
   boundAccount?: (sessionId: string) => string | null;
   /** 只读查询已被会话占用的 Claude 账号 ID 集合（由 SessionStore 注入） */
@@ -1052,7 +1053,8 @@ export class Accounts {
       }
     }
     if (changes.length) this.db.write(changes);
-    const activeLoginDirs = this.login ? new Set([pathKey(this.login.dir)]) : undefined;
+    const activeLoginDirs = new Set(this.deps.activeStagingDirs?.());
+    if (this.login) activeLoginDirs.add(pathKey(this.login.dir));
     cleanupStagingDirs({
       roots: [accountsRoot(), isolatedAccountsRoot('claude'), isolatedAccountsRoot('kirocli')],
       family: 'claude',
@@ -2358,7 +2360,7 @@ export class Accounts {
       else {
         let page: string | null = null;
         try {
-          const shown = vm.page({ accountId: id, label: job.label || this.displayName(id) || id, loginId: state.loginId, page: () => page });
+          const shown = vm.page({ accountId: id, label: job.label || this.displayName(id) || id, loginId: state.loginId, flowId: job.attempt?.ctx.flowId, page: () => page });
           job.endPage = shown.end;
           this.watchLogin(job, proc.child, url => { page = url; return shown.url; });
           limit(LOGIN_TIMEOUT_MS);

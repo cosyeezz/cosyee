@@ -16,7 +16,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { promisify } from 'node:util';
 import zlib from 'node:zlib';
-import { EXEC_CODE_LIMIT, ISSUE_LAYERS, SKILL_MODES, isAccountFamily, isDelegateAccountGroup, snippetShell, type Account, type AccountUsage, type AuxiliaryModelsState, type AuxiliaryTranslateRuntime, type CollabInfo, type CollabPeersResponse, type CollabSettings, type DelegateAccountGroup, type KiroTailnetAccess, type ExecStreamMsg, type Bootstrap, type BrowserPickResult, DELEGATE_BACKEND_IDS, isDelegateBackendId, type DelegateBackendId, type SubagentState, type LedgerBackend, type LedgerSummaryRange, type LedgerWindowKind, type SessionSummary, type SkillMode, type SkillOptSessionRef, type SpeechSettingsPatch, type SpeechTestOptions, type ToolProfilePatch, type ToolStats, type RecentCalls, type CompactStats, type PreviewInfo, type PriceTable, type CodeBuddyAccountEntry, type Effort, type HandoffChoice, type UsageInfo, type CliModelList, type DelegateModelList, type VideoErrorCode, type VideoSettings, type EvolveApplyInput, type EvolveReportInput, type IssueLayer, type IssueStatus } from '@cosyee/shared';
+import { EXEC_CODE_LIMIT, ISSUE_LAYERS, SKILL_MODES, isAccountFamily, isDelegateAccountGroup, snippetShell, type Account, type AuxiliaryModelsState, type AuxiliaryTranslateRuntime, type CollabInfo, type CollabPeersResponse, type CollabSettings, type DelegateAccountGroup, type KiroTailnetAccess, type ExecStreamMsg, type Bootstrap, type BrowserPickResult, DELEGATE_BACKEND_IDS, isDelegateBackendId, type DelegateBackendId, type SubagentState, type LedgerBackend, type LedgerSummaryRange, type LedgerWindowKind, type SessionSummary, type SkillMode, type SkillOptSessionRef, type SpeechSettingsPatch, type SpeechTestOptions, type ToolProfilePatch, type ToolStats, type RecentCalls, type CompactStats, type PreviewInfo, type PriceTable, type CodeBuddyAccountEntry, type Effort, type HandoffChoice, type UsageInfo, type CliModelList, type DelegateModelList, type VideoErrorCode, type VideoSettings, type EvolveApplyInput, type EvolveReportInput, type IssueLayer, type IssueStatus } from '@cosyee/shared';
 import type { AgyAccounts } from './accounts/agy.js';
 import type { CodeBuddyAccounts } from './accounts/codebuddy.js';
 import type { CheckinService } from './checkin/index.js';
@@ -89,10 +89,10 @@ import { type ComponentUpdater, componentRoutes } from './components/updater.js'
 import { KeepLoginConflict, type KeepLoginService } from './browser/keepLogin.js';
 import { setAccountMaxRuns } from './accountMaxRunsRoute.js';
 import {
-  familyForGroup, isAccountDeltaChain, isAccountDeltaEnvelope,
-  type AccountFamily, type AccountKey, type AccountLogin, type AccountMutationResult,
+  familyForGroup, type AccountFamily, type AccountKey, type AccountLogin,
 } from '@cosyee/shared';
-import { accountUseCount } from './accounts/account-purge.js';
+import { readAccountUsage } from './accountUsage.js';
+import { beginAccountMutation, writeJson } from './accountMutation.js';
 import { accountKey, mutateAccount, requireAccount, snapshotRead, type AccountSnapshots } from './accountSnapshotRoute.js';
 import {
   agyListOutput, agyTestOutput, claudeListOutput, codexListOutput, kiroLoginError, kiroLoginOutput,
@@ -179,6 +179,8 @@ export interface HttpDeps {
   /** 多账号；不传则账号相关接口返回 404（旧测试） */
   accounts?: Accounts;
   accountSnapshots?: AccountSnapshots;
+  /** 生产装配必传。仅不测试管理路由的独立 HTTP 夹具省略。 */
+  manageRoutes?: ReturnType<typeof import('./accounts/manageRoutes.js').createManageRoutes>;
   /** Antigravity（agy）多账号；不传则 agy 账号相关接口返回 404（旧测试） */
   agyAccounts?: AgyAccounts;
   /** Codex 多账号；不传则 codex 账号相关接口返回 404（旧测试） */
@@ -315,16 +317,6 @@ function loginOpenedPage(name: string): string {
 
 export function sendJson(res: ServerResponse, status: number, body: unknown): void {
   writeJson(res, status, JSON.stringify(body ?? null));
-}
-
-function writeJson(res: ServerResponse, status: number, s: string): void {
-  res.writeHead(status, {
-    'content-type': 'application/json; charset=utf-8',
-    'content-length': Buffer.byteLength(s),
-    'cache-control': 'no-store',
-    'x-content-type-options': 'nosniff',
-  });
-  res.end(s);
 }
 
 const gzip = promisify(zlib.gzip);
@@ -570,49 +562,7 @@ export function createHandler(deps: HttpDeps) {
     }
   };
 
-  function completeDeltas({ revision, delta, deltas }: AccountMutationResult, since: number): AccountMutationResult {
-    // 单帧可跨版本，历史链必须从 since 起逐版连续，不能混用两种回执。
-    if (delta === null && isAccountDeltaChain(deltas, revision, since)) return { revision, delta, deltas };
-    if (deltas === undefined && isAccountDeltaEnvelope(delta) &&
-        delta.baseRevision === since && delta.revision === revision) return { revision, delta };
-    return { revision, delta: null };
-  }
-
-  // 业务成功后才生成回执。投影服务此时可能已停止，不能让客户端重试已提交的写入。
-  function beginAccountMutation(service: AccountSnapshots) {
-    const since = snapshotRead(() => service.revision());
-    if (!Number.isSafeInteger(since) || since < 0) throw new HttpError(503, '账号快照暂不可用');
-    function receipt(): AccountMutationResult {
-      let committed: number | undefined;
-      try {
-        const { revision, delta, deltas } = service.result(since);
-        if (Number.isSafeInteger(revision) && revision >= since) {
-          committed = revision;
-          // 停机时服务仍可能确认提交版本，只有投影仍可用时才发送增量。
-          if (service.revision() === revision) return completeDeltas({ revision, delta, deltas }, since);
-          committed = undefined;
-        }
-      } catch { /* 下方从已提交的库读取版本 */ }
-      try {
-        return { revision: deps.store.accountDb.revision, delta: null };
-      } catch {
-        // 关停也可能已经关闭 SQLite，此时只可使用服务确认过的版本。
-        if (committed !== undefined) return { revision: committed, delta: null };
-        throw new HttpError(503, '账号快照暂不可用');
-      }
-    }
-    return (res: ServerResponse, extra: { value: unknown } | { refreshed?: false }) => {
-      const result = receipt();
-      let body: string;
-      try {
-        body = JSON.stringify({ ...extra, ...result });
-      } catch {
-        // 帧外层合法也可能含无法序列化的嵌套值。写响应头前整批丢弃，保留业务结果。
-        body = JSON.stringify({ ...extra, revision: result.revision, delta: null });
-      }
-      writeJson(res, 200, body);
-    };
-  }
+  const dbRevision = () => deps.store.accountDb.revision;
 
   // 旧客户端保留原响应；整表回执在增量模式只确认成功。
   function accountReply(res: ServerResponse, method: string, q: URLSearchParams) {
@@ -625,7 +575,7 @@ export function createHandler(deps: HttpDeps) {
     }
     const service = deps.accountSnapshots;
     if (!service) throw new HttpError(503, '账号快照暂不可用');
-    const finish = beginAccountMutation(service);
+    const finish = beginAccountMutation(service, dbRevision);
     return <T>(value: T, listOutput?: (list: T) => T) => {
       // listReceipt 的 getter 会生成整表，增量回执不能读取它。
       finish(res, { value: listOutput ? { ok: true } : value });
@@ -1554,7 +1504,7 @@ export function createHandler(deps: HttpDeps) {
         if ((req as AuthedRequest).authKind !== 'session' || req.headers['x-cosyee-agent-token'] !== undefined) {
           throw new HttpError(403, '仅允许界面会话继续登录');
         }
-        if (q.size !== 1 || q.get('loginOnly') !== '1') throw new HttpError(400, 'loginOnly 不合法');
+        if (q.get('loginOnly') !== '1' || q.size !== (['host', 'vm'].includes(q.get('place') ?? '') ? 2 : 1)) throw new HttpError(400, 'loginOnly 不合法');
         return sendJson(res, 200, kiroLoginCall(() => {
           if (typeof kiro.loginStatus !== 'function') throw new HttpError(503, '无法读取 Kiro 登录状态');
           const status = kiro.loginStatus(q.get('place') === 'vm' ? 'vm' : 'host');
@@ -1833,7 +1783,8 @@ export function createHandler(deps: HttpDeps) {
       if (p === '/api/browser/profile-tabs') assertVaultUnlocked(req, deps.vault);
       const agent = (req as IncomingMessage & { authKind?: string }).authKind === 'agent';
       const body = method === 'POST' && p !== '/api/browser/file' ? await readJson(req, BODY_LIMIT, true) : {};
-      return sendJson(res, 200, await deps.vmBrowser.request(method, p, body, agent));
+      return sendJson(res, 200, await deps.vmBrowser.request(method, p, body, agent,
+        id => deps.manageRoutes!.allowLoginPage(req, (req as AuthedRequest).authKind, id)));
     }
     if (method === 'GET' && p === '/api/browser') return sendJson(res, 200, browser.status());
     if (method === 'GET' && p === '/api/browser/profile-tabs') {
@@ -3343,6 +3294,10 @@ export function createHandler(deps: HttpDeps) {
     const q = url.searchParams;
     let m: RegExpExecArray | null;
 
+    if (p.startsWith('/api/manage/')) {
+      await deps.manageRoutes!(req, res, url, (req as AuthedRequest).authKind);
+      return;
+    }
     if (p === '/api/vm-policy') {
       if ((req as AuthedRequest).authKind !== 'session' || req.headers['x-cosyee-agent-token'] !== undefined) throw new HttpError(403, '虚拟机策略仅限界面会话');
       const vm = deps.vmPolicy;
@@ -4170,7 +4125,7 @@ export function createHandler(deps: HttpDeps) {
       if (q.size) throw new HttpError(400, '账号请求不支持查询参数');
       if (method === 'GET') return sendJsonMaybeGzip(req, res, 200, snapshotRead(() => service.snapshot()));
       const raw = await readRaw(req, 4096, '账号请求体超过 4KB');
-      const finish = beginAccountMutation(service);
+      const finish = beginAccountMutation(service, dbRevision);
       const refreshed = await mutateAccount(deps, service, p, raw);
       return finish(res, refreshed === false ? { refreshed } : {});
     }
@@ -4491,22 +4446,11 @@ export function createHandler(deps: HttpDeps) {
       if (!isAccountFamily(family)) throw new HttpError(400, 'family 不合法');
       if (typeof id !== 'string' || !(id === 'default' || ACCOUNT_ID_RE.test(id))) throw new HttpError(400, 'id 不合法');
       const key = { family, id };
-      const usage = snapshotRead((): AccountUsage => {
+      const usage = snapshotRead(() => {
         const db = deps.store.accountDb;
         const row = db.get(key);
-        const visible = row && row.removedAt === null && row.hiddenIdentity === undefined;
-        const view = visible ? accountUsageView(key) : undefined;
-        const boundSessions = family === 'claude' ? deps.store.boundSessionCount(id) : 0;
-        const source = family === 'claude' ? deps.accounts : family === 'pi' ? undefined : deps[`${family}Accounts`];
-        const running = family === 'pi' ? deps.piAccounts?.running(id) : source?.runningCount(id);
-        // 同一任务可同时持有租约、计入运行池；普通后台采集不属于运行任务。
-        return {
-          running: Math.max(view?.running ?? 0, running ?? 0, accountUseCount(db, key, 'operation')),
-          boundSessions,
-          isDefault: view?.isDefault ?? false,
-          ...(view?.isDefault ? { nextDefault: view.nextDefault ?? null } : {}),
-          delegateDefault: view?.delegateDefault ?? [],
-        };
+        return readAccountUsage(deps, db, key, id => deps.store.boundSessionCount(id),
+          !!row && row.removedAt === null && row.hiddenIdentity === undefined);
       });
       return sendJson(res, 200, usage);
     }

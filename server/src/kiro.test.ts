@@ -333,6 +333,7 @@ function makeHarness(opts: {
   let nextPort = 29100;
   const kiro = new KiroService({
     accounts: {
+      accountDb: store.accountDb, loginCommitted: vi.fn(),
       listKiroAccounts: () => accounts.listKiroAccounts(),
       allocateNewDir: () => accounts.allocateKiroDir(),
       existingKiroDir: (id) => accounts.existingKiroDir(id),

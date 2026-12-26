@@ -47,7 +47,7 @@ export interface KiroVmLoginBridge {
   /** 在账号的沙箱里运行一条 kiro-cli 命令 */
   start(accountId: string, signal: AbortSignal, args: string[]): Promise<DriverProcess>;
   /** 登记登录页。真实地址只经 page 读取，返回给界面的是 url */
-  page(login: { accountId: string; label: string; loginId: string; page(): string | null }): { url: string; end(): Promise<void> };
+  page(login: { accountId: string; label: string; loginId: string; flowId?: string; page(): string | null }): { url: string; end(): Promise<void> };
 }
 
 export interface KiroVmLoginOptions {
@@ -323,7 +323,7 @@ export class KiroVmLogin {
         }
         page = found.url;
         try {
-          const shown = this.o.vm.page({ accountId: id, label: job.label ?? id, loginId: state.loginId, page: () => page });
+          const shown = this.o.vm.page({ accountId: id, label: job.label ?? id, loginId: state.loginId, flowId: job.attempt?.ctx.flowId, page: () => page });
           endPage = shown.end;
           state.url = shown.url;
           state.status = 'waiting';

@@ -72,6 +72,7 @@ export interface AgyAccountRef {
 
 export interface AgyAccountsDeps {
   store: StateStore;
+  activeStagingDirs?(): ReadonlySet<string>;
   /** 不能从本机替这个账号联网的原因；没给就不限制 */
   hostBlocked?: (accountId: string) => string | undefined;
   /** 某账号正在执行的委派任务数 */
@@ -514,7 +515,8 @@ export class AgyAccounts {
   init(): void {
     const id = this.activeId();
     if (this.s.active !== id) this.deps.store.accountDb.write([{ op: 'active', family: 'agy', id }]);
-    const activeLoginDirs = this.login ? new Set([pathKey(this.login.loginDir)]) : undefined;
+    const activeLoginDirs = new Set(this.deps.activeStagingDirs?.());
+    if (this.login) activeLoginDirs.add(pathKey(this.login.loginDir));
     cleanupStagingDirs({
       roots: [agyAccountsRoot(), isolatedAccountsRoot('agy')],
       family: 'agy',
@@ -1767,7 +1769,7 @@ export class AgyAccounts {
       else {
         let page: string | null = null;
         try {
-          const shown = vm.page({ accountId: id, label: job.label || this.find(id)?.label || id, loginId: job.state.loginId, page: () => page });
+          const shown = vm.page({ accountId: id, label: job.label || this.find(id)?.label || id, loginId: job.state.loginId, flowId: job.attempt?.ctx.flowId, page: () => page });
           endPage = shown.end;
           this.watchLogin(job, proc.child, url => { page = url; return shown.url; });
           limit(this.loginTimeoutMs);

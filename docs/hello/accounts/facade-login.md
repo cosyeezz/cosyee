@@ -1,6 +1,11 @@
 ---
 paths:
   - shared/src/manage.ts
+  - server/src/accountManagement.ts
+  - server/src/accountMutation.ts
+  - server/src/accountUsage.ts
+  - server/src/egress/accountNetwork.ts
+  - server/src/accounts/manageRoutes.ts
   - server/src/accounts/types.ts
   - server/src/accounts/codex.ts
   - server/src/accounts/facade.ts
@@ -14,7 +19,7 @@ paths:
 
 # 账号门面、登录流程与暂存清理
 
-- 门面必传同一 `TopologyService` 的 `loginTargets`、`checkRoute`、`readNetworkBinding`、`setNetworkBinding` 和 `clearNetworkBinding`。本机只登记，不核验虚拟机。虚拟机在已有登录占用下核验出口；分配目录后登记，协议完成或终止立即释放，重复确认不保留沙箱。仅登录启动器和登录浏览器读临时映射，普通位置解析与账号列表不读。原账号的会话、网络分组不随尝试变化。
+- `server.ts` 通过 `assembleAccountManagement` 建一份门面和一套管理路由。没有拓扑时仍能管理本机账号；`accountNetwork` 拒绝虚拟机登录目标和绑定写入，绑定读取返回不可读，不自动改成本机或直连。正常启动时门面必传同一 `TopologyService` 的 `loginTargets`、`checkRoute`、`readNetworkBinding`、`setNetworkBinding` 和 `clearNetworkBinding`。本机只登记，不核验虚拟机。虚拟机在已有登录占用下核验出口；分配目录后登记，协议完成或终止立即释放，重复确认不保留沙箱。仅登录启动器和登录浏览器读临时映射，普通位置解析与账号列表不读。原账号的会话、网络分组不随尝试变化。
 - Claude、Agy、Kiro 的虚拟机登录使用登录专用沙箱，挂载登记目录。登录页必须在登记后调用 `beginLogin`，身份绑定本次临时出口，不能跨重试复用。未登记拒绝启动，包括仍走旧接口的虚拟机登录。
 - 原始绑定读结果原样传给写方法的 `expected`，不要复制。绑定在账号写库前经预览、占用门禁和版本核对落盘，取得独占的那一刻再查一次占用，有会话刚进入就报冲突、不停掉它（只有用户确认过影响的拓扑应用才会停会话），写库失败按旧分组补偿；并发变化则拒绝覆盖并报警。崩溃后仅有绑定而无账号行不能取得位置。在账号库迁移完成且账号清单可用后，复核缺失成员再解除，不能在登录提交中或清单降级时批量清理。
 
@@ -32,9 +37,10 @@ paths:
 
 - **共用与服务端类型**：对外类型与无环境依赖常量统一位于 `shared/src/manage.ts`（经 `shared/src/index.ts` 导出），包含 8 种 `AccountKind`、`ACCOUNT_KIND_FAMILY`、`ACCOUNT_KIND_ENGINE`、`ACCOUNT_KIND_CONTINUITY`、`AccountPlace`、`Route`、`AccountCapabilities`、`AccountActionPayloadMap`、`LoginFlowStatus/View/Summary/Event`、`LoginInProgressInfo`、`RouteChangeResult`（含 `duplicate` 分支）、`RouteChangeOptions` 等；`server/src/accounts/types.ts` 定义服务端适配器契约（含 `defaultAccountDir()`）、`AccountBusyFault` 与 `resolveSupportedPlaces`（唯一读取 7b `ROUTE_HOST_ONLY_ENGINES`），无转出、无两份定义。
 - **备注清洗**：`accounts/label.ts` 的 `cleanLabel` 是唯一规则（压成一行、去首尾空白、最多 40 字），各管理器和门面提交都用它，与账号库校验上限一致。
-- **管理器装配**：`adapters/managers.ts` 的 `createManagerAdapterDeps` 连接现有管理器、`cliModels`、`engineModels` 和账号观测。额度按需调用 `AccountService.refresh` 后读取已有观测及采样时间，不自行采集。清空显式默认走管理器串行写入及通知，Codex 切回本机默认。尚未接入生产入口；装配时须把 Kiro 的 `accounts.accountDb`、`accounts.loginCommitted(id, relogin)` 改为必填（目前任一缺失时门面登录直接报错，不退回旧通知），复用账号刷新及重登进程缓存失效通知。混合位置下的旧服务级 `isolated` 判断仍待 7b 按账号位置替换。
+- **管理器装配**：`adapters/managers.ts` 的 `createManagerAdapterDeps` 连接现有管理器、`cliModels`、`engineModels` 和账号观测。额度按需调用 `AccountService.refresh` 后读取已有观测及采样时间，不自行采集。清空显式默认走管理器串行写入及通知，Codex 切回本机默认。Kiro 必传 `accounts.accountDb`、`accounts.loginCommitted(id, relogin)`。新增后重置提供方；重登由账号代次变化作废令牌和提供方，提交回调重置两个引擎并刷新投影、登录缓存和账号通知。混合位置下的旧服务级 `isolated` 判断仍待 7b 按账号位置替换。
 - **适配器**：`server/src/accounts/adapters/` 为七类账号（含 `api` 子适配器）提供薄封装，统一要求必填依赖（`inspectDir`、`beginLogin`、`remove`、`setActive`、`setLabel`、`test`、`models`、动作回调及有额度类型的 `fetchRawQuota`），并实现 `defaultAccountDir()`（`claude` / `codex` 返回真实默认目录，其余类型明确报错），不保留「尚未装配」默认值。
-- **管理 HTTP**：`server/src/accounts/manageRoutes.ts` 的 `createManageRoutes({ facade, beginAccountMutation })` 每个门面只创建一次，传入请求、响应、URL 和认证类型。仅允许无代理令牌的界面会话；登录发起者以请求头的 SHA-256 摘要识别，其他窗口只能看摘要、取消。`loginPush` 生成广播状态，装配时须排除代理。账号写入复用增量回执，登录和换位置不因请求断开而取消。未接入生产 HTTP。
+- **管理 HTTP**：`server/src/accounts/manageRoutes.ts` 的 `createManageRoutes({ facade, beginAccountMutation })` 每个门面只创建一次，传入请求、响应、URL 和认证类型。仅允许无代理令牌的界面会话；登录发起者以请求头的 SHA-256 摘要识别，其他窗口只能看摘要、取消。`loginPush` 生成的 `accounts.login` 不发给代理。`GET /api/manage/logins/:flowId/open` 与通用浏览器打开登录页都要复核发起者。写入共用 `accountMutation.ts` 增量回执，登录和换位置不因请求断开而取消。关停先等待门面释放活动流程，再关管理器和库；六族清理跳过门面活跃暂存目录。
+- `accountUsage.ts` 取快照、运行池和操作租约最大值；可见行缺计数或读取失败时拒绝变更。更新并发上限先提交，再改委派名额并通知。
 - **共用校验与来源**：`server/src/accounts/manageMutations.ts` 供旧路由与门面共用展示组、显示、并发上限校验。门面必传 `updateLimit`（更新委派名额）和 `management`（由 `adapters/managers.ts` 的 `createManagementSources` 连接去重、导入状态、模型映射和预览）。
 - **账号归属**：`accounts/record-kind.ts` 的 `kindOfRecord` 供适配器、门面和墓碑共用。CodeBuddy 来源账号仍属 `codebuddy`，生成的 Claude 主账号按 `api` 管理，可改映射、标签和备注，但不能编辑接口或重登，需到来源账号登录。委派默认按组和编号共同匹配。
 - **查询安全**：普通 API、Pi 列表和能力目录丢弃含地址或当前密钥的模型 ID；不足 8 位的占位密钥只比对整串，免得误删正常模型。诊断按账号共享在途任务，单个请求断开只结束自己的等待，最后一个等待者离开才取消底层查询；取消会终止整棵进程树并等它退出才归还账号占用，此时新来的请求等旧诊断收尾后重新发起。Claude 模型表是共用缓存，断开只结束等待。账号类型不支持的操作抛 `accounts/refusal.ts` 的 `AccountRefusal`，管理路由原样返回原因，其他错误只给通用说明。其他界面取消登录只收到状态。
@@ -65,9 +71,9 @@ paths:
 ## 踩坑
 
 - 架构规则 R4 扫描 `===`/`!==`/`case` 与引擎名字面量的比较，适配器 `ownsRecord` 与 `database.ts` 必须通过 `familyOfKind(kind)` 或 `localFamilies.includes(...)` 比较而非硬编码字面量。
-- 架构规则 R6 禁止通过已有生产文件转出来掩盖未接入的新文件，本段未接入生产的文件（`accounts/manageRoutes.ts`、`accounts/facade.ts`、`accounts/loginFlow.ts` 及 `accounts/adapters/*`）如实登记在 `server/src/architecture/exceptions.json`，待生产装配后收缩。
+- 门面、管理路由、登录流程及适配器已接入生产，已从架构规则 R6 的未装配例外中移除。
 - `AccountDatabase.transaction(false, ...)` 捕获异常后会统一包装成通用提示，`resolveMovedTo` 需在事务内返回判别结果并在事务外抛出具体的成环/缺失错误。
 
 ## 关键变更
 
-- 块 8a 第一段仅落地适配器、门面、登录流程、暂存与数据库 `moved_to`，不改 `http.ts` / `server.ts` 路由，旧路由依赖的 `createPending` / `createPendingKiro` 及 `http.ts` 旧停用逻辑留至第二段统一删除。
+- 服务端切换第一轮保留原路由和旧登录任务，未将旧地址转发到新入口；下一轮删旧路由并迁移测试。

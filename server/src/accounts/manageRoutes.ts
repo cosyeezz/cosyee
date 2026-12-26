@@ -16,6 +16,7 @@ import { normalizeApiTag, normalizeModelMap } from './api-config.js';
 type Body = Record<string, unknown>;
 export interface ManageRouteDeps {
   facade: AccountFacade;
+  openLogin?(flowId: string): Promise<{ profile: string; name: string; targetId: string }>;
   beginAccountMutation(): (res: ServerResponse, extra: { value: unknown }) => void;
 }
 
@@ -155,7 +156,7 @@ export function loginPush(event: LoginFlowEvent) {
 }
 
 /** 每个门面只创建一次；未命中前缀时交还外层路由。 */
-export function createManageRoutes({ facade: f, beginAccountMutation }: ManageRouteDeps) {
+export function createManageRoutes({ facade: f, beginAccountMutation, openLogin }: ManageRouteDeps) {
   const owners = new Map<string, Buffer>();
   function remember(view: LoginFlowView, hash: Buffer) {
     for (const id of owners.keys()) if (!f.getLogin(id)) owners.delete(id);
@@ -165,7 +166,7 @@ export function createManageRoutes({ facade: f, beginAccountMutation }: ManageRo
     const owner = owners.get(id);
     return !!owner && timingSafeEqual(owner, hash);
   }
-  return async function handle(req: IncomingMessage, res: ServerResponse, url: URL, authKind: string | null | undefined): Promise<boolean> {
+  async function handle(req: IncomingMessage, res: ServerResponse, url: URL, authKind: string | null | undefined): Promise<boolean> {
     if (!url.pathname.startsWith('/api/manage/')) return false;
     res.setHeader('Cache-Control', 'no-store');
     if (authKind !== 'session' || req.headers['x-cosyee-agent-token'] !== undefined) {
@@ -211,12 +212,15 @@ export function createManageRoutes({ facade: f, beginAccountMutation }: ManageRo
             remember(view, hash); send(view);
           }
         } else {
-          if (parts.length !== (get ? 2 : 3)) bad();
+          if (parts.length !== (get && id !== 'open' ? 2 : 3)) bad();
           const view = f.getLogin(key);
           if (!view) throw new HttpError(404, '登录不存在');
           const own = mine(key, hash);
           if (!own && id !== 'cancel') json(res, 403, { error: '其他界面发起的登录', code: 'login-owned-elsewhere' });
-          else if (get) send(view);
+          else if (get && id === 'open') {
+            if (!openLogin || view.route.place !== 'vm') throw new HttpError(404, '登录页不存在');
+            send(await openLogin(key));
+          } else if (get) send(view);
           else switch (id) {
             case 'cancel': {
               fields(b); const result = await f.cancelLogin(key);
@@ -321,5 +325,10 @@ export function createManageRoutes({ facade: f, beginAccountMutation }: ManageRo
     } catch (e) { fail(res, e); }
     finally { res.off('close', abort); }
     return true;
-  };
+  }
+  return Object.assign(handle, {
+    allowLoginPage(req: IncomingMessage, authKind: string | undefined, flowId: string) {
+      return authKind === 'session' && req.headers['x-cosyee-agent-token'] === undefined && mine(flowId, client(req));
+    },
+  });
 }

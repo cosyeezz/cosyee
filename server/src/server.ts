@@ -77,7 +77,8 @@ import { createLoginStore } from './vault/loginStore.js';
 import { createSnapshotService } from './vault/snapshotService.js';
 import { setBrowserCallerReleaser, setBrowserSessionLookup } from './browser/caller.js';
 import { BrowserManager } from './browser/manager.js';
-import { loginPagePath, VmBrowserEntry } from './browser/vm/entry.js';
+import { assembleAccountManagement, canReceiveGlobal, kiroLoginCommitted } from './accountManagement.js';
+import { legacyLoginPagePath, loginPagePath, VmBrowserEntry } from './browser/vm/entry.js';
 import { ensureBrowserPlugin, shq } from './browser/skill.js';
 import { ensureSocialPlugin } from './social/skill.js';
 import { createAgyAdapter } from './components/agy.js';
@@ -1803,10 +1804,15 @@ async function assembleServer(
     ? mainCount('claude') + claudeDelegates()
     : running({ family: 'claude', id });
   // 登录页的真实地址只经虚拟机浏览器打开，返回给界面的是本实例的地址
-  const vmLoginPage = (type: LoginProfileType): VmLogin['page'] => ({ accountId, label, loginId, page }) => ({
-    url: `${loginPagePath(loginId)}?profile=${loginProfileId(type, accountId)}`,
-    end: vmBrowser ? vmBrowser.beginLogin(type, accountId, label, loginId, page) : async () => {},
-  });
+  const vmLoginPage = (type: LoginProfileType): VmLogin['page'] => ({ accountId, label, loginId, flowId, page }) => {
+    if (!flowId) return {
+      url: `${legacyLoginPagePath(loginId)}?profile=${loginProfileId(type, accountId)}`,
+      end: vmBrowser.beginLogin(type, accountId, label, loginId, page),
+    };
+    const target = topology?.loginTargets.lookup({ machine: placement.routing.machine, type, accountId });
+    if (!target?.namespaceId || target.flowId !== flowId || target.lifetime.aborted) throw fault('CONFLICT', '登录目标已失效');
+    return { url: loginPagePath(flowId), end: vmBrowser.beginLogin(type, accountId, label, flowId, page, true) };
+  };
   const vmLoginReady = (type: string) => (id: string) =>
     !!placement.routing.bindings.namespaceOf({ machine: 'local', type, accountId: id });
   const accountTestDeps: AccountTestDeps = {
@@ -1827,8 +1833,11 @@ async function assembleServer(
       accountKind: (b, id) => isDelegateBackendId(b) ? textAccountKind(b, id) : undefined,
     }),
   };
+  // 管理器首次 init 在装配之前；后续重扫必须保护门面尚未提交的目录。
+  let management: ReturnType<typeof assembleAccountManagement> | undefined;
+  const activeStagingDirs = () => management?.facade.activeStagingDirs() ?? new Set<string>();
   accounts = new Accounts({
-    store,
+    store, activeStagingDirs,
     boundAccount: (sid) => sessionStore.boundClaudeAccount(sid),
     boundClaudeAccountIds: () => sessionStore.boundClaudeAccountIds(),
     hostBlocked: id => accounts?.isKiro(id) ? kiroBlocked(id) : hostGate('claude', id),
@@ -1900,6 +1909,7 @@ async function assembleServer(
   let stopUsage: (() => Promise<void>) | undefined;
   onStartupFailure(async () => {
     try {
+      await management?.facade.dispose();
       await stopUsage?.();
       detachAccounts();
       unsubQuota();
@@ -1914,6 +1924,12 @@ async function assembleServer(
   accounts.init();
   kiro = new KiroService({
     accounts: {
+      accountDb,
+      loginCommitted: kiroLoginCommitted({
+        project: () => notifyProjection?.(['claude']), invalidate: id => accounts!.invalidateLoginCache(id),
+        resetProviders, reset: (type, id) => dual.opened?.reset(type, id),
+        notifyAccount: reload => manager.notifyAccount(reload), notifySubagentAccounts,
+      }),
       placeOf: id => store.accountDb.placeOf({ family: 'claude', id }),
       hostBlocked: kiroBlocked,
       listKiroAccounts: () => accounts!.listKiroAccounts(),
@@ -1990,7 +2006,7 @@ async function assembleServer(
   };
   process.once('exit', onExitProxy);
   agyAccounts = new AgyAccounts({
-    store,
+    store, activeStagingDirs,
     hostBlocked: hostBlocked('agy'),
     // 这时其他账号服务还没建好，不能在这里取引擎，登录时才取。
     vmLogin: {
@@ -2026,7 +2042,7 @@ async function assembleServer(
   });
   agyAccounts.init();
   codexAccounts = new CodexAccounts({
-    store,
+    store, activeStagingDirs,
     hostBlocked: hostBlocked('codex'),
     isVmAccount: isVmAccount('codex'),
     loginBlocked: loginBlocked('codex'),
@@ -2053,7 +2069,7 @@ async function assembleServer(
   });
   codexAccounts.init();
   codebuddyAccounts = new CodeBuddyAccounts({
-    store,
+    store, activeStagingDirs,
     hostBlocked: hostBlocked('codebuddy'),
     loginBlocked: loginBlocked('codebuddy'),
     running: (id) => running({ family: 'codebuddy', id }),
@@ -2069,7 +2085,11 @@ async function assembleServer(
         list.find(m => m.isDefault)?.id ?? null,
       ),
     }),
-    onChanged: () => { notifyProjection?.(['codebuddy']); notifyCodeBuddyChanged(); },
+    onChanged: () => {
+      codebuddyAccounts?.localImportStatus();
+      notifyProjection?.(['codebuddy']);
+      notifyCodeBuddyChanged();
+    },
     creditsOf: (id) => checkin?.getBalanceSnapshot(id) ?? null,
     refreshCredits: (id) => checkin?.refreshBalanceThrottled(id) ?? Promise.resolve(false),
     quotaFile: path.join(opts.stateFile ? path.dirname(opts.stateFile) : cosyeeHome(), 'codebuddy-quota.json'),
@@ -2211,7 +2231,7 @@ async function assembleServer(
     cacheDir: () => path.join(dataHome(), 'cache', 'address'),
   });
   dshAccounts = new DshAccounts({
-    store,
+    store, activeStagingDirs,
     hostBlocked: hostBlocked('dsh'),
     loginBlocked: loginBlocked('dsh'),
     running: (id) => running({ family: 'dsh', id }),
@@ -2235,7 +2255,7 @@ async function assembleServer(
   });
   dshAccounts.init();
   piAccounts = new PiAccounts({
-    store,
+    store, activeStagingDirs,
     hostBlocked: hostBlocked('pi'),
     isVmAccount: isVmAccount('pi'),
     loginBlocked: loginBlocked('pi'),
@@ -2362,16 +2382,20 @@ async function assembleServer(
       if (listening) setImmediate(() => { void stop().catch(() => console.error('[accounts] 账号库失效，服务关闭异常')); });
     },
     families: () => {
+      const flows = management?.facade.listLogins() ?? [];
       const state = (family: keyof typeof sources) => {
-        const status = sources[family].currentLogin()?.status;
-        const login = status === 'starting' || status === 'waiting' ? { status, accountId: null } : null;
+        const flow = flows.find(item => item.family === family);
+        const login = flow ? {
+          status: flow.status === 'preparing' || flow.status === 'installing' ? 'starting' as const : 'waiting' as const,
+          accountId: flow.accountId ?? flow.targetAccountId,
+        } : null;
         return { installed: environment[family].installed, duplicates: 0, login };
       };
       const claude = store.state.delegateDefaultAccounts.claude;
       return {
         claude: { ...state('claude'), ...(claude && { subagent: { claude } }) },
         agy: state('agy'), codex: state('codex'), pi: state('pi'), dsh: state('dsh'),
-        codebuddy: { ...state('codebuddy'), localImport: { available: false, nickname: null, added: false } },
+        codebuddy: { ...state('codebuddy'), localImport: sources.codebuddy.cachedImportStatus() },
       };
     },
     running,
@@ -2708,7 +2732,31 @@ async function assembleServer(
   let observability: ObservabilityHost | undefined;
   // 不在共享 HttpDeps 上切换状态。请求头只用于选择入口；两个入口仍各自校验实际身份的绑定。
   const browserRequest = new AsyncLocalStorage<boolean>();
+  const onDelegateDefaultChanged = (group: DelegateAccountGroup) => {
+    notifySubagentAccounts();
+    switch (group) {
+      case 'claude': case 'api': case 'kiro': manager.notifyAccount(false); break;
+      case 'kirocli': manager.notifyAccount(false); manager.notifyKirocli(); break;
+      case 'agy': manager.notifyAgy(); break;
+      case 'codex': manager.notifyCodex(); break;
+      case 'codebuddy': manager.notifyCodeBuddy(); break;
+      case 'dsh': manager.notifyDsh(); break;
+      case 'pi': manager.notifyPi(); break;
+    }
+  };
+  const unavailable = async (): Promise<never> => { throw fault('ENGINE_UNAVAILABLE', '网络配置不可用'); };
+  management = assembleAccountManagement({
+    topology, routeResolver: placement.routing.route,
+    vmLifecycle: owned?.vmLifecycle ?? topology?.lifecycle ?? {
+      acquire: unavailable, start: unavailable, status: () => ({ kind: 'none', state: 'unsupported', reason: '网络配置不可用' }),
+    },
+    sources: { ...sources, accounts, kiro, accountDb, accountSnapshots, cliModels, engineModels },
+    boundSessionCount: id => store.boundSessionCount(id), onDelegateDefaultChanged,
+    broadcast: msg => broadcastGlobal(msg), openLogin: id => vmBrowser.openLogin(id, true),
+  });
+  const { facade: accountFacade, manageRoutes } = management;
   const handler = createHandler({
+    manageRoutes,
     vmPolicy: opened?.problem ? undefined : owned?.vmLifecycle,
     features: featureApi(store, settings),
     engineApi: {
@@ -2744,35 +2792,7 @@ async function assembleServer(
     },
     delegateModels: (cwd, refresh, backend, account) =>
       delegateBackends[backend].models({ cwd, refresh, ...(account ? { accountId: account } : {}) }),
-    onDelegateDefaultChanged: (group: DelegateAccountGroup) => {
-      notifySubagentAccounts();
-      switch (group) {
-        case 'claude':
-        case 'api':
-        case 'kiro':
-          manager.notifyAccount(false);
-          break;
-        case 'kirocli':
-          manager.notifyAccount(false);
-          manager.notifyKirocli();
-          break;
-        case 'agy':
-          manager.notifyAgy();
-          break;
-        case 'codex':
-          manager.notifyCodex();
-          break;
-        case 'codebuddy':
-          manager.notifyCodeBuddy();
-          break;
-        case 'dsh':
-          manager.notifyDsh();
-          break;
-        case 'pi':
-          manager.notifyPi();
-          break;
-      }
-    },
+    onDelegateDefaultChanged,
     port: () => actualPort,
     version: opts.version ?? readVersion(),
     webDist,
@@ -2887,7 +2907,7 @@ async function assembleServer(
   broadcastGlobal = (msg) => {
     const raw = JSON.stringify(msg);
     for (const ws of wss.clients) {
-      if (msg.t === 'engine.topology' && agentSockets.has(ws)) continue;
+      if (!canReceiveGlobal(msg, agentSockets.has(ws))) continue;
       if (ws.readyState === WebSocket.OPEN) {
         try {
           push(ws, raw);
@@ -3157,6 +3177,7 @@ async function assembleServer(
 
   function stop(): Promise<void> {
     stopping ??= (async () => {
+      await accountFacade.dispose();
       detachAccounts();
       for (const provider of usages.values()) provider.reset();
       for (const provider of modelLists.values()) provider.stop();

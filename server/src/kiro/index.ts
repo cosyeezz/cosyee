@@ -40,8 +40,8 @@ const PLACE_MISMATCH = '账号目录与运行位置不符';
 export interface KiroServiceAccounts extends KiroAccountHooks {
   placeOf?(id: string): 'host' | 'vm' | null | undefined;
   /** 门面提交必须与迁移使用同一账号库。 */
-  accountDb?: AccountDatabase;
-  loginCommitted?(id: string, relogin: boolean): void;
+  accountDb: AccountDatabase;
+  loginCommitted(id: string, relogin: boolean): void;
   /** 全部 Kiro 账号的 { id, dir, label } 列表 */
   listKiroAccounts(): Array<{ id: string; dir: string; label: string }>;
   /** 写入时原子复核账号、代次及未手工定制；仅实际变更返回 true。 */

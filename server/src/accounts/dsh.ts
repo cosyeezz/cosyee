@@ -126,6 +126,7 @@ interface LoginJob {
 
 export interface DshAccountsDeps {
   store: StateStore;
+  activeStagingDirs?(): ReadonlySet<string>;
   /** 不能从本机替这个账号联网的原因；没给就不限制 */
   hostBlocked?: (accountId: string) => string | undefined;
   /** 不能在本机重新登录的原因；添加新账号不检查 */
@@ -374,7 +375,8 @@ export class DshAccounts {
   init(): void {
     const id = this.activeId();
     if (id !== this.s.active) this.db.write([{ op: 'active', family: 'dsh', id }]);
-    const activeLoginDirs = this.login ? new Set([pathKey(this.login.loginDir)]) : undefined;
+    const activeLoginDirs = new Set(this.deps.activeStagingDirs?.());
+    if (this.login) activeLoginDirs.add(pathKey(this.login.loginDir));
     cleanupStagingDirs({
       roots: [dshAccountsRoot()],
       family: 'dsh',

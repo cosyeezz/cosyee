@@ -256,6 +256,7 @@ describe('HTTP 路由：单会话切换 / 取消 / 强停 / 已删路由 / quota
       sessions,
       manager,
       accountSnapshots,
+      codexAccounts: { runningCount: () => 0 } as never,
       account: { get: async () => null },
       accounts,
       usage: { get: async () => null },
