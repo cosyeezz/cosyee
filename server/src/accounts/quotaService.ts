@@ -3,7 +3,17 @@ import { mergeClaudeEvent } from '../usage.js';
 import type { AccountService } from './account-service.js';
 
 type Result = UnifiedQuotaSnapshot & { stale: boolean };
-type Source = NonNullable<ReturnType<AccountService['quotaSource']>>;
+type Flight = { manual: boolean; result: Promise<Result> };
+
+function waitFor(result: Promise<Result>, signal: AbortSignal | undefined, old: Result): Promise<Result> {
+  if (!signal) return result;
+  return new Promise((resolve, reject) => {
+    const cancel = () => resolve(old);
+    signal.addEventListener('abort', cancel, { once: true });
+    if (signal.aborted) cancel();
+    result.then(resolve, reject).finally(() => signal.removeEventListener('abort', cancel));
+  });
+}
 type Options = { refresh?: boolean; turn?: boolean; signal?: AbortSignal };
 const TTL = 60_000;
 const RETRY = 30_000;
@@ -11,7 +21,7 @@ const TURN = 180_000;
 
 /** epoch 随账号换代销毁；请求结束只保留失败时间，不缓存额度。 */
 export class QuotaService {
-  private readonly pending = new WeakMap<object, Promise<Result>>();
+  private readonly pending = new WeakMap<object, Flight>();
   private readonly failed = new WeakMap<object, number>();
 
   constructor(private readonly accounts: AccountService, private readonly now = Date.now) {}
@@ -41,26 +51,32 @@ export class QuotaService {
       if (failed != null && now - failed < RETRY) return old;
       if (turn ? full !== null && now - full < TURN : !old.stale) return old;
     }
-    let work = this.pending.get(epoch);
-    if (!work) {
-      work = this.accounts.collectQuota(key, generation, refresh, signal).catch(() => false).then(() => {
+    let flight = this.pending.get(epoch);
+    if (flight && refresh && !flight.manual) {
+      await waitFor(flight.result, signal, old);
+      if (signal?.aborted || this.accounts.quotaSource(key)?.epoch !== epoch) return this.peek(key);
+      return this.get(key, { refresh, signal });
+    }
+    if (!flight) {
+      const work = this.accounts.collectQuota(key, generation, refresh, AbortSignal.timeout(30_000)).catch(() => false).then(() => {
         const next = this.accounts.quotaSource(key);
         if (next?.epoch !== epoch) return this.read(key, next);
         const result = this.read(key, next);
         if (result.sampledAt === null || result.sampledAt <= (old.sampledAt ?? -1)) {
-          if (!signal?.aborted) this.failed.set(epoch, this.now());
+          this.failed.set(epoch, this.now());
           return { ...result, stale: true };
         }
         this.failed.delete(epoch);
         return result;
       }).finally(() => this.pending.delete(epoch));
-      this.pending.set(epoch, work);
+      flight = { manual: refresh, result: work };
+      this.pending.set(epoch, flight);
     }
     if (!refresh && !turn && old.sampledAt !== null) {
-      void work.catch(() => {});
+      void flight.result.catch(() => {});
       return old;
     }
-    return work;
+    return waitFor(flight.result, signal, old);
   }
 
   noteClaudeEvent(id: string, ev: unknown, at: number, generation: number): void {

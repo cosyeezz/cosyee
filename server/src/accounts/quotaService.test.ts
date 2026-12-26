@@ -59,6 +59,65 @@ it('十次刷新共享一次采集与记账，peek 只读内存', async () => {
   expect(get).not.toHaveBeenCalled();
 });
 
+it('甲取消只停止自己等待，乙仍拿到同次采集的新值', async () => {
+  const { service, usage, at } = fixture();
+  const controller = new AbortController();
+  const result = deferred<UsageInfo>();
+  usage.mockReturnValue(result.promise);
+  const first = service.get(key, { refresh: true, signal: controller.signal });
+  const second = service.get(key, { refresh: true });
+  controller.abort();
+  expect((await first).sampledAt).toBe(at);
+  const next = Date.now();
+  result.resolve(sample(next));
+  expect((await second).sampledAt).toBe(next);
+  expect(usage).toHaveBeenCalledOnce();
+});
+
+it('请求收到旧值结束后，后台刷新仍落库', async () => {
+  const { service, usage, db, at } = fixture();
+  const controller = new AbortController();
+  const result = deferred<UsageInfo>();
+  usage.mockReturnValue(result.promise);
+  expect((await service.get(key, { signal: controller.signal })).sampledAt).toBe(at);
+  controller.abort();
+  const next = Date.now();
+  result.resolve(sample(next));
+  await vi.waitFor(() => expect(db.get(key)?.observation?.quota.fetchedAt).toBe(next));
+});
+
+it.each(['超时', '关闭'])('%s 结束共享等待，迟到结果不写入', async reason => {
+  const { service, accounts, usage, db, at } = fixture();
+  const timer = new AbortController();
+  vi.spyOn(AbortSignal, 'timeout').mockReturnValue(timer.signal);
+  const started = deferred<void>();
+  const result = deferred<UsageInfo>();
+  usage.mockImplementation(() => { started.resolve(); return result.promise; });
+  const work = service.get(key, { refresh: true });
+  await started.promise;
+  if (reason === '关闭') accounts.stop();
+  else timer.abort();
+  expect((await work).stale).toBe(true);
+  result.resolve(sample(Date.now()));
+  await new Promise(resolve => setImmediate(resolve));
+  expect(db.get(key)?.observation?.quota.fetchedAt).toBe(at);
+});
+
+it('普通采集结束才执行手动采集，十个手动请求只追加一次', async () => {
+  const { service, accounts, usage } = fixture();
+  const collect = vi.spyOn(accounts, 'collectQuota');
+  const result = deferred<UsageInfo>();
+  usage.mockReturnValueOnce(result.promise);
+  await service.get(key);
+  const manual = Array.from({ length: 10 }, () => service.get(key, { refresh: true }));
+  expect(collect).toHaveBeenCalledOnce();
+  result.resolve(sample(Date.now() - 100));
+  const values = await Promise.all(manual);
+  expect(collect.mock.calls.map(call => call[2])).toEqual([false, true]);
+  expect(usage).toHaveBeenCalledTimes(2);
+  expect(values.every(v => !v.stale)).toBe(true);
+});
+
 it.each(['invalidate', 'remove', 'login'] as const)('%s 后的旧结果不能写入', async op => {
   const { service, db, usage, record, claude, at } = fixture();
   const started = deferred<void>();

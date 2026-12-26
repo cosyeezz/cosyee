@@ -313,9 +313,15 @@ export class AccountService implements AccountSnapshots {
     const controller = new AbortController();
     tasks.add(controller);
     this.direct.set(tag, tasks);
+    const lifetime = signal ? AbortSignal.any([signal, controller.signal]) : controller.signal;
+    let cancel!: () => void;
+    const aborted = new Promise<false>(resolve => { cancel = () => resolve(false); });
+    lifetime.addEventListener('abort', cancel, { once: true });
     try {
-      return await this.collect(key, generation, signal ? AbortSignal.any([signal, controller.signal]) : controller.signal, manual, true);
+      if (lifetime.aborted) return false;
+      return await Promise.race([this.collect(key, generation, lifetime, manual, true), aborted]);
     } finally {
+      lifetime.removeEventListener('abort', cancel);
       tasks.delete(controller);
       if (!tasks.size) this.direct.delete(tag);
     }
