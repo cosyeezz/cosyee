@@ -1,4 +1,4 @@
-import { DELEGATE_BG_MARKER, type DelegateAccountGroup, type DelegateSendMode, familyForGroup, type SubagentRoute } from '@cosyee/shared';
+import { DELEGATE_BG_MARKER, type DelegateSendMode, familyForGroup } from '@cosyee/shared';
 import { isExistingDir, normalizeDir, pathKey } from '../paths.js';
 import type { MentionedSkill } from '../skillMention.js';
 import type { Json } from '../transcript.js';
@@ -9,7 +9,7 @@ import {
   RESULT_CHUNK, RESULT_RE, type RunStats, toolError, toolText, WRAPPING_REJECT_TEXT,
 } from './format.js';
 import { type DelegateCtx, type DelegateRouteChoice, type Gen, isActiveState, type Job, type Outcome, type WaitResult } from './jobTypes.js';
-import { accountLimiterKey } from './limiter.js';
+import type { DelegateRouting } from './routing.js';
 import type { DelegateNotifications } from './notifications.js';
 import type { DelegatePersistence } from './persistence.js';
 import type { DelegateIdRecord } from './record.js';
@@ -23,12 +23,7 @@ interface ToolHost {
   skills: SkillOptions;
   persistence: Pick<DelegatePersistence, 'resolveIdRecord' | 'saveIdRecord' | 'schedulePersist' | 'storeResult' | 'getCachedResult' | 'readResult'>;
   notifications: Pick<DelegateNotifications, 'isWrapTarget' | 'markRead'>;
-  routeAccountIds(ctx: DelegateCtx, route: SubagentRoute): Set<string>;
-  selectAccount(ctx: DelegateCtx, agent: DelegateAgent, choice: DelegateRouteChoice | null, id: string, ids?: Set<string>):
-    DelegateRouteChoice | { error: string; quota?: boolean };
-  activeCount(key: string): number;
-  slotLimitFor(ctx: DelegateCtx, family: string, id: string): number;
-  inferGroup(backendId: string, accountId?: string, group?: DelegateAccountGroup): DelegateAccountGroup | undefined;
+  routing: Pick<DelegateRouting, 'routeAccountIds' | 'selectAccount' | 'activeCount' | 'slotLimitFor' | 'inferGroup'>;
   find(id: string): Job | undefined;
   someJob(test: (job: Job) => boolean): boolean;
   create(ctx: DelegateCtx, toolUseId: string, description: string, conversationId: string, agent: DelegateAgent): Job;
@@ -77,13 +72,13 @@ export class DelegateTools {
       if (!choice?.route || choice.backend.id === 'remote') return '';
       const { group } = choice.route;
       const family = familyForGroup(group);
-      const ids = this.host.routeAccountIds(ctx, choice.route);
+      const ids = this.host.routing.routeAccountIds(ctx, choice.route);
       const rows: string[] = [];
       for (const id of ids) {
-        const check = this.host.selectAccount(ctx, agent, choice, id, ids);
+        const check = this.host.routing.selectAccount(ctx, agent, choice, id, ids);
         if ('error' in check && !check.quota) continue;
-        const active = this.host.activeCount(accountLimiterKey(family, id));
-        const limit = this.host.slotLimitFor(ctx, family, id);
+        const active = this.host.routing.activeCount(family, id);
+        const limit = this.host.routing.slotLimitFor(ctx, family, id);
         const status = 'error' in check ? `不可选，${check.error}` : '剩余额度未知';
         rows.push(`account_id=${JSON.stringify(id)}（${status}，并发 ${active}/${limit}）`);
       }
@@ -222,7 +217,7 @@ export class DelegateTools {
         );
       }
       if (requestedAccountId) {
-        const selected = this.host.selectAccount(ctx, chosen, chosenRoute, requestedAccountId);
+        const selected = this.host.routing.selectAccount(ctx, chosen, chosenRoute, requestedAccountId);
         if ('error' in selected) return toolError(`account_id=${requestedAccountId}：${selected.error}`);
         chosenRoute = selected;
       }
@@ -245,7 +240,7 @@ export class DelegateTools {
       if ('error' in skills) return toolError(skills.error);
       const id = newConversationId();
       const backendId = chosenRoute?.backend.id ?? ctx.backend.id;
-      const group = this.host.inferGroup(backendId, chosenRoute?.accountId, chosenRoute?.group);
+      const group = this.host.routing.inferGroup(backendId, chosenRoute?.accountId, chosenRoute?.group);
       this.host.persistence.saveIdRecord(id, {
         backend: backendId,
         ...(group ? { group } : {}),
