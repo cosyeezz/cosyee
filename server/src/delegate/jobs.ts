@@ -3,8 +3,6 @@
 // 任务按自有 conversationId（dlg_...，兼容旧会话 id）计；toolUseId 是界面上对应的那次 delegate 调用，所有进度事件都挂在它下面。
 import path from 'node:path';
 import {
-  type CachePoint,
-  cosyeeUsageEvent,
   type DelegateAccountGroup,
   delegateCompactEvent,
   type DelegateCompactPhase,
@@ -12,14 +10,15 @@ import {
   type DelegateNotification,
   type DelegateSendMode,
   delegateRouteOf,
-  type LedgerAccountKind,
-  type LedgerBackend,
   type OrphanProcess,
 } from '@cosyee/shared';
 import { collectDescendants, listProcesses, type ProcessInfo } from '../cli/process.js';
 import type { Monitor } from '../evolve/monitor.js';
 import { currentEvolveWrapper } from '../evolve/skill.js';
-import { isLedgerBackend, recordDelegateUsage } from '../ledger/collect/delegate.js';
+import { RunAttempt } from './attempt.js';
+import { AttemptBrowserCaller } from './browserCaller.js';
+import { handleUsage, resolveAccountKind, type UsageHost } from './usage.js';
+import { runOptions } from './runOptions.js';
 import type { Json } from '../transcript.js';
 import {
   agentSystemPrompt,
@@ -35,7 +34,7 @@ import {
   TRANSIENT_RETRY_DELAYS_MS,
 } from './failure.js';
 import { agentParamsEvent, delegateRouteEvent, delegateWarnEvent, type RunFn } from './mcp.js';
-import { AcpProgress, delegateToolId } from './progress.js';
+import { AcpProgress } from './progress.js';
 import { delegateQuota, routePool } from './quota.js';
 import { type DelegateIdRecord, type DelegateIndexEntry, extractTranscriptSummary, type PersistedJob, type PersistedJobs } from './record.js';
 import type { DelegateCommit } from './store.js';
@@ -43,21 +42,11 @@ import { effectiveFailure, judgeResult, TurnRecovery } from './recovery.js';
 import { accountCandidates, groupLabel, modelForAccount } from './routes.js';
 import { mcpServersFor, readMainMcpServers, type SyncedMcp } from './mcpSync.js';
 import { injectSkills } from './skillInject.js';
-import {
-  browserCallerOf,
-  registerBrowserCaller,
-  isBrowserCallerRegistration,
-  releaseBrowserCaller,
-  releaseBrowserCallerId,
-  sessionCallerOf,
-  unregisterBrowserCaller,
-} from '../browser/caller.js';
 import { readGlobalInjection } from '../hello/global.js';
 import { delegatePromptEvent } from '../systemPrompt/delegate.js';
 import { evolveConfig, execIssueText, systemNotesText } from './texts.js';
 import {
   COMPACT_INSTRUCTIONS,
-  contextTokensOf,
   continuationPrompt,
   errMsg,
   extractTotalTokens,
@@ -88,11 +77,9 @@ import {
   type Gen, isActiveState, type Job, type Outcome, type StopBy, type WaitResult,
 } from './jobTypes.js';
 import { DelegateRouting, parentAccountId, runDefaults, type RoutingOptions } from './routing.js';
-import { JobTable, addUsage, appendFallbackNote, clearRun, collectPartialOutput, fullPartial, nextItem, statsOf } from './job.js';
+import { JobTable, appendFallbackNote, clearRun, collectPartialOutput, fullPartial, nextItem, statsOf } from './job.js';
 import { DelegateExecution } from './execute.js';
 import { DelegateTools } from './tools.js';
-
-type AccountUseLease = import('../accounts/account-purge.js').AccountUseLease;
 
 export interface DelegateJobsOptions extends SkillOptions, RoutingOptions {
   /** 测试用：覆盖 backend.run */
@@ -1115,6 +1102,10 @@ export class DelegateJobs {
       const emit = (evs: Json[]) => {
         if (evs.length && !this.disposed) this.o.onEvents?.(evs);
       };
+      const usage: UsageHost = {
+        options: this.o, job, gen, toolUseId, progress, now: this.now, emit,
+        markRunning: () => this.markRunning(job, gen), live: () => this.live(job, gen),
+      };
       const emitCompact = (info: { phase: DelegateCompactPhase; tokens?: number; before?: number; after?: number; detail?: string; note?: string }) => {
         if (!toolUseId || !this.live(job, gen)) return;
         emit([delegateCompactEvent(toolUseId, { ...info, at: this.now() })]);
@@ -1220,78 +1211,34 @@ export class DelegateJobs {
         effort: string | null;
       } | null = null;
       attempt: for (;;) {
-        const ctl = new AbortController();
-        job.cur = ctl;
         const baseBackend = routed?.backend ?? ctx.backend;
         const defaults = routed ? routed.defaults : ctx.defaults;
-        let activeBackendId = baseBackend.id;
-        /** 这次尝试实际用的账号 / 配置的模型，以及有没有真正开始（catch 里判断能否回退） */
-        // 主会话的账号只对 Claude 后端有意义；其它后端没路线账号时就是它的默认账号
         const ctxAccount = parentAccountId(baseBackend.id, ctx);
-        const tried = {
-          accountId: rec?.sessionId
-            ? rec.accountId ?? 'default'
-            : rec?.accountId ?? routed?.accountId ?? gen.slotAccountId ?? ctxAccount ?? 'default',
-          model: null as string | null,
-          /** 后端报上来的实际模型（没配模型时额度记忆按它记） */
-          actualModel: null as string | null,
-          started: false,
-          sawText: false,
-        };
-        const quotaModel = () => tried.model ?? tried.actualModel;
-        // 每次重试或换号都捕获当次的原始租约。迟到结果只跳过额度记忆。
-        let attemptUse: AccountUseLease | undefined;
-        const quotaCurrent = (accountId: string) => {
-          if (!this.o.useAccount) return true;
-          if (attemptUse?.generation === undefined) return false;
-          try {
-            return this.routing.checkUse(job, activeBackendId, accountId) === attemptUse;
-          } catch {
-            return false;
-          }
-        };
-        let runner = baseBackend;
-        let activeGroup = this.routing.inferGroup(activeBackendId, tried.accountId, routed?.group ?? rec?.group);
-        let registeredTaskCaller: string | null = null;
-        let taskCallerToken: symbol | undefined;
-        let registeredProcCaller: string | null = null;
-        let procCallerToken: symbol | undefined;
-        const parentBrowserCaller = this.o.sessionId ? sessionCallerOf(this.o.sessionId) : undefined;
-        const callerLabel = (job.description || job.agent.name || '').trim() || '委派';
+        const tried = new RunAttempt(baseBackend, rec?.sessionId
+          ? rec.accountId ?? 'default'
+          : rec?.accountId ?? routed?.accountId ?? gen.slotAccountId ?? ctxAccount ?? 'default', rec?.sessionId ?? '');
+        const { ctl } = tried;
+        job.cur = ctl;
+        const quotaCurrent = (id: string) => !this.o.useAccount || tried.ownsLease(job, id, this.routing);
+        tried.group = this.routing.inferGroup(tried.backendId, tried.accountId, routed?.group ?? rec?.group);
+        const caller = new AttemptBrowserCaller(job, gen, this.o.sessionId);
         try {
-          if (job.conversationId) {
-            registeredTaskCaller = browserCallerOf(job.conversationId);
-            taskCallerToken = registerBrowserCaller({
-              caller: registeredTaskCaller,
-              kind: 'delegate',
-              conversationId: job.conversationId,
-              ...(parentBrowserCaller ? { parentCaller: parentBrowserCaller } : {}),
-              label: callerLabel,
-            });
-          }
+          caller.begin();
           if (!this.o.run && isAttach) {
             const remoteRunner = ctx.backendFor?.('remote');
             if (remoteRunner?.available()) {
-              runner = remoteRunner;
+              tried.runner = remoteRunner;
             }
           } else if (!this.o.run && rec?.sessionId && rec.backend && rec.backend !== baseBackend.id) {
             const orig = ctx.backendFor?.(rec.backend);
             if (!orig?.available()) {
               throw new BackendError(`创建该委派会话的后端（${rec.backend}）当前不可用，请新建委派`, rec.sessionId, rec.accountId);
             }
-            runner = orig;
+            tried.runner = orig;
           }
-          activeBackendId = runner.id;
-          activeGroup = this.routing.inferGroup(activeBackendId, tried.accountId, routed?.group ?? rec?.group);
-          gen.backendId = activeBackendId;
-          gen.activeRunner = runner;
-          gen.activeAccountId = tried.accountId;
-          gen.activeBackendSessionId = rec?.sessionId ?? '';
-          gen.activePid = null;
-          const monStartedTools = new Set<string>();
-          const monBgTools = new Set<string>();
-          const turnSeenTools = new Set<string>();
-          let turnUsagePoints = 0;
+          tried.group = this.routing.inferGroup(tried.runner.id, tried.accountId, routed?.group ?? rec?.group);
+          tried.activate(gen);
+          const { runner, backendId: activeBackendId, group: activeGroup, monStartedTools, monBgTools, seenTools: turnSeenTools } = tried;
           const emitWarn = (message: string) => {
             if (!toolUseId || !this.live(job, gen)) return;
             emit([delegateWarnEvent(toolUseId, message, this.now())]);
@@ -1315,18 +1262,15 @@ export class DelegateJobs {
             const target = routeText({ backend: runner.id, accountId: tried.accountId, model: tried.model });
             job.fallbackNote = `${routeText(fallback.from)} 暂不可用（${fallback.reason}），已改用默认路线 ${target}`;
           }
-          let currentAccountId = tried.accountId;
-          let currentBackendSessionId = rec?.sessionId ?? '';
-          let currentEffort: string | null = resolvedDefaults?.effort ?? fallbackEffort ?? resume?.effort ?? null;
+          tried.effort = resolvedDefaults?.effort ?? fallbackEffort ?? resume?.effort ?? null;
           // 告诉前端（并写进过程记录）这次委派实际用的后端 / 账号 / 模型：设置以后再改，已派出的委派仍按这里显示
-          let routeModel: string | null = resolvedDefaults?.model ?? resume?.model ?? null;
           const emitRoute = () => {
             if (!toolUseId || !this.live(job, gen)) return;
             const ev = delegateRouteEvent(toolUseId, {
               backend: activeBackendId,
-              accountId: currentAccountId,
-              model: routeModel,
-              effort: currentEffort,
+              accountId: tried.accountId,
+              model: tried.routeModel,
+              effort: tried.effort,
               ...(fallback ? { fallback } : {}),
             });
             const key = JSON.stringify(ev);
@@ -1359,51 +1303,22 @@ export class DelegateJobs {
               ]);
             } catch { /* 存档失败不影响委派 */ }
           }
-          const resolveAccountKind = (backend: LedgerBackend, accId: string): LedgerAccountKind => {
-            try {
-              return this.o.accountKind?.(backend, accId) ?? 'subscription';
-            } catch {
-              return 'subscription';
-            }
-          };
           // 主代理配置的 MCP 按后端能接收的类型带上（Claude 走配置空间同步，这里为空）；读失败不影响委派
           let syncedMcp: SyncedMcp[] = [];
           try {
             syncedMcp = mcpServersFor(activeBackendId, readMainMcpServers({ cwd: jobCwd, accountDir: ctx.account?.dir ?? null }));
           } catch { /* ignore */ }
           const opts: BackendRunOptions = {
-            cwd: jobCwd,
-            ...(job.cwdExplicit ? { cwdExplicit: true } : {}),
-            prompt: attemptPrompt,
-            ...(rec?.sessionId
-              ? { sessionId: rec.sessionId, accountId: rec.accountId ?? tried.accountId }
-              : routed
-                ? { routeAccountId: routed.accountId }
-                : rec?.accountId
-                  ? { routeAccountId: rec.accountId }
-                  : {}),
-            ...(ctx.account ? { account: ctx.account } : {}),
-            ...(this.o.sessionId ? { parentSessionId: this.o.sessionId } : {}),
-            ...(ctx.readOnly ? { readOnly: true } : {}),
-            ...(isReadOnly(job.agent) ? { agentReadOnly: true } : {}),
-            ...(job.agent.tools !== undefined ? { tools: job.agent.tools } : {}),
-            ...(agentDisallowed.length ? { disallowedTools: agentDisallowed } : {}),
-            systemPrompt: agentSystemPrompt(job.restored ? resolveRecordedAgent(ctx, rec?.agent) : job.agent, evolveCli),
-            ...(resolvedDefaults ? { defaults: resolvedDefaults } : {}),
-            ...(fallbackEffort ? { effort: fallbackEffort } : {}),
-            ...(resume ? { resume } : {}),
-            ...(syncedMcp.length ? { mcpServers: syncedMcp } : {}),
-            ...(activeBackendId === 'remote'
-              ? {
-                  origin: {
-                    sessionId: this.o.sessionId ?? '',
-                    title: this.o.sessionId ? (this.o.titleOf?.(this.o.sessionId) ?? '') : '',
-                  },
-                }
-              : {}),
-            ...(job.conversationId ? { taskId: job.conversationId } : {}),
-            ...(isAttach ? { attach: true } : {}),
-            signal: ctl.signal,
+            ...runOptions({
+              job, ctx, attempt: tried, rec, routed, cwd: jobCwd, prompt: attemptPrompt,
+              parentSessionId: this.o.sessionId, agentReadOnly: isReadOnly(job.agent), disallowedTools: agentDisallowed,
+              systemPrompt: agentSystemPrompt(job.restored ? resolveRecordedAgent(ctx, rec?.agent) : job.agent, evolveCli),
+              defaults: resolvedDefaults, effort: fallbackEffort, resume, mcpServers: syncedMcp, attach: isAttach,
+              origin: activeBackendId === 'remote' ? {
+                sessionId: this.o.sessionId ?? '',
+                title: this.o.sessionId ? (this.o.titleOf?.(this.o.sessionId) ?? '') : '',
+              } : undefined,
+            }),
             onStopEvidence: value => {
               // 取消后这一轮会先返回（cur 已清空），引擎的停止确认随后才到
               if (job.gen !== gen || (job.cur && job.cur !== ctl) || !ctl.signal.aborted || job.state !== 'stopped') return;
@@ -1418,39 +1333,12 @@ export class DelegateJobs {
               }
             },
             onSession: (backendSessionId, accountId) => {
-              currentBackendSessionId = backendSessionId;
-              if (accountId) currentAccountId = tried.accountId = accountId;
+              tried.sessionId = backendSessionId;
+              if (accountId) tried.accountId = accountId;
               if (job.gen !== gen) return;
               gen.activeBackendSessionId = backendSessionId;
               if (accountId) gen.activeAccountId = accountId;
-              // 池化后端（ACP / Codex）拿到进程后，把进程级 caller 登记到本任务；Codex 有 taskId 时线程级已覆盖，不抢占主反查
-              try {
-                const pInfo = runner.processFor?.(backendSessionId, accountId || tried.accountId || undefined);
-                if (pInfo?.browserCaller && pInfo.browserCaller !== registeredTaskCaller) {
-                  if (registeredProcCaller && registeredProcCaller !== pInfo.browserCaller) {
-                    unregisterBrowserCaller(registeredProcCaller, procCallerToken);
-                  }
-                  registeredProcCaller = pInfo.browserCaller;
-                  const procEntry = {
-                    caller: registeredProcCaller,
-                    kind: 'delegate' as const,
-                    ...(job.conversationId ? { conversationId: job.conversationId } : {}),
-                    ...(parentBrowserCaller ? { parentCaller: parentBrowserCaller } : {}),
-                    label: callerLabel,
-                  };
-                  procCallerToken = registerBrowserCaller(procEntry);
-                  if (activeBackendId === 'codex' && registeredTaskCaller && job.conversationId) {
-                    // Codex 有 taskId 时实际生效的是任务级 caller，重新置顶保证按 conversationId 反查返回任务级 caller
-                    taskCallerToken = registerBrowserCaller({
-                      caller: registeredTaskCaller,
-                      kind: 'delegate',
-                      conversationId: job.conversationId,
-                      ...(parentBrowserCaller ? { parentCaller: parentBrowserCaller } : {}),
-                      label: callerLabel,
-                    });
-                  }
-                }
-              } catch { /* ignore */ }
+              caller.onSession(tried, activeBackendId === 'codex');
               this.markRunning(job, gen);
               emitRoute();
               this.recordBackendSession(job, backendSessionId, accountId ?? gen.requestedAccountId, activeBackendId, activeGroup);
@@ -1547,41 +1435,18 @@ export class DelegateJobs {
               }
             },
             onModel: (m: { model: string; effort?: string | null }) => {
-              if (m.effort !== undefined) currentEffort = m.effort ?? null;
-              if (m.model) routeModel = tried.actualModel = m.model;
+              if (m.effort !== undefined) tried.effort = m.effort ?? null;
+              if (m.model) tried.actualModel = m.model;
               this.markRunning(job, gen);
               emitRoute();
               if (!progress || !this.live(job, gen)) return;
               progress.model = m.model;
               emit([agentParamsEvent(toolUseId, m.model, m.effort)]);
             },
-            onUsage: (point: CachePoint, win: number | null, extra?: { reasoning?: number }) => {
-              turnUsagePoints++;
-              const at = point.at ?? this.now();
-              // 账本采集始终生效（即使无 progress / onEvents）；异常绝不外传
-              if (isLedgerBackend(activeBackendId)) {
-                recordDelegateUsage(point, {
-                  backend: activeBackendId,
-                  account: currentAccountId,
-                  accountKind: resolveAccountKind(activeBackendId, currentAccountId),
-                  session: this.o.sessionId ?? null,
-                  agent: job.agent.name,
-                  toolUseId: toolUseId || null,
-                  backendSessionId: currentBackendSessionId || null,
-                  effort: currentEffort,
-                  reasoning: extra?.reasoning,
-                  at,
-                });
-              }
-              if (job.gen === gen) {
-                this.markRunning(job, gen);
-                addUsage(job, point);
-                const ctxTokens = contextTokensOf(point);
+            onUsage: (point, win, extra) => {
+              tried.usagePoints++;
+              handleUsage(usage, tried, point, win, (ctxTokens) => {
                 if (ctxTokens !== undefined) {
-                  job.lastContextTokens = ctxTokens;
-                  if (gen.peakContextTokens === undefined || ctxTokens > gen.peakContextTokens) {
-                    gen.peakContextTokens = ctxTokens;
-                  }
                   if (this.live(job, gen) && ctxTokens > this.longContextTokens) {
                     this.reportLongRun(job, gen, 'long_context', ctxTokens);
                   }
@@ -1605,15 +1470,7 @@ export class DelegateJobs {
                   }
                 }
                 if (this.live(job, gen) && job.lastContextTokens !== undefined && job.lastContextTokens > this.warnTokens) this.warn(job, 'tokens');
-              }
-              // 前端事件逻辑严格保持原有条件（有 progress 且当前代存活）
-              if (!progress || !this.live(job, gen)) return;
-              const mapped: CachePoint = {
-                ...point,
-                ...(point.tools?.length ? { tools: point.tools.map((id) => delegateToolId(toolUseId, id)) } : {}),
-                at,
-              };
-              emit([cosyeeUsageEvent(toolUseId, mapped, win ?? undefined)]);
+              }, extra);
             },
             onWarn: (message: string) => {
               emitWarn(message);
@@ -1622,7 +1479,7 @@ export class DelegateJobs {
           if (!this.live(job, gen)) return;
           if (this.o.useAccount && runner.id !== 'remote') {
             try {
-              attemptUse = this.routing.checkUse(job, runner.id, tried.accountId);
+              tried.use = this.routing.checkUse(job, runner.id, tried.accountId);
               if (!opts.sessionId) opts.routeAccountId = tried.accountId;
             } catch {
               this.endGen(job, gen, { state: 'error', response: '', error: '委派账号不可用，请重新选择账号', conv: job.conversationId });
@@ -1657,27 +1514,27 @@ export class DelegateJobs {
           }
           const r: BackendResult = await (this.o.run ? this.o.run(opts) : runner.run(opts));
           if (captured && this.live(job, gen) && (changed || runner.id !== captured.backend ||
-              (r.accountId ?? currentAccountId) !== captured.accountId ||
-              (r.sessionId || currentBackendSessionId) !== captured.sessionId)) {
+              (r.accountId ?? tried.accountId) !== captured.accountId ||
+              (r.sessionId || tried.sessionId) !== captured.sessionId)) {
             this.endGen(job, gen, { state: 'error', response: '', error: '委派交接会话已变化', conv: job.conversationId });
             return;
           }
-          if (r.accountId) currentAccountId = tried.accountId = r.accountId;
+          if (r.accountId) tried.accountId = r.accountId;
           if (job.gen === gen) {
             if (r.sessionId) gen.activeBackendSessionId = r.sessionId;
             if (r.accountId) gen.activeAccountId = r.accountId;
           }
           emitRoute();
-          if (activeBackendId === 'kirocli' || (activeBackendId === 'claude' && resolveAccountKind('claude', currentAccountId) === 'kiro')) {
+          if (activeBackendId === 'kirocli' || (activeBackendId === 'claude' && resolveAccountKind(this.o, 'claude', tried.accountId) === 'kiro')) {
             try {
-              this.o.onKiroTurnEnd?.(currentAccountId);
+              this.o.onKiroTurnEnd?.(tried.accountId);
             } catch { /* ignore */ }
           }
           if (!this.live(job, gen)) {
             if (this.closing) this.stopJob(job, 'abort', true);
             return;
           }
-          this.recordBackendSession(job, r.sessionId, r.accountId ?? currentAccountId, activeBackendId, activeGroup);
+          this.recordBackendSession(job, r.sessionId, r.accountId ?? tried.accountId, activeBackendId, activeGroup);
           // 排空协议级取消后后端正常返回（如 stopReason='cancelled'）：置 paused 并立即落盘，不走错误/完成通知与失败分类
           if (job.drainAborted.has(ctl) && r.stopReason !== 'end_turn') {
             this.pauseJob(job, gen, 'paused');
@@ -1690,15 +1547,15 @@ export class DelegateJobs {
           // 排队的追加会接着跑新的 prompt：前面的回答也要留在最终结果里
           const reply = r.response || job.turnText;
           const result = judgeResult(r, {
-            reply, backend: activeBackendId, quotaModel: quotaModel(), now: this.now,
+            reply, backend: activeBackendId, quotaModel: tried.quotaModel, now: this.now,
             compact: job.compactAborted.has(ctl), steered: job.steered.has(ctl), aborted: ctl.signal.aborted,
             started: tried.started, initialIsNewSession, responses: job.responses.length,
           });
           const warnIfZeroUsage = () => {
-            if (turnUsagePoints > 0) return;
+            if (tried.usagePoints > 0) return;
             if (!tried.started && !tried.sawText && r.toolCalls === 0 && !reply.trim()) return;
             emitWarn(
-              `本轮有模型输出或工具调用但零用量点（backend=${activeBackendId}, account=${currentAccountId}, model=${routeModel ?? 'unknown'}, session=${r.sessionId || currentBackendSessionId || 'unknown'}）`,
+              `本轮有模型输出或工具调用但零用量点（backend=${activeBackendId}, account=${tried.accountId}, model=${tried.routeModel ?? 'unknown'}, session=${r.sessionId || tried.sessionId || 'unknown'}）`,
             );
           };
           // 宿主压缩打断后后端按取消 / 其它原因收尾（没抛错）：保留已产出文字，插交接轮到队首
@@ -1730,7 +1587,7 @@ export class DelegateJobs {
           }
           warnIfZeroUsage();
           if (result.kind === 'failure') {
-            throw new BackendError(result.message, r.sessionId || undefined, r.accountId ?? currentAccountId);
+            throw new BackendError(result.message, r.sessionId || undefined, r.accountId ?? tried.accountId);
           }
           if (compactPhase === 'handoff') {
             // 交接轮回答不并入 job.responses（不进最终结果），保存为 job.compactNote 随任务持久化
@@ -1740,9 +1597,9 @@ export class DelegateJobs {
             handoffDone = {
               runner,
               backendId: activeBackendId,
-              accountId: captured?.accountId ?? r.accountId ?? currentAccountId,
-              sessionId: captured?.sessionId ?? (r.sessionId || currentBackendSessionId || ''),
-              effort: currentEffort,
+              accountId: captured?.accountId ?? r.accountId ?? tried.accountId,
+              sessionId: captured?.sessionId ?? (r.sessionId || tried.sessionId || ''),
+              effort: tried.effort,
             };
           } else {
             if (reply) job.responses.push(reply);
@@ -1751,10 +1608,11 @@ export class DelegateJobs {
             job.tail = reply.slice(-TAIL_MAX);
           }
           // 正常跑完：这个账号（这个模型所在的额度池）之前记下的「额度用完」作废
-          if (activeBackendId !== 'remote' && r.stopReason !== 'refusal' && quotaCurrent(currentAccountId)) {
-            quota.noteSuccess(activeBackendId, currentAccountId, quotaModel());
+          if (activeBackendId !== 'remote' && r.stopReason !== 'refusal' && quotaCurrent(tried.accountId)) {
+            quota.noteSuccess(activeBackendId, tried.accountId, tried.quotaModel);
           }
         } catch (e) {
+          const { runner, backendId: activeBackendId, group: activeGroup, quotaModel } = tried;
           if (!this.live(job, gen)) {
             if (this.closing) this.stopJob(job, 'abort', true);
             return;
@@ -1808,7 +1666,7 @@ export class DelegateJobs {
           const cls = classifyFailure({
             backend: activeBackendId,
             message: msg,
-            model: quotaModel(),
+            model: tried.quotaModel,
             now,
             aborted: ctl.signal.aborted,
             ...(e instanceof BackendError && e.setup && { setup: e.setup }),
@@ -1819,12 +1677,12 @@ export class DelegateJobs {
           // 记额度（quota / auth 沿用 quota.noteFailure；rate_limit 超 2 分钟直接记 quota）
           if (activeBackendId !== 'remote' && failure.kind !== 'cancelled' && quotaCurrent(failedAccId)) {
             try {
-              const noted = quota.noteFailure(activeBackendId, failedAccId, quotaModel(), msg);
+              const noted = quota.noteFailure(activeBackendId, failedAccId, quotaModel, msg);
               if (failure.rateLimitTooLong && !noted && quotaCurrent(failedAccId)) {
                 quota.record({
                   backend: activeBackendId,
                   accountId: failedAccId,
-                  pool: routePool(activeBackendId, quotaModel()),
+                  pool: routePool(activeBackendId, quotaModel),
                   resetsAt: cls.resetsAt,
                   source: 'error',
                 });
@@ -1839,8 +1697,8 @@ export class DelegateJobs {
           }, (group) => {
             const deps = this.routing.effectiveRouteDeps(ctx, quota);
             const route = routed?.route ?? job.persistedRoute;
-            const pool = routePool(activeBackendId, quotaModel());
-            const ids = accountCandidates(group, { pool, model: route?.model ?? quotaModel(), deps });
+            const pool = routePool(activeBackendId, quotaModel);
+            const ids = accountCandidates(group, { pool, model: route?.model ?? quotaModel, deps });
             return { ids, route, deps };
           });
           if (action.kind === 'retry') {
@@ -1905,47 +1763,12 @@ export class DelegateJobs {
           this.endGen(job, gen, { state: 'error', response: '', error, conv, ...(stale ? { stale } : {}) });
           return;
         } finally {
-          const unregisterCallers = (): void => {
-            if (registeredProcCaller) unregisterBrowserCaller(registeredProcCaller, procCallerToken);
-            if (registeredTaskCaller) unregisterBrowserCaller(registeredTaskCaller, taskCallerToken);
-          };
-          const pendingReleases: Promise<void>[] = [];
-          // 新一代已在运行时，旧一代不释放任务级 caller，避免把新一代正在用的页签关掉
-          if (job.gen === gen) {
-            if (registeredTaskCaller && isBrowserCallerRegistration(registeredTaskCaller, taskCallerToken)) {
-              const r1 = releaseBrowserCaller(job.conversationId);
-              if (r1) pendingReleases.push(r1);
-            }
-            const r2 = this.releaseProcessBrowserCaller(gen, procCallerToken);
-            if (r2) pendingReleases.push(r2);
-          }
-          // 异步释放完成再注销，确保释放期间归还页签仍能查到调用方（origin / parentCaller）信息
-          if (pendingReleases.length > 0) {
-            const cleanup = Promise.all(pendingReleases).then(unregisterCallers);
-            job.browserRelease = cleanup;
+          const cleanup = caller.release();
+          if (cleanup) {
             await cleanup;
             if (job.browserRelease === cleanup) delete job.browserRelease;
-          } else {
-            unregisterCallers();
           }
-          // 只收拾自己这次的：被停止后迟迟才返回的旧一代不能清掉新一代正在用的控制器 / 工具记录
-          if (job.cur === ctl) {
-            job.cur = null;
-            job.inProgressTools.clear();
-            job.toolKinds.clear();
-            job.pendingSteer = false;
-            job.pendingCompact = false;
-            job.drainPendingCancel = false;
-            job.drainCancelScheduled = false;
-            if (job.steerTimer) {
-              clearTimeout(job.steerTimer);
-              job.steerTimer = null;
-            }
-            if (job.compactTimer) {
-              clearTimeout(job.compactTimer);
-              job.compactTimer = null;
-            }
-          }
+          tried.clear(job);
           // 旧一代的进度块由还活着的那一代收尾：这里关掉会把新一代正在跑的工具标成中断
           if (this.live(job, gen)) {
             if (this.o.monitor?.runningFor(gen.jobId)) {
@@ -1975,13 +1798,6 @@ export class DelegateJobs {
         job.tail = '正在压缩上下文…';
         this.changed();
         emitCompact({ phase: 'compacting' });
-        const resolveAccountKind = (backend: LedgerBackend, accId: string): LedgerAccountKind => {
-          try {
-            return this.o.accountKind?.(backend, accId) ?? 'subscription';
-          } catch {
-            return 'subscription';
-          }
-        };
         let compactResult: BackendCompactResult;
         try {
           if (!handoffDone.runner.compact || !handoffDone.sessionId) {
@@ -2020,35 +1836,7 @@ export class DelegateJobs {
                 this.markRunning(job, gen);
                 if (progress) emit(progress.push(u));
               },
-              onUsage: (point: CachePoint, win: number | null) => {
-                const at = point.at ?? this.now();
-                if (isLedgerBackend(handoffDone!.backendId)) {
-                  recordDelegateUsage(point, {
-                    backend: handoffDone!.backendId,
-                    account: handoffDone!.accountId,
-                    accountKind: resolveAccountKind(handoffDone!.backendId, handoffDone!.accountId),
-                    session: this.o.sessionId ?? null,
-                    agent: job.agent.name,
-                    toolUseId: toolUseId || null,
-                    backendSessionId: handoffDone!.sessionId || null,
-                    effort: handoffDone!.effort,
-                    at,
-                  });
-                }
-                if (job.gen === gen) {
-                  this.markRunning(job, gen);
-                  addUsage(job, point);
-                  const ctxTokens = contextTokensOf(point);
-                  if (ctxTokens !== undefined) job.lastContextTokens = ctxTokens;
-                }
-                if (!progress || !this.live(job, gen)) return;
-                const mapped: CachePoint = {
-                  ...point,
-                  ...(point.tools?.length ? { tools: point.tools.map((id) => delegateToolId(toolUseId, id)) } : {}),
-                  at,
-                };
-                emit([cosyeeUsageEvent(toolUseId, mapped, win ?? undefined)]);
-              },
+              onUsage: (point, win) => handleUsage(usage, handoffDone!, point, win),
               onWarn: (message: string) => {
                 if (!toolUseId || !this.live(job, gen)) return;
                 emit([delegateWarnEvent(toolUseId, message, this.now())]);
@@ -2169,18 +1957,6 @@ export class DelegateJobs {
         job.agent.name,
       );
     } catch { /* 上报异常不影响委派 */ }
-  }
-
-  /** 池化后端（ACP / Codex）的进程级浏览器 caller：仅当本任务独占该进程（没有其他活跃会话）才释放，别关掉同进程别的任务在用的标签页 */
-  private releaseProcessBrowserCaller(gen: Gen, registration?: symbol): Promise<void> | void {
-    try {
-      const runner = gen.activeRunner;
-      if (!runner?.processFor || !gen.activeBackendSessionId) return;
-      const info = runner.processFor(gen.activeBackendSessionId, gen.activeAccountId || undefined);
-      if (!info?.browserCaller || !isBrowserCallerRegistration(info.browserCaller, registration)) return;
-      const isExclusive = info.exclusive !== undefined ? info.exclusive : info.activeSessions <= 1;
-      if (isExclusive) return releaseBrowserCallerId(info.browserCaller);
-    } catch { /* 清理尽力而为 */ }
   }
 
   /** 取本任务独占的后端进程；池化后端有其他活跃会话或拿不到 pid 时返回 null */
