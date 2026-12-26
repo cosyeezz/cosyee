@@ -2,7 +2,12 @@
 // kiro.rs 装好且没被手动停止时随 cosyee 启动，退出时一起停。
 import path from 'node:path';
 import type { AccountKiroInfo, AccountLogin, ApiModelListing, ApiModelMap, ComponentService, KiroBalance, KiroCredentialState, KiroLoginStatus, KiroServiceStatus, KiroStatus } from '@cosyee/shared';
-import { hasKiroCredential, isLegacyKiro, isVmKiro, readApiConfig } from '../accounts/api-config.js';
+import { fault } from '../engine/contract.js';
+import type { AccountDatabase } from '../accounts/database.js';
+import type { AdapterInspection, AdapterLoginContext, AdapterLoginHandle } from '../accounts/types.js';
+import { hashEmail, lstat } from '../accounts/fs.js';
+import { KiroAttempt } from './loginAttempt.js';
+import { hasKiroCredential, isLegacyKiro, isVmKiro, kiroEmail, KIRO_DB_FILE, readApiConfig } from '../accounts/api-config.js';
 import { OBSERVATION_TTL_MS } from '../accounts/account-observation.js';
 import { RunningError } from '../accounts/index.js';
 import { cosyeeHome } from '../paths.js';
@@ -32,6 +37,9 @@ type CredentialObservation = {
 export const KIRO_VM_ONLY = '虚拟机模式不使用本机 kiro.rs';
 
 export interface KiroServiceAccounts extends KiroAccountHooks {
+  /** 门面提交必须与迁移使用同一账号库。 */
+  accountDb?: AccountDatabase;
+  loginCommitted?(id: string, relogin: boolean): void;
   /** 全部 Kiro 账号的 { id, dir, label } 列表 */
   listKiroAccounts(): Array<{ id: string; dir: string; label: string }>;
   /** 写入时原子复核账号、代次及未手工定制；仅实际变更返回 true。 */
@@ -65,6 +73,7 @@ export class KiroService {
   readonly admin: KiroAccountAdmin;
   readonly login: KiroLogin;
   private readonly vmLogin?: KiroVmLogin;
+  private readonly attempts = new Set<KiroAttempt>();
   /** tailnet 内其它设备访问用的客户端 Key */
   readonly tailnetKey: KiroTailnetKey;
   private readonly accounts: KiroServiceAccounts;
@@ -475,10 +484,54 @@ export class KiroService {
   }
 
   isLoggingIn(accountId: string): boolean {
-    return (this.vmLogin ?? this.login).isLoggingIn(accountId);
+    return this.login.isLoggingIn(accountId) || !!this.vmLogin?.isLoggingIn(accountId);
+  }
+
+  reloginProblem(id: string): string | null {
+    try {
+      const dir = this.accounts.existingKiroDir(id);
+      const meta = readApiConfig(dir)?.kiro;
+      if (!meta) return 'Kiro 账号配置不存在，请重新添加';
+      if (isVmKiro(meta) && !this.vmLogin) return '这个账号只能在虚拟机模式下登录';
+      if (!isVmKiro(meta) && this.vmLogin) return '本机登录的账号不能在虚拟机里使用，请重新添加账号';
+      return null;
+    } catch { return 'Kiro 账号目录不可用，请重新添加'; }
+  }
+
+  async inspectAccountDir(dir: string, place: AdapterLoginContext['route']['place']): Promise<AdapterInspection> {
+    const cfg = readApiConfig(dir);
+    const meta = cfg?.kiro;
+    const loggedIn = !!meta && (isVmKiro(meta)
+      ? place === 'vm' && !!meta.loggedIn && !!lstat(path.join(dir, KIRO_DB_FILE))?.isFile()
+      : place === 'host' && hasKiroCredential(meta) && !!cfg.apiKey);
+    const emailHint = loggedIn ? kiroEmail(meta) : undefined;
+    return { loggedIn, identityHash: hashEmail(emailHint), emailHint };
+  }
+
+  async beginAccountLogin(ctx: AdapterLoginContext): Promise<AdapterLoginHandle> {
+    ctx.signal.throwIfAborted();
+    if (this.login.busy() || this.vmLogin?.active()) throw fault('CONFLICT', '已有一个登录正在进行，请完成或取消后再试', { retryable: true });
+    const db = this.accounts.accountDb;
+    if (!db) throw new Error('Kiro 登录未接入账号库');
+    const driver = ctx.route.place === 'vm' ? this.vmLogin : this.login;
+    if (!driver) throw new HttpError(409, '虚拟机不可用');
+    const relogin = ctx.mode === 'relogin';
+    const attempt = new KiroAttempt(ctx, db, () => {
+      if (this.accounts.loginCommitted) this.accounts.loginCommitted(ctx.accountId, relogin);
+      else this.accounts.runtimeChanged?.();
+    });
+    // setRoute 暂不传登录方式。使用两端都支持、无需额外参数的设备授权，身份仍由门面核对。
+    const method = ctx.method ?? (ctx.mode === 'relocate' ? 'builderId' : undefined);
+    const handle = driver.begin(attempt, { method, label: ctx.label, accountId: relogin ? ctx.accountId : undefined,
+      apiKey: ctx.apiKey, region: ctx.extra?.region, startUrl: ctx.extra?.startUrl });
+    this.attempts.add(attempt);
+    const release = () => this.attempts.delete(attempt);
+    void attempt.ended.then(release, release);
+    return handle;
   }
 
   startLogin(opts: StartKiroLoginOpts): AccountLogin {
+    if (this.vmLogin && this.login.busy()) throw new HttpError(409, '已有一个 Kiro 登录正在进行');
     return (this.vmLogin ?? this.login).startLogin(opts);
   }
 
@@ -614,6 +667,7 @@ export class KiroService {
     this.configDeadlines.clear();
     this.balances.clear();
     delegateQuota.unsetKiroRefresher(this.refreshCredsForQuota);
+    for (const attempt of this.attempts) void attempt.cancel();
     this.engine.dispose();
     this.login.dispose();
     this.vmLogin?.dispose();
@@ -622,6 +676,7 @@ export class KiroService {
   /** 优雅关闭：中止编译 / 登录、停止全部代理 */
   async dispose(): Promise<void> {
     this.disposeRuntime();
+    await Promise.allSettled([...this.attempts].map(attempt => attempt.ended));
     await this.proxy.stop();
   }
 
