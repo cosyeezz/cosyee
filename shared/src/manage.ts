@@ -201,6 +201,8 @@ export interface LoginFlowView {
   /** 成功后写入的账号 ID */
   accountId: string | null;
   status: LoginFlowStatus;
+  /** 已取消或超时，正在等登录进程退出；此时不能续接，账号仍被占用 */
+  stopping: boolean;
   install?: { percent: number | null; text?: string };
   waiting?: LoginWaitingPayload;
   duplicate?: LoginDuplicateInfo;
@@ -225,6 +227,8 @@ export interface LoginFlowSummary {
   targetAccountId: string | null;
   accountId: string | null;
   status: LoginFlowStatus;
+  /** 已取消或超时，正在等登录进程退出；此时不能续接，账号仍被占用 */
+  stopping: boolean;
   hasWaitingPrompt: boolean;
   hasDuplicate: boolean;
   error?: string | null;
@@ -242,6 +246,8 @@ export interface LoginFlowEvent {
   mode: 'add' | 'relogin' | 'relocate';
   accountId: string | null;
   status: LoginFlowStatus;
+  /** 已取消或超时，正在等登录进程退出；此时不能续接，账号仍被占用 */
+  stopping: boolean;
   hasWaitingPrompt: boolean;
   hasDuplicate: boolean;
   error?: string | null;

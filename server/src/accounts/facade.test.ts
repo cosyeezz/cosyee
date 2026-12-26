@@ -1533,6 +1533,33 @@ describe('AccountFacade 返工重点场景（A4/A5/A6/A7/A8/A9/A10）', () => {
     await vmLifecycle.shutdown();
   });
 
+  it('句柄已返回但尚无提示时仍在正常等待，成功后也不标记正在停止', async () => {
+    const db = createMemoryDb();
+    openDbs.push(db);
+    const root = createTempDir();
+    tempRoots.push(root);
+    const events: LoginFlowEvent[] = [];
+    const driver = createDeferredDriver(db);
+    const facade = createAccountFacade({
+      ...createBaseFacadeDeps(db, { onLoginEvent: event => events.push(event) }),
+      adapterDeps: createFullAdapterDeps(root, db, {
+        claude: { beginLogin: ctx => driver.beginLogin({ ...ctx, onWaiting() {} }) },
+      }),
+    });
+    activeFacades.push(facade);
+    const { flowId } = facade.startLogin({ kind: 'claude', route: { place: 'host' } });
+    await waitFor(() => facade.getLogin(flowId)?.status === 'waiting');
+    expect(facade.getLogin(flowId)?.waiting).toBeUndefined();
+    expect(facade.getLogin(flowId)?.stopping).toBe(false);
+    expect(facade.listLogins()).toMatchObject([{ stopping: false, hasWaitingPrompt: false }]);
+    expect(events.at(-1)).toMatchObject({ status: 'waiting', stopping: false, hasWaitingPrompt: false });
+    const d = driver.logins[0]!;
+    d.resolve({ dir: d.ctx.dir, identityHash: sha('normal'), commitAccount: makeCommitAccount(db, 'claude') });
+    await waitFor(() => facade.getLogin(flowId)?.status === 'done');
+    expect(facade.getLogin(flowId)?.stopping).toBe(false);
+    expect(events.at(-1)).toMatchObject({ status: 'done', stopping: false });
+  });
+
   it.each(['取消', '超时', '放弃重复'])('结束阶段立即撤掉提示但保留账号锁：%s', async mode => {
     const db = createMemoryDb();
     openDbs.push(db);
@@ -1573,7 +1600,9 @@ describe('AccountFacade 返工重点场景（A4/A5/A6/A7/A8/A9/A10）', () => {
     }
     const status = duplicate ? 'duplicate' : 'waiting';
     await waitFor(() => facade.getLogin(flowId)?.status === status);
-    expect(events.at(-1)).toMatchObject({ status, hasWaitingPrompt: !duplicate, hasDuplicate: duplicate });
+    expect(events.at(-1)).toMatchObject({ status, stopping: false, hasWaitingPrompt: !duplicate, hasDuplicate: duplicate });
+    expect(facade.getLogin(flowId)?.stopping).toBe(false);
+    expect(facade.listLogins()).toMatchObject([{ stopping: false }]);
     const before = events.length;
     const finish = duplicate ? facade.resolveDuplicate(flowId, 'discard')
       : mode === '取消' ? facade.cancelLogin(flowId) : undefined;
@@ -1585,7 +1614,8 @@ describe('AccountFacade 返工重点场景（A4/A5/A6/A7/A8/A9/A10）', () => {
       expect(view.waiting).toBeUndefined();
       expect(view.duplicate).toBeUndefined();
       expect(view.error ?? null).toBeNull();
-      const cleared = { status, hasWaitingPrompt: false, hasDuplicate: false, updatedAt: view.updatedAt };
+      expect(view.stopping).toBe(true);
+      const cleared = { status, stopping: true, hasWaitingPrompt: false, hasDuplicate: false, updatedAt: view.updatedAt };
       expect(facade.listLogins()).toMatchObject([cleared]);
       expect(events.slice(before)).toMatchObject([{ ...cleared, error: null }]);
       expect(relogin).toThrow();
@@ -1599,10 +1629,10 @@ describe('AccountFacade 返工重点场景（A4/A5/A6/A7/A8/A9/A10）', () => {
     await waitFor(() => facade.getLogin(flowId)?.status === 'failed');
     const error = duplicate ? '已放弃本次新登录，保留原有账号' : mode === '取消' ? '用户已取消登录' : '登录超时，已自动取消';
     expect(events.slice(before)).toMatchObject([
-      { status, hasWaitingPrompt: false, hasDuplicate: false, error: null },
-      { status: 'failed', hasWaitingPrompt: false, hasDuplicate: false, error },
+      { status, stopping: true, hasWaitingPrompt: false, hasDuplicate: false, error: null },
+      { status: 'failed', stopping: false, hasWaitingPrompt: false, hasDuplicate: false, error },
     ]);
-    expect(facade.getLogin(flowId)?.error).toBe(error);
+    expect(facade.getLogin(flowId)).toMatchObject({ stopping: false, error });
     expect(facade.listLogins()).toEqual([]);
   });
 

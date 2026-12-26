@@ -343,6 +343,7 @@ interface InternalFlow {
   expectedIdentityHash: string | null;
   accountId: string | null;
   status: LoginFlowStatus;
+  stopping: boolean;
   waiting?: LoginWaitingPayload;
   duplicate?: LoginDuplicateInfo;
   duplicateMatch?: DuplicateMatch;
@@ -467,6 +468,7 @@ export class LoginFlowManager {
       expectedIdentityHash: opts?.expectedIdentityHash ?? null,
       accountId: null,
       status: 'preparing',
+      stopping: false,
       error: null,
       warning: null,
       pendingWarning: null,
@@ -579,7 +581,7 @@ export class LoginFlowManager {
   async confirmInstallVm(flowId: string): Promise<LoginFlowView> {
     this.assertNotDisposed();
     const flow = this.requireFlow(flowId);
-    if (flow.status !== 'need-vm' && flow.status !== 'install-failed') {
+    if (flow.stopping || (flow.status !== 'need-vm' && flow.status !== 'install-failed')) {
       throw fault('CONFLICT', '当前登录流程不在等待安装虚拟机状态');
     }
     const vm = this.deps.vmLifecycle;
@@ -595,12 +597,13 @@ export class LoginFlowManager {
   async retry(flowId: string): Promise<LoginFlowView> {
     this.assertNotDisposed();
     const flow = this.requireFlow(flowId);
-    if (flow.status !== 'node-down' && flow.status !== 'install-failed') {
+    if (flow.stopping || (flow.status !== 'node-down' && flow.status !== 'install-failed')) {
       throw fault('CONFLICT', '当前登录状态不支持直接重试');
     }
     if (flow.stagedDir && !this.canDiscardStagedDir(flow).ok) {
       this.detachStagedForStartupCleanup(flow, 'retry-unconfirmed-process');
     }
+    flow.stopping = false;
     this.transition(flow, 'preparing', { error: null, waiting: undefined });
     void this.runAttempt(flow);
     return this.toView(flow);
@@ -609,7 +612,7 @@ export class LoginFlowManager {
   async updateRoute(flowId: string, nextRoute: Route): Promise<LoginFlowView> {
     this.assertNotDisposed();
     const flow = this.requireFlow(flowId);
-    if (flow.status !== 'node-down') {
+    if (flow.stopping || flow.status !== 'node-down') {
       throw fault('CONFLICT', '只有在节点不可用时才能切换登录网络出口');
     }
     if (flow.mode === 'relogin' && nextRoute.place !== flow.route.place) {
@@ -1286,6 +1289,7 @@ export class LoginFlowManager {
       }
 
       flow.disposed = true;
+      flow.stopping = true;
       flow.runToken += 1;
       this.clearTimeoutTimer(flow);
       // 立即撤掉交互提示，直到进程和凭据收尾完成才发布终态、释放账号。
@@ -1474,6 +1478,7 @@ export class LoginFlowManager {
     } = {},
   ): void {
     flow.status = status;
+    if (isTerminal(status)) flow.stopping = false;
     if ('waiting' in patch) flow.waiting = patch.waiting;
     if ('duplicate' in patch) flow.duplicate = patch.duplicate;
     if ('error' in patch) flow.error = patch.error ? sanitizeLoginMessage(patch.error, '登录失败') : null;
@@ -1493,6 +1498,7 @@ export class LoginFlowManager {
       mode: flow.mode,
       accountId: flow.accountId,
       status: flow.status,
+      stopping: flow.stopping,
       hasWaitingPrompt: Boolean(flow.waiting),
       hasDuplicate: Boolean(flow.duplicate),
       error: flow.error,
@@ -1516,6 +1522,7 @@ export class LoginFlowManager {
       targetAccountId: flow.targetAccountId,
       accountId: flow.accountId,
       status: flow.status,
+      stopping: flow.stopping,
       hasWaitingPrompt: Boolean(flow.waiting),
       hasDuplicate: Boolean(flow.duplicate),
       error: flow.error,
@@ -1535,6 +1542,7 @@ export class LoginFlowManager {
       targetAccountId: flow.targetAccountId,
       accountId: flow.accountId,
       status: flow.status,
+      stopping: flow.stopping,
       ...(flow.status === 'installing' ? { install: { percent: null } } : {}),
       ...(flow.waiting ? { waiting: { ...flow.waiting } } : {}),
       ...(flow.duplicate ? { duplicate: { ...flow.duplicate } } : {}),
