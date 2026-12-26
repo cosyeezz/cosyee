@@ -743,11 +743,24 @@ export class LoginFlowManager {
       await Promise.allSettled(
         active.map(async f => {
           if (f.committing && f.commitPromise) {
-            // 等待正在提交的流程受 cleanupTimeoutMs 上限保护；超时后置位禁止写库、释放 VM 占用、不删目录
+            // 等待正在提交的流程受 cleanupTimeoutMs 上限保护；超时那一刻立即置为唯一 failed 终态、释放 VM 占用、不删目录
             const res = await waitWithTimeout(f.commitPromise.catch(() => {}), this.cleanupTimeoutMs);
             if (!res.settled) {
               f.commitTimedOutOnDispose = true;
+              f.disposed = true;
+              this.clearTimeoutTimer(f);
               this.releaseVmLease(f);
+              f.pendingOutcome = undefined;
+              f.duplicateMatch = undefined;
+              f.pendingWarning = null;
+              if (!isTerminal(f.status)) {
+                this.transition(f, 'failed', {
+                  waiting: undefined,
+                  duplicate: undefined,
+                  error: '服务正在关闭，提交超时已中止',
+                });
+                this.recordFinished(f);
+              }
               this.deps.log?.(`[login-flow] dispose-commit-timeout flow=${f.flowId}`);
               return;
             }
