@@ -1,7 +1,7 @@
 // Kiro 服务总入口：组合 KiroEngine、KiroProxyManager（内置 kiro.rs 单实例）、KiroAccountAdmin、KiroLogin，对接 HTTP 路由与 server.ts 生命周期。
 // kiro.rs 装好且没被手动停止时随 cosyee 启动，退出时一起停。
 import path from 'node:path';
-import type { AccountKiroInfo, AccountLogin, ApiModelListing, ApiModelMap, ComponentService, KiroBalance, KiroCredentialState, KiroLoginStatus, KiroServiceStatus, KiroStatus } from '@cosyee/shared';
+import type { AccountKiroInfo, AccountLogin, ApiModelListing, ApiModelMap, ComponentService, KiroBalance, KiroCredentialState, KiroServiceStatus } from '@cosyee/shared';
 import { fault } from '../engine/contract.js';
 import type { AccountDatabase } from '../accounts/database.js';
 import type { AdapterInspection, AdapterLoginContext, AdapterLoginHandle } from '../accounts/types.js';
@@ -415,43 +415,9 @@ export class KiroService {
     return this.accounts.listKiroAccounts().filter(a => !this.isolated(a.dir) && (!this.accounts.placeOf || this.accounts.placeOf(a.id) === 'host'));
   }
 
-  private currentLogin() {
-    const host = this.login.currentLogin();
-    const vm = this.vmLogin?.currentLogin();
-    return vm && (vm.status === 'starting' || vm.status === 'waiting') ? vm : host ?? vm ?? null;
-  }
-
-  status(): KiroStatus {
-    return {
-      service: this.serviceStatus(),
-      imports: this.login.importsStatus(),
-      login: this.currentLogin(),
-    };
-  }
-
-  /** 只供登录弹窗：续接不读盘；其余情况不经服务统计或组件探测。 */
+  /** 管理门面只查询导入来源，不探测组件或服务。 */
   importAvailability() {
     return this.login.importsStatus();
-  }
-
-  loginStatus(place: 'host' | 'vm' = 'host'): KiroLoginStatus {
-    try {
-      const login = this.currentLogin();
-      if (login?.status === 'starting' || login?.status === 'waiting') return { login: { ...login } };
-      if (place === 'vm') {
-        return { login: null, enabled: true, imports: { kiroIde: false, kiroCli: false }, installed: true, job: null, vm: true };
-      }
-      const { source, build } = this.engine.status();
-      return {
-        login: null,
-        enabled: this.engine.isEnabled(),
-        imports: this.login.importsStatus(),
-        installed: source !== 'none',
-        job: build.state === 'running' || build.state === 'failed' ? build.state : null,
-      };
-    } catch {
-      throw new HttpError(500, '无法读取 Kiro 登录状态');
-    }
   }
 
   /** 打开总开关并启动服务（等就绪；失败抛错，原因也记在服务状态里） */
@@ -536,6 +502,9 @@ export class KiroService {
     const driver = ctx.route.place === 'vm' ? this.vmLogin : this.login;
     if (!driver) throw new HttpError(409, '虚拟机不可用');
     const relogin = ctx.mode === 'relogin';
+    if (relogin && this.placeFor(ctx.accountId, this.accounts.existingKiroDir(ctx.accountId)) !== ctx.route.place) {
+      throw new HttpError(409, PLACE_MISMATCH);
+    }
     const attempt = new KiroAttempt(ctx, db, () => committed.call(this.accounts, ctx.accountId, relogin));
     let method = ctx.method;
     let region = ctx.extra?.region;
@@ -577,17 +546,15 @@ export class KiroService {
   }
 
   getLogin(loginId: string): AccountLogin {
-    return this.vmLogin?.currentLogin()?.loginId === loginId ? this.vmLogin.getLogin(loginId) : this.login.getLogin(loginId);
+    return this.login.getLogin(loginId);
   }
 
   submitLoginCallback(loginId: string, url: unknown): void {
-    if (this.vmLogin?.currentLogin()?.loginId === loginId) throw new HttpError(409, '虚拟机里的登录不需要提交回调链接');
     this.login.submitCallback(loginId, url);
   }
 
   cancelLogin(loginId: string): void {
-    if (this.vmLogin?.currentLogin()?.loginId === loginId) this.vmLogin.cancelLogin(loginId);
-    else this.login.cancelLogin(loginId);
+    this.login.cancelLogin(loginId);
   }
 
   private balanceGeneration(id: string): number | undefined | null {

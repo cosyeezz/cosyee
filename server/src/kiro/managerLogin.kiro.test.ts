@@ -35,8 +35,6 @@ function setup(timeout = 5000) {
   let finish!: (code?: number) => void;
   const changed = vi.fn();
   const store = Object.create(StateStore.prototype, { accountDb: { value: db }, state: { value: { accounts: { sessions: {}, list: [] } } } }) as StateStore;
-  const legacy = new Accounts({ store, running: () => 0, stop: async () => {}, onChanged: changed });
-  const pending = legacy.createPendingKiro.bind(legacy);
   fs.writeFileSync(path.join(tmp, 'ide'), JSON.stringify({ refreshToken: 'synthetic' }));
   fs.writeFileSync(path.join(tmp, 'cli'), '');
   const accounts = { accountDb: db, loginCommitted: changed, generation: (id: string) => row(id)?.generation,
@@ -125,7 +123,7 @@ function setup(timeout = 5000) {
     management: {} as never, updateLimit: vi.fn(), onDelegateDefaultChanged: vi.fn(), purgeAccount: vi.fn(), checkRoute: () => ({ ok: true }),
     readNetworkBinding: () => ({ status: 'none' }), setNetworkBinding: vi.fn(), clearNetworkBinding: vi.fn() });
   close = async () => {
-    await facade.dispose(); await service.dispose(); vi.restoreAllMocks(); legacy.dispose(); db.close();
+    await facade.dispose(); await service.dispose(); vi.restoreAllMocks(); db.close();
     expect([leases, pages, running]).toEqual([0, 0, 0]);
     if (path.dirname(tmp) === os.tmpdir() && path.basename(tmp).startsWith('cosyee-')) fs.rmSync(tmp, { recursive: true, force: true });
   };
@@ -138,18 +136,21 @@ function setup(timeout = 5000) {
     return facade.getLogin(flowId)!.accountId!;
   };
   const resources = () => [groups.length, keys.length, creds.length];
-  return { accounts, store, adapter, pending, start, wait, ready: () => !!finish, row, db, facade, service, changed, cli, request, calls, creds, resources, rootDir, get ctx() { return ctx; },
+  return { accounts, store, adapter, start, wait, ready: () => !!finish, row, db, facade, service, changed, cli, request, calls, creds, resources, rootDir, get ctx() { return ctx; },
     async finish(code = 0, who = 'one') { identity = who; await vi.waitFor(() => expect(finish).toBeTypeOf('function'), { interval: 5 });
       finish(code); finish = undefined as never; } };
 }
 
-it('Kiro 适配器根目录与管理器实际分配、登记目录一致，不用 CLI 会话目录', () => {
+it('Kiro 适配器根目录与管理器实际分配、登记目录一致，不用 CLI 会话目录', async () => {
   const h = setup();
   const host = new Accounts({ store: h.store, running: () => 0, stop: async () => {}, onChanged: h.changed });
   try {
     const allocated = host.allocateKiroDir();
     expect(path.dirname(allocated.dir)).toBe(h.adapter.rootDir('host'));
-    const id = h.pending('builderId');
+    const { flowId } = h.start('vm');
+    await h.wait(flowId, 'waiting');
+    await h.finish();
+    const id = await h.wait(flowId, 'done');
     expect(path.dirname(h.row(id)!.dir!)).toBe(h.adapter.rootDir('vm'));
   } finally { host.dispose(); }
 });
@@ -304,7 +305,10 @@ it('Kiro 本机放弃重复登录后回收新建的服务凭据', async () => {
 
 it('Kiro 门面登录期间拒绝第二个登录', async () => {
   const h = setup();
-  const id = h.pending('google');
+  const { flowId } = h.start('vm', undefined, 'google');
+  await h.wait(flowId, 'waiting');
+  await h.finish();
+  const id = await h.wait(flowId, 'done');
   expect(h.service.reloginProblem(id)).toBeNull();
   expect(h.service.reloginProblem('missing1')).toMatch(/不可用/);
   const first = h.start('vm', id);

@@ -37,7 +37,6 @@ import { delegateQuota } from '../delegate/quota.js';
 import { cleanLabel } from './label.js';
 
 const LOGIN_TIMEOUT_MS = 10 * 60_000;
-/** 虚拟机里首次登录可能要先装好 Antigravity */
 const PROBE_TIMEOUT_MS = 15_000;
 const TEST_TIMEOUT_MS = 60_000;
 const PROBE_OK_TTL_MS = 30 * 60_000;

@@ -22,7 +22,7 @@ import { SharedProbe } from './shared-probe.js';
 import { safeModelId } from './model-id.js';
 import { fetchUsage } from '../usage.js';
 import { ACCOUNT_ID_RE, HttpError, effectiveDefaultAccount, type StateStore, type StoredAccount } from '../workspaces.js';
-import { API_FILE, type ApiConfig, type ApiGroupMaps, apiHost, apiInfo, effectiveApiTag, isLegacyKiro, isVmKiro, joinApiConfig, kiroEmail, type KiroVmMeta, normalizeApiKey, normalizeApiTag, normalizeBaseUrl, normalizeModelMap, readApiConfig, readApiConfigAsync, followsGroupModels, vmKiroLoggedIn, withEffectiveModels, writeApiConfig } from './api-config.js';
+import { API_FILE, type ApiConfig, type ApiGroupMaps, apiHost, apiInfo, effectiveApiTag, isLegacyKiro, isVmKiro, joinApiConfig, kiroEmail, normalizeApiKey, normalizeApiTag, normalizeBaseUrl, normalizeModelMap, readApiConfig, readApiConfigAsync, followsGroupModels, vmKiroLoggedIn, withEffectiveModels, writeApiConfig } from './api-config.js';
 import { apiProjection } from './account-migration.js';
 import { mergeObservation, OBSERVATION_TTL_MS, type AccountObservation } from './account-observation.js';
 import type { AccountApi, AccountChange, AccountRecord } from './database.js';
@@ -99,7 +99,6 @@ function projectApi(cfg: ApiConfig): AccountApi {
 }
 
 const LOGIN_TIMEOUT_MS = 10 * 60_000;
-/** 虚拟机里首次登录可能要先装好 Claude */
 const OUTPUT_MAX = 16 * 1024;
 /** 会话绑定账号的「文件层可用性」（目录在 + 已登录）缓存时长：会话列表每行都要解析一次账号，不能每次读凭据文件 */
 const USABLE_TTL_MS = 2_000;
@@ -1580,26 +1579,6 @@ export class Accounts {
     return { id, dir };
   }
 
-  /** 虚拟机 Kiro 账号只登记独立目录，不启动进程、不发请求；选好网络后再登录 */
-  createPendingKiro(method: KiroVmMeta['method'], label?: unknown): string {
-    if (this.disposed) throw new HttpError(409, '服务已关闭');
-
-    const root = isolatedAccountsRoot('kirocli');
-    const id = this.newAccountId(root);
-    const dir = path.join(root, id);
-    try {
-      fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
-      writeApiConfig(dir, { baseUrl: '', apiKey: '', authType: 'apiKey', kiro: { method, cli: true } });
-      this.commitNewKiro(id, dir, typeof label === 'string' ? label : '');
-    } catch (e) {
-      this.pendingSync.delete(dir);
-      discardStagingDirSync({ dir, root, family: 'claude', db: () => this.db, isProtected: accId => this.isDirProtected(accId) });
-      if (e instanceof HttpError) throw e;
-      throw new HttpError(500, '无法创建待登录账号');
-    }
-    return id;
-  }
-
   /** CodeBuddy 主代理账号（网关按内部 key 找绑定的 CodeBuddy 账号用） */
   codebuddyMainAccounts(): Array<{ id: string; dir: string }> {
     const out: Array<{ id: string; dir: string; position: number }> = [];
@@ -2123,33 +2102,6 @@ export class Accounts {
       }
       return { removed: ids.length, skipped: hiddenIds.length - ids.length };
     });
-  }
-
-  /** 虚拟机账号先登记独立目录，选好网络再登录。 */
-  createPending(opts: { label?: unknown } = {}): string {
-    if (this.disposed) throw new HttpError(409, '服务已关闭');
-
-    const revision = this.db.revision;
-    const root = isolatedAccountsRoot('claude');
-    const id = this.newAccountId(root);
-    const dir = path.join(root, id);
-    const at = this.now();
-    try {
-      fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
-      const committed = this.db.write([
-        { op: 'add', family: 'claude', account: { id, label: cleanLabel(opts.label), dir, createdAt: at } },
-        { op: 'observe', key: claudeKey(id), generation: 1, value: { at, login: { status: 'loggedOut' } } },
-      ], revision);
-      if (!committed) throw new Error('账号库版本已变化');
-    } catch (e) {
-      this.pendingSync.delete(dir);
-      discardStagingDirSync({ dir, root, family: 'claude', db: () => this.db, isProtected: accId => this.isDirProtected(accId) });
-      if (e instanceof HttpError) throw e;
-      throw new HttpError(500, '无法创建待登录账号');
-    }
-    this.names = null;
-    this.notifyChange({ notify: 'refresh' });
-    return id;
   }
 
   // ───────────── 登录 ─────────────

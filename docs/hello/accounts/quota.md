@@ -55,9 +55,7 @@ paths:
 
 - `GET /api/usage?session=&account=&engine=` 保留旧客户端的单账号查询，优先按 `engine`，未传时按会话绑定分发。Agy 直读仍可由 `fetchAgyUsage` 在临时 HOME 执行 `agy usage --json`，解析各 bucket 的 `remaining_fraction` 和 `reset_time`。取消也等进程退出，先清令牌再重试清理目录。Codex 和 Agy 的 `cached=1` 只读即时缓存，未命中也不补读凭据，不能据此发现尚未观测到的私下换号。
 - Codex 和 Agy 的 `directUsage` 发起前核实身份。返回或报错时先排除已取消、已换代或已有更新观测的请求，再复核原身份。确认失证时旧结果不入库，只作废该请求原有的即时缓存，不清等待期间合入的新值或其它账号的缓存。没有新观测就不写失败，也不推进检查或采样时间。身份仍有效但网络查询失败时保留旧值和原采样时间。
-- 订阅账号：`deps.usage.get(refresh, null, id)` 的订阅额度。Kiro：一个「本月」窗口（`kiroUsage`，used / limit 取百分比，`resetsAt` 透传；limit ≤ 0 返回 null）。CodeBuddy 主代理账号：`codebuddyUsage` = 积分窗口（有今日切片取「今日」，否则取积分总量「积分」，与前端 `creditBriefWindow` 同口径）+ 未过期的按模型观测额度。
-- 所有账号经 `dropExpiredWindows` 去掉 `resetsAt ≤ now` 的窗口（已重置的旧百分比不可信）。
-- `refresh=1` 请求刷新订阅与 Kiro 余额，CodeBuddy 走 `list({refresh})`。不带时 Kiro 优先用当前有效缓存。单个账号出错只让它返回 null。
+- `GET /api/usage` 调 `deps.usage.get(mode, session, account, engine)`，依次优先 `cached=1`、`turn=1`、`refresh=1`，默认 `normal`。旧账号批量额度路由和专用窗口转换已删除，账号页从快照读取统一额度，不经登录状态查询。
 - 手动建议账号 `suggestAccountFromQuota`（stop 记录的 `suggest`）保留，换号弹框默认选中它；rate_limit 仍记 `delegateQuota.noteFailure`（委派路线用），下一轮成功 `noteSuccess`。
 - `suggestAccount` 在 `rate_limit` 停止时从可用目标和已有额度提出建议，用户选了[到点切换](handoff.md)才在执行时重选。观测变化不触发切号。
 

@@ -916,7 +916,7 @@ describe('账号与内置服务的映射（添加、回滚、重新登录、移�
       expect(h.accounts.list().list.find(a => a.id === id)?.kiro).toMatchObject({ proxy: 'failed', error });
       expect(h.kiro.componentService()).toMatchObject({ state: 'failed', error });
       expect(cli.check(id)).toEqual({ usable: null, reason: null });
-      expect(JSON.stringify([h.kiro.status(), h.kiro.componentService(), h.logs])).not.toContain(marker);
+      expect(JSON.stringify([h.kiro.serviceStatus(), h.kiro.login.currentLogin(), h.kiro.componentService(), h.logs])).not.toContain(marker);
       state.mockReturnValue({ proxy: 'ready', error: marker });
       expect(h.kiro.accountState(id, dir).error).toBeNull();
       expect(h.kiro.componentService().error).toBeNull();
@@ -944,7 +944,7 @@ describe('账号与内置服务的映射（添加、回滚、重新登录、移�
       expect(h.kiro.getLogin(job.loginId)).toMatchObject({
         status: 'failed', error: '请求 kiro.rs 服务失败', url: null, userCode: null,
       });
-      expect(JSON.stringify([h.kiro.status(), h.kiro.componentService(), h.logs]))
+      expect(JSON.stringify([h.kiro.serviceStatus(), h.kiro.login.currentLogin(), h.kiro.componentService(), h.logs]))
         .not.toMatch(/synthetic-|fake\/private|fixture\.invalid/);
       expect(h.server.groups.size).toBe(0);
     } finally {
@@ -961,7 +961,7 @@ describe('账号与内置服务的映射（添加、回滚、重新登录、移�
       const job = h.kiro.startLogin({ method: 'apiKey', apiKey: 'ksk_fake_spawn_001' });
       await h.kiro.login.waitForLogin();
       expect(h.kiro.getLogin(job.loginId)).toMatchObject({ status: 'failed', url: null, userCode: null });
-      expect(JSON.stringify([h.kiro.status(), h.kiro.componentService(), h.logs])).not.toContain(marker);
+      expect(JSON.stringify([h.kiro.serviceStatus(), h.kiro.login.currentLogin(), h.kiro.componentService(), h.logs])).not.toContain(marker);
     } finally {
       await h.kiro.dispose();
     }
@@ -1020,7 +1020,6 @@ describe('账号与内置服务的映射（添加、回滚、重新登录、移�
       expect(waiting).toMatchObject({ status: 'waiting', userCode: 'ABCD-EFGH',
         url: 'https://device.sso.us-east-1.amazonaws.com/?user_code=ABCD-EFGH' });
       expect(h.kiro.login.currentLogin()).toEqual(waiting);
-      expect(h.kiro.status().login).toEqual(waiting);
     } finally {
       gate.resolve();
       await h.kiro.login.waitForLogin();
@@ -1029,7 +1028,6 @@ describe('账号与内置服务的映射（添加、回滚、重新登录、移�
     expect(tokenCalls).toBe(3);
     expect(final).toMatchObject({ status: 'done', url: null, userCode: null });
     expect(h.kiro.login.currentLogin()).toEqual(final);
-    expect(h.kiro.status().login).toEqual(final);
     expect(JSON.stringify([final, h.changes, h.runtimeChanged.mock.calls])).not.toMatch(/ABCD-EFGH|user_code|device\.sso/);
 
     const listJson = JSON.stringify(h.accounts.list());
@@ -1129,7 +1127,7 @@ describe('账号与内置服务的映射（添加、回滚、重新登录、移�
         h.kiro.submitLoginCallback(job.loginId, callback);
         await h.kiro.login.waitForLogin();
         expect(h.kiro.getLogin(job.loginId)).toMatchObject({ status: 'failed', error, url: null });
-        expect(JSON.stringify([h.kiro.status(), h.logs])).not.toMatch(/_secret/);
+        expect(JSON.stringify([h.kiro.serviceStatus(), h.kiro.login.currentLogin(), h.logs])).not.toMatch(/_secret/);
         expect(fs.readFileSync(path.join(dir, 'cosyee-api.json'), 'utf8')).toBe(before);
         expect([...h.server.creds.keys()]).toEqual(creds);
       } finally {
@@ -1186,7 +1184,7 @@ describe('账号与内置服务的映射（添加、回滚、重新登录、移�
     fs.writeFileSync(path.join(cacheDir, `${hash}.json`), JSON.stringify({ clientId: 'ide_cid', clientSecret: 'ide_csec' }));
 
     const h = makeHarness({ ideTokenFile: tokFile });
-    expect(h.kiro.status().imports.kiroIde).toBe(true);
+    expect(h.kiro.importAvailability().kiroIde).toBe(true);
     const job = h.kiro.startLogin({ method: 'kiroIde' });
     await h.kiro.login.waitForLogin();
     expect(h.kiro.getLogin(job.loginId).status).toBe('done');
@@ -1221,7 +1219,7 @@ describe('账号与内置服务的映射（添加、回滚、重新登录、移�
     db.close();
 
     const h = makeHarness({ cliDbFile: dbFile });
-    expect(h.kiro.status().imports.kiroCli).toBe(true);
+    expect(h.kiro.importAvailability().kiroCli).toBe(true);
     const job = h.kiro.startLogin({ method: 'kiroCli' });
     await h.kiro.login.waitForLogin();
     expect(h.kiro.getLogin(job.loginId).status).toBe('done');
@@ -1308,7 +1306,7 @@ describe('账号与内置服务的映射（添加、回滚、重新登录、移�
     });
     const job = h.kiro.startLogin({ method: 'apiKey', apiKey: 'ksk_cancel_me_01' });
     h.kiro.cancelLogin(job.loginId);
-    expect(h.kiro.status().login).toMatchObject({ status: 'failed', error: '已取消', url: null, userCode: null });
+    expect(h.kiro.getLogin(job.loginId)).toMatchObject({ status: 'failed', error: '已取消', url: null, userCode: null });
     await h.kiro.login.waitForLogin();
     expect(cleanup).toHaveBeenCalledOnce();
     expect(fs.readdirSync(root)).toEqual(before);
@@ -1319,36 +1317,7 @@ describe('账号与内置服务的映射（添加、回滚、重新登录、移�
     await h.kiro.dispose();
   });
 
-  it.each(['starting', 'waiting'] as const)('登录弹窗：%s 只返回独立进度副本，不读文件或查询服务', async status => {
-    const h = makeHarness();
-    const pending = {
-      loginId: 'test', status, accountId: 'target', error: null,
-      url: status === 'waiting' ? 'https://example.test/device' : null,
-      userCode: status === 'waiting' ? 'mock' : null,
-    };
-    const current = vi.spyOn(h.kiro.login, 'currentLogin').mockReturnValue(pending);
-    const unused = [
-      vi.spyOn(h.kiro.engine, 'status'), vi.spyOn(h.kiro.engine, 'isEnabled'), vi.spyOn(h.kiro.login, 'importsStatus'),
-      vi.spyOn(h.kiro, 'serviceStatus'), vi.spyOn(h.kiro, 'componentService'), vi.spyOn(h.kiro.proxy, 'serviceState'),
-      vi.spyOn(h.accounts, 'listKiroAccounts'), vi.spyOn(h.store.accountDb, 'get'), vi.spyOn(h.kiro, 'loadCredentials'),
-      vi.spyOn(fs, 'readFileSync'), vi.spyOn(fs, 'statSync'), vi.spyOn(fs, 'existsSync'), vi.spyOn(fs, 'readdirSync'),
-    ];
-    try {
-      const result = h.kiro.loginStatus();
-      expect(result).toStrictEqual({ login: pending });
-      expect(result.login).not.toBe(pending);
-      expect(current).toHaveBeenCalledOnce();
-      for (const spy of unused) expect(spy).not.toHaveBeenCalled();
-      expect(h.spawned).toHaveLength(0);
-      expect(h.server.calls).toEqual([]);
-    } finally {
-      for (const spy of unused) spy.mockRestore();
-      current.mockRestore();
-      await h.kiro.dispose();
-    }
-  });
-
-  it('登录弹窗：无任务时只读安装元信息并 stat 引擎和两个导入路径，不查账号或探测服务', async () => {
+  it('管理门面：只 stat 两个导入路径，不读文件、不查账号或探测引擎和服务', async () => {
     const binPath = createFakeBin();
     const ideTokenFile = path.join(tmp, 'ide.json');
     const cliDbFile = path.join(tmp, 'cli.sqlite3');
@@ -1364,43 +1333,15 @@ describe('账号与内置服务的映射（添加、回滚、重新登录、移�
       vi.spyOn(h.kiro.engine, 'check'), vi.spyOn(h.kiro.engine, 'startBuild'), vi.spyOn(h.kiro.admin, 'listCredentials'),
     ];
     try {
-      expect(h.kiro.loginStatus()).toStrictEqual({
-        login: null, enabled: true, installed: true, imports: { kiroIde: true, kiroCli: false }, job: null,
-      });
-      expect(status).toHaveBeenCalledOnce();
-      expect(new Set(read.mock.calls.map(([file]) => file))).toEqual(new Set([path.join(home, 'kiro-rs', 'engine.json')]));
-      expect(stat.mock.calls.map(([file]) => file)).toEqual([binPath, ideTokenFile, cliDbFile]);
+      expect(h.kiro.importAvailability()).toStrictEqual({ kiroIde: true, kiroCli: false });
+      expect(status).not.toHaveBeenCalled();
+      expect(read).not.toHaveBeenCalled();
+      expect(stat.mock.calls.map(([file]) => file)).toEqual([ideTokenFile, cliDbFile]);
       for (const spy of unused) expect(spy).not.toHaveBeenCalled();
       expect(h.spawned).toHaveLength(0);
       expect(h.server.calls).toEqual([]);
     } finally {
       for (const spy of [read, stat, status, ...unused]) spy.mockRestore();
-      await h.kiro.dispose();
-    }
-  });
-
-  it.each([
-    { terminal: 'done', source: 'none', state: 'running' },
-    { terminal: 'failed', source: 'managed', state: 'failed' },
-  ] as const)('登录弹窗：忽略 $terminal 终态和任务原文，仅保留 $state 枚举', async ({ terminal, source, state }) => {
-    const h = makeHarness();
-    const current = vi.spyOn(h.kiro.login, 'currentLogin').mockReturnValue({
-      loginId: 'old', status: terminal, accountId: 'old', error: 'synthetic-login', url: null, userCode: null,
-    });
-    const enabled = vi.spyOn(h.kiro.engine, 'isEnabled').mockReturnValue(false);
-    const engine = vi.spyOn(h.kiro.engine, 'status').mockReturnValue({
-      source, current: null, latest: null, checkedAt: null, updateAvailable: false,
-      build: { state, error: 'synthetic-error', step: 'synthetic-step' },
-    });
-    try {
-      expect(h.kiro.loginStatus()).toStrictEqual({
-        login: null, enabled: false, installed: source !== 'none', imports: { kiroIde: false, kiroCli: false }, job: state,
-      });
-      expect(engine).toHaveBeenCalledOnce();
-      engine.mockImplementationOnce(() => { throw new Error('synthetic-diagnostic'); });
-      expect(() => h.kiro.loginStatus()).toThrow(/^无法读取 Kiro 登录状态$/);
-    } finally {
-      for (const spy of [current, enabled, engine]) spy.mockRestore();
       await h.kiro.dispose();
     }
   });
@@ -1442,7 +1383,7 @@ describe('账号与内置服务的映射（添加、回滚、重新登录、移�
       await entered.promise;
       const waiting = h.kiro.getLogin(job.loginId);
       expect(waiting).toMatchObject({ status: 'waiting', url: 'https://example.test/device', userCode: 'mock' });
-      expect(h.kiro.status().login).toEqual(waiting);
+      expect(h.kiro.login.currentLogin()).toEqual(waiting);
       if (reason === '已取消') h.kiro.cancelLogin(job.loginId);
       if (reason === '登录超时') await vi.advanceTimersByTimeAsync(995);
       if (reason === '服务已关闭') closing = h.kiro.dispose();
@@ -1451,7 +1392,7 @@ describe('账号与内置服务的映射（添加、回滚、重新登录、移�
       expect(h.kiro.getLogin(job.loginId)).toEqual(failed);
       h.kiro.cancelLogin(job.loginId);
       await vi.advanceTimersByTimeAsync(30_000);
-      expect(h.kiro.status().login).toEqual(failed);
+      expect(h.kiro.getLogin(job.loginId)).toEqual(failed);
       expect(h.kiro.isLoggingIn(id)).toBe(true);
       expect(peer.kiro.login.currentLogin()).toBeNull();
       expect(peer.accounts.isLoggingIn(id)).toBe(true);

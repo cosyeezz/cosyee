@@ -28,7 +28,6 @@ const ERR = {
   notNeeded: '当前登录不需要回调链接',
 } as const;
 
-
 export type SocialProvider = 'google' | 'github';
 
 export interface SocialGrant {

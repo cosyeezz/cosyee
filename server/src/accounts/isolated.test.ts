@@ -119,6 +119,18 @@ describe('独立账号目录（isolated）', () => {
     return { store, accounts };
   }
 
+  function existingVmAccount(store: StateStore, label: string) {
+    const id = `existing${store.accountDb.revision}`;
+    const dir = path.join(isolatedAccountsRoot('claude'), id);
+    fs.mkdirSync(dir, { recursive: true });
+    const at = Date.now();
+    store.accountDb.write([
+      { op: 'add', family: 'claude', account: { id, label, dir, createdAt: at } },
+      { op: 'observe', key: { family: 'claude', id }, generation: 1, value: { at, login: { status: 'loggedOut' } } },
+    ]);
+    return id;
+  }
+
   describe('isolatedAccountsRoot 与 isIsolatedDir', () => {
     it('规范化路径、兼容大小写与斜杠差异，并拒绝越界与非法名', () => {
       const root = isolatedAccountsRoot('claude');
@@ -201,10 +213,10 @@ describe('独立账号目录（isolated）', () => {
     }
 
     it('缺省创建本机账号，同一服务也能登记虚拟机账号', async () => {
-      const { accounts } = await openAccounts();
+      const { accounts, store } = await openAccounts();
       seedSyntheticLocalEnv();
 
-      expect(isIsolatedDir(accounts.dirFor(accounts.createPending({ label: '待登录' })))).toBe(true);
+      expect(isIsolatedDir(accounts.dirFor(existingVmAccount(store, '待登录')))).toBe(true);
 
       const apiId = await accounts.saveApi({
         label: '本机API',
@@ -292,7 +304,7 @@ describe('独立账号目录（isolated）', () => {
       assertTreeByteEqual(localBefore, snapshotTree(accountsRoot()));
     });
 
-    it('createPending 不起进程、不发请求，列表显示未登录，支持改名/重登/删除，且独立目录在关开关后也不建共享链接', async () => {
+    it('读取已登记的独立账号不起进程、不发请求，列表显示未登录，支持改名和删除，且独立目录在关开关后也不建共享链接', async () => {
       const spawnLogin = vi.fn(() => makeFakeChild());
       const { store, accounts } = await openAccounts({ spawnLogin });
       seedSyntheticLocalEnv();
@@ -304,7 +316,7 @@ describe('独立账号目录（isolated）', () => {
       const fetchSpy = vi.fn(rejectExternal);
       vi.stubGlobal('fetch', fetchSpy);
 
-      const id = accounts.createPending({ label: '待选节点' });
+      const id = existingVmAccount(store, '待选节点');
       const dir = accounts.dirFor(id)!;
       expect(isIsolatedDir(dir, 'claude')).toBe(true);
       expect(fs.existsSync(dir)).toBe(true);
@@ -371,7 +383,7 @@ describe('独立账号目录（isolated）', () => {
             const exited = new Promise<{ code: number | null; signal: null }>(r => { exit = code => r({ code, signal: null }); });
             return { child, pid: 1, exited, stop };
           } } });
-        const id = accounts.createPending({ label: '虚拟机账号' });
+        const id = existingVmAccount(store, '虚拟机账号');
         const begin = async () => {
           const handle = await accounts.beginClaudeLogin({ flowId: 'x', kind: 'claude', mode: 'relogin', accountId: id,
             dir: accounts.dirFor(id)!, route: { place: 'vm', via: 'direct' }, signal: new AbortController().signal, onWaiting() {} });
@@ -515,7 +527,7 @@ describe('独立账号目录（isolated）', () => {
       expect(fetchSpy).not.toHaveBeenCalled();
 
       // 创建一个独立订阅账号并写入模拟登录态
-      const isoSubId = accounts.createPending({ label: 'VM Sub' });
+      const isoSubId = existingVmAccount(store, 'VM Sub');
       const isoSubDir = accounts.dirFor(isoSubId)!;
       expect(isIsolatedDir(isoSubDir, 'claude')).toBe(true);
       fs.writeFileSync(path.join(isoSubDir, '.credentials.json'), JSON.stringify({ claudeAiOauth: { accessToken: 'iso-tok' } }));
@@ -629,7 +641,7 @@ describe('独立账号目录（isolated）', () => {
         onChanged: () => {},
       });
       cleanup.push(() => accounts.dispose());
-      const isoId = accounts.createPending({ label: 'VM Svc' });
+      const isoId = existingVmAccount(store, 'VM Svc');
       const isoDir = accounts.dirFor(isoId)!;
       fs.writeFileSync(path.join(isoDir, '.credentials.json'), JSON.stringify({ claudeAiOauth: { accessToken: 'iso-tok' } }));
       fs.writeFileSync(path.join(isoDir, '.claude.json'), JSON.stringify({ oauthAccount: { accountUuid: 'u-svc', displayName: 'SvcUser' } }));
@@ -739,7 +751,7 @@ describe('独立账号目录（isolated）', () => {
       expect(onClaudeAccountsChanged).not.toHaveBeenCalled();
 
       // 1. 新增 Claude 账号 → 触发
-      const id = accounts.createPending({ label: '新账号' });
+      const id = existingVmAccount(store, '新账号');
       expect(onClaudeAccountsChanged).toHaveBeenCalledTimes(1);
 
       // 2. 登录成功 → 触发

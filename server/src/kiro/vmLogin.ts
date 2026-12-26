@@ -1,10 +1,9 @@
 // Kiro 虚拟机账号登录：在账号自己的沙箱里运行官方 kiro-cli，命令和登录页都走该账号选的网络。
 // 登录结果只在账号目录里（目录就是沙箱里的 KIRO_HOME），不经 kiro.rs，不读本机登录。
 // 真实登录地址只交给虚拟机浏览器，命令输出不进日志、不进错误信息。
-import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
-import type { AccountLogin, KiroLoginMethod } from '@cosyee/shared';
+import type { KiroLoginMethod } from '@cosyee/shared';
 import { API_FILE, cleanKiroEmail, isVmKiro, KIRO_DB_FILE, readApiConfig, writeApiConfig } from '../accounts/api-config.js';
 import { stripAnsi } from '../accounts/index.js';
 import { isIsolatedDir } from '../accounts/isolated.js';
@@ -38,7 +37,6 @@ export interface KiroVmLoginOptions {
 
 interface Job {
   attempt: KiroAttempt;
-  state: AccountLogin;
   id: string;
   dir: string;
   method: KiroLoginMethod;
@@ -146,22 +144,11 @@ export class KiroVmLogin {
   }
 
   active(): boolean {
-    return !!this.job && (this.job.state.status === 'starting' || this.job.state.status === 'waiting' || !this.settled);
+    return this.job !== null;
   }
-
-  private settled = true;
 
   isLoggingIn(id: string): boolean {
-    return this.active() && this.job!.id === id;
-  }
-
-  currentLogin(): AccountLogin | null {
-    return this.job ? { ...this.job.state } : null;
-  }
-
-  getLogin(loginId: string): AccountLogin {
-    if (this.job?.state.loginId !== loginId) throw new HttpError(404, '登录已结束或不存在');
-    return { ...this.job.state };
+    return this.job?.id === id;
   }
 
   waitForLogin(): Promise<void> {
@@ -169,17 +156,10 @@ export class KiroVmLogin {
   }
 
   begin(attempt: KiroAttempt, raw: StartKiroLoginOpts) {
-    this.launch({ ...raw, accountId: attempt.ctx.accountId }, attempt);
-    const job = this.job!;
-    return attempt.handle(job.done, () => this.stop(job, '已取消'), () => job.state.error);
-  }
-
-  private launch(raw: StartKiroLoginOpts, attempt: KiroAttempt): AccountLogin {
     if (this.disposed) throw new HttpError(409, '服务已关闭');
     if (this.active()) throw new HttpError(409, '已有一个 Kiro 登录正在进行');
     const { method, args, enterprise } = loginArgs(raw);
-    const loginId = crypto.randomUUID().replaceAll('-', '');
-    const id = raw.accountId;
+    const id = attempt.ctx.accountId;
     if (typeof id !== 'string' || !id) throw new HttpError(400, 'accountId 不合法');
     const adding = attempt.ctx.mode !== 'relogin';
     const dir = adding ? attempt.ctx.dir : this.o.accounts.existingKiroDir(id);
@@ -192,19 +172,12 @@ export class KiroVmLogin {
     const generation = adding ? undefined : this.o.accounts.generation?.(id);
     if (!adding && this.o.accounts.generation && generation === undefined) throw new HttpError(409, '该账号暂不可用');
     const job: Job = {
-      state: { loginId, status: 'starting', url: null, accountId: id, error: null },
       attempt, id, dir, method, args, enterprise, abort: new AbortController(), reason: null, done: Promise.resolve(),
       ...(typeof raw.label === 'string' && raw.label.trim() && { label: raw.label }),
     };
     this.job = job;
-    this.settled = false;
     job.done = this.run(job);
-    return { ...job.state };
-  }
-
-  cancelLogin(loginId: string): void {
-    if (this.job?.state.loginId !== loginId) throw new HttpError(404, '登录已结束或不存在');
-    this.stop(this.job, '已取消');
+    return attempt.handle(job.done, () => this.stop(job, '已取消'), () => job.reason);
   }
 
   dispose(): void {
@@ -213,15 +186,13 @@ export class KiroVmLogin {
   }
 
   private stop(job: Job, reason: string): void {
-    if (this.job !== job || this.settled || job.reason) return;
+    if (this.job !== job || job.reason) return;
     job.reason = reason;
-    Object.assign(job.state, { status: 'failed', url: null, userCode: null, error: reason });
     job.abort.abort();
   }
 
   private release(job: Job): void {
     if (this.job !== job) return;
-    this.settled = true;
     this.job = null;
   }
 
@@ -256,7 +227,7 @@ export class KiroVmLogin {
   }
 
   private async run(job: Job): Promise<void> {
-    const { id, dir, state } = job;
+    const { id, dir } = job;
     let failure: string | null = null;
     let stashed = false;
     let config: Buffer | undefined;
@@ -271,19 +242,18 @@ export class KiroVmLogin {
       }
       if ((await this.step(job, ['settings', 'telemetry.enabled', 'false'])).code !== 0) throw new HttpError(500, '无法设置 Kiro 命令行');
       let page: string | null = null;
+      let publicUrl: string | null = null;
       const login = await this.step(job, job.args, output => {
         const found = parseDevicePrompt(output);
-        if (found.code) state.userCode = found.code;
         if (page || !found.url) {
-          if (page && found.code) job.attempt.ctx.onWaiting({ url: state.url, userCode: found.code, authCode: 'none' });
+          if (publicUrl && found.code) job.attempt.ctx.onWaiting({ url: publicUrl, userCode: found.code, authCode: 'none' });
           return;
         }
         page = found.url;
         try {
           const shown = this.o.vm.page({ accountId: id, label: job.label ?? id, flowId: job.attempt.ctx.flowId, page: () => page });
           endPage = shown.end;
-          state.url = shown.url;
-          state.status = 'waiting';
+          publicUrl = shown.url;
           job.attempt.ctx.onWaiting({ url: shown.url, userCode: found.code, authCode: 'none' });
         } catch { this.stop(job, '无法打开虚拟机登录页面'); }
       });
@@ -292,10 +262,10 @@ export class KiroVmLogin {
       const account = who.code === 0 ? parseWhoami(who.output) : null;
       if (!account || !exists(path.join(dir, KIRO_DB_FILE))) throw new HttpError(502, 'Kiro 登录没有完成，请重新登录');
       const kiro = { method: job.method, ...job.enterprise, cli: true, loggedIn: true, ...(account.email && { email: account.email }) } as const;
-        await endPage?.();
-        endPage = undefined;
-        job.abort.signal.throwIfAborted();
-        if (!adding) await job.attempt.prepare(kiro, () => this.release(job));
+      await endPage?.();
+      endPage = undefined;
+      job.abort.signal.throwIfAborted();
+      if (!adding) await job.attempt.prepare(kiro, () => this.release(job));
       const cfg = adding ? { baseUrl: '', apiKey: '', authType: 'apiKey' as const } : readApiConfig(dir);
       if (!cfg || (!adding && this.o.accounts.existingKiroDir(id) !== dir)) throw new HttpError(409, '账号状态已变化');
       if (!adding) config = fs.readFileSync(path.join(dir, API_FILE));
@@ -316,8 +286,8 @@ export class KiroVmLogin {
       if (failure !== null) failure = '登录失败，恢复原登录状态失败';
     }
     await endPage?.().catch(() => {});
-    Object.assign(state, { status: failure === null ? 'done' : 'failed', url: null, userCode: null, error: failure });
-    if (this.job === job) this.settled = true;
+    job.reason = failure;
+    this.release(job);
     if (failure === null && stashed) this.o.onReloginCommitted?.(id);
   }
 }

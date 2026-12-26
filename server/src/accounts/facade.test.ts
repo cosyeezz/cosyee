@@ -1115,13 +1115,18 @@ describe('AccountFacade 七类+API 五种结局与并发/脱敏（B2/B3）', () 
       // 2. 失败
       const fFail = facade.startLogin({ kind, route: { place: 'host' }, label: `${kind}-fail` });
       const dFail = await waitFor(() => driver.logins[1]);
-      dFail.reject(new Error(`auth failed for ${SYNTH_EMAIL} at ${SYNTH_URL}`));
+      const upstream = 'synthetic-upstream-diagnostic';
+      dFail.reject(new Error(`auth failed for ${SYNTH_EMAIL} at ${SYNTH_URL} Bearer ${SYNTH_API_KEY} ${dFail.ctx.dir} ${upstream}`));
       const failView = await waitFor(() => {
         const v = facade.getLogin(fFail.flowId);
         return v && v.status === 'failed' ? v : null;
       });
-      expect(failView.error).not.toContain(SYNTH_EMAIL);
-      expect(failView.error).not.toContain(SYNTH_URL);
+      expect(failView.error).toBeTruthy();
+      const views = [facade.list(kind), facade.listLogins(), okDone, failView];
+      for (const value of [SYNTH_EMAIL, SYNTH_URL, SYNTH_API_KEY, dFail.ctx.dir, dOk.ctx.dir, upstream]) {
+        const encoded = JSON.stringify(value).slice(1, -1);
+        expect(JSON.stringify(views).includes(encoded), kind).toBe(false);
+      }
       expect(db.snapshot().accounts.length).toBe(initialCount + 1);
       expect(fs.existsSync(dFail.ctx.dir)).toBe(false);
       expect(vmLifecycle.activeLeases()).toBe(0);
