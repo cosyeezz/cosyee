@@ -1,3 +1,4 @@
+import { testSessionStore } from './engine/testing/testDual.js';
 // 主会话消息队列持久化单测：
 // 覆盖 QueueStore 原子写与空删、排空开关（held: 'restart' 不建主会话）、
 // 重启恢复（started 丢弃、pending/held 顺序、续接文案在前、无续接时随下次发送投递）、
@@ -124,7 +125,7 @@ describe('Manager 排空、重启恢复、订阅快照与 forgetSession', () => 
     const store = stores.track(new StateStore(path.join(dir, 'state.json')));
     const dots = new DotState(store);
     const qs = new QueueStore(dir);
-    const manager = new Manager({
+    const manager = new Manager({ sessionStore: testSessionStore(),
       dual: host.dual,
       dots,
       sessions: new Sessions(dots),
@@ -310,7 +311,7 @@ describe('Manager 排空、重启恢复、订阅快照与 forgetSession', () => 
     qs.upsert(SID1, { id: randomUUID(), text: '待删消息', mode: 'next', createdAt: 100, state: 'pending' });
     expect(fs.existsSync(qs.filePath(SID1))).toBe(true);
 
-    const manager = new Manager({
+    const manager = new Manager({ sessionStore: testSessionStore(),
       dual: fakeMainHost().dual,
       dots,
       sessions: new Sessions(dots),

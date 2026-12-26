@@ -1,3 +1,4 @@
+import { testSessionStore } from '../testing/testDual.js';
 import { randomUUID } from 'node:crypto';
 import { join } from 'node:path';
 import { afterEach, expect, it, vi } from 'vitest';
@@ -179,7 +180,7 @@ it('Claude：真实 Manager 归还定时占用后，运行器退出前账号仍�
   let stop!: () => void;
   const open = vi.fn(() => new Promise<never>((_, reject) => { stop = () => reject(new Error('测试结束')); }));
   vi.spyOn(dual, 'local', 'get').mockReturnValue({ store, open } as unknown as DualApplication['local']);
-  const manager = new Manager({ dual, dots, sessions: new Sessions(dots), deferRecover: true, retryPollMs: 0,
+  const manager = new Manager({ sessionStore: testSessionStore(), dual, dots, sessions: new Sessions(dots), deferRecover: true, retryPollMs: 0,
     accounts: { resolve: () => account, prepare: vi.fn(), boundAccount: () => key.id },
     useAccount: k => acquireAccountUse(db, k) });
   manager['cwdOf'].set(sessionId, dir);

@@ -349,7 +349,7 @@
     },
     {
       "file": "server/src/claude/manager.ts",
-      "count": 100,
+      "count": 99,
       "reason": "服务端模块按引擎名分支，改查引擎能力声明后清除"
     },
     {

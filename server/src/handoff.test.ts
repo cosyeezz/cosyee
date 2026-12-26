@@ -602,7 +602,7 @@ describe('交接安全点与委派等待', () => {
       expect(h.manager.rejectHandoffDelivery(SID, MSG, NEW_SID, new Error('暂时失败'))).toBe(false);
       expect(h.jobs.wrapping).toBe(true);
       if (issue === '账号失效') h.accounts.valid.delete(PREF.target.account);
-      if (issue === '引擎不可用') Object.assign(h.manager, { sessionStore: undefined });
+      if (issue === '引擎不可用') Object.assign(h.manager, { engineAccount: () => null });
       const delivery = vi.spyOn(h.manager, 'deliverSessionMessage');
       const sent = await h.manager['sessionSender']!(SID, { message: '交接说明' });
       if (!sent.ok) throw new Error(sent.error);

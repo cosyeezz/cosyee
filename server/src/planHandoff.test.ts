@@ -165,9 +165,11 @@ describe('Manager.planHandoff', () => {
 
   it('未启用多账号时指定账号报 400', async () => {
     const store = stores.track(new StateStore(path.join(dir, 'state.json')));
+    const sessionStore = new SessionStore({ state: store, enginesFile: path.join(dir, 'session-engines.json') });
     const m = new Manager({
       dual: testDual(),
       dots: new DotState(store),
+      sessionStore,
       sessions: { findCwd: async () => dir, locate: async () => null } as any,
     } as any);
     const fake = {
@@ -385,6 +387,7 @@ describe('Manager 计划记录与 planHandoff 状态/置顶联动', () => {
       dual: testDual(),
       dots,
       store: stateStore,
+      sessionStore: new SessionStore({ state: stateStore, enginesFile: path.join(dir, 'session-engines.json') }),
       pins,
       plans: planMem.store,
       evolve: {

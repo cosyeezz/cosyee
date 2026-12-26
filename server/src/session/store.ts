@@ -20,11 +20,16 @@ export type { SessionEngineBinding } from '@cosyee/shared';
 
 export const MAX_SESSION_CONFIGS = 2000;
 export const CORRUPT_BINDING_ERROR = '无法确认这个会话使用的引擎，绑定记录已损坏，原文件已保留';
+export const UNREADABLE_BINDING_ERROR = '会话绑定文件暂时无法读取，请稍后重试';
+export const BACKUP_FAILED_ERROR = '会话绑定文件已损坏且无法保留副本，已拒绝覆盖原文件，请稍后重试';
 /** 重建后的保留键标记（无 engine 字段，旧代码会忽略，不出现在任何会话列表中） */
 export const REBUILT_META_KEY = '__rebuilt__';
 
 const ACCOUNT_UNAVAILABLE = '会话账号不可用，请重新选择账号';
 const DEFAULT_ENGINE: EngineId = 'claude';
+const UNKNOWN_ENGINE = 'unknown';
+const DEFAULT_READ_RETRIES = 3;
+const DEFAULT_RETRY_DELAY_MS = 20;
 
 export interface StoredBinding {
   engine: string;
@@ -47,15 +52,27 @@ export interface ForkRecord {
   at: number;
 }
 
+export interface SessionStoreFs {
+  readFileSync(file: string): Buffer;
+  lstatSync(file: string, opts: { throwIfNoEntry: false }): fs.Stats | undefined;
+  copyFileSync(src: string, dest: string, mode?: number): void;
+}
+
 export interface SessionStoreOptions {
   state: StateStore;
   enginesFile?: string;
-  /** 引擎库（engine-v2.sqlite）路径：绑定文件损坏时只读重建 */
+  /** 引擎库（engine-v2.sqlite）路径：绑定文件损坏或暂不可读时只读查询与重建 */
   engineDbFile?: string;
   /** 校验目标 Claude 账号是否可用；不可用时 bind 抛 409 */
   checkClaudeAccount?: (accountId: string) => boolean;
   /** 损坏重建后确认已有会话是否存在 Claude 转录（仅查 Claude 目录，不含 engine-projects） */
   hasClaudeTranscript?: (sessionId: string, cwd?: string) => boolean;
+  /** 绑定文件读取失败时的短暂重试次数（默认 3） */
+  readRetries?: number;
+  /** 绑定文件读取重试间隔毫秒数（默认 20） */
+  retryDelayMs?: number;
+  /** 测试可注入的文件操作（模拟占用、权限或副本失败） */
+  fsOps?: Partial<SessionStoreFs>;
   now?: () => number;
   log?: (message: string) => void;
 }
@@ -66,6 +83,32 @@ interface EngineDbRow {
   ephemeral?: unknown;
   account?: { type?: unknown; accountId?: unknown };
   native?: { id?: unknown };
+}
+
+type EngineDbReadResult<T> =
+  | { status: 'missing' }
+  | { status: 'ok'; data: T }
+  | { status: 'unreadable' };
+
+interface RebuiltMeta {
+  at: number;
+  dbIncomplete?: boolean;
+}
+
+const DEFAULT_FS_OPS: SessionStoreFs = {
+  readFileSync: (file) => fs.readFileSync(file),
+  lstatSync: (file, opts) => fs.lstatSync(file, opts),
+  copyFileSync: (src, dest, mode) => fs.copyFileSync(src, dest, mode),
+};
+
+function sleepSync(ms: number): void {
+  if (ms <= 0) return;
+  try {
+    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+  } catch {
+    const end = Date.now() + ms;
+    while (Date.now() < end) { /* 降级短等 */ }
+  }
 }
 
 export function unavailableEngineReason(engine: string): string {
@@ -83,8 +126,8 @@ export function defaultSessionEnginesFile(): string {
   return path.join(cosyeeHome(), 'session-engines.json');
 }
 
-function readEngineDbRows(dbFile: string): Array<{ id: string; row: EngineDbRow }> {
-  if (!fs.existsSync(dbFile)) return [];
+function readEngineDbRowsResult(dbFile?: string): EngineDbReadResult<Array<{ id: string; row: EngineDbRow }>> {
+  if (!dbFile || !fs.existsSync(dbFile)) return { status: 'missing' };
   let db: DatabaseSync | undefined;
   try {
     const sqlite: typeof import('node:sqlite') = createRequire(import.meta.url)('node:sqlite');
@@ -96,38 +139,61 @@ function readEngineDbRows(dbFile: string): Array<{ id: string; row: EngineDbRow 
         const parsed = JSON.parse(String(r.data)) as EngineDbRow;
         if (parsed && typeof parsed === 'object') out.push({ id: String(r.id), row: parsed });
       } catch {
-        // 单行损坏跳过，不阻断其他会话重建
+        // 单行 JSON 损坏跳过，不阻断其他会话重建
       }
     }
-    return out;
+    return { status: 'ok', data: out };
   } catch {
-    return [];
+    return { status: 'unreadable' };
   } finally {
     db?.close();
   }
 }
 
-function readSingleEngineDbRow(dbFile: string, id: string): EngineDbRow | null {
-  if (!fs.existsSync(dbFile)) return null;
+function readSingleEngineDbRowResult(dbFile: string | undefined, id: string): EngineDbReadResult<EngineDbRow | null> {
+  if (!dbFile || !fs.existsSync(dbFile)) return { status: 'missing' };
   let db: DatabaseSync | undefined;
   try {
     const sqlite: typeof import('node:sqlite') = createRequire(import.meta.url)('node:sqlite');
     db = new sqlite.DatabaseSync(dbFile, { readOnly: true });
     const row = db.prepare('SELECT data FROM sessions WHERE id=?').get(id);
-    if (!row) return null;
+    if (!row) return { status: 'ok', data: null };
     const parsed = JSON.parse(String(row.data)) as EngineDbRow;
-    return parsed && typeof parsed === 'object' ? parsed : null;
+    return { status: 'ok', data: parsed && typeof parsed === 'object' ? parsed : null };
   } catch {
-    return null;
+    return { status: 'unreadable' };
   } finally {
     db?.close();
   }
+}
+
+function extractDbBinding(row: EngineDbRow): { kind: 'default'; accountId?: string } | { kind: 'engine'; binding: SessionEngineBinding } | null {
+  if (row.ephemeral === true) return null;
+  if (typeof row.kind === 'string' && row.kind !== 'chat') return null;
+  const type = row.account?.type;
+  if (!isMainEngineId(type)) return null;
+  const accountId = typeof row.account?.accountId === 'string' && row.account.accountId ? row.account.accountId : undefined;
+  if (type === DEFAULT_ENGINE) {
+    return { kind: 'default', ...(accountId ? { accountId } : {}) };
+  }
+  const nativeId = typeof row.native?.id === 'string' && row.native.id ? row.native.id : undefined;
+  return {
+    kind: 'engine',
+    binding: {
+      engine: type,
+      ...(accountId ? { accountId } : {}),
+      ...(nativeId ? { nativeId } : {}),
+    },
+  };
 }
 
 export class SessionStore {
   private readonly state: StateStore;
   private readonly enginesFile: string;
   private readonly engineDbFile?: string;
+  private readonly readRetries: number;
+  private readonly retryDelayMs: number;
+  private readonly fsOps: SessionStoreFs;
   private readonly now: () => number;
   private readonly log: (message: string) => void;
   private checkClaudeAccount?: (accountId: string) => boolean;
@@ -135,13 +201,19 @@ export class SessionStore {
 
   private readonly table = new Map<string, StoredBinding>();
   private readonly engineDbClaudeIds = new Set<string>();
-  private rebuiltMeta: { at: number } | null = null;
+  private readonly confirmedClaudeIds = new Set<string>();
+  private rebuiltMeta: RebuiltMeta | null = null;
+  private enginesFileState: 'ok' | 'unreadable' | 'backup_pending' = 'ok';
+  private pendingBackupBytes: Buffer | null = null;
   private seq = 0;
 
   constructor(opts: SessionStoreOptions) {
     this.state = opts.state;
     this.enginesFile = opts.enginesFile ?? defaultSessionEnginesFile();
     this.engineDbFile = opts.engineDbFile;
+    this.readRetries = Math.max(0, opts.readRetries ?? DEFAULT_READ_RETRIES);
+    this.retryDelayMs = Math.max(0, opts.retryDelayMs ?? DEFAULT_RETRY_DELAY_MS);
+    this.fsOps = { ...DEFAULT_FS_OPS, ...opts.fsOps };
     this.checkClaudeAccount = opts.checkClaudeAccount;
     this.hasClaudeTranscript = opts.hasClaudeTranscript;
     this.now = opts.now ?? Date.now;
@@ -159,110 +231,270 @@ export class SessionStore {
     this.hasClaudeTranscript = fn;
   }
 
-  private loadEngines(): void {
-    let rawText: string;
-    try {
-      rawText = fs.readFileSync(this.enginesFile, 'utf8');
-    } catch (err) {
-      const code = (err as NodeJS.ErrnoException).code;
-      if (code === 'ENOENT' && !fs.lstatSync(this.enginesFile, { throwIfNoEntry: false })) {
-        return; // 文件不存在：空表，不落盘
+  private readEnginesFileWithRetry(): { status: 'missing' } | { status: 'ok'; bytes: Buffer } | { status: 'unreadable' } {
+    for (let attempt = 0; attempt <= this.readRetries; attempt++) {
+      try {
+        const bytes = this.fsOps.readFileSync(this.enginesFile);
+        return { status: 'ok', bytes };
+      } catch (err) {
+        const code = (err as NodeJS.ErrnoException).code;
+        if (code === 'ENOENT' && !this.fsOps.lstatSync(this.enginesFile, { throwIfNoEntry: false })) {
+          return { status: 'missing' };
+        }
+        if (attempt < this.readRetries) sleepSync(this.retryDelayMs);
       }
-      this.recoverCorruptEngines();
+    }
+    return { status: 'unreadable' };
+  }
+
+  private loadEngines(): void {
+    const read = this.readEnginesFileWithRetry();
+    if (read.status === 'missing') {
+      this.enginesFileState = 'ok';
+      this.rebuiltMeta = null;
+      this.pendingBackupBytes = null;
+      return; // 文件不存在：空表，不落盘
+    }
+    if (read.status === 'unreadable') {
+      this.enterUnreadableState();
       return;
     }
+    this.parseLoadedEngines(read.bytes);
+  }
 
+  /** 暂不可读：保留原文件不动，仅在内存用引擎库提供只读查询 */
+  private enterUnreadableState(): void {
+    this.enginesFileState = 'unreadable';
+    this.pendingBackupBytes = null;
+    this.table.clear();
+    this.engineDbClaudeIds.clear();
+    const dbRes = readEngineDbRowsResult(this.engineDbFile);
+    let loaded = 0;
+    if (dbRes.status === 'ok') {
+      for (const { id, row } of dbRes.data) {
+        const ext = extractDbBinding(row);
+        if (!ext) continue;
+        if (ext.kind === 'default') {
+          this.engineDbClaudeIds.add(id);
+        } else {
+          this.table.set(id, ext.binding);
+          loaded++;
+        }
+      }
+    }
+    this.log(`[session-store] 绑定文件暂时无法读取，已保持原文件不动，内存加载 ${loaded} 条引擎库记录`);
+  }
+
+  /** 尝试从暂不可读状态重读原文件；文件恢复可读时以文件内容为准（文件优先于引擎库） */
+  private tryReloadEngines(): boolean {
+    if (this.enginesFileState !== 'unreadable') return true;
+    const read = this.readEnginesFileWithRetry();
+    if (read.status === 'unreadable') return false;
+    this.table.clear();
+    this.engineDbClaudeIds.clear();
+    this.rebuiltMeta = null;
+    this.pendingBackupBytes = null;
+    if (read.status === 'missing') {
+      this.enginesFileState = 'ok';
+      return true;
+    }
+    this.parseLoadedEngines(read.bytes);
+    return true;
+  }
+
+  private parseLoadedEngines(rawBytes: Buffer): void {
     let raw: unknown;
     try {
-      raw = JSON.parse(rawText);
+      raw = JSON.parse(rawBytes.toString('utf8'));
     } catch {
-      this.recoverCorruptEngines();
+      this.recoverCorruptEngines(rawBytes, null);
       return;
     }
 
     if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
-      this.recoverCorruptEngines();
+      this.recoverCorruptEngines(rawBytes, null);
       return;
     }
 
     const obj = raw as Record<string, unknown>;
+    let existingRebuiltMeta: RebuiltMeta | null = null;
     if (Object.prototype.hasOwnProperty.call(obj, REBUILT_META_KEY)) {
       const meta = obj[REBUILT_META_KEY];
       const at = meta && typeof meta === 'object' && typeof (meta as { at?: unknown }).at === 'number'
         ? (meta as { at: number }).at
         : this.now();
-      this.rebuiltMeta = { at };
+      const dbIncomplete = !!(meta && typeof meta === 'object' && (meta as { dbIncomplete?: unknown }).dbIncomplete === true);
+      existingRebuiltMeta = dbIncomplete ? { at, dbIncomplete: true } : { at };
     }
+
+    const goodEntries = new Map<string, StoredBinding>();
+    const badIds: string[] = [];
 
     for (const [sid, v] of Object.entries(obj)) {
       if (sid === REBUILT_META_KEY) continue;
-      if (!v || typeof v !== 'object') continue;
+      if (!v || typeof v !== 'object' || Array.isArray(v)) {
+        badIds.push(sid);
+        continue;
+      }
       const r = v as Record<string, unknown>;
-      if (typeof r.engine !== 'string') continue;
-      this.table.set(sid, {
+      if (typeof r.engine !== 'string' || r.engine.length === 0) {
+        badIds.push(sid);
+        continue;
+      }
+      goodEntries.set(sid, {
         engine: r.engine,
         ...(typeof r.accountId === 'string' ? { accountId: r.accountId } : {}),
         ...(typeof r.nativeId === 'string' ? { nativeId: r.nativeId } : {}),
       });
     }
+
+    if (badIds.length > 0) {
+      this.recoverCorruptEngines(rawBytes, { goodEntries, badIds });
+      return;
+    }
+
+    this.enginesFileState = 'ok';
+    this.pendingBackupBytes = null;
+    this.rebuiltMeta = existingRebuiltMeta;
+    this.table.clear();
+    for (const [sid, binding] of goodEntries) {
+      this.table.set(sid, binding);
+    }
+    if (this.rebuiltMeta) {
+      // 重启后延续重建标记时，从引擎库加载已知 Claude 会话编号供列表识别（不写盘）
+      const dbRes = readEngineDbRowsResult(this.engineDbFile);
+      if (dbRes.status === 'ok') {
+        for (const { id, row } of dbRes.data) {
+          const ext = extractDbBinding(row);
+          if (ext?.kind === 'default') this.engineDbClaudeIds.add(id);
+        }
+      }
+    }
   }
 
-  private recoverCorruptEngines(): void {
-    // 1. 保留原文件副本，避免覆盖导致证据丢失
+  /** 留副本并核对字节一致；任意一步失败返回 false，绝不覆盖原文件 */
+  private backupCorruptFile(expectedBytes: Buffer): boolean {
     const base = `${this.enginesFile}.corrupt-${this.now()}`;
-    let copyTarget = base;
-    for (let i = 1; i <= 10; i++) {
+    for (let i = 0; i <= 10; i++) {
+      const copyTarget = i === 0 ? base : `${base}-${i}`;
       try {
-        fs.copyFileSync(this.enginesFile, copyTarget, fs.constants.COPYFILE_EXCL);
-        break;
+        this.fsOps.copyFileSync(this.enginesFile, copyTarget, fs.constants.COPYFILE_EXCL);
       } catch (err) {
         const code = (err as NodeJS.ErrnoException).code;
-        if (code === 'EEXIST') {
-          copyTarget = `${base}-${i}`;
-          continue;
+        if (code === 'EEXIST') continue;
+        return false;
+      }
+      try {
+        const copied = this.fsOps.readFileSync(copyTarget);
+        if (copied.length === expectedBytes.length && copied.equals(expectedBytes)) {
+          return true;
         }
-        break;
+      } catch {
+        // 核对失败，视为未成功留副本
+      }
+      return false;
+    }
+    return false;
+  }
+
+  /** 尝试为待留副本的损坏文件补留副本并落盘 */
+  private tryFlushPendingBackup(): boolean {
+    if (this.enginesFileState !== 'backup_pending') return true;
+    let currentBytes: Buffer;
+    try {
+      currentBytes = this.fsOps.readFileSync(this.enginesFile);
+    } catch {
+      if (!this.pendingBackupBytes) return false;
+      currentBytes = this.pendingBackupBytes;
+    }
+    if (!this.backupCorruptFile(currentBytes)) return false;
+    this.enginesFileState = 'ok';
+    this.pendingBackupBytes = null;
+    this.saveEngines();
+    return true;
+  }
+
+  private recoverCorruptEngines(
+    rawBytes: Buffer,
+    partial: { goodEntries: Map<string, StoredBinding>; badIds: string[] } | null,
+  ): void {
+    this.table.clear();
+    this.engineDbClaudeIds.clear();
+
+    if (partial) {
+      for (const [sid, binding] of partial.goodEntries) {
+        this.table.set(sid, binding);
       }
     }
 
-    // 2. 从引擎库已有主会话记录重建非 Claude 绑定，同时记下已知 Claude 会话编号
+    // 从引擎库重建（单条损坏时保留好条目，只补坏条目；整体损坏时重建全部非 Claude 主会话）
+    const badSet = partial ? new Set(partial.badIds) : null;
+    const dbRes = readEngineDbRowsResult(this.engineDbFile);
     let rebuiltCount = 0;
-    if (this.engineDbFile) {
-      for (const { id, row } of readEngineDbRows(this.engineDbFile)) {
-        if (row.ephemeral === true) continue;
-        if (typeof row.kind === 'string' && row.kind !== 'chat') continue;
-        const type = row.account?.type;
-        if (!isMainEngineId(type)) continue;
-        if (type === DEFAULT_ENGINE) {
+    if (dbRes.status === 'ok') {
+      for (const { id, row } of dbRes.data) {
+        const ext = extractDbBinding(row);
+        if (!ext) continue;
+        if (ext.kind === 'default') {
           this.engineDbClaudeIds.add(id);
           continue;
         }
-        const accountId = typeof row.account?.accountId === 'string' && row.account.accountId ? row.account.accountId : undefined;
-        const nativeId = typeof row.native?.id === 'string' && row.native.id ? row.native.id : undefined;
-        this.table.set(id, {
-          engine: type,
-          ...(accountId ? { accountId } : {}),
-          ...(nativeId ? { nativeId } : {}),
-        });
+        if (badSet && !badSet.has(id)) continue;
+        this.table.set(id, ext.binding);
         rebuiltCount++;
       }
     }
 
-    // 3. 写入重建标记并落盘（不含隐私内容）
-    this.rebuiltMeta = { at: this.now() };
-    this.saveEngines();
-    this.log(`[session-store] 绑定文件已损坏，已保留原文件副本并从引擎库重建 ${rebuiltCount} 条非 Claude 绑定`);
+    const dbIncomplete = dbRes.status === 'unreadable';
+    this.rebuiltMeta = dbIncomplete ? { at: this.now(), dbIncomplete: true } : { at: this.now() };
+
+    if (this.backupCorruptFile(rawBytes)) {
+      this.enginesFileState = 'ok';
+      this.pendingBackupBytes = null;
+      this.saveEngines();
+      const dbNote = dbIncomplete ? '（引擎库暂不可读，后续按需补查）' : '';
+      this.log(`[session-store] 绑定文件已损坏，已保留原文件副本并从引擎库重建 ${rebuiltCount} 条非 Claude 绑定${dbNote}`);
+    } else {
+      // 副本未留成：绝不覆盖原文件，切为仅内存模式，后续写入前再试留副本
+      this.enginesFileState = 'backup_pending';
+      this.pendingBackupBytes = rawBytes;
+      this.log(`[session-store] 绑定文件已损坏且未能保留副本，已保持原文件不动，内存加载 ${rebuiltCount} 条重建绑定`);
+    }
   }
 
   private saveEngines(): void {
     const out: Record<string, unknown> = {};
     if (this.rebuiltMeta) {
-      out[REBUILT_META_KEY] = { at: this.rebuiltMeta.at };
+      out[REBUILT_META_KEY] = this.rebuiltMeta.dbIncomplete
+        ? { at: this.rebuiltMeta.at, dbIncomplete: true }
+        : { at: this.rebuiltMeta.at };
     }
     for (const [sid, binding] of this.table) {
       out[sid] = binding;
     }
     writeJsonAtomicSync(this.enginesFile, out, String(++this.seq));
+  }
+
+  /** 写入绑定文件前的闸门：暂不可读时先重读，待留副本时先留副本；失败则抛错绝不覆盖原文件 */
+  private ensureEnginesWritable(): void {
+    if (this.enginesFileState === 'unreadable') {
+      if (!this.tryReloadEngines()) {
+        throw new Error(UNREADABLE_BINDING_ERROR);
+      }
+    }
+    if (this.enginesFileState === 'backup_pending') {
+      if (!this.tryFlushPendingBackup()) {
+        throw new Error(BACKUP_FAILED_ERROR);
+      }
+    }
+  }
+
+  private isDegraded(): boolean {
+    return this.rebuiltMeta !== null || this.enginesFileState !== 'ok';
+  }
+
+  private isConfirmedClaude(id: string): boolean {
+    return this.engineDbClaudeIds.has(id) || this.confirmedClaudeIds.has(id);
   }
 
   // ── 绑定 ──
@@ -271,16 +503,23 @@ export class SessionStore {
     return this.rebuiltMeta !== null;
   }
 
-  /** 读取会话绑定（引擎、账号、原生编号）；无非 Claude 记录时默认 claude 并附带 Claude 绑定账号 */
+  isUnreadable(): boolean {
+    return this.enginesFileState === 'unreadable';
+  }
+
+  /** 读取会话绑定（引擎、账号、原生编号）；正常状态下无非 Claude 记录即默认 claude，损坏重建/暂不可读且未确认时返回未知 */
   binding(id: string): StoredBinding {
-    if (id === REBUILT_META_KEY) return { engine: 'claude' };
+    if (id === REBUILT_META_KEY) return { engine: DEFAULT_ENGINE };
     const b = this.table.get(id);
     if (b) return { ...b };
     const claudeAccount = this.state.state.accounts.sessions[id];
-    return claudeAccount ? { engine: 'claude', accountId: claudeAccount } : { engine: 'claude' };
+    if (!this.isDegraded() || this.isConfirmedClaude(id)) {
+      return claudeAccount ? { engine: DEFAULT_ENGINE, accountId: claudeAccount } : { engine: DEFAULT_ENGINE };
+    }
+    return { engine: UNKNOWN_ENGINE };
   }
 
-  /** 列表协议只接收已知类型，未知绑定省略引擎字段。 */
+  /** 列表协议只接收已知类型，未知或重建后未确认的绑定省略引擎字段。 */
   knownEngineId(id: string): EngineId | undefined {
     const { engine } = this.binding(id);
     return isMainEngineId(engine) ? engine : undefined;
@@ -313,44 +552,50 @@ export class SessionStore {
   }
 
   /**
-   * 已有会话续跑前确认绑定：
+   * 已有会话续跑或执行前确认绑定：
+   * - 绑定文件暂不可读时先重读；仍读不出则报明确错误，不当 Claude 续跑；
    * - 正常模式下无记录即 Claude；
-   * - 损坏重建标记存在时，文件和引擎库均无记录的已有会话，仅当找得到 Claude 转录才按 Claude 续跑，否则明确报错。
+   * - 损坏重建状态下，补查引擎库（查到非 Claude 立即写回绑定表并持久化），仍无则仅当找得到 Claude 转录才按 Claude 续跑，否则报错。
    */
   resolveExistingBinding(id: string, opts?: { cwd?: string; hasClaudeTranscript?: boolean }): SessionEngineBinding {
+    if (this.enginesFileState === 'unreadable') {
+      if (!this.tryReloadEngines()) {
+        throw new Error(UNREADABLE_BINDING_ERROR);
+      }
+    }
     if (id !== REBUILT_META_KEY && this.table.has(id)) {
       return requireKnownBinding(this.table.get(id)!);
     }
     const claudeAccount = this.state.state.accounts.sessions[id];
     if (!this.rebuiltMeta) {
-      return claudeAccount ? { engine: 'claude', accountId: claudeAccount } : { engine: 'claude' };
+      return claudeAccount ? { engine: DEFAULT_ENGINE, accountId: claudeAccount } : { engine: DEFAULT_ENGINE };
     }
-    if (this.engineDbClaudeIds.has(id)) {
-      return claudeAccount ? { engine: 'claude', accountId: claudeAccount } : { engine: 'claude' };
+    if (this.isConfirmedClaude(id)) {
+      return claudeAccount ? { engine: DEFAULT_ENGINE, accountId: claudeAccount } : { engine: DEFAULT_ENGINE };
     }
-    if (this.engineDbFile) {
-      const row = readSingleEngineDbRow(this.engineDbFile, id);
-      if (row && row.ephemeral !== true && (typeof row.kind !== 'string' || row.kind === 'chat')) {
-        const type = row.account?.type;
-        if (isMainEngineId(type)) {
-          if (type === DEFAULT_ENGINE) {
-            this.engineDbClaudeIds.add(id);
-            const acc = claudeAccount ?? (typeof row.account?.accountId === 'string' && row.account.accountId ? row.account.accountId : undefined);
-            return acc ? { engine: DEFAULT_ENGINE, accountId: acc } : { engine: DEFAULT_ENGINE };
-          }
-          const acc = typeof row.account?.accountId === 'string' && row.account.accountId ? row.account.accountId : undefined;
-          const nativeId = typeof row.native?.id === 'string' && row.native.id ? row.native.id : undefined;
-          return {
-            engine: type,
-            ...(acc ? { accountId: acc } : {}),
-            ...(nativeId ? { nativeId } : {}),
-          };
+    const dbRow = readSingleEngineDbRowResult(this.engineDbFile, id);
+    if (dbRow.status === 'ok' && dbRow.data) {
+      const ext = extractDbBinding(dbRow.data);
+      if (ext) {
+        if (ext.kind === 'default') {
+          this.engineDbClaudeIds.add(id);
+          const acc = claudeAccount ?? ext.accountId;
+          return acc ? { engine: DEFAULT_ENGINE, accountId: acc } : { engine: DEFAULT_ENGINE };
         }
+        // 查到的非 Claude 绑定写回绑定表，确保后续 binding()/knownEngineId()/setConfig() 一致
+        this.table.set(id, ext.binding);
+        if (this.enginesFileState === 'ok') {
+          this.saveEngines();
+        } else if (this.enginesFileState === 'backup_pending') {
+          this.tryFlushPendingBackup();
+        }
+        return { ...ext.binding };
       }
     }
     const hasTranscript = opts?.hasClaudeTranscript ?? this.hasClaudeTranscript?.(id, opts?.cwd) ?? false;
     if (hasTranscript) {
-      return claudeAccount ? { engine: 'claude', accountId: claudeAccount } : { engine: 'claude' };
+      this.confirmedClaudeIds.add(id);
+      return claudeAccount ? { engine: DEFAULT_ENGINE, accountId: claudeAccount } : { engine: DEFAULT_ENGINE };
     }
     throw new Error(CORRUPT_BINDING_ERROR);
   }
@@ -364,8 +609,18 @@ export class SessionStore {
           throw new HttpError(409, ACCOUNT_UNAVAILABLE);
         }
       }
-      if (this.table.delete(id)) {
+      if (this.enginesFileState === 'unreadable') {
+        if (!this.tryReloadEngines()) {
+          throw new Error(UNREADABLE_BINDING_ERROR);
+        }
+      }
+      if (this.table.has(id)) {
+        this.ensureEnginesWritable();
+        this.table.delete(id);
         this.saveEngines();
+      }
+      if (this.isDegraded()) {
+        this.confirmedClaudeIds.add(id);
       }
       if (input.accountId !== undefined) {
         if (this.state.state.accounts.sessions[id] === input.accountId) return;
@@ -375,6 +630,7 @@ export class SessionStore {
       return;
     }
 
+    this.ensureEnginesWritable();
     const next: SessionEngineBinding = {
       engine: input.engine,
       ...(input.accountId ? { accountId: input.accountId } : {}),
@@ -385,6 +641,7 @@ export class SessionStore {
       this.table.set(id, next);
       this.saveEngines();
     }
+    this.confirmedClaudeIds.delete(id);
     if (id in this.state.state.accounts.sessions) {
       delete this.state.state.accounts.sessions[id];
       this.state.save();
@@ -395,7 +652,14 @@ export class SessionStore {
   unbind(id: string, scope: 'all' | 'account' | 'engine' = 'all'): void {
     if (id === REBUILT_META_KEY) return;
     if (scope === 'all' || scope === 'engine') {
-      if (this.table.delete(id)) {
+      if (this.enginesFileState === 'unreadable') {
+        if (!this.tryReloadEngines()) {
+          throw new Error(UNREADABLE_BINDING_ERROR);
+        }
+      }
+      if (this.table.has(id)) {
+        this.ensureEnginesWritable();
+        this.table.delete(id);
         this.saveEngines();
       }
     }
@@ -613,11 +877,20 @@ export class SessionStore {
   /** 一次清掉该会话在 SessionStore 管辖的全部绑定、配置、来源关系 */
   remove(id: string): boolean {
     if (id === REBUILT_META_KEY) return false;
+    if (this.enginesFileState === 'unreadable') {
+      if (!this.tryReloadEngines()) {
+        throw new Error(UNREADABLE_BINDING_ERROR);
+      }
+    }
     let enginesDirty = false;
-    if (this.table.delete(id)) {
+    if (this.table.has(id)) {
+      this.ensureEnginesWritable();
+      this.table.delete(id);
       enginesDirty = true;
       this.saveEngines();
     }
+    this.confirmedClaudeIds.delete(id);
+    this.engineDbClaudeIds.delete(id);
     const st = this.state.state;
     let stateDirty = false;
     const drop = (map: Record<string, unknown> | undefined): void => {

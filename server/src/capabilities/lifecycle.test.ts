@@ -6,7 +6,7 @@ import { expect, it, vi } from 'vitest';
 import { Manager } from '../claude/manager.js';
 import { CapabilityService } from './service.js';
 import { explicitMentions } from './access.js';
-import { testDual } from '../engine/testing/testDual.js';
+import { testDual, testSessionStore } from '../engine/testing/testDual.js';
 
 const message='使用 /contracts';
 function setup(){
@@ -23,7 +23,7 @@ function setup(){
   const current=()=>({environment:'local',engine:'pi',account:'one',session,project});
   const open=()=>service.open({current,home,native:()=>[],active:()=>true,modes:()=>({'cosyee:browser':'off'}),
     plan:()=>false,allowed:()=>true});
-  const manager=new Manager({dual:testDual(),capabilities:service} as never) as any;
+  const manager=new Manager({ sessionStore: testSessionStore(),dual:testDual(),capabilities:service} as never) as any;
   const account={id:'one',dir:home};
   return {service,project,session,manager,account,open,set:(value?:number)=>{generation=value}};
 }

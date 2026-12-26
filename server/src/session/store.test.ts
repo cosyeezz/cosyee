@@ -6,13 +6,20 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { EngineId } from '../engine/types.js';
 import { StateStore } from '../workspaces.js';
 import {
+  BACKUP_FAILED_ERROR,
   CORRUPT_BINDING_ERROR,
   MAX_SESSION_CONFIGS,
   REBUILT_META_KEY,
   SessionStore,
+  UNREADABLE_BINDING_ERROR,
   requireKnownBinding,
   unavailableEngineReason,
 } from './store.js';
+import { DotState } from '../state.js';
+import { Sessions } from '../sessions.js';
+import { StopStore } from '../stops.js';
+import { Manager } from '../claude/manager.js';
+import { testDual } from '../engine/testing/testDual.js';
 
 const ALL_SEVEN_ENGINES: readonly EngineId[] = ['claude', 'agy', 'codex', 'pi', 'codebuddy', 'dsh', 'kirocli'];
 
@@ -391,9 +398,308 @@ describe('SessionStore', () => {
     });
     expect(reloaded.resolveExistingBinding('claude-in-db')).toEqual({
       engine: 'claude',
-      accountId: 'cl-1',
     });
+    expect(reloaded.knownEngineId('claude-in-db')).toBe('claude');
+    expect(reloaded.knownEngineId('unknown-existing')).toBeUndefined();
     expect(reloaded.resolveExistingBinding('claude-transcript-only')).toEqual({ engine: 'claude' });
     expect(() => reloaded.resolveExistingBinding('unknown-existing')).toThrow(CORRUPT_BINDING_ERROR);
+  });
+
+  it('treats unreadable session-engines.json as temporary (never overwrites) and recovers when readable with file priority', () => {
+    const dir = makeTempDir();
+    const state = openState(path.join(dir, 'state.json'));
+    const enginesFile = path.join(dir, 'session-engines.json');
+    const engineDbFile = path.join(dir, 'engine-v2.sqlite');
+
+    const originalContent = JSON.stringify({
+      'file-codex': { engine: 'codex', accountId: 'cx-file', nativeId: 'nat-file' },
+    });
+    fs.writeFileSync(enginesFile, originalContent, 'utf8');
+
+    createEngineDb(engineDbFile, [
+      {
+        id: 'file-codex',
+        data: {
+          sessionId: 'file-codex',
+          kind: 'chat',
+          account: { machine: 'local', type: 'codex', accountId: 'cx-db' },
+          native: { kind: 'codex', id: 'nat-db' },
+        },
+      },
+      {
+        id: 'db-pi',
+        data: {
+          sessionId: 'db-pi',
+          kind: 'chat',
+          account: { machine: 'local', type: 'pi', accountId: 'pi-db' },
+          native: { kind: 'pi', id: 'pi.jsonl' },
+        },
+      },
+    ]);
+
+    let locked = true;
+    let readCalls = 0;
+    const store = new SessionStore({
+      state,
+      enginesFile,
+      engineDbFile,
+      readRetries: 2,
+      retryDelayMs: 0,
+      log: () => {},
+      fsOps: {
+        readFileSync: (f) => {
+          if (f === enginesFile) {
+            readCalls++;
+            if (locked) {
+              const err = new Error('EBUSY') as NodeJS.ErrnoException;
+              err.code = 'EBUSY';
+              throw err;
+            }
+          }
+          return fs.readFileSync(f);
+        },
+      },
+    });
+
+    // Tried initial + 2 retries, entered unreadable state without throwing or touching original file
+    expect(readCalls).toBe(3);
+    expect(store.isUnreadable()).toBe(true);
+    expect(fs.readFileSync(enginesFile, 'utf8')).toBe(originalContent);
+    expect(fs.readdirSync(dir).some(f => f.includes('.corrupt-'))).toBe(false);
+
+    // In-memory read-only lookup falls back to engine DB; unknown is NOT claude
+    expect(store.binding('db-pi')).toEqual({ engine: 'pi', accountId: 'pi-db', nativeId: 'pi.jsonl' });
+    expect(store.knownEngineId('unknown-sid')).toBeUndefined();
+
+    // Any write or existing-session resume re-reads and throws explicit unreadable error while still locked
+    expect(() => store.resolveExistingBinding('unknown-sid')).toThrow(UNREADABLE_BINDING_ERROR);
+    expect(() => store.bind('new-sid', { engine: 'codex', accountId: 'cx-1' })).toThrow(UNREADABLE_BINDING_ERROR);
+    expect(fs.readFileSync(enginesFile, 'utf8')).toBe(originalContent);
+
+    // Once file becomes readable again, file contents take priority over engine DB
+    locked = false;
+    expect(store.resolveExistingBinding('file-codex')).toEqual({
+      engine: 'codex',
+      accountId: 'cx-file',
+      nativeId: 'nat-file',
+    });
+    expect(store.isUnreadable()).toBe(false);
+    expect(store.knownEngineId('unknown-sid')).toBe('claude');
+    store.bind('after-unlock', { engine: 'agy', accountId: 'ag-1' });
+    expect(JSON.parse(fs.readFileSync(enginesFile, 'utf8'))['after-unlock']).toEqual({ engine: 'agy', accountId: 'ag-1' });
+  });
+
+  it('refuses to overwrite corrupt session-engines.json when backup copy fails or collides, then retries before writing', () => {
+    const dir = makeTempDir();
+    const state = openState(path.join(dir, 'state.json'));
+    const enginesFile = path.join(dir, 'session-engines.json');
+    const corruptPayload = '{ corrupt-keep-me';
+    fs.writeFileSync(enginesFile, corruptPayload, 'utf8');
+
+    let denyCopy = true;
+    let clock = 1700000001000;
+    const store = new SessionStore({
+      state,
+      enginesFile,
+      now: () => clock,
+      log: () => {},
+      fsOps: {
+        copyFileSync: (src, dest, mode) => {
+          if (denyCopy) {
+            const err = new Error('EACCES') as NodeJS.ErrnoException;
+            err.code = 'EACCES';
+            throw err;
+          }
+          fs.copyFileSync(src, dest, mode);
+        },
+      },
+    });
+
+    // Original file MUST NOT be overwritten when backup fails
+    expect(fs.readFileSync(enginesFile, 'utf8')).toBe(corruptPayload);
+    expect(fs.readdirSync(dir).some(f => f.includes('.corrupt-'))).toBe(false);
+    expect(() => store.bind('new-codex', { engine: 'codex', accountId: 'a' })).toThrow(BACKUP_FAILED_ERROR);
+    expect(fs.readFileSync(enginesFile, 'utf8')).toBe(corruptPayload);
+
+    // Also verify 10-collision exhaustion refuses to overwrite
+    denyCopy = false;
+    const base = `${enginesFile}.corrupt-${clock}`;
+    fs.writeFileSync(base, 'occupied', 'utf8');
+    for (let i = 1; i <= 10; i++) fs.writeFileSync(`${base}-${i}`, 'occupied', 'utf8');
+    expect(() => store.bind('new-codex', { engine: 'codex', accountId: 'a' })).toThrow(BACKUP_FAILED_ERROR);
+    expect(fs.readFileSync(enginesFile, 'utf8')).toBe(corruptPayload);
+
+    // Advance clock so a fresh backup name succeeds -> verified copy created and write proceeds
+    clock += 1000;
+    store.bind('new-codex', { engine: 'codex', accountId: 'a' });
+    const backup = `${enginesFile}.corrupt-${clock}`;
+    expect(fs.existsSync(backup)).toBe(true);
+    expect(fs.readFileSync(backup, 'utf8')).toBe(corruptPayload);
+    const written = JSON.parse(fs.readFileSync(enginesFile, 'utf8')) as Record<string, unknown>;
+    expect(written['new-codex']).toEqual({ engine: 'codex', accountId: 'a' });
+    expect(written[REBUILT_META_KEY]).toBeTruthy();
+  });
+
+  it('treats single malformed entry as corrupt while preserving good entries and supplementing only bad entries from engine DB', () => {
+    const dir = makeTempDir();
+    const state = openState(path.join(dir, 'state.json'));
+    const enginesFile = path.join(dir, 'session-engines.json');
+    const engineDbFile = path.join(dir, 'engine-v2.sqlite');
+
+    const mixedRaw = JSON.stringify({
+      [REBUILT_META_KEY]: { at: 1699999999000 },
+      'good-codex': { engine: 'codex', accountId: 'cx-good' },
+      'bad-in-db': 'not-an-object',
+      'bad-no-engine': { accountId: 'orphan' },
+    });
+    fs.writeFileSync(enginesFile, mixedRaw, 'utf8');
+
+    createEngineDb(engineDbFile, [
+      {
+        id: 'bad-in-db',
+        data: {
+          sessionId: 'bad-in-db',
+          kind: 'chat',
+          account: { machine: 'local', type: 'pi', accountId: 'pi-1' },
+          native: { kind: 'pi', id: 'pi.jsonl' },
+        },
+      },
+      {
+        id: 'unrelated-db',
+        data: {
+          sessionId: 'unrelated-db',
+          kind: 'chat',
+          account: { machine: 'local', type: 'agy', accountId: 'ag-1' },
+        },
+      },
+    ]);
+
+    const store = new SessionStore({
+      state,
+      enginesFile,
+      engineDbFile,
+      now: () => 1700000002000,
+      log: () => {},
+      hasClaudeTranscript: () => false,
+    });
+
+    // Backup preserved with exact original mixed content
+    const backup = `${enginesFile}.corrupt-1700000002000`;
+    expect(fs.existsSync(backup)).toBe(true);
+    expect(fs.readFileSync(backup, 'utf8')).toBe(mixedRaw);
+
+    // Good entry kept, bad entry supplemented from engine DB, unrecoverable bad entry NOT treated as Claude
+    expect(store.binding('good-codex')).toEqual({ engine: 'codex', accountId: 'cx-good' });
+    expect(store.binding('bad-in-db')).toEqual({ engine: 'pi', accountId: 'pi-1', nativeId: 'pi.jsonl' });
+    expect(store.hasEngineBinding('unrelated-db')).toBe(false);
+    expect(store.knownEngineId('bad-no-engine')).toBeUndefined();
+    expect(() => store.resolveExistingBinding('bad-no-engine')).toThrow(CORRUPT_BINDING_ERROR);
+  });
+
+  it('records incomplete rebuild when engine DB is unreadable, then backfills and persists binding when DB recovers', () => {
+    const dir = makeTempDir();
+    const state = openState(path.join(dir, 'state.json'));
+    const enginesFile = path.join(dir, 'session-engines.json');
+    const engineDbFile = path.join(dir, 'engine-v2.sqlite');
+
+    fs.writeFileSync(enginesFile, '{ broken-json', 'utf8');
+    fs.writeFileSync(engineDbFile, 'not-a-valid-sqlite-database', 'utf8');
+
+    const store = new SessionStore({
+      state,
+      enginesFile,
+      engineDbFile,
+      now: () => 1700000003000,
+      log: () => {},
+      hasClaudeTranscript: () => false,
+    });
+
+    const diskBefore = JSON.parse(fs.readFileSync(enginesFile, 'utf8')) as Record<string, Record<string, unknown>>;
+    expect(diskBefore[REBUILT_META_KEY]).toEqual({ at: 1700000003000, dbIncomplete: true });
+    expect(store.knownEngineId('late-codex')).toBeUndefined();
+    expect(() => store.resolveExistingBinding('late-codex')).toThrow(CORRUPT_BINDING_ERROR);
+
+    // Engine DB becomes readable again with the session record
+    fs.unlinkSync(engineDbFile);
+    createEngineDb(engineDbFile, [
+      {
+        id: 'late-codex',
+        data: {
+          sessionId: 'late-codex',
+          kind: 'chat',
+          account: { machine: 'local', type: 'codex', accountId: 'cx-late' },
+          native: { kind: 'codex', id: 'thr-late' },
+        },
+      },
+    ]);
+
+    // Resolving backfills memory AND persists to session-engines.json so subsequent calls see codex (not claude)
+    expect(store.resolveExistingBinding('late-codex')).toEqual({
+      engine: 'codex',
+      accountId: 'cx-late',
+      nativeId: 'thr-late',
+    });
+    expect(store.binding('late-codex')).toEqual({
+      engine: 'codex',
+      accountId: 'cx-late',
+      nativeId: 'thr-late',
+    });
+    expect(store.knownEngineId('late-codex')).toBe('codex');
+    const diskAfter = JSON.parse(fs.readFileSync(enginesFile, 'utf8')) as Record<string, unknown>;
+    expect(diskAfter['late-codex']).toEqual({ engine: 'codex', accountId: 'cx-late', nativeId: 'thr-late' });
+
+    // setConfig after backfill stores codex, not claude
+    store.setConfig('late-codex', { model: 'o3', effort: 'high' });
+    expect(store.configOf('late-codex')).toEqual({ engine: 'codex', model: 'o3', effort: 'high' });
+  });
+
+  it('rejects unconfirmable rebuilt sessions across real Manager execution entry points while allowing new drafts', async () => {
+    const dir = makeTempDir();
+    const state = openState(path.join(dir, 'state.json'));
+    const enginesFile = path.join(dir, 'session-engines.json');
+    fs.writeFileSync(enginesFile, '{ broken-json', 'utf8');
+
+    const sessionStore = new SessionStore({
+      state,
+      enginesFile,
+      now: () => 1700000004000,
+      log: () => {},
+      hasClaudeTranscript: () => false,
+    });
+    const dots = new DotState(state);
+    const sessions = new Sessions(dots);
+    const stops = new StopStore(state);
+    const manager = new Manager({
+      dual: testDual(),
+      dots,
+      sessions,
+      stops,
+      store: state,
+      sessionStore,
+      deferRecover: true,
+    });
+
+    const unknownId = '11111111-1111-4111-8111-111111111111';
+    const cwd = dir;
+
+    // List display treats unconfirmable session as unknown (not claude)
+    expect(sessionStore.knownEngineId(unknownId)).toBeUndefined();
+    expect(sessionStore.binding(unknownId).engine).not.toBe('claude');
+
+    // Execution entry points must go through resolveExistingBinding and refuse to run as claude
+    expect(() => manager.engineIdOf(unknownId, cwd)).toThrow(CORRUPT_BINDING_ERROR);
+    expect(() => manager.validateSessionConfig(unknownId, { model: 'sonnet', effort: 'medium' }, false)).toThrow(CORRUPT_BINDING_ERROR);
+    await expect(manager.fork(unknownId, cwd)).rejects.toThrow(CORRUPT_BINDING_ERROR);
+    await expect(manager.rewindSession(unknownId, cwd, 'msg-1', { model: 'sonnet', effort: 'medium' })).rejects.toThrow(CORRUPT_BINDING_ERROR);
+    expect(() => manager.validateAccountSwitch(unknownId, 'acc1')).toThrow(CORRUPT_BINDING_ERROR);
+
+    // Restart recovery marks stop reason instead of resuming as claude
+    expect(manager['stopUnavailableEngine'](unknownId)).toBe(true);
+    expect(stops.get(unknownId)?.reason).toBe(CORRUPT_BINDING_ERROR);
+
+    // New draft session is unaffected
+    const draftId = '22222222-2222-4222-8222-222222222222';
+    expect(() => manager.createDraft(draftId, cwd, { model: 'sonnet', effort: 'medium' })).not.toThrow();
+    expect(sessionStore.knownEngineId(draftId)).toBe('claude');
   });
 });

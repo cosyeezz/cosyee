@@ -124,7 +124,7 @@ import { presentHostTools, presentSessionPolicy } from '../engine/tools/presenta
 import { migrateSession as migrateCodexSession } from '../delegate/migrate/codex.js';
 import { PiModelManagementError } from '../accounts/pi-status.js';
 import { effortAllowedForEngine, findEngineConfigModel, pickPiEffort, validateEngineConfig, type EngineConfigModel } from '../engine/validate.js';
-import { requireKnownBinding, unavailableEngineReason, type SessionEngineBinding, type SessionStore } from '../session/store.js';
+import type { SessionEngineBinding, SessionStore } from '../session/store.js';
 import { isAcpEngine, mainCaps, type AcpEngineId, type EngineCaps, type EngineModel, type EngineId } from '../engine/types.js';
 import type { ForkIntent } from '../engine/runtime/operations.js';
 import type { RecordData } from '../engine/runtime/store.js';
@@ -251,7 +251,7 @@ export interface ManagerOptions {
   /** 多账号：会话用哪个账号启动；不传则沿用当前账号（旧测试） */
   accounts?: SessionAccounts;
   /** 会话绑定、配置与来源关系的唯一读写存储 */
-  sessionStore?: SessionStore;
+  sessionStore: SessionStore;
   /** 换账号对齐模型配置用的数据：账号记忆配置 / 全局默认 / 已缓存的 CLI 模型表；不传则只用内置规则（旧测试） */
   accountModels?: AccountModelSources;
   /** 回复关系（回复消息 id → 被回复原文列表）的记录；不传则不记录（旧测试） */
@@ -843,7 +843,7 @@ export class Manager {
   /** 无 promptStore 时给新 runner 注入的一次性 pendingNote 队列 */
   private pendingInitNotes = new Map<string, string[]>();
   private readonly accounts?: SessionAccounts;
-  private readonly sessionStore?: SessionStore;
+  private readonly sessionStore: SessionStore;
   private readonly accountModels?: AccountModelSources;
   private readonly replies?: ReplyStore;
   private readonly getPendingRemoteTask?: (conversationId: string) => { peer: string; sessionId: string | null } | null;
@@ -1661,7 +1661,7 @@ export class Manager {
         const r = this.runners.get(sid);
         r?.clearHeldForRestart();
         if (r && r.alive && r.status !== 'idle') {
-          const config = this.sessionStore?.configOf(sid) ?? r.config ?? { model: 'sonnet', effort: 'medium' };
+          const config = this.sessionStore.configOf(sid) ?? r.config ?? { model: 'sonnet', effort: 'medium' };
           this.flushPersistedQueueBeforeSend(sid, r.cwd, config, false, new Set(restartHeld.map(m => m.id)));
         } else {
           void this.deliverRecoveredQueue(sid);
@@ -1963,7 +1963,7 @@ export class Manager {
           if (this.isQuotaCompactActive(msg.sessionId)) throw new Error('会话正在压缩并切回原账号');
           this.validateSessionConfig(msg.sessionId, msg.config, true);
           this.notePicked(msg.sessionId, msg.config);
-          this.sessionStore?.setConfig(msg.sessionId, msg.config); // 没有进程时也要记下：刷新页面后据此还原
+          this.sessionStore.setConfig(msg.sessionId, msg.config); // 没有进程时也要记下：刷新页面后据此还原
           const current = this.runners.get(msg.sessionId);
           current?.setConfig(msg.config);
           if (current?.engine === 'claude') this.dual.refreshToolPermissions(current);
@@ -2161,8 +2161,8 @@ export class Manager {
     if (ok) {
       if (msg.reply.kind === 'approve') {
         // 批准计划后会话已切到 auto：记下，刷新页面后据此还原
-        const cur = this.sessionStore?.configOf(msg.sessionId);
-        if (cur) this.sessionStore?.setConfig(msg.sessionId, { ...cur, permissionMode: 'auto' });
+        const cur = this.sessionStore.configOf(msg.sessionId);
+        if (cur) this.sessionStore.setConfig(msg.sessionId, { ...cur, permissionMode: 'auto' });
       }
       this.restoreStaged(msg.sessionId);
       this.safeSend(client, { t: 'prompt.reply.result', sessionId: msg.sessionId, id: msg.id, ...reqId, ok: true });
@@ -2224,13 +2224,13 @@ export class Manager {
     if (!set) this.subs.set(id, (set = new Set()));
     set.add(client);
 
-    const prevCfg = this.sessionStore?.configOf(id) ?? this.runners.get(id)?.config ?? { model: 'sonnet', effort: 'medium' };
+    const prevCfg = this.sessionStore.configOf(id) ?? this.runners.get(id)?.config ?? { model: 'sonnet', effort: 'medium' };
     const nextCfg: SessionConfig = formatted.switchToAuto
       ? { ...prevCfg, permissionMode: 'auto' }
       : prevCfg;
     const prevNotes = this.promptStore?.read(id).notes ?? [];
     if (formatted.switchToAuto) {
-      this.sessionStore?.setConfig(id, nextCfg);
+      this.sessionStore.setConfig(id, nextCfg);
       // 通过 pendingNotes 在本轮 UserPromptSubmit hook 注入一次 PLAN_APPROVED_NOTE（按内容去重，避免重复注入）
       this.promptStore?.addNote(id, PLAN_APPROVED_NOTE);
       this.runners.get(id)?.addPendingNote(PLAN_APPROVED_NOTE);
@@ -2240,7 +2240,7 @@ export class Manager {
       this.sendInternal(id, cwd, formatted.text, nextCfg, { isNew: false });
     } catch (e) {
       if (formatted.switchToAuto) {
-        this.sessionStore?.setConfig(id, prevCfg);
+        this.sessionStore.setConfig(id, prevCfg);
         this.promptStore?.setNotes(id, prevNotes);
       }
       this.safeSend(client, { t: 'prompt.reply.result', sessionId: id, id: msg.id, ...reqId, ok: false, reason: 'stale' });
@@ -2274,7 +2274,7 @@ export class Manager {
     const status = r ? r.status : 'idle';
     this.safeSend(client, { t: 'status', sessionId: id, status });
     // 模式快照：t:'mode' 只推一次，重连 / 刷新 / 重新打开时靠这条恢复输入框模式标签
-    const mode = r && 'autoTurn' in r && r.autoTurn ? 'auto' : (this.sessionStore?.configOf(id)?.permissionMode ?? r?.config?.permissionMode);
+    const mode = r && 'autoTurn' in r && r.autoTurn ? 'auto' : (this.sessionStore.configOf(id)?.permissionMode ?? r?.config?.permissionMode);
     if (mode) this.safeSend(client, { t: 'mode', sessionId: id, permissionMode: mode });
     const waiting = this.waitingOf.get(id) ?? r?.waitingDetail?.() ?? null;
     if (waiting) this.safeSend(client, { t: 'waiting', sessionId: id, waiting });
@@ -2417,10 +2417,10 @@ export class Manager {
     const id = p.sessionId;
     this.requireMsgId(p.runId);
     const dual = isSafeId(id) ? this.dual : undefined;
-    if (!dual || this.engineIdOf(id) !== 'claude' || this.purging.has(id)) return { state: 'unavailable', cause: 'not-found' };
+    if (!dual || this.purging.has(id)) return { state: 'unavailable', cause: 'not-found' };
     const cwd = this.cwdOf.get(id) ?? (await this.sessions.findCwd(id));
     p.signal.throwIfAborted();
-    if (!cwd || this.engineIdOf(id) !== 'claude') return { state: 'unavailable', cause: 'not-found' };
+    if (!cwd || this.engineIdOf(id, cwd) !== 'claude') return { state: 'unavailable', cause: 'not-found' };
     if (this.activeHandoffs.has(id)) return { state: 'unavailable', cause: 'handoff' };
     if (this.activeAccountSwitches.has(id) || this.isQuotaCompactActive(id) || this.isHolding(id) || this.isDraining(id)) {
       return { state: 'unavailable', cause: 'switching' };
@@ -2553,7 +2553,7 @@ export class Manager {
       cwd = target;
     }
     let config =
-      (creating ? null : (this.sessionStore?.configOf(p.toId) ?? null)) ?? this.sessionDefaults() ?? { model: 'sonnet', effort: 'medium' };
+      (creating ? null : (this.sessionStore.configOf(p.toId) ?? null)) ?? this.sessionDefaults() ?? { model: 'sonnet', effort: 'medium' };
     if (p.strictAccount) {
       const expected = p.strictAccount;
       const current = this.acquireAgentAccount('claude', expected.accountId, p.toId);
@@ -2564,7 +2564,7 @@ export class Manager {
           throw new HttpError(409, ACCOUNT_UNAVAILABLE);
         }
         if (creating) config = this.applyHandoffTarget(p.toId, p.handoff, config, true);
-        else if (!current.bound) this.sessionStore?.bind(p.toId, { engine: 'claude', accountId: current.accountId });
+        else if (!current.bound) this.sessionStore.bind(p.toId, { engine: 'claude', accountId: current.accountId });
         if (this.resolveClaudeAccount(p.toId)?.id !== current.accountId) throw new HttpError(409, ACCOUNT_UNAVAILABLE);
       } catch {
         throw new HttpError(409, ACCOUNT_UNAVAILABLE);
@@ -2591,7 +2591,7 @@ export class Manager {
     }
     if (p.permissionMode) config = { ...config, permissionMode: p.permissionMode };
     if (owned) {
-      this.sessionStore?.setConfig(p.toId, config);
+      this.sessionStore.setConfig(p.toId, config);
       this.cwdOf.set(p.toId, cwd!);
     } else if (creating && (p.handoff || p.notesBundle)) {
       const copied = this.copyNotes(p.handoff ? p.handoffFrom : p.notesBundle, p.toId, cwd!);
@@ -2616,8 +2616,8 @@ export class Manager {
       }
       const from = p.handoff ? p.handoffFrom : p.sendFrom;
       if (from && isSafeId(from) && from !== p.toId) {
-        if (p.handoff) this.sessionStore?.setOrigin('handoff', p.toId, from);
-        else this.sessionStore?.setOrigin('send', p.toId, from);
+        if (p.handoff) this.sessionStore.setOrigin('handoff', p.toId, from);
+        else this.sessionStore.setOrigin('send', p.toId, from);
         this.inheritStageSession(from, p.toId, cwd!, true);
         if (p.handoff) this.handoffDelivery(from, p.msgId, p.toId);
       }
@@ -2641,8 +2641,8 @@ export class Manager {
       console.warn(`[handoff] 新会话 ${newId} 的交接设置不可用，退回默认配置：${v.error}`);
       return base;
     }
-    this.sessionStore?.bind(newId, { engine: 'claude', accountId: target.account });
-    this.sessionStore?.setConfig(newId, base);
+    this.sessionStore.bind(newId, { engine: 'claude', accountId: target.account });
+    this.sessionStore.setConfig(newId, base);
     return this.applyModelToSession(newId, target.account, target.model, target.effort) ?? base;
   }
 
@@ -2787,7 +2787,7 @@ export class Manager {
   }
 
   private isPeerSession(id: string): boolean {
-    return this.peerSessions.has(id) || Boolean(this.sessionStore?.peer(id));
+    return this.peerSessions.has(id) || Boolean(this.sessionStore.peer(id));
   }
 
   private notifyPeerTurnEnd(id: string, info?: TurnEndInfo): void {
@@ -2810,7 +2810,7 @@ export class Manager {
     const cwd = normalizeDir(params.cwd);
     this.peerSessions.add(id);
     if (!this.isQuotaCompactActive(id)) this.stops?.clear(id);
-    const peerChanged = this.sessionStore?.setPeer(id, params.peer) ?? false;
+    const peerChanged = this.sessionStore.setPeer(id, params.peer) ?? false;
     this.sendInternal(id, cwd, params.text, params.config, {
       isNew: params.isNew,
       msgId: params.msgId,
@@ -2921,7 +2921,7 @@ export class Manager {
 
   private stopForSetup(id: string, reason: string, setup: SetupIssue): boolean {
     if (!this.stops || this.quotaCompacts.has(id)) return false;
-    this.onRunnerStopped(id, { kind: 'fatal', reason, setup: { ...setup, type: setup.type || this.engineIdOf(id) } });
+    this.onRunnerStopped(id, { kind: 'fatal', reason, setup: { ...setup, type: setup.type || this.sessionStore.knownEngineId(id) || 'claude' } });
     return true;
   }
 
@@ -2946,8 +2946,8 @@ export class Manager {
       this.runners.delete(id);
       runner.shutdown();
     }
-    const binding = this.sessionStore?.hasEngineBinding(id) ? this.knownBinding(id) : undefined;
-    if (binding?.nativeId) this.sessionStore!.bind(id, { engine: binding.engine, accountId: binding.accountId });
+    const binding = this.sessionStore.hasEngineBinding(id) ? this.knownBinding(id) : undefined;
+    if (binding?.nativeId) this.sessionStore.bind(id, { engine: binding.engine, accountId: binding.accountId });
     this.drafts.add(id);
     this.revertedDrafts.add(id);
     this.profiles.unbind(id);
@@ -2986,7 +2986,7 @@ export class Manager {
       const clean = sanitizeReplySources(msg.replyTo);
       if (clean.length > 0) this.replies?.record(id, msg.id, clean);
     }
-    const peerChanged = msg.peer ? this.sessionStore?.setPeer(id, msg.peer) : false;
+    const peerChanged = msg.peer ? this.sessionStore.setPeer(id, msg.peer) : false;
     this.foreground.begin(id);
     const messageId = msg.id ?? (client.trustedUserInput && this.capabilities ? randomUUID() : undefined);
     try {
@@ -3028,7 +3028,7 @@ export class Manager {
       }
       const check = this.accounts.validateTarget?.(msg.account);
       if (check && !check.ok) throw new Error(check.error);
-      this.sessionStore?.bind(id, { engine: 'claude', accountId: msg.account });
+      this.sessionStore.bind(id, { engine: 'claude', accountId: msg.account });
     }
     // 新会话首条消息：账号解析、模型对齐之后，把实际用的账号 / 模型记为新会话默认（不管有没有显式带 account）
     return this.noteNewSessionStart(id, msg.config);
@@ -3062,7 +3062,10 @@ export class Manager {
     opts: { isNew?: boolean; msgId?: string; mode?: QueueMode; origin?: CosyeeUserEvent['origin']; source?: CosyeeUserEvent['source']; afterQuotaCompact?: boolean; handoff?: ActiveHandoff; auto?: boolean; preserveBinding?: boolean } = {},
   ): void {
     this.checkNotPurging(id);
-    this.engineIdOf(id);
+    if (opts.isNew && !this.sessionStore.hasEngineBinding(id) && this.sessionStore.isRebuilt()) {
+      this.sessionStore.bind(id, { engine: 'claude' });
+    }
+    this.engineIdOf(id, cwd);
     const quota = this.isQuotaCompactActive(id);
     if (!opts.origin && !opts.source) this.clearLostHandoff(id);
     const handoff = !opts.origin && !opts.handoff && this.activeHandoffs.get(id);
@@ -3087,7 +3090,7 @@ export class Manager {
         handoff.heldIds.add(heldId);
       } else if (!quota) {
         this.notePicked(id, config);
-        this.sessionStore?.setConfig(id, config);
+        this.sessionStore.setConfig(id, config);
         this.cwdOf.set(id, cwd);
       }
       this.emitQueue(id);
@@ -3221,7 +3224,7 @@ export class Manager {
       }
       if (own) this.unstarted.get(id)?.add(opts.msgId!);
       else this.unstarted.delete(id); // 会话里已有别的来源的内容，不再当草稿
-      this.sessionStore?.setConfig(id, config);
+      this.sessionStore.setConfig(id, config);
       this.cwdOf.set(id, r.cwd);
       if (!opts.afterQuotaCompact && !opts.preserveBinding) this.bindRunnerAccount(id, r);
       this.changed(r.cwd);
@@ -3451,7 +3454,7 @@ export class Manager {
   /** 上次回退没走完：拉起探测进程，打开会话时会按引擎的历史对齐 */
   private async recoverRewind(id: string, cwd: string) {
     if (proxyPending()) await waitProxyReady();
-    const config = this.sessionStore?.configOf(id);
+    const config = this.sessionStore.configOf(id);
     if (!config || this.runners.has(id) || this.sessionHold(id)) return;
     try { this.openProbe(id, cwd, config); } catch { this.dots.markUnread(id); }
   }
@@ -3517,7 +3520,7 @@ export class Manager {
   /** 满足压缩后重建条件时关闭旧进程；有订阅者且非紧接着发消息时用新探测进程刷新上下文 */
   private maybeResetRunner(id: string, r: V2MainEngine, cwd: string, opts?: { skipRefresh?: boolean }): boolean {
     if (this.runners.get(id) !== r) return false;
-    if (r.caps?.compact === 'host' && !this.sessionStore?.binding(id).nativeId) return false;
+    if (r.caps?.compact === 'host' && !this.sessionStore.binding(id).nativeId) return false;
     if (!r.resetPending || r.compactedAt <= r.liveChangedAt || !r.canReset()) return false;
     // 压缩后带回的内容（委派状态、计划交接块、纪要）由旧进程的 SessionStart(compact) hook 送达，
     // CLI 会把它作为 hook_additional_context 写进会话记录，--resume 重建后照样在上下文里，这里不再补发（补发会重复）。
@@ -3730,7 +3733,7 @@ export class Manager {
     const account = resolved ?? { id: DEFAULT_ID, dir: null };
     const deps = this.routeDeps();
     const cfg = this.profileOf(sessionId).subagents;
-    const savedCfg = this.sessionStore?.configOf(sessionId);
+    const savedCfg = this.sessionStore.configOf(sessionId);
     const parent = { model: savedCfg?.model ?? null, effort: savedCfg?.effort ?? null };
     const def = resolveRoute(cfg, '', deps);
     const persistedBackend = pj.route ? deps.backendFor(pj.route.backend) : null;
@@ -3820,7 +3823,7 @@ export class Manager {
     const failed = (e: unknown) => console.warn(`[manager] 委派进度提醒注入失败 (${id.slice(0, 8)}):`, e instanceof Error ? e.message : e);
     try {
       this.checkRunnerAccount(id, r);
-      void r.inject(text, this.sessionStore?.configOf(id) ?? { model: 'sonnet', effort: 'medium' })?.catch(failed);
+      void r.inject(text, this.sessionStore.configOf(id) ?? { model: 'sonnet', effort: 'medium' })?.catch(failed);
     } catch (e) { failed(e); }
   }
 
@@ -3849,7 +3852,7 @@ export class Manager {
       if (jobs && !jobs.hasPendingNotification(n)) return true;
       // 另一次调用正在投这一条，补发可以接着投后面的
       if (this.delivering.has(key)) return true;
-      const config = this.sessionStore?.configOf(id) ?? { model: 'sonnet', effort: 'medium' };
+      const config = this.sessionStore.configOf(id) ?? { model: 'sonnet', effort: 'medium' };
       let r = this.runners.get(id);
       if (r && !r.alive) return false;
       if (r) this.checkRunnerAccount(id, r);
@@ -3922,7 +3925,7 @@ export class Manager {
   appPromptParts(id: string): PromptSegment[] {
     const profile = this.profileOf(id);
     const runner = this.runners.get(id);
-    const engine = runner?.engine ?? this.engineIdOf(id);
+    const engine = runner?.engine ?? this.sessionStore.knownEngineId(id) ?? 'claude';
     const disable = this.denyForSession(id, profile, engine)
       .map(canonicalCosyeeToolName)
       .filter((n) => !isLockedTool(n, engine));
@@ -3930,7 +3933,7 @@ export class Manager {
     // 预览只反映会话当前配置与技能设置，不模拟 unattended 与请求级 policy。
     return composeMainPrompt({
       engine,
-      permissionMode: runner?.promptPermissionMode ?? (runner?.config ?? this.sessionStore?.configOf(id))?.permissionMode,
+      permissionMode: runner?.promptPermissionMode ?? (runner?.config ?? this.sessionStore.configOf(id))?.permissionMode,
       toolsPolicy: { disable },
       notesDir: id && this.decisionStore ? () => this.decisionStore!.notesDir(id, cwd) : undefined,
       disabledAgents: profile.disabledAgents,
@@ -3946,7 +3949,7 @@ export class Manager {
   }
 
   private peerPromptOf(id: string): string {
-    const machine = this.sessionStore?.peer(id)?.machine?.trim();
+    const machine = this.sessionStore.peer(id)?.machine?.trim();
     if (!machine) return '';
     return `本会话的消息来自 ${machine} 上的 agent 委派，不是本机用户直接输入；你每一轮的最后一条回复会自动作为结果送回对方，请在结尾给出完整结论。`;
   }
@@ -3959,25 +3962,25 @@ export class Manager {
     } catch { /* ignore */ }
   }
 
-  private knownBinding(id: string) {
-    return this.sessionStore && requireKnownBinding(this.sessionStore.binding(id));
+  private knownBinding(id: string, cwd?: string): SessionEngineBinding {
+    return this.sessionStore.resolveExistingBinding(id, { cwd: cwd ?? this.cwdOf.get(id) });
   }
 
-  /** 会话绑定的主引擎（SessionStore 无非 Claude 记录 = claude） */
-  engineIdOf(id: string): EngineId {
-    return this.knownBinding(id)?.engine ?? 'claude';
+  /** 会话绑定的主引擎（已有会话先经 resolveExistingBinding 确认，绝不在绑定损坏/暂不可读时当 Claude 续跑） */
+  engineIdOf(id: string, cwd?: string): EngineId {
+    return this.knownBinding(id, cwd).engine;
   }
 
   /** 会话最近一次配置（configs 或存活引擎内存；没有返回 null） */
   sessionConfigOf(id: string): SessionConfig | null {
-    return this.sessionStore?.configOf(id) ?? this.runners.get(id)?.config ?? null;
+    return this.sessionStore.configOf(id) ?? this.runners.get(id)?.config ?? null;
   }
 
   private bindRunnerAccount(id: string, runner: V2MainEngine) {
     if (this.engineIdOf(id) !== 'claude' || !this.accounts || !runner.accountId) return;
     // 发送回调可能已切换绑定，旧实例不能覆盖新选择。
     if (this.accounts.boundAccount?.(id)) return;
-    this.sessionStore?.bind(id, { engine: 'claude', accountId: runner.accountId });
+    this.sessionStore.bind(id, { engine: 'claude', accountId: runner.accountId });
   }
 
   // 只在运行入口拦截。摘要、历史和手动换号仍可使用原绑定。
@@ -4171,7 +4174,7 @@ export class Manager {
   createDraft(id: string, cwd: string, config: SessionConfig, account?: string) {
     const created = beginSpan('session.create');
     this.validateSessionConfig(id, config, true, account);
-    this.sessionStore?.setConfig(id, config);
+    this.sessionStore.setConfig(id, config);
     this.cwdOf.set(id, cwd);
     this.drafts.add(id);
     created?.();
@@ -4185,14 +4188,17 @@ export class Manager {
       validateEngineConfig(engine, config);
       return engine;
     }
-    const old = this.knownBinding(id);
+    const isExisting = !draft || this.sessionStore.hasEngineBinding(id) ||
+      (this.runners.has(id) && !this.drafts.has(id)) ||
+      this.profiles.isBound(id) || this.dual.hasAnyTurn(id) || !!this.sessions?.locateSync?.(id);
+    const old = isExisting || this.sessionStore.isUnreadable() ? this.knownBinding(id) : undefined;
     const bound = old?.engine ?? 'claude';
     const engine = config?.engine === undefined ? bound : config.engine;
     if (!isMainEngineId(engine)) throw new Error('engine 不合法');
     const changingEngine = engine !== bound;
     if (changingEngine) {
       const reverted = draft && this.revertedDrafts.has(id) && this.drafts.has(id) && !old?.nativeId;
-      if (!draft || (this.sessionStore?.hasEngineBinding(id) && !reverted) || (this.runners.has(id) && !this.drafts.has(id)) ||
+      if (!draft || (this.sessionStore.hasEngineBinding(id) && !reverted) || (this.runners.has(id) && !this.drafts.has(id)) ||
           this.profiles.isBound(id) || this.dual.hasAnyTurn(id) || this.sessions?.locateSync?.(id)) {
         throw new Error('不能更换已有会话引擎');
       }
@@ -4204,9 +4210,10 @@ export class Manager {
     validateEngineConfig(engine, config, account ? this.modelLists.get(engine + ':' + account.id) : undefined);
     if (draft) {
       if (engine === 'claude') {
-        if (changingEngine) this.sessionStore?.unbind(id, 'engine');
+        if (changingEngine) this.sessionStore.unbind(id, 'engine');
+        if (!isExisting) this.sessionStore.bind(id, { engine: 'claude' });
       } else {
-        if (!this.sessionStore || (requestedAccount && requestedAccount !== account?.id) ||
+        if ((requestedAccount && requestedAccount !== account?.id) ||
             (!changingEngine && old?.accountId && old.accountId !== account?.id && (old.nativeId || this.profiles.isBound(id)))) {
           throw new EngineUnavailableError('引擎账号不可用');
         }
@@ -4218,10 +4225,11 @@ export class Manager {
 
   private createEngine(id: string, cwd: string, isNew: boolean, config: ClientMsgConfig, probe: boolean): V2MainEngine {
     this.checkNotPurging(id);
-    const binding = !isNew && this.sessionStore?.isRebuilt()
-      ? this.sessionStore.resolveExistingBinding(id, { cwd })
-      : this.knownBinding(id);
-    const engine = binding?.engine ?? 'claude';
+    if (isNew && !this.sessionStore.hasEngineBinding(id) && this.sessionStore.isRebuilt()) {
+      this.sessionStore.bind(id, { engine: 'claude' });
+    }
+    const binding = this.knownBinding(id, cwd);
+    const engine = binding.engine;
     if (engine === 'claude') return this.createRunner(id, cwd, isNew, config, probe);
     if (engine === 'pi' && !binding?.accountId) throw new EngineUnavailableError('Pi 会话缺少账号绑定');
     const account = this.engineAccount?.(engine, binding?.accountId);
@@ -4235,7 +4243,7 @@ export class Manager {
           if (this.useAccount && this.runners.get(id) !== runner) return;
           const current = this.knownBinding(id);
           if (current?.engine !== engine || (current.accountId && current.accountId !== account.id)) return;
-          this.sessionStore!.bind(id, { engine, nativeId, accountId: account.id });
+          this.sessionStore.bind(id, { engine, nativeId, accountId: account.id });
         }), account);
       this.prepareEngine(id, runner);
       if (lease) this.runnerUses.set(runner, lease);
@@ -4479,7 +4487,7 @@ export class Manager {
       current, home: localHome(),
       inventory: { vault: !!(this.vault && this.vaultCards) },
       active: () => !!getRunner?.()?.alive,
-      plan: () => !getRunner?.()?.autoTurn && (getRunner?.()?.config ?? this.sessionStore?.configOf(id))?.permissionMode === 'plan',
+      plan: () => !getRunner?.()?.autoTurn && (getRunner?.()?.config ?? this.sessionStore.configOf(id))?.permissionMode === 'plan',
       modes: () => this.skills?.get() ?? {},
       policyChanged: () => this.updateSkillContext(id),
       allowed: (kind, name) => {
@@ -4620,7 +4628,7 @@ export class Manager {
               const eng = runner.engine ?? 'claude';
               const model = typeof (ev as { model?: unknown }).model === 'string'
                 ? String((ev as { model?: unknown }).model)
-                : (runner.config?.model ?? this.sessionStore?.configOf(id)?.model ?? '');
+                : (runner.config?.model ?? this.sessionStore.configOf(id)?.model ?? '');
               this.initTools.set(id, list);
               capabilities?.initObserved('tool',list);
               this.initToolsMeta.set(id, { engine: eng, model });
@@ -4681,8 +4689,8 @@ export class Manager {
         onMode: (permissionMode) => {
           const other = this.runners.get(id);
           if (other && other !== runner) return;
-          const cur = this.sessionStore?.configOf(id) ?? runner.config;
-          if (cur) this.sessionStore?.setConfig(id, { ...cur, permissionMode });
+          const cur = this.sessionStore.configOf(id) ?? runner.config;
+          if (cur) this.sessionStore.setConfig(id, { ...cur, permissionMode });
           // 驱动可以自行进入或退出计划模式，同样需要立即撤销在途写入的许可。
           capabilities?.refresh();
           if (runner.engine === 'claude') this.dual.refreshToolPermissions(runner);
@@ -5075,7 +5083,7 @@ export class Manager {
   /** 解析指定会话当前已知工具集合（用于过滤跨引擎外部 MCP 与原生工具） */
   private knownToolsSetForSession(sessionId: string, engine: EngineId): ReadonlySet<string> | undefined {
     const r = this.runners.get(sessionId);
-    const model = r?.config?.model ?? this.sessionStore?.configOf(sessionId)?.model ?? '';
+    const model = r?.config?.model ?? this.sessionStore.configOf(sessionId)?.model ?? '';
     const cached = this.cachedInitTools(sessionId, engine, model);
     const boot = r?.bootTools;
     if (engine === 'claude') {
@@ -5163,7 +5171,7 @@ export class Manager {
    */
   private async fetchContext(r: V2MainEngine, background = true): Promise<ContextUsage> {
     const engine = r.engine ?? this.engineIdOf(r.sessionId);
-    const model = r.config?.model ?? this.sessionStore?.configOf(r.sessionId)?.model ?? '';
+    const model = r.config?.model ?? this.sessionStore.configOf(r.sessionId)?.model ?? '';
     const cachedRaw = this.knownContext(r.sessionId, engine);
     const [raw, settings, mcp, init, sessionToolLoad] = await Promise.all([
       canRequest(r, 'get_context_usage')
@@ -5431,13 +5439,13 @@ export class Manager {
       if (binding.nativeId) throw new HttpError(409, '会话已开始，请用「切换账号」');
       const next = this.engineAccount?.(binding.engine, account ?? undefined);
       if (!next) throw new HttpError(400, '引擎账号不可用');
-      this.sessionStore!.bind(id, { engine: binding.engine, accountId: next.id });
+      this.sessionStore.bind(id, { engine: binding.engine, accountId: next.id });
     } else if (account) {
       const check = this.accounts.validateTarget?.(account);
       if (check && !check.ok) throw new HttpError(check.code, check.error);
-      this.sessionStore?.bind(id, { engine: 'claude', accountId: account });
+      this.sessionStore.bind(id, { engine: 'claude', accountId: account });
     } else {
-      this.sessionStore?.unbind(id, 'account');
+      this.sessionStore.unbind(id, 'account');
     }
     const old = this.runners.get(id);
     if (old && old.status === 'idle' && old.accountId !== this.sessionAccount(id)?.id) {
@@ -5491,7 +5499,7 @@ export class Manager {
 
   /** 草稿或无需启动 CLI 时，基于最近非空缓存 initTools 或静态目录组装上下文。 */
   private buildStaticEngineContext(id: string, cwd: string, engine: EngineId): ContextUsage {
-    const model = this.sessionStore?.configOf(id)?.model ?? '';
+    const model = this.sessionStore.configOf(id)?.model ?? '';
     const cachedRaw = this.knownContext(id, engine);
     const disk = this.scanDiskSkills(id, cwd);
     const synced = new Set<string>();
@@ -5560,10 +5568,13 @@ export class Manager {
   }
 
   private async readContext(id: string, cwdHint?: string, draft = false): Promise<ContextUsage | null> {
-    const engine = this.engineIdOf(id);
     // A draft may still change engine or account. Probing a persistent session
     // here would permanently claim the shared id for the default Claude engine.
     const unbound = (draft || this.drafts.has(id)) && !this.profiles.isBound(id);
+    const knownCwd = cwdHint ? normalizeDir(cwdHint) : (this.cwdOf.get(id) ?? (unbound ? undefined : (await this.sessions.findCwd(id)) ?? undefined));
+    const engine = unbound
+      ? (this.sessionStore.knownEngineId(id) ?? 'claude')
+      : this.engineIdOf(id, knownCwd);
     if (engine !== 'claude' || (unbound || this.dual.queue.blocked(id) ||
         this.dual.queue.pending(id).length || this.dual.queue.interrupted(id))) {
       const existing = this.runners.get(id);
@@ -5612,7 +5623,7 @@ export class Manager {
       return existing;
     }
     // 配置只用于启动参数；进程随后可复用，真正发消息时 send 会按需 set_model 等
-    const probe = this.createEngine(id, cwd, !loc, this.sessionStore?.configOf(id) ?? { model: 'sonnet', effort: 'medium' }, true);
+    const probe = this.createEngine(id, cwd, !loc, this.sessionStore.configOf(id) ?? { model: 'sonnet', effort: 'medium' }, true);
     this.runners.set(id, probe);
     try {
       probe.start();
@@ -6042,7 +6053,8 @@ export class Manager {
       for (const [id, usage] of this.contextCache) {
         if (this.runners.get(id)?.alive || !this.hasSubscribers(id)) continue;
         const pid = this.profileIdOf(id);
-        const eng = this.engineIdOf(id);
+        const eng = this.sessionStore.knownEngineId(id);
+        if (!eng) continue;
         const filteredDisabled = filterDisabledToolsForEngine(current.disabledTools, eng, usage.tools ? new Set(usage.tools) : undefined);
         const next: ContextUsage = {
           ...usage,
@@ -6052,7 +6064,7 @@ export class Manager {
             ? {
                 toolCatalog: buildToolCatalog({
                   engine: eng,
-                  model: this.sessionStore?.configOf(id)?.model,
+                  model: this.sessionStore.configOf(id)?.model,
                   tools: usage.tools ?? [],
                   disabledTools: filteredDisabled,
                 }),
@@ -6501,7 +6513,7 @@ export class Manager {
    */
   async fork(id: string, cwd: string, targetId?: string): Promise<{ sessionId: string }> {
     // Claude 只复制本地记录，源会话在做什么都不受影响。
-    if (this.engineIdOf(id) !== 'claude') return this.exclusive(id, '分支', () => this.forkSession(id, cwd, targetId));
+    if (this.engineIdOf(id, normalizeDir(cwd)) !== 'claude') return this.exclusive(id, '分支', () => this.forkSession(id, cwd, targetId));
     const done = this.trackSessionWork(id);
     try { return await this.forkSession(id, cwd, targetId); }
     finally { done(); }
@@ -6511,8 +6523,8 @@ export class Manager {
     const dir = normalizeDir(cwd);
     const srcProfileId = this.profileIdOf(id);
     // 分支沿用来源会话的账号：消息段的提示词缓存按组织隔离，换了账号首轮会把整段历史重写一遍
-    const binding = this.knownBinding(id);
-    const srcAccountId = binding && binding.engine !== 'claude'
+    const binding = this.knownBinding(id, dir);
+    const srcAccountId = binding.engine !== 'claude'
       ? this.runners.get(id)?.accountId ?? this.sessionAccount(id)?.id ?? null
       : this.claudeForkAccountId(id);
     let nativeId: string | undefined;
@@ -6535,7 +6547,7 @@ export class Manager {
       if (binding.engine === 'agy' && targetId) throw new HttpError(400, 'agy 只支持整会话分支');
       if (!binding.nativeId || !await this.sessions.locate(id, dir)) throw new HttpError(404, '会话不存在');
       const existing = this.runners.get(id);
-      const config = existing?.config ?? this.sessionStore?.configOf(id);
+      const config = existing?.config ?? this.sessionStore.configOf(id);
       if (!config) throw new HttpError(400, '缺少会话配置');
       const engine = existing ?? this.createEngine(id, dir, false, config, true);
       if (!engine.fork || !engine.caps.fork) throw new HttpError(400, '不支持分支');
@@ -6566,21 +6578,21 @@ export class Manager {
       // Claude 通过本地历史分支，没有额外的 nativeId。查看上下文时也应沿用来源会话的模型和模式。
       this.bindFork(id, res.sessionId);
     }
-    if (!nativeId && this.accounts && srcAccountId) this.sessionStore?.bind(res.sessionId, { engine: 'claude', accountId: srcAccountId });
+    if (!nativeId && this.accounts && srcAccountId) this.sessionStore.bind(res.sessionId, { engine: 'claude', accountId: srcAccountId });
     this.finishFork(id, res.sessionId, dir, srcProfileId);
     if (branchId) this.finishForkIntent(branchId);
     return res;
   }
 
   private bindFork(from: string, child: string, binding?: SessionEngineBinding) {
-    if (binding) this.sessionStore!.bind(child, binding);
-    const config = this.runners.get(from)?.config ?? this.sessionStore?.configOf(from);
-    if (config) this.sessionStore?.setConfig(child, { ...config });
+    if (binding) this.sessionStore.bind(child, binding);
+    const config = this.runners.get(from)?.config ?? this.sessionStore.configOf(from);
+    if (config) this.sessionStore.setConfig(child, { ...config });
   }
 
   /** 分支的历史和绑定都有了，登记其余附属信息。断电后可以重复执行 */
   private finishFork(from: string, child: string, dir: string, profileId = this.profileIdOf(from)) {
-    this.sessionStore?.setFork(child, dir, from);
+    this.sessionStore.setFork(child, dir, from);
     this.inheritStageSession(from, child, dir, false);
     this.profiles.bind(child, profileId);
     // 新开的分支会话自动置顶
@@ -6592,7 +6604,7 @@ export class Manager {
 
   private finishForkIntent(child: string) {
     // 附属信息由 StateStore 异步写入，写完才能销掉记录。
-    void Promise.resolve(this.sessionStore?.idle() ?? this.store?.idle()).then(() => {
+    void Promise.resolve(this.sessionStore.idle() ?? this.store?.idle()).then(() => {
       if (!this.shuttingDown) this.dual.queue.store.finishIntent(child, 'fork');
     }).catch(() => { /* 保留记录，启动后再补 */ });
   }
@@ -6606,7 +6618,7 @@ export class Manager {
 
   private dropFork(child: string) {
     this.dual.dropFork(child);
-    this.sessionStore?.unbind(child, 'engine');
+    this.sessionStore.unbind(child, 'engine');
   }
 
   /** 上次分支没建完：接着建；来源历史已经没有时撤掉登记 */
@@ -6669,7 +6681,7 @@ export class Manager {
       throw new HttpError(409, '计划请求已失效');
     }
 
-    const baseCfg = this.sessionStore?.configOf(id) ?? r?.config ?? { model: 'sonnet', effort: 'medium' };
+    const baseCfg = this.sessionStore.configOf(id) ?? r?.config ?? { model: 'sonnet', effort: 'medium' };
     const { permissionMode: _pm, ...base } = baseCfg;
     const config: SessionConfig = base;
     // 指定账号：在改动任何状态之前校验，失败时原会话不受影响
@@ -6691,7 +6703,7 @@ export class Manager {
       at: this.now(),
       handoffTo: newId,
     });
-    this.sessionStore?.setOrigin('plan', newId, {
+    this.sessionStore.setOrigin('plan', newId, {
       sessionId: id,
       ...(prompt.toolUseId ? { toolUseId: prompt.toolUseId } : {}),
     });
@@ -6710,12 +6722,12 @@ export class Manager {
     }
 
     if (native) {
-      this.sessionStore!.bind(newId, { engine: native.engine, accountId: opts.account ?? native.accountId });
+      this.sessionStore.bind(newId, { engine: native.engine, accountId: opts.account ?? native.accountId });
     } else if (this.accounts && opts.account !== undefined) {
-      this.sessionStore?.bind(newId, { engine: 'claude', accountId: opts.account });
+      this.sessionStore.bind(newId, { engine: 'claude', accountId: opts.account });
     } else {
       const srcAccountId = r?.accountId ?? this.accounts?.resolve?.(id)?.id ?? null;
-      if (this.accounts && srcAccountId) this.sessionStore?.bind(newId, { engine: 'claude', accountId: srcAccountId });
+      if (this.accounts && srcAccountId) this.sessionStore.bind(newId, { engine: 'claude', accountId: srcAccountId });
     }
     if (this.copyNotes(id, newId, cwd)) this.queueInitNote(newId, HANDOFF_NOTES_COPIED_NOTE);
     const text = planHandoffMessage({ plan, planFilePath: prompt.planFilePath, transcript });
@@ -6882,7 +6894,7 @@ export class Manager {
     this.dots?.setAttention?.(id, false);
     this.dots?.setWaiting?.(id, false);
     this.pins?.clear(id);
-    this.sessionStore?.remove(id);
+    this.sessionStore.remove(id);
     if (!this.profiles.unbind(id)) this.profiles.gc();
     this.waitingOf.delete(id);
     this.persistentOf.delete(id);
@@ -6925,15 +6937,12 @@ export class Manager {
   }
 
   private stopUnavailableEngine(id: string): boolean {
-    const engine = this.sessionStore?.binding(id).engine;
-    let reason: string | null = engine !== undefined && !isMainEngineId(engine) ? unavailableEngineReason(engine)
-      : this.missingClaudeBinding(id) ? ACCOUNT_UNAVAILABLE : null;
-    if (!reason && this.sessionStore?.isRebuilt() && !this.sessionStore.hasEngineBinding(id)) {
-      try {
-        this.sessionStore.resolveExistingBinding(id, { cwd: this.cwdOf.get(id) });
-      } catch (e) {
-        reason = e instanceof Error ? e.message : String(e);
-      }
+    let reason: string | null = null;
+    try {
+      this.sessionStore.resolveExistingBinding(id, { cwd: this.cwdOf.get(id) });
+      if (this.missingClaudeBinding(id)) reason = ACCOUNT_UNAVAILABLE;
+    } catch (e) {
+      reason = e instanceof Error ? e.message : String(e);
     }
     if (!reason) return false;
     this.stops?.set(id, {
@@ -7026,7 +7035,7 @@ export class Manager {
       this.fallbackResumeInterrupted(id, reason);
       return;
     }
-    const config = this.sessionStore?.configOf(id) ?? null;
+    const config = this.sessionStore.configOf(id) ?? null;
     if (!config) {
       this.fallbackResumeInterrupted(id, reason);
       return;
@@ -7124,7 +7133,7 @@ export class Manager {
           this.isQuotaCompactActive(id) || this.stops?.get(id)?.error) return;
       const curRunner = this.runners.get(id);
       if (curRunner && curRunner.status !== 'idle') return;
-      const config = this.sessionStore?.configOf(id) ?? { model: 'sonnet', effort: 'medium' };
+      const config = this.sessionStore.configOf(id) ?? { model: 'sonnet', effort: 'medium' };
       const dual = this.dual;
       if (dual.queue.blocked(id)) {
         if (!(await this.settleDelivery(id))) return;
@@ -7187,12 +7196,12 @@ export class Manager {
       const { type, accountId } = row.account;
       if (accountId !== data.from && accountId !== data.target) continue;
       try {
-        if (type === 'claude') this.sessionStore!.bind(id, { engine: 'claude', accountId });
-        else if (type === 'codex' || type === 'pi' || isAcpEngine(type)) this.sessionStore!.bind(id, { ...this.knownBinding(id), engine: type, accountId });
+        if (type === 'claude') this.sessionStore.bind(id, { engine: 'claude', accountId });
+        else if (type === 'codex' || type === 'pi' || isAcpEngine(type)) this.sessionStore.bind(id, { ...this.knownBinding(id), engine: type, accountId });
         else continue;
-        const config = this.sessionStore?.configOf(id);
+        const config = this.sessionStore.configOf(id);
         if (config && accountId === data.target && data.model) {
-          this.sessionStore?.setConfig(id, { ...config, model: data.model, effort: data.effort ?? config.effort });
+          this.sessionStore.setConfig(id, { ...config, model: data.model, effort: data.effort ?? config.effort });
         }
         this.finishSwitchIntent(id, accountId);
       } catch { this.dots.markUnread(id); }
@@ -7216,7 +7225,7 @@ export class Manager {
     // Claude 绑定由 StateStore 异步写入。等待期间可能已有下一次切换。
     const intent = store.intents('switch', id)[0];
     if (!intent) return;
-    void Promise.resolve(this.sessionStore?.idle() ?? this.store?.idle()).then(() => {
+    void Promise.resolve(this.sessionStore.idle() ?? this.store?.idle()).then(() => {
       if (this.shuttingDown || store.get(id)?.account.accountId !== account) return;
       if (store.intents('switch', id)[0]?.step === intent.step) store.finishIntent(id, 'switch');
     }).catch(() => this.dots.markUnread(id));
@@ -7251,7 +7260,7 @@ export class Manager {
       const cwd = this.cwdOf.get(id) ?? dual.queue.store.get(id)?.cwd;
       if (!cwd || this.shuttingDown || this.isHolding(id) || this.isDraining(id)) return false;
       if (!action) { this.stopUndelivered(id); return false; }
-      const runner = this.recoveryRunner(id, cwd, this.sessionStore?.configOf(id) ?? { model: 'sonnet', effort: 'medium' });
+      const runner = this.recoveryRunner(id, cwd, this.sessionStore.configOf(id) ?? { model: 'sonnet', effort: 'medium' });
       if (!this.canRecover(id, runner)) return false;
       if (!await runner.settleUnknown(messageId, action)) { this.stopUndelivered(id); return false; }
     }
@@ -7334,7 +7343,7 @@ export class Manager {
         this.dots.markUnread(id);
         continue;
       }
-      const config = this.sessionStore?.configOf(id) ?? null;
+      const config = this.sessionStore.configOf(id) ?? null;
       if (!dirExists(cwd) || !config) {
         this.fallbackRestartInterrupted(id);
         continue;
@@ -7402,7 +7411,7 @@ export class Manager {
       const eligible = () => {
         if (this.store?.state.deleted[id] || this.stops?.get(id) || this.dots.getInflight(id) ||
             this.hasLiveRunner(id) || this.hasPendingPrompt(id) || this.activeHandoffs.has(id) ||
-            this.activeAccountSwitches.has(id) || this.isQuotaCompactActive(id) || !this.sessionStore?.configOf(id)) return false;
+            this.activeAccountSwitches.has(id) || this.isQuotaCompactActive(id) || !this.sessionStore.configOf(id)) return false;
         const messages = this.queueStore!.read(id);
         return messages.length > 0 && messages.every(m => m.state === 'held' && m.heldReason === 'restart') &&
           !dual.queue.outstanding(id);
@@ -7426,7 +7435,7 @@ export class Manager {
     let cleaned = false;
     for (const id of candidates) {
       if (st.deleted[id] || this.hasLiveRunner(id) || this.drafts.has(id) || this.pendingResume.has(id) || this.isQuotaCompactActive(id)) continue;
-      if (this.sessionStore && !this.sessionStore.knownEngineId(id)) continue;
+      if (!this.sessionStore.knownEngineId(id)) continue;
       if (this.protectedGhost(id)) continue;
       const cwd = st.autoPinned[id]?.cwd ?? st.stops[id]?.cwd;
       if (cwd && !dirExists(cwd)) continue;
@@ -7693,7 +7702,7 @@ export class Manager {
       const latest = this.stops.get(id);
       if (!latest || latest.state !== expected.state) return { ok: false, error: '停止记录已变更' };
       if (!this.isSessionIdleForRetry(id)) return { ok: false, error: '会话正在执行中，无法重试' };
-      const config = this.sessionStore?.configOf(id) ?? { model: 'sonnet', effort: 'medium' };
+      const config = this.sessionStore.configOf(id) ?? { model: 'sonnet', effort: 'medium' };
       const retrying: StopInfo = {
         kind: latest.kind,
         reason: latest.reason,
@@ -7914,7 +7923,7 @@ export class Manager {
     if (!runner) {
       void this.deliverRecoveredQueue(id).then(() => this.restoreStaged(id));
     } else if (active.deferred) {
-      const config = this.sessionStore?.configOf(id) ?? this.runners.get(id)?.config ?? this.sessionDefaults() ?? { model: 'sonnet', effort: 'medium' };
+      const config = this.sessionStore.configOf(id) ?? this.runners.get(id)?.config ?? this.sessionDefaults() ?? { model: 'sonnet', effort: 'medium' };
       this.flushPersistedQueueBeforeSend(id, active.cwd, config, false, active.heldIds);
     }
     if (runner) this.restoreStaged(id);
@@ -8143,7 +8152,7 @@ export class Manager {
     const existing = this.activeHandoffs.get(id);
     if (existing) return existing.info.state === 'wrapping'
       ? { ok: true, wrapping: existing.info.remaining ?? 0 } : { ok: true };
-    const engine = this.engineIdOf(id);
+    const engine = this.engineIdOf(id, cwd);
     const conflict = this.dualHandoffConflict(id);
     if (conflict) return { ok: false, code: 409, error: conflict };
     if (req.organize.engine !== undefined && req.organize.engine !== engine) {
@@ -8249,7 +8258,7 @@ export class Manager {
     }
     this.cwdOf.set(id, cwd);
     active.pending = { ...req.target };
-    const config = this.sessionStore?.configOf(id) ?? this.runners.get(id)?.config ?? this.sessionDefaults() ?? { model: org.model, effort: org.effort ?? 'medium' };
+    const config = this.sessionStore.configOf(id) ?? this.runners.get(id)?.config ?? this.sessionDefaults() ?? { model: org.model, effort: org.effort ?? 'medium' };
     const digest = active.jobs.handoffDigest();
     active.notifications = digest?.notifications;
     // 目标 id 和 cwd 要到 session_send 才确定，不能提前复制，否则会漏掉整理轮的补记。
@@ -8271,7 +8280,7 @@ export class Manager {
    * 整理用 = 原账号 + 会话当前模型，新会话用 = 原账号 + 该账号默认模型
    */
   private resetHandoffRequest(id: string, fromAccount: string): HandoffPref {
-    const cur = this.sessionStore?.configOf(id) ?? this.runners.get(id)?.config ?? this.sessionDefaults() ?? { model: 'sonnet', effort: 'medium' };
+    const cur = this.sessionStore.configOf(id) ?? this.runners.get(id)?.config ?? this.sessionDefaults() ?? { model: 'sonnet', effort: 'medium' };
     let organize: HandoffChoice = { account: fromAccount, model: cur.model, effort: cur.effort };
     const def = this.defaultConfigForAccount(id, fromAccount);
     let target: HandoffChoice = { account: fromAccount, model: def.model, effort: def.effort };
@@ -8414,7 +8423,7 @@ export class Manager {
       return { ok: false, error: '只有等待额度重置的会话可以压缩后继续执行' };
     }
     const invalid = this.checkCompactTarget(id, target);
-    const config = this.sessionStore?.configOf(id) ?? this.runners.get(id)?.config;
+    const config = this.sessionStore.configOf(id) ?? this.runners.get(id)?.config;
     if (invalid || !config) {
       const error = invalid ?? '缺少原会话配置';
       this.stops.set(id, { ...stop, error, at: this.now() });
@@ -8450,7 +8459,7 @@ export class Manager {
       if (proxyPending()) await waitProxyReady();
       if (runtime.cancelled) throw new Error(runtime.cancelled);
       if (this.isDraining(id) || this.isHolding(id) || this.shuttingDown) throw new Error('服务正在关闭');
-      const selected = this.sessionStore?.configOf(id);
+      const selected = this.sessionStore.configOf(id);
       if (this.sessionAccount(id)?.id !== target.account || selected?.model !== target.model) throw new Error('压缩账号或模型不可用');
       snapshot.phase = 'compacting';
       this.stops.set(id, { ...original, state: 'compacting', quotaCompact: snapshot });
@@ -8484,7 +8493,7 @@ export class Manager {
       // 中断和进程错误可能先于 turnEnd 到达。即使反向换号的同步校验失败，也必须先停临时进程。
       await this.awaitRunnerExit(id);
       const current = this.dual.queue.store.get(id)?.account.accountId ??
-        (originalBinding.kind === 'engine' ? this.sessionStore?.binding(id).accountId : this.accounts?.boundAccount?.(id));
+        (originalBinding.kind === 'engine' ? this.sessionStore.binding(id).accountId : this.accounts?.boundAccount?.(id));
       if (current === target.account) {
         const result = await this.performAccountSwitch(id, originalAccount, {
           run: false, model: originalConfig.model, effort: originalConfig.effort,
@@ -8498,14 +8507,14 @@ export class Manager {
       try {
         if (originalBinding.kind === 'claude') {
           const bound = originalBinding.boundAccount;
-          if (!bound || this.accounts?.boundAccount?.(id) === target.account) this.sessionStore?.unbind(id, 'account');
-          if (bound) this.sessionStore?.bind(id, { engine: 'claude', accountId: bound });
+          if (!bound || this.accounts?.boundAccount?.(id) === target.account) this.sessionStore.unbind(id, 'account');
+          if (bound) this.sessionStore.bind(id, { engine: 'claude', accountId: bound });
         } else {
-          const nativeId = restored && this.sessionStore?.binding(id).nativeId;
-          this.sessionStore!.bind(id, { ...originalBinding.binding, ...(nativeId && { nativeId }) });
+          const nativeId = restored && this.sessionStore.binding(id).nativeId;
+          this.sessionStore.bind(id, { ...originalBinding.binding, ...(nativeId && { nativeId }) });
         }
       } finally {
-        this.sessionStore?.setConfig(id, originalConfig);
+        this.sessionStore.setConfig(id, originalConfig);
         this.broadcast({ t: 'session.config', sessionId: id, config: originalConfig, account: originalAccount });
         this.notifySidebar();
       }
@@ -8597,7 +8606,7 @@ export class Manager {
     accountId: string,
     opts: { base?: SessionConfig; dir?: string | null } = {},
   ): SessionConfig | null {
-    const base = opts.base ?? this.sessionStore?.configOf(id) ?? this.runners.get(id)?.config ?? null;
+    const base = opts.base ?? this.sessionStore.configOf(id) ?? this.runners.get(id)?.config ?? null;
     if (!base) return null;
     const engine = this.engineIdOf(id);
     if (engine !== 'claude') {
@@ -8619,7 +8628,7 @@ export class Manager {
       const effort = engine === 'pi' ? pickPiEffort(meta, preferredEffort) : this.acpEffort(engine, accountId, model, preferredEffort);
       if (model === base.model && effort === base.effort) return base;
       const next: SessionConfig = { ...base, model, effort };
-      this.sessionStore?.setConfig(id, next);
+      this.sessionStore.setConfig(id, next);
       this.broadcast({ t: 'session.config', sessionId: id, config: next, account: accountId });
       return next;
     }
@@ -8630,7 +8639,7 @@ export class Manager {
       defaults: this.accountModels?.defaults?.() ?? null,
     });
     if (next === base) return base;
-    this.sessionStore?.setConfig(id, next);
+    this.sessionStore.setConfig(id, next);
     this.broadcast({ t: 'session.config', sessionId: id, config: next, account: accountId });
     return next;
   }
@@ -8645,7 +8654,7 @@ export class Manager {
    * 写入 configs 并广播 session.config；配置没变不写不广播。没给 effort 沿用会话当前强度。
    */
   applyModelToSession(id: string, accountId: string, model: string, effort?: Effort): SessionConfig | null {
-    const base = this.sessionStore?.configOf(id) ?? this.runners.get(id)?.config ?? null;
+    const base = this.sessionStore.configOf(id) ?? this.runners.get(id)?.config ?? null;
     const engine = this.engineIdOf(id);
     const requested = effort ?? base?.effort ?? defaultMainEffort(engine);
     const nextEffort = engine === 'claude'
@@ -8655,7 +8664,7 @@ export class Manager {
         : isAcpEngine(engine) ? this.acpEffort(engine, accountId, model, requested) : requested;
     if (base && base.model === model && base.effort === nextEffort) return base;
     const next: SessionConfig = { ...(base ?? {}), model, effort: nextEffort };
-    this.sessionStore?.setConfig(id, next);
+    this.sessionStore.setConfig(id, next);
     this.broadcast({ t: 'session.config', sessionId: id, config: next, account: accountId });
     return next;
   }
@@ -8664,7 +8673,7 @@ export class Manager {
   private notePicked(id: string, config: SessionConfig): void {
     const entry = this.activeAccountSwitches.get(id);
     if (!entry) return;
-    const shown = this.sessionStore?.configOf(id);
+    const shown = this.sessionStore.configOf(id);
     const kept = entry.picked ?? entry.original ?? config;
     entry.picked = {
       ...config,
@@ -8691,7 +8700,7 @@ export class Manager {
     const acceptModel = result ? !!(modelField && !modelField.error) : !!info.model;
     const acceptEffort = result ? !!(effortField && !effortField.error) : true;
     if (!acceptModel && !acceptEffort) return;
-    const base = this.sessionStore?.configOf(id) ?? this.runners.get(id)?.config ?? null;
+    const base = this.sessionStore.configOf(id) ?? this.runners.get(id)?.config ?? null;
     const nextModel = acceptModel ? (modelField?.actual ?? info.model) : (base?.model ?? info.model);
     const nextEffort = acceptEffort ? ((result ? (effortField?.actual ?? 'default') : (info.effort ?? 'default')) as Effort) : (base?.effort ?? 'default');
     const next: SessionConfig = {
@@ -8700,7 +8709,7 @@ export class Manager {
       effort: nextEffort,
     };
     if (base && base.model === next.model && base.effort === next.effort) return;
-    this.sessionStore?.setConfig(id, next);
+    this.sessionStore.setConfig(id, next);
     this.broadcast({ t: 'session.config', sessionId: id, config: next, account: info.account.accountId });
   }
 
@@ -8825,11 +8834,11 @@ export class Manager {
     const from = quota ? (quota.phase === 'switching-out' ? quota.originalAccount : quota.target.account)
       : this.runners.get(id)?.accountId ?? prevBound ?? this.sessionAccount(id)?.id;
     if (!from) return Promise.resolve({ ok: false, error: '原账号不可用', code: 410 });
-    const saved = this.sessionStore?.configOf(id);
+    const saved = this.sessionStore.configOf(id);
     const previous = native ? saved ?? this.runners.get(id)?.config ?? quota?.originalConfig : undefined;
     const bind = () => {
-      if (native) this.sessionStore!.bind(id, { ...this.knownBinding(id)!, accountId: target });
-      else this.sessionStore?.bind(id, { engine: 'claude', accountId: target });
+      if (native) this.sessionStore.bind(id, { ...this.knownBinding(id)!, accountId: target });
+      else this.sessionStore.bind(id, { engine: 'claude', accountId: target });
     };
     const applyConfig = (): void => {
       // 反向切换由 restoreQuotaCompact 完整写回，避免夹取强度、重复广播。
@@ -9102,10 +9111,10 @@ export class Manager {
           try {
             if (native) {
               await this.awaitRunnerExit(id);
-              this.sessionStore!.bind(id, { ...this.knownBinding(id)!, accountId: from });
+              this.sessionStore.bind(id, { ...this.knownBinding(id)!, accountId: from });
               bindWritten = false;
-            } else if (prevBound) this.sessionStore?.bind(id, { engine: 'claude', accountId: prevBound });
-            else this.sessionStore?.unbind(id, 'account');
+            } else if (prevBound) this.sessionStore.bind(id, { engine: 'claude', accountId: prevBound });
+            else this.sessionStore.unbind(id, 'account');
             const { original, picked } = entry;
             let kept = picked ?? original;
             if (original && picked && (picked.model !== original.model || picked.effort !== original.effort)) {
@@ -9116,9 +9125,9 @@ export class Manager {
                 this.emit(id, { t: 'error', message: valid.error });
               }
             }
-            const current = this.sessionStore?.configOf(id);
+            const current = this.sessionStore.configOf(id);
             if (kept && (current?.model !== kept.model || current.effort !== kept.effort)) {
-              this.sessionStore?.setConfig(id, kept);
+              this.sessionStore.setConfig(id, kept);
               // 目标账号上的新值可能已经推给界面
               this.broadcast({ t: 'session.config', sessionId: id, config: kept, account: from });
             }
@@ -9139,7 +9148,7 @@ export class Manager {
           this.emitAccountSwitch({ sessionId: id, state: 'failed', from, to: target, error: '迁移失败，改用交接' });
           this.activeAccountSwitches.delete(id);
           this.activeHandoffs.get(id)?.wake?.();
-          const { model, effort } = this.sessionStore?.configOf(id) ?? previous;
+          const { model, effort } = this.sessionStore.configOf(id) ?? previous;
           const organize = { account: from, model, effort };
           try {
             const result = await this.handoffSession(id, { organize, target: { account: target, model: opts.model ?? previous.model, effort: opts.effort ?? previous.effort } }, { record: false });
@@ -9392,7 +9401,7 @@ export class Manager {
         } catch { /* ignore */ }
       }
       if (!cwd || !dirExists(cwd)) return false;
-      const config = this.sessionStore?.configOf(sessionId) ?? { model: 'sonnet', effort: 'medium' };
+      const config = this.sessionStore.configOf(sessionId) ?? { model: 'sonnet', effort: 'medium' };
       this.sendInternal(sessionId, cwd, text, config, { source: 'system' });
       return true;
     } catch (e) {
@@ -9425,7 +9434,7 @@ export class Manager {
   runnerAccount(sessionId: string): string | null {
     const running = this.runners.get(sessionId)?.accountId;
     if (running) return running;
-    return this.sessionStore?.hasEngineBinding(sessionId)
+    return this.sessionStore.hasEngineBinding(sessionId)
       ? (this.sessionStore.binding(sessionId).accountId ?? null)
       : null;
   }

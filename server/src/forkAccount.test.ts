@@ -3,7 +3,7 @@
 import { describe, expect, it, vi } from 'vitest';
 import { Manager, type SessionAccounts } from './claude/manager.js';
 import { HttpError } from './workspaces.js';
-import { testDual } from './engine/testing/testDual.js';
+import { testDual, testSessionStore } from './engine/testing/testDual.js';
 
 function make(boundSrc: string | null, active: string | null = 'active') {
   const bound: Record<string, string> = boundSrc === null ? {} : { src: boundSrc };
@@ -20,7 +20,7 @@ function make(boundSrc: string | null, active: string | null = 'active') {
     prepare: vi.fn(),
   };
   const sessions = { fork: vi.fn(async () => ({ sessionId: 'branch' })) };
-  const m = new Manager({ dual: testDual(), sessions, accounts, deferRecover: true } as never);
+  const m = new Manager({ sessionStore: testSessionStore(), dual: testDual(), sessions, accounts, deferRecover: true } as never);
   return { m, accounts, sessions, bound };
 }
 

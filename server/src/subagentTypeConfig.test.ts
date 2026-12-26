@@ -22,7 +22,7 @@ import { DotState } from './state.js';
 import type { Json } from './transcript.js';
 import { parseSubagents, sanitizeSubagents, StateStore, Workspaces } from './workspaces.js';
 import { TestStores } from '../test-setup/state-stores.js';
-import { testDual } from './engine/testing/testDual.js';
+import { testDual, testSessionStore } from './engine/testing/testDual.js';
 
 const stores = new TestStores();
 
@@ -170,7 +170,7 @@ describe('GET / POST /api/subagents?cwd= 与代理类型列表', () => {
       models: async () => ({ models: [], current: null, at: 0 }),
       run: async () => ({ sessionId: 's', response: '', toolCalls: 0, stopReason: 'end_turn' }),
     });
-    const manager = new Manager({
+    const manager = new Manager({ sessionStore: testSessionStore(),
       dual: testDual(),
       dots,
       sessions,
@@ -515,7 +515,7 @@ describe('委派后端优先级、续接、只读限制、自定义 tools 映射
     const store = stores.track(new StateStore(path.join(dir, 'state.json')));
     const sessions = new Sessions(new DotState(store));
     onTestFinished(() => sessions.titles.close());
-    const manager = new Manager({
+    const manager = new Manager({ sessionStore: testSessionStore(),
       dual: testDual(),
       dots: new DotState(store),
       sessions,
@@ -544,7 +544,7 @@ describe('多窗口同步（subagents.changed 广播）', () => {
     const dots = new DotState(store);
     const sessions = new Sessions(dots);
     onTestFinished(() => sessions.titles.close());
-    const manager = new Manager({
+    const manager = new Manager({ sessionStore: testSessionStore(),
       dual: testDual(),
       dots,
       sessions,
@@ -684,7 +684,7 @@ describe('routeStatus 原因', () => {
       run: async () => ({ sessionId: 's', response: '', toolCalls: 0, stopReason: 'end_turn' }),
     } satisfies DelegateBackend;
 
-    const manager = new Manager({
+    const manager = new Manager({ sessionStore: testSessionStore(),
       dual: testDual(),
       dots,
       sessions,
