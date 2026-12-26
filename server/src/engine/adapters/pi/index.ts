@@ -24,7 +24,7 @@ export function createPiAdapter(o: AdapterOptions & {
   /** 运行期认证成功或失败时回写账号服务 */
   noteAuth?(accountId: string, payload: { ok: true } | { ok: false; message: string }): Promise<void> | void;
 }) {
-  const pi = adapter('pi', 'Pi', ['compact', 'images', 'steer', 'rewind', 'fork', 'ask', 'plan', 'effort', 'login'],
+  const pi = adapter('pi',
     { ...o, quota: undefined }, (a, sandbox) => {
       const site = homeSite(a, sandbox, '.pi/agent');
       site.env = { PI_CODING_AGENT_DIR: site.home, PI_SKIP_VERSION_CHECK: '1', PI_TELEMETRY: '0',

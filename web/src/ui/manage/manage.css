@@ -1,0 +1,196 @@
+/* 统一配置页：外框和账号行沿用 AccountManager.css，这里只放新增的部分。 */
+.cz-mg.cz-am { outline: none; }
+.cz-mg > .cz-acct-mgr__head { justify-content: flex-start; gap: var(--sp-3); flex-wrap: wrap; }
+.cz-mg > .cz-acct-mgr__head > .cz-acct-mgr__x { margin-left: auto; flex: none; }
+.cz-mg-tabs { flex: none; }
+
+/* 账号行包装与线路标签条 */
+.cz-mg-row-wrap { display: flex; flex-direction: column; min-width: 0; max-width: 100%; }
+/* ManageClient 暂未接额度面板眼睛开关回调，不渲染空按钮（第二段接线后放开） */
+.cz-mg .cz-am-eye { display: none; }
+/* 380px 窄屏与长连续错误文字保护：不改禁动文件 AccountManagerRow，在本块外层约束换行与边界 */
+.cz-mg .cz-am-row { min-width: 0; max-width: 100%; overflow: hidden; }
+.cz-mg .cz-am-row__head { min-width: 0; gap: var(--sp-2); }
+.cz-mg .cz-am-row__top { flex-wrap: wrap; row-gap: 2px; }
+.cz-mg .cz-am-problem {
+  min-width: 0; max-width: 100%; flex-wrap: wrap; align-items: flex-start; gap: 4px 8px;
+}
+.cz-mg .cz-am-problem > span {
+  flex: 1 1 120px; min-width: 0; max-width: 100%;
+  display: flex; align-items: flex-start; gap: 5px;
+  overflow-wrap: anywhere; word-break: break-word; line-height: 1.35;
+}
+.cz-mg .cz-am-problem i { flex: none; margin-top: 5px; }
+.cz-mg .cz-am-problem > .cz-am-fix { flex: none; }
+.cz-mg .cz-am-actions { flex: none; }
+.cz-mg-row-bar {
+  display: flex; align-items: center; flex-wrap: wrap; gap: var(--sp-2);
+  padding: 0 10px 6px;
+}
+.cz-mg-reason { color: var(--text-3); font-size: var(--fs-2xs); }
+.cz-mg-notice {
+  margin: 0 10px var(--sp-2); padding: var(--sp-1) var(--sp-2);
+  border-radius: var(--r-sm); background: color-mix(in srgb, var(--accent) 10%, transparent);
+  color: var(--text); font-size: var(--fs-xs);
+  overflow-wrap: anywhere;
+}
+.cz-mg-notice--row {
+  display: flex; align-items: center; justify-content: space-between; gap: var(--sp-2); flex-wrap: wrap;
+}
+.cz-mg-notice--row > span { flex: 1 1 140px; min-width: 0; }
+.cz-mg-notice--row > button { flex: none; }
+.cz-mg-notice.is-bad {
+  background: color-mix(in srgb, var(--danger) 14%, transparent);
+  color: var(--danger);
+}
+.cz-mg-state {
+  display: flex; flex-direction: column; align-items: center; justify-content: center;
+  gap: var(--sp-2); padding: var(--sp-6) var(--sp-4); text-align: center;
+  color: var(--text-2); font-size: var(--fs-sm);
+}
+.cz-mg-state.is-bad { color: var(--danger); }
+
+/* 账号行：网络标签（可点，展开线路图） */
+.cz-mg-net {
+  flex: 0 1 auto; min-width: 0; display: inline-flex; align-items: center; gap: 2px;
+  height: var(--ctl-xs); margin-left: calc(var(--sp-1) * -1); padding: 0 var(--sp-1);
+  border: 0; border-radius: var(--r-xs); background: transparent;
+  color: var(--text-3); font: inherit; font-size: var(--fs-2xs); cursor: pointer;
+}
+.cz-mg-net > span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.cz-mg-net > svg { flex: none; transition: transform var(--dur-fast) var(--ease); }
+.cz-mg-net:hover, .cz-mg-net[aria-expanded="true"] { background: var(--bg-hover); color: var(--text); }
+.cz-mg-net[aria-expanded="true"] > svg { transform: rotate(180deg); }
+.cz-mg-net.is-bad { color: var(--danger); }
+.cz-mg-net:focus-visible { outline: 2px solid var(--focus-ring); outline-offset: 1px; }
+
+.cz-mg-route { padding: 0 10px 10px; animation: cz-am-in .18s var(--ease) both; }
+.cz-mg-route__foot { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: var(--sp-2); margin-top: var(--sp-2); color: var(--text-3); font-size: var(--fs-2xs); }
+
+/* 线路图：三列节点 + 两段连线，高度由账号数决定 */
+.cz-mg-map { display: grid; grid-template-columns: minmax(0, 1.3fr) minmax(16px, .5fr) minmax(0, .7fr) minmax(16px, .5fr) minmax(0, 1.2fr); height: var(--h); font-size: var(--fs-xs); }
+.cz-mg-map__col { position: relative; margin: 0; padding: 0; list-style: none; }
+.cz-mg-map__item {
+  position: absolute; top: var(--y); inset-inline: 0; transform: translateY(-50%);
+  display: flex; align-items: center; gap: 6px; height: var(--ctl-md); padding: 0 var(--sp-2);
+  border-radius: var(--r-sm); background: color-mix(in srgb, var(--text) 6%, transparent); color: var(--text);
+}
+.cz-mg-map__item > span:last-child { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.cz-mg-map__item > :is(svg, img) { flex: none; }
+.cz-mg-map__item.is-dim { background: color-mix(in srgb, var(--text) 3%, transparent); color: var(--text-3); }
+.cz-mg-map__item.is-bad { color: var(--danger); }
+.cz-mg-map__links { width: 100%; height: 100%; overflow: visible; }
+.cz-mg-map__links path { fill: none; stroke: var(--border-strong); stroke-width: 1; }
+.cz-mg-map__links path.is-on { stroke: var(--text-2); stroke-width: 1.5; }
+.cz-mg-map__links path.is-bad { stroke: var(--danger); stroke-dasharray: 4 3; }
+
+/* 未完成的登录 */
+.cz-mg-pending { flex: none; display: flex; align-items: center; flex-wrap: wrap; gap: var(--sp-2); margin: 0 6px var(--sp-2) 10px; padding-bottom: var(--sp-2); border-bottom: 1px solid var(--border); }
+.cz-mg-pending__text { flex: 1; min-width: 140px; display: flex; flex-direction: column; gap: 2px; font-size: var(--fs-2xs); color: var(--text-3); }
+.cz-mg-pending__text > * { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.cz-mg-pending__text > b { font-size: var(--fs-sm); font-weight: 500; color: var(--text); }
+.cz-mg-pending > button { flex: none; }
+
+/* 选线路的菜单 */
+.cz-mg-menu.ui-menu { max-width: calc(100vw - var(--sp-4)); max-height: var(--radix-dropdown-menu-content-available-height); overflow-y: auto; }
+.cz-mg-menu__ico { flex: none; width: 21px; display: grid; place-items: center; color: var(--text-2); }
+.cz-mg-menu__hint { flex: none; margin-left: auto; padding-left: var(--sp-4); color: var(--text-3); font-size: var(--fs-2xs); }
+.cz-mg-menu__group { display: flex; align-items: center; gap: var(--sp-2); min-height: var(--ui-menu-itemHeight, var(--ctl-md)); padding: 0 var(--sp-3); font-size: var(--ui-menu-fs, var(--fs-xs)); }
+.cz-mg-menu__group.is-disabled { opacity: .65; }
+.cz-mg-menu.ui-menu .cz-mg-menu__sub { position: relative; width: auto; margin-left: calc(var(--sp-3) + 21px); padding-left: var(--sp-2); }
+.cz-mg-menu .cz-mg-menu__sub::before { content: ""; position: absolute; left: -10px; top: -1px; bottom: -1px; border-left: 1px solid var(--border-strong); }
+.cz-mg-menu__warn { padding: var(--sp-1) var(--sp-2); color: var(--text-2); font-size: var(--fs-2xs); max-width: 280px; white-space: normal; line-height: 1.4; }
+.ui-menu .cz-mg-danger { color: var(--danger); }
+
+/* 代理节点 / 虚拟机：整页一栏 */
+.cz-mg-page { flex: 1; min-height: 0; display: flex; flex-direction: column; padding: 0 var(--sp-3) var(--sp-3) var(--sp-2); }
+.cz-mg-scroll { flex: 1; min-height: 0; overflow-y: auto; overscroll-behavior: contain; padding-bottom: var(--sp-2); }
+.cz-mg-back { flex: none; display: flex; align-items: center; justify-content: space-between; gap: var(--sp-2); margin: 0 0 var(--sp-1) 10px; padding: var(--sp-1) var(--sp-1) var(--sp-1) var(--sp-3); border-radius: var(--r-sm); background: color-mix(in srgb, var(--accent) 9%, transparent); font-weight: 500; }
+.cz-mg-note { margin: 0; padding: 0 10px var(--sp-2); color: var(--text-3); font-size: var(--fs-xs); }
+.cz-mg-note.is-bad { color: var(--danger); }
+.cz-mg-first { padding: 0 6px 0 10px; }
+.cz-mg-nodes { margin: 0; padding: 0; list-style: none; }
+.cz-mg-node { display: flex; align-items: center; gap: var(--sp-3); min-height: 44px; padding: var(--sp-1) 6px var(--sp-1) 10px; border-radius: var(--r-md); }
+.cz-mg-node:hover { background: color-mix(in srgb, var(--bg-hover) 55%, transparent); }
+.cz-mg-node__main { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 2px; }
+.cz-mg-node__main > span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.cz-mg-node__name { font-weight: 500; }
+.cz-mg-node__sub { color: var(--text-3); font-size: var(--fs-2xs); }
+.cz-mg-node > button { flex: none; }
+.cz-mg-users { margin: 0; padding: 0; list-style: none; display: flex; flex-direction: column; gap: var(--sp-1); }
+.cz-mg-users .ui-link { padding: 0; border: 0; background: none; font: inherit; cursor: pointer; }
+
+.cz-mg-vm { display: flex; flex-direction: column; gap: var(--sp-2); padding: 0 10px var(--sp-4); color: var(--text-2); font-size: var(--fs-sm); line-height: var(--lh); }
+.cz-mg-vm > p { margin: 0; }
+.cz-mg-vm > .is-bad { color: var(--danger); }
+.cz-mg-vm__state { display: inline-flex; align-items: center; gap: 6px; color: var(--text-2); font-size: var(--fs-xs); white-space: nowrap; }
+.cz-mg-vm > .cz-mg-vm__meta { color: var(--text-3); font-size: var(--fs-xs); }
+.cz-mg-sub { margin: 0; padding: 0 10px var(--sp-2); font-size: var(--fs-sm); font-weight: 600; }
+.cz-mg-scroll > .cz-mg-map { margin: 0 10px; }
+
+/* 登录窗口 */
+.cz-mg-login__route { margin: 0; color: var(--text-3); font-size: var(--fs-xs); }
+.cz-mg-login__view { height: min(260px, 38dvh); overflow: hidden; border: 1px solid var(--border-strong); border-radius: var(--r-md); background: var(--bg); }
+.cz-mg-form { display: flex; flex-direction: column; gap: var(--sp-3); }
+.cz-mg-steps { display: flex; flex-direction: column; gap: var(--sp-3); }
+.cz-mg-step { display: flex; flex-direction: column; gap: var(--sp-2); }
+.cz-mg-step__head { font-size: var(--fs-xs); font-weight: 500; color: var(--text-2); }
+.cz-mg-link__btns { display: flex; flex-wrap: wrap; gap: var(--sp-2); }
+.cz-mg-link__open,
+.cz-mg-link__open:hover,
+.cz-mg-link__open:focus-visible { text-decoration: none; }
+.cz-mg-link__url {
+  padding: var(--sp-1) var(--sp-2); border-radius: var(--r-sm);
+  background: color-mix(in srgb, var(--text) 5%, transparent);
+  color: var(--text-2); font-family: var(--font-mono); font-size: var(--fs-2xs);
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.cz-mg-methods { display: flex; flex-wrap: wrap; gap: var(--sp-2); }
+.cz-mg-method {
+  min-height: var(--ctl-sm); padding: 0 var(--sp-3); border: 1px solid var(--border-strong);
+  border-radius: var(--r-sm); background: var(--bg); color: var(--text-2);
+  font: inherit; font-size: var(--fs-xs); cursor: pointer;
+}
+.cz-mg-method:hover { background: var(--bg-hover); color: var(--text); }
+.cz-mg-method.is-on { border-color: var(--accent); background: color-mix(in srgb, var(--accent) 12%, transparent); color: var(--text); font-weight: 500; }
+.cz-mg-method:focus-visible { outline: 2px solid var(--focus-ring); outline-offset: 1px; }
+
+.cz-mg-progress { display: flex; align-items: center; gap: var(--sp-3); color: var(--text-3); font-size: var(--fs-xs); font-variant-numeric: tabular-nums; }
+.cz-mg-progress > .ui-progress { flex: 1; min-width: 0; }
+.cz-mg-dup { display: flex; flex-direction: column; gap: var(--sp-2); }
+.cz-mg-dup__hint {
+  margin: 0; padding: var(--sp-2) var(--sp-3); border-radius: var(--r-sm);
+  background: color-mix(in srgb, var(--text) 5%, transparent);
+  color: var(--text); font-size: var(--fs-xs); font-weight: 500;
+}
+.cz-mg-done { display: flex; flex-direction: column; align-items: center; gap: var(--sp-1); padding: var(--sp-4) 0; text-align: center; color: var(--text-3); font-size: var(--fs-xs); }
+.cz-mg-done > svg { color: var(--ok); }
+.cz-mg-done > b { max-width: 100%; color: var(--text); font-size: var(--fs-md); font-weight: 600; overflow-wrap: anywhere; }
+.cz-mg-warning {
+  margin-top: var(--sp-2); display: inline-flex; align-items: flex-start; gap: var(--sp-2);
+  padding: var(--sp-2) var(--sp-3); border-radius: var(--r-sm);
+  background: color-mix(in srgb, var(--warn, #d97706) 14%, transparent);
+  color: var(--text); font-size: var(--fs-xs); text-align: left;
+}
+.cz-mg-warning > svg { flex: none; margin-top: 2px; color: var(--warn, #d97706); }
+
+@container cz-am (max-width: 719px) {
+  .cz-mg-net { min-height: var(--ctl-sm); }
+  .cz-mg-map { grid-template-columns: minmax(0, 1.2fr) 14px minmax(0, .9fr) 14px minmax(0, 1.1fr); }
+  .cz-mg-map__item { padding: 0 6px; gap: var(--sp-1); }
+  .cz-mg-node { flex-wrap: wrap; gap: var(--sp-1) var(--sp-2); }
+  .cz-mg-node__main { flex-basis: 40%; }
+}
+
+@media (max-width: 440px) {
+  .cz-mg > .cz-acct-mgr__head { gap: var(--sp-2); }
+  .cz-mg-map { font-size: var(--fs-2xs); }
+  .cz-mg-login__view { height: min(200px, 32dvh); }
+}
+
+:root[data-motion="reduce"] .cz-mg-route { animation: none; }
+:root[data-motion="reduce"] .cz-mg-net > svg { transition: none; }
+@media (prefers-reduced-motion: reduce) {
+  .cz-mg-route { animation: none; }
+  .cz-mg-net > svg { transition: none; }
+}

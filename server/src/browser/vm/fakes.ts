@@ -218,6 +218,10 @@ export class FakeVmHost implements VmHost {
     return Promise.resolve();
   }
 
+  drain(): Promise<void> {
+    return Promise.resolve();
+  }
+
   onState(cb: (s: VmStatus) => void): () => void {
     this.listeners.add(cb);
     return () => this.listeners.delete(cb);

@@ -1,8 +1,12 @@
 // 委派子代理各后端的禁用名单覆盖：最终名单 = 代码默认 ∪ extraDenied − allowed（state.json delegateTuning）。
 // 默认值留在各后端代码里，这里只放覆盖层，探测 skill 发现新增 / 变化的工具时写这里，安装版不用改代码。
 
-export const TUNABLE_DELEGATE_BACKENDS = ['claude', 'codex', 'agy', 'codebuddy', 'dsh', 'kirocli'] as const;
-export type TunableDelegateBackend = (typeof TUNABLE_DELEGATE_BACKENDS)[number];
+import { MAIN_ENGINES, USAGE_ENGINE_IDS, type MainEngineId } from './protocol.ts';
+
+export type TunableDelegateBackend = { [K in MainEngineId]: (typeof MAIN_ENGINES)[K]['tunable'] extends true ? K : never }[MainEngineId];
+export const TUNABLE_DELEGATE_BACKENDS: readonly TunableDelegateBackend[] = USAGE_ENGINE_IDS.filter(
+  (id): id is TunableDelegateBackend => MAIN_ENGINES[id].tunable,
+);
 
 export interface DelegateTuning {
   /** 在默认禁用名单之外再禁用的（工具名 / codex 功能名 / dsh 插件 id） */

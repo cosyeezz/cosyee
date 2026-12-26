@@ -382,6 +382,7 @@ export function crashFixture(
     },
     exec: async () => ({ code: 0, stdout: '', stderr: '' }),
     spawn: () => { throw fault('UNSUPPORTED', '假虚拟机不支持直接 spawn'); },
+    async drain() { await pendingEnsure?.catch(() => {}); },
     async stop() {
       await pendingEnsure?.catch(() => {});
       const disposes = [...activeDisposes];

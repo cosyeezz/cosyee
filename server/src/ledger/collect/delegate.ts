@@ -1,7 +1,7 @@
 // 委派任务用量采集（jobs.ts 的 onUsage 挂钩）：
-// 支持 claude / codex / agy / codebuddy / dsh 五个委派后端；Kiro 账号走 claude 后端、accountKind='kiro'。
+// Kiro 订阅和 Kiro CLI 共享账号，但按实际请求后端记账。
 // 所有函数内部 try/catch，绝不抛错、绝不阻塞。
-import type { CachePoint, LedgerAccountKind, LedgerBackend } from '@cosyee/shared';
+import { isMainEngineId, type CachePoint, type LedgerAccountKind, type LedgerBackend } from '@cosyee/shared';
 import { cachePointToRequest, emitLedgerRequest } from './common.js';
 
 export interface DelegateUsageMeta {
@@ -34,7 +34,7 @@ export function resolveDelegateRequestId(
 }
 
 export function isLedgerBackend(id: string): id is LedgerBackend {
-  return id === 'claude' || id === 'codex' || id === 'agy' || id === 'codebuddy' || id === 'dsh' || id === 'pi' || id === 'kirocli';
+  return isMainEngineId(id);
 }
 
 /** 将委派后端上报的单个 CachePoint 写入账本 */

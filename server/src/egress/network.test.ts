@@ -705,3 +705,67 @@ describe('网关停止', () => {
     }
   });
 });
+
+describe('主动停止复位与故障复位', () => {
+  it('reset(idle) 回到待用、作废旧 netns/网关/浏览器租约，下次 ensure 重建并重新核验', async () => {
+    const fake = fakeDriver();
+    const cfg = config([{ id: 'ns1', nodeId: 'n1' }, { id: 'ns2', nodeId: null }]);
+    const network = new NamespaceNetworks(fake.driver, () => cfg);
+    const changes: Array<[string, string]> = [];
+    network.onState((id, state) => changes.push([id, state]));
+
+    const first = await network.ensure('ns1');
+    expect(network.state('ns1')).toBe('ok');
+    const browserNetns = '/run/netns/browser-b1';
+    const oldLease = await network.attachBrowser({
+      key: 'b1', namespaceId: 'ns1', netns: browserNetns, parentNetns: first.netns, allowDirect: false,
+    });
+    expect(oldLease.verified).toBe(true);
+
+    // 主动停止：回到 idle（无节点的 ns2 仍为 blocked），旧 netns 与旧浏览器租约立即作废
+    network.reset('idle');
+    expect(network.state('ns1')).toBe('idle');
+    expect(network.state('ns2')).toBe('blocked');
+    expect(changes.at(-1)).toEqual(['ns1', 'idle']);
+
+    // idle 状态下不能复用旧 parentNetns 挂载浏览器
+    await expect(network.attachBrowser({
+      key: 'b1', namespaceId: 'ns1', netns: browserNetns, parentNetns: first.netns, allowDirect: false,
+    })).rejects.toMatchObject({ code: 'EGRESS_BLOCKED' });
+
+    // 再次 ensure 必须新建 netns 和网关并重新核验
+    const second = await network.ensure('ns1');
+    expect(second.netns).not.toBe(first.netns);
+    expect(network.state('ns1')).toBe('ok');
+    // 旧 parentNetns 仍不可用于浏览器挂载
+    await expect(network.attachBrowser({
+      key: 'b1', namespaceId: 'ns1', netns: browserNetns, parentNetns: first.netns, allowDirect: false,
+    })).rejects.toMatchObject({ code: 'EGRESS_BLOCKED' });
+    // 新 parentNetns 可重新挂载，旧 lease.close() 不影响新租约
+    const newLease = await network.attachBrowser({
+      key: 'b1', namespaceId: 'ns1', netns: browserNetns, parentNetns: second.netns, allowDirect: false,
+    });
+    await oldLease.close();
+    expect(fake.gateways.at(-1)!.stopped).toBe(false);
+    await newLease.close();
+
+    // 主动停止后再启动若核验失败，仍阻断并标为 fault
+    network.reset('idle');
+    expect(network.state('ns1')).toBe('idle');
+    fake.setVerify(async () => { throw new Error('verify failed'); });
+    await expect(network.ensure('ns1')).rejects.toMatchObject({ code: 'EGRESS_BLOCKED' });
+    expect(network.state('ns1')).toBe('fault');
+
+    await network.close();
+  });
+
+  it('reset() 默认按故障处理，标为 fault', async () => {
+    const fake = fakeDriver();
+    const cfg = config([{ id: 'ns1', nodeId: 'n1' }]);
+    const network = new NamespaceNetworks(fake.driver, () => cfg);
+    await network.ensure('ns1');
+    network.reset();
+    expect(network.state('ns1')).toBe('fault');
+    await network.close();
+  });
+});

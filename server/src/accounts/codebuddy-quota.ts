@@ -5,7 +5,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import type { CodeBuddyQuotaObserved } from '@cosyee/shared';
-import { parseCodeBuddyQuota } from '../delegate/usage/codebuddyUsage.js';
+import { parseCodeBuddyQuota } from '../engine/adapters/codebuddy/requestUsage.js';
 
 /** 只看最近这么久修改过的 transcript */
 export const TRANSCRIPT_MAX_AGE_MS = 3 * 24 * 3600_000;

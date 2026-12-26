@@ -23,7 +23,7 @@ export function createKiroCliAdapter(o: AdapterOptions & { instances: KiroAccess
   const get = (ref: AccountRef) => o.instances.forAccount(ref);
   // 虚拟机里登录的账号没有 kiro.rs 凭据，不能去查本机服务
   const cliAuth = async (ref: AccountRef) => !!(await o.accounts()).find(a => a.id === ref.accountId)?.vm;
-  return adapter('kirocli', 'Kiro CLI', ['compact', 'ask', 'plan', 'login', 'background'],
+  return adapter('kirocli',
     {
       ...o,
       quota: async ref => await cliAuth(ref) ? null : (await get(ref)).quota(),

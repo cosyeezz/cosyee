@@ -76,7 +76,7 @@ function blockedVm(reason: string): VmHost {
   const reject = () => { throw fault('ENGINE_UNAVAILABLE', reason); };
   return {
     status: async () => ({ kind: 'none', state: 'unsupported', reason }),
-    ensure: async () => reject(), exec: async () => reject(), spawn: reject, stop: async () => {},
+    ensure: async () => reject(), exec: async () => reject(), spawn: reject, stop: async () => {}, drain: async () => {},
     paths: { toGuest: reject, toHost: reject }, onState: () => () => {},
   };
 }

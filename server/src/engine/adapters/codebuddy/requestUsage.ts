@@ -26,7 +26,6 @@
 //   credits 不折美元（costUsd 恒 0），展示层按 CODEBUDDY_CNY_PER_CREDIT 折人民币。
 // - id 规则：`codebuddy:${sessionId}:${messageId}`。
 import type { CachePoint } from '@cosyee/shared';
-import type { UsageAdapter } from './index.js';
 
 type Obj = Record<string, unknown>;
 const isObj = (v: unknown): v is Obj => typeof v === 'object' && v !== null && !Array.isArray(v);
@@ -64,7 +63,7 @@ export type CodeBuddyUsageInput =
   | { sessionUpdate: 'usage_update'; used?: number; size?: number; cost?: { amount?: number; currency?: string }; _meta?: unknown }
   | { sessionUpdate: 'tool_call'; toolCallId?: string };
 
-export class CodeBuddyUsageAdapter implements UsageAdapter {
+export class CodeBuddyUsageAdapter {
   private readonly sessionId: string;
   private readonly model: string | null;
   private readonly onQuota?: (q: CodeBuddyQuota) => void;

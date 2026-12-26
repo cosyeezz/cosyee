@@ -13,6 +13,7 @@
 //      estimate.reliable = false，但仍给出 usdPer100 供参考（前端标灰）。
 import {
   costTotal,
+  isMainEngineId,
   requestCost,
   type LedgerAccountKind,
   type LedgerBackend,
@@ -71,7 +72,7 @@ export function parseWindowId(id: string): {
   const parts = id.split('|');
   if (parts.length !== 5) return null;
   const [backend, account, kind, rawGroup, rawEnd] = parts;
-  if (backend !== 'claude' && backend !== 'codex' && backend !== 'agy' && backend !== 'codebuddy' && backend !== 'dsh' && backend !== 'pi' && backend !== 'kirocli') return null;
+  if (!isMainEngineId(backend)) return null;
   if (!account) return null;
   if (kind !== 'session' && kind !== 'weekly' && kind !== 'scoped' && kind !== 'monthly') return null;
   if (!rawEnd || !/^\d+$/.test(rawEnd)) return null;

@@ -3,6 +3,7 @@ import { mkdir, readdir, readFile, rename, rm, stat, writeFile } from 'node:fs/p
 import path from 'node:path';
 import { DIRECT_NAMESPACE_ID, topologyMemberKey, type TopologyBinding, type TopologyMember, type TopologyNamespace } from '@cosyee/shared';
 import { fault } from '../engine/contract.js';
+import type { VmPolicy } from '../vm/lifecycle.js';
 import { acquireLock, LockUnavailable } from './lock.js';
 import { label, maxNodes, proxySpec, subscriptionUrl, validId, type NodeEntry, type Subscription } from './nodes.js';
 
@@ -78,6 +79,44 @@ export function validate(c: Configuration) {
 const maxBytes = 32 * 1024 * 1024;
 const ownTmpSuffix = /^\.[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\.tmp$/i;
 
+/** 按 engine-vm.json 规范路径在模块级串行化读改写，避免多实例并发写丢字段或 rename 冲突。 */
+const vmFileQueues = new Map<string, Promise<void>>();
+
+function vmFileKey(file: string): string {
+  const resolved = path.resolve(file);
+  return process.platform === 'win32' ? resolved.toLowerCase() : resolved;
+}
+
+function serializeVmFile<T>(file: string, fn: () => Promise<T>): Promise<T> {
+  const key = vmFileKey(file);
+  const prev = vmFileQueues.get(key) ?? Promise.resolve();
+  const result = prev.catch(() => {}).then(fn);
+  const tail = result.then(() => {}, () => {});
+  vmFileQueues.set(key, tail);
+  void tail.finally(() => {
+    if (vmFileQueues.get(key) === tail) vmFileQueues.delete(key);
+  });
+  return result;
+}
+
+/** 空闲关闭分钟数的允许范围：最少 1 分钟，最多 24 小时 */
+export const VM_IDLE_MINUTES_MIN = 1;
+export const VM_IDLE_MINUTES_MAX = 1440;
+export const DEFAULT_VM_POLICY: Readonly<VmPolicy> = Object.freeze({ idleMinutes: 10, resident: false });
+
+export function isValidIdleMinutes(value: unknown): value is number {
+  return typeof value === 'number' && Number.isInteger(value) && value >= VM_IDLE_MINUTES_MIN && value <= VM_IDLE_MINUTES_MAX;
+}
+
+export function normalizeVmPolicy(raw: unknown): VmPolicy {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return { ...DEFAULT_VM_POLICY };
+  const record = raw as Record<string, unknown>;
+  return {
+    idleMinutes: isValidIdleMinutes(record.idleMinutes) ? record.idleMinutes : DEFAULT_VM_POLICY.idleMinutes,
+    resident: typeof record.resident === 'boolean' ? record.resident : DEFAULT_VM_POLICY.resident,
+  };
+}
+
 export class TopologyStore {
   readonly file: string;
   /** 不能以 network-topology.json 开头，否则临时文件会被 write() 当作遗留清掉 */
@@ -85,6 +124,26 @@ export class TopologyStore {
   constructor(readonly home: string) {
     this.file = path.join(home, 'network-topology.json');
     this.vmFile = path.join(home, 'engine-vm.json');
+  }
+
+  private async readVmFileRaw(): Promise<Record<string, unknown>> {
+    try {
+      const parsed = JSON.parse(await readFile(this.vmFile, 'utf8'));
+      return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed as Record<string, unknown> : {};
+    } catch {
+      return {};
+    }
+  }
+
+  private async writeVmFileRaw(data: Record<string, unknown>): Promise<void> {
+    await mkdir(this.home, { recursive: true, mode: 0o700 });
+    const tmp = this.vmFile + '.' + randomUUID() + '.tmp';
+    try {
+      await writeFile(tmp, JSON.stringify(data), { flag: 'wx', mode: 0o600, flush: true });
+      await rename(tmp, this.vmFile);
+    } finally {
+      await rm(tmp, { force: true }).catch(() => {});
+    }
   }
 
   /** 用户最后一次手动开关虚拟机的选择；从没设过或文件损坏都按“开”。 */
@@ -97,14 +156,35 @@ export class TopologyStore {
   }
 
   async writeVmOn(on: boolean): Promise<void> {
-    await mkdir(this.home, { recursive: true, mode: 0o700 });
-    const tmp = this.vmFile + '.' + randomUUID() + '.tmp';
-    try {
-      await writeFile(tmp, JSON.stringify({ on }), { flag: 'wx', mode: 0o600, flush: true });
-      await rename(tmp, this.vmFile);
-    } finally {
-      await rm(tmp, { force: true }).catch(() => {});
+    await serializeVmFile(this.vmFile, async () => {
+      const existing = await this.readVmFileRaw();
+      const next: Record<string, unknown> = { ...existing, on };
+      await this.writeVmFileRaw(next);
+    });
+  }
+
+  /** 读取虚拟机空闲策略；文件不存在、损坏或字段非法时回落默认值。 */
+  async readVmPolicy(): Promise<VmPolicy> {
+    return normalizeVmPolicy(await this.readVmFileRaw());
+  }
+
+  /** 写入虚拟机空闲策略；保留文件里已有的 on 和未知字段，让旧版本与扩展字段均不受影响。 */
+  async writeVmPolicy(policy: VmPolicy): Promise<void> {
+    if (!isValidIdleMinutes(policy.idleMinutes)) {
+      throw fault('INVALID_ARGUMENT', `空闲关闭时间需为 ${VM_IDLE_MINUTES_MIN} 到 ${VM_IDLE_MINUTES_MAX} 之间的整数分钟`);
     }
+    if (typeof policy.resident !== 'boolean') {
+      throw fault('INVALID_ARGUMENT', '常驻开关必须为布尔值');
+    }
+    await serializeVmFile(this.vmFile, async () => {
+      const existing = await this.readVmFileRaw();
+      const next: Record<string, unknown> = {
+        ...existing,
+        idleMinutes: policy.idleMinutes,
+        resident: policy.resident,
+      };
+      await this.writeVmFileRaw(next);
+    });
   }
 
   private held = false;

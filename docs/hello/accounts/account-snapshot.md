@@ -4,6 +4,7 @@ paths:
   - shared/src/subagentAccountPatch.ts
   - server/src/accounts/database.ts
   - server/src/accounts/account-migration.ts
+  - server/src/accounts/route.ts
   - server/src/accounts/account-state.ts
   - server/src/accounts/account-snapshot.ts
   - server/src/accounts/account-service.ts
@@ -48,3 +49,4 @@ paths:
 ## 关键变更
 
 - 账号变更按项发布，登录进度、额度、模型和委派候选各按自己的时机更新。排查旧值先对照账号键、代次、采样时间和对应版本线，不用一次全列表刷新掩盖缺口。
+- 账号位置（`place` 列与 `route.ts`，尚未接线）：`accounts` 表新增可空列 `place`（`'host' | 'vm'`，保持 `user_version=1` 兼容旧版只读校验；旧 v1 库在带 `expectedMigrationId` 重开时按需补列），`AccountDatabase` 与 `AccountService` 提供 `placeOf`（账号不存在或已移除返回 `undefined`，存在但未填位置返回 `null`） / `setPlace` / `seedPlaces` / `onPlaceChange`，`rollbackOf` / `importLegacy` 仅在非空时携带 `places` 以兼容旧备份（`mergeAccountRollback` 返回的 `state` 不带 `places`，位置数据保留在 `rollback.places`）。`server/src/accounts/route.ts` 的 `createRouteResolver` 实现按账号解析运行位置（`RouteResolver`），待后续接线。

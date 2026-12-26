@@ -2,7 +2,7 @@
 // 独立于 Subagents.tsx 避免把 Markdown / FilePreview 等重模块带入邮件等轻面板。
 import { useEffect, useRef, useState, type ReactNode } from 'react';
 import {
-  DELEGATE_EFFORTS, EFFORTS, backendForGroup, claudeModelDisplayName, clampEffort, effortsFor, menuModelLabel, menuModels,
+  DELEGATE_ACCOUNT_GROUPS, DELEGATE_LABELS, DELEGATE_EFFORTS, EFFORTS, backendForGroup, claudeModelDisplayName, clampEffort, effortsFor, menuModelLabel, menuModels,
   type ApiModelMap, type CliModel, type DelegateAccountGroup, type DelegateBackendId, type DelegateEffort, type DelegateModelList,
   type Effort, type SubagentAccountOption, type SubagentRoute, type SubagentRouteStep,
 } from '@cosyee/shared';
@@ -27,17 +27,14 @@ export interface DelegateModelsEntry {
   loading: boolean;
 }
 
-export const ACCOUNT_GROUPS: { group: DelegateAccountGroup; label: string; brand: BrandKind }[] = [
-  { group: 'claude', label: 'Claude 订阅', brand: 'claude' },
-  { group: 'api', label: 'API', brand: 'api' },
-  { group: 'kiro', label: 'Kiro', brand: 'kiro' },
-  { group: 'agy', label: 'Antigravity', brand: 'agy' },
-  { group: 'codex', label: 'Codex', brand: 'codex' },
-  { group: 'codebuddy', label: 'CodeBuddy', brand: 'codebuddy' },
-  { group: 'dsh', label: 'DeepSeek', brand: 'dsh' },
-  { group: 'pi', label: 'Pi', brand: 'pi' },
-  { group: 'kirocli', label: 'Kiro CLI', brand: 'kiro' },
-];
+const GROUP_BRANDS: Record<DelegateAccountGroup, BrandKind> = {
+  claude: 'claude', api: 'api', kiro: 'kiro', agy: 'agy', codex: 'codex',
+  codebuddy: 'codebuddy', dsh: 'dsh', pi: 'pi', kirocli: 'kiro',
+};
+const GROUP_LABELS = { ...DELEGATE_LABELS, claude: 'Claude 订阅', api: 'API', kiro: 'Kiro' };
+export const ACCOUNT_GROUPS = DELEGATE_ACCOUNT_GROUPS.map(group => ({
+  group, label: GROUP_LABELS[group], brand: GROUP_BRANDS[group],
+}));
 
 export const groupMeta = (group: DelegateAccountGroup) =>
   ACCOUNT_GROUPS.find((g) => g.group === group) ?? { group, label: group, brand: 'api' as BrandKind };

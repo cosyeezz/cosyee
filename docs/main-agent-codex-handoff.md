@@ -140,7 +140,7 @@ codex 对齐时需要特别确认的几行：fork / rewind / 插话 / 压缩 / �
 |---|---|---|
 | 插话与中断 | 活动轮用 `turn/steer`，中断用 `turn/interrupt` | 108、328–330、468 |
 | 分支与回退 | 独立进程执行 `thread/fork`，等退出释放写锁再返回。分支和 `thread/revert` 只支持整轮。以插话为目标返回 400 | 493–527、`engine/codex/history.ts:34–45,68` |
-| 宿主压缩 | `compact: 'host'`。发出 `thread/compact/start` 后等 `turn/completed`。仅 completed、未取消、无 error 和失败条目时结束压缩并将已有纪要排队一次 | 298、405–428、`delegate/codexProtocol.ts:142` |
+| 宿主压缩 | `compact: 'host'`。发出 `thread/compact/start` 后等 `turn/completed`。仅 completed、未取消、无 error 和失败条目时结束压缩并将已有纪要排队一次 | 298、405–428、`engine/adapters/codex/protocol.ts:142` |
 | 隐藏注入 | 优先用 `thread/inject_items` 写 developer 消息。请求失败且进程仍在时拼入模型输入。两条路径都不把隐藏内容写进用户转录 | 286、308–327 |
 | 图片与控制请求 | 支持本地图片 localImage，控制请求仅支持 get_context_usage | 321–325、472 |
 | 模型与强度 | model/list 分页，turn/start 传 model、effort。Manager 按账号保留最近非空模型表 | 62、337–340、`claude/manager.ts:3802–3812` |

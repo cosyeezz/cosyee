@@ -1,7 +1,7 @@
 import { createInterface } from 'node:readline';
 import { access } from 'node:fs/promises';
 import path from 'node:path';
-import { isProtocolIncompatible, RPC_METHOD_NOT_FOUND } from '../../../../delegate/codexProtocol.js';
+import { isProtocolIncompatible, RPC_METHOD_NOT_FOUND } from '../protocol.js';
 import { EngineFault, fault, type DriverAccount, type DriverContext, type DriverProcess } from '../../../contract.js';
 
 function cleanProtocolDetail(raw: string): string {

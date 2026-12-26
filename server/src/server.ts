@@ -60,7 +60,7 @@ import { KiroCli } from './delegate/kirocliCli.js';
 import { KirocliAccountSource } from './accounts/kirocli-env.js';
 import { KiroTokenSource } from './kiro/accessToken.js';
 import { dshNodeError } from './delegate/dsh.js';
-import { MIN_CODEX_VERSION, versionLess } from './delegate/codexProtocol.js';
+import { MIN_CODEX_VERSION, versionLess } from './engine/adapters/codex/protocol.js';
 import { DshCli } from './delegate/dshCli.js';
 import { resolveCodexInfo } from './delegate/codex.js';
 import { CodexCli } from './delegate/codexCli.js';

@@ -3,7 +3,7 @@ import { stat } from 'node:fs/promises';
 import path from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 import { codexAccountEnv } from '../../accounts/codex-env.js';
-import type { CodexAccountInfo } from '../../delegate/codexProtocol.js';
+import type { CodexAccountInfo } from '../adapters/codex/protocol.js';
 import { isBackendDirect } from '../../proxy/env.js';
 import { onProxyRuntimeChange } from '../../proxy/runtime.js';
 import { claudeEnv, resolveClaude } from '../../claude/bin.js';

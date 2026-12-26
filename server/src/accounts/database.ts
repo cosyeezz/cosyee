@@ -6,7 +6,7 @@ import type { DatabaseSync, SQLInputValue } from 'node:sqlite';
 import { isDeepStrictEqual } from 'node:util';
 import {
   ACCOUNT_FAMILIES, familyForGroup, isAccountFamily, isDelegateAccountGroup,
-  type AccountFamily, type ApiModelMap, type DelegateAccountGroup,
+  type AccountFamily, type AccountPlace, type ApiModelMap, type DelegateAccountGroup,
 } from '@cosyee/shared';
 import type { PiStoredAccount, StoredAccount } from '../workspaces.js';
 import type { ApiGroupMaps } from './api-config.js';
@@ -45,6 +45,8 @@ export interface AccountRecord extends AccountKey {
   maxRuns?: number;
   shown: boolean;
   displayGroup?: string;
+  place?: AccountPlace;
+  movedTo?: string;
   api?: AccountApi;
   observation?: AccountObservation;
 }
@@ -69,11 +71,24 @@ export interface AccountPatch {
   disabled?: boolean;
   maxRuns?: number | null;
   displayGroup?: string | null;
+  place?: AccountPlace;
 }
 export type AccountChange =
-  | { op: 'add'; family: AccountFamily; account: StoredAccount | PiStoredAccount; api?: AccountApi }
+  | { op: 'add'; family: AccountFamily; account: StoredAccount | PiStoredAccount; api?: AccountApi; place?: AccountPlace }
   | { op: 'patch'; key: AccountKey; patch: AccountPatch }
   | { op: 'remove'; key: AccountKey; at: number }
+  /** 恢复已软移除的账号行，或解除隐藏的本机默认账号行（用于换位置复用目标处尚有效的旧登录目录）。 */
+  | { op: 'restore'; key: AccountKey; place?: AccountPlace; label?: string; identityHash?: string | null }
+  /** 单事务将 from 软移除（或对支持隐藏的本机默认账号设为隐藏）并指向 to，同时迁移默认、委派默认与（可选）属性。 */
+  | {
+    op: 'replaceMoved';
+    from: AccountKey;
+    to: AccountKey;
+    at: number;
+    hideIdentity?: string;
+    /** 为 true 时保留 to 既有属性（分组/并发上限/停用/显示名单），仅迁移 from 的默认与委派默认 */
+    preserveTargetAttributes?: boolean;
+  }
   /** 仅供外部目录清理成功后调用。 */
   | { op: 'purge'; key: AccountKey; generation: number }
   /** identityHash 仅在解除隐藏时登记；已可见的本机换号用 patch。 */
@@ -91,10 +106,14 @@ export type AccountChange =
   /** 仅在运行态投影确有变化时提交，不代表新观测或身份失效。 */
   | { op: 'invalidateProjection'; key: AccountKey; generation: number; families?: never }
   | { op: 'invalidateProjection'; families: readonly AccountFamily[]; key?: never; generation?: never }
-  | { op: 'observe'; key: AccountKey; generation: number; value: ObservationSample };
+  | { op: 'observe'; key: AccountKey; generation: number; value: ObservationSample }
+  | { op: 'place'; key: AccountKey; place: AccountPlace }
+  /** 只填补 place 为 NULL 的未移除账号，已设值保持不变（幂等）。 */
+  | { op: 'seedPlaces'; entries: ReadonlyArray<{ key: AccountKey; place: AccountPlace }> };
 export interface AccountCommit {
   revision: number;
   keys: AccountKey[];
+  places?: AccountKey[];
   projectionKeys?: AccountKey[];
   projectionFamilies?: AccountFamily[];
   active: AccountFamily[];
@@ -126,7 +145,8 @@ const SCHEMA = `
     family TEXT NOT NULL, id TEXT NOT NULL, dir TEXT, dir_key TEXT, label TEXT NOT NULL, created INTEGER NOT NULL,
     position INTEGER NOT NULL, generation INTEGER NOT NULL DEFAULT 1, removed INTEGER, identity_hash TEXT,
     source TEXT, provider TEXT, auth_type TEXT, origin TEXT, hidden TEXT, disabled INTEGER NOT NULL DEFAULT 0,
-    max_runs INTEGER, display_group TEXT,
+    max_runs INTEGER, display_group TEXT, place TEXT CHECK(place IS NULL OR place IN ('host','vm')),
+    moved_to TEXT,
     kind TEXT, tag TEXT, models TEXT CHECK(models IS NULL OR json_valid(models)), custom INTEGER,
     api_auth TEXT, api_origin TEXT, kiro_method TEXT, kiro_email TEXT, codebuddy_id TEXT,
     effective_tag TEXT GENERATED ALWAYS AS (COALESCE(tag, CASE kind WHEN 'kiro' THEN 'kiro' WHEN 'codebuddy' THEN 'wb' END)) VIRTUAL,
@@ -155,6 +175,7 @@ const SELECT_ACCOUNT = `SELECT a.*, o.value AS observation,
 type Row = Record<string, string | number | null>;
 class Affected {
   keys = new Map<string, AccountKey>();
+  places?: Map<string, AccountKey>;
   projectionKeys?: Map<string, AccountKey>;
   projectionFamilies?: Set<AccountFamily>;
   active = new Set<AccountFamily>();
@@ -164,11 +185,13 @@ class Affected {
   group(family: AccountFamily, id: string) { this.displayGroups.set(`${family}:${id}`, { family, id }); }
   panelInitialized = false;
   touch(key: AccountKey) { this.keys.set(keyOf(key), { family: key.family, id: key.id }); }
+  touchPlace(key: AccountKey) { (this.places ??= new Map()).set(keyOf(key), { family: key.family, id: key.id }); }
   event(revision: number): AccountCommit | null {
-    if (!(this.keys.size || this.projectionKeys?.size || this.projectionFamilies?.size || this.active.size ||
+    if (!(this.keys.size || this.places?.size || this.projectionKeys?.size || this.projectionFamilies?.size || this.active.size ||
       this.delegates.size || this.tags.size || this.displayGroups.size || this.panelInitialized)) return null;
     const event: AccountCommit = { revision, keys: [...this.keys.values()], active: [...this.active], delegates: [...this.delegates],
       tags: [...this.tags], displayGroups: [...this.displayGroups.values()], panelInitialized: this.panelInitialized };
+    if (this.places?.size) event.places = [...this.places.values()];
     if (this.projectionKeys?.size) event.projectionKeys = [...this.projectionKeys.values()];
     if (this.projectionFamilies?.size) event.projectionFamilies = [...this.projectionFamilies];
     return event;
@@ -181,6 +204,7 @@ function validKey(key: AccountKey): AccountKey {
   return { family: key.family, id: accountId(key.id) };
 }
 function bool(value: unknown) { check(typeof value === 'boolean'); return Number(value); }
+function placeValue(value: unknown): AccountPlace { check(value === 'host' || value === 'vm'); return value; }
 function groupId(id: string) { check(/^[a-zA-Z0-9_-]+$/.test(text(id, 64))); return id; }
 function decodeMap(value: string | number | null) { return modelMap(JSON.parse(value as string)); }
 function rowAccount(r: Row): AccountRecord {
@@ -197,6 +221,8 @@ function rowAccount(r: Row): AccountRecord {
   if (r.max_runs !== null) a.maxRuns = Number(r.max_runs);
   if (r.hidden !== null) a.hiddenIdentity = r.hidden as string;
   if (r.display_group !== null) a.displayGroup = r.display_group as string;
+  if (r.place === 'host' || r.place === 'vm') a.place = r.place;
+  if (r.moved_to !== null && r.moved_to !== undefined) a.movedTo = String(r.moved_to);
   if (r.kind !== null) {
     a.api = { kind: r.kind as AccountApi['kind'] };
     if (r.api_auth !== null) a.api.authType = r.api_auth as AccountApi['authType'];
@@ -232,8 +258,15 @@ export function accountFields(snapshot: AccountSnapshot): AccountFields {
 }
 function rollbackOf(snapshot: AccountSnapshot): AccountRollback {
   const api: AccountRollback['api'] = [];
-  for (const a of snapshot.accounts) if (a.api && a.removedAt === null) api.push({ id: a.id, config: a.api });
-  return { version: 1, fields: accountFields(snapshot), api, groups: snapshot.groups };
+  const places: Record<string, AccountPlace> = {};
+  for (const a of snapshot.accounts) {
+    if (a.removedAt !== null) continue;
+    if (a.api) api.push({ id: a.id, config: a.api });
+    if (a.place) places[keyOf(a)] = a.place;
+  }
+  return Object.keys(places).length
+    ? { version: 1, fields: accountFields(snapshot), api, groups: snapshot.groups, places }
+    : { version: 1, fields: accountFields(snapshot), api, groups: snapshot.groups };
 }
 
 // 同一实例两次提交之间的导出共享标志，不持有连接，也不追踪其他实例或进程的写入。
@@ -254,7 +287,7 @@ function sameRollbackJson(value: unknown, expected: unknown): boolean {
   });
 }
 
-/** 低层仅兼容未改动的原始内存导出。离线回退须在停写后使用 prepareRollback。 */
+/** 低层仅兼容未改动的原始内存导出。离线回退须在停写后使用 prepareRollback；返回的 state 不带 places，位置数据保留在 rollback.places 里。 */
 export function mergeAccountRollback<T extends object>(current: T, rollback: AccountRollback): T & AccountFields {
   try {
     const original = rollbackExports.get(rollback);
@@ -352,6 +385,15 @@ export class AccountDatabase {
             check(expectedMigrationId === this.migrationId);
             this.db.exec(index.sql);
           }
+          const columns = new Set(this.all('PRAGMA table_info(accounts)').map(r => r.name));
+          if (!columns.has('place')) {
+            check(expectedMigrationId === this.migrationId);
+            this.db.exec("ALTER TABLE accounts ADD COLUMN place TEXT CHECK(place IS NULL OR place IN ('host','vm'))");
+          }
+          if (!columns.has('moved_to')) {
+            check(expectedMigrationId === this.migrationId);
+            this.db.exec('ALTER TABLE accounts ADD COLUMN moved_to TEXT');
+          }
         });
       }
     } catch {
@@ -417,6 +459,11 @@ export class AccountDatabase {
     }
     for (const a of seed.api) this.setApi(a.id, a.config);
     for (const [tag, v] of Object.entries(seed.groups)) this.run('INSERT INTO group_models VALUES(?,?)', tag, JSON.stringify(v.models));
+    for (const [key, value] of Object.entries(seed.places ?? {})) {
+      const [family, id] = key.split(':');
+      check(family && id && this.run('UPDATE accounts SET place=? WHERE family=? AND id=? AND removed IS NULL',
+        placeValue(value), family, id));
+    }
     check(!this.one('PRAGMA foreign_key_check') && isDeepStrictEqual(rollbackOf(this.readSnapshot()), seed));
     this.run('UPDATE metadata SET migration=? WHERE singleton=1', this.migrationId);
     this.db.exec('PRAGMA user_version=1');
@@ -442,6 +489,20 @@ export class AccountDatabase {
   /** 按键读取包含墓碑。列表默认只包含未移除行（隐藏的本机 default 保留 hiddenIdentity）。 */
   get(key: AccountKey): AccountRecord | undefined {
     return this.transaction(false, () => this.readAccounts(validKey(key))[0]);
+  }
+  /** 账号不存在或已移除返回 undefined；存在但未设位置返回 null；已设位置返回 'host' | 'vm'，不隐式兜底。 */
+  placeOf(key: AccountKey): AccountPlace | null | undefined {
+    const { family, id } = validKey(key);
+    const row = this.one('SELECT place FROM accounts WHERE family=? AND id=? AND removed IS NULL', family, id);
+    if (!row) return undefined;
+    return row.place === 'host' || row.place === 'vm' ? row.place : null;
+  }
+  setPlace(key: AccountKey, place: AccountPlace): AccountCommit | null {
+    return this.write([{ op: 'place', key, place }]);
+  }
+  /** 首次补齐历史账号的运行位置；只填补 NULL，已设值保持不变。 */
+  seedPlaces(entries: ReadonlyArray<{ key: AccountKey; place: AccountPlace }>): AccountCommit | null {
+    return this.write([{ op: 'seedPlaces', entries }]);
   }
   hasReservedId(key: AccountKey): boolean {
     const { family, id } = validKey(key);
@@ -569,6 +630,43 @@ export class AccountDatabase {
     check(isAccountFamily(family));
     return this.all('SELECT family,id FROM accounts WHERE removed IS NULL AND family=? AND identity_hash=?', family, hash(identityHash)).map(keyFrom);
   }
+  /** 含软移除墓碑的身份查询，供换位置检查目标处是否留有旧目录。 */
+  byIdentityAll(family: AccountFamily, identityHash: string): AccountRecord[] {
+    check(isAccountFamily(family));
+    const h = hash(identityHash);
+    return this.transaction(false, () =>
+      this.all(SELECT_ACCOUNT + ' WHERE a.family=? AND a.identity_hash=? ORDER BY a.position,a.id', family, h).map(rowAccount),
+    );
+  }
+  /** 沿 moved_to 链解析最终活跃账号；成环或指向缺失/已移除账号时直接报错。 */
+  resolveMovedTo(key: AccountKey): AccountRecord {
+    const start = validKey(key);
+    const result = this.transaction(false, (): { ok: true; record: AccountRecord } | { ok: false; message: string } => {
+      const visited = new Set<string>();
+      let currentId = start.id;
+      while (true) {
+        if (visited.has(currentId)) {
+          return { ok: false, message: `账号迁移链成环: ${start.family}:${start.id}` };
+        }
+        visited.add(currentId);
+        const rec = this.readAccounts({ family: start.family, id: currentId })[0];
+        if (!rec) {
+          return { ok: false, message: `账号迁移目标不存在: ${start.family}:${currentId}` };
+        }
+        if (rec.removedAt === null && rec.hiddenIdentity === undefined) {
+          return { ok: true, record: rec };
+        }
+        if (!rec.movedTo) {
+          return { ok: false, message: `账号已移除或隐藏且无迁移目标: ${start.family}:${currentId}` };
+        }
+        currentId = rec.movedTo;
+      }
+    });
+    if (!result.ok) {
+      throw new Error(result.message);
+    }
+    return result.record;
+  }
 
   /** 批内同步执行，失败整体回滚。旧代次/非更新观测、相同值不产生版本或通知。 */
   write(changes: readonly AccountChange[], expectedRevision?: number): AccountCommit | null {
@@ -644,11 +742,151 @@ export class AccountDatabase {
         check(!this.hasReservedId({ family, id: a.id }));
         const pos = this.one('SELECT max(position) AS last FROM accounts WHERE family=? AND removed IS NULL', family);
         this.insert(family, a, natural(Number(pos?.last ?? 0) + 1));
+        if (change.place !== undefined) {
+          const place = placeValue(change.place);
+          this.run('UPDATE accounts SET place=? WHERE family=? AND id=?', place, family, a.id);
+          affected.touchPlace({ family, id: a.id });
+        }
         if (change.api) {
           check(family === 'claude');
           this.setApi(a.id, apiProjection(change.api));
         }
         affected.touch({ family, id: a.id });
+        return;
+      }
+      case 'restore': {
+        const key = validKey(change.key);
+        const isDefault = key.id === 'default';
+        if (isDefault) {
+          check(localFamilies.includes(key.family as LocalFamily));
+        }
+        const old = isDefault
+          ? this.one('SELECT * FROM accounts WHERE family=? AND id=? AND removed IS NULL AND hidden IS NOT NULL', key.family, key.id)
+          : this.one('SELECT * FROM accounts WHERE family=? AND id=? AND removed IS NOT NULL', key.family, key.id);
+        check(old);
+        const fields = isDefault
+          ? ['hidden=NULL', 'moved_to=NULL', 'generation=generation+1']
+          : ['removed=NULL', 'moved_to=NULL', 'generation=generation+1'];
+        const values: SQLInputValue[] = [];
+        if (change.place !== undefined) {
+          const place = placeValue(change.place);
+          fields.push('place=?');
+          values.push(place);
+          if (old.place !== place) affected.touchPlace(key);
+        }
+        if (!isDefault && change.label !== undefined) {
+          fields.push('label=?');
+          values.push(text(change.label, 40));
+        }
+        if (change.identityHash !== undefined) {
+          fields.push('identity_hash=?');
+          values.push(change.identityHash === null ? null : hash(change.identityHash));
+        }
+        this.run(`UPDATE accounts SET ${fields.join(',')} WHERE family=? AND id=?`, ...values, key.family, key.id);
+        this.run('DELETE FROM observations WHERE family=? AND id=?', key.family, key.id);
+        affected.touch(key);
+        return;
+      }
+      case 'replaceMoved': {
+        const from = validKey(change.from);
+        const to = validKey(change.to);
+        const fromIsDefault = from.id === 'default';
+        check(from.family === to.family && from.id !== to.id);
+        if (fromIsDefault) {
+          check(localFamilies.includes(from.family as LocalFamily));
+        }
+        const fromRow = this.one('SELECT * FROM accounts WHERE family=? AND id=? AND removed IS NULL AND hidden IS NULL', from.family, from.id);
+        const toRow = this.one('SELECT * FROM accounts WHERE family=? AND id=? AND removed IS NULL AND hidden IS NULL', to.family, to.id);
+        check(fromRow && toRow);
+        // 检测成环：to 沿着 moved_to 不能回到 from
+        const seen = new Set<string>([from.id]);
+        let cursor: string | null = toRow.moved_to ? String(toRow.moved_to) : null;
+        while (cursor) {
+          check(!seen.has(cursor));
+          seen.add(cursor);
+          const next = this.one('SELECT moved_to FROM accounts WHERE family=? AND id=?', to.family, cursor);
+          cursor = next?.moved_to ? String(next.moved_to) : null;
+        }
+        // 先核对默认与委派默认状态：合并两个旧账号时，任一方是默认/委派默认则新账号不得停用
+        const act = this.one('SELECT id FROM active WHERE family=?', from.family);
+        const fromWasActive = act?.id === from.id || (!act && fromIsDefault);
+        const toWasActive = act?.id === to.id || (!act && to.id === 'default');
+        const dRows = this.all('SELECT name FROM delegates WHERE family=? AND id=?', from.family, from.id);
+        const toHasDelegates = Boolean(this.one('SELECT 1 FROM delegates WHERE family=? AND id=?', to.family, to.id));
+        const willBeDefault = fromWasActive || toWasActive || dRows.length > 0 || toHasDelegates;
+
+        if (change.preserveTargetAttributes) {
+          // 保留目标账号既有分组/并发上限/停用/显示名单，但若将承接默认或委派默认，强制解除停用
+          const nextDisabled = willBeDefault ? 0 : (Number(toRow.disabled) ? 1 : 0);
+          this.run(
+            'UPDATE accounts SET disabled=?, moved_to=NULL WHERE family=? AND id=?',
+            nextDisabled,
+            to.family,
+            to.id,
+          );
+        } else {
+          // 迁移属性：display_group, max_runs, disabled（若将承接默认/委派默认，不因停用导致整单失败或把默认账号停用）
+          const targetDisplayGroup = fromRow.display_group ?? toRow.display_group ?? null;
+          const targetMaxRuns = fromRow.max_runs ?? toRow.max_runs ?? null;
+          const targetDisabled = willBeDefault ? 0 : (Number(fromRow.disabled) ? 1 : 0);
+          this.run(
+            'UPDATE accounts SET display_group=?, max_runs=?, disabled=?, moved_to=NULL WHERE family=? AND id=?',
+            targetDisplayGroup,
+            targetMaxRuns,
+            targetDisabled,
+            to.family,
+            to.id,
+          );
+          if (fromRow.display_group) affected.group(from.family, String(fromRow.display_group));
+        }
+        // 迁移 active（本机 default 在 active 表中以缺省空记录表示）
+        if (fromWasActive) {
+          if (to.id === 'default') {
+            this.run('DELETE FROM active WHERE family=?', from.family);
+          } else {
+            this.run('INSERT INTO active VALUES(?,?) ON CONFLICT(family) DO UPDATE SET id=excluded.id', from.family, to.id);
+          }
+          affected.active.add(from.family);
+        }
+        // 迁移 delegates
+        if (dRows.length > 0) {
+          this.run('UPDATE delegates SET id=? WHERE family=? AND id=?', to.id, from.family, from.id);
+          for (const d of dRows) affected.delegates.add(d.name as DelegateAccountGroup);
+        }
+        // 迁移 panel (shown)：保留目标属性时仅清理 from，不覆写 to 的显示状态
+        const fromKeyStr = keyOf(from);
+        const toKeyStr = keyOf(to);
+        if (this.one('SELECT 1 FROM panel WHERE key=?', fromKeyStr)) {
+          this.run('DELETE FROM panel WHERE key=?', fromKeyStr);
+          if (!change.preserveTargetAttributes) {
+            this.run('INSERT OR IGNORE INTO panel VALUES(?)', toKeyStr);
+          }
+        }
+        // 结束 from：本机默认账号设为隐藏并记 moved_to；其余账号软移除并记 moved_to（目录不动）
+        if (fromRow.effective_tag) affected.tags.add(String(fromRow.effective_tag));
+        if (fromIsDefault) {
+          const rawHide = change.hideIdentity ?? (fromRow.identity_hash ? String(fromRow.identity_hash) : '');
+          const hideId = text(rawHide, 256).trim();
+          check(hideId !== '');
+          this.run(
+            'UPDATE accounts SET hidden=?, moved_to=?, disabled=0, max_runs=NULL, display_group=NULL WHERE family=? AND id=?',
+            hideId,
+            to.id,
+            from.family,
+            from.id,
+          );
+        } else {
+          this.run(
+            'UPDATE accounts SET removed=?, moved_to=?, disabled=0, max_runs=NULL, display_group=NULL WHERE family=? AND id=?',
+            natural(change.at),
+            to.id,
+            from.family,
+            from.id,
+          );
+        }
+        this.invalidate(from);
+        affected.touch(from);
+        affected.touch(to);
         return;
       }
       case 'active':
@@ -719,14 +957,27 @@ export class AccountDatabase {
         const key = { family: change.family, id: 'default' };
         check(change.identityHash === undefined || identity === null);
         const identityHash = change.identityHash === undefined ? null : hash(change.identityHash);
-        if (!this.run(`UPDATE accounts SET hidden=?,identity_hash=COALESCE(?,identity_hash)
-          WHERE family=? AND id='default' AND hidden IS NOT ?`, identity, identityHash, key.family, identity)) return;
+        if (!this.run(`UPDATE accounts SET hidden=?,moved_to=CASE WHEN ? IS NULL THEN NULL ELSE moved_to END,identity_hash=COALESCE(?,identity_hash)
+          WHERE family=? AND id='default' AND hidden IS NOT ?`, identity, identity, identityHash, key.family, identity)) return;
         if (identity) {
           this.clearDefaults(key, affected, true);
           this.run("UPDATE accounts SET disabled=0,max_runs=NULL WHERE family=? AND id='default'", key.family);
         }
         this.invalidate(key);
         affected.touch(key);
+        return;
+      }
+      case 'seedPlaces': {
+        check(Array.isArray(change.entries));
+        for (const entry of change.entries) {
+          const key = validKey(entry.key);
+          const place = placeValue(entry.place);
+          if (this.run('UPDATE accounts SET place=? WHERE family=? AND id=? AND removed IS NULL AND place IS NULL',
+            place, key.family, key.id)) {
+            affected.touch(key);
+            affected.touchPlace(key);
+          }
+        }
         return;
       }
     }
@@ -777,6 +1028,13 @@ export class AccountDatabase {
         break;
       }
       case 'invalidate': this.invalidate(key); break;
+      case 'place': {
+        const place = placeValue(change.place);
+        if (row.place === place) return;
+        this.run('UPDATE accounts SET place=? WHERE family=? AND id=?', place, ...args);
+        affected.touchPlace(key);
+        break;
+      }
       case 'patch': {
         const p = change.patch;
         const fields: string[] = [];
@@ -808,6 +1066,7 @@ export class AccountDatabase {
           }
         }
         if (p.displayGroup !== undefined) set('display_group', p.displayGroup === null ? null : groupId(p.displayGroup));
+        if (p.place !== undefined) set('place', placeValue(p.place));
         if (p.disabled !== undefined) set('disabled', bool(p.disabled));
         if (!fields.length) return;
         if (p.disabled && !row.disabled) {
@@ -818,6 +1077,7 @@ export class AccountDatabase {
           if (row.display_group) affected.group(key.family, String(row.display_group));
           if (p.displayGroup) affected.group(key.family, p.displayGroup);
         }
+        if (p.place !== undefined && p.place !== row.place) affected.touchPlace(key);
         this.run(`UPDATE accounts SET ${fields.join(',')} WHERE family=? AND id=?`, ...values, ...args);
         if (p.identityHash !== undefined && p.identityHash !== row.identity_hash) this.invalidate(key);
         else if (p.disabled !== undefined && Number(p.disabled) !== row.disabled) {

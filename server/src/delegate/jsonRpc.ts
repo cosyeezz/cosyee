@@ -1,7 +1,7 @@
 // 通用的按行 JSON-RPC 2.0 连接（Codex app-server 用；AcpProc 仍用自己那套，保持不动）。
 // 只管线路：行拆分（UTF-8 安全）、请求 id 关联与超时、通知、服务端发起的请求（带应答）、stderr 尾部缓存（脱敏）、整体失败。
 import { type Json, LineSplitter } from '../transcript.js';
-import { RpcError } from './codexProtocol.js';
+import { RpcError } from '../engine/adapters/codex/protocol.js';
 
 export type RequestId = number | string;
 

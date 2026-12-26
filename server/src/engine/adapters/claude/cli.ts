@@ -2,7 +2,7 @@ import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { createInterface } from 'node:readline';
-import { ControlTracker } from '../../../claude/control.js';
+import { ControlTracker } from './control.js';
 import { EngineFault, fault, type DriverAccount, type DriverContext, type DriverProcess, type DriverStart } from '../../contract.js';
 import { resolveNodeBin } from '../../runtime/nodeBin.js';
 import { delegateLaunch } from './delegate.js';

@@ -1,6 +1,6 @@
 import { isLockedTool, type DelegateTuningPolicy, type EngineModel, type QuotaWindow } from '@cosyee/shared';
 import { CODEX_VERSION_UNKNOWN, codexHandshakeVersion, codexVersionTooOldMessage, MIN_CODEX_VERSION, parseModelPage,
-  versionLess } from '../../../delegate/codexProtocol.js';
+  versionLess } from './protocol.js';
 import { fault, type DriverAccount, type DriverContext, type EngineProcessInfo } from '../../contract.js';
 import { currentStartSignal, withoutStartAttempt } from '../../shared/startScope.js';
 import { SHAPE_TOOL } from './common/resources.js';

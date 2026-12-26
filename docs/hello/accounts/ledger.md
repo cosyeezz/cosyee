@@ -9,7 +9,7 @@ paths:
   - web/src/ui/observability/HealthPanel.tsx
   - server/src/accounts/codebuddy.ts
   - server/src/checkin/
-  - server/src/delegate/usage/codebuddyUsage.ts
+  - server/src/engine/adapters/codebuddy/requestUsage.ts
   - server/src/ledger/service.ts
   - server/src/autoUsageBooks.ts
   - server/src/usageService/

@@ -3,7 +3,7 @@
 import { Fragment, memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { createPortal } from 'react-dom';
 import {
-  normalizeDisabledAgents,
+  DELEGATE_LABELS, normalizeDisabledAgents,
   type ApiModelMap, type CliModel, type DelegateAccountGroup, type DelegateBackendId,
   type Effort, type SubagentAccountOption, type SubagentConfig,
   type SubagentRoute, type SubagentRouteStep, type SubagentState, type SubagentTypeInfo,
@@ -139,15 +139,7 @@ const APPEAR_MS = 220;
  * 用 Web Animations 而不是带「减少动效」降级的 CSS 类（不随该设置关闭）；挂载时就在的不播。
  * gap = 父级 flex 间距，收起时用负外边距一起收掉，卸载时不跳。
  */
-const PROBE_BACKEND_LABEL: Record<string, string> = {
-  claude: 'Claude',
-  agy: 'Antigravity',
-  codex: 'Codex',
-  codebuddy: 'CodeBuddy',
-  dsh: 'DeepSeek',
-  pi: 'Pi',
-  kirocli: 'Kiro CLI',
-};
+const PROBE_BACKEND_LABEL: Record<string, string> = DELEGATE_LABELS;
 
 function Appear({ show, gap, children }: { show: boolean; gap: string; children: ReactNode }) {
   const [mounted, setMounted] = useState(show);

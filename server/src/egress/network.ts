@@ -354,8 +354,12 @@ export class NamespaceNetworks implements NamespaceNetwork {
     }
   }
 
-  /** 虚拟机已经退出，原有 netns 句柄全部失效。 */
-  reset() {
+  /**
+   * 虚拟机已经退出，原有 netns、网关和浏览器租约全部失效。
+   * - `fault`（默认）：异常退出或缺失，标为故障，不自动重连。
+   * - `idle`：主动停止，回到待用；下次 ensure 必须新建 netns/网关并重新核验。
+   */
+  reset(mode: 'fault' | 'idle' = 'fault') {
     this.generation++;
     for (const lease of this.browsers.values()) {
       lease.gateway = undefined;
@@ -366,6 +370,7 @@ export class NamespaceNetworks implements NamespaceNetwork {
     const affected = new Set<string>();
     for (const [id, s] of this.spaces) {
       clearTimeout(s.timer);
+      s.exited = true;
       s.gateway = undefined;
       affected.add(id);
     }
@@ -374,7 +379,8 @@ export class NamespaceNetworks implements NamespaceNetwork {
     const namespaces = new Set(this.config().namespaces.map(n => n.id));
     for (const id of affected) {
       if (!namespaces.has(id)) continue;
-      this.faults.add(id);
+      if (mode === 'idle') this.faults.delete(id);
+      else this.faults.add(id);
       for (const cb of this.listeners) cb(id, this.state(id));
     }
   }

@@ -130,6 +130,8 @@ export class TopologyService {
   /** 本机模式下正在借用虚拟机的安装和测速数 */
   private borrowed = 0;
   private returning: Promise<void> = Promise.resolve();
+  /** 正在执行的主动停机次数，用于区分主动停机和异常退出 */
+  private stopping = 0;
   /** 用户已经手动开关过，启动时的自动打开不再插手 */
   private manual = false;
   private readonly auto = new AbortController();
@@ -169,7 +171,9 @@ export class TopologyService {
       o.vm.onState(s => {
         // 本机模式没有业务流量走虚拟机，测速后的停机不算出口故障。
         if (o.readOnly) return this.changed();
-        if (s.state === 'stopped' || s.state === 'missing') this.network.reset();
+        // VmHost.onState 本身不区分主动停机和异常退出，靠 stopping 计数判断。
+        if (s.state === 'stopped') this.network.reset(this.stopping > 0 ? 'idle' : 'fault');
+        else if (s.state === 'missing') this.network.reset('fault');
         if (s.state === 'running') this.network.ready();
         this.changed();
       }),
@@ -451,10 +455,26 @@ export class TopologyService {
     } finally {
       // 失败时保留故障原因，不用停机状态覆盖；没有进程的发行版会由 WSL 自己关掉。
       if (--this.borrowed === 0 && (await this.o.vm.status()).state !== 'fault') {
-        if (this.borrowed === 0) this.returning = this.o.vm.stop().catch(() => {});
+        if (this.borrowed === 0) this.returning = this.stopVm().catch(() => {});
         await this.returning;
       }
     }
+  }
+
+  /** 标记即将主动停止虚拟机，使期间收到的 stopped 回到 idle；返回的释放函数幂等。 */
+  beginIntentionalStop(): () => void {
+    let active = true;
+    this.stopping++;
+    return () => {
+      if (!active) return;
+      active = false;
+      this.stopping--;
+    };
+  }
+
+  private async stopVm() {
+    const done = this.beginIntentionalStop();
+    try { await this.o.vm.stop(); } finally { done(); }
   }
 
   private async rememberVm(on: boolean) {
@@ -541,7 +561,7 @@ export class TopologyService {
       check(action === 'stop' || action === 'install' || action === 'start');
       // 先记下再操作：操作失败或中途退出，下次启动仍按用户的选择。
       if (!this.o.readOnly) await this.rememberVm(action !== 'stop');
-      if (action === 'stop') await this.o.vm.stop();
+      if (action === 'stop') await this.stopVm();
       else {
         try {
           await this.borrow(() => this.o.vm.ensure({ onProgress: () => this.changed() }));

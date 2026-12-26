@@ -3,7 +3,7 @@ import path from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 import {
   ACCOUNT_FAMILIES, DEFAULT_DELEGATE_MAX_RUNS, DELEGATE_MAX_RUNS_LIMIT, MODEL_ALIASES,
-  isAccountFamily, isDelegateAccountGroup, type AccountFamily, type ApiModelMap, type ApiAuthType, type KiroLoginMethod,
+  isAccountFamily, isDelegateAccountGroup, type AccountFamily, type AccountPlace, type ApiModelMap, type ApiAuthType, type KiroLoginMethod,
 } from '@cosyee/shared';
 import type { PersistedState, PiStoredAccount, StoredAccount } from '../workspaces.js';
 import { isSafeId, normalizeDir, pathKey } from '../paths.js';
@@ -27,6 +27,8 @@ export interface AccountLegacy {
   /** 显式位置；null 仅用于确知没有旧组文件的新安装或测试。 */
   groupsFile: string | null;
   defaultDirs?: Partial<Record<LocalFamily, string>>;
+  /** 可选运行位置快照（恢复含位置数据的备份时传入）；旧备份不含此项，按未填处理。 */
+  places?: Record<string, AccountPlace>;
 }
 export interface AccountApi {
   kind: 'api' | 'kiro' | 'codebuddy';
@@ -45,6 +47,7 @@ export interface AccountRollback {
   fields: AccountFields;
   api: Array<{ id: string; config: AccountApi }>;
   groups: ApiGroupMaps;
+  places?: Record<string, AccountPlace>;
 }
 
 export function check(ok: unknown): asserts ok {
@@ -367,7 +370,15 @@ export function prepareLegacy(legacy: AccountLegacy): AccountRollback {
       groups[groupTag(tag)] = { models: modelMap(object(value).models) };
     }
   }
-  return { version: 1, fields, api, groups };
+  let places: Record<string, AccountPlace> | undefined;
+  if (legacy.places !== undefined) {
+    for (const [k, value] of Object.entries(object(legacy.places))) {
+      panelKey(k);
+      check(value === 'host' || value === 'vm');
+      (places ??= {})[k] = value;
+    }
+  }
+  return { version: 1, fields, api, groups, ...(places ? { places } : {}) };
 }
 
 export { projectFields };

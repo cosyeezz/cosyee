@@ -19,7 +19,7 @@ export {
   type CodeBuddyUsageAdapterOptions,
   type CodeBuddyUsageInput,
   parseCodeBuddyQuota,
-} from './codebuddyUsage.js';
+} from '../../engine/adapters/codebuddy/requestUsage.js';
 export { DshUsageAdapter, type DshUsageAdapterOptions, type DshUsageInput } from './dshUsage.js';
 export { PiUsageAdapter, type PiUsageAdapterOptions } from './piUsage.js';
 

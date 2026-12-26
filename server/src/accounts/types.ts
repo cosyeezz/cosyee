@@ -1,0 +1,125 @@
+import {
+  ACCOUNT_KIND_ENGINE,
+  type AccountActionName,
+  type AccountActionPayloadMap,
+  type AccountCapabilities,
+  type AccountFamily,
+  type AccountKey,
+  type AccountKind,
+  type AccountPlace,
+  type AccountTestResult,
+  type CliModel,
+  type LoginWaitingPayload,
+  type RawQuotaResult,
+  type Route,
+} from '@cosyee/shared';
+import { ROUTE_HOST_ONLY_ENGINES } from './route.js';
+
+/** 从 7b 唯一常量 ROUTE_HOST_ONLY_ENGINES 推导该类型可用位置与不可用原因 */
+export function resolveSupportedPlaces(
+  kind: AccountKind,
+  hostOnlyEngines: ReadonlySet<string> = ROUTE_HOST_ONLY_ENGINES,
+): { places: readonly AccountPlace[]; vmUnavailableReason?: string } {
+  const engine = ACCOUNT_KIND_ENGINE[kind];
+  if (hostOnlyEngines.has(engine)) {
+    return {
+      places: ['host'],
+      vmUnavailableReason: '该类型暂不支持在虚拟机中运行，目前只能在本机使用',
+    };
+  }
+  return { places: ['host', 'vm'] };
+}
+
+export interface AdapterLoginContext {
+  flowId: string;
+  kind: AccountKind;
+  route: Route;
+  mode: 'add' | 'relogin' | 'relocate';
+  /** 新账号或换位置时，门面已分配好带暂存标记的最终目录 */
+  dir: string;
+  /** 新账号时门面分配的账号 ID；重登时为原账号 ID */
+  accountId: string;
+  label?: string;
+  method?: string;
+  apiKey?: string;
+  baseUrl?: string;
+  provider?: string;
+  extra?: Record<string, unknown>;
+  signal: AbortSignal;
+  /** 更新 waiting 展示（如网址、设备码、问题） */
+  onWaiting(payload: LoginWaitingPayload): void;
+}
+
+export interface AdapterLoginOutcome {
+  /** 登录成功后的最终目录（新账号通常与 ctx.dir 相同） */
+  dir: string;
+  /** 用于跨位置查重的身份哈希；部分自定义接口取不到时返回 null */
+  identityHash: string | null;
+  /** 仅用于 duplicate 提示的邮箱（可选，绝不写日志） */
+  emailHint?: string | null;
+  /** 建议显示名 */
+  label?: string;
+  /**
+   * 写入账号库时由适配器提供的附加写入操作（例如 api 配置、观测等）。
+   * 若管理器合并到了既有账号，可返回实际写入的账号 ID，门面 done 会优先使用该 ID。
+   */
+  commitAccount: (opts: {
+    id: string;
+    dir: string;
+    place: AccountPlace;
+    label: string;
+    identityHash: string | null;
+    /** 需在同一事务中软移除/隐藏并迁到新账号的旧账号列表（无则空数组；换位置遇重复账号时原账号排第一） */
+    replaces: Array<{ key: AccountKey; hideIdentity?: string }>;
+  }) => string | void;
+}
+
+export interface AdapterLoginHandle {
+  /** 等待登录协议完成或失败 */
+  done: Promise<AdapterLoginOutcome>;
+  submitCode?(code: string): Promise<void> | void;
+  submitAnswer?(value: unknown): Promise<void> | void;
+  cancel(reason?: string): Promise<void> | void;
+  /** 清理端口转发、子进程等资源（幂等） */
+  cleanup?(): Promise<void> | void;
+}
+
+export interface AdapterInspection {
+  loggedIn: boolean;
+  identityHash: string | null;
+  emailHint?: string | null;
+}
+
+export interface AccountAdapter {
+  readonly kind: AccountKind;
+  readonly family: AccountFamily;
+  capabilities(hostOnlyEngines?: ReadonlySet<string>): AccountCapabilities;
+  /** 返回该类型在指定位置下的账号根目录 */
+  rootDir(place: AccountPlace): string;
+  /** 返回本机默认账号（id='default'）的真实目录；不支持本机默认账号的类型必须抛错 */
+  defaultAccountDir(): string;
+  /** 判断现有账号记录是否属于本适配器（用于区分 claude / api / kiro） */
+  ownsRecord(record: { family: AccountFamily; api?: { kind: string } }): boolean;
+  /** 读取目录登录有效性与身份（不写库、不弹窗口） */
+  inspectDir(dir: string, place: AccountPlace, accountId?: string): Promise<AdapterInspection>;
+  /** 启动登录协议（新账号已在 ctx.dir 建好带标记目录） */
+  beginLogin(ctx: AdapterLoginContext): Promise<AdapterLoginHandle>;
+  /** 委托原管理器执行移除（软移除、清理缓存、隐藏本机默认账号等） */
+  remove(accountId: string): Promise<void> | void;
+  /** 委托原管理器切换默认账号 */
+  setActive(accountId: string | null): Promise<void> | void;
+  /** 委托原管理器修改账号标签 */
+  setLabel(accountId: string, label: string): Promise<void> | void;
+  /** 连通性测试 */
+  test(accountId: string, opts?: { signal?: AbortSignal }): Promise<AccountTestResult>;
+  /** 留给 8c 的原始额度入口，不定义颜色和窗口分类（supportsQuota 为 false 的类型不提供） */
+  fetchRawQuota?(accountId: string, opts: { refresh?: boolean; signal?: AbortSignal }): Promise<RawQuotaResult>;
+  /** 拉取或列出模型 */
+  models(accountId: string, opts?: { fresh?: boolean }): Promise<CliModel[]>;
+  /** 类型特有动作（只接受 capabilities().actions 里声明过的名字） */
+  runAction<A extends AccountActionName>(
+    accountId: string,
+    action: A,
+    payload: AccountActionPayloadMap[A],
+  ): Promise<unknown>;
+}

@@ -4,7 +4,7 @@ import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { CodeBuddyAccountEntry } from '@cosyee/shared';
 import { CodeBuddyAccounts } from '../../../accounts/codebuddy.js';
-import type { CodeBuddyQuota } from '../../../delegate/usage/codebuddyUsage.js';
+import type { CodeBuddyQuota } from './requestUsage.js';
 import { StateStore } from '../../../workspaces.js';
 import { FakeCli, turn } from '../acp/fake.js';
 import { createCodeBuddyHost, locateCodeBuddy, type CodeBuddyHostOptions } from './host.js';

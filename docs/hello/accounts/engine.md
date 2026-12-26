@@ -11,7 +11,7 @@ paths:
   - server/src/engine/validate.ts
   - server/src/accounts/pi.ts
   - server/src/accounts/pi-status.ts
-  - server/src/delegate/piLevels.ts
+  - server/src/engine/adapters/pi/levels.ts
   - shared/src/models.ts
   - web/src/app/useEngineData.ts
   - web/src/ui/menus/modelMenuItems.ts
@@ -31,7 +31,7 @@ paths:
 - `Manager.engineList` 按「引擎:账号」缓存。Agy、Codex 查询失败或返回空表都保留旧表；无缓存时只有 Agy 用 `agyCaps.models()` 兜底展示，Codex 返回 `[]`。Pi 查询失败保留旧表，无缓存返回 `[]`；只有 `piModels` 回调成功返回 `[]` 才会用空表覆盖旧表，实际提供方解析为空走失败路径。Codex、Pi 按请求序号防止迟到响应覆盖新结果。 账号缺配置（没选网络、没登录等）导致取不到模型时，`validateEngineModels` 和交接、到点压缩直接报缺什么（409 或对应失败文案），不说“不支持模型”；其他错误不透出原文。
 - 默认设置、交接和显式带模型的换号请求经 `Manager.validateEngineModels` 按引擎加载目标账号模型表；缺表、空表或模型不在表中均拒绝，不能用展示兜底表通过。传了 effort 还须经 `validateEngineConfig` 按模型能力校验，见[引擎绑定](../engine/binding.md)。
 - 非 Claude 的 `POST /api/defaults` 调 `rememberEngineChoice`，Bootstrap 返回 `engineConfigs`。换号框按目标会话的引擎取[共享快照](account-snapshot.md)中的账号，展开模型下拉才加载目标账号的模型，优先读 engineConfigs 中的账号偏好，再用引擎默认值。服务端换号排空并等待退出，写新绑定后创建引擎并 loadSession。
-- Agy 先复制 `conversations/<nativeId>.db` 和存在的 -wal、-shm，源目录缺失的边文件从目标删除。新账号用原 id 调 session/load（`copyAgyConversation`、`engine/adapters/agy/`）。Pi 改 `PI_CODING_AGENT_DIR`，沿用原生文件。主会话启动前 `ensurePiCustomCapabilities`，用账号 models.json 的 sha256 指纹在空闲发送前经 `/cosyee-reload-models` 热重载模型配置，不重启进程，失败时要求重新打开会话（`engine/adapters/pi/`、`delegate/piLevels.ts`）。
+- Agy 先复制 `conversations/<nativeId>.db` 和存在的 -wal、-shm，源目录缺失的边文件从目标删除。新账号用原 id 调 session/load（`copyAgyConversation`、`engine/adapters/agy/`）。Pi 改 `PI_CODING_AGENT_DIR`，沿用原生文件。主会话启动前 `ensurePiCustomCapabilities`，用账号 models.json 的 sha256 指纹在空闲发送前经 `/cosyee-reload-models` 热重载模型配置，不重启进程，失败时要求重新打开会话（`engine/adapters/pi/`、`engine/adapters/pi/levels.ts`）。
 
 ### Codex
 

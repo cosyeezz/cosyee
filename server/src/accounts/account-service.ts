@@ -2,7 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import type {
   AccountDelta, AccountDeltaMessage, AccountFamily, AccountFamilyStates, AccountKey, AccountMutationResult,
-  AccountSnapshot, AccountUsage, KiroBalance, SubagentAccountOption, UsageInfo,
+  AccountPlace, AccountSnapshot, AccountUsage, KiroBalance, SubagentAccountOption, UsageInfo,
 } from '@cosyee/shared';
 import type { AccountSnapshots } from '../accountSnapshotRoute.js';
 import {
@@ -102,6 +102,7 @@ export class AccountService implements AccountSnapshots {
   private readonly receipts = new WeakMap<Promise<boolean>, Promise<boolean>>();
   private seedTask?: NodeJS.Immediate;
   private readonly removedNames = new Map<string, string>();
+  private readonly placeListeners = new Set<(keys: readonly AccountKey[]) => void>();
   private readonly pending = new Map<string, { generation: number; manual: boolean; controller: AbortController; result: Promise<Sample | null> }>();
   readonly purge: AccountSnapshots['purge'];
 
@@ -144,6 +145,7 @@ export class AccountService implements AccountSnapshots {
     clearTimeout(this.retry);
     clearImmediate(this.seedTask);
     this.seeds.clear();
+    this.placeListeners.clear();
     for (const { controller } of this.seeding.values()) controller.abort();
     for (const tasks of this.direct.values()) for (const controller of tasks) controller.abort();
   }
@@ -209,6 +211,22 @@ export class AccountService implements AccountSnapshots {
     return this.ready().accountUsage(key);
   }
   revision(): number { this.ready(); return this.version; }
+  placeOf(key: AccountKey): AccountPlace | null | undefined {
+    if (!this.open()) throw new Error('账号快照暂不可用');
+    return this.deps.db.placeOf(key);
+  }
+  setPlace(key: AccountKey, place: AccountPlace): AccountCommit | null {
+    if (!this.open()) throw new Error('账号快照暂不可用');
+    return this.deps.db.setPlace(key, place);
+  }
+  seedPlaces(entries: ReadonlyArray<{ key: AccountKey; place: AccountPlace }>): AccountCommit | null {
+    if (!this.open()) throw new Error('账号快照暂不可用');
+    return this.deps.db.seedPlaces(entries);
+  }
+  onPlaceChange(cb: (keys: readonly AccountKey[]) => void): () => void {
+    this.placeListeners.add(cb);
+    return () => { this.placeListeners.delete(cb); };
+  }
   refresh(key: AccountKey): Promise<boolean> {
     const target = this.targets.get(token(key));
     const work = this.collector.refresh(key);
@@ -459,6 +477,12 @@ export class AccountService implements AccountSnapshots {
       }
       this.publish(structuredClone(delta));
       if (claudeChanged && !this.stopped) this.notifyClaudeAccountsChanged();
+      if (event.places?.length && !this.stopped) {
+        const keys = structuredClone(event.places);
+        for (const fn of [...this.placeListeners]) {
+          try { fn(keys); } catch { console.error('[accounts] 账号位置变更通知失败'); }
+        }
+      }
     } catch {
       console.error('[accounts] 账号增量同步失败，重建快照');
       this.recover(event.revision);

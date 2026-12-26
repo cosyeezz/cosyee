@@ -4,7 +4,7 @@ import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { isLockedTool, type DelegateTuningPolicy, type EngineContextUsage, type ToolPolicy } from '@cosyee/shared';
 import { codeBuddyBuiltinModels } from '../../../codebuddy/native/codebuddy/models.js';
-import { DELEGATE_NATIVE_COMPACT_RATIO, nativeCompactTokens } from '../../../delegate/compact.js';
+import { DELEGATE_NATIVE_COMPACT_RATIO, nativeCompactTokens } from '../../shared/compact.js';
 import { fault, type DriverContext } from '../../contract.js';
 import { bridgeTool } from '../acp/policy.js';
 import type { Cli } from '../acp/rpc.js';

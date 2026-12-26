@@ -5,7 +5,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { cleanEnv } from '../cli/process.js';
-import { nativeCompactTokens } from '../delegate/compact.js';
+import { nativeCompactTokens } from '../engine/shared/compact.js';
 import { readObject, writePrivateJson } from './pi-status.js';
 
 /** 不能带进子进程的 Cosyee 内部变量（含 token / 本机服务地址）；与 codex-env.ts 同一口径 */

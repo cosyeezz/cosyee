@@ -2,6 +2,7 @@
 paths:
   - server/src/session/mailbox.ts
   - web/src/ui/composer/Composer.tsx
+  - server/src/engine/adapters/claude/control.ts
   - server/src/engine/spec.ts
   - server/src/engine/host/
   - server/src/engine/runtime/

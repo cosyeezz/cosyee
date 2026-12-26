@@ -50,7 +50,7 @@ import {
   resolveAgent,
 } from './agents.js';
 import { type BackendCompactResult, type BackendDefaults, BackendError, type BackendResult, type BackendRunOptions, type DelegateBackend } from './backend.js';
-import { COMPACT_HANDOFF_PROMPT, compactResumePrompt, delegateCompactTokens } from './compact.js';
+import { COMPACT_HANDOFF_PROMPT, compactResumePrompt, delegateCompactTokens } from '../engine/shared/compact.js';
 import { type GitRunner, taskContext } from './context.js';
 import {
   classifyFailure,

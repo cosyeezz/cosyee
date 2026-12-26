@@ -1,5 +1,5 @@
 // Pi 委派共用的账号类型与模型列表解析。
-import { parsePiModelList, type ParsePiModelOptions, type PiCapabilityMap, type PiThinkingLevel } from '../piLevels.js';
+import { parsePiModelList, type ParsePiModelOptions, type PiCapabilityMap, type PiThinkingLevel } from '../../engine/adapters/pi/levels.js';
 
 export type Obj = Record<string, unknown>;
 export const isObj = (v: unknown): v is Obj => typeof v === 'object' && v !== null && !Array.isArray(v);

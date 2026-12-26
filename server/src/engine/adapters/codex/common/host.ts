@@ -1,6 +1,7 @@
 import { lstat } from 'node:fs/promises';
 import path from 'node:path';
-import { REQUIRED_CAPS, type EngineAccountInfo } from '@cosyee/shared';
+import { ADAPTER_DECLARATIONS } from '../../declarations.js';
+import { ENGINE_LABELS, REQUIRED_CAPS, type EngineAccountInfo } from '@cosyee/shared';
 import { fault, type AccountSite, type AdoptedSession, type DriverProcess, type EngineAdapter,
   type GuestInstall, type Placement } from '../../../contract.js';
 import { isIsolatedDir } from '../../../../accounts/isolated.js';
@@ -58,7 +59,7 @@ type Migrate = (o: { sessionId: string; fromAccountId: string; toAccountId: stri
 export function createAdapter(type: Family, options: HostOptions, createDriver: EngineAdapter['createDriver'],
   root: (dir: string) => string, migrate: Migrate): CliAdapter {
   const codex = type === 'codex';
-  const label = codex ? 'Codex' : 'Antigravity';
+  const label = ENGINE_LABELS[type];
   const kind = codex ? 'thread' : 'session';
   const ref = (accountId: string) => ({ machine: options.machine, type, accountId });
   // 与旧账号菜单一致：list 时交给旧账号源按 probe:true 触发后台探测（旧源内部单飞与缓存），本层不自己起进程。
@@ -135,8 +136,7 @@ export function createAdapter(type: Family, options: HostOptions, createDriver: 
 
   return {
     type, label, icon: type, history: 'runtime', accounts, site, createDriver, watchAccounts: options.watchAccounts,
-    capabilities: [...REQUIRED_CAPS, 'steer', 'fork', 'compact', 'images', 'ask', 'plan', 'effort', 'quota', 'login',
-      ...codex ? ['rewind'] : []].map(id => ({ id, version: 1 })),
+    capabilities: [...REQUIRED_CAPS, ...ADAPTER_DECLARATIONS[type].optional].map(id => ({ id, version: 1 })),
     async defaultAccount({ preferDelegate }) {
       const entries = list();
       const all = await accounts(entries);

@@ -1,5 +1,6 @@
 import path from 'node:path';
-import { REQUIRED_CAPS } from '@cosyee/shared';
+import { ENGINE_LABELS, REQUIRED_CAPS } from '@cosyee/shared';
+import { ADAPTER_DECLARATIONS } from '../declarations.js';
 import { fault, type EngineAdapter, type GuestInstall, type NativeSessionRef } from '../../contract.js';
 import { AccountSites, type AccountOptions } from './accounts.js';
 import { createDriver } from './driver.js';
@@ -25,8 +26,7 @@ export interface ClaudeOptions extends AccountOptions {
   watchAccounts?(cb: () => void): () => void;
 }
 
-const capabilities = [...REQUIRED_CAPS, 'steer', 'rewind', 'fork', 'compact', 'images', 'ask',
-  'plan', 'effort', 'quota', 'login', 'subagents'].map(id => ({ id, version: 1 }));
+const capabilities = [...REQUIRED_CAPS, ...ADAPTER_DECLARATIONS.claude.optional].map(id => ({ id, version: 1 }));
 
 export function createClaudeAdapter(o: ClaudeOptions): EngineAdapter & Pick<AccountSites, 'loginProfile'> {
   const sites = new AccountSites(o);
@@ -46,7 +46,7 @@ export function createClaudeAdapter(o: ClaudeOptions): EngineAdapter & Pick<Acco
   }, o.messageMeta);
 
   return {
-    type: 'claude', label: 'Claude', icon: 'claude', capabilities, history: 'native',
+    type: 'claude', label: ENGINE_LABELS.claude, icon: 'claude', capabilities, history: 'native',
     accounts: () => sites.list(),
     defaultAccount: ({ preferDelegate }) => sites.defaultAccount(preferDelegate),
     watchAccounts: o.watchAccounts,

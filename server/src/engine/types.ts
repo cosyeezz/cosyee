@@ -1,4 +1,5 @@
 // 主会话引擎的公开面，由 engine/host/mainEngine.ts 实现，Manager 只通过它操作会话。
+import { MAIN_ENGINES, MAIN_ENGINE_IDS } from '@cosyee/shared';
 import type {
   PendingPrompt,
   PromptReply,
@@ -11,6 +12,7 @@ import type {
   CosyeeUserEvent,
   MainEngineId,
 } from '@cosyee/shared';
+import { ADAPTER_DECLARATIONS } from './adapters/declarations.js';
 import type { InflightPhase } from '../state.js';
 import type { DrainReason, RunnerHooks } from '../claude/runnerTypes.js';
 
@@ -43,55 +45,30 @@ export interface EngineCaps {
 /** 引擎事件回调：沿用 RunnerHooks 的全部事件，名字与语义不变 */
 export type EngineHooks = RunnerHooks;
 
-/** claude 引擎支持的 control request subtype */
-export const CLAUDE_CONTROL_REQUESTS = [
-  'apply_flag_settings',
-  'get_context_usage',
-  'get_settings',
-  'mcp_status',
-  'mcp_toggle',
-  'rename_session',
-] as const;
+export const CLAUDE_CONTROL_REQUESTS = ADAPTER_DECLARATIONS.claude.controls;
 
-export const claudeCaps: EngineCaps = {
-  steer: true,
-  rewind: 'native',
-  fork: true,
-  compact: 'native',
-  controlRequests: CLAUDE_CONTROL_REQUESTS,
-  images: true,
-  // 模型表按账号缓存，Manager.engineList 读取 cliModels.ts 的结果。
-  models: async () => [],
-};
-
-/** CodeBuddy、DeepSeek Harness、Kiro CLI 作主会话时的能力，与各自适配器声明的一致 */
-export const acpCaps: EngineCaps = {
-  steer: false,
-  rewind: false,
-  fork: false,
-  compact: 'native',
-  controlRequests: ['get_context_usage', 'get_settings', 'rename_session'],
-  images: false,
-  models: async () => [],
-};
-
-export const ACP_ENGINES = ['codebuddy', 'dsh', 'kirocli'] as const;
-export type AcpEngineId = (typeof ACP_ENGINES)[number];
+export type AcpEngineId = { [K in EngineId]: (typeof MAIN_ENGINES)[K]['acp'] extends true ? K : never }[EngineId];
+export const ACP_ENGINES: readonly AcpEngineId[] = MAIN_ENGINE_IDS.filter((id): id is AcpEngineId => MAIN_ENGINES[id].acp);
 /** 经 ACP 接入、只能由新引擎运行的三家 */
 export const isAcpEngine = (engine: string): engine is AcpEngineId => (ACP_ENGINES as readonly string[]).includes(engine);
 
-/** Agy、Codex、Pi 作主会话时的能力，steer / rewind / fork / images 与适配器声明一致（adapters/capabilities.test.ts 核对） */
-const nativeCaps = (rewind: EngineCaps['rewind'], compact: EngineCaps['compact']): EngineCaps => ({
-  steer: true, rewind, fork: true, compact, controlRequests: acpCaps.controlRequests, images: true, models: async () => [],
-});
-const MAIN_CAPS: Record<EngineId, EngineCaps> = {
-  claude: claudeCaps,
-  agy: nativeCaps(false, 'host'),
-  codex: nativeCaps('native', 'host'),
-  pi: nativeCaps('fork', 'native'),
-  codebuddy: acpCaps, dsh: acpCaps, kirocli: acpCaps,
-};
+function projectCaps(engine: EngineId): EngineCaps {
+  const { optional, rewindMode, compact, controls } = ADAPTER_DECLARATIONS[engine];
+  return {
+    steer: optional.includes('steer'),
+    rewind: optional.includes('rewind') && (rewindMode ?? 'native'),
+    fork: optional.includes('fork'),
+    compact,
+    controlRequests: controls,
+    images: optional.includes('images'),
+    models: async () => [],
+  };
+}
+
+const MAIN_CAPS = Object.fromEntries(MAIN_ENGINE_IDS.map(id => [id, projectCaps(id)])) as Record<EngineId, EngineCaps>;
 export const mainCaps = (engine: EngineId): EngineCaps => MAIN_CAPS[engine];
+export const claudeCaps = mainCaps('claude');
+export const acpCaps = mainCaps('codebuddy');
 
 export interface MainEngine {
   readonly engine: EngineId;

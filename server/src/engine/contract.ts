@@ -677,8 +677,8 @@ export interface VmStatus {
 
 export interface VmHost {
   status(): Promise<VmStatus>;
-  /** 安装、升级、启动；重复调用安全 */
-  ensure(o?: { onProgress?: (s: VmStatus) => void; signal?: AbortSignal }): Promise<void>;
+  /** 安装、升级、启动；重复调用安全。install 为 false 时不执行首次安装，未安装时直接报错且不标 fault */
+  ensure(o?: { onProgress?: (s: VmStatus) => void; signal?: AbortSignal; install?: boolean }): Promise<void>;
   /** 虚拟机内的管理命令，只给 H、I、K 组的内部代码用 */
   exec(
     argv: readonly string[],
@@ -686,7 +686,10 @@ export interface VmHost {
   ): Promise<{ code: number; stdout: string; stderr: string }>;
   spawn(argv: readonly string[]): DriverProcess;
   readonly paths: PathMap;
+  /** 停止虚拟机：先核实归属，在运行就关，不区分由谁启动 */
   stop(): Promise<void>;
+  /** 服务退出时最后调用：取消并等待在途的探测、启动和保活核查，之后不再探测、启动或执行命令；不触发停机 */
+  drain(): Promise<void>;
   onState(cb: (s: VmStatus) => void): () => void;
 }
 

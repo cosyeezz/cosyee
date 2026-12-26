@@ -16,7 +16,7 @@ import {
   parsePiThinkingLevels, piLevelToEffort, piModelsRevision, piReloadModelsExtensionSource,
   PI_RELOAD_MODELS_COMMAND, readPiCapabilitiesFromDir, supportedPiLevels,
   type PiCapabilityMap,
-} from '../../../delegate/piLevels.js';
+} from './levels.js';
 import { identityEnv } from '../codex/common/resources.js';
 import { PLAN_MCP_DENIED } from '../../resources/planMcp.js';
 import { shorten } from '../../shared/toolOutput.js';

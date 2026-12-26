@@ -2,7 +2,7 @@ import { getEventListeners } from 'node:events';
 import { PassThrough } from 'node:stream';
 import { setImmediate as tick } from 'node:timers/promises';
 import { afterEach, expect, it, onTestFinished, vi } from 'vitest';
-import { codexNativeSubagentArgs, versionLess } from '../../../delegate/codexProtocol.js';
+import { codexNativeSubagentArgs, versionLess } from './protocol.js';
 import { fault, type DriverContext, type DriverEvent, type DriverProcess, type DriverStart } from '../../contract.js';
 import { testDriverStart, type LegacyDriverStartInput } from '../../testing/specFixture.js';
 import { StartAttempt, trackStartSpawn } from '../../runtime/startAttempt.js';

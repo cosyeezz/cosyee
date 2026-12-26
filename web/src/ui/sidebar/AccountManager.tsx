@@ -5,7 +5,7 @@
 import './AccountManager.css';
 import { useEffect, useLayoutEffect, useRef, useState, useTransition, type ReactNode, type SyntheticEvent } from 'react';
 import { createPortal } from 'react-dom';
-import { DEFAULT_DELEGATE_MAX_RUNS, KIROCLI_NOT_INSTALLED } from '@cosyee/shared';
+import { DELEGATE_LABELS, DEFAULT_DELEGATE_MAX_RUNS, KIROCLI_NOT_INSTALLED } from '@cosyee/shared';
 import type { AccountDedupeResult, AccountEntry, AccountLastTest, AccountTestResult, AccountUsage, ApiModelMap, AccountFamily, AccountList, AgyAccountEntry, AgyAccountList, AgyTestResult, CodeBuddyAccountEntry, CodeBuddyAccountList, CodexAccountEntry, CodexAccountList, ComponentId, ComponentStatus, DelegateAccountGroup, DshAccountEntry, DshAccountList, PiAccountEntry, PiAccountList, ResetProbeStatus } from '@cosyee/shared';
 import { api, ApiError } from '../../core/api';
 import { BrandIcon } from '../icons/BrandIcon';
@@ -194,15 +194,7 @@ const REMOVE_NOTE = {
 const LOCAL_REMOVE_NOTE = '只从 Cosyee 中移除，不会删除或修改本机登录凭据';
 
 const DELEGATE_GROUP_LABEL: Record<string, string> = {
-  claude: 'Claude 订阅',
-  api: 'API',
-  kiro: 'Kiro',
-  kirocli: 'Kiro CLI',
-  agy: 'Antigravity',
-  codex: 'Codex',
-  codebuddy: 'CodeBuddy',
-  dsh: 'DeepSeek',
-  pi: 'Pi',
+  ...DELEGATE_LABELS, claude: 'Claude 订阅', api: 'API', kiro: 'Kiro',
 };
 
 function loginBlocksRemoval(snapshot: AccountSnapshot, { family, id }: AccountKey) {

@@ -4,7 +4,7 @@ import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { PI_CUSTOM_PROVIDER, PI_PROVIDERS } from '@cosyee/shared';
 import { ensurePiCompactionSettings, isPiStrippedVar, piAccountEnv } from './accounts/pi-env.js';
-import { DELEGATE_AUTO_COMPACT_TOKENS, nativeCompactTokens } from './delegate/compact.js';
+import { DELEGATE_AUTO_COMPACT_TOKENS, nativeCompactTokens } from './engine/shared/compact.js';
 import {
   buildPiThinkingLevelMap, decodeJwtPayload, ensurePiCustomCapabilities, fetchPiModelsCatalog, isPiAuthError,
   fetchPiModelsList, mergePiCustomModels, normalizeBaseUrl, normalizePiFetchResult, parseCredential, parseModelIds,

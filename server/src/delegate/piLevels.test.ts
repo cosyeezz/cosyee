@@ -6,7 +6,7 @@ import {
   parsePiThinkingLevels,
   piLevelToEffort,
   supportedPiLevels,
-} from './piLevels.js';
+} from '../engine/adapters/pi/levels.js';
 import { parsePiModels } from './parse/pi.js';
 
 const MODELS = {
