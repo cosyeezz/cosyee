@@ -18,13 +18,13 @@ export const CODEX_LOCKED_DISABLED_FEATURES: readonly string[] = CODEX_DELEGATE_
 );
 
 /** Codex 功能开关与原生工具的对应关系：任一对应工具为锁定工具时，delegateTuning.deny 不能关闭该开关 */
-const CODEX_FEATURE_TOOLS: Readonly<Record<string, readonly string[]>> = {
-  shell_tool: ['exec_command', 'write_stdin'],
-  view_image: ['view_image'],
-};
+const CODEX_FEATURE_TOOLS = new Map<string, readonly string[]>([
+  ['shell_tool', ['exec_command', 'write_stdin']],
+  ['view_image', ['view_image']],
+]);
 
 function isLockedCodexFeature(feature: string): boolean {
-  const tools = CODEX_FEATURE_TOOLS[feature];
+  const tools = CODEX_FEATURE_TOOLS.get(feature);
   return !!tools?.some(t => isLockedTool(t, 'codex'));
 }
 

@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import type { AccountRef, ConfigField, ConfigureResult, ConfigureSession } from '@cosyee/shared';
+import type { AccountRef, ConfigField, ConfigureResult, ConfigureSession, DelegateTuningPolicy, ResourcePolicy } from '@cosyee/shared';
 import { EngineFault, fault, type DriverPatch, type NativeSessionRef } from '../contract.js';
 import { accountKey, asFault, mergePolicy, normalizeTuning, resolveResources, supported, tuningEqual } from './common.js';
 import { migrateWithGate } from './gate.js';
@@ -18,6 +18,26 @@ async function switchAccount(s: Session, ref: AccountRef) {
       to: account.accountId, cwd: previous.cwd })) : undefined;
   await s.startSwitch(previous, { ...previous, account, native });
   s.egress(s.registry.placement.egress(account));
+}
+
+interface ResourceFlagPatch {
+  hasReadOnly: boolean;
+  readOnly: boolean | undefined;
+  hasTuning: boolean;
+  tuning: DelegateTuningPolicy | undefined;
+}
+
+function applyResourceFlags(base: ResourcePolicy | undefined, flags: ResourceFlagPatch): ResourcePolicy {
+  const next: ResourcePolicy = { ...base };
+  if (flags.hasReadOnly) {
+    if (flags.readOnly === undefined) delete next.readOnly;
+    else next.readOnly = flags.readOnly;
+  }
+  if (flags.hasTuning) {
+    if (flags.tuning === undefined) delete next.tuning;
+    else next.tuning = structuredClone(flags.tuning);
+  }
+  return next;
 }
 
 export async function configure(s: Session, patch: ConfigureSession): Promise<ConfigureResult> {
@@ -89,6 +109,7 @@ export async function configure(s: Session, patch: ConfigureSession): Promise<Co
     systemPrompt: r.systemPrompt,
     title: r.title,
     resources: r.resources,
+    revision: r.revision,
     tools: s.tools,
     restart: s.restart,
   };
@@ -104,17 +125,13 @@ export async function configure(s: Session, patch: ConfigureSession): Promise<Co
     }
     if (value.effective === 'next-start' && !value.enforced && s.live) s.restart = true;
   }
+  // 委派设置影响驱动启动参数，enforced 仅表示工具准入已收紧，改动时必须重启。
+  if (tuningChanged && s.live && !fields.tools?.error) s.restart = true;
   if ((hasReadOnly || hasTuning) && !fields.tools?.error) {
-    const next = { ...r.resources };
-    if (hasReadOnly) {
-      if (patch.resources?.readOnly === undefined) delete next.readOnly;
-      else next.readOnly = patch.resources.readOnly;
-    }
-    if (hasTuning) {
-      if (resources?.tuning === undefined) delete next.tuning;
-      else next.tuning = structuredClone(resources.tuning);
-    }
-    r.resources = next;
+    r.resources = applyResourceFlags(r.resources, {
+      hasReadOnly, readOnly: patch.resources?.readOnly,
+      hasTuning, tuning: resources?.tuning,
+    });
   }
   if (changes.resources && !fields.tools?.error) s.tools = new Set(changes.resources.cosyeeTools.map((t) => t.name));
   if (patch.title !== undefined) {
@@ -130,29 +147,24 @@ export async function configure(s: Session, patch: ConfigureSession): Promise<Co
         if (fields[key] && !fields[key].error) saved.resources = { ...saved.resources, [key]: r.resources?.[key] };
       }
       if ((hasReadOnly || hasTuning) && !fields.tools?.error) {
-        const next = { ...saved.resources };
-        if (hasReadOnly) {
-          if (r.resources?.readOnly === undefined) delete next.readOnly;
-          else next.readOnly = r.resources.readOnly;
-        }
-        if (hasTuning) {
-          if (r.resources?.tuning === undefined) delete next.tuning;
-          else next.tuning = structuredClone(r.resources.tuning);
-        }
-        saved.resources = next;
+        saved.resources = applyResourceFlags(saved.resources, {
+          hasReadOnly, readOnly: r.resources?.readOnly,
+          hasTuning, tuning: r.resources?.tuning,
+        });
       }
       if (fields.title) saved.title = r.title;
       r.revision = ++saved.revision;
     });
   } catch (error) {
-    // 落盘失败时还原内存记录，避免内存与持久化状态不一致。
+    // 落盘失败时还原内存记录；驱动已收到改动则标记重启以回到已保存设置。
     r.model = prevSnapshot.model;
     r.effort = prevSnapshot.effort;
     r.systemPrompt = prevSnapshot.systemPrompt;
     r.title = prevSnapshot.title;
     r.resources = prevSnapshot.resources;
+    r.revision = prevSnapshot.revision;
     s.tools = prevSnapshot.tools;
-    s.restart = prevSnapshot.restart;
+    s.restart = s.live && Object.keys(changes).length > 0 ? true : prevSnapshot.restart;
     throw error;
   }
   const revision = r.revision;
@@ -162,29 +174,18 @@ export async function configure(s: Session, patch: ConfigureSession): Promise<Co
       await s.start();
     } catch (error) {
       if ((hasReadOnly || hasTuning) && !fields.tools?.error) {
-        const next = { ...r.resources };
-        if (hasReadOnly) {
-          if (prevReadOnly === undefined) delete next.readOnly;
-          else next.readOnly = prevReadOnly;
+        const revert: ResourceFlagPatch = { hasReadOnly, readOnly: prevReadOnly, hasTuning, tuning: prevTuning };
+        try {
+          let nextRevision = r.revision;
+          s.saveConfiguration(r, saved => {
+            saved.resources = applyResourceFlags(saved.resources, revert);
+            nextRevision = ++saved.revision;
+          });
+          r.resources = applyResourceFlags(r.resources, revert);
+          r.revision = nextRevision;
+        } catch (revertError) {
+          s.registry.options?.log?.('warn', `配置重启失败后回滚保存失败: ${asFault(revertError).message}`);
         }
-        if (hasTuning) {
-          if (prevTuning === undefined) delete next.tuning;
-          else next.tuning = structuredClone(prevTuning);
-        }
-        r.resources = next;
-        s.saveConfiguration(r, saved => {
-          const savedNext = { ...saved.resources };
-          if (hasReadOnly) {
-            if (prevReadOnly === undefined) delete savedNext.readOnly;
-            else savedNext.readOnly = prevReadOnly;
-          }
-          if (hasTuning) {
-            if (prevTuning === undefined) delete savedNext.tuning;
-            else savedNext.tuning = structuredClone(prevTuning);
-          }
-          saved.resources = savedNext;
-          r.revision = ++saved.revision;
-        });
       }
       throw error;
     }

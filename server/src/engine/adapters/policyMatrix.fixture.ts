@@ -685,6 +685,9 @@ export function createFakeCodexDriver(workRoot: string) {
           } else if (msg.method === 'thread/start') {
             const tid = `thread-${++threadSeq}`;
             send({ id: msg.id, result: { thread: { id: tid, turns: [] }, model: 'gpt-5.5' } });
+          } else if (msg.method === 'thread/resume') {
+            const tid = String(msg.params?.threadId ?? `thread-${++threadSeq}`);
+            send({ id: msg.id, result: { thread: { id: tid, turns: [] }, model: 'gpt-5.5' } });
           } else if (msg.method === 'mcpServerStatus/list' || msg.method === 'hooks/list') {
             send({ id: msg.id, error: { code: -32601, message: 'Method not found' } });
           } else if (msg.method === 'config/read') {
@@ -759,8 +762,10 @@ export function createFakeAgyDriver(workRoot: string) {
           };
           if (msg.method === 'initialize') {
             send({ id: msg.id, result: { protocolVersion: 1 } });
-          } else if (msg.method === 'session/new') {
-            const sid = `agy-s-${++seq}`;
+          } else if (msg.method === 'session/new' || msg.method === 'session/load') {
+            const sid = msg.method === 'session/load'
+              ? String(msg.params?.sessionId ?? `agy-s-${++seq}`)
+              : `agy-s-${++seq}`;
             send({
               id: msg.id,
               result: {

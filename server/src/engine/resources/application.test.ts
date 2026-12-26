@@ -4,16 +4,23 @@ import os from 'node:os';
 import path from 'node:path';
 import { PassThrough } from 'node:stream';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import type { DriverContext, ResourceRequest } from '../contract.js';
+import { fault, type DriverContext, type DriverEvent, type DriverSession, type DriverStart, type EngineAdapter, type ResourceRequest } from '../contract.js';
 import { agyAgentForSpec } from '../adapters/agy/agents.js';
 import { codeBuddyArgs } from '../adapters/codebuddy/protocol.js';
 import { CodexPool } from '../adapters/codex/pool.js';
 import { DSH_DISABLED_PLUGINS, patchArgs as dshPatchArgs } from '../adapters/dsh/profile.js';
 import { kiroMeta } from '../adapters/kirocli/protocol.js';
+import {
+  EDIT_BRIDGE_PROBE_SPEC,
+  createFakeAgyDriver,
+  createFakeCodexDriver,
+} from '../adapters/policyMatrix.fixture.js';
 import { appResources } from '../host/appResources.js';
 import { createAppTools } from '../host/appTools.js';
 import { GenericDelegateBackend } from '../host/delegateBackend.js';
 import { configure } from '../runtime/operations.js';
+import type { Session as RuntimeSession } from '../runtime/session.js';
+import { createHostTestRegistry, createTestResources } from '../runtime/testing.js';
 import { setDelegateTuning } from '../../delegate/tuning.js';
 import { createResourceResolver } from './application.js';
 
@@ -340,7 +347,7 @@ describe('生产解析器传递 delegateTuning 与五家真实驱动生效', () 
         restart: false,
         tools: new Set<string>(),
         live: liveRunning ? {
-          configure: async () => { liveConfigures++; return {}; },
+          configure: async () => { liveConfigures++; return { tools: { effective: 'next-start' as const, enforced: true } }; },
         } : undefined,
         engine: {
           request: (rec: Record<string, unknown>) => ({
@@ -473,6 +480,269 @@ describe('生产解析器传递 delegateTuning 与五家真实驱动生效', () 
       expect((failEnv.saved.resources as { tuning?: unknown }).tuning).toEqual({ allow: ['schedule'] });
     } finally {
       setDelegateTuning(undefined);
+    }
+  });
+
+  const makeTestAdapter = (
+    type: 'agy' | 'codex',
+    startFn: (spec: DriverStart, emit: (e: DriverEvent) => void) => Promise<DriverSession>,
+  ): EngineAdapter => ({
+    type,
+    label: type,
+    icon: '',
+    capabilities: [],
+    history: 'runtime',
+    accounts: async () => [{ ref: { type, machine: 'local', accountId: 'a' }, label: 'a', state: 'ready', isDefault: true }],
+    defaultAccount: async () => 'a',
+    site: async () => ({ home: accountDir, env: {}, mounts: [] }),
+    guestInstall: async () => { throw fault('UNSUPPORTED', '不安装'); },
+    createDriver: async () => ({
+      probe: async () => ({ available: true }),
+      models: async () => [{ id: type === 'codex' ? 'gpt-5.5' : 'default', label: 'm', efforts: [] }],
+      quota: async () => null,
+      inventory: async () => ({ tools: [], mcp: [] }),
+      start: startFn,
+      release: async () => {},
+      dispose: async () => {},
+    }),
+  });
+
+  it('真实 Session + 真实 Agy/Codex 驱动：运行中改放行/清空/停用触发重启并更新启动参数，内容未变不重启', async () => {
+    const tools = appTools();
+    const scenarios = [
+      { type: 'agy' as const, allow1: 'schedule', allow2: 'update_steps', deny1: 'custom_deny' },
+      { type: 'codex' as const, allow1: 'goals', allow2: 'apps', deny1: 'custom_feat' },
+    ];
+    for (const sc of scenarios) {
+      const fake = sc.type === 'agy' ? createFakeAgyDriver(root) : createFakeCodexDriver(root);
+      let startCount = 0;
+      const adapter = makeTestAdapter(sc.type, async (spec, emit) => {
+        startCount++;
+        return fake.driver.start({
+          ...spec,
+          account: { accountId: 'a', home: accountDir, env: {} },
+          ...(sc.type === 'codex' ? { model: 'gpt-5.5' } : {}),
+        }, emit);
+      });
+      const registry = createHostTestRegistry([adapter], { resources: tools.resources });
+      try {
+        const eng = await registry.get(sc.type);
+        const s = (await eng.open({
+          cwd, kind: 'delegate', unattended: true,
+          resources: { tuning: { allow: [sc.allow1] } },
+        })) as unknown as RuntimeSession;
+        await s.warm();
+        expect(startCount).toBe(1);
+
+        // 内容未变：不重启
+        await s.configure({ resources: { tuning: { allow: [sc.allow1] } } });
+        expect(startCount).toBe(1);
+
+        // 改为 allow2：Agy/Codex 的 live.configure 返回 enforced:true，仍必须触发重启并更新启动参数
+        await s.configure({ resources: { tuning: { allow: [sc.allow2] } } });
+        expect(startCount).toBe(2);
+        if (sc.type === 'agy') {
+          const agentTools = (s.live as unknown as { agent?: { tools: string[] } })?.agent?.tools ?? [];
+          expect(agentTools).toContain(sc.allow2);
+          expect(agentTools).not.toContain(sc.allow1);
+        } else {
+          const args = (fake as ReturnType<typeof createFakeCodexDriver>).spawnArgs.at(-1) ?? [];
+          expect(args).toContain(`features.${sc.allow1}=false`);
+          expect(args).not.toContain(`features.${sc.allow2}=false`);
+        }
+
+        // 清空 tuning：触发重启且恢复默认启动参数
+        await s.configure({ resources: { tuning: {} } });
+        expect(startCount).toBe(3);
+        if (sc.type === 'agy') {
+          const agentTools = (s.live as unknown as { agent?: { tools: string[] } })?.agent?.tools ?? [];
+          expect(agentTools).not.toContain(sc.allow1);
+          expect(agentTools).not.toContain(sc.allow2);
+        } else {
+          const args = (fake as ReturnType<typeof createFakeCodexDriver>).spawnArgs.at(-1) ?? [];
+          expect(args).toContain(`features.${sc.allow1}=false`);
+          expect(args).toContain(`features.${sc.allow2}=false`);
+        }
+
+        // 停用一项（Codex）：触发重启且写入启动参数
+        if (sc.type === 'codex') {
+          await s.configure({ resources: { tuning: { deny: [sc.deny1] } } });
+          expect(startCount).toBe(4);
+          const args = (fake as ReturnType<typeof createFakeCodexDriver>).spawnArgs.at(-1) ?? [];
+          expect(args).toContain(`features.${sc.deny1}=false`);
+        }
+        await s.close();
+      } finally {
+        await registry.dispose();
+        await fake.driver.dispose();
+      }
+    }
+  });
+
+  it('保存失败后：内存/库/revision 一致，收紧只读、直发下一条消息、忙时落盘失败均按已保存设置重建驱动（主会话与委派各一）', async () => {
+    for (const kind of ['chat', 'delegate'] as const) {
+      const fake = createFakeCodexDriver(root);
+      let startCount = 0;
+      const adapter = makeTestAdapter('codex', async (spec, emit) => {
+        startCount++;
+        return fake.driver.start({
+          ...spec,
+          account: { accountId: 'a', home: accountDir, env: {} },
+          model: 'gpt-5.5',
+        }, emit);
+      });
+      const resources = createTestResources({ mcp: [], skills: [], cosyeeTools: [EDIT_BRIDGE_PROBE_SPEC] });
+      const registry = createHostTestRegistry([adapter], { resources });
+      try {
+        const eng = await registry.get('codex');
+        const s = (await eng.open({
+          cwd, kind, unattended: kind === 'delegate',
+          resources: { readOnly: true },
+        })) as unknown as RuntimeSession;
+        await s.warm();
+        expect(startCount).toBe(1);
+        const bridgeOf = () => (s.live as unknown as { bridge: { permits(name: string): boolean } }).bridge;
+        expect(bridgeOf().permits('matrix_edit_probe')).toBe(false);
+
+        const origSave = registry.store.save.bind(registry.store);
+        const failSaveOnce = () => {
+          registry.store.save = () => {
+            registry.store.save = origSave;
+            throw fault('INTERNAL', 'store-save-failed');
+          };
+        };
+
+        // 1. 尝试放开只读但保存失败：内存/库/revision 保持一致，s.restart 置真
+        const rev0 = s.record.revision;
+        failSaveOnce();
+        await expect(s.configure({ resources: { readOnly: false } })).rejects.toThrow('store-save-failed');
+        expect(s.record.resources?.readOnly).toBe(true);
+        expect(registry.store.get(s.sessionId)?.resources?.readOnly).toBe(true);
+        expect(s.record.revision).toBe(rev0);
+        expect(registry.store.get(s.sessionId)?.revision).toBe(rev0);
+        expect(s.restart).toBe(true);
+
+        // 2. 再次收紧只读：因 s.restart 为真，驱动重建，桥拒绝编辑
+        await s.configure({ resources: { readOnly: true } });
+        expect(startCount).toBe(2);
+        expect(s.restart).toBe(false);
+        expect(bridgeOf().permits('matrix_edit_probe')).toBe(false);
+
+        // 3. 再次保存失败后直接 send 下一条消息：prompt 前必须先按已保存设置重启驱动
+        failSaveOnce();
+        await expect(s.configure({ resources: { readOnly: false } })).rejects.toThrow('store-save-failed');
+        expect(s.restart).toBe(true);
+        const sendRes = await s.send({ messageId: `msg-${kind}-1`, content: [{ type: 'text', text: 'hello' }] });
+        expect(sendRes.state).toBe('started');
+        expect(startCount).toBe(3);
+        expect(s.restart).toBe(false);
+        expect(bridgeOf().permits('matrix_edit_probe')).toBe(false);
+        // 释放假驱动回合，等该轮结束
+        fake.releaseTurns();
+        for (let i = 0; i < 50 && s.busy; i++) await new Promise(r => setTimeout(r, 10));
+        expect(s.busy).toBe(false);
+
+        // 4. 忙的时候保存失败：不打断本回合，回合结束后自动重启
+        await s.send({ messageId: `msg-${kind}-2`, content: [{ type: 'text', text: 'busy' }] });
+        for (let i = 0; i < 50 && !s.busy; i++) await new Promise(r => setTimeout(r, 10));
+        expect(s.busy).toBe(true);
+        const startsBeforeBusy = startCount;
+        failSaveOnce();
+        await expect(s.configure({ resources: { readOnly: false } })).rejects.toThrow('store-save-failed');
+        expect(s.busy).toBe(true);
+        expect(s.restart).toBe(true);
+        expect(startCount).toBe(startsBeforeBusy);
+        fake.releaseTurns();
+        for (let i = 0; i < 100 && (s.busy || s.restart || startCount === startsBeforeBusy); i++) {
+          await new Promise(r => setTimeout(r, 10));
+        }
+        expect(s.busy).toBe(false);
+        expect(startCount).toBe(startsBeforeBusy + 1);
+        expect(s.restart).toBe(false);
+        expect(bridgeOf().permits('matrix_edit_probe')).toBe(false);
+
+        await s.close();
+      } finally {
+        await registry.dispose();
+        await fake.driver.dispose();
+      }
+    }
+  });
+
+  it('重启失败与重启+还原写库双失败：先写库再改内存、内存与库始终一致、抛原重启错误、后续 warm 使用库内设置', async () => {
+    for (const doubleFail of [false, true]) {
+      const starts: DriverStart[] = [];
+      let failNextStart = false;
+      const adapter = makeTestAdapter('codex', async (spec) => {
+        if (failNextStart) {
+          failNextStart = false;
+          throw fault('INTERNAL', 'driver-restart-failed');
+        }
+        starts.push(spec);
+        const live: DriverSession = {
+          native: spec.native ?? null,
+          configure: async () => ({ tools: { effective: 'next-start', enforced: true } }),
+          prompt: async () => {},
+          interrupt: async () => {},
+          reply: async () => ({ ok: true }),
+          inventory: async () => ({ tools: [], mcp: [] }),
+          close: async () => {},
+        };
+        return live;
+      });
+      const resources = createTestResources({ mcp: [], skills: [], cosyeeTools: [EDIT_BRIDGE_PROBE_SPEC] });
+      const registry = createHostTestRegistry([adapter], { resources });
+      try {
+        const eng = await registry.get('codex');
+        const s = (await eng.open({
+          cwd, kind: 'delegate', unattended: true,
+          resources: { readOnly: true, tuning: { allow: ['goals'] } },
+        })) as unknown as RuntimeSession;
+        await s.warm();
+        expect(starts.length).toBe(1);
+
+        const origSave = registry.store.save.bind(registry.store);
+        const revBefore = s.record.revision;
+        if (doubleFail) {
+          registry.store.save = (rec) => {
+            // 第一次 save（新值，revision === revBefore + 1）成功，第二次回滚 save 失败
+            if (rec.revision > revBefore + 1) throw fault('INTERNAL', 'revert-save-failed');
+            return origSave(rec);
+          };
+        }
+        failNextStart = true;
+
+        // 两种情况都必须抛出原来的重启错误，不被回滚保存错误顶替
+        await expect(s.configure({ resources: { readOnly: false, tuning: {} } }))
+          .rejects.toThrow('driver-restart-failed');
+        registry.store.save = origSave;
+
+        const dbRec = registry.store.get(s.sessionId)!;
+        expect(s.record.resources).toEqual(dbRec.resources);
+        expect(s.record.revision).toBe(dbRec.revision);
+        if (!doubleFail) {
+          expect(dbRec.resources?.readOnly).toBe(true);
+          expect(dbRec.resources?.tuning).toEqual({ allow: ['goals'] });
+        } else {
+          // 回滚写库失败时，内存与库保持等于用户这次要求的新值
+          expect(dbRec.resources?.readOnly).toBe(false);
+          expect(dbRec.resources?.tuning).toBeUndefined();
+        }
+
+        // 后续 warm() 使用的设置必须等于库里的设置
+        await s.warm();
+        const lastSpec = starts.at(-1)!;
+        if (!doubleFail) {
+          expect(lastSpec.resources.tuning).toEqual({ allow: ['goals'] });
+          expect(lastSpec.resources.cosyeeTools.map(t => t.name)).not.toContain('matrix_edit_probe');
+        } else {
+          expect(lastSpec.resources.tuning).toBeUndefined();
+          expect(lastSpec.resources.cosyeeTools.map(t => t.name)).toContain('matrix_edit_probe');
+        }
+        await s.close();
+      } finally {
+        await registry.dispose();
+      }
     }
   });
 });

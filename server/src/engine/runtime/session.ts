@@ -1739,6 +1739,7 @@ export class Session implements EngineSession {
   private async prompt(item: EngineQueueItem, queued: boolean,
       recovery?: { live: DriverSession; batch?: EngineQueueItem[]; continuation?: QueueRecovery; origin?: DeliveryOrigin },
       replyTo?: string, onUnconfirmed?: () => void): Promise<SendResult> {
+    if (!recovery?.live && !this.busy && this.live && this.restart) await this.stop();
     const live = recovery?.live ?? await this.start();
     this.checkDelivery();
     this.checkWritable();
@@ -2005,6 +2006,7 @@ export class Session implements EngineSession {
     if (input.content.some((part) => part.type === 'image')) supported(this.engine.has('images'));
     const revision = this.heldRevision;
     // 冷开未决时只把后项原序入队，不为排队启动新一代驱动。
+    if (!this.busy && this.live && this.restart && !(this.unknown.size && !this.failedStart)) await this.stop();
     const live = this.unknown.size && !this.failedStart ? this.live : await this.start();
     this.checkDelivery();
     this.checkWritable();

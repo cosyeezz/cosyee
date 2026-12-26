@@ -119,6 +119,33 @@ describe('各后端默认不变、覆盖生效', () => {
     expect(view.backends.codex.effective).toContain('custom_feat');
   });
 
+  it('codex：deny 传入原型继承属性名（constructor / toString / __proto__）不抛错，视图与驱动启动均正常', async () => {
+    const names = ['constructor', 'toString', '__proto__'] as const;
+    const t = sanitizeDelegateTuning({ extraDenied: { codex: [...names, 'shell_tool'] }, allowed: {} });
+    expect(() => codexDisabledFeatures({ deny: [...names, 'shell_tool'] })).not.toThrow();
+    const view = delegateTuningView(t);
+    expect(view.backends.codex.effective).not.toContain('shell_tool');
+    for (const n of names) {
+      expect(view.backends.codex.effective).toContain(n);
+    }
+    const { createFakeCodexDriver, makeSpec, resolveWithHost } = await import('./engine/adapters/policyMatrix.fixture.js');
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'cosyee-codex-proto-'));
+    const fake = createFakeCodexDriver(dir);
+    try {
+      const { resources } = await resolveWithHost(dir, 'codex', 'delegate', { delegateTuning: t });
+      const sess = await fake.driver.start(makeSpec(dir, 'delegate', { model: 'gpt-5.5', resources, unattended: true }), () => {});
+      await sess.close();
+      const args = fake.spawnArgs.at(-1) ?? [];
+      expect(args).not.toContain('features.shell_tool=false');
+      for (const n of names) {
+        expect(args).toContain(`features.${n}=false`);
+      }
+    } finally {
+      await fake.driver.dispose();
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
   it('codebuddy：settings.json 补上追加的、去掉可放开的、守住底线项，保留用户自己的', () => {
     const home = fs.mkdtempSync(path.join(os.tmpdir(), 'test-cb-tuning-'));
     try {
