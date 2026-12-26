@@ -233,6 +233,7 @@ describe('SessionMailbox', () => {
       const acc = await mb.accept({ sessionId: sid, messageId: `msg-${reason}`, text: reason, mode: 'later' });
       expect(acc).toEqual({ messageId: `msg-${reason}`, duplicate: false, held: [reason] });
       expect(delivered).not.toContain(`msg-${reason}`);
+      expect(mb.queue(sid)[0]?.held).toBe(reason);
 
       // 检查落盘的 heldReason 仅写 compact 或 restart，避免退回旧版本永久卡死
       const raw = store.pending(sid, true)[0]!;

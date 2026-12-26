@@ -155,7 +155,8 @@ function toProtocolHeld(reasons: readonly HoldReason[]): QueueItem['held'] {
   if (reasons.length === 0) return undefined;
   if (reasons.includes('handoff')) return 'handoff';
   if (reasons.includes('compact')) return 'compact';
-  // shared QueueItem.held 在第二段接线时再扩展 env；第一段保持协议类型不变，对外先映射到 restart。
+  if (reasons.includes('switch')) return 'switch';
+  if (reasons.includes('env')) return 'env';
   return 'restart';
 }
 

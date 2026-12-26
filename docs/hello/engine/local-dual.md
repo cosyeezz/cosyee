@@ -1,6 +1,7 @@
 ---
 paths:
   - server/src/session/mailbox.ts
+  - web/src/ui/composer/Composer.tsx
   - server/src/engine/spec.ts
   - server/src/engine/host/
   - server/src/engine/runtime/
@@ -49,6 +50,7 @@ paths:
 - appTools.ts 调用时复核会话、账号、目录、曝光范围和实时禁用。appResources.ts 读取提示词、技能和工具定义。ApplicationPlugins 在服务启动时准备内置文件，仅在同一同步渲染中复用已成功的资源扫描。使用时检查浏览器文档。资源、程序路径变更或部分失败后重新渲染。账号和权限每次单独判定。
 
 ## 踩坑
+- 信箱快照中的 `env`、`switch` 分别显示“虚拟机环境准备中”“正在切换账号”，可撤回，不可立即发送。未知暂扣按普通排队展示。不要用落盘的兼容字段 `heldReason` 拼快照。
 - 信箱的立即发送在中断前、预留前都检查暂扣：会话级暂扣拦全部，条目级只看目标和前面的消息。后面的暂扣不能阻止前面的消息立即发送。环境只看实时就绪状态。
 
 - `assemble.ts` 的 `directory()` 按账号经 `registry.placement.resolve(ref).mode === 'vm'` 决定取 `'sandbox'` 还是 `'host'` 站点（`codebuddy` 固定 `'host'`），不依赖全局 `vmMode` 或 `!!routing?.sandbox`；对 Agy/Pi 误传 `'host'` 会让虚拟机账号直接报「只能在虚拟机里使用」，也会在未选网络时遮蔽「请先为账号选择网络」。

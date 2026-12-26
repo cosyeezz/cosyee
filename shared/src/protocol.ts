@@ -3176,8 +3176,8 @@ export interface QueueItem {
   mode: QueueMode;
   /** 入队时间，毫秒时间戳 */
   at: number;
-  /** 暂存消息均可撤回。compact 等压缩完成，restart 等服务重启，handoff 仅用于快照，交接结束后发到原会话。 */
-  held?: 'compact' | 'restart' | 'handoff';
+  /** 暂存消息均可撤回。交接后发到原会话，环境就绪或换号完成后按顺序继续。 */
+  held?: 'compact' | 'restart' | 'handoff' | 'env' | 'switch';
 }
 
 // ───────────── 委派任务（cosyee MCP 的 delegate 系列工具） ─────────────
