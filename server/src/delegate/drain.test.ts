@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { DelegateDrain } from './drain.js';
-import { JobTable } from './job.js';
+import { JobTable, newGen } from './job.js';
 import type { Gen, Job } from './jobTypes.js';
 
 beforeEach(() => { vi.useFakeTimers(); });
@@ -15,7 +15,7 @@ function setup(...ids: string[]) {
     return job;
   });
   const host = {
-    jobs: () => jobs, closed: vi.fn(() => false), live: () => true,
+    jobs: () => jobs, closed: vi.fn(() => false), live: (_job: Job, _gen: Gen) => true,
     flushPersist: vi.fn(async () => {}), resumePaused: vi.fn(),
     pause: vi.fn((job: Job, _gen: Gen, bucket: 'paused' | 'forced') => {
       job.state = 'paused';
@@ -65,6 +65,22 @@ it('取消放行全部等待者，清标记，返回未落定报告，停止强�
   expect(host.resumePaused).toHaveBeenCalledOnce();
   expect(host.pause).not.toHaveBeenCalled();
   expect(await p).toEqual({ paused: [], forced: [], finished: [] });
+});
+
+it('已作废的旧代既不把任务移出排空观察，也不清掉新代的待取消标记', async () => {
+  const { jobs: [job], host, drain, begin } = setup('a');
+  const old = job.gen;
+  job.gen = newGen();
+  host.live = (_job, gen) => gen === job.gen;
+  const report = vi.fn();
+  void begin().then(report);
+  expect(await drain.waitRelease(job, old)).toBe(false);
+  drain.scheduleCancel(job, old, new AbortController());
+  await vi.advanceTimersByTimeAsync(0);
+  expect(job.drainCancelScheduled).toBe(true);
+  expect(report).not.toHaveBeenCalled();
+  await vi.advanceTimersByTimeAsync(20);
+  expect(report).toHaveBeenCalledWith({ paused: [], finished: [], forced: ['a'] });
 });
 
 it('关闭时放行但不续跑，关闭后排空直接返回空报告', async () => {
