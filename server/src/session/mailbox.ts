@@ -387,6 +387,22 @@ export class SessionMailbox extends DeliveryLane implements Mailbox {
   }
   private readonly continuations = new Map<string, readonly EngineQueueItem[]>();
   private readonly scheduled = new Set<string>();
+  private readonly carrying = new Map<string, symbol>();
+
+  carryRecovery(id: string) {
+    const permit = this.continuations.get(id);
+    const port = this.engines.get(id);
+    const token = Symbol();
+    if (permit && port) {
+      this.continuations.delete(id);
+      this.carrying.set(id, token);
+    }
+    return () => {
+      if (this.carrying.get(id) !== token || !permit || !port) return;
+      this.carrying.delete(id);
+      if (port.valid() && this.engines.get(id) === port) this.continuations.set(id, permit);
+    };
+  }
 
   detach(id: string) {
     this.engines.delete(id);
@@ -396,6 +412,7 @@ export class SessionMailbox extends DeliveryLane implements Mailbox {
 
   invalidateRecovery(id: string) {
     this.credentials.delete(id);
+    this.carrying.delete(id);
     this.continuations.delete(id);
   }
 
@@ -426,7 +443,7 @@ export class SessionMailbox extends DeliveryLane implements Mailbox {
       this.rejectFirst(id, item);
       throw fault('CONFLICT', '回合已结束');
     }
-    if (behind && !held) this.wakeHead(id);
+    if (behind && !held && port.valid()) this.wakeHead(id);
     return { state: 'queued' };
   }
 

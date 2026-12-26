@@ -845,7 +845,7 @@ it('同轮两次插话返回不等于消费，活跃占用不可重发，明确�
   } finally { await h.dispose(); }
 });
 
-it('临时会话的直发、插话和系统发送以及持久会话未受理暂扣票均不留投递凭证', async () => {
+it('临时会话直发、插话和系统发送以及持久会话受理前的暂扣均不留投递凭证', async () => {
   const file = database();
   const f = fixture(true, { database: file });
   const db = new DatabaseSync(file);
@@ -873,20 +873,20 @@ it('临时会话的直发、插话和系统发送以及持久会话未受理暂�
     clean();
     await engine.open({ sessionId: 's', cwd: f.cwd });
     const s = await f.registry.session('s');
-    s.compactHeld.hold(msg('held'), undefined, 'ticket');
-    expect(s.compactHeld.any()).toBe(true);
+    await s.registry.mailbox.hold('s', 'compact');
+    expect(s.store.seen('s', 'held')).toBe(false);
     expect(s.state().queue).toEqual([]);
     clean();
     const cold = await open(file);
     try {
-      expect(cold.s.compactHeld.any()).toBe(false);
+      expect(cold.store.seen('s', 'held')).toBe(false);
       expect(cold.s.state().queue).toEqual([]);
       await cold.s.resumeQueue(() => true);
       expect(cold.prompts).toEqual([]);
     } finally { await cold.dispose(); }
-    s.compactHeld.settle('held', 'ticket', false);
-    s.compactHeld.settle('held', 'ticket', true);
-    expect(s.compactHeld.any()).toBe(false);
+    await s.registry.mailbox.release('s', 'compact');
+    await s.registry.mailbox.release('s', 'compact');
+    expect(s.store.seen('s', 'held')).toBe(false);
     expect(s.state().queue).toEqual([]);
     expect(f.requests).toHaveLength(2);
     clean();

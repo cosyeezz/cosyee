@@ -8,6 +8,9 @@ import { fixture } from './fake-adapter.js';
 
 const { DatabaseSync }: typeof import('node:sqlite') = createRequire(import.meta.url)('node:sqlite');
 const msg = (messageId: string): EngineMessage => ({ messageId, content: [{ type: 'text', text: messageId }] });
+const pending = (id: string): EngineQueueItem => ({ ...msg(id), mode: 'queue', at: 1 });
+const compact: EngineQueueItem = { ...pending('a'), state: 'held', heldReason: 'compact' };
+const restart = (id: string): EngineQueueItem => ({ ...pending(id), state: 'held', heldReason: 'restart' });
 const cleanups: (() => Promise<void>)[] = [];
 afterEach(async () => {
   for (const cleanup of cleanups.splice(0).reverse()) await cleanup();
@@ -22,24 +25,32 @@ function host(database = join(process.env.COSYEE_HOME!, randomUUID() + '.sqlite'
   return { f, database, notifications };
 }
 
-async function setup(options: {
-  ephemeral?: boolean;
-  interrupted?: EngineQueueItem[];
-  hooks?: Parameters<typeof interceptDriver>[1];
+async function setup(initial?: EngineQueueItem[], options: {
+  ephemeral?: boolean; interrupted?: boolean; starting?(): void; accept?(ids: string[]): void;
 } = {}) {
   const h = host();
   const { f } = h;
-  const { store } = f.registry;
-  if (options.interrupted) {
+  const { store, mailbox: box } = f.registry;
+  const create = f.adapter.createDriver;
+  f.adapter.createDriver = async ctx => {
+    const driver = await create(ctx);
+    const start = driver.start;
+    driver.start = async (spec, emit) => {
+      const live = await start(spec, emit);
+      options.starting?.();
+      return { ...live, async prompt(request) {
+        if (options.accept) return options.accept(request.messages.map(item => item.messageId));
+        await live.prompt(request);
+      } };
+    };
+    return driver;
+  };
+  if (initial) {
     const account = { type: f.type, machine: f.registry.machine, accountId: 'a' };
-    store.save({ sessionId: 's', kind: 'chat', account, cwd: f.cwd, model: 'one',
-      revision: 0, createdAt: 1, lastActiveAt: 1 });
-    store.start('s', { turnId: 'old', startedBy: 'engine', startedAt: 1, messageIds: [] });
-    for (const item of options.interrupted) store.enqueue('s', item);
-  } else {
-    if (options.hooks) interceptDriver(f, options.hooks);
-    await (await f.registry.get(f.type)).open({ sessionId: 's', cwd: f.cwd, ephemeral: options.ephemeral });
-  }
+    store.save({ sessionId: 's', kind: 'chat', account, cwd: f.cwd, model: 'one', revision: 0, createdAt: 1, lastActiveAt: 1 });
+    if (options.interrupted) store.start('s', { turnId: 'old', startedBy: 'engine', startedAt: 1, messageIds: [] });
+    for (const item of initial) store.enqueue('s', item);
+  } else await (await f.registry.get(f.type)).open({ sessionId: 's', cwd: f.cwd, ephemeral: options.ephemeral });
   const s = await f.registry.session('s');
   const queued = (...ids: string[]) => {
     const queue = s.state().queue;
@@ -47,63 +58,76 @@ async function setup(options: {
     expect(store.pending('s')).toEqual(options.ephemeral ? [] : queue);
   };
   const sent = () => f.requests.map(request => request.messages.map(item => item.messageId));
-  return { ...h, store, s, held: s.compactHeld, queued, sent };
+  return { ...h, store, s, box, queued, sent };
 }
 
-it('受理前只有内存票据，另一个从文件加载的句柄看不到它', async () => {
-  const { held, database, store, queued, notifications } = await setup();
-  held.hold(msg('a'), undefined, 'ticket');
-  expect(held.any()).toBe(true);
+it('受理前只有会话暂扣，另一个从文件加载的句柄看不到未受理消息', async () => {
+  const { box, database, store, queued, notifications } = await setup();
+  await box.hold('s', 'compact');
   queued();
   expect(store.seen('s', 'a')).toBe(false);
   expect(notifications).toEqual([]);
   const cold = host(database);
   const restored = await cold.f.registry.session('s');
-  expect(restored.compactHeld.any()).toBe(false);
+  expect(restored.accepted('a')).toBe(false);
   expect(restored.state().queue).toEqual([]);
   await restored.resumeQueue(() => true);
   expect(cold.f.requests).toEqual([]);
 });
 
-it('受理才发布并持久化；撤回票据或已受理消息后，迟到受理都不能复活', async () => {
-  const { held, s, queued, notifications } = await setup();
-  held.hold(msg('a'), undefined, 'first');
-  expect(held.take('a')).toEqual(msg('a'));
-  held.settle('a', 'first', true);
-  held.hold(msg('b'), undefined, 'second');
-  held.settle('b', 'second', false);
-  held.settle('b', 'second', true);
+it('受理才发布并持久化；撤回后迟到同号受理不能复活', async () => {
+  const { box, s, queued, notifications } = await setup();
+  await box.hold('s', 'compact');
+  expect(await s.unqueue('a')).toBe(false);
+  expect(await box.cancel('s', 'b')).toMatchObject({ ok: false, code: 404 });
   queued();
   expect(notifications).toEqual([]);
-  held.hold(msg('c'), undefined, 'third');
-  held.settle('c', 'third', true);
+  expect(await s.send(msg('c'))).toEqual({ state: 'queued' });
   queued('c');
   expect(s.state().queue).toMatchObject([{ state: 'held', heldReason: 'compact' }]);
   expect(await s.unqueue('c')).toBe(true);
-  held.settle('c', 'third', true);
+  expect(await s.send(msg('c'))).toEqual({ state: 'duplicate' });
   queued();
   expect(notifications).toEqual([['c'], []]);
 });
 
 it('压缩暂扣挡住普通发送且不能立即发送；放行后按原序逐条单投', async () => {
-  const { held, s, queued, sent } = await setup();
-  held.hold(msg('a'));
-  expect(await s.send(msg('b'))).toEqual({ state: 'queued' });
-  held.hold(msg('c'));
+  const { box, s, queued, sent } = await setup();
+  await box.hold('s', 'compact');
+  for (const id of ['a', 'b', 'c']) expect(await s.send(msg(id))).toEqual({ state: 'queued' });
   await expect(s.sendNow('a')).rejects.toMatchObject({ code: 'CONFLICT' });
   await nextTurn();
   queued('a', 'b', 'c');
   expect(sent()).toEqual([]);
-  held.release('send');
-  held.release('send');
+  await box.release('s', 'compact');
+  await box.release('s', 'compact');
   await nextTurn();
   expect(sent()).toEqual([['a'], ['b'], ['c']]);
   queued();
 });
 
+it.each([['compact', 'handoff'], ['compact', 'switch'], ['compact', 'restart'],
+  ['handoff', 'switch'], ['handoff', 'restart'], ['switch', 'restart']] as const)('%s 转 %s 先加后解，新消息已落库但不提前投', async (first, second) => {
+  const { box, s, queued, sent } = await setup();
+  await box.hold('s', first);
+  await s.send(msg('a'));
+  await box.hold('s', second);
+  await s.send(msg('b'));
+  queued('a', 'b');
+  for (const entry of s.state().queue) expect(entry.meta?.holdReasons).toEqual(expect.arrayContaining([first, second]));
+  await box.release('s', first);
+  await nextTurn();
+  queued('a', 'b');
+  expect(sent()).toEqual([]);
+  await box.release('s', second);
+  await nextTurn();
+  expect(sent()).toEqual([['a'], ['b']]);
+  queued();
+});
+
 it('撤去暂扣队首即继续交付后面的普通消息', async () => {
-  const { held, s, queued, sent } = await setup();
-  held.hold(msg('a'));
+  const { s, queued, sent } = await setup([compact]);
+  await s.warm();
   await s.send(msg('b'));
   await nextTurn();
   expect(sent()).toEqual([]);
@@ -113,11 +137,9 @@ it('撤去暂扣队首即继续交付后面的普通消息', async () => {
   queued();
 });
 
-it('转为重启暂扣后系统直投不吸收队列，下一次普通发送才按原序放行', async () => {
-  const { held, s, queued, sent } = await setup();
-  held.hold(msg('a'));
-  await s.send(msg('b'));
-  held.release('restart');
+it('重启暂扣后系统直投不吸收队列，下一次普通发送才按原序放行', async () => {
+  const { s, queued, sent } = await setup([restart('a')]);
+  await s.send({ ...msg('b'), source: 'peer' });
   await nextTurn();
   expect(sent()).toEqual([]);
   queued('a', 'b');
@@ -133,56 +155,73 @@ it('转为重启暂扣后系统直投不吸收队列，下一次普通发送才�
 });
 
 it('第二条更新失败时整批回滚，内存与通知均不提前变化', async () => {
-  const { held, s, database, queued, notifications, sent } = await setup();
+  const { box, s, database, queued, notifications, sent } = await setup();
   await s.warm();
-  held.hold(msg('a'));
-  held.hold(msg('b'));
+  await box.hold('s', 'compact');
+  await s.send(msg('a'));
+  await s.send(msg('b'));
   const before = structuredClone(s.state().queue);
   const db = new DatabaseSync(database);
   try {
     db.exec(`CREATE TRIGGER reject_second BEFORE UPDATE OF item ON inputs
       WHEN OLD.s='s' AND OLD.id='b' BEGIN SELECT RAISE(ABORT,'拒绝第二条更新'); END;`);
-    expect(() => held.release('send')).toThrow();
+    await expect(box.release('s', 'compact')).rejects.toThrow();
     await nextTurn();
     expect(s.state().queue).toEqual(before);
     queued('a', 'b');
     expect(notifications).toEqual([['a'], ['a', 'b']]);
     expect(sent()).toEqual([]);
     db.exec('DROP TRIGGER reject_second');
-    held.release('send');
+    await box.release('s', 'compact');
     await nextTurn();
     expect(sent()).toEqual([['a'], ['b']]);
     queued();
   } finally { db.close(); }
 });
 
-it('换号受理写入失败保留旧项与票据，同票重试只发布一次替换', async () => {
-  const { held, database, queued, notifications, store } = await setup();
-  held.hold(msg('old'));
-  held.hold(msg('new'), 'old', 'ticket');
+it.each(['switch', 'restart'] as const)('%s 暂扣中用户消息插入失败不改原件，同号重试只发布一次完整入队', async reason => {
+  const { box, s, database, store, queued, notifications, sent } = await setup(reason === 'restart' ? [restart('a'), restart('b')] : []);
+  await s.warm();
+  if (reason === 'switch') {
+    await box.hold('s', reason);
+    await s.send(msg('a'));
+    await s.send(msg('b'));
+  }
+  const before = s.state().queue;
+  expect(before.map(item => item.heldReason)).toEqual(['restart', 'restart']);
+  queued('a', 'b');
+  const offset = notifications.length;
   const db = new DatabaseSync(database);
   try {
-    db.exec(`CREATE TRIGGER reject_new BEFORE INSERT ON inputs
-      WHEN NEW.s='s' AND NEW.id='new' BEGIN SELECT RAISE(ABORT,'拒绝替换'); END;`);
-    expect(() => held.settle('new', 'ticket', true)).toThrow();
-    queued('old');
+    db.exec(`CREATE TRIGGER reject_user BEFORE INSERT ON inputs
+      WHEN NEW.s='s' AND NEW.id='new' BEGIN SELECT RAISE(ABORT,'拒绝新用户消息'); END;`);
+    await expect(s.send(msg('new'))).rejects.toMatchObject({ code: 'INTERNAL' });
+    await nextTurn();
+    expect(s.state().queue).toEqual(before);
+    expect(store.pending('s')).toEqual(before);
     expect(store.seen('s', 'new')).toBe(false);
-    expect(notifications).toEqual([['old']]);
-    db.exec('DROP TRIGGER reject_new');
-    held.settle('new', 'ticket', true);
-    held.settle('new', 'ticket', true);
-    queued('new');
-    expect(notifications).toEqual([['old'], ['new']]);
+    expect(notifications.slice(offset)).toEqual([]);
+    expect(s.busy).toBe(false);
+    expect(sent()).toEqual([]);
+    db.exec('DROP TRIGGER reject_user');
+    expect(await s.send(msg('new'))).toEqual({ state: 'queued' });
+    expect(await s.send(msg('new'))).toEqual({ state: 'duplicate' });
+    await nextTurn();
+    if (reason === 'restart') {
+      expect(notifications.slice(offset)).toEqual([['a', 'b', 'new'], ['b', 'new'], ['new'], []]);
+      expect(sent()).toEqual([['a'], ['b'], ['new']]);
+      queued();
+    } else {
+      expect(notifications.slice(offset)).toEqual([['a', 'b', 'new']]);
+      queued('a', 'b', 'new');
+    }
   } finally { db.close(); }
 });
 
-const pending = (id: string): EngineQueueItem => ({ ...msg(id), mode: 'queue', at: 1 });
-const compact: EngineQueueItem = { ...pending('a'), state: 'held', heldReason: 'compact' };
-const restart: EngineQueueItem = { ...pending('c'), state: 'held', heldReason: 'restart' };
-
 it.each(['订阅', '中断'])('%s恢复不能误发加载后同句柄新增的暂扣', async mode => {
-  const { held, s, queued, sent } = await setup({ interrupted: [] });
-  held.hold(msg('new'));
+  const { box, s, queued, sent } = await setup([], { interrupted: mode === '中断' });
+  await box.hold('s', 'compact');
+  await s.send(msg('new'));
   if (mode === '订阅') await s.resumeQueue(() => true);
   else await s.resumeInterrupted('old', '续接', () => true);
   await nextTurn();
@@ -191,7 +230,7 @@ it.each(['订阅', '中断'])('%s恢复不能误发加载后同句柄新增的�
 });
 
 it('冷中断续接将已加载的两类暂扣和普通消息按原序合并一次', async () => {
-  const { s, f, queued, store } = await setup({ interrupted: [compact, pending('b'), restart] });
+  const { s, f, queued, store } = await setup([compact, pending('b'), restart('c')], { interrupted: true });
   await s.resumeInterrupted('old', '续接', () => true);
   await nextTurn();
   expect(f.requests).toHaveLength(1);
@@ -204,8 +243,8 @@ it('冷中断续接将已加载的两类暂扣和普通消息按原序合并一�
 });
 
 it('冷中断队列中间有 started 时整队不交付，保留原中断', async () => {
-  const interrupted: EngineQueueItem[] = [compact, { ...pending('b'), state: 'started' }, restart];
-  const { s, queued, sent, store } = await setup({ interrupted });
+  const interrupted: EngineQueueItem[] = [compact, { ...pending('b'), state: 'started' }, restart('c')];
+  const { s, queued, sent, store } = await setup(interrupted, { interrupted: true });
   await s.resumeInterrupted('old', '续接', () => true);
   await nextTurn();
   expect(sent()).toEqual([]);
@@ -214,188 +253,26 @@ it('冷中断队列中间有 started 时整队不交付，保留原中断', asyn
   queued('a', 'b', 'c');
 });
 
-it('临时会话的暂扣、去重和放行只在内存中生效', async () => {
-  const { held, s, store, queued, sent } = await setup({ ephemeral: true });
+it.each(['普通', '系统'])('临时会话%s直投期间只在内存排队、去重和放行', async mode => {
+  const { f, s, store, queued, sent, notifications } = await setup(undefined, { ephemeral: true });
   await s.warm();
-  held.hold(msg('a'), undefined, 'ticket');
-  held.settle('a', 'ticket', true);
-  expect(await s.send(msg('a'))).toEqual({ state: 'duplicate' });
-  queued('a');
-  expect(store.seen('s', 'a')).toBe(false);
-  held.release('send');
-  await nextTurn();
-  expect(sent()).toEqual([['a']]);
-  queued();
-  expect(store.get('s')).toBeUndefined();
-  expect(store.seen('s', 'a')).toBe(false);
-});
-
-it('另一句柄已改写第二条时，旧队列放行冲突并回滚第一条', async () => {
-  const { s, held, database, store, notifications, sent } = await setup();
-  held.hold(msg('a'));
-  held.hold(msg('b'));
+  f.script([{ kind: 'gate', id: 'retry' }]);
+  if (mode === '系统') await s.send({ ...msg('retry'), source: 'system' }, () => true);
+  else await s.send(msg('retry'));
+  expect(await s.send(msg('a'))).toEqual({ state: 'queued' });
   const before = s.state().queue;
-  const other = await host(database).f.registry.session('s');
-  const content = msg('新版').content;
-  other.compactHeld.hold({ messageId: 'b', content });
-  const latest = [before[0], { ...before[1], content }];
-  expect(store.pending('s')).toEqual(latest);
-
-  expect(() => held.release('send')).toThrow(expect.objectContaining({ code: 'CONFLICT' }));
-  await nextTurn();
-  expect(store.pending('s')).toEqual(latest);
-  expect(s.state().queue).toEqual(before);
-  expect(notifications).toEqual([['a'], ['a', 'b']]);
-  expect(sent()).toEqual([]);
-});
-
-function interceptDriver(f: ReturnType<typeof host>['f'], hooks: {
-  starting?(): void;
-  accept?(ids: string[]): void;
-}) {
-  const create = f.adapter.createDriver;
-  f.adapter.createDriver = async ctx => {
-    const driver = await create(ctx);
-    const start = driver.start;
-    driver.start = async (spec, emit) => {
-      const live = await start(spec, emit);
-      hooks.starting?.();
-      return { ...live, async prompt(request) {
-        if (hooks.accept) return hooks.accept(request.messages.map(item => item.messageId));
-        await live.prompt(request);
-      } };
-    };
-    return driver;
-  };
-}
-
-it.each(['队首', '批次'])('%s已受理但尚未开轮时不能放行、撤回或替换其中的暂扣', async mode => {
-  const interrupted = mode === '队首' ? [compact] : [pending('b'), compact];
-  const { f, s, held, store, notifications, queued } = await setup({ interrupted });
-  const prompts: string[][] = [];
-  interceptDriver(f, { accept: ids => prompts.push(ids) });
-  if (mode === '队首') await s.resumeQueue(() => true);
-  else await s.resumeInterrupted('old', '续接', () => true);
-  expect(prompts).toEqual(mode === '队首' ? [['a']] : [[expect.any(String), 'b', 'a']]);
-  expect(s.busy).toBe(true);
-
-  const conflict = expect.objectContaining({ code: 'CONFLICT' });
-  expect(() => held.release('send')).toThrow(conflict);
-  expect(() => held.take('a')).toThrow(conflict);
-  expect(() => held.hold(msg('new'), 'a')).toThrow(conflict);
-  expect(await s.unqueue('a')).toBe(false);
-  expect(s.state().queue).toEqual(interrupted);
-  queued(...interrupted.map(item => item.messageId));
-  expect(store.seen('s', 'new')).toBe(false);
-  expect(notifications).toEqual([]);
-  expect(prompts).toHaveLength(1);
-});
-
-it.each(['临时票', '已受理'])('等待驱动启动时出现同号%s，普通发送复查后不重复投递', async phase => {
-  const { f, s, held, store, notifications, queued, sent } = await setup({ interrupted: [] });
-  const content = msg('暂扣内容').content;
-  interceptDriver(f, { starting() {
-    held.hold({ messageId: 'a', content }, undefined, 'ticket');
-    if (phase === '已受理') held.settle('a', 'ticket', true);
-  } });
-
-  expect(await s.send(msg('a'))).toEqual({ state: 'duplicate' });
-  expect(sent()).toEqual([]);
-  if (phase === '临时票') {
-    queued();
-    expect(store.seen('s', 'a')).toBe(false);
-    expect(notifications).toEqual([]);
-    held.settle('a', 'ticket', true);
-  }
-  queued('a');
-  expect(s.state().queue).toMatchObject([{ content, heldReason: 'compact' }]);
-  expect(notifications).toEqual([['a']]);
-  held.release('send');
-  await nextTurn();
-  expect(sent()).toEqual([['a']]);
-  queued();
-});
-
-it('用户消息插入失败不放行重启暂扣，同号重试只发布一次完整入队', async () => {
-  const { s, held, database, store, queued, notifications, sent } = await setup();
-  await s.warm();
-  held.hold(msg('a'));
-  held.hold(msg('b'));
-  held.release('restart');
-  const before = s.state().queue;
-  expect(before.map(item => item.heldReason)).toEqual(['restart', 'restart']);
-  queued('a', 'b');
-  const offset = notifications.length;
-  const user = msg('new');
-  const db = new DatabaseSync(database);
-  try {
-    db.exec(`CREATE TRIGGER reject_user BEFORE INSERT ON inputs
-      WHEN NEW.s='s' AND NEW.id='new' BEGIN SELECT RAISE(ABORT,'拒绝新用户消息'); END;`);
-    await expect(s.send(user)).rejects.toMatchObject({ code: 'INTERNAL' });
-    await nextTurn();
-    expect(s.state().queue).toEqual(before);
-    expect(store.pending('s')).toEqual(before);
-    expect(store.seen('s', 'new')).toBe(false);
-    expect(notifications.slice(offset)).toEqual([]);
-    expect(s.busy).toBe(false);
-    expect(sent()).toEqual([]);
-
-    db.exec('DROP TRIGGER reject_user');
-    expect(await s.send(user)).toEqual({ state: 'queued' });
-    await nextTurn();
-    expect(notifications.slice(offset)).toEqual([['a', 'b', 'new'], ['b', 'new'], ['new'], []]);
-    expect(sent()).toEqual([['a'], ['b'], ['new']]);
-    queued();
-  } finally { db.close(); }
-});
-
-it('暂扣队首后的普通消息不能立即发送，也不能打断正在受理的消息', async () => {
-  const prompts: string[][] = [];
-  const { s, held, store, notifications } = await setup({
-    hooks: { accept: ids => prompts.push(ids) },
-  });
-  const live = await s.start();
-  let interrupts = 0;
-  live.interrupt = async () => { interrupts++; };
-  await s.send(msg('active'));
-  expect(prompts).toEqual([['active']]);
-  expect(s.busy).toBe(true);
-  held.hold(msg('a'));
-  expect(await s.send(msg('b'))).toEqual({ state: 'queued' });
-  const before = s.state().queue;
-  const saved = store.pending('s');
-  expect(before.map(item => item.messageId)).toEqual(['a', 'b']);
-  expect(saved).toEqual([{ ...msg('active'), mode: 'queue', at: expect.any(Number) }, ...before]);
-
-  await expect(s.sendNow('b')).rejects.toMatchObject({ code: 'CONFLICT' });
-  await nextTurn();
-  expect(interrupts).toBe(0);
-  expect(s.busy).toBe(true);
-  expect(prompts).toEqual([['active']]);
-  expect(s.state().queue).toEqual(before);
-  expect(store.pending('s')).toStrictEqual(saved);
-  expect(notifications).toEqual([['a'], ['a', 'b']]);
-});
-
-it('临时会话仅首次新用户发送放行重启暂扣，重复发送和系统直投不提前放行', async () => {
-  const { s, held, store, queued, sent, notifications } = await setup({ ephemeral: true });
-  await s.warm();
-  held.hold(msg('a'));
-  held.release('restart');
-  const before = s.state().queue;
-  expect(before).toMatchObject([{ state: 'held', heldReason: 'restart' }]);
   const offset = notifications.length;
   expect(await s.send(msg('a'))).toEqual({ state: 'duplicate' });
-  await s.send({ ...msg('retry'), source: 'system' }, () => true);
   await nextTurn();
   expect(s.state().queue).toEqual(before);
   queued('a');
+  expect(store.seen('s', 'a')).toBe(false);
   expect(notifications.slice(offset)).toEqual([]);
   expect(sent()).toEqual([['retry']]);
-
   const user = { ...msg('new'), source: 'user' as const };
   expect(await s.send(user)).toEqual({ state: 'queued' });
   expect(await s.send(user)).toEqual({ state: 'duplicate' });
+  f.release('retry');
   await nextTurn();
   expect(notifications.slice(offset)).toEqual([['a', 'new'], ['new'], []]);
   expect(sent()).toEqual([['retry'], ['a'], ['new']]);
@@ -404,62 +281,127 @@ it('临时会话仅首次新用户发送放行重启暂扣，重复发送和系�
   for (const id of ['a', 'retry', 'new']) expect(store.seen('s', id)).toBe(false);
 });
 
-it('普通发送的 system 和 peer 消息只排队，新用户消息才放行重启暂扣并按序单投', async () => {
-  const { s, held, queued, sent } = await setup();
-  await s.warm();
-  held.hold(msg('a'));
-  held.hold(msg('b'));
-  held.release('restart');
+it('另一句柄改写第二条时，旧恢复许可失效且第一条不放行', async () => {
+  const { s, box, database, store, notifications, sent } = await setup([restart('a'), restart('b')]);
   const before = s.state().queue;
-  expect(before).toMatchObject([
-    { messageId: 'a', state: 'held', heldReason: 'restart' },
-    { messageId: 'b', state: 'held', heldReason: 'restart' },
-  ]);
+  const other = await host(database).f.registry.session('s');
+  const permit = box.recoveryPermit('s', () => s);
+  expect(permit).toBeDefined();
+  const content = msg('新版').content;
+  expect(other.store.updatePending('s', before[1], { ...before[1], content })).toBe(true);
+  const latest = [before[0], { ...before[1], content }];
+  expect(store.pending('s')).toEqual(latest);
+  expect(permit!()).toBe(false);
+  await nextTurn();
+  expect(store.pending('s')).toEqual(latest);
+  expect(s.state().queue).toEqual(before);
+  expect(notifications).toEqual([]);
+  expect(sent()).toEqual([]);
+});
 
+it.each(['队首', '批次'])('%s已受理但尚未开轮时不能放行、撤回或替换其中的暂扣', async mode => {
+  const interrupted = mode === '队首' ? [compact] : [pending('b'), compact];
+  const prompts: string[][] = [];
+  const { s, box, store, notifications, queued } = await setup(interrupted, { interrupted: mode === '批次', accept: ids => prompts.push(ids) });
+  if (mode === '队首') await s.resumeQueue(() => true);
+  else await s.resumeInterrupted('old', '续接', () => true);
+  expect(prompts).toEqual(mode === '队首' ? [['a']] : [[expect.any(String), 'b', 'a']]);
+  expect(s.busy).toBe(true);
+  await box.release('s', 'compact');
+  expect(await box.cancel('s', 'a')).toMatchObject({ ok: false, code: 409 });
+  expect(await s.send({ ...msg('a'), content: msg('new').content })).toEqual({ state: 'duplicate' });
+  expect(await s.unqueue('a')).toBe(false);
+  expect(s.state().queue).toEqual(interrupted);
+  queued(...interrupted.map(item => item.messageId));
+  expect(store.seen('s', 'new')).toBe(false);
+  expect(notifications).toEqual([]);
+  expect(prompts).toHaveLength(1);
+});
+
+it.each(['compact', 'switch'] as const)('等待驱动启动时出现%s，原件已持久化且不重复投递', async reason => {
+  let accepted = false;
+  const { s, box, store, notifications, queued, sent } = await setup([], { starting() {
+    accepted = store.seen('s', 'a');
+    void box.hold('s', reason);
+  } });
+  expect(await s.send(msg('a'))).toEqual({ state: 'queued' });
+  expect(accepted).toBe(true);
+  expect(await s.send({ ...msg('a'), content: msg('暂扣内容').content })).toEqual({ state: 'duplicate' });
+  expect(sent()).toEqual([]);
+  queued('a');
+  expect(s.state().queue).toMatchObject([{ content: msg('a').content, meta: { holdReasons: [reason] } }]);
+  expect(notifications).toEqual([['a'], ['a']]);
+  await box.release('s', reason);
+  await nextTurn();
+  expect(sent()).toEqual([['a']]);
+  queued();
+});
+
+it('暂扣队首后的普通消息不能立即发送，也不能打断正在受理的消息', async () => {
+  const prompts: string[][] = [];
+  const { s, box, store, notifications } = await setup(undefined, { accept: ids => prompts.push(ids) });
+  const live = await s.start();
+  let interrupts = 0;
+  live.interrupt = async () => { interrupts++; };
+  await s.send(msg('active'));
+  expect(prompts).toEqual([['active']]);
+  expect(s.busy).toBe(true);
+  await box.hold('s', 'compact');
+  await s.send(msg('a'));
+  expect(await s.send(msg('b'))).toEqual({ state: 'queued' });
+  const before = s.state().queue;
+  const saved = store.pending('s');
+  expect(before.map(item => item.messageId)).toEqual(['active', 'a', 'b']);
+  expect(saved).toEqual([{ ...msg('active'), mode: 'queue', at: expect.any(Number) }, ...before.slice(1)]);
+  await expect(s.sendNow('b')).rejects.toMatchObject({ code: 'CONFLICT' });
+  await nextTurn();
+  expect(interrupts).toBe(0);
+  expect(s.busy).toBe(true);
+  expect(prompts).toEqual([['active']]);
+  expect(s.state().queue).toEqual(before);
+  expect(store.pending('s')).toStrictEqual(saved);
+  expect(notifications).toEqual([['active'], ['active', 'a'], ['active', 'a', 'b']]);
+});
+
+it('普通发送的 system 和 peer 消息只排队，新用户消息才放行重启暂扣并按序单投', async () => {
+  const { s, queued, sent } = await setup([restart('a'), restart('b')]);
+  await s.warm();
+  const before = s.state().queue;
+  expect(before).toEqual([restart('a'), restart('b')]);
   expect(await s.send({ ...msg('sys'), source: 'system' })).toEqual({ state: 'queued' });
   await nextTurn();
   expect(sent()).toEqual([]);
   queued('a', 'b', 'sys');
   expect(s.state().queue.slice(0, 2)).toEqual(before);
-
   expect(await s.send({ ...msg('peer'), source: 'peer' })).toEqual({ state: 'queued' });
   await nextTurn();
   expect(sent()).toEqual([]);
   queued('a', 'b', 'sys', 'peer');
   expect(s.state().queue).toMatchObject([...before, { source: 'system' }, { source: 'peer' }]);
-
   expect(await s.send({ ...msg('new'), source: 'user' })).toEqual({ state: 'queued' });
   await nextTurn();
   expect(sent()).toEqual([['a'], ['b'], ['sys'], ['peer'], ['new']]);
   queued();
 });
 
-it('未获订阅准入时预热不能投递加载的压缩暂扣', async () => {
-  const { s, queued, sent, notifications } = await setup({ interrupted: [compact] });
-  await s.warm();
-  await nextTurn();
-  expect(sent()).toEqual([]);
-  expect(s.state().queue).toEqual([compact]);
-  queued('a');
-  expect(notifications).toEqual([]);
-});
-
-it('订阅恢复在驱动启动后被拒绝，再预热也不能投递加载的重启暂扣', async () => {
-  const { f, s, queued, sent, notifications } = await setup({ interrupted: [restart] });
+it.each(['未准入', '启动时拒绝'])('%s再预热也不能投递加载的暂扣', async mode => {
   let allowed = true;
-  interceptDriver(f, { starting() { allowed = false; } });
-  await s.resumeQueue(() => allowed);
-  expect(allowed).toBe(false);
+  const items = [mode === '未准入' ? compact : restart('c')];
+  const { s, queued, sent, notifications } = await setup(items, { starting() { allowed = false; } });
+  if (mode === '启动时拒绝') {
+    await s.resumeQueue(() => allowed);
+    expect(allowed).toBe(false);
+  }
   await s.warm();
   await nextTurn();
   expect(sent()).toEqual([]);
-  expect(s.state().queue).toEqual([restart]);
-  queued('c');
+  expect(s.state().queue).toEqual(items);
+  queued(items[0].messageId);
   expect(notifications).toEqual([]);
 });
 
 it('订阅准入后加载的两类暂扣和中间普通消息按原序逐轮单投', async () => {
-  const { s, queued, sent, notifications } = await setup({ interrupted: [compact, pending('b'), restart] });
+  const { s, queued, sent, notifications } = await setup([compact, pending('b'), restart('c')]);
   await s.resumeQueue(() => true);
   await nextTurn();
   expect(sent()).toEqual([['a'], ['b'], ['c']]);
@@ -468,18 +410,20 @@ it('订阅准入后加载的两类暂扣和中间普通消息按原序逐轮单�
 });
 
 it('订阅恢复首项出队通知重入新增暂扣，旧队尾和新暂扣均不继承准入', async () => {
-  const { f, s, held, queued, sent, notifications } = await setup({ interrupted: [compact, restart] });
+  const { f, s, box, queued, sent, notifications } = await setup([compact, restart('c')]);
   const onEvent = f.registry.options.onEvent!;
   f.registry.options.onEvent = (sessionId, event) => {
     onEvent(sessionId, event);
     if (event.kind !== 'queue') return;
     f.registry.options.onEvent = onEvent;
-    held.hold(msg('new'));
+    void box.hold('s', 'compact');
+    void s.send({ ...msg('new'), source: 'peer' });
   };
   await s.resumeQueue(() => true);
   await nextTurn();
   expect(sent()).toEqual([['a']]);
-  expect(notifications).toEqual([['c'], ['c', 'new']]);
-  expect(s.state().queue).toMatchObject([restart, { messageId: 'new', state: 'held', heldReason: 'compact' }]);
+  expect(notifications).toEqual([['c'], ['c'], ['c', 'new']]);
+  expect(s.state().queue).toMatchObject([{ messageId: 'c', meta: { holdReasons: expect.arrayContaining(['compact', 'restart']) } },
+    { messageId: 'new', state: 'held', heldReason: 'compact' }]);
   queued('c', 'new');
 });

@@ -36,6 +36,10 @@ export abstract class DeliveryLane {
   abstract cancel(id: string, messageId: string): Promise<{ ok: boolean }>;
   abstract resumeQueue(id: string, port: EnginePort, cold: boolean): Promise<void>;
   abstract invalidateRecovery(id: string): void;
+  abstract hold(id: string, reason: 'compact' | 'restart' | 'switch' | 'handoff'): Promise<void>;
+  abstract release(id: string, reason: 'compact' | 'restart' | 'switch' | 'handoff'): Promise<void>;
+  abstract carryRecovery(id: string): () => void;
+  abstract recoveryPermit(id: string, instance: () => unknown): (() => boolean) | undefined;
   abstract detach(id: string): void;
   onProjection?: (id: string) => void;
   /** 在回退事务内调用，提交后再公布结果。 */

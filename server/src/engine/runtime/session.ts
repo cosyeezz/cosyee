@@ -43,18 +43,8 @@ function rejectedBeforeReceipt(error: unknown) {
     .test(`${error.name} ${error.message}`);
 }
 
-interface QueueRecovery {
-  queue: readonly EngineQueueItem[];
-  live: DriverSession;
-  generation: number;
-  record: RecordData;
-  account: string;
-  cwd: string;
-}
-
 interface Delivery {
   turnId: string; item: EngineQueueItem; queued: boolean; accepted: boolean; batch?: EngineQueueItem[];
-  recovery?: QueueRecovery;
   claim?: DeliveryClaim;
   interrupted?: string;
   reported?: boolean;
@@ -106,12 +96,9 @@ export class Session implements EngineSession {
   private unsent?: Map<string, string>;
   private selectable?: EngineQueueItem[];
   private hasBlocked = false;
-  private hasRestartHeld = false;
   private temporaryCompaction: unknown;
   private queueHeld = false;
-  private queueRecovery?: QueueRecovery;
-  /** 为应用新设置换进程时保管的续发资格，暂停会一并作废 */
-  private carriedRecovery?: QueueRecovery;
+  private reloading = false;
   private pendingDelivery?: Delivery;
   private get pending() { return this.pendingDelivery; }
   private set pending(next: Delivery | undefined) {
@@ -680,30 +667,14 @@ export class Session implements EngineSession {
     return items.every(item => this.deliverable(item) || this.recoverableHeld(item));
   }
 
-  private currentRecovery(recovery: QueueRecovery) {
-    return this.live === recovery.live && this.generation === recovery.generation
-      && this.registry.isCurrent(this) && this.record === recovery.record
-      && accountKey(this.record.account) === recovery.account && this.record.cwd === recovery.cwd
-      && this.current.queue === recovery.queue;
-  }
-
-  /** 两轮之间仍有效的续发资格 */
-  private get idleRecovery() {
-    const recovery = this.queueRecovery;
-    return recovery && !this.busy && this.currentRecovery(recovery) ? recovery : undefined;
-  }
-
   private indexHeld(items: readonly EngineQueueItem[]) {
     this.hasBlocked = items.some(item => !this.deliverable(item));
-    this.hasRestartHeld = this.hasBlocked && items.some(item => item.heldReason === 'restart');
   }
 
-  private queue(items: EngineQueueItem[], refreshHeld = this.hasBlocked, recovery?: QueueRecovery) {
+  private queue(items: EngineQueueItem[], refreshHeld = this.hasBlocked) {
     const active = this.selectQueue(items);
     if (refreshHeld) this.indexHeld(active);
     this.queueHeld = false;
-    // 仅开轮提交后的原队尾，以及两轮之间队首没变的增减继承资格。发布可同步重入，其他改队一律清除。
-    this.queueRecovery = recovery && this.hasBlocked ? { ...recovery, queue: items } : undefined;
     this.stream.publish('queue', { items });
   }
 
@@ -724,11 +695,10 @@ export class Session implements EngineSession {
     }
   }
 
-  private delivered(item: EngineQueueItem, mode: 'start' | 'later' | 'next', recovery?: QueueRecovery) {
+  private delivered(item: EngineQueueItem, mode: 'start' | 'later' | 'next') {
     const { queue } = this.current;
     if (queue.some((q) => q.messageId === item.messageId)) {
-      const carry = recovery && this.activeQueue[0] === item && this.currentRecovery(recovery) ? recovery : undefined;
-      this.queue(queue.filter((q) => q.messageId !== item.messageId), this.hasBlocked, carry);
+      this.queue(queue.filter((q) => q.messageId !== item.messageId));
     }
     const rendered = this.rendered.get(item);
     if (rendered) {
@@ -779,7 +749,7 @@ export class Session implements EngineSession {
       const ids = new Set(delivery.batch.map((q) => q.messageId));
       if (ids.size) this.queue(this.current.queue.filter((q) => !ids.has(q.messageId)));
     }
-    this.delivered(delivery.item, delivery.queued ? 'later' : 'start', delivery.recovery);
+    this.delivered(delivery.item, delivery.queued ? 'later' : 'start');
     for (const item of delivery.batch ?? []) this.delivered(item, 'later');
   }
 
@@ -1174,7 +1144,7 @@ export class Session implements EngineSession {
   private releaseDriver() {
     this.launchParent = undefined;
     this.refreshSpec();
-    this.queueRecovery = undefined;
+    if (this.persistent && !this.reloading) this.registry.mailbox.invalidateRecovery(this.sessionId);
     this.generation++;
     const startup = this.live ? undefined : this.startup;
     if (!startup) this.startup = undefined;
@@ -1422,14 +1392,17 @@ export class Session implements EngineSession {
 
   /** 为应用新设置换进程。记录和队列都没变时，暂扣项的续发资格跟到新进程。 */
   async reload(stopFirst = false): Promise<DriverSession> {
-    this.carriedRecovery = this.idleRecovery;
+    const restore = this.persistent && !this.busy ? this.registry.mailbox.carryRecovery(this.sessionId) : undefined;
+    this.reloading = !!restore;
     try {
       if (stopFirst) await this.stop();
       const live = await this.startFor('normal');
-      const next = this.carriedRecovery && { ...this.carriedRecovery, live, generation: this.generation };
-      if (next && this.currentRecovery(next)) this.queueRecovery = next;
+      restore?.();
       return live;
-    } finally { this.carriedRecovery = undefined; }
+    } catch (error) {
+      if (restore) this.registry.mailbox.invalidateRecovery(this.sessionId);
+      throw error;
+    } finally { this.reloading = false; }
   }
 
   async startSwitch(previous: RecordData, next: RecordData) {
@@ -1842,7 +1815,7 @@ export class Session implements EngineSession {
   }
 
   private async prompt(item: EngineQueueItem, queued: boolean,
-      recovery?: { live: DriverSession; batch?: EngineQueueItem[]; continuation?: QueueRecovery; origin?: DeliveryOrigin },
+      recovery?: { live: DriverSession; batch?: EngineQueueItem[]; origin?: DeliveryOrigin },
       replyTo?: string, onUnconfirmed?: () => void): Promise<SendResult> {
     const live = recovery?.live ?? await this.start();
     this.checkDelivery();
@@ -1863,12 +1836,12 @@ export class Session implements EngineSession {
   }
 
   private async deliver(live: DriverSession, item: EngineQueueItem, queued: boolean,
-      recovery?: { live: DriverSession; batch?: EngineQueueItem[]; continuation?: QueueRecovery; origin?: DeliveryOrigin },
+      recovery?: { live: DriverSession; batch?: EngineQueueItem[]; origin?: DeliveryOrigin },
       replyTo?: string, onUnconfirmed?: () => void, reserved?: DeliveryClaim): Promise<SendResult> {
     const batch = recovery?.batch;
     const turnId = reserved?.attempt ?? randomUUID();
     const origin = recovery?.origin;
-    const delivery: Delivery = { turnId, item, queued, accepted: false, batch, replyTo, recovery: recovery?.continuation,
+    const delivery: Delivery = { turnId, item, queued, accepted: false, batch, replyTo,
       interrupted: origin?.kind === 'interrupted' ? origin.turnId : undefined };
     if (reserved) {
       delivery.claim = reserved;
@@ -1956,7 +1929,7 @@ export class Session implements EngineSession {
   private enginePort(cold?: (live?: DriverSession) => boolean, replyTo?: string, onlyTurn?: EngineEventMap['turn.start']): EnginePort {
     const { record, registry, sessionId } = this;
     const binding = JSON.stringify([accountKey(record.account), record.cwd]);
-    const valid = () => registry.isCurrent(this) && record === this.record && !this.suspended && !this.unknown.size
+    const valid = () => registry.isCurrent(this) && record === this.record && !this.suspended && !this.unknown.size && !this.failedStart
       && binding === JSON.stringify([accountKey(record.account), record.cwd]);
     return {
       binding, valid,
@@ -2170,6 +2143,7 @@ export class Session implements EngineSession {
     if (this.live) this.registry.placement.check(this.record.account, this.target);
     if (input.mode === 'steer') supported(this.engine.has('steer'));
     if (input.content.some((part) => part.type === 'image')) supported(this.engine.has('images'));
+    if (this.failedStart) await this.start();
     const item = structuredClone({ ...input, mode: input.mode ?? 'queue', at: Date.now() });
     if (this.persistent) return this.registry.mailbox.submit(this.sessionId, item, this.enginePort(undefined, replyTo, onlyTurn), steerOnly, token);
     const live = await this.start();
@@ -2361,7 +2335,6 @@ export class Session implements EngineSession {
     // 在发出中断前锁住旧回合；连续中断或驱动退出都不能解除暂停。
     this.suspended ??= this.current.turn?.turnId ?? this.prompting?.delivery.turnId;
     // 两轮之间没有回合可锁，暂扣的消息不再自动续发。
-    this.queueRecovery = this.carriedRecovery = undefined;
     if (this.persistent) this.registry.mailbox.invalidateRecovery(this.sessionId);
     return this.interrupt();
   }
