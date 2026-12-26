@@ -2,5 +2,5 @@
 - 进程池/看门狗/后端/报错/用量/KiroCLI/DeepSeek Harness Node 版本与路径 → backends.md
 - agy 模型重载/模型发现/守卫/hook → agy.md
 - 自动压缩/阈值/交接续接/失败 → compact.md
-- 追加/steer/queue 气泡/交接停止委派与汇总 → send-display.md
+- 追加/steer/queue 气泡/通知投递/未读/交接收尾与汇总 → send-display.md
 - 额度/远端重连/路线/指定账号/并发/换号/回退/Codex 强度 → routes.md
