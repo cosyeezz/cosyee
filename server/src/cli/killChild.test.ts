@@ -48,6 +48,33 @@ it('子进程已退出时不再按编号终止，免得误杀重用该编号的�
   }
 });
 
+it.each([['模型表', (s: AbortSignal) => fetchCliModels(null, undefined, s)], ['额度', (s: AbortSignal) => fetchUsage(null, s)]] as const)(
+  '包装进程已退出、后代还占着管道时，取消%s查询仍会返回', async (_name, run) => {
+    fs.writeFileSync(path.join(tmp, 'fake.cjs'), `
+const child = require('child_process').spawn(process.execPath, ['-e', 'setTimeout(() => {}, 30000)'],
+  { stdio: ['ignore', 'inherit', 'ignore'], detached: true, windowsHide: true });
+require('fs').writeFileSync(${JSON.stringify(pidFile)}, String(child.pid));
+child.unref();`);
+    const stop = new AbortController();
+    const query = run(stop.signal);
+    const pid = await vi.waitFor(() => {
+      const value = Number(fs.readFileSync(pidFile, 'utf8'));
+      expect(value).toBeGreaterThan(0);
+      return value;
+    }, { timeout: 10_000 });
+    try {
+      // 等包装进程退出
+      await new Promise(r => setTimeout(r, 1500));
+      stop.abort();
+      const late = new Promise(r => setTimeout(r, 5000, '没有返回'));
+      expect(await Promise.race([query, late])).toBeNull();
+      // 后代还在，说明走的是已退出分支
+      expect(alive(pid)).toBe(true);
+    } finally {
+      if (alive(pid)) process.kill(pid);
+    }
+  });
+
 const alive = (pid: number) => { try { process.kill(pid, 0); return true; } catch { return false; } };
 
 it.each([['模型表', (s: AbortSignal) => fetchCliModels(null, undefined, s)], ['额度', (s: AbortSignal) => fetchUsage(null, s)]] as const)(
