@@ -115,3 +115,23 @@ it('Claude 自行换过模型后轮换进程，新进程按启动模型取窗口
   expect(after.every(c => c.windowTokens === 1_000_000)).toBe(true);
   expect(after.at(-1)).toMatchObject({ usedTokens: 25, windowSource: 'catalog' });
 });
+
+it('轮换后新进程首次报告的模型全名只作基准，中途不发错误窗口', async () => {
+  const { session, cli, events, ended } = await setup('opus');
+  const contexts = () => events.flatMap(e => e.kind === 'context' ? [e.data] : []);
+  const live = session as unknown as { refreshSettings(): Promise<unknown> };
+  cli.answers.get_settings = { applied: { model: 'claude-opus-full' } };
+  await live.refreshSettings();
+  cli.answers.get_settings = { applied: { model: 'sonnet' } };
+  await live.refreshSettings();
+  expect(contexts().at(-1)).toMatchObject({ windowTokens: 200_000, windowSource: 'catalog' });
+
+  cli.answers.get_settings = { applied: { model: 'claude-opus-full' } };
+  const before = contexts().length;
+  await session.compact!({ operationId: 'rotate' });
+  await ended(1);
+  await live.refreshSettings();
+  const after = contexts().slice(before);
+  expect(after.length).toBeGreaterThan(0);
+  expect(after.map(c => c.windowTokens)).toEqual(after.map(() => 1_000_000));
+});
