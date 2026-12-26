@@ -596,7 +596,7 @@ export class LoginFlowManager {
     if (flow.status !== 'node-down' && flow.status !== 'install-failed') {
       throw fault('CONFLICT', '当前登录状态不支持直接重试');
     }
-    if (!flow.processConfirmedEnded && flow.stagedDir) {
+    if (flow.stagedDir && !this.canDiscardStagedDir(flow).ok) {
       this.detachStagedForStartupCleanup(flow, 'retry-unconfirmed-process');
     }
     this.transition(flow, 'preparing', { error: null, waiting: undefined });
@@ -634,11 +634,7 @@ export class LoginFlowManager {
     this.transition(flow, 'preparing', { error: null, waiting: undefined });
     if (nextRoute.place !== prevPlace) {
       this.releaseVmLease(flow);
-      if (flow.processConfirmedEnded) {
-        await this.discardStaged(flow);
-      } else if (flow.stagedDir) {
-        this.detachStagedForStartupCleanup(flow, 'update-route-unconfirmed-process');
-      }
+      await this.discardStaged(flow);
     }
     if (this.disposed || flow.disposed || flow.failPromise !== null || flow.runToken !== token || isTerminal(flow.status)) {
       return this.toView(flow);
@@ -753,6 +749,7 @@ export class LoginFlowManager {
               f.pendingOutcome = undefined;
               f.duplicateMatch = undefined;
               f.pendingWarning = null;
+              await this.discardStaged(f);
               if (!isTerminal(f.status)) {
                 this.transition(f, 'failed', {
                   waiting: undefined,
@@ -1277,12 +1274,7 @@ export class LoginFlowManager {
       // 无论清理是否超时，始终释放虚拟机占用，避免泄漏
       this.releaseVmLease(flow);
 
-      if (flow.processConfirmedEnded) {
-        await this.discardStaged(flow);
-      } else if (flow.stagedDir) {
-        // 确认不了子进程已退出（超时或取消/清理抛错）时，保留带标记目录留待下次启动清理，但退出活跃列表
-        this.detachStagedForStartupCleanup(flow, 'incomplete-cleanup');
-      }
+      await this.discardStaged(flow);
 
       flow.pendingOutcome = undefined;
       flow.duplicateMatch = undefined;
@@ -1352,6 +1344,20 @@ export class LoginFlowManager {
     return { ok: res.value, timedOut: false };
   }
 
+  /** 唯一收口判断：当前是否允许删除本流程的暂存目录（所有丢弃入口只问这一处） */
+  private canDiscardStagedDir(flow: InternalFlow): { ok: true } | { ok: false; reason: string } {
+    if (!flow.stagedDir || !flow.stagedRoot) {
+      return { ok: false, reason: 'no-staged-dir' };
+    }
+    if (flow.commitTimedOutOnDispose) {
+      return { ok: false, reason: 'dispose-commit-timeout' };
+    }
+    if (!flow.processConfirmedEnded) {
+      return { ok: false, reason: 'incomplete-cleanup' };
+    }
+    return { ok: true };
+  }
+
   private detachStagedForStartupCleanup(flow: InternalFlow, reason: string): void {
     this.deps.log?.(`[login-flow] retain-staging-dir flow=${flow.flowId} reason=${reason}`);
     flow.stagedDir = null;
@@ -1360,12 +1366,17 @@ export class LoginFlowManager {
   }
 
   private async discardStaged(flow: InternalFlow): Promise<void> {
+    if (!flow.stagedDir || !flow.stagedRoot) return;
+    const check = this.canDiscardStagedDir(flow);
+    if (!check.ok) {
+      this.detachStagedForStartupCleanup(flow, check.reason);
+      return;
+    }
     const dir = flow.stagedDir;
     const root = flow.stagedRoot;
     flow.stagedDir = null;
     flow.stagedRoot = null;
     flow.stagedAccountId = null;
-    if (!dir || !root) return;
     try {
       await discardStagingDir({
         dir,
