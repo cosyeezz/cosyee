@@ -11,6 +11,17 @@ const HOLD_ORDER: readonly HoldReason[] = ['compact', 'handoff', 'switch', 'env'
 const HOLD_SET = new Set<string>(HOLD_ORDER);
 const VALID_MODES = new Set<QueueMode>(['next', 'later']);
 
+export type DeliveryReservation =
+  | { kind: 'prompt' }
+  | { kind: 'steer'; steerOwner: string; steerTurnId: string };
+
+export type DeliveryPrepared =
+  | { status: 'ready'; reservation: DeliveryReservation }
+  /** 会话正忙（非错误）：不记录错误、不触发 onDeliveryDeferred，等回合结束由上层调用 pump */
+  | { status: 'busy' }
+  /** 准备失败（如启动失败、缺绑定等），消息留在队列并记录原因 */
+  | { status: 'deferred'; error?: string; holdReason?: HoldReason };
+
 export type DeliveryOutcome =
   | { status: 'confirmed' }
   /** 明确未投递给底层引擎（如启动失败、会话正忙），释放预留并留在队列中 */
@@ -19,6 +30,15 @@ export type DeliveryOutcome =
   | { status: 'unknown'; error?: string };
 
 export interface MailboxDeliveryPort {
+  /**
+   * 预留前准备会话：确保会话行、账号与工作目录已保存、引擎可用；立即发送时在此中断当前回合。
+   * 不发送消息、不占用消息；启动失败或抛错均按 deferred 处理。
+   */
+  prepare(
+    sessionId: string,
+    item: EngineQueueItem,
+    options?: { urgent?: boolean },
+  ): Promise<DeliveryPrepared>;
   /**
    * 将已预留回执的消息投递给会话引擎。
    * 返回 confirmed 表示引擎已受理；deferred 表示明确未投递；unknown 或抛错均按结果不明处理。
@@ -63,13 +83,13 @@ export interface MailboxEntry {
   text: string;
   mode: QueueMode;
   at: number;
-  state: 'pending' | 'held' | 'unknown';
+  state: 'pending' | 'held' | 'delivering' | 'unknown';
   heldReasons: HoldReason[];
   error?: string;
 }
 
 export interface LegacyImportOptions {
-  /** 仅供测试注入崩溃点，默认使用 fs.renameSync */
+  /** 仅供测试注入崩溃或占用点，默认使用 fs.renameSync */
   renameFile?: (from: string, to: string) => void;
 }
 
@@ -80,6 +100,19 @@ export interface LegacyImportReport {
   corruptFiles: string[];
   failedFiles: string[];
 }
+
+type DeliverResult =
+  | 'confirmed'
+  | 'busy'
+  | 'deferred'
+  | 'unknown'
+  | 'skipped'
+  | 'changed'
+  | 'held'
+  | 'blocked'
+  | 'disposed'
+  | 'yield_urgent'
+  | 'reservation_error';
 
 function normalizeReasons(reasons: Iterable<HoldReason>): HoldReason[] {
   const present = new Set<HoldReason>();
@@ -170,7 +203,7 @@ function pickImportedTarget(filePath: string): string {
 
 /**
  * 统一会话信箱：以引擎库 `inputs` + `delivery_receipts` 为唯一持久载体，
- * 负责先落库受理、同编号去重、五类暂扣叠加与释放、撤回与投递互斥、未决投递处置及旧队列文件导入。
+ * 负责先落库受理、同编号去重、五类暂扣叠加与释放、准备-重查-预留-投递、撤回与投递互斥、未决处置及旧队列导入。
  */
 export class SessionMailbox implements Mailbox {
   private readonly store: Store;
@@ -183,13 +216,19 @@ export class SessionMailbox implements Mailbox {
   private readonly onDeliveryDeferred?: (sessionId: string, messageId: string, error?: string) => void;
   private readonly onDeliveryUnknown?: (sessionId: string, messageId: string, error?: string) => void;
 
-  /** 会话级暂扣（内存态，重启后由持久化项与只读环境端口重新推导） */
+  /** 会话级已记录暂扣（内存态，重启后由持久化项与只读环境端口重新推导） */
   private readonly sessionHolds = new Map<string, Set<HoldReason>>();
-  /** 启动失败或投递延迟原因，仅用于队列展示 */
-  private readonly sessionErrors = new Map<string, string>();
+  /** 按消息记录准备/预留/投递失败原因，只挂在出错的那条消息上 */
+  private readonly itemErrors = new Map<string, Map<string, string>>();
   /** 每会话串行泵送，防止并发投递破坏顺序 */
   private readonly pumping = new Map<string, Promise<void>>();
   private readonly pumpAgain = new Set<string>();
+  /** 本实例正在投递（已预留、未返回）的 attempt，用于区分 delivering 与 unknown */
+  private readonly activeDeliveries = new Set<string>();
+  /** 正在进行 sendNow 的会话计数，期间自动投递不得越过或并发争抢 */
+  private readonly urgentCount = new Map<string, number>();
+  /** sendNow 期间若外部显式调用了 pump，记下以便 sendNow 结束后补唤醒，不丢弃外部泵送 */
+  private readonly urgentExplicitPump = new Set<string>();
   private readonly unsubEnv?: () => void;
   private disposed = false;
 
@@ -216,6 +255,7 @@ export class SessionMailbox implements Mailbox {
   dispose(): void {
     this.disposed = true;
     this.pumpAgain.clear();
+    this.urgentExplicitPump.clear();
     this.unsubEnv?.();
   }
 
@@ -224,12 +264,13 @@ export class SessionMailbox implements Mailbox {
     if (!this.env || this.disposed) return;
     const targets = sessionId ? [sessionId] : this.collectTrackedSessions();
     for (const sid of targets) {
+      if (this.disposed) return;
       try {
-        const needs = this.env.needsWait(sid);
-        const hasEnvHold = this.effectiveHoldReasons(sid).includes('env');
-        if (needs && !hasEnvHold) {
+        const needs = this.liveEnvNeedsWait(sid);
+        const hasRecordedEnv = this.recordedHoldReasons(sid).includes('env');
+        if (needs && !hasRecordedEnv) {
           await this.hold(sid, 'env');
-        } else if (!needs && hasEnvHold) {
+        } else if (!needs && hasRecordedEnv) {
           await this.release(sid, 'env');
         }
       } catch (e) {
@@ -242,9 +283,10 @@ export class SessionMailbox implements Mailbox {
     if (this.disposed) return;
     const targets = sessionId ? [sessionId] : this.collectTrackedSessions();
     for (const sid of targets) {
+      if (this.disposed) return;
       try {
-        if (this.env?.needsWait(sid)) continue;
-        if (this.effectiveHoldReasons(sid).includes('env')) {
+        if (this.liveEnvNeedsWait(sid)) continue;
+        if (this.recordedHoldReasons(sid).includes('env')) {
           await this.release(sid, 'env');
         }
       } catch (e) {
@@ -259,17 +301,28 @@ export class SessionMailbox implements Mailbox {
     return [...ids];
   }
 
-  /** 读取会话当前的全部有效暂扣原因（内存态 + 持久项上残留的原因；若注入了 env 端口则实时核对 env） */
+  /** 读取会话当前的全部有效暂扣原因（已记录原因 + 实时环境） */
   holdReasons(sessionId: string): HoldReason[] {
     return this.effectiveHoldReasons(sessionId);
   }
 
-  private effectiveHoldReasons(sessionId: string): HoldReason[] {
+  /** 仅读取已记录的暂扣原因（内存态 + 持久项上保存的原因），不含实时环境判断 */
+  private recordedHoldReasons(sessionId: string): HoldReason[] {
     const reasons = new Set<HoldReason>(this.sessionHolds.get(sessionId) ?? []);
     for (const item of this.store.pending(sessionId, true)) {
       for (const r of readItemHoldReasons(item)) reasons.add(r);
     }
-    if (this.env?.needsWait(sessionId)) reasons.add('env');
+    return normalizeReasons(reasons);
+  }
+
+  /** 只读查询实时环境是否需要等待 */
+  private liveEnvNeedsWait(sessionId: string): boolean {
+    return this.env?.needsWait(sessionId) ?? false;
+  }
+
+  private effectiveHoldReasons(sessionId: string): HoldReason[] {
+    const reasons = new Set<HoldReason>(this.recordedHoldReasons(sessionId));
+    if (this.liveEnvNeedsWait(sessionId)) reasons.add('env');
     return normalizeReasons(reasons);
   }
 
@@ -281,8 +334,12 @@ export class SessionMailbox implements Mailbox {
     return this.store.pending(sessionId, true).length > 0 || this.store.receipts.hasPending(sessionId);
   }
 
+  /** 返回该会话当前第一条记录的错误原因（兼容上层汇总查询） */
   sessionError(sessionId: string): string | undefined {
-    return this.sessionErrors.get(sessionId);
+    const map = this.itemErrors.get(sessionId);
+    if (!map || map.size === 0) return undefined;
+    for (const err of map.values()) return err;
+    return undefined;
   }
 
   /** 先落库再返回，按 (sessionId, messageId) 幂等去重（重启后仍有效）。 */
@@ -292,8 +349,10 @@ export class SessionMailbox implements Mailbox {
     if (typeof m.text !== 'string') throw new Error('消息正文必须是字符串');
     const mode: QueueMode = VALID_MODES.has(m.mode) ? m.mode : 'later';
 
-    const holds = this.effectiveHoldReasons(m.sessionId);
-    if (holds.includes('env')) {
+    const recorded = this.recordedHoldReasons(m.sessionId);
+    const envWait = this.liveEnvNeedsWait(m.sessionId);
+    const holds = envWait ? normalizeReasons([...recorded, 'env']) : recorded;
+    if (envWait && !this.disposed) {
       this.addSessionHold(m.sessionId, 'env');
     }
 
@@ -336,40 +395,42 @@ export class SessionMailbox implements Mailbox {
       : { messageId: m.messageId, duplicate: false };
   }
 
-  /** 返回发往前端的队列快照（含未决投递项和暂扣项，保持 rowid 顺序）。 */
+  /** 返回发往前端的队列快照（不含正在投递中的 delivering 项，保留 unknown 与暂扣/排队项）。 */
   queue(sessionId: string): QueueItem[] {
-    return this.entries(sessionId).map((e) => {
-      const held = toProtocolHeld(e.heldReasons);
-      return {
-        id: e.id,
-        text: e.text,
-        mode: e.mode,
-        at: e.at,
-        ...(held ? { held } : {}),
-      };
-    });
+    return this.entries(sessionId)
+      .filter((e) => e.state !== 'delivering')
+      .map((e) => {
+        const held = toProtocolHeld(e.heldReasons);
+        return {
+          id: e.id,
+          text: e.text,
+          mode: e.mode,
+          at: e.at,
+          ...(held ? { held } : {}),
+        };
+      });
   }
 
-  /** 返回包含完整暂扣原因、未决状态和错误信息的队列明细。 */
+  /** 返回包含完整暂扣原因、投递中/未决状态和逐条错误信息的队列明细。 */
   entries(sessionId: string): MailboxEntry[] {
     const blocked = this.store.receipts.blocked(sessionId);
     const blockedIds = new Set<string>();
     const out: MailboxEntry[] = [];
-    const sessionErr = this.sessionErrors.get(sessionId);
 
-    for (const { item } of blocked) {
+    for (const { attempt, item } of blocked) {
       blockedIds.add(item.messageId);
+      const delivering = this.activeDeliveries.has(attempt);
       out.push({
         id: item.messageId,
         text: extractText(item),
         mode: item.mode === 'steer' ? 'next' : 'later',
         at: item.at,
-        state: 'unknown',
+        state: delivering ? 'delivering' : 'unknown',
         heldReasons: [],
       });
     }
 
-    const liveEnvWait = this.env?.needsWait(sessionId) ?? false;
+    const liveEnvWait = this.liveEnvNeedsWait(sessionId);
     const memHolds = this.sessionHolds.get(sessionId);
 
     for (const item of this.store.pending(sessionId, true)) {
@@ -380,6 +441,7 @@ export class SessionMailbox implements Mailbox {
       }
       if (liveEnvWait) reasons.add('env');
       const ordered = normalizeReasons(reasons);
+      const itemErr = this.getItemError(sessionId, item.messageId);
       out.push({
         id: item.messageId,
         text: extractText(item),
@@ -387,7 +449,7 @@ export class SessionMailbox implements Mailbox {
         at: item.at,
         state: ordered.length > 0 ? 'held' : 'pending',
         heldReasons: ordered,
-        ...(sessionErr ? { error: sessionErr } : {}),
+        ...(itemErr ? { error: itemErr } : {}),
       });
     }
 
@@ -398,6 +460,9 @@ export class SessionMailbox implements Mailbox {
   async cancel(sessionId: string, messageId: string): Promise<Result<{ text: string }>> {
     if (!isNonEmptyString(sessionId) || !isNonEmptyString(messageId)) {
       return { ok: false, code: 400, error: '会话或消息编号无效' };
+    }
+    if (this.disposed) {
+      return { ok: false, code: 409, error: '正在关闭' };
     }
 
     const item = this.store.pending(sessionId, true).find((entry) => entry.messageId === messageId);
@@ -418,10 +483,12 @@ export class SessionMailbox implements Mailbox {
       return { ok: false, code: 409, error: '消息已开始投递，无法撤回' };
     }
 
+    this.clearItemError(sessionId, messageId);
+
     const empty = !this.hasPending(sessionId);
     if (empty) {
       this.removeSessionHold(sessionId, 'env');
-      this.sessionErrors.delete(sessionId);
+      this.itemErrors.delete(sessionId);
       this.onQueueEmpty?.(sessionId);
     }
     this.onQueueChange?.(sessionId);
@@ -431,7 +498,8 @@ export class SessionMailbox implements Mailbox {
       !empty &&
       !this.disposed &&
       !this.store.receipts.hasPending(sessionId) &&
-      this.effectiveHoldReasons(sessionId).length === 0
+      this.recordedHoldReasons(sessionId).length === 0 &&
+      !this.liveEnvNeedsWait(sessionId)
     ) {
       this.schedulePump(sessionId);
     }
@@ -439,50 +507,119 @@ export class SessionMailbox implements Mailbox {
     return { ok: true, text };
   }
 
-  /** 立即发送指定排队消息；存在未决投递或任何暂扣项时禁止越过。 */
+  /** 立即发送指定排队消息；与自动投递共用 准备→同步重查→预留→投递 路径，且不得越过未决或暂扣项。 */
   async sendNow(sessionId: string, messageId: string): Promise<Result> {
     if (!isNonEmptyString(sessionId) || !isNonEmptyString(messageId)) {
       return { ok: false, code: 400, error: '会话或消息编号无效' };
     }
     if (this.disposed) {
-      return { ok: false, code: 409, error: '信箱已关闭，无法立即发送' };
-    }
-    if (this.store.receipts.hasPending(sessionId)) {
-      return { ok: false, code: 409, error: '上一条消息投递结果未确认，暂时不能立即发送' };
-    }
-    const items = this.store.pending(sessionId, true);
-    const target = items.find((entry) => entry.messageId === messageId);
-    if (!target) {
-      return { ok: false, code: 404, error: '消息不在排队中' };
-    }
-    if (this.effectiveHoldReasons(sessionId).length > 0 || items.some((entry) => readItemHoldReasons(entry).length > 0)) {
-      return { ok: false, code: 409, error: '队列中有暂扣消息，暂时不能立即发送' };
+      return { ok: false, code: 409, error: '正在关闭' };
     }
 
-    const outcome = await this.deliverItem(sessionId, target, true);
-    if (outcome === 'confirmed') {
-      // sendNow 投递期间若有新消息受理，因当时存在 reserved 回执未触发 pump，确认后补安排一次
+    try {
+      if (this.store.receipts.hasPending(sessionId)) {
+        return { ok: false, code: 409, error: '上一条消息投递结果未确认，暂时不能立即发送' };
+      }
+      const items = this.store.pending(sessionId, true);
+      const target = items.find((entry) => entry.messageId === messageId);
+      if (!target) {
+        return { ok: false, code: 404, error: '消息不在排队中' };
+      }
       if (
-        !this.disposed &&
+        this.recordedHoldReasons(sessionId).length > 0 ||
+        items.some((entry) => readItemHoldReasons(entry).length > 0)
+      ) {
+        return { ok: false, code: 409, error: '队列中有暂扣消息，暂时不能立即发送' };
+      }
+      if (this.liveEnvNeedsWait(sessionId)) {
+        this.recordEnvHoldSync(sessionId);
+        return { ok: false, code: 409, error: '队列中有暂扣消息，暂时不能立即发送' };
+      }
+
+      this.urgentCount.set(sessionId, (this.urgentCount.get(sessionId) ?? 0) + 1);
+      let outcome: DeliverResult;
+      let wakeExplicit = false;
+      try {
+        outcome = await this.deliverItem(sessionId, target, true);
+      } finally {
+        const left = (this.urgentCount.get(sessionId) ?? 1) - 1;
+        if (left <= 0) {
+          this.urgentCount.delete(sessionId);
+          wakeExplicit = this.urgentExplicitPump.delete(sessionId);
+        } else {
+          this.urgentCount.set(sessionId, left);
+        }
+      }
+
+      if (outcome === 'confirmed') {
+        this.wakeAfterUrgent(sessionId);
+        return { ok: true };
+      }
+      if (wakeExplicit) {
+        this.wakeAfterUrgent(sessionId);
+      }
+      if (outcome === 'disposed') {
+        return { ok: false, code: 409, error: '正在关闭' };
+      }
+      if (outcome === 'held') {
+        return { ok: false, code: 409, error: '队列中有暂扣消息，暂时不能立即发送' };
+      }
+      if (outcome === 'blocked') {
+        return { ok: false, code: 409, error: '上一条消息投递结果未确认，暂时不能立即发送' };
+      }
+      if (outcome === 'changed' || outcome === 'skipped') {
+        // 目标消息在准备期间被撤回或已投递时，唤醒剩余未暂扣消息避免被 sendNow 期间的阻塞漏掉
+        this.wakeAfterUrgent(sessionId);
+        return { ok: false, code: 409, error: '消息状态已变更，无法立即发送' };
+      }
+      if (outcome === 'reservation_error') {
+        return {
+          ok: false,
+          code: 500,
+          error: this.getItemError(sessionId, messageId) ?? '投递预留未能确认落盘，消息未发送，请重试',
+        };
+      }
+      if (outcome === 'unknown') {
+        return { ok: false, code: 409, error: '投递结果未确认，请决定重试或放弃' };
+      }
+      // deferred 或 busy 不自动重试
+      return {
+        ok: false,
+        code: 409,
+        error: this.getItemError(sessionId, messageId) ?? '会话当前无法立即发送',
+      };
+    } catch (e) {
+      const msg = e instanceof Error ? e.message : String(e);
+      this.logger.warn(`[mailbox] 立即发送异常 (${sessionId}/${messageId}):`, msg);
+      return { ok: false, code: 500, error: msg };
+    }
+  }
+
+  private wakeAfterUrgent(sessionId: string): void {
+    if (this.disposed || (this.urgentCount.get(sessionId) ?? 0) > 0) return;
+    try {
+      if (
         !this.store.receipts.hasPending(sessionId) &&
-        this.effectiveHoldReasons(sessionId).length === 0 &&
+        this.recordedHoldReasons(sessionId).length === 0 &&
+        !this.liveEnvNeedsWait(sessionId) &&
         this.store.pending(sessionId, true).length > 0
       ) {
         this.schedulePump(sessionId);
       }
-      return { ok: true };
+    } catch (e) {
+      this.logger.warn(`[mailbox] sendNow 后补唤醒失败 (${sessionId}):`, e instanceof Error ? e.message : e);
     }
-    if (outcome === 'reservation_error') {
-      return { ok: false, code: 500, error: this.sessionErrors.get(sessionId) ?? '投递预留未能确认落盘，消息未发送，请重试' };
-    }
-    if (outcome === 'skipped') return { ok: false, code: 409, error: '消息状态已变更，无法立即发送' };
-    if (outcome === 'unknown') return { ok: false, code: 409, error: '投递结果未确认，请决定重试或放弃' };
-    return { ok: false, code: 409, error: this.sessionErrors.get(sessionId) ?? '会话当前无法立即发送' };
   }
 
   /** 对会话施加一种暂扣原因，并将所有未投递项标记为暂扣（可与其它原因叠加）。 */
   async hold(sessionId: string, reason: HoldReason): Promise<void> {
-    if (!isNonEmptyString(sessionId) || !HOLD_SET.has(reason)) return;
+    if (this.disposed || !isNonEmptyString(sessionId) || !HOLD_SET.has(reason)) return;
+    this.applyHoldSync(sessionId, reason);
+  }
+
+  /** 同步写入暂扣（无 await），供 hold 与投递循环发现实时环境未就绪时原子登记 env 暂扣。 */
+  private applyHoldSync(sessionId: string, reason: HoldReason): void {
+    if (this.disposed) return;
     this.addSessionHold(sessionId, reason);
 
     let changed = false;
@@ -500,11 +637,14 @@ export class SessionMailbox implements Mailbox {
     if (changed) this.onQueueChange?.(sessionId);
   }
 
-  /** 解除一种暂扣原因；只有当全部暂扣原因都解除且无未决投递时，才按原顺序自动投递。 */
+  private recordEnvHoldSync(sessionId: string): void {
+    this.applyHoldSync(sessionId, 'env');
+  }
+
+  /** 解除一种暂扣原因；只有当全部暂扣原因都解除且无未决投递时，才按原顺序异步投递。 */
   async release(sessionId: string, reason: HoldReason): Promise<void> {
-    if (!isNonEmptyString(sessionId) || !HOLD_SET.has(reason)) return;
+    if (this.disposed || !isNonEmptyString(sessionId) || !HOLD_SET.has(reason)) return;
     this.removeSessionHold(sessionId, reason);
-    if (reason === 'env') this.sessionErrors.delete(sessionId);
 
     const remainingSessionHolds = this.sessionHolds.get(sessionId) ?? new Set<HoldReason>();
     let changed = false;
@@ -525,7 +665,12 @@ export class SessionMailbox implements Mailbox {
     if (changed) this.onQueueChange?.(sessionId);
 
     // 落库后只安排异步投递，不等待耗时的引擎启动或投递完成
-    if (!this.disposed && this.effectiveHoldReasons(sessionId).length === 0 && !this.store.receipts.hasPending(sessionId)) {
+    if (
+      !this.disposed &&
+      this.recordedHoldReasons(sessionId).length === 0 &&
+      !this.liveEnvNeedsWait(sessionId) &&
+      !this.store.receipts.hasPending(sessionId)
+    ) {
       this.schedulePump(sessionId);
     }
   }
@@ -534,7 +679,7 @@ export class SessionMailbox implements Mailbox {
    * 投递结果不明时由用户决定处置：
    * - confirm：确认已送达，结清回执并解除阻塞
    * - discard：放弃该条，结清回执并解除阻塞
-   * - resend：换新编号原地保留原顺序（旧编号留墓碑继续去重），随后若无暂扣则自动投递
+   * - resend：换新编号原地保留原顺序（旧编号留墓碑继续去重），随后若无暂扣则安排异步投递
    */
   async resolve(
     sessionId: string,
@@ -544,10 +689,16 @@ export class SessionMailbox implements Mailbox {
     if (!isNonEmptyString(sessionId) || !isNonEmptyString(messageId)) {
       return { ok: false, code: 400, error: '会话或消息编号无效' };
     }
+    if (this.disposed) {
+      return { ok: false, code: 409, error: '正在关闭' };
+    }
     const blocked = this.store.receipts.blocked(sessionId);
     const hit = blocked.find((entry) => entry.item.messageId === messageId);
     if (!hit) {
       return { ok: false, code: 404, error: '找不到该未决投递记录' };
+    }
+    if (this.activeDeliveries.has(hit.attempt)) {
+      return { ok: false, code: 409, error: '正在投递，请稍后' };
     }
 
     const resolved = this.store.receipts.resolve(sessionId, hit.attempt, choice);
@@ -555,10 +706,16 @@ export class SessionMailbox implements Mailbox {
       return { ok: false, code: 409, error: '未决投递状态已变更，无法处理' };
     }
 
+    this.clearItemError(sessionId, messageId);
     this.onQueueChange?.(sessionId);
 
     // 落库后只安排异步投递，不等待投递完成
-    if (!this.disposed && !this.store.receipts.hasPending(sessionId) && this.effectiveHoldReasons(sessionId).length === 0) {
+    if (
+      !this.disposed &&
+      !this.store.receipts.hasPending(sessionId) &&
+      this.recordedHoldReasons(sessionId).length === 0 &&
+      !this.liveEnvNeedsWait(sessionId)
+    ) {
       this.schedulePump(sessionId);
     }
 
@@ -689,65 +846,74 @@ export class SessionMailbox implements Mailbox {
 
   /** 等待该会话当前正在进行的后台投递循环结束（测试和关闭排空用）。 */
   async whenIdle(sessionId: string): Promise<void> {
+    let prev: Promise<void> | undefined;
     while (this.pumping.has(sessionId)) {
-      await this.pumping.get(sessionId);
+      const cur = this.pumping.get(sessionId);
+      if (!cur) break;
+      if (cur === prev) {
+        throw new Error(`pumping 状态未清理 (${sessionId})`);
+      }
+      prev = cur;
+      try {
+        await cur;
+      } catch {
+        // 即使内部循环抛错，whenIdle 也必须正常结束
+      }
     }
   }
 
-  /** 主动触发一次按顺序投递（如用户重试启动失败的会话）。 */
+  /** 主动触发一次按顺序投递（如回合结束、启动恢复、人工重试）。 */
   async pump(sessionId: string): Promise<void> {
-    if (this.disposed) return;
-    const existing = this.pumping.get(sessionId);
-    if (existing) {
-      this.pumpAgain.add(sessionId);
-      await existing;
-      return;
+    if (!this.disposed && (this.urgentCount.get(sessionId) ?? 0) > 0) {
+      this.urgentExplicitPump.add(sessionId);
     }
-
-    const run = (async () => {
-      try {
-        do {
-          this.pumpAgain.delete(sessionId);
-          await this.pumpLoop(sessionId);
-        } while (this.pumpAgain.has(sessionId) && !this.disposed);
-      } finally {
-        this.pumping.delete(sessionId);
-      }
-    })();
-    this.pumping.set(sessionId, run);
-    await run;
+    await this.ensurePump(sessionId, false);
   }
 
   private schedulePump(sessionId: string): void {
-    if (this.disposed) return;
-    if (this.pumping.has(sessionId)) {
+    void this.ensurePump(sessionId, true);
+  }
+
+  /** 统一泵送启动入口：任何提前返回或异常都在 try/finally 内清理 pumping，避免 whenIdle 死循环。 */
+  private ensurePump(sessionId: string, deferStart: boolean): Promise<void> {
+    if (this.disposed) return this.pumping.get(sessionId) ?? Promise.resolve();
+    const existing = this.pumping.get(sessionId);
+    if (existing) {
       this.pumpAgain.add(sessionId);
-      return;
+      return existing;
     }
+
     const run = (async () => {
-      // 让 accept 先落库返回，再异步启动投递，避免投递回调拖慢受理返回
-      await Promise.resolve();
-      if (this.disposed) return;
       try {
+        if (deferStart) {
+          await Promise.resolve();
+        }
+        if (this.disposed) return;
         do {
           this.pumpAgain.delete(sessionId);
           await this.pumpLoop(sessionId);
         } while (this.pumpAgain.has(sessionId) && !this.disposed);
+      } catch (e) {
+        this.logger.warn(`[mailbox] 投递循环异常 (${sessionId}):`, e instanceof Error ? e.message : e);
       } finally {
         this.pumping.delete(sessionId);
       }
     })();
     this.pumping.set(sessionId, run);
-    void run.catch((e) => {
-      this.logger.warn(`[mailbox] 投递循环异常 (${sessionId}):`, e instanceof Error ? e.message : e);
-    });
+    return run;
   }
 
   private async pumpLoop(sessionId: string): Promise<void> {
     while (true) {
       if (this.disposed) return;
+      if ((this.urgentCount.get(sessionId) ?? 0) > 0) return;
       if (this.store.receipts.hasPending(sessionId)) return;
-      if (this.effectiveHoldReasons(sessionId).length > 0) return;
+      if (this.recordedHoldReasons(sessionId).length > 0) return;
+      if (this.liveEnvNeedsWait(sessionId)) {
+        // 同步记下 env 暂扣（无 await），保证后续环境就绪通知一定能找到并唤醒本会话
+        this.recordEnvHoldSync(sessionId);
+        return;
+      }
 
       const items = this.store.pending(sessionId, true);
       const head = items[0];
@@ -757,47 +923,169 @@ export class SessionMailbox implements Mailbox {
       if (readItemHoldReasons(head).length > 0) return;
 
       const outcome = await this.deliverItem(sessionId, head, false);
-      if (outcome === 'confirmed') {
+      if (outcome === 'confirmed' || outcome === 'changed') {
         continue;
+      }
+      if (outcome === 'busy') {
+        // 队首是 later（queue）且会话正忙时，按顺序找后面第一条未暂扣的 next（steer）试一次；
+        // 遇暂扣项停止，遵循 session.ts 不得越过暂扣项插话的规则。
+        if (head.mode !== 'steer') {
+          const steerCandidate = this.findFirstSteerCandidate(items, 1);
+          if (steerCandidate) {
+            const steerOutcome = await this.deliverItem(sessionId, steerCandidate, false);
+            if (steerOutcome === 'confirmed' || steerOutcome === 'changed') {
+              continue;
+            }
+            if (steerOutcome === 'skipped') {
+              const stillSame = this.store.pending(sessionId, true).find((e) => e.messageId === steerCandidate.messageId);
+              if (stillSame && sameItem(stillSame, steerCandidate)) {
+                const reason = '消息无法预留投递（可能因会话绑定已变更），已暂停投递';
+                this.setItemError(sessionId, steerCandidate.messageId, reason);
+                this.onQueueChange?.(sessionId);
+                this.onDeliveryDeferred?.(sessionId, steerCandidate.messageId, reason);
+                return;
+              }
+              continue;
+            }
+          }
+        }
+        return;
       }
       if (outcome === 'skipped') {
         // 仅当队首确实发生变化（如并发撤回）才继续；否则停止本轮并通知上层，避免微任务死循环
         const nextHead = this.store.pending(sessionId, true)[0];
         if (nextHead && nextHead.messageId === head.messageId && sameItem(nextHead, head)) {
           const reason = '消息无法预留投递（可能因会话绑定已变更），已暂停投递';
-          this.sessionErrors.set(sessionId, reason);
+          this.setItemError(sessionId, head.messageId, reason);
           this.onQueueChange?.(sessionId);
           this.onDeliveryDeferred?.(sessionId, head.messageId, reason);
           return;
         }
         continue;
       }
-      // deferred / unknown / reservation_error 均暂停本轮循环
+      // deferred / unknown / reservation_error / held / blocked / disposed / yield_urgent 均暂停本轮循环
       return;
     }
   }
 
+  private findFirstSteerCandidate(items: readonly EngineQueueItem[], startIndex: number): EngineQueueItem | undefined {
+    for (let i = startIndex; i < items.length; i++) {
+      const entry = items[i]!;
+      if (readItemHoldReasons(entry).length > 0) return undefined;
+      if (entry.mode === 'steer') return entry;
+    }
+    return undefined;
+  }
+
+  /**
+   * 统一投递路径（自动投递与 sendNow 共用）：准备 → 同步重查（无 await）→ 预留 → 投递 → 结清回执。
+   */
   private async deliverItem(
     sessionId: string,
     item: EngineQueueItem,
     urgent: boolean,
-  ): Promise<'confirmed' | 'deferred' | 'unknown' | 'skipped' | 'reservation_error'> {
-    if (this.disposed) return 'skipped';
+  ): Promise<DeliverResult> {
+    if (this.disposed) return 'disposed';
 
-    const attempt = randomUUID();
+    // 重新尝试投递该消息时清除它先前的失败原因
+    this.clearItemError(sessionId, item.messageId);
+
+    // 1. 准备会话与引擎（不发送、不占用消息）
+    let prepared: DeliveryPrepared;
+    try {
+      prepared = await this.delivery.prepare(sessionId, item, urgent ? { urgent: true } : undefined);
+    } catch (e) {
+      const msg = e instanceof Error ? e.message : String(e);
+      prepared = { status: 'deferred', error: msg };
+    }
+
+    if (prepared.status === 'busy') {
+      return 'busy';
+    }
+    if (prepared.status === 'deferred') {
+      if (prepared.error) this.setItemError(sessionId, item.messageId, prepared.error);
+      if (prepared.holdReason && !this.disposed) {
+        try {
+          this.applyHoldSync(sessionId, prepared.holdReason);
+        } catch (e) {
+          this.logger.warn(`[mailbox] 写入准备延迟暂扣失败 (${sessionId}/${item.messageId}):`, e instanceof Error ? e.message : e);
+        }
+      } else {
+        this.onQueueChange?.(sessionId);
+      }
+      this.onDeliveryDeferred?.(sessionId, item.messageId, prepared.error);
+      return 'deferred';
+    }
+
+    // 2. 同步重查（到 reserve 之间严禁出现 await）
+    if (this.disposed) return 'disposed';
+    if (!urgent && (this.urgentCount.get(sessionId) ?? 0) > 0) return 'yield_urgent';
+    if (this.store.receipts.hasPending(sessionId)) return 'blocked';
+    if (this.recordedHoldReasons(sessionId).length > 0) return 'held';
+    if (this.liveEnvNeedsWait(sessionId)) {
+      this.recordEnvHoldSync(sessionId);
+      return 'held';
+    }
+
+    const currentItems = this.store.pending(sessionId, true);
+    if (urgent && currentItems.some((entry) => readItemHoldReasons(entry).length > 0)) {
+      return 'held';
+    }
+    const currentIndex = currentItems.findIndex((entry) => entry.messageId === item.messageId);
+    const current = currentIndex >= 0 ? currentItems[currentIndex] : undefined;
+    if (!current || !sameItem(current, item)) {
+      return 'changed';
+    }
+    if (readItemHoldReasons(current).length > 0) {
+      return 'held';
+    }
+    if (!urgent) {
+      if (prepared.reservation.kind === 'prompt' && currentIndex !== 0) {
+        return 'changed';
+      }
+      if (prepared.reservation.kind === 'steer') {
+        for (let i = 0; i < currentIndex; i++) {
+          if (readItemHoldReasons(currentItems[i]!).length > 0) return 'held';
+        }
+      }
+    }
+
+    // 绑定摘要必须在准备完成之后读取；仍无绑定时禁止做无绑定预留
     const binding = bindingOf(this.store, sessionId);
+    if (!binding) {
+      const reason = '会话准备完成但缺少账号或工作目录绑定，已暂停投递';
+      this.setItemError(sessionId, item.messageId, reason);
+      this.onQueueChange?.(sessionId);
+      this.onDeliveryDeferred?.(sessionId, item.messageId, reason);
+      return 'deferred';
+    }
+
+    // 3. 预留回执（同步）
+    const attempt = randomUUID();
+    const res = prepared.reservation;
     let claim: DeliveryClaim | false;
     try {
-      claim = this.store.receipts.reserve(sessionId, attempt, [item], 'prompt', binding ? { binding } : {});
+      claim =
+        res.kind === 'steer'
+          ? this.store.receipts.reserve(sessionId, attempt, [item], 'steer', {
+              steerOwner: res.steerOwner,
+              steerTurnId: res.steerTurnId,
+              binding,
+            })
+          : this.store.receipts.reserve(sessionId, attempt, [item], 'prompt', { binding });
     } catch (e) {
       const msg = e instanceof Error ? e.message : String(e);
       this.logger.warn(`[mailbox] 投递预留落盘失败 (${sessionId}/${item.messageId}):`, msg);
-      this.sessionErrors.set(sessionId, msg);
+      this.setItemError(sessionId, item.messageId, msg);
       this.onQueueChange?.(sessionId);
       this.onDeliveryDeferred?.(sessionId, item.messageId, msg);
       return 'reservation_error';
     }
     if (!claim) return 'skipped';
+
+    // 4. 投递并结清回执（已在途投递即使期间 dispose 也要正常结清）
+    this.activeDeliveries.add(claim.attempt);
+    this.onQueueChange?.(sessionId);
 
     let outcome: DeliveryOutcome;
     try {
@@ -808,20 +1096,42 @@ export class SessionMailbox implements Mailbox {
     }
 
     if (outcome.status === 'confirmed') {
-      const ok = this.store.receipts.confirm(claim, (id) => this.store.acknowledge(sessionId, id));
-      if (!ok) {
-        this.logger.warn(`[mailbox] 确认投递回执失败 (${sessionId}/${item.messageId})`);
+      try {
+        const ok = this.store.receipts.confirm(claim, (id) => this.store.acknowledge(sessionId, id));
+        if (!ok) {
+          this.logger.warn(`[mailbox] 确认投递回执失败 (${sessionId}/${item.messageId})`);
+        }
+      } catch (e) {
+        this.logger.warn(
+          `[mailbox] 结清已确认回执失败（可能数据库已关闭）(${sessionId}/${item.messageId}):`,
+          e instanceof Error ? e.message : e,
+        );
+      } finally {
+        this.activeDeliveries.delete(claim.attempt);
       }
-      this.sessionErrors.delete(sessionId);
+      this.clearItemError(sessionId, item.messageId);
       this.onQueueChange?.(sessionId);
       return 'confirmed';
     }
 
     if (outcome.status === 'deferred') {
-      this.store.receipts.release(claim);
-      if (outcome.error) this.sessionErrors.set(sessionId, outcome.error);
-      if (outcome.holdReason) {
-        await this.hold(sessionId, outcome.holdReason);
+      try {
+        this.store.receipts.release(claim);
+      } catch (e) {
+        this.logger.warn(
+          `[mailbox] 释放延迟投递回执失败（可能数据库已关闭）(${sessionId}/${item.messageId}):`,
+          e instanceof Error ? e.message : e,
+        );
+      } finally {
+        this.activeDeliveries.delete(claim.attempt);
+      }
+      if (outcome.error) this.setItemError(sessionId, item.messageId, outcome.error);
+      if (outcome.holdReason && !this.disposed) {
+        try {
+          this.applyHoldSync(sessionId, outcome.holdReason);
+        } catch (e) {
+          this.logger.warn(`[mailbox] 写入延迟暂扣失败 (${sessionId}/${item.messageId}):`, e instanceof Error ? e.message : e);
+        }
       } else {
         this.onQueueChange?.(sessionId);
       }
@@ -829,10 +1139,31 @@ export class SessionMailbox implements Mailbox {
       return 'deferred';
     }
 
-    // status === 'unknown'：不得释放 reserved 回执，阻塞后续自动投递直到用户 resolve
+    // status === 'unknown'：移出 activeDeliveries 后再通知上层，此时允许用户 resolve
+    this.activeDeliveries.delete(claim.attempt);
     this.onQueueChange?.(sessionId);
     this.onDeliveryUnknown?.(sessionId, item.messageId, outcome.error);
     return 'unknown';
+  }
+
+  private setItemError(sessionId: string, messageId: string, error: string): void {
+    let map = this.itemErrors.get(sessionId);
+    if (!map) {
+      map = new Map<string, string>();
+      this.itemErrors.set(sessionId, map);
+    }
+    map.set(messageId, error);
+  }
+
+  private clearItemError(sessionId: string, messageId: string): void {
+    const map = this.itemErrors.get(sessionId);
+    if (!map) return;
+    map.delete(messageId);
+    if (map.size === 0) this.itemErrors.delete(sessionId);
+  }
+
+  private getItemError(sessionId: string, messageId: string): string | undefined {
+    return this.itemErrors.get(sessionId)?.get(messageId);
   }
 
   private addSessionHold(sessionId: string, reason: HoldReason): void {

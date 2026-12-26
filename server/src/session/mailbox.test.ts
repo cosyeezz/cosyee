@@ -8,6 +8,7 @@ import { Store, type RecordData } from '../engine/runtime/store.js';
 import {
   SessionMailbox,
   type DeliveryOutcome,
+  type DeliveryPrepared,
   type MailboxDeliveryPort,
   type MailboxEnvPort,
 } from './mailbox.js';
@@ -41,6 +42,13 @@ function saveSessionRecord(store: Store, sessionId: string, cwd = '/work/demo'):
   };
   store.save(record);
   return record;
+}
+
+function defaultPrepare(store: Store): MailboxDeliveryPort['prepare'] {
+  return async (sid) => {
+    if (!store.get(sid)) saveSessionRecord(store, sid);
+    return { status: 'ready', reservation: { kind: 'prompt' } };
+  };
 }
 
 function deferred<T>() {
@@ -86,6 +94,7 @@ describe('SessionMailbox', () => {
       store,
       now: () => 1000,
       delivery: {
+        prepare: defaultPrepare(store),
         deliver: async (sid, item) => {
           deliverCount++;
           // 在另一个连接核对：投递开始时消息必然已落盘
@@ -131,6 +140,7 @@ describe('SessionMailbox', () => {
     const mb1 = new SessionMailbox({
       store: store1,
       delivery: {
+        prepare: defaultPrepare(store1),
         deliver: async (_sid, item) => {
           delivered.push(item.messageId);
           return { status: 'confirmed' };
@@ -178,6 +188,7 @@ describe('SessionMailbox', () => {
     const mb2 = new SessionMailbox({
       store: store2,
       delivery: {
+        prepare: defaultPrepare(store2),
         deliver: async (_sid, item) => {
           delivered.push(item.messageId);
           return { status: 'confirmed' };
@@ -206,6 +217,7 @@ describe('SessionMailbox', () => {
     const mb = new SessionMailbox({
       store,
       delivery: {
+        prepare: defaultPrepare(store),
         deliver: async (_sid, item) => {
           delivered.push(item.messageId);
           return { status: 'confirmed' };
@@ -278,6 +290,7 @@ describe('SessionMailbox', () => {
       env: makeEnv(),
       onQueueEmpty: (sid) => emptyEvents.push(sid),
       delivery: {
+        prepare: defaultPrepare(store1),
         deliver: async (_sid, item) => {
           delivered.push(item.messageId);
           return { status: 'confirmed' };
@@ -318,6 +331,7 @@ describe('SessionMailbox', () => {
       store: store2,
       env: makeEnv(),
       delivery: {
+        prepare: defaultPrepare(store2),
         deliver: async (_sid, item) => {
           delivered.push(item.messageId);
           return { status: 'confirmed' };
@@ -354,6 +368,7 @@ describe('SessionMailbox', () => {
       store,
       onDeliveryDeferred: (sid, id, error) => deferredErrors.push({ sid, id, error }),
       delivery: {
+        prepare: defaultPrepare(store),
         deliver: async (_sid, item) => {
           if (shouldFailStart) {
             return { status: 'deferred', holdReason: 'env', error: '虚拟机启动失败' };
@@ -397,6 +412,7 @@ describe('SessionMailbox', () => {
     const mb = new SessionMailbox({
       store,
       delivery: {
+        prepare: defaultPrepare(store),
         deliver: async (_sid, item) => {
           delivered.push(item.messageId);
           return inFlight.promise;
@@ -433,6 +449,7 @@ describe('SessionMailbox', () => {
       const mbRace = new SessionMailbox({
         store,
         delivery: {
+          prepare: defaultPrepare(store),
           deliver: async () => {
             sent = true;
             return { status: 'confirmed' };
@@ -461,6 +478,7 @@ describe('SessionMailbox', () => {
     const mb = new SessionMailbox({
       store,
       delivery: {
+        prepare: defaultPrepare(store),
         deliver: async (_sid, item, _claim, opts) => {
           if (deferNormal && !opts?.urgent) {
             return { status: 'deferred' };
@@ -498,6 +516,7 @@ describe('SessionMailbox', () => {
     let unknownOnce = true;
 
     const makeDelivery = (): MailboxDeliveryPort => ({
+      prepare: defaultPrepare(store),
       deliver: async (_sid, item) => {
         if (unknownOnce) {
           unknownOnce = false;
@@ -524,6 +543,7 @@ describe('SessionMailbox', () => {
     const mbResend = new SessionMailbox({
       store,
       delivery: {
+        prepare: defaultPrepare(store),
         deliver: async (_sid, item: EngineQueueItem) => {
           resentTexts.push(item.content[0]?.type === 'text' ? item.content[0].text : '');
           delivered.push(item.messageId);
@@ -594,6 +614,7 @@ describe('SessionMailbox', () => {
       store,
       logger: { warn: (msg) => warnings.push(msg) },
       delivery: {
+        prepare: defaultPrepare(store),
         deliver: async (_sid, item) => {
           delivered.push(item.messageId);
           return { status: 'confirmed' };
@@ -620,6 +641,7 @@ describe('SessionMailbox', () => {
       store: store2,
       logger: { warn: (msg) => warnings.push(msg) },
       delivery: {
+        prepare: defaultPrepare(store2),
         deliver: async (_sid, item) => {
           delivered.push(item.messageId);
           return { status: 'confirmed' };
@@ -663,6 +685,7 @@ describe('SessionMailbox', () => {
       store,
       onDeliveryDeferred: (sid, id, error) => deferredEvents.push({ sid, id, error }),
       delivery: {
+        prepare: defaultPrepare(store),
         deliver: async (_sid, item) => {
           if (deferOnce) {
             deferOnce = false;
@@ -731,6 +754,7 @@ describe('SessionMailbox', () => {
         logger: { warn: () => {} },
         onDeliveryDeferred: (sid, id, error) => deferredEvents.push({ sid, id, error }),
         delivery: {
+          prepare: defaultPrepare(store),
           deliver: async () => ({ status: 'confirmed' }),
         },
       });
@@ -774,6 +798,7 @@ describe('SessionMailbox', () => {
     const mb = new SessionMailbox({
       store,
       delivery: {
+        prepare: defaultPrepare(store),
         deliver: async () => {
           deliver1Started = true;
           const out = await gate1.promise;
@@ -804,6 +829,7 @@ describe('SessionMailbox', () => {
     const mb2 = new SessionMailbox({
       store,
       delivery: {
+        prepare: defaultPrepare(store),
         deliver: async () => {
           calls++;
           if (calls === 1) return { status: 'unknown', error: '断线' };
@@ -854,6 +880,7 @@ describe('SessionMailbox', () => {
           },
         },
         delivery: {
+          prepare: defaultPrepare(store),
           deliver: async (sid, item) => {
             if (sid === 's-slow') {
               return slowGate.promise;
@@ -902,6 +929,7 @@ describe('SessionMailbox', () => {
     const mbA = new SessionMailbox({
       store,
       delivery: {
+        prepare: defaultPrepare(store),
         deliver: async (_sid, item, _claim, opts) => {
           if (opts?.urgent) {
             const out = await sendNowGate.promise;
@@ -935,6 +963,7 @@ describe('SessionMailbox', () => {
     const mbB = new SessionMailbox({
       store,
       delivery: {
+        prepare: defaultPrepare(store),
         deliver: async () => {
           deliverBCount++;
           return { status: 'deferred' };
@@ -958,6 +987,7 @@ describe('SessionMailbox', () => {
     const mbC = new SessionMailbox({
       store,
       delivery: {
+        prepare: defaultPrepare(store),
         deliver: async (_sid, item) => {
           if (deferFirstC) {
             deferFirstC = false;
@@ -1004,6 +1034,7 @@ describe('SessionMailbox', () => {
         }
       },
       delivery: {
+        prepare: defaultPrepare(store),
         deliver: async (_sid, item) => {
           deliveredD.push(item.messageId);
           return { status: 'confirmed' };
@@ -1048,7 +1079,7 @@ describe('SessionMailbox', () => {
     const mb1 = new SessionMailbox({
       store: store1,
       logger: { warn: (msg) => warnings.push(msg) },
-      delivery: { deliver: async () => ({ status: 'confirmed' }) },
+      delivery: { prepare: defaultPrepare(store1), deliver: async () => ({ status: 'confirmed' }) },
     });
 
     // 模拟写库失败与 Windows 上文件改名报 EPERM（被占用），均不得抛出或阻断后续文件
@@ -1080,7 +1111,7 @@ describe('SessionMailbox', () => {
     const store2 = openStore(dbFile);
     const mb2 = new SessionMailbox({
       store: store2,
-      delivery: { deliver: async () => ({ status: 'confirmed' }) },
+      delivery: { prepare: defaultPrepare(store2), deliver: async () => ({ status: 'confirmed' }) },
     });
 
     const report2 = mb2.importLegacyQueues(queuesDir);
@@ -1113,7 +1144,7 @@ describe('SessionMailbox', () => {
     const store = openStore(path.join(dir, 'engine.db'));
     const mb = new SessionMailbox({
       store,
-      delivery: { deliver: async () => ({ status: 'confirmed' }) },
+      delivery: { prepare: defaultPrepare(store), deliver: async () => ({ status: 'confirmed' }) },
     });
 
     const report = mb.importLegacyQueues(queuesDir);
@@ -1145,7 +1176,7 @@ describe('SessionMailbox', () => {
     const mb = new SessionMailbox({
       store,
       now: () => 5555,
-      delivery: { deliver: async () => ({ status: 'confirmed' }) },
+      delivery: { prepare: defaultPrepare(store), deliver: async () => ({ status: 'confirmed' }) },
     });
 
     mb.importLegacyQueues(queuesDir);
@@ -1166,6 +1197,7 @@ describe('SessionMailbox', () => {
     const mb = new SessionMailbox({
       store,
       delivery: {
+        prepare: defaultPrepare(store),
         deliver: async (_sid, item) => {
           delivered.push(item.messageId);
           if (item.messageId === 'm1') return m1Gate.promise;
@@ -1204,4 +1236,975 @@ describe('SessionMailbox', () => {
     expect(store.receipts.stateOf('s-disp', 'm2')).toBeUndefined();
     expect(delivered).toEqual(['m1']);
   });
+
+  // --- 返工2 新增用例（覆盖第 1~6 项与随机交错）---
+
+  it('[返工2-1] 受理时环境就绪、投递开始前变未就绪、之后再就绪时必须唤醒不漏投', async () => {
+    const dir = createTempDir();
+    const store = openStore(path.join(dir, 'engine.db'));
+    let wait = false;
+    let onReadyCb: ((sid?: string) => void) | undefined;
+    const delivered: string[] = [];
+
+    const mb = new SessionMailbox({
+      store,
+      env: {
+        needsWait: () => wait,
+        onReady: (cb) => {
+          onReadyCb = cb;
+          return () => {
+            onReadyCb = undefined;
+          };
+        },
+      },
+      delivery: {
+        prepare: defaultPrepare(store),
+        deliver: async (_sid, item) => {
+          delivered.push(item.messageId);
+          return { status: 'confirmed' };
+        },
+      },
+    });
+
+    // 1. 受理时 wait=false，但紧接着在 schedulePump 微任务执行前翻转 wait=true
+    const acc = await mb.accept({ sessionId: 's-flip', messageId: 'f1', text: '环境翻转', mode: 'later' });
+    expect(acc).toEqual({ messageId: 'f1', duplicate: false });
+    wait = true;
+    await mb.whenIdle('s-flip');
+    expect(delivered).toEqual([]);
+    // 投递循环停下时必须已同步记下 env 暂扣，后续 onReady 才能找到它
+    expect(store.pending('s-flip', true)[0]?.meta?.holdReasons).toEqual(['env']);
+
+    // 2. 环境重新就绪，触发 onReady -> 必然唤醒并投递
+    wait = false;
+    onReadyCb?.('s-flip');
+    await vi.waitFor(() => {
+      expect(delivered).toEqual(['f1']);
+    });
+
+    // 3. 同样验证 syncEnv 路径：受理时 wait=false，翻转 wait=true 后先调 syncEnv 登记，再翻回 wait=false 调 syncEnv 唤醒
+    await mb.accept({ sessionId: 's-flip2', messageId: 'f2', text: 'syncEnv 路径', mode: 'later' });
+    wait = true;
+    await mb.syncEnv('s-flip2');
+    await mb.whenIdle('s-flip2');
+    expect(delivered).toEqual(['f1']);
+
+    wait = false;
+    await mb.syncEnv('s-flip2');
+    await vi.waitFor(() => {
+      expect(delivered).toEqual(['f1', 'f2']);
+    });
+    mb.dispose();
+  });
+
+  it('[返工2-2] schedulePump 提前返回或泵送抛错后 pumping 必然清理，whenIdle 不会死循环', async () => {
+    const dir = createTempDir();
+    const store = openStore(path.join(dir, 'engine.db'));
+    const warnings: string[] = [];
+
+    const mb = new SessionMailbox({
+      store,
+      logger: { warn: (msg) => warnings.push(msg) },
+      delivery: {
+        prepare: defaultPrepare(store),
+        deliver: async () => ({ status: 'confirmed' }),
+      },
+    });
+
+    // accept 同步安排 schedulePump 后、在微任务启动前立刻 dispose，使 schedulePump 在 deferStart 后提前返回
+    const pendingAcc = mb.accept({ sessionId: 's-idle', messageId: 'i1', text: '立即关闭', mode: 'later' });
+    mb.dispose();
+    await pendingAcc;
+
+    // whenIdle 必须在短时间内结束，不得卡死
+    await Promise.race([
+      mb.whenIdle('s-idle'),
+      new Promise<never>((_, rej) => setTimeout(() => rej(new Error('whenIdle 死循环未结束')), 500)),
+    ]);
+
+    // 泵送循环内部抛错时（例如库被意外关闭），whenIdle 也能正常结束不卡死
+    const store2 = openStore(path.join(dir, 'engine2.db'));
+    const mb2 = new SessionMailbox({
+      store: store2,
+      logger: { warn: (msg) => warnings.push(msg) },
+      delivery: {
+        prepare: defaultPrepare(store2),
+        deliver: async () => ({ status: 'confirmed' }),
+      },
+    });
+    await mb2.accept({ sessionId: 's-err-idle', messageId: 'i2', text: '关库抛错', mode: 'later' });
+    store2.close();
+    await Promise.race([
+      mb2.whenIdle('s-err-idle'),
+      new Promise<never>((_, rej) => setTimeout(() => rej(new Error('抛错后 whenIdle 未结束')), 500)),
+    ]);
+    expect(warnings.length).toBeGreaterThanOrEqual(1);
+  });
+
+  it('[返工2-3] 正在投递时 entries 为 delivering、queue 不含该条、resolve 返回 409；投递返回 unknown 或重开库后才允许处置', async () => {
+    const dir = createTempDir();
+    const dbFile = path.join(dir, 'engine.db');
+    const store1 = openStore(dbFile);
+    const deliverGate = deferred<DeliveryOutcome>();
+    let deliverCount = 0;
+
+    const mb1 = new SessionMailbox({
+      store: store1,
+      delivery: {
+        prepare: defaultPrepare(store1),
+        deliver: async () => {
+          deliverCount++;
+          return deliverGate.promise;
+        },
+      },
+    });
+
+    await mb1.accept({ sessionId: 's-deliv', messageId: 'd1', text: '正在发送', mode: 'later' });
+    await vi.waitFor(() => expect(deliverCount).toBe(1));
+
+    // 投递在途期间：entries 为 delivering，queue 快照不含该条
+    expect(mb1.entries('s-deliv')).toEqual([
+      expect.objectContaining({ id: 'd1', state: 'delivering', heldReasons: [] }),
+    ]);
+    expect(mb1.queue('s-deliv')).toEqual([]);
+
+    // 投递在途期间：resolve 返回 409 提示稍后，cancel 同样返回 409，不会重发同一正文
+    const resDuring = await mb1.resolve('s-deliv', 'd1', 'resend');
+    expect(resDuring).toEqual({ ok: false, code: 409, error: '正在投递，请稍后' });
+    const cancelDuring = await mb1.cancel('s-deliv', 'd1');
+    expect(cancelDuring.ok).toBe(false);
+    if (!cancelDuring.ok) expect(cancelDuring.code).toBe(409);
+
+    // 投递端返回 unknown 后才变为 unknown，此时 queue 展示该条且允许 resolve
+    deliverGate.resolve({ status: 'unknown', error: '断线' });
+    await mb1.whenIdle('s-deliv');
+    expect(mb1.entries('s-deliv')).toEqual([
+      expect.objectContaining({ id: 'd1', state: 'unknown' }),
+    ]);
+    expect(mb1.queue('s-deliv').map((q) => q.id)).toEqual(['d1']);
+
+    // 重开库的新实例看到的 reserved 回执直接为 unknown（原投递已无人管），可正常 resolve
+    mb1.dispose();
+    store1.close();
+    const store2 = openStore(dbFile);
+    const mb2 = new SessionMailbox({
+      store: store2,
+      delivery: {
+        prepare: defaultPrepare(store2),
+        deliver: async () => {
+          deliverCount++;
+          return { status: 'confirmed' };
+        },
+      },
+    });
+    expect(mb2.entries('s-deliv')).toEqual([
+      expect.objectContaining({ id: 'd1', state: 'unknown' }),
+    ]);
+    expect(await mb2.resolve('s-deliv', 'd1', 'resend')).toEqual({ ok: true });
+    await mb2.whenIdle('s-deliv');
+    expect(deliverCount).toBe(2);
+    expect(mb2.entries('s-deliv')).toEqual([]);
+  });
+
+  it('[返工2-4a] 新会话首条消息在 prepare 保存会话行后结果不明，resolve(resend) 重发成功且只多投一次', async () => {
+    const dir = createTempDir();
+    const store = openStore(path.join(dir, 'engine.db'));
+    let calls = 0;
+    const deliveredTexts: string[] = [];
+
+    const mb = new SessionMailbox({
+      store,
+      delivery: {
+        prepare: async (sid) => {
+          // 模拟全新会话：accept 时库里尚无会话行，在 prepare 阶段才建行并落盘绑定
+          if (!store.get(sid)) saveSessionRecord(store, sid, '/work/brand-new');
+          return { status: 'ready', reservation: { kind: 'prompt' } };
+        },
+        deliver: async (_sid, item) => {
+          calls++;
+          deliveredTexts.push(item.content[0]?.type === 'text' ? item.content[0].text : '');
+          if (calls === 1) return { status: 'unknown', error: '首条结果不明' };
+          return { status: 'confirmed' };
+        },
+      },
+    });
+
+    expect(store.get('brand-new')).toBeUndefined();
+    await mb.accept({ sessionId: 'brand-new', messageId: 'first-1', text: '首条消息', mode: 'later' });
+    await mb.whenIdle('brand-new');
+
+    expect(calls).toBe(1);
+    expect(mb.entries('brand-new')).toEqual([expect.objectContaining({ id: 'first-1', state: 'unknown' })]);
+
+    // 因 prepare 已在预留前保存绑定，resend 必然成功且只多投一次
+    expect(await mb.resolve('brand-new', 'first-1', 'resend')).toEqual({ ok: true });
+    await mb.whenIdle('brand-new');
+    expect(calls).toBe(2);
+    expect(deliveredTexts).toEqual(['首条消息', '首条消息']);
+    expect(mb.entries('brand-new')).toEqual([]);
+  });
+
+  it('[返工2-4b] prepare 期间撤回消息不预留且继续处理后续队首；prepare 期间进程退出重开后仍为普通 pending 可正常投递', async () => {
+    const dir = createTempDir();
+    const dbFile = path.join(dir, 'engine.db');
+    const store1 = openStore(dbFile);
+
+    // A. prepare 期间撤回 m1，pumpLoop 同步重查发现 m1 不在后继续投递 m2（不停死）
+    const prepGate1 = deferred<DeliveryPrepared>();
+    const deliveredA: string[] = [];
+    let prep1Started = false;
+    const mbA = new SessionMailbox({
+      store: store1,
+      delivery: {
+        prepare: async (sid, item) => {
+          if (!store1.get(sid)) saveSessionRecord(store1, sid);
+          if (item.messageId === 'm1') {
+            prep1Started = true;
+            return prepGate1.promise;
+          }
+          return { status: 'ready', reservation: { kind: 'prompt' } };
+        },
+        deliver: async (_sid, item) => {
+          deliveredA.push(item.messageId);
+          return { status: 'confirmed' };
+        },
+      },
+    });
+
+    await mbA.accept({ sessionId: 's-prep-cancel', messageId: 'm1', text: '待撤回', mode: 'later' });
+    await mbA.accept({ sessionId: 's-prep-cancel', messageId: 'm2', text: '后续消息', mode: 'later' });
+    await vi.waitFor(() => expect(prep1Started).toBe(true));
+
+    // prepare 期间 m1 仍是 pending，撤回必须成功且带回原文
+    expect(await mbA.cancel('s-prep-cancel', 'm1')).toEqual({ ok: true, text: '待撤回' });
+    prepGate1.resolve({ status: 'ready', reservation: { kind: 'prompt' } });
+    await mbA.whenIdle('s-prep-cancel');
+
+    expect(deliveredA).toEqual(['m2']);
+    expect(store1.receipts.stateOf('s-prep-cancel', 'm1')?.state).toBe('withdrawn');
+
+    // B. prepare 期间进程退出（不调用 deliver、直接关闭库），重开库后仍是普通 pending 且无未决回执
+    const prepGateB = deferred<DeliveryPrepared>();
+    let prepBStarted = false;
+    const mbB = new SessionMailbox({
+      store: store1,
+      delivery: {
+        prepare: async () => {
+          prepBStarted = true;
+          return prepGateB.promise;
+        },
+        deliver: async () => ({ status: 'confirmed' }),
+      },
+    });
+    await mbB.accept({ sessionId: 's-prep-crash', messageId: 'c1', text: '准备时崩溃', mode: 'later' });
+    await vi.waitFor(() => expect(prepBStarted).toBe(true));
+
+    mbB.dispose();
+    store1.close();
+
+    const store2 = openStore(dbFile);
+    const deliveredB: string[] = [];
+    const mbB2 = new SessionMailbox({
+      store: store2,
+      delivery: {
+        prepare: defaultPrepare(store2),
+        deliver: async (_sid, item) => {
+          deliveredB.push(item.messageId);
+          return { status: 'confirmed' };
+        },
+      },
+    });
+    expect(mbB2.hasBlockedDelivery('s-prep-crash')).toBe(false);
+    expect(mbB2.entries('s-prep-crash')).toEqual([expect.objectContaining({ id: 'c1', state: 'pending' })]);
+    await mbB2.pump('s-prep-crash');
+    expect(deliveredB).toEqual(['c1']);
+    prepGateB.resolve({ status: 'deferred' });
+  });
+
+  it('[返工2-4c] prepare 期间变暂扣或环境未就绪时同步重查拦住不预留；prepare 缺绑定或抛错按 deferred 处理', async () => {
+    const dir = createTempDir();
+    const store = openStore(path.join(dir, 'engine.db'));
+
+    // A. prepare 期间变成暂扣（hold）-> 同步重查拦住不预留不投递
+    const prepGateHold = deferred<DeliveryPrepared>();
+    let holdPrepStarted = false;
+    let holdDeliverCount = 0;
+    const mbHold = new SessionMailbox({
+      store,
+      delivery: {
+        prepare: async (sid) => {
+          if (!store.get(sid)) saveSessionRecord(store, sid);
+          holdPrepStarted = true;
+          return prepGateHold.promise;
+        },
+        deliver: async () => {
+          holdDeliverCount++;
+          return { status: 'confirmed' };
+        },
+      },
+    });
+    await mbHold.accept({ sessionId: 's-phold', messageId: 'h1', text: '准备时暂扣', mode: 'later' });
+    await vi.waitFor(() => expect(holdPrepStarted).toBe(true));
+    await mbHold.hold('s-phold', 'compact');
+    prepGateHold.resolve({ status: 'ready', reservation: { kind: 'prompt' } });
+    await mbHold.whenIdle('s-phold');
+    expect(holdDeliverCount).toBe(0);
+    expect(store.receipts.stateOf('s-phold', 'h1')).toBeUndefined();
+
+    // B. prepare 期间环境变未就绪 -> 同步重查拦住并同步登记 env 暂扣，后续 onReady 自动唤醒
+    let wait = false;
+    let readyCb: ((sid?: string) => void) | undefined;
+    const prepGateEnv = deferred<DeliveryPrepared>();
+    let envPrepCalls = 0;
+    const envDelivered: string[] = [];
+    const mbEnv = new SessionMailbox({
+      store,
+      env: {
+        needsWait: () => wait,
+        onReady: (cb) => {
+          readyCb = cb;
+          return () => {
+            readyCb = undefined;
+          };
+        },
+      },
+      delivery: {
+        prepare: async (sid) => {
+          if (!store.get(sid)) saveSessionRecord(store, sid);
+          envPrepCalls++;
+          if (envPrepCalls === 1) return prepGateEnv.promise;
+          return { status: 'ready', reservation: { kind: 'prompt' } };
+        },
+        deliver: async (_sid, item) => {
+          envDelivered.push(item.messageId);
+          return { status: 'confirmed' };
+        },
+      },
+    });
+    await mbEnv.accept({ sessionId: 's-penv', messageId: 'e1', text: '准备时断环境', mode: 'later' });
+    await vi.waitFor(() => expect(envPrepCalls).toBe(1));
+    wait = true;
+    prepGateEnv.resolve({ status: 'ready', reservation: { kind: 'prompt' } });
+    await mbEnv.whenIdle('s-penv');
+    expect(envDelivered).toEqual([]);
+    expect(store.pending('s-penv', true)[0]?.meta?.holdReasons).toEqual(['env']);
+
+    wait = false;
+    readyCb?.('s-penv');
+    await vi.waitFor(() => expect(envDelivered).toEqual(['e1']));
+
+    // C. prepare 完成仍缺会话绑定 -> 按 deferred 处理带原因，不做无绑定预留
+    let noBindDeliver = 0;
+    const mbNoBind = new SessionMailbox({
+      store,
+      delivery: {
+        prepare: async () => ({ status: 'ready', reservation: { kind: 'prompt' } }),
+        deliver: async () => {
+          noBindDeliver++;
+          return { status: 'confirmed' };
+        },
+      },
+    });
+    await mbNoBind.accept({ sessionId: 's-nobind', messageId: 'nb1', text: '缺绑定', mode: 'later' });
+    await mbNoBind.whenIdle('s-nobind');
+    expect(noBindDeliver).toBe(0);
+    expect(store.receipts.stateOf('s-nobind', 'nb1')).toBeUndefined();
+    expect(mbNoBind.entries('s-nobind')[0]?.error).toContain('绑定');
+
+    // D. prepare 抛错 -> 按 deferred 处理带原因，不留未决回执
+    const mbThrow = new SessionMailbox({
+      store,
+      delivery: {
+        prepare: async () => {
+          throw new Error('引擎启动超时');
+        },
+        deliver: async () => ({ status: 'confirmed' }),
+      },
+    });
+    await mbThrow.accept({ sessionId: 's-pth', messageId: 'th1', text: '准备抛错', mode: 'later' });
+    await mbThrow.whenIdle('s-pth');
+    expect(mbThrow.hasBlockedDelivery('s-pth')).toBe(false);
+    expect(mbThrow.entries('s-pth')[0]?.error).toContain('引擎启动超时');
+    mbEnv.dispose();
+  });
+
+  it('[返工2-4d] busy 不记错、later 队首 busy 时按顺序找后续未暂扣 next 走 steer 预留，回合结束后 pump 发出 later', async () => {
+    const dir = createTempDir();
+    const store = openStore(path.join(dir, 'engine.db'));
+    saveSessionRecord(store, 's-steer', '/work/steer');
+    // 在真实引擎库中登记进行中回合，让 DeliveryReceipts.reserve(..., 'steer', ...) 通过真实 SQLite 校验
+    store.start('s-steer', { turnId: 'turn-active-1', messageIds: [], startedBy: 'message', startedAt: 1000 });
+
+    let sessionBusy = true;
+    const deferredCallbacks: string[] = [];
+    const delivered: Array<{ id: string; kind: string }> = [];
+
+    const mb = new SessionMailbox({
+      store,
+      onDeliveryDeferred: (_sid, id) => deferredCallbacks.push(id),
+      delivery: {
+        prepare: async (_sid, item) => {
+          if (sessionBusy) {
+            if (item.mode === 'steer') {
+              return {
+                status: 'ready',
+                reservation: { kind: 'steer', steerOwner: 'owner-1', steerTurnId: 'turn-active-1' },
+              };
+            }
+            return { status: 'busy' };
+          }
+          return { status: 'ready', reservation: { kind: 'prompt' } };
+        },
+        deliver: async (_sid, item, claim) => {
+          delivered.push({ id: item.messageId, kind: claim.kind });
+          return { status: 'confirmed' };
+        },
+      },
+    });
+
+    // 先暂扣把 later 与 next 按顺序排进队列，再释放
+    await mb.hold('s-steer', 'compact');
+    await mb.accept({ sessionId: 's-steer', messageId: 'l1', text: '排队等回合结束', mode: 'later' });
+    await mb.accept({ sessionId: 's-steer', messageId: 'n1', text: '插话消息', mode: 'next' });
+    await mb.release('s-steer', 'compact');
+    await mb.whenIdle('s-steer');
+
+    // l1 返回 busy（不记错、不调 onDeliveryDeferred），n1 以 kind='steer' 成功预留并投递
+    expect(delivered).toEqual([{ id: 'n1', kind: 'steer' }]);
+    expect(deferredCallbacks).toEqual([]);
+    expect(mb.sessionError('s-steer')).toBeUndefined();
+    expect(mb.entries('s-steer')).toEqual([
+      expect.objectContaining({ id: 'l1', state: 'pending' }),
+    ]);
+    expect(mb.entries('s-steer')[0]?.error).toBeUndefined();
+
+    // 回合结束，上层调用 pump -> l1 以 kind='prompt' 正常发出
+    sessionBusy = false;
+    store.finishInflight('s-steer', 'turn-active-1');
+    await mb.pump('s-steer');
+    expect(delivered).toEqual([
+      { id: 'n1', kind: 'steer' },
+      { id: 'l1', kind: 'prompt' },
+    ]);
+  });
+
+  it('[返工2-4e] sendNow 与自动投递共用路径：并发准备同一条只投一次，sendNow 准备期间自动投递不得越过，结束后补唤醒', async () => {
+    const dir = createTempDir();
+    const store = openStore(path.join(dir, 'engine.db'));
+
+    // A. sendNow 准备期间，新受理消息或 pump 不得越过它去发别的消息，sendNow 确认后补唤醒
+    const urgentPrepGate = deferred<DeliveryPrepared>();
+    let urgentPrepStarted = false;
+    const delivered: Array<{ id: string; urgent?: boolean }> = [];
+    let busyNormal = true;
+
+    const mb = new SessionMailbox({
+      store,
+      delivery: {
+        prepare: async (sid, _item, opts) => {
+          if (!store.get(sid)) saveSessionRecord(store, sid);
+          if (opts?.urgent) {
+            urgentPrepStarted = true;
+            return urgentPrepGate.promise;
+          }
+          if (busyNormal) return { status: 'busy' };
+          return { status: 'ready', reservation: { kind: 'prompt' } };
+        },
+        deliver: async (_sid, item, _claim, opts) => {
+          delivered.push({ id: item.messageId, urgent: opts?.urgent });
+          return { status: 'confirmed' };
+        },
+      },
+    });
+
+    await mb.accept({ sessionId: 's-now-share', messageId: 'm1', text: '队首', mode: 'later' });
+    await mb.accept({ sessionId: 's-now-share', messageId: 'm2', text: '立即发送目标', mode: 'later' });
+    await mb.whenIdle('s-now-share');
+
+    // 启动 sendNow(m2)，在它停在 prepare 时解除 busy 并受理 m3 + 显式 pump
+    const nowPromise = mb.sendNow('s-now-share', 'm2');
+    await vi.waitFor(() => expect(urgentPrepStarted).toBe(true));
+    busyNormal = false;
+    await mb.accept({ sessionId: 's-now-share', messageId: 'm3', text: '期间新消息', mode: 'later' });
+    await mb.pump('s-now-share');
+    // sendNow 准备期间自动投递不得越过它发 m1 或 m3
+    expect(delivered).toEqual([]);
+
+    // 放行 sendNow -> m2 先投出，确认后自动唤醒依次投出 m1、m3
+    urgentPrepGate.resolve({ status: 'ready', reservation: { kind: 'prompt' } });
+    expect(await nowPromise).toEqual({ ok: true });
+    await vi.waitFor(() => {
+      expect(delivered).toEqual([
+        { id: 'm2', urgent: true },
+        { id: 'm1', urgent: undefined },
+        { id: 'm3', urgent: undefined },
+      ]);
+    });
+
+    // B. 自动投递与 sendNow 同时准备同一条消息，只能投一次
+    const autoPrepGate = deferred<DeliveryPrepared>();
+    let autoPrepStarted = false;
+    const deliveredRace: string[] = [];
+    const mbRace = new SessionMailbox({
+      store,
+      delivery: {
+        prepare: async (sid, _item, opts) => {
+          if (!store.get(sid)) saveSessionRecord(store, sid);
+          if (!opts?.urgent) {
+            autoPrepStarted = true;
+            return autoPrepGate.promise;
+          }
+          return { status: 'ready', reservation: { kind: 'prompt' } };
+        },
+        deliver: async (_sid, item) => {
+          deliveredRace.push(item.messageId);
+          return { status: 'confirmed' };
+        },
+      },
+    });
+    await mbRace.accept({ sessionId: 's-same-prep', messageId: 'x1', text: '同条并发', mode: 'later' });
+    await vi.waitFor(() => expect(autoPrepStarted).toBe(true));
+
+    const resNow = await mbRace.sendNow('s-same-prep', 'x1');
+    autoPrepGate.resolve({ status: 'ready', reservation: { kind: 'prompt' } });
+    await mbRace.whenIdle('s-same-prep');
+    expect(resNow).toEqual({ ok: true });
+    expect(deliveredRace).toEqual(['x1']);
+  });
+
+  it('[返工2-5] dispose 后禁止写库操作并返回正在关闭；已在途投递遇关库与显式 pump/sendNow 遇关库均不产生未处理拒绝', async () => {
+    const dir = createTempDir();
+    const store = openStore(path.join(dir, 'engine.db'));
+    const unhandled: unknown[] = [];
+    const onUnhandled = (reason: unknown) => unhandled.push(reason);
+    process.on('unhandledRejection', onUnhandled);
+
+    try {
+      const warnings: string[] = [];
+      const inFlight = deferred<DeliveryOutcome>();
+      let deliverStarted = false;
+
+      const mb = new SessionMailbox({
+        store,
+        logger: { warn: (msg) => warnings.push(msg) },
+        env: { needsWait: () => false },
+        delivery: {
+          prepare: defaultPrepare(store),
+          deliver: async () => {
+            deliverStarted = true;
+            return inFlight.promise;
+          },
+        },
+      });
+
+      await mb.hold('s-closed', 'compact');
+      await mb.accept({ sessionId: 's-closed', messageId: 'q1', text: '待投', mode: 'later' });
+      await mb.accept({ sessionId: 's-inflight', messageId: 'f1', text: '在途', mode: 'later' });
+      await vi.waitFor(() => expect(deliverStarted).toBe(true));
+
+      mb.dispose();
+
+      // dispose 后 hold / release / syncEnv 不做事（不改库）
+      await mb.hold('s-closed', 'restart');
+      expect(store.pending('s-closed', true)[0]?.meta?.holdReasons).toEqual(['compact']);
+      await mb.release('s-closed', 'compact');
+      expect(store.pending('s-closed', true)[0]?.meta?.holdReasons).toEqual(['compact']);
+      await mb.syncEnv();
+
+      // dispose 后 cancel / sendNow / resolve 返回 409 "正在关闭"
+      expect(await mb.cancel('s-closed', 'q1')).toEqual({ ok: false, code: 409, error: '正在关闭' });
+      expect(await mb.sendNow('s-closed', 'q1')).toEqual({ ok: false, code: 409, error: '正在关闭' });
+      expect(await mb.resolve('s-inflight', 'f1', 'confirm')).toEqual({ ok: false, code: 409, error: '正在关闭' });
+
+      // 多会话 syncEnv 循环中途 dispose 立即停止，不处理后续会话
+      const storeMulti = openStore(path.join(dir, 'multi.db'));
+      let checkedSessions: string[] = [];
+      let mbMulti!: SessionMailbox;
+      mbMulti = new SessionMailbox({
+        store: storeMulti,
+        env: {
+          needsWait: (sid) => {
+            checkedSessions.push(sid);
+            if (checkedSessions.length === 1) mbMulti.dispose();
+            return true;
+          },
+        },
+        delivery: { prepare: defaultPrepare(storeMulti), deliver: async () => ({ status: 'confirmed' }) },
+      });
+      await mbMulti.hold('m-a', 'restart');
+      await mbMulti.hold('m-b', 'restart');
+      checkedSessions = [];
+      await mbMulti.syncEnv();
+      expect(checkedSessions).toHaveLength(1);
+
+      // 库已关闭时，已在途投递返回结清只记日志不产生未处理拒绝；未 dispose 的显式 pump / sendNow 遇关库同样容错
+      const storeClosed = openStore(path.join(dir, 'closed.db'));
+      const mbOpen = new SessionMailbox({
+        store: storeClosed,
+        logger: { warn: (msg) => warnings.push(msg) },
+        delivery: { prepare: defaultPrepare(storeClosed), deliver: async () => ({ status: 'confirmed' }) },
+      });
+      store.close();
+      inFlight.resolve({ status: 'confirmed' });
+      await mb.whenIdle('s-inflight');
+
+      storeClosed.close();
+      await expect(mbOpen.pump('any')).resolves.toBeUndefined();
+      const closedSendNow = await mbOpen.sendNow('any', 'x1');
+      expect(closedSendNow.ok).toBe(false);
+
+      await new Promise((r) => setTimeout(r, 10));
+      expect(unhandled).toEqual([]);
+      expect(warnings.length).toBeGreaterThanOrEqual(2);
+    } finally {
+      process.off('unhandledRejection', onUnhandled);
+    }
+  });
+
+  it('[返工2-6] 准备失败或预留失败的错误只挂在出错的那条消息上，撤回、投递成功或重新投递时清除', async () => {
+    const dir = createTempDir();
+    const store = openStore(path.join(dir, 'engine.db'));
+    let failFirst = true;
+
+    const mb = new SessionMailbox({
+      store,
+      delivery: {
+        prepare: async (sid, item) => {
+          if (!store.get(sid)) saveSessionRecord(store, sid);
+          if (failFirst && item.messageId === 'e1') {
+            return { status: 'deferred', error: '首条准备失败' };
+          }
+          return { status: 'ready', reservation: { kind: 'prompt' } };
+        },
+        deliver: async () => ({ status: 'confirmed' }),
+      },
+    });
+
+    await mb.hold('s-per-err', 'compact');
+    await mb.accept({ sessionId: 's-per-err', messageId: 'e1', text: '会失败的首条', mode: 'later' });
+    await mb.accept({ sessionId: 's-per-err', messageId: 'e2', text: '无辜的第二条', mode: 'later' });
+    await mb.release('s-per-err', 'compact');
+    await mb.whenIdle('s-per-err');
+
+    // 错误只挂在 e1 上，e2 不应带有 e1 的错误
+    const list1 = mb.entries('s-per-err');
+    expect(list1.find((e) => e.id === 'e1')?.error).toBe('首条准备失败');
+    expect(list1.find((e) => e.id === 'e2')?.error).toBeUndefined();
+
+    // 重新投递 e1 成功后错误清除
+    failFirst = false;
+    await mb.pump('s-per-err');
+    expect(mb.entries('s-per-err')).toEqual([]);
+    expect(mb.sessionError('s-per-err')).toBeUndefined();
+
+    // 撤回出错消息后错误清除
+    failFirst = true;
+    await mb.hold('s-per-err2', 'compact');
+    await mb.accept({ sessionId: 's-per-err2', messageId: 'e1', text: '准备失败', mode: 'later' });
+    await mb.accept({ sessionId: 's-per-err2', messageId: 'e3', text: '后续消息', mode: 'later' });
+    await mb.release('s-per-err2', 'compact');
+    await mb.whenIdle('s-per-err2');
+    expect(mb.entries('s-per-err2').find((e) => e.id === 'e1')?.error).toBe('首条准备失败');
+    expect(mb.entries('s-per-err2').find((e) => e.id === 'e3')?.error).toBeUndefined();
+
+    expect(await mb.cancel('s-per-err2', 'e1')).toEqual({ ok: true, text: '准备失败' });
+    await mb.whenIdle('s-per-err2');
+    expect(mb.sessionError('s-per-err2')).toBeUndefined();
+  });
+
+  it('[返工2-随机交错] 固定种子随机交错（含准备期环境翻转、撤回、关闭、立即发送与重启重开库）满足 7 条不变量', async () => {
+    const dir = createTempDir();
+    const totalBatches = Number(process.env.COSYEE_FUZZ_BATCHES || 4);
+    const perBatch = Number(process.env.COSYEE_FUZZ_PER_BATCH || 60);
+    const start = Date.now();
+    const bad: Record<string, number> = {};
+    const examples: Record<string, unknown> = {};
+    const unhandled: string[] = [];
+    const onUnhandled = (reason: unknown) => unhandled.push(String(reason));
+    process.on('unhandledRejection', onUnhandled);
+
+    interface FuzzPeer {
+      s: string;
+      r: (max: number) => number;
+      q: string[];
+      terminal: Set<string>;
+      trace: string[];
+      closed: boolean;
+      hold: boolean;
+      wait: boolean;
+      force: boolean;
+      unknown: string | null;
+      deferred: boolean;
+      ready?: (sid?: string) => void;
+      now?: Promise<unknown> | null;
+      m: SessionMailbox;
+    }
+
+    const fail = (p: FuzzPeer, kind: string) => {
+      bad[kind] = (bad[kind] ?? 0) + 1;
+      examples[kind] ??= [p.s, p.trace.slice(-20)];
+    };
+
+    let done = 0;
+    try {
+      for (let b = 0; b < totalBatches; b++) {
+        const file = path.join(dir, `fuzz-${b}.db`);
+        let store = openStore(file);
+        const peers: FuzzPeer[] = [];
+
+        const init = (p: FuzzPeer) => {
+          p.closed = false;
+          p.m = new SessionMailbox({
+            store,
+            logger: { warn: () => {} },
+            env: {
+              needsWait: () => p.wait,
+              onReady: (cb) => {
+                p.ready = cb;
+                return () => {
+                  p.ready = undefined;
+                };
+              },
+            },
+            delivery: {
+              prepare: async (sid, item, opts) => {
+                if (!store.get(sid)) saveSessionRecord(store, sid);
+                // 准备期间随机触发环境翻转、撤回、关闭或立即发送（测试同步重查）
+                if (!p.force) {
+                  const roll = p.r(16);
+                  if (roll === 0) {
+                    p.wait = !p.wait;
+                  } else if (roll === 1 && p.q.length > 0 && !opts?.urgent) {
+                    const target = item.messageId;
+                    const res = await p.m.cancel(sid, target);
+                    if (res.ok) {
+                      const idx = p.q.indexOf(target);
+                      if (idx >= 0) p.q.splice(idx, 1);
+                      p.terminal.add(target);
+                    }
+                  } else if (roll === 2 && !p.closed) {
+                    p.closed = true;
+                    p.m.dispose();
+                  } else if (roll === 3 && !opts?.urgent && !p.now && p.q.length > 0) {
+                    p.now = p.m.sendNow(sid, p.q[p.r(p.q.length)]!);
+                  }
+                }
+                await Promise.resolve();
+                if (!p.force && p.r(8) === 0) {
+                  p.deferred = true;
+                  return { status: 'deferred', error: 'prep-deferred' };
+                }
+                return { status: 'ready', reservation: { kind: 'prompt' } };
+              },
+              deliver: async (_sid, item, _claim, opts) => {
+                const id = item.messageId;
+                const status = p.force
+                  ? 'confirmed'
+                  : (['confirmed', 'confirmed', 'confirmed', 'deferred', 'unknown', 'fail'] as const)[p.r(6)]!;
+                p.trace.push(`D:${id}:${status}`);
+                if (p.closed) fail(p, 'afterDispose');
+                if (p.terminal.has(id) || p.unknown) fail(p, 'duplicate');
+                if (!opts?.urgent && p.q[0] !== id) fail(p, 'fifo');
+                if (!p.q.includes(id)) fail(p, 'notAccepted');
+                if (p.wait || p.hold) fail(p, 'duringHold');
+                await Promise.resolve();
+                if (status === 'confirmed') {
+                  p.q.splice(p.q.indexOf(id), 1);
+                  p.terminal.add(id);
+                  p.deferred = false;
+                  return { status: 'confirmed' };
+                }
+                if (status === 'unknown' || status === 'fail') {
+                  p.unknown = id;
+                  if (status === 'fail') throw new Error('lost');
+                  return { status: 'unknown', error: 'lost' };
+                }
+                p.deferred = true;
+                return { status: 'deferred', error: 'busy-later' };
+              },
+            },
+          });
+        };
+
+        const settle = async (p: FuzzPeer) => {
+          await p.m.whenIdle(p.s);
+          if (p.now) {
+            await p.now;
+            p.now = null;
+            await p.m.whenIdle(p.s);
+          }
+          const entries = p.m.entries(p.s);
+          if (entries.map((e) => e.id).sort().join(',') !== p.q.slice().sort().join(',')) {
+            fail(p, 'lost');
+          }
+          if (p.unknown && !entries.some((e) => e.id === p.unknown && e.state === 'unknown')) {
+            fail(p, 'unknown');
+          }
+          if (
+            !p.closed &&
+            !p.unknown &&
+            !p.deferred &&
+            !p.wait &&
+            !p.hold &&
+            entries.length > 0 &&
+            entries.every((e) => e.state === 'pending')
+          ) {
+            fail(p, 'noWake');
+          }
+        };
+
+        const accept = async (p: FuzzPeer, id: string) => {
+          p.trace.push(`A:${id}`);
+          const known = p.terminal.has(id) || p.q.includes(id);
+          if (!known) p.q.push(id);
+          const a = await p.m.accept({
+            sessionId: p.s,
+            messageId: id,
+            text: id,
+            mode: p.r(2) ? 'next' : 'later',
+          });
+          if (a.duplicate !== known) fail(p, 'dedup');
+        };
+
+        const act = async (p: FuzzPeer, k: number) => {
+          const { s, m } = p;
+          const id = p.q[p.r(Math.max(1, p.q.length))] ?? '0';
+          p.trace.push(`op:${k}`);
+          switch (k) {
+            case 0:
+            case 1:
+            case 2:
+              await accept(p, String(p.r(7)));
+              break;
+            case 3: {
+              const res = await m.cancel(s, id);
+              if (res.ok) {
+                if (!p.q.includes(id) || p.terminal.has(id)) fail(p, 'cancel');
+                p.q.splice(p.q.indexOf(id), 1);
+                p.terminal.add(id);
+              }
+              break;
+            }
+            case 4:
+              if (!p.now) p.now = m.sendNow(s, id);
+              break;
+            case 5:
+              if (!p.closed) p.hold = true;
+              await m.hold(s, 'compact');
+              break;
+            case 6:
+              if (!p.closed) p.hold = false;
+              await m.release(s, 'compact');
+              break;
+            case 7:
+              p.wait = true;
+              await m.syncEnv(s);
+              break;
+            case 8:
+              p.wait = false;
+              p.ready?.(s);
+              break;
+            case 9:
+              p.deferred = false;
+              await m.pump(s);
+              break;
+            case 10:
+              if (p.unknown && !p.closed) {
+                const x = p.unknown;
+                const res = await m.resolve(s, x, 'confirm');
+                if (res.ok) {
+                  const idx = p.q.indexOf(x);
+                  if (idx >= 0) p.q.splice(idx, 1);
+                  p.terminal.add(x);
+                  p.unknown = null;
+                }
+              }
+              break;
+            case 11:
+              p.closed = true;
+              m.dispose();
+              break;
+            case 12: {
+              const x = String(p.r(7));
+              const pendingAcc = accept(p, x);
+              p.wait = true;
+              await pendingAcc;
+              await m.syncEnv(s);
+              break;
+            }
+          }
+        };
+
+        for (let i = 1; i <= perBatch; i++) {
+          let state = b * perBatch + i;
+          const p: FuzzPeer = {
+            s: `s${state}`,
+            r: (max) => {
+              state = (Math.imul(state, 1664525) + 1013904223) >>> 0;
+              return max ? state % max : 0;
+            },
+            q: [],
+            terminal: new Set(),
+            trace: [],
+            closed: false,
+            hold: false,
+            wait: false,
+            force: false,
+            unknown: null,
+            deferred: false,
+            m: undefined as unknown as SessionMailbox,
+          };
+          init(p);
+          peers.push(p);
+          const cut = 3 + p.r(6);
+          for (let j = 0; j < cut; j++) await act(p, p.r(13));
+          await settle(p);
+          p.closed = true;
+          p.m.dispose();
+        }
+
+        // 重开库后继续交错并强制排空验证无永久卡死
+        store.close();
+        store = openStore(file);
+        for (const p of peers) {
+          init(p);
+          p.trace.push('restart');
+          p.hold = false;
+          if (p.m.holdReasons(p.s).includes('compact')) {
+            p.hold = true;
+            await p.m.hold(p.s, 'compact');
+          }
+          await p.m.syncEnv(p.s);
+          p.deferred = false;
+          await p.m.pump(p.s);
+          for (let j = 0; j < 8; j++) await act(p, p.r(13));
+          await settle(p);
+          p.closed = true;
+          p.m.dispose();
+
+          // 最终排空：解除所有暂扣与环境等待后，除 unknown 外队列必须清空
+          init(p);
+          p.force = true;
+          p.hold = false;
+          p.wait = false;
+          p.deferred = false;
+          await p.m.release(p.s, 'compact');
+          await p.m.release(p.s, 'env');
+          await p.m.pump(p.s);
+          await settle(p);
+          if (!p.unknown && p.q.length > 0) fail(p, 'stalledAfterRelease');
+          p.m.dispose();
+          done++;
+        }
+        store.close();
+      }
+
+      await new Promise((r) => setTimeout(r, 10));
+      expect(done).toBe(totalBatches * perBatch);
+      expect(unhandled).toEqual([]);
+      expect(bad, JSON.stringify({ done, ms: Date.now() - start, bad, examples })).toEqual({});
+    } finally {
+      process.off('unhandledRejection', onUnhandled);
+    }
+  }, 120_000);
 });
