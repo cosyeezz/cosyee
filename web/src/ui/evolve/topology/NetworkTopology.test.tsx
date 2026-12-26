@@ -896,10 +896,13 @@ describe('虚拟机策略', () => {
   const minutes = () => q<HTMLInputElement>('#dialog input[type="number"]');
   const save = () => buttonExact('保存', q('#dialog'));
 
-  it('读取失败后重试', async () => {
+  it.each([
+    [{}, '无法读取虚拟机策略'],
+    [{ error: '无法读取虚拟机策略，请检查 engine-vm.json' }, '无法读取虚拟机策略，请检查 engine-vm.json'],
+  ])('读取失败显示服务端原因，可重试 %#', async (body, message) => {
     let tries = 0;
-    await openPolicy(() => ++tries === 1 ? reply(503, {}) : reply(200, policy));
-    expect(q('#dialog [role="alert"]').textContent).toContain('无法读取');
+    await openPolicy(() => ++tries === 1 ? reply(503, body) : reply(200, policy));
+    expect(q('#dialog [role="alert"]').textContent).toBe(message);
     click(buttonExact('重试读取'));
     await flush();
     expect(minutes().value).toBe('10');

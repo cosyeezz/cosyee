@@ -6,7 +6,7 @@ import {
 } from '@cosyee/shared';
 import { uuid } from '../../../core/browser';
 import { groupKeyOf, groupLabelOf, nodePlaceText } from './layout';
-import { api } from '../../../core/api';
+import { api, ApiError } from '../../../core/api';
 import { Button, Switch, TextField } from '../../kit';
 import { NodePicker } from './NodePicker';
 import { namespaceName, plainText, type Review, type VmAction } from './topology';
@@ -361,7 +361,11 @@ function VmPolicyForm() {
     const controller = new AbortController();
     api.vmPolicy(controller.signal).then(data => {
       if (!controller.signal.aborted) accept(data);
-    }).catch(() => { if (!controller.signal.aborted) setError('无法读取虚拟机策略'); });
+    }).catch(e => {
+      if (controller.signal.aborted) return;
+      const reason = e instanceof ApiError ? e.data.error : undefined;
+      setError(typeof reason === 'string' ? reason : '无法读取虚拟机策略');
+    });
     return () => controller.abort();
   }, [attempt]);
   if (!policy) return <div className="setting">{error ? <>
