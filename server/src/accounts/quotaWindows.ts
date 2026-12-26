@@ -14,7 +14,10 @@ export function kiroUsage(bal: KiroBalance | null | undefined, now: number): Usa
  * + 未过期的按模型观测额度。两者都没有返回 null。
  */
 export function codebuddyUsage(entry: Pick<CodeBuddyAccountEntry, 'credits' | 'quota'> | null | undefined, now: number): UsageInfo | null {
-  return unifiedToUsageInfo(codebuddyQuotaToUnified(entry, now, { mode: 'brief' }), now);
+  const snapshot = codebuddyQuotaToUnified(entry, now, { mode: 'brief' });
+  // 到点的模型观测不进额度看板；到点的今日切片仍由调用方用 dropExpiredWindows 去掉
+  const windows = snapshot.windows.filter((w) => w.kind !== 'scoped' || w.unavailableReason !== 'expired');
+  return unifiedToUsageInfo({ ...snapshot, windows }, now);
 }
 
 /** 去掉重置时间已过（≤ now）的窗口：已重置的额度旧百分比不再可信 */

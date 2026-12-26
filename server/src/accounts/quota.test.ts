@@ -199,7 +199,7 @@ describe('七类原始额度 → 统一额度窗口对照与边界', () => {
     ]);
   });
 
-  it('5. CodeBuddy：合成原始数据转换前后对照（今日切片排最前、过期模型隐藏）', () => {
+  it('5. CodeBuddy：合成原始数据转换前后对照（今日切片排最前、到点模型保留并标记，看板接口去掉）', () => {
     const entry: Pick<CodeBuddyAccountEntry, 'credits' | 'quota'> = {
       credits: {
         credits: 200,
@@ -222,7 +222,10 @@ describe('七类原始额度 → 统一额度窗口对照与边界', () => {
       ['credit', '今日', 90, 'critical'],
       ['credit', '套餐', 74, 'normal'],
       ['scoped', 'glm-5', 75, 'warning'],
+      ['scoped', 'expired-m', 100, 'critical'],
     ]);
+    expect(detail.windows.map((w) => w.unavailableReason)).toEqual([null, null, null, 'expired']);
+    expect(codebuddyUsage({ quota: [entry.quota![1]!] }, NOW)).toBeNull();
 
     const briefUsage = codebuddyUsage(entry, NOW);
     expect(briefUsage?.limits.map((l) => [l.model, l.percent, l.severity])).toEqual([

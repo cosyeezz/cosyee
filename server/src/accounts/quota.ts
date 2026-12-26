@@ -41,8 +41,8 @@ function creditGroupLabel(name: string, kind: string): string {
 const expiredReason = (resetsAt: number | null, now: number) => isQuotaWindowExpired(resetsAt, now) ? 'expired' as const : null;
 
 /** 有可用窗口为 null；窗口全部到点为 expired；没有窗口为 no_data */
-const overallReason = (windows: readonly UnifiedQuotaWindow[], seen = windows.length > 0) =>
-  windows.some((w) => w.unavailableReason === null) ? null : seen ? 'expired' as const : 'no_data' as const;
+const overallReason = (windows: readonly UnifiedQuotaWindow[]) =>
+  windows.some((w) => w.unavailableReason === null) ? null : windows.length ? 'expired' as const : 'no_data' as const;
 
 const limitPercent = (n: number): number => Math.max(0, Math.min(100, n));
 
@@ -285,12 +285,9 @@ export function codebuddyQuotaToUnified(
 
   const modelWins: UnifiedQuotaWindow[] = [];
   let maxObservedAt: number | null = null;
-  let seenModel = false;
   for (const q of entry.quota ?? []) {
     if (typeof q.percent !== 'number' || !Number.isFinite(q.percent)) continue;
-    seenModel = true;
     if (Number.isFinite(q.at) && (maxObservedAt === null || q.at > maxObservedAt)) maxObservedAt = q.at;
-    if (isQuotaWindowExpired(q.resetAt, now)) continue;
     const usedPercent = clampQuotaPercent(q.percent);
     modelWins.push({
       key: `cb:${q.model}`,
@@ -300,7 +297,7 @@ export function codebuddyQuotaToUnified(
       resetsAt: q.resetAt ?? null,
       sampledAt: Number.isFinite(q.at) ? q.at : null,
       severity: quotaSeverity(usedPercent),
-      unavailableReason: null,
+      unavailableReason: expiredReason(q.resetAt, now),
     });
   }
 
@@ -312,7 +309,7 @@ export function codebuddyQuotaToUnified(
     family: 'codebuddy',
     windows,
     sampledAt,
-    unavailableReason: overallReason(windows, seenModel || windows.length > 0),
+    unavailableReason: overallReason(windows),
   };
 }
 
