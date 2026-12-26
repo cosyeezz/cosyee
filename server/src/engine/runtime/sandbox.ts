@@ -136,11 +136,13 @@ export async function connectSandbox(
       try {
         return await attempt.run(async (forward): Promise<DriverSession> => {
           const lease = await vmUse.acquire({ kind: useKind, id: `${useKind}:${id}` }, { start: true, signal: attempt.signal });
-          leases.set(id, lease);
-          if (disposed || link.state !== 'open') {
-            releaseLease(id);
-            throw disposed ? fault('CANCELLED', '沙箱驱动已释放') : fault('TRANSPORT_LOST', '沙箱连接中断');
+          if (attempt.signal.aborted || disposed || link.state !== 'open') {
+            lease.release();
+            throw attempt.signal.aborted ? fault('CANCELLED', '引擎启动已取消')
+              : disposed ? fault('CANCELLED', '沙箱驱动已释放')
+              : fault('TRANSPORT_LOST', '沙箱连接中断');
           }
+          leases.set(id, lease);
           sessions.set(id, forward);
           const { native } = await link.call<Pick<DriverSession, 'native'>>('driver.start', { id, spec }, {
             signal: attempt.signal,
@@ -162,10 +164,13 @@ export async function connectSandbox(
               }
               try {
                 await send('close', o);
-              } finally {
-                sessions.delete(id);
-                releaseLease(id);
+              } catch (e) {
+                // 关闭失败时进程可能仍在运行，保留会话登记与虚拟机占用以便重试，或待 exit/链路关闭/驱动释放收敛。
+                console.warn('[sandbox] 关闭会话失败，保留虚拟机占用等待重试或进程退出', e);
+                throw e;
               }
+              sessions.delete(id);
+              releaseLease(id);
             },
           };
         }, emit, { signal: currentStartSignal(), commit() { pending.delete(id); } });

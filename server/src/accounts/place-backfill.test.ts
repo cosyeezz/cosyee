@@ -6,7 +6,7 @@ import { DIRECT_NAMESPACE_ID, type AccountRef } from '@cosyee/shared';
 import { EngineFault } from '../engine/contract.js';
 import { AccountDatabase } from './database.js';
 import { isolatedAccountsRoot } from './isolated.js';
-import { accountPlacesSource, backfillAccountPlaces } from './place-backfill.js';
+import { accountPlacesSource, backfillAccountPlaces, createNodeBindingChecker } from './place-backfill.js';
 import { createRouteResolver } from './route.js';
 
 const temps: string[] = [];
@@ -201,7 +201,7 @@ describe('返工项 3 & 5：新插入账号默认 place、不绕过已有节点�
     const home = makeTempHome();
     const db = openDb();
     const boundNodes = new Set<string>(['claude:clbound', 'codex:cxbound']);
-    db.setNodeBindingCheck((family, id) => boundNodes.has(`${family}:${id}`));
+    db.setNodeBindingCheck((family, id) => (boundNodes.has(`${family}:${id}`) ? 'node' : 'none'));
 
     const nonIso = (sub: string) => {
       const p = path.join(home, 'live-accounts', sub);
@@ -287,5 +287,90 @@ describe('返工项 3 & 5：新插入账号默认 place、不绕过已有节点�
     expect(closedErr).toBeInstanceOf(EngineFault);
     expect((closedErr as EngineFault).code).toBe('ACCOUNT_UNAVAILABLE');
     expect((closedErr as EngineFault).message).toBe('账号位置暂时读不出');
+  });
+
+  it('返工项 5 & 9：网络配置读不出时新账号留空（显式 place 不受影响）且恢复后可补填；单账号读绑定抛错记可区分日志，首次填充将读不出与未设置分开计数', () => {
+    const home = makeTempHome();
+    const db = openDb();
+    const nonIso = (sub: string) => {
+      const p = path.join(home, 'unreadable-accounts', sub);
+      fs.mkdirSync(p, { recursive: true });
+      return p;
+    };
+    const iso = (type: string, id: string) => {
+      const p = path.join(isolatedAccountsRoot(type), id);
+      fs.mkdirSync(p, { recursive: true });
+      return p;
+    };
+
+    // 1) 网络配置完全读不出（!topology -> bindings 为 undefined）：
+    // 非隔离新增账号必须留空，隔离目录仍为 vm，显式传入 place 不受影响
+    const checkerMissing = createNodeBindingChecker(undefined);
+    expect(checkerMissing('claude', 'c1')).toBe('unreadable');
+    db.setNodeBindingCheck(checkerMissing);
+    db.write([
+      { op: 'add', family: 'claude', account: { id: 'cnew1', dir: nonIso('cnew1'), label: 'n1', createdAt: 1 } },
+      { op: 'add', family: 'claude', account: { id: 'cexplicit', dir: nonIso('cexplicit'), label: 'e1', createdAt: 2 }, place: 'host' },
+      { op: 'add', family: 'claude', account: { id: 'ciso', dir: iso('claude', 'ciso'), label: 'i1', createdAt: 3 } },
+    ]);
+    expect(db.placeOf({ family: 'claude', id: 'cnew1' })).toBeNull();
+    expect(db.placeOf({ family: 'claude', id: 'cexplicit' })).toBe('host');
+    expect(db.placeOf({ family: 'claude', id: 'ciso' })).toBe('vm');
+
+    // 2) 单个账号读绑定抛错（新增账号）：返回 'unreadable'、留空、并记一条仅含类型与账号编号的可区分日志
+    const addLogs: string[] = [];
+    const checkerThrow = createNodeBindingChecker({
+      namespaceOf(ref) {
+        if (ref.accountId === 'cthrow') throw new Error('secret-token-should-not-leak / user@example.com');
+        if (ref.accountId === 'cbound') return 'ns-proxy';
+        return null;
+      },
+    }, line => addLogs.push(line));
+    expect(checkerThrow('claude', 'cbound')).toBe('node');
+    expect(checkerThrow('claude', 'cgood')).toBe('none');
+    expect(checkerThrow('claude', 'cthrow')).toBe('unreadable');
+    expect(addLogs).toHaveLength(1);
+    expect(addLogs[0]).toContain('新增账号读取网络绑定失败');
+    expect(addLogs[0]).toContain('type=claude');
+    expect(addLogs[0]).toContain('id=cthrow');
+    expect(addLogs[0]).not.toContain('secret-token');
+    expect(addLogs[0]).not.toContain('user@example.com');
+
+    addLogs.length = 0;
+    db.setNodeBindingCheck(checkerThrow);
+    db.write([
+      { op: 'add', family: 'claude', account: { id: 'cthrow', dir: nonIso('cthrow'), label: 't1', createdAt: 4 } },
+      { op: 'add', family: 'claude', account: { id: 'cbound', dir: nonIso('cbound'), label: 'b1', createdAt: 5 } },
+      { op: 'add', family: 'claude', account: { id: 'cgood', dir: nonIso('cgood'), label: 'ok1', createdAt: 6 } },
+    ]);
+    expect(db.placeOf({ family: 'claude', id: 'cthrow' })).toBeNull();
+    expect(db.placeOf({ family: 'claude', id: 'cbound' })).toBeNull();
+    expect(db.placeOf({ family: 'claude', id: 'cgood' })).toBe('host');
+    expect(addLogs).toHaveLength(1);
+    expect(addLogs[0]).toContain('type=claude');
+    expect(addLogs[0]).toContain('id=cthrow');
+
+    // 3) 首次填充把“读不出”和“未设置”分开计数，单账号读绑定抛错时记一条可区分日志（仅含类型与编号）
+    const bfLogs: string[] = [];
+    const summary = backfillAccountPlaces({
+      db,
+      bindings: {
+        namespaceOf(ref) {
+          if (ref.accountId === 'cthrow') throw new Error('boom-secret@mail.test');
+          if (ref.accountId === 'cbound') return 'ns-proxy';
+          return null;
+        },
+      },
+      oldPlacement: 'direct',
+      log: line => bfLogs.push(line),
+    });
+    // cnew1 恢复后被补成 host；cbound 绑了节点记 unset=1；cthrow 读绑定抛错记 unreadable=1
+    expect(db.placeOf({ family: 'claude', id: 'cnew1' })).toBe('host');
+    expect(db.placeOf({ family: 'claude', id: 'cbound' })).toBeNull();
+    expect(db.placeOf({ family: 'claude', id: 'cthrow' })).toBeNull();
+    expect(summary.byCategory.claude.unset).toBe(1);
+    expect(summary.byCategory.claude.unreadable).toBe(1);
+    expect(bfLogs.some(l => l.includes('首次填充读取网络绑定失败') && l.includes('type=claude') && l.includes('id=cthrow') && !l.includes('boom-secret'))).toBe(true);
+    expect(bfLogs.some(l => l.includes('首次运行位置填充') && l.includes('unset=1,unreadable=1'))).toBe(true);
   });
 });

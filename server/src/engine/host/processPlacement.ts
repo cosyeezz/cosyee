@@ -14,31 +14,85 @@ import type { RegistryOptions } from '../runtime/index.js';
 type Routing = Pick<RegistryOptions, 'machine' | 'bindings' | 'route' | 'sandbox'> & { gate: AccountGate };
 export const VM_SHUTDOWN_TIMEOUT_MS = 20_000;
 
+/**
+ * 退出服务时统一收尾拓扑与虚拟机：
+ * 1. 先取消在途的按需虚拟机启动，不再让网络/沙箱干等；
+ * 2. 用同一个总时限覆盖拓扑收尾和虚拟机停机（拓扑超时不饿死虚拟机停机）；
+ * 3. 超时或抛错只记日志，不中断退出，外层仍会释放占用锁。
+ */
+export async function closePlacement(options: {
+  topology?: Pick<TopologyService, 'close'>;
+  vmLifecycle: Pick<VmLifecycle, 'beginShutdown' | 'shutdown'>;
+  timeoutMs?: number;
+  log?: (msg: string, err?: unknown) => void;
+}): Promise<void> {
+  const {
+    topology,
+    vmLifecycle,
+    timeoutMs = VM_SHUTDOWN_TIMEOUT_MS,
+    log = (msg, err) => console.warn(msg, err ?? ''),
+  } = options;
+  const budget = Math.max(0, timeoutMs);
+  // 一开始就取消在途的按需启动，避免 topology.close() 等在途网关/虚拟机启动卡住。
+  try { vmLifecycle.beginShutdown(); } catch (err) { log('[vm] 取消在途启动失败，继续退出服务', err); }
+
+  let totalTimer: ReturnType<typeof setTimeout> | undefined;
+  let timedOut = false;
+  const totalTimeout = new Promise<void>(resolve => {
+    totalTimer = setTimeout(() => {
+      timedOut = true;
+      log(`[vm] 退出收尾超过 ${budget}ms，继续退出服务`);
+      resolve();
+    }, budget);
+    totalTimer.unref?.();
+  });
+
+  const run = (async () => {
+    if (topology) {
+      const topoBudget = Math.floor(budget / 2);
+      let topoTimer: ReturnType<typeof setTimeout> | undefined;
+      let topoTimedOut = false;
+      const topoTimeout = new Promise<void>(resolve => {
+        topoTimer = setTimeout(() => {
+          topoTimedOut = true;
+          log(`[vm] 拓扑收尾超过 ${topoBudget}ms，先执行虚拟机停机`);
+          resolve();
+        }, topoBudget);
+        topoTimer.unref?.();
+      });
+      const topoRun = Promise.resolve().then(() => topology.close()).catch(err => {
+        log('[vm] 拓扑收尾失败，继续退出服务', err);
+      });
+      try {
+        await Promise.race([topoRun, topoTimeout]);
+      } finally {
+        if (topoTimer) clearTimeout(topoTimer);
+        if (!topoTimedOut) await topoRun;
+      }
+    }
+    if (timedOut) return;
+    try {
+      await vmLifecycle.shutdown();
+    } catch (err) {
+      log('[vm] 退出停机失败，继续退出服务', err);
+    }
+  })();
+
+  try {
+    await Promise.race([run, totalTimeout]);
+  } finally {
+    if (totalTimer) clearTimeout(totalTimer);
+    if (!timedOut) await run;
+  }
+}
+
 /** 退出服务时收尾虚拟机：加总时限，shutdown() 抛错或超时只记日志不中断退出。 */
 export async function shutdownVmWithTimeout(
-  lifecycle: Pick<VmLifecycle, 'shutdown'>,
+  lifecycle: Pick<VmLifecycle, 'beginShutdown' | 'shutdown'>,
   timeoutMs = VM_SHUTDOWN_TIMEOUT_MS,
   log: (msg: string, err?: unknown) => void = (msg, err) => console.warn(msg, err ?? ''),
 ): Promise<void> {
-  let timer: ReturnType<typeof setTimeout> | undefined;
-  let timedOut = false;
-  const timeout = new Promise<void>(resolve => {
-    timer = setTimeout(() => {
-      timedOut = true;
-      log(`[vm] 退出停机超过 ${timeoutMs}ms，继续退出服务`);
-      resolve();
-    }, Math.max(0, timeoutMs));
-    timer.unref?.();
-  });
-  const run = Promise.resolve().then(() => lifecycle.shutdown()).catch(err => {
-    log('[vm] 退出停机失败，继续退出服务', err);
-  });
-  try {
-    await Promise.race([run, timeout]);
-  } finally {
-    if (timer) clearTimeout(timer);
-    if (!timedOut) await run;
-  }
+  await closePlacement({ vmLifecycle: lifecycle, timeoutMs, log });
 }
 
 export interface ProcessPlacement {
@@ -135,9 +189,7 @@ export async function openProcessPlacement(homeDir: string, setting: string, sou
   try {
     const { topology, gate, vm } = await openProcessTopology(homeDir, sources, true, store);
     const vmLifecycle = topology.lifecycle;
-    shutdown = async () => {
-      try { await topology.close(); } finally { await shutdownVmWithTimeout(vmLifecycle); }
-    };
+    shutdown = () => closePlacement({ topology, vmLifecycle });
     const route = createRouteResolver({
       placeOf: sources.places.placeOf,
       onPlaceChange: sources.places.onPlaceChange,
@@ -188,9 +240,7 @@ export async function openPlacementOrBlocked(home: string, mode: PlacementMode, 
       topology, vm, vmLifecycle, route,
       routing: { machine: 'local', gate: new RuntimeGate(), bindings, route },
       piGuest: async () => denied(problem),
-      close: async () => {
-        try { await topology?.close(); } finally { await shutdownVmWithTimeout(vmLifecycle); }
-      },
+      close: () => closePlacement({ topology, vmLifecycle }),
     } };
   }
 }

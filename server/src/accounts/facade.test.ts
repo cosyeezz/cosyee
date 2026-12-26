@@ -295,6 +295,7 @@ function createTrackedVmLifecycle(
     setPolicy: p => inner.setPolicy(p),
     start: () => inner.start(),
     stop: () => inner.stop(),
+    beginShutdown: () => inner.beginShutdown(),
     shutdown: () => inner.shutdown(),
     activeUses: () => inner.activeUses(),
     activeLeases: () => live.size,
@@ -921,7 +922,7 @@ describe('AccountFacade 返工重点场景（A4/A5/A6/A7/A8/A9/A10）', () => {
 
     const accDir = path.join(root, 'claude', 'host', 'legacy1');
     fs.mkdirSync(accDir, { recursive: true });
-    db.setNodeBindingCheck(() => true);
+    db.setNodeBindingCheck(() => 'node');
     db.write([{ op: 'add', family: 'claude', account: { id: 'legacy1', dir: accDir, label: 'Legacy', createdAt: 1 } }]);
     db.setNodeBindingCheck(undefined);
     expect(db.placeOf({ family: 'claude', id: 'legacy1' })).toBeNull();
@@ -1539,6 +1540,7 @@ describe('AccountFacade 返工2（第 1–15 项）', () => {
       setPolicy: async () => {},
       start: async () => {},
       stop: async () => {},
+      beginShutdown: () => {},
       shutdown: async () => {},
       activeUses: () => 0,
     };

@@ -127,6 +127,8 @@ export class TopologyService {
   private testing = 0;
   /** 正在执行的主动停机次数，用于区分主动停机和异常退出 */
   private stopping = 0;
+  /** 最近一次用户主动探测或宿主推送得到的虚拟机状态；未安装过虚拟机时推送路径复用它，不跑命令 */
+  private lastKnownVmStatus?: EngineVmStatus;
 
   static async open(options: TopologyOptions, store = new TopologyStore(options.home)) {
     return new TopologyService(options, store, await store.read());
@@ -170,6 +172,7 @@ export class TopologyService {
       this.network.onState(id => this.notify(this.config.bindings.filter(b => b.namespaceId === id))),
       this.lifecycle.onStatus(() => this.changed()),
       o.vm.onState(s => {
+        this.lastKnownVmStatus = { ...s };
         // 只读降级时没有业务流量走虚拟机，测速后的停机不算出口故障。
         if (o.readOnly) return this.changed();
         // VmHost.onState 本身不区分主动停机和异常退出，靠 stopping 计数判断。
@@ -207,12 +210,22 @@ export class TopologyService {
       try {
         while (this.dirty && !this.closed) {
           this.dirty = false;
-          const view = await this.view();
+          // 推送路径不得在未安装过虚拟机时跑外部命令，仅使用上次主动探测结果或按未安装处理。
+          const view = await this.view({ probeVm: false });
           if (!this.closed) this.o.push?.({ t: 'engine.topology', view });
         }
       } catch { /* 瞬时查询失败不影响已提交的绑定 */ }
       finally { this.pending = false; }
     });
+  }
+
+  private async currentVmStatus(probeVm: boolean): Promise<EngineVmStatus> {
+    if (!probeVm && this.o.vm.installedLocally && !this.o.vm.installedLocally()) {
+      return this.lastKnownVmStatus ? { ...this.lastKnownVmStatus } : { kind: 'wsl2', state: 'missing' };
+    }
+    const status = await this.o.vm.status();
+    this.lastKnownVmStatus = { ...status };
+    return status;
   }
 
   nodeIdOf(namespaceId: string): string | null {
@@ -305,8 +318,8 @@ export class TopologyService {
     return { members };
   }
 
-  async view(): Promise<TopologyView> {
-    const vm = this.lifecycle.status();
+  async view(o?: { probeVm?: boolean }): Promise<TopologyView> {
+    const vm = await this.currentVmStatus(o?.probeVm !== false);
     const [{ members }, legacy] = await Promise.all([this.catalog(vm), this.legacy()]);
     const refs = members.map(m => m.member).filter(account).map(a => this.ref(a));
     const counts = new Map<string, number>();
@@ -520,11 +533,11 @@ export class TopologyService {
           await this.lifecycle.start();
         } catch (cause) {
           // 要重启不是失败，页面按状态显示下一步；其余原因由虚拟机宿主写定，可以直接给用户看。
-          const { needs, reason } = await this.o.vm.status().catch(() => this.lifecycle.status());
-          if (needs !== 'restart') throw reason ? new Shown(reason) : cause;
+          const status = await this.currentVmStatus(true).catch(() => this.lifecycle.status());
+          if (status.needs !== 'restart') throw status.reason ? new Shown(status.reason) : cause;
         }
       }
-      return { status: 200, body: await this.o.vm.status() };
+      return { status: 200, body: await this.currentVmStatus(true) };
     } catch (e) {
       if (e instanceof EngineFault && e.code === 'CONFLICT') {
         try {

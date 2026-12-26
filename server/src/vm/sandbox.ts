@@ -214,9 +214,13 @@ async function openSandbox(o: SandboxOptions, spec: Open, forget: () => void): P
   if (spec.site.mounts.length > 256 || ports.length > 64) throw invalid();
   if (ports.some(p => !Number.isInteger(p) || p <= 0 || p > 65535)) throw fault('INVALID_ARGUMENT', '回环端口无效');
   const id = randomUUID();
-  const bootLease = await vmUse.acquire({ kind: 'session', id: 'sandbox-open:' + id }, { start: true });
+  const start = spec.startVm !== false;
+  const bootLease = await vmUse.acquire(
+    { kind: start ? 'session' : 'background', id: 'sandbox-open:' + id },
+    { start },
+  );
   try {
-  const { netns } = await network.ensure(spec.namespaceId);
+  const { netns } = await network.ensure(spec.namespaceId, { startVm: start });
   if (!netns || network.state(spec.namespaceId) !== 'ok') throw blocked();
   const net = netns.includes('/') ? netns : '/run/netns/' + netns;
   if (!/^\/(?:proc\/[1-9]\d*\/ns\/net|run\/netns\/[a-zA-Z0-9_.-]+)$/.test(net)

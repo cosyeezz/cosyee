@@ -4,13 +4,17 @@ import { join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { DIRECT_NAMESPACE_ID, type AccountRef, type EngineModel, type EngineVmStatus } from '@cosyee/shared';
 import { createRouteResolver, type AccountPlace } from '../../accounts/route.js';
+import type { GatewayDriver } from '../../egress/gateway.js';
 import { TopologyStore, type Configuration } from '../../egress/store.js';
+import { TopologyService } from '../../egress/topology.js';
 import { createVmLifecycle, type VmLifecycle } from '../../vm/lifecycle.js';
 import { fault, type EngineAdapter, type EngineDriver, type HostServices, type Link, type VmHost } from '../contract.js';
+import { RuntimeGate } from '../runtime/gate.js';
 import { RuntimeRegistry } from '../runtime/index.js';
 import { RuntimePlacement } from '../runtime/placement.js';
 import { fitEffort } from './oneshotRunner.js';
 import { openPlacementOrBlocked } from './processPlacement.js';
+import { routeBindings } from './virtualPlacement.js';
 
 const temps: string[] = [];
 const lifecycles: VmLifecycle[] = [];
@@ -381,5 +385,311 @@ describe('RouteResolver 接入放置层与降级行为', () => {
     expect(fake.ensureCount).toBe(startsBeforeWatch);
 
     await registry.dispose();
+  });
+
+  it('真实 TopologyService + RouteResolver + RuntimePlacement + LocalEngine：停机重置出口为 idle 不清空已缓存的额度和模型，换位置才作废', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'cosyee-rp-real-topo-'));
+    temps.push(dir);
+    const fake = makeFakeVm({ kind: 'wsl2', state: 'stopped', version: '1' });
+    const store = new TopologyStore(dir);
+    await store.write(makeConfig());
+
+    const gateways: GatewayDriver = {
+      hold: async () => ({ release() {} }),
+      create: async () => '/run/netns/ce-0123456789abcdef01234567',
+      remove: async () => {},
+      start: async () => ({
+        exited: new Promise<void>(() => {}),
+        stop: async () => {},
+        verify: async () => ({ ip: '203.0.113.9', checkedAt: Date.now() }),
+      }),
+    };
+
+    const topology = await TopologyService.open({
+      home: dir,
+      machine: 'local',
+      gate: new RuntimeGate(),
+      vm: fake.vm,
+      gateways,
+      subscriptionFetch: fetch,
+      accounts: async () => [],
+      sessions: { byAccounts: async () => [] },
+      browsers: { list: async () => [], byProfiles: async () => [], stop: async () => {}, onChange: () => () => {} },
+    }, store);
+    lifecycles.push(topology.lifecycle);
+
+    const placeListeners = new Set<(refs: AccountRef[]) => void>();
+    let accPlace: AccountPlace | null = 'vm';
+    const ref: AccountRef = { machine: 'local', type: 'claude', accountId: 'vm-acc' };
+    const route = createRouteResolver({
+      placeOf: r => (r.accountId === 'vm-acc' ? accPlace : 'host'),
+      onPlaceChange: cb => { placeListeners.add(cb); return () => { placeListeners.delete(cb); }; },
+      bindings: topology.bindings,
+      nodeIdOfNamespace: ns => topology.nodeIdOf(ns),
+    });
+
+    const driver: EngineDriver = {
+      probe: async () => ({ available: true }),
+      models: async () => [{ id: 'real-m1', label: 'Real M1', efforts: ['medium'] }],
+      quota: async () => [{ id: 'session', label: '5h', usedPercent: 67 }],
+      start: async () => { throw new Error('unused'); },
+      inventory: async () => ({ tools: [], skills: [], mcp: [] }),
+      release: async () => {},
+      dispose: async () => {},
+    };
+
+    const registry = new RuntimeRegistry({
+      machine: 'local',
+      database: ':memory:',
+      route,
+      bindings: routeBindings(route, topology, 'vm'),
+      resources: {
+        policy: async () => ({}),
+        setPolicy: async () => {},
+        skills: async () => [],
+        tools: async () => [],
+        mcp: async () => [],
+        resolve: async () => ({
+          resources: { revision: '1', tools: { only: [] }, skills: [], disabledSkills: [], mcp: [], cosyeeTools: [] },
+          mounts: [],
+          systemPrompt: '',
+        }),
+        watch: () => () => {},
+      },
+      sandbox: {
+        paths: fake.vm.paths,
+        vmUse: topology.lifecycle,
+        network: topology.network,
+        host: {
+          open: async () => ({
+            link: {
+              id: 'l-real',
+              get state() { return topology.lifecycle.status().state === 'running' ? 'open' : 'closed'; },
+              call: (async () => ({})) as Link['call'], handle: () => () => {},
+              emit: () => {}, on: () => () => {}, openStream: async () => { throw new Error('unused'); },
+              onStream: () => () => {}, onState: () => () => {}, close: () => {},
+            } as Link,
+            mount: async () => {},
+            close: async () => {},
+          }),
+        },
+        connect: async () => ({ driver }),
+      },
+    });
+
+    registry.register({
+      type: 'claude',
+      label: 'Claude',
+      icon: 'claude',
+      capabilities: [{ id: 'quota' }],
+      accounts: async () => [{ ref, label: 'vm-acc', status: 'ready' }],
+      defaultAccount: async () => 'vm-acc',
+      site: async () => ({ home: '/h', env: {} }),
+      guestInstall: async () => ({ kind: 'npm', package: '@test/pkg', version: '1.0.0', bin: 'claude' }),
+      createDriver: async () => driver,
+    } as unknown as EngineAdapter);
+
+    try {
+      const eng = await registry.get('claude');
+      // 1. 启动虚拟机并建立网关出口，真实读到模型和额度
+      await topology.lifecycle.start();
+      await topology.network.ensure('ns-1');
+      const m1 = await eng.models({ account: ref });
+      const q1 = await eng.quota(ref);
+      expect(m1.map(m => m.id)).toEqual(['real-m1']);
+      expect(q1?.windows[0]?.usedPercent).toBe(67);
+
+      // 2. 停机：真实触发 vm.onState('stopped') → network.reset('idle') → bindings.onChange → route.onChange → placement.onChange
+      const startsBeforeStop = fake.ensureCount;
+      await topology.lifecycle.stop();
+      expect(topology.lifecycle.status().state).toBe('stopped');
+      expect(topology.network.state('ns-1')).toBe('idle');
+
+      // 3. 停机后再读：仍有缓存值且不启动虚拟机
+      const m2 = await eng.models({ account: ref });
+      const q2 = await eng.quota(ref);
+      expect(m2.map(m => m.id)).toEqual(['real-m1']);
+      expect(q2?.windows[0]?.usedPercent).toBe(67);
+      expect(q2?.asOf).toBe(q1!.asOf);
+      expect(fake.ensureCount).toBe(startsBeforeStop);
+
+      // 4. 真正修改运行位置（vm → host）触发 onPlaceChange：旧位置缓存立即作废
+      accPlace = 'host';
+      for (const cb of placeListeners) cb([ref]);
+      await Promise.resolve();
+      accPlace = 'vm';
+      for (const cb of placeListeners) cb([ref]);
+      await Promise.resolve();
+      expect(await eng.models({ account: ref })).toEqual([]);
+      expect(await eng.quota(ref)).toBeNull();
+      expect(fake.ensureCount).toBe(startsBeforeStop);
+    } finally {
+      await registry.dispose();
+      await topology.close();
+    }
+  });
+
+  it('在途模型与额度查询遇到换身份或换位置时：迟到的旧响应不写回缓存，且新模型查询不并入旧代次在途探测', async () => {
+    const fake = makeFakeVm({ kind: 'wsl2', state: 'running', version: '1' });
+    const lc = createVmLifecycle({ vm: fake.vm });
+    lifecycles.push(lc);
+    await lc.start();
+
+    const ref: AccountRef = { machine: 'local', type: 'claude', accountId: 'acc-1' };
+    let ns = 'ns-1';
+    const bindingListeners = new Set<(refs: AccountRef[]) => void>();
+    const route = createRouteResolver({
+      placeOf: () => 'vm',
+      bindings: {
+        namespaceOf: () => ns,
+        onChange: cb => { bindingListeners.add(cb); return () => { bindingListeners.delete(cb); }; },
+      },
+      nodeIdOfNamespace: () => 'node-1',
+    });
+
+    type Deferred<T> = { promise: Promise<T>; resolve: (v: T) => void };
+    const defer = <T>(): Deferred<T> => {
+      let resolve!: (v: T) => void;
+      const promise = new Promise<T>(r => { resolve = r; });
+      return { promise, resolve };
+    };
+
+    const modelCalls: Deferred<EngineModel[]>[] = [];
+    const quotaCalls: Deferred<{ id: string; label: string; usedPercent: number }[]>[] = [];
+    let watchCb: (() => void) | undefined;
+
+    const driver: EngineDriver = {
+      probe: async () => ({ available: true }),
+      models: () => {
+        const d = defer<EngineModel[]>();
+        modelCalls.push(d);
+        return d.promise;
+      },
+      quota: () => {
+        const d = defer<{ id: string; label: string; usedPercent: number }[]>();
+        quotaCalls.push(d);
+        return d.promise;
+      },
+      start: async () => { throw new Error('unused'); },
+      inventory: async () => ({ tools: [], skills: [], mcp: [] }),
+      release: async () => {},
+      dispose: async () => {},
+    };
+
+    const registry = new RuntimeRegistry({
+      machine: 'local',
+      database: ':memory:',
+      route,
+      bindings: {
+        namespaceOf: () => ns,
+        info: () => ({ mode: 'proxy', label: ns, state: 'ok' }),
+        onChange: cb => { bindingListeners.add(cb); return () => { bindingListeners.delete(cb); }; },
+      },
+      resources: {
+        policy: async () => ({}),
+        setPolicy: async () => {},
+        skills: async () => [],
+        tools: async () => [],
+        mcp: async () => [],
+        resolve: async () => ({
+          resources: { revision: '1', tools: { only: [] }, skills: [], disabledSkills: [], mcp: [], cosyeeTools: [] },
+          mounts: [],
+          systemPrompt: '',
+        }),
+        watch: () => () => {},
+      },
+      sandbox: {
+        paths: fake.vm.paths,
+        vmUse: lc,
+        host: {
+          open: async () => ({
+            link: {
+              id: 'l-gen',
+              get state() { return lc.status().state === 'running' ? 'open' : 'closed'; },
+              call: (async () => ({})) as Link['call'], handle: () => () => {},
+              emit: () => {}, on: () => () => {}, openStream: async () => { throw new Error('unused'); },
+              onStream: () => () => {}, onState: () => () => {}, close: () => {},
+            } as Link,
+            mount: async () => {},
+            close: async () => {},
+          }),
+        },
+        connect: async () => ({ driver }),
+      },
+    });
+
+    registry.register({
+      type: 'claude',
+      label: 'Claude',
+      icon: 'claude',
+      capabilities: [{ id: 'quota' }],
+      accounts: async () => [{ ref, label: 'acc-1', status: 'ready' }],
+      defaultAccount: async () => 'acc-1',
+      watchAccounts: (cb: () => void) => { watchCb = cb; return () => { watchCb = undefined; }; },
+      site: async () => ({ home: '/h', env: {} }),
+      guestInstall: async () => ({ kind: 'npm', package: '@test/pkg', version: '1.0.0', bin: 'claude' }),
+      createDriver: async () => driver,
+    } as unknown as EngineAdapter);
+
+    try {
+      const eng = await registry.get('claude');
+
+      // 场景 A：换身份（watchAccounts）期间旧的在途模型与额度请求迟到
+      const oldModelsP = eng.models({ account: ref });
+      const oldQuotaP = eng.quota(ref);
+      await vi.waitFor(() => { expect(modelCalls).toHaveLength(1); expect(quotaCalls).toHaveLength(1); });
+
+      // 换身份
+      watchCb?.();
+
+      // 换身份后立刻再查模型：不能并入旧代次的在途探测，必须发起新探测
+      const newModelsP = eng.models({ account: ref });
+      await vi.waitFor(() => { expect(modelCalls).toHaveLength(2); });
+
+      // 先让新探测返回，再让旧探测迟到返回
+      modelCalls[1]!.resolve([{ id: 'new-identity-model', label: 'New', efforts: [] }]);
+      await expect(newModelsP).resolves.toEqual([{ id: 'new-identity-model', label: 'New', efforts: [] }]);
+
+      modelCalls[0]!.resolve([{ id: 'old-identity-model', label: 'Old', efforts: [] }]);
+      quotaCalls[0]!.resolve([{ id: 'session', label: '5h', usedPercent: 99 }]);
+      await oldModelsP;
+      await oldQuotaP;
+
+      // 停机核验缓存：模型保留新身份的，额度绝不被旧响应写回
+      await lc.stop();
+      expect((await eng.models({ account: ref })).map(m => m.id)).toEqual(['new-identity-model']);
+      expect(await eng.quota(ref)).toBeNull();
+
+      // 场景 B：换运行位置（ns-1 → ns-2）期间旧的在途模型与额度请求迟到
+      await lc.start();
+      const ns1ModelsP = eng.models({ account: ref });
+      const ns1QuotaP = eng.quota(ref);
+      await vi.waitFor(() => { expect(modelCalls).toHaveLength(3); expect(quotaCalls).toHaveLength(2); });
+
+      // 切换到 ns-2（先清掉旧站点使新站点可建，同时发 onChange 推进代次）
+      ns = 'ns-2';
+      await registry.placement.releaseAccount(ref);
+      for (const cb of bindingListeners) cb([ref]);
+      await Promise.resolve();
+
+      // 新位置立刻查模型：不得并入旧位置的在途探测
+      const ns2ModelsP = eng.models({ account: ref });
+      await vi.waitFor(() => { expect(modelCalls).toHaveLength(4); });
+
+      modelCalls[3]!.resolve([{ id: 'ns2-model', label: 'NS2', efforts: [] }]);
+      await expect(ns2ModelsP).resolves.toEqual([{ id: 'ns2-model', label: 'NS2', efforts: [] }]);
+
+      // 旧位置迟到返回
+      modelCalls[2]!.resolve([{ id: 'ns1-stale-model', label: 'Stale', efforts: [] }]);
+      quotaCalls[1]!.resolve([{ id: 'session', label: '5h', usedPercent: 88 }]);
+      await ns1ModelsP;
+      await ns1QuotaP;
+
+      await lc.stop();
+      expect((await eng.models({ account: ref })).map(m => m.id)).toEqual(['ns2-model']);
+      expect(await eng.quota(ref)).toBeNull();
+    } finally {
+      await registry.dispose();
+    }
   });
 });

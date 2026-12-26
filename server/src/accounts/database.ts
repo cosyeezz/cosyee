@@ -36,6 +36,8 @@ export interface AccountDatabaseOptions {
   expectedMigrationId?: string;
 }
 export interface AccountKey { family: AccountFamily; id: string }
+/** 新增非隔离账号检查同编号已有网络绑定时的三态结果：没绑节点、绑了节点、网络配置读不出。 */
+export type NodeBindingStatus = 'none' | 'node' | 'unreadable';
 export interface DisplayGroup extends AccountKey { name: string; position: number }
 /** 服务端内部行，不是下发 DTO。默认账号不进 legacy.list，可能没有独立目录。 */
 export interface AccountRecord extends AccountKey {
@@ -329,11 +331,11 @@ export class AccountDatabase {
   private closed = false;
   private rollbackBatch?: RollbackBatch;
   private readonly listeners = new Set<(event: AccountCommit) => void>();
-  private nodeBindingCheck?: (family: AccountFamily, id: string, apiKind?: string) => boolean;
+  private nodeBindingCheck?: (family: AccountFamily, id: string, apiKind?: string) => NodeBindingStatus;
   readonly migrationId: string;
 
-  /** 注册节点绑定检查器：新增非隔离账号且未显式指定 place 时，同编号已有节点绑定则保持 place 为空。 */
-  setNodeBindingCheck(checkFn?: (family: AccountFamily, id: string, apiKind?: string) => boolean): void {
+  /** 注册节点绑定检查器：新增非隔离账号且未显式指定 place 时，仅明确为 'none' 才写 host，'node' 与 'unreadable' 均保持 place 为空。 */
+  setNodeBindingCheck(checkFn?: (family: AccountFamily, id: string, apiKind?: string) => NodeBindingStatus): void {
     this.nodeBindingCheck = checkFn;
   }
 
@@ -767,10 +769,9 @@ export class AccountDatabase {
           let resolved: AccountPlace | null;
           if (dirType && !ROUTE_HOST_ONLY_ENGINES.has(family) && a.dir && isIsolatedDir(a.dir, dirType)) {
             resolved = 'vm';
-          } else if (this.nodeBindingCheck?.(family, a.id, change.api?.kind)) {
-            resolved = null;
           } else {
-            resolved = 'host';
+            const bindingStatus: NodeBindingStatus = this.nodeBindingCheck?.(family, a.id, change.api?.kind) ?? 'none';
+            resolved = bindingStatus === 'none' ? 'host' : null;
           }
           if (resolved !== null) {
             this.run('UPDATE accounts SET place=? WHERE family=? AND id=?', resolved, family, a.id);

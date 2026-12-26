@@ -3,7 +3,7 @@ import {
 } from '@cosyee/shared';
 import {
   EngineFault, fault, type DriverAccount, type EngineDriver, type DriverInventory, type DriverProbe, type Engine, type EngineAdapter,
-  type ResourceRequest, type ResourceScope,
+  type PlacementTarget, type ResourceRequest, type ResourceScope,
 } from '../contract.js';
 import { buildSessionSpec } from '../spec.js';
 import { accountReady } from './ready.js';
@@ -18,23 +18,29 @@ type Probe = { result: ReturnType<EngineDriver['models']>; controller: AbortCont
 const probes = new WeakMap<EngineDriver, Map<string, Probe>>();
 const cancelled = () => fault('CANCELLED', '已取消');
 
+function sameTarget(a: PlacementTarget, b: PlacementTarget): boolean {
+  return a.mode === 'host' ? b.mode === 'host' : b.mode === 'vm' && a.namespaceId === b.namespaceId;
+}
+
 async function sharedModels(
   registry: RuntimeRegistry,
   driver: EngineDriver,
   site: DriverAccount,
+  epoch: number,
   signal?: AbortSignal,
   fresh = false,
 ): ReturnType<EngineDriver['models']> {
   if (signal?.aborted) throw cancelled();
   let group = probes.get(driver);
   if (!group) probes.set(driver, group = new Map());
-  const key = site.accountId;
+  // 按账号与代次隔离在途探测，换身份或换位置后的新请求绝不并入旧代次的在途查询。
+  const key = `${site.accountId}#${epoch}`;
   let probe = group.get(key);
   // 适配器也可能单飞，旧探测退出前不能让下一次打开搭上已取消的请求。
   if (probe?.controller.signal.aborted) {
     const settled = probe.result.then(() => {}, () => {});
     await (signal ? raceAbort(settled, signal, cancelled) : settled);
-    return sharedModels(registry, driver, site, signal, fresh);
+    return sharedModels(registry, driver, site, epoch, signal, fresh);
   }
   // 强刷不能复用已在途的普通探测，但多个强刷可共用同一趟强刷。
   if (!probe || (fresh && !probe.fresh)) {
@@ -58,6 +64,8 @@ async function sharedModels(
   });
 }
 
+type CachedEntry<T> = { target: PlacementTarget; value: T };
+
 export class LocalEngine implements Engine {
   readonly machine: string;
   readonly type: string;
@@ -65,24 +73,65 @@ export class LocalEngine implements Engine {
   private readonly off?: () => void;
   private readonly offPlacement?: () => void;
   private disabled?: DriverProbe['disabled'];
-  private readonly cachedModels = new Map<string, EngineModel[]>();
-  private readonly cachedQuota = new Map<string, QuotaInfo>();
+  private readonly cachedModels = new Map<string, CachedEntry<EngineModel[]>>();
+  private readonly cachedQuota = new Map<string, CachedEntry<QuotaInfo>>();
+  private readonly lastTarget = new Map<string, PlacementTarget>();
+  private epochSeq = 0;
+  private globalEpoch = 0;
+  private readonly accountEpochs = new Map<string, number>();
 
   constructor(readonly registry: RuntimeRegistry, readonly adapter: EngineAdapter) {
     this.type = adapter.type;
     this.machine = registry.machine;
     this.off = adapter.watchAccounts?.(() => {
-      // 账号增删、重登或换身份时立即清空缓存，防止返回旧身份的额度与模型列表。
+      // 账号增删、重登或换身份时立即清空缓存并推进代次，防止在途旧响应回写或被新请求合并。
       this.cachedModels.clear();
       this.cachedQuota.clear();
+      this.lastTarget.clear();
+      this.bumpAllEpochs();
       registry.notify({ kind: 'accounts', type: this.type, machine: this.machine });
     });
-    this.offPlacement = registry.placement.onChange(({ account }) => {
+    this.offPlacement = registry.placement.onChange(({ account, target }) => {
       if (account.type !== this.type || account.machine !== this.machine) return;
       const key = accountKey(account);
+      const prev = this.lastTarget.get(key);
+      const modelsEntry = this.cachedModels.get(key);
+      const quotaEntry = this.cachedQuota.get(key);
+      const targetChanged =
+        (prev !== undefined && !sameTarget(prev, target))
+        || (modelsEntry !== undefined && !sameTarget(modelsEntry.target, target))
+        || (quotaEntry !== undefined && !sameTarget(quotaEntry.target, target));
+      this.lastTarget.set(key, target);
+      if (!targetChanged) return;
+      // 仅在运行位置（mode / namespaceId）真正变化时才作废缓存并推进代次；停机导致的出口状态变化不作废。
+      if (modelsEntry && !sameTarget(modelsEntry.target, target)) this.cachedModels.delete(key);
+      if (quotaEntry && !sameTarget(quotaEntry.target, target)) this.cachedQuota.delete(key);
+      this.bumpAccountEpoch(key);
+    });
+  }
+
+  private epochOf(key: string): number {
+    return Math.max(this.globalEpoch, this.accountEpochs.get(key) ?? 0);
+  }
+
+  private bumpAllEpochs(): void {
+    this.globalEpoch = ++this.epochSeq;
+    this.accountEpochs.clear();
+  }
+
+  private bumpAccountEpoch(key: string): void {
+    this.accountEpochs.set(key, ++this.epochSeq);
+  }
+
+  private syncTarget(key: string, target: PlacementTarget): number {
+    const prev = this.lastTarget.get(key);
+    if (prev && !sameTarget(prev, target)) {
       this.cachedModels.delete(key);
       this.cachedQuota.delete(key);
-    });
+      this.bumpAccountEpoch(key);
+    }
+    this.lastTarget.set(key, target);
+    return this.epochOf(key);
   }
 
   check() {
@@ -95,6 +144,8 @@ export class LocalEngine implements Engine {
       this.offPlacement?.();
       this.cachedModels.clear();
       this.cachedQuota.clear();
+      this.lastTarget.clear();
+      this.bumpAllEpochs();
       return this.registry.detach(this);
     }).catch((e) => { throw asFault(e); });
   }
@@ -149,7 +200,7 @@ export class LocalEngine implements Engine {
     const egress = own ? placement.egress(target) : undefined;
     const problem = accountReady(target, found, egress);
     if (problem) throw problem;
-    if (egress!.state !== 'idle') placement.check(target);
+    if (egress!.state !== 'idle' && egress!.state !== 'applying') placement.check(target);
     return found!.ref;
   }
 
@@ -172,17 +223,22 @@ export class LocalEngine implements Engine {
     const ref = await this.account(o?.account);
     const key = accountKey(ref);
     return withAccount(this.registry.gate, ref, '查询模型', async () => {
+      const target = this.registry.placement.resolve(ref);
+      const epoch = this.syncTarget(key, target);
       try {
         const list = await this.registry.placement.withDriver(
           ref,
           { startVm: o?.startVm ?? false },
-          async ({ driver, account }) => sharedModels(this.registry, driver, account, signal, fresh),
+          async ({ driver, account }) => sharedModels(this.registry, driver, account, epoch, signal, fresh),
         );
-        if (list.length) this.cachedModels.set(key, list);
+        if (list.length && this.epochOf(key) === epoch && !this.closing) {
+          this.cachedModels.set(key, { target, value: list });
+        }
         return list;
       } catch (err) {
         if (err instanceof EngineFault && err.code === 'vm_not_running') {
-          return this.cachedModels.get(key) ?? null;
+          const cached = this.cachedModels.get(key);
+          return cached && sameTarget(cached.target, target) ? cached.value : null;
         }
         throw err;
       }
@@ -199,6 +255,8 @@ export class LocalEngine implements Engine {
     if (!this.has('quota')) return null;
     const key = accountKey(ref);
     return withAccount(this.registry.gate, ref, '查询额度', async () => {
+      const target = this.registry.placement.resolve(ref);
+      const epoch = this.syncTarget(key, target);
       try {
         const windows = await this.registry.placement.withDriver(
           ref,
@@ -207,11 +265,14 @@ export class LocalEngine implements Engine {
         );
         if (!windows) return null;
         const result: QuotaInfo = { account: ref, windows, asOf: Date.now() };
-        this.cachedQuota.set(key, result);
+        if (this.epochOf(key) === epoch && !this.closing) {
+          this.cachedQuota.set(key, { target, value: result });
+        }
         return result;
       } catch (err) {
         if (err instanceof EngineFault && err.code === 'vm_not_running') {
-          return this.cachedQuota.get(key) ?? null;
+          const cached = this.cachedQuota.get(key);
+          return cached && sameTarget(cached.target, target) ? cached.value : null;
         }
         throw err;
       }
@@ -304,7 +365,8 @@ export class LocalEngine implements Engine {
         if (initialSpec.launch.modelCheck === 'alias' && initialSpec.persistence === 'ephemeral' && !initialSpec.policy.interactive && o.model?.trim()) {
           modelId = o.model;
         } else {
-          const models = await sharedModels(this.registry, driver, site, signal);
+          const epoch = this.syncTarget(accountKey(account), this.registry.placement.resolve(account));
+          const models = await sharedModels(this.registry, driver, site, epoch, signal);
           const model = o.model === undefined ? models.find(m => m.isDefault) ?? models[0] : models.find(m => m.id === o.model);
           if (!model) throw fault('MODEL_UNAVAILABLE', '所选模型不可用');
           if (o.effort) supported(model.efforts.includes(o.effort));

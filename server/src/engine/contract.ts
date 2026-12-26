@@ -752,7 +752,7 @@ export interface BrowserEgress {
 
 /** 由 I 组实现：建好网络命名空间、TUN 和网关 */
 export interface NamespaceNetwork {
-  ensure(namespaceId: string): Promise<{ netns: string }>;
+  ensure(namespaceId: string, o?: { startVm?: boolean }): Promise<{ netns: string }>;
   state(namespaceId: string): EgressInfo['state'];
   onState(cb: (namespaceId: string, state: EgressInfo['state']) => void): () => void;
   /** 为浏览器 netns 挂到所属 Namespace 网关；浏览器专用入口，不得用账号沙箱或父 netns 代替 */
@@ -772,6 +772,8 @@ export interface SandboxHost {
     namespaceId: string;
     type: EngineType;
     site: AccountSite;
+    /** 仅用于只读查询时传 false，内层占位不拉起虚拟机也不重置空闲计时 */
+    startVm?: boolean;
   }): Promise<SandboxHandle>;
   /** 普通用户，私有 /tmp、IPC 和 PID；dataDir 只挂到 /home/browser，不挂项目或宿主套接字 */
   openBrowser?(spec: {

@@ -41,6 +41,7 @@ function makeGatewayDriver() {
   let created = 0;
   let failure: 'start' | 'verify' | null = null;
   const driver: GatewayDriver = {
+    async hold() { return { release() {} }; },
     async create() {
       created++;
       return `/run/netns/ce-${created.toString(16).padStart(24, '0')}`;
