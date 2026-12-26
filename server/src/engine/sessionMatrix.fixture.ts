@@ -20,6 +20,7 @@ import { createKiroCliAdapter } from './adapters/kirocli/index.js';
 import { openSession } from './consumers/session.js';
 import { runTurn } from './consumers/turn.js';
 import { piPlacement } from './host/piPlacement.js';
+import { createLocalMailbox } from './host/assemble.js';
 import { createUsageLedger } from './host/usageLedger.js';
 import { UsageLedgerIndex } from './host/usageLedgerIndex.js';
 import { createResourceResolver } from './resources/application.js';
@@ -413,7 +414,7 @@ class FakeAgyHub {
   };
 }
 
-export async function createMatrixHarness() {
+export async function createMatrixHarness(waitForEnv = false) {
   const root = await mkdtemp(path.join(tmpdir(), 'cosyee-b11-matrix-'));
   const workDir = path.join(root, 'work');
   const claudeBase = path.join(root, 'claude-base');
@@ -511,7 +512,13 @@ export async function createMatrixHarness() {
 
   let turnEndHook: ((sessionId: string, ev: EngineEvent) => void) | undefined;
 
+  let ready: (() => void) | undefined;
+  let mailbox!: ReturnType<typeof createLocalMailbox>;
   registry = new RuntimeRegistry({
+    createMailbox: waitForEnv ? store => mailbox = createLocalMailbox(store, () => registry, {
+      needsWait: () => waitForEnv,
+      onReady(cb) { ready = cb; return () => { ready = undefined; }; },
+    }) : undefined,
     machine: 'local',
     database: ':memory:',
     workRoot: workDir,
@@ -1149,5 +1156,38 @@ export async function createMatrixHarness() {
     await rm(root, { recursive: true, force: true, maxRetries: 3 });
   }
 
-  return { runCell, runRetry, checkCodexPoolIsolation, dispose };
+  async function runEnvQueue(engine: MatrixEngine) {
+    const { session } = await openSession(registry, { type: engine, cwd: workDir }, 'chat');
+    const { sessionId } = session;
+    const received = () => {
+      if (engine === 'codex') return fakeCodex.procs.flatMap(p => p.messages.filter(m => m.method === 'turn/start').map(m => m.params.input[0].text));
+      if (engine === 'agy') return fakeAgy.procs.flatMap(p => p.messages.filter(m => m.method === 'session/prompt').map(m => m.params.prompt[0].text));
+      return (engine === 'claude' ? fakeClaude : acpHub(engine)!).requests.flatMap(r => r.messages.flatMap(m =>
+        m.content.flatMap(c => c.type === 'text' ? [c.text] : [])));
+    };
+    let ends = 0;
+    turnEndHook = (id, ev) => { if (id === sessionId && ev.kind === 'turn.end') ends++; };
+    try {
+      for (const text of ['first', 'cancel', 'second']) {
+        await mailbox.accept({ sessionId, text, messageId: randomUUID(), mode: 'later' });
+      }
+      const queue = mailbox.queue(sessionId);
+      const cancelled = await mailbox.cancel(sessionId, queue[1].id);
+      await mailbox.whenIdle(sessionId);
+      const before = received();
+      queueReply(engine);
+      queueReply(engine);
+      waitForEnv = false;
+      ready!();
+      await waitUntil(() => ends === 2, 4000);
+      await mailbox.whenIdle(sessionId);
+      return { held: queue.map(q => q.held), cancelled: cancelled.ok, before, after: received(), ends,
+        pending: mailbox.hasPending(sessionId) };
+    } finally {
+      turnEndHook = undefined;
+      await session.close();
+    }
+  }
+
+  return { runCell, runRetry, runEnvQueue, checkCodexPoolIsolation, dispose };
 }

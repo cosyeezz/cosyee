@@ -641,7 +641,7 @@ export class SessionMailbox extends DeliveryLane implements Mailbox {
    * 撤回、处置、解除暂扣、环境就绪、最后一个立即发送结束后共用的唤醒：队首现在能发就安排投递一次。
    * 状态读取抛错时照样安排，由投递循环重新判断；仍读不出则在队首留下可见原因，不会无理由停住。
    */
-  wakeHead(sessionId: string): void {
+  override wakeHead(sessionId: string): void {
     if (this.disposed || (this.urgentCount.get(sessionId) ?? 0) > 0) return;
     try {
       const head = this.store.pending(sessionId, true)[0];

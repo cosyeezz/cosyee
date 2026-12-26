@@ -48,7 +48,7 @@ async function open(file: string, seed?: EngineQueueItem[]) {
       } };
     };
     return {
-      s, db, driver, events, prompts, reservations, hooks, emit: (event: DriverEvent) => emit(event),
+      s, store, db, driver, events, prompts, reservations, hooks, emit: (event: DriverEvent) => emit(event),
       async dispose() {
         try { await f.dispose(); } finally { db.close(); }
       },
@@ -233,6 +233,21 @@ it('直发启动被拒可同 ID 重试；预留提交失败明确报错，未调
     await retry.s.resumeQueue(() => true);
     await expectDelivered(retry, [item]);
   } finally { await retry.dispose(); }
+});
+
+it('已打开的空会话收到信箱预留后明确拒收：原件仍持久排队，不误报结果不明', async () => {
+  const h = await open(database(), []);
+  try {
+    const item = queued('first');
+    h.store.enqueue('s', item);
+    h.hooks.prompt = async () => { throw fault('INVALID_ARGUMENT', '明确拒收'); };
+    expect(await h.s.prepareDelivery(item)).toMatchObject({ status: 'ready' });
+    const claim = h.store.receipts.reserve('s', randomUUID(), [item], 'prompt');
+    if (!claim) throw new Error('未能预留');
+    expect(await h.s.deliverReserved(item, claim)).toEqual({ status: 'deferred', error: '明确拒收' });
+    expect(h.store.pending('s')).toEqual([item]);
+    expect(h.store.receipts.hasPending('s')).toBe(false);
+  } finally { await h.dispose(); }
 });
 
 it('驱动开轮后迟拒，不回滚已确认的消息，也不复投', async () => {

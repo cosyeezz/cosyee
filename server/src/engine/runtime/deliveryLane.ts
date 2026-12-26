@@ -16,6 +16,8 @@ export class DeliveryLane {
 
   dispose() { this.disposed = true; }
 
+  wakeHead?(sessionId: string): void;
+
   // 同进程另一个连接冷读到的占用也可能仍在驱动中。这里只否决处置，身份核验仍在库中完成。
   private static readonly liveAttempts = new Set<string>();
 

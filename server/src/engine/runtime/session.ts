@@ -1099,7 +1099,10 @@ export class Session implements EngineSession {
     if (exitHostClosing !== undefined) return; // 退出统一在 closed 后通知，不再泵送。
     this.changed();
     if (this.autoTurn) this.restorePlanSoon();
-    if (!this.stopping) this.schedule();
+    if (!this.stopping) {
+      if (this.activeQueue.length || this.restart) this.schedule();
+      else if (this.persistent) this.registry.mailbox.wakeHead?.(this.sessionId);
+    }
   }
 
   // 故障轮没有自己的可见请求。只收口此前真实待答，退出后其余待答转为新消息续答。
@@ -1881,10 +1884,14 @@ export class Session implements EngineSession {
     const queued = this.current.queue.find(q => q.messageId === item.messageId);
     if (queued && !isDeepStrictEqual(queued, item)) return { status: 'deferred', error: '队列已变更' };
     try {
-      await this.deliver(prepared.live, queued ?? item, !!queued, undefined, undefined, undefined, claim);
+      // 即使会话早于受理打开、内存里还没有该项，原件也已由信箱落库。拒收只能释放预留。
+      await this.deliver(prepared.live, queued ?? item, true, undefined, undefined, undefined, claim);
       return this.store.receipts.settledBy(this.sessionId, item.messageId, claim.attempt) ? { status: 'confirmed' } : { status: 'awaiting' };
     } catch (error) {
-      return { status: 'unknown', error: asFault(error).message };
+      const message = asFault(error).message;
+      if (this.store.receipts.settledBy(this.sessionId, item.messageId, claim.attempt)) return { status: 'confirmed' };
+      if (!this.store.receipts.hasPending(this.sessionId, claim.attempt)) return { status: 'deferred', error: message };
+      return { status: 'unknown', error: message };
     }
   }
 
