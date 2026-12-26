@@ -525,7 +525,7 @@ describe('AgySession / PiSession / AcpSession：低优先级不覆盖已有实�
       priv.activity = () => {};
       priv.rpc = { request: async () => ({}) };
       priv.set = async () => {};
-      priv.windows = { learn: () => {}, get: (m: string) => (m === 'claude-opus-4-6' ? 200_000 : undefined) };
+      if (type === 'kirocli') priv.windows = { learn: () => {}, get: (m: string) => (m === 'claude-opus-4-6' ? 200_000 : undefined) };
 
       if (type === 'kirocli') {
         priv.update({
