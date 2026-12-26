@@ -15,7 +15,7 @@ const secret = 'PRIVATE_MARKER';
 const extra = { error: secret, raw: secret, keyHint: secret, url: 'https://example.test/?code=' + secret };
 function account(family: AccountKey['family'], id: string, position = 1, patch: Partial<AccountRecord> = {}): AccountRecord {
   return {
-    family, id, position, createdAt: position, generation: 1, label: '', dir: secret,
+    family, id, place: 'host', position, createdAt: position, generation: 1, label: '', dir: secret,
     removedAt: null, disabled: false, shown: true,
     observation: mergeObservation(family, undefined, { at: 10, login: { status: 'loggedIn' } }),
     ...patch,

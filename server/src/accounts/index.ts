@@ -163,7 +163,7 @@ export interface AccountsDeps {
   /** 测试替换：连通性测试超时 */
   testTimeoutMs?: number;
   /** 虚拟机隔离模式：新建订阅/API 账号放到独立根，不建共享链接也不同步本机 MCP */
-  isolated?: boolean;
+
   /** 隔离模式的登录入口。隔离模式从不在本机启动登录 */
   vmLogin?: VmLogin;
   /** 虚拟机独立账号的连通性测试入口（在虚拟机内执行一次最小对话，绝不回落本机） */
@@ -524,7 +524,7 @@ function killTree(proc: ChildProcess): void {
   } catch { /* 已退出 */ }
 }
 
-const HOST_ACCOUNT_IN_VM = '本机账号不能在虚拟机模式下使用，请重新添加账号，在虚拟机里登录';
+
 
 function defaultSpawnLogin(env: NodeJS.ProcessEnv): ChildProcess {
   const spec = spawnSpec(resolveClaude(), ['auth', 'login', '--claudeai']);
@@ -589,13 +589,13 @@ export class Accounts {
 
   /** 不允许由本机启动 Claude 或发请求：虚拟机模式下的所有账号，以及任何模式下的独立账号。 */
   private noHost(dir: string | null | undefined): boolean {
-    return this.isolated || isIsolatedDir(dir, 'claude') || isIsolatedDir(dir, 'kirocli');
+    return isIsolatedDir(dir, 'claude') || isIsolatedDir(dir, 'kirocli');
   }
 
   /** Kiro 账号在当前模式下是否已登录：本机与虚拟机的登录互不通用 */
   private kiroLoggedIn(dir: string | null | undefined, kiro: NonNullable<ApiConfig['kiro']>): boolean {
-    if (!isVmKiro(kiro)) return !this.isolated;
-    return this.isolated && !!dir && isIsolatedDir(dir, 'kirocli') && vmKiroLoggedIn(dir, kiro);
+    if (!isVmKiro(kiro)) return !isIsolatedDir(dir, 'kirocli');
+    return !!dir && isIsolatedDir(dir, 'kirocli') && vmKiroLoggedIn(dir, kiro);
   }
 
   private apiLocalInfo(api: ApiConfig | null, dir: string | null): LocalInfo {
@@ -665,19 +665,15 @@ export class Accounts {
     return !this.disposed && !this.isLoggingIn(id) && this.record(id)?.generation === generation;
   }
 
-  private get isolated(): boolean {
-    return this.deps.isolated === true;
-  }
-
-  private accountRoot(): string {
-    return this.isolated ? isolatedAccountsRoot('claude') : accountsRoot();
+  private placed(id: string): boolean {
+    return !!this.db.placeOf(claudeKey(id));
   }
 
   private boundClaudeIds(): ReadonlySet<string> {
     return this.deps.boundClaudeAccountIds?.() ?? new Set(Object.values(this.s.sessions));
   }
 
-  private newAccountId(root: string = this.accountRoot()): string {
+  private newAccountId(root: string = accountsRoot()): string {
     const history = this.boundClaudeIds();
     for (let attempt = 0; attempt < 32; attempt++) {
       const id = newId();
@@ -725,7 +721,7 @@ export class Accounts {
     const api = joinApiConfig(readApiConfig(a.dir), meta);
     if (api?.codebuddy) return this.deps.codebuddyInfo?.(api.codebuddy.accountId)?.loggedIn === true;
     // 这里判断的是能不能用于 Claude 会话；虚拟机里登录的 Kiro 账号只能用于 Kiro
-    if (api?.kiro) return !this.isolated && !isVmKiro(api.kiro);
+    if (api?.kiro) return !isVmKiro(api.kiro);
     return !!api;
   }
 
@@ -734,12 +730,12 @@ export class Accounts {
     excludeId?: string,
     opts?: { subscriptionOnly?: boolean },
   ): { id: string; dir: string | null } | null {
-    if (!this.isolated && excludeId !== DEFAULT_ID && this.isDefaultVisible() && !this.deps.store.isAccountDisabled('claude', DEFAULT_ID)) {
+    if (this.db.placeOf(claudeKey(DEFAULT_ID)) !== null && excludeId !== DEFAULT_ID && this.isDefaultVisible() && !this.deps.store.isAccountDisabled('claude', DEFAULT_ID)) {
       return { id: DEFAULT_ID, dir: null };
     }
     for (const a of this.s.list) {
       if (a.id === excludeId) continue;
-      if (this.isolated && !isIsolatedDir(a.dir, 'claude')) continue;
+      if (!this.placed(a.id)) continue;
       if (this.deps.store.isAccountDisabled('claude', a.id)) continue;
       if (!fs.existsSync(a.dir)) continue;
       if (opts?.subscriptionOnly && this.isApi(a.id)) continue;
@@ -778,25 +774,14 @@ export class Accounts {
 
   activeId(): string {
     const id = this.s.active;
-    if (this.isolated) {
-      const found = id ? this.find(id) : undefined;
-      if (found && isIsolatedDir(found.dir, 'claude') && !this.deps.store.isAccountDisabled('claude', found.id)) return found.id;
-      // 虚拟机模式下没有独立账号时返回空串，绝不落回 default 或本机账号。
-      return this.firstUsableAccount()?.id ?? '';
-    }
-    if (id && this.find(id) && !this.deps.store.isAccountDisabled('claude', id)) return id;
+    if (id && this.placed(id) && this.find(id) && !this.deps.store.isAccountDisabled('claude', id)) return id;
     return this.firstUsableAccount()?.id ?? DEFAULT_ID;
   }
 
   /** Claude 委派子代理当前选用的默认账号 id（账号不在时回落到第一个可用账号，都没有时退回 'default'） */
   subagentClaudeId(): string {
     const id = this.deps.store.state.delegateDefaultAccounts.claude;
-    if (this.isolated) {
-      const found = id ? this.find(id) : undefined;
-      if (found && isIsolatedDir(found.dir, 'claude') && !this.deps.store.isAccountDisabled('claude', found.id)) return found.id;
-      return this.firstUsableAccount(undefined, { subscriptionOnly: true })?.id ?? this.firstUsableAccount()?.id ?? '';
-    }
-    if (id && this.has(id) && !this.deps.store.isAccountDisabled('claude', id)) return id;
+    if (id && this.placed(id) && this.has(id) && !this.deps.store.isAccountDisabled('claude', id)) return id;
     return this.firstUsableAccount(undefined, { subscriptionOnly: true })?.id ?? this.firstUsableAccount()?.id ?? DEFAULT_ID;
   }
 
@@ -973,7 +958,7 @@ export class Accounts {
     if (!dir || !fs.existsSync(dir)) return null;
     if (row.api) {
       const cfg = this.resolveApi(id, dir);
-      if (!cfg || (cfg.kiro && (this.isolated || isVmKiro(cfg.kiro)))
+      if (!cfg || (cfg.kiro && isVmKiro(cfg.kiro))
         || (cfg.codebuddy && !this.deps.codebuddyInfo?.(cfg.codebuddy.accountId)?.loggedIn)) return null;
     } else if (!this.isStoredLoggedIn({ id, dir })) return null;
     return { id, dir };
@@ -1062,7 +1047,7 @@ export class Accounts {
     if (changes.length) this.db.write(changes);
     const activeLoginDirs = this.login ? new Set([pathKey(this.login.dir)]) : undefined;
     cleanupStagingDirs({
-      roots: [this.accountRoot(), ...(this.isolated ? [isolatedAccountsRoot('kirocli')] : [])],
+      roots: [accountsRoot(), isolatedAccountsRoot('claude'), isolatedAccountsRoot('kirocli')],
       family: 'claude',
       db: this.db,
       activeDirs: activeLoginDirs,
@@ -1362,7 +1347,7 @@ export class Accounts {
     return this.db.byClaudeKind('kiro').some(({ id }) => {
       if (id === except) return false;
       const k = readApiConfig(this.record(id)?.dir)?.kiro;
-      return !!k && isVmKiro(k) === this.isolated && kiroEmail(k)?.trim().toLowerCase() === want;
+      return !!k && isVmKiro(k) === (!!except && this.isVmKiroAccount(except)) && kiroEmail(k)?.trim().toLowerCase() === want;
     });
   }
 
@@ -1573,7 +1558,6 @@ export class Accounts {
 
   /** 为新 Kiro 账号分配并准备目录（建共享链接与 MCP 同步） */
   allocateKiroDir(): { id: string; dir: string } {
-    if (this.isolated) throw new HttpError(409, '桥接账号不能在虚拟机里使用');
     const id = this.newAccountId(accountsRoot());
     const dir = path.join(accountsRoot(), id);
     if (isIsolatedDir(dir, 'claude')) {
@@ -1592,7 +1576,7 @@ export class Accounts {
   /** 虚拟机模式：只登记独立目录，不启动进程、不发请求；选好网络后再登录 */
   createPendingKiro(method: KiroVmMeta['method'], label?: unknown): string {
     if (this.disposed) throw new HttpError(409, '服务已关闭');
-    if (!this.isolated) throw new HttpError(400, '仅虚拟机模式支持创建待登录账号');
+
     const root = isolatedAccountsRoot('kirocli');
     const id = this.newAccountId(root);
     const dir = path.join(root, id);
@@ -1629,7 +1613,7 @@ export class Accounts {
    */
   addCodeBuddyMain(codebuddyAccountId: string, label: string, apiKey: string, models: ApiModelMap): Promise<string> {
     return this.serial(async () => {
-      if (this.isolated) throw new HttpError(409, '桥接账号不能在虚拟机里使用');
+
       const source = this.codeBuddySource(codebuddyAccountId);
       if (!source) throw new HttpError(409, 'CodeBuddy 来源账号不可用');
       const base = this.deps.codebuddyBaseUrl?.();
@@ -1877,9 +1861,9 @@ export class Accounts {
   }
 
   /** 兼容端点的每次尝试都检查原代次，不允许携带认证头跟随重定向。 */
-  async modelList(opts: ApiTargetInput & { id?: unknown }): Promise<ApiModelListing> {
+  async modelList(opts: ApiTargetInput & { id?: unknown; place?: unknown }): Promise<ApiModelListing> {
     const account = opts.id == null ? undefined : this.editableApi(opts.id);
-    if (this.noHost(account?.dir)) {
+    if (opts.place === 'vm' || this.noHost(account?.dir)) {
       throw new HttpError(400, '虚拟机模式下请手动填写模型');
     }
     const blocked = account && this.deps.hostBlocked?.(account.id);
@@ -1905,7 +1889,7 @@ export class Accounts {
    * 添加（不传 id）或修改 API 账号。只在地址不变时允许留空密钥。
    * 修改时该账号有执行中的会话就拒绝；空闲的进程先停掉（它们的环境变量还是旧配置），下次启动用新配置。
    */
-  saveApi(opts: ApiTargetInput & { id?: unknown; label?: unknown; models?: unknown; tag?: unknown }): Promise<string> {
+  saveApi(opts: ApiTargetInput & { place?: unknown; id?: unknown; label?: unknown; models?: unknown; tag?: unknown }): Promise<string> {
     return this.serial(async () => {
       // 没传 models = 沿用原来的（改 Key 时前端可以不带映射）；传了就整体替换
       const models = opts.models === undefined ? undefined : normalizeModelMap(opts.models);
@@ -1974,9 +1958,11 @@ export class Accounts {
       const api = projectApi({ ...cfg, ...(models ? { models, modelsCustom: true } : {}), tag: tag ?? undefined });
       const revision = this.db.revision;
       this.assertApiUnique(cfg, api);
-      const id = this.newAccountId();
-      const dir = path.join(this.accountRoot(), id);
-      const isolated = this.isolated || isIsolatedDir(dir, 'claude');
+      const root = opts.place === 'vm' ? isolatedAccountsRoot('claude') : accountsRoot();
+      const id = this.newAccountId(root);
+      const dir = path.join(root, id);
+      const isolated = isIsolatedDir(dir, 'claude');
+      if (isolated !== (opts.place === 'vm')) throw new HttpError(409, '账号目录与运行位置不符');
       try {
         if (isolated) {
           fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
@@ -2072,7 +2058,7 @@ export class Accounts {
   /** 虚拟机隔离模式：仅创建独立账号目录并登记为未登录，不启动进程、不发请求。 */
   createPending(opts: { label?: unknown } = {}): string {
     if (this.disposed) throw new HttpError(409, '服务已关闭');
-    if (!this.isolated) throw new HttpError(400, '仅隔离模式支持创建待登录账号');
+
     const revision = this.db.revision;
     const root = isolatedAccountsRoot('claude');
     const id = this.newAccountId(root);
@@ -2115,7 +2101,8 @@ export class Accounts {
   }
 
   /** 添加账号（target 不传）或给已有账号重新登录：后台跑 claude auth login，CLI 会自己打开浏览器 */
-  startLogin(opts: { label?: unknown; accountId?: unknown }): AccountLogin {
+  startLogin(opts: { place?: unknown; label?: unknown; accountId?: unknown }): AccountLogin {
+    let vm = opts.place === 'vm';
     if (this.disposed) throw new HttpError(409, '服务已关闭');
     if (this.busy()) throw new HttpError(409, '已有一个登录正在进行');
     let target: string | null = null;
@@ -2138,25 +2125,25 @@ export class Accounts {
       if (existingApi?.kind === 'codebuddy') throw new HttpError(400, 'CodeBuddy 主代理账号不需要登录，它用的是已登录的 CodeBuddy 账号');
       if (existingApi || readApiConfig(d)) throw new HttpError(400, 'API 账号不需要登录，请直接修改它的 API Key');
       dir = d ?? baseClaudeHome();
-      if (isIsolatedDir(d, 'claude') !== this.isolated) {
-        throw new HttpError(400, this.isolated ? '本机登录的账号不能在虚拟机里使用，请重新添加账号' : '这个账号只能在虚拟机模式下登录');
-      }
-      const blocked = this.isolated ? undefined : this.deps.hostBlocked?.(target);
+      if (!row.place) throw new HttpError(409, '请先选择运行位置');
+      vm = row.place === 'vm';
+      if (isIsolatedDir(d, 'claude') !== vm) throw new HttpError(409, '账号目录与运行位置不符');
+      const blocked = vm ? undefined : this.deps.hostBlocked?.(target);
       if (blocked) throw new HttpError(409, blocked);
-      if (this.isolated && !this.deps.vmLogin?.ready(target)) {
+      if (vm && !this.deps.vmLogin?.ready(target)) {
         throw new HttpError(409, '请先到「虚拟机与网络」给这个账号选择网络，再重新登录');
       }
-    } else if (this.isolated) {
+    } else if (vm) {
       // 登录必须走账号自己的节点，新账号还没有节点，所以先登记
       return { loginId: newId(), status: 'failed', url: null, accountId: this.createPending({ label: opts.label }),
         error: '账号已添加，还没有登录。请到「虚拟机与网络」给它选择网络，再点重新登录' };
     } else {
       const id = this.newAccountId();
-      dir = path.join(this.accountRoot(), id);
+      dir = path.join(accountsRoot(), id);
     }
     const backup = target ? captureLoginBackup(target === DEFAULT_ID ? null : dir, this.deps.subagentSpace ?? {}) : null;
     if (target !== DEFAULT_ID) {
-      if (!this.isolated) {
+      if (!vm) {
         const failed = ensureLinks(baseClaudeHome(), dir);
         if (failed.includes('projects')) throw new HttpError(500, '无法在账号目录里创建共享链接');
         // 新目录先拉一份 MCP 配置（不影响登录）
@@ -2176,7 +2163,7 @@ export class Accounts {
       owner: this.loginKey(id), generation: row?.generation, previousLoginAt: row?.observation?.login.lastLoginAt, lease: lease ?? undefined };
     this.login = job;
     loginOwners.set(job.owner, job);
-    if (this.isolated) {
+    if (vm) {
       void this.runVmLogin(job, id, this.deps.vmLogin!);
       return { ...state };
     }
@@ -2382,7 +2369,7 @@ export class Accounts {
     st.status = 'done';
     this.names = null;
     // 账号目录此时可能有进程在跑（并行模式下重新登录），只在没有进程时同步
-    if (!isDefault && !this.isolated && !isIsolatedDir(job.dir, 'claude')
+    if (!isDefault && !isIsolatedDir(job.dir, 'claude')
       && !(job.target && (this.deps.processes?.(job.target) ?? 0) > 0)) this.sync(job.dir);
     // 重新登录：凭据变了，该账号的信息与额度要重取；下次启动子代理时会同步新凭据
     if (job.target) {
@@ -2412,7 +2399,7 @@ export class Accounts {
     const row = this.record(id);
     if (!row || row.hiddenIdentity) throw new HttpError(404, '账号不存在');
     if (isIsolatedDir(row.dir, 'claude')) throw new HttpError(400, '虚拟机里的账号暂不支持');
-    if (this.isolated) throw new HttpError(400, HOST_ACCOUNT_IN_VM);
+
     if (row.api) throw new HttpError(400, '只有 Claude 订阅账号支持重置探测');
     if (this.probeAccount(id)?.generation !== row.generation) throw new HttpError(409, '账号当前不可用');
     const dir = id === DEFAULT_ID ? null : row.dir;
@@ -2436,9 +2423,8 @@ export class Accounts {
     const row = this.record(id);
     if (!row || row.hiddenIdentity) throw new HttpError(404, '账号不存在');
     if (!this.current(id, row.generation) || (!manual && row.disabled)) throw new HttpError(409, '账号状态已变化');
-    if (this.isolated && !isIsolatedDir(row.dir, 'claude') && !isIsolatedDir(row.dir, 'kirocli')) {
-      throw new HttpError(409, HOST_ACCOUNT_IN_VM);
-    }
+    if (!row.place) throw new HttpError(409, '请先选择运行位置');
+    if ((row.place === 'vm') !== (isIsolatedDir(row.dir, 'claude') || isIsolatedDir(row.dir, 'kirocli'))) throw new HttpError(409, '账号目录与运行位置不符');
     const blocked = isIsolatedDir(row.dir, 'claude') || isIsolatedDir(row.dir, 'kirocli') ? undefined : this.deps.hostBlocked?.(id);
     if (blocked) throw new HttpError(409, blocked);
     const existing = this.testing.get(id);

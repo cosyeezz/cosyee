@@ -15,7 +15,7 @@ import { KirocliAccountSource } from './accounts/kirocli-env.js';
 import { claudeEnv } from './claude/bin.js';
 import { AccountSites } from './engine/adapters/claude/accounts.js';
 import { fault } from './engine/contract.js';
-import { KIRO_VM_ONLY, KiroService } from './kiro/index.js';
+import { KiroService } from './kiro/index.js';
 import { parseDevicePrompt, parseWhoami } from './kiro/vmLogin.js';
 import { setActiveConfigDir } from './paths.js';
 import { StateStore } from './workspaces.js';
@@ -60,12 +60,12 @@ class FakeProc extends EventEmitter {
 interface Opts { isolated?: boolean; ready?: boolean; startError?: Error; startTimeoutMs?: number; loginTimeoutMs?: number; running?: number }
 
 async function harness(o: Opts = {}) {
-  const { isolated = true, ready = true } = o;
+  const { ready = true } = o;
   const store = new StateStore(path.join(tmp, 'cosyee', 'state.json'));
   cleanup.push(() => store.closeAccounts());
   await store.load();
   const vmTestKiro = vi.fn(async () => ({ ok: true, model: 'auto', ms: 1 }));
-  const accounts = new Accounts({ store, running: () => 0, processes: () => 0, stop: async () => {}, onChanged: () => {}, isolated, vmTestKiro });
+  const accounts = new Accounts({ store, running: () => 0, processes: () => 0, stop: async () => {}, onChanged: () => {}, vmTestKiro });
   cleanup.push(() => accounts.dispose());
   const procs: FakeProc[] = [];
   const pages: Array<() => string | null> = [];
@@ -155,7 +155,7 @@ describe('输出解析', () => {
 describe('虚拟机里的登录', () => {
   it('新账号只登记独立目录，提示能原样显示，不启动任何进程', async () => {
     const h = await harness();
-    const login = h.service.startLogin({ method: 'google', label: '工作' });
+    const login = h.service.startLogin({ place: 'vm', method: 'google', label: '工作' });
     expect(kiroLoginOutput(login)).toMatchObject({ status: 'failed', url: null, error: NETWORK });
     const dir = h.row(login.accountId!)!.dir!;
     expect(path.dirname(dir)).toBe(isolatedAccountsRoot('kirocli'));
@@ -169,7 +169,7 @@ describe('虚拟机里的登录', () => {
     const { id, dir } = h.add('a', 'old');
     for (const method of ['kiroIde', 'kiroCli', 'apiKey', 'x']) expect(() => h.service.startLogin({ accountId: id, method })).toThrow();
     expect(() => h.service.startLogin({ accountId: id, method: 'google' })).toThrow(/选择网络/);
-    expect(() => h.service.submitLoginCallback('x', 'y')).toThrow(/不需要提交/);
+    expect(() => h.service.submitLoginCallback('x', 'y')).toThrow(/登录已结束/);
     expect(h.start).not.toHaveBeenCalled();
     keepsOld(dir);
   });
@@ -301,7 +301,7 @@ describe('虚拟机里的登录', () => {
 });
 
 describe('虚拟机模式不使用本机 kiro.rs', () => {
-  it('启动、停止、安装、余额、模型和内网开关都拒绝，不起进程、不发请求', async () => {
+  it('只有虚拟机账号时不自动安装或启动本机服务，余额和模型不代发请求', async () => {
     const h = await harness();
     const { id, dir } = h.add('a', 'old');
     const spawn = vi.spyOn(childProcess, 'spawn').mockImplementation(() => { throw new Error('不该启动进程'); });
@@ -312,13 +312,11 @@ describe('虚拟机模式不使用本机 kiro.rs', () => {
     const { service } = h;
     for (const run of [
       () => service.startService(), () => service.stopService(true), () => service.restartService(true),
-      () => service.balance(id), () => service.adminAccess(), () => service.tailnetKey.get(), () => service.tailnetKey.rotate(),
-      async () => service.tailnetKey.setEnabled(false), async () => service.engine.startBuild(), () => service.engine.check(),
-      () => service.proxy.start({ force: true }),
-    ]) await expect(run()).rejects.toMatchObject({ status: 409, message: KIRO_VM_ONLY });
+      () => service.balance(id),
+    ]) await expect(run()).rejects.toMatchObject({ status: 409 });
     await service.refreshModels(id).catch(() => {});
     service.engine.maybeAutoInstall();
-    expect(kiroLoginStatusOutput(service.loginStatus(), null)).toMatchObject({ vm: true, installed: true, imports: { kiroIde: false, kiroCli: false } });
+    expect(kiroLoginStatusOutput(service.loginStatus('vm'), null)).toMatchObject({ vm: true, installed: true, imports: { kiroIde: false, kiroCli: false } });
     expect(await service.cleanupRemoved(id, dir, () => {})).toBe('clean');
     expect(spawn).not.toHaveBeenCalled();
     expect(fetch).not.toHaveBeenCalled();
@@ -338,7 +336,7 @@ describe('虚拟机模式不使用本机 kiro.rs', () => {
 
 describe('两种模式的账号互不可用', () => {
   const source = (isolated: boolean, dir: string) => new KirocliAccountSource({
-    isolated, listKiroAccounts: () => [{ id: 'aaaa1111', dir, label: 'A' }], credentialState: () => 'ok' });
+    placeOf: () => isolated ? 'vm' : 'host', listKiroAccounts: () => [{ id: 'aaaa1111', dir, label: 'A' }], credentialState: () => 'ok' });
 
   it('账号来源按模式和目录判断，登录状态看文件', async () => {
     const h = await harness();

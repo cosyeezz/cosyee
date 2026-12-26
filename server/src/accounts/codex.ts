@@ -306,14 +306,14 @@ export class CodexAccounts implements CodexAccountSource {
     if (
       excludeId !== DEFAULT_ID &&
       this.isDefaultVisible() &&
-      !this.deps.store.isAccountDisabled('codex', DEFAULT_ID) &&
+      this.deps.store.accountDb.placeOf({ family: 'codex', id: DEFAULT_ID }) === 'host' && !this.deps.store.isAccountDisabled('codex', DEFAULT_ID) &&
       this.cached(DEFAULT_ID)?.loggedIn !== false
     ) {
       return DEFAULT_ID;
     }
     for (const a of this.s.list) {
       if (a.id === excludeId) continue;
-      if (this.deps.store.isAccountDisabled('codex', a.id)) continue;
+      if (this.deps.store.accountDb.placeOf({ family: 'codex', id: a.id }) !== 'host' || this.deps.store.isAccountDisabled('codex', a.id)) continue;
       if (!fs.existsSync(a.dir) || !hasCodexAuthFile(a.dir)) continue;
       if (this.cached(a.id)?.loggedIn === false) continue;
       return a.id;
@@ -329,8 +329,8 @@ export class CodexAccounts implements CodexAccountSource {
   /** 当前活跃账号 id（null = 默认账号 'default'；default 不可见时回落第一个可用账号，都没有时仍回 'default'） */
   activeId(): string {
     const id = this.s.active;
-    if (id && this.find(id)) return id;
-    if (this.isDefaultVisible()) return DEFAULT_ID;
+    if (id && this.find(id) && this.deps.store.accountDb.placeOf({ family: 'codex', id }) === 'host' && !this.deps.store.isAccountDisabled('codex', id)) return id;
+    if (this.isDefaultVisible() && this.deps.store.accountDb.placeOf({ family: 'codex', id: DEFAULT_ID }) === 'host') return DEFAULT_ID;
     return this.firstUsableAccount() ?? DEFAULT_ID;
   }
 

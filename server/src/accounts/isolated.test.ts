@@ -9,7 +9,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { AccountFamilyStates } from '@cosyee/shared';
 import { accountsRoot, baseClaudeHome, setActiveConfigDir } from '../paths.js';
 import { runAuthStatus } from '../account.js';
-import { AccountSites } from '../engine/adapters/claude/accounts.js';
+
 import { Scheduler } from '../scheduler/engine.js';
 import { fault } from '../engine/contract.js';
 import { StateStore } from '../workspaces.js';
@@ -102,7 +102,7 @@ describe('独立账号目录（isolated）', () => {
     fs.rmSync(tmp, { recursive: true, force: true });
   });
 
-  async function openAccounts(opts: { isolated?: boolean; spawnLogin?: (env: NodeJS.ProcessEnv) => childProcess.ChildProcess; vmLogin?: VmLogin } = {}) {
+  async function openAccounts(opts: { spawnLogin?: (env: NodeJS.ProcessEnv) => childProcess.ChildProcess; vmLogin?: VmLogin } = {}) {
     const stateFile = path.join(tmp, 'cosyee', 'state.json');
     const store = new StateStore(stateFile);
     cleanup.push(() => store.closeAccounts());
@@ -113,7 +113,6 @@ describe('独立账号目录（isolated）', () => {
       processes: () => 0,
       stop: async () => {},
       onChanged: () => {},
-      isolated: opts.isolated,
       spawnLogin: opts.spawnLogin,
       vmLogin: opts.vmLogin,
     });
@@ -202,11 +201,11 @@ describe('独立账号目录（isolated）', () => {
       return { base, localAccDir };
     }
 
-    it('开关关闭时行为与原逻辑一致，且拒绝 createPending', async () => {
-      const { accounts } = await openAccounts({ isolated: false });
+    it('缺省创建本机账号，同一服务也能登记虚拟机账号', async () => {
+      const { accounts } = await openAccounts();
       seedSyntheticLocalEnv();
 
-      expect(() => accounts.createPending({ label: '待登录' })).toThrow(/仅隔离模式/);
+      expect(isIsolatedDir(accounts.dirFor(accounts.createPending({ label: '待登录' })))).toBe(true);
 
       const apiId = await accounts.saveApi({
         label: '本机API',
@@ -223,7 +222,6 @@ describe('独立账号目录（isolated）', () => {
     it('开关打开时新建账号在独立根、无共享链接、不同步 MCP，且本机目录逐字节不变', async () => {
       const spawnCalls: NodeJS.ProcessEnv[] = [];
       const { store, accounts } = await openAccounts({
-        isolated: true,
         spawnLogin: env => {
           spawnCalls.push(env);
           return makeFakeChild();
@@ -235,7 +233,7 @@ describe('独立账号目录（isolated）', () => {
 
       // 1. 新建 API 账号：落在独立根，无共享链接，不同步本机 MCP
       const apiId = await accounts.saveApi({
-        label: '隔离API',
+        place: 'vm', label: '隔离API',
         baseUrl: 'https://iso.example.invalid',
         apiKey: 'sk-synthetic-iso-5678',
       });
@@ -245,7 +243,7 @@ describe('独立账号目录（isolated）', () => {
       expect(fs.existsSync(path.join(apiDir, '.claude.json'))).toBe(false);
 
       // 2. 新建登录只登记账号，本机不起登录进程
-      const login = accounts.startLogin({ label: '隔离登录' });
+      const login = accounts.startLogin({ place: 'vm', label: '隔离登录' });
       expect(login).toMatchObject({ status: 'failed', url: null, error: expect.stringContaining('虚拟机与网络') });
       expect(spawnCalls).toHaveLength(0);
       expect(isIsolatedDir(accounts.dirFor(login.accountId!), 'claude')).toBe(true);
@@ -300,7 +298,7 @@ describe('独立账号目录（isolated）', () => {
 
     it('createPending 不起进程、不发请求，列表显示未登录，支持改名/重登/删除，且独立目录在关开关后也不建共享链接', async () => {
       const spawnLogin = vi.fn(() => makeFakeChild());
-      const { store, accounts } = await openAccounts({ isolated: true, spawnLogin });
+      const { store, accounts } = await openAccounts({ spawnLogin });
       seedSyntheticLocalEnv();
       const rejectExternal = (): never => { throw new Error('禁止启动进程或发请求'); };
       for (const name of ['spawn', 'spawnSync', 'exec', 'execSync', 'execFile', 'execFileSync', 'fork'] as const) {
@@ -344,7 +342,6 @@ describe('独立账号目录（isolated）', () => {
         processes: () => 0,
         stop: async () => {},
         onChanged: () => {},
-        isolated: false,
       });
       cleanup.push(() => hostAccounts.dispose());
       hostAccounts.prepare(id);
@@ -373,7 +370,7 @@ describe('独立账号目录（isolated）', () => {
         const profile = vi.fn(async (): Promise<Record<string, unknown> | null> => ({ accountUuid: 'iso-uuid', emailAddress: 'iso@example.invalid' }));
         const spawnLogin = vi.fn(() => makeFakeChild());
         const ready = vi.fn(() => true);
-        const { accounts } = await openAccounts({ isolated: true, spawnLogin, vmLogin: { ready, profile, page,
+        const { accounts } = await openAccounts({ spawnLogin, vmLogin: { ready, profile, page,
           start: async (_id, signal) => {
             await start?.(signal);
             const exited = new Promise<{ code: number | null; signal: null }>(r => { exit = code => r({ code, signal: null }); });
@@ -476,7 +473,7 @@ describe('独立账号目录（isolated）', () => {
       expect(spy).not.toHaveBeenCalled();
     });
 
-    it('独立 Claude 账号：syncSubagentBack 拒绝、testAccount 走虚拟机、resetProbe 拒绝、modelList/modelMapOptions/apiGroupModelMap/saveModelMap 不发本机请求、桥接账号 409、候选过滤不回落 default', async () => {
+    it('独立 Claude 账号：syncSubagentBack 拒绝、testAccount 走虚拟机、resetProbe 拒绝、modelList/modelMapOptions/apiGroupModelMap/saveModelMap 不发本机请求、本机与虚拟机共存', async () => {
       const stateFile = path.join(tmp, 'cosyee', 'state.json');
       const store = new StateStore(stateFile);
       cleanup.push(() => store.closeAccounts());
@@ -502,7 +499,6 @@ describe('独立账号目录（isolated）', () => {
 
       const accounts = new Accounts({
         store,
-        isolated: true,
         running: () => 0,
         stop: async () => {},
         onChanged: () => {},
@@ -513,19 +509,11 @@ describe('独立账号目录（isolated）', () => {
       });
       cleanup.push(() => accounts.dispose());
 
-      // 第 8 条：隔离模式下还没有独立账号时，activeId / subagentClaudeId 返回空串，绝不回落 default
-      expect(accounts.activeId()).toBe('');
-      expect(accounts.subagentClaudeId()).toBe('');
-      const sites = new AccountSites({ machine: 'local', accounts });
-      expect(await sites.defaultAccount(false)).toBeNull();
-      expect(await sites.defaultAccount(true)).toBeNull();
-
-      // 第 7 条：隔离模式下禁止创建 Kiro / CodeBuddy 桥接账号（409）
-      expect(() => accounts.allocateKiroDir()).toThrow('桥接账号不能在虚拟机里使用');
-      await expect(accounts.addCodeBuddyMain('cb1', 'CB', 'k', { fallback: 'm' })).rejects.toThrow('桥接账号不能在虚拟机里使用');
+      expect(accounts.activeId()).toBe('default');
+      expect(accounts.subagentClaudeId()).toBe('default');
 
       // 第 6 条：隔离模式下新加 API 账号拉取模型不发本机请求
-      await expect(accounts.modelList({ baseUrl: 'https://api.example.test', apiKey: 'sk-1' }))
+      await expect(accounts.modelList({ place: 'vm', baseUrl: 'https://api.example.test', apiKey: 'sk-1' }))
         .rejects.toThrow('虚拟机模式下请手动填写模型');
       expect(fetchSpy).not.toHaveBeenCalled();
 
@@ -536,7 +524,7 @@ describe('独立账号目录（isolated）', () => {
       fs.writeFileSync(path.join(isoSubDir, '.credentials.json'), JSON.stringify({ claudeAiOauth: { accessToken: 'iso-tok' } }));
       fs.writeFileSync(path.join(isoSubDir, '.claude.json'), JSON.stringify({ oauthAccount: { accountUuid: 'u-iso', displayName: 'IsoUser' } }));
 
-      // 第 8 条：有了独立账号后，activeId / subagentClaudeId 选中该独立账号
+      store.accountDb.write([{ op: 'active', family: 'claude', id: isoSubId }, { op: 'delegate', group: 'claude', id: isoSubId }]);
       expect(accounts.activeId()).toBe(isoSubId);
       expect(accounts.subagentClaudeId()).toBe(isoSubId);
 
@@ -556,7 +544,7 @@ describe('独立账号目录（isolated）', () => {
       expect(() => accounts.runResetProbe(isoSubId)).toThrow('虚拟机里的账号暂不支持');
 
       // 第 6 条：独立 API 账号的 modelList / apiGroupModelMap / modelMapOptions / saveModelMap 不发本机请求
-      const isoApiId = await accounts.saveApi({
+      const isoApiId = await accounts.saveApi({ place: 'vm',
         baseUrl: 'https://api.example.test',
         apiKey: 'sk-iso-1',
         label: 'VM API',
@@ -571,7 +559,6 @@ describe('独立账号目录（isolated）', () => {
       // 关掉虚拟机模式（isolated: false）后，库里的独立账号依然不能被本机使用
       const hostAccounts = new Accounts({
         store,
-        isolated: false,
         running: () => 0,
         stop: async () => {},
         onChanged: () => {},
@@ -589,7 +576,7 @@ describe('独立账号目录（isolated）', () => {
       expect(fetchSpy).not.toHaveBeenCalled();
     });
 
-    it('虚拟机模式下本机默认账号和本机目录账号一律不启动本机 Claude、不发请求', async () => {
+    it('目录与位置冲突时拒绝测试，本机 API 正常请求', async () => {
       const stateFile = path.join(tmp, 'cosyee', 'state.json');
       const store = new StateStore(stateFile);
       cleanup.push(() => store.closeAccounts());
@@ -615,7 +602,7 @@ describe('独立账号目录（isolated）', () => {
         resolveClaude, runTest, fetchUsage, fetchCliModels, vmTestAccount };
 
       // 本机模式先登记两个本机账号
-      const host = new Accounts({ ...deps, isolated: false });
+      const host = new Accounts(deps);
       store.accountDb.write([{ op: 'add', family: 'claude', account: { id: 'host1', label: 'Host', dir: hostDir, createdAt: 1 } }]);
       const apiId = await host.saveApi({ baseUrl: 'https://api.example.test', apiKey: 'sk-host', label: 'Host API', tag: 'hostgroup',
         models: { default: 'claude-sonnet-4-6' } });
@@ -623,21 +610,12 @@ describe('独立账号目录（isolated）', () => {
       host.dispose();
       fetchSpy.mockClear();
 
-      const accounts = new Accounts({ ...deps, isolated: true });
+      const accounts = new Accounts(deps);
       cleanup.push(() => accounts.dispose());
-      for (const id of ['default', 'host1', apiId]) {
-        await expect(accounts.testAccount(id), id).rejects.toMatchObject({ status: 409, message: expect.stringContaining('重新添加账号') });
-        expect(accounts.syncSubagentBack(id), id).toBe(false);
-      }
-      for (const id of ['default', 'host1']) {
-        expect(() => accounts.setResetProbe(id, true), id).toThrow('重新添加账号');
-        expect(() => accounts.runResetProbe(id), id).toThrow('重新添加账号');
-      }
-      const listed = (await accounts.listAsync()).list;
-      expect(listed.filter(a => a.resetProbe)).toEqual([]);
-      await expect(accounts.modelList({ id: apiId })).rejects.toThrow('虚拟机模式下请手动填写模型');
-      expect((await accounts.apiGroupModelMap('hostgroup')).options).toEqual([]);
-      expect(fetchSpy).not.toHaveBeenCalled();
+      store.accountDb.setPlace({ family: 'claude', id: 'host1' }, 'vm');
+      await expect(accounts.testAccount('host1')).rejects.toThrow('账号目录与运行位置不符');
+      await accounts.modelList({ id: apiId });
+      expect(fetchSpy).toHaveBeenCalledOnce();
       for (const spy of [resolveClaude, runTest, fetchUsage, fetchCliModels, vmTestAccount]) expect(spy).not.toHaveBeenCalled();
     });
 
@@ -649,7 +627,6 @@ describe('独立账号目录（isolated）', () => {
 
       const accounts = new Accounts({
         store,
-        isolated: true,
         running: () => 0,
         stop: async () => {},
         onChanged: () => {},
@@ -722,7 +699,6 @@ describe('独立账号目录（isolated）', () => {
 
       const accounts = new Accounts({
         store,
-        isolated: true,
         running: () => 0,
         stop: async () => {},
         onChanged: () => {},

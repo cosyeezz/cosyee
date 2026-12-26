@@ -232,7 +232,7 @@ export class PiAccounts implements PiAccountSource {
 
   /** 显式默认优先，未绑定时复用快照的登录排序。这里只读内存，执行资格仍由 accountFor 校验。 */
   activeId(): string | null {
-    const enabled = (id: string) => !this.deps.store.isAccountDisabled('pi', id);
+    const enabled = (id: string) => this.deps.store.accountDb.placeOf({ family: 'pi', id }) === 'host' && !this.deps.store.isAccountDisabled('pi', id);
     const { active, list } = this.s;
     if (active && this.find(active) && enabled(active)) return active;
     if (this.readingSnapshotActive) return null;

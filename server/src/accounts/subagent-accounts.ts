@@ -5,7 +5,7 @@ import {
 /** 只从已清洗的可见行取展示字段。默认标记由 Manager 在过滤后计算。 */
 export function subagentOption(row: AccountRow): SubagentAccountOption | undefined {
   const { family, id, label, login } = row;
-  if (row.disabled || login.status === 'loggedOut' || login.status === 'invalid') return;
+  if (row.place === null || row.disabled || login.status === 'loggedOut' || login.status === 'invalid') return;
   // 旧列表中 unknown 对应 null，只有 Claude、Pi 和本机默认必须确认登录。
   if ((family === 'claude' || family === 'pi' || row.isDefault) && login.status !== 'loggedIn') return;
   const fallback = row.isDefault ? '默认账号' : id;

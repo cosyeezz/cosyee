@@ -598,7 +598,7 @@ async function assembleServer(
     runtimeTarget: kiroTarget,
     listKiroAccounts: () => routesReady() ? accounts?.listKiroAccounts() ?? [] : [],
     credentialState: (id, dir) => kiro?.accountState(id, dir).credential ?? 'unknown',
-    isolated: vmMode,
+    placeOf: id => store.accountDb.placeOf({ family: 'claude', id }),
   });
   const kiroTokens = new KiroTokenSource({
     request: (method, pathname, body) => {
@@ -1825,13 +1825,12 @@ async function assembleServer(
     boundAccount: (sid) => sessionStore.boundClaudeAccount(sid),
     boundClaudeAccountIds: () => sessionStore.boundClaudeAccountIds(),
     hostBlocked: id => accounts?.isKiro(id) ? kiroBlocked(id) : hostGate('claude', id),
-    isolated: vmMode,
-    vmLogin: vmMode ? {
+    vmLogin: {
       ready: vmLoginReady('claude'),
       start: (id, signal) => dual.local.claudeLogin.start(id, signal),
       profile: id => dual.local.claudeLogin.profile(id),
       page: vmLoginPage('claude'),
-    } : undefined,
+    },
     runTest: o => runAccountTest(accountTestDeps, { ...o, type: 'claude' }),
     vmTestAccount: vmMode ? (o => runAccountTest(accountTestDeps, { ...o, type: 'claude' })) : undefined,
     running: claudeRunning,
@@ -1908,6 +1907,7 @@ async function assembleServer(
   accounts.init();
   kiro = new KiroService({
     accounts: {
+      placeOf: id => store.accountDb.placeOf({ family: 'claude', id }),
       hostBlocked: kiroBlocked,
       listKiroAccounts: () => accounts!.listKiroAccounts(),
       allocateNewDir: () => accounts!.allocateKiroDir(),
@@ -1941,7 +1941,7 @@ async function assembleServer(
       infoChanged: (id, generation) => accounts!.kiroInfoChanged(id, generation),
       runtimeChanged: targets => notifyProjection?.([], targets ?? 'all'),
     },
-    vm: vmMode ? {
+    vm: {
       ready: vmLoginReady('kirocli'),
       start: async (id, signal, args) => {
         if (!dual.local.kiroLogin) throw new HttpError(409, '虚拟机不可用，无法登录');
@@ -1949,7 +1949,7 @@ async function assembleServer(
       },
       page: vmLoginPage('kirocli'),
       createPending: (method, label) => accounts!.createPendingKiro(method, label),
-    } : undefined,
+    },
   });
   kiro.init();
   accounts.registerModelMapSource({
@@ -1985,17 +1985,16 @@ async function assembleServer(
   agyAccounts = new AgyAccounts({
     store,
     hostBlocked: hostBlocked('agy'),
-    isolated: vmMode,
     // 这时其他账号服务还没建好，不能在这里取引擎，登录时才取。
-    vmLogin: vmMode ? {
+    vmLogin: {
       ready: vmLoginReady('agy'),
       start: async (id, signal) => {
         if (!dual.local.agyLogin) throw new HttpError(409, '虚拟机不可用，无法登录');
         return dual.local.agyLogin(id, signal);
       },
       page: vmLoginPage('agy'),
-    } : undefined,
-    vmQuota: vmMode ? vmAgyQuota : undefined,
+    },
+    vmQuota: vmAgyQuota,
     runTest: (id, timeoutMs) => runAccountTest(accountTestDeps, {
       type: 'agy', id, timeoutMs, prompt: AGY_TEST_PROMPT,
       pickModel: list => ({

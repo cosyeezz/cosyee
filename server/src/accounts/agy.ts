@@ -85,7 +85,7 @@ export interface AgyAccountsDeps {
   /** 账号列表 / 当前账号 / 额度或套餐变化时回调 */
   onChanged?: () => void;
   /** 虚拟机隔离模式：账号放在独立根，从不在本机启动 agy，也不读本机登录的账号 */
-  isolated?: boolean;
+
   /** 隔离模式的登录入口 */
   vmLogin?: Omit<VmLogin, 'profile'>;
   /** 隔离模式的额度入口，取不到为 null */
@@ -428,39 +428,35 @@ export class AgyAccounts {
     return id === 'default' ? undefined : this.s.list.find((a) => a.id === id);
   }
 
-  private get isolated(): boolean {
-    return this.deps.isolated === true;
+  private vm(id: string): boolean {
+    return this.deps.store.accountDb.placeOf({ family: 'agy', id }) === 'vm';
   }
 
-  private root(): string {
-    return this.isolated ? isolatedAccountsRoot('agy') : agyAccountsRoot();
-  }
-
-  /** 独立账号只在虚拟机模式下可用，本机登录的账号只在本机模式下可用 */
-  private usable(dir: string): boolean {
-    return isIsolatedDir(dir, 'agy') === this.isolated;
+  private usable(dir: string, id = path.basename(dir)): boolean {
+    const place = this.deps.store.accountDb.placeOf({ family: 'agy', id });
+    return !!place && isIsolatedDir(dir, 'agy') === (place === 'vm');
   }
 
   /** 本机 agy 的路径。虚拟机模式和独立账号一律没有，本机进程和本机请求都要先从这里取到路径 */
   private hostBin(dir: string): string | null {
-    return this.isolated || isIsolatedDir(dir, 'agy') ? null : this.resolveFn();
+    return isIsolatedDir(dir, 'agy') ? null : this.resolveFn();
   }
 
   /** 虚拟机模式全程走虚拟机，不经过这个判断 */
   private blocked(id: string): string | undefined {
-    return this.isolated ? undefined : this.deps.hostBlocked?.(id);
+    return this.vm(id) ? undefined : this.deps.hostBlocked?.(id);
   }
 
   /** 虚拟机模式由虚拟机安装，不看本机 */
   installed(): boolean {
-    return this.isolated || this.resolveFn() !== null;
+    return this.s.list.some(a => this.vm(a.id)) || this.resolveFn() !== null;
   }
 
   /** 新的委派用哪个账号：记下的当前账号，没有（或已移除）就用最早添加的；一个账号都没有返回 null */
   activeId(): string | null {
     const id = this.s.active;
     const current = id && this.find(id);
-    if (current && this.usable(current.dir)) return current.id;
+    if (current && this.usable(current.dir, current.id) && !this.deps.store.isAccountDisabled('agy', current.id)) return current.id;
     return this.s.list.find(a => a.id !== 'default' && this.usable(a.dir) && !this.deps.store.isAccountDisabled('agy', a.id))?.id ?? null;
   }
 
@@ -502,22 +498,19 @@ export class AgyAccounts {
   /** 启动时对齐当前账号，清理遗留临时目录，并恢复已开启的重置探测计划 */
   init(): void {
     const id = this.activeId();
-    // 虚拟机模式不改本机模式记下的当前账号
-    if (!this.isolated && this.s.active !== id) this.deps.store.accountDb.write([{ op: 'active', family: 'agy', id }]);
+    if (this.s.active !== id) this.deps.store.accountDb.write([{ op: 'active', family: 'agy', id }]);
     const activeLoginDirs = this.login ? new Set([pathKey(this.login.loginDir)]) : undefined;
     cleanupStagingDirs({
-      roots: [this.root()],
+      roots: [agyAccountsRoot(), isolatedAccountsRoot('agy')],
       family: 'agy',
       db: this.deps.store.accountDb,
       activeDirs: activeLoginDirs,
     });
     this.cleanupOrphanDirs();
-    if (this.isolated) {
-      for (const { dir } of this.s.list) {
-        try {
-          if (this.usable(dir)) recoverAuth(dir);
-        } catch { console.warn('[agy] 恢复登录前的凭据失败'); }
-      }
+    for (const { dir, id } of this.s.list) {
+      try {
+        if (this.vm(id) && this.usable(dir, id)) recoverAuth(dir);
+      } catch { console.warn('[agy] 恢复登录前的凭据失败'); }
     }
     for (const { id } of this.s.list) {
       const row = this.available(id);
@@ -541,7 +534,7 @@ export class AgyAccounts {
    * （另一份 state.json、手动挪动、测试只换了 stateFile 却读到真实根目录），删了就是把用户登出。
    */
   private cleanupOrphanDirs(): void {
-    cleanupEmptyAccountDirs(this.root(), this.now() - ORPHAN_MAX_AGE_MS, ACCOUNT_ID_RE, (name, full) => {
+    cleanupEmptyAccountDirs(agyAccountsRoot(), this.now() - ORPHAN_MAX_AGE_MS, ACCOUNT_ID_RE, (name, full) => {
       const db = this.deps.store.accountDb;
       if (db.hasReservedId({ family: 'agy', id: name }) || db.hasReservedDir(full)) return false;
       if (this.login && pathKey(this.login.loginDir) === pathKey(full)) return false;
@@ -569,7 +562,7 @@ export class AgyAccounts {
       const usable = this.usable(a.dir);
       const loggedIn = usable && hasTokenFile(a.dir);
       const c = this.cache.get(a.id);
-      if (opts.probe && loggedIn && !this.isolated) {
+      if (opts.probe && loggedIn && !this.vm(a.id)) {
         const hasLive = (this.deps.livePids?.(a.id)?.length ?? 0) > 0;
         if (opts.refresh || this.shouldProbe(c) || (hasLive && this.quotaStale(c))) {
           void this.triggerRefresh(a.id, a.dir);
@@ -776,14 +769,14 @@ export class AgyAccounts {
 
   supportsSnapshotRefresh(id: string): boolean {
     const row = this.available(id);
-    return !!row?.dir && hasTokenFile(row.dir) && (this.isolated ? !!this.deps.vmQuota : this.hostBin(row.dir) !== null && !this.blocked(id));
+    return !!row?.dir && hasTokenFile(row.dir) && (this.vm(id) ? !!this.deps.vmQuota : this.hostBin(row.dir) !== null && !this.blocked(id));
   }
 
   async refreshSnapshot(id: string, generation: number, signal: AbortSignal, manual = false): Promise<boolean> {
     if (signal.aborted) return false;
     const row = this.available(id, generation);
     if (!row?.dir || !hasTokenFile(row.dir)) return false;
-    if (this.isolated) return this.refreshVm(id, row.dir, generation, signal, manual);
+    if (this.vm(id)) return this.refreshVm(id, row.dir, generation, signal, manual);
     if (!this.hostBin(row.dir) || this.blocked(id)) return false;
     const ok = await this.refresh(id, row.dir, generation, signal);
     return !signal.aborted && ok;
@@ -1241,9 +1234,9 @@ export class AgyAccounts {
     if (blocked) return Promise.reject(new HttpError(409, blocked));
     const dir = row.dir;
     const agyPath = this.hostBin(dir);
-    const testFn = this.isolated ? (this.deps.vmTest ?? this.deps.runTest) : this.deps.runTest;
-    if (this.isolated && !testFn) return Promise.reject(new HttpError(503, '虚拟机引擎不可用'));
-    if (!this.isolated && !agyPath) return Promise.reject(new HttpError(503, '没有安装 Antigravity CLI（agy）'));
+    const testFn = this.vm(id) ? (this.deps.vmTest ?? this.deps.runTest) : this.deps.runTest;
+    if (this.vm(id) && !testFn) return Promise.reject(new HttpError(503, '虚拟机引擎不可用'));
+    if (!this.vm(id) && !agyPath) return Promise.reject(new HttpError(503, '没有安装 Antigravity CLI（agy）'));
     if (!hasTokenFile(dir)) return Promise.reject(new HttpError(400, '该账号还没有登录'));
 
     const existing = this.testing.get(id);
@@ -1295,7 +1288,7 @@ export class AgyAccounts {
       }
       const res = await testFn(id, this.testTimeoutMs);
       let quota: AgyQuota | null = this.cache.get(id)?.quota ?? null;
-      if (res.ok && !this.isolated && this.deps.readTestQuota && current()) {
+      if (res.ok && !this.vm(id) && this.deps.readTestQuota && current()) {
         const freshQuota = await this.deps.readTestQuota(id).catch(() => null);
         if (freshQuota && current()) {
           this.applyStatus(id, dir, gen, startMs, current, { ok: true, quota: freshQuota }, 'test');
@@ -1358,7 +1351,7 @@ export class AgyAccounts {
     const dir = row.dir;
     assertAccountAvailable(this.deps.store.accountDb, { family: 'agy', id });
     if (!dir || !lstat(dir)?.isDirectory()) throw new HttpError(404, '账号不存在');
-    if (start && this.isolated) throw new HttpError(409, '虚拟机里的账号还不支持重置探测');
+    if (start && this.vm(id)) throw new HttpError(409, '虚拟机里的账号还不支持重置探测');
     const blocked = start ? this.blocked(id) : undefined;
     if (blocked) throw new HttpError(409, blocked);
     if (start && !hasTokenFile(dir)) throw new HttpError(400, '该账号还没有登录');
@@ -1499,7 +1492,7 @@ export class AgyAccounts {
   // ───────────── 登录 ─────────────
 
   private wrongMode(): HttpError {
-    return new HttpError(400, this.isolated ? '本机登录的账号不能在虚拟机里使用，请重新添加账号' : '这个账号只能在虚拟机模式下使用');
+    return new HttpError(400, '请先选择运行位置，并确认账号目录与运行位置一致');
   }
 
   private active(): boolean {
@@ -1539,9 +1532,7 @@ export class AgyAccounts {
   }
 
   /** 添加账号（不传 accountId）或重新登录：后台运行 agy acp --login，不弹浏览器，等待粘贴授权码 */
-  startLogin(opts: { label?: unknown; accountId?: unknown }): AccountLogin {
-    const agyPath = this.isolated ? null : this.resolveFn();
-    if (!this.isolated && !agyPath) throw new HttpError(503, '没有安装 Antigravity CLI（agy）');
+  startLogin(opts: { place?: unknown; label?: unknown; accountId?: unknown }): AccountLogin {
     if (this.disposed) throw new HttpError(409, '服务已关闭');
     if (this.busy()) throw new HttpError(409, '已有一个登录正在进行');
 
@@ -1550,7 +1541,9 @@ export class AgyAccounts {
       if (typeof opts.accountId !== 'string') throw new HttpError(400, 'accountId 不合法');
       target = opts.accountId;
     }
-    if (!agyPath) return this.startVmLogin(target, opts.label);
+    if (target !== null ? this.vm(target) : opts.place === 'vm') return this.startVmLogin(target, opts.label);
+    const agyPath = this.resolveFn();
+    if (!agyPath) throw new HttpError(503, '没有安装 Antigravity CLI（agy）');
     const blocked = target !== null ? this.blocked(target) : undefined;
     if (blocked) throw new HttpError(409, blocked);
     const original = target !== null ? this.reloginTarget(target) : null;
@@ -1634,11 +1627,11 @@ export class AgyAccounts {
 
   /** 只登记独立目录，不启动进程、不发请求 */
   private createPending(label: unknown): string {
-    const dir = allocateStagingDir({ root: this.root(), family: 'agy', db: this.deps.store.accountDb, mark: false }).dir;
+    const dir = allocateStagingDir({ root: isolatedAccountsRoot('agy'), family: 'agy', db: this.deps.store.accountDb, mark: false }).dir;
     const id = path.basename(dir);
     const at = this.now();
     try {
-      if (!this.usable(dir)) throw new Error('账号目录无效');
+      if (!isIsolatedDir(dir, 'agy')) throw new Error('账号目录无效');
       this.deps.store.accountDb.write([
         { op: 'add', family: 'agy', account: { id, label: cleanLabel(label), dir, createdAt: at } },
         { op: 'observe', key: { family: 'agy', id }, generation: 1, value: { at, login: { status: 'loggedOut' } } },
@@ -1761,7 +1754,7 @@ export class AgyAccounts {
   private loginIdentity(job: LoginJob) {
     const email = readTokenEmail(job.loginDir);
     const hash = hashEmail(email) ?? job.identityHash;
-    const duplicate = !!hash && this.s.list.some(a => a.id !== job.target && this.usable(a.dir) && this.identityHashOf(a) === hash);
+    const duplicate = !!hash && this.s.list.some(a => a.id !== job.target && this.vm(a.id) && this.usable(a.dir) && this.identityHashOf(a) === hash);
     return { email, hash, duplicate };
   }
 
@@ -1926,7 +1919,7 @@ export class AgyAccounts {
   private async cleanupLoginDir(dir: string): Promise<void> {
     emailCache.delete(pathKey(path.join(dir, TOKEN_FILE)));
     await this.waitDirCleanups(dir);
-    await discardStagingDir({ dir, root: this.root(), family: 'agy', db: () => this.deps.store.accountDb });
+    await discardStagingDir({ dir, root: isIsolatedDir(dir, 'agy') ? isolatedAccountsRoot('agy') : agyAccountsRoot(), family: 'agy', db: () => this.deps.store.accountDb });
   }
 
   /** 服务关闭时：结束进行中的登录与探测进程，停止重置探测调度，并触发探测残留清理 */

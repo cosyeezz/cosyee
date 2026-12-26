@@ -238,8 +238,9 @@ export class DshAccounts {
 
   activeId(): string | null {
     const id = this.s.active;
-    if (id && this.find(id) && !this.deps.store.isAccountDisabled('dsh', id)) return id;
-    return this.s.list.find((a) => !this.deps.store.isAccountDisabled('dsh', a.id))?.id ?? null;
+    const enabled = (key: string) => this.deps.store.accountDb.placeOf({ family: 'dsh', id: key }) === 'host' && !this.deps.store.isAccountDisabled('dsh', key);
+    if (id && this.find(id) && enabled(id)) return id;
+    return this.s.list.find(a => enabled(a.id))?.id ?? null;
   }
 
   has(id: string): boolean {

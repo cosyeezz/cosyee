@@ -1,6 +1,7 @@
 // HTTP 路由：REST + 静态托管。鉴权 / Origin / Host 校验在这里统一做。
 import { parsePatch, type ToolResults } from './toolResults/index.js';
 import { validAction, validHistory, type ObservabilityHost } from './observability/host.js';
+import { isIsolatedDir } from './accounts/isolated.js';
 import { proxyPending, waitProxyReady } from './proxy/runtime.js';
 import type { EngineId } from './engine/types.js';
 import type { ProxyService } from './proxy/service.js';
@@ -761,7 +762,7 @@ export function createHandler(deps: HttpDeps) {
     }
     if (method === 'POST' && p === '/api/accounts/api/models') {
       const body = await readJson(req);
-      const r = await accounts.modelList(apiAccountInput(body));
+      const r = await accounts.modelList({ ...apiAccountInput(body), place: body.place });
       return sendJson(res, 200, r);
     }
     const reply = accountReply(res, method, q);
@@ -785,7 +786,7 @@ export function createHandler(deps: HttpDeps) {
     if (method === 'POST' && p === '/api/accounts/login') {
       const body = await readJson(req);
       if (proxyPending()) await waitProxyReady();
-      return reply(loginView(req, accounts.startLogin({ label: body.label, accountId: body.accountId })));
+      return reply(loginView(req, accounts.startLogin({ place: body.place, label: body.label, accountId: body.accountId })));
     }
     if (method === 'GET' && (m = /^\/api\/accounts\/login\/([a-z0-9]{1,32})$/.exec(p))) return sendJson(res, 200, loginView(req, accounts.getLogin(m[1]!)));
     if (method === 'GET' && deps.vmBrowser && (m = /^\/api\/accounts\/login\/([a-z0-9]{1,32})\/open$/.exec(p))) {
@@ -827,6 +828,7 @@ export function createHandler(deps: HttpDeps) {
     if (method === 'POST' && p === '/api/accounts/api') {
       const body = await readJson(req);
       const id = await accounts.saveApi({
+        place: body.place,
         ...apiAccountInput(body), label: body.label, models: body.models, tag: body.tag,
       });
       return reply({ ok: true, id });
@@ -877,7 +879,7 @@ export function createHandler(deps: HttpDeps) {
     if (method === 'POST' && p === '/api/agy-accounts/login') {
       const body = await readJson(req);
       if (proxyPending()) await waitProxyReady();
-      return reply(loginView(req, agy.startLogin({ label: body.label, accountId: body.accountId })));
+      return reply(loginView(req, agy.startLogin({ place: body.place, label: body.label, accountId: body.accountId })));
     }
     if (method === 'GET' && (m = /^\/api\/agy-accounts\/login\/([a-z0-9]{1,32})$/.exec(p))) return sendJson(res, 200, loginView(req, agy.getLogin(m[1]!)));
     if (method === 'POST' && (m = /^\/api\/agy-accounts\/login\/([a-z0-9]{1,32})\/code$/.exec(p))) {
@@ -1553,7 +1555,7 @@ export function createHandler(deps: HttpDeps) {
         if (q.size !== 1 || q.get('loginOnly') !== '1') throw new HttpError(400, 'loginOnly 不合法');
         return sendJson(res, 200, kiroLoginCall(() => {
           if (typeof kiro.loginStatus !== 'function') throw new HttpError(503, '无法读取 Kiro 登录状态');
-          const status = kiro.loginStatus();
+          const status = kiro.loginStatus(q.get('place') === 'vm' ? 'vm' : 'host');
           // 续接任务不需要安装信息，连内存中的组件任务也不查。
           const job = status.login === null ? deps.components?.peekJobState('kiro') ?? status.job : null;
           const output = kiroLoginStatusOutput(status, job);
@@ -1592,7 +1594,7 @@ export function createHandler(deps: HttpDeps) {
       const reply = accountReply(res, method, q);
       const { method: loginMethod, label, accountId, startUrl, region, apiKey } = body;
       return reply(kiroLoginCall(() => {
-        const login = kiro.startLogin({ method: loginMethod, label, accountId, startUrl, region, apiKey });
+        const login = kiro.startLogin({ place: body.place, method: loginMethod, label, accountId, startUrl, region, apiKey });
         return loginView(req, kiroLoginOutput(login));
       }));
     }
@@ -4494,6 +4496,18 @@ export function createHandler(deps: HttpDeps) {
     }
 
     // 停用 / 启用账号：停用的账号保持登录与刷新，但不出现在可选列表、不能切换、不参与委派
+    if (method === 'POST' && p === '/api/account-place') {
+      const body = await readJson(req);
+      const key = accountKey(body);
+      const db = deps.store.accountDb;
+      const row = requireAccount(db, key);
+      if (row.place) throw new HttpError(409, '账号已选择运行位置');
+      const isolated = isIsolatedDir(row.dir, row.api?.kind === 'kiro' ? 'kirocli' : key.family);
+      if (body.place !== (isolated ? 'vm' : 'host')) throw new HttpError(400, '账号目录与运行位置不符');
+      const reply = accountReply(res, method, q);
+      db.setPlace(key, isolated ? 'vm' : 'host');
+      return reply({ ok: true });
+    }
     if (method === 'POST' && p === '/api/account-disabled') {
       const body = await readJson(req);
       const key = accountKey(body);

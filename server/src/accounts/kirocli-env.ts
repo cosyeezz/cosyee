@@ -24,8 +24,7 @@ export interface KirocliAccountDeps {
   root?: () => string;
   /** 读账号的 cosyee-api.json；默认 readApiConfig */
   readApi?: typeof readApiConfig;
-  /** 虚拟机模式 */
-  isolated?: boolean;
+  placeOf?(id: string): 'host' | 'vm' | null | undefined;
 }
 
 const SAFE_ID = /^[A-Za-z0-9_-]{1,64}$/;
@@ -78,11 +77,13 @@ export class KirocliAccountSource implements AcpAccountSource {
     if (!target) return { usable: false, reason: 'Kiro 账号不存在' };
     const api = (this.deps.readApi ?? readApiConfig)(target.dir);
     if (!api?.kiro) return { usable: false, reason: '不是 Kiro 账号' };
+    const place = this.deps.placeOf?.(id);
+    if (place === null) return { usable: false, reason: '请先选择运行位置' };
     if (isVmKiro(api.kiro)) {
-      if (!this.deps.isolated || !isIsolatedDir(target.dir, 'kirocli')) return { usable: false, reason: '这个账号只能在虚拟机里使用' };
+      if (place !== 'vm' || !isIsolatedDir(target.dir, 'kirocli')) return { usable: false, reason: '这个账号只能在虚拟机里使用' };
       return vmKiroLoggedIn(target.dir, api.kiro) ? { usable: true, reason: null } : { usable: false, reason: '还没有登录' };
     }
-    if (this.deps.isolated) return { usable: false, reason: '请重新添加账号，在虚拟机里登录' };
+    if (place === 'vm' || isIsolatedDir(target.dir, 'kirocli')) return { usable: false, reason: '请重新添加账号，在虚拟机里登录' };
     if (isLegacyKiro(api.kiro)) return { usable: false, reason: '旧版独立端口账号：重新登录后才能用于 Kiro CLI' };
     const st = this.deps.credentialState(id, target.dir);
     if (st === 'ok') return { usable: true, reason: null };

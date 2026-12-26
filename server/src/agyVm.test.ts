@@ -86,7 +86,7 @@ function harness(o: Partial<AgyAccountsDeps> & { ready?: boolean } = {}) {
   const vmTest = vi.fn(async () => ({ ok: true, model: 'gemini-4-hydrogen', ms: 1 }));
   const resetAccount = vi.fn();
   const accounts = new AgyAccounts({
-    store, isolated: true, resetAccount,
+    store, resetAccount,
     livePids: () => [123],
     resolveAgy: host.resolve, spawnLogin: host.login, spawnProbe: host.probe, probeStatus: host.status,
     vmLogin: { ready: () => ready, start, page: l => { pages.push(l.page); return { url: PUBLIC_URL, end }; } },
@@ -130,7 +130,7 @@ const keepsOld = (dir: string) => {
 describe('虚拟机里的登录', () => {
   it('新账号只登记独立目录，不启动任何进程', () => {
     const h = harness();
-    const login = h.accounts.startLogin({ label: '工作' });
+    const login = h.accounts.startLogin({ place: 'vm', label: '工作' });
     expect(login).toMatchObject({ status: 'failed', url: null, error: expect.stringContaining('选择网络') });
     const row = h.store.accountDb.get({ family: 'agy', id: login.accountId! })!;
     expect(path.dirname(row.dir!)).toBe(isolatedAccountsRoot('agy'));
@@ -268,27 +268,28 @@ describe('虚拟机模式不启动本机 agy', () => {
     expect(h.accounts.list().list[0]!.quota).toEqual(quota);
   });
 
-  it('两种模式各用各的账号，互相只登记不可用', async () => {
+  it('同一服务列出两处账号，默认按添加顺序', async () => {
     const vm = harness();
     add(vm, 'cccc3333', { email: 'a@x.io', host: true });
     add(vm, 'bbbb2222', { email: 'b@x.io' });
-    expect(vm.accounts.activeId()).toBe('bbbb2222');
-    expect(vm.accounts.accountFor('cccc3333')).toBeNull();
-    expect(vm.accounts.list().list.find(a => a.id === 'cccc3333')).toMatchObject({ loggedIn: false, email: null });
-    await expect(vm.accounts.testAccount('cccc3333')).rejects.toThrow('重新添加账号');
-    expect(() => vm.accounts.startLogin({ accountId: 'cccc3333' })).toThrow('重新添加账号');
+    expect(vm.accounts.activeId()).toBe('cccc3333');
+    expect(vm.accounts.accountFor('cccc3333')).toMatchObject({ id: 'cccc3333' });
+    expect(vm.accounts.list({ probe: false }).list.map(a => a.loggedIn)).toEqual([true, true]);
+    await vm.accounts.testAccount('bbbb2222');
+    expect(vm.vmTest).toHaveBeenCalledOnce();
     vm.noHost();
   });
 
-  it('本机模式拒绝独立账号，普通账号照常走本机', async () => {
-    const h = harness({ isolated: false, livePids: () => [] });
+  it('位置与目录冲突时拒绝，普通账号照常走本机', async () => {
+    const h = harness({ livePids: () => [] });
     add(h, 'cccc3333', { email: 'a@x.io', host: true });
     const iso = add(h, 'bbbb2222', { email: 'b@x.io' });
+    h.store.accountDb.setPlace({ family: 'agy', id: 'bbbb2222' }, 'host');
     expect(h.accounts.accountFor('bbbb2222')).toBeNull();
     expect(h.accounts.supportsSnapshotRefresh('bbbb2222')).toBe(false);
     await h.accounts.triggerRefresh('bbbb2222', iso);
-    await expect(h.accounts.testAccount('bbbb2222')).rejects.toThrow('只能在虚拟机模式');
-    expect(() => h.accounts.startLogin({ accountId: 'bbbb2222' })).toThrow('只能在虚拟机模式');
+    await expect(h.accounts.testAccount('bbbb2222')).rejects.toThrow('账号目录');
+    expect(() => h.accounts.startLogin({ accountId: 'bbbb2222' })).toThrow('账号目录');
     h.noHost();
 
     expect(h.accounts.accountFor('cccc3333')).toMatchObject({ id: 'cccc3333' });
