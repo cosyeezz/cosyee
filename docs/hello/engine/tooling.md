@@ -2,6 +2,7 @@
 paths:
   - shared/src/engine/tooling.ts
   - server/src/engine/tools/
+  - server/src/engine/resources/tools.ts
   - server/src/engine/host/application.ts
   - server/src/engine/host/appTools.ts
   - server/src/engine/adapters/pi/
@@ -9,6 +10,8 @@ paths:
 ---
 
 ## 概要
+
+Kiro 的 `ask_user_question` 属于公共 ask 类，无人值守先拒绝；CLI 排除表仍保留该项，委派调优不能放开。
 
 Codex 的 MCP delegate 未提供有效 toolUseId 时，宿主为每次委派生成独立的 host-delegate- UUID，供 delegates 列表按会话停止作业。原生编号存在时沿用。该本地编号不能证明原生工具卡关联或原生回执。
 
