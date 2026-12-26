@@ -12,6 +12,7 @@ import { EngineFault, fault } from '../engine/contract.js';
 import type { VmLifecycle } from '../vm/lifecycle.js';
 import { createDefaultAdapters, type DefaultAdaptersDeps } from './adapters/index.js';
 import type { AccountDatabase, AccountRecord, DisplayGroup } from './database.js';
+import { LoginFlowManager, type DuplicateMatch } from './loginFlow.js';
 import { ROUTE_HOST_ONLY_ENGINES, type AccountPlace, type Route, type RouteResolver } from './route.js';
 import {
   ACCOUNT_KINDS,
@@ -107,6 +108,8 @@ export interface AccountFacade {
   cancelLogin(flowId: string, reason?: string): Promise<LoginFlowView>;
   /** 换位置与改出口（提交 4 实现） */
   setRoute(accountId: string, targetRoute: Route, kind?: AccountKind): Promise<RouteChangeResult>;
+  /** 当前正在登录中的暂存目录集合 */
+  activeStagingDirs(): Set<string>;
   /** 停止门面并清理所有进行中的登录流程 */
   dispose(): Promise<void>;
 }
@@ -396,6 +399,77 @@ export function createAccountFacade(deps: AccountFacadeDeps): AccountFacade {
     return adapter.runAction(row.id, action, opts?.payload);
   }
 
+  function assertCanReplaceAccount(key: AccountKey): void {
+    const snap = deps.db.snapshot();
+    const row = snap.accounts.find(a => a.removedAt === null && a.family === key.family && a.id === key.id);
+    if (!row) return;
+    const check = checkRemoval(row);
+    if (!check.canRemove) {
+      throw fault('CONFLICT', `原账号正在使用，无法替换：${check.reasons.join('；')}`);
+    }
+  }
+
+  function findDuplicateInOtherPlace(kind: AccountKind, place: AccountPlace, identityHash: string): DuplicateMatch | null {
+    const adapter = adapterOfKind(kind);
+    const snap = deps.db.snapshot();
+    for (const row of snap.accounts) {
+      if (row.removedAt !== null) continue;
+      if (!adapter.ownsRecord(row)) continue;
+      if (row.identityHash !== identityHash) continue;
+      const existingPlace: AccountPlace = row.place ?? 'host';
+      if (existingPlace !== place) {
+        return {
+          existingAccountId: row.id,
+          existingFamily: row.family,
+          existingPlace,
+          emailHint: null,
+        };
+      }
+    }
+    return null;
+  }
+
+  const loginManager = new LoginFlowManager({
+    db: deps.db,
+    getAdapter: adapterOfKind,
+    hostOnlyEngines: hostOnly,
+    vmLifecycle: deps.vmLifecycle,
+    checkRoute: deps.checkRoute,
+    setNetworkBinding: deps.setNetworkBinding,
+    findDuplicate: findDuplicateInOtherPlace,
+    assertCanReplace: assertCanReplaceAccount,
+    commitOutcome: ({ accountId, dir, place, label, outcome, replaceFrom }) => {
+      outcome.commitAccount({
+        id: accountId,
+        dir,
+        place,
+        label,
+        identityHash: outcome.identityHash,
+        ...(replaceFrom ? { replaceFrom } : {}),
+      });
+    },
+    onEvent: deps.onLoginEvent,
+    machineId,
+    timeoutMs: deps.loginTimeoutMs,
+    log: deps.log,
+  });
+
+  function startLogin(input: StartLoginInput): LoginFlowView {
+    if (input.accountId) {
+      const { row } = findActiveRecord(input.accountId, input.kind);
+      const existingPlace: AccountPlace = row.place ?? 'host';
+      if (existingPlace !== input.route.place) {
+        throw fault('CONFLICT', '重登必须保持在原位置，跨位置请使用换位置接口');
+      }
+      return loginManager.start(input, {
+        mode: 'relogin',
+        targetAccountId: row.id,
+        existingDir: row.dir,
+      });
+    }
+    return loginManager.start(input, { mode: 'add' });
+  }
+
   function notImplementedYet(name: string): never {
     throw fault('UNSUPPORTED', `${name} 尚未接入`);
   }
@@ -417,18 +491,19 @@ export function createAccountFacade(deps: AccountFacadeDeps): AccountFacade {
     setActive,
     setDelegateDefault,
     runAction,
-    startLogin: () => notImplementedYet('startLogin'),
-    listLogins: () => [],
-    getLogin: () => null,
-    submitLoginCode: async () => notImplementedYet('submitLoginCode'),
-    submitLoginAnswer: async () => notImplementedYet('submitLoginAnswer'),
-    confirmInstallVm: async () => notImplementedYet('confirmInstallVm'),
-    retryLogin: async () => notImplementedYet('retryLogin'),
-    updateLoginRoute: async () => notImplementedYet('updateLoginRoute'),
-    resolveDuplicate: async () => notImplementedYet('resolveDuplicate'),
-    cancelLogin: async () => notImplementedYet('cancelLogin'),
+    startLogin,
+    listLogins: () => loginManager.list(),
+    getLogin: flowId => loginManager.get(flowId),
+    submitLoginCode: (flowId, code) => loginManager.submitCode(flowId, code),
+    submitLoginAnswer: (flowId, value) => loginManager.submitAnswer(flowId, value),
+    confirmInstallVm: flowId => loginManager.confirmInstallVm(flowId),
+    retryLogin: flowId => loginManager.retry(flowId),
+    updateLoginRoute: (flowId, route) => loginManager.updateRoute(flowId, route),
+    resolveDuplicate: (flowId, choice) => loginManager.resolveDuplicate(flowId, choice),
+    cancelLogin: (flowId, reason) => loginManager.cancel(flowId, reason),
     setRoute: async () => notImplementedYet('setRoute'),
-    dispose: async () => {},
+    activeStagingDirs: () => loginManager.activeStagingDirs(),
+    dispose: () => loginManager.dispose(),
   };
 }
 
