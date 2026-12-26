@@ -679,9 +679,9 @@ export interface VmHost {
   ): Promise<{ code: number; stdout: string; stderr: string }>;
   spawn(argv: readonly string[]): DriverProcess;
   readonly paths: PathMap;
-  /** 停止虚拟机。adopted 为 true 时允许停止认领到的非本进程启动发行版（仍会核实归属） */
-  stop(o?: { adopted?: boolean }): Promise<void>;
-  /** 取消并等待在途的状态探测与保活核查收尾，不触发停机 */
+  /** 停止虚拟机：先核实归属，在运行就关，不区分由谁启动 */
+  stop(): Promise<void>;
+  /** 服务退出时最后调用：取消并等待在途的探测、启动和保活核查，之后不再探测、启动或执行命令；不触发停机 */
   drain(): Promise<void>;
   onState(cb: (s: VmStatus) => void): () => void;
 }

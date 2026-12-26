@@ -388,7 +388,7 @@ export function createVmLifecycle(deps: VmLifecycleDeps): VmLifecycle {
         beforeErr = err;
         hasBeforeErr = true;
       }
-      await vm.stop({ adopted: true });
+      await vm.stop();
       needsStop = false;
       prepared = false;
       if (currentStatus.state !== 'stopped' && currentStatus.state !== 'missing' && currentStatus.state !== 'unsupported') {

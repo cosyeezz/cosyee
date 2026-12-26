@@ -82,7 +82,6 @@ interface FakeVmController {
   terminatedCalls: number;
   lastEnsureSignal?: AbortSignal;
   lastEnsureInstall?: boolean;
-  lastStopOptions?: { adopted?: boolean };
   setStatus(s: VmStatus, emit?: boolean): void;
   setNextEnsure(gate: Deferred<void> | null, opts?: { ignoreAbort?: boolean }): void;
   setNextStop(gate: Deferred<void> | null): void;
@@ -91,7 +90,7 @@ interface FakeVmController {
 
 /**
  * 贴合真实 createVmHost 行为的假实现：
- * - 未经 ensure() 时 owned=false，exec() 抛 ENGINE_UNAVAILABLE，stop() 不传 adopted 时静默跳过；
+ * - 未经 ensure() 时 owned=false，exec() 抛 ENGINE_UNAVAILABLE，stop() 照样关掉在运行的虚拟机；
  * - ensure({ install: false }) 遇到未安装或未完成安装直接报错，不安装且不把状态改成 fault；
  * - 其他 ensure 失败会把状态缓存为 fault，之后 status() 返回该缓存 fault。
  */
@@ -120,7 +119,6 @@ function createFakeVm(
     terminatedCalls: 0,
     lastEnsureSignal: undefined,
     lastEnsureInstall: undefined,
-    lastStopOptions: undefined,
     setStatus(s, emit = false) {
       state = { ...s };
       if (s.state !== 'running') owned = false;
@@ -219,9 +217,8 @@ function createFakeVm(
         }
         throw new Error('not used');
       },
-      async stop(o) {
+      async stop() {
         ctrl.stopCalls += 1;
-        ctrl.lastStopOptions = o;
         if (pending) {
           await pending.catch(() => {});
         }
@@ -230,8 +227,7 @@ function createFakeVm(
         if (gate) {
           await gate.promise;
         }
-        const canStop = owned || Boolean(o?.adopted);
-        const wasRunning = canStop && state.state === 'running';
+        const wasRunning = state.state === 'running';
         if (wasRunning) {
           ctrl.terminatedCalls += 1;
         }
@@ -368,7 +364,7 @@ describe('createVmLifecycle', () => {
   });
 
   it('规则 4：空闲计时、新占用取消、resident 不关、改策略重算、手动启动计时、启动时认领遗留运行态', async () => {
-    // 4a. 启动时发现已经在运行 -> 自动认领并按空闲规则关闭（传 adopted: true），绝不调 ensure
+    // 4a. 启动时发现已经在运行 -> 自动认领并按空闲规则关闭，绝不调 ensure
     const runningVm = createFakeVm({ kind: 'wsl2', state: 'running', version: '1-test' });
     const c1 = createFakeClock();
     const lc1 = createVmLifecycle({
@@ -382,7 +378,6 @@ describe('createVmLifecycle', () => {
     await c1.advance(5 * 60_000);
     expect(runningVm.stopCalls).toBe(1);
     expect(runningVm.terminatedCalls).toBe(1);
-    expect(runningVm.lastStopOptions).toEqual({ adopted: true });
     expect(lc1.status().state).toBe('stopped');
 
     // 4b. 手动 start 也计时；改策略立即重算；resident 为真不关
@@ -630,7 +625,7 @@ describe('createVmLifecycle', () => {
     await flushMicrotasks();
 
     await lc.stop();
-    expect(adoptedVm.lastStopOptions).toEqual({ adopted: true });
+    expect(adoptedVm.stopCalls).toBe(1);
     expect(adoptedVm.terminatedCalls).toBe(1);
     expect(lc.status().state).toBe('stopped');
   });

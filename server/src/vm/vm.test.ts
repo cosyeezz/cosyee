@@ -375,7 +375,7 @@ describe('专用虚拟机宿主安全边界', () => {
     expect(env.calls.some(c => c.args[0] === '--terminate')).toBe(false);
   });
 
-  it('评审修复 2：createVmHost.stop({ adopted: true }) 可停掉认领到的发行版并发布 stopped，归属核对保留，不传时保持原行为', async () => {
+  it('评审修复 2：createVmHost.stop() 可停掉外部启动的发行版并发布 stopped，归属核对保留', async () => {
     const disk = await mkdtemp(path.join(tmpdir(), 'cosyee-vm-adopt-'));
     dirs.push(disk);
     const name = 'cosyee-engine-test-adopt';
@@ -388,21 +388,18 @@ describe('专用虚拟机宿主安全边界', () => {
     const seen: VmStatus[] = [];
     vm.onState(s => seen.push(s));
 
-    // 不传 adopted 且未 owned 时静默跳过
+    // 先显示为外部运行，再停机：归属核对通过 -> 执行 terminate 并发布 stopped，显示与实际一致
+    expect((await vm.status()).state).toBe('running');
     await vm.stop();
-    expect(env.calls.some(c => c.args.includes('--terminate'))).toBe(false);
-    expect(seen).toHaveLength(0);
-
-    // 传 { adopted: true } 且归属核对通过 -> 执行 terminate 并发布 stopped
-    await vm.stop({ adopted: true });
+    expect(env.isRunning()).toBe(false);
     expect(env.calls.some(c => c.args[0] === '--terminate' && c.args[1] === name)).toBe(true);
     expect(seen.at(-1)).toMatchObject({ kind: 'wsl2', state: 'stopped' });
 
-    // 归属核对失败（磁盘路径不匹配）时即使传 adopted: true 也必须拒绝，不得 terminate
+    // 归属核对失败（磁盘路径不匹配）时必须拒绝，不得 terminate
     env.setRunning(true);
     env.setRegistryBasePath(path.join(disk, 'other-distro'));
     const callsBefore = env.calls.length;
-    await expect(vm.stop({ adopted: true })).rejects.toMatchObject({ code: 'ENGINE_UNAVAILABLE' });
+    await expect(vm.stop()).rejects.toMatchObject({ code: 'ENGINE_UNAVAILABLE' });
     expect(env.calls.slice(callsBefore).some(c => c.args.includes('--terminate'))).toBe(false);
   });
 
@@ -611,7 +608,7 @@ describe('启动、停止、取消交错不变量（真实 createVmHost + 真实
     const env = createFakeHostEnv(disk, name);
     const vm = createVmHost({ name, disk, spawn: env.spawn, setTimeout: env.setTimeout, clearTimeout: env.clearTimeout }, 'win32');
 
-    // owned=false、无 adopted、无 pending 时 stop() 正常完成
+    // 没有运行、没有在途启动时 stop() 正常完成
     await expect(vm.stop()).resolves.toBeUndefined();
     expect(env.calls.some(c => c.args[0] === '--terminate')).toBe(false);
 
@@ -1490,7 +1487,7 @@ describe('启动、停止、取消交错不变量（真实 createVmHost + 真实
     await lc.shutdown();
   });
 
-  it('返工5-3：生命周期停机不再猜 adopted（认领后失败再退出、构造后立即停机再退出、构造后立即启动再退出；确认未运行不发命令）', async () => {
+  it('返工5-3：生命周期停机不管由谁启动都关掉（认领后失败再退出、构造后立即停机再退出、构造后立即启动再退出；确认未运行不发命令）', async () => {
     // 3a. 认领后初始化失败再退出 -> 必须关掉
     const name1 = 'cosyee-engine-test-r5-3a';
     const disk1 = await makeReadyDisk('cosyee-vm-r5-3a-', name1);
@@ -1598,5 +1595,110 @@ describe('启动、停止、取消交错不变量（真实 createVmHost + 真实
 
     expect(extraKills).toBe(0);
     expect(env.timers.size).toBe(0);
+  });
+
+  const isRegistryProbe = (file: string, args: readonly string[]) =>
+    /powershell\.exe$/i.test(file) && args.at(-1)?.includes('CurrentVersion\\Lxss') === true;
+
+  it('返工6-1：停机等在途启动收尾期间不再接新命令（此时保活可能已退出且没有看护）', async () => {
+    const name = 'cosyee-engine-test-r6-1';
+    const disk = await makeReadyDisk('cosyee-vm-r6-1-', name);
+    const env = createFakeHostEnv(disk, name);
+    const vm = createVmHost({ name, disk, spawn: env.spawn, setTimeout: env.setTimeout, clearTimeout: env.clearTimeout }, 'win32');
+    await vm.ensure({ install: false });
+    expect((await vm.exec(['true'])).code).toBe(0);
+
+    env.setIgnoreKill(true);
+    const boot = env.pauseOn(isRegistryProbe);
+    const again = vm.ensure({ install: false }).catch(e => e.code);
+    await boot.hit;
+    env.setIgnoreKill(false);
+    const stopped = vm.stop();
+    env.holders[0]!.emit('close', 1, null);
+    const callsBefore = env.calls.length;
+    await expect(vm.exec(['true'])).rejects.toMatchObject({ code: 'ENGINE_UNAVAILABLE' });
+    expect(() => vm.spawn(['true'])).toThrowError(expect.objectContaining({ code: 'ENGINE_UNAVAILABLE' }));
+    expect(env.calls.length).toBe(callsBefore);
+
+    env.runTimersWithMs(5_000);
+    await stopped;
+    expect(await again).toBe('CANCELLED');
+    expect(env.isRunning()).toBe(false);
+    boot.release();
+  });
+
+  it('返工6-2：drain() 等待期间和之后的 status()、ensure()、exec() 都不再发命令', async () => {
+    const name = 'cosyee-engine-test-r6-2';
+    const disk = await makeReadyDisk('cosyee-vm-r6-2-', name);
+    const env = createFakeHostEnv(disk, name);
+    const vm = createVmHost({ name, disk, spawn: env.spawn, setTimeout: env.setTimeout, clearTimeout: env.clearTimeout }, 'win32');
+    env.setIgnoreKill(true);
+    const probe = env.pauseOn(isRegistryProbe);
+    const first = vm.status();
+    await probe.hit;
+    env.setIgnoreKill(false);
+
+    let drained = false;
+    const drain = vm.drain().then(() => { drained = true; });
+    const callsBefore = env.calls.length;
+    await vm.status();
+    await expect(vm.ensure({ install: false })).rejects.toMatchObject({ code: 'ENGINE_UNAVAILABLE' });
+    expect(drained).toBe(false);
+    env.runTimersWithMs(5_000);
+    await drain;
+    await first;
+    await vm.status();
+    await expect(vm.ensure()).rejects.toMatchObject({ code: 'ENGINE_UNAVAILABLE' });
+    await expect(vm.exec(['true'])).rejects.toMatchObject({ code: 'ENGINE_UNAVAILABLE' });
+    probe.release();
+    await new Promise(r => setTimeout(r, 15));
+    expect(env.calls.length).toBe(callsBefore);
+    expect(env.timers.size).toBe(0);
+  });
+
+  it('返工6-3：drain() 会取消在途的保活核查和在途启动，不只是干等', async () => {
+    for (const kind of ['check', 'boot'] as const) {
+      const name = `cosyee-engine-test-r6-3-${kind}`;
+      const disk = await makeReadyDisk(`cosyee-vm-r6-3-${kind}-`, name);
+      const env = createFakeHostEnv(disk, name);
+      const vm = createVmHost({ name, disk, spawn: env.spawn, setTimeout: env.setTimeout, clearTimeout: env.clearTimeout }, 'win32');
+      if (kind === 'check') await vm.ensure({ install: false });
+      const paused = env.pauseOn(isRegistryProbe);
+      const boot = kind === 'boot' ? vm.ensure({ install: false }).catch(e => e.code) : undefined;
+      if (kind === 'check') env.holders[0]!.emit('close', 1, null);
+      await paused.hit;
+      const child = env.lastChild()!;
+      await vm.drain();
+      expect(child.killed).toBe(true);
+      if (boot) expect(await boot).toBe('CANCELLED');
+      expect(env.activeHolders()).toBe(0);
+      expect(env.timers.size).toBe(0);
+      paused.release();
+    }
+  });
+
+  it('返工6-4：保活核查期间已发布新状态时，晚到的“已停止”结果作废并重新核查', async () => {
+    const name = 'cosyee-engine-test-r6-4';
+    const disk = await makeReadyDisk('cosyee-vm-r6-4-', name);
+    const env = createFakeHostEnv(disk, name);
+    const vm = createVmHost({ name, disk, spawn: env.spawn, setTimeout: env.setTimeout, clearTimeout: env.clearTimeout }, 'win32');
+    await vm.ensure({ install: false });
+
+    // 核查读到“没在运行”的快照后停住；随后虚拟机恢复运行，status() 发布了更新的状态
+    env.setRunning(false);
+    const list = env.pauseOn((_file, args) => args[0] === '--list');
+    env.holders[0]!.emit('close', 1, null);
+    await list.hit;
+    env.setRunning(true);
+    const events: string[] = [];
+    vm.onState(s => events.push(s.state));
+    await vm.status();
+    expect(events).toEqual(['running']);
+
+    list.release();
+    await waitFor(() => env.hasHoldRetryTimer());
+    expect(events).toEqual(['running']);
+    expect((await vm.exec(['true'])).code).toBe(0);
+    await vm.stop();
   });
 });
