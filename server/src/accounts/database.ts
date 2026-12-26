@@ -47,6 +47,7 @@ export interface AccountRecord extends AccountKey {
   shown: boolean;
   displayGroup?: string;
   place?: AccountPlace;
+  movedTo?: string;
   api?: AccountApi;
   observation?: AccountObservation;
 }
@@ -74,9 +75,13 @@ export interface AccountPatch {
   place?: AccountPlace;
 }
 export type AccountChange =
-  | { op: 'add'; family: AccountFamily; account: StoredAccount | PiStoredAccount; api?: AccountApi }
+  | { op: 'add'; family: AccountFamily; account: StoredAccount | PiStoredAccount; api?: AccountApi; place?: AccountPlace }
   | { op: 'patch'; key: AccountKey; patch: AccountPatch }
   | { op: 'remove'; key: AccountKey; at: number }
+  /** 恢复已软移除的账号行（用于换位置复用目标处尚有效的旧登录目录）。 */
+  | { op: 'restore'; key: AccountKey; place?: AccountPlace; label?: string; identityHash?: string | null }
+  /** 单事务将 from 软移除并指向 to，同时迁移 active/delegates/displayGroup/maxRuns/disabled/shown。 */
+  | { op: 'replaceMoved'; from: AccountKey; to: AccountKey; at: number }
   /** 仅供外部目录清理成功后调用。 */
   | { op: 'purge'; key: AccountKey; generation: number }
   /** identityHash 仅在解除隐藏时登记；已可见的本机换号用 patch。 */
@@ -134,6 +139,7 @@ const SCHEMA = `
     position INTEGER NOT NULL, generation INTEGER NOT NULL DEFAULT 1, removed INTEGER, identity_hash TEXT,
     source TEXT, provider TEXT, auth_type TEXT, origin TEXT, hidden TEXT, disabled INTEGER NOT NULL DEFAULT 0,
     max_runs INTEGER, display_group TEXT, place TEXT CHECK(place IS NULL OR place IN ('host','vm')),
+    moved_to TEXT,
     kind TEXT, tag TEXT, models TEXT CHECK(models IS NULL OR json_valid(models)), custom INTEGER,
     api_auth TEXT, api_origin TEXT, kiro_method TEXT, kiro_email TEXT, codebuddy_id TEXT,
     effective_tag TEXT GENERATED ALWAYS AS (COALESCE(tag, CASE kind WHEN 'kiro' THEN 'kiro' WHEN 'codebuddy' THEN 'wb' END)) VIRTUAL,
@@ -209,6 +215,7 @@ function rowAccount(r: Row): AccountRecord {
   if (r.hidden !== null) a.hiddenIdentity = r.hidden as string;
   if (r.display_group !== null) a.displayGroup = r.display_group as string;
   if (r.place === 'host' || r.place === 'vm') a.place = r.place;
+  if (r.moved_to !== null && r.moved_to !== undefined) a.movedTo = String(r.moved_to);
   if (r.kind !== null) {
     a.api = { kind: r.kind as AccountApi['kind'] };
     if (r.api_auth !== null) a.api.authType = r.api_auth as AccountApi['authType'];
@@ -375,6 +382,10 @@ export class AccountDatabase {
           if (!columns.has('place')) {
             check(expectedMigrationId === this.migrationId);
             this.db.exec("ALTER TABLE accounts ADD COLUMN place TEXT CHECK(place IS NULL OR place IN ('host','vm'))");
+          }
+          if (!columns.has('moved_to')) {
+            check(expectedMigrationId === this.migrationId);
+            this.db.exec('ALTER TABLE accounts ADD COLUMN moved_to TEXT');
           }
         });
       }
@@ -612,6 +623,43 @@ export class AccountDatabase {
     check(isAccountFamily(family));
     return this.all('SELECT family,id FROM accounts WHERE removed IS NULL AND family=? AND identity_hash=?', family, hash(identityHash)).map(keyFrom);
   }
+  /** 含软移除墓碑的身份查询，供换位置检查目标处是否留有旧目录。 */
+  byIdentityAll(family: AccountFamily, identityHash: string): AccountRecord[] {
+    check(isAccountFamily(family));
+    const h = hash(identityHash);
+    return this.transaction(false, () =>
+      this.all(SELECT_ACCOUNT + ' WHERE a.family=? AND a.identity_hash=? ORDER BY a.position,a.id', family, h).map(rowAccount),
+    );
+  }
+  /** 沿 moved_to 链解析最终活跃账号；成环或指向缺失/已移除账号时直接报错。 */
+  resolveMovedTo(key: AccountKey): AccountRecord {
+    const start = validKey(key);
+    const result = this.transaction(false, (): { ok: true; record: AccountRecord } | { ok: false; message: string } => {
+      const visited = new Set<string>();
+      let currentId = start.id;
+      while (true) {
+        if (visited.has(currentId)) {
+          return { ok: false, message: `账号迁移链成环: ${start.family}:${start.id}` };
+        }
+        visited.add(currentId);
+        const rec = this.readAccounts({ family: start.family, id: currentId })[0];
+        if (!rec) {
+          return { ok: false, message: `账号迁移目标不存在: ${start.family}:${currentId}` };
+        }
+        if (rec.removedAt === null) {
+          return { ok: true, record: rec };
+        }
+        if (!rec.movedTo) {
+          return { ok: false, message: `账号已移除且无迁移目标: ${start.family}:${currentId}` };
+        }
+        currentId = rec.movedTo;
+      }
+    });
+    if (!result.ok) {
+      throw new Error(result.message);
+    }
+    return result.record;
+  }
 
   /** 批内同步执行，失败整体回滚。旧代次/非更新观测、相同值不产生版本或通知。 */
   write(changes: readonly AccountChange[], expectedRevision?: number): AccountCommit | null {
@@ -687,11 +735,106 @@ export class AccountDatabase {
         check(!this.hasReservedId({ family, id: a.id }));
         const pos = this.one('SELECT max(position) AS last FROM accounts WHERE family=? AND removed IS NULL', family);
         this.insert(family, a, natural(Number(pos?.last ?? 0) + 1));
+        if (change.place !== undefined) {
+          const place = placeValue(change.place);
+          this.run('UPDATE accounts SET place=? WHERE family=? AND id=?', place, family, a.id);
+          affected.touchPlace({ family, id: a.id });
+        }
         if (change.api) {
           check(family === 'claude');
           this.setApi(a.id, apiProjection(change.api));
         }
         affected.touch({ family, id: a.id });
+        return;
+      }
+      case 'restore': {
+        const key = validKey(change.key);
+        check(key.id !== 'default');
+        const old = this.one('SELECT * FROM accounts WHERE family=? AND id=? AND removed IS NOT NULL', key.family, key.id);
+        check(old);
+        const fields = ['removed=NULL', 'moved_to=NULL', 'generation=generation+1'];
+        const values: SQLInputValue[] = [];
+        if (change.place !== undefined) {
+          const place = placeValue(change.place);
+          fields.push('place=?');
+          values.push(place);
+          if (old.place !== place) affected.touchPlace(key);
+        }
+        if (change.label !== undefined) {
+          fields.push('label=?');
+          values.push(text(change.label, 40));
+        }
+        if (change.identityHash !== undefined) {
+          fields.push('identity_hash=?');
+          values.push(change.identityHash === null ? null : hash(change.identityHash));
+        }
+        this.run(`UPDATE accounts SET ${fields.join(',')} WHERE family=? AND id=?`, ...values, key.family, key.id);
+        this.run('DELETE FROM observations WHERE family=? AND id=?', key.family, key.id);
+        affected.touch(key);
+        return;
+      }
+      case 'replaceMoved': {
+        const from = validKey(change.from);
+        const to = validKey(change.to);
+        check(from.family === to.family && from.id !== 'default' && from.id !== to.id);
+        const fromRow = this.one('SELECT * FROM accounts WHERE family=? AND id=? AND removed IS NULL', from.family, from.id);
+        const toRow = this.one('SELECT * FROM accounts WHERE family=? AND id=? AND removed IS NULL', to.family, to.id);
+        check(fromRow && toRow);
+        // 检测成环：to 沿着 moved_to 不能回到 from
+        const seen = new Set<string>([from.id]);
+        let cursor: string | null = toRow.moved_to ? String(toRow.moved_to) : null;
+        while (cursor) {
+          check(!seen.has(cursor));
+          seen.add(cursor);
+          const next = this.one('SELECT moved_to FROM accounts WHERE family=? AND id=?', to.family, cursor);
+          cursor = next?.moved_to ? String(next.moved_to) : null;
+        }
+        // 迁移属性：display_group, max_runs, disabled
+        const targetDisplayGroup = fromRow.display_group ?? toRow.display_group ?? null;
+        const targetMaxRuns = fromRow.max_runs ?? toRow.max_runs ?? null;
+        const targetDisabled = Number(fromRow.disabled) ? 1 : 0;
+        this.run(
+          'UPDATE accounts SET display_group=?, max_runs=?, disabled=?, moved_to=NULL WHERE family=? AND id=?',
+          targetDisplayGroup,
+          targetMaxRuns,
+          targetDisabled,
+          to.family,
+          to.id,
+        );
+        if (fromRow.display_group) affected.group(from.family, String(fromRow.display_group));
+        // 迁移 active
+        const act = this.one('SELECT id FROM active WHERE family=?', from.family);
+        if (act?.id === from.id) {
+          check(!targetDisabled);
+          this.run('UPDATE active SET id=? WHERE family=?', to.id, from.family);
+          affected.active.add(from.family);
+        }
+        // 迁移 delegates
+        const dRows = this.all('SELECT name FROM delegates WHERE family=? AND id=?', from.family, from.id);
+        if (dRows.length > 0) {
+          check(!targetDisabled);
+          this.run('UPDATE delegates SET id=? WHERE family=? AND id=?', to.id, from.family, from.id);
+          for (const d of dRows) affected.delegates.add(d.name as DelegateAccountGroup);
+        }
+        // 迁移 panel (shown)
+        const fromKeyStr = keyOf(from);
+        const toKeyStr = keyOf(to);
+        if (this.one('SELECT 1 FROM panel WHERE key=?', fromKeyStr)) {
+          this.run('DELETE FROM panel WHERE key=?', fromKeyStr);
+          this.run('INSERT OR IGNORE INTO panel VALUES(?)', toKeyStr);
+        }
+        // 软移除 from 并记 moved_to = to.id（目录不动）
+        if (fromRow.effective_tag) affected.tags.add(String(fromRow.effective_tag));
+        this.run(
+          'UPDATE accounts SET removed=?, moved_to=?, disabled=0, max_runs=NULL, display_group=NULL WHERE family=? AND id=?',
+          natural(change.at),
+          to.id,
+          from.family,
+          from.id,
+        );
+        this.invalidate(from);
+        affected.touch(from);
+        affected.touch(to);
         return;
       }
       case 'active':

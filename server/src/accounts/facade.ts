@@ -1,3 +1,5 @@
+import fs from 'node:fs';
+import { randomUUID } from 'node:crypto';
 import type {
   AccountFamily,
   AccountKey,
@@ -9,9 +11,10 @@ import type {
   DelegateAccountGroup,
 } from '@cosyee/shared';
 import { EngineFault, fault } from '../engine/contract.js';
-import type { VmLifecycle } from '../vm/lifecycle.js';
+import type { VmLease, VmLifecycle } from '../vm/lifecycle.js';
+import { isInstallRequiredError } from '../vm/vm.js';
 import { createDefaultAdapters, type DefaultAdaptersDeps } from './adapters/index.js';
-import type { AccountDatabase, AccountRecord, DisplayGroup } from './database.js';
+import type { AccountChange, AccountDatabase, AccountRecord, DisplayGroup } from './database.js';
 import { LoginFlowManager, type DuplicateMatch } from './loginFlow.js';
 import { ROUTE_HOST_ONLY_ENGINES, type AccountPlace, type Route, type RouteResolver } from './route.js';
 import {
@@ -228,7 +231,7 @@ export function createAccountFacade(deps: AccountFacadeDeps): AccountFacade {
       displayGroup: row.displayGroup ?? null,
       maxRuns: row.maxRuns ?? null,
       shown: row.shown,
-      movedTo: null,
+      movedTo: row.movedTo ?? null,
       capabilities: caps,
     };
   }
@@ -470,8 +473,133 @@ export function createAccountFacade(deps: AccountFacadeDeps): AccountFacade {
     return loginManager.start(input, { mode: 'add' });
   }
 
-  function notImplementedYet(name: string): never {
-    throw fault('UNSUPPORTED', `${name} 尚未接入`);
+  async function setRoute(
+    accountId: string,
+    targetRoute: Route,
+    kind?: AccountKind,
+  ): Promise<RouteChangeResult> {
+    const { row, kind: resolvedKind } = findActiveRecord(accountId, kind);
+    const adapter = adapterOfKind(resolvedKind);
+    const caps = adapter.capabilities(hostOnly);
+    if (!caps.places.includes(targetRoute.place)) {
+      throw fault('UNSUPPORTED', caps.vmUnavailableReason ?? `该账号类型不支持在 ${targetRoute.place} 运行`);
+    }
+
+    const currentPlace: AccountPlace = row.place ?? 'host';
+
+    // 1. 同在虚拟机内切换直连 / 节点：只改网络绑定，不重登
+    if (currentPlace === 'vm' && targetRoute.place === 'vm') {
+      if (targetRoute.via === 'unset') {
+        throw fault('CONFLICT', '必须明确选择节点或直连出口');
+      }
+      if (deps.setNetworkBinding) {
+        await deps.setNetworkBinding(accountRefOf(resolvedKind, row.id), targetRoute);
+      }
+      return { status: 'updated', accountId: row.id, route: { ...targetRoute } };
+    }
+
+    // 同在本机无需变更
+    if (currentPlace === 'host' && targetRoute.place === 'host') {
+      return { status: 'updated', accountId: row.id, route: { place: 'host' } };
+    }
+
+    // 2. 跨位置（本机 ↔ 虚拟机）：先走移除同款占用检查
+    const check = checkRemoval(row);
+    if (!check.canRemove) {
+      throw fault('CONFLICT', `账号正在使用，无法换位置：${check.reasons.join('；')}`);
+    }
+
+    // 3. 查目标处是否已有同类型同身份的已软移除账号且目录仍在
+    if (row.identityHash) {
+      const candidates = deps.db
+        .byIdentityAll(row.family, row.identityHash)
+        .filter(
+          c =>
+            c.removedAt !== null &&
+            c.id !== row.id &&
+            c.id !== 'default' &&
+            adapter.ownsRecord(c) &&
+            (c.place ?? 'host') === targetRoute.place &&
+            Boolean(c.dir) &&
+            fs.existsSync(c.dir!),
+        );
+
+      if (candidates.length > 0) {
+        let lease: VmLease | null = null;
+        let skipRestoreForVmInstall = false;
+        if (targetRoute.place === 'vm') {
+          if (!deps.vmLifecycle) {
+            throw fault('ENGINE_UNAVAILABLE', '虚拟机服务未配置，无法换到虚拟机');
+          }
+          try {
+            lease = await deps.vmLifecycle.acquire(
+              { kind: 'login', id: `relocate_inspect_${randomUUID().slice(0, 8)}` },
+              { start: true },
+            );
+          } catch (err) {
+            if (isInstallRequiredError(err)) {
+              // 虚拟机尚未安装：交给登录流程处理 need-vm → installing
+              skipRestoreForVmInstall = true;
+            } else {
+              throw err;
+            }
+          }
+        }
+
+        if (!skipRestoreForVmInstall) {
+          try {
+            for (const candidate of candidates) {
+              const info = await adapter.inspectDir(candidate.dir!, targetRoute.place, candidate.id);
+              const identityMatches = !info.identityHash || info.identityHash === row.identityHash;
+              if (info.loggedIn && identityMatches) {
+                const now = Date.now();
+                const changes: AccountChange[] = [
+                  {
+                    op: 'restore',
+                    key: { family: candidate.family, id: candidate.id },
+                    place: targetRoute.place,
+                    label: row.label,
+                  },
+                  {
+                    op: 'replaceMoved',
+                    from: { family: row.family, id: row.id },
+                    to: { family: candidate.family, id: candidate.id },
+                    at: now,
+                  },
+                ];
+                deps.db.write(changes);
+                if (targetRoute.place === 'vm' && deps.setNetworkBinding) {
+                  await deps.setNetworkBinding(accountRefOf(resolvedKind, candidate.id), targetRoute);
+                }
+                deps.log?.(`[account-facade] relocate-restored kind=${resolvedKind} from=${row.id} to=${candidate.id} place=${targetRoute.place}`);
+                return {
+                  status: 'restored',
+                  accountId: candidate.id,
+                  previousAccountId: row.id,
+                  route: { ...targetRoute },
+                };
+              }
+            }
+          } finally {
+            lease?.release();
+          }
+        }
+      }
+    }
+
+    // 4. 目标处无可用旧目录或旧登录已失效：走登录流程
+    const flow = loginManager.start(
+      {
+        kind: resolvedKind,
+        route: { ...targetRoute },
+        label: row.label,
+      },
+      {
+        mode: 'relocate',
+        targetAccountId: row.id,
+      },
+    );
+    return { status: 'login-started', flow };
   }
 
   return {
@@ -501,7 +629,7 @@ export function createAccountFacade(deps: AccountFacadeDeps): AccountFacade {
     updateLoginRoute: (flowId, route) => loginManager.updateRoute(flowId, route),
     resolveDuplicate: (flowId, choice) => loginManager.resolveDuplicate(flowId, choice),
     cancelLogin: (flowId, reason) => loginManager.cancel(flowId, reason),
-    setRoute: async () => notImplementedYet('setRoute'),
+    setRoute,
     activeStagingDirs: () => loginManager.activeStagingDirs(),
     dispose: () => loginManager.dispose(),
   };
