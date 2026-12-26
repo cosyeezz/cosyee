@@ -57,10 +57,10 @@ export function sanitizeErrorText(message: string, secrets?: Iterable<string>): 
   return out;
 }
 
-/** 登录必须原样使用或展示的字段：编号、枚举、登录地址、设备码、账号邮箱提示。其余文字字段一律脱敏，新增字段默认也脱敏 */
+/** 登录必须原样使用或展示的字段：编号、枚举、登录地址、设备码。其余文字字段一律脱敏，新增字段默认也脱敏 */
 const VERBATIM_FIELDS: ReadonlySet<string> = new Set([
   'flowId', 'kind', 'family', 'route', 'mode', 'status', 'targetAccountId', 'accountId',
-  'url', 'userCode', 'method', 'id', 'existingAccountId', 'existingPlace', 'emailHint',
+  'url', 'userCode', 'method', 'id', 'existingAccountId', 'existingPlace',
 ]);
 
 function cleanFields<T>(value: T, cleanText: (text: string) => string): T {

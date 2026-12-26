@@ -1369,6 +1369,23 @@ describe('慢请求与刷新穿插', () => {
     expect(document.querySelector('input[placeholder="例如 ［已隐藏］"]')).toBeTruthy();
   });
 
+  it('重复账号的邮箱提示带出提交过的授权码也要隐藏，正常邮箱照常显示', async () => {
+    const secret = 'AUTH-SLOW-2';
+    const { base, client, submit, state } = slowSubmitClient();
+    await mountWithClient(client, { initialFlowId: base.initialFlowId });
+    await submitCode();
+    const cur = (await base.getLogin(base.initialFlowId!))!;
+    const view: LoginFlowView = {
+      ...cur, status: 'duplicate', waiting: undefined, error: null, warning: null,
+      duplicate: { existingAccountId: 'acc-x', existingPlace: 'host', message: '已有同一账号', emailHint: `u***@example.test ${secret}` },
+    };
+    state.view = view;
+    await act(async () => { submit.resolve(view); });
+    await flush(6);
+    expect(bodyText()).toContain('u***@example.test ［已隐藏］');
+    expect(document.body.innerHTML).not.toContain(secret);
+  });
+
   it('敏感值的各种编码写法都会隐藏', () => {
     const secret = ' a+b/c d"e(f)中 ';
     const value = secret.trim();
