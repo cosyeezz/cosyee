@@ -22,7 +22,7 @@ export const TURN_TEXT_MAX = 1_000_000;
 export const MAX_JOBS = 50;
 /** conversation_id → 后端会话映射的内存缓存上限（多出的从磁盘重读） */
 export const MAX_ID_CACHE = 500;
-/** jobs.json 里待送达通知的结果正文最多存多少字（全文已单独落盘，通知本身只用开头的错误原因） */
+/** 快照里待送达通知的结果正文最多存多少字（全文已单独落盘，通知本身只用开头的错误原因） */
 export const PERSIST_RESULT_MAX = 4000;
 export const PERSIST_TRUNC_MARK = '\n…（全文见 delegate_result）';
 /** 出错 / 停止时没发出去的追加消息，每条在说明里最多显示多少字 */
