@@ -51,7 +51,7 @@ function makeTempStore(prefix: string) {
   return { tmp, store, cleanup };
 }
 
-describe('虚拟机模式下恢复 Codex / Pi', () => {
+describe('在虚拟机里恢复 Codex / Pi', () => {
   it('虚拟机 Codex 订阅账号在本机未装 CLI 时可自动采集额度与手动测试，API Key 额度保持 null', async () => {
     const { tmp, store, cleanup } = makeTempStore('cosyee-vm-codex-');
     const root = path.join(tmp, 'codex-accounts');

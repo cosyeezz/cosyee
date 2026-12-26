@@ -29,7 +29,7 @@ export function DialogError({ children, role = 'alert' }: { children: ReactNode;
   );
 }
 
-/** 虚拟机模式：账号还没选网络，登录要等选好再开始 */
+/** 虚拟机账号还没选网络，登录要等选好再开始 */
 export function NeedNetworkText({ added }: { added: boolean }) {
   return (
     <p className="cz-adlg__text" role="status">

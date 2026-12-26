@@ -41,7 +41,6 @@ import { PiAccounts } from './accounts/pi.js';
 import { Accounts, DEFAULT_ID, type VmLogin } from './accounts/index.js';
 import { AGY_TEST_PROMPT, pickAgyTestModel } from './accounts/agy-reset-probe.js';
 import { pickCodeBuddyTestModel, pickCodexTestModel, pickDshTestModel, pickPiTestModel, TEST_PROMPT, TEST_TIMEOUT_MS } from './accounts/reset-probe.js';
-
 import { loginProfileId, type LoginProfileType } from './egress/loginProfile.js';
 import { isIsolatedDir } from './accounts/isolated.js';
 import { filterRunnableAccounts } from './accounts/subagent-accounts.js';
@@ -970,7 +969,6 @@ async function assembleServer(
   };
   // 选中翻译引擎：按「全局设置 → 翻译」选的路线保持一个待命进程；固定空目录做 cwd，不带项目上下文
   const translateCwd = () => path.join(dataHome(), 'translate');
-  // 自动挑选时跳过现在不能运行的账号；一个都不能运行时保留原样，由引擎说明原因
   const runnable = (type: string, ids: string[]) => {
     const usable = ids.filter(id => canRun(type, id));
     return usable;
@@ -1759,7 +1757,6 @@ async function assembleServer(
           disk: modelsDisk,
         }), a.id, a.dir).get(refresh);
       }
-      // 虚拟机模式下本机账号不能用，也不能为它启动本机 Claude
       if (accounts?.isKiro(a.id) ? kiroBlocked(a.id) : hostGate('claude', a.id)) return null;
       // Kiro 账号：刷新时先从内置服务重新拉模型并写回映射（会触发账号重置），再取模型表；拉取失败保留旧映射
       if (refresh && accounts?.isKiro(a.id)) await kiro?.refreshModels(a.id).catch(() => false);
@@ -2530,7 +2527,7 @@ async function assembleServer(
     onLoggedOut: (item) => broadcastGlobal({ t: 'browser.login', item }),
     onChanged: () => broadcastGlobal({ t: 'browser.login.changed' }),
   });
-  // 本机模式下清除或选了节点后，马上重排这个身份的自动保活
+  // 身份出口变化后立即重排自动保活。
   topology?.browserEgress.onChange(() => keepLogin.onStoreChanged());
   let legacyMigrated = false;
   const migrateLegacyKeepLogin = async () => {

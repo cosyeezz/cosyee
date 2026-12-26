@@ -955,7 +955,7 @@ describe('账号与内置服务的映射（添加、回滚、重新登录、移�
     const marker = 'synthetic-untrusted-diagnostic';
     const h = makeHarness({ spawnOverride: () => { throw new Error(marker); } });
     try {
-      await expect(h.kiro.startService()).rejects.toMatchObject({ status: 409 });
+      await expect(h.kiro.startService()).rejects.toMatchObject({ status: 502, message: 'kiro.rs 服务运行失败' });
       await expect(h.kiro.proxy.start()).rejects.toMatchObject({ status: 502, message: 'kiro.rs 服务运行失败' });
       const job = h.kiro.startLogin({ method: 'apiKey', apiKey: 'ksk_fake_spawn_001' });
       await h.kiro.login.waitForLogin();

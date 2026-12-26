@@ -29,7 +29,7 @@ function seed(routes: Routes, revision: number): AccountSnapshot {
     place?: AccountRow['place']; loggedIn: boolean | null; isDefault?: boolean; running?: number; loginExpiresAt?: number | null;
   }) {
     const status: AccountRow['login']['status'] = a.loggedIn === null ? 'unknown' : a.loggedIn ? 'loggedIn' : 'loggedOut';
-    return { id: a.id, place: a.place, label: a.label, plan: a.plan, active: a.active, isDefault: !!a.isDefault, running: a.running ?? 0,
+    return { id: a.id, place: a.place === undefined ? 'host' as const : a.place, label: a.label, plan: a.plan, active: a.active, isDefault: !!a.isDefault, running: a.running ?? 0,
       unifiedQuota: { family: 'claude' as const, windows: [], sampledAt: null, unavailableReason: 'no_data' as const },
       disabled: !!a.disabled, delegateDefault: !!a.delegateDefault, showInQuota: a.showInQuota !== false, maxRuns: a.maxRuns ?? 12,
       displayGroupId: null, login: { status, lastLoginAt: null, checkedAt: null, expiresAt: a.loginExpiresAt ?? null } };
@@ -39,7 +39,7 @@ function seed(routes: Routes, revision: number): AccountSnapshot {
     const { api, kiro, name, subscribedAt, apiTag, resetProbe, modelMap, codebuddy } = a;
     const usage = routes[`GET /api/${kiro ? 'kiro/balance' : 'usage'}?account=${a.id}`]?.(undefined);
     const info = usage?.body as UsageInfo | undefined;
-    rows.push({ family: 'claude', ...common(a), name, subscribedAt, apiTag, resetProbe, modelMap, codebuddy,
+    rows.push({ family: 'claude', ...common(a), ...(kiro?.vm && { place: 'vm' as const }), name, subscribedAt, apiTag, resetProbe, modelMap, codebuddy,
       api: api && { origin: api.baseUrl ? new URL(api.baseUrl).origin : null, authType: api.authType, followsGroup: api.followsGroup, models: api.models },
       kiro: kiro && { method: kiro.method, proxy: kiro.proxy, credential: kiro.credential, models: kiro.models, modelsCustom: kiro.modelsCustom,
         kirocli: kiro.kirocli, vm: kiro.vm, kirocliDelegateDefault: kiro.kirocliDelegateDefault },

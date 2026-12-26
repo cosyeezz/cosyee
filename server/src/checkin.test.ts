@@ -606,7 +606,7 @@ describe('CheckinService 自动调度与重启安全', () => {
     expect(svc.nextRun()).toBeNull(); // 今日全部完成
   });
 
-  it('虚拟机模式下没选直连的账号：不查状态和余额、不能手动签到、不进自动队列；选了以后照常', async () => {
+  it('没选直连的账号：不查状态和余额、不能手动签到、不进自动队列；选了以后照常', async () => {
     vi.useFakeTimers();
     scheduler.startForTest();
     vi.setSystemTime(bjMs(2026, 12, 1, 7, 30));

@@ -179,7 +179,7 @@ function createInitialView(mode: string): TopologyView {
     view.importable = { nodes: 3, subscriptions: 1 };
   }
 
-  // 本机模式下的虚拟机状态
+  // 只读配置下的虚拟机状态
   const nativeVmCases: Record<string, EngineVmStatus> = {
     missing: { kind: 'wsl2', state: 'missing' },
     nowsl: { kind: 'wsl2', state: 'missing', needs: 'wsl', reason: '需要先安装 Windows 的 WSL 组件' },
@@ -197,7 +197,7 @@ function createInitialView(mode: string): TopologyView {
     view.members = view.members.map((m) => ({ ...m, namespaceId: null, locked: m.locked ?? '未启用虚拟机执行环境' }));
   }
 
-  // 虚拟机模式下的状态（无 readOnly）
+  // 可写配置下的虚拟机状态
   const statusCases: Record<string, EngineVmStatus> = {
     'vm-running': { kind: 'wsl2', state: 'running', version: '1.0.0', diskBytes: 2.1e9, memoryBytes: 6.4e8 },
     'vm-stopped': { kind: 'wsl2', state: 'stopped', version: '1.0.0', diskBytes: 2.1e9 },

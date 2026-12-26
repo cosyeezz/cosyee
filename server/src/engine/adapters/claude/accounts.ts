@@ -95,7 +95,7 @@ export class AccountSites {
 
   async defaultAccount(delegate = false) {
     const preferred = delegate ? this.o.accounts.subagentClaudeId() : this.o.accounts.activeId();
-    // 虚拟机模式下无可用独立账号时 activeId/subagentClaudeId 返回空串，不得再落回 default 或本机账号。
+    // 没有可用账号时返回空串，不能回落到 default。
     if (!preferred) return null;
     const isolated = (id: string) => this.isIsolated(this.o.accounts.dirFor(id) ?? null);
     // 选中独立账号但它还没登录时，只能换另一个独立账号，不能改用本机账号。

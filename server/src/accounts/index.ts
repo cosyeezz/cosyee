@@ -165,9 +165,6 @@ export interface AccountsDeps {
   now?: () => number;
   /** 测试替换：连通性测试超时 */
   testTimeoutMs?: number;
-  /** 虚拟机隔离模式：新建订阅/API 账号放到独立根，不建共享链接也不同步本机 MCP */
-
-  /** 隔离模式的登录入口。隔离模式从不在本机启动登录 */
   vmLogin?: VmLogin;
   /** 虚拟机独立账号的连通性测试入口（在虚拟机内执行一次最小对话，绝不回落本机） */
   vmTestAccount?: (opts: { id: string; model: string | null; prompt: string; timeoutMs: number }) => Promise<AccountTestResult>;
@@ -529,8 +526,6 @@ function killTree(proc: ChildProcess): void {
   } catch { /* 已退出 */ }
 }
 
-
-
 function defaultSpawnLogin(env: NodeJS.ProcessEnv): ChildProcess {
   const spec = spawnSpec(resolveClaude(), ['auth', 'login', '--claudeai']);
   assertProxyReady();
@@ -592,16 +587,16 @@ export class Accounts {
     });
   }
 
-  /** 不允许由本机启动 Claude 或发请求：虚拟机模式下的所有账号，以及任何模式下的独立账号。 */
   private isolated(dir: string | null | undefined): boolean {
     return isIsolatedDir(dir, 'claude');
   }
 
+  /** 独立目录的凭据不能用于本机进程或请求。 */
   private noHost(dir: string | null | undefined): boolean {
     return this.isolated(dir) || isIsolatedDir(dir, 'kirocli');
   }
 
-  /** Kiro 账号在当前模式下是否已登录：本机与虚拟机的登录互不通用 */
+  /** Kiro 本机与虚拟机的登录互不通用 */
   private kiroLoggedIn(dir: string | null | undefined, kiro: NonNullable<ApiConfig['kiro']>): boolean {
     if (!isVmKiro(kiro)) return !isIsolatedDir(dir, 'kirocli');
     return !!dir && isIsolatedDir(dir, 'kirocli') && vmKiroLoggedIn(dir, kiro);
@@ -1582,7 +1577,7 @@ export class Accounts {
     return { id, dir };
   }
 
-  /** 虚拟机模式：只登记独立目录，不启动进程、不发请求；选好网络后再登录 */
+  /** 虚拟机 Kiro 账号只登记独立目录，不启动进程、不发请求；选好网络后再登录 */
   createPendingKiro(method: KiroVmMeta['method'], label?: unknown): string {
     if (this.disposed) throw new HttpError(409, '服务已关闭');
 
@@ -1772,7 +1767,7 @@ export class Accounts {
   /** 映射表下拉用：来源信息 + 可选模型 id */
   async modelMapOptions(id: string): Promise<ModelMapOptions> {
     const { dir, source } = this.modelMapTarget(id);
-    if (this.noHost(dir)) throw new HttpError(400, '虚拟机模式下请手动填写模型');
+    if (this.noHost(dir)) throw new HttpError(400, '这个账号在虚拟机里运行，请手动填写模型');
     return { source: { label: source.label, autoUpdates: source.autoUpdates }, models: await source.list(id) };
   }
 
@@ -1873,7 +1868,7 @@ export class Accounts {
   async modelList(opts: ApiTargetInput & { id?: unknown; place?: unknown }): Promise<ApiModelListing> {
     const account = opts.id == null ? undefined : this.editableApi(opts.id);
     if (opts.place === 'vm' || this.noHost(account?.dir)) {
-      throw new HttpError(400, '虚拟机模式下请手动填写模型');
+      throw new HttpError(400, '这个账号在虚拟机里运行，请手动填写模型');
     }
     const blocked = account && this.deps.hostBlocked?.(account.id);
     if (blocked) throw new HttpError(409, blocked);
@@ -2119,7 +2114,7 @@ export class Accounts {
     });
   }
 
-  /** 虚拟机隔离模式：仅创建独立账号目录并登记为未登录，不启动进程、不发请求。 */
+  /** 虚拟机账号先登记独立目录，选好网络再登录。 */
   createPending(opts: { label?: unknown } = {}): string {
     if (this.disposed) throw new HttpError(409, '服务已关闭');
 

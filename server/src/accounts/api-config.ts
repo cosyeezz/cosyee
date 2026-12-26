@@ -31,7 +31,7 @@ export interface KiroLegacyMeta {
   legacyPort: number;
 }
 
-/** 虚拟机模式：账号由虚拟机里的官方 Kiro CLI 自己登录，令牌只在账号目录里，不经 kiro.rs */
+/** 虚拟机账号由官方 Kiro CLI 登录，令牌只在账号目录里，不经 kiro.rs */
 export interface KiroVmMeta extends KiroEnterpriseLogin {
   method: KiroLoginMethod;
   cli: true;

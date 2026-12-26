@@ -34,7 +34,7 @@ paths:
 
 ### 展示和委派
 
-账号行携带 `place`。本机和虚拟机账号共用列表；未选位置的行保留展示，不进入默认池和委派候选。新建时指定位置，重登按库中位置选登录器，不能通过重登改位置。Claude、Agy、Kiro 服务的 `isolated(dir)` 只检查各自的隔离目录，不代替账号 `place`；重登时两者不一致必须拒绝。
+每类账号行都必须返回 `place`（`host`、`vm` 或未选的 `null`），不能省略。本机和虚拟机账号共用列表；未选位置的行保留展示，不进入默认池和委派候选。新建时指定位置，重登按库中位置选登录器，不能通过重登改位置。Claude、Agy、Kiro 服务的 `isolated(dir)` 只检查各自的隔离目录，不代替账号 `place`；重登时两者不一致必须拒绝。
 
 - `POST /api/accounts/display-group` 只改同族展示分组，不影响 [API 类型映射](model-map.md)或路由。委派按 `claude / api / kiro / kirocli / agy / codex / codebuddy / dsh / pi` 九组独立选默认。
 - 旧 `POST /api/accounts/subagent` 传 `id`，按可用目标的登记类型只写一组。订阅写 `claude`，普通 API 和 CodeBuddy 主代理写 `api`，Kiro 写 `kiro`，不改独立的 `kirocli`。未选增量时成功返回 200 和旧 `AccountList`，这三组的生效默认行标 `delegateDefault`，Kiro CLI 另看 `kiro.kirocliDelegateDefault`。`subagent.claude` 只表示订阅组的兼容默认值，不是本次设置的回显。无可用订阅时可能回落到其它可用账号。`accountDelta=1` 不改变选组规则。旧入口不接受 `group`，显式选组走 `POST /api/delegate-default-account`，目标类型不符仍拒绝。

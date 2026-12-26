@@ -3353,7 +3353,7 @@ export function createHandler(deps: HttpDeps) {
         }
         await vm.setPolicy({ idleMinutes, resident });
       } else if (method !== 'GET') throw new HttpError(405, '请求方法不支持');
-      return sendJson(res, 200, { ...vm.policy(), activeUses: vm.activeUses() });
+      return sendJson(res, 200, { ...vm.policy(), activeUses: vm.activeUses() } satisfies import('@cosyee/shared').VmPolicyView);
     }
     if (p === '/api/features') {
       if ((req as AuthedRequest).authKind !== 'session' || req.headers['x-cosyee-agent-token'] !== undefined) {

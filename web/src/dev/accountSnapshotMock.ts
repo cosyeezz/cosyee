@@ -29,7 +29,7 @@ const matches = (a: AccountKey, b: AccountKey) => a.family === b.family && a.id 
 
 function common(id: string, label: string, at: number) {
   return {
-    id, label, plan: null, active: false, isDefault: id === 'default', disabled: false, delegateDefault: false,
+    id, label, place: 'host' as const, plan: null, active: false, isDefault: id === 'default', disabled: false, delegateDefault: false,
     unifiedQuota: { family: 'claude' as const, windows: [], sampledAt: null, unavailableReason: 'no_data' as const },
     running: 0, showInQuota: true, maxRuns: DEFAULT_DELEGATE_MAX_RUNS, displayGroupId: null,
     login: { status: 'loggedIn' as const, checkedAt: at, lastLoginAt: at - 3 * D, expiresAt: null },
@@ -150,9 +150,8 @@ function initialSnapshot(params: URLSearchParams, now: number): AccountSnapshot 
       quota: sample([{ model: 'hy4-flash', percent: 26, resetAt: now + D, at: now }], now),
       credits: sample({ credits: 360, total: 500, used: 140, at: now, groups: [{ kind: 'base', name: '套餐', total: 500, used: 140, remain: 360, resetsAt: now + D }] }, now) },
   ];
-  // vm=1：虚拟机模式，Kiro 账号在虚拟机里登录和使用
   if (params.get('vm') === '1') {
-    const vm = (id: string, label: string, loggedIn: boolean): AccountRow => ({ ...base(id, label), family: 'claude', name: label, quota: unavailable,
+    const vm = (id: string, label: string, loggedIn: boolean): AccountRow => ({ ...base(id, label), place: 'vm', family: 'claude', name: label, quota: unavailable,
       ...(!loggedIn && { login: loggedOut }),
       kiro: { method: 'builderId', proxy: 'stopped', credential: 'unknown', vm: true, kirocli: loggedIn, ...(!loggedIn && { kirocliReason: '还没有登录' }) } });
     rows.push(vm('kv1', 'Kiro 虚拟机', true), vm('kv2', '名字特别长的 Kiro 虚拟机账号用来看截断', false));
@@ -406,7 +405,7 @@ export function createAccountSnapshotMock(params: URLSearchParams, now = Date.no
         const flow = { label: body.label ?? '', method, login };
         flows.set(kind, flow);
         if (row.family === 'claude' && row.kiro) row.kiro = { method: row.kiro.method, proxy: 'stopped', credential: 'unknown', vm: true, kirocli: false, kirocliReason: '还没有登录' };
-        return loginChange(kind, flow, { ...row, login: { status: 'loggedOut', checkedAt: clock(), lastLoginAt: null, expiresAt: null } });
+        return loginChange(kind, flow, { ...row, place: 'vm', login: { status: 'loggedOut', checkedAt: clock(), lastLoginAt: null, expiresAt: null } });
       }
       if (!resume && params.get('network') !== 'ready') throw new Error('请先到「虚拟机与网络」给这个账号选择网络，再重新登录');
       login.url = `${origin}/api/accounts/login/mock/open?profile=login-${kind}-${accountId ?? 'new'}`;

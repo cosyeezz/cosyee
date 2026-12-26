@@ -154,6 +154,7 @@ export function NetworkSection({ onOpen }: NetworkSectionProps) {
 
   const readOnlyNote = (): string => {
     if (!view) return '';
+    if (view.blocked) return `网络配置只读：${view.blocked}。处理后请重启 Cosyee。`;
     if (vmUnavailable(view)) return view.vm.reason || '当前平台不支持 Linux 虚拟机。';
     if (view.vm.state === 'missing' && view.vm.needs === 'restart') {
       return 'WSL 组件已安装，重启电脑后即可继续。';
@@ -164,7 +165,7 @@ export function NetworkSection({ onOpen }: NetworkSectionProps) {
     if (view.vm.state === 'stopped' && !view.vm.version) {
       return view.vm.reason || '上次虚拟机安装未完成，可打开继续安装。';
     }
-    return '网络配置当前只读。';
+    return '虚拟机执行环境不可用，网络配置只读。请检查虚拟机状态后重启 Cosyee。';
   };
 
   return (

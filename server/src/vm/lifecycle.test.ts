@@ -4,7 +4,8 @@ import path from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import { EngineFault, fault, type VmHost, type VmStatus } from '../engine/contract.js';
 import { TopologyStore } from '../egress/store.js';
-import { createVmLifecycle, type VmClock, type VmPolicy } from './lifecycle.js';
+import type { VmPolicy } from '@cosyee/shared';
+import { createVmLifecycle, type VmClock } from './lifecycle.js';
 
 interface Deferred<T = void> {
   promise: Promise<T>;

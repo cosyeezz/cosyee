@@ -366,7 +366,7 @@ describe('CodeBuddyAccounts', () => {
     expect(() => acc.startLogin({ method: 'importLocal' })).toThrow(/没有安装/);
   });
 
-  it('虚拟机模式下没选直连：能登录，但不起进程、不测试、网关不用；选了以后照常', async () => {
+  it('账号没选直连：能登录，但不起进程、不测试、网关不用；选了以后照常', async () => {
     let ready = false;
     const runTest = vi.fn(async () => ({ ok: true, model: 'm', ms: 1 }));
     const { acc, local, envs } = await setup({ hostBlocked: () => ready ? undefined : '请先到「虚拟机与网络」给这个账号选择直连', runTest });

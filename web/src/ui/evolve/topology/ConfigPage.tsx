@@ -265,10 +265,10 @@ export function ConfigPage(props: ConfigPageProps) {
   return (
     <div className="ntc-body" ref={bodyRef}>
       {error && <div className="ntc-note is-bad" role="alert"><p>{error}</p><Button onClick={onReload}>重试</Button></div>}
-      {view.blocked && <div className="ntc-note is-bad" role="status"><p>这次不能运行：{plainText(view.blocked)}。处理好并重启后才能联网、改网络设置。</p></div>}
+      {view.blocked && <div className="ntc-note is-bad" role="status"><p>网络配置只读：{plainText(view.blocked)}。处理后请重启 Cosyee，恢复虚拟机账号联网。</p></div>}
       {view.readOnly && !view.blocked && (
         <div className="ntc-note">
-          <p>网络配置当前只读，暂时不能给账号选网络。</p>
+          <p>虚拟机执行环境不可用，网络配置只读。请检查虚拟机状态后重启 Cosyee。</p>
           {needsVm && <Button onClick={e => onOpenVm(e.currentTarget)}>安装虚拟机</Button>}
         </div>
       )}

@@ -37,7 +37,7 @@ const pending = (l: AccountLogin | null) => !!l && (l.status === 'starting' || l
 export function AgyAccountDialog({ place, relogin, resume, onClose, onDone, onSwitch, targetSeg, enter }: AgyAccountDialogProps) {
   // 接续某个账号的重新登录时，即使未显式传 relogin 也保留其 accountId，确保标题与失败重试都指向原账号
   const [reloginId, setReloginId] = useState(relogin?.id ?? (resume && pending(resume) && resume.accountId ? resume.accountId : null));
-  /** 虚拟机模式先登记账号、选好网络再登录：刚登记的账号重试时不能再建一个 */
+  /** 虚拟机账号先登记再选网络，重试登录时不能重复创建 */
   const [added, setAdded] = useState(false);
   const guest = place === 'vm';
 

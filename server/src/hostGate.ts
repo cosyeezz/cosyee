@@ -30,7 +30,7 @@ export function createCanRun(bindings: EgressBindings | undefined): (type: strin
 }
 
 /**
- * 本机模式下浏览器身份能不能打开；绑定关系与虚拟机浏览器用同一份，登录用的身份跟随它的账号。
+ * 本机与虚拟机浏览器共用绑定关系，登录身份跟随账号。
  * 网络配置读不出（problem）时不知道它绑没绑节点，一律拒绝。
  */
 export function createBrowserGate(egress: { namespaceOf(profileId: string): string | null } | undefined, problem?: string): (profileId: string) => string | undefined {

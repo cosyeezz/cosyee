@@ -44,7 +44,7 @@ afterEach(() => {
   vi.restoreAllMocks();
 });
 
-describe('虚拟机模式下添加账号', () => {
+describe('添加虚拟机账号', () => {
   const cases = [
     {
       name: 'Agy', type: 'agy',

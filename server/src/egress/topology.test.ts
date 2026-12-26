@@ -981,7 +981,7 @@ describe('TopologyService', () => {
       expect((await service.view()).vm.state).toBe('stopped');
     });
 
-    it('本机模式不自动打开，且只允许 install 动作', async () => {
+    it('只读配置不自动打开虚拟机，且只允许 install 动作', async () => {
       const home = await tempHome();
       const fake = makeVm(off);
       const service = await TopologyService.open({
@@ -996,7 +996,7 @@ describe('TopologyService', () => {
     });
   });
 
-  describe('本机模式管理虚拟机和节点', () => {
+  describe('只读配置下管理虚拟机和节点', () => {
     async function open(vm: ReturnType<typeof makeVm>) {
       const home = await tempHome();
       const gateways = makeGatewayDriver();
@@ -1091,7 +1091,7 @@ describe('TopologyService', () => {
     });
   });
 
-  it('账号与浏览器已删除的残留绑定在 readOnly 和虚拟机模式下均可见且可解除，禁止绑定到 Namespace', async () => {
+  it('账号与浏览器已删除的残留绑定在只读和可写配置下均可见且可解除，禁止绑定到 Namespace', async () => {
     for (const readOnly of [true, false]) {
       const home = await tempHome();
       const store = new TopologyStore(home);
@@ -1126,7 +1126,7 @@ describe('TopologyService', () => {
         expect.objectContaining({ member: { kind: 'browser', profileId: 'gone-b' }, missing: true, unbindOnly: true }),
       ]));
 
-      // 不能把残留绑定改绑到其他 Namespace（readOnly 403，虚拟机模式 400）
+      // 不能把残留绑定改绑到其他 Namespace（只读 403，可写 400）
       const bindGone = await service.handle('POST', TOPOLOGY_ROUTES.preview, {
         version: 1,
         changes: [{ op: 'bind', member: { kind: 'account', type: 'codex', accountId: 'gone-a' }, namespaceId: 'ns2' }],
@@ -1141,7 +1141,7 @@ describe('TopologyService', () => {
       const pre = await service.handle('POST', TOPOLOGY_ROUTES.preview, { version: 1, changes: unbind });
       expect(pre.status).toBe(200);
       const impact = pre.body as TopologyImpact;
-      // 虚拟机模式下没有绑定的成员会被阻断，不会走本机网络
+      // 虚拟机账号解除绑定后会被阻断，不会走本机网络
       expect(impact.warnings).toEqual(readOnly
         ? ['解除后该账号走本机网络', '解除后该浏览器走本机网络']
         : ['解除后虚拟机账号将无法联网', '解除后该浏览器走本机网络']);

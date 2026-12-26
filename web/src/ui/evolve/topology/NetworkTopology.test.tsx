@@ -28,7 +28,7 @@ const socketMock = vi.hoisted(() => {
     reset() { listeners.clear(); reconnects.clear(); },
   };
 });
-vi.mock('../../../core/api', () => ({ socket: socketMock }));
+vi.mock('../../../core/api', async importOriginal => ({ ...await importOriginal<typeof import('../../../core/api')>(), socket: socketMock }));
 
 type Reply = { status: number; body: unknown };
 type Handler = (url: string, body: any) => Reply | Promise<Reply>;
@@ -156,7 +156,7 @@ async function mount(
     const body = typeof init?.body === 'string' ? JSON.parse(init.body) : undefined;
     calls.push({ url, method: init?.method ?? 'GET', body });
     const r = await (handler ? handler(url, body, state) : defaultHandler(url, body));
-    return { ok: r.status >= 200 && r.status < 300, status: r.status, text: async () => JSON.stringify(r.body) };
+    return { ok: r.status >= 200 && r.status < 300, status: r.status, json: async () => r.body, text: async () => JSON.stringify(r.body) };
   });
   vi.stubGlobal('fetch', fetchFn);
   host = document.createElement('div');
@@ -841,7 +841,7 @@ describe('拖动换分组', () => {
     expect(pre).toHaveLength(0);
   });
 
-  it('本机模式下不能拖', async () => {
+  it('网络配置只读时不能拖', async () => {
     await mount(true, makeView({ readOnly: true }));
     await drag(card('account:codex:a1'), 'ns-2');
     expect(ghost()).toBe('');
@@ -882,7 +882,63 @@ describe('拖动换分组', () => {
   });
 });
 
-describe('虚拟机弹窗与本机模式', () => {
+describe('虚拟机策略', () => {
+  const policy = { idleMinutes: 10, resident: false, activeUses: 2 };
+  async function openPolicy(handle: (body: unknown) => Reply) {
+    const { calls } = await mount(true, makeView(), (url, body, state) => {
+      if (url === '/api/vm-policy') return handle(body);
+      return reply(200, state.view);
+    });
+    click(q('.ntc-vm'));
+    await flush();
+    return calls;
+  }
+  const minutes = () => q<HTMLInputElement>('#dialog input[type="number"]');
+  const save = () => buttonExact('保存', q('#dialog'));
+
+  it('读取失败后重试', async () => {
+    let tries = 0;
+    await openPolicy(() => ++tries === 1 ? reply(503, {}) : reply(200, policy));
+    expect(q('#dialog [role="alert"]').textContent).toContain('无法读取');
+    click(buttonExact('重试读取'));
+    await flush();
+    expect(minutes().value).toBe('10');
+  });
+
+  it('只提交修改后的策略，保存后恢复禁用', async () => {
+    const calls = await openPolicy(body => reply(200, body ? { idleMinutes: 20, resident: true, activeUses: 3 } : policy));
+    expect(save().disabled).toBe(true);
+    setInput(minutes(), '20');
+    click(q('#dialog [role="switch"]'));
+    click(save());
+    await flush();
+    expect(calls.at(-1)).toEqual({ url: '/api/vm-policy', method: 'PUT', body: { idleMinutes: 20, resident: true } });
+    expect(q('#dialog').textContent).toContain('占用数：3');
+    expect(save().disabled).toBe(true);
+  });
+
+  it('保存失败显示服务端原因，保留修改', async () => {
+    await openPolicy(body => body ? reply(409, { error: '策略正在写入' }) : reply(200, policy));
+    setInput(minutes(), '30');
+    click(save());
+    await flush();
+    expect(q('#dialog [role="alert"]').textContent).toBe('策略正在写入');
+    expect(minutes().value).toBe('30');
+    expect(save().disabled).toBe(false);
+  });
+
+  it('越界、非整数和空值都不能提交', async () => {
+    const calls = await openPolicy(() => reply(200, policy));
+    for (const value of ['0', '1441', '1.5', '']) {
+      setInput(minutes(), value);
+      expect(save().disabled).toBe(true);
+      expect(q('#dialog [role="alert"]').textContent).toContain('1 至 1440');
+    }
+    expect(calls.some(c => c.method === 'PUT')).toBe(false);
+  });
+});
+
+describe('虚拟机弹窗与只读配置', () => {
   it('顶栏显示状态与进度，弹窗里能关闭和启动', async () => {
     const actions: any[] = [];
     const base = makeView({ vm: { kind: 'wsl2', state: 'running' } });
@@ -935,7 +991,7 @@ describe('虚拟机弹窗与本机模式', () => {
     [{ state: 'fault', reason: '磁盘空间不足' }, '重试', '磁盘空间不足'],
     [{ state: 'stopped', version: '1' }, null, '已经装好'],
     [{ state: 'running', version: '1' }, null, '运行中'],
-  ] as const)('本机模式虚拟机 %o：操作为 %s', async (vm, label, text) => {
+  ] as const)('只读配置下虚拟机 %o：操作为 %s', async (vm, label, text) => {
     const actions: any[] = [];
     await mount(true, makeView({ readOnly: true, hostName: 'my-pc', vm: { kind: 'wsl2', ...vm } }), (url, body, state) => {
       if (url !== TOPOLOGY_ROUTES.vm) return reply(200, state.view);
@@ -960,7 +1016,7 @@ describe('虚拟机弹窗与本机模式', () => {
     expect(dialogButtons()).toEqual([]);
   });
 
-  it('本机模式只留解除绑定，必须经确认框；账号不逐个重复锁定原因', async () => {
+  it('只读配置只留解除绑定，必须经确认框；账号不逐个重复锁定原因', async () => {
     const locked = '未启用虚拟机执行环境';
     const view = makeView({
       readOnly: true,
@@ -1208,13 +1264,13 @@ describe('配置页', () => {
     expect(applied).toHaveLength(1);
   });
 
-  it('本机模式不能选网络并说明原因，残留设置可以清掉，未装虚拟机时给安装入口', async () => {
+  it('只读配置不能选网络并说明原因，残留设置可以清掉，未装虚拟机时给安装入口', async () => {
     const view = makeView({ readOnly: true, hostName: 'my-pc', vm: { kind: 'wsl2', state: 'missing' } });
-    view.members = view.members.map(m => (m.label === '工作号' ? { ...m, locked: '本机模式', unbindOnly: true } : { ...m, namespaceId: null }));
+    view.members = view.members.map(m => (m.label === '工作号' ? { ...m, locked: '网络配置只读', unbindOnly: true } : { ...m, namespaceId: null }));
     const { pre, applied, handler } = recorder(() => ({ warnings: ['解除后该账号走本机网络'] }));
     await mountConfig(true, view, handler);
     const text = q('.ntc-body').textContent!;
-    expect(text).toContain('网络配置当前只读，暂时不能给账号选网络。');
+    expect(text).toContain('虚拟机执行环境不可用，网络配置只读。请检查虚拟机状态后重启 Cosyee。');
     expect(qa<HTMLButtonElement>('.ntc-select').every(b => b.disabled)).toBe(true);
     expect(row('account:codex:a1').textContent).toContain('网络设置未生效');
     expect(row('account:claude:a2').textContent).toContain('走本机网络');
@@ -1236,14 +1292,14 @@ describe('配置页', () => {
     expect(buttonExact('安装', q('#dialog'))).toBeTruthy();
   });
 
-  it('虚拟机模式没启动成功时写真实原因，不说成本机模式，也不给必然失败的操作', async () => {
+  it('虚拟机不可用时写真实原因，不说成走本机网络，也不给必然失败的操作', async () => {
     const problem = '虚拟机打不开：仅允许专用引擎发行版';
     const view = makeView({ readOnly: true, blocked: problem, vm: { kind: 'none', state: 'unsupported', reason: problem } });
     view.nodes = [];
     view.members = view.members.map(m => ({ ...m, locked: problem }));
     await mountConfig(true, view);
     const text = q('.ntc-body').textContent!;
-    expect(text).toContain(`这次不能运行：${problem}`);
+    expect(text).toContain(`网络配置只读：${problem}。处理后请重启 Cosyee`);
     expect(text).not.toMatch(/本机模式|走本机网络|先添加一个节点/);
     expect(row('account:codex:a1').textContent).toContain('不能联网');
     expect(row('account:claude:a2').textContent).toContain('不能联网');
@@ -1264,7 +1320,7 @@ describe('配置页', () => {
     expect(accounts.at(-1)!.querySelector('.ntc-select')).toBeNull();
   });
 
-  it('虚拟机模式下没选网络的账号写明不能联网；整页不出现内部说法', async () => {
+  it('没选网络的虚拟机账号写明不能联网；整页不出现内部说法', async () => {
     const view = makeView();
     view.members = view.members.map(m => (m.label === '新号' ? { ...m, namespaceId: null } : m));
     view.namespaces[0] = { ...view.namespaces[0], state: 'blocked', reason: 'Namespace 接线失败' };

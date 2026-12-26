@@ -3,12 +3,12 @@
 - 额度压缩 → quota.md
 - 交接/纪要复制与回退/安全点/到点 → handoff.md
 - MCP → mcp-sync.md
-- 授权 → account-menu.md
+- 授权、kiro.rs 手动安装和启停 → account-menu.md
 - 看板/并发 → quota-panel.md
 - 停用 → disable.md
 - 模型 → model-map.md
 - API → api-accounts.md
 - 积分、用量账本切换 → ledger.md
 - 重置 → agy-reset-probe.md
-- SQLite/快照/运行位置 → account-snapshot.md
+- SQLite/快照/运行位置/AccountRow.place → account-snapshot.md
 - 账号门面/管理器装配/登录流程/七类重登身份与查重/Kiro 换位置登录参数/API 延迟提交/授权码/暂存清理/换位置/moved_to → facade-login.md

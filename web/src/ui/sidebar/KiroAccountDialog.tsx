@@ -45,7 +45,7 @@ function validLogin(l: AccountLogin, target: string | null, id?: string): boolea
     || (l.status !== 'failed' && l.error !== null)
     || (l.accountId !== null && (typeof l.accountId !== 'string' || !l.accountId.trim() || l.accountId !== l.accountId.trim()))) return false;
   if (l.status === 'done') return !!l.accountId && (!target || l.accountId === target);
-  // 虚拟机模式添加账号时只登记，返回失败和新账号编号
+  // 添加虚拟机账号时只登记，返回失败和新账号编号
   if (l.accountId !== target && !(l.status === 'failed' && !target)) return false;
   if (l.status === 'waiting') {
     if (typeof l.url !== 'string' || (l.userCode != null && typeof l.userCode !== 'string')) return false;
@@ -133,7 +133,7 @@ function KiroLoginDialog({
 }: KiroAccountDialogProps) {
   const resumeId = pending(resume) ? resume?.loginId : undefined;
   const [reloginId, setReloginId] = useState(relogin?.id ?? (resumeId ? resume?.accountId : null) ?? null);
-  /** 虚拟机模式刚登记、还没登录的账号 */
+  /** 已登记但尚未登录的虚拟机账号 */
   const [added, setAdded] = useState(false);
 
   const [status, setStatus] = useState<LoginForm | null>(null);

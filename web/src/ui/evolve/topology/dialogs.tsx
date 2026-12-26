@@ -1,12 +1,13 @@
 import { useEffect, useRef, useState, type ChangeEvent, type ClipboardEvent, type FormEvent, type KeyboardEvent as ReactKeyboardEvent, type ReactNode, type RefObject } from 'react';
 import {
   DIRECT_NAMESPACE_ID, topologyMemberKey,
-  type EngineVmStatus, type TopologyChange, type TopologyImpact, type TopologyMemberInfo,
+  type VmPolicyView, type EngineVmStatus, type TopologyChange, type TopologyImpact, type TopologyMemberInfo,
   type TopologyNamespace, type TopologyNode, type TopologySubscription, type TopologyView,
 } from '@cosyee/shared';
 import { uuid } from '../../../core/browser';
 import { groupKeyOf, groupLabelOf, nodePlaceText } from './layout';
-import { Button } from '../../kit';
+import { api } from '../../../core/api';
+import { Button, Switch, TextField } from '../../kit';
 import { NodePicker } from './NodePicker';
 import { namespaceName, plainText, type Review, type VmAction } from './topology';
 
@@ -341,39 +342,56 @@ export interface VmProps {
   onClose: () => void;
 }
 
-type Policy = { idleMinutes: number; resident: boolean; activeUses: number };
 function VmPolicyForm() {
-  const [policy, setPolicy] = useState<Policy>();
+  const [policy, setPolicy] = useState<VmPolicyView>();
+  const [minutes, setMinutes] = useState('');
+  const [resident, setResident] = useState(false);
+  const [attempt, setAttempt] = useState(0);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
+  function accept(data: VmPolicyView) {
+    if (!Number.isInteger(data.activeUses) || !Number.isInteger(data.idleMinutes) || typeof data.resident !== 'boolean') {
+      throw new Error('虚拟机策略数据无效');
+    }
+    setPolicy(data);
+    setMinutes(String(data.idleMinutes));
+    setResident(data.resident);
+  }
   useEffect(() => {
     const controller = new AbortController();
-    fetch('/api/vm-policy', { signal: controller.signal, cache: 'no-store' }).then(async r => {
-      if (!r.ok) throw new Error();
-      const data: Policy = await r.json();
-      if (!Number.isInteger(data.activeUses)) throw new Error();
-      if (!controller.signal.aborted) setPolicy(data);
+    api.vmPolicy(controller.signal).then(data => {
+      if (!controller.signal.aborted) accept(data);
     }).catch(() => { if (!controller.signal.aborted) setError('无法读取虚拟机策略'); });
     return () => controller.abort();
-  }, []);
-  const save = async (e: FormEvent<HTMLFormElement>) => {
+  }, [attempt]);
+  if (!policy) return <div className="setting">{error ? <>
+    <span role="alert">{error}</span>
+    <Button onClick={() => { setError(''); setAttempt(n => n + 1); }}>重试读取</Button>
+  </> : '正在读取虚拟机策略…'}</div>;
+  const idleMinutes = Number(minutes);
+  const invalid = !Number.isInteger(idleMinutes) || idleMinutes < 1 || idleMinutes > 1440;
+  const disabled = busy || invalid || (idleMinutes === policy.idleMinutes && resident === policy.resident);
+  const save = async (e: FormEvent) => {
     e.preventDefault();
-    if (busy) return;
-    const form = new FormData(e.currentTarget);
-    setBusy(true); setError('');
+    if (disabled) return;
+    setBusy(true);
+    setError('');
     try {
-      const r = await fetch('/api/vm-policy', { method: 'PUT', headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({ idleMinutes: Number(form.get('minutes')), resident: form.has('resident') }) });
-      if (!r.ok) throw new Error();
-      setPolicy(await r.json());
-    } catch { setError('保存失败，请重试'); } finally { setBusy(false); }
+      accept(await api.saveVmPolicy({ idleMinutes, resident }));
+    } catch (e) {
+      setError(e instanceof Error ? e.message : '保存失败，请重试');
+    } finally { setBusy(false); }
   };
-  return <>{policy && <form className="setting" onSubmit={save}>
-    <span>占用数：{policy.activeUses}</span>
-    <label>空闲关闭（分钟）<input name="minutes" type="number" required min={1} max={1440} defaultValue={policy.idleMinutes} /></label>
-    <label><input name="resident" type="checkbox" defaultChecked={policy.resident} />后台常驻</label>
-    <button type="submit" disabled={busy}>保存</button>
-  </form>}{error && <span role="alert">{error}</span>}</>;
+  return <form onSubmit={save}>
+    <label className="setting"><span>空闲关闭（分钟）</span>
+      <TextField type="number" required min={1} max={1440} invalid={invalid} disabled={busy} value={minutes} onChange={e => setMinutes(e.target.value)} />
+    </label>
+    <label className="setting"><span>后台常驻</span>
+      <Switch checked={resident} disabled={busy} onCheckedChange={setResident} />
+    </label>
+    <div className="setting"><span>占用数：{policy.activeUses}</span><Button type="submit" disabled={disabled}>保存</Button></div>
+    {(invalid || error) && <div className="setting" role="alert">{invalid ? '请输入 1 至 1440 的整数分钟数' : error}</div>}
+  </form>;
 }
 
 export function VmContent({ vm, sessions = 0, hostName, readOnly, busy, error, onAction, onClose }: VmProps) {
@@ -394,7 +412,7 @@ export function VmContent({ vm, sessions = 0, hostName, readOnly, busy, error, o
       vm.needs === 'wsl' ? `Windows 会在 ${host} 上弹出管理员确认，请到那台电脑上点“是”；装完可能需要重启电脑。` : ''}`
     : vm.state === 'installing' ? '可以关掉这个窗口，安装会继续。'
     : action?.run === 'stop' && sessions ? `关闭后，${sessions} 个正在用的会话会断开。`
-    : readOnly && vm.state === 'stopped' ? '已经装好。网络配置当前只读。' : '';
+    : readOnly ? `${vm.state === 'stopped' ? '已经装好。' : ''}虚拟机执行环境不可用，网络配置只读。请检查虚拟机状态后重启 Cosyee。` : '';
   const kindLabel = vm.kind === 'wsl2' ? 'WSL2' : vm.kind === 'macos' ? 'macOS 虚拟机' : '当前平台';
   const progress = vm.progress != null ? Math.round(Math.max(0, Math.min(1, vm.progress)) * 100) : null;
   return (

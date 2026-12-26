@@ -1,3 +1,4 @@
+import path from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { DELEGATE_ROUTE_SUBTYPE, type DelegateNotification } from '@cosyee/shared';
 import type { RunnerInit } from '../claude/runnerTypes.js';
@@ -187,6 +188,12 @@ describe('DelegateJobs remote routing', () => {
       backend: 'remote',
       account_id: 'mac-mini',
     });
+
+    await jobs.callTool('delegate', {
+      description: '检查目录', prompt: '检查', agent: 'mac-mini', cwd: ' ./tmp/../remote-only/ ',
+    }, ctx, 'tu_remote_2', new AbortController().signal);
+    await waitUntil(() => finished.length === 2);
+    expect(seenOpts[1]).toMatchObject({ cwdExplicit: true, cwd: path.resolve('remote-only') });
   });
 
   it('remote steer 在本地也发 user 事件（原文，沿用原 toolUseId）', async () => {

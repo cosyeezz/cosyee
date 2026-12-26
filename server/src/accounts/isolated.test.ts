@@ -179,7 +179,7 @@ describe('独立账号目录（isolated）', () => {
     });
   });
 
-  describe('Accounts 隔离模式与本机模式行为', () => {
+  describe('Accounts 虚拟机与本机账号行为', () => {
     function seedSyntheticLocalEnv() {
       const base = baseClaudeHome();
       fs.mkdirSync(path.join(base, 'projects'), { recursive: true });
@@ -248,7 +248,7 @@ describe('独立账号目录（isolated）', () => {
       expect(spawnCalls).toHaveLength(0);
       expect(isIsolatedDir(accounts.dirFor(login.accountId!), 'claude')).toBe(true);
 
-      // 3. 隔离模式下 discardStagingDirSync 不得删除本机账号目录
+      // 3. discardStagingDirSync 不得删除本机账号目录
       discardStagingDirSync({
         dir: localAccDir,
         root: isolatedAccountsRoot('claude'),
@@ -521,9 +521,9 @@ describe('独立账号目录（isolated）', () => {
       expect(accounts.activeId()).toBe('default');
       expect(accounts.subagentClaudeId()).toBe('default');
 
-      // 第 6 条：隔离模式下新加 API 账号拉取模型不发本机请求
+      // 第 6 条：新加虚拟机 API 账号拉取模型不发本机请求
       await expect(accounts.modelList({ place: 'vm', baseUrl: 'https://api.example.test', apiKey: 'sk-1' }))
-        .rejects.toThrow('虚拟机模式下请手动填写模型');
+        .rejects.toThrow('这个账号在虚拟机里运行，请手动填写模型');
       expect(fetchSpy).not.toHaveBeenCalled();
 
       // 创建一个独立订阅账号并写入模拟登录态
@@ -560,12 +560,12 @@ describe('独立账号目录（isolated）', () => {
         tag: 'vmgroup',
         models: { default: 'claude-sonnet-4-6' },
       });
-      await expect(accounts.modelList({ id: isoApiId })).rejects.toThrow('虚拟机模式下请手动填写模型');
+      await expect(accounts.modelList({ id: isoApiId })).rejects.toThrow('这个账号在虚拟机里运行，请手动填写模型');
       const groupMap = await accounts.apiGroupModelMap('vmgroup');
       expect(groupMap.options).toEqual([]);
       expect(fetchSpy).not.toHaveBeenCalled();
 
-      // 关掉虚拟机模式（isolated: false）后，库里的独立账号依然不能被本机使用
+      // 重建服务后，独立目录仍不能用于本机请求
       const hostAccounts = new Accounts({
         store,
         running: () => 0,
@@ -581,7 +581,7 @@ describe('独立账号目录（isolated）', () => {
       expect(offTest.error).toContain('虚拟机不可用');
       expect(resolveClaude).not.toHaveBeenCalled();
       expect(runTest).not.toHaveBeenCalled();
-      await expect(hostAccounts.modelList({ id: isoApiId })).rejects.toThrow('虚拟机模式下请手动填写模型');
+      await expect(hostAccounts.modelList({ id: isoApiId })).rejects.toThrow('这个账号在虚拟机里运行，请手动填写模型');
       expect(fetchSpy).not.toHaveBeenCalled();
     });
 
@@ -610,7 +610,7 @@ describe('独立账号目录（isolated）', () => {
       const deps = { store, running: () => 0, stop: async () => {}, onChanged: () => {},
         resolveClaude, runTest, fetchUsage, fetchCliModels, vmTestAccount };
 
-      // 本机模式先登记两个本机账号
+      // 先登记两个本机账号
       const host = new Accounts(deps);
       store.accountDb.write([{ op: 'add', family: 'claude', account: { id: 'host1', label: 'Host', dir: hostDir, createdAt: 1 } }]);
       const apiId = await host.saveApi({ baseUrl: 'https://api.example.test', apiKey: 'sk-host', label: 'Host API', tag: 'hostgroup',

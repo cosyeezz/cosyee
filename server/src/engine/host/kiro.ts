@@ -43,7 +43,7 @@ export interface KiroHostOptions {
   install?(): Promise<GuestInstall>;
   env?: NodeJS.ProcessEnv;
   now?(): number;
-  /** 虚拟机模式：不使用本机的 Kiro 命令行 */
+  /** 虚拟机账号不使用本机 Kiro 命令行 */
   vm?: boolean;
 }
 

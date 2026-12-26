@@ -13,7 +13,6 @@ import { accountStore, useAppAccountSnapshot } from '../../core/accounts';
 import { fixtureDelta, menuFetch } from './accountMenuFixture';
 import { formatAbsoluteTime } from './formatTime';
 
-/** 虚拟机模式：账号页只用它决定显示什么，单独模拟，不混进请求核对 */
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -844,7 +843,7 @@ describe('管理账号面板', () => {
     }
   });
 
-  it('虚拟机模式：Kiro 账号不提 kiro.rs、不显示额度和模型映射；Agy 只测连通性，不做重置探测', async () => {
+  it('虚拟机账号：Kiro 不提 kiro.rs、不显示额度和模型映射；Agy 只测连通性，不做重置探测', async () => {
     {
       const vm = { method: 'builderId', proxy: 'stopped', error: null, credential: 'unknown', vm: true } as const;
       routes = {
@@ -1040,7 +1039,7 @@ describe('管理账号面板', () => {
     type(inputs[1], '');
     click(dlgBtn('获取模型列表'));
     await flush();
-    expect(calls.find(c => c.url.endsWith('/models'))?.body).toEqual({ id: 'a2', authType: 'authToken' });
+    expect(calls.find(c => c.url.endsWith('/models'))?.body).toEqual({ place: 'host', id: 'a2', authType: 'authToken' });
     expect(d.textContent).toContain('拉到 1 个模型');
     expect(d.innerHTML).not.toContain('proxy.example.com');
     click(dlgBtn('保存修改'));
@@ -1048,7 +1047,7 @@ describe('管理账号面板', () => {
     await act(async () => { await new Promise((r) => setTimeout(r, 350)); });
     // 该账号没配映射，映射表也没动过 → models: null（显式清空，服务端规范化后仍是「没有映射」）
     expect(calls.find((c) => c.url === '/api/accounts/api')?.body).toEqual({
-      id: 'a2', label: '代理', authType: 'authToken', models: null, tag: '',
+      place: 'host', id: 'a2', label: '代理', authType: 'authToken', models: null, tag: '',
     });
     expect(dlg()).toBeNull();
     expect(manager()).not.toBeNull();
@@ -1069,7 +1068,7 @@ describe('管理账号面板', () => {
     await flush();
     click(dlgBtn('保存修改'));
     await flush();
-    const endpoint = { id: 'a2', authType: 'authToken', apiKey: 'synthetic-replacement' };
+    const endpoint = { place: 'host', id: 'a2', authType: 'authToken', apiKey: 'synthetic-replacement' };
     expect(calls).toEqual([
       { method: 'POST', url: '/api/accounts/api/models', body: endpoint },
       { method: 'POST', url: '/api/accounts/api', body: { ...endpoint, label: '代理', models: null, tag: '' } },
@@ -1098,7 +1097,7 @@ describe('管理账号面板', () => {
     act(() => accountStore.apply({ baseRevision: snap.revision, revision: snap.revision + 1, removals: [],
       families: { codebuddy: { ...snap.families.codebuddy, installed: true } },
       upserts: [{ family: 'codebuddy', id: 'cb', label: common.label, login: snap.rows[0].login, plan: null,
-        unifiedQuota: { family: 'codebuddy', windows: [], sampledAt: null, unavailableReason: 'no_data' },
+        place: 'host', unifiedQuota: { family: 'codebuddy', windows: [], sampledAt: null, unavailableReason: 'no_data' },
         active: false, isDefault: false, disabled: false, delegateDefault: false, showInQuota: true, maxRuns: 12,
         displayGroupId: null, quota: empty, credits: empty }] }));
     for (const [group, tag] of [['Kiro', 'kiro'], ['API', 'cb'], ['CodeBuddy', ''], ['DeepSeek', ''], ['Pi', '']]) {
@@ -2114,7 +2113,7 @@ describe('账号悬浮详情卡', () => {
     const now = Date.now();
     const observed = now - 3600_000;
     const cb = { family: 'codebuddy' as const, id: 'cb', label: '观测账号', isDefault: false, active: false,
-      unifiedQuota: { family: 'codebuddy' as const, windows: [], sampledAt: null, unavailableReason: 'no_data' as const },
+      place: 'host' as const, unifiedQuota: { family: 'codebuddy' as const, windows: [], sampledAt: null, unavailableReason: 'no_data' as const },
       login: first.login, plan: null, disabled: false, delegateDefault: false, showInQuota: true, maxRuns: 12, displayGroupId: null,
       quota: { status: 'expired' as const, checkedAt: observed, fetchedAt: observed,
         value: [{ model: 'demo', percent: 23, at: observed, resetAt: null }] },

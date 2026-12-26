@@ -1,4 +1,4 @@
-// 虚拟机模式下的 Antigravity 账号：独立目录、先登记再登录、失败恢复凭据，任何入口都不在本机启动 agy。
+// 虚拟机 Antigravity 账号：独立目录、先登记再登录、失败恢复凭据，任何入口都不在本机启动 agy。
 import type { ChildProcess } from 'node:child_process';
 import { EventEmitter } from 'node:events';
 import fs from 'node:fs';
@@ -236,7 +236,7 @@ describe('虚拟机里的登录', () => {
   });
 });
 
-describe('虚拟机模式不启动本机 agy', () => {
+describe('虚拟机账号不启动本机 agy', () => {
   it('列表、额度、测试、重置探测和后台刷新都不碰本机', async () => {
     const h = harness();
     const dir = add(h, 'aaaa1111', { email: 'a@x.io' });

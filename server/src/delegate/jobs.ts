@@ -1736,7 +1736,9 @@ export class DelegateJobs {
       }
       const target = chosenRoute?.backend ?? ctx.backend;
       const isRemoteTarget = target.id === 'remote';
-      if (requestedCwd && !isRemoteTarget) {
+      if (requestedCwd && isRemoteTarget) {
+        requestedCwd = normalizeDir(requestedCwd);
+      } else if (requestedCwd) {
         try {
           const id = chosenRoute?.accountId ?? 'default';
           requestedCwd = normalizeDir(target.hostDirectory?.(requestedCwd, id) ?? requestedCwd);

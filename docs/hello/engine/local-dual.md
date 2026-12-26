@@ -27,7 +27,7 @@ paths:
 服务只保留新引擎（`server/src/engine/`），旧主会话引擎与旧委派后端类已移除。下文路径相对 `server/src`。
 
 - 界面用 `GET/PUT /api/features` 管理 `observability` 与运行位置 `placement`（`saved`、`active` 取 `direct` 或 `wsl2`），不再有新引擎或新用量开关；`COSYEE_ENGINE_V2`、`COSYEE_USAGE_V2` 不再读取，设置了只打印一行提醒。`placement` 存在 `state.json`，重启后生效；切回本机不再要求先解绑全部账号。界面保存的 `wsl2` 使用 `processPlacement.ts` 的 `VM_SETTING` 固定 CLI 版本。
-- 启动不校验引擎环境：虚拟机打不开、网络配置损坏、被另一个 Cosyee 占用都能正常进界面；发消息时只检查本次要用的账号，按「引擎 → 账号 → 登录 → 网络 → 虚拟机 → 安装」报第一项并给跳转按钮（`shared/src/engine/setup.ts`、`engine/runtime/ready.ts`、`engine/host/processPlacement.ts`）。配好后重发即可；占锁、网络配置损坏或虚拟机名写错处理后仍需重启。本机模式下仍绑着节点的账号只有它自己不能用，所有本机代发请求先过同一网络门禁。
+- 启动不校验引擎环境：虚拟机打不开、网络配置损坏、被另一个 Cosyee 占用都能正常进界面；发消息时只检查本次要用的账号，按「引擎 → 账号 → 登录 → 网络 → 虚拟机 → 安装」报第一项并给跳转按钮（`shared/src/engine/setup.ts`、`engine/runtime/ready.ts`、`engine/host/processPlacement.ts`）。配好后重发即可；占锁、网络配置损坏或虚拟机名写错处理后仍需重启。本机账号忽略残留节点绑定；本机代发请求先过网络门禁。
 - 行为边界：RTK 命令改写只在本机 Claude 主会话生效，虚拟机不改写；「连续查找提醒委派」只对 Claude 主会话生效；停用账号只拦新启动、切换和委派，不停正在运行的会话；一轮出错或限流后接着发排队的下一条。
 - 新目录用 GET `/api/engines?v=2`，不带版本仍走旧目录。新接口关闭返回 404；只接受界面会话，拒绝携带代理令牌的请求。会话写入前检查本机注册中心的持久聊天记录，不通过认领旧历史取得写权限。
 - 新目录随页面加载请求，`describe()` 只读宿主传入的 `installed`（server.ts 的 `environment`，来自路径查找和组件探测），不建驱动、不启动 CLI 或隔离环境；账号绑定隔离环境时只核对账号和出口。真正打开会话时 `open()` 仍执行 `driver.probe()`。未传 `installed` 的注册中心沿用驱动探测。

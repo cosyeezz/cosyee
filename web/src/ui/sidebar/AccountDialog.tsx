@@ -39,7 +39,7 @@ const pending = (l: AccountLogin | null) => !!l && (l.status === 'starting' || l
 export function AccountDialog({ place, relogin, resume, onClose, onDone, onSwitch, onChangeKind, onUseApi, targetSeg, enter }: AccountDialogProps) {
   const changeKind = onChangeKind ?? (onUseApi ? (k: AddKind) => { if (k === 'api') onUseApi(); } : undefined);
   const [label, setLabel] = useState('');
-  /** 虚拟机模式先登记账号、选好网络再登录：刚登记的账号重试时不能再建一个 */
+  /** 虚拟机账号先登记再选网络，重试登录时不能重复创建 */
   const [addedId, setAddedId] = useState<string | null>(null);
   const reloginId = relogin?.id ?? addedId;
   const guest = place === 'vm';

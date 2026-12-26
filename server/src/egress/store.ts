@@ -3,7 +3,7 @@ import { mkdir, readdir, readFile, rename, rm, stat, writeFile } from 'node:fs/p
 import path from 'node:path';
 import { DIRECT_NAMESPACE_ID, topologyMemberKey, type TopologyBinding, type TopologyMember, type TopologyNamespace } from '@cosyee/shared';
 import { fault } from '../engine/contract.js';
-import type { VmPolicy } from '../vm/lifecycle.js';
+import type { VmPolicy } from '@cosyee/shared';
 import { acquireLock, LockUnavailable } from './lock.js';
 import { label, maxNodes, proxySpec, subscriptionUrl, validId, type NodeEntry, type Subscription } from './nodes.js';
 

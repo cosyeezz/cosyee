@@ -14,7 +14,7 @@ import {
 import { testDual, testSessionStore } from '../engine/testing/testDual.js';
 
 const common = {
-  unifiedQuota: { family: 'claude' as const, windows: Array.of<never>(), sampledAt: null, unavailableReason: 'no_data' as const },
+  place: 'host' as const, unifiedQuota: { family: 'claude' as const, windows: Array.of<never>(), sampledAt: null, unavailableReason: 'no_data' as const },
   id: 'same', label: '', active: true, isDefault: false, disabled: false, delegateDefault: true,
   showInQuota: false, maxRuns: 2, running: 1, displayGroupId: 'team', plan: null,
   login: { status: 'loggedIn', checkedAt: 1, lastLoginAt: 1, expiresAt: null },
@@ -137,7 +137,7 @@ describe('子代理展示候选', () => {
     expect(subagentOption({ ...row, label: '自定义', email: 'a@example.test' })?.label).toBe('自定义');
   });
 
-  describe('虚拟机模式与本机未安装 Claude CLI 时的委派展示状态', () => {
+  describe('本机未安装 Claude CLI 时按账号位置展示委派候选', () => {
     const cleanups: (() => void)[] = [];
     afterEach(() => {
       for (const fn of cleanups.splice(0).reverse()) fn();
@@ -186,7 +186,7 @@ describe('子代理展示候选', () => {
       return manager;
     }
 
-    it('虚拟机模式下本机未安装 Claude CLI：独立候选可见、默认账号标记正确、路线 ok', async () => {
+    it('虚拟机可用、本机未安装 Claude CLI：独立候选可见、默认账号标记正确、路线 ok', async () => {
       expect((await createManagerForMode(true, true)).subagentState().accounts?.map(a => a.id)).toEqual(['local-sub', 'iso-sub', 'iso-api']);
 
       const manager = await createManagerForMode(true, false);
@@ -199,7 +199,7 @@ describe('子代理展示候选', () => {
       expect(state.routeStatus?.['agent:explore']).toEqual({ ok: true });
     });
 
-    it('本机模式下未安装 Claude CLI：仍隐藏 Claude 候选且路线显示「未安装 Claude CLI」', async () => {
+    it('虚拟机不可用、本机未安装 Claude CLI：仍隐藏 Claude 候选且路线显示「未安装 Claude CLI」', async () => {
       expect((await createManagerForMode(false, true)).subagentState().accounts?.map(a => a.id)).toEqual(['local-sub']);
 
       const manager = await createManagerForMode(false, false);
@@ -212,7 +212,7 @@ describe('子代理展示候选', () => {
   });
 });
 
-it('虚拟机模式下 Agy 只留独立账号，本机没装 agy 也可用；其他类型不受影响', () => {
+it('筛选可用的虚拟机 Agy 账号，本机没装 agy 也可用；其他类型不受影响', () => {
   const list = [{ id: 'iso', backend: 'agy' }, { id: 'host', backend: 'agy' }, { id: 'c', backend: 'codebuddy' }] as never[];
   const ids = (missing: boolean) => filterRunnableAccounts(list, (type, id) => type !== 'agy' || !missing || id === 'iso')
     .map(a => (a as { id: string }).id);
@@ -221,7 +221,7 @@ it('虚拟机模式下 Agy 只留独立账号，本机没装 agy 也可用；其
 
 });
 
-it('虚拟机模式下 Kiro 只留独立账号，能否使用只看虚拟机里是否已登录', () => {
+it('筛选虚拟机 Kiro 账号，能否使用只看虚拟机里是否已登录', () => {
   const list = [{ id: 'iso', backend: 'kirocli' }, { id: 'host', backend: 'kirocli' }, { id: 'c', backend: 'codebuddy' }] as never[];
   const ids = (missing: boolean) => filterRunnableAccounts(list, (type, id) => type !== 'kirocli' || !missing || id === 'iso')
     .map(a => (a as { id: string }).id);

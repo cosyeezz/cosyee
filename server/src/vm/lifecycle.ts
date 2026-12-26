@@ -1,3 +1,4 @@
+import type { VmPolicy } from '@cosyee/shared';
 import { fault, type VmHost, type VmStatus, type VmUseKind, type VmUseLease } from '../engine/contract.js';
 import {
   DEFAULT_VM_POLICY,
@@ -11,13 +12,6 @@ import { isInstallRequiredError } from './vm.js';
 export type { VmUseKind };
 
 export type VmLease = VmUseLease;
-
-export interface VmPolicy {
-  /** 空闲多久自动关闭，默认 10 */
-  idleMinutes: number;
-  /** 启动后不自动关闭。不等于开机自启 */
-  resident: boolean;
-}
 
 /** 虚拟机启停的唯一入口。其他模块不直接调用 VmHost 的 ensure 和 stop */
 export interface VmLifecycle {

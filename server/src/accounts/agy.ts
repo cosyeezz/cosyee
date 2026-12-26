@@ -85,13 +85,9 @@ export interface AgyAccountsDeps {
   resetAccount?: (accountId: string) => void;
   /** 账号列表 / 当前账号 / 额度或套餐变化时回调 */
   onChanged?: () => void;
-  /** 虚拟机隔离模式：账号放在独立根，从不在本机启动 agy，也不读本机登录的账号 */
-
-  /** 隔离模式的登录入口 */
   vmLogin?: Omit<VmLogin, 'profile'>;
-  /** 隔离模式的额度入口，取不到为 null */
   vmQuota?: (id: string, signal: AbortSignal, manual: boolean) => Promise<AgyQuota | null>;
-  /** 隔离模式的连通性测试入口（兼容旧测试注入） */
+  /** 供测试注入虚拟机连通性检查。 */
   vmTest?: (id: string, timeoutMs: number) => Promise<Omit<AgyTestResult, 'quota'>>;
   /** 统一连通性测试入口（走新引擎一次性会话） */
   runTest?: (id: string, timeoutMs: number) => Promise<Omit<AgyTestResult, 'quota'>>;
@@ -456,17 +452,16 @@ export class AgyAccounts {
     return !!place && this.isolated(dir) === (place === 'vm');
   }
 
-  /** 本机 agy 的路径。虚拟机模式和独立账号一律没有，本机进程和本机请求都要先从这里取到路径 */
+  /** 本机进程和请求都须先核对目录，不能使用独立账号的凭据。 */
   private hostBin(dir: string): string | null {
     return this.isolated(dir) ? null : this.resolveFn();
   }
 
-  /** 虚拟机模式全程走虚拟机，不经过这个判断 */
   private blocked(id: string): string | undefined {
     return this.vm(id) ? undefined : this.deps.hostBlocked?.(id);
   }
 
-  /** 虚拟机模式由虚拟机安装，不看本机 */
+  /** 虚拟机账号不依赖本机安装。 */
   installed(): boolean {
     return this.s.list.some(a => this.vm(a.id)) || this.resolveFn() !== null;
   }

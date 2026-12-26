@@ -181,7 +181,7 @@ const SECTIONS: { kind: ClaudeKind | 'agy' | 'codex' | 'codebuddy' | 'dsh' | 'pi
   { kind: 'pi', title: 'Pi', tip: '委派任务用的 Pi Agent 账号：每个账号是一个模型提供方的订阅或 API Key；新的委派使用选中的账号', add: '添加 Pi 账号', dialog: 'pi', empty: '还没有 Pi 账号' },
 ];
 
-/** 虚拟机模式不经 kiro.rs，只有在虚拟机里登录的账号能用 */
+/** 虚拟机 Kiro 账号不经过本机 kiro.rs */
 const VM_KIRO_TIP = 'Kiro 账号：在虚拟机里登录，用作 Kiro CLI 主代理和子代理';
 
 const SOFT_REMOVE = '仅从账号列表移除，保留目录、凭据和历史记录。彻底清理需在「已移除」中单独确认。';

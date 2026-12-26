@@ -59,7 +59,7 @@ export interface KiroServiceOptions {
   proxy?: Omit<KiroProxyOptions, 'engine' | 'dataDir' | 'listKiroAccounts'>;
   admin?: Omit<KiroAccountAdminOptions, 'onModelsChanged' | 'onInfoChanged' | 'generation' | 'isCurrent'>;
   login?: Omit<KiroLoginOptions, 'engine' | 'admin' | 'accounts' | 'onReloginCommitted'>;
-  /** 虚拟机模式：账号由虚拟机里的官方 CLI 登录和使用，本机 kiro.rs 不下载、不启动、不请求 */
+  /** 虚拟机账号用官方 CLI，不经过本机 kiro.rs。 */
   vm?: KiroVmLoginBridge & {
     createPending: KiroVmAccountHooks['createPending'];
     startTimeoutMs?: number;
@@ -149,7 +149,7 @@ export class KiroService {
     delegateQuota.setKiroRefresher(this.refreshCredsForQuota);
   }
 
-  /** 服务启动时调用：没装 kiro.rs 但有 Kiro 账号时后台下载；装了且没被手动停止就启动服务 */
+  /** 只有本机账号需要自动安装和启动 kiro.rs。 */
   init(): void {
     this.vmLogin?.recover(this.accounts.listKiroAccounts().filter(a => isIsolatedDir(a.dir, 'kirocli')));
     if (!this.hostAccounts().length) return;
@@ -457,7 +457,6 @@ export class KiroService {
 
   /** 打开总开关并启动服务（等就绪；失败抛错，原因也记在服务状态里） */
   async startService(): Promise<void> {
-    this.assertHost();
     if (!this.engine.binaryPath()) throw new HttpError(409, KIRO_ENGINE_MISSING);
     this.engine.setEnabled(true);
     await this.proxy.start({ force: true });
@@ -480,7 +479,6 @@ export class KiroService {
 
   /** 关闭总开关（持久化）并停止服务；有执行中的 Kiro 会话且没带 force 时抛 RunningError(409) */
   async stopService(force: boolean): Promise<void> {
-    this.assertHost();
     this.checkBusy(force, '停止服务');
     this.engine.setEnabled(false);
     await this.proxy.stop();
@@ -488,7 +486,6 @@ export class KiroService {
 
   /** 用当前引擎重启服务；有执行中的 Kiro 会话且没带 force 时抛 RunningError(409) */
   async restartService(force: boolean): Promise<void> {
-    this.assertHost();
     if (!this.engine.binaryPath()) throw new HttpError(409, KIRO_ENGINE_MISSING);
     this.checkBusy(force, '重启服务');
     this.engine.setEnabled(true);
@@ -690,8 +687,6 @@ export class KiroService {
       await this.removeAccount(accountId, dir);
       return 'clean';
     }
-    // 清理本机凭据要启动 kiro.rs，留到本机模式再做
-
     const result = await this.admin.cleanupRemoved(accountId, dir, recheck);
     if (result === 'clean') await this.removeAccount(accountId, dir);
     return result;

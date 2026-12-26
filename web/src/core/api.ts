@@ -16,6 +16,7 @@ import type {
   DesignApplyResult, DesignBoardData, DesignBoardFile, DesignBoardList, DesignBoardPutResult, DesignCheckResult, DesignCodegenResult, DesignData, DesignOverview, DesignPutResult,
 } from '@cosyee/shared';
 import { localPathHref } from '@cosyee/shared';
+import type { VmPolicy, VmPolicyView } from '@cosyee/shared';
 import type { BrowserHandoffResponse, BrowserTransferTargetsResponse, VaultSetupBeginResponse, VaultStatus } from '@cosyee/shared';
 import type {
   TabsDeletePairingResponse,
@@ -190,6 +191,7 @@ async function req<T>(
     res = await fetch(wrapped ? `${url}?accountDelta=1` : url, {
       method,
       headers,
+      ...(url === '/api/vm-policy' && { cache: 'no-store' as const }),
       ...(management && { redirect:'error' as const, cache:'no-store' as const }),
       body: body === undefined ? undefined : JSON.stringify(body),
       ...(signal ? { signal } : {}),
@@ -398,6 +400,8 @@ export function capabilityClient(session: string, workspace: string) {
 export type CapabilityClient = ReturnType<typeof capabilityClient>;
 
 export const api = {
+  vmPolicy: (signal: AbortSignal) => req<VmPolicyView>('GET', '/api/vm-policy', undefined, signal),
+  saveVmPolicy: (policy: VmPolicy) => req<VmPolicyView>('PUT', '/api/vm-policy', policy),
   engines: (account?: string, refresh = false, engine?: EngineId) => {
     const params = new URLSearchParams();
     if (account) params.set('account', account);

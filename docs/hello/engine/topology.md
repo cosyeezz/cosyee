@@ -12,7 +12,7 @@ paths:
 
 # 网络出口与拓扑
 
-账号位置由账号表决定，虚拟机账号的网络由 Namespace 决定。普通浏览器身份绑定分组后走虚拟机，解绑走本机。`view.readOnly` 表示降级，`blocked` 给出原因，不改变本机账号。残留绑定标记 `missing` 与 `unbindOnly`。解绑预览经 `impact.warnings` 确认。账号位置经 `RouteResolver`（`accounts/route.ts`）解析：本机账号（`place = 'host'`）直接走本机网络，忽略残留节点绑定，也不受网络配置损坏或占锁影响；虚拟机账号（`place = 'vm'`）走对应 Namespace 出口；未选位置（`place = null`）报“请先选择运行位置”。`view.readOnly` 时只能安装虚拟机、管理节点和订阅、测速、解除绑定，其余返回 403，白名单在 `allowedInReadOnly()`；有 `blocked` 时一切修改返回 403。
+账号位置由账号表决定，虚拟机账号的网络由 Namespace 决定。普通浏览器身份绑定分组后走虚拟机，解绑走本机。配置占锁、配置损坏或执行环境打不开时，若仍能读取拓扑则以 `view.readOnly` 降级，`blocked` 给出原因，处理后须重启；本机账号不受影响。残留绑定标记 `missing` 与 `unbindOnly`。解绑预览经 `impact.warnings` 确认。账号位置经 `RouteResolver`（`accounts/route.ts`）解析：本机账号（`place = 'host'`）直接走本机网络，忽略残留节点绑定，也不受网络配置损坏或占锁影响；虚拟机账号（`place = 'vm'`）走对应 Namespace 出口；未选位置（`place = null`）报“请先选择运行位置”。`view.readOnly` 时只能安装虚拟机、管理节点和订阅、测速、解除绑定，其余返回 403，白名单在 `allowedInReadOnly()`；有 `blocked` 时一切修改返回 403。
 
 ## 页面
 
@@ -30,7 +30,7 @@ paths:
 
 ## 安装虚拟机
 
-- 虚拟机卡片通过 `/api/vm-policy` 读取占用、修改空闲分钟数和后台常驻，策略由 `VmLifecycle` 持久化。
+- 虚拟机卡片经 `api.vmPolicy` / `api.saveVmPolicy` 读写 `/api/vm-policy`，共享 `VmPolicy` / `VmPolicyView`（`shared/src/engine/topology.ts`）。读取失败可重试；空闲时间须为 1–1440 整数分钟，未改动不能保存，保存失败保留输入并显示原因。
 - 没有 WSL 组件时 `needs` 为 `wsl`，点安装会以管理员身份运行 `wsl --install --no-distribution`，确认窗口弹在运行 Cosyee 的电脑上。各版本 Windows 的退出码不一致，以装完后 `wsl --status` 是否成功为准。
 - 要重启时 `needs` 为 `restart`，时间记在虚拟机目录的 `wsl-restart`，和开机时间比较就知道有没有重启过。程序不会自动重启电脑。
 - 完整装好才写 `engine-ready`。发行版在而它不在，页面显示“安装未完成”，可以继续安装。
@@ -73,7 +73,7 @@ paths:
 
 ## Kiro
 
-- 仅本机 Kiro 账号需要 kiro.rs，`resolveLocalKiroEndpoint` 拒绝隔离账号。虚拟机账号单独登录；网络变更不移动凭据。共享登录态的成员按 `loginId` 联动。
+- 仅有本机 Kiro 账号时才自动安装或启动 kiro.rs；无账号也可手动安装、启停和重启。`resolveLocalKiroEndpoint` 拒绝隔离账号。虚拟机账号单独登录；网络变更不移动凭据。共享登录态的成员按 `loginId` 联动。
 
 ## 改哪里
 
