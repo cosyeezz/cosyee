@@ -80,7 +80,7 @@ it('新模型观测不能延长旧积分的时效', () => {
 });
 
 it.each([null, 'https://example.invalid'])('DSH Key 仅官方接口采集钱包：%s', async origin => {
-  const { db, service, source, at } = fixture();
+  const { db, service, accounts, source, at } = fixture();
   const dsh = { family: 'dsh', id: 'wallet' } as const;
   db.write([{ op: 'add', family: dsh.family, account: { id: dsh.id, label: '', dir: path.join(os.tmpdir(), dsh.id), createdAt: 1 } }]);
   const login = (at: number) => db.write([{ op: 'observe', key: dsh, generation: 1,
@@ -97,6 +97,10 @@ it.each([null, 'https://example.invalid'])('DSH Key 仅官方接口采集钱包�
   const result = await service.get(dsh, { refresh: true });
   expect(refresh).toHaveBeenCalledTimes(origin ? 0 : 1);
   if (!origin) expect(result).toMatchObject({ stale: false, windows: [{ amount: 10 }] });
+  // 周期采集不经过额度服务入口的自定义接口判断，采集层自己也要挡住。
+  refresh.mockClear();
+  await accounts.collectQuota(dsh, 1, true);
+  expect(refresh).toHaveBeenCalledTimes(origin ? 0 : 1);
 });
 
 it('十次刷新共享一次采集与记账，peek 只读内存', async () => {
