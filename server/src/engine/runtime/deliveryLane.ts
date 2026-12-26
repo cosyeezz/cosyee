@@ -50,8 +50,9 @@ export class DeliveryLane {
   }
 
   reservePrepared(sessionId: string, attempt: string, item: EngineQueueItem, kind: DeliveryClaim['kind'],
-      options: Parameters<Store['receipts']['reserve']>[4]) {
+      options: Omit<NonNullable<Parameters<Store['receipts']['reserve']>[4]>, 'registerSteer'> & { steerOnly?: boolean }) {
     if (this.disposed || this.systemHeads.has(sessionId) || this.liveEnvNeedsWait(sessionId)) return false;
-    return this.store.receipts.reserve(sessionId, attempt, [item], kind, options);
+    return this.store.receipts.reserve(sessionId, attempt, [item], kind, options.steerOnly
+      ? { ...options, registerSteer: (id, input) => this.store.enqueue(id, input) } : options);
   }
 }

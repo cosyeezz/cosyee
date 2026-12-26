@@ -15,7 +15,7 @@ export type DeliveryChoice = 'resend' | 'discard' | 'confirm';
 export type DeliveryOrigin = { kind: 'interrupted'; turnId: string } | { kind: 'retry'; token: string } | { kind: 'system' };
 
 type ReservationOptions = { origin?: DeliveryOrigin; steerOwner?: string; steerTurnId?: string; binding?: string;
-  recoveryHead?: EngineQueueItem; steerOnly?: boolean };
+  recoveryHead?: EngineQueueItem; registerSteer?: (id: string, item: EngineQueueItem) => void };
 
 // 只跟随宿主写后绑定的原对象；复制消息、客户端字段和 meta 都不能携带操作身份。
 const retries = new WeakMap<object, string>();
@@ -244,10 +244,9 @@ export class DeliveryReceipts {
       if (kind === 'steer' && steerOwner && steerTurnId) {
         this.reserveSteer(sessionId, attempt, head.messageId, steerOwner, steerTurnId);
         // 仅本轮的插话没有可排队阶段，原件和占用要么同时提交，要么都不存在。
-        if (options.steerOnly) {
-          if (!binding) throw stale;
-          changed(this.sql('INSERT OR IGNORE INTO inputs(s,id,item) VALUES(?,?,?)')
-            .run(sessionId, head.messageId, payloads[0]!.body));
+        if (options.registerSteer) {
+          if (!binding || this.stateOf(sessionId, head.messageId)) throw stale;
+          options.registerSteer(sessionId, head);
         }
       } else {
         if (origin) this.checkOrigin(sessionId, origin);
