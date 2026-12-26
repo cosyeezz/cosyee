@@ -349,8 +349,8 @@ it('Kiro Google 回调错误可原地修正；收尾短暂失败后继续，套�
   expect(button('完成')).toBeTruthy();
 });
 
-it('Kiro 设备授权重登接回同一流程，失败后按原编号重试', async () => {
-  const pending = flow('kiro', { mode: 'relogin', targetAccountId: 'target' });
+it.each(['relogin', 'relocate'] as const)('Kiro 设备授权重登接回同一账号的 %s 流程，失败后按原编号重试', async mode => {
+  const pending = flow('kiro', { mode, targetAccountId: 'target' });
   const start = vi.spyOn(client, 'startLogin').mockRejectedValue({ code: 'login-in-progress', flowId: pending.flowId });
   vi.spyOn(client, 'getLogin').mockResolvedValueOnce(pending).mockResolvedValue({ ...pending, status: 'failed', error: '请重试' });
   const retry = vi.spyOn(client, 'retryLogin').mockResolvedValue(pending);

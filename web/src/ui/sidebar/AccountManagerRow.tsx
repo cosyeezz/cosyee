@@ -23,7 +23,7 @@ import type { QuotaRemainTone } from '@cosyee/shared';
 import { planChip } from './accountParts';
 
 /** ⋯ 菜单里的一项 */
-export interface RowAct {
+interface RowAct {
   key: string;
   label: string;
   icon?: IconName;
@@ -50,7 +50,7 @@ export type RowSummary =
   | { kind: 'fail' }
   | { kind: 'none' };
 
-export interface RowBadge {
+interface RowBadge {
   text: string;
   tone?: 'danger' | 'delegate';
   title?: string;
@@ -93,7 +93,7 @@ export interface RowModel {
   below?: ReactNode;
 }
 
-export const NO_QUOTA_TITLE = '这个账号没有额度数据，不能在额度面板显示';
+const NO_QUOTA_TITLE = '这个账号没有额度数据，不能在额度面板显示';
 
 function Big({ s }: { s: RowSummary }) {
   if (s.kind === 'pct') {

@@ -4,7 +4,7 @@ import { MenuWithHost } from './ManageHost.testUtils';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { act, StrictMode } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
-import type { AccountDelta, AccountEntry, AccountList, AccountLogin, AgyAccountEntry, AgyAccountList, KiroLoginStatus, SessionSummary } from '@cosyee/shared';
+import type { AccountEntry, AccountList, AccountLogin, AgyAccountEntry, AgyAccountList, SessionSummary } from '@cosyee/shared';
 import type { AccountsFocus } from '../setup/open';
 import { accountPage, agySubtitle, agyTitle, apiMapNote, entrySubtitle, entryTitle, planChip } from './AccountMenu';
 import { SessionRow } from './SessionRow';
@@ -12,7 +12,7 @@ import * as motion from '../motion/reduced';
 
 import { withMockQuota } from '../../dev/accountSnapshotMock';
 import { accountStore, useAppAccountSnapshot } from '../../core/accounts';
-import { fixtureDelta, menuFetch } from './accountMenuFixture';
+import { menuFetch } from './accountMenuFixture';
 import { formatAbsoluteTime } from './formatTime';
 
 import { createMockManageClient } from '../../dev/manage/mock';
@@ -158,7 +158,7 @@ describe('entryTitle / entrySubtitle', () => {
 
 describe('AccountMenu 弹层', () => {
   it('只列出有额度数据的账号，按服务商分组，新会话默认账号标出来；底部只有「管理账号」', async () => {
-    routes = { 'GET /api/accounts': () => ({ body: mixedList() }) };
+    routes = { 'seed:claude': () => ({ body: mixedList() }) };
     await openMenu();
     const groups = [...menu()!.querySelectorAll('.cz-qb-grp')].map((g) => g.getAttribute('aria-label'));
     // API 账号没有额度数据，不进看板
@@ -191,12 +191,12 @@ describe('AccountMenu 弹层', () => {
   it('共享快照：显式刷新失败保留额度和采样时间，version 变化和重新打开都不发请求', async () => {
     const soon = Date.now() + 60 * 60_000;
     routes = {
-      'GET /api/accounts': () => ({ body: list([entry({})]) }),
-      'GET /api/usage?account=default': () => ({ body: { at: 1, limits: [
+      'seed:claude': () => ({ body: list([entry({})]) }),
+      'seed:quota:default': () => ({ body: { at: 1, limits: [
         { kind: 'session', percent: 12, severity: 'normal', resetsAt: soon },
       ] } }),
       'POST /api/accounts/refresh': () => ({ status: 500, body: { error: 'private-origin/path' } }),
-      'GET /api/agy-accounts': () => ({ body: { installed: true, list: [], login: null } }),
+      'seed:agy': () => ({ body: { installed: true, list: [], login: null } }),
     };
     const el = (version: number) => <MenuWithHost account={{ name: 'cosyeey', plan: 'Pro' }} version={version} />;
     mount(el(0));
@@ -236,9 +236,9 @@ describe('AccountMenu 弹层', () => {
     const at = Date.now() - 300_000;
     let fail = true;
     routes = {
-      'GET /api/accounts': () => ({ body: list([entry({}), entry({ id: 'slow', name: '慢账号', active: false, isDefault: false })]) }),
-      'GET /api/usage?account=default': () => ({ body: { at, limits: [{ kind: 'session', percent: 12, severity: 'normal', resetsAt: null }] } }),
-      'GET /api/usage?account=slow': () => ({ body: { at, limits: [{ kind: 'session', percent: 30, severity: 'normal', resetsAt: null }] } }),
+      'seed:claude': () => ({ body: list([entry({}), entry({ id: 'slow', name: '慢账号', active: false, isDefault: false })]) }),
+      'seed:quota:default': () => ({ body: { at, limits: [{ kind: 'session', percent: 12, severity: 'normal', resetsAt: null }] } }),
+      'seed:quota:slow': () => ({ body: { at, limits: [{ kind: 'session', percent: 30, severity: 'normal', resetsAt: null }] } }),
       'POST /api/accounts/refresh': body => {
         const snap = accountStore.getSnapshot()!;
         if ((body as { id: string }).id === 'slow') return { body: { revision: snap.revision, delta: null } };
@@ -286,8 +286,8 @@ describe('AccountMenu 弹层', () => {
 
   it.each([undefined, null, {}, 'invalid'])('额度接口 limits 非数组（%j）：不抛错，照常显示账号', async limits => {
     routes = {
-      'GET /api/accounts': () => ({ body: list([entry({})]) }),
-      'GET /api/usage?account=default': () => ({ body: { at: 1, limits } }),
+      'seed:claude': () => ({ body: list([entry({})]) }),
+      'seed:quota:default': () => ({ body: { at: 1, limits } }),
     };
     await openMenu();
     expect(pickOf('cosyeey')).toBeDefined();
@@ -299,16 +299,16 @@ describe('AccountMenu 弹层', () => {
   it('读取额度：有数据的账号按 5h / 7d 各显一条（剩余百分比与倒计时）；读取失败显示「—」；没登录的显示需要登录', async () => {
     const soon = Date.now() + (2 * 60 + 14) * 60_000;
     routes = {
-      'GET /api/accounts': () => ({ body: list([
+      'seed:claude': () => ({ body: list([
         entry({}),
         entry({ id: 'a1', label: '工作', name: 'Bob', active: false, isDefault: false }),
         entry({ id: 'a2', name: null, loggedIn: false, active: false, isDefault: false }),
       ]) }),
-      'GET /api/usage?account=default': () => ({ body: { at: 1, limits: [
+      'seed:quota:default': () => ({ body: { at: 1, limits: [
         { kind: 'session', percent: 32, severity: 'normal', resetsAt: soon },
         { kind: 'weekly', percent: 91, severity: 'warning', resetsAt: null },
       ] } }),
-      'GET /api/usage?account=a1': () => ({ status: 500, body: { error: 'x' } }),
+      'seed:quota:a1': () => ({ status: 500, body: { error: 'x' } }),
     };
     mount(<MenuWithHost account={{ name: 'cosyeey', plan: 'Pro' }} />);
     click(document.querySelector('[aria-label="账户菜单"]')!);
@@ -349,7 +349,7 @@ describe('AccountMenu 弹层', () => {
 
   it('开启退场动效时普通关闭保留看板，切到管理页则立即卸载；Esc 关闭后热开不重读', async () => {
     vi.spyOn(motion, 'motionOK').mockReturnValue(true);
-    routes = { 'GET /api/accounts': () => ({ body: mixedList() }) };
+    routes = { 'seed:claude': () => ({ body: mixedList() }) };
     await openMenu();
     const trigger = document.querySelector<HTMLButtonElement>('[aria-label="账户菜单"]')!;
     const panel = menu()!;
@@ -389,8 +389,8 @@ describe('AccountMenu 弹层', () => {
     const resetsAt = base + 10 * 60_000;
     const clearSpy = vi.spyOn(window, 'clearInterval');
     routes = {
-      'GET /api/accounts': () => ({ body: list([entry({})]) }),
-      'GET /api/usage?account=default': () => ({ body: { at: base, limits: [
+      'seed:claude': () => ({ body: list([entry({})]) }),
+      'seed:quota:default': () => ({ body: { at: base, limits: [
         { kind: 'session', percent: 40, severity: 'normal', resetsAt },
       ] } }),
     };
@@ -415,7 +415,7 @@ describe('AccountMenu 弹层', () => {
 describe('统一管理入口', () => {
   it('从停止提示跳来：直接打开管理面板，定位到账号所在分组和那一行；手动再开时不再定位', async () => {
     routes = {
-      'GET /api/accounts': () => ({ body: list([
+      'seed:claude': () => ({ body: list([
         entry({ id: 'default', name: 'cosyeey' }),
         entry({ id: 'a1', name: '网关', plan: null, active: false, isDefault: false, api: { baseUrl: 'https://gw.example' } } as Partial<AccountEntry>),
         entry({ id: 'k1', name: 'Kiro 号', plan: null, active: false, isDefault: false, loggedIn: false,
@@ -454,8 +454,8 @@ describe('统一管理入口', () => {
       let now = codex({ job: { state: 'running' } });
       let status = 403;
       routes = {
-        'GET /api/accounts': () => ({ body: list([entry({})]) }),
-        'GET /api/codex-accounts': () => ({ body: { installed: false, login: null, list: [] } }),
+        'seed:claude': () => ({ body: list([entry({})]) }),
+        'seed:codex': () => ({ body: { installed: false, login: null, list: [] } }),
         'POST /api/components/codex/update': () => ({ status, body: status === 200 ? now : { error: '仅限本机' } }),
         'GET /api/components': () => ({ body: { list: [now] } }),
       };
@@ -521,7 +521,7 @@ describe('Antigravity 多账号', () => {
   });
 
   it('弹层只列出已登录的 Antigravity 账号（没登录的不出现）；agy 请求失败不影响 Claude', async () => {
-    routes = { 'GET /api/accounts': () => ({ body: list([entry({})]) }) };
+    routes = { 'seed:claude': () => ({ body: list([entry({})]) }) };
     await openMenu();
     expect(menu()!.querySelector('[aria-label="Antigravity"]')).toBeNull();
     expect(picks().length).toBe(1);
@@ -529,8 +529,8 @@ describe('Antigravity 多账号', () => {
     accountStore.clear();
 
     routes = {
-      'GET /api/accounts': () => ({ body: list([entry({})]) }),
-      'GET /api/agy-accounts': () => ({ body: agyList([
+      'seed:claude': () => ({ body: list([entry({})]) }),
+      'seed:agy': () => ({ body: agyList([
         agyEntry({}),
         agyEntry({ id: 'w', label: '工作', active: false }),
         agyEntry({ id: 'x', label: '备用', plan: null, loggedIn: false, active: false }),
@@ -549,8 +549,8 @@ describe('Antigravity 多账号', () => {
 
   it('没有 Antigravity 账号：弹层不显示 Antigravity 分组；管理面板下面留空但保留登录入口', async () => {
     routes = {
-      'GET /api/accounts': () => ({ body: list([entry({})]) }),
-      'GET /api/agy-accounts': () => ({ body: agyList([]) }),
+      'seed:claude': () => ({ body: list([entry({})]) }),
+      'seed:agy': () => ({ body: agyList([]) }),
     };
     await openMenu();
     expect(menu()!.querySelector('[aria-label="Antigravity"]')).toBeNull();
@@ -571,8 +571,8 @@ describe('Antigravity 多账号', () => {
       ],
     };
     routes = {
-      'GET /api/accounts': () => ({ body: list([entry({})]) }),
-      'GET /api/agy-accounts': () => ({ body: agyList([
+      'seed:claude': () => ({ body: list([entry({})]) }),
+      'seed:agy': () => ({ body: agyList([
         agyEntry({ email: 'me@example.com', quota }),
         agyEntry({ id: 'w', label: '工作', email: 'w@example.com', quota: null, plan: null, loggedIn: false, active: false }),
       ]) }),
@@ -600,8 +600,8 @@ describe('Antigravity 多账号', () => {
   it('弹层里的 Antigravity 分组只展示：点击不调用任何切换接口、不关闭弹层、不标选中', async () => {
     const agys = [agyEntry({}), agyEntry({ id: 'w', label: '工作', plan: 'Ultra', active: false, isDefault: false })];
     routes = {
-      'GET /api/accounts': () => ({ body: list([entry({})]) }),
-      'GET /api/agy-accounts': () => ({ body: agyList(agys) }),
+      'seed:claude': () => ({ body: list([entry({})]) }),
+      'seed:agy': () => ({ body: agyList(agys) }),
     };
     await openMenu();
     const row = agyRowOf('工作')!;
@@ -634,7 +634,7 @@ describe('深链 ?add=kiro', () => {
 
   it('带 ?add=kiro 时弹出 Kiro 对话框、不打开菜单，且只删除 add 参数并保留其它参数、hash 和 history.state', async () => {
     routes = {
-      'GET /api/accounts': () => ({ body: list([entry({})]) }),
+      'seed:claude': () => ({ body: list([entry({})]) }),
     };
     window.history.replaceState({ keep: 1 }, '', '/?foo=1&add=kiro&bar=2#sec');
     mount(<MenuWithHost account={{ name: 'cosyeey', plan: 'Pro' }} />);
@@ -653,7 +653,7 @@ describe('深链 ?add=kiro', () => {
 
   it('StrictMode 下带 ?add=kiro 只弹出一个对话框且参数被清', async () => {
     routes = {
-      'GET /api/accounts': () => ({ body: list([entry({})]) }),
+      'seed:claude': () => ({ body: list([entry({})]) }),
     };
     window.history.replaceState(null, '', '/?add=kiro');
     mount(
@@ -673,7 +673,7 @@ describe('深链 ?add=kiro', () => {
 
   it('无参数或 add 为其它值时不弹对话框，也不修改 URL', async () => {
     routes = {
-      'GET /api/accounts': () => ({ body: list([entry({})]) }),
+      'seed:claude': () => ({ body: list([entry({})]) }),
     };
     window.history.replaceState(null, '', '/');
     mount(<MenuWithHost account={{ name: 'cosyeey', plan: 'Pro' }} />);
@@ -694,7 +694,7 @@ describe('深链 ?add=kiro', () => {
 
   it('关闭对话框后重新渲染或重新挂载不再弹出', async () => {
     routes = {
-      'GET /api/accounts': () => ({ body: list([entry({})]) }),
+      'seed:claude': () => ({ body: list([entry({})]) }),
     };
     window.history.replaceState(null, '', '/?add=kiro');
     mount(<MenuWithHost account={{ name: 'cosyeey', plan: 'Pro' }} version={0} />);
@@ -760,7 +760,7 @@ describe('账号悬浮详情卡', () => {
     vi.useFakeTimers();
     const now = Date.now();
     routes = {
-      'GET /api/accounts': () => ({ body: list([
+      'seed:claude': () => ({ body: list([
         entry({ loginExpiresAt: now + 3 * 86_400_000 }),
         entry({ id: 'b', label: '', name: 'Bob', plan: 'Max', active: false, isDefault: false, loginExpiresAt: now + 5 * 86_400_000 }),
         // API 账号没有额度数据，不在看板里
@@ -769,10 +769,10 @@ describe('账号悬浮详情卡', () => {
           models: { alias: { opus: { id: 'glm-4.6', label: 'GLM 4.6' } } },
         } }),
       ]) }),
-      'GET /api/usage?account=b': () => ({ body: { at: now, limits: [
+      'seed:quota:b': () => ({ body: { at: now, limits: [
         { kind: 'weekly', percent: 20, severity: 'normal', resetsAt: now + 2 * 86_400_000 },
       ] } }),
-      'GET /api/usage?account=default': () => ({ body: { at: now, limits: [
+      'seed:quota:default': () => ({ body: { at: now, limits: [
         { kind: 'session', percent: 32, severity: 'normal', resetsAt: now + 3_600_000 },
         { kind: 'weekly', percent: 61, severity: 'normal', resetsAt: now + 86_400_000 },
       ] } }),
@@ -1020,8 +1020,8 @@ describe('账号弹层分组与边界', () => {
 
   it('无分页，按「Claude 订阅 / Kiro → Antigravity」顺序展示；看板只读，点账号不切换', async () => {
     routes = {
-      'GET /api/accounts': () => ({ body: mixedList() }),
-      'GET /api/agy-accounts': () => ({ body: { installed: true, list: [agyItem({})], login: null } satisfies AgyAccountList }),
+      'seed:claude': () => ({ body: mixedList() }),
+      'seed:agy': () => ({ body: { installed: true, list: [agyItem({})], login: null } satisfies AgyAccountList }),
     };
     await openMenu();
     expect(menu()!.querySelector('[role="tablist"]')).toBeNull();
@@ -1046,8 +1046,8 @@ describe('账号弹层分组与边界', () => {
       el.dispatchEvent(ev);
     });
     routes = {
-      'GET /api/accounts': () => ({ body: list([entry({})]) }),
-      'GET /api/agy-accounts': () => ({ body: { installed: true, list: [agyItem({ id: 'g1', label: '工作', email: 'w@example.com',
+      'seed:claude': () => ({ body: list([entry({})]) }),
+      'seed:agy': () => ({ body: { installed: true, list: [agyItem({ id: 'g1', label: '工作', email: 'w@example.com',
         quota: { at: Date.now(), groups: [{ name: 'G', buckets: [{ window: '5h', percent: 42, severity: 'critical', resetsAt: null }] }] } })], login: null } satisfies AgyAccountList }),
     };
     try {
@@ -1073,7 +1073,7 @@ describe('账号弹层分组与边界', () => {
       useAppAccountSnapshot(home);
       return <MenuWithHost account={{ name: '合成账号', plan: 'Pro' }} />;
     }
-    routes = { 'GET /api/accounts': () => ({ body: list([entry({ name: '旧账号' })]) }) };
+    routes = { 'seed:claude': () => ({ body: list([entry({ name: '旧账号' })]) }) };
     mount(<Bootstrap home="first" />);
     await flush();
     click(document.querySelector('[aria-label="账户菜单"]')!);
@@ -1090,7 +1090,7 @@ describe('账号弹层分组与边界', () => {
     act(() => root!.render(<Bootstrap />));
     await flush();
     expect(calls).toEqual([]);
-    routes = { 'GET /api/accounts': () => ({ body: list([entry({ name: '新账号' })]) }) };
+    routes = { 'seed:claude': () => ({ body: list([entry({ name: '新账号' })]) }) };
     act(() => root!.render(<Bootstrap home="second" />));
     await flush();
     expect(pickOf('新账号')).toBeDefined();
@@ -1101,7 +1101,7 @@ describe('账号弹层分组与边界', () => {
   it('快照失败不暴露原错，version 递增不重读，显式重试成功清除旧错误', async () => {
     routes = {
       'GET /api/accounts/snapshot': () => ({ status: 500, body: { error: '临时网络故障' } }),
-      'GET /api/accounts': () => ({ body: list([entry({})]) }),
+      'seed:claude': () => ({ body: list([entry({})]) }),
     };
 
     mount(<MenuWithHost account={{ name: 'cosyeey', plan: 'Pro' }} version={0} />);
@@ -1121,7 +1121,7 @@ describe('账号弹层分组与边界', () => {
   });
 
   it('无可用主账号时显示空态提示与「添加账号」入口，点击打开管理账号面板', async () => {
-    routes = { 'GET /api/accounts': () => ({ body: list([]) }) };
+    routes = { 'seed:claude': () => ({ body: list([]) }) };
     await openMenu();
     const empty = menu()!.querySelector('.cz-acct-pick-empty--action')!;
     expect(empty.textContent).toContain('没有可用的账号');
@@ -1137,14 +1137,14 @@ describe('账号弹层分组与边界', () => {
 describe('账号停用', () => {
   it('弹层的可选列表不含停用账号', async () => {
     routes = {
-      'GET /api/accounts': () => ({
+      'seed:claude': () => ({
         body: list([
           entry({}),
           entry({ id: 'a1', label: '工作', name: 'Bob', active: false, isDefault: false, disabled: true }),
           entry({ id: 'a5', name: 'Carol', active: false, isDefault: false }),
         ]),
       }),
-      'GET /api/agy-accounts': () => ({
+      'seed:agy': () => ({
         body: {
           installed: true,
           list: [

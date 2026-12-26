@@ -239,15 +239,6 @@ export function kiroWindow(info: KiroBalance): QuotaWindow {
   };
 }
 
-/** 最先重置的窗口（没有重置时间的排最后；同时重置时取靠前的） */
-export function nearestWindow(ws: QuotaWindow[]): QuotaWindow | null {
-  let best: QuotaWindow | null = null;
-  for (const w of ws) {
-    if (!best || (w.resetsAt ?? Infinity) < (best.resetsAt ?? Infinity)) best = w;
-  }
-  return best;
-}
-
 /** 剩余百分比（窗口里存的都是已用百分比） */
 export const remainingOf = (w: QuotaWindow): number => Math.max(0, Math.min(100, 100 - w.percent));
 
@@ -272,12 +263,6 @@ export function tightestWindow(ws: QuotaWindow[]): QuotaWindow | null {
 function windowTime(w: QuotaWindow, now = Date.now()) {
   if (w.resetsAt != null && w.resetsAt <= now) return '重置待确认';
   return w.resetText ?? resetShort(w.resetsAt, now);
-}
-
-/** 读屏用的完整说明：「Claude · GPT 5h 剩余 37% · 1小时30分后重置」 */
-export function windowTip(w: QuotaWindow, now?: number): string {
-  const r = windowTime(w, now);
-  return `${w.group ? `${w.group} ` : ''}${w.label} ${w.tip ?? (w.value ? `已用 ${w.value}` : `剩余 ${remainingOf(w)}%`)}${r ? ` · ${r}` : ''}`;
 }
 
 function Bar({ percent, label, text }: { percent: number; label: string; text?: string }) {

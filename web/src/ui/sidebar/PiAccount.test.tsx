@@ -3,8 +3,8 @@ import { MenuWithHost } from './ManageHost.testUtils';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
-import type { AccountList, AccountLogin, AgyAccountList, CodexAccountList, PiAccountEntry, PiAccountList } from '@cosyee/shared';
-import { managerRowOf, managerSection, menuLabelsOf, rowAct } from './managerTestUtils';
+import type { AccountList, AgyAccountList, CodexAccountList, PiAccountEntry, PiAccountList } from '@cosyee/shared';
+import { managerSection } from './managerTestUtils';
 vi.mock('../../core/manageClient', async () => ({ createManageClient: (await import('../../dev/manage/mock')).createMockManageClient }));
 import { menuFetch } from './accountMenuFixture';
 
@@ -52,31 +52,36 @@ const dlg = () => document.querySelector<HTMLElement>('[role="dialog"]')!;
 const btnBy = (text: string) => [...dlg().querySelectorAll<HTMLButtonElement>('button')].find((b) => b.textContent?.trim() === text)!;
 
 describe('Pi 自定义接口管理模型', () => {
-  const endpoint = '/mock/pi-models';
+  const endpoint = '/api/manage/accounts/pi/p1/actions/models-view';
+  const save = '/api/manage/accounts/pi/p1/actions/manage-models';
   const route = `POST ${endpoint}`;
   const mountDialog = () => {
     function Harness() {
       const versions = usePiModelVersions();
       return <><output>{versions.get('p1') ?? 0}</output><PiModelsDialog id="p1" title="测试网关" onClose={vi.fn()} load={async body => {
-        const res = await fetch(endpoint, { method: 'POST', body: JSON.stringify(body) });
+        const saving = body.action === 'save';
+        const payload = saving ? body.range === 'specified' ? { mode: 'list', models: body.models } : { mode: 'auto' }
+          : { preview: body.action === 'preview' };
+        const res = await fetch(saving ? save : endpoint, { method: 'POST', body: JSON.stringify(payload) });
         if (!res.ok) throw new Error('读取失败');
-        return res.json();
+        return saving ? { range: body.range ?? 'auto', models: body.models ?? [] } : res.json();
       }} /></>;
     }
     mount(<Harness />);
   };
   it('预览全量可搜索，指定不能为空，切换模式保留勾选和手填项；只在保存成功后失效缓存', async () => {
-    routes[route] = body => ({ body: { range: 'specified', models: (body as { action: string }).action === 'preview'
+    routes[`POST ${save}`] = () => ({ body: { ok: true } });
+    routes[route] = body => ({ body: { range: 'specified', models: (body as { preview: boolean }).preview
       ? Array.from({ length: 151 }, (_, i) => `m-${i}`) : ['old'] } });
     mountDialog();
     await flush();
-    expect(calls).toEqual([{ method: 'POST', url: endpoint, body: { id: 'p1', action: 'read' } }]);
+    expect(calls).toEqual([{ method: 'POST', url: endpoint, body: { preview: false } }]);
     expect(dlg().querySelector('input[type=password]')).toBeNull();
     click(btnBy('清空选择'));
     expect(btnBy('保存').disabled).toBe(true);
     click(btnBy('重新拉取'));
     await flush();
-    expect(calls[1]?.body).toEqual({ id: 'p1', action: 'preview' });
+    expect(calls[1]).toEqual({ method: 'POST', url: endpoint, body: { preview: true } });
     const search = dlg().querySelector<HTMLInputElement>('[aria-label="搜索模型"]')!;
     type(search, 'M-150');
     expect(dlg().textContent).toContain('m-150');
@@ -89,7 +94,7 @@ describe('Pi 自定义接口管理模型', () => {
     expect(host!.textContent).toBe('0');
     click(btnBy('保存'));
     await flush();
-    expect(calls[2]?.body).toEqual({ id: 'p1', action: 'save', range: 'specified', models: ['m-150', 'local'] });
+    expect(calls[2]).toEqual({ method: 'POST', url: save, body: { mode: 'list', models: ['m-150', 'local'] } });
     expect(host!.textContent).toBe('1');
   });
   it('失败可重试，自动保存不传候选，取消不写入', async () => {
@@ -105,7 +110,7 @@ describe('Pi 自定义接口管理模型', () => {
     expect(dlg().textContent).toContain('拉取失败');
     click(btnBy('保存'));
     await flush();
-    expect(calls[3]?.body).toEqual({ id: 'p1', action: 'save', range: 'auto' });
+    expect(calls[3]).toEqual({ method: 'POST', url: save, body: { mode: 'auto' } });
     expect(dlg().textContent).toContain('保存失败');
     expect(host!.textContent).toBe('0');
     click(btnBy('取消'));
@@ -135,10 +140,9 @@ function stubFetch() {
     const method = init?.method ?? 'GET';
     const body = init?.body ? JSON.parse(String(init.body)) : undefined;
     calls.push({ method, url, body });
-    const wrapped = method === 'POST' && url.endsWith('?accountDelta=1');
-    const key = `${method} ${wrapped ? url.split('?')[0] : url}`;
+    const key = `${method} ${url}`;
     const r = (routes[key] ?? routes[routeKey(key)])?.(body) ?? { status: 404, body: { error: 'not found' } };
-    const result = wrapped && (r.status ?? 200) < 400 ? { value: r.body, revision: 1, delta: null } : r.body;
+    const result = r.body;
     return new Response(JSON.stringify(result), { status: r.status ?? 200 });
   }));
 }
@@ -207,13 +211,13 @@ describe('AccountMenu & AccountManager · Pi 分组', () => {
       login: null,
     };
     routes = {
-      'GET /api/accounts': () => ({ body: accounts }),
-      'GET /api/agy-accounts': () => ({ body: agy }),
-      'GET /api/codex-accounts': () => ({ body: codex }),
-      'GET /api/pi-accounts': () => ({ body: pi }),
-      'GET /api/usage?account=default': () => ({ body: null }),
-      'POST /api/pi-accounts/switch': body => {
-        for (const a of pi.list) a.active = a.id === (body as { id: string }).id;
+      'seed:claude': () => ({ body: accounts }),
+      'seed:agy': () => ({ body: agy }),
+      'seed:codex': () => ({ body: codex }),
+      'seed:pi': () => ({ body: pi }),
+      'seed:quota:default': () => ({ body: null }),
+      'POST /api/manage/active': body => {
+        for (const a of pi.list) a.active = a.id === (body as { accountId: string }).accountId;
         return { body: { ok: true } };
       },
     };

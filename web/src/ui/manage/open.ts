@@ -1,12 +1,28 @@
 import { ACCOUNT_KINDS, ACCOUNT_KIND_ENGINE, isAccountKind } from '@cosyee/shared';
 import { useEffect, useState } from 'react';
-import { ACCOUNT_AUTH_EVENT, normalizeAccountAuthKind, type AccountAuthDetail } from '../sidebar/authProfile';
+import { socket } from '../../core/api';
+import { clearPendingProfiles, recoverProfileBindings, finishProfileBinding, ACCOUNT_AUTH_EVENT, normalizeAccountAuthKind, type AccountAuthDetail } from '../sidebar/authProfile';
 import type { ManageDialogProps } from './ManageDialog';
 
 export const MANAGE_OPEN_EVENT = 'cosyee:manage-open';
 export type ManageTarget = Pick<ManageDialogProps, 'initialTab' | 'initialKind' | 'initialAccount' | 'install' | 'initialLogin'>;
 
-export function useManageRequest() {
+export function useManageRequest(identity?: string) {
+  useEffect(() => {
+    let alive = true;
+    const off = socket.on(message => {
+      if (message.t === 'accounts.login') finishProfileBinding(message.event);
+    });
+    const reconnect = socket.onReconnect(() => {
+      let client: Promise<import('./client').ManageClient> | undefined;
+      void recoverProfileBindings(async id => {
+        client ??= import('../../core/manageClient').then(m => m.createManageClient());
+        const api = await client;
+        return alive ? api.getLogin(id) : null;
+      });
+    });
+    return () => { alive = false; off(); reconnect(); clearPendingProfiles(); };
+  }, [identity]);
   const [request, setRequest] = useState<{ target: ManageTarget; seq: number } | null>(null);
   useEffect(() => {
     const open = (e: Event) => {

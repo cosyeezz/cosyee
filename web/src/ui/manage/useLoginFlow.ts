@@ -187,6 +187,7 @@ export function useLoginFlow(client: ManageClient): UseLoginFlowResult {
     setCancellingIds(new Set(cancellingFlowsRef.current));
   }, []);
 
+  // 重登可接回同一账号正在进行的换位置登录，只核对账号与类型，不要求模式相同。
   const displayedFlow = useRef<Pick<LoginFlowView, 'flowId' | 'targetAccountId' | 'kind'> | null>(null);
   const adoptFlowView = useCallback((
     flowId: string,
@@ -203,7 +204,7 @@ export function useLoginFlow(client: ManageClient): UseLoginFlowResult {
 
     const previous = displayedFlow.current;
     if (view && (view.flowId !== flowId || (previous?.flowId === flowId
-      && (view.mode !== 'relogin' || previous.targetAccountId !== view.targetAccountId || previous.kind !== view.kind)))) {
+      && (view.mode === 'add' || previous.targetAccountId !== view.targetAccountId || previous.kind !== view.kind)))) {
       setLoadingFlow(false);
       setError('登录进度与当前账号不符，请刷新后重试');
       return false;
@@ -215,7 +216,7 @@ export function useLoginFlow(client: ManageClient): UseLoginFlowResult {
 
     if (openFlowIdRef.current === flowId) {
       setLoadingFlow(false);
-      displayedFlow.current = view?.mode === 'relogin'
+      displayedFlow.current = view && view.mode !== 'add'
         ? { flowId, kind: view.kind, targetAccountId: view.targetAccountId } : null;
       setActiveFlow(view);
       if (!view) {
@@ -265,7 +266,7 @@ export function useLoginFlow(client: ManageClient): UseLoginFlowResult {
       if (!mountedRef.current) return null;
       if (windowGenRef.current !== expectedGen) return null;
       if (seq < (appliedFlowSeqRef.current.get(flowId) ?? 0)) return null;
-      if (expectedAccount?.accountId && view && (view.mode !== 'relogin' || view.targetAccountId !== expectedAccount.accountId || view.kind !== expectedAccount.kind || view.flowId !== flowId)) {
+      if (expectedAccount?.accountId && view && (view.mode === 'add' || view.targetAccountId !== expectedAccount.accountId || view.kind !== expectedAccount.kind || view.flowId !== flowId)) {
         openFlowIdRef.current = null;
         setOpenFlowId(null);
         setActiveFlow(null);
