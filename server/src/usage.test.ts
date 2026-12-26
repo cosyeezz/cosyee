@@ -245,6 +245,12 @@ describe('UsageProvider', () => {
     expect(fetcher).toHaveBeenCalledTimes(2);
   });
 
+  it.each([['rejected', 'critical'], ['allowed_warning', 'warning'], ['allowed', 'normal']])('事件状态 %s 在低百分比时记为 %s', (status, severity) => {
+    const provider = new UsageProvider(async () => null, () => 170);
+    provider.mergeEvent({ type: 'rate_limit_event', rate_limit_info: { rateLimitType: 'five_hour', utilization: 0.42, status } }, 160);
+    expect(provider.peek()?.limits).toEqual([{ kind: 'session', percent: 42, severity, resetsAt: null }]);
+  });
+
   it('同刻或更早的多窗口事件不能覆盖先到样本，较新事件合并并保留模型明细', async () => {
     const original: UsageInfo = { at: 150, limits: [
       ...sample(41, 150).limits,

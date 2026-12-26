@@ -5,7 +5,7 @@ import type { DriverSession } from '../contract.js';
 import * as agyHost from '../adapters/agy/host.js';
 import { createPiAdapter } from '../adapters/pi/index.js';
 import * as assemble from './assemble.js';
-import { CONFIG, crashFixture, SID, until } from './crashFixture.js';
+import { CONFIG, crashFixture, SID, until, untilTurn } from './crashFixture.js';
 
 // 主会话启动时停用一个自带工具，之后经 Manager 的正式入口重新打开。
 // 真 Manager、真 DualApplication、真适配器，只有命令行是假的。
@@ -122,12 +122,16 @@ function boot(engine: Family) {
   // Pi 的模型编号带提供方
   const config = { ...CONFIG, ...(engine === 'pi' && { model: 'test/sonnet' }) };
   h.manager['configs']!.set(SID, config);
-  const send = (text: string, isNew = false) =>
-    void h.manager['sendInternal'](SID, h.cwd, text, config, { msgId: crypto.randomUUID(), mode: 'later', isNew });
+  const send = (text: string, isNew = false) => {
+    const msgId = crypto.randomUUID();
+    h.manager['sendInternal'](SID, h.cwd, text, config, { msgId, mode: 'later', isNew });
+    return msgId;
+  };
   const got = (text: string) => f.received().some(t => t.includes(text));
   return { ...h, h, runner, got, send,
     release: () => fs.writeFileSync(release, ''),
-    idle: () => until(() => runner()?.status === 'idle', '会话没有回到空闲'),
+    running: (msgId: string) => untilTurn(h, 'running', msgId, '回合没有开始'),
+    idle: (msgId: string) => untilTurn(h, 'idle', msgId, '会话没有回到空闲'),
     async tools() {
       const session = await h.dual.local.registry.session(SID);
       // 驱动启动时交给命令行的工具清单
@@ -141,28 +145,28 @@ for (const engine of ['codex', 'pi', 'agy'] as const) {
     it(`${engine} 主会话${busy ? '回合进行中' : '空闲时'}重新打开启动时停用的工具，不报错、不关闭、能继续发消息`, async () => {
       const t = boot(engine);
       t.manager.bindSessionToolProfile(SID, { tools: { [TOOL]: false } });
-      t.send('第一条', true);
+      const first = t.send('第一条', true);
       await until(() => t.got('第一条'), '第一条没有送达 ' + JSON.stringify(t.errors));
-      await t.idle();
+      await t.idle(first);
       const runner = t.runner()!;
       const before = await t.tools();
       expect(before.length).toBeGreaterThan(0);
       expect(before).not.toContain(TOOL);
-      if (busy) {
-        t.send('HOLD 第二条');
+      const second = busy && t.send('HOLD 第二条');
+      if (second) {
         await until(() => t.got('HOLD 第二条'), '第二条没有送达');
-        expect(runner.status).not.toBe('idle');
+        await t.running(second);
       }
       const changed = await t.manager.applyToolProfile({ tools: { [TOOL]: true } }, 'session', SID)
         .then(() => 'ok', error => String(error?.message ?? error));
-      if (busy) { t.release(); await t.idle(); }
+      if (second) { t.release(); await t.idle(second); }
       // 误关闭发生在回合结束之后的异步重启里，等够再看。
       await new Promise(done => setTimeout(done, 1_000));
       const state = { changed, same: t.runner() === runner, alive: runner.alive, errors: [...t.errors],
         stop: t.h.stop?.kind ?? null, starts: f.starts().length };
-      t.send('第三条');
+      const third = t.send('第三条');
       await until(() => t.got('第三条'), '第三条没有送达 ' + JSON.stringify(state));
-      await t.idle();
+      await t.idle(third);
       expect(state).toMatchObject({ changed: 'ok', same: true, alive: true, errors: [], stop: null });
       expect(t.errors).toEqual([]);
     }, 40_000);

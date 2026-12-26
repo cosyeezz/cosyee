@@ -745,3 +745,11 @@ export function crashFixture(
 }
 export const until = (check: () => unknown, message = '尚未满足') =>
   vi.waitFor(() => { if (!check()) throw Error(message); }, { timeout: 15_000, interval: 10 });
+
+/** 命令行收到消息早于宿主确认回合开始，只看空闲或忙碌会认成上一轮，要按消息编号等对应那一轮。 */
+export const untilTurn = (h: Pick<Host, 'dual' | 'manager'>, phase: 'running' | 'idle', msgId: string, message: string) =>
+  vi.waitFor(async () => {
+    const state = (await h.dual.local.registry.session(SID)).state();
+    const turn = phase === 'running' ? state.turn : state.lastTurn;
+    if (!turn?.messageIds?.includes(msgId) || h.manager['runners'].get(SID)?.status !== phase) throw Error(message);
+  }, { timeout: 15_000, interval: 10 });
