@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   createMatrixHarness,
   ENGINES,
@@ -749,7 +749,11 @@ const NON_CODEBUDDY_ACP_CASES = (['dsh', 'kirocli'] as const).flatMap(
 describe('7 引擎 × 4 会话模式现状矩阵（11a 固定现状）', () => {
   const cleanups: (() => Promise<void>)[] = [];
 
+  // 外层环境已设超时时产品不会覆盖，先清掉，结果才不随运行环境变。
+  beforeEach(() => { vi.stubEnv('MCP_TOOL_TIMEOUT', undefined); });
+
   afterEach(async () => {
+    vi.unstubAllEnvs();
     while (cleanups.length) await cleanups.pop()!();
   });
 

@@ -426,7 +426,7 @@ export async function createMatrixHarness() {
     return dir;
   };
 
-  // 所有引擎均构造三个账号：acc-first 放第一位且可用但非默认，acc-main 放第二位为默认，acc-delegate 为委派默认
+  // 所有引擎均构造三个账号：acc-first 放第一位且可用但非默认，acc-main 放第二位为默认，acc-delegate 仅对 Claude、Codex、Agy 是委派默认
   const dirs: Record<MatrixEngine, { first: string; main: string; delegate: string }> = {
     claude: { first: await accountDir('claude', 'acc-first'), main: await accountDir('claude', 'acc-main'), delegate: await accountDir('claude', 'acc-delegate') },
     codex: { first: await accountDir('codex', 'acc-first'), main: await accountDir('codex', 'acc-main'), delegate: await accountDir('codex', 'acc-delegate') },
