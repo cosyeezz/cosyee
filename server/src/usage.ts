@@ -119,8 +119,10 @@ export interface VmQuotaBridge {
   namespaceOf(ref: AccountRef): string | null | undefined;
   egressInfo(ref: AccountRef): EgressInfo;
   vmRunning(): Promise<boolean>;
-  quota(ref: AccountRef): Promise<QuotaInfo | null>;
+  quota(ref: AccountRef, signal: AbortSignal): Promise<QuotaInfo | null>;
 }
+
+const VM_QUOTA_TIMEOUT_MS = 20_000;
 
 /**
  * 独立账号的虚拟机额度查询：
@@ -134,19 +136,31 @@ export async function fetchVmQuota(
   accountId: string,
   manual: boolean,
   signal?: AbortSignal,
+  timeoutMs = VM_QUOTA_TIMEOUT_MS,
 ): Promise<QuotaInfo | null> {
   if (!bridge || signal?.aborted) return null;
-  const ref: AccountRef = { machine: 'local', type, accountId };
-  if (!bridge.namespaceOf(ref)) return null;
-  const egress = bridge.egressInfo(ref);
-  if (!vmEgress(egress)) return null;
-  if (manual ? egress.state !== 'ok' && egress.state !== 'idle' : egress.state !== 'ok') return null;
-  if (!(await bridge.vmRunning())) return null;
-  if (signal?.aborted) return null;
+  const controller = new AbortController();
+  const abort = () => controller.abort();
+  const timer = setTimeout(abort, timeoutMs);
+  signal?.addEventListener('abort', abort, { once: true });
+  const cancelled = new Promise<null>(resolve => controller.signal.addEventListener('abort', () => resolve(null), { once: true }));
+  const query = async () => {
+    const ref: AccountRef = { machine: 'local', type, accountId };
+    if (!bridge.namespaceOf(ref)) return null;
+    const egress = bridge.egressInfo(ref);
+    if (!vmEgress(egress)) return null;
+    if (manual ? egress.state !== 'ok' && egress.state !== 'idle' : egress.state !== 'ok') return null;
+    if (!(await bridge.vmRunning()) || controller.signal.aborted) return null;
+    return bridge.quota(ref, controller.signal);
+  };
   try {
-    return await bridge.quota(ref);
+    const result = await Promise.race([query(), cancelled]);
+    return controller.signal.aborted ? null : result;
   } catch {
     return null;
+  } finally {
+    clearTimeout(timer);
+    signal?.removeEventListener('abort', abort);
   }
 }
 

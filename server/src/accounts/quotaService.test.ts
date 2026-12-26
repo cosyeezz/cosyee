@@ -3,7 +3,7 @@ import os from 'node:os';
 import { afterEach, expect, it, vi } from 'vitest';
 import type { UsageInfo } from '@cosyee/shared';
 import { Scheduler } from '../scheduler/engine.js';
-import { fetchIsolatedClaudeQuota, type VmQuotaBridge } from '../usage.js';
+import { fetchVmQuota, fetchIsolatedClaudeQuota, type VmQuotaBridge } from '../usage.js';
 import { AccountService } from './account-service.js';
 import { AccountSnapshotIndex } from './account-snapshot.js';
 import { AccountDatabase } from './database.js';
@@ -102,6 +102,30 @@ it.each([{}, { refresh: true }, { turn: true }])('未运行的虚拟机不启动
   expect(await service.get(key, options)).toMatchObject({ stale: true, sampledAt: at });
   await vi.waitFor(() => expect(bridge.vmRunning).toHaveBeenCalledOnce());
   expect(bridge.quota).not.toHaveBeenCalled(); expect(start).not.toHaveBeenCalled();
+});
+
+it.each(['status', 'abort', 'late'] as const)('桥接总超时、取消与迟到拒绝：%s', async phase => {
+  vi.useFakeTimers();
+  const controller = new AbortController();
+  const running = Promise.withResolvers<boolean>();
+  const late = Promise.withResolvers<null>();
+  const quota = vi.fn((_ref: unknown, _signal: AbortSignal) => late.promise);
+  const bridge: VmQuotaBridge = { namespaceOf: () => 'ns', egressInfo: () => ({ mode: 'proxy', state: 'ok' }),
+    vmRunning: () => running.promise, quota };
+  const work = fetchVmQuota(bridge, 'agy', key.id, true, controller.signal, 50);
+  await vi.advanceTimersByTimeAsync(40);
+  if (phase !== 'status') running.resolve(true);
+  await vi.advanceTimersByTimeAsync(1);
+  if (phase === 'abort') controller.abort();
+  else await vi.advanceTimersByTimeAsync(9);
+  await expect(work).resolves.toBeNull();
+  if (phase === 'status') {
+    running.resolve(true); await Promise.resolve(); expect(quota).not.toHaveBeenCalled();
+  } else {
+    expect(quota.mock.calls[0][1].aborted).toBe(true);
+    late.reject(new Error('late'));
+  }
+  expect(vi.getTimerCount()).toBe(0);
 });
 
 it('100 账号投影，五组各取 20 次平均', () => {
