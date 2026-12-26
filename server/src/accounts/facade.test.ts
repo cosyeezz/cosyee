@@ -1244,3 +1244,720 @@ describe('AccountFacade 数据库事务回滚与 moved_to 成环检测', () => {
     expect(() => db.resolveMovedTo({ family: 'claude', id: 'acc01' })).toThrow(/无迁移目标/);
   });
 });
+
+function createManualDeferred<T = void>() {
+  let resolve!: (val: T | PromiseLike<T>) => void;
+  let reject!: (err: unknown) => void;
+  const promise = new Promise<T>((res, rej) => {
+    resolve = res;
+    reject = rej;
+  });
+  return { promise, resolve, reject };
+}
+
+describe('AccountFacade 返工2（第 1–15 项）', () => {
+  it('第 1 项：handle.done 返回后在 cleanup 挂起期间被取消，放行后绝不写库', async () => {
+    const db = createMemoryDb();
+    openDbs.push(db);
+    const root = createTempDir();
+    tempRoots.push(root);
+
+    const cleanupGate = createManualDeferred<void>();
+    const cleanupEntered = createManualDeferred<void>();
+    const doneGate = createManualDeferred<AdapterLoginOutcome>();
+    let commitCount = 0;
+
+    const facade = createAccountFacade({
+      ...createBaseFacadeDeps(db, { cleanupTimeoutMs: 2000 }),
+      adapterDeps: createFullAdapterDeps(root, db, {
+        claude: {
+          beginLogin: async ctx => {
+            ctx.onWaiting({ url: SYNTH_URL });
+            return {
+              done: doneGate.promise,
+              cancel: async () => {},
+              cleanup: async () => {
+                cleanupEntered.resolve();
+                await cleanupGate.promise;
+              },
+            };
+          },
+        },
+      }),
+    });
+    activeFacades.push(facade);
+
+    const initialCount = db.snapshot().accounts.length;
+    const flow = facade.startLogin({ kind: 'claude', route: { place: 'host' }, label: 'Item1' });
+    await waitFor(() => facade.getLogin(flow.flowId)?.status === 'waiting');
+
+    const stagedDir = [...facade.activeStagingDirs()][0]!;
+    doneGate.resolve({
+      dir: stagedDir,
+      identityHash: sha('item1'),
+      commitAccount: makeCommitAccount(db, 'claude', { onBeforeWrite: () => { commitCount += 1; } }),
+    });
+
+    // 等 runAttempt 进入登录后 cleanup 挂起点
+    await cleanupEntered.promise;
+    const cancelP = facade.cancelLogin(flow.flowId, '取消于清理阶段');
+    cleanupGate.resolve();
+    const res = await cancelP;
+    // 等 runAttempt 恢复后的微任务走完，确保被取消的流程不会在之后误入 finalizeCommit
+    await new Promise(r => setTimeout(r, 20));
+
+    expect(res.status).toBe('failed');
+    expect(commitCount).toBe(0);
+    expect(db.snapshot().accounts.length).toBe(initialCount);
+  });
+
+  it('第 2 项：duplicate 状态下 cancel 正在收尾时并发 resolveDuplicate 绝不进入提交', async () => {
+    const db = createMemoryDb();
+    openDbs.push(db);
+    const root = createTempDir();
+    tempRoots.push(root);
+
+    const hostDir = path.join(root, 'claude', 'host', 'dup2orig');
+    fs.mkdirSync(hostDir, { recursive: true });
+    const sameHash = sha('item2-dup');
+    db.write([{ op: 'add', family: 'claude', place: 'host', account: { id: 'dup2orig', dir: hostDir, label: 'Orig', createdAt: 1, identityHash: sameHash } }]);
+
+    const driver = createDeferredDriver();
+    let commitCount = 0;
+    const facade = createAccountFacade({
+      ...createBaseFacadeDeps(db),
+      adapterDeps: createFullAdapterDeps(root, db, {
+        claude: { beginLogin: driver.beginLogin },
+      }),
+    });
+    activeFacades.push(facade);
+
+    const flow = facade.startLogin({ kind: 'claude', route: { place: 'vm', via: 'direct' }, label: 'Item2' });
+    const d = await waitFor(() => driver.logins[0]);
+    d.resolve({
+      dir: d.ctx.dir,
+      identityHash: sameHash,
+      commitAccount: makeCommitAccount(db, 'claude', { onBeforeWrite: () => { commitCount += 1; } }),
+    });
+    await waitFor(() => facade.getLogin(flow.flowId)?.status === 'duplicate');
+
+    // 同 tick 发起 cancel 与 resolveDuplicate('use-new')
+    const pCancel = facade.cancelLogin(flow.flowId, '同时取消');
+    const pConfirm = facade.resolveDuplicate(flow.flowId, 'use-new');
+    const [rCancel, rConfirm] = await Promise.all([pCancel, pConfirm]);
+
+    expect(rCancel.status).toBe('failed');
+    expect(rConfirm.status).toBe('failed');
+    expect(commitCount).toBe(0);
+    expect(db.get({ family: 'claude', id: 'dup2orig' })?.removedAt).toBeNull();
+  });
+
+  it('第 3 项：登录成功后 cleanup 超时仍照常提交，并记录 warning 与日志', async () => {
+    const db = createMemoryDb();
+    openDbs.push(db);
+    const root = createTempDir();
+    tempRoots.push(root);
+
+    const logs: string[] = [];
+    const doneGate = createManualDeferred<AdapterLoginOutcome>();
+    let capturedDir = '';
+
+    const facade = createAccountFacade({
+      ...createBaseFacadeDeps(db, {
+        cleanupTimeoutMs: 40,
+        log: msg => logs.push(msg),
+      }),
+      adapterDeps: createFullAdapterDeps(root, db, {
+        claude: {
+          beginLogin: async ctx => {
+            capturedDir = ctx.dir;
+            ctx.onWaiting({ url: SYNTH_URL });
+            return {
+              done: doneGate.promise,
+              cancel: async () => {},
+              cleanup: () => new Promise<void>(() => {}),
+            };
+          },
+        },
+      }),
+    });
+    activeFacades.push(facade);
+
+    const flow = facade.startLogin({ kind: 'claude', route: { place: 'host' }, label: 'Item3' });
+    await waitFor(() => facade.getLogin(flow.flowId)?.status === 'waiting');
+    doneGate.resolve({
+      dir: capturedDir,
+      identityHash: sha('item3'),
+      commitAccount: makeCommitAccount(db, 'claude'),
+    });
+
+    const done = await waitFor(() => {
+      const v = facade.getLogin(flow.flowId);
+      return v && v.status === 'done' ? v : null;
+    });
+    expect(done.warning).toMatch(/超时/);
+    expect(logs.some(m => m.includes('post-login-cleanup-incomplete'))).toBe(true);
+    expect(db.get({ family: 'claude', id: done.accountId! })).toBeTruthy();
+  });
+
+  it('第 4 项：cancel 抛错或超时后仍调用 cleanup，且确认不了进程结束时保留带标记暂存目录', async () => {
+    const db = createMemoryDb();
+    openDbs.push(db);
+    const root = createTempDir();
+    tempRoots.push(root);
+
+    const vmCtrl = createFakeVmHost('stopped');
+    const vmLifecycle = createTrackedVmLifecycle(vmCtrl.host);
+
+    // 4a：cancel 抛错
+    let cleanupCallsA = 0;
+    let dirA = '';
+    const facadeA = createAccountFacade({
+      ...createBaseFacadeDeps(db, { vmLifecycle, cleanupTimeoutMs: 50 }),
+      adapterDeps: createFullAdapterDeps(root, db, {
+        claude: {
+          beginLogin: async ctx => {
+            dirA = ctx.dir;
+            ctx.onWaiting({ url: SYNTH_URL });
+            return {
+              done: new Promise<AdapterLoginOutcome>(() => {}),
+              cancel: async () => { throw new Error('kill failed'); },
+              cleanup: async () => { cleanupCallsA += 1; },
+            };
+          },
+        },
+      }),
+    });
+    activeFacades.push(facadeA);
+
+    const fA = facadeA.startLogin({ kind: 'claude', route: { place: 'vm', via: 'direct' }, label: 'Item4a' });
+    await waitFor(() => facadeA.getLogin(fA.flowId)?.status === 'waiting');
+    const rA = await facadeA.cancelLogin(fA.flowId);
+    expect(rA.status).toBe('failed');
+    expect(cleanupCallsA).toBe(1);
+    expect(vmLifecycle.activeLeases()).toBe(0);
+    expect(fs.existsSync(dirA)).toBe(true);
+    expect(hasStagingMarker(dirA)).toBe(true);
+
+    // 4b：cancel 超时挂住
+    let cleanupCallsB = 0;
+    let dirB = '';
+    const facadeB = createAccountFacade({
+      ...createBaseFacadeDeps(db, { vmLifecycle, cleanupTimeoutMs: 40 }),
+      adapterDeps: createFullAdapterDeps(root, db, {
+        claude: {
+          beginLogin: async ctx => {
+            dirB = ctx.dir;
+            ctx.onWaiting({ url: SYNTH_URL });
+            return {
+              done: new Promise<AdapterLoginOutcome>(() => {}),
+              cancel: () => new Promise<void>(() => {}),
+              cleanup: async () => { cleanupCallsB += 1; },
+            };
+          },
+        },
+      }),
+    });
+    activeFacades.push(facadeB);
+
+    const fB = facadeB.startLogin({ kind: 'claude', route: { place: 'vm', via: 'direct' }, label: 'Item4b' });
+    await waitFor(() => facadeB.getLogin(fB.flowId)?.status === 'waiting');
+    const rB = await facadeB.cancelLogin(fB.flowId);
+    expect(rB.status).toBe('failed');
+    expect(cleanupCallsB).toBe(1);
+    expect(vmLifecycle.activeLeases()).toBe(0);
+    expect(fs.existsSync(dirB)).toBe(true);
+    expect(hasStagingMarker(dirB)).toBe(true);
+    await vmLifecycle.shutdown();
+  });
+
+  it('第 5 项：并发两次 updateLoginRoute 第二次被拒；旧尝试晚到的 lease 只释放自己不破坏新尝试', async () => {
+    const db = createMemoryDb();
+    openDbs.push(db);
+    const root = createTempDir();
+    tempRoots.push(root);
+
+    // 5a：并发两次 updateLoginRoute
+    const driver = createDeferredDriver();
+    const facadeA = createAccountFacade({
+      ...createBaseFacadeDeps(db, {
+        checkRoute: route =>
+          route.place === 'vm' && route.via === 'node'
+            ? { ok: false, code: 'node-down', reason: '节点离线' }
+            : { ok: true },
+      }),
+      adapterDeps: createFullAdapterDeps(root, db, {
+        claude: { beginLogin: driver.beginLogin },
+      }),
+    });
+    activeFacades.push(facadeA);
+
+    const fA = facadeA.startLogin({ kind: 'claude', route: { place: 'vm', via: 'node', nodeId: 'n1' }, label: 'Item5a' });
+    await waitFor(() => facadeA.getLogin(fA.flowId)?.status === 'node-down');
+
+    const p1 = facadeA.updateLoginRoute(fA.flowId, { place: 'host' });
+    await expect(facadeA.updateLoginRoute(fA.flowId, { place: 'vm', via: 'direct' })).rejects.toThrow(/节点不可用/);
+    await p1;
+    await facadeA.cancelLogin(fA.flowId);
+
+    // 5b：旧尝试在 acquire 挂起期间被取消，晚到返回后释放自己拿到的 lease
+    const acquireGate = createManualDeferred<VmLease>();
+    const acquireEntered = createManualDeferred<void>();
+    let lateLeaseReleased = false;
+    const fakeVmLifecycle: VmLifecycle = {
+      async acquire() {
+        acquireEntered.resolve();
+        return acquireGate.promise;
+      },
+      status: () => ({ kind: 'wsl2', state: 'running' }),
+      onStatus: () => () => {},
+      policy: () => ({ resident: false, idleMinutes: 10 }),
+      setPolicy: async () => {},
+      start: async () => {},
+      stop: async () => {},
+      shutdown: async () => {},
+    };
+    const facadeB = createAccountFacade({
+      ...createBaseFacadeDeps(db, { vmLifecycle: fakeVmLifecycle }),
+      adapterDeps: createFullAdapterDeps(root, db),
+    });
+    activeFacades.push(facadeB);
+
+    const fB = facadeB.startLogin({ kind: 'claude', route: { place: 'vm', via: 'direct' }, label: 'Item5b' });
+    await acquireEntered.promise;
+    await facadeB.cancelLogin(fB.flowId);
+    acquireGate.resolve({
+      release() {
+        lateLeaseReleased = true;
+      },
+    });
+    await waitFor(() => lateLeaseReleased);
+    expect(lateLeaseReleased).toBe(true);
+  });
+
+  it('第 6 项：activeStagingDirs 与 cleanupStagingDirs 在大小写不同路径下仍准确避让活跃目录', async () => {
+    const db = createMemoryDb();
+    openDbs.push(db);
+    const root = createTempDir();
+    tempRoots.push(root);
+
+    const driver = createDeferredDriver();
+    const facade = createAccountFacade({
+      ...createBaseFacadeDeps(db),
+      adapterDeps: createFullAdapterDeps(root, db, {
+        claude: { beginLogin: driver.beginLogin },
+      }),
+    });
+    activeFacades.push(facade);
+
+    const f = facade.startLogin({ kind: 'claude', route: { place: 'host' }, label: 'Item6' });
+    const d = await waitFor(() => driver.logins[0]);
+    const hostRoot = path.join(root, 'claude', 'host');
+    const dirName = path.basename(d.ctx.dir);
+
+    // 直接传入 facade.activeStagingDirs()
+    const res1 = cleanupStagingDirs({
+      roots: [hostRoot],
+      family: 'claude',
+      db,
+      activeDirs: facade.activeStagingDirs(),
+    });
+    expect(res1.cleaned).toEqual([]);
+    expect(res1.skipped.some(s => s.name === dirName && s.reason === 'active-login')).toBe(true);
+    expect(fs.existsSync(d.ctx.dir)).toBe(true);
+
+    // 传入大小写反转的路径（模拟 Windows 盘符或目录名大小写差异）
+    const flipped = d.ctx.dir.replace(/^[a-zA-Z]:/, m => (m === m.toUpperCase() ? m.toLowerCase() : m.toUpperCase()));
+    const res2 = cleanupStagingDirs({
+      roots: [hostRoot],
+      family: 'claude',
+      db,
+      activeDirs: new Set([flipped]),
+    });
+    expect(res2.cleaned).toEqual([]);
+    expect(res2.skipped.some(s => s.name === dirName && s.reason === 'active-login')).toBe(true);
+    expect(fs.existsSync(d.ctx.dir)).toBe(true);
+
+    await facade.cancelLogin(f.flowId);
+  });
+
+  it('第 7 项：dispose 等待挂起的 commitPromise 受 cleanupTimeoutMs 上限保护，超时返回且不删目录', async () => {
+    const db = createMemoryDb();
+    openDbs.push(db);
+    const root = createTempDir();
+    tempRoots.push(root);
+
+    const logs: string[] = [];
+    const driver = createDeferredDriver();
+    const bindingEntered = createManualDeferred<void>();
+
+    const facade = createAccountFacade({
+      ...createBaseFacadeDeps(db, {
+        cleanupTimeoutMs: 40,
+        log: msg => logs.push(msg),
+        setNetworkBinding: () => {
+          bindingEntered.resolve();
+          return new Promise<void>(() => {});
+        },
+      }),
+      adapterDeps: createFullAdapterDeps(root, db, {
+        claude: { beginLogin: driver.beginLogin },
+      }),
+    });
+
+    const f = facade.startLogin({ kind: 'claude', route: { place: 'vm', via: 'direct' }, label: 'Item7' });
+    const d = await waitFor(() => driver.logins[0]);
+    d.resolve({ dir: d.ctx.dir, identityHash: sha('item7'), commitAccount: makeCommitAccount(db, 'claude') });
+    await bindingEntered.promise;
+
+    const startedAt = Date.now();
+    await facade.dispose();
+    expect(Date.now() - startedAt).toBeLessThan(1000);
+    expect(logs.some(m => m.includes('dispose-commit-timeout'))).toBe(true);
+    expect(fs.existsSync(d.ctx.dir)).toBe(true);
+  });
+
+  it('第 8/9 项：同账号并发重登抛出 LoginInProgressFault，登录期间移除/换位置/重复替换均被拒绝，换位置自提交排除自身', async () => {
+    const db = createMemoryDb();
+    openDbs.push(db);
+    const root = createTempDir();
+    tempRoots.push(root);
+
+    const driver = createDeferredDriver();
+    const facade = createAccountFacade({
+      ...createBaseFacadeDeps(db),
+      adapterDeps: createFullAdapterDeps(root, db, {
+        claude: { beginLogin: driver.beginLogin },
+      }),
+    });
+    activeFacades.push(facade);
+
+    const accDir = path.join(root, 'claude', 'host', 'acc89');
+    fs.mkdirSync(accDir, { recursive: true });
+    const idHash = sha('acc89-id');
+    db.write([{ op: 'add', family: 'claude', place: 'host', account: { id: 'acc89', dir: accDir, label: 'A89', createdAt: 1, identityHash: idHash } }]);
+
+    // 发起换位置流程（host -> vm）
+    const reloc = await facade.setRoute('acc89', { place: 'vm', via: 'direct' }, 'claude');
+    expect(reloc.status).toBe('login-started');
+    if (reloc.status !== 'login-started') throw new Error('expected login-started');
+    const relocFlowId = reloc.flow.flowId;
+    const dReloc = await waitFor(() => driver.logins[0]);
+
+    // 第 8 项：再对同一账号发起重登，拒绝且可取到 LoginInProgressInfo
+    let caught: unknown;
+    try {
+      facade.startLogin({ kind: 'claude', accountId: 'acc89', route: { place: 'host' } });
+    } catch (err) {
+      caught = err;
+    }
+    expect(caught).toBeInstanceOf(LoginInProgressFault);
+    expect(getLoginInProgressInfo(caught)).toEqual({
+      code: 'login-in-progress',
+      flowId: relocFlowId,
+      message: expect.stringContaining(relocFlowId),
+    });
+
+    // 第 9 项：previewRemove / remove / setRoute 均拒绝并带出进行中流程
+    const preview = facade.previewRemove('acc89', 'claude');
+    expect(preview.canRemove).toBe(false);
+    expect(preview.reasons.some(r => r.includes(relocFlowId))).toBe(true);
+    await expect(facade.remove('acc89', 'claude')).rejects.toThrow(new RegExp(relocFlowId));
+    await expect(facade.setRoute('acc89', { place: 'vm', via: 'direct' }, 'claude')).rejects.toThrow(new RegExp(relocFlowId));
+
+    // 第 9 项：另一笔新登录命中 duplicate 指向 acc89，在 reloc 进行期间拒绝替换
+    const fDup = facade.startLogin({ kind: 'claude', route: { place: 'vm', via: 'direct' }, label: 'Dup89' });
+    const dDup = await waitFor(() => driver.logins[1]);
+    dDup.resolve({ dir: dDup.ctx.dir, identityHash: idHash, commitAccount: makeCommitAccount(db, 'claude') });
+    await waitFor(() => facade.getLogin(fDup.flowId)?.status === 'duplicate');
+    await expect(facade.resolveDuplicate(fDup.flowId, 'use-new')).rejects.toThrow(new RegExp(relocFlowId));
+    await facade.resolveDuplicate(fDup.flowId, 'discard');
+
+    // 第 9 项：换位置流程自己提交时排除自身 flowId，正常完成
+    dReloc.resolve({ dir: dReloc.ctx.dir, identityHash: idHash, commitAccount: makeCommitAccount(db, 'claude') });
+    const relocDone = await waitFor(() => {
+      const v = facade.getLogin(relocFlowId);
+      return v && v.status === 'done' ? v : null;
+    });
+    expect(relocDone.accountId).toBeTruthy();
+  });
+
+  it('第 10 项：setRoute 目标处已有可见活跃同身份账号时返回 duplicate（不启 VM 不建目录）；onDuplicate 切换并校验目标停用', async () => {
+    const db = createMemoryDb();
+    openDbs.push(db);
+    const root = createTempDir();
+    tempRoots.push(root);
+
+    let vmAcquireCount = 0;
+    const vmCtrl = createFakeVmHost('stopped');
+    const baseVm = createTrackedVmLifecycle(vmCtrl.host);
+    const countingVm: VmLifecycle = {
+      ...baseVm,
+      acquire(use, opts) {
+        vmAcquireCount += 1;
+        return baseVm.acquire(use, opts);
+      },
+    };
+
+    const facade = createAccountFacade({
+      ...createBaseFacadeDeps(db, { vmLifecycle: countingVm }),
+      adapterDeps: createFullAdapterDeps(root, db),
+    });
+    activeFacades.push(facade);
+
+    const sameHash = sha('item10-same');
+    const dirH = path.join(root, 'claude', 'host', 'acch10');
+    const dirV = path.join(root, 'claude', 'vm', 'accv10');
+    fs.mkdirSync(dirH, { recursive: true });
+    fs.mkdirSync(dirV, { recursive: true });
+    db.write([
+      { op: 'add', family: 'claude', place: 'host', account: { id: 'acch10', dir: dirH, label: 'H10', createdAt: 1, identityHash: sameHash } },
+      { op: 'add', family: 'claude', place: 'vm', account: { id: 'accv10', dir: dirV, label: 'V10', createdAt: 2, identityHash: sameHash } },
+      { op: 'active', family: 'claude', id: 'acch10' },
+    ]);
+
+    // 未带 onDuplicate：立即返回 duplicate，不启 VM、不建目录
+    const resDup = await facade.setRoute('acch10', { place: 'vm', via: 'direct' }, 'claude');
+    expect(resDup).toEqual({ status: 'duplicate', existingAccountId: 'accv10', existingPlace: 'vm' });
+    expect(vmAcquireCount).toBe(0);
+    expect(facade.activeStagingDirs().size).toBe(0);
+
+    // 目标账号处于停用且原账号为默认账号 → 给出清晰中文错误
+    db.write([{ op: 'patch', key: { family: 'claude', id: 'accv10' }, patch: { disabled: true } }]);
+    await expect(
+      facade.setRoute('acch10', { place: 'vm', via: 'direct' }, 'claude', { onDuplicate: 'use-existing' }),
+    ).rejects.toThrow(/已停用/);
+
+    // 启用目标账号后带 onDuplicate: 'use-existing' → 单事务切换到 accv10
+    db.write([{ op: 'patch', key: { family: 'claude', id: 'accv10' }, patch: { disabled: false } }]);
+    const resSwitch = await facade.setRoute('acch10', { place: 'vm', via: 'direct' }, 'claude', { onDuplicate: 'use-existing' });
+    expect(resSwitch).toEqual({
+      status: 'restored',
+      accountId: 'accv10',
+      previousAccountId: 'acch10',
+      route: { place: 'vm', via: 'direct' },
+    });
+    expect(db.get({ family: 'claude', id: 'acch10' })?.movedTo).toBe('accv10');
+    expect(db.snapshot().active.claude).toBe('accv10');
+    await baseVm.shutdown();
+  });
+
+  it('第 11 项：换位置登录身份不一致时失败并删暂存目录、原账号不变；任一方无身份时允许', async () => {
+    const db = createMemoryDb();
+    openDbs.push(db);
+    const root = createTempDir();
+    tempRoots.push(root);
+
+    const driver = createDeferredDriver();
+    const facade = createAccountFacade({
+      ...createBaseFacadeDeps(db),
+      adapterDeps: createFullAdapterDeps(root, db, {
+        claude: { beginLogin: driver.beginLogin },
+      }),
+    });
+    activeFacades.push(facade);
+
+    const dirH = path.join(root, 'claude', 'host', 'acc11h');
+    fs.mkdirSync(dirH, { recursive: true });
+    db.write([
+      { op: 'add', family: 'claude', place: 'host', account: { id: 'acc11h', dir: dirH, label: 'H11', createdAt: 1, identityHash: sha('user-a') } },
+    ]);
+
+    // 身份不一致 → 失败且删暂存目录、原账号不变
+    const r1 = await facade.setRoute('acc11h', { place: 'vm', via: 'direct' }, 'claude');
+    if (r1.status !== 'login-started') throw new Error('expected login-started');
+    const d1 = await waitFor(() => driver.logins[0]);
+    d1.resolve({ dir: d1.ctx.dir, identityHash: sha('user-b'), commitAccount: makeCommitAccount(db, 'claude') });
+    const f1 = await waitFor(() => {
+      const v = facade.getLogin(r1.flow.flowId);
+      return v && v.status === 'failed' ? v : null;
+    });
+    expect(f1.error).toContain('登录的不是同一个账号');
+    expect(fs.existsSync(d1.ctx.dir)).toBe(false);
+    expect(db.get({ family: 'claude', id: 'acc11h' })?.removedAt).toBeNull();
+
+    // 新登录无身份（identityHash === null）→ 允许完成
+    const r2 = await facade.setRoute('acc11h', { place: 'vm', via: 'direct' }, 'claude');
+    if (r2.status !== 'login-started') throw new Error('expected login-started');
+    const d2 = await waitFor(() => driver.logins[1]);
+    d2.resolve({ dir: d2.ctx.dir, identityHash: null, commitAccount: makeCommitAccount(db, 'claude') });
+    const f2 = await waitFor(() => {
+      const v = facade.getLogin(r2.flow.flowId);
+      return v && v.status === 'done' ? v : null;
+    });
+    expect(f2.accountId).toBeTruthy();
+  });
+
+  it('第 12 项：换位置登录期间目标处并发新增同身份账号，登录成功后停在 duplicate 而不抛错', async () => {
+    const db = createMemoryDb();
+    openDbs.push(db);
+    const root = createTempDir();
+    tempRoots.push(root);
+
+    const driver = createDeferredDriver();
+    const vmCtrl = createFakeVmHost('stopped');
+    const vmLifecycle = createTrackedVmLifecycle(vmCtrl.host);
+    const facade = createAccountFacade({
+      ...createBaseFacadeDeps(db, { vmLifecycle }),
+      adapterDeps: createFullAdapterDeps(root, db, {
+        claude: { beginLogin: driver.beginLogin },
+      }),
+    });
+    activeFacades.push(facade);
+
+    const sameHash = sha('item12-race');
+    const dirH = path.join(root, 'claude', 'host', 'acc12h');
+    fs.mkdirSync(dirH, { recursive: true });
+    db.write([
+      { op: 'add', family: 'claude', place: 'host', account: { id: 'acc12h', dir: dirH, label: 'H12', createdAt: 1, identityHash: sameHash } },
+    ]);
+
+    const reloc = await facade.setRoute('acc12h', { place: 'vm', via: 'direct' }, 'claude');
+    if (reloc.status !== 'login-started') throw new Error('expected login-started');
+    const d = await waitFor(() => driver.logins[0]);
+
+    // 登录期间，目标处并发写入了同身份账号
+    const dirV = path.join(root, 'claude', 'vm', 'acc12v');
+    fs.mkdirSync(dirV, { recursive: true });
+    db.write([
+      { op: 'add', family: 'claude', place: 'vm', account: { id: 'acc12v', dir: dirV, label: 'V12', createdAt: 2, identityHash: sameHash } },
+    ]);
+
+    d.resolve({ dir: d.ctx.dir, identityHash: sameHash, commitAccount: makeCommitAccount(db, 'claude') });
+    const dupView = await waitFor(() => {
+      const v = facade.getLogin(reloc.flow.flowId);
+      return v && v.status === 'duplicate' ? v : null;
+    });
+    expect(dupView.duplicate?.existingAccountId).toBe('acc12v');
+    expect(vmLifecycle.activeLeases()).toBe(0);
+    expect(fs.existsSync(d.ctx.dir)).toBe(true);
+
+    await facade.resolveDuplicate(reloc.flow.flowId, 'discard');
+    expect(fs.existsSync(d.ctx.dir)).toBe(false);
+    await vmLifecycle.shutdown();
+  });
+
+  it('第 13 项：relogin 与 setRoute 恢复绝不回落到 rootDir；default 走 defaultAccountDir，非 default 缺 dir 报错', async () => {
+    const db = createMemoryDb();
+    openDbs.push(db);
+    const root = createTempDir();
+    tempRoots.push(root);
+
+    const defaultHome = path.join(root, 'claude-real-default');
+    fs.mkdirSync(defaultHome, { recursive: true });
+    const inspectedDirs: string[] = [];
+    const driver = createDeferredDriver();
+
+    const facade = createAccountFacade({
+      ...createBaseFacadeDeps(db),
+      adapterDeps: createFullAdapterDeps(root, db, {
+        claude: {
+          defaultAccountDir: () => defaultHome,
+          beginLogin: driver.beginLogin,
+          inspectDir: async dir => {
+            inspectedDirs.push(dir);
+            return { loggedIn: true, identityHash: sha('def13') };
+          },
+        },
+      }),
+    });
+    activeFacades.push(facade);
+
+    // 13a：重登 default 必须传入 defaultAccountDir，绝不是 rootDir('host')
+    const fRelogin = facade.startLogin({ kind: 'claude', accountId: 'default', route: { place: 'host' } });
+    const d = await waitFor(() => driver.logins[0]);
+    expect(d.ctx.dir).toBe(defaultHome);
+    expect(d.ctx.dir).not.toBe(path.join(root, 'claude', 'host'));
+    await facade.cancelLogin(fRelogin.flowId);
+
+    // 13b：换回本机检查隐藏 default 必须传入 defaultAccountDir
+    const vmDir = path.join(root, 'claude', 'vm', 'vm13acc');
+    fs.mkdirSync(vmDir, { recursive: true });
+    db.write([
+      { op: 'patch', key: { family: 'claude', id: 'default' }, patch: { identityHash: sha('def13') } },
+      { op: 'add', family: 'claude', place: 'vm', account: { id: 'vm13acc', dir: vmDir, label: 'V13', createdAt: 1, identityHash: sha('def13') } },
+      { op: 'replaceMoved', from: { family: 'claude', id: 'default' }, to: { family: 'claude', id: 'vm13acc' }, at: 2, hideIdentity: sha('def13') },
+    ]);
+    const restored = await facade.setRoute('vm13acc', { place: 'host' }, 'claude');
+    expect(restored.status).toBe('restored');
+    expect(inspectedDirs).toEqual([defaultHome]);
+
+    // 13c：非默认账号 dir 为空时直接报错，绝不回落到 rootDir
+    const brokenDir = path.join(root, 'claude', 'host', 'broken13');
+    fs.mkdirSync(brokenDir, { recursive: true });
+    db.write([
+      { op: 'add', family: 'claude', place: 'host', account: { id: 'broken13', dir: brokenDir, label: 'B13', createdAt: 3 } },
+    ]);
+    // 模拟旧库脏行：构造缺少 dir 的快照
+    const origSnap = db.snapshot.bind(db);
+    const snapSpy = vi.spyOn(db, 'snapshot').mockImplementation(() => {
+      const s = origSnap();
+      return {
+        ...s,
+        accounts: s.accounts.map(a => (a.id === 'broken13' ? { ...a, dir: undefined as unknown as string } : a)),
+      };
+    });
+    try {
+      expect(() => facade.startLogin({ kind: 'claude', accountId: 'broken13', route: { place: 'host' } })).toThrow(/缺少目录路径/);
+    } finally {
+      snapSpy.mockRestore();
+    }
+  });
+
+  it('第 14/15 项：VM 先写网络绑定后写库失败时，新账号清绑定、重登恢复原绑定', async () => {
+    const db = createMemoryDb();
+    openDbs.push(db);
+    const root = createTempDir();
+    tempRoots.push(root);
+
+    const bindings = new Map<string, Route>();
+    const cleared: AccountRef[] = [];
+    const driver = createDeferredDriver();
+    const routeResolver = createDefaultRouteResolver(db, bindings);
+
+    const facade = createAccountFacade({
+      ...createBaseFacadeDeps(db, {
+        routeResolver,
+        setNetworkBinding: (ref, route) => {
+          bindings.set(`${ref.type}:${ref.accountId}`, { ...route });
+        },
+        clearNetworkBinding: ref => {
+          cleared.push(ref);
+          bindings.delete(`${ref.type}:${ref.accountId}`);
+        },
+      }),
+      adapterDeps: createFullAdapterDeps(root, db, {
+        claude: { beginLogin: driver.beginLogin },
+      }),
+    });
+    activeFacades.push(facade);
+
+    // 15a：新账号写库失败 → 清除本次新写的网络绑定
+    const fNew = facade.startLogin({ kind: 'claude', route: { place: 'vm', via: 'node', nodeId: 'n1' }, label: 'RollbackNew' });
+    const dNew = await waitFor(() => driver.logins[0]);
+    dNew.resolve({
+      dir: dNew.ctx.dir,
+      identityHash: sha('rb-new'),
+      commitAccount: () => { throw new Error('sqlite busy'); },
+    });
+    await waitFor(() => facade.getLogin(fNew.flowId)?.status === 'failed');
+    expect(cleared.some(r => r.accountId === dNew.ctx.accountId)).toBe(true);
+    expect(bindings.has(`claude:${dNew.ctx.accountId}`)).toBe(false);
+
+    // 15b：VM 重登改出口后写库失败 → 恢复原网络绑定
+    const vmDir = path.join(root, 'claude', 'vm', 'vm15acc');
+    fs.mkdirSync(vmDir, { recursive: true });
+    db.write([{ op: 'add', family: 'claude', place: 'vm', account: { id: 'vm15acc', dir: vmDir, label: 'VM15', createdAt: 1 } }]);
+    bindings.set('claude:vm15acc', { place: 'vm', via: 'node', nodeId: 'n1' });
+
+    const fRelogin = facade.startLogin({ kind: 'claude', accountId: 'vm15acc', route: { place: 'vm', via: 'direct' } });
+    const dRelogin = await waitFor(() => driver.logins[1]);
+    dRelogin.resolve({
+      dir: vmDir,
+      identityHash: sha('rb-relogin'),
+      commitAccount: () => { throw new Error('sqlite write failed'); },
+    });
+    await waitFor(() => facade.getLogin(fRelogin.flowId)?.status === 'failed');
+    expect(bindings.get('claude:vm15acc')).toEqual({ place: 'vm', via: 'node', nodeId: 'n1' });
+  });
+});
