@@ -23,6 +23,10 @@ export class OrphanChecks {
     return proc ? () => this.scheduleOrphanCheck(job, gen, proc) : null;
   }
 
+  private closed(): boolean {
+    return this.h.disposed() || this.h.closing();
+  }
+
   cancelAll(): void {
     for (const t of this.orphanTimers) clearTimeout(t);
     this.orphanTimers.clear();
@@ -48,7 +52,7 @@ export class OrphanChecks {
    * 共享进程给过其他任务时分不清子进程是谁的，两次快照后各核对一次，不再独有就放弃，宁漏勿误。
    */
   private scheduleOrphanCheck(job: Job, gen: Gen, { pid, sole }: { pid: number; sole?(): boolean }): void {
-    if (!this.o.onOrphans || this.h.disposed() || this.h.closing()) return;
+    if (!this.o.onOrphans || this.closed()) return;
     const sessionId = this.o.sessionId ?? '';
     const jobId = gen.jobId;
     const conversationId = job.conversationId;
@@ -60,9 +64,10 @@ export class OrphanChecks {
       let before: ProcessInfo[];
       let rootCmd: string | undefined;
       try {
-        if (listDesc) before = await listDesc(pid);
+        const all = listDesc ? await listDesc(pid) : await listProcs();
+        if (this.closed()) return;
+        if (listDesc) before = all;
         else {
-          const all = await listProcs();
           rootCmd = all.find((p) => p.pid === pid)?.cmd;
           before = collectDescendants(pid, all);
         }
@@ -74,10 +79,10 @@ export class OrphanChecks {
       const since = gen.firstToolAt;
       if (since === undefined) return;
       before = before.filter((p) => p.pid !== pid && p.startedAt !== undefined && p.startedAt >= since - 2000);
-      if (!before.length || this.h.disposed()) return;
+      if (!before.length || this.closed()) return;
       const timer = setTimeout(() => {
         this.orphanTimers.delete(timer);
-        if (this.h.disposed()) return;
+        if (this.closed()) return;
         void (async () => {
           let after: ProcessInfo[];
           try {
@@ -85,7 +90,7 @@ export class OrphanChecks {
           } catch {
             return;
           }
-          if (this.h.disposed() || sole?.() === false) return;
+          if (this.closed() || sole?.() === false) return;
           const afterByPid = new Map(after.map((p) => [p.pid, p]));
           // 后端进程还活着（池化复用的 CLI）时，仍挂在它进程树下的是它自己的常驻辅助进程或在跑的工具
           // （如 CodeBuddy 的 sandbox-center.exe、工具 bash），随 CLI 回收一起杀，不算孤儿；只报已脱离进程树的

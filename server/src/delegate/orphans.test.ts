@@ -20,9 +20,10 @@ function setup(attached = false) {
   job.gen.activeBackendSessionId = 'session';
   job.gen.firstToolAt = 10000;
   const onOrphans = vi.fn();
-  const checks = new OrphanChecks({ listProcesses, onOrphans }, { now: Date.now, disposed: () => false, closing: () => false });
+  const closing = vi.fn(() => false);
+  const checks = new OrphanChecks({ listProcesses, onOrphans }, { now: Date.now, disposed: () => false, closing });
   const prepare = () => checks.prepare(job, job.gen);
-  return { checks, prepare, listProcesses, onOrphans, sole, processFor, job };
+  return { checks, prepare, listProcesses, onOrphans, sole, processFor, job, closing };
 }
 
 it('先取独占进程，十秒后二次核对，只报工具启动后仍存活的脱离进程（允许两秒误差）', async () => {
@@ -50,6 +51,22 @@ it.each(['首次失去独占', '二次失去独占', '仍挂在树下', '无首�
   await vi.advanceTimersByTimeAsync(10000);
   expect(s.listProcesses).toHaveBeenCalledTimes(['二次失去独占', '仍挂在树下'].includes(mode) ? 2 : 1);
   expect(s.onOrphans).not.toHaveBeenCalled();
+});
+
+it.each([1, 2])('第 %i 次快照在途时关闭，返回后不建计时器、不上报', async stage => {
+  const s = setup();
+  s.prepare()!();
+  if (stage === 2) {
+    await Promise.resolve();
+    vi.advanceTimersByTime(10000);
+  }
+  expect(s.listProcesses).toHaveBeenCalledTimes(stage);
+  s.closing.mockReturnValue(true);
+  s.checks.cancelAll();
+  await Promise.resolve();
+  expect(vi.getTimerCount()).toBe(0);
+  expect(s.onOrphans).not.toHaveBeenCalled();
+  expect(s.sole).toHaveBeenCalledTimes(stage - 1);
 });
 
 it('共享进程不取快照', () => {
