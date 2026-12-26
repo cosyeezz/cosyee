@@ -1014,6 +1014,10 @@
       "reason": "等块 8a 第二段装配"
     },
     {
+      "file": "server/src/accounts/route.ts",
+      "reason": "等块 8a 第二段装配"
+    },
+    {
       "file": "server/src/accounts/types.ts",
       "reason": "等块 8a 第二段装配"
     },

@@ -6,7 +6,7 @@ import type { DatabaseSync, SQLInputValue } from 'node:sqlite';
 import { isDeepStrictEqual } from 'node:util';
 import {
   ACCOUNT_FAMILIES, familyForGroup, isAccountFamily, isDelegateAccountGroup,
-  type AccountFamily, type ApiModelMap, type DelegateAccountGroup,
+  type AccountFamily, type AccountPlace, type ApiModelMap, type DelegateAccountGroup,
 } from '@cosyee/shared';
 import type { PiStoredAccount, StoredAccount } from '../workspaces.js';
 import type { ApiGroupMaps } from './api-config.js';
@@ -16,7 +16,6 @@ import {
   listField, localFamilies, modelMap, natural, panelKey, prepareLegacy, projectFields, rollbackBindings, runs, stored, text,
   type AccountApi, type AccountFields, type AccountLegacy, type AccountRollback, type LocalFamily,
 } from './account-migration.js';
-import type { AccountPlace } from './route.js';
 export type { AccountApi, AccountFields, AccountLegacy, AccountRollback } from './account-migration.js';
 
 export interface AccountDatabaseOptions {

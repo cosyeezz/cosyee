@@ -2,7 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import type {
   AccountDelta, AccountDeltaMessage, AccountFamily, AccountFamilyStates, AccountKey, AccountMutationResult,
-  AccountSnapshot, AccountUsage, KiroBalance, SubagentAccountOption, UsageInfo,
+  AccountPlace, AccountSnapshot, AccountUsage, KiroBalance, SubagentAccountOption, UsageInfo,
 } from '@cosyee/shared';
 import type { AccountSnapshots } from '../accountSnapshotRoute.js';
 import {
@@ -16,7 +16,6 @@ import { isIsolatedDir, isolatedAccountsRoot } from './isolated.js';
 import { AccountSnapshotIndex } from './account-snapshot.js';
 import type { KiroRuntime } from './subagent-accounts.js';
 import type { AccountCommit, AccountDatabase, AccountRecord } from './database.js';
-import type { AccountPlace } from './route.js';
 
 interface RefreshSource {
   captureAccount?(id: string): () => boolean;

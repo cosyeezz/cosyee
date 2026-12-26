@@ -1,14 +1,18 @@
-import type { AccountFamily, AccountTestResult, CliModel } from '@cosyee/shared';
-import { piAccountsRoot } from '../../paths.js';
-import { isolatedAccountsRoot } from '../isolated.js';
-import type { AccountPlace } from '../route.js';
 import {
   familyOfKind,
-  resolveSupportedPlaces,
   type AccountActionName,
   type AccountActionPayloadMap,
-  type AccountAdapter,
   type AccountCapabilities,
+  type AccountFamily,
+  type AccountPlace,
+  type AccountTestResult,
+  type CliModel,
+} from '@cosyee/shared';
+import { piAccountsRoot } from '../../paths.js';
+import { isolatedAccountsRoot } from '../isolated.js';
+import {
+  resolveSupportedPlaces,
+  type AccountAdapter,
   type AdapterInspection,
   type AdapterLoginContext,
   type AdapterLoginHandle,

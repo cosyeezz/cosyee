@@ -11,6 +11,7 @@ export * from './browserRef.ts';
 export * from './terminal.ts';
 export * from './usage.ts';
 export * from './quota.ts';
+export * from './manage.ts';
 export * from './ledger.ts';
 export * from './backgroundTask.ts';
 export * from './planHandoff.ts';

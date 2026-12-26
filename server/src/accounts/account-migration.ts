@@ -3,12 +3,11 @@ import path from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 import {
   ACCOUNT_FAMILIES, DEFAULT_DELEGATE_MAX_RUNS, DELEGATE_MAX_RUNS_LIMIT, MODEL_ALIASES,
-  isAccountFamily, isDelegateAccountGroup, type AccountFamily, type ApiModelMap, type ApiAuthType, type KiroLoginMethod,
+  isAccountFamily, isDelegateAccountGroup, type AccountFamily, type AccountPlace, type ApiModelMap, type ApiAuthType, type KiroLoginMethod,
 } from '@cosyee/shared';
 import type { PersistedState, PiStoredAccount, StoredAccount } from '../workspaces.js';
 import { isSafeId, normalizeDir, pathKey } from '../paths.js';
 import { API_FILE, normalizeApiTag, normalizeModelMap, type ApiGroupMaps } from './api-config.js';
-import type { AccountPlace } from './route.js';
 
 export type LocalFamily = 'claude' | 'agy' | 'codex';
 export const localFamilies: LocalFamily[] = ['claude', 'agy', 'codex'];

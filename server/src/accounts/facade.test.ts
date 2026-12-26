@@ -3,22 +3,28 @@ import os from 'node:os';
 import path from 'node:path';
 import { createHash } from 'node:crypto';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import type { AccountFamily, AccountRef, AccountUsage } from '@cosyee/shared';
+import {
+  ACCOUNT_KINDS,
+  ACCOUNT_KIND_FAMILY,
+  type AccountFamily,
+  type AccountKind,
+  type AccountPlace,
+  type AccountRef,
+  type AccountUsage,
+  type LoginFlowEvent,
+  type Route,
+} from '@cosyee/shared';
 import { fault, type VmHost, type VmStatus } from '../engine/contract.js';
 import { createVmLifecycle, type VmLease, type VmLifecycle } from '../vm/lifecycle.js';
 import type { DefaultAdaptersDeps } from './adapters/index.js';
 import { createAccountFacade, type AccountFacade } from './facade.js';
 import { AccountDatabase, type AccountChange } from './database.js';
 import { cleanupStagingDirs, hasStagingMarker } from './loginStaging.js';
-import { createRouteResolver, ROUTE_HOST_ONLY_ENGINES, type AccountPlace, type Route } from './route.js';
-import {
-  ACCOUNT_KINDS,
-  ACCOUNT_KIND_FAMILY,
-  type AccountKind,
-  type AdapterLoginContext,
-  type AdapterLoginHandle,
-  type AdapterLoginOutcome,
-  type LoginFlowEvent,
+import { createRouteResolver, ROUTE_HOST_ONLY_ENGINES } from './route.js';
+import type {
+  AdapterLoginContext,
+  AdapterLoginHandle,
+  AdapterLoginOutcome,
 } from './types.js';
 
 const SYNTH_EMAIL = 'synth-user@example.invalid';

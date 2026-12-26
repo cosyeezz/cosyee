@@ -1,4 +1,5 @@
-import type { AccountAdapter, AccountKind } from '../types.js';
+import type { AccountKind } from '@cosyee/shared';
+import type { AccountAdapter } from '../types.js';
 import { createAgyAdapter, type AgyAdapterDeps } from './agy.js';
 import { createApiAdapter, createClaudeAdapter, type ApiAdapterDeps, type ClaudeAdapterDeps } from './claude.js';
 import { createCodebuddyAdapter, type CodebuddyAdapterDeps } from './codebuddy.js';

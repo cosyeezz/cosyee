@@ -1,5 +1,19 @@
 import { randomUUID } from 'node:crypto';
-import type { AccountKey, AccountRef } from '@cosyee/shared';
+import {
+  ACCOUNT_KIND_ENGINE,
+  type AccountKey,
+  type AccountKind,
+  type AccountPlace,
+  type AccountRef,
+  type LoginDuplicateInfo,
+  type LoginFlowEvent,
+  type LoginFlowStatus,
+  type LoginFlowSummary,
+  type LoginFlowView,
+  type LoginWaitingPayload,
+  type Route,
+  type StartLoginInput,
+} from '@cosyee/shared';
 import { EngineFault, fault } from '../engine/contract.js';
 import type { VmLease, VmLifecycle } from '../vm/lifecycle.js';
 import { isInstallRequiredError } from '../vm/vm.js';
@@ -9,20 +23,10 @@ import {
   clearStagingMarker,
   discardStagingDir,
 } from './loginStaging.js';
-import type { AccountPlace, Route } from './route.js';
-import {
-  ACCOUNT_KIND_ENGINE,
-  type AccountAdapter,
-  type AccountKind,
-  type AdapterLoginHandle,
-  type AdapterLoginOutcome,
-  type LoginDuplicateInfo,
-  type LoginFlowEvent,
-  type LoginFlowStatus,
-  type LoginFlowSummary,
-  type LoginFlowView,
-  type LoginWaitingPayload,
-  type StartLoginInput,
+import type {
+  AccountAdapter,
+  AdapterLoginHandle,
+  AdapterLoginOutcome,
 } from './types.js';
 import type { NetworkRouteCheckResult } from './facade.js';
 
