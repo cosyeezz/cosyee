@@ -17,6 +17,13 @@ export abstract class DeliveryLane {
   dispose() { this.disposed = true; }
 
   abstract wakeHead(sessionId: string): void;
+  /** 在回退事务内调用，提交后再公布结果。 */
+  abstract discardInputs(sessionId: string): () => void;
+  abstract projection(sessionId: string): {
+    queue: EngineQueueItem[];
+    unknown: Map<string, { attempt: string; item: EngineQueueItem }>;
+    unsent?: Map<string, string>;
+  };
 
   // 同进程另一个连接冷读到的占用也可能仍在驱动中。这里只否决处置，身份核验仍在库中完成。
   private static readonly liveAttempts = new Set<string>();

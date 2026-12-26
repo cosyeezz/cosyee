@@ -11,7 +11,7 @@ import { LocalEngine } from './engine.js';
 import { accountReady } from './ready.js';
 import { RemoteRegistry } from './remote.js';
 import { Session } from './session.js';
-import { DeliveryLane } from './deliveryLane.js';
+import type { DeliveryLane } from './deliveryLane.js';
 import { Store, type RecordData } from './store.js';
 import type { ReplayOptions } from './events.js';
 
@@ -20,7 +20,7 @@ export { exposeRegistry } from './remote.js';
 export { spawnHost } from './process.js';
 export { exposeHost, connectSandbox, type SandboxClient, type SandboxOptions } from './sandbox.js';
 export interface RegistryOptions extends ReplayOptions, PlacementOptions {
-  createMailbox?: (store: Store) => DeliveryLane;
+  createMailbox: (store: Store) => DeliveryLane;
   machine: string;
   database: string;
   resources: ResourceResolver;
@@ -74,12 +74,7 @@ export class RuntimeRegistry implements EngineRegistry, EngineSessionLookup {
   constructor(readonly options: RegistryOptions) {
     this.machine = options.machine;
     this.store = new Store(options.database);
-    const handles = this.handles;
-    this.mailbox = options.createMailbox?.(this.store) ?? new class extends DeliveryLane {
-      wakeHead(id: string) {
-        if (!this.disposed) handles.get(id)?.schedule();
-      }
-    }(this.store);
+    this.mailbox = options.createMailbox(this.store);
     const bound = bindGate(options.gate ?? new RuntimeGate(), (account) => this.placement.releaseAccount(account));
     this.gate = options.onProcessesIdle || options.acquireSessionUse ? this.watchProcesses(bound.gate) : bound.gate;
     this.resources = options.resources;

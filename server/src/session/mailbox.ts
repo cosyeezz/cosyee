@@ -429,6 +429,57 @@ export class SessionMailbox extends DeliveryLane implements Mailbox {
     return this.hasPending(id) || this.store.hasAnyInflight(id) || !!this.opening(id);
   }
 
+  /** 同一数据库快照内合并普通输入和未决系统头，保留原位置。 */
+  projection(id: string) {
+    const { store } = this;
+    return store.transaction(() => {
+      const queue = store.pending(id, true);
+      const unsent = queue.length ? store.receipts.unsentBindings(id) : undefined;
+      const unknown = new Map<string, { attempt: string; item: EngineQueueItem }>();
+      const blocked = store.receipts.blocked(id);
+      if (!blocked.length) return { queue, unknown, unsent };
+      const positions = new Map(queue.map((item, i) => [item.messageId, i] as const));
+      const heads: EngineQueueItem[] = [];
+      for (const { attempt, item } of blocked) {
+        const index = positions.get(item.messageId);
+        if (index !== undefined && (this.activeDeliveries.has(attempt) || this.awaitingStart.has(attempt))) continue;
+        const projected: EngineQueueItem = { ...item, state: 'started' };
+        unknown.set(item.messageId, { attempt, item: projected });
+        if (index !== undefined) queue[index] = projected;
+        else if (store.receipts.systemHead(id, attempt) === item.messageId) heads.push(projected);
+        else throw new Error('未决投递缺少原输入');
+      }
+      return { queue: heads.concat(queue), unknown, unsent };
+    });
+  }
+
+  discardInputs(id: string) {
+    const { store } = this;
+    const attempts = new Set(store.receipts.blocked(id).map(row => row.attempt));
+    for (const attempt of attempts) {
+      if (!store.receipts.resolve(id, attempt, 'discard')) throw new Error('投递状态已变更');
+    }
+    const unsent = store.receipts.unsentBindings(id);
+    const kept = new Set<string>();
+    for (const item of store.pending(id, true)) {
+      const key = item.messageId;
+      if (readItemHoldReasons(item).includes('restart')) kept.add(key);
+      else if (unsent.has(key)) store.acknowledge(id, key);
+      else if (!store.receipts.withdraw(id, key)) throw new Error('队列已变更');
+    }
+    store.clearEmptyOpening(id);
+    return () => {
+      this.invalidateRecovery(id);
+      for (const attempt of attempts) this.awaitingStart.delete(attempt);
+      for (const key of this.itemErrors.get(id)?.keys() ?? []) if (!kept.has(key)) this.clearItemError(id, key);
+      if (!kept.size) {
+        this.removeSessionHold(id, 'env');
+        this.onQueueEmpty?.(id);
+      }
+      this.onQueueChange?.(id);
+    };
+  }
+
   forget(id: string) {
     this.store.remove(id);
     this.generations.delete(id);

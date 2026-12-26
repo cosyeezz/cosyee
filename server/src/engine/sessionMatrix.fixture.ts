@@ -515,13 +515,13 @@ export async function createMatrixHarness(waitForEnv = false) {
   let ready: (() => void) | undefined;
   let mailbox!: ReturnType<typeof createLocalMailbox>;
   registry = new RuntimeRegistry({
-    createMailbox: waitForEnv ? store => mailbox = createLocalMailbox(store, () => registry, mailboxVmEnv({
+    createMailbox: store => mailbox = createLocalMailbox(store, () => registry, waitForEnv ? mailboxVmEnv({
       usesVm: () => true,
       host: {
         status: async () => ({ kind: 'wsl2', state: 'starting' }),
         onState(cb) { ready = () => cb({ kind: 'wsl2', state: 'running' }); return () => { ready = undefined; }; },
       },
-    })) : undefined,
+    }) : undefined),
     machine: 'local',
     database: ':memory:',
     workRoot: workDir,

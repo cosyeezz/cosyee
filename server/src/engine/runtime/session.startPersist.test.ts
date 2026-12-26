@@ -445,7 +445,7 @@ it('已受理但未发 turn.start 就退出且首步写库失败，释放占用�
   } finally { await x.dispose(); }
 });
 
-it('普通开轮含一次交付凭证确认，共 9 条 SQL', async () => {
+it('普通开轮含一次交付凭证确认和一次启动记录清理，共 10 条 SQL', async () => {
   const x = await open();
   const queries: string[] = [];
   try {
@@ -468,7 +468,8 @@ it('普通开轮含一次交付凭证确认，共 9 条 SQL', async () => {
     const confirmations = queries.filter(q => q.startsWith("UPDATE delivery_receipts SET state='confirmed'"));
     expect(confirmations).toHaveLength(1);
     expect(confirmations[0]).toMatch(/\bAND state='reserved'\s+RETURNING\b/);
-    expect(queries).toHaveLength(9);
+    expect(queries.filter(q => q === 'DELETE FROM openings WHERE s=?')).toHaveLength(1);
+    expect(queries).toHaveLength(10);
     expect(x.s.state().requests).toEqual([]);
   } finally { await x.dispose(); }
 });

@@ -143,7 +143,7 @@ export class Session implements EngineSession {
     interrupt?: Promise<boolean>;
     settled?: boolean;
   };
-  private readonly unknown = new Map<string, { attempt: string; item: EngineQueueItem }>();
+  private unknown = new Map<string, { attempt: string; item: EngineQueueItem }>();
   // 仅跟踪故障实例留下的原卡对象。下一代复用编号时，不能在受理前覆盖它。
   private replacements?: Map<EngineEventMap['request'], { request: EngineEventMap['request']; turnId?: string } | undefined>;
   private failedStart?: {
@@ -195,12 +195,17 @@ export class Session implements EngineSession {
     this.sessionId = record.sessionId;
     this.machine = engine.machine;
     this.spec = engine.specFor(record);
+    const initial = this.persistent ? this.registry.mailbox.projection(this.sessionId) : undefined;
+    if (initial) {
+      this.unknown = initial.unknown;
+      this.unsent = initial.unsent;
+    }
     this.stream = new SessionEvents(this.sessionId, {
       egress: this.registry.placement.egress(record.account),
       settings: { model: record.model, effort: record.effort, revision: record.revision },
       ...(record.lastContext && { context: record.lastContext }),
       requests: (record.requests ?? []).map((r) => ({ ...r, stale: true })),
-      queue: record.ephemeral ? [] : this.loadQueue(),
+      queue: initial?.queue ?? [],
     }, this.registry.options);
     for (const item of this.current.queue) this.loadedQueue.add(item);
     this.indexHeld(this.selectQueue(this.current.queue));
@@ -428,25 +433,11 @@ export class Session implements EngineSession {
   /** 有一次回退没等到结果，处理别的操作前要先结清 */
   unsettledRewind = false;
 
-  /** 回退后作废待发输入和未决投递，等待重启的除外。须在事务内调用，提交后再执行返回的清理。 */
-  discardInputs(): () => void {
-    const { store, sessionId, current: { queue }, unknown, unsent } = this;
-    const keep = queue.filter(item => item.heldReason === 'restart' && !unknown.has(item.messageId));
-    if (this.persistent) {
-      for (const attempt of new Set(store.receipts.blocked(sessionId).map(row => row.attempt))) {
-        store.receipts.resolve(sessionId, attempt, 'discard');
-      }
-      for (const item of queue) {
-        const id = item.messageId;
-        if (keep.includes(item) || unknown.has(id)) continue;
-        if (unsent?.has(id)) store.acknowledge(sessionId, id);
-        else store.receipts.withdraw(sessionId, id);
-      }
-    }
-    return () => {
-      unknown.clear();
-      this.queue(keep, true);
-    };
+  refreshQueue() {
+    const next = this.registry.mailbox.projection(this.sessionId);
+    this.unknown = next.unknown;
+    this.unsent = next.unsent;
+    this.queue(next.queue, true);
   }
 
   saveConfiguration(record: RecordData, apply: (saved: RecordData) => void) {
@@ -553,26 +544,6 @@ export class Session implements EngineSession {
       if (!deferFailure || committed) throw error;
     }
     return committed;
-  }
-
-  private loadQueue() {
-    const { store, sessionId } = this;
-    return store.transaction(() => {
-      const queue = store.pending(sessionId, true);
-      if (queue.length) this.unsent = store.receipts.unsentBindings?.(sessionId);
-      const blocked = store.receipts.blocked(sessionId);
-      if (!blocked.length) return queue;
-      const positions = new Map(queue.map((item, i) => [item.messageId, i] as const));
-      const missing: EngineQueueItem[] = [];
-      for (const { attempt, item } of blocked) {
-        const projected = this.projectUnknown(attempt, item);
-        const index = positions.get(item.messageId);
-        if (index !== undefined) queue[index] = projected;
-        else if (store.receipts.systemHead(sessionId, attempt) === item.messageId) missing.push(projected);
-        else throw fault('INTERNAL', '未决投递缺少原输入');
-      }
-      return missing.length ? [...missing, ...queue] : queue;
-    });
   }
 
   private projectUnknown(attempt: string, item: EngineQueueItem): EngineQueueItem {

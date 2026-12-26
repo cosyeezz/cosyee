@@ -273,7 +273,7 @@ function finishRewind(s: Session, messageId: string, native: NativeSessionRef | 
   let settle = () => {};
   s.saveConfiguration(r, saved => {
     s.store.branch(s.sessionId, row);
-    settle = s.discardInputs();
+    settle = s.registry.mailbox.discardInputs(s.sessionId);
     s.saveCompaction(null);
     // 展示历史由宿主另行截断，留个标记，截完再删。
     if (s.engine.adapter.history === 'native') s.store.finishIntent(s.sessionId, 'rewind');
@@ -286,6 +286,7 @@ function finishRewind(s: Session, messageId: string, native: NativeSessionRef | 
   s.resetContext();
   delete r.lastContext;
   s.unsettledRewind = false;
+  s.refreshQueue();
   settle();
   return { prefill };
 }

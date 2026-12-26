@@ -4,6 +4,7 @@ import { setupIssueOf, type EgressInfo, type EngineAccountInfo, type SetupNeed }
 import { createEngineRegistry, type RuntimeRegistry } from './index.js';
 import { fakeAdapter } from './fake-adapter.js';
 import { accountReady } from './ready.js';
+import { testMailbox } from '../testing/mailbox.js';
 import { createTestResources } from './testing.js';
 
 const types = ['claude', 'codex', 'pi', 'agy', 'kirocli', 'codebuddy', 'dsh'];
@@ -45,7 +46,8 @@ function setup() {
   let loggedIn = true;
   const accounts = f.adapter.accounts;
   f.adapter.accounts = async () => (await accounts()).map(a => loggedIn ? a : { ...a, state: 'auth-required' as const });
-  const registry = createEngineRegistry({
+  const registry: RuntimeRegistry = createEngineRegistry({
+    createMailbox: testMailbox(() => registry),
     machine: 'local', database: ':memory:', resources: createTestResources(),
     route: { routeOf: r => (r.accountId === 'a' && vm ? { place: 'vm', via: 'unset' } : { place: 'host' }), onChange: () => () => {} },
     bindings: { namespaceOf: ref => ref.accountId === 'a' && vm ? '' : null,

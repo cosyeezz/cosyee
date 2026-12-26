@@ -107,6 +107,34 @@ describe('SessionMailbox', () => {
     expect(store.pending('s')).toMatchObject([head, tail]);
   });
 
+  it('回退和信箱清理同事务：失败无通知，提交后仅保留真正的 restart，结清未决', () => {
+    const store = openStore(path.join(createTempDir(), 'engine.db'));
+    saveSessionRecord(store, 's');
+    const change = vi.fn();
+    const box = new RealMailbox({ store, onQueueChange: change,
+      delivery: { prepare: defaultPrepare(store), async deliver() { throw Error(); } } });
+    const item: EngineQueueItem = { messageId: 'head', content: [], mode: 'queue', at: 1 };
+    store.enqueue('s', item);
+    expect(store.receipts.reserve('s', 'attempt', [item])).toBeTruthy();
+    for (const reason of ['switch', 'restart']) {
+      store.enqueue('s', { ...item, messageId: reason, state: 'held', heldReason: 'restart', meta: { holdReasons: [reason] } });
+    }
+    expect(() => store.transaction(() => {
+      box.discardInputs('s');
+      throw Error('回滚');
+    })).toThrow('回滚');
+    expect(change).not.toHaveBeenCalled();
+    expect(box.projection('s').unknown.get('head')?.attempt).toBe('attempt');
+    expect(store.pending('s')).toHaveLength(3);
+    const publish = store.transaction(() => box.discardInputs('s'));
+    expect(change).not.toHaveBeenCalled();
+    publish();
+    expect(change).toHaveBeenCalledOnce();
+    expect(box.messageState('s', 'head')).toBe('discarded');
+    expect(box.messageState('s', 'switch')).toBe('withdrawn');
+    expect(box.projection('s').queue.map(item => item.messageId)).toEqual(['restart']);
+  });
+
   it('错峰逐个放行，第二条拒收只重试该条，撤回独立暂扣不影响另一会话', async () => {
     const store = openStore(path.join(createTempDir(), 'engine.db'));
     const sent: string[] = [];
