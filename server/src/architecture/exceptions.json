@@ -847,6 +847,10 @@
       "reason": "等块 8a 第二段装配"
     },
     {
+      "file": "server/src/accounts/quotaAdvice.ts",
+      "reason": "等块 8c 第二段（二）B1 接入停止时的换号建议"
+    },
+    {
       "file": "server/src/accounts/quotaService.ts",
       "reason": "等块 8c 第二段（二）接入服务端额度路由"
     },

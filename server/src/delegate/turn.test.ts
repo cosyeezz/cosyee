@@ -1,7 +1,8 @@
 import { expect, it, vi } from 'vitest';
 import { BackendError, type BackendResult, type BackendRunOptions, type DelegateBackend } from './backend.js';
 import { isDelegateCompactEvent } from '@cosyee/shared';
-import { JobTable, newGen } from './job.js';
+import { toPersistedJob } from './persistence.js';
+import { JobTable, newGen, statsOf } from './job.js';
 import { DelegateJobs } from './jobs.js';
 import { WorkspaceLimiter } from './limiter.js';
 import { RESTART_RESUME_PROMPT } from './format.js';
@@ -84,8 +85,9 @@ it('排空时首轮正常结束但仍有追加：暂停，取消排空后按原�
   const { report, cid, before, calls } = await queuedTurn('排空');
   expect(report).toEqual({ finished: [], paused: [cid], forced: [] });
   expect(before).toBe(1);
-  expect(calls).toHaveLength(2);
+  expect(calls).toHaveLength(3);
   expect(calls[1]).toMatchObject({ sessionId: 'saved', prompt: RESTART_RESUME_PROMPT });
+  expect(calls[2]).toMatchObject({ sessionId: 'saved', prompt: '追加核对' });
 });
 
 it('同账号续接重试后跨类型回退，新会话收到完整首轮提示', async () => {
@@ -165,6 +167,35 @@ function setup() {
   };
   return { job, gen, host, result, run, compact, deps, success, failure, lease, exec: () => runTurns(host, job, gen) };
 }
+
+it('追加等待读绑定：快照和未送达统计仍含取出的原项', async () => {
+  const s = setup();
+  const done = s.exec();
+  const saved = toPersistedJob(s.job);
+  const stats = statsOf(s.job, 10);
+  s.job.state = 'stopped';
+  await done;
+  expect(s.run).not.toHaveBeenCalled();
+  expect(saved.followUps).toEqual([{ text: 'original', steer: false }]);
+  expect(stats.dropped).toEqual(['original']);
+});
+
+it.each(['成功', '压缩打断抛错'])('追加%s后在清理控制器前已解除发送引用', async mode => {
+  const s = setup();
+  let during = false;
+  s.run.mockImplementationOnce(async () => {
+    during = !!s.gen.sending;
+    if (mode === '成功') return s.result;
+    s.job.compactAborted.add(s.job.cur!);
+    throw new Error('cancelled');
+  });
+  const after: boolean[] = [];
+  s.host.updates.finish.mockImplementation(() => { after.push(!!s.gen.sending); });
+  await s.exec();
+  expect(during).toBe(true);
+  expect(after[0]).toBe(false);
+  if (mode !== '成功') expect(s.compact).toHaveBeenCalledOnce();
+});
 
 it('续接不引入额外等待：读绑定后立刻发送，返回后同步记账、清理和结束', async () => {
   const s = setup();
