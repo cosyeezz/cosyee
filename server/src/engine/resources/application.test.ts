@@ -372,6 +372,7 @@ describe('生产解析器传递 delegateTuning 与五家真实驱动生效', () 
           starts++;
           stub.restart = false;
         },
+        async reload() { await stub.stop(); await stub.start(); },
         changed() {},
         stream: { publish() {} },
       };
@@ -1226,6 +1227,59 @@ describe('生产解析器传递 delegateTuning 与五家真实驱动生效', () 
       expect(s.state().queue.map(q => q.messageId)).toEqual(action === '撤回' ? [] : ['second']);
       if (action === '撤回') expect(result).toBe(true);
       if (action === '换号') expect(registry.store.get(sid)?.account.accountId).toBe('b');
+    } finally {
+      open();
+      fake.releaseTurns();
+      await registry.dispose();
+      await fake.driver.dispose();
+    }
+  });
+
+  it.each(['预热', '再改设置', '启动期间改设置后预热', '系统消息', '撤回后一条'] as const)('返工9：换进程期间遇到%s，已授权的暂扣消息仍自动续发且只发一次', async action => {
+    const fake = createFakeCodexDriver(root);
+    let startCount = 0;
+    let open!: () => void;
+    const gate = new Promise<void>(resolve => { open = resolve; });
+    const adapter = makeTestAdapter('codex', async (spec, emit) => {
+      if (++startCount === 2) await gate;
+      return fake.driver.start({ ...spec, account: { accountId: 'a', home: accountDir, env: {} }, model: 'gpt-5.5' }, emit);
+    });
+    const registry = createHostTestRegistry([adapter], { resources: createTestResources({ mcp: [], skills: [], cosyeeTools: [] }) });
+    const sid = randomUUID();
+    const texts = () => fake.rpcCalls.filter(c => c.method === 'turn/start').map(c => /first|second|third/.exec(JSON.stringify(c.params))?.[0]);
+    try {
+      registry.store.save({
+        sessionId: sid, kind: 'chat', account: { machine: 'local', type: 'codex', accountId: 'a' }, cwd, model: 'gpt-5.5',
+        resources: {}, revision: 0, createdAt: 1, lastActiveAt: 1,
+      });
+      const item = (text: string) => ({ messageId: text, mode: 'queue' as const, at: 1, content: [{ type: 'text' as const, text }] });
+      registry.store.enqueue(sid, item('first'));
+      registry.store.enqueue(sid, { ...item('second'), state: 'held', heldReason: 'restart' });
+      if (action === '撤回后一条') registry.store.enqueue(sid, item('third'));
+      const s = (await registry.session(sid)) as unknown as RuntimeSession;
+      await s.resumeQueue(() => true);
+      await s.configure({ resources: { tuning: { allow: ['goals'] } } });
+      fake.releaseTurns();
+      await vi.waitFor(() => expect(startCount).toBe(2), { interval: 5 });
+      expect(texts()).toEqual(['first']);
+      const done: Promise<unknown>[] = [];
+      if (action === '启动期间改设置后预热') await configure(s, { resources: { readOnly: true } });
+      if (action.endsWith('预热')) done.push(s.warm());
+      else if (action === '再改设置') done.push(s.configure({ resources: { tuning: { allow: [] } } }));
+      else if (action === '系统消息') done.push(s.send({ ...item('third'), source: 'system' }));
+      else done.push(s.unqueue('third'));
+      open();
+      await Promise.all(done);
+      await vi.waitFor(() => expect(texts()).toEqual(['first', 'second']), { interval: 5 });
+      expect(startCount).toBe(action === '再改设置' || action === '启动期间改设置后预热' ? 3 : 2);
+      fake.releaseTurns();
+      const all = action === '系统消息' ? ['first', 'second', 'third'] : ['first', 'second'];
+      await vi.waitFor(() => expect(texts()).toEqual(all), { interval: 5 });
+      fake.releaseTurns();
+      await vi.waitFor(() => expect(s.busy).toBe(false), { interval: 5 });
+      await new Promise(resolve => setTimeout(resolve, 60));
+      expect(texts()).toEqual(all);
+      expect(s.state().queue).toEqual([]);
     } finally {
       open();
       fake.releaseTurns();

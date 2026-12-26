@@ -706,6 +706,12 @@ export class Session implements EngineSession {
       && this.current.queue === recovery.queue;
   }
 
+  /** 两轮之间仍有效的续发资格 */
+  private get idleRecovery() {
+    const recovery = this.queueRecovery;
+    return recovery && !this.busy && this.currentRecovery(recovery) ? recovery : undefined;
+  }
+
   private indexHeld(items: readonly EngineQueueItem[]) {
     this.hasBlocked = items.some(item => !this.deliverable(item));
     this.hasRestartHeld = this.hasBlocked && items.some(item => item.heldReason === 'restart');
@@ -774,7 +780,7 @@ export class Session implements EngineSession {
     const active = this.selectQueue(items);
     if (refreshHeld) this.indexHeld(active);
     this.queueHeld = false;
-    // 仅开轮提交后的原队尾继承资格。发布可同步重入，其他改队一律清除。
+    // 仅开轮提交后的原队尾，以及两轮之间队首没变的增减继承资格。发布可同步重入，其他改队一律清除。
     this.queueRecovery = recovery && this.hasBlocked ? { ...recovery, queue: items } : undefined;
     this.stream.publish('queue', { items });
   }
@@ -1460,7 +1466,21 @@ export class Session implements EngineSession {
     }
   }
 
-  start() { return this.startFor('normal'); }
+  start(): Promise<DriverSession> {
+    return this.live && this.restart && !this.busy && !this.unknown.size ? this.reload() : this.startFor('normal');
+  }
+
+  /** 为应用新设置换进程。记录和队列都没变时，暂扣项的续发资格跟到新进程。 */
+  async reload(stopFirst = false): Promise<DriverSession> {
+    this.carriedRecovery = this.idleRecovery;
+    try {
+      if (stopFirst) await this.stop();
+      const live = await this.startFor('normal');
+      const next = this.carriedRecovery && { ...this.carriedRecovery, live, generation: this.generation };
+      if (next && this.currentRecovery(next)) this.queueRecovery = next;
+      return live;
+    } finally { this.carriedRecovery = undefined; }
+  }
 
   async startSwitch(previous: RecordData, next: RecordData) {
     const change = { previous, committed: false };
@@ -1906,20 +1926,18 @@ export class Session implements EngineSession {
   private async pump(allowRecovery = true, onUnconfirmed?: () => void) {
     if (this.suspended || this.failedStart || this.busy || this.unknown.size || !this.live) return;
     if (this.restart) {
-      const held = this.queueRecovery;
-      this.carriedRecovery = held && this.currentRecovery(held) ? held : undefined;
-      try {
-        const live = await this.start();
-        // 只为应用新设置换进程，记录和队列都没变时，暂扣项的续发资格跟到新进程。
-        const next = this.carriedRecovery && { ...this.carriedRecovery, live, generation: this.generation };
-        if (next && this.currentRecovery(next)) this.queueRecovery = next;
-      } finally { this.carriedRecovery = undefined; }
+      await this.start();
       // 换进程期间提交的撤回、换号和新消息排在本次之后，先让它们执行，再决定发哪一条。
       this.schedule();
       return;
     }
     const item = this.activeQueue[0];
     if (!item || this.queueHeld) return;
+    // 预热自己不续发暂扣项，也不能用掉已授权的资格，交给排在后面的泵送。
+    if (!allowRecovery && this.idleRecovery) {
+      this.schedule();
+      return;
+    }
     // 先取走资格，拒收或启动失败不能留给下一次 pump。普通队首也要传递到后续暂扣项。
     const recovery = this.queueRecovery;
     this.queueRecovery = undefined;
@@ -2079,7 +2097,7 @@ export class Session implements EngineSession {
     }
     const steerTurn = item.mode === 'steer' ? this.current.turn : undefined;
     if (this.persistent) this.enqueueBound(item);
-    this.queue([...this.current.queue, item], false);
+    this.queue([...this.current.queue, item], false, this.idleRecovery);
     // 暂扣后的消息不能借立即发送或插话越过。
     if (behindHeld) {
       this.schedule();
@@ -2200,7 +2218,7 @@ export class Session implements EngineSession {
       if (queue !== this.current.queue && !this.current.queue.includes(item)) return false;
       const resume = item === this.activeQueue[0] && !this.deliverable(item);
       if (this.persistent && !this.store.receipts.withdraw(this.sessionId, id)) return false;
-      this.queue(this.current.queue.filter(q => q !== item));
+      this.queue(this.current.queue.filter(q => q !== item), this.hasBlocked, item === this.activeQueue[0] ? undefined : this.idleRecovery);
       if (resume) this.schedule();
       return true;
     });
