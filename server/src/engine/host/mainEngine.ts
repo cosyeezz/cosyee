@@ -949,7 +949,7 @@ export function createV2MainEngine(options: V2MainOptions): LocalMainEngine {
         if (next && item.at > settingsAt && seq === desiredSeq) config = { ...next };
         await apply(s, config, seq);
         if (!valid()) return { status: 'busy' as const };
-        return target.prepareDelivery(item, urgent);
+        return target.prepareDelivery(item, urgent, 'main');
       }, true);
     },
     get phase() {
@@ -1129,8 +1129,13 @@ export function createV2MainEngine(options: V2MainOptions): LocalMainEngine {
     retimePrompt: (id, seconds) => cards?.retime(id, seconds) ?? false,
     addPendingNote(note) { if (!notes.includes(note)) notes = [...notes, note]; promptStore?.addNote(sessionId, note); },
     setHoldForRestart(enabled) {
+      const previous = holding;
       holding = enabled;
-      if (enabled && session instanceof Session) session.registry.mailbox.applyHoldSync(sessionId, 'restart');
+      if (session instanceof Session && previous !== enabled) {
+        const lane = session.registry.mailbox;
+        if (enabled) lane.applyHoldSync(sessionId, 'restart');
+        else if (!draining || drainReason !== 'restart') lane.releaseSync(sessionId, 'restart');
+      }
       if (compaction.active) compaction.recover();
     },
     setDraining(enabled, reason) {

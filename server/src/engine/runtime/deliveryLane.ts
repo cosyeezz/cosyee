@@ -96,13 +96,14 @@ export abstract class DeliveryLane {
   }): Promise<R | undefined> {
     if (!this.canStartSystem()) throw fault('CONFLICT', '正在恢复，请稍后');
     const available = () => !this.disposed && !this.preparing.has(sessionId) && !this.urgentCount.has(sessionId)
-      && !this.liveEnvNeedsWait(sessionId) && !this.store.receipts.hasPending(sessionId);
-    if (this.systemHeads.has(sessionId) || !available()) return;
+      && !this.liveEnvNeedsWait(sessionId);
+    // 首次检查挡住已有未决；准备前再核对同步重入。准备返回后由预留写锁的 NOT EXISTS 判定。
+    if (this.systemHeads.has(sessionId) || !available() || this.store.receipts.hasPending(sessionId)) return;
     const token = Symbol();
     this.systemHeads.set(sessionId, token);
     let claim: DeliveryClaim | false = false;
     try {
-      if (!options.ready() || !available()) return;
+      if (!options.ready() || !available() || this.store.receipts.hasPending(sessionId)) return;
       // 只授权准备开始时的完整批次；预留写锁内再核对顺序及原文。
       const batch = options.origin.kind === 'interrupted' ? this.store.pending(sessionId, true) : [];
       const prepared = await options.prepare();

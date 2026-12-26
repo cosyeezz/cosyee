@@ -721,7 +721,8 @@ export class Session implements EngineSession {
     this.pending = undefined;
     delivery.accepted = true;
     if (delivery.claim) this.finishClaim(delivery.claim);
-    this.publishConsumption(delivery.item, delivery.claim);
+    // 无尾批次的系统头不在 inputs 中，不改变队列，也不能插入额外的空队列事件。
+    if (delivery.batch?.length !== 0 || delivery.interrupted) this.publishConsumption(delivery.item, delivery.claim);
     this.delivered(delivery.item, delivery.queued ? 'later' : 'start');
     for (const item of delivery.batch ?? []) this.delivered(item, 'later');
   }
@@ -1713,7 +1714,12 @@ export class Session implements EngineSession {
     return this.steerOwner.token;
   }
 
-  prepareDelivery(item: EngineQueueItem, urgent = false) {
+  prepareDelivery(item: EngineQueueItem, urgent = false, route: 'engine' | 'main' = 'engine') {
+    // 无端口唤醒不授权裸引擎冷批次。串行前退让，不占用随后显式订阅的准备窗口。
+    const head = this.activeQueue[0];
+    if (route === 'engine' && !urgent && head && this.loadedQueue.has(head)) {
+      return Promise.resolve({ status: 'busy' } as const);
+    }
     return this.serial<{ status: 'busy' } | { status: 'ready'; reservation: { kind: 'prompt' }
       | { kind: 'steer'; steerOwner: string; steerTurnId: string } }>(async () => {
       if (this.suspended || this.failedStart || this.blockedDelivery()) return { status: 'busy' };
@@ -1982,7 +1988,7 @@ export class Session implements EngineSession {
       const item: EngineQueueItem = { ...input, source: 'system', mode: 'queue', at: Date.now() };
       const origin: DeliveryOrigin = token === undefined ? { kind: 'system' } : { kind: 'retry', token };
       const authorized = (live?: DriverSession) => !this.unsent?.has(input.messageId) && valid(live)
-        && ready() && valid(live) && !this.blockedDelivery();
+        && ready() && valid(live) && !this.unknown.size && (!live || !this.blockedDelivery());
       if (!this.persistent) {
         if (!authorized()) return;
         const live = await this.startFor('retry');
