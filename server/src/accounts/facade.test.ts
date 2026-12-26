@@ -566,8 +566,10 @@ it('管理 HTTP：真实桥接主账号的生命周期与 Claude、DSH 去重', 
     const id = await accounts.addCodeBuddyMain(source, '', SYNTH_API_KEY, DEFAULT_CODEBUDDY_MODEL_MAP);
     const key = { family: 'claude', id } as const, prefix = `accounts/api/${id}/`;
     expect(await call('accounts')).toContainEqual(expect.objectContaining({ id, kind: 'api', reloginProblem: '由 CodeBuddy 账号生成，请到来源账号重新登录' }));
-    await call('api-models', { id }, 400);
-    await call('logins', { kind: 'api', accountId: id, route: { place: 'host' }, method: 'apiKey' }, 400);
+    expect(await call('api-models', { id }, 400)).toEqual({ error: 'CodeBuddy 主代理账号不能通过 API 账号接口修改' });
+    expect(await call('logins', { kind: 'api', accountId: id, route: { place: 'host' }, method: 'apiKey' }, 400))
+      .toEqual({ error: '由 CodeBuddy 账号生成，请到来源账号重新登录' });
+    expect(await call('logins', { kind: 'api', accountId: 'default', route: { place: 'host' }, method: 'apiKey' }, 400)).toEqual({ error: '账号请求参数不合法' });
     expect(await call(`model-map?kind=api&id=${id}`)).toMatchObject({ models: ['m'] });
     await call(prefix + 'actions/model-map', { models: { fallback: 'm' } });
     await call(prefix + 'actions/api-tag', { tag: 'team' });

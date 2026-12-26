@@ -1289,7 +1289,7 @@ export class PiAccounts implements PiAccountSource {
     if (!info && !vm) return Promise.reject(new HttpError(503, '没有安装 Pi'));
     if (caller?.aborted) return Promise.reject(caller.reason);
     const existing = this.testing.get(id);
-    if (existing) return existing.wait(caller);
+    if (existing) return existing.join(caller, () => this.testAccount(id, caller));
     const controller = caller && new AbortController();
     const signal = controller?.signal;
 
@@ -1323,9 +1323,7 @@ export class PiAccounts implements PiAccountSource {
         if (this.testing.get(id)?.work === p) this.testing.delete(id);
         use.release();
       });
-    const probe = new SharedProbe(p, controller);
-    this.testing.set(id, probe);
-    return probe.wait(caller);
+    return SharedProbe.start(this.testing, id, p, controller, caller);
   }
 
   private async execTestAccount(info: PiInfo | null, ref: PiAccountRef, signal?: AbortSignal): Promise<AccountTestResult> {

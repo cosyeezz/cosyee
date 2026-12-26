@@ -1256,7 +1256,7 @@ export class AgyAccounts {
 
     if (caller?.aborted) return Promise.reject(caller.reason);
     const existing = this.testing.get(id);
-    if (existing) return existing.wait(caller);
+    if (existing) return existing.join(caller, () => this.runTestAccount(id, manual, caller));
     const controller = caller && new AbortController();
     const signal = controller?.signal;
 
@@ -1281,9 +1281,7 @@ export class AgyAccounts {
       .finally(() => {
         if (this.testing.get(id)?.work === p) this.testing.delete(id);
       });
-    const probe = new SharedProbe(p, controller);
-    this.testing.set(id, probe);
-    return probe.wait(caller);
+    return SharedProbe.start(this.testing, id, p, controller, caller);
   }
 
   private async execEngineTest(

@@ -259,6 +259,27 @@ it.each(['fetchCliModels', 'fetchUsage'] as const)('连通性测试取消传到 
   expect(signal?.aborted).toBe(true);
 });
 
+it('最后一个等待者离开、旧诊断还没收尾时，新请求等它结束后重新测试并成功', async () => {
+  let settle!: () => void;
+  const fetchCliModels = vi.fn((_dir?: string | null, _signal?: AbortSignal) => Promise.resolve(null))
+    .mockImplementationOnce(() => new Promise<null>(r => { settle = () => r(null); }));
+  const a = makeAccounts({ extraDeps: { fetchCliModels, runTest: async () => ({ ok: true, ms: 1, model: 'm' }) } });
+  const { id } = addAccount(a, 'test-user', 'Test');
+  const first = new AbortController(), quit = new AbortController();
+  const one = a.accounts.testAccount(id, first.signal).catch(e => e);
+  await vi.waitFor(() => expect(fetchCliModels).toHaveBeenCalledOnce());
+  first.abort();
+  expect(await one).toMatchObject({ name: 'AbortError' });
+  const next = [a.accounts.testAccount(id, new AbortController().signal), a.accounts.testAccount(id)];
+  const left = a.accounts.testAccount(id, quit.signal).catch(e => e);
+  quit.abort();
+  expect(await left).toMatchObject({ name: 'AbortError' });
+  expect(fetchCliModels).toHaveBeenCalledOnce();
+  settle();
+  expect(await Promise.all(next)).toMatchObject([{ ok: true }, { ok: true }]);
+  expect(fetchCliModels).toHaveBeenCalledTimes(2);
+});
+
 it('首个请求断开，复用测试的第二个请求仍取得成功结果', async () => {
   let finish!: () => void;
   const fetchCliModels = vi.fn(() => new Promise<null>(r => { finish = () => r(null); }));

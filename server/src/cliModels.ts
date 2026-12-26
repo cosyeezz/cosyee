@@ -15,7 +15,7 @@ import { vmEgress } from './engine/contract.js';
 import { activeConfigDir } from './paths.js';
 import { LineSplitter } from './transcript.js';
 import { apiFlagEnv, claudeEnv, removePrivateSettings, resolveClaude, writePrivateSettings } from './claude/bin.js';
-import { spawnSpec, watchProxyChild } from './cli/process.js';
+import { killChild, spawnSpec, watchProxyChild } from './cli/process.js';
 
 type Json = Record<string, any>; // eslint-disable-line @typescript-eslint/no-explicit-any
 
@@ -181,15 +181,16 @@ export async function fetchCliModels(dir?: string | null, probes?: CliModelProbe
     let done = false;
     let closed = false;
     let reap: NodeJS.Timeout | undefined;
-    const finish = (v: FetchedModels | null) => {
+    const finish = (v: FetchedModels | null, exited?: Promise<void>) => {
       if (done) return;
       done = true;
       signal?.removeEventListener('abort', abort);
       clearTimeout(timer);
       removePrivateSettings(settingsFile);
       try { proc.stdin?.end(); } catch { /* ignore */ }
-      if (!closed) reap = setTimeout(() => { try { proc.kill(); } catch { /* ignore */ } }, 2000).unref();
-      resolve(v);
+      if (!closed) reap = setTimeout(() => killChild(proc), 2000).unref();
+      if (exited) void exited.then(() => resolve(v));
+      else resolve(v);
     };
     let proc: ReturnType<typeof spawn>;
     try {
@@ -208,9 +209,11 @@ export async function fetchCliModels(dir?: string | null, probes?: CliModelProbe
     }
     if (proc.pid) recordChild(proc.pid, 'cli-models', formatSpawnCmd(spec.command, spec.args));
     watchProxyChild(proc);
+    // 取消后等进程真正退出再返回：调用方据此归还账号占用
     const abort = () => {
-      finish(null);
-      if (!closed) try { proc.kill('SIGKILL'); } catch { /* 已退出 */ }
+      if (done) return;
+      finish(null, new Promise<void>(r => proc.once('close', () => r())));
+      killChild(proc);
     };
     const timer = setTimeout(() => finish(null), TIMEOUT);
     probes?.track(proc, () => finish(null));

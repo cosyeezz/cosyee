@@ -8,6 +8,7 @@ import {
 import { EngineFault } from '../engine/contract.js';
 import { testOutput } from '../accountProbeOutput.js';
 import { ACCOUNT_ID_RE, HttpError } from '../workspaces.js';
+import { AccountRefusal } from './refusal.js';
 import { getLoginInProgressInfo, type AccountFacade } from './facade.js';
 import { fields, parseGroup } from './manageMutations.js';
 import { normalizeApiTag, normalizeModelMap } from './api-config.js';
@@ -139,6 +140,7 @@ function json(res: ServerResponse, status: number, value: unknown) {
 function fail(res: ServerResponse, e: unknown) {
   const login = getLoginInProgressInfo(e);
   if (login) return json(res, 409, { error: '登录进行中', ...login, message: '登录进行中' });
+  if (e instanceof AccountRefusal) return json(res, e.status, { error: e.message });
   const code = e instanceof EngineFault ? e.error.code : '';
   const status = e instanceof HttpError ? e.status : code === 'ACCOUNT_NOT_FOUND' ? 404 : code === 'CONFLICT' ? 409
     : code === 'UNSUPPORTED' ? 400 : code === 'ENGINE_UNAVAILABLE' ? 503 : 500;

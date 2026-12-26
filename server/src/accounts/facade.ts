@@ -32,6 +32,7 @@ import {
 } from '@cosyee/shared';
 import { EngineFault, fault } from '../engine/contract.js';
 import { HttpError, ACCOUNT_ID_RE, ROUTE_ACCOUNT_RE } from '../workspaces.js';
+import { AccountRefusal } from './refusal.js';
 import { isIsolatedDir } from './isolated.js';
 import { requireAccount, writeGroup, writeMaxRuns, writeShown, type UpdateLimit } from './manageMutations.js';
 import { AccountBusyFault } from './types.js';
@@ -730,7 +731,7 @@ export function createAccountFacade(deps: AccountFacadeDeps): AccountFacade {
       }
       const adapter = adapterOfKind(input.kind);
       const problem = input.kind === 'api' && adapter.reloginProblem(row.id);
-      if (problem) throw new HttpError(400, problem);
+      if (problem) throw new AccountRefusal(problem);
       const existingDir = resolveAccountDir(adapter, row);
       return loginManager.start(input, {
         mode: 'relogin',
@@ -826,7 +827,7 @@ export function createAccountFacade(deps: AccountFacadeDeps): AccountFacade {
     }
 
     const problem = resolvedKind === 'api' && adapter.reloginProblem(row.id);
-    if (problem) throw new HttpError(400, problem);
+    if (problem) throw new AccountRefusal(problem);
     // 本机默认账号跨位置前先校验类型是否支持隐藏/迁移
     if (row.id === 'default' && !caps.canMoveLocalDefault) {
       throw fault('UNSUPPORTED', '该类型的本机默认账号不支持移除或换位置');

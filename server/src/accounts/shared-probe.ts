@@ -15,12 +15,26 @@ export function waitForProbe<T>(work: Promise<T>, signal?: AbortSignal, onAbort?
 /** 无信号的后台任务会一直等待。最后一个请求断开才中止底层诊断，租约仍由诊断结束时释放。 */
 export class SharedProbe<T> {
   private waiters = 0;
-  constructor(readonly work: Promise<T>, private readonly controller?: AbortController) {}
+  private constructor(readonly work: Promise<T>, private readonly controller?: AbortController) {}
 
-  wait(signal?: AbortSignal): Promise<T> {
+  /** 登记一次新诊断，并作为第一位等待者等结果。 */
+  static start<T>(slots: Map<string, SharedProbe<T>>, id: string, work: Promise<T>, controller?: AbortController, signal?: AbortSignal): Promise<T> {
+    const probe = new SharedProbe(work, controller);
+    slots.set(id, probe);
+    return probe.wait(signal);
+  }
+
+  private wait(signal?: AbortSignal): Promise<T> {
     this.waiters++;
     return waitForProbe(this.work, signal, () => {
       if (--this.waiters === 0) this.controller?.abort();
     });
+  }
+
+  /** 后来者只能走这里。已取消的诊断不再接新请求：等它收尾、归还租约后重新发起，不把上一位的取消结果交给新请求。 */
+  join(signal: AbortSignal | undefined, restart: () => Promise<T>): Promise<T> {
+    if (!this.controller?.signal.aborted) return this.wait(signal);
+    const settled = this.work.then(() => {}, () => {});
+    return waitForProbe(settled, signal).then(restart);
   }
 }

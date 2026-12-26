@@ -26,7 +26,7 @@ interface ManagerSources {
   dsh: DshAccounts;
   accountDb: Pick<AccountDatabase, 'get' | 'snapshot'>;
   accountSnapshots: Pick<AccountService, 'refresh'>;
-  cliModels: { get(refresh: boolean, session: null, accountId: string, signal?: AbortSignal): Promise<CliModelList | null> };
+  cliModels: { get(refresh: boolean, session: null, accountId: string): Promise<CliModelList | null> };
   engineModels(type: string, accountId: string, refresh?: boolean, signal?: AbortSignal): Promise<readonly ({ id: string; name: string } & Omit<CliModel, 'value' | 'displayName'>)[]>;
 }
 
@@ -75,7 +75,8 @@ export function createManagerAdapterDeps(sources: ManagerSources): DefaultAdapte
     test: (id: string, opts?: { signal?: AbortSignal }) => accounts.testAccount(id, opts?.signal),
     models: async (id: string, opts?: { fresh?: boolean; signal?: AbortSignal }) => {
       opts?.signal?.throwIfAborted();
-      const list = await waitForProbe(cliModels.get(!!opts?.fresh, null, id, opts?.signal), opts?.signal);
+      // 模型表是共用缓存：请求断开只结束等待，在途刷新照常写回缓存（自带超时）
+      const list = await waitForProbe(cliModels.get(!!opts?.fresh, null, id), opts?.signal);
       if (!list) throw fault('UNSUPPORTED', '当前无法读取这个账号的模型');
       return list.models;
     },

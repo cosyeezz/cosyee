@@ -31,7 +31,7 @@ paths:
 - **管理 HTTP**：`server/src/accounts/manageRoutes.ts` 的 `createManageRoutes({ facade, beginAccountMutation })` 每个门面只创建一次，传入请求、响应、URL 和认证类型。仅允许无代理令牌的界面会话；登录发起者以请求头的 SHA-256 摘要识别，其他窗口只能看摘要、取消。`loginPush` 生成广播状态，装配时须排除代理。账号写入复用增量回执，登录和换位置不因请求断开而取消。未接入生产 HTTP。
 - **共用校验与来源**：`server/src/accounts/manageMutations.ts` 供旧路由与门面共用展示组、显示、并发上限校验。门面必传 `updateLimit`（更新委派名额）和 `management`（由 `adapters/managers.ts` 的 `createManagementSources` 连接去重、导入状态、模型映射和预览）。
 - **账号归属**：`accounts/record-kind.ts` 的 `kindOfRecord` 供适配器、门面和墓碑共用。CodeBuddy 来源账号仍属 `codebuddy`，生成的 Claude 主账号按 `api` 管理，可改映射、标签和备注，但不能编辑接口或重登，需到来源账号登录。委派默认按组和编号共同匹配。
-- **查询安全**：普通 API、Pi 列表和能力目录丢弃含地址或当前密钥的模型 ID。诊断按账号共享在途任务，单个请求断开只结束自己的等待，最后一个等待者离开才取消底层查询。其他界面取消登录只收到状态。
+- **查询安全**：普通 API、Pi 列表和能力目录丢弃含地址或当前密钥的模型 ID；不足 8 位的占位密钥只比对整串，免得误删正常模型。诊断按账号共享在途任务，单个请求断开只结束自己的等待，最后一个等待者离开才取消底层查询；取消会终止整棵进程树并等它退出才归还账号占用，此时新来的请求等旧诊断收尾后重新发起。Claude 模型表是共用缓存，断开只结束等待。账号类型不支持的操作抛 `accounts/refusal.ts` 的 `AccountRefusal`，管理路由原样返回原因，其他错误只给通用说明。其他界面取消登录只收到状态。
 - **统一门面**：`server/src/accounts/facade.ts` 提供 `createAccountFacade`（`db`、`routeResolver`、`vmLifecycle`、`checkUsage`、`onDelegateDefaultChanged`、`purgeAccount`、`checkRoute`、`readNetworkBinding`、`setNetworkBinding`、`clearNetworkBinding` 及全量适配器全部必填）：
   - `remove` / `setActive` / `setLabel` 委托适配器调用原管理器方法，不绕过直接写库；
   - `setDisabled` 实现最终停用规则（默认账号不可停用，写库后触发 `onDelegateDefaultChanged`）；

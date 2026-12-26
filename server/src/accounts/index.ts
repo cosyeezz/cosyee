@@ -17,6 +17,7 @@ import { claudeEnv, findClaude, resolveClaude } from '../claude/bin.js';
 import { spawnSpec, watchProxyChild } from '../cli/process.js';
 import { fetchCliModels, type FetchedModels } from '../cliModels.js';
 import { accountsRoot, baseClaudeHome, claudeJsonPath, pathKey, setActiveConfigDir } from '../paths.js';
+import { AccountRefusal } from './refusal.js';
 import { SharedProbe } from './shared-probe.js';
 import { safeModelId } from './model-id.js';
 import { fetchUsage } from '../usage.js';
@@ -1773,7 +1774,7 @@ export class Accounts {
       return { source: { label: 'API', autoUpdates: false }, models: (await this.modelList({ id }, signal)).models };
     }
     const { dir, source } = this.modelMapTarget(id);
-    if (this.noHost(dir)) throw new HttpError(400, '这个账号在虚拟机里运行，请手动填写模型');
+    if (this.noHost(dir)) throw new AccountRefusal('这个账号在虚拟机里运行，请手动填写模型');
     return { source: { label: source.label, autoUpdates: source.autoUpdates }, models: await source.list(id, signal) };
   }
 
@@ -1866,9 +1867,9 @@ export class Accounts {
     if (id === DEFAULT_ID) throw new HttpError(400, '默认账号不能改成 API 账号');
     const row = this.record(id);
     if (!row?.dir) throw new HttpError(404, '账号不存在');
-    if (row.api?.kind === 'kiro') throw new HttpError(400, 'Kiro 账号不能通过 API 账号接口修改');
-    if (row.api?.kind === 'codebuddy') throw new HttpError(400, 'CodeBuddy 主代理账号不能通过 API 账号接口修改');
-    if (!row.api) throw new HttpError(400, '该账号不是 API 账号');
+    if (row.api?.kind === 'kiro') throw new AccountRefusal('Kiro 账号不能通过 API 账号接口修改');
+    if (row.api?.kind === 'codebuddy') throw new AccountRefusal('CodeBuddy 主代理账号不能通过 API 账号接口修改');
+    if (!row.api) throw new AccountRefusal('该账号不是 API 账号');
     assertAccountAvailable(this.db, claudeKey(id));
     const old = joinApiConfig(readApiConfig(row.dir), row.api);
     if (!old) throw new HttpError(400, '账号配置不可用');
@@ -1879,7 +1880,7 @@ export class Accounts {
   async modelList(opts: ApiTargetInput & { id?: unknown; place?: unknown }, signal?: AbortSignal): Promise<ApiModelListing> {
     const account = opts.id == null ? undefined : this.editableApi(opts.id);
     if (opts.place === 'vm' || this.noHost(account?.dir)) {
-      throw new HttpError(400, '这个账号在虚拟机里运行，请手动填写模型');
+      throw new AccountRefusal('这个账号在虚拟机里运行，请手动填写模型');
     }
     const blocked = account && this.deps.hostBlocked?.(account.id);
     if (blocked) throw new HttpError(409, blocked);
@@ -2618,7 +2619,7 @@ export class Accounts {
     if (blocked) throw new HttpError(409, blocked);
     caller?.throwIfAborted();
     const existing = this.testing.get(id);
-    if (existing) return existing.wait(caller);
+    if (existing) return existing.join(caller, () => this.runTestAccount(id, manual, caller));
     const controller = caller && new AbortController();
     const signal = controller?.signal;
     const lease = manual ? acquireAccountDiagnosticUse(this.db, key) : acquireAccountUse(this.db, key);
@@ -2676,9 +2677,7 @@ export class Accounts {
       if (this.testing.get(id)?.work === p) this.testing.delete(id);
       lease.release();
     });
-    const probe = new SharedProbe(p, controller);
-    this.testing.set(id, probe);
-    return probe.wait(caller);
+    return SharedProbe.start(this.testing, id, p, controller, caller);
   }
 
   private async execTestAccount(

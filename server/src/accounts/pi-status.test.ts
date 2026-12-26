@@ -25,6 +25,11 @@ beforeEach(() => {
   vi.stubGlobal('fetch', vi.fn(async () => { throw new Error('unexpected request'); }));
 });
 
+it('短占位密钥只过滤与它完全相同的模型，不误删正常模型', async () => {
+  vi.stubGlobal('fetch', async () => list(['g', 'gpt-4o', 'gpt-5']));
+  expect(await fetchPiModelsList('https://gateway.invalid/v1', 'g')).toEqual(['gpt-4o', 'gpt-5']);
+});
+
 it('成功响应回显认证值或地址时，预览、自动保存、读取和能力目录只保留有效模型', async () => {
   const bad = ['prefix-mock-secret', 'https://test.invalid/path'];
   const base = 'https://gateway.invalid/v1';
