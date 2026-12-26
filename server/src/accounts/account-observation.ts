@@ -26,6 +26,8 @@ export interface ObservationSample extends Profile {
   quota?: AccountRow['quota']['value'];
   credits?: CodeBuddyCredits | null;
   quotaFailed?: boolean;
+  /** 事件或推送只带部分窗口，不推进完整采集时间。 */
+  partialQuota?: boolean;
   creditsFailed?: boolean;
   lastTest?: LastTest;
   resetProbe?: Probe;
@@ -121,6 +123,7 @@ function severity(value: UsageLimit['severity']) {
 function usage(item: UsageLimit): UsageLimit {
   const result: UsageLimit = {
     kind: choice(item.kind, ['session', 'weekly', 'scoped']),
+    ...(item.rejected === true && { rejected: true }),
     severity: severity(item.severity), percent: percent(item.percent), resetsAt: nullable(item.resetsAt, time),
   };
   if (item.model !== undefined) result.model = text(item.model);
@@ -362,6 +365,11 @@ export function mergeObservation(
     next.quota = update<QuotaValue>(old.quota, at, () =>
       sample.quotaFailed || sample.quota == null ? undefined : quota(family, sample.quota, old.quota.value),
     ) as AccountRow['quota'];
+    if (next.quota !== old.quota) {
+      if (sample.partialQuota || next.quota.status === 'failed') {
+        if (old.quota.fullAt !== undefined) next.quota.fullAt = old.quota.fullAt;
+      } else next.quota.fullAt = next.quota.fetchedAt;
+    }
   }
   if (family === 'codebuddy' && old.credits && (sample.credits !== undefined || sample.creditsFailed === true)) {
     next.credits = update(old.credits, at, () =>
@@ -388,7 +396,12 @@ function view<T extends QuotaValue | CodeBuddyCredits>(q: AccountQuota<T>, now: 
   const expired = now - q.fetchedAt >= OBSERVATION_TTL_MS
     || ('credits' in q.value && q.value.groups.some(g => g.expiresAt !== undefined && g.expiresAt <= now));
   const status = expired ? 'expired' : resetDue(q.value, now) ? 'resetPending' : 'ok';
-  return status === q.status ? q : { status, checkedAt: q.checkedAt, fetchedAt: q.fetchedAt, value: q.value };
+  return status === q.status ? q : { ...q, status };
+}
+
+/** 判断时效用的样本。CodeBuddy 的模型观测不能代替积分采集，事件和推送也不算完整采集。 */
+export function fullSample({ quota, credits }: { quota: AccountRow['quota']; credits?: AccountQuota<CodeBuddyCredits> }) {
+  return credits ? { sample: credits, at: credits.fetchedAt } : { sample: quota, at: quota.fullAt ?? null };
 }
 
 /** 时效只影响额度展示，短期令牌过期不能替代登录检查。 */

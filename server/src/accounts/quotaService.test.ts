@@ -1,0 +1,317 @@
+import path from 'node:path';
+import os from 'node:os';
+import { afterEach, expect, it, vi } from 'vitest';
+import type { UsageInfo } from '@cosyee/shared';
+import { Scheduler } from '../scheduler/engine.js';
+import { fetchVmQuota, fetchIsolatedClaudeQuota, type VmQuotaBridge } from '../usage.js';
+import { AccountService } from './account-service.js';
+import { AccountSnapshotIndex } from './account-snapshot.js';
+import { AccountDatabase } from './database.js';
+import { isolatedAccountsRoot } from './isolated.js';
+import { QuotaService } from './quotaService.js';
+
+function deferred<T>() {
+  let resolve!: (value: T) => void;
+  let reject!: (reason: Error) => void;
+  const promise = new Promise<T>((ok, fail) => { resolve = ok; reject = fail; });
+  return { promise, resolve, reject };
+}
+const key = { family: 'claude', id: 'sub1' } as const;
+const sample = (at: number): UsageInfo => ({ at, limits: [
+  { kind: 'weekly', percent: 12, severity: 'normal', resetsAt: null, shares: [{ model: 'M', percent: 5 }] },
+  { kind: 'scoped', model: 'M', percent: 5, severity: 'normal', resetsAt: null },
+] });
+const event = { type: 'rate_limit_event', rate_limit_info: { rateLimitType: 'seven_day', utilization: 0.42, status: 'rejected' } };
+const cleanup: Array<() => Promise<void>> = [];
+afterEach(async () => {
+  for (const close of cleanup.splice(0)) await close();
+  vi.restoreAllMocks(); vi.unstubAllEnvs(); vi.useRealTimers();
+});
+function fixture(vm = false) {
+  const root = path.join(os.tmpdir(), 'cosyee-quota-synthetic');
+  vi.stubEnv('COSYEE_HOME', root);
+  const db = new AccountDatabase({ file: ':memory:' });
+  const scheduler = new Scheduler({ now: Date.now });
+  const dir = path.join(vm ? isolatedAccountsRoot('claude') : root, key.id);
+  const at = Date.now() - 200_000;
+  db.write([{ op: 'add', family: 'claude', account: { id: key.id, label: '', dir, createdAt: 1 } }]);
+  db.write([{ op: 'observe', key, generation: 1, value: { at, login: { status: 'loggedIn' }, quota: { kind: 'claude', info: sample(at) } } }]);
+  const source = { isLoggingIn: () => false, supportsSnapshotRefresh: () => true, refreshSnapshot: async () => false };
+  const claude = { isLoggingIn: vi.fn(() => false), observeStatus: async () => true };
+  const usage = vi.fn<ConstructorParameters<typeof AccountService>[0]['usage']>(async () => sample(Date.now()));
+  const record = vi.fn();
+  const accounts = new AccountService({ db, scheduler, running: () => 0, occupied: () => false, broadcast: () => {},
+    families: () => new AccountSnapshotIndex(db.snapshot()).snapshot().families,
+    sources: { claude, agy: source, codex: source, pi: source, codebuddy: source, dsh: source },
+    usage, record, balance: async () => null, cleanupKiro: async () => 'retry' });
+  cleanup.push(async () => { accounts.stop(); await scheduler.shutdown(); db.close(); });
+  return { db, scheduler, source, accounts, service: new QuotaService(accounts), usage, record, claude, at };
+}
+
+it('最新拒绝事件不能延长普通读取的完整查询时效', async () => {
+  const { service, usage } = fixture();
+  service.noteClaudeEvent(key.id, event, Date.now() - 50, 1);
+  expect((await service.get(key)).stale).toBe(true);
+  await vi.waitFor(() => expect(usage).toHaveBeenCalledOnce());
+});
+
+it('只收到过限额事件、从没完整查过时算过期，轮末照样查一次', async () => {
+  const { service, db, usage } = fixture();
+  const fresh = { family: 'claude', id: 'pushed' } as const;
+  db.write([{ op: 'add', family: 'claude', account: { id: fresh.id, label: '', dir: path.join(os.tmpdir(), fresh.id), createdAt: 1 } }]);
+  db.write([{ op: 'observe', key: fresh, generation: 1, value: { at: Date.now() - 10, login: { status: 'loggedIn' },
+    partialQuota: true, quota: { kind: 'claude', info: sample(Date.now() - 10) } } }]);
+  expect(service.peek(fresh)).toMatchObject({ stale: true, windows: [{ usedPercent: 12 }, {}] });
+  await service.get(fresh, { turn: true });
+  expect(usage).toHaveBeenCalledOnce();
+});
+
+it('采集返回 false 时即使并发写入新样本也不能清掉退避', async () => {
+  const { service, accounts, db } = fixture();
+  const collect = vi.spyOn(accounts, 'collectQuota').mockImplementation(async () => {
+    const at = Date.now();
+    db.write([{ op: 'observe', key, generation: 1, value: { at, quota: { kind: 'claude', info: sample(at) } } }]);
+    return false;
+  });
+  expect((await service.get(key, { refresh: true })).stale).toBe(true);
+  expect(service.peek(key).stale).toBe(true);
+  await service.get(key);
+  expect(collect).toHaveBeenCalledOnce();
+});
+
+it.each([true, false])('新模型观测不能当成积分采集，已有旧积分：%s', async credits => {
+  const { service, db, at, source } = fixture();
+  const buddy = { family: 'codebuddy', id: 'buddy' } as const;
+  db.write([{ op: 'add', family: buddy.family, account: { id: buddy.id, label: '', dir: path.join(os.tmpdir(), buddy.id), createdAt: 1 } }]);
+  const now = Date.now();
+  db.write([{ op: 'observe', key: buddy, generation: 1, value: { at: now,
+    login: { status: 'loggedIn' },
+    ...(credits && { credits: { at, credits: 10, total: 30, used: 20, today: -1, yesterday: 2, planName: 'Pro', groups: [] } }),
+    quota: [{ at: now, model: 'm', percent: 20, resetAt: null }] } }]);
+  expect(service.peek(buddy)).toMatchObject({ sampledAt: now, stale: true });
+  Object.assign(source, { observeLocalLogin: async (_: string, generation: number) => {
+    db.write([{ op: 'observe', key: buddy, generation, value: { at: Date.now() + 1, login: { status: 'loggedIn' } } }]);
+  } });
+  const refresh = vi.spyOn(source, 'refreshSnapshot');
+  await service.get(buddy, { turn: true });
+  expect(refresh).toHaveBeenCalledOnce();
+});
+
+it('周期采集不因新模型观测跳过积分', async () => {
+  vi.useFakeTimers();
+  const { accounts, scheduler, db, source } = fixture();
+  const buddy = { family: 'codebuddy', id: 'buddy' } as const;
+  db.write([{ op: 'patch', key, patch: { disabled: true } }]);
+  db.write([{ op: 'add', family: buddy.family, account: { id: buddy.id, label: '', dir: path.join(os.tmpdir(), buddy.id), createdAt: 1 } }]);
+  Object.assign(source, { observeLocalLogin: async (_: string, generation: number) => {
+    const at = Date.now();
+    db.write([{ op: 'observe', key: buddy, generation, value: { at, login: { status: 'loggedIn' }, quota: [{ at, model: 'm', percent: 20, resetAt: null }] } }]);
+  } });
+  const refresh = vi.spyOn(source, 'refreshSnapshot');
+  accounts.start(); scheduler.start();
+  await vi.advanceTimersByTimeAsync(60_000);
+  expect(refresh).toHaveBeenCalled();
+});
+
+it.each([null, 'https://example.invalid'])('DSH Key 仅官方接口采集钱包：%s', async origin => {
+  const { db, service, accounts, source, at } = fixture();
+  const dsh = { family: 'dsh', id: 'wallet' } as const;
+  db.write([{ op: 'add', family: dsh.family, account: { id: dsh.id, label: '', dir: path.join(os.tmpdir(), dsh.id), createdAt: 1 } }]);
+  const login = (at: number) => db.write([{ op: 'observe', key: dsh, generation: 1,
+    value: { at, authMode: 'apiKey', origin, login: { status: 'loggedIn' } } }]);
+  login(at);
+  // 已播种的 DSH 不重复写本地登录观测。
+  Object.assign(source, { observeLocalLogin: async () => {} });
+  const refresh = vi.spyOn(source, 'refreshSnapshot').mockImplementation(async () => {
+    const now = Date.now();
+    db.write([{ op: 'observe', key: dsh, generation: 1, value: { at: now, quota: { fetchedAt: now, available: true,
+      wallets: [{ currency: 'CNY', total: 10, granted: 0, toppedUp: 10 }] } } }]);
+    return true;
+  });
+  const result = await service.get(dsh, { refresh: true });
+  expect(refresh).toHaveBeenCalledTimes(origin ? 0 : 1);
+  if (!origin) expect(result).toMatchObject({ stale: false, windows: [{ amount: 10 }] });
+  // 直接进采集层时不经过额度服务入口的自定义接口判断，采集层自己也要挡住。
+  refresh.mockClear();
+  await accounts.collectQuota(dsh, 1, true);
+  expect(refresh).toHaveBeenCalledTimes(origin ? 0 : 1);
+});
+
+it('十次刷新共享一次采集与记账，peek 只读内存', async () => {
+  const { service, db, usage, record } = fixture();
+  const values = await Promise.all(Array.from({ length: 10 }, () => service.get(key, { refresh: true })));
+  expect(values.every(v => !v.stale)).toBe(true);
+  expect(usage).toHaveBeenCalledTimes(1);
+  expect(record).toHaveBeenCalledTimes(1);
+  const get = vi.spyOn(db, 'get');
+  expect(service.peek(key)).toEqual(values[0]);
+  expect(get).not.toHaveBeenCalled();
+});
+
+it('甲取消只停止自己等待，乙仍拿到同次采集的新值', async () => {
+  const { service, usage, at } = fixture();
+  const controller = new AbortController();
+  const result = deferred<UsageInfo>();
+  usage.mockReturnValue(result.promise);
+  const first = service.get(key, { refresh: true, signal: controller.signal });
+  const second = service.get(key, { refresh: true });
+  controller.abort();
+  expect((await first).sampledAt).toBe(at);
+  const next = Date.now();
+  result.resolve(sample(next));
+  expect((await second).sampledAt).toBe(next);
+  expect(usage).toHaveBeenCalledOnce();
+});
+
+it('请求收到旧值结束后，后台刷新仍落库', async () => {
+  const { service, usage, db, at } = fixture();
+  const controller = new AbortController();
+  const result = deferred<UsageInfo>();
+  usage.mockReturnValue(result.promise);
+  expect((await service.get(key, { signal: controller.signal })).sampledAt).toBe(at);
+  controller.abort();
+  const next = Date.now();
+  result.resolve(sample(next));
+  await vi.waitFor(() => expect(db.get(key)?.observation?.quota.fetchedAt).toBe(next));
+});
+
+it.each(['超时', '关闭'])('%s 结束共享等待，迟到结果不写入', async reason => {
+  const { service, accounts, usage, db, at } = fixture();
+  const timer = new AbortController();
+  const timeout = vi.spyOn(AbortSignal, 'timeout').mockReturnValue(timer.signal);
+  const started = deferred<void>();
+  const result = deferred<UsageInfo>();
+  usage.mockImplementation(() => { started.resolve(); return result.promise; });
+  const work = service.get(key, { refresh: true });
+  await started.promise;
+  expect(timeout.mock.calls).toEqual([[30_000]]);
+  if (reason === '关闭') accounts.stop();
+  else timer.abort();
+  expect((await work).stale).toBe(true);
+  result.resolve(sample(Date.now()));
+  await new Promise(resolve => setImmediate(resolve));
+  expect(db.get(key)?.observation?.quota.fetchedAt).toBe(at);
+});
+
+it.each([false, true])('普通采集结束才执行手动采集，十个手动请求只追加一次，虚拟机账号：%s', async vm => {
+  const { service, usage } = fixture(vm);
+  const result = deferred<UsageInfo>();
+  usage.mockReturnValueOnce(result.promise);
+  await service.get(key);
+  const manual = Array.from({ length: 10 }, () => service.get(key, { refresh: true }));
+  expect(usage).toHaveBeenCalledOnce();
+  result.resolve(sample(Date.now() - 100));
+  const values = await Promise.all(manual);
+  expect(usage.mock.calls.map(call => call[3])).toEqual([false, true]);
+  expect(usage).toHaveBeenCalledTimes(2);
+  expect(values.every(v => !v.stale)).toBe(true);
+});
+
+it('周期与轮末共用一次，手动等待其结束后只追加一次', async () => {
+  vi.useFakeTimers();
+  const { accounts, scheduler, service, usage } = fixture(true);
+  const result = deferred<UsageInfo>();
+  usage.mockReturnValueOnce(result.promise);
+  accounts.start(); scheduler.start();
+  await vi.advanceTimersByTimeAsync(5000);
+  const turn = service.get(key, { turn: true });
+  const pending = [accounts.refresh(key), service.get(key, { refresh: true }), service.get(key, { refresh: true })];
+  expect(usage.mock.calls.map(call => call[3])).toEqual([false]);
+  const at = Date.now();
+  vi.setSystemTime(at + 1);
+  result.resolve(sample(at));
+  expect((await turn).sampledAt).toBe(at);
+  expect(await Promise.all(pending)).toMatchObject([true, { sampledAt: at + 1 }, { sampledAt: at + 1 }]);
+  expect(usage.mock.calls.map(call => call[3])).toEqual([false, true]);
+});
+
+it.each(['invalidate', 'remove', 'login'] as const)('%s 后的旧结果不能写入', async op => {
+  const { service, db, usage, record, claude, at } = fixture();
+  const started = deferred<void>();
+  const result = deferred<UsageInfo>();
+  usage.mockImplementation(() => { started.resolve(); return result.promise; });
+  const work = service.get(key, { refresh: true });
+  await started.promise;
+  if (op === 'login') claude.isLoggingIn.mockReturnValue(true);
+  else db.write([op === 'remove' ? { op, key, at: Date.now() } : { op, key }]);
+  result.resolve(sample(Date.now())); await work;
+  expect(db.get(key)?.observation?.quota.fetchedAt ?? at).toBe(at);
+  expect(record).not.toHaveBeenCalled();
+});
+
+it('事件保留 shares 和 scoped，不推进完整采集时钟，旧代与同刻不覆盖', async () => {
+  const { service, usage, at, db } = fixture();
+  const time = Date.now() - 500;
+  service.noteClaudeEvent(key.id, event, time, 2);
+  expect(service.peek(key).sampledAt).toBe(at);
+  service.noteClaudeEvent(key.id, event, time, 1);
+  expect(service.peek(key).windows).toMatchObject([{ usedPercent: 42, severity: 'critical', rejected: true, shares: [{ percent: 5 }] }, { label: 'M' }]);
+  const revision = db.snapshot().revision;
+  for (const t of [time, time - 1]) service.noteClaudeEvent(key.id, event, t, 1);
+  expect(db.snapshot().revision).toBe(revision);
+  expect(db.get(key)?.observation?.quota.fullAt).toBe(at);
+  await service.get(key, { turn: true });
+  await service.get(key, { turn: true });
+  expect(usage).toHaveBeenCalledTimes(1);
+});
+
+it('失败保留旧值，普通读退避，手动刷新强制取', async () => {
+  const { service, usage, at } = fixture();
+  usage.mockResolvedValue(null);
+  expect(await service.get(key, { refresh: true })).toMatchObject({ stale: true, sampledAt: at });
+  await service.get(key);
+  expect(usage).toHaveBeenCalledTimes(1);
+  await service.get(key, { refresh: true });
+  expect(usage).toHaveBeenCalledTimes(2);
+});
+
+it.each([{}, { refresh: true }, { turn: true }])('未运行的虚拟机不启动、不查询 %j', async options => {
+  const { service, usage, at } = fixture(true);
+  const start = vi.fn();
+  const bridge: VmQuotaBridge = { namespaceOf: () => 'ns', egressInfo: () => ({ mode: 'proxy', state: 'ok' }),
+    vmRunning: vi.fn(async () => false), quota: vi.fn(async () => { start(); return null; }) };
+  usage.mockImplementation((id, _, signal, manual) => fetchIsolatedClaudeQuota(bridge, id, !!manual, signal));
+  expect(await service.get(key, options)).toMatchObject({ stale: true, sampledAt: at });
+  await vi.waitFor(() => expect(bridge.vmRunning).toHaveBeenCalledOnce());
+  expect(bridge.quota).not.toHaveBeenCalled(); expect(start).not.toHaveBeenCalled();
+});
+
+it.each(['status', 'abort', 'late'] as const)('桥接总超时、取消与迟到拒绝：%s', async phase => {
+  vi.useFakeTimers();
+  const controller = new AbortController();
+  const running = deferred<boolean>();
+  const late = deferred<null>();
+  const quota = vi.fn((_ref: unknown, _signal: AbortSignal) => late.promise);
+  const bridge: VmQuotaBridge = { namespaceOf: () => 'ns', egressInfo: () => ({ mode: 'proxy', state: 'ok' }),
+    vmRunning: () => running.promise, quota };
+  const work = fetchVmQuota(bridge, 'agy', key.id, true, controller.signal, 50);
+  await vi.advanceTimersByTimeAsync(40);
+  if (phase !== 'status') running.resolve(true);
+  await vi.advanceTimersByTimeAsync(1);
+  if (phase === 'abort') controller.abort();
+  else await vi.advanceTimersByTimeAsync(9);
+  await expect(work).resolves.toBeNull();
+  if (phase === 'status') {
+    running.resolve(true); await Promise.resolve(); expect(quota).not.toHaveBeenCalled();
+  } else {
+    expect(quota.mock.calls[0][1].aborted).toBe(true);
+    late.reject(new Error('late'));
+  }
+  expect(vi.getTimerCount()).toBe(0);
+});
+
+it('100 账号投影，五组各取 20 次平均', () => {
+  const { db } = fixture();
+  const state = db.snapshot();
+  const row = state.accounts.find(a => a.id === key.id)!;
+  state.accounts = Array.from({ length: 100 }, (_, i) => ({ ...row, id: `sub${i}`, position: i + 1 }));
+  const project = () => new AccountSnapshotIndex(state).snapshot();
+  expect(project().rows).toHaveLength(100);
+  for (let i = 0; i < 20; i++) project();
+  const times = Array.from({ length: 5 }, () => {
+    const start = performance.now();
+    for (let i = 0; i < 20; i++) project();
+    return (performance.now() - start) / 20;
+  });
+  console.log('projection ms', times.join(', '));
+});

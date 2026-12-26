@@ -1,5 +1,5 @@
 // 额度面板的文字格式化（纯函数，便于单测）。
-import type { UsageLimit } from '@cosyee/shared';
+import { worstQuotaSeverity, type UsageLimit } from '@cosyee/shared';
 
 const WEEKDAY = ['周日', '周一', '周二', '周三', '周四', '周五', '周六'];
 const pad = (n: number) => String(n).padStart(2, '0');
@@ -24,7 +24,9 @@ export function limitTitle(l: UsageLimit): string {
 
 /** 触发按钮上的环取百分比最高的那条限制 */
 export function worstLimit(limits: UsageLimit[]): UsageLimit | null {
-  return limits.reduce<UsageLimit | null>((a, l) => (!a || l.percent > a.percent ? l : a), null);
+  const tight = limits.reduce<UsageLimit | null>((a, l) => (!a || l.percent > a.percent ? l : a), null);
+  const severity = worstQuotaSeverity(limits);
+  return tight && tight.severity !== severity ? { ...tight, severity } : tight;
 }
 
 /** 账号菜单里一行额度的名字：会话 / 本周 / 模型名 */

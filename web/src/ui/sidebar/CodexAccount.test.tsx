@@ -6,7 +6,7 @@ import type { AccountList, AgyAccountList, CodexAccountEntry, CodexAccountList, 
 import { codexWindowLabel } from '@cosyee/shared';
 import { AccountMenu } from './AccountMenu';
 import { CodexCardBody } from './AccountCard';
-import { CodexQuotaView, codexWindows } from './AccountQuota';
+import { CardQuota, CodexQuotaView, codexWindows } from './AccountQuota';
 import { AddTargetSeg } from './AddTargetSeg';
 import { codexPlan, codexSubtitle, codexTitle, planChip } from './accountParts';
 import { managerRowOf, managerSection, menuLabelsOf, rowAct } from './managerTestUtils';
@@ -108,7 +108,13 @@ describe('Codex accountParts & AccountQuota', () => {
 
   it('CodexCardBody 显示 ChatGPT 额度与 API Key 计费说明', () => {
     const now = Date.now();
-    mount(<CodexCardBody a={codexEntry({ label: '主力 Pro', planType: 'pro', quota: sampleQuota(now) })} now={now} />);
+    mount(<CardQuota.Provider value={{ family: 'codex', sampledAt: now, unavailableReason: null, windows: [{
+      kind: 'session', key: 'primary', label: '5 小时', usedPercent: 42, severity: 'critical', rejected: false,
+      resetsAt: null, sampledAt: now, unavailableReason: null,
+    }] }}>
+      <CodexCardBody a={codexEntry({ label: '主力 Pro', planType: 'pro', quota: sampleQuota(now) })} now={now} />
+    </CardQuota.Provider>);
+    expect(host!.querySelector('.cz-acctq__line.is-critical')?.textContent).toContain('剩余58%');
     expect(host!.textContent).toContain('主力 Pro');
     expect(host!.textContent).toContain('Pro');
     expect(host!.textContent).toContain('dev@openai.com');
