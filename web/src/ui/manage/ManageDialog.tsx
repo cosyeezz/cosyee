@@ -62,6 +62,8 @@ function errorText(error: unknown, fallback = '操作失败，请重试'): strin
   return fallback;
 }
 
+const LOGIN_BUSY_TEXT = '上一个登录操作还没完成，请稍后再试';
+
 /** 去代理节点页之前在做什么 */
 type Origin = { kind: AccountKind; accountId?: string; flowId?: string };
 
@@ -144,13 +146,15 @@ export function ManageDialog({
       if (!mountedRef.current) return false;
       if (seq < appliedSnapshotSeqRef.current) return false;
       appliedSnapshotSeqRef.current = seq;
+      const first = !hasLoadedRef.current;
       hasLoadedRef.current = true;
       setAccounts(nextAccounts);
       setCapabilities(nextCaps);
       setEnv(nextEnv);
       setSnapshotState('ready');
       setSnapshotError(null);
-      if (initialAccount && !initialKind) {
+      // 只在首次读到列表时定位，之后的刷新不得把用户切走的类型拉回来
+      if (first && initialAccount && !initialKind) {
         const hit = nextAccounts.find((a) => a.id === initialAccount);
         if (hit) setKind(hit.kind);
       }
@@ -257,11 +261,17 @@ export function ManageDialog({
       ? single.fields.filter((f) => f.name !== 'label')
       : [];
     if (single && singleVisible.every((f) => !f.required)) {
+      if (loginFlow.busy) {
+        setPageNotice({ text: LOGIN_BUSY_TEXT, tone: 'info' });
+        return;
+      }
       void loginFlow.start({
         kind: account.kind,
         route,
         accountId: account.id,
         method: single.id,
+      }).then(() => {
+        if (mountedRef.current) setPageNotice((cur) => (cur?.text === LOGIN_BUSY_TEXT ? null : cur));
       });
       return;
     }
@@ -414,8 +424,9 @@ export function ManageDialog({
   };
 
   // 登录弹窗未打开时，把登录流程错误（直接重登失败、取消失败）和流程提示（流程已结束）展示在账号页
-  const accountNotice: PageNotice | null = !loginDialogOpen && loginFlow.error
-    ? { text: loginFlow.error, tone: 'danger' }
+  const flowError = loginFlow.error ?? loginFlow.cancelError;
+  const accountNotice: PageNotice | null = !loginDialogOpen && flowError
+    ? { text: flowError, tone: 'danger' }
     : !loginDialogOpen && loginFlow.notice
       ? { text: loginFlow.notice, tone: 'info' }
       : pageNotice;

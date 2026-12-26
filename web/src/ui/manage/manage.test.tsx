@@ -672,7 +672,7 @@ describe('返工 1：并发竞态、节点优先与额度色阶', () => {
 
 const mountWithClient = async (
   client: ManageClient,
-  opts?: { initialTab?: ManageTab; initialKind?: AccountKind; initialFlowId?: string | null },
+  opts?: { initialTab?: ManageTab; initialKind?: AccountKind; initialAccount?: string; initialFlowId?: string | null },
 ) => {
   const key = ++mountSeq;
   await renderNode(
@@ -682,6 +682,7 @@ const mountWithClient = async (
       onClose={() => {}}
       initialTab={opts?.initialTab}
       initialKind={opts?.initialKind}
+      initialAccount={opts?.initialAccount}
       initialFlowId={opts?.initialFlowId}
     />,
   );
@@ -1233,5 +1234,108 @@ describe('返工 2：失败恢复、并发保护与字段边界', () => {
     await mountWithClient(client, { initialFlowId: 'flow-code-check' });
     expect(bodyText()).toContain('粘贴回调里的授权码');
     expect(bodyText()).not.toContain('授权码或回调网址');
+  });
+});
+
+describe('慢请求与刷新穿插', () => {
+  /** 等授权码的流程，提交由用例放行，可随时推一次流程事件触发读取 */
+  const slowSubmitClient = () => {
+    const base = createMockManageClient('waiting-code');
+    const submit = deferred<LoginFlowView>();
+    const listeners = new Set<Parameters<ManageClient['subscribeLoginEvents']>[0]>();
+    const state = { view: null as LoginFlowView | null };
+    const client: ManageClient = {
+      ...base,
+      submitLoginCode: () => submit.promise,
+      getLogin: async (id) => state.view ?? base.getLogin(id),
+      subscribeLoginEvents: (fn) => {
+        listeners.add(fn);
+        return () => { listeners.delete(fn); };
+      },
+    };
+    const push = async () => {
+      const cur = (await client.getLogin(base.initialFlowId!))!;
+      await act(async () => {
+        for (const fn of listeners) {
+          fn({
+            flowId: cur.flowId, kind: cur.kind, family: cur.family, route: cur.route, mode: cur.mode,
+            accountId: cur.accountId, status: cur.status, hasWaitingPrompt: false, hasDuplicate: false,
+            error: null, warning: null, updatedAt: cur.updatedAt,
+          });
+        }
+      });
+      await flush(6);
+    };
+    return { base, client, submit, push, state };
+  };
+
+  const submitCode = async () => {
+    const input = document.querySelector<HTMLInputElement>('input[placeholder*="授权码"]')!;
+    await setInputValue(input, 'AUTH-SLOW-2');
+    await clickButton('提交');
+  };
+
+  it('提交授权码期间读取先返回，提交失败的原因仍要显示', async () => {
+    const { base, client, submit, push } = slowSubmitClient();
+    await mountWithClient(client, { initialFlowId: base.initialFlowId });
+    await submitCode();
+    await push();
+    await act(async () => { submit.reject(new Error('授权码已过期')); });
+    await flush(6);
+    expect(bodyText()).toContain('授权码已过期');
+  });
+
+  it('提交成功的结果被更晚发出的旧读取挡下时，再读一次最新状态', async () => {
+    const { base, client, submit, push, state } = slowSubmitClient();
+    await mountWithClient(client, { initialFlowId: base.initialFlowId });
+    await submitCode();
+    await push();
+    const done: LoginFlowView = {
+      ...(await base.getLogin(base.initialFlowId!))!,
+      status: 'done',
+      waiting: undefined,
+      accountId: 'acc-new',
+    };
+    state.view = done;
+    await act(async () => { submit.resolve(done); });
+    await flush(6);
+    expect(bodyText()).toContain('已添加到账号列表');
+  });
+
+  it('列表刷新不得把用户切走的账号类型拉回初始账号', async () => {
+    const base = createMockManageClient('default');
+    let refresh = () => {};
+    const client: ManageClient = {
+      ...base,
+      subscribeState: (fn) => {
+        refresh = fn;
+        return () => {};
+      },
+    };
+    await mountWithClient(client, { initialAccount: 'acc-claude-err' });
+    expect(document.querySelector('[data-row="acc-claude-err"]')).toBeTruthy();
+    const codex = queryAll('.cz-mg [role="tab"], .cz-mg button').find((b) => b.textContent?.startsWith('Codex'))!;
+    await act(async () => { codex.click(); });
+    await flush(4);
+    expect(document.querySelector('[data-row="acc-claude-err"]')).toBeNull();
+    await act(async () => { refresh(); });
+    await flush(6);
+    expect(document.querySelector('[data-row="acc-claude-err"]')).toBeNull();
+  });
+
+  it('取消失败的原因不混进当时打开的新增窗口，关窗后在账号页显示', async () => {
+    const pendingCancel = deferred<LoginFlowView | null>();
+    const client: ManageClient = { ...createMockManageClient('resume'), cancelLogin: () => pendingCancel.promise };
+    await mountWithClient(client);
+    await clickButton('放弃');
+    await openMenu('新增账号');
+    await pickMenuItem('本机');
+    expect(document.querySelector('.cz-mg-login')).toBeTruthy();
+    await act(async () => { pendingCancel.reject(new Error('取消请求超时')); });
+    await flush(6);
+    expect(bodyText()).not.toContain('取消请求超时');
+    await clickButton('取消');
+    await flush(6);
+    expect(bodyText()).toContain('取消请求超时');
   });
 });

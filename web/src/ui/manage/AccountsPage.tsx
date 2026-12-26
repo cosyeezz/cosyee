@@ -1,5 +1,5 @@
 // 账号页：账号类型导航、进行中登录接回条、账号行、线路展开、能力驱动操作菜单。
-import { useState } from 'react';
+import { useRef, useState } from 'react';
 import {
   quotaRemainTone,
   quotaSeverity,
@@ -178,6 +178,7 @@ export function AccountsPage({
   const [closed, setClosed] = useState<ReadonlySet<string>>(new Set());
   const [removingId, setRemovingId] = useState<string | null>(null);
   const [removalCheck, setRemovalCheck] = useState<RemovalCheck | null>(null);
+  const removalSeqRef = useRef(0);
 
   const list = accounts.filter((a) => a.kind === kind && !a.movedTo);
   const kindCap = capabilitiesMap[kind];
@@ -186,9 +187,14 @@ export function AccountsPage({
   const openRemove = (accountId: string) => {
     setRemovingId(accountId);
     setRemovalCheck({ loading: true, lines: [], hasRunning: false });
+    // 关掉后又点开另一个账号时，前一个账号的检查结果晚到不得显示
+    const seq = ++removalSeqRef.current;
+    const show = (check: RemovalCheck | null) => {
+      if (removalSeqRef.current === seq) setRemovalCheck(check);
+    };
     void onPreviewRemove(accountId).then(
-      (check) => setRemovalCheck(toRemovalCheck(check)),
-      (err: unknown) => setRemovalCheck({
+      (check) => show(toRemovalCheck(check)),
+      (err: unknown) => show({
         loading: false,
         lines: [],
         hasRunning: false,
