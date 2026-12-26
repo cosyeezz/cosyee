@@ -710,10 +710,3 @@ export class AccountService implements AccountSnapshots {
   }
 }
 
-export {
-  createAccountFacade,
-  type AccountFacade,
-  type AccountFacadeDeps,
-  type NetworkRouteCheckResult,
-} from './facade.js';
-
