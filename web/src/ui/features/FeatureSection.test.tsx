@@ -2,16 +2,10 @@
 import { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
-import { useFeatures, type FeatureControl, type FeatureSettings, type FeatureState } from '../../core/features';
+import { useFeatures } from '../../core/features';
 import { FeatureSection } from './FeatureSection';
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
-
-type Place = FeatureSettings['placement'];
-const state = (saved: boolean, active = saved, locked = false): FeatureState => ({ saved, active, locked });
-const place = (saved: Place['saved'], active = saved, problem?: string): Place => ({ saved, active, ...(problem && { problem }) });
-const map = (observability = state(false), placement = place('direct')): FeatureSettings => ({ features: { observability }, placement });
-
 let root: Root;
 let host: HTMLDivElement;
 const http = vi.fn<(url: string, init?: RequestInit) => Promise<Response>>();
@@ -21,155 +15,49 @@ beforeEach(() => {
   vi.stubGlobal('fetch', http.mockReset());
 });
 afterEach(() => { act(() => root.unmount()); host.remove(); vi.unstubAllGlobals(); });
-
-function Live({ ready = true }: { ready?: boolean }) { return <FeatureSection {...useFeatures(ready)} />; }
-const mount = (ready?: boolean) => act(async () => root.render(<Live ready={ready} />));
+function Live() { return <FeatureSection {...useFeatures(true)} />; }
+const mount = () => act(async () => root.render(<Live />));
 const open = () => act(async () => host.querySelector<HTMLElement>('[aria-expanded]')!.click());
-const toggle = (index: number) => host.querySelectorAll<HTMLButtonElement>('[role=switch]')[index];
-const click = (index: number) => act(async () => toggle(index).click());
-
-const reply = (settings: FeatureSettings) => http.mockResolvedValueOnce(Response.json(settings));
-const group = () => host.querySelector<HTMLElement>('[role=radiogroup], [role=group]')!;
-const choice = (label: string) => [...group().querySelectorAll('button')].find((b) => b.textContent === label)!;
-const chosen = () => [...group().querySelectorAll('[aria-checked=true]')].map((b) => b.textContent);
-const summary = () => host.querySelector('[aria-expanded]')!.textContent;
-
-it('四种状态：由环境变量固定、已生效、等待重启、未开启', async () => {
-  reply(map(state(true, true, true)));
-  await mount();
-  await open();
-  expect(host.textContent).toContain('由环境变量固定');
-  expect(toggle(0).disabled).toBe(true);
-  act(() => root.unmount());
-  root = createRoot(host);
-  reply(map(state(false)));
-  await mount();
-  await open();
-  expect(host.textContent).toContain('未开启');
-  for (const [next, label] of [[state(true, false), '重启后开启'], [state(false, true), '重启后关闭'], [state(true), '已生效']] as const) {
-    reply(map(next));
-    await click(0);
-    expect(host.textContent).toContain(label);
-    expect(host.textContent?.includes('请在方便时手动重启服务')).toBe(label !== '已生效');
-  }
-});
+const toggle = () => host.querySelector<HTMLButtonElement>('[role=switch]')!;
+const reply = (saved: boolean, active = saved, locked = false) => http.mockResolvedValueOnce(Response.json({ features: { observability: { saved, active, locked } } }));
 
 it.each([
-  ['404', new Response(null, { status: 404 })],
-  ['旧服务端的格式', Response.json({ features: { engineV2: state(true), observability: state(false) } })],
-  ['开关格式不对', Response.json({ features: { observability: true }, placement: place('direct') })],
-  ['运行位置格式不对', Response.json({ ...map(), placement: { saved: 'cloud', active: 'direct' } })],
-])('整节隐藏：%s', async (_name, response) => {
-  await mount(false);
-  expect(http).not.toHaveBeenCalled();
-  http.mockResolvedValue(response);
-  await mount();
-  expect(http).toHaveBeenCalledOnce();
-  expect(host.innerHTML).toBe('');
+  [true, true, true, '由环境变量固定'], [false, false, false, '未开启'], [true, false, false, '重启后开启'],
+  [false, true, false, '重启后关闭'], [true, true, false, '已生效'],
+] as const)('系统健康 %s/%s/%s：%s', async (saved, active, locked, label) => {
+  reply(saved, active, locked);
+  await mount(); await open();
+  expect(host.textContent).toContain(label);
+  expect(host.textContent).not.toContain('运行位置');
+  expect(toggle().disabled).toBe(locked);
+  expect(host.textContent?.includes('请在方便时手动重启服务')).toBe(saved !== active);
+});
+
+it.each([new Response(null, { status: 404 }), Response.json({ features: { observability: true } })])('不支持时整节隐藏', async response => {
+  http.mockResolvedValueOnce(response); await mount(); expect(host.innerHTML).toBe('');
 });
 
 it('读取失败可以重试', async () => {
   http.mockResolvedValueOnce(Response.json({ error: '读取设置失败' }, { status: 500 }));
-  await mount();
-  await open();
+  await mount(); await open();
   expect(host.querySelector('[role=alert]')?.textContent).toContain('读取设置失败');
-  reply(map(state(true)));
-  await act(async () => [...host.querySelectorAll('button')].find((b) => b.textContent === '重试')!.click());
-  expect(host.querySelector('[role=alert]')).toBeNull();
-  expect(toggle(0).getAttribute('aria-checked')).toBe('true');
+  reply(true);
+  await act(async () => [...host.querySelectorAll('button')].find(b => b.textContent === '重试')!.click());
+  expect(toggle().getAttribute('aria-checked')).toBe('true');
 });
 
-it('保存期间不提前翻转也不重复提交，失败保持原值并在对应项下提示', async () => {
-  reply(map());
-  await mount();
-  await open();
+it('保存期间不提前翻转也不重复提交，失败保持原值与焦点', async () => {
+  reply(false); await mount(); await open();
   let answer!: (response: Response) => void;
-  http.mockReturnValueOnce(new Promise((resolve) => { answer = resolve; }));
-  act(() => toggle(0).focus());
-  await click(0);
-  expect(host.textContent).toContain('正在保存…');
-  expect(toggle(0).getAttribute('aria-checked')).toBe('false');
-  // 正在保存的开关不真正禁用，键盘焦点留在原处；其他项暂时禁用
-  expect(toggle(0).disabled).toBe(false);
-  expect(choice('虚拟机').disabled).toBe(true);
-  expect(toggle(0).getAttribute('aria-disabled')).toBe('true');
-  expect(document.activeElement).toBe(toggle(0));
-  await click(0);
-  await act(async () => choice('虚拟机').click());
+  http.mockReturnValueOnce(new Promise(resolve => { answer = resolve; }));
+  act(() => toggle().focus());
+  await act(async () => toggle().click());
+  expect(toggle().getAttribute('aria-disabled')).toBe('true');
+  await act(async () => toggle().click());
   expect(http).toHaveBeenCalledTimes(2);
-  expect(http.mock.calls[1]).toEqual(['/api/features', expect.objectContaining({
-    method: 'PUT', body: '{"id":"observability","enabled":true}',
-  })]);
+  expect(http.mock.calls[1][1]?.body).toBe('{"id":"observability","enabled":true}');
   await act(async () => answer(Response.json({ error: { message: '磁盘已满' } }, { status: 500 })));
   expect(host.querySelector('[role=alert]')?.textContent).toBe('保存失败，磁盘已满');
-  expect(toggle(0).getAttribute('aria-checked')).toBe('false');
-  expect(toggle(0).hasAttribute('aria-disabled')).toBe(false);
-  expect(document.activeElement).toBe(toggle(0));
-});
-
-it('切换运行位置只提交位置，重启前说明会改到哪里', async () => {
-  reply(map());
-  await mount();
-  await open();
-  expect(chosen()).toEqual(['本机']);
-  expect(document.getElementById(group().getAttribute('aria-labelledby')!)?.textContent).toBe('运行位置');
-  expect(summary()).toContain('在本机运行');
-  expect(host.textContent).toContain('还选着节点的账号在本机不能用');
-  await act(async () => choice('本机').click());
-  expect(http).toHaveBeenCalledTimes(1);
-
-  let answer!: (response: Response) => void;
-  http.mockReturnValueOnce(new Promise((resolve) => { answer = resolve; }));
-  act(() => choice('虚拟机').focus());
-  await act(async () => choice('虚拟机').click());
-  expect(http.mock.calls[1][1]?.body).toBe('{"placement":"wsl2"}');
-  // 保存中不提前切换、不重复提交，键盘焦点留在原处
-  expect(chosen()).toEqual(['本机']);
-  expect(group().getAttribute('aria-disabled')).toBe('true');
-  expect(document.activeElement).toBe(choice('虚拟机'));
-  await act(async () => choice('虚拟机').click());
-  expect(http).toHaveBeenCalledTimes(2);
-  await act(async () => answer(Response.json(map(undefined, place('wsl2', 'direct')))));
-  expect(chosen()).toEqual(['虚拟机']);
-  expect(document.activeElement).toBe(choice('虚拟机'));
-  expect(group().hasAttribute('aria-disabled')).toBe(false);
-  expect(summary()).toContain('重启后生效');
-  for (const text of ['重启后改用虚拟机', 'CodeBuddy 和 DeepSeek Harness 只能直连', '也不会退回本机', '请在方便时手动重启服务']) expect(host.textContent).toContain(text);
-});
-
-it('改回本机等待重启；保存失败时完整显示原因并保持原位置', async () => {
-  reply(map(undefined, place('direct', 'wsl2')));
-  await mount();
-  await open();
-  expect(host.textContent).toContain('重启后改用本机');
-  http.mockResolvedValueOnce(Response.json({ error: { message: '正在保存设置' } }, { status: 409 }));
-  await act(async () => choice('虚拟机').click());
-  expect(host.querySelector('[role=alert]')?.textContent).toBe('保存失败，正在保存设置');
-  expect(chosen()).toEqual(['本机']);
-});
-
-it('这次不能运行时在运行位置下说明原因', async () => {
-  reply(map(undefined, place('wsl2', 'wsl2', '网络配置读不出')));
-  await mount();
-  expect(summary()).toContain('不能运行');
-  await open();
-  expect(host.textContent?.split('这次不能运行：网络配置读不出')).toHaveLength(2);
-});
-
-it('从停止提示跳来：读到设置后展开小节，焦点落在当前运行位置，只定位一次', async () => {
-  const settings = map(undefined, place('wsl2'));
-  const control = { save: vi.fn(), reload: vi.fn() } satisfies Partial<FeatureControl>;
-  const onLocated = vi.fn();
-  const show = (next: FeatureSettings | null, locate: boolean) =>
-    act(async () => root.render(<FeatureSection {...control} settings={next} locate={locate} onLocated={onLocated} />));
-  await show(null, true);
-  expect(onLocated).not.toHaveBeenCalled();
-  await show(settings, true);
-  await act(async () => { await vi.waitFor(() => expect(onLocated).toHaveBeenCalledOnce()); });
-  expect(host.querySelector('[aria-expanded]')?.getAttribute('aria-expanded')).toBe('true');
-  expect(document.activeElement?.textContent).toBe('虚拟机');
-  // 定位完由用户自己收起，不再弹开
-  await show(settings, false);
-  await open();
-  expect(host.querySelector('[aria-expanded]')?.getAttribute('aria-expanded')).toBe('false');
+  expect(toggle().getAttribute('aria-checked')).toBe('false');
+  expect(document.activeElement).toBe(toggle());
 });

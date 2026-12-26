@@ -8,13 +8,13 @@ import { DotState } from '../state.js';
 import { Sessions } from '../sessions.js';
 import { StateStore } from '../workspaces.js';
 import {
-  claudeCliInstalledForSubagents, filterSubagentAccountsForMode, kiroProjection,
-  subagentLabel, subagentOption, subagentUnavailableReason, type KiroRuntime,
+  filterRunnableAccounts, kiroProjection,
+  subagentLabel, subagentOption, type KiroRuntime,
 } from './subagent-accounts.js';
 import { testDual, testSessionStore } from '../engine/testing/testDual.js';
 
 const common = {
-  unifiedQuota: { family: 'claude' as const, windows: Array.of<never>(), sampledAt: null, unavailableReason: 'no_data' as const },
+  place: 'host' as const, unifiedQuota: { family: 'claude' as const, windows: Array.of<never>(), sampledAt: null, unavailableReason: 'no_data' as const },
   id: 'same', label: '', active: true, isDefault: false, disabled: false, delegateDefault: true,
   showInQuota: false, maxRuns: 2, running: 1, displayGroupId: 'team', plan: null,
   login: { status: 'loggedIn', checkedAt: 1, lastLoginAt: 1, expiresAt: null },
@@ -32,9 +32,10 @@ const rows: AccountRow[] = [
 ];
 
 describe('子代理展示候选', () => {
-  it.each(rows)('$family 排除停用、已退出和确认失效；未知只保留旧列表允许的非默认账号', row => {
+  it.each(rows)('$family 排除停用、没选位置、已退出和确认失效；未知只保留旧列表允许的非默认账号', row => {
     expect(subagentOption(row)).toBeDefined();
     expect(subagentOption({ ...row, disabled: true })).toBeUndefined();
+    expect(subagentOption({ ...row, place: null })).toBeUndefined();
     for (const status of ['loggedOut', 'invalid'] as const) {
       expect(subagentOption({ ...row, login: { ...row.login, status } })).toBeUndefined();
     }
@@ -137,13 +138,13 @@ describe('子代理展示候选', () => {
     expect(subagentOption({ ...row, label: '自定义', email: 'a@example.test' })?.label).toBe('自定义');
   });
 
-  describe('虚拟机模式与本机未安装 Claude CLI 时的委派展示状态', () => {
+  describe('本机未安装 Claude CLI 时按账号位置展示委派候选', () => {
     const cleanups: (() => void)[] = [];
     afterEach(() => {
       for (const fn of cleanups.splice(0).reverse()) fn();
     });
 
-    async function createManagerForMode(vmMode: boolean, localClaudeInstalled: boolean) {
+    async function createManagerForMode(guestReady: boolean, localClaudeInstalled: boolean) {
       const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'cosyee-subagent-vm-'));
       const store = new StateStore(path.join(dir, 'state.json'));
       cleanups.push(() => {
@@ -159,7 +160,7 @@ describe('子代理展示候选', () => {
         { backend: 'claude', id: 'iso-api', label: 'VM API', group: 'api' },
       ];
       const isolatedIds = new Set(['iso-sub', 'iso-api']);
-      const installed = claudeCliInstalledForSubagents(vmMode, localClaudeInstalled);
+      const installed = guestReady || localClaudeInstalled;
       const envReason = installed ? undefined : '未安装 Claude CLI';
       const config: SubagentConfig = {
         delegate: {
@@ -179,16 +180,15 @@ describe('子代理展示候选', () => {
         },
         delegateDefaultAccounts: () => ({ api: 'iso-api', claude: 'iso-sub' }),
         subagentStateAccounts: () => ({
-          accounts: filterSubagentAccountsForMode(rawAccounts, vmMode, id => isolatedIds.has(id)),
-          unavailableReason: id => subagentUnavailableReason(id, vmMode, id === 'claude' ? envReason : undefined),
+          accounts: filterRunnableAccounts(rawAccounts, (_, id) => isolatedIds.has(id) ? guestReady : localClaudeInstalled),
+          unavailableReason: id => id === 'claude' ? envReason : undefined,
         }),
       });
       return manager;
     }
 
-    it('虚拟机模式下本机未安装 Claude CLI：独立候选可见、默认账号标记正确、路线 ok', async () => {
-      expect(claudeCliInstalledForSubagents(true, false)).toBe(true);
-      expect(subagentUnavailableReason('claude', true, '未安装 Claude CLI')).toBeUndefined();
+    it('虚拟机可用、本机未安装 Claude CLI：独立候选可见、默认账号标记正确、路线 ok', async () => {
+      expect((await createManagerForMode(true, true)).subagentState().accounts?.map(a => a.id)).toEqual(['local-sub', 'iso-sub', 'iso-api']);
 
       const manager = await createManagerForMode(true, false);
       const state = manager.subagentState();
@@ -200,9 +200,8 @@ describe('子代理展示候选', () => {
       expect(state.routeStatus?.['agent:explore']).toEqual({ ok: true });
     });
 
-    it('本机模式下未安装 Claude CLI：仍隐藏 Claude 候选且路线显示「未安装 Claude CLI」', async () => {
-      expect(claudeCliInstalledForSubagents(false, false)).toBe(false);
-      expect(subagentUnavailableReason('claude', false, '未安装 Claude CLI')).toBe('未安装 Claude CLI');
+    it('虚拟机不可用、本机未安装 Claude CLI：仍隐藏 Claude 候选且路线显示「未安装 Claude CLI」', async () => {
+      expect((await createManagerForMode(false, true)).subagentState().accounts?.map(a => a.id)).toEqual(['local-sub']);
 
       const manager = await createManagerForMode(false, false);
       const state = manager.subagentState();
@@ -214,25 +213,22 @@ describe('子代理展示候选', () => {
   });
 });
 
-it('虚拟机模式下 Agy 只留独立账号，本机没装 agy 也可用；其他类型不受影响', () => {
+it('筛选可用的虚拟机 Agy 账号，本机没装 agy 也可用；其他类型不受影响', () => {
   const list = [{ id: 'iso', backend: 'agy' }, { id: 'host', backend: 'agy' }, { id: 'c', backend: 'codebuddy' }] as never[];
-  const ids = (vm: boolean) => filterSubagentAccountsForMode(list, vm, (id, type) => type === 'agy' && id === 'iso')
+  const ids = (missing: boolean) => filterRunnableAccounts(list, (type, id) => type !== 'agy' || !missing || id === 'iso')
     .map(a => (a as { id: string }).id);
   expect(ids(true)).toEqual(['iso', 'c']);
   expect(ids(false)).toEqual(['iso', 'host', 'c']);
-  expect(subagentUnavailableReason('agy', true, '未安装')).toBeUndefined();
-  expect(subagentUnavailableReason('agy', false, '未安装')).toBe('未安装');
-  expect(subagentUnavailableReason('codebuddy', true, '未安装')).toBe('未安装');
+
 });
 
-it('虚拟机模式下 Kiro 只留独立账号，能否使用只看虚拟机里是否已登录', () => {
+it('筛选虚拟机 Kiro 账号，能否使用只看虚拟机里是否已登录', () => {
   const list = [{ id: 'iso', backend: 'kirocli' }, { id: 'host', backend: 'kirocli' }, { id: 'c', backend: 'codebuddy' }] as never[];
-  const ids = (vm: boolean) => filterSubagentAccountsForMode(list, vm, (id, type) => type === 'kirocli' && id === 'iso')
+  const ids = (missing: boolean) => filterRunnableAccounts(list, (type, id) => type !== 'kirocli' || !missing || id === 'iso')
     .map(a => (a as { id: string }).id);
   expect(ids(true)).toEqual(['iso', 'c']);
   expect(ids(false)).toEqual(['iso', 'host', 'c']);
-  expect(subagentUnavailableReason('kirocli', true, '未安装')).toBeUndefined();
-  expect(subagentUnavailableReason('kirocli', false, '未安装')).toBe('未安装');
+
 
   const runtime = (loggedIn: boolean): KiroRuntime => ({ proxy: 'stopped', credential: 'unknown', kirocliInstalled: false, vm: { loggedIn } });
   expect(kiroProjection(runtime(true), true)).toMatchObject({ eligible: true, fields: { vm: true, kirocli: true } });

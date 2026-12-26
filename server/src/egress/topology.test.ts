@@ -8,13 +8,12 @@ import {
 } from '@cosyee/shared';
 import {
   EngineFault, fault, type AccountGate, type BrowserProfileLookup, type EngineAdapter, type EngineSessionLookup,
-  type HostServices, type NamespaceNetwork, type VmHost,
+  type HostServices, type VmHost,
 } from '../engine/contract.js';
 import { RuntimeGate } from '../engine/runtime/gate.js';
 import { RuntimePlacement } from '../engine/runtime/placement.js';
 import type { SandboxOptions } from '../engine/runtime/sandbox.js';
 import type { Gateway, GatewayDriver, Outbound } from './gateway.js';
-import { KiroPool, kiroDirectory, type KiroDriver, type KiroLaunch } from './kiro.js';
 import type { TopologyOptions } from './topology.js';
 import { acquireLock } from './lock.js';
 import { TopologyStore } from './store.js';
@@ -201,7 +200,6 @@ describe('TopologyService', () => {
     profiles?: { profileId: string; label: string; tabs: number }[];
     sessions?: SessionFixture[];
     vmStatus?: EngineVmStatus;
-    kiro?: (home: string) => TopologyOptions['kiro'];
     legacy?: TopologyOptions['legacy'];
     fetch?: typeof fetch;
     push?: TopologyOptions['push'];
@@ -228,7 +226,6 @@ describe('TopologyService', () => {
       vm: vmFake.vm,
       subscriptionFetch: options.fetch ?? (async () => { throw new Error('不应联网'); }) as unknown as typeof fetch,
       gateways: gatewayFake.driver,
-      kiro: options.kiro?.(home),
       legacy: options.legacy,
       push: options.push,
     });
@@ -573,145 +570,6 @@ describe('TopologyService', () => {
     done();
   });
 
-  it('Kiro 账号在 Namespace 间迁移：旧实例先停止再移动凭据并清理源目录', async () => {
-    const events: string[] = [];
-    const locate: Record<string, { id: string; namespaceId: string | null }> = {
-      k1: { id: 'g1', namespaceId: null },
-      k2: { id: 'g2', namespaceId: null },
-    };
-    let pool: KiroPool | undefined;
-    let driverStarts = 0;
-    const network: NamespaceNetwork = {
-      async ensure(id) { return { netns: 'pool-netns-' + id }; },
-      state() { return 'ok'; },
-      onState() { return () => {}; },
-    };
-    const driver: KiroDriver = {
-      start(spec: KiroLaunch) {
-        driverStarts++;
-        events.push('start:' + String(spec.namespaceId));
-        let resolveExit!: (v: { code: number | null; signal: NodeJS.Signals | null }) => void;
-        const exited = new Promise<{ code: number | null; signal: NodeJS.Signals | null }>(r => { resolveExit = r; });
-        return {
-          process: {
-            stop: vi.fn(async () => {
-              events.push('stop:' + String(spec.namespaceId));
-              const file = path.join(spec.directory, 'credentials.json');
-              const rows = JSON.parse(await readFile(file, 'utf8')) as { groups: string[]; accessToken?: string }[];
-              const moved = rows.find(r => r.groups[0] === 'g1');
-              if (moved) moved.accessToken = 'written-at-stop:' + String(spec.namespaceId);
-              await writeFile(file, JSON.stringify(rows));
-              resolveExit({ code: 0, signal: null });
-            }),
-            exited,
-          },
-          async ready() {
-            const rows = JSON.parse(await readFile(path.join(spec.directory, 'credentials.json'), 'utf8'));
-            return { port: 5200 + driverStarts, credentials: rows };
-          },
-        };
-      },
-    };
-    const env = await setup({
-      accounts: [
-        account('claude', 'k1', { kiroId: 'g1' }),
-        account('claude', 'k2', { kiroId: 'g2' }),
-      ],
-      sessions: [
-        { sessionId: 's1', kind: 'chat', type: 'claude', accountId: 'k1', running: true },
-        { sessionId: 's2', kind: 'chat', type: 'claude', accountId: 'k2', running: true },
-      ],
-      beforeOpen: async home => {
-        const direct = kiroDirectory(home, null);
-        const ns2 = kiroDirectory(home, 'ns2');
-        await mkdir(direct, { recursive: true });
-        await mkdir(ns2, { recursive: true });
-        await writeFile(path.join(direct, 'credentials.json'), JSON.stringify([
-          { id: 1, groups: ['g1'], accessToken: 'old' },
-          { id: 2, groups: ['g2'], accessToken: 'two' },
-        ]));
-        await writeFile(path.join(ns2, 'credentials.json'), JSON.stringify([
-          { id: 3, groups: ['g3'], accessToken: 'other' },
-        ]));
-      },
-      kiro: home => {
-        pool = new KiroPool(home, driver, network, async ref => locate[ref.accountId]);
-        return pool;
-      },
-    });
-    const { service, home } = env;
-    await applyChanges(service, 0, baselineV0);
-    expect(await pool!.resolve(refOf('claude', 'k1'))).toMatchObject({ namespaceId: null, group: 'g1', credentialId: 1 });
-    expect(driverStarts).toBe(1);
-    await pool!.resolve(refOf('claude', 'k2'));
-
-    const bindToNs1: TopologyChange[] = [
-      { op: 'bind', member: { kind: 'account', type: 'claude', accountId: 'k1' }, namespaceId: 'ns1' },
-      { op: 'bind', member: { kind: 'account', type: 'claude', accountId: 'k2' }, namespaceId: 'ns1' },
-    ];
-    const first = await service.preview({ version: 1, changes: bindToNs1 });
-    expect(first.blocked).toBeUndefined();
-    expect(first.sessions.map(s => [s.sessionId, s.effect])).toEqual([['s1', 'stop'], ['s2', 'stop']]);
-    await service.apply({ version: 1, changes: bindToNs1, token: first.token });
-    expect(events).toContain('stop:null');
-    locate.k1.namespaceId = 'ns1';
-    locate.k2.namespaceId = 'ns1';
-    expect(JSON.parse(await readFile(path.join(kiroDirectory(home, null), 'credentials.json'), 'utf8'))).toEqual([]);
-    const ns1Rows = JSON.parse(await readFile(path.join(kiroDirectory(home, 'ns1'), 'credentials.json'), 'utf8'));
-    expect(ns1Rows).toHaveLength(2);
-    expect(ns1Rows[0].accessToken).toBe('written-at-stop:null');
-    await pool!.resolve(refOf('claude', 'k1'));
-    await pool!.resolve(refOf('claude', 'k2'));
-    const startsBeforeMove = driverStarts;
-
-    const moveToNs2: TopologyChange[] = [
-      { op: 'bind', member: { kind: 'account', type: 'claude', accountId: 'k1' }, namespaceId: 'ns2' },
-    ];
-    const second = await service.preview({ version: 2, changes: moveToNs2 });
-    expect(second.moves).toEqual([
-      { member: { kind: 'account', type: 'claude', accountId: 'k1' }, label: 'claude-k1', from: 'ns1', to: 'ns2', linked: false },
-    ]);
-    expect(second.sessions.map(s => [s.sessionId, s.effect])).toEqual([['s1', 'stop'], ['s2', 'stop']]);
-    await service.apply({ version: 2, changes: moveToNs2, token: second.token });
-    expect(driverStarts).toBe(startsBeforeMove);
-    expect(events).toContain('stop:ns1');
-    const ns1After = JSON.parse(await readFile(path.join(kiroDirectory(home, 'ns1'), 'credentials.json'), 'utf8'));
-    const ns2After = JSON.parse(await readFile(path.join(kiroDirectory(home, 'ns2'), 'credentials.json'), 'utf8'));
-    expect(ns1After.map((r: { groups: string[] }) => r.groups[0])).toEqual(['g2']);
-    expect(ns2After).toEqual([
-      { id: 3, groups: ['g3'], accessToken: 'other' },
-      { id: 1, groups: ['g1'], accessToken: 'written-at-stop:ns1' },
-    ]);
-    expect(ns1After[0].accessToken).toBe('two');
-    locate.k1.namespaceId = 'ns2';
-    const moved = await pool!.resolve(refOf('claude', 'k1'));
-    expect(moved).toMatchObject({ namespaceId: 'ns2', group: 'g1', credentialId: 1 });
-    expect(events.indexOf('stop:ns1')).toBeLessThan(events.lastIndexOf('start:ns2'));
-    expect(events).toContain('start:ns2');
-    await pool!.resolve(refOf('claude', 'k2'));
-    expect(events.filter(e => e === 'start:ns1').length).toBeGreaterThanOrEqual(2);
-
-    await service.close();
-    expect((await readdir(path.join(home, 'kiro-instances'))).includes('owner.lock')).toBe(false);
-  });
-
-  it('没有 kiro 服务时阻止需要迁移凭据的变更', async () => {
-    const env = await setup({
-      accounts: [account('claude', 'k1', { kiroId: 'g1' })],
-    });
-    const { service } = env;
-    await applyChanges(service, 0, baselineV0);
-    const changes: TopologyChange[] = [
-      { op: 'bind', member: { kind: 'account', type: 'claude', accountId: 'k1' }, namespaceId: 'ns1' },
-    ];
-    const impact = await service.preview({ version: 1, changes });
-    expect(impact.blocked).toContain('Kiro');
-    const result = await service.handle('POST', TOPOLOGY_ROUTES.preview, { version: 1, changes });
-    expect(result.status).toBe(200);
-    const apply = await service.handle('POST', TOPOLOGY_ROUTES.apply, { version: 1, changes, token: impact.token });
-    expect(apply.status).toBe(400);
-  });
-
   it('锁定成员不能绑定，虚拟机不支持时限制所有成员', async () => {
     const env = await setup({
       accounts: [account('claude', 'a1')],
@@ -977,8 +835,8 @@ describe('TopologyService', () => {
     const service = await TopologyService.open({
       machine: 'local', home, readOnly: true,
       accounts: async () => [
-        account('claude', 'a1', { kiroId: 'shared-1' }),
-        account('kiro-cli', 'a2', { kiroId: 'shared-1' }),
+        account('claude', 'a1', { loginId: 'shared-1' }),
+        account('kiro-cli', 'a2', { loginId: 'shared-1' }),
         account('codex', 'a3'),
       ],
       sessions: makeSessions([]).api, browsers: browserFake.browsers,
@@ -1123,7 +981,7 @@ describe('TopologyService', () => {
       expect((await service.view()).vm.state).toBe('stopped');
     });
 
-    it('本机模式不自动打开，且只允许 install 动作', async () => {
+    it('只读配置不自动打开虚拟机，且只允许 install 动作', async () => {
       const home = await tempHome();
       const fake = makeVm(off);
       const service = await TopologyService.open({
@@ -1138,7 +996,7 @@ describe('TopologyService', () => {
     });
   });
 
-  describe('本机模式管理虚拟机和节点', () => {
+  describe('只读配置下管理虚拟机和节点', () => {
     async function open(vm: ReturnType<typeof makeVm>) {
       const home = await tempHome();
       const gateways = makeGatewayDriver();
@@ -1233,7 +1091,7 @@ describe('TopologyService', () => {
     });
   });
 
-  it('账号与浏览器已删除的残留绑定在 readOnly 和虚拟机模式下均可见且可解除，禁止绑定到 Namespace', async () => {
+  it('账号与浏览器已删除的残留绑定在只读和可写配置下均可见且可解除，禁止绑定到 Namespace', async () => {
     for (const readOnly of [true, false]) {
       const home = await tempHome();
       const store = new TopologyStore(home);
@@ -1268,7 +1126,7 @@ describe('TopologyService', () => {
         expect.objectContaining({ member: { kind: 'browser', profileId: 'gone-b' }, missing: true, unbindOnly: true }),
       ]));
 
-      // 不能把残留绑定改绑到其他 Namespace（readOnly 403，虚拟机模式 400）
+      // 不能把残留绑定改绑到其他 Namespace（只读 403，可写 400）
       const bindGone = await service.handle('POST', TOPOLOGY_ROUTES.preview, {
         version: 1,
         changes: [{ op: 'bind', member: { kind: 'account', type: 'codex', accountId: 'gone-a' }, namespaceId: 'ns2' }],
@@ -1283,10 +1141,10 @@ describe('TopologyService', () => {
       const pre = await service.handle('POST', TOPOLOGY_ROUTES.preview, { version: 1, changes: unbind });
       expect(pre.status).toBe(200);
       const impact = pre.body as TopologyImpact;
-      // 虚拟机模式下没有绑定的成员会被阻断，不会走本机网络
+      // 虚拟机账号解除绑定后会被阻断，不会走本机网络
       expect(impact.warnings).toEqual(readOnly
         ? ['解除后该账号走本机网络', '解除后该浏览器走本机网络']
-        : ['解除后该账号将无法联网，切回本机模式后走本机网络', '解除后该浏览器将无法联网，切回本机模式后走本机网络']);
+        : ['解除后虚拟机账号将无法联网', '解除后该浏览器走本机网络']);
       const app = await service.handle('POST', TOPOLOGY_ROUTES.apply, { version: 1, changes: unbind, token: impact.token });
       expect(app.status).toBe(200);
       expect((await new TopologyStore(home).read()).bindings).toEqual([]);

@@ -26,7 +26,7 @@ const session: SessionSummary = {
 const other: SessionSummary = { ...session, id: 's2', title: '另一个会话', lastActiveAt: at - 1, config: { engine: 'codex', model: 'boreal', effort: 'low' } };
 const codex = {
   id: 'default', label: '', plan: null, active: true, isDefault: true, disabled: false, delegateDefault: false,
-  unifiedQuota: { family: 'codex', windows: [], sampledAt: null, unavailableReason: 'no_data' },
+  place: 'host', unifiedQuota: { family: 'codex', windows: [], sampledAt: null, unavailableReason: 'no_data' },
   showInQuota: true, maxRuns: 12, displayGroupId: null,
   login: { status: 'loggedIn', checkedAt: at, expiresAt: null, lastLoginAt: at },
   family: 'codex', authMode: 'chatgpt', quota: { status: 'unavailable', checkedAt: null, fetchedAt: null, value: null },

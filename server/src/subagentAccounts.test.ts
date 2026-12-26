@@ -48,6 +48,7 @@ function openStore(file: string) {
 async function loadAccounts() {
   store = openStore(path.join(tmp, 'state.json'));
   await store.load();
+  store.accountDb.seedPlaces([{ key: { family: 'claude', id: 'default' }, place: 'host' }]);
 }
 
 beforeEach(() => {

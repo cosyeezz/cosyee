@@ -21,12 +21,13 @@ import crypto from 'node:crypto';
 import type { AccountFamily, AccountKey } from '@cosyee/shared';
 import fs from 'node:fs';
 import http from 'node:http';
+import { AsyncLocalStorage } from 'node:async_hooks';
 import net from 'node:net';
 import type { AddressInfo } from 'node:net';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { sanitizeIdleCompact } from '@cosyee/shared';
-import { backendForGroup, DELEGATE_BACKEND_IDS, DIRECT_NAMESPACE_ID, familyForBackend, isDelegateBackendId, isMainEngineId, KIROCLI_NOT_INSTALLED, type AccountRef, type ClientMsg, type DelegateAccountGroup, type DelegateBackendId, type DelegateEffort, type DelegateModelList, type PriceTable, type ServerMsg, type SubagentAccountOption, type UsageInfo } from '@cosyee/shared';
+import { backendForGroup, DELEGATE_BACKEND_IDS, DIRECT_NAMESPACE_ID, familyForBackend, isDelegateBackendId, isMainEngineId, KIROCLI_NOT_INSTALLED, type ClientMsg, type DelegateAccountGroup, type DelegateBackendId, type DelegateEffort, type DelegateModelList, type PriceTable, type ServerMsg, type SubagentAccountOption, type UsageInfo } from '@cosyee/shared';
 import { WebSocket, WebSocketServer } from 'ws';
 import { AccountProvider } from './account.js';
 import { AgyAccounts } from './accounts/agy.js';
@@ -40,11 +41,11 @@ import { PiAccounts } from './accounts/pi.js';
 import { Accounts, DEFAULT_ID, type VmLogin } from './accounts/index.js';
 import { AGY_TEST_PROMPT, pickAgyTestModel } from './accounts/agy-reset-probe.js';
 import { pickCodeBuddyTestModel, pickCodexTestModel, pickDshTestModel, pickPiTestModel, TEST_PROMPT, TEST_TIMEOUT_MS } from './accounts/reset-probe.js';
-import { AGY_GUEST_INSTALL, KIRO_GUEST_INSTALL } from './engine/host/virtualPlacement.js';
 import { loginProfileId, type LoginProfileType } from './egress/loginProfile.js';
 import { isIsolatedDir } from './accounts/isolated.js';
-import { claudeCliInstalledForSubagents, filterSubagentAccountsForMode, subagentUnavailableReason } from './accounts/subagent-accounts.js';
-import { hasKiroCredential, isLegacyKiro, isVmKiro } from './accounts/api-config.js';
+import { filterRunnableAccounts } from './accounts/subagent-accounts.js';
+import { resolveLocalKiroEndpoint } from './engine/host/kiro.js';
+import { hasKiroCredential, isVmKiro } from './accounts/api-config.js';
 import { AccountService } from './accounts/account-service.js';
 import { accountFamilyOfRefType, accountPlacesSource, backfillAccountPlaces, createNodeBindingChecker } from './accounts/place-backfill.js';
 import { acquireAccountUse, assertAccountAvailable } from './accounts/account-purge.js';
@@ -352,13 +353,12 @@ export async function startServer(opts: StartOptions = {}): Promise<RunningServe
       try { return store.accountDb; } catch { return null; }
     });
     if (!opts.enginePlacement) {
-      opened = await openPlacementOrBlocked(home, settings.placement.active, {
+      opened = await openPlacementOrBlocked(home, 'direct', {
         accounts, browsers, push: msg => sources.push?.(msg), places,
       });
       topology = opened.placement.topology;
       if (opened.problem) {
-        settings.placement.problem = opened.problem;
-        console.warn(`[engine-v2] 这次不能运行，界面照常打开：${opened.problem}`);
+        console.warn(`[engine-v2] 虚拟机账号不可用：${opened.problem}`);
       }
     } else {
       // 测试注入了自己的执行环境，这里只供查看。
@@ -373,7 +373,7 @@ export async function startServer(opts: StartOptions = {}): Promise<RunningServe
     backfillAccountPlaces({
       db: store.accountDb,
       bindings: topology?.bindings,
-      oldPlacement: store.state.features?.placement,
+      oldPlacement: store.previousPlacement,
     });
     return await assembleServer(opts, bindHost, store, settings, cleanup => { rollback = cleanup; }, topology, sources, opened);
   } catch (error) {
@@ -395,18 +395,16 @@ async function assembleServer(
   const { features } = settings;
   const owned = opened?.placement;
   const placement = owned ?? opts.enginePlacement!;
-  // 看保存的运行位置，不看虚拟机是否打开：打不开时账号仍用隔离目录，不读本机登录。
-  const vmMode = opened?.mode === 'wsl2';
+
   const accountBindings = placement.routing.bindings;
   const hostGate = createHostGate(accountBindings);
   const canRun = createCanRun(accountBindings);
   const hostBlocked = (type: string) => (id: string) => hostGate(type, id);
   const isVmAccount = (type: string) => (id: string) => {
-    const ns = accountBindings.namespaceOf({ machine: 'local', type, accountId: id });
-    return typeof ns === 'string' && ns.length > 0;
+    const family = familyForBackend(type);
+    return !!family && accountDb.placeOf({ family, id }) === 'vm';
   };
-  // 虚拟机模式的登录在虚拟机里进行，或按各类型自己的规则先选网络
-  const loginBlocked = (type: string) => vmMode ? undefined : hostBlocked(type);
+  const loginBlocked = hostBlocked;
   // Kiro 账号由 Claude 和 Kiro CLI 两种方式使用，任一种留着节点都不从本机联网
   const kiroBlocked = (id: string) => hostGate('claude', id) ?? hostGate('kirocli', id);
   const wantPort = opts.port ?? (process.env.COSYEE_PORT ? Number(process.env.COSYEE_PORT) : 7878);
@@ -548,7 +546,7 @@ async function assembleServer(
   let syncCodexProtocol: (() => void) | undefined;
   // CLI 管理先于引擎装配创建，引擎打开后才有进程可看。
   let engineRuntime: () => LocalDualRuntime | undefined = () => undefined;
-  const agyCli = new AgyCli({ pool: engineCliPool(() => engineRuntime(), 'agy'), guestVersion: () => vmMode ? AGY_GUEST_INSTALL.version : null, onChanged: () => syncCli?.('agy') });
+  const agyCli = new AgyCli({ pool: engineCliPool(() => engineRuntime(), 'agy'), onChanged: () => syncCli?.('agy') });
   let notifyCodexChanged: () => void = () => {};
   const codexCli = new CodexCli({
     pool: engineCliPool(() => engineRuntime(), 'codex'),
@@ -586,7 +584,7 @@ async function assembleServer(
     runtimeTarget: kiroTarget,
     listKiroAccounts: () => routesReady() ? accounts?.listKiroAccounts() ?? [] : [],
     credentialState: (id, dir) => kiro?.accountState(id, dir).credential ?? 'unknown',
-    isolated: vmMode,
+    placeOf: id => store.accountDb.placeOf({ family: 'claude', id }),
   });
   const kiroTokens = new KiroTokenSource({
     request: (method, pathname, body) => {
@@ -599,7 +597,6 @@ async function assembleServer(
   });
   const kirocliCli = new KiroCli({
     pool: engineCliPool(() => engineRuntime(), 'kirocli'),
-    guestVersion: () => vmMode ? KIRO_GUEST_INSTALL.version : null,
     onUpdated: () => notifyKirocliChanged(),
     onChanged: () => { syncCli?.('kirocli'); notifyKirocliChanged(); },
   });
@@ -785,7 +782,6 @@ async function assembleServer(
           pluginDir,
           dataDir: path.join(dataHome(), 'browser'),
           install: browserInstall,
-          vmMode,
           evolveFooter: evolveFooterFor('cosyee:browser'),
         }),
       );
@@ -799,10 +795,7 @@ async function assembleServer(
       renderSafely('toolkit', () =>
         ensureToolkitPlugin({ pluginDir, evolveFooter: evolveFooterFor('cosyee:toolkit') }),
       );
-      // 这个 skill 会从本机启动各家命令行，虚拟机模式下不提供
-      renderSafely('delegate-probe', () => vmMode
-        ? fs.rmSync(path.join(pluginDir, 'skills', 'delegate-probe'), { recursive: true, force: true })
-        : void ensureDelegateProbePlugin({ pluginDir, evolveFooter: evolveFooterFor('cosyee:delegate-probe') }));
+      renderSafely('delegate-probe', () => ensureDelegateProbePlugin({ pluginDir, evolveFooter: evolveFooterFor('cosyee:delegate-probe') }));
       renderSafely('ui-design', () => ensureUiDesignPlugin({ pluginDir, evolveFooter: evolveFooterFor('cosyee:ui-design') }));
       renderSafely('sketch', () => ensureSketchPlugin({ pluginDir, evolveFooter: evolveFooterFor('cosyee:sketch') }));
       renderSafely('builtin-skill-creator', () =>
@@ -818,7 +811,7 @@ async function assembleServer(
       setProjectSectionWrapper(null);
     }
     return pluginDir;
-  }, () => { if (!vmMode) void browserInstall.ensureSkills(); });
+  }, () => { void browserInstall.ensureSkills(); });
   // Explicit refreshes and other engines retain their existing render path.
   const browserPlugin = () => mainPlugins.directory(true);
   let lastGlobalMain = readGlobalInjection('main');
@@ -894,7 +887,7 @@ async function assembleServer(
   const subagentStateAccounts = () => ({
     accounts: publicAccounts && accountsOpen() ? publicAccounts() : [],
     unavailableReason: (id: DelegateBackendId) => publicAccounts && accountsOpen()
-      ? subagentUnavailableReason(id, vmMode, environment[id].unavailableReason) : '账号状态暂不可用',
+      ? publicAccounts().some(a => a.backend === id) ? undefined : environment[id].unavailableReason : '账号状态暂不可用',
   });
   const delegateAccountsForGroup = (group: DelegateAccountGroup): SubagentAccountOption[] => {
     if (!routesReady() || !accounts) return [];
@@ -902,7 +895,7 @@ async function assembleServer(
     if (group === 'claude' || group === 'api' || group === 'kiro') {
       for (const a of accounts.list().list) {
         if (!a.loggedIn || store.isAccountDisabled('claude', a.id)) continue;
-        if (vmMode && !isIsolatedDir(accounts.dirFor(a.id), 'claude')) continue;
+        if (!canRun('claude', a.id)) continue;
         const e = a as { api?: unknown; kiro?: unknown };
         const g: DelegateAccountGroup = e.kiro ? 'kiro' : e.api ? 'api' : 'claude';
         if (g === group) {
@@ -946,7 +939,7 @@ async function assembleServer(
       }
       return out;
     }
-    if (group === 'kirocli' && kirocliCli.installed()) {
+    if (group === 'kirocli') {
       for (const a of accounts.listKiroAccounts()) {
         if (store.isAccountDisabled('claude', a.id) || kirocliAccounts.check(a.id).usable === false || !kirocliAccounts.accountFor(a.id)) continue;
         out.push({ backend: 'kirocli', id: a.id, label: a.label || a.id, group: 'kirocli' });
@@ -959,7 +952,7 @@ async function assembleServer(
     const out: SubagentAccountOption[] = [];
     for (const a of accounts.list().list) {
       if (!a.loggedIn || store.isAccountDisabled('claude', a.id)) continue;
-      if (vmMode && !isIsolatedDir(accounts.dirFor(a.id), 'claude')) continue;
+      if (!canRun('claude', a.id)) continue;
       const e = a as { api?: unknown; kiro?: unknown };
       out.push({ backend: 'claude', id: a.id, label: a.label || a.name || (a.isDefault ? '默认账号' : a.id), group: e.kiro ? 'kiro' : e.api ? 'api' : 'claude' });
     }
@@ -971,15 +964,14 @@ async function assembleServer(
   // 本实例持有的回调不能在交接期间借用另一个宿主的进程默认路线。
   const routeDeps: RouteDeps = {
     backendFor: (id) => !routesReady() ? null : id === 'remote' ? remoteBackend : isDelegateBackendId(id) ? delegateBackends[id] : null,
-    accountsForGroup: (group) => delegateAccountsForGroup(group).map((a) => a.id),
+    accountsForGroup: (group) => delegateAccountsForGroup(group).filter(a => canRun(a.backend, a.id)).map((a) => a.id),
     defaultAccountForGroup: (group) => routesReady() ? store.state.delegateDefaultAccounts[group] ?? null : null,
   };
   // 选中翻译引擎：按「全局设置 → 翻译」选的路线保持一个待命进程；固定空目录做 cwd，不带项目上下文
   const translateCwd = () => path.join(dataHome(), 'translate');
-  // 自动挑选时跳过现在不能运行的账号；一个都不能运行时保留原样，由引擎说明原因
   const runnable = (type: string, ids: string[]) => {
     const usable = ids.filter(id => canRun(type, id));
-    return usable.length ? usable : ids;
+    return usable;
   };
   const translateCandidates = (r: { group: DelegateAccountGroup; model: string | null }) =>
     runnable(backendForGroup(r.group), accountCandidates(r.group, { model: r.model, deps: routeDeps }));
@@ -989,8 +981,8 @@ async function assembleServer(
   const textFactory = (pin?: string) => createEngineTextFactory({
     registry: () => dual.local.registry, cwd: translateCwd, candidates: translateCandidates,
     executionGeneration: (backend, id) => executionGeneration(backend as DelegateBackendId, id),
-    cliInstalled: b => b === 'claude' ? vmMode || !!(opts.claudePath !== undefined ? opts.claudePath : findClaude())
-      : b === 'codex' ? vmMode || !!resolveCodexInfo() : b === 'pi' ? vmMode || !!resolvePiInfo() : undefined,
+    // Claude 由 Runtime 按实际账号检查 CLI。
+    cliInstalled: b => b === 'codex' ? !!resolveCodexInfo() : b === 'pi' ? !!resolvePiInfo() : undefined,
     accountKind: (b, id) => isDelegateBackendId(b) ? textAccountKind(b, id) : undefined,
   }, pin);
   const claudeText = { candidates: translateCandidates,
@@ -1160,7 +1152,6 @@ async function assembleServer(
       },
       installed: type => {
         if (!isDelegateBackendId(type)) return { available: false, reason: '引擎未注册' };
-        if (vmMode && (type === 'claude' || type === 'agy' || type === 'kirocli')) return { available: true };
         cliWatch.check(type);
         const { installed, version, unavailableReason } = environment[type];
         return { available: installed && !unavailableReason, reason: unavailableReason, cliVersion: version ?? undefined };
@@ -1272,7 +1263,7 @@ async function assembleServer(
     agyModels: async (id, refresh) => {
       const account = id ? agyAccounts?.accountFor(id) : agyAccounts?.activeAccount();
       if (!account) return [];
-      if (vmMode) return mapEngineModels(await vmAgyModels(account.id, refresh));
+      if (isVmAccount('agy')(account.id)) return mapEngineModels(await vmAgyModels(account.id, refresh));
       return engineModels('agy', account.id, refresh);
     },
     piModels: async (id, refresh) => {
@@ -1507,7 +1498,7 @@ async function assembleServer(
         exclude,
         list.map((a) => ({
           id: a.id,
-          loggedIn: a.loggedIn && accounts!.validateTarget(a.id).ok,
+          loggedIn: a.loggedIn && canRun('claude', a.id) && accounts!.validateTarget(a.id).ok,
           isApi: Boolean(a.api || a.kiro || accounts!.isApi(a.id)),
           usage: usages.get(a.id)?.peek() ?? null,
         })),
@@ -1626,7 +1617,7 @@ async function assembleServer(
     return p;
   };
   const vmRunning = async () => owned?.vmLifecycle.status().state === 'running';
-  const vmBridge: (VmQuotaBridge & VmModelsBridge) | undefined = (vmMode || placement.routing.sandbox) ? {
+  const vmBridge: (VmQuotaBridge & VmModelsBridge) | undefined = placement.routing.sandbox ? {
     namespaceOf: ref => placement.routing.bindings.namespaceOf(ref),
     egressInfo: ref => placement.routing.bindings.info(ref),
     vmRunning,
@@ -1704,17 +1695,18 @@ async function assembleServer(
       if (effEngine === 'agy') {
         const id = accountId || (binding?.engine === 'agy' ? binding.accountId : undefined);
         const account = id ? agyAccounts?.accountFor(id) : agyAccounts?.activeAccount();
-        if (!account || (!vmMode && hostGate('agy', account.id))) return Promise.resolve(null);
+        const inGuest = account && isVmAccount('agy')(account.id);
+        if (!account || (!inGuest && hostGate('agy', account.id))) return Promise.resolve(null);
         const p: UsageProvider = providerFor(usages, d => new UsageProvider({
           fetchWithInvalidation: invalidate => accountSnapshots.directUsage(
             { family: 'agy', id: account.id }, d, async signal => {
-              if (!vmMode) return fetchAgyUsage(d, signal);
+              if (!inGuest) return fetchAgyUsage(d, signal);
               const quota = await vmAgyQuota(account.id, signal, manualAgyUsage.delete(account.id));
               return quota && agyQuotaToUsage(quota);
             }, info => info, invalidateOriginal(p, invalidate),
           ),
         }), 'agy:' + account.id, account.dir);
-        if (vmMode && (mode === true || mode === 'refresh')) manualAgyUsage.add(account.id);
+        if (inGuest && (mode === true || mode === 'refresh')) manualAgyUsage.add(account.id);
         return mode === 'turn' ? p.afterTurn() : p.get(mode === true || mode === 'refresh');
       }
       // account 优先（账号菜单里逐个账号看额度）：必须是已存在的账号，各账号各自缓存
@@ -1765,8 +1757,7 @@ async function assembleServer(
           disk: modelsDisk,
         }), a.id, a.dir).get(refresh);
       }
-      // 虚拟机模式下本机账号不能用，也不能为它启动本机 Claude
-      if (vmMode || (accounts?.isKiro(a.id) ? kiroBlocked(a.id) : hostGate('claude', a.id))) return null;
+      if (accounts?.isKiro(a.id) ? kiroBlocked(a.id) : hostGate('claude', a.id)) return null;
       // Kiro 账号：刷新时先从内置服务重新拉模型并写回映射（会触发账号重置），再取模型表；拉取失败保留旧映射
       if (refresh && accounts?.isKiro(a.id)) await kiro?.refreshModels(a.id).catch(() => false);
       if (closingAccounts) return null;
@@ -1841,15 +1832,14 @@ async function assembleServer(
     boundAccount: (sid) => sessionStore.boundClaudeAccount(sid),
     boundClaudeAccountIds: () => sessionStore.boundClaudeAccountIds(),
     hostBlocked: id => accounts?.isKiro(id) ? kiroBlocked(id) : hostGate('claude', id),
-    isolated: vmMode,
-    vmLogin: vmMode ? {
+    vmLogin: {
       ready: vmLoginReady('claude'),
       start: (id, signal) => dual.local.claudeLogin.start(id, signal),
       profile: id => dual.local.claudeLogin.profile(id),
       page: vmLoginPage('claude'),
-    } : undefined,
+    },
     runTest: o => runAccountTest(accountTestDeps, { ...o, type: 'claude' }),
-    vmTestAccount: vmMode ? (o => runAccountTest(accountTestDeps, { ...o, type: 'claude' })) : undefined,
+    vmTestAccount: o => runAccountTest(accountTestDeps, { ...o, type: 'claude' }),
     running: claudeRunning,
     processes: (id) => {
       if (!id) return 0;
@@ -1862,9 +1852,9 @@ async function assembleServer(
       dual.opened?.stop('claude', id);
       dual.opened?.stop('kirocli', id);
     },
-    vmTestKiro: vmMode ? ((id, timeoutMs) => runAccountTest(accountTestDeps, {
+    vmTestKiro: (id, timeoutMs) => runAccountTest(accountTestDeps, {
       type: 'kirocli', id, timeoutMs, prompt: AGY_TEST_PROMPT, model: null,
-    })) : undefined,
+    }),
     kiroState: (id, dir) => {
       const st = kiro?.accountState(id, dir) ?? { proxy: 'stopped' as const, error: null, credential: 'unknown' as const };
       if (!kirocliCli.installed()) return { ...st, kirocli: false, kirocliReason: KIROCLI_NOT_INSTALLED };
@@ -1924,6 +1914,7 @@ async function assembleServer(
   accounts.init();
   kiro = new KiroService({
     accounts: {
+      placeOf: id => store.accountDb.placeOf({ family: 'claude', id }),
       hostBlocked: kiroBlocked,
       listKiroAccounts: () => accounts!.listKiroAccounts(),
       allocateNewDir: () => accounts!.allocateKiroDir(),
@@ -1957,7 +1948,7 @@ async function assembleServer(
       infoChanged: (id, generation) => accounts!.kiroInfoChanged(id, generation),
       runtimeChanged: targets => notifyProjection?.([], targets ?? 'all'),
     },
-    vm: vmMode ? {
+    vm: {
       ready: vmLoginReady('kirocli'),
       start: async (id, signal, args) => {
         if (!dual.local.kiroLogin) throw new HttpError(409, '虚拟机不可用，无法登录');
@@ -1965,7 +1956,7 @@ async function assembleServer(
       },
       page: vmLoginPage('kirocli'),
       createPending: (method, label) => accounts!.createPendingKiro(method, label),
-    } : undefined,
+    },
   });
   kiro.init();
   accounts.registerModelMapSource({
@@ -2001,17 +1992,16 @@ async function assembleServer(
   agyAccounts = new AgyAccounts({
     store,
     hostBlocked: hostBlocked('agy'),
-    isolated: vmMode,
     // 这时其他账号服务还没建好，不能在这里取引擎，登录时才取。
-    vmLogin: vmMode ? {
+    vmLogin: {
       ready: vmLoginReady('agy'),
       start: async (id, signal) => {
         if (!dual.local.agyLogin) throw new HttpError(409, '虚拟机不可用，无法登录');
         return dual.local.agyLogin(id, signal);
       },
       page: vmLoginPage('agy'),
-    } : undefined,
-    vmQuota: vmMode ? vmAgyQuota : undefined,
+    },
+    vmQuota: vmAgyQuota,
     runTest: (id, timeoutMs) => runAccountTest(accountTestDeps, {
       type: 'agy', id, timeoutMs, prompt: AGY_TEST_PROMPT,
       pickModel: list => ({
@@ -2316,8 +2306,7 @@ async function assembleServer(
     if (!accountsOpen() || syncingCli.has(id)) return;
     syncingCli.add(id);
     try {
-      const installed = id === 'claude' ? claudeCliInstalledForSubagents(vmMode, !!(opts.claudePath ?? findClaude()))
-        : (vmMode && (id === 'codex' || id === 'pi')) ? true
+      const installed = id === 'claude' ? !!(opts.claudePath ?? findClaude())
         : id === 'kirocli' ? kirocliCli.installed() : sources[id].installed();
       // 更新成功后旧版本不再可信，等待下一次组件探测；普通 CLI 通知保留当代版本。
       applyCli(id, installed, installed && !updated ? environment[id].version : null);
@@ -2419,11 +2408,8 @@ async function assembleServer(
   publicModelSource = accountSnapshots.subagentModelSource.bind(accountSnapshots);
   cancelUsage = id => accountSnapshots.cancelUsage(id);
   notifyProjection = accountSnapshots.notifyProjection.bind(accountSnapshots);
-  publicAccounts = () => filterSubagentAccountsForMode(
-    accountSnapshots.subagentAccounts(environment.kirocli.installed),
-    vmMode,
-    (id, type) => type === 'agy' ? !!agyAccounts?.accountFor(id) : isIsolatedDir(accounts.dirFor(id), type),
-  );
+  publicAccounts = () => filterRunnableAccounts(accountSnapshots.subagentAccounts(true),
+    (type, id) => canRun(type, id) && (isVmAccount(type)(id) || environment[type].installed));
   const previews = new Previews();
   const pricing = opts.pricing ?? new PricingService({ file: path.join(opts.stateFile ? path.dirname(opts.stateFile) : cosyeeHome(), 'pricing.json') });
   const books = await openAutoUsageBooks({
@@ -2451,9 +2437,8 @@ async function assembleServer(
   const stopUploadSweeper = startUploadSweeper();
 
   // COSYEE_BROWSER_NAMESPACE：只给测试用（另起一个服务时用另一套 agent-browser 后台进程，不碰正在用的浏览器）
-  const browserBlocked = opened && !vmMode ? createBrowserGate(topology?.browserEgress, opened.problem) : undefined;
+  const browserBlocked = opened ? createBrowserGate(topology?.browserEgress, opened.problem) : undefined;
   const browser = new BrowserManager({
-    profilesOnly: vmMode,
     profileBlocked: browserBlocked,
     onLoginTabs: (profile, tabs) => keepLogin.observeTabs(profile, tabs),
     cards: manager.browserCards,
@@ -2470,14 +2455,14 @@ async function assembleServer(
       keepLogin.removeProfile(profileId);
     },
   });
-  const vmBrowser = vmMode ? new VmBrowserEntry(browser, owned?.browser, opened?.problem) : undefined;
+  const vmBrowser = new VmBrowserEntry(browser, owned?.browser, opened?.problem);
   if (vmBrowser?.facade) {
     topologySources.browsers = vmBrowser.facade;
     vmBrowser.facade.onChange(() => topology?.changed());
   } else topologySources.browsers.list = async () => browser.allTabs().map(p => ({ profileId: p.id, label: p.name, tabs: p.tabs.length }));
   proxy.monitor.chromePids = () => browser.status().profiles.filter(p => p.running)
     .map(p => browser.session(p.id).chrome.processPid()).filter((pid): pid is number => !!pid);
-  setBrowserCallerReleaser(caller => vmBrowser ? vmBrowser.release(caller) : browser.releaseCaller(caller));
+  setBrowserCallerReleaser(caller => { vmBrowser.release(caller); browser.releaseCaller(caller); });
   setBrowserSessionLookup({
     titleOf: (id) => sessions.cachedTitle(id),
     sessionIds: () => sessions.cachedIds(),
@@ -2491,7 +2476,7 @@ async function assembleServer(
   const loginStore = createLoginStore(vault);
   const keepLogin = new KeepLoginService({
     store: loginStore,
-    listProfiles: () => browser.status().profiles.map(p => p.id),
+    listProfiles: () => browser.status().profiles.filter(p => !browserBlocked?.(p.id)).map(p => p.id),
     profileBlocked: browserBlocked,
     isVaultLocked: () => !vault.isEnabled() || vault.isLocked(),
     awaitMigration: true,
@@ -2542,8 +2527,8 @@ async function assembleServer(
     onLoggedOut: (item) => broadcastGlobal({ t: 'browser.login', item }),
     onChanged: () => broadcastGlobal({ t: 'browser.login.changed' }),
   });
-  // 本机模式下清除或选了节点后，马上重排这个身份的自动保活
-  if (!vmMode) topology?.browserEgress.onChange(() => keepLogin.onStoreChanged());
+  // 身份出口变化后立即重排自动保活。
+  topology?.browserEgress.onChange(() => keepLogin.onStoreChanged());
   let legacyMigrated = false;
   const migrateLegacyKeepLogin = async () => {
     if (legacyMigrated || !vault.isEnabled() || vault.isLocked()) return;
@@ -2588,7 +2573,7 @@ async function assembleServer(
   const ctx7Login = createCtx7PartLogin({
     toolkit: toolkitPackManager,
     root: toolkitRoot,
-    openUrl: (url) => vmBrowser ? vmBrowser.request('POST', '/api/browser/tab', { action: 'new', url }, false)
+    openUrl: (url) => vmBrowser.usesGuest('default') ? vmBrowser.request('POST', '/api/browser/tab', { action: 'new', url }, false)
       .then(result => (result as { targetId: string }).targetId) : browser.session().newTab(url),
   });
 
@@ -2601,7 +2586,7 @@ async function assembleServer(
       const cached = components.peekInfo(id);
       if (!cached || cached.installed !== info.installed || cached.version !== info.version) return;
       // Claude 适配器以读到版本号判安装，读版本失败不能推翻明确的路径证据。
-      const installed = info.installed || (id === 'claude' && (vmMode || environment.claude.installed));
+      const installed = info.installed || (id === 'claude' && environment.claude.installed);
       cliWatch.accept(id);
       applyCli(id, installed, info.installed ? info.version : null);
     },
@@ -2721,7 +2706,10 @@ async function assembleServer(
     liveDelegateIndex: (id) => manager.liveDelegateIndex(id),
   });
   let observability: ObservabilityHost | undefined;
+  // 不在共享 HttpDeps 上切换状态。请求头只用于选择入口；两个入口仍各自校验实际身份的绑定。
+  const browserRequest = new AsyncLocalStorage<boolean>();
   const handler = createHandler({
+    vmPolicy: opened?.problem ? undefined : owned?.vmLifecycle,
     features: featureApi(store, settings),
     engineApi: {
       get registry() { return dual.local.registry; },
@@ -2806,7 +2794,7 @@ async function assembleServer(
     piAccounts,
     components,
     browser,
-    vmBrowser,
+    get vmBrowser() { return browserRequest.getStore() ? vmBrowser : undefined; },
     keepLogin,
     kiro,
     codebuddyGateway: () => codebuddyGateway,
@@ -2869,7 +2857,14 @@ async function assembleServer(
       req.setTimeout(0);
       res.setTimeout(0);
     }
-    void handler(req, res);
+    if (route?.startsWith('/api/browser') || route?.startsWith('/api/accounts/login/')) {
+      const profile = req.headers['x-cosyee-browser-profile'];
+      const stop = /^\/api\/browser\/profiles\/([\w-]+)\/stop$/.exec(route);
+      const guest = route === '/api/browser' || route === '/api/browser/profile-tabs' || route === '/api/browser/agent/vm'
+        || route.startsWith('/api/accounts/login/') || (!!stop && vmBrowser.usesGuest(stop[1]!))
+        || (typeof profile === 'string' && vmBrowser.usesGuest(profile));
+      void browserRequest.run(guest, () => handler(req, res));
+    } else void handler(req, res);
   });
   // Node 默认 requestTimeout 300 秒（从收到请求到请求体收完），大文件经 /api/transfer/send 上传会被掐断。
   // 只能整服务关掉；请求头仍受 headersTimeout（默认 60 秒）保护，空闲连接仍由 keepAliveTimeout 回收。
@@ -2917,7 +2912,7 @@ async function assembleServer(
       socket.destroy();
     };
     try {
-      if (!vmBrowser && browser.handleRelayUpgrade(req, socket, head)) return;
+      if (browser.handleRelayUpgrade(req, socket, head)) return;
       const url = new URL(req.url ?? '/', `http://127.0.0.1:${actualPort}`);
       if (opts.authToken && !requestAuthorized(req.headers, actualPort, opts.authToken)) return reject(403, 'Forbidden');
       if (
@@ -2962,7 +2957,7 @@ async function assembleServer(
         browserWss.handleUpgrade(req, socket, head, (ws) => {
           alive.set(ws, true);
           ws.on('pong', () => alive.set(ws, true));
-          if (vmBrowser) void vmBrowser.attach(ws, url.searchParams.get('profile') || 'default', view);
+          if (vmBrowser.usesGuest(url.searchParams.get('profile') || 'default')) void vmBrowser.attach(ws, url.searchParams.get('profile') || 'default', view);
           else void browser.attach(ws, url.searchParams.get('profile'), view, sessionId);
         });
         return;
@@ -3077,6 +3072,14 @@ async function assembleServer(
       automationFrames = createGlobalNotifier({ registry, broadcast: broadcastGlobal,
         accept: change => change.kind === 'session' && change.info.kind === 'automation' });
       bound = bindLocalDelegates(registry, delegateBackends, {
+        hostDirectory: (type, id, cwd) => {
+          const paths = placement.routing.sandbox?.paths;
+          if (!paths) return cwd;
+          const host = paths.toHost(cwd) ?? cwd;
+          // Runtime 在实际启动时按最终账号把本机路径转到客体；这里先校验可映射性。
+          if (isVmAccount(type)(id)) paths.toGuest(host);
+          return host;
+        },
         claude: { ...claudeModels, useAccount: (id) => useAccount({ family: 'claude', id }) },
         readId: (taskId, caller) => delegateRecord.ports(caller).ids.readId(taskId),
       }).then(off => {
@@ -3133,7 +3136,7 @@ async function assembleServer(
     pricing.start?.();
     components.start();
     vaultSnapshots.start();
-    if (!vmMode) keepLogin.start();
+    keepLogin.start();
     void migrateLegacyKeepLogin();
     for (const profile of browser.allTabs()) keepLogin.observeTabs(profile.id, profile.tabs);
     if (opts.prefetchSpeech) {
@@ -3316,24 +3319,4 @@ export function suggestAccountFromQuota(
     }
   }
   return best;
-}
-
-export interface LocalKiroPoolDeps {
-  namespaceOf?: (ref: AccountRef) => string | null | undefined;
-  kiroTarget: (accountId: string) => { dir?: string | null } | null | undefined;
-  resolveApi: (accountId: string, dir?: string | null) => { baseUrl: string; kiro?: Parameters<typeof isLegacyKiro>[0] } | null | undefined;
-}
-
-/** 解析本机 Kiro CLI 账号对应的端点；非本机、非 kirocli、已绑定隔离环境或非新版 Kiro 配置时拒绝。 */
-export function resolveLocalKiroEndpoint(
-  ref: AccountRef,
-  deps: LocalKiroPoolDeps,
-): { namespaceId: null; group: string; credentialId: number; baseUrl: string } {
-  // 本机实例按账号分组；绑定隔离环境的账号不得改走本机端点。
-  if (ref.machine !== 'local' || ref.type !== 'kirocli' || deps.namespaceOf?.(ref) != null)
-    throw new Error('没有对应位置的 Kiro 实例');
-  const target = deps.kiroTarget(ref.accountId);
-  const api = target && deps.resolveApi(ref.accountId, target.dir);
-  if (!api?.kiro || !hasKiroCredential(api.kiro)) throw new Error('Kiro 账号配置不可用');
-  return { namespaceId: null, group: ref.accountId, credentialId: api.kiro.credentialId, baseUrl: api.baseUrl };
 }

@@ -17,14 +17,11 @@ import { changedSpaces, NamespaceNetworks } from './network.js';
 import { legacySource, publicNode, publicSubscription, validId, type LegacySource } from './nodes.js';
 import { loginProfileAccount, loginProfileId, loginProfileType } from './loginProfile.js';
 import { check, TopologyStore, type Configuration } from './store.js';
-import type { KiroMove, KiroPool } from './kiro.js';
 import { createVmLifecycle, type VmLifecycle } from '../vm/lifecycle.js';
 import { isInstallRequiredError } from '../vm/vm.js';
 
 export interface TopologyAccount extends EngineAccountInfo {
   groupLabel: string;
-  /** Claude 的 Kiro 账号和 Kiro CLI 都提供同一个实际分组 ID。 */
-  kiroId?: string;
   /** 这种账号还不能在虚拟机里运行的原因；有值时也不能绑定。 */
   unsupported?: string;
   /** 只能选直连的原因；这种账号在本机运行。 */
@@ -44,7 +41,6 @@ export interface TopologyOptions {
   readOnly?: boolean;
   /** 这次不能运行的原因；有值时只能查看 */
   blocked?: string;
-  kiro?: KiroPool;
   push?(event: Extract<ServerMsg, { t: 'engine.topology' }>): void;
 }
 
@@ -52,7 +48,6 @@ interface Entry extends Awaited<ReturnType<typeof plan>> {
   catalogId: string;
   spaces: Set<string>;
   stop: TopologyMember[];
-  migrations: Map<string, KiroMove>;
   scope: string;
   impact: TopologyImpact;
   expires: number;
@@ -77,11 +72,11 @@ function events<T>() {
   };
 }
 
-/** 只改节点和订阅本身，不产生账号或浏览器与节点的对应关系，本机模式也能做。 */
+/** 只改节点和订阅本身，不产生账号或浏览器与节点的对应关系，只读降级时也能做。 */
 const nodeOps = new Set<unknown>(['node.add', 'node.rename', 'node.remove',
   'subscription.add', 'subscription.refresh', 'subscription.remove', 'legacy.import']);
 
-/** 本机模式下选了节点的账号不能用，所以按白名单放行，不让新增绑定。 */
+/** 降级时不能安全地绑定网络，所以按白名单放行，不让新增绑定。 */
 function allowedInReadOnly(path: string, body: unknown): boolean {
   if (!body || typeof body !== 'object') return false;
   if (path === TOPOLOGY_ROUTES.test) return true;
@@ -178,7 +173,7 @@ export class TopologyService {
       this.lifecycle.onStatus(() => this.changed()),
       o.vm.onState(s => {
         this.lastKnownVmStatus = { ...s };
-        // 本机模式没有业务流量走虚拟机，测速后的停机不算出口故障。
+        // 只读降级时没有业务流量走虚拟机，测速后的停机不算出口故障。
         if (o.readOnly) return this.changed();
         // VmHost.onState 本身不区分主动停机和异常退出，靠 stopping 计数判断。
         if (s.state === 'stopped') this.network.reset(this.stopping > 0 ? 'idle' : 'fault');
@@ -256,7 +251,6 @@ export class TopologyService {
     const [accounts, profiles] = await Promise.all([this.o.accounts(), this.o.browsers.list()]);
     const members: TopologyMemberInfo[] = [];
     const groups = new Map<string, TopologyMemberInfo[]>();
-    const kiro = new Map<string, string>();
     const unsupported = this.o.blocked ?? (this.o.readOnly ? '未启用虚拟机执行环境' :
       vm.state === 'unsupported' ? vm.reason || '本机不支持虚拟机' : undefined);
     const seen = new Set<string>();
@@ -274,8 +268,7 @@ export class TopologyService {
         ...(this.o.readOnly && namespaceId !== null && !a.locked ? { unbindOnly: true } : {}),
         namespaceId, active: 0,
       };
-      if (a.kiroId) kiro.set(key(member), a.kiroId);
-      const login = a.loginId || (a.kiroId && 'kiro:' + a.kiroId);
+      const login = a.loginId;
       if (login) {
         const group = groups.get(login) ?? [];
         group.push(info);
@@ -321,7 +314,7 @@ export class TopologyService {
           namespaceId: b.namespaceId, locked: '浏览器配置已删除，只能解除绑定', unbindOnly: true, missing: true, active: 0,
         });
     }
-    return { members, kiro };
+    return { members };
   }
 
   async view(o?: { probeVm?: boolean }): Promise<TopologyView> {
@@ -359,24 +352,17 @@ export class TopologyService {
   /** 不从客户端接收候选配置。只留有时限、数量受限的一次性快照，应用时不再次下载订阅。 */
   private async prepare(request: TopologyRequest, previous?: Entry): Promise<Entry> {
     this.version(request);
-    const { members, kiro } = await this.catalog(await this.o.vm.status());
-    const catalogId = digest([members.map(({ active, ...m }) => m), [...kiro]]);
+    const { members } = await this.catalog(this.lifecycle.status());
+    const catalogId = digest(members.map(({ active, ...m }) => m));
     const reuse = previous && previous.catalogId === catalogId;
     const { next, moves, blocked } = reuse ? previous : await plan(this.config, request.changes, members, {
       fetch: this.o.subscriptionFetch, legacy: await this.legacy(),
     });
     const spaces = changedSpaces(this.config, next);
     const effects = new Map<string, 'stop' | 'reconnect'>();
-    const migrations = new Map<string, KiroMove>();
-    for (const move of moves) {
-      effects.set(key(move.member), 'stop');
-      const id = kiro.get(key(move.member));
-      if (id && !this.o.readOnly) migrations.set(id, { id, from: move.from, to: move.to });
-    }
-    const restart = new Set([...migrations.values()].flatMap(m => [m.from, m.to]));
+    for (const move of moves) effects.set(key(move.member), 'stop');
     for (const { member, namespaceId } of members) {
       const k = key(member);
-      if (kiro.has(k) && restart.has(namespaceId)) effects.set(k, 'stop');
       if (!effects.has(k) && namespaceId && spaces.has(namespaceId)) effects.set(k, 'reconnect');
     }
     const affected = members.map(m => m.member).filter(m => effects.has(key(m)));
@@ -388,7 +374,7 @@ export class TopologyService {
     ]);
     const impact: TopologyImpact = {
       token: randomUUID(), moves,
-      blocked: blocked || (migrations.size && !this.o.kiro ? 'Kiro 服务尚未就绪，无法安全移交凭据' : undefined),
+      blocked,
       sessions: sessions.map(({ sessionId, title, kind, type, accountId, running }) => ({
         sessionId, title, kind, type, accountId, running,
         effect: effects.get(key({ kind: 'account', type, accountId }))!,
@@ -401,17 +387,17 @@ export class TopologyService {
           (spaces.has(n.id) || moves.some(m => m.to === n.id) || !this.config.namespaces.some(prev => prev.id === n.id)))
           .map(n => n.name + ' 没有节点，成员将无法联网'),
         ...(moves.some(m => m.from !== null && m.to === null && m.member.kind === 'account')
-          ? [this.o.readOnly ? '解除后该账号走本机网络' : '解除后该账号将无法联网，切回本机模式后走本机网络'] : []),
+          ? [this.o.readOnly ? '解除后该账号走本机网络' : '解除后虚拟机账号将无法联网'] : []),
         ...(moves.some(m => m.from !== null && m.to === null && m.member.kind === 'browser')
-          ? [this.o.readOnly ? '解除后该浏览器走本机网络' : '解除后该浏览器将无法联网，切回本机模式后走本机网络'] : []),
+          ? ['解除后该浏览器走本机网络'] : []),
       ],
     };
     const stop = affected.filter(m => effects.get(key(m)) === 'stop').sort((a, b) => key(a).localeCompare(key(b)));
     const holders = stop.filter(account).map(m => this.o.gate.holders(this.ref(m)));
-    const scope = digest([{ ...impact, token: '' }, holders, stop, [...migrations]]);
+    const scope = digest([{ ...impact, token: '' }, holders, stop]);
     this.version(request);
     return {
-      next, moves, blocked, catalogId, spaces, stop, migrations, scope, impact,
+      next, moves, blocked, catalogId, spaces, stop, scope, impact,
       expires: Date.now() + 120_000, requestId: digest([request.version, request.changes]),
     };
   }
@@ -455,8 +441,7 @@ export class TopologyService {
             this.notify([...p.moves.map(m => m.member), ...p.next.bindings.filter(b =>
               p.spaces.has(b.namespaceId) || renamed.has(b.namespaceId))]);
           };
-          await this.network.switch(p.spaces, () => p.migrations.size ?
-            this.o.kiro!.transfer([...p.migrations.values()], publish) : publish());
+          await this.network.switch(p.spaces, publish);
         };
         // 固定顺序嵌套，最后一个账号也排空后才允许改变绑定。
         const lock = (i: number): Promise<void> => i === refs.length ? apply() :
@@ -531,7 +516,7 @@ export class TopologyService {
       if (this.o.blocked !== undefined) return { status: 403, body: { error: fault('UNSUPPORTED', this.o.blocked).error } };
       if (this.o.readOnly) {
         if (method !== 'POST' || !allowedInReadOnly(path, body)) {
-          return { status: 403, body: { error: fault('UNSUPPORTED', '当前是本机模式，切换到虚拟机模式后才能操作').error } };
+          return { status: 403, body: { error: fault('UNSUPPORTED', '网络配置当前只读，暂时不能操作').error } };
         }
       }
       check(method === 'POST' && body && typeof body === 'object');
@@ -571,7 +556,6 @@ export class TopologyService {
     this.closed = true;
     for (const fn of this.release) fn();
     this.previews.clear();
-    await this.o.kiro?.close();
     await this.network.close();
   }
 }

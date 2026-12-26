@@ -1,3 +1,4 @@
+import path from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { DELEGATE_ROUTE_SUBTYPE, type DelegateNotification } from '@cosyee/shared';
 import type { RunnerInit } from '../claude/runnerTypes.js';
@@ -91,6 +92,28 @@ describe('DelegateJobs remote routing', () => {
     jobs.endWrapUp();
   });
 
+  it.each([['vm', 'host'], ['host', 'vm']])('父会话 %s → %s：显式目录交给目标后端和账号换算', async (parent, target) => {
+    const done: DelegateNotification[] = [];
+    const jobs = new DelegateJobs({ sessionId: parent, git: noGit, limiter: new WorkspaceLimiter(),
+      onEvents: () => {}, onFinish: n => done.push(n) });
+    const source = makeBackend('agy', async () => { throw new Error('不应启动父后端'); });
+    source.hostDirectory = vi.fn(() => { throw new Error('不应由父后端解析'); });
+    const child = makeBackend('claude', async o => {
+      expect(o.cwd).toBe(process.cwd());
+      return { stopReason: 'end_turn', response: '完成', sessionId: 'child', accountId: target, toolCalls: 0 };
+    });
+    child.hostDirectory = vi.fn(() => process.cwd());
+    const cwd = parent === 'vm' ? '/mnt/f/project' : 'F:/project';
+    const result = await jobs.callTool('delegate', { agent: 'general-purpose', description: '读目录', prompt: '检查', cwd }, {
+      cwd: process.cwd(), backend: source, backendFor: () => child, agents: { configDir: '', cwd: '', disabled: [] },
+      route: () => ({ backend: child, accountId: target, defaults: { model: null, effort: null } }),
+    }, 'tu_cwd', new AbortController().signal);
+    expect(child.hostDirectory).toHaveBeenCalledWith(cwd, target);
+    expect(source.hostDirectory).not.toHaveBeenCalled();
+    extractConvId(result);
+    await waitUntil(() => done.length === 1);
+  });
+
   it('passes origin, emits DELEGATE_ROUTE_SUBTYPE with backend remote, and does not infer group as claude', async () => {
     setRemoteAgentsProvider(() => [makeRemoteAgent('mac-mini')]);
 
@@ -165,6 +188,12 @@ describe('DelegateJobs remote routing', () => {
       backend: 'remote',
       account_id: 'mac-mini',
     });
+
+    await jobs.callTool('delegate', {
+      description: '检查目录', prompt: '检查', agent: 'mac-mini', cwd: ' ./tmp/../remote-only/ ',
+    }, ctx, 'tu_remote_2', new AbortController().signal);
+    await waitUntil(() => finished.length === 2);
+    expect(seenOpts[1]).toMatchObject({ cwdExplicit: true, cwd: path.resolve('remote-only') });
   });
 
   it('remote steer 在本地也发 user 事件（原文，沿用原 toolUseId）', async () => {

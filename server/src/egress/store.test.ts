@@ -2,10 +2,15 @@ import { randomUUID } from 'node:crypto';
 import { mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { EngineFault } from '../engine/contract.js';
 import { currentLockIdentity } from './lock.js';
 import { TopologyStore, validate, type Configuration } from './store.js';
+
+vi.mock('node:fs/promises', async importOriginal => {
+  const fs = await importOriginal<typeof import('node:fs/promises')>();
+  return { ...fs, readFile: vi.fn(fs.readFile) };
+});
 
 const node = {
   id: 'n1', name: '节点一', source: 'manual' as const,
@@ -75,7 +80,37 @@ describe('TopologyStore', () => {
     expect(bad.code).toBe('INVALID_ARGUMENT');
   });
 
-  it('复核返工 2：engine-vm.json 跨实例并发写开关与策略串行不丢字段、保留未知字段、损坏不抛错、前次失败不卡后续', async () => {
+  it.each(['', '{broken json!!!', 'null', '[]', '42', '"text"'])('策略损坏时拒绝覆盖，修复后恢复读写：%j', async bad => {
+    const file = path.join(home, 'engine-vm.json');
+    await writeFile(file, bad);
+    const policy = { idleMinutes: 15, resident: false };
+    expect(await store.readVmOn()).toBe(true);
+    await expect(store.readVmPolicy()).rejects.toThrow('无法读取虚拟机策略');
+    await expect(store.writeVmPolicy(policy)).rejects.toThrow('无法读取虚拟机策略');
+    await expect(store.writeVmOn(false)).rejects.toThrow('无法读取虚拟机策略');
+    expect(await readFile(file)).toEqual(Buffer.from(bad));
+    await writeFile(file, '{"resident":true,"idleMinutes":0}');
+    expect(await store.readVmPolicy()).toEqual({ resident: true, idleMinutes: 10 });
+    await store.writeVmPolicy(policy);
+    await store.writeVmOn(false);
+    expect(await store.readVmPolicy()).toEqual(policy);
+    expect(await store.readVmOn()).toBe(false);
+  });
+
+  it('无读取权限不当作文件缺失，错误不带路径', async () => {
+    const denied = Object.assign(new Error(`EACCES ${home}`), { code: 'EACCES' });
+    await vi.mocked(readFile).withImplementation(async () => { throw denied; }, async () => {
+      await expect(store.readVmPolicy()).rejects.toMatchObject({ message: expect.stringMatching(/^无法读取虚拟机策略/) });
+      await expect(store.readVmPolicy()).rejects.not.toThrow(home);
+      expect(await store.readVmOn()).toBe(true);
+      await expect(store.writeVmOn(false)).rejects.toThrow('无法读取');
+      await expect(store.writeVmPolicy({ resident: true, idleMinutes: 20 })).rejects.toThrow('无法读取');
+    });
+    expect(await readdir(home)).toEqual([]);
+    expect(await store.readVmPolicy()).toEqual({ resident: false, idleMinutes: 10 });
+  });
+
+  it('跨实例并发写开关与策略串行不丢字段、保留未知字段、前次失败不卡后续', async () => {
     // 写入含未知字段的初始内容
     await writeFile(path.join(home, 'engine-vm.json'), JSON.stringify({ on: true, customField: 'keep-me', extra: { n: 1 } }));
 
@@ -97,13 +132,6 @@ describe('TopologyStore', () => {
       customField: 'keep-me',
       extra: { n: 1 },
     });
-
-    // 文件损坏时读写均不抛错，回落默认值并可正常覆写
-    await writeFile(path.join(home, 'engine-vm.json'), '{broken json!!!');
-    expect(await storeA.readVmOn()).toBe(true);
-    expect(await storeB.readVmPolicy()).toEqual({ idleMinutes: 10, resident: false });
-    await storeB.writeVmPolicy({ idleMinutes: 15, resident: false });
-    expect(await storeA.readVmPolicy()).toEqual({ idleMinutes: 15, resident: false });
 
     // 前一个写入失败（例如目录名被文件占住或非法参数）不得卡住后续写入
     const blockedHome = path.join(home, 'not-a-dir');

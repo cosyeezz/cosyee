@@ -34,6 +34,8 @@ paths:
 
 ### 展示和委派
 
+每类账号行都必须返回 `place`（`host`、`vm` 或未选的 `null`），不能省略。本机和虚拟机账号共用列表；未选位置的行保留展示，不进入默认池和委派候选。新建时指定位置，重登按库中位置选登录器，不能通过重登改位置。Claude、Agy、Kiro 服务的 `isolated(dir)` 只检查各自的隔离目录，不代替账号 `place`；重登时两者不一致必须拒绝。
+
 - `POST /api/accounts/display-group` 只改同族展示分组，不影响 [API 类型映射](model-map.md)或路由。委派按 `claude / api / kiro / kirocli / agy / codex / codebuddy / dsh / pi` 九组独立选默认。
 - 旧 `POST /api/accounts/subagent` 传 `id`，按可用目标的登记类型只写一组。订阅写 `claude`，普通 API 和 CodeBuddy 主代理写 `api`，Kiro 写 `kiro`，不改独立的 `kirocli`。未选增量时成功返回 200 和旧 `AccountList`，这三组的生效默认行标 `delegateDefault`，Kiro CLI 另看 `kiro.kirocliDelegateDefault`。`subagent.claude` 只表示订阅组的兼容默认值，不是本次设置的回显。无可用订阅时可能回落到其它可用账号。`accountDelta=1` 不改变选组规则。旧入口不接受 `group`，显式选组走 `POST /api/delegate-default-account`，目标类型不符仍拒绝。
 - 公开候选从可见行投影，排除停用、已退出和失效。Claude、Pi 和本机默认必须确认登录，其它族部分未知状态兼容旧 `null`。Kiro CLI 另看安装和本代原址核验。已核为非旧版且登录可选时，代理未就绪或凭据未知仍可能保留候选，不算确认可用。凭据明确缺失或停用则排除。
@@ -49,4 +51,4 @@ paths:
 ## 关键变更
 
 - 账号变更按项发布，登录进度、额度、模型和委派候选各按自己的时机更新。排查旧值先对照账号键、代次、采样时间和对应版本线，不用一次全列表刷新掩盖缺口。
-- 账号位置（`place` 列与 `route.ts`，尚未接线）：`accounts` 表新增可空列 `place`（`'host' | 'vm'`，保持 `user_version=1` 兼容旧版只读校验；旧 v1 库在带 `expectedMigrationId` 重开时按需补列），`AccountDatabase` 与 `AccountService` 提供 `placeOf`（账号不存在或已移除返回 `undefined`，存在但未填位置返回 `null`） / `setPlace` / `seedPlaces` / `onPlaceChange`，`rollbackOf` / `importLegacy` 仅在非空时携带 `places` 以兼容旧备份（`mergeAccountRollback` 返回的 `state` 不带 `places`，位置数据保留在 `rollback.places`）。`server/src/accounts/route.ts` 的 `createRouteResolver` 实现按账号解析运行位置（`RouteResolver`），待后续接线。
+- 账号位置（`place` 列与 `route.ts`）：`accounts` 表新增可空列 `place`（`'host' | 'vm'`，保持 `user_version=1` 兼容旧版只读校验；旧 v1 库在带 `expectedMigrationId` 重开时按需补列），`AccountDatabase` 与 `AccountService` 提供 `placeOf`（账号不存在或已移除返回 `undefined`，存在但未填位置返回 `null`） / `setPlace` / `seedPlaces` / `onPlaceChange`，`rollbackOf` / `importLegacy` 仅在非空时携带 `places` 以兼容旧备份（`mergeAccountRollback` 返回的 `state` 不带 `places`，位置数据保留在 `rollback.places`）。`server/src/accounts/route.ts` 的 `createRouteResolver` 实现按账号解析运行位置（`RouteResolver`）。

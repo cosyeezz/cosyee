@@ -53,7 +53,7 @@ it('holds the topology lock until close and releases it on read failure', async 
   await rmdir(root);
 });
 
-it('虚拟机模式与本机模式启动时不自动打开虚拟机，退出经由 VmLifecycle 关闭运行中的虚拟机', async () => {
+it('服务启动时不自动打开虚拟机，退出经由 VmLifecycle 关闭运行中的虚拟机', async () => {
   const root = await mkdtemp(join(tmpdir(), 'cosyee-pp-auto-'));
   const setting = 'wsl2:1.2.3:4.5.6';
   let state: 'stopped' | 'running' = 'stopped';
@@ -379,7 +379,7 @@ it('虚拟机名写错时照常返回，网络配置仍可查看', async () => {
   try {
     const { problem, placement } = await openPlacementOrBlocked(root, 'wsl2', { places: defaultPlaces });
     expect(problem).toMatch(/^虚拟机打不开/);
-    // 页面靠 blocked 区分“不能运行”和“本机模式”
+    // 页面靠 blocked 说明只读原因和恢复方法
     expect(await placement.topology!.view()).toMatchObject({ readOnly: true, blocked: problem, vm: { state: 'unsupported', reason: problem } });
     expect((await tryHost(placement.routing.bindings, placement.route, vmAccount)).calls).toBe(0);
     await placement.close();

@@ -146,7 +146,7 @@ describe('NetworkSection', () => {
     ['安装中 42%', makeView({ kind: 'wsl2', state: 'installing', progress: 0.42 }), true],
     ['启动失败', makeView({ kind: 'wsl2', state: 'fault', reason: '启动超时' }), false],
     ['未安装', makeView({ kind: 'wsl2', state: 'missing' }), false],
-    ['本机模式', makeView({ kind: 'wsl2', state: 'stopped', version: '1.0.0' }, { readOnly: true }), false],
+    ['网络只读', makeView({ kind: 'wsl2', state: 'stopped', version: '1.0.0' }, { readOnly: true }), false],
     ['需要重启电脑', makeView({ kind: 'wsl2', state: 'missing', needs: 'restart' }, { readOnly: true }), false],
     ['安装未完成', makeView({ kind: 'wsl2', state: 'stopped' }, { readOnly: true }), false],
     ['不可用', makeView({ kind: 'none', state: 'unsupported', reason: '不支持' }), false],

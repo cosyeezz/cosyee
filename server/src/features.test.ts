@@ -8,7 +8,7 @@ function setup() {
   const dir = mkdtempSync(join(tmpdir(), 'cosyee-features-'));
   vi.stubEnv('COSYEE_HOME', dir);
   vi.stubEnv('CLAUDE_CONFIG_DIR', join(dir, 'claude'));
-  for (const key of ['COSYEE_ENGINE_V2', 'COSYEE_USAGE_V2', 'COSYEE_OBSERVABILITY']) vi.stubEnv(key, undefined);
+  for (const key of ['COSYEE_USAGE_V2', 'COSYEE_OBSERVABILITY']) vi.stubEnv(key, undefined);
   return { port: 0, webDist: null, stateFile: join(dir, 'state.json') };
 }
 afterEach(() => { vi.unstubAllEnvs(); vi.restoreAllMocks(); });
@@ -19,18 +19,16 @@ function client(server: RunningServer) {
   });
 }
 const off = { saved: false, active: false, locked: false };
-const at = (saved: string, active = saved) => ({ saved, active });
 const update = { id: 'observability', enabled: true };
 const topoFile = (opts: { stateFile: string }) => join(dirname(opts.stateFile), 'network-topology.json');
 
-it('全新启动就在本机用新引擎，开关默认关闭；代理令牌不能读写设置和引擎目录', async () => {
+it('观测默认关闭；代理令牌不能读写设置和引擎目录', async () => {
   const opts = setup();
   const server = await startServer(opts);
   try {
     const api = client(server);
-    expect(await (await api('features')).json()).toEqual({ features: { observability: off }, placement: at('direct') });
-    for (const body of [{ ...update, enabled: 1 }, { ...update, id: 'constructor' }, { ...update, id: 'engineV2' }, { ...update, active: true },
-      { placement: 'vm' }, { ...update, placement: 'wsl2' }]) {
+    expect(await (await api('features')).json()).toEqual({ features: { observability: off } });
+    for (const body of [{ ...update, enabled: 1 }, { ...update, id: 'constructor' }, { ...update, active: true }]) {
       expect((await api('features', 'PUT', body)).status).toBe(400);
     }
     expect(await (await api('engines?v=2')).json()).toContainEqual(expect.objectContaining({ type: 'pi' }));
@@ -45,74 +43,45 @@ it('全新启动就在本机用新引擎，开关默认关闭；代理令牌不�
       expect((await api('engines/pi/policy', 'PUT', {}, agent)).status).toBe(403);
       expect((await api('engine/sessions/old', 'PATCH', {}, agent)).status).toBe(403);
     }
-    // 旧引擎目录沿用旧参数
     const list = vi.spyOn(server.manager, 'engineList').mockResolvedValue([]);
     expect((await api('engines?account=a&engine=pi&refresh=1')).status).toBe(200);
     expect(list).toHaveBeenCalledWith('a', true, 'pi');
   } finally { await server.stop(); }
 });
 
-it('环境和启动参数固定开关；COSYEE_ENGINE_V2、COSYEE_USAGE_V2 已不起作用', async () => {
+it('启动参数固定观测开关；旧用量变量只提醒', async () => {
   const opts = setup();
-  vi.stubEnv('COSYEE_ENGINE_V2', 'invalid');
   vi.stubEnv('COSYEE_USAGE_V2', '0');
+  const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
   writeFileSync(opts.stateFile, JSON.stringify({ features: { usageV2: false, observability: true } }));
   const server = await startServer({ ...opts, observability: false });
   try {
     const api = client(server);
-    expect(await (await api('features')).json()).toEqual({
-      features: { observability: { ...off, saved: true, locked: true } }, placement: at('direct'),
-    });
+    expect(warn).toHaveBeenCalledWith(expect.stringContaining('COSYEE_USAGE_V2'));
+    expect(await (await api('features')).json()).toEqual({ features: { observability: { ...off, saved: true, locked: true } } });
     expect((await api('features', 'PUT', { ...update, enabled: false })).status).toBe(409);
     expect((await api('features', 'PUT', { ...update, id: 'usageV2' })).status).toBe(400);
     expect(await (await api('usage-v2/status')).json()).toMatchObject({ enabled: true, failure: null });
   } finally { await server.stop(); }
 });
 
-it('选虚拟机后重启才生效，启动时不拉起虚拟机，之后能随时改回本机', async () => {
+it('委派绑定失败不影响启动，保存的观测设置在重启后生效', async () => {
   const opts = setup();
+  const delegates = await import('./engine/host/bindLocalDelegates.js');
+  const bind = vi.spyOn(delegates, 'bindLocalDelegates').mockRejectedValueOnce(Error('failed'));
   const server = await startServer(opts);
   try {
-    const api = client(server);
-    expect(await (await api('features', 'PUT', { placement: 'wsl2' })).json()).toMatchObject({ placement: at('wsl2', 'direct') });
-    expect(await (await api('features', 'PUT', update)).json())
-      .toMatchObject({ features: { observability: { ...off, saved: true } }, placement: at('wsl2', 'direct') });
+    expect(bind).toHaveBeenCalled();
+    expect(await (await client(server)('features', 'PUT', update)).json())
+      .toEqual({ features: { observability: { ...off, saved: true } } });
   } finally { await server.stop(); }
   const next = await startServer(opts);
   try {
-    const api = client(next);
-    expect(await (await api('features')).json()).toMatchObject({ features: { observability: { active: true } }, placement: at('wsl2') });
-    expect(await (await api('features', 'PUT', { placement: 'direct' })).json()).toMatchObject({ placement: at('direct', 'wsl2') });
+    expect(await (await client(next)('features')).json()).toEqual({ features: { observability: { saved: true, active: true, locked: false } } });
   } finally { await next.stop(); }
 });
 
-it('虚拟机打不开时照常启动并给出原因，账号不改用本机网络', async () => {
-  const opts = setup();
-  writeFileSync(opts.stateFile, JSON.stringify({ features: { engineV2: true, placement: 'wsl2' } }));
-  writeFileSync(topoFile(opts), '{corrupt');
-  const server = await startServer(opts);
-  try {
-    const api = client(server);
-    expect(await (await api('features')).json()).toMatchObject({
-      placement: { ...at('wsl2'), problem: expect.stringContaining('network-topology.json') },
-    });
-    expect((await api('browser/tab', 'POST', { action: 'new' })).status).toBe(503);
-  } finally { await server.stop(); }
-});
-
-it('委派绑定失败不影响启动，仍可通过界面改设置', async () => {
-  const opts = setup();
-  const delegates = await import('./engine/host/bindLocalDelegates.js');
-  vi.spyOn(delegates, 'bindLocalDelegates').mockRejectedValueOnce(Error('failed'));
-  const server = await startServer(opts);
-  try {
-    const api = client(server);
-    expect(await (await api('features')).json()).toMatchObject({ placement: at('direct') });
-    expect((await api('features', 'PUT', { placement: 'wsl2' })).status).toBe(200);
-  } finally { await server.stop(); }
-});
-
-it('在本机运行时仍有账号选了节点也能启动，不报整体故障', async () => {
+it('有账号绑定节点也能启动，不报整体故障', async () => {
   const opts = setup();
   writeFileSync(topoFile(opts), JSON.stringify({
     version: 1,
@@ -123,16 +92,23 @@ it('在本机运行时仍有账号选了节点也能启动，不报整体故障'
   }));
   const server = await startServer(opts);
   try {
-    expect((await (await client(server)('features')).json()).placement).toEqual(at('direct'));
+    const topology = await client(server)('engine/topology');
+    expect(topology.status).toBe(200);
+    expect(await topology.json()).not.toHaveProperty('blocked');
   } finally { await server.stop(); }
 });
 
-it('网络配置损坏时照常启动并说明文件位置，不改动文件', async () => {
+it('网络配置损坏时照常启动，拓扑不可用，浏览器门禁说明原因且不改文件', async () => {
   const opts = setup();
   writeFileSync(topoFile(opts), '{corrupt');
   const server = await startServer(opts);
   try {
-    expect((await (await client(server)('features')).json()).placement.problem).toContain('network-topology.json');
+    const api = client(server);
+    expect((await api('features')).status).toBe(200);
+    expect((await api('engine/topology')).status).toBe(503);
+    const tab = await api('browser/tab', 'POST', { action: 'new' });
+    expect(tab.status).toBe(409);
+    expect(await tab.json()).toMatchObject({ error: expect.stringContaining('network-topology.json') });
     expect(readFileSync(topoFile(opts), 'utf8')).toBe('{corrupt');
   } finally { await server.stop(); }
 });

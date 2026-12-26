@@ -1718,7 +1718,7 @@ export class DelegateJobs {
       const chosen = agent ?? DEFAULT_AGENT;
       if (ctx.readOnly && !allowedInPlanMode(chosen)) return toolError(planModeErr(ctx.agents));
       // 新会话指定目录：本机后端必须存在；跨机后端只带过去（目录在对端机器上）
-      const requestedCwd = typeof a.cwd === 'string' ? normalizeDir(a.cwd.trim()) : null;
+      let requestedCwd = typeof a.cwd === 'string' ? a.cwd.trim() : null;
       chosenRoute = ctx.route?.(chosen.name) ?? null;
       if (ctx.route && !chosenRoute) {
         const why = ctx.routeUnavailableReason?.(chosen.name)?.trim();
@@ -1734,7 +1734,16 @@ export class DelegateJobs {
         if ('error' in selected) return toolError(`account_id=${requestedAccountId}：${selected.error}`);
         chosenRoute = selected;
       }
-      const isRemoteTarget = (chosenRoute?.backend.id ?? ctx.backend.id) === 'remote';
+      const target = chosenRoute?.backend ?? ctx.backend;
+      const isRemoteTarget = target.id === 'remote';
+      if (requestedCwd && isRemoteTarget) {
+        requestedCwd = normalizeDir(requestedCwd);
+      } else if (requestedCwd) {
+        try {
+          const id = chosenRoute?.accountId ?? 'default';
+          requestedCwd = normalizeDir(target.hostDirectory?.(requestedCwd, id) ?? requestedCwd);
+        } catch { return toolError(`参数错误：工作目录不可用：${requestedCwd}`); }
+      }
       if (requestedCwd && !isRemoteTarget && !isExistingDir(requestedCwd)) {
         return toolError(`参数错误：工作目录不可用：${requestedCwd}`);
       }

@@ -39,6 +39,18 @@ afterEach(async () => {
 });
 
 describe('虚拟机浏览器入口', () => {
+  it('同一入口按身份分流，查询位置不启动会话', async () => {
+    const { agent, browserEgress } = setup(false);
+    browserEgress.set('guest', 'ns-1');
+    await expect(agent('location', { profile })).resolves.toEqual({ guest: false });
+    await expect(agent('location', { profile: 'guest' })).resolves.toEqual({ guest: true });
+  });
+
+  it('本机身份的状态原样返回，不被虚拟机状态覆盖', async () => {
+    const { entry } = setup(false);
+    await expect(entry.request('GET', '/api/browser', {}, false)).resolves.toEqual({ profiles: [{ id: profile, name: '默认' }] });
+  });
+
   it.each([true, false])('未绑定、没有拓扑都拒绝打开（已注入：%s）', async inject => {
     const { user, sandbox, entry } = setup(false, inject);
     await expect(user('new')).rejects.toThrow(/绑定账号网络/);
@@ -131,6 +143,12 @@ describe('虚拟机浏览器入口', () => {
       await end();
       expect(await ids()).toEqual([profile]);
       await expect(entry.openLogin('job1')).rejects.toThrow(/登录已结束/);
+    });
+
+    it.each([true, false])('没绑定网络也归虚拟机，绝不落到本机（已注入：%s）', inject => {
+      const { entry } = setup(false, inject);
+      expect(entry.usesGuest(id)).toBe(true);
+      expect(entry.usesGuest(profile)).toBe(false);
     });
 
     it('选错身份时说明该选哪个，不在错误的出口打开', async () => {

@@ -1,4 +1,4 @@
-// 运行设置与引擎预览：?dev=features&view=<panel|capabilities|usage|health>&case=<normal|empty|loading|error|off>（&h=<px> 面板高度，&placement=wsl2 已保存为虚拟机，&active=wsl2 当前在虚拟机，&problem=<文字> 这次不能运行的原因，&import=<running|failed> 旧用量导入状态）
+// 运行设置与引擎预览：?dev=features&view=<panel|capabilities|usage|health>&case=<normal|empty|loading|error|off>（&h=<px> 面板高度，&import=<running|failed> 旧用量导入状态）
 // 全部用合成数据拦截请求，不连服务端。off：系统健康没开启。
 import { useMemo, useState } from 'react';
 import {
@@ -40,12 +40,10 @@ const view: View = pick(VIEWS, 'view');
 const scene: Case = pick(CASES, 'case');
 const now = Date.now();
 
-const place = (key: string) => (query.get(key) === 'wsl2' ? 'wsl2' : 'direct');
 let settings: FeatureSettings = {
   features: {
     observability: { saved: scene !== 'off', active: scene !== 'off', locked: scene !== 'off' },
   },
-  placement: { saved: place('placement'), active: place('active'), ...(query.get('problem') ? { problem: query.get('problem')! } : {}) },
 };
 
 const capabilities = [
@@ -202,8 +200,7 @@ const list = <T,>(items: T[]) => (none ? [] : items);
 function answer(path: string, body: Record<string, unknown>): unknown {
   if (path === '/api/features') {
     const update = body as unknown as FeatureUpdate;
-    if ('placement' in update) settings = { ...settings, placement: { ...settings.placement, saved: update.placement } };
-    else if (update.id) {
+    if (update.id) {
       const { features } = settings;
       settings = { ...settings, features: { ...features, [update.id]: { ...features[update.id], saved: update.enabled } } };
     }

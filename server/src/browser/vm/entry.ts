@@ -58,7 +58,7 @@ interface LoginIdentity {
 /** 界面拿到的登录地址，指向本服务自己。 */
 export const loginPagePath = (loginId: string) => `/api/accounts/login/${loginId}/open`;
 
-/** 仅在虚拟机模式构造。未注入拓扑时允许服务启动，但不能调用本机浏览器。 */
+/** 登录身份随账号，普通身份按实时网络绑定分流。 */
 export class VmBrowserEntry {
   readonly facade?: BrowserFacade;
   private readonly manager?: VmBrowserManager;
@@ -68,7 +68,7 @@ export class VmBrowserEntry {
   /** 正在等待浏览器打开的画面连接，只用于转发安装进度。 */
   private readonly waiting = new Set<{ id: string; progress(message: string): void }>();
 
-  constructor(private readonly local: BrowserManager, services?: VmBrowserServices, private readonly problem?: string) {
+  constructor(private readonly local: BrowserManager, private readonly services?: VmBrowserServices, private readonly problem?: string) {
     if (!services) return;
     const { vm, vmUse, network, sandbox, browserEgress: egress } = services;
     if (!network.attachBrowser || !sandbox.openBrowser || !egress) return;
@@ -101,6 +101,10 @@ export class VmBrowserEntry {
       for (const id of this.viewing.keys()) if (!manager.current(id)) this.viewing.delete(id);
       for (const stream of this.streams) stream.refresh();
     });
+  }
+
+  usesGuest(id: string): boolean {
+    return !!loginProfileAccount(id) || this.services?.browserEgress.namespaceOf(id) != null;
   }
 
   release(caller: string): void {
@@ -174,7 +178,8 @@ export class VmBrowserEntry {
     try {
       if (method === 'GET' && path === '/api/browser') {
         const status = this.local.status();
-        return { ...status, installed: true, headless: true, profiles: status.profiles.map(p => {
+        return { ...status, profiles: status.profiles.map(p => {
+          if (!this.usesGuest(p.id)) return p;
           const running = !!this.manager?.current(p.id);
           return { ...p, running, display: running ? 'hidden' : 'closed' };
         }).concat(agent ? [] : [...this.logins].map(([id, l]) => {
@@ -184,12 +189,16 @@ export class VmBrowserEntry {
       }
       if (method === 'GET' && path === '/api/browser/profile-tabs') {
         return { profiles: this.local.allTabs().map(p => {
+          if (!this.usesGuest(p.id)) return p;
           const s = this.manager?.current(p.id);
           return { ...p, running: !!s, tabs: s?.list(user, this.viewing.get(p.id)?.get(user.caller)).tabs ?? [] };
         }).concat(agent ? [] : [...this.logins].map(([id, l]) => {
           const s = this.manager?.current(id);
           return { id, name: l.name, running: !!s, tabs: s?.list(user, this.viewing.get(id)?.get(user.caller)).tabs ?? [] };
         })) };
+      }
+      if (method === 'POST' && agent && path === '/api/browser/agent/vm' && body.action === 'location') {
+        return { guest: this.usesGuest(String(body.profile ?? DEFAULT_PROFILE)) };
       }
       if (method !== 'POST') throw unsupported();
       if (agent !== (path === '/api/browser/agent/vm')) throw new HttpError(403, '请使用对应的浏览器入口');

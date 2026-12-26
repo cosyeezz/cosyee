@@ -1,6 +1,6 @@
 // Kiro CLI 适配器的账号宿主接线：端点/凭据来自新 egress KiroPool，令牌与余额复用旧 KiroTokenSource/KiroService，
 // 账号列表、登录态与 loginId 复用旧 KirocliAccountSource（不另建「Kiro 当前账号」状态）。
-import type { AccountRef, EngineAccountInfo, KiroBalance, QuotaWindow } from '@cosyee/shared';
+import { backendForGroup, type AccountRef, type EngineAccountInfo, type KiroBalance, type QuotaWindow } from '@cosyee/shared';
 import { hasKiroCredential, isVmKiro, readApiConfig } from '../../accounts/api-config.js';
 import type { KirocliAccountSource } from '../../accounts/kirocli-env.js';
 import { resolveKiroCliInfo } from '../../delegate/kirocli.js';
@@ -43,7 +43,7 @@ export interface KiroHostOptions {
   install?(): Promise<GuestInstall>;
   env?: NodeJS.ProcessEnv;
   now?(): number;
-  /** 虚拟机模式：不使用本机的 Kiro 命令行 */
+  /** 虚拟机账号不使用本机 Kiro 命令行 */
   vm?: boolean;
 }
 
@@ -209,3 +209,19 @@ export function createKiroHost(o: KiroHostOptions): KiroHost {
 }
 
 export { quotaWindows as kiroQuotaWindows };
+
+export interface LocalKiroPoolDeps {
+  namespaceOf?: (ref: AccountRef) => string | null | undefined;
+  kiroTarget: (accountId: string) => { dir?: string | null } | null | undefined;
+  resolveApi: (accountId: string, dir?: string | null) => { baseUrl: string; kiro?: Parameters<typeof hasKiroCredential>[0] } | null | undefined;
+}
+
+/** 本机实例按账号分组，隔离账号不得改走本机端点。 */
+export function resolveLocalKiroEndpoint(ref: AccountRef, deps: LocalKiroPoolDeps) {
+  if (ref.machine !== 'local' || ref.type !== backendForGroup('kirocli') || deps.namespaceOf?.(ref) != null)
+    throw new Error('没有对应位置的 Kiro 实例');
+  const target = deps.kiroTarget(ref.accountId);
+  const api = target && deps.resolveApi(ref.accountId, target.dir);
+  if (!api?.kiro || !hasKiroCredential(api.kiro)) throw new Error('Kiro 账号配置不可用');
+  return { namespaceId: null, group: ref.accountId, credentialId: api.kiro.credentialId, baseUrl: api.baseUrl };
+}

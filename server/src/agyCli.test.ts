@@ -426,11 +426,3 @@ describe('restart()', () => {
     expect(fp.stopAll).toHaveBeenCalledWith(true);
   });
 });
-
-it('虚拟机模式返回固定版本，不查本机、不联网、不能升级', async () => {
-  const { cli, runCommand, fetchFn } = makeCli({ guestVersion: () => '1.6.4' });
-  expect(await cli.status()).toMatchObject({ installed: true, version: '1.6.4', updateAvailable: false });
-  await expect(cli.update()).rejects.toMatchObject({ status: 409 });
-  expect(runCommand).not.toHaveBeenCalled();
-  expect(fetchFn).not.toHaveBeenCalled();
-});

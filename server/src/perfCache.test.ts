@@ -141,6 +141,7 @@ describe('UsageProvider stale-while-revalidate', () => {
       kind: 'session',
       percent: 100,
       severity: 'critical',
+      rejected: true,
       resetsAt: 1_700_020_000_000,
     });
 

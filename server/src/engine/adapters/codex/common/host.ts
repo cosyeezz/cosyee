@@ -95,7 +95,7 @@ export function createAdapter(type: Family, options: HostOptions, createDriver: 
       throw fault('ACCOUNT_UNAVAILABLE', '这个账号还没登录，请登录后重发');
     }
     const local = await directory(accountId);
-    // Codex 两种模式共用账号目录；Antigravity 分开登录，凭据不能带到另一边
+    // Codex 在本机和虚拟机共用账号目录；Antigravity 分开登录，凭据不能带到另一边
     if (!codex && isIsolatedDir(local, 'agy') !== (where === 'sandbox')) {
       throw fault('ACCOUNT_UNAVAILABLE', where === 'sandbox' ? '请重新添加账号，在虚拟机里登录' : '这个账号只能在虚拟机里使用');
     }

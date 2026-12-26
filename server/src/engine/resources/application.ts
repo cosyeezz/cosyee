@@ -94,6 +94,7 @@ export function createResourceResolver(bind: (r: ResourceRequest) => LocalResour
       const json = await c.account();
       const [disk, external] = await Promise.all([c.discover(json), c.external(json)]);
       const mounts: SandboxMount[] = [];
+      if (r.paths && c.local.policy.readOnly) mounts.push({ host: r.cwd, guest: r.paths.toGuest(r.cwd), mode: 'ro' });
       const skills: ResolvedResources['skills'] = [];
       const disabled = new Set(Object.entries(c.local.policy.skills ?? {}).filter(([, m]) => m === 'off').map(([k]) => k));
       for (const { info, dir } of disk) {

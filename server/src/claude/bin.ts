@@ -95,7 +95,7 @@ export function credStorageDirFor(
 const VM_KIRO_ONLY = '这个账号只能用于 Kiro';
 
 function assertNotIsolated(dir: string | null | undefined): void {
-  // 独立目录账号属于虚拟机隔离模式，无论是否关闭虚拟机模式都禁止本机读凭据或拉起钩子。
+  // 独立目录禁止本机读取凭据或拉起钩子。
   if (isIsolatedDir(dir, 'claude')) {
     throw fault('ACCOUNT_UNAVAILABLE', '这个账号只能在虚拟机里使用');
   }

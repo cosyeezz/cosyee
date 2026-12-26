@@ -196,7 +196,7 @@
     },
     {
       "file": "server/src/accounts/subagent-accounts.ts",
-      "count": 16,
+      "count": 8,
       "reason": "账号层按引擎名分派，统一到账号门面与提供方注册表后清除"
     },
     {
@@ -461,7 +461,7 @@
     },
     {
       "file": "server/src/server.ts",
-      "count": 97,
+      "count": 89,
       "reason": "路由与服务编排按引擎名分支，协调器与能力注册表接管后清除"
     },
     {
@@ -754,14 +754,14 @@
     {
       "fact": "account-placement",
       "file": "server/src/features.ts",
-      "count": 4,
-      "reason": "特性开关接口直接读写 features 与 placement，账号门面接管运行位置配置后清除"
+      "count": 2,
+      "reason": "特性开关接口写入 features 容器，已不保存账号位置"
     },
     {
       "fact": "account-placement",
       "file": "server/src/workspaces.ts",
-      "count": 3,
-      "reason": "state.json 反序列化读写 features.placement，账号门面接管位置存储后清除"
+      "count": 2,
+      "reason": "state.json 反序列化写入功能开关容器，已不保存账号位置"
     },
     {
       "fact": "message-queue",
@@ -854,22 +854,6 @@
     {
       "file": "server/src/accounts/quotaService.ts",
       "reason": "等块 8c 第二段（二）接入服务端额度路由"
-    },
-    {
-      "file": "server/src/egress/entry/entry.ts",
-      "reason": "未接入的虚拟机出站入口骨架，随出站代理接入或清理后清除"
-    },
-    {
-      "file": "server/src/egress/entry/index.ts",
-      "reason": "未接入的虚拟机出站入口骨架，随出站代理接入或清理后清除"
-    },
-    {
-      "file": "server/src/egress/entry/io.ts",
-      "reason": "未接入的虚拟机出站入口骨架，随出站代理接入或清理后清除"
-    },
-    {
-      "file": "server/src/egress/entry/tunnel.ts",
-      "reason": "未接入的虚拟机出站入口骨架，随出站代理接入或清理后清除"
     },
     {
       "file": "server/src/engine/consumers/bridge.ts",

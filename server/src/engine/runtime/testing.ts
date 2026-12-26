@@ -3,6 +3,7 @@ import { tmpdir } from 'node:os';
 import type {
   AccountRef, EgressInfo, EngineMcpInfo, EngineSkillInfo, McpServerSpec, ResourcePolicy, ToolPolicy,
 } from '@cosyee/shared';
+import { fault } from '../contract.js';
 import type {
   CosyeeToolSpec, EngineAdapter, ResolvedSkill, ResourceRequest, ResourceResolver,
 } from '../contract.js';
@@ -92,7 +93,11 @@ export function createHostTestRegistry(adapters: readonly EngineAdapter[], o: Ho
     ...o, machine: o.machine ?? 'local', database: o.database ?? ':memory:',
     resources: o.resources ?? createTestResources(o),
     route: o.route ?? {
-      routeOf: () => ({ place: 'host' }),
+      // 本机账号的网络状态固定为直连；要阻断只能让位置不可用，与生产里没选运行位置时一致。
+      routeOf: () => {
+        if (state !== 'ok') throw fault('EGRESS_BLOCKED', '测试已阻断出口');
+        return { place: 'host' };
+      },
       onChange(cb) { listeners.add(cb); return () => { listeners.delete(cb); }; },
     },
     bindings: {

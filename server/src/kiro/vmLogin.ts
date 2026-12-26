@@ -1,4 +1,4 @@
-// 虚拟机模式的 Kiro 登录：在账号自己的沙箱里运行官方 kiro-cli，命令和登录页都走该账号选的网络。
+// Kiro 虚拟机账号登录：在账号自己的沙箱里运行官方 kiro-cli，命令和登录页都走该账号选的网络。
 // 登录结果只在账号目录里（目录就是沙箱里的 KIRO_HOME），不经 kiro.rs，不读本机登录。
 // 真实登录地址只交给虚拟机浏览器，命令输出不进日志、不进错误信息。
 import crypto from 'node:crypto';
@@ -28,8 +28,8 @@ export const KIRO_VM_LOGIN_ERRORS = [
   '账号已添加，还没有登录。请到「虚拟机与网络」给它选择网络，再点重新登录',
   '请先到「虚拟机与网络」给这个账号选择网络，再重新登录',
   '本机登录的账号不能在虚拟机里使用，请重新添加账号',
-  '虚拟机模式不读取本机登录，请选择网页登录方式',
-  '虚拟机模式暂不支持 API Key 登录，请选择网页登录方式',
+  '这个账号在虚拟机里运行，不能导入本机登录，请选择网页登录方式',
+  '这个账号在虚拟机里运行，暂不支持 API Key 登录，请选择网页登录方式',
   '虚拟机里的登录不需要提交回调链接',
   '该账号暂不可用', '无法设置 Kiro 命令行', 'Kiro 登录没有完成，请重新登录', '这个账号已经添加过了',
   '无法在虚拟机里登录 Kiro', '登录失败，恢复原登录状态失败',
@@ -146,9 +146,9 @@ function loginArgs(raw: StartKiroLoginOpts): Pick<Job, 'method' | 'args' | 'ente
       return { method: raw.method, enterprise: { startUrl: url, region }, args: ['login', '--license', 'pro', '--identity-provider', url, '--region', region, '--use-device-flow'] };
     }
     case 'kiroIde': case 'kiroCli':
-      throw new HttpError(400, '虚拟机模式不读取本机登录，请选择网页登录方式');
+      throw new HttpError(400, '这个账号在虚拟机里运行，不能导入本机登录，请选择网页登录方式');
     case 'apiKey':
-      throw new HttpError(400, '虚拟机模式暂不支持 API Key 登录，请选择网页登录方式');
+      throw new HttpError(400, '这个账号在虚拟机里运行，暂不支持 API Key 登录，请选择网页登录方式');
     default:
       throw new HttpError(400, '不支持的 Kiro 登录方式');
   }

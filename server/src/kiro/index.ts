@@ -5,6 +5,7 @@ import type { AccountKiroInfo, AccountLogin, ApiModelListing, ApiModelMap, Compo
 import { fault } from '../engine/contract.js';
 import type { AccountDatabase } from '../accounts/database.js';
 import type { AdapterInspection, AdapterLoginContext, AdapterLoginHandle } from '../accounts/types.js';
+import { isIsolatedDir } from '../accounts/isolated.js';
 import { hashEmail, lstat } from '../accounts/fs.js';
 import { KiroAttempt } from './loginAttempt.js';
 import { hasKiroCredential, isLegacyKiro, isVmKiro, kiroEmail, KIRO_DB_FILE, readApiConfig } from '../accounts/api-config.js';
@@ -34,9 +35,10 @@ type CredentialObservation = {
   reason?: 'QuotaExceeded' | 'TooManyFailures';
 };
 
-export const KIRO_VM_ONLY = '虚拟机模式不使用本机 kiro.rs';
+const PLACE_MISMATCH = '账号目录与运行位置不符';
 
 export interface KiroServiceAccounts extends KiroAccountHooks {
+  placeOf?(id: string): 'host' | 'vm' | null | undefined;
   /** 门面提交必须与迁移使用同一账号库。 */
   accountDb?: AccountDatabase;
   loginCommitted?(id: string, relogin: boolean): void;
@@ -57,7 +59,7 @@ export interface KiroServiceOptions {
   proxy?: Omit<KiroProxyOptions, 'engine' | 'dataDir' | 'listKiroAccounts'>;
   admin?: Omit<KiroAccountAdminOptions, 'onModelsChanged' | 'onInfoChanged' | 'generation' | 'isCurrent'>;
   login?: Omit<KiroLoginOptions, 'engine' | 'admin' | 'accounts' | 'onReloginCommitted'>;
-  /** 虚拟机模式：账号由虚拟机里的官方 CLI 登录和使用，本机 kiro.rs 不下载、不启动、不请求 */
+  /** 虚拟机账号用官方 CLI，不经过本机 kiro.rs。 */
   vm?: KiroVmLoginBridge & {
     createPending: KiroVmAccountHooks['createPending'];
     startTimeoutMs?: number;
@@ -103,8 +105,7 @@ export class KiroService {
     this.credsTtlMs = Math.min(opts.credentialsTtlMs ?? 30_000, OBSERVATION_TTL_MS);
     this.engine = new KiroEngine({
       ...opts.engine,
-      ...(opts.vm && { disabled: KIRO_VM_ONLY }),
-      hasKiroAccounts: () => this.accounts.listKiroAccounts().length > 0,
+      hasKiroAccounts: () => this.hostAccounts().length > 0,
       onUpgraded: () => {
         if (this.disposed) return;
         // 没有执行中的 Kiro 会话就用新引擎重启服务；首次装好（还没在跑）就直接启动
@@ -115,12 +116,11 @@ export class KiroService {
     const rootDir = () => (opts.engine?.rootDir ? opts.engine.rootDir() : path.join(cosyeeHome(), 'kiro-rs'));
     this.proxy = new KiroProxyManager({
       ...opts.proxy,
-      ...(opts.vm && { disabled: KIRO_VM_ONLY }),
       engine: this.engine,
       dataDir: () => path.join(rootDir(), 'service'),
-      listKiroAccounts: () => this.accounts.listKiroAccounts(),
+      listKiroAccounts: () => this.hostAccounts(),
     });
-    this.tailnetKey = new KiroTailnetKey(this.proxy, () => path.join(rootDir(), 'service'), opts.vm && KIRO_VM_ONLY);
+    this.tailnetKey = new KiroTailnetKey(this.proxy, () => path.join(rootDir(), 'service'));
     const accounts = this.accounts;
     this.admin = new KiroAccountAdmin(this.proxy, {
       ...opts.admin,
@@ -149,21 +149,22 @@ export class KiroService {
     delegateQuota.setKiroRefresher(this.refreshCredsForQuota);
   }
 
-  /** 服务启动时调用：没装 kiro.rs 但有 Kiro 账号时后台下载；装了且没被手动停止就启动服务 */
+  /** 只有本机账号需要自动安装和启动 kiro.rs。 */
   init(): void {
-    if (this.vmLogin) return this.vmLogin.recover(this.accounts.listKiroAccounts());
+    this.vmLogin?.recover(this.accounts.listKiroAccounts().filter(a => isIsolatedDir(a.dir, 'kirocli')));
+    if (!this.hostAccounts().length) return;
     this.engine.maybeAutoInstall();
     this.autoStart();
   }
 
   private autoStart(): void {
-    if (this.vmLogin) return;
+    if (!this.hostAccounts().length) return;
     if (!this.engine.isEnabled() || !this.engine.binaryPath()) return;
     void this.proxy.start().then(() => this.loadCredentials(), () => undefined);
   }
 
   serviceStatus(): KiroServiceStatus {
-    const list = this.accounts.listKiroAccounts();
+    const list = this.hostAccounts();
     const svc = this.proxy.serviceState();
     return {
       enabled: this.engine.isEnabled(),
@@ -178,7 +179,7 @@ export class KiroService {
 
   /** 组件列表里 kiro.rs 一行的服务状态 */
   componentService(): ComponentService {
-    const list = this.accounts.listKiroAccounts();
+    const list = this.hostAccounts();
     const { proxy } = this.proxy.serviceState();
     return {
       state: proxy,
@@ -330,7 +331,7 @@ export class KiroService {
     const epoch = this.epoch;
     const targets = this.loadingTargets;
     const p = (async () => {
-      for (const { id, dir } of this.accounts.listKiroAccounts()) {
+      for (const { id, dir } of this.hostAccounts()) {
         const generation = this.accounts.generation?.(id);
         const cfg = this.configs.get(id);
         if (generation === undefined || this.isLoggingIn(id) || (cfg?.generation === generation
@@ -411,20 +412,34 @@ export class KiroService {
     return p;
   }
 
+  private isolated(dir: string | null | undefined): boolean {
+    return isIsolatedDir(dir, 'kirocli');
+  }
+
+  private hostAccounts() {
+    return this.accounts.listKiroAccounts().filter(a => !this.isolated(a.dir) && (!this.accounts.placeOf || this.accounts.placeOf(a.id) === 'host'));
+  }
+
+  private currentLogin() {
+    const host = this.login.currentLogin();
+    const vm = this.vmLogin?.currentLogin();
+    return vm && (vm.status === 'starting' || vm.status === 'waiting') ? vm : host ?? vm ?? null;
+  }
+
   status(): KiroStatus {
     return {
       service: this.serviceStatus(),
-      imports: this.vmLogin ? { kiroIde: false, kiroCli: false } : this.login.importsStatus(),
-      login: (this.vmLogin ?? this.login).currentLogin(),
+      imports: this.login.importsStatus(),
+      login: this.currentLogin(),
     };
   }
 
   /** 只供登录弹窗：续接不读盘；其余情况不经服务统计或组件探测。 */
-  loginStatus(): KiroLoginStatus {
+  loginStatus(place: 'host' | 'vm' = 'host'): KiroLoginStatus {
     try {
-      const login = (this.vmLogin ?? this.login).currentLogin();
+      const login = this.currentLogin();
       if (login?.status === 'starting' || login?.status === 'waiting') return { login: { ...login } };
-      if (this.vmLogin) {
+      if (place === 'vm') {
         return { login: null, enabled: true, imports: { kiroIde: false, kiroCli: false }, installed: true, job: null, vm: true };
       }
       const { source, build } = this.engine.status();
@@ -442,16 +457,14 @@ export class KiroService {
 
   /** 打开总开关并启动服务（等就绪；失败抛错，原因也记在服务状态里） */
   async startService(): Promise<void> {
-    this.assertHost();
     if (!this.engine.binaryPath()) throw new HttpError(409, KIRO_ENGINE_MISSING);
     this.engine.setEnabled(true);
     await this.proxy.start({ force: true });
     await this.loadCredentials();
   }
 
-  /** 开关是本机模式的持久设置，虚拟机模式下不改 */
   private assertHost(): void {
-    if (this.vmLogin) throw new HttpError(409, KIRO_VM_ONLY);
+    if (!this.hostAccounts().length) throw new HttpError(409, '尚未添加本机 Kiro 账号');
   }
 
   private assertNetwork(id: string): void {
@@ -466,7 +479,6 @@ export class KiroService {
 
   /** 关闭总开关（持久化）并停止服务；有执行中的 Kiro 会话且没带 force 时抛 RunningError(409) */
   async stopService(force: boolean): Promise<void> {
-    this.assertHost();
     this.checkBusy(force, '停止服务');
     this.engine.setEnabled(false);
     await this.proxy.stop();
@@ -474,7 +486,6 @@ export class KiroService {
 
   /** 用当前引擎重启服务；有执行中的 Kiro 会话且没带 force 时抛 RunningError(409) */
   async restartService(force: boolean): Promise<void> {
-    this.assertHost();
     if (!this.engine.binaryPath()) throw new HttpError(409, KIRO_ENGINE_MISSING);
     this.checkBusy(force, '重启服务');
     this.engine.setEnabled(true);
@@ -487,15 +498,23 @@ export class KiroService {
     return this.login.isLoggingIn(accountId) || !!this.vmLogin?.isLoggingIn(accountId);
   }
 
+  /** 账号登记的运行位置；没选或与目录不一致时报错 */
+  private placeFor(id: string, dir: string): 'host' | 'vm' {
+    const actual = this.isolated(dir) ? 'vm' : 'host';
+    const place = this.accounts.placeOf ? this.accounts.placeOf(id) : actual;
+    if (place === null) throw new HttpError(409, '请先选择运行位置');
+    if (place !== undefined && place !== actual) throw new HttpError(409, PLACE_MISMATCH);
+    return actual;
+  }
+
   reloginProblem(id: string): string | null {
     try {
       const dir = this.accounts.existingKiroDir(id);
       const meta = readApiConfig(dir)?.kiro;
       if (!meta) return 'Kiro 账号配置不存在，请重新添加';
-      if (isVmKiro(meta) && !this.vmLogin) return '这个账号只能在虚拟机模式下登录';
-      if (!isVmKiro(meta) && this.vmLogin) return '本机登录的账号不能在虚拟机里使用，请重新添加账号';
+      if (this.placeFor(id, dir) !== (isVmKiro(meta) ? 'vm' : 'host')) return PLACE_MISMATCH;
       return null;
-    } catch { return 'Kiro 账号目录不可用，请重新添加'; }
+    } catch (e) { return e instanceof HttpError && e.status === 409 ? e.message : 'Kiro 账号目录不可用，请重新添加'; }
   }
 
   async inspectAccountDir(dir: string, place: AdapterLoginContext['route']['place']): Promise<AdapterInspection> {
@@ -549,22 +568,28 @@ export class KiroService {
     return handle;
   }
 
-  startLogin(opts: StartKiroLoginOpts): AccountLogin {
-    if (this.vmLogin && this.login.busy()) throw new HttpError(409, '已有一个 Kiro 登录正在进行');
-    return (this.vmLogin ?? this.login).startLogin(opts);
+  startLogin(opts: StartKiroLoginOpts & { place?: unknown }): AccountLogin {
+    if (this.login.busy() || this.vmLogin?.active()) throw new HttpError(409, '已有一个登录正在进行');
+    const place = typeof opts.accountId === 'string'
+      ? this.placeFor(opts.accountId, this.accounts.existingKiroDir(opts.accountId))
+      : opts.place;
+    if (place !== 'vm') return this.login.startLogin(opts);
+    if (!this.vmLogin) throw new HttpError(503, '虚拟机引擎不可用');
+    return this.vmLogin.startLogin(opts);
   }
 
   getLogin(loginId: string): AccountLogin {
-    return (this.vmLogin ?? this.login).getLogin(loginId);
+    return this.vmLogin?.currentLogin()?.loginId === loginId ? this.vmLogin.getLogin(loginId) : this.login.getLogin(loginId);
   }
 
   submitLoginCallback(loginId: string, url: unknown): void {
-    if (this.vmLogin) throw new HttpError(409, '虚拟机里的登录不需要提交回调链接');
+    if (this.vmLogin?.currentLogin()?.loginId === loginId) throw new HttpError(409, '虚拟机里的登录不需要提交回调链接');
     this.login.submitCallback(loginId, url);
   }
 
   cancelLogin(loginId: string): void {
-    (this.vmLogin ?? this.login).cancelLogin(loginId);
+    if (this.vmLogin?.currentLogin()?.loginId === loginId) this.vmLogin.cancelLogin(loginId);
+    else this.login.cancelLogin(loginId);
   }
 
   private balanceGeneration(id: string): number | undefined | null {
@@ -662,15 +687,13 @@ export class KiroService {
       await this.removeAccount(accountId, dir);
       return 'clean';
     }
-    // 清理本机凭据要启动 kiro.rs，留到本机模式再做
-    if (this.vmLogin) return 'retry';
     const result = await this.admin.cleanupRemoved(accountId, dir, recheck);
     if (result === 'clean') await this.removeAccount(accountId, dir);
     return result;
   }
 
   private busySessionCount(): number {
-    return this.accounts.listKiroAccounts().reduce((n, a) => n + this.accounts.running(a.id), 0);
+    return this.hostAccounts().reduce((n, a) => n + this.accounts.running(a.id), 0);
   }
 
   private readonly refreshCredsForQuota = (): void => {

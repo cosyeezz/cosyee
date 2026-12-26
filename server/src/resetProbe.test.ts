@@ -581,6 +581,7 @@ describe('多账号 testAccount / resetProbe 与 HTTP 路由', () => {
   it('HTTP 路由覆盖 Claude / Codex / CodeBuddy / DeepSeek / Pi 的测试与探测接口及错误码', async () => {
     const store = stores.track(new StateStore(path.join(tmp, 'state.json')));
     await store.load();
+    store.accountDb.seedPlaces([{ key: { family: 'claude', id: 'default' }, place: 'host' }]);
 
     // 1. Claude：默认订阅账号 + API Key 账号
     const apiDir = path.join(tmp, 'claude-accounts', 'api1');
@@ -756,6 +757,7 @@ describe('多账号 testAccount / resetProbe 与 HTTP 路由', () => {
   it('Claude 测试：透传引擎返回的上游 4xx 失败信息', async () => {
     const store = stores.track(new StateStore(path.join(tmp, 'state.json')));
     await store.load();
+    store.accountDb.seedPlaces([{ key: { family: 'claude', id: 'default' }, place: 'host' }]);
     const accounts = new Accounts({
       store,
       running: () => 0,

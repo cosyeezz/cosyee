@@ -34,7 +34,7 @@ function setup(timeout = 5000) {
   let finish!: (code?: number) => void;
   const changed = vi.fn();
   const store = Object.create(StateStore.prototype, { accountDb: { value: db }, state: { value: { accounts: { sessions: {}, list: [] } } } }) as StateStore;
-  const legacy = new Accounts({ store, isolated: true, running: () => 0, stop: async () => {}, onChanged: changed });
+  const legacy = new Accounts({ store, running: () => 0, stop: async () => {}, onChanged: changed });
   const pending = legacy.createPendingKiro.bind(legacy);
   fs.writeFileSync(path.join(tmp, 'ide'), JSON.stringify({ refreshToken: 'synthetic' }));
   fs.writeFileSync(path.join(tmp, 'cli'), '');
@@ -144,7 +144,7 @@ function setup(timeout = 5000) {
 
 it('Kiro 适配器根目录与管理器实际分配、登记目录一致，不用 CLI 会话目录', () => {
   const h = setup();
-  const host = new Accounts({ store: h.store, isolated: false, running: () => 0, stop: async () => {}, onChanged: h.changed });
+  const host = new Accounts({ store: h.store, running: () => 0, stop: async () => {}, onChanged: h.changed });
   try {
     const allocated = host.allocateKiroDir();
     expect(path.dirname(allocated.dir)).toBe(h.adapter.rootDir('host'));
@@ -291,7 +291,7 @@ it('Kiro 本机放弃重复登录后回收新建的服务凭据', async () => {
 
 it('Kiro 旧入口预登记未登录行，并在旧登录期间拒绝门面', async () => {
   const h = setup();
-  const old = h.service.startLogin({ method: 'google', label: 'note' });
+  const old = h.service.startLogin({ place: 'vm', method: 'google', label: 'note' });
   expect(old.status).toBe('failed');
   const id = old.accountId!;
   expect(h.service.reloginProblem(id)).toBeNull();

@@ -8,7 +8,7 @@ import { NETWORK_OPEN_EVENT, type NetworkOpenDetail } from '../network/open';
 import { AgyAccountDialog } from './AgyAccountDialog';
 import { KiroAccountDialog } from './KiroAccountDialog';
 
-vi.mock('../../core/features', () => ({ useVmMode: () => true }));
+
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -44,12 +44,12 @@ afterEach(() => {
   vi.restoreAllMocks();
 });
 
-describe('虚拟机模式下添加账号', () => {
+describe('添加虚拟机账号', () => {
   const cases = [
     {
       name: 'Agy', type: 'agy',
       spy: () => vi.spyOn(api, 'startAgyLogin'),
-      el: (onDone: (id: string | null) => void) => <AgyAccountDialog onClose={() => {}} onDone={onDone} onSwitch={() => {}} />,
+      el: (onDone: (id: string | null) => void) => <AgyAccountDialog place="vm" onClose={() => {}} onDone={onDone} onSwitch={() => {}} />,
       begin: () => click('添加账号'),
       again: async () => {},
     },
@@ -59,7 +59,7 @@ describe('虚拟机模式下添加账号', () => {
         vi.spyOn(api, 'kiroLoginStatus').mockResolvedValue(kiroVm);
         return vi.spyOn(api, 'kiroLogin');
       },
-      el: (onDone: (id: string | null) => void) => <KiroAccountDialog onClose={() => {}} onDone={onDone} />,
+      el: (onDone: (id: string | null) => void) => <KiroAccountDialog place="vm" onClose={() => {}} onDone={onDone} />,
       begin: () => click('添加账号'),
       // Kiro 先回到登录方式选择，再提交
       again: () => click('获取登录链接'),
@@ -77,6 +77,7 @@ describe('虚拟机模式下添加账号', () => {
       await click('重新登录');
       await c.again();
       expect(start).toHaveBeenCalledTimes(2);
+      expect(start.mock.calls[0]![0]).toMatchObject({ place: 'vm' });
       expect(start.mock.calls[0]![0]).not.toHaveProperty('accountId');
       expect(start.mock.calls[1]![0]).toMatchObject({ accountId: 'new1' });
       expect(dialog().textContent).toContain('先给它选一个节点或直连');

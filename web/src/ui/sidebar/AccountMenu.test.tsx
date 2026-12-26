@@ -13,9 +13,6 @@ import { accountStore, useAppAccountSnapshot } from '../../core/accounts';
 import { fixtureDelta, menuFetch } from './accountMenuFixture';
 import { formatAbsoluteTime } from './formatTime';
 
-/** 虚拟机模式：账号页只用它决定显示什么，单独模拟，不混进请求核对 */
-const vmMode = vi.hoisted(() => ({ on: false }));
-vi.mock('../../core/features', () => ({ useVmMode: () => vmMode.on }));
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -846,9 +843,8 @@ describe('管理账号面板', () => {
     }
   });
 
-  it('虚拟机模式：Kiro 账号不提 kiro.rs、不显示额度和模型映射；Agy 只测连通性，不做重置探测', async () => {
-    vmMode.on = true;
-    try {
+  it('虚拟机账号：Kiro 不提 kiro.rs、不显示额度和模型映射；Agy 只测连通性，不做重置探测', async () => {
+    {
       const vm = { method: 'builderId', proxy: 'stopped', error: null, credential: 'unknown', vm: true } as const;
       routes = {
         'GET /api/accounts': () => ({
@@ -861,7 +857,7 @@ describe('管理账号面板', () => {
         }),
         'GET /api/agy-accounts': () => ({
           body: { installed: true, login: null,
-            list: [{ id: 'g1', label: 'AgyUser', email: 'agy@example.com', plan: 'Pro', loggedIn: true, active: true, running: 0, quota: null }] },
+            list: [{ id: 'g1', place: 'vm', label: 'AgyUser', email: 'agy@example.com', plan: 'Pro', loggedIn: true, active: true, running: 0, quota: null }] },
         }),
       };
       await openManager();
@@ -880,7 +876,7 @@ describe('管理账号面板', () => {
       await rowAct(cardOf('Antigravity', 'AgyUser')!, '测试连通性');
       expect(calls.map((c) => c.url).filter((u) => u.includes('probe'))).toEqual([]);
       expect(calls.map((c) => c.url).some((u) => u.includes('/api/agy-accounts/test'))).toBe(true);
-    } finally { vmMode.on = false; }
+    }
   });
 
   it('从停止提示跳来：直接打开管理面板，定位到账号所在分组和那一行；手动再开时不再定位', async () => {
@@ -1011,7 +1007,7 @@ describe('管理账号面板', () => {
     click(dlgBtn('添加账号'));
     await flush();
     expect(calls.find((c) => c.url === '/api/accounts/api')?.body).toEqual({
-      label: '', baseUrl: 'https://gw.example.com/', apiKey: 'sk-test-123456789', authType: 'authToken', models: null, tag: '',
+      place: 'host', label: '', baseUrl: 'https://gw.example.com/', apiKey: 'sk-test-123456789', authType: 'authToken', models: null, tag: '',
     });
     expect(dlg()!.textContent).toContain('已添加');
     expect(dlgBtn('切换到该账号')).toBeUndefined();
@@ -1043,7 +1039,7 @@ describe('管理账号面板', () => {
     type(inputs[1], '');
     click(dlgBtn('获取模型列表'));
     await flush();
-    expect(calls.find(c => c.url.endsWith('/models'))?.body).toEqual({ id: 'a2', authType: 'authToken' });
+    expect(calls.find(c => c.url.endsWith('/models'))?.body).toEqual({ place: 'host', id: 'a2', authType: 'authToken' });
     expect(d.textContent).toContain('拉到 1 个模型');
     expect(d.innerHTML).not.toContain('proxy.example.com');
     click(dlgBtn('保存修改'));
@@ -1051,7 +1047,7 @@ describe('管理账号面板', () => {
     await act(async () => { await new Promise((r) => setTimeout(r, 350)); });
     // 该账号没配映射，映射表也没动过 → models: null（显式清空，服务端规范化后仍是「没有映射」）
     expect(calls.find((c) => c.url === '/api/accounts/api')?.body).toEqual({
-      id: 'a2', label: '代理', authType: 'authToken', models: null, tag: '',
+      place: 'host', id: 'a2', label: '代理', authType: 'authToken', models: null, tag: '',
     });
     expect(dlg()).toBeNull();
     expect(manager()).not.toBeNull();
@@ -1072,7 +1068,7 @@ describe('管理账号面板', () => {
     await flush();
     click(dlgBtn('保存修改'));
     await flush();
-    const endpoint = { id: 'a2', authType: 'authToken', apiKey: 'synthetic-replacement' };
+    const endpoint = { place: 'host', id: 'a2', authType: 'authToken', apiKey: 'synthetic-replacement' };
     expect(calls).toEqual([
       { method: 'POST', url: '/api/accounts/api/models', body: endpoint },
       { method: 'POST', url: '/api/accounts/api', body: { ...endpoint, label: '代理', models: null, tag: '' } },
@@ -1101,7 +1097,7 @@ describe('管理账号面板', () => {
     act(() => accountStore.apply({ baseRevision: snap.revision, revision: snap.revision + 1, removals: [],
       families: { codebuddy: { ...snap.families.codebuddy, installed: true } },
       upserts: [{ family: 'codebuddy', id: 'cb', label: common.label, login: snap.rows[0].login, plan: null,
-        unifiedQuota: { family: 'codebuddy', windows: [], sampledAt: null, unavailableReason: 'no_data' },
+        place: 'host', unifiedQuota: { family: 'codebuddy', windows: [], sampledAt: null, unavailableReason: 'no_data' },
         active: false, isDefault: false, disabled: false, delegateDefault: false, showInQuota: true, maxRuns: 12,
         displayGroupId: null, quota: empty, credits: empty }] }));
     for (const [group, tag] of [['Kiro', 'kiro'], ['API', 'cb'], ['CodeBuddy', ''], ['DeepSeek', ''], ['Pi', '']]) {
@@ -1718,7 +1714,7 @@ describe('Antigravity 多账号', () => {
       type(dlgInput(), '副号');
       click(dlgBtn('获取登录链接'));
       await flush();
-      expect(calls.find((c) => c.url === '/api/agy-accounts/login')?.body).toEqual({ label: '副号' });
+      expect(calls.find((c) => c.url === '/api/agy-accounts/login')?.body).toEqual({ label: '副号', place: 'host' });
       expect(dlg()!.querySelector('a')?.getAttribute('href')).toBe('https://accounts.google.com/mock?s=1');
 
       // 第一次提交授权码 → failed
@@ -1733,7 +1729,7 @@ describe('Antigravity 多账号', () => {
       // 「重新获取登录链接」保留之前填的备注名
       click(dlgBtn('重新获取登录链接'));
       await flush();
-      expect(calls.filter((c) => c.url === '/api/agy-accounts/login').map((c) => c.body)).toEqual([{ label: '副号' }, { label: '副号' }]);
+      expect(calls.filter((c) => c.url === '/api/agy-accounts/login').map((c) => c.body)).toEqual([{ label: '副号', place: 'host' }, { label: '副号', place: 'host' }]);
 
       // 第二次提交 → done → 用于新的委派任务
       type(dlgInput(), 'good-code');
@@ -2117,7 +2113,7 @@ describe('账号悬浮详情卡', () => {
     const now = Date.now();
     const observed = now - 3600_000;
     const cb = { family: 'codebuddy' as const, id: 'cb', label: '观测账号', isDefault: false, active: false,
-      unifiedQuota: { family: 'codebuddy' as const, windows: [], sampledAt: null, unavailableReason: 'no_data' as const },
+      place: 'host' as const, unifiedQuota: { family: 'codebuddy' as const, windows: [], sampledAt: null, unavailableReason: 'no_data' as const },
       login: first.login, plan: null, disabled: false, delegateDefault: false, showInQuota: true, maxRuns: 12, displayGroupId: null,
       quota: { status: 'expired' as const, checkedAt: observed, fetchedAt: observed,
         value: [{ model: 'demo', percent: 23, at: observed, resetAt: null }] },

@@ -29,6 +29,7 @@ const AUTH_OPTIONS: { value: ApiAuthType; label: string; tip: string }[] = [
 ];
 
 export interface ApiAccountDialogProps {
+  place?: 'host' | 'vm';
   /** 修改的账号；不传 = 添加 */
   edit?: { id: string; label: string; title: string; api: AccountApiInfo; tag?: string };
   /** 类型输入的候选（wb、kiro 与列表里出现过的 tag） */
@@ -52,7 +53,7 @@ export interface ApiAccountDialogProps {
 
 export { useScrollEdges };
 
-export function ApiAccountDialog({ edit, tagOptions, onClose, onDone, onSwitch, onChangeKind, onUseLogin, targetSeg, enter }: ApiAccountDialogProps) {
+export function ApiAccountDialog({ place, edit, tagOptions, onClose, onDone, onSwitch, onChangeKind, onUseLogin, targetSeg, enter }: ApiAccountDialogProps) {
   const changeKind = onChangeKind ?? (onUseLogin ? (k: AddKind) => { if (k === 'login') onUseLogin(); } : undefined);
   const dialogRef = useRef<DialogHandle>(null);
 
@@ -105,7 +106,7 @@ export function ApiAccountDialog({ edit, tagOptions, onClose, onDone, onSwitch, 
     setFetching(true);
     setFetchHint(null);
     try {
-      const r = await api.apiModelList({
+      const r = await api.apiModelList({ place,
         id: edit?.id,
         ...(address ? { baseUrl: address } : {}),
         apiKey: apiKey.trim() || undefined,
@@ -125,7 +126,7 @@ export function ApiAccountDialog({ edit, tagOptions, onClose, onDone, onSwitch, 
     setBusy(true);
     setError(null);
     try {
-      const r = await api.saveApiAccount({
+      const r = await api.saveApiAccount({ place,
         id: edit?.id,
         label: label.trim(),
         ...(address ? { baseUrl: address } : {}),

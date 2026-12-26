@@ -155,11 +155,7 @@ export interface PersistedState {
   /** 邮件模块设置（后台同步间隔、远程图片、AI 整理、微软 OAuth 自定义应用） */
   mail?: MailSettings;
   vault?: VaultSettings;
-  features?: Partial<Record<import('@cosyee/shared').FeatureId, boolean>> & {
-    placement?: import('@cosyee/shared').EnginePlacement;
-    /** 旧版的新引擎开关，只用来判断升级前是否开着；保存运行位置时删除 */
-    engineV2?: boolean;
-  };
+  features?: Partial<Record<import('@cosyee/shared').FeatureId, boolean>>;
   /** 委派各后端禁用名单的覆盖（默认在代码里；最终 = 默认 ∪ extraDenied − allowed） */
   delegateTuning?: DelegateTuning;
   /** 各委派后端上次探测启动成本时的 CLI 版本；第一次见到某个后端时直接记下当前版本当基线 */
@@ -1195,10 +1191,7 @@ export function sanitize(raw: unknown, fields?: AccountFields): PersistedState {
   s.mail = sanitizeMailSettings(o.mail, DEFAULT_MAIL_SETTINGS);
   if (isPlainObj(o.features)) {
     s.features = {};
-    for (const key of ['engineV2', 'observability'] as const) {
-      if (typeof o.features[key] === 'boolean') s.features[key] = o.features[key];
-    }
-    if (o.features.placement === 'direct' || o.features.placement === 'wsl2') s.features.placement = o.features.placement;
+    if (typeof o.features.observability === 'boolean') s.features.observability = o.features.observability;
   }
   s.delegateTuning = sanitizeDelegateTuning(o.delegateTuning);
   s.delegateProbe = sanitizeDelegateProbe(o.delegateProbe);
@@ -1422,6 +1415,8 @@ export function workspaceName(p: string): string {
 
 /** 持久化存储：内存缓存 + 原子写（临时文件再 rename），写入串行化。 */
 export class StateStore {
+  /** 只供账号首次填充，绝不作为运行配置持久化。 */
+  previousPlacement?: 'direct' | 'wsl2';
   private data: PersistedState;
   private writing: Promise<void> = Promise.resolve();
   private dirty = false;
@@ -1478,6 +1473,8 @@ export class StateStore {
         fs.copyFileSync(this.file, this.file + '.corrupt-' + Date.now(), fs.constants.COPYFILE_EXCL);
         throw error;
       }
+      const legacy = isPlainObj(parsed) && isPlainObj(parsed.features) ? parsed.features : null;
+      if (legacy?.placement === 'direct' || legacy?.placement === 'wsl2') this.previousPlacement = legacy.placement;
       const { state, db, snapshot } = openAccountState(this.file, raw, parsed, sanitize, options);
       this.db = db;
       this.migrationId = db.migrationId;

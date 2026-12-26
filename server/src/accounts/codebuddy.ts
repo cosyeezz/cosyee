@@ -384,8 +384,9 @@ export class CodeBuddyAccounts {
 
   activeId(): string | null {
     const id = this.s.active;
-    if (id && this.find(id) && !this.deps.store.isAccountDisabled('codebuddy', id)) return id;
-    return this.s.list.find((a) => !this.deps.store.isAccountDisabled('codebuddy', a.id))?.id ?? null;
+    const enabled = (key: string) => this.deps.store.accountDb.placeOf({ family: 'codebuddy', id: key }) === 'host' && !this.deps.store.isAccountDisabled('codebuddy', key);
+    if (id && this.find(id) && enabled(id)) return id;
+    return this.s.list.find(a => enabled(a.id))?.id ?? null;
   }
 
   has(id: string): boolean {

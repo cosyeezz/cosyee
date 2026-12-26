@@ -296,6 +296,7 @@ function createTrackedVmLifecycle(
     status: () => inner.status(),
     onStatus: cb => inner.onStatus(cb),
     policy: () => inner.policy(),
+    refreshPolicy: () => inner.refreshPolicy(),
     setPolicy: p => inner.setPolicy(p),
     start: () => inner.start(),
     stop: () => inner.stop(),
@@ -497,7 +498,7 @@ describe('真实管理器延迟提交', () => {
     const store = Object.create(StateStore.prototype, { accountDb: { value: db } }) as StateStore;
     const onChanged = vi.fn();
     let processes = 0;
-    const manager = new Accounts({ store, isolated: true, running: () => 0, processes: () => processes, stop: async () => {}, onChanged });
+    const manager = new Accounts({ store, running: () => 0, processes: () => processes, stop: async () => {}, onChanged });
     let prepared: AdapterLoginOutcome | undefined;
     let gate = createManualDeferred();
     const facade = createAccountFacade({
@@ -1654,6 +1655,7 @@ describe('AccountFacade 返工2（第 1–15 项）', () => {
       status: () => ({ kind: 'wsl2', state: 'running' }),
       onStatus: () => () => {},
       policy: () => ({ resident: false, idleMinutes: 10 }),
+      refreshPolicy: async () => {},
       setPolicy: async () => {},
       start: async () => {},
       stop: async () => {},

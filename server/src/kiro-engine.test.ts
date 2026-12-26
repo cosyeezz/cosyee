@@ -379,7 +379,7 @@ describe('KiroEngine（预编译包）', () => {
     expect((await engine.check()).updateAvailable).toBe(true);
   });
 
-  it('maybeAutoInstall：没有 Kiro 账号时什么都不做', async () => {
+  it('没有本机 Kiro 账号时跳过自动安装，仍能手动安装', async () => {
     const rel = { current: { tag: 'v0.9.9' } };
     const fetchSpy = vi.fn(makeFetch(rel));
     const engine = makeEngine(rel, { fetch: fetchSpy as typeof globalThis.fetch, hasKiroAccounts: () => false });
@@ -387,6 +387,9 @@ describe('KiroEngine（预编译包）', () => {
     await engine.waitForBuild();
     expect(fetchSpy).not.toHaveBeenCalled();
     expect(engine.status().build.state).toBe('idle');
+    expect(engine.startBuild().build.state).toBe('running');
+    await engine.waitForBuild();
+    expect(engine.binaryPath()).toBeTruthy();
   });
 
   it('maybeAutoInstall：有账号但没有引擎（含旧 sha 引擎）时后台下载安装', async () => {
