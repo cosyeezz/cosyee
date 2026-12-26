@@ -12,6 +12,7 @@ import {
   discardStagingDirSync,
   hasStagingMarker,
   LOGIN_STAGING_MARKER,
+  verifyStagingMarker,
   writeStagingMarker,
 } from './loginStaging.js';
 
@@ -165,5 +166,129 @@ describe('loginStaging 登录暂存与启动清理', () => {
     expect(result.cleaned).toEqual([]);
     expect(result.skipped).toContainEqual({ name: crash.id, reason: 'db-check-failed' });
     expect(fs.existsSync(crash.dir)).toBe(true);
+  });
+
+  it('返工4 第 4 项：discardStagingDir / cleanupStagingDirs 必须核对标记归属（缺标记、链接、坏 JSON、错误 version/family/flowId 一律不删）', async () => {
+    // 1. 无标记目录 -> 流程传 requireFlowId 时 discardStagingDir / discardStagingDirSync 均不删
+    const noMarkerDir = path.join(root, 'aaaa2222');
+    fs.mkdirSync(noMarkerDir, { recursive: true });
+    const skipReasons: string[] = [];
+    expect(discardStagingDirSync({
+      dir: noMarkerDir,
+      root,
+      family: 'claude',
+      db,
+      requireFlowId: 'flow-expected',
+      onSkip: r => skipReasons.push(r),
+    })).toBe(false);
+    expect(await discardStagingDir({
+      dir: noMarkerDir,
+      root,
+      family: 'claude',
+      db,
+      requireFlowId: 'flow-expected',
+      onSkip: r => skipReasons.push(r),
+    })).toBe(false);
+    expect(fs.existsSync(noMarkerDir)).toBe(true);
+    expect(skipReasons).toEqual(['no-marker', 'no-marker']);
+
+    // 1b. 旧管理器以 mark: false 分配的目录不传 requireFlowId 时仍可丢弃
+    const legacyUnmarked = allocateStagingDir({ root, family: 'claude', db, mark: false });
+    expect(discardStagingDirSync({
+      dir: legacyUnmarked.dir,
+      root,
+      family: 'claude',
+      db,
+    })).toBe(true);
+    expect(fs.existsSync(legacyUnmarked.dir)).toBe(false);
+
+    // 2. 损坏 JSON 标记 -> 不删
+    const badJsonDir = path.join(root, 'aaaa3333');
+    fs.mkdirSync(badJsonDir, { recursive: true });
+    fs.writeFileSync(path.join(badJsonDir, LOGIN_STAGING_MARKER), '{broken', 'utf8');
+    expect(verifyStagingMarker(badJsonDir, 'claude')).toEqual({ ok: false, reason: 'marker-invalid-json' });
+    expect(await discardStagingDir({ dir: badJsonDir, root, family: 'claude', db })).toBe(false);
+    expect(fs.existsSync(badJsonDir)).toBe(true);
+
+    // 3. version 不匹配 -> 不删
+    const badVerDir = path.join(root, 'aaaa4444');
+    fs.mkdirSync(badVerDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(badVerDir, LOGIN_STAGING_MARKER),
+      JSON.stringify({ version: 2, family: 'claude', flowId: 'f1', createdAt: 1 }),
+      'utf8',
+    );
+    expect(await discardStagingDir({ dir: badVerDir, root, family: 'claude', db })).toBe(false);
+    expect(fs.existsSync(badVerDir)).toBe(true);
+
+    // 4. family 不匹配 -> 不删
+    const wrongFamily = allocateStagingDir({ root, family: 'codex', db, flowId: 'f-codex' });
+    expect(await discardStagingDir({ dir: wrongFamily.dir, root, family: 'claude', db })).toBe(false);
+    expect(fs.existsSync(wrongFamily.dir)).toBe(true);
+
+    // 5. requireFlowId 不匹配 -> 不删；匹配才删
+    const flowDir = allocateStagingDir({ root, family: 'claude', db, flowId: 'flow-real' });
+    expect(await discardStagingDir({
+      dir: flowDir.dir,
+      root,
+      family: 'claude',
+      db,
+      requireFlowId: 'flow-other',
+    })).toBe(false);
+    expect(fs.existsSync(flowDir.dir)).toBe(true);
+
+    // 6. cleanupStagingDirs 对上述损坏/异族目录同样全部跳过不删
+    const cleanupRes = cleanupStagingDirs({ roots: [root], family: 'claude', db });
+    expect(cleanupRes.cleaned).toEqual([flowDir.id]);
+    expect(fs.existsSync(noMarkerDir)).toBe(true);
+    expect(fs.existsSync(badJsonDir)).toBe(true);
+    expect(fs.existsSync(badVerDir)).toBe(true);
+    expect(fs.existsSync(wrongFamily.dir)).toBe(true);
+    expect(fs.existsSync(flowDir.dir)).toBe(false);
+  });
+
+  it('返工4 第 4 项：先删其余内容再删标记，删子文件失败时标记仍保留在目录内', async () => {
+    const dirInfo = allocateStagingDir({ root, family: 'claude', db, flowId: 'flow-order' });
+    const dataFile = path.join(dirInfo.dir, 'cred.json');
+    fs.writeFileSync(dataFile, '{"ok":true}', 'utf8');
+
+    const unlinkOrder: string[] = [];
+    const origUnlink = fs.unlinkSync.bind(fs);
+    const spy = vi.spyOn(fs, 'unlinkSync').mockImplementation((p) => {
+      const base = path.basename(String(p));
+      unlinkOrder.push(base);
+      if (base === 'cred.json') {
+        const err = new Error('locked') as NodeJS.ErrnoException;
+        err.code = 'EIO';
+        throw err;
+      }
+      return origUnlink(p);
+    });
+
+    try {
+      expect(discardStagingDirSync({ dir: dirInfo.dir, root, family: 'claude', db, requireFlowId: 'flow-order' })).toBe(false);
+    } finally {
+      spy.mockRestore();
+    }
+
+    // 删除 cred.json 失败时根本还没轮到删标记文件，标记必须仍存在
+    expect(unlinkOrder).toEqual(['cred.json']);
+    expect(hasStagingMarker(dirInfo.dir)).toBe(true);
+    expect(fs.existsSync(dataFile)).toBe(true);
+
+    // 解除故障后再删，顺序必须是先 cred.json 后 .cosyee-login-staging
+    const okOrder: string[] = [];
+    const origUnlink2 = fs.unlinkSync.bind(fs);
+    const spy2 = vi.spyOn(fs, 'unlinkSync').mockImplementation((p) => {
+      okOrder.push(path.basename(String(p)));
+      return origUnlink2(p);
+    });
+    try {
+      expect(await discardStagingDir({ dir: dirInfo.dir, root, family: 'claude', db, requireFlowId: 'flow-order' })).toBe(true);
+    } finally {
+      spy2.mockRestore();
+    }
+    expect(okOrder).toEqual(['cred.json', LOGIN_STAGING_MARKER]);
+    expect(fs.existsSync(dirInfo.dir)).toBe(false);
   });
 });

@@ -401,7 +401,7 @@ export function createAccountFacade(deps: AccountFacadeDeps): AccountFacade {
     if (shouldCheckOccupancy) {
       const check = checkRemoval(row, spec.excludeFlowId ? { excludeFlowId: spec.excludeFlowId } : undefined);
       if (!check.canRemove) {
-        return { status: 'busy', reason: `账号正在使用，无法继续：${check.reasons.join('；')}` };
+        return { status: 'busy', reason: `账号正在使用，无法替换或换位置：${check.reasons.join('；')}` };
       }
     }
 
@@ -412,7 +412,7 @@ export function createAccountFacade(deps: AccountFacadeDeps): AccountFacade {
     assertNotDisposed();
     const res = verifyAccountForTransition(spec);
     if (res.status !== 'ok') {
-      throw fault('CONFLICT', res.reason, res.status === 'busy');
+      throw fault('CONFLICT', res.reason, { retryable: res.status === 'busy' });
     }
     return { snap: res.snap, row: res.row };
   }
@@ -693,9 +693,10 @@ export function createAccountFacade(deps: AccountFacadeDeps): AccountFacade {
   ): Promise<RouteChangeResult> {
     const task = runSetRoute(accountId, targetRoute, kind, opts);
     inFlightRouteChanges.add(task);
-    void task.finally(() => {
-      inFlightRouteChanges.delete(task);
-    });
+    void task.then(
+      () => { inFlightRouteChanges.delete(task); },
+      () => { inFlightRouteChanges.delete(task); },
+    );
     return task;
   }
 
@@ -881,16 +882,16 @@ export function createAccountFacade(deps: AccountFacadeDeps): AccountFacade {
           let skipRestoreForVmInstall = false;
           if (targetRoute.place === 'vm') {
             try {
-              lease = await deps.vmLifecycle.acquire(
+              const acquired = await deps.vmLifecycle.acquire(
                 { kind: 'login', id: `relocate_inspect_${randomUUID().slice(0, 8)}` },
                 { start: true, signal: disposeAbort.signal },
               );
               if (disposed) {
-                try { lease.release(); } catch { /* 幂等 */ }
-                lease = null;
+                try { acquired.release(); } catch { /* 幂等 */ }
                 assertNotDisposed();
               }
-              activeRelocateLeases.add(lease);
+              lease = acquired;
+              activeRelocateLeases.add(acquired);
             } catch (err) {
               if (disposed) assertNotDisposed();
               if (isInstallRequiredError(err)) {

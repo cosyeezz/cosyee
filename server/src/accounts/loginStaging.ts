@@ -291,6 +291,7 @@ function verifyStagingForRemoval(opts: {
   db: Pick<AccountDatabase, 'hasReservedId' | 'hasReservedDir'>;
   activeKeys: ReadonlySet<string> | null;
   isProtected?: (id: string, dir: string) => boolean;
+  requireMarker: boolean;
   requireFlowId?: string;
   rootInfo?: { base: string; parent: fs.BigIntStats };
 }): { ok: true; target: VerifiedStagingTarget } | { ok: false; reason: string } {
@@ -301,7 +302,23 @@ function verifyStagingForRemoval(opts: {
   const entry = verifiedChildDir(rootInfo, absDir);
   if (!entry) return { ok: false, reason: 'outside-or-symlink' };
 
-  const marker = verifyStagingMarker(absDir, opts.family, opts.requireFlowId);
+  const checkMarker = (): { ok: true } | { ok: false; reason: string } => {
+    if (opts.requireMarker || opts.requireFlowId !== undefined) {
+      const m = verifyStagingMarker(absDir, opts.family, opts.requireFlowId);
+      return m.ok ? { ok: true } : m;
+    }
+    // 旧管理器用 mark: false 分配的目录不传 requireFlowId；无标记时沿用旧行为，若有标记仍校验其归属
+    try {
+      const st = fs.lstatSync(path.join(absDir, LOGIN_STAGING_MARKER), { throwIfNoEntry: false });
+      if (!st) return { ok: true };
+    } catch {
+      return { ok: false, reason: 'marker-unreadable' };
+    }
+    const m = verifyStagingMarker(absDir, opts.family);
+    return m.ok ? { ok: true } : m;
+  };
+
+  const marker = checkMarker();
   if (!marker.ok) return { ok: false, reason: marker.reason };
 
   const id = path.basename(absDir);
@@ -333,7 +350,7 @@ function verifyStagingForRemoval(opts: {
   ) {
     return { ok: false, reason: 'dir-changed' };
   }
-  const recheckedMarker = verifyStagingMarker(absDir, opts.family, opts.requireFlowId);
+  const recheckedMarker = checkMarker();
   if (!recheckedMarker.ok) {
     return { ok: false, reason: recheckedMarker.reason };
   }
@@ -369,6 +386,7 @@ export function discardStagingDirSync(opts: DiscardStagingDirOptions): boolean {
       db: opts.db,
       activeKeys: toActiveDirKeySet(opts.activeDirs),
       isProtected: opts.isProtected,
+      requireMarker: opts.requireFlowId !== undefined,
       requireFlowId: opts.requireFlowId,
     });
     if (!check.ok) {
@@ -399,6 +417,7 @@ export async function discardStagingDir(opts: DiscardStagingDirOptions): Promise
       db: opts.db,
       activeKeys: toActiveDirKeySet(opts.activeDirs),
       isProtected: opts.isProtected,
+      requireMarker: opts.requireFlowId !== undefined,
       requireFlowId: opts.requireFlowId,
     });
     if (!check.ok) {
@@ -467,6 +486,7 @@ export function cleanupStagingDirs(opts: CleanupStagingDirsOptions): CleanupStag
         family,
         db,
         activeKeys,
+        requireMarker: true,
         rootInfo,
       });
       if (!check.ok) {

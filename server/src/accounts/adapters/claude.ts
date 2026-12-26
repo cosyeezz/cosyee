@@ -92,12 +92,7 @@ export function createClaudeAdapter(deps: ClaudeAdapterDeps): AccountAdapter {
       return record.family === family && !record.api;
     },
     inspectDir: deps.inspectDir,
-    beginLogin(ctx) {
-      const normalized = ctx.params && ctx.params.baseUrl === undefined
-        ? { ...ctx, params: { ...ctx.params, baseUrl: '' } }
-        : (!ctx.params ? { ...ctx, params: { baseUrl: '' } } : ctx);
-      return deps.beginLogin(normalized);
-    },
+    beginLogin: deps.beginLogin,
     remove: deps.remove,
     setActive: deps.setActive,
     setLabel: deps.setLabel,
@@ -166,9 +161,7 @@ export function createApiAdapter(deps: ApiAdapterDeps): AccountAdapter {
     },
     inspectDir: deps.inspectDir,
     beginLogin(ctx) {
-      const normalized = ctx.params && ctx.params.baseUrl === undefined
-        ? { ...ctx, params: { ...ctx.params, baseUrl: '' } }
-        : (!ctx.params ? { ...ctx, params: { baseUrl: '' } } : ctx);
+      const normalized = ctx.baseUrl === undefined ? { ...ctx, baseUrl: '' } : ctx;
       return deps.beginLogin(normalized);
     },
     remove: deps.remove,

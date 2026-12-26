@@ -101,8 +101,8 @@ function sanitizeWaitingPayload(payload: LoginWaitingPayload): LoginWaitingPaylo
   if (next.prompt && typeof next.prompt === 'object') {
     next.prompt = {
       ...next.prompt,
-      ...(typeof next.prompt.title === 'string'
-        ? { title: sanitizeLoginMessage(next.prompt.title, '') }
+      ...(typeof next.prompt.message === 'string'
+        ? { message: sanitizeLoginMessage(next.prompt.message, '') }
         : {}),
       ...(typeof next.prompt.placeholder === 'string'
         ? { placeholder: sanitizeLoginMessage(next.prompt.placeholder, '') }
@@ -118,7 +118,7 @@ function sanitizeErrorForThrow(err: unknown, fallback: string): EngineFault {
     return new LoginInProgressFault(err.loginInProgress.flowId, msg);
   }
   if (err instanceof EngineFault) {
-    return fault(err.code, msg, err.retryable);
+    return fault(err.code, msg, { retryable: err.error.retryable });
   }
   return fault('INTERNAL', msg);
 }
@@ -611,12 +611,12 @@ export class LoginFlowManager {
     // 第一次核对：busy 时保持 duplicate 状态并抛可重试冲突；changed 时失败收尾
     const firstCheck = this.checkReplaceTargets(targets);
     if (firstCheck.status === 'busy') {
-      throw fault('CONFLICT', sanitizeLoginMessage(firstCheck.reason, '原账号正在使用，无法替换'), true);
+      throw fault('CONFLICT', sanitizeLoginMessage(firstCheck.reason, '原账号正在使用，无法替换'), { retryable: true });
     }
     if (firstCheck.status === 'changed') {
       const msg = sanitizeLoginMessage(firstCheck.reason, '待替换账号状态已变化');
       await this.failFlow(flow, msg);
-      throw fault('CONFLICT', msg, false);
+      throw fault('CONFLICT', msg, { retryable: false });
     }
 
     if (this.disposed) {
@@ -637,7 +637,7 @@ export class LoginFlowManager {
       if (err instanceof ReplaceBusyError) {
         // 写绑定后再次核对发现账号正忙：绑定已回滚、提交锁已复位，保持 duplicate 状态允许稍后重试
         this.releaseVmLease(flow);
-        throw fault('CONFLICT', sanitizeLoginMessage(err.message, '原账号正在使用，无法替换'), true);
+        throw fault('CONFLICT', sanitizeLoginMessage(err.message, '原账号正在使用，无法替换'), { retryable: true });
       }
       const safeErr = sanitizeErrorForThrow(err, '替换已有账号失败');
       if (!this.disposed && !flow.commitTimedOutOnDispose) {
@@ -1074,7 +1074,7 @@ export class LoginFlowManager {
                 throw new ReplaceBusyError(check.reason);
               }
               if (check.status === 'changed') {
-                throw fault('CONFLICT', sanitizeLoginMessage(check.reason, '待替换账号状态已变化'), false);
+                throw fault('CONFLICT', sanitizeLoginMessage(check.reason, '待替换账号状态已变化'), { retryable: false });
               }
             }
             const returnedId = this.deps.commitOutcome({
