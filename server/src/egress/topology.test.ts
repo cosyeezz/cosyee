@@ -419,6 +419,52 @@ describe('TopologyService', () => {
     expect(await s.readNetworkBinding(ref)).toEqual({ status: 'bound', route: node });
   });
 
+  it('落盘准备期间才开始的会话不会被停掉，改绑报冲突且原出口不变', async () => {
+    const gate = new RuntimeGate();
+    const { service: s } = await setup({ accounts: [account('claude', 'pending')], gate });
+    await applyChanges(s, 0, [...baselineV0, { op: 'assign', member, nodeId: 'n1' }]);
+    const stop = vi.fn(async () => {});
+    const write = TopologyStore.prototype.write;
+    const late = vi.spyOn(TopologyStore.prototype, 'write').mockImplementationOnce(function (this: TopologyStore, next, around) {
+      return write.call(this, next, async commit => {
+        await gate.enter(ref, { label: '新会话', sessionId: 's1', stop });
+        await around!(commit);
+      });
+    });
+    try {
+      await expect(s.setNetworkBinding(ref, direct, { expected: await s.readNetworkBinding(ref) })).rejects.toMatchObject({ code: 'CONFLICT' });
+    } finally { late.mockRestore(); }
+    expect(stop).not.toHaveBeenCalled();
+    expect(gate.holders(ref)).toHaveLength(1);
+    expect(await s.readNetworkBinding(ref)).toEqual({ status: 'bound', route: node });
+  });
+
+  it.each(['create', 'start'] as const)('核验卡在 %s 时取消，返回后网关和临时出口各回收一次', async step => {
+    const { service: s, gatewayFake } = await setup();
+    await applyChanges(s, 0, baselineV0);
+    let resume!: () => void;
+    const blocked = new Promise<void>(resolve => { resume = resolve; });
+    const real = gatewayFake.driver[step].bind(gatewayFake.driver) as (...a: unknown[]) => Promise<unknown>;
+    const entered = vi.fn();
+    vi.spyOn(gatewayFake.driver, step).mockImplementationOnce((async (...a: unknown[]) => {
+      entered();
+      await blocked;
+      return real(...a);
+    }) as never);
+    const abort = new AbortController();
+    const pending = s.checkRoute(node, abort.signal);
+    await vi.waitFor(() => expect(entered).toHaveBeenCalledOnce(), { interval: 5 });
+    abort.abort();
+    resume();
+    expect(await pending).toMatchObject({ ok: false, reason: '已取消核验' });
+    expect(gatewayFake.removed).toHaveLength(1);
+    expect(gatewayFake.gateways).toHaveLength(step === 'start' ? 1 : 0);
+    for (const gw of gatewayFake.gateways) {
+      expect(gw.stop).toHaveBeenCalledOnce();
+      expect(gw.verify).not.toHaveBeenCalled();
+    }
+  });
+
   it('出口核验不启动虚拟机、不自动直连，失败与取消均清理', async () => {
     const { service: s, gatewayFake, vmFake } = await setup();
     const abort = new AbortController();
