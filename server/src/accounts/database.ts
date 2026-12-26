@@ -78,10 +78,10 @@ export type AccountChange =
   | { op: 'add'; family: AccountFamily; account: StoredAccount | PiStoredAccount; api?: AccountApi; place?: AccountPlace }
   | { op: 'patch'; key: AccountKey; patch: AccountPatch }
   | { op: 'remove'; key: AccountKey; at: number }
-  /** 恢复已软移除的账号行（用于换位置复用目标处尚有效的旧登录目录）。 */
+  /** 恢复已软移除的账号行，或解除隐藏的本机默认账号行（用于换位置复用目标处尚有效的旧登录目录）。 */
   | { op: 'restore'; key: AccountKey; place?: AccountPlace; label?: string; identityHash?: string | null }
-  /** 单事务将 from 软移除并指向 to，同时迁移 active/delegates/displayGroup/maxRuns/disabled/shown。 */
-  | { op: 'replaceMoved'; from: AccountKey; to: AccountKey; at: number }
+  /** 单事务将 from 软移除（或对支持隐藏的本机默认账号设为隐藏）并指向 to，同时迁移 active/delegates/displayGroup/maxRuns/disabled/shown。 */
+  | { op: 'replaceMoved'; from: AccountKey; to: AccountKey; at: number; hideIdentity?: string }
   /** 仅供外部目录清理成功后调用。 */
   | { op: 'purge'; key: AccountKey; generation: number }
   /** identityHash 仅在解除隐藏时登记；已可见的本机换号用 patch。 */
@@ -646,11 +646,11 @@ export class AccountDatabase {
         if (!rec) {
           return { ok: false, message: `账号迁移目标不存在: ${start.family}:${currentId}` };
         }
-        if (rec.removedAt === null) {
+        if (rec.removedAt === null && rec.hiddenIdentity === undefined) {
           return { ok: true, record: rec };
         }
         if (!rec.movedTo) {
-          return { ok: false, message: `账号已移除且无迁移目标: ${start.family}:${currentId}` };
+          return { ok: false, message: `账号已移除或隐藏且无迁移目标: ${start.family}:${currentId}` };
         }
         currentId = rec.movedTo;
       }
@@ -749,10 +749,17 @@ export class AccountDatabase {
       }
       case 'restore': {
         const key = validKey(change.key);
-        check(key.id !== 'default');
-        const old = this.one('SELECT * FROM accounts WHERE family=? AND id=? AND removed IS NOT NULL', key.family, key.id);
+        const isDefault = key.id === 'default';
+        if (isDefault) {
+          check(localFamilies.includes(key.family as LocalFamily));
+        }
+        const old = isDefault
+          ? this.one('SELECT * FROM accounts WHERE family=? AND id=? AND removed IS NULL AND hidden IS NOT NULL', key.family, key.id)
+          : this.one('SELECT * FROM accounts WHERE family=? AND id=? AND removed IS NOT NULL', key.family, key.id);
         check(old);
-        const fields = ['removed=NULL', 'moved_to=NULL', 'generation=generation+1'];
+        const fields = isDefault
+          ? ['hidden=NULL', 'moved_to=NULL', 'generation=generation+1']
+          : ['removed=NULL', 'moved_to=NULL', 'generation=generation+1'];
         const values: SQLInputValue[] = [];
         if (change.place !== undefined) {
           const place = placeValue(change.place);
@@ -760,7 +767,7 @@ export class AccountDatabase {
           values.push(place);
           if (old.place !== place) affected.touchPlace(key);
         }
-        if (change.label !== undefined) {
+        if (!isDefault && change.label !== undefined) {
           fields.push('label=?');
           values.push(text(change.label, 40));
         }
@@ -776,9 +783,13 @@ export class AccountDatabase {
       case 'replaceMoved': {
         const from = validKey(change.from);
         const to = validKey(change.to);
-        check(from.family === to.family && from.id !== 'default' && from.id !== to.id);
-        const fromRow = this.one('SELECT * FROM accounts WHERE family=? AND id=? AND removed IS NULL', from.family, from.id);
-        const toRow = this.one('SELECT * FROM accounts WHERE family=? AND id=? AND removed IS NULL', to.family, to.id);
+        const fromIsDefault = from.id === 'default';
+        check(from.family === to.family && from.id !== to.id);
+        if (fromIsDefault) {
+          check(localFamilies.includes(from.family as LocalFamily));
+        }
+        const fromRow = this.one('SELECT * FROM accounts WHERE family=? AND id=? AND removed IS NULL AND hidden IS NULL', from.family, from.id);
+        const toRow = this.one('SELECT * FROM accounts WHERE family=? AND id=? AND removed IS NULL AND hidden IS NULL', to.family, to.id);
         check(fromRow && toRow);
         // 检测成环：to 沿着 moved_to 不能回到 from
         const seen = new Set<string>([from.id]);
@@ -802,11 +813,16 @@ export class AccountDatabase {
           to.id,
         );
         if (fromRow.display_group) affected.group(from.family, String(fromRow.display_group));
-        // 迁移 active
+        // 迁移 active（本机 default 在 active 表中以缺省空记录表示）
         const act = this.one('SELECT id FROM active WHERE family=?', from.family);
-        if (act?.id === from.id) {
+        const fromWasActive = act?.id === from.id || (!act && fromIsDefault);
+        if (fromWasActive) {
           check(!targetDisabled);
-          this.run('UPDATE active SET id=? WHERE family=?', to.id, from.family);
+          if (to.id === 'default') {
+            this.run('DELETE FROM active WHERE family=?', from.family);
+          } else {
+            this.run('INSERT INTO active VALUES(?,?) ON CONFLICT(family) DO UPDATE SET id=excluded.id', from.family, to.id);
+          }
           affected.active.add(from.family);
         }
         // 迁移 delegates
@@ -823,15 +839,28 @@ export class AccountDatabase {
           this.run('DELETE FROM panel WHERE key=?', fromKeyStr);
           this.run('INSERT OR IGNORE INTO panel VALUES(?)', toKeyStr);
         }
-        // 软移除 from 并记 moved_to = to.id（目录不动）
+        // 结束 from：本机默认账号设为隐藏并记 moved_to；其余账号软移除并记 moved_to（目录不动）
         if (fromRow.effective_tag) affected.tags.add(String(fromRow.effective_tag));
-        this.run(
-          'UPDATE accounts SET removed=?, moved_to=?, disabled=0, max_runs=NULL, display_group=NULL WHERE family=? AND id=?',
-          natural(change.at),
-          to.id,
-          from.family,
-          from.id,
-        );
+        if (fromIsDefault) {
+          const rawHide = change.hideIdentity ?? (fromRow.identity_hash ? String(fromRow.identity_hash) : '');
+          const hideId = text(rawHide, 256).trim();
+          check(hideId !== '');
+          this.run(
+            'UPDATE accounts SET hidden=?, moved_to=?, disabled=0, max_runs=NULL, display_group=NULL WHERE family=? AND id=?',
+            hideId,
+            to.id,
+            from.family,
+            from.id,
+          );
+        } else {
+          this.run(
+            'UPDATE accounts SET removed=?, moved_to=?, disabled=0, max_runs=NULL, display_group=NULL WHERE family=? AND id=?',
+            natural(change.at),
+            to.id,
+            from.family,
+            from.id,
+          );
+        }
         this.invalidate(from);
         affected.touch(from);
         affected.touch(to);
@@ -905,8 +934,8 @@ export class AccountDatabase {
         const key = { family: change.family, id: 'default' };
         check(change.identityHash === undefined || identity === null);
         const identityHash = change.identityHash === undefined ? null : hash(change.identityHash);
-        if (!this.run(`UPDATE accounts SET hidden=?,identity_hash=COALESCE(?,identity_hash)
-          WHERE family=? AND id='default' AND hidden IS NOT ?`, identity, identityHash, key.family, identity)) return;
+        if (!this.run(`UPDATE accounts SET hidden=?,moved_to=CASE WHEN ? IS NULL THEN NULL ELSE moved_to END,identity_hash=COALESCE(?,identity_hash)
+          WHERE family=? AND id='default' AND hidden IS NOT ?`, identity, identity, identityHash, key.family, identity)) return;
         if (identity) {
           this.clearDefaults(key, affected, true);
           this.run("UPDATE accounts SET disabled=0,max_runs=NULL WHERE family=? AND id='default'", key.family);
