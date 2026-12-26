@@ -2,7 +2,7 @@
 import fs from 'node:fs';
 import { afterEach, beforeEach, expect, it } from 'vitest';
 import { PLAN_APPROVED_NOTE } from '../../claude/notices.js';
-import { crashFixture, SID, until, type Host } from './crashFixture.js';
+import { crashFixture, SID, until, untilTurn, type Host } from './crashFixture.js';
 
 let f: ReturnType<typeof crashFixture>;
 beforeEach(() => { f = crashFixture(); });
@@ -31,6 +31,27 @@ it.each([
   runner(h).inject('通知', h.sessionStore.configOf(SID)!);
   await until(() => f.received().length === 3 && runner(h).status === 'idle');
   expect(f.received()).toEqual(sent);
+}, 30_000);
+
+it('排队只保存原文，撤回不消耗提示，实际开轮才展开并清掉提示', async () => {
+  const h = f.boot();
+  let version = 1;
+  expandWith(h, text => `${text}+${version}`);
+  const first = h.send('开轮 HOLD', undefined, true);
+  await untilTurn(h, 'running', first, '未开轮');
+  runner(h).addPendingNote(PLAN_APPROVED_NOTE);
+  const id = h.send('不发');
+  await until(() => h.store.pending(SID).some(q => q.messageId === id));
+  expect(h.store.pending(SID).find(q => q.messageId === id)?.content).toEqual([{ type: 'text', text: '不发' }]);
+  expect(h.promptStore.read(SID).notes).toContain(PLAN_APPROVED_NOTE);
+  await runner(h).cancelQueued(id);
+  const next = h.send('保留');
+  await until(() => h.store.pending(SID).some(q => q.messageId === next));
+  version = 2;
+  f.release();
+  await untilTurn(h, 'idle', next, '未续发');
+  expect(f.received()).toEqual(['开轮 HOLD+1', `${PLAN_APPROVED_NOTE}\n保留+2`]);
+  expect(h.promptStore.read(SID).notes).toEqual([]);
 }, 30_000);
 
 it('重启后磁盘上残留的提示随第一条消息带一次，带上就从磁盘删掉', async () => {

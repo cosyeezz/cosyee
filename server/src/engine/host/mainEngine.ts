@@ -320,7 +320,6 @@ export function createV2MainEngine(options: V2MainOptions): V2MainEngine {
       : error.retryable && error.code !== 'TRANSPORT_LOST' ? 'transient' : 'fatal',
       reason: `[${error.code}] ${error.message}`, resetsAt: error.retryAt && Math.ceil(error.retryAt / 1000) });
   }
-  const heldText = (item: EngineQueueItem) => queueItem(item).text;
   /** 模型现在受到的限制。启动时就停用的工具要重建会话才能用，重建前仍算停用 */
   function limits(): Announced | undefined {
     const now = startInputs && options.inputs?.();
@@ -367,22 +366,12 @@ export function createV2MainEngine(options: V2MainOptions): V2MainEngine {
     return any;
   }
   async function deliver(s: EngineSession, record: CompactionRecord): Promise<boolean> {
-    const target = local(s);
-    const queue = target.current.queue;
-    const text = contextText(record);
-    if (!text) compaction.delivered(record.id);
-    else if (!parked && !queue.some(item => item.meta?.compactInject === record.id)) {
-      const first = queue.find(item => item.heldReason === 'compact' && !heldText(item).startsWith('/'));
-      if (first) {
-        const { messageId, content, mode, source, meta } = first;
-        target.compactHeld.hold(carry({ messageId, content, mode, source, meta }, record, text, heldText(first)));
-      }
-    }
+    if (!contextText(record)) compaction.delivered(record.id);
     if (await release(s)) return true;
     if (!record.resume || parked) return false;
     const next: EngineMessage = { messageId: randomUUID(), mode: 'queue', meta: { origin: 'continue' },
       content: [{ type: 'text', text: AUTO_CONTINUE_TEXT }] };
-    await s.send(text ? carry(next, record, text, AUTO_CONTINUE_TEXT) : next);
+    await s.send(next);
     return true;
   }
   function endTurn(info: TurnEndInfo) {
@@ -679,6 +668,7 @@ export function createV2MainEngine(options: V2MainOptions): V2MainEngine {
         }
         session = s;
         if (closing) return s;
+        if (s instanceof Session) s.renderInput = renderInput;
         // Both adapters persist committed frames in Runtime. The existing HTTP reader uses TranscriptStore.
         if (engine === 'codex' || engine === 'pi' || engine === 'agy' || isAcpEngine(engine)) {
           projection = new CodexProjection(s, cwd, s instanceof Session ? {
@@ -730,7 +720,8 @@ export function createV2MainEngine(options: V2MainOptions): V2MainEngine {
     cancelQuery?.();
     void chain.then(async () => {
       // 已要求停下，或卡片还没人答复：等不到回合自然结束
-      await session?.close({ drain: draining && !forced && !state.requests.length });
+      try { await session?.close({ drain: draining && !forced && !state.requests.length }); }
+      finally { if (session instanceof Session && session.renderInput === renderInput) session.renderInput = undefined; }
       // 等待读者处理完 close 之前已发布的终帧，再解除订阅。
       if (session && reader && consumed >= 0) {
         const { lastSeq } = await session.info();
@@ -863,6 +854,33 @@ export function createV2MainEngine(options: V2MainOptions): V2MainEngine {
     try { return init.expandText?.(text) ?? text; }
     catch (error) { report('展开消息', error); return text; }
   }
+  function renderInput(item: EngineQueueItem) {
+    const part = item.content[0];
+    if (part?.type !== 'text' || item.content.length !== 1 || item.meta?.displayText !== undefined
+        || item.meta?.compactInject || item.meta?.legacyReply || item.messageId === headId) return;
+    const { text } = part;
+    const system = item.source === 'system';
+    const prefix = system ? [] : notes;
+    const now = system || text.startsWith('/') ? undefined : limits();
+    const told = now && init.announced?.get();
+    const changed = now && told ? changeNotice(told, now, { wireTools: null }) : null;
+    const expanded = system ? text : [...(changed ? [changed] : []), ...prefix, expand(text)].join('\n');
+    const content: EngineMessage['content'] = [{ type: 'text', text: expanded }];
+    if (engine === 'codex' && !system) {
+      for (const [, path] of text.matchAll(/@"([^"\r\n]+\.(?:png|jpe?g|gif|webp))"/gi)) content.push({ type: 'image', path });
+    }
+    let body = { ...item, content, meta: { ...item.meta, ...(expanded !== text || content.length > 1 ? { displayText: text } : {}) } };
+    const record = compaction.injecting;
+    const extra = record && !text.startsWith('/') && !carried(record) && contextText(record);
+    if (extra && record) body = { ...body, ...carry(body, record, extra, text) };
+    return { body, committed() {
+      streak.reset();
+      if (now) init.announced?.set(now);
+      if (!prefix.length) return;
+      notes = notes.filter(n => !prefix.includes(n));
+      for (const n of prefix) promptStore?.removeNote(sessionId, n);
+    } };
+  }
   function submit(...[text, next, id = randomUUID(), mode = 'next', origin, source, auto]: Parameters<MainEngine['send']>): Promise<void> {
     config = { ...next };
     const seq = ++desiredSeq;
@@ -877,30 +895,12 @@ export function createV2MainEngine(options: V2MainOptions): V2MainEngine {
         compaction.start('manual', compact[1]);
         return;
       }
-      const prefix = notes;
-      // 停用或恢复工具后随下一条消息告诉模型，送达了才算说过
-      const now = source === 'system' || text.startsWith('/') ? undefined : limits();
-      const told = now && init.announced?.get();
-      const changed = now && told ? changeNotice(told, now, { wireTools: null }) : null;
-      const expanded = source === 'system' ? text : [...(changed ? [changed] : []), ...prefix, expand(text)].join('\n');
-      const content: EngineMessage['content'] = [{ type: 'text', text: expanded }];
-      if (engine === 'codex' && source !== 'system') {
-        for (const [, path] of text.matchAll(/@"([^"\r\n]+\.(?:png|jpe?g|gif|webp))"/gi)) content.push({ type: 'image', path });
-      }
-      let input: EngineMessage = { messageId: id, mode: mode === 'next' && !acp ? 'steer' : 'queue', source,
-        content, meta: { origin, ...(auto && { auto: true }), ...(expanded !== text || content.length > 1 ? { displayText: text } : {}) } };
-      const sent = () => {
-        streak.reset();
-        if (now) init.announced?.set(now);
-        if (source === 'system' || !prefix.length) return;
-        notes = notes.filter(n => !prefix.includes(n));
-        for (const n of prefix) promptStore?.removeNote(sessionId, n);
-      };
+      const input: EngineMessage = { messageId: id, mode: mode === 'next' && !acp ? 'steer' : 'queue', source,
+        content: [{ type: 'text', text }], meta: { origin, ...(auto && { auto: true }) } };
       if (compaction.active) {
         const target = local(s);
         // 重投的系统通知可能早已送达，再暂存会执行两次
         if (source !== 'system' || !target.accepted(id)) target.compactHeld.hold(input);
-        sent();
         return;
       }
       if (!suspended()) await apply(s, next, seq);
@@ -911,13 +911,9 @@ export function createV2MainEngine(options: V2MainOptions): V2MainEngine {
         s.compactHeld.release('restart');
         return;
       }
-      const record = compaction.injecting;
-      const extra = record && !text.startsWith('/') && !carried(record) && contextText(record);
-      if (extra) input = carry(input, record, extra, text);
       // 有消息暂扣到交接之后时，整理指令不能排在它们后面。
       const result = id === headId ? await local(s).send(input, () => !suspended()) : await s.send(input);
       if (!result) throw fault('CONFLICT', '会话正忙，未发送');
-      if (result.state !== 'duplicate') sent();
       // 前一条还没结清时只排队不开轮，不会再有状态事件。
       if (!closing && status === 'starting' && result.state === 'queued' && s instanceof Session && !s.busy) change('idle');
     }).catch(error => {

@@ -106,7 +106,7 @@ export class Session implements EngineSession {
   private readonly knownTurns = new Set<string>();
   private steerOwner?: { live: DriverSession; turnId: string; token: string };
   private readonly steering = new Map<string, {
-    turnId: string; item: EngineQueueItem; claim?: DeliveryClaim; consumed: boolean;
+    turnId: string; item: EngineQueueItem; claim?: DeliveryClaim; consumed: boolean; steerOnly: boolean;
   }>();
   // 落库失败的已消费插话，待后续回合收尾、启动或关闭时补存。
   private readonly unsavedSteers = new Map<string, { turnId: string; item: EngineQueueItem; claim: DeliveryClaim }>();
@@ -807,10 +807,21 @@ export class Session implements EngineSession {
     this.stream.publish('queue', { items });
   }
 
+  // 原条目是回执和撤回的身份。正文只在调用驱动时生成，不能回写原条目。
+  renderInput?: (item: EngineQueueItem) => { body: EngineQueueItem; committed: () => void } | undefined;
+  private readonly rendered = new WeakMap<EngineQueueItem, { body: EngineQueueItem; committed: () => void }>();
+
   private saveDelivery(record: RecordData, turnId: string, item: EngineQueueItem, mode: 'start' | 'later' | 'next',
       claim?: DeliveryClaim) {
     if (!claim?.ids.includes(item.messageId)) this.store.acknowledge(this.sessionId, item.messageId);
-    this.store.user(record, turnId, item, mode);
+    const body = this.rendered.get(item)?.body ?? item;
+    this.store.user(record, turnId, body, mode);
+    // 开轮后、宿主收到事件前崩溃也不能再次带回同一份内容。
+    const inject = body.meta?.compactInject;
+    if (typeof inject === 'string') {
+      const current = this.compactionRecord as { id?: string; stage?: string } | undefined;
+      if (current?.stage === 'inject' && current.id === inject) this.saveCompaction(null);
+    }
   }
 
   private delivered(item: EngineQueueItem, mode: 'start' | 'later' | 'next', recovery?: QueueRecovery) {
@@ -819,7 +830,14 @@ export class Session implements EngineSession {
       const carry = recovery && this.activeQueue[0] === item && this.currentRecovery(recovery) ? recovery : undefined;
       this.queue(queue.filter((q) => q.messageId !== item.messageId), this.hasBlocked, carry);
     }
-    this.stream.publish('message', userFrame(item, mode));
+    const rendered = this.rendered.get(item);
+    if (rendered) {
+      this.rendered.delete(item);
+      try { rendered.committed(); } catch (error) {
+        this.stream.publish('notice', { level: 'warn', message: asFault(error).message });
+      }
+    }
+    this.stream.publish('message', userFrame(rendered?.body ?? item, mode));
   }
 
   private saveSteer(turnId: string, item: EngineQueueItem, claim: DeliveryClaim, retry = false) {
@@ -1020,6 +1038,11 @@ export class Session implements EngineSession {
       activeAttempts.delete(pending.claim.attempt);
       return this.projectUnknown(pending.claim.attempt, item);
     });
+    if (queue) for (const pending of this.steering.values()) {
+      if (!pending.steerOnly || !pending.claim) continue;
+      activeAttempts.delete(pending.claim.attempt);
+      queue.push(this.projectUnknown(pending.claim.attempt, pending.item));
+    }
     this.steering.clear();
     if (queue) this.queue(queue, true);
   }
@@ -1355,7 +1378,7 @@ export class Session implements EngineSession {
       }
       case 'steer.consumed': {
         const pending = this.steering.get(event.data.messageId);
-        if (pending && this.current.turn?.turnId === pending.turnId && this.current.queue.includes(pending.item)) {
+        if (pending && this.current.turn?.turnId === pending.turnId && (pending.steerOnly || this.current.queue.includes(pending.item))) {
           const { item, turnId, claim } = pending;
           pending.consumed = true;
           this.steering.delete(item.messageId);
@@ -1752,6 +1775,11 @@ export class Session implements EngineSession {
   warm() { return this.serial(async () => { await this.start(); this.queueHeld = false; await this.pump(false); }); }
 
   private message(item: EngineQueueItem): DriverMessage {
+    const rendered = this.renderInput?.(item);
+    if (rendered) {
+      this.rendered.set(item, rendered);
+      item = rendered.body;
+    } else this.rendered.delete(item);
     const paths = this.paths;
     return { messageId: item.messageId, source: item.source ?? 'user',
       content: item.content.map((p) => paths && p.type !== 'text' && p.path
@@ -1888,8 +1916,6 @@ export class Session implements EngineSession {
     const origin = recovery?.origin;
     const delivery: Delivery = { turnId, item, queued, accepted: false, batch, replyTo, recovery: recovery?.continuation,
       interrupted: origin?.kind === 'interrupted' ? origin.turnId : undefined };
-    const messages = [this.message(item)];
-    if (batch) for (const q of batch) messages.push(this.message(q));
     if (reserved) {
       delivery.claim = reserved;
       activeAttempts.add(reserved.attempt);
@@ -1932,6 +1958,8 @@ export class Session implements EngineSession {
       this.prompting = control;
       let received = false;
       try {
+        const messages = [this.message(item)];
+        if (batch) for (const q of batch) messages.push(this.message(q));
         await live.prompt({ turnId, messages });
         received = true;
       } finally {
@@ -2065,7 +2093,11 @@ export class Session implements EngineSession {
 
   /** 只在当前回合内有意义的插话，没发出就拒收，不留到下一轮 */
   sendSteer(input: EngineMessage) {
-    return this.serial(() => this.submit({ ...input, mode: 'steer' }, undefined, undefined, true));
+    const turn = this.current.turn;
+    return this.serial(async () => {
+      if (!turn || turn !== this.current.turn || !this.steerable) throw fault('CONFLICT', '回合已结束');
+      return this.submit({ ...input, mode: 'steer' }, undefined, undefined, turn);
+    });
   }
 
   private recoveryGuard(allowed: () => boolean, interrupted?: string) {
@@ -2162,7 +2194,8 @@ export class Session implements EngineSession {
       || (this.persistent ? this.store.seen(this.sessionId, id) : this.temporaryIds.has(id));
   }
 
-  private async submit(input: EngineMessage, replyTo?: string, token?: string, steerOnly = false): Promise<SendResult> {
+  private async submit(input: EngineMessage, replyTo?: string, token?: string, onlyTurn?: EngineEventMap['turn.start']): Promise<SendResult> {
+    const steerOnly = !!onlyTurn;
     const id = input.messageId;
     if (!id || !input.content?.length || (input.mode && !['queue', 'steer', 'now'].includes(input.mode))) {
       throw fault('INVALID_ARGUMENT', '消息参数无效');
@@ -2182,6 +2215,9 @@ export class Session implements EngineSession {
     // 仅在等待期间新增过暂扣时复查历史，普通提交仍只查一次 seen。
     if (this.compactHeld.hasProvisional(id) || (revision !== this.heldRevision
         && (this.persistent ? this.store.seen(this.sessionId, id) : this.temporaryIds.has(id)))) return { state: 'duplicate' };
+    if (steerOnly && (!live || !this.steerable || this.current.turn !== onlyTurn || this.unknown.size)) {
+      throw fault('CONFLICT', '回合已结束');
+    }
     const item = structuredClone({ ...input, mode: input.mode ?? 'queue', at: Date.now() });
     // 放行和本次入队一起提交，写入失败时旧消息仍保持暂扣。
     if (this.hasRestartHeld && (item.source === undefined || item.source === 'user')
@@ -2203,8 +2239,10 @@ export class Session implements EngineSession {
       }
     }
     const steerTurn = item.mode === 'steer' ? this.current.turn : undefined;
-    if (this.persistent) this.enqueueBound(item);
-    this.queue([...this.current.queue, item], false, this.idleRecovery);
+    if (!steerOnly) {
+      if (this.persistent) this.enqueueBound(item);
+      this.queue([...this.current.queue, item], false, this.idleRecovery);
+    }
     // 暂扣后的消息不能借立即发送或插话越过。
     if (behindHeld) {
       this.schedule();
@@ -2219,15 +2257,16 @@ export class Session implements EngineSession {
       let claim: DeliveryClaim | undefined;
       if (this.persistent) {
         if (this.live !== live || this.current.turn !== steerTurn) throw fault('TRANSPORT_LOST', '引擎回合已变更');
-        if (this.unknown.size || !this.current.queue.includes(item)) throw fault('CONFLICT', '消息暂扣中');
+        if (this.unknown.size || (!steerOnly && !this.current.queue.includes(item))) throw fault('CONFLICT', '消息暂扣中');
         if (this.steerOwner?.live !== live || this.steerOwner.turnId !== turnId) {
           this.steerOwner = { live, turnId, token: randomUUID() };
         }
         const binding = JSON.stringify([accountKey(this.record.account), this.record.cwd]);
+        const owner = this.steerOwner.token;
         let reserved: DeliveryClaim | false;
         try {
           reserved = this.registry.mailbox.reservePrepared(this.sessionId, randomUUID(), item, 'steer', {
-            steerOwner: this.steerOwner.token, steerTurnId: turnId, binding,
+            steerOwner: owner, steerTurnId: turnId, binding, steerOnly,
           });
         } catch (cause) {
           throw reservationError(cause, id);
@@ -2236,7 +2275,7 @@ export class Session implements EngineSession {
         claim = reserved;
         activeAttempts.add(claim.attempt);
       }
-      const pending = { turnId, item, claim, consumed: false };
+      const pending = { turnId, item, claim, consumed: false, steerOnly };
       this.steering.set(id, pending);
       try { this.checkDelivery(); await live.steer(message); }
       catch (e) {
