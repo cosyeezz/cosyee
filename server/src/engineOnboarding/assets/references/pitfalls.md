@@ -43,7 +43,7 @@
 
 - `agy` 不同账号可用模型不同，硬编码会报 `Unknown model ID`。按可执行文件与账号经新引擎探测，`GET /api/engines?account=<id>&refresh=1` 强刷。Manager 按引擎和账号保留最近非空表，静态兜底仅展示，表未知仅验形状。set_mode、set_model、set_config_option 失败不能杀进程，按确认结果回写，启动模型不可用取 currentModelId。
 - pi 用完整 provider/model，查询失败时 engineList 可写空表。无额度接口（`quota:null`），仍须识别 429 并停止。
-- cc 轮间注入纪要。pi 与 `agy` 只在压缩成功后将 renderDecisions 结果排入待注入队列一次。分别测压缩失败、续接、换号，不得重复添加。
+- 压缩成功后，宿主通过 `compactContext(after)` 取回纪要：`renderNotes` 给非空的 `notes.md` 原文加上【纪要】标题，空纪要不注入。cc 的 `SessionStart(compact)` 与宿主压缩流程不能重复注入。分别测压缩失败、续接、换号，不得重复添加。
 
 ## codex 主会话
 
