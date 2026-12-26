@@ -5,6 +5,8 @@ import type { AccountPlace } from '../route.js';
 import {
   familyOfKind,
   resolveSupportedPlaces,
+  type AccountActionName,
+  type AccountActionPayloadMap,
   type AccountAdapter,
   type AccountCapabilities,
   type AdapterInspection,
@@ -15,20 +17,30 @@ import {
 
 export interface ClaudeAdapterDeps {
   rootDir?: (place: AccountPlace) => string;
-  inspectDir?: (dir: string, place: AccountPlace, accountId?: string) => Promise<AdapterInspection>;
-  beginLogin?: (ctx: AdapterLoginContext) => Promise<AdapterLoginHandle>;
-  test?: (accountId: string, opts?: { signal?: AbortSignal }) => Promise<AccountTestResult>;
-  fetchRawQuota?: (accountId: string, opts: { refresh?: boolean; signal?: AbortSignal }) => Promise<RawQuotaResult>;
-  models?: (accountId: string, opts?: { fresh?: boolean }) => Promise<CliModel[]>;
-  resetProbe?: (accountId: string) => Promise<unknown> | unknown;
-  updateModelMap?: (accountId: string, payload: unknown) => Promise<unknown> | unknown;
+  inspectDir: (dir: string, place: AccountPlace, accountId?: string) => Promise<AdapterInspection>;
+  beginLogin: (ctx: AdapterLoginContext) => Promise<AdapterLoginHandle>;
+  remove: (accountId: string) => Promise<void> | void;
+  setActive: (accountId: string | null) => Promise<void> | void;
+  setLabel: (accountId: string, label: string) => Promise<void> | void;
+  test: (accountId: string, opts?: { signal?: AbortSignal }) => Promise<AccountTestResult>;
+  fetchRawQuota: (accountId: string, opts: { refresh?: boolean; signal?: AbortSignal }) => Promise<RawQuotaResult>;
+  models: (accountId: string, opts?: { fresh?: boolean }) => Promise<CliModel[]>;
+  resetProbe: (accountId: string) => Promise<unknown> | unknown;
 }
 
-function unconfiguredLogin(label: string): Promise<AdapterLoginHandle> {
-  return Promise.reject(new Error(`${label} 登录驱动尚未装配`));
+export interface ApiAdapterDeps {
+  rootDir?: (place: AccountPlace) => string;
+  inspectDir: (dir: string, place: AccountPlace, accountId?: string) => Promise<AdapterInspection>;
+  beginLogin: (ctx: AdapterLoginContext) => Promise<AdapterLoginHandle>;
+  remove: (accountId: string) => Promise<void> | void;
+  setActive: (accountId: string | null) => Promise<void> | void;
+  setLabel: (accountId: string, label: string) => Promise<void> | void;
+  test: (accountId: string, opts?: { signal?: AbortSignal }) => Promise<AccountTestResult>;
+  models: (accountId: string, opts?: { fresh?: boolean }) => Promise<CliModel[]>;
+  updateModelMap: (accountId: string, payload: AccountActionPayloadMap['model-map']) => Promise<unknown> | unknown;
 }
 
-export function createClaudeAdapter(deps: ClaudeAdapterDeps = {}): AccountAdapter {
+export function createClaudeAdapter(deps: ClaudeAdapterDeps): AccountAdapter {
   const kind = 'claude' as const;
   const family: AccountFamily = familyOfKind(kind);
 
@@ -42,8 +54,16 @@ export function createClaudeAdapter(deps: ClaudeAdapterDeps = {}): AccountAdapte
         family,
         places,
         ...(vmUnavailableReason ? { vmUnavailableReason } : {}),
+        canMoveLocalDefault: true,
         loginMethods: [
-          { id: 'oauth', label: '浏览器登录', places },
+          {
+            id: 'oauth',
+            label: '浏览器登录',
+            places,
+            fields: [
+              { name: 'label', label: '备注名', type: 'text', required: false },
+            ],
+          },
         ],
         needsAuthCode: false,
         supportsQuota: true,
@@ -62,20 +82,16 @@ export function createClaudeAdapter(deps: ClaudeAdapterDeps = {}): AccountAdapte
     ownsRecord(record) {
       return record.family === family && !record.api;
     },
-    async inspectDir(dir, place, accountId) {
-      if (deps.inspectDir) return deps.inspectDir(dir, place, accountId);
-      return { loggedIn: false, identityHash: null };
-    },
-    beginLogin(ctx) {
-      if (deps.beginLogin) return deps.beginLogin(ctx);
-      return unconfiguredLogin('Claude');
-    },
-    ...(deps.test ? { test: deps.test } : {}),
-    ...(deps.fetchRawQuota ? { fetchRawQuota: deps.fetchRawQuota } : {}),
-    ...(deps.models ? { models: deps.models } : {}),
-    async runAction(accountId, action) {
+    inspectDir: deps.inspectDir,
+    beginLogin: deps.beginLogin,
+    remove: deps.remove,
+    setActive: deps.setActive,
+    setLabel: deps.setLabel,
+    test: deps.test,
+    fetchRawQuota: deps.fetchRawQuota,
+    models: deps.models,
+    async runAction<A extends AccountActionName>(accountId: string, action: A, _payload: AccountActionPayloadMap[A]) {
       if (action === 'reset-probe') {
-        if (!deps.resetProbe) throw new Error('重置探测缓存尚未装配');
         return deps.resetProbe(accountId);
       }
       throw new Error(`Claude 账号不支持动作: ${action}`);
@@ -83,7 +99,7 @@ export function createClaudeAdapter(deps: ClaudeAdapterDeps = {}): AccountAdapte
   };
 }
 
-export function createApiAdapter(deps: ClaudeAdapterDeps = {}): AccountAdapter {
+export function createApiAdapter(deps: ApiAdapterDeps): AccountAdapter {
   const kind = 'api' as const;
   const family: AccountFamily = familyOfKind(kind);
 
@@ -97,8 +113,22 @@ export function createApiAdapter(deps: ClaudeAdapterDeps = {}): AccountAdapter {
         family,
         places,
         ...(vmUnavailableReason ? { vmUnavailableReason } : {}),
+        canMoveLocalDefault: false,
         loginMethods: [
-          { id: 'api-key', label: '接口密钥', places, needsApiKey: true },
+          {
+            id: 'apiKey',
+            label: '接口密钥',
+            places,
+            needsApiKey: true,
+            fields: [
+              { name: 'apiKey', label: 'API Key', type: 'secret', required: true },
+              { name: 'baseUrl', label: '接口地址', type: 'url', required: false },
+              { name: 'authType', label: '认证头类型', type: 'select', required: false, options: ['x-api-key', 'bearer'] },
+              { name: 'label', label: '备注名', type: 'text', required: false },
+              { name: 'tag', label: '分组标签', type: 'text', required: false },
+              { name: 'models', label: '模型映射', type: 'json', required: false },
+            ],
+          },
         ],
         needsAuthCode: false,
         supportsQuota: false,
@@ -117,20 +147,16 @@ export function createApiAdapter(deps: ClaudeAdapterDeps = {}): AccountAdapter {
     ownsRecord(record) {
       return record.family === family && record.api?.kind === 'api';
     },
-    async inspectDir(dir, place, accountId) {
-      if (deps.inspectDir) return deps.inspectDir(dir, place, accountId);
-      return { loggedIn: false, identityHash: null };
-    },
-    beginLogin(ctx) {
-      if (deps.beginLogin) return deps.beginLogin(ctx);
-      return unconfiguredLogin('API');
-    },
-    ...(deps.test ? { test: deps.test } : {}),
-    ...(deps.models ? { models: deps.models } : {}),
-    async runAction(accountId, action, payload) {
+    inspectDir: deps.inspectDir,
+    beginLogin: deps.beginLogin,
+    remove: deps.remove,
+    setActive: deps.setActive,
+    setLabel: deps.setLabel,
+    test: deps.test,
+    models: deps.models,
+    async runAction<A extends AccountActionName>(accountId: string, action: A, payload: AccountActionPayloadMap[A]) {
       if (action === 'model-map') {
-        if (!deps.updateModelMap) throw new Error('模型映射配置尚未装配');
-        return deps.updateModelMap(accountId, payload);
+        return deps.updateModelMap(accountId, payload as AccountActionPayloadMap['model-map']);
       }
       throw new Error(`API 账号不支持动作: ${action}`);
     },

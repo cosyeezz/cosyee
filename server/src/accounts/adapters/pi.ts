@@ -5,25 +5,28 @@ import type { AccountPlace } from '../route.js';
 import {
   familyOfKind,
   resolveSupportedPlaces,
+  type AccountActionName,
+  type AccountActionPayloadMap,
   type AccountAdapter,
   type AccountCapabilities,
   type AdapterInspection,
   type AdapterLoginContext,
   type AdapterLoginHandle,
-  type RawQuotaResult,
 } from '../types.js';
 
 export interface PiAdapterDeps {
   rootDir?: (place: AccountPlace) => string;
-  inspectDir?: (dir: string, place: AccountPlace, accountId?: string) => Promise<AdapterInspection>;
-  beginLogin?: (ctx: AdapterLoginContext) => Promise<AdapterLoginHandle>;
-  test?: (accountId: string, opts?: { signal?: AbortSignal }) => Promise<AccountTestResult>;
-  fetchRawQuota?: (accountId: string, opts: { refresh?: boolean; signal?: AbortSignal }) => Promise<RawQuotaResult>;
-  models?: (accountId: string, opts?: { fresh?: boolean }) => Promise<CliModel[]>;
-  manageModels?: (accountId: string, payload: unknown) => Promise<unknown> | unknown;
+  inspectDir: (dir: string, place: AccountPlace, accountId?: string) => Promise<AdapterInspection>;
+  beginLogin: (ctx: AdapterLoginContext) => Promise<AdapterLoginHandle>;
+  remove: (accountId: string) => Promise<void> | void;
+  setActive: (accountId: string | null) => Promise<void> | void;
+  setLabel: (accountId: string, label: string) => Promise<void> | void;
+  test: (accountId: string, opts?: { signal?: AbortSignal }) => Promise<AccountTestResult>;
+  models: (accountId: string, opts?: { fresh?: boolean }) => Promise<CliModel[]>;
+  manageModels: (accountId: string, payload: AccountActionPayloadMap['manage-models']) => Promise<unknown> | unknown;
 }
 
-export function createPiAdapter(deps: PiAdapterDeps = {}): AccountAdapter {
+export function createPiAdapter(deps: PiAdapterDeps): AccountAdapter {
   const kind = 'pi' as const;
   const family: AccountFamily = familyOfKind(kind);
 
@@ -37,9 +40,40 @@ export function createPiAdapter(deps: PiAdapterDeps = {}): AccountAdapter {
         family,
         places,
         ...(vmUnavailableReason ? { vmUnavailableReason } : {}),
+        canMoveLocalDefault: false,
         loginMethods: [
-          { id: 'oauth', label: '浏览器登录', places },
-          { id: 'api-key', label: '接口密钥', places, needsApiKey: true },
+          {
+            id: 'oauth',
+            label: 'OAuth 登录',
+            places,
+            fields: [
+              { name: 'provider', label: '服务商', type: 'text', required: true },
+              { name: 'label', label: '备注名', type: 'text', required: false },
+            ],
+          },
+          {
+            id: 'apiKey',
+            label: '接口密钥',
+            places,
+            needsApiKey: true,
+            fields: [
+              { name: 'provider', label: '服务商', type: 'text', required: true },
+              { name: 'apiKey', label: 'API Key', type: 'secret', required: true },
+              { name: 'label', label: '备注名', type: 'text', required: false },
+            ],
+          },
+          {
+            id: 'custom',
+            label: '自定义兼容接口',
+            places,
+            needsApiKey: true,
+            fields: [
+              { name: 'baseUrl', label: '接口地址', type: 'url', required: true },
+              { name: 'apiKey', label: 'API Key', type: 'secret', required: true },
+              { name: 'models', label: '模型列表', type: 'json', required: false },
+              { name: 'label', label: '备注名', type: 'text', required: false },
+            ],
+          },
         ],
         needsAuthCode: false,
         supportsQuota: false,
@@ -58,21 +92,16 @@ export function createPiAdapter(deps: PiAdapterDeps = {}): AccountAdapter {
     ownsRecord(record) {
       return record.family === family;
     },
-    async inspectDir(dir, place, accountId) {
-      if (deps.inspectDir) return deps.inspectDir(dir, place, accountId);
-      return { loggedIn: false, identityHash: null };
-    },
-    beginLogin(ctx) {
-      if (deps.beginLogin) return deps.beginLogin(ctx);
-      return Promise.reject(new Error('Pi 登录驱动尚未装配'));
-    },
-    ...(deps.test ? { test: deps.test } : {}),
-    ...(deps.fetchRawQuota ? { fetchRawQuota: deps.fetchRawQuota } : {}),
-    ...(deps.models ? { models: deps.models } : {}),
-    async runAction(accountId, action, payload) {
+    inspectDir: deps.inspectDir,
+    beginLogin: deps.beginLogin,
+    remove: deps.remove,
+    setActive: deps.setActive,
+    setLabel: deps.setLabel,
+    test: deps.test,
+    models: deps.models,
+    async runAction<A extends AccountActionName>(accountId: string, action: A, payload: AccountActionPayloadMap[A]) {
       if (action === 'manage-models') {
-        if (!deps.manageModels) throw new Error('Pi 模型管理尚未装配');
-        return deps.manageModels(accountId, payload);
+        return deps.manageModels(accountId, payload as AccountActionPayloadMap['manage-models']);
       }
       throw new Error(`Pi 账号不支持动作: ${action}`);
     },

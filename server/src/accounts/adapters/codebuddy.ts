@@ -5,6 +5,8 @@ import type { AccountPlace } from '../route.js';
 import {
   familyOfKind,
   resolveSupportedPlaces,
+  type AccountActionName,
+  type AccountActionPayloadMap,
   type AccountAdapter,
   type AccountCapabilities,
   type AdapterInspection,
@@ -15,15 +17,18 @@ import {
 
 export interface CodebuddyAdapterDeps {
   rootDir?: (place: AccountPlace) => string;
-  inspectDir?: (dir: string, place: AccountPlace, accountId?: string) => Promise<AdapterInspection>;
-  beginLogin?: (ctx: AdapterLoginContext) => Promise<AdapterLoginHandle>;
-  test?: (accountId: string, opts?: { signal?: AbortSignal }) => Promise<AccountTestResult>;
-  fetchRawQuota?: (accountId: string, opts: { refresh?: boolean; signal?: AbortSignal }) => Promise<RawQuotaResult>;
-  models?: (accountId: string, opts?: { fresh?: boolean }) => Promise<CliModel[]>;
-  createMain?: (accountId: string, payload: unknown) => Promise<unknown> | unknown;
+  inspectDir: (dir: string, place: AccountPlace, accountId?: string) => Promise<AdapterInspection>;
+  beginLogin: (ctx: AdapterLoginContext) => Promise<AdapterLoginHandle>;
+  remove: (accountId: string) => Promise<void> | void;
+  setActive: (accountId: string | null) => Promise<void> | void;
+  setLabel: (accountId: string, label: string) => Promise<void> | void;
+  test: (accountId: string, opts?: { signal?: AbortSignal }) => Promise<AccountTestResult>;
+  fetchRawQuota: (accountId: string, opts: { refresh?: boolean; signal?: AbortSignal }) => Promise<RawQuotaResult>;
+  models: (accountId: string, opts?: { fresh?: boolean }) => Promise<CliModel[]>;
+  createMain: (accountId: string, payload: AccountActionPayloadMap['create-main']) => Promise<unknown> | unknown;
 }
 
-export function createCodebuddyAdapter(deps: CodebuddyAdapterDeps = {}): AccountAdapter {
+export function createCodebuddyAdapter(deps: CodebuddyAdapterDeps): AccountAdapter {
   const kind = 'codebuddy' as const;
   const family: AccountFamily = familyOfKind(kind);
 
@@ -37,8 +42,24 @@ export function createCodebuddyAdapter(deps: CodebuddyAdapterDeps = {}): Account
         family,
         places,
         ...(vmUnavailableReason ? { vmUnavailableReason } : {}),
+        canMoveLocalDefault: false,
         loginMethods: [
-          { id: 'oauth', label: '浏览器登录', places },
+          {
+            id: 'browser',
+            label: '浏览器登录',
+            places,
+            fields: [
+              { name: 'label', label: '备注名', type: 'text', required: false },
+            ],
+          },
+          {
+            id: 'importLocal',
+            label: '导入本机登录',
+            places: ['host'],
+            fields: [
+              { name: 'label', label: '备注名', type: 'text', required: false },
+            ],
+          },
         ],
         needsAuthCode: false,
         supportsQuota: true,
@@ -57,21 +78,17 @@ export function createCodebuddyAdapter(deps: CodebuddyAdapterDeps = {}): Account
     ownsRecord(record) {
       return record.family === family;
     },
-    async inspectDir(dir, place, accountId) {
-      if (deps.inspectDir) return deps.inspectDir(dir, place, accountId);
-      return { loggedIn: false, identityHash: null };
-    },
-    beginLogin(ctx) {
-      if (deps.beginLogin) return deps.beginLogin(ctx);
-      return Promise.reject(new Error('CodeBuddy 登录驱动尚未装配'));
-    },
-    ...(deps.test ? { test: deps.test } : {}),
-    ...(deps.fetchRawQuota ? { fetchRawQuota: deps.fetchRawQuota } : {}),
-    ...(deps.models ? { models: deps.models } : {}),
-    async runAction(accountId, action, payload) {
+    inspectDir: deps.inspectDir,
+    beginLogin: deps.beginLogin,
+    remove: deps.remove,
+    setActive: deps.setActive,
+    setLabel: deps.setLabel,
+    test: deps.test,
+    fetchRawQuota: deps.fetchRawQuota,
+    models: deps.models,
+    async runAction<A extends AccountActionName>(accountId: string, action: A, payload: AccountActionPayloadMap[A]) {
       if (action === 'create-main') {
-        if (!deps.createMain) throw new Error('CodeBuddy 绑定主账号尚未装配');
-        return deps.createMain(accountId, payload);
+        return deps.createMain(accountId, payload as AccountActionPayloadMap['create-main']);
       }
       throw new Error(`CodeBuddy 账号不支持动作: ${action}`);
     },

@@ -1,13 +1,13 @@
 import type { AccountAdapter, AccountKind } from '../types.js';
 import { createAgyAdapter, type AgyAdapterDeps } from './agy.js';
-import { createApiAdapter, createClaudeAdapter, type ClaudeAdapterDeps } from './claude.js';
+import { createApiAdapter, createClaudeAdapter, type ApiAdapterDeps, type ClaudeAdapterDeps } from './claude.js';
 import { createCodebuddyAdapter, type CodebuddyAdapterDeps } from './codebuddy.js';
 import { createCodexAdapter, type CodexAdapterDeps } from './codex.js';
 import { createDshAdapter, type DshAdapterDeps } from './dsh.js';
 import { createKiroAdapter, type KiroAdapterDeps } from './kiro.js';
 import { createPiAdapter, type PiAdapterDeps } from './pi.js';
 
-export { createClaudeAdapter, createApiAdapter, type ClaudeAdapterDeps } from './claude.js';
+export { createClaudeAdapter, createApiAdapter, type ClaudeAdapterDeps, type ApiAdapterDeps } from './claude.js';
 export { createKiroAdapter, type KiroAdapterDeps } from './kiro.js';
 export { createAgyAdapter, type AgyAdapterDeps } from './agy.js';
 export { createCodexAdapter, type CodexAdapterDeps } from './codex.js';
@@ -16,17 +16,17 @@ export { createCodebuddyAdapter, type CodebuddyAdapterDeps } from './codebuddy.j
 export { createDshAdapter, type DshAdapterDeps } from './dsh.js';
 
 export interface DefaultAdaptersDeps {
-  claude?: ClaudeAdapterDeps;
-  api?: ClaudeAdapterDeps;
-  kiro?: KiroAdapterDeps;
-  agy?: AgyAdapterDeps;
-  codex?: CodexAdapterDeps;
-  pi?: PiAdapterDeps;
-  codebuddy?: CodebuddyAdapterDeps;
-  dsh?: DshAdapterDeps;
+  claude: ClaudeAdapterDeps;
+  api: ApiAdapterDeps;
+  kiro: KiroAdapterDeps;
+  agy: AgyAdapterDeps;
+  codex: CodexAdapterDeps;
+  pi: PiAdapterDeps;
+  codebuddy: CodebuddyAdapterDeps;
+  dsh: DshAdapterDeps;
 }
 
-export function createDefaultAdapters(deps: DefaultAdaptersDeps = {}): Record<AccountKind, AccountAdapter> {
+export function createDefaultAdapters(deps: DefaultAdaptersDeps): Record<AccountKind, AccountAdapter> {
   return {
     claude: createClaudeAdapter(deps.claude),
     api: createApiAdapter(deps.api),

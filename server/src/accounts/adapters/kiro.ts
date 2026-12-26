@@ -6,6 +6,8 @@ import {
   ACCOUNT_KIND_ENGINE,
   familyOfKind,
   resolveSupportedPlaces,
+  type AccountActionName,
+  type AccountActionPayloadMap,
   type AccountAdapter,
   type AccountCapabilities,
   type AdapterInspection,
@@ -16,17 +18,20 @@ import {
 
 export interface KiroAdapterDeps {
   rootDir?: (place: AccountPlace) => string;
-  inspectDir?: (dir: string, place: AccountPlace, accountId?: string) => Promise<AdapterInspection>;
-  beginLogin?: (ctx: AdapterLoginContext) => Promise<AdapterLoginHandle>;
-  test?: (accountId: string, opts?: { signal?: AbortSignal }) => Promise<AccountTestResult>;
-  fetchRawQuota?: (accountId: string, opts: { refresh?: boolean; signal?: AbortSignal }) => Promise<RawQuotaResult>;
-  models?: (accountId: string, opts?: { fresh?: boolean }) => Promise<CliModel[]>;
-  serviceStatus?: (accountId: string) => Promise<unknown> | unknown;
-  serviceStart?: (accountId: string) => Promise<unknown> | unknown;
-  serviceStop?: (accountId: string) => Promise<unknown> | unknown;
+  inspectDir: (dir: string, place: AccountPlace, accountId?: string) => Promise<AdapterInspection>;
+  beginLogin: (ctx: AdapterLoginContext) => Promise<AdapterLoginHandle>;
+  remove: (accountId: string) => Promise<void> | void;
+  setActive: (accountId: string | null) => Promise<void> | void;
+  setLabel: (accountId: string, label: string) => Promise<void> | void;
+  test: (accountId: string, opts?: { signal?: AbortSignal }) => Promise<AccountTestResult>;
+  fetchRawQuota: (accountId: string, opts: { refresh?: boolean; signal?: AbortSignal }) => Promise<RawQuotaResult>;
+  models: (accountId: string, opts?: { fresh?: boolean }) => Promise<CliModel[]>;
+  serviceStatus: (accountId: string) => Promise<unknown> | unknown;
+  serviceStart: (accountId: string) => Promise<unknown> | unknown;
+  serviceStop: (accountId: string) => Promise<unknown> | unknown;
 }
 
-export function createKiroAdapter(deps: KiroAdapterDeps = {}): AccountAdapter {
+export function createKiroAdapter(deps: KiroAdapterDeps): AccountAdapter {
   const kind = 'kiro' as const;
   const family: AccountFamily = familyOfKind(kind);
   const isolatedType = ACCOUNT_KIND_ENGINE[kind];
@@ -41,8 +46,68 @@ export function createKiroAdapter(deps: KiroAdapterDeps = {}): AccountAdapter {
         family,
         places,
         ...(vmUnavailableReason ? { vmUnavailableReason } : {}),
+        canMoveLocalDefault: false,
         loginMethods: [
-          { id: 'oauth', label: 'Kiro 登录', places },
+          {
+            id: 'google',
+            label: 'Google 登录',
+            places,
+            fields: [
+              { name: 'label', label: '备注名', type: 'text', required: false },
+            ],
+          },
+          {
+            id: 'github',
+            label: 'GitHub 登录',
+            places,
+            fields: [
+              { name: 'label', label: '备注名', type: 'text', required: false },
+            ],
+          },
+          {
+            id: 'builderId',
+            label: 'AWS Builder ID',
+            places,
+            fields: [
+              { name: 'label', label: '备注名', type: 'text', required: false },
+            ],
+          },
+          {
+            id: 'idc',
+            label: 'AWS IAM Identity Center',
+            places,
+            fields: [
+              { name: 'startUrl', label: 'Start URL', type: 'url', required: true },
+              { name: 'region', label: '区域', type: 'text', required: true },
+              { name: 'label', label: '备注名', type: 'text', required: false },
+            ],
+          },
+          {
+            id: 'kiroIde',
+            label: '导入 Kiro IDE 本机登录',
+            places: ['host'],
+            fields: [
+              { name: 'label', label: '备注名', type: 'text', required: false },
+            ],
+          },
+          {
+            id: 'kiroCli',
+            label: '导入 Kiro CLI 本机登录',
+            places: ['host'],
+            fields: [
+              { name: 'label', label: '备注名', type: 'text', required: false },
+            ],
+          },
+          {
+            id: 'apiKey',
+            label: 'API Key',
+            places,
+            needsApiKey: true,
+            fields: [
+              { name: 'apiKey', label: 'API Key', type: 'secret', required: true },
+              { name: 'label', label: '备注名', type: 'text', required: false },
+            ],
+          },
         ],
         needsAuthCode: false,
         supportsQuota: true,
@@ -63,28 +128,22 @@ export function createKiroAdapter(deps: KiroAdapterDeps = {}): AccountAdapter {
     ownsRecord(record) {
       return record.family === family && record.api?.kind === 'kiro';
     },
-    async inspectDir(dir, place, accountId) {
-      if (deps.inspectDir) return deps.inspectDir(dir, place, accountId);
-      return { loggedIn: false, identityHash: null };
-    },
-    beginLogin(ctx) {
-      if (deps.beginLogin) return deps.beginLogin(ctx);
-      return Promise.reject(new Error('Kiro 登录驱动尚未装配'));
-    },
-    ...(deps.test ? { test: deps.test } : {}),
-    ...(deps.fetchRawQuota ? { fetchRawQuota: deps.fetchRawQuota } : {}),
-    ...(deps.models ? { models: deps.models } : {}),
-    async runAction(accountId, action) {
+    inspectDir: deps.inspectDir,
+    beginLogin: deps.beginLogin,
+    remove: deps.remove,
+    setActive: deps.setActive,
+    setLabel: deps.setLabel,
+    test: deps.test,
+    fetchRawQuota: deps.fetchRawQuota,
+    models: deps.models,
+    async runAction<A extends AccountActionName>(accountId: string, action: A, _payload: AccountActionPayloadMap[A]) {
       if (action === 'service-status') {
-        if (!deps.serviceStatus) throw new Error('Kiro 服务状态查询尚未装配');
         return deps.serviceStatus(accountId);
       }
       if (action === 'service-start') {
-        if (!deps.serviceStart) throw new Error('Kiro 服务启动尚未装配');
         return deps.serviceStart(accountId);
       }
       if (action === 'service-stop') {
-        if (!deps.serviceStop) throw new Error('Kiro 服务停止尚未装配');
         return deps.serviceStop(accountId);
       }
       throw new Error(`Kiro 账号不支持动作: ${action}`);

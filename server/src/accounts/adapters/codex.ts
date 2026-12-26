@@ -5,6 +5,8 @@ import type { AccountPlace } from '../route.js';
 import {
   familyOfKind,
   resolveSupportedPlaces,
+  type AccountActionName,
+  type AccountActionPayloadMap,
   type AccountAdapter,
   type AccountCapabilities,
   type AdapterInspection,
@@ -15,15 +17,18 @@ import {
 
 export interface CodexAdapterDeps {
   rootDir?: (place: AccountPlace) => string;
-  inspectDir?: (dir: string, place: AccountPlace, accountId?: string) => Promise<AdapterInspection>;
-  beginLogin?: (ctx: AdapterLoginContext) => Promise<AdapterLoginHandle>;
-  test?: (accountId: string, opts?: { signal?: AbortSignal }) => Promise<AccountTestResult>;
-  fetchRawQuota?: (accountId: string, opts: { refresh?: boolean; signal?: AbortSignal }) => Promise<RawQuotaResult>;
-  models?: (accountId: string, opts?: { fresh?: boolean }) => Promise<CliModel[]>;
-  resetProbe?: (accountId: string) => Promise<unknown> | unknown;
+  inspectDir: (dir: string, place: AccountPlace, accountId?: string) => Promise<AdapterInspection>;
+  beginLogin: (ctx: AdapterLoginContext) => Promise<AdapterLoginHandle>;
+  remove: (accountId: string) => Promise<void> | void;
+  setActive: (accountId: string | null) => Promise<void> | void;
+  setLabel: (accountId: string, label: string) => Promise<void> | void;
+  test: (accountId: string, opts?: { signal?: AbortSignal }) => Promise<AccountTestResult>;
+  fetchRawQuota: (accountId: string, opts: { refresh?: boolean; signal?: AbortSignal }) => Promise<RawQuotaResult>;
+  models: (accountId: string, opts?: { fresh?: boolean }) => Promise<CliModel[]>;
+  resetProbe: (accountId: string) => Promise<unknown> | unknown;
 }
 
-export function createCodexAdapter(deps: CodexAdapterDeps = {}): AccountAdapter {
+export function createCodexAdapter(deps: CodexAdapterDeps): AccountAdapter {
   const kind = 'codex' as const;
   const family: AccountFamily = familyOfKind(kind);
 
@@ -37,8 +42,34 @@ export function createCodexAdapter(deps: CodexAdapterDeps = {}): AccountAdapter 
         family,
         places,
         ...(vmUnavailableReason ? { vmUnavailableReason } : {}),
+        canMoveLocalDefault: true,
         loginMethods: [
-          { id: 'oauth', label: '浏览器登录', places },
+          {
+            id: 'chatgpt',
+            label: 'ChatGPT 浏览器登录',
+            places,
+            fields: [
+              { name: 'label', label: '备注名', type: 'text', required: false },
+            ],
+          },
+          {
+            id: 'deviceAuth',
+            label: '设备码登录',
+            places,
+            fields: [
+              { name: 'label', label: '备注名', type: 'text', required: false },
+            ],
+          },
+          {
+            id: 'apiKey',
+            label: 'API Key',
+            places,
+            needsApiKey: true,
+            fields: [
+              { name: 'apiKey', label: 'API Key', type: 'secret', required: true },
+              { name: 'label', label: '备注名', type: 'text', required: false },
+            ],
+          },
         ],
         needsAuthCode: false,
         supportsQuota: true,
@@ -57,20 +88,16 @@ export function createCodexAdapter(deps: CodexAdapterDeps = {}): AccountAdapter 
     ownsRecord(record) {
       return record.family === family;
     },
-    async inspectDir(dir, place, accountId) {
-      if (deps.inspectDir) return deps.inspectDir(dir, place, accountId);
-      return { loggedIn: false, identityHash: null };
-    },
-    beginLogin(ctx) {
-      if (deps.beginLogin) return deps.beginLogin(ctx);
-      return Promise.reject(new Error('Codex 登录驱动尚未装配'));
-    },
-    ...(deps.test ? { test: deps.test } : {}),
-    ...(deps.fetchRawQuota ? { fetchRawQuota: deps.fetchRawQuota } : {}),
-    ...(deps.models ? { models: deps.models } : {}),
-    async runAction(accountId, action) {
+    inspectDir: deps.inspectDir,
+    beginLogin: deps.beginLogin,
+    remove: deps.remove,
+    setActive: deps.setActive,
+    setLabel: deps.setLabel,
+    test: deps.test,
+    fetchRawQuota: deps.fetchRawQuota,
+    models: deps.models,
+    async runAction<A extends AccountActionName>(accountId: string, action: A, _payload: AccountActionPayloadMap[A]) {
       if (action === 'reset-probe') {
-        if (!deps.resetProbe) throw new Error('重置探测缓存尚未装配');
         return deps.resetProbe(accountId);
       }
       throw new Error(`Codex 账号不支持动作: ${action}`);

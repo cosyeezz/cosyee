@@ -4,6 +4,7 @@ import type {
   AccountLoginPrompt,
   AccountTestResult,
   AccountUsage,
+  ApiModelMap,
   CliModel,
   DelegateAccountGroup,
 } from '@cosyee/shared';
@@ -78,16 +79,39 @@ export function resolveSupportedPlaces(
   return { places: ['host', 'vm'] };
 }
 
+export interface AccountLoginFieldSpec {
+  name: string;
+  label: string;
+  type: 'text' | 'secret' | 'url' | 'select' | 'json';
+  required: boolean;
+  placeholder?: string;
+  options?: readonly string[];
+}
+
 export interface AccountLoginMethodSpec {
   id: string;
   label: string;
   places: readonly AccountPlace[];
+  fields: readonly AccountLoginFieldSpec[];
   needsAuthCode?: boolean;
   needsApiKey?: boolean;
 }
 
+/** 类型特有动作参数契约（按动作名强类型约束，不再使用裸 unknown） */
+export type AccountActionPayloadMap = {
+  'reset-probe': void;
+  'model-map': { models: ApiModelMap | null; tag?: string | null };
+  'service-status': void;
+  'service-start': void;
+  'service-stop': void;
+  'manage-models': { models: string[] };
+  'create-main': { label?: string };
+};
+
+export type AccountActionName = keyof AccountActionPayloadMap;
+
 export interface AccountActionSpec {
-  name: string;
+  name: AccountActionName;
   label: string;
   places?: readonly AccountPlace[];
 }
@@ -97,6 +121,8 @@ export interface AccountCapabilities {
   family: AccountFamily;
   places: readonly AccountPlace[];
   vmUnavailableReason?: string;
+  /** 本机默认账号（id='default'）是否支持换位置隐藏与迁回恢复 */
+  canMoveLocalDefault: boolean;
   loginMethods: readonly AccountLoginMethodSpec[];
   needsAuthCode: boolean;
   supportsQuota: boolean;
@@ -119,7 +145,7 @@ export type LoginFlowStatus =
   | 'failed';
 
 export interface LoginWaitingPayload {
-  /** 登录地址：只返回给发起登录的界面连接，绝不进日志或全局广播 */
+  /** 登录地址：只返回给发起登录的界面连接，绝不进日志、列表或全局广播 */
   url?: string | null;
   userCode?: string | null;
   needsAuthCode?: boolean;
@@ -131,12 +157,12 @@ export interface LoginWaitingPayload {
 export interface LoginDuplicateInfo {
   existingAccountId: string;
   existingPlace: AccountPlace;
-  /** 仅允许展示邮箱提示，不得含其他账号信息；绝不写入日志 */
+  /** 仅允许展示邮箱提示，不得含其他账号信息；绝不写入日志、列表或广播 */
   emailHint?: string | null;
   message: string;
 }
 
-/** 返回给发起登录界面的流程视图 */
+/** 返回给发起登录界面的完整流程视图（仅 getLogin/操作返回值携带敏感提示字段） */
 export interface LoginFlowView {
   flowId: string;
   kind: AccountKind;
@@ -151,6 +177,26 @@ export interface LoginFlowView {
   waiting?: LoginWaitingPayload;
   duplicate?: LoginDuplicateInfo;
   error?: string | null;
+  /** 非致命告警（例如写库成功后清理暂存标记失败） */
+  warning?: string | null;
+  createdAt: number;
+  updatedAt: number;
+}
+
+/** 脱敏流程摘要（供列表查询使用，不含 url、userCode、prompt、emailHint） */
+export interface LoginFlowSummary {
+  flowId: string;
+  kind: AccountKind;
+  family: AccountFamily;
+  route: Route;
+  mode: 'add' | 'relogin' | 'relocate';
+  targetAccountId: string | null;
+  accountId: string | null;
+  status: LoginFlowStatus;
+  hasWaitingPrompt: boolean;
+  hasDuplicate: boolean;
+  error?: string | null;
+  warning?: string | null;
   createdAt: number;
   updatedAt: number;
 }
@@ -167,6 +213,7 @@ export interface LoginFlowEvent {
   hasWaitingPrompt: boolean;
   hasDuplicate: boolean;
   error?: string | null;
+  warning?: string | null;
   updatedAt: number;
 }
 
@@ -250,16 +297,21 @@ export interface AdapterLoginOutcome {
   emailHint?: string | null;
   /** 建议显示名 */
   label?: string;
-  /** 写入账号库时由适配器提供的附加写入操作（例如 api 配置、观测等） */
+  /**
+   * 写入账号库时由适配器提供的附加写入操作（例如 api 配置、观测等）。
+   * 若管理器合并到了既有账号，可返回实际写入的账号 ID，门面 done 会优先使用该 ID。
+   */
   commitAccount: (opts: {
     id: string;
     dir: string;
     place: AccountPlace;
     label: string;
     identityHash: string | null;
-    /** 若是替换另一处重复账号，门面会在同一事务里把旧行软移除并迁属性 */
+    /** 若是替换另一处重复账号，门面会在同一事务里把旧行软移除/隐藏并迁属性 */
     replaceFrom?: AccountKey;
-  }) => void;
+    /** 当 replaceFrom 为本机默认账号时传入的隐藏身份标识 */
+    hideIdentity?: string;
+  }) => string | void;
 }
 
 export interface AdapterLoginHandle {
@@ -290,12 +342,22 @@ export interface AccountAdapter {
   inspectDir(dir: string, place: AccountPlace, accountId?: string): Promise<AdapterInspection>;
   /** 启动登录协议（新账号已在 ctx.dir 建好带标记目录） */
   beginLogin(ctx: AdapterLoginContext): Promise<AdapterLoginHandle>;
+  /** 委托原管理器执行移除（软移除、清理缓存、隐藏本机默认账号等） */
+  remove(accountId: string): Promise<void> | void;
+  /** 委托原管理器切换默认账号 */
+  setActive(accountId: string | null): Promise<void> | void;
+  /** 委托原管理器修改账号标签 */
+  setLabel(accountId: string, label: string): Promise<void> | void;
   /** 连通性测试 */
-  test?(accountId: string, opts?: { signal?: AbortSignal }): Promise<AccountTestResult>;
-  /** 留给 8c 的原始额度入口，不定义颜色和窗口分类 */
+  test(accountId: string, opts?: { signal?: AbortSignal }): Promise<AccountTestResult>;
+  /** 留给 8c 的原始额度入口，不定义颜色和窗口分类（supportsQuota 为 false 的类型不提供） */
   fetchRawQuota?(accountId: string, opts: { refresh?: boolean; signal?: AbortSignal }): Promise<RawQuotaResult>;
   /** 拉取或列出模型 */
-  models?(accountId: string, opts?: { fresh?: boolean }): Promise<CliModel[]>;
+  models(accountId: string, opts?: { fresh?: boolean }): Promise<CliModel[]>;
   /** 类型特有动作（只接受 capabilities().actions 里声明过的名字） */
-  runAction?(accountId: string, action: string, payload?: unknown): Promise<unknown>;
+  runAction<A extends AccountActionName>(
+    accountId: string,
+    action: A,
+    payload: AccountActionPayloadMap[A],
+  ): Promise<unknown>;
 }
