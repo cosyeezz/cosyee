@@ -8,6 +8,7 @@ import { TestStores } from '../test-setup/state-stores.js';
 import { WebSocket } from 'ws';
 import { encodeCwd } from './paths.js';
 import { type RunningServer, startServer } from './server.js';
+import { SessionStore } from './session/store.js';
 import { scanLines } from './transcript.js';
 import { StateStore } from './workspaces.js';
 
@@ -162,7 +163,8 @@ describe('state.json 清洗', () => {
     expect(reloaded.state.sessionConfigs[A]).toBeUndefined();
     expect(reloaded.state.sessionConfigs[B]).toEqual({ model: 'sonnet', effort: 'low' });
     expect(JSON.parse(fs.readFileSync(f, 'utf8')).sessionConfigs[A]).toEqual(config);
-    expect(reloaded.clearSessionState(A)).toBe(true);
+    const sessions = new SessionStore({ state: reloaded, enginesFile: path.join(tmp, `engines-${model.replace('/', '-')}.json`) });
+    expect(sessions.remove(A)).toBe(true);
     await reloaded.idle();
     expect(JSON.parse(fs.readFileSync(f, 'utf8')).sessionConfigs[A]).toBeUndefined();
   });

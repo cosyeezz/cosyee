@@ -1452,7 +1452,7 @@ export interface KiroStatus {
 export type KiroLoginStatus =
   | { login: NonNullable<KiroStatus['login']> }
   | { login: null; enabled: boolean; imports: KiroStatus['imports']; installed: boolean; job: 'running' | 'failed' | null;
-      /** 虚拟机模式：只支持网页登录和设备码登录，先添加账号、选好网络再登录 */
+      /** 虚拟机账号只支持网页登录和设备码登录，先添加账号、选好网络再登录 */
       vm?: true };
 
 /** 添加 / 重新登录账号的进度 */

@@ -5,8 +5,8 @@
 // / kernel（内置内核：两条订阅、节点延迟）/ kernel-new（还没有订阅，点「内置内核」先展开导入框）。
 // 分流规则：&rules=ok（默认，三集已下载）/ empty（从未下载）/ updating（下载中）/ err（上次更新失败）。
 // 虚拟机与网络窗口：&net=topology&topo=ok（默认）/ empty / many / loading / err / 404；
-//   本机模式：missing / nowsl / restart / installing / partial / fault / native；
-//   虚拟机模式：vm-running / vm-stopped / vm-starting / vm-installing / vm-fault / vm-missing。
+//   只读配置：missing / nowsl / restart / installing / partial / fault / native；
+//   可写配置：vm-running / vm-stopped / vm-starting / vm-installing / vm-fault / vm-missing。
 // 右侧栏小节：&net=section&topo=<同上>，在 340px 宽容器里渲染 NetworkSection，点“打开”可打开独立窗口。
 // 泄露监控：&leak=on（默认，有直连事件与上次自检结果）/ none（无事件、无自检）/ err（辅助进程起不来）。
 import { useState } from 'react';

@@ -250,8 +250,8 @@ it('委派恢复按账号族读取宿主的实时停用状态', () => {
   });
   const jobs = manager['jobsFor']('old');
   const backend = { id: 'kirocli', available: () => true, run: vi.fn(), label: 'fake', models: vi.fn() };
-  expect(() => jobs['checkResumeAccount'](backend, 'disabled')).toThrow('已停用');
+  expect(() => jobs['routing'].checkResumeAccount(backend, 'disabled')).toThrow('已停用');
   expect(isAccountDisabled).toHaveBeenCalledWith('claude', 'disabled');
   isAccountDisabled.mockReturnValue(false);
-  expect(() => jobs['checkResumeAccount'](backend, 'disabled')).not.toThrow();
+  expect(() => jobs['routing'].checkResumeAccount(backend, 'disabled')).not.toThrow();
 });

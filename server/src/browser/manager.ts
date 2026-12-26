@@ -97,8 +97,6 @@ export interface BrowserExecDeps {
 }
 
 export interface BrowserManagerOptions {
-  /** 虚拟机模式只复用本机身份目录，禁止辅助功能间接启动 Chrome。 */
-  profilesOnly?: boolean;
   /** 这个身份不能在本机打开的原因；没给就不限制 */
   profileBlocked?: (profileId: string) => string | undefined;
   install: BrowserInstall;
@@ -2575,7 +2573,6 @@ export class BrowserManager {
 
   /** 身份对应的浏览器；没传身份用默认身份 */
   session(id: string = DEFAULT_PROFILE): BrowserSession {
-    if (this.opts.profilesOnly) throw new HttpError(422, '虚拟机浏览器不支持此本机功能');
     this.find(id);
     let s = this.sessions.get(id);
     if (!s) {
@@ -2701,7 +2698,6 @@ export class BrowserManager {
 
   /** 把文本填入指定身份（默认身份）当前焦点输入框；未运行时抛 409，绝不自动启动 Chrome */
   insertTextAtFocus(text: string, profile?: string): Promise<{ host: string }> {
-    if (this.opts.profilesOnly) throw new HttpError(422, '虚拟机浏览器不支持向焦点填入敏感信息');
     const id = profile?.trim() || DEFAULT_PROFILE;
     this.find(id);
     const s = this.sessions.get(id);

@@ -29,7 +29,7 @@ const matches = (a: AccountKey, b: AccountKey) => a.family === b.family && a.id 
 
 function common(id: string, label: string, at: number) {
   return {
-    id, label, plan: null, active: false, isDefault: id === 'default', disabled: false, delegateDefault: false,
+    id, label, place: 'host' as const, plan: null, active: false, isDefault: id === 'default', disabled: false, delegateDefault: false,
     unifiedQuota: { family: 'claude' as const, windows: [], sampledAt: null, unavailableReason: 'no_data' as const },
     running: 0, showInQuota: true, maxRuns: DEFAULT_DELEGATE_MAX_RUNS, displayGroupId: null,
     login: { status: 'loggedIn' as const, checkedAt: at, lastLoginAt: at - 3 * D, expiresAt: null },
@@ -150,9 +150,8 @@ function initialSnapshot(params: URLSearchParams, now: number): AccountSnapshot 
       quota: sample([{ model: 'hy4-flash', percent: 26, resetAt: now + D, at: now }], now),
       credits: sample({ credits: 360, total: 500, used: 140, at: now, groups: [{ kind: 'base', name: '套餐', total: 500, used: 140, remain: 360, resetsAt: now + D }] }, now) },
   ];
-  // vm=1：虚拟机模式，Kiro 账号在虚拟机里登录和使用
   if (params.get('vm') === '1') {
-    const vm = (id: string, label: string, loggedIn: boolean): AccountRow => ({ ...base(id, label), family: 'claude', name: label, quota: unavailable,
+    const vm = (id: string, label: string, loggedIn: boolean): AccountRow => ({ ...base(id, label), place: 'vm', family: 'claude', name: label, quota: unavailable,
       ...(!loggedIn && { login: loggedOut }),
       kiro: { method: 'builderId', proxy: 'stopped', credential: 'unknown', vm: true, kirocli: loggedIn, ...(!loggedIn && { kirocliReason: '还没有登录' }) } });
     rows.push(vm('kv1', 'Kiro 虚拟机', true), vm('kv2', '名字特别长的 Kiro 虚拟机账号用来看截断', false));
@@ -259,7 +258,7 @@ function newAccount(kind: Kind, flow: LoginFlow, id: string, at: number): Accoun
 /** GET 登录轮询完成没有写回执；只对这类后台变化模拟一次 WS 投递。 */
 export function createAccountSnapshotMock(params: URLSearchParams, now = Date.now(), push?: (message: import('@cosyee/shared').AccountDeltaMessage) => void) {
   const fixture = new URLSearchParams(params);
-  const vmMode = params.get('vm') === '1';
+  const guestLogin = params.get('vm') === '1';
   const origin = typeof location === 'undefined' ? 'http://127.0.0.1' : location.origin;
   if (!fixture.has('dup')) fixture.set('dup', '2');
   if (!fixture.has('quota')) fixture.set('quota', 'failed');
@@ -397,7 +396,7 @@ export function createAccountSnapshotMock(params: URLSearchParams, now = Date.no
       if (resume) login.prompt = codePrompt;
       else Object.assign(login, { status: 'starting', url: null, progress: '正在启动 Pi 登录…' });
     }
-    if (vmMode && (kind === 'claude' || kind === 'agy' || kind === 'kiro')) {
+    if (guestLogin && (kind === 'claude' || kind === 'agy' || kind === 'kiro')) {
       // 先登记账号，选好网络再登录；network=ready 表示已经选好
       if (!accountId && !resume) {
         const id = `${kind}-new-${++seq}`;
@@ -406,7 +405,7 @@ export function createAccountSnapshotMock(params: URLSearchParams, now = Date.no
         const flow = { label: body.label ?? '', method, login };
         flows.set(kind, flow);
         if (row.family === 'claude' && row.kiro) row.kiro = { method: row.kiro.method, proxy: 'stopped', credential: 'unknown', vm: true, kirocli: false, kirocliReason: '还没有登录' };
-        return loginChange(kind, flow, { ...row, login: { status: 'loggedOut', checkedAt: clock(), lastLoginAt: null, expiresAt: null } });
+        return loginChange(kind, flow, { ...row, place: 'vm', login: { status: 'loggedOut', checkedAt: clock(), lastLoginAt: null, expiresAt: null } });
       }
       if (!resume && params.get('network') !== 'ready') throw new Error('请先到「虚拟机与网络」给这个账号选择网络，再重新登录');
       login.url = `${origin}/api/accounts/login/mock/open?profile=login-${kind}-${accountId ?? 'new'}`;
@@ -432,7 +431,7 @@ export function createAccountSnapshotMock(params: URLSearchParams, now = Date.no
     }
     const engine = kiroComponent(fixture.get('kiroInstall'));
     return { login: null, enabled: engine.service?.enabled === true, imports: kiroImports,
-      installed: engine.installed, job: engine.job?.state ?? null, ...(vmMode && { vm: true as const }) };
+      installed: engine.installed, job: engine.job?.state ?? null, ...(guestLogin && { vm: true as const }) };
   }
   function currentLogin(family: string | null) {
     if (!isAccountFamily(family)) throw new Error('未知服务商');
@@ -467,8 +466,7 @@ export function createAccountSnapshotMock(params: URLSearchParams, now = Date.no
         case '/api/vault/status': return null;
         case '/api/features': {
           const off = { saved: false, active: false, locked: false };
-          const at = vmMode ? 'wsl2' : 'direct';
-          return { features: { observability: off }, placement: { saved: at, active: at } };
+          return { features: { observability: off } };
         }
         case '/api/browser': return { profiles: [{ id: 'default', name: '模拟身份', running: false, display: 'closed', owner: 'ai', url: null, title: null, viewers: 0 }] };
         case '/api/components':

@@ -1,25 +1,21 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import type { EnginePlacement, FeatureId, FeatureSettings, FeatureState, FeatureUpdate } from '@cosyee/shared';
+import type { FeatureId, FeatureSettings, FeatureState, FeatureUpdate } from '@cosyee/shared';
 
-export type { EnginePlacement, FeatureId, FeatureSettings, FeatureState, FeatureUpdate };
+export type { FeatureId, FeatureSettings, FeatureState, FeatureUpdate };
 
 export const FEATURE_IDS = ['observability'] as const satisfies readonly FeatureId[];
 
-const isPlacement = (value: unknown): value is EnginePlacement => value === 'direct' || value === 'wsl2';
 
 /** 格式不对按服务端不支持处理，不拿半份数据显示设置。 */
 function parse(data: unknown): FeatureSettings | null {
-  const source = data as { features?: Partial<Record<FeatureId, Partial<FeatureState>>>; placement?: Partial<FeatureSettings['placement']> } | null;
-  const place = source?.placement;
-  if (!isPlacement(place?.saved) || !isPlacement(place.active)) return null;
+  const source = data as { features?: Partial<Record<FeatureId, Partial<FeatureState>>> } | null;
   const features = {} as FeatureSettings['features'];
   for (const id of FEATURE_IDS) {
     const item = source?.features?.[id];
     if (typeof item?.saved !== 'boolean' || typeof item.active !== 'boolean' || typeof item.locked !== 'boolean') return null;
     features[id] = { saved: item.saved, active: item.active, locked: item.locked };
   }
-  const { saved, active, problem } = place;
-  return { features, placement: { saved, active, ...(typeof problem === 'string' && problem && { problem }) } };
+  return { features };
 }
 
 async function failure(response: Response) {
@@ -46,8 +42,7 @@ export async function saveFeature(update: FeatureUpdate): Promise<FeatureSetting
   return settings;
 }
 
-/** 一次只改一项：某个开关，或运行位置 */
-export type SettingKey = FeatureId | 'placement';
+export type SettingKey = FeatureId;
 
 export interface FeatureError {
   /** 没有 id 表示读取失败 */
@@ -65,11 +60,6 @@ export interface FeatureControl {
 }
 
 const text = (error: unknown) => error instanceof Error && error.message ? error.message : '请求失败';
-
-/** 当前进程是否在虚拟机里运行账号；没读到时按本机处理 */
-export function useVmMode(): boolean {
-  return useFeatures(true).settings?.placement.active === 'wsl2';
-}
 
 export function useFeatures(ready: boolean): FeatureControl {
   const [settings, setSettings] = useState<FeatureSettings | null>(null);
@@ -96,7 +86,7 @@ export function useFeatures(ready: boolean): FeatureControl {
 
   const save = useCallback((update: FeatureUpdate) => {
     if (saving.current) return;
-    const id = 'placement' in update ? 'placement' : update.id;
+    const id = update.id;
     saving.current = true;
     setBusy(id);
     setError(undefined);

@@ -197,7 +197,7 @@ export class TopologyModel {
     this.watch();
   }
 
-  // 本机模式的服务端不推送，安装进度只能自己查；结束即停。
+  // 没有推送时也要能看到安装进度，结束即停。
   private watch() {
     if (this.timer || this.lifecycle.signal.aborted || (this.state.busy !== 'vm' && !vmMoving(this.state.view))) return;
     this.timer = setTimeout(async () => {

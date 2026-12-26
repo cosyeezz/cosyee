@@ -22,9 +22,9 @@ paths:
   - server/src/vm/sandbox.ts
 ---
 
-## 虚拟机模式
+## 按身份选择浏览器
 
-- `wsl2:` 下`ProcessPlacement.browser` 提供与引擎共用的 `{ vm, network, sandbox, browserEgress }`，门面同时作为拓扑的浏览器身份来源。`VmBrowserEntry` 把已鉴权的浏览器 HTTP、面板 WS 和代理命令送入 `BrowserFacade`（`requireVm`）与 `VmBrowserManager`。缺依赖、未绑定、出口未核验或中断都不能启动本机 Chrome；本机管理器仅提供身份目录。未开启时沿用下文的原流程。
+- 未绑定身份走本机；绑定分组的身份（包括虚拟机直连）走客体。登录身份跟随账号。`ProcessPlacement.browser` 提供与引擎共用的 `{ vm, network, sandbox, browserEgress }`，门面同时作为拓扑的浏览器身份来源。`VmBrowserEntry` 把已鉴权的浏览器 HTTP、面板 WS 和代理命令送入 `BrowserFacade`（`requireVm`）与 `VmBrowserManager`。缺依赖、未绑定、出口未核验或中断都不能启动本机 Chrome；本机管理器仍为未绑定身份提供下文的原流程。面板请求携带身份提示，服务逐请求分流，启动时再按实际身份检查绑定。
 - 状态订阅不启动；首次打开 `openBrowserSandbox` 先 `ensureBrowserRuntime` 安装/校验 Chrome，进度走沙箱 report 和 WS `cosyee_state.progress`，失败走 `cosyee_error`。按身份共享客体进程，按页订阅，切页重绑，隐藏或断开停止取帧。旧 CDP、文件上传、登录保活等不支持，不能回退。实机入口见 `browser/vm/runtime.wsl.test.ts`（专用发行版与合成网络）。
 
 ## 概要

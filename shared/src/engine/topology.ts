@@ -1,7 +1,7 @@
 /**
  * 网络拓扑契约：账号 / 浏览器身份 → Namespace → 节点。服务端由 I 组实现，页面由 J 组使用。
  *
- * - 本机模式没有网络配置。虚拟机模式下账号有三种状态：没配置，不能联网；选了节点，只走节点；
+ * - 虚拟机账号有三种联网状态：没配置，不能联网；选了节点，只走节点；
  *   选了直连，只走本机网络。三者互不转换，节点故障一律阻断，不会改成直连。
  * - 节点密钥、订阅地址永远不出现在返回给页面的数据里。
  * - 所有修改都是：先预览影响，用户确认，再带着预览令牌应用。
@@ -81,11 +81,11 @@ export interface TopologyMemberInfo {
   linked?: TopologyMember[];
   /** 不能放进 Namespace 的原因；有值时页面禁止拖入并显示原因 */
   locked?: string;
-  /** 非虚拟机模式或残留绑定：只能解除绑定，不能绑入 Namespace */
+  /** 只读配置或残留绑定：只能解除绑定，不能绑入 Namespace */
   unbindOnly?: boolean;
   /** 账号或浏览器配置已删除、仅剩绑定记录 */
   missing?: boolean;
-  /** 这种账号还不能在虚拟机里运行的原因；与当前是不是本机模式无关 */
+  /** 这种账号还不能在虚拟机里运行的原因 */
   unsupported?: string;
   /** 只能选直连、不能选节点的原因；这种账号在本机运行 */
   directOnly?: string;
@@ -109,15 +109,26 @@ export interface EngineVmStatus {
   needs?: 'wsl' | 'restart';
 }
 
+export interface VmPolicy {
+  /** 空闲多久自动关闭，默认 10 */
+  idleMinutes: number;
+  /** 启动后不自动关闭，不等于开机自启 */
+  resident: boolean;
+}
+
+export interface VmPolicyView extends VmPolicy {
+  activeUses: number;
+}
+
 export interface TopologyView {
   machine: string;
   /** 运行 Cosyee 的电脑名，用于说明管理员确认窗口弹在哪台电脑 */
   hostName?: string;
   /** 配置版本；状态、延迟、进度变化不改它 */
   version: number;
-  /** 本机模式：可以安装虚拟机、管理节点和订阅、测速、解除绑定，不能把成员放进 Namespace */
+  /** 不能把成员放进 Namespace；有 blocked 时禁止所有写操作 */
   readOnly?: boolean;
-  /** 这次不能运行的原因（虚拟机打不开、被另一个 Cosyee 占用）；有值时 readOnly 也为真，只能查看，所有账号都不能联网 */
+  /** 这次不能运行的原因（虚拟机打不开、被另一个 Cosyee 占用）；有值时 readOnly 也为真，只能查看，虚拟机账号不能联网 */
   blocked?: string;
   vm: EngineVmStatus;
   namespaces: TopologyNamespace[];

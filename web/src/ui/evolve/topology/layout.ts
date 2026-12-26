@@ -232,7 +232,7 @@ export function buildLayout(
   }));
   const vmRunning = view.vm.kind !== 'none' && view.vm.state === 'running';
   const nativeActive = directInfo.filter(info => info.active > 0).length;
-  // 虚拟机模式下只有选了直连的能从本机出去；没选网络的不能画成已连通
+  // 没选网络的虚拟机账号不能画成已连通
   const directState = view.namespaces.find(ns => ns.kind === 'direct')?.state;
   const directOk = vmRunning && (directState === 'ok' || directState === 'applying');
   const nativeOn = view.readOnly ? nativeActive > 0

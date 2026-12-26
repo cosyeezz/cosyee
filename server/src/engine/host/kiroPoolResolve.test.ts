@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from 'vitest';
 import type { AccountRef } from '@cosyee/shared';
-import { resolveLocalKiroEndpoint, type LocalKiroPoolDeps } from '../../server.js';
+import { resolveLocalKiroEndpoint, type LocalKiroPoolDeps } from './kiro.js';
 
 const validRef: AccountRef = { machine: 'local', type: 'kirocli', accountId: 'kiro-acc-1' };
 
@@ -16,7 +16,7 @@ function makeDeps(overrides: Partial<LocalKiroPoolDeps> = {}): LocalKiroPoolDeps
   };
 }
 
-describe('resolveLocalKiroEndpoint (server.ts Kiro pool.resolve)', () => {
+describe('resolveLocalKiroEndpoint（本机 Kiro）', () => {
   it('本机未绑定隔离环境的新版 Kiro 账号解析成功', () => {
     const deps = makeDeps();
     expect(resolveLocalKiroEndpoint(validRef, deps)).toEqual({

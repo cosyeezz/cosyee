@@ -169,10 +169,10 @@
 .cz-mg-warning {
   margin-top: var(--sp-2); display: inline-flex; align-items: flex-start; gap: var(--sp-2);
   padding: var(--sp-2) var(--sp-3); border-radius: var(--r-sm);
-  background: color-mix(in srgb, var(--warn, #d97706) 14%, transparent);
+  background: color-mix(in srgb, var(--warn) 14%, transparent);
   color: var(--text); font-size: var(--fs-xs); text-align: left;
 }
-.cz-mg-warning > svg { flex: none; margin-top: 2px; color: var(--warn, #d97706); }
+.cz-mg-warning > svg { flex: none; margin-top: 2px; color: var(--warn); }
 
 @container cz-am (max-width: 719px) {
   .cz-mg-net { min-height: var(--ctl-sm); }

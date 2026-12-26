@@ -45,7 +45,7 @@ export interface BrowserFacadeOptions {
   local: LocalBrowserBackend;
   vm: VmBrowserBackend;
   egress: BrowserEgress;
-  /** 虚拟机模式下未绑定出口的身份也不能启动本机浏览器。 */
+  /** 虚拟机身份即使未绑定出口也不能启动本机浏览器。 */
   requireVm?: boolean;
 }
 

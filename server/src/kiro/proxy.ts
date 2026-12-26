@@ -41,8 +41,6 @@ export interface KiroServiceConfig {
 }
 
 export interface KiroProxyOptions {
-  /** 不允许启动本机服务的原因；虚拟机模式才有 */
-  disabled?: string;
   engine: Pick<KiroEngine, 'binaryPath' | 'isEnabled'>;
   /** 服务数据目录（config.json、credentials.json 与服务自己的数据库都在这里） */
   dataDir: () => string;
@@ -311,7 +309,6 @@ export class KiroProxyManager {
   }
 
   private checkStartable(): string {
-    if (this.opts.disabled) throw new HttpError(409, this.opts.disabled);
     if (!this.opts.engine.isEnabled()) throw new HttpError(409, KIRO_SERVICE_STOPPED);
     const bin = this.opts.engine.binaryPath();
     if (!bin) throw new HttpError(409, KIRO_ENGINE_MISSING);

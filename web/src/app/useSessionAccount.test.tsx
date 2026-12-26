@@ -46,7 +46,7 @@ const sampleSession = (over: Partial<SessionSummary>): SessionSummary => ({
 
 const common = (id: string, label = id) => ({
   id, label, plan: null, active: false, isDefault: false, disabled: false, delegateDefault: false,
-  unifiedQuota: { family: 'claude' as const, windows: [], sampledAt: null, unavailableReason: 'no_data' as const },
+  place: 'host' as const, unifiedQuota: { family: 'claude' as const, windows: [], sampledAt: null, unavailableReason: 'no_data' as const },
   showInQuota: true, maxRuns: 12, displayGroupId: null,
   login: { status: 'loggedIn' as const, checkedAt: null, expiresAt: null, lastLoginAt: null },
 });

@@ -137,6 +137,7 @@ function readProcessInfo(
 }
 
 export interface DelegateBackendsOptions {
+  hostDirectory?(backend: string, id: string, cwd: string): string;
   claude?: Pick<ClaudeBackendOptions, 'apiConfigFor' | 'cliModelList' | 'accountLabel' | 'claudeGeneration' | 'subagentAccountId'> & {
     useAccount(id: string): { release(): void } | null;
   };
@@ -880,6 +881,9 @@ export class GenericDelegateBackend implements DelegateBackend {
   private requireAvailable(generation = this.generation) {
     if (!this.available() || generation !== this.generation) throw new BackendError('委派引擎已注销或账号已变更');
     return generation;
+  }
+  hostDirectory(cwd: string, id: string): string {
+    return this.options.hostDirectory?.(this.id, id, cwd) ?? cwd;
   }
   private readonly accounts = new Map<string, EngineAccountInfo>();
   private accountLabel(id?: string): string | undefined {

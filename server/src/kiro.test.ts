@@ -956,6 +956,7 @@ describe('账号与内置服务的映射（添加、回滚、重新登录、移�
     const h = makeHarness({ spawnOverride: () => { throw new Error(marker); } });
     try {
       await expect(h.kiro.startService()).rejects.toMatchObject({ status: 502, message: 'kiro.rs 服务运行失败' });
+      await expect(h.kiro.proxy.start()).rejects.toMatchObject({ status: 502, message: 'kiro.rs 服务运行失败' });
       const job = h.kiro.startLogin({ method: 'apiKey', apiKey: 'ksk_fake_spawn_001' });
       await h.kiro.login.waitForLogin();
       expect(h.kiro.getLogin(job.loginId)).toMatchObject({ status: 'failed', url: null, userCode: null });
@@ -2364,12 +2365,14 @@ describe('随 cosyee 启动与账号凭据状态', () => {
   });
 
 
-  it('init：装了 kiro.rs 且没手动停止时直接启动服务（不管有没有账号）；手动停止后 init 不启动', async () => {
+  it('init：没有本机账号不启动 kiro.rs；本机登录后可管理，手动停止后 init 不启动', async () => {
     const h = makeHarness();
     h.kiro.init();
-    await h.kiro.proxy.start();
+    await new Promise((r) => setTimeout(r, 20));
+    expect(h.spawned).toHaveLength(0);
+    await loginApiKey(h, 'ksk_local_init_001');
     expect(h.spawned.length).toBe(1);
-    expect(h.kiro.componentService()).toMatchObject({ state: 'ready', enabled: true, accounts: { total: 0, usable: 0 } });
+    expect(h.kiro.componentService()).toMatchObject({ state: 'ready', enabled: true, accounts: { total: 1 } });
     await h.kiro.stopService(false);
     await h.kiro.dispose();
 

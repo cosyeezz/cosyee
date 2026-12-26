@@ -410,6 +410,7 @@ describe('3. 账号选择与 Claude / Antigravity 互不干扰', () => {
     writeCreds(base, { accessToken: 'def', refreshToken: 'def-r', expiresAt: 1000 });
     writeClaudeJson(base, { accountUuid: 'u-def', displayName: 'Def', emailAddress: 'def@x.test' });
     const store = stores.track(new StateStore(path.join(tmp, 'shared-state.json')));
+    store.accountDb.seedPlaces([{ key: { family: 'claude', id: 'default' }, place: 'host' }]);
     const a = makeAccounts(store);
     const work = addClaudeAccount(a, 'u-work', 'Work', 2000);
 

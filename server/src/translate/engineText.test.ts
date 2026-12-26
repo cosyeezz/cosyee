@@ -130,7 +130,7 @@ describe('独立 Claude 账号：翻译启动拦截与虚拟机连通性测试',
     tmp = undefined;
   });
 
-  it('Claude 适配器在本机模式下拒绝独立目录（0 次本机 spawn）', async () => {
+  it('Claude 本机适配器拒绝独立目录（0 次本机 spawn）', async () => {
     prevHome = process.env.COSYEE_HOME;
     tmp = fs.mkdtempSync(path.join(tmpdir(), 'cosyee-tr-iso-'));
     process.env.COSYEE_HOME = tmp;
@@ -177,7 +177,7 @@ describe('独立 Claude 账号：翻译启动拦截与虚拟机连通性测试',
       cliInstalled: () => true,
     }));
 
-    // 未绑节点（虚拟机模式下返回空串）
+    // 虚拟机账号未绑节点时返回空串
     const unbound = await runAccountTest({
       namespaceOf: () => '',
       vmUse: { acquire: async () => ({ release() {} }) },

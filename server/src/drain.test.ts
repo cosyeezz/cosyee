@@ -474,7 +474,7 @@ describe('DrainController 与主会话排空', () => {
       description: 'check',
       result: 'all good',
     };
-    jobs.pending.push({ n: fakeNotification, fromRestart: false });
+    jobs.notifications.enqueue(fakeNotification, false);
     const deliveredDuringDrain = await (h.manager as any).deliverNotification(SID1, fakeNotification, { allowSpawn: true });
     expect(deliveredDuringDrain).toBe(false);
     expect(r.injected).toEqual([]);

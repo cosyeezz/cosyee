@@ -48,13 +48,9 @@ export * from './engine/topology.ts';
 export * from './engine/api.ts';
 
 export type FeatureId = 'observability';
-export type EnginePlacement = 'direct' | 'wsl2';
 export interface FeatureState { saved: boolean; active: boolean; locked: boolean }
-/** 账号在哪里运行。saved 重启后采用，active 是当前进程的位置 */
-export interface PlacementState { saved: EnginePlacement; active: EnginePlacement; /** 这次不能运行的原因，直接给用户看 */ problem?: string }
 export interface FeatureSettings {
   features: Record<FeatureId, FeatureState>;
-  placement: PlacementState;
 }
-export type FeatureUpdate = { id: FeatureId; enabled: boolean } | { placement: EnginePlacement };
+export type FeatureUpdate = { id: FeatureId; enabled: boolean };
 export * from './engine/state.ts';

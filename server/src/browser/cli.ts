@@ -10,7 +10,7 @@ import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 
 ${agentApiCliHelperSource(paths.agentApiFile)}
-const { bin, dataDir, skillsDir, agentHome, envelope, vmMode } = ${JSON.stringify(paths)};
+const { bin, dataDir, skillsDir, agentHome, envelope } = ${JSON.stringify(paths)};
 const focus = ${JSON.stringify({ fill, type })};
 const env = process.env;
 const argv = process.argv.slice(2);
@@ -289,11 +289,6 @@ async function vmCommand(profile, [cmd, sub, arg, extra]) {
 }
 
 async function main() {
-  try {
-    if (!vmMode) fs.accessSync(bin, fs.constants.X_OK);
-  } catch {
-    fail('内置浏览器还没有安装：请用户在浏览器面板（Mac ⇧⌘P / Windows Ctrl+Shift+P）里点「安装」。', 3);
-  }
   if (fs.existsSync(path.join(skillsDir, 'core/SKILL.md'))) env.AGENT_BROWSER_SKILLS_DIR ||= skillsDir;
   delete env.AGENT_BROWSER_NAMESPACE;
   delete env.AGENT_BROWSER_SESSION;
@@ -305,7 +300,10 @@ async function main() {
   } else if (args[0]?.startsWith('--profile=')) profile = args.shift().slice(10);
   const [cmd, sub, platform, ...rest] = args;
   withEnvelope(cmd);
-  if (vmMode && cmd !== 'profiles') return vmCommand(profile, args);
+  if (caller && cmd && !['--help', '-h', 'profiles', 'who', 'sites', 'handoff', 'skills', 'close', 'quit', 'exit'].includes(cmd)
+      && (await api('vm', null, { action: 'location', profile })).guest) return vmCommand(profile, args);
+  try { fs.accessSync(bin, fs.constants.X_OK); }
+  catch { fail('内置浏览器还没有安装：请用户在浏览器面板（Mac ⇧⌘P / Windows Ctrl+Shift+P）里点「安装」。', 3); }
   const profiles = path.join(dataDir, 'profiles.json');
   const home = agentHome || os.homedir();
   const execute = (params, opts) => run(bin, params, { env: { ...env, HOME: home, USERPROFILE: home }, ...opts });

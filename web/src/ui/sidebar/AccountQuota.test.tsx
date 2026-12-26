@@ -51,7 +51,7 @@ it.each(['claude', 'kiro', 'agy', 'codex', 'codebuddy', 'dsh', 'pi'] as const)('
   if (family !== 'claude') return;
   const row: AccountRow = { id: 'a', family, name: null, label: '', plan: null, active: true, disabled: false,
     isDefault: true, maxRuns: 1, delegateDefault: false, displayGroupId: null, showInQuota: true,
-    login: { status: 'loggedIn', checkedAt: 10, expiresAt: null, lastLoginAt: null }, unifiedQuota: q,
+    login: { status: 'loggedIn', checkedAt: 10, expiresAt: null, lastLoginAt: null }, place: 'host', unifiedQuota: q,
     quota: { status: 'ok', checkedAt: 10, fetchedAt: 10, value: { kind: 'claude', info: { at: 10, limits: [] } } } };
   expect(snapshotUsageForMeter(row, 11)?.limits[0]).toMatchObject({ percent: 42, severity: 'critical' });
   const board = buildBoard({ ...snapshotDisplay([row]), now: 11, claude: [{ id: 'a', loggedIn: true } as AccountEntry],

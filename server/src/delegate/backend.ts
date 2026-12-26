@@ -153,6 +153,8 @@ export interface BackendCompactResult {
 }
 
 export interface DelegateBackend {
+  /** 持久化统一用本机路径；由目标后端验证客体路径能否映射。 */
+  hostDirectory?(cwd: string, accountId: string): string;
   migrate?(o: import('./migrate/index.js').MigrateOptions): Promise<import('./migrate/index.js').MigrateResult>;
   /**
    * 对空闲会话做一次按需压缩，等到识别出完成再返回（超时 / 失败返回 ok:false，不抛错；取消时可抛）。

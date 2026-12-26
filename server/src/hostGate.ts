@@ -1,11 +1,10 @@
-import { DIRECT_NAMESPACE_ID } from '@cosyee/shared';
 import type { EgressBindings } from './engine/contract.js';
 
 /** 返回拒绝原因，直接给用户看；undefined 表示可以从本机联网。 */
 export type HostGate = (type: string, accountId: string) => string | undefined;
 
 const IN_VM = '这个账号在虚拟机里运行，不能从本机联网';
-const BROWSER_BOUND = '这个浏览器身份选了节点，但现在是在本机运行。请到「虚拟机与网络」清除，或改回在虚拟机运行';
+const BROWSER_BOUND = '这个浏览器身份在虚拟机里运行，不能从本机打开';
 const UNKNOWN = '读不出这个账号的网络设置，已拒绝从本机联网';
 
 /**
@@ -31,7 +30,7 @@ export function createCanRun(bindings: EgressBindings | undefined): (type: strin
 }
 
 /**
- * 本机模式下浏览器身份能不能打开；绑定关系与虚拟机浏览器用同一份，登录用的身份跟随它的账号。
+ * 本机与虚拟机浏览器共用绑定关系，登录身份跟随账号。
  * 网络配置读不出（problem）时不知道它绑没绑节点，一律拒绝。
  */
 export function createBrowserGate(egress: { namespaceOf(profileId: string): string | null } | undefined, problem?: string): (profileId: string) => string | undefined {
@@ -40,7 +39,7 @@ export function createBrowserGate(egress: { namespaceOf(profileId: string): stri
     if (!egress) return undefined;
     try {
       const id = egress.namespaceOf(profileId);
-      return id === null || id === DIRECT_NAMESPACE_ID ? undefined : BROWSER_BOUND;
+      return id === null ? undefined : BROWSER_BOUND;
     } catch { return '读不出这个浏览器身份的网络设置，已拒绝打开'; }
   };
 }

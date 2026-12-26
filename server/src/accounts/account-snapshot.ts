@@ -187,7 +187,7 @@ function cleanRecord(a: AccountRecord): AccountRecord | undefined {
   if (removedAt === undefined) return;
   const maxRuns = natural(a.maxRuns);
   return {
-    ...keyOnly(a), label: text(a.label, 40) ?? '', dir: null, removedAt,
+    ...keyOnly(a), place: a.place, label: text(a.label, 40) ?? '', dir: null, removedAt,
     position: natural(a.position) ?? 0, createdAt: natural(a.createdAt) ?? 0, generation: natural(a.generation) ?? 0,
     identityHash: typeof a.identityHash === 'string' ? a.identityHash : undefined,
     hiddenIdentity: typeof a.hiddenIdentity === 'string' ? a.hiddenIdentity : undefined,
@@ -395,14 +395,14 @@ export class AccountSnapshotIndex {
       if (!a || !present(a)) continue;
       const local = a.family === 'claude' || a.family === 'codex';
       const logged = this.loggedIn(a);
-      const priority = a.disabled || (local && !logged) ? undefined
+      const priority = !a.place || a.disabled || (local && !logged) ? undefined
         : a.id === 'default' ? -1 : a.family === 'pi' && !logged ? 1 : 0;
       this.activePool.get(a.family)!.set(key, a.position, priority);
     }
     for (const family of ACCOUNT_FAMILIES) {
       const id = state.active[family];
       const a = validId(id) && this.records.get(family + ':' + id);
-      const next = a && present(a) && !a.disabled ? keyOf(a) : this.activePool.get(family)!.first();
+      const next = a && present(a) && a.place && !a.disabled ? keyOf(a) : this.activePool.get(family)!.first();
       const old = this.active.get(family);
       if (next === old) continue;
       this.active.set(family, next);
@@ -437,7 +437,7 @@ export class AccountSnapshotIndex {
       if (!a || !present(a)) continue;
       const visible = this.winners.get(identity(a)) === key;
       this.delegatePool.get(groupOf(a))!.set(key, a.position,
-        visible && !a.disabled ? (this.loggedIn(a) ? 0 : 1) : undefined);
+        visible && a.place && !a.disabled ? (this.loggedIn(a) ? 0 : 1) : undefined);
     }
     for (const group of DELEGATE_ACCOUNT_GROUPS) {
       const id = state.delegateDefaults[group];
@@ -536,7 +536,7 @@ export class AccountSnapshotIndex {
     const o = observationView(family, a.observation, now);
     const running = natural(this.options.running?.({ family, id }));
     const common = {
-      id, label, disabled, showInQuota: shown, login: o.login, plan: o.plan ?? null,
+      id, label, place: a.place ?? null, disabled, showInQuota: shown, login: o.login, plan: o.plan ?? null,
       active: this.active.get(family) === key, isDefault: id === 'default',
       delegateDefault: this.delegates.get(groupOf(a)) === key,
       displayGroupId: a.displayGroup ?? null, maxRuns: a.maxRuns ?? DEFAULT_DELEGATE_MAX_RUNS,

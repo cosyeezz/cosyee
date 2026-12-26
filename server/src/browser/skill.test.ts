@@ -90,6 +90,10 @@ async function startCdpServer(
 }> {
   const requests: Array<{ method: string; url: string; token: string | undefined }> = [];
   const server = http.createServer((req, res) => {
+    if (req.url === '/api/browser/agent/vm') {
+      res.end(JSON.stringify({ guest: false }));
+      return;
+    }
     requests.push({
       method: req.method ?? '',
       url: req.url ?? '',

@@ -4,7 +4,8 @@ import path from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import { EngineFault, fault, type VmHost, type VmStatus } from '../engine/contract.js';
 import { TopologyStore } from '../egress/store.js';
-import { createVmLifecycle, type VmClock, type VmPolicy } from './lifecycle.js';
+import type { VmPolicy } from '@cosyee/shared';
+import { createVmLifecycle, type VmClock } from './lifecycle.js';
 
 interface Deferred<T = void> {
   promise: Promise<T>;
@@ -564,7 +565,73 @@ describe('createVmLifecycle', () => {
     off();
   });
 
-  it('规则 10：策略存储沿用 engine-vm.json，写入保留 on，非法或缺失回落默认值', async () => {
+  it('策略首次读取或后续读取失败都暂停空闲关闭，重新读成功后恢复', async () => {
+    const fake = createFakeVm();
+    const { clock, advance } = createFakeClock();
+    let broken = true;
+    let writes = 0;
+    const lc = createVmLifecycle({ vm: fake.vm, clock, policyStore: {
+      async read() {
+        if (broken) throw new Error('EACCES /private/config');
+        return { idleMinutes: 1, resident: false };
+      },
+      async write() { writes++; },
+    } });
+    await lc.start();
+    await advance(15 * 60_000);
+    expect(fake.stopCalls).toBe(0);
+    await expect(lc.setPolicy({ resident: true })).rejects.toThrow('无法读取');
+    expect(writes).toBe(0);
+    broken = false;
+    await lc.refreshPolicy!();
+    expect(lc.policy()).toEqual({ idleMinutes: 1, resident: false });
+    broken = true;
+    await expect(lc.refreshPolicy!()).rejects.toThrow('无法读取');
+    await advance(15 * 60_000);
+    expect(fake.stopCalls).toBe(0);
+    broken = false;
+    await lc.refreshPolicy!();
+    await advance(59_999);
+    expect(fake.stopCalls).toBe(0);
+    await advance(1);
+    expect(fake.stopCalls).toBe(1);
+    await lc.shutdown();
+  });
+
+  it.each(['读取恢复', '刷新关闭常驻', '保存关闭常驻'])('%s时有后台占用，释放后仍重新计满空闲时间', async kind => {
+    const fake = createFakeVm();
+    const { clock, advance } = createFakeClock();
+    let broken = false;
+    let policy = { idleMinutes: 1, resident: kind !== '读取恢复' };
+    const lc = createVmLifecycle({ vm: fake.vm, clock, policyStore: {
+      async read() {
+        if (broken) throw new Error('EACCES');
+        return policy;
+      },
+      async write(next) { policy = next; },
+    } });
+    await lc.start();
+    if (kind === '读取恢复') {
+      broken = true;
+      await expect(lc.refreshPolicy!()).rejects.toThrow('无法读取');
+    }
+    await advance(15 * 60_000);
+    const lease = await lc.acquire({ kind: 'account-test', id: 'q1' }, { start: false });
+    broken = false;
+    if (kind === '保存关闭常驻') await lc.setPolicy({ resident: false });
+    else {
+      policy = { idleMinutes: 1, resident: false };
+      await lc.refreshPolicy!();
+    }
+    lease.release();
+    await advance(59_999);
+    expect(fake.stopCalls).toBe(0);
+    await advance(1);
+    expect(fake.stopCalls).toBe(1);
+    await lc.shutdown();
+  });
+
+  it('规则 10：策略存储沿用 engine-vm.json，写入保留 on，非法字段或文件缺失回落默认值', async () => {
     const dir = await mkdtemp(path.join(tmpdir(), 'cosyee-vm-policy-'));
     dirs.push(dir);
     const store = new TopologyStore(dir);
@@ -591,7 +658,7 @@ describe('createVmLifecycle', () => {
     await expect(lc.setPolicy({ idleMinutes: 1441 })).rejects.toMatchObject({ code: 'INVALID_ARGUMENT' });
     await expect(lc.setPolicy({ idleMinutes: 2.5 })).rejects.toMatchObject({ code: 'INVALID_ARGUMENT' });
 
-    // 文件损坏或字段非法时回落默认值
+    // 单个字段非法时回落默认值
     await writeFile(path.join(dir, 'engine-vm.json'), '{"on":true,"idleMinutes":-5,"resident":"yes"}');
     expect(await store.readVmPolicy()).toEqual({ idleMinutes: 10, resident: false });
   });

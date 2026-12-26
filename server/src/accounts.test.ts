@@ -196,6 +196,7 @@ class FakeProc extends EventEmitter {
 
 function makeAccounts(opts: { running?: number | Record<string, number>; extraDeps?: Partial<AccountsDeps> } = {}) {
   const store = openStore(path.join(tmp, 'state.json'));
+  store.accountDb.seedPlaces([{ key: { family: 'claude', id: 'default' }, place: 'host' }]);
   const sessionStore = new SessionStore({ state: store, enginesFile: path.join(tmp, 'session-engines.json') });
   const events: string[] = [];
   /** 最近一次部分停止的匹配函数 */

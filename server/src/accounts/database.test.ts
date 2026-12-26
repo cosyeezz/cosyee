@@ -1354,6 +1354,8 @@ describe('AccountDatabase keyed transactions', () => {
 
   it('reads, writes, seeds, and validates account place without overwriting existing values', () => {
     const db = open({ file: ':memory:' });
+    // 绑着节点的账号新增时留空，等用户选位置
+    db.setNodeBindingCheck(() => 'node');
     const other = { family: 'claude' as const, id: 'other' };
     const def = { family: 'claude' as const, id: 'default' };
     db.write([

@@ -775,7 +775,7 @@ describe('DshAccounts', () => {
     expect(() => installed.acc.startLogin({ method: 'oauth' })).toThrow(/method/);
   });
 
-  it('虚拟机模式下没选直连：能登录，但不查余额、不测试；选了以后照常', async () => {
+  it('账号没选直连：能登录，但不查余额、不测试；选了以后照常', async () => {
     let ready = false;
     const runTest = vi.fn(async () => ({ ok: true, model: 'm', ms: 1 }));
     const { acc, store, plat } = await setup({ hostBlocked: () => ready ? undefined : '请先到「虚拟机与网络」给这个账号选择直连', runTest });

@@ -101,7 +101,7 @@ export interface ProcessPlacement {
   vm: VmHost;
   vmLifecycle: VmLifecycle;
   route: RouteResolver;
-  /** 仅虚拟机模式提供，与引擎共用虚拟机、网络和沙箱宿主 */
+  /** 虚拟机浏览器与引擎共用网络和沙箱宿主 */
   browser?: VmBrowserServices;
   routing: Routing;
   codexGuest?: GuestInstall;
@@ -122,7 +122,7 @@ export interface OpenedPlacement {
   problem?: string;
 }
 
-/** 界面保存虚拟机模式时安装的 CLI 版本，升级前须在虚拟机里重新验证（唯一版本来源） */
+/** 虚拟机 CLI 版本的唯一来源，升级前须在虚拟机里重新验证 */
 const VM_VERSIONS = { codex: '0.179.0', pi: '1.11.0' } as const;
 export const VM_SETTING = `wsl2:${VM_VERSIONS.codex}:${VM_VERSIONS.pi}`;
 

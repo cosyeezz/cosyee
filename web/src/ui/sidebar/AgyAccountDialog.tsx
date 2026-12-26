@@ -7,13 +7,13 @@ import { useEffect, useRef, useState, type ReactNode } from 'react';
 import type { AccountLogin } from '@cosyee/shared';
 import { api, ApiError } from '../../core/api';
 import { Button, Dialog, TextField, type DialogHandle } from '../kit';
-import { useVmMode } from '../../core/features';
 import { needsNetwork } from '../network/open';
 import { DialogError, KEEP_FORM, KEEP_LOGIN, LoginLead, NeedNetworkFooter, NeedNetworkText } from './accountDialogParts';
 import { Field } from './Field';
 import { LoginLinkActions, vmLoginProfile } from './LoginLinkActions';
 
 export interface AgyAccountDialogProps {
+  place?: 'host' | 'vm';
   /** 重新登录的账号；不传 = 添加新账号 */
   relogin?: { id: string; title: string; active: boolean };
   /** 打开时已有进行中的登录：接着显示它 */
@@ -34,12 +34,12 @@ const VERIFY_POLL_MS = 350;
 const msg = (e: unknown) => (e instanceof Error ? e.message : String(e));
 const pending = (l: AccountLogin | null) => !!l && (l.status === 'starting' || l.status === 'waiting');
 
-export function AgyAccountDialog({ relogin, resume, onClose, onDone, onSwitch, targetSeg, enter }: AgyAccountDialogProps) {
+export function AgyAccountDialog({ place, relogin, resume, onClose, onDone, onSwitch, targetSeg, enter }: AgyAccountDialogProps) {
   // 接续某个账号的重新登录时，即使未显式传 relogin 也保留其 accountId，确保标题与失败重试都指向原账号
   const [reloginId, setReloginId] = useState(relogin?.id ?? (resume && pending(resume) && resume.accountId ? resume.accountId : null));
-  /** 虚拟机模式先登记账号、选好网络再登录：刚登记的账号重试时不能再建一个 */
+  /** 虚拟机账号先登记再选网络，重试登录时不能重复创建 */
   const [added, setAdded] = useState(false);
-  const vmMode = useVmMode();
+  const guest = place === 'vm';
 
   const [label, setLabel] = useState('');
   const reloginTitle = relogin?.title ?? (added ? label.trim() || '新账号' : reloginId);
@@ -63,7 +63,7 @@ export function AgyAccountDialog({ relogin, resume, onClose, onDone, onSwitch, t
     setCode('');
     doneFired.current = false;
     try {
-      const l = await api.startAgyLogin(reloginId ? { accountId: reloginId } : { label: label.trim() });
+      const l = await api.startAgyLogin(reloginId ? { accountId: reloginId } : { label: label.trim(), place });
       if (!reloginId && l.status === 'failed' && l.accountId) {
         setReloginId(l.accountId);
         setAdded(true);
@@ -162,7 +162,7 @@ export function AgyAccountDialog({ relogin, resume, onClose, onDone, onSwitch, t
         {targetSeg}
         <div className={`cz-adlg__pane${enter === false ? ' cz-adlg__swap' : ''}`}>
           <p className="cz-adlg__text">
-            {vmMode
+            {guest
               ? '添加后先给账号选择网络，再登录 Google 账号。'
               : '会生成登录链接，可在无痕窗口中登录另一个 Google 账号，再把页面上的授权码粘贴回来。'}
           </p>
@@ -187,7 +187,7 @@ export function AgyAccountDialog({ relogin, resume, onClose, onDone, onSwitch, t
       <>
         <Button disabled={busy} onClick={close}>取消</Button>
         <Button variant="primary" disabled={busy} onClick={() => void start()}>
-          {busy ? '正在启动…' : reloginId ? '重试' : vmMode ? '添加账号' : '获取登录链接'}
+          {busy ? '正在启动…' : reloginId ? '重试' : guest ? '添加账号' : '获取登录链接'}
         </Button>
       </>
     );

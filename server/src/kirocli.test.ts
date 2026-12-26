@@ -537,17 +537,4 @@ describe('组件', () => {
     await expect(custom.update()).rejects.toThrow();
     custom.dispose();
   });
-
-  it('虚拟机模式返回固定版本，不查本机、不联网、不能升级', async () => {
-    const resolveKiroCli = vi.fn(() => null);
-    const runCommand = vi.fn();
-    const fetchFn = vi.fn();
-    const cli = new KiroCli({ guestVersion: () => '3.14.0', resolveKiroCli, runCommand: runCommand as never, fetch: fetchFn as never });
-    expect(cli.installed()).toBe(true);
-    cli.prefetchVersion();
-    expect(await cli.check()).toMatchObject({ installed: true, version: '3.14.0', updateAvailable: false });
-    await expect(cli.update()).rejects.toMatchObject({ status: 409 });
-    for (const fn of [resolveKiroCli, runCommand, fetchFn]) expect(fn).not.toHaveBeenCalled();
-    cli.dispose();
-  });
 });
