@@ -57,6 +57,11 @@ export interface AdapterLoginOutcome {
   identityHash: string | null;
   /** 仅用于 duplicate 提示的邮箱（可选，绝不写日志） */
   emailHint?: string | null;
+  /**
+   * 重登要换入新凭据时提供：异步备好新旧文件并换入，再同步调用一次 commit 写库；
+   * commit 抛错必须把旧凭据恢复原样后原样抛出。新账号直接登录在最终目录，不提供。
+   */
+  swapCredentials?(commit: () => void): Promise<void>;
   /** 同步提交之后刷新缓存和通知；失败不得回滚已提交的凭据或账号行。 */
   afterCommit?(): void;
   /** 建议显示名 */

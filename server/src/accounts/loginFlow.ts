@@ -1179,6 +1179,7 @@ export class LoginFlowManager {
           }
         };
 
+        const warnings: string[] = [];
         const finalAccountId = await withNetworkBindingRollback(
           {
             readNetworkBinding: this.deps.readNetworkBinding,
@@ -1189,24 +1190,40 @@ export class LoginFlowManager {
           vmRef,
           flow.route,
           assertCommitAllowed,
-          () => {
-            // 核对与写库之间不得有 await
-            assertCommitAllowed();
-            const returnedId = this.deps.commitOutcome({
-              kind: flow.kind,
-              accountId: requestedId,
-              dir,
-              place: flow.route.place,
-              label,
-              outcome,
-              replaces: targets.map(t => t.key),
-            });
-            return typeof returnedId === 'string' && returnedId.trim() ? returnedId.trim() : requestedId;
+          async () => {
+            const committed: { id: string | null } = { id: null };
+            const commit = (): void => {
+              if (committed.id !== null) throw fault('INTERNAL', '同一次登录不能重复写入账号库');
+              // 核对与写库之间不得有 await
+              assertCommitAllowed();
+              const returnedId = this.deps.commitOutcome({
+                kind: flow.kind,
+                accountId: requestedId,
+                dir,
+                place: flow.route.place,
+                label,
+                outcome,
+                replaces: targets.map(t => t.key),
+              });
+              committed.id = typeof returnedId === 'string' && returnedId.trim() ? returnedId.trim() : requestedId;
+            };
+            if (outcome.swapCredentials) {
+              try {
+                await outcome.swapCredentials(commit);
+              } catch (err) {
+                // 已写库就以成功为准，换凭据的收尾失败只提示
+                if (committed.id === null) throw err;
+                warnings.push('账号已保存，但登录凭据的收尾清理失败');
+              }
+            } else {
+              commit();
+            }
+            if (committed.id === null) throw fault('INTERNAL', '登录凭据已换入但没有写入账号库');
+            return committed.id;
           },
         );
 
         // 写库成功后再清除暂存标记；若删标记失败绝不回退为 failed，仅记 warning 并进入 done
-        const warnings: string[] = [];
         try { outcome.afterCommit?.(); }
         catch { warnings.push('账号已保存，但刷新账号状态失败'); }
         if (flow.pendingWarning) {

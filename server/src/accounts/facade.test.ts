@@ -30,6 +30,7 @@ import { AccountDatabase, type AccountChange } from './database.js';
 import { Accounts } from './index.js';
 import { StateStore } from '../workspaces.js';
 import { API_FILE } from './api-config.js';
+import { replaceAuthFiles } from './fs.js';
 import { sanitizeLoginMessage } from './loginFlow.js';
 import { cleanupStagingDirs, commitStagedAccount, hasStagingMarker, LOGIN_STAGING_MARKER } from './loginStaging.js';
 import { createRouteResolver, ROUTE_HOST_ONLY_ENGINES } from './route.js';
@@ -3679,6 +3680,77 @@ describe('返工 5：独立复核必修项与补测', () => {
       expect(r.vmLifecycle.activeLeases(), issue).toBe(0);
       await expect(r.facade.setRoute('orig', vmNode, 'claude'), issue).resolves.toMatchObject({ status: 'updated' });
     }
+  });
+
+  it('重登换凭据：换入途中同步写库，写库失败、没写库都恢复旧凭据，写库后收尾出错仍算成功', async () => {
+    for (const step of ['成功', '写库失败', '没有写库', '收尾失败', '重复写库'] as const) {
+      const r = createReviewRig();
+      r.add('orig', 'vm');
+      const target = createTempDir();
+      const fresh = createTempDir();
+      tempRoots.push(target, fresh);
+      fs.writeFileSync(path.join(target, 'auth.json'), 'old');
+      fs.writeFileSync(path.join(fresh, 'auth.json'), 'new');
+      const read = () => fs.readFileSync(path.join(target, 'auth.json'), 'utf8');
+      const { flowId } = r.facade.startLogin({ kind: 'claude', route: { place: 'vm', via: 'direct' }, accountId: 'orig' });
+      await waitFor(() => r.driver.logins[0]);
+      const d = r.driver.logins[0]!;
+      let commits = 0;
+      let seen = '';
+      d.resolve({
+        dir: d.ctx.dir,
+        identityHash: r.hash,
+        commitAccount: params => {
+          commits += 1;
+          seen = read();
+          if (step === '写库失败') throw new Error('sqlite busy');
+          return reloginCommit(r.db)(params);
+        },
+        swapCredentials: async commit => {
+          await replaceAuthFiles(fresh, target, ['auth.json'], 'auth.json', () => {
+            if (step === '没有写库') throw new Error('未写库');
+            commit();
+            if (step === '重复写库') expect(commit).toThrow('不能重复');
+          });
+          if (step === '收尾失败') throw new Error('cleanup failed');
+        },
+      });
+      await waitFor(() => ['done', 'failed'].includes(r.facade.getLogin(flowId)?.status ?? ''));
+      const ok = step !== '写库失败' && step !== '没有写库';
+      expect(r.facade.getLogin(flowId)?.status, step).toBe(ok ? 'done' : 'failed');
+      expect(read(), step).toBe(ok ? 'new' : 'old');
+      expect(commits, step).toBe(step === '没有写库' ? 0 : 1);
+      if (commits) expect(seen, step).toBe('new');
+      expect(r.facade.getLogin(flowId)?.warning ?? null, step).toBe(step === '收尾失败' ? '账号已保存，但登录凭据的收尾清理失败' : null);
+      expect(r.vmLifecycle.activeLeases(), step).toBe(0);
+    }
+  });
+
+  it('重登换凭据期间服务关闭超时：不写库并恢复旧凭据', async () => {
+    const r = createReviewRig({ cleanupTimeoutMs: 60 });
+    r.add('orig', 'vm');
+    const { flowId } = r.facade.startLogin({ kind: 'claude', route: { place: 'vm', via: 'direct' }, accountId: 'orig' });
+    await waitFor(() => r.driver.logins[0]);
+    const d = r.driver.logins[0]!;
+    const gate = makeGate();
+    let file = 'old';
+    let commits = 0;
+    d.resolve({
+      dir: d.ctx.dir,
+      identityHash: r.hash,
+      commitAccount: () => { commits += 1; },
+      swapCredentials: async commit => {
+        file = 'new';
+        await gate.wait;
+        try { commit(); } catch (err) { file = 'old'; throw err; }
+      },
+    });
+    await waitFor(() => file === 'new');
+    await r.facade.dispose();
+    gate.release();
+    await waitFor(() => file === 'old');
+    expect(commits).toBe(0);
+    expect(r.facade.getLogin(flowId)?.status).toBe('failed');
   });
 
   it('返工 6：账号被占用时改出口、移除、重登、换位置一律可稍后重试，登录占用带流程编号', async () => {
