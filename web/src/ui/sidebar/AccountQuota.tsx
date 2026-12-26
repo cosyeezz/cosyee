@@ -7,7 +7,6 @@
 import type { CSSProperties, ReactNode } from 'react';
 import type { AgyQuota, CodeBuddyCredits, CodeBuddyQuotaObserved, CodexQuota, DshAccountEntry, DshQuota, DshWallet, KiroBalance, QuotaRemainTone, UsageInfo, UsageSeverity } from '@cosyee/shared';
 import { clampQuotaPercent, classifyAgyWindow, CODEBUDDY_CNY_PER_CREDIT, codexWindowLabel, quotaRemainTone, quotaSeverity } from '@cosyee/shared';
-export { codexWindowLabel };
 import { formatCredits, formatCreditsDelta } from '../checkin/credits';
 import { limitShortTitle, resetShort } from '../usage/format';
 import { formatAbsoluteTime, formatRelativeTime } from './formatTime';
