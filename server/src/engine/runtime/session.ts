@@ -13,7 +13,7 @@ import type { SessionSpec } from '../spec.js';
 import { formatCardReply } from '../shared/planReply.js';
 import { accountKey, asFault, resolveResources, supported, userFrame } from './common.js';
 import { CompactionWatchdog } from './compactionWatchdog.js';
-import { HeldQueue } from './heldQueue.js';
+import type { EnginePort } from './deliveryLane.js';
 import { configure, invoke, settleRewind } from './operations.js';
 import { SessionEvents } from './events.js';
 import { StartAttempt } from './startAttempt.js';
@@ -32,12 +32,6 @@ function nativeUserId(entry: unknown) {
 }
 
 const REQUEST_SAVE_ERROR = '待答状态保存失败，请修复存储后再继续。';
-
-function reservationError(cause: unknown, messageId: string) {
-  return fault('INTERNAL', '消息投递预留失败，本次未发送，请从队列重试。', {
-    cause, retryable: true, detail: { phase: 'delivery-reservation', sent: false, messageId },
-  });
-}
 
 // prompt 在受理前拒绝可重试；传输中断、超时或缺少回执并不证明驱动拒收。
 function rejectedBeforeReceipt(error: unknown) {
@@ -113,15 +107,6 @@ export class Session implements EngineSession {
   private selectable?: EngineQueueItem[];
   private hasBlocked = false;
   private hasRestartHeld = false;
-  private heldRevision = 0;
-  readonly compactHeld = new HeldQueue({
-    items: () => this.activeQueue,
-    commit: (before, after, beforePublish) => this.commitHeld(before, after, beforePublish),
-    schedule: () => this.schedule(),
-    idle: item => this.deliverable(item) && !this.steering.has(item.messageId) && !this.submitting(item.messageId)
-      && !this.unknown.has(item.messageId)
-      && !(this.persistent && this.store.receipts.protectedId(this.sessionId, item.messageId)),
-  });
   private temporaryCompaction: unknown;
   private queueHeld = false;
   private queueRecovery?: QueueRecovery;
@@ -333,7 +318,10 @@ export class Session implements EngineSession {
     return this.stream.events(after, o?.signal);
   }
   egress(info: EgressInfo) { this.stream.publish('egress', info); this.changed(); }
-  invalidate() { this.invalid = true; this.compaction.reset(); this.compactBase = undefined; this.stream.finish(); }
+  invalidate() {
+    if (this.persistent) this.registry.mailbox.detach(this.sessionId);
+    this.invalid = true; this.compaction.reset(); this.compactBase = undefined; this.stream.finish();
+  }
 
   // 核对和局部写回共用写锁。只有暂扣标记也已提交，才允许退出后的新句柄接管。
   private writeBound(work: (saved: RecordData) => void, deferFailure = false, expected = this.record,
@@ -422,22 +410,24 @@ export class Session implements EngineSession {
     this.saveContext();
   }
 
-  // 未入库的消息既不加入内存队列，也不能进入预留。即使随后切回原号也不重投。
-  private enqueueBound(item: EngineQueueItem) {
-    this.checkWritable();
-    if (!this.store.enqueueBound(this.sessionId, item, this.record)) {
-      this.writeBound(() => {}, false, this.record, this.record, true);
-    }
-  }
-
   /** 有一次回退没等到结果，处理别的操作前要先结清 */
   unsettledRewind = false;
 
   refreshQueue() {
     const next = this.registry.mailbox.projection(this.sessionId);
+    const previous = new Map(this.current.queue.map(item => [item.messageId, item]));
+    const items = next.queue.filter(item => !this.unsavedSteers.has(item.messageId)).map(item => {
+      const held = this.unknown.get(item.messageId);
+      if (held && !next.unknown.has(item.messageId) && this.registry.mailbox.isDelivering(held.attempt)) {
+        next.unknown.set(item.messageId, held);
+        return held.item;
+      }
+      const old = previous.get(item.messageId);
+      return old && !next.unknown.has(item.messageId) && isDeepStrictEqual(old, item) ? old : item;
+    });
     this.unknown = next.unknown;
     this.unsent = next.unsent;
-    this.queue(next.queue, true);
+    this.queue(items, true);
   }
 
   saveConfiguration(record: RecordData, apply: (saved: RecordData) => void) {
@@ -708,65 +698,6 @@ export class Session implements EngineSession {
     this.hasRestartHeld = this.hasBlocked && items.some(item => item.heldReason === 'restart');
   }
 
-  private commitHeld(before: readonly EngineQueueItem[], after: EngineQueueItem[], beforePublish: () => void) {
-    this.checkWritable();
-    if (before !== this.activeQueue) throw fault('CONFLICT', '队列已变更');
-    if (this.selectable) {
-      // 暂扣只会原位更新、删除或在末尾追加。按原位置合回不可参与放行的输入。
-      const changes = new Map(after.map(item => [item.messageId, item] as const));
-      const merged: EngineQueueItem[] = [];
-      before = this.current.queue;
-      for (const item of before) {
-        const replacement = changes.get(item.messageId);
-        if (this.unsent?.has(item.messageId)) {
-          if (replacement) throw fault('CONFLICT', '消息已受理');
-          merged.push(item);
-        } else if (replacement) {
-          merged.push(replacement);
-          changes.delete(item.messageId);
-        }
-      }
-      after = merged.concat([...changes.values()]);
-    }
-    const old = new Map(before.map(item => [item.messageId, item] as const));
-    const next = new Map(after.map(item => [item.messageId, item] as const));
-    const pending = this.pending;
-    if (pending && ((pending.queued && next.get(pending.item.messageId) !== pending.item)
-        || pending.batch?.some(item => next.get(item.messageId) !== item))) {
-      throw fault('CONFLICT', '消息正在投递');
-    }
-    const { sessionId } = this;
-    let added = false;
-    if (this.persistent) {
-      this.store.transaction(() => {
-        for (const id of old.keys()) if (!next.has(id)) this.store.acknowledge(sessionId, id);
-        for (const [id, item] of next) {
-          const previous = old.get(id);
-          if (!previous) {
-            if (this.store.seen(sessionId, id)) throw fault('CONFLICT', '消息已受理');
-            this.store.enqueue(sessionId, item);
-            added = true;
-          } else if (previous !== item && !this.store.updatePending(sessionId, previous, item)) {
-            throw fault('CONFLICT', '暂扣消息已变更');
-          }
-        }
-      });
-    } else {
-      for (const id of next.keys()) {
-        if (!old.has(id) && this.temporaryIds.has(id)) throw fault('CONFLICT', '消息已受理');
-      }
-      for (const id of next.keys()) {
-        if (old.has(id)) continue;
-        this.temporaryIds.add(id);
-        added = true;
-      }
-    }
-    // 写入成功后先清票，通知可同步重入，返回后不能再改票据或队列。
-    beforePublish();
-    if (added) this.heldRevision++;
-    this.queue(after, true);
-  }
-
   private queue(items: EngineQueueItem[], refreshHeld = this.hasBlocked, recovery?: QueueRecovery) {
     const active = this.selectQueue(items);
     if (refreshHeld) this.indexHeld(active);
@@ -1008,12 +939,12 @@ export class Session implements EngineSession {
     // 结束或失联都不是未读证明。只解除本代占用，原件仍由未决凭证保护。
     const queue = this.persistent && this.current.queue.map(item => {
       const pending = this.steering.get(item.messageId);
-      if (!pending?.claim || pending.item !== item) return item;
+      if (!pending?.claim) return item;
       this.finishClaim(pending.claim);
       return this.projectUnknown(pending.claim.attempt, item);
     });
     if (queue) for (const pending of this.steering.values()) {
-      if (!pending.outsideQueue || !pending.claim) continue;
+      if (!pending.outsideQueue || !pending.claim || this.unknown.has(pending.item.messageId)) continue;
       this.finishClaim(pending.claim);
       queue.push(this.projectUnknown(pending.claim.attempt, pending.item));
     }
@@ -1073,8 +1004,7 @@ export class Session implements EngineSession {
     this.changed();
     if (this.autoTurn) this.restorePlanSoon();
     if (!this.stopping) {
-      if (this.activeQueue.length || this.restart) this.schedule();
-      else if (this.persistent) this.registry.mailbox.wakeHead(this.sessionId);
+      this.wake();
     }
   }
 
@@ -1225,7 +1155,7 @@ export class Session implements EngineSession {
       if (!this.resuming || this.pendingStops || this.engine.closing || this.suspended) return;
       if (!this.live) await this.start();
       this.resuming = false;
-      await this.pump();
+      this.wake();
     }).catch(e => {
       if (this.invalid || this.engine.closing) return;
       const { error } = asFault(e);
@@ -1355,7 +1285,7 @@ export class Session implements EngineSession {
       }
       case 'steer.consumed': {
         const pending = this.steering.get(event.data.messageId);
-        if (pending && this.current.turn?.turnId === pending.turnId && (pending.outsideQueue || this.current.queue.includes(pending.item))) {
+        if (pending && this.current.turn?.turnId === pending.turnId && (pending.outsideQueue || this.current.queue.some(q => q.messageId === pending.item.messageId))) {
           const { item, turnId, claim } = pending;
           pending.consumed = true;
           this.steering.delete(item.messageId);
@@ -1749,7 +1679,12 @@ export class Session implements EngineSession {
     }
   }
 
-  warm() { return this.serial(async () => { await this.start(); this.queueHeld = false; await this.pump(false); }); }
+  warm() { return this.serial(async () => {
+    await this.start();
+    this.queueHeld = false;
+    if (this.persistent) await this.registry.mailbox.resumeQueue(this.sessionId, this.enginePort(), false);
+    else await this.nextTemporary();
+  }); }
 
   private message(item: EngineQueueItem): DriverMessage {
     const rendered = this.renderInput?.(item);
@@ -1938,28 +1873,7 @@ export class Session implements EngineSession {
     if (reserved) {
       delivery.claim = reserved;
       this.registry.mailbox.beginAttempt(reserved.attempt);
-    } else if (this.persistent) {
-      const { sessionId } = this;
-      if (this.live !== live) throw fault('TRANSPORT_LOST', '引擎已退出');
-      if (queued && !this.current.queue.includes(item)) throw fault('CONFLICT', '队列已变更');
-      if (this.blockedDelivery()) throw fault('CONFLICT', '消息暂扣中');
-      // 普通直发先登记输入。受信批次头只在收据中预留，开轮后才登记。
-      const direct = !queued && batch === undefined;
-      const binding = JSON.stringify([accountKey(this.record.account), this.record.cwd]);
-      if (direct) this.enqueueBound(item);
-      let claim: DeliveryClaim | false = false;
-      try {
-        claim = this.registry.mailbox.reservePrepared(sessionId, turnId, item, 'prompt', { origin, binding });
-      } catch (cause) {
-        throw reservationError(cause, item.messageId);
-      } finally {
-        // 直发尚不可见，失败时补到原队首；已排队项不移动，也不走驱动拒收清理。
-        if (!claim && direct) this.queue([item, ...this.current.queue], true);
-      }
-      if (!claim) throw fault('CONFLICT', '消息已变更或正在投递');
-      delivery.claim = claim;
-      this.registry.mailbox.beginAttempt(claim.attempt);
-    }
+    } else if (this.persistent) throw fault('INTERNAL', '持久消息缺少信箱预留');
     this.pending = delivery;
     const unconfirmed = () => !delivery.accepted;
     try {
@@ -2021,77 +1935,90 @@ export class Session implements EngineSession {
     return { state: 'started', turnId };
   }
 
-  schedule() {
-    if (!this.activeQueue.length && !this.restart) return;
-    let warned = false;
-    void this.serial(() => this.pump(true, () => { warned = true; })).catch((e) => {
-      if (!warned && !this.invalid && !this.engine.closing) {
-        this.stream.publish('notice', { level: 'warn', message: asFault(e).message, code: asFault(e).code });
-      }
-    });
-  }
-
-  private async pump(allowRecovery = true, onUnconfirmed?: () => void) {
-    if (this.suspended || this.failedStart || this.busy || this.unknown.size || !this.live) return;
+  private wake() {
     if (this.restart) {
-      await this.start();
-      // 换进程期间提交的撤回、换号和新消息排在本次之后，先让它们执行，再决定发哪一条。
-      this.schedule();
-      return;
-    }
-    if (!this.activeQueue.length || this.queueHeld) return;
-    // 预热自己不续发暂扣项，也不能用掉已授权的资格，交给排在后面的泵送。
-    if (!allowRecovery && this.idleRecovery) {
-      this.schedule();
-      return;
-    }
-    // 先取走资格，拒收或启动失败不能留给下一次 pump。普通队首也要传递到后续暂扣项。
-    const recovery = this.queueRecovery;
-    this.queueRecovery = undefined;
-    const continuation = allowRecovery && recovery && this.currentRecovery(recovery) ? recovery : undefined;
-    await this.pumpQueued({ continuation, onUnconfirmed });
+      void this.serial(async () => { await this.start(); this.wake(); }).catch(e => this.warnDelivery(e));
+    } else if (this.persistent) this.registry.mailbox.wakeHead(this.sessionId);
+    else if (this.current.queue.length) void this.serial(() => this.nextTemporary()).catch(e => this.warnDelivery(e));
   }
 
-  private async pumpQueued(options: { cold?: (live?: DriverSession) => boolean; continuation?: QueueRecovery; onUnconfirmed?: () => void }) {
-    const { cold, onUnconfirmed } = options;
-    let { continuation } = options;
-    await this.registry.mailbox.pumpHead<DriverSession>(this.sessionId, {
-      items: () => this.activeQueue,
-      persistent: this.persistent,
-      binding: JSON.stringify([accountKey(this.record.account), this.record.cwd]),
-      allowed: (item, live) => {
-        if (cold) {
-          if (!cold(live)) return false;
-          if (live) {
-            if (this.recoveryCheck && !this.verifyRecovery(this.recoveryCheck)) return false;
-            this.recoveryCheck = undefined;
-            const { record, generation } = this;
-            continuation = { queue: this.current.queue, live, generation, record,
-              account: accountKey(record.account), cwd: record.cwd };
-          }
+  private async nextTemporary() {
+    const head = this.current.queue[0];
+    if (head && !this.busy && !this.suspended && this.live && this.deliverable(head)) await this.prompt(head, true);
+  }
+
+  private warnDelivery(e: unknown) {
+    if (!this.invalid && !this.engine.closing) {
+      this.stream.publish('notice', { level: 'warn', message: asFault(e).message, code: asFault(e).code });
+    }
+  }
+
+  private enginePort(cold?: (live?: DriverSession) => boolean, replyTo?: string, onlyTurn?: EngineEventMap['turn.start']): EnginePort {
+    const { record, registry, sessionId } = this;
+    const binding = JSON.stringify([accountKey(record.account), record.cwd]);
+    const valid = () => registry.isCurrent(this) && record === this.record && !this.suspended && !this.unknown.size
+      && binding === JSON.stringify([accountKey(record.account), record.cwd]);
+    return {
+      binding, valid,
+      write: work => {
+        this.checkWritable();
+        const matched = this.store.transaction(() => {
+          if (record !== this.record || !registry.isCurrent(this) || !this.store.matchesSession(record)) return false;
+          work();
           return true;
-        }
-        return !this.busy && !this.suspended && !this.queueHeld && !this.blockedDelivery()
-          && (!continuation || this.currentRecovery(continuation))
-          && (this.deliverable(item) || (!!continuation && this.recoverableHeld(item)));
+        });
+        if (!matched) this.writeBound(() => {}, false, record, record, true);
       },
-      prepare: async item => {
-        if (cold) {
-          this.queueHeld = true;
-          this.queueRecovery = undefined;
+      serial: work => this.serial(work), warn: e => this.warnDelivery(e),
+      prepare: async (item, urgent, recovering) => {
+        if (!valid() || (recovering && !cold?.())) return;
+        if (this.busy && !urgent) {
+          const live = this.live;
+          const turn = this.current.turn;
+          if (!live || !turn || item.mode !== 'steer' || !this.steerable || this.attemptedSteers.has(item.messageId)
+              || (onlyTurn && turn !== onlyTurn)) return;
+          const turnId = turn.turnId;
+          return {
+            steer: { steerOwner: this.steerToken(live, turnId), steerTurnId: turnId },
+            ready: () => valid() && this.live === live && this.current.turn === turn && this.steerable,
+            deliver: claim => this.steer(live, turnId, item, !!onlyTurn, claim),
+          };
         }
-        const live = cold ? await this.startFor('recovery', true) : await this.start();
+        if (this.busy) {
+          await this.live!.interrupt();
+          if (this.busy) await this.stop();
+        }
+        if (recovering) this.queueHeld = true;
+        const live = recovering ? await this.startFor('recovery', true) : await this.start();
         if (!live) return;
         this.checkDelivery();
         this.checkWritable();
         const switching = this.alignPlan(live, item);
         if (switching) await switching;
-        this.checkDelivery();
-        this.checkWritable();
-        if (this.live === live) return live;
+        let warned = false;
+        return {
+          ready: () => {
+            this.checkDelivery();
+            this.checkWritable();
+            if (recovering) {
+              const ok = cold?.(live);
+              if (this.recoveryCheck && !this.verifyRecovery(this.recoveryCheck)) return false;
+              this.recoveryCheck = undefined;
+              if (!ok) return false;
+            }
+            return valid() && this.live === live && !this.busy;
+          },
+          deliver: async (claim, direct) => {
+            try { return await this.deliver(live, item, !direct, undefined, direct ? replyTo : undefined, () => { warned = true; }, claim); }
+            catch (e) {
+              if (this.autoTurn && !this.busy) this.restorePlanSoon();
+              if (warned && !direct && !recovering) return { state: 'queued' };
+              throw e;
+            }
+          },
+        };
       },
-      deliver: (item, live, claim) => this.deliver(live, item, true, { live, continuation }, undefined, onUnconfirmed, claim),
-    });
+    };
   }
 
   // 第二个参数仅供本机到期重试使用，不进入 EngineSession 或 Link。
@@ -2195,7 +2122,7 @@ export class Session implements EngineSession {
     if (!this.activeQueue.length) return Promise.resolve();
     const cold = this.recoveryGuard(allowed);
     return this.serial(async () => {
-      try { await this.pumpQueued({ cold }); }
+      try { await this.registry.mailbox.resumeQueue(this.sessionId, this.enginePort(cold), true); }
       finally { await this.finishRecovery(); }
     });
   }
@@ -2238,32 +2165,16 @@ export class Session implements EngineSession {
       throw fault('INVALID_ARGUMENT', '消息参数无效');
     }
     if (this.failedStart?.unconfirmed.has(id) || this.unknown.has(id) || this.pending?.item.messageId === id
-        || this.compactHeld.hasProvisional(id)
         || (this.persistent ? this.store.seen(this.sessionId, id) : this.temporaryIds.has(id))) return { state: 'duplicate' };
     this.checkDelivery();
     if (this.live) this.registry.placement.check(this.record.account, this.target);
     if (input.mode === 'steer') supported(this.engine.has('steer'));
     if (input.content.some((part) => part.type === 'image')) supported(this.engine.has('images'));
-    const revision = this.heldRevision;
-    // 冷开未决时只把后项原序入队，不为排队启动新一代驱动。
-    const live = this.unknown.size && !this.failedStart ? this.live : await this.start();
-    this.checkDelivery();
-    this.checkWritable();
-    // 仅在等待期间新增过暂扣时复查历史，普通提交仍只查一次 seen。
-    if (this.compactHeld.hasProvisional(id) || (revision !== this.heldRevision
-        && (this.persistent ? this.store.seen(this.sessionId, id) : this.temporaryIds.has(id)))) return { state: 'duplicate' };
-    if (steerOnly && (!live || !this.steerable || this.current.turn !== onlyTurn || this.unknown.size)) {
-      throw fault('CONFLICT', '回合已结束');
-    }
     const item = structuredClone({ ...input, mode: input.mode ?? 'queue', at: Date.now() });
-    // 放行和本次入队一起提交，写入失败时旧消息仍保持暂扣。
-    if (this.hasRestartHeld && (item.source === undefined || item.source === 'user')
-        && this.compactHeld.releaseRestart(item)) {
-      this.schedule();
-      return { state: 'queued' };
-    }
-    const behindHeld = this.hasBlocked;
-    if (!this.persistent) this.temporaryIds.add(id);
+    if (this.persistent) return this.registry.mailbox.submit(this.sessionId, item, this.enginePort(undefined, replyTo, onlyTurn), steerOnly, token);
+    const live = await this.start();
+    this.checkDelivery();
+    this.temporaryIds.add(id);
     if (!this.busy && !this.activeQueue.length) {
       try {
         // 无 ready 的本机回退仍走普通输入路径，不能凭 source 或客户端字段获得系统头资格。
@@ -2275,38 +2186,19 @@ export class Session implements EngineSession {
         throw e;
       }
     }
-    const steerTurn = item.mode === 'steer' ? this.current.turn : undefined;
-    if (!steerOnly) {
-      if (this.persistent) this.enqueueBound(item);
-      this.queue([...this.current.queue, item], false, this.idleRecovery);
-    }
-    // 暂扣后的消息不能借立即发送或插话越过。
-    if (behindHeld) {
-      this.schedule();
-      return { state: 'queued' };
-    }
+    if (!steerOnly) this.queue([...this.current.queue, item], false);
     if (item.mode === 'now') return this.urgent(item);
-    if (item.mode === 'steer' && this.current.turn && live) {
-      this.checkWritable();
+    if (item.mode === 'steer' && this.current.turn) return this.steer(live, this.current.turn.turnId, item, steerOnly);
+    this.wake();
+    return { state: 'queued' };
+  }
+
+  private async steer(live: DriverSession, turnId: string, item: EngineQueueItem, steerOnly: boolean, claim?: DeliveryClaim): Promise<SendResult> {
+      const id = item.messageId;
       supported(live.steer);
-      const turnId = this.current.turn.turnId;
       const message = this.message(item);
-      let claim: DeliveryClaim | undefined;
-      if (this.persistent) {
-        if (this.live !== live || this.current.turn !== steerTurn) throw fault('TRANSPORT_LOST', '引擎回合已变更');
-        if (this.unknown.size || (!steerOnly && !this.current.queue.includes(item))) throw fault('CONFLICT', '消息暂扣中');
-        const binding = JSON.stringify([accountKey(this.record.account), this.record.cwd]);
-        const owner = this.steerToken(live, turnId);
-        let reserved: DeliveryClaim | false;
-        try {
-          reserved = this.registry.mailbox.reservePrepared(this.sessionId, randomUUID(), item, 'steer', {
-            steerOwner: owner, steerTurnId: turnId, binding, steerOnly,
-          });
-        } catch (cause) {
-          throw reservationError(cause, id);
-        }
-        if (!reserved) throw fault('CONFLICT', '消息已变更或正在投递');
-        claim = reserved;
+      if (claim) {
+        this.attemptedSteers.add(id);
         this.registry.mailbox.beginAttempt(claim.attempt);
       }
       const pending = { turnId, item, claim, consumed: false, outsideQueue: steerOnly };
@@ -2319,7 +2211,7 @@ export class Session implements EngineSession {
           if (!pending.consumed && isNotSent(e) && this.returnSteer(pending, drop)) {
             if (drop) throw e;
             // 回合正在收尾或压缩，留到下一轮发。
-            this.schedule();
+            this.wake();
             return { state: 'queued' };
           }
           if (!pending.consumed) throw e;
@@ -2330,9 +2222,6 @@ export class Session implements EngineSession {
         }
       }
       return { state: 'steered', turnId };
-    }
-    this.schedule();
-    return { state: 'queued' };
   }
 
   /** 插话确定没有发出。解除占用，放回队列或整条拒收 */
@@ -2348,8 +2237,9 @@ export class Session implements EngineSession {
     });
     this.finishClaim(claim);
     this.steering.delete(id);
+    if (drop) this.attemptedSteers.delete(id);
     this.unknown.delete(id);
-    const own = (q: EngineQueueItem) => q === item || q === held?.item;
+    const own = (q: EngineQueueItem) => q.messageId === id;
     this.queue(drop ? this.current.queue.filter(q => !own(q)) : this.current.queue.map(q => own(q) ? item : q), true);
     return true;
   }
@@ -2396,10 +2286,8 @@ export class Session implements EngineSession {
           || !await this.retract(id)) return false;
       // 等待撤回期间同号暂扣可能已被替换，不能撤去新对象。
       if (queue !== this.current.queue && !this.current.queue.includes(item)) return false;
-      const resume = item === this.activeQueue[0] && !this.deliverable(item);
-      if (this.persistent && !this.store.receipts.withdraw(this.sessionId, id)) return false;
-      this.queue(this.current.queue.filter(q => q !== item), this.hasBlocked, item === this.activeQueue[0] ? undefined : this.idleRecovery);
-      if (resume) this.schedule();
+      if (this.persistent) return (await this.registry.mailbox.cancel(this.sessionId, id)).ok;
+      this.queue(this.current.queue.filter(q => q !== item));
       return true;
     });
   }
@@ -2420,6 +2308,7 @@ export class Session implements EngineSession {
     this.checkUrgent(item, this.steering.has(item.messageId));
     if (!await this.retract(item.messageId)) throw fault('CONFLICT', '插话已交付');
     this.checkUrgent(item);
+    if (this.persistent) return this.registry.mailbox.sendQueued(this.sessionId, item.messageId, this.enginePort());
     if (this.busy) {
       await this.live!.interrupt();
       if (this.busy) await this.stop();
@@ -2446,7 +2335,7 @@ export class Session implements EngineSession {
     let result: SendResult | undefined;
     await this.recover(() => true, async live => {
       check();
-      result = await this.prompt(item, true, { live });
+      result = await this.registry.mailbox.sendQueued(sessionId, item.messageId, this.enginePort());
     }, false);
     if (!result) throw fault('CONFLICT', '会话已变更，消息未发出');
     return result;
@@ -2473,6 +2362,7 @@ export class Session implements EngineSession {
     this.suspended ??= this.current.turn?.turnId ?? this.prompting?.delivery.turnId;
     // 两轮之间没有回合可锁，暂扣的消息不再自动续发。
     this.queueRecovery = this.carriedRecovery = undefined;
+    if (this.persistent) this.registry.mailbox.invalidateRecovery(this.sessionId);
     return this.interrupt();
   }
 

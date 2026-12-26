@@ -567,10 +567,8 @@ export class Store {
   enqueue(s: string, item: EngineQueueItem) {
     this.sql('INSERT INTO inputs(s,id,item) VALUES(?,?,?)').run(s, item.messageId, JSON.stringify(item));
   }
-  enqueueBound(s: string, item: EngineQueueItem, expected: RecordData): boolean {
-    if (expected.ephemeral || s !== expected.sessionId) return false;
-    return this.sql(`INSERT INTO inputs(s,id,item) SELECT id,?,? FROM sessions WHERE ${sameBinding}`)
-      .run(item.messageId, JSON.stringify(item), ...bindingValues(expected)).changes > 0;
+  matchesSession(expected: RecordData): boolean {
+    return !expected.ephemeral && !!this.sql(`SELECT 1 FROM sessions WHERE ${sameBinding}`).get(...bindingValues(expected));
   }
   updatePending(s: string, expected: EngineQueueItem, next: EngineQueueItem): boolean {
     if (expected.messageId !== next.messageId) return false;

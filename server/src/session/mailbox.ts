@@ -2,7 +2,9 @@ import { randomUUID } from 'node:crypto';
 import { importQueues, migrateSends, type LegacyImportOptions, type LegacyImportReport } from './legacyImport.js';
 import { isMainEngineId } from '@cosyee/shared';
 import type { EngineQueueItem, QueueItem, QueueMode } from '@cosyee/shared';
-import { DeliveryLane } from '../engine/runtime/deliveryLane.js';
+import { DeliveryLane, type EnginePort } from '../engine/runtime/deliveryLane.js';
+import type { SendResult } from '@cosyee/shared';
+import { fault } from '../engine/contract.js';
 import type { DeliveryClaim } from '../engine/runtime/deliveryReceipts.js';
 import type { Store } from '../engine/runtime/store.js';
 import type { Accepted, HoldReason, IncomingMessage, Mailbox, Result } from './types.js';
@@ -247,7 +249,10 @@ export class SessionMailbox extends DeliveryLane implements Mailbox {
     this.now = deps.now ?? (() => Date.now());
     this.logger = deps.logger ?? console;
     // 通知回调抛错只记日志：不得让已完成的投递报失败，也不得打断投递循环
-    this.onQueueChange = this.guardCallback('队列变化', deps.onQueueChange);
+    this.onQueueChange = this.guardCallback('队列变化', (id: string) => {
+      this.onProjection?.(id);
+      deps.onQueueChange?.(id);
+    });
     this.onQueueEmpty = this.guardCallback('队列清空', deps.onQueueEmpty);
     this.onDeliveryDeferred = this.guardCallback('投递延后', deps.onDeliveryDeferred);
     this.onDeliveryUnknown = this.guardCallback('投递结果不明', deps.onDeliveryUnknown);
@@ -373,7 +378,157 @@ export class SessionMailbox extends DeliveryLane implements Mailbox {
     else if (this.routes.get(id) === 'staggered') this.routes.delete(id);
   }
 
-  invalidateRecovery(id: string) { this.credentials.delete(id); }
+  private readonly engines = new Map<string, EnginePort>();
+  private readonly localAttempts = new Set<string>();
+
+  override beginAttempt(attempt: string) {
+    super.beginAttempt(attempt);
+    this.localAttempts.add(attempt);
+  }
+  private readonly continuations = new Map<string, readonly EngineQueueItem[]>();
+  private readonly scheduled = new Set<string>();
+
+  detach(id: string) {
+    this.engines.delete(id);
+    this.invalidateRecovery(id);
+    this.scheduled.delete(id);
+  }
+
+  invalidateRecovery(id: string) {
+    this.credentials.delete(id);
+    this.continuations.delete(id);
+  }
+
+  /** 只在持有句柄串行权的引擎命令中调用。主会话 accept 不等待首投，也不撤销受理。 */
+  async submit(id: string, item: EngineQueueItem, port: EnginePort, onlyTurn: boolean, retry?: string): Promise<SendResult> {
+    const key = item.messageId;
+    let duplicate = false;
+    let behind = false;
+    let held = false;
+    port.write(() => {
+      if (this.store.seen(id, key) || this.store.receipts.stateOf(id, key)) { duplicate = true; return; }
+      if (!onlyTurn && (!item.source || item.source === 'user') && !item.meta?.auto && !item.meta?.machine) this.releaseLegacy(id);
+      const queue = this.engineItems(id);
+      behind = queue.length > 0;
+      const reasons = [...(this.sessionHolds.get(id) ?? [])].filter(r => !itemOnly(r));
+      held = reasons.length > 0 || queue.some(q => readItemHoldReasons(q).length > 0);
+      if (onlyTurn && held) throw fault('CONFLICT', '消息暂扣中');
+      this.store.enqueue(id, reasons.length ? withHoldReasons(item, reasons) : item);
+    });
+    if (duplicate) return { state: 'duplicate' };
+    this.engines.set(id, port);
+    this.onQueueChange?.(id);
+    if (!held && (!behind || item.mode !== 'queue')) {
+      const result = await this.attemptEngine(id, item, port, { first: true, onlyTurn, retry, urgent: item.mode === 'now' });
+      if (result) return result;
+    }
+    if (onlyTurn) {
+      this.rejectFirst(id, item);
+      throw fault('CONFLICT', '回合已结束');
+    }
+    if (behind && !held) this.wakeHead(id);
+    return { state: 'queued' };
+  }
+
+  private engineItems(id: string) {
+    const items = this.store.pending(id, true);
+    if (!items.length) return items;
+    const unsent = this.store.receipts.unsentBindings(id);
+    return unsent.size ? items.filter(item => !unsent.has(item.messageId)) : items;
+  }
+
+  private rejectFirst(id: string, item: EngineQueueItem) {
+    this.store.transaction(() => {
+      const current = this.store.pending(id, true).find(q => q.messageId === item.messageId);
+      if (current && sameItem(current, item) && !this.store.receipts.protectedId(id, item.messageId)) {
+        this.store.reject(id, item.messageId);
+      }
+    });
+    this.onQueueChange?.(id);
+  }
+
+  async sendQueued(id: string, messageId: string, port: EnginePort) {
+    const queue = this.store.pending(id, true);
+    const index = queue.findIndex(q => q.messageId === messageId);
+    if (index < 0) throw fault('INVALID_ARGUMENT', '消息不在队列中');
+    if (queue.slice(0, index + 1).some(q => readItemHoldReasons(q).length) || this.store.receipts.hasPending(id)) {
+      throw fault('CONFLICT', '消息暂扣中');
+    }
+    const result = await this.attemptEngine(id, queue[index]!, port, { urgent: true });
+    if (!result) throw fault('CONFLICT', '消息暂扣中或队列已变更');
+    return result;
+  }
+
+  async resumeQueue(id: string, port: EnginePort, cold: boolean) {
+    if (!port.valid() || this.store.receipts.hasPending(id)) return;
+    const queue = this.engineItems(id);
+    if (!queue.length) return;
+    const head = queue[0]!;
+    if (cold) {
+      if (queue.some(q => readItemHoldReasons(q).some(r => r !== 'restart' && r !== 'compact'))) return;
+      this.invalidateRecovery(id);
+      this.continuations.set(id, queue);
+    }
+    const permitted = this.continuations.get(id);
+    if (permitted && (!permitted.length || permitted.some((q, i) => !queue[i] || !sameItem(queue[i]!, q)))) {
+      this.invalidateRecovery(id);
+      return;
+    }
+    if (!permitted && readItemHoldReasons(head).length) return;
+    this.engines.set(id, port);
+    const result = await this.attemptEngine(id, head, port, { cold, permitted });
+    if (!result && cold && this.continuations.get(id) === permitted) this.invalidateRecovery(id);
+  }
+
+  private async attemptEngine(id: string, item: EngineQueueItem, port: EnginePort, options: {
+    first?: boolean; onlyTurn?: boolean; retry?: string; urgent?: boolean; cold?: boolean; permitted?: readonly EngineQueueItem[];
+  }): Promise<SendResult | undefined> {
+    const { first, onlyTurn, retry, urgent, cold, permitted } = options;
+    const available = () => !this.disposed && this.canPump(id) && !this.systemHeads.has(id) && !this.urgentCount.has(id)
+      && !this.liveEnvNeedsWait(id) && !this.sessionHolds.get(id)?.size
+      && (!permitted || this.continuations.get(id) === permitted);
+    if (this.preparing.has(id) || !available()) return;
+    const token = Symbol();
+    this.preparing.set(id, token);
+    let reserving = false;
+    try {
+      const prepared = await port.prepare(item, !!urgent, !!cold);
+      if (!prepared || this.preparing.get(id) !== token || !available() || !prepared.ready() || !available()) return;
+      const steer = prepared.steer;
+      if (onlyTurn && !steer) return;
+      if (!steer && this.store.receipts.hasPending(id)) return;
+      const queue = urgent ? this.store.pending(id, true) : this.engineItems(id);
+      const index = queue.findIndex(q => q.messageId === item.messageId);
+      if (index < 0 || (!urgent && !steer && index !== 0) || !sameItem(queue[index]!, item)
+          || (!permitted && queue.slice(0, index + 1).some(q => readItemHoldReasons(q).length))) return;
+      let claim: DeliveryClaim | false;
+      try {
+        reserving = true;
+        claim = this.store.receipts.reserve(id, randomUUID(), [item], steer ? 'steer' : 'prompt', {
+          binding: port.binding, ...steer, recoveryHead: permitted ? item : undefined,
+          origin: retry === undefined ? undefined : { kind: 'retry', token: retry },
+        });
+      } catch (cause) {
+        throw fault('INTERNAL', '消息投递预留失败，本次未发送，请从队列重试。', {
+          cause, retryable: true, detail: { phase: 'delivery-reservation', sent: false, messageId: item.messageId },
+        });
+      }
+      if (!claim) throw fault('CONFLICT', '消息已变更或正在投递');
+      reserving = false;
+      if (permitted) {
+        if (permitted.length > 1) this.continuations.set(id, permitted.slice(1));
+        else this.continuations.delete(id);
+      }
+      this.preparing.delete(id);
+      return await prepared.deliver(claim, !!first && !urgent);
+    } catch (error) {
+      if (permitted) this.invalidateRecovery(id);
+      if (first && !reserving && !this.store.receipts.stateOf(id, item.messageId)) this.rejectFirst(id, item);
+      throw error;
+    } finally {
+      if (this.preparing.get(id) === token) this.preparing.delete(id);
+    }
+  }
 
   recoveryPermit(id: string, instance: () => unknown) {
     this.invalidateRecovery(id);
@@ -442,7 +597,7 @@ export class SessionMailbox extends DeliveryLane implements Mailbox {
       const heads: EngineQueueItem[] = [];
       for (const { attempt, item } of blocked) {
         const index = positions.get(item.messageId);
-        if (index !== undefined && (this.activeDeliveries.has(attempt) || this.awaitingStart.has(attempt))) continue;
+        if (index !== undefined && (this.localAttempts.has(attempt) || this.activeDeliveries.has(attempt) || this.awaitingStart.has(attempt))) continue;
         const projected: EngineQueueItem = { ...item, state: 'started' };
         unknown.set(item.messageId, { attempt, item: projected });
         if (index !== undefined) queue[index] = projected;
@@ -481,6 +636,7 @@ export class SessionMailbox extends DeliveryLane implements Mailbox {
   }
 
   forget(id: string) {
+    this.detach(id);
     this.store.remove(id);
     this.generations.delete(id);
     this.pumping.delete(id);
@@ -863,7 +1019,7 @@ export class SessionMailbox extends DeliveryLane implements Mailbox {
       if (
         !head ||
         this.store.receipts.hasPending(sessionId) ||
-        this.hasBlockingHold(sessionId) ||
+        (!this.continuations.has(sessionId) && this.hasBlockingHold(sessionId)) ||
         this.liveEnvNeedsWait(sessionId)
       ) {
         return;
@@ -871,12 +1027,24 @@ export class SessionMailbox extends DeliveryLane implements Mailbox {
     } catch (e) {
       this.logger.warn(`[mailbox] 唤醒前读取状态失败，改由投递循环重新判断 (${sessionId}):`, errorText(e));
     }
-    this.schedulePump(sessionId);
+    const port = this.engines.get(sessionId);
+    if (port && this.preparing.has(sessionId) && this.continuations.has(sessionId)) return;
+    if (!port) { this.schedulePump(sessionId); return; }
+    if (this.scheduled.has(sessionId)) return;
+    this.scheduled.add(sessionId);
+    void port.serial(async () => {
+      this.scheduled.delete(sessionId);
+      if (this.engines.get(sessionId) === port) await this.resumeQueue(sessionId, port, false);
+    }).catch(error => {
+      this.scheduled.delete(sessionId);
+      port.warn(error);
+    });
   }
 
   /** 运行层提交开轮事务或失去驱动所有权后，才结束投递中的保护。 */
   override finishAttempt(sessionId: string, attempt: string): void {
     super.finishAttempt(sessionId, attempt);
+    this.localAttempts.delete(attempt);
     if (!this.awaitingStart.delete(attempt) || this.disposed) return;
     this.onQueueChange?.(sessionId);
     this.wakeHead(sessionId);

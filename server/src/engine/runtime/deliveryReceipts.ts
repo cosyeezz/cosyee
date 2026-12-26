@@ -16,7 +16,7 @@ export type DeliveryOrigin = { kind: 'interrupted'; turnId: string } | { kind: '
 
 type ReservationOptions = { origin?: DeliveryOrigin; steerOwner?: string; steerTurnId?: string; binding?: string;
   bindingConsent?: EngineQueueItem;
-  recoveryHead?: EngineQueueItem; registerSteer?: (id: string, item: EngineQueueItem) => void };
+  recoveryHead?: EngineQueueItem };
 
 // 只跟随宿主写后绑定的原对象；复制消息、客户端字段和 meta 都不能携带操作身份。
 const retries = new WeakMap<object, string>();
@@ -253,11 +253,6 @@ export class DeliveryReceipts {
     return this.atomic(() => {
       if (kind === 'steer' && steerOwner && steerTurnId) {
         this.reserveSteer(sessionId, attempt, head.messageId, steerOwner, steerTurnId);
-        // 仅本轮的插话没有可排队阶段，原件和占用要么同时提交，要么都不存在。
-        if (options.registerSteer) {
-          if (!binding || this.stateOf(sessionId, head.messageId)) throw stale;
-          options.registerSteer(sessionId, head);
-        }
       } else {
         if (origin) this.checkOrigin(sessionId, origin);
         if (origin?.kind === 'interrupted') {

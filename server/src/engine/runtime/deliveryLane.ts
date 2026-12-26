@@ -1,8 +1,22 @@
 import { randomUUID } from 'node:crypto';
-import type { EngineQueueItem } from '@cosyee/shared';
+import type { EngineQueueItem, SendResult } from '@cosyee/shared';
 import type { DeliveryClaim, DeliveryOrigin } from './deliveryReceipts.js';
 import type { Store } from './store.js';
 import { fault } from '../contract.js';
+
+/** 引擎命令已持有串行权，不能再次排入同一条串行链。 */
+export interface EnginePort {
+  binding: string;
+  write(work: () => void): void;
+  serial(work: () => Promise<void>): Promise<void>;
+  valid(): boolean;
+  warn(error: unknown): void;
+  prepare(item: EngineQueueItem, urgent: boolean, recovering: boolean): Promise<{
+    ready(): boolean;
+    steer?: { steerOwner: string; steerTurnId: string };
+    deliver(claim: DeliveryClaim, direct: boolean): Promise<SendResult>;
+  } | undefined>;
+}
 
 /** 裸引擎和宿主信箱共用同一个预留通道。运行层不依赖宿主的消息协议。 */
 export abstract class DeliveryLane {
@@ -17,6 +31,13 @@ export abstract class DeliveryLane {
   dispose() { this.disposed = true; }
 
   abstract wakeHead(sessionId: string): void;
+  abstract submit(id: string, item: EngineQueueItem, port: EnginePort, onlyTurn: boolean, retry?: string): Promise<SendResult>;
+  abstract sendQueued(id: string, messageId: string, port: EnginePort): Promise<SendResult>;
+  abstract cancel(id: string, messageId: string): Promise<{ ok: boolean }>;
+  abstract resumeQueue(id: string, port: EnginePort, cold: boolean): Promise<void>;
+  abstract invalidateRecovery(id: string): void;
+  abstract detach(id: string): void;
+  onProjection?: (id: string) => void;
   /** 在回退事务内调用，提交后再公布结果。 */
   abstract discardInputs(sessionId: string): () => void;
   abstract projection(sessionId: string): {
@@ -40,42 +61,6 @@ export abstract class DeliveryLane {
   protected canStartSystem(): boolean { return true; }
 
   protected readonly afterSystem = new Map<string, () => void>();
-
-  /** 冷恢复和换代后的续发资格只授权调用时的队首，不授权后来补进的消息。 */
-  async pumpHead<T>(id: string, port: {
-    items: () => readonly EngineQueueItem[];
-    persistent: boolean;
-    binding: string;
-    allowed: (item: EngineQueueItem, prepared?: T) => boolean;
-    prepare: (item: EngineQueueItem) => Promise<T | undefined>;
-    deliver: (item: EngineQueueItem, prepared: T, claim?: DeliveryClaim) => Promise<unknown>;
-  }) {
-    const item = port.items()[0];
-    const available = () => !this.disposed && this.canPump(id) && !this.systemHeads.has(id) && !this.urgentCount.has(id)
-      && !this.liveEnvNeedsWait(id) && port.items()[0] === item;
-    if (!item || this.preparing.has(id) || !available() || !port.allowed(item)) return;
-    const token = Symbol();
-    this.preparing.set(id, token);
-    try {
-      const prepared = await port.prepare(item);
-      if (this.preparing.get(id) !== token || prepared === undefined || !available() || !port.allowed(item, prepared) || !available()) return;
-      if (!port.persistent) { await port.deliver(item, prepared); return; }
-      let claim: DeliveryClaim | false;
-      try {
-        claim = this.reservePrepared(id, randomUUID(), item, 'prompt', {
-          binding: port.binding, recoveryHead: item.heldReason ? item : undefined,
-        });
-      } catch (cause) {
-        throw fault('INTERNAL', '消息投递预留失败，本次未发送，请从队列重试。', {
-          cause, retryable: true, detail: { phase: 'delivery-reservation', sent: false, messageId: item.messageId },
-        });
-      }
-      if (!claim) throw fault('CONFLICT', '消息已变更或正在投递');
-      this.activeDeliveries.add(claim.attempt);
-      try { await port.deliver(item, prepared, claim); }
-      finally { this.activeDeliveries.delete(claim.attempt); }
-    } finally { if (this.preparing.get(id) === token) this.preparing.delete(id); }
-  }
 
   /** 只接受本机控制流程的显式授权。来源字段本身不代表授权。 */
   async deliverSystemHead<T, R>(sessionId: string, item: EngineQueueItem, options: {
@@ -112,12 +97,5 @@ export abstract class DeliveryLane {
         wake?.();
       }
     }
-  }
-
-  reservePrepared(sessionId: string, attempt: string, item: EngineQueueItem, kind: DeliveryClaim['kind'],
-      options: Omit<NonNullable<Parameters<Store['receipts']['reserve']>[4]>, 'registerSteer'> & { steerOnly?: boolean }) {
-    if (this.disposed || !this.canPump(sessionId) || this.systemHeads.has(sessionId) || this.liveEnvNeedsWait(sessionId)) return false;
-    return this.store.receipts.reserve(sessionId, attempt, [item], kind, options.steerOnly
-      ? { ...options, registerSteer: (id, input) => this.store.enqueue(id, input) } : options);
   }
 }
