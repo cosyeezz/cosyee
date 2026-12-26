@@ -180,6 +180,12 @@ export function killTree(pid: number): Promise<void> {
   return Promise.resolve();
 }
 
+/** 终止自己启动的 CLI。Windows 上 .cmd / npx 只是包装进程，单杀它会留下真正干活的子进程。 */
+export function killChild(proc: ChildProcess): void {
+  if (proc.pid) void killTree(proc.pid);
+  else try { proc.kill('SIGKILL'); } catch { /* 没起来 */ }
+}
+
 /** 同步版（进程退出钩子里用）。 */
 export function killTreeSync(pid: number): void {
   if (process.platform === 'win32') {

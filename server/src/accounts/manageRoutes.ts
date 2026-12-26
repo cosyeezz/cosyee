@@ -3,11 +3,12 @@ import type { IncomingMessage, ServerResponse } from 'node:http';
 import {
   familyOfKind, isAccountFamily, isAccountKind, isDelegateAccountGroup, MODEL_ALIASES,
   type AccountActionName, type AccountActionPayloadMap, type AccountKind, type ApiModelMap,
-  type LoginFlowEvent, type LoginFlowView, type PreviewApiModelsInput, type Route, type StartLoginInput,
+  type CancelLoginResult, type LoginFlowEvent, type LoginFlowView, type PreviewApiModelsInput, type Route, type StartLoginInput,
 } from '@cosyee/shared';
 import { EngineFault } from '../engine/contract.js';
 import { testOutput } from '../accountProbeOutput.js';
 import { ACCOUNT_ID_RE, HttpError } from '../workspaces.js';
+import { AccountRefusal } from './refusal.js';
 import { getLoginInProgressInfo, type AccountFacade } from './facade.js';
 import { fields, parseGroup } from './manageMutations.js';
 import { normalizeApiTag, normalizeModelMap } from './api-config.js';
@@ -139,6 +140,7 @@ function json(res: ServerResponse, status: number, value: unknown) {
 function fail(res: ServerResponse, e: unknown) {
   const login = getLoginInProgressInfo(e);
   if (login) return json(res, 409, { error: '登录进行中', ...login, message: '登录进行中' });
+  if (e instanceof AccountRefusal) return json(res, e.status, { error: e.message });
   const code = e instanceof EngineFault ? e.error.code : '';
   const status = e instanceof HttpError ? e.status : code === 'ACCOUNT_NOT_FOUND' ? 404 : code === 'CONFLICT' ? 409
     : code === 'UNSUPPORTED' ? 400 : code === 'ENGINE_UNAVAILABLE' ? 503 : 500;
@@ -218,7 +220,7 @@ export function createManageRoutes({ facade: f, beginAccountMutation }: ManageRo
           else switch (id) {
             case 'cancel': {
               fields(b); const result = await f.cancelLogin(key);
-              send(own ? result : { status: result.status }); break;
+              send((own ? result : { status: result.status }) satisfies CancelLoginResult); break;
             }
             case 'code': fields(b, 'code'); send(await f.submitLoginCode(key, text(b.code))); break;
             case 'answer':

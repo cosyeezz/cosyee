@@ -135,7 +135,7 @@ interface FakeKey {
 class FakeKiroServer {
   groups = new Set<string>();
   descriptions = new Map<string, string>();
-  beforeModels?: () => Promise<void>;
+  beforeModels?: (signal?: AbortSignal | null) => Promise<void>;
   beforeCredentialDelete?: () => Promise<void>;
   /** 仅变更本次列表响应，不改服务中实际绑定。 */
   credentialList?: (rows: Record<string, unknown>[]) => number | void;
@@ -188,7 +188,7 @@ class FakeKiroServer {
       const has = [...this.creds.values()].some((c) => c.groups.includes(k.group));
       if (!has) return this.err(401, 'no credentials in group');
       this.calls.push(`${method} /v1/models`);
-      await this.beforeModels?.();
+      await this.beforeModels?.(init?.signal);
       if (this.modelsStatus !== 200) return this.err(this.modelsStatus, 'models failed');
       return this.json(200, { data: this.models.map((id) => ({ id })) });
     }
@@ -392,7 +392,7 @@ function makeHarness(opts: {
     label: 'kiro.rs',
     autoUpdates: true,
     match: (c) => !!c.kiro,
-    list: async (id) => (await kiro.modelList(id)).models,
+    list: async (id, signal) => (await kiro.modelList(id, signal)).models,
     restore: async (id) => {
       await kiro.refreshModels(id);
     },
@@ -2303,6 +2303,28 @@ describe('账号与内置服务的映射（添加、回滚、重新登录、移�
     expect(h.modelsChanged).toEqual([]);
     expect(storedApi(h, id).models).toEqual(reason === '手工映射' ? custom : old);
     await h.kiro.dispose();
+  });
+
+  it('映射候选取消传到 Kiro 模型请求', async () => {
+    const h = makeHarness();
+    const gate = deferred(), entered = deferred(), controller = new AbortController();
+    try {
+      const { id } = await loginApiKey(h, 'ksk_valid_key_001');
+      let network: AbortSignal | null | undefined;
+      h.server.beforeModels = signal => {
+        network = signal;
+        entered.resolve();
+        return new Promise<void>((resolve, reject) => {
+          signal?.addEventListener('abort', () => reject(signal.reason), { once: true });
+          void gate.promise.then(resolve);
+        });
+      };
+      const request = h.accounts.modelMapOptions(id, controller.signal).catch(() => null);
+      await entered.promise;
+      controller.abort();
+      expect(network?.aborted).toBe(true);
+      expect(await request).toBeNull();
+    } finally { gate.resolve(); await h.kiro.dispose(); }
   });
 
   it('自定义映射：保存后标记自定义、刷新不覆盖、列表带出；空映射 400、忙会话 409；恢复自动后重新拉取', async () => {

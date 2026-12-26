@@ -1964,7 +1964,7 @@ async function assembleServer(
     label: 'kiro.rs',
     autoUpdates: true,
     match: (c) => !!c.kiro && !isVmKiro(c.kiro),
-    list: async (id) => (await kiro!.modelList(id)).models,
+    list: async (id, signal) => (await kiro!.modelList(id, signal)).models,
     // 自定义标记已清掉：立即从 kiro.rs 重新拉取（失败保留旧映射，后台刷新会继续尝试）
     restore: async (id) => {
       await kiro!.refreshModels(id);

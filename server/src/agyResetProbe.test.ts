@@ -907,7 +907,7 @@ describe('AgyAccounts.testAccount 与 HTTP 路由', () => {
     try {
       if (disabled) expect(acquireAccountUse(peerStore.accountDb, key, 'collection')).toBeNull();
       const pending = agy.testAccount(key.id);
-      expect(runTest).toHaveBeenCalledWith(key.id, 60_000);
+      expect(runTest).toHaveBeenCalledWith(key.id, 60_000, undefined);
       expect(readTestQuota).not.toHaveBeenCalled();
       expect(accountUseCount(store.accountDb, key, 'operation')).toBe(1);
       expect(accountUseCount(peerStore.accountDb, key, 'operation')).toBe(1);
@@ -1298,7 +1298,7 @@ describe('AgyAccounts.testAccount 与 HTTP 路由', () => {
     const agy = new AgyAccounts({ store, resolveAgy: () => '/fake/agy', runTest, readTestQuota });
 
     const [r1, r2] = await Promise.all([agy.testAccount('acc001'), agy.testAccount('acc001')]);
-    expect(runTest.mock.calls).toEqual([['acc001', 60_000]]);
+    expect(runTest.mock.calls).toEqual([['acc001', 60_000, undefined]]);
     expect(readTestQuota.mock.calls).toEqual([['acc001']]);
     expect(r1).toEqual(r2);
     expect(r1.ok).toBe(true);
@@ -1337,7 +1337,7 @@ describe('AgyAccounts.testAccount 与 HTTP 路由', () => {
     expect(await agy.testAccount('acc002')).toMatchObject({ ok: false, error: '账号连通性测试失败' });
     expect(dispose).toHaveBeenCalledTimes(2);
     expect(await agy.testAccount('acc002')).toMatchObject({ ok: false, error: '连通性测试超时' });
-    expect(runTest).toHaveBeenLastCalledWith('acc002', 60);
+    expect(runTest).toHaveBeenLastCalledWith('acc002', 60, undefined);
     expect(dispose).toHaveBeenCalledTimes(3);
     expect(readTestQuota).not.toHaveBeenCalled();
     expect(accountUseCount(store.accountDb, { family: 'agy', id: 'acc002' })).toBe(0);

@@ -1,7 +1,7 @@
 // 两个独立预览页共用的内存后端。只替换 fetch，保留真实 api 的拆包、增量合并和订阅路径。
 import {
   COMPONENT_GROUPS, DEFAULT_DELEGATE_MAX_RUNS, isAccountFamily, isDelegateAccountGroup,
-  type AccountDelta, type AccountDisplayGroupRequest, type AccountFamily, type AccountKey,
+  type AccountDelta, type AccountDisplayGroupRequest, type AccountFamily, type AccountKey, type AccountKind,
   type AccountLogin, type AccountMutationResult, type AccountRow, type AccountSnapshot,
   type AccountUsage, type ApiModelMap, type ComponentList, type DelegateAccountGroup, type KiroBalance, KiroLoginStatus, type KiroStatus,
   type PiLoginMethod, type UsageInfo,
@@ -186,7 +186,7 @@ function initialSnapshot(params: URLSearchParams, now: number): AccountSnapshot 
   };
 }
 
-function groupOf(row: AccountRow): DelegateAccountGroup {
+function groupOf(row: AccountRow): AccountKind {
   return row.family !== 'claude' ? row.family : row.kiro ? 'kiro' : row.api ? 'api' : 'claude';
 }
 
@@ -270,7 +270,7 @@ export function createAccountSnapshotMock(params: URLSearchParams, now = Date.no
       row.quota = { ...row.quota, checkedAt: at, fetchedAt: at, value: { ...row.quota.value, fetchedAt: at } };
     }
   }
-  state.removed.push({ family: 'codex', id: 'codex-removed', label: '已移除的备用账号', removedAt: now - D });
+  state.removed.push({ family: 'codex', kind: 'codex', id: 'codex-removed', label: '已移除的备用账号', removedAt: now - D });
   const flows = new Map<Kind, LoginFlow>();
   let seq = 0;
   let agyAttempts = 0;
@@ -331,7 +331,7 @@ export function createAccountSnapshotMock(params: URLSearchParams, now = Date.no
 
   function usage(row: AccountRow): AccountUsage {
     const next = state.rows.find(r => r.family === row.family && r !== row && r.login.status === 'loggedIn' && !r.disabled);
-    const delegateDefault = row.delegateDefault ? [groupOf(row)] : [];
+    const delegateDefault: DelegateAccountGroup[] = row.delegateDefault ? [groupOf(row)] : [];
     if (row.family === 'claude' && row.kiro?.kirocliDelegateDefault) delegateDefault.push('kirocli');
     return { running: row.running ?? 0, boundSessions: 0, isDefault: row.active, nextDefault: next?.id ?? null, delegateDefault };
   }
@@ -348,7 +348,7 @@ export function createAccountSnapshotMock(params: URLSearchParams, now = Date.no
         }
       }
     }
-    return commit({ upserts, removals: [{ family, id }], removedUpserts: [{ family, id, label: row.label || ('email' in row && row.email) || id, removedAt: clock() }],
+    return commit({ upserts, removals: [{ family, id }], removedUpserts: [{ family, id, kind: groupOf(row), label: row.label || ('email' in row && row.email) || id, removedAt: clock() }],
       ...(delegateDefault.length ? { delegateDefaults: Object.fromEntries(delegateDefault.map(g => [g, null])) } : {}) });
   }
 

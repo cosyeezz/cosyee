@@ -125,7 +125,7 @@ export type AccountActionPayloadMap = {
   'reset-probe': void;
   'reset-probe-enabled': { enabled: boolean };
   'api-tag': { tag: string | null };
-  'model-map': { models: ApiModelMap | null; tag?: string | null };
+  'model-map': { models: ApiModelMap | null };
   'service-status': void;
   'service-start': void;
   'service-stop': void;
@@ -210,6 +210,9 @@ export interface LoginFlowView {
   createdAt: number;
   updatedAt: number;
 }
+
+/** 只有发起界面可取得完整视图，其他界面取消后只返回状态。 */
+export type CancelLoginResult = LoginFlowView | Pick<LoginFlowView, 'status'>;
 
 /** 脱敏流程摘要（供列表查询使用，不含 url、userCode、prompt、emailHint） */
 export interface LoginFlowSummary {

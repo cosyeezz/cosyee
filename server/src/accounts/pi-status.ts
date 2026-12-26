@@ -5,6 +5,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { PI_CUSTOM_PROVIDER, PI_PROVIDERS, type PiLoginMethod } from '@cosyee/shared';
 import { piAiProvidersDir, resolvePiInfo } from '../delegate/pi.js';
+import { safeModelId } from './model-id.js';
 import { pathKey } from '../paths.js';
 
 export type PiCredential =
@@ -948,7 +949,7 @@ async function fetchPiJson(baseUrl: string, endpoint: string | null, apiKey: str
  */
 export async function fetchPiModelsList(baseUrl: string, apiKey: string, timeoutMs = PI_FETCH_TIMEOUT_MS, signal?: AbortSignal): Promise<string[]> {
   const body = await fetchPiJson(baseUrl, piCustomModelsListUrl(baseUrl), apiKey, timeoutMs, signal);
-  return parsePiModelsListResponse(body);
+  return parsePiModelsListResponse(body).filter(id => safeModelId(id, apiKey));
 }
 
 /**
@@ -957,7 +958,7 @@ export async function fetchPiModelsList(baseUrl: string, apiKey: string, timeout
  */
 export async function fetchPiModelsCatalog(baseUrl: string, apiKey: string, timeoutMs = PI_FETCH_TIMEOUT_MS): Promise<PiCatalogModel[]> {
   const body = await fetchPiJson(baseUrl, piCustomModelsUrl(baseUrl), apiKey, timeoutMs);
-  return parsePiModelCatalog(body);
+  return parsePiModelCatalog(body).filter(model => safeModelId(model.id, apiKey));
 }
 
 function customAccountAuth(dir: string): { baseUrl: string; apiKey: string; view: CustomAccountView } | null {
@@ -1057,6 +1058,7 @@ function managementError(error: unknown, fallback: string): PiModelManagementErr
 }
 
 async function upstreamIds(acc: CustomAuth, signal?: AbortSignal): Promise<string[]> {
+  // 列表入口统一过滤回显，登录拉取与此处的预览、自动保存都不能绕过。
   const ids = await fetchPiModelsList(acc.baseUrl, acc.apiKey, PI_FETCH_TIMEOUT_MS, signal);
   if (!ids.length) throw new PiModelManagementError('自定义接口未返回有效模型');
   return ids;
@@ -1076,7 +1078,11 @@ export async function managePiCustomModels(
     const resolved = plainPiAccountDir(dir, root);
     const acc = customAccountAuth(resolved);
     if (!acc) throw new PiModelManagementError('仅支持已配置凭据和模型的自定义接口');
-    if (request.action === 'read') return { range: customRange(resolved, acc), models: acc.view.modelIds };
+    if (request.action === 'read') {
+      const models = acc.view.modelIds.filter(id => safeModelId(id, acc.apiKey));
+      if (!models.length) throw new PiModelManagementError('自定义接口未返回有效模型');
+      return { range: customRange(resolved, acc), models };
+    }
     if (request.action === 'preview') {
       const models = await upstreamIds(acc, request.signal);
       plainPiAccountDir(resolved, root);
@@ -1087,7 +1093,7 @@ export async function managePiCustomModels(
     if (request.action !== 'save' || (range !== 'auto' && range !== 'specified')) {
       throw new PiModelManagementError('请选择有效的模型范围');
     }
-    const specified = range === 'specified' && Array.isArray(request.models) ? parseModelIds(request.models) : [];
+    const specified = range === 'specified' && Array.isArray(request.models) ? parseModelIds(request.models).filter(id => safeModelId(id, acc.apiKey)) : [];
     if (range === 'specified' && !specified.length) throw new PiModelManagementError('请至少指定一个有效模型');
     if (range === 'specified' && request.models?.some(id => !cleanModelId(id))) {
       throw new PiModelManagementError('模型 ID 不能包含控制字符或超过 200 个字符');

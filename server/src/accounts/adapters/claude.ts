@@ -1,3 +1,4 @@
+import { kindOfRecord } from '../record-kind.js';
 import {
   familyOfKind,
   type AccountActionName,
@@ -94,7 +95,7 @@ export function createClaudeAdapter(deps: ClaudeAdapterDeps): AccountAdapter {
       return deps.defaultAccountDir ? deps.defaultAccountDir() : baseClaudeHome();
     },
     ownsRecord(record) {
-      return record.family === family && !record.api;
+      return kindOfRecord(record) === kind;
     },
     inspectDir: deps.inspectDir,
     reloginProblem: deps.reloginProblem,
@@ -168,7 +169,7 @@ export function createApiAdapter(deps: ApiAdapterDeps): AccountAdapter {
       throw fault('UNSUPPORTED', 'API 账号不支持本机默认账号目录');
     },
     ownsRecord(record) {
-      return record.family === family && record.api?.kind === 'api';
+      return kindOfRecord(record) === kind;
     },
     inspectDir: deps.inspectDir,
     reloginProblem: deps.reloginProblem,

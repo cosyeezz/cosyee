@@ -11,6 +11,7 @@ import type { AccountDatabase } from '../database.js';
 import type { DshAccounts } from '../dsh.js';
 import type { Accounts } from '../index.js';
 import type { PiAccounts } from '../pi.js';
+import { waitForProbe } from '../shared-probe.js';
 import type { ManagementSources } from '../facade.js';
 import { probeOutput } from '../../accountProbeOutput.js';
 import type { DefaultAdaptersDeps } from './index.js';
@@ -25,7 +26,7 @@ interface ManagerSources {
   dsh: DshAccounts;
   accountDb: Pick<AccountDatabase, 'get' | 'snapshot'>;
   accountSnapshots: Pick<AccountService, 'refresh'>;
-  cliModels: { get(refresh: boolean, session: null, accountId: string, signal?: AbortSignal): Promise<CliModelList | null> };
+  cliModels: { get(refresh: boolean, session: null, accountId: string): Promise<CliModelList | null> };
   engineModels(type: string, accountId: string, refresh?: boolean, signal?: AbortSignal): Promise<readonly ({ id: string; name: string } & Omit<CliModel, 'value' | 'displayName'>)[]>;
 }
 
@@ -73,7 +74,9 @@ export function createManagerAdapterDeps(sources: ManagerSources): DefaultAdapte
     setLabel: (id: string, label: string) => accounts.setLabel(id, label),
     test: (id: string, opts?: { signal?: AbortSignal }) => accounts.testAccount(id, opts?.signal),
     models: async (id: string, opts?: { fresh?: boolean; signal?: AbortSignal }) => {
-      const list = await cliModels.get(!!opts?.fresh, null, id, opts?.signal);
+      opts?.signal?.throwIfAborted();
+      // 模型表是共用缓存：请求断开只结束等待，在途刷新照常写回缓存（自带超时）
+      const list = await waitForProbe(cliModels.get(!!opts?.fresh, null, id), opts?.signal);
       if (!list) throw fault('UNSUPPORTED', '当前无法读取这个账号的模型');
       return list.models;
     },
@@ -104,8 +107,7 @@ export function createManagerAdapterDeps(sources: ManagerSources): DefaultAdapte
       inspectDir: dir => accounts.inspectApiDir(dir),
       reloginProblem: id => accounts.reloginProblem(id),
       setApiTag: (id, tag) => accounts.setApiTag(id, tag),
-      updateModelMap: (id, { tag, models }) => tag == null
-        ? accounts.saveModelMap(id, models) : accounts.saveApiGroupModelMap(tag, models),
+      updateModelMap: (id, { models }) => accounts.saveModelMap(id, models),
     },
     kiro: {
       ...main, fetchRawQuota: quota('kiro'),

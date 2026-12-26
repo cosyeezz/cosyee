@@ -1,0 +1,48 @@
+// 取消查询时，包装脚本（.cmd / sh）和它拉起的实际进程都要退出，查询在退出之后才返回。
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { afterEach, beforeEach, expect, it, vi } from 'vitest';
+import { stubFixtureHome } from '../../test-setup/fixture-home.js';
+import { fetchCliModels } from '../cliModels.js';
+import { fetchUsage } from '../usage.js';
+
+let tmp: string;
+let pidFile: string;
+
+beforeEach(() => {
+  tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'cosyee-kill-child-'));
+  stubFixtureHome(tmp);
+  // 查询以主目录为 cwd，目录须存在
+  for (const name of ['HOME', 'USERPROFILE']) fs.mkdirSync(path.join(tmp, name));
+  pidFile = path.join(tmp, 'pid');
+  // 不理会 stdin 关闭；30 秒后自行退出，测试失败也不留进程
+  const js = path.join(tmp, 'fake.cjs');
+  fs.writeFileSync(js, `require('fs').writeFileSync(${JSON.stringify(pidFile)}, String(process.pid)); setTimeout(() => {}, 30000);`);
+  const win = process.platform === 'win32';
+  const bin = path.join(tmp, win ? 'fake.cmd' : 'fake.sh');
+  fs.writeFileSync(bin, win ? `@"${process.execPath}" "${js}"\r\n` : `#!/bin/sh\nexec "${process.execPath}" "${js}"\n`, { mode: 0o755 });
+  vi.stubEnv('COSYEE_CLAUDE', bin);
+});
+
+afterEach(() => {
+  vi.unstubAllEnvs();
+  try { fs.rmSync(tmp, { recursive: true, force: true, maxRetries: 5 }); } catch { /* Windows 句柄释放稍慢 */ }
+});
+
+const alive = (pid: number) => { try { process.kill(pid, 0); return true; } catch { return false; } };
+
+it.each([['模型表', (s: AbortSignal) => fetchCliModels(null, undefined, s)], ['额度', (s: AbortSignal) => fetchUsage(null, s)]] as const)(
+  '取消%s查询会终止整棵进程树，退出后才返回', async (_name, run) => {
+    const stop = new AbortController();
+    const query = run(stop.signal);
+    const pid = await vi.waitFor(() => {
+      const value = Number(fs.readFileSync(pidFile, 'utf8'));
+      expect(value).toBeGreaterThan(0);
+      return value;
+    }, { timeout: 10_000 });
+    expect(alive(pid)).toBe(true);
+    stop.abort();
+    await expect(query).resolves.toBeNull();
+    expect(alive(pid)).toBe(false);
+  });

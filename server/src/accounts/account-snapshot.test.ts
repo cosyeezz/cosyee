@@ -35,6 +35,17 @@ function event(s: AccountSnapshot, patch: Partial<AccountCommit> = {}): AccountC
 }
 
 describe('AccountSnapshotIndex', () => {
+  it('Claude 族墓碑的快照及增量保留清理需要的对外类型', () => {
+    const records = (['api', 'kiro', 'codebuddy'] as const).map((kind, i) =>
+      account('claude', kind, i + 1, { api: { kind }, removedAt: 10 }));
+    const index = new AccountSnapshotIndex(state([]));
+    const changed = state(records, 2);
+    const delta = index.apply(event(changed), changed);
+    const expected = records.map(({ id }) => ({ family: 'claude', id, kind: id === 'kiro' ? 'kiro' : 'api', label: '', removedAt: 10 }));
+    expect(delta.removedUpserts).toEqual(expect.arrayContaining(expected));
+    expect(new AccountSnapshotIndex(changed).snapshot().removed).toEqual(expect.arrayContaining(expected));
+  });
+
   it('同一快照七类账号：两处同列，留空不做默认、换号或子代理候选', () => {
     const families = ['claude', 'agy', 'codex', 'pi', 'codebuddy', 'dsh'] as const;
     const records = families.flatMap(family => [
@@ -152,7 +163,7 @@ describe('AccountSnapshotIndex', () => {
       other: { models: { fallback: 'fallback' } },
     });
     expect(delta.delegateDefaults).toEqual({ kiro: 'kiro' });
-    expect(delta.removedUpserts).toEqual([{ family: 'pi', id: 'removed', label: '', removedAt: 40 }]);
+    expect(delta.removedUpserts).toEqual([{ family: 'pi', kind: 'pi', id: 'removed', label: '', removedAt: 40 }]);
     expect(index.view(a)).toMatchObject({ displayGroupId: null, api: { authType: 'authToken', models: delta.apiGroups!.team!.models } });
     expect(index.snapshot()).toEqual(new AccountSnapshotIndex(changed).snapshot());
     expect(JSON.stringify([delta, index.snapshot()])).not.toContain(secret);
@@ -825,7 +836,7 @@ describe('AccountSnapshotIndex', () => {
     expect(index.accountUsage(b)).toBeUndefined();
     expect(index.accountUsage(a)?.nextDefault).toBeNull();
     expect(delta.removals).toEqual([{ family: 'claude', id: 'b' }]);
-    expect(delta.removedUpserts).toEqual([{ family: 'claude', id: 'b', label: '', removedAt: 45 }]);
+    expect(delta.removedUpserts).toEqual([{ family: 'claude', kind: 'claude', id: 'b', label: '', removedAt: 45 }]);
     expect(index.snapshot()).toEqual(new AccountSnapshotIndex(state([...removed.accounts, a], 3)).snapshot());
     const purge = state([], 4);
     expect(index.apply(event(purge, { keys: delta.removals }), purge)).toEqual({

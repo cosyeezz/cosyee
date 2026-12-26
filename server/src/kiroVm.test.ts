@@ -375,7 +375,7 @@ describe('本机 kiro.rs 与虚拟机账号隔离', () => {
     const h = await harness();
     const { id } = h.add('a', 'old');
     expect(await h.accounts.testAccount(id)).toMatchObject({ ok: true });
-    expect(h.vmTestKiro).toHaveBeenCalledWith(id, expect.any(Number));
+    expect(h.vmTestKiro).toHaveBeenCalledWith(id, expect.any(Number), undefined);
     await expect(h.accounts.testAccount(h.add('b').id)).rejects.toThrow('还没有登录');
     expect(h.vmTestKiro).toHaveBeenCalledTimes(1);
   });

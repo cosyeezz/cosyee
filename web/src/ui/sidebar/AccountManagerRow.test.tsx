@@ -679,7 +679,7 @@ it('分组按族隔离，移除记录不进入账号行；彻底清理需独立�
   const snap = fixture(1);
   snap.displayGroups = [{ family: 'codex', groupId: 'same', name: '本族' }, { family: 'agy', groupId: 'same', name: '他族' }];
   snap.rows[0].displayGroupId = 'same';
-  snap.removed = [{ family: 'agy', id: 'id0', label: '旧账号', removedAt: time }];
+  snap.removed = [{ family: 'agy', kind: 'agy', id: 'id0', label: '旧账号', removedAt: time }];
   const purge = vi.spyOn(api, 'purgeAccount').mockResolvedValue({ revision: 0, delta: null });
   draw(snap);
   expect(managerRows('Codex')[0].textContent).toContain('本族');

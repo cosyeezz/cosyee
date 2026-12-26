@@ -15,7 +15,7 @@ import { vmEgress } from './engine/contract.js';
 import { activeConfigDir } from './paths.js';
 import { LineSplitter } from './transcript.js';
 import { claudeEnv, resolveClaude } from './claude/bin.js';
-import { spawnSpec, watchProxyChild } from './cli/process.js';
+import { killChild, spawnSpec, watchProxyChild } from './cli/process.js';
 import { proxyEnvValues } from './proxy/env.js';
 import { getProxyRuntime } from './proxy/runtime.js';
 import { isObj, toEpochMs, utilizationToPercent } from './ledger/collect/common.js';
@@ -199,7 +199,7 @@ export function fetchUsage(dir?: string | null, signal?: AbortSignal): Promise<U
     // 收到响应或发出终止信号都不代表 CLI 已退出。持有方只能在 close 后释放账号目录。
     let result: UsageInfo | null | undefined;
     let force: NodeJS.Timeout | undefined;
-    const kill = () => { try { proc.kill('SIGKILL'); } catch { /* 仍等实际退出 */ } };
+    const kill = () => killChild(proc);
     const finish = (value: UsageInfo | null) => {
       if (result !== undefined) return;
       result = value;

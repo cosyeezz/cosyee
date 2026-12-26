@@ -4,6 +4,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import type { ApiModelListing, ApiModelMap, KiroBalance, KiroLoginMethod } from '@cosyee/shared';
 import { API_FILE, type ApiConfig, type KiroAccountMeta, cleanKiroEmail, hasKiroCredential, isLegacyKiro, isVmKiro, readApiConfig, writeApiConfig } from '../accounts/api-config.js';
+import { waitForProbe } from '../accounts/shared-probe.js';
 import { ACCOUNT_ID_RE, HttpError } from '../workspaces.js';
 import { recordKiroBalanceSnapshot } from '../ledger/collect/kiro.js';
 import { delegateQuota } from '../delegate/quota.js';
@@ -462,16 +463,18 @@ export class KiroAccountAdmin {
   }
 
   /** 账号可用的模型 id（映射表下拉用，Claude 模型已换成官方 id）；拉不到抛 HttpError */
-  async listModels(dir: string): Promise<ApiModelListing> {
+  async listModels(dir: string, signal?: AbortSignal): Promise<ApiModelListing> {
+    signal?.throwIfAborted();
     const api = readApiConfig(dir);
     if (!api?.kiro) throw new HttpError(400, '不是 Kiro 账号');
     if (isVmKiro(api.kiro)) throw new HttpError(409, VM_KIRO);
     if (isLegacyKiro(api.kiro)) throw new HttpError(409, '这是旧版的 Kiro 账号，请重新登录');
-    await this.proxy.ready();
+    await waitForProbe(this.proxy.ready(), signal);
+    signal?.throwIfAborted();
     const port = this.proxy.port();
     if (!port) throw new HttpError(503, 'kiro.rs 服务没有在运行');
     try {
-      const ids = await fetchKiroModels(port, api.apiKey, this.opts.fetch ?? this.proxy.fetchFn());
+      const ids = await fetchKiroModels(port, api.apiKey, this.opts.fetch ?? this.proxy.fetchFn(), signal);
       return { url: `http://127.0.0.1:${port}/v1/models`, models: [...new Set(ids.map(officialModelId))] };
     } catch (e) {
       throw new HttpError(502, sanitizeKiroError(e));
