@@ -1,5 +1,5 @@
 import type {
-  CompactTarget, CosyeeUserEvent, Effort, HandoffPref, QueueItem, QueueMode, SessionConfig, StopResetAction,
+  MainEngineId, CompactTarget, CosyeeUserEvent, Effort, HandoffPref, QueueItem, QueueMode, SessionConfig, StopResetAction,
 } from '@cosyee/shared';
 import type { DrainReason } from '../claude/runnerTypes.js';
 import type { SessionSpec } from '../engine/spec.js';
@@ -18,6 +18,7 @@ export interface IncomingMessage {
   sessionId: string;
   text: string;
   mode: QueueMode;
+  opening?: { cwd: string; engine: MainEngineId; machine: string; accountId: string; isNew: boolean };
   /** 发送时的会话配置 */
   config?: SessionConfig;
   origin?: CosyeeUserEvent['origin'];

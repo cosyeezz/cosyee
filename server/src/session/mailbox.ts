@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
+import { isMainEngineId } from '@cosyee/shared';
 import type { EngineQueueItem, QueueItem, QueueMode } from '@cosyee/shared';
 import { DeliveryLane } from '../engine/runtime/deliveryLane.js';
 import type { DeliveryClaim } from '../engine/runtime/deliveryReceipts.js';
@@ -424,6 +425,7 @@ export class SessionMailbox extends DeliveryLane implements Mailbox {
       if (this.store.seen(m.sessionId, m.messageId) || this.store.receipts.stateOf(m.sessionId, m.messageId) !== undefined) {
         return false;
       }
+      this.ensureOpening(m, baseItem.at);
       if (user) this.releaseLegacy(m.sessionId);
       const inherited = this.recordedHoldReasons(m.sessionId).filter(r => !itemOnly(r));
       holds = envWait ? normalizeReasons([...inherited, 'env']) : inherited;
@@ -445,6 +447,24 @@ export class SessionMailbox extends DeliveryLane implements Mailbox {
     return holds.length > 0
       ? { messageId: m.messageId, duplicate: false, held: holds }
       : { messageId: m.messageId, duplicate: false };
+  }
+
+  opening(id: string) { return this.store.opening(id); }
+
+  private ensureOpening({ sessionId, opening }: IncomingMessage, at: number) {
+    const saved = this.opening(sessionId);
+    if (saved) {
+      if (opening && (['cwd', 'engine', 'machine', 'accountId', 'isNew'] as const).some(k => opening[k] !== saved[k])) {
+        throw new Error('首条消息的会话启动信息已变更');
+      }
+      return;
+    }
+    if (bindingOf(this.store, sessionId)) return;
+    if (!opening || !isMainEngineId(opening.engine) || typeof opening.isNew !== 'boolean'
+        || ![opening.cwd, opening.machine, opening.accountId].every(v => isNonEmptyString(v) && v.trim())) {
+      throw new Error('缺少完整的会话启动信息，无法受理消息');
+    }
+    this.store.insertOpening(sessionId, { ...opening, at });
   }
 
   private releaseLegacy(id: string, restartOnly = false): boolean {
@@ -549,7 +569,11 @@ export class SessionMailbox extends DeliveryLane implements Mailbox {
     }
 
     const text = extractText(item);
-    const withdrawn = this.store.receipts.withdraw(sessionId, messageId);
+    const withdrawn = this.store.transaction(() => {
+      const removed = this.store.receipts.withdraw(sessionId, messageId);
+      if (removed) this.store.clearEmptyOpening(sessionId);
+      return removed;
+    });
     if (!withdrawn) {
       return { ok: false, code: 409, error: '消息已开始投递，无法撤回' };
     }

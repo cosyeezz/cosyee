@@ -4,12 +4,16 @@ import { existsSync, statSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import type { DatabaseSync, StatementSync } from 'node:sqlite';
 import type {
-  AccountRef, EngineQueueItem, EngineRequest, EngineSessionInfo, EngineTurn, EngineTurnEnd,
+  AccountRef, MainEngineId, EngineQueueItem, EngineRequest, EngineSessionInfo, EngineTurn, EngineTurnEnd,
   EngineContextUsage, EngineUsage, HistoryPage, HistoryQuery, OpenSession,
 } from '@cosyee/shared';
 import { fault, type NativeSessionRef, type SessionParent } from '../contract.js';
 import { userFrame } from './common.js';
 import { DeliveryReceipts } from './deliveryReceipts.js';
+
+export interface Opening {
+  cwd: string; engine: MainEngineId; machine: string; accountId: string; isNew: boolean; at: number;
+}
 
 export interface RecordData extends Omit<OpenSession, 'parent'> {
   sessionId: string;
@@ -142,6 +146,8 @@ export class Store {
       CREATE TABLE IF NOT EXISTS quota_journals(
         s TEXT PRIMARY KEY NOT NULL, data TEXT, quarantine TEXT, CHECK(data IS NOT NULL OR quarantine IS NOT NULL)
       );
+      CREATE TABLE IF NOT EXISTS openings(s TEXT PRIMARY KEY, cwd TEXT NOT NULL, engine TEXT NOT NULL,
+        machine TEXT NOT NULL, accountId TEXT NOT NULL, isNew INTEGER NOT NULL, at INTEGER NOT NULL);
       CREATE TABLE IF NOT EXISTS inputs(s TEXT, id TEXT, item TEXT, PRIMARY KEY(s,id));
       CREATE TABLE IF NOT EXISTS operations(s TEXT, kind TEXT, id TEXT, step TEXT, data TEXT, at INTEGER, PRIMARY KEY(s,kind,id));
       CREATE TRIGGER IF NOT EXISTS accept_input AFTER INSERT ON inputs BEGIN
@@ -304,15 +310,27 @@ export class Store {
   hasStaged(s: string) {
     return !!this.sql("SELECT 1 FROM operations WHERE s=? AND kind='send' LIMIT 1").get(s);
   }
+  opening(s: string): Opening | undefined {
+    const row = this.sql('SELECT cwd,engine,machine,accountId,isNew,at FROM openings WHERE s=?').get(s);
+    return row && { cwd: String(row.cwd), engine: row.engine as MainEngineId, machine: String(row.machine),
+      accountId: String(row.accountId), isNew: !!row.isNew, at: Number(row.at) };
+  }
+  insertOpening(s: string, data: Opening) {
+    this.sql('INSERT INTO openings VALUES(?,?,?,?,?,?,?)')
+      .run(s, data.cwd, data.engine, data.machine, data.accountId, Number(data.isNew), data.at);
+  }
+  clearEmptyOpening(s: string) {
+    this.sql('DELETE FROM openings WHERE s=? AND NOT EXISTS(SELECT 1 FROM inputs WHERE s=? AND item IS NOT NULL)').run(s, s);
+  }
   pendingSessions() {
-    return this.sql('SELECT DISTINCT s FROM inputs WHERE item IS NOT NULL').all().map(row => String(row.s));
+    return this.sql('SELECT s FROM inputs WHERE item IS NOT NULL UNION SELECT s FROM openings').all().map(row => String(row.s));
   }
 
   remove(id: string) {
     this.transaction(() => {
       this.receipts.remove(id);
       this.sql('DELETE FROM operations WHERE s=?').run(id);
-      for (const table of ['inputs', 'turns', 'frames', 'locations', 'usages', 'inflight', 'quota_journals', 'compactions']) {
+      for (const table of ['openings', 'inputs', 'turns', 'frames', 'locations', 'usages', 'inflight', 'quota_journals', 'compactions']) {
         this.sql('DELETE FROM ' + table + ' WHERE s=?').run(id);
       }
       this.deleteStop(id);
@@ -546,6 +564,7 @@ export class Store {
   }
   start(s: string, turn: EngineTurn, anchor?: string) {
     this.transaction(() => {
+      this.sql('DELETE FROM openings WHERE s=?').run(s);
       this.sql('INSERT INTO turns VALUES(?,?,?,?)').run(s, turn.turnId, JSON.stringify(turn), anchor ?? null);
       this.sql('INSERT OR REPLACE INTO inflight(s,t) VALUES(?,?)').run(s, turn.turnId);
       this.bump(s);

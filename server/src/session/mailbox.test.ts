@@ -8,13 +8,18 @@ import type { VmStatus } from '../engine/contract.js';
 import { DeliveryReservationError } from '../engine/runtime/deliveryReceipts.js';
 import { Store, type RecordData } from '../engine/runtime/store.js';
 import {
-  SessionMailbox,
+  SessionMailbox as RealMailbox,
   type DeliveryOutcome,
   type DeliveryPrepared,
   type MailboxDeliveryPort,
   type MailboxEnvPort,
 } from './mailbox.js';
-import type { HoldReason } from './types.js';
+import type { HoldReason, IncomingMessage } from './types.js';
+
+const opening = { cwd: '/work/demo', engine: 'claude', accountId: 'acc-1', machine: 'local', isNew: true } as const;
+class SessionMailbox extends RealMailbox {
+  override accept(m: IncomingMessage) { return super.accept({ opening, ...m }); }
+}
 
 const tempDirs: string[] = [];
 const openStores: Store[] = [];
@@ -82,6 +87,55 @@ afterEach(() => {
 });
 
 describe('SessionMailbox', () => {
+  it('首条受理原子写启动信息，建行后首轮前重启仍是新会话，开轮回滚不清除', async () => {
+    const db = path.join(createTempDir(), 'engine.db');
+    const boot = () => {
+      const store = openStore(db);
+      const box = new RealMailbox({ store, now: () => 12, delivery: {
+        async prepare() { return { status: 'busy' }; }, async deliver() { throw Error(); },
+      } });
+      return { store, box };
+    };
+    let { store, box } = boot();
+    const m = { sessionId: 's', messageId: 'a', text: '首', mode: 'later' as const };
+    await expect(box.accept(m)).rejects.toThrow('缺少完整');
+    expect(store.pendingSessions()).toEqual([]);
+    const fail = vi.spyOn(store, 'enqueue').mockImplementationOnce(() => { throw Error('故障'); });
+    await expect(box.accept({ ...m, opening })).rejects.toThrow('故障');
+    fail.mockRestore();
+    expect(box.opening('s')).toBeUndefined();
+    await box.accept({ ...m, opening });
+    await box.whenIdle('s');
+    saveSessionRecord(store, 's');
+    box.dispose(); store.close();
+    ({ store, box } = boot());
+    expect(box.opening('s')).toEqual({ ...opening, at: 12 });
+    const other = { ...m, messageId: 'b', opening: { ...opening, isNew: false } };
+    await expect(box.accept(other)).rejects.toThrow('已变更');
+    const start = () => store.start('s', { turnId: 't', messageIds: ['a'], startedAt: 42, startedBy: 'message' });
+    expect(() => store.transaction(() => { start(); throw Error('回滚'); })).toThrow('回滚');
+    expect(box.opening('s')?.isNew).toBe(true);
+    start();
+    expect(box.opening('s')).toBeUndefined();
+    await box.accept(other);
+    expect(box.opening('s')).toBeUndefined();
+  });
+
+  it('最后撤回或删除才清启动信息，仅有启动行也列为待处理', async () => {
+    const store = openStore(path.join(createTempDir(), 'engine.db'));
+    const box = new RealMailbox({ store, delivery: { async prepare() { return { status: 'busy' }; }, async deliver() { throw Error(); } } });
+    const m = { sessionId: 's', text: '原文', mode: 'later' as const };
+    await box.accept({ ...m, messageId: 'a', opening });
+    await box.accept({ ...m, messageId: 'b' });
+    await box.cancel('s', 'a');
+    expect(box.opening('s')).toMatchObject(opening);
+    await box.cancel('s', 'b');
+    expect(box.opening('s')).toBeUndefined();
+    store.insertOpening('s', { ...opening, at: 1 });
+    expect(store.pendingSessions()).toEqual(['s']);
+    store.remove('s');
+    expect(store.pendingSessions()).toEqual([]);
+  });
   it.each(['用户', '主动继续'])('混合导入连续重启两次，系统、同号和自动不放行，%s才按序放行', async action => {
     const dir = createTempDir();
     const db = path.join(dir, 'engine.db');
