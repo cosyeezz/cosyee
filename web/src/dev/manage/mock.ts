@@ -115,13 +115,13 @@ export const DEFAULT_CAPABILITIES: Record<AccountKind, AccountCapabilities> = {
       {
         id: 'oauth',
         label: '浏览器登录',
+        authCode: 'optional',
         places: ['host', 'vm'],
         fields: [
           { name: 'label', label: '备注名', type: 'text', required: false },
         ],
       },
     ],
-    needsAuthCode: false,
     supportsQuota: true,
     supportsRelogin: true,
     supportsTest: true,
@@ -139,19 +139,22 @@ export const DEFAULT_CAPABILITIES: Record<AccountKind, AccountCapabilities> = {
       {
         id: 'apiKey',
         label: '接口密钥',
+        authCode: 'none',
         places: ['host', 'vm'],
         needsApiKey: true,
         fields: [
           { name: 'apiKey', label: 'API Key', type: 'secret', required: true, placeholder: 'sk-demo-...' },
           { name: 'baseUrl', label: '接口地址', type: 'url', required: false, placeholder: 'https://api.example.test' },
-          { name: 'authType', label: '认证头类型', type: 'select', required: false, options: ['apiKey', 'authToken'] },
+          { name: 'authType', label: '认证头类型', type: 'select', required: false, defaultValue: 'apiKey', options: [
+            { value: 'apiKey', label: 'x-api-key（官方接口）' },
+            { value: 'authToken', label: 'Bearer（多数兼容服务）' },
+          ] },
           { name: 'label', label: '备注名', type: 'text', required: false },
           { name: 'tag', label: '分组标签', type: 'text', required: false },
           { name: 'models', label: '模型映射', type: 'json', required: false },
         ],
       },
     ],
-    needsAuthCode: false,
     supportsQuota: false,
     supportsRelogin: true,
     supportsTest: true,
@@ -166,49 +169,58 @@ export const DEFAULT_CAPABILITIES: Record<AccountKind, AccountCapabilities> = {
     loginMethods: [
       {
         id: 'google',
+        authCode: 'none',
+        description: '不同登录方式的身份与套餐不共享。',
         label: 'Google 登录',
         places: ['host', 'vm'],
         fields: [{ name: 'label', label: '备注名', type: 'text', required: false }],
       },
       {
         id: 'github',
+        authCode: 'none',
+        description: '不同登录方式的身份与套餐不共享。',
         label: 'GitHub 登录',
         places: ['host', 'vm'],
         fields: [{ name: 'label', label: '备注名', type: 'text', required: false }],
       },
       {
         id: 'builderId',
+        authCode: 'none',
         label: 'AWS Builder ID',
         places: ['host', 'vm'],
         fields: [
-          { name: 'region', label: '区域', type: 'text', required: false },
+          { name: 'region', label: '区域', type: 'text', required: false, places: ['host'], defaultValue: 'us-east-1' },
           { name: 'label', label: '备注名', type: 'text', required: false },
         ],
       },
       {
         id: 'idc',
+        authCode: 'none',
         label: 'AWS IAM Identity Center',
         places: ['host', 'vm'],
         fields: [
           { name: 'startUrl', label: 'Start URL', type: 'url', required: true },
-          { name: 'region', label: '区域', type: 'text', required: false },
+          { name: 'region', label: '区域', type: 'text', required: false, defaultValue: 'us-east-1' },
           { name: 'label', label: '备注名', type: 'text', required: false },
         ],
       },
       {
         id: 'kiroIde',
+        authCode: 'none',
         label: '导入 Kiro IDE 本机登录',
         places: ['host'],
         fields: [{ name: 'label', label: '备注名', type: 'text', required: false }],
       },
       {
         id: 'kiroCli',
+        authCode: 'none',
         label: '导入 Kiro CLI 本机登录',
         places: ['host'],
         fields: [{ name: 'label', label: '备注名', type: 'text', required: false }],
       },
       {
         id: 'apiKey',
+        authCode: 'none',
         label: 'API Key',
         places: ['host'],
         needsApiKey: true,
@@ -218,7 +230,6 @@ export const DEFAULT_CAPABILITIES: Record<AccountKind, AccountCapabilities> = {
         ],
       },
     ],
-    needsAuthCode: false,
     supportsQuota: true,
     supportsRelogin: true,
     supportsTest: true,
@@ -239,11 +250,10 @@ export const DEFAULT_CAPABILITIES: Record<AccountKind, AccountCapabilities> = {
         id: 'oauth',
         label: '浏览器登录',
         places: ['host', 'vm'],
-        needsAuthCode: true,
+        authCode: 'required',
         fields: [{ name: 'label', label: '备注名', type: 'text', required: false }],
       },
     ],
-    needsAuthCode: true,
     supportsQuota: true,
     supportsRelogin: true,
     supportsTest: true,
@@ -259,18 +269,23 @@ export const DEFAULT_CAPABILITIES: Record<AccountKind, AccountCapabilities> = {
     loginMethods: [
       {
         id: 'chatgpt',
+        authCode: 'none',
+        description: '请在运行服务的电脑上打开浏览器，远程访问建议用设备码。',
         label: 'ChatGPT 浏览器登录',
         places: ['host'],
         fields: [{ name: 'label', label: '备注名', type: 'text', required: false }],
       },
       {
         id: 'deviceAuth',
+        authCode: 'none',
+        description: '若未开启设备码登录，请在 ChatGPT 设置 → 安全 中开启。',
         label: '设备码登录',
         places: ['host'],
         fields: [{ name: 'label', label: '备注名', type: 'text', required: false }],
       },
       {
         id: 'apiKey',
+        authCode: 'none',
         label: 'API Key',
         places: ['host'],
         needsApiKey: true,
@@ -280,7 +295,6 @@ export const DEFAULT_CAPABILITIES: Record<AccountKind, AccountCapabilities> = {
         ],
       },
     ],
-    needsAuthCode: false,
     supportsQuota: true,
     supportsRelogin: true,
     supportsTest: true,
@@ -297,6 +311,7 @@ export const DEFAULT_CAPABILITIES: Record<AccountKind, AccountCapabilities> = {
       {
         id: 'oauth',
         label: 'OAuth 登录',
+        authCode: 'none',
         places: ['host'],
         fields: [
           { name: 'provider', label: '服务商', type: 'text', required: true },
@@ -306,6 +321,7 @@ export const DEFAULT_CAPABILITIES: Record<AccountKind, AccountCapabilities> = {
       {
         id: 'apiKey',
         label: '接口密钥',
+        authCode: 'none',
         places: ['host'],
         needsApiKey: true,
         fields: [
@@ -316,6 +332,8 @@ export const DEFAULT_CAPABILITIES: Record<AccountKind, AccountCapabilities> = {
       },
       {
         id: 'custom',
+        authCode: 'none',
+        description: '模型留空时，新增会自动读取模型列表，重登会沿用原范围。',
         label: '自定义兼容接口',
         places: ['host'],
         needsApiKey: true,
@@ -327,7 +345,6 @@ export const DEFAULT_CAPABILITIES: Record<AccountKind, AccountCapabilities> = {
         ],
       },
     ],
-    needsAuthCode: false,
     supportsQuota: false,
     supportsRelogin: true,
     supportsTest: true,
@@ -343,18 +360,20 @@ export const DEFAULT_CAPABILITIES: Record<AccountKind, AccountCapabilities> = {
     loginMethods: [
       {
         id: 'browser',
+        authCode: 'none',
         label: '浏览器登录',
         places: ['host'],
         fields: [{ name: 'label', label: '备注名', type: 'text', required: false }],
       },
       {
         id: 'importLocal',
+        authCode: 'none',
+        description: '复制本机登录状态，重新登录成功后会覆盖原凭据。',
         label: '导入本机登录',
         places: ['host'],
         fields: [{ name: 'label', label: '备注名', type: 'text', required: false }],
       },
     ],
-    needsAuthCode: false,
     supportsQuota: true,
     supportsRelogin: true,
     supportsTest: true,
@@ -370,23 +389,24 @@ export const DEFAULT_CAPABILITIES: Record<AccountKind, AccountCapabilities> = {
     loginMethods: [
       {
         id: 'account',
+        authCode: 'none',
         label: '浏览器登录',
         places: ['host'],
         fields: [{ name: 'label', label: '备注名', type: 'text', required: false }],
       },
       {
         id: 'apiKey',
+        authCode: 'none',
         label: 'API Key',
         places: ['host'],
         needsApiKey: true,
         fields: [
           { name: 'apiKey', label: 'API Key', type: 'secret', required: true },
-          { name: 'baseUrl', label: '接口地址', type: 'url', required: false },
+          { name: 'baseUrl', label: '接口地址', type: 'url', required: false, advanced: true, hint: '自定义地址不校验密钥，也不查询余额。' },
           { name: 'label', label: '备注名', type: 'text', required: false },
         ],
       },
     ],
-    needsAuthCode: false,
     supportsQuota: true,
     supportsRelogin: true,
     supportsTest: true,
@@ -412,7 +432,7 @@ function makeInitialSubs(): TopologySubscription[] {
 function makeInitialAccounts(
   getCapFor: (kind: AccountKind) => AccountCapabilities,
 ): { accounts: ManagedAccountView[]; meta: Record<string, AccountDisplayMeta> } {
-  const accounts: ManagedAccountView[] = [
+  const accounts: Omit<ManagedAccountView, 'reloginProblem'>[] = [
     {
       id: 'default',
       family: 'claude',
@@ -588,7 +608,7 @@ function makeInitialAccounts(
     },
     'acc-dsh-1': { title: 'demo-dsh@example.test', plan: 'Standard', summary: { kind: 'money', text: '¥42.50' } },
   };
-  return { accounts, meta };
+  return { accounts: accounts.map(a => ({ ...a, reloginProblem: null })), meta };
 }
 
 function isTerminal(status: LoginFlowStatus): boolean {
@@ -651,6 +671,7 @@ function buildPresetFlow(scene: MockScene): LoginFlowView | null {
         ...base,
         status: 'waiting',
         waiting: {
+          authCode: 'optional',
           url: 'https://auth.example.test/oauth/authorize?session=demo-resume',
           progress: '等待浏览器完成授权',
         },
@@ -659,13 +680,13 @@ function buildPresetFlow(scene: MockScene): LoginFlowView | null {
       return {
         ...base,
         status: 'need-vm',
-        waiting: { progress: '需要先安装虚拟机才能在该位置独立运行账号。' },
+        waiting: { authCode: 'none', progress: '需要先安装虚拟机才能在该位置独立运行账号。' },
       };
     case 'installing':
       return {
         ...base,
         status: 'installing',
-        waiting: { progress: '正在安装虚拟机环境 48%' },
+        install: { percent: 48, text: '正在安装虚拟机环境' },
       };
     case 'install-failed':
       return {
@@ -677,13 +698,13 @@ function buildPresetFlow(scene: MockScene): LoginFlowView | null {
       return {
         ...base,
         status: 'restart',
-        waiting: { progress: '虚拟机组件已安装完成，需要重启电脑后继续。' },
+        waiting: { authCode: 'none', progress: '虚拟机组件已安装完成，需要重启电脑后继续。' },
       };
     case 'preparing':
       return {
         ...base,
         status: 'preparing',
-        waiting: { progress: '正在启动隔离环境并检查线路连接…' },
+        waiting: { authCode: 'none', progress: '正在启动隔离环境并检查线路连接…' },
       };
     case 'node-down':
       return {
@@ -697,6 +718,7 @@ function buildPresetFlow(scene: MockScene): LoginFlowView | null {
         ...base,
         status: 'waiting',
         waiting: {
+          authCode: 'optional',
           url: 'https://auth.example.test/oauth/authorize?session=demo-waiting',
           progress: '请在浏览器中确认授权',
         },
@@ -711,7 +733,7 @@ function buildPresetFlow(scene: MockScene): LoginFlowView | null {
         waiting: {
           url: 'https://auth.example.test/device',
           userCode: 'DEMO-4829',
-          needsAuthCode: true,
+          authCode: 'required',
           progress: '打开授权页输入上方设备码，或把授权码粘贴到下面',
         },
       };
@@ -723,6 +745,7 @@ function buildPresetFlow(scene: MockScene): LoginFlowView | null {
         route: { place: 'host' },
         status: 'waiting',
         waiting: {
+          authCode: 'none',
           prompt: {
             id: 'prompt-region',
             kind: 'select',
@@ -766,6 +789,7 @@ function buildPresetFlow(scene: MockScene): LoginFlowView | null {
         route: { place: 'host' },
         status: 'waiting',
         waiting: {
+          authCode: 'optional',
           url: 'https://auth.example.test/relocate/demo-session',
           progress: '正在目标位置重新登录以完成换位置，原账号暂不变更',
         },
@@ -842,6 +866,7 @@ export function createMockManageClient(
         shown: true,
         movedTo: null,
         capabilities: getCapFor('claude'),
+        reloginProblem: null,
       };
     });
   } else if (scene === 'quota-75') {
@@ -943,6 +968,7 @@ export function createMockManageClient(
       shown: true,
       movedTo: null,
       capabilities: getCapFor(flow.kind),
+      reloginProblem: null,
     };
     accounts = [...accounts, created];
     metaMap[id] = {
@@ -957,6 +983,7 @@ export function createMockManageClient(
     const cur = flows.get(flowId);
     if (!cur) return null;
     const next: LoginFlowView = { ...cur, ...patch, updatedAt: Date.now() };
+    if (next.status !== 'installing') delete next.install;
     flows.set(flowId, next);
     emitFlow(next);
     emitState();
@@ -972,6 +999,7 @@ export function createMockManageClient(
         ...a,
         route: a.route ? { ...a.route } : null,
         capabilities: getCapFor(a.kind),
+        reloginProblem: getCapFor(a.kind).supportsRelogin ? null : '此类账号不支持重新登录，请移除后重新添加',
       }));
     },
 
@@ -1020,10 +1048,9 @@ export function createMockManageClient(
           accountId: null,
           status: options.forceStartStatus,
           waiting: options.forceStartStatus === 'waiting'
-            ? { url: `https://auth.example.test/${input.kind}/${flowId}`, progress: '等待浏览器完成授权' }
-            : options.forceStartStatus === 'installing'
-              ? { progress: '正在安装虚拟机 35%' }
-              : undefined,
+            ? { authCode: methodSpec?.authCode ?? 'none', url: `https://auth.example.test/${input.kind}/${flowId}`, progress: '等待浏览器完成授权' }
+            : undefined,
+          install: options.forceStartStatus === 'installing' ? { percent: 35 } : undefined,
           error: (options.forceStartStatus === 'node-down' || options.forceStartStatus === 'failed' || options.forceStartStatus === 'install-failed')
             ? '模拟连接失败'
             : undefined,
@@ -1053,7 +1080,7 @@ export function createMockManageClient(
           targetAccountId: input.accountId ?? null,
           accountId: null,
           status: 'need-vm',
-          waiting: { progress: '该位置需要先安装虚拟机。' },
+          waiting: { authCode: 'none', progress: '该位置需要先安装虚拟机。' },
           createdAt: now,
           updatedAt: now,
         };
@@ -1120,7 +1147,7 @@ export function createMockManageClient(
         waiting: {
           url: `https://auth.example.test/login/${flowId}`,
           userCode: isDevice ? `DEMO-${1000 + seq}` : null,
-          needsAuthCode: isDevice || Boolean(methodSpec?.needsAuthCode),
+          authCode: methodSpec?.authCode ?? 'none',
           method: input.method ?? null,
           progress: isDevice ? '打开授权页输入设备码，或粘贴授权码完成登录' : '请在打开的网页中完成授权',
         },
@@ -1178,7 +1205,7 @@ export function createMockManageClient(
       return updateFlow(flowId, {
         status: 'installing',
         error: null,
-        waiting: { progress: '正在安装虚拟机环境 25%' },
+        install: { percent: 25, text: '正在安装虚拟机环境' },
       })!;
     },
 
@@ -1190,7 +1217,7 @@ export function createMockManageClient(
         return updateFlow(flowId, {
           status: 'installing',
           error: null,
-          waiting: { progress: '正在重新安装虚拟机 20%' },
+          install: { percent: 20, text: '正在重新安装虚拟机' },
         })!;
       }
       if (cur.route.place === 'vm' && cur.route.via === 'node' && nodeDownSet.has(cur.route.nodeId)) {
@@ -1203,6 +1230,7 @@ export function createMockManageClient(
         status: 'waiting',
         error: null,
         waiting: {
+          authCode: 'none',
           url: `https://auth.example.test/retry/${flowId}`,
           progress: '已重新发起登录，请在浏览器中确认',
         },
@@ -1224,6 +1252,7 @@ export function createMockManageClient(
         status: 'waiting',
         error: null,
         waiting: {
+          authCode: 'none',
           url: `https://auth.example.test/route/${flowId}`,
           progress: '已切换到新线路，请在浏览器中完成授权',
         },
@@ -1407,6 +1436,7 @@ export function createMockManageClient(
       let status: LoginFlowStatus = 'waiting';
       let error: string | null = null;
       let waiting: LoginFlowView['waiting'] = {
+        authCode: 'optional',
         url: `https://auth.example.test/relocate/${flowId}`,
         progress: '请在目标位置完成登录，完成后原账号将切换到新位置',
       };
@@ -1665,12 +1695,12 @@ export function createMockManageClient(
       }
       if (result === 'restart') {
         vm = { kind: 'wsl2', state: 'missing', needs: 'restart' };
-        return updateFlow(flowId, { status: 'restart', waiting: { progress: '安装完成，需要重启电脑后继续。' } });
+        return updateFlow(flowId, { status: 'restart', waiting: { authCode: 'none', progress: '安装完成，需要重启电脑后继续。' } });
       }
       vm = { kind: 'wsl2', state: 'running', version: '1.0.0' };
       return updateFlow(flowId, {
         status: 'waiting',
-        waiting: { url: `https://auth.example.test/vm-ready/${flowId}`, progress: '虚拟机已就绪，请在浏览器完成授权' },
+        waiting: { authCode: 'optional', url: `https://auth.example.test/vm-ready/${flowId}`, progress: '虚拟机已就绪，请在浏览器完成授权' },
       });
     },
 

@@ -836,6 +836,10 @@
       "reason": "等块 8a 第二段装配"
     },
     {
+      "file": "server/src/accounts/adapters/managers.ts",
+      "reason": "等块 8a 第二段接入生产账号门面"
+    },
+    {
       "file": "server/src/accounts/adapters/pi.ts",
       "reason": "等块 8a 第二段装配"
     },
@@ -850,14 +854,6 @@
     {
       "file": "server/src/accounts/quotaService.ts",
       "reason": "等块 8c 第二段（二）接入服务端额度路由"
-    },
-    {
-      "file": "server/src/accounts/route.ts",
-      "reason": "等块 8a 第二段装配"
-    },
-    {
-      "file": "server/src/accounts/types.ts",
-      "reason": "等块 8a 第二段装配"
     },
     {
       "file": "server/src/egress/entry/entry.ts",

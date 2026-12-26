@@ -9,6 +9,15 @@ const common = ['steer', 'fork', 'compact', 'images', 'ask', 'plan', 'effort', '
 const acp = ['compact', 'ask', 'plan', 'effort', 'login', 'background'] as const;
 
 interface Declaration {
+  policy: {
+    differences: Record<string, string>;
+    mainActive?: string[];
+    taskActive?: readonly string[];
+    excluded?: readonly string[];
+    agentGroup?: string[];
+    delegate?: { lockCoreTools: boolean; hostReadOnlyGuard: boolean };
+    limitation?: string;
+  };
   optional: readonly OptionalCap[];
   rewindMode?: 'native' | 'fork';
   compact: 'native' | 'host';
@@ -17,25 +26,82 @@ interface Declaration {
 }
 
 // 只放静态声明。登录、额度和禁用原因仍由适配器按实际注入的服务决定。
-export const ADAPTER_DECLARATIONS: Record<MainEngineId, Declaration> = {
+const declarations = {
   claude: {
+    policy: {
+      differences: {
+        'chat-appResources-disables-native-agent': '主会话委派由宿主接管，禁用原生子代理',
+        'delegate-policy-disables-native-and-disallowed': '委派禁止再委派，并默认停用 Skill、Workflow 等',
+        'delegate-unlocks-locked': '委派角色可进一步限制 Claude 原生核心工具',
+        'delegate-readonly-keeps-edit-bridge': '只读委派沿用 Claude 自身的写入限制，不额外过滤编辑桥',
+      },
+      delegate: { lockCoreTools: false, hostReadOnlyGuard: false },
+      limitation: '设置和旧配置由宿主规范化桥名，SDK 清单仍须按完整 MCP 编号登记',
+    },
     optional: ['steer', 'rewind', 'fork', 'compact', 'images', 'ask', 'plan', 'effort', 'quota', 'login', 'subagents'],
     rewindMode: 'native', compact: 'native', controls: CLAUDE_CONTROL_REQUESTS, triggerWindowSources: standardWindows,
   },
   agy: {
+    policy: {
+      differences: {
+        'host-blocked-native': '宿主接管子代理和计划控制，不交给原生命令',
+        'delegate-baseline-subset': '委派 Agent 仅显式配置五项，任务管理由 CLI 补入',
+      },
+      taskActive: ['read_file', 'write_file', 'edit_file', 'run_command', 'search_web'],
+    },
     optional: common, compact: 'host', controls: standardControls, triggerWindowSources: ['measured', 'catalog', 'inferred'],
   },
   codex: {
+    policy: {
+      differences: {
+        'apply-patch-unhideable': '没有隐藏开关，纯文本靠沙箱和审批拒绝写入',
+        'pool-disables-native-subagent': '进程池整组关闭原生子代理，没有单项开关',
+      },
+      agentGroup: ['spawn_agent', 'send_input', 'wait_agent', 'close_agent', 'resume_agent'],
+    },
     optional: [...common, 'rewind'], rewindMode: 'native', compact: 'host', controls: standardControls, triggerWindowSources: ['measured'],
   },
   pi: {
+    policy: {
+      differences: { 'chat-boot-active-native-subset': '主会话只激活四项，其余按需加载' },
+      mainActive: ['read', 'bash', 'edit', 'write'],
+    },
     optional: ['compact', 'images', 'steer', 'rewind', 'fork', 'ask', 'plan', 'effort', 'login'],
     rewindMode: 'fork', compact: 'native', controls: standardControls, triggerWindowSources: standardWindows,
   },
-  codebuddy: { optional: acp, compact: 'native', controls: standardControls, triggerWindowSources: standardWindows },
-  dsh: { optional: acp, compact: 'native', controls: standardControls, triggerWindowSources: standardWindows },
+  codebuddy: {
+    policy: {
+      differences: { 'static-deny-list-not-full-catalog': 'CLI 只接受设置中的排除表，不提供完整目录' },
+      excluded: [
+        'Agent', 'Task', 'TeamCreate', 'TeamDelete', 'SendMessage',
+        'TaskCreate', 'TaskGet', 'TaskUpdate', 'TaskList', 'TaskStop', 'TaskOutput',
+        'CronCreate', 'CronDelete', 'CronList', 'Workflow', 'WorkflowDone',
+        'EnterPlanMode', 'ExitPlanMode', 'EnterWorktree', 'LeaveWorktree',
+        'PushNotification', 'AskUserQuestion', 'ReportFindings',
+        'ImageGen', 'VideoGen', 'Artifact', 'ArtifactControl', 'LibraryUpload', 'Skill',
+        'ListAgents', 'InterruptAgent',
+        'CreateColleague', 'ManageColleague', 'DeleteColleague', 'ListColleagues', 'MessageColleague',
+        'CreateChannel', 'ManageChannel', 'SpeakInChannel', 'ChannelTasks',
+        'A2AGetAgentCard', 'A2ASendMessage', 'A2AGetTask', 'A2ACancelTask', 'SkillManage', 'REPL',
+      ],
+    },
+    optional: acp, compact: 'native', controls: standardControls, triggerWindowSources: standardWindows,
+  },
+  dsh: {
+    policy: { differences: {}, limitation: '只支持插件粒度，不把插件编号冒充工具名' },
+    optional: acp, compact: 'native', controls: standardControls, triggerWindowSources: standardWindows,
+  },
   kirocli: {
+    policy: {
+      differences: { 'static-excluded-list': '自定义 Agent 排除原生委派、工作流、交互和技能' },
+      excluded: ['invoke_sub_agent', 'delegate', 'run_workflow', 'subagent_*', 'update_session_information',
+        'ask_user_question', 'enter_plan_mode', 'exit_plan_mode', 'skill'],
+    },
     optional: ['compact', 'ask', 'plan', 'login', 'background'],
     compact: 'native', controls: standardControls, triggerWindowSources: standardWindows,
   },
-};
+} satisfies Record<MainEngineId, Declaration>;
+
+export const ADAPTER_DECLARATIONS: {
+  [K in MainEngineId]: Declaration & { policy: typeof declarations[K]['policy'] }
+} = declarations;

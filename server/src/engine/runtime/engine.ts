@@ -190,8 +190,7 @@ export class LocalEngine implements Engine {
     const spec = this.specFor(o);
     return {
       type: this.type, accountId: o.account.accountId, cwd: o.cwd, sessionId: o.sessionId,
-      kind: o.kind ?? 'chat', policy: o.resources, systemPrompt: o.systemPrompt,
-      ephemeral: spec.persistence === 'ephemeral', unattended: !spec.policy.interactive, spec,
+      policy: o.resources, systemPrompt: o.systemPrompt, spec,
     };
   }
 

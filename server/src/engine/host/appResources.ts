@@ -1,4 +1,4 @@
-import { canonicalCosyeeToolName, isLockedTool, SKILL_MODES, type SkillMode, type ToolPolicy } from '@cosyee/shared';
+import { canonicalCosyeeToolName, isLockedTool, SKILL_MODES, type SkillMode } from '@cosyee/shared';
 import { reportPrompt, type RunnerInit } from '../../claude/runnerTypes.js';
 import { SESSION_SEND_TOOL } from '../../collab/sessionMsg.js';
 import { listAgents } from '../../delegate/agents.js';
@@ -23,7 +23,7 @@ import { vaultTools } from '../../vault/mcp.js';
 import { fault, type CosyeeToolSpec, type ResourceRequest } from '../contract.js';
 import { isAcpEngine } from '../types.js';
 import { defaultCosyeeTools } from '../resources/catalog.js';
-import { toolAllowed, toolCategory } from '../resources/tools.js';
+import { hostToolPolicy, toolAllowed, toolCategory } from '../resources/tools.js';
 import { HOST_DEFINITION_TOOL_NAMES, HOSTED_KIT_TOOL_NAMES } from '../tools/registry.js';
 import type { LocalResources } from '../resources/application.js';
 import type { AppToolContext } from './appTools.js';
@@ -50,7 +50,7 @@ export function denyList(c: AppToolContext, flags?: Record<string, unknown>) {
 
 export function liveDeny(c: AppToolContext) {
   // Manager 提供按引擎计算的实时列表；不要为每次工具调用同步扫描技能目录。
-  return denyList(c, c.deny ? undefined : c.init.flagSettings?.());
+  return c.deny ? c.deny() : denyList(c, c.init.flagSettings?.());
 }
 
 /** 只在启动时读一次、运行中可能被改的内容，用来判断压缩后要不要重建 */
@@ -87,7 +87,7 @@ export function definitions(
   overrides?: ToolOverridesSnapshot,
 ): CosyeeToolSpec[] {
   const { init } = c;
-  if (r.ephemeral || r.kind !== 'chat') return [];
+  if (r.spec.persistence === 'ephemeral' || r.spec.origin.source !== 'user') return [];
   const snap = overrides ?? readToolOverrides();
   const ov = snap.overrides;
   type RawDef = { name: string; description: string; inputSchema: Record<string, unknown> };
@@ -136,7 +136,7 @@ export function appResources(
   overrides?: ToolOverridesSnapshot,
 ): LocalResources {
   const { init, engine } = c;
-  if (r.accountId !== c.accountId || r.type !== engine || r.cwd !== init.cwd || r.kind !== 'chat') {
+  if (r.accountId !== c.accountId || r.type !== engine || r.cwd !== init.cwd || r.spec.origin.source !== 'user') {
     throw fault('SESSION_CLOSED', '会话资源归属不符');
   }
   // 不接受通过恢复记录新增的命令、服务或开启项。
@@ -147,11 +147,8 @@ export function appResources(
   const configured = skillModes(flags?.skillOverrides);
   const skills = { ...(init.capabilities?.effectiveSkills(configured) ?? configured), ...r.policy?.skills };
   const deny = denyList(c, flags);
-  const policy = r.policy?.tools;
-  const disable = [...new Set([...deny, ...(policy?.disable ?? []).map(canonicalCosyeeToolName),
-    ...nativeSubagentTools(engine)])];
-  const tools: ToolPolicy = { ...policy, disable, only: r.ephemeral ? [] : policy?.only?.map(canonicalCosyeeToolName),
-    unattended: r.unattended || policy?.unattended };
+  const ephemeral = r.spec.persistence === 'ephemeral';
+  const tools = hostToolPolicy(r.spec, r.policy?.tools, deny, nativeSubagentTools(engine));
   const defs = definitions(c, r, recall, overrides);
   const pluginDir = init.pluginDir?.();
   const allowed = (name: string) => !r.policy?.mcp?.remove?.includes('cosyee') &&
@@ -161,12 +158,12 @@ export function appResources(
     controlledMentions: !!init.capabilities,
     policy: { tools, skills, mcp: r.policy?.mcp },
     prompt: () => {
-      if (r.ephemeral) return '';
+      if (ephemeral) return '';
       const mode = r.permissionMode ?? (c.config?.() ?? init.config).permissionMode;
       c.onPromptMode?.(mode);
       return composeMainPrompt({
         engine,
-        ephemeral: r.ephemeral,
+        ephemeral,
         permissionMode: mode,
         toolsPolicy: tools,
         toolAllowed: allowed,
