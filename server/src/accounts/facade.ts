@@ -29,6 +29,7 @@ import {
   type StartLoginInput,
 } from '@cosyee/shared';
 import { EngineFault, fault } from '../engine/contract.js';
+import { AccountBusyFault } from './types.js';
 import type { VmLease, VmLifecycle } from '../vm/lifecycle.js';
 import { isInstallRequiredError } from '../vm/vm.js';
 import { createDefaultAdapters, type DefaultAdaptersDeps } from './adapters/index.js';
@@ -39,7 +40,6 @@ import {
   getLoginInProgressInfo,
   LoginFlowManager,
   sanitizeLoginMessage,
-  AccountBusyFault,
   LoginInProgressFault,
   sanitizeErrorForThrow,
   waitWithTimeout,
@@ -692,6 +692,7 @@ export function createAccountFacade(deps: AccountFacadeDeps): AccountFacade {
       const existingDir = resolveAccountDir(adapterOfKind(input.kind), row);
       return loginManager.start(input, {
         mode: 'relogin',
+        expectedIdentityHash: row.identityHash ?? null,
         targetAccountId: row.id,
         existingDir,
       });

@@ -2,6 +2,7 @@
 paths:
   - shared/src/manage.ts
   - server/src/accounts/types.ts
+  - server/src/accounts/codex.ts
   - server/src/accounts/facade.ts
   - server/src/accounts/loginFlow.ts
   - server/src/accounts/loginStaging.ts
@@ -12,6 +13,8 @@ paths:
 # 账号门面、登录流程与暂存清理
 
 ## 概要
+
+- Codex 的 `startLogin` 与 `beginAccountLogin` 共用 `launchLogin` / `finishLogin`，登录占位一直保留到进程关闭。旧入口自行查重并立即提交；门面新增在标记目录验凭据，同位置重复直接拒绝，另一位置重复等用户决定。重登与换位置均核对已有身份；Codex 重登只在 `swapCredentials` 内换入临时凭据，同步提交失败恢复旧文件，提交后再刷新缓存和通知。
 
 - 普通 API 的 `Accounts.beginApiLogin` 与旧 `saveApi` 共用 `prepareApi`。新增只写指定目录，重登在同步提交前复核执行中任务及重新启动的空闲进程，只有仍空闲且进程已停才换入凭据，写库失败时恢复原文件。旧入口在串行区内立即提交，门面提交成功后才调 `afterCommit`，刷新失败只附警告。
 - `loginStaging.commitStagedAccount` 将新行、附加变更与按顺序的迁移合为一次写入。第一项迁入原账号属性，其余只接管默认指向。

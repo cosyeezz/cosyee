@@ -14,6 +14,14 @@ import {
   type Route,
 } from '@cosyee/shared';
 import { ROUTE_HOST_ONLY_ENGINES } from './route.js';
+import { EngineFault } from '../engine/contract.js';
+
+/** 账号被占用的唯一错误，一律可稍后重试。 */
+export class AccountBusyFault extends EngineFault {
+  constructor(message: string) {
+    super({ code: 'CONFLICT', message, retryable: true });
+  }
+}
 
 /** 从 7b 唯一常量 ROUTE_HOST_ONLY_ENGINES 推导该类型可用位置与不可用原因 */
 export function resolveSupportedPlaces(

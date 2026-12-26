@@ -33,6 +33,7 @@ import type {
   AdapterLoginOutcome,
 } from './types.js';
 import type { NetworkRouteCheckResult } from './facade.js';
+import { AccountBusyFault } from './types.js';
 
 export const DEFAULT_LOGIN_TIMEOUT_MS = 10 * 60_000;
 export const DEFAULT_CLEANUP_TIMEOUT_MS = 5_000;
@@ -198,13 +199,6 @@ export async function withNetworkBindingRollback<T>(
   } catch (workErr) {
     await rollback();
     throw workErr;
-  }
-}
-
-/** 账号正被占用（运行、登录、换位置、切换出口）的唯一错误，一律可稍后重试 */
-export class AccountBusyFault extends EngineFault {
-  constructor(message: string) {
-    super({ code: 'CONFLICT', message, retryable: true });
   }
 }
 
@@ -1000,9 +994,9 @@ export class LoginFlowManager {
           : '登录已完成，但清理登录进程出现异常';
       }
 
-      // 6. 换位置身份核对（原账号与新登录都有身份且不同，拒绝替换并清理本次目录）
+      // 6. 重登和换位置都不能把原账号换成另一个身份。
       if (
-        flow.mode === 'relocate'
+        flow.mode !== 'add'
         && flow.expectedIdentityHash
         && outcome.identityHash
         && flow.expectedIdentityHash !== outcome.identityHash
@@ -1013,6 +1007,10 @@ export class LoginFlowManager {
 
       // 7. 查重与提交
       if (flow.mode === 'add' && outcome.identityHash) {
+        if (this.deps.findDuplicateAtTarget(flow.kind, flow.route.place, outcome.identityHash)) {
+          await this.failFlow(flow, '这个账号已经添加过了');
+          return;
+        }
         const dup = this.deps.findDuplicate(flow.kind, flow.route.place, outcome.identityHash);
         if (dup) {
           flow.pendingOutcome = outcome;
