@@ -1,0 +1,108 @@
+import { expect, it, vi } from 'vitest';
+import { MAX_JOBS, STEER_PREFIX } from './format.js';
+import { addUsage, clearRun, collectPartialOutput, JobTable, newGen, nextItem, resetRun, statsOf } from './job.js';
+import type { DelegateCtx, Job } from './jobTypes.js';
+
+const ctx = { cwd: 'work' } as DelegateCtx;
+function create(table = new JobTable(vi.fn()), id = 'a') {
+  return table.create(ctx, id, '任务', `dlg_${id}`, { name: 'agent', description: '', prompt: '', source: 'builtin', omitClaudeMd: false, omitGitStatus: false }, () => 1, () => null);
+}
+
+it('任务集合独立，恢复不带上下文或进度，保留指定账号和交接信息', () => {
+  const table = new JobTable(vi.fn());
+  const a = create(table);
+  const b = table.restore({
+    toolUseId: 'b', conversationId: 'dlg_b', description: '任务', agent: 'agent', background: true,
+    startedAt: 2, state: 'done', toolCalls: 3, skills: ['hello'], compactNote: 'note', requestedAccountId: 'second',
+  }, false, false, 4);
+  for (const k of ['skills', 'queue', 'warned', 'usagePoints', 'filesChanged', 'steered', 'toolKinds', 'inProgressTools',
+    'aliasToolUseIds', 'responses', 'drainAborted', 'compactAborted', 'gen'] as const) expect(a[k]).not.toBe(b[k]);
+  expect(table.find('dlg_b')).toBe(b);
+  expect(b).toMatchObject({ state: 'done', ctx: null, progress: null, toolCalls: 3, skillNames: ['hello'], compactNote: 'note', gen: { requestedAccountId: 'second' } });
+});
+
+function dirty(job: Job) {
+  job.inProgressTools.add('tool');
+  job.pendingSteer = job.pendingCompact = job.compacting = job.compactRunning = true;
+  job.drainPendingCancel = job.drainCancelScheduled = true;
+  job.queue.push({ text: 'old', steer: true });
+  job.steerTimer = setTimeout(() => {}, 1000);
+}
+function expectCleared(job: Job) {
+  expect(job.inProgressTools.size).toBe(0);
+  expect(job).toMatchObject({ pendingSteer: false, pendingCompact: false, compacting: false, compactRunning: false,
+    drainPendingCancel: false, drainCancelScheduled: false, steerTimer: null });
+}
+
+it('换代重置输出、统计和队列，结束清空打断与排空标记', () => {
+  const job = create();
+  dirty(job);
+  Object.assign(job, { endedAt: 3, error: 'error', tail: 'old', turnText: 'old', responses: ['old'], toolCalls: 4, totalTokens: 7 });
+  job.filesChanged.add('file');
+  const gen = newGen('a', 'test', 'next');
+  resetRun(job, gen, ctx, () => 5, { background: true, userVisible: true });
+  expect(job.gen).toBe(gen);
+  expect(job).toMatchObject({ state: 'running', background: true, startedAt: 5, runningSince: 5, tail: '', turnText: '',
+    responses: [], toolCalls: 4, totalTokens: undefined, queue: [{ text: 'next', steer: false, initial: true, visible: true }] });
+  expect(job.error).toBeUndefined();
+  expect(job.endedAt).toBeUndefined();
+  expect(job.filesChanged.size).toBe(0);
+  expectCleared(job);
+  dirty(job);
+  clearRun(job);
+  expectCleared(job);
+  expect(job.queue).toEqual([]);
+});
+
+it('淘汰最早结束者并写索引，不淘汰运行、暂停或刚新增的任务', () => {
+  const index = vi.fn();
+  const table = new JobTable(index);
+  const all = table.all;
+  create(table, 'running').state = 'running';
+  create(table, 'paused').state = 'paused';
+  create(table, 'later').endedAt = 8;
+  const oldest = create(table, 'old');
+  oldest.endedAt = 1;
+  for (let i = 4; i <= MAX_JOBS; i++) create(table, String(i)).endedAt = 9;
+  expect(table.all).toBe(all);
+  expect(all).toHaveLength(MAX_JOBS);
+  expect(index).toHaveBeenCalledTimes(1);
+  expect(index.mock.calls[0]![0]).toBe(oldest);
+  expect(table.find('dlg_old')).toBeUndefined();
+});
+
+it('主编号优先于别名，只保留最近 20 个不同别名', () => {
+  const table = new JobTable(vi.fn());
+  const a = create(table), b = create(table, '20');
+  a.state = b.state = 'running';
+  for (let i = 0; i <= 20; i++) table.addAlias(a, String(i));
+  table.addAlias(a, '20');
+  expect(a.aliasToolUseIds).toHaveLength(20);
+  expect(table.runningByToolUse('0')).toBeUndefined();
+  expect(table.runningByToolUse('20')).toBe(b);
+  b.state = 'done';
+  expect(table.runningByToolUse('20')).toBe(a);
+});
+
+it('同编号用量覆盖，输出只增不减', () => {
+  const job = create();
+  const point = { id: 'p', turn: 1, input: 3, read: 2, create: 1, output: 4, rate: 0 };
+  addUsage(job, point);
+  addUsage(job, { ...point, input: 5, output: 2 });
+  expect(statsOf(job, 5)).toMatchObject({ input: 5, cacheRead: 2, cacheWrite: 1, output: 4, totalTokens: 12 });
+});
+
+it('只合并相邻 steer，部分输出去重并排除排队提示', () => {
+  const job = create();
+  job.queue = ['a', 'b', 'c', 'd'].map(text => ({ text, steer: text !== 'c' }));
+  expect(nextItem(job)?.text).toBe(STEER_PREFIX + 'a\n\nb');
+  expect(nextItem(job)?.text).toBe('c');
+  expect(nextItem(job)?.text).toBe(STEER_PREFIX + 'd');
+  job.lastResponse = 'abc';
+  job.tail = 'bc';
+  expect(collectPartialOutput(job, 'abc')).toBe('abc');
+  job.tail = job.queuedNote = '等待';
+  job.responses = ['first'];
+  job.turnText = 'second';
+  expect(collectPartialOutput(job)).toBe('first\n\n---\n\nsecond');
+});

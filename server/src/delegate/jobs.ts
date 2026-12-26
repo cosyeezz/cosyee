@@ -25,7 +25,6 @@ import type { Json } from '../transcript.js';
 import {
   agentSystemPrompt,
   allowedInPlanMode,
-  type DelegateAgent,
   isReadOnlyAgent,
 } from './agents.js';
 import { type BackendCompactResult, BackendError, type BackendResult, type BackendRunOptions, type DelegateBackend } from './backend.js';
@@ -70,33 +69,29 @@ import {
   formatHandback,
   formatProgressText,
   handbackFooter,
-  MAX_JOBS,
   RESTART_ERROR,
   RESTART_RESUME_PROMPT,
   RESTART_SKILL_ERROR,
   routeText,
-  type RunStats,
-  splitSum,
   staleBody,
   type StaleInfo,
   staleSummary,
-  STEER_PREFIX,
   TAIL_MAX,
   toolError,
   toolText,
   TRUNCATED,
   TURN_TEXT_MAX,
-  type UsagePoint,
 } from './format.js';
 import { isRunInBackgroundInput, toolErrorFromUpdate, toolNameFromUpdate, toolSummaryFromUpdate } from './toolSummary.js';
 import { DelegateNotifications } from './notifications.js';
 import { DelegatePersistence, toPersistedJob } from './persistence.js';
-import { placeholderAgent, resolveRecordedAgent, resolveSkills, type SkillOptions } from './agentResolution.js';
+import { resolveRecordedAgent, resolveSkills, type SkillOptions } from './agentResolution.js';
 import {
   type DelegateCtx, type DelegateLongRunInfo, type DelegateRouteChoice, type DelegateWarnKind,
-  type Gen, isActiveState, type Job, type Outcome, type QItem, type StopBy, type WaitResult,
+  type Gen, isActiveState, type Job, type Outcome, type StopBy, type WaitResult,
 } from './jobTypes.js';
 import { DelegateRouting, parentAccountId, runDefaults, type RoutingOptions } from './routing.js';
+import { JobTable, addUsage, appendFallbackNote, clearRun, collectPartialOutput, fullPartial, newGen, nextItem, resetRun, statsOf } from './job.js';
 import { DelegateTools } from './tools.js';
 
 type AccountUseLease = import('../accounts/account-purge.js').AccountUseLease;
@@ -238,32 +233,12 @@ export function helloMismatchNote(text: string): string {
   return HELLO_MISMATCH_RE.test(text) ? `\n\n${HELLO_MISMATCH_NOTE}` : '';
 }
 
-function newGen(jobId = '', backendId = '', prompt = ''): Gen {
-  let resolve!: (o: Outcome) => void;
-  const done = new Promise<Outcome>((r) => (resolve = r));
-  return {
-    done,
-    resolve,
-    jobId,
-    jobRecorded: false,
-    retries: 0,
-    backendId,
-    hadCancelledOrBackgrounded: false,
-    activeRunner: null,
-    activeBackendSessionId: '',
-    activeAccountId: '',
-    activePid: null,
-    prompt,
-    longRunReported: new Set(),
-  };
-}
-
 /** 内置的只读智能体（Explore / Plan）；同名磁盘定义视为可写 */
 const isReadOnly = isReadOnlyAgent;
 
 export class DelegateJobs {
   private readonly tools: DelegateTools;
-  private readonly jobs: Job[] = [];
+  private readonly table = new JobTable(job => this.persistence.upsertEvictedIndex(job));
   private readonly notifications: DelegateNotifications;
   private readonly persistence: DelegatePersistence;
   /** forget() 之后：晚到的后端回调不再发事件 / 写磁盘（免得把删掉的会话目录又建出来） */
@@ -321,11 +296,11 @@ export class DelegateJobs {
     this.persistence = new DelegatePersistence({
       storage: { results: o.results, ids: o.ids, persist: o.persist },
       persistDebounceMs: o.persistDebounceMs ?? 200,
-      getJobs: () => this.jobs,
+      getJobs: () => this.table.all,
       getPending: () => this.notifications.pendingView(),
       getUnread: () => this.notifications.unreadView(),
       getProtectedConvIds: () =>
-        new Set(this.jobs.filter((j) => isActiveState(j.state) || j.state === 'paused').map((j) => j.conversationId)),
+        new Set(this.table.all.filter((j) => isActiveState(j.state) || j.state === 'paused').map((j) => j.conversationId)),
     });
     this.notifications = new DelegateNotifications(this.persistence, {
       sessionId: o.sessionId,
@@ -348,11 +323,11 @@ export class DelegateJobs {
       persistence: this.persistence,
       notifications: this.notifications,
       routing: this.routing,
-      find: id => this.find(id),
-      someJob: test => this.jobs.some(test),
-      create: (...args) => this.create(...args),
+      find: id => this.table.find(id),
+      someJob: test => this.table.all.some(test),
+      create: (...args) => this.table.create(...args, this.now, (id, model) => this.mkProgress(id, model)),
       mkProgress: (id, model) => this.mkProgress(id, model),
-      addAlias: (job, id) => this.addAlias(job, id),
+      addAlias: (job, id) => this.table.addAlias(job, id),
       start: (...args) => this.start(...args),
       noteStart: (job, gen, prompt) => this.o.monitor?.noteDelegateStart(this.o.sessionId ?? '', gen.jobId, prompt, job.agent.name, job.conversationId),
       changed: () => this.changed(),
@@ -360,8 +335,8 @@ export class DelegateJobs {
       waitGen: (gen, signal) => this.waitGen(gen, signal),
       format: result => this.format(result),
       append: (job, text, mode) => this.append(job, text, mode),
-      fullPartial: job => this.fullPartial(job),
-      statsOf: (job, at) => this.statsOf(job, at),
+      fullPartial,
+      statsOf,
       helloMismatchNote,
     });
     this.restore();
@@ -375,46 +350,21 @@ export class DelegateJobs {
   /** 界面上用户点停止 */
   stopByToolUse(toolUseId: string): boolean {
     if (!toolUseId) return false;
-    const job = this.runningByToolUse(toolUseId);
+    const job = this.table.runningByToolUse(toolUseId);
     return job ? this.stopJob(job, 'user') : false;
   }
 
   /** 界面上用户追加消息（默认 steer）；只对运行中的任务有效 */
   sendByToolUse(toolUseId: string, text: string, mode: DelegateSendMode = 'steer'): boolean {
     if (this.wrapping || !toolUseId || !text.trim()) return false;
-    const job = this.runningByToolUse(toolUseId);
+    const job = this.table.runningByToolUse(toolUseId);
     if (!job) return false;
     this.append(job, text, mode);
     return true;
   }
 
-  private runningByToolUse(toolUseId: string): Job | undefined {
-    return (
-      this.jobs.find((j) => isActiveState(j.state) && j.toolUseId === toolUseId) ??
-      this.jobs.find((j) => isActiveState(j.state) && j.aliasToolUseIds.includes(toolUseId))
-    );
-  }
-
-  private addAlias(job: Job, toolUseId: string): void {
-    if (!toolUseId || toolUseId === job.toolUseId || job.aliasToolUseIds.includes(toolUseId)) return;
-    job.aliasToolUseIds.push(toolUseId);
-    if (job.aliasToolUseIds.length > 20) job.aliasToolUseIds.shift();
-  }
-
   list(): DelegateJobInfo[] {
-    return this.jobs.map((j) => ({
-      ...(j.state === 'stopped' && j.gen.stopEvidence && { stopEvidence: j.gen.stopEvidence }),
-      toolUseId: j.toolUseId,
-      conversationId: j.conversationId,
-      description: j.description,
-      background: j.background,
-      state: j.state,
-      startedAt: j.startedAt,
-      ...(j.endedAt !== undefined ? { endedAt: j.endedAt } : {}),
-      pending: j.queue.length,
-      tail: j.tail,
-      ...(j.error ? { error: j.error } : {}),
-    }));
+    return this.table.list();
   }
 
   /** 当前内存中委派任务的索引视图（用于会话活动汇总叠加实时状态） */
@@ -423,7 +373,7 @@ export class DelegateJobs {
   }
 
   hasBackground(): boolean {
-    return this.jobs.some((j) => isActiveState(j.state) && j.background);
+    return this.table.all.some((j) => isActiveState(j.state) && j.background);
   }
 
   get wrapping(): boolean {
@@ -432,7 +382,7 @@ export class DelegateJobs {
 
   /** 交接只冻结新增、续跑和追加。保留已有任务及队列，等它们自然结束。 */
   beginWrapUp(): void {
-    this.notifications.beginWrapUp(this.jobs);
+    this.notifications.beginWrapUp(this.table.all);
   }
 
   endWrapUp(): void {
@@ -463,7 +413,7 @@ export class DelegateJobs {
    * 压缩摘要可能丢掉这些 id，没有它们模型就没法续接或取结果。都没有时返回 null
    */
   compactNote(): string | null {
-    return this.notifications.compactNote(this.jobs);
+    return this.notifications.compactNote(this.table.all);
   }
 
   /** 仅供所属主会话压缩后恢复取结果入口，不重发通知、不改变已读状态。 */
@@ -514,7 +464,7 @@ export class DelegateJobs {
     this.drainState = state;
 
     const toPauseImmediately: Job[] = [];
-    for (const job of this.jobs) {
+    for (const job of this.table.all) {
       if (!isActiveState(job.state)) continue;
       if (job.queuedForSlot) continue;
       watched.add(job);
@@ -549,7 +499,7 @@ export class DelegateJobs {
 
   /** 排空被放弃时恢复正常：新委派放行，排队任务继续获取名额，paused 任务立即续跑 */
   cancelDrain(): void {
-    const hasPaused = this.jobs.some((j) => j.state === 'paused');
+    const hasPaused = this.table.all.some((j) => j.state === 'paused');
     if (!this.draining && !this.drainState && !hasPaused) return;
     this.draining = false;
     const st = this.drainState;
@@ -565,7 +515,7 @@ export class DelegateJobs {
         st.resolve(st.report);
       }
     }
-    for (const job of this.jobs) {
+    for (const job of this.table.all) {
       job.drainPendingCancel = false;
       job.drainCancelScheduled = false;
     }
@@ -574,7 +524,7 @@ export class DelegateJobs {
     for (const wake of waiters) wake();
 
     const toResume: Array<{ job: Job; pj: PersistedJob }> = [];
-    for (const job of this.jobs) {
+    for (const job of this.table.all) {
       if (job.state !== 'paused') continue;
       const pj = toPersistedJob(job);
       job.state = 'resuming';
@@ -672,15 +622,7 @@ export class DelegateJobs {
     const forced = bucket === 'forced';
     job.state = 'paused';
     if (!job.background) job.wasForeground = true;
-    job.queue = [];
-    job.inProgressTools.clear();
-    job.pendingSteer = false;
-    job.pendingCompact = false;
-    job.compacting = false;
-    job.compactRunning = false;
-    job.drainPendingCancel = false;
-    job.drainCancelScheduled = false;
-    this.clearTimers(job);
+    clearRun(job);
     if (forced) {
       if (job.cur && !job.cur.signal.aborted) {
         job.drainAborted.add(job.cur);
@@ -693,7 +635,7 @@ export class DelegateJobs {
     job.retryAbort = null;
     if (forced) this.routing.releaseAfterGrace(job, this.prevRunWaitMs);
     const conv = job.conversationId || null;
-    const stats = this.statsOf(job, this.now());
+    const stats = statsOf(job, this.now());
     const files = [...job.filesChanged];
     gen.resolve({ state: 'paused', response: '', conv, stats, files });
     this.persistence.schedulePersist(true);
@@ -721,7 +663,7 @@ export class DelegateJobs {
     for (const wake of waiters) wake();
     for (const t of this.orphanTimers) clearTimeout(t);
     this.orphanTimers.clear();
-    for (const j of this.jobs) this.stopJob(j, 'abort', true);
+    for (const j of this.table.all) this.stopJob(j, 'abort', true);
   }
 
   /** 会话永久删除：静默停掉任务、清空待送达通知并取消落盘定时器 */
@@ -873,74 +815,7 @@ export class DelegateJobs {
       const wasActive = pj.state === 'running' || pj.state === 'resuming' || pj.state === 'paused';
       const canTryResume = wasActive && !!this.o.resolveResumeCtx;
       const endedAt = wasActive && !canTryResume ? this.now() : pj.endedAt;
-      const wasForeground = (wasActive && !pj.background) || pj.wasForeground === true;
-      const job: Job = {
-        toolUseId: pj.toolUseId,
-        conversationId: pj.conversationId,
-        description: pj.description,
-        agent: placeholderAgent(pj.agent),
-        skills: [],
-        restored: true,
-        background: pj.background,
-        state: canTryResume ? 'resuming' : wasActive ? 'error' : pj.state,
-        startedAt: pj.startedAt,
-        ...(endedAt !== undefined ? { endedAt } : {}),
-        ...(wasActive && !canTryResume ? { error: RESTART_ERROR } : pj.error ? { error: pj.error } : {}),
-        tail: '',
-        responses: [],
-        lastResponse: '',
-        lastStop: '',
-        toolCalls: pj.toolCalls ?? 0,
-        totalTokens: undefined,
-        usagePoints: new Map(),
-        usageSum: null,
-        lastContextTokens: undefined,
-        warned: new Set(),
-        runningSince: pj.startedAt,
-        warnTimer: null,
-        longJobTimer: null,
-        silentTimer: null,
-        filesChanged: new Set(),
-        inProgressTools: new Set(),
-        toolKinds: new Map(),
-        pendingSteer: false,
-        steerTimer: null,
-        queue: [],
-        progress: null,
-        ctx: null,
-        turnText: '',
-        cur: null,
-        steered: new WeakSet(),
-        gen: { ...newGen(), requestedAccountId: pj.requestedAccountId },
-        loopP: Promise.resolve(),
-        maxTimer: null,
-        tailTimer: null,
-        lastTailEmit: 0,
-        slotAbort: null,
-        retryAbort: null,
-        aliasToolUseIds: [],
-        originalPrompt: pj.prompt ?? '',
-        cwd: pj.cwd ?? '',
-        cwdExplicit: pj.cwdExplicit === true,
-        persistedRoute: pj.route ?? null,
-        skillNames: pj.skills ?? [],
-        fromRestart: canTryResume,
-        wasForeground,
-        queuedForSlot: false,
-        queuedNote: null,
-        drainPendingCancel: false,
-        drainCancelScheduled: false,
-        drainAborted: new WeakSet(),
-        compactDisabled: false,
-        compactAwaitDrop: false,
-        pendingCompact: false,
-        compactTimer: null,
-        compactAborted: new WeakSet(),
-        compacting: false,
-        compactRunning: false,
-        ...(pj.compactNote ? { compactNote: pj.compactNote } : {}),
-      };
-      this.jobs.push(job);
+      const job = this.table.restore(pj, wasActive, canTryResume, endedAt);
       if (canTryResume) {
         toResume.push({ job, pj });
         dirty = true;
@@ -989,92 +864,8 @@ export class DelegateJobs {
 
   // ───────────── 任务生命周期 ─────────────
 
-  private find(conversationId: string): Job | undefined {
-    return this.jobs.find((j) => j.conversationId === conversationId);
-  }
-
   private mkProgress(toolUseId: string, model: string): AcpProgress | null {
     return toolUseId && this.o.onEvents ? new AcpProgress(toolUseId, model) : null;
-  }
-
-  private create(ctx: DelegateCtx, toolUseId: string, description: string, conversationId: string, agent: DelegateAgent): Job {
-    const gen = newGen();
-    const job: Job = {
-      toolUseId,
-      conversationId,
-      description,
-      agent,
-      skills: [],
-      restored: false,
-      background: false,
-      state: 'done',
-      startedAt: this.now(),
-      tail: '',
-      responses: [],
-      lastResponse: '',
-      lastStop: '',
-      toolCalls: 0,
-      totalTokens: undefined,
-      usagePoints: new Map(),
-      usageSum: null,
-      lastContextTokens: undefined,
-      warned: new Set(),
-      runningSince: this.now(),
-      warnTimer: null,
-      longJobTimer: null,
-      silentTimer: null,
-      filesChanged: new Set(),
-      inProgressTools: new Set(),
-      toolKinds: new Map(),
-      pendingSteer: false,
-      steerTimer: null,
-      queue: [],
-      progress: this.mkProgress(toolUseId, ''),
-      ctx,
-      turnText: '',
-      cur: null,
-      steered: new WeakSet(),
-      gen,
-      loopP: Promise.resolve(),
-      maxTimer: null,
-      tailTimer: null,
-      lastTailEmit: 0,
-      slotAbort: null,
-      retryAbort: null,
-      aliasToolUseIds: [],
-      originalPrompt: '',
-      cwd: ctx.cwd,
-      cwdExplicit: false,
-      persistedRoute: null,
-      skillNames: [],
-      fromRestart: false,
-      wasForeground: false,
-      queuedForSlot: false,
-      queuedNote: null,
-      drainPendingCancel: false,
-      drainCancelScheduled: false,
-      drainAborted: new WeakSet(),
-      compactDisabled: false,
-      compactAwaitDrop: false,
-      pendingCompact: false,
-      compactTimer: null,
-      compactAborted: new WeakSet(),
-      compacting: false,
-      compactRunning: false,
-    };
-    this.jobs.push(job);
-    // 超过上限就淘汰最早结束的
-    while (this.jobs.length > MAX_JOBS) {
-      let idx = -1;
-      for (let i = 0; i < this.jobs.length; i++) {
-        const j = this.jobs[i]!;
-        if (j !== job && !isActiveState(j.state) && j.state !== 'paused' && (idx < 0 || (j.endedAt ?? 0) < (this.jobs[idx]!.endedAt ?? 0))) idx = i;
-      }
-      if (idx < 0) break;
-      const [evicted] = this.jobs.splice(idx, 1);
-      if (evicted) this.persistence.upsertEvictedIndex(evicted);
-    }
-    return job;
   }
 
   /** 开始新的一次运行（新建 / 续跑）；返回这一代 */
@@ -1114,46 +905,7 @@ export class DelegateJobs {
       gen.hasInitialRouted = true;
       if (initialRouted?.route) job.persistedRoute = initialRouted.route;
     }
-    job.gen = gen;
-    job.state = o.initialState ?? 'running';
-    job.background = o.background;
-    job.fromRestart = o.fromRestart === true;
-    job.wasForeground = o.fromRestart === true ? o.wasForeground === true : false;
-    job.ctx = ctx;
-    // 新任务显式指定的目录已写进 job.cwd；没指定（或还没设）才用主会话目录
-    if (!job.cwd || !job.cwdExplicit) job.cwd = ctx.cwd;
-    if (o.originalPrompt !== undefined) {
-      if (o.originalPrompt) job.originalPrompt = o.originalPrompt;
-    } else if (!job.originalPrompt) {
-      job.originalPrompt = prompt;
-    }
-    job.startedAt = this.now();
-    delete job.endedAt;
-    delete job.error;
-    job.tail = '';
-    job.turnText = '';
-    job.responses = [];
-    job.lastResponse = '';
-    job.lastStop = '';
-    job.totalTokens = undefined;
-    job.usagePoints = new Map();
-    job.usageSum = null;
-    job.lastContextTokens = undefined;
-    job.warned = new Set();
-    job.runningSince = job.startedAt;
-    delete job.fallbackNote;
-    job.filesChanged.clear();
-    job.inProgressTools.clear();
-    job.toolKinds.clear();
-    job.pendingSteer = false;
-    job.pendingCompact = false;
-    job.compacting = false;
-    job.compactRunning = false;
-    job.queuedForSlot = false;
-    job.drainPendingCancel = false;
-    job.drainCancelScheduled = false;
-    job.queue = [{ text: prompt, steer: false, initial: true, ...(o.userVisible ? { visible: true } : {}) }];
-    this.clearTimers(job);
+    resetRun(job, gen, ctx, this.now, o);
     // 新会话在接到委派时即固定路线并立即上报（排队等名额前），之后设置改动不影响已派出的委派
     if (isNewSession && job.toolUseId && !this.disposed) {
       const baseBackend = initialRouted?.backend ?? ctx.backend;
@@ -1339,46 +1091,6 @@ export class DelegateJobs {
     this.changed();
   }
 
-  private statsOf(job: Job, endedAt: number): RunStats {
-    let outputPending = false;
-    if (job.usageSum && job.usageSum.output === 0) {
-      for (const p of job.usagePoints.values()) {
-        if (p.estimated) {
-          outputPending = true;
-          break;
-        }
-      }
-    }
-    return {
-      toolUses: job.toolCalls,
-      durationMs: Math.max(0, endedAt - job.startedAt),
-      ...(job.usageSum
-        ? { ...job.usageSum, totalTokens: splitSum(job.usageSum), ...(outputPending ? { outputPending: true } : {}) }
-        : job.totalTokens !== undefined
-          ? { totalTokens: job.totalTokens }
-          : {}),
-      ...(job.fallbackNote ? { fallback: job.fallbackNote } : {}),
-      ...(job.queue.some((q) => !q.initial) ? { dropped: job.queue.filter((q) => !q.initial).map((q) => q.text) } : {}),
-    };
-  }
-
-  /** 累计一个用量点：同 id 以后到的为准（输出只增不减，同 pushCachePoint）；全 0 的新点（如只报 credits 的后端）不算有数据 */
-  private addUsage(job: Job, p: CachePoint): void {
-    const n = (v: unknown): number => (typeof v === 'number' && Number.isFinite(v) && v > 0 ? v : 0);
-    const old = job.usagePoints.get(p.id);
-    const next: UsagePoint = {
-      input: n(p.input),
-      cacheRead: n(p.read),
-      cacheWrite: n(p.create),
-      output: Math.max(old?.output ?? 0, n(p.output)),
-      estimated: p.estimated === true,
-    };
-    if (!old && splitSum(next) === 0) return;
-    job.usagePoints.set(p.id, next);
-    const sum = (job.usageSum ??= { input: 0, cacheRead: 0, cacheWrite: 0, output: 0 });
-    for (const k of ['input', 'cacheRead', 'cacheWrite', 'output'] as const) sum[k] += next[k] - (old?.[k] ?? 0);
-  }
-
   /** 超过阈值：后台任务给主代理推一次进度提醒。前台调用期间主代理在等工具结果，提醒送到了也没法处理，不发 */
   private warn(job: Job, kind: DelegateWarnKind): void {
     if (!this.o.onProgress || this.disposed || this.closing || !job.background || job.warned.has(kind)) return;
@@ -1427,41 +1139,6 @@ export class DelegateJobs {
     } catch { /* 上报失败不影响委派 */ }
   }
 
-  private fullPartial(job: Job): string {
-    const parts = [...job.responses];
-    if (job.turnText) parts.push(job.turnText);
-    return parts.join('\n\n---\n\n');
-  }
-
-  /** 出错 / 中断收尾时收集已有输出（已完成回答摘要 + 最近 tail），避免结果正文为空 */
-  private collectPartialOutput(job: Job, extraResponse = ''): string {
-    const full = this.fullPartial(job).trim();
-    const tail = job.tail && job.tail !== job.queuedNote ? job.tail.trim() : '';
-    const lastResp = job.lastResponse.trim();
-    const extra = extraResponse.trim();
-    const sections: string[] = [];
-    if (full) {
-      sections.push(full);
-    } else {
-      if (lastResp) sections.push(lastResp);
-      if (extra && !sections.some((s) => s.includes(extra))) sections.push(extra);
-    }
-    if (tail && !sections.some((s) => s.includes(tail))) {
-      sections.push(tail);
-    }
-    return sections.join('\n\n');
-  }
-
-  /** 取下一条要发的 prompt：相邻的 steer 追加合并成一条并加前缀 */
-  private nextItem(job: Job): { text: string; compact?: 'handoff' | 'resume'; parts: QItem[] } | null {
-    const first = job.queue.shift();
-    if (!first) return null;
-    if (!first.steer) return { text: first.text, parts: [first], ...(first.compact ? { compact: first.compact } : {}) };
-    const items = [first];
-    while (job.queue[0]?.steer) items.push(job.queue.shift()!);
-    return { text: STEER_PREFIX + items.map((i) => i.text).join('\n\n'), parts: items };
-  }
-
   private fireSteer(job: Job): void {
     if (job.steerTimer) {
       clearTimeout(job.steerTimer);
@@ -1507,10 +1184,6 @@ export class DelegateJobs {
     }
   }
 
-  private appendFallbackNote(job: Job, note: string): void {
-    job.fallbackNote = job.fallbackNote ? `${job.fallbackNote}；${note}` : note;
-  }
-
   private async sleepAbortable(job: Job, gen: Gen, ms: number): Promise<boolean> {
     if (ms <= 0) return this.live(job, gen);
     if (!this.live(job, gen)) return false;
@@ -1542,7 +1215,7 @@ export class DelegateJobs {
     }
     const summary = extractTranscriptSummary(entries, {
       extraFiles: [...job.filesChanged],
-      extraText: this.fullPartial(job),
+      extraText: fullPartial(job),
     });
     const baseTask = originalPrompt.trim() || currentPrompt.trim();
     const extraFollowUp =
@@ -1566,7 +1239,7 @@ export class DelegateJobs {
         this.pauseJob(job, gen, 'paused');
         return;
       }
-      const item = this.nextItem(job);
+      const item = nextItem(job);
       if (!item) break;
       const prompt = item.text;
       const compactPhase = item.compact;
@@ -1703,7 +1376,7 @@ export class DelegateJobs {
                 rec = sw.rec;
                 backendPrompt = sw.prompt;
                 isNewSession = sw.isNewSession;
-                this.appendFallbackNote(job, sw.note);
+                appendFallbackNote(job, sw.note);
                 job.tail = sw.note;
                 this.changed();
               } else {
@@ -2091,7 +1764,7 @@ export class DelegateJobs {
               }
               if (job.gen === gen) {
                 this.markRunning(job, gen);
-                this.addUsage(job, point);
+                addUsage(job, point);
                 const ctxTokens = contextTokensOf(point);
                 if (ctxTokens !== undefined) {
                   job.lastContextTokens = ctxTokens;
@@ -2362,7 +2035,7 @@ export class DelegateJobs {
           if (action.kind === 'retry') {
             const { waitMs, reasonLabel, note: retryNote } = action;
             gen.retries++;
-            this.appendFallbackNote(job, retryNote);
+            appendFallbackNote(job, retryNote);
             job.tail = retryNote;
             this.changed();
             const okToContinue = await this.sleepAbortable(job, gen, waitMs);
@@ -2388,7 +2061,7 @@ export class DelegateJobs {
             attemptPrompt = sw.prompt;
             isNewSession = sw.isNewSession;
             routed = this.routing.updateRoutedAccount(routed, job.agent.name, action.accountId, action.route, action.deps);
-            this.appendFallbackNote(job, sw.note);
+            appendFallbackNote(job, sw.note);
             job.tail = sw.note;
             this.changed();
             job.turnText = '';
@@ -2553,7 +2226,7 @@ export class DelegateJobs {
                 }
                 if (job.gen === gen) {
                   this.markRunning(job, gen);
-                  this.addUsage(job, point);
+                  addUsage(job, point);
                   const ctxTokens = contextTokensOf(point);
                   if (ctxTokens !== undefined) job.lastContextTokens = ctxTokens;
                 }
@@ -2785,8 +2458,8 @@ export class DelegateJobs {
     if (!this.live(job, gen)) return;
     const endedAt = this.now();
     const files = [...job.filesChanged];
-    const response = raw.state === 'error' ? this.collectPartialOutput(job, raw.response) : raw.response;
-    const o: Outcome = { ...raw, response, stats: this.statsOf(job, endedAt), files };
+    const response = raw.state === 'error' ? collectPartialOutput(job, raw.response) : raw.response;
+    const o: Outcome = { ...raw, response, stats: statsOf(job, endedAt), files };
     // 账号中途失效：结果正文写全（失效类型、各账号报错、部分输出、已改文件、下一个可用类型、指引）；error 字段只放摘要
     const staleText = o.stale && o.error ? staleBody(o.stale, o.error.replace(/。详情见 result_id$/, ''), response, files) : null;
     const proc = this.exclusiveProcessOf(gen);
@@ -2798,15 +2471,7 @@ export class DelegateJobs {
     job.state = o.state;
     job.endedAt = endedAt;
     if (o.state === 'error') job.error = o.error;
-    job.queue = [];
-    job.inProgressTools.clear();
-    job.pendingSteer = false;
-    job.pendingCompact = false;
-    job.compacting = false;
-    job.compactRunning = false;
-    job.drainPendingCancel = false;
-    job.drainCancelScheduled = false;
-    this.clearTimers(job);
+    clearRun(job);
     gen.resolve(o);
     if (proc && (o.state === 'error' || hadOpen || gen.hadCancelledOrBackgrounded)) {
       this.scheduleOrphanCheck(job, gen, proc);
@@ -2840,8 +2505,8 @@ export class DelegateJobs {
     if (isSilent) this.silentAborted.add(gen);
     const timeout = by === 'timeout';
     const endedAt = this.now();
-    const stats = this.statsOf(job, endedAt);
-    const full = this.collectPartialOutput(job);
+    const stats = statsOf(job, endedAt);
+    const full = collectPartialOutput(job);
     const files = [...job.filesChanged];
     const nextState: 'error' | 'stopped' = timeout ? 'error' : 'stopped';
     const proc = !isSilent && by !== 'abort' ? this.exclusiveProcessOf(gen) : null;
@@ -2857,15 +2522,7 @@ export class DelegateJobs {
       if (timeout) job.error = '超时';
       job.endedAt = endedAt;
     }
-    job.queue = [];
-    job.inProgressTools.clear();
-    job.pendingSteer = false;
-    job.pendingCompact = false;
-    job.compacting = false;
-    job.compactRunning = false;
-    job.drainPendingCancel = false;
-    job.drainCancelScheduled = false;
-    this.clearTimers(job);
+    clearRun(job);
     job.cur?.abort();
     job.slotAbort?.abort();
     job.slotAbort = null;
@@ -2982,26 +2639,5 @@ export class DelegateJobs {
       }, wait);
       job.tailTimer.unref?.();
     }
-  }
-
-  private clearTimers(job: Job): void {
-    if (job.watchdogObservation) {
-      scheduler.unobserve(job.watchdogObservation);
-      job.watchdogObservation = undefined;
-    }
-    if (job.maxTimer) clearTimeout(job.maxTimer);
-    if (job.tailTimer) clearTimeout(job.tailTimer);
-    if (job.steerTimer) clearTimeout(job.steerTimer);
-    if (job.compactTimer) clearTimeout(job.compactTimer);
-    if (job.warnTimer) clearTimeout(job.warnTimer);
-    if (job.longJobTimer) clearTimeout(job.longJobTimer);
-    if (job.silentTimer) clearTimeout(job.silentTimer);
-    job.warnTimer = null;
-    job.longJobTimer = null;
-    job.silentTimer = null;
-    job.maxTimer = null;
-    job.tailTimer = null;
-    job.steerTimer = null;
-    job.compactTimer = null;
   }
 }
