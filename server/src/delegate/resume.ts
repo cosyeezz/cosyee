@@ -25,6 +25,8 @@ interface ResumeHost {
 type ResumeOptions = SkillOptions & Pick<DelegateJobsOptions, 'resolveResumeCtx' | 'getPendingRemoteTask'>;
 
 export class DelegateResume {
+  private readonly attempts = new WeakMap<Job, symbol>();
+
   constructor(private readonly o: ResumeOptions, private readonly h: ResumeHost) {}
 
   /** resuming 任务真正拉起后端进程（拿到 pid / 会话 / 首个事件）后转为 running，立即落盘并推送 */
@@ -67,9 +69,10 @@ export class DelegateResume {
     this.h.changed();
   }
 
-  private canResume(job: Job): boolean {
-    if (this.h.closed() || job.state !== 'resuming') return false;
+  private canResume(job: Job, token: symbol): boolean {
+    if (this.attempts.get(job) !== token || this.h.closed() || job.state !== 'resuming') return false;
     if (!this.h.drainControl.active) return true;
+    job.gen.retired = true;
     job.state = 'paused';
     this.h.persistence.schedulePersist(true);
     this.h.changed();
@@ -79,8 +82,10 @@ export class DelegateResume {
 
   private async resumeInterruptedJob(job: Job, pj: PersistedJob): Promise<void> {
     if (this.h.closed() || job.state !== 'resuming') return;
+    const token = Symbol();
+    this.attempts.set(job, token);
     const rec = await this.h.persistence.resolveIdRecord(pj.conversationId);
-    if (!this.canResume(job)) return;
+    if (!this.canResume(job, token)) return;
     const pendingRemote = this.o.getPendingRemoteTask?.(pj.conversationId) ?? null;
     if (rec?.backend === 'remote' && !pendingRemote) {
       return this.interrupt(job, pj);
@@ -93,7 +98,7 @@ export class DelegateResume {
     } catch {
       ctx = fallbackCtx;
     }
-    if (!this.canResume(job)) return;
+    if (!this.canResume(job, token)) return;
     if (pendingRemote) {
       if (!ctx) {
         return this.interrupt(job, pj);

@@ -216,7 +216,7 @@ export class DelegateJobs {
     this.drainControl = new DelegateDrain({
       jobs: () => this.table.all, closed,
       live: (job, gen) => this.finish.live(job, gen),
-      pause: (job, gen, bucket) => this.finish.pauseJob(job, gen, bucket),
+      pause: (job, _gen, bucket) => this.finish.pauseCurrent(job, bucket),
       resumePaused: () => this.resume.resumePaused(), flushPersist: () => this.persistence.flushPersist(),
     });
     const retryDelaysMs = o.retryDelaysMs ?? TRANSIENT_RETRY_DELAYS_MS;

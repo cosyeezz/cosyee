@@ -57,6 +57,53 @@ function blocked(o: BackendRunOptions) {
   return new Promise<typeof done>(resolve => o.signal.addEventListener('abort', () => resolve({ ...done, stopReason: 'cancelled' }), { once: true }));
 }
 
+it('恢复等待重叠：旧上下文先返回也只启动一次原始任务', async () => {
+  const pending: ((ctx: DelegateCtx) => void)[] = [];
+  const s = make({ resolveResumeCtx: () => new Promise<DelegateCtx>(r => pending.push(r)) });
+  await vi.waitFor(() => expect(pending).toHaveLength(1), { interval: 5 });
+  expect((await s.jobs.drain({ timeoutMs: 0 })).forced).toEqual([cid]);
+  s.jobs.cancelDrain();
+  await vi.waitFor(() => expect(pending).toHaveLength(2), { interval: 5 });
+  pending[0]!(s.ctx);
+  pending[1]!(s.ctx);
+  await s.wait();
+  expect(s.calls.map(o => o.prompt)).toEqual([expect.stringMatching(/原始任务$/), first.text, second.text]);
+});
+
+for (const timing of ['上下文前', '上下文后']) {
+  it.each(['成功', '取消', '抛错'])('强停后旧代在' + timing + '迟到%s，不抢跑、不阻断恢复', async result => {
+    let resume!: (ctx: DelegateCtx) => void;
+    let finish!: () => void;
+    let n = 0;
+    const s: ReturnType<typeof make> = make({ resolveResumeCtx: () => ++n === 1 ? s.ctx : new Promise<DelegateCtx>(r => { resume = r; }) });
+    s.backend.run = async o => {
+      s.calls.push(o);
+      if (s.calls.length === 1) return { ...done, sessionId: '' };
+      if (s.calls.length > 2) return done;
+      await new Promise<void>(r => { finish = r; });
+      o.onSession?.('late', 'default');
+      if (result === '抛错') throw new Error('late');
+      return { ...done, sessionId: 'late', stopReason: result === '取消' ? 'cancelled' : 'end_turn' };
+    };
+    await vi.waitFor(() => expect(finish).toBeDefined(), { interval: 5 });
+    await s.jobs.drain({ timeoutMs: 0 });
+    s.jobs.cancelDrain();
+    await vi.waitFor(() => expect(resume).toBeDefined(), { interval: 5 });
+    if (timing === '上下文后') { resume(s.ctx); await Promise.resolve(); }
+    finish();
+    await new Promise(r => setTimeout(r, 5));
+    if (timing === '上下文前') {
+      expect(s.jobs.list()[0]).toMatchObject({ state: 'resuming', pending: 2 });
+      expect(s.calls).toHaveLength(2);
+      resume(s.ctx);
+    }
+    await s.wait();
+    expect(s.calls.slice(2).map(o => o.prompt)).toEqual([expect.stringMatching(/原始任务$/), first.text, second.text]);
+    expect(s.calls[2]?.sessionId).toBeUndefined();
+    expect(s.jobs.pendingNotifications()).toHaveLength(1);
+  });
+}
+
 function disk() {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'cosyee-follow-ups-'));
   dirs.push(dir);

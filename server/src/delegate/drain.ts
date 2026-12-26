@@ -171,8 +171,9 @@ export class DelegateDrain {
     if (job.drainCancelScheduled) return;
     job.drainCancelScheduled = true;
     queueMicrotask(() => {
+      if (!this.h.live(job, gen)) return;
       job.drainCancelScheduled = false;
-      if (!this.draining || !this.h.live(job, gen) || !job.drainPendingCancel) return;
+      if (!this.draining || !job.drainPendingCancel) return;
       if (job.inProgressTools.size > 0) return;
       if (job.cur !== ctl || ctl.signal.aborted) return;
       job.drainPendingCancel = false;
@@ -182,12 +183,12 @@ export class DelegateDrain {
   }
 
   waitRelease(job: Job, gen: Gen): Promise<boolean> {
+    if (!this.h.live(job, gen)) return Promise.resolve(false);
     if (this.drainState?.watched.has(job)) {
       this.drainState.watched.delete(job);
       this.checkDrainDone();
     }
-    if (!this.draining) return Promise.resolve(this.h.live(job, gen));
-    if (!this.h.live(job, gen)) return Promise.resolve(false);
+    if (!this.draining) return Promise.resolve(true);
     const ac = new AbortController();
     job.slotAbort = ac;
     return new Promise<boolean>((resolve) => {

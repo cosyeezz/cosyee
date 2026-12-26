@@ -118,6 +118,8 @@ export interface Outcome {
 
 /** 一次运行（一代）：start 到 endGen / stopJob 之间。续跑会开新的一代，旧的一代的残余回调靠它识别并忽略 */
 export interface Gen {
+  /** 暂停即失效，即使恢复还在等待上下文、尚未换代。 */
+  retired?: boolean;
   stopEvidence?: DelegateJobInfo['stopEvidence'];
   /** 本次新委派指定的账号。自动恢复时保留，主动续聊分配新 Gen 时清除。 */
   requestedAccountId?: string;

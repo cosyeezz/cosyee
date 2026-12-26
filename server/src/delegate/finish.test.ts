@@ -47,6 +47,34 @@ function setup() {
   return { job, events, host, finish };
 }
 
+it.each(['paused', 'forced'] as const)('%s 旧代永久失效，恢复等待中仍可停止、检查孤儿并通知', bucket => {
+  const { job, events, finish } = setup();
+  job.background = false;
+  finish.pauseJob(job, job.gen, bucket);
+  job.state = 'resuming';
+  events.length = 0;
+  expect(finish.live(job, job.gen)).toBe(false);
+  finish.pauseJob(job, job.gen, bucket);
+  finish.endGen(job, job.gen, { state: 'done', response: '', conv: 'conv' });
+  expect(events).toEqual([]);
+  expect(finish.stopJob(job, 'user')).toBe(true);
+  expect(job.state).toBe('stopped');
+  expect(events).toEqual(expect.arrayContaining(['exclusive', 'snapshot', 'notify']));
+});
+
+it('强停后恢复等待期间静默关闭不报未送达、不重复检查孤儿', () => {
+  const { job, events, finish } = setup();
+  finish.pauseJob(job, job.gen, 'forced');
+  job.state = 'resuming';
+  events.length = 0;
+  finish.beginClosing();
+  expect(finish.stopJob(job, 'abort', true)).toBe(true);
+  expect(finish.stopJob(job, 'abort', true)).toBe(false);
+  expect(vi.mocked(job.gen.resolve).mock.calls.at(-1)![0].stats?.dropped).toBeUndefined();
+  expect(events).not.toContain('exclusive');
+  expect(events).not.toContain('notify');
+});
+
 function expectQueueCleared(job: Job) {
   expect(job).toMatchObject({ queuedForSlot: false, slotAbort: null, queuedNote: null, tail: '' });
   expect(job.maxTimer).toBeNull();

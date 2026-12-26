@@ -34,6 +34,14 @@ it.each([
   expect(job.wasForeground).toBe(expected);
 });
 
+it('恢复换代只保留追加，不继承上一代的首条和压缩轮', () => {
+  const job = create();
+  const follow = { text: '追加', steer: true };
+  job.queue = [{ text: '旧', steer: false, initial: true }, follow, { text: '内部', steer: false, compact: 'resume' }];
+  resetRun(job, newGen('a', 'test', '新'), ctx, () => 5, { background: true, fromRestart: true });
+  expect(job.queue).toEqual([{ text: '新', steer: false, initial: true }, follow]);
+});
+
 function dirty(job: Job) {
   job.inProgressTools.add('tool');
   job.pendingSteer = job.pendingCompact = job.compacting = job.compactRunning = true;

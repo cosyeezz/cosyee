@@ -171,7 +171,7 @@ export class RunUpdates {
         this.host.changed();
       },
       onPid: pid => {
-        if (job.gen === gen && Number.isInteger(pid) && pid > 0) {
+        if (item.live() && Number.isInteger(pid) && pid > 0) {
           gen.activePid = pid;
           item.markRunning();
         }
@@ -179,7 +179,7 @@ export class RunUpdates {
       onSession: (backendSessionId, accountId) => {
         tried.sessionId = backendSessionId;
         if (accountId) tried.accountId = accountId;
-        if (job.gen !== gen) return;
+        if (!item.live()) return;
         gen.activeBackendSessionId = backendSessionId;
         if (accountId) gen.activeAccountId = accountId;
         session(accountId);
@@ -204,8 +204,9 @@ export class RunUpdates {
 
   private request(item: ItemUpdates, tried: RunAttempt, tokens?: number): void {
     const { job, gen, compactPhase } = item;
+    if (!item.live()) return;
     if (tokens !== undefined) {
-      if (item.live() && tokens > this.host.longContextTokens) this.host.reportLongContext(job, gen, tokens);
+      if (tokens > this.host.longContextTokens) this.host.reportLongContext(job, gen, tokens);
       if (tokens < delegateCompactTokens()) {
         if (compactPhase !== 'handoff' && !item.compactFiredThisItem && job.compactAwaitDrop) job.compactAwaitDrop = false;
       } else if (item.live() && !this.host.draining() && compactPhase !== 'handoff' &&

@@ -53,6 +53,24 @@ it('取消排空先全部置为恢复中，合并一次落盘和推送，再按�
   ]);
 });
 
+it.each(['id', 'ctx'])('旧恢复等待 %s 返回时不能替新恢复结算排空', async stage => {
+  const s = setup();
+  s.resume.restore();
+  if (stage === 'ctx') await Promise.resolve();
+  let release!: (rec: DelegateIdRecord) => void;
+  s.persistence.resolveIdRecord.mockImplementationOnce(() => new Promise(r => { release = r; }));
+  s.table.all[0]!.state = 'paused';
+  s.resume.resumePaused();
+  s.drainControl.active = true;
+  s.events.length = 0;
+  await Promise.resolve();
+  expect(s.events).toEqual([]);
+  release(s.rec);
+  await Promise.resolve();
+  expect(s.drainControl.settled).toHaveBeenCalledTimes(1);
+  expect(s.start).not.toHaveBeenCalled();
+});
+
 for (const stage of ['id', 'ctx']) {
   it.each(['关闭或删除', '状态变化', '重新排空'])('等待' + stage + '后复查%s', async mode => {
     const s = setup();

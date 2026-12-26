@@ -244,7 +244,7 @@ function accept(h: TurnHost, t: Turn, tried: RunAttempt, r: BackendResult, emitR
     return 'stop';
   }
   if (r.accountId) tried.accountId = r.accountId;
-  if (job.gen === gen) {
+  if (t.live()) {
     if (r.sessionId) gen.activeBackendSessionId = r.sessionId;
     if (r.accountId) gen.activeAccountId = r.accountId;
   }
@@ -385,6 +385,7 @@ export async function runTurns(h: TurnHost, job: Job, gen: Gen): Promise<void> {
       if (ready.note !== null) note(h, job, ready.note);
     }
     for (;;) {
+      if (!t.live()) return;
       const { routed, rec } = t;
       const base = routed?.backend ?? ctx.backend;
       const defaults = routed ? routed.defaults : ctx.defaults;
@@ -455,6 +456,7 @@ export async function runTurns(h: TurnHost, job: Job, gen: Gen): Promise<void> {
         h.updates.finish(t);
       }
     }
+    if (!t.live()) return;
     if (t.handoff) {
       const plan = beginCompact(t, t.handoff, {
         ctx, cwd, persistence, routing, closing: h.closing, draining: h.draining, changed: h.changed,

@@ -236,7 +236,7 @@ export function resetRun(job: Job, gen: Gen, ctx: DelegateCtx, now: () => number
   job.drainPendingCancel = false;
   job.drainCancelScheduled = false;
   // 等待恢复上下文时仍可追加，不能用先前的落盘快照覆盖。
-  if (!job.fromRestart) job.queue = [];
+  job.queue = job.fromRestart ? job.queue.filter(isFollowUp) : [];
   job.queue.unshift({ text: prompt, steer: false, initial: true, ...(o.userVisible ? { visible: true } : {}) });
   clearTimers(job);
 }

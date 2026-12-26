@@ -45,7 +45,7 @@ export class DelegateFinish {
   }
 
   live(job: Job, gen: Gen): boolean {
-    return !this.closing && job.gen === gen && isActiveState(job.state);
+    return !this.closing && job.gen === gen && !gen.retired && isActiveState(job.state);
   }
 
   /** 结束监控：先把运行中的调用标为 cancelled，再写且仅写一次 JobRecord；返回是否还有未结束的调用 */
@@ -200,7 +200,15 @@ export class DelegateFinish {
 
   /** 将排空停下的任务置为 paused：立即落盘，不发错误/完成通知，不进失败分类与换号逻辑 */
   pauseJob(job: Job, gen: Gen, bucket: 'paused' | 'forced'): void {
-    if (job.gen !== gen || !isActiveState(job.state)) return;
+    if (!this.live(job, gen)) return;
+    this.pauseCurrent(job, bucket);
+  }
+
+  /** 排空控制器针对当前任务，即使它还在等恢复上下文、没有新的执行代。 */
+  pauseCurrent(job: Job, bucket: 'paused' | 'forced'): void {
+    if (this.closing || !isActiveState(job.state)) return;
+    const gen = job.gen;
+    gen.retired = true;
     const forced = bucket === 'forced';
     job.state = 'paused';
     if (!job.background) job.wasForeground = true;
