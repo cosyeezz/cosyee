@@ -1,3 +1,4 @@
+import path from 'node:path';
 import { randomUUID } from 'node:crypto';
 import {
   ACCOUNT_KIND_ENGINE,
@@ -15,6 +16,7 @@ import {
   type StartLoginInput,
 } from '@cosyee/shared';
 import { EngineFault, fault } from '../engine/contract.js';
+import { pathKey } from '../paths.js';
 import type { VmLease, VmLifecycle } from '../vm/lifecycle.js';
 import { isInstallRequiredError } from '../vm/vm.js';
 import type { AccountDatabase } from './database.js';
@@ -103,6 +105,7 @@ interface InternalFlow {
   pendingOutcome?: AdapterLoginOutcome;
   error: string | null;
   warning: string | null;
+  pendingWarning: string | null;
   createdAt: number;
   updatedAt: number;
   /** 本次新建的暂存目录（仅 add/relocate 有值；提交成功后清空，避免误删） */
@@ -200,6 +203,7 @@ export class LoginFlowManager {
       status: 'preparing',
       error: null,
       warning: null,
+      pendingWarning: null,
       createdAt: now,
       updatedAt: now,
       stagedDir: null,
@@ -242,12 +246,12 @@ export class LoginFlowManager {
     return flow ? this.toView(flow) : null;
   }
 
-  /** 返回当前处于活跃登录中的暂存目录集合（供启动清理避让） */
+  /** 返回当前处于活跃登录中的暂存目录集合（按 pathKey 规范化，供启动清理避让） */
   activeStagingDirs(): Set<string> {
     const out = new Set<string>();
     for (const flow of this.flows.values()) {
       if (!isTerminal(flow.status) && flow.stagedDir) {
-        out.add(flow.stagedDir);
+        out.add(pathKey(path.resolve(flow.stagedDir)));
       }
     }
     return out;
@@ -308,12 +312,18 @@ export class LoginFlowManager {
     if (!caps.places.includes(nextRoute.place)) {
       throw fault('UNSUPPORTED', caps.vmUnavailableReason ?? `不支持切换到位置 ${nextRoute.place}`);
     }
-    if (nextRoute.place !== flow.route.place) {
-      await this.discardStaged(flow);
-      this.releaseVmLease(flow);
-    }
+    // 在任何 await 之前同步切换状态并推进 runToken，拒绝并发二次 updateRoute
+    const prevPlace = flow.route.place;
+    const token = ++flow.runToken;
     flow.route = { ...nextRoute };
     this.transition(flow, 'preparing', { error: null, waiting: undefined });
+    if (nextRoute.place !== prevPlace) {
+      this.releaseVmLease(flow);
+      await this.discardStaged(flow);
+    }
+    if (flow.disposed || flow.failPromise !== null || flow.runToken !== token || isTerminal(flow.status)) {
+      return this.toView(flow);
+    }
     void this.runAttempt(flow);
     return this.toView(flow);
   }
@@ -324,6 +334,14 @@ export class LoginFlowManager {
     if (flow.commitPromise) {
       await flow.commitPromise;
       return this.toView(flow);
+    }
+    // 若流程已在失败收尾或已释放，等待收尾完成并返回最终状态，绝不进入提交
+    if (flow.failPromise) {
+      await flow.failPromise;
+      return this.toView(flow);
+    }
+    if (flow.disposed || isTerminal(flow.status)) {
+      throw fault('CONFLICT', '登录流程已取消或结束');
     }
     if (flow.status !== 'duplicate' || !flow.pendingOutcome || !flow.duplicateMatch) {
       throw fault('CONFLICT', '当前登录流程不在重复账号确认状态');
@@ -340,6 +358,14 @@ export class LoginFlowManager {
 
     // 先做移除同款占用检查；在用时拒绝且保持 duplicate 状态，用户可稍后重试或放弃
     this.deps.assertCanReplace?.(replaceKey);
+
+    if (flow.failPromise) {
+      await flow.failPromise;
+      return this.toView(flow);
+    }
+    if (flow.disposed || isTerminal(flow.status)) {
+      throw fault('CONFLICT', '登录流程已取消或结束');
+    }
 
     try {
       await this.finalizeCommit(flow, outcome, replaceKey);
@@ -370,12 +396,21 @@ export class LoginFlowManager {
     await Promise.allSettled(
       active.map(async f => {
         if (f.committing && f.commitPromise) {
-          await f.commitPromise.catch(() => {});
+          // 等待正在提交的流程受 cleanupTimeoutMs 上限保护；超时只记日志返回，不删目录也不干扰提交
+          const res = await waitWithTimeout(f.commitPromise.catch(() => {}), this.cleanupTimeoutMs);
+          if (!res.settled) {
+            this.deps.log?.(`[login-flow] dispose-commit-timeout flow=${f.flowId}`);
+            return;
+          }
           if (isTerminal(f.status)) return;
         }
         await this.failFlow(f, '服务正在关闭，登录已中止');
       }),
     );
+  }
+
+  private isAttemptAborted(flow: InternalFlow, token: number, abort: AbortController): boolean {
+    return flow.disposed || flow.failPromise !== null || flow.runToken !== token || abort.signal.aborted || isTerminal(flow.status);
   }
 
   private requireFlow(flowId: string): InternalFlow {
@@ -426,10 +461,11 @@ export class LoginFlowManager {
           return;
         }
         if (!flow.vmLease) {
+          let acquired: VmLease;
           try {
-            flow.vmLease = await vm.acquire({ kind: 'login', id: flow.flowId }, { start: true, signal: abort.signal });
+            acquired = await vm.acquire({ kind: 'login', id: flow.flowId }, { start: true, signal: abort.signal });
           } catch (err) {
-            if (flow.disposed || flow.runToken !== token || abort.signal.aborted) return;
+            if (this.isAttemptAborted(flow, token, abort)) return;
             this.releaseVmLease(flow);
             if (isInstallRequiredError(err)) {
               this.transition(flow, 'need-vm', { error: '需要先安装虚拟机环境才能在虚拟机中登录' });
@@ -443,9 +479,14 @@ export class LoginFlowManager {
             await this.failFlow(flow, sanitizeLoginMessage(err, '启动虚拟机失败'));
             return;
           }
+          // 拿到占用后若本次尝试已过期/取消，只释放自己刚拿到的局部变量，绝不覆写或释放新尝试的 vmLease
+          if (this.isAttemptAborted(flow, token, abort)) {
+            try { acquired.release(); } catch { /* 幂等 */ }
+            return;
+          }
+          flow.vmLease = acquired;
         }
-        if (flow.disposed || flow.runToken !== token || abort.signal.aborted) {
-          this.releaseVmLease(flow);
+        if (this.isAttemptAborted(flow, token, abort)) {
           return;
         }
 
@@ -453,7 +494,7 @@ export class LoginFlowManager {
         const check = this.deps.checkRoute
           ? await this.deps.checkRoute(flow.route, abort.signal)
           : defaultCheckRoute(flow.route);
-        if (flow.disposed || flow.runToken !== token || abort.signal.aborted) return;
+        if (this.isAttemptAborted(flow, token, abort)) return;
         if (!check.ok) {
           this.releaseVmLease(flow);
           this.transition(flow, 'node-down', {
@@ -531,8 +572,8 @@ export class LoginFlowManager {
         /* 取消或失败时防止未捕获拒绝 */
       });
 
-      if (flow.disposed || flow.runToken !== token || abort.signal.aborted) {
-        await this.cleanupHandle(handle, '登录已取消');
+      if (this.isAttemptAborted(flow, token, abort)) {
+        await this.cleanupHandleBounded(handle, '登录已取消');
         return;
       }
 
@@ -542,15 +583,24 @@ export class LoginFlowManager {
       }
 
       const outcome = await handle.done;
-      if (flow.disposed || flow.runToken !== token || abort.signal.aborted) {
-        await this.cleanupHandle(handle, '登录已取消');
+      if (this.isAttemptAborted(flow, token, abort)) {
+        await this.cleanupHandleBounded(handle, '登录已取消');
         return;
       }
 
-      // 协议完成后即可清理登录子进程与端口转发
+      // 协议完成后即可清理登录子进程与端口转发（受 cleanupTimeoutMs 限制；超时或异常记 warning 后照常提交）
       this.clearTimeoutTimer(flow);
-      await this.cleanupHandle(handle);
       flow.handle = null;
+      const cleanRes = await this.cleanupHandleBounded(handle);
+      if (this.isAttemptAborted(flow, token, abort)) {
+        return;
+      }
+      if (!cleanRes.ok) {
+        this.deps.log?.(`[login-flow] post-login-cleanup-incomplete flow=${flow.flowId} timedOut=${cleanRes.timedOut}`);
+        flow.pendingWarning = cleanRes.timedOut
+          ? '登录已完成，但清理登录进程超时'
+          : '登录已完成，但清理登录进程出现异常';
+      }
 
       // 6. 查重与提交
       if (flow.mode === 'add' && outcome.identityHash && this.deps.findDuplicate) {
@@ -583,9 +633,13 @@ export class LoginFlowManager {
         this.deps.assertCanReplace?.(replaceFrom);
       }
 
+      if (this.isAttemptAborted(flow, token, abort)) {
+        return;
+      }
+
       await this.finalizeCommit(flow, outcome, replaceFrom);
     } catch (err) {
-      if (flow.disposed || flow.runToken !== token || isTerminal(flow.status)) return;
+      if (this.isAttemptAborted(flow, token, abort)) return;
       const msg = err instanceof EngineFault
         ? sanitizeLoginMessage(err.message, '登录失败')
         : sanitizeLoginMessage(err, '登录失败');
@@ -599,6 +653,9 @@ export class LoginFlowManager {
     replaceFrom?: AccountKey,
   ): Promise<void> {
     if (flow.commitPromise) return flow.commitPromise;
+    if (flow.disposed || flow.failPromise !== null || isTerminal(flow.status)) {
+      return Promise.reject(fault('CONFLICT', '登录流程已取消或结束，拒绝提交'));
+    }
 
     flow.committing = true;
     this.clearTimeoutTimer(flow);
@@ -633,7 +690,11 @@ export class LoginFlowManager {
           typeof returnedId === 'string' && returnedId.trim() ? returnedId.trim() : requestedId;
 
         // 3. 写库成功后再清除暂存标记；若删标记失败绝不回退为 failed，仅记 warning 并进入 done
-        let warning: string | null = null;
+        const warnings: string[] = [];
+        if (flow.pendingWarning) {
+          warnings.push(flow.pendingWarning);
+          flow.pendingWarning = null;
+        }
         if (flow.stagedDir) {
           const stagedDir = flow.stagedDir;
           flow.stagedDir = null;
@@ -641,10 +702,11 @@ export class LoginFlowManager {
           try {
             clearStagingMarker(stagedDir);
           } catch (err) {
-            warning = `账号已保存，但清理暂存标记失败：${sanitizeLoginMessage(err, '未知错误')}`;
+            warnings.push(`账号已保存，但清理暂存标记失败：${sanitizeLoginMessage(err, '未知错误')}`);
             this.deps.log?.(`[login-flow] clear-staging-marker-failed flow=${flow.flowId}`);
           }
         }
+        const warning = warnings.length > 0 ? warnings.join('；') : null;
 
         // 4. 释放资源并进入唯一终态 done
         this.releaseVmLease(flow);
@@ -705,11 +767,8 @@ export class LoginFlowManager {
       }
 
       if (handleToClean) {
-        const cleanRes = await waitWithTimeout(
-          this.cleanupHandle(handleToClean, reason),
-          this.cleanupTimeoutMs,
-        );
-        if (!cleanRes.settled) {
+        const cleanRes = await this.cleanupHandleBounded(handleToClean, reason);
+        if (!cleanRes.ok) {
           processSettled = false;
         }
       }
@@ -720,8 +779,8 @@ export class LoginFlowManager {
       if (processSettled) {
         await this.discardStaged(flow);
       } else if (flow.stagedDir) {
-        // 确认不了子进程已退出时，保留带标记目录留待下次启动清理，但退出活跃列表
-        this.deps.log?.(`[login-flow] retain-staging-dir-on-cleanup-timeout flow=${flow.flowId}`);
+        // 确认不了子进程已退出（超时或取消/清理抛错）时，保留带标记目录留待下次启动清理，但退出活跃列表
+        this.deps.log?.(`[login-flow] retain-staging-dir-on-incomplete-cleanup flow=${flow.flowId}`);
         flow.stagedDir = null;
         flow.stagedRoot = null;
         flow.stagedAccountId = null;
@@ -729,6 +788,7 @@ export class LoginFlowManager {
 
       flow.pendingOutcome = undefined;
       flow.duplicateMatch = undefined;
+      flow.pendingWarning = null;
       if (!isTerminal(flow.status)) {
         this.transition(flow, 'failed', {
           waiting: undefined,
@@ -743,19 +803,46 @@ export class LoginFlowManager {
     return task;
   }
 
-  private async cleanupHandle(handle: AdapterLoginHandle, cancelReason?: string): Promise<void> {
+  /**
+   * 清理登录协议句柄：
+   * - cancel 与 cleanup 各自受 cleanupTimeoutMs 限制
+   * - cancel 抛错或超时后仍尝试调用 cleanup
+   * - 任一步骤抛错或超时都返回 ok: false，调用方不得误认为进程已安全退出
+   */
+  private async cleanupHandleBounded(
+    handle: AdapterLoginHandle,
+    cancelReason?: string,
+  ): Promise<{ ok: boolean; timedOut: boolean }> {
+    let ok = true;
+    let timedOut = false;
+
     if (cancelReason !== undefined) {
-      try {
-        await handle.cancel(cancelReason);
-      } catch {
-        /* 取消清理容错 */
+      const cancelRes = await waitWithTimeout(
+        Promise.resolve().then(() => handle.cancel(cancelReason)).then(() => true, () => false),
+        this.cleanupTimeoutMs,
+      );
+      if (!cancelRes.settled) {
+        ok = false;
+        timedOut = true;
+      } else if (!cancelRes.value) {
+        ok = false;
       }
     }
-    try {
-      await handle.cleanup?.();
-    } catch {
-      /* 清理容错 */
+
+    if (handle.cleanup) {
+      const cleanupRes = await waitWithTimeout(
+        Promise.resolve().then(() => handle.cleanup!()).then(() => true, () => false),
+        this.cleanupTimeoutMs,
+      );
+      if (!cleanupRes.settled) {
+        ok = false;
+        timedOut = true;
+      } else if (!cleanupRes.value) {
+        ok = false;
+      }
     }
+
+    return { ok, timedOut };
   }
 
   private async discardStaged(flow: InternalFlow): Promise<void> {

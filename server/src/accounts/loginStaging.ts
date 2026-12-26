@@ -210,6 +210,15 @@ export function allocateStagingDir(opts: AllocateStagingDirOptions): AllocatedSt
   }
 }
 
+function toActiveDirKeySet(activeDirs?: ReadonlySet<string>): Set<string> | null {
+  if (!activeDirs || activeDirs.size === 0) return null;
+  const out = new Set<string>();
+  for (const entry of activeDirs) {
+    out.add(pathKey(path.resolve(entry)));
+  }
+  return out;
+}
+
 function canDiscard(opts: DiscardStagingDirOptions): { ok: true; rootInfo: { base: string; parent: fs.BigIntStats } } | { ok: false } {
   const { dir, root, family, db, activeDirs, isProtected } = opts;
   const rootInfo = verifiedRoot(root);
@@ -218,7 +227,8 @@ function canDiscard(opts: DiscardStagingDirOptions): { ok: true; rootInfo: { bas
   if (!entry) return { ok: false };
 
   const id = path.basename(path.resolve(dir));
-  if (activeDirs?.has(pathKey(path.resolve(dir)))) return { ok: false };
+  const activeKeys = toActiveDirKeySet(activeDirs);
+  if (activeKeys?.has(pathKey(path.resolve(dir)))) return { ok: false };
   try {
     if (db.hasReservedId({ family, id }) || db.hasReservedDir(dir)) return { ok: false };
   } catch {
@@ -263,6 +273,7 @@ export function cleanupStagingDirs(opts: CleanupStagingDirsOptions): CleanupStag
   const { roots, family, db, activeDirs, onSkip, onCleaned } = opts;
   const cleaned: string[] = [];
   const skipped: Array<{ name: string; reason: string }> = [];
+  const activeKeys = toActiveDirKeySet(activeDirs);
 
   const recordSkip = (reason: string, name: string) => {
     skipped.push({ name, reason });
@@ -303,7 +314,7 @@ export function cleanupStagingDirs(opts: CleanupStagingDirsOptions): CleanupStag
         continue;
       }
 
-      if (activeDirs?.has(pathKey(dir))) {
+      if (activeKeys?.has(pathKey(path.resolve(dir)))) {
         recordSkip('active-login', name);
         continue;
       }
