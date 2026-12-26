@@ -180,6 +180,72 @@ describe('NamespaceNetworks', () => {
       expect(network.state('ns1')).toBe('fault');
       await network.close();
     });
+
+    it('自动核验、失败重试和切换节点后的恢复都不启动虚拟机', async () => {
+      vi.useFakeTimers();
+      const fake = fakeDriver();
+      const create = vi.spyOn(fake.driver, 'create').mockRejectedValueOnce(new Error('ip netns add failed'));
+      const network = new NamespaceNetworks(fake.driver, () => config([{ id: 'ns1', nodeId: 'n1' }]));
+      await faultOf(() => network.ensure('ns1'));
+      expect(create.mock.calls).toEqual([[undefined]]);
+      create.mockRejectedValueOnce(new Error('ip netns add failed'));
+      await vi.advanceTimersByTimeAsync(10_000);
+      await network.switch(new Set(['ns1']), async () => {});
+      await vi.advanceTimersByTimeAsync(0);
+      expect(create.mock.calls.slice(1)).toEqual([[{ startVm: false }], [{ startVm: false }]]);
+      expect(network.state('ns1')).toBe('ok');
+      await network.close();
+    });
+  });
+
+  describe('加入正在进行的建立', () => {
+    function pending() {
+      const fake = fakeDriver();
+      const settle: { resolve(netns: string): void; reject(e: Error): void }[] = [];
+      const create = vi.spyOn(fake.driver, 'create').mockImplementation(() =>
+        new Promise<string>((resolve, reject) => { settle.push({ resolve, reject }); }));
+      const network = new NamespaceNetworks(fake.driver, () => config([{ id: 'ns1', nodeId: 'n1' }]));
+      return { fake, settle, create, network };
+    }
+
+    it('真实使用共用后台建立的结果，不重复建网关', async () => {
+      const { fake, settle, create, network } = pending();
+      const read = network.ensure('ns1', { startVm: false });
+      await vi.waitFor(() => expect(settle).toHaveLength(1));
+      const use = network.ensure('ns1', { startVm: true });
+      settle[0].resolve('/run/netns/ce-one');
+      expect(await Promise.all([read, use])).toEqual([{ netns: '/run/netns/ce-one' }, { netns: '/run/netns/ce-one' }]);
+      expect(create).toHaveBeenCalledOnce();
+      expect(fake.starts).toHaveLength(1);
+      await network.close();
+    });
+
+    it('后台建立因虚拟机没运行失败时，真实使用自己启动虚拟机再建，后台读取仍报失败', async () => {
+      const { settle, create, network } = pending();
+      const read = faultOf(() => network.ensure('ns1', { startVm: false }));
+      await vi.waitFor(() => expect(settle).toHaveLength(1));
+      const other = faultOf(() => network.ensure('ns1', { startVm: false }));
+      const uses = [network.ensure('ns1', { startVm: true }), network.ensure('ns1', { startVm: true })];
+      settle[0].reject(new Error('虚拟机未运行'));
+      await vi.waitFor(() => expect(settle).toHaveLength(2));
+      settle[1].resolve('/run/netns/ce-two');
+      expect(await Promise.all(uses)).toEqual([{ netns: '/run/netns/ce-two' }, { netns: '/run/netns/ce-two' }]);
+      expect((await read).code).toBe('EGRESS_BLOCKED');
+      expect((await other).code).toBe('EGRESS_BLOCKED');
+      expect(create.mock.calls).toEqual([[{ startVm: false }], [{ startVm: true }]]);
+      expect(network.state('ns1')).toBe('ok');
+      await network.close();
+    });
+
+    it('真实使用发起的建立失败时，加入者直接得到同一次失败，不再重建', async () => {
+      const { settle, create, network } = pending();
+      const both = [1, 2].map(() => faultOf(() => network.ensure('ns1', { startVm: true })));
+      await vi.waitFor(() => expect(settle).toHaveLength(1));
+      settle[0].reject(new Error('ip netns add failed'));
+      expect((await Promise.all(both)).map(e => e.code)).toEqual(['EGRESS_BLOCKED', 'EGRESS_BLOCKED']);
+      expect(create).toHaveBeenCalledOnce();
+      await network.close();
+    });
   });
 
   it('网关启动失败时阻断并在关闭时清理命名空间', async () => {

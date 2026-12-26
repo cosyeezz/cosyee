@@ -125,10 +125,15 @@ export class RuntimePlacement implements Placement {
   async prepare(ref: AccountRef, o?: { startVm?: boolean }) {
     const target = this.resolve(ref);
     const info = this.egress(ref);
-    if (target.mode === 'vm' && target.namespaceId && vmEgress(info) && info.state === 'idle'
+    // applying 可能是别人正在建立网关，等同一次结果；正在切换节点时 ensure 会拒绝，仍按当前状态报错。
+    const joining = info.state === 'applying';
+    if (target.mode === 'vm' && target.namespaceId && vmEgress(info) && (info.state === 'idle' || joining)
         && (!this.options.machine || ref.machine === this.options.machine) && this.options.sandbox?.network) {
       try { await this.options.sandbox.network.ensure(target.namespaceId, o); }
-      catch (e) { throw blocked(e, ref); }
+      catch (e) {
+        if (joining) this.check(ref, target);
+        throw blocked(e, ref);
+      }
     }
     return this.check(ref, target);
   }

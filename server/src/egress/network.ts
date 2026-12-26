@@ -11,6 +11,8 @@ interface Space {
   state: State;
   timer?: NodeJS.Timeout;
   opening?: Promise<{ netns: string }>;
+  /** 正在进行的这次建立不允许启动虚拟机（后台读取或自动重试发起） */
+  passive?: boolean;
   exited?: boolean;
   /** 已连通后连续核验失败的次数 */
   misses?: number;
@@ -148,7 +150,8 @@ export class NamespaceNetworks implements NamespaceNetwork {
     clearTimeout(s.timer);
     if (this.closed || this.spaces.get(id) !== s || this.paused.has(id) || !this.proxy(id)) return;
     s.timer = setTimeout(() => {
-      void this.connect(id, true).catch(() => {});
+      // 自动核验和重试不是真实使用：不启动虚拟机，也不刷新空闲计时。
+      void this.connect(id, true, { startVm: false }).catch(() => {});
     }, s.state === 'ok' && !s.misses ? 60_000 : 10_000);
     s.timer.unref();
   }
@@ -223,17 +226,28 @@ export class NamespaceNetworks implements NamespaceNetwork {
     this.faults.delete(id);
     const s: Space = this.spaces.get(id) ?? { state: 'idle' };
     this.spaces.set(id, s);
-    if (s.opening) return s.opening;
+    if (s.opening) return this.join(id, s, o);
     if (!verify && s.state === 'ok' && s.gateway && s.netns && !s.exited) {
       const gateway = s.gateway;
       // 让已 resolve 的 exited 回调先运行，再复核引用与存活标志，避免返回刚退出的网关。
       await Promise.resolve();
-      if (s.opening) return s.opening;
+      if (s.opening) return this.join(id, s, o);
       if (!verify && s.state === 'ok' && s.gateway === gateway && !s.exited && s.netns &&
           !this.paused.has(id) && !this.closed && this.proxy(id)) return { netns: s.netns };
     }
+    s.passive = o?.startVm === false;
     s.opening = this.start(id, s, proxy, o).finally(() => { s.opening = undefined; });
     return s.opening;
+  }
+
+  /** 真实使用加入后台发起的建立：后台那次因虚拟机停机没建成时，自己再建一次。 */
+  private async join(id: string, s: Space, o?: { startVm?: boolean }): Promise<{ netns: string }> {
+    const passive = s.passive;
+    try { return await s.opening!; } catch (error) {
+      const unbuilt = this.spaces.get(id) === s ? !s.netns : this.state(id) === 'idle';
+      if (!passive || o?.startVm === false || !unbuilt) throw error;
+      return this.connect(id, false, o);
+    }
   }
 
   ensure(id: string, o?: { startVm?: boolean }) {
@@ -322,7 +336,7 @@ export class NamespaceNetworks implements NamespaceNetwork {
           this.faults.delete(id);
           if (s.netns) await this.driver.remove(s.netns).catch(() => {});
         } else if (this.proxy(id)) {
-          void this.ensure(id).catch(() => {});
+          void this.ensure(id, { startVm: false }).catch(() => {});
         } else this.publish(id, s, 'blocked');
       }
     }

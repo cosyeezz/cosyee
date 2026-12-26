@@ -200,7 +200,7 @@ export class LocalEngine implements Engine {
     const egress = own ? placement.egress(target) : undefined;
     const problem = accountReady(target, found, egress);
     if (problem) throw problem;
-    if (egress!.state !== 'idle') placement.check(target);
+    if (egress!.state !== 'idle' && egress!.state !== 'applying') placement.check(target);
     return found!.ref;
   }
 

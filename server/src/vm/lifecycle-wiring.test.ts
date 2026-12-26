@@ -427,6 +427,39 @@ describe('VmLifecycle 7 类占用与防漏放', () => {
     expect(fake3.stopCount).toBe(1);
   });
 
+  it('网关建立一直失败时，10 秒一次的自动重试不推迟空闲关机', async () => {
+    vi.useFakeTimers();
+    const fake = makeFakeVm();
+    const exec = vi.spyOn(fake.vm, 'exec').mockResolvedValue({ code: 1, stdout: '', stderr: 'ip netns add failed' });
+    const lc = createVmLifecycle({ vm: fake.vm, initialPolicy: { resident: false, idleMinutes: 10 } });
+    const network = new NamespaceNetworks(vmGateways(fake.vm, lc), () => ({
+      version: 1, subscriptions: [], bindings: [],
+      nodes: [{ id: 'n1', name: '节点', source: 'manual', proxy: { type: 'socks5', server: '203.0.113.9', port: 1080 } }],
+      namespaces: [{ id: 'ns1', name: '出口', nodeId: 'n1' }],
+    }));
+    const off = fake.vm.onState(s => { if (s.state === 'stopped') network.reset('idle'); });
+    try {
+      await lc.start();
+      await expect(network.ensure('ns1', { startVm: false })).rejects.toMatchObject({ code: 'EGRESS_BLOCKED' });
+      await vi.advanceTimersByTimeAsync(10 * 60_000 - 1000);
+      expect(exec.mock.calls.length).toBeGreaterThan(50);
+      expect(fake.stopCount).toBe(0);
+      await vi.advanceTimersByTimeAsync(2000);
+      expect(fake.stopCount).toBe(1);
+      expect(fake.ensureCount).toBe(1);
+      // 停机后重试也停下，不会把虚拟机再拉起来
+      const tried = exec.mock.calls.length;
+      await vi.advanceTimersByTimeAsync(60_000);
+      expect(exec).toHaveBeenCalledTimes(tried);
+      expect(fake.ensureCount).toBe(1);
+    } finally {
+      off();
+      await network.close();
+      await lc.shutdown();
+      vi.useRealTimers();
+    }
+  });
+
   it('publishStatus 遇到 fault（查询临时失败）不清空活动占用，恢复 running 后不会被空闲误关', async () => {
     let now = 0;
     const timers = new Map<number, { at: number; fn: () => void }>();
