@@ -481,7 +481,7 @@ describe('SessionMailbox', () => {
         prepare: defaultPrepare(store),
         deliver: async (_sid, item, _claim, opts) => {
           if (deferNormal && !opts?.urgent) {
-            return { status: 'deferred' };
+            return { status: 'deferred', error: '会话忙' };
           }
           delivered.push({ id: item.messageId, urgent: opts?.urgent });
           return { status: 'confirmed' };
@@ -689,7 +689,7 @@ describe('SessionMailbox', () => {
         deliver: async (_sid, item) => {
           if (deferOnce) {
             deferOnce = false;
-            return { status: 'deferred' };
+            return { status: 'deferred', error: '首次暂缓' };
           }
           delivered.push(item.messageId);
           return { status: 'confirmed' };
@@ -774,6 +774,7 @@ describe('SessionMailbox', () => {
       if (!nowRes.ok) {
         expect(nowRes.error).toContain('投递预留');
       }
+      await mb.whenIdle('s-rerr');
 
       // 消息仍在队列里且有原因
       expect(store.pending('s-rerr', true).map((i) => i.messageId)).toEqual(['m-rerr']);
@@ -936,7 +937,7 @@ describe('SessionMailbox', () => {
             if (out.status === 'confirmed') deliveredA.push(`urgent:${item.messageId}`);
             return out;
           }
-          if (deferNormal) return { status: 'deferred' };
+          if (deferNormal) return { status: 'deferred', error: '会话忙' };
           deliveredA.push(`normal:${item.messageId}`);
           return { status: 'confirmed' };
         },
@@ -958,7 +959,7 @@ describe('SessionMailbox', () => {
       expect(deliveredA).toEqual(['urgent:m1', 'normal:m2']);
     });
 
-    // B. sendNow 返回 deferred 时不自动重试
+    // B. 最后一个 sendNow 返回 deferred 时按当前状态最多补试一次，不自动循环
     let deliverBCount = 0;
     const mbB = new SessionMailbox({
       store,
@@ -966,7 +967,7 @@ describe('SessionMailbox', () => {
         prepare: defaultPrepare(store),
         deliver: async () => {
           deliverBCount++;
-          return { status: 'deferred' };
+          return { status: 'deferred', error: '持续延迟' };
         },
       },
     });
@@ -977,7 +978,7 @@ describe('SessionMailbox', () => {
     expect(resB.ok).toBe(false);
     await mbB.whenIdle('s-wake-b');
     await new Promise((r) => setTimeout(r, 15));
-    expect(deliverBCount).toBe(before + 1);
+    expect(deliverBCount).toBe(before + 2);
 
     // C. 撤回因绑定不一致卡住的队首后，后续消息被唤醒投递
     const recC = saveSessionRecord(store, 's-wake-c', '/work/c');
@@ -991,7 +992,7 @@ describe('SessionMailbox', () => {
         deliver: async (_sid, item) => {
           if (deferFirstC) {
             deferFirstC = false;
-            return { status: 'deferred' };
+            return { status: 'deferred', error: '首次暂缓' };
           }
           deliveredC.push(item.messageId);
           return { status: 'confirmed' };
@@ -1518,7 +1519,7 @@ describe('SessionMailbox', () => {
     expect(mbB2.entries('s-prep-crash')).toEqual([expect.objectContaining({ id: 'c1', state: 'pending' })]);
     await mbB2.pump('s-prep-crash');
     expect(deliveredB).toEqual(['c1']);
-    prepGateB.resolve({ status: 'deferred' });
+    prepGateB.resolve({ status: 'deferred', error: '准备中止' });
   });
 
   it('[返工2-4c] prepare 期间变暂扣或环境未就绪时同步重查拦住不预留；prepare 缺绑定或抛错按 deferred 处理', async () => {
@@ -2003,9 +2004,11 @@ describe('SessionMailbox', () => {
       closed: boolean;
       hold: boolean;
       wait: boolean;
+      busy: boolean;
       force: boolean;
       unknown: string | null;
       deferred: boolean;
+      prepBurst: number;
       ready?: (sid?: string) => void;
       now?: Promise<unknown> | null;
       m: SessionMailbox;
@@ -2025,6 +2028,7 @@ describe('SessionMailbox', () => {
 
         const init = (p: FuzzPeer) => {
           p.closed = false;
+          p.prepBurst = 0;
           p.m = new SessionMailbox({
             store,
             logger: { warn: () => {} },
@@ -2040,15 +2044,21 @@ describe('SessionMailbox', () => {
             delivery: {
               prepare: async (sid, item, opts) => {
                 if (!store.get(sid)) saveSessionRecord(store, sid);
-                // 准备期间随机触发环境翻转、撤回、关闭或立即发送（测试同步重查）
+                if (!p.force && ++p.prepBurst > 32) {
+                  fail(p, 'spin');
+                  return { status: 'deferred', error: 'spin-breaker' };
+                }
+                // 准备期间随机触发环境翻转、撤回（含撤回后迟到 deferred）、关闭或立即发送
+                let cancelledSelf = false;
                 if (!p.force) {
-                  const roll = p.r(16);
+                  const roll = p.r(18);
                   if (roll === 0) {
                     p.wait = !p.wait;
                   } else if (roll === 1 && p.q.length > 0 && !opts?.urgent) {
                     const target = item.messageId;
                     const res = await p.m.cancel(sid, target);
                     if (res.ok) {
+                      cancelledSelf = true;
                       const idx = p.q.indexOf(target);
                       if (idx >= 0) p.q.splice(idx, 1);
                       p.terminal.add(target);
@@ -2058,16 +2068,32 @@ describe('SessionMailbox', () => {
                     p.m.dispose();
                   } else if (roll === 3 && !opts?.urgent && !p.now && p.q.length > 0) {
                     p.now = p.m.sendNow(sid, p.q[p.r(p.q.length)]!);
+                  } else if (roll === 4 && opts?.urgent) {
+                    // 立即发送准备期间翻转环境
+                    p.wait = !p.wait;
                   }
                 }
                 await Promise.resolve();
-                if (!p.force && p.r(8) === 0) {
+                if (cancelledSelf && p.r(2) === 0) {
+                  // 准备期间撤回后迟到的 deferred（带错误与暂扣），必须被丢弃
+                  return { status: 'deferred', error: 'late-after-cancel', holdReason: 'compact' };
+                }
+                if (!p.force && p.busy && !opts?.urgent) {
+                  // 队首 queue 报 busy；后面 steer 候选返回 ready(prompt) 演练忙循环防护
+                  if (item.mode === 'queue') return { status: 'busy' };
+                  return { status: 'ready', reservation: { kind: 'prompt' } };
+                }
+                if (!p.force && p.r(9) === 0) {
                   p.deferred = true;
-                  return { status: 'deferred', error: 'prep-deferred' };
+                  // 混入裸 deferred（类型断言绕过）
+                  return p.r(2) === 0
+                    ? ({ status: 'deferred' } as unknown as DeliveryPrepared)
+                    : { status: 'deferred', error: 'prep-deferred' };
                 }
                 return { status: 'ready', reservation: { kind: 'prompt' } };
               },
               deliver: async (_sid, item, _claim, opts) => {
+                p.prepBurst = 0;
                 const id = item.messageId;
                 const status = p.force
                   ? 'confirmed'
@@ -2079,6 +2105,10 @@ describe('SessionMailbox', () => {
                 if (!p.q.includes(id)) fail(p, 'notAccepted');
                 if (p.wait || p.hold) fail(p, 'duringHold');
                 await Promise.resolve();
+                if (!p.force && opts?.urgent && p.r(4) === 0) {
+                  // 立即发送结束前翻转环境为未就绪
+                  p.wait = true;
+                }
                 if (status === 'confirmed') {
                   p.q.splice(p.q.indexOf(id), 1);
                   p.terminal.add(id);
@@ -2091,13 +2121,16 @@ describe('SessionMailbox', () => {
                   return { status: 'unknown', error: 'lost' };
                 }
                 p.deferred = true;
-                return { status: 'deferred', error: 'busy-later' };
+                return p.r(2) === 0
+                  ? ({ status: 'deferred' } as unknown as DeliveryOutcome)
+                  : { status: 'deferred', error: 'busy-later' };
               },
             },
           });
         };
 
         const settle = async (p: FuzzPeer) => {
+          p.prepBurst = 0;
           await p.m.whenIdle(p.s);
           if (p.now) {
             await p.now;
@@ -2111,17 +2144,20 @@ describe('SessionMailbox', () => {
           if (p.unknown && !entries.some((e) => e.id === p.unknown && e.state === 'unknown')) {
             fail(p, 'unknown');
           }
-          if (
-            !p.closed &&
-            !p.unknown &&
-            !p.wait &&
-            !p.hold &&
-            entries.length > 0 &&
-            // 只有队首自己带着失败原因才允许停住；别的消息被延迟不能成为队首没人投的理由
-            !entries[0]!.error &&
-            entries.every((e) => e.state === 'pending')
-          ) {
-            fail(p, 'noWake');
+          if (p.m.sessionError(p.s) === 'late-after-cancel') {
+            fail(p, 'staleDeferred');
+          }
+          if (!p.closed && entries.length > 0) {
+            // 第 8 条不变量：没有在途操作时，队首只能因暂扣、未决回执、自带错误、端口报 busy 且回合未结束这四种理由停住
+            const head = entries[0]!;
+            const validStop =
+              head.state === 'held' ||
+              head.state === 'unknown' ||
+              Boolean(head.error) ||
+              p.busy;
+            if (!validStop) {
+              fail(p, 'noWake');
+            }
           }
         };
 
@@ -2139,6 +2175,7 @@ describe('SessionMailbox', () => {
         };
 
         const act = async (p: FuzzPeer, k: number) => {
+          p.prepBurst = 0;
           const { s, m } = p;
           const id = p.q[p.r(Math.max(1, p.q.length))] ?? '0';
           p.trace.push(`op:${k}`);
@@ -2178,6 +2215,7 @@ describe('SessionMailbox', () => {
               break;
             case 9:
               p.deferred = false;
+              p.busy = false;
               await m.pump(s);
               break;
             case 10:
@@ -2204,6 +2242,13 @@ describe('SessionMailbox', () => {
               await m.syncEnv(s);
               break;
             }
+            case 13:
+              p.busy = true;
+              break;
+            case 14:
+              p.busy = false;
+              await m.pump(s);
+              break;
           }
         };
 
@@ -2221,15 +2266,17 @@ describe('SessionMailbox', () => {
             closed: false,
             hold: false,
             wait: false,
+            busy: false,
             force: false,
             unknown: null,
             deferred: false,
+            prepBurst: 0,
             m: undefined as unknown as SessionMailbox,
           };
           init(p);
           peers.push(p);
           const cut = 3 + p.r(6);
-          for (let j = 0; j < cut; j++) await act(p, p.r(13));
+          for (let j = 0; j < cut; j++) await act(p, p.r(15));
           await settle(p);
           p.closed = true;
           p.m.dispose();
@@ -2242,6 +2289,7 @@ describe('SessionMailbox', () => {
           init(p);
           p.trace.push('restart');
           p.hold = false;
+          p.busy = false;
           if (p.m.holdReasons(p.s).includes('compact')) {
             p.hold = true;
             await p.m.hold(p.s, 'compact');
@@ -2249,7 +2297,7 @@ describe('SessionMailbox', () => {
           await p.m.syncEnv(p.s);
           p.deferred = false;
           await p.m.pump(p.s);
-          for (let j = 0; j < 8; j++) await act(p, p.r(13));
+          for (let j = 0; j < 8; j++) await act(p, p.r(15));
           await settle(p);
           p.closed = true;
           p.m.dispose();
@@ -2259,6 +2307,7 @@ describe('SessionMailbox', () => {
           p.force = true;
           p.hold = false;
           p.wait = false;
+          p.busy = false;
           p.deferred = false;
           await p.m.release(p.s, 'compact');
           await p.m.release(p.s, 'env');
@@ -2268,7 +2317,35 @@ describe('SessionMailbox', () => {
           p.m.dispose();
           done++;
         }
+
+        // 每批抽样验证一次“立即发送结清前关库”返回失败且不产生未处理拒绝
+        const closeGate = deferred<DeliveryOutcome>();
+        const closeStarted = deferred<void>();
+        const mbClose = new SessionMailbox({
+          store,
+          logger: { warn: () => {} },
+          delivery: {
+            prepare: async (sid, _item, opts) => {
+              if (!store.get(sid)) saveSessionRecord(store, sid);
+              return opts?.urgent ? { status: 'ready', reservation: { kind: 'prompt' } } : { status: 'busy' };
+            },
+            deliver: async () => {
+              closeStarted.resolve();
+              return closeGate.promise;
+            },
+          },
+        });
+        await mbClose.accept({ sessionId: `close-${b}`, messageId: 'cm1', text: 'cm1', mode: 'later' });
+        await mbClose.whenIdle(`close-${b}`);
+        const closeNow = mbClose.sendNow(`close-${b}`, 'cm1');
+        await closeStarted.promise;
+        mbClose.dispose();
         store.close();
+        closeGate.resolve({ status: 'confirmed' });
+        const closeRes = await closeNow;
+        if (closeRes.ok || !closeRes.error.includes('消息已经发出，但结果没有保存，重新打开后请确认')) {
+          bad.closeConfirm = (bad.closeConfirm ?? 0) + 1;
+        }
       }
 
       await new Promise((r) => setTimeout(r, 10));
@@ -2279,4 +2356,231 @@ describe('SessionMailbox', () => {
       process.off('unhandledRejection', onUnhandled);
     }
   }, 120_000);
+
+  it('[返工3-1] 队首 busy 且候选返回 ready(prompt) 触发 changed 时，无进展最多重试队首一次后按 busy 停下，不忙循环', async () => {
+    const dir = createTempDir();
+    const store = openStore(path.join(dir, 'engine.db'));
+    let calls = 0;
+    let timerFired = false;
+    let busy = true;
+    const delivered: string[] = [];
+
+    const mb = new SessionMailbox({
+      store,
+      delivery: {
+        prepare: async (sid, item) => {
+          if (!store.get(sid)) saveSessionRecord(store, sid);
+          if (++calls > 128) return { status: 'deferred', error: 'breaker' };
+          if (!busy) return { status: 'ready', reservation: { kind: 'prompt' } };
+          // 队首 queue 报 busy，后面 steer 候选异常返回 prompt（会因非队首返回 changed）
+          return item.mode === 'queue'
+            ? { status: 'busy' }
+            : { status: 'ready', reservation: { kind: 'prompt' } };
+        },
+        deliver: async (_sid, item) => {
+          delivered.push(item.messageId);
+          return { status: 'confirmed' };
+        },
+      },
+    });
+
+    setTimeout(() => {
+      timerFired = true;
+    }, 0);
+    await Promise.all([
+      mb.accept({ sessionId: 's-spin', messageId: 'm1', text: '队首', mode: 'later' }),
+      mb.accept({ sessionId: 's-spin', messageId: 'm2', text: '候选', mode: 'next' }),
+    ]);
+    await mb.whenIdle('s-spin');
+    await new Promise((r) => setTimeout(r, 10));
+
+    // 无进展时最多重试队首一次，绝不能打到保险丝 128 次，且事件循环不能被卡死
+    expect(calls).toBeLessThan(10);
+    expect(timerFired).toBe(true);
+    expect(mb.entries('s-spin').map((e) => e.id)).toEqual(['m1', 'm2']);
+    expect(mb.entries('s-spin')[0]?.error).toBeUndefined();
+
+    // 回合结束后 pump 正常按顺序发出
+    busy = false;
+    await mb.pump('s-spin');
+    expect(delivered).toEqual(['m1', 'm2']);
+    mb.dispose();
+  });
+
+  it('[返工3-2] 立即发送结束那一刻环境未就绪，环境恢复就绪后按当前状态唤醒队首，不依赖历史 env 标记；其他暂扣仍照旧拦住', async () => {
+    const dir = createTempDir();
+    const store = openStore(path.join(dir, 'engine.db'));
+    let wait = false;
+    let notifyReady: ((sid?: string) => void) | undefined;
+    const gate = deferred<DeliveryOutcome>();
+    const started = deferred<void>();
+    const delivered: string[] = [];
+
+    const mb = new SessionMailbox({
+      store,
+      env: {
+        needsWait: () => wait,
+        onReady: (cb) => {
+          notifyReady = cb;
+          return () => {
+            notifyReady = undefined;
+          };
+        },
+      },
+      delivery: {
+        prepare: defaultPrepare(store),
+        deliver: async (_sid, item, _claim, opts) => {
+          if (opts?.urgent) {
+            started.resolve();
+            const out = await gate.promise;
+            if (out.status === 'confirmed') delivered.push(`urgent:${item.messageId}`);
+            return out;
+          }
+          delivered.push(`normal:${item.messageId}`);
+          return { status: 'confirmed' };
+        },
+      },
+    });
+
+    const acc1 = mb.accept({ sessionId: 's-env-urg', messageId: 'x1', text: '第一条', mode: 'later' });
+    const acc2 = mb.accept({ sessionId: 's-env-urg', messageId: 'x2', text: '第二条', mode: 'later' });
+    const nowP = mb.sendNow('s-env-urg', 'x2');
+    await Promise.all([acc1, acc2, started.promise]);
+    await mb.whenIdle('s-env-urg');
+
+    // sendNow 结束那一刻环境变未就绪（此时队列尚未记录 env 暂扣）
+    wait = true;
+    gate.resolve({ status: 'confirmed' });
+    expect(await nowP).toEqual({ ok: true });
+    await mb.whenIdle('s-env-urg');
+    expect(mb.hasPending('s-env-urg')).toBe(true);
+
+    // 另建一个带 compact 暂扣的会话，验证环境就绪不会误放行 compact
+    await mb.hold('s-other-hold', 'compact');
+    await mb.accept({ sessionId: 's-other-hold', messageId: 'h1', text: '压缩暂扣', mode: 'later' });
+
+    // 环境恢复就绪：s-env-urg 被唤醒投出，s-other-hold 仍被 compact 拦住
+    wait = false;
+    notifyReady?.();
+    await mb.whenIdle('s-env-urg');
+    await mb.whenIdle('s-other-hold');
+    expect(mb.hasPending('s-env-urg')).toBe(false);
+    expect(delivered).toEqual(['urgent:x2', 'normal:x1']);
+    expect(mb.entries('s-other-hold')[0]?.state).toBe('held');
+    expect(mb.entries('s-other-hold')[0]?.heldReasons).toEqual(['compact']);
+    mb.dispose();
+  });
+
+  it('[返工3-3] 裸 deferred（无 error 也无 holdReason）运行时兜底：环境未就绪记 env 暂扣，否则记默认错误', async () => {
+    const dir = createTempDir();
+    const store = openStore(path.join(dir, 'engine.db'));
+    let wait = false;
+
+    const mb = new SessionMailbox({
+      store,
+      env: { needsWait: () => wait },
+      delivery: {
+        prepare: async () => ({ status: 'deferred' }) as unknown as DeliveryPrepared,
+        deliver: async () => ({ status: 'confirmed' }),
+      },
+    });
+
+    // 环境就绪时裸 deferred -> 写入默认错误“暂时发不出去，请重试”
+    await mb.accept({ sessionId: 's-bare-err', messageId: 'b1', text: '无因延迟', mode: 'later' });
+    await mb.whenIdle('s-bare-err');
+    expect(mb.entries('s-bare-err')[0]?.error).toBe('暂时发不出去，请重试');
+
+    // 环境未就绪时裸 deferred -> 记 env 暂扣（通过 deliver 路径也一并覆盖）
+    const mbEnv = new SessionMailbox({
+      store,
+      env: { needsWait: () => wait },
+      delivery: {
+        prepare: async (sid) => {
+          if (!store.get(sid)) saveSessionRecord(store, sid);
+          return { status: 'ready', reservation: { kind: 'prompt' } };
+        },
+        deliver: async () => {
+          wait = true;
+          return { status: 'deferred' } as unknown as DeliveryOutcome;
+        },
+      },
+    });
+    await mbEnv.accept({ sessionId: 's-bare-env', messageId: 'b2', text: '环境未就绪裸延迟', mode: 'later' });
+    await mbEnv.whenIdle('s-bare-env');
+    expect(mbEnv.entries('s-bare-env')[0]?.heldReasons).toContain('env');
+    expect(store.pending('s-bare-env', true)[0]?.meta?.holdReasons).toContain('env');
+
+    mb.dispose();
+    mbEnv.dispose();
+  });
+
+  it('[返工3-4] 立即发送已发出、结清前关库时返回失败并提示重新打开后请确认，不得返回成功', async () => {
+    const dir = createTempDir();
+    const store = openStore(path.join(dir, 'engine.db'));
+    const gate = deferred<DeliveryOutcome>();
+    const started = deferred<void>();
+    const warnings: unknown[][] = [];
+
+    const mb = new SessionMailbox({
+      store,
+      logger: { warn: (...a) => warnings.push(a) },
+      delivery: {
+        prepare: async (sid, _item, opts) => {
+          if (!store.get(sid)) saveSessionRecord(store, sid);
+          return opts?.urgent ? { status: 'ready', reservation: { kind: 'prompt' } } : { status: 'busy' };
+        },
+        deliver: async () => {
+          started.resolve();
+          return gate.promise;
+        },
+      },
+    });
+
+    await mb.accept({ sessionId: 's-close-confirm', messageId: 'c1', text: '立即发', mode: 'later' });
+    await mb.whenIdle('s-close-confirm');
+
+    const nowP = mb.sendNow('s-close-confirm', 'c1');
+    await started.promise;
+    mb.dispose();
+    store.close();
+    gate.resolve({ status: 'confirmed' });
+
+    const res = await nowP;
+    expect(res.ok).toBe(false);
+    if (!res.ok) {
+      expect(res.error).toContain('消息已经发出，但结果没有保存，重新打开后请确认');
+    }
+    expect(warnings.length).toBeGreaterThan(0);
+  });
+
+  it('[返工3-5] 准备期间消息被撤回后迟到的 deferred（含错误与暂扣）必须丢弃，不污染会话错误或暂扣状态', async () => {
+    const dir = createTempDir();
+    const store = openStore(path.join(dir, 'engine.db'));
+    const prepGate = deferred<DeliveryPrepared>();
+    const deferredEvents: string[] = [];
+
+    const mb = new SessionMailbox({
+      store,
+      onDeliveryDeferred: (_sid, id) => deferredEvents.push(id),
+      delivery: {
+        prepare: async (_sid, item) => {
+          if (item.messageId === 'stale-1') return prepGate.promise;
+          return { status: 'ready', reservation: { kind: 'prompt' } };
+        },
+        deliver: async () => ({ status: 'confirmed' }),
+      },
+    });
+
+    await mb.accept({ sessionId: 's-stale', messageId: 'stale-1', text: '将被撤回', mode: 'later' });
+    expect((await mb.cancel('s-stale', 'stale-1')).ok).toBe(true);
+
+    // 撤回后迟到的 deferred 携带 error 与 holdReason，均须丢弃
+    prepGate.resolve({ status: 'deferred', error: '迟到的错误', holdReason: 'compact' });
+    await mb.whenIdle('s-stale');
+
+    expect(mb.sessionError('s-stale')).toBeUndefined();
+    expect(mb.holdReasons('s-stale')).toEqual([]);
+    expect(deferredEvents).toEqual([]);
+    mb.dispose();
+  });
 });
