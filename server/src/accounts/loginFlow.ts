@@ -447,6 +447,10 @@ export class LoginFlowManager {
         },
       });
 
+      handle.done.catch(() => {
+        /* 取消或失败时防止未捕获拒绝 */
+      });
+
       if (flow.disposed || flow.runToken !== token || abort.signal.aborted) {
         await this.cleanupHandle(handle, '登录已取消');
         return;

@@ -11,3 +11,4 @@
 - 积分、用量账本切换 → ledger.md
 - 重置 → agy-reset-probe.md
 - SQLite/快照 → account-snapshot.md
+- 账号门面/登录流程/暂存清理/换位置/moved_to → facade-login.md
