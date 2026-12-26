@@ -25,8 +25,8 @@ import { FakeCli } from './acp/fake.js';
 import { external as acpExternal, ToolBridge } from './acp/resources.js';
 import {
   AGY_KNOWN_TOOLS,
+  agyAgentForSpec,
   agyAgentTools,
-  agyDelegateEffectiveTools,
   agyMcpServers,
 } from './agy/agents.js';
 import { FakeClaude } from './claude/fake.js';
@@ -35,7 +35,6 @@ import { ClaudeSession } from './claude/session.js';
 import {
   CODEBUDDY_DENIED_TOOLS,
   codeBuddyArgs,
-  codeBuddyEffectiveDeniedTools,
 } from './codebuddy/protocol.js';
 import { prompt as codexPrompt } from './codex/common/fixture.js';
 import {
@@ -44,15 +43,13 @@ import {
   nativeTools,
   validate as codexValidate,
 } from './codex/common/resources.js';
-import { codexDisabledFeatures, textConfig } from './codex/pool.js';
+import { textConfig } from './codex/pool.js';
 import {
   disabledPlugins as dshDisabledPlugins,
-  dshEffectiveDisabledPlugins,
   patchArgs as dshPatchArgs,
 } from './dsh/profile.js';
 import {
   KIROCLI_EXCLUDED_TOOLS,
-  kiroEffectiveExcludedTools,
   kiroMeta,
 } from './kirocli/protocol.js';
 import { createPiDriver } from './pi/driver.js';
@@ -262,8 +259,7 @@ export const ENGINE_POLICY_DIFFS: readonly BaselineDiffRule[] = [
         condition: 'delegateAllow',
         sessions: ['delegate'],
         remove: ['enter_plan_mode', 'exit_plan_mode', 'submit_plan'],
-        add: ['run_command'],
-        reason: '生产委派默认 unattended=true（移除 plan 3 项）；且 tuning.deny 未检查 isLockedTool 可移除锁定工具 run_command',
+        reason: '生产委派默认 unattended=true（移除 plan 3 项）；修复后 tuning.deny 不再能移除锁定工具 run_command',
       },
     ],
   },
@@ -1038,12 +1034,38 @@ describe('七引擎权限对照矩阵', () => {
         markCovered('codex', 'disable', session);
       }
 
-      // delegateAllow (仅委派会话): feature-level tuning
-      const tuned = codexDisabledFeatures({ allow: ['goals', 'multi_agent', 'hooks', 'multi_agent_v2'], deny: ['custom_feat'] });
-      expect(tuned).not.toContain('goals');
-      expect(tuned).toContain('multi_agent');
-      expect(tuned).toContain('custom_feat');
-      assertCapabilityLimit('codex:delegate-tuning-feature-level', tuned.includes('multi_agent') && !tuned.includes('goals'));
+      // delegateAllow (仅委派会话): 经生产解析器拿到 resources.tuning，喂给真实驱动检查启动参数
+      const tuneRes = await resolveWithHost(workRoot, 'codex', 'delegate', {
+        tuning: { allow: ['goals', 'multi_agent', 'hooks', 'multi_agent_v2'], deny: ['custom_feat'] },
+      });
+      expect(tuneRes.resources.tuning).toEqual({
+        allow: ['goals', 'multi_agent', 'hooks', 'multi_agent_v2'],
+        deny: ['custom_feat'],
+      });
+      const fakeCodex = createFakeCodexDriver(workRoot);
+      try {
+        const tuneSess = await fakeCodex.driver.start(
+          makeSpec(workRoot, 'delegate', { model: 'gpt-5.5', unattended: true, resources: tuneRes.resources }),
+          () => {},
+        );
+        try {
+          const spawnArgv = fakeCodex.spawnArgs.at(-1) ?? [];
+          expect(spawnArgv).not.toContain('features.goals=false');
+          expect(spawnArgv).toContain('features.multi_agent=false');
+          expect(spawnArgv).toContain('features.custom_feat=false');
+          assertCapabilityLimit(
+            'codex:delegate-tuning-feature-level',
+            spawnArgv.includes('features.multi_agent=false') &&
+            !spawnArgv.includes('features.goals=false') &&
+            spawnArgv.includes('features.custom_feat=false'),
+          );
+        } finally {
+          await tuneSess.close();
+        }
+      } finally {
+        fakeCodex.releaseTurns();
+        await fakeCodex.driver.dispose();
+      }
       markCovered('codex', 'delegateAllow', 'delegate');
     });
 
@@ -1304,15 +1326,27 @@ describe('七引擎权限对照矩阵', () => {
         markCovered('agy', 'disable', session);
       }
 
-      // delegateAllow (仅委派会话)
-      const tuned = agyDelegateEffectiveTools({
+      // delegateAllow (仅委派会话): 经生产解析器拿到 resources.tuning，再由 agyAgentForSpec 生成真实清单
+      const tuneRes = await resolveWithHost(workRoot, 'agy', 'delegate', {
+        tuning: {
+          allow: ['update_steps', 'ask_question', 'invoke_subagent', 'enter_plan_mode'],
+          deny: ['run_command'],
+        },
+      });
+      expect(tuneRes.resources.tuning).toEqual({
         allow: ['update_steps', 'ask_question', 'invoke_subagent', 'enter_plan_mode'],
         deny: ['run_command'],
       });
-      expect(tuned).toContain('update_steps');
-      expect(tuned).not.toContain('run_command');
+      const tunedAgent = agyAgentForSpec(
+        makeSpec(workRoot, 'delegate', { unattended: true, resources: tuneRes.resources }),
+      );
+      expect(tunedAgent.tools).toContain('update_steps');
+      expect(tunedAgent.tools).toContain('run_command');
+      expect(tunedAgent.tools).not.toContain('ask_question');
+      expect(tunedAgent.tools).not.toContain('invoke_subagent');
+      expect(tunedAgent.tools).not.toContain('enter_plan_mode');
       compareAndCollectDiffs(observedDiffs, 'agy', 'delegateAllow', 'delegate', basePolicyFor('delegate'), AGY_NATIVE_PROBES, t =>
-        tuned.includes(t.id),
+        tunedAgent.tools.includes(t.id),
       );
       markCovered('agy', 'delegateAllow', 'delegate');
     });
@@ -1680,8 +1714,12 @@ describe('七引擎权限对照矩阵', () => {
   });
 
   describe('5. CodeBuddy', () => {
-    async function readCodeBuddyEffectiveNative(dir: string, policy: ToolPolicy) {
-      const args = await codeBuddyArgs(dir, policy, '');
+    async function readCodeBuddyEffectiveNative(
+      dir: string,
+      policy: ToolPolicy,
+      tuning?: Parameters<typeof codeBuddyArgs>[4],
+    ) {
+      const args = await codeBuddyArgs(dir, policy, '', undefined, tuning);
       const toolsIdx = args.indexOf('--tools');
       const allDisabled = toolsIdx >= 0 && args[toolsIdx + 1] === '';
       const settings = JSON.parse(await readFile(path.join(dir, 'settings.json'), 'utf8')) as { permissions: { deny: string[] } };
@@ -1875,16 +1913,24 @@ describe('七引擎权限对照矩阵', () => {
           markCovered('codebuddy', 'disable', session);
         }
 
-        // delegateAllow (仅委派会话)
-        const tuned = codeBuddyEffectiveDeniedTools({
-          allow: ['TaskCreate', 'Agent', 'AskUserQuestion', 'EnterPlanMode', 'ExitPlanMode', 'Skill'],
-          deny: ['WebFetch'],
+        // delegateAllow (仅委派会话): 经生产解析器拿到 resources.tuning，经 codeBuddyArgs 写入并读回 settings.json
+        const tuneDir = await mkdtemp(path.join(workRoot, 'cb-tune-'));
+        const tuneRes = await resolveWithHost(workRoot, 'codebuddy', 'delegate', {
+          tuning: {
+            allow: ['TaskCreate', 'Agent', 'AskUserQuestion', 'EnterPlanMode', 'ExitPlanMode', 'Skill'],
+            deny: ['WebFetch'],
+          },
         });
-        expect(tuned).not.toContain('TaskCreate');
-        expect(tuned).toContain('Agent');
-        expect(tuned).toContain('WebFetch');
+        expect(tuneRes.resources.tuning).toBeDefined();
+        const tuneEff = await readCodeBuddyEffectiveNative(tuneDir, tuneRes.resources.tools, tuneRes.resources.tuning);
+        expect(tuneEff.allowsNative('TaskCreate')).toBe(true);
+        expect(tuneEff.allowsNative('WebFetch')).toBe(false);
+        expect(tuneEff.allowsNative('Agent')).toBe(false);
+        expect(tuneEff.allowsNative('AskUserQuestion')).toBe(false);
+        expect(tuneEff.allowsNative('EnterPlanMode')).toBe(false);
+        expect(tuneEff.allowsNative('Skill')).toBe(false);
         compareAndCollectDiffs(observedDiffs, 'codebuddy', 'delegateAllow', 'delegate', basePolicyFor('delegate'), CODEBUDDY_DENIED_PROBES, t =>
-          !tuned.includes(t.id),
+          tuneEff.allowsNative(t.id),
         );
         markCovered('codebuddy', 'delegateAllow', 'delegate');
       } finally {
@@ -2104,20 +2150,23 @@ describe('七引擎权限对照矩阵', () => {
           markCovered('dsh', 'disable', session);
         }
 
-        // delegateAllow (仅委派会话)
+        // delegateAllow (仅委派会话): 经生产解析器拿到 resources.tuning，经 dshPatchArgs 写入并读回 cosyee.patch.yml
         const tuneDir = await mkdtemp(path.join(workRoot, 'dsh-tune-'));
-        const tunePolicy = { allow: [...FROZEN_DSH_DISABLED_ALL], deny: ['tool-web'] };
-        const tuned = dshEffectiveDisabledPlugins(tunePolicy).sort();
-        const tuneEff = await readDshEffectivePlugins(tuneDir, {}, tunePolicy);
+        const tuneRes = await resolveWithHost(workRoot, 'dsh', 'delegate', {
+          tuning: { allow: [...FROZEN_DSH_DISABLED_ALL], deny: ['tool-web'] },
+        });
+        expect(tuneRes.resources.tuning).toBeDefined();
+        const tuneEff = await readDshEffectivePlugins(tuneDir, tuneRes.resources.tools, tuneRes.resources.tuning);
         const expectedLockedAfterAllowAll = [
           ...FROZEN_DSH_DISABLED_ALL.filter(id => !(FROZEN_DSH_TUNABLE_PLUGINS as readonly string[]).includes(id)),
           'tool-web',
         ].sort();
-        expect(tuned).toEqual(expectedLockedAfterAllowAll);
         expect(tuneEff.disabledList).toEqual(expectedLockedAfterAllowAll);
         for (const p of FROZEN_DSH_TUNABLE_PLUGINS) {
           expect(tuneEff.disabledSet.has(p)).toBe(false);
         }
+        expect(tuneEff.disabledSet.has('subagent')).toBe(true);
+        expect(tuneEff.disabledSet.has('tool-web')).toBe(true);
         assertCapabilityLimit(
           'dsh:delegate-tuning-plugins-only',
           tuneEff.disabledList.length === expectedLockedAfterAllowAll.length &&
@@ -2325,26 +2374,35 @@ describe('七引擎权限对照矩阵', () => {
           markCovered('kirocli', 'disable', session);
         }
 
-        // delegateAllow (仅委派会话)
-        const tuned = kiroEffectiveExcludedTools({
-          allow: [
-            'update_session_information',
-            'invoke_sub_agent',
-            'delegate',
-            'run_workflow',
-            'subagent_*',
-            'ask_user_question',
-            'enter_plan_mode',
-            'exit_plan_mode',
-            'skill',
-          ],
-          deny: ['fs_write'],
+        // delegateAllow (仅委派会话): 经生产解析器拿到 resources.tuning，经 kiroMeta 生成真实 customAgents.excludedTools
+        const tuneRes = await resolveWithHost(workRoot, 'kirocli', 'delegate', {
+          tuning: {
+            allow: [
+              'update_session_information',
+              'invoke_sub_agent',
+              'delegate',
+              'run_workflow',
+              'subagent_*',
+              'ask_user_question',
+              'enter_plan_mode',
+              'exit_plan_mode',
+              'skill',
+            ],
+            deny: ['fs_write'],
+          },
         });
-        expect(tuned).not.toContain('update_session_information');
-        expect(tuned).toContain('invoke_sub_agent');
-        expect(tuned).toContain('fs_write');
+        expect(tuneRes.resources.tuning).toBeDefined();
+        const tuneEff = await readKiroEffectiveNative(
+          makeSpec(workRoot, 'delegate', { unattended: true, resources: tuneRes.resources }),
+        );
+        expect(tuneEff.allowsNative('update_session_information')).toBe(true);
+        expect(tuneEff.allowsNative('fs_write')).toBe(false);
+        expect(tuneEff.allowsNative('invoke_sub_agent')).toBe(false);
+        expect(tuneEff.allowsNative('ask_user_question')).toBe(false);
+        expect(tuneEff.allowsNative('enter_plan_mode')).toBe(false);
+        expect(tuneEff.allowsNative('skill')).toBe(false);
         compareAndCollectDiffs(observedDiffs, 'kirocli', 'delegateAllow', 'delegate', basePolicyFor('delegate'), KIRO_NATIVE_PROBES, t =>
-          !tuned.includes(t.id),
+          tuneEff.allowsNative(t.id),
         );
         markCovered('kirocli', 'delegateAllow', 'delegate');
       } finally {
