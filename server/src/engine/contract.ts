@@ -681,6 +681,8 @@ export interface VmHost {
   readonly paths: PathMap;
   /** 停止虚拟机。adopted 为 true 时允许停止认领到的非本进程启动发行版（仍会核实归属） */
   stop(o?: { adopted?: boolean }): Promise<void>;
+  /** 取消并等待在途的状态探测与保活核查收尾，不触发停机 */
+  drain(): Promise<void>;
   onState(cb: (s: VmStatus) => void): () => void;
 }
 

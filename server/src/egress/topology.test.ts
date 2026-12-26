@@ -141,6 +141,7 @@ function makeVm(initial: EngineVmStatus = { kind: 'wsl2', state: 'running', vers
     spawn: vi.fn(() => { throw new Error('未使用'); }),
     paths: { toGuest: p => p, toHost: p => p },
     stop,
+    async drain() {},
     onState(cb) { listeners.add(cb); return () => { listeners.delete(cb); }; },
   };
   return {

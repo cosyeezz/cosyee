@@ -61,6 +61,8 @@ function createFakeHostEnv(disk: string, name: string) {
   let terminateFailCount = 0;
   let commandDelayMs = 0;
   let ignoreKill = false;
+  let badWslConf = false;
+  let lastSpawnedChild: FakeChild | undefined;
   let pauseFirstInspect: (() => void) | null = null;
   let inspectGate: Promise<void> | null = null;
   const calls: SpawnCall[] = [];
@@ -98,6 +100,7 @@ function createFakeHostEnv(disk: string, name: string) {
   const fakeSpawn = ((file: string, args: readonly string[] = []) => {
     calls.push({ file, args: [...args] });
     const child = makeFakeChild();
+    lastSpawnedChild = child;
     if (ignoreKill) {
       child.kill = () => {
         child.killed = true;
@@ -134,9 +137,10 @@ function createFakeHostEnv(disk: string, name: string) {
 
     // 2. wsl --list --running --quiet
     if (args[0] === '--list' && args.includes('--running')) {
+      const snapshot = running ? `${name}\n` : '';
       runWithHooks(file, args, () => {
         if (child.killed) return;
-        child.finish(0, running ? `${name}\n` : '');
+        child.finish(0, snapshot);
       });
       return child as unknown as ChildProcess;
     }
@@ -194,7 +198,7 @@ function createFakeHostEnv(disk: string, name: string) {
         running = true;
         runWithHooks(file, args, () => {
           if (child.killed) return;
-          child.finish(0, wslConf);
+          child.finish(0, badWslConf ? 'wrong' : wslConf);
         });
         return child as unknown as ChildProcess;
       }
@@ -259,6 +263,8 @@ function createFakeHostEnv(disk: string, name: string) {
     setTerminateFailCount: (n: number) => { terminateFailCount = n; },
     setCommandDelayMs: (ms: number) => { commandDelayMs = ms; },
     setIgnoreKill: (v: boolean) => { ignoreKill = v; },
+    setBadWslConf: (v: boolean) => { badWslConf = v; },
+    lastChild: () => lastSpawnedChild,
     runTimersWithMs(ms: number) {
       let ran = 0;
       for (const [id, entry] of [...timers]) {
@@ -1210,14 +1216,7 @@ describe('启动、停止、取消交错不变量（真实 createVmHost + 真实
     expect(env.holders).toHaveLength(2);
     const holder2 = env.holders[1]!;
 
-    // 在新运行仍处于 running 时让旧核查收尾：旧核查因不再是当前运行，不得排重试定时器也不得干扰新运行
-    oldCheckPause.release();
-    env.runTimersWithMs(5_000);
-    await new Promise(r => setTimeout(r, 15));
-    expect(env.hasHoldRetryTimer()).toBe(false);
-    expect(env.activeHolders()).toBe(1);
-
-    // 模拟外部停机并关闭新保活 -> 新运行的 verifyAfterHoldExit 必须立刻执行，不得被旧核查阻塞
+    // 在旧核查仍处于暂停未收尾时，模拟外部停机并关闭新保活 -> 新运行的 verifyAfterHoldExit 必须立刻执行并收敛到 stopped
     env.setRunning(false);
     const statesBefore = states.length;
     holder2.emit('close', 1, null);
@@ -1225,6 +1224,28 @@ describe('启动、停止、取消交错不变量（真实 createVmHost + 真实
     expect((await vm.status()).state).toBe('stopped');
     await expect(vm.exec(['true'])).rejects.toMatchObject({ code: 'ENGINE_UNAVAILABLE' });
     expect(env.activeHolders()).toBe(0);
+
+    // 之后放行旧核查并推进 5 秒兜底：旧核查因不再是当前运行且版本已更新，不得排重试定时器也不得干扰状态
+    oldCheckPause.release();
+    env.runTimersWithMs(5_000);
+    await new Promise(r => setTimeout(r, 15));
+    expect(env.hasHoldRetryTimer()).toBe(false);
+    expect((await vm.status()).state).toBe('stopped');
+
+    // 再验证一次：旧核查收尾时新运行仍在 running，也不得因旧核查排重试定时器
+    await vm.ensure({ install: false });
+    const holder3 = env.holders[2]!;
+    env.setIgnoreKill(true);
+    const oldCheckPause2 = env.pauseOn((file, args) => /powershell\.exe$/i.test(file) && args.at(-1)?.includes('CurrentVersion\\Lxss') === true);
+    holder3.emit('close', 1, null);
+    await oldCheckPause2.hit;
+    env.setIgnoreKill(false);
+    await vm.ensure({ install: false });
+    oldCheckPause2.release();
+    env.runTimersWithMs(5_000);
+    await new Promise(r => setTimeout(r, 15));
+    expect(env.hasHoldRetryTimer()).toBe(false);
+    expect(env.activeHolders()).toBe(1);
     await vm.stop();
   });
 
@@ -1359,5 +1380,223 @@ describe('启动、停止、取消交错不变量（真实 createVmHost + 真实
     expect(env.isRunning()).toBe(false);
     expect(env.activeHolders()).toBe(0);
     expect(lc.status().state).toBe('stopped');
+  });
+
+  it('返工5-1：取消启动不得恢复无看护运行（故障后取消、启动中保活退出后取消、启动前外部停机后取消）', async () => {
+    // 1a. 故障后再启动并取消：不得恢复空占位运行使 exec 成功，且后续 shutdown 仍能关机
+    const name1 = 'cosyee-engine-test-r5-1a';
+    const disk1 = await makeReadyDisk('cosyee-vm-r5-1a-', name1);
+    const env1 = createFakeHostEnv(disk1, name1);
+    const vm1 = createVmHost({ name: name1, disk: disk1, spawn: env1.spawn, setTimeout: env1.setTimeout, clearTimeout: env1.clearTimeout }, 'win32');
+    const lc1 = createVmLifecycle({ vm: vm1, initialPolicy: { idleMinutes: 5, resident: true } });
+    await waitFor(() => !!lc1.status().version);
+
+    env1.setBadWslConf(true);
+    await expect(lc1.start()).rejects.toThrow();
+    expect(lc1.status().state).toBe('fault');
+    expect(env1.isRunning()).toBe(true);
+
+    const confPause1 = env1.pauseOn((_f, args) => args.includes('/etc/wsl.conf'));
+    const ac1 = new AbortController();
+    const p1 = vm1.ensure({ install: false, signal: ac1.signal });
+    await confPause1.hit;
+    ac1.abort();
+    confPause1.release();
+    await expect(p1).rejects.toMatchObject({ code: 'CANCELLED' });
+    // 原来不是正常运行，取消后不得允许 exec
+    await expect(vm1.exec(['true'])).rejects.toMatchObject({ code: 'ENGINE_UNAVAILABLE' });
+    expect(env1.activeHolders()).toBe(0);
+    await lc1.shutdown();
+    expect(env1.isRunning()).toBe(false);
+
+    // 1b. 正常运行中再 ensure，期间保活退出后取消：恢复原运行后必须立刻补查（有保活/定时器/在途核查之一）
+    const name2 = 'cosyee-engine-test-r5-1b';
+    const disk2 = await makeReadyDisk('cosyee-vm-r5-1b-', name2);
+    const env2 = createFakeHostEnv(disk2, name2);
+    const vm2 = createVmHost({ name: name2, disk: disk2, spawn: env2.spawn, setTimeout: env2.setTimeout, clearTimeout: env2.clearTimeout }, 'win32');
+    const lc2 = createVmLifecycle({ vm: vm2, initialPolicy: { idleMinutes: 5, resident: true } });
+    await waitFor(() => !!lc2.status().version);
+    await lc2.start();
+    expect(env2.activeHolders()).toBe(1);
+
+    const confPause2 = env2.pauseOn((_f, args) => args.includes('/etc/wsl.conf'));
+    const ac2 = new AbortController();
+    const p2 = vm2.ensure({ install: false, signal: ac2.signal });
+    await confPause2.hit;
+    // 启动期间原保活退出
+    env2.holders[0]!.emit('close', 1, null);
+    ac2.abort();
+    confPause2.release();
+    await expect(p2).rejects.toMatchObject({ code: 'CANCELLED' });
+    // 取消恢复原运行后，必须立刻补查并排上重试定时器（不得处于无保活无定时器的裸奔状态）
+    await waitFor(() => env2.hasHoldRetryTimer() || env2.activeHolders() > 0);
+    await lc2.shutdown();
+    expect(env2.isRunning()).toBe(false);
+
+    // 1c. 原运行有重试定时器，外部停机后再 ensure 在启动前取消：必须结束原运行（清定时器）且发布 stopped
+    const name3 = 'cosyee-engine-test-r5-1c';
+    const disk3 = await makeReadyDisk('cosyee-vm-r5-1c-', name3);
+    const env3 = createFakeHostEnv(disk3, name3);
+    const vm3 = createVmHost({ name: name3, disk: disk3, spawn: env3.spawn, setTimeout: env3.setTimeout, clearTimeout: env3.clearTimeout }, 'win32');
+    const lc3 = createVmLifecycle({ vm: vm3, initialPolicy: { idleMinutes: 5, resident: true } });
+    await waitFor(() => !!lc3.status().version);
+    await lc3.start();
+    env3.holders[0]!.emit('close', 1, null);
+    await waitFor(() => env3.hasHoldRetryTimer());
+
+    env3.setRunning(false);
+    // 暂停在 --list 之后、startedByUs 之前取消
+    const listPause3 = env3.pauseOn((_f, args) => args[0] === '--list' && args.includes('--running'));
+    const ac3 = new AbortController();
+    const p3 = vm3.ensure({ install: false, signal: ac3.signal });
+    await listPause3.hit;
+    // 放行 --list 让 inspect 返回 'stopped'，随后立刻取消
+    listPause3.release();
+    // 暂停在下一次不会发生的 /etc/wsl.conf 之前：在微任务中取消
+    await new Promise(r => setImmediate(r));
+    ac3.abort();
+    await expect(p3).rejects.toMatchObject({ code: 'CANCELLED' });
+    expect(lc3.status().state).toBe('stopped');
+    expect(env3.hasHoldRetryTimer()).toBe(false);
+    await expect(vm3.exec(['true'])).rejects.toMatchObject({ code: 'ENGINE_UNAVAILABLE' });
+    await lc3.shutdown();
+  });
+
+  it('返工5-2：旧 status() 探测晚返回不得盖掉已发布的新状态', async () => {
+    const name = 'cosyee-engine-test-r5-2';
+    const disk = await makeReadyDisk('cosyee-vm-r5-2-', name);
+    const env = createFakeHostEnv(disk, name);
+    const vm = createVmHost({ name, disk, spawn: env.spawn, setTimeout: env.setTimeout, clearTimeout: env.clearTimeout }, 'win32');
+    const lc = createVmLifecycle({ vm, initialPolicy: { idleMinutes: 5, resident: true } });
+    await waitFor(() => !!lc.status().version);
+    await lc.start();
+
+    // 让 status() 卡在 --list（此时虚拟机仍在运行）
+    const listPause = env.pauseOn((_f, args) => args[0] === '--list' && args.includes('--running'));
+    const oldStatusP = vm.status();
+    await listPause.hit;
+
+    // 期间外部停机 + 保活退出 -> 发布 stopped（版本号递增）
+    env.setRunning(false);
+    env.holders[0]!.emit('close', 1, null);
+    await waitFor(() => lc.status().state === 'stopped');
+
+    // 放行旧 --list（返回 running 的过时结果）：不得把 stopped 盖回 running
+    listPause.release();
+    const oldRes = await oldStatusP;
+    expect(oldRes.state).toBe('stopped');
+    expect(lc.status().state).toBe('stopped');
+    await expect(vm.exec(['true'])).rejects.toMatchObject({ code: 'ENGINE_UNAVAILABLE' });
+    await lc.shutdown();
+  });
+
+  it('返工5-3：生命周期停机不再猜 adopted（认领后失败再退出、构造后立即停机再退出、构造后立即启动再退出；确认未运行不发命令）', async () => {
+    // 3a. 认领后初始化失败再退出 -> 必须关掉
+    const name1 = 'cosyee-engine-test-r5-3a';
+    const disk1 = await makeReadyDisk('cosyee-vm-r5-3a-', name1);
+    const env1 = createFakeHostEnv(disk1, name1);
+    env1.setRunning(true);
+    const vm1 = createVmHost({ name: name1, disk: disk1, spawn: env1.spawn, setTimeout: env1.setTimeout, clearTimeout: env1.clearTimeout }, 'win32');
+    const lc1 = createVmLifecycle({ vm: vm1 });
+    await waitFor(() => lc1.status().state === 'running');
+    env1.setBadWslConf(true);
+    await expect(lc1.start()).rejects.toThrow();
+    await lc1.shutdown();
+    expect(env1.isRunning()).toBe(false);
+
+    // 3b. 构造后立即手动停机再退出 -> 必须关掉
+    const name2 = 'cosyee-engine-test-r5-3b';
+    const disk2 = await makeReadyDisk('cosyee-vm-r5-3b-', name2);
+    const env2 = createFakeHostEnv(disk2, name2);
+    env2.setRunning(true);
+    const vm2 = createVmHost({ name: name2, disk: disk2, spawn: env2.spawn, setTimeout: env2.setTimeout, clearTimeout: env2.clearTimeout }, 'win32');
+    const lc2 = createVmLifecycle({ vm: vm2 });
+    await lc2.stop();
+    await lc2.shutdown();
+    expect(env2.isRunning()).toBe(false);
+
+    // 3c. 构造后立即启动再退出 -> 必须关掉
+    const name3 = 'cosyee-engine-test-r5-3c';
+    const disk3 = await makeReadyDisk('cosyee-vm-r5-3c-', name3);
+    const env3 = createFakeHostEnv(disk3, name3);
+    env3.setRunning(true);
+    const vm3 = createVmHost({ name: name3, disk: disk3, spawn: env3.spawn, setTimeout: env3.setTimeout, clearTimeout: env3.clearTimeout }, 'win32');
+    const lc3 = createVmLifecycle({ vm: vm3 });
+    const startP3 = lc3.start().catch(() => {});
+    await lc3.shutdown();
+    await startP3;
+    expect(env3.isRunning()).toBe(false);
+
+    // 3d. 探测已完成且确认没在运行、未启动过 -> 退出不发任何命令
+    const name4 = 'cosyee-engine-test-r5-3d';
+    const disk4 = await makeReadyDisk('cosyee-vm-r5-3d-', name4);
+    const env4 = createFakeHostEnv(disk4, name4);
+    const vm4 = createVmHost({ name: name4, disk: disk4, spawn: env4.spawn, setTimeout: env4.setTimeout, clearTimeout: env4.clearTimeout }, 'win32');
+    const lc4 = createVmLifecycle({ vm: vm4 });
+    await waitFor(() => !!lc4.status().version);
+    const callsBefore = env4.calls.length;
+    await lc4.shutdown();
+    expect(env4.calls.length).toBe(callsBefore);
+  });
+
+  it('返工5-4：VmHost 必有 drain() 方法，自定义宿主在 shutdown() 时直接调用 vm.drain()', async () => {
+    const name = 'cosyee-engine-test-r5-4';
+    const disk = await makeReadyDisk('cosyee-vm-r5-4-', name);
+    const env = createFakeHostEnv(disk, name);
+    const realVm = createVmHost({ name, disk, spawn: env.spawn, setTimeout: env.setTimeout, clearTimeout: env.clearTimeout }, 'win32');
+    expect(typeof realVm.drain).toBe('function');
+
+    let drainCalls = 0;
+    const customVm = {
+      paths: realVm.paths,
+      status: async () => ({ kind: 'wsl2' as const, state: 'stopped' as const }),
+      ensure: async () => {},
+      exec: async () => ({ code: 0, stdout: '', stderr: '' }),
+      spawn: () => { throw new Error('unused'); },
+      stop: async () => {},
+      drain: async () => { drainCalls += 1; },
+      onState: () => () => {},
+    };
+    const lc = createVmLifecycle({ vm: customVm });
+    await new Promise(r => setImmediate(r));
+    await lc.shutdown();
+    expect(drainCalls).toBe(1);
+  });
+
+  it('返工5-5：run() 结算后忽略迟到的输出、错误、取消和超时，不再新建定时器或再次 kill', async () => {
+    const name = 'cosyee-engine-test-r5-5';
+    const disk = await makeReadyDisk('cosyee-vm-r5-5-', name);
+    const env = createFakeHostEnv(disk, name);
+    const vm = createVmHost({ name, disk, spawn: env.spawn, setTimeout: env.setTimeout, clearTimeout: env.clearTimeout }, 'win32');
+    const lc = createVmLifecycle({ vm, initialPolicy: { idleMinutes: 5, resident: true } });
+    await waitFor(() => !!lc.status().version);
+    await lc.start();
+
+    env.setIgnoreKill(true);
+    const probePause = env.pauseOn((file, args) => /powershell\.exe$/i.test(file) && args.at(-1)?.includes('CurrentVersion\\Lxss') === true);
+    const statusP = vm.status();
+    await probePause.hit;
+    const child = env.lastChild()!;
+    env.setIgnoreKill(false);
+
+    const shutP = lc.shutdown();
+    await waitFor(() => [...env.timers.values()].some(t => t.ms === 5_000));
+    env.runTimersWithMs(5_000);
+    await shutP;
+    await statusP;
+
+    expect(env.timers.size).toBe(0);
+    let extraKills = 0;
+    const origKill = child.kill;
+    child.kill = () => { extraKills += 1; return origKill(); };
+
+    // 结算后再收到迟到 error 与超限 stdout data：不得再次 kill，也不得新建 5 秒定时器
+    child.emit('error', new Error('late error'));
+    child.stdout.emit('data', Buffer.alloc(8 * 1024 * 1024 + 1));
+    probePause.release();
+    await new Promise(r => setTimeout(r, 15));
+
+    expect(extraKills).toBe(0);
+    expect(env.timers.size).toBe(0);
   });
 });

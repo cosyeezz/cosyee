@@ -68,6 +68,7 @@ describe('bridgeFactory 可重拨桥接', () => {
         return task;
       },
       async stop() {},
+      async drain() {},
       onState() { return () => {}; },
     };
     return { vm, spawns };
@@ -316,6 +317,7 @@ describe.runIf(isWindows)('沙箱挂载校验与生命周期', () => {
         throw new Error('未知 spawn: ' + argv.join(' '));
       },
       async stop() {},
+      async drain() {},
       onState() { return () => {}; },
     };
     const network: NamespaceNetwork = {

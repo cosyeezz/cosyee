@@ -241,6 +241,7 @@ function createFakeVm(
           emitState({ kind: state.kind, state: 'stopped', version: state.version ?? '1-test' });
         }
       },
+      async drain() {},
       onState(cb) {
         listeners.add(cb);
         return () => listeners.delete(cb);

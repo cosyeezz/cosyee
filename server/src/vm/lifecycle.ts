@@ -6,7 +6,7 @@ import {
   VM_IDLE_MINUTES_MAX,
   VM_IDLE_MINUTES_MIN,
 } from '../egress/store.js';
-import { drainVmProbes, isInstallRequiredError } from './vm.js';
+import { isInstallRequiredError } from './vm.js';
 
 /** 占用虚拟机的事。有任何一项在用就不算空闲 */
 export type VmUseKind = 'session' | 'delegate' | 'background' | 'login' | 'browser' | 'node-test' | 'account-test';
@@ -133,8 +133,6 @@ export function createVmLifecycle(deps: VmLifecycleDeps): VmLifecycle {
 
   /** 本进程是否成功 ensure 过且之后未停机/退出；认领到的虚拟机在 ensure 前此值为 false */
   let prepared = false;
-  /** 是否存在认领到的运行中虚拟机（尚未由本进程 ensure 接管） */
-  let adopted = currentStatus.state === 'running';
   /** 是否存在尚未被成功 vm.stop() 覆盖的启动或运行实例 */
   let needsStop = currentStatus.state === 'running';
   /** 策略存储是否已完成首次读取；未读完前不启动空闲关闭计时器 */
@@ -152,10 +150,8 @@ export function createVmLifecycle(deps: VmLifecycleDeps): VmLifecycle {
     currentStatus = { ...next };
     if (next.state === 'running') {
       needsStop = true;
-      if (!prepared) adopted = true;
     } else {
       prepared = false;
-      adopted = false;
       clearIdleTimer();
       idleSince = null;
     }
@@ -267,12 +263,12 @@ export function createVmLifecycle(deps: VmLifecycleDeps): VmLifecycle {
   const vmProbe: Promise<void> = (async () => {
     const startEpoch = statusEpoch;
     const probedStatus = await vm.status().catch(() => null);
+    if (probedStatus?.state === 'running') {
+      needsStop = true;
+    }
     if (shuttingDown) return;
     if (probedStatus && statusEpoch === startEpoch) {
       publishStatus(probedStatus);
-    } else if (probedStatus?.state === 'running') {
-      needsStop = true;
-      if (!prepared) adopted = true;
     }
     if (currentStatus.state === 'running' && leases.size === 0 && !startOp && !stopOp && !shuttingDown) {
       scheduleIdleTimer(false);
@@ -288,7 +284,7 @@ export function createVmLifecycle(deps: VmLifecycleDeps): VmLifecycle {
     try {
       await vm.ensure({ signal, install: allowInstall });
     } catch (err) {
-      if (isInstallRequiredError(err) && !hadNeedsStop && !prepared && !adopted && currentStatus.state !== 'running') {
+      if (isInstallRequiredError(err) && !hadNeedsStop && !prepared && currentStatus.state !== 'running') {
         needsStop = false;
       }
       throw err;
@@ -301,7 +297,6 @@ export function createVmLifecycle(deps: VmLifecycleDeps): VmLifecycle {
       }
     }
     prepared = true;
-    adopted = false;
   }
 
   function joinStart(allowInstall: boolean, signal?: AbortSignal): Promise<void> {
@@ -385,7 +380,6 @@ export function createVmLifecycle(deps: VmLifecycleDeps): VmLifecycle {
       if (drainingStart) {
         await drainingStart.catch(() => {});
       }
-      const stopOptions = adopted && !prepared ? { adopted: true } : undefined;
       let beforeErr: unknown;
       let hasBeforeErr = false;
       try {
@@ -394,10 +388,9 @@ export function createVmLifecycle(deps: VmLifecycleDeps): VmLifecycle {
         beforeErr = err;
         hasBeforeErr = true;
       }
-      await vm.stop(stopOptions);
+      await vm.stop({ adopted: true });
       needsStop = false;
       prepared = false;
-      adopted = false;
       if (currentStatus.state !== 'stopped' && currentStatus.state !== 'missing' && currentStatus.state !== 'unsupported') {
         publishStatus({
           kind: currentStatus.kind,
@@ -642,7 +635,7 @@ export function createVmLifecycle(deps: VmLifecycleDeps): VmLifecycle {
               recordError(err);
             }
           }
-          await drainVmProbes(vm);
+          await vm.drain();
           if (!vmProbeDone) {
             await vmProbe.catch(() => {});
           }
