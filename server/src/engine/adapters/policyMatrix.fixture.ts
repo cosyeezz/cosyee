@@ -646,6 +646,7 @@ export function createFakeCodexDriver(workRoot: string) {
   let threadSeq = 0;
   let turnSeq = 0;
   const heldTurns: (() => void)[] = [];
+  let latestClose: (() => void) | undefined;
   const ctx: DriverContext = {
     ...makeContext(workRoot),
     spawn(_cmd, args) {
@@ -667,6 +668,7 @@ export function createFakeCodexDriver(workRoot: string) {
         stderr.end();
         finishExit({ code: 0, signal: null });
       };
+      if (!args.includes('--version')) latestClose = close;
       if (args.includes('--version')) {
         queueMicrotask(() => { stdout.write('codex-cli 0.179.0\n'); close(); });
       } else {
@@ -719,6 +721,9 @@ export function createFakeCodexDriver(workRoot: string) {
     spawnArgs,
     releaseTurns() {
       while (heldTurns.length) heldTurns.shift()!();
+    },
+    crashLatest() {
+      latestClose?.();
     },
   };
 }

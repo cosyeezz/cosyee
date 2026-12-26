@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import type { AccountRef, ConfigField, ConfigureResult, ConfigureSession, DelegateTuningPolicy, ResourcePolicy } from '@cosyee/shared';
-import { EngineFault, fault, type DriverPatch, type NativeSessionRef } from '../contract.js';
+import { EngineFault, fault, type DriverPatch, type NativeSessionRef, type ResolvedResources } from '../contract.js';
 import { accountKey, asFault, mergePolicy, normalizeTuning, resolveResources, supported, tuningEqual } from './common.js';
 import { migrateWithGate } from './gate.js';
 import type { Session } from './session.js';
@@ -25,6 +25,26 @@ interface ResourceFlagPatch {
   readOnly: boolean | undefined;
   hasTuning: boolean;
   tuning: DelegateTuningPolicy | undefined;
+}
+
+function mergeActiveResources(
+  current: ResolvedResources | undefined,
+  next: ResolvedResources,
+  fields: ConfigureResult['fields'],
+): ResolvedResources {
+  if (!current) return next;
+  const toolsOk = !fields.tools?.error;
+  const skillsOk = !fields.skills?.error;
+  const mcpOk = !fields.mcp?.error;
+  return {
+    revision: toolsOk || skillsOk || mcpOk ? next.revision : current.revision,
+    tools: toolsOk ? next.tools : current.tools,
+    cosyeeTools: toolsOk ? next.cosyeeTools : current.cosyeeTools,
+    tuning: toolsOk ? next.tuning : current.tuning,
+    skills: skillsOk ? next.skills : current.skills,
+    disabledSkills: skillsOk ? next.disabledSkills : current.disabledSkills,
+    mcp: mcpOk ? next.mcp : current.mcp,
+  };
 }
 
 function applyResourceFlags(base: ResourcePolicy | undefined, flags: ResourceFlagPatch): ResourcePolicy {
@@ -156,7 +176,7 @@ export async function configure(s: Session, patch: ConfigureSession): Promise<Co
       r.revision = ++saved.revision;
     });
   } catch (error) {
-    // 落盘失败时还原内存记录；驱动已收到改动则标记重启以回到已保存设置。
+    // 落盘失败时还原内存记录；驱动已收到改动则当场收回资源权限并标记重启以回到已保存设置。
     r.model = prevSnapshot.model;
     r.effort = prevSnapshot.effort;
     r.systemPrompt = prevSnapshot.systemPrompt;
@@ -165,7 +185,17 @@ export async function configure(s: Session, patch: ConfigureSession): Promise<Co
     r.revision = prevSnapshot.revision;
     s.tools = prevSnapshot.tools;
     s.restart = s.live && Object.keys(changes).length > 0 ? true : prevSnapshot.restart;
+    if (s.live && changes.resources && s.activeResources) {
+      try {
+        await s.live.configure({ resources: s.activeResources });
+      } catch (revokeError) {
+        s.registry.options?.log?.('warn', `配置保存失败后收回驱动权限失败: ${asFault(revokeError).message}`);
+      }
+    }
     throw error;
+  }
+  if (s.live && changes.resources && (!fields.tools?.error || !fields.skills?.error || !fields.mcp?.error)) {
+    s.activeResources = mergeActiveResources(s.activeResources, changes.resources, fields);
   }
   const revision = r.revision;
   if (s.restart && !s.busy) {

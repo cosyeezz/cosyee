@@ -1,4 +1,5 @@
 import { EventEmitter } from 'node:events';
+import { randomUUID } from 'node:crypto';
 import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
@@ -18,6 +19,7 @@ import {
 import { appResources } from '../host/appResources.js';
 import { createAppTools } from '../host/appTools.js';
 import { GenericDelegateBackend } from '../host/delegateBackend.js';
+import { accountKey } from '../runtime/common.js';
 import { configure } from '../runtime/operations.js';
 import type { Session as RuntimeSession } from '../runtime/session.js';
 import { createHostTestRegistry, createTestResources } from '../runtime/testing.js';
@@ -743,6 +745,338 @@ describe('生产解析器传递 delegateTuning 与五家真实驱动生效', () 
       } finally {
         await registry.dispose();
       }
+    }
+  });
+
+  it('第1项：保存失败留 restart 后，send(ready)/resumeQueue/resumeInterrupted/resendUnsent 均经 startFor 重建驱动并只投递一次（主会话与委派各一）', async () => {
+    const waitIdle = async (s: RuntimeSession) => {
+      for (let i = 0; i < 80 && s.busy; i++) await new Promise(r => setTimeout(r, 10));
+    };
+    const paths = ['sendReady', 'resumeQueue', 'resumeInterrupted', 'resendUnsent'] as const;
+    for (const kind of ['chat', 'delegate'] as const) {
+      for (const pathName of paths) {
+        const fake = createFakeCodexDriver(root);
+        let startCount = 0;
+        const adapter = makeTestAdapter('codex', async (spec, emit) => {
+          startCount++;
+          return fake.driver.start({
+            ...spec,
+            account: { accountId: 'a', home: accountDir, env: {} },
+            model: 'gpt-5.5',
+          }, emit);
+        });
+        const database = path.join(root, `db-${kind}-${pathName}-${randomUUID()}.sqlite`);
+        const resources = createTestResources({ mcp: [], skills: [], cosyeeTools: [EDIT_BRIDGE_PROBE_SPEC] });
+        const registry = createHostTestRegistry([adapter], { resources, database });
+        try {
+          const sid = `sess-${kind}-${pathName}`;
+          const account = { type: 'codex' as const, machine: registry.machine, accountId: 'a' };
+          const queuedItem = {
+            messageId: `q-${kind}-${pathName}`,
+            mode: 'queue' as const,
+            at: 1,
+            content: [{ type: 'text' as const, text: `hello-${pathName}` }],
+          };
+          registry.store.save({
+            sessionId: sid,
+            kind,
+            account,
+            cwd,
+            model: 'gpt-5.5',
+            unattended: kind === 'delegate',
+            resources: { readOnly: true },
+            revision: 0,
+            createdAt: 1,
+            lastActiveAt: 1,
+          });
+          if (pathName === 'resumeQueue') {
+            registry.store.enqueue(sid, queuedItem);
+          } else if (pathName === 'resumeInterrupted') {
+            registry.store.start(sid, { turnId: 'old-turn', startedBy: 'message', startedAt: 1, messageIds: ['old-m'] });
+          } else if (pathName === 'resendUnsent') {
+            registry.store.enqueue(sid, queuedItem);
+            registry.store.receipts.retainUnsent(
+              sid,
+              [queuedItem],
+              JSON.stringify([accountKey(account), cwd]),
+            );
+          }
+          const s = (await registry.session(sid)) as unknown as RuntimeSession;
+          await s.start();
+          expect(startCount).toBe(1);
+          const origSave = registry.store.save.bind(registry.store);
+          registry.store.save = () => {
+            registry.store.save = origSave;
+            throw fault('INTERNAL', 'store-save-failed');
+          };
+          await expect(s.configure({ resources: { readOnly: false } })).rejects.toThrow('store-save-failed');
+          expect(s.restart).toBe(true);
+          expect(startCount).toBe(1);
+          const turnsBefore = fake.rpcCalls.filter(c => c.method === 'turn/start').length;
+
+          if (pathName === 'sendReady') {
+            const res = await s.send(
+              { messageId: `retry-${kind}`, content: [{ type: 'text', text: 'retry-once' }] },
+              () => true,
+            );
+            expect(res?.state).toBe('started');
+          } else if (pathName === 'resumeQueue') {
+            await s.resumeQueue(() => true);
+          } else if (pathName === 'resumeInterrupted') {
+            await s.resumeInterrupted('old-turn', 'continue-interrupted', () => true);
+          } else {
+            const res = await s.sendNow(queuedItem.messageId);
+            expect(res.state).toBe('started');
+          }
+
+          // 必须在开轮前重建驱动、清除 restart、按库内只读设置生效且只投递一次
+          expect(startCount).toBe(2);
+          expect(s.restart).toBe(false);
+          const bridge = (s.live as unknown as { bridge: { permits(name: string): boolean } }).bridge;
+          expect(bridge.permits('matrix_edit_probe')).toBe(false);
+          expect(fake.rpcCalls.filter(c => c.method === 'turn/start').length).toBe(turnsBefore + 1);
+          fake.releaseTurns();
+          await waitIdle(s);
+          expect(s.busy).toBe(false);
+          await s.close();
+        } finally {
+          await registry.dispose();
+          await fake.driver.dispose();
+        }
+      }
+    }
+  });
+
+  it('第1+3项：忙时配置保存成功不打断当前回合、start() 也不在忙时重启、结束后生效；驱动自退后冷启动清 restart 且只启一次，冷启动失败保留 restart', async () => {
+    const fake = createFakeCodexDriver(root);
+    let startCount = 0;
+    let failNextStart = false;
+    const adapter = makeTestAdapter('codex', async (spec, emit) => {
+      if (failNextStart) {
+        failNextStart = false;
+        throw fault('ENGINE_UNAVAILABLE', 'cold-start-boom');
+      }
+      startCount++;
+      return fake.driver.start({
+        ...spec,
+        account: { accountId: 'a', home: accountDir, env: {} },
+        model: 'gpt-5.5',
+      }, emit);
+    });
+    const resources = createTestResources({ mcp: [], skills: [], cosyeeTools: [EDIT_BRIDGE_PROBE_SPEC] });
+    const registry = createHostTestRegistry([adapter], { resources });
+    try {
+      const eng = await registry.get('codex');
+      const s = (await eng.open({
+        cwd, kind: 'delegate', unattended: true,
+        resources: { readOnly: false },
+      })) as unknown as RuntimeSession;
+      await s.warm();
+      expect(startCount).toBe(1);
+
+      // 1. 忙时配置保存成功：不能打断本回合（抓 configure 去掉 !s.busy 的变异）
+      await s.send({ messageId: 'busy-cfg-1', content: [{ type: 'text', text: 'working' }] });
+      for (let i = 0; i < 60 && !s.busy; i++) await new Promise(r => setTimeout(r, 10));
+      expect(s.busy).toBe(true);
+      const liveBeforeCfg = s.live;
+      await s.configure({ resources: { readOnly: true, tuning: { allow: ['goals'] } } });
+      expect(s.busy).toBe(true);
+      expect(s.live).toBe(liveBeforeCfg);
+      expect(s.restart).toBe(true);
+      expect(startCount).toBe(1);
+
+      // 忙时直接调 start() 也不得停掉当前驱动（抓 startFor 去掉 !this.busy 的变异）
+      const liveDuringBusy = await s.start();
+      expect(liveDuringBusy).toBe(liveBeforeCfg);
+      expect(s.busy).toBe(true);
+      expect(startCount).toBe(1);
+
+      // 回合结束后自动重建并生效新配置
+      fake.releaseTurns();
+      for (let i = 0; i < 100 && (s.busy || s.restart || startCount === 1); i++) {
+        await new Promise(r => setTimeout(r, 10));
+      }
+      expect(s.busy).toBe(false);
+      expect(startCount).toBe(2);
+      expect(s.restart).toBe(false);
+      expect((s.live as unknown as { bridge: { permits(name: string): boolean } }).bridge.permits('matrix_edit_probe')).toBe(false);
+
+      // 2. 驱动自己退出时若 restart 为真：冷启动失败不丢 restart；随后冷启动成功清 restart 且不再二次重启
+      const origSave = registry.store.save.bind(registry.store);
+      registry.store.save = () => {
+        registry.store.save = origSave;
+        throw fault('INTERNAL', 'save-fail-before-exit');
+      };
+      await expect(s.configure({ resources: { readOnly: false } })).rejects.toThrow('save-fail-before-exit');
+      expect(s.restart).toBe(true);
+      fake.crashLatest();
+      for (let i = 0; i < 60 && s.live; i++) await new Promise(r => setTimeout(r, 10));
+      expect(s.live).toBeUndefined();
+      expect(s.restart).toBe(true);
+
+      failNextStart = true;
+      await expect(s.start()).rejects.toThrow('cold-start-boom');
+      expect(s.restart).toBe(true);
+
+      await s.start();
+      expect(startCount).toBe(3);
+      expect(s.restart).toBe(false);
+      // 再次开轮只用本次冷启动出的驱动，不得多启一次
+      await s.send({ messageId: 'after-self-exit', content: [{ type: 'text', text: 'ok' }] });
+      expect(startCount).toBe(3);
+      fake.releaseTurns();
+      for (let i = 0; i < 60 && s.busy; i++) await new Promise(r => setTimeout(r, 10));
+      await s.close();
+    } finally {
+      await registry.dispose();
+      await fake.driver.dispose();
+    }
+  });
+
+  it('第2项：写库失败后立即用已保存已解析资源收回运行中驱动权限（Codex 与 Agy），收回失败仅记警告且仍抛原写库错误', async () => {
+    const docsChangeSpec = {
+      name: 'docs_change',
+      description: '修改文档',
+      inputSchema: { type: 'object', properties: {} },
+      category: 'other' as const,
+    };
+    const permOpts = [
+      { optionId: 'allow', kind: 'allow_once' },
+      { optionId: 'reject', kind: 'reject_once' },
+    ];
+    for (const type of ['codex', 'agy'] as const) {
+      const fakeCodex = type === 'codex' ? createFakeCodexDriver(root) : undefined;
+      const fakeAgy = type === 'agy' ? createFakeAgyDriver(root) : undefined;
+      const adapter = makeTestAdapter(type, async (spec, emit) => {
+        if (fakeCodex) {
+          return fakeCodex.driver.start({
+            ...spec,
+            account: { accountId: 'a', home: accountDir, env: {} },
+            model: 'gpt-5.5',
+          }, emit);
+        }
+        return fakeAgy!.driver.start({
+          ...spec,
+          account: { accountId: 'a', home: accountDir, env: {} },
+        }, emit);
+      });
+      const resources = createTestResources({ mcp: [], skills: [], cosyeeTools: [EDIT_BRIDGE_PROBE_SPEC, docsChangeSpec] });
+      const registry = createHostTestRegistry([adapter], { resources });
+      try {
+        const eng = await registry.get(type);
+        // 1. 可写起
+        const s = (await eng.open({
+          cwd, kind: 'chat', unattended: false,
+          resources: { readOnly: false },
+        })) as unknown as RuntimeSession;
+        await s.warm();
+        const bridgeOf = () => (s.live as unknown as {
+          bridge: { permits(name: string): boolean; permitsExternal(tool: string, server: string): boolean };
+        }).bridge;
+        expect(bridgeOf().permits('matrix_edit_probe')).toBe(true);
+        expect(bridgeOf().permits('docs_change')).toBe(true);
+        expect(bridgeOf().permitsExternal('mcp__docs__change', 'docs')).toBe(true);
+
+        // 2. 收紧（readOnly: true，禁 mcp__docs__change）成功
+        await s.configure({ resources: { readOnly: true, tools: { disable: ['mcp__docs__change'] } } });
+        expect(bridgeOf().permits('matrix_edit_probe')).toBe(false);
+        expect(bridgeOf().permitsExternal('mcp__docs__change', 'docs')).toBe(false);
+
+        // 3. 开轮进入忙态
+        await s.send({ messageId: `revoke-${type}-1`, content: [{ type: 'text', text: 'busy-revoke' }] });
+        for (let i = 0; i < 60 && !s.busy; i++) await new Promise(r => setTimeout(r, 10));
+        expect(s.busy).toBe(true);
+
+        // 4. 忙时尝试放宽但写库失败：当场收回驱动权限，不待下轮重启
+        const origSave = registry.store.save.bind(registry.store);
+        registry.store.save = () => {
+          registry.store.save = origSave;
+          throw fault('INTERNAL', 'store-save-failed');
+        };
+        await expect(s.configure({ resources: { readOnly: false, tools: { disable: [] } } }))
+          .rejects.toThrow('store-save-failed');
+        expect(s.busy).toBe(true);
+        expect(s.restart).toBe(true);
+
+        // 立刻核验：审批请求必须仍被拒，桥 permits 也必须仍拒
+        expect(bridgeOf().permits('matrix_edit_probe')).toBe(false);
+        expect(bridgeOf().permitsExternal('mcp__docs__change', 'docs')).toBe(false);
+        if (type === 'codex') {
+          const req = s.live as unknown as {
+            request(m: string, p: Record<string, unknown>): Promise<Record<string, unknown>>;
+          };
+          const extApproval = await req.request('mcpServer/elicitation/request', {
+            serverName: 'docs',
+            _meta: { codex_approval_kind: 'mcp_tool_call', tool_name: 'change' },
+          });
+          expect(extApproval).toMatchObject({ action: 'decline' });
+          const editApproval = await req.request('mcpServer/elicitation/request', {
+            serverName: 'cosyee',
+            _meta: { codex_approval_kind: 'mcp_tool_call', tool_name: 'matrix_edit_probe' },
+          });
+          expect(editApproval).toMatchObject({ action: 'decline' });
+          fakeCodex!.releaseTurns();
+        } else {
+          const req = s.live as unknown as {
+            request(m: string, p: Record<string, unknown>): Promise<Record<string, unknown>>;
+          };
+          const editReply = await req.request('session/request_permission', {
+            toolCall: { name: 'mcp_cosyee_matrix_edit_probe', rawInput: {} },
+            options: permOpts,
+          });
+          expect(editReply).toEqual({ outcome: { outcome: 'selected', optionId: 'reject' } });
+          const callMcpReply = await req.request('session/request_permission', {
+            toolCall: { name: 'call_mcp_tool', rawInput: { ServerName: 'cosyee', ToolName: 'matrix_edit_probe' } },
+            options: permOpts,
+          });
+          expect(callMcpReply).toEqual({ outcome: { outcome: 'selected', optionId: 'reject' } });
+          fakeAgy!.releasePrompts();
+        }
+        for (let i = 0; i < 100 && (s.busy || s.restart); i++) await new Promise(r => setTimeout(r, 10));
+        expect(s.busy).toBe(false);
+        await s.close();
+      } finally {
+        await registry.dispose();
+        await fakeCodex?.driver.dispose();
+        await fakeAgy?.driver.dispose();
+      }
+    }
+
+    // 收回权限本身失败：仅记警告、保留 restart=true、仍抛原写库错误
+    const warnings: string[] = [];
+    const fake = createFakeCodexDriver(root);
+    const adapter = makeTestAdapter('codex', async (spec, emit) => fake.driver.start({
+      ...spec, account: { accountId: 'a', home: accountDir, env: {} }, model: 'gpt-5.5',
+    }, emit));
+    const resources = createTestResources({ mcp: [], skills: [], cosyeeTools: [EDIT_BRIDGE_PROBE_SPEC] });
+    const registry = createHostTestRegistry([adapter], {
+      resources,
+      log: (level, message) => { if (level === 'warn') warnings.push(message); },
+    });
+    try {
+      const eng = await registry.get('codex');
+      const s = (await eng.open({ cwd, kind: 'chat', unattended: false, resources: { readOnly: true } })) as unknown as RuntimeSession;
+      await s.warm();
+      const origLiveCfg = s.live!.configure.bind(s.live!);
+      let calls = 0;
+      s.live!.configure = async (p) => {
+        calls++;
+        if (calls === 2) throw new Error('revoke-boom');
+        return origLiveCfg(p);
+      };
+      const origSave = registry.store.save.bind(registry.store);
+      registry.store.save = () => {
+        registry.store.save = origSave;
+        throw fault('INTERNAL', 'store-save-failed');
+      };
+      await expect(s.configure({ resources: { readOnly: false } })).rejects.toThrow('store-save-failed');
+      expect(calls).toBe(2);
+      expect(s.restart).toBe(true);
+      expect(warnings.some(w => w.includes('收回'))).toBe(true);
+      await s.close();
+    } finally {
+      await registry.dispose();
+      await fake.driver.dispose();
     }
   });
 });

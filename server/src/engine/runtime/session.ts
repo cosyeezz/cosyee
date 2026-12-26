@@ -7,7 +7,7 @@ import type {
 } from '@cosyee/shared';
 import {
   EngineFault, fault, isNotSent, type DriverEvent, type DriverMessage, type DriverSession, type EngineSession, type PathMap, type PlacementTarget,
-  type SessionParent,
+  type ResolvedResources, type SessionParent,
 } from '../contract.js';
 import { formatCardReply } from '../shared/planReply.js';
 import { accountKey, asFault, resolveResources, supported, userFrame } from './common.js';
@@ -83,6 +83,7 @@ export class Session implements EngineSession {
   readonly registry;
   readonly stream: SessionEvents;
   live?: DriverSession;
+  activeResources?: ResolvedResources;
   tools = new Set<string>();
   paths?: PathMap;
   private target?: PlacementTarget;
@@ -1209,6 +1210,7 @@ export class Session implements EngineSession {
     }
     const wasAutoTurn = this.autoTurn;
     this.live = undefined;
+    this.activeResources = undefined;
     this.autoTurn = false;
     if (wasAutoTurn && this.current.settings.permissionMode !== 'plan') {
       const published = this.stream.publish('settings', { permissionMode: 'plan' });
@@ -1481,8 +1483,13 @@ export class Session implements EngineSession {
     const r = this.record;
     const placement = this.registry.placement;
     if (this.live) {
-      placement.check(r.account, this.target);
-      return this.live;
+      if (this.restart && !this.busy && !this.unknown.size) {
+        await this.stop();
+        this.checkStart();
+      } else {
+        placement.check(r.account, this.target);
+        return this.live;
+      }
     }
     if (this.startup) throw fault('CONFLICT', '引擎正在启动');
     const guard = purpose === 'recovery' && this.persistent ? this.guardRecovery(r, retain) : undefined;
@@ -1552,6 +1559,7 @@ export class Session implements EngineSession {
         void released.catch(onCleanupError);
       };
       this.stream.publish('status', { status: 'starting' });
+      let startedResources: ResolvedResources | undefined;
       const live = await attempt.run(async (emit) => {
         await this.engine.account(r.account);
         check();
@@ -1568,6 +1576,7 @@ export class Session implements EngineSession {
         const cwd = paths?.toGuest(r.cwd) ?? r.cwd;
         r.paths = paths ? [{ guest: cwd, host: r.cwd }, ...mounts.map(({ host, guest }) => ({ host, guest }))] : undefined;
         this.tools = new Set(resources.cosyeeTools.map((t) => t.name));
+        startedResources = resources;
         placement.check(r.account, this.target);
         check();
         startup.startingRecovery = purpose === 'recovery';
@@ -1620,6 +1629,8 @@ export class Session implements EngineSession {
           }
           check();
           this.live = session;
+          this.activeResources = startedResources;
+          this.restart = false;
         },
         onCleanupError,
       });
@@ -1739,7 +1750,6 @@ export class Session implements EngineSession {
   private async prompt(item: EngineQueueItem, queued: boolean,
       recovery?: { live: DriverSession; batch?: EngineQueueItem[]; continuation?: QueueRecovery; origin?: DeliveryOrigin },
       replyTo?: string, onUnconfirmed?: () => void): Promise<SendResult> {
-    if (!recovery?.live && !this.busy && this.live && this.restart) await this.stop();
     const live = recovery?.live ?? await this.start();
     this.checkDelivery();
     this.checkWritable();
@@ -1869,10 +1879,7 @@ export class Session implements EngineSession {
 
   private async pump(allowRecovery = true, onUnconfirmed?: () => void) {
     if (this.suspended || this.failedStart || this.busy || this.unknown.size || !this.live) return;
-    if (this.restart) {
-      await this.stop();
-      await this.start();
-    }
+    if (this.restart) await this.start();
     const item = this.activeQueue[0];
     if (!item || this.queueHeld) return;
     // 先取走资格，拒收或启动失败不能留给下一次 pump。普通队首也要传递到后续暂扣项。
@@ -2006,7 +2013,6 @@ export class Session implements EngineSession {
     if (input.content.some((part) => part.type === 'image')) supported(this.engine.has('images'));
     const revision = this.heldRevision;
     // 冷开未决时只把后项原序入队，不为排队启动新一代驱动。
-    if (!this.busy && this.live && this.restart && !(this.unknown.size && !this.failedStart)) await this.stop();
     const live = this.unknown.size && !this.failedStart ? this.live : await this.start();
     this.checkDelivery();
     this.checkWritable();
