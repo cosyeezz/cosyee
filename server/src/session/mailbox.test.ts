@@ -3,6 +3,7 @@ import os from 'node:os';
 import path from 'node:path';
 import type { EngineQueueItem } from '@cosyee/shared';
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import { DeliveryReservationError } from '../engine/runtime/deliveryReceipts.js';
 import { Store, type RecordData } from '../engine/runtime/store.js';
 import {
   SessionMailbox,
@@ -152,6 +153,7 @@ describe('SessionMailbox', () => {
 
     // 2. 放行并投递确认后再重复受理
     await mb1.release('s1', 'compact');
+    await mb1.whenIdle('s1');
     expect(delivered).toEqual(['m-dup']);
     expect(await mb1.accept({ sessionId: 's1', messageId: 'm-dup', text: 'hello', mode: 'later' })).toEqual({
       messageId: 'm-dup',
@@ -226,6 +228,7 @@ describe('SessionMailbox', () => {
       expect(raw.meta?.holdReasons).toEqual([reason]);
 
       await mb.release(sid, reason);
+      await mb.whenIdle(sid);
       expect(delivered).toContain(`msg-${reason}`);
     }
 
@@ -247,6 +250,7 @@ describe('SessionMailbox', () => {
     await mb.release('stack', 'handoff');
     expect(delivered).toEqual([]);
     await mb.release('stack', 'env');
+    await mb.whenIdle('stack');
     expect(delivered).toEqual(['m1', 'm2']);
   });
 
@@ -378,6 +382,7 @@ describe('SessionMailbox', () => {
     await mb.accept({ sessionId: 's-fail', messageId: 'new-2', text: '新消息', mode: 'later' });
     shouldFailStart = false;
     await mb.release('s-fail', 'env');
+    await mb.whenIdle('s-fail');
     expect(delivered).toEqual(['old-1', 'new-2']);
     expect(mb.sessionError('s-fail')).toBeUndefined();
   });
@@ -440,6 +445,7 @@ describe('SessionMailbox', () => {
       const [, cancelRes] = i % 2 === 0
         ? await Promise.all([mbRace.release(sid, 'env'), mbRace.cancel(sid, msgId)])
         : await Promise.all([mbRace.cancel(sid, msgId), mbRace.release(sid, 'env')].reverse() as [Promise<void>, Promise<Awaited<ReturnType<typeof mbRace.cancel>>>]);
+      await mbRace.whenIdle(sid);
 
       // 严格互斥：要么撤回成功且未投递，要么投递成功且撤回失败
       expect(cancelRes.ok !== sent).toBe(true);
@@ -475,6 +481,7 @@ describe('SessionMailbox', () => {
     // 正常排队（会话忙导致普通投递 deferred）时允许 sendNow
     deferNormal = true;
     await mb.release('s-now', 'compact');
+    await mb.whenIdle('s-now');
     expect(delivered).toEqual([]);
     const okNow = await mb.sendNow('s-now', 'm1');
     expect(okNow).toEqual({ ok: true });
@@ -525,6 +532,7 @@ describe('SessionMailbox', () => {
       },
     });
     expect(await mbResend.resolve('s-bound', 'u1', 'resend')).toEqual({ ok: true });
+    await mbResend.whenIdle('s-bound');
     expect(resentTexts).toEqual(['可能发出去了', '后续消息']);
     expect(delivered[0]).not.toBe('u1');
     expect(delivered[1]).toBe('u2');
@@ -540,6 +548,7 @@ describe('SessionMailbox', () => {
     await mbConfirm.whenIdle('s-confirm');
     expect(delivered).toEqual([]);
     expect(await mbConfirm.resolve('s-confirm', 'c1', 'confirm')).toEqual({ ok: true });
+    await mbConfirm.whenIdle('s-confirm');
     expect(delivered).toEqual(['c2']);
 
     // 3. discard：放弃未决并放行后续
@@ -552,6 +561,7 @@ describe('SessionMailbox', () => {
     await mbDiscard.whenIdle('s-discard');
     expect(delivered).toEqual([]);
     expect(await mbDiscard.resolve('s-discard', 'd1', 'discard')).toEqual({ ok: true });
+    await mbDiscard.whenIdle('s-discard');
     expect(delivered).toEqual(['d2']);
   });
 
@@ -578,7 +588,8 @@ describe('SessionMailbox', () => {
 
     const warnings: string[] = [];
     const delivered: string[] = [];
-    const store = openStore(path.join(dir, 'engine.db'));
+    const dbFile = path.join(dir, 'engine.db');
+    const store = openStore(dbFile);
     const mb = new SessionMailbox({
       store,
       logger: { warn: (msg) => warnings.push(msg) },
@@ -590,26 +601,39 @@ describe('SessionMailbox', () => {
       },
     });
 
-    // 模拟第一次导入在写库成功后、改名前崩溃
-    expect(() =>
-      mb.importLegacyQueues(queuesDir, {
-        renameFile: () => {
-          throw new Error('simulated crash before rename');
-        },
-      }),
-    ).toThrow('simulated crash before rename');
+    // 模拟第一次导入在写库成功后、改名前进程中断：不改名且直接关闭数据库连接
+    const firstReport = mb.importLegacyQueues(queuesDir, {
+      renameFile: () => {
+        throw new Error('simulated crash before rename');
+      },
+    });
+    expect(firstReport.failedFiles).toEqual(['s-legacy.json']);
+    mb.dispose();
+    store.close();
 
-    // 崩溃后原文件仍在，数据已入库
+    // 崩溃后原文件仍在，数据已持久入库；新进程打开全新 Store + SessionMailbox 再次导入
     expect(fs.existsSync(path.join(queuesDir, 's-legacy.json'))).toBe(true);
-    expect(store.pending('s-legacy', true).map((i) => i.messageId)).toEqual(['old-1', 'old-2']);
+    const store2 = openStore(dbFile);
+    expect(store2.pending('s-legacy', true).map((i) => i.messageId)).toEqual(['old-1', 'old-2']);
 
-    // 重启后再次导入：不丢、不重，成功后改名为 .imported，坏文件原样保留并写日志
-    const report = mb.importLegacyQueues(queuesDir);
+    const mb2 = new SessionMailbox({
+      store: store2,
+      logger: { warn: (msg) => warnings.push(msg) },
+      delivery: {
+        deliver: async (_sid, item) => {
+          delivered.push(item.messageId);
+          return { status: 'confirmed' };
+        },
+      },
+    });
+
+    const report = mb2.importLegacyQueues(queuesDir);
     expect(report).toEqual({
       importedFiles: 1,
       importedMessages: 0,
       skippedDuplicates: 2,
       corruptFiles: ['s-corrupt.json', 's-not-array.json'],
+      failedFiles: [],
     });
     expect(fs.existsSync(path.join(queuesDir, 's-legacy.json'))).toBe(false);
     expect(fs.existsSync(path.join(queuesDir, 's-legacy.json.imported'))).toBe(true);
@@ -618,8 +642,566 @@ describe('SessionMailbox', () => {
     expect(warnings.length).toBeGreaterThanOrEqual(2);
 
     // 受理新消息并释放 restart：旧消息先于新消息投递
-    await mb.accept({ sessionId: 's-legacy', messageId: 'new-3', text: '新消息3', mode: 'later' });
-    await mb.release('s-legacy', 'restart');
+    await mb2.accept({ sessionId: 's-legacy', messageId: 'new-3', text: '新消息3', mode: 'later' });
+    await mb2.release('s-legacy', 'restart');
+    await mb2.whenIdle('s-legacy');
     expect(delivered).toEqual(['old-1', 'old-2', 'new-3']);
+  });
+
+  // --- 返工1 新增用例（覆盖第 1~9 条）---
+
+  it('[返工1-1] delivery_unsent 绑定不一致导致 skipped 时停止本轮，不卡死事件循环并通知上层', async () => {
+    const dir = createTempDir();
+    const store = openStore(path.join(dir, 'engine.db'));
+    const rec = saveSessionRecord(store, 's-bind', '/work/demo');
+    const oldBinding = JSON.stringify([JSON.stringify(['local', 'claude', 'acc-1']), '/work/demo']);
+
+    let deferOnce = true;
+    const delivered: string[] = [];
+    const deferredEvents: Array<{ sid: string; id: string; error?: string }> = [];
+    const mb = new SessionMailbox({
+      store,
+      onDeliveryDeferred: (sid, id, error) => deferredEvents.push({ sid, id, error }),
+      delivery: {
+        deliver: async (_sid, item) => {
+          if (deferOnce) {
+            deferOnce = false;
+            return { status: 'deferred' };
+          }
+          delivered.push(item.messageId);
+          return { status: 'confirmed' };
+        },
+      },
+    });
+
+    await mb.accept({ sessionId: 's-bind', messageId: 'm-bind', text: '换号前消息', mode: 'later' });
+    await mb.whenIdle('s-bind');
+
+    // 用真实 retainUnsent 写入旧绑定摘要，再把会话切到新账号
+    const pendingItem = store.pending('s-bind', true)[0]!;
+    store.receipts.retainUnsent('s-bind', [pendingItem], oldBinding);
+    store.save({
+      ...rec,
+      account: { machine: 'local', type: 'claude', accountId: 'acc-2' },
+      revision: rec.revision + 1,
+    });
+
+    // 防止未修复代码在微任务死循环里卡死整个测试进程
+    deferredEvents.length = 0;
+    const origReserve = store.receipts.reserve.bind(store.receipts);
+    let reserveCalls = 0;
+    vi.spyOn(store.receipts, 'reserve').mockImplementation((...args) => {
+      reserveCalls++;
+      if (reserveCalls > 5) {
+        throw new Error('pumpLoop 死循环：对未变更队首重复调用 reserve 超过 5 次');
+      }
+      return origReserve(...args);
+    });
+
+    await mb.pump('s-bind');
+
+    expect(reserveCalls).toBe(1);
+    expect(delivered).toEqual([]);
+    expect(mb.sessionError('s-bind')).toBeTruthy();
+    expect(deferredEvents).toHaveLength(1);
+    expect(deferredEvents[0]!.id).toBe('m-bind');
+
+    // 断言事件循环未被微任务卡死，setTimeout 能正常执行
+    let timerRan = false;
+    await new Promise<void>((resolve) => {
+      setTimeout(() => {
+        timerRan = true;
+        resolve();
+      }, 10);
+    });
+    expect(timerRan).toBe(true);
+  });
+
+  it('[返工1-2] reserve 抛出 DeliveryReservationError 时不崩溃、不产生未处理拒绝，消息留在队列并记录原因', async () => {
+    const dir = createTempDir();
+    const store = openStore(path.join(dir, 'engine.db'));
+    const unhandled: unknown[] = [];
+    const onUnhandled = (reason: unknown) => unhandled.push(reason);
+    process.on('unhandledRejection', onUnhandled);
+
+    try {
+      const deferredEvents: Array<{ sid: string; id: string; error?: string }> = [];
+      const mb = new SessionMailbox({
+        store,
+        logger: { warn: () => {} },
+        onDeliveryDeferred: (sid, id, error) => deferredEvents.push({ sid, id, error }),
+        delivery: {
+          deliver: async () => ({ status: 'confirmed' }),
+        },
+      });
+
+      vi.spyOn(store.receipts, 'reserve').mockImplementation(() => {
+        throw new DeliveryReservationError(new Error('SQLITE_FULL'));
+      });
+
+      // accept 依然成功落库，不抛出，后台 pump 也不产生未处理拒绝
+      const acc = await mb.accept({ sessionId: 's-rerr', messageId: 'm-rerr', text: '磁盘满', mode: 'later' });
+      expect(acc).toEqual({ messageId: 'm-rerr', duplicate: false });
+      await mb.whenIdle('s-rerr');
+
+      // sendNow 返回 Result 而非抛出
+      const nowRes = await mb.sendNow('s-rerr', 'm-rerr');
+      expect(nowRes.ok).toBe(false);
+      if (!nowRes.ok) {
+        expect(nowRes.error).toContain('投递预留');
+      }
+
+      // 消息仍在队列里且有原因
+      expect(store.pending('s-rerr', true).map((i) => i.messageId)).toEqual(['m-rerr']);
+      expect(mb.sessionError('s-rerr')).toContain('投递预留');
+      expect(deferredEvents.length).toBeGreaterThanOrEqual(1);
+
+      await new Promise((r) => setTimeout(r, 10));
+      expect(unhandled).toEqual([]);
+    } finally {
+      process.off('unhandledRejection', onUnhandled);
+    }
+  });
+
+  it('[返工1-3] release 与 resolve 落库后立即返回，不等待耗时的 deliver 完成', async () => {
+    const dir = createTempDir();
+    const store = openStore(path.join(dir, 'engine.db'));
+    saveSessionRecord(store, 's-nonblock');
+
+    const gate1 = deferred<DeliveryOutcome>();
+    let deliver1Started = false;
+    let deliver1Done = false;
+    const mb = new SessionMailbox({
+      store,
+      delivery: {
+        deliver: async () => {
+          deliver1Started = true;
+          const out = await gate1.promise;
+          deliver1Done = true;
+          return out;
+        },
+      },
+    });
+
+    // 1. release 不等待 deliver（若阻塞等待 deliver，500ms 内即判失败）
+    await mb.hold('s-nonblock', 'env');
+    await mb.accept({ sessionId: 's-nonblock', messageId: 'm-rel', text: '慢投递', mode: 'later' });
+    await Promise.race([
+      mb.release('s-nonblock', 'env'),
+      new Promise<never>((_, rej) => setTimeout(() => rej(new Error('release 阻塞等待了 deliver')), 500)),
+    ]);
+    // release 返回时 deliver 尚未完成
+    expect(deliver1Done).toBe(false);
+    await vi.waitFor(() => expect(deliver1Started).toBe(true));
+    gate1.resolve({ status: 'confirmed' });
+    await mb.whenIdle('s-nonblock');
+    expect(deliver1Done).toBe(true);
+
+    // 2. resolve('resend') 也不等待 deliver
+    const gate2 = deferred<DeliveryOutcome>();
+    let calls = 0;
+    let resendDone = false;
+    const mb2 = new SessionMailbox({
+      store,
+      delivery: {
+        deliver: async () => {
+          calls++;
+          if (calls === 1) return { status: 'unknown', error: '断线' };
+          const out = await gate2.promise;
+          resendDone = true;
+          return out;
+        },
+      },
+    });
+
+    await mb2.accept({ sessionId: 's-nonblock', messageId: 'm-res', text: '重发慢', mode: 'later' });
+    await mb2.whenIdle('s-nonblock');
+    expect(await mb2.resolve('s-nonblock', 'm-res', 'resend')).toEqual({ ok: true });
+    expect(resendDone).toBe(false);
+    gate2.resolve({ status: 'confirmed' });
+    await mb2.whenIdle('s-nonblock');
+    expect(resendDone).toBe(true);
+  });
+
+  it('[返工1-4] 多会话就绪隔离：单个会话投递卡住或抛错不影响其他会话，也不产生未处理拒绝', async () => {
+    const dir = createTempDir();
+    const store = openStore(path.join(dir, 'engine.db'));
+    const unhandled: unknown[] = [];
+    const onUnhandled = (reason: unknown) => unhandled.push(reason);
+    process.on('unhandledRejection', onUnhandled);
+
+    try {
+      let ready = false;
+      let throwForErr = false;
+      let readyListener: ((sid?: string) => void) | undefined;
+      const slowGate = deferred<DeliveryOutcome>();
+      const delivered: string[] = [];
+      const warnings: string[] = [];
+
+      const mb = new SessionMailbox({
+        store,
+        logger: { warn: (msg) => warnings.push(msg) },
+        env: {
+          needsWait: (sid) => {
+            if (sid === 's-err' && throwForErr) throw new Error('env 状态查询炸了');
+            return !ready;
+          },
+          onReady: (cb) => {
+            readyListener = cb;
+            return () => {
+              readyListener = undefined;
+            };
+          },
+        },
+        delivery: {
+          deliver: async (sid, item) => {
+            if (sid === 's-slow') {
+              return slowGate.promise;
+            }
+            delivered.push(`${sid}:${item.messageId}`);
+            return { status: 'confirmed' };
+          },
+        },
+      });
+
+      await mb.accept({ sessionId: 's-slow', messageId: 'm-slow', text: '慢会话', mode: 'later' });
+      await mb.accept({ sessionId: 's-err', messageId: 'm-err', text: '报错会话', mode: 'later' });
+      await mb.accept({ sessionId: 's-fast', messageId: 'm-fast', text: '快会话', mode: 'later' });
+
+      ready = true;
+      throwForErr = true;
+      readyListener?.();
+
+      // 即使 s-slow 一直卡在 deliver 且 s-err 抛错，s-fast 仍立即被释放并投递
+      await vi.waitFor(() => {
+        expect(delivered).toEqual(['s-fast:m-fast']);
+      });
+      expect(warnings.length).toBeGreaterThanOrEqual(1);
+
+      // syncEnv 同样隔离单会话异常
+      await expect(mb.syncEnv()).resolves.toBeUndefined();
+
+      slowGate.resolve({ status: 'confirmed' });
+      await mb.whenIdle('s-slow');
+      await new Promise((r) => setTimeout(r, 10));
+      expect(unhandled).toEqual([]);
+      mb.dispose();
+    } finally {
+      process.off('unhandledRejection', onUnhandled);
+    }
+  });
+
+  it('[返工1-5] 防漏唤醒：sendNow 确认后唤醒期间受理的新消息、deferred 不自动重试、撤回阻塞队首唤醒后续、收尾时 accept 不漏投', async () => {
+    const dir = createTempDir();
+    const store = openStore(path.join(dir, 'engine.db'));
+
+    // A. sendNow 投递期间受理 m2 -> sendNow 确认后自动投递 m2
+    const sendNowGate = deferred<DeliveryOutcome>();
+    const deliveredA: string[] = [];
+    let deferNormal = true;
+    const mbA = new SessionMailbox({
+      store,
+      delivery: {
+        deliver: async (_sid, item, _claim, opts) => {
+          if (opts?.urgent) {
+            const out = await sendNowGate.promise;
+            if (out.status === 'confirmed') deliveredA.push(`urgent:${item.messageId}`);
+            return out;
+          }
+          if (deferNormal) return { status: 'deferred' };
+          deliveredA.push(`normal:${item.messageId}`);
+          return { status: 'confirmed' };
+        },
+      },
+    });
+
+    await mbA.accept({ sessionId: 's-wake-a', messageId: 'm1', text: '第一条', mode: 'later' });
+    await mbA.whenIdle('s-wake-a');
+
+    // 开始 sendNow，期间会话忙结束（后续普通投递可成功），并在 sendNow 尚未返回时受理 m2
+    const sendNowPromise = mbA.sendNow('s-wake-a', 'm1');
+    await vi.waitFor(() => expect(mbA.hasBlockedDelivery('s-wake-a')).toBe(true));
+    deferNormal = false;
+    await mbA.accept({ sessionId: 's-wake-a', messageId: 'm2', text: '期间新消息', mode: 'later' });
+
+    sendNowGate.resolve({ status: 'confirmed' });
+    expect(await sendNowPromise).toEqual({ ok: true });
+    await vi.waitFor(() => {
+      expect(deliveredA).toEqual(['urgent:m1', 'normal:m2']);
+    });
+
+    // B. sendNow 返回 deferred 时不自动重试
+    let deliverBCount = 0;
+    const mbB = new SessionMailbox({
+      store,
+      delivery: {
+        deliver: async () => {
+          deliverBCount++;
+          return { status: 'deferred' };
+        },
+      },
+    });
+    await mbB.accept({ sessionId: 's-wake-b', messageId: 'b1', text: '忙', mode: 'later' });
+    await mbB.whenIdle('s-wake-b');
+    const before = deliverBCount;
+    const resB = await mbB.sendNow('s-wake-b', 'b1');
+    expect(resB.ok).toBe(false);
+    await mbB.whenIdle('s-wake-b');
+    await new Promise((r) => setTimeout(r, 15));
+    expect(deliverBCount).toBe(before + 1);
+
+    // C. 撤回因绑定不一致卡住的队首后，后续消息被唤醒投递
+    const recC = saveSessionRecord(store, 's-wake-c', '/work/c');
+    const oldBindC = JSON.stringify([JSON.stringify(['local', 'claude', 'acc-1']), '/work/c']);
+    let deferFirstC = true;
+    const deliveredC: string[] = [];
+    const mbC = new SessionMailbox({
+      store,
+      delivery: {
+        deliver: async (_sid, item) => {
+          if (deferFirstC) {
+            deferFirstC = false;
+            return { status: 'deferred' };
+          }
+          deliveredC.push(item.messageId);
+          return { status: 'confirmed' };
+        },
+      },
+    });
+    await mbC.accept({ sessionId: 's-wake-c', messageId: 'c1', text: '旧绑定队首', mode: 'later' });
+    await mbC.whenIdle('s-wake-c');
+    store.receipts.retainUnsent('s-wake-c', [store.pending('s-wake-c', true)[0]!], oldBindC);
+    store.save({ ...recC, account: { machine: 'local', type: 'claude', accountId: 'acc-2' }, revision: 2 });
+    const origReserveC = store.receipts.reserve.bind(store.receipts);
+    let reserveCallsC = 0;
+    const reserveSpyC = vi.spyOn(store.receipts, 'reserve').mockImplementation((...args) => {
+      if (args[0] === 's-wake-c') {
+        reserveCallsC++;
+        if (reserveCallsC > 5) throw new Error('pumpLoop 死循环：s-wake-c 重复调用 reserve 超过 5 次');
+      }
+      return origReserveC(...args);
+    });
+    await mbC.accept({ sessionId: 's-wake-c', messageId: 'c2', text: '后续正常消息', mode: 'later' });
+    await mbC.whenIdle('s-wake-c');
+    reserveSpyC.mockRestore();
+    expect(deliveredC).toEqual([]);
+
+    // 撤回卡住的 c1 -> c2 自动唤醒并投递
+    expect(await mbC.cancel('s-wake-c', 'c1')).toEqual({ ok: true, text: '旧绑定队首' });
+    await vi.waitFor(() => {
+      expect(deliveredC).toEqual(['c2']);
+    });
+
+    // D. pump 收尾回调 onQueueChange 中受理新消息不漏投
+    const deliveredD: string[] = [];
+    let acceptedTail = false;
+    const mbD = new SessionMailbox({
+      store,
+      onQueueChange: (sid) => {
+        if (sid === 's-wake-d' && deliveredD.length === 1 && !acceptedTail) {
+          acceptedTail = true;
+          void mbD.accept({ sessionId: 's-wake-d', messageId: 'd2', text: '收尾瞬间受理', mode: 'later' });
+        }
+      },
+      delivery: {
+        deliver: async (_sid, item) => {
+          deliveredD.push(item.messageId);
+          return { status: 'confirmed' };
+        },
+      },
+    });
+    await mbD.accept({ sessionId: 's-wake-d', messageId: 'd1', text: '首条', mode: 'later' });
+    await vi.waitFor(() => {
+      expect(deliveredD).toEqual(['d1', 'd2']);
+    });
+  });
+
+  it('[返工1-6] 旧文件导入单个失败不挡启动：改名被占用或写库失败记日志、列进报告并继续后续文件；写库后进程中断重启不丢不重', async () => {
+    const dir = createTempDir();
+    const dbFile = path.join(dir, 'engine.db');
+    const queuesDir = path.join(dir, 'queues');
+    fs.mkdirSync(queuesDir, { recursive: true });
+
+    fs.writeFileSync(
+      path.join(queuesDir, 's-0-dbfail.json'),
+      JSON.stringify([{ id: 'db1', text: '写库失败', mode: 'later', createdAt: 5, state: 'pending' }]),
+      'utf8',
+    );
+    fs.writeFileSync(
+      path.join(queuesDir, 's-1-locked.json'),
+      JSON.stringify([{ id: 'l1', text: '文件1被占用', mode: 'later', createdAt: 10, state: 'pending' }]),
+      'utf8',
+    );
+    fs.writeFileSync(
+      path.join(queuesDir, 's-2-ok.json'),
+      JSON.stringify([{ id: 'o1', text: '文件2正常', mode: 'later', createdAt: 20, state: 'pending' }]),
+      'utf8',
+    );
+
+    const warnings: string[] = [];
+    const store1 = openStore(dbFile);
+    const origEnqueue = store1.enqueue.bind(store1);
+    vi.spyOn(store1, 'enqueue').mockImplementation((sid, item) => {
+      if (sid === 's-0-dbfail') throw new Error('SQLITE_IOERR');
+      return origEnqueue(sid, item);
+    });
+    const mb1 = new SessionMailbox({
+      store: store1,
+      logger: { warn: (msg) => warnings.push(msg) },
+      delivery: { deliver: async () => ({ status: 'confirmed' }) },
+    });
+
+    // 模拟写库失败与 Windows 上文件改名报 EPERM（被占用），均不得抛出或阻断后续文件
+    const report1 = mb1.importLegacyQueues(queuesDir, {
+      renameFile: (from, to) => {
+        if (from.endsWith('s-1-locked.json')) {
+          const err = new Error('EPERM: resource busy or locked') as NodeJS.ErrnoException;
+          err.code = 'EPERM';
+          throw err;
+        }
+        fs.renameSync(from, to);
+      },
+    });
+
+    expect(report1).toEqual({
+      importedFiles: 1,
+      importedMessages: 2,
+      skippedDuplicates: 0,
+      corruptFiles: [],
+      failedFiles: ['s-0-dbfail.json', 's-1-locked.json'],
+    });
+    expect(warnings.length).toBeGreaterThanOrEqual(2);
+    expect(fs.existsSync(path.join(queuesDir, 's-0-dbfail.json'))).toBe(true);
+    expect(fs.existsSync(path.join(queuesDir, 's-1-locked.json'))).toBe(true);
+    expect(fs.existsSync(path.join(queuesDir, 's-2-ok.json.imported'))).toBe(true);
+
+    // 模拟进程中断后重启（关闭旧 Store，打开新 Store + 新 Mailbox 实例），靠去重补改名且不丢不重
+    store1.close();
+    const store2 = openStore(dbFile);
+    const mb2 = new SessionMailbox({
+      store: store2,
+      delivery: { deliver: async () => ({ status: 'confirmed' }) },
+    });
+
+    const report2 = mb2.importLegacyQueues(queuesDir);
+    expect(report2).toEqual({
+      importedFiles: 2,
+      importedMessages: 1,
+      skippedDuplicates: 1,
+      corruptFiles: [],
+      failedFiles: [],
+    });
+    expect(fs.existsSync(path.join(queuesDir, 's-0-dbfail.json'))).toBe(false);
+    expect(fs.existsSync(path.join(queuesDir, 's-0-dbfail.json.imported'))).toBe(true);
+    expect(fs.existsSync(path.join(queuesDir, 's-1-locked.json'))).toBe(false);
+    expect(fs.existsSync(path.join(queuesDir, 's-1-locked.json.imported'))).toBe(true);
+    expect(store2.pending('s-0-dbfail', true).map((i) => i.messageId)).toEqual(['db1']);
+    expect(store2.pending('s-1-locked', true).map((i) => i.messageId)).toEqual(['l1']);
+    expect(store2.pending('s-2-ok', true).map((i) => i.messageId)).toEqual(['o1']);
+  });
+
+  it('[返工1-7] 旧文件导入改名不覆盖已有的 .imported 备份文件，两份都完整保留', () => {
+    const dir = createTempDir();
+    const queuesDir = path.join(dir, 'queues');
+    fs.mkdirSync(queuesDir, { recursive: true });
+
+    const prevContent = JSON.stringify([{ id: 'prev-1', text: '旧备份', mode: 'later', createdAt: 1 }]);
+    const currContent = JSON.stringify([{ id: 'curr-1', text: '新导入', mode: 'later', createdAt: 2 }]);
+    fs.writeFileSync(path.join(queuesDir, 's-bak.json.imported'), prevContent, 'utf8');
+    fs.writeFileSync(path.join(queuesDir, 's-bak.json'), currContent, 'utf8');
+
+    const store = openStore(path.join(dir, 'engine.db'));
+    const mb = new SessionMailbox({
+      store,
+      delivery: { deliver: async () => ({ status: 'confirmed' }) },
+    });
+
+    const report = mb.importLegacyQueues(queuesDir);
+    expect(report.importedFiles).toBe(1);
+    expect(report.importedMessages).toBe(1);
+    expect(fs.existsSync(path.join(queuesDir, 's-bak.json'))).toBe(false);
+    // 原 .imported 未被覆盖
+    expect(fs.readFileSync(path.join(queuesDir, 's-bak.json.imported'), 'utf8')).toBe(prevContent);
+    // 新导入文件改名为不冲突的新名字
+    expect(fs.readFileSync(path.join(queuesDir, 's-bak.json.imported.1'), 'utf8')).toBe(currContent);
+  });
+
+  it('[返工1-8] 旧文件导入默认值与旧 QueueStore 一致：不合法或缺失 mode 按 next，缺失 createdAt 用当前时间', () => {
+    const dir = createTempDir();
+    const queuesDir = path.join(dir, 'queues');
+    fs.mkdirSync(queuesDir, { recursive: true });
+
+    fs.writeFileSync(
+      path.join(queuesDir, 's-def.json'),
+      JSON.stringify([
+        { id: 'd-bad', text: '非法模式', mode: 'invalid-mode' },
+        { id: 'd-miss', text: '缺省模式' },
+        { id: 'd-later', text: '显式延后', mode: 'later', createdAt: 1234 },
+      ]),
+      'utf8',
+    );
+
+    const store = openStore(path.join(dir, 'engine.db'));
+    const mb = new SessionMailbox({
+      store,
+      now: () => 5555,
+      delivery: { deliver: async () => ({ status: 'confirmed' }) },
+    });
+
+    mb.importLegacyQueues(queuesDir);
+    const items = store.pending('s-def', true);
+    expect(items.map((i) => ({ id: i.messageId, mode: i.mode, at: i.at }))).toEqual([
+      { id: 'd-bad', mode: 'steer', at: 5555 },
+      { id: 'd-miss', mode: 'steer', at: 5555 },
+      { id: 'd-later', mode: 'queue', at: 1234 },
+    ]);
+  });
+
+  it('[返工1-9] dispose 后不再预留或投递新消息，已在途的正常结清回执，后续 accept 仍可落库但不投递', async () => {
+    const dir = createTempDir();
+    const store = openStore(path.join(dir, 'engine.db'));
+
+    const m1Gate = deferred<DeliveryOutcome>();
+    const delivered: string[] = [];
+    const mb = new SessionMailbox({
+      store,
+      delivery: {
+        deliver: async (_sid, item) => {
+          delivered.push(item.messageId);
+          if (item.messageId === 'm1') return m1Gate.promise;
+          return { status: 'confirmed' };
+        },
+      },
+    });
+
+    await mb.accept({ sessionId: 's-disp', messageId: 'm1', text: '在途', mode: 'later' });
+    await mb.accept({ sessionId: 's-disp', messageId: 'm2', text: '排队中', mode: 'later' });
+    await vi.waitFor(() => expect(delivered).toEqual(['m1']));
+
+    // 关闭信箱
+    mb.dispose();
+
+    // 在途的 m1 仍应正常结清回执为 confirmed，而 m2 不得再预留或投递
+    m1Gate.resolve({ status: 'confirmed' });
+    await mb.whenIdle('s-disp');
+
+    expect(store.receipts.stateOf('s-disp', 'm1')?.state).toBe('confirmed');
+    expect(store.receipts.stateOf('s-disp', 'm2')).toBeUndefined();
+    expect(delivered).toEqual(['m1']);
+    expect(store.pending('s-disp', true).map((i) => i.messageId)).toEqual(['m2']);
+
+    // dispose 后 accept 仍可落库但不触发投递
+    const acc3 = await mb.accept({ sessionId: 's-disp', messageId: 'm3', text: '关闭后受理', mode: 'later' });
+    expect(acc3).toEqual({ messageId: 'm3', duplicate: false });
+    expect(store.seen('s-disp', 'm3')).toBe(true);
+    await new Promise((r) => setTimeout(r, 15));
+    expect(delivered).toEqual(['m1']);
+
+    // dispose 后 sendNow 也不得预留或投递
+    const resNow = await mb.sendNow('s-disp', 'm2');
+    expect(resNow.ok).toBe(false);
+    if (!resNow.ok) expect(resNow.code).toBe(409);
+    expect(store.receipts.stateOf('s-disp', 'm2')).toBeUndefined();
+    expect(delivered).toEqual(['m1']);
   });
 });
