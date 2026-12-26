@@ -119,7 +119,8 @@ export function createVmLifecycle(deps: VmLifecycleDeps): VmLifecycle {
     console.error('[vm-lifecycle] 空闲关闭虚拟机失败:', err);
   });
 
-  let currentStatus: VmStatus = deps.initialStatus ? { ...deps.initialStatus } : { kind: 'wsl2', state: 'stopped' };
+  const knownStatus = vm.knownStatus?.() ?? null;
+  let currentStatus: VmStatus = { ...(deps.initialStatus ?? knownStatus ?? { kind: 'wsl2', state: 'stopped' }) };
   let currentPolicy: VmPolicy = normalizeVmPolicy(deps.initialPolicy ?? DEFAULT_VM_POLICY);
   let statusEpoch = 0;
 
@@ -283,7 +284,7 @@ export function createVmLifecycle(deps: VmLifecycleDeps): VmLifecycle {
   let policyQueue: Promise<void> = policyLoad;
 
   // 启动时仅当数据目录下存在本引擎虚拟机的磁盘/标记痕迹时才探测认领；从未装过虚拟机的用户启动阶段 0 次调用 wsl/PowerShell。
-  const vmProbe: Promise<void> = (vm.installedLocally && !vm.installedLocally())
+  const vmProbe: Promise<void> = knownStatus
     ? Promise.resolve().finally(() => { vmProbeDone = true; })
     : (async () => {
         const startEpoch = statusEpoch;

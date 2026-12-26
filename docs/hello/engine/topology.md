@@ -17,7 +17,7 @@ paths:
 ## 页面
 
 - 入口在右侧栏最下方的「虚拟机与网络」（`web/src/ui/network/NetworkSection.tsx`），能直接开关虚拟机，点「打开」进独立窗口（`NetworkPanel.tsx`）。首次读取返回 404 时整个模块不显示，其他错误照常显示，不能当成不支持。
-- 虚拟机按需启动，打开服务不会自动拉起（旧 `rememberVm` 与 `autoStart` 已移除）；启停与空闲关闭策略（`resident` / `idleMinutes`）由 `VmLifecycle` 统一管理并持久化在 `engine-vm.json`（前端不存），没装过不会自动安装。未装过虚拟机时（`vm.installedLocally()` 为假），服务启动和 `TopologyService.changed()` 推送均不跑任何外部命令（推送复用上次主动 `view()` 探测状态，未探测过则按 `missing` 处理）；用户打开网络页主动 `view()` 仍可探测并缓存。
+- 虚拟机按需启动，打开服务不会自动拉起（旧 `rememberVm` 与 `autoStart` 已移除）；启停与空闲关闭策略（`resident` / `idleMinutes`）由 `VmLifecycle` 统一管理并持久化在 `engine-vm.json`（前端不存），没装过不会自动安装。未装过虚拟机时（`vm.knownStatus()` 直接给出状态），服务启动和 `TopologyService.changed()` 推送均不跑任何外部命令（推送复用上次主动 `view()` 探测状态，未探测过则用 `knownStatus()` 的状态）；用户打开网络页主动 `view()` 仍可探测并缓存。
 - 窗口默认是拓扑图（`NetworkTopology.tsx`），点齿轮进配置页（`ConfigPage.tsx`），配置页按 Esc 先回拓扑图。两页共用一个 `TopologyModel` 和同一套弹窗，都能管理分组。
 - 选择类（选节点、换分组）用 `NodePicker` / `AnchorPanel`，锚在触发元素旁，窄于 600px 变底部抽屉；填表和确认类用居中的原生 `<dialog>`。不用系统下拉框。`NodePicker` 放在原生 `<dialog>` 里时要传 `container`，否则弹层会被盖住。
 - 账号只能在代理的分组之间拖。本机和代理之间不能拖，因为虚拟机里的账号要单独登录；点账号打开的面板仍可跨过去。锁定的账号拖不动，会提示原因。
