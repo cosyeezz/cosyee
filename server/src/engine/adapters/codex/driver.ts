@@ -360,11 +360,6 @@ export class CodexSession extends Session {
     const textOnly = this.sessionSpec.persistence === 'ephemeral' || Boolean(this.sessionSpec.launch.textOnly);
     const requested = this.spec.effort;
     const effort = requested && (!entry || entry.efforts.includes(requested)) ? requested : entry?.defaultEffort ?? entry?.efforts[0];
-    if (!textOnly && normal.length && this.sessionSpec.policy.hostReminders) {
-      const reminders = await this.reminders();
-      if (reminders.length) hidden.unshift({ messageId: 'cosyee-hidden:' + t.turnId, source: 'system',
-        content: reminders.map(text => ({ type: 'text', text })) });
-    }
     this.checkIdle();
     this.reset(t);
     const modelChanged = model !== this.model;
