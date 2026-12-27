@@ -1707,6 +1707,22 @@ describe('登录归属与输入契约', () => {
     await clickButton('代理节点');
     expect(bodyText()).toContain('虚拟机与网络不可用');
   });
+  it('网络配置先读失败、账号还没读完时收到恢复推送，不被旧的失败结果盖掉', async () => {
+    const base = createMockManageClient('default');
+    const view = await base.getEnvironment();
+    let push!: Parameters<ManageClient['subscribeState']>[0];
+    let release!: () => void;
+    const gate = new Promise<void>(r => { release = r; });
+    await mountWithClient({ ...base, subscribeState: l => { push = l; return () => {}; },
+      getEnvironment: async () => { throw new Error('虚拟机与网络不可用'); },
+      listAccounts: async () => { await gate; return base.listAccounts(); } });
+    await act(async () => { push(view as never); });
+    await act(async () => { release(); await gate; });
+    await clickButton('代理节点');
+    expect(document.querySelector('[data-row="default"]')).toBeNull();
+    expect(bodyText()).not.toContain('虚拟机与网络不可用');
+    expect(bodyText()).toContain(view.nodes[0]!.name);
+  });
   it.each([['critical', 'danger'], ['warning', 'warn']] as const)('42%% %s 折叠数字与条颜色一致', async (reported, tone) => {
     const base = createMockManageClient('default');
     await mountWithClient({ ...base, getAccountDisplayMeta: () => ({ quotaWindows: [{ key: '5h', label: '5h', usedPercent: 42, reported, rejected: reported === 'critical', resetsAt: null }] }) });

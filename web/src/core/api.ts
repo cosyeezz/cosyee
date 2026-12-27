@@ -49,6 +49,7 @@ import type { CheckinAccount, CheckinOverview } from './checkin/types';
 import type { MailAccount, MailAccountInput, MailAliasInput, MailAliasPatch, MailArchivedListResponse, MailRoutingAlias, MailRoutingOverview, MailBatchRequest, MailBatchResult, MailCategoryFilter, MailDigestDetail, MailDigestKind, MailDigestSummary, MailFillField, MailListResponse, MailMessage, MailNotice, MailOAuthJob, MailOAuthStart, MailPreset, MailRevealField, MailSettings, MailSettingsPatch, MailSyncResponse, MailTestResult } from '@cosyee/shared';
 import type { AddressCountry, AddressGenerateInput, AddressPlaceList, AddressRecord, KeepLoginGroup, KeepLoginInput, KeepLoginItem } from '@cosyee/shared';
 import type { ScheduleJobSnapshot, ScheduleRunRecord, ScheduleTask, ScheduleTaskRun, ScheduleTaskSpec } from '@cosyee/shared';
+import { isLoginPage, uiClientHeader } from './uiClient';
 import { clearVaultUnlock, vaultUnlockToken } from './vault/unlockToken';
 import { HISTORY_PAGE_TURNS } from './historyCache';
 
@@ -148,6 +149,7 @@ async function req<T>(
   const headers: Record<string, string> = { 'content-type': 'application/json' };
   if (url.startsWith('/api/browser/') && body && typeof body === 'object' && 'profile' in body && typeof body.profile === 'string') {
     headers['x-cosyee-browser-profile'] = body.profile;
+    if (url === '/api/browser/open' && 'url' in body && typeof body.url === 'string' && isLoginPage(body.url)) Object.assign(headers, uiClientHeader());
   }
   const management = /^\/api\/(?:capabilities|decision-engine)(?:\/|$)/.test(url);
   if (management && (isRemoteHost() || authBlocked)) throw new ApiError('仅限本机已登录的界面',403,{});

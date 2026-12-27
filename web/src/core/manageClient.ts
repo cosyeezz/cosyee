@@ -4,6 +4,7 @@ import {
 } from '@cosyee/shared';
 import { accountStore, mergeAccountReceipt, refreshAccount } from './accounts';
 import { api, socket } from './api';
+import { uiClientHeader } from './uiClient';
 import { accountDisplayName, LoginInProgressError, type ManageClient } from '../ui/manage/client';
 import { requiresReview, TopologyModel } from '../ui/evolve/topology/topology';
 
@@ -19,17 +20,6 @@ function displayChange(before: AccountRow, row: AccountRow) {
 }
 const account = (kind: AccountKind, id: string) => `accounts/${kind}/${encode(id)}`;
 const login = (id: string) => `logins/${encode(id)}`;
-
-function uiId() {
-  const key = 'cz-manage-ui-client';
-  try {
-    const saved = localStorage.getItem(key);
-    if (saved && /^[a-f0-9]{32}$/.test(saved)) return saved;
-    const id = Array.from(crypto.getRandomValues(new Uint8Array(16)), b => b.toString(16).padStart(2, '0')).join('');
-    localStorage.setItem(key, id);
-    return id;
-  } catch { throw new Error('请允许本地存储后再登录'); }
-}
 
 export class ManageError extends Error {
   constructor(readonly status: number, readonly code?: string, readonly data: { running?: number } = {}) {
@@ -48,7 +38,7 @@ export function createManageClient(): ManageClient {
   async function request<T>(path: string, body?: unknown, signal?: AbortSignal): Promise<T> {
     const headers: Record<string, string> = { 'content-type': 'application/json' };
     if (path === 'logins' || path.startsWith('logins/') || /^accounts\/[^/]+\/[^/]+\/route$/.test(path)) {
-      headers['x-cosyee-ui-client'] = uiId();
+      Object.assign(headers, uiClientHeader());
     }
     const scope = lifecycle.signal;
     const generation = accountStore.getGeneration();

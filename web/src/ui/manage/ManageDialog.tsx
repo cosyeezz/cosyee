@@ -133,6 +133,7 @@ export function ManageDialog({
   const hasLoadedRef = useRef(false);
   const snapshotSeqRef = useRef(0);
   const appliedSnapshotSeqRef = useRef(0);
+  const pushedEnvRef = useRef(0);
   const busyKeysRef = useRef<Set<string>>(new Set());
 
   const loginFlow = useLoginFlow(client);
@@ -151,6 +152,7 @@ export function ManageDialog({
 
   const loadSnapshot = useCallback(async (opts?: { retryInitial?: boolean }) => {
     const seq = ++snapshotSeqRef.current;
+    const pushedEnv = pushedEnvRef.current;
     if (!hasLoadedRef.current && opts?.retryInitial && mountedRef.current) {
       setSnapshotState('loading');
       setSnapshotError(null);
@@ -184,7 +186,8 @@ export function ManageDialog({
           })),
         })),
       })));
-      setEnv(nextEnv);
+      // 读取期间已收到更新的网络配置时以推送为准
+      if (pushedEnv === pushedEnvRef.current) setEnv(nextEnv);
       setSnapshotState('ready');
       setSnapshotError(null);
       // 只在首次读到列表时定位，之后的刷新不得把用户切走的类型拉回来
@@ -211,7 +214,7 @@ export function ManageDialog({
   useEffect(() => {
     mountedRef.current = true;
     const unsub = client.subscribeState((view, displayOnly) => {
-      if (view) setEnv(view);
+      if (view) { pushedEnvRef.current++; setEnv(view); }
       else if (displayOnly) setAccounts(current => current.map(a => {
         const row = client.getAccountDisplayMeta?.(a.kind, a.id)?.row;
         return row && row.label !== a.label ? { ...a, label: row.label } : a;
