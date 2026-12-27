@@ -810,7 +810,7 @@ export function crashFixture(
       fs.writeFileSync(trace, rows.map(row => JSON.stringify(row) + '\n').join(''));
     },
     dump: () => ({ trace: read(), hosts: hosts.map(h => { try { return { errors: h.errors, stop: h.stop,
-      status: h.manager['runners'].get(SID)?.status, row: h.store.get(SID), pending: h.dual.queue.pending(SID),
+      status: h.manager['runners'].get(SID)?.status, row: h.store.get(SID), pending: h.dual.local.mailbox.queue(SID),
       inflight: [...h.store.inflight()], blocked: h.store.receipts.blocked(SID).map(r => r.item.messageId) }; } catch (e) { return String(e); } }) }),
     async dispose() {
       await Promise.allSettled(hosts.map(host => host.close()));

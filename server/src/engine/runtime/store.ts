@@ -334,14 +334,6 @@ export class Store {
   hasSendIntent(s: string, id: string, raw: string) {
     return !!this.sql(`SELECT 1 FROM operations WHERE s=? AND kind='send' AND id=? AND data=?`).get(s, id, raw);
   }
-  stage(s: string, id: string, data: unknown) {
-    return this.sql(`INSERT OR IGNORE INTO operations SELECT ?,'send',?,'waiting',?,?
-      WHERE NOT EXISTS(SELECT 1 FROM inputs WHERE s=? AND id=?)`)
-      .run(s, id, JSON.stringify(data), Date.now(), s, id).changes === 1;
-  }
-  hasStaged(s: string) {
-    return !!this.sql("SELECT 1 FROM operations WHERE s=? AND kind='send' LIMIT 1").get(s);
-  }
   opening(s: string): Opening | undefined {
     const row = this.sql('SELECT cwd,engine,machine,accountId,isNew,at FROM openings WHERE s=?').get(s);
     return row && { cwd: String(row.cwd), engine: row.engine as MainEngineId, machine: String(row.machine),
@@ -547,6 +539,10 @@ export class Store {
   }
   hasInflight(s: string, t: string) {
     return !!this.sql('SELECT 1 FROM inflight WHERE s=? AND t=?').get(s, t);
+  }
+  inflightTurnId(s: string): string | undefined {
+    const row = this.sql('SELECT t FROM inflight WHERE s=?').get(s);
+    return row && String(row.t);
   }
   hasAnyInflight(s: string): boolean {
     return !!this.sql('SELECT 1 FROM inflight WHERE s=?').get(s);

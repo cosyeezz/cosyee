@@ -567,7 +567,7 @@ describe('SessionMailbox', () => {
     })).rejects.toThrow('正在恢复');
     expect(sent).toEqual([]);
     fs.writeFileSync(path.join(dir, 'old.json'), JSON.stringify([{ id: 'old', text: '旧' }]));
-    store.stage('old', 'new', { ...opening, args: ['新', { model: 'm', effort: 'high' }, 'new'] });
+    store.intent('old', 'send', 'waiting', { ...opening, args: ['新', { model: 'm', effort: 'high' }, 'new'] }, 'new');
     await expect(box.startup(dir, () => { throw Error('恢复失败'); })).rejects.toThrow('恢复失败');
     expect(box.gateClosed).toBe(true);
     expect(box.queue('old').map(q => q.id)).toEqual(['old', 'new']);
@@ -630,7 +630,7 @@ describe('SessionMailbox', () => {
     let { store, box } = boot();
     const config = { model: 'sonnet', effort: 'high' };
     const send = (id: string) => ({ ...opening, args: ['首\n条', config, id, 'next', 'continue', 'peer', true] });
-    for (const id of ['a', 'b']) store.stage('s', id, send(id));
+    for (const id of ['a', 'b']) store.intent('s', 'send', 'waiting', send(id), id);
     const finish = store.finishIntent.bind(store);
     vi.spyOn(store, 'finishIntent').mockImplementationOnce(finish).mockImplementationOnce(() => { throw Error('断电'); });
     expect(box.migrateLegacySends()).toEqual({ migrated: 1, duplicates: 0, failed: 1 });
@@ -639,8 +639,8 @@ describe('SessionMailbox', () => {
     ({ store, box } = boot());
     expect(store.intents('send').map(i => i.id)).toEqual(['b']);
     store.intent('s', 'send', 'waiting', {}, 'a');
-    store.stage('s', 'bad', {});
-    store.stage('s', 'c', send('c'));
+    store.intent('s', 'send', 'waiting', {}, 'bad');
+    store.intent('s', 'send', 'waiting', send('c'), 'c');
     expect(box.migrateLegacySends()).toEqual({ migrated: 2, duplicates: 1, failed: 1 });
     expect(warn).toHaveBeenCalledTimes(2);
     expect(box.opening('s')).toMatchObject(opening);
@@ -654,7 +654,7 @@ describe('SessionMailbox', () => {
     saveSessionRecord(store, 's');
     const prepare = vi.fn(defaultPrepare(store));
     const box = new RealMailbox({ store, delivery: { prepare, async deliver() { throw Error(); } } });
-    store.stage('s', 'm', { ...opening, ...change, args: ['旧\n意图', { model: 'a', effort: 'high' }, 'm', 'later'] });
+    store.intent('s', 'send', 'waiting', { ...opening, ...change, args: ['旧\n意图', { model: 'a', effort: 'high' }, 'm', 'later'] }, 'm');
     expect(box.migrateLegacySends().migrated).toBe(1);
     expect(store.intents('send')).toEqual([]);
     await box.pump('s');

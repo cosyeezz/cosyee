@@ -7,7 +7,7 @@ beforeEach(() => { f = crashFixture(); });
 afterEach(async c => { if (c.task.result?.state === 'fail') console.log(JSON.stringify(f.dump(), null, 1)); await f.dispose(); });
 
 const M = (n: number) => `${n}0000000-0000-4000-8000-000000000000`;
-const idle = (h: Host) => until(() => !h.dual.queue.outstanding(SID) && !h.store.hasStaged(SID)
+const idle = (h: Host) => until(() => !h.dual.local.mailbox.hasOutstanding(SID)
   && h.manager['runners'].get(SID)?.status === 'idle', '会话没有回到空闲');
 const users = (h: Host) => h.store.page(SID, { turns: 'all' }).turns!.flatMap(t => (t as { messageIds: string[] }).messageIds);
 const rewind = (h: Host, n: number) => h.manager.rewindSession(SID, f.cwd, M(n), CONFIG);
@@ -67,11 +67,11 @@ it('运行中回退：先停下当前回合，排队的消息一起作废', asyn
   h.send('第2 HOLD', M(2));
   await until(() => f.received().length === 1);
   h.send('排队', M(3));
-  await until(() => h.dual.queue.pending(SID).length === 1);
+  await until(() => h.dual.local.mailbox.queue(SID).length === 1);
   expect(await rewind(h, 2)).toMatchObject({ rewound: true, prefillText: '第2 HOLD' });
   await idle(h);
   expect(users(h)).toEqual([M(1)]);
-  expect(h.dual.queue.pending(SID)).toEqual([]);
+  expect(h.dual.local.mailbox.queue(SID)).toEqual([]);
   expect(h.queues.read(SID)).toEqual([]);
   h.send('继续', M(4));
   await until(() => f.received().includes('继续'));

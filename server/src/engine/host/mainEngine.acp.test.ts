@@ -10,7 +10,7 @@ afterEach(async () => { await f?.dispose(); f = undefined; });
 const CONFIG = { model: 'one', effort: 'default' } as SessionConfig;
 const status = (h: Host) => h.manager['runners'].get(SID)?.status;
 const texts = () => f!.requests.map(r => r.messages.flatMap(m => m.content.map(c => c.type === 'text' ? c.text : '')).join(''));
-const idle = (h: Host) => until(() => h.errors.length || status(h) === 'idle' && !h.dual.queue.outstanding(SID) && !h.store.hasStaged(SID), '会话没有回到空闲');
+const idle = (h: Host) => until(() => h.errors.length || status(h) === 'idle' && !h.dual.local.mailbox.hasOutstanding(SID), '会话没有回到空闲');
 function post(h: Host, text: string, o: { isNew?: boolean; mode?: 'next' | 'later'; config?: SessionConfig } = {}) {
   const config = o.config ?? CONFIG;
   h.sessionStore.setConfig(SID, config);
@@ -62,7 +62,7 @@ describe.each(ACP_ENGINES)('%s 作主代理', engine => {
     post(h, '先做这个', { isNew: true });
     await until(() => f!.requests.length === 1);
     post(h, '再做那个', { mode: 'next' });
-    await until(() => h.dual.queue.outstanding(SID));
+    await until(() => h.dual.local.mailbox.hasOutstanding(SID));
     expect(f.requests).toHaveLength(1);
     f.release('busy');
     await until(() => h.errors.length || f!.requests.length === 2);

@@ -15,7 +15,7 @@ const LETTER = '交接说明：继续剩余工作';
 const wrap = (text: string) => text.startsWith(HANDOFF_INSTRUCTION);
 /** 命令行收到的消息，整理指令和交接说明用短名代替 */
 const log = () => f.received().map(text => wrap(text) ? '整理' : text.startsWith('即将压缩') ? '压缩前补记' : text.includes(LETTER) ? '新会话' : text);
-const idle = (h: Host, id = SID) => until(() => !h.dual.queue.outstanding(id) && !h.store.hasStaged(id)
+const idle = (h: Host, id = SID) => until(() => !h.dual.local.mailbox.hasOutstanding(id)
   && h.manager['runners'].get(id)?.status === 'idle', '会话没有回到空闲');
 const children = () => [...new Set(f.starts().map(t => t.start!).filter(id => id !== SID))];
 const info = (h: Host) => h.manager['activeHandoffs'].get(SID)?.info.state;

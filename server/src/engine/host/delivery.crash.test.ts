@@ -10,7 +10,7 @@ beforeEach(() => { f = crashFixture(); });
 afterEach(async c => { if (c.task.result?.state === 'fail') console.log(JSON.stringify(f.dump(), null, 1)); await f.dispose(); });
 
 const M = (n: number) => `${n}0000000-0000-4000-8000-000000000000`;
-const settled = (h: Host) => until(() => !h.dual.queue.outstanding(SID) && !h.store.hasStaged(SID)
+const settled = (h: Host) => until(() => !h.dual.local.mailbox.hasOutstanding(SID)
   && h.manager['runners'].get(SID)?.status === 'idle', '会话没有回到空闲');
 const append = (home: string, row: object) => {
   const file = f.historyOf(home);
@@ -75,7 +75,7 @@ it.each(['resend', 'discard'] as const)('历史压缩过，查不清：停下等
   expect(h.stop).toMatchObject({ state: 'stopped', undelivered: M(5) });
   h.send('后来一', M(6));
   h.send('后来二', M(7));
-  await until(() => !h.store.hasStaged(SID) && h.manager['runners'].get(SID)?.status === 'idle');
+  await until(() => !h.dual.local.mailbox.hasPending(SID) && h.manager['runners'].get(SID)?.status === 'idle');
   expect(h.stop?.undelivered).toBe(M(5));
   expect(f.received()).toEqual([]);
   await expect(choose(h, action, M(6))).rejects.toThrow('已处理');
@@ -145,7 +145,7 @@ it('暂存后断电的几条按原序补发，重启后新发的排在后面', a
   h.send('第1', M(1), true);
   await until(() => f.received().length === 1);
   await settled(h);
-  const copy = f.crashAt(h.store, 'stage', { nth: 3 });
+  const copy = f.crashAt(h.dual.local.mailbox, 'accept', { nth: 3 });
   h.send('一', M(5)); h.send('二', M(6)); h.send('三', M(7));
   const home = await copy;
   await h.close();

@@ -618,7 +618,7 @@ function createHarness(engine: NativeEngine, opts: { timings?: Partial<RunnerTim
   };
 
   const waitIdle = () => realUntil(
-    () => !dual.queue.outstanding(SID) && !dual.local.store.hasStaged(SID) && manager['runners'].get(SID)?.status === 'idle',
+    () => !dual.local.mailbox.hasOutstanding(SID) && manager['runners'].get(SID)?.status === 'idle',
     `${engine} 会话未回到空闲`,
   );
 

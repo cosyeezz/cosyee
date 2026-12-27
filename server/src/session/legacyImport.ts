@@ -20,7 +20,7 @@ type Logger = Pick<Console, 'warn'>;
 const nonempty = (v: unknown): v is string => typeof v === 'string' && !!v.trim();
 const object = (v: unknown): v is Record<string, unknown> => !!v && typeof v === 'object' && !Array.isArray(v);
 
-// 旧 StagedSend 存的是本机 MainEngine.send 的实参，数组里的 undefined 经 JSON 变成 null。
+// 旧发送意图存的是本机普通发送的实参，数组里的 undefined 经 JSON 变成 null。
 function parseSend(sessionId: string, messageId: string, data: unknown): IncomingMessage {
   const invalid = new Error('旧发送意图数据不完整');
   if (!object(data) || !Array.isArray(data.args) || !nonempty(sessionId) || !nonempty(messageId)

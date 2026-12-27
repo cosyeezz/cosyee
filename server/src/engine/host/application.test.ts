@@ -12,14 +12,14 @@ import { StateStore } from '../../workspaces.js';
 import { fault } from '../contract.js';
 import { SessionStore } from '../../session/store.js';
 import { Store } from '../runtime/store.js';
-import { ApplicationQueue } from './applicationQueue.js';
+import { testDual } from '../testing/testDual.js';
 import { DualApplication } from './application.js';
 import type { LocalDualOptions } from './localTypes.js';
 import { RuntimeGate } from '../runtime/index.js';
 
 const id = '22222222-2222-4222-8222-222222222222';
 const config = { model: 'sonnet', effort: 'medium' } as const;
-function fixture(withConfig = false) {
+function fixture(withConfig = false, openMailbox = false) {
   const dir = mkdtempSync(join(tmpdir(), 'cosyee-host-'));
   vi.stubEnv('COSYEE_HOME', dir);
   vi.stubEnv('CLAUDE_CONFIG_DIR', join(dir, 'claude'));
@@ -37,7 +37,7 @@ function fixture(withConfig = false) {
   const queueStore = new QueueStore(dir);
   const options = vi.fn(() => { throw new Error('unexpected runtime initialization'); });
   const database = join(dir, 'saved.sqlite');
-  const dual = new DualApplication(options, undefined, database);
+  const dual = openMailbox ? testDual({ database }) : new DualApplication(options, undefined, database);
   const manager = new Manager({
     dual, sessionStore, dots, stops, queues: queueStore, sessions: new Sessions(dots),
     engineAccount: (_, account = 'dev') => ({ id: account, dir }),
@@ -48,9 +48,8 @@ function fixture(withConfig = false) {
 afterEach(() => { vi.restoreAllMocks(); vi.unstubAllEnvs(); vi.useRealTimers(); });
 
 it.each(['claude', 'codex'] as const)('subscribing to %s shows a persisted queue without starting a sender', async engine => {
-  const { manager, dir, dual, engines, queueStore } = fixture();
-  const store = new Store(join(dir, 'engine.sqlite'));
-  vi.spyOn(dual, 'queue', 'get').mockReturnValue(new ApplicationQueue(store));
+  const { manager, dir, dual, engines, queueStore } = fixture(false, true);
+  const { store } = dual.local;
   const send = vi.fn();
   const deliver = manager['deliverRecoveredQueue'] = vi.fn(async () => {});
   try {
@@ -67,13 +66,12 @@ it.each(['claude', 'codex'] as const)('subscribing to %s shows a persisted queue
     expect(send).toHaveBeenCalledWith(expect.objectContaining({ t: 'error', message: expect.stringContaining('未确认') }));
     expect(store.receipts.hasPending(id)).toBe(true);
     expect(queueStore.read(id)).toHaveLength(1);
-  } finally { await manager.shutdown(); await dual.dispose(); store.close(); }
+  } finally { await manager.shutdown(); await dual.dispose(); }
 });
 
 it('hands restart messages to the runtime during an active compact, and refuses account switches', async () => {
-  const { manager, dir, dual, queueStore } = fixture();
-  const store = new Store(join(dir, 'engine.sqlite'));
-  vi.spyOn(dual, 'queue', 'get').mockReturnValue(new ApplicationQueue(store));
+  const { manager, dir, dual, queueStore } = fixture(false, true);
+  const { store } = dual.local;
   const flows = manager['compactFlows'];
   const forward = manager['sendToRunner'] = vi.fn();
   try {
@@ -88,14 +86,13 @@ it('hands restart messages to the runtime during an active compact, and refuses 
     expect(JSON.stringify(forward.mock.calls[0])).toContain('"second"');
     expect(manager.validateAccountSwitch(id, 'new')).toMatchObject({ ok: false, code: 409 });
     await expect(manager.switchSessionAccount(id, 'new')).resolves.toMatchObject({ ok: false, code: 409 });
-  } finally { flows.delete(id); await manager.shutdown(); await dual.dispose(); store.close(); }
+  } finally { flows.delete(id); await manager.shutdown(); await dual.dispose(); }
 });
 
 it('recovers only an idle restart queue on boot and cancels a forgotten session before its timer fires', async () => {
   vi.useFakeTimers();
-  const { manager, dir, dual, queueStore, sessionStore } = fixture(true);
-  const store = new Store(join(dir, 'engine.sqlite'));
-  vi.spyOn(dual, 'queue', 'get').mockReturnValue(new ApplicationQueue(store));
+  const { manager, dir, dual, queueStore, sessionStore } = fixture(true, true);
+  const { store } = dual.local;
   const resume = vi.spyOn(manager, 'resumeSession').mockResolvedValue(undefined);
   const ids = [id, ...['3', '4', '5', '6'].map(c => c + id.slice(1))];
   const msg = { id: 'held', text: 'text', createdAt: 42, mode: 'later', state: 'held', heldReason: 'restart' } as const;
@@ -119,13 +116,12 @@ it('recovers only an idle restart queue on boot and cancels a forgotten session 
     expect(resume.mock.calls).toEqual([[id, 'deliver-only', 'restart']]);
     expect(store.receipts.hasPending(reserved)).toBe(true);
     expect(queueStore.read(reserved)).toEqual([msg]);
-  } finally { await manager.shutdown(); await dual.dispose(); store.close(); }
+  } finally { await manager.shutdown(); await dual.dispose(); }
 });
 
 it.each(['withdraw', 'shutdown', 'replace'] as const)('revalidates legacy work delayed by old process exit: %s', async action => {
-  const { manager, dir, dual, queueStore } = fixture();
-  const store = new Store(join(dir, 'engine.sqlite'));
-  vi.spyOn(dual, 'queue', 'get').mockReturnValue(new ApplicationQueue(store));
+  const { manager, dir, dual, queueStore } = fixture(false, true);
+  const { store } = dual.local;
   const create = vi.fn(() => { throw new Error('stale message must not open an engine'); });
   manager['createEngine'] = create;
   let finish!: () => void;
@@ -160,15 +156,12 @@ it.each(['withdraw', 'shutdown', 'replace'] as const)('revalidates legacy work d
     finish();
     await manager.shutdown();
     await dual.dispose();
-    store.close();
   }
 });
 
 it('does not resume a runtime queue while handing off or move an outstanding receipt to a second account', async () => {
-  const { manager, dual, dir } = fixture();
-  const store = new Store(join(dir, 'engine.sqlite'));
-  const queue = new ApplicationQueue(store);
-  vi.spyOn(dual, 'queue', 'get').mockReturnValue(queue);
+  const { manager, dual, dir } = fixture(false, true);
+  const { store, mailbox } = dual.local;
   const runner = { alive: false, whenClosed: vi.fn(), setDraining: vi.fn(), clearHeldForRestart: vi.fn(),
     queueItems: () => [], promptItems: () => [] };
   try {
@@ -182,12 +175,11 @@ it('does not resume a runtime queue while handing off or move an outstanding rec
     expect(manager['dualHandoffConflict'](id)).toBeUndefined();
     expect(store.receipts.reserve(id, 'attempt', [item])).toBeTruthy();
     expect(manager['dualHandoffConflict'](id)).toMatch(/未确认/);
-    expect(queue.pending(id)).toHaveLength(1);
+    expect(mailbox.queue(id)).toHaveLength(1);
   } finally {
     manager['runners'].delete(id);
     await manager.shutdown();
     await dual.dispose();
-    store.close();
   }
 });
 
@@ -236,9 +228,8 @@ it('refreshes permissions immediately for mode changes from the owning V2 Claude
 });
 
 it('ends only the matching handoff on asynchronous send failure, including cancellation', async () => {
-  const { manager, dual, dir } = fixture();
-  const store = new Store(join(dir, 'engine.sqlite'));
-  vi.spyOn(dual, 'queue', 'get').mockReturnValue(new ApplicationQueue(store));
+  const { manager, dual, dir } = fixture(false, true);
+  const { store } = dual.local;
   const runner = { clearHeldForRestart: vi.fn(), queueItems: () => [] };
   const create = vi.spyOn(dual, 'create').mockReturnValue(runner as never);
   const endWrapUp = vi.fn();
@@ -264,7 +255,6 @@ it('ends only the matching handoff on asynchronous send failure, including cance
     manager['runners'].delete(id);
     await manager.shutdown();
     await dual.dispose();
-    store.close();
   }
 });
 
@@ -290,9 +280,8 @@ it('protects a pending receipt from ghost cleanup even without a transcript or l
 
 it.each(['idle', 'replaced', 'running', 'queued', 'other-work'] as const)(
   'releases only its own unused temporary source after native fork fails: %s', async mode => {
-    const { manager, dir, dual, engines, sessionStore } = fixture(true);
-    const store = new Store(join(dir, 'engine.sqlite'));
-    vi.spyOn(dual, 'queue', 'get').mockReturnValue(new ApplicationQueue(store));
+    const { manager, dir, dual, engines, sessionStore } = fixture(true, true);
+    const { store } = dual.local;
     engines.set(id, { engine: 'codex', accountId: 'dev', nativeId: 'test-source' });
     sessionStore.setConfig(id, { engine: 'codex', ...config });
     vi.spyOn(manager['sessions'], 'locate').mockResolvedValue({ dir } as never);
@@ -316,7 +305,6 @@ it.each(['idle', 'replaced', 'running', 'queued', 'other-work'] as const)(
       manager['runners'].clear();
       await manager.shutdown();
       await dual.dispose();
-      store.close();
     }
   },
 );
@@ -520,9 +508,8 @@ describe('明确拒发只回给发送者', () => {
   const message = (n: number, text: string, sessionId = id) =>
     ({ t: 'send' as const, sessionId, cwd: tmpdir(), isNew: false, text, id: msgId(n), config });
   function setup() {
-    const f = fixture();
-    const store = new Store(join(f.dir, 'engine.sqlite'));
-    vi.spyOn(f.dual, 'queue', 'get').mockReturnValue(new ApplicationQueue(store));
+    const f = fixture(false, true);
+    const { store } = f.dual.local;
     const create = vi.spyOn(f.dual, 'create').mockReturnValue({ clearHeldForRestart: vi.fn(), queueItems: () => [] } as never);
     const hooks = (sessionId = id) => {
       create.mockClear();
@@ -536,7 +523,7 @@ describe('明确拒发只回给发送者', () => {
       const origin = [...f.manager['clients']].at(-1)!;
       return { origin, send, rejected: () => send.mock.calls.map(([m]) => m).filter(m => m.t === 'send.rejected') };
     };
-    const close = async () => { await f.manager.shutdown(); await f.dual.dispose(); store.close(); };
+    const close = async () => { await f.manager.shutdown(); await f.dual.dispose(); };
     return { ...f, store, hooks, forward, client, close };
   }
   const input = (n: number, text = 'x') =>

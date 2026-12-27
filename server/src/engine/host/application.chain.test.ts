@@ -9,7 +9,6 @@ import type { TopologyService } from '../../egress/topology.js';
 import type { EngineAdapter } from '../contract.js';
 import { RuntimeGate } from '../runtime/gate.js';
 import { Store } from '../runtime/store.js';
-import type { StagedSend } from './mainEngine.js';
 import { RuntimePlacement } from '../runtime/placement.js';
 import { CONFIG, crashFixture, SID, until, untilTurn, type Host } from './crashFixture.js';
 
@@ -37,8 +36,7 @@ function latency(label: string, times: number[]) {
 }
 
 const settled = (h: Host, sessionId = SID_HOST) => until(
-  () => !h.dual.queue.outstanding(sessionId)
-    && !h.store.hasStaged(sessionId)
+  () => !h.dual.local.mailbox.hasOutstanding(sessionId)
     && h.manager['runners'].get(sessionId)?.status === 'idle',
   `会话 ${sessionId} 没有回到空闲`,
 );
@@ -163,7 +161,7 @@ describe('生产装配：旧队列与热会话', () => {
     latency('热会话受理快照', times);
     const urgent = M(samples + 2);
     h.send('立即执行', urgent);
-    await until(() => h.dual.queue.pending(SID).some(q => q.id === urgent));
+    await until(() => h.dual.local.mailbox.queue(SID).some(q => q.id === urgent));
     await h.manager['queueSendNow'](client.client as never, SID, urgent);
     await untilTurn(h, 'idle', urgent, '立即发送未完成');
     expect(f.received()).toEqual(['首轮 HOLD', '立即执行']);
@@ -193,7 +191,7 @@ describe('生产装配：旧队列与热会话', () => {
 });
 
 describe('生产装配：升级前后恢复资格', () => {
-  const oldSend = (h: Host): StagedSend => ({ cwd: h.cwd, engine: 'claude', accountId: 'a', isNew: false,
+  const oldSend = (h: Host) => ({ cwd: h.cwd, engine: 'claude', accountId: 'a', isNew: false,
     args: ['旧意图', CONFIG, M(2), 'later'] });
 
   async function seed() {
@@ -280,7 +278,7 @@ describe('生产装配：升级前后恢复资格', () => {
     next.recover();
     await untilTurn(next, 'idle', M(1), '首条未恢复');
     expect(next.store.get(SID)).toMatchObject({ cwd: h.cwd, account: { type: 'claude', accountId: 'a' } });
-    expect(next.store.hasStaged(SID)).toBe(false);
+    expect(next.store.intents('send', SID)).toEqual([]);
     expect(f.starts()).toMatchObject([{ account: 'claude', resume: false }]);
     expect(f.received()).toEqual(['首条']);
   });
@@ -296,7 +294,7 @@ describe('生产装配：升级前后恢复资格', () => {
     next.manager['cwdOf'].delete(SID);
     expect(next.store.get(SID)).toBeFalsy();
     expect(next.store.pending(SID).map(q => q.messageId)).toEqual([M(1)]);
-    expect(next.store.hasStaged(SID)).toBe(false);
+    expect(next.store.intents('send', SID)).toEqual([]);
     next.recover();
     await untilTurn(next, 'idle', M(1), '首条丢失');
     expect(next.store.get(SID)).toMatchObject({ cwd: h.cwd, account: { type: 'claude', accountId: 'a' } });
@@ -304,16 +302,16 @@ describe('生产装配：升级前后恢复资格', () => {
     expect(f.received()).toEqual(['新会话首条']);
   });
 
-  it('旧意图已由 inputs 接管：同号再暂存被拒，重启只投原件', async () => {
+  it('旧意图已由 inputs 接管：同号再受理被拒，重启只投原件', async () => {
     const { f, h } = await seed();
-    expect(h.store.stage(SID, M(2), oldSend(h))).toBe(true);
+    h.store.intent(SID, 'send', 'waiting', oldSend(h), M(2));
     h.store.enqueue(SID, { messageId: M(2), mode: 'queue', at: 2, content: [{ type: 'text', text: '原件' }] });
-    expect(h.store.stage(SID, M(2), oldSend(h))).toBe(false);
+    expect(await h.dual.local.mailbox.accept({ sessionId: SID, messageId: M(2), text: '旧意图', mode: 'later' })).toMatchObject({ duplicate: true });
     const copy = f.crash();
     await h.close();
     f.clear();
     const next = f.boot(copy);
-    expect(next.store.hasStaged(SID)).toBe(false);
+    expect(next.store.intents('send', SID)).toEqual([]);
     next.recover();
     await untilTurn(next, 'idle', M(2), '原件未送达');
     expect(f.received()).toEqual(['原件']);
@@ -329,7 +327,7 @@ describe('生产装配：升级前后恢复资格', () => {
       if (state === '同号已受理') h.store.enqueue(SID, {
         messageId: M(2), mode: 'queue', at: 2, content: [{ type: 'text', text: '原件' }],
       });
-      // 绕开 stage 的防重条件，构造升级前两份同号记录共存的数据库。
+      // 构造升级前两份同号记录共存的数据库。
       h.store.intent(SID, 'send', 'waiting', data, M(2));
       const copy = f.crash();
       await h.close();
@@ -350,7 +348,7 @@ describe('生产装配：升级前后恢复资格', () => {
     });
     it.fails(`目标：决策66 ${state}的旧 send 转受理一次，绑定不符暂扣`, async () => {
       const { f, next } = await restart();
-      expect(next.store.hasStaged(SID)).toBe(false);
+      expect(next.store.intents('send', SID)).toEqual([]);
       expect(next.store.pending(SID, true).map(q => q.messageId)).toEqual([M(2)]);
       if (changed) {
         expect(next.store.pending(SID)[0]?.heldReason).toBeTruthy();
@@ -460,7 +458,7 @@ describe('生产装配：混合位置与等待虚拟机', () => {
     h.sendTo(SID_HOST, '本机 HOLD', M(1), true);
     await until(() => f.received().includes('本机 HOLD') && h.manager['runners'].get(SID_HOST)?.status === 'running');
     h.sendTo(SID_HOST, '本机后续', M(2));
-    await until(() => h.dual.queue.pending(SID_HOST).some(q => q.id === M(2)));
+    await until(() => h.dual.local.mailbox.queue(SID_HOST).some(q => q.id === M(2)));
 
     // 虚拟机账号并发完成一轮，队列与占用互不干扰
     h.sendTo(SID_VM, '虚拟机独立', M(3), true);
@@ -470,8 +468,8 @@ describe('生产装配：混合位置与等待虚拟机', () => {
     const gate = h.dual.local.registry.gate;
     expect(gate.holders({ machine: 'local', type: 'claude', accountId: 'host-a' }).some(x => x.sessionId === SID_HOST)).toBe(true);
     expect(gate.holders({ machine: 'local', type: 'claude', accountId: 'vm-a' }).some(x => x.sessionId === SID_HOST)).toBe(false);
-    expect(h.dual.queue.pending(SID_VM)).toEqual([]);
-    expect(h.dual.queue.pending(SID_HOST).map(q => q.id)).toEqual([M(2)]);
+    expect(h.dual.local.mailbox.queue(SID_VM)).toEqual([]);
+    expect(h.dual.local.mailbox.queue(SID_HOST).map(q => q.id)).toEqual([M(2)]);
 
     // 给本机账号写入停止记录，不影响虚拟机账号
     h.stops.set(SID_HOST, {
@@ -588,7 +586,7 @@ describe('生产装配：三时点崩溃恢复、用户停止、恢复中关闭'
     await settled(h);
 
     // 受理暂存第 2 条后立刻断电（尚未发给驱动）
-    const copy = f.crashAt(h.store, 'stage', { nth: 2 });
+    const copy = f.crashAt(h.dual.local.mailbox, 'accept', { nth: 2 });
     h.send('序一', M(2));
     h.send('序二', M(3));
     const home = await copy;
@@ -661,7 +659,7 @@ describe('生产装配：三时点崩溃恢复、用户停止、恢复中关闭'
     await until(() => [...h.store.inflight()].some(x => x.sessionId === SID_HOST) && f.received().length === 2);
     h.send('开轮后续一', M(3));
     h.send('开轮后续二', M(4));
-    await until(() => h.dual.queue.pending(SID_HOST).map(q => q.id).join(',') === `${M(3)},${M(4)}`);
+    await until(() => h.dual.local.mailbox.queue(SID_HOST).map(q => q.id).join(',') === `${M(3)},${M(4)}`);
     const home = f.crash();
     await h.close();
     f.clear();
@@ -753,7 +751,7 @@ describe('生产装配：三时点崩溃恢复、用户停止、恢复中关闭'
     await settled(h);
 
     // 受理暂存一条 HOLD 消息后断电，使重启恢复时真正拉起进程并停在运行中一轮
-    const copy = f.crashAt(h.store, 'stage');
+    const copy = f.crashAt(h.dual.local.mailbox, 'accept');
     h.send('恢复进程 HOLD', M(2));
     const home = await copy;
     await h.close();
@@ -843,7 +841,7 @@ describe('目标行为（尚未实现，后续块实现后去掉 .fails）', () 
 
     // gate.waiting 是准备中断点：ensure 已进入，尚未获准启动驱动。
     const persisted = h.queues.read(SID_VM).some(item => item.id === msgId)
-      || h.dual.queue.pending(SID_VM).some(item => item.id === msgId);
+      || h.dual.local.mailbox.queue(SID_VM).some(item => item.id === msgId);
     const home = f.crash();
     gate.reject(new Error('断电前结束等待'));
     await h.close();

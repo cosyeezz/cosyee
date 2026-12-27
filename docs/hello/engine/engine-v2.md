@@ -9,7 +9,6 @@ paths:
   - server/src/engine/host/piPlacement.ts
   - server/src/engine/host/piLaunch.ts
   - server/src/engine/host/bindLocalDelegates.ts
-  - server/src/engine/host/applicationQueue.ts
   - server/src/engine/host/appTools.ts
   - server/src/engine/host/appToolsDelegate.ts
   - server/src/engine/host/appResources.ts

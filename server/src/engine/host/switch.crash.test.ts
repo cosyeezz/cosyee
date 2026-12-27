@@ -19,7 +19,7 @@ afterEach(async c => { if (c.task.result?.state === 'fail') console.log(JSON.str
 
 const M = (n: number) => `${n}0000000-0000-4000-8000-000000000000`;
 const log = () => f.received().map(text => text.replace(/^.*从中断处继续。(?:\s*)/s, '续跑'));
-const idle = (h: Host) => until(() => !h.dual.queue.outstanding(SID) && !h.store.hasStaged(SID)
+const idle = (h: Host) => until(() => !h.dual.local.mailbox.hasOutstanding(SID)
   && h.manager['runners'].get(SID)?.status === 'idle', '会话没有回到空闲');
 const account = (h: Host) => h.store.get(SID)!.account.accountId;
 const bound = (h: Host) => h.manager['accounts']!.boundAccount!(SID) ?? A;
@@ -38,7 +38,7 @@ async function busy(text = 'HOLD 进行中') {
   await until(() => log().length === 2);
   h.send('排队甲', M(3));
   h.send('排队乙', M(4));
-  await until(() => h.dual.queue.pending(SID).length === 2);
+  await until(() => h.dual.local.mailbox.queue(SID).length === 2);
   return h;
 }
 async function settled(h: Host, to: string, first = 'HOLD 进行中') {
@@ -180,7 +180,7 @@ it('有卡片没答复：换号后卡片还在，答复后用新账号继续', a
   h.send('ASK 进行中', M(2));
   await until(() => h.manager['hasPendingPrompt'](SID));
   h.send('排队甲', M(3));
-  await until(() => h.dual.queue.pending(SID).length === 1);
+  await until(() => h.dual.local.mailbox.queue(SID).length === 1);
   expect(await swap(h, B, false)).toEqual({ ok: true });
   expect([account(h), bound(h)]).toEqual([B, B]);
   expect(h.store.get(SID)!.requests).toHaveLength(1);
