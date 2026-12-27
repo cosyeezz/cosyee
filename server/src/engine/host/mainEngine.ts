@@ -15,7 +15,7 @@ import { enabledDelegateCoreAgents } from '../../systemPrompt/assemble.js';
 import { changeNotice, stateNote, type Announced } from '../../claude/notices.js';
 import { EngineFault, fault, isNotSent, type EngineSession } from '../contract.js';
 import { SessionCards } from '../consumers/cards.js';
-import { Compaction, type CompactionRecord } from '../consumers/compaction.js';
+import { Compaction, type CompactionRecord } from '../../session/coordinator/compaction.js';
 import { Session } from '../runtime/session.js';
 import { configOrder } from '../../session/mailbox.js';
 import type { DeliveryChoice } from '../runtime/deliveryReceipts.js';
@@ -159,7 +159,12 @@ export function createV2MainEngine(options: V2MainOptions): LocalMainEngine {
   let liveDisabled: string[] = [];
   /** 主代理连续自己查找、没有委派的轮次 */
   const streak = new SearchStreak();
-  let turn: unknown[] = [];
+  const turnLimit = 100_000;
+  let turn: unknown[] = [], oldest = 0;
+  // 溢出后环形覆盖，避免每个增量搬移十万条；只在读取时恢复时间顺序。
+  function orderedTurn() {
+    return oldest ? turn.slice(oldest).concat(turn.slice(0, oldest)) : turn;
+  }
   let initFrame: Json | null = null;
   let chain = Promise.resolve();
   let idle: ReturnType<typeof setTimeout> | undefined;
@@ -236,7 +241,7 @@ export function createV2MainEngine(options: V2MainOptions): LocalMainEngine {
   function toolRunning() {
     const seen = new Set<string>();
     const open = new Set<string>();
-    for (const data of turn) {
+    for (const data of orderedTurn()) {
       const msg = data as { type?: string; parent_tool_use_id?: unknown; message?: { content?: unknown } } | null;
       if (msg?.parent_tool_use_id || !Array.isArray(msg?.message?.content)) continue;
       for (const part of msg.message.content) {
@@ -384,6 +389,19 @@ export function createV2MainEngine(options: V2MainOptions): LocalMainEngine {
   const compaction = new Compaction({
     now: Date.now,
     read: () => (session instanceof Session ? session.compactionRecord as CompactionRecord | undefined : temporary),
+    snapshot() {
+      const current = session instanceof Session ? session.record : undefined;
+      return {
+        engine, accountId, model: state.settings.model ?? current?.model ?? config.model,
+        effort: state.settings.effort ?? current?.effort ?? config.effort,
+        nativeId: current?.native?.id ?? options.nativeId(sessionId),
+        queueMessageIds: queue().map(item => item.id), backgroundTaskIds: active().map(task => task.taskId),
+        delegateConversationIds: (init.delegateJobs?.list() ?? [])
+          .filter(job => job.state === 'running' || job.state === 'resuming').map(job => job.conversationId),
+        unreadResultIds: init.delegateJobs?.unreadResultIds(sessionId) ?? [],
+        notesPath: init.decisionStore?.notes.filePath(sessionId),
+      };
+    },
     write(record) {
       if (session instanceof Session) session.saveCompaction(record);
       else temporary = record ?? undefined;
@@ -474,7 +492,11 @@ export function createV2MainEngine(options: V2MainOptions): LocalMainEngine {
       if (msg.source === 'system') return;
       if (typeof meta?.displayText === 'string') data = { ...msg, text: meta.displayText };
     }
-    if (turn.length < 100000) turn.push(data);
+    if (turn.length < turnLimit) turn.push(data);
+    else {
+      turn[oldest] = data;
+      oldest = (oldest + 1) % turnLimit;
+    }
     hooks.onEvent(data);
   }
   function syncCards() {
@@ -497,7 +519,8 @@ export function createV2MainEngine(options: V2MainOptions): LocalMainEngine {
     state = applyEngineEvent(state, event);
     switch (event.kind) {
       case 'snapshot':
-        turn = event.data.turnMessages.slice(-100000).filter(data => {
+        oldest = 0;
+        turn = event.data.turnMessages.slice(-turnLimit).filter(data => {
           const msg = data as Json | null;
           return msg?.type !== 'cosyee_user' || msg.source !== 'system';
         });
@@ -509,17 +532,19 @@ export function createV2MainEngine(options: V2MainOptions): LocalMainEngine {
         return;
       case 'turn.start':
         turn = [];
+        oldest = 0;
         ran = true;
         swallowed = compaction.active ? swallowed : undefined;
         if (legacy.length) { legacy = []; syncCards(); }
         break;
       case 'turn.end': {
         evolveMonitor.onEvent(event);
-        const events = turn;
+        const events = orderedTurn();
         turn = [];
+        oldest = 0;
         const { outcome, compacted } = event.data;
         const ok = outcome === 'ok', interrupted = outcome === 'interrupted';
-        const info: TurnEndInfo = { turnId: event.turnId, ok, interrupted, turnEvents: events,
+        const info: TurnEndInfo = { turnId: event.turnId, ok, interrupted, turnEvents: events, text: event.data.text,
           ...(outcome === 'error' && event.data.error && { failureReason: event.data.error.message }),
           compactedInTurn: !!compacted, compactRequestedInTurn: false };
         if (compaction.turnEnd({ ok, interrupted, compacted: !!compacted, code: event.data.error?.code })) {
@@ -1167,7 +1192,7 @@ export function createV2MainEngine(options: V2MainOptions): LocalMainEngine {
       liveDisabled = deny.filter(name => !startInputs?.deny.includes(canonicalCosyeeToolName(name)));
       checkInputs();
     }),
-    snapshot: () => ({ status, events: turn.slice() }),
+    snapshot: () => ({ status, events: oldest ? orderedTurn() : turn.slice() }),
     waitingDetail: include => include || main.awaitingBackground ? waiting() : null,
     settleWaiting: () => hooks.onWaiting?.(main.waitingDetail()),
     request: (subtype, extra = {}) => run('会话控制', async s => {

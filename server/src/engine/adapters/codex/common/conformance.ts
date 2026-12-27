@@ -35,7 +35,7 @@ export async function scriptedCli(type: Family, cwd: string) {
     accountFor: (id: string) => id === 'a' ? { dir: home } : null,
   };
   const adapter = (codex ? createCodexAdapter : createAgyAdapter)({ machine: 'local', accounts, cli: { command: 'fake-' + type, version: codex ? '0.177.1' : undefined } });
-  const scripts: ScriptStep[][] = [];
+  const scripts: (ScriptStep & { agent?: { id: string; phase: string; stream: boolean } })[][] = [];
   const gates = new Map<string, ReturnType<typeof barrier>>();
   const gate = (id: string) => {
     if (!gates.has(id)) gates.set(id, barrier());
@@ -134,7 +134,11 @@ export async function scriptedCli(type: Family, cwd: string) {
         if (step.kind === 'background') again = true;
         if (step.kind === 'fail') return end(thread, 'failed', { message: step.code, retryAt: step.retryAt });
         if (step.kind === 'text') {
-          if (codex) notify(thread, 'item/agentMessage/delta', { turnId, itemId: 'a', delta: step.text });
+          if (codex) {
+            const { id = 'a', phase, stream = true } = step.agent ?? {};
+            if (stream) notify(thread, 'item/agentMessage/delta', { turnId, itemId: id, delta: step.text });
+            if (phase) notify(thread, 'item/completed', { turnId, item: { type: 'agentMessage', id, phase, text: step.text } });
+          }
           else update(thread, { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: step.text } });
         }
         if (step.kind === 'tool') {

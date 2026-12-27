@@ -275,8 +275,16 @@
       "reason": "Windows 进程托管，去留待定"
     },
     {
+      "file": "server/src/session/coordinator/handoffNote.ts",
+      "reason": "等块 4 接线"
+    },
+    {
       "file": "server/src/session/coordinator/handoffStore.ts",
-      "reason": "等块 4 交接搬迁接入"
+      "reason": "等块 4 接线"
+    },
+    {
+      "file": "server/src/session/coordinator/occupancy.ts",
+      "reason": "等块 4 接线"
     }
   ]
 }

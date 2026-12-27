@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { afterEach, expect, it, vi } from 'vitest';
 import { createEngineSessionState, type MainEngineId } from '@cosyee/shared';
 import { ClaudeSession } from '../adapters/claude/session.js';
-import { Compaction, type CompactionIO } from '../consumers/compaction.js';
+import { Compaction, type CompactionIO } from '../../session/coordinator/compaction.js';
 import { Session } from '../runtime/session.js';
 import { CodexProjection } from './projection.js';
 import { createV2MainEngine } from './mainEngine.js';

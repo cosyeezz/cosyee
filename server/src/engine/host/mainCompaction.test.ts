@@ -1,4 +1,5 @@
 import { testDrainGate } from '../testing/drainGate.js';
+import { spawnSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { basename, join } from 'node:path';
 import { afterEach, expect, it, vi } from 'vitest';
@@ -62,7 +63,7 @@ async function open(o: { sessionId?: string; engine?: MainEngineId; claude?: boo
   const drain = testDrainGate(f.registry.mailbox, sessionId);
   const main = createV2MainEngine({
     engine: type as MainEngineId, accountId: 'a', nativeId: () => undefined,
-    init: { drainGate: drain.gate, sessionId, delegateJobs: o.jobs, cwd: '/work', config, promptStore: o.promptStore, decisions: {
+    init: { drainGate: drain.gate, sessionId, delegateJobs: o.jobs, decisionStore: { notes: { filePath: () => '/work/notes.md' } }, cwd: '/work', config, promptStore: o.promptStore, decisions: {
       compactContext: ({ phase }: { phase: string }) => (phase === 'before' ? '整理提示' : o.notes ?? '【纪要】选甲'), resetCycle() {},
     }, hooks: {
       onStatus: (_: unknown, error?: string) => { if (error) errors.push(error); }, onExit() {}, onSettings() {},
@@ -436,6 +437,17 @@ it('没发出的载体被撤回后，改由下一条消息带回纪要', async (
   expect(h.record()).toBeUndefined();
 });
 
+it('Claude 自压缩由钩子带回纪要，不再占用下一条消息', async () => {
+  const h = await open({ claude: true });
+  await sendAndWait(h, '开始');
+  h.emit({ kind: 'compaction', data: { trigger: 'auto', phase: 'running' } });
+  await h.phase('compact');
+  expect(h.main.compactContext()).toBe('【纪要】选甲');
+  h.emit({ kind: 'compaction', data: { trigger: 'auto', phase: 'done' } });
+  await h.phase('done');
+  expect(await sendAndWait(h, '继续')).toBe('继续');
+});
+
 it('Claude 流程压缩时 SessionStart(compact) 不与消息载体重复注入未读编号', async () => {
   const id = 'res_' + 'd'.repeat(32);
   const jobs = new DelegateJobs({ sessionId: 's', persist: { load: () => ({ jobs: [], pendingNotifications: [],
@@ -540,6 +552,63 @@ it('三次都没压成：原样放行，不带纪要', async () => {
   expect(h.record()).toBeUndefined();
 });
 
+it('每次原生命令前保存引用，注入时已读的不再带回，新增未读照常带回', async () => {
+  const old = 'res_' + 'a'.repeat(32), fresh = 'res_' + 'b'.repeat(32);
+  const jobs = new DelegateJobs({ sessionId: 's' });
+  const unread = vi.spyOn(jobs, 'unreadResultIds').mockReturnValue([old]);
+  vi.spyOn(jobs, 'list').mockReturnValue([{ state: 'running', conversationId: 'job', description: '委派正文' },
+    { state: 'resuming', conversationId: 'resuming' }, { state: 'done', conversationId: 'ended' }] as never);
+  const saved: unknown[] = [];
+  const h = await open({ engine: 'codex', jobs, compact: emit => {
+    saved.push(h.record());
+    unread.mockReturnValue([fresh]);
+    if (saved.length === 1) failed(emit); else done(emit);
+  } });
+  h.f.script([{ kind: 'gate', id: 'tidy' }]);
+  h.main.send('/compact', config);
+  await expect.poll(h.asked).toEqual(['整理提示']);
+  h.emit(background(false, 'task'));
+  h.main.send('暂存正文', config, 'm1', 'later');
+  await expect.poll(() => h.main.queueItems()).toMatchObject([{ id: 'm1', held: 'compact' }]);
+  h.f.release('tidy');
+  await expect.poll(() => h.shown).toEqual(['暂存正文']);
+  expect(saved).toHaveLength(2);
+  for (const [i, record] of saved.entries()) {
+    expect(record).toMatchObject({ stage: 'compact', attempt: i + 1, snapshot: {
+      engine: 'codex', accountId: 'a', model: 'one', effort: 'default', notesPath: '/work/notes.md',
+      queueMessageIds: ['m1'], backgroundTaskIds: ['task'], delegateConversationIds: ['job', 'resuming'], unreadResultIds: [i ? fresh : old],
+    } });
+    expect(JSON.stringify(record)).not.toMatch(/正文|选甲/);
+  }
+  expect(h.asked().at(-1)).not.toContain(old);
+  expect(h.asked().at(-1)).toContain(fresh);
+});
+
+it('阶段已提交但命令未发即退出，重开同一库可核对快照并继续压缩', async () => {
+  const first = await open();
+  await first.stop();
+  const child = spawnSync(process.execPath, ['--import', 'tsx', '--input-type=module', '-e', `
+    import { DatabaseSync } from 'node:sqlite';
+    const { Compaction } = await import(process.argv[1]);
+    const db = new DatabaseSync(process.argv[2]);
+    const flow = new Compaction({
+      read: () => ({ id: 'test', stage: 'check', origin: 'manual', attempt: 0, resume: false, startedAt: 1 }),
+      snapshot: () => ({ engine: 'pi', accountId: 'a', nativeId: 'native', queueMessageIds: [], backgroundTaskIds: [],
+        delegateConversationIds: [], unreadResultIds: [] }),
+      write: record => db.prepare('INSERT INTO compactions VALUES(?,?)').run('s', JSON.stringify(record)),
+      now: Date.now, suspended: () => false, running: () => false,
+      publish: p => { if (p.phase === 'compact') process.exit(23); }, compact: () => process.exit(24),
+    });
+    flow.recover();
+  `, new URL('../../session/coordinator/compaction.ts', import.meta.url).href, first.database], { timeout: 5000 });
+  expect(child.status, child.stderr?.toString()).toBe(23);
+  const h = await open({ database: first.database });
+  expect(h.record()).toMatchObject({ stage: 'compact', attempt: 1, snapshot: { nativeId: 'native' } });
+  await h.main.loadSession!();
+  await h.phase('done');
+  expect(h.compact).toHaveBeenCalledOnce();
+});
+
 it.each([true, false])('压缩途中重启（重启前已压完：%s）：消息不丢不重，不重复压缩', async compacted => {
   const first = await open({ compact: emit => { emit(event('running')); } });
   first.main.send('/compact', config);
@@ -564,7 +633,7 @@ it.each(['done', 'unchanged', 'unknown'])('Agy 压缩中重启：%s，只有确�
   const first = await open({ agy:true, compact: emit => { emit(event('running')); } });
   first.main.send('/compact', config);
   await expect.poll(() => first.progress.at(-1)?.error ?? first.compact.mock.calls.length).toBe(1);
-  expect(first.record()).toMatchObject({ stage:'compact', previousNativeId:'original' });
+  expect(first.record()).toMatchObject({ stage:'compact', previousNativeId:'original', snapshot:{ nativeId:'original' } });
   first.drain.setDraining(true);
   await first.stop();
   const h = await open({ database:first.database, agy:true });

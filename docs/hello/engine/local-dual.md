@@ -53,6 +53,7 @@ paths:
 - `runtime/placement.ts` 按账号类型选择本机启动器，`localProcess.ts` 清除继承的身份变量，再叠加本次驱动环境。Agy 保留动态定位，Windows 的 cmd/bat 只解析转发同目录 agy.exe 的固定样板，不执行脚本。
 - `adapters/declarations.ts` 的 `history` 同时决定历史来源和宿主投影：Claude 读原生历史，其余六家投影运行时已提交的帧。Agy 换号加载先查模型、套配置，启动后回填实际模型和强度。压缩前保存原生编号，恢复时由 `adapters/agy/rotation.ts` 核对：编号变化且有待消费摘要才认定完成，编号未变可重试，证据不明停止自动重试。
 - 压缩副作用读 `host`，与压缩由谁发起无关。Agy、DSH 有后台命令就阻止重启式压缩；Claude 只看常驻命令，等结果的命令会拖住回合，自主压缩时由钩子带回内容。DSH 不收压缩重点，重点留给压缩后的消息。
+- 主会话实时事件和恢复快照保留最近十万条，轮末按时间顺序交给 `onTurnEnd`。显示、投影和跨机回复不按交接提取所用的原生消息身份重新分段。
 - 本机能力服务与注册中心同属当前服务。Manager 将实际账号、环境、工作区与会话绑定后，才交给 [能力目录](capabilities.md)。打开静态管理页不能启动对话进程。装配、适配器及其会话兼容层保持冻结，普通工具与技能检查不改变双引擎验收结论。
 - claude/manager.ts 保留原订阅、账号租约、目录、配置、工具策略和回执处理。engine/host/application.ts 持有会话实例，mainEngine.ts 消费公开 EngineSession 的快照和事件，assemble.ts 注册适配器，localProcess.ts 启动 CLI。单独的适配器或 CodexPool 单元测试不能替代宿主完整链路验证。
 - Claude 超强模式（ultracode）由宿主保存，生效警告和热切换补丁共用 `MAIN_ENGINES[engine].ui.ultracode`。`localProcess.ts` 按当前配置启动；热切换经 `mainEngine.ts` → `runtime/operations.ts` → Claude 适配器，与强度合发 `apply_flag_settings`。进程就绪和切模型、改强度或开关后从 `get_settings.applied` 取实际值和 `ultracodeAvailable`。请求值用于去重，不能当实际值；开着超强模式时失败提示一次，没开时不提示（只读回失败也不提示），两种情况都不拦消息、不重启。其他引擎忽略该字段。
