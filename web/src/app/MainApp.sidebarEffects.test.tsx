@@ -329,41 +329,58 @@ describe('主会话轮末额度', () => {
     const reconnect = new Set<() => void>(), connection = new Set<(v: boolean) => void>();
     vi.spyOn(socket, 'onReconnect').mockImplementation(f => { reconnect.add(f); return () => reconnect.delete(f); });
     vi.spyOn(socket, 'onConnChange').mockImplementation(f => { connection.add(f); return () => connection.delete(f); });
-    return async (v: boolean) => {
-      await act(async () => { for (const f of connection) f(v); if (v) for (const f of reconnect) f(); });
+    return async (v: boolean, first = false) => {
+      await act(async () => { if (v && !first) for (const f of reconnect) f(); for (const f of connection) f(v); });
       await flush();
     };
   }
 
-  it.each(['在线', '断线', '重拉失败'])('首次列表在途打开文件夹保留全部工作空间：%s', async mode => {
+  it.each(['在线', '首次连上', '重连', '重拉失败', '503', 'TypeError'])('首次列表在途打开文件夹保留全部工作空间：%s', async mode => {
+    const offline = mode === '首次连上' || mode === '重连';
     const link = network();
     const startup = vi.spyOn(agents, 'useSubagents');
     const initial = [{ name: 'mock', path: '/mock' }, { name: 'second', path: '/second' }];
     const added = { name: 'added', path: '/added' };
     let finish!: (w: Awaited<ReturnType<typeof api.workspaces>>) => void;
     const read = vi.spyOn(api, 'workspaces').mockImplementationOnce(() => new Promise(resolve => { finish = resolve; }));
-    if (mode !== '在线') read.mockRejectedValueOnce(Error('读取失败'));
+    if (mode !== '在线') read.mockRejectedValueOnce(mode === 'TypeError' ? new TypeError('读取失败') :
+      mode === '503' ? Object.assign(Error('读取失败'), { status: 503 }) : Error('读取失败'));
     read.mockResolvedValue({ current: added.path, list: [...initial, added] });
     vi.spyOn(api, 'pickWorkspace').mockResolvedValue({ workspace: added });
     vi.spyOn(api, 'pins').mockResolvedValue([]);
     await mount([claude()], null, 'claude', false, true);
     await tick(1000);
-    if (mode === '断线') await link(false);
+    if (offline) await link(false);
     await act(async () => { host.querySelector<HTMLButtonElement>('.cz-app__empty button')!.click(); });
     await flush();
     await act(async () => { finish({ current: '/mock', list: initial }); });
     expect.soft(read).toHaveBeenCalledTimes(2);
-    if (mode === '重拉失败') {
-      expect(host.querySelector('.cz-app__fatal')?.textContent).toContain('读取失败');
+    if (!offline && mode !== '在线') {
+      expect(host.querySelector('.cz-app__fatal')?.textContent ?? '').toContain('读取失败');
       return;
     }
-    if (mode === '断线') {
+    if (offline) {
       expect(host.querySelector('.cz-app__fatal')).toBeNull();
       expect(side().workspaces).toContainEqual(added);
-      await link(true);
+      await link(true, mode === '首次连上');
+      expect(read).toHaveBeenCalledTimes(3);
     }
     expect(side().workspaces).toEqual([...initial, added]);
     expect(startup.mock.calls.at(-1)![3]?.enabled).toBe(true);
+  });
+
+  it('首次连上时工作空间仍在读取，正常启动只请求一次', async () => {
+    const link = network();
+    let finish!: () => void;
+    const read = vi.spyOn(api, 'workspaces').mockImplementationOnce(() => new Promise(resolve => {
+      finish = () => resolve({ current: session.cwd, list: [{ path: session.cwd, name: 'mock' }] });
+    }));
+    await mount([claude()], null, 'claude', false, true);
+    await link(true, true);
+    await act(async () => { finish(); });
+    await tick(5000);
+    expect(read).toHaveBeenCalledTimes(1);
+    expect(side().workspaces).toHaveLength(1);
   });
 
   it('首次工作空间请求本身遇到网络错误仍显示启动失败页', async () => {
@@ -382,13 +399,41 @@ describe('主会话轮末额度', () => {
     expect(side().workspaces).toEqual(before);
   });
 
-  it.each(['删除', '关闭', '带提示', '无提示', '普通会话', '重置'])('阶段单查迟到不能接管页面：%s', async mode => {
+  async function openPanel() {
+    const context = vi.mocked(AppShell).mock.calls.at(-1)![0].context as ReactElement<{ children: ReactElement<ContextPanelProps> }>;
+    await act(async () => { context.props.children.props.evolve!.onOpen!(); });
+    return vi.mocked(EvolvePanel).mock.calls.at(-1)![0];
+  }
+
+  it.each(['第一行', '置顶', '删除切走'])('自动选中%s不作废在途阶段，退出阶段返回自动选中项', async mode => {
+    let ready!: () => void, finish!: () => void;
+    const deleting = mode === '删除切走';
+    if (!deleting) vi.spyOn(api, 'pins').mockImplementationOnce(() => new Promise(resolve => {
+      ready = () => resolve(mode === '置顶' ? [{ ...session, pinned: 'manual' }] : []);
+    }));
+    await mount([claude()], {}, 'claude', false, !deleting); await tick(5000);
+    const panel = await openPanel();
+    vi.spyOn(api, 'evolveSkillOptSession').mockImplementationOnce(() => new Promise(resolve => {
+      finish = () => resolve({ sessionId: 'stage', cwd: session.cwd, summary: { ...session, id: 'stage' } });
+    }));
+    act(() => panel.onOpenStageSession!('stage', null));
+    if (deleting) vi.spyOn(api, 'deleteSession').mockResolvedValue({ ok: true, deletedIds: [session.id] });
+    await act(async () => { if (deleting) side().onDeleteSession(session); else ready(); });
+    const expected = deleting ? 's2' : session.id;
+    expect(side().currentSessionId).toBe(expected);
+    await act(async () => { finish(); });
+    expect(side().currentSessionId).toBe('stage');
+    expect(side().evolveFocusId).toBe('stage');
+    const header = vi.mocked(AppShell).mock.calls.at(-1)![0].header as ReactElement<{ back: { onClick(): void } }>;
+    await act(async () => { header.props.back.onClick(); });
+    expect(side().currentSessionId).toBe(expected);
+  });
+
+  it.each(['删除', '关闭', '带提示', '无提示', '普通会话', '新建', '重置'])('阶段单查迟到不能接管页面：%s', async mode => {
     const index = vi.spyOn(summaries, 'useSessionSummaries');
     const link = network();
     await mount([claude()]); await tick(5000);
-    const context = vi.mocked(AppShell).mock.calls.at(-1)![0].context as ReactElement<{ children: ReactElement<ContextPanelProps> }>;
-    await act(async () => { context.props.children.props.evolve!.onOpen!(); });
-    const panel = vi.mocked(EvolvePanel).mock.calls.at(-1)![0];
+    const panel = await openPanel();
     const a = mode === '删除' ? session : { ...session, id: 'a' };
     const b = { ...session, id: 'b' };
     let finish!: () => void, deleted!: () => void;
@@ -404,10 +449,12 @@ describe('主会话轮末额度', () => {
       if (mode === '删除') deleted();
       else if (mode === '关闭') panel.onClose();
       else if (mode === '普通会话') side().onSelectSession('s2');
+      else if (mode === '新建') side().onNewSession();
       else if (mode !== '重置') panel.onOpenStageSession!(b.id, mode === '带提示' ? b.cwd : null);
     });
     if (mode === '重置') await link(true);
-    const expected = ['删除', '普通会话'].includes(mode) ? 's2' : mode.endsWith('提示') ? b.id : session.id;
+    const expected = mode === '新建' ? side().currentSessionId : ['删除', '普通会话'].includes(mode) ? 's2' : mode.endsWith('提示') ? b.id : session.id;
+    if (mode === '新建') expect(expected).not.toBe(session.id);
     expect(side().currentSessionId).toBe(expected);
     await act(async () => { finish(); });
     expect.soft(side().currentSessionId).toBe(expected);
