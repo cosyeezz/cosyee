@@ -1,12 +1,15 @@
 import { describe, expect, it, vi } from 'vitest';
-import { open, writeFile } from 'node:fs/promises';
+import { mkdir, open, stat, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { Store } from '../engine/runtime/store.js';
-import { BindingSegments } from './bindingSegments.js';
+import { BindingSegments, planBindingChange } from './bindingSegments.js';
+import { ClaudeHistory } from '../engine/adapters/claude/history.js';
+import { encodeCwd } from '../engine/shared/pathIds.js';
+import { Transcripts } from './transcripts.js';
 import { readPurgeIdentity, segmentProjectionFile, segmentPurgeTargets, segmentSources, type Segment } from './segmentSources.js';
 import type { ParsedHistory } from '../engine/shared/history.js';
 
-function segment(seq: number, engine: Segment['engine'], native: string | null = `n${seq}`): Segment {
+function segment(seq: number, engine: Segment['engine'], native: string | null = seq ? `n${seq}` : 's'): Segment {
   return { sessionId: 's', seq, engine, native, firstTurn: null, requestId: `r${seq}` };
 }
 function fixture() {
@@ -24,20 +27,65 @@ function fixture() {
 const purge = { otherBindings: () => [], readIdentity: async (file: string) => file.startsWith('engine-') ? 's' : 'n2' };
 
 describe('独立段文件', () => {
+  it('Claude 原生分叉换绑后零段仍读原生编号，双向共享保护和自身删除沿用同一文件', async () => {
+    const base = process.env.COSYEE_HOME!;
+    const cwd = join(base, 'fork-project');
+    const dir = join(base, 'projects', encodeCwd(cwd));
+    await mkdir(dir, { recursive: true });
+    const id = crypto.randomUUID(), child = crypto.randomUUID(), uuid = crypto.randomUUID();
+    await writeFile(join(dir, `${id}.jsonl`), JSON.stringify({ type: 'user', uuid, sessionId: id, cwd,
+      message: { role: 'user', content: '分叉前正文' } }) + '\n');
+    const history = new ClaudeHistory({ base } as ConstructorParameters<typeof ClaudeHistory>[0], () => ({}), path => path);
+    const ref = await history.fork({ kind: 'claude', id }, cwd);
+    expect(ref.id).not.toBe(child);
+    expect((await history.page(ref, cwd, {})).entries).toMatchObject([{ uuid }]);
+    const db = new Store(':memory:');
+    try {
+      const bindings = new BindingSegments(db['db']);
+      const set = (type: string, native: { kind: string; id: string }) => db['db'].prepare('INSERT OR REPLACE INTO sessions VALUES(?,?,?)')
+        .run(child, JSON.stringify({ sessionId: child, account: { type }, native }), '1');
+      const transcripts = new Transcripts();
+      const sources = (segments: Segment[]) => segmentSources(segments, cwd, {
+        adapter: fixture().adapter, stat, runtime: async () => null,
+        native: async name => ({ dir, file: join(dir, `${name}.jsonl`) }),
+        parsedHistory: async file => ({ parsed: await transcripts.parsedHistory(file), badLines: false,
+          identityMatches: await readPurgeIdentity(file) === ref.id }),
+      });
+      const ports = { otherBindings: bindings.otherBindings.bind(bindings), readIdentity: readPurgeIdentity };
+      const other = () => segmentPurgeTargets(sources([segment(0, 'pi'), segment(1, 'claude', ref.id)]), ports);
+      const shared = [{ root: 'native', id: ref.id, reason: 'shared' }];
+      set('claude', ref);
+      expect((await other()).skipped).toEqual(shared);
+      const from = { engine: 'claude', native: ref.id, place: 'host', accountId: 'a' } as const;
+      db.transaction(() => {
+        bindings.apply(planBindingChange({ sessionId: child, from, target: { ...from, engine: 'codex', native: 'thread' },
+          nativeMode: 'new', seq: null, epoch: 'e', requestId: 'r', createdAt: 1, at: 2 }));
+        set('codex', { kind: 'thread', id: 'thread' });
+      });
+      const rows = sources(bindings.list([child]));
+      expect(await rows[0]!.read()).toMatchObject({ status: 'ready', parsed: { active: [{ entry: { uuid } }] } });
+      expect((await other()).skipped).toEqual(shared);
+      expect((await segmentPurgeTargets(rows, ports)).targets).toEqual([{ root: 'native', id: ref.id }]);
+      db['db'].prepare('INSERT INTO sessions VALUES(?,?,?)').run('s', JSON.stringify({ sessionId: 's', account: { type: 'claude' }, native: ref }), '1');
+      expect((await segmentPurgeTargets(rows, ports)).skipped).toEqual(shared);
+    } finally { db.close(); }
+  });
   it('零段宿主与他会话后续原生同文件，双向保护；不同根不互挡', async () => {
     const db = new Store(':memory:');
     try {
       const bindings = new BindingSegments(db['db']);
       db['db'].exec(`INSERT INTO binding_segments VALUES
-        ('s',0,'claude','a','host','different',1,2,NULL,'initial','{}'),
+        ('s',0,'claude','a','host','s',1,2,NULL,'initial','{}'),
         ('z',0,'pi','a','host','p',1,2,NULL,'initial','{}'),
         ('z',1,'claude','a','host','s',2,NULL,NULL,'engine','{}'),
         ('s-1',0,'claude','a','host','x',1,NULL,NULL,'initial','{}')`);
       const ports = { otherBindings: bindings.otherBindings.bind(bindings), readIdentity: async () => 's' };
-      const a = segmentSources([segment(0, 'claude', 'different'), segment(1, 'pi')], '', fixture());
+      const a = segmentSources([segment(0, 'claude'), segment(1, 'pi')], '', fixture());
       const b = segmentSources(bindings.list(['z']), '', fixture());
       for (const rows of [a, b]) expect((await segmentPurgeTargets(rows, ports)).skipped).toContainEqual({ root: 'native', id: 's', reason: 'shared' });
       expect((await segmentPurgeTargets(a, ports)).targets).toEqual([{ root: 'runtime', id: 's-1' }]);
+      db['db'].exec("UPDATE binding_segments SET native='different' WHERE s='s' AND seq=0");
+      expect((await segmentPurgeTargets(b, ports)).skipped).toContainEqual({ root: 'native', id: 's', reason: 'shared' });
     } finally { db.close(); }
   });
   it('无分段正式绑定也保护两根，绑定损坏或查询失败不删除', async () => {

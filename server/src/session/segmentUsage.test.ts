@@ -19,7 +19,7 @@ function result(points: CachePoint[], badLines = false, identityMatches = true) 
 }
 function fixture() {
   const engines: Segment['engine'][] = ['claude', 'codex', 'claude'];
-  const segments: Segment[] = engines.map((engine, seq) => ({ seq, engine, sessionId: 's', native: `n${seq}`,
+  const segments: Segment[] = engines.map((engine, seq) => ({ seq, engine, sessionId: 's', native: seq ? `n${seq}` : 's',
     firstTurn: seq ? `t${seq}` : null, requestId: `r${seq}` }));
   const readJsonlPoints = vi.fn(async (file: string, opts?: { skipProjection?: boolean }) => {
     if (file === '1') return result(opts?.skipProjection ? [point('legacy', 'gpt-5')] : [point('projected', 'gpt-5')]);

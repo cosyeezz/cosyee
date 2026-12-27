@@ -29,7 +29,7 @@ type Target = { root: EngineAdapter['history']; id: string };
 function fileId(root: Target['root'], { sessionId, seq, native }: Reference) {
   if (native === null) return null;
   if (root === 'runtime') return segmentProjectionFile(sessionId, seq ?? 0).id;
-  return seq === 0 ? sessionId : native;
+  return native;
 }
 
 interface Ports {
@@ -60,7 +60,7 @@ export function segmentSources(segments: readonly Segment[], cwd: string, ports:
     const { seq, engine, native, sessionId } = segment;
     if (seq !== index || sessionId !== segments[0]?.sessionId) throw new Error('分段目录不连续');
     const root = ports.adapter(engine).history;
-    // 第零段沿用原宿主编号。非原生投影按宿主编号和段号命名，不信任原生路径。
+    // 只有投影按宿主编号命名；原生分叉的文件编号可能与宿主不同。
     const id = fileId(root, segment);
     const identity = digest([root, cwd, id, engine, native, sessionId, seq, segment.firstTurn, segment.requestId, segment.descriptionId]);
     function absent(status: Absent['status'], file?: string, stamp?: string): Absent {
@@ -160,6 +160,11 @@ export async function segmentPurgeTargets(sources: ReturnType<typeof segmentSour
       if (!isSafeId(id) || (root !== 'runtime' && root !== 'native')) throw new Error('无效的转录引用');
       const key = `${root}:${id}`;
       if (candidates.has(key)) shared.add(key);
+      // 对旧零段保守保护宿主同名文件，但不把它当作分叉正文或自身删除目标。
+      if (root === 'native' && ref.seq === 0) {
+        const host = `${root}:${ref.sessionId}`;
+        if (candidates.has(host)) shared.add(host);
+      }
     }
   } catch { known = false; }
   for (const { root, id, segment, locate } of sources) {
