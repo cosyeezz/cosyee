@@ -563,7 +563,7 @@ export const DELEGATE_MAX_RUNS_LIMIT = 64;
 
 /**
  * 子代理配置（全局，上下文栏「子代理」里设置）。
- * GET /api/subagents 取 SubagentState；POST /api/subagents 整体提交 SubagentConfig，返回 { ok, state: SubagentState }。
+ * GET /api/subagents 取 SubagentState；POST /api/tool-profile 的 patch.subagents 整体提交 SubagentConfig。
  * 改动对运行中的会话立即生效（工具开关经 permissions.deny 推送；新启动的会话按启动时的配置注册）。
  */
 export interface SubagentConfig {
@@ -595,7 +595,7 @@ export type SubagentTypeOverrides<M extends string = string, E extends string = 
 /**
  * 可配置的代理类型（GET /api/subagents 的 SubagentState.agents）：委派后端可用的智能体
  * （内置 Explore / Plan / general-purpose + 项目 / 用户 / 插件里的自定义智能体）。
- * 开关统一一份记录（POST /api/agents 传 { name, enabled }，状态见 SubagentState.disabledAgents）。
+ * 开关统一一份记录（patch.agents 传 { [name]: enabled }，状态见 SubagentState.disabledAgents）。
  */
 export interface SubagentTypeInfo {
   name: string;

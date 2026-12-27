@@ -72,7 +72,6 @@ function sameSet(a: readonly string[], b: readonly string[]): boolean {
 
 /**
  * 把补丁叠加到一份快照上，返回新快照（不修改入参）。
- * 规则沿用 manager.setToolEnabled：
  * - 委派辅助工具跟随 delegate，单独禁用（enabled=false）会被忽略；
  * - 重新启用 delegate 时顺手清除历史残留的委派辅助工具停用项；
  * - disabledTools / disabledAgents 保持原有顺序，新停用项追加在末尾并去重。

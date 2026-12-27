@@ -2005,11 +2005,12 @@ describe('HTTP 路由与 Manager codex 路线选择', () => {
       expect(models.models[0].efforts).toContain('ultra');
 
       // 设置 codex 委派路线（含 ultra）
-      const postRes = await fetch(`${base}/api/subagents`, {
+      const postRes = await fetch(`${base}/api/tool-profile`, {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
         body: JSON.stringify({
-          delegate: { default: { backend: 'codex', group: 'codex', model: 'gpt-5', effort: 'ultra' } },
+          apply: 'live',
+          patch: { subagents: { delegate: { default: { backend: 'codex', group: 'codex', model: 'gpt-5', effort: 'ultra' } } } },
         }),
       });
       expect(postRes.status).toBe(200);

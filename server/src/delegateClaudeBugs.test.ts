@@ -246,17 +246,17 @@ process.stdin.on('end', () => {
     });
 
     // 1. 切到 claude：liveApply 收到用户停用项（原生子代理工具由 V2MainEngine / appResources.nativeSubagentTools 统一合并）
-    await m.setSubagents(delegateCfg('claude'));
+    await m.applyToolProfile({ subagents: delegateCfg('claude') }, 'live');
     expect(pushedDenies.at(-1)).toEqual(['SendMessage', 'NotebookEdit']);
     expect(pushedDenies.at(-1)).not.toContain('TaskStop');
     expect(pushedDenies.at(-1)).not.toContain('Monitor');
 
     // 2. 切到 agy：同样保留用户停用项
-    await m.setSubagents(delegateCfg('agy'));
+    await m.applyToolProfile({ subagents: delegateCfg('agy') }, 'live');
     expect(pushedDenies.at(-1)).toEqual(['SendMessage', 'NotebookEdit']);
 
     // 3. 切回 claude：仍然只有固定委派一侧，用户停用项保留
-    await m.setSubagents(delegateCfg('claude'));
+    await m.applyToolProfile({ subagents: delegateCfg('claude') }, 'live');
     expect(pushedDenies.at(-1)).toEqual(['SendMessage', 'NotebookEdit']);
 
     // 旧快照显式停用 delegate 时：deny 保留 delegate（不回退原生）
@@ -371,18 +371,18 @@ process.stdin.on('end', () => {
     });
 
     // 先发起第一次切换（delegate）并等待它进入在途的 apply_flag_settings
-    const p1 = m.setSubagents({
+    const p1 = m.applyToolProfile({ subagents: {
       ...structuredClone(DEFAULT_SUBAGENTS),
       delegate: { default: { backend: 'claude', group: 'claude', model: null, effort: null } },
-    });
+    } }, 'live');
     await new Promise((r) => setTimeout(r, 10));
     expect(resolvers).toHaveLength(1);
 
     // p1 仍在 await 期间并发发起第二次切换（agy）：串行链应让 p2 排队，不并发发出第二个 request
-    const p2 = m.setSubagents({
+    const p2 = m.applyToolProfile({ subagents: {
       ...structuredClone(DEFAULT_SUBAGENTS),
       delegate: { default: { backend: 'agy', group: 'agy', model: null, effort: null } },
-    });
+    } }, 'live');
     await new Promise((r) => setTimeout(r, 10));
     expect(resolvers).toHaveLength(1);
     resolvers.shift()!();

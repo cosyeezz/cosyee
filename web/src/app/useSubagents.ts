@@ -276,7 +276,7 @@ export function useSubagents(
     scope.pendingSaves++;
     scope.waiting = true;
     setSubagents((prev) => (prev ? overlaySubagentState(prev, c) : prev));
-    api.saveSubagents(c, cwd)
+    api.applyToolProfile({ subagents: c }, 'live', sessionId, cwd)
       .then((r) => {
         if (!scope.active || scope.connection !== connection) return;
         scope.pendingSaves--;
@@ -291,7 +291,7 @@ export function useSubagents(
         flash(`保存子代理设置失败：${errText(e)}`);
         void fetchSubagents();
       });
-  }, [scope, connection, cwd, flash, fetchSubagents, settle]);
+  }, [scope, connection, sessionId, cwd, flash, fetchSubagents, settle]);
 
   const toggleAgent = useCallback((name: string, enabled: boolean): Promise<boolean> => {
     if (!scope.active || scope.connection !== connection) return Promise.resolve(false);
@@ -305,7 +305,7 @@ export function useSubagents(
       const rest = cur.filter((n) => n !== name);
       return { ...prev, disabledAgents: enabled ? rest : [...rest, name] };
     });
-    return api.setAgent(name, enabled)
+    return api.applyToolProfile({ agents: { [name]: enabled } }, 'live', sessionId, cwd)
       .then((r) => {
         if (!scope.active || scope.connection !== connection) return true;
         scope.pendingSaves--;
@@ -326,7 +326,7 @@ export function useSubagents(
         void fetchSubagents();
         return false;
       });
-  }, [scope, connection, flash, fetchSubagents]);
+  }, [scope, connection, sessionId, cwd, flash, fetchSubagents]);
 
   return {
     subagents: !enabled || authLostRef?.current ? null : scope.mounted ? subagents : scope.confirmed,

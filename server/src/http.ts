@@ -104,7 +104,7 @@ import { RdpStatsSampler } from './tailnet/rdpStats.js';
 import { RdpOutgoingMonitor, resolveHostSessions } from './tailnet/rdpOutgoing.js';
 import { shortMachineName, type CollabPeers } from './collab/peers.js';
 import { parseMailEnvelope, verifyMailSource, type Mailbox } from './collab/mailbox.js';
-import { COMPACT_WINDOW_MAX, COMPACT_WINDOW_MIN, HttpError, SKILL_NAME_RE, TOOL_NAME_RE, AGENT_NAME_RE, parseSubagents, sanitizeCompactWindow } from './workspaces.js';
+import { COMPACT_WINDOW_MAX, COMPACT_WINDOW_MIN, HttpError, SKILL_NAME_RE, sanitizeCompactWindow } from './workspaces.js';
 import { DesignApplyError, designApply, designCheck, designDelete, designInit, designOverview, designPut } from './uiDesign/designApi.js';
 import { boardCodegen, boardDelete, boardGet, boardList, boardPut } from './uiDesign/boardApi.js';
 import { scheduleRoutes, TOOLKIT_SCHEDULE_PREFIX, UI_SCHEDULE_PREFIX } from './scheduler/routes.js';
@@ -471,16 +471,6 @@ export function createHandler(deps: HttpDeps) {
       liveDelegateIndex: (id) => deps.manager.liveDelegateIndex?.(id) ?? [],
     });
   const lock = new PickLock();
-  /** 串行化会推送 permissions.deny 的写接口（/api/subagents、/api/tools、/api/agents），避免并发切换导致下发或缓存乱序 */
-  let denyChain: Promise<void> = Promise.resolve();
-  const serializeDeny = <T>(fn: () => Promise<T>): Promise<T> => {
-    const run = denyChain.then(fn, fn);
-    denyChain = run.then(
-      () => {},
-      () => {},
-    );
-    return run;
-  };
 
   /** 子代理状态带上「CLI 版本自上次探测后变了」的后端；读版本失败不影响主体 */
   const withProbeStale = async (state: SubagentState): Promise<SubagentState> => {
@@ -3666,34 +3656,6 @@ export function createHandler(deps: HttpDeps) {
       return sendJson(res, 200, { ok: true });
     }
 
-    // 启用 / 停用一个内置工具（全局保存；运行中的会话立即拦截，新启动的会话直接看不到）
-    if (method === 'POST' && p === '/api/tools') {
-      const body = await readJson(req);
-      if (typeof body.name !== 'string' || !TOOL_NAME_RE.test(body.name)) throw new HttpError(400, '工具名不合法');
-      if (typeof body.enabled !== 'boolean') throw new HttpError(400, 'enabled 不合法');
-      const disabledTools = await serializeDeny(() => deps.manager.setToolEnabled(body.name, body.enabled));
-      return sendJson(res, 200, { ok: true, disabledTools });
-    }
-
-    // 开启 / 关闭一个委派角色（单份名单，过滤委派可见列表）；兼容旧客户端的 mode 字段
-    if (method === 'POST' && p === '/api/agents') {
-      const body = await readJson(req);
-      if (typeof body.name !== 'string' || !AGENT_NAME_RE.test(body.name)) throw new HttpError(400, '智能体名不合法');
-      if (typeof body.enabled !== 'boolean') throw new HttpError(400, 'enabled 不合法');
-      if (body.mode !== undefined && body.mode !== 'delegate' && body.mode !== 'native') {
-        throw new HttpError(400, '参数不合法');
-      }
-      // 旧 native 写请求不得被当作 Cosyee 角色修改：直接返回当前状态，不改任何配置
-      if (body.mode === 'native') {
-        const disabledAgents = await serializeDeny(async () => deps.manager.currentDisabledAgents());
-        return sendJson(res, 200, { ok: true, disabledAgents });
-      }
-      const disabledAgents = await serializeDeny(() =>
-        deps.manager.setAgentEnabled(body.name, body.enabled),
-      );
-      return sendJson(res, 200, { ok: true, disabledAgents });
-    }
-
     // 自动压缩窗口（全局；null = 不覆盖）。运行中的会话立即生效，新启动的会话经 --settings 带上
     if (method === 'POST' && p === '/api/compact-window') {
       const body = await readJson(req);
@@ -3751,49 +3713,25 @@ export function createHandler(deps: HttpDeps) {
       return sendJson(res, 200, info);
     }
 
-    // 子代理配置与状态（全局：委派路线与隐藏名单）；提交后对运行中的会话立即推送 deny
-    if (p === '/api/subagents') {
+    if (method === 'GET' && p === '/api/subagents') {
       const cwd = q.get('cwd');
-      if (method === 'GET') {
-        const rawSid = q.get('sessionId');
-        if (rawSid !== null && rawSid !== '' && !isSafe(rawSid)) throw new HttpError(400, 'sessionId 不合法');
-        const state = deps.manager.subagentStateAsync
-          ? await deps.manager.subagentStateAsync(cwd, rawSid || undefined)
-          : deps.manager.subagentState(cwd, rawSid || undefined);
-        return sendJson(res, 200, await withProbeStale(state));
-      }
-      if (method === 'POST') {
-        const config = parseSubagents(await readJson(req));
-        if (!config) throw new HttpError(400, '子代理配置不合法');
-        const state = await serializeDeny(() => deps.manager.setSubagents(config, cwd));
-        return sendJson(res, 200, { ok: true, state: await withProbeStale(state) });
-      }
+      const rawSid = q.get('sessionId');
+      if (rawSid !== null && rawSid !== '' && !isSafe(rawSid)) throw new HttpError(400, 'sessionId 不合法');
+      const state = deps.manager.subagentStateAsync
+        ? await deps.manager.subagentStateAsync(cwd, rawSid || undefined)
+        : deps.manager.subagentState(cwd, rawSid || undefined);
+      return sendJson(res, 200, await withProbeStale(state));
     }
 
     // 工具 / 子代理设置统一提交接口：按 apply（new / live / session）生效
     if (method === 'POST' && p === '/api/tool-profile') {
       const body = await readJson(req);
-      const apply = body.apply;
-      if (apply !== 'new' && apply !== 'live' && apply !== 'session') {
-        throw new HttpError(400, 'apply 只能是 new、live 或 session');
-      }
-      if (!body.patch || typeof body.patch !== 'object' || Array.isArray(body.patch)) {
-        throw new HttpError(400, 'patch 不合法');
-      }
-      let sessionId: string | undefined;
-      if (body.sessionId !== undefined && body.sessionId !== null) {
-        if (typeof body.sessionId !== 'string' || !isSafe(body.sessionId)) {
-          throw new HttpError(400, 'sessionId 不合法');
-        }
-        sessionId = body.sessionId;
-      }
-      if (apply === 'session' && !sessionId) {
-        throw new HttpError(400, 'apply 为 session 时必须提供 sessionId');
+      const sessionId = body.sessionId ?? undefined;
+      if (sessionId !== undefined && (typeof sessionId !== 'string' || !isSafe(sessionId))) {
+        throw new HttpError(400, 'sessionId 不合法');
       }
       const cwd = typeof body.cwd === 'string' && body.cwd.trim() ? body.cwd : undefined;
-      const result = await serializeDeny(() =>
-        deps.manager.applyToolProfile(body.patch as ToolProfilePatch, apply, sessionId, cwd),
-      );
+      const result = await deps.manager.applyToolProfile(body.patch as ToolProfilePatch, body.apply, sessionId, cwd);
       return sendJson(res, 200, { ok: true, ...result, state: await withProbeStale(result.state) });
     }
     if (method === 'GET' && p === '/api/delegate/models' && deps.delegateModels) {

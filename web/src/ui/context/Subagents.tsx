@@ -1,5 +1,5 @@
 // 上下文栏最底部的「子代理」：Cosyee 委派工具（默认路线 + 每个代理类型可单独指定账号、模型与思考强度）。
-// 全局设置（GET / POST /api/subagents），改动对运行中的会话立即生效。
+// 读取 GET /api/subagents，草稿按所选范围提交到 POST /api/tool-profile。
 import { Fragment, memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { createPortal } from 'react-dom';
 import {
@@ -57,7 +57,7 @@ export interface SubagentsProps {
   sessionAgents?: readonly string[];
   /** 老服务端没给 state.disabledAgents 时兜底（来自 usage.disabledAgents；兼容旧版数组或按模式分组对象） */
   fallbackDisabledAgents?: readonly string[] | { readonly native?: readonly string[]; readonly delegate?: readonly string[] };
-  /** 开关代理类型（POST /api/agents）；不传则开关只读 */
+  /** 开关代理类型；不传则开关只读 */
   onToggleAgent?: (name: string, enabled: boolean) => void;
   /** 「CLI 已更新」提示里的按钮：打开新会话并把这段文字填进输入框；不传则不显示按钮 */
   onStartInNewSession?: (text: string) => void;
