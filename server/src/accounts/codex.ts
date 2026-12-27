@@ -346,7 +346,8 @@ export class CodexAccounts implements CodexAccountSource {
       const place = this.deps.store.accountDb.placeOf({ family: 'codex', id });
       if (place === 'vm' || (host && place === 'host')) return id;
     }
-    if (host && this.isDefaultVisible() && this.deps.store.accountDb.placeOf({ family: 'codex', id: DEFAULT_ID }) === 'host') return DEFAULT_ID;
+    if (host && this.isDefaultVisible() && !this.deps.store.isAccountDisabled('codex', DEFAULT_ID)
+      && this.deps.store.accountDb.placeOf({ family: 'codex', id: DEFAULT_ID }) === 'host') return DEFAULT_ID;
     return this.firstUsableAccount(undefined, host) ?? DEFAULT_ID;
   }
 

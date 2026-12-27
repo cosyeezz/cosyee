@@ -70,6 +70,15 @@ describe('AccountSnapshotIndex', () => {
     const later = { ...unset, revision: 2 };
     auto.apply(event(later, { keys: [], projectionFamilies: ['codex'] }), later);
     expect(auto.activeId('codex')).toBe('host');
+    // 虚拟机账号还没读到登录状态时照样可以做默认；明确未登录的不行。
+    families.codex!.installed = false;
+    const pick = (observation: AccountRecord['observation']) => {
+      const rows = records.slice(0, 2).map(a => a.place === 'vm' ? { ...a, observation } : a);
+      return new AccountSnapshotIndex({ ...state(rows), active: unset.active }, { families: () => families }).activeId('codex');
+    };
+    expect(pick(undefined)).toBe('vm');
+    expect(pick(mergeObservation('codex', undefined, { at: 10 }))).toBe('vm');
+    expect(pick(mergeObservation('codex', undefined, { at: 10, login: { status: 'loggedOut' } }))).not.toBe('vm');
     // 没有虚拟机账号时，没装也维持原有选择。
     families.codex!.installed = false;
     expect(new AccountSnapshotIndex(state(records.slice(0, 1)), { families: () => families }).activeId('codex')).toBe('host');

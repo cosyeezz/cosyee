@@ -416,7 +416,9 @@ export class AccountSnapshotIndex {
       const a = this.records.get(key);
       if (!a || !present(a)) continue;
       const local = a.family === 'claude' || a.family === 'codex';
-      const logged = this.loggedIn(a);
+      // 虚拟机停机时补不了登录观测，没读到不等于没登录，与账号管理器一致。
+      const logged = this.loggedIn(a) || (PER_PLACE.has(a.family) && a.place === 'vm'
+        && (a.observation?.login.status ?? 'unknown') === 'unknown');
       const priority = !this.usable(a) || (local && !logged) ? undefined
         : a.id === 'default' ? -1 : a.family === 'pi' && !logged ? 1 : 0;
       this.activePool.get(a.family)!.set(key, a.position, priority);
