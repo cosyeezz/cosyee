@@ -962,7 +962,8 @@ export class SessionMailbox extends DeliveryLane implements Mailbox {
     const liveEnvWait = !isolated && this.liveEnvNeedsWait(sessionId);
     const memHolds = this.sessionHolds.get(sessionId);
 
-    for (const item of isolated ? this.store.readableInputs(sessionId) : this.store.pending(sessionId, true)) {
+    const inputs = isolated ? this.store.readableInputs(sessionId) : this.store.pending(sessionId, true);
+    for (const item of inputs) {
       if (blockedIds.has(item.messageId)) continue;
       const reasons = new Set<HoldReason>(readItemHoldReasons(item));
       if (memHolds) {
@@ -983,12 +984,11 @@ export class SessionMailbox extends DeliveryLane implements Mailbox {
     }
 
     // 复用业务帧已读出的逐条原因，避免为摘要再查收据和持久队列。
-    if (observe) {
-      const holds = new Set(memHolds);
-      for (const entry of out) for (const reason of entry.heldReasons) holds.add(reason);
-      if (liveEnvWait) holds.add('env');
-      const pending = out.length > 0 || isolated;
-      observe(pending, pending ? normalizeReasons(holds) : []);
+    // 隔离时 readableInputs 过滤了坏行，不能代替目录批读。
+    if (observe && !isolated) {
+      const holds = this.recordedHoldReasons(sessionId, inputs);
+      if (liveEnvWait && !holds.includes('env')) holds.push('env');
+      observe(out.length > 0, holds);
     }
     return out;
   }

@@ -759,6 +759,7 @@ export class Manager {
   private drafts = new Set<string>();
   /** 按会话持有的动态压缩顾问（跨进程重建保留） */
   private readonly compression = new CompressionHost(id => {
+    this.changed(id);
     this.emitQueue(id);
     this.activeHandoffs.get(id)?.wake?.();
   });
@@ -1092,8 +1093,8 @@ export class Manager {
         return runner;
       },
       onQueueChange: id => {
-        this.emitQueue(id);
         this.changed(id);
+        this.emitQueue(id);
         this.activeHandoffs.get(id)?.wake?.();
       },
       onQueueEmpty: id => {
@@ -2764,6 +2765,8 @@ export class Manager {
   // ───────────── 排队消息 / 回退 ─────────────
 
   private emitQueue(id: string): void {
+    // 读取失败或隔离过滤了坏记录时，不能沿用上次的待投递结论。
+    this.coordinator.invalidateQueue(id);
     this.emit(id, { t: 'queue', sessionId: id, compression: this.compression.snapshot(id),
       items: this.dual.local.mailbox.queue(id, (pending, holds) => this.coordinator.recordQueue(id, pending, holds)) });
   }
@@ -4098,11 +4101,11 @@ export class Manager {
           }
           if (running) this.cwdOf.set(id, cwd);
           // 状态点变化经 DotState.onChange 同步置顶（开始执行 → 自动置顶；状态消失 → 从此刻起计 15 分钟）
-          const wasDot = this.dots.setRunning(id, running, previousStatus);
+          this.dots.setRunning(id, running, previousStatus);
           previousStatus = status;
           this.emit(id, error ? { t: 'status', sessionId: id, status, error } : { t: 'status', sessionId: id, status });
           if (!running) this.activeHandoffs.get(id)?.wake?.();
-          if (wasDot) this.changed(id, cwd);
+          this.changed(id, cwd);
         },
         onPhase: (phase, toolUseId) => {
           const other = this.runners.get(id);
@@ -6607,6 +6610,7 @@ export class Manager {
   private updateHandoff(id: string, active: ActiveHandoff, info: HandoffProgress): void {
     if (this.activeHandoffs.get(id) !== active) return;
     active.info = info;
+    this.changed(id, active.cwd);
     this.emit(id, { t: 'handoff', sessionId: id, info });
   }
 
@@ -6616,6 +6620,7 @@ export class Manager {
     // 信箱重放可能早于启动计划。确认落盘前保留 active，避免计划把即将结束的交接重新扣住。
     if (info?.state === 'done' && active.finishing) return;
     this.activeHandoffs.delete(id);
+    this.changed(id, active.cwd);
     this.releaseHandoffPause(id, active);
     active.jobs.endWrapUp();
     if (!this.shuttingDown) {
@@ -6665,6 +6670,7 @@ export class Manager {
         msgId: data.msgId, toId: data.toId, notifications: data.notifications,
       };
       this.activeHandoffs.set(id, active);
+      this.changed(id, active.cwd);
       this.coordinator.takeFlow(id, 'handoff');
       if (step === 'done' || mail === 'done') this.handoffDelivery(id, data.msgId!, data.toId!);
       else if (mail !== 'pending') this.failHandoff(id, active, mail!.error);
@@ -6879,6 +6885,7 @@ export class Manager {
     };
     jobs.beginWrapUp();
     this.activeHandoffs.set(id, active);
+    this.changed(id, cwd);
     this.coordinator.syncFlowHolds(id);
     const choices = [req.organize, req.target];
     const loaded = new Set<string>();
@@ -7058,6 +7065,7 @@ export class Manager {
     };
     const runtime: QuotaCompactRuntime = { snapshot };
     this.quotaCompacts.set(id, runtime);
+    this.changed(id);
     this.coordinator.syncFlowHolds(id);
     const original: StopInfo = { ...stop, error: undefined };
     runtime.held = this.stops.replaceIfCurrent(id, stop, { ...original, state: 'compacting', quotaCompact: snapshot });
@@ -7174,7 +7182,10 @@ export class Manager {
       }
       return result;
     } finally {
-      if (this.quotaCompacts.get(id) === runtime) this.quotaCompacts.delete(id);
+      if (this.quotaCompacts.get(id) === runtime) {
+        this.quotaCompacts.delete(id);
+        this.changed(id);
+      }
       this.coordinator.syncFlowHolds(id);
       this.activeHandoffs.get(id)?.wake?.();
       this.coordinator.recovery.releaseRecovery(id);
@@ -7191,6 +7202,7 @@ export class Manager {
       }
       const runtime = { snapshot: info.quotaCompact, held: info };
       this.quotaCompacts.set(id, runtime);
+      this.changed(id, info.cwd);
       this.coordinator.syncFlowHolds(id);
       if (info.cwd) this.cwdOf.set(id, info.cwd);
       void this.finishQuotaCompact(id, info, runtime, '服务重启已切回原账号，压缩已中断');

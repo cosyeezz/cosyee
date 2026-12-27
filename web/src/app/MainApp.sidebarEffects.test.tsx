@@ -334,6 +334,9 @@ describe('主会话轮末额度', () => {
     await emit({ ...change, seq: 9, scopes: ['deleted', 'pins'] });
     expect(requests()).toEqual(['/api/deleted', '/api/pins']);
     fetches.mockClear();
+    await emit({ ...change, seq: 10, items: [], scopes: ['workspaces', 'pins', 'deleted', 'stage'] });
+    expect(requests()).toEqual(paths);
+    fetches.mockClear();
     await emit({ ...change, epoch: 'b', seq: 1 });
     expect(requests()).toEqual(paths);
   });

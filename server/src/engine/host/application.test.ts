@@ -113,6 +113,11 @@ it.each([false, true])('待答、重复上报、运行直接退出和关闭中�
     expect(dots.onChange).toHaveBeenCalledOnce();
     dots.setAttention(id, true);
     expect(manager.coordinator.state(id)).toBe('waiting-user');
+    const changed = vi.spyOn(manager.changes, 'session');
+    (runner as any).idle();
+    expect(dots.dot(id)).toBe('attention');
+    expect(changed).toHaveBeenCalledWith(id, dir);
+    runner.start();
     dots.setAttention(id, false);
     if (replace) {
       manager['createEngine'] = () => make(true);
@@ -229,6 +234,31 @@ it('待答点不变时，后台开始和结束都通知对应目录；只在新�
       expect(send).toHaveBeenCalledWith(expect.objectContaining({ t: 'sessions.changed', dirs: [dir], scopes: [] }));
     }
   } finally { pins!.dispose(); await manager.shutdown(); await dual.dispose(); }
+});
+
+it('压缩与交接开始、阶段变化和结束不依赖运行点通知', async () => {
+  const { manager, dual, dir } = fixture(false, true);
+  const send = vi.fn();
+  try {
+    manager['cwdOf'].set(id, dir);
+    manager.addClient({ send });
+    const check = (phase: string) => {
+      expect(manager.coordinator.cachedState(id)).toBe(phase);
+      manager.changes.flush();
+      expect(send).toHaveBeenCalledWith(expect.objectContaining({ t: 'sessions.changed', dirs: [dir] }));
+      send.mockClear();
+    };
+    manager['compression'].apply(id, { origin: 'manual', phase: 'compact', startedAt: 1 });
+    check('compacting');
+    manager['compression'].finish(id);
+    check('idle');
+    const active = { cwd: dir, jobs: { endWrapUp() {} }, info: { state: 'wrapping' } } as never;
+    manager['activeHandoffs'].set(id, active);
+    manager['updateHandoff'](id, active, { state: 'preparing' });
+    check('handing-off');
+    manager['endHandoff'](id, active);
+    check('idle');
+  } finally { await manager.shutdown(); await dual.dispose(); }
 });
 
 it('仅队列暂扣改变 phase，状态点不变也发布', async () => {

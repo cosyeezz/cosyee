@@ -52,7 +52,11 @@ class SessionCoordinator extends Drains implements Pick<Coordinator, 'state' | '
     return this.queues.has(id) ? this.phase(id, this.queues.get(id)) : undefined;
   }
 
-  recordQueue(id: string, pending: boolean | undefined, holds?: PhaseFacts['holds']) {
+  invalidateQueue(id: string) {
+    this.queues.delete(id);
+  }
+
+  recordQueue(id: string, pending: boolean, holds: PhaseFacts['holds']) {
     this.queues.delete(id);
     this.queues.set(id, pending ? holds : undefined);
     if (this.queues.size > 2000) this.queues.delete(this.queues.keys().next().value!);

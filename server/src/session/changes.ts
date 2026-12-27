@@ -70,7 +70,10 @@ export class SessionChanges {
       }
       if (row && dirty.size <= 20) items.push(row);
       else if (cwd || row) dirs.add(cwd || row!.cwd);
-      else scopes.add('pins');
+      else {
+        // 无法定位时四个集合一起失效，页面同时重查所有已加载目录。
+        for (const scope of ['pins', 'stage', 'deleted', 'workspaces'] as const) scopes.add(scope);
+      }
     }
     if (items.length || dirs.size || scopes.size) {
       this.publish({ t: 'sessions.changed', epoch, seq: ++seq,

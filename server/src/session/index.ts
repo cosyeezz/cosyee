@@ -140,9 +140,9 @@ class SessionReader {
   }
 
   /** 账号与进行中的单会话账号切换字段 */
-  private accountField(id: string): Pick<SessionSummary, 'account' | 'accountMissing' | 'accountSwitching'> {
-    const a = this.deps.accountOf?.(id);
-    const missing = this.deps.accountMissingOf?.(id);
+  private accountField(id: string, cached?: Pick<SessionSummary, 'account' | 'accountMissing'>): Pick<SessionSummary, 'account' | 'accountMissing' | 'accountSwitching'> {
+    const a = cached ? cached.account : this.deps.accountOf?.(id);
+    const missing = cached ? cached.accountMissing : this.deps.accountMissingOf?.(id);
     const switching = this.deps.accountSwitchingOf?.(id);
     return {
       ...(a ? { account: a } : {}),
@@ -200,6 +200,7 @@ class SessionReader {
       title: '',
       lastActiveAt: Date.now(),
       ...this.deps.dots.indicators(id, state(id)),
+      ...(this.deps.actionableStop?.(id) ? { actionableStop: true } : {}),
       ...(this.deps.isDraft?.(id) ? { draft: true as const } : {}),
       pinned: this.deps.pinKind?.(id) ?? null,
       ...this.accountField(id),
@@ -223,8 +224,8 @@ class SessionReader {
     return createdBy ? { createdBy } : {};
   }
 
-  private talkField(id: string, scan?: Scan): Pick<SessionSummary, 'talk'> {
-    return scan?.talk || this.deps.hasTalk?.(id) ? { talk: true } : {};
+  private talkField(id: string, scan?: Scan, cached?: Pick<SessionSummary, 'talk'>): Pick<SessionSummary, 'talk'> {
+    return scan?.talk || (cached ? cached.talk : this.deps.hasTalk?.(id)) ? { talk: true } : {};
   }
 
   private planField(id: string): Pick<SessionSummary, 'plan' | 'planHandoffs' | 'planFrom' | 'origin'> {
@@ -252,9 +253,8 @@ class SessionReader {
   private summary = (id: string, cwd: string, title: string, lastActiveAt: number, scan: Scan, phase: SessionPhase,
     cached?: Pick<SessionSummary, 'account' | 'accountMissing' | 'talk'>): SessionSummary => {
     // 账号可用性可能探测文件，互动标记会查协作库；推送只读上次查询的结果。
-    const account = cached ? { account: cached.account, accountMissing: cached.accountMissing,
-      accountSwitching: this.deps.accountSwitchingOf?.(id) } : this.accountField(id);
-    const talk = cached ? { talk: scan.talk || cached.talk || undefined } : this.talkField(id, scan);
+    const account = this.accountField(id, cached);
+    const talk = this.talkField(id, scan, cached);
     if (!cached) {
       this.facts.delete(id);
       this.facts.set(id, { account: account.account, accountMissing: account.accountMissing, talk: talk.talk,

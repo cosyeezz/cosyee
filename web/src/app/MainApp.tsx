@@ -1470,6 +1470,7 @@ export function MainApp() {
       if (result === 'old') return;
       if (result === 'reset') return refreshSidebar();
       const scopes = new Set(m.scopes);
+      if (scopes.size === 4) return refreshSidebar();
       for (const dir of new Map(m.dirs.map(d => [pathKey(d), d])).values()) {
         if (samePath(dir, cwd) || wsListRef.current.some(w => samePath(w.path, dir)) || samePath(dir, collabDirRef.current)) {
           void loadSessions(dir);

@@ -93,6 +93,18 @@ function deferred() {
 }
 
 describe('摘要请求与本地写入', () => {
+  it('仅 phase 改变也替换对应行，不请求目录', async () => {
+    const { get } = mount();
+    const read = vi.spyOn(api, 'sessions').mockResolvedValueOnce([row]);
+    await act(async () => { await get().loadSessions('/a'); });
+    const before = get().readSummary(row.id);
+    act(() => { get().receive({ t: 'sessions.changed', epoch: 'first', seq: 1,
+      items: [{ ...row, phase: 'handing-off' }], dirs: [], scopes: [] }); });
+    expect(get().readSummary(row.id)).not.toBe(before);
+    expect(get().readSummary(row.id)).toEqual({ ...row, phase: 'handing-off' });
+    expect(read).toHaveBeenCalledOnce();
+  });
+
   it('批次与本地请求票独立，完整行清字段，不新增成员，重连作废请求', async () => {
     const { get } = mount();
     const rows = Array.from({ length: 1000 }, (_, i) => ({ ...row, id: String(i), accountMissing: true }));

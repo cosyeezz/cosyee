@@ -247,10 +247,12 @@ export interface SessionsChanged {
   /** 完整摘要，缺省字段表示已清除；集合成员只由重拉决定。 */
   items: SessionSummary[];
   dirs: string[];
+  /** 四项同时失效表示整体校正，含已加载目录。 */
   scopes: SessionScope[];
 }
 
 export interface SessionSummary {
+  /** 有可操作的停止记录（非 retrying、compacting）；缺省为否，待答点可能遮住停止点。 */
   actionableStop?: boolean;
   /** 服务端协调阶段；与运行点区分，排队不等于正在执行。 */
   phase: SessionPhase;
