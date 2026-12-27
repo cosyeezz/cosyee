@@ -160,7 +160,7 @@ async function watched(count = 2) {
   expect(await sessions.list(cwd)).toHaveLength(count);
   const read = () => sessions.cachedSummary('a', cwd);
   const frames: SessionsChanged[] = [];
-  const changes = new SessionChanges(read, f => frames.push(f));
+  const changes = new SessionChanges(read, f => frames.push(f), undefined, sessions.cachedCwd);
   const stale = async () => {
     await vi.waitFor(() => expect(read()?.verify).toBeTypeOf('function'), { interval: 2 });
     changes.session('a', cwd);
@@ -172,6 +172,26 @@ async function watched(count = 2) {
   };
   return { file, sessions, dots, changes, frames, append, stale };
 }
+
+it.each([true, false])('核验中再次标脏，移动时不发旧行，同目录现读：移动=%s', async moved => {
+  const { changes, frames, dots, append } = await watched();
+  await append(1);
+  changes.scope('pins');
+  const first = changes.flush();
+  changes.session('a', moved ? 'other' : cwd);
+  setTestRunning(dots, 'a', true);
+  await first;
+  expect(frames[0]).toMatchObject({ items: moved ? [] : [{ id: 'a', running: true }], scopes: ['pins'] });
+  await changes.flush();
+  expect(frames[1]).toMatchObject(moved ? { dirs: [cwd, 'other'], items: [] } : { items: [{ id: 'a', running: true }] });
+});
+
+it('同目录后读行失败时撤回已读行', () => {
+  const frames: SessionsChanged[] = [];
+  const changes = new SessionChanges(id => ({ read: () => id === 'a' ? row(id, cwd) : null }), f => frames.push(f));
+  changes.session('a', cwd); changes.session('b', cwd); changes.flush();
+  expect(frames).toMatchObject([{ items: [], dirs: [cwd] }]);
+});
 
 it('真实监听失效后只核验写过的 JSONL，发布最新标题、时间和状态', async () => {
   const { file, changes, frames, dots, append } = await watched();
@@ -251,7 +271,7 @@ it('同目录另一条缺缓存时不启动单文件核验', async () => {
   const changes = new SessionChanges(id => id === 'a' ? { verify, read: () => row(id) } : null, f => frames.push(f));
   changes.session('a', cwd);
   changes.session('cold', cwd);
-  await changes.flush();
+  expect(changes.flush()).toBeUndefined();
   expect(verify).not.toHaveBeenCalled();
   expect(frames).toMatchObject([{ items: [], dirs: [cwd] }]);
 });

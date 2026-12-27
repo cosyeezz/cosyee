@@ -195,14 +195,14 @@ export class Trash {
       // remains held until sidecars, bindings and in-memory state are gone.
       if (this.preparePurge) guard = await this.preparePurge([...ids]);
       ensureIdle();
-      for (const [i, sid] of ids.entries()) {
+      // 全组通知所需的元数据先读完；任一读取失败时还没有删文件。
+      const members = ids.map(sid => ({ sid, cwd: this.store.state.deleted[sid]!.cwd, stage: !!this.store.getSkillOptSession(sid) }));
+      for (const [i, { sid, cwd, stage }] of members.entries()) {
         const target = paths[i];
         if (target) {
           await fs.promises.rm(target.side, { recursive: true, force: true });
           await fs.promises.rm(target.file, { force: true });
         }
-        const cwd = this.store.state.deleted[sid]!.cwd;
-        const stage = !!this.store.getSkillOptSession(sid);
         guard?.remove(sid, cwd);
         this.clearPurged(sid);
         onPurged?.(sid, cwd, stage);

@@ -79,10 +79,13 @@ it('全局排空开始、撤销各刷新一次已列目录，仅 hold 不刷新'
   try {
     for (const cwd of [dir, dir, join(dir, 'other')]) await manager['sessions'].list(cwd);
     const change = vi.spyOn(manager.changes, 'structure');
+    const scopes = vi.spyOn(manager.changes, 'scope');
     manager.coordinator.setHoldForRestart(true); manager.coordinator.cancelDrainSessions();
     expect(change).not.toHaveBeenCalled();
     await manager.coordinator.drainSessions();
+    await manager.coordinator.drainSessions();
     manager.coordinator.cancelDrainSessions(); manager.coordinator.cancelDrainSessions();
+    expect.soft(scopes.mock.calls).toEqual([['pins', 'stage'], ['pins', 'stage']]);
     expect(change.mock.calls).toEqual([[dir], [join(dir, 'other')], [dir], [join(dir, 'other')]]);
   } finally { await manager.shutdown(); await dual.dispose(); }
 });

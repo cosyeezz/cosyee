@@ -654,10 +654,13 @@ async function assembleServer(
     delegateEntries: (id, toolUseId) => delegateRecord.read(id, toolUseId),
     delegateUsages: (id) => delegateRecord.listUsage(id),
     // 会话实际账号 id（有绑定且账号已移除时保留原绑定 id 并标 accountMissing；未知引擎不落回 Claude 账号）
-    accountOf: (id) => {
+    accountBinding: id => sessionStore.binding(id),
+    accountOf: (id, batch) => {
       const b = sessionStore.binding(id);
-      if (!isMainEngineId(b.engine)) return b.accountId ?? null;
-      return b.accountId ?? (accounts ? accounts.sessionAccountState(id).id : null);
+      if (b.accountId || !isMainEngineId(b.engine)) return b.accountId ?? null;
+      if (!batch) return accounts?.activeId() ?? null;
+      if (batch.active === undefined) batch.active = accounts?.activeId() ?? null;
+      return batch.active;
     },
     accountMissingOf: (id) => {
       const b = sessionStore.binding(id);
@@ -668,7 +671,7 @@ async function assembleServer(
       if (b.engine === 'codebuddy') return !b.accountId || !codebuddyAccounts?.accountFor(b.accountId);
       if (b.engine === 'dsh') return !b.accountId || !dshAccounts?.accountFor(b.accountId);
       if (b.engine === 'kirocli') return !b.accountId || !kirocliAccounts.accountFor(b.accountId);
-      return accounts ? accounts.sessionAccountState(id).missing : false;
+      return b.accountId && accounts ? accounts.sessionAccountState(id).missing : false;
     },
     accountSwitchingOf: (id) => manager.pendingAccountSwitch(id),
     planOf: (id) => {

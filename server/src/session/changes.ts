@@ -1,10 +1,11 @@
 import { randomUUID } from 'node:crypto';
+import type { AccountBatch } from './index.js';
 import type { SessionScope, SessionsChanged, SessionSummary } from '@cosyee/shared';
 
 const epoch = randomUUID();
 let seq = 0;
 
-type Prepared = { read(): SessionSummary | null; verify?(signal: AbortSignal): Promise<boolean> };
+type Prepared = { read(accounts: AccountBatch): SessionSummary | null; verify?(signal: AbortSignal): Promise<boolean> };
 const concurrency = 4;
 const budgetMs = 100;
 
@@ -71,7 +72,7 @@ export class SessionChanges {
     this.dirty = new Map();
     this.dirs = new Set();
     this.scopes = new Set();
-    const jobs: { cwd: string; prepared: Prepared }[] = [];
+    const jobs: { id: string; cwd: string; prepared: Prepared }[] = [];
     const fallback = (cwd: string) => {
       if (cwd) dirs.add(cwd);
       else for (const scope of ['pins', 'stage', 'deleted', 'workspaces'] as const) scopes.add(scope);
@@ -81,7 +82,7 @@ export class SessionChanges {
       if (dirty.size > 20) { fallback(cwd); continue; }
       try {
         const prepared = this.prepare(id, cwd);
-        if (prepared) jobs.push({ cwd, prepared });
+        if (prepared) jobs.push({ id, cwd, prepared });
         else fallback(cwd);
       } catch { fallback(cwd); }
     }
@@ -90,10 +91,13 @@ export class SessionChanges {
       if (this.disposed) return;
       // 文件核验全部结束后才同步取事实，不能把等待前的旧行发给网页。
       const items: SessionSummary[] = [];
+      const accounts: AccountBatch = { states: new Map() };
       for (const job of jobs) {
+        const next = this.dirty.get(job.id);
+        if (next && next !== job.cwd) continue;
         if (pending.has(job) || dirs.has(job.cwd)) continue;
         try {
-          const row = job.prepared.read();
+          const row = job.prepared.read(accounts);
           if (row) items.push(row);
           else fallback(job.cwd);
         } catch { fallback(job.cwd); }

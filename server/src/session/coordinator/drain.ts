@@ -248,8 +248,9 @@ export class Drains {
   drainSessions(opts: { timeoutMs?: number } = {}): Promise<DrainSessionsResult> {
     if (this.closed) return Promise.resolve({ sessions: {}, timedOut: false, cancelled: true });
     if (this.all) return this.all;
+    const wasDraining = this.global.draining;
     this.global.draining = this.global.holding = true;
-    this.ports.drainingChanged?.();
+    if (!wasDraining) this.ports.drainingChanged?.();
     for (const id of this.ids()) this.syncFlowHolds(id);
     const sessions: DrainSessionsResult['sessions'] = {};
     let timedOut = false, cancelled = false;

@@ -1072,6 +1072,7 @@ export class Manager {
       delegateIds: () => this.delegateJobs.keys(),
       drainingChanged: () => {
         for (const dir of this.sessions?.listedDirs ?? []) this.changes.structure(dir);
+        this.changes.scope('pins', 'stage');
       },
       flush: id => { if (this.delegateJobs.has(id)) void this.flushPending(id, { allowSpawn: true }); },
       wake: id => {
@@ -7746,8 +7747,6 @@ export class Manager {
           to: target,
           forced,
         });
-        // 账号变了：侧栏摘要里的 account / 配置要刷新（不依赖 HTTP 路由的同步 / 异步分支）
-        this.changed(id, cwd);
         // 只有显式 run:true 才对停止记录里的原消息立即重试（空闲且没给 run 只改绑定）
         if (outcome === 'idle' && !hasPrompt) maybeRun();
         return { ok: true };

@@ -20,6 +20,8 @@ const CONCURRENCY = 16;
 /** 分支链最多往上追几层（防环、防无意义的深链） */
 const FORK_CHAIN_MAX = 20;
 
+export type AccountBatch = { states: Map<string, { id: string | null; missing: boolean }>; active?: string | null };
+
 export interface SessionDeps {
   transcripts: Transcripts;
   dots: DotState;
@@ -44,8 +46,9 @@ export interface SessionDeps {
   delegateUsages?(id: string): Promise<DelegateUsageRecord[]>;
   /** 选中翻译产生的逐次用量（单会话 sidecar，已按 point.id 合并）；没有返回空数组 */
   translateUsageOf?(id: string): CachePoint[];
+  accountBinding?(id: string): { engine: string; accountId?: string };
   /** 会话实际使用的账号 id（未启用多账号时返回 null / 不提供） */
-  accountOf?(id: string): string | null;
+  accountOf?(id: string, batch?: AccountBatch): string | null;
   /** 会话绑定了账号但该账号已不存在（被移除或隐藏的 default）时为 true */
   accountMissingOf?(id: string): boolean;
   /** 会话正在进行中的单会话账号切换摘要（无则返回 null） */
@@ -92,7 +95,7 @@ class SessionReader {
     const titles = this.deps.transcripts.titles.pinTitles(pins);
     const rows = await mapLimit(pins, CONCURRENCY, async ({ id, cwd }) =>
       (await this.get(id, cwd, state, titles)) ?? (this.deps.pins.isRunning(id) ? this.placeholder(id, cwd, state, true) : null));
-    return this.addTalk(rows.filter((row): row is SessionSummary => row !== null));
+    return this.finishBatch(rows.filter((row): row is SessionSummary => row !== null));
   }
 
   deleted() { return this.deps.trash.list(); }
@@ -140,9 +143,15 @@ class SessionReader {
   }
 
   /** 账号与进行中的单会话账号切换字段 */
-  private accountField(id: string): Pick<SessionSummary, 'account' | 'accountMissing' | 'accountSwitching'> {
-    const a = this.deps.accountOf?.(id);
-    const missing = this.deps.accountMissingOf?.(id);
+  private accountField(id: string, batch?: AccountBatch): Pick<SessionSummary, 'account' | 'accountMissing' | 'accountSwitching'> {
+    const binding = batch && this.deps.accountBinding?.(id);
+    const key = binding && `${binding.engine}:${binding.accountId ?? ''}`;
+    let account = key ? batch?.states.get(key) : undefined;
+    if (!account) {
+      account = { id: this.deps.accountOf?.(id, batch) ?? null, missing: !!this.deps.accountMissingOf?.(id) };
+      if (key) batch?.states.set(key, account);
+    }
+    const { id: a, missing } = account;
     const switching = this.deps.accountSwitchingOf?.(id);
     return {
       ...(a ? { account: a } : {}),
@@ -166,10 +175,13 @@ class SessionReader {
       state ??= this.deps.directoryState();
       return this.summary(id, cwd, title, at, scan, state(id), true);
     });
-    return this.addTalk(rows);
+    return this.finishBatch(rows);
   }
 
-  private addTalk(rows: SessionSummary[]) {
+  private finishBatch(rows: SessionSummary[]) {
+    // 文件读取全部结束才创建；账号可用性结论不跨 await 或请求。
+    const accounts: AccountBatch = { states: new Map() };
+    for (const row of rows) Object.assign(row, this.accountField(row.id, accounts));
     if (rows.length && this.deps.talkSessions) {
       const ids = this.deps.talkSessions(rows.map(row => row.id));
       for (const row of rows) if (ids.has(row.id)) row.talk = true;
@@ -180,10 +192,15 @@ class SessionReader {
   cachedCwd = (id: string) => this.deps.transcripts.cachedCwd(id);
 
   cachedSummary(id: string, cwd: string) {
-    return this.deps.transcripts.cachedSummary(id, cwd, (sid, dir, title, at, scan) => {
+    const prepared = this.deps.transcripts.cachedSummary(id, cwd, (sid, dir, title, at, scan) => {
       if (this.deps.isDeleted?.(id) || this.deps.isDraft?.(id)) return null;
-      return this.summary(sid, dir, title, at, scan, this.deps.phase(id));
+      return this.summary(sid, dir, title, at, scan, this.deps.phase(id), false, true);
     });
+    if (!prepared) return null;
+    return { verify: prepared.verify, read: (accounts?: AccountBatch) => {
+      const row = prepared.read();
+      return row && Object.assign(row, this.accountField(id, accounts));
+    } };
   }
 
   /** 单个会话的摘要（置顶区用）；文件不存在 / 没有消息 / 已删除返回 null。 */
@@ -210,7 +227,7 @@ class SessionReader {
       ...(this.deps.actionableStop?.(id) ? { actionableStop: true } : {}),
       ...(this.deps.isDraft?.(id) ? { draft: true as const } : {}),
       pinned: this.deps.pinKind?.(id) ?? null,
-      ...this.accountField(id),
+      ...(!batch && this.accountField(id)),
       engine: this.deps.engineOf?.(id),
       ...this.configField(id),
       ...this.planField(id),
@@ -258,13 +275,13 @@ class SessionReader {
 
 
   private summary = (id: string, cwd: string, title: string, lastActiveAt: number, scan: Scan, phase: SessionPhase,
-    batch = false): SessionSummary => {
+    batch = false, deferAccount = batch): SessionSummary => {
     return {
     id, cwd, title, lastActiveAt,
     ...this.deps.dots.indicators(id, phase),
     ...(this.deps.actionableStop?.(id) ? { actionableStop: true } : {}),
     pinned: this.deps.pinKind?.(id) ?? null,
-    ...this.accountField(id),
+    ...(!deferAccount && this.accountField(id)),
     engine: this.deps.engineOf?.(id),
     ...this.configField(id, scan),
     ...this.planField(id),

@@ -1,3 +1,5 @@
+import { Accounts } from '../accounts/index.js';
+import { AccountDatabase } from '../accounts/database.js';
 import type { StatementSync } from 'node:sqlite';
 import { CollabDb } from '../collab/db.js';
 import { SessionChanges } from './changes.js';
@@ -19,11 +21,16 @@ it('真实 SQLite：1/20/100/1000 行目录和置顶的标题、互动、信箱 
   const coord = createCoordinator({ runners: new Map(), mailbox: () => box, recovery: {}, retry: {},
     facts: () => ({}), flow: () => ({}) } as never);
   const ids: string[] = [];
+  const accountDb = new AccountDatabase({ file: ':memory:' });
+  let multi = false;
+  const boundAccount = (id: string) => multi && Number(id.slice(1)) % 2 ? 'second' : 'default';
+  const accounts = new Accounts({ store: { accountDb } as never, boundAccount, running: vi.fn(), stop: vi.fn(), onChanged: vi.fn() });
   let limit = 1000;
   const deps = { directoryState: () => coord.directoryState(), phase: (id: string) => coord.state(id),
-    hasTalk: (id: string) => db.hasLocalTurnForSession(id), accountOf: () => 'a', accountMissingOf: () => false,
+    hasTalk: (id: string) => db.hasLocalTurnForSession(id), accountOf: boundAccount, accountMissingOf: (id: string) => accounts.sessionAccountState(id).missing,
     pins: { list: () => ids.slice(0, limit).map(id => ({ id, cwd, kind: 'manual' as const })), isRunning: () => false } };
-  const { sessions } = open({ ...deps, talkSessions: list => db.localTurnSessions(list) });
+  const { sessions } = open({ ...deps, accountBinding: id => ({ engine: 'claude', accountId: boundAccount(id) }),
+    talkSessions: list => db.localTurnSessions(list) });
   const changes = new SessionChanges((id, dir) => sessions.cachedSummary(id, dir), f => {
     if (f.dirs.length) throw Error('热目录不应降级');
     JSON.stringify(f);
@@ -53,25 +60,29 @@ it('真实 SQLite：1/20/100/1000 行目录和置顶的标题、互动、信箱 
           return Reflect.apply(original, this, args);
         });
       });
-      const result: number[] = [];
-      for (const query of [() => sessions.list(cwd), () => sessions.pins()]) {
-        sql.length = 0;
-        const rows = await query();
-        expect(rows).toHaveLength(n);
-        expect(rows.every(r => r.talk && r.title === `标题${r.id}`)).toBe(true);
-        for (const table of ['titles', 'local_turn', 'inputs']) expect(sql.filter(q => q.includes(table)), table).toHaveLength(table === 'inputs' ? 2 : 1);
-        result.push(sql.length);
+      for (multi of [false, true]) {
+        const result: number[] = [];
+        for (const query of [() => sessions.list(cwd), () => sessions.pins()]) {
+          sql.length = 0;
+          const rows = await query();
+          expect(rows).toHaveLength(n);
+          expect(rows.every(r => r.account === boundAccount(r.id) && r.talk && r.title === `标题${r.id}`)).toBe(true);
+          for (const table of ['titles', 'local_turn', 'inputs']) expect(sql.filter(q => q.includes(table)), table).toHaveLength(table === 'inputs' ? 2 : 1);
+          result.push(sql.length);
+        }
+        for (const size of [1, Math.min(n, 20)]) {
+          sql.length = 0;
+          await hot(size);
+          result.push(sql.length - 4 * size);
+        }
+        counts.push(result);
+        const extra = multi && n > 1 ? 2 : 1;
+        expect(result).toEqual([5 + extra, 5 + extra, 1, extra]);
       }
-      for (const size of [1, Math.min(n, 20)]) {
-        sql.length = 0;
-        await hot(size);
-        result.push(sql.length / size);
-      }
+      multi = false;
       spies.forEach(s => s.mockRestore());
-      counts.push(result);
-      expect(result).toEqual(counts[0]);
     }
-    console.log('目录、置顶、单行、20 行每行 SELECT', counts);
+    console.log('目录、置顶总 SELECT；单行、至多 20 行账号 SELECT', counts);
     const base = process.env.COSYEE_NOTIFY_BASE;
     if (!base) return;
     const baseline = await import(/* @vite-ignore */ base + '/server/src/session/sessionFixture.ts');
@@ -92,8 +103,8 @@ it('真实 SQLite：1/20/100/1000 行目录和置顶的标题、互动、信箱 
       console.log('单行/20行', await sample([() => hot(1), () => hot(20)]));
       for (limit of [20, 100]) console.log('置顶', limit, await sample([() => sessions.pins()]));
     } finally { old.transcripts.titles.close(); }
-  } finally { changes.dispose(); store.close(); db.close(); }
-}, 60000);
+  } finally { changes.dispose(); store.close(); db.close(); accountDb.close(); }
+}, 240000);
 
 it('目录及置顶每批只读一次信箱，坏消息只降级本行，整库失败不吞行且流程判断仍抛错', async () => {
   const { open, write } = directoryFixture();
