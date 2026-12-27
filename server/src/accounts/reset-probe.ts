@@ -489,6 +489,8 @@ export class ResetProbeScheduler<TResult extends AccountTestResult = AccountTest
       } as TResult;
     }
     if (!this.isRunAlive(e, runId, manual)) return;
+    // 发送途中停机不是账号的问题，不记失败。
+    if (!manual && !res.ok && this.deps.paused?.(id)) return this.suspend(id, e, runId);
 
     const nowAfter = this.now();
     e.lastTest = toLastTest(res, nowAfter);
@@ -519,6 +521,16 @@ export class ResetProbeScheduler<TResult extends AccountTestResult = AccountTest
     this.beginChecking(id, e, runId, baseline, manual);
   }
 
+  /** 中途停机：手动那轮就此结束，自动的等恢复后重新评估，不停在“检测中”。 */
+  private suspend(id: string, e: AccountProbeEntry, runId: number): void {
+    e.manualActive = false;
+    e.checks = undefined;
+    e.state = e.enabled ? 'waiting' : 'idle';
+    e.nextAt = e.enabled ? this.now() + CHECK_INTERVAL_MS : undefined;
+    this.changed(e);
+    if (e.enabled) this.scheduleAt(id, e, runId, e.nextAt!, () => this.evaluate(id, e, runId));
+  }
+
   private beginChecking(
     id: string,
     e: AccountProbeEntry,
@@ -545,16 +557,7 @@ export class ResetProbeScheduler<TResult extends AccountTestResult = AccountTest
   ): Promise<void> {
     if (!this.isRunAlive(e, runId, manual)) return;
 
-    if (this.deps.paused?.(id)) {
-      // 复核中途停机：手动那轮就此结束，自动的等恢复后重新评估，不停在“检测中”。
-      e.manualActive = false;
-      e.checks = undefined;
-      e.state = e.enabled ? 'waiting' : 'idle';
-      e.nextAt = e.enabled ? this.now() + CHECK_INTERVAL_MS : undefined;
-      this.changed(e);
-      if (e.enabled) this.scheduleAt(id, e, runId, e.nextAt!, () => this.evaluate(id, e, runId));
-      return;
-    }
+    if (this.deps.paused?.(id)) return this.suspend(id, e, runId);
     let snap: ProbeWindowSnapshot | null = null;
     try {
       snap = await this.deps.readWindow(id);

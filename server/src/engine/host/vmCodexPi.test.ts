@@ -6,6 +6,8 @@ import { CodexAccounts } from '../../accounts/codex.js';
 import { PiAccounts } from '../../accounts/pi.js';
 import { supportsVm } from '@cosyee/shared';
 import { vmAccountRoot } from '../../accounts/isolated.js';
+import { allocateStagingDir } from '../../accounts/loginStaging.js';
+import { writeResetProbeEnabled } from '../../accounts/reset-probe.js';
 import { StateStore } from '../../workspaces.js';
 import { piPlacement } from './piPlacement.js';
 import { createLocalDualRuntime } from './assemble.js';
@@ -95,11 +97,11 @@ describe('在虚拟机里恢复 Codex / Pi', () => {
     running = false;
     // 缓存已过期，停机时仍不读。
     skew += 2 * 3600_000;
-    expect(await acc.refreshSnapshot(key.id, 1, signal)).toBe(false);
+    expect(await acc.refreshSnapshot(key.id, store.accountDb.get(key)!.generation, signal)).toBe(false);
     expect(resolveCodex).not.toHaveBeenCalled();
     acc.list(); // 列表本身要看本机装没装
     resolveCodex.mockClear();
-    await acc.observeLocalLogin(key.id, 1, signal);
+    await acc.observeLocalLogin(key.id, store.accountDb.get(key)!.generation, signal);
     expect(guestReads()).toBe(1);
     expect(runTest).not.toHaveBeenCalled();
     expect(store.accountDb.get(key)?.observation).toEqual(old);
@@ -127,6 +129,58 @@ describe('在虚拟机里恢复 Codex / Pi', () => {
     expect(acc.activeId()).toBe(installed ? 'host0001' : key.id);
     await acc.remove('host0001');
     expect(acc.activeId()).toBe(key.id);
+  });
+
+  it('本机没装：重启后显示已存额度、清理残留登录目录、恢复自动探测；读取中途停机不留记录', async () => {
+    const { store, tmp, cleanup } = makeTempStore('cosyee-codex-restart-');
+    const key = { family: 'codex', id: 'guest001' } as const;
+    const dir = path.join(vmAccountRoot('codex'), key.id);
+    writeCodexChatgptAuth(dir, 'same@invalid.test', 'one');
+    store.accountDb.write([
+      { op: 'add', family: key.family, place: 'vm', account: { id: key.id, dir, label: 'vm', createdAt: 1 } },
+      { op: 'active', family: key.family, id: key.id },
+    ]);
+    let running = true, skew = 0;
+    const timers: (() => void)[] = [];
+    const resolveCodex = vi.fn(() => null);
+    const readRateLimits = vi.fn(async (): Promise<unknown> => ({ rateLimits: { primary: { usedPercent: 35 } } }));
+    const runTest = vi.fn(async (_o: { startVm?: boolean }) => ({ ok: true, model: 'base', ms: 1 }));
+    const create = () => new CodexAccounts({ store, baseHome: () => path.join(tmp, 'default'), resolveCodex,
+      isVmAccount: id => id === key.id, vmRunning: () => running, now: () => Date.now() + skew, readRateLimits, runTest,
+      setTimer: fn => timers.push(fn), clearTimer: () => {} });
+    let acc = create();
+    onTestFinished(async () => { acc.dispose(); await cleanup(); });
+    const signal = new AbortController().signal;
+    expect(await acc.refreshSnapshot(key.id, 1, signal)).toBe(true);
+    const old = store.accountDb.get(key)?.observation;
+
+    // 客体没给结果，或读到一半停机，都不算一次采集。
+    skew += 3600_000;
+    readRateLimits.mockResolvedValueOnce(null);
+    expect(await acc.refreshSnapshot(key.id, store.accountDb.get(key)!.generation, signal)).toBe(false);
+    readRateLimits.mockImplementationOnce(async () => { running = false; throw Error('已停止'); });
+    expect(await acc.refreshSnapshot(key.id, store.accountDb.get(key)!.generation, signal)).toBe(false);
+    expect(store.accountDb.get(key)?.observation).toEqual(old);
+    acc.dispose();
+
+    running = true;
+    writeResetProbeEnabled(dir, true);
+    const left = allocateStagingDir({ root: vmAccountRoot('codex'), family: 'codex', db: store.accountDb });
+    acc = create();
+    expect(acc.list({ probe: false }).list[0].quota).toEqual(old?.quota.value);
+    resolveCodex.mockClear();
+    readRateLimits.mockClear();
+    acc.init();
+    expect(fs.existsSync(left.dir)).toBe(false);
+    expect(fs.existsSync(dir)).toBe(true);
+    await waitFor(() => timers.length === 1);
+    expect(runTest).toHaveBeenCalledOnce();
+    expect(runTest.mock.calls[0][0]).not.toHaveProperty('startVm');
+    const reads = readRateLimits.mock.calls.length;
+    timers[0](); // 一分钟后的复核
+    await waitFor(() => timers.length === 2);
+    expect(readRateLimits).toHaveBeenCalledTimes(reads + 1);
+    expect(resolveCodex).not.toHaveBeenCalled();
   });
 
   it.each([[false, false], [true, false], [true, true]])('真实装配、内存链路：主会话在虚拟机=%s，委派走另一位置，客体过旧=%s', async (parentVm, outdated) => {

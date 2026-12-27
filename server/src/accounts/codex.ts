@@ -346,7 +346,8 @@ export class CodexAccounts implements CodexAccountSource {
       const place = this.deps.store.accountDb.placeOf({ family: 'codex', id });
       if (place === 'vm' || (host && place === 'host')) return id;
     }
-    if (host && this.isDefaultVisible() && this.deps.store.accountDb.placeOf({ family: 'codex', id: DEFAULT_ID }) === 'host') return DEFAULT_ID;
+    if (host && this.isDefaultVisible() && !this.deps.store.isAccountDisabled('codex', DEFAULT_ID)
+      && this.deps.store.accountDb.placeOf({ family: 'codex', id: DEFAULT_ID }) === 'host') return DEFAULT_ID;
     return this.firstUsableAccount(undefined, host) ?? DEFAULT_ID;
   }
 
@@ -1651,7 +1652,6 @@ export class CodexAccounts implements CodexAccountSource {
   private async refreshQuotaNow(id: string): Promise<CodexQuota | null> {
     const vm = this.isVmAccount(id);
     if (this.disposed || (!vm && this.deps.hostBlocked?.(id))) return null;
-    if (vm && this.deps.vmRunning?.() === false) return this.cached(id)?.quota ?? null;
     const info = vm ? null : this.resolveFn();
     const row = this.available(id);
     if ((!info && !vm) || !row) return null;
