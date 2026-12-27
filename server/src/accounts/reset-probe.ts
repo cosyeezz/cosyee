@@ -153,12 +153,13 @@ export interface ResetProbeSchedulerDeps<TResult extends AccountTestResult = Acc
   clearTimer?: (handle: unknown) => void;
 }
 
-/** 合并到别人的成功请求但完整样本没推进时，只再排一次；自己读过就不重试。 */
+/** 合并后完整样本没推进时，不论对方成败只再排一次；自己读过就不重试。 */
 export async function readResetSample<T>(request: (started: () => void) => Promise<boolean>, current: () => boolean,
   sample: () => T | null | undefined): Promise<T | null> {
   let ran = false;
   const started = () => { ran = true; };
-  if (!await request(started) || !current()) return null;
+  const ok = await request(started);
+  if (!current() || (ran && !ok)) return null;
   const value = sample();
   // undefined 表示时间未推进；推进后样本不可用（null）也不能重复请求。
   if (value !== undefined || ran) return value ?? null;

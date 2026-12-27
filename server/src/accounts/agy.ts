@@ -286,27 +286,37 @@ function tokenIdentity(file: string): string | null | undefined {
   if (email.length <= 320 && EMAIL_RE.test(email)) return email;
 }
 
+function tokenStamp(st: fs.BigIntStats) {
+  return `${st.dev}:${st.ino}:${st.ctimeNs}:${st.mtimeNs}:${st.size}`;
+}
+
 /** 只在列表复用身份；原址改写看变更时间，原子替换看文件号。任务边界始终重读。 */
 function listToken(dir: string) {
+  const file = path.join(dir, TOKEN_FILE);
+  const key = pathKey(file);
   try {
-    if (!fs.lstatSync(dir).isDirectory()) return;
-    const file = path.join(dir, TOKEN_FILE);
-    const st = fs.lstatSync(file, { bigint: true, throwIfNoEntry: false });
-    if (!st?.isFile() || !st.size) return;
-    if (st.size > TOKEN_FILE_MAX) return { email: undefined };
-    const key = pathKey(file);
-    const stamp = `${st.dev}:${st.ino}:${st.ctimeNs}:${st.mtimeNs}:${st.size}`;
+    const st = fs.lstatSync(dir).isDirectory() ? fs.lstatSync(file, { bigint: true, throwIfNoEntry: false }) : undefined;
+    if (!st?.isFile() || !st.size) {
+      emailCache.delete(key);
+      return;
+    }
+    // 文件系统时间粒度可能掩盖等长改写。读取前已稳定两秒才允许命中或填充缓存。
+    const cutoff = BigInt(Date.now() - 2000) * 1_000_000n;
+    const stable = st.ino && st.ctimeNs && st.mtimeNs <= cutoff && st.ctimeNs <= cutoff;
+    const stamp = stable ? tokenStamp(st) : undefined;
     const hit = emailCache.get(key);
-    if (hit?.stamp === stamp) return hit;
+    if (stamp && hit?.stamp === stamp) return hit;
     emailCache.delete(key);
+    if (st.size > TOKEN_FILE_MAX) return { email: undefined };
     let email: string | null | undefined;
     try { email = tokenIdentity(file); } catch { /* 格式未知仍保留文件存在的登录提示。 */ }
-    if (email && st.ino && st.ctimeNs) {
+    if (email && stamp) {
+      if (tokenStamp(fs.lstatSync(file, { bigint: true })) !== stamp) return { email: undefined };
       if (emailCache.size >= 1024) emailCache.clear();
       emailCache.set(key, { stamp, email });
     }
     return { email };
-  } catch { return; }
+  } catch { emailCache.delete(key); return; }
 }
 
 /** 从令牌文件里只取登录邮箱（id_token_email）；读不到返回 null。不跟进链接，绝不记录文件内容 */
@@ -976,14 +986,16 @@ export class AgyAccounts {
     const existing = this.probing.get(id);
     if (!this.quotaRunner && existing?.generation === g) return existing.promise;
     const at = this.now();
-    const current = this.captureAccount(id);
+    const valid = this.captureAccount(id);
+    // 传到存活进程读取和一次性探测，等待代理等异步步骤后也要核对本轮开关与代次。
+    const current = resetAlive ? () => resetAlive() && valid() : valid;
     const p = (async () => {
       const pids = this.deps.livePids?.(id) ?? [];
       if (pids.length > 0) {
         const st = await this.readLiveStatus(id, g, dir, pids, current, signal);
         if (!resetAlive || st?.quota) return !signal?.aborted && this.applyStatus(id, dir, g, at, current,
           { ok: !!st, email: st?.email, quota: st?.quota }, source);
-        if (signal?.aborted || !resetAlive() || !current() || this.blocked(id)) return false;
+        if (signal?.aborted || !current() || this.blocked(id)) return false;
       }
       const res = await this.runProbe(dir, signal, { id, generation: g, current });
       return !signal?.aborted && this.applyStatus(id, dir, g, at, current, res.kind === 'ok'
@@ -1147,7 +1159,7 @@ export class AgyAccounts {
       ? target.current() && this.available(target.id, target.generation)?.dir === dir
       : this.login === target.login && this.busy() && !target.login.finishing;
     if (!current()) return { kind: 'error' };
-    if (proxyPending()) await waitProxyReady();
+    if (proxyPending()) await waitProxyReady({ signal });
     if (this.disposed || signal?.aborted || !current()) return { kind: 'error' };
     const cwd = os.tmpdir();
     const logDir = path.join(dir, 'log');
