@@ -310,6 +310,44 @@ describe('ResetProbeScheduler 与窗口适配器', () => {
     s.dispose();
   });
 
+  it('自动发送途中停机不告警，开机后重新评估；没停机的失败照常告警', async () => {
+    const clock = new FakeClock();
+    let paused = false, stop = true;
+    const testAccount = vi.fn(async (_id: string, _manual: boolean) => { paused = stop; return { ok: false, model: '', ms: 1, error: '断开' }; });
+    const s = new ResetProbeScheduler({ testAccount, readWindow: async () => null, paused: () => paused,
+      now: clock.now, setTimer: clock.setTimer, clearTimer: clock.clearTimer });
+    s.setEnabled('a', true);
+    await clock.flush();
+    expect(testAccount).toHaveBeenCalledOnce();
+    expect(s.statusOf('a')).toMatchObject({ state: 'waiting', nextAt: clock.nowMs + CHECK_INTERVAL_MS });
+    expect(s.statusOf('a').lastTest).toBeUndefined();
+    paused = stop = false;
+    await clock.advance(CHECK_INTERVAL_MS);
+    expect(testAccount).toHaveBeenCalledTimes(2);
+    expect(s.statusOf('a')).toMatchObject({ state: 'warn', warning: '断开' });
+    s.dispose();
+  });
+
+  it('窗口已固定、到点时停机：不发请求，开机后下一分钟补发', async () => {
+    const clock = new FakeClock();
+    let paused = false;
+    const testAccount = vi.fn(async (_id: string, _manual: boolean) => ({ ok: true, model: 'm', ms: 1 }));
+    const resetsAt = clock.nowMs + 3600_000;
+    const s = new ResetProbeScheduler({ testAccount, paused: () => paused,
+      readWindow: async () => ({ window: '5h' as const, hasBucket: true, resetsAt, at: clock.nowMs }),
+      now: clock.now, setTimer: clock.setTimer, clearTimer: clock.clearTimer });
+    s.setEnabled('a', true);
+    await clock.flush();
+    expect(s.statusOf('a').state).toBe('waiting');
+    paused = true;
+    await clock.advance(3600_000 + CHECK_INTERVAL_MS * 3);
+    expect(testAccount).not.toHaveBeenCalled();
+    paused = false;
+    await clock.advance(CHECK_INTERVAL_MS);
+    expect(testAccount.mock.calls).toEqual([['a', false]]);
+    s.dispose();
+  });
+
   it('统一调度器按账号登记，检查态每 60 秒读取，关闭开关后注销', async () => {
     const now = 1_700_000_000_000;
     const resetsAt = now + FIVE_HOURS_MS;

@@ -1,3 +1,4 @@
+import { MAIN_ENGINES, MAIN_ENGINE_IDS, type MainEngineId } from '@cosyee/shared';
 import { expect, it, vi } from 'vitest';
 import type { VmHost } from '../engine/contract.js';
 import { CliManager } from './cliManager.js';
@@ -7,6 +8,8 @@ import { InstallRequired } from './vm.js';
 const spec = { kind: 'npm', package: 'tool', version: '2.0.0', bin: 'tool' } as const;
 const old = '/opt/engine/cli-' + 'a'.repeat(64);
 const net = '/run/netns/test';
+/** 登记表里没开放虚拟机的类型，外加一个不存在的类型（全部开放后仍有得测） */
+const closed = [...MAIN_ENGINE_IDS.filter((id) => !MAIN_ENGINES[id].vm), 'nope' as MainEngineId];
 function fixture(root = '') {
   const release = vi.fn();
   const acquire = vi.fn(async (_use, { start }) => {
@@ -144,7 +147,7 @@ it('未安装虚拟机时只申请按需启动，提示先启用，不下载', a
 it('路由拒绝未开放类型，手动安装与自动更新共享在途任务', async () => {
   const f = fixture(old);
   f.hang = true;
-  await expect(cliRoute(f.manager, 'POST', 'codex')).rejects.toMatchObject({ status: 400 });
+  for (const type of closed) await expect(cliRoute(f.manager, 'POST', type)).rejects.toMatchObject({ status: 400 });
   expect((await cliRoute(f.manager, 'POST', 'claude')).state).toBe('installing');
   await vi.waitFor(() => expect(f.installs).toHaveLength(1));
   const opening = f.manager.open('claude', net);
@@ -158,7 +161,7 @@ it('路由拒绝未开放类型，手动安装与自动更新共享在途任务'
 it('拒绝未开放类型，未运行查询不启动，策略不可读拒绝安装', async () => {
   const f = fixture();
   f.running = false;
-  await expect(f.manager.start('codex')).rejects.toMatchObject({ code: 'UNSUPPORTED' });
+  for (const type of closed) await expect(f.manager.start(type)).rejects.toMatchObject({ code: 'UNSUPPORTED' });
   expect((await f.manager.status('claude')).state).toBe('unknown');
   expect(f.acquire).toHaveBeenCalledWith(expect.anything(), { start: false });
   f.refreshPolicy.mockRejectedValue(Error('private'));

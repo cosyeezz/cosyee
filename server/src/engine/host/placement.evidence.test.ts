@@ -3,7 +3,7 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { basename, join } from 'node:path';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
-import { DIRECT_NAMESPACE_ID, type AccountRef } from '@cosyee/shared';
+import { DIRECT_NAMESPACE_ID, MAIN_ENGINES, type AccountRef } from '@cosyee/shared';
 import { AccountDatabase } from '../../accounts/database.js';
 import { accountPlacesSource } from '../../accounts/place-backfill.js';
 import { isolatedAccountsRoot } from '../../accounts/isolated.js';
@@ -79,12 +79,12 @@ it('同一装配内五种引擎各自混跑，留空拒绝，停虚拟机后本�
   const sources = { ...accountPlacesSource(() => db), bindings };
   const production = createRouteResolver(sources);
   for (const { type, vm } of pairs) {
-    if (type === 'codex' || type === 'pi') expect(() => production.routeOf(vm)).toThrow(/暂不支持/);
+    if (!MAIN_ENGINES[type].vm) expect(() => production.routeOf(vm)).toThrow(/暂不支持/);
     else expect(production.routeOf(vm)).toEqual({ place: 'vm', via: 'direct' });
   }
-  // 生产暂未开放 Codex / Pi 客体；只在假驱动装配中放行，验证底层分流。
+  // 登记表里还没开放虚拟机的类型只在假驱动装配中放行，验证底层分流。
   const route = { ...production, routeOf: (ref: AccountRef) =>
-    (ref.type === 'codex' || ref.type === 'pi') && sources.placeOf(ref) === 'vm'
+    !MAIN_ENGINES[ref.type as keyof typeof MAIN_ENGINES].vm && sources.placeOf(ref) === 'vm'
       ? { place: 'vm', via: 'direct' } as const : production.routeOf(ref) };
   const open = vi.fn(async () => {
     const lease = await lifecycle.acquire({ kind: 'session', id: 'open' }, { start: true });
