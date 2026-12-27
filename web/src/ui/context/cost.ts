@@ -183,33 +183,21 @@ function accountBilling(acc: AccountEntry | undefined): UsageBilling {
   return !base || /^https?:\/\/api\.anthropic\.com(\/|$)/i.test(base) ? 'api' : 'thirdParty';
 }
 
-/** 判断某子代理来源是否按订阅计费 */
-function isSubSourceSubscription(
-  src: SubagentCostSource,
-  _agentType: string | undefined,
-  inp: Pick<CostInput, 'billing' | 'subagents' | 'accounts' | 'subagentAccounts'>,
-  /** 服务端上报的实际路线；有它就按它的账号判断 */
-  actual?: DelegateRunRoute,
-): boolean {
-  if (src === 'agy' || src === 'codex' || src === 'codebuddy' || src === 'kirocli') return true;
-  // 选中翻译没有按账号的计费信息：跟随会话主账号的计费，避免凭空把整体判成混合计费
-  if (src === 'native' || src === 'translate') return inp.billing === 'subscription';
-  if (src === 'pi') {
-    // Pi：订阅登录按订阅计，API Key / 自定义接口按量计
-    const opt = actual?.backend === 'pi'
-      ? inp.subagentAccounts?.find((a) => a.backend === 'pi' && a.id === actual.accountId)
-      : inp.subagentAccounts?.find((a) => a.group === 'pi' && a.delegateDefault)
-        ?? inp.subagentAccounts?.find((a) => a.group === 'pi');
-    return opt?.subscription === true;
+/** 只按实际账号匹配，不能用当前默认路线给历史请求补计费方式。 */
+export function resolveSubagentBilling(
+  actual: DelegateRunRoute | undefined,
+  inp: Pick<CostInput, 'accounts' | 'subagentAccounts'>,
+): UsageBilling | undefined {
+  if (!actual?.accountId) return;
+  if (actual.backend === 'claude') {
+    const acc = inp.accounts?.find(a => a.id === actual.accountId);
+    if (acc) return accountBilling(acc);
   }
-  // claude 委派：有 actual 按 actual.accountId 查；无 actual 不读当前设置，按会话计费兜底
-  if (actual?.backend === 'claude') {
-    const acc = inp.accounts?.find((a) => a.id === actual.accountId);
-    if (acc) return accountBilling(acc) === 'subscription';
-    const opt = inp.subagentAccounts?.find((a) => a.backend === 'claude' && a.id === actual.accountId);
-    if (opt) return opt.group !== 'api';
-  }
-  return inp.billing === 'subscription';
+  const opt = inp.subagentAccounts?.find(a => a.backend === actual.backend && a.id === actual.accountId);
+  if (!opt) return;
+  if (opt.subscription !== undefined) return opt.subscription ? 'subscription' : 'api';
+  if (opt.group === 'api') return 'api';
+  if (opt.group === 'claude' || opt.group === 'kiro' || opt.group === 'kirocli') return 'subscription';
 }
 
 export function sessionCost(inp: CostInput): SessionCost {
@@ -307,9 +295,10 @@ export function sessionCost(inp: CostInput): SessionCost {
     if (item.toolUseId && !g.toolUseIds.includes(item.toolUseId)) g.toolUseIds.push(item.toolUseId);
     g.runs.push(item);
 
-    const isSub = isSubSourceSubscription(item.source, item.agentType, inp, actual);
+    const billing = item.source === 'native' || item.source === 'translate' ? inp.billing : resolveSubagentBilling(actual, inp);
+    if (!billing) return;
     const flag = (subBillBySource[item.source] ??= { sub: false, nonSub: false });
-    if (isSub) flag.sub = true;
+    if (billing === 'subscription') flag.sub = true;
     else flag.nonSub = true;
   };
 

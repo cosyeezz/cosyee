@@ -31,6 +31,7 @@ paths:
 
 委派路线 = 账号类型（group，唯一决定 backend）+ 模型 + 强度，配在 `SubagentConfig.delegate`：`default` 是默认路线，`agents[类型名]` 是代理类型自己的路线。生效优先级是代理类型自己的路线 > 默认路线；智能体定义只提供模型与强度兜底，不改变账号类型路线。
 
+- 委派计费：总览和浮层共用 `resolveSubagentBilling`，按实际 backend + accountId 查账号。Codex 的 chatgpt、Pi 的 oauth 是订阅，API Key、Pi 自定义接口和 DSH 按量。账号或登录方式不明时不判订阅或混合，仍展示用量和估算金额。
 - `routeStatus` 按生效项查 `backendMcpTransports`，仅空列表（Agy、Pi）标 `mcp:false`；Claude 原生读取也算支持。传输声明不保证运行时协商成功。
 - 路线解析（`routes.ts`）：`resolveRoute` 先走类型自己的路线链，取第一个可用类型；整条链不可用才退到默认路线链（原因写进 `fallbackReason`）；默认路线都不可用返回 null。可用 = 该 group 下有可用账号（`accountCandidates` 非空）且额度没被回避。默认路线先按看额度挑，链上全部额度用完时退回不看额度、取第一个有账号的（默认路线额度用完也没别的可退，照样跑）。
 - 类型内账号挑选：`accountCandidates` 按「pinAccount → 默认账号 → 其余账号」排，额度用完的挪到末尾。`recovery.ts` 的 `judgeResult` 先区分打断、正常回答和报错；`failure.ts` 分类后，`effectiveFailure` 将等待超过两分钟的限流按额度用完处理。`turn.ts` 记额度后由每轮新建的 `TurnRecovery.next` 决定同账号退避重试（最多 3 次）、同类型换号、回退或结束，按需查询候选和路线链。换号重置次数，回退还清空失败账号。续聊前由 `resumeRouting.ts` 的 `prepareResume` 复核原绑定，与失败后换号共用 `switchCandidates` 排序。仅额度不足时预检还要跳过额度用完的候选；失败重试则排除本轮已经失败的账号。不换号同步返回，换号后复核代次；`routing.ts` 的 `DelegateRouting.switchAccount` 执行迁移。迁移前取得目标占用，迁移、缓存清理和兜底摘要读取后复核任务代次、会话绑定、两端账号状态及占用代次，再保存绑定、转移名额。探测占用只比较代次，当场归还。

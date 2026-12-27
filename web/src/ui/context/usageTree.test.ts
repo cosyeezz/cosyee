@@ -113,11 +113,12 @@ describe('computeUsageTree', () => {
   });
 
   it('混合计费时订阅来源标 equivalent；全按订阅时不标', () => {
-    const mixed = computeUsageTree({ ...fixture(), billing: 'api' });
+    const subagentAccounts = [{ backend: 'codex', group: 'codex', id: 'c', label: 'C', subscription: true }] as const;
+    const mixed = computeUsageTree({ ...fixture(), subagentAccounts, billing: 'api' });
     expect(mixed.main.equivalent).toBe(false);
     expect(mixed.subs.children.map((n) => n.equivalent)).toEqual([true, false]);
 
-    const all = computeUsageTree({ ...fixture(), billing: 'subscription' });
+    const all = computeUsageTree({ ...fixture(), subagentAccounts, billing: 'subscription' });
     expect(all.main.equivalent).toBe(false);
     expect(all.subs.children.map((n) => n.equivalent)).toEqual([false, false]);
   });

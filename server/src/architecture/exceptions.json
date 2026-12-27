@@ -596,7 +596,7 @@
     },
     {
       "file": "web/src/ui/context/cost.ts",
-      "count": 13,
+      "count": 5,
       "reason": "前端界面按引擎名分支，改由后端下发的引擎能力声明驱动后清除"
     },
     {
@@ -622,11 +622,6 @@
     {
       "file": "web/src/ui/evolve/topology/topology.ts",
       "count": 2,
-      "reason": "前端界面按引擎名分支，改由后端下发的引擎能力声明驱动后清除"
-    },
-    {
-      "file": "web/src/ui/flow/SubagentStatsDock.tsx",
-      "count": 8,
       "reason": "前端界面按引擎名分支，改由后端下发的引擎能力声明驱动后清除"
     },
     {
