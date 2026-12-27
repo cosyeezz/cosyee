@@ -1099,14 +1099,14 @@ export class Manager {
       },
       onDeliveryDeferred: (id, _key, error, cause, current) => {
         this.foreground.end(id);
-        if (this.shuttingDown || !error || (current && !current())) return;
+        if (this.shuttingDown || !error) return;
         const runner = this.runners.get(id);
         if (runner && this.useAccount) {
           try { this.checkRunnerAccount(id, runner); }
           catch { error = ACCOUNT_UNAVAILABLE; }
         }
         const setup = setupIssueOf(cause);
-        if (!setup || !this.stopForSetup(id, error, setup)) this.emit(id, { t: 'error', message: error });
+        if (!setup || (current && !current()) || !this.stopForSetup(id, error, setup)) this.emit(id, { t: 'error', message: error });
       },
       onDeliveryUnknown: (id, _key, _error, current) => {
         this.foreground.end(id);

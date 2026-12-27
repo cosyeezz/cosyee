@@ -813,7 +813,12 @@ export class SessionMailbox extends DeliveryLane implements Mailbox {
     if (user) this.userReady(m.sessionId);
     if (envWait && !this.disposed) this.addSessionHold(m.sessionId, 'env');
     this.onQueueChange?.(m.sessionId);
-    if (!this.disposed && holds.length === 0 && !this.store.receipts.hasPending(m.sessionId)) this.wakeHead(m.sessionId);
+    if (!this.disposed && holds.length === 0 && !this.store.receipts.hasPending(m.sessionId)) {
+      // 新消息受理后会清除旧停止提示，队首重投时允许再次报告同一原因；自动唤醒仍去重。
+      const head = user && this.store.pending(m.sessionId, true, 1)[0];
+      if (head) this.clearItemError(m.sessionId, head.messageId);
+      this.wakeHead(m.sessionId);
+    }
     return { messageId: m.messageId, duplicate: false, ...(holds.length && { held: holds }) };
   }
 
@@ -1596,7 +1601,7 @@ export class SessionMailbox extends DeliveryLane implements Mailbox {
       const reason = '会话准备完成但缺少账号或工作目录绑定，已暂停投递';
       this.setItemError(sessionId, item.messageId, reason);
       this.onQueueChange?.(sessionId);
-      this.onDeliveryDeferred?.(sessionId, item.messageId, reason);
+      this.onDeliveryDeferred?.(sessionId, item.messageId, reason, undefined, guard);
       return 'deferred';
     }
 
@@ -1625,7 +1630,7 @@ export class SessionMailbox extends DeliveryLane implements Mailbox {
       this.logger.warn(`[mailbox] 投递预留落盘失败 (${sessionId}/${item.messageId}):`, msg);
       this.setItemError(sessionId, item.messageId, msg);
       this.onQueueChange?.(sessionId);
-      this.onDeliveryDeferred?.(sessionId, item.messageId, msg, e);
+      this.onDeliveryDeferred?.(sessionId, item.messageId, msg, e, guard);
       return 'reservation_error';
     }
     if (!claim) return 'skipped';

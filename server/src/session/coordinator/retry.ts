@@ -86,11 +86,18 @@ export class Retry {
     const { stops, runners, cwdOf } = this.p;
     if (!stops || this.closed) return;
     const owner = runner && this.deliveries.get(runner);
-    if (owner && !stops.isCurrent(id, owner.held)) {
-      if (!stops.isCurrent(id, null)) return;
-      if (held === undefined) held = null;
-    }
-    if (held === undefined) held = owner ? owner.held : stops.get(id);
+    if (owner) {
+      // 冷启动尚无回合；即便已有回合快照，也只能按本次投递持有的身份写停。
+      held = owner.held;
+      if (!stops.isCurrent(id, held)) {
+        if (!stops.isCurrent(id, null)) return;
+        held = null;
+      }
+      // 自动重投仍缺同一项配置时，信箱会去重；closed 也不能重复发布或抹掉原提示。
+      const prior = held?.setup;
+      if (ev.kind === 'fatal' && prior && ev.setup?.need === prior.need && ev.setup.type === prior.type
+          && ev.setup.accountId === prior.accountId) return;
+    } else if (held === undefined) held = stops.get(id);
     const cwd = runners.get(id)?.cwd ?? cwdOf.get(id) ?? held?.cwd;
     const account = ev.kind === 'rate_limit' ? runners.get(id)?.accountId ?? this.actions.account(id)?.id : undefined;
     let suggest;

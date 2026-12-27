@@ -1,4 +1,4 @@
-import type { EngineError, RunStatus, StopInfo } from '@cosyee/shared';
+import { setupIssueOf, type EngineError, type RunStatus, type StopInfo } from '@cosyee/shared';
 import type { RunnerStopInfo } from '../../claude/runnerTypes.js';
 import { MAX_AUTO_RETRIES, RATE_LIMIT_BUFFER_MS, RATE_LIMIT_FALLBACK_MS, transientRetryDelay } from '../../stops.js';
 
@@ -10,6 +10,7 @@ export function classifyEngineStop(error: EngineError): RunnerStopInfo {
       : error.retryable && error.code !== 'TRANSPORT_LOST' ? 'transient' : 'fatal',
     reason: `[${error.code}] ${error.message}`,
     resetsAt: error.retryAt && Math.ceil(error.retryAt / 1000),
+    setup: setupIssueOf(error),
   };
 }
 

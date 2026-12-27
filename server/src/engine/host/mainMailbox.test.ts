@@ -1113,6 +1113,102 @@ it.each(['自然退出', '信箱', '重试', '交接', '停后改期', '停后�
   } finally { prompt.mockRestore(); }
 });
 
+const loginRequired = () => fault('ACCOUNT_UNAVAILABLE', '请先登录', { detail: { setup: { need: 'login', type: 'claude' } } });
+
+for (const stage of ['账号检查', '取得驱动', '启动驱动']) {
+  it.each(['空位', '已有记录', '启动中新记录'])(`冷启动${stage}缺登录：%s，保留归属且只提示一次`, async mode => {
+    const { h, start, box, accept, host } = setup();
+    await start();
+    if (mode === '已有记录') h.stops.set(SID, dueStop);
+    const before = h.stop;
+    let other: typeof h.stop = null;
+    const fail = async () => {
+      if (mode === '启动中新记录') { h.stops.set(SID, dueStop); other = h.stop; }
+      throw loginRequired();
+    };
+    const { registry } = h.dual.local;
+    const { placement } = registry;
+    const driver = placement.driver.bind(placement);
+    if (stage === '账号检查') {
+      const engine = registry['local']('claude');
+      const account = engine.account.bind(engine);
+      vi.spyOn(engine, 'account').mockImplementation((...args) => currentStartSignal() ? fail() : account(...args));
+    } else if (stage === '取得驱动') vi.spyOn(placement, 'driver').mockImplementationOnce(fail);
+    else vi.spyOn(placement, 'driver').mockImplementationOnce(async (...params) => {
+      const result = await driver(...params);
+      vi.spyOn(result.driver, 'start').mockImplementationOnce(fail);
+      return result;
+    });
+    const stopped = vi.spyOn(h.manager.coordinator.retry, 'stopped');
+    await accept();
+    await box.whenIdle(SID);
+    expect(host.onDeliveryDeferred).toHaveBeenCalledOnce();
+    expect(stopped).toHaveBeenCalled();
+    if (mode === '启动中新记录') {
+      expect(other).not.toBeNull();
+      expect(h.stops.isCurrent(SID, other)).toBe(true);
+      expect(h.stop).toEqual(dueStop);
+      expect(h.errors).toEqual(['请先登录']);
+    } else {
+      expect(h.stops.isCurrent(SID, before)).toBe(false);
+      expect(h.stop).toMatchObject({ state: 'stopped', kind: 'fatal', setup: { need: 'login', type: 'claude' } });
+      expect(h.stops.isCurrent(SID, stopped.mock.results.at(-1)!.value)).toBe(true);
+      expect(h.errors).toEqual([]);
+    }
+  });
+}
+
+it('预留异常仍提示错误，不覆盖预留期间新写的停止记录', async () => {
+  const { h, start, box, accept, host } = setup();
+  await start();
+  let other: typeof h.stop = null;
+  vi.spyOn(h.store.receipts, 'reserve').mockImplementationOnce(() => {
+    h.stops.set(SID, dueStop);
+    other = h.stop;
+    throw loginRequired();
+  });
+  await accept();
+  await box.whenIdle(SID);
+  expect(host.onDeliveryDeferred).toHaveBeenCalledOnce();
+  expect(other).not.toBeNull();
+  expect(h.stops.isCurrent(SID, other)).toBe(true);
+  expect(h.errors).toEqual(['请先登录']);
+});
+
+it.each(['打开账号', '取得驱动'])('冷启动缺登录后用户再次发送仍有登录提示，自动唤醒不重复通知：%s', async stage => {
+  const { h, start, box, host } = setup();
+  await start();
+  const driver = stage === '打开账号' ? vi.spyOn(h.dual.local.registry['local']('claude'), 'account').mockRejectedValue(loginRequired())
+    : vi.spyOn(h.dual.local.registry.placement, 'driver').mockRejectedValue(loginRequired());
+  const send = vi.fn();
+  const client = { send };
+  const user = async (id: string) => {
+    await h.manager['send'](client, { t: 'send', sessionId: SID, cwd: h.cwd, text: '用户消息', id, config: CONFIG, mode: 'later', isNew: false });
+    await box.whenIdle(SID);
+    await until(() => !h.manager['runners'].has(SID));
+  };
+  await user(key);
+  expect(h.stop?.setup?.need).toBe('login');
+  expect(host.onDeliveryDeferred).toHaveBeenCalledOnce();
+  send.mockClear();
+  await user(second);
+  expect(driver.mock.calls.length).toBeGreaterThanOrEqual(2);
+  expect(send).toHaveBeenCalledWith(expect.objectContaining({ t: 'stop', info: expect.objectContaining({ setup: expect.objectContaining({ need: 'login' }) }) }));
+  expect(h.stop?.setup?.need).toBe('login');
+  expect(host.onDeliveryDeferred).toHaveBeenCalledTimes(2);
+  const held = h.stop;
+  const calls = driver.mock.calls.length;
+  send.mockClear();
+  box.wakeHead(SID);
+  await box.whenIdle(SID);
+  expect(driver.mock.calls.length).toBeGreaterThan(calls);
+  expect(h.stops.isCurrent(SID, held)).toBe(true);
+  expect(send).not.toHaveBeenCalledWith(expect.objectContaining({ t: 'stop' }));
+  expect(host.onDeliveryDeferred).toHaveBeenCalledTimes(2);
+  expect(h.stop?.setup?.need).toBe('login');
+  expect(h.errors).toEqual([]);
+});
+
 it('引擎写停后明确拒收并报告缺配置，保留设置提示', async () => {
   const { h, start, box, accept } = setup();
   await start();
@@ -1607,11 +1703,15 @@ it('队首反复延后时再发送也结束前台等待，立即发送有结果'
   await h.manager['send']({ send() {} }, { t: 'send', sessionId: SID, cwd: h.cwd, text: '后项', id: second, config: CONFIG, mode: 'later', isNew: false });
   await box.whenIdle(SID);
   expect(end).toHaveBeenCalledWith(SID);
+  // 用户再次发送要重新看到原因；系统自动唤醒和立即发送不重复通知。
+  expect(host.onDeliveryDeferred).toHaveBeenCalledTimes(2);
+  box.wakeHead(SID);
+  await box.whenIdle(SID);
   const send = vi.fn();
   await h.manager['queueSendNow']({ send }, SID, key);
   expect(send).toHaveBeenCalledWith({ t: 'error', message: '准备失败' });
   expect(send).toHaveBeenCalledWith(expect.objectContaining({ t: 'queue', sessionId: SID }));
-  expect(host.onDeliveryDeferred).toHaveBeenCalledOnce();
+  expect(host.onDeliveryDeferred).toHaveBeenCalledTimes(2);
 });
 
 it('纯本机账号从开库到发送完成不探测虚拟机', async () => {
