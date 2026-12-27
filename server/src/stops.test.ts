@@ -17,6 +17,7 @@ import {
   StopStore,
   TRANSIENT_BACKOFF_MS,
   classifyStop,
+  cloneStop,
   transientRetryDelay,
 } from './stops.js';
 import { Trash } from './trash.js';
@@ -171,6 +172,22 @@ describe('StopStore 持久化与重启恢复', () => {
     const stops = new StopStore(stores.track(new StateStore(file)));
     expect(stops.get(SID)).toEqual(info);
     expect(stops.get(SID2)?.setup).toBeUndefined();
+  });
+
+  it('旧额度压缩快照缺引擎时按默认强度校验，但绑定格式不能混用', () => {
+    const info: StopInfo = { kind: 'rate_limit', reason: 'limit', attempts: 1, state: 'compacting', at: 1 };
+    const snapshot: NonNullable<StopInfo['quotaCompact']> = {
+      phase: 'compacting', target: { account: 'b', model: 'm' }, originalAccount: 'a',
+      originalBinding: { kind: 'claude', boundAccount: null }, originalConfig: { model: 'm', effort: 'max' },
+    };
+    const copy = () => cloneStop({ ...info, quotaCompact: snapshot }).quotaCompact;
+    expect(copy()).toEqual(snapshot);
+    snapshot.originalConfig.engine = 'pi';
+    expect(copy()).toBeUndefined();
+    snapshot.originalConfig.engine = 'claude';
+    expect(copy()).toEqual(snapshot);
+    snapshot.originalBinding = { kind: 'engine', binding: { engine: 'claude' } } as never;
+    expect(copy()).toBeUndefined();
   });
 
   it('额度压缩快照保留 Pi 动态 effort（none/minimal/自定义），保留 Codex 扩展档位并丢弃非法值', async () => {

@@ -12,7 +12,7 @@ import {
   type MailOutRow,
   type TurnState,
 } from '../collab/db.js';
-import { MAIL_OLD_VERSION_ERROR, type Mailbox } from '../collab/mailbox.js';
+import { MAIL_OLD_VERSION_ERROR, taskPeerKey, taskTarget, type Mailbox } from '../collab/mailbox.js';
 import type { Json } from '../transcript.js';
 import { BackendError, type BackendResult, type BackendRunOptions, type DelegateBackend } from './backend.js';
 import { ClaudeStreamTranslator } from '../engine/host/claudeDelegateProtocol.js';
@@ -29,8 +29,8 @@ interface RemotePeerTarget {
 interface RemotePeerResolver {
   /** 未知时返回 undefined */
   resolve(machine: string): RemotePeerTarget | undefined;
-  /** 本机别名 */
   selfName(): string;
+  selfPeer(): RemotePeerTarget;
 }
 
 interface RemoteBackendOptions {
@@ -196,15 +196,14 @@ export class RemoteBackend implements DelegateBackend {
       };
 
       if (!existingTask) {
-        machine = (o.sessionId ? o.accountId : o.routeAccountId) ?? o.accountId ?? '';
+        // 路由传的是 remote.machine，不是用户选择的代理名。
+        machine = taskPeerKey((o.sessionId ? o.accountId : o.routeAccountId) ?? o.accountId ?? '');
         if (!machine) {
           throw new BackendError('未指定目标机器', o.sessionId);
         }
         // 新任务发出前：若对方当前可达，先查 /api/collab/info 确认具备 mailbox 能力
-        const target = this.peers.resolve(machine);
-        // 本机目标：信箱在同进程内，无需探测能力
-        const isSelfTarget = machine.trim().toLowerCase() === selfName.trim().toLowerCase();
-        if (!isSelfTarget && target?.url && target.online !== false) {
+        const target = this.mailbox.isSelfPeer(machine) ? undefined : taskTarget(machine, this.peers.resolve(machine));
+        if (target?.url && target.online !== false) {
           await this.checkMailboxCapability(target.url, machine, o.sessionId, o.signal);
           if (o.signal.aborted) {
             throw new Error('已取消');
@@ -492,7 +491,8 @@ export class RemoteBackend implements DelegateBackend {
 
       const ensureProgressWs = () => {
         if (settled || ws || !sessionId || !msgId) return;
-        const target = this.peers.resolve(machine);
+        const candidate = this.mailbox.isSelfPeer(machine) ? this.peers.selfPeer() : this.peers.resolve(machine);
+        const target = taskTarget(machine, candidate);
         if (!target?.url) {
           scheduleReconnect();
           return;
@@ -583,8 +583,8 @@ export class RemoteBackend implements DelegateBackend {
       }
 
       // 邮件尚未送达（例如对方离线）：推送一条「等待送达 <机器名>」进度提示
-      if (this.db.hasPendingMailOut(taskId, turn)) {
-        const target = this.peers.resolve(machine);
+      if (!this.mailbox.isSelfPeer(machine) && this.db.hasPendingMailOut(taskId, turn)) {
+        const target = taskTarget(machine, this.peers.resolve(machine));
         if (!target || target.online === false) {
           try {
             o.onUpdate?.({
@@ -621,20 +621,20 @@ export class RemoteBackend implements DelegateBackend {
 
   private handleTaskStatus(mail: MailInRow, payload: Record<string, unknown>): void {
     const task = this.db.getTask(mail.task_id);
-    if (!task || task.role !== 'out') return;
+    if (!task || task.role !== 'out' || !this.mailbox.matchesTaskPeer(mail, task.peer)) return;
     const turn = this.db.getTurn(mail.task_id, mail.turn);
     if (!turn) return;
 
     const rawState = payload.state;
-    const nextState: 'queued' | 'running' | null =
-      rawState === 'queued' || rawState === 'running' ? rawState : null;
+    if (rawState !== 'queued' && rawState !== 'running') return;
+    const nextState = rawState;
     const sessionId = typeof payload.sessionId === 'string' && payload.sessionId.trim() ? payload.sessionId.trim() : null;
     const msgId = typeof payload.msgId === 'string' && payload.msgId.trim() ? payload.msgId.trim() : null;
     const now = this.now();
 
     // 状态只进不退
-    const shouldAdvance = nextState !== null && STATE_RANK[nextState] > STATE_RANK[turn.state];
-    const effectiveState: TurnState = shouldAdvance ? nextState! : turn.state;
+    const shouldAdvance = STATE_RANK[nextState] > STATE_RANK[turn.state];
+    const effectiveState: TurnState = shouldAdvance ? nextState : turn.state;
 
     this.db.transaction(() => {
       if (sessionId && sessionId !== task.session_id) {
@@ -651,7 +651,7 @@ export class RemoteBackend implements DelegateBackend {
     const waiter = this.waiters.get(turnKey(mail.task_id, mail.turn));
     if (waiter) {
       waiter.onStatus({
-        ...(nextState ? { state: nextState } : {}),
+        state: nextState,
         sessionId: sessionId ?? task.session_id,
         msgId: msgId ?? turn.msg_id,
       });
@@ -660,15 +660,14 @@ export class RemoteBackend implements DelegateBackend {
 
   private handleTaskResult(mail: MailInRow, payload: Record<string, unknown>): void {
     const task = this.db.getTask(mail.task_id);
-    if (!task || task.role !== 'out') return;
+    if (!task || task.role !== 'out' || !this.mailbox.matchesTaskPeer(mail, task.peer)) return;
     const turn = this.db.getTurn(mail.task_id, mail.turn);
     if (!turn) return;
     // 幂等去重：该轮已有终态结果则忽略
     if (TERMINAL_TURN_STATES.has(turn.state)) return;
 
-    const rawStatus = payload.status;
-    const status: 'done' | 'error' | 'cancelled' =
-      rawStatus === 'done' || rawStatus === 'error' || rawStatus === 'cancelled' ? rawStatus : 'done';
+    const status = payload.status;
+    if (status !== 'done' && status !== 'error' && status !== 'cancelled') return;
     const text = asStr(payload.text);
     const sessionId =
       typeof payload.sessionId === 'string' && payload.sessionId.trim()

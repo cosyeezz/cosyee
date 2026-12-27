@@ -83,11 +83,6 @@
       "reason": "调用 Claude 专属启动入口前，同时核对主会话的引擎身份、账号和工作目录"
     },
     {
-      "file": "server/src/engine/host/mainEngine.ts",
-      "count": 20,
-      "reason": "引擎层按引擎名分派，改查引擎能力声明与驱动注册表后清除"
-    },
-    {
       "file": "server/src/engine/host/notifier.ts",
       "count": 3,
       "reason": "旧客户端帧协议：Claude 与 Agy 更新只刷新委派，Claude 账号变化用 account.changed，Kiro CLI 末尾追加共享账号刷新"
@@ -125,7 +120,7 @@
     {
       "file": "server/src/stops.ts",
       "count": 3,
-      "reason": "服务端模块按引擎名分支，改查引擎能力声明后清除"
+      "reason": "额度压缩旧快照的绑定格式固定：claude 只读 boundAccount，配置不得指向其他引擎；engine.binding 不接受 Claude，避免恢复时混用两种格式"
     },
     {
       "file": "server/src/usage.ts",
