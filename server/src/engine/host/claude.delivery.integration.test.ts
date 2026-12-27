@@ -14,6 +14,7 @@ import { EngineSocketBridge } from '../consumers/bridge.js';
 import type { DriverContext } from '../contract.js';
 import { currentStartSignal, START_TIMEOUT_MS } from '../runtime/startAttempt.js';
 import { createHostTestRegistry } from '../runtime/testing.js';
+import { seedBlockedHead } from '../testing/blockedHead.js';
 import { MainRuntime, type MainRuntimeOptions } from './mainRuntime.js';
 
 // 不带 type 的回执只供测试观察；有 type 的行原样交给 ClaudeCli。
@@ -269,6 +270,7 @@ function harness(cwd: string) {
     })();
     current = close;
     if (mode === 'open') await (await registry.get('claude', account.machine)).open({ sessionId: id, cwd, account });
+    const blocked = mode === 'main' && hold ? seedBlockedHead(registry.store, id) : undefined;
     const session = await registry.session(id);
     if (mode === 'main') {
       const options: MainRuntimeOptions = {
@@ -289,7 +291,8 @@ function harness(cwd: string) {
       await bridge.handle({ send() {} }, { t: 'subscribe', sessionId: id });
     }
     function recover() {
-      return recovery = session.resumeQueue(() => !closing && registry.isCurrent(session));
+      return recovery = blocked ? session.resolveUnknown(blocked, 'discard', () => !closing && registry.isCurrent(session)).then(() => {})
+        : session.warm().then(() => {});
     }
     const child = () => children.slice(first).find(p => p.target && !p.state.exited);
     const holders = () => registry.gate.holders(account).map(h => h.sessionId);
@@ -454,9 +457,9 @@ scenario('冷队列启动超时，释放启动占用再重开文件库，原输�
   expect(old.targetStarts()).toBe(0);
   const fresh = await h.boot('cold');
   expect(fresh.pending()).toMatchObject(items);
-  await fresh.session.resumeQueue(() => true);
+  await fresh.session.sendNow(items[0]!.messageId);
   for (const m of items) await fresh.finish(m);
-  await fresh.session.resumeQueue(() => true);
+  await fresh.registry.mailbox.wakeHead(h.id);
   await fresh.delivered(items);
   expect(old.targetStarts()).toBe(0);
 });

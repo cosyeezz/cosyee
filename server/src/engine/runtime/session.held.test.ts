@@ -5,6 +5,7 @@ import { setImmediate as nextTurn } from 'node:timers/promises';
 import type { EngineMessage, EngineQueueItem } from '@cosyee/shared';
 import { afterEach, expect, it, vi } from 'vitest';
 import { fixture } from './fake-adapter.js';
+import { seedBlockedHead } from '../testing/blockedHead.js';
 
 const { DatabaseSync }: typeof import('node:sqlite') = createRequire(import.meta.url)('node:sqlite');
 const msg = (messageId: string): EngineMessage => ({ messageId, content: [{ type: 'text', text: messageId }] });
@@ -26,7 +27,7 @@ function host(database = join(process.env.COSYEE_HOME!, randomUUID() + '.sqlite'
 }
 
 async function setup(initial?: EngineQueueItem[], options: {
-  ephemeral?: boolean; interrupted?: boolean; starting?(): void; accept?(ids: string[]): void;
+  ephemeral?: boolean; interrupted?: boolean; blocked?: boolean; starting?(): void; accept?(ids: string[]): void;
 } = {}) {
   const h = host();
   const { f } = h;
@@ -51,6 +52,7 @@ async function setup(initial?: EngineQueueItem[], options: {
     if (options.interrupted) store.start('s', { turnId: 'old', startedBy: 'engine', startedAt: 1, messageIds: [] });
     for (const item of initial) store.enqueue('s', item);
   } else await (await f.registry.get(f.type)).open({ sessionId: 's', cwd: f.cwd, ephemeral: options.ephemeral });
+  const blocked = options.blocked ? seedBlockedHead(store, 's') : undefined;
   const s = await f.registry.session('s');
   const queued = (...ids: string[]) => {
     const queue = s.state().queue;
@@ -58,7 +60,7 @@ async function setup(initial?: EngineQueueItem[], options: {
     expect(store.pending('s')).toEqual(options.ephemeral ? [] : queue);
   };
   const sent = () => f.requests.map(request => request.messages.map(item => item.messageId));
-  return { ...h, store, s, box, queued, sent };
+  return { ...h, store, s, box, queued, sent, blocked };
 }
 
 it('受理前只有会话暂扣，另一个从文件加载的句柄看不到未受理消息', async () => {
@@ -71,7 +73,8 @@ it('受理前只有会话暂扣，另一个从文件加载的句柄看不到未�
   const restored = await cold.f.registry.session('s');
   expect(restored.accepted('a')).toBe(false);
   expect(restored.state().queue).toEqual([]);
-  await restored.resumeQueue(() => true);
+  expect(cold.f.registry.mailbox.recoveryPermit('s', () => restored)).toBeUndefined();
+  await cold.f.registry.mailbox.wakeHead('s');
   expect(cold.f.requests).toEqual([]);
 });
 
@@ -218,11 +221,11 @@ it.each(['switch', 'restart'] as const)('%s 暂扣中用户消息插入失败不
   } finally { db.close(); }
 });
 
-it.each(['订阅', '中断'])('%s恢复不能误发加载后同句柄新增的暂扣', async mode => {
+it.each(['重启', '中断'])('%s恢复不能误发加载后同句柄新增的暂扣', async mode => {
   const { box, s, queued, sent } = await setup([], { interrupted: mode === '中断' });
   await box.hold('s', 'compact');
   await s.send(msg('new'));
-  if (mode === '订阅') await s.resumeQueue(() => true);
+  if (mode === '重启') expect(box.recoveryPermit('s', () => s)).toBeUndefined();
   else await s.resumeInterrupted('old', '续接', () => true);
   await nextTurn();
   expect(sent()).toEqual([]);
@@ -238,6 +241,17 @@ it('冷中断续接将已加载的两类暂扣和普通消息按原序合并一�
     { source: 'system', content: [{ type: 'text', text: '续接' }] },
     { messageId: 'a' }, { messageId: 'b' }, { messageId: 'c' },
   ]);
+  expect(store.hasInflight('s', 'old')).toBe(false);
+  queued();
+});
+
+it('带错误停卡的中断仍可显式续接，不使用普通冷批次的拒签条件', async () => {
+  const { s, box, store, sent, queued } = await setup([pending('a')], { interrupted: true });
+  store.writeStop('s', { kind: 'transient', state: 'waiting', at: 1, attempts: 1, reason: '暂停', error: '启动失败' }, 1);
+  expect(box.recoveryPermit('s', () => s)).toBeUndefined();
+  await s.resumeInterrupted('old', '续接', () => true);
+  await nextTurn();
+  expect(sent()).toEqual([[expect.any(String), 'a']]);
   expect(store.hasInflight('s', 'old')).toBe(false);
   queued();
 });
@@ -309,19 +323,22 @@ it('另一句柄改写第二条时，旧恢复许可失效且第一条不放行'
   expect(sent()).toEqual([]);
 });
 
-it.each(['队首', '批次'])('%s已受理但尚未开轮时不能放行、撤回或替换其中的暂扣', async mode => {
-  const interrupted = mode === '队首' ? [compact] : [pending('b'), compact];
+it.each(['队首', '批次', '暂扣队首续接'])('%s已受理但尚未开轮时不能放行、撤回或替换其中的暂扣', async mode => {
+  const interrupted = mode === '批次' ? [pending('b'), compact] : [compact];
   const prompts: string[][] = [];
-  const { s, box, store, notifications, queued } = await setup(interrupted, { interrupted: mode === '批次', accept: ids => prompts.push(ids) });
-  if (mode === '队首') await s.resumeQueue(() => true);
-  else await s.resumeInterrupted('old', '续接', () => true);
-  expect(prompts).toEqual(mode === '队首' ? [['a']] : [[expect.any(String), 'b', 'a']]);
+  const { s, box, store, notifications, queued } = await setup(interrupted, { interrupted: mode !== '队首', accept: ids => prompts.push(ids) });
+  if (mode === '队首') {
+    box.clearHoldSync('s', 'compact');
+    expect(notifications.splice(0)).toEqual([['a']]);
+    await s.sendNow('a');
+  } else await s.resumeInterrupted('old', '续接', () => true);
+  expect(prompts).toEqual(mode === '队首' ? [['a']] : [[expect.any(String), ...interrupted.map(item => item.messageId)]]);
   expect(s.busy).toBe(true);
   await box.release('s', 'compact');
   expect(await box.cancel('s', 'a')).toMatchObject({ ok: false, code: 409 });
   expect(await s.send({ ...msg('a'), content: msg('new').content })).toEqual({ state: 'duplicate' });
   expect(await s.unqueue('a')).toBe(false);
-  expect(s.state().queue).toEqual(interrupted);
+  expect(s.state().queue).toEqual(mode === '队首' ? [pending('a')] : interrupted);
   queued(...interrupted.map(item => item.messageId));
   expect(store.seen('s', 'new')).toBe(false);
   expect(notifications).toEqual([]);
@@ -399,7 +416,9 @@ it.each(['未准入', '启动时拒绝'])('%s再预热也不能投递加载的�
   const items = [mode === '未准入' ? compact : restart('c')];
   const { s, queued, sent, notifications } = await setup(items, { starting() { allowed = false; } });
   if (mode === '启动时拒绝') {
-    await s.resumeQueue(() => allowed);
+    const permit = s.registry.mailbox.recoveryPermit('s', () => allowed ? s : undefined);
+    await s.warm();
+    expect(permit?.()).toBe(false);
     expect(allowed).toBe(false);
   }
   await s.warm();
@@ -421,7 +440,9 @@ it.each(['disabled', 'missing', 'blocked'])('冷恢复账号或出口不可用 %
   if (state === 'blocked') await f.setEgress('blocked');
   store.writeStop('s', { kind: 'transient', state: 'waiting', at: 1, attempts: 1, reason: '暂停' }, 1);
   const stop = store.readStopRow('s');
-  await expect(s.resumeQueue(() => true)).rejects.toMatchObject({ code: state === 'blocked' ? 'EGRESS_BLOCKED'
+  const permit = f.registry.mailbox.recoveryPermit('s', () => s);
+  expect(permit).toBeDefined();
+  await expect(s.warm()).rejects.toMatchObject({ code: state === 'blocked' ? 'EGRESS_BLOCKED'
     : state === 'missing' ? 'ACCOUNT_NOT_FOUND' : 'ACCOUNT_UNAVAILABLE' });
   expect(s.live).toBeUndefined();
   expect(store.readStopRow('s')).toEqual(stop);
@@ -451,20 +472,26 @@ it.each(['正常', '启动暂停', '切显式模型'])('缺省模型的冷恢复
   });
   if (change === '切显式模型') {
     const configuring = s.configure({ model: 'two' });
-    const stale = s.resumeQueue(() => true);
+    const stale = cold.registry.mailbox.recoveryPermit('s', () => s);
     await configuring;
-    await stale;
+    expect(stale?.()).toBe(false);
     expect(cold.requests).toEqual([]);
     expect(store.pending('s', true)).toEqual(items);
   }
-  await s.resumeQueue(() => false);
+  const issue = () => cold.registry.mailbox.recoveryPermit('s', () => allowed ? s : undefined);
+  const refused = issue();
+  allowed = false;
+  expect(refused?.()).toBe(false);
   expect(starts).not.toHaveBeenCalled();
-  await s.resumeQueue(() => allowed);
+  allowed = true;
+  const permit = issue();
+  await s.warm();
+  expect(permit?.()).toBe(change !== '启动暂停');
   if (change === '启动暂停') {
     expect(cold.requests).toEqual([]);
     expect(store.pending('s', true)).toEqual(items);
     allowed = true;
-    await s.resumeQueue(() => allowed);
+    expect(issue()?.()).toBe(true);
   }
   await nextTurn();
   expect(starts).toHaveBeenCalledOnce();
@@ -475,8 +502,8 @@ it.each(['正常', '启动暂停', '切显式模型'])('缺省模型的冷恢复
 });
 
 it.each(['driver.start', 'prompt 未开轮', 'prompt 已开轮'])('冷恢复 %s 关停等待串行交付才关库', async phase => {
-  const items = [restart('a')];
-  const { f, s, store, sent } = await setup(items);
+  const items = [pending('a')];
+  const { f, s, store, sent, blocked } = await setup(items, { blocked: true });
   const { driver } = await f.registry.placement.driver(s.record.account);
   const start = driver.start.bind(driver);
   let unblock!: () => void, entered!: () => void;
@@ -495,7 +522,7 @@ it.each(['driver.start', 'prompt 未开轮', 'prompt 已开轮'])('冷恢复 %s 
     };
     return live;
   });
-  const work = s.resumeQueue(() => true);
+  const work = s.resolveUnknown(blocked!, 'discard');
   await Promise.race([ready, work]);
   const stopped = vi.fn();
   // 注销引擎通过 shutdown 串行清退会话；普通 close 在注销后不再接受新命令。
@@ -515,8 +542,13 @@ it.each(['driver.start', 'prompt 未开轮', 'prompt 已开轮'])('冷恢复 %s 
 });
 
 it('冷恢复准入后加载的两类暂扣和中间普通消息按原序逐轮单投', async () => {
-  const { s, queued, sent, notifications } = await setup([compact, pending('b'), restart('c')]);
-  await s.resumeQueue(() => true);
+  const { s, box, queued, sent, notifications } = await setup([compact, pending('b'), restart('c')]);
+  box.clearHoldSync('s', 'compact');
+  expect(notifications.splice(0)).toEqual([['a', 'b', 'c']]);
+  await s.sendNow('a');
+  const released = notifications.length;
+  expect(box.recoveryPermit('s', () => s)?.()).toBe(true);
+  expect(notifications.splice(released, 1)).toEqual([['b', 'c']]);
   await nextTurn();
   expect(sent()).toEqual([['a'], ['b'], ['c']]);
   expect(notifications).toEqual([['b', 'c'], ['c'], []]);
@@ -533,11 +565,14 @@ it.each(['换进程', '暂停', '换号', '撤回'] as const)('首轮结束后%s
     if (event.kind !== 'turn.end') return;
     f.registry.options.onEvent = observe;
     s.restart = true;
+    if (change === '暂停' || change === '换号') box.applyHoldSync('s', change === '暂停' ? 'restart' : 'switch');
     if (change === '暂停') action = s.suspend();
     if (change === '换号') action = s.configure({ account: { ...s.describe().account, accountId: 'b' } });
     if (change === '撤回') action = box.cancel('s', 'b');
   };
-  await s.resumeQueue(() => true);
+  box.clearHoldSync('s', 'compact');
+  expect(box.recoveryPermit('s', () => s)?.()).toBe(true);
+  await s.warm();
   await action;
   await nextTurn();
   if (change === '换号') expect(s.describe().account.accountId).toBe('b');
@@ -547,8 +582,10 @@ it.each(['换进程', '暂停', '换号', '撤回'] as const)('首轮结束后%s
   else queued();
 });
 
-it('订阅恢复首项出队通知重入新增暂扣，旧队尾和新暂扣均不继承准入', async () => {
+it('整理放行首项出队通知重入新增暂扣，旧队尾和新暂扣均不继承准入', async () => {
   const { f, s, box, queued, sent, notifications } = await setup([compact, restart('c')]);
+  box.clearHoldSync('s', 'compact');
+  expect(notifications.splice(0)).toEqual([['a', 'c']]);
   const onEvent = f.registry.options.onEvent!;
   f.registry.options.onEvent = (sessionId, event) => {
     onEvent(sessionId, event);
@@ -557,7 +594,7 @@ it('订阅恢复首项出队通知重入新增暂扣，旧队尾和新暂扣均�
     void box.hold('s', 'compact');
     void s.send({ ...msg('new'), source: 'peer' });
   };
-  await s.resumeQueue(() => true);
+  await s.sendNow('a');
   await nextTurn();
   expect(sent()).toEqual([['a']]);
   expect(notifications).toEqual([['c'], ['c'], ['c', 'new']]);

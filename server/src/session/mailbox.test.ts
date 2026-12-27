@@ -116,7 +116,7 @@ describe('端口代次与队首复查', () => {
     const old = kind === '引擎' ? box.resumeQueue('s', { ...port, async prepare() {
       entered.resolve(); await gate.promise;
       return { ready: () => true, deliver: late };
-    } }, false) : box.pump('s');
+    } }) : box.pump('s');
     await entered.promise;
     box.detach('s');
     if (kind === '引擎') {
@@ -124,7 +124,7 @@ describe('端口代次与队首复查', () => {
       await box.pump('s');
     } else await box.resumeQueue('s', { ...port, async prepare() {
       return { ready: () => true, deliver: async () => ({ state: 'started', turnId: 'new' }) };
-    } }, false);
+    } });
     const pending = store.receipts.blocked('s');
     expect(pending).toHaveLength(1);
     gate.resolve(); await old;
@@ -149,7 +149,7 @@ describe('端口代次与队首复查', () => {
     expect(store.receipts.release(previous)).toBe(true);
     await box.resumeQueue('s', { ...port, async prepare() {
       return { ready: () => true, deliver: async () => ({ state: 'started', turnId: 'new' }) };
-    } }, false);
+    } });
     const next = store.receipts.blocked('s');
     expect(next).toHaveLength(1);
     expect(next[0]!.attempt).not.toBe(previous.attempt);
@@ -165,16 +165,16 @@ describe('端口代次与队首复查', () => {
       entered.resolve(); await gate.promise; await run();
     }) };
     store.enqueue('s', item);
-    await box.resumeQueue('s', old, false);
+    await box.resumeQueue('s', old);
     box.wakeHead('s'); await entered.promise;
     box.detach('s');
     const next = { ...port, prepare: vi.fn(port.prepare).mockResolvedValueOnce(undefined) };
-    await box.resumeQueue('s', next, false);
+    await box.resumeQueue('s', next);
     gate.resolve(); await old.serial.mock.results[0]!.value;
     expect(next.prepare).toHaveBeenCalledOnce();
     expect(old.prepare).toHaveBeenCalledOnce();
     expect(store.pending('s')).toEqual([item]);
-    await box.resumeQueue('s', next, false);
+    await box.resumeQueue('s', next);
     expect(store.pending('s')).toEqual([]);
   });
 
@@ -188,7 +188,7 @@ describe('端口代次与队首复查', () => {
       const sql = vi.spyOn(store as unknown as { sql(query: string): unknown }, 'sql');
       const exec = vi.spyOn(store['db'], 'exec');
       let start = 0;
-      await box.resumeQueue('s', { ...port, async prepare(...args) {
+      await box.wakeHead('s', { batch: [item], epoch: store.bindingEpoch('s'), port: { ...port, async prepare(...args) {
         const prepared = await port.prepare(...args);
         store.transaction(() => {
           for (let i = 1; i < size; i++) store.enqueue('s', { ...item, messageId: String(i) });
@@ -196,7 +196,7 @@ describe('端口代次与队首复查', () => {
         sql.mockClear(); exec.mockClear(); pending.mockClear();
         start = performance.now();
         return prepared;
-      } }, true);
+      } } });
       const ms = performance.now() - start;
       const count = sql.mock.calls.length + exec.mock.calls.length;
       counts.push(count);
@@ -220,7 +220,7 @@ describe('端口代次与队首复查', () => {
       const sql = vi.spyOn(store as unknown as { sql(query: string): unknown }, 'sql');
       const exec = vi.spyOn(store['db'], 'exec');
       const start = performance.now();
-      await box.resumeQueue('s', port, false);
+      await box.resumeQueue('s', port);
       const ms = performance.now() - start;
       const count = sql.mock.calls.length + exec.mock.calls.length;
       counts.push(count);

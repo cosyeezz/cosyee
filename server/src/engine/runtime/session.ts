@@ -1628,7 +1628,7 @@ export class Session implements EngineSession {
   warm() { return this.serial(async () => {
     await this.start();
     this.queueHeld = false;
-    if (this.persistent) await this.registry.mailbox.resumeQueue(this.sessionId, this.enginePort(), false);
+    if (this.persistent) await this.registry.mailbox.resumeQueue(this.sessionId, this.enginePort());
     else await this.nextTemporary();
   }); }
 
@@ -1727,7 +1727,7 @@ export class Session implements EngineSession {
         ? Promise.resolve({ status: 'deferred', error: '账号或目录已变更，请切回原绑定后重新发送或撤回' } as const)
         : Promise.resolve({ status: 'busy' } as const);
     }
-    // 无端口唤醒不授权裸引擎冷批次。串行前退让，不占用随后显式订阅的准备窗口。
+    // 无端口唤醒不授权裸引擎冷批次。串行前退让，不占用随后显式发送的准备窗口。
     const head = this.activeQueue[0];
     if (!urgent && route === 'engine' && head && this.loadedQueue.has(head)) {
       return Promise.resolve({ status: 'busy' } as const);
@@ -2075,17 +2075,6 @@ export class Session implements EngineSession {
         if (this.live) await this.stop();
       }
     }
-  }
-
-  /** 显式恢复冷队列。前一条串行配置命令可原地修改 record，旧许可不能沿用新模型。 */
-  resumeQueue(allowed: () => boolean): Promise<void> {
-    if (!this.activeQueue.length) return Promise.resolve();
-    const { model } = this.record;
-    const cold = this.recoveryGuard(() => allowed() && this.record.model === model);
-    return this.serial(async () => {
-      try { await this.registry.mailbox.resumeQueue(this.sessionId, this.enginePort(cold), true); }
-      finally { await this.finishRecovery(); }
-    });
   }
 
   /** 本机启动恢复专用。和用户发送串行，拉起驱动后再核对旧回合、请求与宿主状态。 */

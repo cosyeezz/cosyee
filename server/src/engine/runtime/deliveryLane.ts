@@ -47,7 +47,7 @@ export abstract class DeliveryLane {
   abstract publishSettlement(id: string, keys: readonly string[]): void;
   abstract applyHoldSync(id: string, reason: 'compact' | 'restart' | 'switch' | 'handoff'): void;
   abstract releaseSync(id: string, reason: 'compact' | 'restart' | 'switch' | 'handoff'): void;
-  abstract resumeQueue(id: string, port: EnginePort, cold: boolean): Promise<void>;
+  abstract resumeQueue(id: string, port: EnginePort): Promise<void>;
   abstract invalidateRecovery(id: string): void;
   abstract hold(id: string, reason: 'compact' | 'restart' | 'switch' | 'handoff'): Promise<void>;
   abstract release(id: string, reason: 'compact' | 'restart' | 'switch' | 'handoff'): Promise<void>;

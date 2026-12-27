@@ -140,7 +140,8 @@ it('代理就绪前只开闸：新会话照常投递，旧会话等恢复安排'
   const prepare = vi.spyOn(mailbox['delivery'], 'prepare').mockResolvedValue({ status: 'busy' });
   const fresh = '3' + id.slice(1);
   try {
-    store.save({ sessionId: id, engine: 'claude', cwd: dir, account: { machine: 'local', type: 'claude', accountId: 'default' } } as never);
+    store.save({ sessionId: id, kind: 'chat', model: config.model, cwd: dir, createdAt: 1, lastActiveAt: 1, revision: 0,
+      account: { machine: 'local', type: 'claude', accountId: 'default' } });
     seedLegacyQueue(dir, id, [{ id: 'old', text: 'old', createdAt: 1, mode: 'later', state: 'held', heldReason: 'restart' }]);
     sessionStore.setConfig(fresh, { ...config });
     await Promise.all([manager.openMailbox(), manager.openMailbox()]);

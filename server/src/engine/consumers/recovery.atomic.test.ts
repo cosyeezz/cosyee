@@ -10,6 +10,7 @@ import type { MainRetryActions } from '../host/engineAvailability.js';
 import { MainRuntime } from '../host/mainRuntime.js';
 import { Store } from '../runtime/store.js';
 import { fixture } from '../runtime/fake-adapter.js';
+import { seedBlockedHead } from '../testing/blockedHead.js';
 import type { InternalJob, JobCtx } from '../../scheduler/index.js';
 import { EngineSocketBridge, type BridgeMsg } from './bridge.js';
 import { MainSessions } from './main.js';
@@ -352,7 +353,7 @@ it('系统重试受理未开轮的副本重启不复投，原库匹配开轮后�
     expect(cold.store.receipts.systemHead('s', attempt)).toBe(messageId);
     expect(await cold.main.retry(true)).toBe(false);
     expect(await cold.main.retry()).toBe(false);
-    await cold.session.resumeQueue(() => true);
+    await cold.session.registry.mailbox.wakeHead('s');
     expect(cold.store.receipts.blocked('s')).toMatchObject([{ attempt, item: { messageId,
       source: 'system', content: [{ type: 'text', text: retryText }] } }]);
     expect(cold.prompts).toEqual([]);
@@ -502,7 +503,7 @@ it.each(['先订阅', '先轮询', '首轮挂起再轮询', '普通中断', '暂
       await poll();
       expect(f.requests).toEqual([]);
       const session = await registry.session('s');
-      await session.resumeQueue(() => registry.isCurrent(session));
+      await session.sendNow('old-1');
       if (order === '首轮挂起再轮询') {
         await poll(); await subscribe(); await nextTurn();
         expect(f.requests.map(r => r.messages)).toEqual([[messages[0]]]);
@@ -546,6 +547,7 @@ it('领用旧队列后另一连接换号、改目录或同值换停卡令牌，�
       try {
         seed(f);
         store.enqueue('s', item);
+        const blocked = seedBlockedHead(store, 's');
         stops.set('s', waiting);
         const old = store.readStopRow('s')!;
         const main = await mains.resume('s');
@@ -564,7 +566,7 @@ it('领用旧队列后另一连接换号、改目录或同值换停卡令牌，�
         driver.start = started;
         const session = await registry.session('s');
         expect(main.session).toBe(session);
-        await session.resumeQueue(() => true);
+        expect(await session.resolveUnknown(blocked, 'discard')).toBe(true);
         await nextTurn();
         expect(started).toHaveBeenCalledOnce();
         if (change === 'unchanged') {
@@ -616,11 +618,11 @@ it('领用旧队列后另一连接换号、改目录或同值换停卡令牌，�
         expect(coldStore.receipts.blocked('s')).toEqual([]);
         expect(session.current.queue).toMatchObject([msg('old-queue')]);
 
-        await session.resumeQueue(() => true);
+        await cold.registry.mailbox.wakeHead('s');
         await nextTurn();
         expect(cold.requests).toHaveLength(0);
         expect(session.current.queue).toMatchObject([msg('old-queue')]);
-        await session.resumeQueue(() => true);
+        await cold.registry.mailbox.wakeHead('s');
         await nextTurn();
         expect(cold.requests).toHaveLength(0);
         expect(session.current.queue).toMatchObject([msg('old-queue')]);

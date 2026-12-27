@@ -480,13 +480,6 @@ export class SessionMailbox extends DeliveryLane implements Mailbox {
     return { state: 'queued' };
   }
 
-  private engineItems(id: string) {
-    const items = this.store.pending(id, true);
-    if (!items.length) return items;
-    const unsent = this.store.receipts.unsentBindings(id);
-    return unsent.size ? items.filter(item => !unsent.has(item.messageId)) : items;
-  }
-
   private rejectFirst(id: string, item: EngineQueueItem) {
     this.store.transaction(() => {
       const current = this.store.inputState(id, item.messageId).item;
@@ -509,27 +502,27 @@ export class SessionMailbox extends DeliveryLane implements Mailbox {
     return result;
   }
 
-  async resumeQueue(id: string, port: EnginePort, cold: boolean, wake = false) {
+  async resumeQueue(id: string, port: EnginePort, wake = false) {
     if (!port.valid() || this.store.receipts.hasPending(id)) return;
     const credential = this.credentials.get(id);
-    if (credential?.carrying || (!cold && !wake && credential?.batch)) return;
-    const epoch = cold ? this.store.bindingEpoch(id) : credential?.epoch;
-    const queue = cold ? this.engineItems(id) : this.store.deliveryPrefix(id, 1);
-    if (!queue.length) return;
-    const head = queue[0]!;
-    if (cold) {
-      if (queue.some(q => readItemHoldReasons(q).some(r => r !== 'restart' && r !== 'compact'))) return;
-      this.credentials.set(id, { batch: queue, epoch });
-    }
-    const permitted = this.credentials.get(id)?.batch;
-    if (permitted && (!permitted.length || !sameItem(head, permitted[0]!) || this.store.bindingEpoch(id) !== epoch)) {
-      this.invalidateRecovery(id);
+    if (credential?.carrying || (!wake && credential?.batch)) return;
+    const head = this.store.deliveryPrefix(id, 1)[0];
+    const permitted = credential?.batch;
+    if (permitted && (!head || !sameItem(head, permitted[0]!) || this.store.bindingEpoch(id) !== credential.epoch)) {
+      this.dropChangedBatch(id, permitted);
       return;
     }
-    if (!permitted && readItemHoldReasons(head).length) return;
+    if (!head || readItemHoldReasons(head).length) return;
     this.engines.set(id, port);
-    const result = await this.attemptEngine(id, head, port, { cold, permitted });
-    if (!result && cold && this.credentials.get(id)?.batch === permitted) this.invalidateRecovery(id);
+    await this.attemptEngine(id, head, port, { permitted });
+  }
+
+  // 只有队列变化才交回普通投递；换绑（包括换回）、停卡失效、拒收都不能借此重试。
+  private dropChangedBatch(id: string, batch: readonly EngineQueueItem[]) {
+    const key = this.credentials.get(id);
+    if (key?.batch !== batch) return;
+    this.invalidateRecovery(id);
+    if (this.store.bindingEpoch(id) === key.epoch) this.wakeHead(id);
   }
 
   private async attemptEngine(id: string, item: EngineQueueItem, port: EnginePort, options: {
@@ -553,12 +546,13 @@ export class SessionMailbox extends DeliveryLane implements Mailbox {
       if (onlyTurn && !steer) return;
       if (!steer && this.store.receipts.hasPending(id)) return;
       const epoch = this.credentials.get(id)?.epoch;
-      let changed = false;
+      let changed = false, queueChanged = false;
       const recheck = () => {
         if (permitted) {
           if (this.store.bindingEpoch(id) !== epoch || (cold && this.recoveryKey(id) !== recovery)) return false;
           const rows = this.store.deliveryPrefix(id, permitted.length);
-          return permitted.every((q, i) => !!rows[i] && sameItem(q, rows[i]!));
+          queueChanged = !permitted.every((q, i) => !!rows[i] && sameItem(q, rows[i]!));
+          return !queueChanged;
         }
         if (onlyTurn) {
           if (this.store.seen(id, item.messageId) || this.store.receipts.stateOf(id, item.messageId)
@@ -574,7 +568,7 @@ export class SessionMailbox extends DeliveryLane implements Mailbox {
       try {
         reserving = true;
         claim = this.store.receipts.reserve(id, randomUUID(), [item], steer ? 'steer' : 'prompt', {
-          binding: port.binding, ...steer, recoveryHead: permitted ? item : undefined,
+          binding: port.binding, ...steer,
           checkQueue: () => {
             changed = !recheck();
             return !changed;
@@ -587,7 +581,8 @@ export class SessionMailbox extends DeliveryLane implements Mailbox {
         });
       }
       if (changed) {
-        if (permitted && this.credentials.get(id)?.batch === permitted) this.invalidateRecovery(id);
+        if (permitted && queueChanged) this.dropChangedBatch(id, permitted);
+        else if (permitted && this.credentials.get(id)?.batch === permitted) this.invalidateRecovery(id);
         return;
       }
       if (!claim) throw fault('CONFLICT', '消息已变更或正在投递');
@@ -1181,7 +1176,7 @@ export class SessionMailbox extends DeliveryLane implements Mailbox {
       if (this.scheduled.get(sessionId) !== token) return;
       this.scheduled.delete(sessionId);
       const current = this.engines.get(sessionId);
-      if (current === port) await this.resumeQueue(sessionId, port, false, true);
+      if (current === port) await this.resumeQueue(sessionId, port, true);
       else if (current) this.wakeHead(sessionId);
     }).catch(error => {
       if (this.scheduled.get(sessionId) === token) this.scheduled.delete(sessionId);

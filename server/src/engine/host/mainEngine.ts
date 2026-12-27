@@ -76,7 +76,6 @@ export interface V2MainEngine extends MainEngine {
   intent: SessionCards['intent'];
   compactChoice: SessionCards['compact'];
   cancelIntent(id: string): boolean;
-  resumeQueue(allowed: () => boolean): Promise<void>;
   resumeInterrupted(turnId: string, text: string, allowed: () => boolean, separateTail?: boolean): Promise<void>;
   /** 换号或重启前强行停下，回合留着以后续跑 */
   suspendTurn(): void;
@@ -1025,15 +1024,6 @@ export function createV2MainEngine(options: V2MainOptions): LocalMainEngine {
       }
     },
     loadSession: opts => run('加载会话', s => probe(s, opts?.allowDuringDrain === true)),
-    resumeQueue(allowed) {
-      const ready = guard(allowed);
-      return run('恢复队列', async s => {
-        // 压缩没做完时先不恢复，做完后由流程放行。
-        const resume = (target: Session) => target.resumeQueue(ready);
-        if (compaction.active) { afterCompact ??= resume; return; }
-        await resume(local(s));
-      });
-    },
     retryHead(text, next, allowed) {
       const ready = guard(() => !compaction.active && allowed());
       const seq = ++desiredSeq;
