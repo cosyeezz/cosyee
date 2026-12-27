@@ -941,6 +941,13 @@ export class Manager {
     if (quota) {
       quota.cancelled = '压缩已取消';
       quota.settle?.(quota.cancelled);
+      if (quota.snapshot.phase === 'switching-out') {
+        const entry = this.activeAccountSwitches.get(id);
+        if (entry) {
+          entry.cancelled = true;
+          this.coordinator.cancelSessionDrain(id, { release: false });
+        }
+      }
       if (quota.snapshot.phase !== 'compacting') return true;
     } else if (!this.isSessionRunning(id)) return cancelled;
     abortSessionSecretWaiters(id);
@@ -7246,6 +7253,7 @@ export class Manager {
         this.holdHandoffQueue(id, active);
         const current = this.runners.get(id);
         if (current && this.compactFlows.has(id)) await current.holdForHandoff(); // 压完不放行排队的消息
+        if (this.shuttingDown || this.activeHandoffs.get(id) !== active) return { ok: false, code: 409, error: '交接已取消' };
         if (active.info.remaining || this.handoffBusy(id) || this.replacingRunner.has(id) || this.handoffTransition(id)) {
           this.updateHandoff(id, active, active.info);
           await this.waitForHandoff(id, active);
@@ -7928,6 +7936,7 @@ export class Manager {
       let failure = '账号不可用或会话迁移失败';
       const acquire = (account: string) => (family && this.useAccount?.({ family, id: account })) || null;
       const checkUse = () => {
+        if (this.shuttingDown || entry.cancelled) throw new Error('已取消切换');
         if (!this.useAccount) return;
         const latest = this.knownBinding(id);
         const bound = native ? latest?.accountId : this.accounts?.boundAccount?.(id);
@@ -8003,7 +8012,8 @@ export class Manager {
         drainStarted = true;
         const outcome = await this.coordinator.drainSession(id, { reason: 'account', force: opts.force || entry.forced });
 
-        if (entry.cancelled) {
+        if (outcome === 'cancelled' || entry.cancelled || this.shuttingDown) {
+          this.coordinator.cancelSessionDrain(id, { release: false });
           return { ok: false, error: '已取消切换', code: 409 };
         }
 
@@ -8113,6 +8123,7 @@ export class Manager {
         applyConfig();
         if (runtimeMoved) {
           await this.store?.idle();
+          checkUse();
           journal.finishIntent(id, 'switch');
         }
 

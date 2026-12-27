@@ -772,6 +772,7 @@ describe('Manager.resumeSession 主会话续接（account / restart / deliver-on
     r.finish({ drainStopped: true });
     const outcome = await drainP;
     expect(outcome).toBe('tool-boundary');
+    if (outcome === 'cancelled') throw new Error('排空已作废');
 
     // 旧进程退出
     await h.manager.awaitRunnerExit(SID1, 1000);
