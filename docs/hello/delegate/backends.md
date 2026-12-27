@@ -1,12 +1,15 @@
 ---
 paths:
   - server/src/delegate/
+  - server/src/engine/host/claudeDelegateProtocol.ts
   - shared/src/usage.ts
   - server/src/ledger/
   - web/src/ui/ledger/
 ---
 
 ## 概要
+
+- Claude 委派流翻译、压缩边界、模型映射与启动策略在 `engine/host/claudeDelegateProtocol.ts`，本地后端与远程委派共用 `ClaudeStreamTranslator`。Pi 模型列表直接走 `engine/adapters/pi/levels.ts` 的 `parsePiModelList`；CodeBuddy 走 `engine/adapters/acp/driver.ts` 的 `parseModels`，保留协议返回的多档顺序和描述。账号引用与登录状态类型由 `accounts/{codex,pi,kirocli-env}.ts` 各自维护，探测模型输入在 `accounts/reset-probe.ts`。
 
 - replyCheck.ts 在无工具调用的短回答中识别 model not found、unknown model、unsupported model 等开头的报错。普通模型不存在按 fatal 处理，[agy 模型未就绪](agy.md)可重试。
 - KiroCLI 续接后切回委派智能体会重置模型。恢复原模型成功后才记录目标值，失败保留 auto，切回智能体也失败则保留 load 返回值。

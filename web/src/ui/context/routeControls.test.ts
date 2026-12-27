@@ -77,6 +77,13 @@ describe('Codex 委派路线思考强度', () => {
     expect(onChange2).toHaveBeenLastCalledWith(expect.objectContaining({ model: 'mini', effort: null }));
   });
 
+  it('Kiro 不接受强度：模型自带档位也不显示强度选项', () => {
+    const c = controls(route({ backend: 'kirocli', group: 'kirocli', model: 'astra' }), {
+      delegateModels: { 'kirocli:acc': { list: ASTRAL_MODELS, error: null, loading: false } },
+    });
+    expect(c.showEffort).toBe(false);
+  });
+
   it('模型没有提供档位或列表未加载时不伪造选项；standalone 的默认项仍叫「默认」', () => {
     const plain = controls(route({ model: 'plain' }));
     expect(plain.showEffort).toBe(false);

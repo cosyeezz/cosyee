@@ -506,7 +506,7 @@ describe('独立账号目录（isolated）', () => {
 
       const resolveClaude = vi.fn(() => 'claude');
       const runTest = vi.fn();
-      const fetchUsageSpy = vi.fn(async () => null);
+      const fetchUsageSpy = vi.fn(async () => false);
       const vmTestAccount = vi.fn(async (o: { id: string; model: string | null }) => ({
         ok: true,
         model: o.model || 'claude-haiku-4-5',
@@ -520,9 +520,9 @@ describe('独立账号目录（isolated）', () => {
         onChanged: () => {},
         resolveClaude,
         runTest,
-        fetchUsage: fetchUsageSpy,
         vmTestAccount,
       });
+      accounts.bindQuotaRunner(fetchUsageSpy);
       cleanup.push(() => accounts.dispose());
 
       expect(accounts.activeId()).toBe('default');
@@ -579,8 +579,8 @@ describe('独立账号目录（isolated）', () => {
         stop: async () => {},
         onChanged: () => {},
         resolveClaude,
-        fetchUsage: fetchUsageSpy,
       });
+      hostAccounts.bindQuotaRunner(fetchUsageSpy);
       cleanup.push(() => hostAccounts.dispose());
       expect(hostAccounts.syncSubagentBack(isoSubId)).toBe(false);
       const offTest = await hostAccounts.testAccount(isoSubId);
@@ -611,11 +611,11 @@ describe('独立账号目录（isolated）', () => {
       vi.stubGlobal('fetch', fetchSpy);
       const resolveClaude = vi.fn(() => 'claude');
       const runTest = vi.fn(async () => { throw new Error('禁止启动本机 Claude'); });
-      const fetchUsage = vi.fn(async () => null);
+      const fetchUsage = vi.fn(async () => false);
       const fetchCliModels = vi.fn(async () => null);
       const vmTestAccount = vi.fn();
       const deps = { store, running: () => 0, stop: async () => {}, onChanged: () => {},
-        resolveClaude, runTest, fetchUsage, fetchCliModels, vmTestAccount };
+        resolveClaude, runTest, fetchCliModels, vmTestAccount };
 
       // 先登记两个本机账号
       const host = new Accounts(deps);
@@ -627,6 +627,7 @@ describe('独立账号目录（isolated）', () => {
       fetchSpy.mockClear();
 
       const accounts = new Accounts(deps);
+      accounts.bindQuotaRunner(fetchUsage);
       cleanup.push(() => accounts.dispose());
       store.accountDb.setPlace({ family: 'claude', id: 'host1' }, 'vm');
       await expect(accounts.testAccount('host1')).rejects.toThrow('账号目录与运行位置不符');

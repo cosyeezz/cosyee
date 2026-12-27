@@ -2095,7 +2095,7 @@ it('仅临时回环：六族快照不含登录进度，HTTP 变更与 WS 一致�
       if (route === 'get') await server.manager.subagentStateAsync();
       if (route === 'save') {
         expect(full).not.toHaveBeenCalled();
-        await server.manager.setSubagents(state.config);
+        await server.manager.applyToolProfile({ subagents: state.config }, 'live');
         expect(full).toHaveBeenCalledOnce(); // 显式保存才发完整设置通知。
         full.mockClear();
       }

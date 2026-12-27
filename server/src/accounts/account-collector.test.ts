@@ -44,6 +44,42 @@ describe('AccountCollector', () => {
     vi.useRealTimers();
   });
 
+  it('订阅等待各自取消，最后一人离开才中止请求，不记失败', async () => {
+    collector.start([a]);
+    const pending = deferred();
+    const run = vi.fn((_signal: AbortSignal) => pending.promise);
+    const first = new AbortController(), second = new AbortController();
+    const one = collector.subscriptionProbe(a.id, 1, run, first.signal);
+    const two = collector.subscriptionProbe(a.id, 1, run, second.signal);
+    expect(run).toHaveBeenCalledOnce();
+    first.abort();
+    await expect(one).rejects.toMatchObject({ name: 'AbortError' });
+    expect(run.mock.calls[0][0].aborted).toBe(false);
+    second.abort();
+    await expect(two).rejects.toMatchObject({ name: 'AbortError' });
+    expect(run.mock.calls[0][0].aborted).toBe(true);
+    pending.resolve(false);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(onFailure).not.toHaveBeenCalled();
+  });
+
+  it('订阅回读排在在途周期之后，与手动共用一次完整采集', async () => {
+    const periodic = deferred();
+    refresh.mockReturnValueOnce(periodic.promise);
+    collector.start([a]);
+    scheduler.start();
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(refresh).toHaveBeenCalledOnce();
+    const full = vi.fn(async () => true);
+    const read = collector.subscriptionProbe(a.id, 1, full);
+    const manual = collector.refresh(a);
+    expect(full).not.toHaveBeenCalled();
+    periodic.resolve(false);
+    expect(await Promise.all([read, manual])).toEqual([true, true]);
+    expect(full).toHaveBeenCalledOnce();
+    expect(refresh).toHaveBeenCalledOnce();
+  });
+
   it('提前部署，按账号错峰，重复通知和采集提交都不重排', async () => {
     const register = vi.spyOn(scheduler, 'upsertKeyed');
     collector.start([a, b, a]);
@@ -339,6 +375,30 @@ describe('AccountCollector', () => {
     first.resolve(true);
     await vi.advanceTimersByTimeAsync(10 * minute);
     expect(refresh).toHaveBeenCalledTimes(kind === '账号刷新' ? 2 : 1);
+  });
+
+  it.each([true, false])('周期暂停只退出自己的等待，即时先到 %s，不重触发或记失败', async immediateFirst => {
+    collector.start([a]);
+    scheduler.start();
+    const gate = deferred();
+    const run = vi.fn((_signal: AbortSignal) => gate.promise);
+    refresh.mockReturnValueOnce(gate.promise);
+    const join = () => collector.immediate(a, 1, false, run);
+    let joined = immediateFirst ? join() : undefined;
+    await vi.advanceTimersByTimeAsync(1000);
+    joined ??= join();
+    const signal = immediateFirst ? run.mock.calls[0][0] : refresh.mock.calls[0][2];
+    const id = scheduler.snapshot()[0].id;
+    scheduler.pause(id);
+    expect(signal.aborted).toBe(false);
+    gate.resolve(true);
+    expect(await joined).toBe(true);
+    await vi.advanceTimersByTimeAsync(0);
+    scheduler.resume(id);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(scheduler.snapshot()[0].nextAt).toBe(Date.now() - 1 + 5 * minute);
+    expect(onFailure).not.toHaveBeenCalled();
+    expect(refresh.mock.calls.length + run.mock.calls.length).toBe(1);
   });
 
   it('暂停只停周期采集，即时查询照常执行且不会被暂停打断', async () => {

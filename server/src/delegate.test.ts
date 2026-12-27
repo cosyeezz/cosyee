@@ -423,7 +423,7 @@ describe('DelegateJobs', () => {
     expect(out).not.toContain('already running in this same working directory');
     expect(r.isError).toBeUndefined();
     // 此时尚未 emitSession，但后台已返回
-    expect(s.jobs.hasBackground()).toBe(true);
+    expect(s.jobs.list()[0]).toMatchObject({ state: 'running', background: true });
 
     // 同一 cwd 再起一个后台任务：附同目录并行提示
     const r2 = await s.bg('toolu_2');
@@ -1455,7 +1455,7 @@ describe('DelegateJobs', () => {
   });
 
   it('delegate_result 分段不切开代理对；没读到结尾不算读过', async () => {
-    const s = setup();
+    const s = setup({ sessionId: 'main' });
     await s.bg();
     await until(() => s.calls.length === 1);
     const big = '字'.repeat(5) + '😀'.repeat(12_000);
@@ -1473,11 +1473,11 @@ describe('DelegateJobs', () => {
       expect(/[\uD800-\uDBFF]$/.test(chunk)).toBe(false);
       all += chunk;
       if (!m) break;
-      expect(s.jobs.compactNote()).toContain(n.resultId!);
+      expect(s.jobs.unreadResultIds('main')).toEqual([n.resultId]);
       offset = Number(m[2]);
     }
     expect(all).toContain(big);
-    expect(s.jobs.compactNote()).toBeNull();
+    expect(s.jobs.unreadResultIds('main')).toEqual([]);
   });
 
   it('结果里有「## 知识库不符」时，delegate_result 最后一段与前台返回末尾追加提醒；非最后一段和没有该标题时不带', async () => {
@@ -1525,25 +1525,21 @@ describe('DelegateJobs', () => {
     expect(helloMismatchNote('结论：知识库不符（收到的会话）')).toBe('');
   });
 
-  it('compactNote：列出在跑的任务与已送达未读的结果，读过即移除', async () => {
-    const s = setup();
-    expect(s.jobs.compactNote()).toBeNull();
+  it('未读结果编号：送达后才登记，读过即移除', async () => {
+    const s = setup({ sessionId: 'main' });
     await s.bg();
-    const dlgId = s.jobs.list()[0]!.conversationId;
     await until(() => s.calls.length === 1);
-    expect(s.jobs.compactNote()).toContain(`running: conversation_id ${dlgId}, agent general-purpose`);
+    expect(s.jobs.list()[0]!.state).toBe('running');
+    expect(s.jobs.unreadResultIds('main')).toEqual([]);
     s.calls[0]!.finish('ok');
     await until(() => s.finished.length === 1);
     const n = s.finished[0]!;
     // 还没送达：不算未读（送达后才会出现在模型上下文里）
-    expect(s.jobs.compactNote()).toBeNull();
+    expect(s.jobs.unreadResultIds('main')).toEqual([]);
     s.jobs.ackNotification(n);
-    const note = s.jobs.compactNote()!;
-    expect(note).toContain(`result_id ${n.resultId}, status done`);
-    expect(note).not.toContain('running:');
-    expect(note).not.toMatch(/[Aa]ntigravity|[Gg]emini|\bagy\b|Claude/);
+    expect(s.jobs.unreadResultIds('main')).toEqual([n.resultId]);
     await s.tool('delegate_result', { result_id: n.resultId });
-    expect(s.jobs.compactNote()).toBeNull();
+    expect(s.jobs.unreadResultIds('main')).toEqual([]);
   });
 
   it('delegate_stop / stopByToolUse / delegate_result 分段与落盘', async () => {

@@ -1,11 +1,17 @@
 ---
 paths:
   - server/src/usageService/
+  - server/src/engine/adapters/pi/driver.ts
+  - server/src/engine/adapters/codex/driver.ts
   - server/src/autoUsageBooks.ts
   - web/src/usageService/
   - docs/usage/
 ---
 ## 概要
+
+逐次请求的解析入口在 `server/src/engine/adapters/`：Agy 用 `agy/usage.ts`，Codex 用 `codex/driver.ts` 的 `tokens` 与 `lateTokens`，Pi 用 `pi/driver.ts` 的 `record`（同轮响应去重，推理已含在输出内），DSH 由 `acp/driver.ts` 接收实时事件、`dsh/usage.ts` 读取增量日志覆盖估算点，损坏的尾帧不影响已完整写入的轮次。`delegate/usage/` 只保留 Claude 解析与通用接口、容错调用。
+
+Pi 只在发出有效用量后登记编号，空帧或全零帧不挡后补。优先取非空 `responseId`，其次 `message.id`。两者都没有时用独立的 `pi-anon:` 请求号；仅同轮时间戳和计量字段（含推理与费用）都相同才去重，时间戳不同或缺失均按新请求记。完全无编号的重放不跨轮、也不跨进程重启去重。
 
 实时用量始终只写新账本（`openAutoUsageBooks` → `openOfficialUsageHost`），不再有新用量开关或双写切换；旧账本文件 `usage-ledger.sqlite` 保留且仅作只读，服务启动后由 `migration.ts` 在后台自动迁入，按请求号防重，核对请求和额度快照无缺笔后写 `verified` 标记，失败可重试。新账本打不开时报「用量账本不可用」，不影响启动和对话，也不回写旧账本或补记。
 

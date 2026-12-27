@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto';
-import { EFFORTS, type Effort, type VaultAiConfig, type VaultAiRoute as Route } from '@cosyee/shared';
+import { shortTextOptions } from '../translate/shortText.js';
+import { supportsVaultImageRoute, type VaultAiConfig, type VaultAiRoute as Route } from '@cosyee/shared';
 import { createClaudeOneShot, type ClaudeOneShotDeps } from '../evolve/triggerEval.js';
 import { accountCurrent, NoTranslateAccountError, StaleTranslateAccountError, type TranslateQuotaHooks, type TranslateRunner, type TranslateRunnerFactory } from '../translate/engine.js';
 import type { VaultService } from './service.js';
@@ -145,8 +146,8 @@ export class VaultAi {
     if (!cfg.enabled) throw new VaultAiError('organize_disabled', '未开启 AI 整理');
     let route = cfg.route;
     if (image) {
-      const selected = cfg.imageRoute?.backend === 'pi' ? { route: cfg.imageRoute } : this.deps.imageRoute?.();
-      if (selected?.route?.backend !== 'pi') {
+      const selected = cfg.imageRoute && supportsVaultImageRoute(cfg.imageRoute.backend) ? { route: cfg.imageRoute } : this.deps.imageRoute?.();
+      if (!selected?.route || !supportsVaultImageRoute(selected.route.backend)) {
         throw new VaultAiError('image_route_unsupported', selected?.reason ?? '没有可用的 Pi 账号，请先在设置里添加并登录 Pi');
       }
       route = selected.route;
@@ -265,9 +266,7 @@ export class VaultAi {
       return createClaudeOneShot(claudeDeps, 'haiku', 60_000)(systemPrompt, userPrompt, signal);
     }
     if (!factory) throw new Error('未配置备忘录模型依赖');
-    const effort = route.backend !== 'claude' ? route.effort
-      : EFFORTS.some(e => e.id === route.effort) ? route.effort as Effort : null;
-    const timeoutMs = route.backend === 'claude' && (!effort || effort === 'low') ? 60_000 : 120_000;
+    const { effort, timeoutMs } = shortTextOptions(route);
     const exclude: string[] = [];
     let lastError: unknown;
     for (;;) {

@@ -16,6 +16,7 @@ import { openSession, type Binding } from '../consumers/session.js';
 import { assistantText, runTurn, type TurnResult } from '../consumers/turn.js';
 import { groupLabel } from '../../delegate/routes.js';
 import { proxyPending, waitProxyReady } from '../../proxy/runtime.js';
+import { textPolicy } from '../adapters/declarations.js';
 import { nearest } from '../adapters/acp/session.js';
 import {
   checkTranslatePrompt, NoTranslateAccountError, pickAccount, pickTranslateAccount, StaleTranslateAccountError, type TranslateCreateOptions, type TranslateRun,
@@ -86,11 +87,8 @@ function resolveCwd(source: string | (() => string)): string {
 }
 
 /** 旧运行器没指定强度时的档位。Claude 旧链路是关闭思考，新适配器表达不了，取最低档。 */
-const LOWEST_EFFORT: Readonly<Record<string, string>> = {
-  claude: 'low', codex: 'low', agy: 'low', pi: 'none', codebuddy: 'none', dsh: 'none',
-};
 export function oneshotDefaultEffort(backend: string): string | undefined {
-  return Object.hasOwn(LOWEST_EFFORT, backend) ? LOWEST_EFFORT[backend] : undefined;
+  return textPolicy(backend)?.lowest;
 }
 
 function normalizeEffort(effort: string | null | undefined): string | undefined {
@@ -447,7 +445,7 @@ export function createEngineRunnerFactory(deps: EngineRunnerFactoryOptions): Eng
           try {
             for await (const event of current.events(undefined, { signal: ac.signal })) {
               // Pi 在预热时通过 settings 报告实际模型，早于本轮的事件订阅。
-              if (deps.actualModelOnly && route.backend === 'pi' && event.kind === 'settings' && event.data.model) {
+              if (deps.actualModelOnly && event.kind === 'settings' && textPolicy(route.backend)?.warmSettingsModel && event.data.model) {
                 modelLabel = event.data.model;
               }
               if (event.kind !== 'closed') continue;
@@ -504,7 +502,7 @@ export function createEngineRunnerFactory(deps: EngineRunnerFactoryOptions): Eng
           const modelId = typeof route.model === 'string' && route.model ? route.model : undefined;
           const asked = normalizeEffort(opts?.effort ?? route.effort);
           // 旧 Claude/Pi/ACP 运行器把 persistent 当作未指定，只有 Codex 认它。
-          const requested = picked && asked === 'persistent' && route.backend !== 'codex' ? undefined : asked;
+          const requested = picked && asked === 'persistent' && !textPolicy(route.backend)?.persistent ? undefined : asked;
           const resolveEffort = deps.defaultEffort ?? (picked ? oneshotDefaultEffort : undefined);
           const effort = resolveEffort
             ? await fitEffort(deps.registry, engine, accountId, modelId, requested, resolveEffort(route.backend), picked?.accountGeneration)

@@ -5147,7 +5147,7 @@ export class Manager {
     }
   }
 
-  /** 校验工具 / 子代理补丁（与 /api/tools、/api/agents、/api/subagents 保持一致） */
+  /** 校验 POST /api/tool-profile 的工具、角色及子代理补丁。 */
   private validateToolProfilePatch(patch: ToolProfilePatch): ToolProfilePatch {
     if (!patch || typeof patch !== 'object' || Array.isArray(patch)) {
       throw new HttpError(400, 'patch 不合法');
@@ -5178,31 +5178,11 @@ export class Manager {
       if (!patch.agents || typeof patch.agents !== 'object' || Array.isArray(patch.agents)) {
         throw new HttpError(400, 'agents 不合法');
       }
-      const entries = Object.entries(patch.agents as Record<string, unknown>);
       const agents: Record<string, boolean> = {};
-      if (entries.every(([, v]) => typeof v === 'boolean')) {
-        for (const [name, enabled] of entries) {
-          if (!AGENT_NAME_RE.test(name)) throw new HttpError(400, '智能体名不合法');
-          agents[name] = enabled as boolean;
-        }
-      } else {
-        // 兼容旧客户端 { delegate: {...}, native: {...} }：只应用 delegate 部分，native 部分忽略
-        if (!entries.every(([k]) => k === 'delegate' || k === 'native')) {
-          throw new HttpError(400, 'agents 不合法');
-        }
-        for (const [, toggles] of entries) {
-          if (!toggles || typeof toggles !== 'object' || Array.isArray(toggles)) {
-            throw new HttpError(400, 'agents 不合法');
-          }
-        }
-        const delegateToggles = (patch.agents as { delegate?: Record<string, unknown> }).delegate;
-        if (delegateToggles) {
-          for (const [name, enabled] of Object.entries(delegateToggles)) {
-            if (!AGENT_NAME_RE.test(name)) throw new HttpError(400, '智能体名不合法');
-            if (typeof enabled !== 'boolean') throw new HttpError(400, 'enabled 不合法');
-            agents[name] = enabled;
-          }
-        }
+      for (const [name, enabled] of Object.entries(patch.agents)) {
+        if (!AGENT_NAME_RE.test(name)) throw new HttpError(400, '智能体名不合法');
+        if (typeof enabled !== 'boolean') throw new HttpError(400, 'agents 不合法');
+        agents[name] = enabled;
       }
       clean.agents = agents;
     }
@@ -5522,42 +5502,6 @@ export class Manager {
     return next;
   }
 
-  /**
-   * 启用 / 停用一个内置工具（兼容旧接口，等价于 applyToolProfile(..., 'live')）。
-   */
-  async setToolEnabled(name: string, enabled: boolean): Promise<string[]> {
-    if (!this.tools && !this.customProfiles) throw new HttpError(500, '未启用工具设置');
-    if (DELEGATE_AUX_TOOL_NAMES.includes(name) && !enabled) {
-      throw new HttpError(400, '委派辅助工具跟随 delegate 一起启停，不能单独停用');
-    }
-    const cur = this.profiles.current().profile.disabledTools;
-    const has = cur.includes(name);
-    // 重新启用 delegate 时顺手清掉历史残留的委派辅助工具停用项
-    const staleAux = name === DELEGATE_TOOL_NAME && enabled && cur.some((n) => DELEGATE_AUX_TOOL_NAMES.includes(n));
-    if (enabled === !has && !staleAux && !this.hasStaleRunner()) return [...cur];
-    const res = await this.applyToolProfile({ tools: { [name]: enabled } }, 'live');
-    return res.disabledTools;
-  }
-
-  /**
-   * 开启 / 关闭一个委派角色（等价于 applyToolProfile(..., 'live')）。
-   */
-  async setAgentEnabled(name: string, enabled: boolean): Promise<string[]> {
-    if ((!this.tools?.agents || !this.tools.setAgents) && !this.customProfiles) throw new HttpError(500, '未启用智能体设置');
-    const cur = this.profiles.current().profile.disabledAgents;
-    const has = cur.includes(name);
-    if (enabled === !has && !this.hasStaleRunner()) {
-      return [...cur];
-    }
-    const res = await this.applyToolProfile({ agents: { [name]: enabled } }, 'live');
-    return res.disabledAgents;
-  }
-
-  /** 当前全局生效的已关闭委派角色名单（副本） */
-  currentDisabledAgents(): string[] {
-    return [...this.profiles.current().profile.disabledAgents];
-  }
-
   private subagentSnapshot() {
     const source = this.publicSubagentSource();
     const allAccounts = source ? source.accounts : this.delegateAccounts?.() ?? null;
@@ -5693,15 +5637,6 @@ export class Manager {
       ...(found.path ? { path: found.path } : {}),
       prompt: found.prompt,
     };
-  }
-
-  /**
-   * 更新子代理配置（兼容旧接口，等价于 applyToolProfile(..., 'live')）。
-   */
-  async setSubagents(config: SubagentConfig, cwd?: string | null): Promise<SubagentState> {
-    if (!this.subagents && !this.customProfiles) throw new HttpError(500, '未启用子代理设置');
-    const res = await this.applyToolProfile({ subagents: config }, 'live', undefined, cwd ?? undefined);
-    return res.state;
   }
 
   /**

@@ -11,7 +11,7 @@ import {
   mapSupportsModel,
   parseCompactBoundary,
   resolveClaudeDelegateParams,
-} from './claude.js';
+} from './claudeDelegateProtocol.js';
 
 describe('ClaudeStreamTranslator（stream-json -> ACP update）', () => {
   it('翻译 init / stream_event（去重）/ tool_use（含 edit locations）/ tool_result / result', () => {

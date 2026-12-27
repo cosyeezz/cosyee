@@ -1,4 +1,5 @@
 import path from 'node:path';
+import { engineTools } from '@cosyee/shared';
 import type { EngineMcpInfo, McpServerSpec, ResourcePolicy } from '@cosyee/shared';
 import { pathKey } from '../../paths.js';
 import { fault, type DriverInventory, type ResourceRequest } from '../contract.js';
@@ -52,7 +53,7 @@ export function mergeServers(
   const servers = new Map<string, { source: Source; spec: McpServerSpec; error?: string }>();
   const disabled = new Set<string>();
   // Codex 沿用自己的 CLI 配置，不把 Claude 的私有服务带到另一引擎。
-  if (r.spec.persistence === 'durable' && (source === 'legacy' || r.type === 'claude')) {
+  if (r.spec.persistence === 'durable' && (source === 'legacy' || engineTools(r.type).privateMcp)) {
     const key = pathKey(r.cwd);
     const project = object(Object.entries(object(json.projects)).find(([dir]) => pathKey(dir) === key)?.[1]);
     for (const list of [project.disabledMcpServers, project.disabledMcpjsonServers]) {
@@ -112,7 +113,7 @@ export async function externalServers(
   mounted: string[] = [],
 ) {
   let projectFile: Json = {};
-  if (r.spec.persistence === 'durable' && (source === 'legacy' || r.type === 'claude') && r.cwd) {
+  if (r.spec.persistence === 'durable' && (source === 'legacy' || engineTools(r.type).privateMcp) && r.cwd) {
     const file = path.join(r.cwd, '.mcp.json');
     watch.track(file, r.cwd);
     projectFile = await readJson(file);

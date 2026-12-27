@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { canonicalCosyeeToolName, type EngineToolActivity, type MainEngineId, type SessionConfig } from '@cosyee/shared';
+import { engineTools, canonicalCosyeeToolName, type EngineToolActivity, type MainEngineId, type SessionConfig } from '@cosyee/shared';
 import { isDelegateBackendId } from '@cosyee/shared';
 import type { RunnerInit } from '../../claude/runnerTypes.js';
 import { SEARCH_TOOL_SPEC, type ToolResults } from '../../toolResults/index.js';
@@ -204,7 +204,7 @@ export function createAppTools(options: AppToolOptions = {}) {
       if (worker(r)) return resolver.tools(r, seen);
       const entry = owner(r.sessionId);
       const list = await resolver.tools(r, seen);
-      if (!entry.tools || r.type !== 'claude') return list;
+      if (!entry.tools || engineTools(r.type).route !== 'sdk') return list;
       if (owner(r.sessionId) !== entry) throw fault('SESSION_CLOSED', '会话已更换');
       const ids = seen?.mcp.find(s => s.name === 'cosyee')?.toolIds;
       const statuses = new Map(entry.tools.status({ registered: ids && new Set(ids) }).map(t => [t.id, t]));
@@ -220,7 +220,7 @@ export function createAppTools(options: AppToolOptions = {}) {
       if (worker(r)) return resolver.resolve(r);
       const entry = owner(r.sessionId);
       const request = { ...r, policy: structuredClone(r.policy) };
-      const defs = entry.engine === 'claude' ? [] as ToolDefinition[] : undefined;
+      const defs = engineTools(entry.engine).route === 'sdk' ? [] as ToolDefinition[] : undefined;
       if (defs) staged.set(request, defs);
       entry.resolving = request;
       try {
@@ -275,7 +275,7 @@ export function createAppTools(options: AppToolOptions = {}) {
         if (!init.capabilities || call.subagent) break;
         return text(await searchText(init.capabilities, args, signal));
       case 'Skill': {
-        if (c.engine === 'claude' || typeof args.skill !== 'string' || !args.skill.trim()) return text('技能不存在或未启用', true);
+        if (engineTools(c.engine).route === 'sdk' || typeof args.skill !== 'string' || !args.skill.trim()) return text('技能不存在或未启用', true);
         if (init.capabilities) {
           if (call.subagent) break;
           return text(documentText(init.capabilities, args));
@@ -288,7 +288,7 @@ export function createAppTools(options: AppToolOptions = {}) {
         const config = c.config?.() ?? init.config;
         const parent = request.permissionMode === 'plan' ? { ...config, permissionMode: 'plan' as const } : config;
         // Local stop handle for the delegates list only. Never synthesize a native tool event.
-        const controlId = c.engine !== 'claude' && name === 'delegate' && !(typeof toolUseId === 'string' && toolUseId.trim())
+        const controlId = engineTools(c.engine).route !== 'sdk' && name === 'delegate' && !(typeof toolUseId === 'string' && toolUseId.trim())
           ? 'host-delegate-' + randomUUID() : toolUseId ?? '';
         return await init.delegateJobs.callTool(name, args, appDelegateContext(init, parent), controlId, signal) as CosyeeToolResult;
       }
@@ -341,7 +341,7 @@ export function createAppTools(options: AppToolOptions = {}) {
   }
   const callTool: HostServices['callTool'] = async (call, o) => {
     const entry = owner(call.sessionId);
-    if (entry.engine === 'claude') {
+    if (engineTools(entry.engine).route === 'sdk') {
       if (!entry.tools || !entry.enabled?.has(call.name)) throw fault('UNSUPPORTED', '工具未启用');
       return entry.tools.invoke<CosyeeToolResult>({
         id: canonicalCosyeeToolName(call.name), toolUseId: call.toolUseId, turnId: call.turnId, signal: o?.signal, subagent: call.subagent,

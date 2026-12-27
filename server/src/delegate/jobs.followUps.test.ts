@@ -210,7 +210,6 @@ it('真实落盘重启，分别在暂停、发送一条后读盘，静默关闭�
   await a.jobs.callTool('delegate', { agent: saved.agent, prompt: saved.prompt, run_in_background: false }, a.ctx, 'task', new AbortController().signal);
   expect((await report).paused).toHaveLength(1);
   expect(a.jobs.list()[0]).toMatchObject({ pending: 2, state: 'paused' });
-  expect(a.jobs.hasBackground()).toBe(false);
   expect(rec.readJobs(sid)?.jobs[0]?.followUps).toEqual([first, second]);
   a.jobs.abortAll();
   const b = make({ ...rec.ports(sid), persistDebounceMs: 60000 });

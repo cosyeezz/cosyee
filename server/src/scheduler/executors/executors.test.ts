@@ -249,7 +249,7 @@ describe('executeAgent：其它后端走委派后端', () => {
     }
   });
 
-  it('Codex 未指定强度传 null 跟随模型，显式 none 保留；其他后端未指定仍回退 none', async () => {
+  it('Codex 未指定强度传 null 跟随模型，显式 none 保留；Kiro 不发送，其他委派后端未指定仍回退 none', async () => {
     const runWith = async (extra: Partial<Agent>) => {
       const { backend, deps } = backendDeps(async () => ({ response: '完成了', stopReason: 'end_turn', sessionId: 'bs1' }) as never);
       await executeAgent({ ...codex, ...extra }, runOf(), deps);
@@ -261,6 +261,11 @@ describe('executeAgent：其它后端走委派后端', () => {
     const explicitNone = await runWith({ effort: 'none' });
     expect(explicitNone.defaults).toEqual({ model: null, effort: 'none' });
     expect(explicitNone.resume).toEqual({ model: null, effort: 'none' });
+    for (const session of ['new', 'reuse'] as const) {
+      const kiro = await runWith({ backend: 'kirocli', session, effort: undefined });
+      expect(kiro.defaults.effort).toBeNull();
+      if (session === 'reuse') expect(kiro.resume.effort).toBeNull();
+    }
     const other = await runWith({ backend: 'agy', effort: undefined });
     expect(other.defaults).toEqual({ model: null, effort: 'none' });
     expect(other.resume).toEqual({ model: null, effort: 'none' });

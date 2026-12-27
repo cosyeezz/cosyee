@@ -1,7 +1,7 @@
 // 单个额度窗口行：展示时间范围、当前进行中标记、起→止百分比小进度条、等效花费、100% 推算、请求数；
 // 点击平滑展开明细（grid-template-rows 0fr ↔ 1fr），按需加载 /api/ledger/windows/:id 并渲染曲线与明细表。
 import type { CSSProperties } from 'react';
-import type { LedgerWindowDetail, LedgerWindowSummary } from '@cosyee/shared';
+import { ledgerPolicy, type LedgerWindowDetail, type LedgerWindowSummary } from '@cosyee/shared';
 import { formatCredits, formatUsd } from '../context/cost';
 import { Icon } from '../icons/Icon';
 import { Reveal } from '../motion/Reveal';
@@ -123,7 +123,7 @@ export function WindowRow({
                   {unpriced.unfinalized === 0 ? '含无价格' : unpriced.noPrice === 0 ? '含未定稿' : '含未计价'}
                 </span>
               )}
-              {win.credits != null && win.credits > 0 && win.backend === 'codebuddy' && (
+              {win.credits != null && win.credits > 0 && ledgerPolicy(win.backend)?.credits === 'points' && (
                 <span
                   className="cz-ledger-row__cli-credits"
                   title={`CodeBuddy 按积分计费，消耗 ${formatCodeBuddyCredits(win.credits)}（${CODEBUDDY_CNY_HINT}）`}
@@ -131,7 +131,7 @@ export function WindowRow({
                   + {formatCodeBuddyCredits(win.credits)} {formatCodeBuddyCny(win.credits)}
                 </span>
               )}
-              {win.credits != null && win.credits > 0 && win.backend !== 'codebuddy' && (
+              {win.credits != null && win.credits > 0 && ledgerPolicy(win.backend)?.credits !== 'points' && (
                 <span
                   className="cz-ledger-row__cli-credits"
           title={`Kiro CLI 子代理按 credits 计量，消耗 ${formatCredits(win.credits)}（走本月 Kiro 额度，不折算美元）`}

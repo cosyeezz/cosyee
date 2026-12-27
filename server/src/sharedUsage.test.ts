@@ -21,7 +21,7 @@ import {
 import { toContextUsage } from './context.js';
 import { contextFrom } from './engine/adapters/claude/protocol.js';
 import { kiroContext } from './engine/adapters/kirocli/protocol.js';
-import { AgyUsageAdapter } from './engine/adapters/agy/usage.js';
+import { AgyUsage } from './engine/adapters/agy/usage.js';
 
 describe('cachePointOf / mergeTools / pushCachePoint', () => {
   it('跨多行同一 message.id 合并 tools，且 output 取较大值', () => {
@@ -222,7 +222,7 @@ describe('resolveContextWindow 统一来源优先级与七引擎对照', () => {
   });
 
   it('Agy：usage_update.size 实测优先，缺失时按模型名推断', () => {
-    const meter = new AgyUsageAdapter({ sessionId: 's-agy', model: 'gemini-3.1-pro-preview' });
+    const meter = new AgyUsage({ sessionId: 's-agy', model: 'gemini-3.1-pro-preview' });
     expect(meter.window()).toBe(1_048_576);
     meter.push({ sessionUpdate: 'usage_update', used: 100_000, size: 1_000_000 });
     expect(meter.measuredWindow()).toBe(1_000_000);

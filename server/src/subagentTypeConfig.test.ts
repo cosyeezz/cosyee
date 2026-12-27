@@ -13,7 +13,7 @@ import { ComponentUpdater } from './components/updater.js';
 import { listAllAgents } from './delegate/agents.js';
 import type { BackendResult, BackendRunOptions, DelegateBackend } from './delegate/backend.js';
 import { createDelegateBackend } from './engine/host/delegateBackend.js';
-import { CLAUDE_DELEGATE_DISALLOWED_TOOLS } from './delegate/parse/claude.js';
+import { CLAUDE_DELEGATE_DISALLOWED_TOOLS } from './engine/host/claudeDelegateProtocol.js';
 import { DelegateJobs } from './delegate/jobs.js';
 import { DELEGATE_TOOL_NAME, NATIVE_SUBAGENT_TOOLS } from './delegate/mcp.js';
 import { createHandler, type HttpDeps } from './http.js';
@@ -125,7 +125,7 @@ describe('配置校验与落盘（agents 类型覆写）', () => {
   });
 });
 
-describe('GET / POST /api/subagents?cwd= 与代理类型列表', () => {
+describe('GET /api/subagents?cwd= 与 POST /api/tool-profile 的代理类型列表', () => {
   it('返回内置与项目/用户自定义智能体（含 frontmatter model/effort、readOnly 标记），已关闭类型仍在列表里', async () => {
     const dir = mkTmp();
     const configDir = path.join(dir, 'claude-config');
@@ -215,16 +215,16 @@ describe('GET / POST /api/subagents?cwd= 与代理类型列表', () => {
 
     try {
       // 旧 native 写请求不修改 Cosyee 角色；delegate 的 reviewer 正常关闭
-      const oldNative = await fetch(`${base}/api/agents`, {
+      const oldNative = await fetch(`${base}/api/tool-profile`, {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({ mode: 'native', name: 'Explore', enabled: false }),
+        body: JSON.stringify({ apply: 'live', patch: { agents: { native: { Explore: false } } } }),
       });
-      expect(oldNative.status).toBe(200);
-      await fetch(`${base}/api/agents`, {
+      expect(oldNative.status).toBe(400);
+      await fetch(`${base}/api/tool-profile`, {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({ mode: 'delegate', name: 'reviewer', enabled: false }),
+        body: JSON.stringify({ apply: 'live', patch: { agents: { reviewer: false } } }),
       });
 
       // 1. 带合法 cwd：含内置、项目级、用户级，且已关闭的仍在列表里
@@ -256,7 +256,7 @@ describe('GET / POST /api/subagents?cwd= 与代理类型列表', () => {
       expect(sBadCwd.agents?.some((a) => a.name === 'helper')).toBe(true);
       expect(sBadCwd.agents?.some((a) => a.name === 'reviewer')).toBe(false);
 
-      // 3. POST /api/subagents?cwd=... 带覆写保存并在返回的 state 中包含 agents 与 disabledAgents
+      // 3. POST /api/tool-profile 正文传 cwd，带覆写保存并在返回的 state 中包含 agents 与 disabledAgents
       const nextCfg: SubagentConfig = {
         ...structuredClone(DEFAULT_SUBAGENTS),
         delegate: {
@@ -267,10 +267,10 @@ describe('GET / POST /api/subagents?cwd= 与代理类型列表', () => {
           },
         },
       };
-      const postRes = await fetch(`${base}/api/subagents?cwd=${encodeURIComponent(cwd)}`, {
+      const postRes = await fetch(`${base}/api/tool-profile`, {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
-        body: JSON.stringify(nextCfg),
+        body: JSON.stringify({ apply: 'live', cwd, patch: { subagents: nextCfg } }),
       });
       expect(postRes.status).toBe(200);
       const body = (await postRes.json()) as { ok: boolean; state: SubagentState };
@@ -525,19 +525,19 @@ describe('委派后端优先级、续接、只读限制、自定义 tools 映射
         setAgents: (n) => { store.state.disabledAgents = [...n]; },
       },
     });
-    expect(await manager.setAgentEnabled('Plan', false)).toEqual(['Plan']);
+    expect((await manager.applyToolProfile({ agents: { Plan: false } }, 'live')).disabledAgents).toEqual(['Plan']);
     expect((manager as any).denyForSession('s1')).not.toContain('Agent(Plan)');
-    expect(manager.currentDisabledAgents()).toEqual(['Plan']);
+    expect(manager.subagentState().disabledAgents).toEqual(['Plan']);
 
-    const after = await manager.setAgentEnabled('Explore', false);
+    const { disabledAgents: after } = await manager.applyToolProfile({ agents: { Explore: false } }, 'live');
     expect(after).toEqual(['Plan', 'Explore']);
-    expect(manager.currentDisabledAgents()).toEqual(['Plan', 'Explore']);
+    expect(manager.subagentState().disabledAgents).toEqual(['Plan', 'Explore']);
     expect((manager as any).denyForSession('s1')).toEqual([]);
   });
 });
 
 describe('多窗口同步（subagents.changed 广播）', () => {
-  it('setSubagents、setAgentEnabled、开关 delegate 工具各广播一次；无关工具或无变化不广播', async () => {
+  it('子代理、智能体和 delegate 每次提交各广播一次；无关工具或拒绝写入不广播', async () => {
     const dir = mkTmp();
     const store = stores.track(new StateStore(path.join(dir, 'state.json')));
     const dots = new DotState(store);
@@ -580,28 +580,27 @@ describe('多窗口同步（subagents.changed 广播）', () => {
     manager.addClient({ send: (m) => msgs.push(m) });
     const countSub = () => msgs.filter((m) => m.t === 'subagents.changed').length;
 
-    // 1. setSubagents 广播一次
-    await manager.setSubagents({
+    await manager.applyToolProfile({ subagents: {
       ...structuredClone(DEFAULT_SUBAGENTS),
       delegate: { default: { backend: 'claude', group: 'claude', model: null, effort: null } },
-    });
+    } }, 'live');
     expect(countSub()).toBe(1);
 
-    // 2. setAgentEnabled 实际变化广播一次，重复设置相同值不再广播
-    await manager.setAgentEnabled('Explore', false);
+    await manager.applyToolProfile({ agents: { Explore: false } }, 'live');
     expect(countSub()).toBe(2);
-    await manager.setAgentEnabled('Explore', false);
-    expect(countSub()).toBe(2);
-    await manager.setAgentEnabled('Explore', true);
+    // 重复提交 live 也会清除会话绑定并广播。
+    await manager.applyToolProfile({ agents: { Explore: false } }, 'live');
     expect(countSub()).toBe(3);
+    await manager.applyToolProfile({ agents: { Explore: true } }, 'live');
+    expect(countSub()).toBe(4);
 
-    // 3. 开关普通工具不广播；锁定的 mcp__cosyee__delegate 不能停用（400 且不广播），重复启用无变化也不广播
-    await manager.setToolEnabled('NotebookEdit', false);
-    expect(countSub()).toBe(3);
-    await expect(manager.setToolEnabled(DELEGATE_TOOL_NAME, false)).rejects.toMatchObject({ status: 400 });
-    expect(countSub()).toBe(3);
-    await manager.setToolEnabled(DELEGATE_TOOL_NAME, true);
-    expect(countSub()).toBe(3);
+    // 3. 普通工具不广播；锁定的 delegate 停用被拒绝，重复启用仍广播。
+    await manager.applyToolProfile({ tools: { NotebookEdit: false } }, 'live');
+    expect(countSub()).toBe(4);
+    await expect(manager.applyToolProfile({ tools: { [DELEGATE_TOOL_NAME]: false } }, 'live')).rejects.toMatchObject({ status: 400 });
+    expect(countSub()).toBe(4);
+    await manager.applyToolProfile({ tools: { [DELEGATE_TOOL_NAME]: true } }, 'live');
+    expect(countSub()).toBe(5);
   });
 
   it('ComponentUpdater 更新成功后触发 onUpdated 回调', async () => {
@@ -706,7 +705,7 @@ describe('routeStatus 原因', () => {
     });
 
     // 1. 选 claude 但未登录 -> 仍固定委派，routeStatus 给出原因
-    const s1 = await manager.setSubagents(delegateCfg('claude'));
+    const { state: s1 } = await manager.applyToolProfile({ subagents: delegateCfg('claude') }, 'live');
     expect(claudeBackend.availability()).toEqual({ ok: false, reason: 'Claude 子代理账号未登录' });
     expect(claudeBackend.accountAvailability('default')).toEqual({ ok: false, reason: 'Claude 账号未登录' });
     expect('effective' in s1).toBe(false);
@@ -721,12 +720,12 @@ describe('routeStatus 原因', () => {
     expect('effective' in s2).toBe(false);
 
     // 3. mcp__cosyee__delegate 已锁定，不能经接口停用
-    await expect(manager.setToolEnabled(DELEGATE_TOOL_NAME, false)).rejects.toMatchObject({ status: 400 });
+    await expect(manager.applyToolProfile({ tools: { [DELEGATE_TOOL_NAME]: false } }, 'live')).rejects.toMatchObject({ status: 400 });
     const s3 = manager.subagentState();
     expect(s3.routeStatus?.default?.ok).toBe(true);
 
     // 4. 选 agy 但未安装 -> routeStatus 给出原因
-    const s4 = await manager.setSubagents(delegateCfg('agy'));
+    const { state: s4 } = await manager.applyToolProfile({ subagents: delegateCfg('agy') }, 'live');
     expect(agyBackend.accountAvailability('default')).toEqual({ ok: false, reason: '未安装 Antigravity CLI' });
     expect(s4.routeStatus?.default).toMatchObject({ ok: false, reason: '未安装 Antigravity CLI' });
 

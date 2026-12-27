@@ -1,4 +1,4 @@
-import type { ScheduleTaskPayload } from '@cosyee/shared';
+import { scheduledViaSession, type ScheduleTaskPayload } from '@cosyee/shared';
 import type { AgentRun } from './executors/agent.js';
 import type { ExecutionResult } from './judge.js';
 
@@ -63,17 +63,17 @@ export function createLegacyAgent(port: LegacySessionPort, options: { toolkitCom
     signal.throwIfAborted();
     const sessionId = payload.session === 'reuse' ? payload.sessionId : undefined;
     if (!sessionId) return { status: 'fail', summary: '该引擎暂不支持定时任务' };
-    const claude = payload.backend === 'claude';
+    const viaSession = scheduledViaSession(payload.backend);
     let result: LegacyTurnResult;
     try {
       result = await port.run({
         sessionId, engine: payload.backend, cwd: payload.cwd, runId: id, signal,
-        accountId: (claude ? undefined : run.backendAccount) || payload.account || undefined,
+        accountId: (viaSession ? undefined : run.backendAccount) || payload.account || undefined,
         prompt: payload.prompt + '\n\n这是定时任务「' + run.taskName + '」第 ' + run.number +
           ' 次运行（runId=' + id + '）。完成后执行 ' + options.toolkitCommand +
           ' schedule report --run ' + id + ' --status ok|fail|attention --summary "<一句话结果>" 汇报。',
         // 复用 Claude 会话时一直沿用会话自己的模型和强度，任务里的设置只在新建时生效。
-        ...(!claude && { model: payload.model || undefined, effort: payload.effort, readOnly: payload.readOnly }),
+        ...(!viaSession && { model: payload.model || undefined, effort: payload.effort, readOnly: payload.readOnly }),
         onAccepted: accountId => run.onSession(sessionId, accountId ?? run.backendAccount),
       });
     } catch (error) {

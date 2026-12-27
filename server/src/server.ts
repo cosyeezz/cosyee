@@ -57,7 +57,7 @@ import { Manager } from './claude/manager.js';
 import type { RunnerTimings } from './claude/runnerTypes.js';
 import { SessionStore } from './session/store.js';
 import { isAcpEngine, type EngineId } from './engine/types.js';
-import { cachedMappedDelegateModels } from './delegate/parse/claude.js';
+import { cachedMappedDelegateModels } from './engine/host/claudeDelegateProtocol.js';
 import { CodeBuddyCli } from './delegate/codebuddyCli.js';
 import { KiroCli } from './delegate/kirocliCli.js';
 import { KirocliAccountSource } from './accounts/kirocli-env.js';

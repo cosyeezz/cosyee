@@ -8,7 +8,9 @@ import type {
   LedgerTokens,
   LedgerUsageTotals,
 } from '@cosyee/shared';
+import { ledgerPolicy } from '@cosyee/shared';
 import type { BrandKind } from '../icons/BrandIcon';
+import { sourceBrand } from '../context/cost';
 import { BACKEND_LABEL } from '../flow/subagentLabels';
 import { formatModelName, totalTokens } from './format';
 
@@ -43,13 +45,8 @@ export function shadeOf(base: string, i: number): string {
 }
 
 export function brandOf(backend: LedgerBackend, accountKind?: string): BrandKind {
-  if (backend === 'kirocli') return 'kiro';
-  if (backend === 'claude') {
-    if (accountKind === 'kiro') return 'kiro';
-    if (accountKind === 'api') return 'api';
-    return 'claude';
-  }
-  return backend;
+  if (backend === 'claude' && (accountKind === 'kiro' || accountKind === 'api')) return accountKind;
+  return sourceBrand(backend);
 }
 
 export function accountLabel(a: Pick<LedgerSummaryAccount, 'account' | 'accountName'>): string {
@@ -228,13 +225,13 @@ export function creditSplit(s: LedgerSummary, node: Pick<OverviewNode, 'level' |
     let other = 0;
     for (const b of s.tree) {
       const c = b.credits ?? 0;
-      if (b.backend === 'codebuddy') codebuddy += c;
+      if (ledgerPolicy(b.backend)?.credits === 'points') codebuddy += c;
       else other += c;
     }
     return { codebuddy: round(codebuddy), other: round(other) };
   }
   const c = round(node.totals.credits ?? 0);
-  return node.backend === 'codebuddy' ? { codebuddy: c, other: 0 } : { codebuddy: 0, other: c };
+  return ledgerPolicy(node.backend)?.credits === 'points' ? { codebuddy: c, other: 0 } : { codebuddy: 0, other: c };
 }
 
 /** 「MM/DD」 */

@@ -51,7 +51,7 @@
   | 账号与登录目录 | `PI_CODING_AGENT_DIR=C/pi-accounts/<id>`，清宿主 provider 覆盖变量，关版本检查与遥测。`server/src/paths.ts:109-112`、`server/src/accounts/pi-env.ts:11-52`、`server/src/accounts/pi.ts:550-625,773-788` | Pi 用账号目录登录 | 共享账号管理，主历史另放 `C/pi-sessions` | 映射整份账号目录及单独历史目录，同账号探测和登录使用同一出口 |
   | 额度查询 | Pi 账号额度返回 `null`。`server/src/accounts/pi.ts:330-347` | 无统一 Pi 额度接口证据 | 一致 | 返回未知。将来有 provider 适配时按账号查询 |
   | 会话换账号 | 主先排空，改账号绑定，原路径重开。委派复制原生 sessions 文件和可选提示文件。`server/src/claude/manager.ts:6937-6958`、`server/src/delegate/migrate/pi.ts:103-149` | 原生跨帐号切换未证，由宿主协调 | 主共用历史文件，委派迁移账号内历史 | 保留旧定位差异，先验证目标账号/模型，再提交绑定，失败可回滚 |
-  | 每轮用量 | `message_end` assistant usage 进入同一 Pi adapter，委派还收压缩用量。`server/src/delegate/usage/piUsage.ts:26-105`、`server/src/engine/pi/index.ts:384-401`、`server/src/delegate/piBackend.ts:494-523,723-758` | 有，原生 usage | 账本接线和压缩收集路径有差异 | 共用稳定请求 ID，区分模型调用、压缩和整轮汇总 |
+  | 每轮用量 | `message_end` assistant usage 进入同一 Pi adapter，委派还收压缩用量。`server/src/engine/adapters/pi/driver.ts`、`server/src/engine/pi/index.ts:384-401`、`server/src/delegate/piBackend.ts:494-523,723-758` | 有，原生 usage | 账本接线和压缩收集路径有差异 | 共用稳定请求 ID，区分模型调用、压缩和整轮汇总 |
   | 上下文占用 | 主优先 `get_session_stats.contextUsage`，其次最近 usage/窗口，缺值可能呈 0。委派由 `get_state` 窗口和 usage 推导。`server/src/engine/pi/index.ts:384-401,474-487`、`server/src/delegate/piBackend.ts:587-599`、`server/src/delegate/jobs.ts:486-500` | 有读取口径，依版本返回字段 | 主可主动读，委派偏事件推导 | 区分精确、估算、未知，未知使用 `null` |
   | 标题 | 主 `rename_session` 写宿主投影，委派保留任务描述。`server/src/engine/pi/index.ts:474-478`、`server/src/delegate/jobs.ts:2070-2089` | 原生改名未由仓库证实 | 标题与任务描述各存一处 | 统一宿主标题，原生同步可单独声明 |
   | 后台任务 | 主桥统计 Cosyee 委派并以 scheduler 轮询，委派有宿主任务状态。`server/src/engine/pi/index.ts:439-457`、`server/src/engine/pi/bridge.ts:124-185`、`server/src/delegate/jobs.ts:1139-1156` | 未见 Pi 原生后台任务生命周期对外接线 | 主展示所派任务，委派本身由任务系统运行 | 独立追踪宿主任务和 CLI 子进程，定义关闭时的归属与停止规则 |
@@ -116,10 +116,10 @@
   | 打开 | A1，用兼容 Node 直接运行 dsh，`--profile acp --patch`，一进程一 prompt。`server/src/delegate/dshAcp.ts:450-475`、`server/src/accounts/dsh-env.ts:41-54` | 有 | 将启动 patch、账号、历史路径放入会话生命周期 |
   | 发送 | A3，首轮附角色前缀。`server/src/delegate/dshAcp.ts:176-180,477-478` | 有 | 统一 `messageId` 与接受状态 |
   | 继续、原生 ID | A2，持久化原生 `sessionId`，用 `session/resume`。`server/src/delegate/dshAcp.ts:474-478` | 有，dsh 的 resume 方法 | 重建进程时保留账号、同一原生目录和稳定 cwd |
-  | 流式事件、断线续传 | A3，实时 usage 后可按磁盘结果修正。`server/src/delegate/usage/dshUsage.ts:219-311` | 流式有，原生游标未知 | 持久事件与迟到用量修正使用稳定 ID |
+  | 流式事件、断线续传 | A3，实时 usage 后可按磁盘结果修正。`server/src/engine/adapters/dsh/usage.ts` | 流式有，原生游标未知 | 持久事件与迟到用量修正使用稳定 ID |
   | 中断 | A4 | 使用 `session/cancel`，版本差异待核 | 验证中断未结束时的恢复、工具尾进程和 writer 释放 |
   | 关闭 | A4。压缩路径先 close，释放原生跨进程 writer。`server/src/delegate/dshAcp.ts:372-446` | 有关闭使用证据 | 进程退出和 writer 释放后再允许另一进程接手 |
-  | 历史读取 | A3；另读原生 `session.v4.jsonl`/`.zstd` 取用量，迁移处理 session 目录和投影缓存。`server/src/delegate/usage/dshUsage.ts:29-72,100-153`、`server/src/delegate/migrate/dsh.ts:88-130` | 原生文件有；resume 是否全量回放未知 | 定义匹配版本的磁盘投影，处理 zstd、尾写与迟到数据 |
+  | 历史读取 | A3；另读原生 `session.v4.jsonl`/`.zstd` 取用量，迁移处理 session 目录和投影缓存。`server/src/engine/adapters/dsh/usage.ts`、`server/src/delegate/migrate/dsh.ts:88-130` | 原生文件有；resume 是否全量回放未知 | 定义匹配版本的磁盘投影，处理 zstd、尾写与迟到数据 |
   | 排队 | A5 | 宿主 | 迁入统一队列 |
   | 插话 | A5，等待工具后取消并续发 | ACP 原生插话未知 | 保留取消续发语义，测试锁释放 |
   | 回退 | flavor 未接。`server/src/delegate/dshAcp.ts:450-541` | ACP 未知 | 暂不声明 |
@@ -141,8 +141,8 @@
   | 账号与登录目录 | `DSH_HOME=C/dsh-accounts/<id>`，有开放平台账号、API Key、自定义 Base URL，保留凭据、profile、session 和宿主元数据。`server/src/paths.ts:99-102`、`server/src/accounts/dsh-env.ts:17-54`、`server/src/accounts/dsh-status.ts:1-18`、`server/src/accounts/dsh.ts:725-755,930-942` | 有 | 登录前确定账号和出口，VM 映射整个 DSH_HOME |
   | 额度查询 | 开放平台 profile/summary，官方 API Key 查 `/user/balance`，自定义 Base URL 没有通用查询。`server/src/accounts/dsh.ts:493-577,600-615` | 宿主 HTTP | `placement.fetch` 接实际账号，保持自定义中转额度未知 |
   | 会话换账号 | A9，迁移 sessions 和相关投影，校验 cwd 路径 key。`server/src/delegate/migrate/dsh.ts:88-130` | 宿主迁移 | 验证跨 OS cwd 映射和原生 writer 后再提交 |
-  | 每轮用量 | 实时 `usage_update` 先给估算，结束从原生 JSONL/zstd 读精确点，按稳定 ID 覆盖。`server/src/delegate/usage/dshUsage.ts:29-72,100-153,219-311` | 有，但精确记录可迟到 | 账本接受修正，区分估算和精确 |
-  | 上下文占用 | `used/size` 及原生样本，压缩前后也读取。`server/src/delegate/usage/dshUsage.ts:219-311`、`server/src/delegate/dshAcp.ts:372-446` | 有上报，实时估算 | 保留来源和未知口径 |
+  | 每轮用量 | 实时 `usage_update` 先给估算，结束从原生 JSONL/zstd 读精确点，按稳定 ID 覆盖。`server/src/engine/adapters/dsh/usage.ts` | 有，但精确记录可迟到 | 账本接受修正，区分估算和精确 |
+  | 上下文占用 | `used/size` 及原生样本，压缩前后也读取。`server/src/engine/adapters/dsh/usage.ts`、`server/src/delegate/dshAcp.ts:372-446` | 有上报，实时估算 | 保留来源和未知口径 |
   | 标题 | A9，当前没有原生改名路径。`server/src/delegate/dshAcp.ts:450-541` | 未知 | 宿主统一标题 |
   | 后台任务 | A9；纯文本 patch 能去掉 `tool-jobs`，委派禁子代理和工作流。`server/src/delegate/dshPatch.ts:16-48,59-83` | 有 jobs 插件痕迹，ACP 可观测生命周期未知 | 先接宿主任务事件，核对关闭时残余子进程 |
   
@@ -205,7 +205,7 @@
   | 三者共同 | `server/src/delegate/acpPool.ts:1317-1455,1488-1560,1655-1705` → 打开、恢复、重试和发消息在 `run` 内 → 拆成 `open/load/send/close`；加载事件先注册历史 listener，再切实时监听；持久化接受状态，崩溃后据此恢复 |
   | 三者共同 | `server/src/delegate/acpPool.ts:523-579,744-790`、`server/src/delegate/mcpSync.ts:66-130`、`server/src/engine/kit/mcpBridge.ts:57-102,116-179` → ACP 权限能答，用户问答和通用资源桥未接 → 分离权限、认证、用户请求；验证并映射提问 schema。MCP 变更没有热更新证据时走空闲重载，兼容外部 MCP 和角色控制 |
   | CodeBuddy | `server/src/accounts/codebuddy-env.ts:57-104`、`server/src/delegate/codebuddyAcp.ts:150-164,180-258` → 账号级 deny 可影响其他会话，首条文本模拟系统提示，取消和续接有已知竞态 → 先验证隔离的设置覆盖、可验证工具隐藏和持久提示，再接提问/Skill。保留单进程单 prompt、取消 settle 和续接显式设模型 |
-  | dsh | `server/src/delegate/dshPatch.ts:16-83,230-300`、`server/src/delegate/dshAcp.ts:372-446,474-540`、`server/src/delegate/usage/dshUsage.ts:219-311` → 插件级策略、resume、压缩抢占 writer、精确用量迟到 → 固定会话 patch 与可验证的工具映射，先确认问答和提示接口。把写租约、压缩和原生历史最后写入作为一个状态机 |
+  | dsh | `server/src/delegate/dshPatch.ts:16-83,230-300`、`server/src/delegate/dshAcp.ts:372-446,474-540`、`server/src/engine/adapters/dsh/usage.ts` → 插件级策略、resume、压缩抢占 writer、精确用量迟到 → 固定会话 patch 与可验证的工具映射，先确认问答和提示接口。把写租约、压缩和原生历史最后写入作为一个状态机 |
   | Kiro CLI | `server/src/delegate/kirocliAcp.ts:398-482`、`server/src/kiro/accessToken.ts:144-216` → load 回放后 mode 复位，恢复 mode 又重置模型；认证可经宿主刷新 → 完成 `load → mode → model → 隐私/资源确认` 后才宣布就绪；认证固定 accountId，刷新共用服务必须遵守同一出口 |
   | 三者共同 | `server/src/delegate/jobs.ts:3040-3110,3463-3507`、`docs/engine-v2/plan.md:34-48,275-279` → 委派已能迁移账号但缺完整会话事务 → 可恢复数据先准备、验证目标再提交 binding。绑定出口故障统一返回 `EGRESS_BLOCKED`。账号切换、出口切换、模型探测和配额查询共用排空与代际约束 |
   
@@ -217,7 +217,7 @@
   |---|---|---|
   | Pi | 查 `.cmd/.exe/.bat/.ps1`、Roaming npm、带引号 PATH，穿透 npm shim 到 Node 脚本。委派工具白名单仅 Windows 加 `powershell`。`server/src/delegate/pi.ts:43-109,117-193`、`server/src/delegate/piBackend.ts:144-173` | npm 包，解析 Unix shim/symlink。`npm i -g @earendil-works/pi-coding-agent@latest`。`server/src/delegate/pi.ts:43-109,117-193`、`server/src/delegate/piCli.ts:19-22,119-135` |
   | CodeBuddy | 查 `.exe/.cmd/.bat`、Roaming npm、`node.exe`，解析 `.cmd/.ps1/sh`；假 home 用 `USERPROFILE`，认证目录在 `AppData/Local/CodeBuddyExtension/Data/Public/auth`。`server/src/delegate/codebuddy.ts:36-85,89-161,174-195`、`server/src/accounts/codebuddy-env.ts:41-54,112-135` | npm 包，Unix 直接 Node 入口。`npm i -g @tencent-ai/codebuddy-code@latest`。凭据的 Linux 相对目录为 `.local/share/CodeBuddyExtension/Data/Public/auth`，`HOME` 隔离，现有 `.gitconfig` 可能来自真实 home。`server/src/delegate/codebuddyCli.ts:140-166`、`server/src/accounts/codebuddy-env.ts:41-49,123-135` |
-  | dsh | 查 `.cmd/.ps1` 和 APPDATA，穿透 shim 到 JS。专用 Node 为 `dsh-runtime/node/node.exe`，按包 `engines` 检查。`server/src/delegate/dsh.ts:35-145,180-207,222-253,315-397` | npm 包。`npm i -g @deepseek-ai/dsh@latest`。专用 Node 路径 `dsh-runtime/node/bin/node`，缺 `engines` 时仓库按 Node ≥24.9 回退，原生历史解析涉及 zstd。`server/src/delegate/dshCli.ts:12-16,145-164`、`server/src/delegate/dsh.ts:180-253,315-397`、`server/src/delegate/usage/dshUsage.ts:29-72` |
+  | dsh | 查 `.cmd/.ps1` 和 APPDATA，穿透 shim 到 JS。专用 Node 为 `dsh-runtime/node/node.exe`，按包 `engines` 检查。`server/src/delegate/dsh.ts:35-145,180-207,222-253,315-397` | npm 包。`npm i -g @deepseek-ai/dsh@latest`。专用 Node 路径 `dsh-runtime/node/bin/node`，缺 `engines` 时仓库按 Node ≥24.9 回退，原生历史解析涉及 zstd。`server/src/delegate/dshCli.ts:12-16,145-164`、`server/src/delegate/dsh.ts:180-253,315-397`、`server/src/engine/adapters/dsh/usage.ts` |
   | Kiro CLI | 查 `%LOCALAPPDATA%/Kiro-Cli/kiro-cli.exe`，安装用官网 PowerShell 脚本。导入本机 CLI 的 SQLite 路径按 OS 分支。`server/src/delegate/kirocli.ts:24-65`、`server/src/delegate/kirocliCli.ts:33-36,194-209`、`server/src/kiro/login.ts:110-126` | 官网脚本 `curl -fsSL https://cli.kiro.dev/install \| bash`，查 `~/.local/bin` 和 PATH，manifest 匹配 Linux x86_64/aarch64 GNU 包。`server/src/delegate/kirocli.ts:24-65`、`server/src/delegate/kirocliCli.ts:33-36,194-209,239-255`、`server/src/delegate/cliCommon.ts:270-287` |
   | kiro.rs 共享服务 | Windows 选 win64 ZIP、`kiro-rs.exe` 和 System32 的 `tar.exe`。`server/src/kiro/engine.ts:280-287,540-555,581-615` | 独立于 Kiro CLI。组件安装选 Linux glibc/musl、x64/arm64 资产并验 SHA256。`server/src/kiro/engine.ts:174-187,280-287,540-555,581-615` |
   | 通用 spawn 与结束进程 | `ComSpec` 处理 `.cmd/.bat`、转义与 `windowsHide`，查绝对 `npm.cmd/npm.exe`，Windows `taskkill /T /F`。ACP cwd pool key 在 Windows 小写。`server/src/claude/bin.ts:314-359`、`server/src/delegate/cliCommon.ts:145-200,253-287`、`server/src/delegate/piRpc.ts:51-73`、`server/src/delegate/acpPool.ts:523-544,904-915` | Unix 可直启二进制，当前 Unix 强杀按 PID。VM 实现需要自己负责进程组或等价的整组清理，覆盖 shell、MCP 及子进程 |

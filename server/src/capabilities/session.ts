@@ -1,8 +1,9 @@
 import { randomUUID } from 'node:crypto';
 import path from 'node:path';
+import { adapterPolicy } from '../engine/adapters/declarations.js';
 import { parsePackSkill } from '../pack/subSkill.js';
 import {
-  skillBase,
+  engineTools, skillBase,
   type CapabilityEdit, type CapabilityKind, type CapabilityMatches, type CapabilityMode, type CapabilityOverview, type CapabilityQuery,
   type CapabilitySettingsInput, type EngineToolSnapshot, type SkillMode, type SkillPolicyView,
 } from '@cosyee/shared';
@@ -47,11 +48,11 @@ function usableText(...fields: string[]) {
 }
 function usage(def: Definition, engine: string) {
   if (def.kind === 'skill') {
-    if (engine === 'claude') return '按启动清单读取技能，遵循现有读取权限';
+    if (adapterPolicy(engine)?.startupSkills === 'fixed') return '按启动清单读取技能，遵循现有读取权限';
     return 'Skill({skill:' + JSON.stringify(def.name) + '})';
   }
   const id = def.reference ?? def.name;
-  if (engine === 'pi') return '使用原生工具 ' + id + '。未列出时用 tool_search 激活';
+  if (engineTools(engine).route === 'native') return '使用原生工具 ' + id + '。未列出时用 tool_search 激活';
   return '按当前工具清单及权限调用 ' + id;
 }
 const isIndexable = (r: AccessRule, scope: Binding) => !accessTo(r, 'search', scope);
@@ -284,16 +285,16 @@ export class CapabilitySession {
     const summary = discoverySummary(this.entries(rows), config.settings.summaryBudget);
     const limitations = ['实际可见性以本会话驱动回执为准。调整策略不能删除历史中已经注入的内容。'];
     if (!this.host.active()) limitations.push('当前没有运行中的会话进程。宿主工具仅列静态定义，启动后重新核对注册和权限。');
-    if (this.binding.engine === 'claude' && this.startedSkills.size) {
+    const policy = adapterPolicy(this.binding.engine);
+    if (policy?.startupSkills === 'fixed' && this.startedSkills.size) {
       limitations.push('启动清单需重开会话后更新。驱动处理常驻技能时，中文点名和通用目录占位符可能无法展开。');
     }
-    if (this.binding.engine === 'claude') limitations.push('Claude 在启动时固定 SDK 清单，外部 MCP 和原生加载由 CLI 控制。');
-    if (this.binding.engine === 'codex') limitations.push('Codex 只使用已有的宿主工具接口。启动清单中以斜杠点名的技能可能保留文档头和目录占位符。');
+    if (policy?.capabilityNote) limitations.push(policy.capabilityNote);
     if (rows.some(x=>x.definition.origin === 'shared' && x.definition.conflict)) {
       limitations.push('共享目录或原生报告中存在同名技能。请核对来源，宿主不会再次加载有歧义的正文。');
     }
     if (rows.some(x=>x.definition.route === 'unmanaged')) limitations.push('原生及外部 MCP 仅列观察到的条目，无法通过此目录接管。');
-    if (this.binding.engine === 'pi' && !this.host.status?.()?.driver) limitations.push('正在等待 Pi 工具回执。');
+    if (engineTools(this.binding.engine).route === 'native' && !this.host.status?.()?.driver) limitations.push('正在等待 Pi 工具回执。');
     this.scheduleWords(rows);
     return {...config, revision:this.revision(rows), items:rows.map(r=>r.item), summary, limitations, events:this.events.rows()};
   }
@@ -497,7 +498,7 @@ export class CapabilitySession {
   }
   activations(hits: CapabilityMatches['hits']) {
     this.assertCurrent();
-    if (this.binding.engine !== 'pi') return [];
+    if (engineTools(this.binding.engine).route !== 'native') return [];
     const defs = new Map([...this.tools.values()].map(d=>[d.id,d]));
     return hits.flatMap(hit=>{
       const d = defs.get(hit.id);
@@ -611,17 +612,19 @@ export class CapabilitySession {
       this.delivered.clear();
     }
     const content = [];
+    const startup = adapterPolicy(this.binding.engine)?.startupSkills;
+    const native = engineTools(this.binding.engine).route === 'native';
     try {
       for (const def of docs) {
         const rule = this.rule(def, undefined, overlapHidden);
         if (!token.permits(rule,this.binding) || this.delivered.has(def.id)) continue;
         // The frozen driver already expands its startup set. Never append the same skill twice.
-        if (this.startedSkills.has(def.name) && (this.binding.engine === 'claude'
-            || (this.binding.engine === 'codex' && /^\/([^\s/]+)(?:\s|$)/.exec(text)?.[1] === def.name))) {
+        if (this.startedSkills.has(def.name) && (startup === 'fixed'
+            || (startup === 'slash' && /^\/([^\s/]+)(?:\s|$)/.exec(text)?.[1] === def.name))) {
           this.delivered.add(def.id);
           continue;
         }
-        if (mark.busy && this.binding.engine !== 'pi') continue;
+        if (mark.busy && !native) continue;
         const doc = this.deliver(def,token,overlapHidden);
         content.push({name:doc.name, body:doc.body, dir:doc.root});
       }

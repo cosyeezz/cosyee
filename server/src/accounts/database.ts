@@ -5,7 +5,7 @@ import { createRequire } from 'node:module';
 import type { DatabaseSync, SQLInputValue } from 'node:sqlite';
 import { isDeepStrictEqual } from 'node:util';
 import {
-  ACCOUNT_FAMILIES, familyForGroup, isAccountFamily, isDelegateAccountGroup,
+  ACCOUNT_FAMILIES, ACCOUNT_KIND_FAMILY, familyForGroup, isAccountFamily, isDelegateAccountGroup,
   type AccountFamily, type AccountPlace, type ApiModelMap, type DelegateAccountGroup,
 } from '@cosyee/shared';
 import type { PiStoredAccount, StoredAccount } from '../workspaces.js';
@@ -17,6 +17,8 @@ import {
   type AccountApi, type AccountFields, type AccountLegacy, type AccountRollback, type LocalFamily,
 } from './account-migration.js';
 import { ownsVmDirectory } from './isolated.js';
+import { delegatePoolFor } from './sources/claude.js';
+import { accountSource, canHideLocal } from './sources/index.js';
 import { kindOfRecord } from './record-kind.js';
 export type { AccountApi, AccountFields, AccountLegacy, AccountRollback } from './account-migration.js';
 
@@ -252,7 +254,7 @@ export function accountFields(snapshot: AccountSnapshot): AccountFields {
     if (a.removedAt !== null) continue;
     if (a.disabled) (fields.disabledAccounts[a.family] ??= []).push(a.id);
     if (a.maxRuns !== undefined) (fields.accountMaxRuns ??= {})[keyOf(a)] = a.maxRuns;
-    if (a.hiddenIdentity && (a.family === 'claude' || a.family === 'codex')) {
+    if (a.hiddenIdentity && canHideLocal(a.family)) {
       (fields.hiddenLocalAccounts ??= {})[a.family] = a.hiddenIdentity;
     }
     if (a.id !== 'default') (fields[listField[a.family]].list as StoredAccount[]).push(stored(a.family, a));
@@ -770,7 +772,7 @@ export class AccountDatabase {
           }
         }
         if (change.api) {
-          check(family === 'claude');
+          check(family === ACCOUNT_KIND_FAMILY.api);
           this.setApi(a.id, apiProjection(change.api));
         }
         affected.touch({ family, id: a.id });
@@ -922,9 +924,9 @@ export class AccountDatabase {
         if (id !== null) {
           const row = this.one('SELECT kind FROM accounts WHERE family=? AND id=? AND disabled=0 AND hidden IS NULL AND removed IS NULL', family, id);
           check(row);
-          if (!active && family === 'claude') {
-            const expected = row.kind === 'kiro' ? 'kiro' : row.kind ? 'api' : 'claude';
-            check(change.group === expected || (change.group === 'kirocli' && expected === 'kiro'));
+          if (!active) {
+            const api = row.kind ? { kind: String(row.kind) } : undefined;
+            check(delegatePoolFor(change.group) === kindOfRecord({ family, api }));
           }
         }
         const next = active && id === 'default' ? null : id;
@@ -973,7 +975,7 @@ export class AccountDatabase {
         return;
       }
       case 'hideLocal': {
-        check(change.family === 'claude' || change.family === 'codex');
+        check(canHideLocal(change.family));
         const identity = change.identity === null ? null : text(change.identity, 256).trim();
         check(identity !== '');
         const key = { family: change.family, id: 'default' };
@@ -1004,7 +1006,7 @@ export class AccountDatabase {
       }
     }
     if (change.op === 'kiroEmail') {
-      if (change.key?.family !== 'claude' || change.key.id === 'default' ||
+      if (change.key?.family !== ACCOUNT_KIND_FAMILY.kiro || change.key.id === 'default' ||
         !Number.isSafeInteger(change.generation) || change.generation < 1) return;
       let key: AccountKey, email: string | undefined;
       try {
@@ -1070,22 +1072,18 @@ export class AccountDatabase {
         if (p.position !== undefined) set('position', natural(p.position));
         if (p.maxRuns !== undefined) set('max_runs', runs(p.maxRuns));
         if (p.identityHash !== undefined) set('identity_hash', p.identityHash === null ? null : hash(p.identityHash));
+        const source = accountSource(key.family);
         if (p.source !== undefined) {
-          check(key.family === 'codebuddy' && (p.source === 'browser' || p.source === 'importLocal'));
-          set('source', p.source);
+          check(source.patchSource);
+          set('source', source.patchSource(p.source));
         }
         if (p.authType !== undefined) {
-          check(key.family === 'pi' && (p.authType === 'oauth' || p.authType === 'apiKey' || p.authType === 'custom'));
-          set('auth_type', p.authType);
+          check(source.patchAuthType);
+          set('auth_type', source.patchAuthType(p.authType));
         }
         if (p.baseUrl !== undefined) {
-          check(key.family === 'pi');
-          if (p.baseUrl === null) set('origin', null);
-          else {
-            check(typeof p.baseUrl === 'string' && p.baseUrl.length <= 500 && /^https?:\/\/[^\s\\/@?#%]+\/?$/i.test(p.baseUrl));
-            const url = new URL(p.baseUrl);
-            set('origin', `${url.protocol}//${text(url.host, 255)}`);
-          }
+          check(source.patchOrigin);
+          set('origin', source.patchOrigin(p.baseUrl));
         }
         if (p.displayGroup !== undefined) set('display_group', p.displayGroup === null ? null : groupId(p.displayGroup));
         if (p.place !== undefined) set('place', placeValue(p.place));
@@ -1124,7 +1122,7 @@ export class AccountDatabase {
         break;
       }
       case 'api': {
-        check(key.family === 'claude' && key.id !== 'default');
+        check(key.family === ACCOUNT_KIND_FAMILY.api && key.id !== 'default');
         const cfg = change.config === null ? null : apiProjection(change.config);
         const kind = cfg?.kind ?? null;
         // Kiro 重登同时更换配置与身份时只换一代，保证同批登录观察仍有效。
