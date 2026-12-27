@@ -146,12 +146,35 @@ it('重启丢弃整理轮，不续跑，已保存说明只恢复原编号和通�
   first.close();
   const { store } = open(path);
   const drop = vi.fn();
-  const actions = store.recover(drop, () => { throw Error(); });
+  const actions = store.recover(drop, () => { throw Error(); }, () => 'turn');
   expect(drop).toHaveBeenCalledWith('s', 'writer');
   expect(actions).toContainEqual({ action: 'interrupt', record: expect.objectContaining({ s: 's', state: 'interrupted' }) });
   expect(saved.notifications).toEqual([{ conversationId: 'c', toolUseId: 't', resultId: 'r' }]);
-  expect(store.recover(drop, () => 'unknown')).toEqual([{ action: 'deliver', record: saved }]);
+  expect(store.recover(drop, () => 'unknown', () => 'turn')).toEqual([{ action: 'deliver', record: saved }]);
   expect(drop).toHaveBeenCalledTimes(1);
+});
+
+it.each(['prepared', 'delivering'] as const)('%s 明确失败后重启等用户，原编号可复用', state => {
+  const path = file();
+  const first = open(path);
+  const saved = first.store.prepare(first.store.begin('s', 'r'), description, target, 'turn')!;
+  const failed = first.store.advance(state === 'prepared' ? saved : first.store.advance(saved, 'delivering')!, 'failed')!;
+  first.close();
+  const { store } = open(path);
+  expect(store.recover(vi.fn(), () => { throw Error(); }, () => 'turn')).toEqual([{ action: 'waitUser', record: failed }]);
+  expect(store.reusable('s', 'turn')).toMatchObject({ description, messageId: saved.messageId, targetS: saved.targetS });
+});
+
+it('已准备但来源已开新回合，重启后作废', () => {
+  const path = file();
+  const first = open(path);
+  first.store.prepare(first.store.begin('s', 'r'), description, target, 'turn');
+  first.close();
+  const { store } = open(path);
+  const latest = vi.fn(() => 'new');
+  expect(store.recover(vi.fn(), () => { throw Error(); }, latest)).toMatchObject([{ action: 'interrupt', record: { state: 'interrupted' } }]);
+  expect(latest).toHaveBeenCalledWith('s');
+  expect(store.unfinished()).toEqual([]);
 });
 
 it.each(['sent', 'unsent', 'unknown'] as const)('投递中重启：%s，已送达只补确认，不明不重投', status => {
@@ -164,13 +187,13 @@ it.each(['sent', 'unsent', 'unknown'] as const)('投递中重启：%s，已送�
   const second = open(path);
   expect(second.store.reusable('s', 'turn')).toEqual(sending);
   expect(second.store.reusable('s', 'new')).toEqual(sending);
-  const [step] = second.store.recover(vi.fn(), () => status);
-  expect(step!.action).toBe({ sent: 'confirm', unsent: 'deliver', unknown: 'wait' }[status]);
+  const [step] = second.store.recover(vi.fn(), () => status, () => { throw Error(); });
+  expect(step!.action).toBe({ sent: 'confirm', unsent: 'deliver', unknown: 'waitMailbox' }[status]);
   if (status !== 'sent') { expect(step!.record).toEqual(sending); return; }
   second.close();
   const { store } = open(path);
   expect(step!.record).toMatchObject({ state: 'delivered', targetS: saved.targetS, messageId: saved.messageId });
-  expect(store.recover(vi.fn(), () => { throw Error(); })).toEqual([step]);
+  expect(store.recover(vi.fn(), () => { throw Error(); }, () => { throw Error(); })).toEqual([step]);
   expect(() => store.advance(step!.record, 'failed')).toThrow();
   expect(store.advance(step!.record, 'done')?.state).toBe('done');
   expect(store.unfinished()).toEqual([]);

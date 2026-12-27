@@ -129,8 +129,9 @@ export class HandoffStore {
   }
 
   /** 启动时先清理整理轮原件，再释放来源；投递不明时保留原编号等信箱裁定。 */
-  recover(dropWriter: (s: string, writer: string) => void, delivery: (record: HandoffRecord) => 'sent' | 'unsent' | 'unknown') {
-    const actions: { action: 'interrupt' | 'deliver' | 'confirm' | 'wait'; record: HandoffRecord }[] = [];
+  recover(dropWriter: (s: string, writer: string) => void, delivery: (record: HandoffRecord) => 'sent' | 'unsent' | 'unknown',
+    latestTurnId: (s: string) => string | undefined | null) {
+    const actions: { action: 'interrupt' | 'deliver' | 'confirm' | 'waitMailbox' | 'waitUser'; record: HandoffRecord }[] = [];
     for (const record of this.unfinished()) {
       if (record.kind !== 'handoff') continue;
       if (record.state === 'writing') {
@@ -142,8 +143,14 @@ export class HandoffStore {
         if (status === 'sent') {
           const sent = this.advance(record, 'delivered');
           if (sent) actions.push({ action: 'confirm', record: sent });
-        } else actions.push({ action: status === 'unknown' ? 'wait' : 'deliver', record });
-      } else actions.push({ action: record.state === 'delivered' ? 'confirm' : 'deliver', record });
+        } else actions.push({ action: status === 'unknown' ? 'waitMailbox' : 'deliver', record });
+      } else if (record.state === 'delivered') actions.push({ action: 'confirm', record });
+      else if (record.error) actions.push({ action: 'waitUser', record });
+      else if (record.lastTurnId && record.lastTurnId === latestTurnId(record.s)) actions.push({ action: 'deliver', record });
+      else {
+        const stopped = this.advance(record, 'interrupted');
+        if (stopped) actions.push({ action: 'interrupt', record: stopped });
+      }
     }
     return actions;
   }
