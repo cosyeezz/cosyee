@@ -5,7 +5,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import type { PendingPrompt } from '@cosyee/shared';
 import { sanitizeQuestions } from '../engine/shared/planReply.js';
-import { isSafeId } from '../paths.js';
+import { isSafeId } from '../engine/shared/pathIds.js';
 import { writeJsonAtomicSync } from '../state.js';
 
 export type PersistedPromptKind = 'plan' | 'question';

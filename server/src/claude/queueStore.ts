@@ -3,7 +3,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import type { CosyeeUserEvent, QueueItem, QueueMode } from '@cosyee/shared';
-import { isSafeId } from '../paths.js';
+import { isSafeId } from '../engine/shared/pathIds.js';
 import { writeJsonAtomicSync } from '../state.js';
 
 export type QueuedMessageState = 'pending' | 'started' | 'held';

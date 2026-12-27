@@ -6,6 +6,7 @@
 //
 // 注：实测 codex-cli 0.172.0 app-server 的 thread/resume 在目标账号已有 state_5.sqlite 且不含该 thread 记录时，
 // 仍会自动从 CODEX_HOME/sessions 下按 threadId 找到并加载 rollout 历史，无需改写 rollout 内容或直接操作 sqlite。
+import { isSafeId } from '../../shared/pathIds.js';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -37,7 +38,7 @@ function copyFileAtomic(src: string, dst: string): void {
   }
 }
 
-function resolveCodexAccountDir(accountId: string, base: string, isSafeId: (id: string) => boolean): string {
+function resolveCodexAccountDir(accountId: string, base: string): string {
   if (!isSafeId(accountId)) throw new Error(`非法的 Codex 账号 id: ${String(accountId)}`);
   const root = path.resolve(base);
   const abs = path.resolve(root, accountId);
@@ -99,7 +100,7 @@ export async function migrateSession(o: {
   cwd: string;
   fromAccountId: string;
   toAccountId: string;
-}, isSafeId: (id: string) => boolean): Promise<{ ok: true; sessionId: string } | { ok: false; reason: string }> {
+}): Promise<{ ok: true; sessionId: string } | { ok: false; reason: string }> {
   const { sessionId, fromAccountId, toAccountId } = o;
   if (!isSafeId(sessionId)) return { ok: false, reason: `非法的 Codex threadId: ${String(sessionId)}` };
   if (!isSafeId(fromAccountId)) return { ok: false, reason: `非法的源账号 id: ${String(fromAccountId)}` };
@@ -109,8 +110,8 @@ export async function migrateSession(o: {
   let fromDir: string;
   let toDir: string;
   try {
-    fromDir = resolveCodexAccountDir(fromAccountId, o.root, isSafeId);
-    toDir = resolveCodexAccountDir(toAccountId, o.root, isSafeId);
+    fromDir = resolveCodexAccountDir(fromAccountId, o.root);
+    toDir = resolveCodexAccountDir(toAccountId, o.root);
   } catch (e) {
     return { ok: false, reason: e instanceof Error ? e.message : String(e) };
   }

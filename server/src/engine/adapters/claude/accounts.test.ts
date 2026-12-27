@@ -6,7 +6,7 @@ import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import type { AccountEntry } from '@cosyee/shared';
 import { fault } from '../../contract.js';
 import { isolatedAccountsRoot } from '../../../accounts/isolated.js';
-import { encodeCwd } from '../../../paths.js';
+import { encodeCwd } from '../../shared/pathIds.js';
 import { AccountSites, type AccountOptions, type ClaudeBridge } from './accounts.js';
 
 let base: string;

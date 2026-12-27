@@ -2,7 +2,8 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { sessionOriginChain, type DeletedSession } from '@cosyee/shared';
-import { cosyeeHome, isSessionUuid, projectsDir } from './paths.js';
+import { cosyeeHome, projectsDir } from './paths.js';
+import { isSessionUuid } from './engine/shared/pathIds.js';
 import type { Pins } from './pins.js';
 import type { LocatedSession } from './sessions.js';
 import type { SessionStore } from './session/store.js';

@@ -10,7 +10,7 @@ import {
 } from '@cosyee/shared';
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, onTestFinished, vi } from 'vitest';
 import { DelegateRecorder } from './delegate/recordFixture.js';
-import { encodeCwd } from './paths.js';
+import { encodeCwd } from './engine/shared/pathIds.js';
 import { startServer, type RunningServer } from './server.js';
 import { Sessions, aggregatePoints, readJsonlPoints } from './sessions.js';
 import { DotState } from './state.js';

@@ -1,18 +1,6 @@
 {
   "R1": [
     {
-      "from": "server/src/engine/adapters/claude/accounts.ts",
-      "to": "server/src/paths.ts",
-      "kind": "value",
-      "reason": "账号根目录、路径编码或标识校验，等 8a/7b 收口"
-    },
-    {
-      "from": "server/src/engine/adapters/claude/history.ts",
-      "to": "server/src/paths.ts",
-      "kind": "value",
-      "reason": "账号根目录、路径编码或标识校验，等 8a/7b 收口"
-    },
-    {
       "from": "server/src/engine/adapters/claude/history.ts",
       "to": "server/src/transcript.ts",
       "kind": "value",

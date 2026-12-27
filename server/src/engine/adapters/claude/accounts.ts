@@ -1,7 +1,7 @@
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import type { AccountEntry, AccountRef, ApiModelMap, EngineAccountInfo } from '@cosyee/shared';
-import { encodeCwd, isSafeId } from '../../../paths.js';
+import { encodeCwd, isSafeId } from '../../shared/pathIds.js';
 import { EngineFault, fault, type AccountSite, type Placement, type SandboxMount } from '../../contract.js';
 import { isTesting } from '../../runtime/diagnostic.js';
 import { resolveCli } from './cli.js';

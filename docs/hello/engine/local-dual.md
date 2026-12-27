@@ -8,6 +8,7 @@ paths:
   - server/src/engine/adapters/codex/
   - server/src/engine/adapters/acp/resources.ts
   - server/src/engine/shared/planReply.ts
+  - server/src/engine/shared/pathIds.ts
   - server/src/engine/consumers/cards.ts
   - server/src/engine/consumers/routes.ts
   - server/src/features.ts

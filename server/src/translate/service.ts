@@ -15,7 +15,7 @@ import {
   type TranslationMap,
 } from '@cosyee/shared';
 import { recordTranslateUsage } from '../ledger/collect/translate.js';
-import { isSafeId } from '../paths.js';
+import { isSafeId } from '../engine/shared/pathIds.js';
 import type { TextRouteStep, TranslateCreateOptions, TranslateEngine, TranslateRunner, TranslateRunnerFactory, TranslateUsageMeta } from './engine.js';
 import { TRANSLATE_SOURCE_MAX, type TranslationStore } from './store.js';
 

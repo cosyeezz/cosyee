@@ -3,7 +3,7 @@ import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
-import { encodeCwd } from '../../../paths.js';
+import { encodeCwd } from '../../shared/pathIds.js';
 import { createClaudeAdapter, type ClaudeOptions } from './index.js';
 
 let root: string;

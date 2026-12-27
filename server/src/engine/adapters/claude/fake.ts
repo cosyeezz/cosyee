@@ -4,7 +4,7 @@ import { EventEmitter } from 'node:events';
 import { PassThrough } from 'node:stream';
 import type { ModelRequest, ScriptStep } from '../../conformance/fixture.js';
 import type { DriverContext, DriverProcess } from '../../contract.js';
-import { encodeCwd } from '../../../paths.js';
+import { encodeCwd } from '../../shared/pathIds.js';
 import type { Json } from './resources.js';
 
 const models = [

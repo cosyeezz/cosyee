@@ -6,7 +6,7 @@ import type { PrivateEndpoint } from '../decisionEngine/service.js';
 import { DecisionFailure, record } from '../decisionEngine/protocol.js';
 import { assertVaultSessionOnly, type AuthedRequest, type VaultService } from '../vault/index.js';
 import { HttpError } from '../workspaces.js';
-import { isSafeId } from '../paths.js';
+import { isSafeId } from '../engine/shared/pathIds.js';
 import { within } from './files.js';
 import type { SkillEnvironment } from './skills.js';
 

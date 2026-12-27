@@ -9,7 +9,7 @@ import { createAppTools, type AppToolContext } from '../engine/host/appTools.js'
 import { createDecisionHost } from '../engine/host/decisions.js';
 import * as evolveSkill from '../evolve/skill.js';
 import { setUserAssetsRoot, userAssetsRoot } from '../evolve/userAssets.js';
-import { encodeCwd } from '../paths.js';
+import { encodeCwd } from '../engine/shared/pathIds.js';
 import { assetDir } from '../skillAssets.js';
 import { joinPromptSegments } from './assemble.js';
 import { composeMainPrompt } from './runtime.js';

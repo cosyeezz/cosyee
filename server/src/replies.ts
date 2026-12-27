@@ -1,6 +1,6 @@
 // 按会话持久化回复关系（replyTo）：记录在 ~/.cosyee/state.json 的 replies 字段里。
 import type { ReplyMap, ReplySource } from '@cosyee/shared';
-import { isSafeId } from './paths.js';
+import { isSafeId } from './engine/shared/pathIds.js';
 import type { StateStore } from './workspaces.js';
 
 export const REPLY_EXACT_MAX = 2000;

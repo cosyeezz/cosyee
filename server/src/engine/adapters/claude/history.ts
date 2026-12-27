@@ -3,7 +3,7 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 import { createInterface } from 'node:readline';
 import type { HistoryPage, HistoryQuery, SessionKind } from '@cosyee/shared';
-import { encodeCwd, encodeCwdCandidates, isSafeId, isSessionUuid } from '../../../paths.js';
+import { encodeCwd, encodeCwdCandidates, isSafeId, isSessionUuid } from '../../shared/pathIds.js';
 import { HistoryFilter, newScan, parseLine, pickTitle, scanLines, sliceHistoryPage, type ParsedHistory } from '../../../transcript.js';
 import { EngineFault, fault, type AdoptedSession, type NativeHistory, type NativeSessionRef } from '../../contract.js';
 import { compactedIn } from '../compacted.js';

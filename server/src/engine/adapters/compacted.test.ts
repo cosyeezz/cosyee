@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { expect, it, onTestFinished, vi } from 'vitest';
 import { vmAccountRoot } from '../../accounts/isolated.js';
-import { encodeCwd } from '../../paths.js';
+import { encodeCwd } from '../shared/pathIds.js';
 import type { EngineAdapter } from '../contract.js';
 import { createClaudeAdapter, type ClaudeOptions } from './claude/index.js';
 import { createCodexAdapter } from '../host/codexFamily.js';

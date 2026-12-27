@@ -16,7 +16,8 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
-import { encodeCwdCandidates, isSafeId, normalizeDir, subagentAccountDir } from '../../paths.js';
+import { normalizeDir, subagentAccountDir } from '../../paths.js';
+import { encodeCwdCandidates, isSafeId } from '../../engine/shared/pathIds.js';
 
 const RETRY_CODES = new Set(['EPERM', 'EBUSY', 'EACCES']);
 
