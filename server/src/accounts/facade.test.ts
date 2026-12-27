@@ -942,7 +942,11 @@ describe('AccountFacade 能力契约、必填依赖与委托语义（A2/A3/A11/B
     const caps = facade.capabilities();
     expect(Object.keys(caps).sort()).toEqual([...ACCOUNT_KINDS].sort());
     for (const hostOnlyKind of ['pi', 'dsh', 'codebuddy'] as const) {
-      expect(supportsVm(hostOnlyKind)).toBe(false);
+      if (supportsVm(hostOnlyKind)) {
+        expect(caps[hostOnlyKind].places).toEqual(['host', 'vm']);
+        expect(caps[hostOnlyKind].vmUnavailableReason).toBeUndefined();
+        continue;
+      }
       expect(caps[hostOnlyKind].places).toEqual(['host']);
       expect(caps[hostOnlyKind].vmUnavailableReason).toBeTruthy();
     }
@@ -4549,7 +4553,7 @@ describe('返工 5：独立复核必修项与补测', () => {
       },
       codebuddy: {
         family: 'codebuddy',
-        places: ['host'],
+        places: supportsVm('codebuddy') ? ['host', 'vm'] : ['host'],
         canMoveLocalDefault: false,
         supportsQuota: true,
         supportsRelogin: true,
@@ -4557,7 +4561,7 @@ describe('返工 5：独立复核必修项与补测', () => {
         supportsModels: true,
         actions: ['create-main'],
         loginMethods: [
-          { id: 'browser', places: ['host'], fields: [{ name: 'label', type: 'text', required: false }] },
+          { id: 'browser', places: supportsVm('codebuddy') ? ['host', 'vm'] : ['host'], fields: [{ name: 'label', type: 'text', required: false }] },
           { id: 'importLocal', places: ['host'], fields: [{ name: 'label', type: 'text', required: false }] },
         ],
       },

@@ -15,7 +15,7 @@ paths:
 
 服务始终运行新引擎（`server/src/engine/`），主会话与七种委派均走新引擎链路。
 
-- 账号能否使用虚拟机只看 `shared/src/protocol.ts` 中的 `MAIN_ENGINES.vm`（`supportsVm`），不看是否已有客体驱动或安装包。Claude、Antigravity、Kiro、Codex 已开放，Pi、DeepSeek、CodeBuddy 仍只能本机。Codex 主会话与委派各自按账号选择位置，虚拟机使用客体 CLI、隔离的 CODEX_HOME 和换算后的工作目录，出口故障不改走本机。`RouteResolver` 先拒绝未登记引擎；未开放引擎被写成虚拟机时明确报错，不改走本机。不得从请求体或会话参数构造适配器。
+- 账号能否使用虚拟机只看 `shared/src/protocol.ts` 中的 `MAIN_ENGINES.vm`（`supportsVm`），不看是否已有客体驱动或安装包。Claude、Antigravity、Kiro、Codex、CodeBuddy 已开放。CodeBuddy 主会话与委派各自按账号位置运行，模型读取停机保留缓存，主动测试可启动虚拟机。Codex 主会话与委派各自按账号选择位置，虚拟机使用客体 CLI、隔离的 CODEX_HOME 和换算后的工作目录，出口故障不改走本机。`RouteResolver` 先拒绝未登记引擎；未开放引擎被写成虚拟机时明确报错，不改走本机。不得从请求体或会话参数构造适配器。
 - server/src/vm/runtimeBridge.ts 返回 machine、gate、bindings、sandbox、cliManager。server/src/engine/host/assemble.ts 只接受本机及同一账号闸门，经 RuntimeRegistry 的 placement 校验每个账号。direct 模式下无命名空间为宿主执行，不代表宿主绕开系统代理；虚拟机账号未选择出口则拒绝执行，不回落宿主。绑定代理时缺失沙箱或网关故障必须拒绝。
 - server/src/engine/host/bindLocalDelegates.ts 在监听与恢复前一起替换两项后端。登记时读取账号，不启动驱动探测。可用性缓存仅供路由参考，实际运行仍由 Runtime 复查。delegateBackend.ts 通过 consumers/session.ts 和 turn.ts 使用公开会话，恢复须核对用途、账号及目录。
 - engine/host/appTools.ts 处理无人值守委派的独立资源。首次 open 在分配会话编号前先解析策略。此时无主会话工具、技能目录或默认 MCP。未经授权的附加服务和技能拒绝。engine/resources/application.ts 将客体常驻技能目录映射到客体路径，项目内使用现有挂载，项目外申请只读挂载。按需正文完整目录交付仍须联验。

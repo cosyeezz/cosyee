@@ -121,8 +121,7 @@ async function guestSetup(timeout = 5000, missing = false) {
   vi.stubEnv('COSYEE_CODEBUDDY_ACCOUNTS_DIR', path.join(tmp, 'host'));
   vi.stubEnv('CODEBUDDY_API_KEY', 'discard');
   vi.stubEnv('HTTPS_PROXY', 'discard');
-  const supports = shared.supportsVm;
-  vi.spyOn(shared, 'supportsVm').mockImplementation(((type: shared.MainEngineId) => type === family || supports(type)) as typeof supports);
+  expect(shared.supportsVm(family)).toBe(true);
   const vm = await syntheticVm(family);
   const listen = vi.spyOn(Server.prototype, 'listen').mockImplementation(() => { throw new Error('不应监听端口'); });
   const db = new AccountDatabase({ file: ':memory:' });
